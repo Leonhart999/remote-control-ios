@@ -121,8 +121,12 @@ struct SessionView: View {
             model.installInputHooks(
                 owner: hooksOwner,
                 releasedAll: { [weak m = modifiers] in m?.forget() },
-                pictureChange: { [weak s = screen] in s?.cancelInput() }
+                pictureChange: { [weak s = screen] in s?.cancelInput() },
+                hostRelativeMouse: { [weak s = screen] active in s?.handleHostRelativeMouse(active) }
             )
+            if model.hostRelativeMouseActive {
+                screen.handleHostRelativeMouse(true)
+            }
             modifiers.beforeChange = { [weak s = screen] in s?.flushPendingTap() }
             wakeToolbar()
         }

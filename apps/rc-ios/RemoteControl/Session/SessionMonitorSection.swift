@@ -8,6 +8,14 @@ struct SessionMonitorSection: View {
 
     @State private var pendingRemoval: MonitorInfo?
 
+    private var activeDpiMonitor: MonitorInfo? {
+        guard let monitor = model.monitors.first(where: { $0.index == model.currentMonitor }),
+              monitor.supportsDpiScaling else {
+            return nil
+        }
+        return monitor
+    }
+
     var body: some View {
         Section("显示器") {
             ForEach(model.monitors) { monitor in
@@ -53,6 +61,9 @@ struct SessionMonitorSection: View {
                 Text(error).font(.footnote).foregroundStyle(.red)
             }
         }
+        if let monitor = activeDpiMonitor {
+            dpiScalingSection(for: monitor)
+        }
         Section {
             Button(action: model.togglePrivacyScreen) {
                 HStack {
@@ -82,8 +93,28 @@ struct SessionMonitorSection: View {
             ) {
                 Label(model.tr("连接时自动开启隐私屏", "Auto-Enable Privacy Screen on Connect"), systemImage: "lock.display")
             }
+
+            Toggle(
+                isOn: Binding(
+                    get: { model.privacyScreen || model.lockOnDisconnect },
+                    set: { model.setLockOnDisconnect($0) }
+                )
+            ) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Label(
+                        model.tr("断开时自动锁屏", "Lock on Disconnect"),
+                        systemImage: "lock.fill"
+                    )
+                    if model.privacyScreen {
+                        Text(model.tr("隐私屏开启期间自动生效", "Always on while privacy screen is active"))
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+            .disabled(model.privacyScreen)
         } header: {
-            Text(model.tr("隐私屏", "Privacy Screen"))
+            Text(model.tr("隐私与安全", "Privacy & Security"))
         } footer: {
             Text(
                 !model.privacyScreen && model.vdriverStatus != .installed
@@ -101,5 +132,73 @@ struct SessionMonitorSection: View {
         } message: { monitor in
             Text(monitor.kind == .persistent ? "关闭常驻虚拟屏会同时删除电脑上保存的显示器配置。" : "该虚拟屏将从电脑上移除。")
         }
+    }
+
+    @ViewBuilder
+    private func dpiScalingSection(for monitor: MonitorInfo) -> some View {
+        let activeDpi = model.activeMonitorDpi(for: monitor.displayID)
+        Section {
+            HStack {
+                Label(model.tr("Windows 缩放", "Windows Scaling"), systemImage: "textformat.size")
+                Spacer()
+                Text("\(monitor.dpiPercent)%")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+            }
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    dpiChip(
+                        title: model.tr("恢复默认", "Reset Default"),
+                        selected: activeDpi == 0
+                    ) {
+                        model.setMonitorDpi(monitorId: monitor.displayID, dpiPercent: 0)
+                    }
+                    ForEach(monitor.dpiSteps, id: \.self) { step in
+                        dpiChip(
+                            title: "\(step)%",
+                            selected: activeDpi == step
+                        ) {
+                            model.setMonitorDpi(monitorId: monitor.displayID, dpiPercent: step)
+                        }
+                    }
+                }
+                .padding(.vertical, 2)
+            }
+
+            Toggle(
+                isOn: Binding(
+                    get: { model.vdisplayPreferences.rememberMonitorDpi },
+                    set: { model.setRememberMonitorDpi($0) }
+                )
+            ) {
+                Label(model.tr("记住缩放", "Remember Scaling"), systemImage: "bookmark")
+            }
+        } header: {
+            Text(model.tr("当前屏缩放", "Display Scale"))
+        } footer: {
+            Text(model.tr(
+                "调整当前屏幕的 Windows DPI 缩放比例；未开启“记住缩放”时，断开连接后自动还原。",
+                "Adjusts Windows DPI scaling for the active monitor. Reverts on disconnect unless Remember Scaling is enabled."
+            ))
+        }
+    }
+
+    private func dpiChip(title: String, selected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.footnote.weight(selected ? .semibold : .regular))
+                .monospacedDigit()
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .foregroundStyle(selected ? Color.white : Color.primary)
+                .background(
+                    Capsule()
+                        .fill(selected ? Color.accentColor : Color.secondary.opacity(0.16))
+                )
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }

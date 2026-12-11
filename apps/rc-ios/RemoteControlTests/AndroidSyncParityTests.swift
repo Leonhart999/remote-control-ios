@@ -28,8 +28,76 @@ final class AndroidSyncParityTests: XCTestCase {
         """
         let pref = try JSONDecoder().decode(VirtualDisplayPreferences.self, from: Data(json.utf8))
         XCTAssertTrue(pref.autoPrivacy)
+        XCTAssertFalse(pref.lockOnDisconnect)
+        XCTAssertFalse(pref.rememberMonitorDpi)
+        XCTAssertTrue(pref.monitorDpi.isEmpty)
         XCTAssertEqual(pref.lastDisplayID, "v1")
         XCTAssertEqual(pref.custom, VirtualDisplaySpec(width: 2560, height: 1440, hz: 120))
+    }
+
+    func testVirtualDisplayPreferencesDecodesDpiAndLockOnDisconnect() throws {
+        let json = """
+        {
+          "last_display_id": "display-1",
+          "has_auto": true,
+          "auto_mode": true,
+          "custom_w": 1920,
+          "custom_h": 1080,
+          "custom_hz": 60,
+          "auto_privacy": false,
+          "lock_on_disconnect": true,
+          "remember_monitor_dpi": true,
+          "monitor_dpi": {"display-1": 150, "virtual-2": 125}
+        }
+        """
+        let pref = try JSONDecoder().decode(VirtualDisplayPreferences.self, from: Data(json.utf8))
+        XCTAssertTrue(pref.lockOnDisconnect)
+        XCTAssertTrue(pref.rememberMonitorDpi)
+        XCTAssertEqual(pref.monitorDpi, ["display-1": 150, "virtual-2": 125])
+    }
+
+    func testMonitorInfoDecodesDpiFieldsWithAndWithoutDefaults() throws {
+        let withDpiJson = """
+        {
+          "index": 0,
+          "name": "Primary",
+          "id": "display-1",
+          "width": 2560,
+          "height": 1440,
+          "hz": 120,
+          "primary": true,
+          "dpi_percent": 150,
+          "dpi_min_percent": 100,
+          "dpi_max_percent": 225,
+          "dpi_steps": [100, 125, 150, 175, 200, 225]
+        }
+        """
+        let withDpi = try JSONDecoder().decode(MonitorInfo.self, from: Data(withDpiJson.utf8))
+        XCTAssertEqual(withDpi.dpiPercent, 150)
+        XCTAssertEqual(withDpi.dpiMinPercent, 100)
+        XCTAssertEqual(withDpi.dpiMaxPercent, 225)
+        XCTAssertEqual(withDpi.dpiSteps, [100, 125, 150, 175, 200, 225])
+        XCTAssertTrue(withDpi.supportsDpiScaling)
+        XCTAssertEqual(withDpi.scaleLabel, "150%")
+        XCTAssertEqual(withDpi.detail, "2560×1440 · 120 Hz · 150%")
+
+        let legacyJson = """
+        {"index": 1, "id": "display-2", "width": 1920, "height": 1080, "hz": 60}
+        """
+        let legacy = try JSONDecoder().decode(MonitorInfo.self, from: Data(legacyJson.utf8))
+        XCTAssertEqual(legacy.dpiPercent, 0)
+        XCTAssertEqual(legacy.dpiMinPercent, 0)
+        XCTAssertEqual(legacy.dpiMaxPercent, 0)
+        XCTAssertEqual(legacy.dpiSteps, [])
+        XCTAssertFalse(legacy.supportsDpiScaling)
+        XCTAssertNil(legacy.scaleLabel)
+        XCTAssertEqual(legacy.detail, "1920×1080 · 60 Hz")
+
+        let noIdJson = """
+        {"index": 0, "dpi_percent": 125, "dpi_min_percent": 100, "dpi_max_percent": 150, "dpi_steps": [100, 125, 150]}
+        """
+        let noId = try JSONDecoder().decode(MonitorInfo.self, from: Data(noIdJson.utf8))
+        XCTAssertFalse(noId.supportsDpiScaling)
     }
 
     func testHubStageFitMatchesWhenAspectMatchesAndInsetsWhenMismatched() {

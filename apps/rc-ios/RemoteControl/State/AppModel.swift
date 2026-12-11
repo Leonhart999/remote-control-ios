@@ -64,11 +64,13 @@ final class AppModel: ObservableObject {
     @Published private(set) var vdriverError = ""
     @Published private(set) var vdisplayError: String?
     @Published private(set) var vdisplayPreferences = VirtualDisplayPreferences()
+    @Published private var sessionMonitorDpi: [String: Int] = [:]
     @Published private(set) var createVirtualDisplayOpen = false
     @Published private(set) var creatingDisplayForNoDisplay = false
     @Published private(set) var privacyScreen = false
     @Published private(set) var privacyAllowed = false
     @Published private(set) var pendingPrivacy: Bool?
+    @Published private(set) var hostRelativeMouseActive = false
     @Published var hintCode = 0
     @Published var hintMessage = ""
     @Published var toast: String?
@@ -395,6 +397,7 @@ final class AppModel: ObservableObject {
     func didEnterBackground() {
         if inSession { bridge.releaseAll() }
         onReleasedAll()
+        resetHostRelativeMouse()
         volumeCommands.flushAll()
         if pictureInPicturePhase == .starting { pictureInPicture.cancel() }
         if pictureInPictureBackgroundPolicy.background(at: Date(), phase: pictureInPicturePhase) {
@@ -563,16 +566,17 @@ final class AppModel: ObservableObject {
         networkCheck = .running
         let env = NetEnvCollector.collect(path: networkMonitor.lastPath, appVersion: Self.appVersion)
         let platform = NetEnvCollector.platformName
+        let isPad = UIDevice.current.userInterfaceIdiom == .pad
         checkQueue.async {
             let json = (try? JSONEncoder().encode(env)).flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
             let raw = self.bridge.diagnoseNetwork(netInfoJson: json, platform: platform)
             let report = (try? JSONDecoder().decode(NetworkCheckReport.self, from: Data(raw.utf8)))
-                .map(Self.adaptDoctorReport)
+                .map { DoctorReportAdapter.adaptReport($0, platform: platform, isPad: isPad) }
             DispatchQueue.main.async {
                 if let report {
                     self.networkCheck = .done(report)
                 } else {
-                    self.networkCheck = .failed("检测结果解析失败，请重试")
+                    self.networkCheck = .failed(self.tr("检测结果解析失败，请重试", "Failed to parse diagnostics result, please retry"))
                 }
             }
         }
@@ -581,38 +585,16 @@ final class AppModel: ObservableObject {
     /// The check is shared with Android: say 设备 instead of 手机, and replace the per-app
     /// VPN bypass advice, which iOS proxy apps cannot do, with rules they do support.
     static func adaptDoctorText(_ text: String) -> String {
-        let advice = "在代理 App 中为电脑地址和中转域名添加直连（DIRECT）规则，或暂时关闭 VPN 后重测"
-        let androidAdvice = [
-            "将本应用加入分应用白名单后重试",
-            "将本应用加入代理分应用白名单后通常可恢复 IPv4 直连",
-            "将本应用加入分应用白名单（绕过代理）",
-            "将本应用加入代理分应用白名单",
-            "将本应用加入分应用白名单",
-        ]
-        var out = text
-        for phrase in androidAdvice {
-            out = out.replacingOccurrences(of: phrase, with: advice)
-        }
-        return forThisDevice(out)
-    }
-
-    private static func adaptDoctorReport(_ report: NetworkCheckReport) -> NetworkCheckReport {
-        var r = report
-        r.summary = adaptDoctorText(r.summary)
-        r.plainText = adaptDoctorText(r.plainText)
-        r.checks = r.checks.map { item in
-            var item = item
-            item.title = adaptDoctorText(item.title)
-            item.value = adaptDoctorText(item.value)
-            item.detail = adaptDoctorText(item.detail)
-            return item
-        }
-        return r
+        let isPad = UIDevice.current.userInterfaceIdiom == .pad
+        let platform = isPad ? "iPadOS" : "iOS"
+        return DoctorReportAdapter.adaptText(text, platform: platform, isPad: isPad)
     }
 
     func copyNetworkReport() {
-        guard case .done(let report) = networkCheck, !report.plainText.isEmpty else { return }
-        UIPasteboard.general.string = report.plainText
+        guard case .done(let report) = networkCheck else { return }
+        let text = report.copyableReportText
+        guard !text.isEmpty else { return }
+        UIPasteboard.general.string = text
     }
 
     static var appVersion: String {
@@ -681,6 +663,7 @@ final class AppModel: ObservableObject {
         cursorVisible = true
         cursorMetaKind = 0
         hostCursor.update(nil)
+        resetHostRelativeMouse()
         UIApplication.shared.isIdleTimerDisabled = true
         let relay = relayOnly && (ownRelayCount > 0 || device.hasSelfHostedRelay)
         let displayOverride = initialDisplay?.displayID
@@ -751,6 +734,7 @@ final class AppModel: ObservableObject {
         touchMode = preferredTouchMode
         cursor = nil
         hostCursor.update(nil)
+        resetHostRelativeMouse()
         UIApplication.shared.isIdleTimerDisabled = false
     }
 
@@ -787,6 +771,7 @@ final class AppModel: ObservableObject {
         let restore = activeWindow != nil
         bridge.releaseAll()
         onReleasedAll()
+        resetHostRelativeMouse()
         hubWindows = WindowCardOrder.reconcile(shown: [], incoming: streamWindowList)
         sessionSheetPresented = false
         layer = .hub
@@ -1216,6 +1201,61 @@ final class AppModel: ObservableObject {
         io.async { self.bridge.setAutoPrivacy(id: id, on: on) }
     }
 
+    var lockOnDisconnect: Bool { vdisplayPreferences.lockOnDisconnect }
+
+    func setLockOnDisconnect(_ enabled: Bool) {
+        guard !privacyScreen, let id = activeDevice?.id, !id.isEmpty, vdisplayPreferences.lockOnDisconnect != enabled else { return }
+        vdisplayPreferences.lockOnDisconnect = enabled
+        // Engine::set_lock_on_disconnect persists the preference and sends Msg::SetLockOnDisconnect
+        // to the active session when connected, so we must not send it a second time.
+        io.async {
+            self.bridge.setLockOnDisconnect(id: id, enabled: enabled)
+        }
+    }
+
+    func activeMonitorDpi(for monitorId: String) -> Int {
+        guard !monitorId.isEmpty else { return 0 }
+        if let override = sessionMonitorDpi[monitorId] {
+            return override
+        }
+        if vdisplayPreferences.rememberMonitorDpi {
+            return vdisplayPreferences.monitorDpi[monitorId] ?? 0
+        }
+        return 0
+    }
+
+    func setMonitorDpi(monitorId: String, dpiPercent: Int) {
+        guard phase == .connected, !monitorId.isEmpty else { return }
+        let clamped = max(0, dpiPercent)
+        sessionMonitorDpi[monitorId] = clamped
+        if vdisplayPreferences.rememberMonitorDpi {
+            if clamped == 0 {
+                vdisplayPreferences.monitorDpi.removeValue(forKey: monitorId)
+            } else {
+                vdisplayPreferences.monitorDpi[monitorId] = clamped
+            }
+        }
+        io.async { self.bridge.setMonitorDpi(monitorId: monitorId, dpiPercent: clamped) }
+    }
+
+    func setRememberMonitorDpi(_ enabled: Bool) {
+        guard let id = activeDevice?.id, !id.isEmpty, vdisplayPreferences.rememberMonitorDpi != enabled else { return }
+        if enabled {
+            for (monitorId, dpi) in sessionMonitorDpi where dpi != 0 {
+                vdisplayPreferences.monitorDpi[monitorId] = dpi
+            }
+        } else {
+            // Preserve currently applied remembered scales in session state so the active DPI chip
+            // stays highlighted for the rest of this session after turning Remember Scaling off.
+            for (monitorId, dpi) in vdisplayPreferences.monitorDpi where sessionMonitorDpi[monitorId] == nil {
+                sessionMonitorDpi[monitorId] = dpi
+            }
+            vdisplayPreferences.monitorDpi.removeAll()
+        }
+        vdisplayPreferences.rememberMonitorDpi = enabled
+        io.async { self.bridge.setRememberMonitorDpi(id: id, enabled: enabled) }
+    }
+
     func setSessionSheetPresented(_ presented: Bool) {
         sessionSheetPresented = presented
         if !presented { maybeOpenNoDisplayPrompt() }
@@ -1229,6 +1269,7 @@ final class AppModel: ObservableObject {
         vdriverError = ""
         vdisplayError = nil
         vdisplayPreferences = VirtualDisplayPreferences()
+        sessionMonitorDpi = [:]
         hasVdisplayPreferences = false
         autoDisplayPromptHandled = false
         privacyTimeoutWork?.cancel()
@@ -1337,14 +1378,23 @@ final class AppModel: ObservableObject {
     /// Main queue: the stream is switching to another monitor; gestures in progress end.
     var onPictureChange: () -> Void = {}
 
-    /// The session view that installed `onReleasedAll` / `onPictureChange`. A view fading out
-    /// after a quick fullscreen → hub → fullscreen must not clear the new view's hooks.
+    /// Main queue: the host entered or left relative mouse mode (auto pointer lock on iPad).
+    var onHostRelativeMouse: (Bool) -> Void = { _ in }
+
+    /// The session view that installed `onReleasedAll` / `onPictureChange` / `onHostRelativeMouse`.
+    /// A view fading out after a quick fullscreen → hub → fullscreen must not clear the new view's hooks.
     private var inputHooksOwner: UUID?
 
-    func installInputHooks(owner: UUID, releasedAll: @escaping () -> Void, pictureChange: @escaping () -> Void) {
+    func installInputHooks(
+        owner: UUID,
+        releasedAll: @escaping () -> Void,
+        pictureChange: @escaping () -> Void,
+        hostRelativeMouse: @escaping (Bool) -> Void = { _ in }
+    ) {
         inputHooksOwner = owner
         onReleasedAll = releasedAll
         onPictureChange = pictureChange
+        onHostRelativeMouse = hostRelativeMouse
     }
 
     func removeInputHooks(owner: UUID) {
@@ -1352,6 +1402,14 @@ final class AppModel: ObservableObject {
         inputHooksOwner = nil
         onReleasedAll = {}
         onPictureChange = {}
+        onHostRelativeMouse = { _ in }
+    }
+
+    private func resetHostRelativeMouse() {
+        if hostRelativeMouseActive {
+            hostRelativeMouseActive = false
+        }
+        onHostRelativeMouse(false)
     }
 
     /// Until the new monitor's first frame shows, the old picture is not what input lands on:
@@ -1361,6 +1419,7 @@ final class AppModel: ObservableObject {
         if phase == .connected && hasFirstFrame { bridge.releaseAll() }
         onReleasedAll()
         onPictureChange()
+        resetHostRelativeMouse()
         hostCursor.update(nil)
         hasFirstFrame = false
         bridge.video.recover()
@@ -1406,7 +1465,10 @@ final class AppModel: ObservableObject {
         default: return
         }
         let previous = phase
-        if p != .connected { pictureInPicture.cancel() }
+        if p != .connected {
+            pictureInPicture.cancel()
+            resetHostRelativeMouse()
+        }
         let redialing = p == .connecting && (previous == .connected || previous == .paused || hasNoDisplay)
         if redialing && monitorSwitch.isPending {
             if monitorSwitch.step == .waitingForFocus {
@@ -1619,8 +1681,12 @@ final class AppModel: ObservableObject {
         privacyTimeoutWork?.cancel()
         privacyTimeoutWork = nil
         pendingPrivacy = nil
+        let becameAllowed = !privacyAllowed && allowed
         if privacyScreen != on { privacyScreen = on }
         if privacyAllowed != allowed { privacyAllowed = allowed }
+        if becameAllowed && hasVdisplayPreferences && vdisplayPreferences.lockOnDisconnect {
+            io.async { self.bridge.sendLockOnDisconnect(true) }
+        }
         if !error.isEmpty {
             let adapted = Self.forThisDevice(error)
             vdisplayError = adapted
@@ -1631,8 +1697,12 @@ final class AppModel: ObservableObject {
     func onVdisplayPref(_ json: String) {
         guard sessionIsAlive,
               let pref = try? JSONDecoder().decode(VirtualDisplayPreferences.self, from: Data(json.utf8)) else { return }
+        let firstPref = !hasVdisplayPreferences
         vdisplayPreferences = pref
         hasVdisplayPreferences = true
+        if firstPref && privacyAllowed && pref.lockOnDisconnect {
+            io.async { self.bridge.sendLockOnDisconnect(true) }
+        }
         maybeOpenNoDisplayPrompt()
     }
 
@@ -1730,7 +1800,17 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func onRelativeMouse(_ active: Bool) {}
+    func onRelativeMouse(_ active: Bool) {
+        guard phase == .connected, backgroundSince == nil else { return }
+        if active {
+            if cursorVisible { cursorVisible = false }
+            hostCursor.update(nil)
+        }
+        if hostRelativeMouseActive != active {
+            hostRelativeMouseActive = active
+        }
+        onHostRelativeMouse(active)
+    }
 
     func onTouchCapability(_ supported: Bool) {}
 

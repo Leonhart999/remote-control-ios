@@ -311,6 +311,14 @@ struct NetworkCheckItem: Identifiable, Equatable, Decodable {
 
     enum CodingKeys: String, CodingKey { case id, level, title, value, detail }
 
+    init(id: String, level: NetworkCheckLevel, title: String, value: String, detail: String = "") {
+        self.id = id
+        self.level = level
+        self.title = title
+        self.value = value
+        self.detail = detail
+    }
+
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString
@@ -329,9 +337,29 @@ struct NetworkCheckReport: Equatable, Decodable {
     var elapsedMs: Int
     var checks: [NetworkCheckItem]
     var plainText: String
+    var aiContext: String
 
     enum CodingKeys: String, CodingKey {
         case ok, level, summary, elapsedMs = "elapsed_ms", checks, plainText = "plain_text"
+        case aiContext = "ai_context"
+    }
+
+    init(
+        ok: Bool,
+        level: NetworkCheckLevel,
+        summary: String,
+        elapsedMs: Int,
+        checks: [NetworkCheckItem],
+        plainText: String,
+        aiContext: String = ""
+    ) {
+        self.ok = ok
+        self.level = level
+        self.summary = summary
+        self.elapsedMs = elapsedMs
+        self.checks = checks
+        self.plainText = plainText
+        self.aiContext = aiContext
     }
 
     init(from decoder: Decoder) throws {
@@ -342,6 +370,34 @@ struct NetworkCheckReport: Equatable, Decodable {
         elapsedMs = try c.decodeIfPresent(Int.self, forKey: .elapsedMs) ?? 0
         checks = try c.decodeIfPresent([NetworkCheckItem].self, forKey: .checks) ?? []
         plainText = try c.decodeIfPresent(String.self, forKey: .plainText) ?? ""
+        aiContext = try c.decodeIfPresent(String.self, forKey: .aiContext) ?? ""
+    }
+
+    /// True when the report includes an AI Diagnostic Context block (either embedded in
+    /// `plainText` as emitted by `doctor.rs`, or provided separately in `aiContext`).
+    var hasAiContext: Bool {
+        if !aiContext.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return true
+        }
+        return plainText.contains("--- AI 诊断上下文") || plainText.contains("--- AI Diagnostic Context")
+    }
+
+    /// Full diagnostic report text ready for clipboard export, ensuring the AI Diagnostic
+    /// Context block is always included without duplicating it when already embedded.
+    var copyableReportText: String {
+        let trimmedPlain = plainText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedAi = aiContext.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmedAi.isEmpty {
+            return plainText
+        }
+        if trimmedPlain.isEmpty {
+            return aiContext
+        }
+        if plainText.contains(trimmedAi) {
+            return plainText
+        }
+        let separator = plainText.hasSuffix("\n") ? "\n" : "\n\n"
+        return plainText + separator + aiContext
     }
 }
 
@@ -357,6 +413,7 @@ enum NetworkCheckPhase: Equatable {
 struct NetEnvInfo: Encodable, Equatable {
     var transport: String
     var hasVpn: Bool
+    var vpnDefaultRoute: Bool? = nil
     var hasInternet: Bool
     var localV4: [String]
     var localV6: [String]
@@ -365,7 +422,8 @@ struct NetEnvInfo: Encodable, Equatable {
     var appVersion: String
 
     enum CodingKeys: String, CodingKey {
-        case transport, hasVpn = "has_vpn", hasInternet = "has_internet", localV4 = "local_v4"
+        case transport, hasVpn = "has_vpn", vpnDefaultRoute = "vpn_default_route"
+        case hasInternet = "has_internet", localV4 = "local_v4"
         case localV6 = "local_v6", deviceModel = "device_model", osVersion = "android_version"
         case appVersion = "app_version"
     }
@@ -385,8 +443,20 @@ struct MonitorInfo: Identifiable, Equatable, Decodable {
     var isVirtual: Bool
     var kind: VirtualDisplayKind
     var slot: Int
+    var dpiPercent: Int
+    var dpiMinPercent: Int
+    var dpiMaxPercent: Int
+    var dpiSteps: [Int]
 
     var id: String { displayID.isEmpty ? "index:\(index)" : "display:\(displayID)" }
+
+    var supportsDpiScaling: Bool {
+        !displayID.isEmpty && dpiPercent > 0 && !dpiSteps.isEmpty
+    }
+
+    var scaleLabel: String? {
+        dpiPercent > 0 ? "\(dpiPercent)%" : nil
+    }
 
     var title: String {
         if isVirtual { return "虚拟屏 \(slot > 0 ? slot : index + 1)" }
@@ -395,6 +465,7 @@ struct MonitorInfo: Identifiable, Equatable, Decodable {
 
     var detail: String {
         var parts = ["\(width)×\(height)", "\(hz) Hz"]
+        if let scale = scaleLabel { parts.append(scale) }
         if let kind = kind.title { parts.append(kind) }
         return parts.joined(separator: " · ")
     }
@@ -408,6 +479,10 @@ struct MonitorInfo: Identifiable, Equatable, Decodable {
     enum CodingKeys: String, CodingKey {
         case index, name, x, y, width, height, primary, rotation, hz, kind, slot
         case displayID = "id", isVirtual = "is_virtual"
+        case dpiPercent = "dpi_percent"
+        case dpiMinPercent = "dpi_min_percent"
+        case dpiMaxPercent = "dpi_max_percent"
+        case dpiSteps = "dpi_steps"
     }
 
     init(from decoder: Decoder) throws {
@@ -425,6 +500,10 @@ struct MonitorInfo: Identifiable, Equatable, Decodable {
         isVirtual = try c.decodeIfPresent(Bool.self, forKey: .isVirtual) ?? false
         kind = VirtualDisplayKind(rawValue: try c.decodeIfPresent(Int.self, forKey: .kind) ?? 0) ?? .none
         slot = try c.decodeIfPresent(Int.self, forKey: .slot) ?? 0
+        dpiPercent = try c.decodeIfPresent(Int.self, forKey: .dpiPercent) ?? 0
+        dpiMinPercent = try c.decodeIfPresent(Int.self, forKey: .dpiMinPercent) ?? 0
+        dpiMaxPercent = try c.decodeIfPresent(Int.self, forKey: .dpiMaxPercent) ?? 0
+        dpiSteps = try c.decodeIfPresent([Int].self, forKey: .dpiSteps) ?? []
     }
 }
 

@@ -19,6 +19,7 @@ final class ScreenController: ObservableObject {
 
     func resetZoom() { view?.resetZoom() }
     func startMouseLock() { view?.startMouseLock() }
+    func handleHostRelativeMouse(_ active: Bool) { view?.handleHostRelativeMouse(active) }
     /// Before wheel steps: in direct mode the host cursor goes to the last tapped spot so
     /// Windows scrolls the pane under the finger, not wherever the mouse was.
     func prepareWheel() { view?.prepareWheel() }
@@ -91,8 +92,19 @@ final class RemoteScreenView: UIView {
     }
 
     private weak var mouseLock: MouseLockController?
+    private var autoMousePolicy = AutoMouseLockPolicy()
     var canCaptureMouse: Bool {
         canSendInput && isActive && video.isHost(self) && window?.isKeyWindow == true
+    }
+
+    private var canAutoLockMouse: Bool {
+        guard canCaptureMouse, mouseLock == nil, let window,
+              let presenter = window.rootViewController, presenter.presentedViewController == nil,
+              let mouse = GCMouse.current ?? GCMouse.mice().first, mouse.mouseInput != nil,
+              let scene = window.windowScene, scene.pointerLockState != nil, !AppModel.isWindowed(scene) else {
+            return false
+        }
+        return true
     }
 
     func mouseLockText(_ zh: String, _ en: String) -> String { model?.tr(zh, en) ?? en }
@@ -105,32 +117,54 @@ final class RemoteScreenView: UIView {
         onToast(mouseLockText("请让本应用独占 iPad 全屏后再锁定鼠标。", "Use the app full screen on iPad to lock the mouse."))
     }
 
+    func handleHostRelativeMouse(_ active: Bool) {
+        let action = autoMousePolicy.onHostRelativeMouse(active: active, canAutoLock: canAutoLockMouse)
+        switch action {
+        case .none:
+            break
+        case .startAutoLock:
+            startMouseLock(automatic: true)
+        case .stopAutoLock:
+            mouseLock?.stop(userInitiated: false)
+        }
+    }
+
     func startMouseLock() {
+        startMouseLock(automatic: false)
+    }
+
+    private func startMouseLock(automatic: Bool) {
         guard canCaptureMouse, mouseLock == nil, let model, let window,
               let presenter = window.rootViewController, presenter.presentedViewController == nil else { return }
         guard let mouse = GCMouse.current ?? GCMouse.mice().first, mouse.mouseInput != nil else {
-            onToast(mouseLockText("请先连接支持相对移动的外接鼠标。", "Connect a mouse that supports relative movement first."))
+            if !automatic {
+                onToast(mouseLockText("请先连接支持相对移动的外接鼠标。", "Connect a mouse that supports relative movement first."))
+            }
             return
         }
         guard let scene = window.windowScene, scene.pointerLockState != nil, !AppModel.isWindowed(scene) else {
-            reportLockUnavailable()
+            if !automatic {
+                reportLockUnavailable()
+            }
             return
         }
-        cancelInput()
+        cancelInput(resetAutoMousePolicy: false)
         modifiers?.releaseAll()
         let token = model.sessionGeneration
-        let lock = MouseLockController(screen: self, mouse: mouse) { [weak model] in
+        let lock = MouseLockController(screen: self, mouse: mouse, automatic: automatic) { [weak model] in
             model?.matchesSessionToken(token) == true
         }
         mouseLock = lock
+        autoMousePolicy.didStartLock(automatic: automatic)
         lock.didAppear = { [weak self] in
             guard let self else { return }
             self.controller?.capturingMouse = true
             self.updateCursor()
         }
-        lock.didFinish = { [weak self, weak model] in
+        lock.didFinish = { [weak self, weak model] userInitiated in
             guard let self else { return }
             self.mouseLock = nil
+            self.autoMousePolicy.didEndLock(userInitiated: userInitiated)
             if model?.matchesSessionToken(token) == true {
                 self.releaseHardwareKeys()
             } else {
@@ -143,7 +177,7 @@ final class RemoteScreenView: UIView {
         }
         presenter.present(lock, animated: false)
         if lock.presentingViewController == nil {
-            lock.stop()
+            lock.stop(userInitiated: false)
         }
     }
 
@@ -926,7 +960,14 @@ final class RemoteScreenView: UIView {
     /// The picture changes or the view goes away: every gesture, pen stroke, pointer button and
     /// hardware key in progress ends.
     func cancelInput() {
-        mouseLock?.stop()
+        cancelInput(resetAutoMousePolicy: true)
+    }
+
+    private func cancelInput(resetAutoMousePolicy: Bool) {
+        mouseLock?.stop(userInitiated: false)
+        if resetAutoMousePolicy {
+            autoMousePolicy.reset()
+        }
         endPencilHover()
         stopScrollMomentum()
         directCursorFadeTimer?.invalidate()

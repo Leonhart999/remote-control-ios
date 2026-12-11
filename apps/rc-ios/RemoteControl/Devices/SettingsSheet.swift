@@ -320,7 +320,7 @@ struct NetworkCheckSection: View {
             HStack(spacing: Theme.Spacing.m) {
                 Label {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("网络检测")
+                        Text(model.tr("网络检测", "Network Diagnostics"))
                         Text(statusLine)
                             .font(.footnote)
                             .foregroundStyle(statusColor)
@@ -338,19 +338,30 @@ struct NetworkCheckSection: View {
                 ForEach(report.checks) { item in
                     checkRow(item)
                 }
-                if !report.plainText.isEmpty {
-                    HStack {
-                        Spacer()
-                        Button(copied ? "已复制" : "复制诊断报告", action: copyReport)
-                            .buttonStyle(.bordered)
-                            .disabled(copied)
+                if !report.copyableReportText.isEmpty {
+                    HStack(spacing: Theme.Spacing.s) {
+                        if report.hasAiContext {
+                            Text(model.tr("含 AI 诊断上下文，可直接发给 AI 排查", "Includes AI diagnostic context"))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer(minLength: 0)
+                        Button(
+                            copied ? model.tr("已复制", "Copied") : model.tr("复制诊断报告", "Copy Report"),
+                            action: copyReport
+                        )
+                        .buttonStyle(.bordered)
+                        .disabled(copied)
                     }
                 }
             }
         } header: {
-            Text("网络")
+            Text(model.tr("网络", "Network"))
         } footer: {
-            Text("仅作只读检测，不会修改这台设备的网络设置；连不上或延迟高时可复制诊断报告排查")
+            Text(model.tr(
+                "仅作只读检测，不会修改这台设备的网络设置；连不上或延迟高时可复制诊断报告（含 AI 诊断上下文）排查",
+                "Read-only diagnostics; never changes device network settings. Copy the report (with AI diagnostic context) to troubleshoot."
+            ))
         }
         .onChange(of: model.networkCheck) { phase in
             if case .running = phase {
@@ -373,7 +384,7 @@ struct NetworkCheckSection: View {
     private var actions: some View {
         switch model.networkCheck {
         case .idle:
-            Button("开始检测") { model.runNetworkCheck() }
+            Button(model.tr("开始检测", "Run Check")) { model.runNetworkCheck() }
                 .buttonStyle(.bordered)
         case .running:
             ProgressView()
@@ -384,29 +395,32 @@ struct NetworkCheckSection: View {
                     Button {
                         withAnimation(Theme.Motion.quick) { collapsed.toggle() }
                     } label: {
-                        Text(collapsed ? "展开" : "收起")
+                        Text(collapsed ? model.tr("展开", "Show") : model.tr("收起", "Hide"))
                     }
                     .buttonStyle(.bordered)
-                    .accessibilityLabel(collapsed ? "展开诊断详情" : "收起诊断详情")
+                    .accessibilityLabel(collapsed ? model.tr("展开诊断详情", "Expand diagnostic details") : model.tr("收起诊断详情", "Collapse diagnostic details"))
                 }
-                Button("重测") { model.runNetworkCheck() }
+                Button(model.tr("重测", "Retest")) { model.runNetworkCheck() }
                     .buttonStyle(.bordered)
-                    .accessibilityLabel("重新检测")
+                    .accessibilityLabel(model.tr("重新检测", "Run diagnostics again"))
             }
         case .failed:
-            Button("重试") { model.runNetworkCheck() }
+            Button(model.tr("重试", "Retry")) { model.runNetworkCheck() }
                 .buttonStyle(.bordered)
         }
     }
 
     private var statusLine: String {
         switch model.networkCheck {
-        case .idle: return "检测当前网络、IPv6、NAT 与中转连通性"
-        case .running: return "正在检测，约 3–5 秒…"
+        case .idle:
+            return model.tr("检测当前网络、IPv6、NAT 与中转连通性", "Check network, IPv6, NAT, and relay reachability")
+        case .running:
+            return model.tr("正在检测，约 3–5 秒…", "Running diagnostics (~3–5s)…")
         case .done(let report):
             let sec = String(format: "%.1f", Double(report.elapsedMs) / 1000)
-            return "\(report.summary) · \(sec) 秒"
-        case .failed(let message): return "检测失败：\(message)"
+            return model.tr("\(report.summary) · \(sec) 秒", "\(report.summary) · \(sec)s")
+        case .failed(let message):
+            return model.tr("检测失败：\(message)", "Failed: \(message)")
         }
     }
 
@@ -414,7 +428,10 @@ struct NetworkCheckSection: View {
     private func copyReport() {
         model.copyNetworkReport()
         copied = true
-        UIAccessibility.post(notification: .announcement, argument: "已复制诊断报告")
+        UIAccessibility.post(
+            notification: .announcement,
+            argument: model.tr("已复制诊断报告", "Copied diagnostic report")
+        )
     }
 
     /// iOS-only check: Local Network access (the shared engine cannot see it).
@@ -423,16 +440,19 @@ struct NetworkCheckSection: View {
             HStack(alignment: .firstTextBaseline) {
                 Image(systemName: Self.symbol(.warn))
                     .foregroundStyle(Self.color(.warn))
-                    .accessibilityLabel(Self.levelName(.warn))
-                Text("本地网络权限")
+                    .accessibilityLabel(Self.levelName(.warn, isEnglish: model.isEnglish))
+                Text(model.tr("本地网络权限", "Local Network Permission"))
                 Spacer(minLength: Theme.Spacing.s)
-                Text("未开启")
+                Text(model.tr("未开启", "Off"))
                     .foregroundStyle(.secondary)
             }
-            Text("局域网发现和同一网络下的直连都会失败。请在「设置 › 隐私与安全性 › 本地网络」中打开 Remote Control。")
-                .font(.footnote)
-                .foregroundStyle(.secondary)
-            Button("前往设置", action: model.openAppSettings)
+            Text(model.tr(
+                "局域网发现和同一网络下的直连都会失败。请在「设置 › 隐私与安全性 › 本地网络」中打开 Remote Control。",
+                "LAN discovery and local direct connections will fail. Enable Remote Control in Settings › Privacy & Security › Local Network."
+            ))
+            .font(.footnote)
+            .foregroundStyle(.secondary)
+            Button(model.tr("前往设置", "Open Settings"), action: model.openAppSettings)
                 .buttonStyle(.bordered)
         }
     }
@@ -450,7 +470,7 @@ struct NetworkCheckSection: View {
             HStack(alignment: .firstTextBaseline) {
                 Image(systemName: Self.symbol(item.level))
                     .foregroundStyle(Self.color(item.level))
-                    .accessibilityLabel(Self.levelName(item.level))
+                    .accessibilityLabel(Self.levelName(item.level, isEnglish: model.isEnglish))
                 Text(item.title)
                 Spacer(minLength: Theme.Spacing.s)
                 Text(item.value)
@@ -484,12 +504,12 @@ struct NetworkCheckSection: View {
         }
     }
 
-    static func levelName(_ level: NetworkCheckLevel) -> String {
+    static func levelName(_ level: NetworkCheckLevel, isEnglish: Bool = false) -> String {
         switch level {
-        case .ok: return "正常"
-        case .info: return "信息"
-        case .warn: return "注意"
-        case .error: return "异常"
+        case .ok: return isEnglish ? "OK" : "正常"
+        case .info: return isEnglish ? "Info" : "信息"
+        case .warn: return isEnglish ? "Warning" : "注意"
+        case .error: return isEnglish ? "Error" : "异常"
         }
     }
 }

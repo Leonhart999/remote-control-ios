@@ -62,6 +62,7 @@ final class NetworkMonitor {
             .sorted().joined(separator: ",")
         let active = NetEnvCollector.transportName(for: path)
         let vpn = path.status == .satisfied && NetEnvCollector.vpnActive()
+        let vpnDefault = NetEnvCollector.vpnDefaultRoute(for: path, hasVpn: vpn)
         let prefixes: [String]
         switch active {
         case "cellular": prefixes = ["pdp_ip"]
@@ -69,7 +70,8 @@ final class NetworkMonitor {
         default: prefixes = ["en", "pdp_ip"]
         }
         let addrs = LocalAddresses.read(prefixes: prefixes)
-        return "\(path.status)|\(active)|\(vpn)|\(primary)|\(addrs.v4.sorted().joined(separator: ","))|\(addrs.v6.sorted().joined(separator: ","))"
+        let vpnRouteKey = vpnDefault.map { $0 ? "1" : "0" } ?? "-"
+        return "\(path.status)|\(active)|\(vpn)|\(vpnRouteKey)|\(primary)|\(addrs.v4.sorted().joined(separator: ","))|\(addrs.v6.sorted().joined(separator: ","))"
     }
 }
 
@@ -130,10 +132,13 @@ enum NetEnvCollector {
 
     static func collect(path: NWPath?, appVersion: String) -> NetEnvInfo {
         let hasInternet = path?.status == .satisfied
+        let hasVpn = hasInternet && vpnActive()
+        let vpnDefault = vpnDefaultRoute(for: path, hasVpn: hasVpn)
         let addrs: (v4: [String], v6: [String]) = hasInternet ? LocalAddresses.read() : ([], [])
         return NetEnvInfo(
             transport: path.map { transportName(for: $0) } ?? "none",
-            hasVpn: hasInternet && vpnActive(),
+            hasVpn: hasVpn,
+            vpnDefaultRoute: vpnDefault,
             hasInternet: hasInternet,
             localV4: addrs.v4,
             localV6: addrs.v6,
@@ -143,12 +148,26 @@ enum NetEnvCollector {
         )
     }
 
+    /// True when the active VPN claims the default path (`utun`/`ipsec`/`ppp` or `.other` active
+    /// on the default `NWPath`), false when the default path remains on Wi-Fi/cellular/Ethernet
+    /// (subnet-only virtual LAN like EasyTier/Tailscale), nil when no VPN or path is active.
+    static func vpnDefaultRoute(for path: NWPath?, hasVpn: Bool) -> Bool? {
+        guard hasVpn, let path else { return nil }
+        let activeNames = path.availableInterfaces
+            .filter { path.usesInterfaceType($0.type) }
+            .map(\.name)
+        return VpnRouteClassifier.inferDefaultRoute(
+            hasVpn: hasVpn,
+            usesOtherInterface: path.usesInterfaceType(.other),
+            activeInterfaceNames: activeNames
+        )
+    }
+
     /// A scoped tunnel is a VPN hint. System services can also create utun interfaces.
     static func vpnActive() -> Bool {
         guard let settings = CFNetworkCopySystemProxySettings()?.takeRetainedValue() as? [String: Any],
               let scoped = settings["__SCOPED__"] as? [String: Any] else { return false }
-        let prefixes = ["tap", "tun", "ppp", "ipsec", "utun"]
-        return scoped.keys.contains { key in prefixes.contains { key.hasPrefix($0) } }
+        return scoped.keys.contains(where: VpnRouteClassifier.isTunnelInterfaceName)
     }
 
     /// "iPad13,4" style hardware identifier.
