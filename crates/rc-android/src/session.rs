@@ -27,6 +27,7 @@ use rc_proto::{
         CHECK_EVERY, Delivered, FRAME_LINGER, PROBE_DONE, REPORT_EVERY, RESEND_SLACK, Reorder,
     },
 };
+pub use rc_proto::proto::{GamepadState, MAX_TOUCH_CONTACTS, TouchContact, TouchFrame, TouchPhase};
 use rc_stream::{
     fec::Assembler,
     wire::{self, Ack, ProbeResult, Resend, ShardHeader, T_AUDIO, T_AUDIO_RED, T_PROBE},
@@ -666,7 +667,12 @@ impl Peer {
             vdisplay.auto_mode = 0;
         }
         let hello = Msg::Hello {
-            caps: CAN_HEVC | if cfg!(target_os = "android") { rc_proto::proto::CAN_RELATIVE_MOUSE } else { 0 },
+            caps: CAN_HEVC
+                | if cfg!(any(target_os = "android", target_os = "ios")) {
+                    rc_proto::proto::CAN_RELATIVE_MOUSE
+                } else {
+                    0
+                },
             proof: line.proof.clone(),
             quality: vs.quality,
             vdisplay,

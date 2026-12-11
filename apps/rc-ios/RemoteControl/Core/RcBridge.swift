@@ -136,6 +136,21 @@ final class RcBridge {
             let payload = Data(bytes: data, count: len)
             RcBridge.sessionMain(ctx, token: token) { $0.onRemoteClipboard(format: format, data: payload) }
         }
+        cb.on_relative_mouse = { ctx, token, active in
+            RcBridge.sessionMain(ctx, token: token) { $0.onRelativeMouse(active) }
+        }
+        cb.on_touch_capability = { ctx, token, supported in
+            RcBridge.sessionMain(ctx, token: token) { $0.onTouchCapability(supported) }
+        }
+        cb.on_gamepad_rumble = { ctx, token, slot, largeMotor, smallMotor in
+            RcBridge.sessionMain(ctx, token: token) {
+                $0.onGamepadRumble(slot: Int(slot), largeMotor: Int(largeMotor), smallMotor: Int(smallMotor))
+            }
+        }
+        cb.on_gamepad_driver_status = { ctx, token, status, error in
+            let message = RcBridge.str(error)
+            RcBridge.sessionMain(ctx, token: token) { $0.onGamepadDriverStatus(Int(status), error: message) }
+        }
         let err = RcBridge.take(rc_init(filesDir, deviceName, cb))
         return err.isEmpty ? nil : err
     }
@@ -204,6 +219,7 @@ final class RcBridge {
 
     /// `hwnd` 0 goes back to the whole desktop.
     func focusWindow(_ hwnd: UInt64) { rc_focus_window(hwnd) }
+    func moveWindowToMonitor(hwnd: UInt64, monitor: Int) { rc_move_window_to_monitor(hwnd, Int32(clamping: monitor)) }
 
     func focusWindowForPreview(_ hwnd: UInt64, sessionToken: UInt64) {
         rc_focus_window_for_preview(sessionToken, hwnd)
@@ -211,6 +227,14 @@ final class RcBridge {
 
     func finishLivePreviewFocus(sessionToken: UInt64) {
         rc_finish_live_preview_focus(sessionToken)
+    }
+
+    func setMonitorDpi(monitorId: String, dpiPercent: Int) {
+        rc_set_monitor_dpi(monitorId, UInt16(min(max(dpiPercent, 0), Int(UInt16.max))))
+    }
+
+    func setRememberMonitorDpi(id: String, enabled: Bool) {
+        rc_set_remember_monitor_dpi(id, enabled)
     }
 
     func createVirtualDisplay(id: String, followController: Bool, width: Int, height: Int,
@@ -221,8 +245,11 @@ final class RcBridge {
 
     func closeVirtualDisplay(_ id: String) { rc_close_virtual_display(id) }
     func installVirtualDisplayDriver() { rc_install_virtual_display_driver() }
+    func installGamepadDriver() { rc_install_gamepad_driver() }
     func setPrivacyScreen(_ on: Bool) { rc_set_privacy_screen(on) }
     func setAutoPrivacy(id: String, on: Bool) { rc_set_auto_privacy(id, on) }
+    func setLockOnDisconnect(id: String, enabled: Bool) { rc_set_lock_on_disconnect(id, enabled) }
+    func sendLockOnDisconnect(_ enabled: Bool) { rc_send_lock_on_disconnect(enabled) }
 
     func setQuality(fitW: Int, fitH: Int, shortSide: Int, fps: Int, kbps: Int, autoFps: Bool) {
         rc_set_quality(Int32(fitW), Int32(fitH), Int32(shortSide), Int32(fps), Int32(kbps), false, autoFps)
@@ -237,6 +264,35 @@ final class RcBridge {
 
     func mouseButton(_ button: Int, down: Bool) { rc_send_mouse_button(Int32(clamping: button), down) }
 
+    struct TouchContactInput: Equatable {
+        /// Slot index `0..<10`.
+        var id: UInt8
+        /// `1` = down, `2` = move, `3` = up, `4` = cancel.
+        var phase: UInt8
+        /// Normalized `0...1` across the streamed monitor.
+        var nx: CGFloat
+        var ny: CGFloat
+    }
+
+    /// Sends a native multi-touch frame (up to 10 contacts). An empty array cancels all touches.
+    func sendTouchFrame(_ contacts: [TouchContactInput]) {
+        if contacts.isEmpty {
+            rc_send_touch_frame(nil, 0)
+            return
+        }
+        let packed: [RcTouchContact] = contacts.prefix(10).map { c in
+            RcTouchContact(
+                id: c.id,
+                phase: c.phase,
+                x: UInt16(RcBridge.u16(c.nx)),
+                y: UInt16(RcBridge.u16(c.ny))
+            )
+        }
+        packed.withUnsafeBufferPointer { buf in
+            rc_send_touch_frame(buf.baseAddress, buf.count)
+        }
+    }
+
     /// phase：0 悬停、1 落笔、2 移动、3 抬笔、4 取消；悬停压力始终为零。
     func pen(phase: Int, _ nx: CGFloat, _ ny: CGFloat, pressure: CGFloat,
              tiltX: Int = 0, tiltY: Int = 0, flags: Int = 0) {
@@ -244,6 +300,12 @@ final class RcBridge {
         let p = Int32((normalizedPressure * 1024).rounded())
         rc_send_pen(Int32(phase), RcBridge.u16(nx), RcBridge.u16(ny), p,
                     Int32(min(max(tiltX, -90), 90)), Int32(min(max(tiltY, -90), 90)), Int32(flags))
+    }
+
+    func sendGamepadState(slot: UInt8, activeMask: UInt8, buttons: UInt16,
+                          leftTrigger: UInt8, rightTrigger: UInt8,
+                          lx: Int16, ly: Int16, rx: Int16, ry: Int16) {
+        rc_send_gamepad_state(slot, activeMask, buttons, leftTrigger, rightTrigger, lx, ly, rx, ry)
     }
 
     func wheel(_ delta: Int, horizontal: Bool) { rc_send_wheel(Int32(delta), horizontal) }

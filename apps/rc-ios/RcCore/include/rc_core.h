@@ -52,12 +52,35 @@ typedef struct RcCallbacks {
     void (*on_audio_pcm)(void *ctx, uint64_t session_token, uint32_t sample_rate, uint8_t channels, const int16_t *pcm, size_t frames);
     /// Optional. Remote clipboard payload from host (format: 1 = UTF-8 text, 2 = PNG image), borrowed for the call.
     void (*on_clipboard)(void *ctx, uint64_t session_token, uint8_t format, const uint8_t *data, size_t len);
+    /// Optional. Host toggled relative mouse (pointer lock / FPS game mode).
+    void (*on_relative_mouse)(void *ctx, uint64_t session_token, bool active);
+    /// Optional. Host advertised whether native Windows multi-touch injection is supported.
+    void (*on_touch_capability)(void *ctx, uint64_t session_token, bool supported);
+    /// Optional. Host XInput rumble motor intensities (0..=255) for gamepad slot 0..=3.
+    void (*on_gamepad_rumble)(void *ctx, uint64_t session_token, int32_t slot, int32_t large_motor, int32_t small_motor);
+    /// Optional. Virtual gamepad driver status (0 = not installed, 1 = installing, 2 = installed, 3 = failed).
+    void (*on_gamepad_driver_status)(void *ctx, uint64_t session_token, int32_t status, const char *error);
 } RcCallbacks;
 
 #ifdef __cplusplus
-static_assert(sizeof(RcCallbacks) == 25 * sizeof(void *), "Unexpected RcCallbacks layout");
+static_assert(sizeof(RcCallbacks) == 29 * sizeof(void *), "Unexpected RcCallbacks layout");
 #else
-_Static_assert(sizeof(RcCallbacks) == 25 * sizeof(void *), "Unexpected RcCallbacks layout");
+_Static_assert(sizeof(RcCallbacks) == 29 * sizeof(void *), "Unexpected RcCallbacks layout");
+#endif
+
+typedef struct RcTouchContact {
+    uint8_t id;
+    /// 1 = down, 2 = move, 3 = up, 4 = cancel.
+    uint8_t phase;
+    /// Normalized 0..65535 across the streamed monitor.
+    uint16_t x;
+    uint16_t y;
+} RcTouchContact;
+
+#ifdef __cplusplus
+static_assert(sizeof(RcTouchContact) == 6, "Unexpected RcTouchContact layout");
+#else
+_Static_assert(sizeof(RcTouchContact) == 6, "Unexpected RcTouchContact layout");
 #endif
 
 void rc_string_free(char *s);
@@ -84,8 +107,8 @@ void rc_on_foreground(void);
 /// The app went to the background: the host pauses the picture; the session ends after 3 minutes.
 void rc_on_background(void);
 /// Read-only network check; blocks a few seconds, never call it on the main thread.
-/// net_info_json: {transport, has_vpn, has_internet, local_v4[], local_v6[], device_model,
-/// android_version (the OS version), app_version}. platform: "iOS" or "iPadOS".
+/// net_info_json: {transport, has_vpn, vpn_default_route (optional bool), has_internet, local_v4[],
+/// local_v6[], device_model, android_version (the OS version), app_version}. platform: "iOS" or "iPadOS".
 /// Returns JSON {ok, level, summary, elapsed_ms, checks:[{id, level, title, value, detail}], plain_text}.
 char *rc_diagnose_network(const char *net_info_json, const char *platform);
 /// Returns JSON {"ok":bool,"kind":str,"message":str,"device_id":str|null}.
@@ -114,16 +137,22 @@ void rc_toggle_host_audio_mute(void);
 void rc_set_audio_options(bool lossless, int32_t channels);
 /// hwnd 0 returns to the entire desktop.
 void rc_focus_window(uint64_t hwnd);
+void rc_move_window_to_monitor(uint64_t hwnd, int32_t monitor);
 /// One-shot raise on the matching session; its monitor reports do not update the saved display.
 void rc_focus_window_for_preview(uint64_t session_token, uint64_t hwnd);
 /// Resume normal preference tracking after a same-capture raise has been confirmed.
 void rc_finish_live_preview_focus(uint64_t session_token);
+void rc_set_monitor_dpi(const char *monitor_id, uint16_t dpi_percent);
+void rc_set_remember_monitor_dpi(const char *id_hex, bool enabled);
 void rc_create_virtual_display(const char *id_hex, bool follow_controller, int32_t width, int32_t height,
                                int32_t hz, bool mark_has_auto, bool is_auto_kind);
 void rc_close_virtual_display(const char *id);
 void rc_install_virtual_display_driver(void);
+void rc_install_gamepad_driver(void);
 void rc_set_privacy_screen(bool on);
 void rc_set_auto_privacy(const char *id_hex, bool on);
+void rc_set_lock_on_disconnect(const char *id_hex, bool enabled);
+void rc_send_lock_on_disconnect(bool enabled);
 void rc_request_keyframe(void);
 void rc_set_quality(int32_t fit_w, int32_t fit_h, int32_t short_side, int32_t fps, int32_t kbps, bool yuv444,
                     bool auto_fps);
@@ -133,7 +162,14 @@ void rc_send_mouse_move(int32_t x, int32_t y);
 void rc_send_mouse_delta(int32_t dx, int32_t dy);
 /// button: 0 left, 1 right, 2 middle, 3/4 side.
 void rc_send_mouse_button(int32_t button, bool down);
+/// Sends a native multi-touch frame (up to 10 contacts). Pass NULL / count 0 to cancel all touches.
+void rc_send_touch_frame(const RcTouchContact *contacts, size_t count);
 void rc_send_pen(int32_t phase, int32_t x, int32_t y, int32_t pressure, int32_t tilt_x, int32_t tilt_y, int32_t flags);
+/// Sends a canonical XInput gamepad snapshot. slot: 0..=3; active_mask: 4-bit mask of active slots
+/// (0 unplugs all virtual gamepads); buttons: XInput bitmask; triggers: 0..=255; sticks: -32768..=32767.
+void rc_send_gamepad_state(uint8_t slot, uint8_t active_mask, uint16_t buttons,
+                           uint8_t left_trigger, uint8_t right_trigger,
+                           int16_t lx, int16_t ly, int16_t rx, int16_t ry);
 /// delta: 120 per notch, positive = up (or right when horizontal).
 void rc_send_wheel(int32_t delta, bool horizontal);
 /// scan: PC set 1 scan code, 0xE0xx for extended keys.

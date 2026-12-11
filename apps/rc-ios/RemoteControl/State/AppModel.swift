@@ -1729,6 +1729,14 @@ final class AppModel: ObservableObject {
             defaults.set(relayOnly, forKey: "relay_only")
         }
     }
+
+    func onRelativeMouse(_ active: Bool) {}
+
+    func onTouchCapability(_ supported: Bool) {}
+
+    func onGamepadRumble(slot: Int, largeMotor: Int, smallMotor: Int) {}
+
+    func onGamepadDriverStatus(_ status: Int, error: String) {}
 }
 
 /// Orientations the app delegate reports; changed by the ⟳ button.

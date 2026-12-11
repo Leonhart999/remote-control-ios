@@ -18,7 +18,7 @@ use std::{
 use rc_android::{
     doctor::{AndroidNetInfo, DoctorReport, Level},
     engine::{Engine, PasteResult},
-    session::Callback,
+    session::{Callback, GamepadState, MAX_TOUCH_CONTACTS, TouchContact, TouchFrame, TouchPhase},
 };
 
 /// Callback table filled in by the app. `ctx` is handed back unchanged to every function.
@@ -90,9 +90,34 @@ pub struct RcCallbacks {
     pub on_clipboard: Option<extern "C" fn(
         ctx: *mut c_void, session_token: u64, format: u8, data: *const u8, len: usize,
     )>,
+    /// Optional. Host toggled relative mouse (pointer lock / FPS game mode).
+    pub on_relative_mouse: Option<extern "C" fn(ctx: *mut c_void, session_token: u64, active: bool)>,
+    /// Optional. Host advertised whether native Windows multi-touch injection is supported.
+    pub on_touch_capability: Option<extern "C" fn(ctx: *mut c_void, session_token: u64, supported: bool)>,
+    /// Optional. Host XInput rumble motor intensities (`0..=255`) for gamepad slot `0..=3`.
+    pub on_gamepad_rumble: Option<extern "C" fn(
+        ctx: *mut c_void, session_token: u64, slot: i32, large_motor: i32, small_motor: i32,
+    )>,
+    /// Optional. Virtual gamepad driver status (`0` not installed, `1` installing, `2` installed, `3` failed).
+    pub on_gamepad_driver_status: Option<extern "C" fn(
+        ctx: *mut c_void, session_token: u64, status: i32, error: *const c_char,
+    )>,
 }
 
-const _: () = assert!(size_of::<RcCallbacks>() == 25 * size_of::<usize>());
+const _: () = assert!(size_of::<RcCallbacks>() == 29 * size_of::<usize>());
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct RcTouchContact {
+    pub id: u8,
+    /// `1` = down, `2` = move, `3` = up, `4` = cancel.
+    pub phase: u8,
+    /// Normalized `0..=65535` across the streamed monitor.
+    pub x: u16,
+    pub y: u16,
+}
+
+const _: () = assert!(size_of::<RcTouchContact>() == 6);
 
 // SAFETY: the app promises `ctx` may be used from any thread and stays valid for callbacks
 // already in flight even when the table is replaced.
@@ -291,6 +316,34 @@ impl Callback for CCallback {
             return;
         }
         callback(cb.ctx, session_token, format, data.as_ptr(), data.len());
+    }
+
+    fn on_relative_mouse(&self, session_token: u64, active: bool) {
+        let cb = self.current();
+        if let Some(callback) = cb.on_relative_mouse {
+            callback(cb.ctx, session_token, active);
+        }
+    }
+
+    fn on_touch_capability(&self, session_token: u64, supported: bool) {
+        let cb = self.current();
+        if let Some(callback) = cb.on_touch_capability {
+            callback(cb.ctx, session_token, supported);
+        }
+    }
+
+    fn on_gamepad_rumble(&self, session_token: u64, slot: i32, large_motor: i32, small_motor: i32) {
+        let cb = self.current();
+        if let Some(callback) = cb.on_gamepad_rumble {
+            callback(cb.ctx, session_token, slot, large_motor, small_motor);
+        }
+    }
+
+    fn on_gamepad_driver_status(&self, session_token: u64, status: i32, error: &str) {
+        let cb = self.current();
+        let Some(callback) = cb.on_gamepad_driver_status else { return };
+        let e = cs(error);
+        callback(cb.ctx, session_token, status, e.as_ptr());
     }
 }
 
@@ -719,6 +772,39 @@ pub extern "C" fn rc_focus_window(hwnd: u64) {
     })
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn rc_move_window_to_monitor(hwnd: u64, monitor: i32) {
+    ffi(|| (), || {
+        if let Some(eng) = get_engine() {
+            eng.move_window_to_monitor(hwnd, monitor.clamp(0, 255) as u8);
+        }
+    })
+}
+
+/// # Safety
+/// `monitor_id` must be a valid NUL-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rc_set_monitor_dpi(monitor_id: *const c_char, dpi_percent: u16) {
+    ffi(|| (), || {
+        let id = unsafe { rstr(monitor_id) };
+        if let Some(eng) = get_engine() {
+            eng.set_monitor_dpi(id, dpi_percent);
+        }
+    })
+}
+
+/// # Safety
+/// `id_hex` must be a valid NUL-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rc_set_remember_monitor_dpi(id_hex: *const c_char, enabled: bool) {
+    ffi(|| (), || {
+        let id = unsafe { rstr(id_hex) };
+        if let Some(eng) = get_engine() {
+            eng.set_remember_monitor_dpi(&id, enabled);
+        }
+    })
+}
+
 /// # Safety
 /// `id_hex` must be a valid NUL-terminated string.
 #[unsafe(no_mangle)]
@@ -802,6 +888,36 @@ pub extern "C" fn rc_send_mouse_button(button: i32, down: bool) {
     })
 }
 
+/// Sends a native multi-touch frame (up to 10 contacts). Pass null / `count == 0` to cancel all touches.
+///
+/// # Safety
+/// When `count > 0`, `contacts` must point to at least `count` readable [`RcTouchContact`] values.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rc_send_touch_frame(contacts: *const RcTouchContact, count: usize) {
+    ffi(|| (), || {
+        if count > MAX_TOUCH_CONTACTS {
+            return;
+        }
+        let parsed = if count == 0 {
+            Vec::new()
+        } else {
+            if contacts.is_null() {
+                return;
+            }
+            let slice = unsafe { std::slice::from_raw_parts(contacts, count) };
+            let mut out = Vec::with_capacity(slice.len());
+            for c in slice {
+                let Ok(phase) = TouchPhase::try_from(c.phase) else { return };
+                out.push(TouchContact { id: c.id, phase, x: c.x, y: c.y });
+            }
+            out
+        };
+        if let (Ok(frame), Some(eng)) = (TouchFrame::new(parsed), get_engine()) {
+            eng.send_touch_frame(frame);
+        }
+    })
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn rc_send_pen(phase: i32, x: i32, y: i32, pressure: i32, tilt_x: i32, tilt_y: i32, flags: i32) {
     ffi(|| (), || {
@@ -815,6 +931,36 @@ pub extern "C" fn rc_send_pen(phase: i32, x: i32, y: i32, pressure: i32, tilt_x:
                 tilt_y.clamp(-90, 90) as i8,
                 flags.clamp(0, 255) as u8,
             );
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn rc_send_gamepad_state(
+    slot: u8,
+    active_mask: u8,
+    buttons: u16,
+    left_trigger: u8,
+    right_trigger: u8,
+    lx: i16,
+    ly: i16,
+    rx: i16,
+    ry: i16,
+) {
+    ffi(|| (), || {
+        if let Some(eng) = get_engine() {
+            eng.send_gamepad_state(GamepadState {
+                slot: slot.min(3),
+                active_mask: active_mask & 0x0F,
+                buttons,
+                lt: left_trigger,
+                rt: right_trigger,
+                lx,
+                ly,
+                rx,
+                ry,
+            });
         }
     })
 }
@@ -923,8 +1069,22 @@ pub unsafe extern "C" fn rc_set_auto_privacy(id_hex: *const c_char, on: bool) {
     })
 }
 
+/// # Safety
+/// `id_hex` must be a valid NUL-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rc_set_lock_on_disconnect(id_hex: *const c_char, enabled: bool) {
+    ffi(|| (), || {
+        let id = unsafe { rstr(id_hex) };
+        if let Some(eng) = get_engine() {
+            eng.set_lock_on_disconnect(&id, enabled);
+        }
+    })
+}
+
 engine_call!(rc_install_virtual_display_driver() => install_virtual_display_driver);
+engine_call!(rc_install_gamepad_driver() => install_gamepad_driver);
 engine_call!(rc_set_privacy_screen(on: bool) => set_privacy_screen);
+engine_call!(rc_send_lock_on_disconnect(enabled: bool) => send_lock_on_disconnect);
 engine_call!(rc_set_audio_device_rate(rate_hz: i32) => set_audio_device_rate);
 engine_call!(rc_toggle_audio_enabled() => toggle_audio_enabled);
 engine_call!(rc_set_audio_volume(volume: i32, commit: bool) => set_audio_volume);
@@ -972,6 +1132,10 @@ mod tests {
             offset_of!(RcCallbacks, on_video_frame),
             offset_of!(RcCallbacks, on_audio_pcm),
             offset_of!(RcCallbacks, on_clipboard),
+            offset_of!(RcCallbacks, on_relative_mouse),
+            offset_of!(RcCallbacks, on_touch_capability),
+            offset_of!(RcCallbacks, on_gamepad_rumble),
+            offset_of!(RcCallbacks, on_gamepad_driver_status),
         ];
         for (index, offset) in offsets.into_iter().enumerate() {
             assert_eq!(offset, index * size_of::<usize>());
@@ -1080,6 +1244,10 @@ mod tests {
             on_video_frame,
             on_audio_pcm: None,
             on_clipboard: None,
+            on_relative_mouse: None,
+            on_touch_capability: None,
+            on_gamepad_rumble: None,
+            on_gamepad_driver_status: None,
         };
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
