@@ -37,14 +37,16 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, anyhow};
+use std::collections::HashMap;
+use anyhow::{Context, Result, anyhow, bail};
 use iroh::{Endpoint, EndpointId, RelayConfig, RelayUrl, SecretKey, Watcher, endpoint::Connection};
 use rc_ident::{
+    batch_code::BatchCode,
     conn_code::{ConnCode, Find},
     relay_code::RelayCode,
 };
 use rc_relay::api::{Guest, Invite, Kind as GuestKind, Refusal};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
 
 use crate::{
     consent::{self, Answer, Kind},
@@ -97,6 +99,37 @@ pub enum Status {
     Refused(u8),
 }
 
+/// Smooth samples only while the same path stays selected on this meet
+/// connection. Zero in the snapshot means "no RTT measurement".
+#[derive(Default)]
+struct MeetRtt {
+    route: Option<(iroh::endpoint::PathId, PathKind)>,
+    filter: net::FastRtt,
+}
+
+impl MeetRtt {
+    fn reset(&mut self) {
+        self.route = None;
+        self.filter.reset();
+    }
+
+    fn sample(&mut self, sample: Option<(iroh::endpoint::PathId, PathKind, f64)>) -> (PathKind, f64) {
+        let Some((id, kind, ms)) = sample else {
+            self.reset();
+            return (PathKind::None, 0.0);
+        };
+        if !ms.is_finite() || ms <= 0.0 {
+            self.reset();
+            return (kind, 0.0);
+        }
+        if self.route != Some((id, kind)) {
+            self.filter.reset();
+            self.route = Some((id, kind));
+        }
+        (kind, self.filter.push(ms))
+    }
+}
+
 struct Peer {
     /// What it calls itself.
     name: String,
@@ -114,8 +147,12 @@ struct Peer {
     /// The direct address it was last connected at, either way: tried too,
     /// e.g. after this computer's endpoint changed ports (`renew`).
     reached_at: Option<SocketAddr>,
+    /// Remote hints from a saved peer's current authenticated Meet, never written to Store.
+    wan_hints: Option<MeetWanHints>,
+    // Observed on independent viewer sockets, not validated by this node.
+    view_hints: Vec<(SocketAddr, Instant)>,
     status: Status,
-    rtt_filter: net::FastRtt,
+    rtt_filter: MeetRtt,
     /// When the current meet connection came up.
     since: Option<Instant>,
     conn: Option<Connection>,
@@ -136,6 +173,8 @@ struct Peer {
     phone: bool,
     /// Hardware form factor (`proto::FORM_*`), from hello/welcome or LAN discovery.
     form: u8,
+    /// App version reported in the peer's last hello or welcome (empty for older peers).
+    version: String,
     /// When its newest own meet connection to this computer was welcomed:
     /// one later than the last answer on this computer's connection means it
     /// may have given that one up (`talk`).
@@ -143,6 +182,9 @@ struct Peer {
     /// Last time we redialed a public-only lobby connection to move onto the
     /// peer's self-hosted relay.
     last_relay_upgrade: Option<Instant>,
+    /// Last time LAN discovery kicked `peer_loop` to upgrade a relay-only
+    /// (e.g. incoming server-side) lobby connection onto LAN direct.
+    last_lan_upgrade: Option<Instant>,
 }
 
 /// A meet connection that only holds a path through a device's self-hosted
@@ -167,8 +209,10 @@ impl Peer {
             invite: None,
             home: Vec::new(),
             reached_at: None,
+            wan_hints: None,
+            view_hints: Vec::new(),
             status: Status::Checking,
-            rtt_filter: net::FastRtt::default(),
+            rtt_filter: MeetRtt::default(),
             since: None,
             conn: None,
             wake: Arc::new(Notify::new()),
@@ -181,8 +225,10 @@ impl Peer {
             redial: 0,
             phone: false,
             form: proto::FORM_UNKNOWN,
+            version: String::new(),
             called: None,
             last_relay_upgrade: None,
+            last_lan_upgrade: None,
         }
     }
 
@@ -197,6 +243,56 @@ impl Peer {
     fn lan_active(&self) -> bool {
         self.on_lan() || self.on_lan_conn()
     }
+}
+
+// Refreshed by the normal ten-second hello. A stale or replaced Meet is never a source.
+const MEET_WAN_HINT_TTL: Duration = Duration::from_secs(30);
+pub(crate) const VIEW_HINT_TTL: Duration = Duration::from_secs(120);
+
+struct MeetWanHints {
+    source: iroh::endpoint::WeakConnectionHandle,
+    received: Instant,
+    last_probe: Option<(Instant, Vec<SocketAddr>)>,
+    addrs: Vec<SocketAddr>,
+}
+
+fn public_wan_socket(a: SocketAddr) -> bool {
+    a.port() != 0 && match a {
+        SocketAddr::V4(sa) => {
+            let ip = sa.ip();
+            !ip.is_private() && !ip.is_loopback() && !ip.is_link_local() && !ip.is_documentation()
+                && !matches!(ip.octets(), [0 | 224..=255, ..] | [100, 64..=127, ..] | [192, 0, 0, _]
+                    | [192, 88, 99, _] | [198, 18..=19, ..])
+        }
+        SocketAddr::V6(sa) => {
+            let s = sa.ip().segments();
+            sa.scope_id() == 0 && net::is_public_v6(sa.ip())
+                && !matches!((s[0], s[1]), (0x2001, 0..=0x1ff | 0xdb8) | (0x2002, _) | (0x3fff, 0..=0xfff))
+        }
+    }
+}
+
+fn bounded_wan_candidates(addrs: impl IntoIterator<Item = SocketAddr>) -> Vec<SocketAddr> {
+    let mut out = Vec::new();
+    for a in addrs {
+        if public_wan_socket(a) && !out.contains(&a) {
+            out.push(a);
+            if out.len() == proto::MAX_MEET_WAN_CANDIDATES { break; }
+        }
+    }
+    out
+}
+
+fn fresh_wan_hints<'a>(st: &'a St, id: &EndpointId) -> Option<&'a [SocketAddr]> {
+    let d = st.store.get(id).filter(|d| !d.tell)?;
+    let p = st.peers.get(id)?;
+    let h = p.wan_hints.as_ref()?;
+    let active = p.conn.as_ref()?;
+    let source = h.source.upgrade()?;
+    (h.received.elapsed() < MEET_WAN_HINT_TTL && source.stable_id() == active.stable_id()
+        && active.remote_id() == *id && active.close_reason().is_none()
+        && h.addrs.iter().all(|a| d.addrs.iter().any(|s| s.ip() == a.ip())))
+        .then_some(h.addrs.as_slice())
 }
 
 fn is_lan_conn(c: &Connection) -> bool {
@@ -240,6 +336,8 @@ struct St {
     store: Store,
     peers: BTreeMap<EndpointId, Peer>,
     codes: Vec<Issued>,
+    batch: Option<crate::batch::ActiveBatch>,
+    pending_enrolls: crate::batch::PendingEnrolls,
     /// The confirmation popup is up, for this device.
     asking: Option<String>,
     hosting: Option<Hosting>,
@@ -280,6 +378,7 @@ struct Shared {
     detoured: std::sync::atomic::AtomicBool,
     /// Meet connections open in either direction, to say goodbye on.
     meets: Mutex<Vec<Connection>>,
+    lan_visibility: watch::Sender<bool>,
     st: Mutex<St>,
     repaint: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
     rt: tokio::runtime::Handle,
@@ -306,6 +405,10 @@ struct Shared {
     vdisplay: Option<crate::vdisplay::VirtualDisplayManager>,
     /// Host privacy screen controller (exclusive virtual display + physical displays off).
     privacy: crate::privacy::PrivacyController,
+    /// Local loopback proxy for pooled `rc/term/1` CLI connections (`(addr, token)`).
+    term_proxy: Mutex<Option<(SocketAddr, [u8; 32])>>,
+    /// Pooled outbound `rc/term/1` QUIC connections keyed by target device, with last-used timestamp.
+    term_pool: Arc<tokio::sync::Mutex<HashMap<EndpointId, (Connection, Instant)>>>,
 }
 
 #[derive(Clone)]
@@ -346,9 +449,9 @@ const PATH_LOG_WAIT: Duration = Duration::from_secs(1);
 /// kills its helper 3 s after asking it to stop).
 const GOODBYE_RELAYS_WAIT: Duration = Duration::from_millis(1000);
 const GOODBYE_BUDGET: Duration = Duration::from_millis(2500);
-/// Handing off: the endpoint's close gets this long before the device key is
-/// free for the service's helper (it waits 10 s for it).
-const HANDOFF_CLOSE_WAIT: Duration = Duration::from_secs(3);
+/// Handing off: kept strictly below `goaway::GRACE` (2 s) and `service::STOP_WAIT`
+/// (3 s) so `WM_ENDSESSION` logoff handoffs finish before Windows terminates the helper.
+const HANDOFF_CLOSE_WAIT: Duration = Duration::from_millis(1500);
 const CONNECT_WAIT: Duration = Duration::from_secs(10);
 /// Connected only through a public relay for this long: "cannot get through".
 const UNREACHABLE_AFTER: Duration = Duration::from_secs(10);
@@ -358,6 +461,9 @@ const RELAY_UPGRADE_AFTER: Duration = Duration::from_secs(3);
 /// Cooldown before upgrading a public-only lobby connection to the peer's
 /// self-hosted relay.
 const RELAY_UPGRADE_COOLDOWN: Duration = Duration::from_secs(20);
+/// Cooldown before LAN discovery wakes `peer_loop` again to upgrade a
+/// relay-only / server-side lobby connection onto LAN direct.
+const LAN_UPGRADE_COOLDOWN: Duration = Duration::from_secs(20);
 const CODE_LIFETIME: Duration = Duration::from_secs(3600);
 /// Expired codes are kept this long to tell their users so.
 const CODE_KEEP: Duration = Duration::from_secs(24 * 3600);
@@ -532,12 +638,9 @@ impl Shared {
         (!self.opts.service && st.lobby_window.is_none()) || st.lobby_seen.is_some_and(|t| t.elapsed() < LOBBY_GONE)
     }
 
-    /// Whether devices met on the LAN (not listed) are welcome: always while
-    /// "visible on the LAN" is on, so a new phone finds this computer and can ask
-    /// to connect even with the lobby in the tray; otherwise only while the lobby
-    /// shows. Devices met with a code stay tied to the lobby window.
+    /// Opening the lobby does not opt in to automatic discovery of strangers.
     fn lan_open(&self, st: &St) -> bool {
-        st.settings.lan_visible || self.lobby_open(st)
+        st.settings.lan_visible
     }
 
     /// Acts on the lobby window opening or closing (or going to the tray).
@@ -644,7 +747,7 @@ impl Shared {
         if self.is_stopped() {
             return false;
         }
-        if st.store.devices.iter().any(|d| d.id == *id) {
+        if st.store.devices.iter().any(|d| d.id == *id) || st.pending_enrolls.entries.contains_key(id) {
             return true;
         }
         let Some(p) = st.peers.get(id) else { return false };
@@ -680,6 +783,21 @@ impl Shared {
     /// Another relay in use voids the connection codes not used yet: they
     /// point at where this computer no longer is.
     fn settings_changed(&self, st: &mut St, before: net::Relays) {
+        let visible = self.lan_open(st);
+        let toggled = self.lan_visibility.send_if_modified(|old| {
+            if *old == visible { return false; }
+            *old = visible;
+            true
+        });
+        if toggled && !visible {
+            let closed = clear_lan_discovery_peers(&mut st.peers, &st.store, &st.pending_enrolls);
+            for conn in self.meets.lock().unwrap().iter() {
+                if closed.contains(&conn.remote_id()) {
+                    // This is only the lobby connection, not an authorized remote session.
+                    conn.close(0u32.into(), b"lan discovery disabled");
+                }
+            }
+        }
         if let Err(e) = st.settings.save(&store::settings_path(&self.opts.key)) {
             let prefix = crate::i18n::tr("设置保存失败：", "Failed to save settings: ");
             let msg = format!("{prefix}{e:#}");
@@ -725,8 +843,9 @@ impl Shared {
 
     /// Removes `id` from the device list or active temporary peers and tells
     /// it to forget this computer too.
-    fn drop_guest(self: &Arc<Self>, id: EndpointId, why: &str) -> bool {
+    fn drop_guest(self: &Arc<Self>, id: EndpointId, why: &str) -> Result<bool> {
         let mut st = self.st.lock().unwrap();
+        let cancelled = self.clear_pending(&mut st, &id)?;
         let deleted = if st.store.forget(&id) {
             log!("{why}: deleted {} from the device list", id.fmt_short());
             true
@@ -742,6 +861,7 @@ impl Shared {
         if deleted {
             self.save(&mut st);
             if let Some(p) = st.peers.get_mut(&id) {
+                p.wan_hints = None;
                 p.met = None;
                 p.token = None;
                 p.invite = None;
@@ -758,7 +878,7 @@ impl Shared {
             }
             self.ensure(&mut st, id);
         }
-        deleted
+        Ok(deleted || cancelled)
     }
 
     /// Replaces this computer's guest list on `relay` (its addresses),
@@ -911,7 +1031,8 @@ impl Shared {
     fn dial_plan(&self, st: &St, id: &EndpointId, round: u32) -> (Vec<SocketAddr>, Vec<RelayUrl>) {
         let p = st.peers.get(id);
         let d = st.store.devices.iter().find(|d| d.id == *id);
-        let mut addrs: Vec<SocketAddr> = Vec::new();
+        let pending = st.pending_enrolls.code(id);
+        let mut addrs: Vec<SocketAddr> = pending.map(|c| c.addrs.clone()).unwrap_or_default();
         if let Some(p) = p {
             if let Some((a, _)) = p.lan.filter(|_| p.on_lan()) {
                 addrs.push(a);
@@ -925,12 +1046,19 @@ impl Shared {
         let mut seen = BTreeSet::new();
         addrs.retain(|a| seen.insert(*a));
         // A LAN-only temporary peer stays on the LAN; never dial it via relays.
-        if d.is_none() && p.is_some_and(|p| p.met == Some(Met::Lan)) {
+        if pending.is_none() && d.is_none() && p.is_some_and(|p| p.met == Some(Met::Lan)) {
             addrs.retain(|a| net::is_lan(a.ip()));
             return (addrs, Vec::new());
         }
         let public_ok = st.settings.public_relays;
         let mut relays: Vec<RelayUrl> = Vec::new();
+        if let Some(c) = pending {
+            match &c.find {
+                Find::Relay(urls) => relays.extend(urls.iter().filter(|u| public_ok || net::public_index(u).is_none()).cloned()),
+                Find::Public(n) if public_ok => relays.extend(net::public_relay(*n)),
+                _ => {}
+            }
+        }
         let home: Vec<RelayUrl> = match p.map(|p| &p.home).filter(|h| !h.is_empty()) {
             Some(h) => h.clone(),
             None => d.map(|d| d.relays.clone()).unwrap_or_default(),
@@ -1071,10 +1199,16 @@ impl Shared {
                     st.asking = Some(name.clone());
                     let sh = Arc::clone(self);
                     let req_name = name.clone();
+                    let mut visibility = st.peers.get(&from).filter(|p| p.met == Some(Met::Lan))
+                        .map(|_| self.lan_visibility.subscribe());
                     self.rt.spawn(async move {
                         let mut asking = consent::ask(&req_name, Kind::Remember, ASK_WAIT);
                         let answer = tokio::select! {
                             a = &mut asking.rx => a.unwrap_or(Answer::Cancelled),
+                            _ = lan_visibility_changed(&mut visibility) => {
+                                asking.cancel();
+                                Answer::Cancelled
+                            }
                             _ = tokio::time::sleep(ASK_WAIT + Duration::from_secs(2)) => {
                                 asking.cancel();
                                 Answer::NoAnswer
@@ -1086,19 +1220,22 @@ impl Shared {
                             if st.asking.as_deref() == Some(req_name.as_str()) {
                                 st.asking = None;
                             }
-                            let still_pending =
-                                st.store.get(&from).is_none() && st.peers.get(&from).is_some_and(|p| p.ask == Ask::In);
+                            let still_pending = !lan_consent_expired(st.settings.lan_visible, visibility.as_ref())
+                                && st.store.get(&from).is_none() && st.peers.get(&from).is_some_and(|p| p.ask == Ask::In);
                             if still_pending {
                                 match answer {
                                     Answer::Allow => sh.befriend(&mut st, from, true),
-                                    Answer::Deny | Answer::NoAnswer => {
+                                    Answer::Deny => {
                                         if let Some(p) = st.peers.get_mut(&from) {
                                             p.ask = Ask::None;
                                             p.say_no = true;
                                         }
                                         sh.ensure(&mut st, from);
                                     }
-                                    Answer::Cancelled => {}
+                                    // Timeout / missed popup: keep `Ask::In` pending for the lobby
+                                    // UI without sending EVENT_NO, so batch-deployed hosts are not
+                                    // rejected when nobody is at the controller screen.
+                                    Answer::NoAnswer | Answer::Cancelled => {}
                                 }
                             }
                         }
@@ -1110,7 +1247,23 @@ impl Shared {
                 if let Some(p) = st.peers.get_mut(&from) {
                     p.ask = Ask::None;
                 }
-                if ask == Ask::Out || listed {
+                if let Some(p) = st.peers.get_mut(&from) { p.wan_hints = None; }
+                let auto_allowed = st.store.get(&from).is_some_and(|d| d.auto_accept);
+                if auto_allowed {
+                    // Preserve pre-authorized ("My PC" / deploy.toml `allow`) entries
+                    // even if the peer declined a remember prompt; only stop pushing
+                    // EVENT_REMEMBER. Explicit removal still goes through revoke/forget.
+                    if let Some(d) = st.store.get_mut(&from)
+                        && d.tell
+                    {
+                        d.tell = false;
+                        self.save(st);
+                    }
+                    log!(
+                        "{} ({name}) declined remember prompt; keeping local auto-accept authorization",
+                        from.fmt_short()
+                    );
+                } else if ask == Ask::Out || listed {
                     log!("{} ({name}) did not agree to remember each other", from.fmt_short());
                     if listed && st.store.remove(&from) {
                         self.save(st);
@@ -1133,6 +1286,7 @@ impl Shared {
                     had |= p.met.is_some();
                     p.lan = None;
                     p.met = None;
+                    p.wan_hints = None;
                     p.ask = Ask::None;
                     p.say_no = false;
                     p.wake.notify_one();
@@ -1150,7 +1304,94 @@ impl Shared {
         }
     }
 
+    fn local_meet_wan(&self, st: &St, id: &EndpointId, regular: bool) -> Vec<SocketAddr> {
+        if !regular || st.store.get(id).is_none_or(|d| d.tell) { return Vec::new(); }
+        let ep = self.ep();
+        let addr = ep.addr();
+        let report = ep.net_report().get();
+        // Prefer current QAD mappings, not a stale report after a network change.
+        let observed = report.as_ref().into_iter().flat_map(|r| {
+            [r.global_v4.map(SocketAddr::V4), r.global_v6.map(SocketAddr::V6)].into_iter().flatten()
+        }).filter(|sa| addr.ip_addrs().any(|current| current == sa));
+        bounded_wan_candidates(observed.chain(addr.ip_addrs().copied()))
+    }
+
+    /// Only a port refresh, never a license to try a new WAN IP. A listed
+    /// entry can include a user-supplied address, not only validated paths.
+    fn receive_meet_wan(&self, st: &mut St, conn: &Connection, advertised: Vec<SocketAddr>) {
+        let id = conn.remote_id();
+        let Some(device) = st.store.get(&id).filter(|d| !d.tell) else { return };
+        let Some(p) = st.peers.get_mut(&id) else { return };
+        if conn.close_reason().is_some() || p.conn.as_ref().is_some_and(|other|
+            other.stable_id() != conn.stable_id() && other.close_reason().is_none()) {
+            return;
+        }
+        let addrs = bounded_wan_candidates(advertised.into_iter()
+            .filter(|a| device.addrs.iter().any(|old| old.ip() == a.ip())));
+        let old = p.wan_hints.as_ref().filter(|h|
+            h.source.upgrade().is_some_and(|c| c.stable_id() == conn.stable_id()));
+        if old.is_none() && addrs.is_empty() { return; }
+        // Track the actual probe, not just the last hello: if a new mapping arrived
+        // during cooldown or before Public was selected, the next hello can still try it.
+        let mut last_probe = old.and_then(|h| h.last_probe.clone());
+        if !addrs.is_empty() && conn.side().is_client()
+            && last_probe.as_ref().is_none_or(|(t, tried)| t.elapsed() >= Duration::from_secs(3) && *tried != addrs)
+            && net::selected_path_kind_rtt(conn).0 == PathKind::Public && !net::has_direct_path(conn)
+        {
+            let ep = self.ep();
+            for &a in &addrs { ep.try_direct_addr(id, a); }
+            last_probe = Some((Instant::now(), addrs.clone()));
+        }
+        p.wan_hints = Some(MeetWanHints { source: conn.weak_handle(), received: Instant::now(), last_probe, addrs });
+    }
+
+    fn clear_pending(&self, st: &mut St, id: &EndpointId) -> Result<bool> {
+        if !st.pending_enrolls.entries.contains_key(id) { return Ok(false); }
+        let mut next = st.pending_enrolls.clone();
+        next.remove(id);
+        next.save(&crate::batch::pending_path(&self.opts.key))?;
+        st.pending_enrolls = next;
+        Ok(true)
+    }
+
+    // Only called for the authenticated reply to the exact BatchEnroll request.
+    fn confirm_pending(&self, st: &mut St, id: EndpointId) -> Result<()> {
+        let code = st.pending_enrolls.code(&id).context("no pending enrollment")?;
+        let addrs = code.addrs.clone();
+        let relays: Vec<RelayUrl> = match &code.find {
+            Find::Relay(urls) => urls.iter().filter(|u| st.settings.public_relays || net::public_index(u).is_none()).cloned().collect(),
+            Find::Public(n) if st.settings.public_relays => net::public_relay(*n).into_iter().collect(),
+            _ => vec![],
+        };
+        let previous = st.store.devices.iter().find(|d| d.id == id).cloned();
+        let d = st.store.add(id);
+        d.auto_accept = true;
+        d.tell = false;
+        for a in addrs { if !d.addrs.contains(&a) { d.addrs.push(a); } }
+        for u in relays { if !d.relays.contains(&u) { d.relays.push(u); } }
+        if let Err(e) = st.store.save() {
+            st.store.remove(&id);
+            if let Some(d) = previous { st.store.devices.push(d); }
+            return Err(e);
+        }
+        self.clear_pending(st, &id)?;
+        Ok(())
+    }
+
     fn hello(&self, st: &St, id: &EndpointId) -> (Msg, u8) {
+        if let Some(token) = st.pending_enrolls.get(id) {
+            return (
+                Msg::BatchEnroll {
+                    name: st.settings.shown_name(),
+                    home: url_list(&self.home_list(st)),
+                    token,
+                    platform: proto::PLATFORM_PC,
+                    form: discovery::local_device_form(),
+                    version: crate::update::APP_VERSION.to_string(),
+                },
+                meet::EVENT_NONE,
+            );
+        }
         let event = self.wish(st, id);
         let home = url_list(&self.home_list(st));
         let token = st.peers.get(id).and_then(|p| p.token);
@@ -1162,6 +1403,8 @@ impl Shared {
                 event,
                 platform: proto::PLATFORM_PC,
                 form: discovery::local_device_form(),
+                version: crate::update::APP_VERSION.to_string(),
+                direct_wan_candidates: self.local_meet_wan(st, id, event == meet::EVENT_NONE && token.is_none()),
             },
             event,
         )
@@ -1171,11 +1414,10 @@ impl Shared {
     fn path_status(&self, st: &mut St, id: &EndpointId) {
         let Some(p) = st.peers.get_mut(id) else { return };
         let Some(conn) = &p.conn else { return };
-        let (kind, rtt) = net::selected_path_kind_rtt(conn);
+        let (kind, shown_rtt) = p.rtt_filter.sample(net::selected_path_sample(conn));
         let stuck = kind == PathKind::Public
             && !net::has_direct_path(conn)
             && p.since.is_some_and(|t| t.elapsed() > UNREACHABLE_AFTER);
-        let shown_rtt = p.rtt_filter.push(rtt);
         p.status = if stuck { Status::Unreachable } else { Status::Online { rtt_ms: shown_rtt, path: kind } };
         let direct = net::direct_addr(conn);
         if direct.is_some() {
@@ -1203,6 +1445,7 @@ impl Shared {
             changed = true;
         }
         if let Some(p) = st.peers.get_mut(id) {
+            p.view_hints.clear();
             if p.reached_at.take().is_some() {
                 changed = true;
             }
@@ -1219,7 +1462,7 @@ impl Shared {
 
     /// `event`: where this computer stands in its list (see `heard`).
     #[allow(clippy::too_many_arguments)]
-    fn welcomed(self: &Arc<Self>, st: &mut St, id: &EndpointId, conn: &Connection, name: String, home: String, sent: u8, event: u8, platform: u8, form: u8) {
+    fn welcomed(self: &Arc<Self>, st: &mut St, id: &EndpointId, conn: &Connection, name: String, home: String, sent: u8, event: u8, platform: u8, form: u8, version: String) {
         if sent == meet::EVENT_FORGET {
             // Re-added (e.g. a freshly pasted connection code) while this delete
             // was in flight: keep the new peer state intact.
@@ -1252,8 +1495,12 @@ impl Shared {
             if !home.is_empty() {
                 p.home = home.clone();
             }
+            if !version.is_empty() {
+                p.version = version;
+            }
             if p.conn.as_ref().is_none_or(|c| c.stable_id() != conn.stable_id()) {
                 p.conn = Some(conn.clone());
+                p.rtt_filter.reset();
                 p.since = Some(Instant::now());
             }
         }
@@ -1321,6 +1568,10 @@ impl Shared {
                     }
                 }
             }
+            meet::REFUSE_BATCH_EXPIRED | meet::REFUSE_BATCH_FULL | meet::REFUSE_BATCH_INVALID => {
+                let prefix = crate::i18n::tr("批量注册失败：", "Batch enrollment failed: ");
+                self.notice(st, format!("{prefix}{}", meet::refusal_text(reason)));
+            }
             _ => {
                 if st.store.get(id).is_none()
                     && let Some(p) = st.peers.get_mut(id)
@@ -1350,17 +1601,26 @@ impl Shared {
 
     /// The answer to a hello from `from` (see `meet`).
     #[allow(clippy::too_many_arguments)]
-    fn on_hi(self: &Arc<Self>, from: EndpointId, conn: &Connection, name: String, home: String, token: Option<[u8; 8]>, event: u8, platform: u8, form: u8) -> Msg {
+    fn on_hi(self: &Arc<Self>, from: EndpointId, conn: &Connection, name: String, home: String, token: Option<[u8; 8]>, event: u8, platform: u8, form: u8, version: String, direct_wan_candidates: Vec<SocketAddr>) -> Msg {
         let mut st = self.st.lock().unwrap();
+        // Capture the trust state before heard() can add a device. No disclosure on pairing,
+        // forgetting or refusal, even if the response itself says EVENT_NONE.
+        let regular = event == meet::EVENT_NONE && token.is_none() && conn.remote_id() == from
+            && st.store.get(&from).is_some_and(|d| !d.tell);
         let welcome = |st: &St, event: u8| Msg::MeetWelcome {
             name: st.settings.shown_name(),
             home: url_list(&self.home_list(st)),
             event,
             platform: proto::PLATFORM_PC,
             form: discovery::local_device_form(),
+            version: crate::update::APP_VERSION.to_string(),
+            direct_wan_candidates: self.local_meet_wan(st, &from, regular && event == meet::EVENT_NONE),
         };
         let name = clean(&name);
         if event == meet::EVENT_FORGET && token.is_none() {
+            if !self.lan_open(&st) && !self.knows(&st, &from) && !st.store.is_forgotten(&from) {
+                return Msg::MeetRefuse { reason: meet::REFUSE_UNKNOWN };
+            }
             log!("{} deleted this computer: deleting it too", from.fmt_short());
             let shown = self.shown_name(&st, &from);
             let mut had = st.store.get(&from).is_some();
@@ -1372,6 +1632,7 @@ impl Shared {
                 had |= p.met.is_some();
                 p.lan = None;
                 p.met = None;
+                p.wan_hints = None;
                 p.ask = Ask::None;
                 p.say_no = false;
                 // Its own connection ends now, not at its next status round.
@@ -1450,6 +1711,9 @@ impl Shared {
             if !h.is_empty() {
                 p.home = h;
             }
+            if !version.is_empty() {
+                p.version = version;
+            }
         }
         self.said_platform(&mut st, &from, platform, form);
         self.heard(&mut st, from, event);
@@ -1464,10 +1728,94 @@ impl Shared {
         {
             p.say_no = false;
         }
+        if regular && mine == meet::EVENT_NONE {
+            self.receive_meet_wan(&mut st, conn, direct_wan_candidates);
+        }
         let w = welcome(&st, mine);
         drop(st);
         self.changed();
         w
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn on_batch_enroll(
+        self: &Arc<Self>,
+        from: EndpointId,
+        name: String,
+        home: String,
+        token: [u8; 16],
+        platform: u8,
+        form: u8,
+        version: String,
+    ) -> Result<Msg> {
+        let mut st = self.st.lock().unwrap();
+        let clean_name = clean(&name);
+        let refuse = |reason| Ok(Msg::MeetRefuse { reason });
+        if from == self.me || st.store.is_forgotten(&from) {
+            return refuse(meet::REFUSE_BATCH_INVALID);
+        }
+        let path = crate::batch::batch_path(&self.opts.key);
+        let recover_listed = st.batch.as_ref().and_then(|b| b.in_flight).is_some_and(|id| st.store.get(&id).is_some());
+        let known = st.store.get(&from).is_some();
+        let Some(batch) = st.batch.as_mut() else { return refuse(meet::REFUSE_BATCH_INVALID) };
+        batch.reconcile(&path, recover_listed)?;
+        let newly_enrolled = match batch.try_redeem(from, &token, rc_ident::proof::unix_now()) {
+            Ok(false) if !known => return refuse(meet::REFUSE_BATCH_INVALID), // deleted after successful enrollment
+            Ok(newly) => newly,
+            Err(reason) => return refuse(reason),
+        };
+        if newly_enrolled {
+            batch.in_flight = Some(from);
+            if let Err(e) = batch.save(&path) {
+                batch.enrolled.pop();
+                batch.in_flight = None;
+                return Err(e);
+            }
+        }
+        let home_urls = relay_urls(&home);
+        let previous = st.store.get(&from).cloned();
+        let d = st.store.add(from); // new devices require consent; do not overwrite existing manual grants or nicknames
+        if d.name.is_empty() { d.name.clone_from(&clean_name); }
+        if !home_urls.is_empty() { d.relays.clone_from(&home_urls); }
+        if previous.as_ref() != Some(d)
+            && let Err(e) = st.store.save()
+        {
+            st.store.remove(&from);
+            if let Some(d) = previous { st.store.devices.push(d); }
+            return Err(e); // no ACK: the journal repairs the incomplete reservation on the next attempt
+        }
+        if let Some(batch) = st.batch.as_mut() { batch.reconcile(&path, true)?; }
+        {
+            let p = st.peers.entry(from).or_insert_with(Peer::new);
+            if !clean_name.is_empty() {
+                p.name = clean_name.clone();
+            }
+            if !home_urls.is_empty() {
+                p.home = home_urls;
+            }
+            if !version.is_empty() {
+                p.version = version;
+            }
+            p.ask = Ask::None;
+            p.say_no = false;
+        }
+        self.said_platform(&mut st, &from, platform, form);
+        if st.peers.get(&from).is_none_or(|p| !p.running || p.conn.is_none()) {
+            self.ensure(&mut st, from);
+        }
+        log!("{} ({clean_name}) batch-enrolled (newly={newly_enrolled})", from.fmt_short());
+        let w = Msg::MeetWelcome {
+            name: st.settings.shown_name(),
+            home: url_list(&self.home_list(&st)),
+            event: meet::EVENT_NONE,
+            platform: proto::PLATFORM_PC,
+            form: discovery::local_device_form(),
+            version: crate::update::APP_VERSION.to_string(),
+            direct_wan_candidates: Vec::new(),
+        };
+        drop(st);
+        self.changed();
+        Ok(w)
     }
 }
 
@@ -1711,14 +2059,23 @@ impl Node {
             }
             codes = h.codes;
             handoff_host = h.hosting.map(|(id, name, rem)| (id, name, Instant::now() + Duration::from_secs(rem)));
-            lobby_seen = Some(Instant::now());
-            lobby_was_open = true;
+            if !peers.is_empty() || !codes.is_empty() {
+                lobby_seen = Some(Instant::now());
+                lobby_was_open = true;
+            }
         }
+        let batch_path = crate::batch::batch_path(&opts.key);
+        let batch = crate::batch::ActiveBatch::load(&batch_path).filter(|b|
+            BatchCode::decode(&b.code_text).is_ok_and(|c| c.controller == me && b.token_matches(&c.token))
+        );
+        let pending_enrolls = crate::batch::PendingEnrolls::load(&crate::batch::pending_path(&opts.key));
         let st = St {
             settings,
             store,
             peers,
             codes,
+            batch,
+            pending_enrolls,
             asking: None,
             hosting: None,
             lobby_seen,
@@ -1745,7 +2102,9 @@ impl Node {
             opts.service,
             vdisplay.clone(),
         );
+        let lan_visibility = watch::channel(st.settings.lan_visible).0;
         let sh = Arc::new(Shared { opts, secret, me, ep: std::sync::RwLock::new(ep.clone()), st: Mutex::new(st), repaint: Mutex::default(), rt: tokio::runtime::Handle::current(),
+            lan_visibility,
             detoured: detoured.into(),
             meets: Mutex::default(),
             lock: Mutex::new(Some(lock)),
@@ -1759,6 +2118,8 @@ impl Node {
             fallback_wake: Notify::new(),
             vdisplay,
             privacy,
+            term_proxy: Mutex::default(),
+            term_pool: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         });
         if let Some(vd) = &sh.vdisplay {
             let weak = Arc::downgrade(&sh);
@@ -1767,6 +2128,8 @@ impl Node {
                     sh.changed();
                 }
             }));
+            let privacy_guard = sh.privacy.clone();
+            vd.set_reconcile_guard(Arc::new(move || privacy_guard.allows_background_vdisplay_reconcile()));
             let vd_restore = vd.clone();
             let _ = std::thread::Builder::new()
                 .name("vdisplay-restore".into())
@@ -1777,6 +2140,7 @@ impl Node {
             // a burst): devices met before first, deleted ones last.
             let mut st = sh.st.lock().unwrap();
             let mut ids: Vec<EndpointId> = st.peers.keys().copied().collect();
+            ids.extend(st.pending_enrolls.entries.keys().copied());
             ids.extend(st.store.devices.iter().map(|d| d.id).filter(|id| !st.store.is_forgotten(id)));
             ids.extend(st.store.devices.iter().map(|d| d.id).filter(|id| st.store.is_forgotten(id)));
             let mut seen = BTreeSet::new();
@@ -1794,6 +2158,7 @@ impl Node {
         tokio::spawn(fallback_loop(sh.clone()));
         tokio::spawn(keep_loop(sh.clone()));
         tokio::spawn(v6_loop(sh.clone()));
+        tokio::spawn(resume_loop(sh.clone()));
         Ok(Node { sh })
     }
 
@@ -1914,8 +2279,49 @@ impl Node {
 
     /// One request from the lobby (see the module comment and `lobby`).
     pub fn request(&self, line: &str) -> String {
-        let _rt = self.sh.rt.enter();
         let f: Vec<&str> = line.split('\t').collect();
+        let parse_id = |i: usize| f.get(i).and_then(|s| s.trim().parse::<EndpointId>().ok());
+        match f[0] {
+            "prepare-update" => {
+                self.sh.rt.block_on(self.stop_for_handoff());
+                return "ok\n".into();
+            }
+            "admin-get-config" => {
+                return match parse_id(1) {
+                    Some(id) => self.format_admin_res(self.admin_call(id, proto::ADMIN_GET_CONFIG, String::new(), Duration::from_secs(10))),
+                    None => "err\tbad id\n".into(),
+                };
+            }
+            "admin-set-config" => {
+                let payload = f.get(2).copied().unwrap_or("").replace("\\n", "\n");
+                return match parse_id(1) {
+                    Some(id) => self.format_admin_res(self.admin_call(id, proto::ADMIN_SET_CONFIG, payload, Duration::from_secs(15))),
+                    None => "err\tbad id\n".into(),
+                };
+            }
+            "admin-check-update" => {
+                return match parse_id(1) {
+                    Some(id) => self.format_admin_res(self.admin_call(id, proto::ADMIN_CHECK_UPDATE, String::new(), Duration::from_secs(20))),
+                    None => "err\tbad id\n".into(),
+                };
+            }
+            "admin-trigger-update" => {
+                return match parse_id(1) {
+                    Some(id) => {
+                        let result = self.admin_call(id, proto::ADMIN_TRIGGER_UPDATE, String::new(), Duration::from_secs(190));
+                        match result {
+                            Err(e) if e.is::<meet::AdminAnswerUnknown>() => {
+                                format!("ok\nunknown\t{}", format!("{e:#}").replace(['\t', '\r', '\n'], " "))
+                            }
+                            other => self.format_admin_res(other),
+                        }
+                    }
+                    None => "err\tbad id\n".into(),
+                };
+            }
+            _ => {}
+        }
+        let _rt = self.sh.rt.enter();
         let id = |i: usize| f.get(i).and_then(|s| s.trim().parse::<EndpointId>().ok());
         let r = match f[0] {
             "snapshot" => Ok(self.snapshot(true, f.get(1).copied())),
@@ -1943,16 +2349,36 @@ impl Node {
             }
             "lobby-closed" => Ok(self.lobby_closing(f.get(1).copied().unwrap_or(""))),
             "log" => self.log_tail(f.get(1).and_then(|n| n.parse().ok()).unwrap_or(200)),
-            "code" => self.issue_code(),
+            // A new CLI must not fall back to the old, unguarded `code` request.
+            "code" | "code-cli" => self.issue_code(),
+            "batch-code" => (|| -> Result<String> {
+                let ttl_hours: u64 = f
+                    .get(1)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.parse().context("bad ttl_hours"))
+                    .transpose()?
+                    .unwrap_or(crate::batch::DEFAULT_TTL_HOURS);
+                let max_devices: usize = f
+                    .get(2)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.parse().context("bad max_devices"))
+                    .transpose()?
+                    .unwrap_or(crate::batch::DEFAULT_MAX_DEVICES);
+                self.issue_batch_code(ttl_hours, max_devices, false)
+            })(),
+            "batch-code-reuse" => self.issue_batch_code(crate::batch::DEFAULT_TTL_HOURS, crate::batch::DEFAULT_MAX_DEVICES, true),
+            "batch-revoke" => self.revoke_batch_code(),
             "revoke" => self.revoke(f.get(1).copied().unwrap_or("")),
             "paste" => self.paste(f.get(1).copied().unwrap_or("")),
             "rename" => id(1).ok_or_else(|| anyhow!("bad id")).map(|i| self.rename(i, f.get(2).copied().unwrap_or(""))),
-            "remove" => id(1).ok_or_else(|| anyhow!("bad id")).map(|i| self.remove(i)),
-            "allow-device" => id(1).ok_or_else(|| anyhow!("bad id")).and_then(|i| {
+            "remove" => id(1).ok_or_else(|| anyhow!("bad id")).and_then(|i| self.remove(i)),
+            "batch-capable" => Ok(String::new()),
+            "allow-batch" if f.len() == 2 => self.allow_batch(f[1]),
+            "allow-device" if f.len() <= 4 => id(1).ok_or_else(|| anyhow!("bad id")).and_then(|i|
                 self.allow_device(i, f.get(2).copied().unwrap_or(""), f.get(3).copied().unwrap_or(""))
-            }),
-            "revoke-device" => id(1).ok_or_else(|| anyhow!("bad id")).map(|i| self.revoke_device(i)),
-            "auto" => id(1).ok_or_else(|| anyhow!("bad id")).map(|i| self.set_auto(i, f.get(2) == Some(&"1"))),
+            ),
+            "revoke-device" => id(1).ok_or_else(|| anyhow!("bad id")).and_then(|i| self.revoke_device(i)),
+            "auto" => id(1).ok_or_else(|| anyhow!("bad id")).and_then(|i| self.set_auto(i, f.get(2) == Some(&"1"))),
             "remember" => id(1).ok_or_else(|| anyhow!("bad id")).and_then(|i| self.remember(i)),
             "agree" => id(1).ok_or_else(|| anyhow!("bad id")).and_then(|i| self.agree(i)),
             "refuse" => id(1).ok_or_else(|| anyhow!("bad id")).map(|i| self.refuse(i)),
@@ -1960,6 +2386,16 @@ impl Node {
             "retry" => id(1).ok_or_else(|| anyhow!("bad id")).map(|i| self.retry(i)),
             "proof" => id(1).ok_or_else(|| anyhow!("bad id")).map(|i| ident::issue(&self.sh.secret, i)),
             "dial" => id(1).ok_or_else(|| anyhow!("bad id")).map(|i| self.dial(i)),
+            "dial-live-wan" => id(1).ok_or_else(|| anyhow!("bad id")).map(|i| {
+                let st = self.sh.st.lock().unwrap();
+                fresh_wan_hints(&st, &i).unwrap_or_default().iter().map(ToString::to_string).collect::<Vec<_>>().join(",")
+            }),
+            "direct-seen" => match (id(1), f.get(2).and_then(|s| s.parse::<SocketAddr>().ok())) {
+                (Some(i), Some(addr)) => self.direct_seen(i, addr),
+                (None, _) => Err(anyhow!("bad id")),
+                (_, None) => Err(anyhow!("bad addr")),
+            },
+            "term-proxy" => self.ensure_term_proxy(),
             "clear-addrs" => id(1).ok_or_else(|| anyhow!("bad id")).map(|i| self.clear_addrs(i)),
             "set" => {
                 let key = f.get(1).copied().unwrap_or("");
@@ -1972,6 +2408,8 @@ impl Node {
                     "awake" => Ok(self.settings(|s| s.stay_awake = on)),
                     "host-only" => Ok(self.settings(|s| s.host_only = on)),
                     "hide-trans-tip" => Ok(self.settings(|s| s.hide_trans_tip = on)),
+                    "fleet" => Ok(self.settings(|s| s.fleet_mode = on)),
+                    "ai-admin" => Ok(self.settings(|s| s.ai_admin = on)),
                     _ => Err(anyhow!("unknown settings key {key}")),
                 }
             }
@@ -2088,7 +2526,7 @@ impl Node {
         );
         let s = &st.settings;
         out += &format!(
-            "settings\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            "settings\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
             s.shown_name(),
             s.name,
             s.public_relays as u8,
@@ -2101,6 +2539,7 @@ impl Node {
             s.theme.as_str(),
             s.hide_trans_tip as u8,
             s.theme_axes.as_str(),
+            s.fleet_mode as u8,
         );
         // In the order of the list. home: the primary, answering; pdown: the
         // primary, not answering (the 4th field: the relay with the shortest
@@ -2137,6 +2576,16 @@ impl Node {
         for c in st.codes.iter().filter(|c| c.by.is_none() && !c.expired()) {
             out += &format!("code\t{}\t{}\t{}\n", hex(&c.token), c.made.elapsed().as_secs(), c.text);
         }
+        if let Some(b) = &st.batch {
+            let now = rc_ident::proof::unix_now();
+            out += &format!(
+                "batch\t{}\t{}\t{}\t{}\n",
+                b.enrolled.len(),
+                b.max_devices,
+                b.remaining_secs(now),
+                b.is_usable(now) as u8,
+            );
+        }
         let open = sh.lobby_open(&st);
         let mut rows: Vec<String> = Vec::new();
         for d in st.store.listed() {
@@ -2148,7 +2597,7 @@ impl Node {
             }
             let shown = match p.met {
                 Some(Met::Code) => !matches!(p.status, Status::Refused(_)),
-                Some(Met::Lan) => p.lan_active(),
+                Some(Met::Lan) => sh.lan_open(&st) && p.lan_active(),
                 None => false,
             };
             if shown {
@@ -2209,9 +2658,9 @@ impl Node {
             return Err(anyhow!("missing virtual display slot or id"));
         }
         let removed = if let Ok(slot) = target.parse::<u8>() {
-            vd.close_by_slot(slot)?
+            self.sh.privacy.close_display_by_slot(vd, slot)?
         } else {
-            vd.close_by_id(target)?
+            self.sh.privacy.close_display(vd, target, || {})?
         };
         Ok(format!("{}\t{}", removed.slot, removed.id))
     }
@@ -2229,10 +2678,17 @@ impl Node {
     }
 
     fn issue_code(&self) -> Result<String> {
-        let mut token = [0u8; 8];
-        getrandom::fill(&mut token).map_err(|e| anyhow!("random: {e}"))?;
         let (text, own) = {
             let mut st = self.sh.st.lock().unwrap();
+            // A code issued while the lobby is closed cannot admit a guest.
+            if !self.sh.lobby_open(&st) {
+                return Err(anyhow!("{}", crate::i18n::tr(
+                    "请先打开 Remote Control 大厅，再生成连接码",
+                    "Open the Remote Control lobby before generating a connection code",
+                )));
+            }
+            let mut token = [0u8; 8];
+            getrandom::fill(&mut token).map_err(|e| anyhow!("random: {e}"))?;
             let home = net::home_relay(&self.sh.ep());
             // Every own relay (the primary first, it is first in the list):
             // the computer is on all of them, the receiver tries all at once.
@@ -2255,6 +2711,71 @@ impl Node {
         Ok(text)
     }
 
+    fn issue_batch_code(&self, ttl_hours: u64, max_devices: usize, reuse: bool) -> Result<String> {
+        if !(1..=crate::batch::MAX_TTL_HOURS).contains(&ttl_hours) {
+            bail!("ttl must be between 1 and {} hours", crate::batch::MAX_TTL_HOURS);
+        }
+        if !(1..=crate::batch::MAX_DEVICES_CAP).contains(&max_devices) {
+            bail!("max-devices must be between 1 and {}", crate::batch::MAX_DEVICES_CAP);
+        }
+        let mut st = self.sh.st.lock().unwrap();
+        let now = rc_ident::proof::unix_now();
+        let recover_listed = st.batch.as_ref().and_then(|b| b.in_flight).is_some_and(|id| st.store.get(&id).is_some());
+        if let Some(batch) = st.batch.as_mut() { batch.reconcile(&crate::batch::batch_path(&self.sh.opts.key), recover_listed)?; }
+        let existing = st.batch.as_ref().filter(|b| reuse && b.is_usable(now));
+        let token = if let Some(b) = existing { b.token } else {
+            let mut fresh = [0u8; 16];
+            getrandom::fill(&mut fresh).map_err(|e| anyhow!("random: {e}"))?;
+            fresh
+        };
+        let home = net::home_relay(&self.sh.ep());
+        let own: Vec<RelayUrl> = st.settings.relays.iter().flatten().cloned().collect();
+        let find = match home {
+            _ if !own.is_empty() => Find::Relay(own),
+            Some(h) if st.settings.public_relays || net::public_index(&h).is_none() => {
+                net::public_index(&h).map_or_else(|| Find::Relay(vec![h.clone()]), Find::Public)
+            }
+            _ => Find::Nowhere,
+        };
+        let code = BatchCode {
+            controller: self.sh.me,
+            token,
+            find,
+            addrs: code_addrs(&self.sh.ep()),
+        };
+        let text = code.encode();
+        if let Some(b) = existing {
+            if b.code_text != text {
+                let mut refreshed = b.clone();
+                refreshed.code_text.clone_from(&text);
+                refreshed.save(&crate::batch::batch_path(&self.sh.opts.key))?;
+                st.batch = Some(refreshed);
+            }
+            return Ok(text);
+        }
+        let batch = crate::batch::ActiveBatch {
+            token,
+            created_at: now,
+            expires_at: now + ttl_hours * 3600,
+            max_devices,
+            enrolled: Vec::new(),
+            in_flight: None,
+            code_text: text.clone(),
+        };
+        batch.save(&crate::batch::batch_path(&self.sh.opts.key))?;
+        st.batch = Some(batch);
+        log!("issued a batch enrollment code (ttl={ttl_hours}h, max_devices={max_devices}, {} addresses)", code.addrs.len());
+        Ok(text)
+    }
+
+    fn revoke_batch_code(&self) -> Result<String> {
+        let mut st = self.sh.st.lock().unwrap();
+        crate::batch::ActiveBatch::clear(&crate::batch::batch_path(&self.sh.opts.key))?;
+        st.batch = None;
+        log!("revoked active batch enrollment code");
+        Ok(String::new())
+    }
+
     fn revoke(&self, token: &str) -> Result<String> {
         let t = unhex8(token).ok_or_else(|| anyhow!("bad token"))?;
         let own = {
@@ -2272,6 +2793,12 @@ impl Node {
     /// A connection code someone sent: meet its sender.
     fn paste(&self, text: &str) -> Result<String> {
         let Some((code, _)) = ConnCode::find(text) else {
+            if BatchCode::find(text).is_some() || text.contains("rcb1") {
+                return Err(anyhow!("{}", crate::i18n::tr(
+                    "这是批量注册码，请通过 `remote-control set allow <注册码>` 或 deploy.toml 使用",
+                    "This is a batch enrollment code; use `remote-control set allow <code>` or deploy.toml",
+                )));
+            }
             if RelayCode::find(text).is_some() {
                 return Err(anyhow!("{}", crate::i18n::tr(
                     "这是中转码，请贴到「设置 → 自建中转」里",
@@ -2340,9 +2867,9 @@ impl Node {
 
     /// Deletes a device from the list, or a device met with a code; it is
     /// told (now, or when next reached) and forgets this computer too.
-    fn remove(&self, id: EndpointId) -> String {
-        self.sh.drop_guest(id, "deleted");
-        String::new()
+    fn remove(&self, id: EndpointId) -> Result<String> {
+        self.sh.drop_guest(id, "deleted")?;
+        Ok(String::new())
     }
 
     /// Authorizes `id` to control this computer without confirmation ("My PC"),
@@ -2352,6 +2879,7 @@ impl Node {
             return Err(anyhow!("cannot allow this device itself"));
         }
         let mut st = self.sh.st.lock().unwrap();
+        self.sh.clear_pending(&mut st, &id)?;
         let d = st.store.add(id);
         d.auto_accept = true;
         d.tell = true;
@@ -2375,8 +2903,29 @@ impl Node {
         Ok(id.fmt_short().to_string())
     }
 
+
+    fn allow_batch(&self, text: &str) -> Result<String> {
+        let code = BatchCode::decode(text).map_err(|_| anyhow!("invalid batch enrollment code"))?;
+        let id = code.controller;
+        if id == self.sh.me { bail!("cannot allow this device itself"); }
+        let mut st = self.sh.st.lock().unwrap();
+        let mut next = st.pending_enrolls.clone();
+        next.insert_code(code);
+        next.save(&crate::batch::pending_path(&self.sh.opts.key))?;
+        st.pending_enrolls = next;
+        if let Some(p) = st.peers.get_mut(&id) {
+            p.redial = p.redial.wrapping_add(1);
+            if let Some(old) = p.conn.take() {
+                p.since = None;
+                old.close(0u32.into(), b"redial");
+            }
+        }
+        self.sh.ensure(&mut st, id);
+        Ok(id.fmt_short().to_string())
+    }
+
     /// Revokes `id` from the device list, disconnecting any active session from it.
-    fn revoke_device(&self, id: EndpointId) -> String {
+    fn revoke_device(&self, id: EndpointId) -> Result<String> {
         let active_match = {
             let st = self.sh.st.lock().unwrap();
             if let Some(h) = st.hosting.as_ref().filter(|h| h.id == id) {
@@ -2395,12 +2944,8 @@ impl Node {
                     .spawn(move || privacy.on_host_disconnect());
             }
         }
-        let removed = self.sh.drop_guest(id, "revoked");
-        if removed {
-            id.fmt_short().to_string()
-        } else {
-            format!("{} (not listed)", id.fmt_short())
-        }
+        let removed = self.sh.drop_guest(id, "revoked")?;
+        Ok(if removed { id.fmt_short().to_string() } else { format!("{} (not listed)", id.fmt_short()) })
     }
 
     /// A relay code (`rcr1…`) pasted in the settings: this computer becomes
@@ -2483,8 +3028,10 @@ impl Node {
     }
 
     /// 我的电脑 (`on`) or 信任设备: only what this computer lets it do.
-    fn set_auto(&self, id: EndpointId, on: bool) -> String {
+    fn set_auto(&self, id: EndpointId, on: bool) -> Result<String> {
         let mut st = self.sh.st.lock().unwrap();
+        // The user's later "ask me" wins even if the controller's batch ACK is in flight.
+        if !on { self.sh.clear_pending(&mut st, &id)?; }
         if let Some(d) = st.store.get_mut(&id) {
             d.auto_accept = on;
             self.sh.save(&mut st);
@@ -2493,7 +3040,7 @@ impl Node {
             }
             self.sh.ensure(&mut st, id);
         }
-        String::new()
+        Ok(String::new())
     }
 
     /// 「记住」 on a temporary device: asks it; the two remember each other
@@ -2503,7 +3050,8 @@ impl Node {
         if st.store.get(&id).is_some() {
             return Ok("both".into());
         }
-        let Some(p) = st.peers.get_mut(&id) else {
+        let available = self.sh.lan_open(&st) || self.sh.knows(&st, &id);
+        let Some(p) = st.peers.get_mut(&id).filter(|_| available) else {
             return Err(anyhow!("{}", crate::i18n::tr("对方已经不在了", "The other device is no longer available")));
         };
         if p.ask == Ask::In {
@@ -2551,6 +3099,9 @@ impl Node {
     fn retry(&self, id: EndpointId) -> String {
         let mut st = self.sh.st.lock().unwrap();
         if let Some(p) = st.peers.get_mut(&id) {
+            // Wake alone is intentionally ignored during a dial unless its
+            // generation changed. A user's Retry must abandon that attempt.
+            p.redial = p.redial.wrapping_add(1);
             if let Some(c) = p.conn.take() {
                 c.close(0u32.into(), b"retry");
             }
@@ -2584,18 +3135,26 @@ impl Node {
     fn dial(&self, id: EndpointId) -> String {
         let st = self.sh.st.lock().unwrap();
         let (mut addrs, mut relays) = self.sh.dial_plan(&st, &id, 0);
-        // When the lobby already holds a verified live direct path, prefer it
-        // (plus any distinct live LAN address) rather than appending historical
-        // cached addresses that may have expired.
-        if let Some(live) = st.peers.get(&id).and_then(|p| p.conn.as_ref()).and_then(net::direct_addr) {
-            let lan = st.peers.get(&id).and_then(|p| p.lan.filter(|_| p.on_lan()).map(|(a, _)| a));
-            addrs.clear();
-            addrs.push(live);
-            if let Some(lan) = lan
-                && lan != live
-            {
-                addrs.push(lan);
-            }
+        // Prefer the lobby's live direct path and fresh LAN address first, while
+        // keeping distinct saved buckets (OverlayV4, IPv6, LAN) so a session
+        // window on a fresh ephemeral UDP port still has fallback routes if a
+        // restricted WAN NAT pinhole does not accept packets from the new port.
+        let live = st
+            .peers
+            .get(&id)
+            .and_then(|p| p.conn.as_ref())
+            .filter(|c| c.close_reason().is_none())
+            .and_then(net::direct_addr);
+        let lan = st.peers.get(&id).and_then(|p| p.lan.filter(|_| p.on_lan()).map(|(a, _)| a));
+        if live.is_some() || lan.is_some() {
+            addrs = net::merge_live_addrs(live, lan, &addrs);
+        }
+        // Only seed an otherwise cold viewer. Never displace or mix a socket-specific
+        // NAT mapping with addresses that the node itself has reached.
+        if addrs.is_empty() && st.store.get(&id).is_some_and(|d| !d.tell)
+            && let Some(peer) = st.peers.get(&id)
+        {
+            addrs.extend(peer.view_hints.iter().filter(|(_, t)| t.elapsed() < VIEW_HINT_TTL).map(|(a, _)| *a));
         }
         let list = |v: Vec<String>| v.join(",");
         // Video never goes through a public relay: when the other side is at
@@ -2604,6 +3163,15 @@ impl Node {
         let home = home.or_else(|| st.store.get(&id).map(|d| d.relays.clone())).unwrap_or_default();
         if home.iter().any(|r| net::public_index(r).is_none()) {
             relays.retain(|r| net::public_index(r).is_none());
+        } else if st.settings.public_relays {
+            // Peer has no self-hosted relay: keep its reported public home first
+            // and include the remaining public relays so a cold session window
+            // does not time out if the peer switched public home relays.
+            for u in net::public_relays() {
+                if !relays.iter().any(|r| rc_proto::select::same_relay(r, &u)) {
+                    relays.push(u);
+                }
+            }
         }
         let own_relays: Vec<String> =
             own_map(&st.settings, &st.relay_active).unwrap_or_default().iter().map(|r| r.to_string()).collect();
@@ -2615,6 +3183,42 @@ impl Node {
             st.settings.public_relays as u8,
             self.sh.shown_name(&st, &id),
         )
+    }
+
+    /// A viewer's selected direct path is a hint for a different local socket.
+    /// Only path_status on this node's own connection may promote it to Store.
+    fn direct_seen(&self, id: EndpointId, addr: SocketAddr) -> Result<String> {
+        let ip = addr.ip().to_canonical();
+        let usable = addr.port() != 0
+            && !ip.is_unspecified()
+            && !ip.is_loopback()
+            && !ip.is_multicast()
+            && match ip {
+                std::net::IpAddr::V4(v4) => !v4.is_link_local() && !v4.is_broadcast(),
+                std::net::IpAddr::V6(v6) => (v6.segments()[0] & 0xffc0) != 0xfe80,
+            };
+        if !usable {
+            return Err(anyhow!("unusable direct addr"));
+        }
+        let probe = {
+            let mut st = self.sh.st.lock().unwrap();
+            if st.store.get(&id).is_none_or(|d| d.tell) {
+                return Ok(String::new());
+            }
+            let p = st.peers.entry(id).or_insert_with(Peer::new);
+            let recent = p.view_hints.iter().any(|(a, t)| *a == addr && t.elapsed() < Duration::from_secs(5));
+            p.view_hints.retain(|(a, t)| *a != addr && t.elapsed() < VIEW_HINT_TTL);
+            p.view_hints.insert(0, (addr, Instant::now()));
+            p.view_hints.truncate(2);
+            !recent && p.conn.as_ref().is_some_and(|conn| {
+                conn.close_reason().is_none() && net::selected_path_kind_rtt(conn).0 == PathKind::Public
+                    && !net::has_direct_path(conn)
+            })
+        };
+        if probe {
+            self.sh.ep().try_direct_addr(id, addr);
+        }
+        Ok(String::new())
     }
 
     fn settings(&self, f: impl FnOnce(&mut Settings)) -> String {
@@ -2634,6 +3238,236 @@ impl Node {
         }
         self.sh.settings_changed(&mut st, before);
         String::new()
+    }
+
+    fn format_admin_res(&self, r: Result<String>) -> String {
+        match r {
+            Ok(body) => format!("ok\n{body}"),
+            Err(e) => format!("err\t{}\n", format!("{e:#}").replace(['\t', '\n'], " ")),
+        }
+    }
+
+    fn ensure_term_proxy(&self) -> Result<String> {
+        let mut guard = self.sh.term_proxy.lock().unwrap();
+        if let Some((addr, token)) = *guard {
+            return Ok(format!("{addr}\t{}", term::encode_hex_32(&token)));
+        }
+        let mut token = [0u8; 32];
+        getrandom::fill(&mut token).map_err(|e| anyhow!("getrandom: {e}"))?;
+        let listener = self
+            .sh
+            .rt
+            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .context("bind term-proxy")?;
+        let addr = listener.local_addr()?;
+        *guard = Some((addr, token));
+        let sh = self.sh.clone();
+        self.sh.rt.spawn(async move {
+            term_proxy_loop(sh, listener, token).await;
+        });
+        // Periodic idle evictor for pooled term connections (3 min idle TTL).
+        let sh_reap = self.sh.clone();
+        self.sh.rt.spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(60));
+            loop {
+                tick.tick().await;
+                if sh_reap.is_stopped() {
+                    return;
+                }
+                let mut pool = sh_reap.term_pool.lock().await;
+                pool.retain(|_, (conn, last)| {
+                    let alive = conn.close_reason().is_none() && last.elapsed() < Duration::from_secs(180);
+                    if !alive {
+                        conn.close(0u32.into(), b"idle");
+                    }
+                    alive
+                });
+            }
+        });
+        Ok(format!("{addr}\t{}", term::encode_hex_32(&token)))
+    }
+
+    fn admin_call(&self, id: EndpointId, kind: u8, payload: String, wait: Duration) -> Result<String> {
+        let conn = {
+            let st = self.sh.st.lock().unwrap();
+            st.peers
+                .get(&id)
+                .and_then(|p| p.conn.as_ref().filter(|c| c.close_reason().is_none()).cloned())
+        }
+        .ok_or_else(|| anyhow!("{}", crate::i18n::tr("目标设备当前不在线", "Target device is offline")))?;
+        let (ok, resp) = self.sh.rt.block_on(meet::ask_admin(&conn, kind, payload, wait))?;
+        if ok {
+            Ok(resp)
+        } else {
+            Err(anyhow!("{resp}"))
+        }
+    }
+}
+
+impl Shared {
+    fn admin_config_text(&self) -> String {
+        let st = self.st.lock().unwrap();
+        let s = &st.settings;
+        let mut out = String::new();
+        out += &format!("version={}\n", crate::update::APP_VERSION);
+        out += &format!("service={}\n", self.opts.service as u8);
+        out += &format!("name={}\n", clean(&s.name));
+        out += &format!("shown_name={}\n", s.shown_name());
+        for r in &s.relays {
+            out += &format!("relay={}\n", url_list(r));
+        }
+        out += &format!("relay_primary={}\n", s.primary as u8);
+        out += &format!("public_relays={}\n", s.public_relays as u8);
+        out += &format!("lan_visible={}\n", s.lan_visible as u8);
+        out += &format!("boot_online={}\n", s.boot_online as u8);
+        out += &format!("lock_control={}\n", s.lock_control as u8);
+        out += &format!("stay_awake={}\n", s.stay_awake as u8);
+        out += &format!("host_only={}\n", s.host_only as u8);
+        out
+    }
+
+    async fn apply_admin_config(self: &Arc<Self>, payload: &str) -> Result<String> {
+        let mut relay_codes: Vec<String> = Vec::new();
+        let mut clear_relays = false;
+        {
+            let mut st = self.st.lock().unwrap();
+            let before = relays_of(&st.settings, &st.relay_active);
+            let before_boot = st.settings.boot_online;
+            for line in payload.lines() {
+                let Some((k, v)) = line.split_once('=') else { continue };
+                let v = v.trim();
+                match k.trim() {
+                    "name" => st.settings.name = clean(v),
+                    "public_relays" => st.settings.public_relays = v != "0" && v != "false",
+                    "lan_visible" => st.settings.lan_visible = v != "0" && v != "false",
+                    "boot_online" => st.settings.boot_online = v != "0" && v != "false",
+                    "lock_control" => st.settings.lock_control = v != "0" && v != "false",
+                    "stay_awake" => st.settings.stay_awake = v != "0" && v != "false",
+                    "host_only" => st.settings.host_only = v == "1" || v == "true",
+                    "relay_primary" => st.settings.primary = v == "1" || v == "true",
+                    "clear_relays" if v == "1" || v == "true" => clear_relays = true,
+                    "relay_code" if !v.is_empty() => relay_codes.push(v.to_string()),
+                    "relay" => {
+                        let urls = relay_urls(v);
+                        if !urls.is_empty() && !st.settings.relays.iter().flatten().any(|u| urls.contains(u)) {
+                            st.settings.relays.push(urls);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if clear_relays {
+                st.settings.relays.clear();
+                st.settings.primary = false;
+            }
+            crate::power::STAY_AWAKE.store(st.settings.stay_awake, std::sync::atomic::Ordering::SeqCst);
+            if self.opts.service
+                && before_boot != st.settings.boot_online
+                && let Err(e) = crate::install::set_auto_start(st.settings.boot_online)
+            {
+                log!("remote admin set_auto_start: {e:#}");
+            }
+            self.settings_changed(&mut st, before);
+        }
+        // Join any supplied `rcr1...` relay codes asynchronously.
+        for code in relay_codes {
+            let parsed = rc_ident::relay_code::RelayCode::decode(&code).context("invalid relay code")?;
+            let urls: Vec<RelayUrl> = parsed.urls;
+            if urls.is_empty() {
+                return Err(anyhow!("relay code has no valid URLs"));
+            }
+            rc_relay::tls::learn_all(&urls);
+            let mut st = self.st.lock().unwrap();
+            let before = relays_of(&st.settings, &st.relay_active);
+            if !st.settings.relays.iter().flatten().any(|u| urls.contains(u)) {
+                st.settings.relays.push(urls);
+            }
+            self.settings_changed(&mut st, before);
+        }
+        Ok(self.admin_config_text())
+    }
+
+    async fn handle_admin(self: &Arc<Self>, from: EndpointId, kind: u8, payload: String) -> Msg {
+        let authorized = {
+            let st = self.st.lock().unwrap();
+            st.store.get(&from).is_some_and(|d| d.auto_accept)
+        };
+        if !authorized {
+            return Msg::AdminResp {
+                ok: false,
+                payload: crate::i18n::tr(
+                    "无权限：仅允许「我的电脑」（免确认）设备执行远程管理",
+                    "Unauthorized: only auto-accept (My PC) controllers may run remote management",
+                )
+                .into(),
+            };
+        }
+        match kind {
+            proto::ADMIN_GET_CONFIG => Msg::AdminResp { ok: true, payload: self.admin_config_text() },
+            proto::ADMIN_SET_CONFIG => match self.apply_admin_config(&payload).await {
+                Ok(cfg) => Msg::AdminResp { ok: true, payload: cfg },
+                Err(e) => Msg::AdminResp { ok: false, payload: format!("{e:#}") },
+            },
+            proto::ADMIN_CHECK_UPDATE => match crate::update::check().await {
+                Ok(crate::update::CheckResult::UpToDate { current }) => {
+                    Msg::AdminResp { ok: true, payload: format!("up_to_date\t{current}") }
+                }
+                Ok(crate::update::CheckResult::Available(m)) => {
+                    let note = m.notes.lines().next().unwrap_or("").trim();
+                    Msg::AdminResp { ok: true, payload: format!("available\t{}\t{note}", m.version) }
+                }
+                Err(e) => Msg::AdminResp { ok: false, payload: format!("{e:#}") },
+            },
+            proto::ADMIN_TRIGGER_UPDATE => {
+                let svc = crate::update::service_uses_current_exe();
+                if let Err(e) = crate::update::can_apply_unattended(svc) {
+                    return Msg::AdminResp { ok: false, payload: format!("{e:#}") };
+                }
+                match crate::update::check().await {
+                    Ok(crate::update::CheckResult::UpToDate { current }) => {
+                        Msg::AdminResp { ok: true, payload: format!("up_to_date\t{current}") }
+                    }
+                    Ok(crate::update::CheckResult::Available(manifest)) => {
+                        let next_ver = manifest.version.trim().trim_start_matches('v').to_string();
+                        match crate::update::download_and_stage(&manifest, |_, _| {}).await {
+                            Ok(stage) => {
+                                let sh = self.clone();
+                                let open_lobby = !svc || {
+                                    let st = self.st.lock().unwrap();
+                                    self.lobby_open(&st)
+                                };
+                                tokio::spawn(async move {
+                                    tokio::time::sleep(Duration::from_millis(250)).await;
+                                    {
+                                        let st = sh.st.lock().unwrap();
+                                        let _ = save_handoff(&handoff_path(&sh.opts.key), &st);
+                                    }
+                                    sh.close_meets(net::CLOSE_HANDOFF, b"handoff");
+                                    sh.stopped.store(true, std::sync::atomic::Ordering::SeqCst);
+                                    for p in sh.st.lock().unwrap().peers.values() {
+                                        p.wake.notify_one();
+                                    }
+                                    host::close_sessions(net::CLOSE_HANDOFF);
+                                    sh.close_endpoint(HANDOFF_CLOSE_WAIT).await;
+                                    sh.privacy.shutdown(false);
+                                    if let Some(vd) = &sh.vdisplay {
+                                        vd.shutdown(true);
+                                    }
+                                    sh.lock.lock().unwrap().take();
+                                    if let Err(e) = crate::update::launch_apply_and_exit(&stage, svc, open_lobby) {
+                                        log!("remote trigger update launch failed: {e:#}");
+                                    }
+                                });
+                                Msg::AdminResp { ok: true, payload: format!("updating\t{next_ver}") }
+                            }
+                            Err(e) => Msg::AdminResp { ok: false, payload: format!("{e:#}") },
+                        }
+                    }
+                    Err(e) => Msg::AdminResp { ok: false, payload: format!("{e:#}") },
+                }
+            }
+            _ => Msg::AdminResp { ok: false, payload: format!("unknown admin kind {kind}") },
+        }
     }
 }
 
@@ -2744,7 +3578,67 @@ fn row(st: &St, id: &EndpointId, listed: bool, auto: bool, name: &str) -> String
         .filter(|&f| f != proto::FORM_UNKNOWN)
         .or_else(|| st.store.get(id).map(|d| d.form))
         .unwrap_or(proto::FORM_UNKNOWN);
-    format!("dev\t{id}\t{}\t{}\t{met}\t{status}\t{rtt:.1}\t{path}\t{lan}\t{name}\t{ask}\t{phone}\t{form}\n", listed as u8, auto as u8)
+    let version = p.map(|p| p.version.as_str()).unwrap_or("");
+    format!("dev\t{id}\t{}\t{}\t{met}\t{status}\t{rtt:.1}\t{path}\t{lan}\t{name}\t{ask}\t{phone}\t{form}\t{version}\n", listed as u8, auto as u8)
+}
+
+/// Only a listed, idle peer may use this fallback. A new paste changes redial.
+/// Code addresses/tokens can outlive an incoming meet, so don't use them as
+/// a freshness signal after the ordinary dial has already timed out.
+fn saved_refresh_addrs<'a>(
+    store: &'a Store, peer: Option<&Peer>, id: &EndpointId, redial: u64,
+) -> Option<&'a [SocketAddr]> {
+    let p = peer?;
+    if p.redial != redial || p.on_lan()
+        || p.conn.as_ref().is_some_and(|c| c.close_reason().is_none()) {
+        return None;
+    }
+    Some(&store.get(id)?.addrs)
+}
+
+impl Shared {
+    fn saved_port_targets(&self, id: &EndpointId, redial: u64) -> Vec<std::net::Ipv4Addr> {
+        if self.is_stopped() || !self.opts.lan { return Vec::new(); }
+        let st = self.st.lock().unwrap();
+        // No relay configured, not just a round that happened to skip public relays.
+        if st.settings.public_relays || !self.dial_plan(&st, id, 0).1.is_empty() {
+            return Vec::new();
+        }
+        saved_refresh_addrs(&st.store, st.peers.get(id), id, redial)
+            .map(discovery::saved_query_ips).unwrap_or_default()
+    }
+}
+
+const SAVED_PORT_REFRESH_EVERY: Duration = Duration::from_secs(30);
+
+fn saved_refresh_due(
+    usable: bool, has_fallback: bool, outcome: &net::DialOutcome,
+    last: Option<Instant>, now: Instant,
+) -> bool {
+    // The transport can report its own timeout before the outer dial budget
+    // expires. Active handshake/authentication failures are not stale ports.
+    let timed_out = match &outcome.result {
+        net::DialResult::TimedOut => true,
+        net::DialResult::Failed(err) => net::is_connect_timeout(err),
+        net::DialResult::Connected(_) => false,
+    };
+    usable && !has_fallback && timed_out && !outcome.poisoned_addrs
+        && last.is_none_or(|t| now.saturating_duration_since(t) >= SAVED_PORT_REFRESH_EVERY)
+}
+
+async fn dial_saved_port(
+    sh: &Shared, id: EndpointId, redial: u64, ips: &[std::net::Ipv4Addr], tried: &[SocketAddr],
+) -> Option<Connection> {
+    let hint = discovery::saved_port_hint(&sh.me, &id, ips, tried).await?;
+    let SocketAddr::V4(hint_v4) = hint else { return None };
+    let current = || sh.saved_port_targets(&id, redial).contains(hint_v4.ip());
+    if !current() { return None; }
+    // Keep the hint separate from the normal round and its cache-purge path.
+    // Only the ordinary authenticated meet/hello may report presence or save a route.
+    let target = net::dial_addr(id, &[hint], &[]);
+    let conn = tokio::time::timeout(Duration::from_secs(2), sh.ep().connect(target, meet::ALPN))
+        .await.ok()?.ok()?;
+    current().then_some(conn)
 }
 
 /// Keeps a meet connection to `id` while it should have a card (see the module comment).
@@ -2755,6 +3649,7 @@ async fn peer_loop(sh: Arc<Shared>, id: EndpointId, wake: Arc<Notify>, delay: Du
     }
     // Failed tries in a row (`redial_wait`); any wake-up starts over.
     let mut round = 0u32;
+    let mut last_refresh = None;
     loop {
         let (addrs, relays, lan_fallback, invite, redial) = {
             let mut st = sh.st.lock().unwrap();
@@ -2821,10 +3716,30 @@ async fn peer_loop(sh: Arc<Shared>, id: EndpointId, wake: Arc<Notify>, delay: Du
                 }
             }
         };
-        let Some(outcome) = outcome else {
+        let Some(mut outcome) = outcome else {
             round = 0;
             continue;
         };
+        // A changed listening port cannot be learned by retrying the old socket.
+        // Healthy peers pay no query or extra wait; even repeated wakes can't
+        // bypass the per-peer cooldown. Stop/forget/new-code wakes take priority.
+        if saved_refresh_due(sh.opts.lan && !blocked, !relays.is_empty() || !lan_fallback.is_empty(),
+            &outcome, last_refresh, Instant::now()) {
+            let ips = sh.saved_port_targets(&id, redial);
+            if !ips.is_empty() {
+                last_refresh = Some(Instant::now());
+                tokio::select! {
+                    biased;
+                    _ = wake.notified() => { round = 0; continue; }
+                    refreshed = dial_saved_port(&sh, id, redial, &ips, &addrs) => {
+                        if let Some(c) = refreshed {
+                            log!("{}: authenticated meet dial after saved port refresh", id.fmt_short());
+                            outcome.result = net::DialResult::Connected(c);
+                        }
+                    }
+                }
+            }
+        }
         if outcome.poisoned_addrs {
             let mut st = sh.st.lock().unwrap();
             if sh.purge_cached_addrs(&mut st, &id) {
@@ -2858,7 +3773,7 @@ async fn peer_loop(sh: Arc<Shared>, id: EndpointId, wake: Arc<Notify>, delay: Du
                     let mut st = sh.st.lock().unwrap();
                     // A deleted device that stays away is told next run (or
                     // when it shows up), not tried forever.
-                    let give_up = round >= FORGOTTEN_TRIES && st.store.is_forgotten(&id);
+                    let give_up = round >= FORGOTTEN_TRIES && st.store.is_forgotten(&id) && st.pending_enrolls.code(&id).is_none();
                     if let Some(p) = st.peers.get_mut(&id) {
                         // Its own connection to this computer still shows the card.
                         if p.conn.as_ref().is_none_or(|c| c.close_reason().is_some()) {
@@ -2928,13 +3843,41 @@ async fn peer_loop(sh: Arc<Shared>, id: EndpointId, wake: Arc<Notify>, delay: Du
 
 fn is_lan_temp(st: &St, id: &EndpointId) -> bool {
     !st.store.devices.iter().any(|d| d.id == *id)
+        && st.pending_enrolls.code(id).is_none()
         && st.peers.get(id).is_some_and(|p| p.met == Some(Met::Lan))
+}
+
+/// Accepts incoming `AdminReq` streams on an outgoing meet connection so remote
+/// management works regardless of which peer initiated the meet connection.
+async fn serve_admin_on_outgoing(sh: Arc<Shared>, conn: Connection) {
+    let from = conn.remote_id();
+    loop {
+        match meet::next_hi(&conn).await {
+            Ok(Some((Msg::AdminReq { kind, payload }, send))) => {
+                let reply = sh.handle_admin(from, kind, payload).await;
+                if let Err(e) = meet::answer(send, &reply).await {
+                    log!("outgoing admin answer to {}: {e:#}", from.fmt_short());
+                    break;
+                }
+            }
+            Ok(Some(_)) => {}
+            Ok(None) | Err(_) => break,
+        }
+    }
 }
 
 /// Says hello on `conn` (again whenever woken, and every `HELLO_AGAIN`
 /// status rounds, or `LAN_HELLO_AGAIN` for LAN-only temporary peers), keeping
 /// the status fresh, until the connection ends. Returns whether the other side refused.
 async fn talk(sh: &Arc<Shared>, id: EndpointId, conn: &Connection, wake: &Notify) -> bool {
+    let admin_task = tokio::spawn(serve_admin_on_outgoing(sh.clone(), conn.clone()));
+    struct AbortOnDrop(tokio::task::JoinHandle<()>);
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+    let _admin_guard = AbortOnDrop(admin_task);
     // When `conn` last answered a hello.
     let mut answered: Option<Instant> = None;
     let mut warmup = 8u32;
@@ -2956,6 +3899,8 @@ async fn talk(sh: &Arc<Shared>, id: EndpointId, conn: &Connection, wake: &Notify
             let probe = matches!((answered, called), (Some(a), Some(c)) if c > a);
             (hi, sent, is_lan_temp(&st, &id), probe)
         };
+        let batch_token = match &hi { Msg::BatchEnroll { token, .. } => Some(*token), _ => None };
+        let regular_hi = matches!(&hi, Msg::MeetHi { token: None, event: meet::EVENT_NONE, .. });
         let reply = if lan_temp {
             meet::ask_within(conn, &hi, LAN_ASK_WAIT).await
         } else if probe {
@@ -2967,11 +3912,20 @@ async fn talk(sh: &Arc<Shared>, id: EndpointId, conn: &Connection, wake: &Notify
             answered = Some(Instant::now());
         }
         match reply {
-            Ok(Msg::MeetWelcome { name, home, event, platform, form }) => {
+            Ok(Msg::MeetWelcome { name, home, event, platform, form, version, direct_wan_candidates }) => {
                 let (first, done) = {
                     let mut st = sh.st.lock().unwrap();
+                    if lan_temp && (conn.close_reason().is_some() || !sh.lan_open(&st)) { return false; }
+                    if st.pending_enrolls.get(&id) != batch_token { return false; } // a replaced or cancelled request
+                    if batch_token.is_some() {
+                        if event != meet::EVENT_NONE || conn.remote_id() != id { return false; }
+                        if let Err(e) = sh.confirm_pending(&mut st, id) { log!("save batch confirmation: {e:#}"); return false; }
+                    }
                     let first = sent != meet::EVENT_FORGET && st.peers.get(&id).is_none_or(|p| p.conn.is_none());
-                    sh.welcomed(&mut st, &id, conn, name.clone(), home, sent, event, platform, form);
+                    let regular = regular_hi && event == meet::EVENT_NONE && conn.remote_id() == id
+                        && st.store.get(&id).is_some_and(|d| !d.tell);
+                    sh.welcomed(&mut st, &id, conn, name.clone(), home, sent, event, platform, form, version);
+                    if regular { sh.receive_meet_wan(&mut st, conn, direct_wan_candidates); }
                     (first, sent == meet::EVENT_FORGET || !sh.wanted(&st, &id))
                 };
                 if first {
@@ -2988,6 +3942,12 @@ async fn talk(sh: &Arc<Shared>, id: EndpointId, conn: &Connection, wake: &Notify
             }
             Ok(Msg::MeetRefuse { reason }) => {
                 let mut st = sh.st.lock().unwrap();
+                if lan_temp && (conn.close_reason().is_some() || !sh.lan_open(&st)) { return false; }
+                if st.pending_enrolls.get(&id) != batch_token { return false; }
+                if batch_token.is_some() {
+                    if !matches!(reason, meet::REFUSE_BATCH_EXPIRED | meet::REFUSE_BATCH_FULL | meet::REFUSE_BATCH_INVALID) { return false; }
+                    if let Err(e) = sh.clear_pending(&mut st, &id) { log!("save batch refusal: {e:#}"); return false; }
+                }
                 sh.refused(&mut st, &id, reason, sent);
                 drop(st);
                 sh.changed();
@@ -3157,7 +4117,7 @@ async fn serve_meet(sh: Arc<Shared>, conn: Connection) {
     let mut watching = false;
     loop {
         match meet::next_hi(&conn).await {
-            Ok(Some((Msg::MeetHi { name, home, token, event, platform, form }, send))) => {
+            Ok(Some((Msg::MeetHi { name, home, token, event, platform, form, version, direct_wan_candidates }, send))) => {
                 let forget = event == meet::EVENT_FORGET && token.is_none();
                 // A device met only on the LAN is let in for its LAN path;
                 // when its handshake finished over a relay, that path opens
@@ -3169,7 +4129,7 @@ async fn serve_meet(sh: Arc<Shared>, conn: Connection) {
                 if wait_lan && net::wait_lan_addr(&conn, Duration::from_millis(1500)).await.is_none() {
                     log!("{} ({name}) is not on this LAN yet: {}", from.fmt_short(), net::describe_paths(&conn));
                 }
-                let reply = sh.on_hi(from, &conn, name, home, token, event, platform, form);
+                let reply = sh.on_hi(from, &conn, name, home, token, event, platform, form, version, direct_wan_candidates);
                 let welcomed = matches!(reply, Msg::MeetWelcome { .. });
                 let refused_forgotten = matches!(reply, Msg::MeetRefuse { reason } if reason == meet::REFUSE_FORGOTTEN);
                 if let Err(e) = meet::answer(send, &reply).await {
@@ -3201,6 +4161,28 @@ async fn serve_meet(sh: Arc<Shared>, conn: Connection) {
                 if welcomed && !watching {
                     watching = true;
                     tokio::spawn(watch_incoming(sh.clone(), conn.clone()));
+                }
+            }
+            Ok(Some((Msg::BatchEnroll { name, home, token, platform, form, version }, send))) => {
+                let reply = match sh.on_batch_enroll(from, name, home, token, platform, form, version) {
+                    Ok(reply) => reply,
+                    Err(e) => { log!("save batch enrollment: {e:#}"); break; } // retry; never signal success on a disk error
+                };
+                let welcomed = matches!(reply, Msg::MeetWelcome { .. });
+                if let Err(e) = meet::answer(send, &reply).await {
+                    log!("batch-enroll answer to {}: {e:#}", from.fmt_short());
+                    break;
+                }
+                if welcomed && !watching {
+                    watching = true;
+                    tokio::spawn(watch_incoming(sh.clone(), conn.clone()));
+                }
+            }
+            Ok(Some((Msg::AdminReq { kind, payload }, send))) => {
+                let reply = sh.handle_admin(from, kind, payload).await;
+                if let Err(e) = meet::answer(send, &reply).await {
+                    log!("admin answer to {}: {e:#}", from.fmt_short());
+                    break;
                 }
             }
             Ok(_) => break,
@@ -3345,7 +4327,12 @@ async fn serve_desktop(sh: Arc<Shared>, conn: Connection, floor: crate::cc::Floo
         return log!("desktop connection from {}: no control stream", remote.fmt_short());
     };
     let hello = match tokio::time::timeout(Duration::from_secs(5), read_msg(&mut recv)).await {
-        Ok(Ok(Msg::Hello { caps, proof, quality, vdisplay })) => (host::Hello { caps, quality, vdisplay }, proof),
+        Ok(Ok(Msg::Hello { caps, proof, quality, vdisplay })) =>
+            (host::Hello { caps, quality, vdisplay, restore_vdisplays: Vec::new(), private_grant: None }, proof),
+        Ok(Ok(Msg::HelloWithVdisplayMemory { caps, proof, quality, vdisplay, restore_vdisplays })) =>
+            (host::Hello { caps, quality, vdisplay, restore_vdisplays, private_grant: None }, proof),
+        Ok(Ok(Msg::PrivateHello { caps, proof, quality, vdisplay, grant })) if caps & proto::CAN_DETACHED_DISPLAY != 0 =>
+            (host::Hello { caps, quality, vdisplay, restore_vdisplays: Vec::new(), private_grant: Some(grant) }, proof),
         _ => {
             conn.close(net::CLOSE_NOT_MET.into(), b"expected hello");
             return;
@@ -3407,7 +4394,247 @@ fn transport_lost(reason: Option<&iroh::endpoint::ConnectionError>) -> bool {
     matches!(reason, Some(ConnectionError::TimedOut | ConnectionError::Reset))
 }
 
-/// A shell, command or copy (`term`): who it is, whether it may (as for a desktop session), then the request.
+/// Local loopback proxy loop for pooled CLI `exec`/`cp` streams.
+async fn term_proxy_loop(sh: Arc<Shared>, listener: tokio::net::TcpListener, token: [u8; 32]) {
+    loop {
+        if sh.is_stopped() {
+            return;
+        }
+        let Ok((stream, _)) = listener.accept().await else {
+            return;
+        };
+        let sh = sh.clone();
+        tokio::spawn(async move {
+            let _ = handle_term_proxy_conn(sh, stream, token).await;
+        });
+    }
+}
+
+/// Dials a fresh `term::ALPN` QUIC connection using this node's already-warm endpoint.
+async fn dial_term_fresh(sh: &Arc<Shared>, target: EndpointId) -> Result<Connection> {
+    let (addrs, relays) = {
+        let st = sh.st.lock().unwrap();
+        let (mut addrs, mut relays) = sh.dial_plan(&st, &target, 0);
+        let live = st
+            .peers
+            .get(&target)
+            .and_then(|p| p.conn.as_ref())
+            .filter(|c| c.close_reason().is_none())
+            .and_then(net::direct_addr);
+        let lan = st.peers.get(&target).and_then(|p| p.lan.filter(|_| p.on_lan()).map(|(a, _)| a));
+        if live.is_some() || lan.is_some() {
+            addrs = net::merge_live_addrs(live, lan, &addrs);
+        }
+        let home = st.peers.get(&target).map(|p| p.home.clone()).filter(|h| !h.is_empty());
+        let home = home.or_else(|| st.store.get(&target).map(|d| d.relays.clone())).unwrap_or_default();
+        if home.iter().any(|r| net::public_index(r).is_none()) {
+            relays.retain(|r| net::public_index(r).is_none());
+        } else if st.settings.public_relays {
+            for u in net::public_relays() {
+                if !relays.iter().any(|r| rc_proto::select::same_relay(r, &u)) {
+                    relays.push(u);
+                }
+            }
+        }
+        if relays.is_empty() {
+            relays = own_map(&st.settings, &st.relay_active).unwrap_or_default();
+            if st.settings.public_relays && relays.is_empty() {
+                relays.extend(net::public_relays());
+            }
+        }
+        (addrs, relays)
+    };
+    rc_relay::tls::learn_all(&relays);
+    let ep = sh.ep();
+    let outcome = net::connect_with_fallback(&ep, target, &addrs, &relays, &[], term::ALPN, Duration::from_secs(15), || None).await;
+    if outcome.poisoned_addrs {
+        let mut st = sh.st.lock().unwrap();
+        if let Some(d) = st.store.get_mut(&target) {
+            d.addrs.clear();
+            let _ = st.store.save();
+        }
+    }
+    match outcome.result {
+        net::DialResult::Connected(c) => Ok(c),
+        net::DialResult::Failed(e) if format!("{e:#}").contains("no application protocol") || format!("{e:#}").contains("ALPN") => {
+            bail!(
+                "{}",
+                crate::i18n::tr(
+                    "对方的 remote-control 版本太旧，没有终端功能，请对方更新",
+                    "The remote peer's remote-control version is too old and lacks terminal support; ask them to update",
+                )
+            )
+        }
+        net::DialResult::Failed(e) if !format!("{e:#}").contains("timed out") => {
+            bail!("{}{e:#}", crate::i18n::tr("连不上对方：", "Could not connect to peer: "))
+        }
+        _ => bail!(
+            "{}",
+            crate::i18n::tr(
+                "连不上对方：没有回应（对方没开机、没联网、睡着了，或者找不到通路）",
+                "Could not connect to peer: no response (device may be powered off, offline, asleep, or unreachable)",
+            )
+        ),
+    }
+}
+
+/// Acquires a pooled `term::ALPN` connection to `target` and opens a bi-stream; if the
+/// cached connection was closed (e.g. older v1 host that closes after 1 stream), redials once.
+async fn open_pooled_term_stream(
+    sh: &Arc<Shared>,
+    target: EndpointId,
+) -> Result<(Connection, iroh::endpoint::SendStream, iroh::endpoint::RecvStream)> {
+    let cached = {
+        let mut pool = sh.term_pool.lock().await;
+        pool.get_mut(&target).and_then(|(c, last)| {
+            if c.close_reason().is_none() {
+                *last = Instant::now();
+                Some(c.clone())
+            } else {
+                None
+            }
+        })
+    };
+    if let Some(conn) = cached {
+        if let Ok((send, recv)) = conn.open_bi().await {
+            return Ok((conn, send, recv));
+        }
+        let mut pool = sh.term_pool.lock().await;
+        pool.remove(&target);
+    }
+    let conn = dial_term_fresh(sh, target).await?;
+    let (send, recv) = conn.open_bi().await.context("open pooled term stream")?;
+    {
+        let mut pool = sh.term_pool.lock().await;
+        pool.insert(target, (conn.clone(), Instant::now()));
+    }
+    Ok((conn, send, recv))
+}
+
+async fn handle_term_proxy_conn(sh: Arc<Shared>, stream: tokio::net::TcpStream, expected_token: [u8; 32]) -> Result<()> {
+    use tokio::io::AsyncReadExt;
+    let _ = stream.set_nodelay(true);
+    let (mut tcp_r, mut tcp_w) = stream.into_split();
+    let mut tok = [0u8; 32];
+    tcp_r.read_exact(&mut tok).await?;
+    if tok != expected_token {
+        return Ok(());
+    }
+    let mut id_bytes = [0u8; 32];
+    tcp_r.read_exact(&mut id_bytes).await?;
+    let target = EndpointId::from_bytes(&id_bytes)?;
+    let Some((term::OPEN, open_payload)) = term::read_frame_io(&mut tcp_r).await? else {
+        return Ok(());
+    };
+    let mut open = match term::Open::decode(&open_payload) {
+        Ok(o) => o,
+        Err(e) => {
+            let _ = term::write_frame_io(&mut tcp_w, term::ERROR, format!("{e:#}").as_bytes()).await;
+            return Ok(());
+        }
+    };
+    // Connected from this node's own device key: empty proof authenticates directly as `sh.me`.
+    open.proof.clear();
+
+    let (conn, mut q_send, mut q_recv) = match open_pooled_term_stream(&sh, target).await {
+        Ok(x) => x,
+        Err(e) => {
+            let _ = term::write_frame_io(&mut tcp_w, term::ERROR, format!("{e:#}").as_bytes()).await;
+            return Ok(());
+        }
+    };
+    if let Err(e) = term::write_frame(&mut q_send, term::OPEN, &open.encode()).await {
+        // Stale pooled connection: evict and retry once on a fresh connection.
+        sh.term_pool.lock().await.remove(&target);
+        match open_pooled_term_stream(&sh, target).await {
+            Ok((c2, mut s2, r2)) => {
+                if let Err(e2) = term::write_frame(&mut s2, term::OPEN, &open.encode()).await {
+                    let _ = term::write_frame_io(&mut tcp_w, term::ERROR, format!("{e2:#}").as_bytes()).await;
+                    return Ok(());
+                }
+                q_send = s2;
+                q_recv = r2;
+                let _ = c2;
+            }
+            Err(_) => {
+                let _ = term::write_frame_io(&mut tcp_w, term::ERROR, format!("{e:#}").as_bytes()).await;
+                return Ok(());
+            }
+        }
+    }
+
+    // Pump frames bidirectionally between local CLI TCP and remote QUIC bi-stream.
+    let up = tokio::spawn(async move {
+        while let Ok(Some((k, p))) = term::read_frame_io(&mut tcp_r).await {
+            if term::write_frame(&mut q_send, k, &p).await.is_err() {
+                break;
+            }
+        }
+        let _ = q_send.finish();
+    });
+    let down = tokio::spawn(async move {
+        while let Ok(Some((k, p))) = term::read_frame(&mut q_recv).await {
+            if term::write_frame_io(&mut tcp_w, k, &p).await.is_err() {
+                break;
+            }
+        }
+    });
+    let _ = down.await;
+    up.abort();
+    // Refresh last-used timestamp if still alive.
+    if conn.close_reason().is_none() {
+        let mut pool = sh.term_pool.lock().await;
+        if let Some((_, last)) = pool.get_mut(&target) {
+            *last = Instant::now();
+        }
+    } else {
+        sh.term_pool.lock().await.remove(&target);
+    }
+    Ok(())
+}
+
+/// Appends one compact JSONL audit record to `agent-audit.jsonl` next to `device.key`.
+fn append_agent_audit(
+    key_path: &Path,
+    device: EndpointId,
+    name: &str,
+    open: &term::Open,
+    outcome: &Result<term::ServeOutcome>,
+    duration_ms: u64,
+) {
+    use std::io::Write;
+    let path = key_path.with_file_name("agent-audit.jsonl");
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let summary: String = open.text.chars().take(160).collect();
+    let (exit_code, timed_out, err_str) = match outcome {
+        Ok(o) => (o.exit_code, o.timed_out, None),
+        Err(e) => (None, false, Some(format!("{e:#}"))),
+    };
+    let rec = serde_json::json!({
+        "ts": ts,
+        "peer_id": device.fmt_short().to_string(),
+        "peer_name": name,
+        "what": format!("{:?}", open.what),
+        "shell": open.shell.as_str(),
+        "elevated": open.is_elevated(),
+        "detach": open.is_detach(),
+        "cwd": open.cwd,
+        "summary": summary,
+        "exit_code": exit_code,
+        "timed_out": timed_out,
+        "error": err_str,
+        "duration_ms": duration_ms,
+    });
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = writeln!(f, "{rec}");
+    }
+}
+
+/// A shell, command or copy (`term`): supports both single-stream v1 clients and
+/// pooled multi-stream v2 clients reusing one QUIC connection.
 async fn serve_term(sh: Arc<Shared>, conn: Connection) {
     let remote = conn.remote_id();
     let Ok(Ok((mut send, mut recv))) = tokio::time::timeout(Duration::from_secs(5), conn.accept_bi()).await else {
@@ -3427,25 +4654,121 @@ async fn serve_term(sh: Arc<Shared>, conn: Connection) {
             return conn.close(net::CLOSE_NOT_MET.into(), b"bad proof");
         }
     };
-    let Admitted { name, .. } = match admit(&sh, device, &conn, &mut send, &term::frame(term::WAITING, &[])).await {
-        Ok(a) => a,
-        Err(code) => {
-            log!("refused a terminal request from {} (close code {code})", device.fmt_short());
-            return conn.close(code.into(), b"refused");
-        }
-    };
-    let what = open.what;
-    log!("{name} ({}): {what:?}{}", device.fmt_short(), if what == term::What::Exec { format!(" {:?}", open.text) } else { String::new() });
-    sh.changed();
-    host::track(&conn);
-    let r = term::serve(open, conn.clone(), send, recv, sh.opts.service).await;
-    host::untrack(&conn);
-    if let Err(e) = r {
-        log!("{what:?} for {name}: {e:#}");
+    let allow_locked = open.what != term::What::Shell;
+    let Admitted { name, auto_accept } =
+        match admit_inner(&sh, device, &conn, &mut send, &term::frame(term::WAITING, &[]), allow_locked).await {
+            Ok(a) => a,
+            Err(code) => {
+                log!("refused a terminal request from {} (close code {code})", device.fmt_short());
+                return conn.close(code.into(), b"refused");
+            }
+        };
+
+    // Release the hosting slot back to LINGER once each stream finishes so an
+    // idle pooled CLI connection (up to 180 s) does not lock out other
+    // auto-accept devices with CLOSE_BUSY.
+    struct HostingUseGuard {
+        sh: Arc<Shared>,
+        linger: bool,
     }
-    // The client closes once it has everything; the stream's end is not that.
-    let _ = tokio::time::timeout(Duration::from_secs(5), conn.closed()).await;
-    end_use(&mut sh.st.lock().unwrap(), what != term::What::Shell);
+    impl Drop for HostingUseGuard {
+        fn drop(&mut self) {
+            end_use(&mut self.sh.st.lock().unwrap(), self.linger);
+            self.sh.changed();
+        }
+    }
+
+    let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let spawn_stream = |sh: Arc<Shared>,
+                        conn: Connection,
+                        open: term::Open,
+                        send: iroh::endpoint::SendStream,
+                        recv: iroh::endpoint::RecvStream,
+                        name: String,
+                        active: Arc<std::sync::atomic::AtomicUsize>| {
+        active.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let guard = HostingUseGuard { sh: sh.clone(), linger: open.what != term::What::Shell };
+        tokio::spawn(async move {
+            let _hosting_guard = guard;
+            let started = Instant::now();
+            let what = open.what;
+            let ai_admin = sh.st.lock().unwrap().settings.ai_admin;
+            log!(
+                "{name} ({}): {what:?}{}",
+                device.fmt_short(),
+                if what == term::What::Exec { format!(" {:?}", open.text) } else { String::new() }
+            );
+            sh.changed();
+            host::track(&conn);
+            let r = term::serve(open.clone(), conn.clone(), send, recv, sh.opts.service, ai_admin, sh.vdisplay.clone()).await;
+            host::untrack(&conn, &sh.privacy).await;
+            if let Err(e) = &r {
+                log!("{what:?} for {name}: {e:#}");
+            }
+            append_agent_audit(&sh.opts.key, device, &name, &open, &r, started.elapsed().as_millis() as u64);
+            active.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        });
+    };
+
+    // `admit_inner` already acquired the first hosting use for `open`.
+    spawn_stream(sh.clone(), conn.clone(), open, send, recv, name.clone(), active.clone());
+
+    // Keep accepting additional bi-streams on this admitted connection (pooled CLI reuse).
+    // Old v1 clients close `conn` immediately after 1 stream, which terminates this loop at once.
+    loop {
+        let wait = if active.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            Duration::from_secs(180)
+        } else {
+            Duration::from_secs(3600)
+        };
+        tokio::select! {
+            _ = conn.closed() => break,
+            res = tokio::time::timeout(wait, conn.accept_bi()) => {
+                match res {
+                    Ok(Ok((s2, mut r2))) => {
+                        let open2 = match tokio::time::timeout(Duration::from_secs(5), term::read_frame(&mut r2)).await {
+                            Ok(Ok(Some((term::OPEN, b)))) => term::Open::decode(&b).ok(),
+                            _ => None,
+                        };
+                        if let Some(open2) = open2 {
+                            let re_admitted = {
+                                let mut st = sh.st.lock().unwrap();
+                                hosting_over(&mut st);
+                                match &st.hosting {
+                                    Some(h) if h.id == device => {
+                                        start_hosting(&sh, &mut st, device, &name);
+                                        true
+                                    }
+                                    Some(h) if can_yield_idle_hosting(h.id, h.uses, device, auto_accept) => {
+                                        st.hosting = None;
+                                        start_hosting(&sh, &mut st, device, &name);
+                                        true
+                                    }
+                                    None if auto_accept => {
+                                        start_hosting(&sh, &mut st, device, &name);
+                                        true
+                                    }
+                                    _ => false,
+                                }
+                            };
+                            if !re_admitted {
+                                conn.close(net::CLOSE_BUSY.into(), b"hosting ended");
+                                break;
+                            }
+                            spawn_stream(sh.clone(), conn.clone(), open2, s2, r2, name.clone(), active.clone());
+                        }
+                    }
+                    Ok(Err(_)) => break,
+                    Err(_) => {
+                        if active.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                            conn.close(0u32.into(), b"idle");
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
     sh.changed();
 }
 
@@ -3460,7 +4783,20 @@ struct Admitted {
 /// not on the lock screen). On success the
 /// session is marked as hosted and its bar shows. Errors are close codes.
 async fn admit(sh: &Arc<Shared>, device: EndpointId, conn: &Connection, send: &mut iroh::endpoint::SendStream, waiting: &[u8]) -> Result<Admitted, u32> {
-    let (kind, name) = {
+    admit_inner(sh, device, conn, send, waiting, false).await
+}
+
+/// When `allow_locked_auto` is true (non-desktop `exec`/`cp` from an `auto_accept`
+/// "my computer" peer), admission succeeds even when the host is locked or headless.
+async fn admit_inner(
+    sh: &Arc<Shared>,
+    device: EndpointId,
+    conn: &Connection,
+    send: &mut iroh::endpoint::SendStream,
+    waiting: &[u8],
+    allow_locked_auto: bool,
+) -> Result<Admitted, u32> {
+    let (kind, name, mut visibility) = {
         let mut st = sh.st.lock().unwrap();
         if device == sh.me {
             return Err(net::CLOSE_NOT_MET);
@@ -3474,7 +4810,7 @@ async fn admit(sh: &Arc<Shared>, device: EndpointId, conn: &Connection, send: &m
                 if !can_yield_idle_hosting(h.id, h.uses, device, auto_accept) {
                     return Err(net::CLOSE_BUSY);
                 }
-                if !st.settings.lock_control && !desktop::user_desktop_shown() {
+                if !(allow_locked_auto && auto_accept) && !st.settings.lock_control && !desktop::user_desktop_shown() {
                     return Err(net::CLOSE_LOCKED);
                 }
                 log!(
@@ -3493,15 +4829,15 @@ async fn admit(sh: &Arc<Shared>, device: EndpointId, conn: &Connection, send: &m
             }
             None => {}
         }
+        if !(allow_locked_auto && auto_accept) && !st.settings.lock_control && !desktop::user_desktop_shown() {
+            return Err(net::CLOSE_LOCKED);
+        }
         if st.handoff_host.as_ref().is_some_and(|(hid, _, deadline)| *hid == device && Instant::now() < *deadline) {
             let (_, hname, _) = st.handoff_host.take().unwrap();
             let shown = if hname.is_empty() { name } else { hname };
             start_hosting(sh, &mut st, device, &shown);
             log!("resumed hosting {shown} ({}) after service handoff", device.fmt_short());
             return Ok(Admitted { name: shown, auto_accept });
-        }
-        if !st.settings.lock_control && !desktop::user_desktop_shown() {
-            return Err(net::CLOSE_LOCKED);
         }
         if auto_accept {
             start_hosting(sh, &mut st, device, &name);
@@ -3532,7 +4868,8 @@ async fn admit(sh: &Arc<Shared>, device: EndpointId, conn: &Connection, send: &m
             return Err(net::CLOSE_BUSY);
         }
         st.asking = Some(name.clone());
-        (kind, name)
+        let visibility = (kind == Kind::New { via_code: false }).then(|| sh.lan_visibility.subscribe());
+        (kind, name, visibility)
     };
     sh.changed();
     let _ = send.write_all(waiting).await;
@@ -3540,6 +4877,10 @@ async fn admit(sh: &Arc<Shared>, device: EndpointId, conn: &Connection, send: &m
     let mut asking = consent::ask(&name, kind, ASK_WAIT);
     let answer = tokio::select! {
         a = &mut asking.rx => a.unwrap_or(Answer::Cancelled),
+        _ = lan_visibility_changed(&mut visibility) => {
+            asking.cancel();
+            Answer::Cancelled
+        }
         _ = conn.closed() => {
             asking.cancel();
             Answer::Cancelled
@@ -3557,7 +4898,7 @@ async fn admit(sh: &Arc<Shared>, device: EndpointId, conn: &Connection, send: &m
         Answer::NoAnswer | Answer::Cancelled => return Err(net::CLOSE_NO_ANSWER),
         Answer::Allow => {}
     }
-    if conn.close_reason().is_some() {
+    if conn.close_reason().is_some() || lan_consent_expired(st.settings.lan_visible, visibility.as_ref()) {
         return Err(net::CLOSE_NO_ANSWER);
     }
     if st.hosting.as_ref().is_some_and(|h| h.id != device) {
@@ -3566,6 +4907,18 @@ async fn admit(sh: &Arc<Shared>, device: EndpointId, conn: &Connection, send: &m
     let auto_accept = st.store.get(&device).is_some_and(|d| d.auto_accept);
     start_hosting(sh, &mut st, device, &name);
     Ok(Admitted { name, auto_accept })
+}
+
+async fn lan_visibility_changed(visibility: &mut Option<watch::Receiver<bool>>) {
+    if let Some(visibility) = visibility {
+        let _ = visibility.changed().await;
+    } else {
+        std::future::pending::<()>().await;
+    }
+}
+
+fn lan_consent_expired(visible: bool, visibility: Option<&watch::Receiver<bool>>) -> bool {
+    visibility.is_some_and(|v| !visible || v.has_changed().unwrap_or(true))
 }
 
 /// Whether an incoming `remember` request (`meet::EVENT_ASK`) should pop up a
@@ -3641,11 +4994,18 @@ async fn discovery_loop(sh: Arc<Shared>) {
         if sh.is_stopped() {
             return;
         }
-        if !sh.lobby_open(&sh.st.lock().unwrap()) {
+        let mut visibility = sh.lan_visibility.subscribe();
+        let visible = *visibility.borrow_and_update();
+        if !visible || !sh.lobby_open(&sh.st.lock().unwrap()) {
             tokio::time::sleep(Duration::from_secs(1)).await;
             continue;
         }
-        let found = match discovery::scan(Duration::from_millis(1500), &sh.me).await {
+        let scan = tokio::select! {
+            biased;
+            _ = visibility.changed() => continue,
+            result = discovery::scan(Duration::from_millis(1500), &sh.me) => result,
+        };
+        let found = match scan {
             Ok(f) => f,
             Err(e) => {
                 log!("LAN search: {e:#}");
@@ -3655,6 +5015,10 @@ async fn discovery_loop(sh: Arc<Shared>) {
         let mut try_direct = Vec::new();
         {
             let mut st = sh.st.lock().unwrap();
+            // A result from before a toggle (even off then on) is no longer current.
+            if !sh.lan_open(&st) || visibility.has_changed().unwrap_or(true) {
+                continue;
+            }
             for f in found {
                 if logged.insert(f.id) {
                     log!("found {} ({}) on the LAN at {}", f.name, f.id.fmt_short(), f.addr);
@@ -3673,13 +5037,32 @@ async fn discovery_loop(sh: Arc<Shared>) {
                 if p.met.is_none() && !forgotten {
                     p.met = Some(Met::Lan);
                 }
+                let no_direct = p
+                    .conn
+                    .as_ref()
+                    .filter(|c| c.close_reason().is_none())
+                    .is_some_and(|c| !net::has_direct_path(c));
                 if let Some(conn) = p.conn.as_ref().filter(|c| c.close_reason().is_none())
                     && (!was_seen || addr_changed || !net::has_direct_path(conn))
                 {
                     try_direct.push((f.id, f.addr));
                 }
-                // Just appeared or moved to a new port: try it now rather than at the next round.
-                let kick = ((!was_seen || addr_changed) && !matches!(p.status, Status::Online { .. })) || !p.running;
+                // Just appeared or moved to a new port: abort any stale dial and try now.
+                // Also wake `peer_loop` (rate-limited) when the card is Online only over
+                // a relay (e.g. an incoming server-side connection where `try_direct_addr`
+                // is a no-op) so our own client-side dial can upgrade directly over LAN.
+                let online = matches!(p.status, Status::Online { .. });
+                let lan_upgrade = no_direct
+                    && (!was_seen
+                        || addr_changed
+                        || p.last_lan_upgrade.is_none_or(|t| t.elapsed() >= LAN_UPGRADE_COOLDOWN));
+                if lan_upgrade {
+                    p.last_lan_upgrade = Some(Instant::now());
+                }
+                let kick = ((!was_seen || addr_changed) && !online) || lan_upgrade || !p.running;
+                if addr_changed && !online {
+                    p.redial = p.redial.wrapping_add(1);
+                }
                 if kick {
                     sh.ensure(&mut st, f.id);
                 }
@@ -3734,6 +5117,33 @@ fn process_alive(pid: &str) -> bool {
         let _ = CloseHandle(h);
         alive
     }
+}
+
+/// Clears temporary discovery state without revoking an existing authorization.
+fn clear_lan_discovery_peers(
+    peers: &mut BTreeMap<EndpointId, Peer>,
+    store: &Store,
+    pending: &crate::batch::PendingEnrolls,
+) -> BTreeSet<EndpointId> {
+    let mut closed = BTreeSet::new();
+    for (id, p) in peers {
+        if p.met != Some(Met::Lan) || store.get(id).is_some() {
+            continue;
+        }
+        p.met = None;
+        p.lan = None;
+        p.ask = Ask::None;
+        p.say_no = false;
+        if !store.is_forgotten(id) && pending.code(id).is_none() {
+            p.redial = p.redial.wrapping_add(1);
+            p.conn = None;
+            p.since = None;
+            p.status = Status::Offline;
+            closed.insert(*id);
+        }
+        p.wake.notify_one();
+    }
+    closed
 }
 
 /// What follows from the lobby window closing in service mode.
@@ -3862,7 +5272,12 @@ async fn guests_loop(sh: Arc<Shared>) {
         }
         let (relays, mut guests, invites) = {
             let st = sh.st.lock().unwrap();
-            (st.settings.relays.clone(), sh.guests(&st), sh.invites(&st))
+            if st.settings.relays.is_empty() {
+                // No lists to publish. Still reconcile previously tracked relays below.
+                (Vec::new(), Vec::new(), Vec::new())
+            } else {
+                (st.settings.relays.clone(), sh.guests(&st), sh.invites(&st))
+            }
         };
         let removed: Vec<Vec<RelayUrl>> = tracked.keys().filter(|r| !relays.contains(r)).cloned().collect();
         for old in removed {
@@ -3901,7 +5316,10 @@ async fn guests_loop(sh: Arc<Shared>) {
                 if !dropped.is_empty() {
                     let mut changed = false;
                     for id in dropped {
-                        changed |= sh.drop_guest(id, "kicked on relay");
+                        match sh.drop_guest(id, "kicked on relay") {
+                            Ok(v) => changed |= v,
+                            Err(e) => log!("persist relay removal: {e:#}"),
+                        }
                     }
                     // The relays before this one in the list get the shorter list too.
                     sh.guests_wake.notify_one();
@@ -4200,16 +5618,16 @@ async fn keep_loop(sh: Arc<Shared>) {
             let St { settings, store, peers, .. } = &mut *guard;
             let at_own = net::home_relay(&ep).is_some_and(|h| group_of(settings, &h).is_some());
             for (id, p) in peers.iter_mut() {
-                let want = {
-                    let listed_or_code = store.get(id).is_some() || p.met == Some(Met::Code);
-                    let main = p.conn.as_ref().filter(|c| c.close_reason().is_none());
-                    match main {
-                        Some(c) if !at_own && listed_or_code => their_relay(p, store.get(id)).filter(|r| {
-                            !net::through_relay(c, r) && p.since.is_some_and(|t| t.elapsed() >= KEEP_OPEN)
-                        }),
-                        _ => None,
+                let main = p.conn.as_ref().filter(|c| c.close_reason().is_none());
+                let want = main.filter(|_| !at_own).and_then(|c| {
+                    let saved = store.get(id);
+                    if saved.is_none() && p.met != Some(Met::Code) {
+                        return None;
                     }
-                };
+                    their_relay(p, saved).filter(|r| {
+                        !net::through_relay(c, r) && p.since.is_some_and(|t| t.elapsed() >= KEEP_OPEN)
+                    })
+                });
                 if let (Some(r), Some(k)) = (&want, &mut p.keeper)
                     && k.relay == *r
                     && k.conn.close_reason().is_none()
@@ -4363,6 +5781,69 @@ async fn v6_loop(sh: Arc<Shared>) {
     }
 }
 
+/// Refreshes the long-lived `Endpoint` and peer tasks when Windows wakes from
+/// sleep, hibernate, or modern standby (`WM_POWERBROADCAST`). Without this, a
+/// wake that keeps the same local DHCP IP leaves stale NAT mappings, QAD probes,
+/// and backed-off relay actors until the process is manually restarted.
+async fn resume_loop(sh: Arc<Shared>) {
+    let mut rx = crate::goaway::subscribe_resume();
+    loop {
+        if sh.is_stopped() || sh.leaving.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            return;
+        }
+        if sh.is_stopped() || sh.leaving.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        let ep = sh.ep();
+        ep.network_change().await;
+        ep.check_relays().await;
+        {
+            let mut st = sh.st.lock().unwrap();
+            for p in st.peers.values_mut() {
+                p.lan = None;
+                p.wan_hints = None;
+                p.keep_after = None;
+                p.keep_wait = KEEP_WAIT;
+                // Abort any stale in-flight dial on offline peers so they retry
+                // immediately with fresh network state; connected peers get woken
+                // to run an immediate `MeetHi` health probe.
+                if p.conn.as_ref().is_none_or(|c| c.close_reason().is_some()) {
+                    p.redial = p.redial.wrapping_add(1);
+                }
+            }
+        }
+        wake_all(&sh);
+        sh.fallback_wake.notify_one();
+        sh.guests_wake.notify_one();
+        sh.changed();
+        if let Some(vd) = sh.vdisplay.clone() {
+            let sh_vd = sh.clone();
+            tokio::spawn(async move {
+                // Give the display driver / CCD a brief window to settle after resume.
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+                if sh_vd.is_stopped()
+                    || sh_vd.leaving.load(std::sync::atomic::Ordering::SeqCst)
+                    || sh_vd.privacy.is_active()
+                {
+                    return;
+                }
+                match tokio::task::spawn_blocking(move || vd.reconcile_displays()).await {
+                    Ok(Ok(rep)) if rep.changed() => {
+                        log!("vdisplay: reconciled after resume: {rep:?}");
+                        sh_vd.changed();
+                    }
+                    Ok(Ok(_)) => {}
+                    Ok(Err(e)) => log!("vdisplay: reconcile after resume failed: {e:#}"),
+                    Err(e) => log!("vdisplay: reconcile after resume task panicked: {e}"),
+                }
+            });
+        }
+    }
+}
+
 async fn renew(sh: &Arc<Shared>, detoured: bool) -> Result<()> {
     use std::sync::atomic::Ordering::SeqCst;
     let relays = {
@@ -4386,6 +5867,18 @@ async fn renew(sh: &Arc<Shared>, detoured: bool) -> Result<()> {
     *sh.ep.write().unwrap() = ep.clone();
     sh.detoured.store(detoured, SeqCst);
     serve_endpoint(sh, &ep);
+    {
+        let mut st = sh.st.lock().unwrap();
+        for p in st.peers.values_mut() {
+            // A viewer's old NAT mapping is not evidence on the replacement network.
+            p.view_hints.clear();
+            // Bump `redial` so any dial still in flight on the closed old
+            // endpoint aborts immediately instead of waiting out its timeout.
+            p.redial = p.redial.wrapping_add(1);
+            p.keep_after = None;
+            p.keep_wait = KEEP_WAIT;
+        }
+    }
     wake_all(sh);
     sh.changed();
     Ok(())
@@ -4481,9 +5974,48 @@ pub async fn run_headless(opts: Options) -> Result<()> {
     let node = Node::start(opts).await.context("start the node")?;
     serve_pipe(&node);
     let code = crate::goaway::wait().await;
-    node.goodbye(code).await;
+    if code == net::CLOSE_HANDOFF {
+        node.stop_for_handoff().await;
+    } else {
+        node.goodbye(code).await;
+    }
     crate::goaway::done();
     Ok(())
+}
+
+#[cfg(test)]
+mod meet_rtt_tests {
+    use super::{MeetRtt, PathKind};
+    use iroh::endpoint::PathId;
+
+    #[test]
+    fn smooths_only_samples_from_the_same_selected_route() {
+        let mut f = MeetRtt::default();
+        let a = PathId::from(1u32);
+        let b = PathId::from(2u32);
+        assert_eq!(f.sample(Some((a, PathKind::Relay, 300.0))).1, 300.0);
+        assert_eq!(f.sample(Some((b, PathKind::Direct, 3.0))).1, 3.0);
+        // Ignore a single spike on the same direct path.
+        assert_eq!(f.sample(Some((b, PathKind::Direct, 180.0))).1, 3.0);
+        // Different direct path: do not smooth it against the previous one.
+        assert_eq!(f.sample(Some((a, PathKind::Direct, 15.0))).1, 15.0);
+        f.reset(); // A new meet connection can reuse the same path ID.
+        assert_eq!(f.sample(Some((a, PathKind::Direct, 20.0))).1, 20.0);
+    }
+
+    #[test]
+    fn missing_or_invalid_sample_never_reuses_old_rtt() {
+        let mut f = MeetRtt::default();
+        let a = PathId::from(0u32);
+        f.sample(Some((a, PathKind::Relay, 400.0)));
+        assert_eq!(f.sample(None), (PathKind::None, 0.0));
+        for invalid in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(f.sample(Some((a, PathKind::Direct, 12.0))).1, 12.0);
+            assert_eq!(f.sample(Some((a, PathKind::Direct, invalid))), (PathKind::Direct, 0.0));
+            assert_eq!(f.sample(Some((a, PathKind::Direct, 0.5))).1, 0.5);
+            f.reset();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -4828,10 +6360,11 @@ mod live {
         let (ida, idb) = (na.sh.me, nb.sh.me);
         wait("B sees A", &|| online(&nb, ida));
         wait("A sees B", &|| online(&na, idb));
-        let before = na.sh.ep().bound_sockets();
+        let before = na.sh.ep();
         let detoured = na.sh.detoured.load(std::sync::atomic::Ordering::SeqCst);
         rt.block_on(renew(&na.sh, detoured)).unwrap();
-        assert_ne!(na.sh.ep().bound_sockets(), before, "still the old endpoint");
+        // A fresh endpoint may bind exactly the same UDP port.
+        assert!(before.is_closed() && !na.sh.ep().is_closed(), "endpoint was not replaced");
         let took = wait("A sees B again", &|| online(&na, idb));
         wait("B sees A again", &|| online(&nb, ida));
         println!("back after {took:?}");
@@ -5025,10 +6558,427 @@ mod handoff_tests {
     }
 
     #[test]
+    fn disabling_lan_discovery_preserves_explicit_device_relationships() {
+        let [lan, saved, code, forgotten, enrollment] = [31, 32, 33, 34, 35].map(id);
+        let dir = temp_dir("lan-discovery-off");
+        let mut store = Store::load(&dir.join("devices.txt")).unwrap();
+        store.add(saved).auto_accept = true;
+        store.add(forgotten).forgotten = true;
+        let mut pending = crate::batch::PendingEnrolls::default();
+        pending.entries.insert(enrollment, BatchCode {
+            controller: enrollment, token: [0; 16], find: rc_ident::conn_code::Find::Nowhere, addrs: Vec::new(),
+        });
+        let mut peers = BTreeMap::new();
+        for peer in [lan, saved, code, forgotten, enrollment] {
+            let mut p = Peer::new();
+            p.met = Some(if peer == code { Met::Code } else { Met::Lan });
+            p.ask = Ask::In;
+            p.say_no = true;
+            peers.insert(peer, p);
+        }
+
+        assert_eq!(clear_lan_discovery_peers(&mut peers, &store, &pending), BTreeSet::from([lan]));
+        assert_eq!((peers[&lan].met, peers[&lan].ask, peers[&lan].say_no, peers[&lan].redial), (None, Ask::None, false, 1));
+        assert_eq!(peers[&code].met, Some(Met::Code));
+        assert_eq!(peers[&code].ask, Ask::In);
+        assert_eq!(peers[&saved].met, Some(Met::Lan));
+        assert!(store.get(&saved).unwrap().auto_accept);
+        assert!(store.is_forgotten(&forgotten));
+        assert!(pending.code(&enrollment).is_some());
+        assert!(clear_lan_discovery_peers(&mut peers, &store, &pending).is_empty());
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn old_lan_consent_does_not_survive_disabling_and_reenabling_discovery() {
+        let (setting, old) = watch::channel(true);
+        assert!(!lan_consent_expired(true, Some(&old)));
+        setting.send_replace(false);
+        assert!(lan_consent_expired(false, Some(&old)));
+        assert!(!lan_consent_expired(false, None)); // Explicit code or saved-device consent.
+        setting.send_replace(true);
+        assert!(lan_consent_expired(true, Some(&old)));
+        assert!(!lan_consent_expired(true, Some(&setting.subscribe())));
+    }
+
+    #[test]
+    fn cli_code_requires_open_lobby_but_standalone_host_can_issue() {
+        let dir = temp_dir("cli-code-lobby");
+        std::fs::write(dir.join("settings.txt"), "public_relays=0\nlan_visible=0\n").unwrap();
+        // Do not start a service in this test: service startup updates SCM settings.
+        let mut opts = host::HostArgs::defaults().node_options(false);
+        opts.key = dir.join("device.key");
+        opts.lan = false;
+        opts.manage_vdisplays = false;
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let node = rt.block_on(Node::start(opts)).unwrap();
+        let issue = || {
+            let reply = node.request("code-cli");
+            let code = ConnCode::decode(reply.strip_prefix("ok\t").expect("connection code")).unwrap();
+            assert_eq!(code.device, node.sh.me);
+        };
+
+        issue(); // Standalone host has no lobby to open.
+        let window = format!("{}-1", std::process::id());
+        node.request(&format!("snapshot\t{window}"));
+        issue(); // A visible lobby remains compatible with the CLI.
+        node.request(&format!("lobby-closed\t{window}"));
+        for verb in ["code-cli", "code"] {
+            let rejected = node.request(verb);
+            assert!(rejected.starts_with("err\t"));
+            assert!(!rejected.contains("rc1"));
+        }
+        assert!(node.sh.st.lock().unwrap().codes.is_empty());
+
+        rt.block_on(node.stop());
+        drop(node);
+        drop(rt);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A remembered host starts a fresh node on a new UDP port. Its controller
+    /// stays up; no relay, discovery broadcast, second paste or manual retry.
+    /// This is a two-endpoint meet test, not a WAN/video or OS-reboot test.
+    #[test]
+    fn remembered_host_cold_restart_new_port_reconnects_without_new_code() {
+        let dir = temp_dir("cold-restart-new-port");
+        let opts = |name: &str| {
+            let mut o = host::HostArgs::defaults().node_options(false);
+            o.key = dir.join(name).join("device.key");
+            o.lan = false;
+            o.manage_vdisplays = false;
+            o
+        };
+        for name in ["controller", "host"] {
+            let path = dir.join(name);
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::write(path.join("settings.txt"), "public_relays=0\nlan_visible=0\n").unwrap();
+        }
+        let runtime = || tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        let controller_rt = runtime();
+        let host_rt = runtime();
+        let c = controller_rt.block_on(Node::start(opts("controller"))).unwrap();
+        let h = host_rt.block_on(Node::start(opts("host"))).unwrap();
+        let (cid, hid) = (c.sh.me, h.sh.me);
+        let ask = |n: &Node, req: &str| {
+            let r = n.request(req);
+            r.strip_prefix("ok\t").unwrap_or_else(|| panic!("{req}: {r}")).to_owned()
+        };
+        let wait = |what: &str, ok: &dyn Fn() -> bool| {
+            let start = Instant::now();
+            while !ok() {
+                assert!(start.elapsed() < Duration::from_secs(30), "{what}");
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        };
+        let direct = |n: &Node, id: EndpointId| -> Option<SocketAddr> {
+            let st = n.sh.st.lock().unwrap();
+            let p = st.peers.get(&id)?;
+            let conn = p.conn.as_ref()?;
+            if !matches!(p.status, Status::Online { .. }) || conn.remote_id() != id || conn.close_reason().is_some() {
+                return None;
+            }
+            net::direct_addr(conn)
+        };
+        wait("host offers initial code", &|| ConnCode::find(&ask(&h, "code")).is_some_and(|(c, _)| !c.addrs.is_empty()));
+        ask(&c, &format!("paste\t{}", ask(&h, "code")));
+        wait("initial direct authenticated meet", &|| direct(&c, hid).is_some() && direct(&h, cid).is_some());
+        ask(&c, &format!("remember\t{hid}"));
+        wait("host receives remember request", &|| {
+            h.sh.st.lock().unwrap().peers.get(&cid).is_some_and(|p| matches!(p.ask, Ask::In))
+        });
+        ask(&h, &format!("agree\t{cid}"));
+        let saved = |n: &Node, id: EndpointId, addr: SocketAddr| {
+            Store::load(&store::devices_path(&n.sh.opts.key)).ok().is_some_and(|s|
+                s.get(&id).is_some_and(|d| !d.forgotten && d.addrs.contains(&addr)))
+        };
+        wait("both stores contain their authenticated direct route", &|| {
+            direct(&h, cid).is_some_and(|a| saved(&h, cid, a)) && direct(&c, hid).is_some_and(|a| saved(&c, hid, a))
+        });
+        let old = direct(&c, hid).unwrap();
+        host_rt.block_on(h.stop());
+        drop(h);
+        drop(host_rt);
+        wait("controller loses the old live connection", &|| direct(&c, hid).is_none());
+        // Occupy the old UDP address so the OS cannot hand it straight back.
+        let old_socket = std::net::UdpSocket::bind(old).unwrap();
+        let new_rt = runtime();
+        let restarted = new_rt.block_on(Node::start(opts("host"))).unwrap();
+        assert_eq!(restarted.sh.me, hid, "same on-disk device identity");
+        wait("both saved peers reconnect without any controller action", &|| {
+            direct(&restarted, cid).is_some() && direct(&c, hid).is_some_and(|a|
+                a.port() != old.port() && saved(&c, hid, a))
+        });
+        let new = direct(&c, hid).unwrap();
+        println!("remembered host reconnected; previous UDP port {}, current {}", old.port(), new.port());
+        new_rt.block_on(restarted.stop());
+        controller_rt.block_on(c.stop());
+        drop(old_socket);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn manual_retry_bumps_redial_and_wakes_in_flight_dial() {
+        let dir = temp_dir("manual_retry");
+        std::fs::write(dir.join("settings.txt"), "public_relays=0\nlan_visible=0\n").unwrap();
+        let mut opts = host::HostArgs::defaults().node_options(false);
+        opts.key = dir.join("device.key");
+        opts.lan = false;
+        opts.manage_vdisplays = false;
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let node = rt.block_on(Node::start(opts)).unwrap();
+        let peer = id(71);
+        let wake = {
+            let mut st = node.sh.st.lock().unwrap();
+            st.peers.insert(peer, Peer::new());
+            st.store.add(peer);
+            let p = st.peers.get_mut(&peer).unwrap();
+            // Emulate an in-flight dial; no task/network requests are needed.
+            p.running = true;
+            p.status = Status::Offline;
+            p.wake.clone()
+        };
+        assert!(node.request(&format!("retry\t{peer}")).starts_with("ok\t"));
+        {
+            let st = node.sh.st.lock().unwrap();
+            let p = &st.peers[&peer];
+            assert_eq!(p.redial, 1);
+            assert_eq!(p.status, Status::Checking);
+        }
+        rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(1), wake.notified()).await.unwrap();
+            node.stop().await;
+        });
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn saved_refresh_due_respects_other_routes_discovery_policy_and_cooldown() {
+        let now = Instant::now();
+        let timeout = net::DialOutcome { result: net::DialResult::TimedOut, poisoned_addrs: false };
+        assert!(saved_refresh_due(true, false, &timeout, None, now));
+        assert!(!saved_refresh_due(false, false, &timeout, None, now));
+        assert!(!saved_refresh_due(true, true, &timeout, None, now));
+        assert!(!saved_refresh_due(true, false, &timeout, Some(now), now + Duration::from_secs(29)));
+        assert!(saved_refresh_due(true, false, &timeout, Some(now), now + SAVED_PORT_REFRESH_EVERY));
+        let purged = net::DialOutcome { poisoned_addrs: true, ..timeout };
+        assert!(!saved_refresh_due(true, false, &purged, None, now));
+        use iroh::endpoint::ConnectionError;
+        let transport = |err: ConnectionError| net::DialOutcome {
+            result: net::DialResult::Failed(err.into()), poisoned_addrs: false,
+        };
+        assert!(saved_refresh_due(true, false, &transport(ConnectionError::TimedOut), None, now));
+        assert!(!saved_refresh_due(true, false, &transport(ConnectionError::LocallyClosed), None, now));
+    }
+
+    #[test]
+    fn saved_refresh_needs_a_current_listed_idle_peer() {
+        let id = id(49);
+        let mut store = Store::empty(Path::new("unused-devices.txt"));
+        let addr: SocketAddr = "100.80.1.4:61505".parse().unwrap();
+        let mut p = Peer::new();
+        assert_eq!(saved_refresh_addrs(&store, Some(&p), &id, 0), None);
+        store.add(id).addrs.push(addr);
+        p.code_addrs.push(addr); // A code used earlier this run is not still pending.
+        assert_eq!(saved_refresh_addrs(&store, Some(&p), &id, 0), Some([addr].as_slice()));
+        assert_eq!(saved_refresh_addrs(&store, None, &id, 0), None);
+        assert_eq!(saved_refresh_addrs(&store, Some(&p), &id, 1), None);
+        p.token = Some([3; 8]); // An incoming-only meet needn't consume our pasted token.
+        assert_eq!(saved_refresh_addrs(&store, Some(&p), &id, 0), Some([addr].as_slice()));
+        assert_eq!(saved_refresh_addrs(&store, Some(&p), &id, 1), None);
+        p.lan = Some((addr, Instant::now()));
+        assert_eq!(saved_refresh_addrs(&store, Some(&p), &id, 0), None);
+        p.lan = None;
+        store.forget(&id);
+        assert_eq!(saved_refresh_addrs(&store, Some(&p), &id, 0), None);
+    }
+
+    #[test]
     fn redial_wait_doubles_up_to_the_cap() {
         let secs: Vec<u64> = (0..=9).map(|n| redial_wait(n).as_secs()).collect();
         assert_eq!(secs, [4, 4, 8, 16, 32, 64, 120, 120, 120, 120]);
         assert_eq!(redial_wait(u32::MAX), REDIAL_CAP);
+    }
+
+    #[test]
+    fn issue28_wan_filter_bounds_and_order() {
+        let sa = |s: &str| s.parse::<SocketAddr>().unwrap();
+        for s in ["0.0.0.0:9", "8.8.8.8:0", "10.0.0.1:9", "100.127.0.1:9", "127.0.0.1:9",
+            "169.254.1.2:9", "192.0.2.1:9", "198.18.0.2:9", "224.0.0.1:9", "255.255.255.255:9",
+            "[::1]:9", "[::ffff:127.0.0.1]:9", "[fd12::1]:9", "[fe80::1]:9", "[2001:db8::1]:9",
+            "[2002:7f00:1::1]:9"] {
+            assert!(!public_wan_socket(sa(s)), "{s}");
+        }
+        let live = sa("8.8.8.8:7202");
+        let old = sa("8.8.8.8:7200");
+        let next = sa("8.8.8.8:7201");
+        let backup = sa("[2400:100::1]:1234");
+        assert_eq!(bounded_wan_candidates([next, next, old, next, backup, live, sa("9.9.9.9:90")]),
+            [next, old, backup, live]);
+    }
+
+    #[test]
+    fn view_direct_seen_hint_does_not_override_verified_route() {
+        let dir = temp_dir("view_direct_seen");
+        std::fs::write(dir.join("settings.txt"), "public_relays=0\nlan_visible=0\n").unwrap();
+        let mut opts = host::HostArgs::defaults().node_options(false);
+        opts.key = dir.join("device.key");
+        opts.lan = false;
+        opts.manage_vdisplays = false;
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let node = rt.block_on(Node::start(opts)).unwrap();
+        let (peer, unknown) = (id(81), id(82));
+        let wan: SocketAddr = "192.0.2.19:52299".parse().unwrap();
+        let other: SocketAddr = "192.0.2.19:42911".parse().unwrap();
+        let verified: SocketAddr = "198.51.100.19:6001".parse().unwrap();
+        let routes = || {
+            let raw = node.request(&format!("dial\t{peer}"));
+            raw.strip_prefix("ok\t").unwrap().split('\t').next().unwrap().split(',')
+                .filter(|s| !s.is_empty()).map(|s| s.parse::<SocketAddr>().unwrap()).collect::<Vec<_>>()
+        };
+        node.sh.st.lock().unwrap().store.add(peer);
+        assert!(routes().is_empty());
+        for bad in ["127.0.0.1:52", "0.0.0.0:52", "192.0.2.19:0", "169.254.1.10:52"] {
+            assert!(node.request(&format!("direct-seen\t{peer}\t{bad}")).starts_with("err\t"));
+        }
+        assert_eq!(node.request(&format!("direct-seen\t{unknown}\t{wan}")), "ok\t");
+        assert!(node.sh.st.lock().unwrap().store.get(&unknown).is_none());
+
+        assert_eq!(node.request(&format!("direct-seen\t{peer}\t{wan}")), "ok\t");
+        assert_eq!(routes(), [wan]);
+        assert!(node.sh.st.lock().unwrap().store.get(&peer).unwrap().addrs.is_empty());
+        assert_eq!(node.request(&format!("direct-seen\t{peer}\t{other}")), "ok\t");
+        assert_eq!(routes(), [other, wan]);
+        {
+            let mut st = node.sh.st.lock().unwrap();
+            st.store.get_mut(&peer).unwrap().addrs = vec![verified];
+            st.store.save().unwrap();
+        }
+        // A later message from an older viewer must not evict or reorder a verified WAN route.
+        assert_eq!(node.request(&format!("direct-seen\t{peer}\t{wan}")), "ok\t");
+        assert_eq!(routes(), [verified]);
+        assert_eq!(store::Store::load(&dir.join("devices.txt")).unwrap().get(&peer).unwrap().addrs, [verified]);
+
+        let _ = node.request(&format!("clear-addrs\t{peer}"));
+        assert!(routes().is_empty());
+        rt.block_on(node.stop());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn issue28_existing_meet_hands_only_same_saved_wan_ip_to_local_viewer() {
+        let dir = temp_dir("issue28-meet");
+        std::fs::write(dir.join("settings.txt"), "public_relays=0\nlan_visible=0\n").unwrap();
+        let mut opts = host::HostArgs::defaults().node_options(false);
+        opts.key = dir.join("device.key");
+        opts.lan = false;
+        opts.manage_vdisplays = false;
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let node = Node::start(opts).await.unwrap();
+            let ep = node.sh.ep();
+            let peer = Endpoint::builder(iroh::endpoint::presets::Minimal)
+                .alpns(vec![meet::ALPN.to_vec()]).relay_mode(iroh::RelayMode::Disabled)
+                .bind_addr("127.0.0.1:0").unwrap().bind().await.unwrap();
+            let id = peer.id();
+            let addr = peer.bound_sockets().into_iter().find(|sa| sa.is_ipv4() && sa.ip().is_loopback()).unwrap();
+            let (client, _server) = tokio::time::timeout(Duration::from_secs(8), async {
+                tokio::join!(ep.connect(net::dial_addr(id, &[addr], &[]), meet::ALPN),
+                    async { peer.accept().await.unwrap().await.unwrap() })
+            }).await.expect("local Meet");
+            let conn = client.unwrap();
+            let old = "8.8.8.8:40001".parse::<SocketAddr>().unwrap();
+            let new = "8.8.8.8:40003".parse::<SocketAddr>().unwrap();
+            let unrelated = "9.9.9.9:40003".parse::<SocketAddr>().unwrap();
+            // The connection is direct on loopback: these are data for the IPC check only.
+            // No socket is opened to the synthetic WAN candidates.
+            {
+                let mut st = node.sh.st.lock().unwrap();
+                st.peers.entry(id).or_insert_with(Peer::new).conn = Some(conn.clone());
+                node.sh.receive_meet_wan(&mut st, &conn, vec![new]);
+                assert!(fresh_wan_hints(&st, &id).is_none(), "unlisted peer");
+                st.store.add(id).addrs = vec![old];
+            }
+            let ordinary_before = node.request(&format!("dial\t{id}"));
+            {
+                let mut st = node.sh.st.lock().unwrap();
+                node.sh.receive_meet_wan(&mut st, &conn, vec![new, unrelated, new]);
+                assert_eq!(fresh_wan_hints(&st, &id), Some([new].as_slice()));
+                assert_eq!(st.store.get(&id).unwrap().addrs, [old], "never persist a hint");
+            }
+            assert_eq!(node.request(&format!("dial-live-wan\t{id}")), format!("ok\t{new}"));
+            let ordinary = node.request(&format!("dial\t{id}"));
+            assert!(!ordinary.contains(&new.to_string()), "unverified ports never enter dial/clear-addrs");
+            assert_eq!(ordinary, ordinary_before, "existing dial policy unchanged byte-for-byte");
+            {
+                let mut st = node.sh.st.lock().unwrap();
+                st.peers.get_mut(&id).unwrap().wan_hints.as_mut().unwrap().received -= MEET_WAN_HINT_TTL;
+                assert!(fresh_wan_hints(&st, &id).is_none(), "expired");
+                node.sh.receive_meet_wan(&mut st, &conn, vec![new]);
+                st.store.forget(&id);
+                assert!(fresh_wan_hints(&st, &id).is_none(), "tombstoned");
+                st.store.remove(&id);
+            }
+            conn.close(0u32.into(), b"test done");
+            peer.close().await;
+            node.stop().await;
+        });
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn dial_preserves_other_buckets_and_falls_back_to_all_public_relays() {
+        let dir = temp_dir("dial_plan_fallback");
+        std::fs::write(dir.join("settings.txt"), "public_relays=1\nlan_visible=0\n").unwrap();
+        let mut opts = host::HostArgs::defaults().node_options(false);
+        opts.key = dir.join("device.key");
+        opts.lan = false;
+        opts.manage_vdisplays = false;
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let node = rt.block_on(Node::start(opts)).unwrap();
+        let peer = id(73);
+        let pub0 = net::public_relays()[0].clone();
+        let own_r: RelayUrl = "https://203.0.113.99:7843/?rc-cert=deadbeef".parse().unwrap();
+        let overlay: SocketAddr = "100.64.0.12:50001".parse().unwrap();
+        let v6: SocketAddr = "[240e:3b4::9]:50001".parse().unwrap();
+        let lan: SocketAddr = "192.168.1.9:50001".parse().unwrap();
+
+        {
+            let mut st = node.sh.st.lock().unwrap();
+            let d = st.store.add(peer);
+            d.addrs = vec![overlay, v6];
+            d.relays = vec![pub0.clone()];
+            let p = st.peers.entry(peer).or_insert_with(Peer::new);
+            p.home = vec![pub0.clone()];
+            p.lan = Some((lan, Instant::now()));
+        }
+
+        // Public-only peer: fresh LAN is first, Overlay & IPv6 are kept, and all
+        // public relays are included with peer's home first.
+        let reply = node.request(&format!("dial\t{peer}"));
+        let body = reply.strip_prefix("ok\t").expect("dial ok");
+        let fields: Vec<&str> = body.split('\t').collect();
+        let addrs: Vec<&str> = fields[0].split(',').filter(|s| !s.is_empty()).collect();
+        let relays: Vec<&str> = fields[1].split(',').filter(|s| !s.is_empty()).collect();
+        assert_eq!(addrs[0], lan.to_string());
+        assert!(addrs.contains(&overlay.to_string().as_str()));
+        assert!(addrs.contains(&v6.to_string().as_str()));
+        assert_eq!(relays[0], pub0.to_string());
+        assert_eq!(relays.len(), net::public_relays().len());
+
+        // Self-hosted peer: public relays must still be stripped.
+        {
+            let mut st = node.sh.st.lock().unwrap();
+            st.peers.get_mut(&peer).unwrap().home = vec![own_r.clone()];
+        }
+        let reply2 = node.request(&format!("dial\t{peer}"));
+        let body2 = reply2.strip_prefix("ok\t").expect("dial ok");
+        let fields2: Vec<&str> = body2.split('\t').collect();
+        let relays2: Vec<&str> = fields2[1].split(',').filter(|s| !s.is_empty()).collect();
+        assert_eq!(relays2, vec![own_r.to_string()]);
+
+        rt.block_on(node.stop());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// A desktop session lost on the way keeps the permission for the
@@ -5707,5 +7657,386 @@ mod handoff_tests {
         // Once the retry succeeds, retry_at clears and unchanged list is no longer due.
         assert!(tr.note(Ok(()), &relay, "guest list", &list));
         assert!(!tr.due(&list, None));
+    }
+
+    #[test]
+    fn event_no_preserves_auto_accept_allow_but_removes_normal_listed_peer() {
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "rc-event-no-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let key = dir.join("device.key");
+        let mut opts = crate::host::HostArgs::defaults().node_options(false);
+        opts.key = key.clone();
+        opts.lan = false;
+        opts.manage_vdisplays = false;
+        let node = rt.block_on(Node::start(opts)).unwrap();
+        let allowed_peer = SecretKey::from_bytes(&[43u8; 32]).public();
+        let normal_peer = SecretKey::from_bytes(&[44u8; 32]).public();
+
+        // Pre-authorized controller (`auto_accept = true`, `tell = true`).
+        assert!(node.request(&format!("allow-device\t{allowed_peer}\t\t")).starts_with("ok\t"));
+        // Normal remembered peer (`auto_accept = false`, `tell = true`).
+        {
+            let mut st = node.sh.st.lock().unwrap();
+            let d = st.store.add(normal_peer);
+            d.auto_accept = false;
+            d.tell = true;
+            node.sh.save(&mut st);
+        }
+
+        // Receiving EVENT_NO from both peers:
+        // - `allowed_peer` must stay in devices.txt with `auto_accept = true` and `tell = false`.
+        // - `normal_peer` must be removed as before.
+        {
+            let mut st = node.sh.st.lock().unwrap();
+            node.sh.heard(&mut st, allowed_peer, meet::EVENT_NO);
+            node.sh.heard(&mut st, normal_peer, meet::EVENT_NO);
+        }
+
+        let saved = Store::load(&store::devices_path(&key)).unwrap();
+        let kept = saved.get(&allowed_peer).expect("auto_accept allow entry must be preserved on EVENT_NO");
+        assert!(kept.auto_accept);
+        assert!(!kept.tell, "tell should be cleared so host stops pushing EVENT_REMEMBER");
+        assert!(saved.get(&normal_peer).is_none(), "normal non-auto_accept peer should still be removed on EVENT_NO");
+
+        rt.block_on(node.stop());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agent_cli_v2_pooled_multistream_e2e() {
+        use tokio::io::AsyncWriteExt;
+
+        // A running app has its own process-wide session registry. Other Node tests
+        // call goodbye(), which deliberately closes every tracked session in their process.
+        const CHILD: &str = "RC_TEST_ISOLATED_POOLED_CLI";
+        const COMPLETED: &str = "isolated pooled CLI assertions complete";
+        if std::env::var_os(CHILD).as_deref() != Some(std::ffi::OsStr::new("1")) {
+            let thread = std::thread::current();
+            let test = thread.name().filter(|n| n.contains("::")).expect("fully qualified test name");
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", test, "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .expect("start isolated CLI test");
+            let stdout = String::from_utf8_lossy(&child.stdout);
+            assert!(child.status.success() && stdout.contains(COMPLETED), "{stdout}\n{}", String::from_utf8_lossy(&child.stderr));
+            return;
+        }
+
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("rc-v2-e2e-{}-{nanos}", std::process::id()));
+        let host_dir = root.join("host");
+        let ctrl_dir = root.join("ctrl");
+        for dir in [&host_dir, &ctrl_dir] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("settings.txt"), "public_relays=0\nlan_visible=0\n").unwrap();
+        }
+
+        let make_opts = |dir: &Path| {
+            let mut o = crate::host::HostArgs::defaults().node_options(false);
+            o.key = dir.join("device.key");
+            o.lan = false;
+            o.manage_vdisplays = false;
+            o
+        };
+
+        let host_node = rt.block_on(Node::start(make_opts(&host_dir))).unwrap();
+        let ctrl_node = rt.block_on(Node::start(make_opts(&ctrl_dir))).unwrap();
+        let host_id = host_node.sh.me;
+        let ctrl_id = ctrl_node.sh.me;
+        let bound = host_node.sh.ep().bound_sockets().into_iter().find(|a| a.is_ipv4()).expect("IPv4 test socket");
+        let host_addr = std::net::SocketAddr::from(([127, 0, 0, 1], bound.port()));
+
+        // Host pre-authorizes ctrl as "My PC"; ctrl records host's loopback socket addr.
+        assert!(host_node.request(&format!("allow-device\t{ctrl_id}\t\t")).starts_with("ok"));
+        assert!(ctrl_node.request(&format!("allow-device\t{host_id}\t\t{host_addr}")).starts_with("ok"));
+
+        // Start local term-proxy on ctrl_node.
+        let proxy_reply = ctrl_node.request("term-proxy");
+        let rest = proxy_reply.strip_prefix("ok\t").expect("term-proxy ok").trim().to_string();
+        let (proxy_addr, tok_hex) = rest.split_once('\t').unwrap();
+        let token = term::decode_hex_32(tok_hex).unwrap();
+
+        let run_via_proxy = |open: term::Open, script: Option<Vec<u8>>| {
+            let proxy_addr = proxy_addr.to_string();
+            rt.block_on(async move {
+                let stream = tokio::net::TcpStream::connect(&proxy_addr).await.unwrap();
+                let (mut r, mut w) = stream.into_split();
+                w.write_all(&token).await.unwrap();
+                w.write_all(host_id.as_bytes()).await.unwrap();
+                term::write_frame_io(&mut w, term::OPEN, &open.encode()).await.unwrap();
+                let (k, ready_payload) = term::read_frame_io(&mut r).await.unwrap().unwrap();
+                assert_eq!(k, term::READY);
+                assert_eq!(ready_payload, term::READY_V2);
+                if let Some(bytes) = script {
+                    for chunk in bytes.chunks(64 * 1024) {
+                        term::write_frame_io(&mut w, term::SCRIPT, chunk).await.unwrap();
+                    }
+                    term::write_frame_io(&mut w, term::SCRIPT_END, &[]).await.unwrap();
+                }
+                term::write_frame_io(&mut w, term::INPUT_END, &[]).await.unwrap();
+                let mut out = Vec::new();
+                let mut err = Vec::new();
+                let mut timed_out = false;
+                let exit_code = loop {
+                    let (k, p) = term::read_frame_io(&mut r).await.expect("read CLI response frame").unwrap_or_else(|| {
+                        panic!("CLI stream closed before EXIT: stdout={:?}, stderr={:?}", String::from_utf8_lossy(&out), String::from_utf8_lossy(&err))
+                    });
+                    match k {
+                        term::OUTPUT => out.extend_from_slice(&p),
+                        term::STDERR => err.extend_from_slice(&p),
+                        term::TIMEOUT => timed_out = true,
+                        term::EXIT => break term::Fields::new(&p).u32().unwrap() as i32,
+                        term::ERROR => panic!("CLI protocol ERROR: {}", String::from_utf8_lossy(&p)),
+                        _ => {}
+                    }
+                };
+                (exit_code, timed_out, String::from_utf8_lossy(&out).into_owned(), String::from_utf8_lossy(&err).into_owned())
+            })
+        };
+
+        // 1. Fast cmd shell + establishes pooled QUIC connection.
+        let mut o1 = term::Open::basic(term::What::Exec, "echo pooled-1-你好".into(), String::new());
+        o1.shell = crate::term_proc::ShellKind::Cmd;
+        let (ec1, to1, out1, _) = run_via_proxy(o1, None);
+        assert_eq!(ec1, 0);
+        assert!(!to1);
+        assert!(out1.contains("pooled-1-你好"), "out1={out1:?}");
+
+        let pooled_id_1 = rt.block_on(async {
+            ctrl_node.sh.term_pool.lock().await.get(&host_id).map(|(c, _)| {
+                assert!(c.paths().iter().any(|p| p.is_selected() && matches!(p.remote_addr(), iroh::TransportAddr::Ip(a) if a.ip().is_loopback())),
+                    "expected loopback CLI path: {}", net::describe_paths(c));
+                c.stable_id()
+            })
+        }).expect("connection must be pooled");
+
+        // 2. --stdin >15KB PowerShell script with quotes, $vars, Chinese, and stderr.
+        let mut o2 = term::Open::basic(term::What::Exec, String::new(), String::new());
+        o2.flags = term::FLAG_SCRIPT_STDIN;
+        let big_script = format!(
+            "# {}\n$s = '单引号\"双引号\"$不展开-中文ok'\nWrite-Output $s\nWrite-Error 'err-ch'\nexit 0\n",
+            "a".repeat(15_000)
+        );
+        let (ec2, to2, out2, err2) = run_via_proxy(o2, Some(big_script.into_bytes()));
+        assert_eq!(ec2, 0);
+        assert!(!to2);
+        assert!(out2.contains("单引号\"双引号\"$不展开-中文ok"), "out2={out2:?}");
+        assert!(err2.contains("err-ch"), "err2={err2:?}");
+
+        // 3. Server-side timeout kills remote process tree and preserves partial stdout.
+        let mut o3 = term::Open::basic(
+            term::What::Exec,
+            "Write-Output 'before-timeout'; [Console]::Out.Flush(); Start-Sleep -Seconds 15".into(),
+            String::new(),
+        );
+        o3.timeout_ms = 1_500;
+        let t3 = Instant::now();
+        let (ec3, to3, out3, _) = run_via_proxy(o3, None);
+        assert_eq!(ec3, term::EXIT_TIMEOUT);
+        assert!(to3);
+        assert!(out3.contains("before-timeout"), "out3={out3:?}");
+        assert!(t3.elapsed() < Duration::from_secs(6));
+
+        // 4. --detach returns pid + log immediately and survives stream close.
+        let mut o4 = term::Open::basic(term::What::Exec, "echo bg-存活-ok".into(), String::new());
+        o4.shell = crate::term_proc::ShellKind::Cmd;
+        o4.flags = term::FLAG_DETACH;
+        let (ec4, _, out4, _) = run_via_proxy(o4, None);
+        assert_eq!(ec4, 0);
+        let log_path = out4
+            .lines()
+            .find_map(|l| l.strip_prefix("log="))
+            .expect("detached output has log=")
+            .trim()
+            .to_string();
+        let mut bg_body = String::new();
+        for _ in 0..30 {
+            if let Ok(b) = std::fs::read(&log_path) {
+                bg_body = String::from_utf8_lossy(&b).into_owned();
+                if bg_body.contains("bg-存活-ok") {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let _ = std::fs::remove_file(&log_path);
+        assert!(bg_body.contains("bg-存活-ok"), "bg_body={bg_body:?}");
+
+        // 5. GUI primitives over the EXACT SAME pooled QUIC connection (windows + shot PNG).
+        let o5 = term::Open::basic(
+            term::What::Gui,
+            serde_json::to_string(&crate::agent_gui::GuiReq::Windows { filter: String::new(), wait_ms: 0 }).unwrap(),
+            String::new(),
+        );
+        let (ec5, _, out5, _) = run_via_proxy(o5, None);
+        assert_eq!(ec5, 0);
+        let win_json: serde_json::Value = serde_json::from_str(&out5).expect("valid windows json");
+        assert!(win_json.get("env").is_some());
+        assert!(win_json.get("windows").is_some());
+
+        // 6. Verify ALL 5 commands (Exec + Gui) reused the EXACT same pooled QUIC connection!
+        let pooled_id_2 = rt.block_on(async {
+            ctrl_node.sh.term_pool.lock().await.get(&host_id).map(|(c, _)| c.stable_id())
+        }).expect("connection must still be pooled");
+        assert_eq!(pooled_id_1, pooled_id_2, "all streams must reuse the same QUIC connection");
+
+        // 7. Verify structured agent-audit.jsonl was written on host.
+        let audit_path = host_dir.join("agent-audit.jsonl");
+        let audit_text = std::fs::read_to_string(&audit_path).expect("agent-audit.jsonl exists");
+        let audit_lines: Vec<&str> = audit_text.lines().filter(|l| !l.trim().is_empty()).collect();
+        assert!(audit_lines.len() >= 5, "expected >=5 audit lines, got {}", audit_lines.len());
+        let last: serde_json::Value = serde_json::from_str(audit_lines.last().unwrap()).unwrap();
+        assert_eq!(last["what"], "Gui");
+
+        rt.block_on(ctrl_node.stop());
+        rt.block_on(host_node.stop());
+        let _ = std::fs::remove_dir_all(&root);
+        println!("{COMPLETED}");
+    }
+
+    #[test]
+    fn batch_enroll_one_way_cap_and_revoke_e2e() {
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        let root = std::env::temp_dir().join(format!("rc-batch-e2e-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let ctrl_dir = root.join("ctrl");
+        let host1_dir = root.join("host1");
+        let host2_dir = root.join("host2");
+        std::fs::create_dir_all(&ctrl_dir).unwrap();
+        std::fs::create_dir_all(&host1_dir).unwrap();
+        std::fs::create_dir_all(&host2_dir).unwrap();
+        for dir in [&ctrl_dir, &host1_dir, &host2_dir] {
+            std::fs::write(dir.join("settings.txt"), "public_relays=0\nlan_visible=0\n").unwrap();
+        }
+
+        let make_opts = |dir: &Path| {
+            let mut o = crate::host::HostArgs::defaults().node_options(false);
+            o.key = dir.join("device.key");
+            o.lan = false;
+            o.manage_vdisplays = false;
+            o
+        };
+
+        let ctrl_node = rt.block_on(Node::start(make_opts(&ctrl_dir))).unwrap();
+        let host1_node = rt.block_on(Node::start(make_opts(&host1_dir))).unwrap();
+        let host2_node = rt.block_on(Node::start(make_opts(&host2_dir))).unwrap();
+        let ctrl_id = ctrl_node.sh.me;
+        let host1_id = host1_node.sh.me;
+        let host2_id = host2_node.sh.me;
+        let bound = ctrl_node.sh.ep().bound_sockets().into_iter().find(|a| a.is_ipv4()).expect("IPv4 test socket");
+        let ctrl_addr = std::net::SocketAddr::from(([127, 0, 0, 1], bound.port()));
+
+        // Controller issues a max_devices=1 batch code while lobby_open == false.
+        let reply = ctrl_node.request("batch-code\t24\t1");
+        let bcode = reply.strip_prefix("ok\t").expect("batch-code ok").trim().to_string();
+        let mut parsed = BatchCode::decode(&bcode).expect("valid rcb1 code");
+        assert_eq!(parsed.controller, ctrl_id);
+
+        // Pasting rcb1 into the regular paste box returns a guidance error without echoing rcb1.
+        let paste_err = host1_node.request(&format!("paste\t{bcode}"));
+        assert!(paste_err.starts_with("err\t"));
+        assert!(!paste_err.contains("rcb1"));
+
+        // Snapshot shows batch status without leaking the rcb1 code.
+        let snap = ctrl_node.request("snapshot\t0");
+        assert!(snap.contains("batch\t0\t1\t"), "snap={snap}");
+        assert!(!snap.contains("rcb1"));
+
+        // No path to the controller during deployment: never grant access as a side effect of queuing.
+        parsed.addrs = vec![ctrl_addr];
+        parsed.find = Find::Nowhere;
+        let allow = format!("allow-batch\t{}", parsed.encode());
+        live::NO_DIAL.lock().unwrap().insert(host1_id);
+        assert!(host1_node.request("batch-capable").starts_with("ok"));
+        let legacy_error = host1_node.request(&format!("allow-device\t{ctrl_id}\t\t{ctrl_addr}\tunused"));
+        assert!(legacy_error.starts_with("err"));
+        assert!(host1_node.request(&allow).starts_with("ok"));
+        {
+            let st = host1_node.sh.st.lock().unwrap();
+            assert!(st.store.get(&ctrl_id).is_none());
+            assert_eq!(st.pending_enrolls.code(&ctrl_id).unwrap().addrs, vec![ctrl_addr]);
+        }
+        rt.block_on(host1_node.stop());
+        drop(host1_node);
+        assert!(crate::batch::pending_path(&host1_dir.join("device.key")).exists());
+        live::NO_DIAL.lock().unwrap().remove(&host1_id);
+        let host1_node = rt.block_on(Node::start(make_opts(&host1_dir))).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            let enrolled = {
+                let st = ctrl_node.sh.st.lock().unwrap();
+                st.store.get(&host1_id).cloned()
+            };
+            let pending_cleared = {
+                let st = host1_node.sh.st.lock().unwrap();
+                st.pending_enrolls.entries.is_empty()
+            };
+            if let Some(d) = enrolled
+                && pending_cleared
+            {
+                assert!(!d.auto_accept, "batch enrollment must be strictly one-way (auto_accept=false)");
+                break;
+            }
+            assert!(Instant::now() < deadline, "host1 did not complete batch enrollment in time");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(!crate::batch::pending_path(&host1_dir.join("device.key")).exists());
+        assert!(host1_node.sh.st.lock().unwrap().store.get(&ctrl_id).is_some_and(|d| d.auto_accept));
+        assert!(ctrl_node.sh.st.lock().unwrap().batch.as_ref().is_some_and(|b| b.enrolled == vec![host1_id]));
+        let online = |n: &Node, id| n.sh.st.lock().unwrap().peers.get(&id)
+            .and_then(|p| p.conn.as_ref()).is_some_and(|c| c.close_reason().is_none());
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while !online(&ctrl_node, host1_id) || !online(&host1_node, ctrl_id) {
+            assert!(Instant::now() < deadline, "enrolled peers did not come online");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(ctrl_node.request(&format!("admin-get-config\t{host1_id}")).starts_with("ok\nversion="));
+        let reverse = host1_node.request(&format!("admin-get-config\t{ctrl_id}"));
+        assert!(reverse.starts_with("err\t") && (reverse.contains("无权限") || reverse.contains("Unauthorized")));
+
+        // Host 2 tries the same batch code after cap (1) is full -> REFUSE_BATCH_FULL & pending cleared.
+        assert!(host2_node.request(&allow).starts_with("ok"));
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            let refused_full = {
+                let st = host2_node.sh.st.lock().unwrap();
+                st.notice.as_ref().is_some_and(|(_, s)| s.contains(meet::refusal_text(meet::REFUSE_BATCH_FULL)))
+                    && st.pending_enrolls.entries.is_empty() && st.store.get(&ctrl_id).is_none()
+            };
+            if refused_full {
+                break;
+            }
+            assert!(Instant::now() < deadline, "host2 was not refused with REFUSE_BATCH_FULL in time");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(ctrl_node.sh.st.lock().unwrap().store.get(&host2_id).is_none());
+
+        // A later explicit downgrade cancels a queued re-enrollment of an existing controller.
+        live::NO_DIAL.lock().unwrap().insert(host1_id);
+        assert!(host1_node.request(&allow).starts_with("ok"));
+        assert!(host1_node.sh.st.lock().unwrap().pending_enrolls.code(&ctrl_id).is_some());
+        assert!(host1_node.request(&format!("auto\t{ctrl_id}\t0")).starts_with("ok"));
+        assert!(host1_node.sh.st.lock().unwrap().pending_enrolls.code(&ctrl_id).is_none());
+        assert!(Store::load(&store::devices_path(&host1_dir.join("device.key"))).unwrap()
+            .get(&ctrl_id).is_some_and(|d| !d.auto_accept));
+        live::NO_DIAL.lock().unwrap().remove(&host1_id);
+
+        // Revoking the active batch code keeps Host 1 in the controller's device list.
+        assert!(ctrl_node.request("batch-revoke").starts_with("ok"));
+        assert!(ctrl_node.sh.st.lock().unwrap().batch.is_none());
+        assert!(!crate::batch::batch_path(&ctrl_dir.join("device.key")).exists());
+        assert!(ctrl_node.sh.st.lock().unwrap().store.get(&host1_id).is_some_and(|d| !d.auto_accept));
+
+        rt.block_on(host2_node.stop());
+        rt.block_on(host1_node.stop());
+        rt.block_on(ctrl_node.stop());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

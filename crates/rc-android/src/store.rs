@@ -107,6 +107,12 @@ pub struct VdisplayPref {
     pub custom_hz: u16,
     #[serde(default)]
     pub auto_privacy: bool,
+    #[serde(default)]
+    pub lock_on_disconnect: bool,
+    #[serde(default)]
+    pub remember_monitor_dpi: bool,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub monitor_dpi: BTreeMap<String, u16>,
 }
 
 impl Default for VdisplayPref {
@@ -119,6 +125,9 @@ impl Default for VdisplayPref {
             custom_h: 1080,
             custom_hz: 60,
             auto_privacy: false,
+            lock_on_disconnect: false,
+            remember_monitor_dpi: false,
+            monitor_dpi: BTreeMap::new(),
         }
     }
 }

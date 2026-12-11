@@ -245,7 +245,12 @@ impl AudioSender {
             self.close_stream();
             let level = self.red_level.load(Ordering::Relaxed);
             let now_ms = self.started_at.elapsed().as_millis() as u64;
-            let max_red = self.conn.max_datagram_size().unwrap_or(MAX_RED_DATAGRAM).min(MAX_RED_DATAGRAM);
+            // Only redundant copies are constrained by the path MTU.
+            let max_red = if level == 0 {
+                MAX_RED_DATAGRAM
+            } else {
+                self.conn.max_datagram_size().unwrap_or(MAX_RED_DATAGRAM).min(MAX_RED_DATAGRAM)
+            };
             let pkt = self.red_enc.encode_with_limit(seq, ch, payload, level, now_ms, max_red);
             let _ = self.conn.send_datagram(Bytes::from(pkt));
         } else if codec == CODEC_PCM24 {
@@ -354,7 +359,7 @@ fn run_service_agent(
             }
         };
 
-        let term_proc::Exec { proc, mut stdin, mut stdout, stderr } = exec;
+        let term_proc::Exec { proc, mut stdin, mut stdout, stderr, .. } = exec;
         let _ = std::thread::Builder::new().name("audio-agent-err".into()).spawn(move || {
             for line in BufReader::new(stderr).lines().map_while(Result::ok) {
                 log!("audio agent: {line}");
@@ -422,7 +427,7 @@ fn run_service_agent(
             let _ = s.write_all(&encode_cmd(CMD_STOP, AudioCfg::default()));
             let _ = s.flush();
         }
-        // Let the agent exit cleanly and drop HostVolumeGuard before dropping `proc` (job).
+        // Let the agent exit cleanly before dropping `proc` (job).
         let proc = Arc::new(proc);
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let waiter = {
@@ -432,21 +437,9 @@ fn run_service_agent(
                 let _ = done_tx.send(code);
             })
         };
-        let needs_unmute = match done_rx.recv_timeout(Duration::from_millis(1000)) {
-            Ok(0) => false,
-            Ok(_) => true,
-            Err(_) => {
-                proc.kill();
-                let _ = waiter.join();
-                true
-            }
-        };
-        let cur = *cfg.lock().unwrap();
-        if needs_unmute
-            && cur.host_volume == 0
-            && term_proc::as_user(true, super::wasapi::force_unmute_default_render).is_err()
-        {
-            super::wasapi::force_unmute_default_render();
+        if done_rx.recv_timeout(Duration::from_millis(1000)).is_err() {
+            proc.kill();
+            let _ = waiter.join();
         }
 
         if !stop.load(Ordering::Relaxed) && conn.close_reason().is_none() {

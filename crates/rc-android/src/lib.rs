@@ -273,12 +273,58 @@ impl Callback for JniCallback {
         });
     }
 
+    fn on_touch_capability(&self, token: u64, supported: bool) {
+        self.with_env(|env, obj| {
+            let _ = env.call_method(obj, "onTouchCapability", "(JZ)V",
+                &[JValue::Long(token as jlong), JValue::Bool(supported.into())]);
+        });
+    }
+
+    fn on_relative_mouse(&self, token: u64, active: bool) {
+        self.with_env(|env, obj| {
+            let _ = env.call_method(
+                obj,
+                "onRelativeMouse",
+                "(JZ)V",
+                &[JValue::Long(token as jlong), JValue::Bool(if active { 1 } else { 0 })],
+            );
+        });
+    }
+
     fn on_vdriver_status(&self, _token: u64, status: i32, error: &str) {
         self.with_env(|env, obj| {
             if let Ok(err) = env.new_string(error) {
                 let _ = env.call_method(
                     obj,
                     "onVdriverStatus",
+                    "(ILjava/lang/String;)V",
+                    &[JValue::Int(status), JValue::Object(&err)],
+                );
+            }
+        });
+    }
+
+    fn on_gamepad_rumble(&self, _token: u64, slot: i32, large_motor: i32, small_motor: i32) {
+        self.with_env(|env, obj| {
+            let _ = env.call_method(
+                obj,
+                "onGamepadRumble",
+                "(III)V",
+                &[
+                    JValue::Int(slot),
+                    JValue::Int(large_motor),
+                    JValue::Int(small_motor),
+                ],
+            );
+        });
+    }
+
+    fn on_gamepad_driver_status(&self, _token: u64, status: i32, error: &str) {
+        self.with_env(|env, obj| {
+            if let Ok(err) = env.new_string(error) {
+                let _ = env.call_method(
+                    obj,
+                    "onGamepadDriverStatus",
                     "(ILjava/lang/String;)V",
                     &[JValue::Int(status), JValue::Object(&err)],
                 );
@@ -644,10 +690,11 @@ pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeConnect(
     screen_w: jint,
     screen_h: jint,
     screen_hz: jint,
+    session_token: jlong,
 ) -> jstring {
     let id = jstr(&mut env, id_hex);
     let res = match get_engine() {
-        Some(eng) => eng.connect(
+        Some(eng) => eng.connect_with_watch_windows_token(
             &id,
             fit_w.clamp(0, u16::MAX as i32) as u16,
             fit_h.clamp(0, u16::MAX as i32) as u16,
@@ -656,6 +703,8 @@ pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeConnect(
             screen_w.clamp(0, u16::MAX as i32) as u16,
             screen_h.clamp(0, u16::MAX as i32) as u16,
             screen_hz.clamp(0, u16::MAX as i32) as u16,
+            rc_proto::proto::WIN_WATCH_FULL,
+            session_token as u64,
         ),
         None => Err(anyhow::anyhow!("引擎尚未初始化")),
     };
@@ -754,6 +803,31 @@ pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeToggleHos
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSetMonitorDpi(
+    mut env: JNIEnv<'_>,
+    _cls: JClass<'_>,
+    id: JString<'_>,
+    dpi: jint,
+) {
+    if let (Some(eng), Ok(dpi)) = (get_engine(), u16::try_from(dpi)) {
+        eng.set_monitor_dpi(jstr(&mut env, id), dpi);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSetRememberMonitorDpi(
+    mut env: JNIEnv<'_>,
+    _cls: JClass<'_>,
+    id_hex: JString<'_>,
+    enabled: jboolean,
+) {
+    let id = jstr(&mut env, id_hex);
+    if let Some(eng) = get_engine() {
+        eng.set_remember_monitor_dpi(&id, enabled != 0);
+    }
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSelectMonitor(
     _env: JNIEnv<'_>,
     _cls: JClass<'_>,
@@ -772,6 +846,18 @@ pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeFocusWind
 ) {
     if let Some(eng) = get_engine() {
         eng.focus_window(hwnd as u64);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeMoveWindowToMonitor(
+    _env: JNIEnv<'_>,
+    _cls: JClass<'_>,
+    hwnd: jlong,
+    monitor: jint,
+) {
+    if let Some(eng) = get_engine() {
+        eng.move_window_to_monitor(hwnd as u64, monitor.clamp(0, 255) as u8);
     }
 }
 
@@ -860,6 +946,27 @@ pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSendMouse
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSendTouchFrame(
+    env: JNIEnv<'_>, _cls: JClass<'_>, words: jni::objects::JIntArray<'_>,
+) {
+    use rc_proto::proto::{MAX_TOUCH_CONTACTS, TouchContact, TouchFrame};
+    let Ok(len) = env.get_array_length(&words) else { return };
+    let mut buf = [0i32; MAX_TOUCH_CONTACTS * 4];
+    let Some(words_buf) = buf.get_mut(..len as usize) else { return };
+    if words_buf.len() % 4 != 0 || env.get_int_array_region(&words, 0, words_buf).is_err() { return; }
+    let mut contacts = Vec::with_capacity(words_buf.len() / 4);
+    for v in words_buf.chunks_exact(4) {
+        let (Ok(id), Ok(raw_phase), Ok(x), Ok(y)) =
+            (u8::try_from(v[0]), u8::try_from(v[1]), u16::try_from(v[2]), u16::try_from(v[3])) else { return };
+        let Ok(phase) = raw_phase.try_into() else { return };
+        contacts.push(TouchContact { id, phase, x, y });
+    }
+    if let (Ok(frame), Some(eng)) = (TouchFrame::new(contacts), get_engine()) {
+        eng.send_touch_frame(frame);
+    }
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSendPen(
     _env: JNIEnv<'_>,
     _cls: JClass<'_>,
@@ -938,12 +1045,52 @@ pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeCloseVirt
 }
 
 #[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSendGamepadState(
+    _env: JNIEnv<'_>,
+    _cls: JClass<'_>,
+    slot: jint,
+    active_mask: jint,
+    buttons: jint,
+    lt: jint,
+    rt: jint,
+    lx: jint,
+    ly: jint,
+    rx: jint,
+    ry: jint,
+) {
+    if let Some(eng) = get_engine() {
+        eng.send_gamepad_state(rc_proto::proto::GamepadState {
+            slot: slot.clamp(0, 3) as u8,
+            active_mask: active_mask.clamp(0, 0x0F) as u8,
+            buttons: buttons.clamp(0, u16::MAX as i32) as u16,
+            lt: lt.clamp(0, u8::MAX as i32) as u8,
+            rt: rt.clamp(0, u8::MAX as i32) as u8,
+            lx: lx.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+            ly: ly.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+            rx: rx.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+            ry: ry.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+        });
+    }
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeInstallVirtualDisplayDriver(
     _env: JNIEnv<'_>,
     _cls: JClass<'_>,
 ) {
     if let Some(eng) = get_engine() {
         eng.install_virtual_display_driver();
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeInstallGamepadDriver(
+    _env: JNIEnv<'_>,
+    _cls: JClass<'_>,
+) {
+    if let Some(eng) = get_engine() {
+        eng.install_gamepad_driver();
     }
 }
 
@@ -968,6 +1115,30 @@ pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSetAutoPr
     let id = jstr(&mut env, id_hex);
     if let Some(eng) = get_engine() {
         eng.set_auto_privacy(&id, on != 0);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSetLockOnDisconnect(
+    mut env: JNIEnv<'_>,
+    _cls: JClass<'_>,
+    id_hex: JString<'_>,
+    on: jboolean,
+) {
+    let id = jstr(&mut env, id_hex);
+    if let Some(eng) = get_engine() {
+        eng.set_lock_on_disconnect(&id, on != 0);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSendLockOnDisconnect(
+    _env: JNIEnv<'_>,
+    _cls: JClass<'_>,
+    on: jboolean,
+) {
+    if let Some(eng) = get_engine() {
+        eng.send_lock_on_disconnect(on != 0);
     }
 }
 

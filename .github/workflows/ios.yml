@@ -2,7 +2,7 @@ name: iOS
 
 on:
   push:
-    branches: ["**"]
+    branches: ["ios"]
     tags: ["ios-v*"]
     paths: &ios_paths
       - "apps/rc-ios/**"
@@ -13,6 +13,7 @@ on:
       - "Cargo.lock"
       - ".github/workflows/ios.yml"
   pull_request:
+    branches: ["ios"]
     paths: *ios_paths
   workflow_dispatch:
     inputs:
@@ -92,7 +93,6 @@ jobs:
       - name: Rust tests
         run: |
           cargo test --locked -p rc-proto -p rc-stream -p rc-ios
-          cargo check --locked -p rc-android
           cargo test --locked -p rc-android --lib
 
       - name: Generate Xcode project

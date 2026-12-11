@@ -9,9 +9,32 @@ enum class AppLayer {
     Fullscreen,
 }
 
-enum class TouchMode {
-    Trackpad,
-    Direct,
+enum class TouchMode(val prefValue: String) {
+    Trackpad("trackpad"),
+    Direct("direct"),
+    ;
+
+    companion object {
+        fun fromPref(raw: String?): TouchMode = when (raw) {
+            "direct" -> Direct
+            else -> Trackpad
+        }
+    }
+}
+
+enum class FullscreenOrientation(val prefValue: String) {
+    Auto("auto"),
+    Landscape("landscape"),
+    Portrait("portrait"),
+    ;
+
+    companion object {
+        fun fromPref(raw: String?): FullscreenOrientation = when (raw) {
+            "landscape" -> Landscape
+            "portrait" -> Portrait
+            else -> Auto
+        }
+    }
 }
 
 enum class ThemeMode(val prefValue: String) {
@@ -106,6 +129,41 @@ const val VDRIVER_INSTALLING = 1
 const val VDRIVER_INSTALLED = 2
 const val VDRIVER_FAILED = 3
 
+const val MAX_GAMEPAD_SLOTS = 4
+const val GDRIVER_UNKNOWN = -1
+const val GDRIVER_NOT_INSTALLED = 0
+const val GDRIVER_INSTALLING = 1
+const val GDRIVER_INSTALLED = 2
+const val GDRIVER_FAILED = 3
+
+const val GP_DPAD_UP = 0x0001
+const val GP_DPAD_DOWN = 0x0002
+const val GP_DPAD_LEFT = 0x0004
+const val GP_DPAD_RIGHT = 0x0008
+const val GP_START = 0x0010
+const val GP_BACK = 0x0020
+const val GP_LTHUMB = 0x0040
+const val GP_RTHUMB = 0x0080
+const val GP_LB = 0x0100
+const val GP_RB = 0x0200
+const val GP_GUIDE = 0x0400
+const val GP_A = 0x1000
+const val GP_B = 0x2000
+const val GP_X = 0x4000
+const val GP_Y = 0x8000
+
+data class GamepadState(
+    val slot: Int = 0,
+    val activeMask: Int = 0,
+    val buttons: Int = 0,
+    val lt: Int = 0,
+    val rt: Int = 0,
+    val lx: Int = 0,
+    val ly: Int = 0,
+    val rx: Int = 0,
+    val ry: Int = 0,
+)
+
 const val HINT_NO_DISPLAY = 1
 const val HINT_RDP = 4
 const val MAX_VIRTUAL_DISPLAYS = 4
@@ -124,7 +182,11 @@ data class MonitorInfo(
     val isVirtual: Boolean = false,
     val kind: Int = VDISP_KIND_NONE,
     val slot: Int = 0,
+    val dpiPercent: Int = 0,
+    val dpiSteps: List<Int> = emptyList(),
 ) {
+    val scaleLabel: String get() = if (dpiPercent > 0) " · $dpiPercent%" else ""
+
     val displayTitle: String
         get() = when {
             isVirtual -> if (slot > 0) "虚拟屏 $slot" else "虚拟屏 ${index + 1}"
@@ -201,15 +263,20 @@ data class HostCursor(
     val visible: Boolean = false,
     val normX: Float = 0.5f,
     val normY: Float = 0.5f,
-)
+) {
+    internal constructor(visible: Boolean, x: Int, y: Int) :
+        this(visible, x.coerceIn(0, 65535) / 65535f, y.coerceIn(0, 65535) / 65535f)
+}
 
 data class QualityPrefs(
     /** 0 = 自动适配屏幕, 1 = 原生(显示器原分辨率), 1440 / 1080 / 720 = 限制短边 */
     val resPreset: Int = 0,
-    /** 0 = 自动, 30 / 60 / 120 / 144 */
+    /** 0 = 自动, 30 / 60 / 90 / 120 / 144 */
     val fpsPreset: Int = 0,
-    /** 0 = 自动, 10 / 20 / 40 / 80 Mbps */
+    /** 0 = 自动, 5 / 10 / 20 / 40 / 80 Mbps */
     val mbpsPreset: Int = 0,
+    /** false = 省流模式 (4:2:0), true = 文字清晰 (4:4:4) */
+    val yuv444: Boolean = false,
     /** false = 自动(优先直连), true = 只走自建中转 */
     val relayOnly: Boolean = false,
     /** 全屏界面常驻显示实时帧率与延迟角标 */
@@ -264,6 +331,9 @@ data class VdisplayPref(
     val customH: Int = 1080,
     val customHz: Int = 60,
     val autoPrivacy: Boolean = false,
+    val lockOnDisconnect: Boolean = false,
+    val rememberMonitorDpi: Boolean = false,
+    val monitorDpi: Map<String, Int> = emptyMap(),
 )
 
 data class PhoneDisplaySpec(
@@ -346,10 +416,16 @@ data class RcUiState(
     val vdriverStatus: Int = VDRIVER_NOT_INSTALLED,
     val vdriverError: String = "",
     val vdisplayError: String? = null,
+    val gamepadDriverStatus: Int = GDRIVER_UNKNOWN,
+    val gamepadDriverError: String = "",
+    val gamepadDriverBannerDismissed: Boolean = false,
+    val virtualGamepadOpen: Boolean = false,
+    val physicalGamepadCount: Int = 0,
     val privacyScreen: Boolean = false,
     val privacyAllowed: Boolean = true,
     val pendingPrivacy: Boolean? = null,
     val vdisplayPref: VdisplayPref = VdisplayPref(),
+    val sessionMonitorDpi: Map<String, Int> = emptyMap(),
     val phoneSpec: PhoneDisplaySpec = PhoneDisplaySpec(),
     val createDisplayOpen: Boolean = false,
     val createDisplayForNoDisplay: Boolean = false,
@@ -363,10 +439,14 @@ data class RcUiState(
     val pasteBusy: Boolean = false,
     val hasFirstFrame: Boolean = false,
     val touchMode: TouchMode = TouchMode.Trackpad,
+    val nativeMultiTouch: Boolean = false,
+    val hostSupportsMultiTouch: Boolean = false,
+    val fullscreenOrientation: FullscreenOrientation = FullscreenOrientation.Auto,
     val cursorGlyphs: Map<Int, CursorGlyph> = emptyMap(),
     val currentCursorId: Int = 0,
     val cursorVisible: Boolean = true,
     val cursorMetaKind: Int = 0, // 0 normal, 1 interactive/hand/resize, 2 text ibeam
+    val remoteRelativeMouse: Boolean = false,
     val toastMessage: String? = null,
     val initError: String? = null,
     /** Name computers see; empty [customName] means the phone model ([modelName]). */
@@ -376,6 +456,11 @@ data class RcUiState(
     val appLanguage: AppLanguage = AppLanguage.System,
     val networkCheck: NetworkCheckPhase = NetworkCheckPhase.Idle,
 ) {
+    val dpiMonitor: MonitorInfo?
+        get() = monitors.getOrNull(currentMonitorIndex)?.takeIf {
+            sessionPhase == SessionPhase.Connected && it.id.isNotEmpty() && it.dpiSteps.isNotEmpty()
+        }
+
     /** Back on the computer list with nothing left of the last session (connect and disconnect start here). */
     fun withoutSession(): RcUiState = copy(
         layer = AppLayer.Devices,
@@ -389,10 +474,16 @@ data class RcUiState(
         vdriverStatus = VDRIVER_NOT_INSTALLED,
         vdriverError = "",
         vdisplayError = null,
+        gamepadDriverStatus = GDRIVER_UNKNOWN,
+        gamepadDriverError = "",
+        gamepadDriverBannerDismissed = false,
+        virtualGamepadOpen = false,
+        physicalGamepadCount = 0,
         privacyScreen = false,
         privacyAllowed = true,
         pendingPrivacy = null,
         vdisplayPref = VdisplayPref(),
+        sessionMonitorDpi = emptyMap(),
         createDisplayOpen = false,
         createDisplayForNoDisplay = false,
         noDisplayDismissed = false,
@@ -402,10 +493,14 @@ data class RcUiState(
         hintCode = 0,
         hintMessage = "",
         hasFirstFrame = false,
-        touchMode = TouchMode.Trackpad,
+        hostSupportsMultiTouch = false,
+        // Keep user's global preferences (touchMode, fullscreenOrientation, showStatsHud),
+        // while clearing per-host quality overrides until the next device connects.
+        quality = QualityPrefs(showStatsHud = quality.showStatsHud),
         cursorGlyphs = emptyMap(),
         currentCursorId = 0,
         cursorVisible = true,
         cursorMetaKind = 0,
+        remoteRelativeMouse = false,
     )
 }

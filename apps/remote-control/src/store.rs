@@ -76,13 +76,83 @@ pub fn write_atomic(path: &Path, content: &[u8]) -> Result<()> {
         f.write_all(content).with_context(|| format!("write {}", tmp.display()))?;
         f.sync_all().with_context(|| format!("sync {}", tmp.display()))?;
         drop(f);
-        std::fs::rename(&tmp, path).with_context(|| format!("write {}", path.display()))?;
+        let mut delay_ms = 5u64;
+        for attempt in 0..6 {
+            match std::fs::rename(&tmp, path) {
+                Ok(()) => return Ok(()),
+                Err(e)
+                    if attempt < 5
+                        && (e.kind() == std::io::ErrorKind::PermissionDenied
+                            || matches!(e.raw_os_error(), Some(5 | 32))) =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                    delay_ms = (delay_ms * 2).min(80);
+                }
+                Err(e) => return Err(e).with_context(|| format!("write {}", path.display())),
+            }
+        }
         Ok(())
     })();
     if res.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
     res
+}
+
+/// Serializes a read-modify-write cycle on `path` across processes and threads
+/// using a companion `.<name>.lock` file locked with `LockFileEx`, then writes
+/// atomically via [`write_atomic`]. Returning `None` from `f` leaves `path`
+/// untouched.
+pub fn update_locked<F>(path: &Path, f: F) -> Result<()>
+where
+    F: FnOnce(Option<&str>) -> Option<Vec<u8>>,
+{
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::{
+        Foundation::HANDLE,
+        Storage::FileSystem::{LOCKFILE_EXCLUSIVE_LOCK, LockFileEx, UnlockFileEx},
+        System::IO::OVERLAPPED,
+    };
+
+    if let Some(dir) = path.parent()
+        && !dir.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+    }
+    let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("data");
+    let lock_path = path.with_file_name(format!(".{name}.lock"));
+    let lock_file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .with_context(|| format!("open lock {}", lock_path.display()))?;
+    let handle = HANDLE(lock_file.as_raw_handle() as *mut _);
+    let mut overlapped = OVERLAPPED::default();
+    unsafe {
+        LockFileEx(handle, LOCKFILE_EXCLUSIVE_LOCK, None, u32::MAX, u32::MAX, &mut overlapped)
+            .with_context(|| format!("lock {}", lock_path.display()))?;
+    }
+    struct UnlockGuard {
+        _file: std::fs::File,
+        handle: HANDLE,
+    }
+    impl Drop for UnlockGuard {
+        fn drop(&mut self) {
+            let mut ov = OVERLAPPED::default();
+            unsafe {
+                let _ = UnlockFileEx(self.handle, None, u32::MAX, u32::MAX, &mut ov);
+            }
+        }
+    }
+    let _guard = UnlockGuard { _file: lock_file, handle };
+
+    let current = std::fs::read_to_string(path).ok();
+    if let Some(next) = f(current.as_deref()) {
+        write_atomic(path, &next)?;
+    }
+    Ok(())
 }
 
 fn addrs(field: Option<&str>) -> Vec<SocketAddr> {
@@ -275,6 +345,10 @@ pub struct Settings {
     pub host_only: bool,
     /// User dismissed the lobby banner suggesting enabling Windows transparency effects.
     pub hide_trans_tip: bool,
+    /// Show fleet management & batch deployment UI in Settings and device menus (enabled via `set fleet on`).
+    pub fleet_mode: bool,
+    /// Allow remote AI / CLI `exec --admin` requests to elevate to Administrator in service mode.
+    pub ai_admin: bool,
 }
 
 impl Default for Settings {
@@ -293,6 +367,8 @@ impl Default for Settings {
             theme_axes: crate::theme::ThemeAxes::default(),
             host_only: false,
             hide_trans_tip: false,
+            fleet_mode: false,
+            ai_admin: true,
         }
     }
 }
@@ -329,6 +405,8 @@ impl Settings {
                     }
                     Some(("host_only", v)) => s.host_only = v.trim() == "1",
                     Some(("hide_trans_tip", v)) => s.hide_trans_tip = v.trim() == "1",
+                    Some(("fleet_mode", v)) => s.fleet_mode = v.trim() == "1",
+                    Some(("ai_admin", v)) => s.ai_admin = v.trim() != "0",
                     _ => {}
                 }
             }
@@ -344,7 +422,7 @@ impl Settings {
         }
         text += &format!("relay_primary={}\n", self.primary as u8);
         text += &format!(
-            "public_relays={}\nlan_visible={}\nboot_online={}\nlock_control={}\nstay_awake={}\nlanguage={}\ntheme={}\ntheme_axis={}\nhost_only={}\nhide_trans_tip={}\n",
+            "public_relays={}\nlan_visible={}\nboot_online={}\nlock_control={}\nstay_awake={}\nlanguage={}\ntheme={}\ntheme_axis={}\nhost_only={}\nhide_trans_tip={}\nfleet_mode={}\nai_admin={}\n",
             self.public_relays as u8,
             self.lan_visible as u8,
             self.boot_online as u8,
@@ -355,6 +433,8 @@ impl Settings {
             self.theme_axes.as_str(),
             self.host_only as u8,
             self.hide_trans_tip as u8,
+            self.fleet_mode as u8,
+            self.ai_admin as u8,
         );
         write_atomic(path, text.as_bytes())
     }
@@ -536,6 +616,8 @@ mod tests {
             },
             host_only: true,
             hide_trans_tip: true,
+            fleet_mode: true,
+            ai_admin: false,
         };
         s.save(&p).unwrap();
         assert_eq!(Settings::load(&p), s);
@@ -548,6 +630,36 @@ mod tests {
         assert_eq!(Settings::load(&p).relays, Vec::<Vec<RelayUrl>>::new());
         std::fs::write(&p, "relay=https://203.0.113.7:7843\n").unwrap();
         assert_eq!(Settings::load(&p).relays, vec![vec!["https://203.0.113.7:7843".parse().unwrap()]]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn update_locked_serializes_concurrent_writers_without_losing_entries() {
+        let dir = temp("locked");
+        let p = dir.join("shared.txt");
+        let handles: Vec<_> = (0..8)
+            .map(|i| {
+                let p = p.clone();
+                std::thread::spawn(move || {
+                    update_locked(&p, |current| {
+                        let mut text = current.unwrap_or_default().to_string();
+                        text.push_str(&format!("entry-{i}\n"));
+                        Some(text.into_bytes())
+                    })
+                    .unwrap();
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let text = std::fs::read_to_string(&p).unwrap();
+        let mut lines: Vec<&str> = text.lines().collect();
+        lines.sort_unstable();
+        assert_eq!(
+            lines,
+            vec!["entry-0", "entry-1", "entry-2", "entry-3", "entry-4", "entry-5", "entry-6", "entry-7"]
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 }
