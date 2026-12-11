@@ -54,6 +54,44 @@ final class ClipboardBridge {
         return nil
     }
 
+    /// Reads the current local pasteboard payload without blocking the main thread on heavy
+    /// `UIImage` resizing or PNG encoding. Always invokes `completion` on the main queue.
+    func readPayloadAsync(completion: @escaping (ClipboardPayload?) -> Void) {
+        let work = {
+            let pb = UIPasteboard.general
+            if pb.hasStrings, let text = pb.string, !text.isEmpty {
+                let payload = ClipboardPayload.text(text)
+                if payload.isValidForWire {
+                    completion(payload)
+                    return
+                }
+            }
+            if pb.hasImages {
+                if let rawPng = pb.data(forPasteboardType: UTType.png.identifier),
+                   ClipboardPayload.isValidPngData(rawPng),
+                   rawPng.count <= ClipboardSyncLimits.maxTransferBytes {
+                    completion(.png(rawPng))
+                    return
+                }
+                if let image = pb.image {
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        let payload = Self.encodeImageToPng(image).map { ClipboardPayload.png($0) }
+                        DispatchQueue.main.async {
+                            completion(payload)
+                        }
+                    }
+                    return
+                }
+            }
+            completion(nil)
+        }
+        if Thread.isMainThread {
+            work()
+        } else {
+            DispatchQueue.main.async(execute: work)
+        }
+    }
+
     /// Writes a remote payload into `UIPasteboard.general` and returns the resulting `changeCount`.
     func writePayload(_ payload: ClipboardPayload) -> Int {
         let pb = UIPasteboard.general

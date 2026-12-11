@@ -23,13 +23,13 @@ final class PictureInPicturePolicyTests: XCTestCase {
         XCTAssertFalse(policy.reconcile(at: time(611), phase: .idle))
     }
 
-    func testClosingPiPStartsANewTimeoutWithoutRestartingItOnDidStop() {
+    func testClosingPiPInBackgroundPausesOnIdleAndStartsTimeoutCleanly() {
         var policy = PictureInPictureBackgroundPolicy()
         XCTAssertFalse(policy.background(at: time(0), phase: .active))
-        XCTAssertTrue(policy.reconcile(at: time(420), phase: .stopping))
-        XCTAssertFalse(policy.reconcile(at: time(425), phase: .idle))
+        XCTAssertFalse(policy.reconcile(at: time(420), phase: .stopping))
+        XCTAssertTrue(policy.reconcile(at: time(425), phase: .idle))
         XCTAssertFalse(policy.background(at: time(450), phase: .idle))
-        XCTAssertEqual(policy.foreground(at: time(480)), 60)
+        XCTAssertEqual(policy.foreground(at: time(480)), 55)
         XCTAssertTrue(policy.background(at: time(490), phase: .idle))
         XCTAssertEqual(policy.foreground(at: time(700)), 210)
     }
@@ -39,5 +39,18 @@ final class PictureInPicturePolicyTests: XCTestCase {
         XCTAssertFalse(policy.background(at: time(1), phase: .active))
         XCTAssertTrue(policy.reconcile(at: time(4), phase: .idle))
         XCTAssertEqual(policy.foreground(at: time(200)), 196)
+    }
+
+    func testRestoringToAppFromPiPDoesNotTriggerBackgroundPause() {
+        var policy = PictureInPictureBackgroundPolicy()
+        XCTAssertFalse(policy.background(at: time(0), phase: .active))
+        XCTAssertFalse(policy.reconcile(at: time(100), phase: .stopping))
+        policy.beginRestore()
+        XCTAssertTrue(policy.restoring)
+        XCTAssertFalse(policy.reconcile(at: time(101), phase: .idle))
+        XCTAssertNil(policy.pausedAt)
+        XCTAssertNil(policy.foreground(at: time(102)))
+        XCTAssertFalse(policy.restoring)
+        XCTAssertNil(policy.enteredAt)
     }
 }

@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// Wire clipboard formats matching `crates/rc-android/src/clipboard.rs` and Windows `clipboard.rs`.
@@ -73,25 +74,21 @@ enum ClipboardPayload: Equatable, Sendable {
         }
     }
 
-    /// Stable FNV-1a 64-bit content fingerprint (includes format discriminator) for loop prevention.
-    var digest: UInt64 {
-        var hash: UInt64 = 14_695_981_039_346_656_037
-        let prime: UInt64 = 1_099_511_628_211
-        hash ^= UInt64(format.rawValue)
-        hash &*= prime
+    /// Stable SHA-256 content fingerprint (includes format discriminator) for loop prevention.
+    var digest: Data {
+        var hasher = SHA256()
+        var discriminator = format.rawValue
+        withUnsafeBytes(of: &discriminator) { hasher.update(bufferPointer: $0) }
         switch self {
         case .text(let s):
-            for byte in s.utf8 {
-                hash ^= UInt64(byte)
-                hash &*= prime
+            var copy = s
+            copy.withUTF8 { buffer in
+                hasher.update(bufferPointer: UnsafeRawBufferPointer(buffer))
             }
         case .png(let data):
-            for byte in data {
-                hash ^= UInt64(byte)
-                hash &*= prime
-            }
+            hasher.update(data: data)
         }
-        return hash
+        return Data(hasher.finalize())
     }
 
     static func isValidPngData(_ data: Data) -> Bool {
@@ -167,8 +164,7 @@ struct ClipboardSyncEngine: Equatable, Sendable {
     var autoPushOnForeground: Bool
 
     private(set) var lastObservedChangeCount: Int?
-    private(set) var lastRemoteDigest: UInt64?
-    private(set) var lastPushedDigest: UInt64?
+    private(set) var lastSyncedDigest: Data?
     private(set) var pendingRemote: ClipboardPayload?
 
     init(enabled: Bool = true, autoPushOnForeground: Bool = true) {
@@ -184,8 +180,7 @@ struct ClipboardSyncEngine: Equatable, Sendable {
     /// Resets per-session dedup and deferred state when a session starts or ends.
     mutating func resetSession(currentChangeCount: Int?) {
         pendingRemote = nil
-        lastRemoteDigest = nil
-        lastPushedDigest = nil
+        lastSyncedDigest = nil
         if let currentChangeCount {
             lastObservedChangeCount = currentChangeCount
         }
@@ -217,11 +212,11 @@ struct ClipboardSyncEngine: Equatable, Sendable {
         let digest = payload.digest
         if !manual {
             guard enabled else { return nil }
-            if digest == lastRemoteDigest || digest == lastPushedDigest {
+            if digest == lastSyncedDigest {
                 return nil
             }
         }
-        lastPushedDigest = digest
+        lastSyncedDigest = digest
         return payload
     }
 
@@ -230,7 +225,7 @@ struct ClipboardSyncEngine: Equatable, Sendable {
         guard enabled else { return .ignore }
         guard let payload = ClipboardPayload.decode(format: format, data: data) else { return .ignore }
         let digest = payload.digest
-        if digest == lastRemoteDigest {
+        if digest == lastSyncedDigest {
             return .ignore
         }
         if !isForeground {
@@ -244,7 +239,7 @@ struct ClipboardSyncEngine: Equatable, Sendable {
     /// Must be called immediately after writing a remote payload into `UIPasteboard.general`.
     mutating func recordRemoteApplied(_ payload: ClipboardPayload, newChangeCount: Int) {
         lastObservedChangeCount = newChangeCount
-        lastRemoteDigest = payload.digest
+        lastSyncedDigest = payload.digest
         pendingRemote = nil
     }
 
@@ -255,7 +250,7 @@ struct ClipboardSyncEngine: Equatable, Sendable {
             return nil
         }
         pendingRemote = nil
-        if pending.digest == lastRemoteDigest {
+        if pending.digest == lastSyncedDigest {
             return nil
         }
         return pending

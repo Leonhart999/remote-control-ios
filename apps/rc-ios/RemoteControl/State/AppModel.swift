@@ -114,6 +114,7 @@ final class AppModel: ObservableObject {
     private var localAudioVolume = LocalAudioVolume()
     private let clipboardBridge = ClipboardBridge()
     private var clipboardSync = ClipboardSyncEngine()
+    private var clipboardReadGeneration: UInt64 = 0
     @Published private var monitorSwitch = MonitorSwitchGate()
     private var monitorSwitchTimeout: DispatchWorkItem?
     private var previewNeedsFreshCapture = false
@@ -208,7 +209,11 @@ final class AppModel: ObservableObject {
             }
         }
         pictureInPicture.onFailure = { [weak self] message in
-            self?.showToast(message ?? "画中画启动失败，请稍后重试。")
+            guard let self else { return }
+            self.showToast(message ?? self.tr("画中画启动失败，请稍后重试。", "Failed to start Picture in Picture. Please try again."))
+        }
+        pictureInPicture.onBeginRestore = { [weak self] in
+            self?.pictureInPictureBackgroundPolicy.beginRestore()
         }
         pictureInPicture.canRestore = { [weak self] in
             guard let self else { return false }
@@ -928,6 +933,7 @@ final class AppModel: ObservableObject {
             clipboardSync.syncBaseline(changeCount: clipboardBridge.changeCount)
             flushPendingRemoteClipboard()
         } else {
+            clipboardReadGeneration &+= 1
             clipboardSync.resetSession(currentChangeCount: clipboardBridge.changeCount)
         }
     }
@@ -957,16 +963,26 @@ final class AppModel: ObservableObject {
     func pushLocalClipboardNow() {
         guard phase == .connected else { return }
         let count = clipboardBridge.changeCount
-        guard let payload = clipboardBridge.readPayload() else {
-            showToast(tr("本机剪贴板没有可发送的文字或图片", "No text or image in clipboard to send"))
-            return
+        let token = sessionGeneration
+        clipboardReadGeneration &+= 1
+        let readGeneration = clipboardReadGeneration
+        clipboardBridge.readPayloadAsync { [weak self] payload in
+            guard let self,
+                  self.clipboardReadGeneration == readGeneration,
+                  self.matchesSessionToken(token),
+                  self.phase == .connected else { return }
+            guard let payload else {
+                self.showToast(self.tr("本机剪贴板没有可发送的文字或图片", "No text or image in clipboard to send"))
+                return
+            }
+            self.sendClipboardPayload(payload, changeCount: count, manual: true)
         }
-        sendClipboardPayload(payload, changeCount: count, manual: true)
     }
 
     /// Sends a payload supplied by iOS 16+ `PasteButton` without triggering a system paste prompt.
     func sendClipboardFromPasteButton(_ payload: ClipboardPayload) {
         guard phase == .connected else { return }
+        clipboardReadGeneration &+= 1
         sendClipboardPayload(payload, changeCount: clipboardBridge.changeCount, manual: true)
     }
 
@@ -978,6 +994,7 @@ final class AppModel: ObservableObject {
     }
 
     private func applyRemoteClipboardPayload(_ payload: ClipboardPayload) {
+        clipboardReadGeneration &+= 1
         let newCount = clipboardBridge.writePayload(payload)
         clipboardSync.recordRemoteApplied(payload, newChangeCount: newCount)
         lastClipboardStatus = ClipboardSyncStatus(
@@ -998,11 +1015,20 @@ final class AppModel: ObservableObject {
             isConnected: phase == .connected,
             isForeground: isForeground
         ) else { return }
-        guard let payload = clipboardBridge.readPayload() else {
-            clipboardSync.syncBaseline(changeCount: count)
-            return
+        let token = sessionGeneration
+        clipboardReadGeneration &+= 1
+        let readGeneration = clipboardReadGeneration
+        clipboardBridge.readPayloadAsync { [weak self] payload in
+            guard let self,
+                  self.clipboardReadGeneration == readGeneration,
+                  self.matchesSessionToken(token),
+                  self.phase == .connected else { return }
+            guard let payload else {
+                self.clipboardSync.syncBaseline(changeCount: count)
+                return
+            }
+            self.sendClipboardPayload(payload, changeCount: count, manual: false)
         }
-        sendClipboardPayload(payload, changeCount: count, manual: false)
     }
 
     private func sendClipboardPayload(_ payload: ClipboardPayload, changeCount: Int, manual: Bool) {

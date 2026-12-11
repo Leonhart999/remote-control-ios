@@ -123,7 +123,11 @@ final class RemoteScreenView: UIView {
             model?.matchesSessionToken(token) == true
         }
         mouseLock = lock
-        controller?.capturingMouse = true
+        lock.didAppear = { [weak self] in
+            guard let self else { return }
+            self.controller?.capturingMouse = true
+            self.updateCursor()
+        }
         lock.didFinish = { [weak self, weak model] in
             guard let self else { return }
             self.mouseLock = nil
@@ -137,8 +141,10 @@ final class RemoteScreenView: UIView {
             self.controller?.capturingMouse = false
             self.updateCursor()
         }
-        updateCursor()
         presenter.present(lock, animated: false)
+        if lock.presentingViewController == nil {
+            lock.stop()
+        }
     }
 
     // Local view of the picture.
@@ -1706,7 +1712,9 @@ extension RemoteScreenView: UIPencilInteractionDelegate {
         }
         selectionHaptic.selectionChanged()
         onScreenInteraction()
-        onToast(pencilEraserMode ? "Apple Pencil：橡皮擦" : "Apple Pencil：画笔")
+        onToast(pencilEraserMode
+            ? (model?.tr("Apple Pencil：橡皮擦", "Apple Pencil: Eraser") ?? "Apple Pencil: Eraser")
+            : (model?.tr("Apple Pencil：画笔", "Apple Pencil: Pen") ?? "Apple Pencil: Pen"))
     }
 }
 

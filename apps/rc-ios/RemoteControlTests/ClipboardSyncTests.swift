@@ -131,4 +131,100 @@ final class ClipboardSyncTests: XCTestCase {
         XCTAssertEqual(png.summary(isEnglish: false), "图片（1 KB）")
         XCTAssertEqual(png.summary(isEnglish: true), "Image (1 KB)")
     }
+
+    func testRemoteThenLocalThenSameRemoteAppliesAgain() {
+        var engine = ClipboardSyncEngine(enabled: true, autoPushOnForeground: true)
+        engine.syncBaseline(changeCount: 1)
+
+        // PC sends "A" -> applied locally.
+        let firstRemote = engine.receiveRemote(
+            format: ClipboardFormat.text.rawValue,
+            data: Data("A".utf8),
+            isForeground: true
+        )
+        XCTAssertEqual(firstRemote, .applyNow(.text("A")))
+        engine.recordRemoteApplied(.text("A"), newChangeCount: 2)
+
+        // iOS copies "B" -> sent to PC, updating the shared synced digest to "B".
+        XCTAssertEqual(
+            engine.prepareOutgoing(.text("B"), changeCount: 3, manual: false),
+            .text("B")
+        )
+
+        // PC copies "A" again -> must be applied rather than ignored as a stale remote digest.
+        let secondRemote = engine.receiveRemote(
+            format: ClipboardFormat.text.rawValue,
+            data: Data("A".utf8),
+            isForeground: true
+        )
+        XCTAssertEqual(secondRemote, .applyNow(.text("A")))
+        engine.recordRemoteApplied(.text("A"), newChangeCount: 4)
+        XCTAssertEqual(engine.lastSyncedDigest, ClipboardPayload.text("A").digest)
+    }
+
+    func testLocalThenRemoteThenSameLocalSendsAgain() {
+        var engine = ClipboardSyncEngine(enabled: true, autoPushOnForeground: true)
+        engine.syncBaseline(changeCount: 1)
+
+        // iOS copies "A" -> sent to PC.
+        XCTAssertEqual(
+            engine.prepareOutgoing(.text("A"), changeCount: 2, manual: false),
+            .text("A")
+        )
+
+        // PC sends "B" -> applied locally, updating the shared synced digest to "B".
+        let remoteB = engine.receiveRemote(
+            format: ClipboardFormat.text.rawValue,
+            data: Data("B".utf8),
+            isForeground: true
+        )
+        XCTAssertEqual(remoteB, .applyNow(.text("B")))
+        engine.recordRemoteApplied(.text("B"), newChangeCount: 3)
+
+        // iOS copies "A" again -> must be sent rather than skipped as a stale pushed digest.
+        XCTAssertEqual(
+            engine.prepareOutgoing(.text("A"), changeCount: 4, manual: false),
+            .text("A")
+        )
+        XCTAssertEqual(engine.lastSyncedDigest, ClipboardPayload.text("A").digest)
+    }
+
+    func testDigestIsDeterministicAndDistinguishesFormat() {
+        let textA1 = ClipboardPayload.text("hello")
+        let textA2 = ClipboardPayload.text("hello")
+        let textB = ClipboardPayload.text("world")
+        let png1 = ClipboardPayload.png(samplePng)
+        let png2 = ClipboardPayload.png(samplePng)
+        let textWithPngBytes = ClipboardPayload.text(String(decoding: samplePng, as: UTF8.self))
+
+        XCTAssertEqual(textA1.digest.count, 32)
+        XCTAssertEqual(png1.digest.count, 32)
+        XCTAssertEqual(textA1.digest, textA2.digest)
+        XCTAssertEqual(png1.digest, png2.digest)
+        XCTAssertNotEqual(textA1.digest, textB.digest)
+        XCTAssertNotEqual(textA1.digest, png1.digest)
+        XCTAssertNotEqual(textWithPngBytes.digest, png1.digest)
+    }
+
+    func testPendingRemoteSkippedIfAlreadySyncedAndResetClearsSyncedDigest() {
+        var engine = ClipboardSyncEngine(enabled: true, autoPushOnForeground: true)
+        engine.syncBaseline(changeCount: 1)
+
+        XCTAssertEqual(
+            engine.receiveRemote(format: ClipboardFormat.text.rawValue, data: Data("same".utf8), isForeground: false),
+            .deferUntilForeground
+        )
+        XCTAssertEqual(
+            engine.prepareOutgoing(.text("same"), changeCount: 2, manual: false),
+            .text("same")
+        )
+        XCTAssertNil(engine.takePendingRemoteForForeground())
+
+        engine.resetSession(currentChangeCount: 10)
+        XCTAssertNil(engine.lastSyncedDigest)
+        XCTAssertEqual(
+            engine.receiveRemote(format: ClipboardFormat.text.rawValue, data: Data("same".utf8), isForeground: true),
+            .applyNow(.text("same"))
+        )
+    }
 }

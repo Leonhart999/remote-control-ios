@@ -7,6 +7,7 @@ import CoreMedia
 final class PictureInPictureCoordinator: NSObject {
     var onPhaseChange: (PictureInPicturePhase) -> Void = { _ in }
     var onFailure: (String?) -> Void = { _ in }
+    var onBeginRestore: () -> Void = {}
     var canRestore: () -> Bool = { false }
 
     private(set) var phase: PictureInPicturePhase = .idle {
@@ -123,7 +124,9 @@ extension PictureInPictureCoordinator: AVPictureInPictureControllerDelegate {
 
     func pictureInPictureController(_ pip: AVPictureInPictureController,
                                     restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping (Bool) -> Void) {
-        completionHandler(controller === pip && canRestore())
+        let shouldRestore = controller === pip && canRestore()
+        if shouldRestore { onBeginRestore() }
+        completionHandler(shouldRestore)
     }
 }
 

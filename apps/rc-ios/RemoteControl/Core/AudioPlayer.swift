@@ -23,6 +23,7 @@ final class AudioPlayer {
     // Audio queue only.
     private var activeSession = false
     private var pipOwnsSession = false
+    private var sessionAllowsMixing = true
     private var interrupted = false
     private var mediaServicesResetPending = false
     private var format: AVAudioFormat?
@@ -85,16 +86,17 @@ final class AudioPlayer {
         }
     }
 
-    /// PiP needs a playback-category session even with remote sound disabled. This does not
-    /// admit PCM packets, start the engine or generate audio to keep the app running.
+    /// PiP needs a non-mixing playback-category session even with remote sound disabled. This does
+    /// not admit PCM packets, start the engine or generate audio to keep the app running.
     func preparePictureInPicture(completion: @escaping (Bool) -> Void) {
         queue.async {
             self.pipOwnsSession = true
             // A new user-initiated PiP request can reactivate the replacement audio session,
             // even when remote PCM playback remains disabled after a media-services reset.
             self.mediaServicesResetPending = false
-            self.activateSessionIfNeeded()
-            let ready = self.activeSession
+            self.activateSessionIfNeeded(allowInterruptionRecovery: true)
+            let ready = self.activeSession && !self.sessionAllowsMixing
+            if !ready { self.pipOwnsSession = false }
             DispatchQueue.main.async { completion(ready) }
         }
     }
@@ -102,7 +104,11 @@ final class AudioPlayer {
     func endPictureInPicture() {
         queue.async {
             self.pipOwnsSession = false
-            if !self.wantsPlayback { self.stopOnQueue() }
+            if !self.wantsPlayback {
+                self.stopOnQueue()
+            } else if self.activeSession && !self.sessionAllowsMixing {
+                self.activateSessionIfNeeded()
+            }
         }
     }
 
@@ -164,17 +170,22 @@ final class AudioPlayer {
     }
 
     private func activateSessionIfNeeded(allowInterruptionRecovery: Bool = false) {
-        guard !activeSession, !mediaServicesResetPending, wantsPlayback || pipOwnsSession else { return }
+        guard !mediaServicesResetPending, wantsPlayback || pipOwnsSession else { return }
         guard !interrupted || allowInterruptionRecovery else { return }
+        let wantsMixing = !pipOwnsSession
+        guard !activeSession || sessionAllowsMixing != wantsMixing else { return }
         let session = AVAudioSession.sharedInstance()
         do {
-            // Remote sound should not stop the user's other audio. Prefer a short I/O cycle;
-            // Bluetooth and USB routes may choose a different hardware buffer duration.
-            try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+            // AVKit PiP requires a non-mixing playback session; ordinary remote sound mixes
+            // with the user's other audio. Prefer a short I/O cycle; Bluetooth and USB routes
+            // may choose a different hardware buffer duration.
+            let options: AVAudioSession.CategoryOptions = wantsMixing ? [.mixWithOthers] : []
+            try session.setCategory(.playback, mode: .default, options: options)
             try? session.setPreferredIOBufferDuration(0.01)
             try session.setActive(true)
             interrupted = false
             activeSession = true
+            sessionAllowsMixing = wantsMixing
             reportDeviceRate()
         } catch {
             logStartFailure(error)
@@ -197,6 +208,7 @@ final class AudioPlayer {
         guard !pipOwnsSession else { return }
         let wasActive = activeSession
         activeSession = false
+        sessionAllowsMixing = true
         reportedRate = 0
         didLogStartFailure = false
         if wasActive {
@@ -241,6 +253,7 @@ final class AudioPlayer {
 
         mediaServicesResetPending = true
         activeSession = false
+        sessionAllowsMixing = true
         interrupted = false
         format = nil
         reportedRate = 0

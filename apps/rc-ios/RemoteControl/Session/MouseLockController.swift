@@ -8,8 +8,10 @@ final class MouseLockController: UIViewController {
     private let mouse: GCMouse
     private var capture: RelativeMouseInput?
     private var requesting = true
+    private var reportedAppear = false
     private var timeout: DispatchWorkItem?
     private let isCurrentSession: () -> Bool
+    var didAppear: () -> Void = {}
     var didFinish: () -> Void = {}
 
     init(screen: RemoteScreenView, mouse: GCMouse, isCurrentSession: @escaping () -> Bool) {
@@ -56,6 +58,10 @@ final class MouseLockController: UIViewController {
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
         guard requesting else { return }
+        if !reportedAppear {
+            reportedAppear = true
+            didAppear()
+        }
         becomeFirstResponder()
         setNeedsUpdateOfPrefersPointerLocked()
         lockChanged()
@@ -109,6 +115,28 @@ final class MouseLockController: UIViewController {
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
         finishCapture()
+    }
+
+    deinit {
+        timeout?.cancel()
+        NotificationCenter.default.removeObserver(self)
+        guard requesting else { return }
+        requesting = false
+        let capture = self.capture
+        let finish = self.didFinish
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                capture?.stop(releaseButtons: false)
+                finish()
+            }
+        } else {
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    capture?.stop(releaseButtons: false)
+                    finish()
+                }
+            }
+        }
     }
 
     // Esc 留在本地用于解锁，其余键沿用普通会话的扫描码、组合键和连发逻辑。
