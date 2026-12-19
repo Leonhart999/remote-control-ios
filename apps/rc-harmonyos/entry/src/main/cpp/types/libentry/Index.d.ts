@@ -1,0 +1,42 @@
+export interface Update {
+  hasPicture: boolean;
+  devices?: string;
+  state?: string;
+  message?: string;
+  notice?: string;
+  width?: number;
+  height?: number;
+  monitors?: string;
+  current?: number;
+  audio?: string;
+  clipboard?: string;
+  cursorX?: number;
+  cursorY?: number;
+}
+
+export const init: (directory: string, tablet: boolean) => Promise<string>;
+export const paste: (code: string) => Promise<string>;
+export const poll: () => Update;
+export const scan: () => void;
+export const foreground: (active: boolean) => void;
+export const remember: (id: string) => void;
+export const agree: (id: string) => void;
+export const refuse: (id: string) => void;
+export const cancel: (id: string) => void;
+export const forget: (id: string) => void;
+export const retry: (id: string) => void;
+export const primaryRelay: (url: string) => void;
+export const removeRelay: (url: string) => void;
+export const connect: (id: string, width: number, height: number, relayOnly: boolean) => string;
+export const disconnect: () => void;
+export const monitor: (index: number) => void;
+export const surface: (id: string) => void;
+export const detachSurface: (id: string) => void;
+export const move: (x: number, y: number) => void;
+export const button: (button: number, down: boolean) => void;
+export const wheel: (delta: number, horizontal: boolean) => void;
+export const key: (scan: number, down: boolean) => void;
+export const text: (text: string) => void;
+export const release: () => void;
+export const toggleAudio: () => void;
+export const clipboard: (text: string) => void;

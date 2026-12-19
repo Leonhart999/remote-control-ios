@@ -75,7 +75,7 @@ pub fn v4_broadcast(ip: Ipv4Addr, prefix: u8) -> Option<Ipv4Addr> {
 /// Enumerated directly via Bionic `getifaddrs()` on Android so tethered AP interfaces (`ap0`,
 /// `swlan0`, `wlan1`, `rndis0`) and Wi-Fi beneath a VPN are always visible even though
 /// `ConnectivityManager.activeNetwork` omits them and fires no callback when hotspot toggles.
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_env = "ohos"))]
 pub fn local_lan_v4_ifaces() -> Vec<(Ipv4Addr, u8, Ipv4Addr)> {
     use std::ffi::CStr;
     let mut out = Vec::new();
@@ -132,7 +132,7 @@ pub fn local_lan_v4_ifaces() -> Vec<(Ipv4Addr, u8, Ipv4Addr)> {
     out
 }
 
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_env = "ohos")))]
 pub fn local_lan_v4_ifaces() -> Vec<(Ipv4Addr, u8, Ipv4Addr)> {
     Vec::new()
 }

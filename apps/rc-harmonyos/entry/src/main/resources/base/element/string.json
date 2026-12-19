@@ -1,0 +1,8 @@
+{
+  "string": [
+    { "name": "devices", "value": "Devices" },
+    { "name": "refresh", "value": "Refresh" },
+    { "name": "searching", "value": "Searching…" },
+    { "name": "intro", "value": "Open Remote Control on a computer on this network, or add it using a code." }
+  ]
+}

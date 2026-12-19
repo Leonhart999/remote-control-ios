@@ -634,7 +634,7 @@ fn denied(err: &anyhow::Error) -> bool {
 }
 
 fn check_space(dir: &Path, total: u64) -> Result<()> {
-    #[cfg(any(target_os = "android", target_os = "ios"))]
+    #[cfg(any(target_os = "android", target_os = "ios", target_env = "ohos"))]
     {
         use std::{ffi::CString, mem::MaybeUninit, os::unix::ffi::OsStrExt};
         let path = CString::new(dir.as_os_str().as_bytes())?;
@@ -646,7 +646,7 @@ fn check_space(dir: &Path, total: u64) -> Result<()> {
         let free = (stats.f_bavail as u64).saturating_mul(stats.f_frsize as u64);
         ensure!(free >= total, tr("本机剩余空间不足", "not enough free space locally"));
     }
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[cfg(not(any(target_os = "android", target_os = "ios", target_env = "ohos")))]
     let _ = (dir, total);
     Ok(())
 }

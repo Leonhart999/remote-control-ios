@@ -1,0 +1,17 @@
+cmake_minimum_required(VERSION 3.16)
+project(rc_harmonyos LANGUAGES CXX)
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_VISIBILITY_PRESET hidden)
+get_filename_component(ENTRY "${CMAKE_CURRENT_SOURCE_DIR}/../../.." ABSOLUTE)
+set(CORE "${ENTRY}/build-native/${OHOS_ARCH}/librc_core.a")
+if(NOT EXISTS "${CORE}")
+    message(FATAL_ERROR "Run scripts/build-core.py before building entry: ${CORE}")
+endif()
+add_library(entry SHARED bridge.cpp media.cpp)
+target_include_directories(entry PRIVATE "${ENTRY}/../../rc-ios/RcCore/include")
+target_compile_options(entry PRIVATE -Wall -Wextra -Werror=return-type)
+target_link_options(entry PRIVATE -Wl,--exclude-libs,ALL -Wl,--no-undefined)
+target_link_libraries(entry PRIVATE "${CORE}" libace_napi.z.so dl m
+    libnative_media_vdec.so libnative_media_codecbase.so libnative_media_core.so
+    libnative_window.so libohaudio.so)

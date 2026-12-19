@@ -19,6 +19,10 @@ use rc_mobile::{
     doctor::{AndroidNetInfo, DoctorReport, Level},
     engine::{Engine, PasteResult},
 };
+// 鸿蒙复用同一套 C ABI，不改变 iOS 的导出符号和回调布局。
+#[cfg(target_env = "ohos")]
+mod ohos;
+
 use rc_viewer::session::Callback;
 
 /// Callback table filled in by the app. `ctx` is handed back unchanged to every function.
