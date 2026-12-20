@@ -2,11 +2,13 @@ export interface Device {
   id: string;
   short_id: string;
   name: string;
+  form?: string;
   status: string;
   rtt_ms: number;
   path: string;
   on_lan: boolean;
   remembered: boolean;
+  has_self_hosted_relay?: boolean;
   ask: string;
   error: string;
 }
@@ -18,8 +20,27 @@ export interface Relay {
 }
 
 export interface Lobby {
+  device_id?: string;
+  own_relay_count?: number;
   devices: Device[];
   own_relays: Relay[];
+}
+
+export interface NetworkCheckItem {
+  id: string;
+  level: string;
+  title: string;
+  value: string;
+  detail: string;
+}
+
+export interface NetworkCheckReport {
+  ok: boolean;
+  level: string;
+  summary: string;
+  elapsed_ms: number;
+  checks: NetworkCheckItem[];
+  plain_text: string;
 }
 
 export interface PasteResult {

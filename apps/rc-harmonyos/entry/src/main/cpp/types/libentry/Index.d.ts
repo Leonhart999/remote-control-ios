@@ -16,9 +16,14 @@ export interface Update {
 
 export const init: (directory: string, tablet: boolean) => Promise<string>;
 export const paste: (code: string) => Promise<string>;
+export const diagnose: (netInfoJson: string, platform: string) => Promise<string>;
 export const poll: () => Update;
 export const scan: () => void;
 export const foreground: (active: boolean) => void;
+export const setLanguage: (lang: string) => void;
+export const setDeviceName: (name: string) => void;
+export const rename: (id: string, alias: string) => void;
+export const setRelayOnly: (relayOnly: boolean) => void;
 export const remember: (id: string) => void;
 export const agree: (id: string) => void;
 export const refuse: (id: string) => void;

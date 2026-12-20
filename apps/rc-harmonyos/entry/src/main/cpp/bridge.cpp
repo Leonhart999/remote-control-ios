@@ -139,11 +139,11 @@ struct Args {
         napi_get_value_bool(env, argv[i], &v);
         return v;
     }
-    std::string text() const {
+    std::string text(int i = 0) const {
         size_t size = 0;
-        if (napi_get_value_string_utf8(env, argv[0], nullptr, 0, &size) != napi_ok || size > 1024 * 1024) return {};
+        if (napi_get_value_string_utf8(env, argv[i], nullptr, 0, &size) != napi_ok || size > 1024 * 1024) return {};
         std::string s(size, '\0');
-        if (napi_get_value_string_utf8(env, argv[0], s.data(), size+1, &size) != napi_ok ||
+        if (napi_get_value_string_utf8(env, argv[i], s.data(), size + 1, &size) != napi_ok ||
             s.find('\0') != std::string::npos) return {};
         return s;
     }
@@ -156,16 +156,18 @@ std::string take(char *raw) {
     return result;
 }
 
+enum class AsyncOp { Init, Paste, Diagnose };
+
 struct Job {
     napi_async_work work = nullptr;
     napi_deferred deferred = nullptr;
-    bool init = false, tablet = false;
-    std::string input, result;
+    AsyncOp op = AsyncOp::Init;
+    bool tablet = false;
+    std::string input, extra, result;
 };
 void execute(napi_env, void *data) {
     auto &job = *static_cast<Job*>(data);
-    if (job.init) {
-        rc_set_language("en");
+    if (job.op == AsyncOp::Init) {
         job.result = job.input.empty() ? "Missing application directory" :
             take(rc_init(job.input.c_str(), job.tablet ? "HarmonyOS tablet" : "HarmonyOS phone", callbacks()));
         if (job.result.empty()) {
@@ -173,8 +175,10 @@ void execute(napi_env, void *data) {
             rc_set_audio_device_rate(48000);
             rc_set_audio_enabled(true);
         }
-    } else {
+    } else if (job.op == AsyncOp::Paste) {
         job.result = take(rc_paste_code(job.input.c_str()));
+    } else {
+        job.result = take(rc_diagnose_network(job.input.c_str(), job.extra.c_str()));
     }
 }
 void complete(napi_env env, napi_status status, void *data) {
@@ -183,15 +187,17 @@ void complete(napi_env env, napi_status status, void *data) {
     else napi_reject_deferred(env, job->deferred, stringValue(env, "Operation cancelled"));
     napi_delete_async_work(env, job->work);
 }
-template<bool Init> napi_value asyncCall(napi_env env, napi_callback_info info) {
+template<AsyncOp Op> napi_value asyncCall(napi_env env, napi_callback_info info) {
     Args args(env, info);
     auto job = std::make_unique<Job>();
-    job->init = Init;
-    job->tablet = Init && args.flag(1);
+    job->op = Op;
+    job->tablet = (Op == AsyncOp::Init) && args.flag(1);
     job->input = args.text();
+    if constexpr (Op == AsyncOp::Diagnose) job->extra = args.text(1);
     napi_value promise;
     if (napi_create_promise(env, &job->deferred, &promise) != napi_ok) return nullptr;
-    auto name = stringValue(env, Init ? "rc.init" : "rc.paste");
+    const char *label = Op == AsyncOp::Init ? "rc.init" : (Op == AsyncOp::Paste ? "rc.paste" : "rc.diagnose");
+    auto name = stringValue(env, label);
     if (napi_create_async_work(env, nullptr, name, execute, complete, job.get(), &job->work) != napi_ok ||
         napi_queue_async_work(env, job->work) != napi_ok) {
         if (job->work) napi_delete_async_work(env, job->work);
@@ -229,8 +235,14 @@ napi_value connect(napi_env env, napi_callback_info info) {
 template<auto Fn> napi_value command(napi_env env, napi_callback_info info) {
     Args a(env, info);
     if constexpr (std::is_invocable_v<decltype(Fn), const Args&>) Fn(a);
+    else if constexpr (std::is_invocable_v<decltype(Fn), const char*, const char*>) {
+        auto first = a.text(0);
+        auto second = a.text(1);
+        Fn(first.c_str(), second.c_str());
+    }
     else if constexpr (std::is_invocable_v<decltype(Fn), const char*>) Fn(a.text().c_str());
     else if constexpr (std::is_invocable_v<decltype(Fn), int, bool>) Fn(a.number(0), a.flag(1));
+    else if constexpr (std::is_same_v<decltype(Fn), void(*)(bool)>) Fn(a.flag(0));
     else if constexpr (std::is_invocable_v<decltype(Fn), int>) Fn(a.number(0));
     else Fn();
     napi_value v;
@@ -258,8 +270,11 @@ void detachSurface(const Args &a) { media::detachSurface(parseSurfaceId(a)); }
 napi_value init(napi_env env, napi_value exports) {
     struct Method { const char *name; napi_callback fn; };
     const Method methods[] = {
-        {"init", asyncCall<true>}, {"paste", asyncCall<false>}, {"poll", poll},
+        {"init", asyncCall<AsyncOp::Init>}, {"paste", asyncCall<AsyncOp::Paste>},
+        {"diagnose", asyncCall<AsyncOp::Diagnose>}, {"poll", poll},
         {"scan", command<rc_trigger_scan>}, {"foreground", command<foreground>},
+        {"setLanguage", command<rc_set_language>}, {"setDeviceName", command<rc_set_device_name>},
+        {"rename", command<rc_rename_device>}, {"setRelayOnly", command<rc_set_relay_only>},
         {"remember", command<rc_remember_device>}, {"agree", command<rc_agree_remember>},
         {"refuse", command<rc_refuse_remember>}, {"cancel", command<rc_cancel_remember>},
         {"forget", command<rc_forget_device>}, {"retry", command<rc_retry_device>},
