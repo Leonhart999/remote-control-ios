@@ -1,10 +1,8 @@
 #pragma once
+#include "ohos_ext.h"
 #include <cstdint>
 #include <cstddef>
 #include <string>
-
-extern "C" void ohos_set_hevc_supported(bool supported);
-extern "C" bool ohos_fallback_to_h264(uint64_t token);
 
 namespace media {
 void begin(uint64_t token);

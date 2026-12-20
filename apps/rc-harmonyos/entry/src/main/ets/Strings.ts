@@ -9,6 +9,9 @@ export interface RcStrings {
   retry: string;
   settings: string;
   copied: string;
+  close: string;
+  done: string;
+  clear: string;
 
   // Settings
   secThisDevice: string;
@@ -37,6 +40,38 @@ export interface RcStrings {
   netCheckRetest: string;
   netCheckCopyReport: string;
   netCheckParseError: string;
+  secTouchFeedback: string;
+  defaultTouchModeTitle: string;
+  touchTrackpad: string;
+  touchDirect: string;
+  hapticOff: string;
+  hapticLight: string;
+  hapticMedium: string;
+  hapticStrong: string;
+  feedbackTrackpadRipple: string;
+  feedbackTrackpadHoldRing: string;
+  feedbackTrackpadHaptic: string;
+  feedbackDirectRipple: string;
+  feedbackDirectHoldRing: string;
+  feedbackDirectHaptic: string;
+  feedbackNativeTouchHaptic: string;
+  feedbackUiHaptic: string;
+  feedbackScrollWheel: string;
+  feedbackPanWheel: string;
+  feedbackThreeFingerIme: string;
+  feedbackHoldCueWarn: string;
+  secAutoUnlock: string;
+  autoUnlockEmpty: string;
+  autoUnlockAutoLabel: string;
+  autoUnlockPin: string;
+  autoUnlockPassword: string;
+  autoUnlockClear: string;
+  secGuide: string;
+  guideOpen: string;
+  guideTitle: string;
+  guideStep1: string;
+  guideStep2: string;
+  guideStep3: string;
   secAbout: string;
 
   // Devices Home
@@ -66,6 +101,9 @@ export interface RcStrings {
   menuForget: string;
   menuRemove: string;
   menuRecheck: string;
+  menuSendFiles: string;
+  menuSendPhotos: string;
+  menuSendText: string;
   removeConfirmTitlePrefix: string;
   removeConfirmMsg: string;
   addSheetTitle: string;
@@ -83,11 +121,50 @@ export interface RcStrings {
   scanInvalidCode: string;
   scanUnavailable: string;
 
-  // Session
+  // Hub (Mission Control)
+  hubEnterFullscreen: string;
+  hubDisplays: string;
+  hubWindows: string;
+  hubAllApps: string;
+  hubNoWindows: string;
+  hubCreateVirtualDisplay: string;
+  hubCloseVirtualDisplay: string;
+  hubInstallVdriver: string;
+  hubVdriverInstalling: string;
+  hubMoveToMonitor: string;
+  hubMinimized: string;
+  hubLivePreview: string;
+  hubVdisplayAutoSpec: string;
+  hubVdisplayCustomSpec: string;
+  hubVdisplayWidth: string;
+  hubVdisplayHeight: string;
+  hubVdisplayHz: string;
+  hubVdisplayInvalidSpec: string;
+  hubVdisplayCreateBtn: string;
+  hubNoDisplayHint: string;
+
+  // File Transfer
+  fileIncomingTitle: string;
+  fileAccept: string;
+  fileDecline: string;
+  fileSendTitle: string;
+  fileSendTextPlaceholder: string;
+  fileSendBtn: string;
+  fileReceivedTextTitle: string;
+  fileTransferSending: string;
+  fileTransferReceiving: string;
+  fileTransferDone: string;
+  fileTransferFailed: string;
+  fileTargetOffline: string;
+  fileSavedToSandbox: string;
+  fileExportSave: string;
+
+  // Session & Control Center
   sessionConnecting: string;
   sessionWaitingVideo: string;
   sessionDisconnected: string;
   sessionDisconnect: string;
+  sessionBackToHub: string;
   sessionSwipeBackAgain: string;
   sessionKeyboard: string;
   sessionHideInput: string;
@@ -103,6 +180,58 @@ export interface RcStrings {
   sessionTypeBtn: string;
   sessionCopyToPcBtn: string;
   sessionUpdateError: string;
+  ccTitle: string;
+  ccDisplaySection: string;
+  ccQualitySection: string;
+  ccAudioSection: string;
+  ccSecuritySection: string;
+  ccInputSection: string;
+  ccPeripheralsSection: string;
+  ccResLabel: string;
+  ccResAuto: string;
+  ccResNative: string;
+  ccFpsLabel: string;
+  ccFpsAuto: string;
+  ccBitrateLabel: string;
+  ccBitrateAuto: string;
+  ccYuv444: string;
+  ccStatsHud: string;
+  ccDpiScale: string;
+  ccRememberDpi: string;
+  ccLocalAudio: string;
+  ccHostAudio: string;
+  ccLosslessAudio: string;
+  ccStereoAudio: string;
+  ccMonoAudio: string;
+  ccPrivacyScreen: string;
+  ccAutoPrivacy: string;
+  ccLockOnDisconnect: string;
+  ccCtrlAltDel: string;
+  ccMacForceQuit: string;
+  ccNativeTouch: string;
+  ccOrientation: string;
+  ccOrientAuto: string;
+  ccOrientLandscape: string;
+  ccOrientPortrait: string;
+  ccVirtualGamepad: string;
+  ccVirtualKbm: string;
+  ccInstallGamepadDriver: string;
+  ccSendClipboardNow: string;
+  ccAutoClipboardSync: string;
+  ccRequestKeyframe: string;
+  zoomReset: string;
+  unlockTitle: string;
+  unlockPlaceholder: string;
+  unlockPinMode: string;
+  unlockPasswordMode: string;
+  unlockRemember: string;
+  unlockAuto: string;
+  unlockSubmit: string;
+  unlockSuccess: string;
+  unlockFailed: string;
+  hintRdp: string;
+  hintMacPermission: string;
+  hintElevated: string;
 }
 
 export const ZhRcStrings: RcStrings = {
@@ -113,6 +242,9 @@ export const ZhRcStrings: RcStrings = {
   retry: '重试',
   settings: '设置',
   copied: '已复制',
+  close: '关闭',
+  done: '完成',
+  clear: '清除',
 
   secThisDevice: '本机',
   deviceNameLabel: '设备名称',
@@ -140,6 +272,38 @@ export const ZhRcStrings: RcStrings = {
   netCheckRetest: '重测',
   netCheckCopyReport: '复制诊断报告',
   netCheckParseError: '网络检测结果解析失败，请重试',
+  secTouchFeedback: '触控与反馈',
+  defaultTouchModeTitle: '默认触控模式',
+  touchTrackpad: '触控板',
+  touchDirect: '直触',
+  hapticOff: '关',
+  hapticLight: '轻',
+  hapticMedium: '中',
+  hapticStrong: '强',
+  feedbackTrackpadRipple: '触控板点击涟漪',
+  feedbackTrackpadHoldRing: '触控板长按光环',
+  feedbackTrackpadHaptic: '触控板触感强度',
+  feedbackDirectRipple: '直触点击涟漪',
+  feedbackDirectHoldRing: '直触长按光环',
+  feedbackDirectHaptic: '直触触感强度',
+  feedbackNativeTouchHaptic: '原生多点触感',
+  feedbackUiHaptic: '按键与菜单触感',
+  feedbackScrollWheel: '右侧滚轮条',
+  feedbackPanWheel: '放大平移轮盘',
+  feedbackThreeFingerIme: '三指轻点呼出键盘',
+  feedbackHoldCueWarn: '长按光环与触感同时关闭时，长按右键将无提示',
+  secAutoUnlock: '远端自动解锁凭据',
+  autoUnlockEmpty: '尚未保存任何电脑的解锁凭据',
+  autoUnlockAutoLabel: '锁屏自动解锁',
+  autoUnlockPin: 'PIN 码',
+  autoUnlockPassword: '密码',
+  autoUnlockClear: '删除',
+  secGuide: '使用指南',
+  guideOpen: '查看手势与连接引导',
+  guideTitle: '快速上手',
+  guideStep1: '1. 局域网会自动发现电脑；跨网可点右上角 + 扫码或粘贴连接码。',
+  guideStep2: '2. 触控板模式单指移动光标、轻点左键、双指轻点右键、双指滑动滚轮、双指捏合缩放。',
+  guideStep3: '3. 全屏右上角可打开控制中心，切换显示器、画质、声音、隐私屏与虚拟手柄/键鼠。',
   secAbout: '关于',
 
   availableComputers: '发现设备',
@@ -168,6 +332,9 @@ export const ZhRcStrings: RcStrings = {
   menuForget: '忘记此电脑',
   menuRemove: '从列表移除',
   menuRecheck: '重新检测连接',
+  menuSendFiles: '发送文件',
+  menuSendPhotos: '发送相册图片',
+  menuSendText: '发送文本',
   removeConfirmTitlePrefix: '移除 ',
   removeConfirmMsg: '移除后可能需要重新输入连接码添加。',
   addSheetTitle: '添加电脑或中转',
@@ -185,10 +352,47 @@ export const ZhRcStrings: RcStrings = {
   scanInvalidCode: '这不是 Remote Control 连接码或中转码',
   scanUnavailable: '扫码不可用，请改用手动粘贴连接码',
 
+  hubEnterFullscreen: '进入全屏控制',
+  hubDisplays: '显示器',
+  hubWindows: '运行中的窗口',
+  hubAllApps: '全部',
+  hubNoWindows: '当前未检测到可切换的桌面窗口',
+  hubCreateVirtualDisplay: '新建虚拟屏',
+  hubCloseVirtualDisplay: '关闭虚拟屏',
+  hubInstallVdriver: '安装虚拟屏驱动',
+  hubVdriverInstalling: '正在安装虚拟屏驱动…',
+  hubMoveToMonitor: '移到显示器',
+  hubMinimized: '已最小化',
+  hubLivePreview: '实时画面',
+  hubVdisplayAutoSpec: '适配本机屏幕',
+  hubVdisplayCustomSpec: '自定义规格',
+  hubVdisplayWidth: '宽度',
+  hubVdisplayHeight: '高度',
+  hubVdisplayHz: '刷新率',
+  hubVdisplayInvalidSpec: '长边需 1280~3840、短边 720~2160、刷新率 60~240 Hz',
+  hubVdisplayCreateBtn: '创建虚拟屏',
+  hubNoDisplayHint: '电脑当前无物理显示器，可一键创建虚拟显示器。',
+
+  fileIncomingTitle: '收到文件传输请求',
+  fileAccept: '接收',
+  fileDecline: '拒绝',
+  fileSendTitle: '发送文本到 ',
+  fileSendTextPlaceholder: '输入要发送的文字或链接…',
+  fileSendBtn: '发送',
+  fileReceivedTextTitle: '收到远端文本',
+  fileTransferSending: '发送中',
+  fileTransferReceiving: '接收中',
+  fileTransferDone: '传输完成',
+  fileTransferFailed: '传输失败',
+  fileTargetOffline: '目标电脑当前不在线',
+  fileSavedToSandbox: '已保存到应用接收目录',
+  fileExportSave: '另存为',
+
   sessionConnecting: '连接中…',
   sessionWaitingVideo: '正在加载画面…',
   sessionDisconnected: '连接已断开',
   sessionDisconnect: '断开连接',
+  sessionBackToHub: '概览',
   sessionSwipeBackAgain: '再滑一次断开并返回电脑列表',
   sessionKeyboard: '键盘',
   sessionHideInput: '收起输入',
@@ -204,6 +408,58 @@ export const ZhRcStrings: RcStrings = {
   sessionTypeBtn: '输入',
   sessionCopyToPcBtn: '发剪贴板',
   sessionUpdateError: '会话状态更新失败',
+  ccTitle: '控制中心',
+  ccDisplaySection: '显示与缩放',
+  ccQualitySection: '画质与帧率',
+  ccAudioSection: '声音',
+  ccSecuritySection: '隐私与安全',
+  ccInputSection: '触控与方向',
+  ccPeripheralsSection: '游戏外设与工具',
+  ccResLabel: '分辨率',
+  ccResAuto: '自动',
+  ccResNative: '原生',
+  ccFpsLabel: '帧率上限',
+  ccFpsAuto: '自动',
+  ccBitrateLabel: '码率上限',
+  ccBitrateAuto: '自动',
+  ccYuv444: '文字清晰模式 (4:4:4)',
+  ccStatsHud: '常驻实时帧率/延迟角标',
+  ccDpiScale: '显示器缩放',
+  ccRememberDpi: '记住此电脑缩放',
+  ccLocalAudio: '本机声音',
+  ccHostAudio: '电脑扬声器',
+  ccLosslessAudio: '无损 PCM 音频',
+  ccStereoAudio: '立体声',
+  ccMonoAudio: '单声道',
+  ccPrivacyScreen: '隐私黑屏',
+  ccAutoPrivacy: '连接时自动开启隐私屏',
+  ccLockOnDisconnect: '断开时自动锁屏',
+  ccCtrlAltDel: '发送 Ctrl+Alt+Del',
+  ccMacForceQuit: '强制退出 (⌥⌘Esc)',
+  ccNativeTouch: '原生多点触控',
+  ccOrientation: '屏幕方向',
+  ccOrientAuto: '自动',
+  ccOrientLandscape: '横屏',
+  ccOrientPortrait: '竖屏',
+  ccVirtualGamepad: '虚拟手柄',
+  ccVirtualKbm: '虚拟键鼠',
+  ccInstallGamepadDriver: '安装手柄驱动',
+  ccSendClipboardNow: '同步本机剪贴板到电脑',
+  ccAutoClipboardSync: '自动双向剪贴板同步',
+  ccRequestKeyframe: '刷新画面关键帧',
+  zoomReset: '重置缩放',
+  unlockTitle: '电脑已锁屏',
+  unlockPlaceholder: '输入 Windows PIN 或密码',
+  unlockPinMode: 'PIN',
+  unlockPasswordMode: '密码',
+  unlockRemember: '加密保存凭据',
+  unlockAuto: '下次自动解锁',
+  unlockSubmit: '解锁',
+  unlockSuccess: '已发送解锁指令',
+  unlockFailed: '解锁失败，请检查凭据',
+  hintRdp: '电脑正处于远程桌面会话，部分画面采集可能受限',
+  hintMacPermission: '请在 Mac 系统设置中授予屏幕录制与辅助功能权限',
+  hintElevated: '当前聚焦管理员权限窗口，若无法点击请以管理员身份运行被控端',
 };
 
 export const EnRcStrings: RcStrings = {
@@ -214,6 +470,9 @@ export const EnRcStrings: RcStrings = {
   retry: 'Retry',
   settings: 'Settings',
   copied: 'Copied',
+  close: 'Close',
+  done: 'Done',
+  clear: 'Clear',
 
   secThisDevice: 'This Device',
   deviceNameLabel: 'Device Name',
@@ -241,6 +500,38 @@ export const EnRcStrings: RcStrings = {
   netCheckRetest: 'Retest',
   netCheckCopyReport: 'Copy Report',
   netCheckParseError: 'Failed to read network check result. Try again.',
+  secTouchFeedback: 'Touch & Haptics',
+  defaultTouchModeTitle: 'Default Touch Mode',
+  touchTrackpad: 'Trackpad',
+  touchDirect: 'Direct',
+  hapticOff: 'Off',
+  hapticLight: 'Light',
+  hapticMedium: 'Medium',
+  hapticStrong: 'Strong',
+  feedbackTrackpadRipple: 'Trackpad Tap Ripple',
+  feedbackTrackpadHoldRing: 'Trackpad Hold Ring',
+  feedbackTrackpadHaptic: 'Trackpad Haptic',
+  feedbackDirectRipple: 'Direct Tap Ripple',
+  feedbackDirectHoldRing: 'Direct Hold Ring',
+  feedbackDirectHaptic: 'Direct Haptic',
+  feedbackNativeTouchHaptic: 'Native Multi-Touch Haptic',
+  feedbackUiHaptic: 'UI & Key Haptic',
+  feedbackScrollWheel: 'Right Scroll Wheel',
+  feedbackPanWheel: 'Zoom Pan Wheel',
+  feedbackThreeFingerIme: '3-Finger Tap for Keyboard',
+  feedbackHoldCueWarn: 'Both hold ring and haptic are off — right-click hold will have no cue.',
+  secAutoUnlock: 'Remote Auto-Unlock Vault',
+  autoUnlockEmpty: 'No saved unlock credentials yet',
+  autoUnlockAutoLabel: 'Auto-unlock on lock screen',
+  autoUnlockPin: 'PIN',
+  autoUnlockPassword: 'Password',
+  autoUnlockClear: 'Remove',
+  secGuide: 'Guide',
+  guideOpen: 'View Gestures & Quick Start',
+  guideTitle: 'Quick Start',
+  guideStep1: '1. LAN computers appear automatically. Tap + (or long-press to scan) for remote codes.',
+  guideStep2: '2. Trackpad mode: 1-finger move, tap left-click, 2-finger tap right-click, 2-finger scroll, pinch zoom.',
+  guideStep3: '3. Open Control Center in fullscreen for displays, quality, audio, privacy screen, and gamepad/KBM.',
   secAbout: 'About',
 
   availableComputers: 'Discovered Devices',
@@ -269,6 +560,9 @@ export const EnRcStrings: RcStrings = {
   menuForget: 'Forget Computer',
   menuRemove: 'Remove',
   menuRecheck: 'Retry Connection',
+  menuSendFiles: 'Send Files',
+  menuSendPhotos: 'Send Photos',
+  menuSendText: 'Send Text',
   removeConfirmTitlePrefix: 'Remove ',
   removeConfirmMsg: 'You may need a new code to add it again.',
   addSheetTitle: 'Add Computer or Relay',
@@ -286,10 +580,47 @@ export const EnRcStrings: RcStrings = {
   scanInvalidCode: 'Not a Remote Control connection or relay QR code',
   scanUnavailable: 'Scan unavailable. Paste a code instead.',
 
+  hubEnterFullscreen: 'Enter Fullscreen',
+  hubDisplays: 'Displays',
+  hubWindows: 'Running Windows',
+  hubAllApps: 'All',
+  hubNoWindows: 'No switchable desktop windows detected',
+  hubCreateVirtualDisplay: 'New Virtual Display',
+  hubCloseVirtualDisplay: 'Close Virtual Display',
+  hubInstallVdriver: 'Install Display Driver',
+  hubVdriverInstalling: 'Installing display driver…',
+  hubMoveToMonitor: 'Move to Display',
+  hubMinimized: 'Minimized',
+  hubLivePreview: 'Live Preview',
+  hubVdisplayAutoSpec: 'Match Device Screen',
+  hubVdisplayCustomSpec: 'Custom Spec',
+  hubVdisplayWidth: 'Width',
+  hubVdisplayHeight: 'Height',
+  hubVdisplayHz: 'Refresh Hz',
+  hubVdisplayInvalidSpec: 'Long side 1280–3840, short side 720–2160, 60–240 Hz',
+  hubVdisplayCreateBtn: 'Create Display',
+  hubNoDisplayHint: 'No physical display detected. Create a virtual display to continue.',
+
+  fileIncomingTitle: 'Incoming File Transfer',
+  fileAccept: 'Accept',
+  fileDecline: 'Decline',
+  fileSendTitle: 'Send Text to ',
+  fileSendTextPlaceholder: 'Type text or link to send…',
+  fileSendBtn: 'Send',
+  fileReceivedTextTitle: 'Received Text',
+  fileTransferSending: 'Sending',
+  fileTransferReceiving: 'Receiving',
+  fileTransferDone: 'Completed',
+  fileTransferFailed: 'Failed',
+  fileTargetOffline: 'Target computer is offline',
+  fileSavedToSandbox: 'Saved to app received folder',
+  fileExportSave: 'Save As',
+
   sessionConnecting: 'Connecting…',
   sessionWaitingVideo: 'Loading video…',
   sessionDisconnected: 'Disconnected',
   sessionDisconnect: 'Disconnect',
+  sessionBackToHub: 'Hub',
   sessionSwipeBackAgain: 'Swipe back again to disconnect',
   sessionKeyboard: 'Keyboard',
   sessionHideInput: 'Hide input',
@@ -305,6 +636,58 @@ export const EnRcStrings: RcStrings = {
   sessionTypeBtn: 'Type',
   sessionCopyToPcBtn: 'Clipboard',
   sessionUpdateError: 'Failed to update session state.',
+  ccTitle: 'Control Center',
+  ccDisplaySection: 'Display & Scale',
+  ccQualitySection: 'Quality & FPS',
+  ccAudioSection: 'Audio',
+  ccSecuritySection: 'Privacy & Security',
+  ccInputSection: 'Touch & Orientation',
+  ccPeripheralsSection: 'Peripherals & Tools',
+  ccResLabel: 'Resolution',
+  ccResAuto: 'Auto',
+  ccResNative: 'Native',
+  ccFpsLabel: 'Max FPS',
+  ccFpsAuto: 'Auto',
+  ccBitrateLabel: 'Max Bitrate',
+  ccBitrateAuto: 'Auto',
+  ccYuv444: 'Crisp Text (YUV 4:4:4)',
+  ccStatsHud: 'Always-On Stats HUD',
+  ccDpiScale: 'Display Scale',
+  ccRememberDpi: 'Remember Scale for Host',
+  ccLocalAudio: 'Local Audio',
+  ccHostAudio: 'Host Speakers',
+  ccLosslessAudio: 'Lossless PCM Audio',
+  ccStereoAudio: 'Stereo',
+  ccMonoAudio: 'Mono',
+  ccPrivacyScreen: 'Privacy Screen',
+  ccAutoPrivacy: 'Auto Privacy on Connect',
+  ccLockOnDisconnect: 'Lock Host on Disconnect',
+  ccCtrlAltDel: 'Send Ctrl+Alt+Del',
+  ccMacForceQuit: 'Force Quit (⌥⌘Esc)',
+  ccNativeTouch: 'Native Multi-Touch',
+  ccOrientation: 'Orientation',
+  ccOrientAuto: 'Auto',
+  ccOrientLandscape: 'Landscape',
+  ccOrientPortrait: 'Portrait',
+  ccVirtualGamepad: 'Virtual Gamepad',
+  ccVirtualKbm: 'Virtual KBM',
+  ccInstallGamepadDriver: 'Install Gamepad Driver',
+  ccSendClipboardNow: 'Push Local Clipboard to PC',
+  ccAutoClipboardSync: 'Auto Bidirectional Clipboard',
+  ccRequestKeyframe: 'Refresh Keyframe',
+  zoomReset: 'Reset Zoom',
+  unlockTitle: 'Computer Locked',
+  unlockPlaceholder: 'Enter Windows PIN or password',
+  unlockPinMode: 'PIN',
+  unlockPasswordMode: 'Password',
+  unlockRemember: 'Save Credential',
+  unlockAuto: 'Auto-Unlock Next Time',
+  unlockSubmit: 'Unlock',
+  unlockSuccess: 'Unlock request sent',
+  unlockFailed: 'Unlock failed. Check your credential.',
+  hintRdp: 'Host is in an RDP session; capture may be limited.',
+  hintMacPermission: 'Grant Screen Recording & Accessibility permissions on Mac.',
+  hintElevated: 'Focused window is elevated; run host as admin to click it.',
 };
 
 export function stringsFor(isEn: boolean): RcStrings {

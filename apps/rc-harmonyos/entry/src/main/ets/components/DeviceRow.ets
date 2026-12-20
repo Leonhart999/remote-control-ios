@@ -49,6 +49,9 @@ export struct DeviceRow {
   @Prop showDivider: boolean = false;
   onConnect: (device: DeviceModel) => void = () => {};
   onConfirmRemove: (device: DeviceModel) => void = () => {};
+  onSendFiles: (device: DeviceModel) => void = () => {};
+  onSendPhotos: (device: DeviceModel) => void = () => {};
+  onSendText: (device: DeviceModel) => void = () => {};
 
   @State private editing: boolean = false;
   @State private renameDraft: string = '';
@@ -144,6 +147,14 @@ export struct DeviceRow {
   @Builder
   moreMenu() {
     Menu() {
+      if (this.device.status === 'online') {
+        MenuItem({ content: this.s().menuSendFiles })
+          .onClick(() => { this.onSendFiles(this.device); })
+        MenuItem({ content: this.s().menuSendPhotos })
+          .onClick(() => { this.onSendPhotos(this.device); })
+        MenuItem({ content: this.s().menuSendText })
+          .onClick(() => { this.onSendText(this.device); })
+      }
       MenuItem({ content: this.s().menuRename })
         .onClick(() => { this.startRename(); })
       if (!this.device.remembered && this.device.status === 'online' && !this.isAskOut() && !this.isAskIn()) {

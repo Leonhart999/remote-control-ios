@@ -321,6 +321,36 @@ impl Callback for CCallback {
         let Some(callback) = cb.on_host_mac else { return };
         callback(cb.ctx, session_token, mac);
     }
+
+    #[cfg(target_env = "ohos")]
+    fn on_touch_capability(&self, session_token: u64, supported: bool) {
+        ohos::dispatch_touch_capability(session_token, supported);
+    }
+
+    #[cfg(target_env = "ohos")]
+    fn on_relative_mouse(&self, session_token: u64, active: bool) {
+        ohos::dispatch_relative_mouse(session_token, active);
+    }
+
+    #[cfg(target_env = "ohos")]
+    fn on_gamepad_rumble(&self, session_token: u64, slot: i32, large_motor: i32, small_motor: i32) {
+        ohos::dispatch_gamepad_rumble(session_token, slot, large_motor, small_motor);
+    }
+
+    #[cfg(target_env = "ohos")]
+    fn on_gamepad_driver_status(&self, session_token: u64, status: i32, error: &str) {
+        ohos::dispatch_gamepad_driver_status(session_token, status, error);
+    }
+
+    #[cfg(target_env = "ohos")]
+    fn on_lock_state(&self, session_token: u64, locked: bool, can_unlock: bool) {
+        ohos::dispatch_lock_state(session_token, locked, can_unlock);
+    }
+
+    #[cfg(target_env = "ohos")]
+    fn on_unlock_result(&self, session_token: u64, ok: bool, reason: u8) {
+        ohos::dispatch_unlock_result(session_token, ok, reason);
+    }
 }
 
 type EngineState = (Arc<Engine>, Arc<CCallback>);

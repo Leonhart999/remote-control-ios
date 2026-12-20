@@ -2,13 +2,36 @@ import { ConfigurationConstant } from '@kit.AbilityKit';
 import { deviceInfo } from '@kit.BasicServicesKit';
 import { display, window } from '@kit.ArkUI';
 import * as core from 'libentry.so';
-import { Lobby, Relay } from '../Remote';
+import {
+  defaultFeedbackPrefs,
+  FeedbackPrefs,
+  FileTransferJob,
+  Lobby,
+  parseFileTransfers,
+  parsePendingOffer,
+  PendingFileOffer,
+  ReceivedTextItem,
+  Relay,
+  TouchMode,
+  UnlockVaultMeta,
+} from '../Remote';
+import {
+  acceptPendingFiles,
+  declinePendingFiles,
+  exportReceivedFile,
+  NetworkWatcher,
+  pickAndSendDocuments,
+  pickAndSendPhotos,
+  sendFileTextToPeer,
+  UnlockVault,
+} from '../Services';
 import { RcColorPalette, resolvePalette, ThemeMode } from '../Theme';
 import { AppLanguage, countDevicesText, localizeNativeMessage, RcStrings, resolveStrings } from '../Strings';
 import { scanPairingQr, submitPairingCode } from '../UiHelpers';
 import { AmbientBackdrop, StatusDot } from '../components/AmbientBackdrop';
 import { DeviceModel, DeviceRow } from '../components/DeviceRow';
 import { AddDeviceSheet } from '../components/AddDeviceSheet';
+import { IncomingOfferCard, ReceivedTextBanner, SendTextSheet, TransferProgressList } from '../components/FileActions';
 import { SettingsView } from '../components/SettingsView';
 import { Session } from '../components/Session';
 
@@ -16,6 +39,9 @@ PersistentStorage.persistProp('themeMode', 'system');
 PersistentStorage.persistProp('appLanguage', 'system');
 PersistentStorage.persistProp('customDeviceName', '');
 PersistentStorage.persistProp('relayOnly', false);
+PersistentStorage.persistProp('defaultTouchMode', 'trackpad');
+PersistentStorage.persistProp('feedbackPrefsJson', '');
+PersistentStorage.persistProp('autoClipboardSync', true);
 
 @Entry
 @Component
@@ -26,6 +52,9 @@ struct Index {
   @StorageLink('appLanguage') private appLanguage: AppLanguage = 'system';
   @StorageLink('customDeviceName') private customDeviceName: string = '';
   @StorageLink('relayOnly') private relayOnly: boolean = false;
+  @StorageLink('defaultTouchMode') private defaultTouchMode: TouchMode = 'trackpad';
+  @StorageLink('feedbackPrefsJson') private feedbackPrefsJson: string = '';
+  @StorageLink('autoClipboardSync') private autoClipboardSync: boolean = true;
 
   @State private ready: boolean = false;
   @State private starting: boolean = false;
@@ -36,12 +65,22 @@ struct Index {
   @State private relays: Relay[] = [];
   @State private deviceId: string = '';
   @State private session: string = '';
+  @State private sessionHostId: string = '';
   @State private refreshing: boolean = false;
   @State private visible: boolean = true;
   @State private showAddSheet: boolean = false;
   @State private showSettings: boolean = false;
   @State private scrolled: boolean = false;
   @State private isWide: boolean = false;
+
+  // File Transfer & Vault state
+  @State private pendingOffers: PendingFileOffer[] = [];
+  @State private transferJobs: FileTransferJob[] = [];
+  @State private receivedTexts: ReceivedTextItem[] = [];
+  @State private sendTextTargetId: string = '';
+  @State private sendTextTargetName: string = '';
+  @State private vaultEntries: UnlockVaultMeta[] = [];
+  @State private feedbackPrefs: FeedbackPrefs = defaultFeedbackPrefs();
 
   private pollTimer: number = -1;
   private scanTimer: number = -1;
@@ -52,6 +91,8 @@ struct Index {
   private pendingLobbyJson: string = '';
   private scroller: Scroller = new Scroller();
   private deviceModels: Map<string, DeviceModel> = new Map<string, DeviceModel>();
+  private networkWatcher: NetworkWatcher = new NetworkWatcher();
+  private seenTextJobs: Set<string> = new Set<string>();
 
   private isDarkMode(): boolean {
     return resolvePalette(this.themeMode, this.systemDark).isDark;
@@ -76,8 +117,66 @@ struct Index {
     return deviceInfo.marketName || deviceInfo.productModel || 'HarmonyOS';
   }
 
+  private loadFeedbackPrefs(): void {
+    const base = defaultFeedbackPrefs();
+    if (!this.feedbackPrefsJson) {
+      this.feedbackPrefs = base;
+      return;
+    }
+    try {
+      const parsed = JSON.parse(this.feedbackPrefsJson) as Partial<FeedbackPrefs>;
+      this.feedbackPrefs = {
+        trackpadRipple: parsed.trackpadRipple !== undefined ? parsed.trackpadRipple : base.trackpadRipple,
+        trackpadHoldRing: parsed.trackpadHoldRing !== undefined ? parsed.trackpadHoldRing : base.trackpadHoldRing,
+        trackpadHaptic: parsed.trackpadHaptic || base.trackpadHaptic,
+        directRipple: parsed.directRipple !== undefined ? parsed.directRipple : base.directRipple,
+        directHoldRing: parsed.directHoldRing !== undefined ? parsed.directHoldRing : base.directHoldRing,
+        directHaptic: parsed.directHaptic || base.directHaptic,
+        nativeTouchHaptic: parsed.nativeTouchHaptic || base.nativeTouchHaptic,
+        keyboardWheelHaptic: parsed.keyboardWheelHaptic || base.keyboardWheelHaptic,
+        uiHaptic: parsed.uiHaptic || base.uiHaptic,
+        showScrollWheel: parsed.showScrollWheel !== undefined ? parsed.showScrollWheel : base.showScrollWheel,
+        showPanWheel: parsed.showPanWheel !== undefined ? parsed.showPanWheel : base.showPanWheel,
+        threeFingerAutoIme: parsed.threeFingerAutoIme !== undefined ? parsed.threeFingerAutoIme : base.threeFingerAutoIme,
+      };
+    } catch {
+      this.feedbackPrefs = base;
+    }
+  }
+
+  private saveFeedbackPrefs(next: FeedbackPrefs): void {
+    this.feedbackPrefs = next;
+    try {
+      this.feedbackPrefsJson = JSON.stringify(next);
+    } catch {
+      // Ignore serialization failures
+    }
+  }
+
+  private refreshVaultEntries(): void {
+    const context = this.getUIContext().getHostContext();
+    if (!context) return;
+    this.vaultEntries = UnlockVault.listMeta(context);
+  }
+
+  private buildDeviceNameLookup(): Record<string, string> {
+    const map: Record<string, string> = {};
+    this.deviceModels.forEach((m: DeviceModel, id: string) => {
+      map[id] = m.name || m.short_id;
+    });
+    return map;
+  }
+
+  private peerName(peerId: string): string {
+    const m = this.deviceModels.get(peerId);
+    if (m) return m.name || m.short_id;
+    return peerId.slice(0, 8);
+  }
+
   aboutToAppear(): void {
+    this.loadFeedbackPrefs();
     this.syncSystemBars();
+    this.refreshVaultEntries();
     this.initialize();
   }
 
@@ -121,6 +220,7 @@ struct Index {
         core.setRelayOnly(this.relayOnly);
         core.setDeviceName(this.effectiveDeviceName());
         core.foreground(this.visible);
+        this.networkWatcher.start();
         this.startPolling();
       }
     } catch {
@@ -207,10 +307,86 @@ struct Index {
     }
   }
 
+  private handleFilePending(json: string): void {
+    try {
+      const parsed = parsePendingOffer(json, Date.now());
+      if (!parsed) return;
+      const filtered = this.pendingOffers.filter((o: PendingFileOffer) => o.peer !== parsed.peer);
+      if (parsed.count > 0) {
+        filtered.push(parsed);
+      }
+      this.pendingOffers = filtered;
+    } catch {
+      // Ignore malformed pending payload
+    }
+  }
+
+  private handleFileTransfers(json: string): void {
+    try {
+      const parsed = parseFileTransfers(json);
+      const others = this.transferJobs.filter((j: FileTransferJob) => j.peer !== parsed.peer);
+      const merged = others.concat(parsed.jobs);
+      this.transferJobs = merged;
+
+      for (let i = 0; i < parsed.jobs.length; i++) {
+        const job = parsed.jobs[i];
+        if (job.state === 'completed' && job.texts.length > 0 && !this.seenTextJobs.has(job.id)) {
+          this.seenTextJobs.add(job.id);
+          const item: ReceivedTextItem = {
+            id: job.id,
+            peer: job.peer,
+            peerName: this.peerName(job.peer),
+            text: job.texts.join('\n'),
+            receivedAtMs: Date.now(),
+          };
+          this.receivedTexts = [item].concat(this.receivedTexts);
+        }
+      }
+    } catch {
+      // Ignore malformed transfers payload
+    }
+  }
+
+  private acceptOffer(offer: PendingFileOffer): void {
+    const context = this.getUIContext().getHostContext();
+    if (!context) return;
+    const textOnly = offer.textCount > 0 && offer.textCount === offer.count;
+    acceptPendingFiles(context, offer.peer, offer.batch, textOnly);
+    this.pendingOffers = this.pendingOffers.filter((o: PendingFileOffer) => !(o.peer === offer.peer && o.batch === offer.batch));
+  }
+
+  private declineOffer(offer: PendingFileOffer): void {
+    declinePendingFiles(offer.peer, offer.batch);
+    this.pendingOffers = this.pendingOffers.filter((o: PendingFileOffer) => !(o.peer === offer.peer && o.batch === offer.batch));
+  }
+
+  private async sendFilesToPeer(peerId: string): Promise<void> {
+    const context = this.getUIContext().getHostContext();
+    if (!context || !peerId) return;
+    await pickAndSendDocuments(context, peerId);
+  }
+
+  private async sendPhotosToPeer(peerId: string): Promise<void> {
+    const context = this.getUIContext().getHostContext();
+    if (!context || !peerId) return;
+    await pickAndSendPhotos(context, peerId);
+  }
+
+  private async exportJobFile(path: string): Promise<void> {
+    const context = this.getUIContext().getHostContext();
+    if (!context || !path) return;
+    const ok = await exportReceivedFile(context, path);
+    if (ok) {
+      this.notice = this.s().fileTransferDone;
+    }
+  }
+
   private pollLobby(): void {
     const update = core.poll();
     try {
       if (update.devices) this.updateLobby(update.devices);
+      if (update.filePending) this.handleFilePending(update.filePending);
+      if (update.fileTransfers) this.handleFileTransfers(update.fileTransfers);
       if (update.notice) this.notice = localizeNativeMessage(this.s(), update.notice);
     } catch {
       this.notice = this.s().lobbyUpdateError;
@@ -219,7 +395,10 @@ struct Index {
 
   onPageShow(): void {
     this.visible = true;
-    if (this.ready) core.foreground(true);
+    if (this.ready) {
+      core.foreground(true);
+      this.networkWatcher.refreshNetworkInfo(true);
+    }
     this.startPolling();
   }
 
@@ -233,10 +412,15 @@ struct Index {
     this.disposed = true;
     clearInterval(this.pollTimer);
     clearTimeout(this.scanTimer);
+    this.networkWatcher.stop();
     if (this.session) core.disconnect();
   }
 
   onBackPress(): boolean {
+    if (this.sendTextTargetId.length > 0) {
+      this.sendTextTargetId = '';
+      return true;
+    }
     if (this.showAddSheet) {
       this.showAddSheet = false;
       return true;
@@ -269,6 +453,7 @@ struct Index {
     }
     this.notice = '';
     this.refreshing = true;
+    this.networkWatcher.refreshNetworkInfo(false);
     core.scan();
     clearTimeout(this.scanTimer);
     this.scanTimer = setTimeout(() => { this.refreshing = false; }, 1200);
@@ -298,25 +483,32 @@ struct Index {
     if (this.session) return;
     let width = 1280;
     let height = 720;
+    let hz = 60;
     try {
       const screen = display.getDefaultDisplaySync();
       width = screen.width;
       height = screen.height;
+      hz = screen.refreshRate || 60;
     } catch {
       // Fallback initial resolution
     }
-    const error = core.connect(device.id, width, height, this.relayOnly);
+    const error = core.connect(device.id, width, height, this.relayOnly, 0, hz, 2, '');
     if (error) {
       this.notice = localizeNativeMessage(this.s(), error);
       return;
     }
     clearInterval(this.pollTimer);
+    this.sessionHostId = device.id;
     this.session = device.name || device.short_id;
+    this.syncSystemBars();
   }
 
   private disconnect(reason: string): void {
     core.disconnect();
     this.session = '';
+    this.sessionHostId = '';
+    this.syncSystemBars();
+    this.refreshVaultEntries();
     if (this.pendingLobbyJson) {
       const pending = this.pendingLobbyJson;
       this.pendingLobbyJson = '';
@@ -408,7 +600,10 @@ struct Index {
         .height(36)
         .backgroundColor(this.c().navBtnBg)
         .border({ width: 0.5, color: this.c().rimHi })
-        .onClick(() => { this.showSettings = true; })
+        .onClick(() => {
+          this.refreshVaultEntries();
+          this.showSettings = true;
+        })
       }
       .width('100%')
       .height(56)
@@ -456,6 +651,12 @@ struct Index {
               onConfirmRemove: (target: DeviceModel) => {
                 this.confirmRemove(target.name || target.short_id, () => { core.forget(target.id); });
               },
+              onSendFiles: (target: DeviceModel) => { this.sendFilesToPeer(target.id); },
+              onSendPhotos: (target: DeviceModel) => { this.sendPhotosToPeer(target.id); },
+              onSendText: (target: DeviceModel) => {
+                this.sendTextTargetId = target.id;
+                this.sendTextTargetName = target.name || target.short_id;
+              },
             })
           }
           .width('49%')
@@ -480,6 +681,12 @@ struct Index {
             onConfirmRemove: (target: DeviceModel) => {
               this.confirmRemove(target.name || target.short_id, () => { core.forget(target.id); });
             },
+            onSendFiles: (target: DeviceModel) => { this.sendFilesToPeer(target.id); },
+            onSendPhotos: (target: DeviceModel) => { this.sendPhotosToPeer(target.id); },
+            onSendText: (target: DeviceModel) => {
+              this.sendTextTargetId = target.id;
+              this.sendTextTargetName = target.name || target.short_id;
+            },
           })
         }, (device: DeviceModel) => device.id)
       }
@@ -489,6 +696,47 @@ struct Index {
       .border({ width: 0.75, color: offline ? this.c().rimLo : this.c().rimHi })
       .clip(true)
     }
+  }
+
+  @Builder
+  fileTransferBanners(darkOverlay: boolean) {
+    Column({ space: 8 }) {
+      ForEach(this.pendingOffers, (offer: PendingFileOffer) => {
+        IncomingOfferCard({
+          offer: offer,
+          peerName: this.peerName(offer.peer),
+          isDark: darkOverlay ? true : this.isDarkMode(),
+          isEn: this.isEnglish(),
+          onAccept: (o: PendingFileOffer) => { this.acceptOffer(o); },
+          onDecline: (o: PendingFileOffer) => { this.declineOffer(o); },
+        })
+      }, (offer: PendingFileOffer) => `${offer.peer}:${offer.batch}:${offer.count}`)
+
+      ForEach(this.receivedTexts, (item: ReceivedTextItem) => {
+        ReceivedTextBanner({
+          item: item,
+          isDark: darkOverlay ? true : this.isDarkMode(),
+          isEn: this.isEnglish(),
+          onCopied: () => { this.notice = this.s().copied; },
+          onDismiss: () => {
+            this.receivedTexts = this.receivedTexts.filter((t: ReceivedTextItem) => t.id !== item.id);
+          },
+        })
+      }, (item: ReceivedTextItem) => item.id)
+
+      if (this.transferJobs.length > 0) {
+        TransferProgressList({
+          jobs: this.transferJobs,
+          isDark: darkOverlay ? true : this.isDarkMode(),
+          isEn: this.isEnglish(),
+          onExportFile: (path: string) => { this.exportJobFile(path); },
+          onDismissJob: (id: string) => {
+            this.transferJobs = this.transferJobs.filter((j: FileTransferJob) => j.id !== id);
+          },
+        })
+      }
+    }
+    .width('100%')
   }
 
   @Builder
@@ -547,6 +795,14 @@ struct Index {
             .alignItems(VerticalAlign.Center)
           }
 
+          if (this.pendingOffers.length > 0 || this.transferJobs.length > 0 || this.receivedTexts.length > 0) {
+            Column() {
+              this.fileTransferBanners(false)
+            }
+            .width('100%')
+            .margin({ top: 6, bottom: 6 })
+          }
+
           if (this.activeDevices.length === 0 && this.offlineDevices.length === 0 && this.initError.length === 0) {
             this.sectionHeader(this.s().availableComputers, countDevicesText(this.s(), 0))
             Row({ space: 10 }) {
@@ -603,12 +859,39 @@ struct Index {
     Stack() {
       if (this.session) {
         Session({
+          hostId: this.sessionHostId,
           hostName: this.session,
           visible: this.visible,
           isEn: this.isEnglish(),
+          defaultTouchMode: this.defaultTouchMode,
+          feedbackPrefs: this.feedbackPrefs,
+          autoClipboardSync: this.autoClipboardSync,
+          relayOnly: this.relayOnly,
+          onRelayOnlyChange: (enabled: boolean) => {
+            this.relayOnly = enabled;
+            if (this.ready) core.setRelayOnly(enabled);
+          },
+          onAutoClipboardSyncChange: (enabled: boolean) => { this.autoClipboardSync = enabled; },
+          onFilePendingUpdate: (json: string) => { this.handleFilePending(json); },
+          onFileTransfersUpdate: (json: string) => { this.handleFileTransfers(json); },
+          onOpenSendFiles: () => { this.sendFilesToPeer(this.sessionHostId); },
+          onOpenSendPhotos: () => { this.sendPhotosToPeer(this.sessionHostId); },
+          onOpenSendText: () => {
+            this.sendTextTargetId = this.sessionHostId;
+            this.sendTextTargetName = this.session;
+          },
           close: (msg: string) => { this.disconnect(msg); },
           lobbyChanged: (json: string) => { this.updateLobby(json); },
         })
+
+        if (this.pendingOffers.length > 0 || this.receivedTexts.length > 0) {
+          Column() {
+            this.fileTransferBanners(true)
+          }
+          .width('92%')
+          .constraintSize({ maxWidth: 420 })
+          .position({ x: '4%', y: 56 })
+        }
       } else {
         AmbientBackdrop({ isDark: this.isDarkMode() })
 
@@ -622,6 +905,10 @@ struct Index {
             deviceId: this.deviceId,
             relays: this.relays,
             relayOnly: this.relayOnly,
+            defaultTouchMode: this.defaultTouchMode,
+            feedbackPrefs: this.feedbackPrefs,
+            vaultEntries: this.vaultEntries,
+            deviceNameLookup: this.buildDeviceNameLookup(),
             onBack: () => {
               this.showSettings = false;
               this.scrolled = false;
@@ -648,6 +935,22 @@ struct Index {
             onConfirmRemoveRelay: (relay: Relay) => {
               this.confirmRemove(relay.host, () => { core.removeRelay(relay.url); });
             },
+            onDefaultTouchModeChange: (mode: TouchMode) => { this.defaultTouchMode = mode; },
+            onFeedbackPrefsChange: (prefs: FeedbackPrefs) => { this.saveFeedbackPrefs(prefs); },
+            onVaultToggleAuto: (hostId: string, autoUnlock: boolean) => {
+              const ctx = this.getUIContext().getHostContext();
+              if (ctx) {
+                UnlockVault.setAuto(ctx, hostId, autoUnlock);
+                this.refreshVaultEntries();
+              }
+            },
+            onVaultRemove: (hostId: string) => {
+              const ctx = this.getUIContext().getHostContext();
+              if (ctx) {
+                UnlockVault.remove(ctx, hostId);
+                this.refreshVaultEntries();
+              }
+            },
           })
         } else {
           Column() {
@@ -665,6 +968,19 @@ struct Index {
             onDismiss: () => { this.showAddSheet = false; },
           })
         }
+      }
+
+      if (this.sendTextTargetId.length > 0) {
+        SendTextSheet({
+          targetName: this.sendTextTargetName,
+          isDark: this.session.length > 0 ? true : this.isDarkMode(),
+          isEn: this.isEnglish(),
+          onSend: (text: string) => { sendFileTextToPeer(this.sendTextTargetId, text); },
+          onDismiss: () => {
+            this.sendTextTargetId = '';
+            this.sendTextTargetName = '';
+          },
+        })
       }
     }
     .width('100%')
