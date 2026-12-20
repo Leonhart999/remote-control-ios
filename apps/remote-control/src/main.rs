@@ -200,6 +200,9 @@ enum Cmd {
     #[cfg(win_mac_desktop)]
     /// Print a one-time `rc1…` connection code from the running service, lobby, or host.
     Code(cli::CodeArgs),
+    #[cfg(all(win_mac_desktop, windows))]
+    /// List active Windows render endpoints for host/lobby --microphone-output.
+    MicrophoneOutputs,
     #[cfg(win_mac_desktop)]
     /// Be online without the lobby window: devices in the list may connect
     /// (strangers on the LAN and with codes too, after the confirmation popup).
@@ -678,8 +681,12 @@ fn main() -> Result<()> {
         }
         #[cfg(win_mac_desktop)]
         Cmd::Code(a) => cli::code(a),
+        #[cfg(all(win_mac_desktop, windows))]
+        Cmd::MicrophoneOutputs => audio::microphone::list_outputs(),
         #[cfg(win_mac_desktop)]
         Cmd::Host(a) => {
+            #[cfg(windows)]
+            if let Some(id) = &a.microphone_output { audio::microphone::select_output(id)?; }
             update::schedule_stale_cleanup();
             trace::init("host");
             goaway::install(false);

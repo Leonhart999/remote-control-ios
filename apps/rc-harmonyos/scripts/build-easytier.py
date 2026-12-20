@@ -62,7 +62,7 @@ def main():
         type=Path,
     )
     parser.add_argument('--abi', choices=ARCHES, default='arm64-v8a')
-    parser.add_argument('--profile', choices=['debug', 'release', 'mini'], default='debug')
+    parser.add_argument('--profile', choices=['debug', 'release', 'mini'], default='release')
     args = parser.parse_args()
     if not args.ndk:
         parser.error('Pass --ndk or set OHOS_NDK_HOME to the native directory')

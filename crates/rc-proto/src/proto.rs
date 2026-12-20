@@ -130,6 +130,10 @@ pub const INFO_PRIVATE_PRIMARY_SWITCH: u8 = 8;
 pub const INFO_MULTI_TOUCH_SUPPORTED: u8 = 16;
 /// The host is a Mac (see `Streaming::host_mac`).
 pub const INFO_HOST_MAC: u8 = 32;
+/// Writable Windows host supports one-shot IME tap receipts (tags 102/103).
+pub const INFO_IME_SUPPORTED: u8 = 128;
+/// The host permits an explicit microphone request on this connection.
+pub const INFO_MICROPHONE_SUPPORTED: u8 = 64;
 
 /// `Msg::WatchWindows` modes: off, window list + icons only, or full (with live thumbnails).
 pub const WIN_WATCH_OFF: u8 = 0;
@@ -245,6 +249,8 @@ pub struct Streaming {
     pub detached_display_supported: bool,
     pub private_primary_switch: bool,
     pub multi_touch_supported: bool,
+    pub microphone_supported: bool,
+    pub ime_supported: bool,
     /// The host is a Mac (INFO_HOST_MAC): it turns the PC keys it gets into Mac
     /// keys by what they do (Ctrl is ⌘ Command, Win is ⌃ Control, Alt is ⌥
     /// Option), so a Mac viewer sends its ⌘ as Ctrl and gets ⌘ there; viewers
@@ -560,6 +566,10 @@ pub enum Msg {
     MouseMove { x: u16, y: u16 },
     /// 0 left, 1 right, 2 middle, 3 back, 4 forward.
     MouseButton { button: u8, down: bool },
+    /// Left button up plus one optional focus probe. Only send after INFO_IME_SUPPORTED.
+    ImeTapUp { seq: u32 },
+    /// Opaque, session-local field identity. Zero means a confirmed non-editor.
+    ImeTarget { seq: u32, field: u32 },
     /// Wheel delta in WHEEL_DELTA units (120 per notch).
     Wheel { delta: i16, horizontal: bool },
     /// Set-1 scan code; 0xE0xx for extended keys.
@@ -659,6 +669,11 @@ pub enum Msg {
     Hint { what: u8 },
     /// Viewer -> host: audio capture/mute preference.
     Audio(AudioCfg),
+    /// Viewer -> host, only after INFO_MICROPHONE_SUPPORTED. Nonzero stream IDs
+    /// distinguish each explicit start and invalidate delayed packets after stop.
+    Microphone { stream: u32, enabled: bool },
+    /// Host -> viewer: the selected output opened successfully, or stopped/failed.
+    MicrophoneState { stream: u32, active: bool },
     /// Viewer -> host: monotonic millisecond timestamp prefixed before a batch
     /// of input events so the host can discard stale buffered inputs (>2 s late).
     /// Older hosts ignore unknown message tags cleanly.
@@ -1024,6 +1039,8 @@ impl Msg {
             Msg::CursorMeta { .. } => 33,
             Msg::CursorPos { .. } => 34,
             Msg::RelativeMouse { .. } => 35,
+            Msg::ImeTapUp { .. } => 102,
+            Msg::ImeTarget { .. } => 103,
             Msg::TextInput { .. } => 40,
             Msg::Pen { .. } => 44,
             Msg::MouseDelta { .. } => 45,
@@ -1067,6 +1084,8 @@ impl Msg {
             Msg::LockState { .. } => 97,
             Msg::UnlockResult { .. } => 98,
             Msg::SetCodec { .. } => 99,
+            Msg::Microphone { .. } => 100,
+            Msg::MicrophoneState { .. } => 101,
         }
     }
 
@@ -1109,6 +1128,9 @@ impl Msg {
             }
             Msg::Quality(q) => q.write(&mut w),
             Msg::Waiting | Msg::LockKeysReady => {}
+            Msg::Microphone { stream, enabled } | Msg::MicrophoneState { stream, active: enabled } => {
+                w.u32(*stream).u8(*enabled as u8);
+            }
             Msg::LockKeys { mask } => { w.u8(*mask); }
             Msg::Paused { on } => {
                 w.u8(*on as u8);
@@ -1116,6 +1138,8 @@ impl Msg {
             Msg::MouseMove { x, y } | Msg::Probe { x, y } | Msg::ProbeReply { x, y } => {
                 w.u16(*x).u16(*y);
             }
+            Msg::ImeTapUp { seq } => { w.u32(*seq); }
+            Msg::ImeTarget { seq, field } => { w.u32(*seq).u32(*field); }
             Msg::MouseButton { button, down } => {
                 w.u8(*button).u8(*down as u8);
             }
@@ -1171,7 +1195,9 @@ impl Msg {
                 let switch = if s.private_primary_switch { INFO_PRIVATE_PRIMARY_SWITCH } else { 0 };
                 let touch = if s.multi_touch_supported { INFO_MULTI_TOUCH_SUPPORTED } else { 0 };
                 let mac = if s.host_mac { INFO_HOST_MAC } else { 0 };
-                w.u8(s.fps).u32(s.max_kbps).u8(format | detached | switch | touch | mac);
+                let microphone = if s.microphone_supported { INFO_MICROPHONE_SUPPORTED } else { 0 };
+                let ime = if s.ime_supported { INFO_IME_SUPPORTED } else { 0 };
+                w.u8(s.fps).u32(s.max_kbps).u8(format | detached | switch | touch | mac | microphone | ime);
             }
             Msg::Desktop { name } => {
                 w.str(name);
@@ -1388,6 +1414,13 @@ impl Msg {
             19 => Msg::Throttle { fps: r.u8()? },
             2 => Msg::MouseMove { x: r.u16()?, y: r.u16()? },
             3 => Msg::MouseButton { button: r.u8()?, down: r.u8()? != 0 },
+            102 | 103 => {
+                let seq = r.u32()?;
+                if seq == 0 { bail!("invalid IME sequence"); }
+                let msg = if tag == 102 { Msg::ImeTapUp { seq } } else { Msg::ImeTarget { seq, field: r.u32()? } };
+                if !r.0.is_empty() { bail!("invalid IME receipt length"); }
+                msg
+            }
             4 => Msg::Wheel { delta: r.u16()? as i16, horizontal: r.u8()? != 0 },
             5 => Msg::Key { scan: r.u16()?, down: r.u8()? != 0 },
             48 => {
@@ -1417,6 +1450,8 @@ impl Msg {
                     detached_display_supported: f & INFO_DETACHED_DISPLAY_SUPPORTED != 0,
                     private_primary_switch: f & INFO_PRIVATE_PRIMARY_SWITCH != 0,
                     multi_touch_supported: f & INFO_MULTI_TOUCH_SUPPORTED != 0,
+                    microphone_supported: f & INFO_MICROPHONE_SUPPORTED != 0,
+                    ime_supported: f & INFO_IME_SUPPORTED != 0,
                     host_mac: f & INFO_HOST_MAC != 0,
                 } }
             }
@@ -1608,6 +1643,13 @@ impl Msg {
             96 => Msg::Unlock { secret: r.str()?, is_pin: r.u8()? != 0, auto: r.u8()? != 0 },
             97 => Msg::LockState { locked: r.u8()? != 0, can_unlock: r.u8()? != 0 },
             98 => Msg::UnlockResult { ok: r.u8()? != 0, reason: r.u8()? },
+            100 | 101 => {
+                let stream = r.u32()?;
+                let flag = r.u8()?;
+                if stream == 0 || flag > 1 || !r.0.is_empty() { bail!("invalid microphone control"); }
+                if tag == 100 { Msg::Microphone { stream, enabled: flag == 1 } }
+                else { Msg::MicrophoneState { stream, active: flag == 1 } }
+            }
             99 => Msg::SetCodec {
                 hevc: r.u8()? != 0,
                 yuv444: r.u8()? != 0,
@@ -1705,9 +1747,9 @@ mod tests {
             Msg::RequestKeyframe,
             Msg::Ping { t_us: 1 << 40 },
             Msg::Pong { t_us: 7 },
-            Msg::Info { width: 2560, height: 1440, encoder: "NVIDIA".into(), streaming: Streaming { fps: 120, max_kbps: 50_000, can444: true, yuv444: false, detached_display_supported: true, private_primary_switch: true, multi_touch_supported: true, host_mac: false } },
-            Msg::Info { width: 1920, height: 1080, encoder: "Intel® H.264".into(), streaming: Streaming { fps: 60, max_kbps: 20_000, can444: true, yuv444: true, detached_display_supported: false, private_primary_switch: false, multi_touch_supported: false, host_mac: false } },
-            Msg::Info { width: 3456, height: 2234, encoder: "Apple HEVC".into(), streaming: Streaming { fps: 120, max_kbps: 80_000, can444: true, yuv444: false, detached_display_supported: false, private_primary_switch: false, multi_touch_supported: false, host_mac: true } },
+            Msg::Info { width: 2560, height: 1440, encoder: "NVIDIA".into(), streaming: Streaming { fps: 120, max_kbps: 50_000, can444: true, yuv444: false, detached_display_supported: true, private_primary_switch: true, multi_touch_supported: true, microphone_supported: false, ime_supported: false, host_mac: false } },
+            Msg::Info { width: 1920, height: 1080, encoder: "Intel® H.264".into(), streaming: Streaming { fps: 60, max_kbps: 20_000, can444: true, yuv444: true, detached_display_supported: false, private_primary_switch: false, multi_touch_supported: false, microphone_supported: false, ime_supported: false, host_mac: false } },
+            Msg::Info { width: 3456, height: 2234, encoder: "Apple HEVC".into(), streaming: Streaming { fps: 120, max_kbps: 80_000, can444: true, yuv444: false, detached_display_supported: false, private_primary_switch: false, multi_touch_supported: false, microphone_supported: false, ime_supported: false, host_mac: true } },
             Msg::Stats(HostStats { fps: 60, kbps: 19_000, path: 1, host_p95_us: 9_000, rate_kbps: 20_000, size_max_pct: 340, ..Default::default() }),
             Msg::Probe { x: 100, y: 200 },
             Msg::ProbeReply { x: 101, y: 199 },
@@ -1850,6 +1892,33 @@ mod tests {
     }
 
     #[test]
+    fn microphone_requires_an_info_bit_and_exact_control_frames() {
+        let info = |microphone_supported| Msg::Info {
+            width: 320, height: 200, encoder: "test".into(),
+            streaming: Streaming { can444: true, microphone_supported, ..Default::default() },
+        };
+        let legacy = info(false).encode();
+        let upgraded = info(true).encode();
+        let (flags, prefix) = legacy.split_last().unwrap();
+        let (new_flags, new_prefix) = upgraded.split_last().unwrap();
+        assert_eq!(new_prefix, prefix);
+        assert_eq!((*flags, *new_flags), (1, 1 | INFO_MICROPHONE_SUPPORTED));
+        assert_eq!(Msg::decode(&legacy[4..]).unwrap(), info(false));
+        assert_eq!(Msg::decode(&upgraded[4..]).unwrap(), info(true));
+        for enabled in [false, true] {
+            for msg in [Msg::Microphone { stream: 7, enabled }, Msg::MicrophoneState { stream: 7, active: enabled }] {
+                let mut bytes = msg.encode();
+                assert_eq!(Msg::decode(&bytes[4..]).unwrap(), msg);
+                assert!(Msg::decode(&bytes[4..9]).is_err());
+                bytes.push(0);
+                assert!(Msg::decode(&bytes[4..]).is_err());
+                assert!(Msg::decode(&[bytes[4], 0, 0, 0, 0, 1]).is_err());
+                assert!(Msg::decode(&[bytes[4], 0, 0, 0, 7, 2]).is_err());
+            }
+        }
+    }
+
+    #[test]
     fn info_flags_carry_host_mac_next_to_the_444_bits() {
         let info = |host_mac| Msg::Info {
             width: 1920,
@@ -1863,6 +1932,8 @@ mod tests {
                 detached_display_supported: false,
                 private_primary_switch: false,
                 multi_touch_supported: false,
+                microphone_supported: false,
+                ime_supported: false,
                 host_mac,
             },
         };
@@ -1901,12 +1972,29 @@ mod tests {
     }
 
     #[test]
+    fn ime_receipts_require_an_exact_frame_and_a_nonzero_ticket() {
+        let seq = 0x8123_4567;
+        for (msg, tag) in [(Msg::ImeTapUp { seq }, 102), (Msg::ImeTarget { seq, field: 0 }, 103),
+            (Msg::ImeTarget { seq, field: u32::MAX }, 103)] {
+            let mut frame = msg.encode();
+            assert_eq!(frame[4], tag);
+            assert_eq!(Msg::decode(&frame[4..]).unwrap(), msg);
+            assert!(Msg::decode(&frame[4..frame.len() - 1]).is_err());
+            frame.push(0);
+            assert!(Msg::decode(&frame[4..]).is_err());
+        }
+        for msg in [Msg::ImeTapUp { seq: 0 }, Msg::ImeTarget { seq: 0, field: 0 }] {
+            assert!(Msg::decode(&msg.encode()[4..]).is_err());
+        }
+    }
+
+    #[test]
     fn detached_display_is_one_bit_in_the_existing_info_flags() {
         for can444 in [false, true] {
             for yuv444 in [false, true] {
                 let info = |detached_display_supported| Msg::Info {
                     width: 640, height: 480, encoder: "h264".into(),
-                    streaming: Streaming { fps: 30, max_kbps: 1000, can444, yuv444, detached_display_supported, private_primary_switch: false, multi_touch_supported: false, host_mac: false },
+                    streaming: Streaming { fps: 30, max_kbps: 1000, can444, yuv444, detached_display_supported, private_primary_switch: false, multi_touch_supported: false, microphone_supported: false, ime_supported: false, host_mac: false },
                 };
                 let legacy = info(false).encode();
                 let mut upgraded = info(true).encode();
@@ -1916,9 +2004,12 @@ mod tests {
                 assert_eq!(*legacy_flags, (can444 as u8) | ((yuv444 as u8) << 1));
                 assert_eq!(*new_flags, *legacy_flags | INFO_DETACHED_DISPLAY_SUPPORTED);
                 assert_eq!(Msg::decode(&legacy[4..]).unwrap(), info(false));
-                // Unknown future bits must not affect codec or capability reporting.
-                *new_flags |= 0x80;
                 assert_eq!(Msg::decode(&upgraded[4..]).unwrap(), info(true));
+                *upgraded.last_mut().unwrap() |= INFO_IME_SUPPORTED;
+                let mut with_ime = info(true);
+                if let Msg::Info { streaming, .. } = &mut with_ime { streaming.ime_supported = true; }
+                assert_eq!(upgraded, with_ime.encode());
+                assert_eq!(Msg::decode(&upgraded[4..]).unwrap(), with_ime);
             }
         }
     }

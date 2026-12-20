@@ -8,6 +8,7 @@ use bytes::Bytes;
 use rc_stream::wire::{T_AUDIO, T_AUDIO_RED};
 use rusty_opus::OpusDecoder;
 
+pub mod microphone;
 pub mod playout;
 pub use playout::{
     AudioPlayout, DecodedFrame, IdleAction, PlayoutPacket, PushEvent, apply_gain_ramp,

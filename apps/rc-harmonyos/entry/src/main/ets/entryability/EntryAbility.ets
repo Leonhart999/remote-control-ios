@@ -1,5 +1,7 @@
-import { Configuration, ConfigurationConstant, UIAbility } from '@kit.AbilityKit';
+import { Configuration, ConfigurationConstant, UIAbility, Want } from '@kit.AbilityKit';
+import { receiveShare } from '../ShareInbox';
 import { window } from '@kit.ArkUI';
+import * as core from 'libentry.so';
 import { i18n } from '@kit.LocalizationKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 
@@ -13,7 +15,12 @@ function detectSystemEnglish(lang?: string): boolean {
 }
 
 export default class EntryAbility extends UIAbility {
-  onCreate(): void {
+  onNewWant(want: Want): void {
+    receiveShare(want, this.context.abilityInfo.bundleName);
+  }
+
+  onCreate(want: Want): void {
+    receiveShare(want, this.context.abilityInfo.bundleName);
     try {
       this.context.getApplicationContext().setColorMode(ConfigurationConstant.ColorMode.COLOR_MODE_NOT_SET);
     } catch {
@@ -23,6 +30,13 @@ export default class EntryAbility extends UIAbility {
     AppStorage.setOrCreate('systemDark', isDark);
     AppStorage.setOrCreate('systemEn', detectSystemEnglish(this.context.config.language));
   }
+
+  onBackground(): void {
+    AppStorage.setOrCreate('captureEpoch', (AppStorage.get<number>('captureEpoch') || 0) + 1);
+    core.stopMicrophone();
+  }
+
+  onDestroy(): void { core.stopMicrophone(); }
 
   onConfigurationUpdate(newConfig: Configuration): void {
     if (newConfig.colorMode !== undefined) {

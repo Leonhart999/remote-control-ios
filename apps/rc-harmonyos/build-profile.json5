@@ -9,6 +9,7 @@
         "runtimeOS": "HarmonyOS",
         "buildOption": {
           "externalNativeOptions": { "abiFilters": ["arm64-v8a"] },
+          "nativeLib": { "filter": { "excludes": ["**/x86_64/*.so"] } },
           "strictMode": {
             "caseSensitiveCheck": true,
             "useNormalizedOHMUrl": true
@@ -22,6 +23,7 @@
         "runtimeOS": "HarmonyOS",
         "buildOption": {
           "externalNativeOptions": { "abiFilters": ["x86_64"] },
+          "nativeLib": { "filter": { "excludes": ["**/arm64-v8a/*.so"] } },
           "strictMode": {
             "caseSensitiveCheck": true,
             "useNormalizedOHMUrl": true

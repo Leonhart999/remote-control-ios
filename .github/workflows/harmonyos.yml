@@ -1,0 +1,209 @@
+name: HarmonyOS checks
+
+on:
+  pull_request:
+    paths: ['apps/rc-harmonyos/**', 'apps/rc-ios/RcCore/include/**', 'apps/remote-control/**', 'crates/**', 'Cargo.*', '.github/workflows/harmonyos.yml']
+  push:
+    paths: ['apps/rc-harmonyos/**', 'apps/rc-ios/RcCore/include/**', 'apps/remote-control/**', 'crates/**', 'Cargo.*', '.github/workflows/harmonyos.yml']
+  workflow_dispatch:
+    inputs:
+      core_profile:
+        description: Rust profile for librc_core.a
+        type: choice
+        default: ohos-fast
+        options:
+          - ohos-fast
+          - debug
+          - ios-dist
+      build_easytier:
+        description: Also cross-compile librc_easytier.so for HarmonyOS
+        type: boolean
+        default: false
+      easytier_profile:
+        description: Rust profile for librc_easytier.so
+        type: choice
+        default: release
+        options:
+          - release
+          - debug
+          - mini
+      sdk_build:
+        description: Run on an approved Linux runner with HarmonyOS SDK 23
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  portable:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: node --test apps/rc-harmonyos/tests/*.test.mjs
+      - name: Microphone framing
+        working-directory: apps/rc-harmonyos
+        run: |
+          clang++ -std=c++17 -fsanitize=address,undefined -Ientry/src/main/cpp tests/mic-frames.cpp -o "$RUNNER_TEMP/mic-frames"
+          "$RUNNER_TEMP/mic-frames"
+      - name: Shared protocol, Opus and mobile engine tests
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal
+          cargo +1.100.1 test --locked -p rc-proto -p rc-audio -p rc-mobile -p rc-viewer --lib --features rc-mobile/relay-tests
+
+  windows-host:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Windows focus detection and opt-in microphone receiver
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal
+          cargo +1.100.1 test --locked -p remote-control --bin remote-control -- ime_target microphone relative_mouse
+
+  ohos-native:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - abi: arm64-v8a
+            target: aarch64-unknown-linux-ohos
+          - abi: x86_64
+            target: x86_64-unknown-linux-ohos
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      RUSTUP_TOOLCHAIN: '1.100.1'
+      CORE_PROFILE: ${{ inputs.core_profile || 'ohos-fast' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Set up OpenHarmony NDK
+        uses: ErBWs/setup-ohos@v1
+      - name: Install Rust toolchain and OHOS target
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal --target "${{ matrix.target }}"
+      - name: Cache Cargo registry and target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/${{ matrix.target }}
+          key: ohos-core-${{ matrix.target }}-${{ env.CORE_PROFILE }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ohos-core-${{ matrix.target }}-${{ env.CORE_PROFILE }}-
+            ohos-core-${{ matrix.target }}-
+      - name: Build librc_core.a (${{ matrix.abi }})
+        run: |
+          set -euo pipefail
+          NDK_DIR="${OHOS_NDK_HOME}"
+          if [ -d "${OHOS_NDK_HOME}/native/llvm" ]; then
+            NDK_DIR="${OHOS_NDK_HOME}/native"
+          fi
+          python3 -I apps/rc-harmonyos/scripts/build-core.py \
+            --ndk "$NDK_DIR" \
+            --abi "${{ matrix.abi }}" \
+            --profile "${{ env.CORE_PROFILE }}"
+      - name: Upload librc_core.a (${{ matrix.abi }})
+        uses: actions/upload-artifact@v4
+        with:
+          name: rc-harmonyos-core-${{ matrix.abi }}-${{ env.CORE_PROFILE }}
+          path: apps/rc-harmonyos/entry/build-native/${{ matrix.abi }}/librc_core.a
+          retention-days: 14
+          if-no-files-found: error
+
+  easytier-ohos:
+    if: github.event_name == 'workflow_dispatch' && inputs.build_easytier
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - abi: arm64-v8a
+            target: aarch64-unknown-linux-ohos
+          - abi: x86_64
+            target: x86_64-unknown-linux-ohos
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      EASYTIER_PROFILE: ${{ inputs.easytier_profile || 'release' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Checkout rc-easytier-plugin
+        uses: actions/checkout@v4
+        with:
+          repository: Peteroooooooo/rc-easytier-plugin
+          path: _rc-easytier-plugin
+          persist-credentials: false
+      - name: Set up OpenHarmony NDK
+        uses: ErBWs/setup-ohos@v1
+      - name: Install Rust OHOS target
+        run: |
+          rustup target add "${{ matrix.target }}"
+      - name: Build librc_easytier.so (${{ matrix.abi }})
+        run: |
+          set -euo pipefail
+          NDK_DIR="${OHOS_NDK_HOME}"
+          if [ -d "${OHOS_NDK_HOME}/native/llvm" ]; then
+            NDK_DIR="${OHOS_NDK_HOME}/native"
+          fi
+          python3 -I apps/rc-harmonyos/scripts/build-easytier.py \
+            --ndk "$NDK_DIR" \
+            --plugin-repo "$GITHUB_WORKSPACE/_rc-easytier-plugin" \
+            --abi "${{ matrix.abi }}" \
+            --profile "${{ env.EASYTIER_PROFILE }}"
+      - name: Upload librc_easytier.so (${{ matrix.abi }})
+        uses: actions/upload-artifact@v4
+        with:
+          name: rc-harmonyos-easytier-${{ matrix.abi }}-${{ env.EASYTIER_PROFILE }}
+          path: apps/rc-harmonyos/entry/libs/${{ matrix.abi }}/librc_easytier.so
+          retention-days: 14
+          if-no-files-found: error
+
+  # SDK 构建只在已获许可和批准的专用主机上运行，不运行外部 PR。
+  sdk:
+    if: github.event_name == 'workflow_dispatch' && inputs.sdk_build && github.ref_protected
+    needs: [portable, windows-host]
+    environment: harmonyos-sdk
+    runs-on: [self-hosted, linux, harmonyos-sdk-23]
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: apps/rc-harmonyos
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Native media and capture lifetime tests
+        run: |
+          export OHOS_NDK_HOME="$DEVECO_SDK_HOME/default/openharmony/native"
+          python3 -I scripts/test-native.py
+      - name: Build and inspect both debug packages
+        run: |
+          export OHOS_NDK_HOME="$DEVECO_SDK_HOME/default/openharmony/native"
+          ohpm install
+          for product in default emulator; do
+            abi=arm64-v8a
+            if [ "$product" = emulator ]; then abi=x86_64; fi
+            python3 -I scripts/build-core.py --abi "$abi"
+            hvigorw --mode module -p module=entry@default -p product="$product" -p buildMode=debug assembleHap --no-daemon
+            python3 -I scripts/check-hap.py --abi "$abi" --check-debug-features "entry/build/$product/outputs/default/entry-default-unsigned.hap"
+          done

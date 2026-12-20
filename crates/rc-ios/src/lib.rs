@@ -341,6 +341,16 @@ impl Callback for CCallback {
     }
 
     #[cfg(target_env = "ohos")]
+    fn on_ime_capability(&self, session_token: u64, supported: bool) {
+        ohos::dispatch_ime_capability(session_token, supported);
+    }
+
+    #[cfg(target_env = "ohos")]
+    fn on_ime_target(&self, session_token: u64, seq: u32, field: u32) {
+        ohos::dispatch_ime_target(session_token, seq, field);
+    }
+
+    #[cfg(target_env = "ohos")]
     fn on_relative_mouse(&self, session_token: u64, active: bool) {
         ohos::dispatch_relative_mouse(session_token, active);
     }
@@ -439,18 +449,33 @@ pub unsafe extern "C" fn rc_init(
     device_name: *const c_char,
     callbacks: RcCallbacks,
 ) -> *mut c_char {
+    unsafe { init_engine(files_dir, device_name, callbacks, None) }
+}
+
+unsafe fn init_engine(
+    files_dir: *const c_char,
+    device_name: *const c_char,
+    callbacks: RcCallbacks,
+    identity: Option<&[u8; 32]>,
+) -> *mut c_char {
     ffi(|| out("Engine initialization panicked"), || {
+        if cfg!(target_env = "ohos") && identity.is_none() {
+            return out("Protected device identity required");
+        }
         let dir = PathBuf::from(unsafe { rstr(files_dir) });
         let name = unsafe { rstr(device_name) };
         let _init_guard = init_lock().lock().unwrap_or_else(|e| e.into_inner());
         if let Some((eng, cb)) = ENGINE.get() {
+            if identity.is_some_and(|seed| !eng.matches_identity(seed)) {
+                return out("Device identity does not match the running engine");
+            }
             drop(_init_guard);
             cb.replace(callbacks);
             eng.refresh_devices();
             return out("");
         }
         let cb = Arc::new(CCallback::new(callbacks));
-        match Engine::start_deferred(dir, name, cb.clone(), false) {
+        match Engine::start_deferred_with_identity(dir, name, cb.clone(), false, identity) {
             Ok((eng, notices)) => {
                 let eng = Arc::new(eng);
                 let _ = ENGINE.set((eng.clone(), cb));

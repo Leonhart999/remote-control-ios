@@ -220,6 +220,7 @@ void clearWindow() {
 }
 
 // OHAudio 的实时回调无锁读取、不访问 Rust、不分配内存。最多缓冲约 100 ms。
+std::atomic<int32_t> rateCorrection{0};
 struct Audio {
     static constexpr size_t kRingSize = 131072;
     static constexpr size_t kRingMask = kRingSize - 1;
@@ -282,6 +283,7 @@ struct Audio {
         }
     }
     bool start() {
+        int32_t correction = 0;
         auto createRenderer = [&](OH_AudioStream_LatencyMode mode) {
             OH_AudioStreamBuilder *b = nullptr;
             if (OH_AudioStreamBuilder_Create(&b, AUDIOSTREAM_TYPE_RENDERER) != AUDIOSTREAM_SUCCESS) return false;
@@ -310,6 +312,17 @@ struct Audio {
                 OH_AudioStreamBuilder_SetRendererWriteDataCallback(b, callback, this) == AUDIOSTREAM_SUCCESS &&
                 OH_AudioStreamBuilder_GenerateRenderer(b, &renderer) == AUDIOSTREAM_SUCCESS;
             OH_AudioStreamBuilder_Destroy(b);
+            if (ok && renderer) {
+                int32_t actual = 0;
+                if (OH_AudioRenderer_GetSamplingRate(renderer, &actual) == AUDIOSTREAM_SUCCESS &&
+                    actual > 0 && static_cast<uint32_t>(actual) != rate) {
+                    // Never play PCM at the wrong speed. Signal Rust outside the audio lock.
+                    if (actual == 44100 || actual == 48000 || actual == 88200 || actual == 96000) {
+                        correction = actual;
+                    }
+                    ok = false;
+                }
+            }
             if (!ok && renderer) {
                 OH_AudioRenderer_Release(renderer);
                 renderer = nullptr;
@@ -318,14 +331,18 @@ struct Audio {
         };
         bool ok = createRenderer(AUDIOSTREAM_LATENCY_MODE_FAST) ||
                   createRenderer(AUDIOSTREAM_LATENCY_MODE_NORMAL);
+        // 两种模式均失败后才上报，避免正常回退时发出过期的采样率纠正。
+        rateCorrection.store(ok ? 0 : correction);
         return ok && OH_AudioRenderer_Start(renderer) == AUDIOSTREAM_SUCCESS;
     }
 };
 std::mutex audioLock;
 std::unique_ptr<Audio> audio;
 Clock::time_point audioRetry;
+uint32_t failedRate = 0;
 }
 
+int32_t takeRateCorrection() { return rateCorrection.exchange(0); }
 void begin(uint64_t token) {
     end();
     ohos_set_hevc_supported(
@@ -343,6 +360,8 @@ void end() {
     }
     std::lock_guard<std::mutex> guard(audioLock);
     audio.reset();
+    rateCorrection.store(0);
+    failedRate = 0;
     audioRetry = {};
 }
 bool hasPicture() { return active && !paused && picture; }
@@ -409,7 +428,7 @@ void video(void*, uint64_t token, int32_t kind, bool key, int32_t w, int32_t h, 
 void pcm(void*, uint64_t token, uint32_t rate, uint8_t channels, const int16_t *data, size_t frames) {
     std::lock_guard<std::mutex> guard(audioLock);
     if (!active || token != active || paused || rate < 8000 || rate > 96000 ||
-        channels < 1 || channels > 2 || Clock::now() < audioRetry) return;
+        channels < 1 || channels > 2 || (rate == failedRate && Clock::now() < audioRetry)) return;
     if (audio && audio->needsRecreate) {
         audio.reset();
     } else if (audio && audio->needsRestart.exchange(false)) {
@@ -427,10 +446,12 @@ void pcm(void*, uint64_t token, uint32_t rate, uint8_t channels, const int16_t *
         audio = std::make_unique<Audio>(rate, channels);
         if (!audio->start()) {
             audio.reset();
+            failedRate = rate;
             audioRetry = Clock::now() + 5s;
             notify(token, "Audio playback unavailable");
             return;
         }
+        failedRate = 0;
     }
     audio->write(reinterpret_cast<const uint8_t*>(data), frames * channels * 2);
 }

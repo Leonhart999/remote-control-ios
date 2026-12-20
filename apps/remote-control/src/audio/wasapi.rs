@@ -92,7 +92,7 @@ impl Drop for ComGuard {
     }
 }
 
-fn stereo_f32_wfx(rate: u32) -> WAVEFORMATEX {
+pub(super) fn stereo_f32_wfx(rate: u32) -> WAVEFORMATEX {
     WAVEFORMATEX {
         wFormatTag: WAVE_FORMAT_IEEE_FLOAT as u16,
         nChannels: 2,
@@ -104,7 +104,7 @@ fn stereo_f32_wfx(rate: u32) -> WAVEFORMATEX {
     }
 }
 
-fn device_id(dev: &IMMDevice) -> Result<String> {
+pub(super) fn device_id(dev: &IMMDevice) -> Result<String> {
     unsafe {
         let pwstr = dev.GetId()?;
         let s = pwstr.to_string().unwrap_or_default();

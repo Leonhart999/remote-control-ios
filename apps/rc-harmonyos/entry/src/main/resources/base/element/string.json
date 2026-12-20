@@ -1,5 +1,6 @@
 {
   "string": [
+    { "name": "mic_reason", "value": "Send your voice to the connected computer only when you turn on the remote microphone." },
     { "name": "devices", "value": "Devices" },
     { "name": "refresh", "value": "Refresh" },
     { "name": "searching", "value": "Searching…" },

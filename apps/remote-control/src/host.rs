@@ -81,6 +81,11 @@ pub struct HostArgs {
     /// Device key file (default: device.key in the current user's app data directory).
     #[arg(long)]
     pub key: Option<PathBuf>,
+    #[cfg(windows)]
+    /// Play authorized remote microphone audio on this exact render endpoint ID
+    /// (see microphone-outputs). Virtual input requires an existing driver.
+    #[arg(long, value_name = "ENDPOINT_ID")]
+    pub microphone_output: Option<String>,
     /// Do not answer LAN discovery (other lobbies on the network will not list this computer).
     #[arg(long)]
     pub no_lan: bool,
@@ -1261,6 +1266,7 @@ async fn stream(
                 { continue; }
                 if let Msg::Info { streaming, .. } = &mut m {
                     streaming.multi_touch_supported = cfg!(windows) && !read_only;
+                    streaming.ime_supported = cfg!(windows) && shared_services && !read_only;
                 }
                 if read_only && let Msg::Monitors { list, .. } = &mut m {
                     for screen in list { screen.dpi_min_percent = 0; screen.dpi_max_percent = 0; }
@@ -1291,6 +1297,10 @@ async fn stream(
                     } else if matches!(m, Msg::Info { .. }) {
                         mac_announced = true;
                     }
+                }
+                #[cfg(windows)]
+                if let Msg::Info { streaming, .. } = &mut m {
+                    streaming.microphone_supported = tx.microphone.offer(shared_services, read_only, service);
                 }
                 tx.notify_ctrl();
                 if send.write_all(&m.encode()).await.is_err() {
@@ -1515,6 +1525,8 @@ async fn stream(
         &sampled,
         clip.as_deref(),
         audio_host.as_ref(),
+        #[cfg(windows)]
+        &tx.microphone,
         shared_services,
         vdisplay.as_ref(),
         &privacy,
@@ -1742,6 +1754,8 @@ async fn watch_path(
             sh.set_paused(&tx, want);
             #[cfg(windows)]
             tx.paused.store(want, Ordering::Relaxed);
+            #[cfg(windows)]
+            if want { tx.microphone.stop(); }
             audio_paused.store(want, Ordering::Relaxed);
             if !want {
                 sh.want_key.store(true, Ordering::Relaxed);
@@ -1904,7 +1918,8 @@ type DisplayRect = crate::macsys::Rect;
 enum InjectCmd {
     Move { display: DisplayRect, x: u16, y: u16 },
     MouseDelta { display: DisplayRect, dx: i16, dy: i16 },
-    Button { display: DisplayRect, button: u8, down: bool },
+    Button { display: DisplayRect, button: u8, down: bool,
+        #[cfg(windows)] seq: Option<u32>, #[cfg(windows)] screen: Option<crate::ime_target::Screen> },
     Touch { display: DisplayRect, frame: crate::proto::TouchFrame, rejection: Option<&'static str> },
     CancelTouch(&'static str),
     Pen { display: DisplayRect, phase: u8, x: u16, y: u16, pressure: u16, tilt_x: i8, tilt_y: i8, flags: u8 },
@@ -2398,6 +2413,7 @@ async fn control_loop(
     sampled: &mpsc::UnboundedSender<(u64, Option<u64>, Msg)>,
     clip: Option<&ClipSync>,
     audio_host: Option<&AudioHost>,
+    #[cfg(windows)] microphone: &Arc<crate::audio::microphone::Receiver>,
     shared_services: bool,
     vdisplay: Option<&VirtualDisplayManager>,
     privacy: &crate::privacy::PrivacyController,
@@ -2425,6 +2441,10 @@ async fn control_loop(
     let touch_output = sh.clone();
     #[cfg(windows)]
     let inject_tag = crate::keys::connection_inject_tag(peer_id, conn)?;
+    #[cfg(windows)]
+    let ime_session = Arc::new(crate::ime_target::Session::new(conn.clone(), sh.clone(), privacy.clone(), sampled.clone()));
+    #[cfg(windows)]
+    let ime = Arc::downgrade(&ime_session);
     let inj_thread = std::thread::Builder::new().name("inject".into()).spawn(move || {
         #[cfg(windows)]
         let mut inj = Injector::new(init_display).with_extra_info(inject_tag);
@@ -2446,6 +2466,8 @@ async fn control_loop(
         let mut last_touch_check = Instant::now();
         #[cfg(windows)]
         let mut input_generation = touch_output.output.generation();
+        #[cfg(windows)]
+        let mut left_down = None;
         loop {
             // While fingers are held Windows may switch desktops with no more packets from the tablet.
             // Outside an active gesture the input thread remains fully asleep.
@@ -2482,6 +2504,7 @@ async fn control_loop(
                 let _ = revision;
                 let current = touch_output.output.generation();
                 if input_generation != current {
+                    left_down = None;
                     inj.release_all("display_changed");
                     inj.refresh_virtual_desktop(true);
                     if let Some(gp) = &mut gamepad_host { gp.release_all(); }
@@ -2522,7 +2545,7 @@ async fn control_loop(
                     inj.set_display(display);
                     inj.move_delta(dx, dy);
                 }
-                InjectCmd::Button { display, button, down } => {
+                InjectCmd::Button { display, button, down, #[cfg(windows)] seq, #[cfg(windows)] screen } => {
                     inj.set_display(display);
                     // A tap from a touch viewer (one that watches windows) moves the
                     // pointer and clicks at once: let the app see the hover first.
@@ -2530,6 +2553,26 @@ async fn control_loop(
                     if want_windows && button == 0 && down && last_move_at.elapsed() < Duration::from_millis(8) {
                         std::thread::sleep(Duration::from_millis(6));
                     }
+                    #[cfg(windows)]
+                    {
+                        // Always inject the actual up. Probe only a matching down/up pair
+                        // on the same display, with a stationary pointer and foreground root.
+                        let before = seq.and(left_down.as_ref()).filter(|held| Some(*held) == screen.as_ref())
+                            .and_then(|held: &crate::ime_target::Screen| held.point());
+                        let inserted = inj.button(button, down);
+                        if button == 0 {
+                            let current = screen.filter(|s| ime.upgrade().is_some_and(|ctx| ctx.matches(s)));
+                            if down {
+                                left_down = current.filter(|_| inserted);
+                            } else if let Some(s) = crate::ime_target::paired(&mut left_down, current, inserted)
+                                && let (Some(seq), Some(point)) = (seq, before)
+                                && s.point() == Some(point)
+                            {
+                                crate::ime_target::submit(ime.clone(), s, point, seq);
+                            }
+                        }
+                    }
+                    #[cfg(not(windows))]
                     inj.button(button, down);
                 }
                 InjectCmd::Pen { display, phase, x, y, pressure, tilt_x, tilt_y, flags } => {
@@ -2562,6 +2605,8 @@ async fn control_loop(
                     let _ = reply.send(crate::winlist::enumerate(&monitors));
                 }
                 InjectCmd::ReleaseAll { display, reason } => {
+                    #[cfg(windows)]
+                    { left_down = None; }
                     inj.set_display(display);
                     inj.release_all(reason);
                     if let Some(gp) = &mut gamepad_host { gp.release_all(); }
@@ -2641,6 +2686,11 @@ async fn control_loop(
             Ok(m) => m,
             Err(e) => break Err(e),
         };
+        // The receipt is optional; the actual release follows ordinary input policy.
+        let (msg, _ime_seq) = match msg {
+            Msg::ImeTapUp { seq } => (Msg::MouseButton { button: 0, down: false }, Some(seq)),
+            other => (other, None),
+        };
         // Only a received peer message renews touch liveness, not a local UPDATE.
         *touch_peer_deadline.lock().unwrap() = Instant::now() + TOUCH_PEER_TIMEOUT;
         if !host_message_allowed(&msg, read_only, allow_privacy) {
@@ -2700,7 +2750,13 @@ async fn control_loop(
         let display = *sh.display.lock().unwrap();
         // A queued input command cannot cross a privacy fence, even if the
         // injector wakes only after the display is visible again.
-        let send_input = |cmd| inj_tx.send((generation, revision, cmd));
+        let send_input = |cmd| {
+            #[cfg(windows)]
+            if matches!(cmd, InjectCmd::CancelTouch(_) | InjectCmd::ReleaseAll { .. }) {
+                ime_session.invalidate();
+            }
+            inj_tx.send((generation, revision, cmd))
+        };
         match msg {
             Msg::InputTick { ms } => {
                 let recv_ms = guard_epoch.elapsed().as_millis() as u64;
@@ -2735,7 +2791,11 @@ async fn control_loop(
             Msg::MouseButton { button, down } => {
                 if matches!(batch_verdict, crate::input_guard::InputVerdict::Accept) {
                     sh.mark_pointer_inject();
-                    let _ = send_input(InjectCmd::Button { display, button, down });
+                    let _ = send_input(InjectCmd::Button { display, button, down,
+                        #[cfg(windows)] seq: _ime_seq,
+                        #[cfg(windows)] screen: (shared_services && button == 0 && (down || _ime_seq.is_some()))
+                            .then(|| ime_session.screen(generation, display)).flatten(),
+                    });
                 }
             }
             Msg::Pen { phase, x, y, pressure, tilt_x, tilt_y, flags } => {
@@ -2880,6 +2940,8 @@ async fn control_loop(
                 let _ = send_input(InjectCmd::ReleaseAll { display, reason: "viewer_release_all" });
             }
             Msg::Throttle { fps } if fps == crate::proto::THROTTLE_AWAY => {
+                #[cfg(windows)]
+                microphone.stop();
                 let _ = send_input(InjectCmd::CancelTouch("viewer_away"));
                 if !sh.viewer_away.swap(true, Ordering::Relaxed) {
                     log!("viewer went to the background: picture paused");
@@ -3118,6 +3180,12 @@ async fn control_loop(
                     c.on_offer(seq);
                 }
             }
+            #[cfg(windows)]
+            Msg::Microphone { stream, enabled } if shared_services && !read_only => {
+                let available = !sh.viewer_away.load(Ordering::Acquire)
+                    && matches!(net::selected_path_kind_rtt(conn).0, net::PathKind::Direct | net::PathKind::Relay);
+                microphone.request(stream, enabled, available, conn, wtx);
+            }
             Msg::Audio(cfg) => {
                 if let Some(host) = audio_host { host.configure(cfg); }
             }
@@ -3128,15 +3196,21 @@ async fn control_loop(
     };
     let result = tokio::select! {
         read = reader => {
+            #[cfg(windows)]
+            microphone.stop();
             sh.output.close();
             drop(display_tx);
             worker.await.map_err(anyhow::Error::from).and_then(|r| r).and(read)
         }
         display = &mut worker => {
+            #[cfg(windows)]
+            microphone.stop();
             sh.output.close();
             display.map_err(anyhow::Error::from).and_then(|r| r)
         }
     };
+    #[cfg(windows)]
+    ime_session.close();
     drop(inj_tx);
     let _ = tokio::task::spawn_blocking(move || inj_thread.join()).await;
     // The viewer closing its window ends the stream; that is a normal exit.
@@ -3449,7 +3523,10 @@ mod tests {
         assert!(host_message_allowed(&Msg::SetCodec { hevc: false, yuv444: false, epoch: 2 }, true, false));
         assert!(!host_message_allowed(&Msg::SendSas, true, false));
         assert!(!host_message_allowed(&Msg::Key { scan: 1, down: true }, true, false));
+        assert!(!host_message_allowed(&Msg::Microphone { stream: 1, enabled: true }, true, true));
         assert!(!host_message_allowed(&Msg::Probe { x: 1, y: 1 }, true, false));
+        assert!(!host_message_allowed(&Msg::ImeTapUp { seq: 7 }, true, true));
+        assert!(!host_message_allowed(&Msg::MouseButton { button: 0, down: false }, true, true));
     }
 
     #[cfg(windows)]

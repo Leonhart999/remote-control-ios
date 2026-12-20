@@ -1,11 +1,14 @@
+import { deviceInfo } from '@kit.BasicServicesKit';
 import { image } from '@kit.ImageKit';
+import { inputDevice } from '@kit.InputKit';
 import * as core from 'libentry.so';
+import { GamepadAxes, NativeContacts, PenInput, PhysicalGamepads, RelativeMouse, WindowCursorLock } from '../HardwareInput';
+import { InputWindow, RelativeCursor } from '../InputWindow';
 import {
   computePanClamp,
   CursorShapeMeta,
   defaultFeedbackPrefs,
   FeedbackPrefs,
-  normalized,
   scanCode,
   screenToRemoteNorm,
   TouchMode,
@@ -16,9 +19,8 @@ import { RcStrings, stringsFor } from '../Strings';
 const TOUCH_PHASE_DOWN = 1;
 const TOUCH_PHASE_MOVE = 2;
 const TOUCH_PHASE_UP = 3;
-const TOUCH_PHASE_CANCEL = 4;
 
-class VideoSurface extends XComponentController {
+export class VideoSurface extends XComponentController {
   onSurfaceCreated(id: string): void { core.surface(id); }
   onSurfaceDestroyed(id: string): void { core.detachSurface(id); }
 }
@@ -33,13 +35,17 @@ export struct Desktop {
   @Prop cursorRevision: number = 0;
   cursorBitmaps: Map<number, image.PixelMap> = new Map<number, image.PixelMap>();
   cursorMetas: Map<number, CursorShapeMeta> = new Map<number, CursorShapeMeta>();
-  @Prop interactive: boolean = false;
-  @Prop touchMode: TouchMode = 'trackpad';
-  @Prop nativeMultiTouch: boolean = false;
-  @Prop relativeMouse: boolean = false;
+  @Prop @Watch('onInteractiveChange') interactive: boolean = false;
+  @Prop @Watch('onTouchModeChange') touchMode: TouchMode = 'trackpad';
+  @Prop @Watch('onTouchModeChange') nativeMultiTouch: boolean = false;
+  @Prop @Watch('onMouseModeChange') relativeMouse: boolean = false;
   @Prop feedbackPrefs: FeedbackPrefs = defaultFeedbackPrefs();
   @Prop isEn: boolean = false;
   onToggleIme: () => void = () => {};
+  onTapUp: () => void = () => { core.button(0, false); };
+  @Prop @Watch('onImeVisibilityChange') imeOpen: boolean = false;
+  onInputReleased: () => void = () => {};
+  onCancelImeTap: () => void = () => {};
 
   @State private availableWidth: number = 1;
   @State private availableHeight: number = 1;
@@ -53,8 +59,30 @@ export struct Desktop {
   @State private holdRingY: number = -100;
   @State private holdRingVisible: boolean = false;
 
-  private controller: VideoSurface = new VideoSurface();
+  controller: VideoSurface = new VideoSurface();
+  private inputWindow: InputWindow = new InputWindow();
+  private relative: RelativeMouse = new RelativeMouse();
+  private localCursor: RelativeCursor = new RelativeCursor();
+  private cursorLock: WindowCursorLock = new WindowCursorLock(core.setCursorLocked);
+  private escapeDown: boolean = false;
+  private rawMouse: number = -1;
+  @State private lockAvailable: boolean = false;
+  @State private lockArmed: boolean = false;
+  @State private locked: boolean = false;
+  @State private lockFailed: boolean = false;
+  private mouseDevice: number = -1;
   private pressedButtons: number = 0;
+  private gamepads: PhysicalGamepads = new PhysicalGamepads(core.sendGamepadState);
+  private pen: PenInput = new PenInput(core.sendPen);
+  private penDevice: number = -1;
+  private penEpoch: number = 0;
+  private stopPenGestures?: () => void;
+  private screenFocused: boolean = false;
+  private watchingDevices: boolean = false;
+  @State private penSeen: boolean = false;
+  @State private eraser: boolean = false;
+  @State private penHoverX: number = -1;
+  @State private penHoverY: number = -1;
 
   // Touch state machine
   private activeTouchId: number = -1;
@@ -85,9 +113,7 @@ export struct Desktop {
   private panPadLastX: number = 0;
   private panPadLastY: number = 0;
 
-  // Reusable native multi-touch buffer (max 10 touches * 4 ints) & move deduplication
-  private touchFrameBuf: Int32Array = new Int32Array(40);
-  private touchFrameViews: Int32Array[] = [];
+  private contacts: NativeContacts = new NativeContacts();
   private lastSentMoveX: number = -1;
   private lastSentMoveY: number = -1;
 
@@ -156,10 +182,78 @@ export struct Desktop {
     this.sendMoveIfChanged(norm[0], norm[1]);
   }
 
+  private get acceptsInput(): boolean {
+    return this.interactive && this.inputWindow.active;
+  }
+
+  private unlockCursor(): void {
+    this.lockArmed = false;
+    this.locked = !this.cursorLock.release(!this.inputWindow.active);
+    this.localCursor.restore();
+    this.relative.reset();
+  }
+
+  private toggleCursorLock(): void {
+    if (this.locked || this.lockArmed) {
+      this.resetMouse();
+    } else if (this.acceptsInput && this.relativeMouse && !this.imeOpen) {
+      try { this.getUIContext().getFocusController().requestFocus('remote-screen'); } catch { return; }
+      this.lockFailed = false;
+      this.lockArmed = true;
+    }
+  }
+
+  private lockLabel(): string {
+    if (this.locked) return this.isEn ? 'Unlock · Esc' : '解除锁定 · Esc';
+    if (this.lockArmed) return this.isEn ? 'Click video to lock · Esc cancels' : '点击画面锁定 · Esc 取消';
+    if (this.lockFailed) return this.isEn ? 'Not locked · Retry' : '未锁定 · 重试';
+    return this.isEn ? 'Lock mouse' : '锁定鼠标';
+  }
+
+  private resetMouse(): void {
+    this.unlockCursor();
+    this.mouseDevice = -1;
+    for (let i = 0; i < 5; i++) {
+      if ((this.pressedButtons & (1 << i)) !== 0) core.button(i, false);
+    }
+    this.pressedButtons = 0;
+  }
+
+  private onMouseModeChange(): void {
+    this.resetMouse();
+    this.lockFailed = false;
+    this.syncVirtualCursor();
+    if (this.activeTouchId >= 0) this.release();
+  }
+
+  private onImeVisibilityChange(): void {
+    if (this.imeOpen) {
+      this.resetMouse();
+    } else if (this.acceptsInput) {
+      try { this.getUIContext().getFocusController().requestFocus('remote-screen'); } catch { /* Leaving fullscreen. */ }
+    }
+  }
+
+  private onTouchModeChange(): void {
+    if (this.interactive) this.release();
+  }
+
+  private onInteractiveChange(): void {
+    if (!this.interactive) this.release();
+    this.syncPenGestures();
+  }
+
   private release(): void {
     this.clearTimers();
+    this.escapeDown = false;
+    this.resetMouse();
+    this.gamepads.release();
+    this.contacts.reset();
+    this.pen.cancel();
+    this.penDevice = -1;
+    this.penHoverX = -1;
+    this.lastTapTimeMs = 0;
     this.activeTouchId = -1;
-    this.pressedButtons = 0;
     this.dragButtonDown = false;
     this.rightClickFired = false;
     this.maxFingers = 0;
@@ -167,77 +261,90 @@ export struct Desktop {
     this.lastSentMoveX = -1;
     this.lastSentMoveY = -1;
     core.release();
+    this.onInputReleased();
+  }
+
+  private syncPenGestures(): void {
+    const epoch = ++this.penEpoch;
+    this.stopPenGestures?.();
+    this.stopPenGestures = undefined;
+    if (!this.acceptsInput || !this.screenFocused || deviceInfo.sdkApiVersion < 19 ||
+      !canIUse('SystemCapability.Stylus.StylusService')) return;
+    import('../PenGestures').then((gestures) => {
+      if (this.penEpoch !== epoch) return;
+      this.stopPenGestures = gestures.watchPenGestures(() => {
+        if (this.penEpoch === epoch && this.acceptsInput && this.screenFocused) this.toggleEraser();
+      });
+    }).catch(() => { /* The manual tool switch does not depend on Pen Kit. */ });
+  }
+
+  private toggleEraser(): void {
+    if (!this.acceptsInput) return;
+    this.penSeen = true;
+    this.eraser = !this.eraser;
+    triggerHaptic(this.feedbackPrefs.uiHaptic, false);
+  }
+
+  private hoverPen(event: HoverEvent): void {
+    if (event.sourceTool !== SourceTool.Pen || !this.acceptsInput || this.pen.writing) return;
+    let x: number | undefined = undefined;
+    let y: number | undefined = undefined;
+    if (deviceInfo.sdkApiVersion >= 15) {
+      x = event.x;
+      y = event.y;
+    }
+    if (x === undefined || y === undefined || !Number.isFinite(x) || !Number.isFinite(y) ||
+      x < 0 || y < 0 || x >= this.videoWidth || y >= this.videoHeight) {
+      this.penHoverX = -1;
+      return;
+    }
+    this.penDevice = event.deviceId ?? -1;
+    this.penSeen = true;
+    this.penHoverX = x;
+    this.penHoverY = y;
+    const norm = screenToRemoteNorm(x, y, this.videoWidth, this.videoHeight, this.zoom, this.panX, this.panY);
+    this.pen.sample(0, -1, norm[0], norm[1], 0, event.tiltX, event.tiltY, this.eraser);
   }
 
   private handleStylus(event: TouchEvent): boolean {
     if (event.sourceTool !== SourceTool.Pen) return false;
-    if (event.changedTouches.length === 0) return true;
-    const p = event.changedTouches[0];
-    const norm = screenToRemoteNorm(p.x, p.y, this.videoWidth, this.videoHeight, this.zoom, this.panX, this.panY);
-    let phase = 0; // hover/move
-    let flags = 0;
-    if (event.type === TouchType.Down) {
-      phase = TOUCH_PHASE_DOWN;
-      flags = 1; // barrel/tip contact
-    } else if (event.type === TouchType.Move) {
-      phase = TOUCH_PHASE_MOVE;
-      flags = 1;
-    } else if (event.type === TouchType.Up) {
-      phase = TOUCH_PHASE_UP;
-    } else if (event.type === TouchType.Cancel) {
-      phase = TOUCH_PHASE_CANCEL;
+    this.penHoverX = -1;
+    if (event.type === TouchType.Cancel || event.changedTouches.length === 0) {
+      if (event.type === TouchType.Cancel || event.type === TouchType.Up) this.pen.cancel();
+      return true;
     }
-    const pressure = Math.round(Math.min(1, Math.max(0, event.pressure || (flags ? 0.5 : 0))) * 1024);
-    const tiltX = Math.round(event.tiltX || 0);
-    const tiltY = Math.round(event.tiltY || 0);
-    core.sendPen(phase, norm[0], norm[1], pressure, tiltX, tiltY, flags);
+    const p = event.changedTouches[0];
+    if (event.type === TouchType.Down) {
+      // End an outstanding finger gesture before the pen takes over the canvas.
+      if (this.maxFingers > 0 || this.contacts.active) this.release();
+      this.penDevice = event.deviceId ?? -1;
+      this.penSeen = true;
+    }
+    const norm = screenToRemoteNorm(p.x, p.y, this.videoWidth, this.videoHeight, this.zoom, this.panX, this.panY);
+    const phase = event.type === TouchType.Down ? TOUCH_PHASE_DOWN :
+      (event.type === TouchType.Up ? TOUCH_PHASE_UP : TOUCH_PHASE_MOVE);
+    this.pen.sample(phase, p.id, norm[0], norm[1], event.pressure, event.tiltX, event.tiltY, this.eraser);
     return true;
   }
 
-  private getTouchFrameView(count: number): Int32Array {
-    const idx = count - 1;
-    let view = this.touchFrameViews[idx];
-    if (!view) {
-      view = this.touchFrameBuf.subarray(0, count * 4);
-      this.touchFrameViews[idx] = view;
-    }
-    return view;
-  }
-
-  private isChangedTouch(event: TouchEvent, id: number): boolean {
-    const changed = event.changedTouches;
-    for (let i = 0; i < changed.length; i++) {
-      if (changed[i].id === id) return true;
-    }
-    return false;
-  }
-
   private handleNativeMultiTouch(event: TouchEvent): void {
-    const src = event.touches.length > 0 ? event.touches : event.changedTouches;
-    const count = Math.min(10, src.length);
-    if (count === 0) return;
-
-    const words = this.getTouchFrameView(count);
-    const vw = this.videoWidth;
-    const vh = this.videoHeight;
-    for (let i = 0; i < count; i++) {
-      const pt = src[i];
-      const norm = screenToRemoteNorm(pt.x, pt.y, vw, vh, this.zoom, this.panX, this.panY);
-      let phase = TOUCH_PHASE_MOVE;
-      if (this.isChangedTouch(event, pt.id)) {
-        if (event.type === TouchType.Down) phase = TOUCH_PHASE_DOWN;
-        else if (event.type === TouchType.Up) phase = TOUCH_PHASE_UP;
-        else if (event.type === TouchType.Cancel) phase = TOUCH_PHASE_CANCEL;
+    const changed = event.changedTouches;
+    const cancel = event.type === TouchType.Cancel || (event.type === TouchType.Up && !changed.length);
+    if (!cancel) {
+      const phase = event.type === TouchType.Down ? TOUCH_PHASE_DOWN :
+        (event.type === TouchType.Up ? TOUCH_PHASE_UP : TOUCH_PHASE_MOVE);
+      for (const p of event.touches) {
+        const n = screenToRemoteNorm(p.x, p.y, this.videoWidth, this.videoHeight, this.zoom, this.panX, this.panY);
+        this.contacts.point(p.id, TOUCH_PHASE_MOVE, n[0], n[1]);
       }
-      const base = i * 4;
-      words[base] = pt.id & 0xff;
-      words[base + 1] = phase;
-      words[base + 2] = norm[0];
-      words[base + 3] = norm[1];
+      for (const p of changed) {
+        const n = screenToRemoteNorm(p.x, p.y, this.videoWidth, this.videoHeight, this.zoom, this.panX, this.panY);
+        this.contacts.point(p.id, phase, n[0], n[1]);
+      }
     }
-    if (event.type === TouchType.Down) {
-      triggerHaptic(this.feedbackPrefs.nativeTouchHaptic, false);
-    }
+    const words = this.contacts.finish(cancel);
+    if (!words) return;
+    if (event.type === TouchType.Down) triggerHaptic(this.feedbackPrefs.nativeTouchHaptic, false);
     core.sendTouchFrame(words);
   }
 
@@ -247,7 +354,7 @@ export struct Desktop {
     const showRing = isDirect ? this.feedbackPrefs.directHoldRing : this.feedbackPrefs.trackpadHoldRing;
     const hapticLevel = isDirect ? this.feedbackPrefs.directHaptic : this.feedbackPrefs.trackpadHaptic;
     this.holdTimer = setTimeout(() => {
-      if (this.movedFar || this.maxFingers > 1 || this.dragButtonDown) return;
+      if (!this.acceptsInput || this.movedFar || this.maxFingers !== 1 || this.dragButtonDown) return;
       this.rightClickFired = true;
       if (showRing) {
         this.holdRingX = x;
@@ -264,8 +371,13 @@ export struct Desktop {
   }
 
   private touch(event: TouchEvent): void {
-    if (event.source === SourceType.Mouse || !this.interactive) return;
-    if (this.handleStylus(event)) return;
+    if (event.type === TouchType.Down) this.onCancelImeTap();
+    if (!this.acceptsInput || this.handleStylus(event) || event.source === SourceType.Mouse) return;
+    if (this.pen.writing) {
+      if (event.type === TouchType.Cancel && !event.changedTouches.length) this.pen.cancel();
+      return;
+    }
+    if (event.type !== TouchType.Down && !this.contacts.active && this.maxFingers === 0) return;
     if (this.nativeMultiTouch) {
       this.handleNativeMultiTouch(event);
       return;
@@ -417,7 +529,7 @@ export struct Desktop {
             this.moveScreen(this.downX, this.downY);
           }
           core.button(0, true);
-          core.button(0, false);
+          this.onTapUp();
           this.lastTapTimeMs = Date.now();
           if (isDirect ? this.feedbackPrefs.directRipple : this.feedbackPrefs.trackpadRipple) {
             this.showRipple(this.downX, this.downY);
@@ -441,31 +553,106 @@ export struct Desktop {
   }
 
   private mouse(event: MouseEvent): void {
-    if (!this.interactive) return;
-    if (event.action !== MouseAction.Press && event.action !== MouseAction.Release && event.action !== MouseAction.Move) {
-      if (this.pressedButtons !== 0) this.release();
+    if (!this.acceptsInput || event.sourceTool === SourceTool.Pen) return;
+    const move = event.action === MouseAction.Move || event.action === MouseAction.Hover;
+    if (!move && event.action !== MouseAction.Press && event.action !== MouseAction.Release) {
+      this.resetMouse(); // window leave, cancel or unknown action
       return;
     }
-    this.moveScreen(event.x, event.y);
-    if (event.action === MouseAction.Move) return;
+    const id = event.deviceId ?? -1;
+    if (this.mouseDevice !== -1 && this.mouseDevice !== id) this.resetMouse();
+    this.mouseDevice = id;
+    if (this.relativeMouse) {
+      if (this.lockArmed && event.action === MouseAction.Press && event.button === MouseButton.Left) {
+        // A click inside the video fixes the pointer there, not over the local button.
+        this.lockArmed = false;
+        if (deviceInfo.sdkApiVersion >= 22 && this.lockAvailable && id === this.rawMouse && !this.imeOpen) {
+          this.locked = this.cursorLock.acquire(this.inputWindow.focusedId());
+          if (this.locked) {
+            this.relative.reset();
+            this.localCursor.hide();
+          }
+        }
+        this.lockFailed = !this.locked;
+        event.stopPropagation();
+        return; // do not forward the local lock click
+      }
+      // Leave the pointer visible during bounded fallback so that users can
+      // see the edge of the input area and reach the local controls.
+      if (move) {
+        let delta: [number, number];
+        if (deviceInfo.sdkApiVersion >= 15) {
+          const rawX = event.rawDeltaX;
+          const rawY = event.rawDeltaY;
+          if (deviceInfo.sdkApiVersion >= 22 && id >= 0 && rawX !== undefined && rawY !== undefined &&
+            Number.isFinite(rawX) && Number.isFinite(rawY) && (rawX !== 0 || rawY !== 0)) {
+            this.rawMouse = id;
+            this.lockAvailable = true;
+          }
+          delta = this.relative.move(event.x, event.y, rawX, rawY);
+        } else {
+          delta = this.relative.move(event.x, event.y);
+        }
+        if (delta[0] || delta[1]) core.mouseDelta(delta[0], delta[1]);
+      }
+    } else {
+      this.moveScreen(event.x, event.y);
+    }
+    if (move) return;
     let button = -1;
     if (event.button === MouseButton.Left) button = 0;
     if (event.button === MouseButton.Right) button = 1;
     if (event.button === MouseButton.Middle) button = 2;
-    if (button >= 0) {
-      const pressed = event.action === MouseAction.Press;
-      if (pressed) this.pressedButtons |= (1 << button);
-      else this.pressedButtons &= ~(1 << button);
-      core.button(button, pressed);
-    }
+    if (event.button === MouseButton.Back) button = 3;
+    if (event.button === MouseButton.Forward) button = 4;
+    if (button < 0) return;
+    event.stopPropagation();
+    const down = event.action === MouseAction.Press;
+    if (down) this.onCancelImeTap();
+    if (((this.pressedButtons & (1 << button)) !== 0) === down) return;
+    if (down) this.pressedButtons |= 1 << button;
+    else this.pressedButtons &= ~(1 << button);
+    core.button(button, down);
   }
 
   private handleKey(event: KeyEvent): boolean {
-    if (!this.interactive) return false;
+    if (!this.acceptsInput || (event.type !== KeyType.Down && event.type !== KeyType.Up)) return false;
+    if (event.keyCode === 2070 && (this.locked || this.lockArmed || this.escapeDown)) {
+      this.escapeDown = event.type === KeyType.Down;
+      if (this.escapeDown) this.resetMouse();
+      return true;
+    }
+    let joystick = false;
+    if (deviceInfo.sdkApiVersion >= 15) joystick = event.keySource === KeySource.JOYSTICK;
+    if (!joystick && event.keyCode >= 2012 && event.keyCode <= 2015) {
+      try { joystick = inputDevice.getDeviceInfoSync(event.deviceId).sources.includes('joystick'); } catch {}
+    }
+    if (this.gamepads.key(event.deviceId, event.keyCode, event.type === KeyType.Down, joystick)) return true;
+    if (joystick) return false;
     const scan = scanCode(event.keyCode);
-    if (!scan || (event.type !== KeyType.Down && event.type !== KeyType.Up)) return false;
+    if (!scan) return false;
+    if (event.type === KeyType.Down) this.onCancelImeTap();
     core.key(scan, event.type === KeyType.Down);
     return true;
+  }
+
+  private handleAxes(event: FocusAxisEvent): void {
+    if (!this.acceptsInput || event.deviceId === undefined) return;
+    if (deviceInfo.sdkApiVersion >= 15) {
+      const map = event.axisMap;
+      const axes: GamepadAxes = {
+        x: map.get(AxisModel.ABS_X), y: map.get(AxisModel.ABS_Y),
+        z: map.get(AxisModel.ABS_Z), rz: map.get(AxisModel.ABS_RZ),
+        brake: map.get(AxisModel.ABS_BRAKE), gas: map.get(AxisModel.ABS_GAS),
+        hatX: map.get(AxisModel.ABS_HAT0X), hatY: map.get(AxisModel.ABS_HAT0Y),
+      };
+      if (deviceInfo.sdkApiVersion >= 23) {
+        axes.rx = map.get(AxisModel.ABS_RX);
+        axes.ry = map.get(AxisModel.ABS_RY);
+      }
+      this.gamepads.axes(event.deviceId, axes);
+      event.stopPropagation();
+    }
   }
 
   private hasCustomCursor(): boolean {
@@ -503,168 +690,176 @@ export struct Desktop {
     return Math.max(12, Math.min(48, meta.dispH || meta.height || 20));
   }
 
+  private deviceChanged = (event: inputDevice.DeviceListener): void => {
+    if (!this.watchingDevices || event.type !== 'remove') return;
+    this.gamepads.remove(event.deviceId);
+    if (event.deviceId === this.mouseDevice) this.resetMouse();
+    if (event.deviceId === this.rawMouse) {
+      this.rawMouse = -1;
+      this.lockAvailable = false;
+      this.lockArmed = false;
+    }
+    if (event.deviceId === this.penDevice) {
+      this.pen.cancel();
+      this.penHoverX = -1;
+      this.penDevice = -1;
+    }
+  };
+
+  aboutToAppear(): void {
+    this.inputWindow.watch(this.getUIContext().getWindowName(), (active: boolean) => {
+      if (!active && this.interactive) this.release();
+      this.syncPenGestures();
+    });
+    try {
+      inputDevice.on('change', this.deviceChanged);
+      this.watchingDevices = true;
+    } catch { /* Focus loss still releases all devices. */ }
+  }
+
   aboutToDisappear(): void {
+    this.inputWindow.close();
+    this.syncPenGestures();
+    if (this.watchingDevices) {
+      this.watchingDevices = false;
+      try { inputDevice.off('change', this.deviceChanged); } catch {}
+    }
     clearTimeout(this.rippleTimer);
     this.release();
   }
 
-  build() {
-    Stack({ alignContent: Alignment.Center }) {
-      // Video surface + remote cursor with zoom/pan transform
-      Stack({ alignContent: Alignment.TopStart }) {
-        Stack({ alignContent: Alignment.TopStart }) {
-          XComponent({ type: XComponentType.SURFACE, controller: this.controller })
-            .width('100%')
-            .height('100%')
-            .hitTestBehavior(HitTestMode.None)
-
-          if (!this.cursorHidden && this.cursorX >= 0 && this.cursorY >= 0) {
-            if (this.hasCustomCursor()) {
-              Image(this.cursorBitmaps.get(this.cursorUseId))
-                .width(this.cursorDisplayW())
-                .height(this.cursorDisplayH())
-                .translate({ x: this.cursorDisplayX(), y: this.cursorDisplayY() })
-                .hitTestBehavior(HitTestMode.None)
-            } else {
-              Circle()
-                .width(12)
-                .height(12)
-                .fill(Color.White)
-                .stroke(Color.Black)
-                .strokeWidth(2)
-                .translate({ x: this.cursorDisplayX(), y: this.cursorDisplayY() })
-                .hitTestBehavior(HitTestMode.None)
-            }
-          }
-        }
+  @Builder
+  videoContent() {
+    Stack({ alignContent: Alignment.TopStart }) {
+      XComponent({ type: XComponentType.SURFACE, controller: this.controller })
         .width('100%')
         .height('100%')
-        .scale({ x: this.zoom, y: this.zoom })
-        .translate({ x: this.panX, y: this.panY })
         .hitTestBehavior(HitTestMode.None)
 
-        if (this.rippleVisible) {
-          Circle()
-            .width(36)
-            .height(36)
-            .fill('#33FFFFFF')
-            .stroke('#AAFFFFFF')
-            .strokeWidth(1.5)
-            .translate({ x: this.rippleX - 18, y: this.rippleY - 18 })
+      if (!this.cursorHidden && this.cursorX >= 0 && this.cursorY >= 0) {
+        if (this.hasCustomCursor()) {
+          Image(this.cursorBitmaps.get(this.cursorUseId))
+            .width(this.cursorDisplayW())
+            .height(this.cursorDisplayH())
+            .translate({ x: this.cursorDisplayX(), y: this.cursorDisplayY() })
             .hitTestBehavior(HitTestMode.None)
-        }
-
-        if (this.holdRingVisible) {
+        } else {
           Circle()
-            .width(52)
-            .height(52)
-            .fill('#2230D158')
-            .stroke('#CC30D158')
+            .width(12)
+            .height(12)
+            .fill(Color.White)
+            .stroke(Color.Black)
             .strokeWidth(2)
-            .translate({ x: this.holdRingX - 26, y: this.holdRingY - 26 })
+            .translate({ x: this.cursorDisplayX(), y: this.cursorDisplayY() })
             .hitTestBehavior(HitTestMode.None)
         }
       }
-      .width(this.videoWidth)
-      .height(this.videoHeight)
-      .clip(true)
-      .id('remote-screen')
-      .focusable(true)
-      .defaultFocus(true)
-      .focusOnTouch(true)
-      .accessibilityText('Remote desktop')
-      .onBlur(() => { this.release(); })
-      .onHover((isHover: boolean) => { if (!isHover && this.pressedButtons !== 0) this.release(); })
-      .onTouch((event: TouchEvent) => { this.touch(event); })
-      .onMouse((event: MouseEvent) => { this.mouse(event); })
-      .onKeyEvent((event: KeyEvent) => {
-        if (this.handleKey(event)) event.stopPropagation();
-      })
-      .parallelGesture(PanGesture({ distance: 1 }).onActionUpdate((event: GestureEvent) => {
-        if (!this.interactive || event.source !== SourceType.Mouse) return;
-        const vertical = event.axisVertical ?? 0;
-        const horizontal = event.axisHorizontal ?? 0;
-        if (vertical !== 0) core.wheel(-Math.sign(vertical) * 120, false);
-        if (horizontal !== 0) core.wheel(Math.sign(horizontal) * 120, true);
-      }))
+    }
+    .width('100%')
+    .height('100%')
+    .scale({ x: this.zoom, y: this.zoom })
+    .translate({ x: this.panX, y: this.panY })
+    .hitTestBehavior(HitTestMode.None)
 
-      // Right-edge scroll wheel strip
-      if (this.interactive && this.feedbackPrefs.showScrollWheel && !this.nativeMultiTouch) {
-        Column({ space: 4 }) {
-          Text('▲').fontSize(9).fontColor('#88FFFFFF')
-          Column().width(3).height(56).backgroundColor('#66FFFFFF').borderRadius(2)
-          Text('▼').fontSize(9).fontColor('#88FFFFFF')
+    this.pointerFeedback()
+  }
+
+  @Builder
+  pointerFeedback() {
+    if (this.rippleVisible) {
+      Circle()
+        .width(36)
+        .height(36)
+        .fill('#33FFFFFF')
+        .stroke('#AAFFFFFF')
+        .strokeWidth(1.5)
+        .translate({ x: this.rippleX - 18, y: this.rippleY - 18 })
+        .hitTestBehavior(HitTestMode.None)
+    }
+
+    if (this.holdRingVisible) {
+      Circle()
+        .width(52)
+        .height(52)
+        .fill('#2230D158')
+        .stroke('#CC30D158')
+        .strokeWidth(2)
+        .translate({ x: this.holdRingX - 26, y: this.holdRingY - 26 })
+        .hitTestBehavior(HitTestMode.None)
+    }
+    if (this.penHoverX >= 0) {
+      Circle()
+        .width(this.eraser ? 22 : 14)
+        .height(this.eraser ? 22 : 14)
+        .fill(this.eraser ? '#55FF9F0A' : '#3314161E')
+        .stroke(this.eraser ? '#FFFF9F0A' : '#FFFFFFFF')
+        .strokeWidth(1.5)
+        .translate({ x: this.penHoverX - (this.eraser ? 11 : 7), y: this.penHoverY - (this.eraser ? 11 : 7) })
+        .hitTestBehavior(HitTestMode.None)
+    }
+  }
+
+  @Styles
+  screenInput() {
+    .width(this.videoWidth)
+    .height(this.videoHeight)
+    .clip(true)
+    .id('remote-screen')
+    .focusable(true)
+    .defaultFocus(true)
+    .focusOnTouch(!this.imeOpen)
+    .accessibilityText('Remote desktop')
+    .onFocus(() => {
+      this.screenFocused = true;
+      this.syncPenGestures();
+    })
+    .onBlur(() => {
+      this.screenFocused = false;
+      this.syncPenGestures();
+      if (this.interactive) this.release();
+    })
+    .onHover((inside: boolean, event: HoverEvent) => {
+      if (event.sourceTool === SourceTool.Pen) {
+        if (inside) this.hoverPen(event);
+        else this.penHoverX = -1;
+      } else if (!inside) {
+        this.resetMouse();
+      }
+    })
+    .onTouch((event: TouchEvent) => { this.touch(event); })
+    .onMouse((event: MouseEvent) => { this.mouse(event); })
+    .onKeyEvent((event: KeyEvent) => {
+      if (this.handleKey(event)) event.stopPropagation();
+    })
+    .parallelGesture(PanGesture({ distance: 1 }).onActionUpdate((event: GestureEvent) => {
+      if (!this.acceptsInput || event.source !== SourceType.Mouse) return;
+      const vertical = event.axisVertical ?? 0;
+      const horizontal = event.axisHorizontal ?? 0;
+      if (vertical !== 0) core.wheel(-Math.sign(vertical) * 120, false);
+      if (horizontal !== 0) core.wheel(Math.sign(horizontal) * 120, true);
+    }))
+  }
+
+  build() {
+    Stack({ alignContent: Alignment.Center }) {
+      // Avoid registering methods that do not exist on API 12–14.
+      if (deviceInfo.sdkApiVersion >= 15) {
+        Stack({ alignContent: Alignment.TopStart }) {
+          this.videoContent()
         }
-        .width(28)
-        .height(104)
-        .justifyContent(FlexAlign.Center)
-        .alignItems(HorizontalAlign.Center)
-        .backgroundColor('#5514161E')
-        .borderRadius(14)
-        .border({ width: 0.5, color: '#33FFFFFF' })
-        .position({ x: Math.max(8, this.availableWidth - 36), y: Math.max(60, this.availableHeight / 2 - 52) })
-        .onTouch((e: TouchEvent) => {
-          if (e.touches.length === 0) return;
-          const y = e.touches[0].y;
-          if (e.type === TouchType.Down) {
-            this.wheelLastY = y;
-            triggerHaptic(this.feedbackPrefs.keyboardWheelHaptic, false);
-          } else if (e.type === TouchType.Move) {
-            const dy = y - this.wheelLastY;
-            if (Math.abs(dy) >= 8) {
-              this.wheelLastY = y;
-              core.wheel(Math.round(-dy * 10), false);
-            }
-          }
-        })
-      }
-
-      // Zoom reset badge
-      if (this.zoom > 1.02) {
-        Button(`${this.zoom.toFixed(1)}× · ${this.s().zoomReset}`)
-          .height(30)
-          .fontSize(12)
-          .fontWeight(FontWeight.Medium)
-          .fontColor('#F5F5F7')
-          .backgroundColor('#B314161E')
-          .borderRadius(15)
-          .border({ width: 0.5, color: '#44FFFFFF' })
-          .padding({ left: 12, right: 12 })
-          .position({ x: 14, y: Math.max(58, this.availableHeight - 46) })
-          .onClick(() => { this.resetZoom(); })
-      }
-
-      // Zoom pan wheel
-      if (this.zoom > 1.02 && this.feedbackPrefs.showPanWheel && this.interactive) {
-        Stack({ alignContent: Alignment.Center }) {
-          Circle()
-            .width(64)
-            .height(64)
-            .fill('#7714161E')
-            .stroke('#55FFFFFF')
-            .strokeWidth(1)
-          Text('✥')
-            .fontSize(18)
-            .fontColor('#CCF5F5F7')
+        .screenInput()
+        .onHoverMove((event: HoverEvent) => { this.hoverPen(event); })
+        .onFocusAxisEvent((event: FocusAxisEvent) => { this.handleAxes(event); })
+      } else {
+        Stack({ alignContent: Alignment.TopStart }) {
+          this.videoContent()
         }
-        .width(64)
-        .height(64)
-        .position({ x: Math.max(8, this.availableWidth - 80), y: Math.max(60, this.availableHeight - 86) })
-        .onTouch((e: TouchEvent) => {
-          if (e.touches.length === 0) return;
-          const p = e.touches[0];
-          if (e.type === TouchType.Down) {
-            this.panPadLastX = p.x;
-            this.panPadLastY = p.y;
-          } else if (e.type === TouchType.Move) {
-            const dx = (p.x - this.panPadLastX) * 2.4;
-            const dy = (p.y - this.panPadLastY) * 2.4;
-            this.panPadLastX = p.x;
-            this.panPadLastY = p.y;
-            this.applyPan(-dx, -dy);
-          }
-        })
+        .screenInput()
       }
+
+      this.inputTools()
+      this.scrollStrip()
+      this.zoomTools()
     }
     .width('100%')
     .height('100%')
@@ -672,6 +867,10 @@ export struct Desktop {
     .onAreaChange((_before: Area, after: Area) => {
       const nextW = Math.max(1, Number(after.width));
       const nextH = Math.max(1, Number(after.height));
+      if (this.availableWidth !== nextW || this.availableHeight !== nextH) {
+        this.relative.reset();
+        this.penHoverX = -1;
+      }
       if (this.availableWidth !== nextW) this.availableWidth = nextW;
       if (this.availableHeight !== nextH) this.availableHeight = nextH;
       if (this.zoom > 1.01) {
@@ -680,5 +879,117 @@ export struct Desktop {
         if (this.panY !== clamped[1]) this.panY = clamped[1];
       }
     })
+  }
+
+  @Builder
+  inputTools() {
+    if (this.interactive && ((this.relativeMouse && this.lockAvailable && !this.imeOpen) || this.locked)) {
+      Button(this.lockLabel())
+        .height(36)
+        .fontSize(13)
+        .fontColor('#F5F5F7')
+        .backgroundColor(this.locked ? '#CC146C40' : '#B314161E')
+        .padding({ left: 14, right: 14 })
+        .position({ x: 14, y: this.penSeen ? 96 : 52 })
+        .focusOnTouch(false)
+        .onClick(() => { this.toggleCursorLock(); })
+    }
+
+    if (this.interactive && this.penSeen) {
+      Button(this.eraser ? (this.isEn ? 'Eraser' : '橡皮擦') : (this.isEn ? 'Pen' : '画笔'))
+        .height(36)
+        .fontSize(13)
+        .fontColor(this.eraser ? '#141519' : '#F5F5F7')
+        .backgroundColor(this.eraser ? '#E6FF9F0A' : '#B314161E')
+        .padding({ left: 14, right: 14 })
+        .position({ x: 14, y: 52 })
+        .focusOnTouch(false)
+        .accessibilityText(this.isEn ? 'Toggle pen and eraser' : '切换画笔和橡皮擦')
+        .onClick(() => { this.toggleEraser(); })
+    }
+  }
+
+  @Builder
+  scrollStrip() {
+    // Right-edge scroll wheel strip
+    if (this.interactive && this.feedbackPrefs.showScrollWheel && !this.nativeMultiTouch) {
+      Column({ space: 4 }) {
+        Text('▲').fontSize(9).fontColor('#88FFFFFF')
+        Column().width(3).height(56).backgroundColor('#66FFFFFF').borderRadius(2)
+        Text('▼').fontSize(9).fontColor('#88FFFFFF')
+      }
+      .width(28)
+      .height(104)
+      .justifyContent(FlexAlign.Center)
+      .alignItems(HorizontalAlign.Center)
+      .backgroundColor('#5514161E')
+      .borderRadius(14)
+      .border({ width: 0.5, color: '#33FFFFFF' })
+      .position({ x: Math.max(8, this.availableWidth - 36), y: Math.max(60, this.availableHeight / 2 - 52) })
+      .onTouch((e: TouchEvent) => {
+        if (!this.acceptsInput || e.touches.length === 0) return;
+        const y = e.touches[0].y;
+        if (e.type === TouchType.Down) {
+          this.wheelLastY = y;
+          triggerHaptic(this.feedbackPrefs.keyboardWheelHaptic, false);
+        } else if (e.type === TouchType.Move) {
+          const dy = y - this.wheelLastY;
+          if (Math.abs(dy) >= 8) {
+            this.wheelLastY = y;
+            core.wheel(Math.round(-dy * 10), false);
+          }
+        }
+      })
+    }
+  }
+
+  @Builder
+  zoomTools() {
+    // Zoom reset badge
+    if (this.zoom > 1.02) {
+      Button(`${this.zoom.toFixed(1)}× · ${this.s().zoomReset}`)
+        .height(30)
+        .fontSize(12)
+        .fontWeight(FontWeight.Medium)
+        .fontColor('#F5F5F7')
+        .backgroundColor('#B314161E')
+        .borderRadius(15)
+        .border({ width: 0.5, color: '#44FFFFFF' })
+        .padding({ left: 12, right: 12 })
+        .position({ x: 14, y: Math.max(58, this.availableHeight - 46) })
+        .onClick(() => { this.resetZoom(); })
+    }
+
+    // Zoom pan wheel
+    if (this.zoom > 1.02 && this.feedbackPrefs.showPanWheel && this.interactive) {
+      Stack({ alignContent: Alignment.Center }) {
+        Circle()
+          .width(64)
+          .height(64)
+          .fill('#7714161E')
+          .stroke('#55FFFFFF')
+          .strokeWidth(1)
+        Text('✥')
+          .fontSize(18)
+          .fontColor('#CCF5F5F7')
+      }
+      .width(64)
+      .height(64)
+      .position({ x: Math.max(8, this.availableWidth - 80), y: Math.max(60, this.availableHeight - 86) })
+      .onTouch((e: TouchEvent) => {
+        if (e.touches.length === 0) return;
+        const p = e.touches[0];
+        if (e.type === TouchType.Down) {
+          this.panPadLastX = p.x;
+          this.panPadLastY = p.y;
+        } else if (e.type === TouchType.Move) {
+          const dx = (p.x - this.panPadLastX) * 2.4;
+          const dy = (p.y - this.panPadLastY) * 2.4;
+          this.panPadLastX = p.x;
+          this.panPadLastY = p.y;
+          this.applyPan(-dx, -dy);
+        }
+      })
+    }
   }
 }

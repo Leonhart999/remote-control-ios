@@ -12,6 +12,7 @@ pub fn is_common_input(m: &Msg) -> bool {
         Msg::MouseMove { .. }
             | Msg::MouseDelta { .. }
             | Msg::MouseButton { .. }
+            | Msg::ImeTapUp { .. }
             | Msg::Pen { .. }
             | Msg::Wheel { .. }
             | Msg::Key { .. }

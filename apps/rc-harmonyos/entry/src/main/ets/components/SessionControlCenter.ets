@@ -59,6 +59,12 @@ export struct SessionControlCenter {
   @Prop virtualKbmOpen: boolean = false;
   @Prop gamepadDriverStatus: number = -1;
   @Prop autoClipboardSync: boolean = true;
+  @StorageProp('liveGlass') private liveGlass: boolean = true;
+  @Prop pipAvailable: boolean = false;
+  @Prop micState: number = 0;
+  @Prop micAuthorizing: boolean = false;
+  onMic: () => void = () => {};
+  onStartPip: () => void = () => {};
 
   onClose: () => void = () => {};
   onSelectMonitor: (index: number) => void = () => {};
@@ -155,6 +161,7 @@ export struct SessionControlCenter {
               .fontSize(13)
               .fontColor([DarkRcPalette.label2])
           }
+          .id('close-control-center')
           .width(30)
           .height(30)
           .backgroundColor('#1FFFFFFF')
@@ -169,6 +176,12 @@ export struct SessionControlCenter {
           Column({ space: 10 }) {
             // 1. Display & Scale
             this.sectionTitle(this.s().ccDisplaySection)
+            if (this.pipAvailable) {
+              Button(this.isEn ? 'Picture in picture' : '画中画预览')
+                .id('start-pip').width('100%').height(40).fontSize(14)
+                .backgroundColor('#24FFFFFF').fontColor('#F5F5F7')
+                .onClick(() => { this.onStartPip(); })
+            }
             if (this.monitors.length > 0) {
               Scroll() {
                 Row({ space: 6 }) {
@@ -387,6 +400,17 @@ export struct SessionControlCenter {
               .width('100%')
               .alignItems(VerticalAlign.Center)
 
+              Button(this.micAuthorizing ? (this.isEn ? 'Cancel permission request' : '取消麦克风请求') :
+                this.micState === 2 ? (this.isEn ? 'Waiting for computer · Cancel' : '正在等待电脑确认 · 取消') :
+                this.micState === 3 ? (this.isEn ? 'Mic live · Stop' : '麦克风传输中 · 停止') :
+                (this.isEn ? 'Send microphone to computer' : '将麦克风声音发送到电脑'))
+                .id('toggle-microphone').width('100%').height(40).fontSize(14)
+                .backgroundColor(this.micState >= 2 ? '#C52236' : '#2C3B4C').fontColor(Color.White)
+                .enabled(this.micState > 0 || this.micAuthorizing).onClick(() => { this.onMic(); })
+              if (this.micState === 0) {
+                Text(this.isEn ? 'Select a microphone output on a compatible host first.' : '请先在支持麦克风的主机上指定接收音频的输出设备。')
+                  .fontColor('#CACCD5').fontSize(12).width('100%')
+              }
               Row({ space: 8 }) {
                 this.presetChip(this.s().ccStereoAudio, this.audio.channels !== 1, () => {
                   core.setAudioOptions(this.audio.lossless, 2);
@@ -550,7 +574,8 @@ export struct SessionControlCenter {
       .width('86%')
       .constraintSize({ maxWidth: 380 })
       .height('100%')
-      .backgroundColor('#F2161822')
+      .backgroundBlurStyle(this.liveGlass ? BlurStyle.COMPONENT_THICK : BlurStyle.NONE)
+      .backgroundColor(this.liveGlass ? '#CF161822' : '#FF161822')
       .border({ width: { left: 0.75 }, color: '#2EFFFFFF' })
     }
     .width('100%')

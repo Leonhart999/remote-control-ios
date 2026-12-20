@@ -107,6 +107,13 @@ OH_AudioStream_Result OH_AudioStreamBuilder_GenerateRenderer(OH_AudioStreamBuild
 }
 OH_AudioStream_Result OH_AudioRenderer_Start(OH_AudioRenderer*) { ++rendererStarts; return AUDIOSTREAM_SUCCESS; }
 OH_AudioStream_Result OH_AudioRenderer_Stop(OH_AudioRenderer*) { return AUDIOSTREAM_SUCCESS; }
+static int32_t reportedRate = 48000;
+static bool firstMismatch = false;
+OH_AudioStream_Result OH_AudioRenderer_GetSamplingRate(OH_AudioRenderer*, int32_t *r) {
+    *r = firstMismatch ? 44100 : reportedRate;
+    firstMismatch = false;
+    return AUDIOSTREAM_SUCCESS;
+}
 OH_AudioStream_Result OH_AudioRenderer_GetCurrentState(OH_AudioRenderer*, OH_AudioStream_State *s) {
     *s = AUDIOSTREAM_STATE_RUNNING; return AUDIOSTREAM_SUCCESS;
 }
@@ -167,6 +174,26 @@ int main() {
         assert(!windows && !renderers && !codecs && !media::hasPicture());
     }
     assert(keyRequests >= 1000);
+    media::begin(1999);
+    reportedRate = 44100;
+    media::pcm(nullptr, 1999, 48000, 2, samples.data(), 320);
+    assert(!renderers && media::takeRateCorrection() == 44100);
+    assert(media::takeRateCorrection() == 0);
+    media::pcm(nullptr, 1999, 44100, 2, samples.data(), 320);
+    assert(renderers == 1);
+    media::end();
+    reportedRate = 48000;
+    firstMismatch = true;
+    media::begin(1998);
+    media::pcm(nullptr, 1998, 48000, 2, samples.data(), 320);
+    assert(renderers == 1 && media::takeRateCorrection() == 0);
+    media::end();
+    reportedRate = 192000;
+    media::begin(1997);
+    media::pcm(nullptr, 1997, 48000, 2, samples.data(), 320);
+    assert(!renderers && media::takeRateCorrection() == 0);
+    media::end();
+    reportedRate = 48000;
     // 人为延后首个可用槽位。突发 10 帧可完整排队，第 11 帧触发一次恢复。
     delayFirstSlot = true;
     media::begin(2000);

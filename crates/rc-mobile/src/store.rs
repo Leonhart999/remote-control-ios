@@ -151,8 +151,26 @@ impl Store {
     }
 
     pub fn load_with_notice(dir: &Path, notice: impl FnOnce(&str)) -> Result<(SecretKey, Self)> {
+        Self::load_with_identity(dir, None, notice)
+    }
+
+    /// A platform-protected identity must never reach the file-backed key loader.
+    pub(crate) fn load_with_identity(
+        dir: &Path,
+        identity: Option<&[u8; 32]>,
+        notice: impl FnOnce(&str),
+    ) -> Result<(SecretKey, Self)> {
         fs::create_dir_all(dir)
             .with_context(|| format!("create files dir {}", dir.display()))?;
+        let key = match identity {
+            Some(seed) => SecretKey::from_bytes(seed),
+            None if cfg!(target_env = "ohos") => anyhow::bail!("Protected device identity required"),
+            None => Self::file_identity(dir)?,
+        };
+        Ok((key, Self::load_records(dir, notice)?))
+    }
+
+    fn file_identity(dir: &Path) -> Result<SecretKey> {
         // Engine startup runs before the store mutex exists.
         static KEY_INIT: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let guard = KEY_INIT.lock().unwrap();
@@ -176,7 +194,10 @@ impl Store {
             }
         };
         drop(guard);
+        Ok(key)
+    }
 
+    fn load_records(dir: &Path, notice: impl FnOnce(&str)) -> Result<Self> {
         let store_path = dir.join("store.json");
         let data = match fs::read(&store_path) {
             Ok(bytes) => match serde_json::from_slice(&bytes) {
@@ -198,14 +219,11 @@ impl Store {
             Err(err) => return Err(err).with_context(|| format!("read {}", store_path.display())),
         };
 
-        Ok((
-            key,
-            Self {
-                dir: dir.to_path_buf(),
-                disk: Arc::default(),
-                data,
-            },
-        ))
+        Ok(Self {
+            dir: dir.to_path_buf(),
+            disk: Arc::default(),
+            data,
+        })
     }
 
     /// Written to a temporary file and renamed over `store.json`, so the app
@@ -753,6 +771,24 @@ mod tests {
         let (_, reloaded) = Store::load(&dir).unwrap();
         assert!(reloaded.data.devices[0].addrs.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn external_identity_preserves_device_id_and_records_without_key_file_io() {
+        let original = SecretKey::generate();
+        let dir = std::env::temp_dir().join(format!("rc-protected-{}", original.public()));
+        let load = || Store::load_with_identity(&dir, Some(&original.to_bytes()), |msg| panic!("{msg}")).unwrap();
+        let (identity, mut store) = load();
+        assert_eq!(identity.public(), original.public());
+        store.set_alias("peer", "Desktop");
+        let path = dir.join("device.key");
+        assert!(!path.exists() && !dir.join("device.key.tmp").exists());
+        fs::write(&path, b"not a plaintext key").unwrap();
+        let (identity, store) = load();
+        assert_eq!(identity.public(), original.public());
+        assert_eq!(store.alias_for("peer"), Some("Desktop"));
+        assert_eq!(fs::read(path).unwrap(), b"not a plaintext key");
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

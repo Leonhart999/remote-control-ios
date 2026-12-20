@@ -6,11 +6,18 @@
     "deviceTypes": ["phone", "tablet"],
     "deliveryWithInstall": true,
     "installationFree": false,
+    "compressNativeLibs": true,
     "pages": "$profile:main_pages",
     "requestPermissions": [
       { "name": "ohos.permission.INTERNET" },
       { "name": "ohos.permission.GET_NETWORK_INFO" },
-      { "name": "ohos.permission.VIBRATE" }
+      { "name": "ohos.permission.VIBRATE" },
+      { "name": "ohos.permission.GYROSCOPE" },
+      { "name": "ohos.permission.LOCK_WINDOW_CURSOR" },
+      { "name": "ohos.permission.ACCESS_BIOMETRIC" },
+      { "name": "ohos.permission.KEEP_BACKGROUND_RUNNING" },
+      { "name": "ohos.permission.MICROPHONE", "reason": "$string:mic_reason",
+        "usedScene": { "abilities": ["EntryAbility"], "when": "inuse" } }
     ],
     "abilities": [
       {
@@ -21,8 +28,21 @@
         "startWindowIcon": "$media:app_icon",
         "startWindowBackground": "$color:start_window_background",
         "exported": true,
+        "launchType": "singleton",
+        "backgroundModes": ["dataTransfer"],
         "skills": [
-          { "entities": ["entity.system.home"], "actions": ["ohos.want.action.home"] }
+          { "entities": ["entity.system.home"], "actions": ["ohos.want.action.home"] },
+          {
+            "actions": ["ohos.want.action.sendData", "ohos.want.action.sendMultipleData"],
+            "uris": [
+              { "scheme": "file", "utd": "general.file", "maxFileSupported": 20 },
+              { "scheme": "file", "utd": "general.image", "maxFileSupported": 20 },
+              { "scheme": "file", "utd": "general.video", "maxFileSupported": 20 },
+              { "scheme": "file", "utd": "general.plain-text" },
+              { "scheme": "file", "utd": "general.hyperlink" },
+              { "type": "text/plain" }
+            ]
+          }
         ]
       }
     ]

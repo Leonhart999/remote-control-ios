@@ -2,10 +2,12 @@
 #include <rc_core.h>
 #include "ohos_ext.h"
 #include "media.h"
+#include "microphone.h"
 #include <algorithm>
 #include <atomic>
 #include <charconv>
 #include <cstring>
+#include <dlfcn.h>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -25,6 +27,7 @@ struct CursorShapeData {
     std::vector<uint8_t> rgba;
 };
 struct RumbleData { int slot = 0, largeMotor = 0, smallMotor = 0; };
+struct ImeTarget { uint32_t seq, field; };
 struct LockData { bool locked = false, canUnlock = false; };
 struct UnlockData { bool ok = false; int reason = 0; };
 
@@ -38,6 +41,8 @@ struct Session {
     std::optional<StatusErr> vdriverStatus, gamepadDriver;
     std::optional<PrivacyData> privacyScreen;
     std::optional<RumbleData> gamepadRumble;
+    std::optional<bool> imeSupported;
+    std::optional<ImeTarget> imeTarget;
     std::optional<LockData> lockState;
     std::optional<UnlockData> unlockResult;
     std::optional<bool> routeRelayOnly, hostMac, touchCapability, relativeMouse, cursorHidden;
@@ -49,7 +54,10 @@ struct Session {
 };
 
 struct Updates {
-    std::optional<std::string> devices, notice, filePending, fileTransfers;
+    std::optional<std::string> devices, notice;
+    // A transfer completion can carry a one-shot text body. Do not coalesce it
+    // with the next job or a different peer's empty snapshot before the UI polls.
+    std::vector<std::string> filePending, fileTransfers;
     Session session;
 };
 
@@ -78,6 +86,7 @@ RcCallbacks callbacks() {
         dirty.store(true, std::memory_order_release);
     };
     c.on_session_state = [](void*, uint64_t t, const char *state, const char *msg) {
+        if (!state || std::strcmp(state, "connected") != 0) microphone::invalidate(t);
         update(t, [&](Session &s) { s.state = state ? state : ""; s.message = msg ? msg : ""; });
     };
     c.on_stream_info = [](void*, uint64_t t, int w, int h, const char *enc, int fps, int maxKbps) {
@@ -189,13 +198,18 @@ RcCallbacks callbacks() {
     c.on_file_pending = [](void*, const char *json) {
         std::string copy = json ? json : "";
         std::lock_guard<std::mutex> guard(updateLock);
-        pending.filePending = std::move(copy);
+        if (pending.filePending.size() >= 128) pending.filePending.erase(pending.filePending.begin());
+        pending.filePending.push_back(std::move(copy));
         dirty.store(true, std::memory_order_release);
     };
     c.on_file_transfers_updated = [](void*, const char *json) {
         std::string copy = json ? json : "";
         std::lock_guard<std::mutex> guard(updateLock);
-        pending.fileTransfers = std::move(copy);
+        if (pending.fileTransfers.size() >= 128) {
+            pending.fileTransfers.erase(pending.fileTransfers.begin());
+            pending.notice = "File transfer updates delayed; check pending files";
+        }
+        pending.fileTransfers.push_back(std::move(copy));
         dirty.store(true, std::memory_order_release);
     };
     return c;
@@ -205,6 +219,12 @@ OhosExtCallbacks extCallbacks() {
     OhosExtCallbacks e{};
     e.on_touch_capability = [](void*, uint64_t t, bool supported) {
         update(t, [&](Session &s) { s.touchCapability = supported; });
+    };
+    e.on_ime_capability = [](void*, uint64_t t, bool supported) {
+        update(t, [&](Session &s) { s.imeSupported = supported; });
+    };
+    e.on_ime_target = [](void*, uint64_t t, uint32_t seq, uint32_t field) {
+        update(t, [&](Session &s) { s.imeTarget = ImeTarget{seq, field}; });
     };
     e.on_relative_mouse = [](void*, uint64_t t, bool rel) {
         update(t, [&](Session &s) { s.relativeMouse = rel; });
@@ -216,6 +236,7 @@ OhosExtCallbacks extCallbacks() {
         update(t, [&](Session &s) { s.gamepadDriver = StatusErr{status, err ? err : ""}; });
     };
     e.on_lock_state = [](void*, uint64_t t, bool locked, bool canUnlock) {
+        if (locked) microphone::invalidate(t);
         update(t, [&](Session &s) { s.lockState = LockData{locked, canUnlock}; });
     };
     e.on_unlock_result = [](void*, uint64_t t, bool ok, uint8_t reason) {
@@ -273,7 +294,33 @@ void setStr(napi_env env, napi_value obj, const char *name, const std::string &v
     setProp(env, obj, name, stringValue(env, value));
 }
 
+void setEvents(napi_env env, napi_value out, const char *name, const std::vector<std::string> &items) {
+    if (items.empty()) return;
+    napi_value list = nullptr;
+    napi_create_array_with_length(env, items.size(), &list);
+    for (size_t i = 0; i < items.size(); ++i) napi_set_element(env, list, i, stringValue(env, items[i]));
+    setProp(env, out, name, list);
+}
+
+// 后台只消费传输事件；会话终态仍留给前台恢复后处理。
+napi_value pollActivity(napi_env env, napi_callback_info) {
+    std::vector<std::string> transfers;
+    bool ended = false;
+    {
+        std::lock_guard<std::mutex> guard(updateLock);
+        transfers.swap(pending.fileTransfers);
+        const auto &state = pending.session.state;
+        ended = state && (*state == "disconnected" || *state == "error");
+    }
+    napi_value out = nullptr;
+    napi_create_object(env, &out);
+    setBool(env, out, "ended", ended);
+    setEvents(env, out, "fileTransfers", transfers);
+    return out;
+}
+
 napi_value poll(napi_env env, napi_callback_info) {
+    if (const auto rate = media::takeRateCorrection(); rate > 0) rc_set_audio_device_rate(rate);
     bool pic = media::hasPicture();
     if (!dirty.load(std::memory_order_acquire) && pic == lastPolledPicture.load(std::memory_order_relaxed)) {
         napi_value undef = nullptr;
@@ -304,8 +351,8 @@ napi_value poll(napi_env env, napi_callback_info) {
     auto &s = u.session;
     optText("devices", u.devices);
     optText("notice", s.notice ? s.notice : u.notice);
-    optText("filePending", u.filePending);
-    optText("fileTransfers", u.fileTransfers);
+    setEvents(env, out, "filePending", u.filePending);
+    setEvents(env, out, "fileTransfers", u.fileTransfers);
     optText("state", s.state);
     optText("message", s.message);
     optText("monitors", s.monitors);
@@ -318,6 +365,16 @@ napi_value poll(napi_env env, napi_callback_info) {
     optBool("routeRelayOnly", s.routeRelayOnly);
     optBool("hostMac", s.hostMac);
     optBool("touchCapability", s.touchCapability);
+    optBool("imeSupported", s.imeSupported);
+    if (s.imeTarget) {
+        napi_value obj = nullptr, seq = nullptr, field = nullptr;
+        napi_create_object(env, &obj);
+        napi_create_uint32(env, s.imeTarget->seq, &seq);
+        napi_create_uint32(env, s.imeTarget->field, &field);
+        setProp(env, obj, "seq", seq);
+        setProp(env, obj, "field", field);
+        setProp(env, out, "imeTarget", obj);
+    }
     optBool("relativeMouse", s.relativeMouse);
     optBool("cursorHidden", s.cursorHidden);
     optInt("cursorUse", s.cursorUse);
@@ -497,9 +554,20 @@ std::string take(char *raw) {
     return result;
 }
 
-enum class AsyncOp { Init, Paste, Diagnose };
+enum class AsyncOp { Init, InitSecure, Paste, Diagnose };
+
+// The JS view cannot be borrowed by a worker. Wipe the native copy on every
+// exit, including failure to queue the job and cancellation before execute().
+struct IdentitySeed {
+    uint8_t bytes[32]{};
+    ~IdentitySeed() {
+        volatile uint8_t *p = bytes;
+        for (size_t i = 0; i < sizeof(bytes); ++i) p[i] = 0;
+    }
+};
 
 struct Job {
+    std::unique_ptr<IdentitySeed> identity;
     napi_async_work work = nullptr;
     napi_deferred deferred = nullptr;
     AsyncOp op = AsyncOp::Init;
@@ -510,12 +578,15 @@ struct Job {
 void execute(napi_env, void *data) {
     auto &job = *static_cast<Job*>(data);
     if (job.op == AsyncOp::Init) {
+        job.result = "Protected device identity required";
+    } else if (job.op == AsyncOp::InitSecure) {
         ohos_set_ext_callbacks(extCallbacks());
         job.result = job.input.empty() ? "Missing application directory" :
-            take(rc_init(job.input.c_str(), job.tablet ? "HarmonyOS tablet" : "HarmonyOS phone", callbacks()));
+            take(ohos_init_with_identity(job.input.c_str(), job.tablet ? "HarmonyOS tablet" : "HarmonyOS phone",
+                                         callbacks(), job.identity->bytes, sizeof(job.identity->bytes)));
+        job.identity.reset();
         if (job.result.empty()) {
             rc_set_self_form(job.tablet ? 4 : 3);
-            rc_set_audio_device_rate(48000);
             rc_set_audio_enabled(true);
         }
     } else if (job.op == AsyncOp::Paste) {
@@ -536,12 +607,24 @@ template<AsyncOp Op> napi_value asyncCall(napi_env env, napi_callback_info info)
     Args args(env, info);
     auto job = std::make_unique<Job>();
     job->op = Op;
-    job->tablet = (Op == AsyncOp::Init) && args.flag(1);
+    if constexpr (Op == AsyncOp::InitSecure) {
+        job->tablet = args.flag(1);
+        napi_typedarray_type type;
+        size_t len = 0;
+        void *bytes = nullptr;
+        if (!args.has(2) || napi_get_typedarray_info(env, args.argv[2], &type, &len, &bytes, nullptr, nullptr) != napi_ok ||
+            type != napi_uint8_array || !bytes || len != sizeof(IdentitySeed::bytes)) {
+            napi_throw_type_error(env, nullptr, "initSecure requires a 32-byte Uint8Array");
+            return nullptr;
+        }
+        job->identity = std::make_unique<IdentitySeed>();
+        std::memcpy(job->identity->bytes, bytes, len);
+    }
     job->input = args.text();
     if constexpr (Op == AsyncOp::Diagnose) job->extra = args.text(1);
     napi_value promise = nullptr;
     if (napi_create_promise(env, &job->deferred, &promise) != napi_ok) return nullptr;
-    const char *label = Op == AsyncOp::Init ? "rc.init" : (Op == AsyncOp::Paste ? "rc.paste" : "rc.diagnose");
+    const char *label = Op == AsyncOp::Diagnose ? "rc.diagnose" : (Op == AsyncOp::Paste ? "rc.paste" : "rc.init");
     auto name = stringValue(env, label);
     if (napi_create_async_work(env, nullptr, name, execute, complete, job.get(), &job->work) != napi_ok ||
         napi_queue_async_work(env, job->work) != napi_ok) {
@@ -552,6 +635,7 @@ template<AsyncOp Op> napi_value asyncCall(napi_env env, napi_callback_info info)
 }
 
 void disconnect() {
+    microphone::stop();
     {
         std::lock_guard<std::mutex> guard(updateLock);
         active.store(0, std::memory_order_release);
@@ -565,6 +649,7 @@ void disconnect() {
 napi_value connect(napi_env env, napi_callback_info info) {
     Args a(env, info);
     const auto id = a.text(0);
+    microphone::stop();
     const auto token = ++generation;
     {
         std::lock_guard<std::mutex> guard(updateLock);
@@ -614,7 +699,23 @@ template<auto Fn> napi_value boolCommand(napi_env env, napi_callback_info info) 
     return b;
 }
 
+void imeTapUp(const Args &a) {
+    uint32_t seq = 0;
+    if (a.has(0)) napi_get_value_uint32(a.env, a.argv[0], &seq);
+    ohos_ime_tap_up(currentToken(), seq);
+}
 void move(const Args &a) { rc_send_mouse_move(a.number(0), a.number(1)); }
+// Resolve the API 22 pair lazily so API 12 devices can still load libentry.
+bool setCursorLocked(const Args &a) {
+    using Lock = int32_t (*)(int32_t, bool);
+    using Unlock = int32_t (*)(int32_t);
+    static void *const library = dlopen("libnative_window_manager.so", RTLD_NOW | RTLD_LOCAL);
+    static const auto lock = library ? reinterpret_cast<Lock>(dlsym(library, "OH_WindowManager_LockCursor")) : nullptr;
+    static const auto unlock = library ? reinterpret_cast<Unlock>(dlsym(library, "OH_WindowManager_UnlockCursor")) : nullptr;
+    const int32_t window = a.number(0, -1);
+    if (window < 0 || !lock || !unlock) return false;
+    return (a.flag(1) ? lock(window, false) : unlock(window)) == 0;
+}
 void mouseDelta(const Args &a) { rc_send_mouse_delta(a.number(0), a.number(1)); }
 void clipboard(const Args &a) {
     auto s = a.text();
@@ -632,8 +733,14 @@ void clipboardImage(const Args &a) {
 }
 void foreground(const Args &a) {
     if (a.flag(0)) { media::pause(false); rc_on_foreground(); }
-    else { rc_release_all(); media::pause(true); rc_on_background(); }
+    else { microphone::stop(); rc_release_all(); media::pause(true); rc_on_background(); }
 }
+napi_value microphoneStatus(napi_env env, napi_callback_info) {
+    napi_value value = nullptr;
+    napi_create_int32(env, microphone::status(currentToken()), &value);
+    return value;
+}
+bool requestMicrophone(const Args&) { return microphone::request(currentToken()); }
 void surface(const Args &a) { media::surface(a.u64(0)); }
 void detachSurface(const Args &a) { media::detachSurface(a.u64(0)); }
 bool confirmInitialDisplay(const Args&) { return rc_confirm_initial_display(currentToken()); }
@@ -701,8 +808,9 @@ napi_value decodeRoom(napi_env env, napi_callback_info info) {
 napi_value init(napi_env env, napi_value exports) {
     struct Method { const char *name; napi_callback fn; };
     const Method methods[] = {
+        {"initSecure", asyncCall<AsyncOp::InitSecure>},
         {"init", asyncCall<AsyncOp::Init>}, {"paste", asyncCall<AsyncOp::Paste>},
-        {"diagnose", asyncCall<AsyncOp::Diagnose>}, {"poll", poll},
+        {"diagnose", asyncCall<AsyncOp::Diagnose>}, {"poll", poll}, {"pollActivity", pollActivity},
         {"scan", command<rc_trigger_scan>}, {"foreground", command<foreground>},
         {"setLanguage", command<rc_set_language>}, {"setDeviceName", command<rc_set_device_name>},
         {"rename", command<rc_rename_device>}, {"setRelayOnly", command<rc_set_relay_only>},
@@ -712,12 +820,16 @@ napi_value init(napi_env env, napi_value exports) {
         {"primaryRelay", command<rc_set_primary_relay>}, {"removeRelay", command<rc_remove_own_relay>},
         {"connect", connect}, {"disconnect", command<disconnect>}, {"monitor", command<rc_select_monitor>},
         {"surface", command<surface>}, {"detachSurface", command<detachSurface>}, {"move", command<move>},
+        {"imeTapUp", command<imeTapUp>},
         {"button", command<rc_send_mouse_button>}, {"wheel", command<rc_send_wheel>},
         {"key", command<rc_send_key>}, {"text", command<rc_send_text>},
         {"release", command<rc_release_all>}, {"toggleAudio", command<rc_toggle_audio_enabled>},
         {"clipboard", command<clipboard>}, {"clipboardImage", command<clipboardImage>},
         {"setBroadcasts", command<rc_set_broadcasts>}, {"setLocalSubnets", command<rc_set_local_subnets>},
         {"networkChanged", command<rc_network_changed>}, {"confirmInitialDisplay", boolCommand<confirmInitialDisplay>},
+        {"microphoneStatus", microphoneStatus}, {"requestMicrophone", boolCommand<requestMicrophone>},
+        {"stopMicrophone", command<microphone::stop>},
+        {"setAudioDeviceRate", command<rc_set_audio_device_rate>},
         {"setWatchWindows", command<setWatchWindows>}, {"setAudioEnabled", command<rc_set_audio_enabled>},
         {"setAudioVolume", command<rc_set_audio_volume>}, {"setHostAudioVolume", command<rc_set_host_audio_volume>},
         {"toggleHostAudioMute", command<rc_toggle_host_audio_mute>}, {"setAudioOptions", command<setAudioOptions>},
@@ -729,6 +841,7 @@ napi_value init(napi_env env, napi_value exports) {
         {"setLockOnDisconnect", command<setLockOnDisconnect>}, {"sendLockOnDisconnect", command<sendLockOnDisconnect>},
         {"setMonitorDpi", command<setMonitorDpi>}, {"setRememberMonitorDpi", command<setRememberMonitorDpi>},
         {"requestKeyframe", command<rc_request_keyframe>}, {"setQuality", command<setQuality>},
+        {"setCursorLocked", boolCommand<setCursorLocked>},
         {"mouseDelta", command<mouseDelta>}, {"sendPen", command<sendPen>},
         {"sendTouchFrame", command<sendTouchFrame>}, {"sendGamepadState", command<sendGamepadState>},
         {"installGamepadDriver", command<ohos_install_gamepad_driver>}, {"sendUnlock", command<sendUnlock>},

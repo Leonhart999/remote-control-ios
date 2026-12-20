@@ -39,6 +39,7 @@ use serde::Serialize;
 use tokio::sync::{mpsc, watch};
 
 use crate::control::{StampedMsg, encode_stamped_batch, is_common_input};
+use crate::microphone::Microphone;
 use crate::video_rx::{self, FramePush};
 
 /// Callbacks from Rust engine/session into platform UI (Kotlin/Swift) or tests.
@@ -74,11 +75,16 @@ pub trait Callback: Send + Sync + 'static {
     // Optional on platforms that do not implement game mouse (e.g. the iOS C callback).
     fn on_relative_mouse(&self, _session_token: u64, _active: bool) {}
     fn on_touch_capability(&self, _token: u64, _supported: bool) {}
+    fn on_ime_capability(&self, _token: u64, _supported: bool) {}
+    /// (0, 0) is a local reset on takeover, never a host receipt.
+    fn on_ime_target(&self, _token: u64, _seq: u32, _field: u32) {}
     /// The host is a Mac (`Streaming::host_mac`): the viewer shows its Mac controls.
     fn on_host_mac(&self, _token: u64, _mac: bool) {}
     fn on_vdriver_status(&self, session_token: u64, status: i32, error: &str);
     fn on_vdisplay_error(&self, session_token: u64, message: &str);
     fn on_vdisplay_pref(&self, session_token: u64, pref_json: &str);
+    /// 0 unavailable, 1 available, 2 awaiting output activation, 3 streaming.
+    fn on_microphone_state(&self, _token: u64, _state: u8) {}
     fn on_audio_state(&self, session_token: u64, audio_json: &str);
     fn on_audio_pcm(&self, session_token: u64, sample_rate: i32, channels: i32, pcm16: &[u8]);
     fn on_route_changed(&self, session_token: u64, relay_only: bool);
@@ -237,6 +243,7 @@ pub struct ActiveSession {
     // Set once before a preliminary focus. Its delayed reports may arrive even after
     // the UI abandons the operation, so only a new session re-enables automatic saves.
     suppress_display_save: AtomicBool,
+    microphone: Arc<Microphone>,
     audio_runtime: Arc<crate::audio::AudioRuntime>,
     start_instant: Instant,
     task: tokio::task::JoinHandle<()>,
@@ -299,7 +306,9 @@ impl ActiveSession {
             failed: false,
         })));
 
+        let microphone = Arc::new(Microphone::default());
         let run = run_session(
+            microphone.clone(),
             Peer {
                 device_secret,
                 session_key: SecretKey::generate(),
@@ -352,6 +361,7 @@ impl ActiveSession {
             throttle,
             away,
             suppress_display_save: AtomicBool::new(false),
+            microphone,
             audio_runtime,
             start_instant,
             task,
@@ -377,10 +387,27 @@ impl ActiveSession {
         self.net_change.notify_one();
     }
 
+    pub fn microphone_state(&self) -> u8 {
+        self.microphone.code()
+    }
+
+    pub fn set_microphone(&self, enabled: bool) -> bool {
+        if enabled && (self.throttle.load(Ordering::Acquire) == THROTTLE_AWAY
+            || self.initial_display.lock().unwrap().is_some() || self.cancel.load(Ordering::Acquire)) {
+            return false;
+        }
+        self.microphone.set(enabled)
+    }
+
+    pub fn push_microphone_pcm(&self, samples: &[i16]) -> bool {
+        self.throttle.load(Ordering::Acquire) != THROTTLE_AWAY && self.microphone.push(samples)
+    }
+
     pub fn send(&self, msg: Msg) {
         if let Msg::Throttle { fps } = &msg {
-            self.throttle.store(*fps, Ordering::Relaxed);
+            self.throttle.store(*fps, Ordering::Release);
             let away = *fps == THROTTLE_AWAY;
+            if away { self.microphone.set(false); }
             self.away.send_if_modified(|cur| {
                 if *cur != away {
                     *cur = away;
@@ -458,6 +485,7 @@ impl ActiveSession {
 
     pub fn close(self) {
         self.cancel.store(true, Ordering::SeqCst);
+        self.microphone.reset();
         let _ = self.ctrl_tx.send(Msg::ReleaseAll);
         if let Some(c) = self.conn.lock().unwrap().take() {
             c.close(CLOSE_USER_EXIT.into(), b"");
@@ -842,8 +870,14 @@ impl Peer {
         // Mark exactly what this Hello advertises. A fallback racing another dial
         // only restarts it if that dial still advertised HEVC.
         let hevc = if *self.can_hevc.borrow_and_update() { CAN_HEVC } else { 0 };
+        // Windows 只向声明相对鼠标能力的客户端发送游戏模式切换提示。
+        let mouse = if cfg!(any(target_os = "android", target_env = "ohos")) {
+            rc_proto::proto::CAN_RELATIVE_MOUSE
+        } else {
+            0
+        };
         let hello = Msg::Hello {
-            caps: hevc | if cfg!(target_os = "android") { rc_proto::proto::CAN_RELATIVE_MOUSE } else { 0 },
+            caps: hevc | mouse,
             proof: line.proof.clone(),
             quality: vs.quality,
             vdisplay,
@@ -1400,6 +1434,7 @@ fn spawn_conn_tasks(
 
 #[allow(clippy::too_many_arguments)]
 async fn run_session(
+    microphone: Arc<Microphone>,
     mut peer: Peer,
     initial_display: DisplaySelection,
     initial_relay_only: bool,
@@ -1524,6 +1559,7 @@ async fn run_session(
     sync_viewer_lifecycle(&peer.throttle, &tasks.out_tx);
     let mut connected_notified = false;
     let mut touch_supported = false;
+    let mut ime_supported = false;
     let mut seen_dpi = HashSet::new();
     let mut dpi_ranges: BTreeMap<String, &'static [u16]> = BTreeMap::new();
     let mut fast_rtt = FastRtt::default();
@@ -1539,6 +1575,7 @@ async fn run_session(
     let mut consent = false;
     let mut paused = false;
     let mut hint = HINT_NONE;
+    let mut mic_events = crate::microphone::Events::new(&microphone, cb.as_ref(), token);
     let mut rejoin_since: Option<Instant> = None;
     let silence = tokio::time::sleep_until(last_heard + silence_limit(live, consent));
     tokio::pin!(silence);
@@ -1562,6 +1599,7 @@ async fn run_session(
             silence.as_mut().reset(due);
         }
         let ev = tokio::select! {
+            _ = microphone.changed() => { mic_events.publish(); continue; }
             m = tasks.inbound_rx.recv() => LoopEvent::Inbound(m),
             Some(m) = tasks.aux_rx.recv() => LoopEvent::Aux(m),
             m = ctrl_rx.recv() => LoopEvent::Outbound(m),
@@ -1587,7 +1625,13 @@ async fn run_session(
         let mut lost: Option<Rejoin> = None;
         let mut fresh = None;
         match ev {
+            // Only Microphone's connection-local queue can carry these messages.
+            LoopEvent::Outbound(Some(Msg::Microphone { .. } | Msg::MicrophoneState { .. })) => {}
             LoopEvent::Outbound(Some(Msg::TouchFrame(_))) if !touch_supported => {}
+            // A stale capability can never lose the real up or send a new tag to an old host.
+            LoopEvent::Outbound(Some(Msg::ImeTapUp { seq })) if !ime_supported || seq == 0 => {
+                let _ = tasks.out_tx.send(Msg::MouseButton { button: 0, down: false });
+            }
             LoopEvent::Outbound(Some(Msg::Throttle { .. })) => {
                 sync_viewer_lifecycle(&peer.throttle, &tasks.out_tx);
             }
@@ -1650,10 +1694,7 @@ async fn run_session(
                     tr("正在切换到自动线路…", "Switching to automatic routing…")
                 });
 
-                // Manual route switches don't emit "connecting". Don't keep the previous
-                // host hint during the switch or on a fresh link that never sends one.
-                cb.on_relative_mouse(token, false);
-                cb.on_touch_capability(token, false);
+                mic_events.reset();
                 tasks.abort_all();
                 reset_takeover_ui(cb.as_ref(), token, &mut hint);
                 conn.close(0u32.into(), b"");
@@ -1704,6 +1745,7 @@ async fn run_session(
                 }
             }
             LoopEvent::Inbound(None) => {
+                mic_events.reset();
                 if fail_pending_display(&initial_display) {
                     tasks.abort_all();
                     let reason = conn.close_reason().as_ref().map(close_reason_text)
@@ -1743,12 +1785,24 @@ async fn run_session(
                 Msg::Paused { on } => {
                     paused = on;
                     if on {
+                        microphone.set(false);
                         cb.on_session_state(token, "paused", tr("正在尝试建立直连，画面已暂停…", "Video paused while trying a direct connection…"));
                     } else if connected_notified {
                         cb.on_session_state(token, "connected", "");
                     }
                 }
+                Msg::ImeTarget { seq, field } if was_inbound && ime_supported => cb.on_ime_target(token, seq, field),
+                Msg::MicrophoneState { stream, active } if was_inbound => {
+                    microphone.reply(stream, active, &conn);
+                    mic_events.publish();
+                }
                 Msg::Info { width, height, encoder, streaming: s } => {
+                    if was_inbound {
+                        microphone.advertise(s.microphone_supported && !s.host_mac, &tasks.out_tx);
+                        mic_events.publish();
+                        ime_supported = s.ime_supported && !s.host_mac;
+                        cb.on_ime_capability(token, ime_supported);
+                    }
                     touch_supported = s.multi_touch_supported;
                     cb.on_touch_capability(token, touch_supported);
                     cb.on_host_mac(token, s.host_mac);
@@ -1962,6 +2016,7 @@ async fn run_session(
         }
 
         if let Some(why) = lost {
+            mic_events.reset();
             tasks.abort_all();
             // Do not reuse a token and frame queue while that token is still proving
             // the initial display on the original connection.
@@ -2049,6 +2104,7 @@ async fn run_session(
         // ask its user first).
         connected_notified = false;
         touch_supported = false;
+        ime_supported = false;
     }
 
     if !cancel.load(Ordering::Relaxed) {
@@ -2069,6 +2125,11 @@ fn reset_takeover_ui(cb: &dyn Callback, token: u64, hint: &mut u8) {
         cb.on_hint(token, HINT_NONE as i32, "");
     }
     cb.on_cursor_pos(token, false, 0, 0);
+    // 手动换线和掉线重连都要退出旧主机的相对模式；新连接可能永远不会发关闭提示。
+    cb.on_relative_mouse(token, false);
+    cb.on_touch_capability(token, false);
+    cb.on_ime_capability(token, false);
+    cb.on_ime_target(token, 0, 0);
 }
 
 /// Throttle messages in the mobile command queue wake the writer; their
@@ -2112,6 +2173,7 @@ fn flush_takeover_ctrl(
             Msg::GamepadDriverInstall => {
                 dropped_gamepad_driver_install = true;
             }
+            Msg::Microphone { .. } | Msg::MicrophoneState { .. } => {}
             Msg::Audio(_) => resync_audio = true,
             Msg::Quality(_) => resync_quality = true,
             Msg::WatchWindows { .. } => resync_watch = true,
@@ -2791,6 +2853,9 @@ mod tests {
     struct RecordingCb {
         hints: Mutex<Vec<(u64, i32, String)>>,
         positions: Mutex<Vec<(u64, bool, i32, i32)>>,
+        relative_mouse: Mutex<Vec<(u64, bool)>>,
+        ime_targets: Mutex<Vec<(u64, u32, u32)>>,
+        audible_pcm: Mutex<Option<(u64, i32, i32, usize)>>,
         errors: Mutex<Vec<(u64, String)>>,
         driver_statuses: Mutex<Vec<(u64, i32, String)>>,
     }
@@ -2811,6 +2876,12 @@ mod tests {
         fn on_cursor_use(&self, _: u64, _: i32) {}
         fn on_cursor_hidden(&self, _: u64) {}
         fn on_cursor_meta(&self, _: u64, _: i32) {}
+        fn on_relative_mouse(&self, token: u64, active: bool) {
+            self.relative_mouse.lock().unwrap().push((token, active));
+        }
+        fn on_ime_target(&self, token: u64, seq: u32, field: u32) {
+            self.ime_targets.lock().unwrap().push((token, seq, field));
+        }
         fn on_cursor_pos(&self, token: u64, visible: bool, x: i32, y: i32) {
             self.positions.lock().unwrap().push((token, visible, x, y));
         }
@@ -2822,7 +2893,11 @@ mod tests {
         }
         fn on_vdisplay_pref(&self, _: u64, _: &str) {}
         fn on_audio_state(&self, _: u64, _: &str) {}
-        fn on_audio_pcm(&self, _: u64, _: i32, _: i32, _: &[u8]) {}
+        fn on_audio_pcm(&self, token: u64, rate: i32, channels: i32, data: &[u8]) {
+            if data.chunks_exact(2).any(|v| i16::from_le_bytes([v[0], v[1]]).unsigned_abs() > 100) {
+                *self.audible_pcm.lock().unwrap() = Some((token, rate, channels, data.len()));
+            }
+        }
         fn on_route_changed(&self, _: u64, _: bool) {}
         fn on_video_frame(&self, _: u64, _: i32, _: bool, _: i32, _: i32, _: i64, _: &[u8]) {}
     }
@@ -2944,6 +3019,107 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn microphone_loopback_requires_matching_ack_and_stops_on_background_and_disconnect() {
+        use rc_audio::{FRAME_SAMPLES, microphone::parse};
+        async fn control(recv: &mut RecvStream) -> (u32, bool) {
+            loop {
+                if let Msg::Microphone { stream, enabled } = read_msg(recv).await.unwrap() {
+                    return (stream, enabled);
+                }
+            }
+        }
+        let endpoint = || Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .relay_mode(iroh::RelayMode::Disabled)
+            .clear_ip_transports().bind_addr("127.0.0.1:0").unwrap();
+        let host = endpoint().alpns(vec![ALPN.to_vec()]).bind().await.unwrap();
+        let addr = host.bound_sockets()[0];
+        let lobby = endpoint().bind().await.unwrap();
+        let peer = test_peer(Arc::new(move || Some(lobby.clone())));
+        let (ready, ready_rx) = tokio::sync::oneshot::channel();
+        let cb = Arc::new(RecordingCb::default());
+        let session = ActiveSession::start(
+            peer.device_secret, host.id(), Arc::new(move || (vec![addr], vec![], vec![])),
+            peer.on_poisoned_addrs, 0, 0, 60, false, false, peer.lobby, peer.vdisplay,
+            peer.audio, peer.net, cb.clone(), WIN_WATCH_FULL,
+            99, 1, None, || {}, ready_rx,
+        );
+        ready.send(()).unwrap();
+        let info = |microphone_supported| Msg::Info {
+            width: 320, height: 200, encoder: "test".into(),
+            streaming: rc_proto::proto::Streaming { microphone_supported, ..Default::default() },
+        }.encode();
+        let ack = |stream, active| Msg::MicrophoneState { stream, active }.encode();
+        // 使用合成方波；两端都不打开音频设备。
+        let pcm: [i16; FRAME_SAMPLES] = std::array::from_fn(|i| if i % 120 < 60 { 8000 } else { -8000 });
+        tokio::time::timeout(Duration::from_secs(8), async {
+            let conn = host.accept().await.unwrap().await.unwrap();
+            let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+            assert!(matches!(read_msg(&mut recv).await.unwrap(), Msg::Hello { .. }));
+            send.write_all(&info(false)).await.unwrap();
+            send.write_all(&Msg::Ping { t_us: 99 }.encode()).await.unwrap();
+            while !matches!(read_msg(&mut recv).await.unwrap(), Msg::Pong { t_us: 99 }) {}
+            assert!(!session.set_microphone(true));
+            send.write_all(&info(true)).await.unwrap();
+            while session.microphone_state() != 1 { tokio::task::yield_now().await; }
+            assert!(session.set_microphone(true));
+            let (id, on) = control(&mut recv).await;
+            assert!(on && id != 0);
+            assert!(!session.push_microphone_pcm(&pcm));
+            send.write_all(&ack(id, false)).await.unwrap();
+            while session.microphone_state() != 1 { tokio::task::yield_now().await; }
+            assert!(session.set_microphone(true));
+            let (next, on) = control(&mut recv).await;
+            assert!(on && next != id);
+            send.write_all(&ack(id, true)).await.unwrap();
+            send.write_all(&Msg::Ping { t_us: 100 }.encode()).await.unwrap();
+            while !matches!(read_msg(&mut recv).await.unwrap(), Msg::Pong { t_us: 100 }) {}
+            assert_eq!(session.microphone_state(), 2);
+            send.write_all(&ack(next, true)).await.unwrap();
+            while session.microphone_state() != 3 { tokio::task::yield_now().await; }
+            // 主机用实际解码器验证上行，再以普通桌面音频格式回送同一帧。
+            // 仅收到控制 ACK 或能解析包头，不能证明双向音频链路工作。
+            let mut decoder = rc_audio::Decoder::new(1).unwrap();
+            let mut decoded = [0.0; FRAME_SAMPLES];
+            let mut audible = false;
+            for seq in 0..3u16 {
+                while !session.push_microphone_pcm(&pcm) { tokio::task::yield_now().await; }
+                let packet = loop {
+                    let datagram = conn.read_datagram().await.unwrap();
+                    if let Some(packet) = parse(&datagram, next) { break packet; }
+                };
+                assert_eq!(packet.seq, seq);
+                assert_eq!(decoder.decode(1, &packet.payload, &mut decoded).unwrap(), FRAME_SAMPLES);
+                assert!(decoded.iter().all(|sample| sample.is_finite()));
+                audible |= decoded.iter().any(|sample| sample.abs() > 0.01);
+                let mut downlink = vec![rc_stream::wire::T_AUDIO];
+                downlink.extend_from_slice(&seq.to_be_bytes());
+                downlink.push(1);
+                downlink.extend_from_slice(&packet.payload);
+                conn.send_datagram(downlink.into()).unwrap();
+            }
+            assert!(audible);
+            while cb.audible_pcm.lock().unwrap().is_none() { tokio::task::yield_now().await; }
+            assert_eq!(*cb.audible_pcm.lock().unwrap(), Some((99, 48_000, 1, FRAME_SAMPLES * 2)));
+            assert_eq!(session.microphone_state(), 3);
+            session.send(Msg::Throttle { fps: THROTTLE_AWAY });
+            assert!(!session.push_microphone_pcm(&pcm));
+            assert!(!session.set_microphone(true));
+            assert_eq!(control(&mut recv).await, (next, false));
+            session.send(Msg::Throttle { fps: 0 });
+            assert_eq!(session.microphone_state(), 1);
+            assert!(session.set_microphone(true));
+            let (last, _) = control(&mut recv).await;
+            send.write_all(&ack(last, true)).await.unwrap();
+            while session.microphone_state() != 3 { tokio::task::yield_now().await; }
+            conn.close(CLOSE_NOT_MET.into(), b"test finished");
+            while session.microphone_state() != 0 { tokio::task::yield_now().await; }
+            assert!(!session.push_microphone_pcm(&pcm));
+        }).await.unwrap();
+        session.close();
+        host.close().await;
+    }
+
+    #[tokio::test]
     async fn hevc_caps_follow_probe_and_fallback_only_restarts_once() {
         let host = Endpoint::builder(iroh::endpoint::presets::Minimal)
             .relay_mode(iroh::RelayMode::Disabled)
@@ -2970,6 +3146,8 @@ mod tests {
                     };
                     let offered = supported && attempt == 0;
                     assert_eq!(caps & CAN_HEVC != 0, offered);
+                    assert_eq!(caps & rc_proto::proto::CAN_RELATIVE_MOUSE != 0,
+                        cfg!(any(target_env = "ohos", target_os = "android")));
                     assert_eq!(vdisplay.rejoin, attempt != 0);
                     assert_eq!(session.fallback_to_h264(), offered);
                     assert!(!session.fallback_to_h264());
@@ -2986,6 +3164,54 @@ mod tests {
             }).await.unwrap();
             session.close();
         }
+        host.close().await;
+    }
+
+    #[tokio::test]
+    async fn ime_target_requires_info_and_preserves_legacy_mouse_up() {
+        let lobby = local_ep().await;
+        let peer = test_peer(Arc::new(move || Some(lobby.clone())));
+        let host = Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .relay_mode(iroh::RelayMode::Disabled)
+            .clear_ip_transports().bind_addr("127.0.0.1:0").unwrap()
+            .alpns(vec![ALPN.to_vec()]).bind().await.unwrap();
+        let addr = host.bound_sockets()[0];
+        let cb = Arc::new(RecordingCb::default());
+        let (ready, ready_rx) = tokio::sync::oneshot::channel();
+        let session = ActiveSession::start(
+            peer.device_secret, host.id(), Arc::new(move || (vec![addr], vec![], vec![])),
+            peer.on_poisoned_addrs, 0, 0, 60, false, false, peer.lobby, peer.vdisplay,
+            peer.audio, peer.net, cb.clone(), WIN_WATCH_FULL, 99, 1, None, || {}, ready_rx,
+        );
+        ready.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(8), async {
+            let conn = host.accept().await.unwrap().await.unwrap();
+            let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+            assert!(matches!(read_msg(&mut recv).await.unwrap(), Msg::Hello { .. }));
+            for (seq, enabled) in [(1, false), (2, true)] {
+                let info = Msg::Info { width: 1280, height: 720, encoder: "h264".into(),
+                    streaming: rc_proto::proto::Streaming { ime_supported: enabled, ..Default::default() } };
+                send.write_all(&info.encode()).await.unwrap();
+                // Control-stream barrier: this host's capabilities have reached the callback.
+                send.write_all(&Msg::Ping { t_us: 42 }.encode()).await.unwrap();
+                while read_msg(&mut recv).await.unwrap() != (Msg::Pong { t_us: 42 }) {}
+                session.send_input(Msg::ImeTapUp { seq });
+                loop {
+                    let msg = read_msg(&mut recv).await.unwrap();
+                    if matches!(msg, Msg::MouseButton { .. } | Msg::ImeTapUp { .. }) {
+                        assert_eq!(msg, if enabled { Msg::ImeTapUp { seq } } else { Msg::MouseButton { button: 0, down: false } });
+                        break;
+                    }
+                }
+                send.write_all(&Msg::ImeTarget { seq, field: 55 }.encode()).await.unwrap();
+            }
+            send.write_all(&Msg::ImeTarget { seq: 3, field: 0 }.encode()).await.unwrap();
+            send.write_all(&Msg::Ping { t_us: 77 }.encode()).await.unwrap();
+            while read_msg(&mut recv).await.unwrap() != (Msg::Pong { t_us: 77 }) {}
+            assert_eq!(*cb.ime_targets.lock().unwrap(), [(99, 2, 55), (99, 3, 0)]);
+            conn.close(CLOSE_NOT_MET.into(), b"test finished");
+        }).await.unwrap();
+        session.close();
         host.close().await;
     }
 
@@ -3033,6 +3259,8 @@ mod tests {
         ctrl_tx.send(Msg::MouseButton { button: 0, down: true }).unwrap();
         ctrl_tx.send(Msg::Key { scan: 0x1E, down: true }).unwrap();
         ctrl_tx.send(Msg::TextInput { text: "stale".into() }).unwrap();
+        ctrl_tx.send(Msg::Microphone { stream: 31, enabled: true }).unwrap();
+        ctrl_tx.send(Msg::ImeTapUp { seq: 19 }).unwrap();
         ctrl_tx.send(Msg::VirtualDisplayCreate { width: 1920, height: 1080, hz: 60, dpi_percent: 100, auto: false }).unwrap();
         ctrl_tx.send(Msg::VirtualDisplayDriverInstall).unwrap();
         ctrl_tx.send(Msg::SetMonitorDpi { monitor_id: "screen".into(), dpi_percent: 150 }).unwrap();
@@ -3051,6 +3279,8 @@ mod tests {
         reset_takeover_ui(cb.as_ref(), 99, &mut hint);
         assert_eq!(rec.hints.lock().unwrap().len(), 1);
         assert_eq!(rec.positions.lock().unwrap().as_slice(), &[(99, false, 0, 0); 2]);
+        assert_eq!(rec.relative_mouse.lock().unwrap().as_slice(), &[(99, false); 2]);
+        assert_eq!(rec.ime_targets.lock().unwrap().as_slice(), &[(99, 0, 0); 2]);
 
         flush_takeover_ctrl(&mut ctrl_rx, &peer, &out_tx, &cb, 99);
 
@@ -3059,7 +3289,7 @@ mod tests {
             sent.push(m);
         }
         assert!(!sent.iter().any(|m| matches!(m, Msg::MouseDelta { .. } | Msg::MouseButton { .. } | Msg::Key { .. } | Msg::TextInput { .. } | Msg::InputTick { .. } | Msg::VirtualDisplayCreate { .. } | Msg::VirtualDisplayDriverInstall | Msg::SetMonitorDpi { .. })));
-        assert!(!sent.iter().any(|m| matches!(m, Msg::ReleaseAll)));
+        assert!(!sent.iter().any(|m| matches!(m, Msg::ReleaseAll | Msg::ImeTapUp { .. } | Msg::Microphone { .. })));
         assert!(sent.iter().any(|m| matches!(m, Msg::Audio(a) if a.channels == 1 && a.host_volume == 55)));
         assert!(sent.iter().any(|m| matches!(m, Msg::Quality(q) if q.short == 1080)));
         assert!(sent.iter().any(|m| matches!(m, Msg::WatchWindows { mode: 1 })));

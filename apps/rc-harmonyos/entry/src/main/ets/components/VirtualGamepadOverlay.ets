@@ -1,4 +1,5 @@
 import * as core from 'libentry.so';
+import { InputWindow } from '../InputWindow';
 import {
   GP_A,
   GP_B,
@@ -24,9 +25,13 @@ struct VirtualStick {
   @State private knobY: number = 0;
   private lastIx: number = 0;
   private lastIy: number = 0;
+  private finger: number = -1;
 
   private handleTouch(event: TouchEvent): void {
-    if (event.type === TouchType.Up || event.type === TouchType.Cancel || event.touches.length === 0) {
+    if (event.type === TouchType.Cancel || event.type === TouchType.Up) {
+      if (event.type === TouchType.Up && event.changedTouches.length > 0 &&
+        !event.changedTouches.some((p: TouchObject) => p.id === this.finger)) return;
+      this.finger = -1;
       if (this.lastIx !== 0 || this.lastIy !== 0) {
         this.lastIx = 0;
         this.lastIy = 0;
@@ -36,7 +41,12 @@ struct VirtualStick {
       }
       return;
     }
-    const p = event.touches[0];
+    if (event.type === TouchType.Down && this.finger < 0 && event.changedTouches.length > 0) {
+      this.finger = event.changedTouches[0].id;
+    }
+    if (this.finger < 0) return;
+    const p = event.touches.find((point: TouchObject) => point.id === this.finger);
+    if (!p) return;
     const half = this.stickSize / 2;
     const dx = Math.max(-1, Math.min(1, (p.x - half) / half));
     const dy = Math.max(-1, Math.min(1, -(p.y - half) / half));
@@ -83,16 +93,45 @@ export struct VirtualGamepadOverlay {
   private ly: number = 0;
   private rx: number = 0;
   private ry: number = 0;
+  private inputWindow: InputWindow = new InputWindow();
+  private attached: boolean = false;
+  @State private active: boolean = true;
+
+  aboutToAppear(): void {
+    this.inputWindow.watch(this.getUIContext().getWindowName(), (active: boolean) => {
+      this.active = active;
+      if (active) return;
+      this.detach();
+      this.buttons = 0;
+      this.lt = 0;
+      this.rt = 0;
+      this.lx = 0;
+      this.ly = 0;
+      this.rx = 0;
+      this.ry = 0;
+    });
+  }
 
   aboutToDisappear(): void {
+    this.inputWindow.close();
+    this.detach();
+  }
+
+  private detach(): void {
+    // An unused overlay must not unplug a newly active physical controller.
+    if (!this.attached) return;
+    this.attached = false;
     core.sendGamepadState(0, 0, 0, 0, 0, 0, 0, 0, 0);
   }
 
   private emit(): void {
+    if (!this.inputWindow.active) return;
+    this.attached = true;
     core.sendGamepadState(0, 1, this.buttons, this.lt, this.rt, this.lx, this.ly, this.rx, this.ry);
   }
 
   private setBit(mask: number, down: boolean): void {
+    if (!this.inputWindow.active) return;
     const next = down ? (this.buttons | mask) : (this.buttons & ~mask);
     if (next !== this.buttons) {
       this.buttons = next;
@@ -101,14 +140,14 @@ export struct VirtualGamepadOverlay {
   }
 
   private onLeftStickMove(ix: number, iy: number): void {
-    if (this.lx === ix && this.ly === iy) return;
+    if (!this.inputWindow.active || (this.lx === ix && this.ly === iy)) return;
     this.lx = ix;
     this.ly = iy;
     this.emit();
   }
 
   private onRightStickMove(ix: number, iy: number): void {
-    if (this.rx === ix && this.ry === iy) return;
+    if (!this.inputWindow.active || (this.rx === ix && this.ry === iy)) return;
     this.rx = ix;
     this.ry = iy;
     this.emit();
@@ -146,7 +185,7 @@ export struct VirtualGamepadOverlay {
       .border({ width: 1, color: '#55FFFFFF' })
       .onTouch((e: TouchEvent) => {
         const val = e.type === TouchType.Down ? 255 : (e.type === TouchType.Up || e.type === TouchType.Cancel ? 0 : -1);
-        if (val < 0) return;
+        if (val < 0 || !this.inputWindow.active) return;
         if (isLeft) {
           if (this.lt === val) return;
           this.lt = val;
@@ -158,86 +197,97 @@ export struct VirtualGamepadOverlay {
       })
   }
 
+  @Builder
+  shoulders() {
+    // Top bumpers & triggers + close
+    Row() {
+      Row({ space: 8 }) {
+        this.triggerBtn('LT', true)
+        this.padBtn('LB', GP_LB, 54, 34)
+      }
+      Blank()
+      Row({ space: 8 }) {
+        this.padBtn('Back', GP_BACK, 48, 30)
+        this.padBtn('◎', GP_GUIDE, 34, 30)
+        this.padBtn('Start', GP_START, 48, 30)
+        Button({ type: ButtonType.Circle }) {
+          SymbolGlyph($r('sys.symbol.xmark'))
+            .fontSize(12)
+            .fontColor(['#F5F5F7'])
+        }
+        .width(30)
+        .height(30)
+        .backgroundColor('#99FF453A')
+        .onClick(() => { this.onClose(); })
+      }
+      Blank()
+      Row({ space: 8 }) {
+        this.padBtn('RB', GP_RB, 54, 34)
+        this.triggerBtn('RT', false)
+      }
+    }
+    .width('100%')
+    .padding({ left: 16, right: 16, top: 54 })
+    .position({ x: 0, y: 0 })
+  }
+
+  @Builder
+  sticks() {
+    // Bottom sticks, D-Pad & ABXY
+    Row() {
+      Column({ space: 12 }) {
+        // D-Pad
+        Column({ space: 4 }) {
+          this.padBtn('▲', GP_DPAD_UP, 40, 34)
+          Row({ space: 28 }) {
+            this.padBtn('◀', GP_DPAD_LEFT, 40, 34)
+            this.padBtn('▶', GP_DPAD_RIGHT, 40, 34)
+          }
+          this.padBtn('▼', GP_DPAD_DOWN, 40, 34)
+        }
+        .alignItems(HorizontalAlign.Center)
+
+        // Left Stick
+        VirtualStick({
+          stickSize: 108,
+          onStickMove: (ix: number, iy: number) => { this.onLeftStickMove(ix, iy); },
+        })
+      }
+      .alignItems(HorizontalAlign.Center)
+
+      Blank()
+
+      Column({ space: 12 }) {
+        // ABXY
+        Column({ space: 4 }) {
+          this.padBtn('Y', GP_Y, 44, 44)
+          Row({ space: 36 }) {
+            this.padBtn('X', GP_X, 44, 44)
+            this.padBtn('B', GP_B, 44, 44)
+          }
+          this.padBtn('A', GP_A, 44, 44)
+        }
+        .alignItems(HorizontalAlign.Center)
+
+        // Right Stick
+        VirtualStick({
+          stickSize: 108,
+          onStickMove: (ix: number, iy: number) => { this.onRightStickMove(ix, iy); },
+        })
+      }
+      .alignItems(HorizontalAlign.Center)
+    }
+    .width('100%')
+    .padding({ left: 22, right: 22, bottom: 26 })
+    .alignItems(VerticalAlign.Bottom)
+  }
+
   build() {
     Stack({ alignContent: Alignment.Bottom }) {
-      // Top bumpers & triggers + close
-      Row() {
-        Row({ space: 8 }) {
-          this.triggerBtn('LT', true)
-          this.padBtn('LB', GP_LB, 54, 34)
-        }
-        Blank()
-        Row({ space: 8 }) {
-          this.padBtn('Back', GP_BACK, 48, 30)
-          this.padBtn('◎', GP_GUIDE, 34, 30)
-          this.padBtn('Start', GP_START, 48, 30)
-          Button({ type: ButtonType.Circle }) {
-            SymbolGlyph($r('sys.symbol.xmark'))
-              .fontSize(12)
-              .fontColor(['#F5F5F7'])
-          }
-          .width(30)
-          .height(30)
-          .backgroundColor('#99FF453A')
-          .onClick(() => { this.onClose(); })
-        }
-        Blank()
-        Row({ space: 8 }) {
-          this.padBtn('RB', GP_RB, 54, 34)
-          this.triggerBtn('RT', false)
-        }
+      if (this.active) {
+        this.shoulders()
+        this.sticks()
       }
-      .width('100%')
-      .padding({ left: 16, right: 16, top: 54 })
-      .position({ x: 0, y: 0 })
-
-      // Bottom sticks, D-Pad & ABXY
-      Row() {
-        Column({ space: 12 }) {
-          // D-Pad
-          Column({ space: 4 }) {
-            this.padBtn('▲', GP_DPAD_UP, 40, 34)
-            Row({ space: 28 }) {
-              this.padBtn('◀', GP_DPAD_LEFT, 40, 34)
-              this.padBtn('▶', GP_DPAD_RIGHT, 40, 34)
-            }
-            this.padBtn('▼', GP_DPAD_DOWN, 40, 34)
-          }
-          .alignItems(HorizontalAlign.Center)
-
-          // Left Stick
-          VirtualStick({
-            stickSize: 108,
-            onStickMove: (ix: number, iy: number) => { this.onLeftStickMove(ix, iy); },
-          })
-        }
-        .alignItems(HorizontalAlign.Center)
-
-        Blank()
-
-        Column({ space: 12 }) {
-          // ABXY
-          Column({ space: 4 }) {
-            this.padBtn('Y', GP_Y, 44, 44)
-            Row({ space: 36 }) {
-              this.padBtn('X', GP_X, 44, 44)
-              this.padBtn('B', GP_B, 44, 44)
-            }
-            this.padBtn('A', GP_A, 44, 44)
-          }
-          .alignItems(HorizontalAlign.Center)
-
-          // Right Stick
-          VirtualStick({
-            stickSize: 108,
-            onStickMove: (ix: number, iy: number) => { this.onRightStickMove(ix, iy); },
-          })
-        }
-        .alignItems(HorizontalAlign.Center)
-      }
-      .width('100%')
-      .padding({ left: 22, right: 22, bottom: 26 })
-      .alignItems(VerticalAlign.Bottom)
     }
     .width('100%')
     .height('100%')

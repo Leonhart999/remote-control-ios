@@ -43,18 +43,43 @@ import { localizeNativeMessage, RcStrings, stringsFor } from '../Strings';
 import { DarkRcPalette } from '../Theme';
 import { copyPlainText } from '../UiHelpers';
 import { StatusDot } from './AmbientBackdrop';
-import { Desktop } from './Desktop';
+import { abilityAccessCtrl, common } from '@kit.AbilityKit';
+import { PreviewWindow } from '../PreviewWindow';
+import { tableHeight } from '../PlatformPolicy';
+import { FoldPad } from './FoldPad';
+import { InputWindow } from '../InputWindow';
+import { LocalAuth } from '../LocalAuth';
+import { Desktop, VideoSurface } from './Desktop';
 import { HubView } from './HubView';
 import { KeyBar } from './KeyBar';
+import { AutoIme, ImeAction } from '../Keyboard';
 import { SessionControlCenter } from './SessionControlCenter';
 import { VirtualGamepadOverlay } from './VirtualGamepadOverlay';
 import { VirtualKbmOverlay } from './VirtualKbmOverlay';
+
+PersistentStorage.persistProp('autoImeOnTap', true);
 
 @Component
 export struct Session {
   hostId: string = '';
   hostName: string = '';
   @Prop @Watch('onVisibleChange') visible: boolean = true;
+  @Prop @Watch('onCover') covered: boolean = false;
+  onConnected: (active: boolean) => void = () => {};
+  onPip: (active: boolean) => void = () => {};
+  private surface: VideoSurface = new VideoSurface();
+  private preview: PreviewWindow = new PreviewWindow();
+  @State private pip: boolean = false;
+  @State private lowerHeight: number = 0;
+  @State private hinge: number = 0;
+  private areaWidth: number = 0;
+  @State private areaHeight: number = 0;
+  private areaY: number = 0;
+  private foldChanged = (): void => { this.syncFold(); };
+  @State private micState: number = 0;
+  @State private authorizing: boolean = false;
+  private micEpoch: number = 0;
+  private micPoll: number = 0;
   @Prop isEn: boolean = false;
   @Prop defaultTouchMode: TouchMode = 'trackpad';
   @Prop feedbackPrefs: FeedbackPrefs = defaultFeedbackPrefs();
@@ -106,6 +131,12 @@ export struct Session {
   @State private orientation: FullscreenOrientation = 'auto';
   @State private showKeyBar: boolean = false;
   @State private showIme: boolean = false;
+  @StorageLink('autoImeOnTap') private autoImeOnTap: boolean = true;
+  @State private imeSupported: boolean = false;
+  @State private keyboardRelease: number = 0;
+  private autoIme: AutoIme = new AutoIme();
+  private fullKeyboard: boolean = false;
+  private modifiersHeld: boolean = false;
   @State private showControlCenter: boolean = false;
   @State private showVirtualGamepad: boolean = false;
   @State private showVirtualKbm: boolean = false;
@@ -117,7 +148,7 @@ export struct Session {
   @State private unlockDismissed: boolean = false;
   @State private unlockSecret: string = '';
   @State private unlockIsPin: boolean = true;
-  @State private unlockRemember: boolean = true;
+  @State private unlockRemember: boolean = false;
   @State private unlockAuto: boolean = false;
 
   @State private phoneSpec: PhoneDisplaySpec = { width: 1920, height: 1080, hz: 60 };
@@ -129,6 +160,17 @@ export struct Session {
   private clipDeduper: ClipboardDeduper = new ClipboardDeduper();
   private latestStats: LiveStats = { fps: 0, kbps: 0, rttMs: 0, pathKind: '' };
   private autoUnlockAttempted: boolean = false;
+  @StorageProp('liveGlass') private liveGlass: boolean = true;
+  @StorageProp('verifyUnlock') private verifyUnlock: boolean = false;
+  private localAuth: LocalAuth = new LocalAuth();
+  private sessionWindow: InputWindow = new InputWindow();
+  @State private focused: boolean = true;
+  private unlockEpoch: number = 0;
+  private pendingSave: string = '';
+  private pendingPin: boolean = false;
+  private pendingAuto: boolean = false;
+  private saveExpiry: number = -1;
+  @State private submitting: boolean = false;
   private disposed: boolean = false;
   private timer: number = -1;
   private noticeTimer: number = -1;
@@ -143,6 +185,17 @@ export struct Session {
     this.clipDeduper.enabled = this.autoClipboardSync;
     this.status = this.s().sessionConnecting;
     this.loadPhoneSpec();
+    this.sessionWindow.watch(this.getUIContext().getWindowName(), (active: boolean) => {
+      if (this.disposed) return;
+      this.focused = active;
+      if (active) return;
+      this.resetKeyboard();
+      this.clearPendingUnlock();
+      this.unlockSecret = '';
+      if (!this.authorizing) this.stopMic();
+      core.release();
+    });
+    try { if (display.isFoldable()) display.on('foldStatusChange', this.foldChanged); } catch {}
     this.setKeepScreenOn(true);
     core.setWatchWindows(2);
     this.syncPolling();
@@ -150,6 +203,14 @@ export struct Session {
 
   aboutToDisappear(): void {
     this.disposed = true;
+    this.sessionWindow.close();
+    this.stopMic();
+    this.preview.close();
+    try { display.off('foldStatusChange', this.foldChanged); } catch {}
+    this.localAuth.cancel();
+    this.unlockEpoch++;
+    this.clearPendingUnlock();
+    this.unlockSecret = '';
     clearInterval(this.timer);
     clearTimeout(this.noticeTimer);
     clearTimeout(this.assetRevTimer);
@@ -159,6 +220,127 @@ export struct Session {
     this.applyOrientation('auto');
     this.releasePixelMaps();
     this.incomingClipboard = '';
+  }
+
+  private onCover(): void {
+    if (this.covered) {
+      this.resetKeyboard();
+      this.stopMic();
+      this.localAuth.cancel();
+      this.unlockEpoch++;
+      this.clearPendingUnlock();
+      this.unlockSecret = '';
+      this.preview.close();
+      core.release();
+    }
+  }
+
+  private stopMic(): void {
+    this.micEpoch++;
+    this.authorizing = false;
+    core.stopMicrophone();
+    this.micState = 0;
+  }
+
+  private async toggleMic(): Promise<void> {
+    if (this.micState >= 2 || this.authorizing) { this.stopMic(); return; }
+    const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    if (!ctx || this.micState !== 1 || !this.visible || !this.focused || !this.hasPicture || this.pip || this.remoteLocked || this.covered) return;
+    this.authorizing = true;
+    const epoch = ++this.micEpoch;
+    const captureEpoch = AppStorage.get<number>('captureEpoch') || 0;
+    try {
+      const result = await abilityAccessCtrl.createAtManager().requestPermissionsFromUser(ctx, ['ohos.permission.MICROPHONE']);
+      if (epoch !== this.micEpoch || this.disposed || !this.connected || !this.hasPicture || !this.visible || this.remoteLocked ||
+        captureEpoch !== (AppStorage.get<number>('captureEpoch') || 0) ||
+        this.viewMode !== 'fullscreen' || this.pip || this.covered) return;
+      if (result.authResults[0] !== 0 || !this.focused || !core.requestMicrophone()) throw new Error('unavailable');
+      this.micState = 2;
+    } catch {
+      if (epoch === this.micEpoch) this.showNotice(this.isEn ? 'Microphone unavailable or permission denied' : '麦克风不可用或未授权');
+    } finally { if (epoch === this.micEpoch) this.authorizing = false; }
+  }
+
+  private syncFold(): void {
+    let lower = 0;
+    let gap = 0;
+    try {
+      if (display.isFoldable() && display.getFoldStatus() === display.FoldStatus.FOLD_STATUS_HALF_FOLDED) {
+        const screen = display.getDefaultDisplaySync();
+        const rects = display.getCurrentFoldCreaseRegion().creaseRects;
+        const density = screen.densityPixels;
+        if (rects.length === 1 && density > 0 && Math.abs(this.areaHeight - screen.height / density) < 90) {
+          const rect = rects[0];
+          gap = Math.ceil(rect.height / density);
+          lower = tableHeight(this.areaHeight, this.areaWidth, rect.top / density - this.areaY, rect.width / density, gap);
+        }
+      }
+    } catch {}
+    if ((lower > 0) !== (this.lowerHeight > 0)) {
+      this.resetKeyboard();
+      if (this.viewMode === 'fullscreen') core.release();
+    }
+    this.lowerHeight = lower;
+    this.hinge = lower ? gap : 0;
+  }
+
+  private startPip(): void {
+    const ctx = this.getUIContext().getHostContext();
+    if (!ctx || !this.visible || !this.hasPicture || !this.connected || this.remoteLocked || this.covered) return;
+    this.stopMic();
+    this.resetKeyboard();
+    this.showControlCenter = false;
+    core.release();
+    this.preview.start(ctx, this.surface, this.aspect, (active: boolean) => {
+      if (this.disposed) return;
+      if (active) {
+        this.stopMic();
+        this.resetKeyboard();
+        this.showControlCenter = false;
+        core.release();
+      }
+      this.pip = active;
+      this.onPip(active);
+      if (!this.visible) this.syncPolling();
+    }, () => { if (!this.disposed) this.showNotice(this.isEn ? 'Picture in picture unavailable' : '画中画暂不可用'); });
+  }
+
+  private inputAllowed(): boolean {
+    return this.visible && this.focused && this.connected && this.hasPicture && !this.pip && !this.covered && !this.showControlCenter &&
+      !(this.remoteLocked && this.canRemoteUnlock && !this.unlockDismissed);
+  }
+
+  private resetKeyboard(): void {
+    this.autoIme.reset();
+    this.fullKeyboard = false;
+    this.modifiersHeld = false;
+    this.showIme = false;
+    this.showKeyBar = false;
+  }
+
+  private canProbeIme(): boolean {
+    return !this.disposed && this.viewMode === 'fullscreen' && this.inputAllowed() && this.imeSupported &&
+      this.autoImeOnTap && !this.remoteLocked && !this.privacyScreen && !this.relativeMouse && !this.hostMac &&
+      !this.showVirtualGamepad && !this.showVirtualKbm && !this.fullKeyboard && !this.modifiersHeld;
+  }
+
+  private tapUp(): void {
+    const seq = this.autoIme.tap(Date.now(), this.canProbeIme(), this.showIme);
+    if (seq) core.imeTapUp(seq);
+    else core.button(0, false);
+  }
+
+  private applyIme(action: ImeAction): void {
+    if (action === 'none') return;
+    this.showIme = action === 'open';
+    if (action === 'open') this.showKeyBar = true;
+    if (action === 'close') this.showKeyBar = false;
+  }
+
+  private toggleIme(): void {
+    this.autoIme.manual();
+    this.showKeyBar = true;
+    this.showIme = !this.showIme;
   }
 
   private scheduleAssetRevision(): void {
@@ -203,8 +385,14 @@ export struct Session {
 
   private onVisibleChange(): void {
     if (!this.visible) {
+      this.resetKeyboard();
+      this.stopMic();
+      this.unlockEpoch++;
+      this.localAuth.cancel();
+      this.clearPendingUnlock();
+      this.unlockSecret = '';
       core.release();
-    } else if (this.connected && this.autoClipboardSync) {
+    } else if (this.connected && !this.covered && !this.pip && this.autoClipboardSync) {
       this.pushLocalClipboard(false);
     }
     this.syncPolling();
@@ -213,9 +401,9 @@ export struct Session {
   private syncPolling(): void {
     clearInterval(this.timer);
     this.timer = -1;
-    if (!this.visible) return;
+    if (this.disposed || (!this.visible && !this.pip)) return;
+    this.timer = setInterval(() => { this.refresh(); }, this.visible ? 40 : 250);
     this.refresh();
-    this.timer = setInterval(() => { this.refresh(); }, 40);
   }
 
   private setKeepScreenOn(keepOn: boolean): void {
@@ -267,11 +455,12 @@ export struct Session {
   }
 
   private backToHub(): void {
+    this.preview.close();
+    this.stopMic();
     triggerHaptic(this.feedbackPrefs.uiHaptic, false);
     core.release();
     this.showControlCenter = false;
-    this.showKeyBar = false;
-    this.showIme = false;
+    this.resetKeyboard();
     this.showVirtualGamepad = false;
     this.showVirtualKbm = false;
     this.viewMode = 'hub';
@@ -293,9 +482,18 @@ export struct Session {
     core.setQuality(fitW, fitH, shortSide, fps, kbps, next.yuv444, autoFps);
   }
 
+  private canSyncClipboard(): boolean {
+    return !this.disposed && this.visible && this.focused && !this.pip && !this.covered && !this.remoteLocked && this.connected;
+  }
+
   private async pushLocalClipboard(manual: boolean): Promise<void> {
+    if (!this.canSyncClipboard()) return;
     const text = await readLocalClipboardText();
-    if (!text) return;
+    if (!this.canSyncClipboard()) return;
+    if (!text) {
+      if (manual) this.showNotice(this.isEn ? 'Clipboard empty or unavailable' : '剪贴板为空或不可读');
+      return;
+    }
     const key = `txt:${text}`;
     if (this.clipDeduper.shouldSendLocal(key, manual)) {
       core.clipboard(text);
@@ -315,66 +513,145 @@ export struct Session {
   }
 
   private handleLockState(locked: boolean, canUnlock: boolean): void {
+    if (locked) { this.stopMic(); this.preview.close(); }
     const wasLocked = this.remoteLocked;
-    if (this.remoteLocked !== locked) this.remoteLocked = locked;
+    if (this.remoteLocked !== locked) {
+      this.resetKeyboard();
+      this.remoteLocked = locked;
+    }
     if (this.canRemoteUnlock !== canUnlock) this.canRemoteUnlock = canUnlock;
-    if (!locked) {
+    if (!locked || !canUnlock) {
+      this.unlockEpoch++;
+      this.unlockSecret = '';
+      this.localAuth.cancel();
       this.autoUnlockAttempted = false;
       if (this.unlockDismissed) this.unlockDismissed = false;
       return;
     }
-    if (!wasLocked && this.unlockDismissed) {
+    if (!wasLocked) {
       this.unlockDismissed = false;
+      this.unlockRemember = false;
+      this.unlockAuto = false;
     }
-    if (canUnlock && !this.autoUnlockAttempted) {
-      const context = this.getUIContext().getHostContext();
-      if (context && this.hostId) {
-        const saved = UnlockVault.get(context, this.hostId);
-        if (saved && saved.autoUnlock && saved.secret) {
-          this.autoUnlockAttempted = true;
-          core.sendUnlock(saved.secret, saved.isPin, true);
-        } else if (saved) {
-          this.unlockIsPin = saved.isPin;
-          this.unlockAuto = saved.autoUnlock;
-        }
+    if (this.visible && this.focused && !this.covered && !this.pip && !this.autoUnlockAttempted && !this.unlockDismissed && !this.submitting) {
+      this.autoUnlockAttempted = true;
+      this.trySavedUnlock(++this.unlockEpoch);
+    }
+  }
+
+  private async trySavedUnlock(epoch: number): Promise<void> {
+    const ctx = this.getUIContext().getHostContext();
+    const host = this.hostId;
+    if (!ctx || !host) return;
+    try {
+      if (this.verifyUnlock) {
+        const meta = await UnlockVault.listMeta(ctx);
+        if (!meta.some(item => item.hostId === host && item.autoUnlock) || epoch !== this.unlockEpoch || this.disposed ||
+          !this.visible || !this.focused || this.covered || this.pip || this.unlockDismissed || this.unlockSecret ||
+          !await this.localAuth.confirm(this.isEn)) return;
       }
+      if (epoch !== this.unlockEpoch || this.disposed) return;
+      const saved = await UnlockVault.get(ctx, host);
+      if (!saved || this.disposed || !this.visible || !this.focused || this.covered || this.pip || !this.connected || !this.remoteLocked || !this.canRemoteUnlock ||
+        epoch !== this.unlockEpoch || this.hostId !== host || this.unlockDismissed || this.unlockSecret || this.submitting) return;
+      this.unlockIsPin = saved.isPin;
+      if (saved.autoUnlock && saved.secret) {
+        this.awaitUnlockResult();
+        core.sendUnlock(saved.secret, saved.isPin, true);
+      }
+    } catch {
+      if (!this.disposed && epoch === this.unlockEpoch) this.showNotice(this.isEn ? 'Enter credentials manually' : '请手动输入解锁凭据');
     }
+  }
+
+  private clearPendingUnlock(): void {
+    clearTimeout(this.saveExpiry);
+    this.submitting = false;
+    this.pendingSave = '';
+  }
+
+  private awaitUnlockResult(): void {
+    this.submitting = true;
+    this.saveExpiry = setTimeout(() => this.clearPendingUnlock(), 15000);
+  }
+
+  private async finishUnlock(ok: boolean): Promise<void> {
+    const secret = this.pendingSave;
+    this.clearPendingUnlock();
+    if (!secret || !ok || this.disposed || !this.visible || !this.connected || this.covered || this.pip) return;
+    const ctx = this.getUIContext().getHostContext();
+    try {
+      if (ctx && await UnlockVault.save(ctx, this.hostId, secret, this.pendingPin, this.pendingAuto)) return;
+    } catch {}
+    if (!this.disposed) this.showNotice(this.isEn ? 'Could not save credentials' : '未能保存解锁凭据');
+  }
+
+  private dismissUnlock(): void {
+    this.unlockEpoch++;
+    this.unlockDismissed = true;
+    this.unlockSecret = '';
+    this.localAuth.cancel();
+    this.clearPendingUnlock();
   }
 
   private submitUnlock(): void {
     const secret = this.unlockSecret;
-    if (!secret) return;
-    const context = this.getUIContext().getHostContext();
-    if (context && this.hostId && this.unlockRemember) {
-      UnlockVault.save(context, this.hostId, secret, this.unlockIsPin, this.unlockAuto);
-    }
+    if (!secret || !this.hostId || this.submitting || !this.connected || !this.visible || !this.focused || !this.remoteLocked ||
+      !this.canRemoteUnlock || this.pip || this.covered || this.disposed) return;
+    this.unlockEpoch++;
+    this.localAuth.cancel();
+    this.pendingSave = this.unlockRemember ? secret : '';
+    this.pendingPin = this.unlockIsPin;
+    this.pendingAuto = this.unlockAuto;
+    this.awaitUnlockResult();
     core.sendUnlock(secret, this.unlockIsPin, false);
     this.unlockSecret = '';
   }
 
   private refresh(): void {
+    if (this.visible && this.focused && this.hasPicture && !this.pip && this.connected && this.viewMode === 'fullscreen' &&
+      !this.remoteLocked && !this.covered && (this.micState >= 2 || ++this.micPoll % 6 === 0)) {
+      const state = core.microphoneStatus();
+      if (state < 0) this.showNotice(this.isEn ? 'Remote microphone stopped' : '远端麦克风已停止');
+      if (this.micState !== state) this.micState = Math.max(0, state);
+    }
     const update = core.poll();
     if (!update) return;
     try {
       if (update.devices) this.lobbyChanged(update.devices);
-      if (update.filePending) this.onFilePendingUpdate(update.filePending);
-      if (update.fileTransfers) this.onFileTransfersUpdate(update.fileTransfers);
+      update.filePending?.forEach((json: string) => this.onFilePendingUpdate(json));
+      update.fileTransfers?.forEach((json: string) => this.onFileTransfersUpdate(json));
 
       if (update.state === 'error' || update.state === 'disconnected') {
+        this.resetKeyboard();
         clearInterval(this.timer);
         this.close(update.message || this.s().sessionDisconnected);
         return;
       }
-      if (this.hasPicture && !update.hasPicture) core.release();
+      if (this.hasPicture && !update.hasPicture) {
+        this.resetKeyboard();
+        this.stopMic();
+        core.release();
+      }
       if (this.hasPicture !== update.hasPicture) {
         this.hasPicture = update.hasPicture;
       }
 
       if (update.state) {
         const nextConnected = update.state === 'connected';
-        if (!nextConnected) core.release();
+        if (!nextConnected) {
+          this.resetKeyboard();
+          this.stopMic();
+          this.preview.close();
+          this.unlockEpoch++;
+          this.localAuth.cancel();
+          this.clearPendingUnlock();
+          this.unlockSecret = '';
+          core.release();
+        }
         if (this.connected !== nextConnected) {
           this.connected = nextConnected;
+          this.onConnected(nextConnected);
         }
         const nextStatus = update.message
           ? localizeNativeMessage(this.s(), update.message)
@@ -385,6 +662,7 @@ export struct Session {
       }
 
       if (update.width && update.height) {
+        this.preview.resize(update.width, update.height);
         const nextAspect = update.width / update.height;
         if (this.aspect !== nextAspect) {
           this.aspect = nextAspect;
@@ -433,6 +711,7 @@ export struct Session {
         this.monitors = parseMonitors(update.monitors);
         const nextMonitor = update.current ?? 0;
         if (this.currentMonitor !== nextMonitor) {
+          this.resetKeyboard();
           this.currentMonitor = nextMonitor;
         }
       }
@@ -530,7 +809,19 @@ export struct Session {
       if (update.lockState) {
         this.handleLockState(update.lockState.locked, update.lockState.canUnlock);
       }
+      if (update.imeSupported !== undefined) this.imeSupported = update.imeSupported;
+      if (update.imeTarget?.seq === 0) {
+        this.resetKeyboard();
+      } else if (this.fullKeyboard || this.modifiersHeld) {
+        this.autoIme.cancelTap();
+      } else if (!this.canProbeIme()) {
+        this.applyIme(this.autoIme.reset());
+      } else if (update.imeTarget) {
+        this.applyIme(this.autoIme.receive(update.imeTarget.seq, update.imeTarget.field, Date.now(), this.showKeyBar));
+      }
       if (update.unlockResult) {
+        // 主机报告原本就已解锁时，没有验证本次凭据，不能覆盖保险库。
+        this.finishUnlock(update.unlockResult.ok && update.unlockResult.reason === 0);
         if (update.unlockResult.ok) {
           this.showNotice(this.s().unlockSuccess);
         } else {
@@ -538,7 +829,7 @@ export struct Session {
         }
       }
 
-      if (update.clipboard) {
+      if (this.canSyncClipboard() && update.clipboard) {
         const key = `txt:${update.clipboard}`;
         if (this.autoClipboardSync && this.clipDeduper.shouldAcceptRemote(key)) {
           writeLocalClipboardText(update.clipboard);
@@ -546,7 +837,7 @@ export struct Session {
           this.incomingClipboard = update.clipboard;
         }
       }
-      if (update.clipboardImage && update.clipboardImage.byteLength > 0 && this.autoClipboardSync) {
+      if (this.canSyncClipboard() && update.clipboardImage && update.clipboardImage.byteLength > 0 && this.autoClipboardSync) {
         const imgKey = `img:${update.clipboardImage.byteLength}`;
         if (this.clipDeduper.shouldAcceptRemote(imgKey)) {
           writeLocalClipboardPng(update.clipboardImage);
@@ -563,6 +854,35 @@ export struct Session {
     if (this.hintCode === HINT_MAC_PERMISSION) return this.s().hintMacPermission;
     if (this.hintCode === HINT_ELEVATED) return this.s().hintElevated;
     return '';
+  }
+
+  @Builder
+  keyboardPanel() {
+    KeyBar({
+      startExpanded: this.lowerHeight > 0,
+      panelHeight: this.lowerHeight || this.areaHeight,
+      isEn: this.isEn,
+      hostMac: this.hostMac,
+      connected: this.inputAllowed(),
+      hasPicture: this.hasPicture,
+      showIme: this.showIme,
+      releaseRevision: this.keyboardRelease,
+      imeSupported: this.imeSupported,
+      autoImeOnTap: this.autoImeOnTap,
+      onToggleIme: () => { this.toggleIme(); },
+      onToggleAutoIme: () => {
+        this.autoImeOnTap = !this.autoImeOnTap;
+        this.applyIme(this.autoIme.reset());
+      },
+      onDismissIme: () => { this.applyIme(this.autoIme.dismiss()); },
+      onManual: () => { this.autoIme.manual(); },
+      onModifiers: (held: boolean) => { this.modifiersHeld = held; },
+      onFullKeyboard: (open: boolean) => {
+        this.fullKeyboard = open;
+        if (open) this.showIme = false;
+      },
+      onHaptic: () => { triggerHaptic(this.feedbackPrefs.keyboardWheelHaptic, false); },
+    })
   }
 
   @Builder
@@ -626,6 +946,7 @@ export struct Session {
         .padding({ left: 9, right: 9 })
         .onClick(() => {
           triggerHaptic(this.feedbackPrefs.uiHaptic, false);
+          this.autoIme.manual();
           this.showKeyBar = !this.showKeyBar;
           if (!this.showKeyBar) this.showIme = false;
         })
@@ -641,6 +962,7 @@ export struct Session {
       .backgroundColor('#24FFFFFF')
       .onClick(() => {
         triggerHaptic(this.feedbackPrefs.uiHaptic, false);
+        this.resetKeyboard();
         this.showControlCenter = true;
       })
 
@@ -657,7 +979,8 @@ export struct Session {
     }
     .width('100%')
     .padding({ left: 10, right: 10, top: 6, bottom: 6 })
-    .backgroundColor('#CC12141C')
+    .backgroundBlurStyle(this.liveGlass ? BlurStyle.COMPONENT_REGULAR : BlurStyle.NONE)
+    .backgroundColor(this.liveGlass ? '#AA12141C' : '#FF12141C')
     .border({ width: { bottom: 0.5 }, color: '#22FFFFFF' })
     .alignItems(VerticalAlign.Center)
   }
@@ -669,7 +992,7 @@ export struct Session {
         .width('100%')
         .height('100%')
         .backgroundColor('#A6000000')
-        .onClick(() => { this.unlockDismissed = true; })
+        .onClick(() => { this.dismissUnlock(); })
 
       Column({ space: 12 }) {
         Row() {
@@ -686,7 +1009,7 @@ export struct Session {
           .width(28)
           .height(28)
           .backgroundColor('#1FFFFFFF')
-          .onClick(() => { this.unlockDismissed = true; })
+          .onClick(() => { this.dismissUnlock(); })
         }
         .width('100%')
 
@@ -750,7 +1073,7 @@ export struct Session {
           .fontColor('#141519')
           .backgroundColor('#30D158')
           .borderRadius(21)
-          .enabled(this.unlockSecret.length > 0)
+          .enabled(!this.submitting && this.unlockSecret.length > 0)
           .onClick(() => { this.submitUnlock(); })
       }
       .width('88%')
@@ -833,6 +1156,7 @@ export struct Session {
 
           Stack({ alignContent: Alignment.TopStart }) {
             Desktop({
+              controller: this.surface,
               aspect: this.aspect,
               cursorX: this.cursorX,
               cursorY: this.cursorY,
@@ -841,18 +1165,35 @@ export struct Session {
               cursorRevision: this.cursorRevision,
               cursorBitmaps: this.cursorBitmaps,
               cursorMetas: this.cursorMetas,
-              interactive: this.connected && this.hasPicture && !this.showVirtualGamepad && !this.showVirtualKbm,
+              interactive: this.inputAllowed() && !this.showVirtualGamepad && !this.showVirtualKbm,
               touchMode: this.touchMode,
               nativeMultiTouch: this.nativeMultiTouch,
               relativeMouse: this.relativeMouse,
               feedbackPrefs: this.feedbackPrefs,
               isEn: this.isEn,
-              onToggleIme: () => {
-                this.showKeyBar = true;
-                this.showIme = !this.showIme;
+              imeOpen: this.showIme,
+              onTapUp: () => { this.tapUp(); },
+              onCancelImeTap: () => { this.autoIme.cancelTap(); },
+              onInputReleased: () => {
+                this.autoIme.cancelTap();
+                if (this.modifiersHeld && !this.disposed) {
+                  this.modifiersHeld = false;
+                  this.keyboardRelease++;
+                }
               },
+              onToggleIme: () => { this.toggleIme(); },
             })
 
+            if (this.pip) {
+              Button(this.isEn ? 'Return from picture in picture' : '退出画中画')
+                .margin(16).onClick(() => { this.preview.close(); })
+            }
+            if (this.micState >= 2) {
+              Button(this.micState === 3 ? (this.isEn ? 'Mic live · Stop' : '麦克风传输中 · 停止') : (this.isEn ? 'Connecting mic · Cancel' : '正在连接麦克风 · 取消'))
+                .id('stop-microphone').zIndex(5).height(40).fontSize(14).fontColor(Color.White)
+                .backgroundColor('#C52236').margin({ left: 10, top: this.quality.showStatsHud ? 42 : 10 })
+                .onClick(() => { this.stopMic(); })
+            }
             if (this.quality.showStatsHud && this.connected) {
               Text(`${this.stats.fps} fps · ${(this.stats.kbps / 1000).toFixed(1)} Mbps · ${this.stats.rttMs} ms · ${this.stats.pathKind || '—'}`)
                 .fontSize(11)
@@ -865,7 +1206,7 @@ export struct Session {
                 .hitTestBehavior(HitTestMode.None)
             }
 
-            if (this.showVirtualGamepad) {
+            if (this.showVirtualGamepad && this.inputAllowed()) {
               VirtualGamepadOverlay({
                 onClose: () => { this.showVirtualGamepad = false; },
               })
@@ -873,6 +1214,7 @@ export struct Session {
 
             if (this.showVirtualKbm) {
               VirtualKbmOverlay({
+                active: this.inputAllowed() && !this.remoteLocked && !this.showIme,
                 isEn: this.isEn,
                 onClose: () => { this.showVirtualKbm = false; },
               })
@@ -881,16 +1223,22 @@ export struct Session {
           .layoutWeight(1)
           .width('100%')
 
-          if (this.showKeyBar) {
-            KeyBar({
-              isEn: this.isEn,
-              hostMac: this.hostMac,
-              connected: this.connected,
-              hasPicture: this.hasPicture,
-              showIme: this.showIme,
-              onToggleIme: () => { this.showIme = !this.showIme; },
-              onHaptic: () => { triggerHaptic(this.feedbackPrefs.keyboardWheelHaptic, false); },
-            })
+          if (this.lowerHeight > 0 && !this.pip && !this.showIme) {
+            Blank().height(this.hinge).width('100%').backgroundColor('#05060A')
+            Column() {
+              if (this.showKeyBar) {
+                Scroll() {
+                  this.keyboardPanel()
+                }.width('100%').height('100%')
+              } else if (this.inputAllowed() && !this.showVirtualKbm && !this.showVirtualGamepad) {
+                FoldPad({
+                  en: this.isEn, cursorX: this.cursorX, cursorY: this.cursorY,
+                  onDown: () => { this.autoIme.cancelTap(); }, onTapUp: () => { this.tapUp(); },
+                })
+              }
+            }.height(this.lowerHeight).width('100%').backgroundColor('#11141C')
+          } else if (this.showKeyBar && !this.pip) {
+            this.keyboardPanel()
           }
         }
         .width('100%')
@@ -899,6 +1247,11 @@ export struct Session {
 
       if (this.showControlCenter) {
         SessionControlCenter({
+          pipAvailable: this.hasPicture && this.preview.supported() && !this.remoteLocked && !this.pip,
+          onStartPip: () => { this.startPip(); },
+          micState: this.micState,
+          micAuthorizing: this.authorizing,
+          onMic: () => { this.toggleMic(); },
           hostId: this.hostId,
           isEn: this.isEn,
           hostMac: this.hostMac,
@@ -932,11 +1285,13 @@ export struct Session {
             this.applyOrientation(orient);
           },
           onToggleVirtualGamepad: () => {
+            this.resetKeyboard();
             this.showVirtualKbm = false;
             this.showVirtualGamepad = !this.showVirtualGamepad;
             this.showControlCenter = false;
           },
           onToggleVirtualKbm: () => {
+            this.resetKeyboard();
             this.showVirtualGamepad = false;
             this.showVirtualKbm = !this.showVirtualKbm;
             this.showControlCenter = false;
@@ -956,5 +1311,11 @@ export struct Session {
     .width('100%')
     .height('100%')
     .backgroundColor('#05060A')
+    .onAreaChange((_old: Area, area: Area) => {
+      this.areaHeight = Number(area.height);
+      this.areaWidth = Number(area.width);
+      this.areaY = Number(area.globalPosition.y);
+      this.syncFold();
+    })
   }
 }

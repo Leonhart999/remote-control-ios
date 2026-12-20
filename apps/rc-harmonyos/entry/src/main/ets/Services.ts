@@ -1,13 +1,15 @@
 import { common } from '@kit.AbilityKit';
-import { preferences } from '@kit.ArkData';
 import { pasteboard } from '@kit.BasicServicesKit';
+import { util } from '@kit.ArkTS';
+import { shareFileLabel, transferId } from './PlatformPolicy';
 import { fileIo, picker } from '@kit.CoreFileKit';
 import { image } from '@kit.ImageKit';
 import { photoAccessHelper } from '@kit.MediaLibraryKit';
 import { connection } from '@kit.NetworkKit';
 import { vibrator } from '@kit.SensorServiceKit';
 import * as core from 'libentry.so';
-import { HapticLevel, UnlockVaultMeta } from './Remote';
+import { HapticLevel, validTransferText } from './Remote';
+export { initSecureCore, UnlockVault, UnlockVaultEntry } from './SecureStorage';
 
 // ---- Network Watcher: LAN broadcast/subnet push + networkChanged() ----
 
@@ -120,94 +122,6 @@ export function triggerHaptic(level: HapticLevel, heavy: boolean = false): void 
   }
 }
 
-// ---- Unlock Credential Vault ----
-
-export interface UnlockVaultEntry {
-  hostId: string;
-  secret: string;
-  isPin: boolean;
-  autoUnlock: boolean;
-  updatedAt: number;
-}
-
-const VAULT_STORE = 'rc_unlock_vault';
-const VAULT_KEY = 'entries_v1';
-
-export class UnlockVault {
-  private static loadRaw(context: common.Context): Record<string, UnlockVaultEntry> {
-    try {
-      const store = preferences.getPreferencesSync(context, { name: VAULT_STORE });
-      const raw = store.getSync(VAULT_KEY, '') as string;
-      if (!raw) return {};
-      return JSON.parse(raw) as Record<string, UnlockVaultEntry>;
-    } catch {
-      return {};
-    }
-  }
-
-  private static saveRaw(context: common.Context, data: Record<string, UnlockVaultEntry>): boolean {
-    try {
-      const store = preferences.getPreferencesSync(context, { name: VAULT_STORE });
-      store.putSync(VAULT_KEY, JSON.stringify(data));
-      store.flush().catch(() => {});
-      return true;
-    } catch {
-      return false;
-    }
-  }
-
-  static save(context: common.Context, hostId: string, secret: string, isPin: boolean, autoUnlock: boolean): boolean {
-    if (!hostId || !secret) return false;
-    const all = UnlockVault.loadRaw(context);
-    all[hostId] = {
-      hostId: hostId,
-      secret: secret,
-      isPin: isPin,
-      autoUnlock: autoUnlock,
-      updatedAt: Date.now(),
-    };
-    return UnlockVault.saveRaw(context, all);
-  }
-
-  static get(context: common.Context, hostId: string): UnlockVaultEntry | null {
-    const all = UnlockVault.loadRaw(context);
-    return all[hostId] || null;
-  }
-
-  static setAuto(context: common.Context, hostId: string, autoUnlock: boolean): boolean {
-    const all = UnlockVault.loadRaw(context);
-    const entry = all[hostId];
-    if (!entry) return false;
-    entry.autoUnlock = autoUnlock;
-    entry.updatedAt = Date.now();
-    return UnlockVault.saveRaw(context, all);
-  }
-
-  static remove(context: common.Context, hostId: string): boolean {
-    const all = UnlockVault.loadRaw(context);
-    if (!all[hostId]) return true;
-    delete all[hostId];
-    return UnlockVault.saveRaw(context, all);
-  }
-
-  static listMeta(context: common.Context): UnlockVaultMeta[] {
-    const all = UnlockVault.loadRaw(context);
-    const keys = Object.keys(all);
-    const out: UnlockVaultMeta[] = [];
-    for (let i = 0; i < keys.length; i++) {
-      const e = all[keys[i]];
-      if (!e) continue;
-      out.push({
-        hostId: e.hostId,
-        isPin: e.isPin,
-        autoUnlock: e.autoUnlock,
-        updatedAt: e.updatedAt,
-      });
-    }
-    return out;
-  }
-}
-
 // ---- Bidirectional Clipboard Helpers ----
 
 export async function readLocalClipboardText(): Promise<string> {
@@ -283,15 +197,11 @@ export async function decodeRgbaPixelMap(rgba: ArrayBuffer, width: number, heigh
 // ---- File Transfer Staging & Pickers ----
 
 function makeJobId(): string {
-  const ts = Date.now().toString(16);
-  const rand = Math.floor(Math.random() * 0xffffffff).toString(16).padStart(8, '0');
-  return `${ts}${rand}`;
+  return transferId(util.generateRandomUUID());
 }
 
 function safeFileNameFromUri(uri: string, idx: number): string {
-  const decoded = decodeURIComponent(uri);
-  const slash = decoded.lastIndexOf('/');
-  const base = slash >= 0 ? decoded.slice(slash + 1) : decoded;
+  const base = shareFileLabel(uri);
   const cleaned = base.replace(/[\\/:*?"<>|]/g, '_').trim();
   return cleaned.length > 0 ? cleaned : `file_${idx + 1}`;
 }
@@ -310,19 +220,24 @@ function ensureDir(path: string): void {
   }
 }
 
-async function copyUriToFile(srcUri: string, dstPath: string): Promise<boolean> {
+async function copyUriToFile(srcUri: string, dstPath: string, stillSelected: () => boolean = () => true): Promise<boolean> {
   let srcFile: fileIo.File | null = null;
   let dstFile: fileIo.File | null = null;
   try {
     srcFile = await fileIo.open(srcUri, fileIo.OpenMode.READ_ONLY);
     dstFile = await fileIo.open(dstPath, fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC);
     const buf = new ArrayBuffer(256 * 1024);
-    let offset = 0;
     while (true) {
+      if (!stillSelected()) return false;
       const readLen = await fileIo.read(srcFile.fd, buf);
       if (readLen <= 0) break;
-      await fileIo.write(dstFile.fd, buf, { offset: offset, length: readLen });
-      offset += readLen;
+      let written = 0;
+      while (written < readLen) {
+        const chunk = written === 0 ? buf : buf.slice(written, readLen);
+        const n = await fileIo.write(dstFile.fd, chunk, { length: readLen - written });
+        if (n <= 0 || n > readLen - written) return false;
+        written += n;
+      }
     }
     return true;
   } catch {
@@ -365,28 +280,44 @@ export async function pickAndSendPhotos(context: common.Context, peerId: string)
   }
 }
 
-async function stageAndSendUris(context: common.Context, peerId: string, uris: string[]): Promise<boolean> {
+const stagedUploads = new Map<string, string[]>();
+
+export async function clearUpload(id: string): Promise<void> {
+  const files = stagedUploads.get(id);
+  if (!files) return;
+  stagedUploads.delete(id);
+  if (!files.length) return;
+  for (const path of files) {
+    try { await fileIo.unlink(path); } catch {}
+  }
+  try { await fileIo.rmdir(files[0].slice(0, files[0].lastIndexOf('/'))); } catch {}
+}
+
+export async function stageAndSendUris(context: common.Context, peerId: string, uris: string[],
+  stillSelected: () => boolean = () => true): Promise<boolean> {
+  if (!peerId || !uris.length || uris.length > 20 || !stillSelected()) return false;
   const jobId = makeJobId();
   const stageDir = `${context.cacheDir}/transfer/${jobId}`;
-  ensureDir(stageDir);
   const sources: string[] = [];
-  for (let i = 0; i < uris.length; i++) {
-    const name = safeFileNameFromUri(uris[i], i);
-    const dst = `${stageDir}/${i}_${name}`;
-    const ok = await copyUriToFile(uris[i], dst);
-    if (ok) sources.push(dst);
+  stagedUploads.set(jobId, sources);
+  let queued = false;
+  try {
+    for (let i = 0; i < uris.length; i++) {
+      const name = safeFileNameFromUri(uris[i], i);
+      if (i === 0) ensureDir(stageDir);
+      const path = `${stageDir}/${i}_${name}`;
+      sources.push(path);
+      if (!stillSelected() || !await copyUriToFile(uris[i], path, stillSelected)) return false;
+    }
+    queued = stillSelected() && core.sendFiles(JSON.stringify({ peer: peerId, id: jobId, sources: sources }));
+    return queued;
+  } finally {
+    if (!queued) await clearUpload(jobId);
   }
-  if (sources.length === 0) return false;
-  const payload = JSON.stringify({
-    peer: peerId,
-    id: jobId,
-    sources: sources,
-  });
-  return core.sendFiles(payload);
 }
 
 export function sendFileTextToPeer(peerId: string, text: string): boolean {
-  if (!peerId || !text.trim()) return false;
+  if (!peerId || !validTransferText(text)) return false;
   const payload = JSON.stringify({
     peer: peerId,
     id: makeJobId(),

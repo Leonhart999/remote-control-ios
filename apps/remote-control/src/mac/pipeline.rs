@@ -744,6 +744,8 @@ fn stream(
             private_primary_switch: false,
             multi_touch_supported: false,
             host_mac: true,
+            microphone_supported: false,
+            ime_supported: false,
         },
     };
     let mut sent_info = false;

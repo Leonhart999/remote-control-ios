@@ -4888,6 +4888,7 @@ dependencies = [
  "rc-viewer",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "tracing",
 ]

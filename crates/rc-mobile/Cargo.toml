@@ -5,6 +5,13 @@ edition.workspace = true
 version.workspace = true
 publish.workspace = true
 
+[features]
+# 仅在宿主机集成测试中编译中继服务，移动端正常构建只使用客户端。
+relay-tests = ["rc-relay/server"]
+
+[dev-dependencies]
+tempfile = "3"
+
 [dependencies]
 anyhow = "1.0.104"
 bytes = "1.12.1"

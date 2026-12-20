@@ -1496,7 +1496,7 @@ fn stream(
         width: w as u16,
         height: h as u16,
         encoder: enc.name.clone(),
-        streaming: Streaming { fps: fps.min(255) as u8, max_kbps: max_bps / 1000, can444, yuv444, detached_display_supported: true, private_primary_switch: true, multi_touch_supported: false, host_mac: false },
+        streaming: Streaming { fps: fps.min(255) as u8, max_kbps: max_bps / 1000, can444, yuv444, detached_display_supported: true, private_primary_switch: true, multi_touch_supported: false, host_mac: false, microphone_supported: false, ime_supported: false },
     };
     // Only the 4:4:4 converter can reject the negotiated format and restart as 4:2:0.
     if !yuv444 { let _ = info.send(info_msg(&enc, can444, max_bps)); }

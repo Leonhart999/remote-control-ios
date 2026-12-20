@@ -1,6 +1,8 @@
 pub mod agent;
 pub mod codec;
 pub mod config;
+#[cfg(windows)]
+pub(crate) mod microphone;
 pub mod red;
 #[cfg_attr(target_os = "macos", path = "../mac/audio.rs")]
 pub mod wasapi;

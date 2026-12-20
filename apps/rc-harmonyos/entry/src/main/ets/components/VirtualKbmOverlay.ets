@@ -1,240 +1,386 @@
 import * as core from 'libentry.so';
-import { DEFAULT_KBM_PROFILES, VirtualKbmButton, VirtualKbmProfile } from '../Remote';
-
-const SCAN_W = 0x11;
-const SCAN_A = 0x1e;
-const SCAN_S = 0x1f;
-const SCAN_D = 0x20;
+import { DEFAULT_KBM_PROFILES, HapticLevel } from '../Remote';
+import { triggerHaptic } from '../Services';
+import {
+  KbmBox, KbmControl, KbmProfile, KbmSector, addControl, bindingKeys, controlLabel, fromTemplate,
+  hitControl, kbmBox, kbmScan, moveControl, newControl, withControls,
+} from '../KbmLayout';
+import { KbmInput, KbmWheel, gyroActive } from '../KbmInput';
+import { InputWindow } from '../InputWindow';
+import { KbmDevice, KbmStore } from '../KbmDevice';
+import { KbmEditorPanel } from './KbmEditorPanel';
 
 @Component
-struct KbmProfileChip {
-  idx: number = 0;
-  nameEn: string = '';
-  nameZh: string = '';
-  onSelect: (idx: number) => void = () => {};
+export struct VirtualKbmOverlay {
+  @Prop isEn: boolean = false;
+  @Prop @Watch('onActiveChange') active: boolean = true;
+  onClose: () => void = () => {};
 
-  @Consume('kbmProfileIndex') profileIndex: number;
-  @Consume('kbmIsEn') isEn: boolean;
+  @State private profile: KbmProfile = fromTemplate(DEFAULT_KBM_PROFILES[0]);
+  @State private index: number = 0;
+  @State private custom: KbmProfile | null = null;
+  @State private editing: boolean = false;
+  @State private editPortrait: boolean = false;
+  @State private selected: string = '';
+  @State private panel: string = '';
+  @State private saving: boolean = false;
+  @State private areaW: number = 1;
+  @State private areaH: number = 1;
+  @State private pressed: string[] = [];
+  @State private wheel: KbmWheel | null = null;
+  @State private gyroAvailable: boolean = false;
+  @State private focused: boolean = false;
+  private disposed: boolean = false;
+  private dragId: number = -1;
+  private offsetX: number = 0;
+  private offsetY: number = 0;
+  private dragging: boolean = false;
+  private store: KbmStore | null = null;
+  private inputWindow: InputWindow = new InputWindow();
+  private device: KbmDevice = new KbmDevice((dx: number, dy: number) => {
+    if (this.live()) core.mouseDelta(dx, dy);
+  });
+  private input: KbmInput = new KbmInput({
+    scan: kbmScan,
+    key: core.key,
+    button: core.button,
+    wheel: core.wheel,
+    delta: core.mouseDelta,
+    later: (callback: () => void, ms: number) => setTimeout(callback, ms),
+    cancel: (timer: number) => { clearTimeout(timer); },
+  });
 
-  build() {
-    Button(this.isEn ? this.nameEn : this.nameZh)
-      .height(28)
-      .fontSize(11.5)
-      .fontColor(this.profileIndex === this.idx ? '#141519' : '#F5F5F7')
-      .backgroundColor(this.profileIndex === this.idx ? '#F5F5F7' : '#80181A24')
-      .borderRadius(14)
-      .padding({ left: 10, right: 10 })
-      .onClick(() => { this.onSelect(this.idx); })
+  aboutToAppear(): void {
+    const context = this.getUIContext().getHostContext();
+    if (!context) return;
+    try {
+      this.store = new KbmStore(context);
+      this.custom = this.store.custom();
+      const saved = this.store.selected();
+      this.index = saved === 2 && !this.custom ? 0 : saved;
+      this.profile = this.savedProfile();
+    } catch {
+      this.notify(this.isEn ? 'Could not load layout' : '无法读取布局');
+    }
+    this.device.open();
+    this.gyroAvailable = this.device.available;
+    this.inputWindow.watch(this.getUIContext().getWindowName(), (focused: boolean) => {
+      this.focused = focused;
+      this.onActiveChange();
+    });
+    this.focused = this.inputWindow.active;
+    this.syncGyro();
   }
-}
-
-@Component
-struct KbmWasdPad {
-  sizeVp: number = 100;
-  xPct: number = 0;
-  yPct: number = 0;
-
-  @Consume('kbmAreaW') areaW: number;
-  @Consume('kbmAreaH') areaH: number;
-  @State private wasdMask: number = 0;
 
   aboutToDisappear(): void {
-    this.releaseWasd();
+    this.disposed = true;
+    this.inputWindow.close();
+    this.device.close();
+    this.input.release();
+    core.release();
   }
 
-  private releaseWasd(): void {
-    if ((this.wasdMask & 1) !== 0) core.key(SCAN_W, false);
-    if ((this.wasdMask & 2) !== 0) core.key(SCAN_S, false);
-    if ((this.wasdMask & 4) !== 0) core.key(SCAN_A, false);
-    if ((this.wasdMask & 8) !== 0) core.key(SCAN_D, false);
-    if (this.wasdMask !== 0) {
-      this.wasdMask = 0;
+  private notify(message: string): void {
+    if (!this.disposed) this.getUIContext().getPromptAction().showToast({ message });
+  }
+
+  private live(): boolean {
+    return !this.disposed && this.active && this.focused && !this.editing && !this.panel;
+  }
+
+  private onActiveChange(): void {
+    if (!this.live()) this.releaseInput();
+    else this.syncGyro();
+  }
+
+  private syncGyro(): void {
+    this.device.sync(gyroActive(this.profile.gyroMode, this.live(), this.input.aiming()), this.profile.gyroSensitivity);
+    this.gyroAvailable = this.device.available;
+  }
+
+  private releaseInput(): void {
+    this.dragId = -1;
+    this.device.stop();
+    this.input.release();
+    this.pressed = [];
+    this.wheel = null;
+    core.release();
+  }
+
+  private savedProfile(): KbmProfile {
+    if (this.index === 2 && this.custom) return this.custom;
+    return fromTemplate(DEFAULT_KBM_PROFILES[this.index === 1 ? 1 : 0]);
+  }
+
+  private select(index: number): void {
+    if (index === this.index || this.editing) return;
+    this.releaseInput();
+    this.index = index;
+    this.profile = this.savedProfile();
+    this.syncGyro();
+    this.store?.select(index).catch(() => {
+      this.notify(this.isEn ? 'Could not remember profile' : '无法记住所选布局');
+    });
+  }
+
+  private edit(): void {
+    this.releaseInput();
+    this.editPortrait = this.areaW < this.areaH;
+    this.editing = true;
+    this.selected = '';
+    this.notify(this.isEn ? 'Drag to move, tap to edit or delete.' : '拖动调整位置，点按修改绑定或删除。');
+  }
+
+  private finishEdit(): void {
+    this.dragId = -1;
+    this.selected = '';
+    this.profile = this.savedProfile();
+    this.editing = false;
+    this.syncGyro();
+  }
+
+  private async save(): Promise<void> {
+    if (this.saving) return;
+    this.dragId = -1;
+    this.saving = true;
+    try {
+      if (!this.store) throw new Error('Preferences unavailable');
+      await this.store.save(this.profile);
+      if (this.disposed) return;
+      this.custom = this.profile;
+      this.index = 2;
+      this.finishEdit();
+    } catch {
+      this.notify(this.isEn ? 'Could not save. Check layout size and storage.' : '保存失败，请检查布局大小和存储空间。');
+    } finally {
+      if (!this.disposed) this.saving = false;
     }
   }
 
-  private updateWasd(event: TouchEvent): void {
-    if (event.type === TouchType.Up || event.type === TouchType.Cancel || event.touches.length === 0) {
-      this.releaseWasd();
+  private controls(): KbmControl[] {
+    return (this.editing ? this.editPortrait : this.areaW < this.areaH) ?
+      this.profile.layouts.portrait : this.profile.layouts.landscape;
+  }
+
+  private selection(): KbmControl {
+    return this.controls().find((c: KbmControl) => c.id === this.selected) || newControl('', 'key');
+  }
+
+  private replace(control: KbmControl | null): void {
+    const items = this.controls().slice();
+    const i = items.findIndex((c: KbmControl) => c.id === this.selected);
+    if (i < 0) return;
+    if (control) items[i] = control;
+    else {
+      items.splice(i, 1);
+      this.selected = '';
+    }
+    this.profile = withControls(this.profile, this.editPortrait, items);
+  }
+
+  private insert(type: string): void {
+    const item = addControl(this.controls(), type);
+    if (item) {
+      this.profile = withControls(this.profile, this.editPortrait, this.controls().concat(item));
+      this.selected = item.id;
+    } else this.notify(this.isEn ? 'Up to 24 controls per layout' : '每个方向最多 24 个控件');
+    this.panel = '';
+  }
+
+  private box(c: KbmControl): KbmBox {
+    return kbmBox(c, this.areaW, this.areaH);
+  }
+
+  private editTouch(type: TouchType, p: TouchObject): void {
+    if (type === TouchType.Down && this.dragId < 0) {
+      const hit = hitControl(this.controls(), p.x, p.y, this.areaW, this.areaH, this.selected);
+      this.selected = hit ? hit.id : '';
+      if (!hit) return;
+      this.dragId = p.id;
+      this.dragging = false;
+      const box = this.box(hit);
+      this.offsetX = box.cx - p.x;
+      this.offsetY = box.cy - p.y;
+    } else if (this.dragId === p.id) {
+      const c = this.selection();
+      const x = p.x + this.offsetX;
+      const y = p.y + this.offsetY;
+      const b = this.box(c);
+      if (this.dragging || Math.hypot(x - b.cx, y - b.cy) > 4) {
+        this.dragging = true;
+        this.replace(moveControl(c, x, y, this.areaW, this.areaH));
+      }
+      if (type === TouchType.Up) {
+        this.dragId = -1;
+        if (!this.dragging) this.panel = 'bind';
+      }
+    }
+  }
+
+  private touch(event: TouchEvent): void {
+    event.stopPropagation();
+    if (event.type === TouchType.Cancel || (event.type === TouchType.Up && !event.changedTouches.length)) {
+      this.releaseInput();
+      this.syncGyro();
       return;
     }
-    const p = event.touches[0];
-    const half = this.sizeVp / 2;
-    const dx = (p.x - half) / half;
-    const dy = (p.y - half) / half;
-    let next = 0;
-    if (dy < -0.25) next |= 1;
-    if (dy > 0.25) next |= 2;
-    if (dx < -0.25) next |= 4;
-    if (dx > 0.25) next |= 8;
-    if (next === this.wasdMask) return;
-    if (((next ^ this.wasdMask) & 1) !== 0) core.key(SCAN_W, (next & 1) !== 0);
-    if (((next ^ this.wasdMask) & 2) !== 0) core.key(SCAN_S, (next & 2) !== 0);
-    if (((next ^ this.wasdMask) & 4) !== 0) core.key(SCAN_A, (next & 4) !== 0);
-    if (((next ^ this.wasdMask) & 8) !== 0) core.key(SCAN_D, (next & 8) !== 0);
-    this.wasdMask = next;
+    if (this.panel || this.saving || (!this.editing && !this.live())) return;
+    for (const p of event.changedTouches) {
+      if (this.editing) this.editTouch(event.type, p);
+      else if (event.type === TouchType.Down) {
+        const c = hitControl(this.controls(), p.x, p.y, this.areaW, this.areaH, '');
+        this.input.down(p.id, p.x, p.y, c, c ? this.box(c) : null, this.profile);
+        if (c) triggerHaptic(c.haptic as HapticLevel, c.type === 'fire_aim');
+      } else if (event.type === TouchType.Move) this.input.move(p.id, p.x, p.y, this.profile);
+      else if (event.type === TouchType.Up) this.input.finish(p.id, false);
+    }
+    if (this.editing) return;
+    if (this.wheel !== this.input.wheel) this.wheel = this.input.wheel;
+    if (event.type !== TouchType.Move) {
+      this.pressed = this.input.pressed();
+      this.syncGyro();
+    }
+  }
+
+  private resize(area: Area): void {
+    const w = Math.max(1, Number(area.width));
+    const h = Math.max(1, Number(area.height));
+    if (this.areaW === w && this.areaH === h) return;
+    this.releaseInput();
+    this.areaW = w;
+    this.areaH = h;
+    if (!this.editing) this.syncGyro();
+  }
+
+  @Builder
+  private chip(label: () => string, on: () => boolean, action: () => void) {
+    Button(label()).height(32).fontSize(12).fontColor(on() ? '#101720' : '#F5F5F7')
+      .backgroundColor(on() ? '#91D2FF' : '#D4252936').padding({ left: 10, right: 10 })
+      .onClick(() => { this.dragId = -1; action(); })
+  }
+
+  @Builder
+  private kbmToolbar() {
+    Row({ space: 5 }) {
+      Scroll() {
+        Row({ space: 5 }) {
+          if (this.editing) {
+            this.chip(() => this.isEn ? '+ Add' : '+ 添加', () => false, () => { this.panel = 'add'; })
+            if (this.selected) {
+              this.chip(() => (this.isEn ? 'Edit ' : '编辑 ') + controlLabel(this.selection()), () => true,
+                () => { this.panel = 'bind'; })
+            }
+            this.chip(() => this.editPortrait ? (this.isEn ? 'Portrait' : '竖屏') : (this.isEn ? 'Landscape' : '横屏'),
+              () => false, () => { this.editPortrait = !this.editPortrait; this.selected = ''; })
+            this.chip(() => this.isEn ? 'Gyro / aim' : '陀螺仪 / 瞄准', () => this.profile.gyroMode !== 'off', () => {
+              this.panel = 'settings';
+            })
+            this.chip(() => this.isEn ? 'Import' : '导入', () => false, () => { this.panel = 'import'; })
+            this.chip(() => this.isEn ? 'Export' : '导出', () => false, () => { this.panel = 'export'; })
+          } else {
+            this.chip(() => this.isEn ? 'FPS' : 'FPS 射击', () => this.index === 0, () => { this.select(0); })
+            this.chip(() => this.isEn ? 'MOBA / RPG' : 'MOBA / 动作', () => this.index === 1, () => { this.select(1); })
+            if (this.custom) {
+              this.chip(() => this.isEn ? 'Custom' : '自定义', () => this.index === 2, () => { this.select(2); })
+            }
+            if (this.profile.gyroMode !== 'off') {
+              Text(this.gyroAvailable ? (this.isEn ? 'Gyro' : '陀螺仪') : (this.isEn ? 'No gyro' : '陀螺仪不可用'))
+                .fontColor(this.gyroAvailable ? '#91D2FF' : '#FFCD89').fontSize(12)
+            }
+            if (!this.active || !this.focused) {
+              Text(this.isEn ? 'Paused' : '已暂停').fontColor('#FFCD89').fontSize(12)
+            }
+          }
+        }
+      }.scrollable(ScrollDirection.Horizontal).scrollBar(BarState.Auto).align(Alignment.Start).layoutWeight(1)
+      if (this.editing) {
+        this.chip(() => this.isEn ? 'Cancel' : '取消', () => false, () => { this.finishEdit(); })
+        this.chip(() => this.index !== 2 && this.custom ? (this.isEn ? 'Replace custom' : '覆盖自定义') :
+          (this.isEn ? 'Save' : '保存'), () => true, () => { this.save(); })
+      } else {
+        this.chip(() => this.isEn ? 'Edit' : '编辑', () => false, () => { this.edit(); })
+        Button({ type: ButtonType.Circle }) {
+          SymbolGlyph($r('sys.symbol.xmark')).fontSize(12).fontColor(['#F5F5F7'])
+        }.width(32).height(32).backgroundColor('#BADE3834')
+        .accessibilityText(this.isEn ? 'Close virtual keyboard and mouse' : '关闭虚拟键鼠')
+        .onClick(() => { this.releaseInput(); this.onClose(); })
+      }
+    }
+    .enabled(!this.saving).width('100%').height(44).padding({ left: 8, right: 8 })
+    .backgroundColor(this.editing ? '#DA111622' : '#66000000')
+  }
+
+  @Builder
+  private badge(c: KbmControl, box: KbmBox) {
+    Text(controlLabel(c) + (c.triggerMode === 'turbo' ? `\n${c.turboRateHz} Hz` :
+      c.triggerMode === 'toggle' ? (this.isEn ? '\nLock' : '\n锁定') : ''))
+      .width(box.size).height(box.size).fontSize(13).fontWeight(FontWeight.Bold)
+      .minFontSize(8).maxFontSize(13).maxLines(3).textAlign(TextAlign.Center)
+      .fontColor(this.pressed.includes(c.id) ? '#101720' : '#F5F5F7')
+      .backgroundColor(this.pressed.includes(c.id) ? '#E691D2FF' :
+        this.selected === c.id ? '#CB245A88' : '#86181A24')
+      .borderRadius(box.size / 2)
+      .border({ width: this.selected === c.id ? 2 : 1, color: this.selected === c.id ? '#91D2FF' : '#80FFFFFF' })
+      .position({ x: box.cx - box.size / 2, y: box.cy - box.size / 2 })
+      .zIndex(this.selected === c.id ? 1 : 0).hitTestBehavior(HitTestMode.None)
+  }
+
+  @Builder
+  private wheelView(wheel: KbmWheel) {
+    ForEach(wheel.control.sectors, (s: KbmSector) => {
+      Text(bindingKeys(s.binding).join('+') || '—')
+        .width(58).height(34).fontSize(11).textAlign(TextAlign.Center).fontColor('#FFFFFF')
+        .backgroundColor(this.wheel?.index === s.index ? '#2167B3' : '#EF171C28').borderRadius(12)
+        .position({
+          x: Math.max(0, Math.min(this.areaW - 58, wheel.x + 65 * Math.sin(s.index * Math.PI / 3) - 29)),
+          y: Math.max(0, Math.min(this.areaH - 34, wheel.y - 65 * Math.cos(s.index * Math.PI / 3) - 17)),
+        }).zIndex(2).hitTestBehavior(HitTestMode.None)
+    }, (s: KbmSector) => `${wheel.control.id}:${wheel.index}:${s.index}`)
+  }
+
+  @Builder
+  private canvas() {
+    Stack({ alignContent: Alignment.TopStart }) {
+      ForEach(this.controls(), (c: KbmControl) => {
+        this.badge(c, this.box(c))
+      }, (c: KbmControl) => `${c.id}:${c.x}:${c.y}:${c.scale}:${c.type}:${controlLabel(c)}:${c.triggerMode}:${c.turboRateHz}:${this.areaW}:${this.areaH}`)
+      if (this.wheel) {
+        this.wheelView(this.wheel)
+      }
+    }
+    .id('kbm-canvas').width('100%').layoutWeight(1).clip(true)
+    .backgroundColor(this.editing ? '#55000000' : '#00000000')
+    .opacity(this.editing ? 1 : this.profile.opacity)
+    .onAreaChange((_old: Area, area: Area) => { this.resize(area); })
+    .onTouch((e: TouchEvent) => { this.touch(e); })
   }
 
   build() {
     Stack({ alignContent: Alignment.Center }) {
-      Circle()
-        .width(this.sizeVp)
-        .height(this.sizeVp)
-        .fill('#55181A24')
-        .stroke('#55FFFFFF')
-        .strokeWidth(1.5)
-      Text('WASD')
-        .fontSize(13)
-        .fontWeight(FontWeight.Bold)
-        .fontColor(this.wasdMask > 0 ? '#30D158' : '#CCF5F5F7')
-    }
-    .width(this.sizeVp)
-    .height(this.sizeVp)
-    .position({
-      x: Math.max(8, this.areaW * this.xPct - this.sizeVp / 2),
-      y: Math.max(88, this.areaH * this.yPct - this.sizeVp / 2),
-    })
-    .onTouch((e: TouchEvent) => { this.updateWasd(e); })
-  }
-}
-
-@Component
-struct KbmKeyButton {
-  label: string = '';
-  sizeVp: number = 48;
-  xPct: number = 0;
-  yPct: number = 0;
-  mouseButton: number = -1;
-  scan: number = 0;
-
-  @Consume('kbmAreaW') areaW: number;
-  @Consume('kbmAreaH') areaH: number;
-  @State private pressed: boolean = false;
-
-  aboutToDisappear(): void {
-    if (this.pressed) {
-      this.pressed = false;
-      if (this.mouseButton >= 0) core.button(this.mouseButton, false);
-      else if (this.scan > 0) core.key(this.scan, false);
-    }
-  }
-
-  private handleTouch(event: TouchEvent): void {
-    if (event.type === TouchType.Down) {
-      if (!this.pressed) {
-        this.pressed = true;
-        if (this.mouseButton >= 0) core.button(this.mouseButton, true);
-        else if (this.scan > 0) core.key(this.scan, true);
-      }
-    } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
-      if (this.pressed) {
-        this.pressed = false;
-        if (this.mouseButton >= 0) core.button(this.mouseButton, false);
-        else if (this.scan > 0) core.key(this.scan, false);
-      }
-    }
-  }
-
-  build() {
-    Text(this.label)
-      .width(this.sizeVp)
-      .height(this.sizeVp)
-      .textAlign(TextAlign.Center)
-      .fontSize(12.5)
-      .fontWeight(FontWeight.Bold)
-      .fontColor(this.pressed ? '#141519' : '#F5F5F7')
-      .backgroundColor(this.pressed ? '#E6F5F5F7' : '#66181A24')
-      .borderRadius(this.sizeVp / 2)
-      .border({ width: 1, color: '#55FFFFFF' })
-      .position({
-        x: Math.max(8, this.areaW * this.xPct - this.sizeVp / 2),
-        y: Math.max(88, this.areaH * this.yPct - this.sizeVp / 2),
-      })
-      .onTouch((e: TouchEvent) => { this.handleTouch(e); })
-  }
-}
-
-@Component
-export struct VirtualKbmOverlay {
-  @Prop @Watch('onIsEnChange') isEn: boolean = false;
-  onClose: () => void = () => {};
-
-  @Provide('kbmIsEn') kbmIsEn: boolean = false;
-  @Provide('kbmProfileIndex') profileIndex: number = 0;
-  @Provide('kbmAreaW') areaW: number = 1;
-  @Provide('kbmAreaH') areaH: number = 1;
-
-  aboutToAppear(): void {
-    this.kbmIsEn = this.isEn;
-  }
-
-  aboutToDisappear(): void {
-    core.release();
-  }
-
-  private onIsEnChange(): void {
-    this.kbmIsEn = this.isEn;
-  }
-
-  private profile(): VirtualKbmProfile {
-    return DEFAULT_KBM_PROFILES[this.profileIndex % DEFAULT_KBM_PROFILES.length];
-  }
-
-  build() {
-    Stack({ alignContent: Alignment.TopStart }) {
-      // Profile switcher & close pill
-      Row({ space: 6 }) {
-        ForEach(DEFAULT_KBM_PROFILES, (p: VirtualKbmProfile, idx: number) => {
-          KbmProfileChip({
-            idx: idx,
-            nameEn: p.name,
-            nameZh: p.nameZh,
-            onSelect: (nextIdx: number) => {
-              if (this.profileIndex !== nextIdx) {
-                this.profileIndex = nextIdx;
+      Column() {
+        this.kbmToolbar()
+        this.canvas()
+      }.width('100%').height('100%')
+      if (this.panel) {
+        Stack({ alignContent: Alignment.Center }) {
+          KbmEditorPanel({
+            mode: this.panel, isEn: this.isEn, available: this.gyroAvailable,
+            profile: this.profile, control: this.selection(),
+            onDismiss: () => { this.panel = ''; },
+            onControl: (next: KbmControl | null) => { this.replace(next); this.panel = ''; },
+            onAdd: (type: string) => { this.insert(type); },
+            onProfile: (next: KbmProfile) => {
+              if (this.panel === 'import') {
+                this.selected = '';
+                this.notify(this.isEn ? 'Preview only. Save to replace Custom.' : '仅预览，保存后将覆盖自定义布局。');
               }
+              this.profile = next;
+              this.panel = '';
             },
           })
-        }, (p: VirtualKbmProfile) => p.id)
-
-        Button({ type: ButtonType.Circle }) {
-          SymbolGlyph($r('sys.symbol.xmark'))
-            .fontSize(11)
-            .fontColor(['#F5F5F7'])
-        }
-        .width(28)
-        .height(28)
-        .backgroundColor('#99FF453A')
-        .onClick(() => { this.onClose(); })
+        }.width('100%').height('100%').backgroundColor('#99000000')
+        .onTouch((event: TouchEvent) => { event.stopPropagation(); })
       }
-      .padding({ left: 14, top: 52 })
-
-      ForEach(this.profile().buttons, (btn: VirtualKbmButton) => {
-        if (btn.isWasd) {
-          KbmWasdPad({
-            sizeVp: btn.sizeVp,
-            xPct: btn.xPct,
-            yPct: btn.yPct,
-          })
-        } else {
-          KbmKeyButton({
-            label: btn.label,
-            sizeVp: btn.sizeVp,
-            xPct: btn.xPct,
-            yPct: btn.yPct,
-            mouseButton: btn.mouseButton,
-            scan: btn.scan,
-          })
-        }
-      }, (btn: VirtualKbmButton) => `${this.profile().id}:${btn.id}`)
-    }
-    .width('100%')
-    .height('100%')
-    .hitTestBehavior(HitTestMode.Transparent)
-    .onAreaChange((_oldVal: Area, newVal: Area) => {
-      const nextW = Math.max(1, Number(newVal.width));
-      const nextH = Math.max(1, Number(newVal.height));
-      if (this.areaW !== nextW) this.areaW = nextW;
-      if (this.areaH !== nextH) this.areaH = nextH;
-    })
+    }.width('100%').height('100%')
   }
 }

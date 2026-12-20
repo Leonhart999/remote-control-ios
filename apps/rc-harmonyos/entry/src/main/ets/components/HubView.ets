@@ -262,6 +262,7 @@ struct HubWindowCard {
 
 @Component
 export struct HubView {
+  @StorageProp('liveGlass') private liveGlass: boolean = true;
   @Prop hostId: string = '';
   @Prop hostName: string = '';
   @Prop @Watch('onIsEnChange') isEn: boolean = false;
@@ -500,7 +501,8 @@ export struct HubView {
     }
     .width('100%')
     .padding({ left: 14, right: 14, top: 10, bottom: 10 })
-    .backgroundColor('#D912141C')
+    .backgroundBlurStyle(this.liveGlass ? BlurStyle.COMPONENT_REGULAR : BlurStyle.NONE)
+    .backgroundColor(this.liveGlass ? '#9912141C' : '#F212141C')
     .border({ width: { bottom: 0.5 }, color: '#22FFFFFF' })
     .alignItems(VerticalAlign.Center)
   }

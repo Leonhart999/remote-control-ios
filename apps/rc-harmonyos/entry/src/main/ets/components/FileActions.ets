@@ -136,7 +136,8 @@ export struct TransferProgressList {
     if (job.state === 'failed' || job.state === 'canceled') {
       return job.error ? `${str.fileTransferFailed}: ${job.error}` : str.fileTransferFailed;
     }
-    const dir = job.direction === 'send' ? str.fileTransferSending : str.fileTransferReceiving;
+    const dir = job.direction === 'send' ? str.fileTransferSending : job.direction === 'receive' ?
+      str.fileTransferReceiving : (this.isEn ? 'Transferring' : '传输中');
     if (job.total > 0) {
       return `${dir} · ${formatBytes(job.done)} / ${formatBytes(job.total)}`;
     }
@@ -162,7 +163,7 @@ export struct TransferProgressList {
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
 
-            if (job.state === 'completed' && job.paths.length > 0) {
+            if (job.paths.length === 1) {
               Button(this.s().fileExportSave)
                 .height(26)
                 .fontSize(12)
@@ -188,6 +189,17 @@ export struct TransferProgressList {
           .width('100%')
           .alignItems(VerticalAlign.Center)
 
+          if (job.paths.length > 1) {
+            Scroll() {
+              Column({ space: 6 }) {
+                ForEach(job.paths, (path: string) => {
+                  Button(`${this.s().fileExportSave} · ${path.slice(path.lastIndexOf('/') + 1)}`)
+                    .width('100%').height(36).fontSize(13).fontColor(this.c().accent)
+                    .backgroundColor(this.c().accentTint).onClick(() => { this.onExportFile(path); })
+                }, (path: string) => path)
+              }
+            }.width('100%').constraintSize({ maxHeight: 150 })
+          }
           if (job.state !== 'completed' && job.state !== 'failed' && job.state !== 'canceled') {
             Progress({ value: this.jobPercent(job), total: 100, type: ProgressType.Linear })
               .width('100%')
@@ -286,10 +298,11 @@ export struct SendTextSheet {
   @Prop targetName: string = '';
   @Prop isDark: boolean = false;
   @Prop isEn: boolean = false;
-  onSend: (text: string) => void = () => {};
+  onSend: (text: string) => boolean = () => false;
   onDismiss: () => void = () => {};
 
   @State private draft: string = '';
+  @State private failed: boolean = false;
 
   private c(): RcColorPalette {
     return paletteFor(this.isDark);
@@ -339,7 +352,15 @@ export struct SendTextSheet {
           .backgroundColor(this.c().bgField)
           .borderRadius(14)
           .padding(12)
-          .onChange((val: string) => { this.draft = val; })
+          .onChange((val: string) => { this.draft = val; this.failed = false; })
+
+        if (this.failed) {
+          Text(this.isEn ? 'Could not queue text. Check the connection and retry.' : '未能加入传输队列，请检查连接后重试。')
+            .fontSize(13).fontColor(this.c().redText)
+        } else if (this.draft.trim() && !validTransferText(this.draft)) {
+          Text(this.isEn ? 'Use valid text up to 64 KiB in UTF-8.' : '请输入有效文本，UTF-8 编码后不超过 64 KiB。')
+            .fontSize(13).fontColor(this.c().redText)
+        }
 
         Row({ space: 10 }) {
           Button(this.s().cancel)
@@ -362,7 +383,7 @@ export struct SendTextSheet {
             .enabled(validTransferText(this.draft))
             .onClick(() => {
               if (validTransferText(this.draft)) {
-                this.onSend(this.draft);
+                if (!this.onSend(this.draft)) { this.failed = true; return; }
                 this.draft = '';
                 this.onDismiss();
               }

@@ -679,10 +679,13 @@ impl Callback for DesktopCallback {
         on_cursor_pos(session_token: u64, visible: bool, x: i32, y: i32);
         on_relative_mouse(session_token: u64, active: bool);
         on_touch_capability(token: u64, supported: bool);
+        on_ime_capability(token: u64, supported: bool);
+        on_ime_target(token: u64, seq: u32, field: u32);
         on_host_mac(token: u64, mac: bool);
         on_vdriver_status(session_token: u64, status: i32, error: &str);
         on_vdisplay_error(session_token: u64, message: &str);
         on_vdisplay_pref(session_token: u64, pref_json: &str);
+        on_microphone_state(token: u64, state: u8);
         on_audio_state(session_token: u64, audio_json: &str);
         on_audio_pcm(session_token: u64, sample_rate: i32, channels: i32, pcm16: &[u8]);
         on_privacy_screen_state(token: u64, on: bool, error: &str, allowed: bool);
@@ -1098,6 +1101,21 @@ impl Engine {
         cb: Arc<dyn Callback>,
         audio_allowed: bool,
     ) -> Result<(Self, Vec<String>)> {
+        Self::start_deferred_with_identity(files_dir, device_name, cb, audio_allowed, None)
+    }
+
+    /// Only used when rebinding callbacks to an already initialized engine.
+    pub fn matches_identity(&self, seed: &[u8; 32]) -> bool {
+        self.inner.me == SecretKey::from_bytes(seed).public()
+    }
+
+    pub fn start_deferred_with_identity(
+        files_dir: PathBuf,
+        device_name: String,
+        cb: Arc<dyn Callback>,
+        audio_allowed: bool,
+        identity: Option<&[u8; 32]>,
+    ) -> Result<(Self, Vec<String>)> {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .worker_threads(if std::thread::available_parallelism().is_ok_and(|n| n.get() >= 8) { 3 } else { 2 })
@@ -1105,7 +1123,7 @@ impl Engine {
             .build()?;
 
         let mut startup_notices = Vec::new();
-        let (secret, store) = Store::load_with_notice(&files_dir, |message| {
+        let (secret, store) = Store::load_with_identity(&files_dir, identity, |message| {
             startup_notices.push(message.to_string());
         })?;
         let me = secret.public();
@@ -1955,6 +1973,26 @@ impl Engine {
         }
     }
 
+    /// 0 unavailable, 1 offered, 2 requested, 3 confirmed by the host output.
+    pub fn microphone_state(&self, token: u64) -> u8 {
+        let slot = self.inner.session.lock().unwrap();
+        slot.as_ref().filter(|s| token != 0 && s.token == token && s.generation == self.inner.session_gen.load(Ordering::SeqCst))
+            .map_or(0, ActiveSession::microphone_state)
+    }
+
+    pub fn set_microphone(&self, token: u64, enabled: bool) -> bool {
+        let slot = self.inner.session.lock().unwrap();
+        slot.as_ref().is_some_and(|s| token != 0 && s.token == token && s.generation == self.inner.session_gen.load(Ordering::SeqCst)
+            && s.set_microphone(enabled))
+    }
+
+    /// Capture callback: reject stale tokens, non-20-ms PCM, contention and backpressure.
+    pub fn push_microphone_pcm(&self, token: u64, samples: &[i16]) -> bool {
+        let Ok(slot) = self.inner.session.try_lock() else { return false };
+        slot.as_ref().is_some_and(|s| token != 0 && s.token == token && s.generation == self.inner.session_gen.load(Ordering::SeqCst)
+            && s.push_microphone_pcm(samples))
+    }
+
     /// Sets the app-wide playback gate without rewriting any device's audio preferences.
     pub fn set_audio_allowed(&self, allowed: bool) {
         {
@@ -2321,6 +2359,12 @@ impl Engine {
     pub fn send_mouse_button(&self, button: u8, down: bool) {
         if let Some(s) = self.inner.session.lock().unwrap().as_ref() {
             s.send_input(Msg::MouseButton { button, down });
+        }
+    }
+
+    pub fn ime_tap_up(&self, token: u64, seq: u32) {
+        if let Some(s) = self.inner.session.lock().unwrap().as_ref().filter(|s| s.token == token) {
+            s.send_input(Msg::ImeTapUp { seq });
         }
     }
 
@@ -4551,6 +4595,10 @@ fn normalize_phone_spec(screen_w: u16, screen_h: u16, screen_hz: u16) -> Vdispla
     }
 }
 
+#[cfg(all(test, feature = "relay-tests"))]
+#[path = "relay_tests.rs"]
+mod relay_tests;
+
 #[cfg(test)]
 mod keep_tests {
     use super::*;
@@ -5319,7 +5367,18 @@ mod keep_tests {
         dir: &std::path::Path,
         file_events: Option<tokio::sync::mpsc::UnboundedSender<(&'static str, String)>>,
     ) -> Arc<Inner> {
-        struct NoopCb(Option<tokio::sync::mpsc::UnboundedSender<(&'static str, String)>>);
+        offline_inner_with_events(dir, file_events, None)
+    }
+
+    pub(super) fn offline_inner_with_events(
+        dir: &std::path::Path,
+        file_events: Option<tokio::sync::mpsc::UnboundedSender<(&'static str, String)>>,
+        pcm: Option<tokio::sync::oneshot::Sender<(u64, i32, i32, usize)>>,
+    ) -> Arc<Inner> {
+        struct NoopCb(
+            Option<tokio::sync::mpsc::UnboundedSender<(&'static str, String)>>,
+            Mutex<Option<tokio::sync::oneshot::Sender<(u64, i32, i32, usize)>>>,
+        );
         impl Callback for NoopCb {
             fn on_file_pending(&self, json: &str) {
                 if let Some(tx) = &self.0 { let _ = tx.send(("pending", json.to_owned())); }
@@ -5348,7 +5407,13 @@ mod keep_tests {
             fn on_vdisplay_error(&self, _: u64, _: &str) {}
             fn on_vdisplay_pref(&self, _: u64, _: &str) {}
             fn on_audio_state(&self, _: u64, _: &str) {}
-            fn on_audio_pcm(&self, _: u64, _: i32, _: i32, _: &[u8]) {}
+            fn on_audio_pcm(&self, token: u64, hz: i32, channels: i32, data: &[u8]) {
+                if data.chunks_exact(2).any(|v| i16::from_le_bytes([v[0], v[1]]).unsigned_abs() > 100)
+                    && let Some(tx) = self.1.lock().unwrap().take()
+                {
+                    let _ = tx.send((token, hz, channels, data.len()));
+                }
+            }
             fn on_route_changed(&self, _: u64, _: bool) {}
             fn on_video_frame(&self, _: u64, _: i32, _: bool, _: i32, _: i32, _: i64, _: &[u8]) {}
         }
@@ -5379,7 +5444,7 @@ mod keep_tests {
             session_monitor_dpi: Mutex::new(BTreeMap::new()),
             audio: Mutex::new(AudioEngineState::default()),
             audio_runtime: Arc::new(AudioRuntime::new(false, 100)),
-            cb: Arc::new(NoopCb(file_events)),
+            cb: Arc::new(NoopCb(file_events, Mutex::new(pcm))),
             detoured: AtomicBool::new(false),
             desktop: watch::channel(None).0,
             devices_dispatch: Mutex::default(),

@@ -232,6 +232,7 @@ export interface FileTransferJob {
   error: string;
   paths: string[];
   texts: string[];
+  textIds: string[];
 }
 
 export interface ReceivedTextItem {
@@ -421,6 +422,69 @@ export function charToScan(ch: string): number {
   return 0;
 }
 
+export interface ScreenKey {
+  label: string;
+  shifted: string;
+  scan: number;
+  weight: number;
+  modifier: boolean;
+  repeat: boolean;
+}
+
+function key(label: string, scan: number, weight: number = 1, shifted: string = '', modifier: boolean = false): ScreenKey {
+  return {
+    label, shifted, scan, weight, modifier,
+    repeat: scan === SCAN_DELETE || scan === SCAN_BACKSPACE || arrows.includes(scan),
+  };
+}
+
+function printable(row: string, shifted: string): ScreenKey[] {
+  const keys: ScreenKey[] = [];
+  for (let i = 0; i < row.length; i++) keys.push(key(row[i], charToScan(row[i]), 1, shifted[i]));
+  return keys;
+}
+
+export function keyLegend(k: ScreenKey, shift: boolean, caps: boolean): string {
+  const upper = k.label.length === 1 && k.label >= 'a' && k.label <= 'z' ? shift !== caps : shift;
+  return upper && k.shifted ? k.shifted : k.label;
+}
+
+// The Mac injector translates PC Ctrl to Command and Win to Control, including right-side keys.
+export function fullKeyboardRows(mac: boolean, keypad: boolean = false): ScreenKey[][] {
+  if (keypad) {
+    return [
+      [key(mac ? 'Help' : 'Ins', SCAN_INSERT), key('Home', SCAN_HOME), key('PgUp', SCAN_PGUP),
+        key(mac ? 'Clear' : 'Num', 0x45), key('/', 0xe035), key('*', 0x37), key('-', 0x4a)],
+      [key(mac ? '⌦' : 'Del', SCAN_DELETE), key('End', SCAN_END), key('PgDn', SCAN_PGDN),
+        key('7', 0x47), key('8', 0x48), key('9', 0x49), key('+', 0x4e)],
+      [key(mac ? 'F13' : 'PrtSc', 0xe037), key(mac ? 'F14' : 'ScrLk', 0x46), key('Menu', 0xe05d),
+        key('4', 0x4b), key('5', 0x4c), key('6', 0x4d), key('⌫', SCAN_BACKSPACE)],
+      [key(mac ? '⌃' : 'Ctrl', mac ? SCAN_WIN : SCAN_CTRL, 1, '', true), key('↑', SCAN_UP), key('⇧', SCAN_SHIFT, 1, '', true),
+        key('1', 0x4f), key('2', 0x50), key('3', 0x51), key('Tab', SCAN_TAB)],
+      [key('←', SCAN_LEFT), key('↓', SCAN_DOWN), key('→', SCAN_RIGHT),
+        key('0', 0x52, 2), key('.', 0x53), key('↵', 0xe01c)],
+    ];
+  }
+  const fn: ScreenKey[] = [key(mac ? 'esc' : 'Esc', SCAN_ESC)];
+  for (let i = 1; i <= 12; i++) fn.push(key(`F${i}`, fKeyScan(i)));
+  fn.push(key(mac ? '⌦' : 'Del', SCAN_DELETE));
+  const numbers = printable('`1234567890-=', '~!@#$%^&*()_+');
+  numbers.push(key('⌫', SCAN_BACKSPACE, 1.6));
+  const top = [key('Tab', SCAN_TAB, 1.4)].concat(printable('qwertyuiop[]\\', 'QWERTYUIOP{}|'));
+  const home = [key(mac ? '⇪' : 'Caps', SCAN_CAPS, 1.7)].concat(printable("asdfghjkl;'", 'ASDFGHJKL:"'));
+  home.push(key(mac ? 'return' : 'Enter', SCAN_ENTER, 1.9));
+  const bottom = [key(mac ? '⇧' : 'Shift', SCAN_SHIFT, 2, '', true)].concat(printable('zxcvbnm,./', 'ZXCVBNM<>?'));
+  bottom.push(key(mac ? '⇧' : 'Shift', 0x36, 2, '', true));
+  const mods: ScreenKey[] = mac ? [key('⌃', SCAN_WIN, 1.1, '', true), key('⌥', SCAN_ALT, 1.1, '', true),
+    key('⌘', SCAN_CTRL, 1.3, '', true)] : [key('Ctrl', SCAN_CTRL, 1.3, '', true), key('Win', SCAN_WIN, 1.1, '', true),
+    key('Alt', SCAN_ALT, 1.1, '', true)];
+  mods.push(key(mac ? 'space' : 'Space', SCAN_SPACE, 4),
+    key(mac ? '⌘' : 'AltGr', mac ? SCAN_RCTRL : SCAN_RALT, 1.3, '', true),
+    key(mac ? '⌥' : 'Ctrl', mac ? SCAN_RALT : SCAN_RCTRL, 1.1, '', true),
+    key('←', SCAN_LEFT), key('↑', SCAN_UP), key('↓', SCAN_DOWN), key('→', SCAN_RIGHT));
+  return [fn, numbers, top, home, bottom, mods];
+}
+
 export function monitorShortRes(width: number, height: number): string {
   const shortSide = Math.min(width, height);
   if (shortSide >= 2160) return '4K';
@@ -497,8 +561,9 @@ export function formatBytes(bytes: number): string {
 }
 
 export function validTransferText(text: string): boolean {
-  const trimmed = text.trim();
-  return trimmed.length > 0 && trimmed.length <= 256 * 1024;
+  if (!text.trim() || text.length > 65536 || text.includes('\u0000')) return false;
+  try { return encodeURIComponent(text).replace(/%../g, '_').length <= 65536; }
+  catch { return false; }
 }
 
 interface RawMonitorJson {
@@ -686,7 +751,12 @@ interface RawTransferJobJson {
   doneCount?: number;
   error?: string;
   paths?: string[];
-  texts?: string[];
+  texts?: (string | WireText)[];
+}
+
+interface WireText {
+  id: string;
+  text: string;
 }
 
 interface RawTransfersEnvelopeJson {
@@ -707,6 +777,17 @@ export function parseFileTransfers(json: string): ParsedTransfers {
   for (let i = 0; i < rawJobs.length; i++) {
     const j = rawJobs[i];
     if (!j || !j.id) continue;
+    const texts: string[] = [];
+    const textIds: string[] = [];
+    if (Array.isArray(j.texts)) {
+      for (const entry of j.texts) {
+        if (typeof entry === 'string') texts.push(entry);
+        else if (entry && typeof entry.text === 'string' && /^[0-9a-f]{32}$/i.test(entry.id)) {
+          texts.push(entry.text);
+          textIds.push(entry.id);
+        }
+      }
+    }
     jobs.push({
       id: j.id,
       peer: peer,
@@ -718,7 +799,8 @@ export function parseFileTransfers(json: string): ParsedTransfers {
       doneCount: j.doneCount || 0,
       error: j.error || '',
       paths: Array.isArray(j.paths) ? j.paths : [],
-      texts: Array.isArray(j.texts) ? j.texts : [],
+      texts: texts,
+      textIds: textIds,
     });
   }
   return { peer: peer, jobs: jobs };

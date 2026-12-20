@@ -326,6 +326,8 @@ struct PaceFrame {
 }
 
 pub struct VideoTx {
+    #[cfg(windows)]
+    pub(crate) microphone: Arc<crate::audio::microphone::Receiver>,
     output: Arc<OutputFence>,
     conn: Connection,
     /// Per-connection congestion-controller floor shared with this connection's BBR instance.
@@ -383,6 +385,8 @@ impl VideoTx {
         let audio_red_level = Arc::new(AtomicU8::new(0));
         let now = Instant::now();
         let tx = Arc::new(VideoTx {
+            #[cfg(windows)]
+            microphone: Arc::default(),
             output: output.clone(),
             conn: conn.clone(),
             floor,
@@ -630,6 +634,10 @@ impl VideoTx {
     async fn read_feedback(self: Arc<Self>) {
         while let Ok(d) = self.conn.read_datagram().await {
             match d.first() {
+                #[cfg(windows)]
+                Some(&rc_audio::microphone::TAG) => {
+                    if !self.is_paused() { self.microphone.push(&d); }
+                }
                 Some(&T_ACK) => {
                     let Some(ack) = Ack::parse(&d) else { continue };
                     let mut s = self.st.lock().unwrap();

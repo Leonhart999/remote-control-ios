@@ -1,4 +1,4 @@
-import { ConfigurationConstant } from '@kit.AbilityKit';
+import { common, ConfigurationConstant } from '@kit.AbilityKit';
 import { deviceInfo } from '@kit.BasicServicesKit';
 import { display, window } from '@kit.ArkUI';
 import * as core from 'libentry.so';
@@ -22,8 +22,10 @@ import {
 } from '../Remote';
 import {
   acceptPendingFiles,
+  clearUpload,
   declinePendingFiles,
   exportReceivedFile,
+  initSecureCore,
   NetworkWatcher,
   pickAndSendDocuments,
   pickAndSendPhotos,
@@ -38,8 +40,13 @@ import { DeviceModel, DeviceRow } from '../components/DeviceRow';
 import { AddDeviceSheet } from '../components/AddDeviceSheet';
 import { IncomingOfferCard, ReceivedTextBanner, SendTextSheet, TransferProgressList } from '../components/FileActions';
 import { SettingsView } from '../components/SettingsView';
+import { TransferTask } from '../TransferTask';
+import { ShareSheet } from '../components/ShareSheet';
+import { AudioRoute } from '../AudioRoute';
 import { Session } from '../components/Session';
 
+PersistentStorage.persistProp('liveGlass', true);
+PersistentStorage.persistProp('verifyUnlock', false);
 PersistentStorage.persistProp('themeMode', 'system');
 PersistentStorage.persistProp('appLanguage', 'system');
 PersistentStorage.persistProp('customDeviceName', '');
@@ -65,6 +72,16 @@ struct Index {
   @StorageLink('etRoomCode') private etRoomCode: string = '';
   @StorageLink('etEnabled') private etEnabled: boolean = false;
 
+  @StorageLink('incomingShare') @Watch('onShareChanged') private inbox: string = '';
+
+  private onShareChanged(): void {
+    if (this.inbox && this.pendingLobbyJson) {
+      try { this.updateLobby(this.pendingLobbyJson); } catch { this.notice = this.s().lobbyUpdateError; }
+    }
+  }
+  private transferTask: TransferTask = new TransferTask();
+  private live: boolean = false;
+  private pip: boolean = false;
   @State private ready: boolean = false;
   @State private starting: boolean = false;
   @State private initError: string = '';
@@ -104,6 +121,8 @@ struct Index {
   private deviceModels: Map<string, DeviceModel> = new Map<string, DeviceModel>();
   private networkWatcher: NetworkWatcher = new NetworkWatcher();
   private seenTextJobs: Set<string> = new Set<string>();
+  private textReceipts: Map<string, string> = new Map<string, string>();
+  private savedPaths: Map<string, string[]> = new Map<string, string[]>();
 
   private isDarkMode(): boolean {
     return resolvePalette(this.themeMode, this.systemDark).isDark;
@@ -164,10 +183,36 @@ struct Index {
     }
   }
 
-  private refreshVaultEntries(): void {
+  private vaultRevision: number = 0;
+  private audioRoute: AudioRoute = new AudioRoute();
+
+  private vaultError(): void {
+    if (this.disposed) return;
+    const msg = this.isEnglish() ? 'Secure storage unavailable. Check your device lock.' : '安全存储不可用，请检查设备锁。';
+    this.notice = msg;
+    try { this.getUIContext().getPromptAction().showToast({ message: msg }); } catch {}
+  }
+
+  private async refreshVaultEntries(): Promise<void> {
     const context = this.getUIContext().getHostContext();
     if (!context) return;
-    this.vaultEntries = UnlockVault.listMeta(context);
+    const revision = ++this.vaultRevision;
+    try {
+      const entries = await UnlockVault.listMeta(context);
+      if (!this.disposed && revision === this.vaultRevision) this.vaultEntries = entries;
+    } catch {
+      if (revision === this.vaultRevision) this.vaultError();
+    }
+  }
+
+  private async changeVault(hostId: string, auto?: boolean): Promise<void> {
+    const ctx = this.getUIContext().getHostContext();
+    if (!ctx) return;
+    try {
+      const ok = auto === undefined ? await UnlockVault.remove(ctx, hostId) : await UnlockVault.setAuto(ctx, hostId, auto);
+      if (!ok) this.vaultError();
+    } catch { this.vaultError(); }
+    if (!this.disposed) await this.refreshVaultEntries();
   }
 
   private buildDeviceNameLookup(): Record<string, string> {
@@ -187,7 +232,6 @@ struct Index {
   aboutToAppear(): void {
     this.loadFeedbackPrefs();
     this.syncSystemBars();
-    this.refreshVaultEntries();
     this.initialize();
   }
 
@@ -223,15 +267,29 @@ struct Index {
       const context = this.getUIContext().getHostContext();
       if (!context) throw new Error('Context unavailable');
       core.setLanguage(this.isEnglish() ? 'en' : 'zh');
-      const error = await core.init(context.filesDir, deviceInfo.deviceType === 'tablet');
+      const error = await initSecureCore(context, deviceInfo.deviceType === 'tablet');
       if (this.disposed) return;
       this.initError = error ? localizeNativeMessage(this.s(), error) : '';
       this.ready = !error;
       if (this.ready) {
+        this.refreshVaultEntries();
         core.setRelayOnly(this.relayOnly);
         core.setDeviceName(this.effectiveDeviceName());
         this.syncEasyTierOnInit();
         core.foreground(this.visible);
+        this.transferTask.attach(context as common.UIAbilityContext, () => {
+          if (this.visible) {
+            try { this.getUIContext().getPromptAction().showToast({ message: this.isEnglish() ?
+              'Background transfer unavailable. Keep this app open.' : '无法申请后台传输，请保持应用在前台。' }); } catch {}
+          }
+        }, () => {
+          if (this.visible || this.pip || this.disposed) return;
+          const activity = core.pollActivity();
+          if (activity.ended) this.live = false;
+          activity.fileTransfers?.forEach((json: string) => this.handleFileTransfers(json));
+          if (activity.ended) this.updateTask();
+        });
+        this.audioRoute.start();
         this.networkWatcher.start();
         this.startPolling();
       }
@@ -268,12 +326,12 @@ struct Index {
   }
 
   private updateLobby(json: string): void {
-    if (json === this.lastLobbyJson) return;
-    if (this.session) {
+    if (this.session && !this.inbox) {
       this.pendingLobbyJson = json;
       return;
     }
-    this.applyLobbyJson(json);
+    this.pendingLobbyJson = '';
+    if (json !== this.lastLobbyJson) this.applyLobbyJson(json);
   }
 
   private applyLobbyJson(json: string): void {
@@ -333,17 +391,34 @@ struct Index {
     }
   }
 
+  private updateTask(): void {
+    const active = this.transferJobs.some((j: FileTransferJob) => j.state === 'queued' || j.state === 'running');
+    this.transferTask.update(this.live, active, this.visible || this.pip);
+  }
+
+  private setPreview(active: boolean): void {
+    if (this.disposed || !this.session || this.pip === active) return;
+    this.pip = active;
+    if (!this.visible) core.foreground(active);
+    this.updateTask();
+  }
+
   private handleFileTransfers(json: string): void {
     try {
       const parsed = parseFileTransfers(json);
-      const others = this.transferJobs.filter((j: FileTransferJob) => j.peer !== parsed.peer);
+      const others = this.transferJobs.filter((j: FileTransferJob) => j.peer !== parsed.peer ||
+        ((j.state === 'completed' || j.state === 'failed' || j.state === 'canceled') && !parsed.jobs.some(n => n.id === j.id)));
       const merged = others.concat(parsed.jobs);
-      this.transferJobs = merged;
+      this.transferJobs = merged.filter((j: FileTransferJob, i: number) => i >= merged.length - 40 ||
+        j.paths.length > 0 || j.state === 'running' || j.state === 'queued');
+      this.updateTask();
 
       for (let i = 0; i < parsed.jobs.length; i++) {
         const job = parsed.jobs[i];
-        if (job.state === 'completed' && job.texts.length > 0 && !this.seenTextJobs.has(job.id)) {
+        if (job.state === 'completed' || job.state === 'failed' || job.state === 'canceled') clearUpload(job.id);
+        if (job.texts.length > 0 && !this.seenTextJobs.has(job.id)) {
           this.seenTextJobs.add(job.id);
+          if (job.textIds.length) this.textReceipts.set(job.id, JSON.stringify({ peer: job.peer, id: job.id, texts: job.textIds }));
           const item: ReceivedTextItem = {
             id: job.id,
             peer: job.peer,
@@ -363,12 +438,12 @@ struct Index {
     const context = this.getUIContext().getHostContext();
     if (!context) return;
     const textOnly = offer.textCount > 0 && offer.textCount === offer.count;
-    acceptPendingFiles(context, offer.peer, offer.batch, textOnly);
+    if (!acceptPendingFiles(context, offer.peer, offer.batch, textOnly)) return;
     this.pendingOffers = this.pendingOffers.filter((o: PendingFileOffer) => !(o.peer === offer.peer && o.batch === offer.batch));
   }
 
   private declineOffer(offer: PendingFileOffer): void {
-    declinePendingFiles(offer.peer, offer.batch);
+    if (!declinePendingFiles(offer.peer, offer.batch)) return;
     this.pendingOffers = this.pendingOffers.filter((o: PendingFileOffer) => !(o.peer === offer.peer && o.batch === offer.batch));
   }
 
@@ -390,7 +465,31 @@ struct Index {
     const ok = await exportReceivedFile(context, path);
     if (ok) {
       this.notice = this.s().fileTransferDone;
+      const job = this.transferJobs.find((j: FileTransferJob) => j.paths.includes(path));
+      if (job) {
+        const paths: string[] = this.savedPaths.get(job.id) || [];
+        if (!paths.includes(path)) paths.push(path);
+        this.savedPaths.set(job.id, paths);
+        if (paths.length === job.paths.length) this.finishFiles(job.id);
+      }
     }
+  }
+
+  private finishFiles(id: string): void {
+    const job = this.transferJobs.find((j: FileTransferJob) => j.id === id);
+    if (job && job.paths.length > 0) {
+      const paths: string[] = this.savedPaths.get(id) || [];
+      if (!core.acceptFiles(JSON.stringify({ peer: job.peer, id: id, paths: paths }))) return;
+      this.savedPaths.delete(id);
+    }
+    this.transferJobs = this.transferJobs.filter((j: FileTransferJob) => j.id !== id);
+  }
+
+  private finishText(id: string): void {
+    const receipt = this.textReceipts.get(id);
+    if (receipt && !core.acceptFiles(receipt)) return;
+    this.textReceipts.delete(id);
+    this.receivedTexts = this.receivedTexts.filter((t: ReceivedTextItem) => t.id !== id);
   }
 
   private pollLobby(): void {
@@ -398,8 +497,8 @@ struct Index {
     if (!update) return;
     try {
       if (update.devices) this.updateLobby(update.devices);
-      if (update.filePending) this.handleFilePending(update.filePending);
-      if (update.fileTransfers) this.handleFileTransfers(update.fileTransfers);
+      update.filePending?.forEach((json: string) => this.handleFilePending(json));
+      update.fileTransfers?.forEach((json: string) => this.handleFileTransfers(json));
       if (update.notice) this.notice = localizeNativeMessage(this.s(), update.notice);
     } catch {
       this.notice = this.s().lobbyUpdateError;
@@ -408,7 +507,9 @@ struct Index {
 
   onPageShow(): void {
     this.visible = true;
+    this.updateTask();
     if (this.ready) {
+      this.audioRoute.refresh();
       core.foreground(true);
       this.networkWatcher.refreshNetworkInfo(true);
     }
@@ -418,7 +519,8 @@ struct Index {
   onPageHide(): void {
     this.visible = false;
     clearInterval(this.pollTimer);
-    if (this.ready) core.foreground(false);
+    if (this.ready && !this.pip) core.foreground(false);
+    this.updateTask();
   }
 
   aboutToDisappear(): void {
@@ -426,10 +528,13 @@ struct Index {
     clearInterval(this.pollTimer);
     clearTimeout(this.scanTimer);
     this.networkWatcher.stop();
+    this.audioRoute.stop();
+    this.transferTask.dispose();
     if (this.session) core.disconnect();
   }
 
   onBackPress(): boolean {
+    if (this.inbox) { this.inbox = ''; return true; }
     if (this.sendTextTargetId.length > 0) {
       this.sendTextTargetId = '';
       return true;
@@ -604,6 +709,10 @@ struct Index {
     core.disconnect();
     this.session = '';
     this.sessionHostId = '';
+    this.live = false;
+    this.pip = false;
+    if (!this.visible) core.foreground(false);
+    this.updateTask();
     this.syncSystemBars();
     this.refreshVaultEntries();
     if (this.pendingLobbyJson) {
@@ -746,7 +855,7 @@ struct Index {
               showDivider: false,
               onConnect: (target: DeviceModel) => { this.connect(target); },
               onConfirmRemove: (target: DeviceModel) => {
-                this.confirmRemove(target.name || target.short_id, () => { core.forget(target.id); });
+                this.confirmRemove(target.name || target.short_id, () => { core.forget(target.id); this.changeVault(target.id); });
               },
               onSendFiles: (target: DeviceModel) => { this.sendFilesToPeer(target.id); },
               onSendPhotos: (target: DeviceModel) => { this.sendPhotosToPeer(target.id); },
@@ -776,7 +885,7 @@ struct Index {
             showDivider: true,
             onConnect: (target: DeviceModel) => { this.connect(target); },
             onConfirmRemove: (target: DeviceModel) => {
-              this.confirmRemove(target.name || target.short_id, () => { core.forget(target.id); });
+              this.confirmRemove(target.name || target.short_id, () => { core.forget(target.id); this.changeVault(target.id); });
             },
             onSendFiles: (target: DeviceModel) => { this.sendFilesToPeer(target.id); },
             onSendPhotos: (target: DeviceModel) => { this.sendPhotosToPeer(target.id); },
@@ -814,10 +923,8 @@ struct Index {
           item: item,
           isDark: darkOverlay ? true : this.isDarkMode(),
           isEn: this.isEnglish(),
-          onCopied: () => { this.notice = this.s().copied; },
-          onDismiss: () => {
-            this.receivedTexts = this.receivedTexts.filter((t: ReceivedTextItem) => t.id !== item.id);
-          },
+          onCopied: () => { this.notice = this.s().copied; this.finishText(item.id); },
+          onDismiss: () => { this.finishText(item.id); },
         })
       }, (item: ReceivedTextItem) => item.id)
 
@@ -827,9 +934,7 @@ struct Index {
           isDark: darkOverlay ? true : this.isDarkMode(),
           isEn: this.isEnglish(),
           onExportFile: (path: string) => { this.exportJobFile(path); },
-          onDismissJob: (id: string) => {
-            this.transferJobs = this.transferJobs.filter((j: FileTransferJob) => j.id !== id);
-          },
+          onDismissJob: (id: string) => { this.finishFiles(id); },
         })
       }
     }
@@ -959,6 +1064,9 @@ struct Index {
           hostId: this.sessionHostId,
           hostName: this.session,
           visible: this.visible,
+          covered: this.inbox.length > 0 || this.sendTextTargetId.length > 0,
+          onConnected: (active: boolean) => { this.live = active; this.updateTask(); },
+          onPip: (active: boolean) => { this.setPreview(active); },
           isEn: this.isEnglish(),
           defaultTouchMode: this.defaultTouchMode,
           feedbackPrefs: this.feedbackPrefs,
@@ -981,12 +1089,12 @@ struct Index {
           lobbyChanged: (json: string) => { this.updateLobby(json); },
         })
 
-        if (this.pendingOffers.length > 0 || this.receivedTexts.length > 0) {
-          Column() {
+        if (this.pendingOffers.length > 0 || this.receivedTexts.length > 0 || this.transferJobs.length > 0) {
+          Scroll() {
             this.fileTransferBanners(true)
           }
           .width('92%')
-          .constraintSize({ maxWidth: 420 })
+          .constraintSize({ maxWidth: 420, maxHeight: '40%' })
           .position({ x: '4%', y: 56 })
         }
       } else {
@@ -994,6 +1102,7 @@ struct Index {
 
         if (this.showSettings) {
           SettingsView({
+            visible: this.visible && !this.inbox,
             isDark: this.isDarkMode(),
             isEn: this.isEnglish(),
             themeMode: this.themeMode,
@@ -1037,20 +1146,8 @@ struct Index {
             },
             onDefaultTouchModeChange: (mode: TouchMode) => { this.defaultTouchMode = mode; },
             onFeedbackPrefsChange: (prefs: FeedbackPrefs) => { this.saveFeedbackPrefs(prefs); },
-            onVaultToggleAuto: (hostId: string, autoUnlock: boolean) => {
-              const ctx = this.getUIContext().getHostContext();
-              if (ctx) {
-                UnlockVault.setAuto(ctx, hostId, autoUnlock);
-                this.refreshVaultEntries();
-              }
-            },
-            onVaultRemove: (hostId: string) => {
-              const ctx = this.getUIContext().getHostContext();
-              if (ctx) {
-                UnlockVault.remove(ctx, hostId);
-                this.refreshVaultEntries();
-              }
-            },
+            onVaultToggleAuto: (hostId: string, autoUnlock: boolean) => { this.changeVault(hostId, autoUnlock); },
+            onVaultRemove: (hostId: string) => { this.changeVault(hostId); },
             onEasyTierSave: (room: EasyTierRoom, enable: boolean): boolean => {
               return this.saveEasyTierRoom(room, enable);
             },
@@ -1082,12 +1179,18 @@ struct Index {
           targetName: this.sendTextTargetName,
           isDark: this.session.length > 0 ? true : this.isDarkMode(),
           isEn: this.isEnglish(),
-          onSend: (text: string) => { sendFileTextToPeer(this.sendTextTargetId, text); },
+          onSend: (text: string): boolean => sendFileTextToPeer(this.sendTextTargetId, text),
           onDismiss: () => {
             this.sendTextTargetId = '';
             this.sendTextTargetName = '';
           },
         })
+      }
+      if (this.inbox && this.ready) {
+        ForEach([this.inbox], (_value: string) => {
+          ShareSheet({ inbox: $inbox, peers: this.activeDevices, en: this.isEnglish(),
+            dark: !!this.session || this.isDarkMode() })
+        }, (value: string) => value.slice(0, 32))
       }
     }
     .width('100%')

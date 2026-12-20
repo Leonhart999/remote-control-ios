@@ -192,6 +192,10 @@ export interface RcStrings {
   sessionBackToHub: string;
   sessionSwipeBackAgain: string;
   sessionKeyboard: string;
+  sessionFullKeyboard: string;
+  sessionHideFullKeyboard: string;
+  sessionAutoIme: string;
+  sessionManualIme: string;
   sessionHideInput: string;
   sessionMute: string;
   sessionUnmute: string;
@@ -445,6 +449,10 @@ export const ZhRcStrings: RcStrings = {
   sessionBackToHub: '概览',
   sessionSwipeBackAgain: '再滑一次断开并返回电脑列表',
   sessionKeyboard: '键盘',
+  sessionFullKeyboard: '全键盘',
+  sessionHideFullKeyboard: '收起全键盘',
+  sessionAutoIme: '自动弹出',
+  sessionManualIme: '手动弹出',
   sessionHideInput: '收起输入',
   sessionMute: '静音',
   sessionUnmute: '开启声音',
@@ -698,6 +706,10 @@ export const EnRcStrings: RcStrings = {
   sessionBackToHub: 'Hub',
   sessionSwipeBackAgain: 'Swipe back again to disconnect',
   sessionKeyboard: 'Keyboard',
+  sessionFullKeyboard: 'Full keyboard',
+  sessionHideFullKeyboard: 'Hide keys',
+  sessionAutoIme: 'Auto IME',
+  sessionManualIme: 'Manual IME',
   sessionHideInput: 'Hide input',
   sessionMute: 'Mute',
   sessionUnmute: 'Unmute',
@@ -780,6 +792,10 @@ export function countDevicesText(s: RcStrings, count: number): string {
 }
 
 export function localizeNativeMessage(s: RcStrings, raw: string): string {
+  if (!s.isEn && raw === 'Could not open the protected device identity. Unlock this device and retry.') {
+    return '无法读取受保护的设备身份。请解锁本机后重试，勿清除应用数据。';
+  }
+  if (!s.isEn && raw === 'File transfer updates delayed; check pending files') return '文件传输更新延迟，请检查待接收文件。';
   if (!s.isEn) return raw;
   if (raw === '连接码已识别，正在与对方握手…') return 'Connection code recognized, handshaking…';
   if (raw === '连接码已识别。中转未响应，正在尝试直连电脑…') return 'Relay unreachable; trying direct connection…';

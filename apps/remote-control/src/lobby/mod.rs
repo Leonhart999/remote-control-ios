@@ -29,6 +29,11 @@ pub struct LobbyArgs {
     /// Device key file (default: device.key in the current user's app data directory).
     #[arg(long)]
     key: Option<PathBuf>,
+    #[cfg(windows)]
+    /// Local host only. Play authorized remote microphone audio on this exact render
+    /// endpoint ID (see microphone-outputs). Virtual input requires an existing driver.
+    #[arg(long, value_name = "ENDPOINT_ID")]
+    microphone_output: Option<String>,
     /// Extra arguments for each session's `view` process (for tests).
     #[arg(long, hide = true, allow_hyphen_values = true)]
     view_args: Option<String>,
@@ -237,7 +242,14 @@ pub fn run(a: LobbyArgs) -> Result<()> {
     let log = key.with_file_name("lobby.log");
     #[cfg(windows)]
     if !first_lobby(&key) {
+        anyhow::ensure!(a.microphone_output.is_none(), "Exit the existing lobby before selecting a microphone output");
         return Ok(());
+    }
+    #[cfg(windows)]
+    if let Some(id) = &a.microphone_output {
+        anyhow::ensure!(!backend::PREVIEW && (a.own_node || crate::install::service_running().is_none()),
+            "Microphone output requires an in-process host, not the background service or preview");
+        crate::audio::microphone::select_output(id)?;
     }
     #[cfg(target_os = "macos")]
     let Some(_lobby_lock) = first_lobby(&key)? else { return Ok(()) };

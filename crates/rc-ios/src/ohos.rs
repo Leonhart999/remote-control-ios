@@ -5,12 +5,36 @@ use std::{
 
 use super::{cs, ffi, get_engine, rstr};
 
+/// Starts the engine using an authenticated seed already unwrapped by HarmonyOS.
+///
+/// # Safety
+/// The string and callback requirements are the same as `rc_init`. `seed` must
+/// point to `len` readable bytes and remain valid for the duration of the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ohos_init_with_identity(
+    files_dir: *const c_char,
+    device_name: *const c_char,
+    callbacks: super::RcCallbacks,
+    seed: *const u8,
+    len: usize,
+) -> *mut c_char {
+    ffi(|| super::out("Engine initialization panicked"), || {
+        if seed.is_null() || len != 32 || files_dir.is_null() {
+            return super::out("Invalid device identity or directory");
+        }
+        let identity = unsafe { &*seed.cast::<[u8; 32]>() };
+        unsafe { super::init_engine(files_dir, device_name, callbacks, Some(identity)) }
+    })
+}
+
 /// HarmonyOS-only extended callbacks matching Android capabilities without altering `RcCallbacks`.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct OhosExtCallbacks {
     pub ctx: *mut c_void,
     pub on_touch_capability: Option<extern "C" fn(ctx: *mut c_void, session_token: u64, supported: bool)>,
+    pub on_ime_capability: Option<extern "C" fn(ctx: *mut c_void, session_token: u64, supported: bool)>,
+    pub on_ime_target: Option<extern "C" fn(ctx: *mut c_void, session_token: u64, seq: u32, field: u32)>,
     pub on_relative_mouse: Option<extern "C" fn(ctx: *mut c_void, session_token: u64, active: bool)>,
     pub on_gamepad_rumble: Option<extern "C" fn(ctx: *mut c_void, session_token: u64, slot: i32, large_motor: i32, small_motor: i32)>,
     pub on_gamepad_driver_status: Option<extern "C" fn(ctx: *mut c_void, session_token: u64, status: i32, error: *const c_char)>,
@@ -23,6 +47,8 @@ impl Default for OhosExtCallbacks {
         Self {
             ctx: std::ptr::null_mut(),
             on_touch_capability: None,
+            on_ime_capability: None,
+            on_ime_target: None,
             on_relative_mouse: None,
             on_gamepad_rumble: None,
             on_gamepad_driver_status: None,
@@ -50,6 +76,29 @@ pub(crate) fn dispatch_touch_capability(token: u64, supported: bool) {
     if let Some(f) = cb.on_touch_capability {
         f(cb.ctx, token, supported);
     }
+}
+
+pub(crate) fn dispatch_ime_capability(token: u64, supported: bool) {
+    let cb = current_ext();
+    if let Some(f) = cb.on_ime_capability {
+        f(cb.ctx, token, supported);
+    }
+}
+
+pub(crate) fn dispatch_ime_target(token: u64, seq: u32, field: u32) {
+    let cb = current_ext();
+    if let Some(f) = cb.on_ime_target {
+        f(cb.ctx, token, seq, field);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ohos_ime_tap_up(session_token: u64, seq: u32) {
+    ffi(|| (), || {
+        if let Some(engine) = get_engine() {
+            engine.ime_tap_up(session_token, seq);
+        }
+    });
 }
 
 pub(crate) fn dispatch_relative_mouse(token: u64, active: bool) {
@@ -131,6 +180,29 @@ pub unsafe extern "C" fn ohos_set_remember_monitor_dpi(id_hex: *const c_char, se
             eng.set_remember_monitor_dpi(&id, session_token, enabled);
         }
     });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ohos_microphone_state(token: u64) -> u8 {
+    ffi(|| 0, || get_engine().map_or(0, |e| e.microphone_state(token)))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ohos_set_microphone(token: u64, enabled: bool) -> bool {
+    ffi(|| false, || get_engine().is_some_and(|e| e.set_microphone(token, enabled)))
+}
+
+/// # Safety
+/// `samples` points to a borrowed, aligned 20 ms mono PCM frame for the duration of this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ohos_push_microphone_pcm(token: u64, samples: *const i16, count: usize) -> bool {
+    ffi(|| false, || {
+        if count != 960 || samples.is_null() || !samples.is_aligned() {
+            return false;
+        }
+        let pcm = unsafe { std::slice::from_raw_parts(samples, count) };
+        get_engine().is_some_and(|e| e.push_microphone_pcm(token, pcm))
+    })
 }
 
 #[unsafe(no_mangle)]

@@ -27,6 +27,11 @@ export interface GamepadRumbleUpdate {
   smallMotor: number;
 }
 
+export interface ImeTargetUpdate {
+  seq: number;
+  field: number;
+}
+
 export interface LockStateUpdate {
   locked: boolean;
   canUnlock: boolean;
@@ -64,8 +69,8 @@ export interface Update {
   state?: string;
   message?: string;
   notice?: string;
-  filePending?: string;
-  fileTransfers?: string;
+  filePending?: string[];
+  fileTransfers?: string[];
   width?: number;
   height?: number;
   encoder?: string;
@@ -94,6 +99,8 @@ export interface Update {
   routeRelayOnly?: boolean;
   hostMac?: boolean;
   touchCapability?: boolean;
+  imeSupported?: boolean;
+  imeTarget?: ImeTargetUpdate;
   relativeMouse?: boolean;
   gamepadRumble?: GamepadRumbleUpdate;
   gamepadDriver?: DriverStatusUpdate;
@@ -101,11 +108,22 @@ export interface Update {
   unlockResult?: UnlockResultUpdate;
 }
 
+export const initSecure: (directory: string, tablet: boolean, seed: Uint8Array) => Promise<string>;
+/** @deprecated Fails closed. Use initSecureCore in Services. */
 export const init: (directory: string, tablet: boolean) => Promise<string>;
 export const paste: (code: string) => Promise<string>;
 export const diagnose: (netInfoJson: string, platform: string) => Promise<string>;
+export interface BackgroundActivity {
+  ended: boolean;
+  fileTransfers?: string[];
+}
+export const pollActivity: () => BackgroundActivity;
 export const poll: () => Update | undefined;
 export const scan: () => void;
+export const setCursorLocked: (windowId: number, locked: boolean) => boolean;
+export const microphoneStatus: () => number;
+export const requestMicrophone: () => boolean;
+export const stopMicrophone: () => void;
 export const foreground: (active: boolean) => void;
 export const setLanguage: (lang: string) => void;
 export const setDeviceName: (name: string) => void;
@@ -135,10 +153,12 @@ export const surface: (id: string) => void;
 export const detachSurface: (id: string) => void;
 export const move: (x: number, y: number) => void;
 export const button: (button: number, down: boolean) => void;
+export const imeTapUp: (seq: number) => void;
 export const wheel: (delta: number, horizontal: boolean) => void;
 export const key: (scan: number, down: boolean) => void;
 export const text: (text: string) => void;
 export const release: () => void;
+export const setAudioDeviceRate: (hz: number) => void;
 export const toggleAudio: () => void;
 export const clipboard: (text: string) => void;
 export const clipboardImage: (png: ArrayBuffer) => void;

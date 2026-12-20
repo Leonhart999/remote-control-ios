@@ -12,6 +12,7 @@ void detachSurface(uint64_t id);
 void video(void *, uint64_t, int32_t, bool, int32_t, int32_t, int64_t, const uint8_t *, size_t);
 void pcm(void *, uint64_t, uint32_t, uint8_t, const int16_t *, size_t);
 bool hasPicture();
+int32_t takeRateCorrection();
 void pause(bool paused);
 void notify(uint64_t token, const std::string &message);
 }

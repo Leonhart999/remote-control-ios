@@ -1,3 +1,4 @@
+import { LocalAuth } from '../LocalAuth';
 import { deviceInfo } from '@kit.BasicServicesKit';
 import { connection } from '@kit.NetworkKit';
 import * as core from 'libentry.so';
@@ -23,7 +24,7 @@ import { AppLanguage, RcStrings, stringsFor } from '../Strings';
 import { copyPlainText } from '../UiHelpers';
 import { StatusDot } from './AmbientBackdrop';
 
-const APP_VERSION = '0.2.0';
+const APP_VERSION = '0.5.0';
 
 interface NetInfoSnapshot {
   transport: string;
@@ -39,6 +40,28 @@ interface NetInfoSnapshot {
 
 @Component
 export struct SettingsView {
+  private auth: LocalAuth = new LocalAuth();
+  @Prop @Watch('visibilityChanged') visible: boolean = true;
+  private visibilityChanged(): void {
+    if (!this.visible) this.auth.cancel();
+  }
+  @State private verifying: boolean = false;
+  private closed: boolean = false;
+  private async updateVerification(): Promise<void> {
+    if (this.verifying || !this.visible) return;
+    this.verifying = true;
+    const next = !this.verifyUnlock;
+    const ok = await this.auth.confirm(this.isEn);
+    if (this.closed) return;
+    this.verifying = false;
+    if (!this.visible) return;
+    if (ok) this.verifyUnlock = next;
+    else {
+      try { this.getUIContext().getPromptAction().showToast({ message: this.isEn ? 'Verification not completed' : '未完成身份验证' }); } catch {}
+    }
+  }
+  @StorageLink('liveGlass') private liveGlass: boolean = true;
+  @StorageLink('verifyUnlock') private verifyUnlock: boolean = false;
   @Prop isDark: boolean = false;
   @Prop isEn: boolean = false;
   @Prop themeMode: ThemeMode = 'system';
@@ -93,6 +116,8 @@ export struct SettingsView {
   }
 
   aboutToDisappear(): void {
+    this.closed = true;
+    this.auth.cancel();
     clearTimeout(this.copyTimer);
     clearTimeout(this.etSavedTimer);
   }
@@ -690,6 +715,9 @@ export struct SettingsView {
 
               Divider().strokeWidth(0.5).color(this.c().separator)
 
+              this.switchRow(this.isEn ? 'Live glass effects' : '实时玻璃效果', this.liveGlass, (v: boolean) => {
+                this.liveGlass = v;
+              })
               Column({ space: 8 }) {
                 Text(this.s().langTitle)
                   .fontSize(15)
@@ -816,6 +844,15 @@ export struct SettingsView {
             // 4. Auto-Unlock Vault
             this.sectionHeader('vault')
             Column() {
+              Row({ space: 10 }) {
+                Text(this.isEn ? 'Verify before auto-unlock' : '自动解锁前验证本机身份')
+                  .fontColor(this.c().label).fontSize(14.5).layoutWeight(1)
+                Button(this.verifying ? (this.isEn ? 'Verifying…' : '正在验证…') :
+                  (this.verifyUnlock ? (this.isEn ? 'Disable' : '关闭验证') : (this.isEn ? 'Enable' : '启用验证')))
+                  .id('verify-unlock').fontSize(13).height(36).enabled(!this.verifying)
+                  .fontColor(this.c().accent).backgroundColor(this.c().accentTint)
+                  .onClick(() => { this.updateVerification(); })
+              }.width('100%').padding({ left: 16, right: 14, top: 10, bottom: 10 })
               if (this.vaultEntries.length === 0) {
                 Text(this.s().autoUnlockEmpty)
                   .fontSize(13.5)
