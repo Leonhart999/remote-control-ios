@@ -170,6 +170,17 @@ final class AppModel: ObservableObject {
     /// Bumped by every paste and every new Add sheet: a late result from an older one is dropped.
     private var pasteSeq = 0
     private let defaults = UserDefaults.standard
+    @Published private(set) var shortcutCatalog = ShortcutCatalog.load()
+    private var hasDeviceSnapshot = false
+    private var shortcutForeground = false
+    private var queuedShortcut: ShortcutLaunchRequest?
+    private var activeShortcut: ShortcutLaunchRequest?
+    private var shortcutTimeout: DispatchWorkItem?
+    private var shortcutHasWindows = false
+    private var shortcutLiveDisplayID: String?
+    private var shortcutSelectedDisplay = false
+    private var shortcutRaisedWindow = false
+    private var forgettingHosts: Set<String> = []
     private let networkMonitor: NetworkMonitor
     private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
     private var backgroundSince: Date? { pictureInPictureBackgroundPolicy.enteredAt }
@@ -189,7 +200,13 @@ final class AppModel: ObservableObject {
     @MainActor
     init() {
         networkMonitor = NetworkMonitor()
-        modelName = UIDevice.current.model // "iPad" / "iPhone"
+        modelName = DeviceModelName.resolveDefaultName(
+            systemDeviceName: UIDevice.current.name,
+            hardwareIdentifier: NetEnvCollector.hardwareModel(),
+            simulatorModelIdentifier: ProcessInfo.processInfo.environment["SIMULATOR_MODEL_IDENTIFIER"],
+            fallbackModel: UIDevice.current.model,
+            maxLength: Self.maxNameLength
+        )
         customName = defaults.string(forKey: "device_name") ?? ""
         relayOnly = defaults.bool(forKey: "relay_only")
         audioEnabled = defaults.bool(forKey: "audio_enabled")
@@ -253,6 +270,8 @@ final class AppModel: ObservableObject {
                 self.resetMonitorSwitch()
             }
             self.hasFirstFrame = true
+            if self.activeShortcut == nil { self.rememberWorkspace() }
+            self.advanceShortcut()
         }
         bridge.video.onSizeChange = { [weak self] size in
             guard let self, !self.monitorSwitch.isPending || self.monitorSwitch.awaitsFreshPicture else { return }
@@ -269,6 +288,139 @@ final class AppModel: ObservableObject {
     var deviceName: String { customName.isEmpty ? modelName : customName }
 
     var isEnglish: Bool { appLanguage.resolvedIsEnglish() }
+
+    // MARK: - System entry points (main queue, like the engine callbacks)
+
+    func setShortcutForeground(_ active: Bool) {
+        shortcutForeground = active
+        if active { advanceShortcut() } else if activeShortcut != nil { cancelShortcut() }
+    }
+
+    func enqueueShortcutLaunch(_ request: ShortcutLaunchRequest) {
+        cancelShortcut()
+        queuedShortcut = request
+        let timeout = DispatchWorkItem { [weak self] in
+            self?.cancelShortcut("未等到电脑的最新状态，请在 App 中手动选择。")
+        }
+        shortcutTimeout = timeout
+        DispatchQueue.main.asyncAfter(deadline: .now() + 60, execute: timeout)
+        advanceShortcut()
+    }
+
+    private func cancelShortcut(_ message: String? = nil) {
+        queuedShortcut = nil
+        activeShortcut = nil
+        shortcutSelectedDisplay = false
+        shortcutRaisedWindow = false
+        shortcutTimeout?.cancel()
+        shortcutTimeout = nil
+        if let message { showToast(message) }
+    }
+
+    private func reconcileShortcutCatalog() {
+        let remembered = Set(devices.filter(\.remembered).map(\.id))
+        forgettingHosts.formIntersection(remembered)
+        var next = shortcutCatalog
+        next.reconcile(devices.filter { !forgettingHosts.contains($0.id) })
+        let changed = next != shortcutCatalog
+        if changed { shortcutCatalog = next; next.save() }
+        if changed || !hasDeviceSnapshot {
+            RemoteControlSpotlight.update(next.computers)
+            RemoteControlShortcuts.updateAppShortcutParameters()
+        }
+        hasDeviceSnapshot = true
+        advanceShortcut()
+    }
+
+    func setShortcutDefault(_ id: String?) {
+        guard let i = shortcutCatalog.computers.firstIndex(where: { $0.host == activeDevice?.id }),
+              id == nil || ShortcutWorkspace.monitor(id ?? "", in: monitors) != nil else { return }
+        shortcutCatalog.computers[i].defaultDisplay = id
+        shortcutCatalog.save()
+    }
+
+    private var shortcutHasPicture: Bool {
+        shortcutForeground && UIApplication.shared.applicationState == .active && backgroundSince == nil && phase == .connected && hasFirstFrame
+            && hasReportedMonitors && !hasBlockingHint && !monitorSwitch.isPending && !previewNeedsFreshCapture
+    }
+
+    private func rememberWorkspace() {
+        guard activeShortcut == nil, queuedShortcut == nil, shortcutHasPicture,
+              let i = shortcutCatalog.computers.firstIndex(where: { $0.host == activeDevice?.id }),
+              let m = monitors.first(where: { $0.index == currentMonitor }), ShortcutWorkspace.monitor(m.displayID, in: monitors) != nil else { return }
+        let link = shortcutCatalog.computers[i].link
+        let fingerprint: String?
+        if let w = activeWindow {
+            guard w.monitor == m.index, let fresh = streamWindowList.first(where: { $0 == w }),
+                  let key = ShortcutWorkspace.fingerprint(fresh, link: link) else { return }
+            fingerprint = key
+        } else { fingerprint = nil }
+        let workspace = ShortcutWorkspace(display: m.displayID, fullscreen: layer == .fullscreen, windowFingerprint: fingerprint)
+        guard shortcutCatalog.recent != link || shortcutCatalog.computers[i].workspace != workspace else { return }
+        shortcutCatalog.computers[i].workspace = workspace
+        shortcutCatalog.recent = link
+        shortcutCatalog.save()
+    }
+
+    private func advanceShortcut() {
+        guard let request = activeShortcut ?? queuedShortcut, shortcutForeground, UIApplication.shared.applicationState == .active,
+              backgroundSince == nil else { return }
+        if initState == .failed { cancelShortcut("连接服务未就绪，请重新打开 App。"); return }
+        guard initState == .ready, hasDeviceSnapshot else { return }
+        guard let record = shortcutCatalog.computers.first(where: { $0.link == request.link }),
+              let device = devices.first(where: { $0.id == record.host && $0.remembered }) else {
+            cancelShortcut("这台电脑已不在记住列表中，请重新选择。"); return
+        }
+        if let queued = queuedShortcut {
+            guard !inSession || activeDevice?.id == device.id else {
+                cancelShortcut("另一台电脑的会话仍在打开。请先手动断开，再使用快捷指令。"); return
+            }
+            guard !inSession || (layer == .hub && !monitorSwitch.isPending && !sessionSheetPresented && !createVirtualDisplayOpen) else {
+                cancelShortcut("当前会话保持不变。请先返回电脑预览，再打开快捷指令。"); return
+            }
+            activeShortcut = queued
+            queuedShortcut = nil
+            if !sessionIsAlive {
+                guard DeviceStatus(device: device).tapAction == .connect else { cancelShortcut("电脑当前不可连接，请在列表中检查状态。"); return }
+                connect(device, initialDisplay: nil)
+                return
+            }
+        }
+        guard activeDevice?.id == device.id, layer == .hub else { cancelShortcut(); return }
+        guard !hasBlockingHint, !previewNeedsFreshCapture, !sessionSheetPresented, !createVirtualDisplayOpen else { cancelShortcut("当前画面不可恢复，请手动选择。"); return }
+        guard shortcutHasPicture else { return }
+        let saved = request.restore ? record.workspace : nil
+        if request.restore && saved == nil { cancelShortcut("还没有可恢复的工作区，已打开电脑预览。"); return }
+        if request.restore, let display = saved?.display, display != shortcutLiveDisplayID {
+            cancelShortcut("电脑当前画面与已保存的显示器不一致，已保留当前预览。")
+            return
+        }
+        let id = saved?.display ?? record.defaultDisplay ?? monitors.first(where: { $0.primary })?.displayID ?? ""
+        guard let target = ShortcutWorkspace.monitor(id, in: monitors) else { cancelShortcut("原显示器不可用，已保留当前预览。"); return }
+        if target.index != currentMonitor {
+            guard !shortcutSelectedDisplay else { cancelShortcut("显示器已改变，请手动选择。"); return }
+            shortcutSelectedDisplay = true
+            reconnectForDisplay(target)
+            return
+        }
+        if let saved, saved.windowFingerprint != nil {
+            guard shortcutHasWindows else { return }
+            guard let w = saved.match(in: streamWindowList, link: record.link, monitor: currentMonitor) else {
+                cancelShortcut("未找到唯一匹配的窗口，已保留电脑预览。"); return
+            }
+            if activeWindow != w {
+                guard !shortcutRaisedWindow else { cancelShortcut("窗口已改变，请手动选择。"); return }
+                shortcutRaisedWindow = true
+                focusWindow(w, fromShortcut: true)
+                return
+            }
+            cancelShortcut()
+            if saved.fullscreen { focusWindow(w) }
+        } else {
+            cancelShortcut()
+            if saved?.fullscreen != false { enterFullscreen() }
+        }
+    }
 
     func tr(_ zh: String, _ en: String) -> String {
         appLanguage.choose(zh, en)
@@ -364,6 +516,7 @@ final class AppModel: ObservableObject {
             DispatchQueue.main.async {
                 self.initState = error == nil ? .ready : .failed
                 self.initError = error
+                self.advanceShortcut()
             }
         }
     }
@@ -423,6 +576,9 @@ final class AppModel: ObservableObject {
 
     /// Even an active PiP stream is view-only when the app is in the background.
     func didEnterBackground() {
+        shortcutForeground = false
+        shortcutHasWindows = false
+        cancelShortcut()
         if inSession { bridge.releaseAll() }
         onReleasedAll()
         volumeCommands.flushAll()
@@ -566,7 +722,11 @@ final class AppModel: ObservableObject {
     func agreeRemember(_ d: DeviceItem) { io.async { self.bridge.agreeRemember(d.id) } }
     func refuseRemember(_ d: DeviceItem) { io.async { self.bridge.refuseRemember(d.id) } }
     func cancelRemember(_ d: DeviceItem) { io.async { self.bridge.cancelRemember(d.id) } }
-    func forget(_ d: DeviceItem) { io.async { self.bridge.forget(d.id) } }
+    func forget(_ d: DeviceItem) {
+        forgettingHosts.insert(d.id)
+        reconcileShortcutCatalog()
+        io.async { self.bridge.forget(d.id) }
+    }
     func retry(_ d: DeviceItem) { io.async { self.bridge.retry(d.id) } }
     func rename(_ d: DeviceItem, alias: String) {
         let cleaned = alias.replacingOccurrences(of: "[\\t\\r\\n]", with: " ", options: .regularExpression)
@@ -687,6 +847,7 @@ final class AppModel: ObservableObject {
     // MARK: - Session
 
     func connect(_ device: DeviceItem) {
+        cancelShortcut()
         connect(device, initialDisplay: nil)
     }
 
@@ -703,6 +864,8 @@ final class AppModel: ObservableObject {
         resetMonitorSwitch()
         if let initialDisplay { monitorSwitch.requestFreshConnection(initialDisplay) }
         hasReportedMonitors = false
+        shortcutHasWindows = false
+        shortcutLiveDisplayID = nil
         localAudioVolume = LocalAudioVolume()
         volumeCommands.cancelAll()
         // For an explicit switch, discard video until this connection confirms the target.
@@ -781,6 +944,7 @@ final class AppModel: ObservableObject {
     /// Ends the session and goes back to the devices list.
     func disconnect() {
         pictureInPicture.cancel()
+        cancelShortcut()
         sessionGeneration += 1
         sessionDrafts.removeAll()
         localAudioVolume = LocalAudioVolume()
@@ -809,12 +973,15 @@ final class AppModel: ObservableObject {
         hasFirstFrame = false
         touchMode = preferredTouchMode
         cursor = nil
+        cursorVisible = true
         hostCursor.update(nil)
         UIApplication.shared.isIdleTimerDisabled = false
     }
 
     /// Hub -> fullscreen on the whole desktop.
     func enterFullscreen() {
+        cancelShortcut()
+        defer { rememberWorkspace() }
         guard layer == .hub, phase == .connected, !monitorSwitch.isPending, !hasNoDisplay else { return }
         if previewNeedsFreshCapture {
             guard let target = monitors.first(where: { $0.index == currentMonitor }), !target.displayID.isEmpty else {
@@ -838,6 +1005,8 @@ final class AppModel: ObservableObject {
     /// Fullscreen -> hub; restore the desktop and resume window list and thumbnails.
     func returnToHub() {
         pictureInPicture.cancel()
+        cancelShortcut()
+        defer { rememberWorkspace() }
         guard layer == .fullscreen else { return }
         if canCancelDisplaySwitch {
             disconnect()
@@ -858,7 +1027,9 @@ final class AppModel: ObservableObject {
     }
 
     /// First tap raises the window for the hub preview; tapping the selected card again enters fullscreen.
-    func focusWindow(_ window: RunningWindowItem) {
+    func focusWindow(_ window: RunningWindowItem, fromShortcut: Bool = false) {
+        if !fromShortcut { cancelShortcut() }
+        defer { rememberWorkspace() }
         guard layer == .hub, phase == .connected else { return }
         let alreadyPreviewing = activeWindow?.hwnd == window.hwnd
         guard !monitorSwitch.isPending else { return }
@@ -891,6 +1062,8 @@ final class AppModel: ObservableObject {
     }
 
     func selectMonitor(_ index: Int) {
+        cancelShortcut()
+        defer { rememberWorkspace() }
         guard phase == .connected, !monitorSwitch.isPending, let target = monitors.first(where: { $0.index == index }) else { return }
         if index != currentMonitor {
             guard !target.displayID.isEmpty else {
@@ -1481,6 +1654,7 @@ final class AppModel: ObservableObject {
             if !d.error.isEmpty { d.error = Self.forThisDevice(d.error) }
             return d
         }
+        reconcileShortcutCatalog()
         if let cur = activeDevice, let fresh = devices.first(where: { $0.id == cur.id }) {
             activeDevice = fresh
         }
@@ -1515,6 +1689,8 @@ final class AppModel: ObservableObject {
             hostCursor.update(nil)
         }
         if redialing {
+            shortcutHasWindows = false
+            cancelShortcut()
             // A redial opens a new control stream. Wait for its picture (or a fresh headless hint).
             awaitNewPicture(redialing: true)
             hintCode = 0
@@ -1540,6 +1716,7 @@ final class AppModel: ObservableObject {
             sessionMessage = Self.forThisDevice(message)
         }
         if p == .disconnected || p == .error {
+            cancelShortcut()
             resetMonitorSwitch()
             audioPlayer.reset(sessionToken: 0)
             bridge.video.reset(sessionToken: 0)
@@ -1560,11 +1737,13 @@ final class AppModel: ObservableObject {
                 clipboardSync.syncBaseline(changeCount: clipboardBridge.changeCount)
                 flushPendingRemoteClipboard()
             }
+            advanceShortcut()
             syncHostQuality()
             maybeOpenNoDisplayPrompt()
         }
         syncAudioPlayback()
         if p != previous { announceSessionPhase() }
+        advanceShortcut()
     }
 
     /// VoiceOver: the layers switch without navigation, so say what happened to the session.
@@ -1595,8 +1774,13 @@ final class AppModel: ObservableObject {
 
     func onMonitors(_ json: String, current: Int) {
         guard sessionIsAlive, let list = try? JSONDecoder().decode([MonitorInfo].self, from: Data(json.utf8)) else { return }
+        defer {
+            if activeShortcut == nil { rememberWorkspace() }
+            advanceShortcut()
+        }
         let previous = monitors.first { $0.index == currentMonitor }
         let selected = list.first { $0.index == current }
+        shortcutLiveDisplayID = selected.flatMap { ShortcutWorkspace.monitor($0.displayID, in: list)?.displayID }
         let captureChanged = hasReportedMonitors && (selected?.id != previous?.id || selected?.width != previous?.width || selected?.height != previous?.height || selected?.rotation != previous?.rotation || selected?.x != previous?.x || selected?.y != previous?.y)
         let hadMonitors = !monitors.isEmpty
         hasReportedMonitors = true
@@ -1653,6 +1837,8 @@ final class AppModel: ObservableObject {
                 recoverPreviewAfterFocusFailure("The selected window moved to another display. Select it again to preview it there.")
             }
         }
+        shortcutHasWindows = true
+        defer { advanceShortcut() }
         streamWindowList = list
         if layer == .hub {
             let ordered = WindowCardOrder.reconcile(shown: hubWindows, incoming: list)

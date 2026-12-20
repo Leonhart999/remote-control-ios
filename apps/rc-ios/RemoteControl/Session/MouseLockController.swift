@@ -10,11 +10,18 @@ final class MouseLockController: UIViewController {
     private var requesting = true
     private var timeout: DispatchWorkItem?
     private let isCurrentSession: () -> Bool
-    var didFinish: () -> Void = {}
+    private let silentOnUnavailable: Bool
+    var didFinish: (_ userInitiated: Bool) -> Void = { _ in }
 
-    init(screen: RemoteScreenView, mouse: GCMouse, isCurrentSession: @escaping () -> Bool) {
+    init(
+        screen: RemoteScreenView,
+        mouse: GCMouse,
+        silentOnUnavailable: Bool = false,
+        isCurrentSession: @escaping () -> Bool
+    ) {
         self.screen = screen
         self.mouse = mouse
+        self.silentOnUnavailable = silentOnUnavailable
         self.isCurrentSession = isCurrentSession
         super.init(nibName: nil, bundle: nil)
         modalPresentationStyle = .overFullScreen
@@ -40,7 +47,7 @@ final class MouseLockController: UIViewController {
         config.cornerStyle = .capsule
         exit.configuration = config
         exit.translatesAutoresizingMaskIntoConstraints = false
-        exit.addTarget(self, action: #selector(stop), for: .touchUpInside)
+        exit.addTarget(self, action: #selector(stopByUser), for: .touchUpInside)
         view.addSubview(exit)
         NSLayoutConstraint.activate([
             exit.centerXAnchor.constraint(equalTo: view.safeAreaLayoutGuide.centerXAnchor),
@@ -49,8 +56,8 @@ final class MouseLockController: UIViewController {
         ])
         let center = NotificationCenter.default
         center.addObserver(self, selector: #selector(lockChanged), name: UIPointerLockState.didChangeNotification, object: nil)
-        center.addObserver(self, selector: #selector(stop), name: UIApplication.willResignActiveNotification, object: nil)
-        center.addObserver(self, selector: #selector(stop), name: .GCMouseDidDisconnect, object: mouse)
+        center.addObserver(self, selector: #selector(stopBySystem), name: UIApplication.willResignActiveNotification, object: nil)
+        center.addObserver(self, selector: #selector(stopBySystem), name: .GCMouseDidDisconnect, object: mouse)
     }
 
     override func viewDidAppear(_ animated: Bool) {
@@ -61,9 +68,13 @@ final class MouseLockController: UIViewController {
         lockChanged()
         guard capture == nil, requesting else { return }
         let work = DispatchWorkItem { [weak self] in
-            guard let self, self.capture == nil else { return }
-            self.screen?.reportLockUnavailable()
-            self.stop()
+            MainActor.assumeIsolated {
+                guard let self, self.capture == nil else { return }
+                if !self.silentOnUnavailable {
+                    self.screen?.reportLockUnavailable()
+                }
+                self.stop(userInitiated: false)
+            }
         }
         timeout = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: work)
@@ -83,19 +94,35 @@ final class MouseLockController: UIViewController {
                 }) { [weak self] in self?.maySend == true }
                 if capture != nil { timeout?.cancel() }
             }
-        } else if capture != nil { stop() }
+        } else if capture != nil {
+            let pointerUnlocked = view.window?.windowScene?.pointerLockState?.isLocked == false
+            let userUnlocked = pointerUnlocked && isCurrentSession() && screen?.canCaptureMouse == true
+            stop(userInitiated: userUnlocked)
+        }
+    }
+
+    @objc private func stopByUser() {
+        stop(userInitiated: true)
+    }
+
+    @objc private func stopBySystem() {
+        stop(userInitiated: false)
     }
 
     @objc func stop() {
+        stop(userInitiated: false)
+    }
+
+    func stop(userInitiated: Bool) {
         guard requesting else { return }
-        finishCapture()
+        finishCapture(userInitiated: userInitiated)
         dismiss(animated: false) { [weak screen] in
             guard screen?.canCaptureMouse == true else { return }
             _ = screen?.becomeFirstResponder()
         }
     }
 
-    private func finishCapture() {
+    private func finishCapture(userInitiated: Bool) {
         guard requesting else { return }
         requesting = false
         timeout?.cancel()
@@ -103,17 +130,17 @@ final class MouseLockController: UIViewController {
         capture?.stop(releaseButtons: isCurrentSession())
         capture = nil
         setNeedsUpdateOfPrefersPointerLocked()
-        didFinish()
+        didFinish(userInitiated)
     }
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
-        finishCapture()
+        finishCapture(userInitiated: false)
     }
 
     // Esc 留在本地用于解锁，其余键沿用普通会话的扫描码、组合键和连发逻辑。
     override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
-        if presses.contains(where: { $0.key?.keyCode == .keyboardEscape }) { stop(); return }
+        if presses.contains(where: { $0.key?.keyCode == .keyboardEscape }) { stop(userInitiated: true); return }
         if maySend { screen?.pressesBegan(presses, with: event) }
     }
     override func pressesEnded(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
