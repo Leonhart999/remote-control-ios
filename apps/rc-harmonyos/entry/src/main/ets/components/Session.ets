@@ -127,9 +127,12 @@ export struct Session {
   private cursorBitmaps: Map<number, image.PixelMap> = new Map<number, image.PixelMap>();
   private cursorMetas: Map<number, CursorShapeMeta> = new Map<number, CursorShapeMeta>();
   private clipDeduper: ClipboardDeduper = new ClipboardDeduper();
+  private latestStats: LiveStats = { fps: 0, kbps: 0, rttMs: 0, pathKind: '' };
   private autoUnlockAttempted: boolean = false;
+  private disposed: boolean = false;
   private timer: number = -1;
   private noticeTimer: number = -1;
+  private assetRevTimer: number = -1;
 
   private s(): RcStrings {
     return stringsFor(this.isEn);
@@ -146,13 +149,37 @@ export struct Session {
   }
 
   aboutToDisappear(): void {
+    this.disposed = true;
     clearInterval(this.timer);
     clearTimeout(this.noticeTimer);
+    clearTimeout(this.assetRevTimer);
+    this.assetRevTimer = -1;
     core.setWatchWindows(0);
     this.setKeepScreenOn(false);
     this.applyOrientation('auto');
     this.releasePixelMaps();
     this.incomingClipboard = '';
+  }
+
+  private scheduleAssetRevision(): void {
+    if (this.disposed || this.assetRevTimer !== -1) return;
+    this.assetRevTimer = setTimeout(() => {
+      this.assetRevTimer = -1;
+      if (!this.disposed) {
+        this.assetRevision += 1;
+      }
+    }, 32);
+  }
+
+  private syncStatsIfChanged(next: LiveStats): void {
+    if (
+      this.stats.fps !== next.fps ||
+      this.stats.kbps !== next.kbps ||
+      this.stats.rttMs !== next.rttMs ||
+      this.stats.pathKind !== next.pathKind
+    ) {
+      this.stats = next;
+    }
   }
 
   private loadPhoneSpec(): void {
@@ -230,6 +257,9 @@ export struct Session {
     core.confirmInitialDisplay();
     core.setWatchWindows(0);
     this.viewMode = 'fullscreen';
+    if (this.quality.showStatsHud) {
+      this.syncStatsIfChanged(this.latestStats);
+    }
     this.applyOrientation(this.orientation);
     if (this.autoClipboardSync) {
       this.pushLocalClipboard(false);
@@ -251,6 +281,9 @@ export struct Session {
 
   private applyQuality(next: QualityPrefs): void {
     this.quality = next;
+    if (next.showStatsHud) {
+      this.syncStatsIfChanged(this.latestStats);
+    }
     const shortSide = next.resPreset <= 1 ? 0 : next.resPreset;
     const fitW = next.resPreset === 1 ? 0 : this.phoneSpec.width;
     const fitH = next.resPreset === 1 ? 0 : this.phoneSpec.height;
@@ -283,14 +316,14 @@ export struct Session {
 
   private handleLockState(locked: boolean, canUnlock: boolean): void {
     const wasLocked = this.remoteLocked;
-    this.remoteLocked = locked;
-    this.canRemoteUnlock = canUnlock;
+    if (this.remoteLocked !== locked) this.remoteLocked = locked;
+    if (this.canRemoteUnlock !== canUnlock) this.canRemoteUnlock = canUnlock;
     if (!locked) {
       this.autoUnlockAttempted = false;
-      this.unlockDismissed = false;
+      if (this.unlockDismissed) this.unlockDismissed = false;
       return;
     }
-    if (!wasLocked) {
+    if (!wasLocked && this.unlockDismissed) {
       this.unlockDismissed = false;
     }
     if (canUnlock && !this.autoUnlockAttempted) {
@@ -321,6 +354,7 @@ export struct Session {
 
   private refresh(): void {
     const update = core.poll();
+    if (!update) return;
     try {
       if (update.devices) this.lobbyChanged(update.devices);
       if (update.filePending) this.onFilePendingUpdate(update.filePending);
@@ -332,26 +366,41 @@ export struct Session {
         return;
       }
       if (this.hasPicture && !update.hasPicture) core.release();
-      this.hasPicture = update.hasPicture;
+      if (this.hasPicture !== update.hasPicture) {
+        this.hasPicture = update.hasPicture;
+      }
 
       if (update.state) {
-        this.connected = update.state === 'connected';
-        if (!this.connected) core.release();
-        this.status = update.message
+        const nextConnected = update.state === 'connected';
+        if (!nextConnected) core.release();
+        if (this.connected !== nextConnected) {
+          this.connected = nextConnected;
+        }
+        const nextStatus = update.message
           ? localizeNativeMessage(this.s(), update.message)
-          : (this.connected ? '' : update.state);
+          : (nextConnected ? '' : update.state);
+        if (this.status !== nextStatus) {
+          this.status = nextStatus;
+        }
       }
 
       if (update.width && update.height) {
-        this.aspect = update.width / update.height;
+        const nextAspect = update.width / update.height;
+        if (this.aspect !== nextAspect) {
+          this.aspect = nextAspect;
+        }
       }
 
       if (update.cursorX !== undefined && update.cursorY !== undefined) {
-        this.cursorX = update.cursorX;
-        this.cursorY = update.cursorY;
+        if (this.cursorX !== update.cursorX) this.cursorX = update.cursorX;
+        if (this.cursorY !== update.cursorY) this.cursorY = update.cursorY;
       }
-      if (update.cursorHidden !== undefined) this.cursorHidden = update.cursorHidden;
-      if (update.cursorUse !== undefined) this.cursorUseId = update.cursorUse;
+      if (update.cursorHidden !== undefined && this.cursorHidden !== update.cursorHidden) {
+        this.cursorHidden = update.cursorHidden;
+      }
+      if (update.cursorUse !== undefined && this.cursorUseId !== update.cursorUse) {
+        this.cursorUseId = update.cursorUse;
+      }
 
       if (update.cursorShapes && update.cursorShapes.length > 0) {
         for (let i = 0; i < update.cursorShapes.length; i++) {
@@ -368,6 +417,10 @@ export struct Session {
           this.cursorMetas.set(shape.id, meta);
           decodeRgbaPixelMap(shape.rgba, shape.width, shape.height).then((pm: image.PixelMap | null) => {
             if (!pm) return;
+            if (this.disposed) {
+              pm.release().catch(() => {});
+              return;
+            }
             const prev = this.cursorBitmaps.get(shape.id);
             if (prev) prev.release().catch(() => {});
             this.cursorBitmaps.set(shape.id, pm);
@@ -378,7 +431,10 @@ export struct Session {
 
       if (update.monitors) {
         this.monitors = parseMonitors(update.monitors);
-        this.currentMonitor = update.current ?? 0;
+        const nextMonitor = update.current ?? 0;
+        if (this.currentMonitor !== nextMonitor) {
+          this.currentMonitor = nextMonitor;
+        }
       }
       if (update.windows) {
         const parsed = parseWindows(update.windows);
@@ -390,10 +446,14 @@ export struct Session {
           const icon = update.appIcons[i];
           decodePngPixelMap(icon.png).then((pm: image.PixelMap | null) => {
             if (!pm) return;
+            if (this.disposed) {
+              pm.release().catch(() => {});
+              return;
+            }
             const prev = this.appIcons.get(icon.key);
             if (prev) prev.release().catch(() => {});
             this.appIcons.set(icon.key, pm);
-            this.assetRevision += 1;
+            this.scheduleAssetRevision();
           });
         }
       }
@@ -402,39 +462,65 @@ export struct Session {
           const thumb = update.windowThumbs[i];
           decodePngPixelMap(thumb.png).then((pm: image.PixelMap | null) => {
             if (!pm) return;
+            if (this.disposed) {
+              pm.release().catch(() => {});
+              return;
+            }
             const prev = this.windowThumbs.get(thumb.hwnd);
             if (prev) prev.release().catch(() => {});
             this.windowThumbs.set(thumb.hwnd, pm);
-            this.assetRevision += 1;
+            this.scheduleAssetRevision();
           });
         }
       }
 
       if (update.stats) {
-        this.stats = {
+        const nextStats: LiveStats = {
           fps: update.stats.fps,
           kbps: update.stats.kbps,
           rttMs: update.stats.rttMs,
           pathKind: update.stats.pathKind,
         };
+        this.latestStats = nextStats;
+        if (this.quality.showStatsHud && this.viewMode === 'fullscreen' && this.connected) {
+          this.syncStatsIfChanged(nextStats);
+        }
       }
-      if (update.hint) this.hintCode = update.hint.code;
+      if (update.hint && this.hintCode !== update.hint.code) {
+        this.hintCode = update.hint.code;
+      }
       if (update.audio) this.audio = parseAudioState(update.audio);
       if (update.vdisplayPref) this.vdisplayPref = parseVdisplayPref(update.vdisplayPref);
       if (update.vdriverStatus) {
-        this.vdriverStatus = update.vdriverStatus.status;
-        this.vdriverError = update.vdriverStatus.error;
+        if (this.vdriverStatus !== update.vdriverStatus.status) {
+          this.vdriverStatus = update.vdriverStatus.status;
+        }
+        if (this.vdriverError !== update.vdriverStatus.error) {
+          this.vdriverError = update.vdriverStatus.error;
+        }
       }
       if (update.vdisplayError) this.showNotice(update.vdisplayError);
       if (update.privacyScreen) {
-        this.privacyScreen = update.privacyScreen.on;
-        this.privacyAllowed = update.privacyScreen.allowed;
+        if (this.privacyScreen !== update.privacyScreen.on) {
+          this.privacyScreen = update.privacyScreen.on;
+        }
+        if (this.privacyAllowed !== update.privacyScreen.allowed) {
+          this.privacyAllowed = update.privacyScreen.allowed;
+        }
         if (update.privacyScreen.error) this.showNotice(update.privacyScreen.error);
       }
-      if (update.hostMac !== undefined) this.hostMac = update.hostMac;
-      if (update.touchCapability !== undefined) this.hostSupportsMultiTouch = update.touchCapability;
-      if (update.relativeMouse !== undefined) this.relativeMouse = update.relativeMouse;
-      if (update.gamepadDriver) this.gamepadDriverStatus = update.gamepadDriver.status;
+      if (update.hostMac !== undefined && this.hostMac !== update.hostMac) {
+        this.hostMac = update.hostMac;
+      }
+      if (update.touchCapability !== undefined && this.hostSupportsMultiTouch !== update.touchCapability) {
+        this.hostSupportsMultiTouch = update.touchCapability;
+      }
+      if (update.relativeMouse !== undefined && this.relativeMouse !== update.relativeMouse) {
+        this.relativeMouse = update.relativeMouse;
+      }
+      if (update.gamepadDriver && this.gamepadDriverStatus !== update.gamepadDriver.status) {
+        this.gamepadDriverStatus = update.gamepadDriver.status;
+      }
       if (update.gamepadRumble) {
         const strength = Math.max(update.gamepadRumble.largeMotor, update.gamepadRumble.smallMotor);
         if (strength > 15) {
@@ -456,7 +542,7 @@ export struct Session {
         const key = `txt:${update.clipboard}`;
         if (this.autoClipboardSync && this.clipDeduper.shouldAcceptRemote(key)) {
           writeLocalClipboardText(update.clipboard);
-        } else if (!this.autoClipboardSync) {
+        } else if (!this.autoClipboardSync && this.incomingClipboard !== update.clipboard) {
           this.incomingClipboard = update.clipboard;
         }
       }

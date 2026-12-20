@@ -23,12 +23,6 @@ class VideoSurface extends XComponentController {
   onSurfaceDestroyed(id: string): void { core.detachSurface(id); }
 }
 
-interface TouchPointSnap {
-  id: number;
-  x: number;
-  y: number;
-}
-
 @Component
 export struct Desktop {
   @Prop aspect: number = 16 / 9;
@@ -91,6 +85,12 @@ export struct Desktop {
   private panPadLastX: number = 0;
   private panPadLastY: number = 0;
 
+  // Reusable native multi-touch buffer (max 10 touches * 4 ints) & move deduplication
+  private touchFrameBuf: Int32Array = new Int32Array(40);
+  private touchFrameViews: Int32Array[] = [];
+  private lastSentMoveX: number = -1;
+  private lastSentMoveY: number = -1;
+
   // Timers
   private holdTimer: number = -1;
   private rippleTimer: number = -1;
@@ -134,17 +134,26 @@ export struct Desktop {
   }
 
   private syncVirtualCursor(): void {
+    this.lastSentMoveX = -1;
+    this.lastSentMoveY = -1;
     if (this.cursorX >= 0 && this.cursorY >= 0) {
       this.virtualX = this.cursorX;
       this.virtualY = this.cursorY;
     }
   }
 
+  private sendMoveIfChanged(x: number, y: number): void {
+    if (x === this.lastSentMoveX && y === this.lastSentMoveY) return;
+    this.lastSentMoveX = x;
+    this.lastSentMoveY = y;
+    core.move(x, y);
+  }
+
   private moveScreen(x: number, y: number): void {
     const norm = screenToRemoteNorm(x, y, this.videoWidth, this.videoHeight, this.zoom, this.panX, this.panY);
     this.virtualX = norm[0];
     this.virtualY = norm[1];
-    core.move(norm[0], norm[1]);
+    this.sendMoveIfChanged(norm[0], norm[1]);
   }
 
   private release(): void {
@@ -155,6 +164,8 @@ export struct Desktop {
     this.rightClickFired = false;
     this.maxFingers = 0;
     this.twoFingerPinching = false;
+    this.lastSentMoveX = -1;
+    this.lastSentMoveY = -1;
     core.release();
   }
 
@@ -183,37 +194,46 @@ export struct Desktop {
     return true;
   }
 
-  private handleNativeMultiTouch(event: TouchEvent): void {
-    const touches = event.touches;
-    const changedIds = new Set<number>();
-    for (let i = 0; i < event.changedTouches.length; i++) {
-      changedIds.add(event.changedTouches[i].id);
+  private getTouchFrameView(count: number): Int32Array {
+    const idx = count - 1;
+    let view = this.touchFrameViews[idx];
+    if (!view) {
+      view = this.touchFrameBuf.subarray(0, count * 4);
+      this.touchFrameViews[idx] = view;
     }
-    const list: TouchPointSnap[] = [];
-    for (let i = 0; i < touches.length && list.length < 10; i++) {
-      list.push({ id: touches[i].id, x: touches[i].x, y: touches[i].y });
-    }
-    if (list.length === 0 && event.changedTouches.length > 0) {
-      for (let i = 0; i < event.changedTouches.length && list.length < 10; i++) {
-        list.push({ id: event.changedTouches[i].id, x: event.changedTouches[i].x, y: event.changedTouches[i].y });
-      }
-    }
-    if (list.length === 0) return;
+    return view;
+  }
 
-    const words = new Int32Array(list.length * 4);
-    for (let i = 0; i < list.length; i++) {
-      const pt = list[i];
-      const norm = screenToRemoteNorm(pt.x, pt.y, this.videoWidth, this.videoHeight, this.zoom, this.panX, this.panY);
+  private isChangedTouch(event: TouchEvent, id: number): boolean {
+    const changed = event.changedTouches;
+    for (let i = 0; i < changed.length; i++) {
+      if (changed[i].id === id) return true;
+    }
+    return false;
+  }
+
+  private handleNativeMultiTouch(event: TouchEvent): void {
+    const src = event.touches.length > 0 ? event.touches : event.changedTouches;
+    const count = Math.min(10, src.length);
+    if (count === 0) return;
+
+    const words = this.getTouchFrameView(count);
+    const vw = this.videoWidth;
+    const vh = this.videoHeight;
+    for (let i = 0; i < count; i++) {
+      const pt = src[i];
+      const norm = screenToRemoteNorm(pt.x, pt.y, vw, vh, this.zoom, this.panX, this.panY);
       let phase = TOUCH_PHASE_MOVE;
-      if (changedIds.has(pt.id)) {
+      if (this.isChangedTouch(event, pt.id)) {
         if (event.type === TouchType.Down) phase = TOUCH_PHASE_DOWN;
         else if (event.type === TouchType.Up) phase = TOUCH_PHASE_UP;
         else if (event.type === TouchType.Cancel) phase = TOUCH_PHASE_CANCEL;
       }
-      words[i * 4] = pt.id & 0xff;
-      words[i * 4 + 1] = phase;
-      words[i * 4 + 2] = norm[0];
-      words[i * 4 + 3] = norm[1];
+      const base = i * 4;
+      words[base] = pt.id & 0xff;
+      words[base + 1] = phase;
+      words[base + 2] = norm[0];
+      words[base + 3] = norm[1];
     }
     if (event.type === TouchType.Down) {
       triggerHaptic(this.feedbackPrefs.nativeTouchHaptic, false);
@@ -373,7 +393,7 @@ export struct Desktop {
           const gainY = (65535 / Math.max(180, this.videoHeight)) * 1.25 / this.zoom;
           this.virtualX = Math.min(65535, Math.max(0, Math.round(this.virtualX + dx * gainX)));
           this.virtualY = Math.min(65535, Math.max(0, Math.round(this.virtualY + dy * gainY)));
-          core.move(this.virtualX, this.virtualY);
+          this.sendMoveIfChanged(this.virtualX, this.virtualY);
         } else if (!this.rightClickFired) {
           this.moveScreen(pt.x, pt.y);
         }
@@ -503,7 +523,7 @@ export struct Desktop {
               Image(this.cursorBitmaps.get(this.cursorUseId))
                 .width(this.cursorDisplayW())
                 .height(this.cursorDisplayH())
-                .position({ x: this.cursorDisplayX(), y: this.cursorDisplayY() })
+                .translate({ x: this.cursorDisplayX(), y: this.cursorDisplayY() })
                 .hitTestBehavior(HitTestMode.None)
             } else {
               Circle()
@@ -512,7 +532,7 @@ export struct Desktop {
                 .fill(Color.White)
                 .stroke(Color.Black)
                 .strokeWidth(2)
-                .position({ x: this.cursorDisplayX(), y: this.cursorDisplayY() })
+                .translate({ x: this.cursorDisplayX(), y: this.cursorDisplayY() })
                 .hitTestBehavior(HitTestMode.None)
             }
           }
@@ -530,7 +550,7 @@ export struct Desktop {
             .fill('#33FFFFFF')
             .stroke('#AAFFFFFF')
             .strokeWidth(1.5)
-            .position({ x: this.rippleX - 18, y: this.rippleY - 18 })
+            .translate({ x: this.rippleX - 18, y: this.rippleY - 18 })
             .hitTestBehavior(HitTestMode.None)
         }
 
@@ -541,7 +561,7 @@ export struct Desktop {
             .fill('#2230D158')
             .stroke('#CC30D158')
             .strokeWidth(2)
-            .position({ x: this.holdRingX - 26, y: this.holdRingY - 26 })
+            .translate({ x: this.holdRingX - 26, y: this.holdRingY - 26 })
             .hitTestBehavior(HitTestMode.None)
         }
       }
@@ -650,12 +670,14 @@ export struct Desktop {
     .height('100%')
     .backgroundColor(Color.Black)
     .onAreaChange((_before: Area, after: Area) => {
-      this.availableWidth = Math.max(1, Number(after.width));
-      this.availableHeight = Math.max(1, Number(after.height));
+      const nextW = Math.max(1, Number(after.width));
+      const nextH = Math.max(1, Number(after.height));
+      if (this.availableWidth !== nextW) this.availableWidth = nextW;
+      if (this.availableHeight !== nextH) this.availableHeight = nextH;
       if (this.zoom > 1.01) {
         const clamped = computePanClamp(this.zoom, this.videoWidth, this.videoHeight, this.panX, this.panY);
-        this.panX = clamped[0];
-        this.panY = clamped[1];
+        if (this.panX !== clamped[0]) this.panX = clamped[0];
+        if (this.panY !== clamped[1]) this.panY = clamped[1];
       }
     })
   }

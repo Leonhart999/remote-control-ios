@@ -254,3 +254,44 @@ pub unsafe extern "C" fn ohos_send_lock_on_disconnect(id_hex: *const c_char, ses
         }
     });
 }
+
+/// Decodes a canonical `rcet1:` EasyTier room code into `{"n":...,"s":...,"p":[...]}`.
+/// Returns an owned string (empty if invalid); free with `rc_string_free`.
+///
+/// # Safety
+/// `code` must be a valid NUL-terminated UTF-8 string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ohos_decode_room(code: *const c_char) -> *mut c_char {
+    ffi(
+        || cs("").into_raw(),
+        || {
+            let code = unsafe { rstr(code) };
+            let json = rc_mobile::easytier_plugin::decode_room(&code)
+                .ok()
+                .and_then(|r| serde_json::to_string(&r).ok())
+                .unwrap_or_default();
+            cs(&json).into_raw()
+        },
+    )
+}
+
+/// Applies or clears (`code == ""`) the active EasyTier room on the mobile engine.
+///
+/// # Safety
+/// `code` must be a valid NUL-terminated UTF-8 string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ohos_set_easytier(code: *const c_char) -> bool {
+    ffi(
+        || false,
+        || {
+            let code = unsafe { rstr(code) };
+            get_engine().is_some_and(|eng| eng.set_easytier(&code).is_ok())
+        },
+    )
+}
+
+/// Reports whether the bundled `librc_easytier.so` plugin can be loaded on this build.
+#[unsafe(no_mangle)]
+pub extern "C" fn ohos_easytier_available() -> bool {
+    ffi(|| false, rc_mobile::easytier_plugin::Api::is_available)
+}

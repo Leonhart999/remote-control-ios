@@ -16,16 +16,73 @@ import {
 } from '../Remote';
 
 @Component
+struct VirtualStick {
+  stickSize: number = 108;
+  onStickMove: (ix: number, iy: number) => void = () => {};
+
+  @State private knobX: number = 0;
+  @State private knobY: number = 0;
+  private lastIx: number = 0;
+  private lastIy: number = 0;
+
+  private handleTouch(event: TouchEvent): void {
+    if (event.type === TouchType.Up || event.type === TouchType.Cancel || event.touches.length === 0) {
+      if (this.lastIx !== 0 || this.lastIy !== 0) {
+        this.lastIx = 0;
+        this.lastIy = 0;
+        this.knobX = 0;
+        this.knobY = 0;
+        this.onStickMove(0, 0);
+      }
+      return;
+    }
+    const p = event.touches[0];
+    const half = this.stickSize / 2;
+    const dx = Math.max(-1, Math.min(1, (p.x - half) / half));
+    const dy = Math.max(-1, Math.min(1, -(p.y - half) / half));
+    const rawX = Math.round(dx * 32767);
+    const rawY = Math.round(dy * 32767);
+    const ix = Math.abs(rawX) >= 32512 ? (rawX > 0 ? 32767 : -32767) : (Math.round(rawX / 256) * 256);
+    const iy = Math.abs(rawY) >= 32512 ? (rawY > 0 ? 32767 : -32767) : (Math.round(rawY / 256) * 256);
+    if (ix === this.lastIx && iy === this.lastIy) return;
+    this.lastIx = ix;
+    this.lastIy = iy;
+    this.knobX = (ix / 32767) * 32;
+    this.knobY = -(iy / 32767) * 32;
+    this.onStickMove(ix, iy);
+  }
+
+  build() {
+    Stack({ alignContent: Alignment.Center }) {
+      Circle()
+        .width(this.stickSize)
+        .height(this.stickSize)
+        .fill('#55181A24')
+        .stroke('#55FFFFFF')
+        .strokeWidth(1.5)
+      Circle()
+        .width(42)
+        .height(42)
+        .fill('#CCF5F5F7')
+        .translate({ x: this.knobX, y: this.knobY })
+    }
+    .width(this.stickSize)
+    .height(this.stickSize)
+    .onTouch((e: TouchEvent) => { this.handleTouch(e); })
+  }
+}
+
+@Component
 export struct VirtualGamepadOverlay {
   onClose: () => void = () => {};
 
   @State private buttons: number = 0;
   @State private lt: number = 0;
   @State private rt: number = 0;
-  @State private lx: number = 0;
-  @State private ly: number = 0;
-  @State private rx: number = 0;
-  @State private ry: number = 0;
+  private lx: number = 0;
+  private ly: number = 0;
+  private rx: number = 0;
+  private ry: number = 0;
 
   aboutToDisappear(): void {
     core.sendGamepadState(0, 0, 0, 0, 0, 0, 0, 0, 0);
@@ -43,21 +100,17 @@ export struct VirtualGamepadOverlay {
     }
   }
 
-  private handleStick(isLeft: boolean, event: TouchEvent, size: number): void {
-    if (event.type === TouchType.Up || event.type === TouchType.Cancel || event.touches.length === 0) {
-      if (isLeft) { this.lx = 0; this.ly = 0; }
-      else { this.rx = 0; this.ry = 0; }
-      this.emit();
-      return;
-    }
-    const p = event.touches[0];
-    const half = size / 2;
-    const dx = Math.max(-1, Math.min(1, (p.x - half) / half));
-    const dy = Math.max(-1, Math.min(1, -(p.y - half) / half));
-    const ix = Math.round(dx * 32767);
-    const iy = Math.round(dy * 32767);
-    if (isLeft) { this.lx = ix; this.ly = iy; }
-    else { this.rx = ix; this.ry = iy; }
+  private onLeftStickMove(ix: number, iy: number): void {
+    if (this.lx === ix && this.ly === iy) return;
+    this.lx = ix;
+    this.ly = iy;
+    this.emit();
+  }
+
+  private onRightStickMove(ix: number, iy: number): void {
+    if (this.rx === ix && this.ry === iy) return;
+    this.rx = ix;
+    this.ry = iy;
     this.emit();
   }
 
@@ -94,8 +147,13 @@ export struct VirtualGamepadOverlay {
       .onTouch((e: TouchEvent) => {
         const val = e.type === TouchType.Down ? 255 : (e.type === TouchType.Up || e.type === TouchType.Cancel ? 0 : -1);
         if (val < 0) return;
-        if (isLeft) this.lt = val;
-        else this.rt = val;
+        if (isLeft) {
+          if (this.lt === val) return;
+          this.lt = val;
+        } else {
+          if (this.rt === val) return;
+          this.rt = val;
+        }
         this.emit();
       })
   }
@@ -148,22 +206,10 @@ export struct VirtualGamepadOverlay {
           .alignItems(HorizontalAlign.Center)
 
           // Left Stick
-          Stack({ alignContent: Alignment.Center }) {
-            Circle()
-              .width(108)
-              .height(108)
-              .fill('#55181A24')
-              .stroke('#55FFFFFF')
-              .strokeWidth(1.5)
-            Circle()
-              .width(42)
-              .height(42)
-              .fill('#CCF5F5F7')
-              .translate({ x: (this.lx / 32767) * 32, y: -(this.ly / 32767) * 32 })
-          }
-          .width(108)
-          .height(108)
-          .onTouch((e: TouchEvent) => { this.handleStick(true, e, 108); })
+          VirtualStick({
+            stickSize: 108,
+            onStickMove: (ix: number, iy: number) => { this.onLeftStickMove(ix, iy); },
+          })
         }
         .alignItems(HorizontalAlign.Center)
 
@@ -182,22 +228,10 @@ export struct VirtualGamepadOverlay {
           .alignItems(HorizontalAlign.Center)
 
           // Right Stick
-          Stack({ alignContent: Alignment.Center }) {
-            Circle()
-              .width(108)
-              .height(108)
-              .fill('#55181A24')
-              .stroke('#55FFFFFF')
-              .strokeWidth(1.5)
-            Circle()
-              .width(42)
-              .height(42)
-              .fill('#CCF5F5F7')
-              .translate({ x: (this.rx / 32767) * 32, y: -(this.ry / 32767) * 32 })
-          }
-          .width(108)
-          .height(108)
-          .onTouch((e: TouchEvent) => { this.handleStick(false, e, 108); })
+          VirtualStick({
+            stickSize: 108,
+            onStickMove: (ix: number, iy: number) => { this.onRightStickMove(ix, iy); },
+          })
         }
         .alignItems(HorizontalAlign.Center)
       }

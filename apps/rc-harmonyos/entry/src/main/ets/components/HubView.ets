@@ -29,17 +29,249 @@ interface DockAppEntry {
 }
 
 @Component
+struct HubMonitorChip {
+  monitorIndex: number = 0;
+  fallbackMonitor: Monitor = {
+    index: 0, id: '', name: '', x: 0, y: 0, width: 0, height: 0,
+    primary: false, rotation: 0, hz: 60, isVirtual: false, kind: 0, slot: 0, dpiPercent: 100, dpiSteps: [],
+  };
+  onSelect: (index: number) => void = () => {};
+
+  @Consume('hubCurrentMonitor') currentMonitor: number;
+  @Consume('hubMonitors') monitors: Monitor[];
+  @Consume('hubIsEn') isEn: boolean;
+
+  private currentMon(): Monitor {
+    for (let i = 0; i < this.monitors.length; i++) {
+      if (this.monitors[i].index === this.monitorIndex) {
+        return this.monitors[i];
+      }
+    }
+    return this.fallbackMonitor;
+  }
+
+  private monitorTitle(): string {
+    const m = this.currentMon();
+    const base = m.name || `Display ${m.index + 1}`;
+    const res = monitorShortRes(m.width, m.height);
+    const kind = m.isVirtual ? monitorKindLabel(m.kind, this.isEn) : '';
+    if (res && kind) return `${base} · ${res} · ${kind}`;
+    if (res) return `${base} · ${res}`;
+    return base;
+  }
+
+  private isSelected(): boolean {
+    return this.monitorIndex === this.currentMonitor;
+  }
+
+  build() {
+    Row({ space: 6 }) {
+      Text(this.monitorTitle())
+        .fontSize(12.5)
+        .fontWeight(FontWeight.Medium)
+        .fontColor(this.isSelected() ? '#141519' : '#F5F5F7')
+
+      if (this.currentMon().isVirtual && this.currentMon().id.length > 0) {
+        Button({ type: ButtonType.Circle }) {
+          SymbolGlyph($r('sys.symbol.xmark'))
+            .fontSize(9)
+            .fontColor([this.isSelected() ? '#141519' : '#F5F5F7'])
+        }
+        .width(20)
+        .height(20)
+        .backgroundColor(this.isSelected() ? '#22000000' : '#26FFFFFF')
+        .onClick(() => { core.closeVirtualDisplay(this.currentMon().id); })
+      }
+    }
+    .height(34)
+    .padding({ left: 12, right: this.currentMon().isVirtual ? 8 : 12 })
+    .backgroundColor(this.isSelected() ? '#F5F5F7' : '#1AFFFFFF')
+    .borderRadius(17)
+    .border({ width: 0.5, color: '#2EFFFFFF' })
+    .alignItems(VerticalAlign.Center)
+    .onClick(() => { this.onSelect(this.monitorIndex); })
+  }
+}
+
+@Component
+struct HubDockAppChip {
+  appKey: string = '';
+  fallbackEntry: DockAppEntry = { appKey: '', appName: '', count: 0 };
+  dockAppMap: Map<string, DockAppEntry> = new Map<string, DockAppEntry>();
+  appIcons: Map<string, image.PixelMap> = new Map<string, image.PixelMap>();
+  onSelect: (appKey: string) => void = () => {};
+
+  @Consume('hubSelectedAppKey') selectedAppKey: string;
+  @Consume('hubAssetRevision') assetRevision: number;
+  @Consume('hubWindowRev') windowRev: number;
+
+  private currentEntry(): DockAppEntry {
+    if (this.windowRev >= 0) {
+      const latest = this.dockAppMap.get(this.appKey);
+      if (latest) return latest;
+    }
+    return this.fallbackEntry;
+  }
+
+  private hasIcon(): boolean {
+    return this.assetRevision >= 0 && this.appIcons.has(this.appKey);
+  }
+
+  private isSelected(): boolean {
+    return this.selectedAppKey === this.appKey;
+  }
+
+  build() {
+    Row({ space: 6 }) {
+      if (this.hasIcon()) {
+        Image(this.appIcons.get(this.appKey))
+          .width(16)
+          .height(16)
+          .borderRadius(4)
+      }
+      Text(`${this.currentEntry().appName} (${this.currentEntry().count})`)
+        .fontSize(12)
+        .fontColor(this.isSelected() ? '#141519' : '#F5F5F7')
+    }
+    .height(30)
+    .padding({ left: 10, right: 12 })
+    .backgroundColor(this.isSelected() ? '#F5F5F7' : '#1AFFFFFF')
+    .borderRadius(15)
+    .alignItems(VerticalAlign.Center)
+    .onClick(() => { this.onSelect(this.appKey); })
+  }
+}
+
+@Component
+struct HubWindowCard {
+  hwnd: string = '';
+  fallbackWin: RunningWindowItem = {
+    hwnd: '', title: '', appName: '', appKey: '', monitor: 0, rx: 0, ry: 0, rw: 0, rh: 0, minimized: false,
+  };
+  windowMap: Map<string, RunningWindowItem> = new Map<string, RunningWindowItem>();
+  appIcons: Map<string, image.PixelMap> = new Map<string, image.PixelMap>();
+  windowThumbs: Map<string, image.PixelMap> = new Map<string, image.PixelMap>();
+  onSelectWindow: (win: RunningWindowItem) => void = () => {};
+  onMoveToMonitor: (hwnd: string, monitorIndex: number) => void = () => {};
+
+  @Consume('hubAssetRevision') assetRevision: number;
+  @Consume('hubWindowRev') windowRev: number;
+  @Consume('hubMonitors') monitors: Monitor[];
+  @Consume('hubIsEn') isEn: boolean;
+
+  private s(): RcStrings {
+    return stringsFor(this.isEn);
+  }
+
+  private currentWin(): RunningWindowItem {
+    if (this.windowRev >= 0) {
+      const latest = this.windowMap.get(this.hwnd);
+      if (latest) return latest;
+    }
+    return this.fallbackWin;
+  }
+
+  private hasThumb(): boolean {
+    return this.assetRevision >= 0 && this.windowThumbs.has(this.hwnd);
+  }
+
+  private hasAppIcon(): boolean {
+    return this.assetRevision >= 0 && this.appIcons.has(this.currentWin().appKey);
+  }
+
+  @Builder
+  moveMonitorMenu() {
+    Menu() {
+      ForEach(this.monitors, (m: Monitor) => {
+        MenuItem({ content: `${this.s().hubMoveToMonitor} ${m.name || (m.index + 1)}` })
+          .onClick(() => { this.onMoveToMonitor(this.hwnd, m.index); })
+      }, (m: Monitor) => `mv:${this.hwnd}:${m.index}`)
+    }
+  }
+
+  build() {
+    Row({ space: 12 }) {
+      Stack({ alignContent: Alignment.Center }) {
+        if (this.hasThumb()) {
+          Image(this.windowThumbs.get(this.hwnd))
+            .width(92)
+            .height(56)
+            .objectFit(ImageFit.Cover)
+            .borderRadius(10)
+        } else if (this.hasAppIcon()) {
+          Image(this.appIcons.get(this.currentWin().appKey))
+            .width(28)
+            .height(28)
+            .borderRadius(6)
+        } else {
+          SymbolGlyph($r('sys.symbol.rectangle_on_rectangle'))
+            .fontSize(22)
+            .fontColor([DarkRcPalette.label2])
+        }
+      }
+      .width(92)
+      .height(56)
+      .backgroundColor('#18FFFFFF')
+      .borderRadius(10)
+      .clip(true)
+
+      Column({ space: 4 }) {
+        Text(this.currentWin().title || this.currentWin().appName || 'Window')
+          .fontSize(14)
+          .fontWeight(FontWeight.Medium)
+          .fontColor('#F5F5F7')
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+        Row({ space: 6 }) {
+          Text(this.currentWin().appName)
+            .fontSize(12)
+            .fontColor(DarkRcPalette.label2)
+            .maxLines(1)
+          if (this.currentWin().minimized) {
+            Text(this.s().hubMinimized)
+              .fontSize(11)
+              .fontColor(DarkRcPalette.warnText)
+          }
+        }
+      }
+      .alignItems(HorizontalAlign.Start)
+      .layoutWeight(1)
+
+      if (this.monitors.length > 1) {
+        Button({ type: ButtonType.Circle }) {
+          Text('···')
+            .fontSize(14)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(DarkRcPalette.label2)
+        }
+        .width(30)
+        .height(30)
+        .backgroundColor('#14FFFFFF')
+        .bindMenu(this.moveMonitorMenu)
+      }
+    }
+    .width('100%')
+    .padding(10)
+    .backgroundColor('#14FFFFFF')
+    .borderRadius(16)
+    .border({ width: 0.5, color: '#24FFFFFF' })
+    .alignItems(VerticalAlign.Center)
+    .onClick(() => { this.onSelectWindow(this.currentWin()); })
+  }
+}
+
+@Component
 export struct HubView {
   @Prop hostId: string = '';
   @Prop hostName: string = '';
-  @Prop isEn: boolean = false;
+  @Prop @Watch('onIsEnChange') isEn: boolean = false;
   @Prop connected: boolean = false;
   @Prop hasPicture: boolean = false;
   @Prop statusText: string = '';
   @Prop aspect: number = 16 / 9;
-  @Prop monitors: Monitor[] = [];
-  @Prop currentMonitor: number = 0;
-  @Prop windows: RunningWindowItem[] = [];
+  @Prop @Watch('onMonitorsChange') monitors: Monitor[] = [];
+  @Prop @Watch('onCurrentMonitorChange') currentMonitor: number = 0;
+  @Prop @Watch('onWindowsChange') windows: RunningWindowItem[] = [];
   @Prop hostMac: boolean = false;
   @Prop vdriverStatus: number = VDRIVER_NOT_INSTALLED;
   @Prop vdriverError: string = '';
@@ -47,7 +279,7 @@ export struct HubView {
   @Prop privacyScreen: boolean = false;
   @Prop remoteLocked: boolean = false;
   @Prop phoneSpec: PhoneDisplaySpec = { width: 1920, height: 1080, hz: 60 };
-  @Prop assetRevision: number = 0;
+  @Prop @Watch('onAssetRevisionChange') assetRevision: number = 0;
   appIcons: Map<string, image.PixelMap> = new Map<string, image.PixelMap>();
   windowThumbs: Map<string, image.PixelMap> = new Map<string, image.PixelMap>();
 
@@ -60,7 +292,12 @@ export struct HubView {
   onOpenSendPhotos: () => void = () => {};
   onOpenSendText: () => void = () => {};
 
-  @State private selectedAppKey: string = '';
+  @Provide('hubSelectedAppKey') selectedAppKey: string = '';
+  @Provide('hubAssetRevision') hubAssetRevision: number = 0;
+  @Provide('hubCurrentMonitor') hubCurrentMonitor: number = 0;
+  @Provide('hubMonitors') hubMonitors: Monitor[] = [];
+  @Provide('hubIsEn') hubIsEn: boolean = false;
+  @Provide('hubWindowRev') hubWindowRev: number = 0;
   @State private showCreateVdisplay: boolean = false;
   @State private vdispAutoMode: boolean = true;
   @State private customWidthText: string = '1920';
@@ -68,6 +305,53 @@ export struct HubView {
   @State private customHzText: string = '60';
   @State private vdispFormError: string = '';
   private previewController: HubPreviewSurface = new HubPreviewSurface();
+  private windowMap: Map<string, RunningWindowItem> = new Map<string, RunningWindowItem>();
+  private dockAppMap: Map<string, DockAppEntry> = new Map<string, DockAppEntry>();
+
+  aboutToAppear(): void {
+    this.hubIsEn = this.isEn;
+    this.hubMonitors = this.monitors;
+    this.hubCurrentMonitor = this.currentMonitor;
+    this.hubAssetRevision = this.assetRevision;
+    this.syncWindowCaches();
+  }
+
+  private onIsEnChange(): void {
+    this.hubIsEn = this.isEn;
+  }
+
+  private onMonitorsChange(): void {
+    this.hubMonitors = this.monitors;
+  }
+
+  private onCurrentMonitorChange(): void {
+    this.hubCurrentMonitor = this.currentMonitor;
+  }
+
+  private onAssetRevisionChange(): void {
+    this.hubAssetRevision = this.assetRevision;
+  }
+
+  private onWindowsChange(): void {
+    this.syncWindowCaches();
+    this.hubWindowRev += 1;
+  }
+
+  private syncWindowCaches(): void {
+    this.windowMap.clear();
+    this.dockAppMap.clear();
+    for (let i = 0; i < this.windows.length; i++) {
+      const w = this.windows[i];
+      this.windowMap.set(w.hwnd, w);
+      const key = w.appKey || w.appName || 'app';
+      const existing = this.dockAppMap.get(key);
+      if (existing) {
+        existing.count += 1;
+      } else {
+        this.dockAppMap.set(key, { appKey: key, appName: w.appName || key, count: 1 });
+      }
+    }
+  }
 
   private s(): RcStrings {
     return stringsFor(this.isEn);
@@ -109,15 +393,6 @@ export struct HubView {
     return out;
   }
 
-  private monitorTitle(m: Monitor): string {
-    const base = m.name || `Display ${m.index + 1}`;
-    const res = monitorShortRes(m.width, m.height);
-    const kind = m.isVirtual ? monitorKindLabel(m.kind, this.isEn) : '';
-    if (res && kind) return `${base} · ${res} · ${kind}`;
-    if (res) return `${base} · ${res}`;
-    return base;
-  }
-
   private submitCreateVdisplay(): void {
     this.vdispFormError = '';
     if (this.vdispAutoMode) {
@@ -153,16 +428,6 @@ export struct HubView {
         .onClick(() => { this.onOpenSendPhotos(); })
       MenuItem({ content: this.s().menuSendText })
         .onClick(() => { this.onOpenSendText(); })
-    }
-  }
-
-  @Builder
-  moveMonitorMenu(hwnd: string) {
-    Menu() {
-      ForEach(this.monitors, (m: Monitor) => {
-        MenuItem({ content: `${this.s().hubMoveToMonitor} ${m.name || (m.index + 1)}` })
-          .onClick(() => { this.onMoveWindowToMonitor(hwnd, m.index); })
-      }, (m: Monitor) => `mv:${hwnd}:${m.index}`)
     }
   }
 
@@ -451,32 +716,12 @@ export struct HubView {
             Scroll() {
               Row({ space: 8 }) {
                 ForEach(this.monitors, (m: Monitor) => {
-                  Row({ space: 6 }) {
-                    Text(this.monitorTitle(m))
-                      .fontSize(12.5)
-                      .fontWeight(FontWeight.Medium)
-                      .fontColor(m.index === this.currentMonitor ? '#141519' : '#F5F5F7')
-
-                    if (m.isVirtual && m.id.length > 0) {
-                      Button({ type: ButtonType.Circle }) {
-                        SymbolGlyph($r('sys.symbol.xmark'))
-                          .fontSize(9)
-                          .fontColor([m.index === this.currentMonitor ? '#141519' : '#F5F5F7'])
-                      }
-                      .width(20)
-                      .height(20)
-                      .backgroundColor(m.index === this.currentMonitor ? '#22000000' : '#26FFFFFF')
-                      .onClick(() => { core.closeVirtualDisplay(m.id); })
-                    }
-                  }
-                  .height(34)
-                  .padding({ left: 12, right: m.isVirtual ? 8 : 12 })
-                  .backgroundColor(m.index === this.currentMonitor ? '#F5F5F7' : '#1AFFFFFF')
-                  .borderRadius(17)
-                  .border({ width: 0.5, color: '#2EFFFFFF' })
-                  .alignItems(VerticalAlign.Center)
-                  .onClick(() => { this.onSelectMonitor(m.index); })
-                }, (m: Monitor) => `${m.index}:${m.id}:${m.width}x${m.height}:${this.currentMonitor}`)
+                  HubMonitorChip({
+                    monitorIndex: m.index,
+                    fallbackMonitor: m,
+                    onSelect: (index: number) => { this.onSelectMonitor(index); },
+                  })
+                }, (m: Monitor) => m.id.length > 0 ? m.id : String(m.index))
               }
             }
             .scrollable(ScrollDirection.Horizontal)
@@ -512,24 +757,14 @@ export struct HubView {
                     .onClick(() => { this.selectedAppKey = ''; })
 
                   ForEach(this.dockApps(), (app: DockAppEntry) => {
-                    Row({ space: 6 }) {
-                      if (this.appIcons.has(app.appKey)) {
-                        Image(this.appIcons.get(app.appKey))
-                          .width(16)
-                          .height(16)
-                          .borderRadius(4)
-                      }
-                      Text(`${app.appName} (${app.count})`)
-                        .fontSize(12)
-                        .fontColor(this.selectedAppKey === app.appKey ? '#141519' : '#F5F5F7')
-                    }
-                    .height(30)
-                    .padding({ left: 10, right: 12 })
-                    .backgroundColor(this.selectedAppKey === app.appKey ? '#F5F5F7' : '#1AFFFFFF')
-                    .borderRadius(15)
-                    .alignItems(VerticalAlign.Center)
-                    .onClick(() => { this.selectedAppKey = app.appKey; })
-                  }, (app: DockAppEntry) => `${app.appKey}:${app.count}:${this.selectedAppKey}:${this.assetRevision}`)
+                    HubDockAppChip({
+                      appKey: app.appKey,
+                      fallbackEntry: app,
+                      dockAppMap: this.dockAppMap,
+                      appIcons: this.appIcons,
+                      onSelect: (key: string) => { this.selectedAppKey = key; },
+                    })
+                  }, (app: DockAppEntry) => app.appKey)
                 }
               }
               .scrollable(ScrollDirection.Horizontal)
@@ -548,74 +783,18 @@ export struct HubView {
                 .borderRadius(16)
             } else {
               ForEach(this.filteredWindows(), (win: RunningWindowItem) => {
-                Row({ space: 12 }) {
-                  Stack({ alignContent: Alignment.Center }) {
-                    if (this.windowThumbs.has(win.hwnd)) {
-                      Image(this.windowThumbs.get(win.hwnd))
-                        .width(92)
-                        .height(56)
-                        .objectFit(ImageFit.Cover)
-                        .borderRadius(10)
-                    } else if (this.appIcons.has(win.appKey)) {
-                      Image(this.appIcons.get(win.appKey))
-                        .width(28)
-                        .height(28)
-                        .borderRadius(6)
-                    } else {
-                      SymbolGlyph($r('sys.symbol.rectangle_on_rectangle'))
-                        .fontSize(22)
-                        .fontColor([DarkRcPalette.label2])
-                    }
-                  }
-                  .width(92)
-                  .height(56)
-                  .backgroundColor('#18FFFFFF')
-                  .borderRadius(10)
-                  .clip(true)
-
-                  Column({ space: 4 }) {
-                    Text(win.title || win.appName || 'Window')
-                      .fontSize(14)
-                      .fontWeight(FontWeight.Medium)
-                      .fontColor('#F5F5F7')
-                      .maxLines(1)
-                      .textOverflow({ overflow: TextOverflow.Ellipsis })
-                    Row({ space: 6 }) {
-                      Text(win.appName)
-                        .fontSize(12)
-                        .fontColor(DarkRcPalette.label2)
-                        .maxLines(1)
-                      if (win.minimized) {
-                        Text(this.s().hubMinimized)
-                          .fontSize(11)
-                          .fontColor(DarkRcPalette.warnText)
-                      }
-                    }
-                  }
-                  .alignItems(HorizontalAlign.Start)
-                  .layoutWeight(1)
-
-                  if (this.monitors.length > 1) {
-                    Button({ type: ButtonType.Circle }) {
-                      Text('···')
-                        .fontSize(14)
-                        .fontWeight(FontWeight.Bold)
-                        .fontColor(DarkRcPalette.label2)
-                    }
-                    .width(30)
-                    .height(30)
-                    .backgroundColor('#14FFFFFF')
-                    .bindMenu(this.moveMonitorMenu(win.hwnd))
-                  }
-                }
-                .width('100%')
-                .padding(10)
-                .backgroundColor('#14FFFFFF')
-                .borderRadius(16)
-                .border({ width: 0.5, color: '#24FFFFFF' })
-                .alignItems(VerticalAlign.Center)
-                .onClick(() => { this.onFocusWindow(win); })
-              }, (win: RunningWindowItem) => `${win.hwnd}:${win.title}:${win.minimized}:${this.assetRevision}`)
+                HubWindowCard({
+                  hwnd: win.hwnd,
+                  fallbackWin: win,
+                  windowMap: this.windowMap,
+                  appIcons: this.appIcons,
+                  windowThumbs: this.windowThumbs,
+                  onSelectWindow: (target: RunningWindowItem) => { this.onFocusWindow(target); },
+                  onMoveToMonitor: (hwnd: string, monitorIndex: number) => {
+                    this.onMoveWindowToMonitor(hwnd, monitorIndex);
+                  },
+                })
+              }, (win: RunningWindowItem) => win.hwnd)
             }
           }
           .width('100%')

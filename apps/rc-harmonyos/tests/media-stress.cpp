@@ -9,6 +9,8 @@
 #include <ohaudio/native_audiostreambuilder.h>
 #include <ohaudio/native_audiorenderer.h>
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cassert>
 #include <cstdio>
 #include <cstring>
@@ -22,7 +24,9 @@ OH_AVCodecCallback cb{};
 OH_AudioRenderer_OnWriteDataCallback readAudio = nullptr;
 OH_AudioRenderer_Callbacks audioLifecycle{};
 void *codecCtx = nullptr, *audioCtx = nullptr, *audioLifecycleCtx = nullptr;
-int windows = 0, codecs = 0, renderers = 0, rendererStarts = 0, rendered = 0, fallbacks = 0, keyRequests = 0;
+int windows = 0, codecs = 0, renderers = 0, rendererStarts = 0, fallbacks = 0, keyRequests = 0;
+std::atomic<int> rendered{0};
+bool delayFirstSlot = false;
 int64_t pts = -1;
 uint8_t buffer[32]{};
 bool supported = false;
@@ -40,7 +44,16 @@ void OH_NativeWindow_DestroyNativeWindow(OHNativeWindow*) { assert(!codecs); --w
 const char *OH_AVCODEC_MIMETYPE_VIDEO_HEVC = "video/hevc";
 const char *OH_AVCODEC_MIMETYPE_VIDEO_AVC = "video/avc";
 const char *OH_MD_KEY_MAX_INPUT_SIZE = "max_input_size";
+const char *OH_MD_KEY_VIDEO_ENABLE_LOW_LATENCY = "video_enable_low_latency";
 OH_AVCapability *OH_AVCodec_GetCapability(const char*, bool) { return opaque<OH_AVCapability>(); }
+OH_AVCapability *OH_AVCodec_GetCapabilityByCategory(const char*, bool, OH_AVCodecCategory) {
+    return opaque<OH_AVCapability>();
+}
+const char *OH_AVCapability_GetName(OH_AVCapability*) { return "mock.hw.decoder"; }
+bool OH_AVCapability_IsFeatureSupported(OH_AVCapability*, OH_AVCapabilityFeature) { return true; }
+OH_AVCodec *OH_VideoDecoder_CreateByName(const char*) {
+    assert(windows == 1 && codecs == 0); ++codecs; pts = -1; return opaque<OH_AVCodec>();
+}
 OH_AVCodec *OH_VideoDecoder_CreateByMime(const char*) {
     assert(windows == 1 && codecs == 0); ++codecs; pts = -1; return opaque<OH_AVCodec>();
 }
@@ -54,7 +67,8 @@ OH_AVErrCode OH_VideoDecoder_SetSurface(OH_AVCodec*, OHNativeWindow*) { return A
 OH_AVErrCode OH_VideoDecoder_Configure(OH_AVCodec*, OH_AVFormat*) { return AV_ERR_OK; }
 OH_AVErrCode OH_VideoDecoder_Prepare(OH_AVCodec*) { return AV_ERR_OK; }
 OH_AVErrCode OH_VideoDecoder_Start(OH_AVCodec *codec) {
-    cb.onNeedInputBuffer(codec, 1, opaque<OH_AVBuffer>(), codecCtx); return AV_ERR_OK;
+    if (!delayFirstSlot) cb.onNeedInputBuffer(codec, 1, opaque<OH_AVBuffer>(), codecCtx);
+    return AV_ERR_OK;
 }
 OH_AVErrCode OH_VideoDecoder_Stop(OH_AVCodec*) { return AV_ERR_OK; }
 OH_AVErrCode OH_VideoDecoder_Destroy(OH_AVCodec*) { --codecs; codecCtx = nullptr; return AV_ERR_OK; }
@@ -79,6 +93,7 @@ OH_AudioStream_Result OH_AudioStreamBuilder_SetSamplingRate(OH_AudioStreamBuilde
 OH_AudioStream_Result OH_AudioStreamBuilder_SetChannelCount(OH_AudioStreamBuilder*, int32_t) { return AUDIOSTREAM_SUCCESS; }
 OH_AudioStream_Result OH_AudioStreamBuilder_SetSampleFormat(OH_AudioStreamBuilder*, OH_AudioStream_SampleFormat) { return AUDIOSTREAM_SUCCESS; }
 OH_AudioStream_Result OH_AudioStreamBuilder_SetRendererInfo(OH_AudioStreamBuilder*, OH_AudioStream_Usage) { return AUDIOSTREAM_SUCCESS; }
+OH_AudioStream_Result OH_AudioStreamBuilder_SetLatencyMode(OH_AudioStreamBuilder*, OH_AudioStream_LatencyMode) { return AUDIOSTREAM_SUCCESS; }
 OH_AudioStream_Result OH_AudioStreamBuilder_SetRendererCallback(OH_AudioStreamBuilder*,
         OH_AudioRenderer_Callbacks c, void *ctx) {
     audioLifecycle = c; audioLifecycleCtx = ctx; return AUDIOSTREAM_SUCCESS;
@@ -152,6 +167,28 @@ int main() {
         assert(!windows && !renderers && !codecs && !media::hasPicture());
     }
     assert(keyRequests >= 1000);
+    // 人为延后首个可用槽位。突发 10 帧可完整排队，第 11 帧触发一次恢复。
+    delayFirstSlot = true;
+    media::begin(2000);
+    media::surface(2000);
+    const int base = rendered.load(), requests = keyRequests;
+    auto send = [&](int i, bool key) { media::video(nullptr, 2000, 0, key, 1280, 720, i, frame, 4); };
+    for (int i = 0; i < 10; ++i) send(i, i == 0);
+    assert(keyRequests == requests && rendered == base);
+    send(10, false);
+    assert(keyRequests == requests + 1);
+    cb.onNeedInputBuffer(opaque<OH_AVCodec>(), 1, opaque<OH_AVBuffer>(), codecCtx);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (rendered < base + 10 && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+    assert(rendered == base + 10);
+    // 队列排空不能解除关键帧门控，否则损坏的 P 帧会进入解码器。
+    send(11, false);
+    send(12, true);
+    send(13, false);
+    while (rendered < base + 12 && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+    media::end();
+    assert(rendered == base + 12);
+    delayFirstSlot = false;
     media::begin(1001);
     media::surface(1001);
     std::thread worker([&] {

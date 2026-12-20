@@ -20,26 +20,88 @@ import { DarkRcPalette } from '../Theme';
 
 interface ModDef {
   scan: number;
-  label: string;
+  winLabel: string;
+  macLabel: string;
+}
+
+const WIN_MOD_DEFS: ModDef[] = [
+  { scan: SCAN_CTRL, winLabel: 'Ctrl', macLabel: '⌘' },
+  { scan: SCAN_ALT, winLabel: 'Alt', macLabel: '⌥' },
+  { scan: SCAN_SHIFT, winLabel: 'Shift', macLabel: '⇧' },
+  { scan: SCAN_WIN, winLabel: 'Win', macLabel: '⌃' },
+];
+
+const MAC_MOD_DEFS: ModDef[] = [
+  { scan: SCAN_CTRL, winLabel: 'Ctrl', macLabel: '⌘' },
+  { scan: SCAN_SHIFT, winLabel: 'Shift', macLabel: '⇧' },
+  { scan: SCAN_ALT, winLabel: 'Alt', macLabel: '⌥' },
+  { scan: SCAN_WIN, winLabel: 'Win', macLabel: '⌃' },
+];
+
+@Component
+struct KeyBarModChip {
+  scan: number = 0;
+  winLabel: string = '';
+  macLabel: string = '';
+  onToggle: (scan: number) => void = () => {};
+
+  @Consume('keyBarStickyMods') stickyMods: number[];
+  @Consume('keyBarLockedMods') lockedMods: number[];
+  @Consume('keyBarHostMac') hostMac: boolean;
+
+  private modState(): number {
+    if (this.lockedMods.includes(this.scan)) return 2;
+    if (this.stickyMods.includes(this.scan)) return 1;
+    return 0;
+  }
+
+  private chipLabel(): string {
+    const base = this.hostMac ? this.macLabel : this.winLabel;
+    return this.modState() === 2 ? `${base}🔒` : base;
+  }
+
+  build() {
+    Button(this.chipLabel())
+      .height(30)
+      .fontSize(12)
+      .fontWeight(FontWeight.Medium)
+      .fontColor(this.modState() > 0 ? '#141519' : '#F5F5F7')
+      .backgroundColor(this.modState() === 2
+        ? '#30D158'
+        : (this.modState() === 1 ? '#F5F5F7' : '#1FFFFFFF'))
+      .borderRadius(10)
+      .border({ width: 0.5, color: '#2EFFFFFF' })
+      .padding({ left: 10, right: 10 })
+      .onClick(() => { this.onToggle(this.scan); })
+  }
 }
 
 @Component
 export struct KeyBar {
   @Prop isEn: boolean = false;
-  @Prop hostMac: boolean = false;
+  @Prop @Watch('onHostMacChange') hostMac: boolean = false;
   @Prop connected: boolean = false;
   @Prop hasPicture: boolean = false;
   @Prop showIme: boolean = false;
   onToggleIme: () => void = () => {};
   onHaptic: () => void = () => {};
 
-  @State private stickyMods: number[] = [];
-  @State private lockedMods: number[] = [];
+  @Provide('keyBarStickyMods') stickyMods: number[] = [];
+  @Provide('keyBarLockedMods') lockedMods: number[] = [];
+  @Provide('keyBarHostMac') keyBarHostMac: boolean = false;
   @State private showFnRow: boolean = false;
   @State private draft: string = '';
 
+  aboutToAppear(): void {
+    this.keyBarHostMac = this.hostMac;
+  }
+
   aboutToDisappear(): void {
     this.releaseAllMods();
+  }
+
+  private onHostMacChange(): void {
+    this.keyBarHostMac = this.hostMac;
   }
 
   private s(): RcStrings {
@@ -47,20 +109,7 @@ export struct KeyBar {
   }
 
   private modDefs(): ModDef[] {
-    if (this.hostMac) {
-      return [
-        { scan: SCAN_CTRL, label: '⌘' },
-        { scan: SCAN_SHIFT, label: '⇧' },
-        { scan: SCAN_ALT, label: '⌥' },
-        { scan: SCAN_WIN, label: '⌃' },
-      ];
-    }
-    return [
-      { scan: SCAN_CTRL, label: 'Ctrl' },
-      { scan: SCAN_ALT, label: 'Alt' },
-      { scan: SCAN_SHIFT, label: 'Shift' },
-      { scan: SCAN_WIN, label: 'Win' },
-    ];
+    return this.hostMac ? MAC_MOD_DEFS : WIN_MOD_DEFS;
   }
 
   private modState(scan: number): number {
@@ -217,19 +266,13 @@ export struct KeyBar {
             .onClick(() => { this.onToggleIme(); })
 
           ForEach(this.modDefs(), (m: ModDef) => {
-            Button(this.modState(m.scan) === 2 ? `${m.label}🔒` : m.label)
-              .height(30)
-              .fontSize(12)
-              .fontWeight(FontWeight.Medium)
-              .fontColor(this.modState(m.scan) > 0 ? '#141519' : '#F5F5F7')
-              .backgroundColor(this.modState(m.scan) === 2
-                ? '#30D158'
-                : (this.modState(m.scan) === 1 ? '#F5F5F7' : '#1FFFFFFF'))
-              .borderRadius(10)
-              .border({ width: 0.5, color: '#2EFFFFFF' })
-              .padding({ left: 10, right: 10 })
-              .onClick(() => { this.toggleMod(m.scan); })
-          }, (m: ModDef) => `${m.scan}:${this.modState(m.scan)}`)
+            KeyBarModChip({
+              scan: m.scan,
+              winLabel: m.winLabel,
+              macLabel: m.macLabel,
+              onToggle: (scan: number) => { this.toggleMod(scan); },
+            })
+          }, (m: ModDef) => String(m.scan))
 
           Button('Fn')
             .height(30)

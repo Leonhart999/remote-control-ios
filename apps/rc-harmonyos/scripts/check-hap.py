@@ -35,6 +35,13 @@ def main():
               f'Expected a little-endian {abi} ELF64 library')
         for lib in ('libnative_media_vdec.so', 'libohaudio.so', 'libace_napi.z.so', 'libnative_window.so'):
             check(lib.encode() + b'\0' in native, f'Missing native dependency: {lib}')
+        et_path = f'libs/{abi}/librc_easytier.so'
+        if et_path in package.namelist():
+            et = package.read(et_path)
+            check(et[:6] == b'\x7fELF\x02\x01' and int.from_bytes(et[18:20], 'little') == machine,
+                  f'Expected a little-endian {abi} ELF64 EasyTier plugin')
+            for sym in (b'rc_et_start\0', b'rc_et_stop\0', b'rc_et_ensure_forward\0', b'rc_et_status_json\0', b'rc_et_free_string\0'):
+                check(sym in et, f'Missing EasyTier ABI symbol: {sym.decode()}')
         if b'libc++_shared.so\0' in native:
             check(f'libs/{abi}/libc++_shared.so' in package.namelist(), 'Missing C++ runtime')
         check(not any(re.search(r'\.(?:p12|p7b|pem|cer|csr|jks|keystore|key|a)$|(?:^|/)store\.json$', n, re.I)

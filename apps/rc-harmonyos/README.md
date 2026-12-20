@@ -46,6 +46,17 @@ Rust 代码、锁文件或 NDK 变更后需重新运行 `build-core.py`，否则
 
 宿主机媒体管线压力测试见 `tests/media-stress.cpp`，可使用宿主机 C++ 编译器配合 `$OHOS_NDK_HOME/sysroot/usr/include`、`-Ientry/src/main/cpp` 和 `-I../../crates/rc-ios/include` 链接 `entry/src/main/cpp/media.cpp` 编译运行，验证 1000 次会话循环、10000 次并发音视频提交、100 次前后台暂停恢复、旧 Surface 忽略与 OHAudio 中断/错误恢复。
 
+### 模拟器压力测试
+
+- `crates/rc-viewer/examples/ohos_loss_loopback.rs` 用两个仅绑定本机地址的 iroh 节点，运行 3 组各 600 帧的合成数据。可在仓库根目录用 `cargo run -p rc-viewer --example ohos_loss_loopback` 检查基线。鸿蒙专用补包策略仅在 OHOS 目标生效；在模拟器应从带 INTERNET 和 GET_NETWORK_INFO 权限的独立测试 HAP 工作线程调用 `run_loopback()`，不要用没有网络权限的 shell 进程。日志标签为 `RCBench`。`omitted` 是主动省略的原始分片，`delivered` 是完成重排的帧数，不能混用。
+- `tests/emulator-video.cpp` 是独立视频测试 HAP 的 N-API 入口，替换测试工程中的 `bridge.cpp`，链接原始 `media.cpp`、`libnative_image.so`、`libhilog_ndk.z.so` 及原媒体依赖，不链接产品 Rust 桥。测试工程使用独立包名。在 ASM 源中以 `.global clip_start, clip_end` 导出两个标签，在其间用 `.incbin` 嵌入下面命令生成的 H.264 裸流。从测试页调用一次 `entry.run()`，按 `RCBench` 标签查看 1、4、8、10 帧突发时的 Surface 输出和间隔。`result=1` 表示未收齐或媒体错误，`2/3/4` 分别表示输入格式、Surface 创建、无有效输出间隔。测试只统计关键帧请求，不即时生成新 IDR。
+
+```sh
+ffmpeg -f lavfi -i testsrc2=size=1920x1080:rate=60 -frames:v 120 -c:v libx264 -preset veryfast -tune zerolatency -threads 4 -b:v 12M -maxrate 15M -bufsize 6M -x264-params aud=1:keyint=60:min-keyint=60:scenecut=0:repeat-headers=1 -f h264 1080.h264
+```
+
+两项测试相互独立，不是从真实主机到屏幕的端到端测试。测试入口、合成素材和测试 HAP 不应加入客户端包。
+
 真机验收清单（需另行执行）：
 
 1. 手机、平板分别检查浅色、深色、大字体、横竖屏、分屏；测试扫码取消、相册、错误码、过期码、正常配对、重启后联系人和手动忘记。

@@ -3,6 +3,7 @@
 #include "ohos_ext.h"
 #include "media.h"
 #include <algorithm>
+#include <atomic>
 #include <charconv>
 #include <cstring>
 #include <map>
@@ -54,19 +55,27 @@ struct Updates {
 
 std::mutex updateLock;
 Updates pending;
-uint64_t active = 0;
+std::atomic<uint64_t> active{0};
+std::atomic<bool> dirty{false};
+std::atomic<bool> lastPolledPicture{false};
 uint64_t generation = 0;
 
 template<class F> void update(uint64_t token, F write) {
     std::lock_guard<std::mutex> guard(updateLock);
-    if (active && token == active) write(pending.session);
+    uint64_t cur = active.load(std::memory_order_relaxed);
+    if (cur && token == cur) {
+        write(pending.session);
+        dirty.store(true, std::memory_order_release);
+    }
 }
 
 RcCallbacks callbacks() {
     RcCallbacks c{};
     c.on_devices_updated = [](void*, const char *json) {
+        std::string copy = json ? json : "";
         std::lock_guard<std::mutex> guard(updateLock);
-        pending.devices = json ? json : "";
+        pending.devices = std::move(copy);
+        dirty.store(true, std::memory_order_release);
     };
     c.on_session_state = [](void*, uint64_t t, const char *state, const char *msg) {
         update(t, [&](Session &s) { s.state = state ? state : ""; s.message = msg ? msg : ""; });
@@ -87,15 +96,20 @@ RcCallbacks callbacks() {
     };
     c.on_app_icon = [](void*, uint64_t t, const char *appKey, const uint8_t *png, size_t len) {
         if (!appKey || !png || !len || len > 512 * 1024) return;
+        std::string key(appKey);
+        std::vector<uint8_t> buf(png, png + len);
         update(t, [&](Session &s) {
-            if (s.appIcons.size() < 128) s.appIcons[appKey].assign(png, png + len);
+            if (s.appIcons.size() < 128 || s.appIcons.count(key)) {
+                s.appIcons[std::move(key)] = std::move(buf);
+            }
         });
     };
     c.on_window_thumb = [](void*, uint64_t t, uint64_t hwnd, const uint8_t *png, size_t len) {
         if (!hwnd || !png || !len || len > 2 * 1024 * 1024) return;
+        std::vector<uint8_t> buf(png, png + len);
         update(t, [&](Session &s) {
             if (s.windowThumbs.size() < 48 || s.windowThumbs.count(hwnd)) {
-                s.windowThumbs[hwnd].assign(png, png + len);
+                s.windowThumbs[hwnd] = std::move(buf);
             }
         });
     };
@@ -108,18 +122,22 @@ RcCallbacks callbacks() {
         update(t, [&](Session &s) { s.hint = HintData{code, msg ? msg : ""}; });
     };
     c.on_notice = [](void*, uint64_t t, const char *msg) {
+        std::string m = msg ? msg : "";
         std::lock_guard<std::mutex> guard(updateLock);
-        const char *m = msg ? msg : "";
-        if (!t) pending.notice = m;
-        else if (active == t) pending.session.notice = m;
+        if (!t) {
+            pending.notice = std::move(m);
+            dirty.store(true, std::memory_order_release);
+        } else if (active.load(std::memory_order_relaxed) == t) {
+            pending.session.notice = std::move(m);
+            dirty.store(true, std::memory_order_release);
+        }
     };
     c.on_cursor_shape = [](void*, uint64_t t, int id, int w, int h, int dispW, int dispH,
                            int hotX, int hotY, const uint8_t *rgba, size_t len) {
         if (!rgba || !len || w <= 0 || h <= 0 || len > 512 * 1024) return;
+        CursorShapeData shape{id, w, h, dispW, dispH, hotX, hotY, std::vector<uint8_t>(rgba, rgba + len)};
         update(t, [&](Session &s) {
             if (s.cursorShapes.size() >= 16) s.cursorShapes.erase(s.cursorShapes.begin());
-            CursorShapeData shape{id, w, h, dispW, dispH, hotX, hotY, {}};
-            shape.rgba.assign(rgba, rgba + len);
             s.cursorShapes.push_back(std::move(shape));
         });
     };
@@ -158,21 +176,27 @@ RcCallbacks callbacks() {
     c.on_clipboard = [](void*, uint64_t t, uint8_t format, const uint8_t *data, size_t len) {
         if (!data || !len) return;
         if (format == 1 && len <= 1024 * 1024) {
-            update(t, [&](Session &s) { s.clipboard.emplace(reinterpret_cast<const char*>(data), len); });
+            std::string text(reinterpret_cast<const char*>(data), len);
+            update(t, [&](Session &s) { s.clipboard = std::move(text); });
         } else if (format == 2 && len <= 16 * 1024 * 1024) {
-            update(t, [&](Session &s) { s.clipboardImage.emplace(data, data + len); });
+            std::vector<uint8_t> img(data, data + len);
+            update(t, [&](Session &s) { s.clipboardImage = std::move(img); });
         }
     };
     c.on_host_mac = [](void*, uint64_t t, bool mac) {
         update(t, [&](Session &s) { s.hostMac = mac; });
     };
     c.on_file_pending = [](void*, const char *json) {
+        std::string copy = json ? json : "";
         std::lock_guard<std::mutex> guard(updateLock);
-        pending.filePending = json ? json : "";
+        pending.filePending = std::move(copy);
+        dirty.store(true, std::memory_order_release);
     };
     c.on_file_transfers_updated = [](void*, const char *json) {
+        std::string copy = json ? json : "";
         std::lock_guard<std::mutex> guard(updateLock);
-        pending.fileTransfers = json ? json : "";
+        pending.fileTransfers = std::move(copy);
+        dirty.store(true, std::memory_order_release);
     };
     return c;
 }
@@ -206,11 +230,25 @@ napi_value stringValue(napi_env env, const std::string &value) {
     return result;
 }
 
-napi_value bufferValue(napi_env env, const std::vector<uint8_t> &bytes) {
-    void *dst = nullptr;
+napi_value bufferValue(napi_env env, std::vector<uint8_t> &&bytes) {
+    if (bytes.empty()) {
+        void *dst = nullptr;
+        napi_value ab = nullptr;
+        napi_create_arraybuffer(env, 0, &dst, &ab);
+        return ab;
+    }
+    auto *owned = new std::vector<uint8_t>(std::move(bytes));
     napi_value ab = nullptr;
-    if (napi_create_arraybuffer(env, bytes.size(), &dst, &ab) == napi_ok && dst && !bytes.empty()) {
-        std::memcpy(dst, bytes.data(), bytes.size());
+    napi_status st = napi_create_external_arraybuffer(
+        env,
+        owned->data(),
+        owned->size(),
+        [](napi_env, void*, void *hint) { delete static_cast<std::vector<uint8_t>*>(hint); },
+        owned,
+        &ab);
+    if (st != napi_ok) {
+        delete owned;
+        return nullptr;
     }
     return ab;
 }
@@ -236,14 +274,22 @@ void setStr(napi_env env, napi_value obj, const char *name, const std::string &v
 }
 
 napi_value poll(napi_env env, napi_callback_info) {
+    bool pic = media::hasPicture();
+    if (!dirty.load(std::memory_order_acquire) && pic == lastPolledPicture.load(std::memory_order_relaxed)) {
+        napi_value undef = nullptr;
+        napi_get_undefined(env, &undef);
+        return undef;
+    }
     Updates u;
     {
         std::lock_guard<std::mutex> guard(updateLock);
         std::swap(u, pending);
+        dirty.store(false, std::memory_order_release);
     }
+    lastPolledPicture.store(pic, std::memory_order_relaxed);
     napi_value out = nullptr;
     napi_create_object(env, &out);
-    setBool(env, out, "hasPicture", media::hasPicture());
+    setBool(env, out, "hasPicture", pic);
 
     auto optText = [&](const char *name, const std::optional<std::string> &s) {
         if (s) setStr(env, out, name, *s);
@@ -289,7 +335,7 @@ napi_value poll(napi_env env, napi_callback_info) {
         setInt(env, out, "cursorY", s.y);
     }
     if (s.clipboardImage) {
-        setProp(env, out, "clipboardImage", bufferValue(env, *s.clipboardImage));
+        setProp(env, out, "clipboardImage", bufferValue(env, std::move(*s.clipboardImage)));
     }
     if (s.stats) {
         napi_value obj = nullptr;
@@ -355,11 +401,11 @@ napi_value poll(napi_env env, napi_callback_info) {
         napi_value arr = nullptr;
         napi_create_array_with_length(env, s.appIcons.size(), &arr);
         uint32_t i = 0;
-        for (const auto &kv : s.appIcons) {
+        for (auto &kv : s.appIcons) {
             napi_value item = nullptr;
             napi_create_object(env, &item);
             setStr(env, item, "key", kv.first);
-            setProp(env, item, "png", bufferValue(env, kv.second));
+            setProp(env, item, "png", bufferValue(env, std::move(kv.second)));
             napi_set_element(env, arr, i++, item);
         }
         setProp(env, out, "appIcons", arr);
@@ -368,11 +414,11 @@ napi_value poll(napi_env env, napi_callback_info) {
         napi_value arr = nullptr;
         napi_create_array_with_length(env, s.windowThumbs.size(), &arr);
         uint32_t i = 0;
-        for (const auto &kv : s.windowThumbs) {
+        for (auto &kv : s.windowThumbs) {
             napi_value item = nullptr;
             napi_create_object(env, &item);
             setStr(env, item, "hwnd", std::to_string(kv.first));
-            setProp(env, item, "png", bufferValue(env, kv.second));
+            setProp(env, item, "png", bufferValue(env, std::move(kv.second)));
             napi_set_element(env, arr, i++, item);
         }
         setProp(env, out, "windowThumbs", arr);
@@ -381,7 +427,7 @@ napi_value poll(napi_env env, napi_callback_info) {
         napi_value arr = nullptr;
         napi_create_array_with_length(env, s.cursorShapes.size(), &arr);
         for (uint32_t i = 0; i < s.cursorShapes.size(); ++i) {
-            const auto &cs = s.cursorShapes[i];
+            auto &cs = s.cursorShapes[i];
             napi_value item = nullptr;
             napi_create_object(env, &item);
             setInt(env, item, "id", cs.id);
@@ -391,7 +437,7 @@ napi_value poll(napi_env env, napi_callback_info) {
             setInt(env, item, "dispH", cs.dispH);
             setInt(env, item, "hotX", cs.hotX);
             setInt(env, item, "hotY", cs.hotY);
-            setProp(env, item, "rgba", bufferValue(env, cs.rgba));
+            setProp(env, item, "rgba", bufferValue(env, std::move(cs.rgba)));
             napi_set_element(env, arr, i, item);
         }
         setProp(env, out, "cursorShapes", arr);
@@ -441,8 +487,7 @@ struct Args {
 };
 
 uint64_t currentToken() {
-    std::lock_guard<std::mutex> guard(updateLock);
-    return active;
+    return active.load(std::memory_order_acquire);
 }
 
 std::string take(char *raw) {
@@ -509,7 +554,7 @@ template<AsyncOp Op> napi_value asyncCall(napi_env env, napi_callback_info info)
 void disconnect() {
     {
         std::lock_guard<std::mutex> guard(updateLock);
-        active = 0;
+        active.store(0, std::memory_order_release);
         pending.session = {};
     }
     rc_release_all();
@@ -523,7 +568,7 @@ napi_value connect(napi_env env, napi_callback_info info) {
     const auto token = ++generation;
     {
         std::lock_guard<std::mutex> guard(updateLock);
-        active = token;
+        active.store(token, std::memory_order_release);
         pending.session = {};
     }
     media::begin(token);
@@ -648,6 +693,10 @@ void sendUnlock(const Args &a) {
     auto secret = a.text(0);
     ohos_send_unlock(secret.c_str(), a.flag(1), a.flag(2));
 }
+napi_value decodeRoom(napi_env env, napi_callback_info info) {
+    Args a(env, info);
+    return stringValue(env, take(ohos_decode_room(a.text().c_str())));
+}
 
 napi_value init(napi_env env, napi_value exports) {
     struct Method { const char *name; napi_callback fn; };
@@ -685,7 +734,9 @@ napi_value init(napi_env env, napi_value exports) {
         {"installGamepadDriver", command<ohos_install_gamepad_driver>}, {"sendUnlock", command<sendUnlock>},
         {"acceptFiles", boolCommand<rc_accept_files>}, {"declineFiles", boolCommand<rc_decline_files>},
         {"sendFiles", boolCommand<rc_send_files>}, {"sendFileText", boolCommand<rc_engine_send_text>},
-        {"pullFiles", boolCommand<rc_pull_files>}
+        {"pullFiles", boolCommand<rc_pull_files>},
+        {"decodeRoom", decodeRoom}, {"setEasyTier", boolCommand<ohos_set_easytier>},
+        {"easyTierAvailable", boolCommand<ohos_easytier_available>}
     };
     for (const auto &method : methods) {
         napi_value fn = nullptr;

@@ -31,6 +31,9 @@ void ohos_install_gamepad_driver(void);
 void ohos_set_auto_privacy_session(const char *id_hex, uint64_t session_token, bool on);
 void ohos_set_lock_on_disconnect(const char *id_hex, uint64_t session_token, bool on);
 void ohos_send_lock_on_disconnect(const char *id_hex, uint64_t session_token, bool on);
+char *ohos_decode_room(const char *code);
+bool ohos_set_easytier(const char *code);
+bool ohos_easytier_available(void);
 
 #ifdef __cplusplus
 }

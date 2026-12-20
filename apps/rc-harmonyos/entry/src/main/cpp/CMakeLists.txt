@@ -10,7 +10,7 @@ if(NOT EXISTS "${CORE}")
 endif()
 add_library(entry SHARED bridge.cpp media.cpp)
 target_include_directories(entry PRIVATE "${ENTRY}/../../rc-ios/RcCore/include")
-target_compile_options(entry PRIVATE -Wall -Wextra -Werror=return-type)
+target_compile_options(entry PRIVATE -O2 -fno-exceptions -fno-rtti -Wall -Wextra -Werror=return-type)
 target_link_options(entry PRIVATE -Wl,--exclude-libs,ALL -Wl,--no-undefined)
 target_link_libraries(entry PRIVATE "${CORE}" libace_napi.z.so dl m
     libnative_media_vdec.so libnative_media_codecbase.so libnative_media_core.so

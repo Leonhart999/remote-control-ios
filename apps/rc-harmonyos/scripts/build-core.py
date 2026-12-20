@@ -23,6 +23,8 @@ def build(ndk, abi, profile):
     platform = target.replace('-', '_')
     env = os.environ.copy()
     flags = f'--target={arch}-linux-ohos --sysroot="{(ndk / "sysroot").as_posix()}" -fPIC'
+    if profile != 'debug':
+        flags += ' -O2'
     env.update({
         'CC_SHELL_ESCAPED_FLAGS': '1',
         f'CC_{platform}': str(clang), f'AR_{platform}': str(ar),
@@ -48,7 +50,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--ndk', default=os.environ.get('OHOS_NDK_HOME'), type=Path)
     parser.add_argument('--abi', choices=ARCHES, default='arm64-v8a')
-    parser.add_argument('--profile', choices=['debug', 'ios-dist'], default='debug')
+    parser.add_argument('--profile', choices=['debug', 'ohos-fast', 'ios-dist'], default='ohos-fast')
     args = parser.parse_args()
     if not args.ndk:
         parser.error('Pass --ndk or set OHOS_NDK_HOME to the native directory')

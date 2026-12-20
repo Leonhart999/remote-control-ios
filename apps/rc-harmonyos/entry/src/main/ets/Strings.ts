@@ -32,6 +32,31 @@ export interface RcStrings {
   secNetwork: string;
   relayOnlyTitle: string;
   relayOnlySub: string;
+  secPlugins: string;
+  etSubtitleOff: string;
+  etSubtitleOn: string;
+  etSubtitleUnavailable: string;
+  etRoomName: string;
+  etRoomNamePlaceholder: string;
+  etRoomPassword: string;
+  etRoomPasswordPlaceholder: string;
+  etAdvancedNodes: string;
+  etNodesSelectedPrefix: string;
+  etNodesSelectedSuffix: string;
+  etScanQr: string;
+  etSaved: string;
+  etFormNeedRoom: string;
+  etFormInvalid: string;
+  etPublicNodesTitle: string;
+  etCustomNodesTitle: string;
+  etCustomNodesPlaceholder: string;
+  etResetNodes: string;
+  etImportTitle: string;
+  etImportMsgPrefix: string;
+  etImportConfirm: string;
+  etImportedNotice: string;
+  etInvalidRoomNotice: string;
+  etUnavailableNotice: string;
   netCheckTitle: string;
   netCheckRunning: string;
   netCheckFailedPrefix: string;
@@ -264,6 +289,31 @@ export const ZhRcStrings: RcStrings = {
   secNetwork: '网络',
   relayOnlyTitle: '仅走中转',
   relayOnlySub: '跳过直连，固定通过中转连接电脑',
+  secPlugins: '插件',
+  etSubtitleOff: '未启用',
+  etSubtitleOn: '已开启',
+  etSubtitleUnavailable: '当前安装包未内置插件库',
+  etRoomName: '房间名',
+  etRoomNamePlaceholder: '输入房间名',
+  etRoomPassword: '房间密码',
+  etRoomPasswordPlaceholder: '输入房间密码',
+  etAdvancedNodes: '高级节点',
+  etNodesSelectedPrefix: '已选 ',
+  etNodesSelectedSuffix: ' 个',
+  etScanQr: '扫码同步',
+  etSaved: '已保存',
+  etFormNeedRoom: '请先填写房间名和密码，再点击保存',
+  etFormInvalid: '请填写房间名和密码（节点地址需有效）',
+  etPublicNodesTitle: '公共节点',
+  etCustomNodesTitle: '自定义节点',
+  etCustomNodesPlaceholder: '每行或空格分隔，例如 tcp://example.com:11010',
+  etResetNodes: '恢复默认',
+  etImportTitle: '导入 EasyTier 房间？',
+  etImportMsgPrefix: '房间名：',
+  etImportConfirm: '导入并启用',
+  etImportedNotice: '已导入并启用 EasyTier 房间',
+  etInvalidRoomNotice: '无效的 EasyTier 房间二维码',
+  etUnavailableNotice: '当前构建未内置 EasyTier 插件库',
   netCheckTitle: '网络检测',
   netCheckRunning: '正在检测，约 3~5 秒…',
   netCheckFailedPrefix: '检测失败：',
@@ -349,7 +399,7 @@ export const ZhRcStrings: RcStrings = {
   pasteRejected: '连接码无效',
   pasteParseError: '解析失败，请重试',
   pastePermissionError: '无法读取剪贴板，请直接在输入框中粘贴',
-  scanInvalidCode: '这不是 Remote Control 连接码或中转码',
+  scanInvalidCode: '这不是 Remote Control 连接码、中转码或房间码',
   scanUnavailable: '扫码不可用，请改用手动粘贴连接码',
 
   hubEnterFullscreen: '进入全屏控制',
@@ -492,6 +542,31 @@ export const EnRcStrings: RcStrings = {
   secNetwork: 'Network',
   relayOnlyTitle: 'Relay Only',
   relayOnlySub: 'Skip direct path and always connect via relay',
+  secPlugins: 'Plugins',
+  etSubtitleOff: 'Off',
+  etSubtitleOn: 'On',
+  etSubtitleUnavailable: 'Plugin library not bundled',
+  etRoomName: 'Room name',
+  etRoomNamePlaceholder: 'Enter room name',
+  etRoomPassword: 'Password',
+  etRoomPasswordPlaceholder: 'Enter password',
+  etAdvancedNodes: 'Advanced Nodes',
+  etNodesSelectedPrefix: '',
+  etNodesSelectedSuffix: ' selected',
+  etScanQr: 'Scan QR',
+  etSaved: 'Saved',
+  etFormNeedRoom: 'Enter room name and password, then tap Save.',
+  etFormInvalid: 'Enter room name, password, and valid peer addresses.',
+  etPublicNodesTitle: 'Public Nodes',
+  etCustomNodesTitle: 'Custom Nodes',
+  etCustomNodesPlaceholder: 'Space or newline separated, e.g. tcp://example.com:11010',
+  etResetNodes: 'Reset',
+  etImportTitle: 'Import EasyTier room?',
+  etImportMsgPrefix: 'Room: ',
+  etImportConfirm: 'Import & Enable',
+  etImportedNotice: 'EasyTier room imported and enabled',
+  etInvalidRoomNotice: 'Invalid EasyTier room QR code',
+  etUnavailableNotice: 'EasyTier plugin library is not bundled in this build',
   netCheckTitle: 'Network Diagnostics',
   netCheckRunning: 'Running diagnostics (~3–5s)…',
   netCheckFailedPrefix: 'Failed: ',
@@ -577,7 +652,7 @@ export const EnRcStrings: RcStrings = {
   pasteRejected: 'Code not accepted',
   pasteParseError: 'Failed to parse code. Try again.',
   pastePermissionError: 'Clipboard access denied. Paste directly into the field.',
-  scanInvalidCode: 'Not a Remote Control connection or relay QR code',
+  scanInvalidCode: 'Not a Remote Control connection, relay, or room QR code',
   scanUnavailable: 'Scan unavailable. Paste a code instead.',
 
   hubEnterFullscreen: 'Enter Fullscreen',

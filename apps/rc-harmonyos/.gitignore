@@ -9,6 +9,7 @@ node_modules/
 oh_modules/
 build/
 build-native/
+entry/libs/
 __pycache__/
 local.properties
 signing/

@@ -35,6 +35,8 @@ struct Pictures {
     asm: Assembler,
     ro: Reorder,
     recent_acked: VecDeque<u32>,
+    // 仅为阻塞播放的下一帧保留一次小范围补包机会，不延长原始丢帧截止时间。
+    retry: Option<(u32, Instant)>,
 }
 
 impl Pictures {
@@ -43,6 +45,42 @@ impl Pictures {
             asm: Assembler::new(FRAME_LINGER),
             ro: Reorder::default(),
             recent_acked: VecDeque::with_capacity(64),
+            retry: None,
+        }
+    }
+
+    fn next_deadline(&self, now: Instant) -> Option<Instant> {
+        let deadline = self.ro.next_deadline(now)?;
+        Some(match self.retry {
+            Some((frame, at)) if self.ro.next() == Some(frame) => deadline.min(at),
+            _ => deadline,
+        })
+    }
+
+    fn repairs(&mut self, now: Instant, retry_small_gaps: bool, mut send: impl FnMut(Resend)) {
+        const MAX_SHARDS: usize = 8;
+        let small = |shards: &[u16]| (1..=MAX_SHARDS).contains(&shards.len());
+        if let Some((frame, at)) = self.retry.filter(|(_, at)| now >= *at) {
+            self.retry = None;
+            // 计时器晚醒时不发送已经来不及返回的请求；空列表意为重发整帧。
+            if self.ro.next() == Some(frame) && now - at < Duration::from_millis(8)
+                && let Some(shards) = self.asm.wanted(frame)
+                && small(&shards)
+            {
+                send(Resend { frame, shards });
+            }
+        }
+        for frame in self.ro.resends(now) {
+            if let Some(shards) = self.asm.wanted(frame) {
+                // 在原有 1.5 RTT + 25ms 预算内为首次请求或回复丢失留一次重试。
+                // 高 RTT 路径不追加流量，其他平台保持原策略。
+                if retry_small_gaps && self.ro.next() == Some(frame) && small(&shards)
+                    && self.ro.rtt <= Duration::from_millis(24)
+                {
+                    self.retry = Some((frame, now + self.ro.rtt + Duration::from_millis(5)));
+                }
+                send(Resend { frame, shards });
+            }
         }
     }
 
@@ -85,6 +123,9 @@ impl Pictures {
         sample(Sample::Picture { frame: c.frame, host_us: header.host_us, bytes, recovered: c.recovered });
         let d = Delivered { header, data: Bytes::from_owner(self.asm.pooled_data(c.data)).slice(body_at..), complete_at: now, frame: c.frame };
         self.ro.push_into(c.frame, d, now, out);
+        if self.retry.is_some_and(|(f, _)| f == c.frame || self.ro.next() != Some(f)) {
+            self.retry = None;
+        }
     }
 }
 
@@ -96,7 +137,8 @@ pub async fn run(
     mut drop_shard: impl FnMut() -> bool,
     mut sample: impl FnMut(Sample),
 ) {
-    let mut first_idr_since = Some(Instant::now());
+    let mut now = Instant::now();
+    let mut first_idr_since = Some(now);
     let mut rx = Pictures::new();
     let mut tick = tokio::time::interval(REPORT_EVERY);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -110,13 +152,21 @@ pub async fn run(
     let mut total = 0u64;
     let mut probe: Option<(u16, Instant, u64, Instant, u64)> = None;
     let mut probe_again: Option<ProbeResult> = None;
+    let deadline_sleep = tokio::time::sleep(Duration::ZERO);
+    tokio::pin!(deadline_sleep);
+    let mut armed_deadline: Option<Instant> = None;
     loop {
         // Both timers stop while there is nothing to look for or report.
-        let now = Instant::now();
-        let mut deadline = rx.ro.next_deadline(now);
+        let mut deadline = rx.next_deadline(now);
         if deadline.is_some_and(|d| d <= now) {
             run_deadline(&mut rx, &conn, &ctrl, now, &mut sample);
-            deadline = rx.ro.next_deadline(Instant::now());
+            deadline = rx.next_deadline(now);
+        }
+        if let Some(d) = deadline
+            && armed_deadline != Some(d)
+        {
+            deadline_sleep.as_mut().reset(d.into());
+            armed_deadline = Some(d);
         }
         let reporting = deadline.is_some() || rx.asm.has_partials() || probe.is_some() || probe_again.is_some();
         tokio::select! {
@@ -124,11 +174,13 @@ pub async fn run(
                 let Ok(d) = d else { return };
                 if matches!(d.first(), Some(&T_AUDIO | &T_AUDIO_RED)) {
                     audio(d);
+                    now = Instant::now();
                     continue;
                 }
                 if d.first() == Some(&T_PROBE) && d.len() >= 3 {
                     total += d.len() as u64;
-                    let (id, now) = (u16::from_be_bytes([d[1], d[2]]), Instant::now());
+                    now = Instant::now();
+                    let id = u16::from_be_bytes([d[1], d[2]]);
                     match probe.as_mut() {
                         Some(p) if p.0 == id => (p.3, p.4) = (now, total),
                         _ => {
@@ -141,10 +193,11 @@ pub async fn run(
                     continue;
                 }
                 if !wire::is_shard(&d) || drop_shard() {
+                    now = Instant::now();
                     continue;
                 }
                 total += d.len() as u64;
-                let now = Instant::now();
+                now = Instant::now();
                 let ack = |a: Ack| {
                     let _ = conn.send_datagram(Bytes::copy_from_slice(&a.encode()));
                 };
@@ -164,6 +217,7 @@ pub async fn run(
                         }
                         FramePush::DroppedPFrame => {
                             // The frames after it cannot be decoded either.
+                            rx.retry = None;
                             if rx.ro.mark_need_key(now) {
                                 let _ = ctrl.send(Msg::RequestKeyframe);
                             }
@@ -176,11 +230,13 @@ pub async fn run(
                     sample(Sample::Recovered(after, still));
                 }
             }
-            _ = tokio::time::sleep_until(deadline.unwrap_or(now).into()), if deadline.is_some() => {
-                run_deadline(&mut rx, &conn, &ctrl, Instant::now(), &mut sample);
+            _ = &mut deadline_sleep, if deadline.is_some() => {
+                armed_deadline = None;
+                now = Instant::now();
+                run_deadline(&mut rx, &conn, &ctrl, now, &mut sample);
             }
             _ = tick.tick(), if reporting => {
-                let now = Instant::now();
+                now = Instant::now();
                 rx.ro.rtt = Duration::from_secs_f64(rc_net::net::selected_path(&conn).1.max(0.0) / 1000.0);
                 // Shards sent again must still find their frame.
                 rx.asm.set_linger(FRAME_LINGER.max(rx.ro.rtt * 2 + RESEND_SLACK));
@@ -217,17 +273,16 @@ fn run_deadline(
     now: Instant,
     sample: &mut impl FnMut(Sample),
 ) {
-    for f in rx.ro.resends(now) {
-        if let Some(shards) = rx.asm.wanted(f) {
-            let _ = conn.send_datagram(Resend { frame: f, shards }.encode().into());
-        }
-    }
+    rx.repairs(now, cfg!(target_env = "ohos"), |request| {
+        let _ = conn.send_datagram(request.encode().into());
+    });
     let lost = rx.ro.lost;
     let asked = rx.ro.tick(now);
     if asked {
         let _ = ctrl.send(Msg::RequestKeyframe);
     }
     if rx.ro.lost > lost || asked {
+        rx.retry = None;
         let missing = (rx.ro.lost > lost).then(|| rx.ro.next().unwrap_or(0));
         sample(Sample::Loss { missing, asked });
     }
@@ -257,6 +312,64 @@ fn send_probe_result(conn: &Connection, p: (u16, Instant, u64, Instant, u64)) ->
 mod tests {
     use super::*;
     use rc_stream::fec::FrameEncoder;
+
+    fn with_gap(now: Instant, rtt_ms: u64, missing: usize) -> Pictures {
+        let mut rx = Pictures::new();
+        rx.ro.rtt = Duration::from_millis(rtt_ms);
+        let mut encoder = FrameEncoder::new();
+        for frame in 1..=3 {
+            let header = FrameHeader { key: frame == 1, hevc: false, yuv444: false, width: 640, height: 480, host_us: frame };
+            let shards = encoder.encode_frame_parts(frame, &header.to_bytes(), &[0; 180], wire::SHARD_HDR + 16, 0, 0);
+            for shard in shards.iter().skip(if frame == 2 { missing } else { 0 }) {
+                rx.push(shard, now, &mut Vec::new(), |_| {}, &mut |_| {});
+            }
+        }
+        assert_eq!(rx.ro.next(), Some(2));
+        rx
+    }
+
+    #[test]
+    fn short_path_retries_one_small_gap_without_extending_loss_deadline() {
+        let now = Instant::now();
+        let mut rx = with_gap(now, 10, 2);
+        let mut control = with_gap(now, 10, 2);
+        let first = rx.next_deadline(now).unwrap();
+        let mut requests = Vec::new();
+        rx.repairs(first, true, |r| requests.push(r));
+        control.repairs(first, false, |_| {});
+        let retry = rx.next_deadline(first).unwrap();
+        let lost = control.next_deadline(first).unwrap();
+        assert!(first < retry && retry < lost);
+        rx.repairs(retry, true, |r| requests.push(r));
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].shards, [0, 1]);
+        assert_eq!(requests[1].shards, requests[0].shards);
+        assert_eq!(rx.next_deadline(retry), Some(lost));
+        rx.repairs(lost, true, |_| panic!("no third request"));
+        assert!(rx.ro.tick(lost));
+    }
+
+    #[test]
+    fn retry_is_cancelled_after_repair_and_skips_large_or_slow_requests() {
+        let now = Instant::now();
+        for (rtt, missing) in [(25, 2), (5, 9), (5, 99)] {
+            let mut rx = with_gap(now, rtt, missing);
+            rx.repairs(rx.next_deadline(now).unwrap(), true, |_| {});
+            assert!(rx.retry.is_none());
+        }
+        let mut rx = with_gap(now, 5, 1);
+        let first = rx.next_deadline(now).unwrap();
+        rx.repairs(first, true, |_| {});
+        let retry = rx.retry.unwrap().1;
+        let h = FrameHeader { key: false, hevc: false, yuv444: false, width: 640, height: 480, host_us: 2 };
+        let packets = FrameEncoder::new().encode_frame_parts(2, &h.to_bytes(), &[0; 180], wire::SHARD_HDR + 16, 0, 0);
+        let mut delivered = Vec::new();
+        rx.push(&wire::resent_shard(&packets[0]), first, &mut delivered, |_| {}, &mut |_| {});
+        assert_eq!(delivered.len(), 2);
+        assert!(rx.retry.is_none());
+        assert_eq!(rx.next_deadline(first), None);
+        rx.repairs(retry, true, |_| panic!("already complete"));
+    }
 
     #[test]
     fn ack_recovered_frame_and_reorder_before_playout() {

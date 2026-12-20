@@ -149,7 +149,7 @@ export class UnlockVault {
     try {
       const store = preferences.getPreferencesSync(context, { name: VAULT_STORE });
       store.putSync(VAULT_KEY, JSON.stringify(data));
-      store.flushSync();
+      store.flush().catch(() => {});
       return true;
     } catch {
       return false;
@@ -314,14 +314,14 @@ async function copyUriToFile(srcUri: string, dstPath: string): Promise<boolean> 
   let srcFile: fileIo.File | null = null;
   let dstFile: fileIo.File | null = null;
   try {
-    srcFile = fileIo.openSync(srcUri, fileIo.OpenMode.READ_ONLY);
-    dstFile = fileIo.openSync(dstPath, fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC);
-    const buf = new ArrayBuffer(64 * 1024);
+    srcFile = await fileIo.open(srcUri, fileIo.OpenMode.READ_ONLY);
+    dstFile = await fileIo.open(dstPath, fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC);
+    const buf = new ArrayBuffer(256 * 1024);
     let offset = 0;
     while (true) {
-      const readLen = fileIo.readSync(srcFile.fd, buf);
+      const readLen = await fileIo.read(srcFile.fd, buf);
       if (readLen <= 0) break;
-      fileIo.writeSync(dstFile.fd, buf, { offset: offset, length: readLen });
+      await fileIo.write(dstFile.fd, buf, { offset: offset, length: readLen });
       offset += readLen;
     }
     return true;
@@ -329,10 +329,10 @@ async function copyUriToFile(srcUri: string, dstPath: string): Promise<boolean> 
     return false;
   } finally {
     if (srcFile) {
-      try { fileIo.closeSync(srcFile); } catch {}
+      try { await fileIo.close(srcFile); } catch {}
     }
     if (dstFile) {
-      try { fileIo.closeSync(dstFile); } catch {}
+      try { await fileIo.close(dstFile); } catch {}
     }
   }
 }

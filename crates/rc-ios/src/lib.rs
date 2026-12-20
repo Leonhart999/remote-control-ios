@@ -108,15 +108,25 @@ const _: () = assert!(size_of::<RcCallbacks>() == 28 * size_of::<usize>());
 unsafe impl Send for RcCallbacks {}
 unsafe impl Sync for RcCallbacks {}
 
-struct CCallback(RwLock<RcCallbacks>);
+struct CCallback {
+    callbacks: RwLock<RcCallbacks>,
+    audio_pcm_scratch: Mutex<Vec<i16>>,
+}
 
 impl CCallback {
+    fn new(callbacks: RcCallbacks) -> Self {
+        Self {
+            callbacks: RwLock::new(callbacks),
+            audio_pcm_scratch: Mutex::new(Vec::new()),
+        }
+    }
+
     fn current(&self) -> RcCallbacks {
-        *self.0.read().unwrap_or_else(|e| e.into_inner())
+        *self.callbacks.read().unwrap_or_else(|e| e.into_inner())
     }
 
     fn replace(&self, callbacks: RcCallbacks) {
-        *self.0.write().unwrap_or_else(|e| e.into_inner()) = callbacks;
+        *self.callbacks.write().unwrap_or_else(|e| e.into_inner()) = callbacks;
     }
 }
 
@@ -299,11 +309,14 @@ impl Callback for CCallback {
         if sample_rate == 0 || pcm16.is_empty() || !pcm16.len().is_multiple_of(bytes_per_frame) {
             return;
         }
-        // The engine supplies little-endian bytes; Swift borrows aligned native i16 samples.
-        let pcm: Vec<i16> = pcm16
-            .chunks_exact(2)
-            .map(|b| i16::from_le_bytes([b[0], b[1]]))
-            .collect();
+        // The engine supplies little-endian bytes; native callbacks borrow aligned i16 samples.
+        let mut pcm = self.audio_pcm_scratch.lock().unwrap_or_else(|e| e.into_inner());
+        pcm.clear();
+        pcm.extend(
+            pcm16
+                .chunks_exact(2)
+                .map(|b| i16::from_le_bytes([b[0], b[1]])),
+        );
         callback(cb.ctx, session_token, sample_rate, channels, pcm.as_ptr(), pcm16.len() / bytes_per_frame);
     }
 
@@ -354,19 +367,15 @@ impl Callback for CCallback {
 }
 
 type EngineState = (Arc<Engine>, Arc<CCallback>);
-static ENGINE: OnceLock<Mutex<Option<EngineState>>> = OnceLock::new();
+static ENGINE: OnceLock<EngineState> = OnceLock::new();
 static INIT_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-
-fn engine_slot() -> &'static Mutex<Option<EngineState>> {
-    ENGINE.get_or_init(|| Mutex::new(None))
-}
 
 fn init_lock() -> &'static Mutex<()> {
     INIT_LOCK.get_or_init(|| Mutex::new(()))
 }
 
-fn get_engine() -> Option<Arc<Engine>> {
-    engine_slot().lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|(engine, _)| engine.clone())
+fn get_engine() -> Option<&'static Engine> {
+    ENGINE.get().map(|(engine, _)| engine.as_ref())
 }
 
 /// Run the whole exported call inside the unwind boundary, including argument conversion.
@@ -434,18 +443,17 @@ pub unsafe extern "C" fn rc_init(
         let dir = PathBuf::from(unsafe { rstr(files_dir) });
         let name = unsafe { rstr(device_name) };
         let _init_guard = init_lock().lock().unwrap_or_else(|e| e.into_inner());
-        let existing = engine_slot().lock().unwrap_or_else(|e| e.into_inner()).clone();
-        if let Some((eng, cb)) = existing {
+        if let Some((eng, cb)) = ENGINE.get() {
             drop(_init_guard);
             cb.replace(callbacks);
             eng.refresh_devices();
             return out("");
         }
-        let cb = Arc::new(CCallback(RwLock::new(callbacks)));
+        let cb = Arc::new(CCallback::new(callbacks));
         match Engine::start_deferred(dir, name, cb.clone(), false) {
             Ok((eng, notices)) => {
                 let eng = Arc::new(eng);
-                *engine_slot().lock().unwrap_or_else(|e| e.into_inner()) = Some((eng.clone(), cb));
+                let _ = ENGINE.set((eng.clone(), cb));
                 drop(_init_guard);
                 for msg in notices {
                     eng.emit_notice(&msg);

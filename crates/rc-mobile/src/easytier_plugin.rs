@@ -67,10 +67,12 @@ pub fn parse_status_peers(val: &serde_json::Value, me: EndpointId) -> Result<Vec
     Ok(out)
 }
 
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_env = "ohos"))]
 mod native {
     use super::*;
-    use std::{ffi::{CStr, CString, c_char}, os::unix::{ffi::OsStrExt, fs::MetadataExt}, sync::OnceLock};
+    use std::{ffi::{CStr, CString, c_char}, sync::OnceLock};
+    #[cfg(target_os = "android")]
+    use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
     type Start = unsafe extern "C" fn(*const c_char) -> i32;
     type Stop = unsafe extern "C" fn() -> i32;
     type Status = unsafe extern "C" fn() -> *mut c_char;
@@ -81,10 +83,18 @@ mod native {
 
     impl Api {
         pub fn load(path: &Path) -> Result<&'static Self> {
-            let cpath = CString::new(path.as_os_str().as_bytes())?;
-            let meta = path.symlink_metadata()?;
-            ensure!(meta.is_file() && meta.mode() & 0o222 == 0, "plugin missing or writable");
-            let inode = meta.ino();
+            #[cfg(target_os = "android")]
+            let (cpath, inode) = {
+                let cpath = CString::new(path.as_os_str().as_bytes())?;
+                let meta = path.symlink_metadata()?;
+                ensure!(meta.is_file() && meta.mode() & 0o222 == 0, "plugin missing or writable");
+                (cpath, meta.ino())
+            };
+            #[cfg(target_env = "ohos")]
+            let (cpath, inode) = {
+                let _ = path;
+                (CString::new("librc_easytier.so")?, 0u64)
+            };
             API.get_or_init(|| unsafe {
                 let handle = libc::dlopen(cpath.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
                 if handle.is_null() { return None; }
@@ -102,6 +112,17 @@ mod native {
                 }))
             }).as_ref().filter(|(id, _)| *id == inode).map(|(_, api)| api)
                 .ok_or_else(|| anyhow::anyhow!("plugin load or ABI failure; restart after reinstall"))
+        }
+
+        pub fn is_available() -> bool {
+            #[cfg(target_env = "ohos")]
+            {
+                Self::load(Path::new("")).is_ok()
+            }
+            #[cfg(not(target_env = "ohos"))]
+            {
+                false
+            }
         }
 
         pub fn start(&self, cfg: &str) -> Result<()> {
@@ -143,17 +164,18 @@ mod native {
         }
     }
 }
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_env = "ohos"))]
 pub use native::Api;
 
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_env = "ohos")))]
 pub struct Api;
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_env = "ohos")))]
 impl Api {
-    pub fn load(_: &Path) -> Result<&'static Self> { anyhow::bail!("Android plugin unavailable") }
-    pub fn start(&self, _: &str) -> Result<()> { anyhow::bail!("Android plugin unavailable") }
-    pub fn ensure_forward(&self, _: &str) -> Result<u16> { anyhow::bail!("Android plugin unavailable") }
-    pub fn status_peers(&self, _: EndpointId) -> Result<Vec<EndpointId>> { anyhow::bail!("Android plugin unavailable") }
+    pub fn load(_: &Path) -> Result<&'static Self> { anyhow::bail!("EasyTier plugin unavailable") }
+    pub fn is_available() -> bool { false }
+    pub fn start(&self, _: &str) -> Result<()> { anyhow::bail!("EasyTier plugin unavailable") }
+    pub fn ensure_forward(&self, _: &str) -> Result<u16> { anyhow::bail!("EasyTier plugin unavailable") }
+    pub fn status_peers(&self, _: EndpointId) -> Result<Vec<EndpointId>> { anyhow::bail!("EasyTier plugin unavailable") }
     pub fn stop(&self) -> Result<()> { Ok(()) }
 }
 

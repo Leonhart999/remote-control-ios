@@ -7,23 +7,39 @@ const SCAN_S = 0x1f;
 const SCAN_D = 0x20;
 
 @Component
-export struct VirtualKbmOverlay {
-  @Prop isEn: boolean = false;
-  onClose: () => void = () => {};
+struct KbmProfileChip {
+  idx: number = 0;
+  nameEn: string = '';
+  nameZh: string = '';
+  onSelect: (idx: number) => void = () => {};
 
-  @State private profileIndex: number = 0;
-  @State private areaW: number = 1;
-  @State private areaH: number = 1;
+  @Consume('kbmProfileIndex') profileIndex: number;
+  @Consume('kbmIsEn') isEn: boolean;
+
+  build() {
+    Button(this.isEn ? this.nameEn : this.nameZh)
+      .height(28)
+      .fontSize(11.5)
+      .fontColor(this.profileIndex === this.idx ? '#141519' : '#F5F5F7')
+      .backgroundColor(this.profileIndex === this.idx ? '#F5F5F7' : '#80181A24')
+      .borderRadius(14)
+      .padding({ left: 10, right: 10 })
+      .onClick(() => { this.onSelect(this.idx); })
+  }
+}
+
+@Component
+struct KbmWasdPad {
+  sizeVp: number = 100;
+  xPct: number = 0;
+  yPct: number = 0;
+
+  @Consume('kbmAreaW') areaW: number;
+  @Consume('kbmAreaH') areaH: number;
   @State private wasdMask: number = 0;
-  @State private pressedIds: string[] = [];
 
   aboutToDisappear(): void {
     this.releaseWasd();
-    core.release();
-  }
-
-  private profile(): VirtualKbmProfile {
-    return DEFAULT_KBM_PROFILES[this.profileIndex % DEFAULT_KBM_PROFILES.length];
   }
 
   private releaseWasd(): void {
@@ -31,16 +47,18 @@ export struct VirtualKbmOverlay {
     if ((this.wasdMask & 2) !== 0) core.key(SCAN_S, false);
     if ((this.wasdMask & 4) !== 0) core.key(SCAN_A, false);
     if ((this.wasdMask & 8) !== 0) core.key(SCAN_D, false);
-    this.wasdMask = 0;
+    if (this.wasdMask !== 0) {
+      this.wasdMask = 0;
+    }
   }
 
-  private updateWasd(event: TouchEvent, size: number): void {
+  private updateWasd(event: TouchEvent): void {
     if (event.type === TouchType.Up || event.type === TouchType.Cancel || event.touches.length === 0) {
       this.releaseWasd();
       return;
     }
     const p = event.touches[0];
-    const half = size / 2;
+    const half = this.sizeVp / 2;
     const dx = (p.x - half) / half;
     const dy = (p.y - half) / half;
     let next = 0;
@@ -56,18 +74,109 @@ export struct VirtualKbmOverlay {
     this.wasdMask = next;
   }
 
-  private handleButtonTouch(btn: VirtualKbmButton, event: TouchEvent): void {
-    if (event.type === TouchType.Down) {
-      if (!this.pressedIds.includes(btn.id)) {
-        this.pressedIds = this.pressedIds.concat([btn.id]);
-      }
-      if (btn.mouseButton >= 0) core.button(btn.mouseButton, true);
-      else if (btn.scan > 0) core.key(btn.scan, true);
-    } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
-      this.pressedIds = this.pressedIds.filter((id: string) => id !== btn.id);
-      if (btn.mouseButton >= 0) core.button(btn.mouseButton, false);
-      else if (btn.scan > 0) core.key(btn.scan, false);
+  build() {
+    Stack({ alignContent: Alignment.Center }) {
+      Circle()
+        .width(this.sizeVp)
+        .height(this.sizeVp)
+        .fill('#55181A24')
+        .stroke('#55FFFFFF')
+        .strokeWidth(1.5)
+      Text('WASD')
+        .fontSize(13)
+        .fontWeight(FontWeight.Bold)
+        .fontColor(this.wasdMask > 0 ? '#30D158' : '#CCF5F5F7')
     }
+    .width(this.sizeVp)
+    .height(this.sizeVp)
+    .position({
+      x: Math.max(8, this.areaW * this.xPct - this.sizeVp / 2),
+      y: Math.max(88, this.areaH * this.yPct - this.sizeVp / 2),
+    })
+    .onTouch((e: TouchEvent) => { this.updateWasd(e); })
+  }
+}
+
+@Component
+struct KbmKeyButton {
+  label: string = '';
+  sizeVp: number = 48;
+  xPct: number = 0;
+  yPct: number = 0;
+  mouseButton: number = -1;
+  scan: number = 0;
+
+  @Consume('kbmAreaW') areaW: number;
+  @Consume('kbmAreaH') areaH: number;
+  @State private pressed: boolean = false;
+
+  aboutToDisappear(): void {
+    if (this.pressed) {
+      this.pressed = false;
+      if (this.mouseButton >= 0) core.button(this.mouseButton, false);
+      else if (this.scan > 0) core.key(this.scan, false);
+    }
+  }
+
+  private handleTouch(event: TouchEvent): void {
+    if (event.type === TouchType.Down) {
+      if (!this.pressed) {
+        this.pressed = true;
+        if (this.mouseButton >= 0) core.button(this.mouseButton, true);
+        else if (this.scan > 0) core.key(this.scan, true);
+      }
+    } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+      if (this.pressed) {
+        this.pressed = false;
+        if (this.mouseButton >= 0) core.button(this.mouseButton, false);
+        else if (this.scan > 0) core.key(this.scan, false);
+      }
+    }
+  }
+
+  build() {
+    Text(this.label)
+      .width(this.sizeVp)
+      .height(this.sizeVp)
+      .textAlign(TextAlign.Center)
+      .fontSize(12.5)
+      .fontWeight(FontWeight.Bold)
+      .fontColor(this.pressed ? '#141519' : '#F5F5F7')
+      .backgroundColor(this.pressed ? '#E6F5F5F7' : '#66181A24')
+      .borderRadius(this.sizeVp / 2)
+      .border({ width: 1, color: '#55FFFFFF' })
+      .position({
+        x: Math.max(8, this.areaW * this.xPct - this.sizeVp / 2),
+        y: Math.max(88, this.areaH * this.yPct - this.sizeVp / 2),
+      })
+      .onTouch((e: TouchEvent) => { this.handleTouch(e); })
+  }
+}
+
+@Component
+export struct VirtualKbmOverlay {
+  @Prop @Watch('onIsEnChange') isEn: boolean = false;
+  onClose: () => void = () => {};
+
+  @Provide('kbmIsEn') kbmIsEn: boolean = false;
+  @Provide('kbmProfileIndex') profileIndex: number = 0;
+  @Provide('kbmAreaW') areaW: number = 1;
+  @Provide('kbmAreaH') areaH: number = 1;
+
+  aboutToAppear(): void {
+    this.kbmIsEn = this.isEn;
+  }
+
+  aboutToDisappear(): void {
+    core.release();
+  }
+
+  private onIsEnChange(): void {
+    this.kbmIsEn = this.isEn;
+  }
+
+  private profile(): VirtualKbmProfile {
+    return DEFAULT_KBM_PROFILES[this.profileIndex % DEFAULT_KBM_PROFILES.length];
   }
 
   build() {
@@ -75,18 +184,17 @@ export struct VirtualKbmOverlay {
       // Profile switcher & close pill
       Row({ space: 6 }) {
         ForEach(DEFAULT_KBM_PROFILES, (p: VirtualKbmProfile, idx: number) => {
-          Button(this.isEn ? p.name : p.nameZh)
-            .height(28)
-            .fontSize(11.5)
-            .fontColor(this.profileIndex === idx ? '#141519' : '#F5F5F7')
-            .backgroundColor(this.profileIndex === idx ? '#F5F5F7' : '#80181A24')
-            .borderRadius(14)
-            .padding({ left: 10, right: 10 })
-            .onClick(() => {
-              this.releaseWasd();
-              this.profileIndex = idx;
-            })
-        }, (p: VirtualKbmProfile, idx: number) => `${p.id}:${this.profileIndex === idx}`)
+          KbmProfileChip({
+            idx: idx,
+            nameEn: p.name,
+            nameZh: p.nameZh,
+            onSelect: (nextIdx: number) => {
+              if (this.profileIndex !== nextIdx) {
+                this.profileIndex = nextIdx;
+              }
+            },
+          })
+        }, (p: VirtualKbmProfile) => p.id)
 
         Button({ type: ButtonType.Circle }) {
           SymbolGlyph($r('sys.symbol.xmark'))
@@ -102,50 +210,31 @@ export struct VirtualKbmOverlay {
 
       ForEach(this.profile().buttons, (btn: VirtualKbmButton) => {
         if (btn.isWasd) {
-          Stack({ alignContent: Alignment.Center }) {
-            Circle()
-              .width(btn.sizeVp)
-              .height(btn.sizeVp)
-              .fill('#55181A24')
-              .stroke('#55FFFFFF')
-              .strokeWidth(1.5)
-            Text('WASD')
-              .fontSize(13)
-              .fontWeight(FontWeight.Bold)
-              .fontColor(this.wasdMask > 0 ? '#30D158' : '#CCF5F5F7')
-          }
-          .width(btn.sizeVp)
-          .height(btn.sizeVp)
-          .position({
-            x: Math.max(8, this.areaW * btn.xPct - btn.sizeVp / 2),
-            y: Math.max(88, this.areaH * btn.yPct - btn.sizeVp / 2),
+          KbmWasdPad({
+            sizeVp: btn.sizeVp,
+            xPct: btn.xPct,
+            yPct: btn.yPct,
           })
-          .onTouch((e: TouchEvent) => { this.updateWasd(e, btn.sizeVp); })
         } else {
-          Text(btn.label)
-            .width(btn.sizeVp)
-            .height(btn.sizeVp)
-            .textAlign(TextAlign.Center)
-            .fontSize(12.5)
-            .fontWeight(FontWeight.Bold)
-            .fontColor(this.pressedIds.includes(btn.id) ? '#141519' : '#F5F5F7')
-            .backgroundColor(this.pressedIds.includes(btn.id) ? '#E6F5F5F7' : '#66181A24')
-            .borderRadius(btn.sizeVp / 2)
-            .border({ width: 1, color: '#55FFFFFF' })
-            .position({
-              x: Math.max(8, this.areaW * btn.xPct - btn.sizeVp / 2),
-              y: Math.max(88, this.areaH * btn.yPct - btn.sizeVp / 2),
-            })
-            .onTouch((e: TouchEvent) => { this.handleButtonTouch(btn, e); })
+          KbmKeyButton({
+            label: btn.label,
+            sizeVp: btn.sizeVp,
+            xPct: btn.xPct,
+            yPct: btn.yPct,
+            mouseButton: btn.mouseButton,
+            scan: btn.scan,
+          })
         }
-      }, (btn: VirtualKbmButton) => `${this.profile().id}:${btn.id}:${this.pressedIds.includes(btn.id)}:${this.wasdMask}`)
+      }, (btn: VirtualKbmButton) => `${this.profile().id}:${btn.id}`)
     }
     .width('100%')
     .height('100%')
     .hitTestBehavior(HitTestMode.Transparent)
     .onAreaChange((_oldVal: Area, newVal: Area) => {
-      this.areaW = Math.max(1, Number(newVal.width));
-      this.areaH = Math.max(1, Number(newVal.height));
+      const nextW = Math.max(1, Number(newVal.width));
+      const nextH = Math.max(1, Number(newVal.height));
+      if (this.areaW !== nextW) this.areaW = nextW;
+      if (this.areaH !== nextH) this.areaH = nextH;
     })
   }
 }

@@ -15,6 +15,8 @@
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <thread>
+#include <vector>
 
 namespace media {
 namespace {
@@ -26,33 +28,57 @@ std::atomic<bool> picture{false};
 
 // 解码器回调仅使用队列锁，不反向获取视频生命周期锁。
 struct Decoder {
+    // 常态仍按 4 帧限流；仅给同一批到达的重排/重传帧留出额外槽位。
+    static constexpr size_t kNormalPending = 4;
+    static constexpr size_t kMaxPending = 10;
+    static constexpr auto kBurstWindow = 85ms;
+    static constexpr size_t kBurstFrameLimit = 512 * 1024;
     struct Slot { uint32_t index; OH_AVBuffer *buffer; };
+    struct PendingFrame {
+        bool key = false;
+        int64_t pts = 0;
+        Clock::time_point queuedAt;
+        std::vector<uint8_t> data;
+    };
     std::mutex queueLock;
     std::condition_variable ready;
     std::deque<Slot> available;
+    std::array<PendingFrame, kMaxPending> pendingRing;
+    size_t pendingHead = 0;
+    size_t pendingCount = 0;
+    bool feederBusy = false;
+    std::thread feeder;
     std::atomic<bool> failed{false};
     std::atomic<bool> stopping{false};
+    // 仅接收线程在 videoLock 下修改。旧帧提交成功不能解除丢帧后的关键帧门控。
+    bool needKey = true;
     OH_AVCodec *codec = nullptr;
     int kind, width, height;
     bool started = false;
-    bool needKey = true;
     int64_t lastPts = -1;
 
     Decoder(int k, int w, int h) : kind(k), width(w), height(h) {}
     ~Decoder() {
         wake();
+        if (feeder.joinable()) feeder.join();
         if (started) OH_VideoDecoder_Stop(codec);
         if (codec) OH_VideoDecoder_Destroy(codec);
         picture = false;
     }
     void wake() {
-        stopping = true;
         std::lock_guard<std::mutex> guard(queueLock);
+        stopping = true;
         ready.notify_all();
     }
     bool start(OHNativeWindow *window) {
         const char *mime = kind == 1 ? OH_AVCODEC_MIMETYPE_VIDEO_HEVC : OH_AVCODEC_MIMETYPE_VIDEO_AVC;
-        codec = OH_VideoDecoder_CreateByMime(mime);
+        OH_AVCapability *cap = OH_AVCodec_GetCapabilityByCategory(mime, false, HARDWARE);
+        if (cap) {
+            if (const char *name = OH_AVCapability_GetName(cap)) {
+                codec = OH_VideoDecoder_CreateByName(name);
+            }
+        }
+        if (!codec) codec = OH_VideoDecoder_CreateByMime(mime);
         if (!codec) return false;
         OH_AVCodecCallback callbacks{};
         callbacks.onError = [](OH_AVCodec*, int32_t, void *ctx) {
@@ -66,7 +92,7 @@ struct Decoder {
             auto &self = *static_cast<Decoder*>(ctx);
             std::lock_guard<std::mutex> guard(self.queueLock);
             self.available.push_back({index, buffer});
-            self.ready.notify_one();
+            if (self.pendingCount && !self.feederBusy) self.ready.notify_one();
         };
         callbacks.onNewOutputBuffer = [](OH_AVCodec *codec, uint32_t index, OH_AVBuffer*, void *ctx) {
             auto &self = *static_cast<Decoder*>(ctx);
@@ -81,29 +107,27 @@ struct Decoder {
         if (OH_VideoDecoder_RegisterCallback(codec, callbacks, this) != AV_ERR_OK) return false;
         auto *format = OH_AVFormat_CreateVideoFormat(mime, width, height);
         if (!format) return false;
-        OH_AVFormat_SetIntValue(format, OH_MD_KEY_MAX_INPUT_SIZE, 4 * 1024 * 1024);
+        int32_t maxInputSize = static_cast<int32_t>(
+            std::clamp<int64_t>(static_cast<int64_t>(width) * height, 512 * 1024, 2 * 1024 * 1024));
+        OH_AVFormat_SetIntValue(format, OH_MD_KEY_MAX_INPUT_SIZE, maxInputSize);
+        if (cap && OH_AVCapability_IsFeatureSupported(cap, VIDEO_LOW_LATENCY)) {
+            OH_AVFormat_SetIntValue(format, OH_MD_KEY_VIDEO_ENABLE_LOW_LATENCY, 1);
+        }
         auto status = OH_VideoDecoder_Configure(codec, format);
         OH_AVFormat_Destroy(format);
         if (status != AV_ERR_OK || OH_VideoDecoder_SetSurface(codec, window) != AV_ERR_OK ||
             OH_VideoDecoder_Prepare(codec) != AV_ERR_OK) return false;
         started = OH_VideoDecoder_Start(codec) == AV_ERR_OK;
+        if (started) feeder = std::thread(&Decoder::feederLoop, this);
         return started;
     }
-    void submit(bool key, int64_t pts, const uint8_t *data, size_t len) {
-        std::unique_lock<std::mutex> lock(queueLock);
-        if (!ready.wait_for(lock, key ? 75ms : 10ms,
-                            [&] { return failed || stopping || paused || !active || !available.empty(); })) {
-            needKey = true;
-            return;
-        }
-        if (failed || stopping || paused || !active) return;
-        auto slot = available.front();
-        available.pop_front();
-        lock.unlock();
+    void pushSlot(const Slot &slot, bool key, int64_t pts, const uint8_t *data, size_t len) {
         auto *dst = OH_AVBuffer_GetAddr(slot.buffer);
         auto capacity = OH_AVBuffer_GetCapacity(slot.buffer);
         if (!dst || capacity <= 0 || len > static_cast<size_t>(capacity)) {
+            std::lock_guard<std::mutex> guard(queueLock);
             failed = true;
+            ready.notify_all();
             return;
         }
         std::memcpy(dst, data, len);
@@ -111,24 +135,82 @@ struct Decoder {
         OH_AVCodecBufferAttr attr{lastPts, static_cast<int32_t>(len), 0,
             key ? AVCODEC_BUFFER_FLAGS_SYNC_FRAME : AVCODEC_BUFFER_FLAGS_NONE};
         if (OH_AVBuffer_SetBufferAttr(slot.buffer, &attr) != AV_ERR_OK ||
-            OH_VideoDecoder_PushInputBuffer(codec, slot.index) != AV_ERR_OK) failed = true;
-        else needKey = false;
+            OH_VideoDecoder_PushInputBuffer(codec, slot.index) != AV_ERR_OK) {
+            std::lock_guard<std::mutex> guard(queueLock);
+            failed = true;
+            ready.notify_all();
+        }
+    }
+    void feederLoop() {
+        PendingFrame frame;
+        for (;;) {
+            Slot slot{};
+            {
+                std::unique_lock<std::mutex> lock(queueLock);
+                ready.wait(lock, [&] {
+                    return stopping || failed || (!available.empty() && pendingCount > 0);
+                });
+                if (stopping || failed) return;
+                if (paused || !active) {
+                    pendingHead = 0;
+                    pendingCount = 0;
+                    continue;
+                }
+                slot = available.front();
+                available.pop_front();
+                auto &front = pendingRing[pendingHead];
+                frame.key = front.key;
+                frame.pts = front.pts;
+                frame.data.swap(front.data);
+                pendingHead = (pendingHead + 1) % kMaxPending;
+                --pendingCount;
+                feederBusy = true;
+            }
+            pushSlot(slot, frame.key, frame.pts, frame.data.data(), frame.data.size());
+            {
+                std::lock_guard<std::mutex> lock(queueLock);
+                feederBusy = false;
+            }
+        }
+    }
+    void submit(bool key, int64_t pts, const uint8_t *data, size_t len) {
+        std::unique_lock<std::mutex> lock(queueLock);
+        if (failed || stopping || paused || !active) return;
+        const auto now = Clock::now();
+        const bool overloaded = pendingCount == kMaxPending || (pendingCount >= kNormalPending &&
+            (len > kBurstFrameLimit || now - pendingRing[pendingHead].queuedAt >= kBurstWindow));
+        if (key) {
+            // 仅在断链或积压时用 IDR 追帧，正常 GOP 切换不丢弃有效帧。
+            if (needKey || overloaded) pendingHead = pendingCount = 0;
+            needKey = false;
+        } else if (overloaded) {
+            needKey = true;
+            return;
+        }
+        if (pendingCount == 0 && !feederBusy && !available.empty()) {
+            auto slot = available.front();
+            available.pop_front();
+            lock.unlock();
+            pushSlot(slot, key, pts, data, len);
+            return;
+        }
+        size_t idx = (pendingHead + pendingCount) % kMaxPending;
+        auto &pf = pendingRing[idx];
+        pf.key = key;
+        pf.pts = pts;
+        pf.queuedAt = now;
+        pf.data.assign(data, data + len);
+        ++pendingCount;
+        if (!feederBusy && !available.empty()) ready.notify_one();
     }
 };
 
 std::mutex videoLock;
-std::mutex wakeLock;
-Decoder *wakingDecoder = nullptr;
 std::unique_ptr<Decoder> decoder;
 OHNativeWindow *window = nullptr;
 uint64_t currentSurfaceId = 0;
 Clock::time_point lastRequest;
 bool rejectedHevc = false;
-
-void wakeDecoder() {
-    std::lock_guard<std::mutex> guard(wakeLock);
-    if (wakingDecoder) wakingDecoder->wake();
-}
 
 void clearWindow() {
     decoder.reset();
@@ -137,17 +219,21 @@ void clearWindow() {
     currentSurfaceId = 0;
 }
 
-// OHAudio 的实时回调不访问 Rust、不分配内存。最多缓冲约 100 ms。
+// OHAudio 的实时回调无锁读取、不访问 Rust、不分配内存。最多缓冲约 100 ms。
 struct Audio {
+    static constexpr size_t kRingSize = 131072;
+    static constexpr size_t kRingMask = kRingSize - 1;
     OH_AudioRenderer *renderer = nullptr;
     uint32_t rate;
     uint8_t channels;
-    std::mutex lock;
-    std::array<uint8_t, 38400> bytes{};
-    size_t head = 0, count = 0, capacity;
+    size_t capacity;
+    std::array<uint8_t, kRingSize> bytes{};
+    std::atomic<uint64_t> writePos{0};
+    std::atomic<uint64_t> readPos{0};
     std::atomic<bool> needsRestart{false};
     std::atomic<bool> needsRecreate{false};
-    Audio(uint32_t r, uint8_t ch) : rate(r), channels(ch), capacity(r * ch * 2 / 10) {}
+    Audio(uint32_t r, uint8_t ch)
+        : rate(r), channels(ch), capacity(std::min<size_t>(static_cast<size_t>(r) * ch * 2 / 10, kRingSize)) {}
     ~Audio() {
         if (renderer) {
             OH_AudioRenderer_Stop(renderer);
@@ -155,53 +241,83 @@ struct Audio {
         }
     }
     void write(const uint8_t *data, size_t size) {
-        std::lock_guard<std::mutex> guard(lock);
-        if (size > capacity) { data += size - capacity; size = capacity; }
-        size_t tail = (head + count) % capacity;
-        size_t first = std::min(size, capacity - tail);
-        std::memcpy(bytes.data() + tail, data, first);
-        std::memcpy(bytes.data(), data + first, size - first);
-        if (count + size > capacity) head = (tail + size) % capacity;
-        count = std::min(capacity, count + size);
+        if (!data || !size) return;
+        if (size > capacity) {
+            data += size - capacity;
+            size = capacity;
+        }
+        uint64_t w = writePos.load(std::memory_order_relaxed);
+        size_t offset = static_cast<size_t>(w & kRingMask);
+        size_t first = std::min(size, kRingSize - offset);
+        std::memcpy(bytes.data() + offset, data, first);
+        if (size > first) {
+            std::memcpy(bytes.data(), data + first, size - first);
+        }
+        writePos.store(w + size, std::memory_order_release);
     }
     void read(uint8_t *out, size_t size) {
-        std::memset(out, 0, size);
-        std::unique_lock<std::mutex> guard(lock, std::try_to_lock);
-        if (!guard || paused || !active) return;
-        size = std::min(size, count);
-        size_t first = std::min(size, capacity - head);
-        std::memcpy(out, bytes.data() + head, first);
-        std::memcpy(out + first, bytes.data(), size - first);
-        head = (head + size) % capacity;
-        count -= size;
+        if (paused.load(std::memory_order_relaxed) || !active.load(std::memory_order_relaxed)) {
+            std::memset(out, 0, size);
+            return;
+        }
+        uint64_t w = writePos.load(std::memory_order_acquire);
+        uint64_t r = readPos.load(std::memory_order_relaxed);
+        uint64_t unread = w - r;
+        if (unread > capacity) {
+            r = w - capacity;
+            unread = capacity;
+        }
+        size_t avail = static_cast<size_t>(std::min<uint64_t>(size, unread));
+        if (avail > 0) {
+            size_t offset = static_cast<size_t>(r & kRingMask);
+            size_t first = std::min(avail, kRingSize - offset);
+            std::memcpy(out, bytes.data() + offset, first);
+            if (avail > first) {
+                std::memcpy(out + first, bytes.data(), avail - first);
+            }
+            readPos.store(r + avail, std::memory_order_release);
+        }
+        if (avail < size) {
+            std::memset(out + avail, 0, size - avail);
+        }
     }
     bool start() {
-        OH_AudioStreamBuilder *b = nullptr;
-        if (OH_AudioStreamBuilder_Create(&b, AUDIOSTREAM_TYPE_RENDERER) != AUDIOSTREAM_SUCCESS) return false;
-        OH_AudioRenderer_Callbacks lifecycle{};
-        lifecycle.OH_AudioRenderer_OnInterruptEvent = [](OH_AudioRenderer*, void *ctx,
-                                                         OH_AudioInterrupt_ForceType, OH_AudioInterrupt_Hint hint) {
-            auto &self = *static_cast<Audio*>(ctx);
-            if (hint == AUDIOSTREAM_INTERRUPT_HINT_RESUME) self.needsRestart = true;
-            else if (hint == AUDIOSTREAM_INTERRUPT_HINT_STOP) self.needsRecreate = true;
-            return 0;
+        auto createRenderer = [&](OH_AudioStream_LatencyMode mode) {
+            OH_AudioStreamBuilder *b = nullptr;
+            if (OH_AudioStreamBuilder_Create(&b, AUDIOSTREAM_TYPE_RENDERER) != AUDIOSTREAM_SUCCESS) return false;
+            OH_AudioRenderer_Callbacks lifecycle{};
+            lifecycle.OH_AudioRenderer_OnInterruptEvent = [](OH_AudioRenderer*, void *ctx,
+                                                             OH_AudioInterrupt_ForceType, OH_AudioInterrupt_Hint hint) {
+                auto &self = *static_cast<Audio*>(ctx);
+                if (hint == AUDIOSTREAM_INTERRUPT_HINT_RESUME) self.needsRestart = true;
+                else if (hint == AUDIOSTREAM_INTERRUPT_HINT_STOP) self.needsRecreate = true;
+                return 0;
+            };
+            lifecycle.OH_AudioRenderer_OnError = [](OH_AudioRenderer*, void *ctx, OH_AudioStream_Result) {
+                static_cast<Audio*>(ctx)->needsRecreate = true;
+                return 0;
+            };
+            auto callback = [](OH_AudioRenderer*, void *ctx, void *out, int32_t len) {
+                if (out && len > 0) static_cast<Audio*>(ctx)->read(static_cast<uint8_t*>(out), len);
+                return AUDIO_DATA_CALLBACK_RESULT_VALID;
+            };
+            bool ok = OH_AudioStreamBuilder_SetSamplingRate(b, rate) == AUDIOSTREAM_SUCCESS &&
+                OH_AudioStreamBuilder_SetChannelCount(b, channels) == AUDIOSTREAM_SUCCESS &&
+                OH_AudioStreamBuilder_SetSampleFormat(b, AUDIOSTREAM_SAMPLE_S16LE) == AUDIOSTREAM_SUCCESS &&
+                OH_AudioStreamBuilder_SetRendererInfo(b, AUDIOSTREAM_USAGE_GAME) == AUDIOSTREAM_SUCCESS &&
+                OH_AudioStreamBuilder_SetLatencyMode(b, mode) == AUDIOSTREAM_SUCCESS &&
+                OH_AudioStreamBuilder_SetRendererCallback(b, lifecycle, this) == AUDIOSTREAM_SUCCESS &&
+                OH_AudioStreamBuilder_SetRendererWriteDataCallback(b, callback, this) == AUDIOSTREAM_SUCCESS &&
+                OH_AudioStreamBuilder_GenerateRenderer(b, &renderer) == AUDIOSTREAM_SUCCESS;
+            OH_AudioStreamBuilder_Destroy(b);
+            if (!ok && renderer) {
+                OH_AudioRenderer_Release(renderer);
+                renderer = nullptr;
+            }
+            return ok;
         };
-        lifecycle.OH_AudioRenderer_OnError = [](OH_AudioRenderer*, void *ctx, OH_AudioStream_Result) {
-            static_cast<Audio*>(ctx)->needsRecreate = true;
-            return 0;
-        };
-        auto callback = [](OH_AudioRenderer*, void *ctx, void *out, int32_t len) {
-            if (out && len > 0) static_cast<Audio*>(ctx)->read(static_cast<uint8_t*>(out), len);
-            return AUDIO_DATA_CALLBACK_RESULT_VALID;
-        };
-        bool ok = OH_AudioStreamBuilder_SetSamplingRate(b, rate) == AUDIOSTREAM_SUCCESS &&
-            OH_AudioStreamBuilder_SetChannelCount(b, channels) == AUDIOSTREAM_SUCCESS &&
-            OH_AudioStreamBuilder_SetSampleFormat(b, AUDIOSTREAM_SAMPLE_S16LE) == AUDIOSTREAM_SUCCESS &&
-            OH_AudioStreamBuilder_SetRendererInfo(b, AUDIOSTREAM_USAGE_GAME) == AUDIOSTREAM_SUCCESS &&
-            OH_AudioStreamBuilder_SetRendererCallback(b, lifecycle, this) == AUDIOSTREAM_SUCCESS &&
-            OH_AudioStreamBuilder_SetRendererWriteDataCallback(b, callback, this) == AUDIOSTREAM_SUCCESS &&
-            OH_AudioStreamBuilder_GenerateRenderer(b, &renderer) == AUDIOSTREAM_SUCCESS;
-        OH_AudioStreamBuilder_Destroy(b);
+        bool ok = createRenderer(AUDIOSTREAM_LATENCY_MODE_FAST) ||
+                  createRenderer(AUDIOSTREAM_LATENCY_MODE_NORMAL);
         return ok && OH_AudioRenderer_Start(renderer) == AUDIOSTREAM_SUCCESS;
     }
 };
@@ -212,13 +328,13 @@ Clock::time_point audioRetry;
 
 void begin(uint64_t token) {
     end();
-    ohos_set_hevc_supported(OH_AVCodec_GetCapability(OH_AVCODEC_MIMETYPE_VIDEO_HEVC, false) != nullptr);
+    ohos_set_hevc_supported(
+        OH_AVCodec_GetCapabilityByCategory(OH_AVCODEC_MIMETYPE_VIDEO_HEVC, false, HARDWARE) != nullptr);
     paused = false;
     active = token;
 }
 void end() {
     active = 0;
-    wakeDecoder();
     {
         std::lock_guard<std::mutex> guard(videoLock);
         clearWindow();
@@ -233,7 +349,6 @@ bool hasPicture() { return active && !paused && picture; }
 void pause(bool away) {
     paused = away;
     if (away) {
-        wakeDecoder();
         {
             std::lock_guard<std::mutex> guard(videoLock);
             decoder.reset();
@@ -243,7 +358,6 @@ void pause(bool away) {
     }
 }
 void surface(uint64_t id) {
-    wakeDecoder();
     std::unique_lock<std::mutex> guard(videoLock);
     if (!id || !active) {
         clearWindow();
@@ -260,7 +374,6 @@ void surface(uint64_t id) {
     rc_request_keyframe();
 }
 void detachSurface(uint64_t id) {
-    wakeDecoder();
     std::lock_guard<std::mutex> guard(videoLock);
     if (!id || id == currentSurfaceId) clearWindow();
 }
@@ -275,15 +388,7 @@ void video(void*, uint64_t token, int32_t kind, bool key, int32_t w, int32_t h, 
         if (!decoder->start(window)) decoder->failed = true;
     }
     if (decoder && !decoder->failed && (!decoder->needKey || key)) {
-        {
-            std::lock_guard<std::mutex> wg(wakeLock);
-            wakingDecoder = decoder.get();
-        }
         decoder->submit(key, pts, data, len);
-        {
-            std::lock_guard<std::mutex> wg(wakeLock);
-            wakingDecoder = nullptr;
-        }
     }
     if (decoder && decoder->failed) {
         decoder.reset();

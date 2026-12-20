@@ -2,7 +2,11 @@ import { deviceInfo } from '@kit.BasicServicesKit';
 import { connection } from '@kit.NetworkKit';
 import * as core from 'libentry.so';
 import {
+  defaultEasyTierPublicUrls,
   defaultFeedbackPrefs,
+  EASYTIER_PUBLIC_PEERS,
+  EasyTierPublicPeer,
+  EasyTierRoom,
   FeedbackPrefs,
   HapticLevel,
   hasHoldCueWarning,
@@ -46,6 +50,9 @@ export struct SettingsView {
   @Prop defaultTouchMode: TouchMode = 'trackpad';
   @Prop feedbackPrefs: FeedbackPrefs = defaultFeedbackPrefs();
   @Prop vaultEntries: UnlockVaultMeta[] = [];
+  @Prop etAvailable: boolean = false;
+  @Prop etEnabled: boolean = false;
+  @Prop @Watch('syncEtDraftFromProp') etRoomJson: string = '';
   deviceNameLookup: Record<string, string> = {};
 
   onBack: () => void = () => {};
@@ -58,6 +65,8 @@ export struct SettingsView {
   onFeedbackPrefsChange: (prefs: FeedbackPrefs) => void = () => {};
   onVaultToggleAuto: (hostId: string, autoUnlock: boolean) => void = () => {};
   onVaultRemove: (hostId: string) => void = () => {};
+  onEasyTierSave: (room: EasyTierRoom, enable: boolean) => boolean = () => false;
+  onEasyTierScanQr: () => void = () => {};
 
   @State private editingName: boolean = false;
   @State private nameDraft: string = '';
@@ -68,10 +77,138 @@ export struct SettingsView {
   @State private diagReportText: string = '';
   @State private diagRunId: number = 0;
   @State private showGuide: boolean = false;
+  @State private etExpanded: boolean = false;
+  @State private etShowNodesSheet: boolean = false;
+  @State private etNameDraft: string = '';
+  @State private etPasswordDraft: string = '';
+  @State private etSelectedPublic: string[] = defaultEasyTierPublicUrls();
+  @State private etCustomPeersDraft: string = '';
+  @State private etFormError: string = '';
+  @State private etShowSaved: boolean = false;
   private copyTimer: number = -1;
+  private etSavedTimer: number = -1;
+
+  aboutToAppear(): void {
+    this.syncEtDraftFromProp();
+  }
 
   aboutToDisappear(): void {
     clearTimeout(this.copyTimer);
+    clearTimeout(this.etSavedTimer);
+  }
+
+  private syncEtDraftFromProp(): void {
+    const presetUrls = defaultEasyTierPublicUrls();
+    if (!this.etRoomJson) {
+      this.etNameDraft = '';
+      this.etPasswordDraft = '';
+      this.etSelectedPublic = presetUrls;
+      this.etCustomPeersDraft = '';
+      this.etFormError = '';
+      return;
+    }
+    try {
+      const parsed = JSON.parse(this.etRoomJson) as EasyTierRoom;
+      this.etNameDraft = parsed.name || '';
+      this.etPasswordDraft = parsed.password || '';
+      const peers = Array.isArray(parsed.peers) ? parsed.peers : [];
+      const selected: string[] = [];
+      const custom: string[] = [];
+      for (let i = 0; i < peers.length; i++) {
+        const u = peers[i];
+        if (presetUrls.includes(u)) {
+          if (!selected.includes(u)) selected.push(u);
+        } else if (u.trim().length > 0) {
+          custom.push(u.trim());
+        }
+      }
+      this.etSelectedPublic = selected;
+      this.etCustomPeersDraft = custom.join('\n');
+      this.etFormError = '';
+    } catch {
+      // Keep existing draft on malformed JSON
+    }
+  }
+
+  private buildEasyTierDraft(): EasyTierRoom {
+    const peers: string[] = [];
+    for (let i = 0; i < EASYTIER_PUBLIC_PEERS.length; i++) {
+      const url = EASYTIER_PUBLIC_PEERS[i].url;
+      if (this.etSelectedPublic.includes(url)) {
+        peers.push(url);
+      }
+    }
+    const parts = this.etCustomPeersDraft.split(/\s+/);
+    for (let i = 0; i < parts.length; i++) {
+      const p = parts[i].trim();
+      if (p.length > 0 && !peers.includes(p)) {
+        peers.push(p);
+      }
+    }
+    return {
+      name: this.etNameDraft,
+      password: this.etPasswordDraft,
+      peers: peers,
+    };
+  }
+
+  private etTotalPeerCount(): number {
+    let count = this.etSelectedPublic.length;
+    const parts = this.etCustomPeersDraft.split(/\s+/);
+    for (let i = 0; i < parts.length; i++) {
+      if (parts[i].trim().length > 0) count += 1;
+    }
+    return count;
+  }
+
+  private etSubtitleText(): string {
+    const str = this.s();
+    if (!this.etAvailable) return str.etSubtitleUnavailable;
+    if (this.etEnabled) {
+      return this.etNameDraft.trim().length > 0 ? this.etNameDraft.trim() : str.etSubtitleOn;
+    }
+    return str.etSubtitleOff;
+  }
+
+  private etSubtitleColor(): string {
+    if (!this.etAvailable) return this.c().warnText;
+    if (this.etEnabled) return this.c().greenText;
+    return this.c().label2;
+  }
+
+  private togglePublicPeer(url: string, wantSelected?: boolean): void {
+    const currentlySelected = this.etSelectedPublic.includes(url);
+    const nextSelected = wantSelected !== undefined ? wantSelected : !currentlySelected;
+    if (nextSelected === currentlySelected) return;
+    if (!nextSelected) {
+      this.etSelectedPublic = this.etSelectedPublic.filter((u: string) => u !== url);
+    } else {
+      this.etSelectedPublic = this.etSelectedPublic.concat([url]);
+    }
+    this.etFormError = '';
+  }
+
+  private handleEasyTierToggle(enable: boolean): void {
+    if (!this.etAvailable || enable === this.etEnabled) return;
+    if (enable && (this.etNameDraft.trim().length === 0 || this.etPasswordDraft.length === 0)) {
+      this.etExpanded = true;
+      this.etFormError = this.s().etFormNeedRoom;
+      return;
+    }
+    const ok = this.onEasyTierSave(this.buildEasyTierDraft(), enable);
+    this.etFormError = ok ? '' : this.s().etFormInvalid;
+  }
+
+  private handleEasyTierSave(): void {
+    const ok = this.onEasyTierSave(this.buildEasyTierDraft(), this.etEnabled);
+    if (ok) {
+      this.etFormError = '';
+      this.etShowSaved = true;
+      clearTimeout(this.etSavedTimer);
+      this.etSavedTimer = setTimeout(() => { this.etShowSaved = false; }, 1500);
+    } else {
+      this.etFormError = this.s().etFormInvalid;
+    }
   }
 
   private c(): RcColorPalette {
@@ -223,7 +360,7 @@ export struct SettingsView {
     return str.hapticOff;
   }
 
-  private sectionTitle(section: 'device' | 'appearance' | 'touch' | 'vault' | 'relay' | 'network' | 'guide' | 'about'): string {
+  private sectionTitle(section: 'device' | 'appearance' | 'touch' | 'vault' | 'relay' | 'network' | 'plugins' | 'guide' | 'about'): string {
     const str = this.s();
     if (section === 'device') return str.secThisDevice;
     if (section === 'appearance') return str.secAppearance;
@@ -231,6 +368,7 @@ export struct SettingsView {
     if (section === 'vault') return str.secAutoUnlock;
     if (section === 'relay') return str.secPrimaryRelay;
     if (section === 'network') return str.secNetwork;
+    if (section === 'plugins') return str.secPlugins;
     if (section === 'guide') return str.secGuide;
     return str.secAbout;
   }
@@ -254,7 +392,7 @@ export struct SettingsView {
   }
 
   @Builder
-  sectionHeader(section: 'device' | 'appearance' | 'touch' | 'vault' | 'relay' | 'network' | 'guide' | 'about') {
+  sectionHeader(section: 'device' | 'appearance' | 'touch' | 'vault' | 'relay' | 'network' | 'plugins' | 'guide' | 'about') {
     Text(this.sectionTitle(section))
       .fontSize(12.5)
       .fontWeight(FontWeight.Medium)
@@ -891,6 +1029,10 @@ export struct SettingsView {
             .borderRadius(20)
             .border({ width: 0.75, color: this.c().rimHi })
 
+            // 6.5 Plugins (EasyTier)
+            this.sectionHeader('plugins')
+            this.easyTierCard()
+
             // 7. Quick Start Guide
             this.sectionHeader('guide')
             Row() {
@@ -944,6 +1086,313 @@ export struct SettingsView {
       if (this.showGuide) {
         this.guideSheet()
       }
+
+      if (this.etShowNodesSheet) {
+        this.easyTierNodesSheet()
+      }
+    }
+    .width('100%')
+    .height('100%')
+  }
+
+  @Builder
+  easyTierCard() {
+    Column() {
+      Row({ space: 10 }) {
+        Column({ space: 2 }) {
+          Text('EasyTier')
+            .fontSize(15)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(this.c().label)
+          Text(this.etSubtitleText())
+            .fontSize(12.5)
+            .fontColor(this.etSubtitleColor())
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+        }
+        .alignItems(HorizontalAlign.Start)
+        .layoutWeight(1)
+
+        if (this.etAvailable) {
+          SymbolGlyph(this.etExpanded ? $r('sys.symbol.chevron_up') : $r('sys.symbol.chevron_down'))
+            .fontSize(14)
+            .fontColor([this.c().label3])
+        }
+
+        Toggle({ type: ToggleType.Switch, isOn: this.etEnabled })
+          .selectedColor(this.c().green)
+          .enabled(this.etAvailable)
+          .onChange((enabled: boolean) => { this.handleEasyTierToggle(enabled); })
+      }
+      .id('easytier-row')
+      .width('100%')
+      .constraintSize({ minHeight: 54 })
+      .padding({ left: 16, right: 14, top: 8, bottom: 8 })
+      .alignItems(VerticalAlign.Center)
+      .onClick(() => {
+        if (this.etAvailable) {
+          this.etExpanded = !this.etExpanded;
+        }
+      })
+
+      if (this.etAvailable && this.etExpanded) {
+        Divider().strokeWidth(0.5).color(this.c().separator).margin({ left: 16 })
+
+        Row({ space: 10 }) {
+          Text(this.s().etRoomName)
+            .fontSize(14)
+            .fontColor(this.c().label2)
+            .width(78)
+          TextInput({ text: this.etNameDraft, placeholder: this.s().etRoomNamePlaceholder })
+            .id('easytier-room-name')
+            .layoutWeight(1)
+            .height(38)
+            .fontSize(14)
+            .fontColor(this.c().label)
+            .placeholderColor(this.c().label3)
+            .caretColor(this.c().accent)
+            .backgroundColor(this.c().bgField)
+            .borderRadius(10)
+            .padding({ left: 10, right: 10 })
+            .onChange((val: string) => {
+              this.etNameDraft = val;
+              this.etFormError = '';
+            })
+        }
+        .width('100%')
+        .padding({ left: 16, right: 14, top: 10, bottom: 8 })
+        .alignItems(VerticalAlign.Center)
+
+        Divider().strokeWidth(0.5).color(this.c().separator).margin({ left: 16 })
+
+        Row({ space: 10 }) {
+          Text(this.s().etRoomPassword)
+            .fontSize(14)
+            .fontColor(this.c().label2)
+            .width(78)
+          TextInput({ text: this.etPasswordDraft, placeholder: this.s().etRoomPasswordPlaceholder })
+            .id('easytier-room-password')
+            .layoutWeight(1)
+            .height(38)
+            .type(InputType.Password)
+            .showPasswordIcon(true)
+            .fontSize(14)
+            .fontColor(this.c().label)
+            .placeholderColor(this.c().label3)
+            .caretColor(this.c().accent)
+            .backgroundColor(this.c().bgField)
+            .borderRadius(10)
+            .padding({ left: 10, right: 10 })
+            .onChange((val: string) => {
+              this.etPasswordDraft = val;
+              this.etFormError = '';
+            })
+        }
+        .width('100%')
+        .padding({ left: 16, right: 14, top: 8, bottom: 10 })
+        .alignItems(VerticalAlign.Center)
+
+        if (this.etFormError.length > 0) {
+          Text(this.etFormError)
+            .fontSize(12)
+            .fontColor(this.c().redText)
+            .width('100%')
+            .padding({ left: 16, right: 16, bottom: 8 })
+        }
+
+        Divider().strokeWidth(0.5).color(this.c().separator).margin({ left: 16 })
+
+        Row({ space: 8 }) {
+          Text(this.s().etAdvancedNodes)
+            .fontSize(14.5)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(this.c().label)
+            .layoutWeight(1)
+          Text(`${this.s().etNodesSelectedPrefix}${this.etTotalPeerCount()}${this.s().etNodesSelectedSuffix}`)
+            .fontSize(13)
+            .fontColor(this.c().label2)
+          SymbolGlyph($r('sys.symbol.chevron_right'))
+            .fontSize(14)
+            .fontColor([this.c().label3])
+        }
+        .id('easytier-advanced-nodes')
+        .width('100%')
+        .constraintSize({ minHeight: 48 })
+        .padding({ left: 16, right: 14 })
+        .alignItems(VerticalAlign.Center)
+        .onClick(() => { this.etShowNodesSheet = true; })
+
+        Divider().strokeWidth(0.5).color(this.c().separator).margin({ left: 16 })
+
+        Row({ space: 8 }) {
+          Button(this.s().etScanQr)
+            .id('easytier-scan-qr')
+            .height(34)
+            .fontSize(13)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(this.c().label)
+            .backgroundColor(this.c().accentTint)
+            .borderRadius(17)
+            .border({ width: 0.5, color: this.c().chipBorder })
+            .padding({ left: 14, right: 14 })
+            .onClick(() => { this.onEasyTierScanQr(); })
+
+          Blank()
+
+          if (this.etShowSaved) {
+            Text(this.s().etSaved)
+              .fontSize(12.5)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(this.c().greenText)
+          }
+
+          Button(this.s().save)
+            .id('easytier-save')
+            .height(34)
+            .fontSize(13)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(this.c().onPrimary)
+            .backgroundColor(this.c().accent)
+            .borderRadius(17)
+            .padding({ left: 16, right: 16 })
+            .onClick(() => { this.handleEasyTierSave(); })
+        }
+        .width('100%')
+        .padding({ left: 16, right: 14, top: 10, bottom: 12 })
+        .alignItems(VerticalAlign.Center)
+      }
+    }
+    .width('100%')
+    .backgroundColor(this.c().bgGrouped)
+    .borderRadius(20)
+    .border({ width: 0.75, color: this.c().rimHi })
+  }
+
+  @Builder
+  easyTierNodesSheet() {
+    Stack({ alignContent: Alignment.Bottom }) {
+      Column()
+        .width('100%')
+        .height('100%')
+        .backgroundColor(this.c().sheetBackdrop)
+        .onClick(() => { this.etShowNodesSheet = false; })
+
+      Column({ space: 12 }) {
+        Row() {
+          Text(this.s().etAdvancedNodes)
+            .fontSize(18)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(this.c().label)
+            .layoutWeight(1)
+
+          Button(this.s().etResetNodes)
+            .height(30)
+            .fontSize(12.5)
+            .fontColor(this.c().label2)
+            .backgroundColor(this.c().accentTint)
+            .borderRadius(15)
+            .padding({ left: 12, right: 12 })
+            .margin({ right: 8 })
+            .onClick(() => {
+              this.etSelectedPublic = defaultEasyTierPublicUrls();
+              this.etCustomPeersDraft = '';
+              this.etFormError = '';
+            })
+
+          Button({ type: ButtonType.Circle }) {
+            SymbolGlyph($r('sys.symbol.xmark'))
+              .fontSize(13)
+              .fontColor([this.c().label2])
+          }
+          .width(30)
+          .height(30)
+          .backgroundColor(this.c().accentTint)
+          .onClick(() => { this.etShowNodesSheet = false; })
+        }
+        .width('100%')
+        .alignItems(VerticalAlign.Center)
+
+        Text(this.s().etPublicNodesTitle)
+          .fontSize(13)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(this.c().label2)
+          .width('100%')
+
+        Column() {
+          ForEach(EASYTIER_PUBLIC_PEERS, (peer: EasyTierPublicPeer, idx: number) => {
+            Column() {
+              if (idx > 0) {
+                Divider().strokeWidth(0.5).color(this.c().separator).margin({ left: 14 })
+              }
+              Row({ space: 10 }) {
+                Column({ space: 2 }) {
+                  Text(this.isEn ? peer.labelEn : peer.labelZh)
+                    .fontSize(14)
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor(this.c().label)
+                  Text(peer.url)
+                    .fontSize(12)
+                    .fontFamily('monospace')
+                    .fontColor(this.c().label2)
+                    .maxLines(1)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                }
+                .alignItems(HorizontalAlign.Start)
+                .layoutWeight(1)
+
+                Toggle({ type: ToggleType.Switch, isOn: this.etSelectedPublic.includes(peer.url) })
+                  .selectedColor(this.c().green)
+                  .onChange((isOn: boolean) => { this.togglePublicPeer(peer.url, isOn); })
+              }
+              .width('100%')
+              .padding({ left: 14, right: 12, top: 8, bottom: 8 })
+              .alignItems(VerticalAlign.Center)
+            }
+          }, (peer: EasyTierPublicPeer) => `${peer.url}:${this.etSelectedPublic.includes(peer.url)}`)
+        }
+        .width('100%')
+        .backgroundColor(this.c().bgGrouped)
+        .borderRadius(16)
+        .border({ width: 0.75, color: this.c().rimHi })
+
+        Text(this.s().etCustomNodesTitle)
+          .fontSize(13)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(this.c().label2)
+          .width('100%')
+
+        TextArea({ text: this.etCustomPeersDraft, placeholder: this.s().etCustomNodesPlaceholder })
+          .width('100%')
+          .height(84)
+          .fontSize(13)
+          .fontFamily('monospace')
+          .fontColor(this.c().label)
+          .placeholderColor(this.c().label3)
+          .caretColor(this.c().accent)
+          .backgroundColor(this.c().bgField)
+          .borderRadius(12)
+          .padding(10)
+          .onChange((val: string) => {
+            this.etCustomPeersDraft = val;
+            this.etFormError = '';
+          })
+
+        Button(this.s().done)
+          .width('100%')
+          .height(42)
+          .fontSize(14.5)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(this.c().onPrimary)
+          .backgroundColor(this.c().accent)
+          .borderRadius(21)
+          .onClick(() => { this.etShowNodesSheet = false; })
+      }
+      .width('100%')
+      .constraintSize({ maxWidth: 560 })
+      .padding({ left: 20, right: 20, top: 18, bottom: 28 })
+      .backgroundColor(this.c().sheetBg)
+      .borderRadius({ topLeft: 24, topRight: 24 })
+      .border({ width: { top: 0.75 }, color: this.c().sheetBorder })
     }
     .width('100%')
     .height('100%')

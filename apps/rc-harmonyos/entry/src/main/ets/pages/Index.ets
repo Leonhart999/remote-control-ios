@@ -4,9 +4,14 @@ import { display, window } from '@kit.ArkUI';
 import * as core from 'libentry.so';
 import {
   defaultFeedbackPrefs,
+  EasyTierRoom,
+  encodeEasyTierRoom,
   FeedbackPrefs,
   FileTransferJob,
+  isEasyTierRoomCode,
   Lobby,
+  normalizeEasyTierRoom,
+  parseEasyTierRoomJson,
   parseFileTransfers,
   parsePendingOffer,
   PendingFileOffer,
@@ -42,6 +47,8 @@ PersistentStorage.persistProp('relayOnly', false);
 PersistentStorage.persistProp('defaultTouchMode', 'trackpad');
 PersistentStorage.persistProp('feedbackPrefsJson', '');
 PersistentStorage.persistProp('autoClipboardSync', true);
+PersistentStorage.persistProp('etRoomCode', '');
+PersistentStorage.persistProp('etEnabled', false);
 
 @Entry
 @Component
@@ -55,6 +62,8 @@ struct Index {
   @StorageLink('defaultTouchMode') private defaultTouchMode: TouchMode = 'trackpad';
   @StorageLink('feedbackPrefsJson') private feedbackPrefsJson: string = '';
   @StorageLink('autoClipboardSync') private autoClipboardSync: boolean = true;
+  @StorageLink('etRoomCode') private etRoomCode: string = '';
+  @StorageLink('etEnabled') private etEnabled: boolean = false;
 
   @State private ready: boolean = false;
   @State private starting: boolean = false;
@@ -81,6 +90,8 @@ struct Index {
   @State private sendTextTargetName: string = '';
   @State private vaultEntries: UnlockVaultMeta[] = [];
   @State private feedbackPrefs: FeedbackPrefs = defaultFeedbackPrefs();
+  @State private etAvailable: boolean = false;
+  @State private etRoomJson: string = '';
 
   private pollTimer: number = -1;
   private scanTimer: number = -1;
@@ -219,6 +230,7 @@ struct Index {
       if (this.ready) {
         core.setRelayOnly(this.relayOnly);
         core.setDeviceName(this.effectiveDeviceName());
+        this.syncEasyTierOnInit();
         core.foreground(this.visible);
         this.networkWatcher.start();
         this.startPolling();
@@ -383,6 +395,7 @@ struct Index {
 
   private pollLobby(): void {
     const update = core.poll();
+    if (!update) return;
     try {
       if (update.devices) this.updateLobby(update.devices);
       if (update.filePending) this.handleFilePending(update.filePending);
@@ -459,6 +472,86 @@ struct Index {
     this.scanTimer = setTimeout(() => { this.refreshing = false; }, 1200);
   }
 
+  private syncEasyTierOnInit(): void {
+    this.etAvailable = core.easyTierAvailable();
+    const decoded = this.etRoomCode ? parseEasyTierRoomJson(core.decodeRoom(this.etRoomCode)) : null;
+    this.etRoomJson = decoded ? JSON.stringify(decoded) : '';
+    const active = this.etEnabled && this.etAvailable && decoded !== null;
+    if (this.etEnabled !== active) {
+      this.etEnabled = active;
+    }
+    core.setEasyTier(active ? this.etRoomCode : '');
+  }
+
+  private saveEasyTierRoom(room: EasyTierRoom, enable: boolean): boolean {
+    if (!this.ready) return false;
+    const norm = normalizeEasyTierRoom(room);
+    const code = encodeEasyTierRoom(norm);
+    const valid = parseEasyTierRoomJson(core.decodeRoom(code)) !== null;
+    if (!enable) {
+      if (!core.setEasyTier('')) return false;
+      if (valid) {
+        this.etRoomCode = code;
+        this.etRoomJson = JSON.stringify(norm);
+      }
+      this.etEnabled = false;
+      return true;
+    }
+    if (!valid || !this.etAvailable) return false;
+    if (!core.setEasyTier(code)) return false;
+    this.etRoomCode = code;
+    this.etRoomJson = JSON.stringify(norm);
+    this.etEnabled = true;
+    return true;
+  }
+
+  private promptImportEasyTierRoom(code: string): void {
+    const str = this.s();
+    const room = parseEasyTierRoomJson(core.decodeRoom(code));
+    if (!room) {
+      this.notice = str.etInvalidRoomNotice;
+      return;
+    }
+    if (!this.etAvailable) {
+      this.notice = str.etUnavailableNotice;
+      return;
+    }
+    this.getUIContext().showAlertDialog({
+      title: str.etImportTitle,
+      message: `${str.etImportMsgPrefix}${room.name}\n${str.etNodesSelectedPrefix}${room.peers.length}${str.etNodesSelectedSuffix}`,
+      primaryButton: { value: str.cancel, action: () => {} },
+      secondaryButton: {
+        value: str.etImportConfirm,
+        action: () => {
+          if (this.saveEasyTierRoom(room, true)) {
+            this.notice = str.etImportedNotice;
+          }
+        },
+      },
+    });
+  }
+
+  private async scanEasyTierQr(): Promise<void> {
+    const context = this.getUIContext().getHostContext();
+    if (!context || !this.ready || this.scanningQr) return;
+    this.scanningQr = true;
+    try {
+      const scan = await scanPairingQr(context, this.s());
+      if (this.disposed || scan.cancelled) return;
+      if (scan.error) {
+        this.notice = scan.error;
+        return;
+      }
+      if (isEasyTierRoomCode(scan.candidate)) {
+        this.promptImportEasyTierRoom(scan.candidate);
+      } else {
+        this.notice = this.s().etInvalidRoomNotice;
+      }
+    } finally {
+      this.scanningQr = false;
+    }
+  }
+
   private async directScanQr(): Promise<void> {
     const context = this.getUIContext().getHostContext();
     if (!context || !this.ready || this.scanningQr) return;
@@ -468,6 +561,10 @@ struct Index {
       if (this.disposed || scan.cancelled) return;
       if (scan.error) {
         this.notice = scan.error;
+        return;
+      }
+      if (isEasyTierRoomCode(scan.candidate)) {
+        this.promptImportEasyTierRoom(scan.candidate);
         return;
       }
       const submit = await submitPairingCode(scan.candidate, this.s());
@@ -908,6 +1005,9 @@ struct Index {
             defaultTouchMode: this.defaultTouchMode,
             feedbackPrefs: this.feedbackPrefs,
             vaultEntries: this.vaultEntries,
+            etAvailable: this.etAvailable,
+            etEnabled: this.etEnabled,
+            etRoomJson: this.etRoomJson,
             deviceNameLookup: this.buildDeviceNameLookup(),
             onBack: () => {
               this.showSettings = false;
@@ -951,6 +1051,12 @@ struct Index {
                 this.refreshVaultEntries();
               }
             },
+            onEasyTierSave: (room: EasyTierRoom, enable: boolean): boolean => {
+              return this.saveEasyTierRoom(room, enable);
+            },
+            onEasyTierScanQr: () => {
+              this.scanEasyTierQr();
+            },
           })
         } else {
           Column() {
@@ -966,6 +1072,7 @@ struct Index {
             isDark: this.isDarkMode(),
             isEn: this.isEnglish(),
             onDismiss: () => { this.showAddSheet = false; },
+            onRoomCode: (code: string) => { this.promptImportEasyTierRoom(code); },
           })
         }
       }

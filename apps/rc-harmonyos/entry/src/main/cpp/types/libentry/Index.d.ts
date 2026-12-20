@@ -104,7 +104,7 @@ export interface Update {
 export const init: (directory: string, tablet: boolean) => Promise<string>;
 export const paste: (code: string) => Promise<string>;
 export const diagnose: (netInfoJson: string, platform: string) => Promise<string>;
-export const poll: () => Update;
+export const poll: () => Update | undefined;
 export const scan: () => void;
 export const foreground: (active: boolean) => void;
 export const setLanguage: (lang: string) => void;
@@ -212,3 +212,6 @@ export const declineFiles: (json: string) => boolean;
 export const sendFiles: (json: string) => boolean;
 export const sendFileText: (json: string) => boolean;
 export const pullFiles: (json: string) => boolean;
+export const decodeRoom: (code: string) => string;
+export const setEasyTier: (code: string) => boolean;
+export const easyTierAvailable: () => boolean;

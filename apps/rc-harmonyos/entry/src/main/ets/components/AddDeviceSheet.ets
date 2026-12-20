@@ -1,5 +1,5 @@
 import { BusinessError, pasteboard } from '@kit.BasicServicesKit';
-import { pairingCandidate } from '../Remote';
+import { isEasyTierRoomCode, pairingCandidate } from '../Remote';
 import { paletteFor, RcColorPalette } from '../Theme';
 import { RcStrings, stringsFor } from '../Strings';
 import { scanPairingQr, submitPairingCode } from '../UiHelpers';
@@ -11,6 +11,7 @@ export struct AddDeviceSheet {
   @Prop isDark: boolean = false;
   @Prop isEn: boolean = false;
   onDismiss: () => void = () => {};
+  onRoomCode: (code: string) => void = () => {};
 
   @State private code: string = '';
   @State private busy: boolean = false;
@@ -86,6 +87,12 @@ export struct AddDeviceSheet {
     const candidate = pairingCandidate(raw);
     if (!candidate) {
       this.setFeedback(this.s().pasteEmptyError, 'error');
+      return;
+    }
+    if (isEasyTierRoomCode(candidate)) {
+      this.code = '';
+      this.onDismiss();
+      this.onRoomCode(candidate);
       return;
     }
     this.busy = true;

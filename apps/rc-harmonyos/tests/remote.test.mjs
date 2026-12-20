@@ -7,11 +7,14 @@ import {
   ClipboardDeduper,
   computePanClamp,
   defaultAudioState,
+  defaultEasyTierPublicUrls,
   defaultFeedbackPrefs,
   deviceStatus,
+  encodeEasyTierRoom,
   fKeyScan,
   formatBytes,
   hasHoldCueWarning,
+  isEasyTierRoomCode,
   keepCardOrder,
   monitorKindLabel,
   monitorShortRes,
@@ -20,6 +23,7 @@ import {
   normalizePhoneDisplaySpec,
   pairingCandidate,
   parseAudioState,
+  parseEasyTierRoomJson,
   parseFileTransfers,
   parseMonitors,
   parsePendingOffer,
@@ -150,4 +154,23 @@ test('Node-API exports and mandatory Rust callbacks match the declared bridge', 
   for (const [, field] of ohosRust.matchAll(/pub (on_\w+): extern/g)) {
     assert.ok(cpp.includes(`ext.${field} = `), field);
   }
+});
+
+test('EasyTier room code encoding, parsing, and QR detection match canonical rcet1 format', () => {
+  const code = encodeEasyTierRoom({
+    name: '  home-lan  ',
+    password: 'secret',
+    peers: [' tcp://x:1 ', '', 'tcp://x:1'],
+  });
+  assert.equal(code, 'rcet1:eyJuIjoiaG9tZS1sYW4iLCJzIjoic2VjcmV0IiwicCI6WyJ0Y3A6Ly94OjEiXX0');
+  assert.equal(isEasyTierRoomCode(code), true);
+  assert.equal(pairingCandidate(`  ${code}\n`), code);
+  assert.equal(pairingCandidate(`prefix ${code} suffix`), code);
+  assert.equal(isEasyTierRoomCode(`${code}=`), false);
+  assert.equal(defaultEasyTierPublicUrls().length, 4);
+
+  const parsed = parseEasyTierRoomJson(JSON.stringify({ n: 'home-lan', s: 'secret', p: ['tcp://x:1'] }));
+  assert.deepEqual(parsed, { name: 'home-lan', password: 'secret', peers: ['tcp://x:1'] });
+  assert.equal(parseEasyTierRoomJson(''), null);
+  assert.equal(parseEasyTierRoomJson('{bad'), null);
 });

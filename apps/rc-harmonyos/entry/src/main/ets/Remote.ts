@@ -345,8 +345,16 @@ export function hasHoldCueWarning(prefs: FeedbackPrefs): boolean {
 }
 
 // 只做输入分流；校验和、身份验证及协议版本判断交给 rc-ident。
+export function isEasyTierRoomCode(value: string): boolean {
+  const code = value.trim();
+  return code.length <= 512 && /^rcet1:[A-Za-z0-9_-]+$/.test(code);
+}
+
 export function pairingCandidate(value: string): string {
   const code = value.trim();
+  if (isEasyTierRoomCode(code)) return code;
+  const roomMatch = /rcet1:[A-Za-z0-9_-]+/.exec(code);
+  if (roomMatch && roomMatch[0].length <= 512) return roomMatch[0];
   if (code.length > 4096 || !/^rcr?1[1-9A-HJ-NP-Za-km-z]+$/.test(code)) return '';
   return code;
 }
@@ -801,3 +809,132 @@ export const DEFAULT_KBM_PROFILES: VirtualKbmProfile[] = [
     ],
   },
 ];
+
+// ---- EasyTier Plugin ----
+
+export interface EasyTierRoom {
+  name: string;
+  password: string;
+  peers: string[];
+}
+
+export interface EasyTierPublicPeer {
+  labelZh: string;
+  labelEn: string;
+  url: string;
+}
+
+export const EASYTIER_PUBLIC_PEERS: EasyTierPublicPeer[] = [
+  { labelZh: '浙江电信', labelEn: 'ZJ Telecom', url: 'tcp://ros.scpsl.com.cn:11010' },
+  { labelZh: '张家口', labelEn: 'Zhangjiakou', url: 'tcp://boi.de5.net:11010' },
+  { labelZh: '厦门唯爱', labelEn: 'Xiamen', url: 'tcp://easytier.weiai.org.cn:11010' },
+  { labelZh: '海波', labelEn: 'Haibo', url: 'tcp://225284.xyz:11010' },
+];
+
+export function defaultEasyTierPublicUrls(): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < EASYTIER_PUBLIC_PEERS.length; i++) {
+    out.push(EASYTIER_PUBLIC_PEERS[i].url);
+  }
+  return out;
+}
+
+function utf8Bytes(text: string): number[] {
+  const bytes: number[] = [];
+  for (let i = 0; i < text.length; i++) {
+    let cp = text.charCodeAt(i);
+    if (cp >= 0xD800 && cp <= 0xDBFF && i + 1 < text.length) {
+      const next = text.charCodeAt(i + 1);
+      if (next >= 0xDC00 && next <= 0xDFFF) {
+        cp = ((cp - 0xD800) << 10) + (next - 0xDC00) + 0x10000;
+        i++;
+      }
+    }
+    if (cp < 0x80) {
+      bytes.push(cp);
+    } else if (cp < 0x800) {
+      bytes.push(0xC0 | (cp >> 6), 0x80 | (cp & 0x3F));
+    } else if (cp < 0x10000) {
+      bytes.push(0xE0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3F), 0x80 | (cp & 0x3F));
+    } else {
+      bytes.push(
+        0xF0 | (cp >> 18),
+        0x80 | ((cp >> 12) & 0x3F),
+        0x80 | ((cp >> 6) & 0x3F),
+        0x80 | (cp & 0x3F),
+      );
+    }
+  }
+  return bytes;
+}
+
+const B64URL = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+
+function base64UrlEncodeBytes(bytes: number[]): string {
+  let out = '';
+  for (let i = 0; i < bytes.length; i += 3) {
+    const b0 = bytes[i];
+    const has1 = i + 1 < bytes.length;
+    const has2 = i + 2 < bytes.length;
+    const b1 = has1 ? bytes[i + 1] : 0;
+    const b2 = has2 ? bytes[i + 2] : 0;
+    out += B64URL[(b0 >> 2) & 0x3F];
+    out += B64URL[((b0 & 0x03) << 4) | ((b1 >> 4) & 0x0F)];
+    if (has1) {
+      out += B64URL[((b1 & 0x0F) << 2) | ((b2 >> 6) & 0x03)];
+    }
+    if (has2) {
+      out += B64URL[b2 & 0x3F];
+    }
+  }
+  return out;
+}
+
+interface EasyTierWireRoom {
+  n: string;
+  s: string;
+  p: string[];
+}
+
+export function normalizeEasyTierRoom(room: EasyTierRoom): EasyTierRoom {
+  const seen = new Set<string>();
+  const peers: string[] = [];
+  for (let i = 0; i < room.peers.length; i++) {
+    const p = room.peers[i].trim();
+    if (p.length > 0 && !seen.has(p)) {
+      seen.add(p);
+      peers.push(p);
+    }
+  }
+  return {
+    name: room.name.trim(),
+    password: room.password,
+    peers: peers,
+  };
+}
+
+export function encodeEasyTierRoom(room: EasyTierRoom): string {
+  const norm = normalizeEasyTierRoom(room);
+  const wire: EasyTierWireRoom = { n: norm.name, s: norm.password, p: norm.peers };
+  const json = JSON.stringify(wire);
+  return 'rcet1:' + base64UrlEncodeBytes(utf8Bytes(json));
+}
+
+export function parseEasyTierRoomJson(raw: string): EasyTierRoom | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as EasyTierWireRoom;
+    if (!parsed || typeof parsed.n !== 'string' || typeof parsed.s !== 'string' || !Array.isArray(parsed.p)) {
+      return null;
+    }
+    const peers: string[] = [];
+    for (let i = 0; i < parsed.p.length; i++) {
+      if (typeof parsed.p[i] === 'string') {
+        peers.push(parsed.p[i]);
+      }
+    }
+    return { name: parsed.n, password: parsed.s, peers: peers };
+  } catch {
+    return null;
+  }
+}
