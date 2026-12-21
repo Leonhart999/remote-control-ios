@@ -67,7 +67,12 @@ const fileIo = {
     const name = pathName(path);
     if (!files.has(name) && name && !(mode & 64)) throw new Error('ENOENT');
     if ((mode & 512) || ((mode & 64) && !files.has(name))) files.set(name, new Uint8Array());
-    const file = { fd: name, tryLock(exclusive) { assert.equal(exclusive, true); } };
+    const file = {
+      fd: name,
+      tryLock(exclusive) { assert.equal(exclusive, true); },
+      async lock(exclusive) { assert.equal(exclusive, true); },
+      unlock() {},
+    };
     handles.add(file);
     return file;
   },

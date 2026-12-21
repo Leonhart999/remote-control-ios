@@ -5,6 +5,7 @@ import {
   FullscreenOrientation,
   GDRIVER_INSTALLED,
   GDRIVER_INSTALLING,
+  GDRIVER_UNKNOWN,
   Monitor,
   monitorShortRes,
   QualityPrefs,
@@ -118,8 +119,8 @@ export struct SessionControlCenter {
   }
 
   @Builder
-  sectionTitle(title: string) {
-    Text(title)
+  sectionTitle(title: () => string) {
+    Text(title())
       .fontSize(12)
       .fontWeight(FontWeight.Medium)
       .fontColor(DarkRcPalette.label2)
@@ -128,13 +129,13 @@ export struct SessionControlCenter {
   }
 
   @Builder
-  presetChip(label: string, selected: boolean, onTap: () => void) {
-    Button(label)
+  presetChip(label: () => string, selected: () => boolean, onTap: () => void) {
+    Button(label())
       .height(30)
       .fontSize(12)
-      .fontWeight(selected ? FontWeight.Medium : FontWeight.Normal)
-      .fontColor(selected ? '#141519' : '#F5F5F7')
-      .backgroundColor(selected ? '#F5F5F7' : '#1AFFFFFF')
+      .fontWeight(selected() ? FontWeight.Medium : FontWeight.Normal)
+      .fontColor(selected() ? '#141519' : '#F5F5F7')
+      .backgroundColor(selected() ? '#F5F5F7' : '#1AFFFFFF')
       .borderRadius(15)
       .padding({ left: 11, right: 11 })
       .onClick(() => { onTap(); })
@@ -175,7 +176,7 @@ export struct SessionControlCenter {
         Scroll() {
           Column({ space: 10 }) {
             // 1. Display & Scale
-            this.sectionTitle(this.s().ccDisplaySection)
+            this.sectionTitle(() => this.s().ccDisplaySection)
             if (this.pipAvailable) {
               Button(this.isEn ? 'Picture in picture' : '画中画预览')
                 .id('start-pip').width('100%').height(40).fontSize(14)
@@ -187,11 +188,11 @@ export struct SessionControlCenter {
                 Row({ space: 6 }) {
                   ForEach(this.monitors, (m: Monitor) => {
                     this.presetChip(
-                      `${m.name || ('Display ' + (m.index + 1))} ${monitorShortRes(m.width, m.height)}`,
-                      m.index === this.currentMonitor,
+                      () => `${m.name || ('Display ' + (m.index + 1))} ${monitorShortRes(m.width, m.height)}`,
+                      () => m.index === this.currentMonitor,
                       () => { this.onSelectMonitor(m.index); }
                     )
-                  }, (m: Monitor) => `ccmon:${m.index}:${this.currentMonitor}`)
+                  }, (m: Monitor) => `ccmon:${m.index}:${m.id}:${m.name}:${m.width}x${m.height}`)
                 }
               }
               .scrollable(ScrollDirection.Horizontal)
@@ -209,14 +210,14 @@ export struct SessionControlCenter {
                   Row({ space: 6 }) {
                     ForEach((this.activeMonitor() as Monitor).dpiSteps, (step: number) => {
                       this.presetChip(
-                        `${step}%`,
-                        (this.activeMonitor() as Monitor).dpiPercent === step,
+                        () => `${step}%`,
+                        () => (this.activeMonitor() as Monitor).dpiPercent === step,
                         () => {
                           const mon = this.activeMonitor();
                           if (mon && mon.id) core.setMonitorDpi(mon.id, step);
                         }
                       )
-                    }, (step: number) => `dpi:${step}:${(this.activeMonitor() as Monitor).dpiPercent}`)
+                    }, (step: number) => `dpi:${step}`)
                   }
                 }
                 .scrollable(ScrollDirection.Horizontal)
@@ -250,67 +251,75 @@ export struct SessionControlCenter {
               .onClick(() => { core.requestKeyframe(); })
 
             // 2. Quality & FPS
-            this.sectionTitle(this.s().ccQualitySection)
+            this.sectionTitle(() => this.s().ccQualitySection)
             Column({ space: 8 }) {
               Text(this.s().ccResLabel).fontSize(12).fontColor(DarkRcPalette.label2).width('100%')
-              Row({ space: 6 }) {
-                this.presetChip(this.s().ccResAuto, this.quality.resPreset === 0, () => {
-                  this.updateQuality(0, this.quality.fpsPreset, this.quality.mbpsPreset, this.quality.yuv444, this.quality.showStatsHud);
-                })
-                this.presetChip(this.s().ccResNative, this.quality.resPreset === 1, () => {
-                  this.updateQuality(1, this.quality.fpsPreset, this.quality.mbpsPreset, this.quality.yuv444, this.quality.showStatsHud);
-                })
-                this.presetChip('1440p', this.quality.resPreset === 1440, () => {
-                  this.updateQuality(1440, this.quality.fpsPreset, this.quality.mbpsPreset, this.quality.yuv444, this.quality.showStatsHud);
-                })
-                this.presetChip('1080p', this.quality.resPreset === 1080, () => {
-                  this.updateQuality(1080, this.quality.fpsPreset, this.quality.mbpsPreset, this.quality.yuv444, this.quality.showStatsHud);
-                })
-                this.presetChip('720p', this.quality.resPreset === 720, () => {
-                  this.updateQuality(720, this.quality.fpsPreset, this.quality.mbpsPreset, this.quality.yuv444, this.quality.showStatsHud);
-                })
+              Scroll() {
+                Row({ space: 6 }) {
+                  this.presetChip(() => this.s().ccResAuto, () => this.quality.resPreset === 0, () => {
+                    this.updateQuality(0, this.quality.fpsPreset, this.quality.mbpsPreset, this.quality.yuv444, this.quality.showStatsHud);
+                  })
+                  this.presetChip(() => this.s().ccResNative, () => this.quality.resPreset === 1, () => {
+                    this.updateQuality(1, this.quality.fpsPreset, this.quality.mbpsPreset, this.quality.yuv444, this.quality.showStatsHud);
+                  })
+                  this.presetChip(() => '1440p', () => this.quality.resPreset === 1440, () => {
+                    this.updateQuality(1440, this.quality.fpsPreset, this.quality.mbpsPreset, this.quality.yuv444, this.quality.showStatsHud);
+                  })
+                  this.presetChip(() => '1080p', () => this.quality.resPreset === 1080, () => {
+                    this.updateQuality(1080, this.quality.fpsPreset, this.quality.mbpsPreset, this.quality.yuv444, this.quality.showStatsHud);
+                  })
+                  this.presetChip(() => '720p', () => this.quality.resPreset === 720, () => {
+                    this.updateQuality(720, this.quality.fpsPreset, this.quality.mbpsPreset, this.quality.yuv444, this.quality.showStatsHud);
+                  })
+                }
               }
+              .scrollable(ScrollDirection.Horizontal)
+              .scrollBar(BarState.Off)
               .width('100%')
 
               Text(this.s().ccFpsLabel).fontSize(12).fontColor(DarkRcPalette.label2).width('100%')
-              Row({ space: 6 }) {
-                this.presetChip(this.s().ccFpsAuto, this.quality.fpsPreset === 0, () => {
-                  this.updateQuality(this.quality.resPreset, 0, this.quality.mbpsPreset, this.quality.yuv444, this.quality.showStatsHud);
-                })
-                this.presetChip('30', this.quality.fpsPreset === 30, () => {
-                  this.updateQuality(this.quality.resPreset, 30, this.quality.mbpsPreset, this.quality.yuv444, this.quality.showStatsHud);
-                })
-                this.presetChip('60', this.quality.fpsPreset === 60, () => {
-                  this.updateQuality(this.quality.resPreset, 60, this.quality.mbpsPreset, this.quality.yuv444, this.quality.showStatsHud);
-                })
-                this.presetChip('90', this.quality.fpsPreset === 90, () => {
-                  this.updateQuality(this.quality.resPreset, 90, this.quality.mbpsPreset, this.quality.yuv444, this.quality.showStatsHud);
-                })
-                this.presetChip('120', this.quality.fpsPreset === 120, () => {
-                  this.updateQuality(this.quality.resPreset, 120, this.quality.mbpsPreset, this.quality.yuv444, this.quality.showStatsHud);
-                })
+              Scroll() {
+                Row({ space: 6 }) {
+                  this.presetChip(() => this.s().ccFpsAuto, () => this.quality.fpsPreset === 0, () => {
+                    this.updateQuality(this.quality.resPreset, 0, this.quality.mbpsPreset, this.quality.yuv444, this.quality.showStatsHud);
+                  })
+                  this.presetChip(() => '30', () => this.quality.fpsPreset === 30, () => {
+                    this.updateQuality(this.quality.resPreset, 30, this.quality.mbpsPreset, this.quality.yuv444, this.quality.showStatsHud);
+                  })
+                  this.presetChip(() => '60', () => this.quality.fpsPreset === 60, () => {
+                    this.updateQuality(this.quality.resPreset, 60, this.quality.mbpsPreset, this.quality.yuv444, this.quality.showStatsHud);
+                  })
+                  this.presetChip(() => '90', () => this.quality.fpsPreset === 90, () => {
+                    this.updateQuality(this.quality.resPreset, 90, this.quality.mbpsPreset, this.quality.yuv444, this.quality.showStatsHud);
+                  })
+                  this.presetChip(() => '120', () => this.quality.fpsPreset === 120, () => {
+                    this.updateQuality(this.quality.resPreset, 120, this.quality.mbpsPreset, this.quality.yuv444, this.quality.showStatsHud);
+                  })
+                }
               }
+              .scrollable(ScrollDirection.Horizontal)
+              .scrollBar(BarState.Off)
               .width('100%')
 
               Text(this.s().ccBitrateLabel).fontSize(12).fontColor(DarkRcPalette.label2).width('100%')
               Scroll() {
                 Row({ space: 6 }) {
-                  this.presetChip(this.s().ccBitrateAuto, this.quality.mbpsPreset === 0, () => {
+                  this.presetChip(() => this.s().ccBitrateAuto, () => this.quality.mbpsPreset === 0, () => {
                     this.updateQuality(this.quality.resPreset, this.quality.fpsPreset, 0, this.quality.yuv444, this.quality.showStatsHud);
                   })
-                  this.presetChip('5M', this.quality.mbpsPreset === 5, () => {
+                  this.presetChip(() => '5M', () => this.quality.mbpsPreset === 5, () => {
                     this.updateQuality(this.quality.resPreset, this.quality.fpsPreset, 5, this.quality.yuv444, this.quality.showStatsHud);
                   })
-                  this.presetChip('10M', this.quality.mbpsPreset === 10, () => {
+                  this.presetChip(() => '10M', () => this.quality.mbpsPreset === 10, () => {
                     this.updateQuality(this.quality.resPreset, this.quality.fpsPreset, 10, this.quality.yuv444, this.quality.showStatsHud);
                   })
-                  this.presetChip('20M', this.quality.mbpsPreset === 20, () => {
+                  this.presetChip(() => '20M', () => this.quality.mbpsPreset === 20, () => {
                     this.updateQuality(this.quality.resPreset, this.quality.fpsPreset, 20, this.quality.yuv444, this.quality.showStatsHud);
                   })
-                  this.presetChip('40M', this.quality.mbpsPreset === 40, () => {
+                  this.presetChip(() => '40M', () => this.quality.mbpsPreset === 40, () => {
                     this.updateQuality(this.quality.resPreset, this.quality.fpsPreset, 40, this.quality.yuv444, this.quality.showStatsHud);
                   })
-                  this.presetChip('80M', this.quality.mbpsPreset === 80, () => {
+                  this.presetChip(() => '80M', () => this.quality.mbpsPreset === 80, () => {
                     this.updateQuality(this.quality.resPreset, this.quality.fpsPreset, 80, this.quality.yuv444, this.quality.showStatsHud);
                   })
                 }
@@ -353,7 +362,7 @@ export struct SessionControlCenter {
             .borderRadius(14)
 
             // 3. Audio
-            this.sectionTitle(this.s().ccAudioSection)
+            this.sectionTitle(() => this.s().ccAudioSection)
             Column({ space: 8 }) {
               Text(audioStatusSummary(this.audio, this.isEn))
                 .fontSize(12)
@@ -411,17 +420,21 @@ export struct SessionControlCenter {
                 Text(this.isEn ? 'Select a microphone output on a compatible host first.' : '请先在支持麦克风的主机上指定接收音频的输出设备。')
                   .fontColor('#CACCD5').fontSize(12).width('100%')
               }
-              Row({ space: 8 }) {
-                this.presetChip(this.s().ccStereoAudio, this.audio.channels !== 1, () => {
-                  core.setAudioOptions(this.audio.lossless, 2);
-                })
-                this.presetChip(this.s().ccMonoAudio, this.audio.channels === 1, () => {
-                  core.setAudioOptions(this.audio.lossless, 1);
-                })
-                this.presetChip(this.s().ccLosslessAudio, this.audio.lossless, () => {
-                  core.setAudioOptions(!this.audio.lossless, this.audio.channels);
-                })
+              Scroll() {
+                Row({ space: 8 }) {
+                  this.presetChip(() => this.s().ccStereoAudio, () => this.audio.channels !== 1, () => {
+                    core.setAudioOptions(this.audio.lossless, 2);
+                  })
+                  this.presetChip(() => this.s().ccMonoAudio, () => this.audio.channels === 1, () => {
+                    core.setAudioOptions(this.audio.lossless, 1);
+                  })
+                  this.presetChip(() => this.s().ccLosslessAudio, () => this.audio.lossless, () => {
+                    core.setAudioOptions(!this.audio.lossless, this.audio.channels);
+                  })
+                }
               }
+              .scrollable(ScrollDirection.Horizontal)
+              .scrollBar(BarState.Off)
               .width('100%')
             }
             .width('100%')
@@ -430,7 +443,7 @@ export struct SessionControlCenter {
             .borderRadius(14)
 
             // 4. Privacy & Security
-            this.sectionTitle(this.s().ccSecuritySection)
+            this.sectionTitle(() => this.s().ccSecuritySection)
             Column({ space: 8 }) {
               if (!this.hostMac && this.privacyAllowed) {
                 Row() {
@@ -474,13 +487,13 @@ export struct SessionControlCenter {
             .borderRadius(14)
 
             // 5. Touch & Orientation
-            this.sectionTitle(this.s().ccInputSection)
+            this.sectionTitle(() => this.s().ccInputSection)
             Column({ space: 8 }) {
               Row({ space: 8 }) {
-                this.presetChip(this.s().touchTrackpad, this.touchMode === 'trackpad', () => {
+                this.presetChip(() => this.s().touchTrackpad, () => this.touchMode === 'trackpad', () => {
                   this.onTouchModeChange('trackpad');
                 })
-                this.presetChip(this.s().touchDirect, this.touchMode === 'direct', () => {
+                this.presetChip(() => this.s().touchDirect, () => this.touchMode === 'direct', () => {
                   this.onTouchModeChange('direct');
                 })
               }
@@ -498,13 +511,13 @@ export struct SessionControlCenter {
 
               Text(this.s().ccOrientation).fontSize(12).fontColor(DarkRcPalette.label2).width('100%')
               Row({ space: 6 }) {
-                this.presetChip(this.s().ccOrientAuto, this.orientation === 'auto', () => {
+                this.presetChip(() => this.s().ccOrientAuto, () => this.orientation === 'auto', () => {
                   this.onOrientationChange('auto');
                 })
-                this.presetChip(this.s().ccOrientLandscape, this.orientation === 'landscape', () => {
+                this.presetChip(() => this.s().ccOrientLandscape, () => this.orientation === 'landscape', () => {
                   this.onOrientationChange('landscape');
                 })
-                this.presetChip(this.s().ccOrientPortrait, this.orientation === 'portrait', () => {
+                this.presetChip(() => this.s().ccOrientPortrait, () => this.orientation === 'portrait', () => {
                   this.onOrientationChange('portrait');
                 })
               }
@@ -516,21 +529,21 @@ export struct SessionControlCenter {
             .borderRadius(14)
 
             // 6. Peripherals & Clipboard
-            this.sectionTitle(this.s().ccPeripheralsSection)
+            this.sectionTitle(() => this.s().ccPeripheralsSection)
             Column({ space: 8 }) {
               Row({ space: 8 }) {
-                this.presetChip(this.s().ccVirtualGamepad, this.virtualGamepadOpen, () => {
+                this.presetChip(() => this.s().ccVirtualGamepad, () => this.virtualGamepadOpen, () => {
                   this.onToggleVirtualGamepad();
                 })
-                this.presetChip(this.s().ccVirtualKbm, this.virtualKbmOpen, () => {
+                this.presetChip(() => this.s().ccVirtualKbm, () => this.virtualKbmOpen, () => {
                   this.onToggleVirtualKbm();
                 })
               }
               .width('100%')
 
-              if (!this.hostMac && this.gamepadDriverStatus !== GDRIVER_INSTALLED) {
+              if (!this.hostMac && this.gamepadDriverStatus !== GDRIVER_INSTALLED && this.gamepadDriverStatus !== GDRIVER_UNKNOWN) {
                 Button(this.gamepadDriverStatus === GDRIVER_INSTALLING
-                  ? this.s().hubVdriverInstalling
+                  ? this.s().ccGamepadDriverInstalling
                   : this.s().ccInstallGamepadDriver)
                   .width('100%')
                   .height(34)
@@ -574,7 +587,7 @@ export struct SessionControlCenter {
       .width('86%')
       .constraintSize({ maxWidth: 380 })
       .height('100%')
-      .backgroundBlurStyle(this.liveGlass ? BlurStyle.COMPONENT_THICK : BlurStyle.NONE)
+      .backgroundBlurStyle(this.liveGlass ? BlurStyle.COMPONENT_THICK : BlurStyle.NONE, { colorMode: ThemeColorMode.DARK })
       .backgroundColor(this.liveGlass ? '#CF161822' : '#FF161822')
       .border({ width: { left: 0.75 }, color: '#2EFFFFFF' })
     }

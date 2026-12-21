@@ -81,7 +81,11 @@ export struct VirtualKbmOverlay {
   }
 
   private notify(message: string): void {
-    if (!this.disposed) this.getUIContext().getPromptAction().showToast({ message });
+    if (this.disposed) return;
+    try {
+      this.getUIContext().getPromptAction().showToast({ message });
+    } catch {
+    }
   }
 
   private live(): boolean {
@@ -225,6 +229,7 @@ export struct VirtualKbmOverlay {
       return;
     }
     if (this.panel || this.saving || (!this.editing && !this.live())) return;
+    const wasAiming = !this.editing && this.input.aiming();
     for (const p of event.changedTouches) {
       if (this.editing) this.editTouch(event.type, p);
       else if (event.type === TouchType.Down) {
@@ -238,6 +243,8 @@ export struct VirtualKbmOverlay {
     if (this.wheel !== this.input.wheel) this.wheel = this.input.wheel;
     if (event.type !== TouchType.Move) {
       this.pressed = this.input.pressed();
+      this.syncGyro();
+    } else if (this.input.aiming() !== wasAiming) {
       this.syncGyro();
     }
   }

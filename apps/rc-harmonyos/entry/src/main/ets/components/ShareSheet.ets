@@ -11,10 +11,10 @@ interface IncomingShare {
 
 @Component
 export struct ShareSheet {
-  @Link inbox: string;
+  @Link @Watch('onInboxChange') inbox: string;
   @Prop en: boolean = false;
   @Prop dark: boolean = false;
-  @Prop peers: DeviceModel[] = [];
+  @Prop @Watch('onPeersChange') peers: DeviceModel[] = [];
   @State private busy: boolean = false;
   @State private failed: boolean = false;
   @State private selected: string = '';
@@ -22,8 +22,20 @@ export struct ShareSheet {
   private original: string = '';
 
   aboutToAppear(): void {
+    this.onInboxChange();
+    this.onPeersChange();
+  }
+
+  private onInboxChange(): void {
     this.original = this.inbox;
+    this.failed = false;
     try { this.draft = (JSON.parse(this.original) as IncomingShare).draft; } catch { this.draft = null; }
+  }
+
+  private onPeersChange(): void {
+    if (this.selected.length > 0 && !this.peers.some((d: DeviceModel) => d.id === this.selected && d.status === 'online')) {
+      this.selected = '';
+    }
   }
 
   private closed: boolean = false;
@@ -64,7 +76,7 @@ export struct ShareSheet {
             Button(`${this.selected === peer.id ? '✓  ' : ''}${peer.name || peer.short_id} · ${peer.id.slice(0, 8)}`)
               .width('100%').height(44).fontSize(15)
               .backgroundColor(this.selected === peer.id ? paletteFor(this.dark).accent : paletteFor(this.dark).bgField)
-              .fontColor(this.selected === peer.id ? Color.White : paletteFor(this.dark).label)
+              .fontColor(this.selected === peer.id ? paletteFor(this.dark).onPrimary : paletteFor(this.dark).label)
               .enabled(!this.busy)
               .onClick(() => { this.selected = peer.id; this.failed = false; })
           }
@@ -113,7 +125,9 @@ export struct ShareSheet {
           .onClick(() => { this.inbox = ''; })
         Button(this.busy ? (this.en ? 'Preparing…' : '准备中…') : (this.en ? 'Send' : '发送'))
           .id('share-confirm')
-          .layoutWeight(1).height(44).backgroundColor(paletteFor(this.dark).accent)
+          .layoutWeight(1).height(44)
+          .backgroundColor(paletteFor(this.dark).accent)
+          .fontColor(paletteFor(this.dark).onPrimary)
           .enabled(!this.busy && this.selected.length > 0 && this.peers.some((d: DeviceModel) => d.id === this.selected && d.status === 'online'))
           .onClick(() => { this.submit(); })
       }

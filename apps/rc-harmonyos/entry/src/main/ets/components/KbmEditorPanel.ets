@@ -121,8 +121,8 @@ export struct KbmEditorPanel {
   }
 
   @Builder
-  private chip(label: string, selected: () => boolean, action: () => void) {
-    Button(label)
+  private chip(label: () => string, selected: () => boolean, action: () => void) {
+    Button(label())
       .height(34).fontSize(13).padding({ left: 11, right: 11 })
       .fontColor(selected() ? '#101720' : '#F5F5F7')
       .backgroundColor(selected() ? '#91D2FF' : '#24FFFFFF')
@@ -146,7 +146,7 @@ export struct KbmEditorPanel {
         '1 号扇区在正上方，按顺时针排列。滑向扇区并松开触发。')
       Flex({ wrap: FlexWrap.Wrap }) {
         ForEach(this.control.sectors, (s: KbmSector) => {
-          this.chip(String(s.index + 1), () => s.index === this.sector, () => {
+          this.chip(() => String(s.index + 1), () => s.index === this.sector, () => {
             this.writeKeys();
             this.sector = s.index;
             this.readKeys();
@@ -157,8 +157,8 @@ export struct KbmEditorPanel {
     Row() {
       Text(this.keys.join('+') || (this.isEn ? 'Unbound' : '未绑定'))
         .layoutWeight(1).fontSize(15).fontWeight(FontWeight.Bold).fontColor('#91D2FF')
-      this.chip(this.isEn ? 'Combo' : '组合键', () => this.combo, () => { this.combo = !this.combo; })
-      this.chip(this.isEn ? 'Clear' : '清空', () => false, () => { this.keys = []; })
+      this.chip(() => this.isEn ? 'Combo' : '组合键', () => this.combo, () => { this.combo = !this.combo; })
+      this.chip(() => this.isEn ? 'Clear' : '清空', () => false, () => { this.keys = []; })
     }.width('100%')
     Flex({ wrap: FlexWrap.Wrap }) {
       ForEach(KBM_MOUSE.concat(KBM_MODIFIERS), (id: string) => {
@@ -181,17 +181,17 @@ export struct KbmEditorPanel {
       .width('100%').onChange((v: number) => { this.control.scale = Math.round(v * 100) / 100; })
     if (this.control.type === 'stick') {
       Flex({ wrap: FlexWrap.Wrap }) {
-        this.chip(this.isEn ? 'Fixed center' : '固定中心', () => this.control.stickMode === 'fixed', () => {
+        this.chip(() => this.isEn ? 'Fixed center' : '固定中心', () => this.control.stickMode === 'fixed', () => {
           this.control.stickMode = 'fixed';
         })
-        this.chip(this.isEn ? 'Touch center' : '触点为中心', () => this.control.stickMode === 'free', () => {
+        this.chip(() => this.isEn ? 'Touch center' : '触点为中心', () => this.control.stickMode === 'free', () => {
           this.control.stickMode = 'free';
         })
       }
     } else if (this.control.type === 'key' || this.control.type === 'fire_aim') {
       Flex({ wrap: FlexWrap.Wrap }) {
         ForEach(KBM_MODES, (mode: string) => {
-          this.chip(this.triggerName(mode), () => this.control.triggerMode === mode, () => {
+          this.chip(() => this.triggerName(mode), () => this.control.triggerMode === mode, () => {
             this.control.triggerMode = mode;
           })
         }, (mode: string) => mode)
@@ -206,7 +206,7 @@ export struct KbmEditorPanel {
     this.note(() => this.isEn ? 'Haptics' : '触感')
     Flex({ wrap: FlexWrap.Wrap }) {
       ForEach(KBM_HAPTICS, (h: string, i: number) => {
-        this.chip(this.isEn ? h : ['关', '轻', '中', '强'][i], () => this.control.haptic === h, () => { this.control.haptic = h; })
+        this.chip(() => this.isEn ? h : ['关', '轻', '中', '强'][i], () => this.control.haptic === h, () => { this.control.haptic = h; })
       }, (h: string) => h)
     }
     if (this.control.type !== 'look_orb' && this.control.type !== 'stick') {
@@ -219,7 +219,7 @@ export struct KbmEditorPanel {
     this.note(() => this.isEn ? 'Gyro aiming' : '陀螺仪瞄准')
     Flex({ wrap: FlexWrap.Wrap }) {
       ForEach(KBM_GYRO, (g: string, i: number) => {
-        this.chip(this.isEn ? ['Off', 'Aim / fire', 'Always'][i] : ['关闭', '瞄准 / 开火', '始终开启'][i],
+        this.chip(() => this.isEn ? ['Off', 'Aim / fire', 'Always'][i] : ['关闭', '瞄准 / 开火', '始终开启'][i],
           () => this.profile.gyroMode === g, () => { this.profile.gyroMode = g; })
       }, (g: string) => g)
     }
@@ -234,12 +234,12 @@ export struct KbmEditorPanel {
     this.note(() => this.isEn ? 'Drag on empty space' : '空白区域拖动')
     Flex({ wrap: FlexWrap.Wrap }) {
       ForEach(KBM_CAMERA, (mode: string, i: number) => {
-        this.chip(this.isEn ? ['Look', 'Right-drag', 'Off'][i] : ['转动视角', '右键拖动', '关闭'][i],
+        this.chip(() => this.isEn ? ['Look', 'Right-drag', 'Off'][i] : ['转动视角', '右键拖动', '关闭'][i],
           () => this.profile.cameraMode === mode, () => { this.profile.cameraMode = mode; })
       }, (mode: string) => mode)
     }
     if (this.profile.cameraMode === 'fps_look') {
-      this.chip(this.isEn ? 'Press blank to fire' : '按住空白区域开火', () => this.profile.blankTapMode === 'left', () => {
+      this.chip(() => this.isEn ? 'Press blank to fire' : '按住空白区域开火', () => this.profile.blankTapMode === 'left', () => {
         this.profile.blankTapMode = this.profile.blankTapMode === 'left' ? 'off' : 'left';
       })
     }
@@ -260,10 +260,10 @@ export struct KbmEditorPanel {
         .id('kbm-import-code').width('100%').height(108).fontSize(12).backgroundColor('#24FFFFFF').fontColor('#F5F5F7')
         .placeholderColor('#99FFFFFF').maxLength(KBM_MAX_BYTES + 1)
         .onChange((text: string) => { this.code = text; this.message = ''; })
-      this.chip(this.isEn ? 'Paste' : '粘贴', () => false, () => { this.paste(); })
+      this.chip(() => this.isEn ? 'Paste' : '粘贴', () => false, () => { this.paste(); })
     } else {
       this.note(() => this.isEn ? 'Android v2 · Includes portrait and landscape layouts.' : 'Android v2 · 包含横竖屏布局。')
-      this.chip(this.isEn ? 'Copy JSON' : '复制 JSON', () => true, () => { this.copy(); })
+      this.chip(() => this.isEn ? 'Copy JSON' : '复制 JSON', () => true, () => { this.copy(); })
       Text(this.code).width('100%').fontFamily('monospace').fontSize(12).fontColor('#C6CFDE')
         .copyOption(CopyOptions.LocalDevice)
     }
@@ -294,7 +294,7 @@ export struct KbmEditorPanel {
           } else if (this.mode === 'add') {
             Flex({ wrap: FlexWrap.Wrap }) {
               ForEach(KBM_TYPES, (type: string) => {
-                this.chip(this.typeName(type), () => false, () => { this.onAdd(type); })
+                this.chip(() => this.typeName(type), () => false, () => { this.onAdd(type); })
               }, (type: string) => type)
             }
           } else if (this.mode === 'bind') {

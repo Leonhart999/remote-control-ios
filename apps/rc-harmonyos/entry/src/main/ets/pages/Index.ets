@@ -22,8 +22,11 @@ import {
 } from '../Remote';
 import {
   acceptPendingFiles,
+  cleanupReceivedDir,
+  cleanupStaleTransferDirs,
   clearUpload,
   declinePendingFiles,
+  EasyTierRoomStore,
   exportReceivedFile,
   initSecureCore,
   NetworkWatcher,
@@ -69,8 +72,12 @@ struct Index {
   @StorageLink('defaultTouchMode') private defaultTouchMode: TouchMode = 'trackpad';
   @StorageLink('feedbackPrefsJson') private feedbackPrefsJson: string = '';
   @StorageLink('autoClipboardSync') private autoClipboardSync: boolean = true;
-  @StorageLink('etRoomCode') private etRoomCode: string = '';
+  @StorageLink('etRoomCode') private legacyEtRoomCode: string = '';
   @StorageLink('etEnabled') private etEnabled: boolean = false;
+  private etRoomCode: string = '';
+  private barSyncEpoch: number = 0;
+  private settingsBackHandler: (() => boolean) | null = null;
+  private sessionBackHandler: (() => boolean) | null = null;
 
   @StorageLink('incomingShare') @Watch('onShareChanged') private inbox: string = '';
 
@@ -236,8 +243,14 @@ struct Index {
   }
 
   private syncSystemBars(): void {
-    const context = this.getUIContext().getHostContext();
+    let context: common.Context | undefined = undefined;
+    try {
+      context = this.getUIContext().getHostContext();
+    } catch {
+      return;
+    }
     if (!context) return;
+    const epoch = ++this.barSyncEpoch;
     try {
       const appMode = this.themeMode === 'dark'
         ? ConfigurationConstant.ColorMode.COLOR_MODE_DARK
@@ -250,12 +263,13 @@ struct Index {
     }
     const dark = this.session.length > 0 || this.isDarkMode();
     window.getLastWindow(context).then((win: window.Window) => {
+      if (this.disposed || epoch !== this.barSyncEpoch) return;
       win.setWindowSystemBarProperties({
         statusBarColor: '#00000000',
         statusBarContentColor: dark ? '#F5F5F7' : '#1D1D1F',
         navigationBarColor: '#00000000',
         navigationBarContentColor: dark ? '#F5F5F7' : '#1D1D1F',
-      });
+      }).catch(() => {});
     }).catch(() => {});
   }
 
@@ -275,7 +289,10 @@ struct Index {
         this.refreshVaultEntries();
         core.setRelayOnly(this.relayOnly);
         core.setDeviceName(this.effectiveDeviceName());
+        await this.loadEasyTierRoomCode(context);
+        if (this.disposed) return;
         this.syncEasyTierOnInit();
+        cleanupStaleTransferDirs(context, new Set<string>(this.transferJobs.map((j: FileTransferJob) => j.id))).catch(() => {});
         core.foreground(this.visible);
         this.transferTask.attach(context as common.UIAbilityContext, () => {
           if (this.visible) {
@@ -350,13 +367,18 @@ struct Index {
     const offline: DeviceModel[] = [];
     for (let i = 0; i < devices.length; i++) {
       const d = devices[i];
+      if (!d.id || seen.has(d.id)) {
+        continue;
+      }
       seen.add(d.id);
+      const isOffline = d.status === 'offline' && d.ask !== 'in';
       let model = this.deviceModels.get(d.id);
-      if (!model) {
+      const wasOffline = model ? (model.status === 'offline' && model.ask !== 'in') : isOffline;
+      if (!model || wasOffline !== isOffline) {
         model = new DeviceModel(d);
         this.deviceModels.set(d.id, model);
       }
-      if (d.status === 'offline' && d.ask !== 'in') {
+      if (isOffline) {
         model.apply(d, offline.length > 0);
         offline.push(model);
       } else {
@@ -463,6 +485,7 @@ struct Index {
     const context = this.getUIContext().getHostContext();
     if (!context || !path) return;
     const ok = await exportReceivedFile(context, path);
+    if (this.disposed) return;
     if (ok) {
       this.notice = this.s().fileTransferDone;
       const job = this.transferJobs.find((j: FileTransferJob) => j.paths.includes(path));
@@ -483,6 +506,12 @@ struct Index {
       this.savedPaths.delete(id);
     }
     this.transferJobs = this.transferJobs.filter((j: FileTransferJob) => j.id !== id);
+    try {
+      const ctx = this.getUIContext().getHostContext();
+      if (ctx) cleanupReceivedDir(ctx, id).catch(() => {});
+    } catch {
+      // Ignore unavailable context during teardown
+    }
   }
 
   private finishText(id: string): void {
@@ -544,11 +573,13 @@ struct Index {
       return true;
     }
     if (this.showSettings) {
+      if (this.settingsBackHandler && this.settingsBackHandler()) return true;
       this.showSettings = false;
       this.scrolled = false;
       return true;
     }
     if (!this.session) return false;
+    if (this.sessionBackHandler && this.sessionBackHandler()) return true;
     const now = Date.now();
     if (now - this.lastBackPress < 2000) {
       this.lastBackPress = 0;
@@ -577,6 +608,32 @@ struct Index {
     this.scanTimer = setTimeout(() => { this.refreshing = false; }, 1200);
   }
 
+  private async loadEasyTierRoomCode(context: common.Context): Promise<void> {
+    let code = await EasyTierRoomStore.load(context);
+    if (!code && this.legacyEtRoomCode) {
+      if (await EasyTierRoomStore.save(context, this.legacyEtRoomCode)) {
+        code = this.legacyEtRoomCode;
+        this.legacyEtRoomCode = '';
+      } else {
+        code = this.legacyEtRoomCode;
+      }
+    } else if (code && this.legacyEtRoomCode) {
+      this.legacyEtRoomCode = '';
+    }
+    this.etRoomCode = code;
+  }
+
+  private persistEasyTierRoomCode(code: string): void {
+    this.etRoomCode = code;
+    this.legacyEtRoomCode = '';
+    try {
+      const ctx = this.getUIContext().getHostContext();
+      if (ctx) EasyTierRoomStore.save(ctx, code).catch(() => {});
+    } catch {
+      // Ignore unavailable context
+    }
+  }
+
   private syncEasyTierOnInit(): void {
     this.etAvailable = core.easyTierAvailable();
     const decoded = this.etRoomCode ? parseEasyTierRoomJson(core.decodeRoom(this.etRoomCode)) : null;
@@ -596,7 +653,7 @@ struct Index {
     if (!enable) {
       if (!core.setEasyTier('')) return false;
       if (valid) {
-        this.etRoomCode = code;
+        this.persistEasyTierRoomCode(code);
         this.etRoomJson = JSON.stringify(norm);
       }
       this.etEnabled = false;
@@ -604,7 +661,7 @@ struct Index {
     }
     if (!valid || !this.etAvailable) return false;
     if (!core.setEasyTier(code)) return false;
-    this.etRoomCode = code;
+    this.persistEasyTierRoomCode(code);
     this.etRoomJson = JSON.stringify(norm);
     this.etEnabled = true;
     return true;
@@ -825,14 +882,14 @@ struct Index {
   }
 
   @Builder
-  sectionHeader(title: string, countText: string) {
+  sectionHeader(title: () => string, countText: () => string) {
     Row() {
-      Text(title)
+      Text(title())
         .fontSize(13)
         .fontWeight(FontWeight.Medium)
         .fontColor(this.c().label2)
       Blank()
-      Text(countText)
+      Text(countText())
         .fontSize(12.5)
         .fontColor(this.c().label3)
     }
@@ -841,11 +898,14 @@ struct Index {
   }
 
   @Builder
-  deviceSection(title: string, items: DeviceModel[], offline: boolean) {
-    this.sectionHeader(title, countDevicesText(this.s(), items.length))
+  deviceSection(offline: boolean) {
+    this.sectionHeader(
+      () => offline ? this.s().offlineComputers : this.s().availableComputers,
+      () => countDevicesText(this.s(), (offline ? this.offlineDevices : this.activeDevices).length)
+    )
     if (this.isWide) {
       Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.SpaceBetween }) {
-        ForEach(items, (device: DeviceModel) => {
+        ForEach(offline ? this.offlineDevices : this.activeDevices, (device: DeviceModel) => {
           Column() {
             DeviceRow({
               device: device,
@@ -871,12 +931,12 @@ struct Index {
           .borderRadius(20)
           .border({ width: 0.75, color: offline ? this.c().rimLo : this.c().rimHi })
           .clip(true)
-        }, (device: DeviceModel) => device.id)
+        }, (device: DeviceModel) => (offline ? 'off:' : 'on:') + device.id)
       }
       .width('100%')
     } else {
       Column() {
-        ForEach(items, (device: DeviceModel) => {
+        ForEach(offline ? this.offlineDevices : this.activeDevices, (device: DeviceModel) => {
           DeviceRow({
             device: device,
             isDark: this.isDarkMode(),
@@ -894,7 +954,7 @@ struct Index {
               this.sendTextTargetName = target.name || target.short_id;
             },
           })
-        }, (device: DeviceModel) => device.id)
+        }, (device: DeviceModel) => (offline ? 'off:' : 'on:') + device.id)
       }
       .width('100%')
       .backgroundColor(offline ? this.c().bgGroupedMuted : this.c().bgGrouped)
@@ -1006,7 +1066,7 @@ struct Index {
           }
 
           if (this.activeDevices.length === 0 && this.offlineDevices.length === 0 && this.initError.length === 0) {
-            this.sectionHeader(this.s().availableComputers, countDevicesText(this.s(), 0))
+            this.sectionHeader(() => this.s().availableComputers, () => countDevicesText(this.s(), 0))
             Row({ space: 10 }) {
               StatusDot({ dotColor: this.c().green, breathing: true })
               Text(this.s().scanningLanEmpty)
@@ -1023,11 +1083,11 @@ struct Index {
           }
 
           if (this.activeDevices.length > 0) {
-            this.deviceSection(this.s().availableComputers, this.activeDevices, false)
+            this.deviceSection(false)
           }
 
           if (this.offlineDevices.length > 0) {
-            this.deviceSection(this.s().offlineComputers, this.offlineDevices, true)
+            this.deviceSection(true)
           }
 
           Text(this.s().homeFootnote)
@@ -1087,6 +1147,7 @@ struct Index {
           },
           close: (msg: string) => { this.disconnect(msg); },
           lobbyChanged: (json: string) => { this.updateLobby(json); },
+          registerBackHandler: (fn: (() => boolean) | null) => { this.sessionBackHandler = fn; },
         })
 
         if (this.pendingOffers.length > 0 || this.receivedTexts.length > 0 || this.transferJobs.length > 0) {
@@ -1154,6 +1215,7 @@ struct Index {
             onEasyTierScanQr: () => {
               this.scanEasyTierQr();
             },
+            registerBackHandler: (fn: (() => boolean) | null) => { this.settingsBackHandler = fn; },
           })
         } else {
           Column() {

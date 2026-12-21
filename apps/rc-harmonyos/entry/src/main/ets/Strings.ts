@@ -22,6 +22,7 @@ export interface RcStrings {
   themeSystem: string;
   themeLight: string;
   themeDark: string;
+  liveGlassTitle: string;
   langTitle: string;
   langSystem: string;
   langZh: string;
@@ -245,6 +246,7 @@ export interface RcStrings {
   ccVirtualGamepad: string;
   ccVirtualKbm: string;
   ccInstallGamepadDriver: string;
+  ccGamepadDriverInstalling: string;
   ccSendClipboardNow: string;
   ccAutoClipboardSync: string;
   ccRequestKeyframe: string;
@@ -283,6 +285,7 @@ export const ZhRcStrings: RcStrings = {
   themeSystem: '跟随系统',
   themeLight: '浅色',
   themeDark: '深色',
+  liveGlassTitle: '实时玻璃效果',
   langTitle: '语言',
   langSystem: '跟随系统',
   langZh: '中文',
@@ -502,6 +505,7 @@ export const ZhRcStrings: RcStrings = {
   ccVirtualGamepad: '虚拟手柄',
   ccVirtualKbm: '虚拟键鼠',
   ccInstallGamepadDriver: '安装手柄驱动',
+  ccGamepadDriverInstalling: '正在安装手柄驱动…',
   ccSendClipboardNow: '同步本机剪贴板到电脑',
   ccAutoClipboardSync: '自动双向剪贴板同步',
   ccRequestKeyframe: '刷新画面关键帧',
@@ -540,6 +544,7 @@ export const EnRcStrings: RcStrings = {
   themeSystem: 'Auto',
   themeLight: 'Light',
   themeDark: 'Dark',
+  liveGlassTitle: 'Live glass effects',
   langTitle: 'Language',
   langSystem: 'Auto',
   langZh: '中文',
@@ -759,6 +764,7 @@ export const EnRcStrings: RcStrings = {
   ccVirtualGamepad: 'Virtual Gamepad',
   ccVirtualKbm: 'Virtual KBM',
   ccInstallGamepadDriver: 'Install Gamepad Driver',
+  ccGamepadDriverInstalling: 'Installing Gamepad Driver…',
   ccSendClipboardNow: 'Push Local Clipboard to PC',
   ccAutoClipboardSync: 'Auto Bidirectional Clipboard',
   ccRequestKeyframe: 'Refresh Keyframe',

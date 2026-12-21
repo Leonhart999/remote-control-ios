@@ -58,6 +58,9 @@ export class TransferTask {
   dispose(): void {
     this.disposed = true;
     clearTimeout(this.timer);
+    this.timer = -1;
+    clearTimeout(this.retry);
+    this.retry = -1;
     this.desired = false;
     this.sync();
   }

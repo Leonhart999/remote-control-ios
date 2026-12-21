@@ -72,10 +72,12 @@ struct Decoder {
     }
     bool start(OHNativeWindow *window) {
         const char *mime = kind == 1 ? OH_AVCODEC_MIMETYPE_VIDEO_HEVC : OH_AVCODEC_MIMETYPE_VIDEO_AVC;
+        bool usingHw = false;
         OH_AVCapability *cap = OH_AVCodec_GetCapabilityByCategory(mime, false, HARDWARE);
         if (cap) {
             if (const char *name = OH_AVCapability_GetName(cap)) {
                 codec = OH_VideoDecoder_CreateByName(name);
+                usingHw = codec != nullptr;
             }
         }
         if (!codec) codec = OH_VideoDecoder_CreateByMime(mime);
@@ -110,7 +112,7 @@ struct Decoder {
         int32_t maxInputSize = static_cast<int32_t>(
             std::clamp<int64_t>(static_cast<int64_t>(width) * height, 512 * 1024, 2 * 1024 * 1024));
         OH_AVFormat_SetIntValue(format, OH_MD_KEY_MAX_INPUT_SIZE, maxInputSize);
-        if (cap && OH_AVCapability_IsFeatureSupported(cap, VIDEO_LOW_LATENCY)) {
+        if (usingHw && cap && OH_AVCapability_IsFeatureSupported(cap, VIDEO_LOW_LATENCY)) {
             OH_AVFormat_SetIntValue(format, OH_MD_KEY_VIDEO_ENABLE_LOW_LATENCY, 1);
         }
         auto status = OH_VideoDecoder_Configure(codec, format);
@@ -248,6 +250,13 @@ struct Audio {
             size = capacity;
         }
         uint64_t w = writePos.load(std::memory_order_relaxed);
+        uint64_t r = readPos.load(std::memory_order_acquire);
+        uint64_t used = w - r;
+        if (used >= kRingSize || size > kRingSize - static_cast<size_t>(used)) {
+            // Consumer is stalled or behind by a full ring; drop new PCM instead of
+            // overwriting unread bytes concurrently read by the audio callback.
+            return;
+        }
         size_t offset = static_cast<size_t>(w & kRingMask);
         size_t first = std::min(size, kRingSize - offset);
         std::memcpy(bytes.data() + offset, data, first);
@@ -265,8 +274,11 @@ struct Audio {
         uint64_t r = readPos.load(std::memory_order_relaxed);
         uint64_t unread = w - r;
         if (unread > capacity) {
-            r = w - capacity;
-            unread = capacity;
+            const uint64_t frameBytes = static_cast<uint64_t>(channels) * 2;
+            uint64_t drop = unread - capacity;
+            if (frameBytes > 0) drop -= drop % frameBytes;
+            r += drop;
+            unread = w - r;
         }
         size_t avail = static_cast<size_t>(std::min<uint64_t>(size, unread));
         if (avail > 0) {
@@ -401,6 +413,16 @@ void video(void*, uint64_t token, int32_t kind, bool key, int32_t w, int32_t h, 
     std::unique_lock<std::mutex> guard(videoLock);
     if (!active || token != active || paused || !window || !len || w <= 0 || h <= 0 ||
         w > 16384 || h > 16384 || (kind == 1 && rejectedHevc)) return;
+    if (decoder && decoder->failed) {
+        decoder.reset();
+        if (kind == 1) {
+            rejectedHevc = true;
+            guard.unlock();
+            if (ohos_fallback_to_h264(token)) notify(token, "Switching to H.264");
+            return;
+        }
+        if (!key) notify(token, "Video decoder failed. Requesting a new keyframe.");
+    }
     if (decoder && (decoder->kind != kind || decoder->width != w || decoder->height != h)) decoder.reset();
     if (!decoder && key) {
         decoder = std::make_unique<Decoder>(kind, w, h);

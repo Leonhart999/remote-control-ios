@@ -331,7 +331,13 @@ napi_value poll(napi_env env, napi_callback_info) {
     {
         std::lock_guard<std::mutex> guard(updateLock);
         std::swap(u, pending);
-        dirty.store(false, std::memory_order_release);
+        if (u.session.notice && u.notice) {
+            pending.notice = std::move(u.notice);
+            u.notice.reset();
+            dirty.store(true, std::memory_order_release);
+        } else {
+            dirty.store(false, std::memory_order_release);
+        }
     }
     lastPolledPicture.store(pic, std::memory_order_relaxed);
     napi_value out = nullptr;

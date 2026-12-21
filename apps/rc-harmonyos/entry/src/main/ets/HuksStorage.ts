@@ -88,9 +88,10 @@ export class HuksStorage {
       const lock = await fileIo.open(`${dir}/${this.name}.lock`, fileIo.OpenMode.READ_WRITE |
         fileIo.OpenMode.CREATE | fileIo.OpenMode.NOFOLLOW);
       try {
-        lock.tryLock(true);
+        await lock.lock(true);
         return await work();
       } finally {
+        try { lock.unlock(); } catch {}
         await fileIo.close(lock);
       }
     });

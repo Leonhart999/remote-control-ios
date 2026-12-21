@@ -95,6 +95,7 @@ export struct Session {
   onOpenSendText: () => void = () => {};
   close: (message: string) => void = () => {};
   lobbyChanged: (json: string) => void = () => {};
+  registerBackHandler: (fn: (() => boolean) | null) => void = () => {};
 
   @State private viewMode: 'hub' | 'fullscreen' = 'hub';
   @State private status: string = '';
@@ -157,15 +158,23 @@ export struct Session {
   private windowThumbs: Map<string, image.PixelMap> = new Map<string, image.PixelMap>();
   private cursorBitmaps: Map<number, image.PixelMap> = new Map<number, image.PixelMap>();
   private cursorMetas: Map<number, CursorShapeMeta> = new Map<number, CursorShapeMeta>();
+  private cursorDecodeSeq: Map<number, number> = new Map<number, number>();
+  private appIconDecodeSeq: Map<string, number> = new Map<string, number>();
+  private windowThumbDecodeSeq: Map<string, number> = new Map<string, number>();
+  private pixelDecodeCounter: number = 0;
   private clipDeduper: ClipboardDeduper = new ClipboardDeduper();
   private latestStats: LiveStats = { fps: 0, kbps: 0, rttMs: 0, pathKind: '' };
   private autoUnlockAttempted: boolean = false;
   @StorageProp('liveGlass') private liveGlass: boolean = true;
   @StorageProp('verifyUnlock') private verifyUnlock: boolean = false;
   private localAuth: LocalAuth = new LocalAuth();
+  private localAuthInFlight: boolean = false;
   private sessionWindow: InputWindow = new InputWindow();
   @State private focused: boolean = true;
   private unlockEpoch: number = 0;
+  private keepScreenEpoch: number = 0;
+  private orientEpoch: number = 0;
+  private closing: boolean = false;
   private pendingSave: string = '';
   private pendingPin: boolean = false;
   private pendingAuto: boolean = false;
@@ -190,11 +199,14 @@ export struct Session {
       this.focused = active;
       if (active) return;
       this.resetKeyboard();
-      this.clearPendingUnlock();
-      this.unlockSecret = '';
+      if (!this.localAuthInFlight) {
+        this.clearPendingUnlock();
+        this.unlockSecret = '';
+      }
       if (!this.authorizing) this.stopMic();
       core.release();
     });
+    this.registerBackHandler(() => this.handleBackPress());
     try { if (display.isFoldable()) display.on('foldStatusChange', this.foldChanged); } catch {}
     this.setKeepScreenOn(true);
     core.setWatchWindows(2);
@@ -203,6 +215,7 @@ export struct Session {
 
   aboutToDisappear(): void {
     this.disposed = true;
+    this.registerBackHandler(null);
     this.sessionWindow.close();
     this.stopMic();
     this.preview.close();
@@ -217,9 +230,43 @@ export struct Session {
     this.assetRevTimer = -1;
     core.setWatchWindows(0);
     this.setKeepScreenOn(false);
-    this.applyOrientation('auto');
+    this.applyOrientation('auto', true);
     this.releasePixelMaps();
     this.incomingClipboard = '';
+  }
+
+  private requestClose(message: string): void {
+    if (this.closing || this.disposed) return;
+    this.closing = true;
+    this.close(message);
+  }
+
+  private handleBackPress(): boolean {
+    if (this.showControlCenter) {
+      this.showControlCenter = false;
+      return true;
+    }
+    if (this.remoteLocked && this.canRemoteUnlock && !this.unlockDismissed) {
+      this.dismissUnlock();
+      return true;
+    }
+    if (this.showVirtualGamepad) {
+      this.showVirtualGamepad = false;
+      return true;
+    }
+    if (this.showVirtualKbm) {
+      this.showVirtualKbm = false;
+      return true;
+    }
+    if (this.showKeyBar || this.showIme) {
+      this.resetKeyboard();
+      return true;
+    }
+    if (this.viewMode === 'fullscreen') {
+      this.backToHub();
+      return true;
+    }
+    return false;
   }
 
   private onCover(): void {
@@ -373,13 +420,20 @@ export struct Session {
     }
   }
 
+  private deferReleasePixelMap(pm: image.PixelMap): void {
+    setTimeout(() => { pm.release().catch(() => {}); }, 150);
+  }
+
   private releasePixelMaps(): void {
     this.appIcons.forEach((pm: image.PixelMap) => { pm.release().catch(() => {}); });
     this.appIcons.clear();
+    this.appIconDecodeSeq.clear();
     this.windowThumbs.forEach((pm: image.PixelMap) => { pm.release().catch(() => {}); });
     this.windowThumbs.clear();
+    this.windowThumbDecodeSeq.clear();
     this.cursorBitmaps.forEach((pm: image.PixelMap) => { pm.release().catch(() => {}); });
     this.cursorBitmaps.clear();
+    this.cursorDecodeSeq.clear();
     this.cursorMetas.clear();
   }
 
@@ -407,10 +461,12 @@ export struct Session {
   }
 
   private setKeepScreenOn(keepOn: boolean): void {
+    const epoch = ++this.keepScreenEpoch;
     try {
       const context = this.getUIContext().getHostContext();
       if (!context) return;
       window.getLastWindow(context).then((win: window.Window) => {
+        if (epoch !== this.keepScreenEpoch) return;
         win.setWindowKeepScreenOn(keepOn).catch(() => {});
       }).catch(() => {});
     } catch {
@@ -418,15 +474,19 @@ export struct Session {
     }
   }
 
-  private applyOrientation(orient: FullscreenOrientation): void {
+  private applyOrientation(orient: FullscreenOrientation, forceUnspecified: boolean = false): void {
+    const epoch = ++this.orientEpoch;
     try {
       const context = this.getUIContext().getHostContext();
       if (!context) return;
       let target = window.Orientation.UNSPECIFIED;
-      if (orient === 'landscape') target = window.Orientation.AUTO_ROTATION_LANDSCAPE;
-      else if (orient === 'portrait') target = window.Orientation.AUTO_ROTATION_PORTRAIT;
-      else if (this.viewMode === 'fullscreen') target = window.Orientation.AUTO_ROTATION;
+      if (!forceUnspecified) {
+        if (orient === 'landscape') target = window.Orientation.AUTO_ROTATION_LANDSCAPE;
+        else if (orient === 'portrait') target = window.Orientation.AUTO_ROTATION_PORTRAIT;
+        else if (this.viewMode === 'fullscreen') target = window.Orientation.AUTO_ROTATION;
+      }
       window.getLastWindow(context).then((win: window.Window) => {
+        if (epoch !== this.orientEpoch) return;
         win.setPreferredOrientation(target).catch(() => {});
       }).catch(() => {});
     } catch {
@@ -547,8 +607,19 @@ export struct Session {
       if (this.verifyUnlock) {
         const meta = await UnlockVault.listMeta(ctx);
         if (!meta.some(item => item.hostId === host && item.autoUnlock) || epoch !== this.unlockEpoch || this.disposed ||
-          !this.visible || !this.focused || this.covered || this.pip || this.unlockDismissed || this.unlockSecret ||
-          !await this.localAuth.confirm(this.isEn)) return;
+          !this.visible || !this.focused || this.covered || this.pip || this.unlockDismissed || this.unlockSecret) return;
+        this.localAuthInFlight = true;
+        let confirmed = false;
+        try {
+          confirmed = await this.localAuth.confirm(this.isEn);
+        } finally {
+          this.localAuthInFlight = false;
+        }
+        if (!confirmed || epoch !== this.unlockEpoch || this.disposed) return;
+        const deadline = Date.now() + 800;
+        while (!this.focused && !this.disposed && this.visible && !this.covered && epoch === this.unlockEpoch && Date.now() < deadline) {
+          await new Promise<void>((resolve) => { setTimeout(() => { resolve(); }, 40); });
+        }
       }
       if (epoch !== this.unlockEpoch || this.disposed) return;
       const saved = await UnlockVault.get(ctx, host);
@@ -625,7 +696,7 @@ export struct Session {
       if (update.state === 'error' || update.state === 'disconnected') {
         this.resetKeyboard();
         clearInterval(this.timer);
-        this.close(update.message || this.s().sessionDisconnected);
+        this.requestClose(update.message || this.s().sessionDisconnected);
         return;
       }
       if (this.hasPicture && !update.hasPicture) {
@@ -693,15 +764,37 @@ export struct Session {
             hotY: shape.hotY,
           };
           this.cursorMetas.set(shape.id, meta);
+          const seq = ++this.pixelDecodeCounter;
+          this.cursorDecodeSeq.set(shape.id, seq);
           decodeRgbaPixelMap(shape.rgba, shape.width, shape.height).then((pm: image.PixelMap | null) => {
             if (!pm) return;
-            if (this.disposed) {
+            if (this.disposed || this.cursorDecodeSeq.get(shape.id) !== seq) {
               pm.release().catch(() => {});
               return;
             }
             const prev = this.cursorBitmaps.get(shape.id);
-            if (prev) prev.release().catch(() => {});
+            if (prev) this.deferReleasePixelMap(prev);
+            this.cursorBitmaps.delete(shape.id);
             this.cursorBitmaps.set(shape.id, pm);
+            while (this.cursorBitmaps.size > 48) {
+              let evicted = false;
+              const iter = this.cursorBitmaps.keys();
+              let next = iter.next();
+              while (!next.done) {
+                const k = next.value;
+                if (k !== this.cursorUseId && k !== shape.id) {
+                  const old = this.cursorBitmaps.get(k);
+                  this.cursorBitmaps.delete(k);
+                  this.cursorMetas.delete(k);
+                  this.cursorDecodeSeq.delete(k);
+                  if (old) this.deferReleasePixelMap(old);
+                  evicted = true;
+                  break;
+                }
+                next = iter.next();
+              }
+              if (!evicted) break;
+            }
             this.cursorRevision += 1;
           });
         }
@@ -719,19 +812,49 @@ export struct Session {
         const parsed = parseWindows(update.windows);
         const shown = this.windows.map((w: RunningWindowItem) => w.hwnd);
         this.windows = keepCardOrder(shown, parsed);
+        const activeHwnds = new Set<string>(this.windows.map((w: RunningWindowItem) => w.hwnd));
+        const staleThumbs: string[] = [];
+        this.windowThumbs.forEach((_pm: image.PixelMap, hwnd: string) => {
+          if (!activeHwnds.has(hwnd)) staleThumbs.push(hwnd);
+        });
+        for (let i = 0; i < staleThumbs.length; i++) {
+          const hwnd = staleThumbs[i];
+          const old = this.windowThumbs.get(hwnd);
+          this.windowThumbs.delete(hwnd);
+          this.windowThumbDecodeSeq.delete(hwnd);
+          if (old) this.deferReleasePixelMap(old);
+        }
+        const staleSeqs: string[] = [];
+        this.windowThumbDecodeSeq.forEach((_s: number, hwnd: string) => {
+          if (!activeHwnds.has(hwnd)) staleSeqs.push(hwnd);
+        });
+        for (let i = 0; i < staleSeqs.length; i++) {
+          this.windowThumbDecodeSeq.delete(staleSeqs[i]);
+        }
       }
       if (update.appIcons && update.appIcons.length > 0) {
         for (let i = 0; i < update.appIcons.length; i++) {
           const icon = update.appIcons[i];
+          const seq = ++this.pixelDecodeCounter;
+          this.appIconDecodeSeq.set(icon.key, seq);
           decodePngPixelMap(icon.png).then((pm: image.PixelMap | null) => {
             if (!pm) return;
-            if (this.disposed) {
+            if (this.disposed || this.appIconDecodeSeq.get(icon.key) !== seq) {
               pm.release().catch(() => {});
               return;
             }
             const prev = this.appIcons.get(icon.key);
-            if (prev) prev.release().catch(() => {});
+            if (prev) this.deferReleasePixelMap(prev);
+            this.appIcons.delete(icon.key);
             this.appIcons.set(icon.key, pm);
+            while (this.appIcons.size > 64) {
+              const first = this.appIcons.keys().next();
+              if (first.done || first.value === icon.key) break;
+              const old = this.appIcons.get(first.value);
+              this.appIcons.delete(first.value);
+              this.appIconDecodeSeq.delete(first.value);
+              if (old) this.deferReleasePixelMap(old);
+            }
             this.scheduleAssetRevision();
           });
         }
@@ -739,15 +862,26 @@ export struct Session {
       if (update.windowThumbs && update.windowThumbs.length > 0) {
         for (let i = 0; i < update.windowThumbs.length; i++) {
           const thumb = update.windowThumbs[i];
+          const seq = ++this.pixelDecodeCounter;
+          this.windowThumbDecodeSeq.set(thumb.hwnd, seq);
           decodePngPixelMap(thumb.png).then((pm: image.PixelMap | null) => {
             if (!pm) return;
-            if (this.disposed) {
+            if (this.disposed || this.windowThumbDecodeSeq.get(thumb.hwnd) !== seq) {
               pm.release().catch(() => {});
               return;
             }
             const prev = this.windowThumbs.get(thumb.hwnd);
-            if (prev) prev.release().catch(() => {});
+            if (prev) this.deferReleasePixelMap(prev);
+            this.windowThumbs.delete(thumb.hwnd);
             this.windowThumbs.set(thumb.hwnd, pm);
+            while (this.windowThumbs.size > 48) {
+              const first = this.windowThumbs.keys().next();
+              if (first.done || first.value === thumb.hwnd) break;
+              const old = this.windowThumbs.get(first.value);
+              this.windowThumbs.delete(first.value);
+              this.windowThumbDecodeSeq.delete(first.value);
+              if (old) this.deferReleasePixelMap(old);
+            }
             this.scheduleAssetRevision();
           });
         }
@@ -975,11 +1109,11 @@ export struct Session {
       .width(30)
       .height(30)
       .backgroundColor('#33FF453A')
-      .onClick(() => { this.close(''); })
+      .onClick(() => { this.requestClose(''); })
     }
     .width('100%')
     .padding({ left: 10, right: 10, top: 6, bottom: 6 })
-    .backgroundBlurStyle(this.liveGlass ? BlurStyle.COMPONENT_REGULAR : BlurStyle.NONE)
+    .backgroundBlurStyle(this.liveGlass ? BlurStyle.COMPONENT_REGULAR : BlurStyle.NONE, { colorMode: ThemeColorMode.DARK })
     .backgroundColor(this.liveGlass ? '#AA12141C' : '#FF12141C')
     .border({ width: { bottom: 0.5 }, color: '#22FFFFFF' })
     .alignItems(VerticalAlign.Center)
@@ -1111,7 +1245,7 @@ export struct Session {
           assetRevision: this.assetRevision,
           appIcons: this.appIcons,
           windowThumbs: this.windowThumbs,
-          onDisconnect: () => { this.close(''); },
+          onDisconnect: () => { this.requestClose(''); },
           onEnterFullscreen: () => { this.enterFullscreen(); },
           onSelectMonitor: (index: number) => {
             core.release();
@@ -1233,6 +1367,7 @@ export struct Session {
               } else if (this.inputAllowed() && !this.showVirtualKbm && !this.showVirtualGamepad) {
                 FoldPad({
                   en: this.isEn, cursorX: this.cursorX, cursorY: this.cursorY,
+                  relativeMouse: this.relativeMouse,
                   onDown: () => { this.autoIme.cancelTap(); }, onTapUp: () => { this.tapUp(); },
                 })
               }

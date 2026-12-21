@@ -1738,6 +1738,7 @@ impl Engine {
                     read_only: false,
                     auto_privacy: pref.auto_privacy,
                     rejoin: false,
+                    prefer_physical: false,
                 }
             }),
             on_active_display_id: Arc::new(move |disp_id| {
@@ -2363,8 +2364,18 @@ impl Engine {
     }
 
     pub fn ime_tap_up(&self, token: u64, seq: u32) {
+        if seq == 0 { return; }
         if let Some(s) = self.inner.session.lock().unwrap().as_ref().filter(|s| s.token == token) {
             s.send_input(Msg::ImeTapUp { seq });
+        }
+    }
+
+    pub fn ime_probe(&self, token: u64, seq: u32, x: f32, y: f32) {
+        if seq == 0 || !x.is_finite() || !y.is_finite() { return; }
+        let x = (x.clamp(0.0, 1.0) * 65535.0).round() as u16;
+        let y = (y.clamp(0.0, 1.0) * 65535.0).round() as u16;
+        if let Some(s) = self.inner.session.lock().unwrap().as_ref().filter(|s| s.token == token) {
+            s.send_input(Msg::ImeProbe { seq, x, y });
         }
     }
 
@@ -2462,7 +2473,7 @@ impl Engine {
 
     pub fn set_privacy_screen(&self, on: bool) {
         if let Some(s) = self.inner.session.lock().unwrap().as_ref() {
-            s.send(Msg::SetPrivacyScreen { on });
+            s.send(Msg::SetPrivacyScreen { on, prefer_physical: false });
         }
     }
 

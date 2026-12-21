@@ -108,7 +108,7 @@ export struct IncomingOfferCard {
     }
     .width('100%')
     .padding(14)
-    .backgroundColor(this.c().bgGrouped)
+    .backgroundColor(this.isDark ? this.c().sheetBg : this.c().bgGrouped)
     .borderRadius(18)
     .border({ width: 0.75, color: this.c().rimHi })
   }
@@ -210,10 +210,10 @@ export struct TransferProgressList {
         }
         .width('100%')
         .padding({ left: 14, right: 12, top: 10, bottom: 10 })
-        .backgroundColor(this.c().bgGrouped)
+        .backgroundColor(this.isDark ? this.c().sheetBg : this.c().bgGrouped)
         .borderRadius(14)
         .border({ width: 0.75, color: this.c().rimHi })
-      }, (job: FileTransferJob) => `${job.id}:${job.state}:${job.done}`)
+      }, (job: FileTransferJob) => `${job.id}:${job.state}:${job.done}:${job.total}:${job.paths.length}:${job.error}`)
     }
     .width('100%')
   }
@@ -287,7 +287,7 @@ export struct ReceivedTextBanner {
     }
     .width('100%')
     .padding(12)
-    .backgroundColor(this.c().bgGrouped)
+    .backgroundColor(this.isDark ? this.c().sheetBg : this.c().bgGrouped)
     .borderRadius(16)
     .border({ width: 0.75, color: this.c().rimHi })
   }

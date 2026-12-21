@@ -231,8 +231,8 @@ export struct KeyBar {
   }
 
   @Builder
-  keyChip(label: string, onTap: () => void) {
-    Button(label)
+  keyChip(label: () => string, onTap: () => void) {
+    Button(label())
       .height(30)
       .fontSize(12)
       .fontWeight(FontWeight.Medium)
@@ -299,14 +299,14 @@ export struct KeyBar {
 
   @Builder
   modeButtons() {
-    this.keyChip(this.showIme ? this.s().sessionHideInput : this.s().sessionKeyboard, () => { this.onToggleIme(); })
-    this.keyChip(this.expanded ? this.s().sessionHideFullKeyboard : this.s().sessionFullKeyboard,
+    this.keyChip(() => this.showIme ? this.s().sessionHideInput : this.s().sessionKeyboard, () => { this.onToggleIme(); })
+    this.keyChip(() => this.expanded ? this.s().sessionHideFullKeyboard : this.s().sessionFullKeyboard,
       () => { this.toggleFullKeyboard(); })
     if (this.expanded) {
-      this.keyChip(this.keypad ? 'ABC' : '123', () => { this.keypad = !this.keypad; })
+      this.keyChip(() => this.keypad ? 'ABC' : '123', () => { this.keypad = !this.keypad; })
     }
     if (this.imeSupported) {
-      this.keyChip(this.autoImeOnTap ? this.s().sessionAutoIme : this.s().sessionManualIme,
+      this.keyChip(() => this.autoImeOnTap ? this.s().sessionAutoIme : this.s().sessionManualIme,
         () => { this.onToggleAutoIme(); })
     }
   }
@@ -355,7 +355,7 @@ export struct KeyBar {
         Scroll() {
           Row({ space: 5 }) {
             ForEach([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12], (n: number) => {
-              this.keyChip(`F${n}`, () => { this.tapKey(fKeyScan(n)); })
+              this.keyChip(() => `F${n}`, () => { this.tapKey(fKeyScan(n)); })
             }, (n: number) => `fn:${n}`)
           }
           .padding({ left: 8, right: 8 })
@@ -370,19 +370,19 @@ export struct KeyBar {
           this.modeButtons()
           this.modifiers()
 
-          this.keyChip(this.hostMac ? '⌘C' : 'Copy', () => { this.tapCombo([SCAN_CTRL], 0x2e); })
-          this.keyChip(this.hostMac ? '⌘V' : 'Paste', () => { this.tapCombo([SCAN_CTRL], 0x2f); })
-          this.keyChip(this.hostMac ? '⌘Z' : 'Undo', () => { this.tapCombo([SCAN_CTRL], 0x2c); })
-          this.keyChip(this.hostMac ? '⌘A' : 'All', () => { this.tapCombo([SCAN_CTRL], 0x1e); })
-          this.keyChip('Esc', () => { this.tapKey(SCAN_ESC); })
-          this.keyChip('Tab', () => { this.tapKey(SCAN_TAB); })
-          this.keyChip('Enter', () => { this.tapKey(SCAN_ENTER); })
-          this.keyChip('⌫', () => { this.tapKey(SCAN_BACKSPACE); })
-          this.keyChip('Del', () => { this.tapKey(SCAN_DELETE); })
-          this.keyChip('←', () => { this.tapKey(SCAN_LEFT); })
-          this.keyChip('↑', () => { this.tapKey(SCAN_UP); })
-          this.keyChip('↓', () => { this.tapKey(SCAN_DOWN); })
-          this.keyChip('→', () => { this.tapKey(SCAN_RIGHT); })
+          this.keyChip(() => this.hostMac ? '⌘C' : 'Copy', () => { this.tapCombo([SCAN_CTRL], 0x2e); })
+          this.keyChip(() => this.hostMac ? '⌘V' : 'Paste', () => { this.tapCombo([SCAN_CTRL], 0x2f); })
+          this.keyChip(() => this.hostMac ? '⌘Z' : 'Undo', () => { this.tapCombo([SCAN_CTRL], 0x2c); })
+          this.keyChip(() => this.hostMac ? '⌘A' : 'All', () => { this.tapCombo([SCAN_CTRL], 0x1e); })
+          this.keyChip(() => 'Esc', () => { this.tapKey(SCAN_ESC); })
+          this.keyChip(() => 'Tab', () => { this.tapKey(SCAN_TAB); })
+          this.keyChip(() => 'Enter', () => { this.tapKey(SCAN_ENTER); })
+          this.keyChip(() => '⌫', () => { this.tapKey(SCAN_BACKSPACE); })
+          this.keyChip(() => 'Del', () => { this.tapKey(SCAN_DELETE); })
+          this.keyChip(() => '←', () => { this.tapKey(SCAN_LEFT); })
+          this.keyChip(() => '↑', () => { this.tapKey(SCAN_UP); })
+          this.keyChip(() => '↓', () => { this.tapKey(SCAN_DOWN); })
+          this.keyChip(() => '→', () => { this.tapKey(SCAN_RIGHT); })
         }
         .padding({ left: 8, right: 8, top: 4, bottom: 8 })
       }

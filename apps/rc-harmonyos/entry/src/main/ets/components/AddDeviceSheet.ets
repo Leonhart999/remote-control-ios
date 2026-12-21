@@ -84,9 +84,13 @@ export struct AddDeviceSheet {
   private async submitCode(explicit?: string): Promise<void> {
     if (this.busy) return;
     const raw = explicit !== undefined ? explicit : this.code;
+    if (raw.trim().length === 0) {
+      this.setFeedback(this.s().pasteEmptyError, 'error');
+      return;
+    }
     const candidate = pairingCandidate(raw);
     if (!candidate) {
-      this.setFeedback(this.s().pasteEmptyError, 'error');
+      this.setFeedback(this.s().pasteRejected, 'error');
       return;
     }
     if (isEasyTierRoomCode(candidate)) {
@@ -141,13 +145,15 @@ export struct AddDeviceSheet {
         .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
         .onClick(() => { this.onDismiss(); })
 
-      Column({ space: 16 }) {
-        Row()
-          .width(36)
-          .height(4.5)
-          .borderRadius(3)
-          .backgroundColor(this.c().label3)
-          .margin({ top: 4 })
+      Column() {
+        Scroll() {
+          Column({ space: 16 }) {
+            Row()
+              .width(36)
+              .height(4.5)
+              .borderRadius(3)
+              .backgroundColor(this.c().label3)
+              .margin({ top: 4 })
 
         Row() {
           Text(this.s().addSheetTitle)
@@ -279,15 +285,21 @@ export struct AddDeviceSheet {
             .onClick(() => { this.submitCode(); })
         }
         .width('100%')
+          }
+          .width('100%')
+          .padding({ left: 20, right: 20, top: 8, bottom: 20 })
+        }
+        .width('100%')
+        .constraintSize({ maxWidth: 500, maxHeight: '88%' })
+        .scrollBar(BarState.Off)
+        .backgroundColor(this.c().sheetBg)
+        .borderRadius(30)
+        .border({ width: 0.75, color: this.c().sheetBorder })
+        .shadow({ radius: 28, color: this.isDark ? '#80000000' : '#26000000', offsetY: 10 })
       }
       .width('100%')
-      .constraintSize({ maxWidth: 500 })
-      .padding({ left: 20, right: 20, top: 8, bottom: 20 })
-      .margin({ left: 12, right: 12, bottom: 16 })
-      .backgroundColor(this.c().sheetBg)
-      .borderRadius(30)
-      .border({ width: 0.75, color: this.c().sheetBorder })
-      .shadow({ radius: 28, color: this.isDark ? '#80000000' : '#26000000', offsetY: 10 })
+      .padding({ left: 12, right: 12, bottom: 16 })
+      .alignItems(HorizontalAlign.Center)
     }
     .width('100%')
     .height('100%')

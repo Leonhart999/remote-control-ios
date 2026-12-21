@@ -24,7 +24,7 @@ import { AppLanguage, RcStrings, stringsFor } from '../Strings';
 import { copyPlainText } from '../UiHelpers';
 import { StatusDot } from './AmbientBackdrop';
 
-const APP_VERSION = '0.5.0';
+const APP_VERSION = '0.5.1';
 
 interface NetInfoSnapshot {
   transport: string;
@@ -76,7 +76,7 @@ export struct SettingsView {
   @Prop etAvailable: boolean = false;
   @Prop etEnabled: boolean = false;
   @Prop @Watch('syncEtDraftFromProp') etRoomJson: string = '';
-  deviceNameLookup: Record<string, string> = {};
+  @Prop deviceNameLookup: Record<string, string> = {};
 
   onBack: () => void = () => {};
   onThemeChange: (mode: ThemeMode) => void = () => {};
@@ -90,6 +90,7 @@ export struct SettingsView {
   onVaultRemove: (hostId: string) => void = () => {};
   onEasyTierSave: (room: EasyTierRoom, enable: boolean) => boolean = () => false;
   onEasyTierScanQr: () => void = () => {};
+  registerBackHandler: (fn: (() => boolean) | null) => void = () => {};
 
   @State private editingName: boolean = false;
   @State private nameDraft: string = '';
@@ -108,15 +109,28 @@ export struct SettingsView {
   @State private etCustomPeersDraft: string = '';
   @State private etFormError: string = '';
   @State private etShowSaved: boolean = false;
+  @State private etToggleGen: number = 0;
   private copyTimer: number = -1;
   private etSavedTimer: number = -1;
 
   aboutToAppear(): void {
     this.syncEtDraftFromProp();
+    this.registerBackHandler(() => {
+      if (this.etShowNodesSheet) {
+        this.etShowNodesSheet = false;
+        return true;
+      }
+      if (this.showGuide) {
+        this.showGuide = false;
+        return true;
+      }
+      return false;
+    });
   }
 
   aboutToDisappear(): void {
     this.closed = true;
+    this.registerBackHandler(null);
     this.auth.cancel();
     clearTimeout(this.copyTimer);
     clearTimeout(this.etSavedTimer);
@@ -178,12 +192,17 @@ export struct SettingsView {
   }
 
   private etTotalPeerCount(): number {
-    let count = this.etSelectedPublic.length;
+    const seen = new Set<string>();
+    for (let i = 0; i < this.etSelectedPublic.length; i++) {
+      const u = this.etSelectedPublic[i].trim();
+      if (u.length > 0) seen.add(u);
+    }
     const parts = this.etCustomPeersDraft.split(/\s+/);
     for (let i = 0; i < parts.length; i++) {
-      if (parts[i].trim().length > 0) count += 1;
+      const p = parts[i].trim();
+      if (p.length > 0) seen.add(p);
     }
-    return count;
+    return seen.size;
   }
 
   private etSubtitleText(): string {
@@ -218,10 +237,14 @@ export struct SettingsView {
     if (enable && (this.etNameDraft.trim().length === 0 || this.etPasswordDraft.length === 0)) {
       this.etExpanded = true;
       this.etFormError = this.s().etFormNeedRoom;
+      this.etToggleGen += 1;
       return;
     }
     const ok = this.onEasyTierSave(this.buildEasyTierDraft(), enable);
     this.etFormError = ok ? '' : this.s().etFormInvalid;
+    if (!ok) {
+      this.etToggleGen += 1;
+    }
   }
 
   private handleEasyTierSave(): void {
@@ -252,10 +275,12 @@ export struct SettingsView {
   }
 
   private async copyWithFeedback(text: string, target: 'id' | 'report'): Promise<void> {
-    if (!(await copyPlainText(text))) return;
+    if (!(await copyPlainText(text)) || this.closed) return;
     this.copiedTarget = target;
     clearTimeout(this.copyTimer);
-    this.copyTimer = setTimeout(() => { this.copiedTarget = ''; }, 2000);
+    this.copyTimer = setTimeout(() => {
+      if (!this.closed) this.copiedTarget = '';
+    }, 2000);
   }
 
   private async collectNetInfoJson(): Promise<string> {
@@ -457,8 +482,8 @@ export struct SettingsView {
   }
 
   @Builder
-  touchModeSegment(mode: TouchMode, label: string) {
-    Text(label)
+  touchModeSegment(mode: TouchMode) {
+    Text(mode === 'trackpad' ? this.s().touchTrackpad : this.s().touchDirect)
       .layoutWeight(1)
       .height(30)
       .textAlign(TextAlign.Center)
@@ -472,40 +497,40 @@ export struct SettingsView {
   }
 
   @Builder
-  switchRow(title: string, isOn: boolean, onToggle: (val: boolean) => void) {
+  switchRow(title: () => string, isOn: () => boolean, onToggle: (val: boolean) => void, padLeft: number, padRight: number) {
     Row() {
-      Text(title)
+      Text(title())
         .fontSize(14.5)
         .fontColor(this.c().label)
         .layoutWeight(1)
-      Toggle({ type: ToggleType.Switch, isOn: isOn })
+      Toggle({ type: ToggleType.Switch, isOn: isOn() })
         .selectedColor(this.c().green)
         .onChange((val: boolean) => { onToggle(val); })
     }
     .width('100%')
     .constraintSize({ minHeight: 46 })
-    .padding({ left: 16, right: 14 })
+    .padding({ left: padLeft, right: padRight })
     .alignItems(VerticalAlign.Center)
   }
 
   @Builder
-  hapticCycleRow(title: string, level: HapticLevel, onNext: (next: HapticLevel) => void) {
+  hapticCycleRow(title: () => string, level: () => HapticLevel, onNext: (next: HapticLevel) => void) {
     Row() {
-      Text(title)
+      Text(title())
         .fontSize(14.5)
         .fontColor(this.c().label)
         .layoutWeight(1)
-      Button(this.hapticLabel(level))
+      Button(this.hapticLabel(level()))
         .height(28)
         .fontSize(12.5)
         .fontWeight(FontWeight.Medium)
-        .fontColor(level === 'off' ? this.c().label2 : this.c().label)
+        .fontColor(level() === 'off' ? this.c().label2 : this.c().label)
         .backgroundColor(this.c().accentTint)
         .borderRadius(14)
         .border({ width: 0.5, color: this.c().chipBorder })
         .padding({ left: 12, right: 12 })
         .onClick(() => {
-          const next = nextHapticLevel(level);
+          const next = nextHapticLevel(level());
           triggerHaptic(next, false);
           onNext(next);
         })
@@ -715,9 +740,12 @@ export struct SettingsView {
 
               Divider().strokeWidth(0.5).color(this.c().separator)
 
-              this.switchRow(this.isEn ? 'Live glass effects' : '实时玻璃效果', this.liveGlass, (v: boolean) => {
+              this.switchRow(() => this.s().liveGlassTitle, () => this.liveGlass, (v: boolean) => {
                 this.liveGlass = v;
-              })
+              }, 0, 0)
+
+              Divider().strokeWidth(0.5).color(this.c().separator)
+
               Column({ space: 8 }) {
                 Text(this.s().langTitle)
                   .fontSize(15)
@@ -749,8 +777,8 @@ export struct SettingsView {
                   .fontColor(this.c().label)
                   .width('100%')
                 Row({ space: 2 }) {
-                  this.touchModeSegment('trackpad', this.s().touchTrackpad)
-                  this.touchModeSegment('direct', this.s().touchDirect)
+                  this.touchModeSegment('trackpad')
+                  this.touchModeSegment('direct')
                 }
                 .width('100%')
                 .padding(3)
@@ -761,72 +789,72 @@ export struct SettingsView {
               .padding({ left: 16, right: 16, top: 14, bottom: 12 })
 
               Divider().strokeWidth(0.5).color(this.c().separator).margin({ left: 16 })
-              this.switchRow(this.s().feedbackTrackpadRipple, this.feedbackPrefs.trackpadRipple, (v: boolean) => {
+              this.switchRow(() => this.s().feedbackTrackpadRipple, () => this.feedbackPrefs.trackpadRipple, (v: boolean) => {
                 const next = this.cloneFeedback();
                 next.trackpadRipple = v;
                 this.onFeedbackPrefsChange(next);
-              })
+              }, 16, 14)
               Divider().strokeWidth(0.5).color(this.c().separator).margin({ left: 16 })
-              this.switchRow(this.s().feedbackTrackpadHoldRing, this.feedbackPrefs.trackpadHoldRing, (v: boolean) => {
+              this.switchRow(() => this.s().feedbackTrackpadHoldRing, () => this.feedbackPrefs.trackpadHoldRing, (v: boolean) => {
                 const next = this.cloneFeedback();
                 next.trackpadHoldRing = v;
                 this.onFeedbackPrefsChange(next);
-              })
+              }, 16, 14)
               Divider().strokeWidth(0.5).color(this.c().separator).margin({ left: 16 })
-              this.hapticCycleRow(this.s().feedbackTrackpadHaptic, this.feedbackPrefs.trackpadHaptic, (lvl: HapticLevel) => {
+              this.hapticCycleRow(() => this.s().feedbackTrackpadHaptic, () => this.feedbackPrefs.trackpadHaptic, (lvl: HapticLevel) => {
                 const next = this.cloneFeedback();
                 next.trackpadHaptic = lvl;
                 this.onFeedbackPrefsChange(next);
               })
               Divider().strokeWidth(0.5).color(this.c().separator).margin({ left: 16 })
-              this.switchRow(this.s().feedbackDirectRipple, this.feedbackPrefs.directRipple, (v: boolean) => {
+              this.switchRow(() => this.s().feedbackDirectRipple, () => this.feedbackPrefs.directRipple, (v: boolean) => {
                 const next = this.cloneFeedback();
                 next.directRipple = v;
                 this.onFeedbackPrefsChange(next);
-              })
+              }, 16, 14)
               Divider().strokeWidth(0.5).color(this.c().separator).margin({ left: 16 })
-              this.switchRow(this.s().feedbackDirectHoldRing, this.feedbackPrefs.directHoldRing, (v: boolean) => {
+              this.switchRow(() => this.s().feedbackDirectHoldRing, () => this.feedbackPrefs.directHoldRing, (v: boolean) => {
                 const next = this.cloneFeedback();
                 next.directHoldRing = v;
                 this.onFeedbackPrefsChange(next);
-              })
+              }, 16, 14)
               Divider().strokeWidth(0.5).color(this.c().separator).margin({ left: 16 })
-              this.hapticCycleRow(this.s().feedbackDirectHaptic, this.feedbackPrefs.directHaptic, (lvl: HapticLevel) => {
+              this.hapticCycleRow(() => this.s().feedbackDirectHaptic, () => this.feedbackPrefs.directHaptic, (lvl: HapticLevel) => {
                 const next = this.cloneFeedback();
                 next.directHaptic = lvl;
                 this.onFeedbackPrefsChange(next);
               })
               Divider().strokeWidth(0.5).color(this.c().separator).margin({ left: 16 })
-              this.hapticCycleRow(this.s().feedbackNativeTouchHaptic, this.feedbackPrefs.nativeTouchHaptic, (lvl: HapticLevel) => {
+              this.hapticCycleRow(() => this.s().feedbackNativeTouchHaptic, () => this.feedbackPrefs.nativeTouchHaptic, (lvl: HapticLevel) => {
                 const next = this.cloneFeedback();
                 next.nativeTouchHaptic = lvl;
                 this.onFeedbackPrefsChange(next);
               })
               Divider().strokeWidth(0.5).color(this.c().separator).margin({ left: 16 })
-              this.hapticCycleRow(this.s().feedbackUiHaptic, this.feedbackPrefs.uiHaptic, (lvl: HapticLevel) => {
+              this.hapticCycleRow(() => this.s().feedbackUiHaptic, () => this.feedbackPrefs.uiHaptic, (lvl: HapticLevel) => {
                 const next = this.cloneFeedback();
                 next.uiHaptic = lvl;
                 next.keyboardWheelHaptic = lvl;
                 this.onFeedbackPrefsChange(next);
               })
               Divider().strokeWidth(0.5).color(this.c().separator).margin({ left: 16 })
-              this.switchRow(this.s().feedbackScrollWheel, this.feedbackPrefs.showScrollWheel, (v: boolean) => {
+              this.switchRow(() => this.s().feedbackScrollWheel, () => this.feedbackPrefs.showScrollWheel, (v: boolean) => {
                 const next = this.cloneFeedback();
                 next.showScrollWheel = v;
                 this.onFeedbackPrefsChange(next);
-              })
+              }, 16, 14)
               Divider().strokeWidth(0.5).color(this.c().separator).margin({ left: 16 })
-              this.switchRow(this.s().feedbackPanWheel, this.feedbackPrefs.showPanWheel, (v: boolean) => {
+              this.switchRow(() => this.s().feedbackPanWheel, () => this.feedbackPrefs.showPanWheel, (v: boolean) => {
                 const next = this.cloneFeedback();
                 next.showPanWheel = v;
                 this.onFeedbackPrefsChange(next);
-              })
+              }, 16, 14)
               Divider().strokeWidth(0.5).color(this.c().separator).margin({ left: 16 })
-              this.switchRow(this.s().feedbackThreeFingerIme, this.feedbackPrefs.threeFingerAutoIme, (v: boolean) => {
+              this.switchRow(() => this.s().feedbackThreeFingerIme, () => this.feedbackPrefs.threeFingerAutoIme, (v: boolean) => {
                 const next = this.cloneFeedback();
                 next.threeFingerAutoIme = v;
                 this.onFeedbackPrefsChange(next);
-              })
+              }, 16, 14)
 
               if (hasHoldCueWarning(this.feedbackPrefs)) {
                 Text(this.s().feedbackHoldCueWarn)
@@ -896,7 +924,7 @@ export struct SettingsView {
                     .padding({ left: 16, right: 14, top: 10, bottom: 10 })
                     .alignItems(VerticalAlign.Center)
                   }
-                }, (entry: UnlockVaultMeta) => `${entry.hostId}:${entry.autoUnlock}:${entry.updatedAt}`)
+                }, (entry: UnlockVaultMeta) => `${entry.hostId}:${entry.autoUnlock}:${entry.isPin}:${entry.updatedAt}:${this.vaultDisplayName(entry.hostId)}`)
               }
             }
             .width('100%')
@@ -1156,10 +1184,12 @@ export struct SettingsView {
             .fontColor([this.c().label3])
         }
 
-        Toggle({ type: ToggleType.Switch, isOn: this.etEnabled })
-          .selectedColor(this.c().green)
-          .enabled(this.etAvailable)
-          .onChange((enabled: boolean) => { this.handleEasyTierToggle(enabled); })
+        ForEach([this.etToggleGen], (_g: number) => {
+          Toggle({ type: ToggleType.Switch, isOn: this.etEnabled })
+            .selectedColor(this.c().green)
+            .enabled(this.etAvailable)
+            .onChange((enabled: boolean) => { this.handleEasyTierToggle(enabled); })
+        }, (g: number) => `et-toggle-${g}`)
       }
       .id('easytier-row')
       .width('100%')
@@ -1314,9 +1344,10 @@ export struct SettingsView {
         .backgroundColor(this.c().sheetBackdrop)
         .onClick(() => { this.etShowNodesSheet = false; })
 
-      Column({ space: 12 }) {
-        Row() {
-          Text(this.s().etAdvancedNodes)
+      Scroll() {
+        Column({ space: 12 }) {
+          Row() {
+            Text(this.s().etAdvancedNodes)
             .fontSize(18)
             .fontWeight(FontWeight.Bold)
             .fontColor(this.c().label)
@@ -1414,19 +1445,22 @@ export struct SettingsView {
             this.etFormError = '';
           })
 
-        Button(this.s().done)
-          .width('100%')
-          .height(42)
-          .fontSize(14.5)
-          .fontWeight(FontWeight.Medium)
-          .fontColor(this.c().onPrimary)
-          .backgroundColor(this.c().accent)
-          .borderRadius(21)
-          .onClick(() => { this.etShowNodesSheet = false; })
+          Button(this.s().done)
+            .width('100%')
+            .height(42)
+            .fontSize(14.5)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(this.c().onPrimary)
+            .backgroundColor(this.c().accent)
+            .borderRadius(21)
+            .onClick(() => { this.etShowNodesSheet = false; })
+        }
+        .width('100%')
+        .padding({ left: 20, right: 20, top: 18, bottom: 28 })
       }
       .width('100%')
-      .constraintSize({ maxWidth: 560 })
-      .padding({ left: 20, right: 20, top: 18, bottom: 28 })
+      .constraintSize({ maxWidth: 560, maxHeight: '88%' })
+      .scrollBar(BarState.Off)
       .backgroundColor(this.c().sheetBg)
       .borderRadius({ topLeft: 24, topRight: 24 })
       .border({ width: { top: 0.75 }, color: this.c().sheetBorder })

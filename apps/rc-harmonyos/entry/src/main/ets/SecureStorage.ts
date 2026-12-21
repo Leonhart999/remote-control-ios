@@ -8,6 +8,7 @@ import { UnlockVaultMeta } from './Remote';
 
 const IDENTITY = new HuksStorage('device.key', huks.HuksAuthStorageLevel.HUKS_AUTH_STORAGE_LEVEL_CE);
 const VAULT = new HuksStorage('unlock.vault', huks.HuksAuthStorageLevel.HUKS_AUTH_STORAGE_LEVEL_ECE);
+const ET_ROOM = new HuksStorage('easytier.room', huks.HuksAuthStorageLevel.HUKS_AUTH_STORAGE_LEVEL_CE);
 const LEGACY_VAULT = 'rc_unlock_vault';
 const LEGACY_KEY = 'entries_v1';
 
@@ -188,5 +189,45 @@ export class UnlockVault {
       }
       return meta;
     });
+  }
+}
+
+export class EasyTierRoomStore {
+  static async load(context: common.Context): Promise<string> {
+    const dir = context.filesDir;
+    try {
+      return await ET_ROOM.run(dir, async (): Promise<string> => {
+        const data = await ET_ROOM.load(dir, await fileIo.listFile(dir));
+        if (!data) return '';
+        try {
+          const parsed = JSON.parse(decodeText(data)) as Record<string, string>;
+          return typeof parsed?.code === 'string' ? parsed.code : '';
+        } finally {
+          data.fill(0);
+        }
+      });
+    } catch {
+      return '';
+    }
+  }
+
+  static async save(context: common.Context, code: string): Promise<boolean> {
+    const dir = context.filesDir;
+    try {
+      return await ET_ROOM.run(dir, async (): Promise<boolean> => {
+        const names = await fileIo.listFile(dir);
+        const existing = await ET_ROOM.load(dir, names);
+        if (existing) existing.fill(0);
+        const bytes = encodeText(JSON.stringify({ code: code }));
+        try {
+          await ET_ROOM.save(dir, bytes, !existing);
+          return true;
+        } finally {
+          bytes.fill(0);
+        }
+      });
+    } catch {
+      return false;
+    }
   }
 }

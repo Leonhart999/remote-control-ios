@@ -27,7 +27,7 @@ export class VideoSurface extends XComponentController {
 
 @Component
 export struct Desktop {
-  @Prop aspect: number = 16 / 9;
+  @Prop @Watch('onAspectChange') aspect: number = 16 / 9;
   @Prop cursorX: number = -1;
   @Prop cursorY: number = -1;
   @Prop cursorHidden: boolean = false;
@@ -71,6 +71,7 @@ export struct Desktop {
   @State private locked: boolean = false;
   @State private lockFailed: boolean = false;
   private mouseDevice: number = -1;
+  private keyboardDevice: number = -1;
   private pressedButtons: number = 0;
   private gamepads: PhysicalGamepads = new PhysicalGamepads(core.sendGamepadState);
   private pen: PenInput = new PenInput(core.sendPen);
@@ -125,12 +126,16 @@ export struct Desktop {
     return stringsFor(this.isEn);
   }
 
-  private get videoWidth(): number {
-    return Math.min(this.availableWidth, this.availableHeight * this.aspect);
+  private safeAspect(): number {
+    return (Number.isFinite(this.aspect) && this.aspect > 0) ? this.aspect : (16 / 9);
   }
 
-  private get videoHeight(): number {
-    return this.videoWidth / this.aspect;
+  private videoWidth(): number {
+    return Math.min(this.availableWidth, this.availableHeight * this.safeAspect());
+  }
+
+  private videoHeight(): number {
+    return this.videoWidth() / this.safeAspect();
   }
 
   private clearTimers(): void {
@@ -154,7 +159,7 @@ export struct Desktop {
   }
 
   private applyPan(dx: number, dy: number): void {
-    const clamped = computePanClamp(this.zoom, this.videoWidth, this.videoHeight, this.panX + dx, this.panY + dy);
+    const clamped = computePanClamp(this.zoom, this.videoWidth(), this.videoHeight(), this.panX + dx, this.panY + dy);
     this.panX = clamped[0];
     this.panY = clamped[1];
   }
@@ -176,13 +181,13 @@ export struct Desktop {
   }
 
   private moveScreen(x: number, y: number): void {
-    const norm = screenToRemoteNorm(x, y, this.videoWidth, this.videoHeight, this.zoom, this.panX, this.panY);
+    const norm = screenToRemoteNorm(x, y, this.videoWidth(), this.videoHeight(), this.zoom, this.panX, this.panY);
     this.virtualX = norm[0];
     this.virtualY = norm[1];
     this.sendMoveIfChanged(norm[0], norm[1]);
   }
 
-  private get acceptsInput(): boolean {
+  private acceptsInput(): boolean {
     return this.interactive && this.inputWindow.active;
   }
 
@@ -196,7 +201,7 @@ export struct Desktop {
   private toggleCursorLock(): void {
     if (this.locked || this.lockArmed) {
       this.resetMouse();
-    } else if (this.acceptsInput && this.relativeMouse && !this.imeOpen) {
+    } else if (this.acceptsInput() && this.relativeMouse && !this.imeOpen) {
       try { this.getUIContext().getFocusController().requestFocus('remote-screen'); } catch { return; }
       this.lockFailed = false;
       this.lockArmed = true;
@@ -219,6 +224,14 @@ export struct Desktop {
     this.pressedButtons = 0;
   }
 
+  private onAspectChange(): void {
+    if (this.zoom > 1.01) {
+      const clamped = computePanClamp(this.zoom, this.videoWidth(), this.videoHeight(), this.panX, this.panY);
+      if (this.panX !== clamped[0]) this.panX = clamped[0];
+      if (this.panY !== clamped[1]) this.panY = clamped[1];
+    }
+  }
+
   private onMouseModeChange(): void {
     this.resetMouse();
     this.lockFailed = false;
@@ -229,7 +242,7 @@ export struct Desktop {
   private onImeVisibilityChange(): void {
     if (this.imeOpen) {
       this.resetMouse();
-    } else if (this.acceptsInput) {
+    } else if (this.acceptsInput()) {
       try { this.getUIContext().getFocusController().requestFocus('remote-screen'); } catch { /* Leaving fullscreen. */ }
     }
   }
@@ -268,25 +281,25 @@ export struct Desktop {
     const epoch = ++this.penEpoch;
     this.stopPenGestures?.();
     this.stopPenGestures = undefined;
-    if (!this.acceptsInput || !this.screenFocused || deviceInfo.sdkApiVersion < 19 ||
+    if (!this.acceptsInput() || !this.screenFocused || deviceInfo.sdkApiVersion < 19 ||
       !canIUse('SystemCapability.Stylus.StylusService')) return;
     import('../PenGestures').then((gestures) => {
       if (this.penEpoch !== epoch) return;
       this.stopPenGestures = gestures.watchPenGestures(() => {
-        if (this.penEpoch === epoch && this.acceptsInput && this.screenFocused) this.toggleEraser();
+        if (this.penEpoch === epoch && this.acceptsInput() && this.screenFocused) this.toggleEraser();
       });
     }).catch(() => { /* The manual tool switch does not depend on Pen Kit. */ });
   }
 
   private toggleEraser(): void {
-    if (!this.acceptsInput) return;
+    if (!this.acceptsInput()) return;
     this.penSeen = true;
     this.eraser = !this.eraser;
     triggerHaptic(this.feedbackPrefs.uiHaptic, false);
   }
 
   private hoverPen(event: HoverEvent): void {
-    if (event.sourceTool !== SourceTool.Pen || !this.acceptsInput || this.pen.writing) return;
+    if (event.sourceTool !== SourceTool.Pen || !this.acceptsInput() || this.pen.writing) return;
     let x: number | undefined = undefined;
     let y: number | undefined = undefined;
     if (deviceInfo.sdkApiVersion >= 15) {
@@ -294,7 +307,7 @@ export struct Desktop {
       y = event.y;
     }
     if (x === undefined || y === undefined || !Number.isFinite(x) || !Number.isFinite(y) ||
-      x < 0 || y < 0 || x >= this.videoWidth || y >= this.videoHeight) {
+      x < 0 || y < 0 || x >= this.videoWidth() || y >= this.videoHeight()) {
       this.penHoverX = -1;
       return;
     }
@@ -302,7 +315,7 @@ export struct Desktop {
     this.penSeen = true;
     this.penHoverX = x;
     this.penHoverY = y;
-    const norm = screenToRemoteNorm(x, y, this.videoWidth, this.videoHeight, this.zoom, this.panX, this.panY);
+    const norm = screenToRemoteNorm(x, y, this.videoWidth(), this.videoHeight(), this.zoom, this.panX, this.panY);
     this.pen.sample(0, -1, norm[0], norm[1], 0, event.tiltX, event.tiltY, this.eraser);
   }
 
@@ -320,7 +333,7 @@ export struct Desktop {
       this.penDevice = event.deviceId ?? -1;
       this.penSeen = true;
     }
-    const norm = screenToRemoteNorm(p.x, p.y, this.videoWidth, this.videoHeight, this.zoom, this.panX, this.panY);
+    const norm = screenToRemoteNorm(p.x, p.y, this.videoWidth(), this.videoHeight(), this.zoom, this.panX, this.panY);
     const phase = event.type === TouchType.Down ? TOUCH_PHASE_DOWN :
       (event.type === TouchType.Up ? TOUCH_PHASE_UP : TOUCH_PHASE_MOVE);
     this.pen.sample(phase, p.id, norm[0], norm[1], event.pressure, event.tiltX, event.tiltY, this.eraser);
@@ -334,11 +347,11 @@ export struct Desktop {
       const phase = event.type === TouchType.Down ? TOUCH_PHASE_DOWN :
         (event.type === TouchType.Up ? TOUCH_PHASE_UP : TOUCH_PHASE_MOVE);
       for (const p of event.touches) {
-        const n = screenToRemoteNorm(p.x, p.y, this.videoWidth, this.videoHeight, this.zoom, this.panX, this.panY);
+        const n = screenToRemoteNorm(p.x, p.y, this.videoWidth(), this.videoHeight(), this.zoom, this.panX, this.panY);
         this.contacts.point(p.id, TOUCH_PHASE_MOVE, n[0], n[1]);
       }
       for (const p of changed) {
-        const n = screenToRemoteNorm(p.x, p.y, this.videoWidth, this.videoHeight, this.zoom, this.panX, this.panY);
+        const n = screenToRemoteNorm(p.x, p.y, this.videoWidth(), this.videoHeight(), this.zoom, this.panX, this.panY);
         this.contacts.point(p.id, phase, n[0], n[1]);
       }
     }
@@ -354,7 +367,7 @@ export struct Desktop {
     const showRing = isDirect ? this.feedbackPrefs.directHoldRing : this.feedbackPrefs.trackpadHoldRing;
     const hapticLevel = isDirect ? this.feedbackPrefs.directHaptic : this.feedbackPrefs.trackpadHaptic;
     this.holdTimer = setTimeout(() => {
-      if (!this.acceptsInput || this.movedFar || this.maxFingers !== 1 || this.dragButtonDown) return;
+      if (!this.acceptsInput() || this.movedFar || this.maxFingers !== 1 || this.dragButtonDown) return;
       this.rightClickFired = true;
       if (showRing) {
         this.holdRingX = x;
@@ -372,7 +385,7 @@ export struct Desktop {
 
   private touch(event: TouchEvent): void {
     if (event.type === TouchType.Down) this.onCancelImeTap();
-    if (!this.acceptsInput || this.handleStylus(event) || event.source === SourceType.Mouse) return;
+    if (!this.acceptsInput() || this.handleStylus(event) || event.source === SourceType.Mouse) return;
     if (this.pen.writing) {
       if (event.type === TouchType.Cancel && !event.changedTouches.length) this.pen.cancel();
       return;
@@ -432,12 +445,19 @@ export struct Desktop {
         this.scrollAccumY = 0;
       } else if (fingerCount >= 3) {
         this.clearTimers();
+        if (this.dragButtonDown) {
+          core.button(0, false);
+          this.dragButtonDown = false;
+        }
       }
       return;
     }
 
     if (event.type === TouchType.Move) {
-      if (fingerCount >= 2) {
+      if (fingerCount >= 3 || this.maxFingers >= 3) {
+        return;
+      }
+      if (fingerCount === 2) {
         const a = event.touches[0];
         const b = event.touches[1];
         const dist = Math.max(1, Math.hypot(b.x - a.x, b.y - a.y));
@@ -501,8 +521,8 @@ export struct Desktop {
           const rdy = Math.round(dy * 1.6);
           if (rdx !== 0 || rdy !== 0) core.mouseDelta(rdx, rdy);
         } else if (this.touchMode === 'trackpad') {
-          const gainX = (65535 / Math.max(240, this.videoWidth)) * 1.25 / this.zoom;
-          const gainY = (65535 / Math.max(180, this.videoHeight)) * 1.25 / this.zoom;
+          const gainX = (65535 / Math.max(240, this.videoWidth())) * 1.25 / this.zoom;
+          const gainY = (65535 / Math.max(180, this.videoHeight())) * 1.25 / this.zoom;
           this.virtualX = Math.min(65535, Math.max(0, Math.round(this.virtualX + dx * gainX)));
           this.virtualY = Math.min(65535, Math.max(0, Math.round(this.virtualY + dy * gainY)));
           this.sendMoveIfChanged(this.virtualX, this.virtualY);
@@ -553,7 +573,7 @@ export struct Desktop {
   }
 
   private mouse(event: MouseEvent): void {
-    if (!this.acceptsInput || event.sourceTool === SourceTool.Pen) return;
+    if (!this.acceptsInput() || event.sourceTool === SourceTool.Pen) return;
     const move = event.action === MouseAction.Move || event.action === MouseAction.Hover;
     if (!move && event.action !== MouseAction.Press && event.action !== MouseAction.Release) {
       this.resetMouse(); // window leave, cancel or unknown action
@@ -616,7 +636,7 @@ export struct Desktop {
   }
 
   private handleKey(event: KeyEvent): boolean {
-    if (!this.acceptsInput || (event.type !== KeyType.Down && event.type !== KeyType.Up)) return false;
+    if (!this.acceptsInput() || (event.type !== KeyType.Down && event.type !== KeyType.Up)) return false;
     if (event.keyCode === 2070 && (this.locked || this.lockArmed || this.escapeDown)) {
       this.escapeDown = event.type === KeyType.Down;
       if (this.escapeDown) this.resetMouse();
@@ -631,13 +651,16 @@ export struct Desktop {
     if (joystick) return false;
     const scan = scanCode(event.keyCode);
     if (!scan) return false;
-    if (event.type === KeyType.Down) this.onCancelImeTap();
+    if (event.type === KeyType.Down) {
+      this.keyboardDevice = event.deviceId ?? -1;
+      this.onCancelImeTap();
+    }
     core.key(scan, event.type === KeyType.Down);
     return true;
   }
 
   private handleAxes(event: FocusAxisEvent): void {
-    if (!this.acceptsInput || event.deviceId === undefined) return;
+    if (!this.acceptsInput() || event.deviceId === undefined) return;
     if (deviceInfo.sdkApiVersion >= 15) {
       const map = event.axisMap;
       const axes: GamepadAxes = {
@@ -663,18 +686,18 @@ export struct Desktop {
   }
 
   private cursorDisplayX(): number {
-    const base = (this.cursorX * this.videoWidth) / 65535;
+    const base = (this.cursorX * this.videoWidth()) / 65535;
     if (!this.hasCustomCursor()) return base - 6;
     const meta = this.cursorMetas.get(this.cursorUseId) as CursorShapeMeta;
-    const scale = meta.width > 0 ? (meta.dispW / meta.width) : 1;
+    const scale = meta.width > 0 ? (this.cursorDisplayW() / meta.width) : 1;
     return base - meta.hotX * scale;
   }
 
   private cursorDisplayY(): number {
-    const base = (this.cursorY * this.videoHeight) / 65535;
+    const base = (this.cursorY * this.videoHeight()) / 65535;
     if (!this.hasCustomCursor()) return base - 6;
     const meta = this.cursorMetas.get(this.cursorUseId) as CursorShapeMeta;
-    const scale = meta.height > 0 ? (meta.dispH / meta.height) : 1;
+    const scale = meta.height > 0 ? (this.cursorDisplayH() / meta.height) : 1;
     return base - meta.hotY * scale;
   }
 
@@ -703,6 +726,10 @@ export struct Desktop {
       this.pen.cancel();
       this.penHoverX = -1;
       this.penDevice = -1;
+    }
+    if (event.deviceId === this.keyboardDevice) {
+      this.keyboardDevice = -1;
+      core.release();
     }
   };
 
@@ -801,13 +828,10 @@ export struct Desktop {
 
   @Styles
   screenInput() {
-    .width(this.videoWidth)
-    .height(this.videoHeight)
     .clip(true)
     .id('remote-screen')
     .focusable(true)
     .defaultFocus(true)
-    .focusOnTouch(!this.imeOpen)
     .accessibilityText('Remote desktop')
     .onFocus(() => {
       this.screenFocused = true;
@@ -832,7 +856,7 @@ export struct Desktop {
       if (this.handleKey(event)) event.stopPropagation();
     })
     .parallelGesture(PanGesture({ distance: 1 }).onActionUpdate((event: GestureEvent) => {
-      if (!this.acceptsInput || event.source !== SourceType.Mouse) return;
+      if (!this.acceptsInput() || event.source !== SourceType.Mouse) return;
       const vertical = event.axisVertical ?? 0;
       const horizontal = event.axisHorizontal ?? 0;
       if (vertical !== 0) core.wheel(-Math.sign(vertical) * 120, false);
@@ -847,6 +871,9 @@ export struct Desktop {
         Stack({ alignContent: Alignment.TopStart }) {
           this.videoContent()
         }
+        .width(this.videoWidth())
+        .height(this.videoHeight())
+        .focusOnTouch(!this.imeOpen)
         .screenInput()
         .onHoverMove((event: HoverEvent) => { this.hoverPen(event); })
         .onFocusAxisEvent((event: FocusAxisEvent) => { this.handleAxes(event); })
@@ -854,6 +881,9 @@ export struct Desktop {
         Stack({ alignContent: Alignment.TopStart }) {
           this.videoContent()
         }
+        .width(this.videoWidth())
+        .height(this.videoHeight())
+        .focusOnTouch(!this.imeOpen)
         .screenInput()
       }
 
@@ -874,7 +904,7 @@ export struct Desktop {
       if (this.availableWidth !== nextW) this.availableWidth = nextW;
       if (this.availableHeight !== nextH) this.availableHeight = nextH;
       if (this.zoom > 1.01) {
-        const clamped = computePanClamp(this.zoom, this.videoWidth, this.videoHeight, this.panX, this.panY);
+        const clamped = computePanClamp(this.zoom, this.videoWidth(), this.videoHeight(), this.panX, this.panY);
         if (this.panX !== clamped[0]) this.panX = clamped[0];
         if (this.panY !== clamped[1]) this.panY = clamped[1];
       }
@@ -927,7 +957,7 @@ export struct Desktop {
       .border({ width: 0.5, color: '#33FFFFFF' })
       .position({ x: Math.max(8, this.availableWidth - 36), y: Math.max(60, this.availableHeight / 2 - 52) })
       .onTouch((e: TouchEvent) => {
-        if (!this.acceptsInput || e.touches.length === 0) return;
+        if (!this.acceptsInput() || e.touches.length === 0) return;
         const y = e.touches[0].y;
         if (e.type === TouchType.Down) {
           this.wheelLastY = y;
@@ -957,6 +987,7 @@ export struct Desktop {
         .border({ width: 0.5, color: '#44FFFFFF' })
         .padding({ left: 12, right: 12 })
         .position({ x: 14, y: Math.max(58, this.availableHeight - 46) })
+        .focusOnTouch(false)
         .onClick(() => { this.resetZoom(); })
     }
 

@@ -21,17 +21,29 @@ struct FullKey {
   }
 
   build() {
-    Button(keyLegend(this.keyDef, this.shifted(), this.caps), { type: ButtonType.Normal })
-      .id(`screen-key-${this.keyDef.scan}`)
-      .width('100%').height(this.keyHeight).padding({ left: 1, right: 1 }).borderRadius(6)
-      .labelStyle({ maxLines: 1, minFontSize: 8, maxFontSize: this.keyDef.label.length > 1 ? 13 : 16 })
-      .fontColor(this.active() ? '#141519' : '#F5F5F7')
-      .backgroundColor(this.locked.includes(this.keyDef.scan) ? '#30D158' :
-        (this.active() ? '#F5F5F7' : (this.keyDef.shifted ? '#42FFFFFF' : '#24FFFFFF')))
-      .focusOnTouch(false)
-      .onClick(() => { this.onPress(this.keyDef); })
-      .priorityGesture(LongPressGesture({ duration: 400, repeat: this.keyDef.repeat })
-        .onAction(() => { this.onPress(this.keyDef); }))
+    if (this.keyDef.repeat) {
+      Button(keyLegend(this.keyDef, this.shifted(), this.caps), { type: ButtonType.Normal })
+        .id(`screen-key-${this.keyDef.scan}`)
+        .width('100%').height(this.keyHeight).padding({ left: 1, right: 1 }).borderRadius(6)
+        .labelStyle({ maxLines: 1, minFontSize: 8, maxFontSize: this.keyDef.label.length > 1 ? 13 : 16 })
+        .fontColor(this.active() ? '#141519' : '#F5F5F7')
+        .backgroundColor(this.locked.includes(this.keyDef.scan) ? '#30D158' :
+          (this.active() ? '#F5F5F7' : (this.keyDef.shifted ? '#42FFFFFF' : '#24FFFFFF')))
+        .focusOnTouch(false)
+        .onClick(() => { this.onPress(this.keyDef); })
+        .priorityGesture(LongPressGesture({ duration: 400, repeat: true })
+          .onAction(() => { this.onPress(this.keyDef); }))
+    } else {
+      Button(keyLegend(this.keyDef, this.shifted(), this.caps), { type: ButtonType.Normal })
+        .id(`screen-key-${this.keyDef.scan}`)
+        .width('100%').height(this.keyHeight).padding({ left: 1, right: 1 }).borderRadius(6)
+        .labelStyle({ maxLines: 1, minFontSize: 8, maxFontSize: this.keyDef.label.length > 1 ? 13 : 16 })
+        .fontColor(this.active() ? '#141519' : '#F5F5F7')
+        .backgroundColor(this.locked.includes(this.keyDef.scan) ? '#30D158' :
+          (this.active() ? '#F5F5F7' : (this.keyDef.shifted ? '#42FFFFFF' : '#24FFFFFF')))
+        .focusOnTouch(false)
+        .onClick(() => { this.onPress(this.keyDef); })
+    }
   }
 }
 

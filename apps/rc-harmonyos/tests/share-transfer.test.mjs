@@ -31,12 +31,14 @@ const fileIo = {
     files.set(fd.path,Buffer.concat([files.get(fd.path),Buffer.from(chunk,0,n)]));
     return n;
   },
+  async fsync() {},
+  async truncate() {},
   async close() { openHandles--; },
   async unlink(path) { files.delete(path); },
   async rmdir() {},
 };
 const sendFiles = str => { sent.push(JSON.parse(str)); return allow; };
-globalThis.transferKit = { fileIo, util:{generateRandomUUID:randomUUID}, sendFiles, validTransferText };
+globalThis.transferKit = { fileIo, util:{generateRandomUUID:randomUUID, TextEncoder:{create:() => { const e = new globalThis.TextEncoder(); return { encodeInto: s => e.encode(s) }; }}}, sendFiles, validTransferText };
 const hooks = registerHooks({
   resolve(name,ctx,next) {
     if (name === './PlatformPolicy') return next('./PlatformPolicy.ts',ctx);
@@ -48,7 +50,7 @@ const hooks = registerHooks({
   load(url,ctx,next) {
     if (url !== 'fixture:transfer') return next(url,ctx);
     return {format:'module',shortCircuit:true,source:`export const {fileIo,util,sendFiles,common,pasteboard,picker,image,
-      photoAccessHelper,connection,vibrator,HapticLevel,validTransferText,initSecureCore,UnlockVault,UnlockVaultEntry} = globalThis.transferKit;`};
+      photoAccessHelper,connection,vibrator,HapticLevel,validTransferText,EasyTierRoomStore,initSecureCore,UnlockVault,UnlockVaultEntry} = globalThis.transferKit;`};
   },
 });
 const { stageAndSendUris, clearUpload } = await import('../entry/src/main/ets/Services.ts');

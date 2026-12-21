@@ -9,7 +9,7 @@ import { connection } from '@kit.NetworkKit';
 import { vibrator } from '@kit.SensorServiceKit';
 import * as core from 'libentry.so';
 import { HapticLevel, validTransferText } from './Remote';
-export { initSecureCore, UnlockVault, UnlockVaultEntry } from './SecureStorage';
+export { EasyTierRoomStore, initSecureCore, UnlockVault, UnlockVaultEntry } from './SecureStorage';
 
 // ---- Network Watcher: LAN broadcast/subnet push + networkChanged() ----
 
@@ -37,10 +37,12 @@ export class NetworkWatcher {
   private netCon: connection.NetConnection | null = null;
   private started: boolean = false;
   private lastSignature: string = '';
+  private epoch: number = 0;
 
   start(): void {
     if (this.started) return;
     this.started = true;
+    this.epoch += 1;
     this.refreshNetworkInfo(false);
     try {
       const con = connection.createNetConnection();
@@ -56,6 +58,8 @@ export class NetworkWatcher {
 
   stop(): void {
     this.started = false;
+    this.epoch += 1;
+    this.lastSignature = '';
     if (this.netCon) {
       try {
         this.netCon.unregister(() => {});
@@ -67,15 +71,21 @@ export class NetworkWatcher {
   }
 
   async refreshNetworkInfo(notifyEngine: boolean): Promise<void> {
+    if (!this.started) return;
+    const seq = ++this.epoch;
     try {
       const net = await connection.getDefaultNet();
+      if (!this.started || seq !== this.epoch) return;
       if (!net || net.netId === 0) {
+        const hadNet = this.lastSignature !== '';
+        this.lastSignature = '';
         core.setBroadcasts('');
         core.setLocalSubnets('');
-        if (notifyEngine) core.networkChanged();
+        if (notifyEngine && hadNet) core.networkChanged();
         return;
       }
       const props = await connection.getConnectionProperties(net);
+      if (!this.started || seq !== this.epoch) return;
       const addrs = props.linkAddresses || [];
       const bcasts: string[] = [];
       const subnets: string[] = [];
@@ -150,15 +160,19 @@ export async function writeLocalClipboardText(text: string): Promise<boolean> {
 export async function writeLocalClipboardPng(png: ArrayBuffer): Promise<boolean> {
   if (!png || png.byteLength === 0) return false;
   let src: image.ImageSource | null = null;
+  let pm: image.PixelMap | null = null;
   try {
     src = image.createImageSource(png);
-    const pm = await src.createPixelMap();
+    pm = await src.createPixelMap();
     const pb = pasteboard.getSystemPasteboard();
     await pb.setData(pasteboard.createData(pasteboard.MIMETYPE_PIXELMAP, pm));
     return true;
   } catch {
     return false;
   } finally {
+    if (pm) {
+      pm.release().catch(() => {});
+    }
     if (src) {
       src.release().catch(() => {});
     }
@@ -200,10 +214,36 @@ function makeJobId(): string {
   return transferId(util.generateRandomUUID());
 }
 
+function truncateUtf8Name(name: string, maxBytes: number): string {
+  const encoder = util.TextEncoder.create('utf-8');
+  if (encoder.encodeInto(name).byteLength <= maxBytes) return name;
+  const dot = name.lastIndexOf('.');
+  let ext = '';
+  let stem = name;
+  if (dot > 0 && dot < name.length - 1) {
+    const candidate = name.slice(dot);
+    if (encoder.encodeInto(candidate).byteLength <= 32) {
+      ext = candidate;
+      stem = name.slice(0, dot);
+    }
+  }
+  const budget = Math.max(8, maxBytes - encoder.encodeInto(ext).byteLength);
+  let out = '';
+  let used = 0;
+  for (const ch of stem) {
+    const len = encoder.encodeInto(ch).byteLength;
+    if (used + len > budget) break;
+    out += ch;
+    used += len;
+  }
+  return (out || 'file') + ext;
+}
+
 function safeFileNameFromUri(uri: string, idx: number): string {
   const base = shareFileLabel(uri);
   const cleaned = base.replace(/[\\/:*?"<>|]/g, '_').trim();
-  return cleaned.length > 0 ? cleaned : `file_${idx + 1}`;
+  const chosen = cleaned.length > 0 ? cleaned : `file_${idx + 1}`;
+  return truncateUtf8Name(chosen, 235);
 }
 
 function ensureDir(path: string): void {
@@ -223,6 +263,7 @@ function ensureDir(path: string): void {
 async function copyUriToFile(srcUri: string, dstPath: string, stillSelected: () => boolean = () => true): Promise<boolean> {
   let srcFile: fileIo.File | null = null;
   let dstFile: fileIo.File | null = null;
+  let ok = false;
   try {
     srcFile = await fileIo.open(srcUri, fileIo.OpenMode.READ_ONLY);
     dstFile = await fileIo.open(dstPath, fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC);
@@ -239,6 +280,8 @@ async function copyUriToFile(srcUri: string, dstPath: string, stillSelected: () 
         written += n;
       }
     }
+    await fileIo.fsync(dstFile.fd);
+    ok = true;
     return true;
   } catch {
     return false;
@@ -247,7 +290,13 @@ async function copyUriToFile(srcUri: string, dstPath: string, stillSelected: () 
       try { await fileIo.close(srcFile); } catch {}
     }
     if (dstFile) {
+      if (!ok) {
+        try { await fileIo.truncate(dstFile.fd, 0); } catch {}
+      }
       try { await fileIo.close(dstFile); } catch {}
+    }
+    if (!ok && dstPath.startsWith('/')) {
+      try { await fileIo.unlink(dstPath); } catch {}
     }
   }
 }
@@ -368,4 +417,56 @@ export async function exportReceivedFile(context: common.Context, localPath: str
   } catch {
     return false;
   }
+}
+
+async function removeDirRecursive(dir: string): Promise<void> {
+  try {
+    const entries = await fileIo.listFile(dir);
+    for (let i = 0; i < entries.length; i++) {
+      const child = `${dir}/${entries[i]}`;
+      try {
+        const st = await fileIo.lstat(child);
+        if (st.isDirectory()) {
+          await removeDirRecursive(child);
+        } else {
+          await fileIo.unlink(child);
+        }
+      } catch {}
+    }
+    await fileIo.rmdir(dir);
+  } catch {}
+}
+
+export async function cleanupReceivedDir(context: common.Context, jobId: string): Promise<void> {
+  if (!jobId || jobId.includes('/') || jobId.includes('..')) return;
+  await removeDirRecursive(`${context.filesDir}/received/${jobId}`);
+}
+
+export async function cleanupStaleTransferDirs(context: common.Context, activeJobIds: Set<string> = new Set()): Promise<void> {
+  const transferRoot = `${context.cacheDir}/transfer`;
+  try {
+    const entries = await fileIo.listFile(transferRoot);
+    for (let i = 0; i < entries.length; i++) {
+      const name = entries[i];
+      if (!stagedUploads.has(name) && !activeJobIds.has(name)) {
+        await removeDirRecursive(`${transferRoot}/${name}`);
+      }
+    }
+  } catch {}
+  const receivedRoot = `${context.filesDir}/received`;
+  const cutoffSec = Math.floor(Date.now() / 1000) - 24 * 3600;
+  try {
+    const entries = await fileIo.listFile(receivedRoot);
+    for (let i = 0; i < entries.length; i++) {
+      const name = entries[i];
+      if (activeJobIds.has(name)) continue;
+      const full = `${receivedRoot}/${name}`;
+      try {
+        const st = await fileIo.lstat(full);
+        if (st.mtime > 0 && st.mtime < cutoffSec) {
+          await removeDirRecursive(full);
+        }
+      } catch {}
+    }
+  } catch {}
 }

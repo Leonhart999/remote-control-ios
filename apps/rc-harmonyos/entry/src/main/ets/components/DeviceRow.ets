@@ -178,8 +178,8 @@ export struct DeviceRow {
   }
 
   @Builder
-  actionPill(label: string, onTap: () => void) {
-    Button(label)
+  actionPill(label: () => string, onTap: () => void) {
+    Button(label())
       .height(30)
       .fontSize(12.5)
       .fontWeight(FontWeight.Medium)
@@ -285,7 +285,7 @@ export struct DeviceRow {
         if (!this.editing) {
           Row({ space: 6 }) {
             if (this.isAskIn()) {
-              this.actionPill(this.s().btnRefuse, () => { core.refuse(this.device.id); })
+              this.actionPill(() => this.s().btnRefuse, () => { core.refuse(this.device.id); })
 
               Button(this.s().btnAgree)
                 .height(30)
@@ -297,13 +297,13 @@ export struct DeviceRow {
                 .padding({ left: 12, right: 12 })
                 .onClick(() => { core.agree(this.device.id); })
             } else if (this.isAskOut()) {
-              this.actionPill(this.s().cancel, () => { core.cancel(this.device.id); })
+              this.actionPill(() => this.s().cancel, () => { core.cancel(this.device.id); })
               this.moreMenuButton()
             } else {
               if (this.isFailed()) {
-                this.actionPill(this.s().retry, () => { core.retry(this.device.id); })
+                this.actionPill(() => this.s().retry, () => { core.retry(this.device.id); })
               } else if (!this.device.remembered && this.device.status === 'online') {
-                this.actionPill(this.s().btnRemember, () => { core.remember(this.device.id); })
+                this.actionPill(() => this.s().btnRemember, () => { core.remember(this.device.id); })
               }
 
               this.moreMenuButton()

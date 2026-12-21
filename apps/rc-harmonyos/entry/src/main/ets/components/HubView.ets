@@ -30,8 +30,8 @@ interface DockAppEntry {
 
 @Component
 struct HubMonitorChip {
-  monitorIndex: number = 0;
-  fallbackMonitor: Monitor = {
+  @Prop monitorIndex: number = 0;
+  @Prop fallbackMonitor: Monitor = {
     index: 0, id: '', name: '', x: 0, y: 0, width: 0, height: 0,
     primary: false, rotation: 0, hz: 60, isVirtual: false, kind: 0, slot: 0, dpiPercent: 100, dpiSteps: [],
   };
@@ -335,6 +335,9 @@ export struct HubView {
 
   private onWindowsChange(): void {
     this.syncWindowCaches();
+    if (this.selectedAppKey.length > 0 && !this.dockAppMap.has(this.selectedAppKey)) {
+      this.selectedAppKey = '';
+    }
     this.hubWindowRev += 1;
   }
 
@@ -496,12 +499,15 @@ export struct HubView {
         .backgroundColor('#F5F5F7')
         .borderRadius(18)
         .padding({ left: 14, right: 14 })
-        .enabled(this.connected)
-        .onClick(() => { this.onEnterFullscreen(); })
+        .enabled(this.connected && this.hasPicture)
+        .opacity(this.connected && this.hasPicture ? 1 : 0.45)
+        .onClick(() => {
+          if (this.connected && this.hasPicture) this.onEnterFullscreen();
+        })
     }
     .width('100%')
     .padding({ left: 14, right: 14, top: 10, bottom: 10 })
-    .backgroundBlurStyle(this.liveGlass ? BlurStyle.COMPONENT_REGULAR : BlurStyle.NONE)
+    .backgroundBlurStyle(this.liveGlass ? BlurStyle.COMPONENT_REGULAR : BlurStyle.NONE, { colorMode: ThemeColorMode.DARK })
     .backgroundColor(this.liveGlass ? '#9912141C' : '#F212141C')
     .border({ width: { bottom: 0.5 }, color: '#22FFFFFF' })
     .alignItems(VerticalAlign.Center)
@@ -557,6 +563,7 @@ export struct HubView {
             .type(InputType.Number)
             .fontSize(13)
             .fontColor('#F5F5F7')
+            .placeholderColor(DarkRcPalette.label3)
             .backgroundColor('#1AFFFFFF')
             .borderRadius(10)
             .onChange((v: string) => { this.customWidthText = v; })
@@ -567,6 +574,7 @@ export struct HubView {
             .type(InputType.Number)
             .fontSize(13)
             .fontColor('#F5F5F7')
+            .placeholderColor(DarkRcPalette.label3)
             .backgroundColor('#1AFFFFFF')
             .borderRadius(10)
             .onChange((v: string) => { this.customHeightText = v; })
@@ -577,6 +585,7 @@ export struct HubView {
             .type(InputType.Number)
             .fontSize(13)
             .fontColor('#F5F5F7')
+            .placeholderColor(DarkRcPalette.label3)
             .backgroundColor('#1AFFFFFF')
             .borderRadius(10)
             .onChange((v: string) => { this.customHzText = v; })
@@ -638,14 +647,16 @@ export struct HubView {
               .backgroundColor('#CC080A12')
             }
 
-            Text(this.s().hubLivePreview)
-              .fontSize(11.5)
-              .fontWeight(FontWeight.Medium)
-              .fontColor('#F5F5F7')
-              .padding({ left: 10, right: 10, top: 4, bottom: 4 })
-              .margin(10)
-              .backgroundColor('#99000000')
-              .borderRadius(12)
+            if (this.connected && this.hasPicture) {
+              Text(this.s().hubLivePreview)
+                .fontSize(11.5)
+                .fontWeight(FontWeight.Medium)
+                .fontColor('#F5F5F7')
+                .padding({ left: 10, right: 10, top: 4, bottom: 4 })
+                .margin(10)
+                .backgroundColor('#99000000')
+                .borderRadius(12)
+            }
           }
           .width('100%')
           .aspectRatio(Math.max(1.2, Math.min(2.4, this.aspect)))
@@ -654,7 +665,7 @@ export struct HubView {
           .border({ width: 0.75, color: '#2EFFFFFF' })
           .clip(true)
           .onClick(() => {
-            if (this.connected) this.onEnterFullscreen();
+            if (this.connected && this.hasPicture) this.onEnterFullscreen();
           })
 
           // 2. No-display / Virtual Driver prompt

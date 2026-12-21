@@ -48,8 +48,13 @@ struct VirtualStick {
     const p = event.touches.find((point: TouchObject) => point.id === this.finger);
     if (!p) return;
     const half = this.stickSize / 2;
-    const dx = Math.max(-1, Math.min(1, (p.x - half) / half));
-    const dy = Math.max(-1, Math.min(1, -(p.y - half) / half));
+    let dx = (p.x - half) / half;
+    let dy = -(p.y - half) / half;
+    const mag = Math.hypot(dx, dy);
+    if (mag > 1) {
+      dx /= mag;
+      dy /= mag;
+    }
     const rawX = Math.round(dx * 32767);
     const rawY = Math.round(dy * 32767);
     const ix = Math.abs(rawX) >= 32512 ? (rawX > 0 ? 32767 : -32767) : (Math.round(rawX / 256) * 256);
@@ -95,12 +100,18 @@ export struct VirtualGamepadOverlay {
   private ry: number = 0;
   private inputWindow: InputWindow = new InputWindow();
   private attached: boolean = false;
+  private btnTouches: Map<number, Set<number>> = new Map<number, Set<number>>();
+  private ltTouches: Set<number> = new Set<number>();
+  private rtTouches: Set<number> = new Set<number>();
   @State private active: boolean = true;
 
   aboutToAppear(): void {
     this.inputWindow.watch(this.getUIContext().getWindowName(), (active: boolean) => {
       this.active = active;
       if (active) return;
+      this.btnTouches.clear();
+      this.ltTouches.clear();
+      this.rtTouches.clear();
       this.detach();
       this.buttons = 0;
       this.lt = 0;
@@ -153,6 +164,47 @@ export struct VirtualGamepadOverlay {
     this.emit();
   }
 
+  private handlePadTouch(mask: number, e: TouchEvent): void {
+    let set = this.btnTouches.get(mask);
+    if (!set) {
+      set = new Set<number>();
+      this.btnTouches.set(mask, set);
+    }
+    if (e.type === TouchType.Down) {
+      for (const p of e.changedTouches) set.add(p.id);
+      this.setBit(mask, set.size > 0);
+    } else if (e.type === TouchType.Up) {
+      for (const p of e.changedTouches) set.delete(p.id);
+      this.setBit(mask, set.size > 0);
+    } else if (e.type === TouchType.Cancel) {
+      set.clear();
+      this.setBit(mask, false);
+    }
+  }
+
+  private handleTriggerTouch(isLeft: boolean, e: TouchEvent): void {
+    const set = isLeft ? this.ltTouches : this.rtTouches;
+    if (e.type === TouchType.Down) {
+      for (const p of e.changedTouches) set.add(p.id);
+    } else if (e.type === TouchType.Up) {
+      for (const p of e.changedTouches) set.delete(p.id);
+    } else if (e.type === TouchType.Cancel) {
+      set.clear();
+    } else {
+      return;
+    }
+    if (!this.inputWindow.active) return;
+    const val = set.size > 0 ? 255 : 0;
+    if (isLeft) {
+      if (this.lt === val) return;
+      this.lt = val;
+    } else {
+      if (this.rt === val) return;
+      this.rt = val;
+    }
+    this.emit();
+  }
+
   @Builder
   padBtn(label: string, mask: number, w: number, h: number) {
     Text(label)
@@ -165,10 +217,7 @@ export struct VirtualGamepadOverlay {
       .backgroundColor((this.buttons & mask) !== 0 ? '#E6F5F5F7' : '#66181A24')
       .borderRadius(h / 2)
       .border({ width: 1, color: '#55FFFFFF' })
-      .onTouch((e: TouchEvent) => {
-        if (e.type === TouchType.Down) this.setBit(mask, true);
-        else if (e.type === TouchType.Up || e.type === TouchType.Cancel) this.setBit(mask, false);
-      })
+      .onTouch((e: TouchEvent) => { this.handlePadTouch(mask, e); })
   }
 
   @Builder
@@ -183,18 +232,7 @@ export struct VirtualGamepadOverlay {
       .backgroundColor((isLeft ? this.lt : this.rt) > 0 ? '#E630D158' : '#66181A24')
       .borderRadius(17)
       .border({ width: 1, color: '#55FFFFFF' })
-      .onTouch((e: TouchEvent) => {
-        const val = e.type === TouchType.Down ? 255 : (e.type === TouchType.Up || e.type === TouchType.Cancel ? 0 : -1);
-        if (val < 0 || !this.inputWindow.active) return;
-        if (isLeft) {
-          if (this.lt === val) return;
-          this.lt = val;
-        } else {
-          if (this.rt === val) return;
-          this.rt = val;
-        }
-        this.emit();
-      })
+      .onTouch((e: TouchEvent) => { this.handleTriggerTouch(isLeft, e); })
   }
 
   @Builder

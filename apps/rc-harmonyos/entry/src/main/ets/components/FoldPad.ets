@@ -9,6 +9,7 @@ export struct FoldPad {
   onTapUp: () => void = () => { core.button(0, false); };
   @Prop cursorX: number = -1;
   @Prop cursorY: number = -1;
+  @Prop relativeMouse: boolean = false;
   @State private drawing: boolean = false;
   private padWidth: number = 1;
   private padHeight: number = 1;
@@ -56,9 +57,15 @@ export struct FoldPad {
       this.lastX = p.x;
       this.lastY = p.y;
       this.moved += Math.abs(dx) + Math.abs(dy);
-      this.x = Math.max(0, Math.min(65535, this.x + Math.round(dx * 65535 / this.padWidth)));
-      this.y = Math.max(0, Math.min(65535, this.y + Math.round(dy * 65535 / this.padHeight)));
-      core.move(this.x, this.y);
+      if (this.relativeMouse) {
+        const rdx = Math.round(dx * 1.6);
+        const rdy = Math.round(dy * 1.6);
+        if (rdx !== 0 || rdy !== 0) core.mouseDelta(rdx, rdy);
+      } else {
+        this.x = Math.max(0, Math.min(65535, this.x + Math.round(dx * 65535 / this.padWidth)));
+        this.y = Math.max(0, Math.min(65535, this.y + Math.round(dy * 65535 / this.padHeight)));
+        core.move(this.x, this.y);
+      }
     } else if (evt.type === TouchType.Up && this.moved < 6 && Date.now() - this.pressedAt < 400) {
       core.button(0, true);
       this.onTapUp();

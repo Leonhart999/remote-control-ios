@@ -36,8 +36,11 @@ export class KbmStore {
       this.prefs.putSync('custom_v2', json);
       await this.select(2);
     } catch (err) {
-      this.prefs.putSync('custom_v2', previous);
-      this.prefs.putSync('selected', index);
+      try {
+        this.prefs.putSync('custom_v2', previous);
+        this.prefs.putSync('selected', index);
+      } catch {
+      }
       throw err;
     }
   }
