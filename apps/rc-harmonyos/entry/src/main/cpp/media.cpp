@@ -25,10 +25,12 @@ using Clock = std::chrono::steady_clock;
 std::atomic<uint64_t> active{0};
 std::atomic<bool> paused{false};
 std::atomic<bool> picture{false};
+std::atomic<uint64_t> videoGeneration{0};
+std::atomic<uint64_t> audioGeneration{0};
 
-// 解码器回调仅使用队列锁，不反向获取视频生命周期锁。
+// Decoder callbacks only acquire queueLock and never acquire videoLock.
 struct Decoder {
-    // 常态仍按 4 帧限流；仅给同一批到达的重排/重传帧留出额外槽位。
+    // Keep normal queuing capped at 4 frames; allow extra slots for burst retransmits.
     static constexpr size_t kNormalPending = 4;
     static constexpr size_t kMaxPending = 10;
     static constexpr auto kBurstWindow = 85ms;
@@ -40,6 +42,7 @@ struct Decoder {
         Clock::time_point queuedAt;
         std::vector<uint8_t> data;
     };
+    const uint64_t gen;
     std::mutex queueLock;
     std::condition_variable ready;
     std::deque<Slot> available;
@@ -50,24 +53,26 @@ struct Decoder {
     std::thread feeder;
     std::atomic<bool> failed{false};
     std::atomic<bool> stopping{false};
-    // 仅接收线程在 videoLock 下修改。旧帧提交成功不能解除丢帧后的关键帧门控。
+    // Mutated only by the receive thread under videoLock; old frames cannot clear keyframe gating.
     bool needKey = true;
     OH_AVCodec *codec = nullptr;
     int kind, width, height;
     bool started = false;
     int64_t lastPts = -1;
 
-    Decoder(int k, int w, int h) : kind(k), width(w), height(h) {}
+    Decoder(uint64_t g, int k, int w, int h) : gen(g), kind(k), width(w), height(h) {}
     ~Decoder() {
         wake();
         if (feeder.joinable()) feeder.join();
         if (started) OH_VideoDecoder_Stop(codec);
         if (codec) OH_VideoDecoder_Destroy(codec);
-        picture = false;
+        if (videoGeneration.load(std::memory_order_acquire) == gen) {
+            picture.store(false, std::memory_order_release);
+        }
     }
     void wake() {
         std::lock_guard<std::mutex> guard(queueLock);
-        stopping = true;
+        stopping.store(true, std::memory_order_release);
         ready.notify_all();
     }
     bool start(OHNativeWindow *window) {
@@ -86,7 +91,7 @@ struct Decoder {
         callbacks.onError = [](OH_AVCodec*, int32_t, void *ctx) {
             auto &self = *static_cast<Decoder*>(ctx);
             std::lock_guard<std::mutex> guard(self.queueLock);
-            self.failed = true;
+            self.failed.store(true, std::memory_order_release);
             self.ready.notify_all();
         };
         callbacks.onStreamChanged = [](OH_AVCodec*, OH_AVFormat*, void*) {};
@@ -98,13 +103,19 @@ struct Decoder {
         };
         callbacks.onNewOutputBuffer = [](OH_AVCodec *codec, uint32_t index, OH_AVBuffer*, void *ctx) {
             auto &self = *static_cast<Decoder*>(ctx);
-            if (paused || !active) OH_VideoDecoder_FreeOutputBuffer(codec, index);
-            else if (OH_VideoDecoder_RenderOutputBuffer(codec, index) != AV_ERR_OK) {
+            if (self.stopping.load(std::memory_order_acquire) ||
+                paused.load(std::memory_order_acquire) ||
+                !active.load(std::memory_order_acquire) ||
+                videoGeneration.load(std::memory_order_acquire) != self.gen) {
+                OH_VideoDecoder_FreeOutputBuffer(codec, index);
+            } else if (OH_VideoDecoder_RenderOutputBuffer(codec, index) != AV_ERR_OK) {
                 std::lock_guard<std::mutex> guard(self.queueLock);
-                self.failed = true;
+                self.failed.store(true, std::memory_order_release);
                 self.ready.notify_all();
+            } else if (!self.stopping.load(std::memory_order_acquire) &&
+                       videoGeneration.load(std::memory_order_acquire) == self.gen) {
+                picture.store(true, std::memory_order_release);
             }
-            else picture = true;
         };
         if (OH_VideoDecoder_RegisterCallback(codec, callbacks, this) != AV_ERR_OK) return false;
         auto *format = OH_AVFormat_CreateVideoFormat(mime, width, height);
@@ -128,7 +139,7 @@ struct Decoder {
         auto capacity = OH_AVBuffer_GetCapacity(slot.buffer);
         if (!dst || capacity <= 0 || len > static_cast<size_t>(capacity)) {
             std::lock_guard<std::mutex> guard(queueLock);
-            failed = true;
+            failed.store(true, std::memory_order_release);
             ready.notify_all();
             return;
         }
@@ -139,7 +150,7 @@ struct Decoder {
         if (OH_AVBuffer_SetBufferAttr(slot.buffer, &attr) != AV_ERR_OK ||
             OH_VideoDecoder_PushInputBuffer(codec, slot.index) != AV_ERR_OK) {
             std::lock_guard<std::mutex> guard(queueLock);
-            failed = true;
+            failed.store(true, std::memory_order_release);
             ready.notify_all();
         }
     }
@@ -150,10 +161,16 @@ struct Decoder {
             {
                 std::unique_lock<std::mutex> lock(queueLock);
                 ready.wait(lock, [&] {
-                    return stopping || failed || (!available.empty() && pendingCount > 0);
+                    return stopping.load(std::memory_order_acquire) ||
+                           failed.load(std::memory_order_acquire) ||
+                           (!available.empty() && pendingCount > 0);
                 });
-                if (stopping || failed) return;
-                if (paused || !active) {
+                if (stopping.load(std::memory_order_acquire) ||
+                    failed.load(std::memory_order_acquire) ||
+                    videoGeneration.load(std::memory_order_acquire) != gen) {
+                    return;
+                }
+                if (paused.load(std::memory_order_acquire) || !active.load(std::memory_order_acquire)) {
                     pendingHead = 0;
                     pendingCount = 0;
                     continue;
@@ -177,12 +194,18 @@ struct Decoder {
     }
     void submit(bool key, int64_t pts, const uint8_t *data, size_t len) {
         std::unique_lock<std::mutex> lock(queueLock);
-        if (failed || stopping || paused || !active) return;
+        if (failed.load(std::memory_order_acquire) ||
+            stopping.load(std::memory_order_acquire) ||
+            paused.load(std::memory_order_acquire) ||
+            !active.load(std::memory_order_acquire) ||
+            videoGeneration.load(std::memory_order_acquire) != gen) {
+            return;
+        }
         const auto now = Clock::now();
         const bool overloaded = pendingCount == kMaxPending || (pendingCount >= kNormalPending &&
             (len > kBurstFrameLimit || now - pendingRing[pendingHead].queuedAt >= kBurstWindow));
         if (key) {
-            // 仅在断链或积压时用 IDR 追帧，正常 GOP 切换不丢弃有效帧。
+            // Only drop queued frames on IDR recovery or backlog, not on normal GOP boundaries.
             if (needKey || overloaded) pendingHead = pendingCount = 0;
             needKey = false;
         } else if (overloaded) {
@@ -214,18 +237,13 @@ uint64_t currentSurfaceId = 0;
 Clock::time_point lastRequest;
 bool rejectedHevc = false;
 
-void clearWindow() {
-    decoder.reset();
-    if (window) OH_NativeWindow_DestroyNativeWindow(window);
-    window = nullptr;
-    currentSurfaceId = 0;
-}
-
-// OHAudio 的实时回调无锁读取、不访问 Rust、不分配内存。最多缓冲约 100 ms。
+// OHAudio real-time callback reads lock-free, never calls Rust, and never allocates.
+// Buffers up to ~100 ms of PCM.
 std::atomic<int32_t> rateCorrection{0};
 struct Audio {
     static constexpr size_t kRingSize = 131072;
     static constexpr size_t kRingMask = kRingSize - 1;
+    const uint64_t gen;
     OH_AudioRenderer *renderer = nullptr;
     uint32_t rate;
     uint8_t channels;
@@ -233,11 +251,14 @@ struct Audio {
     std::array<uint8_t, kRingSize> bytes{};
     std::atomic<uint64_t> writePos{0};
     std::atomic<uint64_t> readPos{0};
+    std::atomic<bool> stopping{false};
     std::atomic<bool> needsRestart{false};
     std::atomic<bool> needsRecreate{false};
-    Audio(uint32_t r, uint8_t ch)
-        : rate(r), channels(ch), capacity(std::min<size_t>(static_cast<size_t>(r) * ch * 2 / 10, kRingSize)) {}
+    Audio(uint64_t g, uint32_t r, uint8_t ch)
+        : gen(g), rate(r), channels(ch),
+          capacity(std::min<size_t>(static_cast<size_t>(r) * ch * 2 / 10, kRingSize)) {}
     ~Audio() {
+        stopping.store(true, std::memory_order_release);
         if (renderer) {
             OH_AudioRenderer_Stop(renderer);
             OH_AudioRenderer_Release(renderer);
@@ -266,7 +287,10 @@ struct Audio {
         writePos.store(w + size, std::memory_order_release);
     }
     void read(uint8_t *out, size_t size) {
-        if (paused.load(std::memory_order_relaxed) || !active.load(std::memory_order_relaxed)) {
+        if (stopping.load(std::memory_order_acquire) ||
+            paused.load(std::memory_order_relaxed) ||
+            !active.load(std::memory_order_relaxed) ||
+            audioGeneration.load(std::memory_order_acquire) != gen) {
             std::memset(out, 0, size);
             return;
         }
@@ -343,7 +367,7 @@ struct Audio {
         };
         bool ok = createRenderer(AUDIOSTREAM_LATENCY_MODE_FAST) ||
                   createRenderer(AUDIOSTREAM_LATENCY_MODE_NORMAL);
-        // 两种模式均失败后才上报，避免正常回退时发出过期的采样率纠正。
+        // Report rate correction only after both latency modes fail.
         rateCorrection.store(ok ? 0 : correction);
         return ok && OH_AudioRenderer_Start(renderer) == AUDIOSTREAM_SUCCESS;
     }
@@ -352,6 +376,111 @@ std::mutex audioLock;
 std::unique_ptr<Audio> audio;
 Clock::time_point audioRetry;
 uint32_t failedRate = 0;
+
+struct CleanupItem {
+    std::unique_ptr<Decoder> decoder;
+    OHNativeWindow *window = nullptr;
+    std::unique_ptr<Audio> audio;
+};
+
+// Single FIFO background cleanup worker so ArkTS main-thread calls never block on
+// feeder.join(), OH_VideoDecoder_Stop/Destroy, OH_NativeWindow_DestroyNativeWindow,
+// or OH_AudioRenderer_Stop/Release. FIFO ordering guarantees a detached decoder is
+// destroyed before its native window is released.
+class CleanupQueue {
+public:
+    CleanupQueue() : worker_(&CleanupQueue::run, this) {}
+    ~CleanupQueue() {
+        {
+            std::lock_guard<std::mutex> guard(lock_);
+            shuttingDown_ = true;
+        }
+        cv_.notify_all();
+        if (worker_.joinable()) worker_.join();
+    }
+    void enqueue(CleanupItem item) {
+        if (!item.decoder && !item.window && !item.audio) return;
+        if (item.decoder) item.decoder->wake();
+        if (item.audio) item.audio->stopping.store(true, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> guard(lock_);
+            if (!shuttingDown_) {
+                queue_.push_back(std::move(item));
+                cv_.notify_one();
+                return;
+            }
+        }
+        destroy(std::move(item));
+    }
+    // Called only on background media receive threads before creating a new codec or
+    // audio renderer so previous native handles finish releasing before reuse.
+    void drain() {
+        std::unique_lock<std::mutex> lock(lock_);
+        doneCv_.wait(lock, [&] { return queue_.empty() && !busy_; });
+    }
+private:
+    static void destroy(CleanupItem item) {
+        item.decoder.reset();
+        if (item.window) OH_NativeWindow_DestroyNativeWindow(item.window);
+        item.audio.reset();
+    }
+    void run() {
+        for (;;) {
+            CleanupItem item;
+            {
+                std::unique_lock<std::mutex> lock(lock_);
+                cv_.wait(lock, [&] { return shuttingDown_ || !queue_.empty(); });
+                if (queue_.empty()) {
+                    if (shuttingDown_) return;
+                    continue;
+                }
+                item = std::move(queue_.front());
+                queue_.pop_front();
+                busy_ = true;
+            }
+            destroy(std::move(item));
+            {
+                std::lock_guard<std::mutex> lock(lock_);
+                busy_ = false;
+                if (queue_.empty()) doneCv_.notify_all();
+            }
+        }
+    }
+    std::mutex lock_;
+    std::condition_variable cv_;
+    std::condition_variable doneCv_;
+    std::deque<CleanupItem> queue_;
+    bool busy_ = false;
+    bool shuttingDown_ = false;
+    std::thread worker_;
+};
+
+CleanupQueue &cleanupQueue() {
+    static CleanupQueue instance;
+    return instance;
+}
+
+std::unique_ptr<Decoder> detachDecoderLocked() {
+    videoGeneration.fetch_add(1, std::memory_order_acq_rel);
+    picture.store(false, std::memory_order_release);
+    if (decoder) decoder->stopping.store(true, std::memory_order_release);
+    return std::move(decoder);
+}
+
+CleanupItem detachWindowLocked() {
+    CleanupItem item;
+    item.decoder = detachDecoderLocked();
+    item.window = window;
+    window = nullptr;
+    currentSurfaceId = 0;
+    return item;
+}
+
+std::unique_ptr<Audio> detachAudioLocked() {
+    audioGeneration.fetch_add(1, std::memory_order_acq_rel);
+    if (audio) audio->stopping.store(true, std::memory_order_release);
+    return std::move(audio);
+}
 }
 
 int32_t takeRateCorrection() { return rateCorrection.exchange(0); }
@@ -359,121 +488,232 @@ void begin(uint64_t token) {
     end();
     ohos_set_hevc_supported(
         OH_AVCodec_GetCapabilityByCategory(OH_AVCODEC_MIMETYPE_VIDEO_HEVC, false, HARDWARE) != nullptr);
-    paused = false;
-    active = token;
+    paused.store(false, std::memory_order_release);
+    active.store(token, std::memory_order_release);
 }
 void end() {
-    active = 0;
+    active.store(0, std::memory_order_release);
+    CleanupItem item;
     {
         std::lock_guard<std::mutex> guard(videoLock);
-        clearWindow();
+        item = detachWindowLocked();
         rejectedHevc = false;
         lastRequest = {};
     }
-    std::lock_guard<std::mutex> guard(audioLock);
-    audio.reset();
-    rateCorrection.store(0);
-    failedRate = 0;
-    audioRetry = {};
+    {
+        std::lock_guard<std::mutex> guard(audioLock);
+        item.audio = detachAudioLocked();
+        rateCorrection.store(0, std::memory_order_release);
+        failedRate = 0;
+        audioRetry = {};
+    }
+    cleanupQueue().enqueue(std::move(item));
 }
-bool hasPicture() { return active && !paused && picture; }
+bool hasPicture() {
+    return active.load(std::memory_order_acquire) != 0 &&
+           !paused.load(std::memory_order_acquire) &&
+           picture.load(std::memory_order_acquire);
+}
 void pause(bool away) {
-    paused = away;
+    paused.store(away, std::memory_order_release);
     if (away) {
+        CleanupItem item;
         {
             std::lock_guard<std::mutex> guard(videoLock);
-            decoder.reset();
+            item.decoder = detachDecoderLocked();
+            lastRequest = {};
         }
-        std::lock_guard<std::mutex> guard(audioLock);
-        audio.reset();
+        {
+            std::lock_guard<std::mutex> guard(audioLock);
+            item.audio = detachAudioLocked();
+        }
+        cleanupQueue().enqueue(std::move(item));
+        return;
     }
+    bool requestKey = false;
+    {
+        std::lock_guard<std::mutex> guard(videoLock);
+        lastRequest = {};
+        requestKey = active.load(std::memory_order_acquire) != 0 && window != nullptr;
+    }
+    if (requestKey) rc_request_keyframe();
 }
 void surface(uint64_t id) {
-    std::unique_lock<std::mutex> guard(videoLock);
-    if (!id || !active) {
-        clearWindow();
-        return;
+    CleanupItem oldItem;
+    bool unavailable = false;
+    bool requestKey = false;
+    uint64_t notifyToken = 0;
+    {
+        std::lock_guard<std::mutex> guard(videoLock);
+        const uint64_t tok = active.load(std::memory_order_acquire);
+        if (!id || !tok) {
+            oldItem = detachWindowLocked();
+            lastRequest = {};
+        } else if (id == currentSurfaceId && window) {
+            return;
+        } else {
+            oldItem = detachWindowLocked();
+            lastRequest = {};
+            if (OH_NativeWindow_CreateNativeWindowFromSurfaceId(id, &window) != 0 || !window) {
+                unavailable = true;
+                notifyToken = tok;
+            } else {
+                currentSurfaceId = id;
+                requestKey = !paused.load(std::memory_order_acquire);
+            }
+        }
     }
-    if (id == currentSurfaceId && window) return;
-    clearWindow();
-    if (OH_NativeWindow_CreateNativeWindowFromSurfaceId(id, &window) != 0 || !window) {
-        notify(active, "Video surface unavailable");
-        return;
+    cleanupQueue().enqueue(std::move(oldItem));
+    if (unavailable) {
+        notify(notifyToken, "Video surface unavailable");
+    } else if (requestKey) {
+        rc_request_keyframe();
     }
-    currentSurfaceId = id;
-    guard.unlock();
-    rc_request_keyframe();
 }
 void detachSurface(uint64_t id) {
-    std::lock_guard<std::mutex> guard(videoLock);
-    if (!id || id == currentSurfaceId) clearWindow();
+    CleanupItem oldItem;
+    {
+        std::lock_guard<std::mutex> guard(videoLock);
+        if (!id || id == currentSurfaceId) {
+            oldItem = detachWindowLocked();
+            lastRequest = {};
+        }
+    }
+    cleanupQueue().enqueue(std::move(oldItem));
 }
 void video(void*, uint64_t token, int32_t kind, bool key, int32_t w, int32_t h, int64_t pts,
            const uint8_t *data, size_t len) {
     std::unique_lock<std::mutex> guard(videoLock);
-    if (!active || token != active || paused || !window || !len || w <= 0 || h <= 0 ||
+    if (!active.load(std::memory_order_acquire) || token != active.load(std::memory_order_acquire) ||
+        paused.load(std::memory_order_acquire) || !window || !len || w <= 0 || h <= 0 ||
         w > 16384 || h > 16384 || (kind == 1 && rejectedHevc)) return;
-    if (decoder && decoder->failed) {
-        decoder.reset();
+    if (decoder && decoder->failed.load(std::memory_order_acquire)) {
+        CleanupItem oldItem;
+        oldItem.decoder = detachDecoderLocked();
         if (kind == 1) {
             rejectedHevc = true;
             guard.unlock();
+            cleanupQueue().enqueue(std::move(oldItem));
             if (ohos_fallback_to_h264(token)) notify(token, "Switching to H.264");
             return;
         }
+        guard.unlock();
+        cleanupQueue().enqueue(std::move(oldItem));
         if (!key) notify(token, "Video decoder failed. Requesting a new keyframe.");
+        guard.lock();
+        if (!active.load(std::memory_order_acquire) || token != active.load(std::memory_order_acquire) ||
+            paused.load(std::memory_order_acquire) || !window || (kind == 1 && rejectedHevc)) return;
     }
-    if (decoder && (decoder->kind != kind || decoder->width != w || decoder->height != h)) decoder.reset();
+    if (decoder && (decoder->kind != kind || decoder->width != w || decoder->height != h)) {
+        CleanupItem oldItem;
+        oldItem.decoder = detachDecoderLocked();
+        guard.unlock();
+        cleanupQueue().enqueue(std::move(oldItem));
+        guard.lock();
+        if (!active.load(std::memory_order_acquire) || token != active.load(std::memory_order_acquire) ||
+            paused.load(std::memory_order_acquire) || !window || (kind == 1 && rejectedHevc)) return;
+    }
     if (!decoder && key) {
-        decoder = std::make_unique<Decoder>(kind, w, h);
-        if (!decoder->start(window)) decoder->failed = true;
+        // Ensure any asynchronously detached decoder finishes stopping before binding
+        // a new hardware decoder to the surface.
+        guard.unlock();
+        cleanupQueue().drain();
+        guard.lock();
+        if (!active.load(std::memory_order_acquire) || token != active.load(std::memory_order_acquire) ||
+            paused.load(std::memory_order_acquire) || !window || (kind == 1 && rejectedHevc)) return;
+        if (!decoder) {
+            const uint64_t gen = videoGeneration.load(std::memory_order_acquire);
+            decoder = std::make_unique<Decoder>(gen, kind, w, h);
+            if (!decoder->start(window)) decoder->failed.store(true, std::memory_order_release);
+        }
     }
-    if (decoder && !decoder->failed && (!decoder->needKey || key)) {
+    if (decoder && !decoder->failed.load(std::memory_order_acquire) && (!decoder->needKey || key)) {
         decoder->submit(key, pts, data, len);
     }
-    if (decoder && decoder->failed) {
-        decoder.reset();
+    if (decoder && decoder->failed.load(std::memory_order_acquire)) {
+        CleanupItem oldItem;
+        oldItem.decoder = detachDecoderLocked();
         if (kind == 1) {
             rejectedHevc = true;
             guard.unlock();
+            cleanupQueue().enqueue(std::move(oldItem));
             if (ohos_fallback_to_h264(token)) notify(token, "Switching to H.264");
             return;
         }
+        guard.unlock();
+        cleanupQueue().enqueue(std::move(oldItem));
         notify(token, "Video decoder failed. Requesting a new keyframe.");
+        guard.lock();
+        if (!active.load(std::memory_order_acquire) || token != active.load(std::memory_order_acquire) ||
+            paused.load(std::memory_order_acquire)) return;
     }
     if ((!decoder || decoder->needKey) && Clock::now() - lastRequest > 500ms) {
         lastRequest = Clock::now();
         guard.unlock();
-        if (token == active && !paused) rc_request_keyframe();
+        if (token == active.load(std::memory_order_acquire) && !paused.load(std::memory_order_acquire)) {
+            rc_request_keyframe();
+        }
     }
 }
 void pcm(void*, uint64_t token, uint32_t rate, uint8_t channels, const int16_t *data, size_t frames) {
-    std::lock_guard<std::mutex> guard(audioLock);
-    if (!active || token != active || paused || rate < 8000 || rate > 96000 ||
+    std::unique_lock<std::mutex> guard(audioLock);
+    if (!active.load(std::memory_order_acquire) || token != active.load(std::memory_order_acquire) ||
+        paused.load(std::memory_order_acquire) || rate < 8000 || rate > 96000 ||
         channels < 1 || channels > 2 || (rate == failedRate && Clock::now() < audioRetry)) return;
-    if (audio && audio->needsRecreate) {
-        audio.reset();
-    } else if (audio && audio->needsRestart.exchange(false)) {
-        if (OH_AudioRenderer_Start(audio->renderer) != AUDIOSTREAM_SUCCESS) audio.reset();
+    CleanupItem oldItem;
+    if (audio && audio->needsRecreate.load(std::memory_order_acquire)) {
+        oldItem.audio = detachAudioLocked();
+    } else if (audio && audio->needsRestart.exchange(false, std::memory_order_acq_rel)) {
+        if (OH_AudioRenderer_Start(audio->renderer) != AUDIOSTREAM_SUCCESS) {
+            oldItem.audio = detachAudioLocked();
+        }
     } else if (audio) {
         OH_AudioStream_State state = AUDIOSTREAM_STATE_RUNNING;
         if (OH_AudioRenderer_GetCurrentState(audio->renderer, &state) == AUDIOSTREAM_SUCCESS &&
             (state == AUDIOSTREAM_STATE_STOPPED || state == AUDIOSTREAM_STATE_RELEASED ||
              state == AUDIOSTREAM_STATE_INVALID)) {
-            audio.reset();
+            oldItem.audio = detachAudioLocked();
         }
     }
     if (!audio || audio->rate != rate || audio->channels != channels) {
-        audio.reset();
-        audio = std::make_unique<Audio>(rate, channels);
-        if (!audio->start()) {
-            audio.reset();
-            failedRate = rate;
-            audioRetry = Clock::now() + 5s;
-            notify(token, "Audio playback unavailable");
-            return;
+        if (audio) oldItem.audio = detachAudioLocked();
+        guard.unlock();
+        cleanupQueue().enqueue(std::move(oldItem));
+        cleanupQueue().drain();
+        guard.lock();
+        if (!active.load(std::memory_order_acquire) || token != active.load(std::memory_order_acquire) ||
+            paused.load(std::memory_order_acquire) || (rate == failedRate && Clock::now() < audioRetry)) return;
+        if (!audio || audio->rate != rate || audio->channels != channels) {
+            CleanupItem replaced;
+            if (audio) replaced.audio = detachAudioLocked();
+            if (replaced.audio) {
+                guard.unlock();
+                cleanupQueue().enqueue(std::move(replaced));
+                cleanupQueue().drain();
+                guard.lock();
+                if (!active.load(std::memory_order_acquire) || token != active.load(std::memory_order_acquire) ||
+                    paused.load(std::memory_order_acquire)) return;
+            }
+            const uint64_t gen = audioGeneration.load(std::memory_order_acquire);
+            audio = std::make_unique<Audio>(gen, rate, channels);
+            if (!audio->start()) {
+                CleanupItem failedItem;
+                failedItem.audio = detachAudioLocked();
+                failedRate = rate;
+                audioRetry = Clock::now() + 5s;
+                guard.unlock();
+                cleanupQueue().enqueue(std::move(failedItem));
+                notify(token, "Audio playback unavailable");
+                return;
+            }
+            failedRate = 0;
         }
-        failedRate = 0;
+    } else if (oldItem.audio) {
+        guard.unlock();
+        cleanupQueue().enqueue(std::move(oldItem));
+        guard.lock();
+        if (!audio || !active.load(std::memory_order_acquire) ||
+            token != active.load(std::memory_order_acquire) || paused.load(std::memory_order_acquire)) return;
     }
     audio->write(reinterpret_cast<const uint8_t*>(data), frames * channels * 2);
 }

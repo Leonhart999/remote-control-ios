@@ -39,8 +39,9 @@ import {
   writeLocalClipboardPng,
   writeLocalClipboardText,
 } from '../Services';
+import { bannerTransition, collapseTransition, springSnappy } from '../Motion';
 import { localizeNativeMessage, RcStrings, stringsFor } from '../Strings';
-import { DarkRcPalette } from '../Theme';
+import { DarkRcPalette, RcRadius, RcShadow, surfaceBannerBg, surfaceCardBg } from '../Theme';
 import { copyPlainText } from '../UiHelpers';
 import { StatusDot } from './AmbientBackdrop';
 import { abilityAccessCtrl, common } from '@kit.AbilityKit';
@@ -98,16 +99,12 @@ export struct Session {
   registerBackHandler: (fn: (() => boolean) | null) => void = () => {};
 
   @State private viewMode: 'hub' | 'fullscreen' = 'hub';
+  @State private sessionPhase: string = 'connecting';
   @State private status: string = '';
   @State private notice: string = '';
   @State private connected: boolean = false;
   @State private hasPicture: boolean = false;
   @State private aspect: number = 16 / 9;
-  @State private cursorX: number = -1;
-  @State private cursorY: number = -1;
-  @State private cursorHidden: boolean = false;
-  @State private cursorUseId: number = 0;
-  @State private cursorRevision: number = 0;
   @State private monitors: Monitor[] = [];
   @State private currentMonitor: number = 0;
   @State private windows: RunningWindowItem[] = [];
@@ -116,6 +113,10 @@ export struct Session {
   @State private vdisplayPref: VdisplayPref = defaultVdisplayPref();
   @State private quality: QualityPrefs = defaultQualityPrefs();
   @State private stats: LiveStats = { fps: 0, kbps: 0, rttMs: 0, pathKind: '' };
+  @State private encoder: string = '';
+  @State private streamFps: number = 0;
+  @State private maxKbps: number = 0;
+  @State private routeRelayOnly: boolean = false;
   @State private hintCode: number = 0;
   @State private hostMac: boolean = false;
   @State private vdriverStatus: number = VDRIVER_NOT_INSTALLED;
@@ -126,6 +127,9 @@ export struct Session {
   @State private nativeMultiTouch: boolean = false;
   @State private relativeMouse: boolean = false;
   @State private gamepadDriverStatus: number = GDRIVER_UNKNOWN;
+  @State private gamepadDriverError: string = '';
+  @State private topBarCollapsed: boolean = false;
+  @State private disconnectArmed: boolean = false;
 
   // Controls & Overlays
   @State private touchMode: TouchMode = 'trackpad';
@@ -154,6 +158,21 @@ export struct Session {
 
   @State private phoneSpec: PhoneDisplaySpec = { width: 1920, height: 1080, hz: 60 };
 
+  // Cursor state is decoupled via AppStorage ('rcCursor*') so 40ms polls do not rebuild Session.
+  private cursorX: number = -1;
+  private cursorY: number = -1;
+  private cursorHidden: boolean = false;
+  private cursorUseId: number = 0;
+  private cursorRevision: number = 0;
+  private cursorRevTimer: number = -1;
+  private capsuleCollapseTimer: number = -1;
+  private disconnectArmTimer: number = -1;
+  private lastBackSwipeMs: number = 0;
+  private lastMonitorsJson: string = '';
+  private lastWindowsJson: string = '';
+  private lastAudioJson: string = '';
+  private lastVdisplayPrefJson: string = '';
+
   private appIcons: Map<string, image.PixelMap> = new Map<string, image.PixelMap>();
   private windowThumbs: Map<string, image.PixelMap> = new Map<string, image.PixelMap>();
   private cursorBitmaps: Map<number, image.PixelMap> = new Map<number, image.PixelMap>();
@@ -167,6 +186,10 @@ export struct Session {
   private autoUnlockAttempted: boolean = false;
   @StorageProp('liveGlass') private liveGlass: boolean = true;
   @StorageProp('verifyUnlock') private verifyUnlock: boolean = false;
+  @StorageProp('rcSafeTop') private safeTop: number = 0;
+  @StorageProp('rcSafeLeft') private safeLeft: number = 0;
+  @StorageProp('rcSafeRight') private safeRight: number = 0;
+  @StorageProp('rcSafeBottom') private safeBottom: number = 0;
   private localAuth: LocalAuth = new LocalAuth();
   private localAuthInFlight: boolean = false;
   private sessionWindow: InputWindow = new InputWindow();
@@ -190,9 +213,14 @@ export struct Session {
   }
 
   aboutToAppear(): void {
+    AppStorage.setOrCreate<number>('rcCursorX', -1);
+    AppStorage.setOrCreate<number>('rcCursorY', -1);
+    AppStorage.setOrCreate<boolean>('rcCursorHidden', false);
+    AppStorage.setOrCreate<number>('rcCursorUseId', 0);
+    AppStorage.setOrCreate<number>('rcCursorRevision', 0);
     this.touchMode = this.defaultTouchMode;
     this.clipDeduper.enabled = this.autoClipboardSync;
-    this.status = this.s().sessionConnecting;
+    this.status = this.s().sessionPhaseConnecting;
     this.loadPhoneSpec();
     this.sessionWindow.watch(this.getUIContext().getWindowName(), (active: boolean) => {
       if (this.disposed) return;
@@ -228,6 +256,10 @@ export struct Session {
     clearTimeout(this.noticeTimer);
     clearTimeout(this.assetRevTimer);
     this.assetRevTimer = -1;
+    clearTimeout(this.cursorRevTimer);
+    this.cursorRevTimer = -1;
+    this.cancelCapsuleCollapse();
+    this.cancelDisconnectArm();
     core.setWatchWindows(0);
     this.setKeepScreenOn(false);
     this.applyOrientation('auto', true);
@@ -238,12 +270,15 @@ export struct Session {
   private requestClose(message: string): void {
     if (this.closing || this.disposed) return;
     this.closing = true;
+    this.cancelDisconnectArm();
+    this.cancelCapsuleCollapse();
     this.close(message);
   }
 
   private handleBackPress(): boolean {
     if (this.showControlCenter) {
       this.showControlCenter = false;
+      this.scheduleCapsuleCollapse();
       return true;
     }
     if (this.remoteLocked && this.canRemoteUnlock && !this.unlockDismissed) {
@@ -263,6 +298,13 @@ export struct Session {
       return true;
     }
     if (this.viewMode === 'fullscreen') {
+      const now = Date.now();
+      if (now - this.lastBackSwipeMs > 2000) {
+        this.lastBackSwipeMs = now;
+        this.showNotice(this.s().sessionSwipeBackToHubAgain);
+        return true;
+      }
+      this.lastBackSwipeMs = 0;
       this.backToHub();
       return true;
     }
@@ -400,6 +442,127 @@ export struct Session {
     }, 32);
   }
 
+  private scheduleCursorRevision(): void {
+    if (this.disposed || this.cursorRevTimer !== -1) return;
+    this.cursorRevTimer = setTimeout(() => {
+      this.cursorRevTimer = -1;
+      if (!this.disposed) {
+        this.cursorRevision += 1;
+        AppStorage.setOrCreate<number>('rcCursorRevision', this.cursorRevision);
+      }
+    }, 24);
+  }
+
+  private cancelCapsuleCollapse(): void {
+    if (this.capsuleCollapseTimer !== -1) {
+      clearTimeout(this.capsuleCollapseTimer);
+      this.capsuleCollapseTimer = -1;
+    }
+  }
+
+  private scheduleCapsuleCollapse(): void {
+    this.cancelCapsuleCollapse();
+    if (
+      this.disposed ||
+      this.viewMode !== 'fullscreen' ||
+      !this.connected ||
+      !this.hasPicture ||
+      this.showControlCenter ||
+      this.showKeyBar ||
+      this.disconnectArmed ||
+      this.incomingClipboard.length > 0
+    ) {
+      return;
+    }
+    this.capsuleCollapseTimer = setTimeout(() => {
+      this.capsuleCollapseTimer = -1;
+      if (
+        !this.disposed &&
+        this.viewMode === 'fullscreen' &&
+        this.connected &&
+        this.hasPicture &&
+        !this.showControlCenter &&
+        !this.showKeyBar &&
+        !this.disconnectArmed &&
+        this.incomingClipboard.length === 0
+      ) {
+        animateTo({ curve: springSnappy() }, () => {
+          this.topBarCollapsed = true;
+        });
+      }
+    }, 4000);
+  }
+
+  private expandTopBar(autoCollapse: boolean = true): void {
+    this.cancelCapsuleCollapse();
+    if (this.topBarCollapsed) {
+      animateTo({ curve: springSnappy() }, () => {
+        this.topBarCollapsed = false;
+      });
+    }
+    if (autoCollapse) {
+      this.scheduleCapsuleCollapse();
+    }
+  }
+
+  private collapseTopBarNow(): void {
+    this.cancelCapsuleCollapse();
+    this.cancelDisconnectArm();
+    animateTo({ curve: springSnappy() }, () => {
+      this.topBarCollapsed = true;
+    });
+  }
+
+  private cancelDisconnectArm(): void {
+    if (this.disconnectArmTimer !== -1) {
+      clearTimeout(this.disconnectArmTimer);
+      this.disconnectArmTimer = -1;
+    }
+    if (this.disconnectArmed) {
+      this.disconnectArmed = false;
+    }
+  }
+
+  private onDisconnectTap(): void {
+    if (this.disconnectArmed) {
+      this.cancelDisconnectArm();
+      this.requestClose('');
+      return;
+    }
+    triggerHaptic(this.feedbackPrefs.uiHaptic, false);
+    this.disconnectArmed = true;
+    this.cancelCapsuleCollapse();
+    this.showNotice(this.s().sessionDisconnectConfirm);
+    this.disconnectArmTimer = setTimeout(() => {
+      this.disconnectArmTimer = -1;
+      if (!this.disposed) {
+        this.disconnectArmed = false;
+        this.scheduleCapsuleCollapse();
+      }
+    }, 2800);
+  }
+
+  private phaseLabel(): string {
+    if (this.sessionPhase === 'waiting_consent') return this.s().sessionPhaseWaitingConsent;
+    if (this.sessionPhase === 'paused') return this.s().sessionPhasePaused;
+    if (this.sessionPhase === 'connected') {
+      return this.hasPicture ? '' : this.s().sessionPhaseWaitingFrame;
+    }
+    return this.s().sessionPhaseConnecting;
+  }
+
+  private hudSummary(): string {
+    const parts: string[] = [
+      `${this.stats.fps} fps`,
+      `${(this.stats.kbps / 1000).toFixed(1)} Mbps`,
+      `${this.stats.rttMs} ms`,
+      this.stats.pathKind || '—',
+    ];
+    if (this.encoder.length > 0) parts.push(this.encoder);
+    if (this.routeRelayOnly) parts.push(this.s().ccRelayOnlyActive);
+    return parts.join(' · ');
+  }
+
   private syncStatsIfChanged(next: LiveStats): void {
     if (
       this.stats.fps !== next.fps ||
@@ -504,6 +667,9 @@ export struct Session {
     triggerHaptic(this.feedbackPrefs.uiHaptic, false);
     core.confirmInitialDisplay();
     core.setWatchWindows(0);
+    this.cancelDisconnectArm();
+    this.lastBackSwipeMs = 0;
+    this.topBarCollapsed = false;
     this.viewMode = 'fullscreen';
     if (this.quality.showStatsHud) {
       this.syncStatsIfChanged(this.latestStats);
@@ -512,11 +678,16 @@ export struct Session {
     if (this.autoClipboardSync) {
       this.pushLocalClipboard(false);
     }
+    this.scheduleCapsuleCollapse();
   }
 
   private backToHub(): void {
     this.preview.close();
     this.stopMic();
+    this.cancelCapsuleCollapse();
+    this.cancelDisconnectArm();
+    this.lastBackSwipeMs = 0;
+    this.topBarCollapsed = false;
     triggerHaptic(this.feedbackPrefs.uiHaptic, false);
     core.release();
     this.showControlCenter = false;
@@ -702,13 +873,20 @@ export struct Session {
       if (this.hasPicture && !update.hasPicture) {
         this.resetKeyboard();
         this.stopMic();
+        this.expandTopBar(false);
         core.release();
       }
       if (this.hasPicture !== update.hasPicture) {
         this.hasPicture = update.hasPicture;
+        if (this.hasPicture && this.connected && this.viewMode === 'fullscreen') {
+          this.scheduleCapsuleCollapse();
+        }
       }
 
       if (update.state) {
+        if (this.sessionPhase !== update.state) {
+          this.sessionPhase = update.state;
+        }
         const nextConnected = update.state === 'connected';
         if (!nextConnected) {
           this.resetKeyboard();
@@ -718,15 +896,19 @@ export struct Session {
           this.localAuth.cancel();
           this.clearPendingUnlock();
           this.unlockSecret = '';
+          this.expandTopBar(false);
           core.release();
         }
         if (this.connected !== nextConnected) {
           this.connected = nextConnected;
           this.onConnected(nextConnected);
+          if (nextConnected && this.hasPicture && this.viewMode === 'fullscreen') {
+            this.scheduleCapsuleCollapse();
+          }
         }
         const nextStatus = update.message
           ? localizeNativeMessage(this.s(), update.message)
-          : (nextConnected ? '' : update.state);
+          : this.phaseLabel();
         if (this.status !== nextStatus) {
           this.status = nextStatus;
         }
@@ -741,14 +923,22 @@ export struct Session {
       }
 
       if (update.cursorX !== undefined && update.cursorY !== undefined) {
-        if (this.cursorX !== update.cursorX) this.cursorX = update.cursorX;
-        if (this.cursorY !== update.cursorY) this.cursorY = update.cursorY;
+        if (this.cursorX !== update.cursorX) {
+          this.cursorX = update.cursorX;
+          AppStorage.setOrCreate<number>('rcCursorX', update.cursorX);
+        }
+        if (this.cursorY !== update.cursorY) {
+          this.cursorY = update.cursorY;
+          AppStorage.setOrCreate<number>('rcCursorY', update.cursorY);
+        }
       }
       if (update.cursorHidden !== undefined && this.cursorHidden !== update.cursorHidden) {
         this.cursorHidden = update.cursorHidden;
+        AppStorage.setOrCreate<boolean>('rcCursorHidden', update.cursorHidden);
       }
       if (update.cursorUse !== undefined && this.cursorUseId !== update.cursorUse) {
         this.cursorUseId = update.cursorUse;
+        AppStorage.setOrCreate<number>('rcCursorUseId', update.cursorUse);
       }
 
       if (update.cursorShapes && update.cursorShapes.length > 0) {
@@ -795,20 +985,24 @@ export struct Session {
               }
               if (!evicted) break;
             }
-            this.cursorRevision += 1;
+            this.scheduleCursorRevision();
           });
         }
       }
 
       if (update.monitors) {
-        this.monitors = parseMonitors(update.monitors);
+        if (update.monitors !== this.lastMonitorsJson) {
+          this.lastMonitorsJson = update.monitors;
+          this.monitors = parseMonitors(update.monitors);
+        }
         const nextMonitor = update.current ?? 0;
         if (this.currentMonitor !== nextMonitor) {
           this.resetKeyboard();
           this.currentMonitor = nextMonitor;
         }
       }
-      if (update.windows) {
+      if (update.windows && update.windows !== this.lastWindowsJson) {
+        this.lastWindowsJson = update.windows;
         const parsed = parseWindows(update.windows);
         const shown = this.windows.map((w: RunningWindowItem) => w.hwnd);
         this.windows = keepCardOrder(shown, parsed);
@@ -899,11 +1093,29 @@ export struct Session {
           this.syncStatsIfChanged(nextStats);
         }
       }
+      if (update.encoder !== undefined && this.encoder !== update.encoder) {
+        this.encoder = update.encoder;
+      }
+      if (update.streamFps !== undefined && this.streamFps !== update.streamFps) {
+        this.streamFps = update.streamFps;
+      }
+      if (update.maxKbps !== undefined && this.maxKbps !== update.maxKbps) {
+        this.maxKbps = update.maxKbps;
+      }
+      if (update.routeRelayOnly !== undefined && this.routeRelayOnly !== update.routeRelayOnly) {
+        this.routeRelayOnly = update.routeRelayOnly;
+      }
       if (update.hint && this.hintCode !== update.hint.code) {
         this.hintCode = update.hint.code;
       }
-      if (update.audio) this.audio = parseAudioState(update.audio);
-      if (update.vdisplayPref) this.vdisplayPref = parseVdisplayPref(update.vdisplayPref);
+      if (update.audio && update.audio !== this.lastAudioJson) {
+        this.lastAudioJson = update.audio;
+        this.audio = parseAudioState(update.audio);
+      }
+      if (update.vdisplayPref && update.vdisplayPref !== this.lastVdisplayPrefJson) {
+        this.lastVdisplayPrefJson = update.vdisplayPref;
+        this.vdisplayPref = parseVdisplayPref(update.vdisplayPref);
+      }
       if (update.vdriverStatus) {
         if (this.vdriverStatus !== update.vdriverStatus.status) {
           this.vdriverStatus = update.vdriverStatus.status;
@@ -931,8 +1143,17 @@ export struct Session {
       if (update.relativeMouse !== undefined && this.relativeMouse !== update.relativeMouse) {
         this.relativeMouse = update.relativeMouse;
       }
-      if (update.gamepadDriver && this.gamepadDriverStatus !== update.gamepadDriver.status) {
-        this.gamepadDriverStatus = update.gamepadDriver.status;
+      if (update.gamepadDriver) {
+        if (this.gamepadDriverStatus !== update.gamepadDriver.status) {
+          this.gamepadDriverStatus = update.gamepadDriver.status;
+        }
+        const nextGpErr = update.gamepadDriver.error || '';
+        if (this.gamepadDriverError !== nextGpErr) {
+          this.gamepadDriverError = nextGpErr;
+          if (nextGpErr.length > 0) {
+            this.showNotice(nextGpErr);
+          }
+        }
       }
       if (update.gamepadRumble) {
         const strength = Math.max(update.gamepadRumble.largeMotor, update.gamepadRumble.smallMotor);
@@ -954,10 +1175,23 @@ export struct Session {
         this.applyIme(this.autoIme.receive(update.imeTarget.seq, update.imeTarget.field, Date.now(), this.showKeyBar));
       }
       if (update.unlockResult) {
-        // 主机报告原本就已解锁时，没有验证本次凭据，不能覆盖保险库。
-        this.finishUnlock(update.unlockResult.ok && update.unlockResult.reason === 0);
-        if (update.unlockResult.ok) {
+        // When the host reports already unlocked (reason 1), do not overwrite the vault with unverified credentials.
+        const reason = update.unlockResult.reason;
+        this.finishUnlock(update.unlockResult.ok && reason === 0);
+        if (update.unlockResult.ok && reason === 0) {
           this.showNotice(this.s().unlockSuccess);
+        } else if (reason === 1) {
+          this.showNotice(this.s().unlockAlreadyUnlocked);
+        } else if (reason === 2) {
+          this.showNotice(this.s().unlockDisabled);
+        } else if (reason === 3) {
+          this.showNotice(this.s().unlockRateLimited);
+        } else if (reason === 4) {
+          this.showNotice(this.s().unlockTimeout);
+        } else if (reason === 5) {
+          this.showNotice(this.s().unlockStillLocked);
+        } else if (reason === 6) {
+          this.showNotice(this.s().unlockInvalid);
         } else {
           this.showNotice(this.s().unlockFailed);
         }
@@ -969,6 +1203,7 @@ export struct Session {
           writeLocalClipboardText(update.clipboard);
         } else if (!this.autoClipboardSync && this.incomingClipboard !== update.clipboard) {
           this.incomingClipboard = update.clipboard;
+          this.expandTopBar(false);
         }
       }
       if (this.canSyncClipboard() && update.clipboardImage && update.clipboardImage.byteLength > 0 && this.autoClipboardSync) {
@@ -1021,102 +1256,260 @@ export struct Session {
 
   @Builder
   fullscreenTopBar() {
-    Row({ space: 6 }) {
-      Button(this.s().sessionBackToHub)
-        .height(30)
-        .fontSize(12)
-        .fontWeight(FontWeight.Medium)
-        .fontColor('#F5F5F7')
-        .backgroundColor('#24FFFFFF')
-        .borderRadius(15)
-        .padding({ left: 10, right: 10 })
-        .onClick(() => { this.backToHub(); })
-
-      Row({ space: 6 }) {
-        StatusDot({
-          dotColor: this.connected && this.hasPicture ? DarkRcPalette.green : DarkRcPalette.warn,
-          breathing: !this.connected,
-        })
-        Text(this.hostName)
-          .fontSize(13.5)
-          .fontWeight(FontWeight.Medium)
-          .fontColor('#F5F5F7')
-          .maxLines(1)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
-          .layoutWeight(1)
-      }
-      .layoutWeight(1)
-      .alignItems(VerticalAlign.Center)
-
-      if (this.incomingClipboard.length > 0) {
-        Button(this.s().sessionCopyRemote)
+    Column({ space: 6 }) {
+      if (this.topBarCollapsed) {
+        Row({ space: 8 }) {
+          Row({ space: 6 }) {
+            StatusDot({
+              dotColor: this.connected && this.hasPicture ? DarkRcPalette.green : DarkRcPalette.warn,
+              breathing: !this.connected,
+            })
+            Text(this.hostName)
+              .fontSize(12)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(DarkRcPalette.label)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .constraintSize({ maxWidth: 140 })
+            SymbolGlyph($r('sys.symbol.chevron_down'))
+              .fontSize(11)
+              .fontColor([DarkRcPalette.label2])
+          }
           .height(30)
-          .fontSize(11.5)
-          .fontColor('#141519')
-          .backgroundColor('#30D158')
-          .borderRadius(15)
-          .padding({ left: 10, right: 10 })
-          .onClick(() => { this.copyIncomingClipboard(); })
+          .padding({ left: 12, right: 12 })
+          .borderRadius(RcRadius.pill)
+          .backgroundBlurStyle(this.liveGlass ? BlurStyle.COMPONENT_REGULAR : BlurStyle.NONE, { colorMode: ThemeColorMode.DARK })
+          .backgroundColor(surfaceBannerBg(DarkRcPalette, this.liveGlass))
+          .border({ width: 0.75, color: DarkRcPalette.rimHi })
+          .shadow({ radius: RcShadow.cardRadius, color: DarkRcPalette.shadowColor, offsetY: RcShadow.cardOffsetY })
+          .responseRegion({ x: -8, y: -7, width: '100%', height: 44 })
+          .alignItems(VerticalAlign.Center)
+          .onClick(() => {
+            triggerHaptic(this.feedbackPrefs.uiHaptic, false);
+            this.expandTopBar(true);
+          })
+
+          if (this.remoteLocked && this.canRemoteUnlock && this.unlockDismissed) {
+            Button(this.s().sessionReopenUnlock)
+              .height(30)
+              .fontSize(11.5)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(DarkRcPalette.onPrimary)
+              .backgroundColor(DarkRcPalette.warn)
+              .borderRadius(RcRadius.pill)
+              .padding({ left: 10, right: 10 })
+              .responseRegion({ x: 0, y: -7, width: '100%', height: 44 })
+              .onClick(() => {
+                triggerHaptic(this.feedbackPrefs.uiHaptic, false);
+                this.unlockDismissed = false;
+              })
+          }
+        }
+        .justifyContent(FlexAlign.Center)
+        .transition(collapseTransition())
+      } else {
+        Row({ space: 6 }) {
+          Button(this.s().sessionBackToHub)
+            .height(30)
+            .fontSize(12)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(DarkRcPalette.label)
+            .backgroundColor(DarkRcPalette.navBtnBg)
+            .borderRadius(RcRadius.pill)
+            .padding({ left: 10, right: 10 })
+            .responseRegion({ x: -4, y: -7, width: '100%', height: 44 })
+            .hoverEffect(HoverEffect.Highlight)
+            .onClick(() => { this.backToHub(); })
+
+          Row({ space: 6 }) {
+            StatusDot({
+              dotColor: this.connected && this.hasPicture ? DarkRcPalette.green : DarkRcPalette.warn,
+              breathing: !this.connected,
+            })
+            Text(this.hostName)
+              .fontSize(13)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(DarkRcPalette.label)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .layoutWeight(1)
+          }
+          .layoutWeight(1)
+          .alignItems(VerticalAlign.Center)
+
+          Button(this.touchMode === 'trackpad' ? this.s().touchTrackpad : this.s().touchDirect)
+            .height(30)
+            .fontSize(11.5)
+            .fontColor(DarkRcPalette.label)
+            .backgroundColor(DarkRcPalette.navBtnBg)
+            .borderRadius(RcRadius.pill)
+            .padding({ left: 9, right: 9 })
+            .responseRegion({ x: 0, y: -7, width: '100%', height: 44 })
+            .hoverEffect(HoverEffect.Highlight)
+            .onClick(() => {
+              triggerHaptic(this.feedbackPrefs.uiHaptic, false);
+              this.touchMode = this.touchMode === 'trackpad' ? 'direct' : 'trackpad';
+              this.scheduleCapsuleCollapse();
+            })
+
+          Button(this.s().sessionKeyboard)
+            .height(30)
+            .fontSize(11.5)
+            .fontColor(this.showKeyBar ? DarkRcPalette.onPrimary : DarkRcPalette.label)
+            .backgroundColor(this.showKeyBar ? DarkRcPalette.accent : DarkRcPalette.navBtnBg)
+            .borderRadius(RcRadius.pill)
+            .padding({ left: 9, right: 9 })
+            .responseRegion({ x: 0, y: -7, width: '100%', height: 44 })
+            .hoverEffect(HoverEffect.Highlight)
+            .onClick(() => {
+              triggerHaptic(this.feedbackPrefs.uiHaptic, false);
+              this.autoIme.manual();
+              this.showKeyBar = !this.showKeyBar;
+              if (!this.showKeyBar) {
+                this.showIme = false;
+                this.scheduleCapsuleCollapse();
+              } else {
+                this.cancelCapsuleCollapse();
+              }
+            })
+
+          Button({ type: ButtonType.Circle }) {
+            SymbolGlyph($r('sys.symbol.slider_horizontal_2'))
+              .fontSize(15)
+              .fontColor([DarkRcPalette.label])
+          }
+          .id('open-control-center')
+          .width(30)
+          .height(30)
+          .backgroundColor(DarkRcPalette.navBtnBg)
+          .responseRegion({ x: -7, y: -7, width: 44, height: 44 })
+          .hoverEffect(HoverEffect.Highlight)
+          .onClick(() => {
+            triggerHaptic(this.feedbackPrefs.uiHaptic, false);
+            this.resetKeyboard();
+            this.cancelDisconnectArm();
+            this.cancelCapsuleCollapse();
+            this.showControlCenter = true;
+          })
+
+          Button({ type: ButtonType.Circle }) {
+            SymbolGlyph($r('sys.symbol.chevron_up'))
+              .fontSize(12)
+              .fontColor([DarkRcPalette.label2])
+          }
+          .width(28)
+          .height(28)
+          .backgroundColor(DarkRcPalette.navBtnBg)
+          .responseRegion({ x: -8, y: -8, width: 44, height: 44 })
+          .hoverEffect(HoverEffect.Highlight)
+          .onClick(() => {
+            triggerHaptic(this.feedbackPrefs.uiHaptic, false);
+            this.collapseTopBarNow();
+          })
+
+          Divider()
+            .vertical(true)
+            .height(16)
+            .strokeWidth(0.75)
+            .color(DarkRcPalette.rimHi)
+            .margin({ left: 2, right: 2 })
+
+          Button({ type: ButtonType.Circle }) {
+            SymbolGlyph($r('sys.symbol.xmark'))
+              .fontSize(12)
+              .fontColor([this.disconnectArmed ? Color.White : DarkRcPalette.redText])
+          }
+          .id('disconnect')
+          .width(30)
+          .height(30)
+          .backgroundColor(this.disconnectArmed ? DarkRcPalette.red : DarkRcPalette.redTint)
+          .border({ width: this.disconnectArmed ? 1 : 0, color: '#66FFFFFF' })
+          .responseRegion({ x: -7, y: -7, width: 44, height: 44 })
+          .hoverEffect(HoverEffect.Highlight)
+          .onClick(() => { this.onDisconnectTap(); })
+        }
+        .width('100%')
+        .constraintSize({ maxWidth: 680 })
+        .padding({ left: 8, right: 8, top: 6, bottom: 6 })
+        .borderRadius(RcRadius.cardLarge)
+        .backgroundBlurStyle(this.liveGlass ? BlurStyle.COMPONENT_REGULAR : BlurStyle.NONE, { colorMode: ThemeColorMode.DARK })
+        .backgroundColor(surfaceBannerBg(DarkRcPalette, this.liveGlass))
+        .border({ width: 0.75, color: DarkRcPalette.rimHi })
+        .shadow({ radius: RcShadow.floatingRadius, color: DarkRcPalette.shadowStrong, offsetY: RcShadow.floatingOffsetY })
+        .alignItems(VerticalAlign.Center)
+        .transition(bannerTransition())
+
+        if ((this.remoteLocked && this.canRemoteUnlock && this.unlockDismissed) || this.incomingClipboard.length > 0) {
+          Row({ space: 8 }) {
+            if (this.remoteLocked && this.canRemoteUnlock && this.unlockDismissed) {
+              Button(this.s().sessionReopenUnlock)
+                .height(30)
+                .fontSize(11.5)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(DarkRcPalette.onPrimary)
+                .backgroundColor(DarkRcPalette.warn)
+                .borderRadius(RcRadius.pill)
+                .padding({ left: 12, right: 12 })
+                .responseRegion({ x: 0, y: -7, width: '100%', height: 44 })
+                .onClick(() => {
+                  triggerHaptic(this.feedbackPrefs.uiHaptic, false);
+                  this.unlockDismissed = false;
+                })
+            }
+            if (this.incomingClipboard.length > 0) {
+              Button(this.s().sessionCopyRemote)
+                .height(30)
+                .fontSize(11.5)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(DarkRcPalette.onPrimary)
+                .backgroundColor(DarkRcPalette.green)
+                .borderRadius(RcRadius.pill)
+                .padding({ left: 12, right: 12 })
+                .responseRegion({ x: 0, y: -7, width: '100%', height: 44 })
+                .onClick(() => { this.copyIncomingClipboard(); })
+            }
+          }
+          .justifyContent(FlexAlign.Center)
+          .transition(bannerTransition())
+        }
       }
 
-      Button(this.touchMode === 'trackpad' ? this.s().touchTrackpad : this.s().touchDirect)
-        .height(30)
-        .fontSize(11.5)
-        .fontColor('#F5F5F7')
-        .backgroundColor('#24FFFFFF')
-        .borderRadius(15)
-        .padding({ left: 9, right: 9 })
-        .onClick(() => {
-          triggerHaptic(this.feedbackPrefs.uiHaptic, false);
-          this.touchMode = this.touchMode === 'trackpad' ? 'direct' : 'trackpad';
-        })
-
-      Button(this.s().sessionKeyboard)
-        .height(30)
-        .fontSize(11.5)
-        .fontColor(this.showKeyBar ? '#141519' : '#F5F5F7')
-        .backgroundColor(this.showKeyBar ? '#F5F5F7' : '#24FFFFFF')
-        .borderRadius(15)
-        .padding({ left: 9, right: 9 })
-        .onClick(() => {
-          triggerHaptic(this.feedbackPrefs.uiHaptic, false);
-          this.autoIme.manual();
-          this.showKeyBar = !this.showKeyBar;
-          if (!this.showKeyBar) this.showIme = false;
-        })
-
-      Button({ type: ButtonType.Circle }) {
-        SymbolGlyph($r('sys.symbol.slider_horizontal_2'))
-          .fontSize(15)
-          .fontColor(['#F5F5F7'])
-      }
-      .id('open-control-center')
-      .width(30)
-      .height(30)
-      .backgroundColor('#24FFFFFF')
-      .onClick(() => {
-        triggerHaptic(this.feedbackPrefs.uiHaptic, false);
-        this.resetKeyboard();
-        this.showControlCenter = true;
-      })
-
-      Button({ type: ButtonType.Circle }) {
-        SymbolGlyph($r('sys.symbol.xmark'))
+      if (this.notice.length > 0 || this.status.length > 0 || (this.connected && !this.hasPicture)) {
+        Text(this.notice || this.status || this.s().sessionPhaseWaitingFrame)
+          .fontColor(DarkRcPalette.label)
           .fontSize(12)
-          .fontColor(['#FF6961'])
+          .maxLines(2)
+          .textAlign(TextAlign.Center)
+          .constraintSize({ maxWidth: 460 })
+          .padding({ left: 12, right: 12, top: 6, bottom: 6 })
+          .borderRadius(RcRadius.pill)
+          .backgroundBlurStyle(this.liveGlass ? BlurStyle.COMPONENT_REGULAR : BlurStyle.NONE, { colorMode: ThemeColorMode.DARK })
+          .backgroundColor(surfaceBannerBg(DarkRcPalette, this.liveGlass))
+          .border({ width: 0.5, color: DarkRcPalette.rimLo })
+          .transition(bannerTransition())
+          .hitTestBehavior(HitTestMode.None)
       }
-      .id('disconnect')
-      .width(30)
-      .height(30)
-      .backgroundColor('#33FF453A')
-      .onClick(() => { this.requestClose(''); })
+
+      if (this.hintMessage().length > 0) {
+        Text(this.hintMessage())
+          .fontColor(DarkRcPalette.warnText)
+          .fontSize(12)
+          .maxLines(2)
+          .textAlign(TextAlign.Center)
+          .constraintSize({ maxWidth: 460 })
+          .padding({ left: 12, right: 12, top: 6, bottom: 6 })
+          .borderRadius(RcRadius.pill)
+          .backgroundColor(DarkRcPalette.askBg)
+          .border({ width: 0.5, color: DarkRcPalette.askTileBorder })
+          .transition(bannerTransition())
+          .hitTestBehavior(HitTestMode.None)
+      }
     }
     .width('100%')
-    .padding({ left: 10, right: 10, top: 6, bottom: 6 })
-    .backgroundBlurStyle(this.liveGlass ? BlurStyle.COMPONENT_REGULAR : BlurStyle.NONE, { colorMode: ThemeColorMode.DARK })
-    .backgroundColor(this.liveGlass ? '#AA12141C' : '#FF12141C')
-    .border({ width: { bottom: 0.5 }, color: '#22FFFFFF' })
-    .alignItems(VerticalAlign.Center)
+    .padding({ left: 10 + this.safeLeft, right: 10 + this.safeRight, top: 6 + this.safeTop })
+    .alignItems(HorizontalAlign.Center)
+    .hitTestBehavior(HitTestMode.Transparent)
+    .zIndex(10)
   }
 
   @Builder
@@ -1125,97 +1518,119 @@ export struct Session {
       Column()
         .width('100%')
         .height('100%')
-        .backgroundColor('#A6000000')
+        .backgroundColor(DarkRcPalette.sheetBackdrop)
         .onClick(() => { this.dismissUnlock(); })
 
-      Column({ space: 12 }) {
-        Row() {
-          Text(this.s().unlockTitle)
-            .fontSize(17)
-            .fontWeight(FontWeight.Bold)
-            .fontColor('#F5F5F7')
-            .layoutWeight(1)
-          Button({ type: ButtonType.Circle }) {
-            SymbolGlyph($r('sys.symbol.xmark'))
-              .fontSize(12)
-              .fontColor([DarkRcPalette.label2])
+      Scroll() {
+        Column() {
+          Column({ space: 12 }) {
+            Row() {
+              Text(this.s().unlockTitle)
+                .fontSize(17)
+                .fontWeight(FontWeight.Bold)
+                .fontColor(DarkRcPalette.label)
+                .layoutWeight(1)
+              Button({ type: ButtonType.Circle }) {
+                SymbolGlyph($r('sys.symbol.xmark'))
+                  .fontSize(12)
+                  .fontColor([DarkRcPalette.label2])
+              }
+              .width(30)
+              .height(30)
+              .backgroundColor(DarkRcPalette.navBtnBg)
+              .responseRegion({ x: -7, y: -7, width: 44, height: 44 })
+              .hoverEffect(HoverEffect.Highlight)
+              .onClick(() => { this.dismissUnlock(); })
+            }
+            .width('100%')
+
+            Row({ space: 8 }) {
+              Button(this.s().unlockPinMode)
+                .layoutWeight(1)
+                .height(36)
+                .fontSize(13)
+                .fontColor(this.unlockIsPin ? DarkRcPalette.onPrimary : DarkRcPalette.label)
+                .backgroundColor(this.unlockIsPin ? DarkRcPalette.accent : DarkRcPalette.navBtnBg)
+                .borderRadius(RcRadius.input)
+                .responseRegion({ x: 0, y: -4, width: '100%', height: 44 })
+                .onClick(() => { this.unlockIsPin = true; })
+
+              Button(this.s().unlockPasswordMode)
+                .layoutWeight(1)
+                .height(36)
+                .fontSize(13)
+                .fontColor(!this.unlockIsPin ? DarkRcPalette.onPrimary : DarkRcPalette.label)
+                .backgroundColor(!this.unlockIsPin ? DarkRcPalette.accent : DarkRcPalette.navBtnBg)
+                .borderRadius(RcRadius.input)
+                .responseRegion({ x: 0, y: -4, width: '100%', height: 44 })
+                .onClick(() => { this.unlockIsPin = false; })
+            }
+            .width('100%')
+
+            TextInput({
+              text: this.unlockSecret,
+              placeholder: this.hostMac ? this.s().unlockPlaceholderMac : this.s().unlockPlaceholderWindows,
+            })
+              .width('100%')
+              .height(44)
+              .type(this.unlockIsPin ? InputType.NUMBER_PASSWORD : InputType.Password)
+              .fontSize(15)
+              .fontColor(DarkRcPalette.label)
+              .placeholderColor(DarkRcPalette.label3)
+              .backgroundColor(DarkRcPalette.bgField)
+              .borderRadius(RcRadius.input)
+              .padding({ left: 12, right: 12 })
+              .onChange((v: string) => { this.unlockSecret = v; })
+              .onSubmit(() => { this.submitUnlock(); })
+
+            Row() {
+              Text(this.s().unlockRemember).fontSize(13).fontColor(DarkRcPalette.label).layoutWeight(1)
+              Toggle({ type: ToggleType.Switch, isOn: this.unlockRemember })
+                .selectedColor(DarkRcPalette.green)
+                .onChange((on: boolean) => { this.unlockRemember = on; })
+            }
+            .width('100%')
+
+            if (this.unlockRemember) {
+              Row() {
+                Text(this.s().unlockAuto).fontSize(13).fontColor(DarkRcPalette.label).layoutWeight(1)
+                Toggle({ type: ToggleType.Switch, isOn: this.unlockAuto })
+                  .selectedColor(DarkRcPalette.green)
+                  .onChange((on: boolean) => { this.unlockAuto = on; })
+              }
+              .width('100%')
+            }
+
+            Button(this.s().unlockSubmit)
+              .width('100%')
+              .height(44)
+              .fontSize(14.5)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(DarkRcPalette.onPrimary)
+              .backgroundColor(DarkRcPalette.green)
+              .borderRadius(RcRadius.cardLarge)
+              .enabled(!this.submitting && this.unlockSecret.length > 0)
+              .onClick(() => { this.submitUnlock(); })
           }
-          .width(28)
-          .height(28)
-          .backgroundColor('#1FFFFFFF')
-          .onClick(() => { this.dismissUnlock(); })
+          .width('100%')
+          .constraintSize({ maxWidth: 380 })
+          .padding(20)
+          .backgroundBlurStyle(this.liveGlass ? BlurStyle.COMPONENT_THICK : BlurStyle.NONE, { colorMode: ThemeColorMode.DARK })
+          .backgroundColor(DarkRcPalette.sheetBg)
+          .borderRadius(RcRadius.cardLarge)
+          .border({ width: 0.75, color: DarkRcPalette.sheetBorder })
+          .shadow({ radius: RcShadow.floatingRadius, color: DarkRcPalette.shadowStrong, offsetY: RcShadow.floatingOffsetY })
+          .hitTestBehavior(HitTestMode.Block)
+          .onClick(() => {})
+          .transition(bannerTransition())
         }
         .width('100%')
-
-        Row({ space: 8 }) {
-          Button(this.s().unlockPinMode)
-            .layoutWeight(1)
-            .height(34)
-            .fontSize(13)
-            .fontColor(this.unlockIsPin ? '#141519' : '#F5F5F7')
-            .backgroundColor(this.unlockIsPin ? '#F5F5F7' : '#1FFFFFFF')
-            .borderRadius(12)
-            .onClick(() => { this.unlockIsPin = true; })
-
-          Button(this.s().unlockPasswordMode)
-            .layoutWeight(1)
-            .height(34)
-            .fontSize(13)
-            .fontColor(!this.unlockIsPin ? '#141519' : '#F5F5F7')
-            .backgroundColor(!this.unlockIsPin ? '#F5F5F7' : '#1FFFFFFF')
-            .borderRadius(12)
-            .onClick(() => { this.unlockIsPin = false; })
-        }
-        .width('100%')
-
-        TextInput({ text: this.unlockSecret, placeholder: this.s().unlockPlaceholder })
-          .width('100%')
-          .height(42)
-          .type(this.unlockIsPin ? InputType.NUMBER_PASSWORD : InputType.Password)
-          .fontSize(15)
-          .fontColor('#F5F5F7')
-          .placeholderColor('#70EBEBF5')
-          .backgroundColor('#1EFFFFFF')
-          .borderRadius(12)
-          .padding({ left: 12, right: 12 })
-          .onChange((v: string) => { this.unlockSecret = v; })
-          .onSubmit(() => { this.submitUnlock(); })
-
-        Row() {
-          Text(this.s().unlockRemember).fontSize(13).fontColor('#F5F5F7').layoutWeight(1)
-          Toggle({ type: ToggleType.Switch, isOn: this.unlockRemember })
-            .selectedColor(DarkRcPalette.green)
-            .onChange((on: boolean) => { this.unlockRemember = on; })
-        }
-        .width('100%')
-
-        if (this.unlockRemember) {
-          Row() {
-            Text(this.s().unlockAuto).fontSize(13).fontColor('#F5F5F7').layoutWeight(1)
-            Toggle({ type: ToggleType.Switch, isOn: this.unlockAuto })
-              .selectedColor(DarkRcPalette.green)
-              .onChange((on: boolean) => { this.unlockAuto = on; })
-          }
-          .width('100%')
-        }
-
-        Button(this.s().unlockSubmit)
-          .width('100%')
-          .height(42)
-          .fontSize(14.5)
-          .fontWeight(FontWeight.Medium)
-          .fontColor('#141519')
-          .backgroundColor('#30D158')
-          .borderRadius(21)
-          .enabled(!this.submitting && this.unlockSecret.length > 0)
-          .onClick(() => { this.submitUnlock(); })
+        .padding({ left: 16, right: 16, top: 16 + this.safeTop, bottom: 20 + this.safeBottom })
+        .alignItems(HorizontalAlign.Center)
       }
-      .width('88%')
-      .constraintSize({ maxWidth: 380 })
-      .padding(20)
-      .backgroundColor('#F21A1C26')
-      .borderRadius(22)
-      .border({ width: 0.75, color: '#33FFFFFF' })
+      .width('100%')
+      .scrollBar(BarState.Off)
+      .hitTestBehavior(HitTestMode.Transparent)
     }
     .width('100%')
     .height('100%')
@@ -1264,39 +1679,10 @@ export struct Session {
         })
       } else {
         Column() {
-          this.fullscreenTopBar()
-
-          if (this.notice.length > 0 || this.status.length > 0 || (this.connected && !this.hasPicture)) {
-            Text(this.notice || this.status || this.s().sessionWaitingVideo)
-              .fontColor('#D6DCE8')
-              .fontSize(12.5)
-              .maxLines(2)
-              .textAlign(TextAlign.Center)
-              .width('100%')
-              .padding({ left: 12, right: 12, top: 5, bottom: 5 })
-              .backgroundColor('#B30E1018')
-          }
-
-          if (this.hintMessage().length > 0) {
-            Text(this.hintMessage())
-              .fontColor(DarkRcPalette.warnText)
-              .fontSize(12)
-              .maxLines(2)
-              .textAlign(TextAlign.Center)
-              .width('100%')
-              .padding({ left: 12, right: 12, top: 5, bottom: 5 })
-              .backgroundColor('#33FFAA32')
-          }
-
           Stack({ alignContent: Alignment.TopStart }) {
             Desktop({
               controller: this.surface,
               aspect: this.aspect,
-              cursorX: this.cursorX,
-              cursorY: this.cursorY,
-              cursorHidden: this.cursorHidden,
-              cursorUseId: this.cursorUseId,
-              cursorRevision: this.cursorRevision,
               cursorBitmaps: this.cursorBitmaps,
               cursorMetas: this.cursorMetas,
               interactive: this.inputAllowed() && !this.showVirtualGamepad && !this.showVirtualKbm,
@@ -1318,23 +1704,30 @@ export struct Session {
               onToggleIme: () => { this.toggleIme(); },
             })
 
+            this.fullscreenTopBar()
+
             if (this.pip) {
               Button(this.isEn ? 'Return from picture in picture' : '退出画中画')
-                .margin(16).onClick(() => { this.preview.close(); })
+                .margin({ left: 16 + this.safeLeft, top: 64 + this.safeTop })
+                .onClick(() => { this.preview.close(); })
             }
             if (this.micState >= 2) {
               Button(this.micState === 3 ? (this.isEn ? 'Mic live · Stop' : '麦克风传输中 · 停止') : (this.isEn ? 'Connecting mic · Cancel' : '正在连接麦克风 · 取消'))
                 .id('stop-microphone').zIndex(5).height(40).fontSize(14).fontColor(Color.White)
-                .backgroundColor('#C52236').margin({ left: 10, top: this.quality.showStatsHud ? 42 : 10 })
+                .backgroundColor('#C52236')
+                .margin({
+                  left: 10 + this.safeLeft,
+                  top: (this.topBarCollapsed ? 48 : 64) + this.safeTop + (this.quality.showStatsHud ? 32 : 0),
+                })
                 .onClick(() => { this.stopMic(); })
             }
             if (this.quality.showStatsHud && this.connected) {
-              Text(`${this.stats.fps} fps · ${(this.stats.kbps / 1000).toFixed(1)} Mbps · ${this.stats.rttMs} ms · ${this.stats.pathKind || '—'}`)
+              Text(this.hudSummary())
                 .fontSize(11)
                 .fontFamily('monospace')
                 .fontColor('#E6F5F5F7')
                 .padding({ left: 8, right: 8, top: 3, bottom: 3 })
-                .margin({ left: 8, top: 8 })
+                .margin({ left: 10 + this.safeLeft, top: (this.topBarCollapsed ? 46 : 62) + this.safeTop })
                 .backgroundColor('#99000000')
                 .borderRadius(8)
                 .hitTestBehavior(HitTestMode.None)
@@ -1366,7 +1759,7 @@ export struct Session {
                 }.width('100%').height('100%')
               } else if (this.inputAllowed() && !this.showVirtualKbm && !this.showVirtualGamepad) {
                 FoldPad({
-                  en: this.isEn, cursorX: this.cursorX, cursorY: this.cursorY,
+                  en: this.isEn,
                   relativeMouse: this.relativeMouse,
                   onDown: () => { this.autoIme.cancelTap(); }, onTapUp: () => { this.tapUp(); },
                 })
@@ -1405,8 +1798,17 @@ export struct Session {
           virtualGamepadOpen: this.showVirtualGamepad,
           virtualKbmOpen: this.showVirtualKbm,
           gamepadDriverStatus: this.gamepadDriverStatus,
+          gamepadDriverError: this.gamepadDriverError,
+          encoder: this.encoder,
+          streamFps: this.streamFps,
+          maxKbps: this.maxKbps,
+          routeRelayOnly: this.routeRelayOnly,
           autoClipboardSync: this.autoClipboardSync,
-          onClose: () => { this.showControlCenter = false; },
+          onClose: () => {
+            this.showControlCenter = false;
+            this.scheduleCapsuleCollapse();
+          },
+          onFeedback: (msg: string) => { this.showNotice(msg); },
           onSelectMonitor: (index: number) => {
             core.release();
             core.monitor(index);

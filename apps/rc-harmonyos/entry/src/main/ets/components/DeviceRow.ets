@@ -1,6 +1,6 @@
 import * as core from 'libentry.so';
 import { Device } from '../Remote';
-import { paletteFor, RcColorPalette } from '../Theme';
+import { paletteFor, RcColorPalette, RcRadius } from '../Theme';
 import { localizeNativeMessage, RcStrings, stringsFor } from '../Strings';
 import { DeviceFormTile, StatusDot } from './AmbientBackdrop';
 
@@ -181,27 +181,47 @@ export struct DeviceRow {
   actionPill(label: () => string, onTap: () => void) {
     Button(label())
       .height(30)
+      .constraintSize({ minWidth: 44 })
       .fontSize(12.5)
       .fontWeight(FontWeight.Medium)
       .fontColor(this.c().label)
       .backgroundColor(this.c().accentTint)
-      .borderRadius(15)
+      .borderRadius(RcRadius.pill)
       .border({ width: 0.5, color: this.c().chipBorder })
       .padding({ left: 11, right: 11 })
+      .responseRegion({ x: 0, y: -7, width: '100%', height: 44 })
+      .hoverEffect(HoverEffect.Highlight)
+      .stateStyles({
+        normal: {
+          .backgroundColor(this.c().accentTint)
+        },
+        pressed: {
+          .backgroundColor(this.c().pillPressed)
+        },
+      })
       .onClick(() => { onTap(); })
   }
 
   @Builder
   moreMenuButton() {
     Button({ type: ButtonType.Circle }) {
-      Text('···')
-        .fontSize(15)
-        .fontWeight(FontWeight.Bold)
-        .fontColor(this.c().label2)
+      SymbolGlyph($r('sys.symbol.dot_grid_1x2'))
+        .fontSize(16)
+        .fontColor([this.c().label2])
     }
-    .width(30)
-    .height(30)
+    .width(32)
+    .height(32)
     .backgroundColor(Color.Transparent)
+    .responseRegion({ x: -6, y: -6, width: 44, height: 44 })
+    .hoverEffect(HoverEffect.Highlight)
+    .stateStyles({
+      normal: {
+        .backgroundColor(Color.Transparent)
+      },
+      pressed: {
+        .backgroundColor(this.c().accentTint)
+      },
+    })
     .bindMenu(this.moreMenu)
   }
 
@@ -224,7 +244,7 @@ export struct DeviceRow {
             Row({ space: 6 }) {
               TextInput({ text: this.renameDraft })
                 .layoutWeight(1)
-                .height(32)
+                .height(34)
                 .fontSize(14.5)
                 .fontColor(this.c().label)
                 .caretColor(this.c().accent)
@@ -240,9 +260,11 @@ export struct DeviceRow {
                   .fontSize(13)
                   .fontColor([this.c().onPrimary])
               }
-              .width(28)
-              .height(28)
+              .width(30)
+              .height(30)
               .backgroundColor(this.c().accent)
+              .responseRegion({ x: -7, y: -7, width: 44, height: 44 })
+              .hoverEffect(HoverEffect.Highlight)
               .onClick(() => { this.commitRename(); })
 
               Button({ type: ButtonType.Circle }) {
@@ -250,9 +272,11 @@ export struct DeviceRow {
                   .fontSize(12)
                   .fontColor([this.c().label2])
               }
-              .width(28)
-              .height(28)
+              .width(30)
+              .height(30)
               .backgroundColor(this.c().accentTint)
+              .responseRegion({ x: -7, y: -7, width: 44, height: 44 })
+              .hoverEffect(HoverEffect.Highlight)
               .onClick(() => { this.editing = false; })
             }
             .width('100%')
@@ -289,12 +313,15 @@ export struct DeviceRow {
 
               Button(this.s().btnAgree)
                 .height(30)
+                .constraintSize({ minWidth: 44 })
                 .fontSize(12.5)
                 .fontWeight(FontWeight.Medium)
                 .fontColor(this.c().onPrimary)
                 .backgroundColor(this.c().accent)
-                .borderRadius(15)
+                .borderRadius(RcRadius.pill)
                 .padding({ left: 12, right: 12 })
+                .responseRegion({ x: 0, y: -7, width: '100%', height: 44 })
+                .hoverEffect(HoverEffect.Highlight)
                 .onClick(() => { core.agree(this.device.id); })
             } else if (this.isAskOut()) {
               this.actionPill(() => this.s().cancel, () => { core.cancel(this.device.id); })
@@ -321,6 +348,15 @@ export struct DeviceRow {
         color: { left: this.c().warn },
       })
       .backgroundColor(this.isAskIn() ? this.c().askBg : Color.Transparent)
+      .hoverEffect(this.canConnect() ? HoverEffect.Highlight : HoverEffect.None)
+      .stateStyles({
+        normal: {
+          .backgroundColor(this.isAskIn() ? this.c().askBg : Color.Transparent)
+        },
+        pressed: {
+          .backgroundColor(this.canConnect() ? this.c().rowPressed : (this.isAskIn() ? this.c().askBg : Color.Transparent))
+        },
+      })
       .opacity(this.isOfflineGroup ? 0.66 : 1.0)
       .onClick(() => {
         if (this.canConnect()) {

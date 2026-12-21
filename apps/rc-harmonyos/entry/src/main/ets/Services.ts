@@ -116,12 +116,22 @@ export class NetworkWatcher {
 
 // ---- Haptic Feedback ----
 
-export function triggerHaptic(level: HapticLevel, heavy: boolean = false): void {
-  if (level === 'off') return;
-  let duration = 12;
-  if (level === 'light') duration = heavy ? 16 : 8;
-  else if (level === 'medium') duration = heavy ? 28 : 14;
-  else if (level === 'strong') duration = heavy ? 42 : 24;
+const presetSupportCache = new Map<string, boolean>();
+
+function isPresetHapticSupported(effectId: string): boolean {
+  const cached = presetSupportCache.get(effectId);
+  if (cached !== undefined) return cached;
+  try {
+    const supported = vibrator.isSupportEffectSync(effectId);
+    presetSupportCache.set(effectId, supported);
+    return supported;
+  } catch {
+    presetSupportCache.set(effectId, false);
+    return false;
+  }
+}
+
+function triggerTimeHaptic(duration: number): void {
   try {
     vibrator.startVibration(
       { type: 'time', duration: duration },
@@ -130,6 +140,41 @@ export function triggerHaptic(level: HapticLevel, heavy: boolean = false): void 
   } catch {
     // Ignore on devices without vibrator
   }
+}
+
+export function triggerHaptic(level: HapticLevel, heavy: boolean = false): void {
+  if (level === 'off') return;
+  let duration = 12;
+  let effectId: string = vibrator.HapticFeedback.EFFECT_SHARP;
+  let intensity = 75;
+  if (level === 'light') {
+    duration = heavy ? 16 : 8;
+    effectId = vibrator.HapticFeedback.EFFECT_SOFT;
+    intensity = heavy ? 90 : 60;
+  } else if (level === 'medium') {
+    duration = heavy ? 28 : 14;
+    effectId = heavy ? vibrator.HapticFeedback.EFFECT_HARD : vibrator.HapticFeedback.EFFECT_SHARP;
+    intensity = heavy ? 80 : 75;
+  } else if (level === 'strong') {
+    duration = heavy ? 42 : 24;
+    effectId = vibrator.HapticFeedback.EFFECT_HARD;
+    intensity = heavy ? 100 : 90;
+  }
+
+  if (isPresetHapticSupported(effectId)) {
+    try {
+      vibrator.startVibration(
+        { type: 'preset', effectId: effectId, count: 1, intensity: intensity },
+        { id: 0, usage: 'touch' }
+      ).catch(() => {
+        triggerTimeHaptic(duration);
+      });
+      return;
+    } catch {
+      // Fall back to time-based vibration
+    }
+  }
+  triggerTimeHaptic(duration);
 }
 
 // ---- Bidirectional Clipboard Helpers ----

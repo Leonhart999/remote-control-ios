@@ -1,4 +1,5 @@
 import * as core from 'libentry.so';
+import { drawerTransition } from '../Motion';
 import {
   AudioState,
   audioStatusSummary,
@@ -17,7 +18,30 @@ import {
   VdisplayPref,
 } from '../Remote';
 import { RcStrings, stringsFor } from '../Strings';
-import { DarkRcPalette } from '../Theme';
+import { DarkRcPalette, RcRadius, surfaceCardBg } from '../Theme';
+
+@Component
+struct ControlCenterChip {
+  @Prop label: string = '';
+  @Prop selected: boolean = false;
+  @Prop valueIndex: number = -1;
+  onTap: (index: number) => void = () => {};
+
+  build() {
+    Button(this.label)
+      .height(32)
+      .constraintSize({ minWidth: 44 })
+      .fontSize(12)
+      .fontWeight(this.selected ? FontWeight.Medium : FontWeight.Normal)
+      .fontColor(this.selected ? DarkRcPalette.onPrimary : DarkRcPalette.label)
+      .backgroundColor(this.selected ? DarkRcPalette.accent : DarkRcPalette.navBtnBg)
+      .borderRadius(RcRadius.pill)
+      .padding({ left: 12, right: 12 })
+      .responseRegion({ x: 0, y: -6, width: '100%', height: 44 })
+      .hoverEffect(HoverEffect.Highlight)
+      .onClick(() => { this.onTap(this.valueIndex); })
+  }
+}
 
 @Component
 export struct SessionControlCenter {
@@ -59,8 +83,16 @@ export struct SessionControlCenter {
   @Prop virtualGamepadOpen: boolean = false;
   @Prop virtualKbmOpen: boolean = false;
   @Prop gamepadDriverStatus: number = -1;
+  @Prop gamepadDriverError: string = '';
+  @Prop encoder: string = '';
+  @Prop streamFps: number = 0;
+  @Prop maxKbps: number = 0;
+  @Prop routeRelayOnly: boolean = false;
   @Prop autoClipboardSync: boolean = true;
   @StorageProp('liveGlass') private liveGlass: boolean = true;
+  @StorageProp('rcSafeTop') private safeTop: number = 0;
+  @StorageProp('rcSafeBottom') private safeBottom: number = 0;
+  @StorageProp('rcSafeRight') private safeRight: number = 0;
   @Prop pipAvailable: boolean = false;
   @Prop micState: number = 0;
   @Prop micAuthorizing: boolean = false;
@@ -68,6 +100,7 @@ export struct SessionControlCenter {
   onStartPip: () => void = () => {};
 
   onClose: () => void = () => {};
+  onFeedback: (message: string) => void = () => {};
   onSelectMonitor: (index: number) => void = () => {};
   onQualityChange: (next: QualityPrefs) => void = () => {};
   onRelayOnlyChange: (enabled: boolean) => void = () => {};
@@ -81,6 +114,15 @@ export struct SessionControlCenter {
 
   private s(): RcStrings {
     return stringsFor(this.isEn);
+  }
+
+  private streamSummary(): string {
+    const parts: string[] = [];
+    if (this.encoder.length > 0) parts.push(this.encoder);
+    if (this.streamFps > 0) parts.push(`${this.streamFps} fps`);
+    if (this.maxKbps > 0) parts.push(`${(this.maxKbps / 1000).toFixed(0)} Mbps`);
+    if (this.routeRelayOnly) parts.push(this.s().ccRelayOnlyActive);
+    return parts.join(' · ');
   }
 
   private activeMonitor(): Monitor | null {
@@ -108,6 +150,7 @@ export struct SessionControlCenter {
       core.key(SCAN_ESC, false);
       core.key(SCAN_CTRL, false);
       core.key(SCAN_ALT, false);
+      this.onFeedback(this.s().ccMacForceQuitSent);
     } else {
       core.key(SCAN_CTRL, true);
       core.key(SCAN_ALT, true);
@@ -115,6 +158,7 @@ export struct SessionControlCenter {
       core.key(SCAN_DELETE, false);
       core.key(SCAN_ALT, false);
       core.key(SCAN_CTRL, false);
+      this.onFeedback(this.s().ccSecureAttentionSent);
     }
   }
 
@@ -130,15 +174,11 @@ export struct SessionControlCenter {
 
   @Builder
   presetChip(label: () => string, selected: () => boolean, onTap: () => void) {
-    Button(label())
-      .height(30)
-      .fontSize(12)
-      .fontWeight(selected() ? FontWeight.Medium : FontWeight.Normal)
-      .fontColor(selected() ? '#141519' : '#F5F5F7')
-      .backgroundColor(selected() ? '#F5F5F7' : '#1AFFFFFF')
-      .borderRadius(15)
-      .padding({ left: 11, right: 11 })
-      .onClick(() => { onTap(); })
+    ControlCenterChip({
+      label: label(),
+      selected: selected(),
+      onTap: onTap,
+    })
   }
 
   build() {
@@ -146,16 +186,26 @@ export struct SessionControlCenter {
       Column()
         .width('100%')
         .height('100%')
-        .backgroundColor('#88000000')
+        .backgroundColor(DarkRcPalette.sheetBackdrop)
         .onClick(() => { this.onClose(); })
 
       Column() {
         Row({ space: 10 }) {
-          Text(this.s().ccTitle)
-            .fontSize(18)
-            .fontWeight(FontWeight.Bold)
-            .fontColor('#F5F5F7')
-            .layoutWeight(1)
+          Column({ space: 2 }) {
+            Text(this.s().ccTitle)
+              .fontSize(18)
+              .fontWeight(FontWeight.Bold)
+              .fontColor(DarkRcPalette.label)
+            if (this.streamSummary().length > 0) {
+              Text(this.streamSummary())
+                .fontSize(11.5)
+                .fontColor(DarkRcPalette.label2)
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+            }
+          }
+          .alignItems(HorizontalAlign.Start)
+          .layoutWeight(1)
 
           Button({ type: ButtonType.Circle }) {
             SymbolGlyph($r('sys.symbol.xmark'))
@@ -163,15 +213,17 @@ export struct SessionControlCenter {
               .fontColor([DarkRcPalette.label2])
           }
           .id('close-control-center')
-          .width(30)
-          .height(30)
-          .backgroundColor('#1FFFFFFF')
+          .width(32)
+          .height(32)
+          .backgroundColor(DarkRcPalette.navBtnBg)
+          .responseRegion({ x: -6, y: -6, width: 44, height: 44 })
+          .hoverEffect(HoverEffect.Highlight)
           .onClick(() => { this.onClose(); })
         }
         .width('100%')
-        .padding({ left: 18, right: 16, top: 16, bottom: 10 })
+        .padding({ left: 18, right: 16 + this.safeRight, top: 14 + this.safeTop, bottom: 10 })
 
-        Divider().strokeWidth(0.5).color('#22FFFFFF')
+        Divider().strokeWidth(0.5).color(DarkRcPalette.separator)
 
         Scroll() {
           Column({ space: 10 }) {
@@ -179,20 +231,28 @@ export struct SessionControlCenter {
             this.sectionTitle(() => this.s().ccDisplaySection)
             if (this.pipAvailable) {
               Button(this.isEn ? 'Picture in picture' : '画中画预览')
-                .id('start-pip').width('100%').height(40).fontSize(14)
-                .backgroundColor('#24FFFFFF').fontColor('#F5F5F7')
+                .id('start-pip')
+                .width('100%')
+                .height(40)
+                .fontSize(14)
+                .borderRadius(RcRadius.input)
+                .backgroundColor(DarkRcPalette.navBtnBg)
+                .fontColor(DarkRcPalette.label)
+                .responseRegion({ x: 0, y: -2, width: '100%', height: 44 })
+                .hoverEffect(HoverEffect.Highlight)
                 .onClick(() => { this.onStartPip(); })
             }
             if (this.monitors.length > 0) {
               Scroll() {
                 Row({ space: 6 }) {
                   ForEach(this.monitors, (m: Monitor) => {
-                    this.presetChip(
-                      () => `${m.name || ('Display ' + (m.index + 1))} ${monitorShortRes(m.width, m.height)}`,
-                      () => m.index === this.currentMonitor,
-                      () => { this.onSelectMonitor(m.index); }
-                    )
-                  }, (m: Monitor) => `ccmon:${m.index}:${m.id}:${m.name}:${m.width}x${m.height}`)
+                    ControlCenterChip({
+                      label: `${m.name || ('Display ' + (m.index + 1))} ${monitorShortRes(m.width, m.height)}`,
+                      selected: m.index === this.currentMonitor,
+                      valueIndex: m.index,
+                      onTap: (index: number) => { this.onSelectMonitor(index); },
+                    })
+                  }, (m: Monitor) => m.id || ('mon:' + m.index))
                 }
               }
               .scrollable(ScrollDirection.Horizontal)
@@ -209,14 +269,14 @@ export struct SessionControlCenter {
                 Scroll() {
                   Row({ space: 6 }) {
                     ForEach((this.activeMonitor() as Monitor).dpiSteps, (step: number) => {
-                      this.presetChip(
-                        () => `${step}%`,
-                        () => (this.activeMonitor() as Monitor).dpiPercent === step,
-                        () => {
+                      ControlCenterChip({
+                        label: `${step}%`,
+                        selected: (this.activeMonitor() as Monitor).dpiPercent === step,
+                        onTap: () => {
                           const mon = this.activeMonitor();
                           if (mon && mon.id) core.setMonitorDpi(mon.id, step);
-                        }
-                      )
+                        },
+                      })
                     }, (step: number) => `dpi:${step}`)
                   }
                 }
@@ -227,7 +287,7 @@ export struct SessionControlCenter {
                 Row() {
                   Text(this.s().ccRememberDpi)
                     .fontSize(13)
-                    .fontColor('#F5F5F7')
+                    .fontColor(DarkRcPalette.label)
                     .layoutWeight(1)
                   Toggle({ type: ToggleType.Switch, isOn: this.vdisplayPref.rememberMonitorDpi })
                     .selectedColor(DarkRcPalette.green)
@@ -237,18 +297,23 @@ export struct SessionControlCenter {
               }
               .width('100%')
               .padding(10)
-              .backgroundColor('#12FFFFFF')
-              .borderRadius(14)
+              .backgroundColor(surfaceCardBg(DarkRcPalette, this.liveGlass, true))
+              .borderRadius(RcRadius.banner)
             }
 
             Button(this.s().ccRequestKeyframe)
               .width('100%')
-              .height(34)
+              .height(38)
               .fontSize(12.5)
-              .fontColor('#F5F5F7')
-              .backgroundColor('#1AFFFFFF')
-              .borderRadius(12)
-              .onClick(() => { core.requestKeyframe(); })
+              .fontColor(DarkRcPalette.label)
+              .backgroundColor(DarkRcPalette.navBtnBg)
+              .borderRadius(RcRadius.input)
+              .responseRegion({ x: 0, y: -3, width: '100%', height: 44 })
+              .hoverEffect(HoverEffect.Highlight)
+              .onClick(() => {
+                core.requestKeyframe();
+                this.onFeedback(this.s().ccKeyframeRequested);
+              })
 
             // 2. Quality & FPS
             this.sectionTitle(() => this.s().ccQualitySection)
@@ -329,7 +394,7 @@ export struct SessionControlCenter {
               .width('100%')
 
               Row() {
-                Text(this.s().ccYuv444).fontSize(13).fontColor('#F5F5F7').layoutWeight(1)
+                Text(this.s().ccYuv444).fontSize(13).fontColor(DarkRcPalette.label).layoutWeight(1)
                 Toggle({ type: ToggleType.Switch, isOn: this.quality.yuv444 })
                   .selectedColor(DarkRcPalette.green)
                   .onChange((on: boolean) => {
@@ -339,7 +404,7 @@ export struct SessionControlCenter {
               .width('100%')
 
               Row() {
-                Text(this.s().relayOnlyTitle).fontSize(13).fontColor('#F5F5F7').layoutWeight(1)
+                Text(this.s().relayOnlyTitle).fontSize(13).fontColor(DarkRcPalette.label).layoutWeight(1)
                 Toggle({ type: ToggleType.Switch, isOn: this.relayOnly })
                   .selectedColor(DarkRcPalette.green)
                   .onChange((on: boolean) => { this.onRelayOnlyChange(on); })
@@ -347,7 +412,7 @@ export struct SessionControlCenter {
               .width('100%')
 
               Row() {
-                Text(this.s().ccStatsHud).fontSize(13).fontColor('#F5F5F7').layoutWeight(1)
+                Text(this.s().ccStatsHud).fontSize(13).fontColor(DarkRcPalette.label).layoutWeight(1)
                 Toggle({ type: ToggleType.Switch, isOn: this.quality.showStatsHud })
                   .selectedColor(DarkRcPalette.green)
                   .onChange((on: boolean) => {
@@ -358,8 +423,8 @@ export struct SessionControlCenter {
             }
             .width('100%')
             .padding(12)
-            .backgroundColor('#12FFFFFF')
-            .borderRadius(14)
+            .backgroundColor(surfaceCardBg(DarkRcPalette, this.liveGlass, true))
+            .borderRadius(RcRadius.banner)
 
             // 3. Audio
             this.sectionTitle(() => this.s().ccAudioSection)
@@ -370,7 +435,7 @@ export struct SessionControlCenter {
                 .width('100%')
 
               Row({ space: 8 }) {
-                Text(this.s().ccLocalAudio).fontSize(13).fontColor('#F5F5F7').width(78)
+                Text(this.s().ccLocalAudio).fontSize(13).fontColor(DarkRcPalette.label).width(78)
                 Slider({ value: this.audio.enabled ? this.audio.volume : 0, min: 0, max: 100, step: 1 })
                   .layoutWeight(1)
                   .selectedColor(DarkRcPalette.green)
@@ -378,19 +443,21 @@ export struct SessionControlCenter {
                     core.setAudioVolume(Math.round(val), mode === SliderChangeMode.End || mode === SliderChangeMode.Click);
                   })
                 Button(this.audio.enabled ? this.s().sessionMute : this.s().sessionUnmute)
-                  .height(28)
+                  .height(30)
+                  .constraintSize({ minWidth: 44 })
                   .fontSize(11.5)
-                  .fontColor('#F5F5F7')
-                  .backgroundColor('#1FFFFFFF')
-                  .borderRadius(14)
-                  .padding({ left: 8, right: 8 })
+                  .fontColor(DarkRcPalette.label)
+                  .backgroundColor(DarkRcPalette.navBtnBg)
+                  .borderRadius(RcRadius.pill)
+                  .padding({ left: 10, right: 10 })
+                  .responseRegion({ x: 0, y: -7, width: '100%', height: 44 })
                   .onClick(() => { core.toggleAudio(); })
               }
               .width('100%')
               .alignItems(VerticalAlign.Center)
 
               Row({ space: 8 }) {
-                Text(this.s().ccHostAudio).fontSize(13).fontColor('#F5F5F7').width(78)
+                Text(this.s().ccHostAudio).fontSize(13).fontColor(DarkRcPalette.label).width(78)
                 Slider({ value: this.audio.hostVolume, min: 0, max: 100, step: 1 })
                   .layoutWeight(1)
                   .selectedColor(DarkRcPalette.accent)
@@ -398,12 +465,14 @@ export struct SessionControlCenter {
                     core.setHostAudioVolume(Math.round(val), mode === SliderChangeMode.End || mode === SliderChangeMode.Click);
                   })
                 Button(this.audio.hostVolume > 0 ? this.s().sessionMute : this.s().sessionUnmute)
-                  .height(28)
+                  .height(30)
+                  .constraintSize({ minWidth: 44 })
                   .fontSize(11.5)
-                  .fontColor('#F5F5F7')
-                  .backgroundColor('#1FFFFFFF')
-                  .borderRadius(14)
-                  .padding({ left: 8, right: 8 })
+                  .fontColor(DarkRcPalette.label)
+                  .backgroundColor(DarkRcPalette.navBtnBg)
+                  .borderRadius(RcRadius.pill)
+                  .padding({ left: 10, right: 10 })
+                  .responseRegion({ x: 0, y: -7, width: '100%', height: 44 })
                   .onClick(() => { core.toggleHostAudioMute(); })
               }
               .width('100%')
@@ -414,11 +483,13 @@ export struct SessionControlCenter {
                 this.micState === 3 ? (this.isEn ? 'Mic live · Stop' : '麦克风传输中 · 停止') :
                 (this.isEn ? 'Send microphone to computer' : '将麦克风声音发送到电脑'))
                 .id('toggle-microphone').width('100%').height(40).fontSize(14)
+                .borderRadius(RcRadius.input)
+                .responseRegion({ x: 0, y: -2, width: '100%', height: 44 })
                 .backgroundColor(this.micState >= 2 ? '#C52236' : '#2C3B4C').fontColor(Color.White)
                 .enabled(this.micState > 0 || this.micAuthorizing).onClick(() => { this.onMic(); })
               if (this.micState === 0) {
                 Text(this.isEn ? 'Select a microphone output on a compatible host first.' : '请先在支持麦克风的主机上指定接收音频的输出设备。')
-                  .fontColor('#CACCD5').fontSize(12).width('100%')
+                  .fontColor(DarkRcPalette.label2).fontSize(12).width('100%')
               }
               Scroll() {
                 Row({ space: 8 }) {
@@ -439,15 +510,15 @@ export struct SessionControlCenter {
             }
             .width('100%')
             .padding(12)
-            .backgroundColor('#12FFFFFF')
-            .borderRadius(14)
+            .backgroundColor(surfaceCardBg(DarkRcPalette, this.liveGlass, true))
+            .borderRadius(RcRadius.banner)
 
             // 4. Privacy & Security
             this.sectionTitle(() => this.s().ccSecuritySection)
             Column({ space: 8 }) {
               if (!this.hostMac && this.privacyAllowed) {
                 Row() {
-                  Text(this.s().ccPrivacyScreen).fontSize(13).fontColor('#F5F5F7').layoutWeight(1)
+                  Text(this.s().ccPrivacyScreen).fontSize(13).fontColor(DarkRcPalette.label).layoutWeight(1)
                   Toggle({ type: ToggleType.Switch, isOn: this.privacyScreen })
                     .selectedColor(DarkRcPalette.green)
                     .onChange((on: boolean) => { core.setPrivacyScreen(on); })
@@ -455,7 +526,7 @@ export struct SessionControlCenter {
                 .width('100%')
 
                 Row() {
-                  Text(this.s().ccAutoPrivacy).fontSize(13).fontColor('#F5F5F7').layoutWeight(1)
+                  Text(this.s().ccAutoPrivacy).fontSize(13).fontColor(DarkRcPalette.label).layoutWeight(1)
                   Toggle({ type: ToggleType.Switch, isOn: this.vdisplayPref.autoPrivacy })
                     .selectedColor(DarkRcPalette.green)
                     .onChange((on: boolean) => { core.setAutoPrivacy(this.hostId, on); })
@@ -464,7 +535,7 @@ export struct SessionControlCenter {
               }
 
               Row() {
-                Text(this.s().ccLockOnDisconnect).fontSize(13).fontColor('#F5F5F7').layoutWeight(1)
+                Text(this.s().ccLockOnDisconnect).fontSize(13).fontColor(DarkRcPalette.label).layoutWeight(1)
                 Toggle({ type: ToggleType.Switch, isOn: this.vdisplayPref.lockOnDisconnect })
                   .selectedColor(DarkRcPalette.green)
                   .onChange((on: boolean) => { core.setLockOnDisconnect(this.hostId, on); })
@@ -473,18 +544,20 @@ export struct SessionControlCenter {
 
               Button(this.hostMac ? this.s().ccMacForceQuit : this.s().ccCtrlAltDel)
                 .width('100%')
-                .height(34)
+                .height(38)
                 .fontSize(12.5)
                 .fontWeight(FontWeight.Medium)
                 .fontColor(DarkRcPalette.redText)
                 .backgroundColor(DarkRcPalette.redTint)
-                .borderRadius(12)
+                .borderRadius(RcRadius.input)
+                .responseRegion({ x: 0, y: -3, width: '100%', height: 44 })
+                .hoverEffect(HoverEffect.Highlight)
                 .onClick(() => { this.sendSecureAttention(); })
             }
             .width('100%')
             .padding(12)
-            .backgroundColor('#12FFFFFF')
-            .borderRadius(14)
+            .backgroundColor(surfaceCardBg(DarkRcPalette, this.liveGlass, true))
+            .borderRadius(RcRadius.banner)
 
             // 5. Touch & Orientation
             this.sectionTitle(() => this.s().ccInputSection)
@@ -501,7 +574,7 @@ export struct SessionControlCenter {
 
               if (this.hostSupportsMultiTouch) {
                 Row() {
-                  Text(this.s().ccNativeTouch).fontSize(13).fontColor('#F5F5F7').layoutWeight(1)
+                  Text(this.s().ccNativeTouch).fontSize(13).fontColor(DarkRcPalette.label).layoutWeight(1)
                   Toggle({ type: ToggleType.Switch, isOn: this.nativeMultiTouch })
                     .selectedColor(DarkRcPalette.green)
                     .onChange((on: boolean) => { this.onNativeMultiTouchChange(on); })
@@ -525,8 +598,8 @@ export struct SessionControlCenter {
             }
             .width('100%')
             .padding(12)
-            .backgroundColor('#12FFFFFF')
-            .borderRadius(14)
+            .backgroundColor(surfaceCardBg(DarkRcPalette, this.liveGlass, true))
+            .borderRadius(RcRadius.banner)
 
             // 6. Peripherals & Clipboard
             this.sectionTitle(() => this.s().ccPeripheralsSection)
@@ -546,17 +619,27 @@ export struct SessionControlCenter {
                   ? this.s().ccGamepadDriverInstalling
                   : this.s().ccInstallGamepadDriver)
                   .width('100%')
-                  .height(34)
+                  .height(38)
                   .fontSize(12.5)
-                  .fontColor('#141519')
+                  .fontColor(DarkRcPalette.onPrimary)
                   .backgroundColor(DarkRcPalette.warn)
-                  .borderRadius(12)
+                  .borderRadius(RcRadius.input)
+                  .responseRegion({ x: 0, y: -3, width: '100%', height: 44 })
                   .enabled(this.gamepadDriverStatus !== GDRIVER_INSTALLING)
-                  .onClick(() => { core.installGamepadDriver(); })
+                  .onClick(() => {
+                    core.installGamepadDriver();
+                    this.onFeedback(this.s().ccGamepadDriverInstallSent);
+                  })
+              }
+              if (this.gamepadDriverError.length > 0) {
+                Text(this.gamepadDriverError)
+                  .fontSize(12)
+                  .fontColor(DarkRcPalette.redText)
+                  .width('100%')
               }
 
               Row() {
-                Text(this.s().ccAutoClipboardSync).fontSize(13).fontColor('#F5F5F7').layoutWeight(1)
+                Text(this.s().ccAutoClipboardSync).fontSize(13).fontColor(DarkRcPalette.label).layoutWeight(1)
                 Toggle({ type: ToggleType.Switch, isOn: this.autoClipboardSync })
                   .selectedColor(DarkRcPalette.green)
                   .onChange((on: boolean) => { this.onAutoClipboardSyncChange(on); })
@@ -565,20 +648,22 @@ export struct SessionControlCenter {
 
               Button(this.s().ccSendClipboardNow)
                 .width('100%')
-                .height(34)
+                .height(38)
                 .fontSize(12.5)
-                .fontColor('#F5F5F7')
-                .backgroundColor('#1AFFFFFF')
-                .borderRadius(12)
+                .fontColor(DarkRcPalette.label)
+                .backgroundColor(DarkRcPalette.navBtnBg)
+                .borderRadius(RcRadius.input)
+                .responseRegion({ x: 0, y: -3, width: '100%', height: 44 })
+                .hoverEffect(HoverEffect.Highlight)
                 .onClick(() => { this.onPushClipboardNow(); })
             }
             .width('100%')
             .padding(12)
-            .backgroundColor('#12FFFFFF')
-            .borderRadius(14)
+            .backgroundColor(surfaceCardBg(DarkRcPalette, this.liveGlass, true))
+            .borderRadius(RcRadius.banner)
           }
           .width('100%')
-          .padding({ left: 16, right: 16, top: 8, bottom: 28 })
+          .padding({ left: 16, right: 16 + this.safeRight, top: 8, bottom: 28 + this.safeBottom })
         }
         .layoutWeight(1)
         .width('100%')
@@ -589,7 +674,8 @@ export struct SessionControlCenter {
       .height('100%')
       .backgroundBlurStyle(this.liveGlass ? BlurStyle.COMPONENT_THICK : BlurStyle.NONE, { colorMode: ThemeColorMode.DARK })
       .backgroundColor(this.liveGlass ? '#CF161822' : '#FF161822')
-      .border({ width: { left: 0.75 }, color: '#2EFFFFFF' })
+      .border({ width: { left: 0.75 }, color: DarkRcPalette.sheetBorder })
+      .transition(drawerTransition(TransitionEdge.END))
     }
     .width('100%')
     .height('100%')

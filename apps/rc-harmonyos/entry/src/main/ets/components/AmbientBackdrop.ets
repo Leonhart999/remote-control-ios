@@ -1,4 +1,4 @@
-import { paletteFor, RcColorPalette } from '../Theme';
+import { LightRcPalette, paletteFor, RcColorPalette, RcRadius } from '../Theme';
 
 @Component
 export struct AmbientBackdrop {
@@ -27,7 +27,7 @@ export struct AmbientBackdrop {
         .radialGradient({
           center: ['50%', '50%'],
           radius: '50%',
-          colors: [[this.isDark ? '#142563EB' : '#1893C5FD', 0.0], ['#00000000', 1.0]],
+          colors: [[this.c().ambientGlowPrimary, 0.0], ['#00000000', 1.0]],
         })
         .position({ x: -130, y: -100 })
       Column()
@@ -36,7 +36,7 @@ export struct AmbientBackdrop {
         .radialGradient({
           center: ['50%', '50%'],
           radius: '50%',
-          colors: [[this.isDark ? '#126366F1' : '#16FDBA74', 0.0], ['#00000000', 1.0]],
+          colors: [[this.c().ambientGlowSecondary, 0.0], ['#00000000', 1.0]],
         })
         .position({ x: '48%', y: '58%' })
     }
@@ -49,7 +49,7 @@ export struct AmbientBackdrop {
 
 @Component
 export struct StatusDot {
-  @Prop dotColor: string = '#34C759';
+  @Prop dotColor: string = LightRcPalette.green;
   @Prop @Watch('onBreathingChange') breathing: boolean = false;
   @State private pulse: boolean = false;
 
@@ -96,70 +96,33 @@ export struct DeviceFormTile {
     return this.c().label;
   }
 
-  @Builder
-  desktopGlyph() {
-    Column({ space: 2 }) {
-      Column()
-        .width(20)
-        .height(13)
-        .borderRadius(2.5)
-        .border({ width: 1.6, color: this.glyphColor() })
-      Row()
-        .width(9)
-        .height(1.8)
-        .borderRadius(1)
-        .backgroundColor(this.glyphColor())
-    }
-    .alignItems(HorizontalAlign.Center)
-  }
-
-  @Builder
-  laptopGlyph() {
-    Column({ space: 1.5 }) {
-      Column()
-        .width(18)
-        .height(12)
-        .borderRadius({ topLeft: 2.5, topRight: 2.5, bottomLeft: 1, bottomRight: 1 })
-        .border({ width: 1.6, color: this.glyphColor() })
-      Row()
-        .width(22)
-        .height(2)
-        .borderRadius(1)
-        .backgroundColor(this.glyphColor())
-    }
-    .alignItems(HorizontalAlign.Center)
+  private formSymbol(): Resource {
+    if (this.form === 'phone') return $r('sys.symbol.phone');
+    if (this.form === 'tablet') return $r('sys.symbol.pad');
+    if (this.form === 'laptop') return $r('sys.symbol.matebook');
+    return $r('sys.symbol.pc');
   }
 
   build() {
     Stack({ alignContent: Alignment.BottomEnd }) {
       Stack({ alignContent: Alignment.Center }) {
-        if (this.form === 'phone') {
-          SymbolGlyph($r('sys.symbol.phone'))
-            .fontSize(20)
-            .fontColor([this.glyphColor()])
-        } else if (this.form === 'tablet') {
-          SymbolGlyph($r('sys.symbol.pad'))
-            .fontSize(20)
-            .fontColor([this.glyphColor()])
-        } else if (this.form === 'laptop') {
-          this.laptopGlyph()
-        } else {
-          this.desktopGlyph()
-        }
+        SymbolGlyph(this.formSymbol())
+          .fontSize(20)
+          .fontColor([this.glyphColor()])
       }
       .width(40)
       .height(40)
-      .borderRadius(11)
+      .borderRadius(RcRadius.tile)
       .backgroundColor(this.offline ? this.c().iconTileOff : Color.Transparent)
       .linearGradient(this.offline ? undefined : {
         angle: 180,
         colors: this.askIn
-          ? [['#42FFAA32', 0.0], ['#1FFFAA32', 1.0]]
+          ? [[this.c().askTileTop, 0.0], [this.c().askTileBottom, 1.0]]
           : [[this.c().iconTileTop, 0.0], [this.c().iconTileBottom, 1.0]],
       })
       .border({
         width: 0.75,
-        color: this.askIn ? '#55FFAA32' : (this.offline ? this.c().iconTileRing : this.c().iconTileRim),
+        color: this.askIn ? this.c().askTileBorder : (this.offline ? this.c().iconTileRing : this.c().iconTileRim),
       })
 
       if (this.remembered && !this.offline && !this.askIn) {

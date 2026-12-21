@@ -188,10 +188,17 @@ export interface RcStrings {
   // Session & Control Center
   sessionConnecting: string;
   sessionWaitingVideo: string;
+  sessionPhaseConnecting: string;
+  sessionPhaseWaitingConsent: string;
+  sessionPhasePaused: string;
+  sessionPhaseWaitingFrame: string;
   sessionDisconnected: string;
   sessionDisconnect: string;
+  sessionDisconnectConfirm: string;
   sessionBackToHub: string;
   sessionSwipeBackAgain: string;
+  sessionSwipeBackToHubAgain: string;
+  sessionReopenUnlock: string;
   sessionKeyboard: string;
   sessionFullKeyboard: string;
   sessionHideFullKeyboard: string;
@@ -250,9 +257,16 @@ export interface RcStrings {
   ccSendClipboardNow: string;
   ccAutoClipboardSync: string;
   ccRequestKeyframe: string;
+  ccKeyframeRequested: string;
+  ccSecureAttentionSent: string;
+  ccMacForceQuitSent: string;
+  ccGamepadDriverInstallSent: string;
+  ccRelayOnlyActive: string;
   zoomReset: string;
   unlockTitle: string;
   unlockPlaceholder: string;
+  unlockPlaceholderWindows: string;
+  unlockPlaceholderMac: string;
   unlockPinMode: string;
   unlockPasswordMode: string;
   unlockRemember: string;
@@ -260,6 +274,12 @@ export interface RcStrings {
   unlockSubmit: string;
   unlockSuccess: string;
   unlockFailed: string;
+  unlockAlreadyUnlocked: string;
+  unlockDisabled: string;
+  unlockRateLimited: string;
+  unlockTimeout: string;
+  unlockStillLocked: string;
+  unlockInvalid: string;
   hintRdp: string;
   hintMacPermission: string;
   hintElevated: string;
@@ -447,10 +467,17 @@ export const ZhRcStrings: RcStrings = {
 
   sessionConnecting: '连接中…',
   sessionWaitingVideo: '正在加载画面…',
+  sessionPhaseConnecting: '正在握手连接…',
+  sessionPhaseWaitingConsent: '等待电脑端点击允许…',
+  sessionPhasePaused: '画面已暂停，正在优化连接…',
+  sessionPhaseWaitingFrame: '已连接，等待首帧画面…',
   sessionDisconnected: '连接已断开',
   sessionDisconnect: '断开连接',
+  sessionDisconnectConfirm: '再点一次断开连接',
   sessionBackToHub: '概览',
   sessionSwipeBackAgain: '再滑一次断开并返回电脑列表',
+  sessionSwipeBackToHubAgain: '再滑一次返回概览',
+  sessionReopenUnlock: '解锁电脑',
   sessionKeyboard: '键盘',
   sessionFullKeyboard: '全键盘',
   sessionHideFullKeyboard: '收起全键盘',
@@ -509,9 +536,16 @@ export const ZhRcStrings: RcStrings = {
   ccSendClipboardNow: '同步本机剪贴板到电脑',
   ccAutoClipboardSync: '自动双向剪贴板同步',
   ccRequestKeyframe: '刷新画面关键帧',
+  ccKeyframeRequested: '已请求刷新关键帧',
+  ccSecureAttentionSent: '已发送 Ctrl+Alt+Del',
+  ccMacForceQuitSent: '已发送强制退出快捷键',
+  ccGamepadDriverInstallSent: '已请求安装手柄驱动',
+  ccRelayOnlyActive: '仅中转路径',
   zoomReset: '重置缩放',
   unlockTitle: '电脑已锁屏',
-  unlockPlaceholder: '输入 Windows PIN 或密码',
+  unlockPlaceholder: '输入登录凭据',
+  unlockPlaceholderWindows: '输入 Windows PIN 或密码',
+  unlockPlaceholderMac: '输入 Mac 登录密码',
   unlockPinMode: 'PIN',
   unlockPasswordMode: '密码',
   unlockRemember: '加密保存凭据',
@@ -519,6 +553,12 @@ export const ZhRcStrings: RcStrings = {
   unlockSubmit: '解锁',
   unlockSuccess: '已发送解锁指令',
   unlockFailed: '解锁失败，请检查凭据',
+  unlockAlreadyUnlocked: '电脑已处于解锁状态',
+  unlockDisabled: '电脑端未开启远程解锁',
+  unlockRateLimited: '尝试次数过多，请稍后再试',
+  unlockTimeout: '等待锁屏响应超时，请重试',
+  unlockStillLocked: '解锁失败，请检查 PIN 或密码是否正确',
+  unlockInvalid: '凭据格式无效，请重新输入',
   hintRdp: '电脑正处于远程桌面会话，部分画面采集可能受限',
   hintMacPermission: '请在 Mac 系统设置中授予屏幕录制与辅助功能权限',
   hintElevated: '当前聚焦管理员权限窗口，若无法点击请以管理员身份运行被控端',
@@ -706,10 +746,17 @@ export const EnRcStrings: RcStrings = {
 
   sessionConnecting: 'Connecting…',
   sessionWaitingVideo: 'Loading video…',
+  sessionPhaseConnecting: 'Handshaking…',
+  sessionPhaseWaitingConsent: 'Waiting for approval on PC…',
+  sessionPhasePaused: 'Stream paused while optimizing…',
+  sessionPhaseWaitingFrame: 'Connected, waiting for first frame…',
   sessionDisconnected: 'Disconnected',
   sessionDisconnect: 'Disconnect',
+  sessionDisconnectConfirm: 'Tap again to disconnect',
   sessionBackToHub: 'Hub',
   sessionSwipeBackAgain: 'Swipe back again to disconnect',
+  sessionSwipeBackToHubAgain: 'Swipe back again to return to Hub',
+  sessionReopenUnlock: 'Unlock PC',
   sessionKeyboard: 'Keyboard',
   sessionFullKeyboard: 'Full keyboard',
   sessionHideFullKeyboard: 'Hide keys',
@@ -768,9 +815,16 @@ export const EnRcStrings: RcStrings = {
   ccSendClipboardNow: 'Push Local Clipboard to PC',
   ccAutoClipboardSync: 'Auto Bidirectional Clipboard',
   ccRequestKeyframe: 'Refresh Keyframe',
+  ccKeyframeRequested: 'Keyframe refresh requested',
+  ccSecureAttentionSent: 'Sent Ctrl+Alt+Del',
+  ccMacForceQuitSent: 'Sent Force Quit shortcut',
+  ccGamepadDriverInstallSent: 'Gamepad driver install requested',
+  ccRelayOnlyActive: 'Relay-only path',
   zoomReset: 'Reset Zoom',
   unlockTitle: 'Computer Locked',
-  unlockPlaceholder: 'Enter Windows PIN or password',
+  unlockPlaceholder: 'Enter login credential',
+  unlockPlaceholderWindows: 'Enter Windows PIN or password',
+  unlockPlaceholderMac: 'Enter Mac login password',
   unlockPinMode: 'PIN',
   unlockPasswordMode: 'Password',
   unlockRemember: 'Save Credential',
@@ -778,6 +832,12 @@ export const EnRcStrings: RcStrings = {
   unlockSubmit: 'Unlock',
   unlockSuccess: 'Unlock request sent',
   unlockFailed: 'Unlock failed. Check your credential.',
+  unlockAlreadyUnlocked: 'Computer is already unlocked',
+  unlockDisabled: 'Remote unlock is disabled on the host',
+  unlockRateLimited: 'Too many unlock attempts. Try again later.',
+  unlockTimeout: 'Timed out waiting for lock screen response',
+  unlockStillLocked: 'Still locked. Check your PIN or password.',
+  unlockInvalid: 'Invalid credential format',
   hintRdp: 'Host is in an RDP session; capture may be limited.',
   hintMacPermission: 'Grant Screen Recording & Accessibility permissions on Mac.',
   hintElevated: 'Focused window is elevated; run host as admin to click it.',
@@ -798,11 +858,20 @@ export function countDevicesText(s: RcStrings, count: number): string {
 }
 
 export function localizeNativeMessage(s: RcStrings, raw: string): string {
-  if (!s.isEn && raw === 'Could not open the protected device identity. Unlock this device and retry.') {
-    return '无法读取受保护的设备身份。请解锁本机后重试，勿清除应用数据。';
+  if (!s.isEn) {
+    if (raw === 'Could not open the protected device identity. Unlock this device and retry.') {
+      return '无法读取受保护的设备身份。请解锁本机后重试，勿清除应用数据。';
+    }
+    if (raw === 'File transfer updates delayed; check pending files') return '文件传输更新延迟，请检查待接收文件。';
+    if (raw === 'Video surface unavailable') return '视频渲染表面不可用';
+    if (raw === 'Switching to H.264') return '正在切换至 H.264 编码';
+    if (raw === 'Video decoder failed. Requesting a new keyframe.') return '视频解码异常，正在请求新的关键帧';
+    if (raw === 'Audio playback unavailable') return '音频播放不可用';
+    if (raw === 'Engine error') return '底层引擎错误';
+    if (raw === 'Operation cancelled') return '操作已取消';
+    if (raw === 'Cannot schedule operation') return '无法调度该操作，请重试';
+    return raw;
   }
-  if (!s.isEn && raw === 'File transfer updates delayed; check pending files') return '文件传输更新延迟，请检查待接收文件。';
-  if (!s.isEn) return raw;
   if (raw === '连接码已识别，正在与对方握手…') return 'Connection code recognized, handshaking…';
   if (raw === '连接码已识别。中转未响应，正在尝试直连电脑…') return 'Relay unreachable; trying direct connection…';
   if (raw.startsWith('中转未接受该连接码') || raw.startsWith('中转未找到有效邀请')) {

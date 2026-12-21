@@ -4,6 +4,7 @@ import { inputDevice } from '@kit.InputKit';
 import * as core from 'libentry.so';
 import { GamepadAxes, NativeContacts, PenInput, PhysicalGamepads, RelativeMouse, WindowCursorLock } from '../HardwareInput';
 import { InputWindow, RelativeCursor } from '../InputWindow';
+import { easeMicro, MOTION_FAST_MS, springSnappy } from '../Motion';
 import {
   computePanClamp,
   CursorShapeMeta,
@@ -19,20 +20,127 @@ import { RcStrings, stringsFor } from '../Strings';
 const TOUCH_PHASE_DOWN = 1;
 const TOUCH_PHASE_MOVE = 2;
 const TOUCH_PHASE_UP = 3;
+const SCROLL_STEP_Y = 10;
+const SCROLL_STEP_X = 14;
+const SCROLL_WHEEL_UNIT = 48;
+const PINCH_RATIO_THRESHOLD = 0.16;
+const PINCH_DIST_THRESHOLD_VP = 22;
+const TWO_FINGER_SCROLL_LOCK_VP = 16;
+const DOUBLE_TAP_MAX_DIST_VP = 36;
+const SCROLL_INERTIA_TICK_MS = 16;
+const SCROLL_INERTIA_DECAY = 0.88;
+const SCROLL_INERTIA_MIN_VEL = 0.04;
 
 export class VideoSurface extends XComponentController {
   onSurfaceCreated(id: string): void { core.surface(id); }
+  onSurfaceChanged(id: string, rect: SurfaceRect): void {
+    if (rect.surfaceWidth > 0 && rect.surfaceHeight > 0) {
+      core.surface(id);
+    }
+  }
   onSurfaceDestroyed(id: string): void { core.detachSurface(id); }
+}
+
+@Component
+struct RemoteCursorOverlay {
+  @Prop videoWidth: number = 1;
+  @Prop videoHeight: number = 1;
+  @Prop zoom: number = 1;
+  @Prop panX: number = 0;
+  @Prop panY: number = 0;
+  cursorBitmaps: Map<number, image.PixelMap> = new Map<number, image.PixelMap>();
+  cursorMetas: Map<number, CursorShapeMeta> = new Map<number, CursorShapeMeta>();
+
+  @StorageProp('rcCursorX') private cursorX: number = -1;
+  @StorageProp('rcCursorY') private cursorY: number = -1;
+  @StorageProp('rcCursorHidden') private cursorHidden: boolean = false;
+  @StorageProp('rcCursorUseId') private cursorUseId: number = 0;
+  @StorageProp('rcCursorRevision') private cursorRevision: number = 0;
+
+  private hasCustomCursor(): boolean {
+    return this.cursorRevision >= 0 &&
+      this.cursorUseId > 0 &&
+      this.cursorBitmaps.has(this.cursorUseId) &&
+      this.cursorMetas.has(this.cursorUseId);
+  }
+
+  private viewportCursorScale(): number {
+    // Keep cursor crisp relative to unzoomed viewport width rather than magnifying with zoom.
+    return Math.max(0.7, Math.min(1.25, this.videoWidth / 960));
+  }
+
+  private cursorDisplayW(): number {
+    const meta = this.cursorMetas.get(this.cursorUseId);
+    if (!meta) return 20;
+    const baseW = meta.dispW > 0 ? meta.dispW : (meta.width > 0 ? meta.width : 20);
+    return Math.max(12, Math.min(44, Math.round(baseW * this.viewportCursorScale())));
+  }
+
+  private cursorDisplayH(): number {
+    const meta = this.cursorMetas.get(this.cursorUseId);
+    if (!meta) return 20;
+    const baseH = meta.dispH > 0 ? meta.dispH : (meta.height > 0 ? meta.height : 20);
+    return Math.max(12, Math.min(44, Math.round(baseH * this.viewportCursorScale())));
+  }
+
+  private screenBaseX(): number {
+    const unzoomedX = (this.cursorX * this.videoWidth) / 65535;
+    const centerX = this.videoWidth / 2;
+    return (unzoomedX - centerX) * this.zoom + centerX + this.panX;
+  }
+
+  private screenBaseY(): number {
+    const unzoomedY = (this.cursorY * this.videoHeight) / 65535;
+    const centerY = this.videoHeight / 2;
+    return (unzoomedY - centerY) * this.zoom + centerY + this.panY;
+  }
+
+  private cursorDisplayX(): number {
+    const base = this.screenBaseX();
+    if (!this.hasCustomCursor()) return base - 6;
+    const meta = this.cursorMetas.get(this.cursorUseId) as CursorShapeMeta;
+    const scale = meta.width > 0 ? (this.cursorDisplayW() / meta.width) : 1;
+    return base - meta.hotX * scale;
+  }
+
+  private cursorDisplayY(): number {
+    const base = this.screenBaseY();
+    if (!this.hasCustomCursor()) return base - 6;
+    const meta = this.cursorMetas.get(this.cursorUseId) as CursorShapeMeta;
+    const scale = meta.height > 0 ? (this.cursorDisplayH() / meta.height) : 1;
+    return base - meta.hotY * scale;
+  }
+
+  build() {
+    Stack({ alignContent: Alignment.TopStart }) {
+      if (!this.cursorHidden && this.cursorX >= 0 && this.cursorY >= 0) {
+        if (this.hasCustomCursor()) {
+          Image(this.cursorBitmaps.get(this.cursorUseId))
+            .width(this.cursorDisplayW())
+            .height(this.cursorDisplayH())
+            .translate({ x: this.cursorDisplayX(), y: this.cursorDisplayY() })
+            .hitTestBehavior(HitTestMode.None)
+        } else {
+          Circle()
+            .width(12)
+            .height(12)
+            .fill(Color.White)
+            .stroke(Color.Black)
+            .strokeWidth(2)
+            .translate({ x: this.cursorDisplayX(), y: this.cursorDisplayY() })
+            .hitTestBehavior(HitTestMode.None)
+        }
+      }
+    }
+    .width('100%')
+    .height('100%')
+    .hitTestBehavior(HitTestMode.None)
+  }
 }
 
 @Component
 export struct Desktop {
   @Prop @Watch('onAspectChange') aspect: number = 16 / 9;
-  @Prop cursorX: number = -1;
-  @Prop cursorY: number = -1;
-  @Prop cursorHidden: boolean = false;
-  @Prop cursorUseId: number = 0;
-  @Prop cursorRevision: number = 0;
   cursorBitmaps: Map<number, image.PixelMap> = new Map<number, image.PixelMap>();
   cursorMetas: Map<number, CursorShapeMeta> = new Map<number, CursorShapeMeta>();
   @Prop @Watch('onInteractiveChange') interactive: boolean = false;
@@ -46,6 +154,11 @@ export struct Desktop {
   @Prop @Watch('onImeVisibilityChange') imeOpen: boolean = false;
   onInputReleased: () => void = () => {};
   onCancelImeTap: () => void = () => {};
+
+  @StorageProp('rcSafeTop') private safeTop: number = 0;
+  @StorageProp('rcSafeLeft') private safeLeft: number = 0;
+  @StorageProp('rcSafeRight') private safeRight: number = 0;
+  @StorageProp('rcSafeBottom') private safeBottom: number = 0;
 
   @State private availableWidth: number = 1;
   @State private availableHeight: number = 1;
@@ -92,11 +205,14 @@ export struct Desktop {
   private lastX: number = 0;
   private lastY: number = 0;
   private downTimeMs: number = 0;
+  private lastMoveTimeMs: number = 0;
   private movedFar: boolean = false;
   private maxFingers: number = 0;
   private dragButtonDown: boolean = false;
   private rightClickFired: boolean = false;
   private lastTapTimeMs: number = 0;
+  private lastTapX: number = 0;
+  private lastTapY: number = 0;
   private virtualX: number = 32768;
   private virtualY: number = 32768;
 
@@ -106,8 +222,13 @@ export struct Desktop {
   private twoFingerLastMidX: number = 0;
   private twoFingerLastMidY: number = 0;
   private twoFingerPinching: boolean = false;
+  private twoFingerScrolling: boolean = false;
+  private twoFingerTravel: number = 0;
+  private twoFingerLastMoveMs: number = 0;
   private scrollAccumY: number = 0;
   private scrollAccumX: number = 0;
+  private scrollVelX: number = 0;
+  private scrollVelY: number = 0;
 
   // Scroll wheel & pan wheel
   private wheelLastY: number = 0;
@@ -121,6 +242,7 @@ export struct Desktop {
   // Timers
   private holdTimer: number = -1;
   private rippleTimer: number = -1;
+  private scrollInertiaTimer: number = -1;
 
   private s(): RcStrings {
     return stringsFor(this.isEn);
@@ -144,12 +266,66 @@ export struct Desktop {
     this.holdRingVisible = false;
   }
 
+  private stopScrollInertia(): void {
+    if (this.scrollInertiaTimer !== -1) {
+      clearInterval(this.scrollInertiaTimer);
+      this.scrollInertiaTimer = -1;
+    }
+    this.scrollVelX = 0;
+    this.scrollVelY = 0;
+  }
+
+  private flushScrollAccum(): void {
+    if (Math.abs(this.scrollAccumY) >= SCROLL_STEP_Y) {
+      const ticks = Math.trunc(this.scrollAccumY / SCROLL_STEP_Y);
+      this.scrollAccumY -= ticks * SCROLL_STEP_Y;
+      core.wheel(ticks * SCROLL_WHEEL_UNIT, false);
+    }
+    if (Math.abs(this.scrollAccumX) >= SCROLL_STEP_X) {
+      const ticks = Math.trunc(this.scrollAccumX / SCROLL_STEP_X);
+      this.scrollAccumX -= ticks * SCROLL_STEP_X;
+      core.wheel(-ticks * SCROLL_WHEEL_UNIT, true);
+    }
+  }
+
+  private startScrollInertia(): void {
+    if (!this.acceptsInput()) {
+      this.stopScrollInertia();
+      return;
+    }
+    if (Math.hypot(this.scrollVelX, this.scrollVelY) < SCROLL_INERTIA_MIN_VEL) {
+      this.stopScrollInertia();
+      return;
+    }
+    if (this.scrollInertiaTimer !== -1) {
+      clearInterval(this.scrollInertiaTimer);
+      this.scrollInertiaTimer = -1;
+    }
+    this.scrollInertiaTimer = setInterval(() => {
+      if (!this.acceptsInput()) {
+        this.stopScrollInertia();
+        return;
+      }
+      this.scrollAccumX += this.scrollVelX * SCROLL_INERTIA_TICK_MS;
+      this.scrollAccumY += this.scrollVelY * SCROLL_INERTIA_TICK_MS;
+      this.flushScrollAccum();
+      this.scrollVelX *= SCROLL_INERTIA_DECAY;
+      this.scrollVelY *= SCROLL_INERTIA_DECAY;
+      if (Math.hypot(this.scrollVelX, this.scrollVelY) < SCROLL_INERTIA_MIN_VEL) {
+        this.stopScrollInertia();
+      }
+    }, SCROLL_INERTIA_TICK_MS);
+  }
+
   private showRipple(x: number, y: number): void {
     this.rippleX = x;
     this.rippleY = y;
     this.rippleVisible = true;
     clearTimeout(this.rippleTimer);
-    this.rippleTimer = setTimeout(() => { this.rippleVisible = false; }, 220);
+    this.rippleTimer = setTimeout(() => {
+      this.rippleTimer = -1;
+      this.rippleVisible = false;
+    }, 220);
   }
 
   private resetZoom(): void {
@@ -167,10 +343,10 @@ export struct Desktop {
   private syncVirtualCursor(): void {
     this.lastSentMoveX = -1;
     this.lastSentMoveY = -1;
-    if (this.cursorX >= 0 && this.cursorY >= 0) {
-      this.virtualX = this.cursorX;
-      this.virtualY = this.cursorY;
-    }
+    const storedX = AppStorage.get<number>('rcCursorX');
+    const storedY = AppStorage.get<number>('rcCursorY');
+    if (storedX !== undefined && storedX >= 0) this.virtualX = storedX;
+    if (storedY !== undefined && storedY >= 0) this.virtualY = storedY;
   }
 
   private sendMoveIfChanged(x: number, y: number): void {
@@ -257,6 +433,7 @@ export struct Desktop {
   }
 
   private release(): void {
+    this.stopScrollInertia();
     this.clearTimers();
     this.escapeDown = false;
     this.resetMouse();
@@ -271,6 +448,10 @@ export struct Desktop {
     this.rightClickFired = false;
     this.maxFingers = 0;
     this.twoFingerPinching = false;
+    this.twoFingerScrolling = false;
+    this.twoFingerTravel = 0;
+    this.scrollAccumX = 0;
+    this.scrollAccumY = 0;
     this.lastSentMoveX = -1;
     this.lastSentMoveY = -1;
     core.release();
@@ -403,6 +584,7 @@ export struct Desktop {
     }
 
     if (event.type === TouchType.Down) {
+      this.stopScrollInertia();
       if (fingerCount > this.maxFingers) this.maxFingers = fingerCount;
       if (fingerCount === 1 && event.changedTouches.length > 0) {
         const pt = event.changedTouches[0];
@@ -413,12 +595,17 @@ export struct Desktop {
         this.lastX = pt.x;
         this.lastY = pt.y;
         this.downTimeMs = now;
+        this.lastMoveTimeMs = now;
         this.movedFar = false;
         this.rightClickFired = false;
         this.twoFingerPinching = false;
+        this.twoFingerScrolling = false;
+        this.twoFingerTravel = 0;
         this.syncVirtualCursor();
 
-        if (!this.relativeMouse && this.touchMode === 'trackpad' && (now - this.lastTapTimeMs) < 280) {
+        const doubleTapWithinDist = Math.hypot(pt.x - this.lastTapX, pt.y - this.lastTapY) <= DOUBLE_TAP_MAX_DIST_VP;
+        if (!this.relativeMouse && this.touchMode === 'trackpad' &&
+          (now - this.lastTapTimeMs) < 280 && doubleTapWithinDist) {
           this.dragButtonDown = true;
           core.button(0, true);
           triggerHaptic(this.feedbackPrefs.trackpadHaptic, false);
@@ -441,8 +628,13 @@ export struct Desktop {
         this.twoFingerLastMidX = (a.x + b.x) / 2;
         this.twoFingerLastMidY = (a.y + b.y) / 2;
         this.twoFingerPinching = false;
+        this.twoFingerScrolling = false;
+        this.twoFingerTravel = 0;
+        this.twoFingerLastMoveMs = Date.now();
         this.scrollAccumX = 0;
         this.scrollAccumY = 0;
+        this.scrollVelX = 0;
+        this.scrollVelY = 0;
       } else if (fingerCount >= 3) {
         this.clearTimers();
         if (this.dragButtonDown) {
@@ -460,48 +652,66 @@ export struct Desktop {
       if (fingerCount === 2) {
         const a = event.touches[0];
         const b = event.touches[1];
+        const now = Date.now();
+        const dt = Math.max(4, Math.min(80, now - this.twoFingerLastMoveMs));
+        this.twoFingerLastMoveMs = now;
         const dist = Math.max(1, Math.hypot(b.x - a.x, b.y - a.y));
+        const prevMidX = this.twoFingerLastMidX;
+        const prevMidY = this.twoFingerLastMidY;
         const midX = (a.x + b.x) / 2;
         const midY = (a.y + b.y) / 2;
-        const dMidX = midX - this.twoFingerLastMidX;
-        const dMidY = midY - this.twoFingerLastMidY;
+        const dMidX = midX - prevMidX;
+        const dMidY = midY - prevMidY;
         this.twoFingerLastMidX = midX;
         this.twoFingerLastMidY = midY;
 
-        if (Math.hypot(dMidX, dMidY) > 3) {
+        const stepDist = Math.hypot(dMidX, dMidY);
+        this.twoFingerTravel += stepDist;
+        if (stepDist > 3 || this.twoFingerTravel > 6) {
           this.movedFar = true;
         }
 
         const ratio = dist / Math.max(1, this.twoFingerStartDist);
-        if (!this.twoFingerPinching && Math.abs(ratio - 1) > 0.09) {
-          this.twoFingerPinching = true;
+        const distDelta = Math.abs(dist - this.twoFingerStartDist);
+        if (!this.twoFingerPinching && !this.twoFingerScrolling) {
+          if (Math.abs(ratio - 1) > PINCH_RATIO_THRESHOLD && distDelta > PINCH_DIST_THRESHOLD_VP) {
+            this.twoFingerPinching = true;
+            this.scrollVelX = 0;
+            this.scrollVelY = 0;
+          } else if (this.twoFingerTravel > TWO_FINGER_SCROLL_LOCK_VP) {
+            this.twoFingerScrolling = true;
+          }
         }
 
         if (this.twoFingerPinching) {
+          const prevZoom = this.zoom;
           const nextZoom = Math.min(6, Math.max(1, this.twoFingerStartZoom * ratio));
+          const centerX = this.videoWidth() / 2;
+          const centerY = this.videoHeight() / 2;
+          const scaleRatio = nextZoom / Math.max(0.01, prevZoom);
+          const targetPanX = (midX - centerX) - (prevMidX - centerX - this.panX) * scaleRatio;
+          const targetPanY = (midY - centerY) - (prevMidY - centerY - this.panY) * scaleRatio;
           this.zoom = nextZoom;
-          this.applyPan(dMidX, dMidY);
+          const clamped = computePanClamp(nextZoom, this.videoWidth(), this.videoHeight(), targetPanX, targetPanY);
+          this.panX = clamped[0];
+          this.panY = clamped[1];
         } else if (this.zoom > 1.05 && this.touchMode === 'direct') {
           this.applyPan(dMidX, dMidY);
         } else {
           this.scrollAccumY += dMidY;
           this.scrollAccumX += dMidX;
-          if (Math.abs(this.scrollAccumY) >= 18) {
-            const ticks = Math.trunc(this.scrollAccumY / 18);
-            this.scrollAccumY -= ticks * 18;
-            core.wheel(ticks * 90, false);
-          }
-          if (Math.abs(this.scrollAccumX) >= 24) {
-            const ticks = Math.trunc(this.scrollAccumX / 24);
-            this.scrollAccumX -= ticks * 24;
-            core.wheel(-ticks * 90, true);
-          }
+          this.scrollVelX = this.scrollVelX * 0.5 + (dMidX / dt) * 0.5;
+          this.scrollVelY = this.scrollVelY * 0.5 + (dMidY / dt) * 0.5;
+          this.flushScrollAccum();
         }
         return;
       }
 
       if (fingerCount === 1 && event.touches[0].id === this.activeTouchId && this.maxFingers === 1) {
         const pt = event.touches[0];
+        const now = Date.now();
+        const dt = Math.max(4, Math.min(80, now - this.lastMoveTimeMs));
+        this.lastMoveTimeMs = now;
         const dx = pt.x - this.lastX;
         const dy = pt.y - this.lastY;
         this.lastX = pt.x;
@@ -521,8 +731,10 @@ export struct Desktop {
           const rdy = Math.round(dy * 1.6);
           if (rdx !== 0 || rdy !== 0) core.mouseDelta(rdx, rdy);
         } else if (this.touchMode === 'trackpad') {
-          const gainX = (65535 / Math.max(240, this.videoWidth())) * 1.25 / this.zoom;
-          const gainY = (65535 / Math.max(180, this.videoHeight())) * 1.25 / this.zoom;
+          const speed = Math.hypot(dx, dy) / dt;
+          const accel = 0.85 + Math.min(1.35, Math.pow(speed, 0.75) * 0.9);
+          const gainX = (65535 / Math.max(240, this.videoWidth())) * 1.15 * accel / this.zoom;
+          const gainY = (65535 / Math.max(180, this.videoHeight())) * 1.15 * accel / this.zoom;
           this.virtualX = Math.min(65535, Math.max(0, Math.round(this.virtualX + dx * gainX)));
           this.virtualY = Math.min(65535, Math.max(0, Math.round(this.virtualY + dy * gainY)));
           this.sendMoveIfChanged(this.virtualX, this.virtualY);
@@ -538,7 +750,8 @@ export struct Desktop {
       if (remaining > 0) return;
 
       this.clearTimers();
-      const elapsed = Date.now() - this.downTimeMs;
+      const now = Date.now();
+      const elapsed = now - this.downTimeMs;
       if (this.dragButtonDown) {
         core.button(0, false);
         this.dragButtonDown = false;
@@ -550,7 +763,9 @@ export struct Desktop {
           }
           core.button(0, true);
           this.onTapUp();
-          this.lastTapTimeMs = Date.now();
+          this.lastTapTimeMs = now;
+          this.lastTapX = this.downX;
+          this.lastTapY = this.downY;
           if (isDirect ? this.feedbackPrefs.directRipple : this.feedbackPrefs.trackpadRipple) {
             this.showRipple(this.downX, this.downY);
           }
@@ -563,12 +778,17 @@ export struct Desktop {
           triggerHaptic(this.feedbackPrefs.uiHaptic, false);
           this.onToggleIme();
         }
+      } else if (this.maxFingers === 2 && !this.twoFingerPinching && this.movedFar &&
+        !(this.zoom > 1.05 && this.touchMode === 'direct') && (now - this.twoFingerLastMoveMs) < 90) {
+        this.startScrollInertia();
       }
 
       this.activeTouchId = -1;
       this.maxFingers = 0;
       this.rightClickFired = false;
       this.twoFingerPinching = false;
+      this.twoFingerScrolling = false;
+      this.twoFingerTravel = 0;
     }
   }
 
@@ -678,41 +898,6 @@ export struct Desktop {
     }
   }
 
-  private hasCustomCursor(): boolean {
-    return this.cursorRevision >= 0 &&
-      this.cursorUseId > 0 &&
-      this.cursorBitmaps.has(this.cursorUseId) &&
-      this.cursorMetas.has(this.cursorUseId);
-  }
-
-  private cursorDisplayX(): number {
-    const base = (this.cursorX * this.videoWidth()) / 65535;
-    if (!this.hasCustomCursor()) return base - 6;
-    const meta = this.cursorMetas.get(this.cursorUseId) as CursorShapeMeta;
-    const scale = meta.width > 0 ? (this.cursorDisplayW() / meta.width) : 1;
-    return base - meta.hotX * scale;
-  }
-
-  private cursorDisplayY(): number {
-    const base = (this.cursorY * this.videoHeight()) / 65535;
-    if (!this.hasCustomCursor()) return base - 6;
-    const meta = this.cursorMetas.get(this.cursorUseId) as CursorShapeMeta;
-    const scale = meta.height > 0 ? (this.cursorDisplayH() / meta.height) : 1;
-    return base - meta.hotY * scale;
-  }
-
-  private cursorDisplayW(): number {
-    const meta = this.cursorMetas.get(this.cursorUseId);
-    if (!meta) return 20;
-    return Math.max(12, Math.min(48, meta.dispW || meta.width || 20));
-  }
-
-  private cursorDisplayH(): number {
-    const meta = this.cursorMetas.get(this.cursorUseId);
-    if (!meta) return 20;
-    return Math.max(12, Math.min(48, meta.dispH || meta.height || 20));
-  }
-
   private deviceChanged = (event: inputDevice.DeviceListener): void => {
     if (!this.watchingDevices || event.type !== 'remove') return;
     this.gamepads.remove(event.deviceId);
@@ -762,31 +947,22 @@ export struct Desktop {
         .width('100%')
         .height('100%')
         .hitTestBehavior(HitTestMode.None)
-
-      if (!this.cursorHidden && this.cursorX >= 0 && this.cursorY >= 0) {
-        if (this.hasCustomCursor()) {
-          Image(this.cursorBitmaps.get(this.cursorUseId))
-            .width(this.cursorDisplayW())
-            .height(this.cursorDisplayH())
-            .translate({ x: this.cursorDisplayX(), y: this.cursorDisplayY() })
-            .hitTestBehavior(HitTestMode.None)
-        } else {
-          Circle()
-            .width(12)
-            .height(12)
-            .fill(Color.White)
-            .stroke(Color.Black)
-            .strokeWidth(2)
-            .translate({ x: this.cursorDisplayX(), y: this.cursorDisplayY() })
-            .hitTestBehavior(HitTestMode.None)
-        }
-      }
     }
     .width('100%')
     .height('100%')
     .scale({ x: this.zoom, y: this.zoom })
     .translate({ x: this.panX, y: this.panY })
     .hitTestBehavior(HitTestMode.None)
+
+    RemoteCursorOverlay({
+      videoWidth: this.videoWidth(),
+      videoHeight: this.videoHeight(),
+      zoom: this.zoom,
+      panX: this.panX,
+      panY: this.panY,
+      cursorBitmaps: this.cursorBitmaps,
+      cursorMetas: this.cursorMetas,
+    })
 
     this.pointerFeedback()
   }
@@ -801,6 +977,14 @@ export struct Desktop {
         .stroke('#AAFFFFFF')
         .strokeWidth(1.5)
         .translate({ x: this.rippleX - 18, y: this.rippleY - 18 })
+        .transition(TransitionEffect.asymmetric(
+          TransitionEffect.OPACITY
+            .combine(TransitionEffect.scale({ x: 0.45, y: 0.45 }))
+            .animation({ curve: springSnappy() }),
+          TransitionEffect.OPACITY
+            .combine(TransitionEffect.scale({ x: 1.25, y: 1.25 }))
+            .animation({ duration: MOTION_FAST_MS, curve: easeMicro() }),
+        ))
         .hitTestBehavior(HitTestMode.None)
     }
 
@@ -812,6 +996,14 @@ export struct Desktop {
         .stroke('#CC30D158')
         .strokeWidth(2)
         .translate({ x: this.holdRingX - 26, y: this.holdRingY - 26 })
+        .transition(TransitionEffect.asymmetric(
+          TransitionEffect.OPACITY
+            .combine(TransitionEffect.scale({ x: 0.6, y: 0.6 }))
+            .animation({ curve: springSnappy() }),
+          TransitionEffect.OPACITY
+            .combine(TransitionEffect.scale({ x: 1.15, y: 1.15 }))
+            .animation({ duration: MOTION_FAST_MS, curve: easeMicro() }),
+        ))
         .hitTestBehavior(HitTestMode.None)
     }
     if (this.penHoverX >= 0) {
@@ -898,8 +1090,16 @@ export struct Desktop {
       const nextW = Math.max(1, Number(after.width));
       const nextH = Math.max(1, Number(after.height));
       if (this.availableWidth !== nextW || this.availableHeight !== nextH) {
+        this.stopScrollInertia();
+        this.clearTimers();
+        clearTimeout(this.rippleTimer);
+        this.rippleTimer = -1;
+        this.rippleVisible = false;
         this.relative.reset();
         this.penHoverX = -1;
+        if (this.activeTouchId >= 0 || this.maxFingers > 0 || this.dragButtonDown) {
+          this.release();
+        }
       }
       if (this.availableWidth !== nextW) this.availableWidth = nextW;
       if (this.availableHeight !== nextH) this.availableHeight = nextH;
@@ -920,7 +1120,10 @@ export struct Desktop {
         .fontColor('#F5F5F7')
         .backgroundColor(this.locked ? '#CC146C40' : '#B314161E')
         .padding({ left: 14, right: 14 })
-        .position({ x: 14, y: this.penSeen ? 96 : 52 })
+        .position({
+          x: Math.max(14, this.safeLeft + 14),
+          y: Math.max(52, this.safeTop + 12) + (this.penSeen ? 44 : 0),
+        })
         .focusOnTouch(false)
         .onClick(() => { this.toggleCursorLock(); })
     }
@@ -932,7 +1135,10 @@ export struct Desktop {
         .fontColor(this.eraser ? '#141519' : '#F5F5F7')
         .backgroundColor(this.eraser ? '#E6FF9F0A' : '#B314161E')
         .padding({ left: 14, right: 14 })
-        .position({ x: 14, y: 52 })
+        .position({
+          x: Math.max(14, this.safeLeft + 14),
+          y: Math.max(52, this.safeTop + 12),
+        })
         .focusOnTouch(false)
         .accessibilityText(this.isEn ? 'Toggle pen and eraser' : '切换画笔和橡皮擦')
         .onClick(() => { this.toggleEraser(); })
@@ -941,25 +1147,35 @@ export struct Desktop {
 
   @Builder
   scrollStrip() {
-    // Right-edge scroll wheel strip
+    // Right-edge scroll wheel strip inset away from the system back-gesture zone with a >=44vp hit target.
     if (this.interactive && this.feedbackPrefs.showScrollWheel && !this.nativeMultiTouch) {
-      Column({ space: 4 }) {
-        Text('▲').fontSize(9).fontColor('#88FFFFFF')
-        Column().width(3).height(56).backgroundColor('#66FFFFFF').borderRadius(2)
-        Text('▼').fontSize(9).fontColor('#88FFFFFF')
+      Column() {
+        Column({ space: 4 }) {
+          Text('▲').fontSize(9).fontColor('#88FFFFFF')
+          Column().width(3).height(56).backgroundColor('#66FFFFFF').borderRadius(2)
+          Text('▼').fontSize(9).fontColor('#88FFFFFF')
+        }
+        .width(28)
+        .height(104)
+        .justifyContent(FlexAlign.Center)
+        .alignItems(HorizontalAlign.Center)
+        .backgroundColor('#5514161E')
+        .borderRadius(14)
+        .border({ width: 0.5, color: '#33FFFFFF' })
       }
-      .width(28)
-      .height(104)
+      .width(44)
+      .height(112)
       .justifyContent(FlexAlign.Center)
       .alignItems(HorizontalAlign.Center)
-      .backgroundColor('#5514161E')
-      .borderRadius(14)
-      .border({ width: 0.5, color: '#33FFFFFF' })
-      .position({ x: Math.max(8, this.availableWidth - 36), y: Math.max(60, this.availableHeight / 2 - 52) })
+      .position({
+        x: Math.max(8, this.availableWidth - Math.max(20, this.safeRight + 20) - 44),
+        y: Math.max(this.safeTop + 60, this.availableHeight / 2 - 56),
+      })
       .onTouch((e: TouchEvent) => {
         if (!this.acceptsInput() || e.touches.length === 0) return;
         const y = e.touches[0].y;
         if (e.type === TouchType.Down) {
+          this.stopScrollInertia();
           this.wheelLastY = y;
           triggerHaptic(this.feedbackPrefs.keyboardWheelHaptic, false);
         } else if (e.type === TouchType.Move) {
@@ -986,7 +1202,10 @@ export struct Desktop {
         .borderRadius(15)
         .border({ width: 0.5, color: '#44FFFFFF' })
         .padding({ left: 12, right: 12 })
-        .position({ x: 14, y: Math.max(58, this.availableHeight - 46) })
+        .position({
+          x: Math.max(14, this.safeLeft + 14),
+          y: Math.max(this.safeTop + 58, this.availableHeight - Math.max(46, this.safeBottom + 46)),
+        })
         .focusOnTouch(false)
         .onClick(() => { this.resetZoom(); })
     }
@@ -1006,11 +1225,15 @@ export struct Desktop {
       }
       .width(64)
       .height(64)
-      .position({ x: Math.max(8, this.availableWidth - 80), y: Math.max(60, this.availableHeight - 86) })
+      .position({
+        x: Math.max(8, this.availableWidth - Math.max(20, this.safeRight + 20) - 64),
+        y: Math.max(this.safeTop + 60, this.availableHeight - Math.max(86, this.safeBottom + 86)),
+      })
       .onTouch((e: TouchEvent) => {
         if (e.touches.length === 0) return;
         const p = e.touches[0];
         if (e.type === TouchType.Down) {
+          this.stopScrollInertia();
           this.panPadLastX = p.x;
           this.panPadLastY = p.y;
         } else if (e.type === TouchType.Move) {

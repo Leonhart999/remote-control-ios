@@ -11,6 +11,47 @@ import { KbmDevice, KbmStore } from '../KbmDevice';
 import { KbmEditorPanel } from './KbmEditorPanel';
 
 @Component
+struct KbmControlBadge {
+  @Prop control: KbmControl = newControl('', 'key');
+  @Prop boxCx: number = 0;
+  @Prop boxCy: number = 0;
+  @Prop boxSize: number = 44;
+  @Prop isPressed: boolean = false;
+  @Prop isSelected: boolean = false;
+  @Prop isEn: boolean = false;
+
+  build() {
+    Text(controlLabel(this.control) + (this.control.triggerMode === 'turbo' ? `\n${this.control.turboRateHz} Hz` :
+      this.control.triggerMode === 'toggle' ? (this.isEn ? '\nLock' : '\n锁定') : ''))
+      .width(this.boxSize).height(this.boxSize).fontSize(13).fontWeight(FontWeight.Bold)
+      .minFontSize(8).maxFontSize(13).maxLines(3).textAlign(TextAlign.Center)
+      .fontColor(this.isPressed ? '#101720' : '#F5F5F7')
+      .backgroundColor(this.isPressed ? '#E691D2FF' :
+        this.isSelected ? '#CB245A88' : '#86181A24')
+      .borderRadius(this.boxSize / 2)
+      .border({ width: this.isSelected ? 2 : 1, color: this.isSelected ? '#91D2FF' : '#80FFFFFF' })
+      .position({ x: this.boxCx - this.boxSize / 2, y: this.boxCy - this.boxSize / 2 })
+      .zIndex(this.isSelected ? 1 : 0).hitTestBehavior(HitTestMode.None)
+  }
+}
+
+@Component
+struct KbmWheelSectorBadge {
+  @Prop label: string = '—';
+  @Prop posX: number = 0;
+  @Prop posY: number = 0;
+  @Prop active: boolean = false;
+
+  build() {
+    Text(this.label)
+      .width(58).height(34).fontSize(11).textAlign(TextAlign.Center).fontColor('#FFFFFF')
+      .backgroundColor(this.active ? '#2167B3' : '#EF171C28').borderRadius(12)
+      .position({ x: this.posX, y: this.posY })
+      .zIndex(2).hitTestBehavior(HitTestMode.None)
+  }
+}
+
+@Component
 export struct VirtualKbmOverlay {
   @Prop isEn: boolean = false;
   @Prop @Watch('onActiveChange') active: boolean = true;
@@ -318,39 +359,31 @@ export struct VirtualKbmOverlay {
   }
 
   @Builder
-  private badge(c: KbmControl, box: KbmBox) {
-    Text(controlLabel(c) + (c.triggerMode === 'turbo' ? `\n${c.turboRateHz} Hz` :
-      c.triggerMode === 'toggle' ? (this.isEn ? '\nLock' : '\n锁定') : ''))
-      .width(box.size).height(box.size).fontSize(13).fontWeight(FontWeight.Bold)
-      .minFontSize(8).maxFontSize(13).maxLines(3).textAlign(TextAlign.Center)
-      .fontColor(this.pressed.includes(c.id) ? '#101720' : '#F5F5F7')
-      .backgroundColor(this.pressed.includes(c.id) ? '#E691D2FF' :
-        this.selected === c.id ? '#CB245A88' : '#86181A24')
-      .borderRadius(box.size / 2)
-      .border({ width: this.selected === c.id ? 2 : 1, color: this.selected === c.id ? '#91D2FF' : '#80FFFFFF' })
-      .position({ x: box.cx - box.size / 2, y: box.cy - box.size / 2 })
-      .zIndex(this.selected === c.id ? 1 : 0).hitTestBehavior(HitTestMode.None)
-  }
-
-  @Builder
   private wheelView(wheel: KbmWheel) {
     ForEach(wheel.control.sectors, (s: KbmSector) => {
-      Text(bindingKeys(s.binding).join('+') || '—')
-        .width(58).height(34).fontSize(11).textAlign(TextAlign.Center).fontColor('#FFFFFF')
-        .backgroundColor(this.wheel?.index === s.index ? '#2167B3' : '#EF171C28').borderRadius(12)
-        .position({
-          x: Math.max(0, Math.min(this.areaW - 58, wheel.x + 65 * Math.sin(s.index * Math.PI / 3) - 29)),
-          y: Math.max(0, Math.min(this.areaH - 34, wheel.y - 65 * Math.cos(s.index * Math.PI / 3) - 17)),
-        }).zIndex(2).hitTestBehavior(HitTestMode.None)
-    }, (s: KbmSector) => `${wheel.control.id}:${wheel.index}:${s.index}`)
+      KbmWheelSectorBadge({
+        label: bindingKeys(s.binding).join('+') || '—',
+        posX: Math.max(0, Math.min(this.areaW - 58, wheel.x + 65 * Math.sin(s.index * Math.PI / 3) - 29)),
+        posY: Math.max(0, Math.min(this.areaH - 34, wheel.y - 65 * Math.cos(s.index * Math.PI / 3) - 17)),
+        active: this.wheel?.index === s.index,
+      })
+    }, (s: KbmSector) => `${wheel.control.id}:${s.index}`)
   }
 
   @Builder
   private canvas() {
     Stack({ alignContent: Alignment.TopStart }) {
       ForEach(this.controls(), (c: KbmControl) => {
-        this.badge(c, this.box(c))
-      }, (c: KbmControl) => `${c.id}:${c.x}:${c.y}:${c.scale}:${c.type}:${controlLabel(c)}:${c.triggerMode}:${c.turboRateHz}:${this.areaW}:${this.areaH}`)
+        KbmControlBadge({
+          control: c,
+          boxCx: this.box(c).cx,
+          boxCy: this.box(c).cy,
+          boxSize: this.box(c).size,
+          isPressed: this.pressed.includes(c.id),
+          isSelected: this.selected === c.id,
+          isEn: this.isEn,
+        })
+      }, (c: KbmControl) => c.id)
       if (this.wheel) {
         this.wheelView(this.wheel)
       }

@@ -18,8 +18,9 @@ import {
   TouchMode,
   UnlockVaultMeta,
 } from '../Remote';
+import { collapseTransition, easeMicro, MOTION_FAST_MS } from '../Motion';
 import { triggerHaptic } from '../Services';
-import { paletteFor, RcColorPalette, ThemeMode } from '../Theme';
+import { paletteFor, RcColorPalette, RcRadius, RcShadow, surfaceCardBg, ThemeMode } from '../Theme';
 import { AppLanguage, RcStrings, stringsFor } from '../Strings';
 import { copyPlainText } from '../UiHelpers';
 import { StatusDot } from './AmbientBackdrop';
@@ -36,6 +37,205 @@ interface NetInfoSnapshot {
   android_version: string;
   app_version: string;
   lang: string;
+}
+
+@Component
+struct VaultEntryRow {
+  @Prop entry: UnlockVaultMeta = { hostId: '', isPin: false, autoUnlock: false, updatedAt: 0 };
+  @Prop displayName: string = '';
+  @Prop showDivider: boolean = false;
+  @Prop isDark: boolean = false;
+  @Prop isEn: boolean = false;
+  onToggleAuto: (hostId: string, autoUnlock: boolean) => void = () => {};
+  onRemove: (hostId: string) => void = () => {};
+
+  private c(): RcColorPalette {
+    return paletteFor(this.isDark);
+  }
+
+  private s(): RcStrings {
+    return stringsFor(this.isEn);
+  }
+
+  build() {
+    Column() {
+      if (this.showDivider) {
+        Divider().strokeWidth(0.5).color(this.c().separator).margin({ left: 16 })
+      }
+      Row({ space: 8 }) {
+        Column({ space: 2 }) {
+          Text(this.displayName)
+            .fontSize(14.5)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(this.c().label)
+            .maxLines(1)
+          Text(`${this.entry.isPin ? this.s().autoUnlockPin : this.s().autoUnlockPassword} · ${this.s().autoUnlockAutoLabel}`)
+            .fontSize(12)
+            .fontColor(this.c().label2)
+        }
+        .alignItems(HorizontalAlign.Start)
+        .layoutWeight(1)
+
+        Toggle({ type: ToggleType.Switch, isOn: this.entry.autoUnlock })
+          .selectedColor(this.c().green)
+          .onChange((on: boolean) => { this.onToggleAuto(this.entry.hostId, on); })
+
+        Button(this.s().autoUnlockClear)
+          .height(28)
+          .constraintSize({ minWidth: 44 })
+          .fontSize(12)
+          .fontColor(this.c().redText)
+          .backgroundColor(this.c().redTint)
+          .borderRadius(14)
+          .padding({ left: 10, right: 10 })
+          .responseRegion({ x: 0, y: -8, width: '100%', height: 44 })
+          .hoverEffect(HoverEffect.Highlight)
+          .onClick(() => { this.onRemove(this.entry.hostId); })
+      }
+      .width('100%')
+      .padding({ left: 16, right: 14, top: 10, bottom: 10 })
+      .alignItems(VerticalAlign.Center)
+    }
+  }
+}
+
+@Component
+struct RelayItemRow {
+  @Prop relay: Relay = { url: '', host: '', primary: false };
+  @Prop isDark: boolean = false;
+  @Prop isEn: boolean = false;
+  onSelect: (url: string) => void = () => {};
+  onRemove: (relay: Relay) => void = () => {};
+
+  private c(): RcColorPalette {
+    return paletteFor(this.isDark);
+  }
+
+  private s(): RcStrings {
+    return stringsFor(this.isEn);
+  }
+
+  build() {
+    Column() {
+      Divider().strokeWidth(0.5).color(this.c().separator).margin({ left: 16 })
+      Row({ space: 10 }) {
+        Text(this.relay.host)
+          .fontSize(14.5)
+          .fontColor(this.c().label)
+          .layoutWeight(1)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+        if (this.relay.primary) {
+          SymbolGlyph($r('sys.symbol.checkmark'))
+            .fontSize(16)
+            .fontColor([this.c().greenText])
+        }
+        Button(this.s().relayRemove)
+          .height(28)
+          .constraintSize({ minWidth: 44 })
+          .fontSize(12.5)
+          .fontColor(this.c().redText)
+          .backgroundColor(this.c().redTint)
+          .borderRadius(14)
+          .padding({ left: 10, right: 10 })
+          .responseRegion({ x: 0, y: -8, width: '100%', height: 44 })
+          .hoverEffect(HoverEffect.Highlight)
+          .onClick(() => { this.onRemove(this.relay); })
+      }
+      .width('100%')
+      .constraintSize({ minHeight: 50 })
+      .padding({ left: 16, right: 14 })
+      .alignItems(VerticalAlign.Center)
+      .hoverEffect(HoverEffect.Highlight)
+      .stateStyles({
+        normal: { .backgroundColor(Color.Transparent) },
+        pressed: { .backgroundColor(this.c().rowPressed) },
+      })
+      .onClick(() => { this.onSelect(this.relay.url); })
+    }
+  }
+}
+
+@Component
+struct DiagItemRow {
+  @Prop item: NetworkCheckItem = { id: '', level: 'info', title: '', value: '', detail: '' };
+  @Prop isDark: boolean = false;
+
+  private c(): RcColorPalette {
+    return paletteFor(this.isDark);
+  }
+
+  private dotColor(): string {
+    if (this.item.level === 'ok' || this.item.level === 'pass') return this.c().green;
+    if (this.item.level === 'warn' || this.item.level === 'info') return this.c().warn;
+    return this.c().red;
+  }
+
+  build() {
+    Row({ space: 8 }) {
+      StatusDot({ dotColor: this.dotColor(), breathing: false })
+      Column({ space: 2 }) {
+        Text(this.item.value ? `${this.item.title} · ${this.item.value}` : this.item.title)
+          .fontSize(13.5)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(this.c().label)
+        if (this.item.detail.length > 0) {
+          Text(this.item.detail)
+            .fontSize(12)
+            .fontColor(this.c().label2)
+        }
+      }
+      .alignItems(HorizontalAlign.Start)
+      .layoutWeight(1)
+    }
+    .width('100%')
+    .alignItems(VerticalAlign.Top)
+  }
+}
+
+@Component
+struct PublicPeerRow {
+  @Prop peer: EasyTierPublicPeer = { url: '', labelZh: '', labelEn: '' };
+  @Prop selected: boolean = false;
+  @Prop showDivider: boolean = false;
+  @Prop isDark: boolean = false;
+  @Prop isEn: boolean = false;
+  onToggle: (url: string, isOn: boolean) => void = () => {};
+
+  private c(): RcColorPalette {
+    return paletteFor(this.isDark);
+  }
+
+  build() {
+    Column() {
+      if (this.showDivider) {
+        Divider().strokeWidth(0.5).color(this.c().separator).margin({ left: 14 })
+      }
+      Row({ space: 10 }) {
+        Column({ space: 2 }) {
+          Text(this.isEn ? this.peer.labelEn : this.peer.labelZh)
+            .fontSize(14)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(this.c().label)
+          Text(this.peer.url)
+            .fontSize(12)
+            .fontFamily('monospace')
+            .fontColor(this.c().label2)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+        }
+        .alignItems(HorizontalAlign.Start)
+        .layoutWeight(1)
+
+        Toggle({ type: ToggleType.Switch, isOn: this.selected })
+          .selectedColor(this.c().green)
+          .onChange((isOn: boolean) => { this.onToggle(this.peer.url, isOn); })
+      }
+      .width('100%')
+      .padding({ left: 14, right: 12, top: 8, bottom: 8 })
+      .alignItems(VerticalAlign.Center)
+    }
+  }
 }
 
 @Component
@@ -62,8 +262,13 @@ export struct SettingsView {
   }
   @StorageLink('liveGlass') private liveGlass: boolean = true;
   @StorageLink('verifyUnlock') private verifyUnlock: boolean = false;
+  @StorageProp('rcSafeTop') private safeTop: number = 0;
+  @StorageProp('rcSafeBottom') private safeBottom: number = 0;
+  @StorageProp('rcSafeLeft') private safeLeft: number = 0;
+  @StorageProp('rcSafeRight') private safeRight: number = 0;
   @Prop isDark: boolean = false;
   @Prop isEn: boolean = false;
+  @Prop isWide: boolean = false;
   @Prop themeMode: ThemeMode = 'system';
   @Prop appLanguage: AppLanguage = 'system';
   @Prop deviceName: string = '';
@@ -92,6 +297,7 @@ export struct SettingsView {
   onEasyTierScanQr: () => void = () => {};
   registerBackHandler: (fn: (() => boolean) | null) => void = () => {};
 
+  @State private scrolled: boolean = false;
   @State private editingName: boolean = false;
   @State private nameDraft: string = '';
   @State private copiedTarget: '' | 'id' | 'report' = '';
@@ -110,6 +316,7 @@ export struct SettingsView {
   @State private etFormError: string = '';
   @State private etShowSaved: boolean = false;
   @State private etToggleGen: number = 0;
+  private scroller: Scroller = new Scroller();
   private copyTimer: number = -1;
   private etSavedTimer: number = -1;
 
@@ -441,6 +648,14 @@ export struct SettingsView {
     return this.deviceNameLookup[hostId] || hostId.slice(0, 10);
   }
 
+  private cardBlurStyle(): BlurStyle {
+    return this.liveGlass ? BlurStyle.COMPONENT_ULTRA_THIN : BlurStyle.NONE;
+  }
+
+  private blurColorMode(): ThemeColorMode {
+    return this.isDark ? ThemeColorMode.DARK : ThemeColorMode.LIGHT;
+  }
+
   @Builder
   sectionHeader(section: 'device' | 'appearance' | 'touch' | 'vault' | 'relay' | 'network' | 'plugins' | 'guide' | 'about') {
     Text(this.sectionTitle(section))
@@ -463,6 +678,8 @@ export struct SettingsView {
       .backgroundColor(this.themeMode === mode ? this.c().segThumb : Color.Transparent)
       .borderRadius(9)
       .border(this.themeMode === mode ? { width: 0.5, color: this.c().segThumbBorder } : undefined)
+      .responseRegion({ x: 0, y: -7, width: '100%', height: 44 })
+      .hoverEffect(HoverEffect.Highlight)
       .onClick(() => { this.onThemeChange(mode); })
   }
 
@@ -478,6 +695,8 @@ export struct SettingsView {
       .backgroundColor(this.appLanguage === lang ? this.c().segThumb : Color.Transparent)
       .borderRadius(9)
       .border(this.appLanguage === lang ? { width: 0.5, color: this.c().segThumbBorder } : undefined)
+      .responseRegion({ x: 0, y: -7, width: '100%', height: 44 })
+      .hoverEffect(HoverEffect.Highlight)
       .onClick(() => { this.onLanguageChange(lang); })
   }
 
@@ -493,6 +712,8 @@ export struct SettingsView {
       .backgroundColor(this.defaultTouchMode === mode ? this.c().segThumb : Color.Transparent)
       .borderRadius(9)
       .border(this.defaultTouchMode === mode ? { width: 0.5, color: this.c().segThumbBorder } : undefined)
+      .responseRegion({ x: 0, y: -7, width: '100%', height: 44 })
+      .hoverEffect(HoverEffect.Highlight)
       .onClick(() => { this.onDefaultTouchModeChange(mode); })
   }
 
@@ -522,6 +743,7 @@ export struct SettingsView {
         .layoutWeight(1)
       Button(this.hapticLabel(level()))
         .height(28)
+        .constraintSize({ minWidth: 44 })
         .fontSize(12.5)
         .fontWeight(FontWeight.Medium)
         .fontColor(level() === 'off' ? this.c().label2 : this.c().label)
@@ -529,6 +751,8 @@ export struct SettingsView {
         .borderRadius(14)
         .border({ width: 0.5, color: this.c().chipBorder })
         .padding({ left: 12, right: 12 })
+        .responseRegion({ x: 0, y: -8, width: '100%', height: 44 })
+        .hoverEffect(HoverEffect.Highlight)
         .onClick(() => {
           const next = nextHapticLevel(level());
           triggerHaptic(next, false);
@@ -543,13 +767,7 @@ export struct SettingsView {
 
   @Builder
   guideSheet() {
-    Stack({ alignContent: Alignment.Bottom }) {
-      Column()
-        .width('100%')
-        .height('100%')
-        .backgroundColor(this.c().sheetBackdrop)
-        .onClick(() => { this.showGuide = false; })
-
+    Scroll() {
       Column({ space: 12 }) {
         Row() {
           Text(this.s().guideTitle)
@@ -562,12 +780,15 @@ export struct SettingsView {
               .fontSize(13)
               .fontColor([this.c().label2])
           }
-          .width(30)
-          .height(30)
+          .width(32)
+          .height(32)
           .backgroundColor(this.c().accentTint)
+          .responseRegion({ x: -6, y: -6, width: 44, height: 44 })
+          .hoverEffect(HoverEffect.Highlight)
           .onClick(() => { this.showGuide = false; })
         }
         .width('100%')
+        .alignItems(VerticalAlign.Center)
 
         Text(this.s().guideStep1).fontSize(14).fontColor(this.c().label).width('100%')
         Text(this.s().guideStep2).fontSize(14).fontColor(this.c().label).width('100%')
@@ -575,54 +796,66 @@ export struct SettingsView {
 
         Button(this.s().done)
           .width('100%')
-          .height(42)
+          .height(44)
           .fontSize(14.5)
           .fontWeight(FontWeight.Medium)
           .fontColor(this.c().onPrimary)
           .backgroundColor(this.c().accent)
-          .borderRadius(21)
+          .borderRadius(22)
+          .hoverEffect(HoverEffect.Highlight)
           .margin({ top: 6 })
           .onClick(() => { this.showGuide = false; })
       }
       .width('100%')
-      .constraintSize({ maxWidth: 560 })
-      .padding({ left: 20, right: 20, top: 18, bottom: 28 })
-      .backgroundColor(this.c().sheetBg)
-      .borderRadius({ topLeft: 24, topRight: 24 })
-      .border({ width: { top: 0.75 }, color: this.c().sheetBorder })
+      .padding({ left: 20, right: 20, top: 8, bottom: 18 })
     }
     .width('100%')
-    .height('100%')
+    .scrollBar(BarState.Off)
   }
 
   build() {
     Stack() {
       Column() {
-        Row({ space: 12 }) {
-          Button({ type: ButtonType.Circle }) {
-            SymbolGlyph($r('sys.symbol.chevron_left'))
-              .fontSize(18)
-              .fontColor([this.c().label])
-          }
-          .id('settings-back')
-          .width(36)
-          .height(36)
-          .backgroundColor(this.c().navBtnBg)
-          .border({ width: 0.5, color: this.c().rimHi })
-          .onClick(() => { this.onBack(); })
+        Column() {
+          Row({ space: 12 }) {
+            Button({ type: ButtonType.Circle }) {
+              SymbolGlyph($r('sys.symbol.chevron_left'))
+                .fontSize(18)
+                .fontColor([this.c().label])
+            }
+            .id('settings-back')
+            .width(36)
+            .height(36)
+            .backgroundColor(this.c().navBtnBg)
+            .border({ width: 0.5, color: this.c().rimHi })
+            .responseRegion({ x: -4, y: -4, width: 44, height: 44 })
+            .hoverEffect(HoverEffect.Highlight)
+            .onClick(() => { this.onBack(); })
 
-          Text(this.s().settings)
-            .fontSize(20)
-            .fontWeight(FontWeight.Bold)
-            .fontColor(this.c().label)
-            .layoutWeight(1)
+            Text(this.s().settings)
+              .fontSize(20)
+              .fontWeight(FontWeight.Bold)
+              .fontColor(this.c().label)
+              .layoutWeight(1)
+          }
+          .width('100%')
+          .height(56)
+          .padding({ left: 16, right: 16 })
+          .alignItems(VerticalAlign.Center)
+
+          if (this.scrolled) {
+            Divider().strokeWidth(0.5).color(this.c().separator)
+          }
         }
         .width('100%')
-        .height(56)
-        .padding({ left: 16, right: 16 })
-        .alignItems(VerticalAlign.Center)
+        .padding({ top: this.safeTop, left: this.safeLeft, right: this.safeRight })
+        .backgroundColor(this.scrolled ? (this.liveGlass ? this.c().navStuckGlass : this.c().navStuck) : Color.Transparent)
+        .backgroundBlurStyle(this.scrolled && this.liveGlass ? BlurStyle.COMPONENT_REGULAR : BlurStyle.NONE, {
+          colorMode: this.blurColorMode(),
+        })
+        .animation({ duration: MOTION_FAST_MS, curve: easeMicro() })
 
-        Scroll() {
+        Scroll(this.scroller) {
           Column() {
             // 1. This Device
             this.sectionHeader('device')
@@ -648,6 +881,8 @@ export struct SettingsView {
                     .backgroundColor(this.c().accent)
                     .borderRadius(17)
                     .padding({ left: 14, right: 14 })
+                    .responseRegion({ x: 0, y: -5, width: '100%', height: 44 })
+                    .hoverEffect(HoverEffect.Highlight)
                     .onClick(() => { this.commitName(); })
                   Button(this.s().cancel)
                     .height(34)
@@ -656,6 +891,8 @@ export struct SettingsView {
                     .backgroundColor(this.c().accentTint)
                     .borderRadius(17)
                     .padding({ left: 12, right: 12 })
+                    .responseRegion({ x: 0, y: -5, width: '100%', height: 44 })
+                    .hoverEffect(HoverEffect.Highlight)
                     .onClick(() => { this.editingName = false; })
                 }
                 .width('100%')
@@ -680,6 +917,11 @@ export struct SettingsView {
                 .constraintSize({ minHeight: 50 })
                 .padding({ left: 16, right: 14 })
                 .alignItems(VerticalAlign.Center)
+                .hoverEffect(HoverEffect.Highlight)
+                .stateStyles({
+                  normal: { .backgroundColor(Color.Transparent) },
+                  pressed: { .backgroundColor(this.c().rowPressed) },
+                })
                 .onClick(() => {
                   this.nameDraft = this.deviceName;
                   this.editingName = true;
@@ -694,10 +936,17 @@ export struct SettingsView {
                   .fontColor(this.c().label)
                 Blank()
                 if (this.copiedTarget === 'id') {
-                  Text(`✓ ${this.s().copied}`)
-                    .fontSize(13.5)
-                    .fontWeight(FontWeight.Medium)
-                    .fontColor(this.c().greenText)
+                  Row({ space: 4 }) {
+                    SymbolGlyph($r('sys.symbol.checkmark'))
+                      .fontSize(13)
+                      .fontWeight(FontWeight.Bold)
+                      .fontColor([this.c().greenText])
+                    Text(this.s().copied)
+                      .fontSize(13.5)
+                      .fontWeight(FontWeight.Medium)
+                      .fontColor(this.c().greenText)
+                  }
+                  .alignItems(VerticalAlign.Center)
                 } else {
                   Text(this.deviceId || '—')
                     .fontSize(13)
@@ -712,12 +961,20 @@ export struct SettingsView {
               .constraintSize({ minHeight: 50 })
               .padding({ left: 16, right: 16 })
               .alignItems(VerticalAlign.Center)
+              .hoverEffect(HoverEffect.Highlight)
+              .stateStyles({
+                normal: { .backgroundColor(Color.Transparent) },
+                pressed: { .backgroundColor(this.c().rowPressed) },
+              })
               .onClick(() => { this.copyWithFeedback(this.deviceId, 'id'); })
             }
             .width('100%')
-            .backgroundColor(this.c().bgGrouped)
-            .borderRadius(20)
+            .backgroundColor(surfaceCardBg(this.c(), this.liveGlass))
+            .backgroundBlurStyle(this.cardBlurStyle(), { colorMode: this.blurColorMode() })
+            .borderRadius(RcRadius.card)
             .border({ width: 0.75, color: this.c().rimHi })
+            .shadow({ radius: RcShadow.cardRadius, color: this.c().shadowColor, offsetY: RcShadow.cardOffsetY })
+            .clip(true)
 
             // 2. Appearance & Language
             this.sectionHeader('appearance')
@@ -735,7 +992,7 @@ export struct SettingsView {
                 .width('100%')
                 .padding(3)
                 .backgroundColor(this.c().segTrack)
-                .borderRadius(12)
+                .borderRadius(RcRadius.input)
               }
 
               Divider().strokeWidth(0.5).color(this.c().separator)
@@ -759,14 +1016,17 @@ export struct SettingsView {
                 .width('100%')
                 .padding(3)
                 .backgroundColor(this.c().segTrack)
-                .borderRadius(12)
+                .borderRadius(RcRadius.input)
               }
             }
             .width('100%')
             .padding(16)
-            .backgroundColor(this.c().bgGrouped)
-            .borderRadius(20)
+            .backgroundColor(surfaceCardBg(this.c(), this.liveGlass))
+            .backgroundBlurStyle(this.cardBlurStyle(), { colorMode: this.blurColorMode() })
+            .borderRadius(RcRadius.card)
             .border({ width: 0.75, color: this.c().rimHi })
+            .shadow({ radius: RcShadow.cardRadius, color: this.c().shadowColor, offsetY: RcShadow.cardOffsetY })
+            .clip(true)
 
             // 3. Touch & Feedback Matrix
             this.sectionHeader('touch')
@@ -783,7 +1043,7 @@ export struct SettingsView {
                 .width('100%')
                 .padding(3)
                 .backgroundColor(this.c().segTrack)
-                .borderRadius(12)
+                .borderRadius(RcRadius.input)
               }
               .width('100%')
               .padding({ left: 16, right: 16, top: 14, bottom: 12 })
@@ -865,9 +1125,12 @@ export struct SettingsView {
               }
             }
             .width('100%')
-            .backgroundColor(this.c().bgGrouped)
-            .borderRadius(20)
+            .backgroundColor(surfaceCardBg(this.c(), this.liveGlass))
+            .backgroundBlurStyle(this.cardBlurStyle(), { colorMode: this.blurColorMode() })
+            .borderRadius(RcRadius.card)
             .border({ width: 0.75, color: this.c().rimHi })
+            .shadow({ radius: RcShadow.cardRadius, color: this.c().shadowColor, offsetY: RcShadow.cardOffsetY })
+            .clip(true)
 
             // 4. Auto-Unlock Vault
             this.sectionHeader('vault')
@@ -879,6 +1142,8 @@ export struct SettingsView {
                   (this.verifyUnlock ? (this.isEn ? 'Disable' : '关闭验证') : (this.isEn ? 'Enable' : '启用验证')))
                   .id('verify-unlock').fontSize(13).height(36).enabled(!this.verifying)
                   .fontColor(this.c().accent).backgroundColor(this.c().accentTint)
+                  .responseRegion({ x: 0, y: -4, width: '100%', height: 44 })
+                  .hoverEffect(HoverEffect.Highlight)
                   .onClick(() => { this.updateVerification(); })
               }.width('100%').padding({ left: 16, right: 14, top: 10, bottom: 10 })
               if (this.vaultEntries.length === 0) {
@@ -889,48 +1154,25 @@ export struct SettingsView {
                   .padding(16)
               } else {
                 ForEach(this.vaultEntries, (entry: UnlockVaultMeta, idx: number) => {
-                  Column() {
-                    if (idx > 0) {
-                      Divider().strokeWidth(0.5).color(this.c().separator).margin({ left: 16 })
-                    }
-                    Row({ space: 8 }) {
-                      Column({ space: 2 }) {
-                        Text(this.vaultDisplayName(entry.hostId))
-                          .fontSize(14.5)
-                          .fontWeight(FontWeight.Medium)
-                          .fontColor(this.c().label)
-                          .maxLines(1)
-                        Text(`${entry.isPin ? this.s().autoUnlockPin : this.s().autoUnlockPassword} · ${this.s().autoUnlockAutoLabel}`)
-                          .fontSize(12)
-                          .fontColor(this.c().label2)
-                      }
-                      .alignItems(HorizontalAlign.Start)
-                      .layoutWeight(1)
-
-                      Toggle({ type: ToggleType.Switch, isOn: entry.autoUnlock })
-                        .selectedColor(this.c().green)
-                        .onChange((on: boolean) => { this.onVaultToggleAuto(entry.hostId, on); })
-
-                      Button(this.s().autoUnlockClear)
-                        .height(28)
-                        .fontSize(12)
-                        .fontColor(this.c().redText)
-                        .backgroundColor(this.c().redTint)
-                        .borderRadius(14)
-                        .padding({ left: 10, right: 10 })
-                        .onClick(() => { this.onVaultRemove(entry.hostId); })
-                    }
-                    .width('100%')
-                    .padding({ left: 16, right: 14, top: 10, bottom: 10 })
-                    .alignItems(VerticalAlign.Center)
-                  }
-                }, (entry: UnlockVaultMeta) => `${entry.hostId}:${entry.autoUnlock}:${entry.isPin}:${entry.updatedAt}:${this.vaultDisplayName(entry.hostId)}`)
+                  VaultEntryRow({
+                    entry: entry,
+                    displayName: this.vaultDisplayName(entry.hostId),
+                    showDivider: idx > 0,
+                    isDark: this.isDark,
+                    isEn: this.isEn,
+                    onToggleAuto: (hostId: string, on: boolean) => { this.onVaultToggleAuto(hostId, on); },
+                    onRemove: (hostId: string) => { this.onVaultRemove(hostId); },
+                  })
+                }, (entry: UnlockVaultMeta) => entry.hostId)
               }
             }
             .width('100%')
-            .backgroundColor(this.c().bgGrouped)
-            .borderRadius(20)
+            .backgroundColor(surfaceCardBg(this.c(), this.liveGlass))
+            .backgroundBlurStyle(this.cardBlurStyle(), { colorMode: this.blurColorMode() })
+            .borderRadius(RcRadius.card)
             .border({ width: 0.75, color: this.c().rimHi })
+            .shadow({ radius: RcShadow.cardRadius, color: this.c().shadowColor, offsetY: RcShadow.cardOffsetY })
+            .clip(true)
 
             // 5. Primary Relay (conditional)
             if (this.relays.length > 0) {
@@ -951,44 +1193,30 @@ export struct SettingsView {
                 .constraintSize({ minHeight: 50 })
                 .padding({ left: 16, right: 16 })
                 .alignItems(VerticalAlign.Center)
+                .hoverEffect(HoverEffect.Highlight)
+                .stateStyles({
+                  normal: { .backgroundColor(Color.Transparent) },
+                  pressed: { .backgroundColor(this.c().rowPressed) },
+                })
                 .onClick(() => { core.primaryRelay(''); })
 
                 ForEach(this.relays, (relay: Relay) => {
-                  Column() {
-                    Divider().strokeWidth(0.5).color(this.c().separator).margin({ left: 16 })
-                    Row({ space: 10 }) {
-                      Text(relay.host)
-                        .fontSize(14.5)
-                        .fontColor(this.c().label)
-                        .layoutWeight(1)
-                        .maxLines(1)
-                        .textOverflow({ overflow: TextOverflow.Ellipsis })
-                      if (relay.primary) {
-                        SymbolGlyph($r('sys.symbol.checkmark'))
-                          .fontSize(16)
-                          .fontColor([this.c().greenText])
-                      }
-                      Button(this.s().relayRemove)
-                        .height(28)
-                        .fontSize(12.5)
-                        .fontColor(this.c().redText)
-                        .backgroundColor(this.c().redTint)
-                        .borderRadius(14)
-                        .padding({ left: 10, right: 10 })
-                        .onClick(() => { this.onConfirmRemoveRelay(relay); })
-                    }
-                    .width('100%')
-                    .constraintSize({ minHeight: 50 })
-                    .padding({ left: 16, right: 14 })
-                    .alignItems(VerticalAlign.Center)
-                    .onClick(() => { core.primaryRelay(relay.url); })
-                  }
-                }, (relay: Relay) => `${relay.url}:${relay.primary}`)
+                  RelayItemRow({
+                    relay: relay,
+                    isDark: this.isDark,
+                    isEn: this.isEn,
+                    onSelect: (url: string) => { core.primaryRelay(url); },
+                    onRemove: (r: Relay) => { this.onConfirmRemoveRelay(r); },
+                  })
+                }, (relay: Relay) => relay.url)
               }
               .width('100%')
-              .backgroundColor(this.c().bgGrouped)
-              .borderRadius(20)
+              .backgroundColor(surfaceCardBg(this.c(), this.liveGlass))
+              .backgroundBlurStyle(this.cardBlurStyle(), { colorMode: this.blurColorMode() })
+              .borderRadius(RcRadius.card)
               .border({ width: 0.75, color: this.c().rimHi })
+              .shadow({ radius: RcShadow.cardRadius, color: this.c().shadowColor, offsetY: RcShadow.cardOffsetY })
+              .clip(true)
             }
 
             // 6. Network
@@ -1025,13 +1253,16 @@ export struct SettingsView {
 
                   Button(this.diagRunning ? this.s().netCheckBusy : (this.diagItems.length > 0 ? this.s().netCheckRetest : this.s().netCheckStart))
                     .height(30)
+                    .constraintSize({ minWidth: 44 })
                     .fontSize(12.5)
                     .fontWeight(FontWeight.Medium)
                     .fontColor(this.c().label)
                     .backgroundColor(this.c().accentTint)
-                    .borderRadius(15)
+                    .borderRadius(RcRadius.pill)
                     .border({ width: 0.5, color: this.c().chipBorder })
                     .padding({ left: 12, right: 12 })
+                    .responseRegion({ x: 0, y: -7, width: '100%', height: 44 })
+                    .hoverEffect(HoverEffect.Highlight)
                     .enabled(!this.diagRunning)
                     .onClick(() => { this.runDiagnostics(); })
                 }
@@ -1052,35 +1283,36 @@ export struct SettingsView {
                 }
                 if (this.diagItems.length > 0) {
                   Column({ space: 8 }) {
-                    ForEach(this.diagItems, (item: NetworkCheckItem, idx: number) => {
-                      Row({ space: 8 }) {
-                        StatusDot({ dotColor: this.diagDotColor(item.level), breathing: false })
-                        Column({ space: 2 }) {
-                          Text(item.value ? `${item.title} · ${item.value}` : item.title)
-                            .fontSize(13.5)
-                            .fontWeight(FontWeight.Medium)
-                            .fontColor(this.c().label)
-                          if (item.detail.length > 0) {
-                            Text(item.detail)
-                              .fontSize(12)
-                              .fontColor(this.c().label2)
-                          }
-                        }
-                        .alignItems(HorizontalAlign.Start)
-                        .layoutWeight(1)
-                      }
-                      .width('100%')
-                      .alignItems(VerticalAlign.Top)
-                    }, (item: NetworkCheckItem, idx: number) => `${this.diagRunId}:${idx}:${item.id}:${item.level}`)
+                    ForEach(this.diagItems, (item: NetworkCheckItem) => {
+                      DiagItemRow({
+                        item: item,
+                        isDark: this.isDark,
+                      })
+                    }, (item: NetworkCheckItem) => `${this.diagRunId}:${item.id}`)
 
-                    Button(this.copiedTarget === 'report' ? `✓ ${this.s().copied}` : this.s().netCheckCopyReport)
-                      .width('100%')
-                      .height(36)
-                      .fontSize(13)
-                      .fontColor(this.copiedTarget === 'report' ? this.c().greenText : this.c().label)
-                      .backgroundColor(this.c().accentTint)
-                      .borderRadius(12)
-                      .onClick(() => { this.copyWithFeedback(this.diagReportText, 'report'); })
+                    Button({ type: ButtonType.Normal }) {
+                      Row({ space: 6 }) {
+                        if (this.copiedTarget === 'report') {
+                          SymbolGlyph($r('sys.symbol.checkmark'))
+                            .fontSize(13)
+                            .fontWeight(FontWeight.Bold)
+                            .fontColor([this.c().greenText])
+                        }
+                        Text(this.copiedTarget === 'report' ? this.s().copied : this.s().netCheckCopyReport)
+                          .fontSize(13)
+                          .fontWeight(FontWeight.Medium)
+                          .fontColor(this.copiedTarget === 'report' ? this.c().greenText : this.c().label)
+                      }
+                      .justifyContent(FlexAlign.Center)
+                      .alignItems(VerticalAlign.Center)
+                    }
+                    .width('100%')
+                    .height(38)
+                    .backgroundColor(this.c().accentTint)
+                    .borderRadius(RcRadius.input)
+                    .responseRegion({ x: 0, y: -3, width: '100%', height: 44 })
+                    .hoverEffect(HoverEffect.Highlight)
+                    .onClick(() => { this.copyWithFeedback(this.diagReportText, 'report'); })
                   }
                   .width('100%')
                   .padding({ top: 4 })
@@ -1090,9 +1322,12 @@ export struct SettingsView {
               .padding({ left: 16, right: 16, top: 12, bottom: 14 })
             }
             .width('100%')
-            .backgroundColor(this.c().bgGrouped)
-            .borderRadius(20)
+            .backgroundColor(surfaceCardBg(this.c(), this.liveGlass))
+            .backgroundBlurStyle(this.cardBlurStyle(), { colorMode: this.blurColorMode() })
+            .borderRadius(RcRadius.card)
             .border({ width: 0.75, color: this.c().rimHi })
+            .shadow({ radius: RcShadow.cardRadius, color: this.c().shadowColor, offsetY: RcShadow.cardOffsetY })
+            .clip(true)
 
             // 6.5 Plugins (EasyTier)
             this.sectionHeader('plugins')
@@ -1112,10 +1347,17 @@ export struct SettingsView {
             .width('100%')
             .constraintSize({ minHeight: 50 })
             .padding({ left: 16, right: 14 })
-            .backgroundColor(this.c().bgGrouped)
-            .borderRadius(20)
+            .backgroundColor(surfaceCardBg(this.c(), this.liveGlass))
+            .backgroundBlurStyle(this.cardBlurStyle(), { colorMode: this.blurColorMode() })
+            .borderRadius(RcRadius.card)
             .border({ width: 0.75, color: this.c().rimHi })
+            .shadow({ radius: RcShadow.cardRadius, color: this.c().shadowColor, offsetY: RcShadow.cardOffsetY })
             .alignItems(VerticalAlign.Center)
+            .hoverEffect(HoverEffect.Highlight)
+            .stateStyles({
+              normal: { .backgroundColor(surfaceCardBg(this.c(), this.liveGlass)) },
+              pressed: { .backgroundColor(this.c().rowPressed) },
+            })
             .onClick(() => { this.showGuide = true; })
 
             // 8. About
@@ -1132,29 +1374,79 @@ export struct SettingsView {
             .width('100%')
             .constraintSize({ minHeight: 50 })
             .padding({ left: 16, right: 16 })
-            .backgroundColor(this.c().bgGrouped)
-            .borderRadius(20)
+            .backgroundColor(surfaceCardBg(this.c(), this.liveGlass))
+            .backgroundBlurStyle(this.cardBlurStyle(), { colorMode: this.blurColorMode() })
+            .borderRadius(RcRadius.card)
             .border({ width: 0.75, color: this.c().rimHi })
+            .shadow({ radius: RcShadow.cardRadius, color: this.c().shadowColor, offsetY: RcShadow.cardOffsetY })
           }
           .width('100%')
           .constraintSize({ maxWidth: 640 })
-          .padding({ left: 16, right: 16, bottom: 32 })
+          .padding({ left: 16 + this.safeLeft, right: 16 + this.safeRight, bottom: 32 + this.safeBottom })
         }
         .layoutWeight(1)
         .width('100%')
         .scrollBar(BarState.Off)
         .align(Alignment.Top)
+        .onDidScroll(() => {
+          const next = this.scroller.currentOffset().yOffset > 6;
+          if (next !== this.scrolled) {
+            this.scrolled = next;
+          }
+        })
       }
       .width('100%')
       .height('100%')
 
-      if (this.showGuide) {
-        this.guideSheet()
-      }
+      // Native bindSheet anchor for Quick Start Guide
+      Column()
+        .width(0)
+        .height(0)
+        .bindSheet(this.showGuide, this.guideSheet(), {
+          height: SheetSize.FIT_CONTENT,
+          dragBar: true,
+          showClose: false,
+          maskColor: this.c().sheetBackdrop,
+          blurStyle: this.liveGlass ? BlurStyle.COMPONENT_THICK : BlurStyle.NONE,
+          backgroundColor: this.liveGlass ? this.c().bgBannerGlass : this.c().sheetBg,
+          radius: {
+            topLeft: RcRadius.sheet,
+            topRight: RcRadius.sheet,
+            bottomLeft: this.isWide ? RcRadius.sheet : 0,
+            bottomRight: this.isWide ? RcRadius.sheet : 0,
+          },
+          preferType: this.isWide ? SheetType.CENTER : SheetType.BOTTOM,
+          onWillDismiss: (action: DismissSheetAction) => {
+            this.showGuide = false;
+            action.dismiss();
+          },
+          onDisappear: () => { this.showGuide = false; },
+        })
 
-      if (this.etShowNodesSheet) {
-        this.easyTierNodesSheet()
-      }
+      // Native bindSheet anchor for EasyTier Nodes selector
+      Column()
+        .width(0)
+        .height(0)
+        .bindSheet(this.etShowNodesSheet, this.easyTierNodesSheet(), {
+          height: SheetSize.LARGE,
+          dragBar: true,
+          showClose: false,
+          maskColor: this.c().sheetBackdrop,
+          blurStyle: this.liveGlass ? BlurStyle.COMPONENT_THICK : BlurStyle.NONE,
+          backgroundColor: this.liveGlass ? this.c().bgBannerGlass : this.c().sheetBg,
+          radius: {
+            topLeft: RcRadius.sheet,
+            topRight: RcRadius.sheet,
+            bottomLeft: this.isWide ? RcRadius.sheet : 0,
+            bottomRight: this.isWide ? RcRadius.sheet : 0,
+          },
+          preferType: this.isWide ? SheetType.CENTER : SheetType.BOTTOM,
+          onWillDismiss: (action: DismissSheetAction) => {
+            this.etShowNodesSheet = false;
+            action.dismiss();
+          },
+          onDisappear: () => { this.etShowNodesSheet = false; },
+        })
     }
     .width('100%')
     .height('100%')
@@ -1196,6 +1488,11 @@ export struct SettingsView {
       .constraintSize({ minHeight: 54 })
       .padding({ left: 16, right: 14, top: 8, bottom: 8 })
       .alignItems(VerticalAlign.Center)
+      .hoverEffect(this.etAvailable ? HoverEffect.Highlight : HoverEffect.None)
+      .stateStyles({
+        normal: { .backgroundColor(Color.Transparent) },
+        pressed: { .backgroundColor(this.etAvailable ? this.c().rowPressed : Color.Transparent) },
+      })
       .onClick(() => {
         if (this.etAvailable) {
           this.etExpanded = !this.etExpanded;
@@ -1203,151 +1500,160 @@ export struct SettingsView {
       })
 
       if (this.etAvailable && this.etExpanded) {
-        Divider().strokeWidth(0.5).color(this.c().separator).margin({ left: 16 })
+        Column() {
+          Divider().strokeWidth(0.5).color(this.c().separator).margin({ left: 16 })
 
-        Row({ space: 10 }) {
-          Text(this.s().etRoomName)
-            .fontSize(14)
-            .fontColor(this.c().label2)
-            .width(78)
-          TextInput({ text: this.etNameDraft, placeholder: this.s().etRoomNamePlaceholder })
-            .id('easytier-room-name')
-            .layoutWeight(1)
-            .height(38)
-            .fontSize(14)
-            .fontColor(this.c().label)
-            .placeholderColor(this.c().label3)
-            .caretColor(this.c().accent)
-            .backgroundColor(this.c().bgField)
-            .borderRadius(10)
-            .padding({ left: 10, right: 10 })
-            .onChange((val: string) => {
-              this.etNameDraft = val;
-              this.etFormError = '';
-            })
-        }
-        .width('100%')
-        .padding({ left: 16, right: 14, top: 10, bottom: 8 })
-        .alignItems(VerticalAlign.Center)
+          Row({ space: 10 }) {
+            Text(this.s().etRoomName)
+              .fontSize(14)
+              .fontColor(this.c().label2)
+              .width(78)
+            TextInput({ text: this.etNameDraft, placeholder: this.s().etRoomNamePlaceholder })
+              .id('easytier-room-name')
+              .layoutWeight(1)
+              .height(38)
+              .fontSize(14)
+              .fontColor(this.c().label)
+              .placeholderColor(this.c().label3)
+              .caretColor(this.c().accent)
+              .backgroundColor(this.c().bgField)
+              .borderRadius(10)
+              .padding({ left: 10, right: 10 })
+              .onChange((val: string) => {
+                this.etNameDraft = val;
+                this.etFormError = '';
+              })
+          }
+          .width('100%')
+          .padding({ left: 16, right: 14, top: 10, bottom: 8 })
+          .alignItems(VerticalAlign.Center)
 
-        Divider().strokeWidth(0.5).color(this.c().separator).margin({ left: 16 })
+          Divider().strokeWidth(0.5).color(this.c().separator).margin({ left: 16 })
 
-        Row({ space: 10 }) {
-          Text(this.s().etRoomPassword)
-            .fontSize(14)
-            .fontColor(this.c().label2)
-            .width(78)
-          TextInput({ text: this.etPasswordDraft, placeholder: this.s().etRoomPasswordPlaceholder })
-            .id('easytier-room-password')
-            .layoutWeight(1)
-            .height(38)
-            .type(InputType.Password)
-            .showPasswordIcon(true)
-            .fontSize(14)
-            .fontColor(this.c().label)
-            .placeholderColor(this.c().label3)
-            .caretColor(this.c().accent)
-            .backgroundColor(this.c().bgField)
-            .borderRadius(10)
-            .padding({ left: 10, right: 10 })
-            .onChange((val: string) => {
-              this.etPasswordDraft = val;
-              this.etFormError = '';
-            })
-        }
-        .width('100%')
-        .padding({ left: 16, right: 14, top: 8, bottom: 10 })
-        .alignItems(VerticalAlign.Center)
+          Row({ space: 10 }) {
+            Text(this.s().etRoomPassword)
+              .fontSize(14)
+              .fontColor(this.c().label2)
+              .width(78)
+            TextInput({ text: this.etPasswordDraft, placeholder: this.s().etRoomPasswordPlaceholder })
+              .id('easytier-room-password')
+              .layoutWeight(1)
+              .height(38)
+              .type(InputType.Password)
+              .showPasswordIcon(true)
+              .fontSize(14)
+              .fontColor(this.c().label)
+              .placeholderColor(this.c().label3)
+              .caretColor(this.c().accent)
+              .backgroundColor(this.c().bgField)
+              .borderRadius(10)
+              .padding({ left: 10, right: 10 })
+              .onChange((val: string) => {
+                this.etPasswordDraft = val;
+                this.etFormError = '';
+              })
+          }
+          .width('100%')
+          .padding({ left: 16, right: 14, top: 8, bottom: 10 })
+          .alignItems(VerticalAlign.Center)
 
-        if (this.etFormError.length > 0) {
-          Text(this.etFormError)
-            .fontSize(12)
-            .fontColor(this.c().redText)
-            .width('100%')
-            .padding({ left: 16, right: 16, bottom: 8 })
-        }
-
-        Divider().strokeWidth(0.5).color(this.c().separator).margin({ left: 16 })
-
-        Row({ space: 8 }) {
-          Text(this.s().etAdvancedNodes)
-            .fontSize(14.5)
-            .fontWeight(FontWeight.Medium)
-            .fontColor(this.c().label)
-            .layoutWeight(1)
-          Text(`${this.s().etNodesSelectedPrefix}${this.etTotalPeerCount()}${this.s().etNodesSelectedSuffix}`)
-            .fontSize(13)
-            .fontColor(this.c().label2)
-          SymbolGlyph($r('sys.symbol.chevron_right'))
-            .fontSize(14)
-            .fontColor([this.c().label3])
-        }
-        .id('easytier-advanced-nodes')
-        .width('100%')
-        .constraintSize({ minHeight: 48 })
-        .padding({ left: 16, right: 14 })
-        .alignItems(VerticalAlign.Center)
-        .onClick(() => { this.etShowNodesSheet = true; })
-
-        Divider().strokeWidth(0.5).color(this.c().separator).margin({ left: 16 })
-
-        Row({ space: 8 }) {
-          Button(this.s().etScanQr)
-            .id('easytier-scan-qr')
-            .height(34)
-            .fontSize(13)
-            .fontWeight(FontWeight.Medium)
-            .fontColor(this.c().label)
-            .backgroundColor(this.c().accentTint)
-            .borderRadius(17)
-            .border({ width: 0.5, color: this.c().chipBorder })
-            .padding({ left: 14, right: 14 })
-            .onClick(() => { this.onEasyTierScanQr(); })
-
-          Blank()
-
-          if (this.etShowSaved) {
-            Text(this.s().etSaved)
-              .fontSize(12.5)
-              .fontWeight(FontWeight.Medium)
-              .fontColor(this.c().greenText)
+          if (this.etFormError.length > 0) {
+            Text(this.etFormError)
+              .fontSize(12)
+              .fontColor(this.c().redText)
+              .width('100%')
+              .padding({ left: 16, right: 16, bottom: 8 })
           }
 
-          Button(this.s().save)
-            .id('easytier-save')
-            .height(34)
-            .fontSize(13)
-            .fontWeight(FontWeight.Medium)
-            .fontColor(this.c().onPrimary)
-            .backgroundColor(this.c().accent)
-            .borderRadius(17)
-            .padding({ left: 16, right: 16 })
-            .onClick(() => { this.handleEasyTierSave(); })
+          Divider().strokeWidth(0.5).color(this.c().separator).margin({ left: 16 })
+
+          Row({ space: 8 }) {
+            Text(this.s().etAdvancedNodes)
+              .fontSize(14.5)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(this.c().label)
+              .layoutWeight(1)
+            Text(`${this.s().etNodesSelectedPrefix}${this.etTotalPeerCount()}${this.s().etNodesSelectedSuffix}`)
+              .fontSize(13)
+              .fontColor(this.c().label2)
+            SymbolGlyph($r('sys.symbol.chevron_right'))
+              .fontSize(14)
+              .fontColor([this.c().label3])
+          }
+          .id('easytier-advanced-nodes')
+          .width('100%')
+          .constraintSize({ minHeight: 48 })
+          .padding({ left: 16, right: 14 })
+          .alignItems(VerticalAlign.Center)
+          .hoverEffect(HoverEffect.Highlight)
+          .stateStyles({
+            normal: { .backgroundColor(Color.Transparent) },
+            pressed: { .backgroundColor(this.c().rowPressed) },
+          })
+          .onClick(() => { this.etShowNodesSheet = true; })
+
+          Divider().strokeWidth(0.5).color(this.c().separator).margin({ left: 16 })
+
+          Row({ space: 8 }) {
+            Button(this.s().etScanQr)
+              .id('easytier-scan-qr')
+              .height(34)
+              .fontSize(13)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(this.c().label)
+              .backgroundColor(this.c().accentTint)
+              .borderRadius(17)
+              .border({ width: 0.5, color: this.c().chipBorder })
+              .padding({ left: 14, right: 14 })
+              .responseRegion({ x: 0, y: -5, width: '100%', height: 44 })
+              .hoverEffect(HoverEffect.Highlight)
+              .onClick(() => { this.onEasyTierScanQr(); })
+
+            Blank()
+
+            if (this.etShowSaved) {
+              Text(this.s().etSaved)
+                .fontSize(12.5)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(this.c().greenText)
+            }
+
+            Button(this.s().save)
+              .id('easytier-save')
+              .height(34)
+              .fontSize(13)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(this.c().onPrimary)
+              .backgroundColor(this.c().accent)
+              .borderRadius(17)
+              .padding({ left: 16, right: 16 })
+              .responseRegion({ x: 0, y: -5, width: '100%', height: 44 })
+              .hoverEffect(HoverEffect.Highlight)
+              .onClick(() => { this.handleEasyTierSave(); })
+          }
+          .width('100%')
+          .padding({ left: 16, right: 14, top: 10, bottom: 12 })
+          .alignItems(VerticalAlign.Center)
         }
         .width('100%')
-        .padding({ left: 16, right: 14, top: 10, bottom: 12 })
-        .alignItems(VerticalAlign.Center)
+        .transition(collapseTransition())
       }
     }
     .width('100%')
-    .backgroundColor(this.c().bgGrouped)
-    .borderRadius(20)
+    .backgroundColor(surfaceCardBg(this.c(), this.liveGlass))
+    .backgroundBlurStyle(this.cardBlurStyle(), { colorMode: this.blurColorMode() })
+    .borderRadius(RcRadius.card)
     .border({ width: 0.75, color: this.c().rimHi })
+    .shadow({ radius: RcShadow.cardRadius, color: this.c().shadowColor, offsetY: RcShadow.cardOffsetY })
+    .clip(true)
   }
 
   @Builder
   easyTierNodesSheet() {
-    Stack({ alignContent: Alignment.Bottom }) {
-      Column()
-        .width('100%')
-        .height('100%')
-        .backgroundColor(this.c().sheetBackdrop)
-        .onClick(() => { this.etShowNodesSheet = false; })
-
-      Scroll() {
-        Column({ space: 12 }) {
-          Row() {
-            Text(this.s().etAdvancedNodes)
+    Scroll() {
+      Column({ space: 12 }) {
+        Row() {
+          Text(this.s().etAdvancedNodes)
             .fontSize(18)
             .fontWeight(FontWeight.Bold)
             .fontColor(this.c().label)
@@ -1355,12 +1661,15 @@ export struct SettingsView {
 
           Button(this.s().etResetNodes)
             .height(30)
+            .constraintSize({ minWidth: 44 })
             .fontSize(12.5)
             .fontColor(this.c().label2)
             .backgroundColor(this.c().accentTint)
-            .borderRadius(15)
+            .borderRadius(RcRadius.pill)
             .padding({ left: 12, right: 12 })
             .margin({ right: 8 })
+            .responseRegion({ x: 0, y: -7, width: '100%', height: 44 })
+            .hoverEffect(HoverEffect.Highlight)
             .onClick(() => {
               this.etSelectedPublic = defaultEasyTierPublicUrls();
               this.etCustomPeersDraft = '';
@@ -1372,9 +1681,11 @@ export struct SettingsView {
               .fontSize(13)
               .fontColor([this.c().label2])
           }
-          .width(30)
-          .height(30)
+          .width(32)
+          .height(32)
           .backgroundColor(this.c().accentTint)
+          .responseRegion({ x: -6, y: -6, width: 44, height: 44 })
+          .hoverEffect(HoverEffect.Highlight)
           .onClick(() => { this.etShowNodesSheet = false; })
         }
         .width('100%')
@@ -1388,39 +1699,19 @@ export struct SettingsView {
 
         Column() {
           ForEach(EASYTIER_PUBLIC_PEERS, (peer: EasyTierPublicPeer, idx: number) => {
-            Column() {
-              if (idx > 0) {
-                Divider().strokeWidth(0.5).color(this.c().separator).margin({ left: 14 })
-              }
-              Row({ space: 10 }) {
-                Column({ space: 2 }) {
-                  Text(this.isEn ? peer.labelEn : peer.labelZh)
-                    .fontSize(14)
-                    .fontWeight(FontWeight.Medium)
-                    .fontColor(this.c().label)
-                  Text(peer.url)
-                    .fontSize(12)
-                    .fontFamily('monospace')
-                    .fontColor(this.c().label2)
-                    .maxLines(1)
-                    .textOverflow({ overflow: TextOverflow.Ellipsis })
-                }
-                .alignItems(HorizontalAlign.Start)
-                .layoutWeight(1)
-
-                Toggle({ type: ToggleType.Switch, isOn: this.etSelectedPublic.includes(peer.url) })
-                  .selectedColor(this.c().green)
-                  .onChange((isOn: boolean) => { this.togglePublicPeer(peer.url, isOn); })
-              }
-              .width('100%')
-              .padding({ left: 14, right: 12, top: 8, bottom: 8 })
-              .alignItems(VerticalAlign.Center)
-            }
-          }, (peer: EasyTierPublicPeer) => `${peer.url}:${this.etSelectedPublic.includes(peer.url)}`)
+            PublicPeerRow({
+              peer: peer,
+              selected: this.etSelectedPublic.includes(peer.url),
+              showDivider: idx > 0,
+              isDark: this.isDark,
+              isEn: this.isEn,
+              onToggle: (url: string, isOn: boolean) => { this.togglePublicPeer(url, isOn); },
+            })
+          }, (peer: EasyTierPublicPeer) => peer.url)
         }
         .width('100%')
-        .backgroundColor(this.c().bgGrouped)
-        .borderRadius(16)
+        .backgroundColor(surfaceCardBg(this.c(), this.liveGlass))
+        .borderRadius(RcRadius.banner)
         .border({ width: 0.75, color: this.c().rimHi })
 
         Text(this.s().etCustomNodesTitle)
@@ -1438,34 +1729,28 @@ export struct SettingsView {
           .placeholderColor(this.c().label3)
           .caretColor(this.c().accent)
           .backgroundColor(this.c().bgField)
-          .borderRadius(12)
+          .borderRadius(RcRadius.input)
           .padding(10)
           .onChange((val: string) => {
             this.etCustomPeersDraft = val;
             this.etFormError = '';
           })
 
-          Button(this.s().done)
-            .width('100%')
-            .height(42)
-            .fontSize(14.5)
-            .fontWeight(FontWeight.Medium)
-            .fontColor(this.c().onPrimary)
-            .backgroundColor(this.c().accent)
-            .borderRadius(21)
-            .onClick(() => { this.etShowNodesSheet = false; })
-        }
-        .width('100%')
-        .padding({ left: 20, right: 20, top: 18, bottom: 28 })
+        Button(this.s().done)
+          .width('100%')
+          .height(44)
+          .fontSize(14.5)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(this.c().onPrimary)
+          .backgroundColor(this.c().accent)
+          .borderRadius(22)
+          .hoverEffect(HoverEffect.Highlight)
+          .onClick(() => { this.etShowNodesSheet = false; })
       }
       .width('100%')
-      .constraintSize({ maxWidth: 560, maxHeight: '88%' })
-      .scrollBar(BarState.Off)
-      .backgroundColor(this.c().sheetBg)
-      .borderRadius({ topLeft: 24, topRight: 24 })
-      .border({ width: { top: 0.75 }, color: this.c().sheetBorder })
+      .padding({ left: 20, right: 20, top: 8, bottom: 18 })
     }
     .width('100%')
-    .height('100%')
+    .scrollBar(BarState.Off)
   }
 }

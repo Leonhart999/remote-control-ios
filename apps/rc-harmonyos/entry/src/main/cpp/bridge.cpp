@@ -67,6 +67,17 @@ std::atomic<uint64_t> active{0};
 std::atomic<bool> dirty{false};
 std::atomic<bool> lastPolledPicture{false};
 uint64_t generation = 0;
+int lastCursorX = -2;
+int lastCursorY = -2;
+bool lastCursorVisible = false;
+bool hasLastCursorPos = false;
+
+void resetCursorCacheLocked() {
+    lastCursorX = -2;
+    lastCursorY = -2;
+    lastCursorVisible = false;
+    hasLastCursorPos = false;
+}
 
 template<class F> void update(uint64_t token, F write) {
     std::lock_guard<std::mutex> guard(updateLock);
@@ -154,13 +165,34 @@ RcCallbacks callbacks() {
         update(t, [&](Session &s) { s.cursorUse = id; s.cursorHidden = false; });
     };
     c.on_cursor_hidden = [](void*, uint64_t t) {
-        update(t, [](Session &s) { s.x = s.y = -1; s.cursorHidden = true; });
+        update(t, [](Session &s) {
+            s.x = s.y = -1;
+            s.cursorHidden = true;
+            lastCursorX = -1;
+            lastCursorY = -1;
+            lastCursorVisible = false;
+            hasLastCursorPos = true;
+        });
     };
     c.on_cursor_meta = [](void*, uint64_t t, int kind) {
         update(t, [&](Session &s) { s.cursorMeta = kind; });
     };
     c.on_cursor_pos = [](void*, uint64_t t, bool visible, int x, int y) {
-        update(t, [&](Session &s) { s.x = visible ? x : -1; s.y = visible ? y : -1; });
+        const int nx = visible ? x : -1;
+        const int ny = visible ? y : -1;
+        std::lock_guard<std::mutex> guard(updateLock);
+        uint64_t cur = active.load(std::memory_order_relaxed);
+        if (!cur || t != cur) return;
+        if (hasLastCursorPos && lastCursorVisible == visible && lastCursorX == nx && lastCursorY == ny) {
+            return;
+        }
+        hasLastCursorPos = true;
+        lastCursorVisible = visible;
+        lastCursorX = nx;
+        lastCursorY = ny;
+        pending.session.x = nx;
+        pending.session.y = ny;
+        dirty.store(true, std::memory_order_release);
     };
     c.on_vdriver_status = [](void*, uint64_t t, int status, const char *err) {
         update(t, [&](Session &s) { s.vdriverStatus = StatusErr{status, err ? err : ""}; });
@@ -646,6 +678,7 @@ void disconnect() {
         std::lock_guard<std::mutex> guard(updateLock);
         active.store(0, std::memory_order_release);
         pending.session = {};
+        resetCursorCacheLocked();
     }
     rc_release_all();
     rc_disconnect();
@@ -661,6 +694,7 @@ napi_value connect(napi_env env, napi_callback_info info) {
         std::lock_guard<std::mutex> guard(updateLock);
         active.store(token, std::memory_order_release);
         pending.session = {};
+        resetCursorCacheLocked();
     }
     media::begin(token);
     int w = std::clamp(a.number(1, 1280), 320, 4096);

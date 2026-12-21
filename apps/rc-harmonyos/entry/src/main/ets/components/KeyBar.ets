@@ -17,8 +17,9 @@ import {
   SCAN_WIN,
   ScreenKey,
 } from '../Remote';
+import { collapseTransition, keyBarTransition } from '../Motion';
 import { RcStrings, stringsFor } from '../Strings';
-import { DarkRcPalette } from '../Theme';
+import { DarkRcPalette, RcRadius } from '../Theme';
 import { ModifierLatch } from '../Keyboard';
 import { FullKeyboard } from './FullKeyboard';
 
@@ -59,25 +60,50 @@ struct KeyBarModChip {
     return 0;
   }
 
-  private chipLabel(): string {
-    const base = this.hostMac ? this.macLabel : this.winLabel;
-    return this.modState() === 2 ? `${base}🔒` : base;
+  private baseLabel(): string {
+    return this.hostMac ? this.macLabel : this.winLabel;
+  }
+
+  private chipBg(): string {
+    if (this.modState() === 2) return DarkRcPalette.green;
+    if (this.modState() === 1) return DarkRcPalette.label;
+    return DarkRcPalette.keyChipBg;
   }
 
   build() {
-    Button(this.chipLabel())
-      .height(30)
-      .fontSize(12)
-      .fontWeight(FontWeight.Medium)
-      .fontColor(this.modState() > 0 ? '#141519' : '#F5F5F7')
-      .backgroundColor(this.modState() === 2
-        ? '#30D158'
-        : (this.modState() === 1 ? '#F5F5F7' : '#1FFFFFFF'))
-      .borderRadius(10)
-      .border({ width: 0.5, color: '#2EFFFFFF' })
+    Button({ type: ButtonType.Normal }) {
+      Row({ space: 3 }) {
+        Text(this.baseLabel())
+          .fontSize(12)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(this.modState() > 0 ? DarkRcPalette.onPrimary : DarkRcPalette.label)
+        if (this.modState() === 2) {
+          SymbolGlyph($r('sys.symbol.lock_fill'))
+            .fontSize(10)
+            .fontColor([DarkRcPalette.onPrimary])
+        }
+      }
+      .alignItems(VerticalAlign.Center)
+      .justifyContent(FlexAlign.Center)
       .padding({ left: 10, right: 10 })
-      .focusOnTouch(false)
-      .onClick(() => { this.onToggle(this.scan); })
+    }
+    .height(30)
+    .constraintSize({ minWidth: 44 })
+    .backgroundColor(this.chipBg())
+    .borderRadius(RcRadius.keyChip)
+    .border({ width: 0.5, color: DarkRcPalette.keyChipBorder })
+    .responseRegion({ x: 0, y: -7, width: '100%', height: 44 })
+    .hoverEffect(HoverEffect.Highlight)
+    .stateStyles({
+      normal: {
+        .backgroundColor(this.chipBg())
+      },
+      pressed: {
+        .backgroundColor(this.modState() > 0 ? this.chipBg() : DarkRcPalette.keyChipPressed)
+      },
+    })
+    .focusOnTouch(false)
+    .onClick(() => { this.onToggle(this.scan); })
   }
 }
 
@@ -101,6 +127,11 @@ export struct KeyBar {
   onManual: () => void = () => {};
   onHaptic: () => void = () => {};
 
+  @StorageProp('liveGlass') private liveGlass: boolean = true;
+  @StorageProp('rcSafeBottom') private safeBottom: number = 0;
+  @StorageProp('rcSafeLeft') private safeLeft: number = 0;
+  @StorageProp('rcSafeRight') private safeRight: number = 0;
+
   @Provide('keyBarStickyMods') stickyMods: number[] = [];
   @Provide('keyBarLockedMods') lockedMods: number[] = [];
   @Provide('keyBarHostMac') keyBarHostMac: boolean = false;
@@ -111,7 +142,17 @@ export struct KeyBar {
   @State private draft: string = '';
   private latch: ModifierLatch = new ModifierLatch((scan: number, down: boolean) => { core.key(scan, down); });
   private focusTimer: number = -1;
+  private focusAttempts: number = 0;
   private editing: boolean = false;
+  private lastEmptyDeleteMs: number = 0;
+
+  private clearFocusTimer(): void {
+    if (this.focusTimer !== -1) {
+      clearTimeout(this.focusTimer);
+      this.focusTimer = -1;
+    }
+    this.focusAttempts = 0;
+  }
 
   aboutToAppear(): void {
     this.keyBarHostMac = this.hostMac;
@@ -120,7 +161,7 @@ export struct KeyBar {
   }
 
   aboutToDisappear(): void {
-    clearTimeout(this.focusTimer);
+    this.clearFocusTimer();
     this.latch.release();
     this.onModifiers(false);
     this.onFullKeyboard(false);
@@ -128,7 +169,7 @@ export struct KeyBar {
 
   private onAvailability(): void {
     if (!this.connected || !this.hasPicture) {
-      clearTimeout(this.focusTimer);
+      this.clearFocusTimer();
       this.releaseAllMods();
     }
   }
@@ -145,26 +186,44 @@ export struct KeyBar {
   }
 
   private onImeChanged(): void {
-    clearTimeout(this.focusTimer);
+    this.clearFocusTimer();
     this.editing = false;
     if (this.showIme) {
       this.releaseAllMods();
       this.expanded = false;
       this.onFullKeyboard(false);
+      this.scheduleFocusDraft(60);
     }
   }
 
-  private focusDraft(): void {
-    clearTimeout(this.focusTimer);
+  private scheduleFocusDraft(delayMs: number): void {
+    if (this.focusTimer !== -1) {
+      clearTimeout(this.focusTimer);
+      this.focusTimer = -1;
+    }
     this.focusTimer = setTimeout(() => {
-      if (this.showIme && this.connected && this.hasPicture) {
-        try {
-          this.getUIContext().getFocusController().requestFocus('remote-ime-draft');
-        } catch {
-          // The window or input may have disappeared during the frame transition.
-        }
+      this.focusTimer = -1;
+      if (!this.showIme || !this.connected || !this.hasPicture || this.editing) {
+        this.focusAttempts = 0;
+        return;
       }
-    }, 0);
+      try {
+        this.getUIContext().getFocusController().requestFocus('remote-ime-draft');
+      } catch {
+        // The input node may still be mounting during the panel transition.
+      }
+      if (!this.editing && this.focusAttempts < 2) {
+        this.focusAttempts += 1;
+        this.scheduleFocusDraft(120);
+      }
+    }, delayMs);
+  }
+
+  private forwardEmptyDelete(forward: boolean): void {
+    const now = Date.now();
+    if (now - this.lastEmptyDeleteMs < 80) return;
+    this.lastEmptyDeleteMs = now;
+    this.tapKey(forward ? SCAN_DELETE : SCAN_BACKSPACE);
   }
 
   private toggleFullKeyboard(): void {
@@ -234,13 +293,24 @@ export struct KeyBar {
   keyChip(label: () => string, onTap: () => void) {
     Button(label())
       .height(30)
+      .constraintSize({ minWidth: 44 })
       .fontSize(12)
       .fontWeight(FontWeight.Medium)
       .fontColor(DarkRcPalette.label)
-      .backgroundColor('#1FFFFFFF')
-      .borderRadius(10)
-      .border({ width: 0.5, color: '#2EFFFFFF' })
+      .backgroundColor(DarkRcPalette.keyChipBg)
+      .borderRadius(RcRadius.keyChip)
+      .border({ width: 0.5, color: DarkRcPalette.keyChipBorder })
       .padding({ left: 10, right: 10 })
+      .responseRegion({ x: 0, y: -7, width: '100%', height: 44 })
+      .hoverEffect(HoverEffect.Highlight)
+      .stateStyles({
+        normal: {
+          .backgroundColor(DarkRcPalette.keyChipBg)
+        },
+        pressed: {
+          .backgroundColor(DarkRcPalette.keyChipPressed)
+        },
+      })
       .focusOnTouch(false)
       .onClick(() => { onTap(); })
   }
@@ -251,10 +321,12 @@ export struct KeyBar {
       .height(36)
       .fontSize(12.5)
       .fontWeight(FontWeight.Medium)
-      .fontColor(clipboard ? '#F5F5F7' : '#141519')
-      .backgroundColor(clipboard ? '#24FFFFFF' : '#F5F5F7')
-      .borderRadius(12)
+      .fontColor(clipboard ? DarkRcPalette.label : DarkRcPalette.onPrimary)
+      .backgroundColor(clipboard ? DarkRcPalette.keyCopyBg : DarkRcPalette.label)
+      .borderRadius(RcRadius.input)
       .padding({ left: 10, right: 10 })
+      .responseRegion({ x: 0, y: -4, width: '100%', height: 44 })
+      .hoverEffect(HoverEffect.Highlight)
       .enabled(this.connected && this.draft.length > 0)
       .focusOnTouch(false)
       .onClick(() => { this.sendDraft(clipboard); })
@@ -266,20 +338,45 @@ export struct KeyBar {
       TextInput({ text: this.draft, placeholder: this.s().sessionTypePlaceholder })
         .id('remote-ime-draft')
         .enableKeyboardOnFocus(true)
-        .onAppear(() => { this.focusDraft(); })
+        .onAppear(() => {
+          this.focusAttempts = 0;
+          this.scheduleFocusDraft(60);
+        })
         .onEditChange((active: boolean) => {
-          if (this.editing && !active && this.showIme) this.onDismissIme();
+          if (active) {
+            this.clearFocusTimer();
+          } else if (this.editing && this.showIme && this.draft.length === 0) {
+            // Preserve the draft row and unsent text if the soft keyboard unexpectedly blurs.
+            this.onDismissIme();
+          }
           this.editing = active;
+        })
+        .onKeyEvent((event: KeyEvent) => {
+          if (event.type !== KeyType.Down || this.draft.length > 0 || !this.connected || !this.hasPicture) return;
+          if (event.keyCode === 2055) {
+            this.forwardEmptyDelete(false);
+            event.stopPropagation();
+          } else if (event.keyCode === 2071) {
+            this.forwardEmptyDelete(true);
+            event.stopPropagation();
+          }
+        })
+        .onWillDelete((info: DeleteValue): boolean => {
+          if (this.draft.length === 0 && this.connected && this.hasPicture) {
+            this.forwardEmptyDelete(info.direction === TextDeleteDirection.FORWARD);
+            return false;
+          }
+          return true;
         })
         .layoutWeight(1)
         .height(36)
         .maxLength(4096)
         .fontSize(14)
-        .fontColor('#F5F5F7')
-        .placeholderColor('#70EBEBF5')
-        .caretColor('#F5F5F7')
-        .backgroundColor('#1EFFFFFF')
-        .borderRadius(12)
+        .fontColor(DarkRcPalette.label)
+        .placeholderColor(DarkRcPalette.keyDraftPlaceholder)
+        .caretColor(DarkRcPalette.label)
+        .backgroundColor(DarkRcPalette.keyDraftBg)
+        .borderRadius(RcRadius.input)
         .padding({ left: 12, right: 12 })
         .onChange((val: string) => {
           this.draft = val;
@@ -295,6 +392,7 @@ export struct KeyBar {
     }
     .width('100%')
     .padding({ left: 8, right: 8, top: 6 })
+    .transition(collapseTransition())
   }
 
   @Builder
@@ -324,12 +422,16 @@ export struct KeyBar {
     if (!this.expanded) {
       Button('Fn')
         .height(30)
+        .constraintSize({ minWidth: 44 })
         .fontSize(12)
         .fontWeight(FontWeight.Medium)
-        .fontColor(this.showFnRow ? '#141519' : '#F5F5F7')
-        .backgroundColor(this.showFnRow ? '#F5F5F7' : '#1FFFFFFF')
-        .borderRadius(10)
+        .fontColor(this.showFnRow ? DarkRcPalette.onPrimary : DarkRcPalette.label)
+        .backgroundColor(this.showFnRow ? DarkRcPalette.label : DarkRcPalette.keyChipBg)
+        .borderRadius(RcRadius.keyChip)
+        .border({ width: 0.5, color: DarkRcPalette.keyChipBorder })
         .padding({ left: 10, right: 10 })
+        .responseRegion({ x: 0, y: -7, width: '100%', height: 44 })
+        .hoverEffect(HoverEffect.Highlight)
         .focusOnTouch(false)
         .onClick(() => {
           this.onManual();
@@ -344,13 +446,17 @@ export struct KeyBar {
         this.draftRow()
       }
       if (this.expanded) {
-        FullKeyboard({
-          hostMac: this.hostMac,
-          keypad: this.keypad,
-          panelHeight: this.panelHeight,
-          tabletop: this.startExpanded,
-          onPress: (k: ScreenKey) => { this.pressFullKey(k); },
-        })
+        Column() {
+          FullKeyboard({
+            hostMac: this.hostMac,
+            keypad: this.keypad,
+            panelHeight: this.panelHeight,
+            tabletop: this.startExpanded,
+            onPress: (k: ScreenKey) => { this.pressFullKey(k); },
+          })
+        }
+        .width('100%')
+        .transition(collapseTransition())
       } else if (this.showFnRow) {
         Scroll() {
           Row({ space: 5 }) {
@@ -363,6 +469,7 @@ export struct KeyBar {
         .scrollable(ScrollDirection.Horizontal)
         .scrollBar(BarState.Off)
         .width('100%')
+        .transition(collapseTransition())
       }
 
       Scroll() {
@@ -391,8 +498,13 @@ export struct KeyBar {
       .width('100%')
     }
     .width('100%')
-    .backgroundColor('#E012141C')
-    .border({ width: { top: 0.5 }, color: '#24FFFFFF' })
+    .padding({ left: this.safeLeft, right: this.safeRight, bottom: this.safeBottom })
+    .backgroundColor(this.liveGlass ? DarkRcPalette.keyBarBgGlass : DarkRcPalette.keyBarBgSolid)
+    .backgroundBlurStyle(this.liveGlass ? BlurStyle.COMPONENT_THICK : BlurStyle.NONE, {
+      colorMode: ThemeColorMode.DARK,
+    })
+    .border({ width: { top: 0.5 }, color: DarkRcPalette.keyBarBorder })
     .enabled(this.connected && this.hasPicture)
+    .transition(keyBarTransition())
   }
 }

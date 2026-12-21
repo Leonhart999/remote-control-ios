@@ -35,7 +35,22 @@ import {
   sendFileTextToPeer,
   UnlockVault,
 } from '../Services';
-import { RcColorPalette, resolvePalette, ThemeMode } from '../Theme';
+import {
+  DarkRcPalette,
+  RcColorPalette,
+  RcRadius,
+  RcShadow,
+  resolvePalette,
+  surfaceCardBg,
+  ThemeMode,
+} from '../Theme';
+import {
+  bannerTransition,
+  easeMicro,
+  MOTION_FAST_MS,
+  pageForwardTransition,
+  pageLobbyTransition,
+} from '../Motion';
 import { AppLanguage, countDevicesText, localizeNativeMessage, RcStrings, resolveStrings } from '../Strings';
 import { scanPairingQr, submitPairingCode } from '../UiHelpers';
 import { AmbientBackdrop, StatusDot } from '../components/AmbientBackdrop';
@@ -65,6 +80,11 @@ PersistentStorage.persistProp('etEnabled', false);
 struct Index {
   @StorageProp('systemDark') @Watch('syncSystemBars') private systemDark: boolean = false;
   @StorageProp('systemEn') private systemEn: boolean = false;
+  @StorageProp('liveGlass') private liveGlass: boolean = true;
+  @StorageProp('rcSafeTop') private safeTop: number = 0;
+  @StorageProp('rcSafeBottom') private safeBottom: number = 0;
+  @StorageProp('rcSafeLeft') private safeLeft: number = 0;
+  @StorageProp('rcSafeRight') private safeRight: number = 0;
   @StorageLink('themeMode') @Watch('syncSystemBars') private themeMode: ThemeMode = 'system';
   @StorageLink('appLanguage') private appLanguage: AppLanguage = 'system';
   @StorageLink('customDeviceName') private customDeviceName: string = '';
@@ -116,6 +136,7 @@ struct Index {
   @State private feedbackPrefs: FeedbackPrefs = defaultFeedbackPrefs();
   @State private etAvailable: boolean = false;
   @State private etRoomJson: string = '';
+  @State private deviceNameLookup: Record<string, string> = {};
 
   private pollTimer: number = -1;
   private scanTimer: number = -1;
@@ -145,6 +166,22 @@ struct Index {
 
   private s(): RcStrings {
     return resolveStrings(this.appLanguage, this.systemEn);
+  }
+
+  private cardBlurStyle(): BlurStyle {
+    return this.liveGlass ? BlurStyle.COMPONENT_ULTRA_THIN : BlurStyle.NONE;
+  }
+
+  private blurColorMode(): ThemeColorMode {
+    return this.isDarkMode() ? ThemeColorMode.DARK : ThemeColorMode.LIGHT;
+  }
+
+  private sheetPalette(forceDark: boolean): RcColorPalette {
+    return forceDark ? DarkRcPalette : this.c();
+  }
+
+  private sessionSheetLightFallback(): boolean {
+    return this.session.length > 0 && !this.isDarkMode();
   }
 
   private effectiveDeviceName(): string {
@@ -222,12 +259,38 @@ struct Index {
     if (!this.disposed) await this.refreshVaultEntries();
   }
 
-  private buildDeviceNameLookup(): Record<string, string> {
-    const map: Record<string, string> = {};
+  private syncDeviceNameLookup(): void {
+    const next: Record<string, string> = {};
+    let changed = false;
+    let count = 0;
     this.deviceModels.forEach((m: DeviceModel, id: string) => {
-      map[id] = m.name || m.short_id;
+      const name = m.name || m.short_id;
+      next[id] = name;
+      count++;
+      if (this.deviceNameLookup[id] !== name) {
+        changed = true;
+      }
     });
-    return map;
+    if (!changed && Object.keys(this.deviceNameLookup).length !== count) {
+      changed = true;
+    }
+    if (changed) {
+      this.deviceNameLookup = next;
+    }
+  }
+
+  private shareInboxKey(raw: string): string {
+    if (!raw) return 'share:empty';
+    if (raw.startsWith('loading:')) return 'share:loading';
+    try {
+      const parsed = JSON.parse(raw) as Record<string, Object>;
+      if (parsed && parsed['generation'] !== undefined) {
+        return `share:gen:${parsed['generation']}`;
+      }
+    } catch {
+      // Fall back to stable non-JSON key
+    }
+    return `share:raw:${raw.length}`;
   }
 
   private peerName(peerId: string): string {
@@ -397,6 +460,7 @@ struct Index {
     if (!this.sameDeviceList(this.offlineDevices, offline)) {
       this.offlineDevices = offline;
     }
+    this.syncDeviceNameLookup();
   }
 
   private handleFilePending(json: string): void {
@@ -798,24 +862,6 @@ struct Index {
   }
 
   @Builder
-  gearGlyph() {
-    Stack({ alignContent: Alignment.Center }) {
-      Column()
-        .width(15)
-        .height(15)
-        .borderRadius(8)
-        .border({ width: 2.2, color: this.c().label, style: BorderStyle.Dashed })
-      Column()
-        .width(6)
-        .height(6)
-        .borderRadius(3)
-        .border({ width: 1.6, color: this.c().label })
-    }
-    .width(18)
-    .height(18)
-  }
-
-  @Builder
   topBar() {
     Column() {
       Row({ space: 10 }) {
@@ -844,6 +890,8 @@ struct Index {
         .height(36)
         .backgroundColor(this.c().navBtnBg)
         .border({ width: 0.5, color: this.c().rimHi })
+        .responseRegion({ x: -4, y: -4, width: 44, height: 44 })
+        .hoverEffect(HoverEffect.Highlight)
         .enabled(this.ready)
         .gesture(
           GestureGroup(
@@ -856,13 +904,17 @@ struct Index {
         )
 
         Button({ type: ButtonType.Circle }) {
-          this.gearGlyph()
+          SymbolGlyph($r('sys.symbol.gearshape'))
+            .fontSize(18)
+            .fontColor([this.c().label])
         }
         .id('open-settings')
         .width(36)
         .height(36)
         .backgroundColor(this.c().navBtnBg)
         .border({ width: 0.5, color: this.c().rimHi })
+        .responseRegion({ x: -4, y: -4, width: 44, height: 44 })
+        .hoverEffect(HoverEffect.Highlight)
         .onClick(() => {
           this.refreshVaultEntries();
           this.showSettings = true;
@@ -878,7 +930,12 @@ struct Index {
       }
     }
     .width('100%')
-    .backgroundColor(this.scrolled ? this.c().navStuck : Color.Transparent)
+    .padding({ top: this.safeTop, left: this.safeLeft, right: this.safeRight })
+    .backgroundColor(this.scrolled ? (this.liveGlass ? this.c().navStuckGlass : this.c().navStuck) : Color.Transparent)
+    .backgroundBlurStyle(this.scrolled && this.liveGlass ? BlurStyle.COMPONENT_REGULAR : BlurStyle.NONE, {
+      colorMode: this.blurColorMode(),
+    })
+    .animation({ duration: MOTION_FAST_MS, curve: easeMicro() })
   }
 
   @Builder
@@ -927,9 +984,11 @@ struct Index {
           }
           .width('49%')
           .margin({ bottom: 12 })
-          .backgroundColor(offline ? this.c().bgGroupedMuted : this.c().bgGrouped)
-          .borderRadius(20)
+          .backgroundColor(surfaceCardBg(this.c(), this.liveGlass, offline))
+          .backgroundBlurStyle(this.cardBlurStyle(), { colorMode: this.blurColorMode() })
+          .borderRadius(RcRadius.card)
           .border({ width: 0.75, color: offline ? this.c().rimLo : this.c().rimHi })
+          .shadow({ radius: RcShadow.cardRadius, color: this.c().shadowColor, offsetY: RcShadow.cardOffsetY })
           .clip(true)
         }, (device: DeviceModel) => (offline ? 'off:' : 'on:') + device.id)
       }
@@ -957,9 +1016,11 @@ struct Index {
         }, (device: DeviceModel) => (offline ? 'off:' : 'on:') + device.id)
       }
       .width('100%')
-      .backgroundColor(offline ? this.c().bgGroupedMuted : this.c().bgGrouped)
-      .borderRadius(22)
+      .backgroundColor(surfaceCardBg(this.c(), this.liveGlass, offline))
+      .backgroundBlurStyle(this.cardBlurStyle(), { colorMode: this.blurColorMode() })
+      .borderRadius(RcRadius.cardLarge)
       .border({ width: 0.75, color: offline ? this.c().rimLo : this.c().rimHi })
+      .shadow({ radius: RcShadow.cardRadius, color: this.c().shadowColor, offsetY: RcShadow.cardOffsetY })
       .clip(true)
     }
   }
@@ -976,7 +1037,7 @@ struct Index {
           onAccept: (o: PendingFileOffer) => { this.acceptOffer(o); },
           onDecline: (o: PendingFileOffer) => { this.declineOffer(o); },
         })
-      }, (offer: PendingFileOffer) => `${offer.peer}:${offer.batch}:${offer.count}`)
+      }, (offer: PendingFileOffer) => `${offer.peer}:${offer.batch}`)
 
       ForEach(this.receivedTexts, (item: ReceivedTextItem) => {
         ReceivedTextBanner({
@@ -1019,15 +1080,20 @@ struct Index {
                 .backgroundColor(this.c().accent)
                 .borderRadius(17)
                 .padding({ left: 16, right: 16 })
+                .responseRegion({ x: 0, y: -5, width: '100%', height: 44 })
+                .hoverEffect(HoverEffect.Highlight)
                 .onClick(() => { this.initialize(); })
             }
             .width('100%')
             .alignItems(HorizontalAlign.Start)
             .padding(16)
             .margin({ top: 8, bottom: 8 })
-            .backgroundColor(this.c().bgGrouped)
-            .borderRadius(20)
+            .backgroundColor(surfaceCardBg(this.c(), this.liveGlass))
+            .backgroundBlurStyle(this.cardBlurStyle(), { colorMode: this.blurColorMode() })
+            .borderRadius(RcRadius.card)
             .border({ width: 0.75, color: this.c().rimHi })
+            .shadow({ radius: RcShadow.cardRadius, color: this.c().shadowColor, offsetY: RcShadow.cardOffsetY })
+            .transition(bannerTransition())
           }
 
           if (this.notice.length > 0) {
@@ -1046,15 +1112,20 @@ struct Index {
               .width(24)
               .height(24)
               .backgroundColor(this.c().accentTint)
+              .responseRegion({ x: -10, y: -10, width: 44, height: 44 })
+              .hoverEffect(HoverEffect.Highlight)
               .onClick(() => { this.notice = ''; })
             }
             .width('100%')
             .padding({ left: 14, right: 10, top: 10, bottom: 10 })
             .margin({ top: 6, bottom: 6 })
-            .backgroundColor(this.c().bgGrouped)
-            .borderRadius(16)
+            .backgroundColor(surfaceCardBg(this.c(), this.liveGlass))
+            .backgroundBlurStyle(this.cardBlurStyle(), { colorMode: this.blurColorMode() })
+            .borderRadius(RcRadius.banner)
             .border({ width: 0.75, color: this.c().rimHi })
+            .shadow({ radius: RcShadow.cardRadius, color: this.c().shadowColor, offsetY: RcShadow.cardOffsetY })
             .alignItems(VerticalAlign.Center)
+            .transition(bannerTransition())
           }
 
           if (this.pendingOffers.length > 0 || this.transferJobs.length > 0 || this.receivedTexts.length > 0) {
@@ -1076,9 +1147,11 @@ struct Index {
             }
             .width('100%')
             .padding({ left: 18, right: 18, top: 20, bottom: 20 })
-            .backgroundColor(this.c().bgGrouped)
-            .borderRadius(22)
+            .backgroundColor(surfaceCardBg(this.c(), this.liveGlass))
+            .backgroundBlurStyle(this.cardBlurStyle(), { colorMode: this.blurColorMode() })
+            .borderRadius(RcRadius.cardLarge)
             .border({ width: 0.75, color: this.c().rimHi })
+            .shadow({ radius: RcShadow.cardRadius, color: this.c().shadowColor, offsetY: RcShadow.cardOffsetY })
             .alignItems(VerticalAlign.Center)
           }
 
@@ -1099,7 +1172,7 @@ struct Index {
         }
         .width('100%')
         .constraintSize({ maxWidth: this.isWide ? 960 : 640 })
-        .padding({ left: 16, right: 16, top: 4, bottom: 24 })
+        .padding({ left: 16 + this.safeLeft, right: 16 + this.safeRight, top: 4, bottom: 24 + this.safeBottom })
       }
       .width('100%')
       .height('100%')
@@ -1115,6 +1188,42 @@ struct Index {
     .onRefreshing(() => { this.triggerRefresh(); })
     .layoutWeight(1)
     .width('100%')
+  }
+
+  @Builder
+  addDeviceSheetBuilder() {
+    AddDeviceSheet({
+      isDark: this.isDarkMode(),
+      isEn: this.isEnglish(),
+      onDismiss: () => { this.showAddSheet = false; },
+      onRoomCode: (code: string) => { this.promptImportEasyTierRoom(code); },
+    })
+  }
+
+  @Builder
+  sendTextSheetBuilder() {
+    SendTextSheet({
+      targetName: this.sendTextTargetName,
+      isDark: this.session.length > 0 ? true : this.isDarkMode(),
+      isEn: this.isEnglish(),
+      onSend: (text: string): boolean => sendFileTextToPeer(this.sendTextTargetId, text),
+      onDismiss: () => {
+        this.sendTextTargetId = '';
+        this.sendTextTargetName = '';
+      },
+    })
+  }
+
+  @Builder
+  shareSheetBuilder() {
+    ForEach([this.inbox], (_value: string) => {
+      ShareSheet({
+        inbox: $inbox,
+        peers: this.activeDevices,
+        en: this.isEnglish(),
+        dark: !!this.session || this.isDarkMode(),
+      })
+    }, (value: string) => this.shareInboxKey(value))
   }
 
   build() {
@@ -1156,67 +1265,74 @@ struct Index {
           }
           .width('92%')
           .constraintSize({ maxWidth: 420, maxHeight: '40%' })
-          .position({ x: '4%', y: 56 })
+          .position({ x: '4%', y: 56 + this.safeTop })
+          .transition(bannerTransition())
         }
       } else {
         AmbientBackdrop({ isDark: this.isDarkMode() })
 
         if (this.showSettings) {
-          SettingsView({
-            visible: this.visible && !this.inbox,
-            isDark: this.isDarkMode(),
-            isEn: this.isEnglish(),
-            themeMode: this.themeMode,
-            appLanguage: this.appLanguage,
-            deviceName: this.effectiveDeviceName(),
-            deviceId: this.deviceId,
-            relays: this.relays,
-            relayOnly: this.relayOnly,
-            defaultTouchMode: this.defaultTouchMode,
-            feedbackPrefs: this.feedbackPrefs,
-            vaultEntries: this.vaultEntries,
-            etAvailable: this.etAvailable,
-            etEnabled: this.etEnabled,
-            etRoomJson: this.etRoomJson,
-            deviceNameLookup: this.buildDeviceNameLookup(),
-            onBack: () => {
-              this.showSettings = false;
-              this.scrolled = false;
-            },
-            onThemeChange: (mode: ThemeMode) => { this.themeMode = mode; },
-            onLanguageChange: (lang: AppLanguage) => {
-              this.appLanguage = lang;
-              if (this.ready) {
-                core.setLanguage(resolveStrings(lang, this.systemEn).isEn ? 'en' : 'zh');
-              }
-            },
-            onDeviceNameChange: (name: string) => {
-              this.customDeviceName = name;
-              if (this.ready) {
-                core.setDeviceName(name);
-              }
-            },
-            onRelayOnlyChange: (enabled: boolean) => {
-              this.relayOnly = enabled;
-              if (this.ready) {
-                core.setRelayOnly(enabled);
-              }
-            },
-            onConfirmRemoveRelay: (relay: Relay) => {
-              this.confirmRemove(relay.host, () => { core.removeRelay(relay.url); });
-            },
-            onDefaultTouchModeChange: (mode: TouchMode) => { this.defaultTouchMode = mode; },
-            onFeedbackPrefsChange: (prefs: FeedbackPrefs) => { this.saveFeedbackPrefs(prefs); },
-            onVaultToggleAuto: (hostId: string, autoUnlock: boolean) => { this.changeVault(hostId, autoUnlock); },
-            onVaultRemove: (hostId: string) => { this.changeVault(hostId); },
-            onEasyTierSave: (room: EasyTierRoom, enable: boolean): boolean => {
-              return this.saveEasyTierRoom(room, enable);
-            },
-            onEasyTierScanQr: () => {
-              this.scanEasyTierQr();
-            },
-            registerBackHandler: (fn: (() => boolean) | null) => { this.settingsBackHandler = fn; },
-          })
+          Column() {
+            SettingsView({
+              visible: this.visible && !this.inbox,
+              isDark: this.isDarkMode(),
+              isEn: this.isEnglish(),
+              isWide: this.isWide,
+              themeMode: this.themeMode,
+              appLanguage: this.appLanguage,
+              deviceName: this.effectiveDeviceName(),
+              deviceId: this.deviceId,
+              relays: this.relays,
+              relayOnly: this.relayOnly,
+              defaultTouchMode: this.defaultTouchMode,
+              feedbackPrefs: this.feedbackPrefs,
+              vaultEntries: this.vaultEntries,
+              etAvailable: this.etAvailable,
+              etEnabled: this.etEnabled,
+              etRoomJson: this.etRoomJson,
+              deviceNameLookup: this.deviceNameLookup,
+              onBack: () => {
+                this.showSettings = false;
+                this.scrolled = false;
+              },
+              onThemeChange: (mode: ThemeMode) => { this.themeMode = mode; },
+              onLanguageChange: (lang: AppLanguage) => {
+                this.appLanguage = lang;
+                if (this.ready) {
+                  core.setLanguage(resolveStrings(lang, this.systemEn).isEn ? 'en' : 'zh');
+                }
+              },
+              onDeviceNameChange: (name: string) => {
+                this.customDeviceName = name;
+                if (this.ready) {
+                  core.setDeviceName(name);
+                }
+              },
+              onRelayOnlyChange: (enabled: boolean) => {
+                this.relayOnly = enabled;
+                if (this.ready) {
+                  core.setRelayOnly(enabled);
+                }
+              },
+              onConfirmRemoveRelay: (relay: Relay) => {
+                this.confirmRemove(relay.host, () => { core.removeRelay(relay.url); });
+              },
+              onDefaultTouchModeChange: (mode: TouchMode) => { this.defaultTouchMode = mode; },
+              onFeedbackPrefsChange: (prefs: FeedbackPrefs) => { this.saveFeedbackPrefs(prefs); },
+              onVaultToggleAuto: (hostId: string, autoUnlock: boolean) => { this.changeVault(hostId, autoUnlock); },
+              onVaultRemove: (hostId: string) => { this.changeVault(hostId); },
+              onEasyTierSave: (room: EasyTierRoom, enable: boolean): boolean => {
+                return this.saveEasyTierRoom(room, enable);
+              },
+              onEasyTierScanQr: () => {
+                this.scanEasyTierQr();
+              },
+              registerBackHandler: (fn: (() => boolean) | null) => { this.settingsBackHandler = fn; },
+            })
+          }
+          .width('100%')
+          .height('100%')
+          .transition(pageForwardTransition())
         } else {
           Column() {
             this.topBar()
@@ -1224,40 +1340,100 @@ struct Index {
           }
           .width('100%')
           .height('100%')
-        }
-
-        if (this.showAddSheet && !this.showSettings) {
-          AddDeviceSheet({
-            isDark: this.isDarkMode(),
-            isEn: this.isEnglish(),
-            onDismiss: () => { this.showAddSheet = false; },
-            onRoomCode: (code: string) => { this.promptImportEasyTierRoom(code); },
-          })
+          .transition(pageLobbyTransition())
         }
       }
 
-      if (this.sendTextTargetId.length > 0) {
-        SendTextSheet({
-          targetName: this.sendTextTargetName,
-          isDark: this.session.length > 0 ? true : this.isDarkMode(),
-          isEn: this.isEnglish(),
-          onSend: (text: string): boolean => sendFileTextToPeer(this.sendTextTargetId, text),
-          onDismiss: () => {
+      // Native bindSheet anchor for AddDeviceSheet
+      Column()
+        .width(0)
+        .height(0)
+        .bindSheet(this.showAddSheet && !this.showSettings && !this.session, this.addDeviceSheetBuilder(), {
+          height: SheetSize.FIT_CONTENT,
+          dragBar: true,
+          showClose: false,
+          maskColor: this.c().sheetBackdrop,
+          blurStyle: this.liveGlass ? BlurStyle.COMPONENT_THICK : BlurStyle.NONE,
+          backgroundColor: this.liveGlass ? this.c().bgBannerGlass : this.c().sheetBg,
+          radius: {
+            topLeft: RcRadius.sheet,
+            topRight: RcRadius.sheet,
+            bottomLeft: this.isWide ? RcRadius.sheet : 0,
+            bottomRight: this.isWide ? RcRadius.sheet : 0,
+          },
+          preferType: this.isWide ? SheetType.CENTER : SheetType.BOTTOM,
+          onWillDismiss: (action: DismissSheetAction) => {
+            this.showAddSheet = false;
+            action.dismiss();
+          },
+          onDisappear: () => { this.showAddSheet = false; },
+        })
+
+      // Native bindSheet anchor for SendTextSheet
+      Column()
+        .width(0)
+        .height(0)
+        .bindSheet(this.sendTextTargetId.length > 0, this.sendTextSheetBuilder(), {
+          height: SheetSize.FIT_CONTENT,
+          dragBar: true,
+          showClose: false,
+          maskColor: this.sheetPalette(this.session.length > 0).sheetBackdrop,
+          blurStyle: (this.liveGlass && !this.sessionSheetLightFallback()) ? BlurStyle.COMPONENT_THICK : BlurStyle.NONE,
+          backgroundColor: this.sessionSheetLightFallback()
+            ? DarkRcPalette.sheetBg
+            : (this.liveGlass
+              ? this.sheetPalette(this.session.length > 0).bgBannerGlass
+              : this.sheetPalette(this.session.length > 0).sheetBg),
+          radius: {
+            topLeft: RcRadius.sheet,
+            topRight: RcRadius.sheet,
+            bottomLeft: this.isWide ? RcRadius.sheet : 0,
+            bottomRight: this.isWide ? RcRadius.sheet : 0,
+          },
+          preferType: this.isWide ? SheetType.CENTER : SheetType.BOTTOM,
+          onWillDismiss: (action: DismissSheetAction) => {
+            this.sendTextTargetId = '';
+            this.sendTextTargetName = '';
+            action.dismiss();
+          },
+          onDisappear: () => {
             this.sendTextTargetId = '';
             this.sendTextTargetName = '';
           },
         })
-      }
-      if (this.inbox && this.ready) {
-        ForEach([this.inbox], (_value: string) => {
-          ShareSheet({ inbox: $inbox, peers: this.activeDevices, en: this.isEnglish(),
-            dark: !!this.session || this.isDarkMode() })
-        }, (value: string) => value.slice(0, 32))
-      }
+
+      // Native bindSheet anchor for ShareSheet
+      Column()
+        .width(0)
+        .height(0)
+        .bindSheet(this.inbox.length > 0 && this.ready, this.shareSheetBuilder(), {
+          height: SheetSize.FIT_CONTENT,
+          dragBar: true,
+          showClose: false,
+          maskColor: this.sheetPalette(this.session.length > 0).sheetBackdrop,
+          blurStyle: (this.liveGlass && !this.sessionSheetLightFallback()) ? BlurStyle.COMPONENT_THICK : BlurStyle.NONE,
+          backgroundColor: this.sessionSheetLightFallback()
+            ? DarkRcPalette.sheetBg
+            : (this.liveGlass
+              ? this.sheetPalette(this.session.length > 0).bgBannerGlass
+              : this.sheetPalette(this.session.length > 0).sheetBg),
+          radius: {
+            topLeft: RcRadius.sheet,
+            topRight: RcRadius.sheet,
+            bottomLeft: this.isWide ? RcRadius.sheet : 0,
+            bottomRight: this.isWide ? RcRadius.sheet : 0,
+          },
+          preferType: this.isWide ? SheetType.CENTER : SheetType.BOTTOM,
+          onWillDismiss: (action: DismissSheetAction) => {
+            this.inbox = '';
+            action.dismiss();
+          },
+          onDisappear: () => { this.inbox = ''; },
+        })
     }
     .width('100%')
     .height('100%')
-    .backgroundColor(this.session ? '#05060A' : this.c().bg)
+    .backgroundColor(this.session ? DarkRcPalette.bg : this.c().bg)
     .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
     .onAreaChange((_oldVal: Area, newVal: Area) => {
       this.isWide = Number(newVal.width) >= 600;

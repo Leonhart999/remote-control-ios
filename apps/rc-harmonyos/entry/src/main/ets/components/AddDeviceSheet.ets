@@ -1,6 +1,6 @@
 import { BusinessError, pasteboard } from '@kit.BasicServicesKit';
 import { isEasyTierRoomCode, pairingCandidate } from '../Remote';
-import { paletteFor, RcColorPalette } from '../Theme';
+import { paletteFor, RcColorPalette, RcRadius } from '../Theme';
 import { RcStrings, stringsFor } from '../Strings';
 import { scanPairingQr, submitPairingCode } from '../UiHelpers';
 
@@ -118,43 +118,20 @@ export struct AddDeviceSheet {
 
   @Builder
   qrGlyph() {
-    Column({ space: 3 }) {
-      Row({ space: 3 }) {
-        Column().width(7).height(7).borderRadius(1.5).border({ width: 1.8, color: '#0A84FF' })
-        Column().width(7).height(7).borderRadius(1.5).border({ width: 1.8, color: '#0A84FF' })
-      }
-      Row({ space: 3 }) {
-        Column().width(7).height(7).borderRadius(1.5).border({ width: 1.8, color: '#0A84FF' })
-        Column().width(7).height(7).borderRadius(1.5).backgroundColor('#0A84FF')
-      }
+    Stack({ alignContent: Alignment.Center }) {
+      SymbolGlyph($r('sys.symbol.qrcode'))
+        .fontSize(20)
+        .fontColor([this.c().qrTintFg])
     }
     .width(38)
     .height(38)
-    .borderRadius(11)
-    .backgroundColor(this.isDark ? '#260A84FF' : '#1F007AFF')
-    .justifyContent(FlexAlign.Center)
-    .alignItems(HorizontalAlign.Center)
+    .borderRadius(RcRadius.tile)
+    .backgroundColor(this.c().qrTintBg)
   }
 
   build() {
-    Stack({ alignContent: Alignment.Bottom }) {
-      Column()
-        .width('100%')
-        .height('100%')
-        .backgroundColor(this.c().sheetBackdrop)
-        .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
-        .onClick(() => { this.onDismiss(); })
-
-      Column() {
-        Scroll() {
-          Column({ space: 16 }) {
-            Row()
-              .width(36)
-              .height(4.5)
-              .borderRadius(3)
-              .backgroundColor(this.c().label3)
-              .margin({ top: 4 })
-
+    Scroll() {
+      Column({ space: 16 }) {
         Row() {
           Text(this.s().addSheetTitle)
             .fontSize(18)
@@ -171,6 +148,8 @@ export struct AddDeviceSheet {
           .width(32)
           .height(32)
           .backgroundColor(this.c().accentTint)
+          .responseRegion({ x: -6, y: -6, width: 44, height: 44 })
+          .hoverEffect(HoverEffect.Highlight)
           .onClick(() => { this.onDismiss(); })
         }
         .width('100%')
@@ -204,6 +183,15 @@ export struct AddDeviceSheet {
           colors: [[this.c().heroBgStart, 0.0], [this.c().heroBgEnd, 1.0]],
         })
         .border({ width: 0.75, color: this.c().heroBorder })
+        .hoverEffect(HoverEffect.Highlight)
+        .stateStyles({
+          normal: {
+            .opacity(1.0)
+          },
+          pressed: {
+            .opacity(0.82)
+          },
+        })
         .onClick(() => { this.scanQr(); })
 
         Row({ space: 10 }) {
@@ -255,7 +243,7 @@ export struct AddDeviceSheet {
               .fontSize(14.5)
               .fontWeight(FontWeight.Medium)
               .fontColor(this.c().label)
-              .backgroundColor(this.isDark ? '#2B2D36' : '#E6E9F0')
+              .backgroundColor(this.c().pasteBtnBg)
               .borderRadius(22)
               .onClick((_event: ClickEvent, result: PasteButtonOnClickResult) => {
                 if (this.busy) return;
@@ -281,27 +269,16 @@ export struct AddDeviceSheet {
             .fontColor(this.c().onPrimary)
             .backgroundColor(this.c().accent)
             .borderRadius(22)
+            .hoverEffect(HoverEffect.Highlight)
             .enabled(!this.busy && this.code.trim().length > 0)
             .onClick(() => { this.submitCode(); })
         }
         .width('100%')
-          }
-          .width('100%')
-          .padding({ left: 20, right: 20, top: 8, bottom: 20 })
-        }
-        .width('100%')
-        .constraintSize({ maxWidth: 500, maxHeight: '88%' })
-        .scrollBar(BarState.Off)
-        .backgroundColor(this.c().sheetBg)
-        .borderRadius(30)
-        .border({ width: 0.75, color: this.c().sheetBorder })
-        .shadow({ radius: 28, color: this.isDark ? '#80000000' : '#26000000', offsetY: 10 })
       }
       .width('100%')
-      .padding({ left: 12, right: 12, bottom: 16 })
-      .alignItems(HorizontalAlign.Center)
+      .padding({ left: 20, right: 20, top: 8, bottom: 18 })
     }
     .width('100%')
-    .height('100%')
+    .scrollBar(BarState.Off)
   }
 }

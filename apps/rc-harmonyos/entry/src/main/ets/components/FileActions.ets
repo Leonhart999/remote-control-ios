@@ -5,8 +5,9 @@ import {
   ReceivedTextItem,
   validTransferText,
 } from '../Remote';
+import { bannerTransition } from '../Motion';
 import { RcStrings, stringsFor } from '../Strings';
-import { paletteFor, RcColorPalette } from '../Theme';
+import { paletteFor, RcColorPalette, RcRadius, RcShadow, surfaceBannerBg } from '../Theme';
 import { copyPlainText } from '../UiHelpers';
 
 @Component
@@ -24,6 +25,7 @@ export struct IncomingOfferCard {
   @Prop peerName: string = '';
   @Prop isDark: boolean = false;
   @Prop isEn: boolean = false;
+  @StorageProp('liveGlass') private liveGlass: boolean = true;
   onAccept: (offer: PendingFileOffer) => void = () => {};
   onDecline: (offer: PendingFileOffer) => void = () => {};
 
@@ -86,39 +88,62 @@ export struct IncomingOfferCard {
       Row({ space: 10 }) {
         Button(this.s().fileDecline)
           .layoutWeight(1)
-          .height(36)
+          .height(38)
           .fontSize(13.5)
           .fontWeight(FontWeight.Medium)
           .fontColor(this.c().label)
           .backgroundColor(this.c().accentTint)
-          .borderRadius(18)
+          .borderRadius(19)
+          .responseRegion({ x: 0, y: -3, width: '100%', height: 44 })
+          .hoverEffect(HoverEffect.Highlight)
           .onClick(() => { this.onDecline(this.offer); })
 
         Button(this.s().fileAccept)
           .layoutWeight(1)
-          .height(36)
+          .height(38)
           .fontSize(13.5)
           .fontWeight(FontWeight.Medium)
           .fontColor(this.c().onPrimary)
           .backgroundColor(this.c().accent)
-          .borderRadius(18)
+          .borderRadius(19)
+          .responseRegion({ x: 0, y: -3, width: '100%', height: 44 })
+          .hoverEffect(HoverEffect.Highlight)
           .onClick(() => { this.onAccept(this.offer); })
       }
       .width('100%')
     }
     .width('100%')
     .padding(14)
-    .backgroundColor(this.isDark ? this.c().sheetBg : this.c().bgGrouped)
+    .backgroundColor(surfaceBannerBg(this.c(), this.liveGlass))
+    .backgroundBlurStyle(this.liveGlass ? BlurStyle.COMPONENT_REGULAR : BlurStyle.NONE, {
+      colorMode: this.isDark ? ThemeColorMode.DARK : ThemeColorMode.LIGHT,
+    })
     .borderRadius(18)
     .border({ width: 0.75, color: this.c().rimHi })
+    .shadow({ radius: RcShadow.floatingRadius, color: this.c().shadowStrong, offsetY: RcShadow.floatingOffsetY })
+    .transition(bannerTransition())
   }
 }
 
 @Component
-export struct TransferProgressList {
-  @Prop jobs: FileTransferJob[] = [];
+struct TransferProgressItem {
+  @Prop job: FileTransferJob = {
+    id: '',
+    peer: '',
+    direction: '',
+    state: '',
+    done: 0,
+    total: 0,
+    count: 0,
+    doneCount: 0,
+    error: '',
+    paths: [],
+    texts: [],
+    textIds: [],
+  };
   @Prop isDark: boolean = false;
   @Prop isEn: boolean = false;
+  @StorageProp('liveGlass') private liveGlass: boolean = true;
   onExportFile: (path: string) => void = () => {};
   onDismissJob: (id: string) => void = () => {};
 
@@ -130,7 +155,8 @@ export struct TransferProgressList {
     return stringsFor(this.isEn);
   }
 
-  private jobLabel(job: FileTransferJob): string {
+  private jobLabel(): string {
+    const job = this.job;
     const str = this.s();
     if (job.state === 'completed') return str.fileTransferDone;
     if (job.state === 'failed' || job.state === 'canceled') {
@@ -144,76 +170,112 @@ export struct TransferProgressList {
     return dir;
   }
 
-  private jobPercent(job: FileTransferJob): number {
+  private jobPercent(): number {
+    const job = this.job;
     if (job.state === 'completed') return 100;
     if (job.total <= 0) return 0;
     return Math.min(100, Math.max(0, Math.round((job.done * 100) / job.total)));
   }
 
   build() {
+    Column({ space: 6 }) {
+      Row({ space: 8 }) {
+        Text(this.jobLabel())
+          .fontSize(13)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(this.job.state === 'failed' ? this.c().redText : this.c().label)
+          .layoutWeight(1)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+
+        if (this.job.paths.length === 1) {
+          Button(this.s().fileExportSave)
+            .height(28)
+            .constraintSize({ minWidth: 44 })
+            .fontSize(12)
+            .fontColor(this.c().onPrimary)
+            .backgroundColor(this.c().accent)
+            .borderRadius(14)
+            .padding({ left: 10, right: 10 })
+            .responseRegion({ x: 0, y: -8, width: '100%', height: 44 })
+            .hoverEffect(HoverEffect.Highlight)
+            .onClick(() => { this.onExportFile(this.job.paths[0]); })
+        }
+
+        if (this.job.state === 'completed' || this.job.state === 'failed' || this.job.state === 'canceled') {
+          Button({ type: ButtonType.Circle }) {
+            SymbolGlyph($r('sys.symbol.xmark'))
+              .fontSize(10)
+              .fontColor([this.c().label2])
+          }
+          .width(24)
+          .height(24)
+          .backgroundColor(this.c().accentTint)
+          .responseRegion({ x: -10, y: -10, width: 44, height: 44 })
+          .hoverEffect(HoverEffect.Highlight)
+          .onClick(() => { this.onDismissJob(this.job.id); })
+        }
+      }
+      .width('100%')
+      .alignItems(VerticalAlign.Center)
+
+      if (this.job.paths.length > 1) {
+        Scroll() {
+          Column({ space: 6 }) {
+            ForEach(this.job.paths, (path: string) => {
+              Button(`${this.s().fileExportSave} · ${path.slice(path.lastIndexOf('/') + 1)}`)
+                .width('100%')
+                .height(38)
+                .fontSize(13)
+                .fontColor(this.c().accent)
+                .backgroundColor(this.c().accentTint)
+                .responseRegion({ x: 0, y: -3, width: '100%', height: 44 })
+                .hoverEffect(HoverEffect.Highlight)
+                .onClick(() => { this.onExportFile(path); })
+            }, (path: string) => path)
+          }
+        }.width('100%').constraintSize({ maxHeight: 150 })
+      }
+      if (this.job.state !== 'completed' && this.job.state !== 'failed' && this.job.state !== 'canceled') {
+        Progress({ value: this.jobPercent(), total: 100, type: ProgressType.Linear })
+          .width('100%')
+          .height(4)
+          .color(this.c().green)
+          .backgroundColor(this.c().segTrack)
+      }
+    }
+    .width('100%')
+    .padding({ left: 14, right: 12, top: 10, bottom: 10 })
+    .backgroundColor(surfaceBannerBg(this.c(), this.liveGlass))
+    .backgroundBlurStyle(this.liveGlass ? BlurStyle.COMPONENT_REGULAR : BlurStyle.NONE, {
+      colorMode: this.isDark ? ThemeColorMode.DARK : ThemeColorMode.LIGHT,
+    })
+    .borderRadius(14)
+    .border({ width: 0.75, color: this.c().rimHi })
+    .shadow({ radius: RcShadow.cardRadius, color: this.c().shadowColor, offsetY: RcShadow.cardOffsetY })
+    .transition(bannerTransition())
+  }
+}
+
+@Component
+export struct TransferProgressList {
+  @Prop jobs: FileTransferJob[] = [];
+  @Prop isDark: boolean = false;
+  @Prop isEn: boolean = false;
+  onExportFile: (path: string) => void = () => {};
+  onDismissJob: (id: string) => void = () => {};
+
+  build() {
     Column({ space: 8 }) {
       ForEach(this.jobs, (job: FileTransferJob) => {
-        Column({ space: 6 }) {
-          Row({ space: 8 }) {
-            Text(this.jobLabel(job))
-              .fontSize(13)
-              .fontWeight(FontWeight.Medium)
-              .fontColor(job.state === 'failed' ? this.c().redText : this.c().label)
-              .layoutWeight(1)
-              .maxLines(1)
-              .textOverflow({ overflow: TextOverflow.Ellipsis })
-
-            if (job.paths.length === 1) {
-              Button(this.s().fileExportSave)
-                .height(26)
-                .fontSize(12)
-                .fontColor(this.c().onPrimary)
-                .backgroundColor(this.c().accent)
-                .borderRadius(13)
-                .padding({ left: 10, right: 10 })
-                .onClick(() => { this.onExportFile(job.paths[0]); })
-            }
-
-            if (job.state === 'completed' || job.state === 'failed' || job.state === 'canceled') {
-              Button({ type: ButtonType.Circle }) {
-                SymbolGlyph($r('sys.symbol.xmark'))
-                  .fontSize(10)
-                  .fontColor([this.c().label2])
-              }
-              .width(22)
-              .height(22)
-              .backgroundColor(this.c().accentTint)
-              .onClick(() => { this.onDismissJob(job.id); })
-            }
-          }
-          .width('100%')
-          .alignItems(VerticalAlign.Center)
-
-          if (job.paths.length > 1) {
-            Scroll() {
-              Column({ space: 6 }) {
-                ForEach(job.paths, (path: string) => {
-                  Button(`${this.s().fileExportSave} · ${path.slice(path.lastIndexOf('/') + 1)}`)
-                    .width('100%').height(36).fontSize(13).fontColor(this.c().accent)
-                    .backgroundColor(this.c().accentTint).onClick(() => { this.onExportFile(path); })
-                }, (path: string) => path)
-              }
-            }.width('100%').constraintSize({ maxHeight: 150 })
-          }
-          if (job.state !== 'completed' && job.state !== 'failed' && job.state !== 'canceled') {
-            Progress({ value: this.jobPercent(job), total: 100, type: ProgressType.Linear })
-              .width('100%')
-              .height(4)
-              .color(this.c().green)
-              .backgroundColor(this.c().segTrack)
-          }
-        }
-        .width('100%')
-        .padding({ left: 14, right: 12, top: 10, bottom: 10 })
-        .backgroundColor(this.isDark ? this.c().sheetBg : this.c().bgGrouped)
-        .borderRadius(14)
-        .border({ width: 0.75, color: this.c().rimHi })
-      }, (job: FileTransferJob) => `${job.id}:${job.state}:${job.done}:${job.total}:${job.paths.length}:${job.error}`)
+        TransferProgressItem({
+          job: job,
+          isDark: this.isDark,
+          isEn: this.isEn,
+          onExportFile: (path: string) => { this.onExportFile(path); },
+          onDismissJob: (id: string) => { this.onDismissJob(id); },
+        })
+      }, (job: FileTransferJob) => job.id)
     }
     .width('100%')
   }
@@ -230,6 +292,7 @@ export struct ReceivedTextBanner {
   };
   @Prop isDark: boolean = false;
   @Prop isEn: boolean = false;
+  @StorageProp('liveGlass') private liveGlass: boolean = true;
   onCopied: () => void = () => {};
   onDismiss: () => void = () => {};
 
@@ -253,12 +316,15 @@ export struct ReceivedTextBanner {
           .textOverflow({ overflow: TextOverflow.Ellipsis })
 
         Button(this.s().copied === 'Copied' ? 'Copy' : '复制')
-          .height(26)
+          .height(28)
+          .constraintSize({ minWidth: 44 })
           .fontSize(12)
           .fontColor(this.c().onPrimary)
           .backgroundColor(this.c().accent)
-          .borderRadius(13)
+          .borderRadius(14)
           .padding({ left: 10, right: 10 })
+          .responseRegion({ x: 0, y: -8, width: '100%', height: 44 })
+          .hoverEffect(HoverEffect.Highlight)
           .onClick(() => {
             copyPlainText(this.item.text).then((ok: boolean) => {
               if (ok) this.onCopied();
@@ -273,6 +339,8 @@ export struct ReceivedTextBanner {
         .width(24)
         .height(24)
         .backgroundColor(this.c().accentTint)
+        .responseRegion({ x: -10, y: -10, width: 44, height: 44 })
+        .hoverEffect(HoverEffect.Highlight)
         .onClick(() => { this.onDismiss(); })
       }
       .width('100%')
@@ -287,9 +355,14 @@ export struct ReceivedTextBanner {
     }
     .width('100%')
     .padding(12)
-    .backgroundColor(this.isDark ? this.c().sheetBg : this.c().bgGrouped)
-    .borderRadius(16)
+    .backgroundColor(surfaceBannerBg(this.c(), this.liveGlass))
+    .backgroundBlurStyle(this.liveGlass ? BlurStyle.COMPONENT_REGULAR : BlurStyle.NONE, {
+      colorMode: this.isDark ? ThemeColorMode.DARK : ThemeColorMode.LIGHT,
+    })
+    .borderRadius(RcRadius.banner)
     .border({ width: 0.75, color: this.c().rimHi })
+    .shadow({ radius: RcShadow.floatingRadius, color: this.c().shadowStrong, offsetY: RcShadow.floatingOffsetY })
+    .transition(bannerTransition())
   }
 }
 
@@ -313,13 +386,7 @@ export struct SendTextSheet {
   }
 
   build() {
-    Stack({ alignContent: Alignment.Bottom }) {
-      Column()
-        .width('100%')
-        .height('100%')
-        .backgroundColor(this.c().sheetBackdrop)
-        .onClick(() => { this.onDismiss(); })
-
+    Scroll() {
       Column({ space: 12 }) {
         Row() {
           Text(`${this.s().fileSendTitle}${this.targetName}`)
@@ -335,12 +402,15 @@ export struct SendTextSheet {
               .fontSize(13)
               .fontColor([this.c().label2])
           }
-          .width(30)
-          .height(30)
+          .width(32)
+          .height(32)
           .backgroundColor(this.c().accentTint)
+          .responseRegion({ x: -6, y: -6, width: 44, height: 44 })
+          .hoverEffect(HoverEffect.Highlight)
           .onClick(() => { this.onDismiss(); })
         }
         .width('100%')
+        .alignItems(VerticalAlign.Center)
 
         TextArea({ text: this.draft, placeholder: this.s().fileSendTextPlaceholder })
           .width('100%')
@@ -365,21 +435,23 @@ export struct SendTextSheet {
         Row({ space: 10 }) {
           Button(this.s().cancel)
             .layoutWeight(1)
-            .height(42)
+            .height(44)
             .fontSize(14.5)
             .fontColor(this.c().label)
             .backgroundColor(this.c().accentTint)
-            .borderRadius(21)
+            .borderRadius(22)
+            .hoverEffect(HoverEffect.Highlight)
             .onClick(() => { this.onDismiss(); })
 
           Button(this.s().fileSendBtn)
             .layoutWeight(1)
-            .height(42)
+            .height(44)
             .fontSize(14.5)
             .fontWeight(FontWeight.Medium)
             .fontColor(this.c().onPrimary)
             .backgroundColor(this.c().accent)
-            .borderRadius(21)
+            .borderRadius(22)
+            .hoverEffect(HoverEffect.Highlight)
             .enabled(validTransferText(this.draft))
             .onClick(() => {
               if (validTransferText(this.draft)) {
@@ -392,13 +464,9 @@ export struct SendTextSheet {
         .width('100%')
       }
       .width('100%')
-      .constraintSize({ maxWidth: 560 })
-      .padding({ left: 20, right: 20, top: 18, bottom: 26 })
-      .backgroundColor(this.c().sheetBg)
-      .borderRadius({ topLeft: 24, topRight: 24 })
-      .border({ width: { top: 0.75 }, color: this.c().sheetBorder })
+      .padding({ left: 20, right: 20, top: 8, bottom: 18 })
     }
     .width('100%')
-    .height('100%')
+    .scrollBar(BarState.Off)
   }
 }
