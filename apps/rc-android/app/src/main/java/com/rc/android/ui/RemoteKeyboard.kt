@@ -410,6 +410,11 @@ internal fun shouldSkipRedundantDirectImeShow(
     hasLiveConnection: Boolean,
 ): Boolean = imeVisible && hasLiveConnection
 
+internal fun shouldRetryDirectImeShow(
+    connected: Boolean,
+    imeVisible: Boolean,
+): Boolean = !connected || !imeVisible
+
 /**
  * Zero-draft invisible IME sink (P2.3).
  *
@@ -456,6 +461,7 @@ internal class RemoteDirectImeView(context: Context) : EditText(context) {
     var acceptsInput: () -> Boolean = { true }
     private val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
     private var lastImeEnterMs = 0L
+    private var pendingShowRetry: Runnable? = null
     private val icGeneration = DirectImeConnections()
     // A retired wrapper, including platform overloads we don't override, has no live editable
     // or key destination. Never retarget it to the next field's connection.
@@ -563,7 +569,13 @@ internal class RemoteDirectImeView(context: Context) : EditText(context) {
     val hasLiveConnection: Boolean
         get() = icGeneration.connected
 
+    private fun cancelPendingShowRetry() {
+        pendingShowRetry?.let { removeCallbacks(it) }
+        pendingShowRetry = null
+    }
+
     fun discardComposing(restartIme: Boolean = true) {
+        if (!restartIme) cancelPendingShowRetry()
         icGeneration.discard()
         clearComposition()
         lastImeEnterMs = 0L
@@ -580,6 +592,7 @@ internal class RemoteDirectImeView(context: Context) : EditText(context) {
     }
 
     fun showKeyboard() {
+        cancelPendingShowRetry()
         if (!isAttachedToWindow || !hasWindowFocus() || !acceptsInput()) return
         isFocusable = true
         isFocusableInTouchMode = true
@@ -587,27 +600,43 @@ internal class RemoteDirectImeView(context: Context) : EditText(context) {
         if (!requestFocus()) return
         if (focused && !icGeneration.connected) imm.restartInput(this)
         val controller = ViewCompat.getWindowInsetsController(this)
-        if (controller != null) {
-            controller.show(WindowInsetsCompat.Type.ime())
-        } else {
-            val generation = icGeneration.generation
-            post {
-                icGeneration.runIfCurrent(generation) {
-                    if (isAttachedToWindow && hasWindowFocus() && hasFocus() && acceptsInput()) {
-                        imm.showSoftInput(this, 0)
-                    }
+        controller?.show(WindowInsetsCompat.Type.ime())
+        val generation = icGeneration.generation
+        fun ensureVisible(forceLegacyShow: Boolean) {
+            icGeneration.runIfCurrent(generation) {
+                if (!isAttachedToWindow || !hasWindowFocus() || !hasFocus() || !acceptsInput()) {
+                    return@runIfCurrent
+                }
+                val imeVisible = ViewCompat.getRootWindowInsets(this)
+                    ?.isVisible(WindowInsetsCompat.Type.ime()) == true
+                val needsBind = !icGeneration.connected
+                if (needsBind) {
+                    imm.restartInput(this)
+                }
+                if (forceLegacyShow || shouldRetryDirectImeShow(connected = !needsBind, imeVisible = imeVisible)) {
+                    ViewCompat.getWindowInsetsController(this)?.show(WindowInsetsCompat.Type.ime())
+                    imm.showSoftInput(this, 0)
                 }
             }
         }
+        post { ensureVisible(forceLegacyShow = controller == null) }
+        val delayed = Runnable {
+            pendingShowRetry = null
+            ensureVisible(forceLegacyShow = false)
+        }
+        pendingShowRetry = delayed
+        postDelayed(delayed, 140L)
     }
 
     fun releaseFocus() {
+        cancelPendingShowRetry()
         isFocusableInTouchMode = false
         isFocusable = false
         if (hasFocus()) clearFocus()
     }
 
     fun hideKeyboard() {
+        cancelPendingShowRetry()
         val wasFocused = hasFocus()
         isFocusableInTouchMode = false
         isFocusable = false
@@ -615,6 +644,11 @@ internal class RemoteDirectImeView(context: Context) : EditText(context) {
         ViewCompat.getWindowInsetsController(this)?.hide(WindowInsetsCompat.Type.ime())
             ?: imm.hideSoftInputFromWindow(windowToken, 0)
         clearFocus()
+    }
+
+    override fun onDetachedFromWindow() {
+        cancelPendingShowRetry()
+        super.onDetachedFromWindow()
     }
 
     override fun onKeyPreIme(keyCode: Int, event: KeyEvent?): Boolean {

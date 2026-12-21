@@ -53,6 +53,14 @@ class RemoteKeyboardLogicTest {
     }
 
     @Test
+    fun directImeShowRetriesWheneverConnectionMissingOrImeHidden() {
+        assertFalse(shouldRetryDirectImeShow(connected = true, imeVisible = true))
+        assertTrue(shouldRetryDirectImeShow(connected = true, imeVisible = false))
+        assertTrue(shouldRetryDirectImeShow(connected = false, imeVisible = true))
+        assertTrue(shouldRetryDirectImeShow(connected = false, imeVisible = false))
+    }
+
+    @Test
     fun hardwareKeyDispatchRejectsSoftKeyboardDeviceZeroAndFocusedEditText() {
         // Real external hardware keyboard in fullscreen with no EditText focused -> forward.
         assertTrue(
