@@ -184,7 +184,9 @@ pub(super) fn run_connected(
             }
         }
     }));
-    let (writer_tx, mut writer_rx) = mpsc::unbounded_channel::<Option<(SendStream, bool, Arc<AtomicBool>)>>();
+    let (writer_tx, mut writer_rx) = mpsc::unbounded_channel::<
+        Option<(SendStream, bool, Arc<AtomicBool>, mpsc::UnboundedReceiver<Msg>)>,
+    >();
     rt.spawn(crate::session_log::task(async move {
         // Coalesce high-polling-rate mouse moves (e.g. 500–1000 Hz gaming mice)
         // to ~125 Hz during continuous motion while sending the first move
@@ -192,30 +194,33 @@ pub(super) fn run_connected(
         // before clicks, keys, or wheels. Prevents both half-duplex Wi-Fi
         // uplink floods and Windows 11 Explorer/WebView2 drag stutter.
         let mut pacer = MousePacer::default();
-        let mut current: Option<SendStream> = None;
+        let mut current: Option<(SendStream, Option<mpsc::UnboundedReceiver<Msg>>)> = None;
+        let mut carried: Vec<StampedMsg> = Vec::with_capacity(8);
         let mut batch: Vec<StampedMsg> = Vec::with_capacity(16);
         let mut wire: Vec<u8> = Vec::with_capacity(256);
         loop {
             tokio::select! {
                 biased;
                 w = writer_rx.recv() => match w {
-                    Some(Some((mut stream, lock_keys, exclusive))) => {
+                    Some(Some((mut stream, lock_keys, exclusive, mut conn_ctrl_rx))) => {
                         *local().exclusive_writer.lock().unwrap() = None;
                         window::enable_lock_keys(false);
                         pacer = MousePacer::default();
                         // Prioritize input/control ahead of audio and clipboard streams.
                         let _ = stream.set_priority(100);
-                        // Drop queued pre-reconnect inputs so stale clicks/keys never
-                        // land on a brand-new host InputGuard with no baseline yet,
-                        // while preserving non-input control messages (Throttle,
-                        // ClipOffer, Quality, RequestKeyframe, etc.).
+                        // Drop queued pre-connect inputs and stale ephemeral messages from the
+                        // shared channel while preserving persistent control messages and this
+                        // connection's own NeedKey(epoch=1) from `conn_ctrl_rx`.
                         #[cfg(windows)]
                         window::reset_pointer_and_drain(|| drain_stale_inputs_for_reconnect(&mut ctrl_rx, &mut batch));
                         #[cfg(not(windows))]
                         drain_stale_inputs_for_reconnect(&mut ctrl_rx, &mut batch);
-                        if !batch.is_empty() {
+                        while let Ok(m) = conn_ctrl_rx.try_recv() {
+                            batch.push(StampedMsg::plain(m));
+                        }
+                        if !carried.is_empty() || !batch.is_empty() {
                             wire.clear();
-                            encode_stamped_batch(&mut wire, batch.drain(..));
+                            encode_stamped_batch(&mut wire, carried.drain(..).chain(batch.drain(..)));
                             if stream.write_all(&wire).await.is_err() {
                                 current = None;
                                 continue;
@@ -224,7 +229,7 @@ pub(super) fn run_connected(
                         *local().exclusive_writer.lock().unwrap() = Some(exclusive);
                         #[cfg(windows)]
                         crate::toolbar::refresh();
-                        current = Some(stream);
+                        current = Some((stream, Some(conn_ctrl_rx)));
                         window::enable_lock_keys(lock_keys);
                     }
                     Some(None) => {
@@ -232,9 +237,42 @@ pub(super) fn run_connected(
                         window::enable_lock_keys(false);
                         pacer = MousePacer::default();
                         current = None;
+                        // Flush old-connection inputs and stale ephemeral messages while keeping
+                        // persistent settings; dropping `current` immediately drops the old
+                        // connection's `conn_ctrl_rx` so its in-flight NeedKey/KeyReady can never
+                        // leak onto a subsequent connection.
+                        let mut drained = Vec::new();
+                        drain_stale_inputs_for_reconnect(&mut ctrl_rx, &mut drained);
+                        carried.extend(drained);
                     }
                     None => break,
                 },
+                m = async {
+                    current.as_mut().expect("guarded").1.as_mut().expect("guarded").recv().await
+                }, if current.as_ref().is_some_and(|(_, rx)| rx.is_some()) => {
+                    let Some(first) = m else {
+                        if let Some((_, rx)) = current.as_mut() {
+                            *rx = None;
+                        }
+                        continue;
+                    };
+                    batch.clear();
+                    batch.push(StampedMsg::plain(first));
+                    if let Some((_, Some(rx))) = current.as_mut() {
+                        while let Ok(next) = rx.try_recv() {
+                            batch.push(StampedMsg::plain(next));
+                        }
+                    }
+                    let (s, _) = current.as_mut().expect("guarded");
+                    wire.clear();
+                    encode_stamped_batch(&mut wire, batch.drain(..));
+                    if s.write_all(&wire).await.is_err() {
+                        *local().exclusive_writer.lock().unwrap() = None;
+                        window::enable_lock_keys(false);
+                        current = None;
+                        pacer = MousePacer::default();
+                    }
+                }
                 m = ctrl_rx.recv(), if current.is_some() => {
                     let Some(first) = m else { break };
                     batch.clear();
@@ -255,7 +293,7 @@ pub(super) fn run_connected(
                     coalesce_ctrl(&mut batch);
                     pacer.pace(&mut batch, Instant::now());
                     if batch.is_empty() { continue; }
-                    let s = current.as_mut().expect("guarded by if current.is_some()");
+                    let (s, _) = current.as_mut().expect("guarded by if current.is_some()");
                     wire.clear();
                     encode_stamped_batch(&mut wire, batch.drain(..));
                     if s.write_all(&wire).await.is_err() {
@@ -270,7 +308,7 @@ pub(super) fn run_connected(
                 }, if pacer.deadline().is_some() => {
                     pacer.discard_stale(|t| window::game_mouse::accepts_motion(false, t, input_epoch.elapsed().as_millis() as u64));
                     if let Some(m) = pacer.flush(Instant::now())
-                        && let Some(s) = current.as_mut()
+                        && let Some((s, _)) = current.as_mut()
                     {
                         wire.clear();
                         encode_stamped_batch(&mut wire, std::iter::once(m));
@@ -410,8 +448,9 @@ pub(super) fn run_connected(
             if let Some((lan_ep, lan_conn)) = route.lan_upgrade_route(&conn) {
                 rt.spawn(crate::session_log::task(connection::watch_lan_upgrade(lan_ep, lan_conn)));
             }
+            let (conn_ctrl_tx, conn_ctrl_rx) = mpsc::unbounded_channel::<Msg>();
             let v_handle = rt
-                .spawn(crate::session_log::task(video_rx::run(conn.clone(), frames.clone(), first_video.received.clone(), plain_tx.clone(), Some(rx_ev_rx), counters.clone(), make_sim(a), primary.then(|| audio_tx.clone()), Some(delivery_tx.clone()))));
+                .spawn(crate::session_log::task(video_rx::run(conn.clone(), frames.clone(), first_video.received.clone(), conn_ctrl_tx, Some(rx_ev_rx), counters.clone(), make_sim(a), primary.then(|| audio_tx.clone()), Some(delivery_tx.clone()))));
             let asked = Instant::now();
             let res = rt.block_on(while_open(Some(&conn), async {
                 loop {
@@ -453,7 +492,7 @@ pub(super) fn run_connected(
                     if let (Some(clipboard), Some(clip)) = (&clipboard, clip) { clipboard.bind(&conn, plain_tx.clone(), clip); }
                     *sh.active_conn.lock().unwrap() = conn.clone();
                     *sh.last_heard.lock().unwrap() = Instant::now();
-                    let _ = writer_tx.send(Some((send, lock_keys.load(Ordering::Acquire), exclusive)));
+                    let _ = writer_tx.send(Some((send, lock_keys.load(Ordering::Acquire), exclusive, conn_ctrl_rx)));
                     dpi.lock().unwrap().connected(&sh.ctrl);
                     if window::privacy_allowed() && !window::detached() {
                         let _ = sh.ctrl.send(Msg::SetLockOnDisconnect {
@@ -576,7 +615,9 @@ pub(super) fn run_connected(
             let mut tick = tokio::time::interval(Duration::from_millis(200));
             while !sh.quit.load(Ordering::Relaxed) {
                 tick.tick().await;
-                let _ = sh.ctrl.send(Msg::Ping { t_us: now_us() });
+                if !sh.reconnecting.load(Ordering::Relaxed) {
+                    let _ = sh.ctrl.send(Msg::Ping { t_us: now_us() });
+                }
             }
         }));
     }
@@ -651,11 +692,11 @@ pub(super) fn run_connected(
                             vec![],
                             true,
                         );
-                        let _ = writer_tx.send(None);
                         read_handle.abort();
                         video_handle.abort();
                         uni_handle.abort();
                         watchdog_handle.abort();
+                        let _ = writer_tx.send(None);
                         conn.close(0u32.into(), b"route");
                         if let Err(e) = route.switch(want).await {
                             log!("route: {e:#}; back to the one before");
@@ -728,11 +769,11 @@ pub(super) fn run_connected(
                         #[cfg(windows)]
                         window::reset_exclusive_display();
                         crate::toolbar::update(crate::toolbar::Tone::Fair, text.into(), vec![], true);
-                        let _ = writer_tx.send(None);
                         read_handle.abort();
                         video_handle.abort();
                         uni_handle.abort();
                         watchdog_handle.abort();
+                        let _ = writer_tx.send(None);
                     }
                 }
 
@@ -902,7 +943,8 @@ pub(super) fn run_connected(
                         tokio::spawn(crate::session_log::task(connection::watch_lan_upgrade(lan_ep, lan_conn)));
                     }
                     let first_video = rc_viewer::session::FirstVideo::default();
-                    let mut start_video = || tokio::spawn(crate::session_log::task(video_rx::run(new_conn.clone(), frames.clone(), first_video.received.clone(), plain_tx.clone(),
+                    let (conn_ctrl_tx, conn_ctrl_rx) = mpsc::unbounded_channel::<Msg>();
+                    let mut start_video = || tokio::spawn(crate::session_log::task(video_rx::run(new_conn.clone(), frames.clone(), first_video.received.clone(), conn_ctrl_tx.clone(),
                         rx_ev_rx.take(), counters.clone(), (sim_loss > 0.0).then(|| crate::lossim::LossSim::new(sim_loss, sim_burst, now_us() ^ 0x9E37_79B9_7F4A_7C15)),
                         primary.then(|| audio_tx.clone()), Some(delivery_tx.clone()))));
                     // In a privacy handoff do not let a candidate produce pixels before the host accepts the exact display.
@@ -955,13 +997,14 @@ pub(super) fn run_connected(
                             frames.wake();
                         }
                         let running = new_video.take().unwrap_or_else(start_video);
-                        reconnected = Some((new_conn, new_send, new_read, running, new_uni, lock_keys.load(Ordering::Acquire), exclusive, dpi, first_video));
+                        reconnected = Some((new_conn, new_send, new_read, running, new_uni, lock_keys.load(Ordering::Acquire), exclusive, dpi, first_video, conn_ctrl_rx));
                         break;
                     }
                     if let Some(clipboard) = &clipboard { clipboard.disconnect(); }
                     new_read.abort();
                     if let Some(v) = new_video { v.abort(); let _ = v.await; }
                     new_uni.abort();
+                    let _ = writer_tx.send(None);
                     if let Some(reason) = check_terminal_refusal(&new_conn).await {
                         if rescope && park_refused_scope(&reason, attempt_scope, &mut bound_scope, &mut layout_retries) { continue; }
                         terminal_reason = Some(reason);
@@ -989,7 +1032,7 @@ pub(super) fn run_connected(
                     }
                     return;
                 }
-                let Some((new_conn, new_send, new_read, new_video, new_uni, lock_keys, exclusive, dpi, first_video)) = reconnected else {
+                let Some((new_conn, new_send, new_read, new_video, new_uni, lock_keys, exclusive, dpi, first_video, conn_ctrl_rx)) = reconnected else {
                     if !sh.quit.load(Ordering::Relaxed) && !wstate.closed.load(Ordering::Relaxed) {
                         log!("reconnect timed out after {} s", REJOIN_FOR.as_secs());
                         sh.quit.store(true, Ordering::Release);
@@ -1006,7 +1049,7 @@ pub(super) fn run_connected(
                 if let Some(signal) = &audio_reset { signal.request_reset(); }
                 *sh.active_conn.lock().unwrap() = new_conn.clone();
                 sh.demanded_bps.store(0, Ordering::Relaxed);
-                let _ = writer_tx.send(Some((new_send, lock_keys, exclusive)));
+                let _ = writer_tx.send(Some((new_send, lock_keys, exclusive, conn_ctrl_rx)));
                 dpi.lock().unwrap().connected(&sh.ctrl);
                 if window::privacy_allowed() && !window::detached() {
                     let _ = sh.ctrl.send(Msg::SetLockOnDisconnect {

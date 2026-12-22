@@ -28,11 +28,12 @@ use crate::{
     gpu::Gpu,
     present::{Presenter, is_minimized},
 };
+#[cfg(windows)]
+use crate::mf::{self, Codec};
 #[cfg_attr(not(windows), allow(unused_imports))]
 use crate::{
     i18n::{is_en, tr},
     log,
-    mf::{self, Codec},
     net,
     proto::{CAN_HEVC, CAN_HEVC444, HostStats, MonitorDesc, Msg, read_msg},
     stats::{now_us, percentile},
@@ -41,10 +42,13 @@ use crate::{
     window::{self, WindowState},
 };
 
-/// The Mac viewer’s counterpart to `decode::render_loop`.
+/// The Mac/Linux viewer’s counterpart to `decode::render_loop`.
 #[cfg(target_os = "macos")]
 #[path = "../mac/render.rs"]
 mod render;
+#[cfg(target_os = "linux")]
+#[path = "../linux/render.rs"]
+pub(crate) mod render;
 
 mod connection;
 mod control;
@@ -540,10 +544,10 @@ fn closed_status(why: String) {
 }
 
 fn route_status(kind: net::PathKind, rtt: f64) {
-    let measured = (kind != net::PathKind::None && rtt.is_finite() && rtt > 0.0)
-        .then(|| (rtt * 10.0).round().max(1.0) as u32);
     #[cfg(windows)]
     if let Some(report) = local().report.get() {
+        let measured = (kind != net::PathKind::None && rtt.is_finite() && rtt > 0.0)
+            .then(|| (rtt * 10.0).round().max(1.0) as u32);
         report(ViewEvent::Route(kind, measured));
         return;
     }
@@ -1022,7 +1026,7 @@ pub fn run(a: ViewArgs) -> Result<()> {
     crate::theme::set_pref(prefs.theme);
     #[cfg(target_os = "macos")]
     crate::macviewer::init_keys(&key);
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     window::init_hotkeys(&key);
     let r = run_inner(&a);
     if let Err(e) = &r {
@@ -1211,10 +1215,13 @@ pub fn run_preview(name: &str, no_display: bool, start_full: bool) -> Result<()>
                     idx = mons.len() - 1;
                     window::set_no_display(false);
                     window::set_monitors(idx, &mons);
-                    let pic = window::picture();
-                    if !pic.is_invalid() {
-                        unsafe {
-                            let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(pic), None, false);
+                    #[cfg(windows)]
+                    {
+                        let pic = window::picture();
+                        if !pic.is_invalid() {
+                            unsafe {
+                                let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(pic), None, false);
+                            }
                         }
                     }
                 }
@@ -1276,7 +1283,7 @@ fn send_rx_event(sh: &Shared, ev: rc_viewer::video_rx::RxEvent) -> bool {
 fn maybe_request_key(sh: &Shared, last_key_req: &mut Option<Instant>, now: Instant) {
     if last_key_req.is_none_or(|t| now.duration_since(t) >= Duration::from_millis(300)) {
         *last_key_req = Some(now);
-        if !send_rx_event(sh, rc_viewer::video_rx::RxEvent::RestartEpoch) {
+        if !send_rx_event(sh, rc_viewer::video_rx::RxEvent::RestartEpoch(None)) {
             let _ = sh.ctrl.send(Msg::NeedKey { epoch: 0 });
         }
     }
@@ -1295,6 +1302,7 @@ pub(crate) fn popout_picture_wait(waiting: bool) {
 
 // Serialize only the final detached-window pixel consumer against permission changes.
 // Checking before decode is not enough: Present can wait and a resize reuses the last image.
+#[cfg(any(windows, test))]
 fn with_current_picture<T>(detached: bool, epoch: u64, f: impl FnOnce() -> T) -> Option<T> {
     let state = local();
     let _guard = detached.then(|| state.present.lock().unwrap());
