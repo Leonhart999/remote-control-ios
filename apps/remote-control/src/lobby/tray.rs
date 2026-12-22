@@ -12,7 +12,9 @@ use windows::{
         Foundation::{HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM},
         System::LibraryLoader::GetModuleHandleW,
         UI::{
-            Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey},
+            Input::KeyboardAndMouse::{
+                MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey, UnregisterHotKey,
+            },
             Shell::{
                 NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIN_BALLOONUSERCLICK, NOTIFYICONDATAW,
                 NOTIFY_ICON_MESSAGE, Shell_NotifyIconW,
@@ -39,6 +41,8 @@ const WM_OPEN: u32 = WM_APP + 2;
 const CMD_OPEN: usize = 1;
 const CMD_QUIT: usize = 2;
 const CMD_RESTORE: usize = 3;
+const CMD_EXIT_EXCLUSIVE: usize = 4;
+const HOTKEY_EXIT_EXCLUSIVE: i32 = 3;
 const WM_BIND_BOSS: u32 = WM_APP + 3;
 const WM_TRAY_HINT: u32 = WM_APP + 4;
 const WM_TRAY_TEXT: u32 = WM_APP + 5;
@@ -137,6 +141,29 @@ static ICON: AtomicIsize = AtomicIsize::new(0);
 static TOLD: AtomicBool = AtomicBool::new(false);
 static BOSS_HIDDEN: AtomicBool = AtomicBool::new(false);
 static QUITTING: AtomicBool = AtomicBool::new(false);
+static EXCLUSIVE_ACTIVE: AtomicBool = AtomicBool::new(false);
+static EXIT_EXCLUSIVE_HANDLER: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
+
+pub fn set_exclusive_display_active(active: bool) {
+    EXCLUSIVE_ACTIVE.store(active, Ordering::SeqCst);
+}
+
+pub fn set_exclusive_exit_handler(f: impl Fn() + Send + Sync + 'static) {
+    let _ = EXIT_EXCLUSIVE_HANDLER.set(Box::new(f));
+}
+
+fn trigger_exit_exclusive() {
+    if !EXCLUSIVE_ACTIVE.load(Ordering::SeqCst) {
+        return;
+    }
+    if EXIT_EXCLUSIVE_HANDLER.get().is_some() {
+        std::thread::spawn(|| {
+            if let Some(f) = EXIT_EXCLUSIVE_HANDLER.get() {
+                f();
+            }
+        });
+    }
+}
 
 struct Handlers {
     shown: Box<dyn Fn() + Send + Sync>,
@@ -314,6 +341,13 @@ fn menu(hwnd: HWND) {
             let label = HSTRING::from(crate::i18n::tr("恢复隐藏窗口", "Restore hidden windows"));
             let _ = AppendMenuW(m, MF_STRING, CMD_RESTORE, &label);
         }
+        if EXCLUSIVE_ACTIVE.load(Ordering::SeqCst) {
+            let label = HSTRING::from(crate::i18n::tr(
+                "退出超级屏 (Ctrl+Alt+Shift+E)",
+                "Exit Super Display (Ctrl+Alt+Shift+E)",
+            ));
+            let _ = AppendMenuW(m, MF_STRING, CMD_EXIT_EXCLUSIVE, &label);
+        }
         let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
         let _ = AppendMenuW(m, MF_STRING, CMD_QUIT, &quit_label);
         let mut p = POINT::default();
@@ -361,6 +395,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 }
             };
         }
+        WM_HOTKEY if wp.0 == HOTKEY_EXIT_EXCLUSIVE as usize => trigger_exit_exclusive(),
         WM_HOTKEY if BINDING.with(|b| b.get().is_some_and(|(id, _)| id as usize == wp.0)) => toggle_boss(),
         m if m != 0 && m == win::wm_boss_toggle() => {
             if PROFILE.get().copied() == Some(lp.0 as usize) && BINDING.with(|b| b.get().is_some()) {
@@ -369,6 +404,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
         }
         WM_COMMAND if wp.0 & 0xffff == CMD_OPEN => show(),
         WM_COMMAND if wp.0 & 0xffff == CMD_RESTORE => set_boss_hidden(false),
+        WM_COMMAND if wp.0 & 0xffff == CMD_EXIT_EXCLUSIVE => trigger_exit_exclusive(),
         WM_COMMAND if wp.0 & 0xffff == CMD_QUIT => {
             if !QUITTING.swap(true, Ordering::SeqCst) {
                 set_boss_hidden(false);
@@ -379,6 +415,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                         let _ = ShowWindow(h, SW_HIDE);
                     }
                     let _ = register_boss(hwnd, None);
+                    let _ = UnregisterHotKey(Some(hwnd), HOTKEY_EXIT_EXCLUSIVE);
                     win::clear_window_profile(hwnd);
                     let _ = DestroyWindow(hwnd);
                     PostQuitMessage(0);
@@ -433,6 +470,14 @@ pub fn spawn(key: &Path, shown: impl Fn() + Send + Sync + 'static, quit: impl Fn
             win::set_window_profile(hwnd, *PROFILE.get().unwrap());
             if let Err(e) = register_boss(hwnd, boss_key) {
                 crate::log!("tray: register startup boss key: {e}");
+            }
+            if let Err(e) = RegisterHotKey(
+                Some(hwnd),
+                HOTKEY_EXIT_EXCLUSIVE,
+                MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT,
+                u32::from(b'E'),
+            ) {
+                crate::log!("tray: register exclusive exit hotkey (Ctrl+Alt+Shift+E): {e}");
             }
             update_icon(hwnd, false);
             ICON.store(hwnd.0 as isize, Ordering::SeqCst);

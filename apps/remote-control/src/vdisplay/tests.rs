@@ -102,6 +102,7 @@ fn test_manager(displays: Vec<VirtualDisplayInfo>) -> VirtualDisplayManager {
                 driver_probe_cache: None,
                 drift_recheck_until: None,
                 persistent_replug_attempted: std::collections::HashSet::new(),
+                next_exclusive_gen: 0,
             }),
             on_change: Mutex::new(None),
             restore_cancelled: AtomicBool::new(false),
@@ -1612,6 +1613,109 @@ mod property_tests {
             "final SetDisplayConfig must isolate only the virtual display"
         );
         assert!(mgr.is_physical_privacy_active());
+
+        mgr.shutdown(false);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exclusive_display_multi_peer_isolation_and_atomic_transfer() {
+        let hw = FakeHw::new_with_physicals(true);
+        let (mgr, dir) = make_fake_manager(hw.clone(), "exclusive_multi_peer");
+        let initial = mgr.add_remote("peer-a", "A", DisplayKind::Temporary, 1920, 1080, 60, 100).unwrap();
+        let spec = DesiredSpec::default();
+
+        mgr.set_exclusive_display(true, "peer-a", "A", spec).unwrap();
+        let gen_id = mgr.active_exclusive_gen().expect("active exclusive generation");
+        assert_ne!(gen_id, 0);
+
+        // Peer B cannot modify, disable, or exit Peer A's exclusive display.
+        assert!(mgr.set_exclusive_display(true, "peer-b", "B", spec).is_err());
+        assert!(mgr.set_exclusive_display(false, "peer-b", "B", spec).is_err());
+        mgr.exit_exclusive_for_peer("peer-b").unwrap();
+        mgr.exit_exclusive_for_gen(gen_id, Some("peer-b")).unwrap();
+        assert!(mgr.is_exclusive_display_active());
+        assert!(!hw.st.lock().unwrap().targets[0].active);
+
+        // Atomic transfer moves ownership to Peer B and returns the exact generation.
+        assert_eq!(mgr.transfer_owner("peer-a", "peer-b"), Some(gen_id));
+        assert_eq!(mgr.active_exclusive_gen(), Some(gen_id));
+        assert!(mgr.set_exclusive_display(false, "peer-a", "A", spec).is_err());
+        mgr.exit_exclusive_for_gen(gen_id, Some("peer-a")).unwrap();
+        assert!(mgr.is_exclusive_display_active());
+
+        // Peer B now owns the exclusive display and can update and exit cleanly.
+        let updated = DesiredSpec { hz: 120, ..spec };
+        mgr.set_exclusive_display(true, "peer-b", "B", updated).unwrap();
+        assert_eq!(mgr.exclusive_display_state().unwrap().1, updated);
+        mgr.exit_exclusive_for_gen(gen_id, Some("peer-b")).unwrap();
+        assert!(!mgr.is_exclusive_display_active());
+        assert_eq!(mgr.active_exclusive_gen(), None);
+        assert!(hw.st.lock().unwrap().targets[0].active);
+        assert_eq!(mgr.list()[0].id, initial.id);
+
+        mgr.shutdown(false);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exclusive_display_stale_generation_cleanup_does_not_clobber_new_session() {
+        let hw = FakeHw::new_with_physicals(true);
+        let (mgr, dir) = make_fake_manager(hw.clone(), "exclusive_stale_gen");
+        let spec = DesiredSpec::default();
+
+        mgr.set_exclusive_display(true, "peer-a", "A", spec).unwrap();
+        let gen1 = mgr.active_exclusive_gen().expect("first exclusive generation");
+        mgr.set_exclusive_display(false, "peer-a", "A", spec).unwrap();
+        assert_eq!(mgr.active_exclusive_gen(), None);
+
+        // Re-enter with the SAME peer_id: generation must advance.
+        mgr.set_exclusive_display(true, "peer-a", "A", spec).unwrap();
+        let gen2 = mgr.active_exclusive_gen().expect("second exclusive generation");
+        assert_ne!(gen1, gen2);
+
+        // Delayed host-side cleanup from gen1 (whether unscoped or peer-scoped) must be a no-op.
+        mgr.exit_exclusive_for_gen(gen1, None).unwrap();
+        mgr.exit_exclusive_for_gen(gen1, Some("peer-a")).unwrap();
+        assert!(mgr.is_exclusive_display_active());
+        assert_eq!(mgr.active_exclusive_gen(), Some(gen2));
+        assert!(!hw.st.lock().unwrap().targets[0].active);
+
+        // Matching generation cleans up and restores physical monitors.
+        mgr.exit_exclusive_for_gen(gen2, None).unwrap();
+        assert!(!mgr.is_exclusive_display_active());
+        assert_eq!(mgr.active_exclusive_gen(), None);
+        assert!(hw.st.lock().unwrap().targets[0].active);
+
+        mgr.shutdown(false);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exclusive_display_local_exit_preserves_concurrent_physical_privacy() {
+        let hw = FakeHw::new_with_physicals(true);
+        let (mgr, dir) = make_fake_manager(hw.clone(), "exclusive_local_exit_privacy");
+        let initial = mgr.add_remote("peer-a", "A", DisplayKind::Temporary, 1920, 1080, 60, 100).unwrap();
+        let spec = DesiredSpec::default();
+
+        mgr.set_exclusive_display(true, "peer-a", "A", spec).unwrap();
+        mgr.set_physical_privacy(true, "peer-a", "A", spec).unwrap();
+        assert!(mgr.is_exclusive_display_active());
+        assert!(mgr.is_physical_privacy_active());
+
+        // Local emergency exit while PhysicalPrivacy is active clears exclusive ownership
+        // without weakening PhysicalPrivacy or waking physical monitors.
+        mgr.exit_exclusive_display_local().unwrap();
+        assert!(!mgr.is_exclusive_display_active());
+        assert_eq!(mgr.active_exclusive_gen(), None);
+        assert!(mgr.is_physical_privacy_active());
+        assert!(!hw.st.lock().unwrap().targets[0].active);
+
+        // Disabling PhysicalPrivacy afterward restores physical monitors and suspended virtuals.
+        mgr.set_physical_privacy(false, "peer-a", "A", spec).unwrap();
+        assert!(!mgr.is_physical_privacy_active());
+        assert!(hw.st.lock().unwrap().targets[0].active);
+        assert!(mgr.list().iter().any(|d| d.id == initial.id));
 
         mgr.shutdown(false);
         let _ = std::fs::remove_dir_all(&dir);

@@ -469,6 +469,8 @@ impl Node {
             },
             #[cfg(win_mac_desktop)]
             "vdisplay-close" => self.vdisplay_close(f.get(1).copied().unwrap_or("")),
+            #[cfg(windows)]
+            "vdisplay-exit-exclusive" => self.vdisplay_exit_exclusive(),
             #[cfg(win_mac_desktop)]
             "vdisplay-install" => self.vdisplay_install(),
             #[cfg(win_mac_desktop)]
@@ -673,6 +675,10 @@ impl Node {
             let (state, err) = format_driver_state(&vd.driver_state(false));
             let (lw, lh, lhz) = vd.last_local_spec();
             out += &format!("vdriver\t{state}\t{lw}\t{lh}\t{lhz}\t{err}\n");
+            #[cfg(windows)]
+            if vd.is_exclusive_display_active() {
+                out += "vexclusive\n";
+            }
             for d in vd.list() {
                 out += &format_vdisp_row(&d);
             }
@@ -754,6 +760,14 @@ impl Node {
             self.sh.privacy.close_local_display(vd, target)?
         };
         Ok(format!("{}\t{}", removed.slot, removed.id))
+    }
+
+    #[cfg(windows)]
+    fn vdisplay_exit_exclusive(&self) -> Result<String> {
+        let vd = self.vdisplay_mgr()?;
+        vd.exit_exclusive_display_local()?;
+        self.sh.changed();
+        Ok(String::new())
     }
 
     fn vdisplay_install(&self) -> Result<String> {
@@ -1425,7 +1439,7 @@ pub(crate) fn request_timeout(req: &str, default: Duration) -> Duration {
         "admin-check-update" | "admin-get-config" | "admin-set-config" | "prepare-update" => 30,
         "code" | "batch-code" | "batch-code-reuse" | "batch-revoke" | "revoke" |
         "paste" | "allow-batch" | "relay-claim" | "relay-use" | "vdisplay-install" | "vdisplay-uninstall" |
-        "vdisplay-add" | "vdisplay-close" => 60,
+        "vdisplay-add" | "vdisplay-close" | "vdisplay-exit-exclusive" => 60,
         _ => 0,
     };
     default.max(Duration::from_secs(seconds))

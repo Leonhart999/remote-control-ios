@@ -69,6 +69,7 @@ pub struct Snap {
     pub group_order: Vec<String>,
     pub vdriver: Option<VDriverSnap>,
     pub vdisplays: Vec<VDispSnap>,
+    pub exclusive_display_active: bool,
     pub gdriver: Option<GDriverSnap>,
 }
 
@@ -271,7 +272,7 @@ fn parse_snap(text: &str) -> Result<(Snap, bool, bool, bool)> {
         let width = match f[0] {
             "me" | "code" => 4, "settings" => 17, "dev" => 16, "batch" | "relay" => 5,
             "hosting" | "notice" | "easytier" | "gdriver" => 3, "asking" | "suggest" | "gen" | "group" => 2,
-            "files-supported" | "files-active" | "file-text" => 1,
+            "files-supported" | "files-active" | "file-text" | "vexclusive" => 1,
             "vdriver" => 6, "vdisp" => 12,
             tag => anyhow::bail!("unknown snapshot record: {tag}"),
         };
@@ -367,6 +368,9 @@ fn parse_snap(text: &str) -> Result<(Snap, bool, bool, bool)> {
                     last_hz: f[4].parse().unwrap_or(crate::vdisplay::DEFAULT_HZ),
                     error: g(5),
                 });
+            }
+            "vexclusive" => {
+                s.exclusive_display_active = true;
             }
             "gdriver" => {
                 s.gdriver = Some(GDriverSnap {
@@ -1300,6 +1304,8 @@ impl Sh {
                             let next = Arc::new(s);
                             *cur = Arc::clone(&next);
                             drop(cur);
+                            #[cfg(windows)]
+                            super::tray::set_exclusive_display_active(next.exclusive_display_active);
                             self.maybe_prewarm_outbound(&next);
                             #[cfg(target_os = "macos")]
                             if transfer_started { super::tray::notify_transfer(); }
@@ -1981,6 +1987,11 @@ impl Backend {
 
     pub fn vdisplay_close(&self, id: String) {
         self.vdisplay_layout_request(format!("vdisplay-close\t{id}"));
+    }
+
+    #[cfg(windows)]
+    pub fn exit_exclusive_display(&self) {
+        self.vdisplay_layout_request("vdisplay-exit-exclusive".into());
     }
 
     fn vdisplay_layout_request(&self, request: String) {
@@ -2823,5 +2834,17 @@ mod tests {
 
         assert!(parse_snap(&format!("me\t{me}\t0\n")).is_err());
         assert_eq!(parse(&format!("me\t{me}\t0\t\n")).form, rc_proto::proto::FORM_UNKNOWN);
+    }
+
+    #[test]
+    fn parse_snap_tracks_exclusive_display_row() {
+        let me = SecretKey::from_bytes(&[10u8; 32]).public();
+        let inactive = parse(&format!("me\t{me}\t0\t0\n"));
+        assert!(!inactive.exclusive_display_active);
+
+        let active = parse(&format!("me\t{me}\t0\t0\nvexclusive\n"));
+        assert!(active.exclusive_display_active);
+
+        assert!(parse_snap(&format!("me\t{me}\t0\t0\nvexclusive\t1\n")).is_err());
     }
 }

@@ -53,6 +53,7 @@ pub(super) struct PhysicalSnapshot {
 pub(super) struct DesiredTopology {
     pub(super) physical_privacy: bool,
     pub(super) exclusive_owner: Option<String>,
+    pub(super) exclusive_gen: u64,
     pub(super) suspended_virtuals: Vec<VirtualSpec>,
     pub(super) virtuals: Vec<VirtualSpec>,
     pub(super) physical_snapshot: Option<PhysicalSnapshot>,
@@ -89,6 +90,7 @@ pub(super) struct State {
     pub(super) driver_probe_cache: Option<(Instant, DriverState)>,
     pub(super) drift_recheck_until: Option<Instant>,
     pub(super) persistent_replug_attempted: HashSet<String>,
+    pub(super) next_exclusive_gen: u64,
 }
 
 impl State {
@@ -312,6 +314,7 @@ impl VirtualDisplayManager {
                     driver_probe_cache: None,
                     drift_recheck_until: None,
                     persistent_replug_attempted: HashSet::new(),
+                    next_exclusive_gen: 0,
                 }),
                 on_change: Mutex::new(on_change),
                 restore_cancelled: AtomicBool::new(false),
@@ -756,7 +759,7 @@ impl VirtualDisplayManager {
                     st.desired.physical_snapshot = next.physical_snapshot;
                 }
                 st.desired.physical_privacy |= next.physical_privacy;
-                if let Some(owner) = next.exclusive_owner { st.desired.exclusive_owner = Some(owner); st.desired.suspended_virtuals = next.suspended_virtuals; }
+                if let Some(owner) = next.exclusive_owner { st.desired.exclusive_owner = Some(owner); st.desired.exclusive_gen = next.exclusive_gen; st.desired.suspended_virtuals = next.suspended_virtuals; }
             }
             return Err(e);
         }
@@ -850,6 +853,7 @@ impl VirtualDisplayManager {
         {
             next.physical_privacy = prev_desired.physical_privacy;
             next.exclusive_owner = prev_desired.exclusive_owner;
+            next.exclusive_gen = prev_desired.exclusive_gen;
             next.suspended_virtuals = prev_desired.suspended_virtuals;
             next.physical_snapshot = prev_desired.physical_snapshot;
         }
@@ -1479,6 +1483,11 @@ impl VirtualDisplayManager {
         self.inner.state.lock().unwrap().desired.exclusive_owner.is_some()
     }
 
+    pub fn active_exclusive_gen(&self) -> Option<u64> {
+        let st = self.inner.state.lock().unwrap();
+        st.desired.exclusive_owner.as_ref().map(|_| st.desired.exclusive_gen)
+    }
+
     pub fn set_exclusive_display(&self, on: bool, peer_id: &str, peer_name: &str, mode: DesiredSpec) -> Result<Option<VirtualDisplayInfo>> {
         let _op = self.inner.op_lock.lock().unwrap();
         let mut next = self.inner.state.lock().unwrap().desired.clone();
@@ -1506,6 +1515,9 @@ impl VirtualDisplayManager {
             }
             next.suspended_virtuals = std::mem::take(&mut next.virtuals);
             next.exclusive_owner = Some(peer_id.to_owned());
+            let mut st = self.inner.state.lock().unwrap();
+            st.next_exclusive_gen = st.next_exclusive_gen.wrapping_add(1).max(1);
+            next.exclusive_gen = st.next_exclusive_gen;
         }
         next.virtuals = vec![VirtualSpec { slot: 0, id: id.clone(), guid, mode, kind: DisplayKind::Auto,
             source: DisplaySource::Remote { peer_id: peer_id.to_owned(), peer_name: peer_name.to_owned() }, peer_slot: 0, expires_at: None }];
@@ -1539,6 +1551,18 @@ impl VirtualDisplayManager {
         Ok(())
     }
 
+    pub(crate) fn exit_exclusive_for_gen(&self, expected_gen: u64, expected_peer: Option<&str>) -> Result<()> {
+        let _op = self.inner.op_lock.lock().unwrap();
+        let next = self.inner.state.lock().unwrap().desired.clone();
+        if next.exclusive_owner.is_none() || next.exclusive_gen != expected_gen {
+            return Ok(());
+        }
+        if let Some(peer) = expected_peer && next.exclusive_owner.as_deref() != Some(peer) {
+            return Ok(());
+        }
+        self.exit_exclusive_locked(next)
+    }
+
     pub fn exit_exclusive_display_local(&self) -> Result<()> {
         let _op = self.inner.op_lock.lock().unwrap();
         let next = self.inner.state.lock().unwrap().desired.clone();
@@ -1547,6 +1571,7 @@ impl VirtualDisplayManager {
 
     fn exit_exclusive_locked(&self, mut next: DesiredTopology) -> Result<()> {
         if next.exclusive_owner.take().is_none() { return Ok(()); }
+        next.exclusive_gen = 0;
         if !next.physical_privacy {
             next.virtuals = std::mem::take(&mut next.suspended_virtuals);
             next.virtuals.retain(|v| v.expires_at.is_none_or(|deadline| deadline > Instant::now()));
@@ -2120,17 +2145,18 @@ impl VirtualDisplayManager {
         }
     }
 
-    pub(crate) fn transfer_owner(&self, from: &str, to: &str) {
+    pub(crate) fn transfer_owner(&self, from: &str, to: &str) -> Option<u64> {
         if from == to {
-            return;
+            return None;
         }
-        let changed = {
+        let (changed, transferred_gen) = {
             let _op = self.inner.op_lock.lock().unwrap();
             let mut st = self.inner.state.lock().unwrap();
             let desired = &mut st.desired;
             let transfer_exclusive = desired.exclusive_owner.as_deref() == Some(from);
+            let transferred_gen = transfer_exclusive.then_some(desired.exclusive_gen);
             if transfer_exclusive { desired.exclusive_owner = Some(to.to_owned()); }
-            desired.virtuals.iter_mut().chain(&mut desired.suspended_virtuals).fold(transfer_exclusive, |acc, d| {
+            let changed = desired.virtuals.iter_mut().chain(&mut desired.suspended_virtuals).fold(transfer_exclusive, |acc, d| {
                 if let DisplaySource::Remote { peer_id, .. } = &mut d.source
                     && peer_id == from
                 {
@@ -2142,11 +2168,13 @@ impl VirtualDisplayManager {
                 } else {
                     acc
                 }
-            })
+            });
+            (changed, transferred_gen)
         };
         if changed {
             self.notify();
         }
+        transferred_gen
     }
 
     pub fn cleanup_expired(&self) -> usize {

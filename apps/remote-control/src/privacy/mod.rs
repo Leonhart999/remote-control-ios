@@ -286,10 +286,22 @@ impl PrivacyController {
         Ok(())
     }
 
+    pub fn active_exclusive_gen(&self) -> Option<u64> {
+        self.inner.vdisplay.as_ref().and_then(|vd| vd.active_exclusive_gen())
+    }
+
     pub(crate) fn disconnect_exclusive(&self, peer: &str) -> Result<()> {
         let _op = self.inner.op_lock.lock().unwrap();
         if !self.is_active() && let Some(vd) = &self.inner.vdisplay {
             vd.exit_exclusive_for_peer(peer)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn disconnect_exclusive_gen(&self, gen_id: u64, peer: Option<&str>) -> Result<()> {
+        let _op = self.inner.op_lock.lock().unwrap();
+        if !self.is_active() && let Some(vd) = &self.inner.vdisplay {
+            vd.exit_exclusive_for_gen(gen_id, peer)?;
         }
         Ok(())
     }
@@ -341,9 +353,9 @@ impl PrivacyController {
         self.inner.lease.lock().unwrap().as_ref().is_some_and(|l| Some(l.owner_peer_id.as_str()) != controller)
     }
 
-    pub(crate) fn transfer_owner(&self, from: &str, to: &str) {
+    pub(crate) fn transfer_owner(&self, from: &str, to: &str) -> Option<u64> {
         if from == to {
-            return;
+            return None;
         }
         let _op = self.inner.op_lock.lock().unwrap();
         let mut transferred = None;
@@ -356,9 +368,7 @@ impl PrivacyController {
             ScheduledAction::PrivacyDisconnect { lease_id, .. } => transferred == Some(*lease_id),
             ScheduledAction::IdleLock { peer_id, .. } => peer_id == from,
         });
-        if let Some(vd) = &self.inner.vdisplay {
-            vd.transfer_owner(from, to);
-        }
+        self.inner.vdisplay.as_ref().and_then(|vd| vd.transfer_owner(from, to))
     }
 
     fn physical_display_healthy(&self) -> bool {
