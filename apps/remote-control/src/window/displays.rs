@@ -264,11 +264,47 @@ pub fn set_privacy_screen(on: bool, error: String, allowed: bool, physical: bool
     crate::toolbar::on_privacy_changed();
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum DisplayTrigger { Follow, Fps(u8) }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DisplayOffer {
+    pub trigger: DisplayTrigger,
+    pub monitor: String,
+    pub source_hz: u16,
+    pub spec: crate::proto::VdisplaySpec,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct DisplayOffers {
+    pub pending: Option<DisplayOffer>,
+    dismissed: Vec<DisplayTrigger>,
+}
+
+impl DisplayOffers {
+    pub(crate) fn present(&mut self, offer: Option<DisplayOffer>) -> bool {
+        self.pending = offer.filter(|o| !self.dismissed.contains(&o.trigger));
+        self.pending.is_some()
+    }
+    pub(crate) fn take(&mut self, expected: &DisplayOffer, dismiss: bool) -> bool {
+        if self.pending.as_ref() != Some(expected) { return false; }
+        self.pending = None;
+        if dismiss { self.dismissed.push(expected.trigger); }
+        true
+    }
+}
+
+pub(crate) fn with_display_offers<R>(f: impl FnOnce(&mut DisplayOffers) -> R) -> R {
+    let win = crate::window::current_instance();
+    f(&mut win.displays.exclusive.lock().unwrap().offers)
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct ExclusiveDisplay {
     pub on: bool,
     pub display_id: String,
     pub spec: Option<crate::proto::VdisplaySpec>,
+    pub offers: DisplayOffers,
     pub privacy_confirmed: bool,
     pub allowed: Option<bool>,
     notice: Option<String>,
@@ -296,7 +332,9 @@ pub(crate) fn set_exclusive_display(on: bool, display_id: String, spec: crate::p
     {
         let win = crate::window::current_instance();
         let mut state = win.displays.exclusive.lock().unwrap();
-        *state = ExclusiveDisplay { on, display_id, spec: on.then_some(spec), privacy_confirmed: state.privacy_confirmed,
+        let mut offers = std::mem::take(&mut state.offers);
+        if on || !allowed { offers.pending = None; }
+        *state = ExclusiveDisplay { offers, on, display_id, spec: on.then_some(spec), privacy_confirmed: state.privacy_confirmed,
             allowed: Some(allowed), notice: (!error.is_empty()).then(|| error.clone()) };
     }
     if !error.is_empty() {

@@ -83,6 +83,8 @@ final class AppModel: ObservableObject {
     @Published private(set) var exclusiveDisplaySpec: VirtualDisplaySpec?
     @Published private(set) var exclusiveDisplayAllowed = false
     @Published private(set) var exclusiveDisplayError = ""
+    @Published private(set) var pendingExclusiveDisplayPrompt: ExclusiveDisplayPrompt?
+    private var exclusiveTrigger = ExclusiveDisplayTrigger()
     private var exclusiveDisplayDpi: UInt16 = 0
     private var exclusivePermissionReported = false
     @Published private(set) var privacyScreen = false
@@ -1652,8 +1654,43 @@ final class AppModel: ObservableObject {
 
     var followingControllerSpec: VirtualDisplaySpec { controllerSpec }
 
+    private func exclusivePrompt(_ reason: ExclusiveDisplayPrompt.Reason, spec: VirtualDisplaySpec) -> ExclusiveDisplayPrompt? {
+        guard canSetExclusiveDisplay else { return nil }
+        return exclusiveTrigger.prompt(reason: reason, controller: spec, selectedFps: quality.fpsPreset,
+                                       monitor: monitors.first { $0.index == currentMonitor },
+                                       supported: exclusiveDisplaySupported, privacyAllowed: privacyAllowed,
+                                       readOnly: !canSendSessionInput || UIApplication.shared.applicationState != .active,
+                                       privacyOn: privacyScreen, exclusiveOn: exclusiveDisplayOn)
+    }
+
+    var canSuggestFollowController: Bool { exclusivePrompt(.resolution, spec: controllerSpec) != nil }
+
+    func requestFollowControllerDisplay(controllerWidth: Int, controllerHeight: Int, controllerHz: Int) {
+        let spec = VirtualDisplaySpec.followingController(width: controllerWidth, height: controllerHeight, hz: controllerHz)
+        pendingExclusiveDisplayPrompt = exclusivePrompt(.resolution, spec: spec)
+    }
+
+    func selectSessionFps(_ value: Int) {
+        var q = quality
+        q.fpsPreset = value
+        setQuality(q)
+        pendingExclusiveDisplayPrompt = exclusivePrompt(.refresh, spec: controllerSpec)
+    }
+
+    func confirmExclusiveDisplayPrompt() {
+        guard let prompt = pendingExclusiveDisplayPrompt else { return }
+        pendingExclusiveDisplayPrompt = nil
+        guard exclusivePrompt(prompt.reason, spec: prompt.targetSpec) == prompt else { return }
+        setExclusiveDisplay(on: true, spec: prompt.targetSpec)
+    }
+
+    func dismissExclusiveDisplayPrompt() {
+        if let prompt = pendingExclusiveDisplayPrompt { exclusiveTrigger.dismiss(prompt.reason) }
+        pendingExclusiveDisplayPrompt = nil
+    }
+
     static func permitsExclusiveDisplay(supported: Bool, privacyAllowed: Bool, stateAllowed: Bool?) -> Bool {
-        supported && privacyAllowed && (stateAllowed ?? true)
+        ExclusiveDisplayTrigger.permitsExclusiveDisplay(supported: supported, privacyAllowed: privacyAllowed, stateAllowed: stateAllowed)
     }
 
     var canSetExclusiveDisplay: Bool {
@@ -1670,6 +1707,7 @@ final class AppModel: ObservableObject {
     }
 
     private func clearExclusiveDisplay() {
+        pendingExclusiveDisplayPrompt = nil
         exclusiveDisplaySupported = false
         exclusiveDisplayOn = false
         exclusiveDisplayId = ""
@@ -1854,6 +1892,7 @@ final class AppModel: ObservableObject {
     }
 
     private func resetVirtualDisplayControls() {
+        exclusiveTrigger = ExclusiveDisplayTrigger()
         clearExclusiveDisplay()
         resetHostInputCapabilities()
         sessionSheetPresented = false

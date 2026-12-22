@@ -358,9 +358,8 @@ struct SessionToolbar: View {
     private var fpsBinding: Binding<Int> {
         Binding(get: { model.quality.fpsPreset }, set: { v in
             onTouch()
-            var q = model.quality
-            q.fpsPreset = v
-            model.setQuality(q)
+            model.selectSessionFps(v)
+            if model.pendingExclusiveDisplayPrompt != nil { hideOptions() }
         })
     }
 

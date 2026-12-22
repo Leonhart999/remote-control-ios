@@ -104,6 +104,23 @@ struct SessionView: View {
                     elevatedHintPill
                 }
 
+                if let prompt = model.pendingExclusiveDisplayPrompt {
+                    VStack(alignment: .leading, spacing: Theme.Spacing.s) {
+                        Text(prompt.reason == .resolution
+                             ? model.tr("匹配此设备的分辨率？", "Match this device’s resolution?")
+                             : model.tr("使用更高刷新率？", "Use a higher refresh rate?"))
+                            .font(.headline)
+                        Text("\(prompt.targetSpec.width) × \(prompt.targetSpec.height) · \(prompt.targetSpec.hz) Hz")
+                        Text(model.tr("切换后，主机的物理显示器将熄屏。", "Switching will turn off the host’s physical displays."))
+                        HStack {
+                            Button(model.tr("暂不", "Not Now")) { model.dismissExclusiveDisplayPrompt() }
+                            Button(model.tr("切换到超级屏", "Switch to Super Display")) { model.confirmExclusiveDisplayPrompt() }
+                        }
+                    }
+                    .padding()
+                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
+                }
+
                 if let req = model.incomingRememberRequest {
                     RememberRequestBanner(
                         device: req,

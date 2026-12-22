@@ -60,7 +60,7 @@ pub use detached::{
     opening_ids, pinned_display, preparing_display, set_detached, set_parent, show_popout_error,
     starting_child_shown, this_window, track_detached, tracked_child,
 };
-pub(crate) use displays::{confirm_exclusive_permission, exclusive_display, reset_exclusive_display, set_exclusive_display};
+pub(crate) use displays::{DisplayOffer, DisplayOffers, DisplayTrigger, with_display_offers, confirm_exclusive_permission, exclusive_display, reset_exclusive_display, set_exclusive_display};
 pub(crate) use displays::{active_monitor_dpi, can_switch_private, supports_dpi};
 pub use displays::{
     clear_privacy_error, clear_vdisplay_error, monitors, monitors_list, move_window_to_monitor, no_display,

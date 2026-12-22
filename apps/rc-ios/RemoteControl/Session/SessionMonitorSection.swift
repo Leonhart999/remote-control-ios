@@ -53,6 +53,13 @@ struct SessionMonitorSection: View {
                             model.setExclusiveDisplay(on: !model.exclusiveDisplayOn, spec: model.followingControllerSpec)
                         }
                         .disabled(!model.canSetExclusiveDisplay)
+                        if model.canSuggestFollowController {
+                            Button(model.tr("跟随当前显示屏", "Follow This Display")) {
+                                let spec = model.followingControllerSpec
+                                model.requestFollowControllerDisplay(controllerWidth: spec.width, controllerHeight: spec.height, controllerHz: spec.hz)
+                                if model.pendingExclusiveDisplayPrompt != nil { onSelect() }
+                            }
+                        }
                         if model.exclusiveDisplayOn, let active = model.exclusiveDisplaySpec {
                             Menu(model.tr("分辨率与刷新率", "Resolution and refresh rate")) {
                                 Button(model.tr("跟随控制端", "Match this device")) {

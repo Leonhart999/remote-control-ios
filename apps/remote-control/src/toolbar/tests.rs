@@ -402,6 +402,7 @@ fn test_look() -> Look {
         exclusive_display_supported: false,
         exclusive_display_on: false,
         exclusive_display_id: String::new(),
+        display_offer: None,
         exclusive_display_spec: None,
         privacy_allowed: true,
         privacy_auto: false,
@@ -840,6 +841,44 @@ fn exclusive_display_requires_host_capability_and_permission() {
     look.input = true;
     look.privacy_allowed = false;
     assert!(rows(&look).is_empty());
+}
+
+#[test]
+fn physical_display_trigger_gates_and_targets() {
+    use window::DisplayTrigger::{Follow, Fps};
+    let mut l = test_look();
+    let s = crate::proto::VdisplaySpec { width: 2560, height: 1440, hz: 75, dpi_percent: 125 };
+    assert!(l.display_offer_for(Follow, s).is_none());
+    l.exclusive_display_supported = true;
+    assert_eq!(l.display_offer_for(Follow, s).unwrap().spec, s);
+    assert!(l.display_offer_for(Follow, crate::proto::VdisplaySpec { width: 1920, height: 1080, ..s }).is_none());
+    assert!(l.display_offer_for(Fps(30), s).is_none());
+    assert!(l.display_offer_for(Fps(60), s).is_none());
+    assert_eq!(l.display_offer_for(Fps(144), s).unwrap().spec, crate::proto::VdisplaySpec { hz: 144, ..s });
+    for field in 0..7 {
+        let mut l = test_look();
+        l.exclusive_display_supported = true;
+        match field { 0 => l.privacy_allowed = false, 1 => l.input = false, 2 => l.privacy_screen = true,
+            3 => l.exclusive_display_on = true, 4 => l.monitor_idx = 1, 5 => l.monitor_list[0].hz = 0,
+            _ => l.monitor_list[0].width = 0 }
+        for k in [Follow, Fps(144)] { assert!(l.display_offer_for(k, s).is_none()); }
+    }
+}
+
+#[test]
+fn dismiss_display_offer_only_for_same_session_and_target() {
+    use window::DisplayTrigger::Fps;
+    let mut l = test_look();
+    l.exclusive_display_supported = true;
+    let s = crate::proto::VdisplaySpec { width: 1920, height: 1080, hz: 60, dpi_percent: 100 };
+    let o = l.display_offer_for(Fps(120), s).unwrap();
+    let mut session = window::DisplayOffers::default();
+    assert!(session.present(Some(o.clone())));
+    assert!(session.take(&o, true));
+    assert!(!session.present(Some(o.clone())));
+    assert!(session.present(l.display_offer_for(Fps(144), s)));
+    assert!(!session.take(&o, false));
+    assert!(window::DisplayOffers::default().present(Some(o)));
 }
 
 #[test]
