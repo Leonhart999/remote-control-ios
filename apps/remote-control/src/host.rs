@@ -146,6 +146,42 @@ pub(crate) struct DetachedEntry {
     wtx: mpsc::UnboundedSender<Msg>,
 }
 
+#[cfg(windows)]
+pub(crate) struct DesktopNotify {
+    sh: Arc<PipeShared>,
+    wtx: mpsc::UnboundedSender<Msg>,
+    allow_exclusive: bool,
+    supports_exclusive: bool,
+}
+
+#[cfg(windows)]
+struct DesktopNotifyGuard(usize);
+
+#[cfg(windows)]
+impl DesktopNotifyGuard {
+    fn register(
+        conn: &Connection,
+        sh: Arc<PipeShared>,
+        wtx: mpsc::UnboundedSender<Msg>,
+        allow_exclusive: bool,
+        supports_exclusive: bool,
+    ) -> Self {
+        if let Some(e) = SESSIONS.lock().unwrap().entries.iter_mut().find(|e| e.conn.stable_id() == conn.stable_id()) {
+            e.desktop_notify = Some(DesktopNotify { sh, wtx, allow_exclusive, supports_exclusive });
+        }
+        Self(conn.stable_id())
+    }
+}
+
+#[cfg(windows)]
+impl Drop for DesktopNotifyGuard {
+    fn drop(&mut self) {
+        if let Some(e) = SESSIONS.lock().unwrap().entries.iter_mut().find(|e| e.conn.stable_id() == self.0) {
+            e.desktop_notify = None;
+        }
+    }
+}
+
 fn close_detached(conn: &Connection) {
     conn.close(crate::proto::CLOSE_DISPLAY_UNAVAILABLE.into(), b"detached display unavailable");
 }
@@ -325,6 +361,40 @@ fn notify_detached_monitors_changed() {
     }
 }
 
+#[cfg(windows)]
+pub(crate) fn notify_exclusive_display_changed(vd: &VirtualDisplayManager) {
+    let entries: Vec<(Arc<PipeShared>, mpsc::UnboundedSender<Msg>, bool, bool)> = SESSIONS
+        .lock()
+        .unwrap()
+        .entries
+        .iter()
+        .filter_map(|e| e.desktop_notify.as_ref())
+        .map(|n| (n.sh.clone(), n.wtx.clone(), n.allow_exclusive, n.supports_exclusive))
+        .collect();
+    if entries.is_empty() {
+        return;
+    }
+    let sels: Vec<&crate::monitors::Selection> = entries.iter().map(|(sh, _, _, _)| &sh.monitors).collect();
+    let rosters = crate::monitors::refresh_after_change_many(Some(vd), &sels);
+    let (on, display_id, spec) = match vd.exclusive_display_state() {
+        Some((id, s)) => (true, id, VdisplaySpec { width: s.width, height: s.height, hz: s.hz, dpi_percent: s.dpi_percent }),
+        None => (false, String::new(), VdisplaySpec::default()),
+    };
+    for ((sh, wtx, allow_exclusive, supports_exclusive), roster) in entries.into_iter().zip(rosters) {
+        let _ = wtx.send(roster);
+        if supports_exclusive {
+            let _ = wtx.send(Msg::ExclusiveDisplayState {
+                on,
+                display_id: display_id.clone(),
+                spec: spec.clone(),
+                allowed: allow_exclusive,
+                error: String::new(),
+            });
+        }
+        sh.notify_wake();
+    }
+}
+
 pub async fn untrack(conn: &Connection, privacy: &crate::privacy::PrivacyController) {
     if crate::sessions::remove(conn) { restore_idle_dpi(privacy.clone()).await; }
 }
@@ -429,14 +499,26 @@ pub async fn session(
         if idle && deferred { privacy.restore_dpi_if_idle(); }
         let Some(lock_on_disconnect) = disconnect else { return };
         if peer_has_desktop(&peer_id) { return; }
-        #[cfg(windows)]
-        if let Err(e) = privacy.disconnect_exclusive(&peer_id) {
-            log!("exclusive display: disconnect restore failed: {e:#}");
-        }
         if privacy.is_active() {
             privacy.on_peer_disconnected(&peer_id, disconnect_grace);
-        } else if allow_privacy && lock_on_disconnect {
-            privacy.lock_on_disconnect(&peer_id, disconnect_grace);
+        } else {
+            #[cfg(windows)]
+            let handled_exclusive = if disconnect_grace.is_zero() {
+                match privacy.disconnect_exclusive(&peer_id, allow_privacy && lock_on_disconnect) {
+                    Ok(handled) => handled,
+                    Err(e) => {
+                        log!("exclusive display: disconnect restore failed: {e:#}");
+                        false
+                    }
+                }
+            } else {
+                privacy.on_peer_disconnected_exclusive(&peer_id, disconnect_grace, allow_privacy && lock_on_disconnect)
+            };
+            #[cfg(not(windows))]
+            let handled_exclusive = false;
+            if !handled_exclusive && allow_privacy && lock_on_disconnect {
+                privacy.lock_on_disconnect(&peer_id, disconnect_grace);
+            }
         }
         if let Some(vd) = &vdisplay {
             let protected: Vec<String> = privacy.protected_display().into_iter().collect();
@@ -642,6 +724,10 @@ async fn stream(
         ..Default::default()
     });
     let (wtx, mut wrx) = mpsc::unbounded_channel::<Msg>();
+    #[cfg(windows)]
+    let _desktop_notify = private_grant.is_none().then(|| {
+        DesktopNotifyGuard::register(conn, sh.clone(), wtx.clone(), allow_privacy, vdisp_hello.exclusive_display)
+    });
     let _lease = if !shared_services {
         // CCD can block inside the display driver. Keep it off Tokio's network workers.
         let (child, p, peer, target, grant, sh, wtx) = (conn.clone(), privacy.clone(), peer_id.clone(),
@@ -732,9 +818,14 @@ async fn stream(
     #[cfg(not(windows))]
     let physical = false;
 
+    #[cfg(windows)]
+    let exclusive_active = vdisplay.as_ref().is_some_and(|vd| vd.is_exclusive_display_active());
+    #[cfg(not(windows))]
+    let exclusive_active = false;
     let supports_vdisplay_memory = cfg!(windows) && allow_privacy && hello.caps & crate::proto::CAN_VDISPLAY_MEMORY != 0;
     let want_vdisplay_restore = supports_vdisplay_memory
         && !rdp_active
+        && !exclusive_active
         && !hello.restore_vdisplays.is_empty()
         && vdisplay.is_some();
 
@@ -1035,6 +1126,10 @@ async fn stream(
         allowed: allow_privacy,
         physical: needs_private_target && privacy.is_physical_active(),
     });
+    #[cfg(windows)]
+    if vdisp_hello.exclusive_display {
+        let _ = wtx.send(exclusive_state(vdisplay.as_ref(), allow_privacy, String::new()));
+    }
     #[cfg(windows)]
     let _host_wlan = tokio::task::spawn_blocking(crate::wlan::LowLatency::enter);
     let mut workers = StreamWorkers::new(sh.clone());

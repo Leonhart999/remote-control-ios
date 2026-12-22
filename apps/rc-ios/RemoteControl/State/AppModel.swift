@@ -1689,6 +1689,13 @@ final class AppModel: ObservableObject {
         pendingExclusiveDisplayPrompt = nil
     }
 
+    private func reconcilePendingExclusivePrompt() {
+        guard let prompt = pendingExclusiveDisplayPrompt else { return }
+        if exclusivePrompt(prompt.reason, spec: prompt.targetSpec) != prompt {
+            pendingExclusiveDisplayPrompt = nil
+        }
+    }
+
     static func permitsExclusiveDisplay(supported: Bool, privacyAllowed: Bool, stateAllowed: Bool?) -> Bool {
         ExclusiveDisplayTrigger.permitsExclusiveDisplay(supported: supported, privacyAllowed: privacyAllowed, stateAllowed: stateAllowed)
     }
@@ -1729,6 +1736,7 @@ final class AppModel: ObservableObject {
         exclusivePermissionReported = true
         exclusiveDisplayAllowed = allowed
         exclusiveDisplayError = error
+        if on || !allowed { pendingExclusiveDisplayPrompt = nil }
     }
 
     func openCreateVirtualDisplay() {
@@ -2281,6 +2289,7 @@ final class AppModel: ObservableObject {
         updateFirstFrameTimeout()
         let nextIndex = selected?.index ?? 0
         if currentMonitor != nextIndex { currentMonitor = nextIndex }
+        reconcilePendingExclusivePrompt()
 
         switch monitorSwitch.step {
         case .waitingForFocus:
@@ -2410,6 +2419,7 @@ final class AppModel: ObservableObject {
         if privacyAllowed != allowed { privacyAllowed = allowed }
         if privacyPhysical != physical { privacyPhysical = physical }
         privacyReported = true
+        reconcilePendingExclusivePrompt()
         syncLockOnDisconnectIfNeeded()
         if !error.isEmpty {
             cancelShortcut()

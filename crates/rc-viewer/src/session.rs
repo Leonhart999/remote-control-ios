@@ -1709,6 +1709,8 @@ async fn run_session(
     );
 
     let mut exclusive_supported = false;
+    let mut info_received = false;
+    let mut pending_exclusive_state: Option<(bool, String, _, bool, String)> = None;
     let touch_supported = Arc::new(AtomicBool::new(false));
     let (writer_tx, _writer_guard) = spawn_control_writer(input_rx, touch_supported.clone());
 
@@ -1894,6 +1896,8 @@ async fn run_session(
                 cb.on_relative_mouse(token, false);
                 touch_supported.store(false, Ordering::Relaxed);
                 exclusive_supported = false;
+                info_received = false;
+                pending_exclusive_state = None;
                 cb.on_exclusive_capability(token, false);
                 cb.on_touch_capability(token, false);
                 let _ = writer_tx.send(None);
@@ -1993,8 +1997,16 @@ async fn run_session(
                 }
                 Msg::Info { width, height, encoder, streaming: s } => {
                     touch_supported.store(s.multi_touch_supported, Ordering::Relaxed);
+                    info_received = true;
                     exclusive_supported = s.exclusive_display_supported;
                     cb.on_exclusive_capability(token, exclusive_supported);
+                    if exclusive_supported {
+                        if let Some((on, display_id, spec, allowed, error)) = pending_exclusive_state.take() {
+                            cb.on_exclusive_state(token, on, &display_id, spec, allowed, &error);
+                        }
+                    } else {
+                        pending_exclusive_state = None;
+                    }
                     cb.on_touch_capability(token, s.multi_touch_supported);
                     cb.on_host_mac(token, s.host_mac);
                     max_bps = u64::from(s.max_kbps).saturating_mul(1000);
@@ -2009,8 +2021,12 @@ async fn run_session(
                         cb.on_session_state(token, "connected", "");
                     }
                 }
-                Msg::ExclusiveDisplayState { on, display_id, spec, allowed, error } if exclusive_supported => {
-                    cb.on_exclusive_state(token, on, &display_id, spec, allowed, &error);
+                Msg::ExclusiveDisplayState { on, display_id, spec, allowed, error } => {
+                    if !info_received {
+                        pending_exclusive_state = Some((on, display_id, spec, allowed, error));
+                    } else if exclusive_supported {
+                        cb.on_exclusive_state(token, on, &display_id, spec, allowed, &error);
+                    }
                 }
                 Msg::Monitors { list, current } => {
                     let active = list.get(current as usize).map(|m| m.id.as_str()).filter(|id| !id.is_empty());
@@ -2310,6 +2326,8 @@ async fn run_session(
         while clip_rx.try_recv().is_ok() {}
         touch_supported.store(false, Ordering::Relaxed);
         exclusive_supported = false;
+        info_received = false;
+        pending_exclusive_state = None;
         cb.on_exclusive_capability(token, false);
         tasks = spawn_conn_tasks(&conn, new_send, new_recv, &writer_tx, &frame_q, &audio_tx, &peer.audio.runtime, &peer.away, &cb, token);
         *key_decoded_slot.lock().unwrap() = Some(tasks.rx_ev_tx.clone());

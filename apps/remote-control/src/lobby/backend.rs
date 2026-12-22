@@ -1126,9 +1126,10 @@ impl Sh {
         format!("{}-{}", std::process::id(), self.shown.load(Ordering::SeqCst))
     }
 
-    fn snapshot_query(&self) -> String {
+    fn snapshot_query(&self, with_vexclusive: bool) -> String {
         let verb = if self.visible.load(Ordering::SeqCst) { "snapshot" } else { "peek" };
-        format!("{verb}\t{}\tfile-text", self.window_id())
+        let vexcl = if with_vexclusive { "\tvexclusive" } else { "" };
+        format!("{verb}\t{}\tfile-text{vexcl}", self.window_id())
     }
 
     fn refresh_service_cache(&self) -> bool {
@@ -1195,6 +1196,7 @@ impl Sh {
     /// removed from the command line) and the snapshot fresh.
     fn poll(self: &Arc<Self>) {
         let mut generation = None;
+        let mut vexclusive_query = cfg!(windows);
         let mut next_files = Instant::now();
         let mut files_shown = self.shown.load(Ordering::SeqCst);
         let mut last_mode_check = Instant::now() - Duration::from_secs(10);
@@ -1241,9 +1243,10 @@ impl Sh {
             let ask = match generation {
                 Some(n) => {
                     let tray = if self.visible.load(Ordering::SeqCst) { "" } else { "\ttray" };
-                    format!("wait-snapshot\t{n}\t{}\tfile-text{tray}", self.window_id())
+                    let vexcl = if vexclusive_query { "\tvexclusive" } else { "" };
+                    format!("wait-snapshot\t{n}\t{}\tfile-text{tray}{vexcl}", self.window_id())
                 }
-                None => self.snapshot_query(),
+                None => self.snapshot_query(vexclusive_query),
             };
             match self.request(&ask).and_then(|text| {
                 let n = text.lines().find_map(|s| s.strip_prefix("gen\t"))
@@ -1314,6 +1317,11 @@ impl Sh {
                     }
                 }
                 Err(e) => {
+                    if vexclusive_query && e.to_string().contains("bad wait-snapshot arguments") {
+                        vexclusive_query = false;
+                        generation = None;
+                        continue;
+                    }
                     generation = None;
                     let first = remote_failing.is_none();
                     remote_failing.get_or_insert_with(Instant::now);
@@ -1795,7 +1803,7 @@ impl Backend {
     /// Takes a new snapshot now rather than at the next poll.
     fn refresh(&self) {
         let seq = self.sh.snap_gen.fetch_add(1, Ordering::SeqCst) + 1;
-        let ask = self.sh.snapshot_query();
+        let ask = self.sh.snapshot_query(cfg!(windows));
         if let Ok((s, has_lang, has_theme, has_axes)) = self.sh.request(&ask).and_then(|t| parse_snap(&t)) {
             let mut cur = self.sh.snap.lock().unwrap();
             if self.sh.snap_gen.load(Ordering::SeqCst) == seq {
@@ -1808,7 +1816,12 @@ impl Backend {
                 if has_axes {
                     crate::theme::set_axes(s.theme_axes);
                 }
+                #[cfg(windows)]
+                let exclusive_active = s.exclusive_display_active;
                 *cur = Arc::new(s);
+                drop(cur);
+                #[cfg(windows)]
+                super::tray::set_exclusive_display_active(exclusive_active);
             }
         }
         self.sh.changed();
@@ -1986,30 +1999,33 @@ impl Backend {
     }
 
     pub fn vdisplay_close(&self, id: String) {
-        self.vdisplay_layout_request(format!("vdisplay-close\t{id}"));
+        self.vdisplay_layout_request("vdisplay-layout", format!("vdisplay-close\t{id}"), true);
     }
 
     #[cfg(windows)]
     pub fn exit_exclusive_display(&self) {
-        self.vdisplay_layout_request("vdisplay-exit-exclusive".into());
+        self.vdisplay_layout_request("vdisplay-exit-exclusive", "vdisplay-exit-exclusive".into(), false);
     }
 
-    fn vdisplay_layout_request(&self, request: String) {
-        if self.sh.vdisplay_busy.swap(true, Ordering::SeqCst) {
+    fn vdisplay_layout_request(&self, thread_name: &str, request: String, track_busy: bool) {
+        if track_busy && self.sh.vdisplay_busy.swap(true, Ordering::SeqCst) {
             return;
         }
         let b = self.clone();
         b.sh.changed();
-        if let Err(e) = std::thread::Builder::new().name("vdisplay-layout".into()).spawn(move || {
+        if let Err(e) = std::thread::Builder::new().name(thread_name.into()).spawn(move || {
             b.sh.snap_gen.fetch_add(1, Ordering::SeqCst);
-            let result = b.sh.request(&request);
-            if let Err(e) = result {
+            if let Err(e) = b.sh.request(&request) {
                 b.sh.note(Tone::Err, format!("{e:#}"));
             }
-            b.sh.vdisplay_busy.store(false, Ordering::SeqCst);
+            if track_busy {
+                b.sh.vdisplay_busy.store(false, Ordering::SeqCst);
+            }
             b.refresh();
         }) {
-            self.sh.vdisplay_busy.store(false, Ordering::SeqCst);
+            if track_busy {
+                self.sh.vdisplay_busy.store(false, Ordering::SeqCst);
+            }
             self.sh.note(Tone::Err, e.to_string());
         }
     }

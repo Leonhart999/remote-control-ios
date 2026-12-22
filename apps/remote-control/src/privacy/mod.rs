@@ -171,6 +171,7 @@ struct PrivacyLease {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum ScheduledAction {
     PrivacyDisconnect { lease_id: u64, owner_peer_id: String, retries_left: u8 },
+    ExclusiveDisconnect { gen_id: u64, owner_peer_id: String, console_session_id: Option<u32>, lock_on_disconnect: bool },
     IdleLock { peer_id: String, console_session_id: Option<u32> },
 }
 
@@ -283,6 +284,7 @@ impl PrivacyController {
         if self.inner.scheduler.lock().unwrap().stopped { bail!("{}", tr("主机正在关闭", "Host is shutting down")); }
         if self.is_active() { bail!("{}", tr("请先退出隐私屏", "Exit Privacy Screen first")); }
         self.inner.vdisplay.as_ref().context("Virtual display manager unavailable")?.set_exclusive_display(on, peer, name, spec)?;
+        self.cancel_deadline(|a| matches!(a, ScheduledAction::ExclusiveDisconnect { .. }));
         Ok(())
     }
 
@@ -290,20 +292,85 @@ impl PrivacyController {
         self.inner.vdisplay.as_ref().and_then(|vd| vd.active_exclusive_gen())
     }
 
-    pub(crate) fn disconnect_exclusive(&self, peer: &str) -> Result<()> {
+    pub(crate) fn exit_exclusive_display_local(&self) -> Result<bool> {
         let _op = self.inner.op_lock.lock().unwrap();
-        if !self.is_active() && let Some(vd) = &self.inner.vdisplay {
-            vd.exit_exclusive_for_peer(peer)?;
+        if let Some(vd) = &self.inner.vdisplay {
+            let exited = vd.exit_exclusive_display_local()?;
+            self.cancel_deadline(|a| matches!(a, ScheduledAction::ExclusiveDisconnect { .. }));
+            return Ok(exited);
+        }
+        Ok(false)
+    }
+
+    pub(crate) fn disconnect_exclusive(&self, peer: &str, lock_on_disconnect: bool) -> Result<bool> {
+        let mut notify_vd = None;
+        let handled = {
+            let _op = self.inner.op_lock.lock().unwrap();
+            if !self.is_active()
+                && let Some(vd) = &self.inner.vdisplay
+                && vd.active_exclusive_gen_for_peer(peer).is_some()
+            {
+                if lock_on_disconnect && !crate::host::any_desktop_active() {
+                    let console_session_id = current_console_session_id(self.inner.service);
+                    if !lock_workstation_and_wait(self.inner.service, console_session_id) {
+                        log!("privacy: disconnect lock not confirmed");
+                    }
+                }
+                vd.exit_exclusive_for_peer(peer)?;
+                self.cancel_deadline(|a| matches!(a, ScheduledAction::ExclusiveDisconnect { owner_peer_id, .. } if owner_peer_id == peer));
+                notify_vd = Some(vd.clone());
+                true
+            } else {
+                false
+            }
+        };
+        if let Some(vd) = notify_vd {
+            crate::host::notify_exclusive_display_changed(&vd);
+        }
+        Ok(handled)
+    }
+
+    pub(crate) fn disconnect_exclusive_gen(&self, gen_id: u64, peer: Option<&str>) -> Result<()> {
+        let notify_vd = {
+            let _op = self.inner.op_lock.lock().unwrap();
+            if !self.is_active() && let Some(vd) = &self.inner.vdisplay {
+                let exited = vd.exit_exclusive_for_gen(gen_id, peer)?;
+                self.cancel_deadline(|a| matches!(
+                    a,
+                    ScheduledAction::ExclusiveDisconnect { gen_id: scheduled_gen, owner_peer_id, .. }
+                        if *scheduled_gen == gen_id && peer.is_none_or(|p| owner_peer_id == p)
+                ));
+                exited.then(|| vd.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(vd) = notify_vd {
+            crate::host::notify_exclusive_display_changed(&vd);
         }
         Ok(())
     }
 
-    pub(crate) fn disconnect_exclusive_gen(&self, gen_id: u64, peer: Option<&str>) -> Result<()> {
-        let _op = self.inner.op_lock.lock().unwrap();
-        if !self.is_active() && let Some(vd) = &self.inner.vdisplay {
-            vd.exit_exclusive_for_gen(gen_id, peer)?;
-        }
-        Ok(())
+    pub(crate) fn on_peer_disconnected_exclusive(&self, peer_id: &str, grace: Duration, lock_on_disconnect: bool) -> bool {
+        let action = {
+            let _op = self.inner.op_lock.lock().unwrap();
+            if self.is_active() || crate::host::peer_has_desktop(peer_id) {
+                return false;
+            }
+            let Some(gen_id) = self.inner.vdisplay.as_ref().and_then(|vd| vd.active_exclusive_gen_for_peer(peer_id)) else {
+                return false;
+            };
+            let console_session_id = lock_on_disconnect.then(|| current_console_session_id(self.inner.service)).flatten();
+            ScheduledAction::ExclusiveDisconnect {
+                gen_id,
+                owner_peer_id: peer_id.to_owned(),
+                console_session_id,
+                lock_on_disconnect,
+            }
+        };
+        log!("exclusive display: disconnect restore scheduled in {} s", grace.as_secs());
+        self.schedule_action(grace, action);
+        true
     }
 
     pub fn is_active_for(&self, peer_id: &str) -> bool {
@@ -364,11 +431,15 @@ impl PrivacyController {
             l.lock_failed = false;
             transferred = Some(l.lease_id);
         }
+        let transferred_exclusive = self.inner.vdisplay.as_ref().and_then(|vd| vd.transfer_owner(from, to));
         self.cancel_deadline(|a| match a {
             ScheduledAction::PrivacyDisconnect { lease_id, .. } => transferred == Some(*lease_id),
+            ScheduledAction::ExclusiveDisconnect { gen_id, owner_peer_id, .. } => {
+                transferred_exclusive == Some(*gen_id) || owner_peer_id == from
+            }
             ScheduledAction::IdleLock { peer_id, .. } => peer_id == from,
         });
-        self.inner.vdisplay.as_ref().and_then(|vd| vd.transfer_owner(from, to))
+        transferred_exclusive
     }
 
     fn physical_display_healthy(&self) -> bool {
@@ -954,6 +1025,7 @@ impl PrivacyController {
         self.cancel_deadline(|a| match a {
             ScheduledAction::IdleLock { peer_id: p, .. } => should_cancel_grace(p, peer_id),
             ScheduledAction::PrivacyDisconnect { owner_peer_id, .. } => should_cancel_grace(owner_peer_id, peer_id),
+            ScheduledAction::ExclusiveDisconnect { owner_peer_id, .. } => should_cancel_grace(owner_peer_id, peer_id),
         });
         let mut st = self.inner.lease.lock().unwrap();
         if let Some(a) = st.as_mut() && should_cancel_grace(&a.owner_peer_id, peer_id) {
@@ -986,11 +1058,28 @@ impl PrivacyController {
         self.schedule_action(grace, action);
     }
 
+    #[cfg(test)]
+    pub(crate) fn pending_exclusive_disconnect(&self) -> Option<(u64, String, bool)> {
+        match self.inner.scheduler.lock().unwrap().deadline.as_ref() {
+            Some((_, ScheduledAction::ExclusiveDisconnect { gen_id, owner_peer_id, lock_on_disconnect, .. })) =>
+                Some((*gen_id, owner_peer_id.clone(), *lock_on_disconnect)),
+            _ => None,
+        }
+    }
+
     pub fn lock_on_disconnect(&self, peer_id: &str, grace: Duration) {
         let console_session_id = {
             let _op = self.inner.op_lock.lock().unwrap();
             if self.is_active() || crate::host::any_desktop_active() { return; }
-            current_console_session_id(self.inner.service)
+            let console_session_id = current_console_session_id(self.inner.service);
+            if let Some((_, ScheduledAction::ExclusiveDisconnect { lock_on_disconnect, console_session_id: existing_sid, .. })) =
+                self.inner.scheduler.lock().unwrap().deadline.as_mut()
+            {
+                *lock_on_disconnect = true;
+                if existing_sid.is_none() { *existing_sid = console_session_id; }
+                return;
+            }
+            console_session_id
         };
         log!("privacy: lock-on-disconnect scheduled in {} s", grace.as_secs());
         self.schedule_action(grace, ScheduledAction::IdleLock { peer_id: peer_id.to_owned(), console_session_id });
@@ -1058,7 +1147,10 @@ impl PrivacyController {
                     }
                     bail!("{}", tr("未能确认 Windows 已锁定，隐私屏保持开启", "Could not confirm Windows lock; keeping privacy screen active"));
                 }
-            } else if let Some(ScheduledAction::IdleLock { console_session_id, .. }) = pending
+            } else if let Some(
+                ScheduledAction::IdleLock { console_session_id, .. }
+                | ScheduledAction::ExclusiveDisconnect { console_session_id, lock_on_disconnect: true, .. },
+            ) = pending
                 && !crate::host::any_desktop_active()
             {
                 log!("privacy: shutdown executing pending idle lock");
@@ -1234,6 +1326,32 @@ impl PrivacyController {
                             retries_left: retries_left - 1,
                         },
                     );
+                }
+            }
+            ScheduledAction::ExclusiveDisconnect { gen_id, owner_peer_id, console_session_id, lock_on_disconnect } => {
+                let notify_vd = {
+                    let _op = self.inner.op_lock.lock().unwrap();
+                    if self.is_active() || crate::host::peer_has_desktop(&owner_peer_id) { return; }
+                    if lock_on_disconnect && !crate::host::any_desktop_active() {
+                        if !lock_workstation_and_wait(self.inner.service, console_session_id) {
+                            log!("privacy: disconnect lock not confirmed");
+                        }
+                    }
+                    if let Some(vd) = &self.inner.vdisplay {
+                        match vd.exit_exclusive_for_gen(gen_id, Some(&owner_peer_id)) {
+                            Ok(true) => Some(vd.clone()),
+                            Ok(false) => None,
+                            Err(e) => {
+                                log!("exclusive display: disconnect restore failed: {e:#}");
+                                None
+                            }
+                        }
+                    } else {
+                        None
+                    }
+                };
+                if let Some(vd) = notify_vd {
+                    crate::host::notify_exclusive_display_changed(&vd);
                 }
             }
             ScheduledAction::IdleLock { console_session_id, .. } => {

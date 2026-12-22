@@ -1724,6 +1724,7 @@ impl Engine {
                     auto_privacy: pref.auto_privacy,
                     rejoin: false,
                     prefer_physical: !pref.privacy_overlay,
+                    exclusive_display: true,
                 }
             }),
             on_active_display_id: Arc::new(move |disp_id| {

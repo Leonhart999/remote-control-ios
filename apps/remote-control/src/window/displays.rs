@@ -260,6 +260,9 @@ pub fn set_privacy_screen(on: bool, error: String, allowed: bool, physical: bool
         }
     }
     win.displays.privacy.allowed.store(allowed, Ordering::SeqCst);
+    if on || !allowed {
+        win.displays.exclusive.lock().unwrap().offers.pending = None;
+    }
     *win.displays.privacy.error.lock().unwrap() = (!error.is_empty()).then_some(error);
     crate::toolbar::on_privacy_changed();
 }
@@ -517,6 +520,29 @@ pub fn set_monitors(current: usize, list: &[MonitorDesc]) {
     };
     if changed {
         game_mouse::request_stop();
+    }
+    {
+        let mut excl = win.displays.exclusive.lock().unwrap();
+        if let Some(o) = &excl.offers.pending {
+            let keep = list.get(current).is_some_and(|m| {
+                !m.is_virtual
+                    && m.id == o.monitor
+                    && m.width > 0
+                    && m.height > 0
+                    && m.hz > 0
+                    && match o.trigger {
+                        DisplayTrigger::Follow => {
+                            (m.width, m.height) != (u32::from(o.spec.width), u32::from(o.spec.height))
+                                || m.hz != o.spec.hz
+                                || m.dpi_percent != o.spec.dpi_percent
+                        }
+                        DisplayTrigger::Fps(fps) => m.hz < u16::from(fps),
+                    }
+            });
+            if !keep {
+                excl.offers.pending = None;
+            }
+        }
     }
     let mut pending = win.displays.monitor_dpi.requested.lock().unwrap();
     for m in list {

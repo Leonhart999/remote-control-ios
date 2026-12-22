@@ -498,6 +498,8 @@ pub struct VdisplayHello {
     pub rejoin: bool,
     /// Prefer physical screen-off over the default overlay; not an authorization.
     pub prefer_physical: bool,
+    /// Controller understands ExclusiveDisplayState and exclusive-display requests.
+    pub exclusive_display: bool,
 }
 
 impl VdisplayHello {
@@ -506,7 +508,10 @@ impl VdisplayHello {
         w.u8(self.auto_mode);
         self.saved_spec.write(w);
         w.str(&self.last_display_id).u8(self.read_only as u8);
-        let flags = (self.auto_privacy as u8) | ((self.rejoin as u8) << 1) | ((self.prefer_physical as u8) << 2);
+        let flags = (self.auto_privacy as u8)
+            | ((self.rejoin as u8) << 1)
+            | ((self.prefer_physical as u8) << 2)
+            | ((self.exclusive_display as u8) << 3);
         if flags != 0 || !restore.is_empty() {
             w.u8(flags);
         }
@@ -534,6 +539,7 @@ impl VdisplayHello {
             auto_privacy,
             rejoin,
             prefer_physical: flags & 4 != 0,
+            exclusive_display: flags & 8 != 0,
         })
     }
 }
@@ -1899,6 +1905,7 @@ mod tests {
                     auto_privacy: false,
                     rejoin: true,
                     prefer_physical: true,
+                    exclusive_display: true,
                 },
             },
             Msg::Quality(Quality { fit_w: 0, fit_h: 0, short: 1080, fps: 30, kbps: 5_000, yuv444: false, auto_fps: false }),

@@ -46,6 +46,7 @@ const HOTKEY_EXIT_EXCLUSIVE: i32 = 3;
 const WM_BIND_BOSS: u32 = WM_APP + 3;
 const WM_TRAY_HINT: u32 = WM_APP + 4;
 const WM_TRAY_TEXT: u32 = WM_APP + 5;
+const WM_SET_EXCLUSIVE_HOTKEY: u32 = WM_APP + 6;
 // Read by viewers spawned while the group is hidden.
 const BOSS_HIDDEN_PROP: PCWSTR = w!("remote-control.boss-hidden");
 use crate::hotkeys::{Action, Hotkey, Hotkeys, win};
@@ -53,6 +54,32 @@ use crate::hotkeys::{Action, Hotkey, Hotkeys, win};
 thread_local! {
     static BINDING: Cell<Option<(i32, Hotkey)>> = const { Cell::new(None) };
     static BOSS: Cell<Option<bool>> = const { Cell::new(None) };
+    static EXCLUSIVE_HOTKEY_REGISTERED: Cell<bool> = const { Cell::new(false) };
+}
+
+fn sync_exclusive_hotkey(hwnd: HWND, active: bool) {
+    EXCLUSIVE_HOTKEY_REGISTERED.with(|registered| {
+        if registered.get() == active {
+            return;
+        }
+        if active {
+            if let Err(e) = unsafe {
+                RegisterHotKey(
+                    Some(hwnd),
+                    HOTKEY_EXIT_EXCLUSIVE,
+                    MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT,
+                    u32::from(b'E'),
+                )
+            } {
+                crate::log!("tray: register exclusive exit hotkey (Ctrl+Alt+Shift+E): {e}");
+            } else {
+                registered.set(true);
+            }
+        } else {
+            let _ = unsafe { UnregisterHotKey(Some(hwnd), HOTKEY_EXIT_EXCLUSIVE) };
+            registered.set(false);
+        }
+    });
 }
 static PROFILE: OnceLock<usize> = OnceLock::new();
 
@@ -145,7 +172,20 @@ static EXCLUSIVE_ACTIVE: AtomicBool = AtomicBool::new(false);
 static EXIT_EXCLUSIVE_HANDLER: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
 
 pub fn set_exclusive_display_active(active: bool) {
-    EXCLUSIVE_ACTIVE.store(active, Ordering::SeqCst);
+    let prev = EXCLUSIVE_ACTIVE.swap(active, Ordering::SeqCst);
+    if prev != active {
+        let hwnd = ICON.load(Ordering::SeqCst);
+        if hwnd != 0 {
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(hwnd as *mut _)),
+                    WM_SET_EXCLUSIVE_HOTKEY,
+                    WPARAM(active as usize),
+                    LPARAM(0),
+                );
+            }
+        }
+    }
 }
 
 pub fn set_exclusive_exit_handler(f: impl Fn() + Send + Sync + 'static) {
@@ -395,6 +435,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 }
             };
         }
+        WM_SET_EXCLUSIVE_HOTKEY => {
+            sync_exclusive_hotkey(hwnd, wp.0 != 0);
+            return LRESULT(0);
+        }
         WM_HOTKEY if wp.0 == HOTKEY_EXIT_EXCLUSIVE as usize => trigger_exit_exclusive(),
         WM_HOTKEY if BINDING.with(|b| b.get().is_some_and(|(id, _)| id as usize == wp.0)) => toggle_boss(),
         m if m != 0 && m == win::wm_boss_toggle() => {
@@ -415,7 +459,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                         let _ = ShowWindow(h, SW_HIDE);
                     }
                     let _ = register_boss(hwnd, None);
-                    let _ = UnregisterHotKey(Some(hwnd), HOTKEY_EXIT_EXCLUSIVE);
+                    sync_exclusive_hotkey(hwnd, false);
                     win::clear_window_profile(hwnd);
                     let _ = DestroyWindow(hwnd);
                     PostQuitMessage(0);
@@ -471,16 +515,9 @@ pub fn spawn(key: &Path, shown: impl Fn() + Send + Sync + 'static, quit: impl Fn
             if let Err(e) = register_boss(hwnd, boss_key) {
                 crate::log!("tray: register startup boss key: {e}");
             }
-            if let Err(e) = RegisterHotKey(
-                Some(hwnd),
-                HOTKEY_EXIT_EXCLUSIVE,
-                MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT,
-                u32::from(b'E'),
-            ) {
-                crate::log!("tray: register exclusive exit hotkey (Ctrl+Alt+Shift+E): {e}");
-            }
             update_icon(hwnd, false);
             ICON.store(hwnd.0 as isize, Ordering::SeqCst);
+            sync_exclusive_hotkey(hwnd, EXCLUSIVE_ACTIVE.load(Ordering::SeqCst));
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, None, 0, 0).as_bool() {
                 let _ = TranslateMessage(&msg);

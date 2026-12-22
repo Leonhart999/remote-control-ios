@@ -889,3 +889,25 @@ fn exclusive_display_uses_clamped_controller_spec() {
         assert_eq!((s.width, s.height, s.hz), expected);
     }
 }
+
+#[test]
+fn stale_display_offer_for_other_monitor_is_not_rendered() {
+    use window::DisplayTrigger::Fps;
+    let mut look = test_look();
+    let st = test_state();
+    look.exclusive_display_supported = true;
+    let s = crate::proto::VdisplaySpec { width: 1920, height: 1080, hz: 60, dpi_percent: 100 };
+    let mut offer = look.display_offer_for(Fps(120), s).unwrap();
+    look.display_offer = Some(offer.clone());
+    let has_accept = |look: &Look| {
+        monitor_menu_layout_inner(&|v| v, &st, look, &PAL_DARK, false)
+            .elems
+            .iter()
+            .any(|e| matches!(e, MonElem::Button { action: MonAction::AcceptOffer(_), .. }))
+    };
+    assert!(has_accept(&look), "matching offer must be rendered");
+    // Simulate a stale offer that belongs to a different monitor ID.
+    offer.monitor = r"\\.\DISPLAY9".into();
+    look.display_offer = Some(offer);
+    assert!(!has_accept(&look), "stale offer targeting another monitor must not be rendered");
+}

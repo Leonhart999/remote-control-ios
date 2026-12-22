@@ -62,6 +62,14 @@ pub(super) struct DesiredTopology {
 impl DesiredTopology {
     fn hide_physical_displays(&self) -> bool { self.physical_privacy || self.exclusive_owner.is_some() }
 
+    fn clear_hidden_physical_state(&mut self) {
+        self.physical_privacy = false;
+        self.exclusive_owner = None;
+        self.exclusive_gen = 0;
+        self.suspended_virtuals.clear();
+        self.physical_snapshot = None;
+    }
+
     pub(super) fn is_protected(&self, id: &str) -> bool {
         self.hide_physical_displays()
             && self.virtuals.len() == 1
@@ -944,7 +952,7 @@ impl VirtualDisplayManager {
             }
         }
         let managed_keys: Vec<TargetKey> = keys.iter().map(|(_, k)| *k).collect();
-        if st.desired.physical_privacy {
+        if st.desired.hide_physical_displays() {
             let physicals_restored = match st.desired.physical_snapshot.as_ref() {
                 Some(snap) if !snap.paths.is_empty() => {
                     snapshot_physicals_restored(snap, &active, &all)
@@ -952,7 +960,7 @@ impl VirtualDisplayManager {
                 _ => has_physical_active_output_keys(&active, &managed_keys),
             };
             if physicals_restored {
-                st.desired.physical_privacy = false;
+                st.desired.clear_hidden_physical_state();
             }
         }
     }
@@ -1488,6 +1496,11 @@ impl VirtualDisplayManager {
         st.desired.exclusive_owner.as_ref().map(|_| st.desired.exclusive_gen)
     }
 
+    pub(crate) fn active_exclusive_gen_for_peer(&self, peer_id: &str) -> Option<u64> {
+        let st = self.inner.state.lock().unwrap();
+        (st.desired.exclusive_owner.as_deref() == Some(peer_id)).then_some(st.desired.exclusive_gen)
+    }
+
     pub fn set_exclusive_display(&self, on: bool, peer_id: &str, peer_name: &str, mode: DesiredSpec) -> Result<Option<VirtualDisplayInfo>> {
         let _op = self.inner.op_lock.lock().unwrap();
         let mut next = self.inner.state.lock().unwrap().desired.clone();
@@ -1499,6 +1512,9 @@ impl VirtualDisplayManager {
         let (width, height, hz) = validate_spec(mode.width, mode.height, mode.hz)?;
         let mode = DesiredSpec { width, height, hz, ..mode };
         let entering = next.exclusive_owner.is_none();
+        let prev_mode = (!entering)
+            .then(|| next.virtuals.iter().find(|v| v.slot == 0).map(|v| v.mode))
+            .flatten();
         if mode.dpi_percent != 0 && snap_dpi(mode.dpi_percent) != mode.dpi_percent {
             bail!("{}", crate::i18n::tr("无效的缩放比例", "Invalid display scaling"));
         }
@@ -1535,9 +1551,26 @@ impl VirtualDisplayManager {
             }
             Ok(Some(info))
         })();
-        if entering && let Err(error) = &result {
-            let current = self.inner.state.lock().unwrap().desired.clone();
-            self.exit_exclusive_locked(current).with_context(|| format!("Exclusive activation failed ({error:#}); rollback failed"))?;
+        if let Err(error) = &result {
+            if entering {
+                let current = self.inner.state.lock().unwrap().desired.clone();
+                self.exit_exclusive_locked(current).with_context(|| format!("Exclusive activation failed ({error:#}); rollback failed"))?;
+            } else if let Some(prev_mode) = prev_mode {
+                let mut guard = self.inner.state.lock().unwrap();
+                let st = &mut *guard;
+                if let Some(v) = st.desired.virtuals.iter_mut().find(|v| v.slot == 0) {
+                    let restored = st.live.get(&v.id)
+                        .filter(|l| l.observed.width > 0 && l.observed.height > 0 && l.observed.hz > 0)
+                        .map(|l| DesiredSpec {
+                            width: l.observed.width,
+                            height: l.observed.height,
+                            hz: l.observed.hz,
+                            dpi_percent: if prev_mode.dpi_percent != 0 { l.observed.dpi_percent } else { 0 },
+                        })
+                        .unwrap_or(prev_mode);
+                    v.mode = restored;
+                }
+            }
         }
         result
     }
@@ -1551,33 +1584,34 @@ impl VirtualDisplayManager {
         Ok(())
     }
 
-    pub(crate) fn exit_exclusive_for_gen(&self, expected_gen: u64, expected_peer: Option<&str>) -> Result<()> {
+    pub(crate) fn exit_exclusive_for_gen(&self, expected_gen: u64, expected_peer: Option<&str>) -> Result<bool> {
         let _op = self.inner.op_lock.lock().unwrap();
         let next = self.inner.state.lock().unwrap().desired.clone();
         if next.exclusive_owner.is_none() || next.exclusive_gen != expected_gen {
-            return Ok(());
+            return Ok(false);
         }
         if let Some(peer) = expected_peer && next.exclusive_owner.as_deref() != Some(peer) {
-            return Ok(());
+            return Ok(false);
         }
         self.exit_exclusive_locked(next)
     }
 
-    pub fn exit_exclusive_display_local(&self) -> Result<()> {
+    pub fn exit_exclusive_display_local(&self) -> Result<bool> {
         let _op = self.inner.op_lock.lock().unwrap();
         let next = self.inner.state.lock().unwrap().desired.clone();
         self.exit_exclusive_locked(next)
     }
 
-    fn exit_exclusive_locked(&self, mut next: DesiredTopology) -> Result<()> {
-        if next.exclusive_owner.take().is_none() { return Ok(()); }
+    fn exit_exclusive_locked(&self, mut next: DesiredTopology) -> Result<bool> {
+        if next.exclusive_owner.take().is_none() { return Ok(false); }
         next.exclusive_gen = 0;
         if !next.physical_privacy {
             next.virtuals = std::mem::take(&mut next.suspended_virtuals);
             next.virtuals.retain(|v| v.expires_at.is_none_or(|deadline| deadline > Instant::now()));
             next.physical_snapshot = None;
         }
-        self.apply_locked(next)
+        self.apply_locked(next)?;
+        Ok(true)
     }
 
     pub fn set_physical_privacy(
@@ -1721,7 +1755,7 @@ impl VirtualDisplayManager {
     pub fn reconcile(&self) -> Result<()> {
         let _op = self.inner.op_lock.lock().unwrap();
         let next = self.inner.state.lock().unwrap().desired.clone();
-        if next.virtuals.is_empty() && !next.physical_privacy {
+        if next.virtuals.is_empty() && !next.hide_physical_displays() {
             return Ok(());
         }
         self.apply_locked(next)
@@ -1977,6 +2011,12 @@ impl VirtualDisplayManager {
         }
         let _op = self.inner.op_lock.lock().unwrap();
         let _ = self.cleanup_expired_locked();
+        if self.inner.state.lock().unwrap().desired.exclusive_owner.is_some() {
+            return RestoreOutcome {
+                snapshot: self.owned_temporary_snapshot(peer_id),
+                error: None,
+            };
+        }
         let (displays, desired_specs, mut next, saved_cfg) = {
             let st = self.inner.state.lock().unwrap();
             let desired_specs: HashMap<String, DesiredSpec> = st
@@ -2235,12 +2275,12 @@ impl VirtualDisplayManager {
             return false;
         };
         let next = self.inner.state.lock().unwrap().desired.clone();
-        if next.virtuals.is_empty() && !next.physical_privacy {
+        if next.virtuals.is_empty() && !next.hide_physical_displays() {
             return false;
         }
         if let Err(e) = self.apply_locked(next.clone()) {
             log!("vdisplay: keepalive reconcile persistent failed: {e:#}");
-            if next.physical_privacy {
+            if next.hide_physical_displays() {
                 return false;
             }
             let Ok((active, _)) = self.inner.hw.query_config(QDC_ONLY_ACTIVE_PATHS) else {
@@ -2343,9 +2383,9 @@ impl VirtualDisplayManager {
             let mut expired = Vec::new();
             for v in &st.desired.virtuals {
                 if v.expires_at.is_some_and(|t| t <= now) {
-                    // Never remove the last remaining display while physical privacy is active.
+                    // Never remove the last remaining display while physical displays are hidden.
                     let remaining = next.virtuals.len();
-                    if next.physical_privacy && remaining <= 1 {
+                    if next.hide_physical_displays() && remaining <= 1 {
                         continue;
                     }
                     next.virtuals.retain(|x| x.id != v.id);
@@ -2371,7 +2411,7 @@ impl VirtualDisplayManager {
         }
         let (managed, next_opt) = {
             let st = self.inner.state.lock().unwrap();
-            if st.desired.physical_privacy
+            if st.desired.hide_physical_displays()
                 || !st
                     .desired
                     .virtuals
@@ -2488,10 +2528,14 @@ impl VirtualDisplayManager {
         if !self.inner.hw.is_elevated() {
             bail!("卸载虚拟屏驱动需要管理员权限（请用管理员身份运行，或通过后台服务卸载）");
         }
+        if self.inner.state.lock().unwrap().desired.hide_physical_displays() {
+            if let Err(e) = self.apply_locked(DesiredTopology::default()) {
+                log!("vdisplay: uninstall_driver restore physical displays failed: {e:#}");
+            }
+        }
         let live_guids: Vec<GUID> = {
             let mut st = self.inner.state.lock().unwrap();
-            st.desired.physical_privacy = false;
-            st.desired.physical_snapshot = None;
+            st.desired.clear_hidden_physical_state();
             st.live.clear();
             std::mem::take(&mut st.desired.virtuals)
                 .into_iter()
@@ -2537,8 +2581,7 @@ impl VirtualDisplayManager {
         let _op = self.inner.op_lock.lock().unwrap();
         let gone: Vec<GUID> = {
             let mut st = self.inner.state.lock().unwrap();
-            st.desired.physical_privacy = false;
-            st.desired.physical_snapshot = None;
+            st.desired.clear_hidden_physical_state();
             if keep_persistent {
                 let (rm, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut st.desired.virtuals)
                     .into_iter()

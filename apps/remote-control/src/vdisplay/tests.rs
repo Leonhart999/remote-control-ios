@@ -1720,4 +1720,93 @@ mod property_tests {
         mgr.shutdown(false);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn exclusive_display_shutdown_clears_ownership_and_suspended_state() {
+        let hw = FakeHw::new_with_physicals(true);
+        let (mgr, dir) = make_fake_manager(hw.clone(), "exclusive_shutdown_clears");
+        let _initial = mgr.add_remote("peer-a", "A", DisplayKind::Temporary, 1920, 1080, 60, 100).unwrap();
+        mgr.set_exclusive_display(true, "peer-a", "A", DesiredSpec::default()).unwrap();
+        assert!(mgr.is_exclusive_display_active());
+
+        mgr.shutdown(false);
+        assert!(!mgr.is_exclusive_display_active());
+        assert_eq!(mgr.active_exclusive_gen(), None);
+        // Subsequent topology changes must not fail with "exit exclusive display first".
+        let created = mgr.add_remote("peer-b", "B", DisplayKind::Temporary, 1920, 1080, 60, 100).unwrap();
+        assert_eq!(mgr.list().len(), 1);
+        assert_eq!(mgr.list()[0].id, created.id);
+
+        mgr.shutdown(false);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exclusive_display_disconnect_grace_cancels_on_reconnect_and_local_exit() {
+        let hw = FakeHw::new_with_physicals(true);
+        let (mgr, dir) = make_fake_manager(hw.clone(), "exclusive_disconnect_grace");
+        let ctrl = crate::privacy::PrivacyController::new(dir.join("key"), false, Some(mgr.clone()));
+        let spec = DesiredSpec::default();
+
+        ctrl.set_exclusive_display(true, "peer-a", "A", spec).unwrap();
+        assert!(mgr.is_exclusive_display_active());
+
+        // Scheduling disconnect grace keeps exclusive display active; reconnect genuinely cancels expiry past deadline.
+        assert!(ctrl.on_peer_disconnected_exclusive("peer-a", std::time::Duration::from_millis(40), false));
+        assert!(mgr.is_exclusive_display_active());
+        ctrl.on_peer_connected("peer-a");
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        assert!(mgr.is_exclusive_display_active());
+
+        let generation = ctrl.active_exclusive_gen().unwrap();
+        assert!(!mgr.exit_exclusive_for_gen(generation + 1, Some("peer-a")).unwrap());
+        assert!(!mgr.exit_exclusive_for_gen(generation, Some("peer-b")).unwrap());
+
+        assert!(ctrl.on_peer_disconnected_exclusive("peer-a", std::time::Duration::from_secs(30), false));
+        assert_eq!(ctrl.pending_exclusive_disconnect(), Some((generation, "peer-a".into(), false)));
+        ctrl.lock_on_disconnect("peer-b", std::time::Duration::from_secs(30));
+        assert_eq!(ctrl.pending_exclusive_disconnect(), Some((generation, "peer-a".into(), true)));
+
+        // Local emergency exit through PrivacyController holds op_lock and restores physical monitors.
+        assert!(ctrl.exit_exclusive_display_local().unwrap());
+        assert!(!ctrl.exit_exclusive_display_local().unwrap());
+        assert!(!mgr.is_exclusive_display_active());
+        assert!(hw.st.lock().unwrap().targets[0].active);
+
+        // Uncancelled disconnect grace expires and restores physical monitors.
+        ctrl.set_exclusive_display(true, "peer-a", "A", spec).unwrap();
+        assert!(mgr.is_exclusive_display_active());
+        assert!(ctrl.on_peer_disconnected_exclusive("peer-a", std::time::Duration::from_millis(40), false));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+        while mgr.is_exclusive_display_active() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert!(!mgr.is_exclusive_display_active());
+        assert!(hw.st.lock().unwrap().targets[0].active);
+
+        let _ = ctrl.shutdown(false, false);
+        mgr.shutdown(false);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restore_remote_displays_is_noop_while_exclusive_display_active() {
+        let hw = FakeHw::new_with_physicals(true);
+        let (mgr, dir) = make_fake_manager(hw.clone(), "exclusive_restore_guard");
+        let spec = DesiredSpec::default();
+
+        let entered = mgr.set_exclusive_display(true, "peer-a", "A", spec).unwrap().unwrap();
+        assert!(mgr.is_exclusive_display_active());
+        assert!(!hw.st.lock().unwrap().targets[0].active);
+
+        let requested = [crate::proto::VdisplaySpec { width: 2560, height: 1440, hz: 60, dpi_percent: 100 }];
+        let outcome = mgr.restore_remote_displays("peer-b", "B", &requested, || false);
+        assert!(outcome.error.is_none());
+        assert!(mgr.is_exclusive_display_active());
+        assert_eq!(mgr.exclusive_display_state().unwrap().0, entered.id);
+        assert!(!hw.st.lock().unwrap().targets[0].active);
+
+        mgr.shutdown(false);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

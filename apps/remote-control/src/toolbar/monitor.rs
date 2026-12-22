@@ -1145,8 +1145,8 @@ pub(super) fn monitor_menu_layout_inner_with_dc(
     }
 
     // Keep suggestions at the top, including when arriving from the FPS menu.
-    if !is_detached && look.trigger_monitor().is_some() {
-        if let Some(o) = &look.display_offer {
+    if !is_detached && let Some(m) = look.trigger_monitor() {
+        if let Some(o) = look.display_offer.as_ref().filter(|o| o.monitor == m.id) {
             let h = px(25);
             for line in [format!("{}×{} · {} Hz → {} Hz", o.spec.width, o.spec.height, o.source_hz, o.spec.hz),
                 tr("切换超级屏将关闭主机实体屏", "Switching turns off host monitors").to_string()] {

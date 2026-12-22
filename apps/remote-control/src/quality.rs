@@ -584,6 +584,7 @@ pub fn build_vdisp_hello(device: &str, read_only: bool) -> VdisplayHello {
         auto_privacy: pref.auto_privacy,
         rejoin: false,
         prefer_physical: !pref.privacy_overlay,
+        exclusive_display: cfg!(windows),
     }
 }
 

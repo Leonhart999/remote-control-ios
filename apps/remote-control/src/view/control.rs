@@ -145,6 +145,10 @@ pub(super) fn spawn_ctrl_read(
     });
     let task = rt.spawn(crate::session_log::task(async move {
         let mut missing_pin = None;
+        #[cfg(windows)]
+        let mut info_received = false;
+        #[cfg(windows)]
+        let mut pending_exclusive: Option<(bool, String, crate::proto::VdisplaySpec, bool, String)> = None;
         while let Ok(m) = read_msg(&mut recv).await {
             *sh.last_heard.lock().unwrap() = Instant::now();
             // A reopened capture can have the same size on another desktop.
@@ -160,6 +164,17 @@ pub(super) fn spawn_ctrl_read(
                     let current = sh.paused.reader.lock().unwrap();
                     if *current != reader { continue; }
                     reader_exclusive.store(input && s.exclusive_display_supported, Ordering::Release);
+                    #[cfg(windows)]
+                    {
+                        info_received = true;
+                        if input && s.exclusive_display_supported {
+                            if let Some((on, display_id, spec, allowed, error)) = pending_exclusive.take() {
+                                window::set_exclusive_display(on, display_id, spec, allowed, error);
+                            }
+                        } else {
+                            pending_exclusive = None;
+                        }
+                    }
                     let _ = sh.startup.info.set(Instant::now());
                     local().popouts.store(s.detached_display_supported, Ordering::Release);
                     local().private_switch.store(s.private_primary_switch, Ordering::Release);
@@ -307,8 +322,12 @@ pub(super) fn spawn_ctrl_read(
                 #[cfg(windows)]
                 Msg::ExclusiveDisplayState { on, display_id, spec, allowed, error } => {
                     let current = sh.paused.reader.lock().unwrap();
-                    if *current == reader && reader_exclusive.load(Ordering::Acquire) {
-                        window::set_exclusive_display(on, display_id, spec, allowed, error);
+                    if *current == reader {
+                        if !info_received {
+                            pending_exclusive = Some((on, display_id, spec, allowed, error));
+                        } else if reader_exclusive.load(Ordering::Acquire) {
+                            window::set_exclusive_display(on, display_id, spec, allowed, error);
+                        }
                     }
                 }
                 Msg::PrivacyScreenState { on, error, allowed, physical } => {
