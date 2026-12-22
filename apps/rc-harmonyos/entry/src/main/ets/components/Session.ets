@@ -1272,7 +1272,8 @@ export struct Session {
               .textOverflow({ overflow: TextOverflow.Ellipsis })
               .constraintSize({ maxWidth: 140 })
             SymbolGlyph($r('sys.symbol.chevron_down'))
-              .fontSize(11)
+              .fontSize(16)
+              .constraintSize({ minWidth: 12, minHeight: 12 })
               .fontColor([DarkRcPalette.label2])
           }
           .height(30)

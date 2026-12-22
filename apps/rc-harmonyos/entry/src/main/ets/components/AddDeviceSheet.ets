@@ -171,7 +171,8 @@ export struct AddDeviceSheet {
           .layoutWeight(1)
 
           SymbolGlyph($r('sys.symbol.chevron_right'))
-            .fontSize(16)
+            .fontSize(18)
+            .constraintSize({ minWidth: 12, minHeight: 12 })
             .fontColor([this.c().label2])
         }
         .id('scan-qr')

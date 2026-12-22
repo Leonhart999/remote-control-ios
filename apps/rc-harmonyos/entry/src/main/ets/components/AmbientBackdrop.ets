@@ -128,13 +128,14 @@ export struct DeviceFormTile {
       if (this.remembered && !this.offline && !this.askIn) {
         Stack({ alignContent: Alignment.Center }) {
           SymbolGlyph($r('sys.symbol.checkmark'))
-            .fontSize(8)
+            .fontSize(12)
+            .constraintSize({ minWidth: 12, minHeight: 12 })
             .fontWeight(FontWeight.Bold)
             .fontColor([this.c().trustFg])
         }
-        .width(15)
-        .height(15)
-        .borderRadius(8)
+        .width(18)
+        .height(18)
+        .borderRadius(9)
         .backgroundColor(this.c().trustBg)
         .border({ width: 1.5, color: this.c().trustCut })
         .offset({ x: 3, y: 3 })

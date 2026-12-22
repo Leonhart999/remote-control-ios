@@ -205,7 +205,7 @@ struct TransferProgressItem {
         if (this.job.state === 'completed' || this.job.state === 'failed' || this.job.state === 'canceled') {
           Button({ type: ButtonType.Circle }) {
             SymbolGlyph($r('sys.symbol.xmark'))
-              .fontSize(10)
+              .fontSize(12)
               .fontColor([this.c().label2])
           }
           .width(24)
@@ -333,7 +333,7 @@ export struct ReceivedTextBanner {
 
         Button({ type: ButtonType.Circle }) {
           SymbolGlyph($r('sys.symbol.xmark'))
-            .fontSize(10)
+            .fontSize(12)
             .fontColor([this.c().label2])
         }
         .width(24)

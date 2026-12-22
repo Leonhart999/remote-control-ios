@@ -79,7 +79,7 @@ struct KeyBarModChip {
           .fontColor(this.modState() > 0 ? DarkRcPalette.onPrimary : DarkRcPalette.label)
         if (this.modState() === 2) {
           SymbolGlyph($r('sys.symbol.lock_fill'))
-            .fontSize(10)
+            .fontSize(12)
             .fontColor([DarkRcPalette.onPrimary])
         }
       }

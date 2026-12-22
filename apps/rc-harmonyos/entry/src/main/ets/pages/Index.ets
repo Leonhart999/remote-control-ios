@@ -1106,7 +1106,7 @@ struct Index {
                 .maxLines(3)
               Button({ type: ButtonType.Circle }) {
                 SymbolGlyph($r('sys.symbol.xmark'))
-                  .fontSize(11)
+                  .fontSize(12)
                   .fontColor([this.c().label2])
               }
               .width(24)

@@ -910,7 +910,8 @@ export struct SettingsView {
                     .textOverflow({ overflow: TextOverflow.Ellipsis })
                     .constraintSize({ maxWidth: 180 })
                   SymbolGlyph($r('sys.symbol.chevron_right'))
-                    .fontSize(14)
+                    .fontSize(18)
+                    .constraintSize({ minWidth: 12, minHeight: 12 })
                     .fontColor([this.c().label3])
                 }
                 .width('100%')
@@ -1341,7 +1342,8 @@ export struct SettingsView {
                 .fontColor(this.c().label)
                 .layoutWeight(1)
               SymbolGlyph($r('sys.symbol.chevron_right'))
-                .fontSize(14)
+                .fontSize(18)
+                .constraintSize({ minWidth: 12, minHeight: 12 })
                 .fontColor([this.c().label3])
             }
             .width('100%')
@@ -1472,7 +1474,8 @@ export struct SettingsView {
 
         if (this.etAvailable) {
           SymbolGlyph(this.etExpanded ? $r('sys.symbol.chevron_up') : $r('sys.symbol.chevron_down'))
-            .fontSize(14)
+            .fontSize(18)
+            .constraintSize({ minWidth: 12, minHeight: 12 })
             .fontColor([this.c().label3])
         }
 
@@ -1577,7 +1580,8 @@ export struct SettingsView {
               .fontSize(13)
               .fontColor(this.c().label2)
             SymbolGlyph($r('sys.symbol.chevron_right'))
-              .fontSize(14)
+              .fontSize(18)
+              .constraintSize({ minWidth: 12, minHeight: 12 })
               .fontColor([this.c().label3])
           }
           .id('easytier-advanced-nodes')

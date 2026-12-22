@@ -206,7 +206,8 @@ export struct DeviceRow {
   moreMenuButton() {
     Button({ type: ButtonType.Circle }) {
       SymbolGlyph($r('sys.symbol.dot_grid_1x2'))
-        .fontSize(16)
+        .fontSize(18)
+        .constraintSize({ minWidth: 12, minHeight: 12 })
         .fontColor([this.c().label2])
     }
     .width(32)

@@ -74,11 +74,11 @@ struct HubMonitorChip {
       if (this.currentMon().isVirtual && this.currentMon().id.length > 0) {
         Button({ type: ButtonType.Circle }) {
           SymbolGlyph($r('sys.symbol.xmark'))
-            .fontSize(9)
+            .fontSize(12)
             .fontColor([this.isSelected() ? '#141519' : '#F5F5F7'])
         }
-        .width(20)
-        .height(20)
+        .width(24)
+        .height(24)
         .backgroundColor(this.isSelected() ? '#22000000' : '#26FFFFFF')
         .onClick(() => { core.closeVirtualDisplay(this.currentMon().id); })
       }
@@ -524,7 +524,7 @@ export struct HubView {
           .layoutWeight(1)
         Button({ type: ButtonType.Circle }) {
           SymbolGlyph($r('sys.symbol.xmark'))
-            .fontSize(11)
+            .fontSize(12)
             .fontColor([DarkRcPalette.label2])
         }
         .width(26)
