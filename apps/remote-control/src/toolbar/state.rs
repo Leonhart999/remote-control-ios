@@ -397,6 +397,8 @@ pub(super) enum MonAction {
     DismissErr,
     OpenNoDisplayCreate,
     CancelNoDisplayCreate,
+    SetExclusive(bool),
+    UpdateExclusive,
     TogglePrivacy,
     ToggleAutoPrivacy,
     ToggleLockOnDisconnect,
@@ -479,6 +481,10 @@ pub(super) struct Look {
     pub(super) privacy_screen: bool,
     pub(super) privacy_physical: bool,
     pub(super) private_switch: bool,
+    pub(super) exclusive_display_supported: bool,
+    pub(super) exclusive_display_on: bool,
+    pub(super) exclusive_display_id: String,
+    pub(super) exclusive_display_spec: Option<crate::proto::VdisplaySpec>,
     pub(super) privacy_allowed: bool,
     pub(super) privacy_auto: bool,
     pub(super) lock_on_disconnect: bool,
@@ -525,6 +531,10 @@ pub(super) fn look_bar() -> Look {
         privacy_screen: window::privacy_screen(),
         privacy_physical: window::privacy_physical(),
         private_switch: false,
+        exclusive_display_supported: false,
+        exclusive_display_on: false,
+        exclusive_display_id: String::new(),
+        exclusive_display_spec: None,
         privacy_allowed: false,
         privacy_auto: false,
         lock_on_disconnect: false,
@@ -550,6 +560,7 @@ pub(super) fn look() -> Look {
     let (vdriver_status, vdriver_error) = window::vdriver_status();
     let quality = quality::current();
     let audio = audio::config::current();
+    let exclusive = window::exclusive_display();
     let pref = quality.display_pref();
     let remembered_dpi = monitor_list.get(monitor_idx).map(|m| window::active_monitor_dpi(&m.id, &pref)).unwrap_or(0);
     Look {
@@ -571,6 +582,10 @@ pub(super) fn look() -> Look {
         privacy_screen: window::privacy_screen(),
         privacy_physical: window::privacy_physical(),
         private_switch: window::can_switch_private(),
+        exclusive_display_supported: quality.exclusive_display_supported() && exclusive.privacy_confirmed && exclusive.allowed != Some(false),
+        exclusive_display_on: exclusive.on,
+        exclusive_display_id: exclusive.display_id,
+        exclusive_display_spec: exclusive.spec,
         privacy_allowed: window::privacy_allowed(),
         privacy_auto: pref.auto_privacy,
         lock_on_disconnect: pref.lock_on_disconnect,

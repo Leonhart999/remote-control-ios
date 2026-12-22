@@ -679,6 +679,8 @@ impl Callback for DesktopCallback {
         on_ime_target(token: u64, seq: u32, field: u32);
         on_cursor_pos(session_token: u64, visible: bool, x: i32, y: i32);
         on_relative_mouse(session_token: u64, active: bool);
+        on_exclusive_capability(token: u64, supported: bool);
+        on_exclusive_state(token: u64, on: bool, id: &str, spec: VdisplaySpec, allowed: bool, error: &str);
         on_touch_capability(token: u64, supported: bool);
         on_host_mac(token: u64, mac: bool);
         on_vdriver_status(session_token: u64, status: i32, error: &str);
@@ -2350,6 +2352,10 @@ impl Engine {
             && s.generation == self.inner.session_gen.load(Ordering::SeqCst)) {
             f(s);
         }
+    }
+
+    pub fn set_exclusive_display(&self, token: u64, on: bool, spec: VdisplaySpec) {
+        self.with_input_session(token, |s| s.send(Msg::SetExclusiveDisplay { on, spec }));
     }
 
     pub fn send_session_touch_frame(&self, token: u64, frame: rc_proto::proto::TouchFrame) {
@@ -5404,6 +5410,20 @@ mod keep_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn exclusive_display_events_keep_session_and_mode() {
+        let dir = std::env::temp_dir().join(format!("rc-exclusive-{}", SecretKey::generate().public()));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let inner = offline_inner_with_file_events(&dir, Some(tx));
+        let callback = DesktopCallback { ui: inner.cb.clone(), activity: inner.desktop.clone(), generation: 1 };
+        callback.on_exclusive_capability(19, false);
+        callback.on_exclusive_state(20, true, "virt", VdisplaySpec { width: 1920, height: 1080, hz: 120, dpi_percent: 150 }, false, "denied");
+        assert_eq!(rx.try_recv().unwrap(), ("exclusive-cap", "19:false".into()));
+        assert_eq!(rx.try_recv().unwrap(), ("exclusive-state", "20:true:virt:1920x1080@120:150:false:denied".into()));
+        drop(inner);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     pub(super) fn offline_inner(dir: &std::path::Path) -> Arc<Inner> {
         offline_inner_with_file_events(dir, None)
     }
@@ -5414,6 +5434,14 @@ mod keep_tests {
     ) -> Arc<Inner> {
         struct NoopCb(Option<tokio::sync::mpsc::UnboundedSender<(&'static str, String)>>);
         impl Callback for NoopCb {
+            fn on_exclusive_capability(&self, token: u64, supported: bool) {
+                if let Some(tx) = &self.0 { tx.send(("exclusive-cap", format!("{token}:{supported}"))).unwrap(); }
+            }
+            fn on_exclusive_state(&self, token: u64, on: bool, id: &str, spec: VdisplaySpec, allowed: bool, error: &str) {
+                if let Some(tx) = &self.0 {
+                    tx.send(("exclusive-state", format!("{token}:{on}:{id}:{}x{}@{}:{}:{allowed}:{error}", spec.width, spec.height, spec.hz, spec.dpi_percent))).unwrap();
+                }
+            }
             fn on_file_pending(&self, json: &str) {
                 if let Some(tx) = &self.0 { let _ = tx.send(("pending", json.to_owned())); }
             }

@@ -119,7 +119,7 @@ pub(super) fn spawn_ctrl_read(
     info_tx: mpsc::UnboundedSender<(u32, u32, String)>,
     pause_route: Option<(Endpoint, Connection)>,
     input: bool,
-) -> (AbortHandle, Arc<AtomicBool>, Arc<Mutex<DpiRestore>>) {
+) -> (AbortHandle, Arc<AtomicBool>, Arc<AtomicBool>, Arc<Mutex<DpiRestore>>) {
     let device = input.then(crate::quality::current_device_id).flatten();
     let dpi = Arc::new(Mutex::new(DpiRestore {
         #[cfg(windows)]
@@ -128,12 +128,16 @@ pub(super) fn spawn_ctrl_read(
         seen: HashSet::new(),
         early: Some(Vec::new()),
     }));
+    let exclusive = Arc::new(AtomicBool::new(false));
+    let reader_exclusive = exclusive.clone();
     let reader_dpi = dpi.clone();
     // The ack must belong to this exact reader, never a failed/replaced attempt.
     let lock_keys = Arc::new(AtomicBool::new(false));
     let ack = lock_keys.clone();
     let mouse_stream = window::game_mouse::begin_hint_stream();
     let reader = sh.paused.begin_reader();
+    #[cfg(windows)]
+    window::reset_exclusive_display();
     let notify_pause = pause_route.map(|(ep, conn)| {
         let (tx, rx) = tokio::sync::watch::channel((false, 0));
         rt.spawn(crate::session_log::task(watch_public_pause(ep, conn, rx)));
@@ -153,6 +157,9 @@ pub(super) fn spawn_ctrl_read(
             match m {
                 Msg::LockKeysReady => ack.store(true, Ordering::Release),
                 Msg::Info { width, height, encoder, streaming: s } => {
+                    let current = sh.paused.reader.lock().unwrap();
+                    if *current != reader { continue; }
+                    reader_exclusive.store(input && s.exclusive_display_supported, Ordering::Release);
                     let _ = sh.startup.info.set(Instant::now());
                     local().popouts.store(s.detached_display_supported, Ordering::Release);
                     local().private_switch.store(s.private_primary_switch, Ordering::Release);
@@ -297,7 +304,20 @@ pub(super) fn spawn_ctrl_read(
                 Msg::VdisplayMemory(event) if !window::detached() => {
                     window::on_vdisplay_memory(event);
                 }
+                #[cfg(windows)]
+                Msg::ExclusiveDisplayState { on, display_id, spec, allowed, error } => {
+                    let current = sh.paused.reader.lock().unwrap();
+                    if *current == reader && reader_exclusive.load(Ordering::Acquire) {
+                        window::set_exclusive_display(on, display_id, spec, allowed, error);
+                    }
+                }
                 Msg::PrivacyScreenState { on, error, allowed, physical } => {
+                    #[cfg(windows)]
+                    {
+                        let current = sh.paused.reader.lock().unwrap();
+                        if *current != reader { continue; }
+                        window::confirm_exclusive_permission(allowed);
+                    }
                     if !on { clear_private_popout(); }
                     if !error.is_empty() {
                         log!("privacy screen error: {error}");
@@ -342,7 +362,7 @@ pub(super) fn spawn_ctrl_read(
         }
     }))
     .abort_handle();
-    (task, lock_keys, dpi)
+    (task, lock_keys, exclusive, dpi)
 }
 
 pub(super) fn spawn_watchdog(
@@ -398,7 +418,7 @@ pub(super) fn drain_stale_inputs_for_reconnect(
 ) {
     kept.clear();
     while let Ok(item) = ctrl_rx.try_recv() {
-        if item.tick_ms.is_none() && !is_input_msg(&item.msg) {
+        if item.tick_ms.is_none() && !is_input_msg(&item.msg) && !matches!(item.msg, Msg::SetExclusiveDisplay { .. }) {
             kept.push(item);
         }
     }
@@ -579,6 +599,8 @@ mod tests {
     fn ctrl_tx_stamps_only_input_and_reconnect_drain_drops_stale_inputs() {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let ctrl = CtrlTx::new(tx, Instant::now());
+        // An exclusive request buffered by the old writer must never survive handoff.
+        ctrl.tx.send(StampedMsg::plain(Msg::SetExclusiveDisplay { on: true, spec: Default::default() })).unwrap();
         ctrl.send(Msg::MouseMove { x: 1, y: 2 }).unwrap();
         ctrl.send(Msg::Throttle { fps: 5 }).unwrap();
         ctrl.send(Msg::MouseButton { button: 0, down: true }).unwrap();

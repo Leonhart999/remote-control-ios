@@ -77,6 +77,14 @@ final class AppModel: ObservableObject {
     @Published private(set) var vdisplayPreferences = VirtualDisplayPreferences()
     @Published private(set) var createVirtualDisplayOpen = false
     @Published private(set) var creatingDisplayForNoDisplay = false
+    @Published private(set) var exclusiveDisplaySupported = false
+    @Published private(set) var exclusiveDisplayOn = false
+    @Published private(set) var exclusiveDisplayId = ""
+    @Published private(set) var exclusiveDisplaySpec: VirtualDisplaySpec?
+    @Published private(set) var exclusiveDisplayAllowed = false
+    @Published private(set) var exclusiveDisplayError = ""
+    private var exclusiveDisplayDpi: UInt16 = 0
+    private var exclusivePermissionReported = false
     @Published private(set) var privacyScreen = false
     @Published private(set) var privacyAllowed = false
     @Published private(set) var privacyPhysical = false
@@ -1644,6 +1652,47 @@ final class AppModel: ObservableObject {
 
     var followingControllerSpec: VirtualDisplaySpec { controllerSpec }
 
+    static func permitsExclusiveDisplay(supported: Bool, privacyAllowed: Bool, stateAllowed: Bool?) -> Bool {
+        supported && privacyAllowed && (stateAllowed ?? true)
+    }
+
+    var canSetExclusiveDisplay: Bool {
+        Self.permitsExclusiveDisplay(supported: exclusiveDisplaySupported, privacyAllowed: privacyAllowed,
+                                     stateAllowed: exclusivePermissionReported ? exclusiveDisplayAllowed : nil)
+            && !hostMac && !monitorSwitch.isPending && !privacyScreen && pendingPrivacy == nil
+            && (phase == .connected || hasNoDisplay) && (exclusiveDisplayOn || vdriverStatus == .installed)
+    }
+
+    func setExclusiveDisplay(on: Bool, spec: VirtualDisplaySpec) {
+        guard canSetExclusiveDisplay, !on || spec.isValid else { return }
+        let token = sessionGeneration, dpi = exclusiveDisplayDpi
+        io.async { self.bridge.setExclusiveDisplay(on: on, spec: spec.evenDimensions, dpi: dpi, token: token) }
+    }
+
+    private func clearExclusiveDisplay() {
+        exclusiveDisplaySupported = false
+        exclusiveDisplayOn = false
+        exclusiveDisplayId = ""
+        exclusiveDisplaySpec = nil
+        exclusiveDisplayAllowed = false
+        exclusivePermissionReported = false
+        exclusiveDisplayDpi = 0
+        exclusiveDisplayError = ""
+    }
+
+    func onExclusiveDisplay(supported: Bool, on: Bool, id: String?, spec: VirtualDisplaySpec, dpi: UInt16, allowed: Bool, error: String) {
+        guard supported else { clearExclusiveDisplay(); return }
+        exclusiveDisplaySupported = true
+        guard let id else { return } // Repeated Info must not clear an active display.
+        exclusiveDisplayOn = on
+        exclusiveDisplayId = id
+        exclusiveDisplaySpec = on ? spec : nil
+        exclusiveDisplayDpi = dpi
+        exclusivePermissionReported = true
+        exclusiveDisplayAllowed = allowed
+        exclusiveDisplayError = error
+    }
+
     func openCreateVirtualDisplay() {
         guard canOpenVirtualDisplay else { return }
         vdisplayError = nil
@@ -1805,6 +1854,7 @@ final class AppModel: ObservableObject {
     }
 
     private func resetVirtualDisplayControls() {
+        clearExclusiveDisplay()
         resetHostInputCapabilities()
         sessionSheetPresented = false
         createVirtualDisplayOpen = false

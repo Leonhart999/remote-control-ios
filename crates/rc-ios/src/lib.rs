@@ -126,6 +126,11 @@ const _: () = assert!(size_of::<RcTouchContact>() == 6);
 unsafe impl Send for RcCallbacks {}
 unsafe impl Sync for RcCallbacks {}
 
+/// Additive channel, independent of the by-value RcCallbacks layout. A null id
+/// denotes a capability event; state events always supply a non-null string.
+pub type ExclusiveCallback = extern "C" fn(*mut c_void, u64, bool, bool, *const c_char, u16, u16, u16, u16, bool, *const c_char);
+static EXCLUSIVE_CB: RwLock<Option<ExclusiveCallback>> = RwLock::new(None);
+
 struct CCallback(RwLock<RcCallbacks>);
 
 impl CCallback {
@@ -340,6 +345,19 @@ impl Callback for CCallback {
         callback(cb.ctx, session_token, mac);
     }
 
+    fn on_exclusive_capability(&self, token: u64, supported: bool) {
+        let callback = *EXCLUSIVE_CB.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(call) = callback {
+            call(self.current().ctx, token, supported, false, std::ptr::null(), 0, 0, 0, 0, false, std::ptr::null());
+        }
+    }
+    fn on_exclusive_state(&self, token: u64, on: bool, id: &str, spec: rc_proto::proto::VdisplaySpec, allowed: bool, error: &str) {
+        let callback = *EXCLUSIVE_CB.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(call) = callback {
+            let (id, error) = (cs(id), cs(error));
+            call(self.current().ctx, token, true, on, id.as_ptr(), spec.width, spec.height, spec.hz, spec.dpi_percent, allowed, error.as_ptr());
+        }
+    }
     fn on_touch_capability(&self, token: u64, supported: bool) {
         let cb = self.current();
         if let Some(call) = cb.on_touch_capability { call(cb.ctx, token, supported); }
@@ -1265,6 +1283,25 @@ engine_call!(rc_set_hevc_supported(supported: bool) => set_hevc_supported);
 engine_call!(rc_ime_tap_up(session_token: u64, seq: u32) => ime_tap_up);
 engine_call!(rc_ime_probe(session_token: u64, seq: u32, x: f32, y: f32) => ime_probe);
 engine_call!(rc_install_virtual_display_driver() => install_virtual_display_driver);
+#[unsafe(no_mangle)]
+pub extern "C" fn rc_set_exclusive_display_callback(callback: Option<ExclusiveCallback>) {
+    ffi(|| (), || *EXCLUSIVE_CB.write().unwrap_or_else(|e| e.into_inner()) = callback);
+}
+
+fn valid_exclusive_dimensions(w: u16, h: u16, hz: u16) -> bool {
+    (1280..=3840).contains(&w.max(h)) && (720..=2160).contains(&w.min(h)) && (60..=240).contains(&hz)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rc_set_exclusive_display(token: u64, on: bool, width: u16, height: u16, hz: u16, dpi_percent: u16) {
+    ffi(|| (), || {
+        if token == 0 || (on && !valid_exclusive_dimensions(width, height, hz)) { return; }
+        if let Some(engine) = get_engine() {
+            engine.set_exclusive_display(token, on, rc_proto::proto::VdisplaySpec { width, height, hz, dpi_percent });
+        }
+    })
+}
+
 engine_call!(rc_set_privacy_screen(on: bool) => set_privacy_screen);
 engine_call!(rc_set_audio_device_rate(rate_hz: i32) => set_audio_device_rate);
 engine_call!(rc_toggle_audio_enabled() => toggle_audio_enabled);
@@ -1283,6 +1320,14 @@ string_call!(rc_retry_device => retry_device);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exclusive_dimensions_accept_portrait_not_out_of_bounds() {
+        assert!(valid_exclusive_dimensions(720, 1280, 60));
+        assert!(valid_exclusive_dimensions(3840, 2160, 240));
+        assert!(!valid_exclusive_dimensions(720, 1279, 60));
+        assert!(!valid_exclusive_dimensions(3840, 2160, 241));
+    }
 
     #[test]
     fn touch_bridge_preserves_edges_and_rejects_invalid_frames_atomically() {

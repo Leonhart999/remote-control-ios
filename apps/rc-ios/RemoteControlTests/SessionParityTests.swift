@@ -43,6 +43,13 @@ final class SessionParityTests: XCTestCase {
         XCTAssertEqual(WindowWatchMode.full.rawValue, 2)
     }
 
+    func testExclusiveDisplayRequiresAdvertisedCapabilityAndHostPermission() {
+        XCTAssertFalse(AppModel.permitsExclusiveDisplay(supported: false, privacyAllowed: true, stateAllowed: true))
+        XCTAssertFalse(AppModel.permitsExclusiveDisplay(supported: true, privacyAllowed: false, stateAllowed: true))
+        XCTAssertFalse(AppModel.permitsExclusiveDisplay(supported: true, privacyAllowed: true, stateAllowed: false))
+        XCTAssertTrue(AppModel.permitsExclusiveDisplay(supported: true, privacyAllowed: true, stateAllowed: nil))
+    }
+
     func testVirtualDisplaySpecUsesHostLimitsInBothOrientations() {
         for spec in [
             VirtualDisplaySpec(width: 720, height: 1280, hz: 60),

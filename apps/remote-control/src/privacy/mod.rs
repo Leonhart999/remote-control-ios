@@ -278,6 +278,22 @@ impl PrivacyController {
         self.inner.lease.lock().unwrap().is_some()
     }
 
+    pub(crate) fn set_exclusive_display(&self, on: bool, peer: &str, name: &str, spec: crate::vdisplay::DesiredSpec) -> Result<()> {
+        let _op = self.inner.op_lock.lock().unwrap();
+        if self.inner.scheduler.lock().unwrap().stopped { bail!("{}", tr("主机正在关闭", "Host is shutting down")); }
+        if self.is_active() { bail!("{}", tr("请先退出隐私屏", "Exit Privacy Screen first")); }
+        self.inner.vdisplay.as_ref().context("Virtual display manager unavailable")?.set_exclusive_display(on, peer, name, spec)?;
+        Ok(())
+    }
+
+    pub(crate) fn disconnect_exclusive(&self, peer: &str) -> Result<()> {
+        let _op = self.inner.op_lock.lock().unwrap();
+        if !self.is_active() && let Some(vd) = &self.inner.vdisplay {
+            vd.exit_exclusive_for_peer(peer)?;
+        }
+        Ok(())
+    }
+
     pub fn is_active_for(&self, peer_id: &str) -> bool {
         self.inner.lease.lock().unwrap().as_ref().is_some_and(|l| l.owner_peer_id == peer_id)
     }
@@ -842,6 +858,9 @@ impl PrivacyController {
         if let PrivacyBackend::Overlay { mut guard } = active.backend {
             guard.stop();
         }
+        if lock_first && let Some(vd) = &self.inner.vdisplay {
+            vd.exit_exclusive_for_peer(&active.owner_peer_id)?;
+        }
         if !crate::host::any_desktop_active() {
             self.restore_dpi_if_idle_locked();
         }
@@ -986,6 +1005,18 @@ impl PrivacyController {
 
     /// Releases local overlay/input blocker on shutdown; locks first on normal exit or handoff
     /// when a privacy lease or pending idle-lock is active.
+    #[cfg(test)]
+    pub(crate) fn assert_exclusive_shutdown_lock_gate(&self, peer: &str) {
+        let vd = self.vdisplay().unwrap();
+        self.commit_lease(peer, 0, None, PrivacyBackend::Physical, InputBlocker::noop());
+        for os_shutdown in [false, true] {
+            assert!(self.shutdown_with(os_shutdown, false, || panic!("teardown without lock"), |_,_| false).is_err());
+            assert!(self.is_physical_active() && vd.is_physical_privacy_active() && vd.is_exclusive_display_active());
+        }
+        self.shutdown_with(false, false, || self.disable_physical_topology(), |_,_| true).unwrap();
+        assert!(!self.is_active() && !vd.is_exclusive_display_active() && !vd.is_physical_privacy_active());
+    }
+
     pub fn shutdown(&self, os_shutdown: bool, keep_persistent: bool) -> Result<()> {
         self.shutdown_with(os_shutdown, keep_persistent, || self.disable_physical_topology(), lock_workstation_and_wait)
     }
@@ -1006,7 +1037,8 @@ impl PrivacyController {
         drop(taken);
         if let Some(vd) = &self.inner.vdisplay { vd.cancel_persistent_restore(); }
         let active_meta = self.inner.lease.lock().unwrap().as_ref().map(|a| (a.lease_id, a.console_session_id));
-        if !os_shutdown {
+        let exclusive = self.inner.vdisplay.as_ref().is_some_and(VirtualDisplayManager::is_exclusive_display_active);
+        if !os_shutdown || (exclusive && active_meta.is_some()) {
             if let Some((lease_id, console_session_id)) = active_meta {
                 log!("privacy: shutdown locking workstation before releasing active lease {lease_id}");
                 if !lock_fn(self.inner.service, console_session_id) {
@@ -1025,7 +1057,11 @@ impl PrivacyController {
                 }
             }
         }
-        let Some(active) = self.inner.lease.lock().unwrap().take() else { return Ok(()) };
+        let exit_exclusive = || -> Result<()> {
+            if let Some(vd) = &self.inner.vdisplay { vd.exit_exclusive_display_local()?; }
+            Ok(())
+        };
+        let Some(active) = self.inner.lease.lock().unwrap().take() else { return exit_exclusive() };
         drop(active.input_blocker);
         match active.backend {
             PrivacyBackend::Overlay { mut guard } => guard.stop(),
@@ -1033,10 +1069,11 @@ impl PrivacyController {
                 // Always exit physical privacy before process exit or service handoff;
                 // otherwise the replacement helper starts without the in-memory snapshot.
                 if let Err(e) = remove_physical() {
-                    log!("privacy: shutdown cleanup for physical privacy failed: {e:#}");
+                    return Err(e.context("Could not restore physical displays during shutdown"));
                 }
             }
         }
+        exit_exclusive()?;
         if !os_shutdown && !crate::host::any_desktop_active() {
             self.restore_dpi_if_idle_locked();
         }

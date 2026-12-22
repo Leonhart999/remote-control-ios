@@ -399,6 +399,10 @@ fn test_look() -> Look {
         privacy_screen: false,
         privacy_physical: false,
         private_switch: false,
+        exclusive_display_supported: false,
+        exclusive_display_on: false,
+        exclusive_display_id: String::new(),
+        exclusive_display_spec: None,
         privacy_allowed: true,
         privacy_auto: false,
         lock_on_disconnect: false,
@@ -812,4 +816,37 @@ fn mac_host_monitor_menu_uses_primary_flag_for_labels() {
     assert!(labels.iter().any(|t| t == tr("屏幕 1", "Display 1")), "labels: {labels:?}");
     assert!(labels.iter().any(|t| t == tr("主屏 2", "Primary 2")), "labels: {labels:?}");
     assert!(!labels.iter().any(|t| t == tr("主屏 1", "Primary 1")), "labels: {labels:?}");
+}
+
+#[test]
+fn exclusive_display_requires_host_capability_and_permission() {
+    let mut look = test_look();
+    let st = test_state();
+    let rows = |look: &Look| {
+        monitor_menu_layout_inner(&|v| v, &st, look, &PAL_DARK, false).elems.into_iter().filter_map(|e| match e {
+            MonElem::Button { action: a @ (MonAction::SetExclusive(_) | MonAction::UpdateExclusive), text, disabled: false, .. } => Some((a, text)),
+            _ => None,
+        }).collect::<Vec<_>>()
+    };
+    assert!(rows(&look).is_empty());
+    look.exclusive_display_supported = true;
+    assert_eq!(rows(&look), [(MonAction::SetExclusive(true), tr("切换使用超级屏", "Switch to Super Display").into())]);
+    look.exclusive_display_on = true;
+    let active = rows(&look);
+    assert_eq!(active[0], (MonAction::SetExclusive(false), tr("退出超级屏", "Exit Super Display").into()));
+    assert_eq!(active[1].0, MonAction::UpdateExclusive);
+    look.input = false;
+    assert!(rows(&look).is_empty());
+    look.input = true;
+    look.privacy_allowed = false;
+    assert!(rows(&look).is_empty());
+}
+
+#[test]
+fn exclusive_display_uses_clamped_controller_spec() {
+    for (size, hz, expected) in [((0, 0), 0, (1920, 1080, 60)), ((6000, 4096), 360, (3840, 2160, 240)),
+        ((721, 1000), 30, (720, 1280, 60))] {
+        let s = crate::quality::QualitySession::spec_for_screen(crate::quality::Screen { size, hz, dpi_percent: 100 });
+        assert_eq!((s.width, s.height, s.hz), expected);
+    }
 }

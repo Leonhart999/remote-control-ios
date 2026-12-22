@@ -815,6 +815,10 @@ async fn handle(
         Msg::Ping { t_us } => ch.response.send(Msg::Pong { t_us }).await?,
         Msg::NeedKey { epoch } => tx.on_need_key(epoch),
         Msg::KeyReady { epoch, frame } => tx.on_key_ready(epoch, frame),
+        Msg::SetExclusiveDisplay { .. } => ch.response.send(Msg::ExclusiveDisplayState {
+            on: false, display_id: String::new(), spec: Default::default(), allowed: false,
+            error: crate::i18n::tr("Linux 不支持独占显示", "Exclusive display is not supported on Linux").into(),
+        }).await?,
         Msg::PathEpoch { epoch, .. } => {
             tx.set_path_epoch(u64::from(epoch));
             ch.response.send(Msg::PathEpochAck { epoch, ok: true }).await?;

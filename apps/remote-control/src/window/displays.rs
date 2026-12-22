@@ -264,6 +264,48 @@ pub fn set_privacy_screen(on: bool, error: String, allowed: bool, physical: bool
     crate::toolbar::on_privacy_changed();
 }
 
+#[derive(Clone, Default)]
+pub(crate) struct ExclusiveDisplay {
+    pub on: bool,
+    pub display_id: String,
+    pub spec: Option<crate::proto::VdisplaySpec>,
+    pub privacy_confirmed: bool,
+    pub allowed: Option<bool>,
+    notice: Option<String>,
+}
+
+pub(crate) fn confirm_exclusive_permission(allowed: bool) {
+    crate::window::current_instance().displays.exclusive.lock().unwrap().privacy_confirmed = allowed;
+}
+
+pub(crate) fn exclusive_display() -> ExclusiveDisplay {
+    crate::window::current_instance().displays.exclusive.lock().unwrap().clone()
+}
+
+pub(super) fn take_exclusive_notice() -> Option<String> {
+    crate::window::current_instance().displays.exclusive.lock().unwrap().notice.take()
+}
+
+pub(crate) fn reset_exclusive_display() {
+    *crate::window::current_instance().displays.exclusive.lock().unwrap() = ExclusiveDisplay::default();
+    crate::quality::current().clear_exclusive_display_support();
+    crate::toolbar::refresh();
+}
+
+pub(crate) fn set_exclusive_display(on: bool, display_id: String, spec: crate::proto::VdisplaySpec, allowed: bool, error: String) {
+    {
+        let win = crate::window::current_instance();
+        let mut state = win.displays.exclusive.lock().unwrap();
+        *state = ExclusiveDisplay { on, display_id, spec: on.then_some(spec), privacy_confirmed: state.privacy_confirmed,
+            allowed: Some(allowed), notice: (!error.is_empty()).then(|| error.clone()) };
+    }
+    if !error.is_empty() {
+        set_vdisplay_error(error);
+        super::post_exclusive_notice();
+    }
+    crate::toolbar::refresh();
+}
+
 pub fn privacy_screen() -> bool {
     let win = crate::window::current_instance();
     win.displays.privacy.active.load(Ordering::SeqCst)
@@ -927,6 +969,7 @@ mod tests {
 
 pub(crate) struct DisplaysState {
     roster: DisplayState,
+    exclusive: Mutex<ExclusiveDisplay>,
     privacy: PrivacyState,
     monitor_dpi: MonitorDpiState,
 }
@@ -935,6 +978,7 @@ impl DisplaysState {
     pub(crate) fn new() -> Self {
         Self {
             roster: DisplayState::new(),
+            exclusive: Mutex::default(),
             privacy: PrivacyState::new(),
             monitor_dpi: MonitorDpiState { session: Mutex::default(), requested: Mutex::default() },
         }

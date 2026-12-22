@@ -93,6 +93,7 @@ fn test_manager(displays: Vec<VirtualDisplayInfo>) -> VirtualDisplayManager {
                     physical_privacy: false,
                     virtuals,
                     physical_snapshot: None,
+                    ..Default::default()
                 },
                 live,
                 pending_target: None,
@@ -1073,6 +1074,45 @@ mod property_tests {
             assert!(!st.targets[2].active, "disabled physical monitor must remain disabled");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vdisplay_exclusive_privacy_shutdown_retains_protection_until_confirmed_lock() {
+        let hw = FakeHw::new_with_physicals(true);
+        let (mgr, dir) = make_fake_manager(hw.clone(), "exclusive_shutdown");
+        let ctrl = crate::privacy::PrivacyController::new(dir.join("key"), false, Some(mgr.clone()));
+        mgr.set_exclusive_display(true, "p", "P", DesiredSpec::default()).unwrap();
+        mgr.set_physical_privacy(true, "p", "P", DesiredSpec::default()).unwrap();
+        ctrl.assert_exclusive_shutdown_lock_gate("p");
+        assert!(hw.st.lock().unwrap().targets[0].active);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn exclusive_display_transitions_restore_suspended_and_respect_privacy() {
+        let hw = FakeHw::new_with_physicals(true);
+        let (mgr, dir) = make_fake_manager(hw.clone(), "exclusive_display");
+        let initial = mgr.add_remote("p", "P", DisplayKind::Temporary, 1920, 1080, 60, 100).unwrap();
+        let mut spec = DesiredSpec::default();
+        mgr.set_exclusive_display(true, "p", "P", spec).unwrap();
+        assert_eq!(mgr.list().len(), 1);
+        assert_eq!(mgr.list()[0].slot, 0);
+        assert!(!hw.st.lock().unwrap().targets[0].active);
+        spec.hz = 120;
+        mgr.set_exclusive_display(true, "p", "P", spec).unwrap();
+        assert_eq!(mgr.exclusive_display_state().unwrap().1, spec);
+        mgr.set_physical_privacy(true, "p", "P", spec).unwrap();
+        for on in [false, true] { assert!(mgr.set_exclusive_display(on, "p", "P", spec).is_err()); }
+        mgr.set_physical_privacy(false, "p", "P", spec).unwrap();
+        assert!(mgr.is_exclusive_display_active());
+        assert!(!hw.st.lock().unwrap().targets[0].active);
+        mgr.exit_exclusive_display_local().unwrap();
+        assert!(hw.st.lock().unwrap().targets[0].active);
+        assert_eq!(mgr.list()[0].id, initial.id);
+        mgr.set_exclusive_display(true, "p", "P", spec).unwrap();
+        mgr.set_exclusive_display(false, "p", "P", spec).unwrap();
+        assert_eq!(mgr.list()[0].id, initial.id);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

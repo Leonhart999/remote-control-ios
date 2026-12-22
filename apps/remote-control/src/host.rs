@@ -429,6 +429,10 @@ pub async fn session(
         if idle && deferred { privacy.restore_dpi_if_idle(); }
         let Some(lock_on_disconnect) = disconnect else { return };
         if peer_has_desktop(&peer_id) { return; }
+        #[cfg(windows)]
+        if let Err(e) = privacy.disconnect_exclusive(&peer_id) {
+            log!("exclusive display: disconnect restore failed: {e:#}");
+        }
         if privacy.is_active() {
             privacy.on_peer_disconnected(&peer_id, disconnect_grace);
         } else if allow_privacy && lock_on_disconnect {
@@ -1693,13 +1697,25 @@ fn normalize_ime_up(msg: Msg) -> (Msg, Option<u32>) {
     }
 }
 
+fn exclusive_state(vd: Option<&VirtualDisplayManager>, allowed: bool, error: String) -> Msg {
+    #[cfg(windows)]
+    let state = vd.and_then(VirtualDisplayManager::exclusive_display_state).map(|(id, s)| {
+        (id, VdisplaySpec { width: s.width, height: s.height, hz: s.hz, dpi_percent: s.dpi_percent })
+    });
+    #[cfg(not(windows))]
+    let state: Option<(String,VdisplaySpec)> = { let _ = vd; None };
+    let on = state.is_some();
+    let (display_id,spec) = state.unwrap_or_default();
+    Msg::ExclusiveDisplayState { on, display_id, spec, allowed, error }
+}
+
 // Default-deny new control messages for a view-only session. Host maintenance
 // additionally requires this host's "My devices" grant, never a client claim.
 fn host_message_allowed(msg: &Msg, read_only: bool, allow_privacy: bool) -> bool {
     match msg {
         Msg::VirtualDisplayCreate { .. } | Msg::VirtualDisplayClose { .. } | Msg::VirtualDisplayDriverInstall
         | Msg::SetMonitorDpi { .. } | Msg::GamepadDriverInstall | Msg::SetPrivacyScreen { .. }
-        | Msg::Unlock { .. } => !read_only && allow_privacy,
+        | Msg::SetExclusiveDisplay { .. } | Msg::Unlock { .. } => !read_only && allow_privacy,
         Msg::Ping { .. } | Msg::NeedKey { .. } | Msg::KeyReady { .. } | Msg::PathEpoch { .. } | Msg::SetCodec { .. } | Msg::Quality(_) | Msg::Throttle { .. } | Msg::SelectMonitor { .. } => true,
         _ => !read_only,
     }
@@ -1947,6 +1963,26 @@ async fn display_op_worker(
                             }
                         }
                     }
+                }
+            }
+            Msg::SetExclusiveDisplay { on, spec } if shared_services => {
+                #[cfg(windows)]
+                {
+                    let (p, peer, name, state) = (privacy.clone(), peer_id.to_owned(), peer_name.to_owned(), sh.clone());
+                    let (result, roster) = tokio::task::spawn_blocking(move || {
+                        let result = p.set_exclusive_display(on,&peer,&name,crate::vdisplay::DesiredSpec {
+                            width: spec.width, height: spec.height, hz: spec.hz, dpi_percent: spec.dpi_percent
+                        });
+                        let roster = result.as_ref().ok().map(|_| crate::monitors::refresh_after_change(&state.monitors));
+                        (result, roster)
+                    }).await?;
+                    if let Some(roster) = roster { wtx.send(roster)?; sh.notify_wake(); notify_detached_monitors_changed(); }
+                    wtx.send(exclusive_state(vdisplay, true, result.err().map(|e| format!("{e:#}")).unwrap_or_default()))?;
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    let _ = (on,spec);
+                    wtx.send(exclusive_state(None, false, crate::i18n::tr("macOS 不支持独占显示", "Exclusive display is not supported on macOS").into()))?;
                 }
             }
             Msg::SetPrivacyScreen { on, prefer_physical } if shared_services => {
@@ -2458,6 +2494,7 @@ async fn control_loop(
                 "Only a writable connection from My Devices can change system settings",
             );
             let reply = match msg {
+                Msg::SetExclusiveDisplay { .. } => exclusive_state(vdisplay, false, error.into()),
                 Msg::GamepadDriverInstall => Msg::GamepadDriverStatus {
                     status: crate::proto::GDRIVER_FAILED, error: error.into(),
                 },
@@ -2482,7 +2519,7 @@ async fn control_loop(
             continue;
         }
         if matches!(msg, Msg::VirtualDisplayCreate { .. } | Msg::VirtualDisplayClose { .. }
-            | Msg::VirtualDisplayDriverInstall | Msg::SetPrivacyScreen { .. } | Msg::SetMonitorDpi { .. }
+            | Msg::VirtualDisplayDriverInstall | Msg::SetPrivacyScreen { .. } | Msg::SetExclusiveDisplay { .. } | Msg::SetMonitorDpi { .. }
             | Msg::SelectMonitor { .. })
             || (!cfg!(target_os = "macos") && matches!(msg, Msg::SendSas))
         {
@@ -3191,6 +3228,7 @@ mod tests {
             Msg::SetMonitorDpi { monitor_id: "a".into(), dpi_percent: 125 },
             Msg::GamepadDriverInstall,
             Msg::SetPrivacyScreen { on: false, prefer_physical: false },
+            Msg::SetExclusiveDisplay { on: true, spec: Default::default() },
             Msg::Unlock { secret: String::new(), is_pin: true, auto: true },
         ] {
             for (ro, grant) in [(false, false), (true, false), (true, true), (false, true)] {

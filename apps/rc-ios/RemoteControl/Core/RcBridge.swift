@@ -171,6 +171,14 @@ final class RcBridge {
             let message = RcBridge.str(error)
             RcBridge.sessionMain(ctx, token: token) { $0.onGamepadDriverStatus(Int(status), error: message) }
         }
+        rc_set_exclusive_display_callback { ctx, token, supported, on, id, w, h, hz, dpi, allowed, error in
+            let displayID = id.map { String(cString: $0) }
+            let message = RcBridge.str(error)
+            let spec = VirtualDisplaySpec(width: Int(w), height: Int(h), hz: Int(hz))
+            RcBridge.sessionMain(ctx, token: token) {
+                $0.onExclusiveDisplay(supported: supported, on: on, id: displayID, spec: spec, dpi: dpi, allowed: allowed, error: message)
+            }
+        }
         let err = RcBridge.take(rc_init(filesDir, deviceName, cb))
         return err.isEmpty ? nil : err
     }
@@ -286,6 +294,11 @@ final class RcBridge {
 
     func closeVirtualDisplay(_ id: String) { rc_close_virtual_display(id) }
     func installVirtualDisplayDriver() { rc_install_virtual_display_driver() }
+    func setExclusiveDisplay(on: Bool, spec: VirtualDisplaySpec, dpi: UInt16, token: UInt64) {
+        guard !on || spec.isValid else { return }
+        rc_set_exclusive_display(token, on, UInt16(clamping: spec.width), UInt16(clamping: spec.height), UInt16(clamping: spec.hz), dpi)
+    }
+
     func setPrivacyScreen(_ on: Bool) { rc_set_privacy_screen(on) }
     func setAutoPrivacy(id: String, on: Bool) { rc_set_auto_privacy(id, on) }
     func setPrivacyOverlay(id: String, overlay: Bool) { rc_set_privacy_overlay(id, overlay) }

@@ -1462,6 +1462,21 @@ pub(super) fn monitor_menu_layout_inner_with_dc(
         }
     }
 
+    if look.exclusive_display_supported && look.privacy_allowed && look.input && !is_detached {
+        let label = if look.exclusive_display_on { tr("退出超级屏", "Exit Super Display") }
+            else { tr("切换使用超级屏", "Switch to Super Display") };
+        for (action, text) in [(MonAction::SetExclusive(!look.exclusive_display_on), label),
+            (MonAction::UpdateExclusive, tr("应用当前显示器分辨率和刷新率", "Apply current monitor resolution and Hz"))] {
+            if action == MonAction::UpdateExclusive && !look.exclusive_display_on { continue; }
+            let h = px(32);
+            elems.push(MonElem::Button {
+                r: rect(pad, y, w - pad, y + h), radius: px(6), text: text.into(), action,
+                style: BtnStyle::Chip, active: false, disabled: false, font: MonFont::Small,
+            });
+            y += h + px(3);
+        }
+    }
+
     // Other displays' open windows: click an individual app to pull it onto the current display.
     append_other_windows(c, fonts, &mut elems, px, pal, pad, w, &mut y, look, &row_names, is_detached);
 

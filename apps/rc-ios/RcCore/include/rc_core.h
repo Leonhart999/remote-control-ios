@@ -168,6 +168,11 @@ void rc_create_virtual_display(const char *id_hex, bool follow_controller, int32
                                int32_t hz, bool mark_has_auto, bool is_auto_kind);
 void rc_close_virtual_display(const char *id);
 void rc_install_virtual_display_driver(void);
+/// display_id is NULL for capability-only notifications. Strings are borrowed for the call.
+typedef void (*RcExclusiveDisplayCallback)(void *ctx, uint64_t session_token, bool supported, bool on,
+    const char *display_id, uint16_t width, uint16_t height, uint16_t hz, uint16_t dpi_percent, bool allowed, const char *error);
+void rc_set_exclusive_display_callback(RcExclusiveDisplayCallback callback);
+void rc_set_exclusive_display(uint64_t session_token, bool on, uint16_t width, uint16_t height, uint16_t hz, uint16_t dpi_percent);
 void rc_set_privacy_screen(bool on);
 void rc_set_auto_privacy(const char *id_hex, bool on);
 void rc_set_privacy_overlay(const char *id_hex, bool overlay);

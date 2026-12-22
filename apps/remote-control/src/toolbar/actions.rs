@@ -706,6 +706,22 @@ pub(super) fn run_mon_action(st: &mut State, action: MonAction) -> Option<usize>
             window::clear_vdisplay_error();
             window::clear_privacy_error();
         }
+        MonAction::SetExclusive(_) | MonAction::UpdateExclusive => {
+            let state = window::exclusive_display();
+            if !window::input() || window::detached() || !window::privacy_allowed()
+                || !quality::current().exclusive_display_supported() || !state.privacy_confirmed || state.allowed == Some(false) {
+                return None;
+            }
+            let on = match action {
+                MonAction::SetExclusive(on) if on != state.on => on,
+                MonAction::UpdateExclusive if state.on => true,
+                _ => return None,
+            };
+            let spec = if on { quality::follow_vdisplay_spec() } else { Default::default() };
+            if !window::try_send_ctrl(Msg::SetExclusiveDisplay { on, spec }) {
+                window::set_vdisplay_error(tr("连接已更改，未发送超级屏请求", "Connection changed; Super Display request not sent").into());
+            }
+        }
         MonAction::TogglePrivacy => {
             if !window::privacy_allowed() {
                 return None;

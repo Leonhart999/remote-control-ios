@@ -48,6 +48,33 @@ struct SessionMonitorSection: View {
                     }
                 }
                 if !model.hostMac {
+                    if model.exclusiveDisplaySupported {
+                        Button(model.exclusiveDisplayOn ? model.tr("退出超级屏", "Exit Super Display") : model.tr("超级屏", "Super Display")) {
+                            model.setExclusiveDisplay(on: !model.exclusiveDisplayOn, spec: model.followingControllerSpec)
+                        }
+                        .disabled(!model.canSetExclusiveDisplay)
+                        if model.exclusiveDisplayOn, let active = model.exclusiveDisplaySpec {
+                            Menu(model.tr("分辨率与刷新率", "Resolution and refresh rate")) {
+                                Button(model.tr("跟随控制端", "Match this device")) {
+                                    model.setExclusiveDisplay(on: true, spec: model.followingControllerSpec)
+                                }
+                                ForEach([1280, 1920, 2560, 3840], id: \.self) { width in
+                                    Button("\(width) × \(width * 9 / 16)") {
+                                        model.setExclusiveDisplay(on: true, spec: VirtualDisplaySpec(width: width, height: width * 9 / 16, hz: active.hz))
+                                    }
+                                }
+                                ForEach([60, 90, 120, 144, 240], id: \.self) { hz in
+                                    Button("\(hz) Hz") {
+                                        model.setExclusiveDisplay(on: true, spec: VirtualDisplaySpec(width: active.width, height: active.height, hz: hz))
+                                    }
+                                }
+                            }
+                            .disabled(!model.canSetExclusiveDisplay)
+                        }
+                        if !model.exclusiveDisplayError.isEmpty {
+                            Text(model.exclusiveDisplayError).font(.footnote).foregroundStyle(.red)
+                        }
+                    }
                     Button(action: onCreate) {
                         Label("新建虚拟屏", systemImage: "plus.rectangle")
                     }
