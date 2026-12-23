@@ -682,7 +682,7 @@ impl App {
                 InstallPhase::Installed => (
                     Some(easytier_status_badge(status_text, true, &c)),
                     if status_text.is_empty() { intro } else { status_text },
-                    156.0,
+                    140.0,
                 ),
             };
 
@@ -720,28 +720,7 @@ impl App {
                     Btn::new(label).busy().enabled(false).height(30.0).show(ui);
                 }
                 InstallPhase::Installed => {
-                    ui.spacing_mut().item_spacing.x = 10.0;
-                    // Item 右侧为 right_to_left 排布：先画开关放最右，再画展开胶囊放其左。
-                    if switch(ui, &mut editor.room.enabled, true, "EasyTier").changed() {
-                        editor.qr = None;
-                        if editor.room.enabled
-                            && (editor.room.room_name.trim().is_empty() || editor.room.room_secret.trim().is_empty())
-                        {
-                            editor.room.enabled = false;
-                            editor.expanded = true;
-                            toast_msg = Some((
-                                Tone::Warn,
-                                tr("请先填写房间名和密码，再点击保存并应用", "Enter room name and password, then click Save and apply").into(),
-                            ));
-                        } else if !super::backend::PREVIEW {
-                            editor.sync_peers();
-                            if let Ok(json) = serde_json::to_string(&editor.room) {
-                                editor.dirty = false;
-                                editor.pending_save_at = Some(Instant::now());
-                                save_json = Some(json);
-                            }
-                        }
-                    }
+                    ui.spacing_mut().item_spacing.x = 8.0;
                     if expand_pill_btn(ui, editor.expanded).clicked() {
                         editor.expanded = !editor.expanded;
                         if !editor.expanded {
@@ -780,6 +759,31 @@ impl App {
 
             // 点击展开后滑落淡入完整配置与卸载按钮。
             reveal(ui, Id::new("et-drawer"), editor.expanded, 0.0, |ui| {
+                Item::new(Lead::Icon(ic::POWER), tr("启用 EasyTier", "Enable EasyTier"))
+                    .desc(tr("开启后按下方房间配置自动组网并发现跨网设备", "Join the mesh room below for cross-network discovery"))
+                    .sub()
+                    .show(ui, |ui| {
+                        if switch(ui, &mut editor.room.enabled, true, "EasyTier").changed() {
+                            editor.qr = None;
+                            if editor.room.enabled
+                                && (editor.room.room_name.trim().is_empty() || editor.room.room_secret.trim().is_empty())
+                            {
+                                editor.room.enabled = false;
+                                toast_msg = Some((
+                                    Tone::Warn,
+                                    tr("请先填写房间名和密码，再点击保存并应用", "Enter room name and password, then click Save and apply").into(),
+                                ));
+                            } else if !super::backend::PREVIEW {
+                                editor.sync_peers();
+                                if let Ok(json) = serde_json::to_string(&editor.room) {
+                                    editor.dirty = false;
+                                    editor.pending_save_at = Some(Instant::now());
+                                    save_json = Some(json);
+                                }
+                            }
+                        }
+                    });
+
                 Item::new(Lead::Icon(ic::LINK), tr("房间名", "Room name"))
                     .desc(tr("相同房间名与密码的设备会自动互相发现", "Devices sharing the same room name and password discover each other"))
                     .sub()
@@ -1923,7 +1927,7 @@ impl App {
             let right_w = match (busy, status) {
                 (Some(_), _) | (None, None) => 124.0,
                 (None, Some(BlurMyShellStatus::NotInstalled)) => 136.0,
-                (None, Some(BlurMyShellStatus::InstalledInactive | BlurMyShellStatus::Active)) => 156.0,
+                (None, Some(BlurMyShellStatus::InstalledInactive | BlurMyShellStatus::Active)) => 140.0,
             };
 
             let mut item = Item::new(Lead::Icon(ic::BRUSH), "Blur my Shell")
@@ -1961,11 +1965,7 @@ impl App {
                     }
                 }
                 (None, Some(BlurMyShellStatus::InstalledInactive | BlurMyShellStatus::Active)) => {
-                    ui.spacing_mut().item_spacing.x = 10.0;
-                    let mut on = status == Some(BlurMyShellStatus::Active);
-                    if switch(ui, &mut on, true, "Blur my Shell").changed() {
-                        act = Some(if on { BlurAct::Enable } else { BlurAct::Disable });
-                    }
+                    ui.spacing_mut().item_spacing.x = 8.0;
                     if expand_pill_btn(ui, self.blur_my_shell.expanded).clicked() {
                         self.blur_my_shell.expanded = !self.blur_my_shell.expanded;
                     }
@@ -2000,6 +2000,20 @@ impl App {
             }
 
             reveal(ui, Id::new("bms-drawer"), self.blur_my_shell.expanded, 0.0, |ui| {
+                Item::new(Lead::Icon(ic::POWER), tr("启用实时毛玻璃", "Enable Live Blur"))
+                    .desc(tr(
+                        "开启后在窗口背后启用 Blur my Shell 实时模糊（Acrylic）",
+                        "Enable Blur my Shell translucent Acrylic blur behind the window",
+                    ))
+                    .sub()
+                    .enabled(busy.is_none())
+                    .show(ui, |ui| {
+                        let mut on = status == Some(BlurMyShellStatus::Active);
+                        if switch(ui, &mut on, busy.is_none(), "Blur my Shell").changed() {
+                            act = Some(if on { BlurAct::Enable } else { BlurAct::Disable });
+                        }
+                    });
+
                 drawer_bar(ui, |ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     if Btn::new(tr("扩展设置", "Extension Settings"))
