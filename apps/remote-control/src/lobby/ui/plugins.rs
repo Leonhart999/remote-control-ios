@@ -1697,7 +1697,10 @@ impl App {
             }
             item.show(ui, |ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
-                // right_to_left: 最右侧放主操作按钮，左侧放展开胶囊。
+                // right_to_left: 最右侧固定放展开胶囊，左侧放主操作按钮，与上方插件卡片对齐。
+                if expand_pill_btn(ui, self.ai_skill_expanded).clicked() {
+                    self.ai_skill_expanded = !self.ai_skill_expanded;
+                }
                 match agg {
                     SkillState::NotInstalled => {
                         if Btn::new(tr("安装", "Install")).look(Look::Primary).height(30.0).show(ui).clicked() {
@@ -1710,9 +1713,6 @@ impl App {
                         }
                     }
                     SkillState::Installed => {}
-                }
-                if expand_pill_btn(ui, self.ai_skill_expanded).clicked() {
-                    self.ai_skill_expanded = !self.ai_skill_expanded;
                 }
             });
 
