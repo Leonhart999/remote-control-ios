@@ -484,73 +484,21 @@ html[data-form="ipad"] #layerHub, html[data-form="iphone"][data-orient="landscap
 .dock-dot { width: 4px; height: 4px; border-radius: 50%; background: var(--label); opacity: .32; transition: opacity .2s; }
 .dock-tile-btn.selected .dock-dot { opacity: .95; }
 
-/* Layer 3: Fullscreen SessionView */
+/* Layer 3: Fullscreen SessionView (reuses Android desktop .pc renderer + iOS UI chrome) */
 #layerFullscreen { background: #000; overflow: hidden; }
-.remote-viewport { position: absolute; inset: 0; overflow: hidden; display: grid; place-items: center; touch-action: none; }
-.remote-stage { position: relative; width: 100%; height: 100%; transform-origin: center center; transition: transform .18s var(--quick); overflow: hidden; }
+.remote-viewport { position: absolute; inset: 0; overflow: hidden; background: #000; touch-action: none; }
+.remote-stage { position: absolute; inset: 0; transform-origin: 50% 50%; transition: transform .18s var(--quick); overflow: hidden; }
 .remote-stage.panning { transition: none; }
-.desktop-bg { position: absolute; inset: 0; background-size: cover; background-position: center; }
-html[data-host-os="win"] .desktop-bg {
-  background-color: #06132b;
-  background-image: var(--wp-bloom-dark);
-}
-html[data-host-os="mac"] .desktop-bg {
-  background:
-    radial-gradient(ellipse 85% 70% at 22% 18%, rgba(74, 158, 255, .82), transparent 62%),
-    radial-gradient(ellipse 75% 65% at 82% 24%, rgba(255, 118, 168, .72), transparent 60%),
-    radial-gradient(ellipse 90% 75% at 52% 88%, rgba(255, 168, 76, .68), transparent 64%),
-    linear-gradient(155deg, #0d1b3e 0%, #1d2c5e 42%, #3a2359 74%, #181c36 100%);
-}
-
-.mac-menubar { position: absolute; top: 0; left: 0; right: 0; height: 24px; z-index: 12; background: rgba(20, 22, 30, .52); backdrop-filter: blur(16px); border-bottom: .5px solid rgba(255, 255, 255, .12); display: none; align-items: center; justify-content: space-between; padding: 0 12px; font-size: 11px; font-weight: 560; color: rgba(255, 255, 255, .94); }
-html[data-host-os="mac"] .mac-menubar { display: flex; }
-.mac-mb-left, .mac-mb-right { display: flex; align-items: center; gap: 11px; }
-
-#remoteWindowsRoot { position: absolute; inset: 0; z-index: 5; }
-.remote-win { position: absolute; border-radius: 10px; overflow: hidden; background: rgba(26, 28, 36, .95); border: 1px solid rgba(255, 255, 255, .14); box-shadow: 0 18px 46px rgba(0, 0, 0, .54); display: flex; flex-direction: column; color: rgba(255, 255, 255, .92); min-width: 200px; min-height: 130px; }
-.remote-win.hidden-win { display: none; }
-.remote-win.active-win { border-color: rgba(10, 132, 255, .62); box-shadow: 0 22px 54px rgba(0, 0, 0, .68); }
-.rwin-bar { height: 30px; padding: 0 10px; flex: none; background: rgba(255, 255, 255, .05); border-bottom: 1px solid rgba(255, 255, 255, .08); display: flex; align-items: center; justify-content: space-between; gap: 8px; cursor: move; font-size: 11.5px; font-weight: 560; }
-.rwin-title { display: flex; align-items: center; gap: 6px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.win-ctrls { display: flex; align-items: center; gap: 4px; }
-.win-ctrl-btn { width: 22px; height: 20px; border-radius: 5px; display: grid; place-items: center; color: rgba(255, 255, 255, .74); font-size: 11px; }
-.win-ctrl-btn:hover { background: rgba(255, 255, 255, .12); }
-.win-ctrl-btn.close:hover { background: #E81123; color: #fff; }
-.mac-lights { display: none; align-items: center; gap: 6px; }
-.mac-light { width: 10px; height: 10px; border-radius: 50%; cursor: pointer; }
-.mac-light.r { background: #FF5F56; } .mac-light.y { background: #FFBD2E; } .mac-light.g { background: #27C93F; }
-html[data-host-os="mac"] .win-ctrls { display: none; }
-html[data-host-os="mac"] .mac-lights { display: flex; }
-
-.rwin-body { flex: 1; padding: 10px; overflow: auto; font-size: 11.5px; line-height: 1.5; }
-.code-line { display: flex; gap: 10px; font-family: var(--mono); font-size: 11px; white-space: pre; }
-.code-ln { color: rgba(255, 255, 255, .32); min-width: 18px; text-align: right; }
-.kw { color: #C586C0; } .fn { color: #DCDCAA; } .str { color: #CE9178; } .ty { color: #4EC9B0; } .cm { color: #6A9955; }
-.notepad-area { width: 100%; height: 100%; min-height: 92px; resize: none; background: transparent; border: none; outline: none; color: rgba(255, 255, 255, .94); font-family: var(--mono); font-size: 11.5px; line-height: 1.55; user-select: text; }
-.term-lines { font-family: var(--mono); font-size: 11px; line-height: 1.5; color: #d6e2ff; }
-.term-prompt { color: #30D158; }
-
-.win-taskbar { position: absolute; bottom: 0; left: 0; right: 0; height: 38px; z-index: 15; background: rgba(20, 24, 34, .78); backdrop-filter: blur(20px); border-top: 1px solid rgba(255, 255, 255, .10); display: flex; align-items: center; justify-content: center; gap: 6px; padding: 0 12px; }
-html[data-host-os="mac"] .win-taskbar { display: none; }
-.tb-ico { width: 28px; height: 28px; border-radius: 6px; display: grid; place-items: center; color: #fff; font-size: 11px; font-weight: 700; }
-.tb-ico.active { background: rgba(255, 255, 255, .16); box-shadow: inset 0 -2px 0 var(--accent); }
-.tb-tray { position: absolute; right: 12px; font-size: 10.5px; color: rgba(255, 255, 255, .82); display: flex; align-items: center; gap: 8px; }
-.win-start-flyout { position: absolute; bottom: 46px; left: 50%; transform: translateX(-50%) scale(.96); width: 260px; padding: 14px; border-radius: 12px; z-index: 18; background: rgba(28, 32, 44, .92); backdrop-filter: blur(24px); border: 1px solid rgba(255, 255, 255, .14); box-shadow: 0 18px 44px rgba(0, 0, 0, .62); opacity: 0; pointer-events: none; transition: opacity .18s, transform .18s var(--quick); }
-.win-start-flyout.open { opacity: 1; pointer-events: auto; transform: translateX(-50%) scale(1); }
-.start-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin-top: 8px; }
-.start-app { display: flex; flex-direction: column; align-items: center; gap: 4px; padding: 6px 4px; border-radius: 8px; font-size: 10px; color: rgba(255, 255, 255, .88); }
-
-.mac-dock { position: absolute; bottom: 8px; left: 50%; transform: translateX(-50%); z-index: 15; display: none; align-items: center; gap: 7px; padding: 5px 9px; border-radius: 15px; background: rgba(255, 255, 255, .16); backdrop-filter: blur(22px); border: .75px solid rgba(255, 255, 255, .24); }
-html[data-host-os="mac"] .mac-dock { display: flex; }
-.mac-dock-app { width: 30px; height: 30px; border-radius: 8px; display: grid; place-items: center; color: #fff; font-size: 11px; font-weight: 700; transition: transform .18s var(--quick); }
-.mac-dock-app:hover { transform: translateY(-4px) scale(1.14); }
+.remote-pc-fit { position: absolute; left: 0; top: 0; transform-origin: 0 0; pointer-events: auto; }
+.remote-pc-fit .pc [data-pc] { cursor: pointer; }
+.remote-cursor-wrap { position: absolute; left: 0; top: 0; transform-origin: 0 0; pointer-events: none; z-index: 50; }
 
 .remote-ctx { position: absolute; z-index: 25; min-width: 156px; padding: 5px; border-radius: 10px; background: rgba(30, 32, 42, .94); backdrop-filter: blur(18px); border: 1px solid rgba(255, 255, 255, .15); box-shadow: 0 14px 34px rgba(0, 0, 0, .58); display: none; flex-direction: column; gap: 2px; }
 .remote-ctx.open { display: flex; }
 .remote-ctx button { text-align: left; padding: 6px 10px; border-radius: 6px; font-size: 12px; color: rgba(255, 255, 255, .92); }
 .remote-ctx button:hover { background: var(--accent); color: #fff; }
 
-.remote-cursor { position: absolute; left: 50%; top: 50%; z-index: 28; width: 20px; height: 22px; pointer-events: none; filter: drop-shadow(0 2px 4px rgba(0, 0, 0, .65)); transform: translate(-2px, -2px); }
+.remote-cursor { display: block; width: 20px; height: 22px; pointer-events: none; filter: drop-shadow(0 2px 4px rgba(0, 0, 0, .65)); transform: translate(-2px, -2px); }
 .click-ripple { position: absolute; z-index: 27; width: 32px; height: 32px; border-radius: 50%; border: 2px solid var(--accent); pointer-events: none; transform: translate(-50%, -50%) scale(.3); opacity: .95; animation: rippleOut .45s ease-out forwards; }
 .click-ripple.right { border-color: var(--orange); }
 @keyframes rippleOut { to { transform: translate(-50%, -50%) scale(1.65); opacity: 0; } }
@@ -1333,44 +1281,13 @@ html[data-os="ios26"] :is(
         <section class="layer" id="layerFullscreen" aria-label="Fullscreen Remote Session">
           <div class="remote-viewport" id="remoteViewport">
             <div class="remote-stage" id="remoteStage">
-              <div class="desktop-bg"></div>
-              <div class="mac-menubar">
-                <div class="mac-mb-left"><strong style="font-size:13px"></strong><strong id="macActiveAppMenu">Finder</strong><span>File</span><span>Edit</span><span>View</span><span>Window</span></div>
-                <div class="mac-mb-right tabnums"><span>100%</span><span>Tue 9:41 AM</span></div>
-              </div>
-              <div id="remoteWindowsRoot"></div>
-              <div class="win-taskbar" id="winTaskbar">
-                <button type="button" class="tb-ico" id="btnWinStart" style="background:rgba(10,132,255,.28);color:#60CDFF" title="Start">⊞</button>
-                <button type="button" class="tb-ico" data-rwin="vscode" style="background:#007ACC">VS</button>
-                <button type="button" class="tb-ico" data-rwin="term" style="background:#262A34">&gt;_</button>
-                <button type="button" class="tb-ico" data-rwin="notes" style="background:#2D6CDF">Aa</button>
-                <button type="button" class="tb-ico" data-rwin="files" style="background:#D99B26">F</button>
-                <div class="tb-tray tabnums"><span id="winTrayPrivacy" style="display:none;color:#60CDFF">隐私屏</span><span>中</span><span>09:41</span></div>
-              </div>
-              <div class="win-start-flyout" id="winStartFlyout">
-                <div style="font-size:11px;font-weight:650;opacity:.75">Pinned</div>
-                <div class="start-grid">
-                  <button type="button" class="start-app" data-start-open="vscode"><span class="tb-ico" style="background:#007ACC">VS</span><span>VS Code</span></button>
-                  <button type="button" class="start-app" data-start-open="term"><span class="tb-ico" style="background:#262A34">&gt;_</span><span>Terminal</span></button>
-                  <button type="button" class="start-app" data-start-open="notes"><span class="tb-ico" style="background:#2D6CDF">Aa</span><span>Notepad</span></button>
-                  <button type="button" class="start-app" data-start-open="files"><span class="tb-ico" style="background:#D99B26">F</span><span>Explorer</span></button>
-                </div>
-              </div>
-              <div class="mac-dock" id="macDock">
-                <button type="button" class="mac-dock-app" data-rwin="files" style="background:linear-gradient(135deg,#38A2FF,#1A6CE8)">Fi</button>
-                <button type="button" class="mac-dock-app" data-rwin="vscode" style="background:linear-gradient(135deg,#008CE6,#005BA1)">VS</button>
-                <button type="button" class="mac-dock-app" data-rwin="term" style="background:linear-gradient(135deg,#2E323D,#14161B)">&gt;_</button>
-                <button type="button" class="mac-dock-app" data-rwin="notes" style="background:linear-gradient(135deg,#FFD60A,#F59E0B);color:#111">Nt</button>
-              </div>
+              <div class="remote-pc-fit" id="remotePcFit"></div>
               <div class="remote-ctx" id="remoteCtx">
                 <button type="button" data-ctx="term" id="ctxOpenTerm">打开终端</button>
                 <button type="button" data-ctx="paste" id="ctxPaste">粘贴剪贴板</button>
                 <button type="button" data-ctx="files" id="ctxSendFile">发送文件到此电脑…</button>
                 <button type="button" data-ctx="refresh" id="ctxRefresh">刷新桌面</button>
               </div>
-              <svg class="remote-cursor" id="remoteCursor" viewBox="0 0 20 22">
-                <path d="M2 1.5L16.5 12.2L9.8 13.1L12.8 19.6L10.3 20.8L7.3 14.3L2.5 18.2Z" fill="#FFFFFF" stroke="#000000" stroke-width="1.5" stroke-linejoin="round"/>
-              </svg>
             </div>
             <canvas class="pencil-canvas" id="pencilCanvas"></canvas>
             <svg class="pencil-hover" id="pencilHover" viewBox="0 0 28 28"></svg>
@@ -1981,7 +1898,7 @@ html[data-os="ios26"] :is(
     closeIosPickerMenu(false);
     state.orient = state.orient === 'portrait' ? 'landscape' : 'portrait';
     document.documentElement.setAttribute('data-orient', state.orient);
-    fitDeviceScale(); renderHub(); renderKeyBar();
+    fitDeviceScale(); renderHub(); renderRemoteDesktop(); renderKeyBar();
   }
   function setOsStyle(os) {
     state.osStyle = os === 'ios18' ? 'ios18' : 'ios26';
@@ -2046,7 +1963,7 @@ html[data-os="ios26"] :is(
     $('layerHub').classList.toggle('active', layer === 'hub');
     $('layerFullscreen').classList.toggle('active', layer === 'fullscreen');
     if (layer === 'hub') { renderHub(); }
-    if (layer === 'fullscreen') { state.pip = false; $('pipWindow').classList.remove('open'); wakeToolbar(); resizePencilCanvas(); }
+    if (layer === 'fullscreen') { state.pip = false; $('pipWindow').classList.remove('open'); renderRemoteDesktop(); wakeToolbar(); resizePencilCanvas(); }
     positionRememberBanner();
     emitState();
   }
@@ -2465,7 +2382,7 @@ html[data-os="ios26"] :is(
     });
     const shown = visible.slice(0, 2);
     const top = shown[0];
-    let h = `<div class="pc ${mac ? 'mac' : ''}" style="width:${PW}px;height:${PH}px"><div class="wp" style="background-image:var(--${wp})"></div>`;
+    let h = `<div class="pc ${mac ? 'mac' : ''}" data-pc="desk" style="width:${PW}px;height:${PH}px"><div class="wp" style="background-image:var(--${wp})"></div>`;
     if (mac) {
       const items = state.lang === 'en' ? ['File', 'Edit', 'View', 'Window', 'Help'] : ['文件', '编辑', '显示', '窗口', '帮助'];
       h += `<div class="mac-mbar"><b>${escapeHtml(top ? top.app : 'Finder')}</b>${items.map(x => `<span>${x}</span>`).join('')}<span class="sp"></span><div class="mr"><span>100%</span><span>Wi-Fi</span><span>09:41</span></div></div>`;
@@ -2481,15 +2398,15 @@ html[data-os="ios26"] :is(
         if (mac) { y = Math.max(36, y + 26); hh = Math.min(hh, PH - y - 78); if (x === 0 && ww === PW) { x = 36; ww = PW - 72; } }
         const isMax = false;
         const macLights = mac ? '<div class="pc-mac-lights"><i class="r"></i><i class="y"></i><i class="g"></i></div>' : '';
-        h += `<div class="wnd ${isMax ? 'max' : ''}" style="left:${x}px;top:${y}px;width:${ww}px;height:${hh}px">${macLights}${pcWinBodyHtml(w, dev)}</div>`;
+        h += `<div class="wnd ${isMax ? 'max' : ''}" data-pc="win:${w.id}" style="left:${x}px;top:${y}px;width:${ww}px;height:${hh}px">${macLights}${pcWinBodyHtml(w, dev)}</div>`;
       });
     }
     if (mac) {
       const dockApps = [['files', '#1e88e5', PC_OSI.explorer], ['chrome', '#ffffff', PC_OSI.chrome], ['vscode', '#1e293b', PC_OSI.code], ['term', '#18181b', PC_OSI.term], ['notes', '#edf4ff', PC_OSI.doc]];
-      h += `<div class="pc-mac-dock">${dockApps.map(([id, bg, svg]) => `<div class="di ${top && top.id === id ? 'on' : ''}" style="background:${bg}">${svg}</div>`).join('')}<span class="ddv"></span><div class="di" style="background:rgba(255,255,255,.16)">${PC_OSI.bin}</div></div>`;
+      h += `<div class="pc-mac-dock">${dockApps.map(([id, bg, svg]) => `<div class="di ${top && top.id === id ? 'on' : ''}" data-pc="task:${id}" style="background:${bg}">${svg}</div>`).join('')}<span class="ddv"></span><div class="di" style="background:rgba(255,255,255,.16)">${PC_OSI.bin}</div></div>`;
     } else {
       const tbApps = [['files', PC_OSI.explorer], ['chrome', PC_OSI.chrome], ['vscode', PC_OSI.code], ['notes', PC_OSI.doc], ['term', PC_OSI.term]];
-      h += `<div class="tb">${monIdx === 0 ? `<div class="wx">${PC_OSI.weather.replace('<svg ', '<svg width="22" height="22" ')}<div>23°C<br><span style="opacity:.7">多云</span></div></div>` : ''}<div class="a pin st">${PC_OSI.start}</div>${monIdx === 0 ? `<div class="srch">${pcOsl('search').replace('<svg ', '<svg width="14" height="14" ')}&nbsp;搜索</div>` : ''}${tbApps.map(([id, svg]) => `<div class="a ${top && top.id === id ? 'on' : ''}">${svg}</div>`).join('')}<div class="clk" style="display:flex;align-items:center;gap:12px">${monIdx === 0 ? `<span style="display:flex;gap:8px;opacity:.9">${['up', 'wifi', 'vol'].map(k => pcOsl(k).replace('<svg ', '<svg width="15" height="15" ')).join('')}</span>` : ''}<div>09:41<br>2026/12/22</div></div></div>`;
+      h += `<div class="tb">${monIdx === 0 ? `<div class="wx">${PC_OSI.weather.replace('<svg ', '<svg width="22" height="22" ')}<div>23°C<br><span style="opacity:.7">多云</span></div></div>` : ''}<div class="a pin st" data-pc="start">${PC_OSI.start}</div>${monIdx === 0 ? `<div class="srch">${pcOsl('search').replace('<svg ', '<svg width="14" height="14" ')}&nbsp;搜索</div>` : ''}${tbApps.map(([id, svg]) => `<div class="a ${top && top.id === id ? 'on' : ''}" data-pc="task:${id}">${svg}</div>`).join('')}<div class="clk" style="display:flex;align-items:center;gap:12px">${monIdx === 0 ? `<span style="display:flex;gap:8px;opacity:.9">${['up', 'wifi', 'vol'].map(k => pcOsl(k).replace('<svg ', '<svg width="15" height="15" ')).join('')}</span>` : ''}<div>09:41<br>2026/12/22</div></div></div>`;
     }
     if (opt.ctl) {
       const nm = escapeHtml(state.deviceName || 'iPad Pro');
@@ -2540,7 +2457,7 @@ html[data-os="ios26"] :is(
     fitEl.style.aspectRatio = `${lay.ratio.toFixed(4)}`;
     fitEl.classList.toggle('ultrawide', monRatio > 2.0);
     fitEl.classList.toggle('inset', isInset);
-    const deskHtml = buildMiniDesktopHtml(dev, mon, monIdx, state.selectedWinId || 'vscode', { ctl: true, width: lay.tvW });
+    const deskHtml = buildMiniDesktopHtml(dev, mon, monIdx, state.selectedWinId || state.activeRemoteWinId || 'notes', { ctl: true, width: lay.tvW });
     fitEl.innerHTML = isInset
       ? `<div style="position:relative;width:100%;height:100%;display:flex;align-items:center;justify-content:center;padding:8px;background:rgba(0,0,0,.38)"><div style="position:relative;aspect-ratio:${mon.w}/${mon.h};max-width:100%;max-height:100%;height:${monRatio < lay.ratio ? '100%' : 'auto'};width:${monRatio >= lay.ratio ? '100%' : 'auto'};border-radius:10px;overflow:hidden;border:1px solid rgba(255,255,255,.16);box-shadow:0 4px 16px rgba(0,0,0,.35)">${deskHtml}</div></div>`
       : deskHtml;
@@ -2578,50 +2495,34 @@ html[data-os="ios26"] :is(
   }
 
   // ==================== Render Layer 3: Remote Desktop & KeyBar ====================
+  let lastRemoteFit = { W: 393, H: 852, PW: 1280, PH: 720, s: 0.307, ox: 0, oy: 315 };
+  function computeRemoteFit(mon) {
+    const vp = $('remoteViewport');
+    const { w: tw, h: th } = getTargetScreenSize();
+    const W = (vp && vp.clientWidth > 40) ? vp.clientWidth : tw;
+    const H = (vp && vp.clientHeight > 40) ? vp.clientHeight : th;
+    const [PW, PH] = pcDimFor(mon);
+    const s = Math.min(W / PW, H / PH);
+    return { W, H, PW, PH, s, ox: (W - PW * s) / 2, oy: (H - PH * s) / 2 };
+  }
   function renderRemoteDesktop() {
     const dev = getActiveDevice();
     const monIdx = dev ? Math.max(0, dev.monitors.findIndex(m => m.id === state.activeMonitorId)) : 0;
-    const mon = dev ? (dev.monitors[monIdx] || dev.monitors[0]) : null;
-    const bgEl = document.querySelector('#remoteStage .desktop-bg');
-    if (bgEl && dev) {
-      if (dev.os === 'mac') {
-        bgEl.style.backgroundImage = '';
-      } else {
-        bgEl.style.backgroundImage = `var(--${pcMonWp(mon, monIdx)})`;
-      }
-    }
-    $('winTrayPrivacy').style.display = state.privacyOn ? 'inline' : 'none';
-    const activeW = state.remoteWindows.find(w => w.id === state.activeRemoteWinId);
-    if (activeW) $('macActiveAppMenu').textContent = activeW.app;
-
-    $('remoteWindowsRoot').innerHTML = state.remoteWindows.map(w => {
-      let body = '';
-      if (w.id === 'vscode') {
-        body = `<div class="vsc" style="background:transparent">${PC_CODE.slice(14, 28).map((l, idx) => `<div class="code-line"><span class="code-ln">${idx + 15}</span><span>${pcHl(l)}</span></div>`).join('')}</div>`;
-      } else if (w.id === 'term') {
-        body = `<div class="term-lines">${state.termLog.map(l => `<div>${escapeHtml(l)}</div>`).join('')}<div><span class="term-prompt">${dev && dev.os === 'mac' ? 'peter@mac %' : 'PS>'}</span> _</div></div>`;
-      } else if (w.id === 'notes') {
-        body = `<textarea class="notepad-area" id="remoteNotepad" spellcheck="false">${escapeHtml(state.notepadText)}</textarea>`;
-      } else if (w.id === 'chrome' || w.id === 'safari') {
-        body = `<div style="display:flex;flex-direction:column;gap:6px;font-size:11px"><div style="padding:5px 8px;border-radius:6px;background:rgba(255,255,255,.06);color:rgba(255,255,255,.78)">🔒 github.com/Peteroooooooo/remote-control</div><div style="display:flex;flex-direction:column;gap:4px"><div style="display:flex;justify-content:space-between;padding:4px 6px;border-radius:5px;background:rgba(255,255,255,.04)"><span>📁 apps</span><span style="opacity:.6">3h</span></div><div style="display:flex;justify-content:space-between;padding:4px 6px;border-radius:5px;background:rgba(255,255,255,.04)"><span>📁 crates</span><span style="opacity:.6">1d</span></div><div style="display:flex;justify-content:space-between;padding:4px 6px;border-radius:5px;background:rgba(255,255,255,.04)"><span>📄 Cargo.toml</span><span style="opacity:.6">v1.3.7</span></div></div></div>`;
-      } else {
-        body = `<div style="display:flex;flex-direction:column;gap:6px;font-size:11px"><div style="padding:6px 8px;border-radius:6px;background:rgba(255,255,255,.06)"><div>Windows (C:)</div><div style="height:5px;border-radius:3px;background:rgba(255,255,255,.12);margin:4px 0"><div style="width:66%;height:100%;border-radius:3px;background:#26a0da"></div></div><div style="opacity:.6;font-size:10px">可用 312 GB / 931 GB</div></div><div style="padding:6px 8px;border-radius:6px;background:rgba(255,255,255,.06)"><div>数据 (D:)</div><div style="height:5px;border-radius:3px;background:rgba(255,255,255,.12);margin:4px 0"><div style="width:38%;height:100%;border-radius:3px;background:#26a0da"></div></div><div style="opacity:.6;font-size:10px">可用 1.15 TB / 1.81 TB</div></div></div>`;
-      }
-      return `<div class="remote-win ${w.min ? 'hidden-win' : ''} ${w.id === state.activeRemoteWinId ? 'active-win' : ''}" data-win-id="${w.id}" style="left:${w.x}px;top:${w.y}px;width:${w.w}px;height:${w.h}px;z-index:${w.z}"><div class="rwin-bar" data-drag-win="${w.id}"><div class="mac-lights"><span class="mac-light r" data-win-close="${w.id}"></span><span class="mac-light y" data-win-min="${w.id}"></span><span class="mac-light g"></span></div><div class="rwin-title"><span style="width:8px;height:8px;border-radius:2px;background:${w.color};flex:none"></span><span>${escapeHtml(w.app)} — ${escapeHtml(w.title)}</span></div><div class="win-ctrls"><button type="button" class="win-ctrl-btn" data-win-min="${w.id}">–</button><button type="button" class="win-ctrl-btn close" data-win-close="${w.id}">×</button></div></div><div class="rwin-body">${body}</div></div>`;
-    }).join('');
-    const np = $('remoteNotepad');
-    if (np) {
-      np.addEventListener('input', () => { state.notepadText = np.value; });
-      np.addEventListener('focus', () => {
-        if (state.tf.autoIme && !state.keybarOpen) {
-          state.keybarOpen = true;
-          renderKeyBar();
-          wakeToolbar();
-        }
-      });
-    }
-    document.querySelectorAll('.tb-ico[data-rwin]').forEach(btn => btn.classList.toggle('active', btn.dataset.rwin === state.activeRemoteWinId));
-    updateRemoteCursor();
+    const mon = dev ? (dev.monitors[monIdx] || dev.monitors[0]) : { w: 16, h: 9 };
+    const ff = computeRemoteFit(mon);
+    lastRemoteFit = ff;
+    const fitEl = $('remotePcFit');
+    if (!fitEl) return;
+    const { html, pw, ph } = pcHtml(dev, mon, monIdx, state.activeRemoteWinId, { live: true, ctl: true });
+    fitEl.style.left = `${ff.ox}px`;
+    fitEl.style.top = `${ff.oy}px`;
+    fitEl.style.width = `${pw}px`;
+    fitEl.style.height = `${ph}px`;
+    fitEl.style.transform = `scale(${ff.s.toFixed(4)})`;
+    const cx = (state.cursorX / 100) * pw;
+    const cy = (state.cursorY / 100) * ph;
+    const invS = (1 / Math.max(ff.s, 0.05)).toFixed(3);
+    fitEl.innerHTML = `${html}<div class="remote-cursor-wrap" id="remoteCursorWrap" style="left:${cx.toFixed(1)}px;top:${cy.toFixed(1)}px;transform:scale(${invS})"><svg class="remote-cursor" id="remoteCursor" viewBox="0 0 20 22"><path d="M2 1.5L16.5 12.2L9.8 13.1L12.8 19.6L10.3 20.8L7.3 14.3L2.5 18.2Z" fill="#FFFFFF" stroke="#000000" stroke-width="1.5" stroke-linejoin="round"/></svg></div>`;
   }
 
   function focusRemoteWindow(winId) {
@@ -2632,6 +2533,7 @@ html[data-os="ios26"] :is(
     others.forEach((x, idx) => { x.z = idx + 1; });
     w.z = others.length + 1;
     state.activeRemoteWinId = w.id;
+    state.selectedWinId = w.id;
     renderRemoteDesktop();
   }
 
@@ -2680,7 +2582,46 @@ html[data-os="ios26"] :is(
     $('panWheel').classList.toggle('show', zoomed && !state.mouseLocked && state.tf.panWheel);
     $('scrollWheel').style.display = (!state.mouseLocked && state.tf.scrollWheel) ? '' : 'none';
   }
-  function updateRemoteCursor() { $('remoteCursor').style.left = `${state.cursorX}%`; $('remoteCursor').style.top = `${state.cursorY}%`; }
+  function updateRemoteCursor() {
+    const wrap = $('remoteCursorWrap');
+    if (!wrap) return;
+    wrap.style.left = `${((state.cursorX / 100) * lastRemoteFit.PW).toFixed(1)}px`;
+    wrap.style.top = `${((state.cursorY / 100) * lastRemoteFit.PH).toFixed(1)}px`;
+  }
+  function remoteCursorStagePos() {
+    const ff = lastRemoteFit;
+    return [ff.ox + (state.cursorX / 100) * ff.PW * ff.s, ff.oy + (state.cursorY / 100) * ff.PH * ff.s];
+  }
+  function remoteCursorClientPos() {
+    const fitEl = $('remotePcFit');
+    if (!fitEl) return null;
+    const r = fitEl.getBoundingClientRect();
+    if (!r.width || !r.height) return null;
+    return [r.left + (state.cursorX / 100) * r.width, r.top + (state.cursorY / 100) * r.height];
+  }
+  function clickRemotePc() {
+    const pt = remoteCursorClientPos();
+    if (!pt) return;
+    const el = document.elementFromPoint(pt[0], pt[1]);
+    const t = el && el.closest('[data-pc]');
+    if (!t) return;
+    const [kind, arg] = t.dataset.pc.split(':');
+    if (kind === 'win' && arg) {
+      focusRemoteWindow(arg);
+    } else if (kind === 'task' && arg) {
+      const w = state.remoteWindows.find(x => x.id === arg || (arg === 'chrome' && x.id === 'safari'));
+      if (!w) return;
+      if (state.activeRemoteWinId === w.id && !w.min) {
+        w.min = true;
+        renderRemoteDesktop();
+      } else {
+        focusRemoteWindow(w.id);
+      }
+    } else if (kind === 'start') {
+      const next = state.remoteWindows.find(x => x.id !== state.activeRemoteWinId && !x.min) || state.remoteWindows[0];
+      if (next) focusRemoteWindow(next.id);
+    }
+  }
   function spawnRipple(x, y, isRight = false, source = null) {
     const src = source || state.touchMode;
     if (state.tf && state.tf.ripple && state.tf.ripple[src] === false) return;
@@ -3399,63 +3340,35 @@ html[data-os="ios26"] :is(
     });
   })();
 
-  // ==================== Fullscreen Touch, Trackpad, Window Drag, PanWheel & ScrollWheel ====================
+  // ==================== Fullscreen Touch, Trackpad, PanWheel & ScrollWheel ====================
   (function initRemotePointer() {
     const vp = $('remoteViewport'), stage = $('remoteStage');
-    let dragWin = null, track = null, longPressTimer = null;
+    let track = null, longPressTimer = null;
 
     vp.addEventListener('pointerdown', e => {
-      if (state.pencilMode || e.target.closest('.remote-ctx, .win-start-flyout, #btnWinStart')) return;
+      if (state.pencilMode || e.target.closest('.remote-ctx')) return;
       $('remoteCtx').classList.remove('open');
-      $('winStartFlyout').classList.remove('open');
       dimToolbar();
-
-      // Window close / min / drag
-      const closeBtn = e.target.closest('[data-win-close]');
-      if (closeBtn) {
-        const w = state.remoteWindows.find(x => x.id === closeBtn.dataset.winClose);
-        if (w) { w.min = true; renderRemoteDesktop(); }
-        return;
-      }
-      const minBtn = e.target.closest('[data-win-min]');
-      if (minBtn) {
-        const w = state.remoteWindows.find(x => x.id === minBtn.dataset.winMin);
-        if (w) { w.min = true; renderRemoteDesktop(); }
-        return;
-      }
-      const winEl = e.target.closest('[data-win-id]');
-      if (winEl && !e.target.closest('textarea')) {
-        focusRemoteWindow(winEl.dataset.winId);
-      }
-      const bar = e.target.closest('[data-drag-win]');
-      if (bar) {
-        const w = state.remoteWindows.find(x => x.id === bar.dataset.dragWin);
-        if (w) {
-          const sr = stage.getBoundingClientRect();
-          const sc = sr.width / stage.offsetWidth || 1;
-          dragWin = { w, sx: e.clientX, sy: e.clientY, ox: w.x, oy: w.y, sc };
-          vp.setPointerCapture(e.pointerId);
-          return;
-        }
-      }
       if (e.target.closest('button, textarea, input')) return;
 
-      const sr = stage.getBoundingClientRect();
-      const rx = ((e.clientX - sr.left) / sr.width) * 100;
-      const ry = ((e.clientY - sr.top) / sr.height) * 100;
+      const fitEl = $('remotePcFit');
+      const fr = fitEl ? fitEl.getBoundingClientRect() : stage.getBoundingClientRect();
+      const rx = ((e.clientX - fr.left) / Math.max(fr.width, 1)) * 100;
+      const ry = ((e.clientY - fr.top) / Math.max(fr.height, 1)) * 100;
       if (state.touchMode === 'direct') {
-        state.cursorX = Math.max(2, Math.min(98, rx));
-        state.cursorY = Math.max(2, Math.min(98, ry));
+        state.cursorX = Math.max(0.5, Math.min(99.5, rx));
+        state.cursorY = Math.max(0.5, Math.min(99.5, ry));
         updateRemoteCursor();
-        spawnRipple((state.cursorX / 100) * stage.offsetWidth, (state.cursorY / 100) * stage.offsetHeight, false);
+        const [sx, sy] = remoteCursorStagePos();
+        spawnRipple(sx, sy, false);
+        clickRemotePc();
       } else {
         track = { sx: e.clientX, sy: e.clientY, cx: state.cursorX, cy: state.cursorY, moved: false };
         vp.setPointerCapture(e.pointerId);
         clearTimeout(longPressTimer);
         longPressTimer = setTimeout(() => {
           if (track && !track.moved) {
-            const px = (state.cursorX / 100) * stage.offsetWidth;
-            const py = (state.cursorY / 100) * stage.offsetHeight;
+            const [px, py] = remoteCursorStagePos();
             spawnRipple(px, py, true);
             openRemoteContextMenu(px, py);
             track = null;
@@ -3465,32 +3378,25 @@ html[data-os="ios26"] :is(
     });
 
     vp.addEventListener('pointermove', e => {
-      if (dragWin) {
-        const maxX = Math.max(4, stage.offsetWidth - 80);
-        const maxY = Math.max(24, stage.offsetHeight - 68);
-        dragWin.w.x = Math.max(4, Math.min(maxX, dragWin.ox + (e.clientX - dragWin.sx) / dragWin.sc));
-        dragWin.w.y = Math.max(24, Math.min(maxY, dragWin.oy + (e.clientY - dragWin.sy) / dragWin.sc));
-        const el = document.querySelector(`[data-win-id="${dragWin.w.id}"]`);
-        if (el) { el.style.left = `${dragWin.w.x}px`; el.style.top = `${dragWin.w.y}px`; }
-        return;
-      }
       if (track) {
         const dx = e.clientX - track.sx, dy = e.clientY - track.sy;
         if (Math.hypot(dx, dy) > 4) { track.moved = true; clearTimeout(longPressTimer); }
-        state.cursorX = Math.max(2, Math.min(98, track.cx + dx * 0.34));
-        state.cursorY = Math.max(2, Math.min(98, track.cy + dy * 0.34));
+        state.cursorX = Math.max(0.5, Math.min(99.5, track.cx + dx * 0.34));
+        state.cursorY = Math.max(0.5, Math.min(99.5, track.cy + dy * 0.34));
         updateRemoteCursor();
       }
     });
 
     function cancelRemotePointer() {
       clearTimeout(longPressTimer);
-      dragWin = null; track = null;
+      track = null;
     }
     vp.addEventListener('pointerup', () => {
       clearTimeout(longPressTimer);
       if (track && !track.moved) {
-        spawnRipple((state.cursorX / 100) * stage.offsetWidth, (state.cursorY / 100) * stage.offsetHeight, false);
+        const [sx, sy] = remoteCursorStagePos();
+        spawnRipple(sx, sy, false);
+        clickRemotePc();
       }
       cancelRemotePointer();
     });
@@ -3501,8 +3407,8 @@ html[data-os="ios26"] :is(
     vp.addEventListener('contextmenu', e => {
       e.preventDefault();
       const sr = stage.getBoundingClientRect();
-      const px = ((e.clientX - sr.left) / sr.width) * stage.offsetWidth;
-      const py = ((e.clientY - sr.top) / sr.height) * stage.offsetHeight;
+      const px = ((e.clientX - sr.left) / Math.max(sr.width, 1)) * stage.offsetWidth;
+      const py = ((e.clientY - sr.top) / Math.max(sr.height, 1)) * stage.offsetHeight;
       spawnRipple(px, py, true);
       openRemoteContextMenu(px, py);
     });
@@ -3588,12 +3494,13 @@ html[data-os="ios26"] :is(
       return Math.abs(dy) >= Math.abs(dx) ? (dy < 0 ? 'Up' : 'Down') : (dx < 0 ? 'Left' : 'Right');
     }
     function doScroll(dir) {
-      const body = document.querySelector(`[data-win-id="${state.activeRemoteWinId}"] .rwin-body`);
+      const topWnd = document.querySelector(`#remotePcFit .wnd[data-pc="win:${state.activeRemoteWinId}"]`) || document.querySelector('#remotePcFit .wnd:last-of-type');
+      const body = topWnd && topWnd.querySelector('.code, .body, .page, .main');
       if (!body) return;
-      if (dir === 'Up') body.scrollTop -= 28;
-      else if (dir === 'Down') body.scrollTop += 28;
-      else if (dir === 'Left') body.scrollLeft -= 28;
-      else if (dir === 'Right') body.scrollLeft += 28;
+      if (dir === 'Up') body.scrollTop -= 42;
+      else if (dir === 'Down') body.scrollTop += 42;
+      else if (dir === 'Left') body.scrollLeft -= 42;
+      else if (dir === 'Right') body.scrollLeft += 42;
     }
     let timer = null, activeQuad = null;
     function stopScroll() {
@@ -3890,13 +3797,7 @@ html[data-os="ios26"] :is(
     }
   });
 
-  // Remote Taskbar / Start / Context Menu / Mouse Lock / Overlays
-  $('btnWinStart').addEventListener('click', e => { e.stopPropagation(); $('winStartFlyout').classList.toggle('open'); });
-  $('winStartFlyout').addEventListener('click', e => {
-    const b = e.target.closest('[data-start-open]');
-    if (b) { focusRemoteWindow(b.dataset.startOpen); $('winStartFlyout').classList.remove('open'); }
-  });
-  document.querySelectorAll('[data-rwin]').forEach(b => b.addEventListener('click', () => focusRemoteWindow(b.dataset.rwin)));
+  // Remote Context Menu / Mouse Lock / Overlays
   $('remoteCtx').addEventListener('click', e => {
     const b = e.target.closest('[data-ctx]'); if (!b) return;
     $('remoteCtx').classList.remove('open');
