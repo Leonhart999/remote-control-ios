@@ -152,7 +152,7 @@ test('ui/MacHostKeysTest.macKeyboardRowsMatchTheMacLayout', () => {
   assert.equal(MacPcRows[3][MacPcRows[3].length - 1].scan, Scan.ENTER);
   assert.deepEqual(
     MacPcRows[4].filter((k: PcKeyDef): boolean => k.mod).map((k: PcKeyDef): number => k.scan),
-    [Scan.SHIFT, Scan.SHIFT],
+    [Scan.SHIFT, MacScan.RIGHT_SHIFT],
   );
   // control ⌃, option ⌥, command ⌘, space, command ⌘, option ⌥, ← ↑ ↓ →
   assert.deepEqual(

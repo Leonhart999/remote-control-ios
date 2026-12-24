@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 
 /// The full PC keyboard that unfolds under the key bar, same rows as Android's KeyBar.kt.
@@ -7,8 +8,8 @@ enum PcKeyboardLayout {
         let scan: Int
         /// Relative width in its row (1 = a letter key).
         var width: Double = 1
-        /// Repeats while held, like a real keyboard.
-        var repeats = false
+        /// Repeats while held, like a real keyboard (false for modifiers and CapsLock).
+        var repeats = true
         /// Ctrl / Alt / Shift / Win: sticky, see `ModifierLatch`.
         var modifier = false
         /// Shown while Shift is on.
@@ -38,7 +39,7 @@ enum PcKeyboardLayout {
         for n in 1...12 {
             row.append(Key(label: "F\(n)", scan: Scan.f(n)))
         }
-        row.append(Key(label: "Del", scan: Scan.delete, repeats: true))
+        row.append(Key(label: "Del", scan: Scan.delete))
         return row
     }
 
@@ -51,7 +52,7 @@ enum PcKeyboardLayout {
         }
         row.append(Key(label: "-", scan: 0x0C, shiftLabel: "_"))
         row.append(Key(label: "=", scan: 0x0D, shiftLabel: "+"))
-        row.append(Key(label: "Bksp", scan: Scan.backspace, width: 1.6, repeats: true))
+        row.append(Key(label: "Bksp", scan: Scan.backspace, width: 1.6))
         return row
     }
 
@@ -65,7 +66,7 @@ enum PcKeyboardLayout {
     }
 
     private static func homeRow() -> [Key] {
-        var row: [Key] = [Key(label: "Caps", scan: 0x3A, width: 1.7)]
+        var row: [Key] = [Key(label: "Caps", scan: 0x3A, width: 1.7, repeats: false)]
         row += letters("asdfghjkl", base: 0x1E)
         row.append(Key(label: ";", scan: 0x27, shiftLabel: ":"))
         row.append(Key(label: "'", scan: 0x28, shiftLabel: "\""))
@@ -74,25 +75,25 @@ enum PcKeyboardLayout {
     }
 
     private static func bottomLetterRow() -> [Key] {
-        var row: [Key] = [Key(label: "Shift", scan: Scan.shift, width: 2.4, modifier: true)]
+        var row: [Key] = [Key(label: "Shift", scan: Scan.shift, width: 2.4, repeats: false, modifier: true)]
         row += letters("zxcvbnm", base: 0x2C)
         row.append(Key(label: ",", scan: 0x33, shiftLabel: "<"))
         row.append(Key(label: ".", scan: 0x34, shiftLabel: ">"))
         row.append(Key(label: "/", scan: 0x35, shiftLabel: "?"))
-        row.append(Key(label: "↑", scan: Scan.up, width: 1.2, repeats: true))
+        row.append(Key(label: "↑", scan: Scan.up, width: 1.2))
         row.append(Key(label: "Home", scan: Scan.home))
         return row
     }
 
     private static func spaceRow() -> [Key] {
         [
-            Key(label: "Ctrl", scan: Scan.ctrl, width: 1.4, modifier: true),
-            Key(label: "Win", scan: Scan.win, width: 1.2, modifier: true),
-            Key(label: "Alt", scan: Scan.alt, width: 1.2, modifier: true),
+            Key(label: "Ctrl", scan: Scan.ctrl, width: 1.4, repeats: false, modifier: true),
+            Key(label: "Win", scan: Scan.win, width: 1.2, repeats: false, modifier: true),
+            Key(label: "Alt", scan: Scan.alt, width: 1.2, repeats: false, modifier: true),
             Key(label: "Space", scan: Scan.space, width: 6.2),
-            Key(label: "←", scan: Scan.left, width: 1.2, repeats: true),
-            Key(label: "↓", scan: Scan.down, width: 1.2, repeats: true),
-            Key(label: "→", scan: Scan.right, width: 1.2, repeats: true),
+            Key(label: "←", scan: Scan.left, width: 1.2),
+            Key(label: "↓", scan: Scan.down, width: 1.2),
+            Key(label: "→", scan: Scan.right, width: 1.2),
             Key(label: "End", scan: Scan.end),
         ]
     }
@@ -106,7 +107,30 @@ enum PcKeyboardLayout {
         spaceRow(),
     ]
 
-    /// Delay before a held key starts repeating, then the repeat interval (Android: 400 / 45 ms).
-    static let repeatDelay: TimeInterval = 0.4
-    static let repeatInterval: TimeInterval = 0.045
+    /// Delay before a held key starts repeating, then the accelerating repeat interval (320 ms, 110 -> 55 ms).
+    static let repeatDelay: TimeInterval = 0.32
+    static func repeatInterval(step: Int) -> TimeInterval {
+        max(0.055, 0.110 - Double(step) * 0.011)
+    }
+
+    /// Maps a point in the keyboard view's coordinates to the key under it, splitting inter-key gaps evenly.
+    static func hitTest(point: CGPoint, in size: CGSize, rows: [[Key]], rowHeight: CGFloat, gap: CGFloat) -> Key? {
+        guard !rows.isEmpty, size.width > 0, size.height > 0,
+              point.x >= 0, point.x <= size.width, point.y >= 0, point.y <= size.height else { return nil }
+        let stride = rowHeight + gap
+        let rowIndex = min(max(Int((point.y + gap * 0.5) / max(stride, 1)), 0), rows.count - 1)
+        let row = rows[rowIndex]
+        guard !row.isEmpty else { return nil }
+        var sum: Double = 0
+        for k in row { sum += k.width }
+        let free = size.width - gap * CGFloat(row.count - 1)
+        var x: CGFloat = 0
+        for (idx, key) in row.enumerated() {
+            let w = max(free * CGFloat(key.width / max(sum, 1)), 1)
+            let rightEdge = idx == row.count - 1 ? size.width : x + w + gap * 0.5
+            if point.x <= rightEdge { return key }
+            x += w + gap
+        }
+        return row.last
+    }
 }

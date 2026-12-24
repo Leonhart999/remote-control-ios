@@ -754,6 +754,22 @@ export struct FullscreenScreen {
     }));
   }
 
+  @Monitor('pcKeyboardOpen')
+  onPcKeyboardOpenChanged(): void {
+    if (!this.pcKeyboardOpen && this.modMachine !== null) {
+      this.modMachine.releaseHeldKeys();
+      this.refreshModStatesSnapshot();
+    }
+  }
+
+  @Monitor('env.pageVisible')
+  onPageVisibleChanged(): void {
+    if (!this.env.pageVisible) {
+      this.metaCapture.cancel();
+      this.releaseAllInputs();
+    }
+  }
+
   @Monitor('store.sessionPhase')
   onSessionPhaseChanged(): void {
     if (this.store.sessionPhase !== SessionPhase.Connected) {
@@ -2427,15 +2443,35 @@ export struct FullscreenScreen {
                 this.refreshModStatesSnapshot();
               }
             },
+            onKeyDown: (scan: number): number => {
+              if (this.modMachine !== null) {
+                const gesture = this.modMachine.onKeyDown(scan);
+                this.refreshModStatesSnapshot();
+                return gesture;
+              }
+              this.store.sendKey(scan, true);
+              return 0;
+            },
+            onKeyRepeat: (scan: number, gesture: number): void => {
+              if (this.modMachine !== null) {
+                this.modMachine.onKeyRepeat(scan, gesture);
+              } else {
+                this.store.sendKey(scan, true);
+              }
+            },
+            onKeyUp: (scan: number, gesture: number): void => {
+              if (this.modMachine !== null) {
+                this.modMachine.onKeyUp(scan, gesture);
+                this.refreshModStatesSnapshot();
+              } else {
+                this.store.sendKey(scan, false);
+              }
+            },
+            onCapsKey: (down: boolean): void => {
+              this.store.sendKey(Scan.CAPS, down);
+            },
             onCollapse: (): void => {
               this.pcKeyboardOpen = false;
-            },
-            onToggleModifier: (scan: number): void => {
-              if (this.modMachine !== null) {
-                const g = this.modMachine.onModifierDown(scan);
-                this.modMachine.onModifierUp(scan, false, g);
-                this.refreshModStatesSnapshot();
-              }
             },
             onKey: (scan: number): void => {
               this.fireKeyWithModifiers(scan);

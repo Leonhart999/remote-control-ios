@@ -162,7 +162,7 @@ impl<'a> Controls<'a> {
 
     fn press(&mut self, kind: u8, code: u8, down: bool) -> Result<()> {
         let entry = (kind, code);
-        if !down && !self.held.contains(&entry) {
+        if down == self.held.contains(&entry) {
             return Ok(());
         }
         // For key and button events the X11 release opcode follows press.

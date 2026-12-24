@@ -15,6 +15,7 @@ struct SessionView: View {
     @StateObject private var screen = ScreenController()
     private var gamepads: GamepadController { model.gamepads }
     @StateObject private var modifiers = KeyModifiers()
+    @StateObject private var pcKeyboard = PcKeyboardController()
     @State private var keyBarOpen = false
     @State private var keyBarSystemKeyboard = false
     @State private var keyBarAutoOpened = false
@@ -77,6 +78,7 @@ struct SessionView: View {
                             KeyBar(
                                 model: model,
                                 modifiers: modifiers,
+                                pcKeyboard: pcKeyboard,
                                 draft: model.draftBinding(for: model.activeDevice?.id ?? ""),
                                 focused: $keyBarSystemKeyboard,
                                 onClose: { closeKeyBar() },
@@ -147,25 +149,32 @@ struct SessionView: View {
         .defersSystemGestures(on: .all)
         .onAppear {
             modifiers.model = model
+            pcKeyboard.model = model
+            pcKeyboard.modifiers = modifiers
             gamepads.attach(model, owner: hooksOwner)
             model.installInputHooks(
                 owner: hooksOwner,
-                releasedAll: { [weak m = modifiers, weak pads = gamepads] in
+                releasedAll: { [weak m = modifiers, weak kb = pcKeyboard, weak pads = gamepads] in
                     m?.forget()
+                    kb?.forget()
                     pads?.suspendInput()
                 },
-                pictureChange: { [weak s = screen] in s?.cancelInput() },
+                pictureChange: { [weak s = screen] in
+                    s?.cancelInput()
+                },
                 gamepadRumble: { [weak pads = gamepads] token, slot, large, small in
                     pads?.rumble(token, slot: slot, large: large, small: small)
                 },
                 autoImeAction: { action in handleAutoImeAction(action) }
             )
             modifiers.beforeChange = { [weak s = screen] in s?.flushPendingTap() }
+            pcKeyboard.beforeRemoteInput = { [weak s = screen] in s?.flushPendingTap() }
             wakeToolbar()
         }
         .onDisappear {
             dimWork?.cancel()
             dimWork = nil
+            pcKeyboard.releaseAll()
             modifiers.releaseAll()
             gamepads.detach(owner: hooksOwner)
             model.removeInputHooks(owner: hooksOwner)
@@ -361,6 +370,7 @@ struct SessionView: View {
             keyBarOpen = false
         }
         keyboardFrame = nil
+        pcKeyboard.releaseAll()
         modifiers.releaseAll()
         if restoreFocus { screen.focusScreen() }
     }

@@ -123,6 +123,8 @@ internal class ModifierStateMachine(
     private val pressedModifiers = LinkedHashSet<Int>()
     private val chordActiveModifiers = LinkedHashSet<Int>()
     private val wireDownModifiers = LinkedHashSet<Int>()
+    private val wireDownKeys = LinkedHashSet<Int>()
+    private val latchedArmedModifiers = LinkedHashSet<Int>()
     private val downAtMs = mutableMapOf<Int, Long>()
     private val armedAtMs = mutableMapOf<Int, Long>()
     private var gestureGeneration = 0L
@@ -281,8 +283,66 @@ internal class ModifierStateMachine(
         }
     }
 
-    /** Releases every modifier currently held on the wire and resets all UI states to Off. */
+    /** Presses a physical key down, latching any Armed modifiers on the wire until all held keys release. */
+    fun onKeyDown(scan: Int): Long {
+        promoteHeldModifiersForChord()
+        for ((m, st) in states) {
+            if (st == KeyBarModState.Armed && m !in wireDownModifiers) {
+                latchedArmedModifiers.add(m)
+                ensureWireDown(m)
+            }
+        }
+        wireDownKeys.add(scan)
+        onSendKey(scan, true)
+        return gestureGeneration
+    }
+
+    /** Emits a physical key-repeat KeyDown without KeyUp while the same press gesture is still held. */
+    fun onKeyRepeat(scan: Int, gesture: Long) {
+        if (gesture == gestureGeneration && scan in wireDownKeys) {
+            onSendKey(scan, true)
+        }
+    }
+
+    private fun releaseLatchedArmedModifiers() {
+        if (latchedArmedModifiers.isEmpty()) return
+        val toRelease = latchedArmedModifiers.toList().asReversed()
+        latchedArmedModifiers.clear()
+        for (m in toRelease) {
+            if (states[m] != KeyBarModState.Locked && m !in chordActiveModifiers) {
+                ensureWireUp(m)
+                armedAtMs.remove(m)
+                states[m] = KeyBarModState.Off
+            }
+        }
+    }
+
+    /** Releases a physical key; once all held keys are up, releases any one-shot latched Armed modifiers. */
+    fun onKeyUp(scan: Int, gesture: Long) {
+        if (gesture != gestureGeneration) return
+        if (wireDownKeys.remove(scan)) {
+            onSendKey(scan, false)
+        }
+        if (wireDownKeys.isEmpty()) {
+            releaseLatchedArmedModifiers()
+        }
+    }
+
+    /** Releases held physical keys and any one-shot latched Armed modifiers, preserving Locked and unlatched Armed modifiers. */
+    fun releaseHeldKeys() {
+        val held = wireDownKeys.toList()
+        wireDownKeys.clear()
+        for (scan in held) {
+            onSendKey(scan, false)
+        }
+        releaseLatchedArmedModifiers()
+    }
+
+    /** Releases every key and modifier currently held on the wire and resets all UI states to Off. */
     fun releaseAll() {
+        for (scan in wireDownKeys.toList()) {
+            onSendKey(scan, false)
+        }
         for (scan in wireDownModifiers.toList()) {
             onSendKey(scan, false)
         }
@@ -293,6 +353,8 @@ internal class ModifierStateMachine(
     fun resetAfterGlobalRelease() {
         // A delayed callback from either keyboard bar must not act on a new press of the same key.
         gestureGeneration++
+        wireDownKeys.clear()
+        latchedArmedModifiers.clear()
         wireDownModifiers.clear()
         pressedModifiers.clear()
         chordActiveModifiers.clear()

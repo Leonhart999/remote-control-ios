@@ -27,6 +27,7 @@ export class MacScan {
   static readonly CONTROL: number = Scan.WIN;
   static readonly OPTION: number = Scan.ALT;
   static readonly SHIFT: number = Scan.SHIFT;
+  static readonly RIGHT_SHIFT: number = 0x36;
 
   /** PC right Ctrl: the right ⌘ Command. */
   static readonly RIGHT_COMMAND: number = 0xE01D;
@@ -123,7 +124,7 @@ export const MacPcRows: ReadonlyArray<ReadonlyArray<PcKeyDef>> = [
       makePcKey(',', 0x33, { shiftLabel: '<' }),
       makePcKey('.', 0x34, { shiftLabel: '>' }),
       makePcKey('/', 0x35, { shiftLabel: '?' }),
-      makePcKey('⇧ shift', MacScan.SHIFT, { w: 2.2, mod: true }),
+      makePcKey('⇧ shift', MacScan.RIGHT_SHIFT, { w: 2.2, mod: true }),
     ],
   ),
   [

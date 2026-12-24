@@ -111,7 +111,7 @@ class MacHostKeysTest {
         assertEquals(Scan.TAB, MacPcRows[2].first().scan)
         assertEquals(Scan.CAPS, MacPcRows[3].first().scan)
         assertEquals(Scan.ENTER, MacPcRows[3].last().scan)
-        assertEquals(listOf(Scan.SHIFT, Scan.SHIFT), MacPcRows[4].filter { it.mod }.map { it.scan })
+        assertEquals(listOf(MacScan.SHIFT, MacScan.RIGHT_SHIFT), MacPcRows[4].filter { it.mod }.map { it.scan })
         // control ⌃, option ⌥, command ⌘, space, command ⌘, option ⌥, ← ↑ ↓ →
         assertEquals(
             listOf(Scan.WIN, Scan.ALT, Scan.CTRL, Scan.SPACE, 0xE01D, 0xE038, Scan.LEFT, Scan.UP, Scan.DOWN, Scan.RIGHT),

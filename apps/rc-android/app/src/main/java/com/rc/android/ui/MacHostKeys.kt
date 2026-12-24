@@ -16,6 +16,9 @@ internal object MacScan {
     const val OPTION = Scan.ALT
     const val SHIFT = Scan.SHIFT
 
+    /** PC right Shift: the right ⇧ Shift. */
+    const val RIGHT_SHIFT = 0x36
+
     /** PC right Ctrl: the right ⌘ Command. */
     const val RIGHT_COMMAND = 0xE01D
 
@@ -43,7 +46,7 @@ private fun macLetters(row: String, base: Int) = row.mapIndexed { i, c ->
 
 /** Mac layout of the full keyboard. Each row adds up to the same 14.6 key widths as the PC layout. */
 internal val MacPcRows: List<List<K>> = listOf(
-    listOf(K("esc", Scan.ESC)) + (1..12).map { K("F$it", Scan.f(it)) } + K("⌦", Scan.DELETE, repeat = true),
+    listOf(K("esc", Scan.ESC)) + (1..12).map { K("F$it", Scan.f(it)) } + K("⌦", Scan.DELETE),
     listOf(K("`", 0x29, shiftLabel = "~")) +
         "1234567890".mapIndexed { i, c ->
             K(c.toString(), 0x02 + i, shiftLabel = ")!@#$%^&*(".let { s -> s[(i + 1) % 10].toString() })
@@ -51,7 +54,7 @@ internal val MacPcRows: List<List<K>> = listOf(
         listOf(
             K("-", 0x0C, shiftLabel = "_"),
             K("=", 0x0D, shiftLabel = "+"),
-            K("⌫", Scan.BACKSPACE, w = 1.6f, repeat = true),
+            K("⌫", Scan.BACKSPACE, w = 1.6f),
         ),
     listOf(K("tab", Scan.TAB, w = 1.4f)) + macLetters("qwertyuiop", 0x10) +
         listOf(K("[", 0x1A, shiftLabel = "{"), K("]", 0x1B, shiftLabel = "}"), K("\\", 0x2B, w = 1.2f, shiftLabel = "|")),
@@ -62,7 +65,7 @@ internal val MacPcRows: List<List<K>> = listOf(
             K(",", 0x33, shiftLabel = "<"),
             K(".", 0x34, shiftLabel = ">"),
             K("/", 0x35, shiftLabel = "?"),
-            K("⇧ shift", MacScan.SHIFT, w = 2.2f, mod = true),
+            K("⇧ shift", MacScan.RIGHT_SHIFT, w = 2.2f, mod = true),
         ),
     listOf(
         K("⌃", MacScan.CONTROL, w = 1.1f, mod = true),
@@ -71,10 +74,10 @@ internal val MacPcRows: List<List<K>> = listOf(
         K("space", Scan.SPACE, w = 4.6f),
         K("⌘", MacScan.RIGHT_COMMAND, w = 1.4f, mod = true),
         K("⌥", MacScan.RIGHT_OPTION, w = 1.0f, mod = true),
-        K("←", Scan.LEFT, repeat = true),
-        K("↑", Scan.UP, repeat = true),
-        K("↓", Scan.DOWN, repeat = true),
-        K("→", Scan.RIGHT, repeat = true),
+        K("←", Scan.LEFT),
+        K("↑", Scan.UP),
+        K("↓", Scan.DOWN),
+        K("→", Scan.RIGHT),
     ),
 )
 

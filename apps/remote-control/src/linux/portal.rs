@@ -407,6 +407,9 @@ impl Controller<'_> {
     async fn dispatch(&mut self, event: Event, area: Option<capture::Area>) {
         match event {
             Event::Key { code, down } => {
+                if down && self.keys.contains(&code) {
+                    return;
+                }
                 if code == 29 {
                     self.magnify_ctrl = false;
                 }

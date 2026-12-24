@@ -9,8 +9,9 @@ final class KeyModifiers: ObservableObject {
     var beforeChange: () -> Void = {}
 
     func state(_ scan: Int) -> ModifierState { ownership.latch.state(scan) }
-    var anyActive: Bool { ownership.latch.anyActive }
-    var shiftActive: Bool { ownership.latch.shiftActive }
+    func isTouchHeld(_ scan: Int) -> Bool { ownership.isTouchHeld(scan) }
+    var anyActive: Bool { ownership.anyActive }
+    var shiftActive: Bool { ownership.shiftActive }
     func isHeld(_ scan: Int) -> Bool { ownership.isHeld(scan) }
 
     func toggle(_ scan: Int) {
@@ -24,6 +25,24 @@ final class KeyModifiers: ObservableObject {
         guard state(scan) != .locked, model?.canSendSessionInput == true else { return }
         beforeChange()
         send(ownership.lock(scan))
+    }
+
+    func beginTouchModifier(_ scan: Int) {
+        guard model?.canSendSessionInput == true else { return }
+        beforeChange()
+        send(ownership.beginTouchModifier(scan))
+    }
+
+    func markTouchModifiersUsed() {
+        ownership.markTouchModifiersUsed()
+    }
+
+    func endTouchModifier(_ scan: Int, cancelled: Bool) {
+        send(ownership.endTouchModifier(scan, cancelled: cancelled, nowMs: Int64(CACurrentMediaTime() * 1000)))
+    }
+
+    func releaseTouchModifiers() {
+        send(ownership.releaseTouchModifiers())
     }
 
     /// After a key or click went out: armed modifiers come up, locked ones stay.

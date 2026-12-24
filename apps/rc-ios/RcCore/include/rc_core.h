@@ -78,10 +78,10 @@ typedef struct RcTouchContact {
 } RcTouchContact;
 
 #ifdef __cplusplus
-static_assert(sizeof(RcCallbacks) == 35 * sizeof(void *), "Unexpected RcCallbacks layout");
+static_assert(sizeof(RcCallbacks) == 36 * sizeof(void *), "Unexpected RcCallbacks layout");
 static_assert(sizeof(RcTouchContact) == 6, "Unexpected touch layout");
 #else
-_Static_assert(sizeof(RcCallbacks) == 35 * sizeof(void *), "Unexpected RcCallbacks layout");
+_Static_assert(sizeof(RcCallbacks) == 36 * sizeof(void *), "Unexpected RcCallbacks layout");
 _Static_assert(sizeof(RcTouchContact) == 6, "Unexpected touch layout");
 #endif
 

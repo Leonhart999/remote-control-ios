@@ -11,6 +11,7 @@ import SwiftUI
 struct KeyBar: View {
     @ObservedObject var model: AppModel
     @ObservedObject var modifiers: KeyModifiers
+    @ObservedObject var pcKeyboard: PcKeyboardController
     @Binding var draft: String
     @Binding var focused: Bool
     let onClose: () -> Void
@@ -122,20 +123,14 @@ struct KeyBar: View {
                 toggleButtons
             }
             if pcKeyboardOpen {
-                if model.hostMac {
-                    PcKeyboardView(
-                        modifiers: modifiers,
-                        rows: MacKeyboardLayout.rows,
-                        hapticLevel: model.feedbackPrefs.keyboardWheelHaptic
-                    ) { scan in tapKey(scan) }
-                        .transition(.opacity)
-                } else {
-                    PcKeyboardView(
-                        modifiers: modifiers,
-                        hapticLevel: model.feedbackPrefs.keyboardWheelHaptic
-                    ) { scan in tapKey(scan) }
-                        .transition(.opacity)
-                }
+                PcKeyboardView(
+                    modifiers: modifiers,
+                    controller: pcKeyboard,
+                    isMac: model.hostMac,
+                    rows: model.hostMac ? MacKeyboardLayout.rows : PcKeyboardLayout.rows,
+                    hapticLevel: model.feedbackPrefs.keyboardWheelHaptic
+                )
+                .transition(.opacity)
             } else {
                 keyRow
             }
@@ -152,8 +147,14 @@ struct KeyBar: View {
                 pcKeyboardOpen = false
             }
         }
+        .onChange(of: pcKeyboardOpen) { open in
+            if !open { pcKeyboard.releaseAll() }
+        }
+        .onChange(of: model.hostMac) { _ in pcKeyboard.releaseAll() }
         .onChange(of: model.imeEpoch) { _ in isComposing = false }
-        .onDisappear { focused = false }
+        .onDisappear {
+            focused = false
+        }
         .alert(model.tr("未能发送文字", "Could Not Send Text"), isPresented: $showDraftSendError) {
             Button("好", role: .cancel) {}
         } message: {

@@ -44,6 +44,7 @@ const K_CG_MOUSE_EVENT_CLICK_STATE: u32 = 1;
 const K_CG_MOUSE_EVENT_DELTA_X: u32 = 4;
 const K_CG_MOUSE_EVENT_DELTA_Y: u32 = 5;
 const K_CG_MOUSE_EVENT_PRESSURE: u32 = 2;
+const K_CG_KEYBOARD_EVENT_AUTOREPEAT: u32 = 8;
 const K_CG_SCROLL_EVENT_UNIT_PIXEL: u32 = 0;
 const K_CG_EVENT_GESTURE: i64 = 29;
 const K_CG_EVENT_FIELD_TYPE: u32 = 55;
@@ -688,6 +689,9 @@ impl Injector {
             }
         }
         let was_down = self.keys.contains(&mac);
+        if modifier && down && was_down {
+            return;
+        }
         if mac == 0x39 && !was_down {
             if self.caps_down || !down {
                 self.caps_down = down;
@@ -711,19 +715,22 @@ impl Injector {
         } else {
             self.keys.retain(|&k| k != mac);
         }
-        self.post_key(mac, down);
+        self.post_key(mac, down, !modifier && down && was_down);
         if modifier {
             self.mod_changed = Some(Instant::now());
         }
     }
 
-    fn post_key(&self, mac: u16, down: bool) {
+    fn post_key(&self, mac: u16, down: bool, repeat: bool) {
         // A modifier's event is a "flags changed" one; its flags say which are held after it.
         let e = unsafe { CGEventCreateKeyboardEvent(self.src, mac, down) };
         if !e.is_null() {
             unsafe {
                 let hid = CGEventSourceFlagsState(K_CG_EVENT_SOURCE_STATE_HID);
                 CGEventSetFlags(e, keyboard_flags(CGEventGetFlags(e), hid, self.flags(), mac));
+                if repeat {
+                    CGEventSetIntegerValueField(e, K_CG_KEYBOARD_EVENT_AUTOREPEAT, 1);
+                }
             }
         }
         post(e);
@@ -758,7 +765,7 @@ impl Injector {
             self.magnify(crate::proto::MAGNIFY_CANCELLED, 0);
         }
         while let Some(k) = self.keys.pop() {
-            self.post_key(k, false);
+            self.post_key(k, false, false);
         }
         self.caps_down = false;
         for b in 0..5u8 {
