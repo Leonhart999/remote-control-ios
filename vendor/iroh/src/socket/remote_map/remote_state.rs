@@ -1243,12 +1243,7 @@ impl State {
         tx: oneshot::Sender<Result<(), AddressLookupFailed>>,
     ) {
         let addrs: Vec<transports::Addr> = to_transports_addr(self.endpoint_id, addrs).collect();
-        self.last_resolve_addrs.clear();
-        for addr in addrs.iter().take(8) {
-            if !self.last_resolve_addrs.contains(addr) {
-                self.last_resolve_addrs.push(addr.clone());
-            }
-        }
+        self.last_resolve_addrs = prioritized_resolve_addrs(&addrs);
         self.paths.insert_multiple(addrs.into_iter(), Source::App);
         self.paths.resolve_remote(tx);
         // Start Address Lookup if we have no selected path.
@@ -2219,6 +2214,24 @@ fn to_transports_addr(
     })
 }
 
+/// Keep direct IP candidates ahead of relays for a reused endpoint's Initial fan-out.
+/// Bound the number of unique candidates rather than the number of input entries.
+fn prioritized_resolve_addrs(addrs: &[transports::Addr]) -> SmallVec<[transports::Addr; 8]> {
+    const MAX_RESOLVE_ADDRS: usize = 16;
+    let mut result = SmallVec::new();
+    let ips = addrs.iter().filter(|addr| matches!(addr, transports::Addr::Ip(_)));
+    let others = addrs.iter().filter(|addr| !matches!(addr, transports::Addr::Ip(_)));
+    for addr in ips.chain(others) {
+        if !result.contains(addr) {
+            result.push(addr.clone());
+            if result.len() == MAX_RESOLVE_ADDRS {
+                break;
+            }
+        }
+    }
+    result
+}
+
 /// Returns the next item if `maybe_stream` is `Some`, or `None` otherwise.
 async fn maybe_next<S: Stream + Unpin>(maybe_stream: Option<&mut S>) -> Option<Option<S::Item>> {
     match maybe_stream {
@@ -2230,6 +2243,28 @@ async fn maybe_next<S: Stream + Unpin>(maybe_stream: Option<&mut S>) -> Option<O
 #[cfg(all(test, not(wasm_browser)))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolve_addrs_prioritize_unique_direct_ips() {
+        let endpoint_id = iroh_base::SecretKey::from_bytes(&[1; 32]).public();
+        let relays: Vec<_> = (0..20)
+            .map(|i| transports::Addr::Relay(
+                format!("https://relay{i}.example.invalid").parse().unwrap(),
+                endpoint_id,
+            ))
+            .collect();
+        let ips: Vec<_> = (0..10)
+            .map(|i| transports::Addr::Ip(format!("192.0.2.{}:4433", i + 1).parse().unwrap()))
+            .collect();
+        let mut addrs = vec![relays[0].clone(), relays[0].clone()];
+        addrs.extend(relays.iter().cloned());
+        addrs.extend(ips.iter().cloned());
+        addrs.push(ips[0].clone());
+
+        let actual = prioritized_resolve_addrs(&addrs);
+        let expected: Vec<_> = ips.iter().chain(&relays[..6]).cloned().collect();
+        assert_eq!(actual.as_slice(), expected.as_slice());
+    }
 
     #[tokio::test]
     async fn blocked_relay_does_not_delay_direct_initial() {
