@@ -10,7 +10,10 @@
 use std::{
     cell::Cell,
     ffi::{c_char, c_int, c_void},
-    sync::OnceLock,
+    sync::{
+        OnceLock,
+        atomic::{AtomicU32, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -415,6 +418,45 @@ impl WheelAxis {
     }
 }
 
+/// Tracks mouse buttons held across all active `Injector` instances in this host
+/// process so a detached display window's connection posts `Dragged` events while
+/// another connection owns the press.
+struct SharedButtons([AtomicU32; 5]);
+
+impl SharedButtons {
+    const fn new() -> Self {
+        Self([const { AtomicU32::new(0) }; 5])
+    }
+
+    fn acquire(&self, owned: &mut u8, button: u8) {
+        let bit = 1u8 << button;
+        if *owned & bit == 0 {
+            *owned |= bit;
+            self.0[button as usize].fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    fn release(&self, owned: &mut u8, button: u8) {
+        let bit = 1u8 << button;
+        if *owned & bit != 0 {
+            *owned &= !bit;
+            self.0[button as usize].fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    fn mask(&self) -> u8 {
+        let mut mask = 0u8;
+        for (b, count) in self.0.iter().enumerate() {
+            if count.load(Ordering::Acquire) > 0 {
+                mask |= 1 << b;
+            }
+        }
+        mask
+    }
+}
+
+static HELD_BUTTONS: SharedButtons = SharedButtons::new();
+
 pub struct Injector {
     src: CGEventSourceRef,
     display: Rect,
@@ -505,7 +547,7 @@ impl Injector {
         if delta.is_some_and(|(dx, dy)| dx != 0 || dy != 0) {
             reveal_cursor_if_hidden();
         }
-        let (kind, button) = Self::move_kind(self.buttons);
+        let (kind, button) = Self::move_kind(self.buttons | HELD_BUTTONS.mask());
         let e = self.mouse_event(kind, button, pos);
         if !e.is_null()
             && let Some((dx, dy)) = delta
@@ -584,9 +626,9 @@ impl Injector {
             self.last_click.filter(|c| c.1 == button).map_or(1, |c| c.3)
         };
         if down {
-            self.buttons |= bit;
+            HELD_BUTTONS.acquire(&mut self.buttons, button);
         } else {
-            self.buttons &= !bit;
+            HELD_BUTTONS.release(&mut self.buttons, button);
         }
         unsafe { CGEventSetIntegerValueField(e, K_CG_MOUSE_EVENT_CLICK_STATE, clicks) };
         post(e);
@@ -603,7 +645,7 @@ impl Injector {
                 if (p.0 - self.pos.0).abs() > 1e-3 || (p.1 - self.pos.1).abs() > 1e-3 {
                     reveal_cursor_if_hidden();
                 }
-                let (kind, button) = Self::move_kind(self.buttons);
+                let (kind, button) = Self::move_kind(self.buttons | HELD_BUTTONS.mask());
                 let e = self.mouse_event(kind, button, p);
                 if !e.is_null() && self.pen_down {
                     unsafe { CGEventSetDoubleValueField(e, K_CG_MOUSE_EVENT_PRESSURE, pressure as f64 / 1024.0) };
@@ -764,9 +806,9 @@ impl Injector {
         for b in 0..5u8 {
             if self.buttons & (1 << b) != 0 {
                 self.button(b, false);
+                HELD_BUTTONS.release(&mut self.buttons, b);
             }
         }
-        self.buttons = 0;
         self.pen_down = false;
     }
 
@@ -879,6 +921,29 @@ mod tests {
         for button in 2..=4 {
             assert_eq!(Injector::move_kind(1 << button), (K_CG_EVENT_OTHER_MOUSE_DRAGGED, button));
         }
+    }
+
+    #[test]
+    fn shared_buttons_expose_cross_session_drag_and_refcount_cleanly() {
+        let shared = SharedButtons::new();
+        let (mut session_a, mut session_b) = (0u8, 0u8);
+        assert_eq!(shared.mask(), 0);
+
+        // Session A presses left button (idempotent on duplicate press).
+        shared.acquire(&mut session_a, 0);
+        shared.acquire(&mut session_a, 0);
+        assert_eq!(session_a, 1);
+        assert_eq!(session_b, 0);
+        assert_eq!(Injector::move_kind(session_b | shared.mask()), (K_CG_EVENT_LEFT_MOUSE_DRAGGED, 0));
+
+        // Session B also presses left button; A releasing must keep it held until B releases.
+        shared.acquire(&mut session_b, 0);
+        shared.release(&mut session_a, 0);
+        assert_eq!(shared.mask(), 1);
+        shared.release(&mut session_b, 0);
+        shared.release(&mut session_b, 0); // idempotent on already-released button
+        assert_eq!(shared.mask(), 0);
+        assert_eq!(Injector::move_kind(session_b | shared.mask()), (K_CG_EVENT_MOUSE_MOVED, 0));
     }
 
     #[test]
