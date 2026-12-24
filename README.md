@@ -1,7 +1,8 @@
+<p align="right"><strong>简体中文</strong> · <a href="README.en.md">English</a></p>
+
 <div align="center">
   <img src="apps/remote-control/assets/icon.svg" width="84" alt="Remote Control" />
   <h1>Remote Control</h1>
-  <p><strong>简体中文</strong> · <a href="README.en.md">English</a></p>
   <p>
     <img src="https://img.shields.io/badge/Windows-10%2F11-0078D4?style=flat&labelColor=1e293b&logo=data:image/svg%2Bxml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0id2hpdGUiPjxwYXRoIGQ9Ik0yIDMuNWg5LjJ2OC4ySDJWMy41em0xMC44IDBIMjJ2OC4yaC05LjJWMy41ek0yIDEyLjhoOS4yVjIxSDJ2LTguMnptMTAuOCAwSDIyVjIxaC05LjJ2LTguMnoiLz48L3N2Zz4%3D" alt="Windows 10/11" />
     <img src="https://img.shields.io/badge/macOS-13%2B-475569?style=flat&labelColor=1e293b&logo=apple&logoColor=white" alt="macOS 13+" />
