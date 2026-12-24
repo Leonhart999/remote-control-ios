@@ -780,6 +780,10 @@ impl App {
             Page::Settings => set.rect,
         });
         if dev.clicked() {
+            if self.active_group.is_some() {
+                self.active_group = None;
+                self.offline_expanded = false;
+            }
             self.set_page(Page::Devices);
         }
         if plg.clicked() {
