@@ -282,7 +282,7 @@ impl PrivacyController {
     pub(crate) fn set_exclusive_display(&self, on: bool, peer: &str, name: &str, spec: crate::vdisplay::DesiredSpec) -> Result<()> {
         let _op = self.inner.op_lock.lock().unwrap();
         if self.inner.scheduler.lock().unwrap().stopped { bail!("{}", tr("主机正在关闭", "Host is shutting down")); }
-        if self.is_active() { bail!("{}", tr("请先退出隐私屏", "Exit Privacy Screen first")); }
+        if self.is_active() || self.has_pending_overlay() { bail!("{}", tr("请先退出隐私屏", "Exit Privacy Screen first")); }
         self.inner.vdisplay.as_ref().context("Virtual display manager unavailable")?.set_exclusive_display(on, peer, name, spec)?;
         self.cancel_deadline(|a| matches!(a, ScheduledAction::ExclusiveDisconnect { .. }));
         Ok(())
@@ -316,9 +316,9 @@ impl PrivacyController {
                         log!("privacy: disconnect lock not confirmed");
                     }
                 }
-                vd.exit_exclusive_for_peer(peer)?;
+                let exited = vd.exit_exclusive_for_peer(peer)?;
                 self.cancel_deadline(|a| matches!(a, ScheduledAction::ExclusiveDisconnect { owner_peer_id, .. } if owner_peer_id == peer));
-                notify_vd = Some(vd.clone());
+                notify_vd = exited.then(|| vd.clone());
                 true
             } else {
                 false
@@ -425,6 +425,8 @@ impl PrivacyController {
             return None;
         }
         let _op = self.inner.op_lock.lock().unwrap();
+        let taken = self.inner.pending_overlay.lock().unwrap().take_if(|p| p.owner_peer_id == from);
+        if let Some(mut handle) = taken.and_then(|p| p.staged) { handle.stop(); }
         let mut transferred = None;
         if let Some(l) = self.inner.lease.lock().unwrap().as_mut() && l.owner_peer_id == from {
             l.owner_peer_id = to.to_owned();
@@ -875,15 +877,19 @@ impl PrivacyController {
 
     pub fn disable(&self, lock_first: bool) -> Result<()> {
         let _op = self.inner.op_lock.lock().unwrap();
-        self.disable_locked_with(lock_first, || self.disable_physical_topology(), lock_workstation_and_wait)
+        let result = self.disable_locked_with(lock_first, || self.disable_physical_topology(), lock_workstation_and_wait);
+        drop(_op);
+        self.notify_disable_result(result)
     }
 
     pub fn disable_from_peer(&self, peer: &str, lock_first: bool) -> Result<()> {
         let _op = self.inner.op_lock.lock().unwrap();
-        self.disable_from_peer_locked(peer, lock_first)
+        let result = self.disable_from_peer_locked(peer, lock_first);
+        drop(_op);
+        self.notify_disable_result(result)
     }
 
-    fn disable_from_peer_locked(&self, peer: &str, lock_first: bool) -> Result<()> {
+    fn disable_from_peer_locked(&self, peer: &str, lock_first: bool) -> Result<bool> {
         if self.inner.lease.lock().unwrap().as_ref().is_some_and(|l| l.owner_peer_id != peer) {
             bail!("仅原主控可关闭隐私屏 / Only the owning controller may disable privacy screen");
         }
@@ -896,7 +902,7 @@ impl PrivacyController {
         };
         drop(taken);
         if lock_first && !self.is_active() {
-            return Ok(());
+            return Ok(false);
         }
         self.disable_locked_with(lock_first, || self.disable_physical_topology(), lock_workstation_and_wait)
     }
@@ -906,13 +912,13 @@ impl PrivacyController {
         lock_first: bool,
         remove_physical: impl FnOnce() -> Result<()>,
         lock_fn: impl FnOnce(bool, Option<u32>) -> bool,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let taken = self.inner.pending_overlay.lock().unwrap().take();
         drop(taken);
         self.cancel_deadline(|_| true);
         let (lease_id, is_physical, console_session_id) = {
             let st = self.inner.lease.lock().unwrap();
-            let Some(a) = st.as_ref() else { return Ok(()) };
+            let Some(a) = st.as_ref() else { return Ok(false) };
             (a.lease_id, matches!(a.backend, PrivacyBackend::Physical), a.console_session_id)
         };
         log!("privacy: disabling {} (lease={lease_id}, lock_first={lock_first})", if is_physical { "physical" } else { "overlay" });
@@ -934,16 +940,23 @@ impl PrivacyController {
             }
             return Err(e);
         }
-        let Some(active) = self.inner.lease.lock().unwrap().take() else { return Ok(()) };
+        let Some(active) = self.inner.lease.lock().unwrap().take() else { return Ok(false) };
         drop(active.input_blocker);
         if let PrivacyBackend::Overlay { mut guard } = active.backend {
             guard.stop();
         }
-        if lock_first && let Some(vd) = &self.inner.vdisplay {
-            vd.exit_exclusive_for_peer(&active.owner_peer_id)?;
-        }
+        let exited = if lock_first && let Some(vd) = &self.inner.vdisplay {
+            vd.exit_exclusive_for_peer(&active.owner_peer_id)?
+        } else { false };
         if !crate::host::any_desktop_active() {
             self.restore_dpi_if_idle_locked();
+        }
+        Ok(exited)
+    }
+
+    fn notify_disable_result(&self, result: Result<bool>) -> Result<()> {
+        if result? && let Some(vd) = &self.inner.vdisplay {
+            crate::host::notify_exclusive_display_changed(vd);
         }
         Ok(())
     }
@@ -1088,10 +1101,12 @@ impl PrivacyController {
     pub(crate) fn disconnect_lease(&self, lease_id: u64, peer: Option<&str>) -> Result<()> {
         let _op = self.inner.op_lock.lock().unwrap();
         if self.active_lease_id() != Some(lease_id) { return Ok(()); }
-        match peer {
+        let result = match peer {
             Some(id) => self.disable_from_peer_locked(id, true),
             None => self.disable_locked_with(true, || self.disable_physical_topology(), lock_workstation_and_wait),
-        }
+        };
+        drop(_op);
+        self.notify_disable_result(result)
     }
 
     pub fn on_host_disconnect(&self) {
@@ -1163,18 +1178,17 @@ impl PrivacyController {
             if let Some(vd) = &self.inner.vdisplay { vd.exit_exclusive_display_local()?; }
             Ok(())
         };
-        let Some(active) = self.inner.lease.lock().unwrap().take() else { return exit_exclusive() };
-        drop(active.input_blocker);
-        match active.backend {
-            PrivacyBackend::Overlay { mut guard } => guard.stop(),
-            PrivacyBackend::Physical => {
-                // Always exit physical privacy before process exit or service handoff;
-                // otherwise the replacement helper starts without the in-memory snapshot.
-                if let Err(e) = remove_physical() {
-                    return Err(e.context("Could not restore physical displays during shutdown"));
+        if self.is_physical_active() {
+            if let Err(e) = remove_physical() {
+                if (!os_shutdown || exclusive) && let Some(active) = self.inner.lease.lock().unwrap().as_mut() {
+                    active.input_blocker.take();
                 }
+                return Err(e.context("Could not restore physical displays during shutdown"));
             }
         }
+        let Some(active) = self.inner.lease.lock().unwrap().take() else { return exit_exclusive() };
+        drop(active.input_blocker);
+        if let PrivacyBackend::Overlay { mut guard } = active.backend { guard.stop(); }
         exit_exclusive()?;
         if !os_shutdown && !crate::host::any_desktop_active() {
             self.restore_dpi_if_idle_locked();
@@ -1310,7 +1324,9 @@ impl PrivacyController {
                     let still_matches = self.inner.lease.lock().unwrap().as_ref()
                         .is_some_and(|l| l.lease_id == lease_id && l.owner_peer_id == owner_peer_id)
                         && !crate::host::peer_has_primary(&owner_peer_id);
-                    if still_matches && let Err(e) = self.disable_locked_with(true, || self.disable_physical_topology(), lock_workstation_and_wait) {
+                    let result = if still_matches { self.disable_locked_with(true, || self.disable_physical_topology(), lock_workstation_and_wait) } else { Ok(false) };
+                    drop(_op);
+                    if let Err(e) = self.notify_disable_result(result) {
                         log!("privacy: disconnect lock/unmask failed (lease={lease_id}, retries_left={retries_left}): {e:#}");
                         retries_left > 0
                     } else {
@@ -1742,6 +1758,40 @@ mod pending_overlay_tests {
         ctrl.shutdown_with(true, false, || Ok(()), |_, _| true).unwrap();
         assert!(cold2_stopped.load(Ordering::SeqCst));
 
+        let _ = std::fs::remove_dir_all(key.parent().unwrap());
+    }
+
+    #[test]
+    fn shutdown_failed_restore_keeps_lease_and_rechecks_lock_on_retry() {
+        let key = temp_key("shutdown-retry");
+        let ctrl = PrivacyController::new(key.clone(), false, None);
+        let id = ctrl.commit_lease("owner", 1, Some(1), PrivacyBackend::Physical, InputBlocker::noop());
+        assert!(ctrl.shutdown_with(false, false, || bail!("restore failed"), |_,_| true).is_err());
+        assert_eq!(ctrl.active_lease_id(), Some(id));
+        assert!(ctrl.shutdown_with(false, false, || panic!("must keep protection"), |_,_| false).is_err());
+        assert_eq!(ctrl.active_lease_id(), Some(id));
+        ctrl.shutdown_with(false, false, || Ok(()), |_,_| true).unwrap();
+        assert!(!ctrl.is_active());
+        let _ = std::fs::remove_dir_all(key.parent().unwrap());
+    }
+
+    #[test]
+    fn takeover_stops_only_matching_staged_overlay_and_pending_excludes_exclusive() {
+        let key = temp_key("takeover-staged");
+        let ctrl = PrivacyController::new(key.clone(), false, None);
+        let (handle, _, stopped, _) = fake_overlay();
+        *ctrl.inner.pending_overlay.lock().unwrap() = Some(PendingOverlay {
+            owner_peer_id: "a".into(), bound_session_id: 20, fallback_notice: String::new(),
+            staged: Some(handle), console_session_id: Some(1),
+        });
+        ctrl.transfer_owner("other", "b");
+        assert!(ctrl.has_pending_overlay());
+        let err = ctrl.set_exclusive_display(true, "a", "A", Default::default()).unwrap_err();
+        assert_eq!(err.to_string(), tr("请先退出隐私屏", "Exit Privacy Screen first"));
+        ctrl.transfer_owner("a", "b");
+        assert!(!ctrl.has_pending_overlay());
+        assert!(stopped.load(Ordering::SeqCst));
+        assert!(!ctrl.disable_locked_with(true, || panic!(), |_,_| panic!()).unwrap());
         let _ = std::fs::remove_dir_all(key.parent().unwrap());
     }
 

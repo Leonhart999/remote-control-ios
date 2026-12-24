@@ -1575,13 +1575,13 @@ impl VirtualDisplayManager {
         result
     }
 
-    pub(crate) fn exit_exclusive_for_peer(&self, peer: &str) -> Result<()> {
+    pub(crate) fn exit_exclusive_for_peer(&self, peer: &str) -> Result<bool> {
         let _op = self.inner.op_lock.lock().unwrap();
         let next = self.inner.state.lock().unwrap().desired.clone();
         if next.exclusive_owner.as_deref() == Some(peer) && !crate::host::peer_has_desktop(peer) {
-            self.exit_exclusive_locked(next)?;
+            return self.exit_exclusive_locked(next);
         }
-        Ok(())
+        Ok(false)
     }
 
     pub(crate) fn exit_exclusive_for_gen(&self, expected_gen: u64, expected_peer: Option<&str>) -> Result<bool> {

@@ -2063,16 +2063,21 @@ async fn display_op_worker(
             Msg::SetExclusiveDisplay { on, spec } if shared_services => {
                 #[cfg(windows)]
                 {
-                    let (p, peer, name, state) = (privacy.clone(), peer_id.to_owned(), peer_name.to_owned(), sh.clone());
-                    let (result, roster) = tokio::task::spawn_blocking(move || {
-                        let result = p.set_exclusive_display(on,&peer,&name,crate::vdisplay::DesiredSpec {
-                            width: spec.width, height: spec.height, hz: spec.hz, dpi_percent: spec.dpi_percent
+                    let (p, peer, name, vd) = (privacy.clone(), peer_id.to_owned(), peer_name.to_owned(), vdisplay.cloned());
+                    let result = tokio::task::spawn_blocking(move || {
+                        let before = vd.as_ref().and_then(VirtualDisplayManager::exclusive_display_state);
+                        let result = p.set_exclusive_display(on, &peer, &name, crate::vdisplay::DesiredSpec {
+                            width: spec.width, height: spec.height, hz: spec.hz, dpi_percent: spec.dpi_percent,
                         });
-                        let roster = result.as_ref().ok().map(|_| crate::monitors::refresh_after_change(&state.monitors));
-                        (result, roster)
+                        if let Some(vd) = &vd && (result.is_ok() || before != vd.exclusive_display_state()) {
+                            notify_exclusive_display_changed(vd);
+                            notify_detached_monitors_changed();
+                        }
+                        result
                     }).await?;
-                    if let Some(roster) = roster { wtx.send(roster)?; sh.notify_wake(); notify_detached_monitors_changed(); }
-                    wtx.send(exclusive_state(vdisplay, true, result.err().map(|e| format!("{e:#}")).unwrap_or_default()))?;
+                    if let Err(e) = result {
+                        wtx.send(exclusive_state(vdisplay, true, format!("{e:#}")))?;
+                    }
                 }
                 #[cfg(target_os = "macos")]
                 {
