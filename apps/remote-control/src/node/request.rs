@@ -76,6 +76,8 @@ fn generation_snapshot_and_combined_proof_use_the_live_node() -> Result<()> {
     assert!(snapshot.lines().any(|s| s == format!("gen\t{}", node.state_generation())));
     assert!(node.sh.st.lock().unwrap().lobby_seen.is_none());
     assert!(node.request("wait-snapshot\tbad").starts_with("err\t"));
+    assert!(node.request(&format!("wait-snapshot\t{before}\tvexclusive")).contains("gen\t"));
+    assert!(node.sh.st.lock().unwrap().lobby_window.is_none());
     let session = SecretKey::generate().public();
     let before_dial = node.state_generation();
     let reply = node.request(&format!("dial-proof\t{}\t{session}", node.sh.me));
@@ -145,8 +147,8 @@ impl Node {
             // Record the requesting window now. A long poll returning after a hide/show
             // must not revive an older window or overwrite a newer tray heartbeat.
             #[cfg(win_mac_desktop)]
-            if f.get(3) == Some(&"file-text") { self.text_heartbeat(f[2]); }
-            if !tray && self.lobby_heartbeat(&mut self.sh.st.lock().unwrap(), f.get(2).copied()) {
+            if wait_args.get(1) == Some(&"file-text") { self.text_heartbeat(wait_args[0]); }
+            if !tray && self.lobby_heartbeat(&mut self.sh.st.lock().unwrap(), wait_args.first().copied()) {
                 self.sh.changed();
             }
             if self.state_generation() == last {
@@ -154,12 +156,12 @@ impl Node {
             }
             // Refresh the heartbeat on return without reviving a closed or superseded
             // window so an idle 2.5 s long poll does not consume the LOBBY_GONE budget.
-            let window = f.get(2).copied();
+            let window = wait_args.first().copied();
             #[cfg(win_mac_desktop)]
-            if f.get(3) == Some(&"file-text") {
+            if wait_args.get(1) == Some(&"file-text") {
                 if let Some(poll) = TEXT_LOBBY.lock().unwrap().as_mut()
                     && poll.node.upgrade().is_some_and(|n| n.generation.same_channel(&self.sh.generation))
-                    && poll.window == f[2]
+                    && poll.window == wait_args[0]
                 {
                     poll.seen = Instant::now();
                 }

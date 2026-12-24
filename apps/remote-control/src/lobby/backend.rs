@@ -705,6 +705,8 @@ struct Sh {
     busy: Mutex<Option<String>>,
     /// Creating, closing or installing virtual display / driver.
     vdisplay_busy: AtomicBool,
+    exit_exclusive_busy: AtomicBool,
+    vexclusive_query: AtomicBool,
     /// Installing or uninstalling the virtual gamepad (ViGEmBus) driver.
     gamepad_busy: AtomicBool,
     /// The lobby's own messages (sessions, install), not yet shown.
@@ -1209,7 +1211,6 @@ impl Sh {
     /// removed from the command line) and the snapshot fresh.
     fn poll(self: &Arc<Self>) {
         let mut generation = None;
-        let mut vexclusive_query = cfg!(windows);
         let mut next_files = Instant::now();
         let mut files_shown = self.shown.load(Ordering::SeqCst);
         let mut last_mode_check = Instant::now() - Duration::from_secs(10);
@@ -1253,6 +1254,7 @@ impl Sh {
             }
             // Hidden in the tray, the window does not count as open (`node::lobby_open`).
             let seq = self.snap_gen.load(Ordering::SeqCst);
+            let vexclusive_query = self.vexclusive_query.load(Ordering::SeqCst);
             let ask = match generation {
                 Some(n) => {
                     let tray = if self.visible.load(Ordering::SeqCst) { "" } else { "\ttray" };
@@ -1331,7 +1333,7 @@ impl Sh {
                 }
                 Err(e) => {
                     if vexclusive_query && e.to_string().contains("bad wait-snapshot arguments") {
-                        vexclusive_query = false;
+                        self.vexclusive_query.store(false, Ordering::SeqCst);
                         generation = None;
                         continue;
                     }
@@ -1379,6 +1381,8 @@ impl Backend {
             sessions: Mutex::default(),
             busy: Mutex::default(),
             vdisplay_busy: AtomicBool::new(false),
+            exit_exclusive_busy: AtomicBool::new(false),
+            vexclusive_query: AtomicBool::new(cfg!(windows)),
             gamepad_busy: AtomicBool::new(false),
             notes: Mutex::default(),
             job: Mutex::default(),
@@ -1816,7 +1820,7 @@ impl Backend {
     /// Takes a new snapshot now rather than at the next poll.
     fn refresh(&self) {
         let seq = self.sh.snap_gen.fetch_add(1, Ordering::SeqCst) + 1;
-        let ask = self.sh.snapshot_query(cfg!(windows));
+        let ask = self.sh.snapshot_query(self.sh.vexclusive_query.load(Ordering::SeqCst));
         if let Ok((s, has_lang, has_theme, has_axes)) = self.sh.request(&ask).and_then(|t| parse_snap(&t)) {
             let mut cur = self.sh.snap.lock().unwrap();
             if self.sh.snap_gen.load(Ordering::SeqCst) == seq {
@@ -2035,7 +2039,8 @@ impl Backend {
     }
 
     fn vdisplay_layout_request(&self, thread_name: &str, request: String, track_busy: bool) {
-        if track_busy && self.sh.vdisplay_busy.swap(true, Ordering::SeqCst) {
+        let busy: fn(&Sh, bool) -> &AtomicBool = |sh, track_busy| if track_busy { &sh.vdisplay_busy } else { &sh.exit_exclusive_busy };
+        if busy(&self.sh, track_busy).swap(true, Ordering::SeqCst) {
             return;
         }
         let b = self.clone();
@@ -2045,14 +2050,11 @@ impl Backend {
             if let Err(e) = b.sh.request(&request) {
                 b.sh.note(Tone::Err, format!("{e:#}"));
             }
-            if track_busy {
-                b.sh.vdisplay_busy.store(false, Ordering::SeqCst);
-            }
             b.refresh();
+            busy(&b.sh, track_busy).store(false, Ordering::SeqCst);
+            b.sh.changed();
         }) {
-            if track_busy {
-                self.sh.vdisplay_busy.store(false, Ordering::SeqCst);
-            }
+            busy(&self.sh, track_busy).store(false, Ordering::SeqCst);
             self.sh.note(Tone::Err, e.to_string());
         }
     }

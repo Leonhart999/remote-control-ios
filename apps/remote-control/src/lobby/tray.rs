@@ -196,13 +196,7 @@ fn trigger_exit_exclusive() {
     if !EXCLUSIVE_ACTIVE.load(Ordering::SeqCst) {
         return;
     }
-    if EXIT_EXCLUSIVE_HANDLER.get().is_some() {
-        std::thread::spawn(|| {
-            if let Some(f) = EXIT_EXCLUSIVE_HANDLER.get() {
-                f();
-            }
-        });
-    }
+    if let Some(f) = EXIT_EXCLUSIVE_HANDLER.get() { f(); }
 }
 
 struct Handlers {
