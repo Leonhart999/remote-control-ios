@@ -1,6 +1,13 @@
 import XCTest
 
 final class EasyTierRoomTests: XCTestCase {
+    func testPeerIPv6RequiresBracketsAndPort() {
+        XCTAssertTrue(EasyTierRoomCodec.isValidPeerURL("tcp://[2001:db8::1]:11010"))
+        for invalid in ["tcp://2001:db8::1", "tcp://foo:bar:11010", "tcp://[not:v6]:42"] {
+            XCTAssertFalse(EasyTierRoomCodec.isValidPeerURL(invalid))
+        }
+    }
+
     func testDecodesCanonicalRustVector() {
         let code = "rcet1:eyJuIjoiYSIsInMiOiJiIiwicCI6WyJ0Y3A6Ly94OjEiXX0"
         let room = EasyTierRoomCodec.decode(code)

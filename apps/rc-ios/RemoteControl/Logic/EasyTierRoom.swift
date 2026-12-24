@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 /// Built-in EasyTier room configuration (`rcet1:<base64url JSON>`).
 struct EasyTierRoom: Codable, Equatable {
@@ -76,6 +77,11 @@ enum EasyTierRoomCodec {
         let host = addr[..<colon]
         let portStr = addr[addr.index(after: colon)...]
         guard !host.isEmpty, let port = UInt16(portStr), port != 0 else { return false }
+        if host.contains(":") || host.contains("[") || host.contains("]") {
+            guard host.first == "[", host.last == "]" else { return false }
+            var address = in6_addr()
+            return inet_pton(AF_INET6, String(host.dropFirst().dropLast()), &address) == 1
+        }
         return true
     }
 

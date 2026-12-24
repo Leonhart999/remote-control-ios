@@ -75,6 +75,7 @@ final class PairingCaptureService: NSObject, AVCaptureMetadataOutputObjectsDeleg
         guard metadata.availableMetadataObjectTypes.contains(.qr) else { return false }
         metadata.setMetadataObjectsDelegate(self, queue: Self.queue)
         metadata.metadataObjectTypes = [.qr]
+        if let region { metadata.rectOfInterest = region }
         output = metadata
         device = camera
 

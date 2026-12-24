@@ -29,11 +29,15 @@ final class UnlockVault {
             return false
         }
         let query = baseQuery(for: hostId)
-        SecItemDelete(query as CFDictionary)
-        var addQuery = query
-        addQuery[kSecValueData as String] = secretData
-        addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
-        let status = SecItemAdd(addQuery as CFDictionary, nil)
+        let attributes: [String: Any] = [
+            kSecValueData as String: secretData,
+            kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+        ]
+        var status = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
+        if status == errSecItemNotFound {
+            let addition = query.merging(attributes) { _, new in new }
+            status = SecItemAdd(addition as CFDictionary, nil)
+        }
         guard status == errSecSuccess else { return false }
 
         var meta = listMeta()
@@ -55,10 +59,11 @@ final class UnlockVault {
     @discardableResult
     func remove(hostId: String) -> Bool {
         let status = SecItemDelete(baseQuery(for: hostId) as CFDictionary)
+        guard status == errSecSuccess || status == errSecItemNotFound else { return false }
         var meta = listMeta()
         let existed = meta.removeValue(forKey: hostId) != nil
         if existed { persistMeta(meta) }
-        return status == errSecSuccess || status == errSecItemNotFound || existed
+        return true
     }
 
     func read(hostId: String) -> (secret: String, meta: UnlockCredentialMeta)? {

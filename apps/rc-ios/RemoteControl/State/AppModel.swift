@@ -916,12 +916,18 @@ final class AppModel: ObservableObject {
     func applyEasyTierRoomCode(_ raw: String, enable: Bool = true) -> Feedback {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let decoded = EasyTierRoomCodec.decode(trimmed) ?? bridge.decodeRoom(trimmed),
-              saveEasyTierRoom(decoded, enable: enable) else {
+              decoded.peers.allSatisfy(EasyTierRoomCodec.isValidPeerURL) else {
             return Feedback(ok: false, message: tr("EasyTier 房间码无效，请检查后重试", "Invalid EasyTier room code"))
         }
+        easyTierRoom = decoded
+        easyTierEnabled = enable
+        defaults.set(trimmed, forKey: Self.easyTierCodeKey)
+        defaults.set(enable, forKey: Self.easyTierEnabledKey)
+        io.async { self.bridge.setEasyTier(enable ? trimmed : "") }
         return Feedback(
             ok: true,
-            message: tr("已导入并启用 EasyTier 房间「\(decoded.name)」", "Imported and enabled EasyTier room \"\(decoded.name)\"")
+            message: enable ? tr("已导入并启用 EasyTier 房间「\(decoded.name)」", "Imported and enabled EasyTier room \"\(decoded.name)\"")
+                : tr("已导入 EasyTier 房间「\(decoded.name)」", "Imported EasyTier room \"\(decoded.name)\"")
         )
     }
 
@@ -1030,6 +1036,8 @@ final class AppModel: ObservableObject {
 
     private func connect(_ device: DeviceItem, initialDisplay: MonitorInfo?, window: RunningWindowItem? = nil,
                          retryingFirstFrame: Bool = false) {
+        clipboardSync.resetSession(currentChangeCount: clipboardBridge.changeCount)
+        lastClipboardStatus = nil
         if !retryingFirstFrame { firstFrameDeadline = FirstFrameDeadline() }
         canRetryPrivacyWithOverlay = false
         pictureInPicture.cancel()
@@ -1147,6 +1155,8 @@ final class AppModel: ObservableObject {
 
     /// Ends the session and goes back to the devices list.
     func disconnect() {
+        clipboardSync.resetSession(currentChangeCount: clipboardBridge.changeCount)
+        lastClipboardStatus = nil
         pictureInPicture.cancel()
         cancelShortcut()
         canRetryPrivacyWithOverlay = false
@@ -1418,7 +1428,7 @@ final class AppModel: ObservableObject {
     }
 
     func acceptsDirectIme(token: UInt64, epoch: UInt64) -> Bool {
-        directIme && imeEpoch == epoch && matchesSessionToken(token) && canSendSessionInput && !sessionSheetPresented
+        directIme && imeEpoch == epoch && matchesSessionToken(token) && canSendSessionInput && !sessionSheetPresented && !createVirtualDisplayOpen && !remoteLocked
     }
 
     /// Default for new sessions, from Settings or the fullscreen toolbar.
@@ -1726,6 +1736,7 @@ final class AppModel: ObservableObject {
     }
 
     func onExclusiveDisplay(supported: Bool, on: Bool, id: String?, spec: VirtualDisplaySpec, dpi: UInt16, allowed: Bool, error: String) {
+        guard sessionIsAlive else { return }
         guard supported else { clearExclusiveDisplay(); return }
         exclusiveDisplaySupported = true
         guard let id else { return } // Repeated Info must not clear an active display.
@@ -1954,11 +1965,13 @@ final class AppModel: ObservableObject {
         OrientationLock.mask = requested
         controller?.setNeedsUpdateOfSupportedInterfaceOrientations()
         scene.requestGeometryUpdate(.iOS(interfaceOrientations: requested)) { [weak self, weak controller] _ in
-            guard let self, self.orientationLock == requested else { return }
-            self.orientationLock = previous
-            OrientationLock.mask = previous
-            controller?.setNeedsUpdateOfSupportedInterfaceOrientations()
-            self.showToast("当前窗口无法切换方向")
+            DispatchQueue.main.async { [weak self, weak controller] in
+                guard let self, self.orientationLock == requested else { return }
+                self.orientationLock = previous
+                OrientationLock.mask = previous
+                controller?.setNeedsUpdateOfSupportedInterfaceOrientations()
+                self.showToast("当前窗口无法切换方向")
+            }
         }
     }
 
@@ -2114,7 +2127,7 @@ final class AppModel: ObservableObject {
             }
             if let device = self.activeDevice, self.firstFrameDeadline.takeRetry() {
                 let targetDisplay: MonitorInfo? = self.layer == .fullscreen
-                    ? self.monitors.first(where: { $0.index == self.currentMonitor })
+                    ? self.monitors.first(where: { $0.index == self.currentMonitor && !$0.displayID.isEmpty })
                     : nil
                 let targetWindow: RunningWindowItem? = targetDisplay != nil ? self.activeWindow : nil
                 self.connect(device, initialDisplay: targetDisplay, window: targetWindow, retryingFirstFrame: true)
@@ -2185,6 +2198,10 @@ final class AppModel: ObservableObject {
             hostCursor.update(nil)
         }
         if redialing {
+            lockOnDisconnectSynced = false
+            privacyTimeoutWork?.cancel()
+            privacyTimeoutWork = nil
+            pendingPrivacy = nil
             resetHostInputCapabilities()
             privacyReported = false
             shortcutLiveDisplayID = nil

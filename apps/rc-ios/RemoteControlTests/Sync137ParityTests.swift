@@ -4,6 +4,15 @@ import XCTest
 final class Sync137ParityTests: XCTestCase {
     // MARK: - AutoImePolicy
 
+    func testClipboardResetDropsPreviousHostDigest() {
+        var engine = ClipboardSyncEngine(enabled: true, autoPushOnForeground: true)
+        let payload = ClipboardPayload.text("same text")
+        engine.recordRemoteApplied(payload, newChangeCount: 2)
+        XCTAssertNil(engine.prepareOutgoing(payload, changeCount: 3, manual: false))
+        engine.resetSession(currentChangeCount: 3)
+        XCTAssertEqual(engine.prepareOutgoing(payload, changeCount: 4, manual: false), payload)
+    }
+
     func testAutoImePolicyOpensAndClosesOnMatchingSequence() {
         var policy = AutoImePolicy()
         let seq1 = policy.nextSequence()
