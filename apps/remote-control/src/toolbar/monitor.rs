@@ -1685,7 +1685,13 @@ fn more_privacy_layout(
     }
     y += px(20);
 
-    let overlay_selected = if look.privacy_screen { !look.privacy_physical } else { look.privacy_overlay };
+    let overlay_selected = if look.host_linux {
+        true
+    } else if look.privacy_screen {
+        !look.privacy_physical
+    } else {
+        look.privacy_overlay
+    };
     let mode_rows = [
         (true, tr("黑屏遮罩（兼容性强）", "Black-screen overlay (Best compatibility)"), overlay_selected),
         (false, tr("物理熄屏", "Physical screen off"), !overlay_selected),
@@ -1694,6 +1700,7 @@ fn more_privacy_layout(
     let radio_cx = pad + px(12) + px(6);
     let text_l = radio_cx + px(12);
     for (overlay, label, selected) in mode_rows {
+        let row_disabled = look.privacy_screen || (!overlay && look.host_linux);
         elems.push(MonElem::Button {
             r: rect(pad + px(4), y, w - pad - px(4), y + mode_rh),
             radius: px(6),
@@ -1701,14 +1708,14 @@ fn more_privacy_layout(
             action: MonAction::SetPrivacyMode(overlay),
             style: BtnStyle::Row,
             active: false,
-            disabled: look.privacy_screen,
+            disabled: row_disabled,
             font: MonFont::Small,
         });
         elems.push(MonElem::Radio { cx: radio_cx, cy: y + mode_rh / 2, r: px(5), active: selected });
         elems.push(MonElem::Text {
             r: rect(text_l, y, w - pad - px(10), y + mode_rh),
             text: label.into(),
-            color: if look.privacy_screen { pal.text3 } else if selected { pal.text } else { pal.text2 },
+            color: if row_disabled { pal.text3 } else if selected { pal.text } else { pal.text2 },
             center: false,
             font: MonFont::Small,
         });

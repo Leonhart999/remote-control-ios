@@ -237,6 +237,9 @@ RcOhosCallbacks callbacks() {
     c.on_host_mac=[](void *, uint64_t session_token, bool mac) {
         push(object({{"type",json("hostMac")}, {"sessionToken",json(session_token)}, {"mac",json(mac)}}));
     };
+    c.on_host_linux=[](void *, uint64_t session_token, bool linux_host) {
+        push(object({{"type",json("hostLinux")}, {"sessionToken",json(session_token)}, {"linux",json(linux_host)}}));
+    };
     c.on_vdriver_status=[](void *, uint64_t session_token, int32_t status, const char *error) {
         push(object({{"type",json("vdriverStatus")}, {"sessionToken",json(session_token)}, {"status",json(status)}, {"error",json(error)}}));
     };

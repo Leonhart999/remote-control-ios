@@ -42,6 +42,7 @@ typedef struct RcOhosCallbacks {
     void (*on_relative_mouse)(void *ctx, uint64_t session_token, bool active);
     void (*on_touch_capability)(void *ctx, uint64_t session_token, bool supported);
     void (*on_host_mac)(void *ctx, uint64_t session_token, bool mac);
+    void (*on_host_linux)(void *ctx, uint64_t session_token, bool linux_host);
     void (*on_vdriver_status)(void *ctx, uint64_t session_token, int32_t status, const char *error);
     void (*on_vdisplay_error)(void *ctx, uint64_t session_token, const char *message);
     void (*on_gamepad_rumble)(void *ctx, uint64_t session_token, int32_t slot, int32_t large_motor, int32_t small_motor);

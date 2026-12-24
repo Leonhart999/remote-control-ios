@@ -450,6 +450,7 @@ export class RcAppStore {
   @Trace nativeMultiTouch: boolean = false;
   @Trace hostSupportsMultiTouch: boolean = false;
   @Trace hostMac: boolean = false;
+  @Trace hostLinux: boolean = false;
   @Trace fullscreenOrientation: FullscreenOrientation = FullscreenOrientation.Auto;
   @Trace remoteRelativeMouse: boolean = false;
   @Trace gamepadDriverStatus: number = GDRIVER_UNKNOWN;
@@ -612,6 +613,7 @@ export class RcAppStore {
       nativeMultiTouch: this.nativeMultiTouch,
       hostSupportsMultiTouch: this.hostSupportsMultiTouch,
       hostMac: this.hostMac,
+      hostLinux: this.hostLinux,
       fullscreenOrientation: this.fullscreenOrientation,
       remoteRelativeMouse: this.remoteRelativeMouse,
       toastMessage: this.toastMessage,
@@ -1027,6 +1029,10 @@ export class RcAppStore {
         }
         break;
       }
+      case 'hostLinux': {
+        this.hostLinux = ev.linux;
+        break;
+      }
       case 'vdisplayError': {
         this.vdisplayError = ev.message.length > 0 ? ev.message : null;
         if (this.vdisplayError !== null && !this.createDisplayOpen) {
@@ -1315,6 +1321,7 @@ export class RcAppStore {
     this.activeDevice = device;
     this.quality = quality;
     this.hostMac = knownMac;
+    this.hostLinux = false;
     this.layer = AppLayer.Hub;
     this.sessionPhase = SessionPhase.Connecting;
     this.sessionMessage = '';
@@ -1431,6 +1438,7 @@ export class RcAppStore {
     this.hasFirstFrame = cleared.hasFirstFrame;
     this.hostSupportsMultiTouch = cleared.hostSupportsMultiTouch;
     this.hostMac = cleared.hostMac;
+    this.hostLinux = cleared.hostLinux;
     this.quality = cleared.quality;
     this.remoteRelativeMouse = cleared.remoteRelativeMouse;
     this.autoUnlockAttemptedToken = 0;
@@ -1790,7 +1798,7 @@ export class RcAppStore {
   }
 
   setPrivacyOverlay(overlay: boolean): void {
-    if (this.activeDevice === null) {
+    if (this.activeDevice === null || (!overlay && this.hostLinux)) {
       return;
     }
     RcNative.setPrivacyOverlay(this.activeDevice.id, this.activeSessionToken, overlay);

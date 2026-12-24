@@ -414,6 +414,7 @@ fn test_look() -> Look {
         audio_enabled: true,
         audio_mute_host: false,
         host_mac: false,
+        host_linux: false,
         invert_scroll: false,
         swap_ctrl_cmd: true,
     }
@@ -502,6 +503,15 @@ fn more_menu_exposes_privacy_and_lock_on_disconnect() {
     let lp = LPARAM(((cy & 0xffff) << 16) as isize | (cx & 0xffff) as isize);
     let idx = mon_hit_at(&st, lp).expect("privacy hit");
     assert_eq!(st.mon_hits[idx].0, MonAction::TogglePrivacy);
+
+    // Linux host keeps Privacy mode visible with overlay selected, disabling only Physical screen off.
+    look.host_linux = true;
+    look.privacy_overlay = false;
+    let hits_linux = paint_hits(&more_menu_layout(&px, &st, &look, &PAL_DARK), &st);
+    assert!(!hits_linux.iter().any(|(a, _)| matches!(a, MonAction::SetPrivacyMode(false))));
+    assert!(hits_linux.iter().any(|(a, _)| matches!(a, MonAction::SetPrivacyMode(true))));
+    look.host_linux = false;
+    look.privacy_overlay = true;
 
     // Active privacy screen keeps toggle & auto-enable clickable, and disables lock-on-disconnect and mode switcher.
     look.privacy_screen = true;

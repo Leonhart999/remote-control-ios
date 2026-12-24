@@ -575,6 +575,7 @@ fn mon_cache_key(dpi_px: i32, st: &State, look: &Look, kind: MonPopupKind) -> u6
     (tag, dpi_px, look.full, theme::light(), is_en(), is_detached).hash(&mut h);
     (
         look.host_mac,
+        look.host_linux,
         look.input,
         look.monitor_idx,
         look.remembered_dpi,

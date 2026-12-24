@@ -733,7 +733,7 @@ pub(super) fn run_mon_action(st: &mut State, action: MonAction) -> MonEffect {
             window::send_ctrl(Msg::SetLockOnDisconnect { on });
         }
         MonAction::SetPrivacyMode(overlay) => {
-            if window::privacy_screen() {
+            if window::privacy_screen() || (!overlay && quality::host_linux()) {
                 return MonEffect::Refresh;
             }
             quality::current().set_privacy_overlay(overlay);

@@ -2641,6 +2641,7 @@ export struct FullscreenScreen {
         deviceName: this.store.activeDevice !== null ? this.store.activeDevice.name : '',
         vpnDegraded: this.store.proxyVpnActive,
         hostMac: this.store.hostMac,
+        hostLinux: this.store.hostLinux,
         touchMode: this.store.touchMode,
         nativeMultiTouch: this.store.nativeMultiTouch,
         hostSupportsMultiTouch: this.store.hostSupportsMultiTouch,

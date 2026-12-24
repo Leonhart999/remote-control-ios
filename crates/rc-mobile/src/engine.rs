@@ -688,6 +688,7 @@ impl Callback for DesktopCallback {
         on_relative_mouse(session_token: u64, active: bool);
         on_touch_capability(token: u64, supported: bool);
         on_host_mac(token: u64, mac: bool);
+        on_host_linux(token: u64, linux: bool);
         on_vdriver_status(session_token: u64, status: i32, error: &str);
         on_vdisplay_error(session_token: u64, message: &str);
         on_vdisplay_pref(session_token: u64, pref_json: &str);

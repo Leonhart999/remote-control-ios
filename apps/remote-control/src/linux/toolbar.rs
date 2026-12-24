@@ -2584,7 +2584,8 @@ impl ToolbarUi {
         });
         ui.add_space(4.0);
 
-        let overlay_selected = if on { !physical } else { q.privacy_overlay() };
+        let host_linux = quality::host_linux();
+        let overlay_selected = if host_linux { true } else if on { !physical } else { q.privacy_overlay() };
         let mode_locked = on || pending.is_some() || !allowed;
         if radio_row(
             ui,
@@ -2603,12 +2604,13 @@ impl ToolbarUi {
             ui,
             tr("物理熄屏", "Physical screen off"),
             !overlay_selected,
-            !mode_locked,
+            !(mode_locked || host_linux),
             pal,
             on_glass,
         )
         .clicked()
             && !mode_locked
+            && !host_linux
         {
             q.set_privacy_overlay(false);
         }

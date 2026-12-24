@@ -1758,7 +1758,7 @@ class RcViewModel : ViewModel(), NativeCallback {
     fun setPrivacyOverlay(overlay: Boolean) {
         val token = sessionGen.get()
         val st = _ui.value
-        if (st.hostMac || !st.privacyAllowed || st.privacyScreen || st.pendingPrivacy != null || st.vdisplayPref.privacyOverlay == overlay) return
+        if (st.hostMac || (!overlay && st.hostLinux) || !st.privacyAllowed || st.privacyScreen || st.pendingPrivacy != null || st.vdisplayPref.privacyOverlay == overlay) return
         val devId = st.activeDevice?.id ?: return
         _ui.update { it.copy(vdisplayPref = it.vdisplayPref.copy(privacyOverlay = overlay)) }
         sessionCtrlExecutor.execute { RcNative.nativeSetPrivacyOverlay(devId, token, overlay) }
@@ -2958,6 +2958,11 @@ class RcViewModel : ViewModel(), NativeCallback {
         val devId = _ui.value.activeDevice?.id
         val ctx = appContext
         if (sessionGen.get() == sessionToken && !devId.isNullOrEmpty() && ctx != null) saveHostMacHint(ctx, devId, mac)
+    }
+
+    override fun onHostLinux(sessionToken: Long, linux: Boolean) {
+        if (sessionGen.get() != sessionToken) return
+        _ui.update { if (sessionGen.get() == sessionToken && it.hostLinux != linux) it.copy(hostLinux = linux) else it }
     }
 
     /** Whether this device was a Mac host last time (`host_mac_<id>`; only Macs are stored). */

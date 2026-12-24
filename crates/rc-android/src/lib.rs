@@ -380,6 +380,13 @@ impl Callback for JniCallback {
         });
     }
 
+    fn on_host_linux(&self, token: u64, linux: bool) {
+        self.with_env(|env, obj| {
+            let _ = env.call_method(obj, "onHostLinux", "(JZ)V",
+                &[JValue::Long(token as jlong), JValue::Bool(linux.into())]);
+        });
+    }
+
     fn on_relative_mouse(&self, token: u64, active: bool) {
         self.with_env(|env, obj| {
             let _ = env.call_method(
