@@ -2156,7 +2156,7 @@ impl Backend {
         }
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub(super) fn set_wake_display_on_connect(&self, on: bool) {
         if PREVIEW {
             Arc::make_mut(&mut *self.sh.snap.lock().unwrap()).wake_display_on_connect = on;

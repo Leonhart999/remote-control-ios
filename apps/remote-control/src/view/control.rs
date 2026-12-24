@@ -8,8 +8,9 @@ fn still_there(list: &[crate::proto::MonitorDesc], pinned: &str) -> bool {
     list.iter().any(|m| m.id == pinned)
 }
 
-#[cfg(win_mac_desktop)]
+#[cfg(any(win_mac_desktop, linux_desktop))]
 struct AutoUnlock {
+    #[cfg_attr(not(win_mac_desktop), allow(dead_code))]
     device: Option<String>,
     connected: bool,
     locked: bool,
@@ -17,7 +18,7 @@ struct AutoUnlock {
     sent: bool,
 }
 
-#[cfg(win_mac_desktop)]
+#[cfg(any(win_mac_desktop, linux_desktop))]
 impl AutoUnlock {
     fn new(device: Option<String>) -> Self {
         Self { device, connected: false, locked: false, can_unlock: false, sent: false }
@@ -60,32 +61,39 @@ impl AutoUnlock {
         window::on_unlock_result(ok, reason);
     }
 
-    fn try_send(&mut self, ctrl: &CtrlTx) -> bool {
-        if self.sent || window::detached() {
-            return self.sent;
+    fn try_send(&mut self, #[cfg_attr(not(win_mac_desktop), allow(unused_variables))] ctrl: &CtrlTx) -> bool {
+        #[cfg(not(win_mac_desktop))]
+        {
+            false
         }
-        let Some(dev_id) = self.device.as_deref() else { return false };
-        match crate::unlock_vault::decrypt(dev_id) {
-            Some((mut secret, meta)) => {
-                let sent = if meta.auto {
-                    self.sent = true;
-                    log!("remote host is locked; sending auto-unlock credential (is_pin={})", meta.is_pin);
-                    let _ = ctrl.send(Msg::Unlock {
-                        secret: std::mem::take(&mut secret),
-                        is_pin: meta.is_pin,
-                        auto: true,
-                    });
-                    true
-                } else {
-                    log!("remote host is locked; skipping auto-unlock (auto=false in vault)");
-                    false
-                };
-                crate::unlock_vault::wipe_string(&mut secret);
-                sent
+        #[cfg(win_mac_desktop)]
+        {
+            if self.sent || window::detached() {
+                return self.sent;
             }
-            None => {
-                log!("remote host is locked; no saved unlock credential for this device");
-                false
+            let Some(dev_id) = self.device.as_deref() else { return false };
+            match crate::unlock_vault::decrypt(dev_id) {
+                Some((mut secret, meta)) => {
+                    let sent = if meta.auto {
+                        self.sent = true;
+                        log!("remote host is locked; sending auto-unlock credential (is_pin={})", meta.is_pin);
+                        let _ = ctrl.send(Msg::Unlock {
+                            secret: std::mem::take(&mut secret),
+                            is_pin: meta.is_pin,
+                            auto: true,
+                        });
+                        true
+                    } else {
+                        log!("remote host is locked; skipping auto-unlock (auto=false in vault)");
+                        false
+                    };
+                    crate::unlock_vault::wipe_string(&mut secret);
+                    sent
+                }
+                None => {
+                    log!("remote host is locked; no saved unlock credential for this device");
+                    false
+                }
             }
         }
     }
@@ -96,7 +104,7 @@ pub(super) struct DpiRestore {
     device: Option<String>,
     seen: HashSet<String>,
     early: Option<Vec<MonitorDesc>>,
-    #[cfg(win_mac_desktop)]
+    #[cfg(any(win_mac_desktop, linux_desktop))]
     unlock: AutoUnlock,
 }
 
@@ -126,9 +134,9 @@ impl DpiRestore {
         }
     }
 
-    pub(super) fn connected(&mut self, ctrl: &CtrlTx, #[cfg_attr(not(win_mac_desktop), allow(unused_variables))] hint: u8) {
+    pub(super) fn connected(&mut self, ctrl: &CtrlTx, #[cfg_attr(not(any(win_mac_desktop, linux_desktop)), allow(unused_variables))] hint: u8) {
         if let Some(early) = self.early.take() { self.observe(&early, ctrl); }
-        #[cfg(win_mac_desktop)]
+        #[cfg(any(win_mac_desktop, linux_desktop))]
         self.unlock.connected(hint, ctrl);
     }
 }
@@ -146,7 +154,7 @@ pub(super) fn spawn_ctrl_read(
 ) -> (AbortHandle, watch::Receiver<u8>, Arc<Mutex<DpiRestore>>) {
     let device = input.then(crate::quality::current_device_id).flatten();
     let dpi = Arc::new(Mutex::new(DpiRestore {
-        #[cfg(win_mac_desktop)]
+        #[cfg(any(win_mac_desktop, linux_desktop))]
         unlock: AutoUnlock::new(device.clone()),
         device,
         seen: HashSet::new(),
@@ -222,7 +230,7 @@ pub(super) fn spawn_ctrl_read(
                     log!("host hint: {}", hint_text(what).map_or("picture back", |t| t.0));
                     sh.hint.store(what, Ordering::SeqCst);
                     window::set_no_display(what == crate::proto::HINT_NO_DISPLAY);
-                    #[cfg(win_mac_desktop)]
+                    #[cfg(any(win_mac_desktop, linux_desktop))]
                     if what == crate::proto::HINT_LOCKED {
                         reader_dpi.lock().unwrap().unlock.on_hint(what, &sh.ctrl);
                     }
@@ -344,7 +352,7 @@ pub(super) fn spawn_ctrl_read(
                     window::set_remote_lock_state(locked, can_unlock);
                     toolbar::refresh();
                     log!("remote lock state: locked={locked} can_unlock={can_unlock}");
-                    #[cfg(win_mac_desktop)]
+                    #[cfg(any(win_mac_desktop, linux_desktop))]
                     reader_dpi.lock().unwrap().unlock.on_lock_state(
                         locked,
                         can_unlock,
@@ -358,10 +366,8 @@ pub(super) fn spawn_ctrl_read(
                     } else {
                         log!("remote unlock failed (reason={reason})");
                     }
-                    #[cfg(win_mac_desktop)]
+                    #[cfg(any(win_mac_desktop, linux_desktop))]
                     reader_dpi.lock().unwrap().unlock.on_unlock_result(ok, reason);
-                    #[cfg(linux_desktop)]
-                    window::on_unlock_result(ok, reason);
                 }
                 _ => {}
             }
@@ -464,7 +470,7 @@ mod tests {
             device: Some("host".into()),
             seen: HashSet::new(),
             early: Some(Vec::new()),
-            #[cfg(win_mac_desktop)]
+            #[cfg(any(win_mac_desktop, linux_desktop))]
             unlock: AutoUnlock::new(Some("host".into())),
         };
         let mon = |id: &str, dpi| MonitorDesc {

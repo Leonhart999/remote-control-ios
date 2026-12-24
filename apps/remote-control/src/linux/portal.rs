@@ -145,8 +145,15 @@ async fn authorized<T: SessionPortal>(
     let result = tokio::select! {
         biased;
         _ = closed.next() => {
-            if let Ok(Some(meta)) = restore.metadata() { let _ = restore.discard(&meta); }
-            Err(anyhow::anyhow!("portal session revoked"))
+            if matches!(
+                timeout(Duration::from_secs(1), login.state()).await,
+                Ok(Ok(crate::wayland::SessionState::Locked | crate::wayland::SessionState::Blanked))
+            ) {
+                Err(anyhow::Error::new(crate::wayland::Locked("portal closed while locked or blanked")))
+            } else {
+                if let Ok(Some(meta)) = restore.metadata() { let _ = restore.discard(&meta); }
+                Err(anyhow::anyhow!("portal session revoked"))
+            }
         }
         result = login.revoked() => result,
         _ = async { while !stop.load(Ordering::Acquire) { sleep(Duration::from_millis(20)).await; } } => Ok(()),

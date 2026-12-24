@@ -29,6 +29,7 @@ mod clipboard;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SessionState {
     Unlocked,
+    Blanked,
     Locked,
     Inactive,
 }
@@ -48,9 +49,10 @@ pub(crate) struct Login {
     session: zbus::Proxy<'static>,
     probe: zbus::Proxy<'static>,
     screensaver: Option<zbus::Proxy<'static>>,
+    display_config: Option<zbus::Proxy<'static>>,
 }
 
-fn desktop_is(name: &str) -> bool {
+pub(crate) fn desktop_is(name: &str) -> bool {
     std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default().split(':')
         .any(|part| part.eq_ignore_ascii_case(name))
 }
@@ -162,16 +164,30 @@ impl Login {
         let probe = resolve_session(&bus).await?;
         // Watch changes on a cached proxy; active() uses the uncached identity probe.
         let session = zbus::Proxy::new(&bus, LOGIN_SERVICE, probe.path().clone(), LOGIN_SESSION).await?;
-        let screen = if desktop_is("GNOME") {
+        let is_gnome = desktop_is("GNOME");
+        let screen = if is_gnome {
             Some(("org.gnome.ScreenSaver", "/org/gnome/ScreenSaver"))
         } else if desktop_is("KDE") {
             Some(("org.freedesktop.ScreenSaver", "/org/freedesktop/ScreenSaver"))
         } else { None };
-        let screensaver = if let Some((service, path)) = screen {
+        let (screensaver, display_config) = if let Some((service, path)) = screen {
             let client = zbus::Connection::session().await?;
-            Some(zbus::Proxy::new(&client, service, path, service).await?)
-        } else { None };
-        Ok(Self { session, probe, screensaver })
+            let saver = Some(zbus::Proxy::new(&client, service, path, service).await?);
+            let dc = if is_gnome {
+                zbus::proxy::Builder::new(&client)
+                    .destination("org.gnome.Mutter.DisplayConfig")
+                    .path("/org/gnome/Mutter/DisplayConfig")
+                    .interface("org.gnome.Mutter.DisplayConfig")
+                    .cache_properties(zbus::proxy::CacheProperties::No)
+                    .build()
+                    .await
+                    .ok()
+            } else {
+                None
+            };
+            (saver, dc)
+        } else { (None, None) };
+        Ok(Self { session, probe, screensaver, display_config })
     }
 
     pub(crate) async fn state(&self) -> Result<SessionState> {
@@ -180,11 +196,18 @@ impl Login {
             return Ok(SessionState::Inactive);
         }
         let locked: bool = self.probe.get_property("LockedHint").await?;
+        if locked {
+            return Ok(SessionState::Locked);
+        }
         let saved: bool = match &self.screensaver {
             Some(saver) => saver.call("GetActive", &()).await?,
             None => false,
         };
-        Ok(if locked || saved { SessionState::Locked } else { SessionState::Unlocked })
+        let dpms_off = match &self.display_config {
+            Some(dc) => dc.get_property::<i32>("PowerSaveMode").await.map(|m| m != 0).unwrap_or(false),
+            None => false,
+        };
+        Ok(if saved || dpms_off { SessionState::Blanked } else { SessionState::Unlocked })
     }
 
     pub(crate) async fn active(&self) -> Result<bool> {
@@ -303,23 +326,6 @@ pub(crate) async fn unlocked() -> Result<bool> {
 
 pub(crate) async fn session_state() -> Result<SessionState> {
     timeout(Duration::from_secs(5), async { Login::connect().await?.state().await }).await?
-}
-
-/// Best-effort display wake after remote unlock (GNOME Mutter DPMS).
-pub(crate) async fn wake_display() {
-    let _ = timeout(Duration::from_secs(1), async {
-        let bus = zbus::Connection::session().await?;
-        let proxy = zbus::Proxy::new(
-            &bus,
-            "org.gnome.Mutter.DisplayConfig",
-            "/org/gnome/Mutter/DisplayConfig",
-            "org.gnome.Mutter.DisplayConfig",
-        )
-        .await?;
-        proxy.set_property("PowerSaveMode", 0i32).await?;
-        Ok::<(), anyhow::Error>(())
-    })
-    .await;
 }
 
 #[cfg(feature = "wayland-host")]

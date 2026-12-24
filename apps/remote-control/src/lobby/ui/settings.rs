@@ -672,7 +672,6 @@ impl App {
                     },
                     snap.boot,
                 ),
-                #[cfg(any(windows, target_os = "macos"))]
                 (
                     "lock",
                     ic::LOCK,
@@ -705,7 +704,7 @@ impl App {
                         }
                     });
             }
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             {
                 let title = tr("连接时唤醒屏幕", "Wake display on connect");
                 let mut wake = snap.wake_display_on_connect;
@@ -719,6 +718,9 @@ impl App {
                             b.set_wake_display_on_connect(wake);
                         }
                     });
+            }
+            #[cfg(target_os = "macos")]
+            {
                 Item::new(Lead::Icon(ic::DESKTOP), tr("恢复显示布局", "Restore display layout"))
                     .desc(tr(
                         "隐私屏未能退出时重试。恢复会断开远程桌面，并在需要时先锁定这台 Mac。",

@@ -24,10 +24,11 @@ use x11rb::{
     connection::Connection,
     protocol::{
         Event as XEvent,
+        dpms,
         screensaver::{self, ConnectionExt as _},
         xfixes::{ConnectionExt as _, CursorNotifyMask},
         xkb::ConnectionExt as _,
-        xproto::ConnectionExt as _,
+        xproto::{ConnectionExt as _, ScreenSaver},
     },
     rust_connection::RustConnection,
 };
@@ -84,6 +85,25 @@ pub(crate) fn screen_active(conn: &RustConnection, root: u32) -> Result<()> {
     ensure!(state == u8::from(screensaver::State::OFF) || state == u8::from(screensaver::State::DISABLED),
         Locked("X screen saver active"));
     Ok(())
+}
+
+pub(crate) fn wake_display() {
+    let Ok((conn, _)) = RustConnection::connect(None) else { return };
+    let _ = dpms::force_level(&conn, dpms::DPMSMode::ON);
+    let _ = conn.force_screen_saver(ScreenSaver::RESET);
+    let _ = conn.flush();
+}
+
+pub(crate) fn is_blanked() -> bool {
+    let Ok((conn, screen)) = RustConnection::connect(None) else { return false };
+    let root = conn.setup().roots[screen].root;
+    if matches!(screen_active(&conn, root), Err(e) if e.is::<Locked>()) {
+        return true;
+    }
+    dpms::info(&conn)
+        .ok()
+        .and_then(|c| c.reply().ok())
+        .is_some_and(|info| info.state && u16::from(info.power_level) != u16::from(dpms::DPMSMode::ON))
 }
 
 // Subscribe before the synchronized initial sample. Any subsequent saver

@@ -400,6 +400,11 @@ pub async fn session(
         }
     };
     if !allow_lock_wait {
+        if crate::power::wake_on_connect()
+            && matches!(effective_session_state(display).await, Ok(crate::wayland::SessionState::Blanked))
+        {
+            let _ = wake_blanked_session(display).await;
+        }
         require_unlocked(conn, "pre-consent", crate::wayland::unlocked().await)?;
         if !auto_accept {
             send.write_all(&Msg::Waiting.encode()).await.inspect_err(setup_failed)?;
@@ -519,10 +524,41 @@ struct Channels {
     unlock_busy: Arc<AtomicBool>,
 }
 
+async fn x11_blanked(display: Display) -> bool {
+    matches!(display, Display::X11)
+        && tokio::task::spawn_blocking(crate::x11::is_blanked)
+            .await
+            .unwrap_or(false)
+}
+
+async fn effective_session_state(display: Display) -> Result<crate::wayland::SessionState> {
+    match crate::wayland::session_state().await? {
+        crate::wayland::SessionState::Unlocked if x11_blanked(display).await => {
+            Ok(crate::wayland::SessionState::Blanked)
+        }
+        other => Ok(other),
+    }
+}
+
+async fn wake_blanked_session(display: Display) -> bool {
+    crate::power::wake_display_async().await;
+    for _ in 0..10 {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        match effective_session_state(display).await {
+            Ok(crate::wayland::SessionState::Unlocked) => return true,
+            Ok(crate::wayland::SessionState::Blanked) => {}
+            Ok(crate::wayland::SessionState::Locked | crate::wayland::SessionState::Inactive)
+            | Err(_) => return false,
+        }
+    }
+    false
+}
+
 async fn wait_unlocked(
     response: &mpsc::Sender<Msg>,
     gate: &InputGate,
     locked: &Arc<AtomicBool>,
+    display: Display,
 ) -> Result<()> {
     locked.store(true, Ordering::Release);
     let mut can = gate.enabled() && crate::unlock::helper_available();
@@ -530,18 +566,32 @@ async fn wait_unlocked(
     response.send(Msg::LockState { locked: true, can_unlock: can }).await?;
     let login = crate::wayland::Login::connect().await?;
     let mut poll = tokio::time::interval(Duration::from_millis(400));
+    let mut tried_wake = false;
     poll.tick().await;
     loop {
         poll.tick().await;
         match login.state().await? {
             crate::wayland::SessionState::Unlocked => {
+                if x11_blanked(display).await {
+                    if !tried_wake && crate::power::wake_on_connect() {
+                        tried_wake = true;
+                        crate::power::wake_display_async().await;
+                    }
+                    continue;
+                }
                 locked.store(false, Ordering::Release);
                 AUTO_ATTEMPTED_WHILE_LOCKED.store(false, Ordering::Release);
-                crate::wayland::wake_display().await;
+                crate::power::wake_display_async().await;
                 tokio::time::sleep(Duration::from_millis(250)).await;
                 let _ = response.send(Msg::Hint { what: proto::HINT_NONE }).await;
                 let _ = response.send(Msg::LockState { locked: false, can_unlock: can }).await;
                 return Ok(());
+            }
+            crate::wayland::SessionState::Blanked => {
+                if !tried_wake && crate::power::wake_on_connect() {
+                    tried_wake = true;
+                    crate::power::wake_display_async().await;
+                }
             }
             crate::wayland::SessionState::Locked => {}
             crate::wayland::SessionState::Inactive => {
@@ -574,17 +624,29 @@ async fn run_media(
     mut send_clip: Option<mpsc::Receiver<ClipboardWrite>>,
     locked: &Arc<AtomicBool>,
 ) -> Result<()> {
+    let _awake = crate::power::Awake::enter();
     let target_fps = Arc::new(AtomicU32::new(60));
     loop {
         if allow_lock_wait {
-            match crate::wayland::session_state().await? {
+            match effective_session_state(access.display).await? {
                 crate::wayland::SessionState::Unlocked => {
                     locked.store(false, Ordering::Release);
                     AUTO_ATTEMPTED_WHILE_LOCKED.store(false, Ordering::Release);
                 }
+                crate::wayland::SessionState::Blanked => {
+                    if crate::power::wake_on_connect() && wake_blanked_session(access.display).await {
+                        locked.store(false, Ordering::Release);
+                        AUTO_ATTEMPTED_WHILE_LOCKED.store(false, Ordering::Release);
+                        key.store(true, Ordering::Release);
+                    } else {
+                        ready.store(false, Ordering::Release);
+                        wait_unlocked(response, gate, locked, access.display).await?;
+                        key.store(true, Ordering::Release);
+                    }
+                }
                 crate::wayland::SessionState::Locked => {
                     ready.store(false, Ordering::Release);
-                    wait_unlocked(response, gate, locked).await?;
+                    wait_unlocked(response, gate, locked, access.display).await?;
                     key.store(true, Ordering::Release);
                 }
                 crate::wayland::SessionState::Inactive => {

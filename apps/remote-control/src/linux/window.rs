@@ -413,12 +413,34 @@ pub fn set_remote_windows(list: Vec<WindowDesc>) {
 
 static REMOTE_LOCKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static REMOTE_CAN_UNLOCK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static UNLOCK_DIALOG_ACTION: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 static UNLOCK_FEEDBACK: Mutex<Option<(bool, String, std::time::Instant)>> = Mutex::new(None);
 const UNLOCK_FEEDBACK_TTL: std::time::Duration = std::time::Duration::from_secs(6);
 
+pub fn open_unlock_dialog() {
+    if !input() || detached() || !remote_can_unlock() {
+        return;
+    }
+    UNLOCK_DIALOG_ACTION.store(1, std::sync::atomic::Ordering::Release);
+    crate::toolbar::refresh();
+}
+
+pub fn close_unlock_dialog() {
+    UNLOCK_DIALOG_ACTION.store(2, std::sync::atomic::Ordering::Release);
+    crate::toolbar::refresh();
+}
+
+pub(crate) fn take_unlock_dialog_action() -> u8 {
+    UNLOCK_DIALOG_ACTION.swap(0, std::sync::atomic::Ordering::AcqRel)
+}
+
 pub fn set_remote_lock_state(locked: bool, can_unlock: bool) {
+    let can = locked && can_unlock;
     REMOTE_LOCKED.store(locked, std::sync::atomic::Ordering::Release);
-    REMOTE_CAN_UNLOCK.store(locked && can_unlock, std::sync::atomic::Ordering::Release);
+    REMOTE_CAN_UNLOCK.store(can, std::sync::atomic::Ordering::Release);
+    if !can {
+        close_unlock_dialog();
+    }
     if !locked {
         let mut g = UNLOCK_FEEDBACK.lock().unwrap();
         if g.as_ref().is_some_and(|(ok, _, _)| !ok) {
