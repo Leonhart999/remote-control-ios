@@ -17,6 +17,7 @@ import {
   KeyBarModState,
   MODIFIER_LOCK_WINDOW_MS,
   ModifierStateMachine,
+  PC_ROWS,
   Scan,
   computeDraftDeleteRange,
   keyRepeatIntervalMs,
@@ -554,4 +555,195 @@ test('ui/RemoteKeyboardLogicTest.macPhysicalLayoutSwapsOnlyCtrlAndMeta', () => {
   assert.equal(macPhysicalScan(0xE01D), 0xE05C);
   for (const scan of [Scan.ALT, Scan.SHIFT, 0x2E]) assert.equal(macPhysicalScan(scan), scan);
   assert.deepEqual([2075, 2076, 2077, 2078].map(isMetaKeyCode), [false, true, true, false]);
+});
+
+test('ui/RemoteKeyboardLogicTest.physicalKeyHoldRepeatAndMultiKeySemantics', () => {
+  const states: Map<number, KeyBarModState> = new Map<number, KeyBarModState>();
+  const events: string[] = [];
+  const sm = new ModifierStateMachine({
+    states,
+    onSendKey: (scan: number, down: boolean): void => {
+      events.push(`key(${scan},${down ? 'D' : 'U'})`);
+    },
+    onTapKey: (_scan: number): void => {},
+  });
+
+  // Single key hold -> repeat emits KeyDown only -> KeyUp releases.
+  const gW = sm.onKeyDown(0x11); // W
+  sm.onKeyRepeat(0x11, gW);
+  sm.onKeyRepeat(0x11, gW);
+  sm.onKeyUp(0x11, gW);
+  sm.onKeyRepeat(0x11, gW); // ignored after release
+  assert.deepEqual(events, [
+    `key(${0x11},D)`,
+    `key(${0x11},D)`,
+    `key(${0x11},D)`,
+    `key(${0x11},U)`,
+  ]);
+
+  // Simultaneous multi-key hold (W + D).
+  events.length = 0;
+  const g1 = sm.onKeyDown(0x11);
+  const g2 = sm.onKeyDown(0x20); // D
+  sm.onKeyRepeat(0x11, g1);
+  sm.onKeyUp(0x11, g1);
+  sm.onKeyRepeat(0x20, g2);
+  sm.onKeyUp(0x20, g2);
+  assert.deepEqual(events, [
+    `key(${0x11},D)`,
+    `key(${0x20},D)`,
+    `key(${0x11},D)`,
+    `key(${0x11},U)`,
+    `key(${0x20},D)`,
+    `key(${0x20},U)`,
+  ]);
+
+  // Ordinary PC_ROWS keys default to repeat=true; mod and caps keys default to repeat=false.
+  for (const row of PC_ROWS) {
+    for (const k of row) {
+      assert.equal(k.repeat, !k.mod && !k.caps, `unexpected repeat for ${k.label}`);
+    }
+  }
+});
+
+test('ui/RemoteKeyboardLogicTest.armedModifierSpansHoldRepeatAndReleasesInReverse', () => {
+  let nowMs = 1_000;
+  const states: Map<number, KeyBarModState> = new Map<number, KeyBarModState>();
+  const events: string[] = [];
+  const sm = new ModifierStateMachine({
+    states,
+    onSendKey: (scan: number, down: boolean): void => {
+      events.push(`key(${scan},${down ? 'D' : 'U'})`);
+    },
+    onTapKey: (_scan: number): void => {},
+    clockMs: (): number => nowMs,
+  });
+
+  // Arm Ctrl then Shift.
+  sm.onModifierDown(Scan.CTRL);
+  nowMs += 40;
+  sm.onModifierUp(Scan.CTRL);
+  sm.onModifierDown(Scan.SHIFT);
+  nowMs += 40;
+  sm.onModifierUp(Scan.SHIFT);
+  assert.equal(events.length, 0);
+
+  // Hold A + repeat + overlap B -> modifiers stay down until both A and B lift, then release in reverse.
+  const gA = sm.onKeyDown(0x1E);
+  sm.onKeyRepeat(0x1E, gA);
+  const gB = sm.onKeyDown(0x30);
+  sm.onKeyUp(0x1E, gA);
+  assert.equal(states.get(Scan.CTRL), KeyBarModState.Armed);
+  assert.equal(states.get(Scan.SHIFT), KeyBarModState.Armed);
+  sm.onKeyUp(0x30, gB);
+  assert.equal(states.get(Scan.CTRL), KeyBarModState.Off);
+  assert.equal(states.get(Scan.SHIFT), KeyBarModState.Off);
+  assert.deepEqual(events, [
+    `key(${Scan.CTRL},D)`,
+    `key(${Scan.SHIFT},D)`,
+    `key(${0x1E},D)`,
+    `key(${0x1E},D)`,
+    `key(${0x30},D)`,
+    `key(${0x1E},U)`,
+    `key(${0x30},U)`,
+    `key(${Scan.SHIFT},U)`,
+    `key(${Scan.CTRL},U)`,
+  ]);
+});
+
+test('ui/RemoteKeyboardLogicTest.releaseAllAndGlobalResetClearHeldKeysAndRejectStaleGestures', () => {
+  let nowMs = 1_000;
+  const states: Map<number, KeyBarModState> = new Map<number, KeyBarModState>();
+  const events: string[] = [];
+  const sm = new ModifierStateMachine({
+    states,
+    onSendKey: (scan: number, down: boolean): void => {
+      events.push(`key(${scan},${down ? 'D' : 'U'})`);
+    },
+    onTapKey: (_scan: number): void => {},
+    clockMs: (): number => nowMs,
+  });
+
+  // Arm Shift, hold W -> releaseAll releases W first, then Shift.
+  sm.onModifierDown(Scan.SHIFT);
+  nowMs += 40;
+  sm.onModifierUp(Scan.SHIFT);
+  const gOld = sm.onKeyDown(0x11);
+  sm.releaseAll();
+  assert.deepEqual(events, [
+    `key(${Scan.SHIFT},D)`,
+    `key(${0x11},D)`,
+    `key(${0x11},U)`,
+    `key(${Scan.SHIFT},U)`,
+  ]);
+
+  // Stale gesture callbacks after releaseAll are ignored even if the same key is pressed again.
+  events.length = 0;
+  const gNew = sm.onKeyDown(0x11);
+  sm.onKeyRepeat(0x11, gOld);
+  sm.onKeyUp(0x11, gOld);
+  assert.deepEqual(events, [`key(${0x11},D)`]);
+
+  // resetAfterGlobalRelease clears held keys and latched armed modifiers without emitting KeyUp.
+  events.length = 0;
+  sm.onModifierDown(Scan.CTRL);
+  nowMs += 40;
+  sm.onModifierUp(Scan.CTRL);
+  const gReset = sm.onKeyDown(0x1E);
+  sm.resetAfterGlobalRelease();
+  sm.onKeyRepeat(0x1E, gReset);
+  sm.onKeyUp(0x1E, gReset);
+  sm.releaseAll();
+  assert.deepEqual(events, [`key(${Scan.CTRL},D)`, `key(${0x1E},D)`]);
+  assert.equal(states.get(Scan.CTRL), KeyBarModState.Off);
+});
+
+test('ui/RemoteKeyboardLogicTest.releaseHeldKeysReleasesOnlyHeldKeysAndLatchedArmedModifiers', () => {
+  let nowMs = 1_000;
+  const states: Map<number, KeyBarModState> = new Map<number, KeyBarModState>();
+  const events: string[] = [];
+  const sm = new ModifierStateMachine({
+    states,
+    onSendKey: (scan: number, down: boolean): void => {
+      events.push(`key(${scan},${down ? 'D' : 'U'})`);
+    },
+    onTapKey: (_scan: number): void => {},
+    clockMs: (): number => nowMs,
+  });
+
+  // Lock Ctrl via double-tap.
+  sm.onModifierDown(Scan.CTRL);
+  nowMs += 40;
+  sm.onModifierUp(Scan.CTRL);
+  nowMs += 100;
+  sm.onModifierDown(Scan.CTRL);
+  nowMs += 40;
+  sm.onModifierUp(Scan.CTRL);
+  assert.equal(states.get(Scan.CTRL), KeyBarModState.Locked);
+
+  // Arm Shift and latch it by holding W.
+  sm.onModifierDown(Scan.SHIFT);
+  nowMs += 40;
+  sm.onModifierUp(Scan.SHIFT);
+  const gW = sm.onKeyDown(0x11);
+
+  // Arm Alt without latching it to a held key.
+  sm.onModifierDown(Scan.ALT);
+  nowMs += 40;
+  sm.onModifierUp(Scan.ALT);
+  events.length = 0;
+
+  // releaseHeldKeys releases W and latched Shift, while preserving Locked Ctrl and unlatched Armed Alt.
+  sm.releaseHeldKeys();
+  assert.deepEqual(events, [`key(${0x11},U)`, `key(${Scan.SHIFT},U)`]);
+  assert.equal(states.get(Scan.CTRL), KeyBarModState.Locked);
+  assert.equal(states.get(Scan.ALT), KeyBarModState.Armed);
+  assert.equal(states.get(Scan.SHIFT), KeyBarModState.Off);
+
+  // Stale repeat/up for W are ignored and a repeated releaseHeldKeys is a no-op.
+  events.length = 0;
+  sm.onKeyRepeat(0x11, gW);
+  sm.onKeyUp(0x11, gW);
+  sm.releaseHeldKeys();
+  assert.deepEqual(events, []);
 });

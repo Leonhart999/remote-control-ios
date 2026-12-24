@@ -91,13 +91,22 @@ struct ModifierLatch {
     }
 }
 
-/// A scan code stays down on the host until neither the key bar nor the hardware keyboard
-/// owns it. Only an unowned scan is available for a synchronous shortcut chord to borrow.
+/// A scan code stays down on the host until neither the key bar, an active on-screen modifier
+/// touch, nor the hardware keyboard owns it. Only an unowned scan is available for a synchronous
+/// shortcut chord to borrow.
 struct ModifierOwnership {
     private(set) var latch = ModifierLatch()
+    private var touchHeldCounts: [Int: Int] = [:]
+    private var touchChordUsed: Set<Int> = []
     private var hardwareHeld: Set<Int> = []
 
-    func isHeld(_ scan: Int) -> Bool { latch.state(scan) != .off || hardwareHeld.contains(scan) }
+    func isTouchHeld(_ scan: Int) -> Bool { (touchHeldCounts[scan] ?? 0) > 0 }
+    var anyActive: Bool { latch.anyActive || !touchHeldCounts.isEmpty }
+    var shiftActive: Bool { latch.shiftActive || isTouchHeld(Scan.shift) || isTouchHeld(Scan.rightShift) }
+
+    func isHeld(_ scan: Int) -> Bool {
+        latch.state(scan) != .off || isTouchHeld(scan) || hardwareHeld.contains(scan)
+    }
 
     mutating func toggle(_ scan: Int, nowMs: Int64) -> [ModifierLatch.KeyEvent] {
         let events = latch.toggle(scan, nowMs: nowMs)
@@ -109,15 +118,60 @@ struct ModifierOwnership {
         return unshared(events)
     }
 
+    mutating func beginTouchModifier(_ scan: Int) -> [ModifierLatch.KeyEvent] {
+        let wasHeld = isHeld(scan)
+        touchHeldCounts[scan, default: 0] += 1
+        return wasHeld ? [] : [.init(scan: scan, down: true)]
+    }
+
+    /// Records that a companion ordinary key was pressed while touch-held modifiers were down,
+    /// so lifting those modifiers ends the live chord instead of arming them.
+    mutating func markTouchModifiersUsed() {
+        for scan in touchHeldCounts.keys {
+            touchChordUsed.insert(scan)
+        }
+    }
+
+    mutating func endTouchModifier(_ scan: Int, cancelled: Bool, nowMs: Int64) -> [ModifierLatch.KeyEvent] {
+        guard let count = touchHeldCounts[scan], count > 0 else { return [] }
+        let wasHeld = isHeld(scan)
+        if count > 1 {
+            touchHeldCounts[scan] = count - 1
+            return []
+        }
+        touchHeldCounts.removeValue(forKey: scan)
+        let usedAsChord = touchChordUsed.remove(scan) != nil
+        if !cancelled && !usedAsChord {
+            _ = latch.toggle(scan, nowMs: nowMs)
+        }
+        return wasHeld && !isHeld(scan) ? [.init(scan: scan, down: false)] : []
+    }
+
+    mutating func releaseTouchModifiers() -> [ModifierLatch.KeyEvent] {
+        guard !touchHeldCounts.isEmpty else { return [] }
+        let scans = touchHeldCounts.keys.sorted()
+        touchHeldCounts.removeAll()
+        touchChordUsed.removeAll()
+        return scans
+            .filter { !isHeld($0) }
+            .map { ModifierLatch.KeyEvent(scan: $0, down: false) }
+    }
+
     mutating func releaseArmed() -> [ModifierLatch.KeyEvent] {
+        markTouchModifiersUsed()
         let events = latch.releaseArmed()
         return unshared(events)
     }
 
-    /// Closing the key bar releases its latches, not keys still held on the keyboard.
+    /// Closing the key bar releases its latches and touch holds, not keys still held on the hardware keyboard.
     mutating func releaseAll() -> [ModifierLatch.KeyEvent] {
-        let events = latch.releaseAll()
-        return unshared(events)
+        let heldBefore = Set(latch.activeScans).union(touchHeldCounts.keys)
+        _ = latch.releaseAll()
+        touchHeldCounts.removeAll()
+        touchChordUsed.removeAll()
+        return heldBefore.sorted()
+            .filter { !hardwareHeld.contains($0) }
+            .map { ModifierLatch.KeyEvent(scan: $0, down: false) }
     }
 
     mutating func setHardwareModifier(_ scan: Int, down: Bool) -> [ModifierLatch.KeyEvent] {
@@ -144,6 +198,88 @@ struct ModifierOwnership {
     }
 
     private func unshared(_ events: [ModifierLatch.KeyEvent]) -> [ModifierLatch.KeyEvent] {
-        events.filter { !hardwareHeld.contains($0.scan) }
+        events.filter { !hardwareHeld.contains($0.scan) && !isTouchHeld($0.scan) }
+    }
+}
+
+/// Ref-counted hold state for non-modifier keys on the on-screen PC/Mac keyboard.
+/// Armed modifiers stay down while any ordinary key is held and release once the last one lifts;
+/// CapsLock (0x3A) holds cleanly without consuming armed modifiers.
+struct PcKeyboardHold {
+    static let capsLockScan = 0x3A
+
+    struct DownResult: Equatable {
+        var events: [ModifierLatch.KeyEvent]
+        var startedHold: Bool
+        var marksModifierChord: Bool
+    }
+
+    struct UpResult: Equatable {
+        var events: [ModifierLatch.KeyEvent]
+        var endedHold: Bool
+        var releaseArmedModifiers: Bool
+    }
+
+    private(set) var heldCounts: [Int: Int] = [:]
+    private var pendingArmedRelease = false
+
+    func isHeld(_ scan: Int) -> Bool { (heldCounts[scan] ?? 0) > 0 }
+
+    var heldScans: Set<Int> { Set(heldCounts.keys) }
+
+    var hasHeldOrdinaryKey: Bool {
+        heldCounts.keys.contains { $0 != Self.capsLockScan }
+    }
+
+    mutating func keyDown(_ scan: Int) -> DownResult {
+        let count = heldCounts[scan, default: 0]
+        heldCounts[scan] = count + 1
+        let isOrdinary = scan != Self.capsLockScan
+        if isOrdinary { pendingArmedRelease = true }
+        let started = count == 0
+        return DownResult(
+            events: started ? [.init(scan: scan, down: true)] : [],
+            startedHold: started,
+            marksModifierChord: isOrdinary
+        )
+    }
+
+    func repeatTick(_ scan: Int) -> [ModifierLatch.KeyEvent] {
+        isHeld(scan) ? [.init(scan: scan, down: true)] : []
+    }
+
+    mutating func keyUp(_ scan: Int) -> UpResult {
+        guard let count = heldCounts[scan], count > 0 else {
+            return UpResult(events: [], endedHold: false, releaseArmedModifiers: false)
+        }
+        if count > 1 {
+            heldCounts[scan] = count - 1
+            return UpResult(events: [], endedHold: false, releaseArmedModifiers: false)
+        }
+        heldCounts.removeValue(forKey: scan)
+        let shouldReleaseArmed = scan != Self.capsLockScan && pendingArmedRelease && !hasHeldOrdinaryKey
+        if shouldReleaseArmed { pendingArmedRelease = false }
+        return UpResult(
+            events: [.init(scan: scan, down: false)],
+            endedHold: true,
+            releaseArmedModifiers: shouldReleaseArmed
+        )
+    }
+
+    mutating func releaseAll() -> UpResult {
+        let scans = heldCounts.keys.sorted()
+        let shouldReleaseArmed = pendingArmedRelease
+        heldCounts.removeAll()
+        pendingArmedRelease = false
+        return UpResult(
+            events: scans.map { .init(scan: $0, down: false) },
+            endedHold: !scans.isEmpty,
+            releaseArmedModifiers: shouldReleaseArmed
+        )
+    }
+
+    mutating func forget() {
+        heldCounts.removeAll()
+        pendingArmedRelease = false
     }
 }

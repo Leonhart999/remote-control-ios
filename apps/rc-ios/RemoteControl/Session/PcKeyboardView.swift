@@ -1,33 +1,175 @@
+import Combine
 import SwiftUI
 import UIKit
 
-/// The full PC keyboard that unfolds under the key bar (Android's KeyBar.kt PC rows). Keys
-/// fire on press like a real keyboard; arrows, Backspace and Delete repeat while held.
+/// Coordinates physical key holds, auto-repeat timers, and modifier chords for `PcKeyboardView`.
+final class PcKeyboardController: ObservableObject {
+    @Published private(set) var pressedScans: Set<Int> = []
+
+    weak var model: AppModel?
+    weak var modifiers: KeyModifiers?
+    var beforeRemoteInput: () -> Void = {}
+
+    private var hold = PcKeyboardHold()
+    private var repeaters: [Int: KeyRepeater] = [:]
+
+    func isPressed(_ scan: Int) -> Bool {
+        pressedScans.contains(scan)
+    }
+
+    func keyDown(_ key: PcKeyboardLayout.Key, hapticLevel: HapticLevel) {
+        guard model?.canSendSessionInput == true else { return }
+        if key.modifier {
+            playFeedbackHaptic(level: hapticLevel, style: .selection)
+            modifiers?.beginTouchModifier(key.scan)
+            return
+        }
+        playFeedbackHaptic(level: hapticLevel, style: .selection)
+        let result = hold.keyDown(key.scan)
+        if result.marksModifierChord {
+            modifiers?.markTouchModifiersUsed()
+        }
+        if result.startedHold {
+            beforeRemoteInput()
+            send(result.events)
+            pressedScans.insert(key.scan)
+            if key.repeats {
+                startRepeater(for: key.scan)
+            }
+        }
+    }
+
+    func keyUp(_ key: PcKeyboardLayout.Key, cancelled: Bool) {
+        if key.modifier {
+            modifiers?.endTouchModifier(key.scan, cancelled: cancelled)
+            return
+        }
+        let result = hold.keyUp(key.scan)
+        if result.endedHold {
+            stopRepeater(for: key.scan)
+            pressedScans.remove(key.scan)
+            send(result.events)
+        }
+        if result.releaseArmedModifiers {
+            modifiers?.releaseArmed()
+        }
+    }
+
+    /// Atomic tap for VoiceOver activation where hold/release gestures are not used.
+    func tapForAccessibility(_ key: PcKeyboardLayout.Key) {
+        if key.modifier {
+            modifiers?.toggle(key.scan)
+            return
+        }
+        guard model?.canSendSessionInput == true else { return }
+        beforeRemoteInput()
+        model?.sendKey(key.scan, down: true)
+        model?.sendKey(key.scan, down: false)
+        if key.scan != PcKeyboardHold.capsLockScan {
+            modifiers?.releaseArmed()
+        }
+    }
+
+    /// Releases all held ordinary keys and touch-held modifiers, stopping all repeat timers.
+    func releaseAll() {
+        stopAllRepeaters()
+        let result = hold.releaseAll()
+        if !pressedScans.isEmpty { pressedScans.removeAll() }
+        send(result.events)
+        if result.releaseArmedModifiers {
+            modifiers?.releaseArmed()
+        }
+        modifiers?.releaseTouchModifiers()
+    }
+
+    /// Host already released everything (`onReleasedAll` / `onPictureChange`): clear local state only.
+    func forget() {
+        stopAllRepeaters()
+        hold.forget()
+        if !pressedScans.isEmpty { pressedScans.removeAll() }
+    }
+
+    private func startRepeater(for scan: Int) {
+        stopRepeater(for: scan)
+        let repeater = KeyRepeater { [weak self] in
+            guard let self, self.model?.canSendSessionInput == true else {
+                self?.stopRepeater(for: scan)
+                return false
+            }
+            let events = self.hold.repeatTick(scan)
+            guard !events.isEmpty else {
+                self.stopRepeater(for: scan)
+                return false
+            }
+            self.send(events)
+            return true
+        }
+        repeaters[scan] = repeater
+        repeater.start()
+    }
+
+    private func stopRepeater(for scan: Int) {
+        repeaters.removeValue(forKey: scan)?.stop()
+    }
+
+    private func stopAllRepeaters() {
+        for r in repeaters.values { r.stop() }
+        repeaters.removeAll()
+    }
+
+    private func send(_ events: [ModifierLatch.KeyEvent]) {
+        for e in events { model?.sendKey(e.scan, down: e.down) }
+    }
+}
+
+/// The full PC/Mac keyboard that unfolds under the key bar (Android's KeyBar.kt PC rows).
+/// Multi-touch holds send true physical KeyDown/KeyUp and accelerating KeyDown auto-repeat.
 struct PcKeyboardView: View {
     @ObservedObject var modifiers: KeyModifiers
+    @ObservedObject var controller: PcKeyboardController
+    var isMac: Bool = false
     /// The PC rows, or a Mac host's (`MacKeyboardLayout.rows`).
     var rows: [[PcKeyboardLayout.Key]] = PcKeyboardLayout.rows
     var hapticLevel: HapticLevel = .medium
-    let onKey: (Int) -> Void
+
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
 
     static let gap: CGFloat = 5
+
+    /// 38 pt rows, 30 pt in a short landscape window.
+    private var rowHeight: CGFloat { verticalSizeClass == .compact ? 30 : 38 }
 
     var body: some View {
         VStack(spacing: Self.gap) {
             ForEach(rows.indices, id: \.self) { index in
-                PcKeyRow(keys: rows[index], modifiers: modifiers, hapticLevel: hapticLevel, onKey: onKey)
+                PcKeyRow(
+                    keys: rows[index],
+                    rowHeight: rowHeight,
+                    modifiers: modifiers,
+                    controller: controller
+                )
             }
         }
+        .overlay {
+            PcKeyboardTouchSurface(
+                isMac: isMac,
+                rows: rows,
+                rowHeight: rowHeight,
+                gap: Self.gap,
+                onKeyDown: { key in controller.keyDown(key, hapticLevel: hapticLevel) },
+                onKeyUp: { key, cancelled in controller.keyUp(key, cancelled: cancelled) }
+            )
+            .accessibilityHidden(true)
+        }
+        .onDisappear { controller.releaseAll() }
     }
 }
 
 private struct PcKeyRow: View {
     let keys: [PcKeyboardLayout.Key]
+    let rowHeight: CGFloat
     @ObservedObject var modifiers: KeyModifiers
-    let hapticLevel: HapticLevel
-    let onKey: (Int) -> Void
-
-    @Environment(\.verticalSizeClass) private var verticalSizeClass
+    @ObservedObject var controller: PcKeyboardController
 
     var body: some View {
         GeometryReader { geo in
@@ -37,8 +179,8 @@ private struct PcKeyRow: View {
                         key: key,
                         shifted: modifiers.shiftActive,
                         state: key.modifier ? modifiers.state(key.scan) : .off,
-                        hapticLevel: hapticLevel,
-                        onPress: { press(key) },
+                        pressed: key.modifier ? modifiers.isTouchHeld(key.scan) : controller.isPressed(key.scan),
+                        onAccessibilityTap: { controller.tapForAccessibility(key) },
                         onLock: { modifiers.lock(key.scan) }
                     )
                     .frame(width: width(of: key, total: geo.size.width))
@@ -48,43 +190,26 @@ private struct PcKeyRow: View {
         .frame(height: rowHeight)
     }
 
-    /// 38 pt rows, 30 pt in a short landscape window.
-    private var rowHeight: CGFloat { verticalSizeClass == .compact ? 30 : 38 }
-
     private func width(of key: PcKeyboardLayout.Key, total: CGFloat) -> CGFloat {
         var sum: Double = 0
         for k in keys { sum += k.width }
         let free = total - PcKeyboardView.gap * CGFloat(keys.count - 1)
         return max(free * CGFloat(key.width / max(sum, 1)), 1)
     }
-
-    private func press(_ key: PcKeyboardLayout.Key) {
-        if key.modifier {
-            modifiers.toggle(key.scan)
-        } else {
-            onKey(key.scan)
-        }
-    }
 }
 
-/// A key that fires when the finger goes down and, for `repeats` keys, keeps firing while held.
 private struct PcKeyCap: View {
     let key: PcKeyboardLayout.Key
     let shifted: Bool
     let state: ModifierState
-    let hapticLevel: HapticLevel
-    let onPress: () -> Void
+    let pressed: Bool
+    let onAccessibilityTap: () -> Void
     /// Locks a modifier key at once (accessibility action 锁定).
     let onLock: () -> Void
 
-    @State private var pressed = false
-    @State private var repeater: KeyRepeater?
-    /// Resets to false when the gesture ends or is cancelled; `onEnded` is skipped on cancel.
-    @GestureState private var touching = false
-
     var body: some View {
         Text(key.label(shifted: shifted))
-            .font(.system(size: 13, weight: state != .off ? .semibold : .medium))
+            .font(.system(size: 13, weight: state != .off || pressed ? .semibold : .medium))
             .lineLimit(1)
             .minimumScaleFactor(0.6)
             .foregroundStyle(.primary)
@@ -92,39 +217,13 @@ private struct PcKeyCap: View {
             .background(fill, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
             .overlay(alignment: .bottom) { KeyCap.lockMark(state) }
             .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
-            .gesture(
-                DragGesture(minimumDistance: 0)
-                    .updating($touching) { _, state, _ in state = true }
-                    .onChanged { _ in
-                        guard !pressed else { return }
-                        pressed = true
-                        playFeedbackHaptic(level: hapticLevel, style: .selection)
-                        onPress()
-                        if key.repeats {
-                            let r = KeyRepeater(action: onPress)
-                            r.start()
-                            repeater = r
-                        }
-                    }
-                    .onEnded { _ in release() }
-            )
-            .onChange(of: touching) { down in
-                if !down { release() }
-            }
-            .onDisappear { release() }
             .accessibilityElement()
             .accessibilityLabel(key.spoken ?? key.label(shifted: shifted))
             .accessibilityValue(key.modifier ? KeyCap.stateName(state) : "")
             .accessibilityHint(key.modifier ? KeyCap.modifierHint : "")
             .accessibilityAddTraits(state != .off ? [.isButton, .isSelected] : .isButton)
-            .accessibilityAction { onPress() }
+            .accessibilityAction { onAccessibilityTap() }
             .modifier(KeyCap.LockAction(enabled: key.modifier && state != .locked, lock: onLock))
-    }
-
-    private func release() {
-        pressed = false
-        repeater?.stop()
-        repeater = nil
     }
 
     private var fill: Color {
@@ -133,19 +232,124 @@ private struct PcKeyCap: View {
     }
 }
 
-/// Repeats a key after `PcKeyboardLayout.repeatDelay`, every `repeatInterval`.
-final class KeyRepeater: NSObject {
-    private let action: () -> Void
-    private var timer: Timer?
+private struct PcKeyboardTouchSurface: UIViewRepresentable {
+    let isMac: Bool
+    let rows: [[PcKeyboardLayout.Key]]
+    let rowHeight: CGFloat
+    let gap: CGFloat
+    let onKeyDown: (PcKeyboardLayout.Key) -> Void
+    let onKeyUp: (PcKeyboardLayout.Key, Bool) -> Void
 
-    init(action: @escaping () -> Void) {
-        self.action = action
+    func makeUIView(context: Context) -> PcKeyboardTouchView {
+        let view = PcKeyboardTouchView()
+        view.isMac = isMac
+        view.rows = rows
+        view.rowHeight = rowHeight
+        view.gap = gap
+        view.onKeyDown = onKeyDown
+        view.onKeyUp = onKeyUp
+        return view
+    }
+
+    func updateUIView(_ view: PcKeyboardTouchView, context: Context) {
+        if view.isMac != isMac {
+            view.isMac = isMac
+            view.rows = rows
+            view.clearActiveTouches()
+        }
+        view.rowHeight = rowHeight
+        view.gap = gap
+        view.onKeyDown = onKeyDown
+        view.onKeyUp = onKeyUp
+    }
+}
+
+private final class PcKeyboardTouchView: UIView {
+    var isMac = false
+    var rows: [[PcKeyboardLayout.Key]] = []
+    var rowHeight: CGFloat = 38
+    var gap: CGFloat = PcKeyboardView.gap
+    var onKeyDown: ((PcKeyboardLayout.Key) -> Void)?
+    var onKeyUp: ((PcKeyboardLayout.Key, Bool) -> Void)?
+
+    private var activeTouches: [ObjectIdentifier: PcKeyboardLayout.Key] = [:]
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .clear
+        isMultipleTouchEnabled = true
+        isExclusiveTouch = false
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        for touch in touches {
+            let id = ObjectIdentifier(touch)
+            guard activeTouches[id] == nil else { continue }
+            let point = touch.location(in: self)
+            guard let key = PcKeyboardLayout.hitTest(
+                point: point, in: bounds.size, rows: rows, rowHeight: rowHeight, gap: gap
+            ) else { continue }
+            activeTouches[id] = key
+            onKeyDown?(key)
+        }
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+        for touch in touches {
+            guard let key = activeTouches.removeValue(forKey: ObjectIdentifier(touch)) else { continue }
+            onKeyUp?(key, false)
+        }
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+        for touch in touches {
+            guard let key = activeTouches.removeValue(forKey: ObjectIdentifier(touch)) else { continue }
+            onKeyUp?(key, true)
+        }
+    }
+
+    override func willMove(toWindow newWindow: UIWindow?) {
+        super.willMove(toWindow: newWindow)
+        if newWindow == nil {
+            cancelAllTouches()
+        }
+    }
+
+    func clearActiveTouches() {
+        activeTouches.removeAll()
+    }
+
+    func cancelAllTouches() {
+        guard !activeTouches.isEmpty else { return }
+        let keys = Array(activeTouches.values)
+        activeTouches.removeAll()
+        for key in keys {
+            onKeyUp?(key, true)
+        }
+    }
+}
+
+/// Repeats a held key after `PcKeyboardLayout.repeatDelay` (320 ms), firing immediately and then
+/// scheduling the accelerating `PcKeyboardLayout.repeatInterval(step:)` (110 ms -> 55 ms).
+final class KeyRepeater: NSObject {
+    private let onTick: () -> Bool
+    private var timer: Timer?
+    private var step = 0
+
+    /// `onTick` returns `true` to keep repeating or `false` to stop immediately.
+    init(onTick: @escaping () -> Bool) {
+        self.onTick = onTick
     }
 
     func start() {
-        timer = Timer.scheduledTimer(
-            timeInterval: PcKeyboardLayout.repeatDelay, target: self, selector: #selector(begin), userInfo: nil, repeats: false
-        )
+        stop()
+        step = 0
+        schedule(after: PcKeyboardLayout.repeatDelay)
     }
 
     func stop() {
@@ -153,11 +357,18 @@ final class KeyRepeater: NSObject {
         timer = nil
     }
 
-    @objc private func begin() {
-        timer = Timer.scheduledTimer(
-            timeInterval: PcKeyboardLayout.repeatInterval, target: self, selector: #selector(tick), userInfo: nil, repeats: true
-        )
+    private func schedule(after interval: TimeInterval) {
+        timer?.invalidate()
+        let t = Timer(timeInterval: interval, target: self, selector: #selector(fire), userInfo: nil, repeats: false)
+        RunLoop.main.add(t, forMode: .common)
+        timer = t
     }
 
-    @objc private func tick() { action() }
+    @objc private func fire() {
+        timer = nil
+        guard onTick() else { return }
+        let next = PcKeyboardLayout.repeatInterval(step: step)
+        step += 1
+        schedule(after: next)
+    }
 }

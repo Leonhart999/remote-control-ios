@@ -2555,7 +2555,7 @@ impl Engine {
 
     pub fn send_release_all(&self) {
         if let Some(s) = self.inner.session.lock().unwrap().as_ref() {
-            s.send(Msg::ReleaseAll);
+            s.send_input(Msg::ReleaseAll);
         }
     }
 

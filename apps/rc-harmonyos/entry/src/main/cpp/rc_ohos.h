@@ -64,9 +64,9 @@ typedef struct RcOhosCallbacks {
 } RcOhosCallbacks;
 
 #ifdef __cplusplus
-static_assert(sizeof(RcOhosCallbacks) == 35 * sizeof(void *), "Unexpected RcOhosCallbacks layout");
+static_assert(sizeof(RcOhosCallbacks) == 36 * sizeof(void *), "Unexpected RcOhosCallbacks layout");
 #else
-_Static_assert(sizeof(RcOhosCallbacks) == 35 * sizeof(void *), "Unexpected RcOhosCallbacks layout");
+_Static_assert(sizeof(RcOhosCallbacks) == 36 * sizeof(void *), "Unexpected RcOhosCallbacks layout");
 #endif
 
 void rc_ohos_string_free(char *s);

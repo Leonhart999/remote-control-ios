@@ -496,4 +496,171 @@ class RemoteKeyboardLogicTest {
         assertEquals(55L, keyRepeatIntervalMs(5))
         assertEquals(55L, keyRepeatIntervalMs(20))
     }
+
+    @Test
+    fun physicalKeyHoldRepeatAndMultiTouchLifecycle() {
+        val states = mutableMapOf<Int, KeyBarModState>()
+        val events = mutableListOf<Pair<Int, Boolean>>()
+        val sm = ModifierStateMachine(
+            states = states,
+            onSendKey = { scan, down -> events += scan to down },
+            onTapKey = {},
+        )
+
+        val scanW = 0x11
+        val scanD = 0x20
+
+        // Single key hold + repeat emits only KeyDowns during repeat and KeyUp on release.
+        val gW = sm.onKeyDown(scanW)
+        sm.onKeyRepeat(scanW, gW)
+        sm.onKeyRepeat(scanW, gW)
+        sm.onKeyUp(scanW, gW)
+        assertEquals(
+            listOf(scanW to true, scanW to true, scanW to true, scanW to false),
+            events,
+        )
+
+        // Simultaneous multi-key hold (W + D) keeps both keys down independently.
+        events.clear()
+        val g1 = sm.onKeyDown(scanW)
+        val g2 = sm.onKeyDown(scanD)
+        sm.onKeyRepeat(scanW, g1)
+        sm.onKeyUp(scanW, g1)
+        sm.onKeyRepeat(scanD, g2)
+        sm.onKeyUp(scanD, g2)
+        assertEquals(
+            listOf(scanW to true, scanD to true, scanW to true, scanW to false, scanD to true, scanD to false),
+            events,
+        )
+    }
+
+    @Test
+    fun armedModifierStaysDownAcrossHoldRepeatUntilAllHeldKeysRelease() {
+        var nowMs = 1_000L
+        val states = mutableMapOf<Int, KeyBarModState>()
+        val events = mutableListOf<Pair<Int, Boolean>>()
+        val sm = ModifierStateMachine(
+            states = states,
+            onSendKey = { scan, down -> events += scan to down },
+            onTapKey = {},
+            clockMs = { nowMs },
+        )
+
+        val scanW = 0x11
+        val scanD = 0x20
+
+        // Arm Shift with a short tap.
+        sm.onModifierDown(Scan.SHIFT)
+        nowMs += 40L
+        sm.onModifierUp(Scan.SHIFT)
+        assertEquals(KeyBarModState.Armed, states[Scan.SHIFT])
+        assertTrue(events.isEmpty())
+
+        // Hold W + repeat + hold D -> Shift latches down once and stays down until both keys release.
+        val gW = sm.onKeyDown(scanW)
+        sm.onKeyRepeat(scanW, gW)
+        val gD = sm.onKeyDown(scanD)
+        sm.onKeyUp(scanW, gW)
+        assertEquals(KeyBarModState.Armed, states[Scan.SHIFT])
+        sm.onKeyUp(scanD, gD)
+        assertEquals(KeyBarModState.Off, states[Scan.SHIFT])
+        assertEquals(
+            listOf(
+                Scan.SHIFT to true,
+                scanW to true,
+                scanW to true,
+                scanD to true,
+                scanW to false,
+                scanD to false,
+                Scan.SHIFT to false,
+            ),
+            events,
+        )
+    }
+
+    @Test
+    fun releaseAllAndGlobalResetBlockStaleRepeatsAndUps() {
+        var nowMs = 1_000L
+        val states = mutableMapOf<Int, KeyBarModState>()
+        val events = mutableListOf<Pair<Int, Boolean>>()
+        val sm = ModifierStateMachine(
+            states = states,
+            onSendKey = { scan, down -> events += scan to down },
+            onTapKey = {},
+            clockMs = { nowMs },
+        )
+
+        val scanW = 0x11
+        sm.onModifierDown(Scan.CTRL)
+        val gW = sm.onKeyDown(scanW)
+        assertEquals(listOf(Scan.CTRL to true, scanW to true), events)
+
+        // releaseAll emits KeyUp for held keys first, then modifiers; stale repeat/up are ignored.
+        sm.releaseAll()
+        sm.onKeyRepeat(scanW, gW)
+        sm.onKeyUp(scanW, gW)
+        assertEquals(
+            listOf(Scan.CTRL to true, scanW to true, scanW to false, Scan.CTRL to false),
+            events,
+        )
+        assertEquals(KeyBarModState.Off, states[Scan.CTRL])
+
+        // resetAfterGlobalRelease sends no extra KeyUp and blocks stale callbacks from old gestures.
+        events.clear()
+        val g2 = sm.onKeyDown(scanW)
+        sm.resetAfterGlobalRelease()
+        sm.onKeyRepeat(scanW, g2)
+        sm.onKeyUp(scanW, g2)
+        assertEquals(listOf(scanW to true), events)
+    }
+
+    @Test
+    fun releaseHeldKeysReleasesHeldKeysAndLatchedArmedWhilePreservingLockedAndUnlatchedArmed() {
+        var nowMs = 1_000L
+        val states = mutableMapOf<Int, KeyBarModState>()
+        val events = mutableListOf<Pair<Int, Boolean>>()
+        val sm = ModifierStateMachine(
+            states = states,
+            onSendKey = { scan, down -> events += scan to down },
+            onTapKey = {},
+            clockMs = { nowMs },
+        )
+
+        // Lock Ctrl via double-tap.
+        sm.onModifierDown(Scan.CTRL)
+        nowMs += 40L
+        sm.onModifierUp(Scan.CTRL)
+        nowMs += 100L
+        sm.onModifierDown(Scan.CTRL)
+        nowMs += 40L
+        sm.onModifierUp(Scan.CTRL)
+        assertEquals(KeyBarModState.Locked, states[Scan.CTRL])
+
+        // Arm Shift and latch it via a held physical key W.
+        sm.onModifierDown(Scan.SHIFT)
+        nowMs += 40L
+        sm.onModifierUp(Scan.SHIFT)
+        val scanW = 0x11
+        val gW = sm.onKeyDown(scanW)
+
+        // Arm Alt without latching it to any key press.
+        sm.onModifierDown(Scan.ALT)
+        nowMs += 40L
+        sm.onModifierUp(Scan.ALT)
+        assertEquals(KeyBarModState.Armed, states[Scan.ALT])
+
+        events.clear()
+        sm.releaseHeldKeys()
+
+        // Held key W and latched Armed Shift are released; Locked Ctrl and unlatched Armed Alt stay intact.
+        assertEquals(listOf(scanW to false, Scan.SHIFT to false), events)
+        assertEquals(KeyBarModState.Off, states[Scan.SHIFT])
+        assertEquals(KeyBarModState.Locked, states[Scan.CTRL])
+        assertEquals(KeyBarModState.Armed, states[Scan.ALT])
+
+        // Stale repeat/up for W are ignored after releaseHeldKeys.
+        sm.onKeyRepeat(scanW, gW)
+        sm.onKeyUp(scanW, gW)
+        assertEquals(listOf(scanW to false, Scan.SHIFT to false), events)
+    }
 }

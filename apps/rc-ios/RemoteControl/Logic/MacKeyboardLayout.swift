@@ -97,7 +97,7 @@ enum MacKeyboardLayout {
         for n in 1...12 {
             row.append(Key(label: "F\(n)", scan: Scan.f(n)))
         }
-        row.append(Key(label: "⌦", scan: Scan.delete, repeats: true, spoken: "向前删除"))
+        row.append(Key(label: "⌦", scan: Scan.delete, spoken: "向前删除"))
         return row
     }
 
@@ -110,7 +110,7 @@ enum MacKeyboardLayout {
         }
         row.append(Key(label: "-", scan: 0x0C, shiftLabel: "_"))
         row.append(Key(label: "=", scan: 0x0D, shiftLabel: "+"))
-        row.append(Key(label: "delete", scan: Scan.backspace, width: 1.6, repeats: true, spoken: "删除"))
+        row.append(Key(label: "delete", scan: Scan.backspace, width: 1.6, spoken: "删除"))
         return row
     }
 
@@ -124,7 +124,7 @@ enum MacKeyboardLayout {
     }
 
     private static func homeRow() -> [Key] {
-        var row: [Key] = [Key(label: "caps lock", scan: 0x3A, width: 1.7, spoken: "大写锁定")]
+        var row: [Key] = [Key(label: "caps lock", scan: 0x3A, width: 1.7, repeats: false, spoken: "大写锁定")]
         row += letters("asdfghjkl", base: 0x1E)
         row.append(Key(label: ";", scan: 0x27, shiftLabel: ":"))
         row.append(Key(label: "'", scan: 0x28, shiftLabel: "\""))
@@ -133,27 +133,27 @@ enum MacKeyboardLayout {
     }
 
     private static func bottomLetterRow() -> [Key] {
-        var row: [Key] = [Key(label: "shift", scan: MacKeys.shift, width: 2.1, modifier: true, spoken: "Shift")]
+        var row: [Key] = [Key(label: "shift", scan: MacKeys.shift, width: 2.1, repeats: false, modifier: true, spoken: "Shift")]
         row += letters("zxcvbnm", base: 0x2C)
         row.append(Key(label: ",", scan: 0x33, shiftLabel: "<"))
         row.append(Key(label: ".", scan: 0x34, shiftLabel: ">"))
         row.append(Key(label: "/", scan: 0x35, shiftLabel: "?"))
-        row.append(Key(label: "shift", scan: MacKeys.rightShift, width: 2.5, modifier: true, spoken: "右 Shift"))
+        row.append(Key(label: "shift", scan: MacKeys.rightShift, width: 2.5, repeats: false, modifier: true, spoken: "右 Shift"))
         return row
     }
 
     private static func spaceRow() -> [Key] {
         [
-            Key(label: "⌃", scan: MacKeys.control, width: 1.2, modifier: true, spoken: "Control"),
-            Key(label: "⌥", scan: MacKeys.option, width: 1.1, modifier: true, spoken: "Option"),
-            Key(label: "⌘", scan: MacKeys.command, width: 1.3, modifier: true, spoken: "Command"),
+            Key(label: "⌃", scan: MacKeys.control, width: 1.2, repeats: false, modifier: true, spoken: "Control"),
+            Key(label: "⌥", scan: MacKeys.option, width: 1.1, repeats: false, modifier: true, spoken: "Option"),
+            Key(label: "⌘", scan: MacKeys.command, width: 1.3, repeats: false, modifier: true, spoken: "Command"),
             Key(label: "space", scan: Scan.space, width: 4.6, spoken: "空格"),
-            Key(label: "⌘", scan: MacKeys.rightCommand, width: 1.3, modifier: true, spoken: "右 Command"),
-            Key(label: "⌥", scan: MacKeys.rightOption, width: 1.1, modifier: true, spoken: "右 Option"),
-            Key(label: "←", scan: Scan.left, repeats: true, spoken: "左方向键"),
-            Key(label: "↑", scan: Scan.up, repeats: true, spoken: "上方向键"),
-            Key(label: "↓", scan: Scan.down, repeats: true, spoken: "下方向键"),
-            Key(label: "→", scan: Scan.right, repeats: true, spoken: "右方向键"),
+            Key(label: "⌘", scan: MacKeys.rightCommand, width: 1.3, repeats: false, modifier: true, spoken: "右 Command"),
+            Key(label: "⌥", scan: MacKeys.rightOption, width: 1.1, repeats: false, modifier: true, spoken: "右 Option"),
+            Key(label: "←", scan: Scan.left, spoken: "左方向键"),
+            Key(label: "↑", scan: Scan.up, spoken: "上方向键"),
+            Key(label: "↓", scan: Scan.down, spoken: "下方向键"),
+            Key(label: "→", scan: Scan.right, spoken: "右方向键"),
         ]
     }
 

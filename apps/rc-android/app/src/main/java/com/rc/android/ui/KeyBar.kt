@@ -46,7 +46,6 @@ internal data class K(
     val label: String,
     val scan: Int,
     val w: Float = 1f,
-    val repeat: Boolean = false,
     val mod: Boolean = false,
     val caps: Boolean = false,
     val isLetter: Boolean = false,
@@ -58,7 +57,7 @@ private fun letters(row: String, base: Int) = row.mapIndexed { i, c ->
 }
 
 private val PcRows: List<List<K>> = listOf(
-    listOf(K("Esc", Scan.ESC)) + (1..12).map { K("F$it", Scan.f(it)) } + K("Del", Scan.DELETE, repeat = true),
+    listOf(K("Esc", Scan.ESC)) + (1..12).map { K("F$it", Scan.f(it)) } + K("Del", Scan.DELETE),
     listOf(K("`", 0x29, shiftLabel = "~")) +
         "1234567890".mapIndexed { i, c ->
             K(c.toString(), 0x02 + i, shiftLabel = ")!@#$%^&*(".let { s -> s[(i + 1) % 10].toString() })
@@ -66,7 +65,7 @@ private val PcRows: List<List<K>> = listOf(
         listOf(
             K("-", 0x0C, shiftLabel = "_"),
             K("=", 0x0D, shiftLabel = "+"),
-            K("Bksp", Scan.BACKSPACE, w = 1.6f, repeat = true),
+            K("Bksp", Scan.BACKSPACE, w = 1.6f),
         ),
     listOf(K("Tab", Scan.TAB, w = 1.4f)) + letters("qwertyuiop", 0x10) +
         listOf(K("[", 0x1A, shiftLabel = "{"), K("]", 0x1B, shiftLabel = "}"), K("\\", 0x2B, w = 1.2f, shiftLabel = "|")),
@@ -77,7 +76,7 @@ private val PcRows: List<List<K>> = listOf(
             K(",", 0x33, shiftLabel = "<"),
             K(".", 0x34, shiftLabel = ">"),
             K("/", 0x35, shiftLabel = "?"),
-            K("↑", Scan.UP, w = 1.2f, repeat = true),
+            K("↑", Scan.UP, w = 1.2f),
             K("Home", Scan.HOME),
         ),
     listOf(
@@ -85,9 +84,9 @@ private val PcRows: List<List<K>> = listOf(
         K("Win", Scan.WIN, w = 1.2f, mod = true),
         K("Alt", Scan.ALT, w = 1.2f, mod = true),
         K("Space", Scan.SPACE, w = 6.2f),
-        K("←", Scan.LEFT, w = 1.2f, repeat = true),
-        K("↓", Scan.DOWN, w = 1.2f, repeat = true),
-        K("→", Scan.RIGHT, w = 1.2f, repeat = true),
+        K("←", Scan.LEFT, w = 1.2f),
+        K("↓", Scan.DOWN, w = 1.2f),
+        K("→", Scan.RIGHT, w = 1.2f),
         K("End", Scan.END),
     ),
 )
@@ -97,19 +96,25 @@ private val PcRows: List<List<K>> = listOf(
 internal fun RemoteKeyBar(
     compact: Boolean,
     modStates: Map<Int, KeyBarModState>,
-    onToggleModifier: (Int) -> Unit,
-    onKey: (Int) -> Unit,
+    onModifierDown: (Int) -> Long,
+    onModifierUp: (Int, Boolean, Long) -> Unit,
+    onKeyDown: (Int) -> Long,
+    onKeyRepeat: (Int, Long) -> Unit,
+    onKeyUp: (Int, Long) -> Unit,
+    onCapsKey: (Boolean) -> Unit,
     modifier: Modifier = Modifier,
     onCollapse: (() -> Unit)? = null,
-    onModifierDown: ((Int) -> Long)? = null,
-    onModifierUp: ((Int, Boolean, Long) -> Unit)? = null,
     macHost: Boolean = false,
 ) {
     val pcH = if (compact) 25.dp else 34.dp
     val gap = if (compact) 4.dp else 5.dp
-    val shift = (modStates[Scan.SHIFT] ?: KeyBarModState.Off) != KeyBarModState.Off
+    val shift = (modStates[Scan.SHIFT] ?: KeyBarModState.Off) != KeyBarModState.Off ||
+        (modStates[MacScan.RIGHT_SHIFT] ?: KeyBarModState.Off) != KeyBarModState.Off
     var capsOn by remember { mutableStateOf(false) }
-    val currentOnKey by rememberUpdatedState(onKey)
+    val currentOnKeyDown by rememberUpdatedState(onKeyDown)
+    val currentOnKeyRepeat by rememberUpdatedState(onKeyRepeat)
+    val currentOnKeyUp by rememberUpdatedState(onKeyUp)
+    val currentOnCapsKey by rememberUpdatedState(onCapsKey)
 
     Box(modifier = modifier) {
         val shape = RoundedCornerShape(20.dp)
@@ -121,7 +126,9 @@ internal fun RemoteKeyBar(
                     .background(Color(0xEB16171C))
                     .border(0.75.dp, Color(0x29FFFFFF), shape)
                     .pointerInput(Unit) {
-                        awaitEachGesture { awaitFirstDown(requireUnconsumed = false).consume() }
+                        awaitEachGesture {
+                            awaitFirstDown(requireUnconsumed = false).consume()
+                        }
                     }
                     .padding(
                         start = if (compact) 8.dp else 6.dp,
@@ -147,14 +154,16 @@ internal fun RemoteKeyBar(
                                     shift = shift,
                                     capsOn = capsOn,
                                     modStates = modStates,
-                                    onToggleModifier = onToggleModifier,
                                     onModifierDown = onModifierDown,
                                     onModifierUp = onModifierUp,
-                                    onToggleCaps = {
+                                    onCapsDown = {
                                         capsOn = !capsOn
-                                        currentOnKey(Scan.CAPS)
+                                        currentOnCapsKey(true)
                                     },
-                                    onKey = currentOnKey,
+                                    onCapsUp = { currentOnCapsKey(false) },
+                                    onKeyDown = currentOnKeyDown,
+                                    onKeyRepeat = currentOnKeyRepeat,
+                                    onKeyUp = currentOnKeyUp,
                                 )
                             }
                             if (ri == 0) {
@@ -197,11 +206,13 @@ private fun RowScope.PcKey(
     shift: Boolean,
     capsOn: Boolean,
     modStates: Map<Int, KeyBarModState>,
-    onToggleModifier: (Int) -> Unit,
-    onModifierDown: ((Int) -> Long)?,
-    onModifierUp: ((Int, Boolean, Long) -> Unit)?,
-    onToggleCaps: () -> Unit,
-    onKey: (Int) -> Unit,
+    onModifierDown: (Int) -> Long,
+    onModifierUp: (Int, Boolean, Long) -> Unit,
+    onCapsDown: () -> Unit,
+    onCapsUp: () -> Unit,
+    onKeyDown: (Int) -> Long,
+    onKeyRepeat: (Int, Long) -> Unit,
+    onKeyUp: (Int, Long) -> Unit,
 ) {
     val st = when {
         k.mod -> modStates[k.scan] ?: KeyBarModState.Off
@@ -210,7 +221,7 @@ private fun RowScope.PcKey(
     }
     val useShiftLabel = if (k.isLetter) (shift xor capsOn) else shift
     val label = if (useShiftLabel && k.shiftLabel != null) k.shiftLabel else k.label
-    if (k.mod && onModifierDown != null && onModifierUp != null) {
+    if (k.mod) {
         ModifierKeyCap(
             label = label,
             height = height,
@@ -220,14 +231,31 @@ private fun RowScope.PcKey(
             onDown = { onModifierDown(k.scan) },
             onUp = { canceled, gesture -> onModifierUp(k.scan, canceled, gesture) },
         )
+    } else if (k.caps) {
+        KeyCap(
+            label = label,
+            height = height,
+            highlight = st,
+            repeat = false,
+            modifier = Modifier.weight(k.w),
+            onDown = {
+                onCapsDown()
+                0L
+            },
+            onRepeat = {},
+            onUp = { onCapsUp() },
+        )
     } else {
-        KeyCap(label, height, st, k.repeat, Modifier.weight(k.w)) {
-            when {
-                k.mod -> onToggleModifier(k.scan)
-                k.caps -> onToggleCaps()
-                else -> onKey(k.scan)
-            }
-        }
+        KeyCap(
+            label = label,
+            height = height,
+            highlight = st,
+            repeat = true,
+            modifier = Modifier.weight(k.w),
+            onDown = { onKeyDown(k.scan) },
+            onRepeat = { gesture -> onKeyRepeat(k.scan, gesture) },
+            onUp = { gesture -> onKeyUp(k.scan, gesture) },
+        )
     }
 }
 
@@ -283,15 +311,16 @@ private fun ModifierKeyCap(
                     pressed = true
                     playTouchHaptic(hapticContext, currentFeedbackPrefs.keyboardWheelHaptic)
                     val gesture = currentOnDown()
-                    val up = try {
-                        waitForUpOrCancellation()
+                    var canceled = true
+                    try {
+                        canceled = waitForUpOrCancellation() == null
                     } finally {
                         pressed = false
-                    }
-                    val wasLocked = currentIsLocked()
-                    currentOnUp(up == null, gesture)
-                    if (!wasLocked && currentIsLocked()) {
-                        playTouchHaptic(hapticContext, currentFeedbackPrefs.keyboardWheelHaptic)
+                        val wasLocked = currentIsLocked()
+                        currentOnUp(canceled, gesture)
+                        if (!canceled && !wasLocked && currentIsLocked()) {
+                            playTouchHaptic(hapticContext, currentFeedbackPrefs.keyboardWheelHaptic)
+                        }
                     }
                 }
             },
@@ -319,12 +348,16 @@ private fun KeyCap(
     highlight: KeyBarModState,
     repeat: Boolean,
     modifier: Modifier,
-    onPress: () -> Unit,
+    onDown: () -> Long,
+    onRepeat: (Long) -> Unit,
+    onUp: (Long) -> Unit,
 ) {
     val hapticContext = LocalContext.current
     val currentFeedbackPrefs by rememberUpdatedState(LocalFeedbackPrefs.current)
     val scope = rememberCoroutineScope()
-    val currentOnPress by rememberUpdatedState(onPress)
+    val currentOnDown by rememberUpdatedState(onDown)
+    val currentOnRepeat by rememberUpdatedState(onRepeat)
+    val currentOnUp by rememberUpdatedState(onUp)
     var pressed by remember { mutableStateOf(false) }
     val shape = RoundedCornerShape(7.dp)
     val bg = when {
@@ -355,22 +388,26 @@ private fun KeyCap(
                     awaitFirstDown(requireUnconsumed = false).consume()
                     pressed = true
                     playTouchHaptic(hapticContext, currentFeedbackPrefs.keyboardWheelHaptic)
-                    currentOnPress()
+                    val gesture = currentOnDown()
                     var job: Job? = null
                     if (repeat) {
                         job = scope.launch {
                             delay(KEY_REPEAT_INITIAL_DELAY_MS)
                             var step = 0
                             while (true) {
-                                currentOnPress()
+                                currentOnRepeat(gesture)
                                 delay(keyRepeatIntervalMs(step))
                                 step++
                             }
                         }
                     }
-                    waitForUpOrCancellation()
-                    job?.cancel()
-                    pressed = false
+                    try {
+                        waitForUpOrCancellation()
+                    } finally {
+                        job?.cancel()
+                        pressed = false
+                        currentOnUp(gesture)
+                    }
                 }
             },
         contentAlignment = Alignment.Center,

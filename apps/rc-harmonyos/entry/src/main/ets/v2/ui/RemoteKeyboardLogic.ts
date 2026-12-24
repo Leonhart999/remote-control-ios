@@ -146,13 +146,15 @@ export interface PcKeyDefOptions {
 }
 
 export function makePcKey(label: string, scan: number, opts?: PcKeyDefOptions): PcKeyDef {
+  const mod = opts !== undefined && opts.mod !== undefined ? opts.mod : false;
+  const caps = opts !== undefined && opts.caps !== undefined ? opts.caps : false;
   return {
     label,
     scan,
     w: opts !== undefined && opts.w !== undefined ? opts.w : 1,
-    repeat: opts !== undefined && opts.repeat !== undefined ? opts.repeat : false,
-    mod: opts !== undefined && opts.mod !== undefined ? opts.mod : false,
-    caps: opts !== undefined && opts.caps !== undefined ? opts.caps : false,
+    repeat: opts !== undefined && opts.repeat !== undefined ? opts.repeat : !mod && !caps,
+    mod,
+    caps,
     isLetter: opts !== undefined && opts.isLetter !== undefined ? opts.isLetter : false,
     shiftLabel: opts !== undefined && opts.shiftLabel !== undefined ? opts.shiftLabel : null,
   };
@@ -568,6 +570,8 @@ export class ModifierStateMachine {
   private readonly pressedModifiers: Set<number> = new Set<number>();
   private readonly chordActiveModifiers: Set<number> = new Set<number>();
   private readonly wireDownModifiers: Set<number> = new Set<number>();
+  private readonly wireDownKeys: Set<number> = new Set<number>();
+  private readonly latchedArmedModifiers: number[] = [];
   private readonly downAtMs: Map<number, number> = new Map<number, number>();
   private readonly armedAtMs: Map<number, number> = new Map<number, number>();
   private gestureGeneration: number = 0;
@@ -714,6 +718,71 @@ export class ModifierStateMachine {
     }
   }
 
+  /** Presses a physical key down on the wire, latching any unheld Armed modifiers until all held keys lift. */
+  onKeyDown(scan: number): number {
+    this.promoteHeldModifiersForChord();
+    const armedToLatch: number[] = [];
+    this.states.forEach((st: KeyBarModState, key: number): void => {
+      if (st === KeyBarModState.Armed && !this.wireDownModifiers.has(key)) {
+        armedToLatch.push(key);
+      }
+    });
+    for (let i = 0; i < armedToLatch.length; i++) {
+      const m = armedToLatch[i];
+      this.ensureWireDown(m);
+      this.latchedArmedModifiers.push(m);
+    }
+    this.wireDownKeys.add(scan);
+    this.onSendKey(scan, true);
+    return this.gestureGeneration;
+  }
+
+  /** Emits a repeat KeyDown (without KeyUp) while the key from this gesture is still held on the wire. */
+  onKeyRepeat(scan: number, gesture: number = this.gestureGeneration): void {
+    if (gesture !== this.gestureGeneration || !this.wireDownKeys.has(scan)) {
+      return;
+    }
+    this.onSendKey(scan, true);
+  }
+
+  private releaseLatchedArmedModifiers(): void {
+    if (this.latchedArmedModifiers.length === 0) {
+      return;
+    }
+    for (let i = this.latchedArmedModifiers.length - 1; i >= 0; i--) {
+      const m = this.latchedArmedModifiers[i];
+      if (this.states.get(m) !== KeyBarModState.Locked && !this.chordActiveModifiers.has(m)) {
+        this.ensureWireUp(m);
+        this.armedAtMs.delete(m);
+        this.states.set(m, KeyBarModState.Off);
+      }
+    }
+    this.latchedArmedModifiers.length = 0;
+  }
+
+  /** Releases a physical key from the wire; releases latched Armed modifiers in reverse once no keys remain held. */
+  onKeyUp(scan: number, gesture: number = this.gestureGeneration): void {
+    if (gesture !== this.gestureGeneration) {
+      return;
+    }
+    if (this.wireDownKeys.delete(scan)) {
+      this.onSendKey(scan, false);
+    }
+    if (this.wireDownKeys.size === 0) {
+      this.releaseLatchedArmedModifiers();
+    }
+  }
+
+  /** Releases only held non-modifier keys and their latched Armed modifiers, preserving Locked and unlatched Armed modifiers. */
+  releaseHeldKeys(): void {
+    const downKeys: number[] = Array.from(this.wireDownKeys);
+    this.wireDownKeys.clear();
+    for (let i = 0; i < downKeys.length; i++) {
+      this.onSendKey(downKeys[i], false);
+    }
+    this.releaseLatchedArmedModifiers();
+  }
+
   /** Atomically fires a single key wrapped in any Armed modifiers, preserving Locked/HoldChord mods. */
   fireKey(scan: number): void {
     this.promoteHeldModifiersForChord();
@@ -811,8 +880,12 @@ export class ModifierStateMachine {
     }
   }
 
-  /** Releases every modifier currently held on the wire and resets all UI states to Off. */
+  /** Releases every key and modifier currently held on the wire and resets all UI states to Off. */
   releaseAll(): void {
+    const downKeys: number[] = Array.from(this.wireDownKeys);
+    for (let i = 0; i < downKeys.length; i++) {
+      this.onSendKey(downKeys[i], false);
+    }
     const downList: number[] = Array.from(this.wireDownModifiers);
     for (let i = 0; i < downList.length; i++) {
       this.onSendKey(downList[i], false);
@@ -824,6 +897,8 @@ export class ModifierStateMachine {
   resetAfterGlobalRelease(): void {
     // A delayed callback from either keyboard bar must not act on a new press of the same key.
     this.gestureGeneration++;
+    this.wireDownKeys.clear();
+    this.latchedArmedModifiers.length = 0;
     this.wireDownModifiers.clear();
     this.pressedModifiers.clear();
     this.chordActiveModifiers.clear();

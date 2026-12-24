@@ -42,12 +42,21 @@ struct PcModifierKeyCap {
   @Param onModifierDown: ((scan: number) => number) | undefined = undefined;
   @Param onModifierUp: ((scan: number, canceled: boolean, gesture: number) => void) | undefined = undefined;
   @Param isLockedQuery: ((scan: number) => boolean) | undefined = undefined;
-  @Event onToggleModifier: (scan: number) => void = () => {};
   @Event onHaptic: () => void = () => {};
 
   @Local private pressed: boolean = false;
   private activeGesture: number = -1;
-  private pointerDown: boolean = false;
+  private readonly activeTouchIds: Set<number> = new Set<number>();
+  private env: WindowEnvStore = windowEnv;
+
+  @Monitor('env.pageVisible')
+  onPageVisibleChanged(): void {
+    if (!this.env.pageVisible) {
+      this.activeTouchIds.clear();
+      this.activeGesture = -1;
+      this.pressed = false;
+    }
+  }
 
   @Computed
   get bgColor(): string {
@@ -89,12 +98,33 @@ struct PcModifierKeyCap {
     }
   }
 
-  aboutToDisappear(): void {
-    if (this.pointerDown && this.onModifierUp !== undefined && this.activeGesture >= 0) {
+  private finishModifierTouch(canceled: boolean): void {
+    if (this.onModifierDown !== undefined && this.onModifierUp !== undefined) {
       const gesture = this.activeGesture;
-      this.pointerDown = false;
       this.activeGesture = -1;
-      this.onModifierUp(this.scan, true, gesture);
+      if (gesture < 0) {
+        return;
+      }
+      const wasLocked: boolean =
+        this.isLockedQuery !== undefined ? this.isLockedQuery(this.scan) : this.highlight === KeyBarModState.Locked;
+      this.onModifierUp(this.scan, canceled, gesture);
+      const nowLocked: boolean =
+        this.isLockedQuery !== undefined ? this.isLockedQuery(this.scan) : this.highlight === KeyBarModState.Locked;
+      if (!wasLocked && nowLocked) {
+        this.onHaptic();
+      }
+    }
+  }
+
+  aboutToDisappear(): void {
+    if (this.activeTouchIds.size > 0) {
+      this.activeTouchIds.clear();
+      this.pressed = false;
+      if (this.onModifierUp !== undefined && this.activeGesture >= 0) {
+        const gesture = this.activeGesture;
+        this.activeGesture = -1;
+        this.onModifierUp(this.scan, true, gesture);
+      }
     }
   }
 
@@ -117,32 +147,32 @@ struct PcModifierKeyCap {
     .onTouch((event: TouchEvent) => {
       event.stopPropagation();
       if (event.type === TouchType.Down) {
-        this.pointerDown = true;
-        this.setPressedAnimated(true);
-        this.onHaptic();
-        if (this.onModifierDown !== undefined && this.onModifierUp !== undefined) {
-          this.activeGesture = this.onModifierDown(this.scan);
+        const wasEmpty: boolean = this.activeTouchIds.size === 0;
+        for (let i = 0; i < event.changedTouches.length; i++) {
+          this.activeTouchIds.add(event.changedTouches[i].id);
         }
-      } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
-        const canceled: boolean = event.type === TouchType.Cancel;
-        this.setPressedAnimated(false);
-        if (!this.pointerDown) {
-          return;
-        }
-        this.pointerDown = false;
-        if (this.onModifierDown !== undefined && this.onModifierUp !== undefined) {
-          const gesture = this.activeGesture;
-          this.activeGesture = -1;
-          const wasLocked: boolean =
-            this.isLockedQuery !== undefined ? this.isLockedQuery(this.scan) : this.highlight === KeyBarModState.Locked;
-          this.onModifierUp(this.scan, canceled, gesture);
-          const nowLocked: boolean =
-            this.isLockedQuery !== undefined ? this.isLockedQuery(this.scan) : this.highlight === KeyBarModState.Locked;
-          if (!wasLocked && nowLocked) {
-            this.onHaptic();
+        if (wasEmpty && this.activeTouchIds.size > 0) {
+          this.setPressedAnimated(true);
+          this.onHaptic();
+          if (this.onModifierDown !== undefined && this.onModifierUp !== undefined) {
+            this.activeGesture = this.onModifierDown(this.scan);
           }
-        } else if (!canceled) {
-          this.onToggleModifier(this.scan);
+        }
+      } else if (event.type === TouchType.Up) {
+        const wasActive: boolean = this.activeTouchIds.size > 0;
+        for (let i = 0; i < event.changedTouches.length; i++) {
+          this.activeTouchIds.delete(event.changedTouches[i].id);
+        }
+        if (wasActive && this.activeTouchIds.size === 0) {
+          this.setPressedAnimated(false);
+          this.finishModifierTouch(false);
+        }
+      } else if (event.type === TouchType.Cancel) {
+        const wasActive: boolean = this.activeTouchIds.size > 0;
+        this.activeTouchIds.clear();
+        this.setPressedAnimated(false);
+        if (wasActive) {
+          this.finishModifierTouch(true);
         }
       }
     })
@@ -159,12 +189,27 @@ struct PcKeyCap {
   @Param keyHeight: number = 34;
   @Param highlight: KeyBarModState = KeyBarModState.Off;
   @Param repeat: boolean = false;
-  @Event onPress: () => void = () => {};
+  @Param onKeyDown: (() => number) | undefined = undefined;
+  @Param onKeyRepeat: ((gesture: number) => void) | undefined = undefined;
+  @Param onKeyUp: ((gesture: number) => void) | undefined = undefined;
   @Event onHaptic: () => void = () => {};
 
   @Local private pressed: boolean = false;
+  private readonly activeTouchIds: Set<number> = new Set<number>();
+  private activeGesture: number = -1;
   private repeatTimer: number = -1;
   private repeatStep: number = 0;
+  private env: WindowEnvStore = windowEnv;
+
+  @Monitor('env.pageVisible')
+  onPageVisibleChanged(): void {
+    if (!this.env.pageVisible) {
+      this.stopRepeat();
+      this.activeTouchIds.clear();
+      this.activeGesture = -1;
+      this.pressed = false;
+    }
+  }
 
   @Computed
   get bgColor(): string {
@@ -217,18 +262,43 @@ struct PcKeyCap {
   private scheduleNextRepeat(): void {
     const interval: number = keyRepeatIntervalMs(this.repeatStep);
     this.repeatStep++;
+    const gesture: number = this.activeGesture;
     this.repeatTimer = setTimeout(() => {
       this.repeatTimer = -1;
-      if (!this.pressed) {
+      if (this.activeTouchIds.size === 0 || this.activeGesture !== gesture) {
         return;
       }
-      this.onPress();
+      if (this.onKeyRepeat !== undefined) {
+        this.onKeyRepeat(gesture);
+      }
       this.scheduleNextRepeat();
     }, interval);
   }
 
+  private releaseKey(): void {
+    this.stopRepeat();
+    this.activeTouchIds.clear();
+    this.setPressedAnimated(false);
+    if (this.activeGesture >= 0) {
+      const gesture: number = this.activeGesture;
+      this.activeGesture = -1;
+      if (this.onKeyUp !== undefined) {
+        this.onKeyUp(gesture);
+      }
+    }
+  }
+
   aboutToDisappear(): void {
     this.stopRepeat();
+    if (this.activeTouchIds.size > 0 || this.activeGesture >= 0) {
+      this.activeTouchIds.clear();
+      this.pressed = false;
+      const gesture: number = this.activeGesture;
+      this.activeGesture = -1;
+      if (gesture >= 0 && this.onKeyUp !== undefined) {
+        this.onKeyUp(gesture);
+      }
+    }
   }
 
   build() {
@@ -250,24 +320,47 @@ struct PcKeyCap {
     .onTouch((event: TouchEvent) => {
       event.stopPropagation();
       if (event.type === TouchType.Down) {
-        this.stopRepeat();
-        this.setPressedAnimated(true);
-        this.onHaptic();
-        this.onPress();
-        if (this.repeat) {
-          this.repeatStep = 0;
-          this.repeatTimer = setTimeout(() => {
-            this.repeatTimer = -1;
-            if (!this.pressed) {
-              return;
-            }
-            this.onPress();
-            this.scheduleNextRepeat();
-          }, KEY_REPEAT_INITIAL_DELAY_MS);
+        const wasEmpty: boolean = this.activeTouchIds.size === 0;
+        for (let i = 0; i < event.changedTouches.length; i++) {
+          this.activeTouchIds.add(event.changedTouches[i].id);
         }
-      } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
-        this.stopRepeat();
-        this.setPressedAnimated(false);
+        if (wasEmpty && this.activeTouchIds.size > 0) {
+          this.stopRepeat();
+          this.setPressedAnimated(true);
+          this.onHaptic();
+          const gesture: number = this.onKeyDown !== undefined ? this.onKeyDown() : 0;
+          this.activeGesture = gesture;
+          if (this.repeat) {
+            this.repeatStep = 0;
+            this.repeatTimer = setTimeout(() => {
+              this.repeatTimer = -1;
+              if (this.activeTouchIds.size === 0 || this.activeGesture !== gesture) {
+                return;
+              }
+              if (this.onKeyRepeat !== undefined) {
+                this.onKeyRepeat(gesture);
+              }
+              this.scheduleNextRepeat();
+            }, KEY_REPEAT_INITIAL_DELAY_MS);
+          }
+        }
+      } else if (event.type === TouchType.Up) {
+        const wasActive: boolean = this.activeTouchIds.size > 0;
+        for (let i = 0; i < event.changedTouches.length; i++) {
+          this.activeTouchIds.delete(event.changedTouches[i].id);
+        }
+        if (wasActive && this.activeTouchIds.size === 0) {
+          this.releaseKey();
+        }
+      } else if (event.type === TouchType.Cancel) {
+        const wasActive: boolean = this.activeTouchIds.size > 0;
+        this.activeTouchIds.clear();
+        if (wasActive) {
+          this.releaseKey();
+        } else {
+          this.stopRepeat();
+          this.setPressedAnimated(false);
+        }
       }
     })
   }
@@ -290,9 +383,12 @@ export struct RemoteKeyBar {
 
   @Param onModifierDown: ((scan: number) => number) | undefined = undefined;
   @Param onModifierUp: ((scan: number, canceled: boolean, gesture: number) => void) | undefined = undefined;
+  @Param onKeyDown: ((scan: number) => number) | undefined = undefined;
+  @Param onKeyRepeat: ((scan: number, gesture: number) => void) | undefined = undefined;
+  @Param onKeyUp: ((scan: number, gesture: number) => void) | undefined = undefined;
+  @Param onCapsKey: ((down: boolean) => void) | undefined = undefined;
   @Param onCollapse: (() => void) | undefined = undefined;
 
-  @Event onToggleModifier: (scan: number) => void = () => {};
   @Event onKey: (scan: number) => void = () => {};
   @Event onSendDraft: (text: string, withEnter: boolean) => void = () => {};
   @Event onModifierChordText: (text: string) => void = () => {};
@@ -328,8 +424,10 @@ export struct RemoteKeyBar {
 
   @Computed
   get shiftActive(): boolean {
-    const st = this.modStates.get(Scan.SHIFT);
-    return st !== undefined && st !== KeyBarModState.Off;
+    const left = this.modStates.get(Scan.SHIFT);
+    const right = this.modStates.get(0x36);
+    return (left !== undefined && left !== KeyBarModState.Off) ||
+      (right !== undefined && right !== KeyBarModState.Off);
   }
 
   @Computed
@@ -435,9 +533,6 @@ export struct RemoteKeyBar {
                       onModifierDown: this.onModifierDown,
                       onModifierUp: this.onModifierUp,
                       isLockedQuery: (scan: number): boolean => this.modStateFor(scan) === KeyBarModState.Locked,
-                      onToggleModifier: (scan: number) => {
-                        this.onToggleModifier(scan);
-                      },
                       onHaptic: () => {
                         this.onHaptic();
                       },
@@ -447,13 +542,42 @@ export struct RemoteKeyBar {
                       label: this.keyLabel(k),
                       keyHeight: this.pcH,
                       highlight: this.keyHighlight(k),
-                      repeat: k.repeat,
-                      onPress: () => {
+                      repeat: k.caps ? false : k.repeat,
+                      onKeyDown: (): number => {
                         if (k.caps) {
                           this.capsOn = !this.capsOn;
-                          this.onKey(Scan.CAPS);
+                          if (this.onCapsKey !== undefined) {
+                            this.onCapsKey(true);
+                          } else {
+                            this.onKey(Scan.CAPS);
+                          }
+                          return 0;
+                        }
+                        if (this.onKeyDown !== undefined) {
+                          return this.onKeyDown(k.scan);
+                        }
+                        this.onKey(k.scan);
+                        return 0;
+                      },
+                      onKeyRepeat: (gesture: number): void => {
+                        if (k.caps) {
+                          return;
+                        }
+                        if (this.onKeyRepeat !== undefined) {
+                          this.onKeyRepeat(k.scan, gesture);
                         } else {
                           this.onKey(k.scan);
+                        }
+                      },
+                      onKeyUp: (gesture: number): void => {
+                        if (k.caps) {
+                          if (this.onCapsKey !== undefined) {
+                            this.onCapsKey(false);
+                          }
+                          return;
+                        }
+                        if (this.onKeyUp !== undefined) {
+                          this.onKeyUp(k.scan, gesture);
                         }
                       },
                       onHaptic: () => {

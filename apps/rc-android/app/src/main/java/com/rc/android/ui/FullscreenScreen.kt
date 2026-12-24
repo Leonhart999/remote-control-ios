@@ -904,7 +904,7 @@ fun FullscreenScreen(
         modMachine.onModifierUp(scan)
     }
 
-    DisposableEffect(hostComposeView, modMachine) {
+    DisposableEffect(hostComposeView, modMachine, lifecycleOwner) {
         // MainActivity sends ReleaseAll on this same window-focus loss. Reset on the UI thread
         // in the focus event itself, not on a later composition after new input could arrive.
         val listener = ViewTreeObserver.OnWindowFocusChangeListener { focused ->
@@ -918,14 +918,33 @@ fun FullscreenScreen(
                 modMachine.resetAfterGlobalRelease()
             }
         }
+        val lifecycleObserver = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_PAUSE) {
+                releaseAllModifiers()
+            }
+        }
         val observer = hostComposeView.viewTreeObserver
         observer.addOnWindowFocusChangeListener(listener)
+        lifecycleOwner.lifecycle.addObserver(lifecycleObserver)
         if (!hostComposeView.hasWindowFocus()) modMachine.resetAfterGlobalRelease()
         onDispose {
             // A floating observer may be merged into the window observer during attach.
             val current = if (observer.isAlive) observer else hostComposeView.viewTreeObserver
             current.removeOnWindowFocusChangeListener(listener)
+            lifecycleOwner.lifecycle.removeObserver(lifecycleObserver)
             releaseAllModifiers()
+        }
+    }
+
+    LaunchedEffect(state.sessionPhase) {
+        if (state.sessionPhase != SessionPhase.Connected) {
+            modMachine.resetAfterGlobalRelease()
+        }
+    }
+
+    LaunchedEffect(pcKeyboardOpen) {
+        if (!pcKeyboardOpen) {
+            modMachine.releaseHeldKeys()
         }
     }
 
@@ -1081,6 +1100,7 @@ fun FullscreenScreen(
             kbmEditing = false
             kbmTesting = false
             if (kbmOpen) kbmEngine.releaseAll(true)
+            releaseAllModifiers()
         }
     }
     LaunchedEffect(state.virtualGamepadOpen) {
@@ -3158,12 +3178,12 @@ fun FullscreenScreen(
             RemoteKeyBar(
                 compact = compactKeys,
                 modStates = modStates,
-                onToggleModifier = { toggleStickyModifier(it) },
                 onModifierDown = ::pressModifier,
                 onModifierUp = ::releaseModifier,
-                onKey = { scan ->
-                    modMachine.fireKey(scan)
-                },
+                onKeyDown = { scan -> modMachine.onKeyDown(scan) },
+                onKeyRepeat = { scan, gesture -> modMachine.onKeyRepeat(scan, gesture) },
+                onKeyUp = { scan, gesture -> modMachine.onKeyUp(scan, gesture) },
+                onCapsKey = { down -> currentOnSendKey(Scan.CAPS, down) },
                 onCollapse = { pcKeyboardOpen = false },
                 macHost = state.hostMac,
             )
