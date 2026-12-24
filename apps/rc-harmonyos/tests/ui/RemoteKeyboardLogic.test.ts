@@ -9,6 +9,9 @@ import {
   DesktopKeyRoute,
   hasTypingKeyboard,
   InputDeviceScan,
+  isMetaKeyCode,
+  macPhysicalScan,
+  MetaKeyCapture,
   OhosKeyboardType,
   KEY_REPEAT_INITIAL_DELAY_MS,
   KeyBarModState,
@@ -462,4 +465,86 @@ test('ui/RemoteKeyboardLogicTest.windowsShortcutPoolAndCustomPunctuationAndRepea
   assert.equal(keyRepeatIntervalMs(1), 99);
   assert.equal(keyRepeatIntervalMs(5), 55);
   assert.equal(keyRepeatIntervalMs(20), 55);
+});
+
+function metaCapture(granted = true) {
+  const calls: boolean[] = [];
+  const capture = new MetaKeyCapture((on: boolean): boolean => {
+    calls.push(on);
+    return granted;
+  });
+  return { capture, calls };
+}
+
+test('ui/RemoteKeyboardLogicTest.metaChordIsDivertedOnlyUntilEveryKeyIsUp', () => {
+  const { capture, calls } = metaCapture();
+  capture.onDispatchedKey(2019, true); // not Meta
+  assert.deepEqual(calls, []);
+  capture.onDispatchedKey(2076, true);
+  capture.onDispatchedKey(2076, true); // auto-repeat
+  assert.equal(capture.onDivertedKey(2019, true), true);
+  assert.equal(capture.onDivertedKey(2076, false), true); // Meta released first
+  assert.deepEqual(calls, [true]);
+  assert.equal(capture.onDivertedKey(2019, false), true);
+  assert.deepEqual(calls, [true, false]);
+  // Pressed before the interceptor was removed: still the user's key.
+  assert.equal(capture.onDivertedKey(2017, true), true);
+  assert.deepEqual(calls, [true, false]);
+});
+
+test('ui/RemoteKeyboardLogicTest.metaReleasedThroughNormalDispatchAlsoStopsDiverting', () => {
+  const { capture, calls } = metaCapture();
+  capture.onDispatchedKey(2076, true);
+  capture.onDispatchedKey(2019, false); // held since before Meta
+  assert.deepEqual(calls, [true]);
+  capture.onDispatchedKey(2076, false);
+  assert.deepEqual(calls, [true, false]);
+});
+
+test('ui/RemoteKeyboardLogicTest.losingTheDesktopStopsDivertingAndDropsQueuedKeys', () => {
+  const { capture, calls } = metaCapture();
+  assert.equal(capture.onDivertedKey(2019, true), false); // nothing was ever diverted for this page
+  capture.onDispatchedKey(2076, true);
+  capture.cancel();
+  capture.cancel();
+  assert.deepEqual(calls, [true, false]);
+  assert.equal(capture.onDivertedKey(2019, true), false);
+  capture.onDispatchedKey(2077, true);
+  assert.equal(capture.onDivertedKey(2019, true), true);
+  assert.deepEqual(calls, [true, false, true]);
+});
+
+test('ui/RemoteKeyboardLogicTest.refusedInterceptionIsRetriedAndNeverRemoved', () => {
+  const { capture, calls } = metaCapture(false);
+  capture.onDispatchedKey(2076, true);
+  capture.cancel();
+  capture.onDispatchedKey(2076, true);
+  assert.deepEqual(calls, [true, true]);
+});
+
+test('ui/RemoteKeyboardLogicTest.failedInterceptorRemovalIsRetried', () => {
+  const calls: boolean[] = [];
+  let removable = false;
+  const capture = new MetaKeyCapture((on: boolean): boolean => {
+    calls.push(on);
+    return on || removable;
+  });
+  capture.onDispatchedKey(2076, true);
+  assert.equal(capture.onDivertedKey(2076, false), true);
+  assert.deepEqual(calls, [true, false]);
+  capture.onDivertedKey(2019, true); // still diverted, so still the user's key
+  removable = true;
+  assert.equal(capture.onDivertedKey(2019, false), true);
+  assert.deepEqual(calls, [true, false, false]);
+  capture.cancel();
+  assert.deepEqual(calls, [true, false, false]);
+});
+
+test('ui/RemoteKeyboardLogicTest.macPhysicalLayoutSwapsOnlyCtrlAndMeta', () => {
+  assert.equal(macPhysicalScan(Scan.WIN), Scan.CTRL);
+  assert.equal(macPhysicalScan(Scan.CTRL), Scan.WIN);
+  assert.equal(macPhysicalScan(0xE05C), 0xE01D);
+  assert.equal(macPhysicalScan(0xE01D), 0xE05C);
+  for (const scan of [Scan.ALT, Scan.SHIFT, 0x2E]) assert.equal(macPhysicalScan(scan), scan);
+  assert.deepEqual([2075, 2076, 2077, 2078].map(isMetaKeyCode), [false, true, true, false]);
 });

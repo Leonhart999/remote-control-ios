@@ -527,6 +527,7 @@ export class RcAppStore {
   private kbmStore: VirtualKbmStore | null = null;
   private gamepadController: GamepadController | null = null;
   private imeTargetListener: ((seq: number, field: number) => void) | null = null;
+  private systemKeyListener: ((keyCode: number, down: boolean) => void) | null = null;
   private virtualRumbleListener: ((largeMotor: number, smallMotor: number) => void) | null = null;
   private stopVirtualRumbleListener: (() => void) | null = null;
 
@@ -551,6 +552,10 @@ export class RcAppStore {
 
   setImeTargetListener(listener: ((seq: number, field: number) => void) | null): void {
     this.imeTargetListener = listener;
+  }
+
+  setSystemKeyListener(listener: ((keyCode: number, down: boolean) => void) | null): void {
+    this.systemKeyListener = listener;
   }
 
   setVirtualRumbleListeners(
@@ -1009,6 +1014,12 @@ export class RcAppStore {
       case 'imeTarget': {
         if (this.imeTargetListener !== null) {
           this.imeTargetListener(ev.seq, ev.field);
+        }
+        break;
+      }
+      case 'systemKey': {
+        if (this.systemKeyListener !== null) {
+          this.systemKeyListener(ev.keyCode, ev.down);
         }
         break;
       }
@@ -1900,6 +1911,14 @@ export class RcAppStore {
 
   sendKey(scan: number, down: boolean): void {
     RcNative.sendKey(Math.trunc(scan), down);
+  }
+
+  canInterceptKeys(): boolean {
+    return RcNative.canInterceptKeys();
+  }
+
+  setKeyIntercept(on: boolean): boolean {
+    return RcNative.setKeyIntercept(on);
   }
 
   sendText(text: string): void {
