@@ -64,7 +64,6 @@ describe('state/UserPrefsMemoryTest', () => {
         resPreset: 720,
         fpsPreset: 30,
         mbpsPreset: 5,
-        yuv444: true,
         relayOnly: true,
         showStatsHud: true,
       }),
@@ -81,7 +80,6 @@ describe('state/UserPrefsMemoryTest', () => {
     assert.equal(cleared.quality.resPreset, 0);
     assert.equal(cleared.quality.fpsPreset, 0);
     assert.equal(cleared.quality.mbpsPreset, 0);
-    assert.equal(cleared.quality.yuv444, false);
     assert.equal(cleared.quality.relayOnly, false);
   });
 
@@ -107,9 +105,16 @@ describe('state/UserPrefsMemoryTest', () => {
 
   it('restores each bitrate cap, including 2 Mbps, and rejects unlisted caps', () => {
     for (const mbps of [0, 2, 5, 10, 20, 40, 80]) {
-      assert.equal(sanitizeQualityPrefs(720, 30, mbps, false, false, false).mbpsPreset, mbps);
+      assert.equal(sanitizeQualityPrefs(720, 30, mbps, false, false).mbpsPreset, mbps);
     }
-    assert.equal(sanitizeQualityPrefs(720, 30, 3, false, false, false).mbpsPreset, 0);
+    assert.equal(sanitizeQualityPrefs(720, 30, 3, false, false).mbpsPreset, 0);
+  });
+
+  it('keeps the relay-only and stats HUD switches apart', () => {
+    const relay = sanitizeQualityPrefs(720, 30, 5, true, false);
+    assert.deepEqual([relay.relayOnly, relay.showStatsHud], [true, false]);
+    const hud = sanitizeQualityPrefs(720, 30, 5, false, true);
+    assert.deepEqual([hud.relayOnly, hud.showStatsHud], [false, true]);
   });
 
   it('deviceQualityPrefixIsStableAndTrimmed', () => {

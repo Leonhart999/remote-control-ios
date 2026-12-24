@@ -1082,7 +1082,6 @@ export class RcAppStore {
             resPreset: this.quality.resPreset,
             fpsPreset: this.quality.fpsPreset,
             mbpsPreset: this.quality.mbpsPreset,
-            yuv444: this.quality.yuv444,
             relayOnly: ev.relayOnly,
             showStatsHud: this.quality.showStatsHud,
           });
@@ -1714,7 +1713,6 @@ export class RcAppStore {
       resPreset: this.quality.resPreset,
       fpsPreset: this.quality.fpsPreset,
       mbpsPreset: this.quality.mbpsPreset,
-      yuv444: this.quality.yuv444,
       relayOnly,
       showStatsHud: this.quality.showStatsHud,
     });
@@ -1730,7 +1728,6 @@ export class RcAppStore {
       resPreset: this.quality.resPreset,
       fpsPreset: this.quality.fpsPreset,
       mbpsPreset: this.quality.mbpsPreset,
-      yuv444: this.quality.yuv444,
       relayOnly: this.quality.relayOnly,
       showStatsHud: show,
     });
@@ -1749,7 +1746,8 @@ export class RcAppStore {
     const autoFps: boolean = q.fpsPreset === 0;
     const fps: number = autoFps ? Math.min(spec.hz, 60) : q.fpsPreset;
     const kbps: number = q.mbpsPreset > 0 ? q.mbpsPreset * 1000 : 0;
-    RcNative.setQuality(fitW, fitH, shortSide, fps, kbps, q.yuv444, autoFps);
+    // Never ask for 4:4:4: this client does not advertise CAN_HEVC444, so the host would ignore it.
+    RcNative.setQuality(fitW, fitH, shortSide, fps, kbps, false, autoFps);
   }
 
   setAudioEnabled(enabled: boolean): void {

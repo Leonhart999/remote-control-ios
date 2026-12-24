@@ -35,7 +35,6 @@ export function sanitizeQualityPrefs(
   rawRes: number,
   rawFps: number,
   rawMbps: number,
-  yuv444: boolean,
   relayOnly: boolean,
   showStatsHud: boolean,
 ): QualityPrefs {
@@ -46,7 +45,6 @@ export function sanitizeQualityPrefs(
     resPreset,
     fpsPreset,
     mbpsPreset,
-    yuv444,
     relayOnly,
     showStatsHud,
   });

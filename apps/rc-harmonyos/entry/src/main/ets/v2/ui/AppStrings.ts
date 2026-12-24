@@ -210,9 +210,6 @@ export interface RcStringsData {
   readonly fsSwitch: string;
   readonly fsRemove: string;
   readonly fsBitrateLimit: string;
-  readonly fsChromaTitle: string;
-  readonly fsChromaSave: string;
-  readonly fsChromaSharp: string;
   readonly fsRelayOnlyTitle: string;
   readonly fsRelayOnlySub: string;
   readonly fsShowStatsHudTitle: string;
@@ -484,9 +481,6 @@ export class RcStrings implements RcStringsData {
   readonly fsSwitch: string;
   readonly fsRemove: string;
   readonly fsBitrateLimit: string;
-  readonly fsChromaTitle: string;
-  readonly fsChromaSave: string;
-  readonly fsChromaSharp: string;
   readonly fsRelayOnlyTitle: string;
   readonly fsRelayOnlySub: string;
   readonly fsShowStatsHudTitle: string;
@@ -736,9 +730,6 @@ export class RcStrings implements RcStringsData {
     this.fsSwitch = data.fsSwitch;
     this.fsRemove = data.fsRemove;
     this.fsBitrateLimit = data.fsBitrateLimit;
-    this.fsChromaTitle = data.fsChromaTitle;
-    this.fsChromaSave = data.fsChromaSave;
-    this.fsChromaSharp = data.fsChromaSharp;
     this.fsRelayOnlyTitle = data.fsRelayOnlyTitle;
     this.fsRelayOnlySub = data.fsRelayOnlySub;
     this.fsShowStatsHudTitle = data.fsShowStatsHudTitle;
@@ -1585,7 +1576,7 @@ export const ZhRcStrings: RcStrings = new RcStrings({
   fsNavDisplaySubMac: '切换 Mac 的显示器',
   fsNavDisplayTitleMac: '显示器',
   fsNavQualityTitle: '画面与连接方式',
-  fsNavQualitySub: '分辨率 · 帧率 · 码率 · 文字清晰',
+  fsNavQualitySub: '分辨率 · 帧率 · 码率',
   fsNavGamepadTitle: '虚拟手柄与键位',
   fsNavGamepadSub: 'Xbox 叠加层 · 自定义按键布局',
   fsNavSecurityTitle: '安全与隐私',
@@ -1600,9 +1591,6 @@ export const ZhRcStrings: RcStrings = new RcStrings({
   fsSwitch: '切换',
   fsRemove: '移除',
   fsBitrateLimit: '码率上限',
-  fsChromaTitle: '色彩与流量',
-  fsChromaSave: '省流模式',
-  fsChromaSharp: '文字清晰 (4:4:4)',
   fsRelayOnlyTitle: '只走中转节点',
   fsRelayOnlySub: '弱网或直连失败时开启（未设首选且中转失败时自动切回）',
   fsShowStatsHudTitle: '左上角显示帧率与延迟',
@@ -1835,7 +1823,7 @@ export const EnRcStrings: RcStrings = new RcStrings({
   fsNavDisplaySubMac: "Switch the Mac's displays",
   fsNavDisplayTitleMac: 'Displays',
   fsNavQualityTitle: 'Picture & Connection',
-  fsNavQualitySub: 'Resolution · FPS · Bitrate · Sharp text',
+  fsNavQualitySub: 'Resolution · FPS · Bitrate',
   fsNavGamepadTitle: 'Virtual Gamepad',
   fsNavGamepadSub: 'Xbox overlay · Custom layout',
   fsNavSecurityTitle: 'Security & Privacy',
@@ -1850,9 +1838,6 @@ export const EnRcStrings: RcStrings = new RcStrings({
   fsSwitch: 'Switch',
   fsRemove: 'Remove',
   fsBitrateLimit: 'Max Bitrate',
-  fsChromaTitle: 'Color & Data',
-  fsChromaSave: 'Data Saver',
-  fsChromaSharp: 'Sharp Text (4:4:4)',
   fsRelayOnlyTitle: 'Relay Only',
   fsRelayOnlySub: 'Prefer private relays (falls back to Auto unless a primary relay is set)',
   fsShowStatsHudTitle: 'Show FPS & latency in top-left',
