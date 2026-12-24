@@ -610,6 +610,8 @@ data class RcUiState(
     val hostSupportsMultiTouch: Boolean = false,
     /** The host is a Mac (`Streaming::host_mac`): Mac keyboard, shortcuts and controls. */
     val hostMac: Boolean = false,
+    /** The host is Linux (`Streaming::host_linux`): e.g. physical screen off is unavailable. */
+    val hostLinux: Boolean = false,
     val fullscreenOrientation: FullscreenOrientation = FullscreenOrientation.Auto,
     val remoteRelativeMouse: Boolean = false,
     val toastMessage: String? = null,
@@ -668,6 +670,7 @@ data class RcUiState(
         hasFirstFrame = false,
         hostSupportsMultiTouch = false,
         hostMac = false,
+        hostLinux = false,
         // Keep user's global preferences (touchMode, fullscreenOrientation, showStatsHud),
         // while clearing per-host quality overrides until the next device connects.
         quality = QualityPrefs(showStatsHud = quality.showStatsHud),

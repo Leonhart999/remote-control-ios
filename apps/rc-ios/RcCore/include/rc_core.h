@@ -55,6 +55,8 @@ typedef struct RcCallbacks {
     /// Optional. With every stream info: whether the host is a Mac (it maps PC Ctrl to Command,
     /// Win to Control, Alt to Option), so the app shows its Mac controls.
     void (*on_host_mac)(void *ctx, uint64_t session_token, bool mac);
+    /// Optional. With every stream info: whether the host is Linux (e.g. physical screen off is unavailable).
+    void (*on_host_linux)(void *ctx, uint64_t session_token, bool linux_host);
     void (*on_file_pending)(void *ctx, const char *json);
     void (*on_file_transfers_updated)(void *ctx, const char *json);
     /// Optional. Host toggled relative mouse (pointer lock / FPS game mode).

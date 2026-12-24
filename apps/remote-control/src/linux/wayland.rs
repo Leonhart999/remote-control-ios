@@ -29,6 +29,7 @@ mod clipboard;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SessionState {
     Unlocked,
+    Blanked,
     Locked,
     Inactive,
 }
@@ -47,52 +48,71 @@ impl std::error::Error for Locked {}
 pub(crate) struct Login {
     session: zbus::Proxy<'static>,
     probe: zbus::Proxy<'static>,
+    #[cfg(feature = "wayland-host")]
+    session_bus: Option<zbus::Connection>,
     screensaver: Option<zbus::Proxy<'static>>,
+    display_config: Option<zbus::Proxy<'static>>,
 }
 
-fn desktop_is(name: &str) -> bool {
+pub(crate) fn desktop_is(name: &str) -> bool {
     std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default().split(':')
         .any(|part| part.eq_ignore_ascii_case(name))
 }
 
 /// wlroots and unknown desktops are deliberately view-only. Even on the
 /// supported desktops, the actual grants are checked again after Start.
+/// Probes RemoteDesktop control and Clipboard availability on one session bus.
 #[cfg(feature = "wayland-host")]
-pub(crate) async fn can_control() -> bool {
+pub(crate) async fn probe_portal_caps() -> (bool, bool) {
     use ashpd::desktop::remote_desktop::{DeviceType, RemoteDesktop};
-    if !desktop_is("GNOME") && !desktop_is("KDE") { return false; }
-    match timeout(Duration::from_secs(5), async {
-        let bus = zbus::Connection::session().await?;
-        let api = RemoteDesktop::with_connection(bus).await?;
-        let supported = api.available_device_types().await?;
-        Ok::<_, anyhow::Error>(supported.contains(DeviceType::KEYBOARD | DeviceType::POINTER))
-    }).await {
-        Ok(Ok(yes)) => yes,
+    if !desktop_is("GNOME") && !desktop_is("KDE") {
+        return (false, false);
+    }
+    let bus = match timeout(Duration::from_secs(5), zbus::Connection::session()).await {
+        Ok(Ok(bus)) => bus,
         Ok(Err(e)) => {
-            crate::log!("Wayland RemoteDesktop probe failed: {e:#}");
-            false
+            crate::log!("Wayland session bus probe failed: {e:#}");
+            return (false, false);
         }
         Err(_) => {
-            crate::log!("Wayland RemoteDesktop probe timed out");
-            false
+            crate::log!("Wayland session bus probe timed out");
+            return (false, false);
         }
-    }
-}
-
-#[cfg(feature = "wayland-host")]
-pub(crate) async fn clipboard_supported() -> bool {
-    matches!(timeout(Duration::from_secs(2), async {
-        let bus = zbus::Connection::session().await.ok()?;
-        let portal = ashpd::desktop::clipboard::Clipboard::with_connection(bus).await.ok()?;
-        Some(portal.version() >= 1)
-    }).await, Ok(Some(true)))
+    };
+    let control_fut = async {
+        match timeout(Duration::from_secs(5), async {
+            let api = RemoteDesktop::with_connection(bus.clone()).await?;
+            let supported = api.available_device_types().await?;
+            Ok::<_, anyhow::Error>(supported.contains(DeviceType::KEYBOARD | DeviceType::POINTER))
+        })
+        .await
+        {
+            Ok(Ok(yes)) => yes,
+            Ok(Err(e)) => {
+                crate::log!("Wayland RemoteDesktop probe failed: {e:#}");
+                false
+            }
+            Err(_) => {
+                crate::log!("Wayland RemoteDesktop probe timed out");
+                false
+            }
+        }
+    };
+    let clip_fut = async {
+        matches!(
+            timeout(Duration::from_secs(2), async {
+                let portal = ashpd::desktop::clipboard::Clipboard::with_connection(bus.clone()).await.ok()?;
+                Some(portal.version() >= 1)
+            })
+            .await,
+            Ok(Some(true))
+        )
+    };
+    tokio::join!(control_fut, clip_fut)
 }
 
 #[cfg(not(feature = "wayland-host"))]
-pub(crate) async fn can_control() -> bool { false }
-
-#[cfg(not(feature = "wayland-host"))]
-pub(crate) async fn clipboard_supported() -> bool { false }
+pub(crate) async fn probe_portal_caps() -> (bool, bool) { (false, false) }
 
 const LOGIN_SERVICE: &str = "org.freedesktop.login1";
 const LOGIN_SESSION: &str = "org.freedesktop.login1.Session";
@@ -114,9 +134,11 @@ async fn local_session_probe(
         .destination(LOGIN_SERVICE).path(path).interface(LOGIN_SESSION)
         .cache_properties(zbus::proxy::CacheProperties::No)
         .build().await?;
-    let (uid, _): (u32, zbus::wire::OwnedObjectPath) = probe.get_property("User").await?;
-    let kind: String = probe.get_property("Type").await?;
-    let remote: bool = probe.get_property("Remote").await?;
+    let ((uid, _), kind, remote): ((u32, zbus::wire::OwnedObjectPath), String, bool) = tokio::try_join!(
+        probe.get_property("User"),
+        probe.get_property("Type"),
+        probe.get_property("Remote"),
+    )?;
     let local = uid == euid && !remote && matches!(kind.as_str(), "x11" | "wayland")
         && declared.is_none_or(|ty| ty.eq_ignore_ascii_case(&kind));
     Ok(local.then_some(probe))
@@ -157,38 +179,141 @@ async fn resolve_session(bus: &zbus::Connection) -> Result<zbus::Proxy<'static>>
 }
 
 impl Login {
+    #[cfg(feature = "wayland-host")]
+    pub(crate) fn session_bus(&self) -> Option<&zbus::Connection> {
+        self.session_bus.as_ref()
+    }
+
     pub(crate) async fn connect() -> Result<Self> {
-        let bus = zbus::Connection::system().await?;
-        let probe = resolve_session(&bus).await?;
-        // Watch changes on a cached proxy; active() uses the uncached identity probe.
-        let session = zbus::Proxy::new(&bus, LOGIN_SERVICE, probe.path().clone(), LOGIN_SESSION).await?;
-        let screen = if desktop_is("GNOME") {
+        let is_gnome = desktop_is("GNOME");
+        let screen = if is_gnome {
             Some(("org.gnome.ScreenSaver", "/org/gnome/ScreenSaver"))
         } else if desktop_is("KDE") {
             Some(("org.freedesktop.ScreenSaver", "/org/freedesktop/ScreenSaver"))
         } else { None };
-        let screensaver = if let Some((service, path)) = screen {
-            let client = zbus::Connection::session().await?;
-            Some(zbus::Proxy::new(&client, service, path, service).await?)
-        } else { None };
-        Ok(Self { session, probe, screensaver })
+        let sys_fut = async {
+            let bus = zbus::Connection::system().await?;
+            let probe = resolve_session(&bus).await?;
+            // Watch changes on a cached proxy; active() uses the uncached identity probe.
+            let session = zbus::Proxy::new(&bus, LOGIN_SERVICE, probe.path().clone(), LOGIN_SESSION).await?;
+            Ok::<_, anyhow::Error>((session, probe))
+        };
+        let sess_fut = async {
+            if let Some((service, path)) = screen {
+                let client = zbus::Connection::session().await?;
+                let saver_fut = zbus::proxy::Builder::new(&client)
+                    .destination(service)
+                    .path(path)
+                    .interface(service)
+                    .cache_properties(zbus::proxy::CacheProperties::No)
+                    .build();
+                let dc_fut = async {
+                    if is_gnome {
+                        zbus::proxy::Builder::new(&client)
+                            .destination("org.gnome.Mutter.DisplayConfig")
+                            .path("/org/gnome/Mutter/DisplayConfig")
+                            .interface("org.gnome.Mutter.DisplayConfig")
+                            .cache_properties(zbus::proxy::CacheProperties::No)
+                            .build()
+                            .await
+                            .ok()
+                    } else {
+                        None
+                    }
+                };
+                let (saver, dc) = tokio::join!(saver_fut, dc_fut);
+                Ok::<_, anyhow::Error>((Some(client), Some(saver?), dc))
+            } else {
+                Ok((None, None, None))
+            }
+        };
+        let ((session, probe), (session_bus, screensaver, display_config)) = tokio::try_join!(sys_fut, sess_fut)?;
+        #[cfg(not(feature = "wayland-host"))]
+        let _ = session_bus;
+        Ok(Self {
+            session,
+            probe,
+            #[cfg(feature = "wayland-host")]
+            session_bus,
+            screensaver,
+            display_config,
+        })
     }
 
     pub(crate) async fn state(&self) -> Result<SessionState> {
-        let active: bool = self.probe.get_property("Active").await?;
-        if !active {
+        let active_fut = self.probe.get_property::<bool>("Active");
+        let locked_fut = self.probe.get_property::<bool>("LockedHint");
+        let saved_fut = async {
+            match &self.screensaver {
+                Some(saver) => saver.call::<_, _, bool>("GetActive", &()).await,
+                None => Ok(false),
+            }
+        };
+        let dpms_fut = async {
+            match &self.display_config {
+                Some(dc) => dc.get_property::<i32>("PowerSaveMode").await.map(|m| m != 0).unwrap_or(false),
+                None => false,
+            }
+        };
+        let (active, locked, saved, dpms_off) = tokio::join!(active_fut, locked_fut, saved_fut, dpms_fut);
+        if !active? {
             return Ok(SessionState::Inactive);
         }
-        let locked: bool = self.probe.get_property("LockedHint").await?;
-        let saved: bool = match &self.screensaver {
-            Some(saver) => saver.call("GetActive", &()).await?,
-            None => false,
-        };
-        Ok(if locked || saved { SessionState::Locked } else { SessionState::Unlocked })
+        if locked? {
+            return Ok(SessionState::Locked);
+        }
+        Ok(if saved? || dpms_off { SessionState::Blanked } else { SessionState::Unlocked })
     }
 
     pub(crate) async fn active(&self) -> Result<bool> {
         Ok(self.state().await? == SessionState::Unlocked)
+    }
+
+    pub(crate) async fn lock(&self) -> Result<()> {
+        self.session.call::<_, _, ()>("Lock", &()).await.context("login1 Session.Lock")
+    }
+
+    pub(crate) async fn set_brightness(&self, subsystem: &str, name: &str, brightness: u32) -> Result<()> {
+        self.session
+            .call::<_, _, ()>("SetBrightness", &(subsystem, name, brightness))
+            .await
+            .context("login1 Session.SetBrightness")
+    }
+
+    /// Wait until the compositor finishes mounting logical displays after unlock
+    /// before calling Portal `Start(restore_token)`.
+    pub(crate) async fn wait_display_ready(&self) {
+        if let Some(dc) = &self.display_config {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            let mut stable_serial = None;
+            while tokio::time::Instant::now() < deadline {
+                let power_on = dc
+                    .get_property::<i32>("PowerSaveMode")
+                    .await
+                    .map(|m| m == 0)
+                    .unwrap_or(true);
+                if power_on
+                    && let Ok((serial, _, logical, _)) = dc
+                        .call::<_, _, (
+                            u32,
+                            zbus::OwnedVariant,
+                            zbus::OwnedVariant,
+                            zbus::OwnedVariant,
+                        )>("GetCurrentState", &())
+                        .await
+                    && matches!(&*logical, zbus::Variant::Array(a) if !a.is_empty())
+                {
+                    if stable_serial == Some(serial) {
+                        break;
+                    }
+                    stable_serial = Some(serial);
+                } else {
+                    stable_serial = None;
+                }
+                sleep(Duration::from_millis(100)).await;
+            }
+        }
+        sleep(Duration::from_millis(150)).await;
     }
 
     // Never resume an old permission after a lock/unlock cycle. Watch signals
@@ -305,21 +430,15 @@ pub(crate) async fn session_state() -> Result<SessionState> {
     timeout(Duration::from_secs(5), async { Login::connect().await?.state().await }).await?
 }
 
-/// Best-effort display wake after remote unlock (GNOME Mutter DPMS).
-pub(crate) async fn wake_display() {
-    let _ = timeout(Duration::from_secs(1), async {
-        let bus = zbus::Connection::session().await?;
-        let proxy = zbus::Proxy::new(
-            &bus,
-            "org.gnome.Mutter.DisplayConfig",
-            "/org/gnome/Mutter/DisplayConfig",
-            "org.gnome.Mutter.DisplayConfig",
-        )
-        .await?;
-        proxy.set_property("PowerSaveMode", 0i32).await?;
-        Ok::<(), anyhow::Error>(())
+pub(crate) async fn lock_session() -> Result<()> {
+    timeout(Duration::from_secs(5), async { Login::connect().await?.lock().await }).await?
+}
+
+pub(crate) async fn set_backlight(name: &str, brightness: u32) -> Result<()> {
+    timeout(Duration::from_secs(5), async {
+        Login::connect().await?.set_brightness("backlight", name, brightness).await
     })
-    .await;
+    .await?
 }
 
 #[cfg(feature = "wayland-host")]
@@ -371,6 +490,7 @@ pub(crate) fn run(
     target_fps: Arc<AtomicU32>,
     key: Arc<AtomicBool>,
     _portal_lease: Option<Arc<portal::ViewerLease>>,
+    prechecked_login: Option<Login>,
 ) -> Result<()> {
     let outbound = clipboard.is_some().then_some(local_clip_tx);
     let mut job = Job {
@@ -388,8 +508,14 @@ pub(crate) fn run(
     let result = rt.block_on(async {
         ensure!(!control || desktop_is("GNOME") || desktop_is("KDE"), "this Wayland desktop supports view-only sharing");
         ensure!(control || job.clipboard.is_none(), "clipboard requires explicit control permission");
-        let login = timeout(Duration::from_secs(5), Login::connect()).await??;
-        ensure!(timeout(Duration::from_secs(5), login.active()).await??, Locked("desktop locked or inactive"));
+        let login = match prechecked_login {
+            Some(login) => login,
+            None => {
+                let login = timeout(Duration::from_secs(5), Login::connect()).await??;
+                ensure!(timeout(Duration::from_secs(5), login.active()).await??, Locked("desktop locked or inactive"));
+                login
+            }
+        };
         portal::share(&mut job, control, &login).await
     });
     job.revoke();

@@ -46,7 +46,7 @@ impl Format {
             height: self.height as u16,
             encoder: encoder.label().into(),
             streaming: Streaming {
-                fps: self.fps as u8, max_kbps: max_bps / 1000, ..Default::default()
+                fps: self.fps as u8, max_kbps: max_bps / 1000, host_linux: true, ..Default::default()
             },
         }
     }
@@ -141,6 +141,7 @@ impl Video {
         let mut bitrate = 0;
         let mut rates = RateChanges::new(Instant::now());
         let mut last = Instant::now() - Duration::from_secs(1);
+        let mut first_frame_logged = false;
         // Keep the latest raw frame for the current generation so static-desktop
         // RequestKeyframe can immediately re-encode an IDR without waiting for a new repaint.
         let mut cached: Option<(u64, Frame)> = None;
@@ -269,6 +270,18 @@ impl Video {
             };
             let encode_us = encode.elapsed().as_micros() as u32;
             let host_us = started.elapsed().as_micros() as u32;
+            if !first_frame_logged {
+                first_frame_logged = true;
+                crate::log!(
+                    "media startup: {}x{} {} open={}ms encode={}ms (frame_to_tx={}ms)",
+                    format.width,
+                    format.height,
+                    encoder.label(),
+                    host_us.saturating_sub(encode_us) / 1000,
+                    encode_us / 1000,
+                    host_us / 1000,
+                );
+            }
             let header = FrameHeader {
                 width: format.width as u16, height: format.height as u16,
                 hevc: encoder.is_hevc(), yuv444: false, key: packet.key, host_us,

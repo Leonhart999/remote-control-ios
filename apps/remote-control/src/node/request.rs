@@ -516,7 +516,7 @@ impl Node {
                     "boot" => Ok(self.settings(|s| s.boot_online = on)),
                     "lock" => Ok(self.settings(|s| s.lock_control = on)),
                     "awake" => Ok(self.settings(|s| s.stay_awake = on)),
-                    #[cfg(win_mac_desktop)]
+                    #[cfg(any(win_mac_desktop, linux_desktop))]
                     "wake-display" => match &f[2..] {
                         ["0" | "1"] => self.sh.set_wake_display_on_connect(on).map(|()| String::new()),
                         _ => Err(anyhow!("wake-display expects 0 or 1")),

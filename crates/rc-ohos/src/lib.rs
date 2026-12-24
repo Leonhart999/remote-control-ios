@@ -124,6 +124,7 @@ pub struct RcOhosCallbacks {
         extern "C" fn(ctx: *mut c_void, session_token: u64, supported: bool),
     >,
     pub on_host_mac: Option<extern "C" fn(ctx: *mut c_void, session_token: u64, mac: bool)>,
+    pub on_host_linux: Option<extern "C" fn(ctx: *mut c_void, session_token: u64, linux: bool)>,
     pub on_vdriver_status: Option<
         extern "C" fn(ctx: *mut c_void, session_token: u64, status: i32, error: *const c_char),
     >,
@@ -203,7 +204,7 @@ pub struct RcOhosCallbacks {
     pub on_file_transfers_updated: Option<extern "C" fn(ctx: *mut c_void, json: *const c_char)>,
 }
 
-const _: () = assert!(size_of::<RcOhosCallbacks>() == 35 * size_of::<usize>());
+const _: () = assert!(size_of::<RcOhosCallbacks>() == 36 * size_of::<usize>());
 
 // SAFETY: the host bridge promises `ctx` is thread-safe and remains valid for callbacks
 // already in flight even when the callback table is replaced.
@@ -414,6 +415,13 @@ impl Callback for CCallback {
         let cb = self.current();
         if let Some(f) = cb.on_host_mac {
             f(cb.ctx, session_token, mac);
+        }
+    }
+
+    fn on_host_linux(&self, session_token: u64, linux: bool) {
+        let cb = self.current();
+        if let Some(f) = cb.on_host_linux {
+            f(cb.ctx, session_token, linux);
         }
     }
 
@@ -1869,7 +1877,7 @@ mod tests {
     #[test]
     fn callbacks_layout_matches_c_header() {
         use std::mem::{offset_of, size_of};
-        assert_eq!(size_of::<RcOhosCallbacks>(), 35 * size_of::<usize>());
+        assert_eq!(size_of::<RcOhosCallbacks>(), 36 * size_of::<usize>());
         let offsets = [
             offset_of!(RcOhosCallbacks, ctx),
             offset_of!(RcOhosCallbacks, on_devices_updated),
@@ -1891,6 +1899,7 @@ mod tests {
             offset_of!(RcOhosCallbacks, on_relative_mouse),
             offset_of!(RcOhosCallbacks, on_touch_capability),
             offset_of!(RcOhosCallbacks, on_host_mac),
+            offset_of!(RcOhosCallbacks, on_host_linux),
             offset_of!(RcOhosCallbacks, on_vdriver_status),
             offset_of!(RcOhosCallbacks, on_vdisplay_error),
             offset_of!(RcOhosCallbacks, on_gamepad_rumble),

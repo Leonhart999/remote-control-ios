@@ -129,9 +129,11 @@ struct SessionMonitorSection: View {
                     PrivacyModeSegmentedControl(
                         isOverlay: displayedPrivacyOverlay,
                         disabled: !model.privacyAllowed || model.privacyScreen || model.pendingPrivacy != nil,
+                        physicalDisabled: model.hostLinux,
                         overlayTitle: model.tr("黑屏遮罩", "Black Overlay"),
                         physicalTitle: model.tr("物理熄屏", "Physical Off"),
                         onSelect: { overlay in
+                            if !overlay && model.hostLinux { return }
                             if !overlay && !model.vdisplayPreferences.canSelectPhysicalPrivacy(driver: model.vdriverStatus) {
                                 showPrivacyDriverHint = true
                                 return
@@ -286,11 +288,12 @@ struct SessionMonitorSection: View {
     }
 
     private var displayedPrivacyOverlay: Bool {
-        model.privacyScreen ? !model.privacyPhysical : model.vdisplayPreferences.privacyOverlay
+        if model.hostLinux { return true }
+        return model.privacyScreen ? !model.privacyPhysical : model.vdisplayPreferences.privacyOverlay
     }
 
     private var needsVirtualDriverForPrivacy: Bool {
-        !model.hostMac && !model.privacyScreen && !model.vdisplayPreferences.privacyOverlay && model.vdriverStatus != .installed
+        !model.hostMac && !model.hostLinux && !model.privacyScreen && !model.vdisplayPreferences.privacyOverlay && model.vdriverStatus != .installed
     }
 
     private var privacyToggleSubtitle: String {
@@ -305,7 +308,7 @@ struct SessionMonitorSection: View {
         if model.hostMac {
             return model.tr("隐藏 Mac 屏幕并停用本机键鼠", "Hide Mac displays and block local input")
         }
-        return model.vdisplayPreferences.privacyOverlay
+        return displayedPrivacyOverlay
             ? model.tr("以黑屏遮罩隐藏电脑屏幕", "Hide host screen with a black overlay")
             : model.tr("以物理熄屏关闭电脑显示器", "Power off host physical monitors")
     }
@@ -345,6 +348,7 @@ struct SessionMonitorSection: View {
 private struct PrivacyModeSegmentedControl: View {
     let isOverlay: Bool
     let disabled: Bool
+    let physicalDisabled: Bool
     let overlayTitle: String
     let physicalTitle: String
     let onSelect: (Bool) -> Void
@@ -354,10 +358,10 @@ private struct PrivacyModeSegmentedControl: View {
 
     var body: some View {
         HStack(spacing: 3) {
-            segment(title: overlayTitle, systemImage: "eye.slash", selected: isOverlay) {
+            segment(title: overlayTitle, systemImage: "eye.slash", selected: isOverlay, itemDisabled: false) {
                 if !isOverlay { onSelect(true) }
             }
-            segment(title: physicalTitle, systemImage: "power", selected: !isOverlay) {
+            segment(title: physicalTitle, systemImage: "power", selected: !isOverlay, itemDisabled: physicalDisabled) {
                 if isOverlay { onSelect(false) }
             }
         }
@@ -368,13 +372,14 @@ private struct PrivacyModeSegmentedControl: View {
         .animation(reduceMotion ? nil : Theme.Motion.quick, value: isOverlay)
     }
 
-    private func segment(title: String, systemImage: String, selected: Bool, action: @escaping () -> Void) -> some View {
+    private func segment(title: String, systemImage: String, selected: Bool, itemDisabled: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Label(title, systemImage: systemImage)
                 .font(.subheadline.weight(selected ? .semibold : .medium))
                 .lineLimit(1)
                 .minimumScaleFactor(0.85)
                 .foregroundStyle(selected ? Color.accentColor : .secondary)
+                .opacity(itemDisabled ? 0.42 : 1)
                 .frame(maxWidth: .infinity, minHeight: Theme.Size.hit)
                 .background {
                     if selected {
@@ -391,6 +396,7 @@ private struct PrivacyModeSegmentedControl: View {
                 .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
         }
         .buttonStyle(.plain)
+        .disabled(itemDisabled)
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }

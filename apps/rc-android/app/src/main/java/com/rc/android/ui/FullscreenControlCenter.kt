@@ -1172,7 +1172,7 @@ private fun ControlCenterSecurityPage(
         state.pendingPrivacy == null
     val lockForced = state.privacyScreen
     val canSwitchMode = state.privacyAllowed && !state.privacyScreen && state.pendingPrivacy == null
-    val activeOverlay = if (state.privacyScreen) !state.privacyPhysical else state.vdisplayPref.privacyOverlay
+    val activeOverlay = if (state.hostLinux) true else if (state.privacyScreen) !state.privacyPhysical else state.vdisplayPref.privacyOverlay
     val privacySub = when {
         !state.privacyAllowed -> s.privacyNoPerm
         state.pendingPrivacy == true -> s.privacyStarting
@@ -1322,6 +1322,7 @@ private fun ControlCenterSecurityPage(
                     overlayLabel = s.privacyModeOverlay,
                     physicalLabel = s.privacyModePhysical,
                     enabled = canSwitchMode,
+                    physicalEnabled = !state.hostLinux,
                     onSelect = onSetPrivacyOverlay,
                     onDisabledClick = if (state.privacyScreen) {
                         { onShowToast(s.privacyModeSwitchHint) }
@@ -1396,6 +1397,7 @@ private fun P2PrivacyModeSelector(
     overlayLabel: String,
     physicalLabel: String,
     enabled: Boolean,
+    physicalEnabled: Boolean = true,
     onSelect: (Boolean) -> Unit,
     onDisabledClick: (() -> Unit)? = null,
 ) {
@@ -1442,8 +1444,14 @@ private fun P2PrivacyModeSelector(
                 Triple(false, Icons.Rounded.DesktopAccessDisabled, physicalLabel),
             ).forEach { (isOverlay, icon, label) ->
                 val selected = overlaySelected == isOverlay
+                val optionAllowed = isOverlay || physicalEnabled
+                val itemEnabled = enabled && optionAllowed
                 val contentColor by animateColorAsState(
-                    targetValue = if (selected) Color.White else Color(0xADFFFFFF),
+                    targetValue = when {
+                        selected -> Color.White
+                        !optionAllowed -> Color(0x47FFFFFF)
+                        else -> Color(0xADFFFFFF)
+                    },
                     animationSpec = tween(150),
                     label = "privacyModeOptionColor",
                 )
@@ -1452,16 +1460,16 @@ private fun P2PrivacyModeSelector(
                         .weight(1f)
                         .fillMaxHeight()
                         .clickable(
-                            enabled = enabled || onDisabledClick != null,
+                            enabled = itemEnabled || (!enabled && onDisabledClick != null),
                             interactionSource = remember { MutableInteractionSource() },
                             indication = null,
                         ) {
-                            if (enabled) {
+                            if (itemEnabled) {
                                 if (!selected) {
                                     playTouchHaptic(context, currentFeedbackPrefs.uiHaptic)
                                     currentOnSelect(isOverlay)
                                 }
-                            } else {
+                            } else if (!enabled) {
                                 onDisabledClick?.invoke()
                             }
                         }

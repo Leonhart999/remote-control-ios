@@ -124,7 +124,7 @@ pub struct QualitySession {
     invert_scroll: Arc<AtomicBool>,
     swap_ctrl_cmd: AtomicBool,
     default_swap: bool,
-    // 0: no Info yet, 1: non-Mac, 2: Mac.
+    // 0: no Info yet, 1: Windows/other, 2: Mac, 3: Linux.
     host_platform: AtomicU8,
     #[cfg(windows)]
     pub(crate) toolbar: Mutex<std::sync::Weak<crate::toolbar::ToolbarInstance>>,
@@ -756,6 +756,10 @@ pub fn host_mac() -> bool {
     current().host_mac()
 }
 
+pub fn host_linux() -> bool {
+    current().host_linux()
+}
+
 impl QualitySession {
     pub fn new(device: &str, fps: Option<u8>, mbps: Option<f64>) -> std::sync::Arc<Self> {
         Self::at(path(), device, fps, mbps)
@@ -999,7 +1003,8 @@ impl QualitySession {
     /// The host said what it streams now (`Msg::Info`).
     pub fn set_streaming(&self, size: (u32, u32), streaming: Streaming) {
         if let Some(s) = self.state.lock().unwrap().as_mut() {
-            self.host_platform.store(if streaming.host_mac { 2 } else { 1 }, Ordering::Relaxed);
+            let platform = if streaming.host_mac { 2 } else if streaming.host_linux { 3 } else { 1 };
+            self.host_platform.store(platform, Ordering::Relaxed);
             s.streaming = Some((size, streaming));
         }
         self.refresh();
@@ -1017,6 +1022,11 @@ impl QualitySession {
 
     pub fn host_mac_state(&self) -> Option<bool> {
         match self.host_platform.load(Ordering::Relaxed) { 0 => None, value => Some(value == 2) }
+    }
+
+    /// The host is Linux (it said so in `Msg::Info`).
+    pub fn host_linux(&self) -> bool {
+        self.host_platform.load(Ordering::Relaxed) == 3
     }
 
     /// Frames come no faster than the screen the session window is on shows
@@ -1112,10 +1122,11 @@ mod tests {
         let (tx, mut video) = tokio::sync::mpsc::unbounded_channel();
         a.connect(tx);
         assert_eq!(a.host_mac_state(), None);
+        assert!(!a.host_linux());
         assert!(!a.show_swap_ctrl_cmd());
-        for mac in [true, false] {
-            a.set_streaming((800, 600), Streaming { host_mac: mac, ..Default::default() });
-            assert_eq!((a.host_mac_state(), a.host_mac()), (Some(mac), mac));
+        for (mac, linux) in [(true, false), (false, true), (false, false)] {
+            a.set_streaming((800, 600), Streaming { host_mac: mac, host_linux: linux, ..Default::default() });
+            assert_eq!((a.host_mac_state(), a.host_mac(), a.host_linux()), (Some(mac), mac, linux));
             assert_eq!(a.show_swap_ctrl_cmd(), mac != cfg!(target_os = "macos"));
         }
         assert!(a.effective_swap_ctrl_cmd());

@@ -285,6 +285,7 @@ pub(super) fn privacy_status(s: PrivacyState) -> PrivacyStatus {
 #[derive(Clone, Copy, Debug)]
 pub(super) struct PrivacyModeState {
     pub mac: bool,
+    pub linux: bool,
     pub input: bool,
     pub allowed: bool,
     pub pending: bool,
@@ -293,13 +294,14 @@ pub(super) struct PrivacyModeState {
     pub overlay_pref: bool,
 }
 
-/// Presentation of the "Privacy mode" switcher (Windows hosts only).
+/// Presentation of the "Privacy mode" switcher (Windows and Linux hosts).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct PrivacyModeMenu {
     pub visible: bool,
     pub header: String,
     pub overlay_selected: bool,
     pub enabled: bool,
+    pub physical_enabled: bool,
 }
 
 pub(super) fn privacy_mode(s: PrivacyModeState) -> PrivacyModeMenu {
@@ -308,11 +310,13 @@ pub(super) fn privacy_mode(s: PrivacyModeState) -> PrivacyModeMenu {
     } else {
         tr("隐私方式", "Privacy mode").into()
     };
+    let enabled = !s.mac && s.input && s.allowed && !s.on && !s.pending;
     PrivacyModeMenu {
         visible: !s.mac,
         header,
-        overlay_selected: if s.on { !s.physical } else { s.overlay_pref },
-        enabled: !s.mac && s.input && s.allowed && !s.on && !s.pending,
+        overlay_selected: if s.linux { true } else if s.on { !s.physical } else { s.overlay_pref },
+        enabled,
+        physical_enabled: enabled && !s.linux,
     }
 }
 
@@ -619,6 +623,7 @@ mod tests {
     fn privacy_mode_tracks_active_state_and_locks_while_on() {
         let off_overlay = PrivacyModeState {
             mac: false,
+            linux: false,
             input: true,
             allowed: true,
             pending: false,
@@ -627,25 +632,29 @@ mod tests {
             overlay_pref: true,
         };
         let m = privacy_mode(off_overlay);
-        assert!(m.visible && m.enabled && m.overlay_selected);
+        assert!(m.visible && m.enabled && m.physical_enabled && m.overlay_selected);
         assert!(!m.header.contains("·"));
 
         let off_phys = privacy_mode(PrivacyModeState { overlay_pref: false, ..off_overlay });
-        assert!(off_phys.visible && off_phys.enabled && !off_phys.overlay_selected);
+        assert!(off_phys.visible && off_phys.enabled && off_phys.physical_enabled && !off_phys.overlay_selected);
+
+        // Linux host keeps switcher visible, forces overlay selected, and disables physical mode.
+        let linux_host = privacy_mode(PrivacyModeState { linux: true, overlay_pref: false, ..off_overlay });
+        assert!(linux_host.visible && linux_host.enabled && !linux_host.physical_enabled && linux_host.overlay_selected);
 
         // When ON, reflects actual host privacy_physical and disables switching.
         let on_phys = privacy_mode(PrivacyModeState { on: true, physical: true, overlay_pref: true, ..off_overlay });
-        assert!(on_phys.visible && !on_phys.enabled && !on_phys.overlay_selected);
+        assert!(on_phys.visible && !on_phys.enabled && !on_phys.physical_enabled && !on_phys.overlay_selected);
         assert!(on_phys.header.contains("·"));
 
         let on_overlay = privacy_mode(PrivacyModeState { on: true, physical: false, overlay_pref: false, ..off_overlay });
-        assert!(on_overlay.visible && !on_overlay.enabled && on_overlay.overlay_selected);
+        assert!(on_overlay.visible && !on_overlay.enabled && !on_overlay.physical_enabled && on_overlay.overlay_selected);
 
         // Pending or read-only disables switching; Mac host hides the switcher.
         assert!(!privacy_mode(PrivacyModeState { pending: true, ..off_overlay }).enabled);
         assert!(!privacy_mode(PrivacyModeState { input: false, ..off_overlay }).enabled);
         let mac = privacy_mode(PrivacyModeState { mac: true, ..off_overlay });
-        assert!(!mac.visible && !mac.enabled);
+        assert!(!mac.visible && !mac.enabled && !mac.physical_enabled);
     }
 
     #[test]

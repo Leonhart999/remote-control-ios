@@ -34,6 +34,8 @@ interface NativeCallback {
     fun onTouchCapability(sessionToken: Long, supported: Boolean)
     /** The host is a Mac: the session shows the Mac keyboard, shortcuts and controls. */
     fun onHostMac(sessionToken: Long, mac: Boolean)
+    /** The host is Linux: e.g. physical screen off is unavailable. */
+    fun onHostLinux(sessionToken: Long, linux: Boolean) {}
     fun onVdriverStatus(sessionToken: Long, status: Int, error: String)
     fun onVdisplayError(sessionToken: Long, message: String)
     fun onGamepadRumble(sessionToken: Long, slot: Int, largeMotor: Int, smallMotor: Int)

@@ -89,7 +89,7 @@ ashpd = { version = "=0.14.3", default-features = false, features = ["tokio", "r
 pipewire = { version = "=0.10.1", features = ["v0_3_65"], optional = true }
 reis = { version = "0.7", features = ["tokio"], optional = true }
 zbus = { version = "=6.6.0", default-features = false, features = ["tokio", "proxy"], optional = true }
-x11rb = { version = "0.13", features = ["randr", "xtest", "shm", "screensaver", "xkb", "xfixes"], optional = true }
+x11rb = { version = "0.13", features = ["randr", "xtest", "shm", "screensaver", "dpms", "xkb", "xfixes"], optional = true }
 wayland-backend = { version = "0.3", default-features = false, features = ["client_system", "dlopen"], optional = true }
 wayland-client = { version = "0.31", default-features = false, features = ["system"], optional = true }
 wayland-protocols-plasma = { version = "0.3", default-features = false, features = ["client"], optional = true }

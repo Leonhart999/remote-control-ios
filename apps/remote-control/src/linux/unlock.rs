@@ -47,35 +47,64 @@ pub(crate) fn wipe_string(s: &mut String) {
     s.clear();
 }
 
-/// True when the root unlock helper socket accepts connections.
+/// True when either the root unlock helper socket or in-process PAM unlock is available.
 pub(crate) fn helper_available() -> bool {
-    UnixStream::connect(SOCKET_PATH).is_ok()
+    UnixStream::connect(SOCKET_PATH).is_ok() || pam_api().is_some()
 }
 
-/// Sends `secret` to the local root unlock helper and returns a `proto::UNLOCK_*` code.
+/// Unlocks the current user's locked graphical session via the root helper if
+/// installed, or in-process (same-UID PAM verification + `login1.Session.Unlock`).
 pub(crate) fn request_unlock(secret: &str) -> u8 {
     let bytes = secret.as_bytes();
     if bytes.is_empty() || bytes.len() > MAX_SECRET_BYTES {
         return proto::UNLOCK_INVALID;
     }
-    let Ok(mut stream) = UnixStream::connect(SOCKET_PATH) else {
+    if let Ok(mut stream) = UnixStream::connect(SOCKET_PATH) {
+        let _ = stream.set_read_timeout(Some(CLIENT_IO_TIMEOUT));
+        let _ = stream.set_write_timeout(Some(CLIENT_IO_TIMEOUT));
+        let mut frame = Vec::with_capacity(2 + bytes.len());
+        frame.extend_from_slice(&(bytes.len() as u16).to_le_bytes());
+        frame.extend_from_slice(bytes);
+        let write_ok = stream.write_all(&frame).is_ok();
+        wipe_bytes(&mut frame);
+        if !write_ok {
+            return proto::UNLOCK_DISABLED;
+        }
+        let mut reply = [proto::UNLOCK_DISABLED; 1];
+        if stream.read_exact(&mut reply).is_err() {
+            return proto::UNLOCK_DISABLED;
+        }
+        return reply[0];
+    }
+    request_unlock_in_process(bytes)
+}
+
+fn request_unlock_in_process(bytes: &[u8]) -> u8 {
+    static LOCAL_LIMITER: OnceLock<Mutex<RateLimiter>> = OnceLock::new();
+    let limiter = LOCAL_LIMITER.get_or_init(|| Mutex::new(RateLimiter::new()));
+    let uid = unsafe { libc::geteuid() };
+    if limiter.lock().unwrap().is_limited(uid, Instant::now()) {
+        return proto::UNLOCK_RATE_LIMITED;
+    }
+    let Some(username) = username_for_uid(uid) else {
         return proto::UNLOCK_DISABLED;
     };
-    let _ = stream.set_read_timeout(Some(CLIENT_IO_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(CLIENT_IO_TIMEOUT));
-    let mut frame = Vec::with_capacity(2 + bytes.len());
-    frame.extend_from_slice(&(bytes.len() as u16).to_le_bytes());
-    frame.extend_from_slice(bytes);
-    let write_ok = stream.write_all(&frame).is_ok();
-    wipe_bytes(&mut frame);
-    if !write_ok {
-        return proto::UNLOCK_DISABLED;
+    if !pam_verify(&username, bytes) {
+        limiter.lock().unwrap().record_failure(uid, Instant::now());
+        return proto::UNLOCK_INVALID;
     }
-    let mut reply = [proto::UNLOCK_DISABLED; 1];
-    if stream.read_exact(&mut reply).is_err() {
+    limiter.lock().unwrap().record_success(uid);
+
+    let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
         return proto::UNLOCK_DISABLED;
+    };
+    match rt.block_on(unlock_logind_session(uid, false)) {
+        Ok(code) => code,
+        Err(e) => {
+            crate::log!("unlock: in-process logind unlock failed for uid {uid}: {e:#}");
+            proto::UNLOCK_DISABLED
+        }
     }
-    reply[0]
 }
 
 struct RateLimiter {
@@ -192,7 +221,7 @@ async fn process_client(stream: &mut tokio::net::UnixStream, limiter: &Mutex<Rat
         Err(_) => return proto::UNLOCK_DISABLED,
     }
 
-    match unlock_logind_session(uid).await {
+    match unlock_logind_session(uid, true).await {
         Ok(code) => code,
         Err(e) => {
             crate::log!("unlock-helper: logind unlock failed for uid {uid}: {e:#}");
@@ -367,7 +396,7 @@ fn pam_verify(username: &str, secret: &[u8]) -> bool {
     ok
 }
 
-async fn unlock_logind_session(uid: u32) -> Result<u8> {
+async fn unlock_logind_session(uid: u32, via_manager: bool) -> Result<u8> {
     let bus = zbus::Connection::system().await?;
     let mgr = zbus::Proxy::new(
         &bus,
@@ -402,7 +431,11 @@ async fn unlock_logind_session(uid: u32) -> Result<u8> {
     let Some((session_id, session)) = target else {
         return Ok(proto::UNLOCK_DISABLED);
     };
-    mgr.call::<_, _, ()>("UnlockSession", &(session_id.as_str(),)).await?;
+    if via_manager {
+        mgr.call::<_, _, ()>("UnlockSession", &(session_id.as_str(),)).await?;
+    } else {
+        session.call::<_, _, ()>("Unlock", &()).await?;
+    }
     for _ in 0..25 {
         if !session.get_property::<bool>("LockedHint").await.unwrap_or(true) {
             return Ok(proto::UNLOCK_OK);

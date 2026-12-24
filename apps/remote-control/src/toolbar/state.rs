@@ -495,6 +495,8 @@ pub(super) struct Look {
     pub(super) audio_mute_host: bool,
     /// The host is a Mac: its own menus (`mac_host`).
     pub(super) host_mac: bool,
+    /// The host is Linux: e.g. physical screen off is unavailable.
+    pub(super) host_linux: bool,
     pub(super) invert_scroll: bool,
     pub(super) swap_ctrl_cmd: bool,
 }
@@ -542,6 +544,7 @@ pub(super) fn look_bar() -> Look {
         audio_enabled: audio.viewer_enabled(),
         audio_mute_host: audio.host_muted(),
         host_mac: quality.show_swap_ctrl_cmd(),
+        host_linux: quality.host_linux(),
         invert_scroll: quality.invert_scroll(),
         swap_ctrl_cmd: quality.effective_swap_ctrl_cmd(),
     }
@@ -590,6 +593,7 @@ pub(super) fn look() -> Look {
         audio_enabled: audio.viewer_enabled(),
         audio_mute_host: audio.host_muted(),
         host_mac: quality.show_swap_ctrl_cmd(),
+        host_linux: quality.host_linux(),
         invert_scroll: quality.invert_scroll(),
         swap_ctrl_cmd: quality.effective_swap_ctrl_cmd(),
     }

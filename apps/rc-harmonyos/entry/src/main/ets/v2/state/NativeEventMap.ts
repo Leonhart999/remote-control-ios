@@ -149,6 +149,7 @@ export type ParsedNativeEvent =
   | { readonly kind: 'relativeMouse'; readonly sessionToken: number; readonly active: boolean }
   | { readonly kind: 'touchCapability'; readonly sessionToken: number; readonly supported: boolean }
   | { readonly kind: 'hostMac'; readonly sessionToken: number; readonly mac: boolean }
+  | { readonly kind: 'hostLinux'; readonly sessionToken: number; readonly linux: boolean }
   | { readonly kind: 'vdisplayError'; readonly sessionToken: number; readonly message: string }
   | { readonly kind: 'vdriverStatus'; readonly sessionToken: number; readonly status: number; readonly error: string }
   | { readonly kind: 'vdisplayPref'; readonly sessionToken: number; readonly pref: VdisplayPref }
@@ -679,6 +680,12 @@ export function parseNativeEvent(rawJson: string): ParsedNativeEvent | null {
         kind: 'hostMac',
         sessionToken,
         mac: readBool(ev, 'mac', false),
+      };
+    case 'hostLinux':
+      return {
+        kind: 'hostLinux',
+        sessionToken,
+        linux: readBool(ev, 'linux', false),
       };
     case 'vdisplayError':
       return {

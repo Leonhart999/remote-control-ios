@@ -340,6 +340,7 @@ export class RemoteController {
     AppStorage.setOrCreate('rcRelativeMouse', false);
     AppStorage.setOrCreate('rcTouchSupported', false);
     AppStorage.setOrCreate('rcHostMac', false);
+    AppStorage.setOrCreate('rcHostLinux', false);
     AppStorage.setOrCreate('rcAudio', this.audioState);
     AppStorage.setOrCreate('rcPrivacy', this.privacyState);
     AppStorage.setOrCreate('rcLockState', this.lockState);
@@ -470,6 +471,7 @@ export class RemoteController {
     AppStorage.setOrCreate('rcRelativeMouse', false);
     AppStorage.setOrCreate('rcTouchSupported', false);
     AppStorage.setOrCreate('rcHostMac', false);
+    AppStorage.setOrCreate('rcHostLinux', false);
     this.publishAudio();
     this.publishPrivacy();
     this.publishLock();
@@ -786,6 +788,13 @@ export class RemoteController {
           return;
         }
         AppStorage.setOrCreate('rcHostMac', readBool(ev, 'mac', false));
+        break;
+      }
+      case 'hostLinux': {
+        if (this.isStaleSession(sessionToken)) {
+          return;
+        }
+        AppStorage.setOrCreate('rcHostLinux', readBool(ev, 'linux', false));
         break;
       }
       case 'vdisplayError': {
@@ -1291,6 +1300,7 @@ export class RemoteController {
     AppStorage.setOrCreate('rcCurrentMonitor', 0);
     AppStorage.setOrCreate('rcWindows', [] as WindowInfo[]);
     AppStorage.setOrCreate('rcHostMac', false);
+    AppStorage.setOrCreate('rcHostLinux', false);
     AppStorage.setOrCreate('rcHint', '');
     AppStorage.setOrCreate('rcHintCode', 0);
     AppStorage.setOrCreate('rcVdriverStatus', 0);

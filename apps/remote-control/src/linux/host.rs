@@ -364,7 +364,6 @@ pub async fn session(
     }
     if hello.private_grant.is_some()
         || hello.caps & proto::CAN_DETACHED_DISPLAY != 0
-        || hello.vdisplay.auto_privacy
         || !hello.restore_vdisplays.is_empty()
     {
         conn.close(proto::CLOSE_DISPLAY_UNAVAILABLE.into(), b"desktop request not supported");
@@ -380,18 +379,24 @@ pub async fn session(
         bail!(reason);
     }
     #[cfg(feature = "wayland-host")]
-    let portal_lease = if matches!(display, Display::Wayland) {
-        match crate::wayland::portal::acquire_for_viewer().await {
-            Ok(lease) => Some(Arc::new(lease)),
+    let (portal_lease, wayland_control, wayland_clipboard) = if matches!(display, Display::Wayland) {
+        let (lease_res, (can_ctrl, can_clip)) = tokio::join!(
+            crate::wayland::portal::acquire_for_viewer(),
+            crate::wayland::probe_portal_caps(),
+        );
+        match lease_res {
+            Ok(lease) => (Some(Arc::new(lease)), can_ctrl, can_clip),
             Err(e) => {
                 conn.close(net::CLOSE_BUSY.into(), b"desktop portal busy");
                 return Err(e);
             }
         }
     } else {
-        None
+        (None, false, false)
     };
-    let can_control = matches!(display, Display::X11) || crate::wayland::can_control().await;
+    #[cfg(not(feature = "wayland-host"))]
+    let (wayland_control, wayland_clipboard) = (false, false);
+    let can_control = matches!(display, Display::X11) || wayland_control;
     let control = !hello.vdisplay.read_only && can_control;
     let allow_lock_wait = auto_accept && lock_control;
     let setup_failed = |_: &_| {
@@ -400,6 +405,11 @@ pub async fn session(
         }
     };
     if !allow_lock_wait {
+        if crate::power::wake_on_connect()
+            && matches!(effective_session_state(display).await, Ok(crate::wayland::SessionState::Blanked))
+        {
+            let _ = wake_blanked_session(display).await;
+        }
         require_unlocked(conn, "pre-consent", crate::wayland::unlocked().await)?;
         if !auto_accept {
             send.write_all(&Msg::Waiting.encode()).await.inspect_err(setup_failed)?;
@@ -423,9 +433,12 @@ pub async fn session(
         )
         .await.inspect_err(setup_failed)?;
     }
-    let clipboard = control
-        && (matches!(display, Display::X11) || crate::wayland::clipboard_supported().await);
+    let clipboard = control && (matches!(display, Display::X11) || wayland_clipboard);
     ensure!(conn.close_reason().is_none(), "desktop session closed before stream");
+    let allow_privacy = auto_accept && control && crate::privacy::available();
+    let auto_privacy = allow_privacy && hello.vdisplay.auto_privacy;
+    let privacy = Arc::new(crate::privacy::BacklightPrivacy::default());
+    let lock_on_disconnect = Arc::new(AtomicBool::new(false));
     let result = stream(
         &lease,
         send,
@@ -433,6 +446,10 @@ pub async fn session(
         hello.quality,
         hello.caps,
         allow_lock_wait,
+        allow_privacy,
+        auto_privacy,
+        privacy.clone(),
+        lock_on_disconnect.clone(),
         Access {
             display,
             control,
@@ -442,6 +459,26 @@ pub async fn session(
         },
     )
     .await;
+    let was_privacy = privacy.is_active().await;
+    let taken_over = sessions::take_taken_over(conn);
+    let other_desktop = sessions::SESSIONS.lock().unwrap().contains_window(&device.to_string(), false);
+    if should_lock_on_disconnect(
+        allow_lock_wait,
+        lock_on_disconnect.load(Ordering::Acquire),
+        was_privacy,
+        taken_over,
+        other_desktop,
+        result.is_ok(),
+    ) {
+        if let Err(e) = crate::wayland::lock_session().await {
+            crate::log!("privacy: lock-on-disconnect failed: {e:#}");
+        } else if was_privacy {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+    if was_privacy {
+        privacy.disable().await;
+    }
     if let Err(ref e) = result
         && conn.close_reason().is_none()
     {
@@ -515,33 +552,110 @@ struct Channels {
     audio_wanted: AtomicBool,
     clips: watch::Sender<Option<share::Decision>>,
     allow_lock_wait: bool,
+    allow_privacy: bool,
+    privacy: Arc<crate::privacy::BacklightPrivacy>,
+    lock_on_disconnect: Arc<AtomicBool>,
     locked: Arc<AtomicBool>,
     unlock_busy: Arc<AtomicBool>,
+}
+
+fn should_lock_on_disconnect(
+    allow_lock_wait: bool,
+    lock_on_disconnect: bool,
+    was_privacy: bool,
+    taken_over: bool,
+    other_desktop: bool,
+    session_ok: bool,
+) -> bool {
+    if !allow_lock_wait || taken_over || other_desktop {
+        return false;
+    }
+    was_privacy || (lock_on_disconnect && session_ok)
+}
+
+async fn x11_blanked(display: Display) -> bool {
+    matches!(display, Display::X11)
+        && tokio::task::spawn_blocking(crate::x11::is_blanked)
+            .await
+            .unwrap_or(false)
+}
+
+async fn effective_state(login: &crate::wayland::Login, display: Display) -> Result<crate::wayland::SessionState> {
+    match login.state().await? {
+        crate::wayland::SessionState::Unlocked if x11_blanked(display).await => {
+            Ok(crate::wayland::SessionState::Blanked)
+        }
+        other => Ok(other),
+    }
+}
+
+async fn effective_session_state(display: Display) -> Result<crate::wayland::SessionState> {
+    effective_state(&crate::wayland::Login::connect().await?, display).await
+}
+
+async fn wake_blanked_session(display: Display) -> bool {
+    crate::power::wake_display_async().await;
+    let Ok(login) = crate::wayland::Login::connect().await else { return false };
+    for _ in 0..10 {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        match effective_state(&login, display).await {
+            Ok(crate::wayland::SessionState::Unlocked) => return true,
+            Ok(crate::wayland::SessionState::Blanked) => {}
+            Ok(crate::wayland::SessionState::Locked | crate::wayland::SessionState::Inactive)
+            | Err(_) => return false,
+        }
+    }
+    false
+}
+
+async fn session_locked_or_blanked(display: Display) -> bool {
+    let Ok(login) = crate::wayland::Login::connect().await else { return false };
+    for i in 0..4 {
+        if i > 0 {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        }
+        match effective_state(&login, display).await {
+            Ok(crate::wayland::SessionState::Locked | crate::wayland::SessionState::Blanked) => {
+                return true;
+            }
+            Ok(crate::wayland::SessionState::Unlocked) => {}
+            Ok(crate::wayland::SessionState::Inactive) | Err(_) => return false,
+        }
+    }
+    false
 }
 
 async fn wait_unlocked(
     response: &mpsc::Sender<Msg>,
     gate: &InputGate,
     locked: &Arc<AtomicBool>,
+    display: Display,
 ) -> Result<()> {
     locked.store(true, Ordering::Release);
     let mut can = gate.enabled() && crate::unlock::helper_available();
     response.send(Msg::Hint { what: proto::HINT_LOCKED }).await?;
     response.send(Msg::LockState { locked: true, can_unlock: can }).await?;
     let login = crate::wayland::Login::connect().await?;
-    let mut poll = tokio::time::interval(Duration::from_millis(400));
+    let mut poll = tokio::time::interval(Duration::from_millis(150));
+    let mut tried_wake = false;
     poll.tick().await;
     loop {
         poll.tick().await;
-        match login.state().await? {
+        match effective_state(&login, display).await? {
             crate::wayland::SessionState::Unlocked => {
                 locked.store(false, Ordering::Release);
                 AUTO_ATTEMPTED_WHILE_LOCKED.store(false, Ordering::Release);
-                crate::wayland::wake_display().await;
-                tokio::time::sleep(Duration::from_millis(250)).await;
+                crate::power::wake_display_async().await;
+                login.wait_display_ready().await;
                 let _ = response.send(Msg::Hint { what: proto::HINT_NONE }).await;
                 let _ = response.send(Msg::LockState { locked: false, can_unlock: can }).await;
                 return Ok(());
+            }
+            crate::wayland::SessionState::Blanked => {
+                if !tried_wake && crate::power::wake_on_connect() {
+                    tried_wake = true;
+                    crate::power::wake_display_async().await;
+                }
             }
             crate::wayland::SessionState::Locked => {}
             crate::wayland::SessionState::Inactive => {
@@ -573,18 +687,41 @@ async fn run_media(
     mut input_rx: mpsc::Receiver<Input>,
     mut send_clip: Option<mpsc::Receiver<ClipboardWrite>>,
     locked: &Arc<AtomicBool>,
+    privacy: &Arc<crate::privacy::BacklightPrivacy>,
 ) -> Result<()> {
+    let _awake = crate::power::Awake::enter();
     let target_fps = Arc::new(AtomicU32::new(60));
     loop {
+        #[cfg(feature = "wayland-host")]
+        let mut prechecked_login = None;
         if allow_lock_wait {
-            match crate::wayland::session_state().await? {
+            let login = crate::wayland::Login::connect().await?;
+            match effective_state(&login, access.display).await? {
                 crate::wayland::SessionState::Unlocked => {
                     locked.store(false, Ordering::Release);
                     AUTO_ATTEMPTED_WHILE_LOCKED.store(false, Ordering::Release);
+                    #[cfg(feature = "wayland-host")]
+                    if matches!(access.display, Display::Wayland) {
+                        prechecked_login = Some(login);
+                    }
+                }
+                crate::wayland::SessionState::Blanked => {
+                    if crate::power::wake_on_connect() && wake_blanked_session(access.display).await {
+                        locked.store(false, Ordering::Release);
+                        AUTO_ATTEMPTED_WHILE_LOCKED.store(false, Ordering::Release);
+                        privacy.reapply_if_active().await;
+                        key.store(true, Ordering::Release);
+                    } else {
+                        ready.store(false, Ordering::Release);
+                        wait_unlocked(response, gate, locked, access.display).await?;
+                        privacy.reapply_if_active().await;
+                        key.store(true, Ordering::Release);
+                    }
                 }
                 crate::wayland::SessionState::Locked => {
                     ready.store(false, Ordering::Release);
-                    wait_unlocked(response, gate, locked).await?;
+                    wait_unlocked(response, gate, locked, access.display).await?;
+                    privacy.reapply_if_active().await;
                     key.store(true, Ordering::Release);
                 }
                 crate::wayland::SessionState::Inactive => {
@@ -635,6 +772,7 @@ async fn run_media(
                 capture_fps,
                 capture_key,
                 portal_lease_c,
+                prechecked_login,
             ),
             Display::X11 => crate::x11::run(
                 control,
@@ -689,7 +827,12 @@ async fn run_media(
             }
         };
         match step {
-            Err(e) if allow_lock_wait && e.is::<crate::wayland::Locked>() && lease.conn.close_reason().is_none() => {
+            Err(e)
+                if allow_lock_wait
+                    && lease.conn.close_reason().is_none()
+                    && (e.is::<crate::wayland::Locked>()
+                        || session_locked_or_blanked(access.display).await) =>
+            {
                 lease.stopped.store(false, Ordering::Release);
                 ready.store(false, Ordering::Release);
                 continue;
@@ -707,6 +850,10 @@ async fn stream(
     quality: Quality,
     caps: u8,
     allow_lock_wait: bool,
+    allow_privacy: bool,
+    auto_privacy: bool,
+    privacy: Arc<crate::privacy::BacklightPrivacy>,
+    lock_on_disconnect: Arc<AtomicBool>,
     access: Access,
 ) -> Result<()> {
     let conn = &lease.conn;
@@ -735,10 +882,21 @@ async fn stream(
         response: response.clone(),
     };
     *FILE_CONTROL.lock().unwrap() = Some((conn.stable_id(), gate.clone(), ready.clone()));
+    let (privacy_on, privacy_err) = if auto_privacy {
+        match privacy.enable().await {
+            Ok(()) => (true, String::new()),
+            Err(e) => {
+                crate::log!("privacy: auto-enable failed: {e:#}");
+                (false, format!("{e:#}"))
+            }
+        }
+    } else {
+        (false, String::new())
+    };
     let _ = response.try_send(Msg::PrivacyScreenState {
-        on: false,
-        error: String::new(),
-        allowed: false,
+        on: privacy_on,
+        error: privacy_err,
+        allowed: allow_privacy,
         physical: false,
     });
     let channels = Channels {
@@ -755,6 +913,9 @@ async fn stream(
         output: lease.output.clone(),
         gate: gate.clone(),
         allow_lock_wait,
+        allow_privacy,
+        privacy: privacy.clone(),
+        lock_on_disconnect,
         locked: Arc::new(AtomicBool::new(false)),
         unlock_busy: Arc::new(AtomicBool::new(false)),
     };
@@ -799,6 +960,7 @@ async fn stream(
             input_rx,
             send_clip,
             &channels.locked,
+            &privacy,
         ) => result,
         result = supervise(conn, &channels, &tx, public_since) => result,
         result = receive(recv, &access, &channels, &tx) => result,
@@ -1193,6 +1355,44 @@ async fn handle(
                 ch.gate.reject(reason.into());
             }
         }
+        Msg::SetPrivacyScreen { on, .. } => {
+            if !on {
+                ch.privacy.disable().await;
+                let _ = ch.response.send(Msg::PrivacyScreenState {
+                    on: false,
+                    error: String::new(),
+                    allowed: ch.allow_privacy && ch.gate.enabled(),
+                    physical: false,
+                }).await;
+            } else if !ch.allow_privacy || !ch.gate.enabled() {
+                let _ = ch.response.send(Msg::PrivacyScreenState {
+                    on: false,
+                    error: crate::i18n::tr("当前会话不支持隐私屏", "Privacy screen is not available in this session").into(),
+                    allowed: false,
+                    physical: false,
+                }).await;
+            } else {
+                let (active, error) = match ch.privacy.enable().await {
+                    Ok(()) => (true, String::new()),
+                    Err(e) => {
+                        crate::log!("privacy: enable failed: {e:#}");
+                        (false, format!("{e:#}"))
+                    }
+                };
+                let _ = ch.response.send(Msg::PrivacyScreenState {
+                    on: active,
+                    error,
+                    allowed: true,
+                    physical: false,
+                }).await;
+            }
+        }
+        Msg::SetLockOnDisconnect { on } => {
+            if ch.allow_lock_wait {
+                ch.lock_on_disconnect.store(on, Ordering::Release);
+                crate::log!("privacy: lock-on-disconnect set to {on}");
+            }
+        }
         Msg::TextInput { ref text } if !printable(text) => {
             ch.gate.reject(
                 "Linux text input only accepts printable ASCII; the entire text was rejected."
@@ -1394,10 +1594,91 @@ mod tests {
             audio_wanted: AtomicBool::new(false),
             clips: watch::channel(None).0,
             allow_lock_wait: false,
+            allow_privacy: false,
+            privacy: Arc::new(crate::privacy::BacklightPrivacy::default()),
+            lock_on_disconnect: Arc::new(AtomicBool::new(false)),
             locked: Arc::new(AtomicBool::new(false)),
             unlock_busy: Arc::new(AtomicBool::new(false)),
         };
         (channels, rx)
+    }
+
+    #[test]
+    fn lock_on_disconnect_gate_requires_unattended_clean_last_session() {
+        assert!(should_lock_on_disconnect(true, true, false, false, false, true));
+        assert!(!should_lock_on_disconnect(false, true, false, false, false, true));
+        assert!(!should_lock_on_disconnect(true, false, false, false, false, true));
+        assert!(!should_lock_on_disconnect(true, true, false, true, false, true));
+        assert!(!should_lock_on_disconnect(true, true, false, false, true, true));
+        assert!(!should_lock_on_disconnect(true, true, false, false, false, false));
+        // Active privacy screen forces lock on disconnect even on unexpected drop,
+        // unless taken over or another desktop session exists.
+        assert!(should_lock_on_disconnect(true, false, true, false, false, false));
+        assert!(!should_lock_on_disconnect(true, false, true, true, false, false));
+        assert!(!should_lock_on_disconnect(true, false, true, false, true, false));
+        assert!(!should_lock_on_disconnect(false, false, true, false, false, true));
+    }
+
+    #[tokio::test]
+    async fn set_lock_on_disconnect_respects_allow_lock_wait() -> Result<()> {
+        let (mut ch, _rx) = test_channels();
+        let access = Access {
+            display: Display::X11,
+            control: true,
+            clipboard: false,
+            #[cfg(feature = "wayland-host")]
+            portal_lease: None,
+        };
+        let tx = VideoTx::start(
+            test_pair(Default::default(), Default::default()).await?.2,
+            60,
+            1e6,
+            ch.key.clone(),
+            ch.output.clone(),
+        );
+        let mut pending = None;
+        handle(Msg::SetLockOnDisconnect { on: true }, &access, &ch, &tx, &mut pending).await?;
+        assert!(!ch.lock_on_disconnect.load(Ordering::Acquire));
+        ch.allow_lock_wait = true;
+        handle(Msg::SetLockOnDisconnect { on: true }, &access, &ch, &tx, &mut pending).await?;
+        assert!(ch.lock_on_disconnect.load(Ordering::Acquire));
+        handle(Msg::SetLockOnDisconnect { on: false }, &access, &ch, &tx, &mut pending).await?;
+        assert!(!ch.lock_on_disconnect.load(Ordering::Acquire));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn set_privacy_screen_rejected_when_disallowed() -> Result<()> {
+        let (ch, _rx) = test_channels();
+        let (resp_tx, mut resp_rx) = mpsc::channel(4);
+        let mut ch = ch;
+        ch.response = resp_tx;
+        let access = Access {
+            display: Display::X11,
+            control: true,
+            clipboard: false,
+            #[cfg(feature = "wayland-host")]
+            portal_lease: None,
+        };
+        let tx = VideoTx::start(
+            test_pair(Default::default(), Default::default()).await?.2,
+            60,
+            1e6,
+            ch.key.clone(),
+            ch.output.clone(),
+        );
+        let mut pending = None;
+        handle(
+            Msg::SetPrivacyScreen { on: true, prefer_physical: false },
+            &access,
+            &ch,
+            &tx,
+            &mut pending,
+        )
+        .await?;
+        let reply = resp_rx.try_recv().expect("expected PrivacyScreenState reply");
+        assert!(matches!(reply, Msg::PrivacyScreenState { on: false, allowed: false, physical: false, .. }));
+        Ok(())
     }
 
     #[tokio::test]

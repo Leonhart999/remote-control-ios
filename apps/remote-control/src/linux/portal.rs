@@ -145,8 +145,15 @@ async fn authorized<T: SessionPortal>(
     let result = tokio::select! {
         biased;
         _ = closed.next() => {
-            if let Ok(Some(meta)) = restore.metadata() { let _ = restore.discard(&meta); }
-            Err(anyhow::anyhow!("portal session revoked"))
+            if matches!(
+                timeout(Duration::from_secs(1), login.state()).await,
+                Ok(Ok(crate::wayland::SessionState::Locked | crate::wayland::SessionState::Blanked))
+            ) {
+                Err(anyhow::Error::new(crate::wayland::Locked("portal closed while locked or blanked")))
+            } else {
+                if let Ok(Some(meta)) = restore.metadata() { let _ = restore.discard(&meta); }
+                Err(anyhow::anyhow!("portal session revoked"))
+            }
         }
         result = login.revoked() => result,
         _ = async { while !stop.load(Ordering::Acquire) { sleep(Duration::from_millis(20)).await; } } => Ok(()),
@@ -159,10 +166,14 @@ async fn authorized<T: SessionPortal>(
 }
 
 pub(super) async fn share(job: &mut Job, control: bool, login: &Login) -> Result<()> {
-    let bus = zbus::Connection::session().await?;
-    let cast = Screencast::with_connection(bus.clone()).await?;
+    let t_share = Instant::now();
+    let bus = match login.session_bus() {
+        Some(bus) => bus.clone(),
+        None => zbus::Connection::session().await?,
+    };
     let stop = job.stopped.clone();
     if !control {
+        let cast = Screencast::with_connection(bus).await?;
         let restore = Restore::new("view");
         let session = cast.create_session(Default::default()).await?;
         return authorized(&session, &restore, login, stop, async {
@@ -177,8 +188,11 @@ pub(super) async fn share(job: &mut Job, control: bool, login: &Login) -> Result
             let grant = cast.start(&session, None, Default::default()).await?.response()?;
             if cast.version() >= 4 { restore.replace(prev.as_ref(), grant.restore_token())?; }
             let stream = one(grant.streams())?;
-            let fd = cast.open_pipe_wire_remote(&session, Default::default()).await?;
-            ensure!(login.active().await?, super::Locked("desktop locked or inactive"));
+            let (fd, active) = tokio::try_join!(
+                async { cast.open_pipe_wire_remote(&session, Default::default()).await.map_err(anyhow::Error::from) },
+                login.active(),
+            )?;
+            ensure!(active, super::Locked("desktop locked or inactive"));
             ensure!(!job.stopped.load(Ordering::Acquire), "desktop session ended");
             let cursor = capture::CursorConfig {
                 sync: job.cursor_sync.clone(),
@@ -190,23 +204,54 @@ pub(super) async fn share(job: &mut Job, control: bool, login: &Login) -> Result
         }).await;
     }
 
-    let desktop = RemoteDesktop::with_connection(bus.clone()).await?;
-    let devices = DeviceType::KEYBOARD | DeviceType::POINTER;
-    ensure!(desktop.available_device_types().await?.contains(devices), "portal offers view-only sharing");
+    let want_clip = job.clipboard.is_some();
     // Clipboard access is optional even when local policy permitted a request.
     // A missing backend, rejected request or absent Start flag must not turn
     // otherwise authorized control into a failed or implicitly enabled grant.
-    let mut clip = if job.clipboard.is_some() {
-        Clipboard::with_connection(bus).await.ok().filter(|portal| portal.version() >= 1)
-    } else { None };
+    let (cast, desktop, mut clip) = tokio::join!(
+        Screencast::with_connection(bus.clone()),
+        RemoteDesktop::with_connection(bus.clone()),
+        async {
+            if want_clip {
+                Clipboard::with_connection(bus).await.ok().filter(|portal| portal.version() >= 1)
+            } else {
+                None
+            }
+        }
+    );
+    let cast = cast?;
+    let desktop = desktop?;
+    let devices = DeviceType::KEYBOARD | DeviceType::POINTER;
+    let (supported, session) = tokio::try_join!(
+        desktop.available_device_types(),
+        desktop.create_session(Default::default()),
+    )?;
+    if !supported.contains(devices) {
+        let _ = timeout(Duration::from_secs(1), session.close()).await;
+        bail!("portal offers view-only sharing");
+    }
+    let setup_ms = t_share.elapsed().as_millis();
     let restore = Restore::new(if clip.is_some() { "control-clipboard" } else { "control" });
-    let session = desktop.create_session(Default::default()).await?;
     authorized(&session, &restore, login, stop, async {
+        let t_neg = Instant::now();
         let grant = negotiate_control_session(&desktop, &cast, &session, &restore, &mut clip).await?;
+        let negotiate_ms = t_neg.elapsed().as_millis();
         let stream = one(grant.streams())?;
-        let fd = cast.open_pipe_wire_remote(&session, Default::default()).await?;
-        ensure!(login.active().await?, super::Locked("desktop locked or inactive"));
+        let t_pw = Instant::now();
+        let (fd, active) = tokio::try_join!(
+            async { cast.open_pipe_wire_remote(&session, Default::default()).await.map_err(anyhow::Error::from) },
+            login.active(),
+        )?;
+        let pw_open_ms = t_pw.elapsed().as_millis();
+        ensure!(active, super::Locked("desktop locked or inactive"));
         ensure!(!job.stopped.load(Ordering::Acquire), "desktop session ended");
+        crate::log!(
+            "wayland startup: setup={}ms negotiate={}ms pw_open={}ms (total={}ms)",
+            setup_ms,
+            negotiate_ms,
+            pw_open_ms,
+            t_share.elapsed().as_millis()
+        );
         let frames = job.frames.clone();
         let origin = std::time::Instant::now();
         let last_inject_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -225,28 +270,9 @@ pub(super) async fn share(job: &mut Job, control: bool, login: &Login) -> Result
         let stopped = job.stopped.clone();
         let geometry = capture::Geometry::default();
         let node = stream.pipe_wire_node_id();
+        let mapping_id = stream.mapping_id().map(ToOwned::to_owned);
+        let stream_pos = stream.position();
         let logical = stream.size().and_then(|(w, h)| (w > 0 && h > 0).then_some((w as u32, h as u32)));
-        let backend = if desktop.version() >= 2 {
-            match desktop.connect_to_eis(&session, Default::default()).await {
-                Ok(eis_fd) => match eis::Client::connect(eis_fd, stream.mapping_id(), stream.position(), logical).await {
-                    Ok(client) => {
-                        crate::log!("Portal input: EIS (node {node}, region {})", client.region_summary());
-                        Backend::Eis(client)
-                    }
-                    Err(e) => {
-                        crate::log!("Portal EIS init failed: {e:#}");
-                        return Err(e);
-                    }
-                },
-                Err(e) => {
-                    crate::log!("Portal ConnectToEIS unavailable, using D-Bus: {e}");
-                    Backend::Dbus { desktop: &desktop, session: &session, node, logical }
-                }
-            }
-        } else {
-            crate::log!("Portal input: D-Bus (node {node}, logical {logical:?})");
-            Backend::Dbus { desktop: &desktop, session: &session, node, logical }
-        };
         let cursor = capture::CursorConfig {
             sync: job.cursor_sync.clone(),
             last_inject_ms: last_inject_ms.clone(),
@@ -255,19 +281,43 @@ pub(super) async fn share(job: &mut Job, control: bool, login: &Login) -> Result
         };
         let target_fps = job.target_fps.clone();
         let key = job.key.clone();
-        let pointer = Controller {
-            backend,
-            keys: BTreeSet::new(),
-            buttons: BTreeSet::new(),
-            wheel: [0.; 2],
-            magnify_rem: 0.0,
-            magnify_ctrl: false,
-            last_inject_ms,
-            origin,
+        let input_task = async {
+            let backend = if desktop.version() >= 2 {
+                match desktop.connect_to_eis(&session, Default::default()).await {
+                    Ok(eis_fd) => match eis::Client::connect(eis_fd, mapping_id.as_deref(), stream_pos, logical).await {
+                        Ok(client) => {
+                            crate::log!("Portal input: EIS (node {node}, region {})", client.region_summary());
+                            Backend::Eis(client)
+                        }
+                        Err(e) => {
+                            crate::log!("Portal EIS init failed: {e:#}");
+                            return Err(e);
+                        }
+                    },
+                    Err(e) => {
+                        crate::log!("Portal ConnectToEIS unavailable, using D-Bus: {e}");
+                        Backend::Dbus { desktop: &desktop, session: &session, node, logical }
+                    }
+                }
+            } else {
+                crate::log!("Portal input: D-Bus (node {node}, logical {logical:?})");
+                Backend::Dbus { desktop: &desktop, session: &session, node, logical }
+            };
+            let pointer = Controller {
+                backend,
+                keys: BTreeSet::new(),
+                buttons: BTreeSet::new(),
+                wheel: [0.; 2],
+                magnify_rem: 0.0,
+                magnify_ctrl: false,
+                last_inject_ms,
+                origin,
+            };
+            pointer.drive(job, geometry.clone()).await
         };
         tokio::select! {
             result = capture::run(fd, node, frames, geometry.clone(), cursor, target_fps, key) => result,
-            result = pointer.drive(job, geometry) => result,
+            result = input_task => result,
             result = async {
                 if let (Some(portal), Some(receiver), Some(local_clip_tx)) = (&clip, rx, outgoing)
                     && let Err(error) = clipboard::run(&session, portal, receiver, local_clip_tx, &stopped).await
@@ -559,9 +609,27 @@ async fn negotiate_control_session(
     } else {
         None
     };
-    desktop.select_devices(session, options).await?.response()?;
-    cast.select_sources(session, sources(cast).await?).await?.response()?;
-    if let Some(api) = clip.as_ref() && api.request(session, Default::default()).await.is_err() {
+    let ((), src_opts) = tokio::try_join!(
+        async {
+            desktop.select_devices(session, options).await?.response()?;
+            Ok::<_, anyhow::Error>(())
+        },
+        sources(cast),
+    )?;
+    let (select_res, clip_ok) = tokio::join!(
+        async {
+            cast.select_sources(session, src_opts).await?.response()?;
+            Ok::<_, anyhow::Error>(())
+        },
+        async {
+            match clip.as_ref() {
+                Some(api) => api.request(session, Default::default()).await.is_ok(),
+                None => false,
+            }
+        },
+    );
+    select_res?;
+    if !clip_ok {
         *clip = None;
     }
     let grant = desktop.start(session, None, Default::default()).await?.response()?;

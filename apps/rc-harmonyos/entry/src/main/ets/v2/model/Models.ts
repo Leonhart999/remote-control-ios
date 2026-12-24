@@ -1034,6 +1034,7 @@ export interface RcUiStateInit {
   nativeMultiTouch?: boolean;
   hostSupportsMultiTouch?: boolean;
   hostMac?: boolean;
+  hostLinux?: boolean;
   fullscreenOrientation?: FullscreenOrientation;
   remoteRelativeMouse?: boolean;
   toastMessage?: string | null;
@@ -1098,6 +1099,8 @@ export class RcUiState {
   readonly hostSupportsMultiTouch: boolean;
   /** The host is a Mac (`Streaming::host_mac`): Mac keyboard, shortcuts and controls; no virtual displays. */
   readonly hostMac: boolean;
+  /** The host is Linux (`Streaming::host_linux`): e.g. physical screen off is unavailable. */
+  readonly hostLinux: boolean;
   readonly fullscreenOrientation: FullscreenOrientation;
   readonly remoteRelativeMouse: boolean;
   readonly toastMessage: string | null;
@@ -1166,6 +1169,7 @@ export class RcUiState {
     this.nativeMultiTouch = init !== undefined && init.nativeMultiTouch !== undefined ? init.nativeMultiTouch : false;
     this.hostSupportsMultiTouch = init !== undefined && init.hostSupportsMultiTouch !== undefined ? init.hostSupportsMultiTouch : false;
     this.hostMac = init !== undefined && init.hostMac !== undefined ? init.hostMac : false;
+    this.hostLinux = init !== undefined && init.hostLinux !== undefined ? init.hostLinux : false;
     this.fullscreenOrientation = init !== undefined && init.fullscreenOrientation !== undefined ? init.fullscreenOrientation : FullscreenOrientation.Auto;
     this.remoteRelativeMouse = init !== undefined && init.remoteRelativeMouse !== undefined ? init.remoteRelativeMouse : false;
     this.toastMessage = init !== undefined && init.toastMessage !== undefined ? init.toastMessage : null;
@@ -1241,6 +1245,7 @@ export class RcUiState {
       nativeMultiTouch: patch !== undefined && patch.nativeMultiTouch !== undefined ? patch.nativeMultiTouch : this.nativeMultiTouch,
       hostSupportsMultiTouch: patch !== undefined && patch.hostSupportsMultiTouch !== undefined ? patch.hostSupportsMultiTouch : this.hostSupportsMultiTouch,
       hostMac: patch !== undefined && patch.hostMac !== undefined ? patch.hostMac : this.hostMac,
+      hostLinux: patch !== undefined && patch.hostLinux !== undefined ? patch.hostLinux : this.hostLinux,
       fullscreenOrientation: patch !== undefined && patch.fullscreenOrientation !== undefined ? patch.fullscreenOrientation : this.fullscreenOrientation,
       remoteRelativeMouse: patch !== undefined && patch.remoteRelativeMouse !== undefined ? patch.remoteRelativeMouse : this.remoteRelativeMouse,
       toastMessage: patch !== undefined && patch.toastMessage !== undefined ? patch.toastMessage : this.toastMessage,
@@ -1292,6 +1297,7 @@ export class RcUiState {
       hasFirstFrame: false,
       hostSupportsMultiTouch: false,
       hostMac: false,
+      hostLinux: false,
       // Keep user's global preferences (touchMode, fullscreenOrientation, showStatsHud),
       // while clearing per-host quality overrides until the next device connects.
       quality: new QualityPrefs({ showStatsHud: this.quality.showStatsHud }),

@@ -91,6 +91,8 @@ final class AppModel: ObservableObject {
     /// the Mac keys, shortcuts and display controls instead of the Windows ones. Remembered per
     /// computer, so a reconnect does not flash the Windows controls first.
     @Published private(set) var hostMac = false
+    /// The host is Linux (`Streaming::host_linux`, sent with every stream info): e.g. physical screen off is unavailable.
+    @Published private(set) var hostLinux = false
     @Published var hintCode = 0 {
         didSet { updateFirstFrameTimeout() }
     }
@@ -1074,6 +1076,7 @@ final class AppModel: ObservableObject {
         activeDevice = device
         let seenMac = rememberedHostMac(device.id)
         if hostMac != seenMac { hostMac = seenMac }
+        hostLinux = false
         phase = .connecting
         sessionMessage = initialDisplay == nil ? "正在连接 \(device.displayName)…" : "正在连接所选显示器…"
         syncAudioPlayback()
@@ -1179,6 +1182,7 @@ final class AppModel: ObservableObject {
         layer = .devices
         activeDevice = nil
         hostMac = false
+        hostLinux = false
         phase = .idle
         syncAudioPlayback()
         sessionMessage = ""
@@ -1714,7 +1718,7 @@ final class AppModel: ObservableObject {
 
     func togglePrivacyScreen() {
         guard canTogglePrivacy, pendingPrivacy == nil else { return }
-        if !hostMac && !privacyScreen && !vdisplayPreferences.privacyOverlay && vdriverStatus != .installed {
+        if !hostMac && !hostLinux && !privacyScreen && !vdisplayPreferences.privacyOverlay && vdriverStatus != .installed {
             if canOpenVirtualDisplay {
                 openCreateVirtualDisplay()
             }
@@ -1745,7 +1749,7 @@ final class AppModel: ObservableObject {
     }
 
     func setPrivacyOverlay(_ overlay: Bool) {
-        guard overlay || vdisplayPreferences.canSelectPhysicalPrivacy(driver: vdriverStatus) else { return }
+        guard overlay || (!hostLinux && vdisplayPreferences.canSelectPhysicalPrivacy(driver: vdriverStatus)) else { return }
         guard !hostMac, privacyAllowed, !privacyScreen, pendingPrivacy == nil, let id = activeDevice?.id, !id.isEmpty, vdisplayPreferences.privacyOverlay != overlay else { return }
         vdisplayPreferences.privacyOverlay = overlay
         io.async { self.bridge.setPrivacyOverlay(id: id, overlay: overlay) }
@@ -2362,6 +2366,11 @@ final class AppModel: ObservableObject {
         // Opened while the host was taken for Windows; a Mac has no virtual displays.
         if mac && createVirtualDisplayOpen { dismissCreateVirtualDisplay() }
         if let id = activeDevice?.id, !id.isEmpty { rememberHostMac(mac, for: id) }
+    }
+
+    func onHostLinux(_ linux: Bool) {
+        guard sessionIsAlive else { return }
+        if hostLinux != linux { hostLinux = linux }
     }
 
     /// Ids of the computers that last said they are a Mac.

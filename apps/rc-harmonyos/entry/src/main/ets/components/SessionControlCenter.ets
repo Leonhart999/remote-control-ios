@@ -314,6 +314,7 @@ struct P2SegmentedBar {
 struct P2PrivacyModeSelector {
   @Prop physical: boolean = false;
   @Prop locked: boolean = false;
+  @Prop physicalDisabled: boolean = false;
   onSelect: (physical: boolean) => void = () => {};
 
   @State private barWidth: number = 240;
@@ -373,14 +374,18 @@ struct P2PrivacyModeSelector {
           Text(t('hub.privacyModePhysical'))
             .fontSize(12)
             .fontWeight(this.physical ? 600 : FontWeight.Medium)
-            .fontColor(this.physical ? '#FFFFFFFF' : '#A8EBEBF5')
+            .fontColor(this.physicalDisabled ? '#47EBEBF5' : (this.physical ? '#FFFFFFFF' : '#A8EBEBF5'))
             .maxLines(1)
         }
         .layoutWeight(1)
         .height('100%')
         .justifyContent(FlexAlign.Center)
         .alignItems(VerticalAlign.Center)
+        .enabled(!this.physicalDisabled)
         .onClick(() => {
+          if (this.physicalDisabled) {
+            return;
+          }
           if (this.locked) {
             this.onSelect(true);
             return;
@@ -655,6 +660,7 @@ export struct SessionControlCenter {
   @StorageProp('rcPrivacy') privacy: PrivacyScreenState | undefined = undefined;
   @StorageProp('rcLockState') lockState: LockState | undefined = undefined;
   @StorageProp('rcHostMac') hostMac: boolean = false;
+  @StorageProp('rcHostLinux') hostLinux: boolean = false;
   @StorageProp('rcRelayOnly') relayOnly: boolean = false;
   @StorageProp('rcRelativeMouse') relativeMouse: boolean = false;
   @StorageProp('rcTouchSupported') touchSupported: boolean = false;
@@ -1626,9 +1632,13 @@ export struct SessionControlCenter {
           .alignItems(VerticalAlign.Center)
 
           P2PrivacyModeSelector({
-            physical: this.privacy?.physical ?? false,
+            physical: this.hostLinux ? false : (this.privacy?.physical ?? false),
             locked: this.privacy?.active ?? false,
+            physicalDisabled: this.hostLinux,
             onSelect: (physical: boolean) => {
+              if (physical && this.hostLinux) {
+                return;
+              }
               if (this.privacy?.active ?? false) {
                 this.onShowToast(t('hub.privacyModeSwitchHint'));
                 return;
@@ -1638,7 +1648,7 @@ export struct SessionControlCenter {
           })
 
           Text(
-            (this.privacy?.physical ?? false)
+            (!this.hostLinux && (this.privacy?.physical ?? false))
               ? t('hub.privacyModePhysicalDesc')
               : t('hub.privacyModeOverlayDesc')
           )

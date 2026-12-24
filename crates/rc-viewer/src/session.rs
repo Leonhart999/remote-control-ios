@@ -81,6 +81,8 @@ pub trait Callback: Send + Sync + 'static {
     fn on_touch_capability(&self, _token: u64, _supported: bool) {}
     /// The host is a Mac (`Streaming::host_mac`): the viewer shows its Mac controls.
     fn on_host_mac(&self, _token: u64, _mac: bool) {}
+    /// The host is Linux (`Streaming::host_linux`): e.g. physical screen off is unavailable.
+    fn on_host_linux(&self, _token: u64, _linux: bool) {}
     fn on_vdriver_status(&self, session_token: u64, status: i32, error: &str);
     fn on_vdisplay_error(&self, session_token: u64, message: &str);
     fn on_vdisplay_pref(&self, session_token: u64, pref_json: &str);
@@ -1873,6 +1875,7 @@ async fn run_session(
                     touch_supported.store(s.multi_touch_supported, Ordering::Relaxed);
                     cb.on_touch_capability(token, s.multi_touch_supported);
                     cb.on_host_mac(token, s.host_mac);
+                    cb.on_host_linux(token, s.host_linux);
                     cb.on_stream_info(token, width as i32, height as i32, &encoder, s.fps as i32, s.max_kbps as i32);
                     live = true;
                     consent = false;

@@ -227,7 +227,7 @@ impl Shared {
 
     /// Local power preference only. Keep the lock until the runtime flag
     /// matches the committed value, even with concurrent lobby requests.
-    #[cfg(win_mac_desktop)]
+    #[cfg(any(win_mac_desktop, linux_desktop))]
     pub(super) fn set_wake_display_on_connect(&self, on: bool) -> Result<()> {
         let mut st = self.st.lock().unwrap();
         st.settings.save_wake_display_on_connect(&store::settings_path(&self.opts.key), on)?;

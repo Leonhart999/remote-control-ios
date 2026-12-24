@@ -93,6 +93,8 @@ pub struct RcCallbacks {
     /// Optional. With every stream info: whether the host is a Mac (it maps PC Ctrl to ⌘,
     /// Win to ⌃, Alt to ⌥), so the app shows its Mac controls.
     pub on_host_mac: Option<extern "C" fn(ctx: *mut c_void, session_token: u64, mac: bool)>,
+    /// Optional. With every stream info: whether the host is Linux (e.g. physical screen off is unavailable).
+    pub on_host_linux: Option<extern "C" fn(ctx: *mut c_void, session_token: u64, linux: bool)>,
     pub on_file_pending: Option<extern "C" fn(ctx: *mut c_void, json: *const c_char)>,
     pub on_file_transfers_updated: Option<extern "C" fn(ctx: *mut c_void, json: *const c_char)>,
     /// Optional. Host toggled relative mouse (pointer lock / FPS game mode).
@@ -108,7 +110,7 @@ pub struct RcCallbacks {
     pub on_gamepad_driver_status: Option<extern "C" fn(ctx: *mut c_void, session_token: u64, status: i32, error: *const c_char)>,
 }
 
-const _: () = assert!(size_of::<RcCallbacks>() == 35 * size_of::<usize>());
+const _: () = assert!(size_of::<RcCallbacks>() == 36 * size_of::<usize>());
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -349,6 +351,12 @@ impl Callback for CCallback {
         let cb = self.current();
         let Some(callback) = cb.on_host_mac else { return };
         callback(cb.ctx, session_token, mac);
+    }
+
+    fn on_host_linux(&self, session_token: u64, linux: bool) {
+        let cb = self.current();
+        let Some(callback) = cb.on_host_linux else { return };
+        callback(cb.ctx, session_token, linux);
     }
 
     fn on_touch_capability(&self, token: u64, supported: bool) {
@@ -1339,6 +1347,7 @@ mod tests {
             offset_of!(RcCallbacks, on_audio_pcm),
             offset_of!(RcCallbacks, on_clipboard),
             offset_of!(RcCallbacks, on_host_mac),
+            offset_of!(RcCallbacks, on_host_linux),
             offset_of!(RcCallbacks, on_file_pending),
             offset_of!(RcCallbacks, on_file_transfers_updated),
             offset_of!(RcCallbacks, on_relative_mouse),
@@ -1457,6 +1466,7 @@ mod tests {
             on_audio_pcm: None,
             on_clipboard: None,
             on_host_mac: None,
+            on_host_linux: None,
             on_file_pending: None,
             on_file_transfers_updated: None,
             on_relative_mouse: None,

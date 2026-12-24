@@ -1519,6 +1519,7 @@ fn privacy_status() -> session_menu::PrivacyStatus {
 fn privacy_mode() -> session_menu::PrivacyModeMenu {
     session_menu::privacy_mode(session_menu::PrivacyModeState {
         mac: crate::quality::host_mac(),
+        linux: crate::quality::host_linux(),
         input: window::input(),
         allowed: window::privacy_allowed(),
         pending: window::pending_privacy().is_some(),
@@ -2362,7 +2363,7 @@ define_class!(
                 let is_overlay = item.tag() == PRIVACY_MODE_OVERLAY_TAG;
                 item.setHidden(!mode.visible);
                 item.setState(on(if is_overlay { mode.overlay_selected } else { !mode.overlay_selected }));
-                mode.enabled
+                if is_overlay { mode.enabled } else { mode.physical_enabled }
             } else if action == Some(sel!(sendSas:)) {
                 input_active()
             } else if action == Some(sel!(toggleGameMouse:)) {
@@ -2723,12 +2724,13 @@ define_class!(
 
         #[unsafe(method(selectPrivacyMode:))]
         fn select_privacy_mode(&self, sender: Option<&NSMenuItem>) {
-            if !privacy_mode().enabled {
+            let mode = privacy_mode();
+            if !mode.enabled {
                 return;
             }
             let overlay = match sender.map(|it| it.tag()) {
                 Some(PRIVACY_MODE_OVERLAY_TAG) => true,
-                Some(PRIVACY_MODE_PHYSICAL_TAG) => false,
+                Some(PRIVACY_MODE_PHYSICAL_TAG) if mode.physical_enabled => false,
                 _ => return,
             };
             crate::quality::current().set_privacy_overlay(overlay);

@@ -65,6 +65,7 @@ export enum ControlCenterPage {
 interface SegOption {
   readonly key: string;
   readonly label: string;
+  readonly disabled?: boolean;
 }
 
 @ComponentV2
@@ -378,7 +379,12 @@ struct CcSegmentedBar {
         .height(30)
         .borderRadius(RcRadii.pill)
         .backgroundColor(this.selectedKey === opt.key ? '#F2FFFFFF' : Color.Transparent)
+        .opacity(opt.disabled === true ? 0.38 : 1)
+        .enabled(opt.disabled !== true)
         .onClick(() => {
+          if (opt.disabled === true) {
+            return;
+          }
           if (this.selectedKey !== opt.key) {
             this.onHaptic();
             this.onSelect(opt.key);
@@ -460,6 +466,7 @@ export struct FullscreenControlCenter {
   @Param deviceName: string = '';
   @Param vpnDegraded: boolean = false;
   @Param hostMac: boolean = false;
+  @Param hostLinux: boolean = false;
   @Param touchMode: TouchMode = TouchMode.Trackpad;
   @Param nativeMultiTouch: boolean = false;
   @Param hostSupportsMultiTouch: boolean = false;
@@ -1472,11 +1479,16 @@ export struct FullscreenControlCenter {
             CcSectionLabel({ text: this.strings.isEn ? 'Privacy Mode' : '隐私屏方式' })
             CcSegmentedBar({
               options: [
-                { key: 'blackout', label: this.strings.isEn ? 'True Blackout' : '真熄屏' },
+                { key: 'blackout', label: this.strings.isEn ? 'True Blackout' : '真熄屏', disabled: this.hostLinux },
                 { key: 'overlay', label: this.strings.isEn ? 'Screen Curtain' : '黑幕遮挡' },
               ],
-              selectedKey: this.vdisplayPref.privacyOverlay ? 'overlay' : 'blackout',
-              onSelect: (k: string) => this.onSetPrivacyOverlay(k === 'overlay'),
+              selectedKey: (this.hostLinux || this.vdisplayPref.privacyOverlay) ? 'overlay' : 'blackout',
+              onSelect: (k: string) => {
+                if (k === 'blackout' && this.hostLinux) {
+                  return;
+                }
+                this.onSetPrivacyOverlay(k === 'overlay');
+              },
               onHaptic: () => this.onHaptic(),
             })
           }

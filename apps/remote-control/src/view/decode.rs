@@ -29,6 +29,14 @@ fn best_gpu<T>(candidates: impl Iterator<Item = (T, u8)>, ceiling: u8) -> Option
     best
 }
 
+fn cached_caps(limit: Option<u8>, cache: Option<&ViewerGpuCache>) -> Option<u8> {
+    if normalize_hevc_caps(limit.unwrap_or(ALL_HEVC)) != ALL_HEVC {
+        return None;
+    }
+    let hint = cache?.lock().unwrap().clone()?;
+    unsafe { hint.factory.IsCurrent().as_bool() }.then_some(hint.caps)
+}
+
 pub(super) fn select_gpu(limit: Option<u8>, cache: Option<&ViewerGpuCache>, exclude: &[LUID]) -> Result<SelectedGpu> {
     let ceiling = normalize_hevc_caps(limit.unwrap_or(ALL_HEVC));
     // Only an uncapped lobby launch can reuse the globally best adapter: a
@@ -343,7 +351,7 @@ fn build_renderer(hwnd: HWND, warp_only: bool, mut initial: Option<SelectedGpu>,
 
 /// The renderer stays on its own OS thread: its D3D context and swap chain never cross apartments.
 pub(super) struct EarlyRender {
-    h264_only: bool,
+    immediate_caps: Option<u8>,
     probed: std::sync::mpsc::Receiver<Result<u8>>,
     start: std::sync::mpsc::Sender<(Arc<Shared>, Arc<FrameQueue>)>,
     worker: std::thread::JoinHandle<()>,
@@ -351,6 +359,11 @@ pub(super) struct EarlyRender {
 
 impl EarlyRender {
     pub fn start(window: window::ViewerWindowHandle, hint: Option<u8>, cache: Option<ViewerGpuCache>) -> Result<Self> {
+        let immediate_caps = if hint.is_some_and(|c| normalize_hevc_caps(c) == 0) {
+            Some(0)
+        } else {
+            cached_caps(hint, cache.as_ref())
+        };
         let (caps, probed) = std::sync::mpsc::channel();
         let (start, wait) = std::sync::mpsc::channel::<(Arc<Shared>, Arc<FrameQueue>)>();
         let worker = std::thread::Builder::new().name("viewer-render".into()).spawn(crate::session_log::worker(move || {
@@ -364,11 +377,11 @@ impl EarlyRender {
             let result = renderer.and_then(|(selected, presenter)| render_ready(&sh, frames, window.picture(), selected, presenter, excluded));
             if let Err(e) = result { super::session::render_error(&sh, e); }
         }))?;
-        Ok(Self { h264_only: hint.is_some_and(|c| normalize_hevc_caps(c) == 0), probed, start, worker })
+        Ok(Self { immediate_caps, probed, start, worker })
     }
 
     pub fn caps(&mut self) -> (Result<u8>, Duration) {
-        if self.h264_only { return (Ok(0), Duration::ZERO); }
+        if let Some(caps) = self.immediate_caps { return (Ok(caps), Duration::ZERO); }
         match self.probed.try_recv() {
             Ok(caps) => (caps, Duration::ZERO),
             Err(std::sync::mpsc::TryRecvError::Empty) => {

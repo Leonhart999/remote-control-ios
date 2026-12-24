@@ -665,7 +665,7 @@ impl Settings {
         Ok(())
     }
 
-    #[cfg(win_mac_desktop)]
+    #[cfg(any(win_mac_desktop, linux_desktop))]
     pub(crate) fn save_wake_display_on_connect(&mut self, path: &Path, on: bool) -> Result<()> {
         Self::update(path, |disk| Self {
             wake_display_on_connect: on,

@@ -147,6 +147,9 @@ final class RcBridge {
         cb.on_host_mac = { ctx, token, mac in
             RcBridge.sessionMain(ctx, token: token) { $0.onHostMac(mac) }
         }
+        cb.on_host_linux = { ctx, token, linuxHost in
+            RcBridge.sessionMain(ctx, token: token) { $0.onHostLinux(linuxHost) }
+        }
         cb.on_relative_mouse = { ctx, token, active in
             RcBridge.sessionMain(ctx, token: token) { $0.onRelativeMouse(active) }
         }
