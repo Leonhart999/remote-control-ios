@@ -202,6 +202,10 @@ fn close_hit_is_disabled_only_for_protected_screen() {
     let st = test_state();
     let mut look = test_look();
     look.monitor_idx = 1;
+    let mut temp = look.monitor_list[1].clone();
+    temp.id = "virt-extra".into();
+    temp.slot = 3;
+    look.monitor_list.push(temp);
     let px = |v: i32| v;
     for on in [false, true, false] {
         look.privacy_screen = on;
@@ -210,7 +214,7 @@ fn close_hit_is_disabled_only_for_protected_screen() {
         let layout = monitor_menu_layout_inner(&px, &st, &look, &PAL_DARK, false);
         let hits = paint_hits(&layout, &st);
         assert_eq!(hits.iter().any(|(a, _)| matches!(a, MonAction::CloseVirtual(id) if id == "virt-1")), !on);
-        assert!(hits.iter().any(|(a, _)| matches!(a, MonAction::CloseVirtual(id) if id == "virt-2")));
+        assert!(hits.iter().any(|(a, _)| matches!(a, MonAction::CloseVirtual(id) if id == "virt-extra")));        assert!(!hits.iter().any(|(a, _)| matches!(a, MonAction::CloseVirtual(id) if id == "virt-2")));
         assert_eq!(hits.iter().any(|(a, _)| matches!(a, MonAction::SelectMonitor(_, id) if id == "virt-2")), !on);
     }
 }
@@ -218,13 +222,17 @@ fn close_hit_is_disabled_only_for_protected_screen() {
 #[test]
 fn closing_virtual_display_disables_only_its_close_button() {
     let mut st = test_state();
-    let look = test_look();
+    let mut look = test_look();
+    let mut temp = look.monitor_list[1].clone();
+    temp.id = "virt-extra".into();
+    temp.slot = 3;
+    look.monitor_list.push(temp);
     let px = |v: i32| v;
     st.mon_closing.insert("virt-1".into());
     let layout = monitor_menu_layout_inner(&px, &st, &look, &PAL_DARK, false);
     let hits = paint_hits(&layout, &st);
     assert!(!hits.iter().any(|(a, _)| matches!(a, MonAction::CloseVirtual(id) if id == "virt-1")));
-    assert!(hits.iter().any(|(a, _)| matches!(a, MonAction::CloseVirtual(id) if id == "virt-2")));
+    assert!(hits.iter().any(|(a, _)| matches!(a, MonAction::CloseVirtual(id) if id == "virt-extra")));    assert!(!hits.iter().any(|(a, _)| matches!(a, MonAction::CloseVirtual(id) if id == "virt-2")));
     assert!(layout.elems.iter().any(|e| matches!(
         e,
         MonElem::Button {
@@ -910,4 +918,20 @@ fn stale_display_offer_for_other_monitor_is_not_rendered() {
     offer.monitor = r"\\.\DISPLAY9".into();
     look.display_offer = Some(offer);
     assert!(!has_accept(&look), "stale offer targeting another monitor must not be rendered");
+}
+
+#[test]
+fn follow_offer_respects_dimensions_and_omits_unchanged_hz_arrow() {
+    let mut l = test_look();
+    l.exclusive_display_supported = true;
+    let mut spec = crate::proto::VdisplaySpec { width: 1920, height: 1080, hz: 60, dpi_percent: 100 };
+    assert!(l.display_offer_for(window::DisplayTrigger::Follow, spec.clone()).is_none());
+    spec.width = 2560;
+    l.display_offer = l.display_offer_for(window::DisplayTrigger::Follow, spec.clone());
+    assert!(l.display_offer.is_some());
+    let layout = monitor_menu_layout_inner(&|v| v, &test_state(), &l, &PAL_DARK, false);
+    assert!(layout.elems.iter().any(|e| matches!(e, MonElem::Text { text, .. } if text == "2560×1080 · 60 Hz")));
+    let max = crate::vdisplay::MAX_HZ;
+    l.monitor_list[l.monitor_idx].hz = max;
+    assert!(l.display_offer_for(window::DisplayTrigger::Fps(255), spec).is_none());
 }

@@ -270,6 +270,15 @@ pub fn set_privacy_screen(on: bool, error: String, allowed: bool, physical: bool
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum DisplayTrigger { Follow, Fps(u8) }
 
+impl DisplayTrigger {
+    pub(crate) fn applies(self, m: &MonitorDesc, spec: &crate::proto::VdisplaySpec) -> bool {
+        match self {
+            Self::Follow => (m.width, m.height) != (u32::from(spec.width), u32::from(spec.height)),
+            Self::Fps(fps) => m.hz < u16::from(fps).clamp(crate::vdisplay::MIN_HZ, crate::vdisplay::MAX_HZ),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct DisplayOffer {
     pub trigger: DisplayTrigger,
@@ -530,14 +539,7 @@ pub fn set_monitors(current: usize, list: &[MonitorDesc]) {
                     && m.width > 0
                     && m.height > 0
                     && m.hz > 0
-                    && match o.trigger {
-                        DisplayTrigger::Follow => {
-                            (m.width, m.height) != (u32::from(o.spec.width), u32::from(o.spec.height))
-                                || m.hz != o.spec.hz
-                                || m.dpi_percent != o.spec.dpi_percent
-                        }
-                        DisplayTrigger::Fps(fps) => m.hz < u16::from(fps),
-                    }
+                    && o.trigger.applies(m, &o.spec)
             });
             if !keep {
                 excl.offers.pending = None;

@@ -514,13 +514,9 @@ impl Look {
 
     pub(super) fn display_offer_for(&self, trigger: window::DisplayTrigger, mut spec: crate::proto::VdisplaySpec) -> Option<window::DisplayOffer> {
         let m = self.trigger_monitor()?;
-        match trigger {
-            window::DisplayTrigger::Follow if (m.width, m.height) != (spec.width.into(), spec.height.into()) => {}
-            window::DisplayTrigger::Fps(fps) if u16::from(fps) > m.hz => {
-                spec.hz = u16::from(fps).clamp(crate::vdisplay::MIN_HZ, crate::vdisplay::MAX_HZ);
-                if spec.hz <= m.hz { return None; }
-            }
-            _ => return None,
+        if !trigger.applies(m, &spec) { return None; }
+        if let window::DisplayTrigger::Fps(fps) = trigger {
+            spec.hz = u16::from(fps).clamp(crate::vdisplay::MIN_HZ, crate::vdisplay::MAX_HZ);
         }
         Some(window::DisplayOffer { trigger, monitor: m.id.clone(), source_hz: m.hz, spec })
     }

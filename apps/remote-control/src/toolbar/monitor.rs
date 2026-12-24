@@ -1148,7 +1148,9 @@ pub(super) fn monitor_menu_layout_inner_with_dc(
     if !is_detached && let Some(m) = look.trigger_monitor() {
         if let Some(o) = look.display_offer.as_ref().filter(|o| o.monitor == m.id) {
             let h = px(25);
-            for line in [format!("{}×{} · {} Hz → {} Hz", o.spec.width, o.spec.height, o.source_hz, o.spec.hz),
+            let mut mode = format!("{}×{} · {} Hz", o.spec.width, o.spec.height, o.source_hz);
+            if o.source_hz != o.spec.hz { mode.push_str(&format!(" → {} Hz", o.spec.hz)); }
+            for line in [mode,
                 tr("切换超级屏将关闭主机实体屏", "Switching turns off host monitors").to_string()] {
                 elems.push(MonElem::Text { r: rect(pad, y, w-pad, y+h), text: line, color: pal.text, center: false, font: MonFont::Small });
                 y += h;
