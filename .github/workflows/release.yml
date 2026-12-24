@@ -295,7 +295,9 @@ jobs:
   macos:
     needs: [plan]
     if: needs.plan.outputs.build_macos == 'true'
-    runs-on: macos-15
+    runs-on: macos-26
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "13.0"
     strategy:
       fail-fast: false
       matrix:
@@ -313,7 +315,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          key: macos-${{ matrix.arch }}
+          key: macos-26-${{ matrix.arch }}
 
       - name: Test native macOS updater
         if: matrix.arch == 'arm64'

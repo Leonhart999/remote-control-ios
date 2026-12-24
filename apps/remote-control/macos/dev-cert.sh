@@ -62,6 +62,14 @@ security set-keychain-settings "$kc"          # no auto-lock
 security unlock-keychain -p "$pw" "$kc"
 security import "$tmp/id.p12" -k "$kc" -P "$pw" -x -T /usr/bin/codesign >/dev/null
 security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$pw" "$kc" >/dev/null
+python3 - "$kc" <<'PY'
+import shlex, subprocess, sys
+cmd = ["security", "list-keychains", "-d", "user"]
+existing = shlex.split(subprocess.check_output(cmd, text=True))
+kc = sys.argv[1]
+ordered = [p for p in existing if p != kc] + [kc]
+subprocess.run([*cmd, "-s", *ordered], check=True)
+PY
 printf '%s' "$pw" > "$pwfile"
 chmod 600 "$pwfile"
 echo "created \"$name\" in $kc"
