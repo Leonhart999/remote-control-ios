@@ -467,7 +467,9 @@ fn build_report(
                 .into(),
             });
         } else if any_https_ok {
-            let detail = if vpn_active {
+            let detail = if vpn_active && is_ios(env) {
+                tr(en, "HTTPS 可通但 UDP 无响应。请切换 VPN 节点或网络后重试。", "HTTPS works but UDP did not respond. Try another VPN endpoint or network.")
+            } else if vpn_active {
                 tr(
                     en,
                     "HTTPS 可通但 UDP 全部无响应，大概率是当前 VPN/代理未开启或拦截了 UDP 转发；建议将本应用加入代理分应用白名单",
@@ -488,7 +490,9 @@ fn build_report(
                 detail: detail.into(),
             });
         } else {
-            let detail = if vpn_active {
+            let detail = if vpn_active && is_ios(env) {
+                tr(en, "探测节点均不可达。请检查网络或切换 VPN 节点后重试。", "No probe node responded. Check your network or switch VPN endpoints.")
+            } else if vpn_active {
                 tr(
                     en,
                     "未能连上任何探测节点，请检查当前 VPN 节点是否正常，或将本应用加入分应用白名单后重试",
@@ -510,7 +514,9 @@ fn build_report(
             });
         }
     } else if !udp_v4 && udp_v6 {
-        let detail = if vpn_active {
+        let detail = if vpn_active && is_ios(env) {
+            tr(en, "IPv4 UDP 无响应。请切换 VPN 节点，或使用自建中转。", "IPv4 UDP did not respond. Try another VPN endpoint or a private relay.")
+        } else if vpn_active {
             tr(
                 en,
                 "IPv4 UDP 探测无响应，可能是当前 VPN 仅放行了 IPv6；在代理 App 的「分应用代理」里绕过本应用后通常可恢复",
@@ -1227,6 +1233,23 @@ mod tests {
         let relay = rep.checks.iter().find(|c| c.id == "relay-own-0").unwrap();
         assert_eq!(relay.level, Level::Error);
         assert!(relay.detail.contains("502"));
+    }
+
+    #[test]
+    fn ios_udp_diagnostics_do_not_recommend_android_split_tunneling() {
+        let mut env = sample_env("wifi");
+        env.lang = "en".into();
+        env.platform = "iOS".into();
+        env.has_vpn = true;
+        for (udp_v6, https_ms) in [(false, None), (false, Some(12)), (true, None)] {
+            let mut nr = IrohNetReport::default();
+            nr.udp_v6 = udp_v6;
+            let own = [OwnRelayProbe { https_ms, ..Default::default() }];
+            let rep = build_report(&env, None, Some(&nr), &own, &PublicRelaySummary::default(), true, 100);
+            let nat = rep.checks.iter().find(|c| c.id == "nat").unwrap();
+            assert!(nat.detail.contains("VPN endpoint"), "{}", nat.detail);
+            assert!(!nat.detail.contains("split-tunneling"));
+        }
     }
 
     #[test]

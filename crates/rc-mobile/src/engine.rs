@@ -963,8 +963,8 @@ async fn room_worker(inner: Arc<Inner>, path: PathBuf) {
             }
             // Stop may block: reconcile again rather than starting a superseded room.
             if desired_room(&inner) != desired { previous = None; continue; }
-            previous = desired.clone();
-            if let Some((room, allow)) = desired {
+            previous = None;
+            if let Some((room, allow)) = desired.clone() {
                 let path = path.clone();
                 let me = inner.me;
                 let started = tokio::task::spawn_blocking(move || {
@@ -975,6 +975,7 @@ async fn room_worker(inner: Arc<Inner>, path: PathBuf) {
                 }).await;
                 match started {
                     Ok(Ok((api, Ok(())))) => {
+                        previous = desired;
                         loaded = Some(api);
                         poll.reset();
                     }
@@ -1028,6 +1029,7 @@ async fn room_worker(inner: Arc<Inner>, path: PathBuf) {
                             local_ports.clear();
                             sync_room_peers(&inner, &[], true);
                             loaded = None;
+                            previous = None;
                             if !matches!(tokio::task::spawn_blocking(move || api.stop()).await, Ok(Ok(()))) {
                                 inner.cb.on_notice(0, "EasyTier: stop failed; restart the app.");
                                 return;
@@ -1045,6 +1047,7 @@ async fn room_worker(inner: Arc<Inner>, path: PathBuf) {
                 _ = desktops.changed() => {}
                 _ = rooms.changed() => {}
                 _ = bg_rx.changed() => {}
+                _ = tokio::time::sleep(std::time::Duration::from_secs(10)), if desired_room(&inner).is_some() => {}
             }
         }
     }
@@ -2421,9 +2424,9 @@ impl Engine {
         let Some(s) = sess.as_ref() else {
             return;
         };
-        if (mark_has_auto || is_auto_kind)
-            && let Ok(target) = id_hex.trim().parse::<EndpointId>()
-        {
+        let Ok(target) = id_hex.trim().parse::<EndpointId>() else { return; };
+        if s.target != target { return; }
+        if mark_has_auto || is_auto_kind {
             let known = self.inner.known_virtual_ids.lock().unwrap().clone();
             *self.inner.pending_vdisplay.lock().unwrap() = Some(PendingAutoVdisplay {
                 session_token: s.token,

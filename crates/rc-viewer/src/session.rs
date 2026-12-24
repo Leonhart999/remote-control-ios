@@ -617,7 +617,9 @@ impl Line {
 
     async fn close(&self) {
         if let Some(task) = self.start_close() {
-            task.await.expect("session endpoint shutdown failed");
+            if let Err(err) = task.await {
+                tracing::warn!(?err, "session endpoint shutdown task failed");
+            }
         }
     }
 
