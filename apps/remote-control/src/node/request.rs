@@ -137,9 +137,11 @@ fn generation_snapshot_and_combined_proof_use_the_live_node() -> Result<()> {
         format!("dial\t{}", node.sh.me),
         format!("dial-live-wan\t{}", node.sh.me),
         format!("dial-live-lan\t{}", node.sh.me),
+        format!("dial-live-overlay\t{}", node.sh.me),
     ] {
         assert!(node.request(&q).starts_with("ok\t"), "{q} should succeed");
     }
+    assert!(node.request("dial-live-overlay\tbad").starts_with("err\t"));
     assert_eq!(node.state_generation(), before_dial, "read-only dial queries must not wake lobby polling");
     assert!(node.request("set-name\ttest-host").starts_with("ok\t"));
     assert_ne!(node.state_generation(), before_dial, "mutating requests must still bump generation");
@@ -468,6 +470,24 @@ impl Node {
                         .filter(|a| rc_net::select::is_physical_on_link(*a))
                         .map(|a| a.to_string())
                         .unwrap_or_default()
+                })
+            }
+            "dial-live-overlay" => {
+                notify = false;
+                id(1).ok_or_else(|| anyhow!("bad id")).map(|i| {
+                    #[cfg(all(any(windows, target_os = "linux"), feature = "desktop"))]
+                    {
+                        let lan_only = {
+                            let st = self.sh.st.lock().unwrap();
+                            super::peer::is_lan_temp(&st, &i)
+                        };
+                        if !lan_only {
+                            return self.sh.easytier.viewer_candidate(i).map(|a| a.to_string()).unwrap_or_default();
+                        }
+                    }
+                    #[cfg(not(all(any(windows, target_os = "linux"), feature = "desktop")))]
+                    let _ = i;
+                    String::new()
                 })
             }
             "direct-seen" => match (id(1), f.get(2).and_then(|s| s.parse::<SocketAddr>().ok())) {

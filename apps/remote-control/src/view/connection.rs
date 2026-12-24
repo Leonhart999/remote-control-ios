@@ -858,6 +858,31 @@ fn parse_live_lan(reply: &str) -> Option<SocketAddr> {
     (addr.port() != 0).then_some(addr)
 }
 
+fn parse_live_overlay(
+    reply: &str,
+    classify: impl FnOnce(SocketAddr) -> rc_net::select::EgressKind,
+) -> Option<SocketAddr> {
+    let raw = reply.strip_prefix("ok\t")?;
+    let addr: SocketAddr = raw.parse().ok()?;
+    (addr.port() != 0 && (addr.ip().is_loopback() ||
+        classify(addr) == rc_net::select::EgressKind::VirtualOverlay)).then_some(addr)
+}
+
+const OVERLAY_PROBE_COOLDOWN: Duration = Duration::from_secs(20);
+
+fn overlay_probe_due(
+    addr: SocketAddr,
+    selected: Option<SocketAddr>,
+    physical_on_link: bool,
+    last: Option<(SocketAddr, u64, std::time::Instant)>,
+    net_gen: u64,
+    now: std::time::Instant,
+) -> bool {
+    !physical_on_link && selected != Some(addr) && last.is_none_or(|(prev, prev_gen, at)| {
+        prev != addr || prev_gen != net_gen || now.duration_since(at) >= OVERLAY_PROBE_COOLDOWN
+    })
+}
+
 async fn local_node_reply_or_closed(conn: &Connection, cmd: String) -> Option<String> {
     tokio::select! {
         biased;
@@ -879,6 +904,7 @@ pub(super) async fn watch_lan_upgrade(ep: Endpoint, conn: Connection) {
     let mut addr_watch = ep.watch_addr();
     let mut net_gen: u64 = 0;
     let mut last_lan_probe: Option<(SocketAddr, u64, std::time::Instant)> = None;
+    let mut last_overlay_probe = None;
 
     loop {
         if conn.close_reason().is_some() {
@@ -895,6 +921,20 @@ pub(super) async fn watch_lan_upgrade(ep: Endpoint, conn: Connection) {
             if cooled_down && conn.close_reason().is_none() {
                 last_lan_probe = Some((lan, net_gen, std::time::Instant::now()));
                 ep.try_direct_addr(id, lan);
+            }
+        }
+        if !net::direct_addr(&conn).is_some_and(rc_net::select::is_physical_on_link)
+            && let Some(reply) = local_node_reply_or_closed(&conn, format!("dial-live-overlay\t{id}")).await
+            && let Some(addr) = parse_live_overlay(&reply, rc_net::select::egress_kind)
+        {
+            // The selected path may have changed while the IPC call was pending.
+            let selected = net::direct_addr(&conn);
+            let now = std::time::Instant::now();
+            if overlay_probe_due(addr, selected, selected.is_some_and(rc_net::select::is_physical_on_link),
+                last_overlay_probe, net_gen, now) && conn.close_reason().is_none()
+            {
+                last_overlay_probe = Some((addr, net_gen, now));
+                ep.try_direct_addr(id, addr);
             }
         }
         tokio::select! {
@@ -926,6 +966,39 @@ mod tests {
         assert!(new_live_wan("ok\t8.8.8.8:1", &mut seen).is_empty());
         assert_eq!(new_live_wan("ok\t8.8.8.8:3,8.8.8.8:4,8.8.8.8:5,8.8.8.8:6,8.8.8.8:7", &mut seen).len(), 4);
         assert!(new_live_wan("ok\t8.8.8.8:8", &mut seen).is_empty());
+    }
+
+    #[test]
+    fn live_overlay_reply_rejects_invalid_or_unverified_addresses() {
+        use rc_net::select::EgressKind::*;
+        let loopback = "127.0.0.1:1000".parse().unwrap();
+        let overlay = "10.1.2.3:1000".parse().unwrap();
+        assert_eq!(parse_live_overlay("ok\t127.0.0.1:1000", |_| Other), Some(loopback));
+        assert_eq!(parse_live_overlay("ok\t10.1.2.3:1000", |_| VirtualOverlay), Some(overlay));
+        assert_eq!(parse_live_overlay("ok\t10.1.2.3:1000", |_| PhysicalOnLink), None);
+        assert_eq!(parse_live_overlay("ok\t10.1.2.3:1000", |_| Other), None);
+        for raw in ["err\tunknown command", "ok\t", "ok\tbad", "ok\t127.0.0.1:0",
+            "ok\t127.0.0.1:1000\t", "ok\t\t127.0.0.1:1000", "ok\t127.0.0.1:1000\tmetadata",
+            "ok\t127.0.0.1:1000\nok\t127.0.0.1:1001"] {
+            assert_eq!(parse_live_overlay(raw, |_| VirtualOverlay), None, "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn live_overlay_probe_respects_path_and_independent_cooldown() {
+        let addr: SocketAddr = "127.0.0.1:1000".parse().unwrap();
+        let moved: SocketAddr = "127.0.0.1:1001".parse().unwrap();
+        let physical: SocketAddr = "192.168.1.2:2222".parse().unwrap();
+        let now = std::time::Instant::now();
+        let last = Some((addr, 1, now));
+        assert!(overlay_probe_due(addr, None, false, None, 1, now));
+        assert!(!overlay_probe_due(addr, Some(addr), false, None, 1, now));
+        assert!(!overlay_probe_due(addr, Some(physical), true, None, 1, now));
+        assert!(!overlay_probe_due(addr, None, false, last, 1, now + Duration::from_secs(19)));
+        assert!(overlay_probe_due(addr, None, false, last, 1, now + OVERLAY_PROBE_COOLDOWN));
+        assert!(overlay_probe_due(moved, None, false, last, 1, now));
+        assert!(overlay_probe_due(addr, None, false, last, 2, now));
+        assert!(overlay_probe_due(moved, Some(addr), false, last, 1, now));
     }
 
     fn cli_link(flags: &[&str]) -> Link {
