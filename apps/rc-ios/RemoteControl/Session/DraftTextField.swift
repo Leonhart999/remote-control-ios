@@ -101,6 +101,7 @@ struct DraftTextField: UIViewRepresentable {
     }
 
     static func dismantleUIView(_ field: BackspaceTextField, coordinator: Coordinator) {
+        if field.isFirstResponder { coordinator.releaseFocus(from: field) }
         field.delegate = nil
         field.removeTarget(coordinator, action: #selector(Coordinator.editingChanged(_:)), for: .editingChanged)
         field.onEmptyBackspace = {}
@@ -314,7 +315,10 @@ struct DraftTextField: UIViewRepresentable {
         }
 
         func textFieldDidEndEditing(_ textField: UITextField) {
-            guard current else { return }
+            if !current {
+                releaseFocus(from: textField)
+                return
+            }
             if parent.direct != nil {
                 rewriting = true
                 textField.text = ""
@@ -324,12 +328,18 @@ struct DraftTextField: UIViewRepresentable {
                 textField.unmarkText()
                 editingChanged(textField)
             }
+            releaseFocus(from: textField)
+        }
+
+        func releaseFocus(from field: UITextField) {
+            if let owner = parent.handle?.owner, owner !== field, owner.isFirstResponder { return }
             if parent.isFocused { parent.isFocused = false }
             // Nothing is first responder now: hand the hardware keyboard back to the screen,
             // after UIKit has finished resigning.
-            DispatchQueue.main.async { [weak self] in
-                guard let self, self.current, !self.parent.isFocused else { return }
-                self.parent.onFocusReleased()
+            let editor = parent
+            DispatchQueue.main.async {
+                guard !editor.isFocused, editor.handle?.owner?.isFirstResponder != true else { return }
+                editor.onFocusReleased()
             }
         }
 

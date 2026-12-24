@@ -111,6 +111,7 @@ private struct PcKeyCap: View {
             .onChange(of: touching) { down in
                 if !down { release() }
             }
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in release() }
             .onDisappear { release() }
             .accessibilityElement()
             .accessibilityLabel(key.spoken ?? key.label(shifted: shifted))

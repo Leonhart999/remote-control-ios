@@ -7,6 +7,7 @@ final class RelativeMouseInput {
     private let bridge = RcBridge.shared
     private var motion = RelativeMouseMotion()
     private var scroll = RelativeMouseMotion()
+    private let sessionToken: UInt64
     private var held = Set<Int>()
     private var running = true
     private let acceptsInput: () -> Bool
@@ -14,6 +15,7 @@ final class RelativeMouseInput {
 
     init?(mouse: GCMouse, onInteraction: @escaping () -> Void, acceptsInput: @escaping () -> Bool) {
         guard let input = mouse.mouseInput else { return nil }
+        sessionToken = RcBridge.shared.model?.sessionGeneration ?? 0
         self.input = input
         self.acceptsInput = acceptsInput
         self.onInteraction = onInteraction
@@ -43,6 +45,22 @@ final class RelativeMouseInput {
                     self.bridge.mouseButton(index, down: pressed)
                 }
             }
+        }
+    }
+
+    deinit {
+        let buttons = held.sorted()
+        guard !buttons.isEmpty else { return }
+        let token = sessionToken
+        let release: @MainActor () -> Void = {
+            let bridge = RcBridge.shared
+            guard bridge.model?.matchesSessionToken(token) == true else { return }
+            for button in buttons { bridge.mouseButton(button, down: false) }
+        }
+        if Thread.isMainThread {
+            MainActor.assumeIsolated { release() }
+        } else {
+            Task { @MainActor in release() }
         }
     }
 

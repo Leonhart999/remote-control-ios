@@ -63,6 +63,7 @@ struct PanWheel: View {
         .onChange(of: dragging) { active in
             if !active { release() }
         }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in release() }
         .onDisappear { driver.stop() }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("移动轮盘")

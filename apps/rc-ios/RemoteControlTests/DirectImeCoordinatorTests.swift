@@ -55,6 +55,34 @@ final class DirectImeCoordinatorTests: XCTestCase {
     }
 
     @MainActor
+    func testRetiredFieldReleasesFocusButNotAnotherFieldsFocus() async {
+        let handle = DraftFieldHandle()
+        var focused = true
+        var releases = 0
+        let editor = DraftTextField(
+            placeholder: "", direct: DirectIme(session: 2, epoch: 1), currentDirect: { nil },
+            onDirectCommit: { _ in XCTFail() }, text: .constant(""),
+            isFocused: Binding(get: { focused }, set: { focused = $0 }),
+            isComposing: .constant(true), modifierActive: { false }, onModifierText: { _ in XCTFail() },
+            onEmptyBackspace: { XCTFail() }, onSubmit: { XCTFail() },
+            onFocusReleased: { releases += 1 }, handle: handle
+        )
+        let delegate = editor.makeCoordinator()
+        let old = UITextField()
+        let replacement = Field()
+        handle.owner = replacement
+        delegate.textFieldDidEndEditing(old)
+        XCTAssertTrue(focused)
+        handle.owner = old
+        delegate.textFieldDidEndEditing(old)
+        XCTAssertFalse(focused)
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+        XCTAssertEqual(releases, 1)
+    }
+
+    @MainActor
     func testDraftNeverUsesDirectCommit() {
         var draft = "unsent"
         let editor = DraftTextField(

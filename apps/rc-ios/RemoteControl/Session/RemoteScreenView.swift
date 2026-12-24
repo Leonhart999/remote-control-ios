@@ -1571,6 +1571,11 @@ final class RemoteScreenView: UIView {
     /// Windows hosts only: a lone Cmd is the Start menu (see `pendingWin`).
     private var holdsBackWin: Bool { model?.hostMac != true }
 
+    override func willMove(toWindow newWindow: UIWindow?) {
+        if newWindow == nil { cancelNativeFingers() }
+        super.willMove(toWindow: newWindow)
+    }
+
     override func didMoveToWindow() {
         super.didMoveToWindow()
         if window != nil {
