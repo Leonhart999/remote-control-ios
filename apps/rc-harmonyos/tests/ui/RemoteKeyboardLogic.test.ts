@@ -490,6 +490,11 @@ test('ui/RemoteKeyboardLogicTest.metaChordIsDivertedOnlyUntilEveryKeyIsUp', () =
   // Pressed before the interceptor was removed: still the user's key.
   assert.equal(capture.onDivertedKey(2017, true), true);
   assert.deepEqual(calls, [true, false]);
+  // A second Meta down queued before removal re-arms interception for the next chord.
+  assert.equal(capture.onDivertedKey(2076, true), true);
+  assert.deepEqual(calls, [true, false, true]);
+  assert.equal(capture.onDivertedKey(2076, false), true);
+  assert.deepEqual(calls, [true, false, true, false]);
 });
 
 test('ui/RemoteKeyboardLogicTest.metaReleasedThroughNormalDispatchAlsoStopsDiverting', () => {
@@ -509,6 +514,8 @@ test('ui/RemoteKeyboardLogicTest.losingTheDesktopStopsDivertingAndDropsQueuedKey
   capture.cancel();
   assert.deepEqual(calls, [true, false]);
   assert.equal(capture.onDivertedKey(2019, true), false);
+  assert.equal(capture.onDivertedKey(2076, true), false);
+  assert.deepEqual(calls, [true, false]);
   capture.onDispatchedKey(2077, true);
   assert.equal(capture.onDivertedKey(2019, true), true);
   assert.deepEqual(calls, [true, false, true]);

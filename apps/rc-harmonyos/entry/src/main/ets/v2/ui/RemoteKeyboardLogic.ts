@@ -947,13 +947,7 @@ export class MetaKeyCapture {
     if (!down) {
       this.release(keyCode);
     } else if (isMetaKeyCode(keyCode)) {
-      if (!this.active) {
-        this.active = this.intercept(true);
-      }
-      if (this.active) {
-        this.accepting = true;
-        this.held.add(keyCode);
-      }
+      this.start(keyCode);
     }
   }
 
@@ -966,6 +960,8 @@ export class MetaKeyCapture {
       this.release(keyCode);
     } else if (this.active) {
       this.held.add(keyCode);
+    } else if (isMetaKeyCode(keyCode)) {
+      this.start(keyCode);
     }
     return true;
   }
@@ -974,6 +970,16 @@ export class MetaKeyCapture {
   cancel(): void {
     this.accepting = false;
     this.stop();
+  }
+
+  private start(keyCode: number): void {
+    if (!this.active) {
+      this.active = this.intercept(true);
+    }
+    if (this.active) {
+      this.accepting = true;
+      this.held.add(keyCode);
+    }
   }
 
   private release(keyCode: number): void {
