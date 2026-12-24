@@ -742,8 +742,8 @@ impl PermissionGuide {
                     ui.add_space(10.0);
                     ui.label(
                         RichText::new(tr(
-                            "列表中没有 Remote Control 时，在系统设置里点「+」添加访达中选中的应用；已开启仍无效请重启应用，或重置对应权限。",
-                            "If Remote Control isn’t listed, click + in System Settings to add the app shown in Finder. Already enabled? Reopen the app, or reset below.",
+                            "列表中没有 Remote Control 时，点「在访达中显示」并在系统设置里点「+」添加；开关已开启但仍无效，请先完全退出并重开；若刚更新或更换过版本，请在系统设置里选中旧的 Remote Control 点「-」删除后重新添加。",
+                            "If Remote Control isn’t listed, click Show in Finder and add it with + in System Settings. Already enabled? Quit and reopen the app; after an update or reinstall, select the old Remote Control entry, remove it with −, and add it again.",
                         ))
                         .font(font(12.0))
                         .color(c.text2),
