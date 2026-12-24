@@ -920,6 +920,103 @@ export function desktopKeyRoute(device: InputDeviceCaps | undefined, keyboardSou
   return DesktopKeyRoute.Local;
 }
 
+const OHOS_KEYCODE_META_LEFT: number = 2076;
+const OHOS_KEYCODE_META_RIGHT: number = 2077;
+
+export function isMetaKeyCode(keyCode: number): boolean {
+  return keyCode === OHOS_KEYCODE_META_LEFT || keyCode === OHOS_KEYCODE_META_RIGHT;
+}
+
+/**
+ * HarmonyOS handles Meta shortcuts (Meta+C, Meta+Tab, Meta+Space...) before the focused app sees them.
+ * This diverts all keys to the app from Meta down until every key is up again, and only then, because
+ * volume, power and input-method keys do not reach the system while keys are diverted.
+ */
+export class MetaKeyCapture {
+  private readonly intercept: (on: boolean) => boolean;
+  private readonly held: Set<number> = new Set<number>();
+  private active: boolean = false;
+  private accepting: boolean = false;
+
+  constructor(intercept: (on: boolean) => boolean) {
+    this.intercept = intercept;
+  }
+
+  /** A key that came through normal dispatch: Meta down starts diverting, and any key-up counts as released. */
+  onDispatchedKey(keyCode: number, down: boolean): void {
+    if (!down) {
+      this.release(keyCode);
+    } else if (isMetaKeyCode(keyCode)) {
+      this.start(keyCode);
+    }
+  }
+
+  /** Whether to send a diverted key. A key typed just after the chord may still arrive here and counts. */
+  onDivertedKey(keyCode: number, down: boolean): boolean {
+    if (!this.accepting) {
+      return false;
+    }
+    if (!down) {
+      this.release(keyCode);
+    } else if (this.active) {
+      this.held.add(keyCode);
+    } else if (isMetaKeyCode(keyCode)) {
+      this.start(keyCode);
+    }
+    return true;
+  }
+
+  /** The desktop lost the keyboard: stop now, and drop diverted keys still in the queue. */
+  cancel(): void {
+    this.accepting = false;
+    this.stop();
+  }
+
+  private start(keyCode: number): void {
+    if (!this.active) {
+      this.active = this.intercept(true);
+    }
+    if (this.active) {
+      this.accepting = true;
+      this.held.add(keyCode);
+    }
+  }
+
+  private release(keyCode: number): void {
+    if (this.held.delete(keyCode) && this.held.size === 0) {
+      this.stop();
+    }
+  }
+
+  private stop(): void {
+    this.held.clear();
+    if (this.active) {
+      // If the system refuses, keys keep arriving here only, so go on sending them: the next key-up or
+      // cancel() tries again.
+      this.active = !this.intercept(false);
+    }
+  }
+}
+
+/**
+ * A Mac host reads PC scans by function: Ctrl is Command and Win is Control. Swapping the two gives a
+ * hardware keyboard its physical Mac layout: Meta is Command and Ctrl stays Control.
+ */
+export function macPhysicalScan(scan: number): number {
+  switch (scan) {
+    case Scan.CTRL:
+      return Scan.WIN;
+    case 0xE01D:
+      return 0xE05C;
+    case Scan.WIN:
+      return Scan.CTRL;
+    case 0xE05C:
+      return 0xE01D;
+    default:
+      return scan;
+  }
+}
+
 export function shouldHandleMouseBackKey(scanCode: number, keyboardType: number): boolean {
   return scanCode !== 1 && keyboardType !== OhosKeyboardType.Alphabetic;
 }

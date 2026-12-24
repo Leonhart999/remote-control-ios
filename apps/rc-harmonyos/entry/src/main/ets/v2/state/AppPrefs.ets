@@ -323,13 +323,11 @@ export class AppPrefsStore implements EasyTierStorage {
       const rawRes: preferences.ValueType = store.getSync(`${prefix}res`, 0);
       const rawFps: preferences.ValueType = store.getSync(`${prefix}fps`, 0);
       const rawMbps: preferences.ValueType = store.getSync(`${prefix}mbps`, 0);
-      const rawYuv444: preferences.ValueType = store.getSync(`${prefix}yuv444`, false);
       const rawRelayOnly: preferences.ValueType = store.getSync(`${prefix}relay_only`, false);
       return sanitizeQualityPrefs(
         typeof rawRes === 'number' ? rawRes : 0,
         typeof rawFps === 'number' ? rawFps : 0,
         typeof rawMbps === 'number' ? rawMbps : 0,
-        typeof rawYuv444 === 'boolean' ? rawYuv444 : false,
         typeof rawRelayOnly === 'boolean' ? rawRelayOnly : false,
         showHud,
       );
@@ -352,7 +350,6 @@ export class AppPrefsStore implements EasyTierStorage {
       store.putSync(`${prefix}res`, quality.resPreset);
       store.putSync(`${prefix}fps`, quality.fpsPreset);
       store.putSync(`${prefix}mbps`, quality.mbpsPreset);
-      store.putSync(`${prefix}yuv444`, quality.yuv444);
       store.putSync(`${prefix}relay_only`, quality.relayOnly);
       store.flush().catch(() => {
         hilog.warn(LOG_DOMAIN, LOG_TAG, '%{public}s', 'Failed to flush device quality preferences.');

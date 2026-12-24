@@ -145,6 +145,7 @@ export type ParsedNativeEvent =
   | { readonly kind: 'cursorMeta'; readonly sessionToken: number; readonly cursorKind: number }
   | { readonly kind: 'cursorPos'; readonly sessionToken: number; readonly visible: boolean; readonly x: number; readonly y: number }
   | { readonly kind: 'imeTarget'; readonly sessionToken: number; readonly seq: number; readonly field: number }
+  | { readonly kind: 'systemKey'; readonly sessionToken: number; readonly keyCode: number; readonly down: boolean }
   | { readonly kind: 'relativeMouse'; readonly sessionToken: number; readonly active: boolean }
   | { readonly kind: 'touchCapability'; readonly sessionToken: number; readonly supported: boolean }
   | { readonly kind: 'hostMac'; readonly sessionToken: number; readonly mac: boolean }
@@ -653,6 +654,13 @@ export function parseNativeEvent(rawJson: string): ParsedNativeEvent | null {
         sessionToken,
         seq: Math.trunc(readNumber(ev, 'seq', 0)),
         field: Math.trunc(readNumber(ev, 'field', 0)),
+      };
+    case 'systemKey':
+      return {
+        kind: 'systemKey',
+        sessionToken,
+        keyCode: Math.trunc(readNumber(ev, 'keyCode', 0)),
+        down: readBool(ev, 'down', false),
       };
     case 'relativeMouse':
       return {

@@ -6,4 +6,5 @@ target_compile_options(entry PRIVATE -O2 -fexceptions)
 target_link_options(entry PRIVATE -Wl,--exclude-libs,ALL -Wl,--no-undefined)
 target_link_libraries(entry PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../../../build-native/${OHOS_ARCH}/librc_core.a"
     libace_napi.z.so libhilog_ndk.z.so libnative_window.so libnative_media_codecbase.so
-    libnative_media_core.so libnative_media_vdec.so libohaudio.so dl m)
+    libnative_media_core.so libnative_media_vdec.so libohaudio.so
+    libohinput.so libability_access_control.so dl m)

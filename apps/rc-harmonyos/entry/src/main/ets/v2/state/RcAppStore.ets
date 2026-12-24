@@ -527,6 +527,7 @@ export class RcAppStore {
   private kbmStore: VirtualKbmStore | null = null;
   private gamepadController: GamepadController | null = null;
   private imeTargetListener: ((seq: number, field: number) => void) | null = null;
+  private systemKeyListener: ((keyCode: number, down: boolean) => void) | null = null;
   private virtualRumbleListener: ((largeMotor: number, smallMotor: number) => void) | null = null;
   private stopVirtualRumbleListener: (() => void) | null = null;
 
@@ -551,6 +552,10 @@ export class RcAppStore {
 
   setImeTargetListener(listener: ((seq: number, field: number) => void) | null): void {
     this.imeTargetListener = listener;
+  }
+
+  setSystemKeyListener(listener: ((keyCode: number, down: boolean) => void) | null): void {
+    this.systemKeyListener = listener;
   }
 
   setVirtualRumbleListeners(
@@ -1012,6 +1017,12 @@ export class RcAppStore {
         }
         break;
       }
+      case 'systemKey': {
+        if (this.systemKeyListener !== null) {
+          this.systemKeyListener(ev.keyCode, ev.down);
+        }
+        break;
+      }
       case 'relativeMouse': {
         this.remoteRelativeMouse = ev.active;
         break;
@@ -1082,7 +1093,6 @@ export class RcAppStore {
             resPreset: this.quality.resPreset,
             fpsPreset: this.quality.fpsPreset,
             mbpsPreset: this.quality.mbpsPreset,
-            yuv444: this.quality.yuv444,
             relayOnly: ev.relayOnly,
             showStatsHud: this.quality.showStatsHud,
           });
@@ -1714,7 +1724,6 @@ export class RcAppStore {
       resPreset: this.quality.resPreset,
       fpsPreset: this.quality.fpsPreset,
       mbpsPreset: this.quality.mbpsPreset,
-      yuv444: this.quality.yuv444,
       relayOnly,
       showStatsHud: this.quality.showStatsHud,
     });
@@ -1730,7 +1739,6 @@ export class RcAppStore {
       resPreset: this.quality.resPreset,
       fpsPreset: this.quality.fpsPreset,
       mbpsPreset: this.quality.mbpsPreset,
-      yuv444: this.quality.yuv444,
       relayOnly: this.quality.relayOnly,
       showStatsHud: show,
     });
@@ -1749,7 +1757,8 @@ export class RcAppStore {
     const autoFps: boolean = q.fpsPreset === 0;
     const fps: number = autoFps ? Math.min(spec.hz, 60) : q.fpsPreset;
     const kbps: number = q.mbpsPreset > 0 ? q.mbpsPreset * 1000 : 0;
-    RcNative.setQuality(fitW, fitH, shortSide, fps, kbps, q.yuv444, autoFps);
+    // Never ask for 4:4:4: this client does not advertise CAN_HEVC444, so the host would ignore it.
+    RcNative.setQuality(fitW, fitH, shortSide, fps, kbps, false, autoFps);
   }
 
   setAudioEnabled(enabled: boolean): void {
@@ -1902,6 +1911,14 @@ export class RcAppStore {
 
   sendKey(scan: number, down: boolean): void {
     RcNative.sendKey(Math.trunc(scan), down);
+  }
+
+  canInterceptKeys(): boolean {
+    return RcNative.canInterceptKeys();
+  }
+
+  setKeyIntercept(on: boolean): boolean {
+    return RcNative.setKeyIntercept(on);
   }
 
   sendText(text: string): void {

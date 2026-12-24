@@ -151,6 +151,9 @@ export function sendGamepadState(
 ): void;
 export function sendWheel(delta: number, horizontal: boolean): void;
 export function sendKey(scan: number, down: boolean): void;
+// Diverted keys arrive as `systemKey` events; needs ohos.permission.INTERCEPT_INPUT_EVENT.
+export function canInterceptKeys(): boolean;
+export function setKeyIntercept(on: boolean): boolean;
 export function sendText(text: string): void;
 export function imeTapUp(token: number, seq: number): void;
 export function imeProbe(sessionId: number, seq: number, x: number, y: number): void;

@@ -1,5 +1,5 @@
 import { displaySync } from '@kit.ArkGraphics2D';
-import { UIContext } from '@kit.ArkUI';
+import { ColorMetrics, LengthMetrics, UIContext } from '@kit.ArkUI';
 import { deviceInfo } from '@kit.BasicServicesKit';
 import { ExternalMouseController } from '../input/ExternalMouseController';
 import { GameMouseCapture } from '../input/GameMouseCapture';
@@ -1994,7 +1994,18 @@ export struct FullscreenGestures {
   }
 
   build(): void {
-    Stack()
+    Stack() {
+      // ArkUI treats a container without a focusable child as unfocusable even with .focusable(true), and
+      // requestFocus() then silently does nothing. This inert leaf holds focus; its keys bubble to the root.
+      Text('')
+        .width(1)
+        .height(1)
+        .focusable(true)
+        .defaultFocus(true)
+        .focusBox({ strokeWidth: LengthMetrics.px(0), strokeColor: ColorMetrics.rgba(0, 0, 0, 0) })
+        .hitTestBehavior(HitTestMode.None)
+        .accessibilityLevel('no')
+    }
       .id(this.focusId)
       .width('100%')
       .height('100%')

@@ -86,7 +86,7 @@ import {
   OnboardingStore,
   VirtualGamepadTutorialOverlay,
 } from './OnboardingGuide';
-import { dispatchDesktopKey, RemoteDirectImeSink } from './RemoteKeyboard';
+import { dispatchDesktopKey, harmonyKeyCodeToScan, RemoteDirectImeSink } from './RemoteKeyboard';
 import {
   clampMorphWidthPct,
   DEFAULT_MORPH_WIDTH_PCT,
@@ -95,6 +95,8 @@ import {
   InputDevices,
   KbTab,
   KeyBarModState,
+  macPhysicalScan,
+  MetaKeyCapture,
   ModifierStateMachine,
   MORPH_DRAFT_SENTINEL,
   MORPH_PREFS_NAME,
@@ -405,6 +407,14 @@ export struct FullscreenScreen {
   private mounted: boolean = false;
   private focusPending: boolean = false;
   private readonly autoIme: AutoIme = new AutoIme();
+  /** Without the interception permission the system keeps Meta shortcuts, so Ctrl stays Command on a Mac host. */
+  private readonly canInterceptKeys: boolean = this.store.canInterceptKeys();
+  private readonly metaCapture: MetaKeyCapture =
+    new MetaKeyCapture((on: boolean): boolean => this.store.setKeyIntercept(on));
+  /** Hardware keys held on the remote, by scan, with the scan sent for them. */
+  private readonly sentScans: Map<number, number> = new Map<number, number>();
+  /** The keyboard whose keys were sent last. Diverted keys carry no device, but follow a Meta that does. */
+  private keyboardId: number = -1;
   private readonly hapticsPlayer: VirtualKbmHapticsPlayer = new VirtualKbmHapticsPlayer();
   private readonly kbmScheduler: TimerBackedKbmScheduler = new TimerBackedKbmScheduler();
   private readonly claimedGamepadTouchIds: Set<number> = new Set<number>();
@@ -713,6 +723,17 @@ export struct FullscreenScreen {
     }
   }
 
+  @Monitor('inputDevices')
+  onInputDevicesChanged(): void {
+    if (this.inputDevices.has(this.keyboardId)) {
+      return;
+    }
+    // An unplugged keyboard never sends the key-ups that would end the capture and release the remote keys.
+    this.metaCapture.cancel();
+    this.sentScans.forEach((sent: number): void => this.store.sendKey(sent, false));
+    this.sentScans.clear();
+  }
+
   @Monitor('desktopOwnsKeys')
   onDesktopOwnerChanged(): void {
     if (this.desktopOwnsKeys) {
@@ -750,6 +771,7 @@ export struct FullscreenScreen {
     this.loadMorphPrefs();
     this.loadGamepadLayout(this.isPortrait);
     this.registerImeTargetListener();
+    this.store.setSystemKeyListener((keyCode: number, down: boolean): void => this.handleDivertedKey(keyCode, down));
     this.onRegisterBackHandler((): boolean => this.handleBackPress());
     this.syncKbmRuntime();
     this.syncVirtualRumbleListeners();
@@ -765,6 +787,8 @@ export struct FullscreenScreen {
     this.mounted = false;
     this.onRegisterBackHandler(null);
     this.store.setImeTargetListener(null);
+    this.metaCapture.cancel();
+    this.store.setSystemKeyListener(null);
     this.store.setVirtualRumbleListeners(null, null);
     this.stopVirtualGamepadRumble();
     this.clearTimers();
@@ -965,6 +989,7 @@ export struct FullscreenScreen {
   }
 
   private releaseAllInputs(): void {
+    this.sentScans.clear();
     this.gesturesController.cancelActiveGestures();
     this.gesturesController.releaseExternalMouseButtons();
     if (this.modMachine !== null) {
@@ -1279,12 +1304,41 @@ export struct FullscreenScreen {
     if (!this.desktopOwnsKeys) {
       return false;
     }
-    return dispatchDesktopKey(event, this.inputDevices,
-      (scan: number, down: boolean): void => this.store.sendKey(scan, down),
+    const sent = dispatchDesktopKey(event, this.inputDevices,
+      (scan: number, down: boolean): void => {
+        this.keyboardId = event.deviceId;
+        this.sendHardwareKey(scan, down);
+      },
       (id: number, button: number, down: boolean): boolean => {
         const gamepad = this.store.getGamepadController();
         return gamepad !== null && gamepad.onRoutedKey(id, button, down);
       });
+    if (sent && this.canInterceptKeys) {
+      this.metaCapture.onDispatchedKey(event.keyCode, event.type === KeyType.Down);
+    }
+    return sent;
+  }
+
+  /** A key the system would otherwise have taken as part of a Meta shortcut. */
+  private handleDivertedKey(keyCode: number, down: boolean): void {
+    if (this.metaCapture.onDivertedKey(keyCode, down) && this.desktopOwnsKeys) {
+      const scan = harmonyKeyCodeToScan(keyCode);
+      if (scan !== 0) {
+        this.sendHardwareKey(scan, down);
+      }
+    }
+  }
+
+  private sendHardwareKey(scan: number, down: boolean): void {
+    // hostMac can arrive while a key is held: its key-up must carry the scan of its key-down.
+    const sent = this.sentScans.get(scan) ??
+      (this.canInterceptKeys && this.store.hostMac ? macPhysicalScan(scan) : scan);
+    if (down) {
+      this.sentScans.set(scan, sent);
+    } else {
+      this.sentScans.delete(scan);
+    }
+    this.store.sendKey(sent, down);
   }
 
   private openInputBar(mode: MorphImeMode): void {
@@ -2018,6 +2072,8 @@ export struct FullscreenScreen {
           this.triggerRipple(pos, isRight);
         },
         onReleaseAllKeys: (): void => {
+          this.metaCapture.cancel();
+          this.sentScans.clear();
           if (this.modMachine !== null) {
             this.modMachine.releaseAll();
             this.refreshModStatesSnapshot();

@@ -682,14 +682,12 @@ export struct FullscreenControlCenter {
     resPreset?: number,
     fpsPreset?: number,
     mbpsPreset?: number,
-    yuv444?: boolean,
   ): void {
     this.onUpdateQuality(
       new QualityPrefs({
         resPreset: resPreset !== undefined ? resPreset : this.quality.resPreset,
         fpsPreset: fpsPreset !== undefined ? fpsPreset : this.quality.fpsPreset,
         mbpsPreset: mbpsPreset !== undefined ? mbpsPreset : this.quality.mbpsPreset,
-        yuv444: yuv444 !== undefined ? yuv444 : this.quality.yuv444,
         relayOnly: this.quality.relayOnly,
         showStatsHud: this.quality.showStatsHud,
       }),
@@ -1173,7 +1171,7 @@ export struct FullscreenControlCenter {
               { key: '720', label: '720p' },
             ],
             selectedKey: `${this.quality.resPreset}`,
-            onSelect: (k: string) => this.updateQualityPatch(Number(k), undefined, undefined, undefined),
+            onSelect: (k: string) => this.updateQualityPatch(Number(k), undefined, undefined),
             onHaptic: () => this.onHaptic(),
           })
 
@@ -1188,7 +1186,7 @@ export struct FullscreenControlCenter {
               { key: '144', label: '144' },
             ],
             selectedKey: `${this.quality.fpsPreset}`,
-            onSelect: (k: string) => this.updateQualityPatch(undefined, Number(k), undefined, undefined),
+            onSelect: (k: string) => this.updateQualityPatch(undefined, Number(k), undefined),
             onHaptic: () => this.onHaptic(),
           })
 
@@ -1204,18 +1202,7 @@ export struct FullscreenControlCenter {
               { key: '80', label: '80M' },
             ],
             selectedKey: `${this.quality.mbpsPreset}`,
-            onSelect: (k: string) => this.updateQualityPatch(undefined, undefined, Number(k), undefined),
-            onHaptic: () => this.onHaptic(),
-          })
-
-          CcSectionLabel({ text: this.strings.fsChromaTitle })
-          CcSegmentedBar({
-            options: [
-              { key: '420', label: this.strings.fsChromaSave },
-              { key: '444', label: this.strings.fsChromaSharp },
-            ],
-            selectedKey: this.quality.yuv444 ? '444' : '420',
-            onSelect: (k: string) => this.updateQualityPatch(undefined, undefined, undefined, k === '444'),
+            onSelect: (k: string) => this.updateQualityPatch(undefined, undefined, Number(k)),
             onHaptic: () => this.onHaptic(),
           })
 

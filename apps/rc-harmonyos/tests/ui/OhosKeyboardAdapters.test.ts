@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { stripTypeScriptTypes } from 'node:module';
 import { runInNewContext } from 'node:vm';
 import { AutoIme } from '../../entry/src/main/ets/v2/ui/AutoIme';
-import { charToScan, desktopKeyRoute, DesktopKeyRoute, OhosKeyboardType, MORPH_DRAFT_SENTINEL, MorphImeMode, Scan } from '../../entry/src/main/ets/v2/ui/RemoteKeyboardLogic';
+import { charToScan, desktopKeyRoute, DesktopKeyRoute, macPhysicalScan, MetaKeyCapture, OhosKeyboardType, MORPH_DRAFT_SENTINEL, MorphImeMode, Scan } from '../../entry/src/main/ets/v2/ui/RemoteKeyboardLogic';
 
 // Run the production adapters without loading ArkUI components/decorated models in Node.
 // Only SDK event values and the outgoing endpoints are supplied by this boundary test.
@@ -89,12 +89,12 @@ function componentMethods(file: string, signatures: string[], bindings: object) 
 
 test('local owners never dispatch; hotplug resets pending/automatic IME but preserves manual Direct', () => {
   const screen = componentMethods('FullscreenScreen', ['get desktopOwnsKeys(', 'get isImeActive(',
-    'get isSheetCoveringDesktop(', 'private handleDesktopKey(', 'onTypingKeyboardChanged(',
-    'private resetAutoIme(', 'private closeAutoIme('], {
-    MorphImeMode, AppLayer: { Fullscreen: 2 }, dispatchDesktopKey: dispatch,
+    'get isSheetCoveringDesktop(', 'private handleDesktopKey(', 'private sendHardwareKey(',
+    'onTypingKeyboardChanged(', 'private resetAutoIme(', 'private closeAutoIme('], {
+    MorphImeMode, AppLayer: { Fullscreen: 2 }, dispatchDesktopKey: dispatch, KeyType, macPhysicalScan,
   });
   const sent: unknown[][] = [];
-  Object.assign(screen, { store: { layer: 2, sendKey: (...args: unknown[]) => sent.push(args) },
+  Object.assign(screen, { sentScans: new Map(), store: { layer: 2, sendKey: (...args: unknown[]) => sent.push(args) },
     env: { pageVisible: true }, isConnected: true, imeHeightVp: 0, autoIme: new AutoIme(),
     hasHardwareKeyboard: true, inputDevices: devices, recomputeImeLift() {} });
   const event = { deviceId: 0, keyCode: 2017, keySource: KeySource.Keyboard, type: KeyType.Up };
@@ -130,6 +130,87 @@ test('local owners never dispatch; hotplug resets pending/automatic IME but pres
   screen.morphImeMode = MorphImeMode.Direct;
   screen.onTypingKeyboardChanged();
   assert.equal(screen.morphImeMode, MorphImeMode.None);
+});
+
+const KEYBOARD = 5;
+const MOUSE = 6;
+const chordScans: Record<number, number> = { 2019: 0x2E, 2072: Scan.CTRL, 2076: Scan.WIN };
+
+function keyScreen(canInterceptKeys: boolean, hostMac: boolean) {
+  const screen = componentMethods('FullscreenScreen', ['private handleDesktopKey(', 'private handleDivertedKey(',
+    'private sendHardwareKey(', 'onInputDevicesChanged('], { KeyType, macPhysicalScan,
+    harmonyKeyCodeToScan: (code: number) => chordScans[code] ?? 0,
+    dispatchDesktopKey: (event: { keyCode: number; type: number }, _devices: unknown,
+      onKey: (scan: number, down: boolean) => void) => {
+      onKey(chordScans[event.keyCode], event.type === KeyType.Down);
+      return true;
+    } });
+  const sent: [number, boolean][] = [];
+  const calls: boolean[] = [];
+  Object.assign(screen, { canInterceptKeys, desktopOwnsKeys: true, inputDevices: new Map([[KEYBOARD, {}]]),
+    sentScans: new Map(), keyboardId: -1,
+    store: { hostMac, sendKey: (scan: number, down: boolean) => sent.push([scan, down]) },
+    metaCapture: new MetaKeyCapture((on: boolean) => { calls.push(on); return true; }) });
+  return { screen, sent, calls };
+}
+
+test('Meta chords divert to a Mac host as Command only when the app may intercept keys', () => {
+  for (const [canInterceptKeys, hostMac, meta, ctrl] of [
+    [true, true, Scan.CTRL, Scan.WIN],
+    [true, false, Scan.WIN, Scan.CTRL],
+    [false, true, Scan.WIN, Scan.CTRL],
+  ] as [boolean, boolean, number, number][]) {
+    const { screen, sent, calls } = keyScreen(canInterceptKeys, hostMac);
+    screen.handleDesktopKey({ keyCode: 2076, type: KeyType.Down });
+    if (canInterceptKeys) {
+      screen.handleDivertedKey(2019, true);
+      screen.handleDivertedKey(16, true); // volume has no scan
+      screen.handleDivertedKey(16, false);
+      screen.handleDivertedKey(2019, false);
+      screen.handleDivertedKey(2076, false);
+      assert.deepEqual(sent, [[meta, true], [0x2E, true], [0x2E, false], [meta, false]]);
+      assert.deepEqual(calls, [true, false]);
+    } else {
+      screen.handleDesktopKey({ keyCode: 2076, type: KeyType.Up });
+      assert.deepEqual(sent, [[meta, true], [meta, false]]);
+      assert.deepEqual(calls, []);
+    }
+    sent.length = 0;
+    screen.handleDesktopKey({ keyCode: 2072, type: KeyType.Down });
+    assert.deepEqual(sent, [[ctrl, true]]);
+  }
+});
+
+test('a key held while the host turns out to be a Mac is released with the scan it was pressed with', () => {
+  const { screen, sent } = keyScreen(true, false);
+  screen.handleDesktopKey({ keyCode: 2072, type: KeyType.Down });
+  (screen.store as { hostMac: boolean }).hostMac = true;
+  screen.handleDesktopKey({ keyCode: 2072, type: KeyType.Down }); // auto-repeat
+  screen.handleDesktopKey({ keyCode: 2072, type: KeyType.Up });
+  screen.handleDesktopKey({ keyCode: 2072, type: KeyType.Down });
+  assert.deepEqual(sent, [[Scan.CTRL, true], [Scan.CTRL, true], [Scan.CTRL, false], [Scan.WIN, true]]);
+});
+
+test('unplugging the keyboard mid-chord releases exactly the keys it held, once; other devices change nothing', () => {
+  const { screen, sent, calls } = keyScreen(true, true);
+  screen.onInputDevicesChanged();
+  assert.deepEqual(sent, []);
+  screen.handleDesktopKey({ keyCode: 2076, type: KeyType.Down, deviceId: KEYBOARD });
+  screen.handleDivertedKey(2019, true);
+  sent.length = 0;
+  for (const attached of [[KEYBOARD, MOUSE], [KEYBOARD]]) {
+    Object.assign(screen, { inputDevices: new Map(attached.map(id => [id, {}])) });
+    screen.onInputDevicesChanged();
+  }
+  assert.deepEqual(sent, []); // a mouse came and went while the chord was held
+  assert.deepEqual(calls, [true]);
+  Object.assign(screen, { inputDevices: new Map([[MOUSE, {}]]) });
+  screen.onInputDevicesChanged();
+  assert.deepEqual(sent, [[Scan.CTRL, false], [0x2E, false]]);
+  assert.deepEqual(calls, [true, false]);
+  screen.handleDivertedKey(2019, false); // still queued when the capture ended
+  screen.onInputDevicesChanged();
+  assert.equal(sent.length, 2);
 });
 
 test('Direct pre-IME handles only system Back; preview edits, accepted text and explicit submit use distinct paths', () => {

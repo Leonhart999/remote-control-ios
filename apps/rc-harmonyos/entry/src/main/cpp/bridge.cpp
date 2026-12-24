@@ -1,6 +1,8 @@
 #include "rc_ohos.h"
 #include "media.h"
+#include <accesstoken/ability_access_control.h>
 #include <hilog/log.h>
+#include <multimodalinput/oh_input_manager.h>
 #include <napi/native_api.h>
 #include <atomic>
 #include <cerrno>
@@ -370,6 +372,17 @@ void pasteImage(Args &a) {
     rc_ohos_send_clipboard(2,static_cast<const uint8_t*>(p),len);
 }
 
+// While intercepting, the focused app gets every key ahead of system shortcuts, and nothing else sees them.
+void interceptedKey(const Input_KeyEvent *event) {
+    push(object({{"type",json("systemKey")}, {"keyCode",json(OH_Input_GetKeyEventKeyCode(event))},
+        {"down",json(OH_Input_GetKeyEventAction(event)==KEY_ACTION_DOWN)}}));
+}
+bool interceptKeys(bool on) {
+    auto result=on ? OH_Input_AddKeyEventInterceptor(interceptedKey,nullptr) : OH_Input_RemoveKeyEventInterceptor();
+    if (result!=INPUT_SUCCESS) OH_LOG_Print(LOG_APP,LOG_WARN,0x5243,"RCKeys","key interceptor %{public}d: %{public}d",on,result);
+    return result==INPUT_SUCCESS || (on && result==INPUT_REPEAT_INTERCEPTOR);
+}
+
 napi_value connect(Args &a) {
     auto peer=a.s(0), display=a.s(10);
     auto w=a.i32(1), h=a.i32(2), fps=a.i32(3);
@@ -463,6 +476,8 @@ napi_value moduleInit(napi_env e,napi_value exports) {
         METHOD(sendGamepadState, (rc_ohos_send_gamepad_state(a.i32(0),a.i32(1),a.i32(2),a.i32(3),a.i32(4),a.i32(5),a.i32(6),a.i32(7),a.i32(8)),none(e))),
         METHOD(sendWheel, (rc_ohos_send_wheel(a.i32(0),a.b(1)),none(e))),
         METHOD(sendKey, (rc_ohos_send_key(a.i32(0),a.b(1)),none(e))),
+        METHOD(canInterceptKeys, boolean(e,OH_AT_CheckSelfPermission("ohos.permission.INTERCEPT_INPUT_EVENT"))),
+        METHOD(setKeyIntercept, boolean(e,interceptKeys(a.b(0)))),
         METHOD(sendText, (rc_ohos_send_text(a.s(0).c_str()),none(e))),
         METHOD(imeTapUp, (rc_ohos_ime_tap_up(a.token(0),a.token(1)),none(e))),
         METHOD(imeProbe, (rc_ohos_ime_probe(a.token(0),a.i32(1),a.d(2),a.d(3)),none(e))),
