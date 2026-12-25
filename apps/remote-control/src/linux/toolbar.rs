@@ -108,6 +108,7 @@ pub fn refresh() {
 
 static FILE_PEER: Mutex<Option<(iroh::EndpointId, crate::files::FileTransferHandle)>> = Mutex::new(None);
 static FILE_JOBS: Mutex<Vec<crate::files::TransferJobSnapshot>> = Mutex::new(Vec::new());
+static FILE_PICKER_ERR: Mutex<Option<String>> = Mutex::new(None);
 static OPEN_FILES_POPUP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub fn set_file_transfer(target: Option<(iroh::EndpointId, crate::files::FileTransferHandle)>) {
@@ -115,6 +116,7 @@ pub fn set_file_transfer(target: Option<(iroh::EndpointId, crate::files::FileTra
     *FILE_PEER.lock().unwrap() = target;
     if empty {
         FILE_JOBS.lock().unwrap().clear();
+        *FILE_PICKER_ERR.lock().unwrap() = None;
     }
     refresh();
 }
@@ -133,6 +135,54 @@ pub fn send_files(sources: Vec<std::path::PathBuf>) {
         OPEN_FILES_POPUP.store(true, std::sync::atomic::Ordering::Relaxed);
         refresh();
     }
+}
+
+fn pick_files_async() {
+    *FILE_PICKER_ERR.lock().unwrap() = None;
+    std::thread::spawn(|| {
+        // Matches `lobby::ui::card_files::pick` (private module): a file name can contain newlines but not a slash.
+        let output = match std::process::Command::new("zenity")
+            .args(["--file-selection", "--multiple", "--separator=//"])
+            .output()
+        {
+            Ok(o) => o,
+            Err(e) => {
+                crate::log!("files: zenity file picker failed: {e}");
+                *FILE_PICKER_ERR.lock().unwrap() = Some(
+                    tr("无法打开文件选择器（需安装 zenity），可直接拖入文件发送", "File picker unavailable (install zenity), or drop files here to send").into(),
+                );
+                refresh();
+                return;
+            }
+        };
+        if output.status.code() == Some(1) {
+            return;
+        }
+        if !output.status.success() {
+            crate::log!(
+                "files: zenity exited with {}: {}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            );
+            *FILE_PICKER_ERR.lock().unwrap() = Some(
+                tr("文件选择器启动失败，可直接拖入文件发送", "File picker failed; drop files here to send").into(),
+            );
+            refresh();
+            return;
+        }
+        let Ok(text) = std::str::from_utf8(&output.stdout) else {
+            crate::log!("files: zenity output was not valid UTF-8");
+            return;
+        };
+        let paths: Vec<std::path::PathBuf> = text
+            .strip_suffix('\n')
+            .unwrap_or(text)
+            .split("//")
+            .filter(|s| !s.is_empty())
+            .map(std::path::PathBuf::from)
+            .collect();
+        send_files(paths);
+    });
 }
 
 fn has_active_files() -> bool {
@@ -2178,8 +2228,28 @@ impl ToolbarUi {
         let jobs = FILE_JOBS.lock().unwrap().clone();
         let handle = FILE_PEER.lock().unwrap().as_ref().map(|(_, h)| h.clone());
 
-        ui.label(egui::RichText::new(tr("文件传输", "File transfer")).size(13.0).strong().color(pal.text));
-        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(tr("文件传输", "File transfer")).size(13.0).strong().color(pal.text));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let dir_btn = egui::Button::new(egui::RichText::new(tr("打开文件目录", "Open file folder")).size(12.0).color(pal.text))
+                    .corner_radius(egui::CornerRadius::same(12));
+                if ui.add_enabled(window::input(), dir_btn).clicked() {
+                    window::send_ctrl(Msg::OpenFileTransferDir);
+                }
+                let send_btn = egui::Button::new(egui::RichText::new(tr("发送文件", "Send files")).size(12.0).color(pal.text))
+                    .corner_radius(egui::CornerRadius::same(12));
+                if ui.add_enabled(handle.is_some(), send_btn).clicked() {
+                    pick_files_async();
+                }
+            });
+        });
+        ui.separator();
+        if let Some(err) = FILE_PICKER_ERR.lock().unwrap().clone() {
+            error_banner(ui, &err, pal, false, || {
+                *FILE_PICKER_ERR.lock().unwrap() = None;
+            });
+            ui.add_space(4.0);
+        }
         if jobs.is_empty() {
             ui.label(
                 egui::RichText::new(tr("拖入文件到此窗口即可发送", "Drop files onto this window to send"))

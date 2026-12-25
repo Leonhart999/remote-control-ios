@@ -129,9 +129,7 @@ final class FileTransfers: ObservableObject {
             return false
         }
         let failure = model.tr("未能发送文字", "Couldn't send text.")
-        guard post(bridge.sendText, ["peer": peer, "text": text], failure: failure, model: model) else { return false }
-        model.showToast(model.tr("已发送文字", "Text sent"))
-        return true
+        return post(bridge.sendText, ["peer": peer, "text": text], failure: failure, model: model)
     }
 
     func send(to peer: String, urls: [URL] = [], photos: [PhotosPickerItem] = [], model: AppModel) {

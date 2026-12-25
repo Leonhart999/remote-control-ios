@@ -335,12 +335,15 @@ impl Engine {
                 ensure_peer_online(&self.inner, peer)?;
                 let inner = self.inner.clone();
                 self.rt.handle().spawn(async move {
-                    if let Err(e) = async {
+                    let result = async {
                         let conn = dial_file_peer(&inner, peer, true).await?;
                         send_text(&conn, &text).await
-                    }.await {
-                        tracing::warn!(peer = %peer.fmt_short(), "file send_text failed: {e:#}");
-                    }
+                    }.await;
+                    let message = match result {
+                        Ok(()) => tr("已发送文字", "Text sent").to_owned(),
+                        Err(e) => format!("{}: {}", tr("文字未发送", "Text not sent"), text_send_error(&e)),
+                    };
+                    inner.cb.on_notice(0, &message);
                 });
                 Ok(())
             }
@@ -350,6 +353,19 @@ impl Engine {
             }
         }
     }
+}
+
+fn text_send_error(error: &anyhow::Error) -> String {
+    if let Some(iroh::endpoint::ConnectionError::ApplicationClosed(close)) =
+        error.root_cause().downcast_ref::<iroh::endpoint::ConnectionError>()
+    {
+        return match u32::try_from(close.error_code.into_inner()).ok() {
+            Some(rc_proto::proto::CLOSE_DENIED) => tr("对方未接受文字", "The recipient did not accept the text.").to_owned(),
+            Some(rc_proto::proto::CLOSE_LOCKED) => tr("对方锁屏了", "Remote PC is locked").to_owned(),
+            _ => tr("对方已关闭连接", "The recipient closed the connection").to_owned(),
+        };
+    }
+    format!("{error:#}")
 }
 
 async fn dial_file_peer(inner: &Arc<Inner>, peer: EndpointId, text: bool) -> Result<Connection> {
@@ -551,6 +567,63 @@ mod tests {
         let text_json = json!({ "peer": peer.to_string(), "text": too_long }).to_string();
         assert!(eng.file_operation(Operation::SendText, &text_json).unwrap_err().to_string().contains("64 KiB"));
         let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn text_send_waits_for_receipt_and_reports_rejection() -> Result<()> {
+        use rc_proto::files::{WireMsg, decode_msg, encode_msg};
+
+        let dir = std::env::temp_dir().join(format!("rc-text-result-{}", new_job_id()));
+        let (events, mut inbox) = mpsc::unbounded_channel();
+        let eng = Engine {
+            rt: tokio::runtime::Builder::new_current_thread().enable_all().build()?,
+            inner: super::super::keep_tests::offline_inner_with_file_events(&dir, Some(events)),
+        };
+        eng.rt.block_on(async {
+            let bind = || Endpoint::builder(Minimal).relay_mode(RelayMode::Disabled)
+                .clear_ip_transports().bind_addr("127.0.0.1:0").unwrap()
+                .alpns(vec![FILES_ALPN.to_vec()]).bind();
+            let (mobile, peer) = tokio::try_join!(bind(), bind())?;
+            let addr = peer.bound_sockets()[0];
+            let (presence, _peer_presence) = tokio::join!(
+                mobile.connect(EndpointAddr::new(peer.id()).with_ip_addr(addr), FILES_ALPN),
+                async { peer.accept().await.unwrap().await.unwrap() },
+            );
+            let mut state = PeerState::new();
+            state.conn = Some(presence?);
+            state.status = PeerStatus::Online { rtt_ms: 1, path: super::super::PathKind::Direct };
+            state.lan = Some((addr, Instant::now()));
+            eng.inner.peers.lock().unwrap().insert(peer.id(), state);
+            *eng.inner.endpoint.lock().unwrap() = Some(mobile.clone());
+
+            let failed = tr("文字未发送", "Text not sent");
+            for (reply, expected) in [
+                (Some(WireMsg::BatchDone), tr("已发送文字", "Text sent").to_owned()),
+                (Some(WireMsg::Error { message: "declined".into() }), format!("{failed}: declined")),
+                (None, format!("{failed}: {}", tr("对方未接受文字", "The recipient did not accept the text."))),
+            ] {
+                let operation = json!({ "peer": peer.id().to_string(), "text": "test" });
+                eng.file_operation(Operation::SendText, &operation.to_string())?;
+                let conn = timeout(Duration::from_secs(5), peer.accept()).await?.unwrap().await?;
+                assert_eq!(rc_net::net::read_file_identity(&conn).await?, "text:");
+                let (mut send, mut recv) = conn.accept_bi().await?;
+                let bytes = recv.read_to_end(128).await?;
+                assert_eq!(decode_msg(&bytes[4..])?, WireMsg::TextPush { text: "test".into() });
+                assert!(matches!(inbox.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+                if let Some(reply) = reply {
+                    send.write_all(&encode_msg(&reply)?).await?;
+                    send.finish()?;
+                } else {
+                    conn.close(rc_proto::proto::CLOSE_DENIED.into(), b"text unavailable");
+                }
+                assert_eq!(timeout(Duration::from_secs(5), inbox.recv()).await?, Some(("notice", expected)));
+            }
+            mobile.close().await;
+            peer.close().await;
+            anyhow::Ok(())
+        })?;
+        std::fs::remove_dir_all(dir)?;
         Ok(())
     }
 

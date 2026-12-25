@@ -2558,6 +2558,12 @@ impl Engine {
         }
     }
 
+    pub fn open_file_transfer_dir(&self) {
+        if let Some(s) = self.inner.session.lock().unwrap().as_ref() {
+            s.send(Msg::OpenFileTransferDir);
+        }
+    }
+
     pub fn send_clipboard(&self, format: u8, data: Vec<u8>) {
         if !rc_viewer::clipboard::validate_payload(format, data.len()) {
             return;
@@ -5460,7 +5466,9 @@ mod keep_tests {
             fn on_window_thumb(&self, _: u64, _: u64, _: &[u8]) {}
             fn on_stats(&self, _: u64, _: i32, _: i32, _: i32, _: &str) {}
             fn on_hint(&self, _: u64, _: i32, _: &str) {}
-            fn on_notice(&self, _: u64, _: &str) {}
+            fn on_notice(&self, token: u64, message: &str) {
+                if token == 0 && let Some(tx) = &self.0 { let _ = tx.send(("notice", message.to_owned())); }
+            }
             fn on_cursor_shape(&self, _: u64, _: i32, _: i32, _: i32, _: i32, _: i32, _: i32, _: i32, _: &[u8]) {}
             fn on_cursor_use(&self, _: u64, _: i32) {}
             fn on_cursor_hidden(&self, _: u64) {}

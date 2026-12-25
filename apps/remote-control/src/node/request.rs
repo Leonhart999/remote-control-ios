@@ -6,12 +6,12 @@ use super::state::process_alive;
 
 const WAIT_SNAPSHOT_VISIBLE: Duration = Duration::from_millis(2500);
 const WAIT_SNAPSHOT_TRAY: Duration = Duration::from_secs(30);
-#[cfg(win_mac_desktop)]
+#[cfg(feature = "desktop")]
 const TRAY_LOBBY_GONE: Duration = Duration::from_secs(40);
 
 // A tray poll can receive text without making the window "open" for codes.
 // A replacement node must receive a fresh poll, even in the same process.
-#[cfg(win_mac_desktop)]
+#[cfg(feature = "desktop")]
 struct TextLobby {
     node: std::sync::Weak<Shared>,
     window: String,
@@ -19,7 +19,7 @@ struct TextLobby {
     tray: bool,
 }
 
-#[cfg(win_mac_desktop)]
+#[cfg(feature = "desktop")]
 impl TextLobby {
     fn alive(&self) -> bool {
         let limit = if self.tray { TRAY_LOBBY_GONE } else { super::state::LOBBY_GONE };
@@ -27,7 +27,7 @@ impl TextLobby {
     }
 }
 
-#[cfg(all(test, win_mac_desktop))]
+#[cfg(all(test, feature = "desktop"))]
 #[test]
 fn text_lobby_requires_live_process_and_recent_poll_even_in_tray() {
     let mut poll = TextLobby {
@@ -77,10 +77,10 @@ fn wait_snapshot_visible_passive_uses_short_timeout_and_tray_uses_long_timeout()
     assert_eq!(request_timeout(&format!("wait-snapshot\t1\t{pid}-1\tfile-text\ttray"), default), Duration::from_secs(35));
 }
 
-#[cfg(win_mac_desktop)]
+#[cfg(feature = "desktop")]
 static TEXT_LOBBY: Mutex<Option<TextLobby>> = Mutex::new(None);
 
-#[cfg(win_mac_desktop)]
+#[cfg(feature = "desktop")]
 pub(super) fn text_lobby_active(sh: &Shared) -> bool {
     TEXT_LOBBY.lock().unwrap().as_ref().is_some_and(|poll| {
         poll.node.upgrade().is_some_and(|n| n.generation.same_channel(&sh.generation)) && poll.alive()
@@ -224,7 +224,7 @@ impl Node {
             };
             // Record the requesting window now. A long poll returning after a hide/show
             // must not revive an older window or overwrite a newer tray heartbeat.
-            #[cfg(win_mac_desktop)]
+            #[cfg(feature = "desktop")]
             if f.get(3) == Some(&"file-text") { self.text_heartbeat(f[2], tray); }
             if !passive && self.lobby_heartbeat(&mut self.sh.st.lock().unwrap(), f.get(2).copied()) {
                 self.sh.changed();
@@ -236,7 +236,7 @@ impl Node {
             // Refresh the heartbeat on return without reviving a closed or superseded
             // window so an idle long poll does not consume the liveness budget.
             let window = f.get(2).copied();
-            #[cfg(win_mac_desktop)]
+            #[cfg(feature = "desktop")]
             if f.get(3) == Some(&"file-text") {
                 if let Some(poll) = TEXT_LOBBY.lock().unwrap().as_mut()
                     && poll.node.upgrade().is_some_and(|n| n.generation.same_channel(&self.sh.generation))
@@ -342,7 +342,7 @@ impl Node {
             _ => {}
         }
         let _rt = self.sh.rt.enter();
-        #[cfg(win_mac_desktop)]
+        #[cfg(feature = "desktop")]
         if let ["snapshot" | "peek", window, "file-text"] = f.as_slice() {
             self.text_heartbeat(window, false);
         }
@@ -358,9 +358,13 @@ impl Node {
                 notify = false;
                 Ok(self.snapshot(false, None).0)
             }
-            #[cfg(win_mac_desktop)]
+            #[cfg(feature = "desktop")]
             "file-text" => {
-                let item = if super::hosting::text_access(&self.sh).is_ok() {
+                #[cfg(win_mac_desktop)]
+                let allowed = super::hosting::text_access(&self.sh).is_ok();
+                #[cfg(linux_desktop)]
+                let allowed = text_lobby_active(&self.sh);
+                let item = if allowed {
                     self.sh.files.inbox.lock().unwrap().pop_front()
                 } else { None };
                 serde_json::to_string(&item).map_err(Into::into)
@@ -645,7 +649,7 @@ impl Node {
         String::new()
     }
 
-    #[cfg(win_mac_desktop)]
+    #[cfg(feature = "desktop")]
     fn text_heartbeat(&self, window: &str, tray: bool) {
         *TEXT_LOBBY.lock().unwrap() = Some(TextLobby {
             node: Arc::downgrade(&self.sh), window: window.to_string(), seen: Instant::now(), tray,
@@ -683,7 +687,7 @@ impl Node {
         #[cfg(feature = "desktop")]
         { out += &format!("easytier\t{}\t{}\n", sh.easytier.status(), sh.easytier.available() as u8); }
         out += "files-supported\n";
-        #[cfg(win_mac_desktop)]
+        #[cfg(feature = "desktop")]
         if !sh.files.inbox.lock().unwrap().is_empty() { out += "file-text\n"; }
         #[cfg(feature = "desktop")]
         if !sh.files.received_notices.lock().unwrap().is_empty() { out += "file-received\n"; }

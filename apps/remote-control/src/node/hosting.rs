@@ -287,7 +287,7 @@ pub(super) async fn serve_desktop(sh: Arc<Shared>, conn: Connection) {
     };
     #[cfg(linux_desktop)]
     let r = host::session(
-        conn.clone(), send, recv, hello, format!("{name} ({device})"), device, paired, auto_accept, lock_control,
+        conn.clone(), send, recv, hello, sh.opts.key.clone(), format!("{name} ({device})"), device, paired, auto_accept, lock_control,
     ).await;
     #[cfg(win_mac_desktop)]
     let r = host::session(
@@ -390,12 +390,6 @@ impl Node {
             },
         ));
         tx
-    }
-
-    #[cfg(linux_desktop)]
-    pub(crate) fn take_text(&self) -> Option<crate::files::api::FileUiEvent> {
-        let (from, text) = self.sh.files.inbox.lock().unwrap().pop_front()?;
-        Some(crate::files::api::FileUiEvent::Text { from, text })
     }
 
     pub fn file_sessions_active(&self) -> bool {
@@ -689,7 +683,7 @@ async fn text_available(_sh: &Shared) -> Result<(), u32> {
     {
         // Text is displayed locally, even when locked file delivery is allowed.
         if !file_desktop_unlocked().await { return Err(net::CLOSE_LOCKED); }
-        if host::lobby_active() { Ok(()) } else { Err(net::CLOSE_DENIED) }
+        if super::request::text_lobby_active(_sh) { Ok(()) } else { Err(net::CLOSE_DENIED) }
     }
 }
 

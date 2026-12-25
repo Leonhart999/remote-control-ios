@@ -200,9 +200,19 @@ fn spawn_send_text(
         }
         .await;
         if let Err(e) = res {
-            (emit)(FileUiEvent::Error { message: format!("{e:#}") });
+            (emit)(FileUiEvent::Error { message: text_send_error(&e) });
         }
     });
+}
+
+fn text_send_error(error: &anyhow::Error) -> String {
+    match error.root_cause().downcast_ref::<iroh::endpoint::ConnectionError>() {
+        Some(iroh::endpoint::ConnectionError::ApplicationClosed(close)) => {
+            let code = u32::try_from(close.error_code.into_inner()).unwrap_or(u32::MAX);
+            crate::net::close_text(code).into()
+        }
+        _ => format!("{error:#}"),
+    }
 }
 
 #[cfg(test)]
@@ -318,8 +328,22 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn loopback_text_push_round_trip() -> Result<()> {
+    #[test]
+    fn text_send_error_translates_only_peer_application_close() {
+        use iroh::endpoint::{ApplicationClose, ConnectionError, ReadError, ReadExactError};
+
+        let receipt_error = |error| anyhow::Error::new(ReadExactError::from(ReadError::ConnectionLost(error)));
+        let denied = receipt_error(ConnectionError::ApplicationClosed(ApplicationClose {
+            error_code: crate::net::CLOSE_DENIED.into(),
+            reason: "text unavailable".into(),
+        }));
+        assert_eq!(text_send_error(&denied), crate::net::close_text(crate::net::CLOSE_DENIED));
+
+        let timeout = receipt_error(ConnectionError::TimedOut).context("text receipt");
+        assert_eq!(text_send_error(&timeout), format!("{timeout:#}"));
+    }
+
+    async fn text_loopback() -> Result<(iroh::Endpoint, iroh::Endpoint, Connection, Connection)> {
         use iroh::{Endpoint, RelayMode, endpoint::presets::Minimal};
         let bind = || {
             Endpoint::builder(Minimal)
@@ -335,7 +359,34 @@ mod tests {
             a.connect(crate::net::dial_addr(b.id(), &[addr], &[]), FILES_ALPN),
             async { b.accept().await.unwrap().await.unwrap() },
         );
-        let client = client?;
+        Ok((a, b, client?, server))
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn loopback_text_rejection_reports_localized_ui_error() -> Result<()> {
+        let (a, b, client, server) = text_loopback().await?;
+        let (events, mut inbox) = tokio::sync::mpsc::unbounded_channel();
+        let dial: Arc<Dial> = Arc::new(move |_| {
+            let link = FileLink::direct(client.clone());
+            Box::pin(async move { Ok(link) })
+        });
+        spawn_send_text(b.id(), "test".into(), dial, Arc::new(move |event| {
+            events.send(event).unwrap();
+        }));
+        assert_eq!(timeout(Duration::from_secs(5), crate::net::read_file_identity(&server)).await??, "text:");
+        server.close(crate::net::CLOSE_DENIED.into(), b"text unavailable");
+        let Some(FileUiEvent::Error { message }) = timeout(Duration::from_secs(5), inbox.recv()).await? else {
+            anyhow::bail!("expected a text-send error");
+        };
+        assert_eq!(message, crate::net::close_text(crate::net::CLOSE_DENIED));
+        a.close().await;
+        b.close().await;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn loopback_text_push_round_trip() -> Result<()> {
+        let (a, b, client, server) = text_loopback().await?;
         let got = Arc::new(Mutex::new(None::<String>));
         let got_srv = got.clone();
         let srv = tokio::spawn(async move {
