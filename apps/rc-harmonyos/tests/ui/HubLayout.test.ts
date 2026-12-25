@@ -1,6 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { HubLayout, HubStageFit, computeDockMetrics } from '../../entry/src/main/ets/v2/ui/HubLayout';
+import {
+  HubLayout,
+  HubStageFit,
+  computeDockMetrics,
+  dockContentWidth,
+  DOCK_GAP,
+  DOCK_TILE_SIZE,
+} from '../../entry/src/main/ets/v2/ui/HubLayout';
 
 const r169: number = 16 / 9;
 function near(actual: number, expected: number, tolerance: number): void {
@@ -114,39 +121,16 @@ test('ui/HubLayoutTest.stageFitMatchesHtmlRules', () => {
   }
 });
 
-test('ui/HubLayoutTest.dockMetricsNeverOverflowWidthAndScrollWhenBelowMin', () => {
+test('ui/HubLayoutTest.dockMetricsUsesFixedAndroidRatiosAndScrollsWhenOverflowing', () => {
   for (const compact of [true, false]) {
-    const baseTile = compact ? 42 : 48;
-    const minTile = compact ? 34 : 38;
-    const baseGap = compact ? 6 : 8;
-    const padH = compact ? 8 : 10;
-    const fixed = padH * 2 + 5;
     for (let appCount = 2; appCount <= 12; appCount++) {
       const totalIcons = 1 + appCount;
-      const fullNeed = fixed + totalIcons * (baseTile + baseGap);
-      const minNeed = fixed + totalIcons * (minTile + 4);
-      let prevTile = 0;
-      let prevGap = 0;
-      for (let availW = 300; availW <= 600; availW++) {
+      const fullNeed = dockContentWidth(DOCK_TILE_SIZE, totalIcons);
+      for (const availW of [300, Math.floor(fullNeed) - 1, Math.ceil(fullNeed), 900]) {
         const m = computeDockMetrics(availW, totalIcons, compact);
-        assert.ok(m.tileDp >= minTile && m.tileDp <= baseTile);
-        assert.ok(m.gapDp >= 4 && m.gapDp <= baseGap);
-        assert.ok(m.tileDp + 1e-4 >= prevTile);
-        assert.ok(m.gapDp + 1e-4 >= prevGap);
-        prevTile = m.tileDp;
-        prevGap = m.gapDp;
-        if (minNeed > availW) {
-          assert.equal(m.needsScroll, true);
-          near(m.tileDp, minTile, 0.001);
-          near(m.gapDp, 4, 0.001);
-        } else {
-          assert.equal(m.needsScroll, false);
-          assert.ok(2 * padH + 3 + totalIcons * (m.tileDp + m.gapDp) <= availW);
-          if (fullNeed <= availW) {
-            near(m.tileDp, baseTile, 0.001);
-            near(m.gapDp, baseGap, 0.001);
-          }
-        }
+        near(m.tileDp, DOCK_TILE_SIZE, 0.001);
+        near(m.gapDp, DOCK_GAP, 0.001);
+        assert.equal(m.needsScroll, fullNeed > availW);
       }
     }
   }
@@ -154,27 +138,18 @@ test('ui/HubLayoutTest.dockMetricsNeverOverflowWidthAndScrollWhenBelowMin', () =
 
 test('ui/HubLayoutTest.dockMetricsBoundaryAndNonPositiveWidth', () => {
   for (const compact of [true, false]) {
-    const baseTile = compact ? 42 : 48;
-    const minTile = compact ? 34 : 38;
-    const baseGap = compact ? 6 : 8;
-    const fixed = (compact ? 8 : 10) * 2 + 5;
-    const minNeed = fixed + 8 * (minTile + 4);
-    const fullNeed = fixed + 8 * (baseTile + baseGap);
+    const fullNeed = dockContentWidth(DOCK_TILE_SIZE, 8);
     const zero = computeDockMetrics(0, 8, compact);
     assert.equal(zero.needsScroll, false);
-    near(zero.tileDp, baseTile, 0.001);
-    near(zero.gapDp, baseGap, 0.001);
-    const atMin = computeDockMetrics(minNeed, 8, compact);
-    assert.equal(atMin.needsScroll, false);
-    near(atMin.tileDp, minTile, 0.001);
-    near(atMin.gapDp, 4, 0.001);
-    const belowMin = computeDockMetrics(minNeed - 0.1, 8, compact);
-    assert.equal(belowMin.needsScroll, true);
-    near(belowMin.tileDp, minTile, 0.001);
-    near(belowMin.gapDp, 4, 0.001);
+    near(zero.tileDp, DOCK_TILE_SIZE, 0.001);
+    near(zero.gapDp, DOCK_GAP, 0.001);
     const atFull = computeDockMetrics(fullNeed, 8, compact);
     assert.equal(atFull.needsScroll, false);
-    near(atFull.tileDp, baseTile, 0.001);
-    near(atFull.gapDp, baseGap, 0.001);
+    near(atFull.tileDp, DOCK_TILE_SIZE, 0.001);
+    near(atFull.gapDp, DOCK_GAP, 0.001);
+    const belowFull = computeDockMetrics(fullNeed - 0.1, 8, compact);
+    assert.equal(belowFull.needsScroll, true);
+    near(belowFull.tileDp, DOCK_TILE_SIZE, 0.001);
+    near(belowFull.gapDp, DOCK_GAP, 0.001);
   }
 });

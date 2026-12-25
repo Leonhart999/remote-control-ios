@@ -1,7 +1,8 @@
+import { window } from '@kit.ArkUI';
+import { getActiveWindow } from '../../entryability/EntryAbility';
 import { DeviceItem } from '../model/Models';
 import {
   isTransferActive,
-  transferFileName,
   transferProgressPercent,
 } from '../state/FileTransfers';
 import type { TransferJobSnapshot } from '../state/NativeEventMap';
@@ -18,11 +19,33 @@ import {
   RcSymbols,
   StatusDot,
 } from './DesignSystem';
-import { GlassBackdrop } from './GlassBackdrop';
+import { GlassBackdrop, scaleGlassBlurRadius } from './GlassBackdrop';
 import { MotionParams, SCALE_PRESS_BUTTON } from './Motion';
-import { argbToCssRgba, DarkRcPalette, getRcPalette, RcPalette, RcRadii } from './Theme';
+import { DarkRcPalette, getRcPalette, RcPalette, RcRadii } from './Theme';
 
 const MAX_TRANSFER_TEXT_BYTES: number = 65536;
+const LINK_SYMBOL: Resource = $r('sys.symbol.link');
+const SEND_TEXT_AREA_ID: string = 'rcSendTextArea';
+const EMPTY_TRANSFER_JOB: TransferJobSnapshot = {
+  jobId: '',
+  peerId: '',
+  direction: 'Receive',
+  phase: 'Completed',
+  title: '',
+  filesDone: 0,
+  filesTotal: 0,
+  bytesDone: 0,
+  bytesTotal: 0,
+  speedBps: 0,
+  etaSecs: null,
+  primarySavedPath: null,
+  savedDir: null,
+  errorMessage: null,
+  canRetry: false,
+  canCancel: false,
+  updatedAtMs: 0,
+  progressLine: '',
+};
 
 export interface ReceivedTextItem {
   readonly id: string;
@@ -104,6 +127,8 @@ function resolvePeerName(devices: DeviceItem[], peerId: string): string {
 struct SmallDismissButton {
   @Param accessibilityLabel: string = '关闭';
   @Param darkOverlay: boolean = false;
+  @Param buttonSize: number = 26;
+  @Param iconSize: number = 12;
   @Event onDismiss: () => void = () => {};
   @Event onHaptic: () => void = () => {};
 
@@ -118,14 +143,21 @@ struct SmallDismissButton {
   build() {
     Stack({ alignContent: Alignment.Center }) {
       SymbolGlyph(RcSymbols.CLOSE)
-        .fontSize(12)
+        .fontSize(this.iconSize)
         .fontColor([this.palette.label2])
         .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+        .hitTestBehavior(HitTestMode.None)
     }
-    .width(26)
-    .height(26)
+    .width(this.buttonSize)
+    .height(this.buttonSize)
     .borderRadius(RcRadii.pill)
     .backgroundColor(this.palette.bgField)
+    .responseRegion({
+      x: -7,
+      y: -7,
+      width: this.buttonSize + 14,
+      height: this.buttonSize + 14,
+    })
     .accessibilityText(this.accessibilityLabel)
     .scale({
       x: this.pressed ? SCALE_PRESS_BUTTON : 1.0,
@@ -157,14 +189,96 @@ export struct SendTextDialog {
 
   @Local private draft: string = '';
   @Local private fieldFocused: boolean = false;
+  @Local private overlayHeightVp: number = 0;
+  @Local private keyboardHeightVp: number = 0;
   private env: WindowEnvStore = windowEnv;
+  private keyboardWindow: window.Window | undefined = undefined;
+  private readonly textAreaController: TextAreaController = new TextAreaController();
+  private focusTimer: number = -1;
+  private readonly onKeyboardHeight = (heightPx: number): void => {
+    this.keyboardHeightVp = this.getUIContext().px2vp(heightPx);
+  };
+
+  aboutToAppear(): void {
+    if (this.targetName !== null) {
+      this.scheduleAutoFocus();
+    }
+  }
+
+  aboutToDisappear(): void {
+    this.clearFocusTimer();
+    this.detachKeyboardListener();
+  }
 
   @Monitor('targetName')
   onTargetChanged(): void {
     if (this.targetName !== null) {
       this.draft = '';
       this.fieldFocused = false;
+      this.scheduleAutoFocus();
+    } else {
+      this.clearFocusTimer();
+      this.stopImeEditing();
     }
+  }
+
+  private clearFocusTimer(): void {
+    if (this.focusTimer >= 0) {
+      clearTimeout(this.focusTimer);
+      this.focusTimer = -1;
+    }
+  }
+
+  private scheduleAutoFocus(): void {
+    this.clearFocusTimer();
+    this.focusTimer = setTimeout((): void => {
+      this.focusTimer = -1;
+      if (this.targetName !== null) {
+        try {
+          this.getUIContext().getFocusController().requestFocus(SEND_TEXT_AREA_ID);
+        } catch {
+          // Ignore focus failures during transitions.
+        }
+      }
+    }, 80);
+  }
+
+  private stopImeEditing(): void {
+    try {
+      this.textAreaController.stopEditing();
+    } catch {
+      // Ignore if not currently editing.
+    }
+  }
+
+  private attachKeyboardListener(): void {
+    this.detachKeyboardListener();
+    const win = getActiveWindow();
+    if (win !== undefined) {
+      win.on('keyboardHeightChange', this.onKeyboardHeight);
+      this.keyboardWindow = win;
+      this.onKeyboardHeight(win.getWindowAvoidArea(window.AvoidAreaType.TYPE_KEYBOARD).bottomRect.height);
+    }
+  }
+
+  private detachKeyboardListener(): void {
+    this.keyboardWindow?.off('keyboardHeightChange', this.onKeyboardHeight);
+    this.keyboardWindow = undefined;
+    this.keyboardHeightVp = 0;
+  }
+
+  private dismissWithImeHide(): void {
+    this.clearFocusTimer();
+    this.stopImeEditing();
+    this.onDismiss();
+  }
+
+  @Computed
+  get bottomInset(): number {
+    const removedHeight: number = this.overlayHeightVp > 0
+      ? Math.max(0, this.env.windowHeightVp - this.overlayHeightVp)
+      : 0;
+    return Math.max(this.env.safeBottom, this.keyboardHeightVp - removedHeight);
   }
 
   @Computed
@@ -195,7 +309,7 @@ export struct SendTextDialog {
           .height('100%')
           .backgroundColor(this.darkOverlay ? '#8F000000' : this.palette.sheetBackdrop)
           .onClick(() => {
-            this.onDismiss();
+            this.dismissWithImeHide();
           })
 
         Column() {
@@ -204,13 +318,15 @@ export struct SendTextDialog {
             darkOverlay: this.darkOverlay,
             backdrop: this.backdrop,
             closeAccessibilityText: this.strings.close,
-            onDismiss: () => this.onDismiss(),
+            onDismiss: () => this.dismissWithImeHide(),
             onHaptic: () => this.onHaptic(),
           }) {
             TextArea({
               text: this.draft,
               placeholder: this.strings.textInputPlaceholder,
+              controller: this.textAreaController,
             })
+              .id(SEND_TEXT_AREA_ID)
               .fontSize(15)
               .fontColor(this.palette.label)
               .placeholderColor(this.palette.label3)
@@ -250,7 +366,7 @@ export struct SendTextDialog {
                   text: this.strings.cancel,
                   primary: false,
                   darkOverlay: this.darkOverlay,
-                  onAction: () => this.onDismiss(),
+                  onAction: () => this.dismissWithImeHide(),
                   onHaptic: () => this.onHaptic(),
                 })
               }
@@ -265,7 +381,7 @@ export struct SendTextDialog {
                   onAction: () => {
                     if (this.onSend(this.draft)) {
                       this.draft = '';
-                      this.onDismiss();
+                      this.dismissWithImeHide();
                     }
                   },
                   onHaptic: () => this.onHaptic(),
@@ -277,10 +393,23 @@ export struct SendTextDialog {
           }
         }
         .width('100%')
-        .padding({ left: 12, right: 12, bottom: this.env.safeBottom + 14 })
+        .padding({ left: 12, right: 12, bottom: this.bottomInset + 14 })
       }
       .width('100%')
       .height('100%')
+      .onAreaChange((_old: Area, area: Area) => {
+        this.overlayHeightVp = Number(area.height);
+      })
+      .onAppear(() => {
+        this.attachKeyboardListener();
+        if (this.targetName !== null) {
+          this.scheduleAutoFocus();
+        }
+      })
+      .onDisAppear(() => {
+        this.clearFocusTimer();
+        this.detachKeyboardListener();
+      })
     }
   }
 }
@@ -318,134 +447,146 @@ export struct TextPreviewSheet {
             this.onDismiss();
           })
 
-        Column({ space: 14 }) {
-          Row({ space: 12 }) {
-            LiquidIconTile({
-              darkOverlay: this.darkOverlay,
-              symbol: this.item.isLink ? RcSymbols.WIFI : RcSymbols.CLIPBOARD,
-              tint: this.palette.label,
-              tileSize: 38,
-              cornerRadius: 11,
-            })
+        Column() {
+          Column({ space: 14 }) {
+            Row({ space: 12 }) {
+              LiquidIconTile({
+                darkOverlay: this.darkOverlay,
+                symbol: this.item.isLink ? LINK_SYMBOL : RcSymbols.CLIPBOARD,
+                tint: this.palette.label,
+                tileSize: 38,
+                cornerRadius: 11,
+              })
 
-            Column({ space: 2 }) {
-              Text(this.strings.textFrom(resolvePeerName(this.devices, this.item.peer)))
-                .fontSize(16.5)
-                .fontWeight(FontWeight.Bold)
+              Column({ space: 2 }) {
+                Text(this.strings.textFrom(resolvePeerName(this.devices, this.item.peer)))
+                  .fontSize(16.5)
+                  .fontWeight(FontWeight.Bold)
+                  .fontColor(this.palette.label)
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                Text(this.strings.textPreviewTitle)
+                  .fontSize(12)
+                  .fontColor(this.palette.label2)
+                  .maxLines(1)
+              }
+              .alignItems(HorizontalAlign.Start)
+              .layoutWeight(1)
+
+              SmallDismissButton({
+                accessibilityLabel: this.strings.close,
+                darkOverlay: this.darkOverlay,
+                buttonSize: 30,
+                iconSize: 15,
+                onDismiss: () => this.onDismiss(),
+                onHaptic: () => this.onHaptic(),
+              })
+            }
+            .width('100%')
+            .alignItems(VerticalAlign.Center)
+
+            Scroll() {
+              Text(this.item.text)
+                .fontSize(14.5)
                 .fontColor(this.palette.label)
-                .maxLines(1)
-                .textOverflow({ overflow: TextOverflow.Ellipsis })
-              Text(this.strings.textPreviewTitle)
-                .fontSize(12)
-                .fontColor(this.palette.label2)
-                .maxLines(1)
+                .lineHeight(21)
+                .copyOption(CopyOptions.LocalDevice)
+                .width('100%')
             }
-            .alignItems(HorizontalAlign.Start)
-            .layoutWeight(1)
+            .width('100%')
+            .constraintSize({ minHeight: 64, maxHeight: 220 })
+            .padding(14)
+            .borderRadius(14)
+            .backgroundColor(this.darkOverlay ? '#22FFFFFF' : this.palette.bgField)
+            .border({ width: 0.6, color: this.palette.separator, radius: 14 })
 
-            SmallDismissButton({
-              accessibilityLabel: this.strings.close,
-              darkOverlay: this.darkOverlay,
-              onDismiss: () => this.onDismiss(),
-              onHaptic: () => this.onHaptic(),
-            })
-          }
-          .width('100%')
-          .alignItems(VerticalAlign.Center)
+            Row({ space: 10 }) {
+              if (this.item.isLink) {
+                Column() {
+                  LiquidSheetButton({
+                    text: this.strings.copyBtn,
+                    primary: false,
+                    darkOverlay: this.darkOverlay,
+                    onAction: () => {
+                      if (this.item !== null) {
+                        this.onCopy(this.item);
+                      }
+                    },
+                    onHaptic: () => this.onHaptic(),
+                  })
+                }
+                .layoutWeight(1)
 
-          Scroll() {
-            Text(this.item.text)
-              .fontSize(14.5)
-              .fontColor(this.palette.label)
-              .lineHeight(21)
-              .copyOption(CopyOptions.LocalDevice)
-              .width('100%')
-          }
-          .width('100%')
-          .constraintSize({ minHeight: 64, maxHeight: 220 })
-          .padding(14)
-          .borderRadius(14)
-          .backgroundColor(this.darkOverlay ? '#22FFFFFF' : this.palette.bgField)
-          .border({ width: 0.6, color: this.palette.separator, radius: 14 })
+                Column() {
+                  LiquidSheetButton({
+                    text: this.strings.textOpenLink,
+                    primary: true,
+                    darkOverlay: this.darkOverlay,
+                    onAction: () => {
+                      if (this.item !== null) {
+                        this.onOpenLink(this.item);
+                      }
+                    },
+                    onHaptic: () => this.onHaptic(),
+                  })
+                }
+                .layoutWeight(1)
+              } else {
+                Column() {
+                  LiquidSheetButton({
+                    text: this.strings.close,
+                    primary: false,
+                    darkOverlay: this.darkOverlay,
+                    onAction: () => this.onDismiss(),
+                    onHaptic: () => this.onHaptic(),
+                  })
+                }
+                .layoutWeight(1)
 
-          Row({ space: 10 }) {
-            if (this.item.isLink) {
-              Column() {
-                LiquidSheetButton({
-                  text: this.strings.copyBtn,
-                  primary: false,
-                  darkOverlay: this.darkOverlay,
-                  onAction: () => {
-                    if (this.item !== null) {
-                      this.onCopy(this.item);
-                    }
-                  },
-                  onHaptic: () => this.onHaptic(),
-                })
+                Column() {
+                  LiquidSheetButton({
+                    text: this.strings.copyBtn,
+                    primary: true,
+                    darkOverlay: this.darkOverlay,
+                    onAction: () => {
+                      if (this.item !== null) {
+                        this.onCopy(this.item);
+                      }
+                    },
+                    onHaptic: () => this.onHaptic(),
+                  })
+                }
+                .layoutWeight(1)
               }
-              .layoutWeight(1)
-
-              Column() {
-                LiquidSheetButton({
-                  text: this.strings.textOpenLink,
-                  primary: true,
-                  darkOverlay: this.darkOverlay,
-                  onAction: () => {
-                    if (this.item !== null) {
-                      this.onOpenLink(this.item);
-                    }
-                  },
-                  onHaptic: () => this.onHaptic(),
-                })
-              }
-              .layoutWeight(1)
-            } else {
-              Column() {
-                LiquidSheetButton({
-                  text: this.strings.close,
-                  primary: false,
-                  darkOverlay: this.darkOverlay,
-                  onAction: () => this.onDismiss(),
-                  onHaptic: () => this.onHaptic(),
-                })
-              }
-              .layoutWeight(1)
-
-              Column() {
-                LiquidSheetButton({
-                  text: this.strings.copyBtn,
-                  primary: true,
-                  darkOverlay: this.darkOverlay,
-                  onAction: () => {
-                    if (this.item !== null) {
-                      this.onCopy(this.item);
-                    }
-                  },
-                  onHaptic: () => this.onHaptic(),
-                })
-              }
-              .layoutWeight(1)
             }
+            .width('100%')
           }
           .width('100%')
+          .constraintSize({ maxWidth: 460 })
+          .padding(18)
+          .borderRadius(24)
+          .clip(true)
+          .backdropBlur(Math.max(0, Math.round(scaleGlassBlurRadius(28, this.env.glassBlur))))
+          .backgroundColor(this.palette.isDark ? '#F51C1D24' : '#FAFFFFFF')
+          .border({ width: 1, color: this.palette.rimHi, radius: 24 })
+          .shadow({
+            radius: 32,
+            color: this.palette.isDark ? '#9E000000' : '#3D19243E',
+            offsetX: 0,
+            offsetY: 12,
+          })
+          .onClick(() => {
+            // Absorb taps inside modal.
+          })
         }
-        .width('92%')
-        .constraintSize({ maxWidth: 460 })
-        .padding(18)
-        .borderRadius(24)
-        .clip(true)
-        .backdropBlur(28)
-        .backgroundColor(this.palette.isDark ? '#F51C1D24' : '#FAFFFFFF')
-        .border({ width: 1, color: this.palette.rimHi, radius: 24 })
-        .shadow({
-          radius: 32,
-          color: this.palette.isDark ? '#9E000000' : '#3D19243E',
-          offsetX: 0,
-          offsetY: 12,
+        .width('100%')
+        .padding({
+          top: this.env.safeTop + 16,
+          bottom: this.env.safeBottom + 16,
+          left: 18,
+          right: 18,
         })
-        .onClick(() => {
-          // Absorb taps inside modal.
-        })
+        .alignItems(HorizontalAlign.Center)
       }
       .width('100%')
       .height('100%')
@@ -702,49 +843,61 @@ export struct FileShareTarget {
           })
 
         if (this.centeredModal) {
-          Column({ space: 12 }) {
-            Row({ space: 12 }) {
-              Text(
-                this.shared.text !== null
-                  ? this.strings.textChooseTarget
-                  : this.strings.fileSendTo(this.shared.files.length),
-              )
-                .fontSize(18)
-                .fontWeight(FontWeight.Bold)
-                .fontColor(this.palette.label)
-                .maxLines(2)
-                .textOverflow({ overflow: TextOverflow.Ellipsis })
-                .layoutWeight(1)
+          Column() {
+            Column({ space: 12 }) {
+              Row({ space: 12 }) {
+                Text(
+                  this.shared.text !== null
+                    ? this.strings.textChooseTarget
+                    : this.strings.fileSendTo(this.shared.files.length),
+                )
+                  .fontSize(18)
+                  .fontWeight(FontWeight.Bold)
+                  .fontColor(this.palette.label)
+                  .maxLines(2)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  .layoutWeight(1)
 
-              SmallDismissButton({
-                accessibilityLabel: this.strings.close,
-                darkOverlay: this.darkOverlay,
-                onDismiss: () => this.onDismiss(),
-                onHaptic: () => this.onHaptic(),
-              })
+                SmallDismissButton({
+                  accessibilityLabel: this.strings.close,
+                  darkOverlay: this.darkOverlay,
+                  buttonSize: 30,
+                  iconSize: 15,
+                  onDismiss: () => this.onDismiss(),
+                  onHaptic: () => this.onHaptic(),
+                })
+              }
+              .width('100%')
+              .alignItems(VerticalAlign.Center)
+
+              this.buildShareBody(this.shared)
             }
             .width('100%')
-            .alignItems(VerticalAlign.Center)
-
-            this.buildShareBody(this.shared)
+            .constraintSize({ maxWidth: 460 })
+            .padding(18)
+            .borderRadius(24)
+            .clip(true)
+            .backdropBlur(Math.max(0, Math.round(scaleGlassBlurRadius(28, this.env.glassBlur))))
+            .backgroundColor(this.palette.isDark ? '#F51C1D24' : '#FAFFFFFF')
+            .border({ width: 1, color: this.palette.rimHi, radius: 24 })
+            .shadow({
+              radius: 32,
+              color: this.palette.isDark ? '#9E000000' : '#3D19243E',
+              offsetX: 0,
+              offsetY: 12,
+            })
+            .onClick(() => {
+              // Absorb taps inside modal.
+            })
           }
-          .width('92%')
-          .constraintSize({ maxWidth: 460 })
-          .padding(18)
-          .borderRadius(24)
-          .clip(true)
-          .backdropBlur(28)
-          .backgroundColor(this.palette.isDark ? '#F51C1D24' : '#FAFFFFFF')
-          .border({ width: 1, color: this.palette.rimHi, radius: 24 })
-          .shadow({
-            radius: 32,
-            color: this.palette.isDark ? '#9E000000' : '#3D19243E',
-            offsetX: 0,
-            offsetY: 12,
+          .width('100%')
+          .padding({
+            top: this.env.safeTop + 16,
+            bottom: this.env.safeBottom + 16,
+            left: 18,
+            right: 18,
           })
-          .onClick(() => {
-            // Absorb taps inside modal.
-          })
+          .alignItems(HorizontalAlign.Center)
         } else {
           Column() {
             LiquidGlassSheetContent({
@@ -771,6 +924,268 @@ export struct FileShareTarget {
 }
 
 @ComponentV2
+struct CompactFileTransferRow {
+  @Param job: TransferJobSnapshot = EMPTY_TRANSFER_JOB;
+  @Param isDark: boolean = false;
+  @Param primaryInk: string = '#CC1D1D1F';
+  @Param secondaryInk: string = '#883C3C43';
+  @Param dividerColor: string = '#10000000';
+  @Param showDivider: boolean = false;
+  @Event onCancel: () => void = () => {};
+  @Event onRetry: () => void = () => {};
+  @Event onDismiss: () => void = () => {};
+  @Event onOpenDir: () => void = () => {};
+  @Event onHaptic: () => void = () => {};
+
+  @Local private indeterminateShift: boolean = false;
+  private env: WindowEnvStore = windowEnv;
+
+  @Computed
+  get strings(): RcStrings {
+    return stringsFor(this.env.effectiveLang);
+  }
+
+  @Computed
+  get isActive(): boolean {
+    return isTransferActive(this.job.phase);
+  }
+
+  @Computed
+  get isTerminal(): boolean {
+    return !this.isActive;
+  }
+
+  @Computed
+  get greenDot(): string {
+    return this.isDark ? '#BF30D158' : '#BF248A3D';
+  }
+
+  @Computed
+  get redTint(): string {
+    return this.isDark ? '#CCFF6961' : '#CCD70015';
+  }
+
+  @Computed
+  get warnTint(): string {
+    return this.isDark ? '#CCFF9F0A' : '#CCB86800';
+  }
+
+  @Computed
+  get dotColor(): string {
+    if (this.job.phase === 'Completed') {
+      return this.greenDot;
+    }
+    if (this.job.phase === 'Failed') {
+      return this.redTint;
+    }
+    if (this.job.phase === 'Reconnecting') {
+      return this.warnTint;
+    }
+    return this.secondaryInk;
+  }
+
+  @Computed
+  get statusColor(): string {
+    if (this.job.phase === 'Failed') {
+      return this.redTint;
+    }
+    if (this.job.phase === 'Reconnecting') {
+      return this.warnTint;
+    }
+    return this.secondaryInk;
+  }
+
+  @Computed
+  get statusText(): string {
+    if (this.job.phase === 'Preparing') {
+      return this.strings.filePreparing;
+    }
+    if (this.job.phase === 'Transferring') {
+      return this.job.bytesTotal > 0 ? `${transferProgressPercent(this.job)}%` : this.strings.fileRunning;
+    }
+    if (this.job.phase === 'Reconnecting') {
+      return this.strings.fileReconnecting;
+    }
+    if (this.job.phase === 'Completed') {
+      if (this.job.direction === 'Receive') {
+        return this.strings.isEn ? 'Received' : '已接收';
+      }
+      return this.strings.isEn ? 'Sent' : '已发送';
+    }
+    if (this.job.phase === 'Cancelled') {
+      return this.strings.fileCancelled;
+    }
+    if (this.job.phase === 'Failed') {
+      return this.strings.isEn ? 'Failed' : '失败';
+    }
+    return this.job.phase;
+  }
+
+  @Computed
+  get trackColor(): string {
+    return this.isDark ? '#1AFFFFFF' : '#14000000';
+  }
+
+  @Computed
+  get barColor(): string {
+    if (this.job.phase === 'Reconnecting') {
+      return this.warnTint;
+    }
+    return this.isDark ? '#99FFFFFF' : '#881D1D1F';
+  }
+
+  build() {
+    Column() {
+      if (this.showDivider) {
+        Column() {
+          Column()
+            .width('100%')
+            .height(0.5)
+            .backgroundColor(this.dividerColor)
+            .hitTestBehavior(HitTestMode.None)
+        }
+        .width('100%')
+        .padding({ left: 12, right: 12 })
+        .hitTestBehavior(HitTestMode.None)
+      }
+
+      Column({ space: 5 }) {
+        Row({ space: 8 }) {
+          Column()
+            .width(5)
+            .height(5)
+            .borderRadius(2.5)
+            .backgroundColor(this.dotColor)
+            .hitTestBehavior(HitTestMode.None)
+
+          Text(this.job.title.length > 0 ? this.job.title : this.strings.fileSend)
+            .fontSize(12)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(this.primaryInk)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .layoutWeight(1)
+
+          Text(this.statusText)
+            .fontSize(11)
+            .fontWeight(FontWeight.Normal)
+            .fontColor(this.statusColor)
+            .maxLines(1)
+
+          if (this.job.direction === 'Receive' && this.job.phase === 'Completed') {
+            Text(this.strings.fileOpenFolder)
+              .fontSize(11)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(this.primaryInk)
+              .maxLines(1)
+              .padding({ left: 4, right: 4, top: 2, bottom: 2 })
+              .borderRadius(6)
+              .onClick(() => {
+                this.onHaptic();
+                this.onOpenDir();
+              })
+          }
+
+          if (this.job.canRetry) {
+            Text(this.strings.retry)
+              .fontSize(11)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(this.primaryInk)
+              .maxLines(1)
+              .padding({ left: 4, right: 4, top: 2, bottom: 2 })
+              .borderRadius(6)
+              .onClick(() => {
+                this.onHaptic();
+                this.onRetry();
+              })
+          }
+
+          if (this.isTerminal || this.job.canCancel) {
+            Stack({ alignContent: Alignment.Center }) {
+              SymbolGlyph(RcSymbols.CLOSE)
+                .fontSize(13)
+                .fontColor([this.secondaryInk])
+                .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+                .hitTestBehavior(HitTestMode.None)
+            }
+            .width(24)
+            .height(24)
+            .borderRadius(12)
+            .responseRegion({ x: -6, y: -6, width: 36, height: 36 })
+            .accessibilityText(this.isTerminal ? this.strings.close : this.strings.cancel)
+            .onClick(() => {
+              this.onHaptic();
+              if (this.isTerminal) {
+                this.onDismiss();
+              } else {
+                this.onCancel();
+              }
+            })
+          }
+        }
+        .width('100%')
+        .alignItems(VerticalAlign.Center)
+
+        if (this.isActive) {
+          if (this.job.bytesTotal <= 0) {
+            Stack({ alignContent: Alignment.Start }) {
+              Column()
+                .width('38%')
+                .height(2)
+                .borderRadius(1)
+                .backgroundColor(this.barColor)
+                .translate({ x: this.indeterminateShift ? '270%' : '-100%' })
+                .animation({
+                  duration: 1100,
+                  curve: Curve.EaseInOut,
+                  iterations: -1,
+                  playMode: PlayMode.Normal,
+                })
+                .hitTestBehavior(HitTestMode.None)
+            }
+            .width('100%')
+            .height(2)
+            .borderRadius(1)
+            .clip(true)
+            .backgroundColor(this.trackColor)
+            .hitTestBehavior(HitTestMode.None)
+            .onAppear(() => {
+              this.indeterminateShift = true;
+            })
+            .onDisAppear(() => {
+              this.indeterminateShift = false;
+            })
+          } else {
+            Stack({ alignContent: Alignment.Start }) {
+              Column()
+                .width('100%')
+                .height(2)
+                .borderRadius(1)
+                .backgroundColor(this.trackColor)
+                .hitTestBehavior(HitTestMode.None)
+              Column()
+                .width(`${transferProgressPercent(this.job)}%`)
+                .height(2)
+                .borderRadius(1)
+                .backgroundColor(this.barColor)
+                .hitTestBehavior(HitTestMode.None)
+            }
+            .width('100%')
+            .height(2)
+            .borderRadius(1)
+            .clip(true)
+            .hitTestBehavior(HitTestMode.None)
+          }
+        }
+      }
+      .width('100%')
+      .padding({ left: 12, right: 12, top: 7, bottom: 7 })
+    }
+    .width('100%')
+  }
+}
+
+@ComponentV2
 export struct FilePendingRows {
   @Param devices: DeviceItem[] = [];
   @Param fileTransfers: TransferJobSnapshot[] = [];
@@ -782,7 +1197,10 @@ export struct FilePendingRows {
   @Event onDismissText: (item: ReceivedTextItem) => void = () => {};
   @Event onCancelTransfer: (jobId: string) => void = () => {};
   @Event onRetryTransfer: (jobId: string) => void = () => {};
+  @Event onDismissTransfer: (jobId: string) => void = () => {};
+  @Event onClearFinishedTransfers: () => void = () => {};
   @Event onOpenFile: (file: ReceivedFileItem) => void = () => {};
+  @Event onOpenDir: () => void = () => {};
   @Event onDismissLastFile: () => void = () => {};
   @Event onHaptic: () => void = () => {};
 
@@ -799,293 +1217,309 @@ export struct FilePendingRows {
   }
 
   @Computed
-  get hasAnyRow(): boolean {
-    return this.receivedTexts.length > 0 || this.fileTransfers.length > 0 || this.lastReceivedFile !== null;
+  get visibleLastReceivedFile(): ReceivedFileItem | null {
+    if (this.lastReceivedFile === null) {
+      return null;
+    }
+    for (let i = 0; i < this.fileTransfers.length; i++) {
+      const job: TransferJobSnapshot = this.fileTransfers[i];
+      if (job.primarySavedPath !== null && job.primarySavedPath === this.lastReceivedFile.uri) {
+        return null;
+      }
+    }
+    return this.lastReceivedFile;
   }
 
-  private transferStatusText(job: TransferJobSnapshot): string {
-    if (job.phase === 'Reconnecting') {
-      return job.progressLine.length > 0
-        ? `${this.strings.fileReconnecting} · ${job.progressLine}`
-        : this.strings.fileReconnecting;
+  @Computed
+  get hasIncomingRows(): boolean {
+    return this.receivedTexts.length > 0 || this.visibleLastReceivedFile !== null;
+  }
+
+  @Computed
+  get hasAnyRow(): boolean {
+    return this.fileTransfers.length > 0 || this.hasIncomingRows;
+  }
+
+  @Computed
+  get finishedTransferCount(): number {
+    let count: number = 0;
+    for (let i = 0; i < this.fileTransfers.length; i++) {
+      if (!isTransferActive(this.fileTransfers[i].phase)) {
+        count += 1;
+      }
     }
-    if (job.phase === 'Failed') {
-      return job.errorMessage !== null ? job.errorMessage : this.strings.fileFailed;
-    }
-    if (job.progressLine.length > 0) {
-      return job.progressLine;
-    }
-    if (job.phase === 'Preparing') {
-      return this.strings.filePreparing;
-    }
-    if (job.phase === 'Cancelled') {
-      return this.strings.fileCancelled;
-    }
-    if (job.phase === 'Completed') {
-      return this.strings.fileComplete;
-    }
-    return this.strings.fileRunning;
+    return count;
+  }
+
+  @Computed
+  get stripFill(): string {
+    return this.palette.isDark ? '#0DFFFFFF' : '#6BFFFFFF';
+  }
+
+  @Computed
+  get stripBorder(): string {
+    return this.palette.isDark ? '#1AFFFFFF' : '#14000000';
+  }
+
+  @Computed
+  get stripDivider(): string {
+    return this.palette.isDark ? '#12FFFFFF' : '#10000000';
+  }
+
+  @Computed
+  get primaryInk(): string {
+    return this.palette.isDark ? '#CCFFFFFF' : '#CC1D1D1F';
+  }
+
+  @Computed
+  get secondaryInk(): string {
+    return this.palette.isDark ? '#88FFFFFF' : '#883C3C43';
   }
 
   build() {
     if (this.hasAnyRow) {
-      Column({ space: 7 }) {
-        Text(this.strings.fileIncomingSection)
-          .fontSize(12.5)
-          .fontWeight(FontWeight.Medium)
-          .fontColor(this.palette.label2)
-          .width('100%')
-          .padding({ left: 14, right: 14 })
-
-        LiquidGlassGroup({ cornerRadius: RcRadii.card }) {
-          ForEach(this.receivedTexts, (item: ReceivedTextItem, idx: number) => {
-            Column() {
-              if (idx > 0) {
-                HairlineDivider({ insetStart: 66, darkOverlay: this.darkOverlay })
-              }
-              Column({ space: 10 }) {
-                Row({ space: 12 }) {
-                  LiquidIconTile({
-                    symbol: item.isLink ? RcSymbols.WIFI : RcSymbols.CLIPBOARD,
-                    tint: this.palette.label,
-                    tileSize: 40,
-                    cornerRadius: 11,
-                  })
-                  Column({ space: 2 }) {
-                    Text(this.strings.textFrom(resolvePeerName(this.devices, item.peer)))
-                      .fontSize(14.5)
-                      .fontWeight(600)
-                      .fontColor(this.palette.label)
-                      .maxLines(1)
-                      .textOverflow({ overflow: TextOverflow.Ellipsis })
-                    Text(item.text)
-                      .fontSize(13.5)
-                      .fontColor(this.palette.label2)
-                      .lineHeight(18.5)
-                      .maxLines(2)
-                      .textOverflow({ overflow: TextOverflow.Ellipsis })
-                    Text(this.strings.textTapToPreview)
-                      .fontSize(11.5)
-                      .fontColor(this.palette.label3)
-                  }
-                  .alignItems(HorizontalAlign.Start)
+      Column({ space: 10 }) {
+        if (this.fileTransfers.length > 0) {
+          Column() {
+            if (this.finishedTransferCount >= 2) {
+              Row() {
+                Text(
+                  this.strings.isEn
+                    ? `${this.fileTransfers.length} transfers`
+                    : `${this.fileTransfers.length} 项传输`,
+                )
+                  .fontSize(11)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(this.secondaryInk)
+                  .maxLines(1)
                   .layoutWeight(1)
+
+                Text(this.strings.fileClearFinished)
+                  .fontSize(11)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(this.primaryInk)
+                  .maxLines(1)
+                  .borderRadius(6)
+                  .padding({ left: 6, right: 6, top: 2, bottom: 2 })
                   .onClick(() => {
                     this.onHaptic();
-                    this.onPreviewText(item);
+                    this.onClearFinishedTransfers();
                   })
-
-                  SmallDismissButton({
-                    accessibilityLabel: this.strings.close,
-                    darkOverlay: this.darkOverlay,
-                    onDismiss: () => this.onDismissText(item),
-                    onHaptic: () => this.onHaptic(),
-                  })
-                }
-                .width('100%')
-                .alignItems(VerticalAlign.Top)
-
-                Row({ space: 8 }) {
-                  if (item.isLink) {
-                    LiquidRowPillButton({
-                      text: this.strings.textOpenLink,
-                      primary: true,
-                      darkOverlay: this.darkOverlay,
-                      onAction: () => this.onUseText(item, true),
-                      onHaptic: () => this.onHaptic(),
-                    })
-                    LiquidRowPillButton({
-                      text: this.strings.copyBtn,
-                      primary: false,
-                      darkOverlay: this.darkOverlay,
-                      onAction: () => this.onUseText(item, false),
-                      onHaptic: () => this.onHaptic(),
-                    })
-                  } else {
-                    LiquidRowPillButton({
-                      text: this.strings.copyBtn,
-                      primary: true,
-                      darkOverlay: this.darkOverlay,
-                      onAction: () => this.onUseText(item, false),
-                      onHaptic: () => this.onHaptic(),
-                    })
-                  }
-                }
-                .width('100%')
-                .padding({ left: 52 })
               }
               .width('100%')
-              .padding({ left: 14, right: 12, top: 12, bottom: 12 })
-            }
-            .width('100%')
-          }, (item: ReceivedTextItem) => item.id)
+              .padding({ left: 12, right: 12, top: 5, bottom: 5 })
+              .alignItems(VerticalAlign.Center)
 
-          ForEach(this.fileTransfers, (job: TransferJobSnapshot, idx: number) => {
-            Column() {
-              if (idx > 0 || this.receivedTexts.length > 0) {
-                HairlineDivider({ insetStart: 66, darkOverlay: this.darkOverlay })
-              }
-              Column({ space: 10 }) {
-                Row({ space: 12 }) {
-                  LiquidIconTile({
-                    symbol: RcSymbols.FILE,
-                    tint: this.palette.label,
-                    tileSize: 40,
-                    cornerRadius: 11,
-                  })
-                  Column({ space: 4 }) {
-                    Text(job.title.length > 0 ? job.title : resolvePeerName(this.devices, job.peerId))
-                      .fontSize(14.5)
-                      .fontWeight(600)
-                      .fontColor(this.palette.label)
-                      .maxLines(1)
-                      .textOverflow({ overflow: TextOverflow.Ellipsis })
-                    Text(this.transferStatusText(job))
-                      .fontSize(13)
-                      .fontColor(job.phase === 'Failed' ? this.palette.redText : this.palette.label2)
-                      .maxLines(2)
-                      .textOverflow({ overflow: TextOverflow.Ellipsis })
-                    if (isTransferActive(job.phase)) {
-                      Stack({ alignContent: Alignment.Start }) {
-                        Column()
-                          .width('100%')
-                          .height(4)
-                          .borderRadius(RcRadii.pill)
-                          .backgroundColor(this.palette.separator)
-                        Column()
-                          .width(`${transferProgressPercent(job)}%`)
-                          .height(4)
-                          .borderRadius(RcRadii.pill)
-                          .backgroundColor(
-                            argbToCssRgba(this.palette.accent, job.phase === 'Reconnecting' ? 0.45 : 0.85),
-                          )
+              Column()
+                .width('100%')
+                .height(0.5)
+                .backgroundColor(this.stripDivider)
+                .hitTestBehavior(HitTestMode.None)
+            }
+
+            Repeat<TransferJobSnapshot>(this.fileTransfers)
+              .each((ri: RepeatItem<TransferJobSnapshot>) => {
+                CompactFileTransferRow({
+                  job: ri.item,
+                  isDark: this.palette.isDark,
+                  primaryInk: this.primaryInk,
+                  secondaryInk: this.secondaryInk,
+                  dividerColor: this.stripDivider,
+                  showDivider: ri.index > 0,
+                  onCancel: () => this.onCancelTransfer(ri.item.jobId),
+                  onRetry: () => this.onRetryTransfer(ri.item.jobId),
+                  onDismiss: () => this.onDismissTransfer(ri.item.jobId),
+                  onOpenDir: () => this.onOpenDir(),
+                  onHaptic: () => this.onHaptic(),
+                })
+              })
+              .key((job: TransferJobSnapshot) => job.jobId)
+          }
+          .width('100%')
+          .borderRadius(13)
+          .clip(true)
+          .backgroundColor(this.stripFill)
+          .border({ width: 0.5, color: this.stripBorder, radius: 13 })
+        }
+
+        if (this.hasIncomingRows) {
+          Column({ space: 7 }) {
+            Text(this.strings.fileIncomingSection)
+              .fontSize(12.5)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(this.palette.label2)
+              .letterSpacing(0.1)
+              .width('100%')
+              .padding({ left: 14, right: 14 })
+
+            LiquidGlassGroup({ cornerRadius: 22, darkOverlay: this.darkOverlay }) {
+              Column() {
+                ForEach(this.receivedTexts, (item: ReceivedTextItem, idx: number) => {
+                  Column() {
+                    if (idx > 0) {
+                      HairlineDivider({ insetStart: 66, darkOverlay: this.darkOverlay })
+                    }
+                    Column({ space: 10 }) {
+                      Row({ space: 12 }) {
+                        Column() {
+                          LiquidIconTile({
+                            darkOverlay: this.darkOverlay,
+                            symbol: item.isLink ? LINK_SYMBOL : RcSymbols.CLIPBOARD,
+                            tint: this.palette.label,
+                            tileSize: 40,
+                            cornerRadius: 11,
+                          })
+                        }
+                        .onClick(() => {
+                          this.onHaptic();
+                          this.onPreviewText(item);
+                        })
+
+                        Column({ space: 2 }) {
+                          Text(this.strings.textFrom(resolvePeerName(this.devices, item.peer)))
+                            .fontSize(14.5)
+                            .fontWeight(600)
+                            .fontColor(this.palette.label)
+                            .maxLines(1)
+                            .textOverflow({ overflow: TextOverflow.Ellipsis })
+                          Text(item.text)
+                            .fontSize(13.5)
+                            .fontColor(this.palette.label2)
+                            .lineHeight(18.5)
+                            .maxLines(2)
+                            .textOverflow({ overflow: TextOverflow.Ellipsis })
+                          Text(this.strings.textTapToPreview)
+                            .fontSize(11.5)
+                            .fontColor(this.palette.label3)
+                        }
+                        .alignItems(HorizontalAlign.Start)
+                        .layoutWeight(1)
+                        .onClick(() => {
+                          this.onHaptic();
+                          this.onPreviewText(item);
+                        })
+
+                        SmallDismissButton({
+                          accessibilityLabel: this.strings.close,
+                          darkOverlay: this.darkOverlay,
+                          onDismiss: () => this.onDismissText(item),
+                          onHaptic: () => this.onHaptic(),
+                        })
                       }
                       .width('100%')
-                      .height(4)
-                      .margin({ top: 2 })
-                    }
-                  }
-                  .alignItems(HorizontalAlign.Start)
-                  .layoutWeight(1)
-                }
-                .width('100%')
-                .alignItems(VerticalAlign.Top)
+                      .alignItems(VerticalAlign.Top)
 
-                if (
-                  job.canCancel ||
-                  job.canRetry ||
-                  (job.phase === 'Completed' && job.direction === 'Receive' && job.primarySavedPath !== null)
-                ) {
-                  Row({ space: 8 }) {
-                    if (job.canCancel) {
-                      LiquidRowPillButton({
-                        text: this.strings.cancel,
-                        primary: false,
-                        darkOverlay: this.darkOverlay,
-                        onAction: () => this.onCancelTransfer(job.jobId),
-                        onHaptic: () => this.onHaptic(),
-                      })
+                      Row({ space: 8 }) {
+                        if (item.isLink) {
+                          LiquidRowPillButton({
+                            text: this.strings.textOpenLink,
+                            primary: true,
+                            darkOverlay: this.darkOverlay,
+                            onAction: () => this.onUseText(item, true),
+                            onHaptic: () => this.onHaptic(),
+                          })
+                          LiquidRowPillButton({
+                            text: this.strings.copyBtn,
+                            primary: false,
+                            darkOverlay: this.darkOverlay,
+                            onAction: () => this.onUseText(item, false),
+                            onHaptic: () => this.onHaptic(),
+                          })
+                        } else {
+                          LiquidRowPillButton({
+                            text: this.strings.copyBtn,
+                            primary: true,
+                            darkOverlay: this.darkOverlay,
+                            onAction: () => this.onUseText(item, false),
+                            onHaptic: () => this.onHaptic(),
+                          })
+                        }
+                      }
+                      .width('100%')
+                      .padding({ left: 52 })
                     }
-                    if (job.canRetry) {
-                      LiquidRowPillButton({
-                        text: this.strings.retry,
-                        primary: true,
-                        darkOverlay: this.darkOverlay,
-                        onAction: () => this.onRetryTransfer(job.jobId),
-                        onHaptic: () => this.onHaptic(),
-                      })
-                    }
-                    if (job.phase === 'Completed' && job.direction === 'Receive' && job.primarySavedPath !== null) {
-                      LiquidRowPillButton({
-                        text: job.primarySavedPath.toLowerCase().endsWith('.hap')
-                          ? this.strings.fileInstall
-                          : this.strings.fileOpen,
-                        primary: true,
-                        darkOverlay: this.darkOverlay,
-                        onAction: () => {
-                          if (job.primarySavedPath !== null) {
-                            this.onOpenFile({
-                              name: transferFileName(job.primarySavedPath),
-                              uri: job.primarySavedPath,
-                            });
-                          }
-                        },
-                        onHaptic: () => this.onHaptic(),
-                      })
-                    }
+                    .width('100%')
+                    .padding({ left: 14, right: 12, top: 12, bottom: 12 })
                   }
                   .width('100%')
-                  .padding({ left: 52 })
-                }
-              }
-              .width('100%')
-              .padding({ left: 14, right: 12, top: 12, bottom: 12 })
-            }
-            .width('100%')
-          }, (job: TransferJobSnapshot) =>
-            `${job.jobId}_${job.phase}_${job.bytesDone}_${job.filesDone}_${job.progressLine}`)
+                }, (item: ReceivedTextItem) => item.id)
 
-          if (this.lastReceivedFile !== null) {
-            Column() {
-              if (this.receivedTexts.length > 0 || this.fileTransfers.length > 0) {
-                HairlineDivider({ insetStart: 66, darkOverlay: this.darkOverlay })
-              }
-              Column({ space: 10 }) {
-                Row({ space: 12 }) {
-                  LiquidIconTile({
-                    symbol: RcSymbols.FILE,
-                    tint: this.palette.label,
-                    tileSize: 40,
-                    cornerRadius: 11,
-                  })
-                  Column({ space: 2 }) {
-                    Text(this.strings.fileComplete)
-                      .fontSize(12)
-                      .fontColor(this.palette.label2)
-                      .maxLines(1)
-                    Text(this.strings.fileReceived(this.lastReceivedFile.name))
-                      .fontSize(14.5)
-                      .fontWeight(600)
-                      .fontColor(this.palette.label)
-                      .maxLines(2)
-                      .textOverflow({ overflow: TextOverflow.Ellipsis })
-                  }
-                  .alignItems(HorizontalAlign.Start)
-                  .layoutWeight(1)
+                if (this.visibleLastReceivedFile !== null) {
+                  Column() {
+                    if (this.receivedTexts.length > 0) {
+                      HairlineDivider({ insetStart: 66, darkOverlay: this.darkOverlay })
+                    }
+                    Column({ space: 10 }) {
+                      Row({ space: 12 }) {
+                        LiquidIconTile({
+                          darkOverlay: this.darkOverlay,
+                          symbol: RcSymbols.FILE,
+                          tint: this.palette.label,
+                          tileSize: 40,
+                          cornerRadius: 11,
+                        })
 
-                  SmallDismissButton({
-                    accessibilityLabel: this.strings.close,
-                    darkOverlay: this.darkOverlay,
-                    onDismiss: () => this.onDismissLastFile(),
-                    onHaptic: () => this.onHaptic(),
-                  })
-                }
-                .width('100%')
-                .alignItems(VerticalAlign.Top)
+                        Column({ space: 2 }) {
+                          Text(this.strings.fileComplete)
+                            .fontSize(12)
+                            .fontColor(this.palette.label2)
+                            .maxLines(1)
+                            .textOverflow({ overflow: TextOverflow.Ellipsis })
+                          Text(this.strings.fileReceived(this.visibleLastReceivedFile.name))
+                            .fontSize(14.5)
+                            .fontWeight(600)
+                            .fontColor(this.palette.label)
+                            .maxLines(2)
+                            .textOverflow({ overflow: TextOverflow.Ellipsis })
+                        }
+                        .alignItems(HorizontalAlign.Start)
+                        .layoutWeight(1)
 
-                Row({ space: 8 }) {
-                  LiquidRowPillButton({
-                    text: this.lastReceivedFile.name.toLowerCase().endsWith('.hap')
-                      ? this.strings.fileInstall
-                      : this.strings.fileOpen,
-                    primary: true,
-                    darkOverlay: this.darkOverlay,
-                    onAction: () => {
-                      if (this.lastReceivedFile !== null) {
-                        this.onOpenFile(this.lastReceivedFile);
+                        SmallDismissButton({
+                          accessibilityLabel: this.strings.close,
+                          darkOverlay: this.darkOverlay,
+                          onDismiss: () => this.onDismissLastFile(),
+                          onHaptic: () => this.onHaptic(),
+                        })
                       }
-                    },
-                    onHaptic: () => this.onHaptic(),
-                  })
+                      .width('100%')
+                      .alignItems(VerticalAlign.Top)
+
+                      Row({ space: 8 }) {
+                        LiquidRowPillButton({
+                          text: this.visibleLastReceivedFile.name.toLowerCase().endsWith('.hap')
+                            ? this.strings.fileInstall
+                            : this.strings.fileOpen,
+                          primary: true,
+                          darkOverlay: this.darkOverlay,
+                          onAction: () => {
+                            if (this.visibleLastReceivedFile !== null) {
+                              this.onOpenFile(this.visibleLastReceivedFile);
+                            }
+                          },
+                          onHaptic: () => this.onHaptic(),
+                        })
+                        LiquidRowPillButton({
+                          text: this.strings.fileOpenFolder,
+                          primary: false,
+                          darkOverlay: this.darkOverlay,
+                          onAction: () => this.onOpenDir(),
+                          onHaptic: () => this.onHaptic(),
+                        })
+                      }
+                      .width('100%')
+                      .padding({ left: 52 })
+                    }
+                    .width('100%')
+                    .padding({ left: 14, right: 12, top: 12, bottom: 12 })
+                  }
+                  .width('100%')
                 }
-                .width('100%')
-                .padding({ left: 52 })
               }
               .width('100%')
-              .padding({ left: 14, right: 12, top: 12, bottom: 12 })
             }
-            .width('100%')
           }
+          .width('100%')
         }
       }
       .width('100%')
@@ -1120,7 +1554,7 @@ export struct IncomingTextBanner {
       Row({ space: 10 }) {
         LiquidIconTile({
           darkOverlay: this.darkOverlay,
-          symbol: this.item.isLink ? RcSymbols.WIFI : RcSymbols.CLIPBOARD,
+          symbol: this.item.isLink ? LINK_SYMBOL : RcSymbols.CLIPBOARD,
           tint: this.palette.label,
           tileSize: 34,
           cornerRadius: 10,
@@ -1142,12 +1576,6 @@ export struct IncomingTextBanner {
         }
         .alignItems(HorizontalAlign.Start)
         .layoutWeight(1)
-        .onClick(() => {
-          this.onHaptic();
-          if (this.item !== null) {
-            this.onPreview(this.item);
-          }
-        })
 
         LiquidRowPillButton({
           text: this.item.isLink ? this.strings.textOpenLink : this.strings.copyBtn,
@@ -1178,7 +1606,7 @@ export struct IncomingTextBanner {
       .alignItems(VerticalAlign.Center)
       .borderRadius(RcRadii.card)
       .clip(true)
-      .backdropBlur(24)
+      .backdropBlur(Math.max(0, Math.round(scaleGlassBlurRadius(24, this.env.glassBlur))))
       .backgroundColor(this.palette.isDark ? '#F51C1D24' : '#FAFFFFFF')
       .border({ width: 1, color: this.palette.rimHi, radius: RcRadii.card })
       .shadow({
@@ -1186,6 +1614,12 @@ export struct IncomingTextBanner {
         color: this.palette.isDark ? '#9E000000' : '#3D19243E',
         offsetX: 0,
         offsetY: 8,
+      })
+      .onClick(() => {
+        this.onHaptic();
+        if (this.item !== null) {
+          this.onPreview(this.item);
+        }
       })
     }
   }

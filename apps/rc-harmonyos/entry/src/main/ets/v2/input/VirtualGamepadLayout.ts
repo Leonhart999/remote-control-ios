@@ -1,4 +1,5 @@
 import { HapticLevel } from '../model/Models';
+import { VirtualGamepadHaptics } from '../ui/TouchHaptics';
 
 function clampNumber(value: number, min: number, max: number): number {
   if (value < min) {
@@ -497,6 +498,9 @@ export class VirtualGamepadLayoutStore {
   static readonly KEY_LANDSCAPE: string = 'layout_landscape_v1';
   static readonly KEY_RUMBLE_STRENGTH: string = 'rumble_strength_v1';
 
+  /** Optional platform callback invoked when saved rumble strength drops to 0. */
+  static onStopGameRumble: (() => void) | null = null;
+
   private static normalizedRumbleStrength(value: number): number {
     return Number.isFinite(value)
       ? clampNumber(value, 0, 1)
@@ -509,6 +513,7 @@ export class VirtualGamepadLayoutStore {
     const sharedRumble = VirtualGamepadLayoutStore.normalizedRumbleStrength(
       storage.getFloat(VirtualGamepadLayoutStore.KEY_RUMBLE_STRENGTH, parsed.rumbleStrength),
     );
+    VirtualGamepadHaptics.setRumbleStrength(sharedRumble);
     return parsed.copy({ rumbleStrength: sharedRumble });
   }
 
@@ -516,9 +521,19 @@ export class VirtualGamepadLayoutStore {
     storage: VirtualGamepadPrefsStorage,
     compact: boolean,
     config: VirtualGamepadLayoutConfig,
+    onStopRumble?: () => void,
   ): number {
     const key = compact ? VirtualGamepadLayoutStore.KEY_PORTRAIT : VirtualGamepadLayoutStore.KEY_LANDSCAPE;
     const clamped = VirtualGamepadLayoutStore.normalizedRumbleStrength(config.rumbleStrength);
+    VirtualGamepadHaptics.setRumbleStrength(clamped);
+    if (clamped <= 0) {
+      VirtualGamepadHaptics.clearRumbleStateLocked();
+      if (onStopRumble !== undefined) {
+        onStopRumble();
+      } else if (VirtualGamepadLayoutStore.onStopGameRumble !== null) {
+        VirtualGamepadLayoutStore.onStopGameRumble();
+      }
+    }
     if (storage.putString !== undefined) {
       storage.putString(key, config.copy({ rumbleStrength: clamped }).toJson());
     }

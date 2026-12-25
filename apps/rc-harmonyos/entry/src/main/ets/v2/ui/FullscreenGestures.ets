@@ -255,6 +255,8 @@ export struct FullscreenGestures {
   @Event onSendTouchFrame: (words: Int32Array) => void = (_words: Int32Array): void => {};
   @Event onConfirmedTapUp: (gesture: number | null, anchor: Offset) => void =
     (_gesture: number | null, _anchor: Offset): void => {};
+  @Event onNativeTapConfirmed: (gesture: number | null, anchor: Offset) => void =
+    (_gesture: number | null, _anchor: Offset): void => {};
   @Event onReleaseModifiers: () => void = EMPTY_VOID;
   @Event onThreeFingerKeyboard: (action: ThreeFingerKeyboardAction) => void =
     (_action: ThreeFingerKeyboardAction): void => {};
@@ -294,7 +296,6 @@ export struct FullscreenGestures {
   private pendingImeGesture: number | null = null;
   private lastLocalMoveMs: number = -1;
   private cursorChecked: boolean = false;
-  private windowFocused: boolean = true;
   private readonly suppressedTouchIds: Set<number> = new Set<number>();
   private readonly suppressedNativeTouchIds: Set<number> = new Set<number>();
 
@@ -365,7 +366,10 @@ export struct FullscreenGestures {
       this.connected &&
       this.hostSupportsNativeTouch &&
       this.nativeMultiTouchEnabled &&
-      this.touchMode === TouchMode.Direct
+      this.touchMode === TouchMode.Direct &&
+      !this.menuExpanded &&
+      !this.virtualKbmOpen &&
+      !this.sheetCoveringDesktop
     );
   }
 
@@ -382,19 +386,23 @@ export struct FullscreenGestures {
     this.localCursorNormY = this.cursorNormY;
   }
 
-  @Monitor('imeLiftY')
-  onImeLiftChanged(): void {
-    this.previousImeLiftY = this.currentImeLiftY;
-    this.currentImeLiftY = this.imeLiftY;
-  }
-
-  @Monitor('connected', 'hostSupportsNativeTouch', 'nativeMultiTouchEnabled', 'touchMode')
+  @Monitor(
+    'connected',
+    'hostSupportsNativeTouch',
+    'nativeMultiTouchEnabled',
+    'touchMode',
+    'menuExpanded',
+    'virtualKbmOpen',
+    'sheetCoveringDesktop',
+  )
   onInputModeChanged(): void {
     if (!this.nativeInteractive) {
       this.nativeTouchInput.cancel();
       this.nativeTapTracker.cancel();
     }
-    this.cancelFingerGestures();
+    if (this.activeTouchRoute !== ActiveTouchRoute.SwallowUntilUp) {
+      this.cancelFingerGestures();
+    }
     this.stopInertia();
   }
 
@@ -431,7 +439,7 @@ export struct FullscreenGestures {
   @Monitor('env.pageVisible')
   onPageVisibilityChanged(): void {
     if (!this.env.pageVisible) {
-      this.handleFocusLost();
+      this.handlePageHidden();
     }
   }
 
@@ -1052,7 +1060,7 @@ export struct FullscreenGestures {
 
   private startScrollFling(velocity: number, horizontal: boolean, carry: WheelCarry): void {
     this.stopInertia();
-    if (!this.windowFocused || !this.env.pageVisible || this.hasActiveModifiers) {
+    if (!this.env.pageVisible || this.hasActiveModifiers) {
       return;
     }
     if (Math.abs(velocity) < SCROLL_FLING_STOP_SPEED) {
@@ -1067,7 +1075,7 @@ export struct FullscreenGestures {
 
   private startPanFling(velocity: Offset): void {
     this.stopInertia();
-    if (!this.windowFocused || !this.env.pageVisible) {
+    if (!this.env.pageVisible) {
       return;
     }
     const speed = velocity.getDistance();
@@ -1136,7 +1144,7 @@ export struct FullscreenGestures {
     const decay = Math.exp(-FLING_DECAY_RATE * dtSec);
 
     if (this.inertiaKind === InertiaKind.ScrollFling) {
-      if (!this.windowFocused || !this.env.pageVisible || this.hasActiveModifiers) {
+      if (!this.env.pageVisible || this.hasActiveModifiers) {
         this.stopInertia();
         return;
       }
@@ -1153,7 +1161,7 @@ export struct FullscreenGestures {
     }
 
     if (this.inertiaKind === InertiaKind.PanFling) {
-      if (!this.windowFocused || !this.env.pageVisible) {
+      if (!this.env.pageVisible) {
         this.stopInertia();
         return;
       }
@@ -1272,8 +1280,7 @@ export struct FullscreenGestures {
     this.axisPinchActive = false;
   }
 
-  private handleFocusLost(): void {
-    this.windowFocused = false;
+  private handlePageHidden(): void {
     this.cancelAllActiveInteractions();
     this.externalMouseCtrl.releaseAll();
     this.onReleaseAllKeys();
@@ -1518,6 +1525,24 @@ export struct FullscreenGestures {
         norm,
         gesture,
       );
+      let isFreshSequence = true;
+      for (let i = 0; i < activeTouches.length; i++) {
+        const t = activeTouches[i];
+        let isNewDown = false;
+        for (let c = 0; c < changed.length; c++) {
+          if (changed[c].id === t.id && changed[c].type === TouchType.Down) {
+            isNewDown = true;
+            break;
+          }
+        }
+        if (!isNewDown) {
+          isFreshSequence = false;
+          break;
+        }
+      }
+      if (isFreshSequence) {
+        this.nativeTouchInput.cancel();
+      }
       for (let c = 0; c < changed.length; c++) {
         const ch = changed[c];
         if (ch.type !== TouchType.Down || this.suppressedNativeTouchIds.has(ch.id)) {
@@ -1566,16 +1591,6 @@ export struct FullscreenGestures {
       if (!hasAllowedUp) {
         return;
       }
-      if (primary === null && activeTouches.length > 0) {
-        primary = activeTouches[0];
-      }
-      if (primary !== null) {
-        const norm = this.liveMapToStream(new Offset(primary.x, primary.y), false);
-        const tap = this.nativeTapTracker.onUp(primary.x, primary.y, nowMs, activeTouches.length, norm);
-        if (tap !== null) {
-          this.onConfirmedTapUp(tap.gesture, tap.norm);
-        }
-      }
       for (let c = 0; c < changed.length; c++) {
         const ch = changed[c];
         if (ch.type !== TouchType.Up) {
@@ -1584,6 +1599,17 @@ export struct FullscreenGestures {
         const idx = this.indexOfTouchId(activeTouches, ch.id);
         if (idx >= 0) {
           this.dispatchNativeFrame(activeTouches, idx, NATIVE_TOUCH_UP, event.sourceTool);
+        }
+      }
+      if (primary === null && activeTouches.length > 0) {
+        primary = activeTouches[0];
+      }
+      if (primary !== null) {
+        const norm = this.liveMapToStream(new Offset(primary.x, primary.y), true);
+        const tap = this.nativeTapTracker.onUp(primary.x, primary.y, nowMs, activeTouches.length, norm);
+        if (tap !== null) {
+          this.onLastTapNormChange(tap.norm.x, tap.norm.y);
+          this.onNativeTapConfirmed(tap.gesture, tap.norm);
         }
       }
     }
@@ -1870,6 +1896,9 @@ export struct FullscreenGestures {
     }
     const nowMs = nsToMs(event.timestamp);
     if (event.action === MouseAction.Press) {
+      if (this.isPointInBlockedRect(event.x, event.y)) {
+        return;
+      }
       this.stopInertia();
       this.onExternalMouseActiveChange(true);
       this.onCapsuleDimmed();
@@ -1881,9 +1910,7 @@ export struct FullscreenGestures {
         this.onMenuExpandedChange(false);
         return;
       }
-      if (!this.isPointInBlockedRect(event.x, event.y)) {
-        this.requestFocusIfAllowed();
-      }
+      this.requestFocusIfAllowed();
       this.moveExternalMouseTo(event.x, event.y, true);
       this.externalMouseCtrl.onMouseEvent(event, nowMs);
       return;
@@ -2034,11 +2061,8 @@ export struct FullscreenGestures {
         }
       })
       .attributeModifier(this.axisModifier)
-      .onFocus((): void => {
-        this.windowFocused = true;
-      })
       .onBlur((): void => {
-        this.handleFocusLost();
+        this.onReleaseAllKeys();
       })
   }
 }

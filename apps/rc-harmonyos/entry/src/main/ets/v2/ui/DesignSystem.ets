@@ -4,16 +4,20 @@ import { windowEnv, WindowEnvStore } from '../state/WindowEnvStore';
 import type { AmbientBlobSpec, RcPalette } from './Theme';
 import {
   argbToCssRgba,
+  DARK_GLASS_RIM_STOPS,
   DarkRcPalette,
   FROSTED_DARK_GLASS_FILL,
   FROSTED_LIGHT_GLASS_FILL,
   getAmbientWallpaperBlobs,
   getAmbientWallpaperStops,
   getRcPalette,
+  LIGHT_GLASS_RIM_STOPS,
   OVERLAY_DARK_GLASS_FILL,
   PLAIN_DARK_GLASS_FILL,
   PLAIN_LIGHT_GLASS_FILL,
   RcRadii,
+  scaleGlassBlurRadius,
+  scaleGlassGradientStops,
 } from './Theme';
 import {
   MotionParams,
@@ -21,7 +25,7 @@ import {
   SCALE_PRESS_PILL,
   SCALE_PRESS_SHEET_BUTTON,
 } from './Motion';
-import { GlassBackdrop, supportsBackdropBlur } from './GlassBackdrop';
+import { GlassBackdrop, GlassRimStroke, supportsBackdropBlur, traceRoundedRect } from './GlassBackdrop';
 
 export enum PillButtonStyle {
   Primary = 0,
@@ -30,27 +34,6 @@ export enum PillButtonStyle {
 }
 
 export type BadgeTone = 'online' | 'direct' | 'relay' | 'warn' | 'danger' | 'offline' | 'neutral';
-
-export interface QualityPreset {
-  value: number;
-  label: string;
-}
-
-export const QualityResPresets: Array<QualityPreset> = [
-  { value: 0, label: '自动' },
-  { value: 1, label: '原生' },
-  { value: 1440, label: '1440p' },
-  { value: 1080, label: '1080p' },
-  { value: 720, label: '720p' },
-];
-
-export const QualityFpsPresets: Array<QualityPreset> = [
-  { value: 0, label: '自动' },
-  { value: 30, label: '30' },
-  { value: 60, label: '60' },
-  { value: 120, label: '120' },
-  { value: 144, label: '144' },
-];
 
 /**
  * Curated HarmonyOS NEXT native SymbolGlyph resources (`sys.symbol.*`).
@@ -70,6 +53,7 @@ export class RcSymbols {
   static readonly LOCK: Resource = $r('sys.symbol.lock_fill');
   static readonly EYE_SLASH: Resource = $r('sys.symbol.eye_slash');
   static readonly FILE: Resource = $r('sys.symbol.doc_text');
+  static readonly FOLDER: Resource = $r('sys.symbol.folder');
   static readonly REFRESH: Resource = $r('sys.symbol.arrow_clockwise');
   static readonly WIFI: Resource = $r('sys.symbol.wifi');
   static readonly ROTATE: Resource = $r('sys.symbol.rectangle_rotate');
@@ -80,6 +64,12 @@ export class RcSymbols {
   static readonly CLIPBOARD: Resource = $r('sys.symbol.doc_plaintext');
   static readonly TOUCHPAD: Resource = $r('sys.symbol.hand_tap');
   static readonly SHIELD: Resource = $r('sys.symbol.checkmark_shield');
+  static readonly TUNE: Resource = $r('sys.symbol.slider_horizontal_2');
+  static readonly HELP_CIRCLE: Resource = $r('sys.symbol.questionmark_circle');
+  static readonly CLOSE_SIDEBAR: Resource = $r('sys.symbol.close_sidebar');
+  static readonly TEXT_CLIPBOARD: Resource = $r('sys.symbol.text_clipboard');
+  static readonly ARROW_UP: Resource = $r('sys.symbol.arrow_up');
+  static readonly ARROW_DOWN: Resource = $r('sys.symbol.arrow_down');
 }
 
 /**
@@ -95,47 +85,6 @@ export class RcMediaIcons {
 // ---------------------------------------------------------------------------
 // Canvas2D Geometry & Specular Drawing Helpers
 // ---------------------------------------------------------------------------
-
-function appendRoundedRectPath(
-  ctx: CanvasRenderingContext2D,
-  x: number,
-  y: number,
-  w: number,
-  h: number,
-  radius: number,
-): void {
-  const r = Math.max(0, Math.min(radius, Math.min(w, h) / 2));
-  ctx.moveTo(x + r, y);
-  ctx.lineTo(x + w - r, y);
-  if (r > 0) {
-    ctx.arc(x + w - r, y + r, r, -Math.PI / 2, 0, false);
-  }
-  ctx.lineTo(x + w, y + h - r);
-  if (r > 0) {
-    ctx.arc(x + w - r, y + h - r, r, 0, Math.PI / 2, false);
-  }
-  ctx.lineTo(x + r, y + h);
-  if (r > 0) {
-    ctx.arc(x + r, y + h - r, r, Math.PI / 2, Math.PI, false);
-  }
-  ctx.lineTo(x, y + r);
-  if (r > 0) {
-    ctx.arc(x + r, y + r, r, Math.PI, Math.PI * 1.5, false);
-  }
-  ctx.closePath();
-}
-
-function traceRoundedRect(
-  ctx: CanvasRenderingContext2D,
-  x: number,
-  y: number,
-  w: number,
-  h: number,
-  radius: number,
-): void {
-  ctx.beginPath();
-  appendRoundedRectPath(ctx, x, y, w, h, radius);
-}
 
 interface ParsedRgbaStop {
   pos: number;
@@ -605,6 +554,9 @@ export struct FloatingGlass {
   @Param darkOverlay: boolean = false;
   @Param translucent: boolean = false;
   @Param elevation: number = 12;
+  @Param glassTranslucency: number | undefined = undefined;
+  @Param glassBlur: number | undefined = undefined;
+  @Param frostedFill: Array<[string, number]> | undefined = undefined;
   @Param backdrop: GlassBackdrop | undefined = undefined;
   @BuilderParam content: () => void = this.defaultEmptyBuilder;
 
@@ -622,6 +574,16 @@ export struct FloatingGlass {
   }
 
   @Computed
+  get effectiveGlassTranslucency(): number {
+    return this.glassTranslucency !== undefined ? this.glassTranslucency : this.env.glassTranslucency;
+  }
+
+  @Computed
+  get effectiveGlassBlur(): number {
+    return this.glassBlur !== undefined ? this.glassBlur : this.env.glassBlur;
+  }
+
+  @Computed
   get isFrosted(): boolean {
     return this.backdrop !== undefined && this.backdrop.active && supportsBackdropBlur;
   }
@@ -631,7 +593,15 @@ export struct FloatingGlass {
     if (!this.isFrosted || this.backdrop === undefined) {
       return 0;
     }
-    return Math.max(0, this.backdrop.radius);
+    return Math.max(0, scaleGlassBlurRadius(this.backdrop.radius, this.effectiveGlassBlur));
+  }
+
+  @Computed
+  get effectiveSaturation(): number {
+    if (!this.isFrosted || this.backdrop === undefined) {
+      return 1.0;
+    }
+    return Math.min(1.15, Math.max(1.0, this.backdrop.saturation));
   }
 
   @Computed
@@ -644,36 +614,70 @@ export struct FloatingGlass {
 
   @Computed
   get glassFill(): Array<[string, number]> {
-    if (this.isFrosted) {
-      if (this.translucent && this.isDarkGlass) {
-        return [['#6E545866', 0.0], ['#4D262832', 0.24], ['#3D16171E', 1.0]];
-      }
-      return this.isDarkGlass ? FROSTED_DARK_GLASS_FILL : FROSTED_LIGHT_GLASS_FILL;
+    const base: Array<[string, number]> = this.isFrosted
+      ? (this.frostedFill ?? (this.isDarkGlass ? FROSTED_DARK_GLASS_FILL : FROSTED_LIGHT_GLASS_FILL))
+      : (this.darkOverlay
+        ? OVERLAY_DARK_GLASS_FILL
+        : (this.env.isDark ? PLAIN_DARK_GLASS_FILL : PLAIN_LIGHT_GLASS_FILL));
+    const minFactor: number = this.isDarkGlass ? 0.15 : 0.25;
+    const maxFactor: number = this.isDarkGlass ? 1.35 : 1.25;
+    return scaleGlassGradientStops(base, this.effectiveGlassTranslucency, minFactor, maxFactor);
+  }
+
+  @Computed
+  get sheenStops(): Array<[string, number]> {
+    if (this.isDarkGlass) {
+      return [
+        ['#14FFFFFF', 0.0],
+        ['#00FFFFFF', 0.20],
+      ];
     }
-    if (this.darkOverlay) {
-      if (this.translucent) {
-        return [['#75484B58', 0.0], ['#5722242E', 0.24], ['#4714151C', 1.0]];
-      }
-      return OVERLAY_DARK_GLASS_FILL;
-    }
-    return this.env.isDark ? PLAIN_DARK_GLASS_FILL : PLAIN_LIGHT_GLASS_FILL;
+    return [
+      ['#6BFFFFFF', 0.0],
+      ['#00FFFFFF', 0.22],
+    ];
   }
 
   build() {
     Stack({ alignContent: Alignment.Center }) {
       this.content()
+
+      if (this.boxW > 0 && this.boxH > 0) {
+        // Soft top 22% specular sheen matching Android `DesignSystem.kt:137-141,222-225`
+        Column()
+          .width(this.boxW)
+          .height(this.boxH)
+          .borderRadius(this.effectiveRadius)
+          .clip(true)
+          .linearGradient({
+            angle: 180,
+            colors: this.sheenStops,
+          })
+          .hitTestBehavior(HitTestMode.None)
+          .focusable(false)
+
+        // 0.9vp 4-stop diagonal specular rim around full rounded perimeter
+        GlassRimStroke({
+          strokeW: this.boxW,
+          strokeH: this.boxH,
+          cornerRadius: this.effectiveRadius,
+          strokeWidth: 0.9,
+          stops: this.isDarkGlass ? DARK_GLASS_RIM_STOPS : LIGHT_GLASS_RIM_STOPS,
+        })
+          .hitTestBehavior(HitTestMode.None)
+      }
     }
     .borderRadius(this.effectiveRadius)
     .clip(true)
-    .backdropBlur(this.blurRadius)
+    .backgroundEffect({
+      radius: this.blurRadius,
+      saturation: this.effectiveSaturation,
+      brightness: 1.0,
+      color: '#00000000',
+    })
     .linearGradient({
       angle: 180,
       colors: this.glassFill,
-    })
-    .border({
-      width: 0.9,
-      color: this.isDarkGlass ? (this.translucent ? '#59FFFFFF' : '#38FFFFFF') : '#CCFFFFFF',
-      radius: this.effectiveRadius,
     })
     .shadow(
       this.elevation > 0
@@ -697,7 +701,7 @@ export struct FloatingGlass {
 }
 
 // ---------------------------------------------------------------------------
-// LiquidGlassGroup & SectionHeader — 1:1 parity with Android `DesignSystem.kt:434-474`
+// LiquidGlassGroup & SectionHeader — 1:1 parity with Android `DesignSystem.kt:526-566`
 // ---------------------------------------------------------------------------
 
 @ComponentV2
@@ -707,6 +711,8 @@ export struct LiquidGlassGroup {
   @Param cornerRadius: number = RcRadii.card;
   @BuilderParam content: () => void = this.defaultEmptyBuilder;
 
+  @Local private boxW: number = 0;
+  @Local private boxH: number = 0;
   private env: WindowEnvStore = windowEnv;
 
   @Builder
@@ -718,19 +724,47 @@ export struct LiquidGlassGroup {
     return this.darkOverlay ? DarkRcPalette : getRcPalette(this.env.isDark);
   }
 
+  @Computed
+  get rimStops(): Array<[number, string]> {
+    const p: RcPalette = this.palette;
+    return [
+      [0.0, p.rimHi],
+      [0.32, p.rimMid],
+      [0.62, '#00000000'],
+      [1.0, p.rimLo],
+    ];
+  }
+
   build() {
-    Column() {
-      this.content()
+    Stack({ alignContent: Alignment.TopStart }) {
+      Column() {
+        this.content()
+      }
+      .width('100%')
+      .onAreaChange((_oldArea: Area, newArea: Area) => {
+        const w: number = typeof newArea.width === 'number' ? newArea.width : 0;
+        const h: number = typeof newArea.height === 'number' ? newArea.height : 0;
+        if (w > 0 && h > 0 && (Math.abs(w - this.boxW) > 0.5 || Math.abs(h - this.boxH) > 0.5)) {
+          this.boxW = w;
+          this.boxH = h;
+        }
+      })
+
+      if (this.boxW > 0 && this.boxH > 0) {
+        GlassRimStroke({
+          strokeW: this.boxW,
+          strokeH: this.boxH,
+          cornerRadius: this.cornerRadius,
+          strokeWidth: 1.0,
+          stops: this.rimStops,
+        })
+          .hitTestBehavior(HitTestMode.None)
+      }
     }
     .width('100%')
     .borderRadius(this.cornerRadius)
     .clip(true)
     .backgroundColor(this.muted ? this.palette.bgGroupedMuted : this.palette.bgGrouped)
-    .border({
-      width: 1.0,
-      color: this.palette.isDark ? '#26FFFFFF' : '#B8FFFFFF',
-      radius: this.cornerRadius,
-    })
     .shadow(
       this.palette.isDark
         ? { radius: 0, color: '#00000000', offsetX: 0, offsetY: 0 }
@@ -786,7 +820,7 @@ export struct SectionHeader {
 }
 
 // ---------------------------------------------------------------------------
-// BackArrowIcon & GearIcon — 1:1 parity with Android `DesignSystem.kt:357-428`
+// Native navigation symbols; strokeWidth remains an accepted caller parameter.
 // ---------------------------------------------------------------------------
 
 @ComponentV2
@@ -795,49 +829,11 @@ export struct BackArrowIcon {
   @Param iconSize: number = 20;
   @Param strokeWidth: number = 1.85;
 
-  private settings: RenderingContextSettings = new RenderingContextSettings(true);
-  private ctx: CanvasRenderingContext2D = new CanvasRenderingContext2D(this.settings);
-  private ready: boolean = false;
-
-  @Monitor('tint', 'iconSize', 'strokeWidth')
-  onVisualChange(): void {
-    this.drawChevron();
-  }
-
-  private drawChevron(): void {
-    if (!this.ready) {
-      return;
-    }
-    const w = this.ctx.width;
-    const h = this.ctx.height;
-    if (w <= 0 || h <= 0) {
-      return;
-    }
-    const ctx = this.ctx;
-    ctx.clearRect(0, 0, w, h);
-    ctx.beginPath();
-    ctx.moveTo(w * 0.64, h * 0.19);
-    ctx.lineTo(w * 0.33, h * 0.50);
-    ctx.lineTo(w * 0.64, h * 0.81);
-    ctx.strokeStyle = argbToCssRgba(this.tint);
-    ctx.lineWidth = this.strokeWidth;
-    ctx.lineCap = 'round';
-    ctx.lineJoin = 'round';
-    ctx.stroke();
-  }
-
   build() {
-    Canvas(this.ctx)
-      .width(this.iconSize)
-      .height(this.iconSize)
+    SymbolGlyph(RcSymbols.BACK)
+      .fontSize(this.iconSize)
+      .fontColor([this.tint])
       .hitTestBehavior(HitTestMode.None)
-      .onReady(() => {
-        this.ready = true;
-        this.drawChevron();
-      })
-      .onAreaChange(() => {
-        this.drawChevron();
-      })
   }
 }
 
@@ -847,94 +843,11 @@ export struct GearIcon {
   @Param iconSize: number = 21;
   @Param strokeWidth: number = 1.5;
 
-  private settings: RenderingContextSettings = new RenderingContextSettings(true);
-  private ctx: CanvasRenderingContext2D = new CanvasRenderingContext2D(this.settings);
-  private ready: boolean = false;
-
-  @Monitor('tint', 'iconSize', 'strokeWidth')
-  onVisualChange(): void {
-    this.drawGear();
-  }
-
-  private drawGear(): void {
-    if (!this.ready) {
-      return;
-    }
-    const w = this.ctx.width;
-    const h = this.ctx.height;
-    if (w <= 0 || h <= 0) {
-      return;
-    }
-    const ctx = this.ctx;
-    ctx.clearRect(0, 0, w, h);
-
-    const s = Math.min(w, h);
-    const cx = w / 2;
-    const cy = h / 2;
-    const teeth = 6;
-    const outer = s * 0.45;
-    const root = s * 0.345;
-    const pitch = (2 * Math.PI) / teeth;
-    const topHalf = pitch * 0.22;
-    const baseHalf = pitch * 0.34;
-    const cornerR = s * 0.075;
-
-    const pts: Array<[number, number]> = [];
-    for (let i = 0; i < teeth; i++) {
-      const a = i * pitch - Math.PI / 2;
-      const angles: Array<[number, number]> = [
-        [root, a - baseHalf],
-        [outer, a - topHalf],
-        [outer, a + topHalf],
-        [root, a + baseHalf],
-      ];
-      for (let k = 0; k < angles.length; k++) {
-        const r = angles[k][0];
-        const ang = angles[k][1];
-        pts.push([cx + r * Math.cos(ang), cy + r * Math.sin(ang)]);
-      }
-    }
-
-    const n = pts.length;
-    const color = argbToCssRgba(this.tint);
-    ctx.beginPath();
-    for (let i = 0; i < n; i++) {
-      const prev = pts[(i - 1 + n) % n];
-      const curr = pts[i];
-      const next = pts[(i + 1) % n];
-      const startX = (prev[0] + curr[0]) * 0.5;
-      const startY = (prev[1] + curr[1]) * 0.5;
-      if (i === 0) {
-        ctx.moveTo(startX, startY);
-      }
-      ctx.arcTo(curr[0], curr[1], next[0], next[1], cornerR);
-    }
-    ctx.closePath();
-    ctx.strokeStyle = color;
-    ctx.lineWidth = this.strokeWidth;
-    ctx.lineCap = 'round';
-    ctx.lineJoin = 'round';
-    ctx.stroke();
-
-    ctx.beginPath();
-    ctx.arc(cx, cy, s * 0.15, 0, Math.PI * 2);
-    ctx.strokeStyle = color;
-    ctx.lineWidth = this.strokeWidth;
-    ctx.stroke();
-  }
-
   build() {
-    Canvas(this.ctx)
-      .width(this.iconSize)
-      .height(this.iconSize)
+    SymbolGlyph(RcSymbols.SETTINGS)
+      .fontSize(this.iconSize)
+      .fontColor([this.tint])
       .hitTestBehavior(HitTestMode.None)
-      .onReady(() => {
-        this.ready = true;
-        this.drawGear();
-      })
-      .onAreaChange(() => {
-        this.drawGear();
-      })
   }
 }
 
@@ -1053,6 +966,7 @@ export struct LiquidGlassSheetContent {
   @Param title: string = '';
   @Param darkOverlay: boolean = false;
   @Param backdrop: GlassBackdrop | undefined = undefined;
+  @Param glassBlur: number | undefined = undefined;
   @Param closeAccessibilityText: string = '关闭';
   @Event onDismiss: () => void = () => {};
   @Event onHaptic: () => void = () => {};
@@ -1075,8 +989,9 @@ export struct LiquidGlassSheetContent {
     if (this.darkOverlay || !supportsBackdropBlur) {
       return 0;
     }
-    if (this.backdrop !== undefined) {
-      return this.backdrop.active ? 32 : 0;
+    if (this.backdrop !== undefined && this.backdrop.active) {
+      const blur: number = this.glassBlur !== undefined ? this.glassBlur : this.env.glassBlur;
+      return Math.max(0, Math.round(scaleGlassBlurRadius(16, blur)));
     }
     return 0;
   }
@@ -1146,7 +1061,12 @@ export struct LiquidGlassSheetContent {
     .constraintSize({ maxWidth: 500, maxHeight: '100%' })
     .borderRadius(RcRadii.sheet)
     .clip(true)
-    .backdropBlur(this.blurRadius)
+    .backgroundEffect({
+      radius: this.blurRadius,
+      saturation: this.blurRadius > 0 ? 1.6 : 1.0,
+      brightness: 1.0,
+      color: '#00000000',
+    })
     .backgroundColor(this.palette.sheetBg)
     .border({
       width: 1.0,
@@ -1741,10 +1661,10 @@ export struct AmbientHalo {
       const cy: number = fh * 0.5;
       const hx: number = Math.max(0, cx - cr);
       const hy: number = Math.max(0, cy - cr);
-      const baseAlpha: number = dark ? 0.58 : 0.42;
+      const baseAlpha: number = dark ? 0.28 : 0.20;
       const invPad: number = 1 / pad;
-      const sigma1: number = pad * 0.095;
-      const sigma2: number = pad * 0.34;
+      const sigma1: number = pad * 0.14;
+      const sigma2: number = pad * 0.32;
       const inv2Sig1Sq: number = 1 / (2 * sigma1 * sigma1);
       const inv2Sig2Sq: number = 1 / (2 * sigma2 * sigma2);
       const innerOverlap: number = -2.0;
@@ -1769,7 +1689,7 @@ export struct AmbientHalo {
             let alpha: number = baseAlpha;
             if (d > 0) {
               const dSq: number = d * d;
-              const gauss: number = 0.52 * Math.exp(-dSq * inv2Sig1Sq) + 0.48 * Math.exp(-dSq * inv2Sig2Sq);
+              const gauss: number = 0.68 * Math.exp(-dSq * inv2Sig1Sq) + 0.32 * Math.exp(-dSq * inv2Sig2Sq);
               const u: number = d * invPad;
               let taper: number = 1.0;
               if (u > 0.55) {
@@ -1895,7 +1815,6 @@ export struct AmbientHalo {
       return;
     }
 
-    const dark = this.effectiveDark();
     const cx = fw * 0.5;
     const cy = fh * 0.5;
     const angleRad = this.angleFrac * Math.PI * 2;
@@ -1931,15 +1850,6 @@ export struct AmbientHalo {
     ctx.fillStyle = '#FFFFFFFF';
     traceRoundedRect(ctx, 0, 0, fw, fh, cr);
     ctx.fill();
-
-    // Stroke crisp 1.5vp luminous outer edge ring
-    ctx.globalCompositeOperation = 'source-over';
-    ctx.globalAlpha = dark ? 0.74 : 0.58;
-    ctx.strokeStyle = grad;
-    ctx.lineWidth = 1.5;
-    const ringOut = 0.8;
-    traceRoundedRect(ctx, -ringOut, -ringOut, fw + ringOut * 2, fh + ringOut * 2, cr + ringOut);
-    ctx.stroke();
     ctx.restore();
   }
 
@@ -2349,6 +2259,11 @@ export struct RcSwitch {
     return this.checked ? this.palette.green : this.palette.segTrack;
   }
 
+  @Computed
+  get knobColor(): string {
+    return '#FFFFFFFF';
+  }
+
   build() {
     Stack({ alignContent: Alignment.Center }) {
       Stack({ alignContent: Alignment.TopStart }) {
@@ -2356,7 +2271,7 @@ export struct RcSwitch {
           .width(this.knobW)
           .height(22)
           .borderRadius(RcRadii.pill)
-          .backgroundColor('#FFFFFFFF')
+          .backgroundColor(this.knobColor)
           .shadow({
             radius: this.darkOverlay ? 5 : 3.5,
             color: this.darkOverlay ? '#47000000' : this.palette.segThumbShadow,

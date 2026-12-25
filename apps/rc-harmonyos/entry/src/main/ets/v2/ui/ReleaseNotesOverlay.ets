@@ -1,8 +1,9 @@
 import { ReleaseNotesPayload } from '../update/ReleaseNotesStore';
 import { windowEnv, WindowEnvStore } from '../state/WindowEnvStore';
 import { RcStrings, stringsFor } from './AppStrings';
+import { scaleGlassBlurRadius } from './GlassBackdrop';
 import { HairlineDivider, RcSymbols } from './DesignSystem';
-import { MotionParams, SCALE_PRESS_BUTTON } from './Motion';
+import { MotionParams, MotionTransitions, SCALE_PRESS_BUTTON } from './Motion';
 import { DarkRcPalette, getRcPalette, RcPalette, RcRadii } from './Theme';
 
 @ComponentV2
@@ -35,15 +36,6 @@ export struct ReleaseNotesOverlay {
   build() {
     if (this.payload !== null) {
       Stack({ alignContent: Alignment.Center }) {
-        // Scrim
-        Column()
-          .width('100%')
-          .height('100%')
-          .backgroundColor(this.darkOverlay ? '#8F000000' : this.palette.sheetBackdrop)
-          .onClick(() => {
-            this.onDismiss();
-          })
-
         // Centered frosted card
         Column({ space: 12 }) {
           Row({ space: 12 }) {
@@ -61,6 +53,7 @@ export struct ReleaseNotesOverlay {
                 .fontSize(14)
                 .fontColor([this.palette.label2])
                 .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+                .hitTestBehavior(HitTestMode.None)
             }
             .width(30)
             .height(30)
@@ -90,14 +83,16 @@ export struct ReleaseNotesOverlay {
           HairlineDivider({ darkOverlay: this.darkOverlay })
 
           Scroll() {
-            Column({ space: 8 }) {
+            Column({ space: 10 }) {
               ForEach(this.payload.items, (item: string, idx: number) => {
-                Row({ space: 8 }) {
-                  Text('•')
-                    .fontSize(14)
-                    .fontWeight(FontWeight.Bold)
-                    .fontColor(this.palette.accent)
-                    .lineHeight(20)
+                Row({ space: 10 }) {
+                  Column()
+                    .width(4)
+                    .height(4)
+                    .borderRadius(2)
+                    .backgroundColor(this.palette.label3)
+                    .margin({ top: 8 })
+                    .hitTestBehavior(HitTestMode.None)
                   Text(item)
                     .fontSize(14)
                     .fontColor(this.palette.label)
@@ -113,12 +108,12 @@ export struct ReleaseNotesOverlay {
           .constraintSize({ maxHeight: 280 })
           .scrollBar(BarState.Auto)
         }
-        .width('90%')
+        .width('100%')
         .constraintSize({ maxWidth: 352 })
         .padding({ left: 18, right: 18, top: 16, bottom: 18 })
         .borderRadius(RcRadii.card)
         .clip(true)
-        .backdropBlur(28)
+        .backdropBlur(Math.max(0, Math.round(scaleGlassBlurRadius(28, this.env.glassBlur))))
         .backgroundColor(this.palette.sheetBg)
         .border({
           width: 0.8,
@@ -131,12 +126,33 @@ export struct ReleaseNotesOverlay {
           offsetX: 0,
           offsetY: 12,
         })
+        .transition(
+          TransitionEffect.asymmetric(
+            TransitionEffect.OPACITY
+              .combine(TransitionEffect.scale({ x: 0.95, y: 0.95 }))
+              .animation(MotionParams.popover()),
+            TransitionEffect.OPACITY
+              .combine(TransitionEffect.scale({ x: 0.96, y: 0.96 }))
+              .animation({ duration: 130, curve: Curve.EaseIn }),
+          ),
+        )
         .onClick(() => {
           // Absorb taps inside card surface.
         })
       }
       .width('100%')
       .height('100%')
+      .backgroundColor(this.darkOverlay ? '#8F000000' : this.palette.sheetBackdrop)
+      .padding({
+        top: this.env.safeTop + 24,
+        bottom: this.env.safeBottom + 24,
+        left: this.env.safeLeft + 24,
+        right: this.env.safeRight + 24,
+      })
+      .transition(MotionTransitions.fade(180))
+      .onClick(() => {
+        this.onDismiss();
+      })
     }
   }
 }

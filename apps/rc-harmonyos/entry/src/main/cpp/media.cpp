@@ -41,7 +41,6 @@ struct Decoder {
     int kind, w, h;
     const int maxW, maxH;
     const size_t maxInputSize;
-    std::atomic<int32_t> outW{}, outH{};
     Window window; // retained until the codec has stopped using this producer
     OH_AVCodec *codec{};
     bool started{}, hardware{}, needKey{true};
@@ -77,19 +76,7 @@ struct Decoder {
         if (!codec) return false;
         OH_AVCodecCallback cb{};
         cb.onError = [](OH_AVCodec*, int32_t, void *p) { static_cast<Decoder*>(p)->fail(); };
-        cb.onStreamChanged = [](OH_AVCodec*, OH_AVFormat *format, void *p) {
-            if (!format) return;
-            auto &d = *static_cast<Decoder*>(p);
-            int32_t ow = 0, oh = 0;
-            if (!OH_AVFormat_GetIntValue(format, OH_MD_KEY_VIDEO_PIC_WIDTH, &ow) || ow <= 0)
-                OH_AVFormat_GetIntValue(format, OH_MD_KEY_WIDTH, &ow);
-            if (!OH_AVFormat_GetIntValue(format, OH_MD_KEY_VIDEO_PIC_HEIGHT, &oh) || oh <= 0)
-                OH_AVFormat_GetIntValue(format, OH_MD_KEY_HEIGHT, &oh);
-            if (ow > 0 && oh > 0) {
-                d.outW.store(ow, std::memory_order_relaxed);
-                d.outH.store(oh, std::memory_order_relaxed);
-            }
-        };
+        cb.onStreamChanged = [](OH_AVCodec*, OH_AVFormat*, void*) {};
         cb.onNeedInputBuffer = [](OH_AVCodec*, uint32_t i, OH_AVBuffer *b, void *p) {
             auto &d = *static_cast<Decoder*>(p);
             std::lock_guard<std::mutex> lock(d.mutex);

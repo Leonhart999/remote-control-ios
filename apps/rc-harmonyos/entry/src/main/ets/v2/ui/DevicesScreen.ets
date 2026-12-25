@@ -1,6 +1,6 @@
 import { common, Want } from '@kit.AbilityKit';
 import { pasteboard } from '@kit.BasicServicesKit';
-import { DeviceItem, OwnRelay } from '../model/Models';
+import { DeviceItem } from '../model/Models';
 import { rcAppStore, RcAppStore } from '../state/RcAppStore';
 import { windowEnv, WindowEnvStore } from '../state/WindowEnvStore';
 import { ReleaseNotesPayload } from '../update/ReleaseNotesStore';
@@ -12,14 +12,12 @@ import {
   HairlineDivider,
   LiquidGlassGroup,
   LiquidGlassSheetContent,
-  LiquidIconTile,
   LiquidNavCircleButton,
   LiquidRowPillButton,
   LiquidSheetButton,
   RcMediaIcons,
   RcSymbols,
   SectionHeader,
-  StatusBadge,
   StatusDot,
 } from './DesignSystem';
 import {
@@ -30,38 +28,64 @@ import {
   SendTextDialog,
   TextPreviewSheet,
 } from './FileActions';
-import { createGlassBackdrop, GlassBackdrop } from './GlassBackdrop';
-import { MotionParams, SCALE_PRESS_BUTTON } from './Motion';
+import { createGlassBackdrop, GlassBackdrop, GlassRimStroke, scaleGlassBlurRadius } from './GlassBackdrop';
+import { MotionParams, MotionTransitions, SCALE_PRESS_BUTTON, SCALE_PRESS_PILL } from './Motion';
 import { ControlCenterGuidePage, OnboardingStore } from './OnboardingGuide';
 import { QrScannerScreen } from './QrScannerScreen';
 import { ReleaseNotesOverlay } from './ReleaseNotesOverlay';
-import { argbToCssRgba, getRcPalette, RcPalette, RcRadii } from './Theme';
+import {
+  DARK_GLASS_RIM_STOPS,
+  getRcPalette,
+  LIGHT_GLASS_RIM_STOPS,
+  RcPalette,
+  RcRadii,
+} from './Theme';
 
 const NOOP_OPEN_LINK: (item: ReceivedTextItem) => void = (_item: ReceivedTextItem): void => {};
+const SYMBOL_EDIT: Resource = $r('sys.symbol.square_and_pencil');
+const SYMBOL_TRASH: Resource = $r('sys.symbol.trash');
 
 function isComputerForm(form: string): boolean {
   const lower = form.toLowerCase();
   return lower !== 'phone' && lower !== 'tablet';
 }
 
-function resolveStatusDotColor(device: DeviceItem, p: RcPalette): string {
-  if (device.ask === 'in') {
+function chunkDevices(list: ReadonlyArray<DeviceItem>): Array<Array<DeviceItem>> {
+  const rows: Array<Array<DeviceItem>> = [];
+  for (let i = 0; i < list.length; i += 2) {
+    if (i + 1 < list.length) {
+      rows.push([list[i], list[i + 1]]);
+    } else {
+      rows.push([list[i]]);
+    }
+  }
+  return rows;
+}
+
+function resolveStatusDotColor(device: DeviceItem, p: RcPalette): string | null {
+  if (device.ask === 'in' || device.ask === 'out') {
     return p.warn;
   }
-  if (device.ask === 'out') {
+  if (device.status === 'checking') {
     return p.warn;
   }
-  switch (device.status) {
-    case 'online':
-      return device.path === 'relay' ? p.warn : p.green;
-    case 'checking':
-      return p.label2;
-    case 'unreachable':
-    case 'refused':
-      return p.red;
-    default:
-      return p.label3;
+  if (device.isOnline && device.path === 'public') {
+    return p.warn;
   }
+  if (device.isOnline) {
+    return p.green;
+  }
+  if (device.status === 'unreachable' || device.status === 'refused') {
+    return p.red;
+  }
+  return null;
+}
+
+function resolveStatusDotBreathing(device: DeviceItem): boolean {
+  return device.ask === 'in' ||
+    device.ask === 'out' ||
+    device.status === 'checking' ||
+    (device.isOnline && device.path === 'public');
 }
 
 function resolveStatusTextColor(device: DeviceItem, p: RcPalette): string {
@@ -85,7 +109,7 @@ function resolveStatusText(device: DeviceItem, s: RcStrings): string {
     return s.statusChecking;
   }
   if (device.status === 'unreachable') {
-    return device.error.length > 0 ? s.localizeNativeMessage(device.error) : s.statusUnreachable;
+    return s.statusUnreachable;
   }
   if (device.status === 'refused') {
     return device.error.length > 0 ? s.localizeNativeMessage(device.error) : s.statusRefused;
@@ -93,18 +117,22 @@ function resolveStatusText(device: DeviceItem, s: RcStrings): string {
   if (device.status === 'offline') {
     return s.statusOffline;
   }
-  let base = s.statusDirect;
-  if (device.path === 'relay') {
-    base = s.statusRelay;
-  } else if (device.onLan) {
-    base = s.statusLanDirect;
-  } else if (device.path === 'public') {
-    base = s.statusTryingDirect;
+  if (device.isOnline && device.path === 'public') {
+    return s.statusTryingDirect;
   }
-  if (device.rttMs > 0) {
-    return `${base} · ${device.rttMs} ms`;
+  if (device.isOnline) {
+    let kind: string = s.isEn ? 'Online' : '在线';
+    if (device.path === 'direct') {
+      kind = s.statusDirect;
+    } else if (device.path === 'relay') {
+      kind = s.statusRelay;
+    }
+    if (device.rttMs > 0) {
+      return `${kind} · ${device.rttMs} ms`;
+    }
+    return kind;
   }
-  return base;
+  return s.statusOffline;
 }
 
 const EMPTY_DEVICE: DeviceItem = new DeviceItem({
@@ -121,6 +149,282 @@ const EMPTY_DEVICE: DeviceItem = new DeviceItem({
   ask: 'none',
   error: '',
 });
+
+@ComponentV2
+struct DevicesAddButton {
+  @Param accessibilityLabel: string = '';
+  @Event onAction: () => void = () => {};
+  @Event onLongAction: () => void = () => {};
+  @Event onHaptic: () => void = () => {};
+
+  @Local private pressed: boolean = false;
+  private env: WindowEnvStore = windowEnv;
+
+  @Computed
+  get palette(): RcPalette {
+    return getRcPalette(this.env.isDark);
+  }
+
+  build() {
+    Stack({ alignContent: Alignment.Center }) {
+      SymbolGlyph(RcSymbols.PLUS)
+        .fontSize(19)
+        .fontColor([this.palette.label])
+        .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+        .hitTestBehavior(HitTestMode.None)
+    }
+    .width(36)
+    .height(36)
+    .borderRadius(18)
+    .clip(true)
+    .backgroundColor(this.palette.navBtnBg)
+    .border({
+      width: 0.85,
+      color: this.palette.isDark ? '#29FFFFFF' : '#C7FFFFFF',
+      radius: 18,
+    })
+    .shadow({
+      radius: this.palette.isDark ? 10 : 8,
+      color: this.palette.isDark ? '#66000000' : '#2619233A',
+      offsetX: 0,
+      offsetY: 2,
+    })
+    .scale({
+      x: this.pressed ? SCALE_PRESS_BUTTON : 1.0,
+      y: this.pressed ? SCALE_PRESS_BUTTON : 1.0,
+    })
+    .animation(MotionParams.liquidPress(this.pressed))
+    .accessibilityText(this.accessibilityLabel)
+    .onTouch((event: TouchEvent) => {
+      if (event.type === TouchType.Down) {
+        this.pressed = true;
+      } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+        this.pressed = false;
+      }
+    })
+    .gesture(
+      GestureGroup(
+        GestureMode.Exclusive,
+        LongPressGesture({ repeat: false, duration: 420 })
+          .onAction(() => {
+            this.pressed = false;
+            this.onHaptic();
+            this.onLongAction();
+          }),
+        TapGesture({ count: 1 })
+          .onAction(() => {
+            this.onHaptic();
+            this.onAction();
+          }),
+      ),
+    )
+  }
+}
+
+@ComponentV2
+struct InlineRenameField {
+  @Param value: string = '';
+  @Param placeholder: string = '';
+  @Param fieldId: string = 'rcInlineRenameInput';
+  @Event onValueChange: (val: string) => void = () => {};
+  @Event onCommit: (val: string) => void = () => {};
+  @Event onCancel: () => void = () => {};
+  @Event onHaptic: () => void = () => {};
+
+  @Local private cancelPressed: boolean = false;
+  private controller: TextInputController = new TextInputController();
+  private env: WindowEnvStore = windowEnv;
+  private hadFocus: boolean = false;
+  private committed: boolean = false;
+  private selectedOnMount: boolean = false;
+  private focusTimer: number = -1;
+
+  @Computed
+  get palette(): RcPalette {
+    return getRcPalette(this.env.isDark);
+  }
+
+  @Computed
+  get strings(): RcStrings {
+    return stringsFor(this.env.effectiveLang);
+  }
+
+  aboutToAppear(): void {
+    this.hadFocus = false;
+    this.committed = false;
+    this.selectedOnMount = false;
+    this.focusTimer = setTimeout(() => {
+      this.focusTimer = -1;
+      try {
+        this.getUIContext().getFocusController().requestFocus(this.fieldId);
+      } catch {
+        // Ignore if unmounted.
+      }
+    }, 50);
+  }
+
+  aboutToDisappear(): void {
+    if (this.focusTimer >= 0) {
+      clearTimeout(this.focusTimer);
+      this.focusTimer = -1;
+    }
+  }
+
+  private finishCommit(): void {
+    if (this.committed) {
+      return;
+    }
+    this.committed = true;
+    this.onCommit(this.value);
+  }
+
+  build() {
+    Row({ space: 4 }) {
+      TextInput({
+        text: this.value,
+        placeholder: this.placeholder,
+        controller: this.controller,
+      })
+        .id(this.fieldId)
+        .fontSize(15)
+        .fontWeight(600)
+        .fontColor(this.palette.label)
+        .placeholderColor(this.palette.label3)
+        .caretColor(this.palette.accent)
+        .backgroundColor(this.palette.bgField)
+        .borderRadius(8)
+        .border({ width: 1.2, color: this.palette.label3, radius: 8 })
+        .height(28)
+        .padding({ left: 7, right: 7, top: 0, bottom: 0 })
+        .maxLength(64)
+        .enterKeyType(EnterKeyType.Done)
+        .layoutWeight(1)
+        .onFocus(() => {
+          this.hadFocus = true;
+          if (!this.selectedOnMount) {
+            this.selectedOnMount = true;
+            try {
+              this.controller.setTextSelection(0, this.value.length);
+            } catch {
+              // Ignore selection timing error.
+            }
+          }
+        })
+        .onBlur(() => {
+          if (this.hadFocus && !this.committed) {
+            this.finishCommit();
+          }
+        })
+        .onChange((val: string) => {
+          const cleaned: string = val.replace(/\n/g, '').slice(0, 64);
+          this.onValueChange(cleaned);
+        })
+        .onSubmit(() => {
+          this.finishCommit();
+          try {
+            this.getUIContext().getFocusController().clearFocus();
+          } catch {
+            // Ignore.
+          }
+        })
+
+      Stack({ alignContent: Alignment.Center }) {
+        SymbolGlyph(RcSymbols.CLOSE)
+          .fontSize(14)
+          .fontColor([this.palette.label2])
+          .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+          .hitTestBehavior(HitTestMode.None)
+      }
+      .width(26)
+      .height(26)
+      .borderRadius(13)
+      .backgroundColor(this.palette.bgField)
+      .accessibilityText(this.strings.isEn ? 'Cancel rename' : '取消重命名')
+      .scale({
+        x: this.cancelPressed ? 0.88 : 1.0,
+        y: this.cancelPressed ? 0.88 : 1.0,
+      })
+      .animation(MotionParams.liquidPress(this.cancelPressed))
+      .onTouch((event: TouchEvent) => {
+        if (event.type === TouchType.Down) {
+          this.cancelPressed = true;
+        } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+          this.cancelPressed = false;
+        }
+      })
+      .onClick(() => {
+        this.committed = true;
+        try {
+          this.getUIContext().getFocusController().clearFocus();
+        } catch {
+          // Ignore.
+        }
+        this.onHaptic();
+        this.onCancel();
+      })
+    }
+    .width('100%')
+    .alignItems(VerticalAlign.Center)
+  }
+}
+
+@ComponentV2
+struct IconRowPillButton {
+  @Param text: string = '';
+  @Param symbol: Resource = RcSymbols.REFRESH;
+  @Event onAction: () => void = () => {};
+  @Event onHaptic: () => void = () => {};
+
+  @Local private pressed: boolean = false;
+  private env: WindowEnvStore = windowEnv;
+
+  @Computed
+  get palette(): RcPalette {
+    return getRcPalette(this.env.isDark);
+  }
+
+  build() {
+    Stack({ alignContent: Alignment.Center }) {
+      Row({ space: 4 }) {
+        SymbolGlyph(this.symbol)
+          .fontSize(13.5)
+          .fontColor([this.palette.label])
+          .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+          .hitTestBehavior(HitTestMode.None)
+        Text(this.text)
+          .fontSize(12)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(this.palette.label)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+      }
+      .height(32)
+      .padding({ left: 10, right: 12 })
+      .borderRadius(RcRadii.pill)
+      .clip(true)
+      .backgroundColor(this.palette.bgField)
+      .alignItems(VerticalAlign.Center)
+    }
+    .height(44)
+    .margin({ top: -6, bottom: -6 })
+    .scale({
+      x: this.pressed ? SCALE_PRESS_PILL : 1.0,
+      y: this.pressed ? SCALE_PRESS_PILL : 1.0,
+    })
+    .animation(MotionParams.liquidPress(this.pressed))
+    .onTouch((event: TouchEvent) => {
+      if (event.type === TouchType.Down) {
+        this.pressed = true;
+      } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+        this.pressed = false;
+      }
+    })
+    .onClick(() => {
+      this.onHaptic();
+      this.onAction();
+    })
+  }
+}
 
 @ComponentV2
 struct DeviceRow {
@@ -145,7 +449,45 @@ struct DeviceRow {
 
   @Local private morePressed: boolean = false;
   @Local private menuOpen: boolean = false;
+  @Local private rowPressed: boolean = false;
+  @Local private askPulseHigh: boolean = false;
+  @Local private rowHeight: number = 64;
+  @Local private popWidth: number = 228;
+  @Local private popHeight: number = 0;
+  @Local private pressedMenuKey: string = '';
   private env: WindowEnvStore = windowEnv;
+
+  aboutToAppear(): void {
+    this.syncAskPulse();
+  }
+
+  @Monitor('device.ask')
+  onDeviceAskChanged(): void {
+    this.syncAskPulse();
+  }
+
+  private syncAskPulse(): void {
+    if (this.device.ask === 'in') {
+      this.askPulseHigh = false;
+      try {
+        this.getUIContext().animateTo(
+          {
+            duration: 1450,
+            curve: Curve.FastOutSlowIn,
+            iterations: -1,
+            playMode: PlayMode.Alternate,
+          },
+          () => {
+            this.askPulseHigh = true;
+          },
+        );
+      } catch {
+        this.askPulseHigh = true;
+      }
+    } else {
+      this.askPulseHigh = false;
+    }
+  }
 
   @Computed
   get palette(): RcPalette {
@@ -168,8 +510,24 @@ struct DeviceRow {
   }
 
   @Computed
-  get canConnect(): boolean {
-    return !this.isRenaming && this.device.isOnline && this.device.ask === 'none';
+  get isUnreachOrRefused(): boolean {
+    return !this.isAskIn && (this.device.status === 'unreachable' || this.device.status === 'refused');
+  }
+
+  @Computed
+  get canTapRow(): boolean {
+    return !this.isRenaming &&
+      (this.device.isOnline || this.device.status === 'checking' || this.isUnreachOrRefused || this.isAskIn);
+  }
+
+  @Computed
+  get statusDotColor(): string | null {
+    return resolveStatusDotColor(this.device, this.palette);
+  }
+
+  @Computed
+  get statusDotBreathing(): boolean {
+    return resolveStatusDotBreathing(this.device);
   }
 
   @Computed
@@ -197,158 +555,176 @@ struct DeviceRow {
   build() {
     Column() {
       if (this.showDivider) {
-        HairlineDivider({ insetStart: 66, insetEnd: 0, darkOverlay: false })
+        HairlineDivider({ insetStart: 68, insetEnd: 0, darkOverlay: false })
       }
 
-      Row({ space: 12 }) {
-        DeviceFormIcon({
-          form: this.device.form,
-          offline: this.isOffline,
-          asking: this.isAskIn,
-          remembered: this.device.remembered,
-        })
+      Stack({ alignContent: Alignment.Start }) {
+        if (this.isAskIn) {
+          Column()
+            .width('100%')
+            .height(this.rowHeight)
+            .linearGradient({
+              angle: 90,
+              colors: [
+                [this.palette.askGradA, 0.0],
+                [this.palette.askGradB, 0.45],
+                [this.palette.askGradC, 1.0],
+              ],
+            })
+            .opacity(this.askPulseHigh ? 1.0 : 0.59)
+            .hitTestBehavior(HitTestMode.None)
+            .focusable(false)
 
-        Column({ space: 3 }) {
-          if (this.isRenaming) {
-            Row({ space: 6 }) {
-              TextInput({ text: this.renameDraft, placeholder: this.device.name })
-                .fontSize(15)
-                .fontWeight(FontWeight.Medium)
-                .fontColor(this.palette.label)
-                .placeholderColor(this.palette.label3)
-                .caretColor(this.palette.accent)
-                .backgroundColor(this.palette.bgField)
-                .borderRadius(10)
-                .height(34)
-                .padding({ left: 10, right: 10 })
-                .maxLength(32)
-                .layoutWeight(1)
-                .onChange((val: string) => {
+          Column()
+            .width(3)
+            .height(Math.max(24, this.rowHeight - 20))
+            .borderRadius({ topRight: 3, bottomRight: 3 })
+            .backgroundColor(this.palette.warn)
+            .opacity(this.askPulseHigh ? 0.85 : 0.50)
+            .hitTestBehavior(HitTestMode.None)
+            .focusable(false)
+        }
+
+        Row({ space: 13 }) {
+          DeviceFormIcon({
+            form: this.device.form,
+            offline: this.isOffline,
+            asking: this.isAskIn,
+            remembered: this.device.remembered,
+          })
+
+          Column({ space: 2 }) {
+            if (this.isRenaming) {
+              InlineRenameField({
+                value: this.renameDraft,
+                placeholder: this.device.name,
+                fieldId: `rcInlineRename_${this.device.id}`,
+                onValueChange: (val: string) => {
                   this.onRenameDraftChange(val);
-                })
-                .onSubmit(() => {
-                  this.onCommitRename(this.device.id, this.renameDraft);
-                })
-
-              LiquidRowPillButton({
-                text: this.strings.confirm,
-                primary: true,
-                onAction: () => {
-                  this.onCommitRename(this.device.id, this.renameDraft);
                 },
-                onHaptic: () => this.onHaptic(),
-              })
-
-              LiquidRowPillButton({
-                text: this.strings.cancel,
-                primary: false,
-                onAction: () => {
+                onCommit: (val: string) => {
+                  this.onCommitRename(this.device.id, val);
+                },
+                onCancel: () => {
                   this.onCancelRename();
                 },
                 onHaptic: () => this.onHaptic(),
               })
+            } else {
+              Text(this.device.name)
+                .fontSize(15.5)
+                .fontWeight(600)
+                .fontColor(this.palette.label)
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+            }
+
+            Row({ space: 6 }) {
+              if (this.statusDotColor !== null) {
+                StatusDot({
+                  color: this.statusDotColor,
+                  breathing: this.statusDotBreathing,
+                  dotSize: 7,
+                })
+              }
+              Text(resolveStatusText(this.device, this.strings))
+                .fontSize(12.5)
+                .fontColor(resolveStatusTextColor(this.device, this.palette))
+                .maxLines(this.device.status === 'refused' && this.device.error.length > 0 ? 2 : 1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+                .layoutWeight(1)
             }
             .width('100%')
             .alignItems(VerticalAlign.Center)
-          } else {
-            Text(this.device.name)
-              .fontSize(15.5)
-              .fontWeight(600)
-              .fontColor(this.isOffline ? this.palette.label2 : this.palette.label)
-              .maxLines(1)
-              .textOverflow({ overflow: TextOverflow.Ellipsis })
           }
+          .alignItems(HorizontalAlign.Start)
+          .layoutWeight(1)
 
-          Row({ space: 6 }) {
-            StatusDot({
-              color: resolveStatusDotColor(this.device, this.palette),
-              breathing: this.device.status === 'checking' || this.isAskIn,
-              dotSize: 6.5,
-            })
-            Text(resolveStatusText(this.device, this.strings))
-              .fontSize(12.5)
-              .fontColor(resolveStatusTextColor(this.device, this.palette))
-              .maxLines(2)
-              .textOverflow({ overflow: TextOverflow.Ellipsis })
-              .layoutWeight(1)
-          }
-          .width('100%')
-          .alignItems(VerticalAlign.Center)
-        }
-        .alignItems(HorizontalAlign.Start)
-        .layoutWeight(1)
-
-        if (!this.isRenaming) {
-          Row({ space: 6 }) {
-            if (this.isAskIn) {
-              LiquidRowPillButton({
-                text: this.strings.btnRefuse,
-                primary: false,
-                onAction: () => this.onRefuse(this.device.id),
-                onHaptic: () => this.onHaptic(),
-              })
-              LiquidRowPillButton({
-                text: this.strings.btnAgree,
-                primary: true,
-                onAction: () => this.onAgree(this.device.id),
-                onHaptic: () => this.onHaptic(),
-              })
-            } else if (this.device.ask === 'out') {
-              LiquidRowPillButton({
-                text: this.strings.cancel,
-                primary: false,
-                onAction: () => this.onCancelAsk(this.device.id),
-                onHaptic: () => this.onHaptic(),
-              })
-            } else if (this.device.status === 'unreachable' || this.device.status === 'refused') {
-              LiquidRowPillButton({
-                text: this.strings.retry,
-                primary: false,
-                onAction: () => this.onRetry(this.device.id),
-                onHaptic: () => this.onHaptic(),
-              })
-              this.buildMoreButton()
-            } else {
-              if (!this.device.remembered && this.device.isOnline) {
+          if (!this.isRenaming) {
+            Row({ space: 6 }) {
+              if (this.isAskIn) {
                 LiquidRowPillButton({
-                  text: this.strings.btnRemember,
+                  text: this.strings.btnRefuse,
                   primary: false,
-                  onAction: () => this.onRemember(this.device.id),
+                  onAction: () => this.onRefuse(this.device.id),
                   onHaptic: () => this.onHaptic(),
                 })
+                LiquidRowPillButton({
+                  text: this.strings.btnAgree,
+                  primary: true,
+                  onAction: () => this.onAgree(this.device.id),
+                  onHaptic: () => this.onHaptic(),
+                })
+              } else if (this.device.ask === 'out') {
+                LiquidRowPillButton({
+                  text: this.strings.cancel,
+                  primary: false,
+                  onAction: () => this.onCancelAsk(this.device.id),
+                  onHaptic: () => this.onHaptic(),
+                })
+              } else if (this.isUnreachOrRefused) {
+                IconRowPillButton({
+                  text: this.strings.retry,
+                  symbol: RcSymbols.REFRESH,
+                  onAction: () => this.onRetry(this.device.id),
+                  onHaptic: () => this.onHaptic(),
+                })
+                this.buildMoreButton()
+              } else {
+                if (!this.device.remembered && this.device.isOnline) {
+                  LiquidRowPillButton({
+                    text: this.strings.btnRemember,
+                    primary: false,
+                    onAction: () => this.onRemember(this.device.id),
+                    onHaptic: () => this.onHaptic(),
+                  })
+                }
+                this.buildMoreButton()
               }
-              this.buildMoreButton()
             }
+            .alignItems(VerticalAlign.Center)
           }
-          .alignItems(VerticalAlign.Center)
         }
+        .width('100%')
+        .constraintSize({ minHeight: 64 })
+        .padding({ left: 15, right: 12, top: 10, bottom: 10 })
+        .alignItems(VerticalAlign.Center)
+        .onAreaChange((_oldArea: Area, newArea: Area) => {
+          const h: number = typeof newArea.height === 'number' ? newArea.height : 64;
+          if (h > 0 && Math.abs(h - this.rowHeight) > 0.5) {
+            this.rowHeight = h;
+          }
+        })
       }
       .width('100%')
-      .border({ width: { left: this.isAskIn ? 3 : 0 }, color: this.palette.warn })
-      .padding({ left: this.isAskIn ? 11 : 14, right: 12, top: 12, bottom: 12 })
-      .alignItems(VerticalAlign.Center)
-      .linearGradient(
-        this.isAskIn
-          ? {
-            angle: 90,
-            colors: [
-              [this.palette.askGradA, 0.0],
-              [this.palette.askGradB, 0.45],
-              [this.palette.askGradC, 1.0],
-            ],
-          }
-          : {
-            angle: 90,
-            colors: [
-              ['#00000000', 0.0],
-              ['#00000000', 1.0],
-            ],
-          },
-      )
+      .opacity(this.isOffline ? 0.66 : 1.0)
+      .scale({
+        x: this.rowPressed && this.canTapRow ? 0.988 : 1.0,
+        y: this.rowPressed && this.canTapRow ? 0.988 : 1.0,
+      })
+      .animation(MotionParams.liquidPress(this.rowPressed))
+      .onTouch((event: TouchEvent) => {
+        if (!this.canTapRow) {
+          this.rowPressed = false;
+          return;
+        }
+        if (event.type === TouchType.Down) {
+          this.rowPressed = true;
+        } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+          this.rowPressed = false;
+        }
+      })
       .onClick(() => {
-        if (this.canConnect) {
-          this.onHaptic();
+        if (!this.canTapRow) {
+          return;
+        }
+        this.onHaptic();
+        if (this.isAskIn) {
+          this.onAgree(this.device.id);
+        } else if (this.device.isOnline || this.device.status === 'checking') {
           this.onConnect(this.device);
+        } else if (this.isUnreachOrRefused) {
+          this.onRetry(this.device.id);
         }
       })
     }
@@ -356,12 +732,13 @@ struct DeviceRow {
   }
 
   @Builder
-  private buildSendTile(symbol: Resource, label: string, action: () => void): void {
+  private buildSendTile(key: string, symbol: Resource, label: string, action: () => void): void {
     Column({ space: 4 }) {
       SymbolGlyph(symbol)
         .fontSize(21)
         .fontColor([this.palette.label])
         .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+        .hitTestBehavior(HitTestMode.None)
       Text(label)
         .fontSize(13)
         .fontWeight(FontWeight.Medium)
@@ -375,6 +752,20 @@ struct DeviceRow {
     .backgroundColor(this.palette.bgField)
     .alignItems(HorizontalAlign.Center)
     .justifyContent(FlexAlign.Center)
+    .scale({
+      x: this.pressedMenuKey === key ? 0.97 : 1.0,
+      y: this.pressedMenuKey === key ? 0.97 : 1.0,
+    })
+    .animation(MotionParams.liquidPress(this.pressedMenuKey === key))
+    .onTouch((event: TouchEvent) => {
+      if (event.type === TouchType.Down) {
+        this.pressedMenuKey = key;
+      } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+        if (this.pressedMenuKey === key) {
+          this.pressedMenuKey = '';
+        }
+      }
+    })
     .onClick(() => {
       this.onHaptic();
       this.menuOpen = false;
@@ -384,6 +775,7 @@ struct DeviceRow {
 
   @Builder
   private buildPopoverMenuItem(
+    key: string,
     symbol: Resource,
     label: string,
     destructive: boolean,
@@ -394,6 +786,7 @@ struct DeviceRow {
         .fontSize(18)
         .fontColor([destructive ? this.palette.redText : this.palette.label2])
         .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+        .hitTestBehavior(HitTestMode.None)
       Text(label)
         .fontSize(14.5)
         .fontWeight(FontWeight.Medium)
@@ -406,7 +799,22 @@ struct DeviceRow {
     .height(42)
     .padding({ left: 12, right: 12 })
     .borderRadius(12)
+    .backgroundColor(this.pressedMenuKey === key ? this.palette.bgField : '#00000000')
     .alignItems(VerticalAlign.Center)
+    .scale({
+      x: this.pressedMenuKey === key ? 0.97 : 1.0,
+      y: this.pressedMenuKey === key ? 0.97 : 1.0,
+    })
+    .animation(MotionParams.liquidPress(this.pressedMenuKey === key))
+    .onTouch((event: TouchEvent) => {
+      if (event.type === TouchType.Down) {
+        this.pressedMenuKey = key;
+      } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+        if (this.pressedMenuKey === key) {
+          this.pressedMenuKey = '';
+        }
+      }
+    })
     .onClick(() => {
       this.onHaptic();
       this.menuOpen = false;
@@ -416,76 +824,92 @@ struct DeviceRow {
 
   @Builder
   private buildDevicePopover(): void {
-    Column() {
-      if (this.canSendContent) {
-        Row({ space: 6 }) {
-          this.buildSendTile(RcSymbols.FILE, this.strings.fileSend, () => {
-            this.onSendFiles(this.device);
-          })
-          this.buildSendTile(RcSymbols.CLIPBOARD, this.strings.textTile, () => {
-            this.onSendText(this.device);
-          })
+    Stack({ alignContent: Alignment.TopStart }) {
+      Column() {
+        if (this.canSendContent) {
+          Row({ space: 6 }) {
+            this.buildSendTile('send_file', RcSymbols.FILE, this.strings.fileSend, () => {
+              this.onSendFiles(this.device);
+            })
+            this.buildSendTile('send_text', RcSymbols.CLIPBOARD, this.strings.textTile, () => {
+              this.onSendText(this.device);
+            })
+          }
+          .width('100%')
+
+          Column() {
+            HairlineDivider({ insetStart: 10, insetEnd: 10, darkOverlay: false })
+          }
+          .width('100%')
+          .padding({ top: 4, bottom: 4 })
         }
-        .width('100%')
 
-        Column() {
-          HairlineDivider({ insetStart: 10, insetEnd: 10, darkOverlay: false })
-        }
-        .width('100%')
-        .padding({ top: 4, bottom: 4 })
-      }
-
-      this.buildPopoverMenuItem(RcSymbols.CLIPBOARD, this.strings.menuRename, false, () => {
-        this.onStartRename(this.device);
-      })
-
-      if (this.canRememberInMenu) {
-        this.buildPopoverMenuItem(
-          RcSymbols.CHECK,
-          this.strings.isEn ? 'Remember Computer' : '记住这台电脑',
-          false,
-          () => {
-            this.onRemember(this.device.id);
-          },
-        )
-      }
-
-      if (this.device.ask === 'out') {
-        this.buildPopoverMenuItem(
-          RcSymbols.CLOSE,
-          this.strings.isEn ? 'Cancel Request' : '取消记住请求',
-          false,
-          () => {
-            this.onCancelAsk(this.device.id);
-          },
-        )
-      }
-
-      if (this.canRecheck) {
-        this.buildPopoverMenuItem(RcSymbols.REFRESH, this.strings.menuRecheck, false, () => {
-          this.onRetry(this.device.id);
+        this.buildPopoverMenuItem('rename', SYMBOL_EDIT, this.strings.menuRename, false, () => {
+          this.onStartRename(this.device);
         })
-      }
 
-      if (this.canRemove) {
-        Column() {
-          HairlineDivider({ insetStart: 10, insetEnd: 10, darkOverlay: false })
+        if (this.canRememberInMenu) {
+          this.buildPopoverMenuItem(
+            'remember',
+            RcSymbols.CHECK,
+            this.strings.isEn ? 'Remember Computer' : '记住这台电脑',
+            false,
+            () => {
+              this.onRemember(this.device.id);
+            },
+          )
         }
-        .width('100%')
-        .padding({ top: 4, bottom: 4 })
 
-        this.buildPopoverMenuItem(
-          RcSymbols.CLOSE,
-          this.device.remembered ? this.strings.menuForget : this.strings.menuRemove,
-          true,
-          () => {
-            this.onForget(this.device.id);
-          },
-        )
+        if (this.device.ask === 'out') {
+          this.buildPopoverMenuItem(
+            'cancel_ask',
+            RcSymbols.CLOSE,
+            this.strings.isEn ? 'Cancel Request' : '取消记住请求',
+            false,
+            () => {
+              this.onCancelAsk(this.device.id);
+            },
+          )
+        }
+
+        if (this.canRecheck) {
+          this.buildPopoverMenuItem('recheck', RcSymbols.REFRESH, this.strings.menuRecheck, false, () => {
+            this.onRetry(this.device.id);
+          })
+        }
+
+        if (this.canRemove) {
+          Column() {
+            HairlineDivider({ insetStart: 10, insetEnd: 10, darkOverlay: false })
+          }
+          .width('100%')
+          .padding({ top: 4, bottom: 4 })
+
+          this.buildPopoverMenuItem(
+            'forget',
+            SYMBOL_TRASH,
+            this.device.remembered ? this.strings.menuForget : this.strings.menuRemove,
+            true,
+            () => {
+              this.onForget(this.device.id);
+            },
+          )
+        }
+      }
+      .width(228)
+      .padding(6)
+
+      if (this.popWidth > 0 && this.popHeight > 0) {
+        GlassRimStroke({
+          strokeW: this.popWidth,
+          strokeH: this.popHeight,
+          cornerRadius: 18,
+          strokeWidth: 0.9,
+          stops: this.env.isDark ? DARK_GLASS_RIM_STOPS : LIGHT_GLASS_RIM_STOPS,
+        })
       }
     }
     .width(228)
-    .padding(6)
     .borderRadius(18)
     .clip(true)
     .linearGradient({
@@ -500,10 +924,13 @@ struct DeviceRow {
           ['#F7F7F8FC', 1.0],
         ],
     })
-    .border({
-      width: 0.9,
-      color: this.palette.popBorder,
-      radius: 18,
+    .onAreaChange((_oldArea: Area, newArea: Area) => {
+      const w: number = typeof newArea.width === 'number' ? newArea.width : 228;
+      const h: number = typeof newArea.height === 'number' ? newArea.height : 0;
+      if (w > 0 && h > 0 && (Math.abs(w - this.popWidth) > 0.5 || Math.abs(h - this.popHeight) > 0.5)) {
+        this.popWidth = w;
+        this.popHeight = h;
+      }
     })
   }
 
@@ -584,7 +1011,7 @@ export struct DevicesScreen {
 
   @Local private showAddSheet: boolean = false;
   @Local private showLocalQrScanner: boolean = false;
-  @Local private showRelayQuickSheet: boolean = false;
+  @Local private scanHeroPressed: boolean = false;
   @Local private pasteInput: string = '';
   @Local private pasteFocused: boolean = false;
   @Local private renamingId: string | null = null;
@@ -622,10 +1049,6 @@ export struct DevicesScreen {
     }
     if (this.showAddSheet) {
       this.closeAddSheet();
-      return true;
-    }
-    if (this.showRelayQuickSheet) {
-      this.showRelayQuickSheet = false;
       return true;
     }
     if (this.renamingId !== null) {
@@ -711,8 +1134,20 @@ export struct DevicesScreen {
   }
 
   @Computed
-  get hasRelayOrEasyTier(): boolean {
-    return this.store.ownRelays.length > 0 || this.store.easyTier.enabled || this.store.easyTier.room !== null;
+  get activeWideRows(): Array<Array<DeviceItem>> {
+    return this.isWide ? chunkDevices(this.activeDevices) : [];
+  }
+
+  @Computed
+  get offlineWideRows(): Array<Array<DeviceItem>> {
+    return this.isWide ? chunkDevices(this.offlineDevices) : [];
+  }
+
+  @Computed
+  get hasFileDelivery(): boolean {
+    return this.store.receivedTexts.length > 0 ||
+      this.store.fileTransfers.length > 0 ||
+      this.store.lastReceivedFile !== null;
   }
 
   private openAddSheet(): void {
@@ -732,6 +1167,7 @@ export struct DevicesScreen {
 
   private launchQrScanner(): void {
     this.showAddSheet = false;
+    this.store.clearPasteFeedback();
     if (this.useInternalQrScanner) {
       this.showLocalQrScanner = true;
     }
@@ -820,89 +1256,103 @@ export struct DevicesScreen {
   }
 
   private commitRename(id: string, nextName: string): void {
-    const trimmed = nextName.trim();
-    if (trimmed.length > 0) {
-      this.store.renameDevice(id, trimmed);
+    const trimmed: string = nextName.trim();
+    let currentName: string = '';
+    for (let i = 0; i < this.store.devices.length; i++) {
+      if (this.store.devices[i].id === id) {
+        currentName = this.store.devices[i].name;
+        break;
+      }
     }
     this.renamingId = null;
     this.renameDraft = '';
+    if (trimmed.length > 0 && trimmed !== currentName) {
+      this.store.renameDevice(id, trimmed);
+    }
+  }
+
+  @Builder
+  private buildDeviceRow(device: DeviceItem, showDivider: boolean): void {
+    DeviceRow({
+      device: device,
+      isRenaming: this.renamingId === device.id,
+      renameDraft: this.renamingId === device.id ? this.renameDraft : '',
+      showDivider: showDivider,
+      onConnect: (d: DeviceItem) => this.onConnectDevice(d),
+      onAgree: (id: string) => this.store.agreeRemember(id),
+      onRefuse: (id: string) => this.store.refuseRemember(id),
+      onCancelAsk: (id: string) => this.store.cancelRemember(id),
+      onRemember: (id: string) => this.store.rememberDevice(id),
+      onRetry: (id: string) => {
+        this.store.retryDevice(id);
+        this.store.showToast(this.strings.toastRechecking);
+      },
+      onForget: (id: string) => this.store.forgetDevice(id),
+      onStartRename: (d: DeviceItem) => this.startRename(d),
+      onSendFiles: (d: DeviceItem) => this.handleSendFiles(d),
+      onSendText: (d: DeviceItem) => this.handleSendText(d),
+      onRenameDraftChange: (val: string) => {
+        this.renameDraft = val;
+      },
+      onCommitRename: (id: string, name: string) => {
+        this.commitRename(id, name);
+      },
+      onCancelRename: () => {
+        this.renamingId = null;
+        this.renameDraft = '';
+      },
+      onHaptic: () => this.onHaptic(),
+    })
   }
 
   @Builder
   private buildTopBar(): void {
     Column() {
-      Row({ space: 10 }) {
+      Row({ space: 8 }) {
         Text('Remote Control')
-          .fontSize(26)
+          .fontSize(21)
           .fontWeight(FontWeight.Bold)
           .fontColor(this.palette.label)
-          .letterSpacing(-0.4)
+          .letterSpacing(-0.5)
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
           .layoutWeight(1)
 
-        if (this.hasRelayOrEasyTier) {
-          Row() {
-            StatusBadge({
-              text: this.store.easyTier.enabled
-                ? 'EasyTier'
-                : `${this.strings.statusRelay} ${this.store.ownRelays.length}`,
-              tone: this.store.easyTier.enabled ? 'online' : 'relay',
-              compact: true,
-              showDot: true,
-              darkOverlay: false,
-            })
-          }
-          .onClick(() => {
-            this.onHaptic();
-            this.showRelayQuickSheet = true;
-          })
-        }
-
-        Stack({ alignContent: Alignment.Center }) {
-          LiquidNavCircleButton({
-            btnSize: 36,
+        Row({ space: 8 }) {
+          DevicesAddButton({
             accessibilityLabel: this.strings.addComputerDesc,
             onAction: () => {
               this.openAddSheet();
             },
+            onLongAction: () => {
+              this.launchQrScanner();
+            },
+            onHaptic: () => this.onHaptic(),
+          })
+
+          LiquidNavCircleButton({
+            btnSize: 36,
+            accessibilityLabel: this.strings.settings,
+            onAction: () => {
+              this.onOpenSettings();
+            },
             onHaptic: () => this.onHaptic(),
           }) {
-            SymbolGlyph(RcSymbols.PLUS)
-              .fontSize(18)
-              .fontColor([this.palette.label])
-              .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+            GearIcon({
+              tint: this.palette.label,
+              iconSize: 17.5,
+              strokeWidth: 1.65,
+            })
           }
         }
-        .gesture(
-          LongPressGesture({ repeat: false, duration: 420 })
-            .onAction(() => {
-              this.onHaptic();
-              this.launchQrScanner();
-            }),
-        )
-
-        LiquidNavCircleButton({
-          btnSize: 36,
-          accessibilityLabel: this.strings.settings,
-          onAction: () => {
-            this.onOpenSettings();
-          },
-          onHaptic: () => this.onHaptic(),
-        }) {
-          GearIcon({
-            tint: this.palette.label,
-            iconSize: 20,
-            strokeWidth: 1.55,
-          })
-        }
+        .alignItems(VerticalAlign.Center)
       }
       .width('100%')
       .constraintSize({ maxWidth: this.maxContentWidth })
-      .height(54)
+      .height(56)
       .padding({
-        left: this.horizontalPad + this.env.safeLeft,
-        right: this.horizontalPad + this.env.safeRight,
+        left: (this.isWide ? 24 : 20) + this.env.safeLeft,
+        right: (this.isWide ? 24 : 16) + this.env.safeRight,
       })
       .alignItems(VerticalAlign.Center)
 
@@ -913,22 +1363,24 @@ export struct DevicesScreen {
     .width('100%')
     .padding({ top: this.env.safeTop })
     .backgroundColor(this.scrolled ? this.palette.navStuck : '#00000000')
-    .backdropBlur(this.scrolled ? 22 : 0)
+    .animation({ duration: 220, curve: Curve.EaseInOut })
+    .backdropBlur(this.scrolled ? Math.max(0, Math.round(scaleGlassBlurRadius(22, this.env.glassBlur))) : 0)
     .alignItems(HorizontalAlign.Center)
   }
 
   @Builder
   private buildAddSheet(): void {
     if (this.showAddSheet) {
-      Stack({ alignContent: Alignment.Bottom }) {
-        Column()
-          .width('100%')
-          .height('100%')
-          .backgroundColor(this.palette.sheetBackdrop)
-          .onClick(() => {
-            this.closeAddSheet();
-          })
+      Column()
+        .width('100%')
+        .height('100%')
+        .backgroundColor(this.palette.sheetBackdrop)
+        .transition(MotionTransitions.fade(180))
+        .onClick(() => {
+          this.closeAddSheet();
+        })
 
+      Stack({ alignContent: Alignment.Bottom }) {
         Column() {
           LiquidGlassSheetContent({
             title: this.strings.addSheetTitle,
@@ -940,42 +1392,89 @@ export struct DevicesScreen {
             },
             onHaptic: () => this.onHaptic(),
           }) {
-            // Hero Scan QR card
-            Row({ space: 14 }) {
-              LiquidIconTile({
-                symbol: RcSymbols.QR_SCAN,
-                tint: this.palette.onPrimary,
-                containerTint: this.palette.accent,
-                tileSize: 44,
-                cornerRadius: 12,
+            // Hero Scan QR card matching Android `.scan-hero`
+            Row({ space: 13 }) {
+              Stack({ alignContent: Alignment.Center }) {
+                SymbolGlyph(RcSymbols.QR_SCAN)
+                  .fontSize(22)
+                  .fontColor(['#FFFFFFFF'])
+                  .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+                  .hitTestBehavior(HitTestMode.None)
+              }
+              .width(44)
+              .height(44)
+              .borderRadius(13)
+              .clip(true)
+              .linearGradient({
+                angle: 135,
+                colors: [
+                  ['#FF0A84FF', 0.0],
+                  ['#FF38BDF8', 1.0],
+                ],
+              })
+              .shadow({
+                radius: 12,
+                color: '#850A84FF',
+                offsetX: 0,
+                offsetY: 3,
               })
 
-              Column({ space: 3 }) {
+              Column({ space: 2 }) {
                 Text(this.strings.scanHeroTitle)
                   .fontSize(15.5)
-                  .fontWeight(600)
+                  .fontWeight(FontWeight.Bold)
                   .fontColor(this.palette.label)
+                  .letterSpacing(-0.15)
                   .maxLines(1)
                 Text(this.strings.scanHeroSubtitle)
-                  .fontSize(12.5)
+                  .fontSize(12)
                   .fontColor(this.palette.label2)
-                  .lineHeight(17)
+                  .lineHeight(16)
                   .maxLines(2)
               }
               .alignItems(HorizontalAlign.Start)
               .layoutWeight(1)
 
               SymbolGlyph(RcSymbols.CHEVRON_RIGHT)
-                .fontSize(16)
+                .fontSize(18)
                 .fontColor([this.palette.label3])
                 .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+                .hitTestBehavior(HitTestMode.None)
             }
             .width('100%')
             .padding({ left: 14, right: 14, top: 13, bottom: 13 })
-            .borderRadius(16)
-            .backgroundColor(this.palette.accentTint)
-            .border({ width: 0.8, color: argbToCssRgba(this.palette.accent, 0.28), radius: 16 })
+            .borderRadius(18)
+            .clip(true)
+            .linearGradient({
+              angle: 135,
+              colors: this.env.isDark
+                ? [
+                  ['#380A84FF', 0.0],
+                  ['#1C64D2FF', 1.0],
+                ]
+                : [
+                  ['#21007AFF', 0.0],
+                  ['#175AC8FA', 1.0],
+                ],
+            })
+            .border({
+              width: 1.0,
+              color: this.env.isDark ? '#4264B9FF' : '#33007AFF',
+              radius: 18,
+            })
             .alignItems(VerticalAlign.Center)
+            .scale({
+              x: this.scanHeroPressed ? 0.975 : 1.0,
+              y: this.scanHeroPressed ? 0.975 : 1.0,
+            })
+            .animation(MotionParams.liquidPress(this.scanHeroPressed))
+            .onTouch((event: TouchEvent) => {
+              if (event.type === TouchType.Down) {
+                this.scanHeroPressed = true;
+              } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+                this.scanHeroPressed = false;
+              }
+            })
             .onClick(() => {
               this.onHaptic();
               this.launchQrScanner();
@@ -1101,143 +1600,24 @@ export struct DevicesScreen {
       }
       .width('100%')
       .height('100%')
-    }
-  }
-
-  @Builder
-  private buildRelayQuickSheet(): void {
-    if (this.showRelayQuickSheet) {
-      Stack({ alignContent: Alignment.Bottom }) {
-        Column()
-          .width('100%')
-          .height('100%')
-          .backgroundColor(this.palette.sheetBackdrop)
-          .onClick(() => {
-            this.showRelayQuickSheet = false;
-          })
-
-        Column() {
-          LiquidGlassSheetContent({
-            title: this.strings.isEn ? 'Relays & EasyTier' : '自建中转与 EasyTier',
-            darkOverlay: false,
-            backdrop: this.sheetBackdrop,
-            closeAccessibilityText: this.strings.close,
-            onDismiss: () => {
-              this.showRelayQuickSheet = false;
-            },
-            onHaptic: () => this.onHaptic(),
-          }) {
-            if (this.store.ownRelays.length > 0) {
-              LiquidGlassGroup({ cornerRadius: 16 }) {
-                ForEach(this.store.ownRelays, (relay: OwnRelay, idx: number) => {
-                  Column() {
-                    if (idx > 0) {
-                      HairlineDivider({ insetStart: 14, insetEnd: 14, darkOverlay: false })
-                    }
-                    Row({ space: 10 }) {
-                      Column({ space: 2 }) {
-                        Text(relay.host)
-                          .fontSize(14.5)
-                          .fontWeight(FontWeight.Medium)
-                          .fontColor(this.palette.label)
-                          .maxLines(1)
-                          .textOverflow({ overflow: TextOverflow.Ellipsis })
-                        Text(relay.primary
-                          ? (this.strings.isEn ? 'Primary relay' : '首选中转')
-                          : (this.strings.isEn ? 'Standby relay' : '备用中转'))
-                          .fontSize(12)
-                          .fontColor(relay.primary ? this.palette.greenText : this.palette.label2)
-                      }
-                      .alignItems(HorizontalAlign.Start)
-                      .layoutWeight(1)
-
-                      LiquidRowPillButton({
-                        text: relay.primary
-                          ? this.strings.fsCurrentBadge
-                          : (this.strings.isEn ? 'Use Primary' : '设为首选'),
-                        primary: relay.primary,
-                        onAction: () => {
-                          this.store.setPrimaryRelay(relay.primary ? '' : relay.url);
-                        },
-                        onHaptic: () => this.onHaptic(),
-                      })
-                    }
-                    .width('100%')
-                    .padding({ left: 14, right: 12, top: 11, bottom: 11 })
-                    .alignItems(VerticalAlign.Center)
-                  }
-                  .width('100%')
-                }, (relay: OwnRelay) => `${relay.url}_${relay.primary ? 1 : 0}_${relay.host}`)
-              }
-            }
-
-            if (this.store.easyTier.room !== null) {
-              Row({ space: 12 }) {
-                Column({ space: 2 }) {
-                  Text(`EasyTier · ${this.store.easyTier.room.name}`)
-                    .fontSize(14.5)
-                    .fontWeight(600)
-                    .fontColor(this.palette.label)
-                  Text(this.store.easyTier.enabled
-                    ? (this.strings.isEn ? 'Mesh enabled' : '虚拟局域网已开启')
-                    : (this.strings.isEn ? 'Mesh paused' : '虚拟局域网已关闭'))
-                    .fontSize(12)
-                    .fontColor(this.store.easyTier.enabled ? this.palette.greenText : this.palette.label2)
-                }
-                .alignItems(HorizontalAlign.Start)
-                .layoutWeight(1)
-
-                LiquidRowPillButton({
-                  text: this.store.easyTier.enabled ? this.strings.fsStateOff : this.strings.fsStateOn,
-                  primary: !this.store.easyTier.enabled,
-                  onAction: async () => {
-                    await this.store.setEasyTier('', !this.store.easyTier.enabled);
-                  },
-                  onHaptic: () => this.onHaptic(),
-                })
-              }
-              .width('100%')
-              .padding({ left: 14, right: 12, top: 10, bottom: 10 })
-              .borderRadius(16)
-              .backgroundColor(this.palette.bgField)
-              .alignItems(VerticalAlign.Center)
-            }
-
-            LiquidSheetButton({
-              text: this.strings.settings,
-              primary: false,
-              onAction: () => {
-                this.showRelayQuickSheet = false;
-                this.onOpenSettings();
-              },
-              onHaptic: () => this.onHaptic(),
-            })
-          }
-        }
-        .width('100%')
-        .padding({
-          left: 12 + this.env.safeLeft,
-          right: 12 + this.env.safeRight,
-          bottom: this.env.safeBottom + 14,
-        })
-      }
-      .width('100%')
-      .height('100%')
+      .hitTestBehavior(HitTestMode.Transparent)
+      .transition(MotionTransitions.sheet())
     }
   }
 
   @Builder
   private buildOnboardingSheet(): void {
     if (this.showOnboardingGuide) {
-      Stack({ alignContent: Alignment.Bottom }) {
-        Column()
-          .width('100%')
-          .height('100%')
-          .backgroundColor(this.palette.sheetBackdrop)
-          .onClick(() => {
-            this.onDismissOnboarding();
-          })
+      Column()
+        .width('100%')
+        .height('100%')
+        .backgroundColor(this.palette.sheetBackdrop)
+        .transition(MotionTransitions.fade(180))
+        .onClick(() => {
+          this.onDismissOnboarding();
+        })
 
+      Stack({ alignContent: Alignment.Bottom }) {
         Column() {
           LiquidGlassSheetContent({
             title: this.strings.isEn ? 'Touch & Control Guide' : '触控与操作指南',
@@ -1272,6 +1652,8 @@ export struct DevicesScreen {
       }
       .width('100%')
       .height('100%')
+      .hitTestBehavior(HitTestMode.Transparent)
+      .transition(MotionTransitions.sheet())
     }
   }
 
@@ -1279,12 +1661,10 @@ export struct DevicesScreen {
     Stack({ alignContent: Alignment.Top }) {
       AmbientWallpaperBackground()
 
-      Column() {
-        this.buildTopBar()
-
-        Refresh({ refreshing: $$this.refreshing }) {
-          Scroll(this.scroller) {
-            Column({ space: 16 }) {
+      Refresh({ refreshing: $$this.refreshing }) {
+        Scroll(this.scroller) {
+          Column({ space: 16 }) {
+            if (this.hasFileDelivery) {
               FilePendingRows({
                 devices: this.store.devices,
                 fileTransfers: this.store.fileTransfers,
@@ -1312,6 +1692,12 @@ export struct DevicesScreen {
                 onRetryTransfer: (jobId: string) => {
                   this.store.retryFileTransfer(jobId);
                 },
+                onDismissTransfer: (jobId: string) => {
+                  this.store.dismissFileTransfer(jobId);
+                },
+                onClearFinishedTransfers: () => {
+                  this.store.clearFinishedFileTransfers();
+                },
                 onOpenFile: (file: ReceivedFileItem) => {
                   this.onOpenFile(file);
                 },
@@ -1320,81 +1706,70 @@ export struct DevicesScreen {
                 },
                 onHaptic: () => this.onHaptic(),
               })
+            }
 
-              if (this.store.initError !== null) {
-                LiquidGlassGroup({ cornerRadius: RcRadii.card }) {
-                  Row({ space: 10 }) {
-                    StatusDot({ color: this.palette.red, breathing: false, dotSize: 8 })
-                    Text(this.strings.initFailedPrefix + this.store.initError)
-                      .fontSize(13.5)
-                      .fontColor(this.palette.redText)
-                      .lineHeight(19)
-                      .layoutWeight(1)
-                  }
-                  .width('100%')
-                  .padding({ left: 16, right: 16, top: 14, bottom: 14 })
-                  .alignItems(VerticalAlign.Center)
+            if (this.store.initError !== null) {
+              LiquidGlassGroup({ cornerRadius: RcRadii.card }) {
+                Row({ space: 10 }) {
+                  StatusDot({ color: this.palette.red, breathing: false, dotSize: 8 })
+                  Text(this.strings.initFailedPrefix + this.store.initError)
+                    .fontSize(13.5)
+                    .fontColor(this.palette.redText)
+                    .lineHeight(19)
+                    .layoutWeight(1)
                 }
+                .width('100%')
+                .padding({ left: 16, right: 16, top: 14, bottom: 14 })
+                .alignItems(VerticalAlign.Center)
               }
+            }
 
-              // Active / Discovered devices section
-              Column({ space: 6 }) {
+            // Active / Discovered devices section
+            if (this.activeDevices.length > 0) {
+              Column({ space: 7 }) {
                 SectionHeader({
                   title: this.strings.availableComputers,
-                  trailingText: this.activeDevices.length > 0
-                    ? this.strings.countDevices(this.activeDevices.length)
-                    : '',
+                  trailingText: this.strings.countDevices(this.activeDevices.length),
                   darkOverlay: false,
                 })
 
-                if (this.activeDevices.length === 0 && this.store.initError === null) {
-                  LiquidGlassGroup({ cornerRadius: RcRadii.card }) {
-                    Row({ space: 10 }) {
-                      StatusDot({ color: this.palette.label2, breathing: true, dotSize: 7 })
-                      Text(this.strings.scanningLanEmpty)
-                        .fontSize(14)
-                        .fontColor(this.palette.label2)
-                        .layoutWeight(1)
-                    }
-                    .width('100%')
-                    .padding({ left: 16, right: 16, top: 20, bottom: 20 })
-                    .alignItems(VerticalAlign.Center)
+                if (this.isWide) {
+                  Column({ space: 11 }) {
+                    ForEach(
+                      this.activeWideRows,
+                      (pair: Array<DeviceItem>) => {
+                        Row({ space: 11 }) {
+                          Column() {
+                            LiquidGlassGroup({ muted: false, cornerRadius: 20 }) {
+                              this.buildDeviceRow(pair[0], false)
+                            }
+                          }
+                          .layoutWeight(1)
+
+                          if (pair.length > 1) {
+                            Column() {
+                              LiquidGlassGroup({ muted: false, cornerRadius: 20 }) {
+                                this.buildDeviceRow(pair[1], false)
+                              }
+                            }
+                            .layoutWeight(1)
+                          } else {
+                            Blank().layoutWeight(1)
+                          }
+                        }
+                        .width('100%')
+                        .alignItems(VerticalAlign.Top)
+                      },
+                      (pair: Array<DeviceItem>) => `active_row_${pair[0].id}_${pair.length}`,
+                    )
                   }
-                } else if (this.activeDevices.length > 0) {
+                  .width('100%')
+                } else {
                   LiquidGlassGroup({ cornerRadius: RcRadii.card }) {
                     Column() {
                       Repeat<DeviceItem>(this.activeDevices)
                         .each((ri: RepeatItem<DeviceItem>) => {
-                          DeviceRow({
-                            device: ri.item,
-                            isRenaming: this.renamingId === ri.item.id,
-                            renameDraft: this.renamingId === ri.item.id ? this.renameDraft : '',
-                            showDivider: ri.index > 0,
-                            onConnect: (d: DeviceItem) => this.onConnectDevice(d),
-                            onAgree: (id: string) => this.store.agreeRemember(id),
-                            onRefuse: (id: string) => this.store.refuseRemember(id),
-                            onCancelAsk: (id: string) => this.store.cancelRemember(id),
-                            onRemember: (id: string) => this.store.rememberDevice(id),
-                            onRetry: (id: string) => {
-                              this.store.retryDevice(id);
-                              this.store.showToast(this.strings.toastRechecking);
-                            },
-                            onForget: (id: string) => this.store.forgetDevice(id),
-                            onStartRename: (d: DeviceItem) => this.startRename(d),
-                            onSendFiles: (d: DeviceItem) => this.handleSendFiles(d),
-                            onSendText: (d: DeviceItem) => this.handleSendText(d),
-                            onRenameDraftChange: (val: string) => {
-                              this.renameDraft = val;
-                            },
-                            onCommitRename: (id: string, name: string) => {
-                              this.commitRename(id, name);
-                            },
-                            onCancelRename: () => {
-                              this.renamingId = null;
-                              this.renameDraft = '';
-                            },
-                            onHaptic: () => this.onHaptic(),
-                          })
+                          this.buildDeviceRow(ri.item, ri.index > 0)
                         })
                         .key((d: DeviceItem) => d.id)
                     }
@@ -1403,103 +1778,128 @@ export struct DevicesScreen {
                 }
               }
               .width('100%')
+            } else if (this.store.devices.length === 0 && this.store.initError === null) {
+              Column({ space: 7 }) {
+                SectionHeader({
+                  title: this.strings.availableComputers,
+                  trailingText: this.strings.countDevices(0),
+                  darkOverlay: false,
+                })
 
-              // Offline devices section
-              if (this.offlineDevices.length > 0) {
-                Column({ space: 6 }) {
-                  SectionHeader({
-                    title: this.strings.offlineComputers,
-                    trailingText: this.strings.countDevices(this.offlineDevices.length),
-                    darkOverlay: false,
-                  })
+                LiquidGlassGroup({ cornerRadius: RcRadii.card }) {
+                  Row({ space: 10 }) {
+                    StatusDot({ color: this.palette.label2, breathing: true, dotSize: 7 })
+                    Text(this.strings.scanningLanEmpty)
+                      .fontSize(13.5)
+                      .fontColor(this.palette.label2)
+                  }
+                  .width('100%')
+                  .padding({ left: 18, right: 18, top: 24, bottom: 24 })
+                  .justifyContent(FlexAlign.Center)
+                  .alignItems(VerticalAlign.Center)
+                }
+              }
+              .width('100%')
+            }
 
+            // Offline devices section
+            if (this.offlineDevices.length > 0) {
+              Column({ space: 7 }) {
+                SectionHeader({
+                  title: this.strings.offlineComputers,
+                  trailingText: this.strings.countDevices(this.offlineDevices.length),
+                  darkOverlay: false,
+                })
+
+                if (this.isWide) {
+                  Column({ space: 11 }) {
+                    ForEach(
+                      this.offlineWideRows,
+                      (pair: Array<DeviceItem>) => {
+                        Row({ space: 11 }) {
+                          Column() {
+                            LiquidGlassGroup({ muted: true, cornerRadius: 20 }) {
+                              this.buildDeviceRow(pair[0], false)
+                            }
+                          }
+                          .layoutWeight(1)
+
+                          if (pair.length > 1) {
+                            Column() {
+                              LiquidGlassGroup({ muted: true, cornerRadius: 20 }) {
+                                this.buildDeviceRow(pair[1], false)
+                              }
+                            }
+                            .layoutWeight(1)
+                          } else {
+                            Blank().layoutWeight(1)
+                          }
+                        }
+                        .width('100%')
+                        .alignItems(VerticalAlign.Top)
+                      },
+                      (pair: Array<DeviceItem>) => `offline_row_${pair[0].id}_${pair.length}`,
+                    )
+                  }
+                  .width('100%')
+                } else {
                   LiquidGlassGroup({ muted: true, cornerRadius: RcRadii.card }) {
                     Column() {
                       Repeat<DeviceItem>(this.offlineDevices)
                         .each((ri: RepeatItem<DeviceItem>) => {
-                          DeviceRow({
-                            device: ri.item,
-                            isRenaming: this.renamingId === ri.item.id,
-                            renameDraft: this.renamingId === ri.item.id ? this.renameDraft : '',
-                            showDivider: ri.index > 0,
-                            onConnect: (d: DeviceItem) => this.onConnectDevice(d),
-                            onAgree: (id: string) => this.store.agreeRemember(id),
-                            onRefuse: (id: string) => this.store.refuseRemember(id),
-                            onCancelAsk: (id: string) => this.store.cancelRemember(id),
-                            onRemember: (id: string) => this.store.rememberDevice(id),
-                            onRetry: (id: string) => {
-                              this.store.retryDevice(id);
-                              this.store.showToast(this.strings.toastRechecking);
-                            },
-                            onForget: (id: string) => this.store.forgetDevice(id),
-                            onStartRename: (d: DeviceItem) => this.startRename(d),
-                            onSendFiles: (d: DeviceItem) => this.handleSendFiles(d),
-                            onSendText: (d: DeviceItem) => this.handleSendText(d),
-                            onRenameDraftChange: (val: string) => {
-                              this.renameDraft = val;
-                            },
-                            onCommitRename: (id: string, name: string) => {
-                              this.commitRename(id, name);
-                            },
-                            onCancelRename: () => {
-                              this.renamingId = null;
-                              this.renameDraft = '';
-                            },
-                            onHaptic: () => this.onHaptic(),
-                          })
+                          this.buildDeviceRow(ri.item, ri.index > 0)
                         })
                         .key((d: DeviceItem) => d.id)
                     }
                     .width('100%')
                   }
                 }
-                .width('100%')
               }
-
-              // Footnote
-              Text(this.strings.homeFootnote)
-                .fontSize(12)
-                .fontColor(this.palette.label3)
-                .lineHeight(17)
-                .textAlign(TextAlign.Center)
-                .width('100%')
-                .padding({ left: 16, right: 16, top: 4, bottom: 8 })
+              .width('100%')
             }
-            .width('100%')
-            .constraintSize({ maxWidth: this.maxContentWidth })
-            .padding({
-              left: this.horizontalPad + this.env.safeLeft,
-              right: this.horizontalPad + this.env.safeRight,
-              top: 8,
-              bottom: this.env.safeBottom + 28,
-            })
-            .alignItems(HorizontalAlign.Center)
+
+            // Footnote
+            Text(this.strings.homeFootnote)
+              .fontSize(12)
+              .fontColor(this.palette.label3)
+              .lineHeight(17)
+              .textAlign(TextAlign.Center)
+              .width('100%')
+              .padding({ left: 16, right: 16, top: 4, bottom: 8 })
           }
           .width('100%')
-          .height('100%')
-          .scrollBar(BarState.Off)
-          .edgeEffect(EdgeEffect.Spring)
-          .align(Alignment.Top)
-          .onDidScroll(() => {
-            const offset = this.scroller.currentOffset();
-            const nextScrolled = offset !== undefined && offset.yOffset > 4;
-            if (nextScrolled !== this.scrolled) {
-              this.scrolled = nextScrolled;
-            }
+          .constraintSize({ maxWidth: this.maxContentWidth })
+          .padding({
+            left: this.horizontalPad + this.env.safeLeft,
+            right: this.horizontalPad + this.env.safeRight,
+            top: this.env.safeTop + 56 + 8,
+            bottom: this.env.safeBottom + 28,
           })
+          .alignItems(HorizontalAlign.Center)
         }
-        .layoutWeight(1)
         .width('100%')
-        .onRefreshing(() => {
-          this.triggerPullRefresh();
+        .height('100%')
+        .scrollBar(BarState.Off)
+        .edgeEffect(EdgeEffect.Spring)
+        .align(Alignment.Top)
+        .onDidScroll(() => {
+          const offset = this.scroller.currentOffset();
+          const nextScrolled = offset !== undefined && offset.yOffset > 4;
+          if (nextScrolled !== this.scrolled) {
+            this.scrolled = nextScrolled;
+          }
         })
       }
       .width('100%')
       .height('100%')
+      .onRefreshing(() => {
+        this.triggerPullRefresh();
+      })
+
+      this.buildTopBar()
 
       // Sheets & Overlays
       this.buildAddSheet()
-      this.buildRelayQuickSheet()
       this.buildOnboardingSheet()
 
       SendTextDialog({

@@ -1,3 +1,5 @@
+import { MobileUiTokens } from './MobileUiSpec';
+
 export interface DpBox {
   x: number;
   y: number;
@@ -36,32 +38,40 @@ export class HubStageFit {
     const picR: number = Math.fround(safePw / safePh);
     // Preserve Kotlin Float rounding at the inclusive 4% full-bleed boundary.
     const mismatch: number = Math.fround(Math.max(boxR / picR, picR / boxR)) - 1;
-    if (mismatch <= 0.04) {
+    if (mismatch <= MobileUiTokens.hubLayout.stageMismatchThreshold) {
       return { tray: false, x: 0, y: 0, w: safeFw, h: safeFh, radius: outerR, pad: 0 };
     }
 
-    const pad: number = clamp(Math.round(Math.min(safeFw, safeFh) * 0.055), 6, 14);
+    const pad: number = clamp(
+      Math.round(Math.min(safeFw, safeFh) * MobileUiTokens.hubLayout.stagePadRatio),
+      MobileUiTokens.hubLayout.stagePadMin,
+      MobileUiTokens.hubLayout.stagePadMax,
+    );
     const aw: number = Math.max(1, safeFw - pad * 2);
     const ah: number = Math.max(1, safeFh - pad * 2);
     const w: number = aw / ah > picR ? ah * picR : aw;
     const h: number = aw / ah > picR ? ah : aw / picR;
-    const radius: number = clamp(Math.round(Math.min(outerR - pad * 0.38, Math.min(w, h) * 0.12)), 5, 10);
+    const radius: number = clamp(
+      Math.round(Math.min(outerR - pad * 0.38, Math.min(w, h) * 0.12)),
+      MobileUiTokens.hubLayout.stageInnerRadiusMin,
+      MobileUiTokens.hubLayout.stageInnerRadiusMax,
+    );
     return { tray: true, x: (safeFw - w) / 2, y: (safeFh - h) / 2, w: w, h: h, radius: radius, pad: pad };
   }
 }
 
 export class HubLayout {
-  static readonly GAP: number = 12;
-  static readonly CARD_GAP: number = 12;
-  static readonly CARD_MIN_W: number = 150;
-  static readonly CARD_MAX_W: number = 240;
-  static readonly SIDE_LIST_MIN_W: number = 314;
-  static readonly TV_MAX_FRACTION: number = 0.66;
-  static readonly SIDE_BIAS: number = 0.9;
-  static readonly DOCK_ROOM: number = 72;
+  static readonly GAP: number = MobileUiTokens.hubLayout.gap;
+  static readonly CARD_GAP: number = MobileUiTokens.hubLayout.cardGap;
+  static readonly CARD_MIN_W: number = MobileUiTokens.hubLayout.cardMinW;
+  static readonly CARD_MAX_W: number = MobileUiTokens.hubLayout.cardMaxW;
+  static readonly SIDE_LIST_MIN_W: number = MobileUiTokens.hubLayout.sideListMinW;
+  static readonly TV_MAX_FRACTION: number = MobileUiTokens.hubLayout.tvMaxFraction;
+  static readonly SIDE_BIAS: number = MobileUiTokens.hubLayout.sideBias;
+  static readonly DOCK_ROOM: number = MobileUiTokens.hubLayout.dockRoom;
 
   static cardHeight(cardW: number): number {
-    return cardW * 10.8 / 16;
+    return cardW * MobileUiTokens.hubLayout.cardAspectHeight / MobileUiTokens.hubLayout.cardAspectWidth;
   }
 
   static columnsFor(listW: number): number {
@@ -102,30 +112,31 @@ export class HubLayout {
   }
 }
 
+// Fixed macOS 26 Tahoe dimensions from MobileUiSpec (matching Android/iOS 1:1).
+export const DOCK_TILE_SIZE: number = MobileUiTokens.dock.tileSize;
+export const DOCK_PAD_H: number = MobileUiTokens.dock.padH;
+export const DOCK_GAP: number = MobileUiTokens.dock.gap;
+export const DOCK_DIVIDER_MARGIN: number = MobileUiTokens.dock.dividerMargin;
+
 export interface DockMetrics {
   tileDp: number;
   gapDp: number;
   needsScroll: boolean;
 }
 
-export function computeDockMetrics(availW: number, totalIcons: number, compact: boolean): DockMetrics {
-  const baseTile: number = compact ? 42 : 48;
-  const minTile: number = compact ? 34 : 38;
-  const baseGap: number = compact ? 6 : 8;
-  const minGap: number = 4;
-  const fixed: number = (compact ? 8 : 10) * 2 + 5;
-  const fullNeed: number = fixed + totalIcons * (baseTile + baseGap);
-  const minNeed: number = fixed + totalIcons * (minTile + minGap);
-  if (availW <= 0 || fullNeed <= availW) {
-    return { tileDp: baseTile, gapDp: baseGap, needsScroll: false };
+export function dockContentWidth(tileDp: number, totalIcons: number): number {
+  const icons: number = Math.max(0, totalIcons);
+  if (icons <= 1) {
+    return DOCK_PAD_H * 2 + icons * tileDp;
   }
-  if (minNeed <= availW) {
-    const frac: number = clamp((availW - minNeed) / Math.max(1, fullNeed - minNeed), 0, 1);
-    return {
-      tileDp: clamp(minTile + frac * (baseTile - minTile), minTile, baseTile),
-      gapDp: clamp(minGap + frac * (baseGap - minGap), minGap, baseGap),
-      needsScroll: false,
-    };
-  }
-  return { tileDp: minTile, gapDp: minGap, needsScroll: true };
+  return DOCK_PAD_H * 2 + icons * tileDp + (icons - 2) * DOCK_GAP + 2 * DOCK_DIVIDER_MARGIN + 1;
+}
+
+export function computeDockMetrics(availW: number, totalIcons: number, _compact: boolean): DockMetrics {
+  const fullNeed: number = dockContentWidth(DOCK_TILE_SIZE, totalIcons);
+  return {
+    tileDp: DOCK_TILE_SIZE,
+    gapDp: DOCK_GAP,
+    needsScroll: availW > 0 && fullNeed > availW,
+  };
 }

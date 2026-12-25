@@ -20,6 +20,7 @@ export interface MediaStats {
 
 // Engine lifecycle & event push registration
 export function init(filesDir: string, deviceName: string): string;
+export function dispatchJson(reqJson: string): string;
 export function setEventHandler(cb: EventCallback): void;
 export function setBinaryHandler(cb: BinaryEventCallback): void;
 export function clearEventHandlers(): void;
@@ -40,24 +41,13 @@ export function onBackground(): void;
 export function diagnoseNetwork(netInfoJson: string, platform: string): Promise<string>;
 
 // Identity, discovery, relay, EasyTier
-export function setDeviceName(name: string): void;
 export function setLanguage(lang: string): void;
 export function setSelfForm(form: number): void;
-export function renameDevice(idHex: string, alias: string): void;
 export function triggerScan(): void;
 export function pasteCode(text: string): Promise<string>;
 export function decodeRoom(code: string): string;
 export function setEasyTier(code: string): boolean;
-export function setPrimaryRelay(url: string): void;
 export function removeOwnRelay(url: string): void;
-
-// Pairing / trust
-export function rememberDevice(idHex: string): void;
-export function forgetDevice(idHex: string): void;
-export function agreeRemember(idHex: string): void;
-export function refuseRemember(idHex: string): void;
-export function cancelRemember(idHex: string): void;
-export function retryDevice(idHex: string): void;
 
 // Session & display
 export function hasHevcHwDecoder(): boolean;
@@ -81,11 +71,9 @@ export function setRelayOnly(relayOnly: boolean): void;
 export function disconnect(): void;
 export function selectMonitor(index: number): void;
 export function setMonitorDpi(monitorId: string, dpiPercent: number): void;
-export function setRememberMonitorDpi(idHex: string, sessionToken: number, enabled: boolean): void;
 export function setWatchWindows(mode: number): void;
 export function focusWindow(hwnd: string): void;
 export function focusWindowForPreview(sessionToken: number, hwnd: string): void;
-export function finishLivePreviewFocus(sessionToken: number): void;
 export function moveWindowToMonitor(hwnd: string, monitor: number): void;
 export function createVirtualDisplay(
   idHex: string,
@@ -100,9 +88,7 @@ export function closeVirtualDisplay(id: string): void;
 export function installVirtualDisplayDriver(): void;
 export function installGamepadDriver(): void;
 export function setPrivacyScreen(on: boolean): void;
-export function setAutoPrivacy(idHex: string, sessionToken: number, on: boolean): void;
 export function setPrivacyOverlay(idHex: string, sessionToken: number, overlay: boolean): void;
-export function setLockOnDisconnect(idHex: string, sessionToken: number, on: boolean): void;
 export function sendLockOnDisconnect(idHex: string, sessionToken: number, on: boolean): void;
 export function requestKeyframe(): void;
 export function setQuality(
@@ -159,6 +145,7 @@ export function imeTapUp(token: number, seq: number): void;
 export function imeProbe(sessionId: number, seq: number, x: number, y: number): void;
 export function sendUnlock(secret: string, isPin: boolean, autoUnlock: boolean): void;
 export function releaseAll(): void;
+export function openFileTransferDir(): void;
 export function sendClipboardText(text: string): void;
 export function sendClipboardImage(png: ArrayBuffer): void;
 

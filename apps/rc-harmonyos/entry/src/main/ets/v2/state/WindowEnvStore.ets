@@ -1,5 +1,11 @@
+import {
+  clampGlassBlur,
+  clampGlassTranslucency,
+  DEFAULT_GLASS_BLUR,
+  DEFAULT_GLASS_TRANSLUCENCY,
+} from '../model/Models';
 import type { RcPalette } from '../ui/Theme';
-import { getRcPalette } from '../ui/Theme';
+import { getRcPalette, registerGlassTranslucencyProvider } from '../ui/Theme';
 
 export type EffectiveLang = 'zh' | 'en';
 
@@ -14,6 +20,8 @@ export interface WindowEnvPatch {
   langVersion?: number;
   effectiveLang?: EffectiveLang;
   pageVisible?: boolean;
+  glassTranslucency?: number;
+  glassBlur?: number;
 }
 
 function resolveEffectiveLang(appLang: string | undefined, systemLang: string | undefined): EffectiveLang {
@@ -45,9 +53,11 @@ export class WindowEnvStore {
   @Trace langVersion: number = 0;
   @Trace effectiveLang: EffectiveLang = 'zh';
   @Trace pageVisible: boolean = true;
+  @Trace glassTranslucency: number = DEFAULT_GLASS_TRANSLUCENCY;
+  @Trace glassBlur: number = DEFAULT_GLASS_BLUR;
 
   getPalette(): RcPalette {
-    return getRcPalette(this.isDark);
+    return getRcPalette(this.isDark, this.glassTranslucency);
   }
 
   /**
@@ -107,7 +117,24 @@ export class WindowEnvStore {
     if (this.pageVisible !== nextVisible) {
       this.pageVisible = nextVisible;
     }
+
+    const rawTranslucency: number | undefined = patch?.glassTranslucency ?? AppStorage.get<number>('rcGlassTranslucency');
+    if (rawTranslucency !== undefined) {
+      const nextTranslucency: number = clampGlassTranslucency(rawTranslucency);
+      if (this.glassTranslucency !== nextTranslucency) {
+        this.glassTranslucency = nextTranslucency;
+      }
+    }
+
+    const rawBlur: number | undefined = patch?.glassBlur ?? AppStorage.get<number>('rcGlassBlur');
+    if (rawBlur !== undefined) {
+      const nextBlur: number = clampGlassBlur(rawBlur);
+      if (this.glassBlur !== nextBlur) {
+        this.glassBlur = nextBlur;
+      }
+    }
   }
 }
 
 export const windowEnv: WindowEnvStore = new WindowEnvStore();
+registerGlassTranslucencyProvider((): number => windowEnv.glassTranslucency);

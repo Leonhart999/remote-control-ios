@@ -199,9 +199,13 @@ export class ClipboardSyncManager {
     try {
       const remote: ClipboardPayload | null = (this.manual || !this.canSend(id)) ? null : this.logic.pendingRemote;
       if (remote !== null) {
-        const appliedOk: boolean = await this.writeRemoteToSystem(id, remote);
-        if (!appliedOk && this.logic.pendingRemote === remote) {
-          this.logic.discard(remote);
+        try {
+          await this.writeRemoteToSystem(id, remote);
+        } catch {
+          if (this.logic.pendingRemote === remote) {
+            this.logic.discard(remote);
+          }
+          hilog.warn(LOG_DOMAIN, LOG_TAG, '%{public}s', 'Failed to write remote clipboard payload.');
         }
       }
       if (!this.focused || this.token !== id || !this.canSend(id)) {
@@ -210,7 +214,7 @@ export class ClipboardSyncManager {
       explicit = this.manual;
       this.manual = false;
       const changeCount: number | null = this.readChangeCount();
-      if (!explicit && (!this.logic.enabled || !this.baselined || (changeCount !== null && this.baseline === changeCount))) {
+      if (!explicit && (!this.logic.enabled || !this.baselined || this.baseline === changeCount)) {
         if (!this.baselined) {
           this.captureBaseline();
         }
@@ -265,6 +269,9 @@ export class ClipboardSyncManager {
       }
     }
     if (pasteData === null) {
+      if (this.logic.pendingRemote === remote) {
+        this.logic.discard(remote);
+      }
       return false;
     }
     if (!this.focused || this.token !== id || !this.canSend(id) || !this.logic.enabled || this.logic.pendingRemote !== remote) {
@@ -298,6 +305,17 @@ export class ClipboardSyncManager {
       if (pm) {
         const packer: image.ImagePacker = image.createImagePacker();
         try {
+          const info: image.ImageInfo = await pm.getImageInfo();
+          const width: number = info.size.width;
+          const height: number = info.size.height;
+          if (width > 0 && height > 0 && width * height > ClipboardPayload.MAX_PIXELS) {
+            let sample: number = 1;
+            while (Math.floor(width / sample) * Math.floor(height / sample) > ClipboardPayload.MAX_PIXELS) {
+              sample *= 2;
+            }
+            const factor: number = 1 / sample;
+            await pm.scale(factor, factor);
+          }
           const packOpts: image.PackingOption = { format: 'image/png', quality: 100 };
           const packed: ArrayBuffer = await packer.packToData(pm, packOpts);
           if (packed.byteLength > 0 && packed.byteLength <= ClipboardPayload.MAX_PNG) {

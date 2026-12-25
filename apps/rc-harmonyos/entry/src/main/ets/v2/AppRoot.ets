@@ -1,8 +1,7 @@
 import { bundleManager, common, Want } from '@kit.AbilityKit';
 import { display } from '@kit.ArkUI';
 import { deviceInfo } from '@kit.BasicServicesKit';
-import { inputDevice } from '@kit.InputKit';
-import { preferences } from '@kit.ArkData';
+import { inputDevice, KeyCode } from '@kit.InputKit';
 import {
   applyThemeMode,
   getActiveAbilityContext,
@@ -12,16 +11,19 @@ import {
   setSystemBarVisible,
   syncSystemBarAppearance,
 } from '../entryability/EntryAbility';
+import { ExternalMouseState } from './input/MouseMath';
 import { VirtualKbmHapticsPlayer } from './input/VirtualKbmHaptics';
 import {
   AppLayer,
   backLeavesAtOnce,
   DeviceItem,
+  EasyTierRoom,
   FullscreenOrientation,
   HapticLevel,
   RunningWindowItem,
   SessionPhase,
 } from './model/Models';
+import { getPrefsStoreSync } from './state/AppPrefs';
 import { liveStatsStore } from './state/LiveStatsStore';
 import { parseEasyTierCode, rcAppStore, RcAppStore } from './state/RcAppStore';
 import { windowEnv, WindowEnvStore } from './state/WindowEnvStore';
@@ -102,7 +104,7 @@ function readReleaseNotesPrefs(ctx: common.UIAbilityContext | undefined): Releas
     return result;
   }
   try {
-    const store = preferences.getPreferencesSync(ctx, { name: RELEASE_NOTES_STORE_NAME });
+    const store = getPrefsStoreSync(ctx, RELEASE_NOTES_STORE_NAME);
     result.lastSeenCode = Number(store.getSync('last_seen_code', 0)) || 0;
     result.pendingCode = Number(store.getSync('pending_code', 0)) || 0;
     const pv = store.getSync('pending_version', '');
@@ -123,7 +125,7 @@ function writeReleaseNotesPrefs(ctx: common.UIAbilityContext | undefined, prefs:
     return;
   }
   try {
-    const store = preferences.getPreferencesSync(ctx, { name: RELEASE_NOTES_STORE_NAME });
+    const store = getPrefsStoreSync(ctx, RELEASE_NOTES_STORE_NAME);
     store.putSync('last_seen_code', prefs.lastSeenCode);
     store.putSync('pending_code', prefs.pendingCode);
     store.putSync('pending_version', prefs.pendingVersion);
@@ -140,11 +142,14 @@ function writeReleaseNotesPrefs(ctx: common.UIAbilityContext | undefined, prefs:
 export struct AppRoot {
   private readonly store: RcAppStore = rcAppStore;
   private readonly env: WindowEnvStore = windowEnv;
-  private readonly overlayBackdrop: GlassBackdrop = createGlassBackdrop(true, 20, 1.0);
+  private readonly overlayBackdrop: GlassBackdrop = createGlassBackdrop(true, 28, 1.85);
   private readonly hapticsPlayer: VirtualKbmHapticsPlayer = new VirtualKbmHapticsPlayer();
+  private readonly externalMouseState: ExternalMouseState = new ExternalMouseState(300);
 
   @Local private settingsOpen: boolean = false;
   @Local private qrScannerOpen: boolean = false;
+  @Local private pendingEasyTierCode: string = '';
+  @Local private pendingEasyTierRoom: EasyTierRoom | null = null;
   @Local private inputDevices: InputDevices = new Map<number, InputDeviceCaps>();
   @Local private openAddSheetNonce: number = 0;
   @Local private showOnboardingGuide: boolean = false;
@@ -157,6 +162,8 @@ export struct AppRoot {
   private lastRequestedOrientation: OrientationMode = 'auto';
   private lastKeepScreenOn: boolean = false;
   private lastHubBackMs: number = 0;
+  private lastMouseSecondaryOrBackMs: number = 0;
+  private pendingCreateVirtualCount: number = -1;
   private releaseNotesPrefs: ReleaseNotesPrefs = new ReleaseNotesPrefs();
   private fullscreenBackHandler: (() => boolean) | null = null;
   private settingsBackHandler: (() => boolean) | null = null;
@@ -216,6 +223,26 @@ export struct AppRoot {
     return this.postUpdateNotes;
   }
 
+  @Computed
+  get virtualDisplayCount(): number {
+    let count: number = 0;
+    for (let i = 0; i < this.store.monitors.length; i++) {
+      if (this.store.monitors[i].isVirtual) {
+        count++;
+      }
+    }
+    return count;
+  }
+
+  @Computed
+  get pendingEasyTierBody(): string {
+    const room: EasyTierRoom | null = this.pendingEasyTierRoom;
+    if (room === null) {
+      return '';
+    }
+    return room.peers.length > 0 ? `${room.name}\n${room.peers.join('\n')}` : room.name;
+  }
+
   aboutToAppear(): void {
     activeBackPressHandler = this.boundBackHandler;
     activePageShowHandler = this.boundPageShowHandler;
@@ -260,10 +287,25 @@ export struct AppRoot {
     if (activePageHideHandler === this.boundPageHideHandler) {
       activePageHideHandler = null;
     }
+    this.externalMouseState.releaseAll((button: number, down: boolean): void => {
+      this.store.sendMouseButton(button, down);
+    });
     this.fullscreenBackHandler = null;
     this.settingsBackHandler = null;
     this.devicesBackHandler = null;
     this.setKeepScreenOn(false);
+  }
+
+  @Monitor('store.monitors', 'store.createDisplayOpen', 'store.vdisplayError')
+  onVirtualDisplayCreateStateChanged(): void {
+    if (!this.store.createDisplayOpen || this.store.vdisplayError !== null) {
+      this.pendingCreateVirtualCount = -1;
+      return;
+    }
+    if (this.pendingCreateVirtualCount >= 0 && this.virtualDisplayCount > this.pendingCreateVirtualCount) {
+      this.pendingCreateVirtualCount = -1;
+      this.store.closeCreateDisplay();
+    }
   }
 
   @Monitor('store.layer', 'store.fullscreenOrientation')
@@ -277,6 +319,12 @@ export struct AppRoot {
     if (nextLayer !== AppLayer.Devices) {
       this.settingsOpen = false;
       this.qrScannerOpen = false;
+      this.dismissPendingEasyTierRoom();
+    }
+    if (nextLayer !== AppLayer.Fullscreen) {
+      this.externalMouseState.releaseAll((button: number, down: boolean): void => {
+        this.store.sendMouseButton(button, down);
+      });
     }
 
     switch (nextLayer) {
@@ -353,6 +401,9 @@ export struct AppRoot {
   private handlePageHide(): void {
     this.store.onWindowFocusChanged(false);
     if (this.store.layer === AppLayer.Fullscreen) {
+      this.externalMouseState.releaseAll((button: number, down: boolean): void => {
+        this.store.sendMouseButton(button, down);
+      });
       this.store.releaseAll();
     }
   }
@@ -416,11 +467,30 @@ export struct AppRoot {
   private syncWindowChrome(): void {
     const isFull: boolean = this.store.layer === AppLayer.Fullscreen;
     const isLandscape: boolean = this.env.windowWidthVp > this.env.windowHeightVp;
-    setSystemBarVisible(!isFull && !isLandscape);
+    if (isFull) {
+      setSystemBarVisible(false);
+    } else if (isLandscape) {
+      this.setStatusBarHiddenOnly();
+    } else {
+      setSystemBarVisible(true);
+    }
     syncSystemBarAppearance(this.env.isDark || this.qrScannerOpen || isFull);
 
     const keepOn: boolean = this.store.layer !== AppLayer.Devices && isLiveSessionPhase(this.store.sessionPhase);
     this.setKeepScreenOn(keepOn);
+  }
+
+  private setStatusBarHiddenOnly(): void {
+    const win = getActiveWindow();
+    if (win === undefined) {
+      return;
+    }
+    const bars: Array<'status' | 'navigation'> = ['navigation'];
+    try {
+      win.setWindowSystemBarEnable(bars).catch(() => {});
+    } catch {
+      // Ignore system bar errors.
+    }
   }
 
   private setKeepScreenOn(on: boolean): void {
@@ -510,6 +580,84 @@ export struct AppRoot {
     this.applyOrientation(nextPref);
   }
 
+  private dismissPendingEasyTierRoom(): void {
+    this.pendingEasyTierRoom = null;
+    this.pendingEasyTierCode = '';
+  }
+
+  private async confirmPendingEasyTierRoom(): Promise<void> {
+    const code: string = this.pendingEasyTierCode;
+    this.dismissPendingEasyTierRoom();
+    if (code.length === 0) {
+      return;
+    }
+    if (await this.store.setEasyTier(code, true)) {
+      this.store.showToast(this.strings.savedTick);
+    } else {
+      this.store.showToast(
+        this.strings.isEn ? 'Could not save the EasyTier room.' : '无法保存 EasyTier 房间。',
+      );
+    }
+  }
+
+  private handleRootMouseEvent(event: MouseEvent): void {
+    if (this.store.layer !== AppLayer.Fullscreen && this.store.layer !== AppLayer.Hub) {
+      return;
+    }
+    if (event.button === MouseButton.Right || event.button === MouseButton.Back) {
+      const nowMs: number = Date.now();
+      this.lastMouseSecondaryOrBackMs = nowMs;
+      this.externalMouseState.recordSecondaryOrBackMotion(nowMs);
+    } else if (event.button === MouseButton.Forward) {
+      this.externalMouseState.recordForwardMotion(Date.now());
+    }
+  }
+
+  private handleRootKeyEvent(event: KeyEvent): void {
+    if (this.store.layer !== AppLayer.Fullscreen) {
+      return;
+    }
+    if (
+      event.keyCode === KeyCode.KEYCODE_G &&
+      typeof event.getModifierKeyState === 'function' &&
+      event.getModifierKeyState(['Ctrl', 'Alt', 'Shift'])
+    ) {
+      if (event.type === KeyType.Down) {
+        this.store.showToast(
+          this.strings.isEn
+            ? 'Mouse capture unavailable in this window; switch to fullscreen and retry'
+            : '当前窗口未获鼠标捕获，请切回全屏重试',
+        );
+      }
+      event.stopPropagation();
+      return;
+    }
+    if (
+      event.keySource !== KeySource.Keyboard &&
+      (event.type === KeyType.Down || event.type === KeyType.Up)
+    ) {
+      const isDown: boolean = event.type === KeyType.Down;
+      const nowMs: number = Date.now();
+      if (event.keyCode === KeyCode.KEYCODE_BACK && nowMs - this.lastMouseSecondaryOrBackMs <= 300) {
+        this.externalMouseState.handleMouseBackKey(
+          isDown,
+          false,
+          nowMs,
+          (button: number, down: boolean): void => this.store.sendMouseButton(button, down),
+        );
+        event.stopPropagation();
+      } else if (event.keyCode === KeyCode.KEYCODE_FORWARD) {
+        this.externalMouseState.handleMouseForwardKey(
+          isDown,
+          false,
+          nowMs,
+          (button: number, down: boolean): void => this.store.sendMouseButton(button, down),
+        );
+        event.stopPropagation();
+      }
+    }
+  }
+
   private async handleDecodedQrCode(code: string): Promise<void> {
     this.qrScannerOpen = false;
     const trimmed = code.trim();
@@ -517,15 +665,13 @@ export struct AppRoot {
       return;
     }
     if (trimmed.startsWith('rcet1:')) {
-      if (parseEasyTierCode(trimmed) === null) {
-        this.store.showToast(this.strings.isEn ? 'Invalid EasyTier QR code.' : '无效的 EasyTier 二维码');
+      const decoded: EasyTierRoom | null = parseEasyTierCode(trimmed);
+      if (decoded === null) {
+        this.store.showToast(this.strings.isEn ? 'Invalid room code' : '房间码无效');
         return;
       }
-      if (await this.store.setEasyTier(trimmed, true)) {
-        this.store.showToast(this.strings.savedTick);
-      } else {
-        this.store.showToast(this.strings.isEn ? 'Failed to apply EasyTier room.' : '应用 EasyTier 房间失败');
-      }
+      this.pendingEasyTierCode = trimmed;
+      this.pendingEasyTierRoom = decoded;
     } else {
       try {
         await this.store.pasteCode(trimmed);
@@ -578,6 +724,10 @@ export struct AppRoot {
       this.qrScannerOpen = false;
       return true;
     }
+    if (this.pendingEasyTierRoom !== null) {
+      this.dismissPendingEasyTierRoom();
+      return true;
+    }
     if (this.store.previewTextItem !== null) {
       this.store.closeTextPreview();
       return true;
@@ -611,6 +761,13 @@ export struct AppRoot {
         return true;
       }
       this.closeSettings();
+      return true;
+    }
+
+    if (
+      (this.store.layer === AppLayer.Fullscreen || this.store.layer === AppLayer.Hub) &&
+      Date.now() - this.lastMouseSecondaryOrBackMs <= 300
+    ) {
       return true;
     }
 
@@ -772,16 +929,22 @@ export struct AppRoot {
       CreateVirtualDisplayOverlay({
         open: this.store.createDisplayOpen,
         forNoDisplay: this.store.createDisplayForNoDisplay,
+        vdriverStatus: this.store.vdriverStatus,
+        vdriverError: this.store.vdriverError,
         pref: this.store.vdisplayPref,
         phoneSpec: this.store.phoneSpec,
         errorMessage: this.store.vdisplayError,
         darkOverlay: this.isFullscreenLayer,
         backdrop: this.overlayBackdrop,
+        onInstallDriver: () => {
+          this.store.installVirtualDisplayDriver();
+        },
         onCreate: (autoMode: boolean, width: number, height: number, hz: number) => {
+          this.pendingCreateVirtualCount = this.virtualDisplayCount;
           this.store.createVirtualDisplay(autoMode, width, height, hz, autoMode, autoMode);
-          this.store.closeCreateDisplay();
         },
         onDismiss: () => {
+          this.pendingCreateVirtualCount = -1;
           if (this.store.createDisplayForNoDisplay) {
             this.store.dismissNoDisplay();
           } else {
@@ -832,6 +995,78 @@ export struct AppRoot {
         },
         onHaptic: () => this.triggerUiHaptic(),
       })
+    }
+  }
+
+  @Builder
+  private buildPendingEasyTierDialog(): void {
+    if (this.pendingEasyTierRoom !== null) {
+      Stack({ alignContent: Alignment.Center }) {
+        Column()
+          .width('100%')
+          .height('100%')
+          .backgroundColor(this.palette.sheetBackdrop)
+          .onClick(() => {
+            this.dismissPendingEasyTierRoom();
+          })
+
+        Column() {
+          FloatingGlass({
+            cornerRadius: 24,
+            darkOverlay: false,
+            elevation: 16,
+            backdrop: this.overlayBackdrop,
+          }) {
+            Column({ space: 12 }) {
+              Text(this.strings.isEn ? 'Import EasyTier room?' : '导入 EasyTier 房间？')
+                .fontSize(17)
+                .fontWeight(FontWeight.Bold)
+                .fontColor(this.palette.label)
+                .width('100%')
+
+              Text(this.pendingEasyTierBody)
+                .fontSize(13.5)
+                .fontColor(this.palette.label2)
+                .lineHeight(20)
+                .width('100%')
+
+              Row({ space: 10 }) {
+                Blank()
+                LiquidRowPillButton({
+                  text: this.strings.cancel,
+                  primary: false,
+                  darkOverlay: false,
+                  onAction: () => {
+                    this.dismissPendingEasyTierRoom();
+                  },
+                  onHaptic: () => this.triggerUiHaptic(),
+                })
+                LiquidRowPillButton({
+                  text: this.strings.isEn ? 'Import' : '导入',
+                  primary: true,
+                  darkOverlay: false,
+                  onAction: () => {
+                    this.confirmPendingEasyTierRoom();
+                  },
+                  onHaptic: () => this.triggerUiHaptic(),
+                })
+              }
+              .width('100%')
+              .padding({ top: 4 })
+              .alignItems(VerticalAlign.Center)
+            }
+            .width('100%')
+            .padding(20)
+            .alignItems(HorizontalAlign.Start)
+          }
+        }
+        .width('100%')
+        .constraintSize({ maxWidth: 360 })
+        .padding({ left: 24, right: 24 })
+        .transition(MotionTransitions.popover())
+      }
+      .width('100%')
+      .height('100%')
     }
   }
 
@@ -992,11 +1227,20 @@ export struct AppRoot {
       // Session-layer overlays (Hub & Fullscreen)
       this.buildSessionOverlays()
 
+      // EasyTier QR import confirmation dialog
+      this.buildPendingEasyTierDialog()
+
       // Floating Liquid Glass Toast
       this.buildToastOverlay()
     }
     .width('100%')
     .height('100%')
     .backgroundColor(this.isFullscreenLayer ? '#FF000000' : this.palette.bg)
+    .onMouse((event: MouseEvent): void => {
+      this.handleRootMouseEvent(event);
+    })
+    .onKeyEvent((event: KeyEvent): void => {
+      this.handleRootKeyEvent(event);
+    })
   }
 }

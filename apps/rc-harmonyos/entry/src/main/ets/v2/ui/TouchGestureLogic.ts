@@ -1,15 +1,16 @@
 import { Offset } from './CoordinateMapping';
+import { MobileUiTokens } from './MobileUiSpec';
 
-export const GESTURE_LONG_PRESS_MS: number = 380;
-export const DIRECT_LONG_PRESS_MS: number = 300;
+export const GESTURE_LONG_PRESS_MS: number = MobileUiTokens.gesture.touchpadLongPressMs;
+export const DIRECT_LONG_PRESS_MS: number = MobileUiTokens.gesture.directLongPressMs;
 export const DIRECT_HOLD_DRAG_SLOP_DP: number = 10;
-export const DIRECT_DOUBLE_TAP_WINDOW_MS: number = 400;
-export const DIRECT_DOUBLE_TAP_MAX_DIST_DP: number = 44;
+export const DIRECT_DOUBLE_TAP_WINDOW_MS: number = MobileUiTokens.gesture.directDoubleTapWindowMs;
+export const DIRECT_DOUBLE_TAP_MAX_DIST_DP: number = MobileUiTokens.gesture.directDoubleTapMaxDistDp;
 export const GESTURE_LONG_PRESS_RING_DELAY_MS: number = 100;
-export const TRACKPAD_DOUBLE_TAP_WINDOW_MS: number = 180;
-export const TRACKPAD_DOUBLE_TAP_LIFT_MAX_MS: number = 260;
-export const TWO_FINGER_TAP_MAX_MS: number = 270;
-export const THREE_FINGER_TAP_MAX_MS: number = 280;
+export const TRACKPAD_DOUBLE_TAP_WINDOW_MS: number = MobileUiTokens.gesture.trackpadDoubleTapWindowMs;
+export const TRACKPAD_DOUBLE_TAP_LIFT_MAX_MS: number = MobileUiTokens.gesture.trackpadDoubleTapLiftMaxMs;
+export const TWO_FINGER_TAP_MAX_MS: number = MobileUiTokens.gesture.twoFingerTapMaxMs;
+export const THREE_FINGER_TAP_MAX_MS: number = MobileUiTokens.gesture.threeFingerTapMaxMs;
 
 function clampNumber(value: number, min: number, max: number): number {
   if (value < min) {

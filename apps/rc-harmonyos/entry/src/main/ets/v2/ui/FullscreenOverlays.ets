@@ -1,5 +1,6 @@
-import { SessionPhase, TouchMode } from '../model/Models';
+import { HINT_MAC_PERMISSION, HINT_RDP, SessionPhase, TouchMode } from '../model/Models';
 import { LiveStatsStore, liveStatsStore } from '../state/LiveStatsStore';
+import { rcAppStore, RcAppStore } from '../state/RcAppStore';
 import { windowEnv, WindowEnvStore } from '../state/WindowEnvStore';
 import { RcStrings, stringsFor } from './AppStrings';
 import { Offset } from './CoordinateMapping';
@@ -8,7 +9,6 @@ import {
   LiquidRowPillButton,
   PillButtonStyle,
   RcSymbols,
-  StatusDot,
 } from './DesignSystem';
 import { GlassBackdrop } from './GlassBackdrop';
 import { MotionParams } from './Motion';
@@ -192,7 +192,7 @@ export struct FullscreenTapRippleOverlay {
     }
 
     // 3. Hold-armed ring (amber — release for right-click, or drag out for left-drag)
-    if (this.directHoldArmedPos !== null) {
+    if (this.directHoldArmedPos !== null && this.directDragPos === null) {
       ctx.beginPath();
       ctx.arc(this.directHoldArmedPos.x, this.directHoldArmedPos.y, ringR, 0, Math.PI * 2);
       ctx.fillStyle = 'rgba(255, 214, 10, 0.16)';
@@ -205,11 +205,11 @@ export struct FullscreenTapRippleOverlay {
     // 4. Direct left-drag active ring (blue)
     if (this.directDragPos !== null) {
       ctx.beginPath();
-      ctx.arc(this.directDragPos.x, this.directDragPos.y, ringR, 0, Math.PI * 2);
-      ctx.fillStyle = 'rgba(56, 189, 248, 0.18)';
+      ctx.arc(this.directDragPos.x, this.directDragPos.y, 14, 0, Math.PI * 2);
+      ctx.fillStyle = 'rgba(77, 163, 255, 0.24)';
       ctx.fill();
-      ctx.strokeStyle = 'rgba(56, 189, 248, 0.95)';
-      ctx.lineWidth = 2.8;
+      ctx.strokeStyle = 'rgba(77, 163, 255, 0.92)';
+      ctx.lineWidth = 2;
       ctx.stroke();
     }
   }
@@ -244,32 +244,6 @@ export struct StatsHudBadge {
   private readonly env: WindowEnvStore = windowEnv;
 
   @Computed
-  get strings(): RcStrings {
-    return stringsFor(this.env.effectiveLang);
-  }
-
-  @Computed
-  get rttColor(): string {
-    const rtt: number = this.stats.rttMs;
-    if (rtt <= 0 || rtt < 35) {
-      return DarkRcPalette.green;
-    }
-    if (rtt < 90) {
-      return DarkRcPalette.warn;
-    }
-    return DarkRcPalette.red;
-  }
-
-  @Computed
-  get bitrateLabel(): string {
-    const kbps: number = this.stats.kbps;
-    if (kbps >= 1000) {
-      return `${(kbps / 1000).toFixed(1)} Mbps`;
-    }
-    return `${Math.max(0, Math.round(kbps))} kbps`;
-  }
-
-  @Computed
   get rawPath(): string {
     return (this.pathOverride.length > 0 ? this.pathOverride : this.stats.pathKind).toLowerCase();
   }
@@ -280,90 +254,37 @@ export struct StatsHudBadge {
   }
 
   @Computed
-  get pathLabel(): string {
-    const raw: string = this.rawPath;
-    const s: RcStrings = this.strings;
-    if (raw === 'lan' || raw === 'lan_direct') {
-      return s.statusLanDirect;
+  get hudText(): string {
+    const parts: string[] = [];
+    const fps: number = Math.round(this.stats.fps);
+    const rtt: number = Math.round(this.stats.rttMs);
+    if (fps > 0) {
+      parts.push(`${fps} fps`);
     }
-    if (raw === 'direct' || raw === 'p2p') {
-      return s.statusDirect;
+    if (rtt > 0) {
+      parts.push(`${rtt} ms`);
     }
-    if (raw === 'relay') {
-      return s.statusRelay;
+    if (this.isVpnDegraded) {
+      parts.push('VPN');
     }
-    return raw.length > 0 ? raw.toUpperCase() : '';
+    return parts.join(' · ');
   }
 
   build() {
-    if (this.visible) {
-      Column() {
-        FloatingGlass({
-          cornerRadius: RcRadii.pill,
-          darkOverlay: true,
-          elevation: 6,
-          backdrop: this.backdrop,
-        }) {
-          Row({ space: 7 }) {
-            StatusDot({
-              color: this.rttColor,
-              breathing: false,
-              dotSize: 6,
-            })
-
-            Text(`${Math.max(0, Math.round(this.stats.fps))} FPS`)
-              .fontSize(11)
-              .fontWeight(FontWeight.Medium)
-              .fontColor(DarkRcPalette.label)
-              .fontFamily('monospace')
-              .maxLines(1)
-
-            Text('·')
-              .fontSize(11)
-              .fontColor(DarkRcPalette.label3)
-
-            Text(this.bitrateLabel)
-              .fontSize(11)
-              .fontWeight(FontWeight.Medium)
-              .fontColor(DarkRcPalette.label2)
-              .fontFamily('monospace')
-              .maxLines(1)
-
-            Text('·')
-              .fontSize(11)
-              .fontColor(DarkRcPalette.label3)
-
-            Text(`${Math.max(0, Math.round(this.stats.rttMs))} ms`)
-              .fontSize(11)
-              .fontWeight(FontWeight.Medium)
-              .fontColor(this.rttColor)
-              .fontFamily('monospace')
-              .maxLines(1)
-
-            if (this.pathLabel.length > 0) {
-              Text('·')
-                .fontSize(11)
-                .fontColor(DarkRcPalette.label3)
-
-              Text(this.pathLabel)
-                .fontSize(10.5)
-                .fontWeight(FontWeight.Medium)
-                .fontColor(DarkRcPalette.label2)
-                .maxLines(1)
-            }
-            if (this.isVpnDegraded) {
-              Text('· VPN')
-                .fontSize(10.5)
-                .fontColor(DarkRcPalette.warnText)
-                .maxLines(1)
-            }
-          }
-          .padding({ left: 10, right: 10, top: 5, bottom: 5 })
-          .alignItems(VerticalAlign.Center)
-        }
+    if (this.visible && this.hudText.length > 0) {
+      Row() {
+        Text(this.hudText)
+          .fontSize(11.5)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(this.isVpnDegraded ? '#FFFFD60A' : '#E6FFFFFF')
+          .fontFeature('"tnum" 1')
+          .maxLines(1)
       }
-      .alignItems(HorizontalAlign.Start)
-      .margin({ top: this.env.safeTop + 8, left: this.env.safeLeft + 8, right: this.env.safeRight + 8 })
+      .padding({ left: 9, right: 9, top: 4, bottom: 4 })
+      .backgroundColor('#730E1014')
+      .borderRadius(RcRadii.pill)
+      .border({ width: 0.5, color: '#2BFFFFFF' })
+      .margin({ top: this.env.safeTop + 12, left: this.env.safeLeft + 12, right: this.env.safeRight + 12 })
       .hitTestBehavior(HitTestMode.None)
     }
   }
@@ -381,6 +302,8 @@ export struct FullscreenStatusOverlay {
   @Param phase: SessionPhase = SessionPhase.Connected;
   @Param errorMessage: string = '';
   @Param macPermissionMessage: string = '';
+  @Param hintCode: number = 0;
+  @Param hintMessage: string = '';
   @Param noDisplay: boolean = false;
   @Param vdriverStatus: number = 0;
   @Param vdriverError: string = '';
@@ -401,10 +324,35 @@ export struct FullscreenStatusOverlay {
   @Event onHaptic: () => void = () => {};
 
   private readonly env: WindowEnvStore = windowEnv;
+  private readonly store: RcAppStore = rcAppStore;
 
   @Computed
   get strings(): RcStrings {
     return stringsFor(this.env.effectiveLang);
+  }
+
+  @Computed
+  get activeHintCode(): number {
+    return this.hintCode !== 0 ? this.hintCode : this.store.hintCode;
+  }
+
+  @Computed
+  get activeHintNoticeMessage(): string {
+    if (this.activeHintCode === HINT_RDP || this.activeHintCode === HINT_MAC_PERMISSION) {
+      const raw: string = this.hintMessage.length > 0
+        ? this.hintMessage
+        : (this.macPermissionMessage.length > 0 ? this.macPermissionMessage : this.store.hintMessage);
+      if (raw.trim().length > 0) {
+        return raw;
+      }
+      return this.strings.isEn
+        ? 'The remote computer is in a Windows Remote Desktop (RDP) session. Video will resume automatically once RDP disconnects.'
+        : '对方正处于 Windows 远程桌面 (RDP) 会话中，断开 RDP 后画面会自动恢复';
+    }
+    if (this.macPermissionMessage.trim().length > 0) {
+      return this.macPermissionMessage;
+    }
+    return '';
   }
 
   @Computed
@@ -439,6 +387,8 @@ export struct FullscreenStatusOverlay {
                 .fontWeight(FontWeight.Medium)
                 .fontColor(DarkRcPalette.label)
                 .maxLines(1)
+                .flexShrink(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
 
               LiquidRowPillButton({
                 text: this.canVaultUnlock
@@ -457,6 +407,8 @@ export struct FullscreenStatusOverlay {
               })
 
               Button('✕', { type: ButtonType.Circle })
+                .stateEffect(false)
+                .focusable(false)
                 .width(30)
                 .height(30)
                 .padding(0)
@@ -466,26 +418,31 @@ export struct FullscreenStatusOverlay {
                 .accessibilityText(this.strings.close)
                 .onClick((): void => this.onDismissLockBanner())
             }
+            .constraintSize({ maxWidth: '100%' })
             .padding({ left: 14, right: 12, top: 8, bottom: 8 })
             .alignItems(VerticalAlign.Center)
           }
         }
         .width('100%')
         .height('100%')
-        .padding({ bottom: this.env.safeBottom + 18 })
+        .padding({ left: 16, right: 16, bottom: this.env.safeBottom + 18 })
         .hitTestBehavior(HitTestMode.None)
       }
 
-      if (this.phase === SessionPhase.Connected && !this.noDisplay && this.macPermissionMessage.length > 0) {
-        Text(this.macPermissionMessage)
-          .fontSize(14)
-          .fontColor(DarkRcPalette.label)
-          .textAlign(TextAlign.Center)
-          .padding(16)
-          .backgroundColor('#EE17191D')
-          .borderRadius(RcRadii.card)
-          .margin({ left: 24, right: 24 })
-          .hitTestBehavior(HitTestMode.None)
+      if (this.phase === SessionPhase.Connected && !this.noDisplay && this.activeHintNoticeMessage.length > 0) {
+        Stack({ alignContent: Alignment.Center }) {
+          Text(this.activeHintNoticeMessage)
+            .fontSize(14)
+            .fontWeight(FontWeight.Medium)
+            .fontColor('#FFFFC865')
+            .textAlign(TextAlign.Center)
+            .constraintSize({ maxWidth: 420 })
+            .padding({ left: 24, right: 24 })
+        }
+        .width('100%')
+        .height('100%')
+        .backgroundColor('#CC0B0C10')
+        .hitTestBehavior(HitTestMode.None)
       }
 
       // No-display state on connected session
@@ -531,6 +488,14 @@ export struct FullscreenStatusOverlay {
                 .fontWeight(FontWeight.Medium)
                 .fontColor(DarkRcPalette.label)
                 .textAlign(TextAlign.Center)
+
+              LiquidRowPillButton({
+                text: this.strings.fsReturnHub,
+                pillStyle: PillButtonStyle.Secondary,
+                darkOverlay: true,
+                onAction: () => this.onReturnHub(),
+                onHaptic: () => this.onHaptic(),
+              })
             }
             .padding({ left: 26, right: 26, top: 22, bottom: 22 })
             .alignItems(HorizontalAlign.Center)
@@ -539,7 +504,6 @@ export struct FullscreenStatusOverlay {
         .width('100%')
         .height('100%')
         .backgroundColor('#9905060A')
-        .hitTestBehavior(HitTestMode.None)
       }
 
       // Disconnected / Error overlay with reconnect & return to hub actions
@@ -702,8 +666,28 @@ export struct VirtualPanJoystick {
     return Math.max(1, (this.outerSizeVp - this.knobSizeVp) * PAN_TRAVEL_RATIO);
   }
 
-  aboutToDisappear(): void {
+  private resetGestureState(notifyRelease: boolean): void {
     this.stopTick();
+    this.activePointerId = -1;
+    this.active = false;
+    this.thumbX = 0;
+    this.thumbY = 0;
+    if (notifyRelease) {
+      this.onRelease();
+    }
+  }
+
+  @Monitor('visible')
+  onVisibleChanged(): void {
+    if (!this.visible) {
+      const wasActive: boolean = this.active || this.activePointerId !== -1;
+      this.resetGestureState(wasActive);
+    }
+  }
+
+  aboutToDisappear(): void {
+    const wasActive: boolean = this.active || this.activePointerId !== -1;
+    this.resetGestureState(wasActive);
   }
 
   private drawBody(): void {
@@ -867,7 +851,11 @@ export struct VirtualPanJoystick {
         Canvas(this.bodyCtx)
           .width(this.outerSizeVp)
           .height(this.outerSizeVp)
+          .hitTestBehavior(HitTestMode.None)
           .onReady(() => {
+            this.drawBody();
+          })
+          .onAreaChange(() => {
             this.drawBody();
           })
 
@@ -877,7 +865,11 @@ export struct VirtualPanJoystick {
             Canvas(this.knobCtx)
               .width(this.knobSizeVp)
               .height(this.knobSizeVp)
+              .hitTestBehavior(HitTestMode.None)
               .onReady(() => {
+                this.drawKnobRim();
+              })
+              .onAreaChange(() => {
                 this.drawKnobRim();
               })
           }
@@ -1329,8 +1321,12 @@ export struct VirtualScrollWheel {
         Canvas(this.ctx)
           .width(this.outerSizeVp)
           .height(this.outerSizeVp)
+          .hitTestBehavior(HitTestMode.None)
           .onReady(() => {
             this.canvasReady = true;
+            this.drawWheel();
+          })
+          .onAreaChange(() => {
             this.drawWheel();
           })
       }

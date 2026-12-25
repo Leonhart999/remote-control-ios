@@ -5,7 +5,6 @@ import {
   LiveStats,
   MonitorInfo,
   NetworkCheckLevel,
-  RcUiState,
   RunningWindowItem,
   SessionPhase,
   StreamMeta,
@@ -130,7 +129,6 @@ export type ParsedNativeEvent =
   | { readonly kind: 'devicesUpdated'; readonly payload: ParsedDevicesPayload }
   | { readonly kind: 'sessionState'; readonly sessionToken: number; readonly state: string; readonly phase: SessionPhase; readonly message: string }
   | { readonly kind: 'streamInfo'; readonly sessionToken: number; readonly meta: StreamMeta }
-  | { readonly kind: 'decodedFrame'; readonly sessionToken: number; readonly width: number; readonly height: number }
   | { readonly kind: 'monitors'; readonly sessionToken: number; readonly monitors: MonitorInfo[]; readonly currentIndex: number }
   | { readonly kind: 'windows'; readonly sessionToken: number; readonly windows: RunningWindowItem[] }
   | { readonly kind: 'stats'; readonly sessionToken: number; readonly stats: LiveStats }
@@ -511,14 +509,6 @@ export function parseNativeEvent(rawJson: string): ParsedNativeEvent | null {
           maxKbps: Math.trunc(readNumber(ev, 'maxKbps', readNumber(ev, 'max_kbps', 20_000))),
         }),
       };
-    case 'decodedFrame':
-    case 'outputSizeChanged':
-      return {
-        kind: 'decodedFrame',
-        sessionToken,
-        width: Math.trunc(readNumber(ev, 'width', 0)),
-        height: Math.trunc(readNumber(ev, 'height', 0)),
-      };
     case 'monitors':
       return {
         kind: 'monitors',
@@ -694,98 +684,29 @@ export function parseNativeEvent(rawJson: string): ParsedNativeEvent | null {
   }
 }
 
-/**
- * Pure decoded-frame reducer matching Android `RcViewModel.withDecodedFrame`.
- * Preserves exact object identity (`===`) when `frameToken !== activeToken` so a
- * delayed first frame from a previous session can never replace a new session's size.
- */
-export function withDecodedFrame(
-  current: RcUiState,
-  activeToken: number,
-  frameToken: number,
-  width: number,
-  height: number,
-): RcUiState {
-  if (frameToken !== activeToken) {
-    return current;
-  }
-  const hasSize: boolean = width > 0 && height > 0;
-  const sizeChanged: boolean = hasSize && (width !== current.streamMeta.width || height !== current.streamMeta.height);
-  if (current.hasFirstFrame && !sizeChanged) {
-    return current;
-  }
-  const nextMeta: StreamMeta = sizeChanged
-    ? new StreamMeta({
-      width,
-      height,
-      encoder: current.streamMeta.encoder,
-      fps: current.streamMeta.fps,
-      maxKbps: current.streamMeta.maxKbps,
-    })
-    : current.streamMeta;
-  return current.copy({
-    hasFirstFrame: true,
-    streamMeta: nextMeta,
-  });
-}
-
-export function reduceSessionState(
-  current: RcUiState,
-  phase: SessionPhase,
-  message: string,
-): RcUiState {
-  const nextHintCode: number = phase === SessionPhase.Connected ? current.hintCode : 0;
-  const nextHintMsg: string = phase === SessionPhase.Connected ? current.hintMessage : '';
-  const nextHasFirstFrame: boolean = phase === SessionPhase.Connecting ? false : current.hasFirstFrame;
-  return current.copy({
-    sessionPhase: phase,
-    sessionMessage: message,
-    hintCode: nextHintCode,
-    hintMessage: nextHintMsg,
-    hasFirstFrame: nextHasFirstFrame,
-  });
-}
-
-export function reduceStreamInfo(current: RcUiState, meta: StreamMeta): RcUiState {
-  return current.copy({ streamMeta: meta });
-}
-
-export function reduceMonitors(
-  current: RcUiState,
-  monitors: MonitorInfo[],
-  currentIndex: number,
-): RcUiState {
-  const safeIndex: number = monitors.length === 0
-    ? 0
-    : Math.max(0, Math.min(currentIndex, monitors.length - 1));
-  return current.copy({
-    monitors,
-    currentMonitorIndex: safeIndex,
-  });
+export interface WindowUpdate {
+  windows: RunningWindowItem[];
+  activeWindow: RunningWindowItem | null;
 }
 
 export function reduceWindows(
-  current: RcUiState,
+  windows: RunningWindowItem[],
+  activeWindow: RunningWindowItem | null,
   incoming: RunningWindowItem[],
   preserveCardOrder: boolean,
-): RcUiState {
-  const ordered: RunningWindowItem[] = preserveCardOrder && current.windows.length > 0
-    ? keepCardOrder(current.windows.map((w: RunningWindowItem): number => w.hwnd), incoming)
-    : incoming;
-  let nextActive: RunningWindowItem | null = current.activeWindow;
-  if (nextActive !== null) {
-    const activeId: string = nextActive.id;
-    let found: RunningWindowItem | null = null;
+): WindowUpdate {
+  const ordered: RunningWindowItem[] = preserveCardOrder && windows.length > 0
+    ? keepCardOrder(windows.map((w: RunningWindowItem): number => w.hwnd), incoming)
+    : incoming.slice();
+  let nextActive: RunningWindowItem | null = null;
+  if (activeWindow !== null) {
+    const activeId: string = activeWindow.id;
     for (let i = 0; i < ordered.length; i++) {
       if (ordered[i].id === activeId) {
-        found = ordered[i];
+        nextActive = ordered[i];
         break;
       }
     }
-    nextActive = found;
   }
-  return current.copy({
-    windows: ordered,
-    activeWindow: nextActive,
-  });
+  return { windows: ordered, activeWindow: nextActive };
 }

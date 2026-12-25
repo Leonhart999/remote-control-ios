@@ -5,19 +5,23 @@ import { preferences } from '@kit.ArkData';
 import { vibrator } from '@kit.SensorServiceKit';
 import {
   AppLayer,
+  capsuleSizeScale,
   FeedbackPrefs,
   GDRIVER_FAILED,
   GDRIVER_INSTALLING,
   HapticLevel,
+  HINT_ELEVATED,
+  HINT_LOCKED,
   HINT_MAC_PERMISSION,
   HINT_NO_DISPLAY,
+  HINT_RDP,
   HostCursor,
   MonitorInfo,
   QualityPrefs,
   SessionPhase,
   TouchMode,
 } from '../model/Models';
-import { GameMouseCapture } from '../input/GameMouseCapture';
+import { GameMouseCapture, hasPhysicalExternalMouse } from '../input/GameMouseCapture';
 import { GameMouseCursor, gameMouseCursor } from '../input/MouseMath';
 import {
   VirtualGamepadLayoutConfig,
@@ -42,6 +46,7 @@ import {
   KbmViewport,
 } from '../input/VirtualKbmModels';
 import { VirtualKbmTemplates } from '../input/VirtualKbmStore';
+import { getPrefsStoreSync } from '../state/AppPrefs';
 import { hostCursorStore, HostCursorStore } from '../state/HostCursorStore';
 import { rcAppStore, RcAppStore } from '../state/RcAppStore';
 import { windowEnv, WindowEnvStore } from '../state/WindowEnvStore';
@@ -52,11 +57,12 @@ import {
   computeWindowAutoFocus,
   IntSize,
   mapStreamToScreen,
+  offscreenCursorCenter,
   Offset,
 } from './CoordinateMapping';
 import { AutoIme, AutoImeOwner } from './AutoIme';
 import { CursorOverlay } from './CursorOverlay';
-import { FloatingGlass, LiquidRowPillButton, PillButtonStyle } from './DesignSystem';
+import { FloatingGlass, LiquidRowPillButton, LiquidSheetButton, PillButtonStyle, RcSwitch } from './DesignSystem';
 import { ControlCenterPage, FullscreenControlCenter } from './FullscreenControlCenter';
 import {
   DEFAULT_GESTURES_FOCUS_ID,
@@ -76,7 +82,7 @@ import { CapsuleLayoutStore, FullscreenToolbar } from './FullscreenToolbar';
 import { createGlassBackdrop, GlassBackdrop } from './GlassBackdrop';
 import { imeViewportShift, ViewportPoint, ViewportRect } from './ImeViewportShift';
 import { RemoteKeyBar } from './KeyBar';
-import { morphKeySet, MorphKeySet, MorphKeyValueStore } from './MacHostKeys';
+import { MacScan, morphKeySet, MorphKeySet, MorphKeyValueStore } from './MacHostKeys';
 import { MorphKeyboardBar, MorphRect } from './MorphKeyBar';
 import { MotionParams } from './Motion';
 import {
@@ -118,6 +124,12 @@ const IME_LIFT_DURATION_MS: number = 200;
 const IME_VIEWPORT_MARGIN_VP: number = 28;
 const TAP_RIPPLE_LIFETIME_MS: number = 420;
 const MORPH_DRAFT_INPUT_ID: string = 'rc_v2_morph_draft_input';
+const MORPH_POS_LAND_X: string = 'p3m_pos_land_x_v1';
+const MORPH_POS_LAND_Y: string = 'p3m_pos_land_y_v1';
+const MORPH_POS_PORT_X: string = 'p3m_pos_port_x_v1';
+const MORPH_POS_PORT_Y: string = 'p3m_pos_port_y_v1';
+const TOUCH_TUTORIAL_DELAY_MS: number = 420;
+const MORPH_WIDTH_PREVIEW_MS: number = 1600;
 
 class PreferencesMorphStore implements MorphKeyValueStore {
   private readonly prefs: preferences.Preferences | null;
@@ -126,7 +138,7 @@ class PreferencesMorphStore implements MorphKeyValueStore {
     let loaded: preferences.Preferences | null = null;
     if (context !== undefined) {
       try {
-        loaded = preferences.getPreferencesSync(context, { name: MORPH_PREFS_NAME });
+        loaded = getPrefsStoreSync(context, MORPH_PREFS_NAME);
       } catch {
         loaded = null;
       }
@@ -190,7 +202,7 @@ class PreferencesGamepadStorage implements VirtualGamepadPrefsStorage {
     let loaded: preferences.Preferences | null = null;
     if (context !== undefined) {
       try {
-        loaded = preferences.getPreferencesSync(context, { name: VirtualGamepadLayoutStore.PREFS_NAME });
+        loaded = getPrefsStoreSync(context, VirtualGamepadLayoutStore.PREFS_NAME);
       } catch {
         loaded = null;
       }
@@ -339,7 +351,7 @@ export struct FullscreenScreen {
   @Local private store: RcAppStore = rcAppStore;
   @Local private cursorStore: HostCursorStore = hostCursorStore;
   @Local private env: WindowEnvStore = windowEnv;
-  private readonly fallbackBackdrop: GlassBackdrop = createGlassBackdrop(true, 18, 1.0);
+  private readonly fallbackBackdrop: GlassBackdrop = createGlassBackdrop(true, 28, 1.85);
 
   // Viewport & IME lift state
   @Local private containerWidth: number = 0;
@@ -349,6 +361,7 @@ export struct FullscreenScreen {
   @Local private panY: number = 0;
   @Local private imeLiftY: number = 0;
   @Local private imeHeightVp: number = 0;
+  @Local private pcKbHeightVp: number = 0;
   @Local private keyboardAvoidNoneActive: boolean = false;
 
   // Cursor & touch feedback state
@@ -368,7 +381,7 @@ export struct FullscreenScreen {
   // Toolbar, Control Center, Keyboard & IME state
   @Local private menuExpanded: boolean = false;
   @Local private lockBannerDismissed: boolean = false;
-  @Local private controlCenterInitialPage: ControlCenterPage = ControlCenterPage.Root;
+  @Local private controlCenterPage: ControlCenterPage = ControlCenterPage.Root;
   @Local private capsuleDimTrigger: number = 0;
   @Local private edgeAutoHide: boolean = true;
   @Local private wheelOffsetX: number = 0;
@@ -384,6 +397,14 @@ export struct FullscreenScreen {
   @Local private morphOrder: string[] = [];
   @Local private morphCustomKeys: MorphShortcutDef[] = [];
   @Local private morphWidthPct: number = DEFAULT_MORPH_WIDTH_PCT;
+  @Local private morphSavedNormX: number | null = null;
+  @Local private morphSavedNormY: number | null = null;
+  @Local private morphDragging: boolean = false;
+  @Local private morphDragX: number = 0;
+  @Local private morphDragY: number = 0;
+  @Local private morphMeasuredW: number = 0;
+  @Local private morphMeasuredH: number = 44;
+  @Local private morphWidthPreviewActive: boolean = false;
   @Local private modStates: Map<number, KeyBarModState> = new Map<number, KeyBarModState>();
   @Local private activeKbTab: KbTab | undefined = undefined;
 
@@ -394,8 +415,15 @@ export struct FullscreenScreen {
   @Local private kbmRiskDialogOpen: boolean = false;
   @Local private unlockDialogOpen: boolean = false;
   @Local private unlockPassword: string = '';
+  @Local private unlockSaveSecret: boolean = false;
   @Local private kbmGyroActive: boolean = false;
   @Local private kbmCursorUnlocked: boolean = false;
+
+  // Game mouse capture reactive state
+  @Local private pendingManualMouseCapture: boolean = false;
+  @Local private gameMouseArmed: boolean = false;
+  @Local private gameMouseGranted: boolean = false;
+  @Local private gameMouseAbsoluteFallback: boolean = false;
 
   // Onboarding tutorials
   @Local private showTouchTutorial: boolean = false;
@@ -429,7 +457,26 @@ export struct FullscreenScreen {
   private gamepadPrefsStorage: PreferencesGamepadStorage | null = null;
   private userAdjustedViewport: boolean = false;
   private autoFocusedHwnd: number = 0;
+  private lastAutoFocusMonitor: number = -1;
+  private lastAutoFocusHwnd: number = -1;
+  private lastDirectLiftAnchor: Offset | null = null;
+  private gameMouseArmedOnMenuOpen: boolean = false;
+  private gameMouseNoticeShown: boolean = false;
+  private everConnected: boolean = false;
+  private wasReconnect: boolean = false;
+  private touchTutorialTimer: number = -1;
+  private morphWidthPreviewTimer: number = -1;
   private morphBarRect: MorphRect | null = null;
+  private morphDraftRect: MorphRect | null = null;
+  private morphKeysRect: MorphRect | null = null;
+  private morphDragPointerId: number = -1;
+  private morphDragStartFingerX: number = 0;
+  private morphDragStartFingerY: number = 0;
+  private morphDragStartBarX: number = 0;
+  private morphDragStartBarY: number = 0;
+  private morphDragIsGrab: boolean = false;
+  private morphDragLongPressTimer: number = -1;
+  private lastMorphPosLandscape: boolean | null = null;
   private ripplePruneTimer: number = -1;
   private wheelDragStartWinX: number = 0;
   private wheelDragStartWinY: number = 0;
@@ -525,11 +572,30 @@ export struct FullscreenScreen {
   }
 
   @Computed
+  get lockOverlayVisible(): boolean {
+    return this.store.remoteLocked && this.store.remoteCanUnlock &&
+      ((this.store.hintCode === HINT_LOCKED && !this.store.hasFirstFrame) || this.unlockDialogOpen);
+  }
+
+  @Computed
+  get isNativeMultiTouchMode(): boolean {
+    return this.store.nativeMultiTouch &&
+      this.store.hostSupportsMultiTouch &&
+      this.store.touchMode === TouchMode.Direct &&
+      this.isConnected;
+  }
+
+  @Computed
+  get previewMorphBar(): boolean {
+    return this.menuExpanded && this.morphWidthPreviewActive;
+  }
+
+  @Computed
   get isSheetCoveringDesktop(): boolean {
     return this.appModalVisible || this.menuExpanded ||
       this.kbmEditorOpen ||
       this.kbmRiskDialogOpen ||
-      this.unlockDialogOpen ||
+      this.lockOverlayVisible ||
       this.gamepadEditing ||
       this.showTouchTutorial ||
       this.showMorphTutorial ||
@@ -559,13 +625,11 @@ export struct FullscreenScreen {
 
   @Computed
   get cursorModeValue(): GameMouseCursor {
-    const armed = this.gameMouse !== null ? this.gameMouse.armed : false;
-    const fallback = this.gameMouse !== null ? this.gameMouse.absoluteFallback : false;
     const touchTrackpad = this.store.touchMode === TouchMode.Trackpad && !this.externalMouseActive;
     return gameMouseCursor(
-      armed,
+      this.gameMouseArmed,
       this.store.remoteRelativeMouse,
-      fallback,
+      this.gameMouseAbsoluteFallback,
       this.cursorStore.shapeVisible,
       touchTrackpad,
       this.trackpadMoved,
@@ -667,6 +731,9 @@ export struct FullscreenScreen {
       this.lastMorphHostMac = this.store.hostMac;
       this.loadMorphPrefs();
     }
+    if (this.store.hostMac && this.store.virtualGamepadOpen) {
+      this.requestToggleVirtualGamepad(false);
+    }
   }
 
   @Monitor('store.remoteRelativeMouse')
@@ -675,6 +742,63 @@ export struct FullscreenScreen {
       this.kbmEngine.onRemoteRelativeMouse(this.store.remoteRelativeMouse);
       this.kbmCursorUnlocked = this.kbmEngine.getSnapshot().effectiveCursorUnlocked;
     }
+    this.syncGameMouseLifecycle();
+  }
+
+  @Monitor('env.pageVisible')
+  onPageVisibleChanged(): void {
+    if (!this.env.pageVisible) {
+      this.resetAutoIme(true);
+      if (this.kbmGyro !== null) {
+        this.kbmGyro.stop();
+      }
+      this.kbmGyroActive = false;
+      this.releaseAllInputs();
+    } else {
+      this.syncKbmRuntime();
+    }
+    this.syncGameMouseLifecycle();
+  }
+
+  @Monitor('menuExpanded', 'isSheetCoveringDesktop', 'noDisplayActive', 'store.hintCode', 'store.hasFirstFrame', 'store.createDisplayOpen')
+  onOverlayLifecycleChanged(): void {
+    if (this.menuExpanded) {
+      this.gameMouseArmedOnMenuOpen = this.gameMouse !== null && this.gameMouse.armed;
+      this.gamepadEditing = false;
+      this.kbmEditorOpen = false;
+      if (this.store.virtualKbmOpen && this.kbmEngine !== null) {
+        this.kbmEngine.releaseAll(true);
+      }
+    } else {
+      this.clearMorphWidthPreview();
+    }
+    if (this.isSheetCoveringDesktop || this.noDisplayActive ||
+      this.store.hintCode === HINT_RDP || this.store.hintCode === HINT_MAC_PERMISSION ||
+      this.store.createDisplayOpen) {
+      this.resetAutoIme(false);
+    }
+    this.syncKbmRuntime();
+    this.syncGameMouseLifecycle();
+    this.maybeScheduleTouchTutorial();
+  }
+
+  @Monitor('inputBarOpen', 'isImeActive', 'externalMouseActive', 'cursorStore.shapeVisible', 'store.virtualGamepadOpen', 'store.virtualKbmOpen')
+  onGameMouseAndTutorialDepsChanged(): void {
+    this.syncGameMouseLifecycle();
+    this.maybeScheduleTouchTutorial();
+  }
+
+  @Monitor('pcKeyboardOpen', 'morphImeMode', 'store.touchMode')
+  onImeLiftDepsChanged(): void {
+    if (!this.pcKeyboardOpen) {
+      this.pcKbHeightVp = 0;
+    }
+    if (this.morphImeMode === MorphImeMode.Direct) {
+      this.captureDirectLiftAnchor();
+    } else if (this.imeHeightVp <= 0) {
+      this.lastDirectLiftAnchor = null;
+    }
+    this.recomputeImeLift();
   }
 
   @Monitor('cursorStore.shapeVisible', 'cursorStore.cursorHiddenSeq', 'store.touchMode', 'externalMouseActive')
@@ -689,11 +813,49 @@ export struct FullscreenScreen {
 
   @Monitor('store.virtualGamepadOpen')
   onVirtualGamepadOpenChanged(): void {
+    if (!this.store.virtualGamepadOpen) {
+      this.gamepadEditing = false;
+    }
     this.syncVirtualRumbleListeners();
   }
 
-  @Monitor('store.activeWindow')
-  onActiveWindowChanged(): void {
+  @Monitor('isNativeMultiTouchMode', 'store.currentMonitorIndex', 'store.activeWindow')
+  onAutoFocusContextChanged(): void {
+    const mon = this.store.currentMonitorIndex;
+    const win = this.store.activeWindow;
+    const hwnd = win !== null ? win.hwnd : 0;
+    const monitorChanged = this.lastAutoFocusMonitor !== mon;
+    const hwndChanged = this.lastAutoFocusHwnd !== hwnd;
+    if (monitorChanged) {
+      this.lastAutoFocusMonitor = mon;
+      this.externalMouseActive = false;
+      this.pendingManualMouseCapture = false;
+      this.gameMouseArmedOnMenuOpen = false;
+      if (this.gameMouse !== null) {
+        this.gameMouse.releaseTransient();
+      }
+    }
+    if (hwndChanged) {
+      this.lastAutoFocusHwnd = hwnd;
+      if (win !== null && win.hasBounds) {
+        this.cursorNormX = Math.max(0, Math.min(1, win.rx + win.rw * 0.5));
+        this.cursorNormY = Math.max(0, Math.min(1, win.ry + win.rh * 0.5));
+      } else {
+        this.cursorNormX = 0.5;
+        this.cursorNormY = 0.5;
+      }
+    }
+    if (this.isNativeMultiTouchMode) {
+      this.userAdjustedViewport = true;
+      this.zoomScale = 1;
+      this.panX = 0;
+      this.panY = 0;
+      this.recomputeImeLift();
+      return;
+    }
+    if (monitorChanged || hwndChanged) {
+      this.userAdjustedViewport = false;
+    }
     this.maybeAutoFocusActiveWindow();
   }
 
@@ -705,6 +867,12 @@ export struct FullscreenScreen {
   @Monitor('lockBannerDeviceId')
   onLockBannerDeviceChanged(): void {
     this.lockBannerDismissed = false;
+    this.gameMouseNoticeShown = false;
+    this.pendingManualMouseCapture = false;
+    this.gameMouseArmedOnMenuOpen = false;
+    if (this.gameMouse !== null) {
+      this.gameMouse.resetSession();
+    }
   }
 
   @Monitor('store.remoteLocked')
@@ -712,6 +880,7 @@ export struct FullscreenScreen {
     if (!this.store.remoteLocked) {
       this.lockBannerDismissed = false;
       this.unlockPassword = '';
+      this.unlockSaveSecret = false;
       this.unlockDialogOpen = false;
     }
   }
@@ -756,11 +925,28 @@ export struct FullscreenScreen {
 
   @Monitor('store.sessionPhase')
   onSessionPhaseChanged(): void {
-    if (this.store.sessionPhase !== SessionPhase.Connected) {
+    if (this.store.sessionPhase === SessionPhase.Connected) {
+      this.everConnected = true;
+      this.syncGameMouseLifecycle();
+      this.maybeScheduleTouchTutorial();
+    } else {
+      if (this.everConnected) {
+        this.wasReconnect = true;
+      }
+      this.externalMouseActive = false;
+      this.gameMouseNoticeShown = false;
+      this.pendingManualMouseCapture = false;
+      this.gameMouseArmedOnMenuOpen = false;
+      if (this.gameMouse !== null) {
+        this.gameMouse.resetSession();
+      }
       this.unlockPassword = '';
+      this.unlockSaveSecret = false;
       this.unlockDialogOpen = false;
       this.releaseAllInputs();
+      this.cancelTouchTutorialTimer();
     }
+    this.syncKbmRuntime();
   }
 
   aboutToAppear(): void {
@@ -769,18 +955,24 @@ export struct FullscreenScreen {
     this.initControllers();
     this.lastMorphHostMac = this.store.hostMac;
     this.loadMorphPrefs();
+    this.loadMorphPos(!this.isPortrait);
     this.loadGamepadLayout(this.isPortrait);
+    if (this.store.hostMac && this.store.virtualGamepadOpen) {
+      this.requestToggleVirtualGamepad(false);
+    }
     this.registerImeTargetListener();
     this.store.setSystemKeyListener((keyCode: number, down: boolean): void => this.handleDivertedKey(keyCode, down));
     this.onRegisterBackHandler((): boolean => this.handleBackPress());
     this.syncKbmRuntime();
     this.syncVirtualRumbleListeners();
+    this.syncGameMouseLifecycle();
 
     const hostCtx = this.getHostContext();
     this.edgeAutoHide = CapsuleLayoutStore.loadEdgeAutoHide(hostCtx);
-    if (OnboardingStore.shouldShow(hostCtx, OnboardingModule.FullscreenTouch)) {
-      this.showTouchTutorial = true;
+    if (this.store.sessionPhase === SessionPhase.Connected) {
+      this.everConnected = true;
     }
+    this.maybeScheduleTouchTutorial();
   }
 
   aboutToDisappear(): void {
@@ -793,6 +985,9 @@ export struct FullscreenScreen {
     this.stopVirtualGamepadRumble();
     this.clearTimers();
     this.releaseAllInputs();
+    if (this.gameMouse !== null) {
+      this.gameMouse.resetSession();
+    }
     if (this.kbmGyro !== null) {
       this.kbmGyro.stop();
       this.kbmGyro = null;
@@ -872,6 +1067,17 @@ export struct FullscreenScreen {
       hideHostCursor: (): void => {
         this.cursorStore.posVisible = false;
       },
+      onStateChanged: (armed: boolean, granted: boolean, _manual: boolean, absoluteFallback: boolean): void => {
+        this.gameMouseArmed = armed;
+        this.gameMouseGranted = granted;
+        this.gameMouseAbsoluteFallback = absoluteFallback;
+        if (granted && !this.gameMouseNoticeShown) {
+          this.gameMouseNoticeShown = true;
+          this.store.showToast(this.strings.isEn
+            ? 'Game mouse active · Hold Esc 1s to release'
+            : '游戏视角已开启 · 长按 Esc 1 秒释放鼠标');
+        }
+      },
     });
 
     const kbmSink: KbmInputSink = {
@@ -907,7 +1113,6 @@ export struct FullscreenScreen {
 
   private canProbeAutoIme(): boolean {
     return this.store.feedbackPrefs.tapTextAutoIme &&
-      !this.store.hostMac &&
       this.store.layer === AppLayer.Fullscreen &&
       this.store.sessionPhase === SessionPhase.Connected &&
       this.store.hasFirstFrame &&
@@ -917,7 +1122,11 @@ export struct FullscreenScreen {
       !(this.gameMouse !== null && this.gameMouse.armed) &&
       !this.store.virtualGamepadOpen &&
       !this.store.virtualKbmOpen &&
+      !this.store.createDisplayOpen &&
       !this.isSheetCoveringDesktop &&
+      this.store.hintCode !== HINT_NO_DISPLAY &&
+      this.store.hintCode !== HINT_RDP &&
+      this.store.hintCode !== HINT_MAC_PERMISSION &&
       this.env.pageVisible &&
       !(this.modMachine !== null && this.modMachine.hasActiveModifier()) &&
       !this.pcKeyboardOpen &&
@@ -944,7 +1153,10 @@ export struct FullscreenScreen {
 
   @Computed
   get autoImeContextKey(): string {
-    return `${this.store.feedbackPrefs.tapTextAutoIme ? 1 : 0}_${this.store.currentMonitorIndex}_${this.store.touchMode}_${this.store.sessionPhase}_${this.store.virtualGamepadOpen ? 1 : 0}_${this.store.virtualKbmOpen ? 1 : 0}_${this.store.remoteRelativeMouse ? 1 : 0}`;
+    const devId = this.store.activeDevice !== null ? this.store.activeDevice.id : '';
+    const hwnd = this.store.activeWindow !== null ? this.store.activeWindow.hwnd : 0;
+    const monId = this.activeMonitor !== null ? this.activeMonitor.id : '';
+    return `${devId}_${this.store.feedbackPrefs.tapTextAutoIme ? 1 : 0}_${this.store.currentMonitorIndex}_${monId}_${hwnd}_${this.store.touchMode}_${this.isNativeMultiTouchMode ? 1 : 0}_${this.store.sessionPhase}_${this.store.virtualGamepadOpen ? 1 : 0}_${this.store.virtualKbmOpen ? 1 : 0}_${this.store.remoteRelativeMouse ? 1 : 0}`;
   }
 
   @Monitor('autoImeContextKey')
@@ -985,6 +1197,363 @@ export struct FullscreenScreen {
     if (this.ripplePruneTimer !== -1) {
       clearTimeout(this.ripplePruneTimer);
       this.ripplePruneTimer = -1;
+    }
+    this.cancelTouchTutorialTimer();
+    this.clearMorphWidthPreview();
+    this.cancelMorphDragLongPress();
+  }
+
+  private cancelTouchTutorialTimer(): void {
+    if (this.touchTutorialTimer !== -1) {
+      clearTimeout(this.touchTutorialTimer);
+      this.touchTutorialTimer = -1;
+    }
+  }
+
+  private maybeScheduleTouchTutorial(): void {
+    const eligible = this.mounted &&
+      this.store.sessionPhase === SessionPhase.Connected &&
+      this.store.hasFirstFrame &&
+      !this.wasReconnect &&
+      !this.menuExpanded &&
+      !this.inputBarOpen &&
+      !this.store.virtualGamepadOpen &&
+      !this.store.virtualKbmOpen &&
+      !this.store.createDisplayOpen &&
+      !this.showTouchTutorial &&
+      OnboardingStore.shouldShow(this.getHostContext(), OnboardingModule.FullscreenTouch);
+    if (!eligible) {
+      this.cancelTouchTutorialTimer();
+      return;
+    }
+    if (this.touchTutorialTimer !== -1) {
+      return;
+    }
+    this.touchTutorialTimer = setTimeout((): void => {
+      this.touchTutorialTimer = -1;
+      if (this.mounted &&
+        this.store.sessionPhase === SessionPhase.Connected &&
+        this.store.hasFirstFrame &&
+        !this.wasReconnect &&
+        !this.menuExpanded &&
+        !this.inputBarOpen &&
+        !this.store.virtualGamepadOpen &&
+        !this.store.virtualKbmOpen &&
+        !this.store.createDisplayOpen &&
+        !this.showTouchTutorial &&
+        OnboardingStore.shouldShow(this.getHostContext(), OnboardingModule.FullscreenTouch)) {
+        this.showTouchTutorial = true;
+      }
+    }, TOUCH_TUTORIAL_DELAY_MS);
+  }
+
+  private syncGameMouseLifecycle(): void {
+    const gm = this.gameMouse;
+    if (gm === null) {
+      return;
+    }
+    const available = this.store.layer === AppLayer.Fullscreen &&
+      this.isConnected &&
+      this.env.pageVisible &&
+      this.store.hasFirstFrame &&
+      !this.inputBarOpen &&
+      !this.isImeActive &&
+      !this.store.createDisplayOpen &&
+      !this.store.virtualGamepadOpen &&
+      !this.store.virtualKbmOpen &&
+      !this.kbmEditorOpen &&
+      !this.gamepadEditing &&
+      !this.showTouchTutorial &&
+      !this.showMorphTutorial &&
+      !this.showGamepadTutorial &&
+      !this.kbmRiskDialogOpen &&
+      !this.lockOverlayVisible;
+    if (!available) {
+      this.pendingManualMouseCapture = false;
+      this.gameMouseArmedOnMenuOpen = false;
+      gm.releaseTransient();
+      return;
+    }
+    if (this.menuExpanded) {
+      gm.releaseTransient();
+      return;
+    }
+    if (this.pendingManualMouseCapture || this.gameMouseArmedOnMenuOpen) {
+      this.pendingManualMouseCapture = false;
+      this.gameMouseArmedOnMenuOpen = false;
+      gm.start((): void => {
+        this.store.showToast(this.strings.isEn
+          ? 'Mouse capture unavailable in this window; switch to fullscreen and retry'
+          : '当前窗口未获鼠标捕获，请切回全屏重试');
+      });
+      return;
+    }
+    const cursorVis = this.cursorStore.posVisible && this.cursorStore.shapeVisible;
+    gm.syncRemote(this.store.remoteRelativeMouse, this.externalMouseActive, true, cursorVis);
+    if (this.store.remoteRelativeMouse && !this.externalMouseActive) {
+      hasPhysicalExternalMouse().then((hasMouse: boolean): void => {
+        if (hasMouse && this.mounted && this.gameMouse === gm && this.store.remoteRelativeMouse && !this.menuExpanded) {
+          gm.syncRemote(
+            this.store.remoteRelativeMouse,
+            true,
+            true,
+            this.cursorStore.posVisible && this.cursorStore.shapeVisible,
+          );
+        }
+      }).catch((): void => {});
+    }
+  }
+
+  private recoverTrackpadCursor(beforeWheel: boolean): void {
+    if (this.store.touchMode !== TouchMode.Trackpad || this.externalMouseActive || this.gameMouseArmed) {
+      return;
+    }
+    const cw = this.containerWidth > 0 ? this.containerWidth : this.env.windowWidthVp;
+    const ch = this.containerHeight > 0 ? this.containerHeight : this.env.windowHeightVp;
+    if (cw <= 0 || ch <= 0) {
+      return;
+    }
+    const recovered = offscreenCursorCenter(
+      this.hostCursorSnapshot,
+      this.cursorNormX,
+      this.cursorNormY,
+      new IntSize(cw, ch),
+      this.store.streamMeta,
+      this.zoomScale,
+      this.panX,
+      this.panY + this.effectiveImeLiftY,
+    );
+    if (recovered === null) {
+      return;
+    }
+    this.cursorNormX = recovered[0];
+    this.cursorNormY = recovered[1];
+    if (beforeWheel) {
+      const ix: number = Math.round(Math.max(0, Math.min(1, recovered[0])) * 65535);
+      const iy: number = Math.round(Math.max(0, Math.min(1, recovered[1])) * 65535);
+      this.store.sendMouseMove(ix, iy);
+    }
+  }
+
+  private loadMorphPos(isLandscape: boolean): void {
+    if (this.lastMorphPosLandscape === isLandscape && this.morphPrefsStore !== null) {
+      return;
+    }
+    this.lastMorphPosLandscape = isLandscape;
+    if (this.morphPrefsStore === null) {
+      this.morphSavedNormX = null;
+      this.morphSavedNormY = null;
+      return;
+    }
+    const kx = isLandscape ? MORPH_POS_LAND_X : MORPH_POS_PORT_X;
+    const ky = isLandscape ? MORPH_POS_LAND_Y : MORPH_POS_PORT_Y;
+    const nx = this.morphPrefsStore.getNumber(kx, -1);
+    const ny = this.morphPrefsStore.getNumber(ky, -1);
+    if (nx >= 0 && nx <= 1 && ny >= 0 && ny <= 1) {
+      this.morphSavedNormX = nx;
+      this.morphSavedNormY = ny;
+    } else {
+      this.morphSavedNormX = null;
+      this.morphSavedNormY = null;
+    }
+  }
+
+  private saveMorphPos(isLandscape: boolean, normX: number, normY: number): void {
+    const cx = Math.max(0.05, Math.min(0.95, normX));
+    const cy = Math.max(0.05, Math.min(0.95, normY));
+    this.morphSavedNormX = cx;
+    this.morphSavedNormY = cy;
+    if (this.morphPrefsStore !== null) {
+      this.morphPrefsStore.putNumber(isLandscape ? MORPH_POS_LAND_X : MORPH_POS_PORT_X, cx);
+      this.morphPrefsStore.putNumber(isLandscape ? MORPH_POS_LAND_Y : MORPH_POS_PORT_Y, cy);
+    }
+  }
+
+  private clearMorphPos(): void {
+    this.morphSavedNormX = null;
+    this.morphSavedNormY = null;
+    if (this.morphPrefsStore !== null) {
+      this.morphPrefsStore.putNumber(MORPH_POS_LAND_X, -1);
+      this.morphPrefsStore.putNumber(MORPH_POS_LAND_Y, -1);
+      this.morphPrefsStore.putNumber(MORPH_POS_PORT_X, -1);
+      this.morphPrefsStore.putNumber(MORPH_POS_PORT_Y, -1);
+    }
+  }
+
+  private startMorphWidthPreview(): void {
+    if (!this.menuExpanded) {
+      return;
+    }
+    this.morphWidthPreviewActive = true;
+    if (this.morphWidthPreviewTimer !== -1) {
+      clearTimeout(this.morphWidthPreviewTimer);
+    }
+    this.morphWidthPreviewTimer = setTimeout((): void => {
+      this.morphWidthPreviewTimer = -1;
+      this.morphWidthPreviewActive = false;
+    }, MORPH_WIDTH_PREVIEW_MS);
+  }
+
+  private setControlCenterPage(next: ControlCenterPage): void {
+    this.controlCenterPage = next;
+    this.clearMorphWidthPreview();
+  }
+
+  private clearMorphWidthPreview(): void {
+    if (this.morphWidthPreviewTimer !== -1) {
+      clearTimeout(this.morphWidthPreviewTimer);
+      this.morphWidthPreviewTimer = -1;
+    }
+    this.morphWidthPreviewActive = false;
+  }
+
+  private cancelMorphDragLongPress(): void {
+    if (this.morphDragLongPressTimer !== -1) {
+      clearTimeout(this.morphDragLongPressTimer);
+      this.morphDragLongPressTimer = -1;
+    }
+  }
+
+  private morphBoundsMetrics(): number[] {
+    const cw = Math.max(1, this.containerWidth > 0 ? this.containerWidth : this.env.windowWidthVp);
+    const ch = Math.max(1, this.containerHeight > 0 ? this.containerHeight : this.env.windowHeightVp);
+    const padVp = 8;
+    const maxAvailW = Math.max(240, cw - padVp * 2);
+    const targetMaxW = this.morphMaxWidthVp !== undefined ? Math.min(this.morphMaxWidthVp, maxAvailW) : maxAvailW;
+    const mw = this.morphMeasuredW > 0 ? Math.min(this.morphMeasuredW, targetMaxW) : targetMaxW;
+    const mh = Math.max(44, this.morphMeasuredH);
+    const topSafeVp = this.env.safeTop + 8;
+    const maxX = Math.max(padVp, cw - mw - padVp);
+    const reservedBottom = Math.max(this.imeHeightVp, this.pcKeyboardOpen ? this.pcKbHeightVp : 0);
+    const maxY = Math.max(topSafeVp, ch - reservedBottom - mh - padVp);
+    return [cw, ch, mw, mh, padVp, topSafeVp, maxX, maxY];
+  }
+
+  private resolvedMorphX(): number {
+    const m = this.morphBoundsMetrics();
+    const cw = m[0];
+    const mw = m[2];
+    const padVp = m[4];
+    const maxX = m[6];
+    if (this.morphDragging) {
+      return Math.max(padVp, Math.min(maxX, this.morphDragX));
+    }
+    if (this.morphSavedNormX !== null) {
+      return Math.max(padVp, Math.min(maxX, this.morphSavedNormX * cw - mw * 0.5));
+    }
+    return Math.max(padVp, Math.min(maxX, (cw - mw) * 0.5));
+  }
+
+  private resolvedMorphY(): number {
+    const m = this.morphBoundsMetrics();
+    const ch = m[1];
+    const mh = m[3];
+    const topSafeVp = m[5];
+    const maxY = m[7];
+    if (this.morphDragging) {
+      return Math.max(topSafeVp, Math.min(maxY, this.morphDragY));
+    }
+    if (this.morphSavedNormY !== null) {
+      return Math.max(topSafeVp, Math.min(maxY, this.morphSavedNormY * ch - mh * 0.5));
+    }
+    return topSafeVp;
+  }
+
+  private pointInMorphRect(rect: MorphRect | null, wx: number, wy: number): boolean {
+    if (rect === null) {
+      return false;
+    }
+    return wx >= rect.left && wx <= rect.right && wy >= rect.top && wy <= rect.bottom;
+  }
+
+  private beginMorphBarDrag(fingerX: number, fingerY: number): void {
+    const startX = this.resolvedMorphX();
+    const startY = this.resolvedMorphY();
+    this.morphDragging = true;
+    this.morphDragStartBarX = startX;
+    this.morphDragStartBarY = startY;
+    this.morphDragStartFingerX = fingerX;
+    this.morphDragStartFingerY = fingerY;
+    this.morphDragX = startX;
+    this.morphDragY = startY;
+    this.morphImeMode = MorphImeMode.None;
+    this.draftFocused = false;
+    this.recomputeImeLift();
+    this.playUiHaptic();
+  }
+
+  private handleMorphBarTouch(event: TouchEvent): void {
+    if (this.previewMorphBar) {
+      return;
+    }
+    if (event.type === TouchType.Down) {
+      const t = event.changedTouches[0];
+      if (this.morphDragPointerId !== -1 || t === undefined) {
+        return;
+      }
+      const wx = t.windowX;
+      const wy = t.windowY;
+      this.autoIme.manual();
+      this.cancelMorphDragLongPress();
+      const isGrab = this.pointInMorphRect(this.morphBarRect, wx, wy);
+      if (!isGrab && (this.pointInMorphRect(this.morphDraftRect, wx, wy) || this.pointInMorphRect(this.morphKeysRect, wx, wy))) {
+        return;
+      }
+      this.morphDragPointerId = t.id;
+      this.morphDragIsGrab = isGrab;
+      this.morphDragStartFingerX = wx;
+      this.morphDragStartFingerY = wy;
+      if (!isGrab) {
+        this.morphDragLongPressTimer = setTimeout((): void => {
+          this.morphDragLongPressTimer = -1;
+          if (this.morphDragPointerId === t.id && !this.morphDragging) {
+            this.beginMorphBarDrag(this.morphDragStartFingerX, this.morphDragStartFingerY);
+          }
+        }, 200);
+      }
+      return;
+    }
+    if (this.morphDragPointerId === -1) {
+      return;
+    }
+    const t = event.changedTouches.find((point: TouchObject): boolean => point.id === this.morphDragPointerId);
+    if (event.type === TouchType.Move && t !== undefined) {
+      const wx = t.windowX;
+      const wy = t.windowY;
+      const dist = Math.hypot(wx - this.morphDragStartFingerX, wy - this.morphDragStartFingerY);
+      if (!this.morphDragging) {
+        if (this.morphDragIsGrab) {
+          if (dist >= 6) {
+            this.beginMorphBarDrag(wx, wy);
+          }
+        } else if (dist > 8) {
+          this.cancelMorphDragLongPress();
+          this.morphDragPointerId = -1;
+        }
+        return;
+      }
+      const m = this.morphBoundsMetrics();
+      const padVp = m[4];
+      const topSafeVp = m[5];
+      const maxX = m[6];
+      const maxY = m[7];
+      this.morphDragX = Math.max(padVp, Math.min(maxX, this.morphDragStartBarX + (wx - this.morphDragStartFingerX)));
+      this.morphDragY = Math.max(topSafeVp, Math.min(maxY, this.morphDragStartBarY + (wy - this.morphDragStartFingerY)));
+      return;
+    }
+    if ((event.type === TouchType.Up && t !== undefined) || event.type === TouchType.Cancel) {
+      this.cancelMorphDragLongPress();
+      if (this.morphDragging) {
+        const m = this.morphBoundsMetrics();
+        const cw = m[0];
+        const ch = m[1];
+        const mw = m[2];
+        const mh = m[3];
+        this.saveMorphPos(!this.isPortrait, (this.morphDragX + mw * 0.5) / cw, (this.morphDragY + mh * 0.5) / ch);
+        this.morphDragging = false;
+      }
+      this.morphDragPointerId = -1;
+      this.morphDragIsGrab = false;
     }
   }
 
@@ -1053,7 +1622,7 @@ export struct FullscreenScreen {
     if (engine === null) {
       return;
     }
-    const open = this.store.virtualKbmOpen && !this.kbmEditorOpen && this.isConnected;
+    const open = this.store.virtualKbmOpen && !this.kbmEditorOpen && !this.menuExpanded && this.isConnected;
     const profile: KbmProfile = this.activeKbmProfile;
     const cw = this.containerWidth > 0 ? this.containerWidth : this.env.windowWidthVp;
     const ch = this.containerHeight > 0 ? this.containerHeight : this.env.windowHeightVp;
@@ -1067,7 +1636,7 @@ export struct FullscreenScreen {
     engine.onRemoteRelativeMouse(this.store.remoteRelativeMouse);
     this.kbmCursorUnlocked = engine.getSnapshot().effectiveCursorUnlocked;
     if (!open) {
-      engine.releaseAll(false);
+      engine.releaseAll(this.menuExpanded);
     }
     if (!open || profile.cameraMode !== KbmCameraMode.PASSTHROUGH) {
       this.claimedKbmTouchIds.clear();
@@ -1075,6 +1644,14 @@ export struct FullscreenScreen {
 
     if (gyro !== null) {
       const gyroEnabled = open &&
+        this.store.hasFirstFrame &&
+        this.env.pageVisible &&
+        !this.store.createDisplayOpen &&
+        !this.isSheetCoveringDesktop &&
+        this.store.hintCode !== HINT_NO_DISPLAY &&
+        this.store.hintCode !== HINT_RDP &&
+        this.store.hintCode !== HINT_MAC_PERMISSION &&
+        !this.kbmCursorUnlocked &&
         gyro.hasGyroscope &&
         profile.gyroMode !== KbmGyroMode.OFF;
       const rotation = this.currentDisplayGyroRotation();
@@ -1217,12 +1794,50 @@ export struct FullscreenScreen {
   }
 
   private maybeAutoFocusActiveWindow(): void {
-    if (this.userAdjustedViewport || this.containerWidth <= 0 || this.containerHeight <= 0) {
+    if (this.isNativeMultiTouchMode) {
+      if (this.zoomScale !== 1 || this.panX !== 0 || this.panY !== 0) {
+        this.zoomScale = 1;
+        this.panX = 0;
+        this.panY = 0;
+        this.recomputeImeLift();
+      }
+      return;
+    }
+    if (this.containerWidth <= 0 || this.containerHeight <= 0) {
+      return;
+    }
+    if (this.userAdjustedViewport) {
+      const clamped = clampPanOffset(
+        this.panX,
+        this.panY,
+        this.zoomScale,
+        this.containerWidth,
+        this.containerHeight,
+        this.store.streamMeta.width,
+        this.store.streamMeta.height,
+      );
+      this.panX = clamped[0];
+      this.panY = clamped[1];
       return;
     }
     const win = this.store.activeWindow;
-    if (win === null || win.hwnd === 0 || win.hwnd === this.autoFocusedHwnd) {
+    if (win === null || !win.hasBounds || win.monitor !== this.store.currentMonitorIndex) {
+      this.autoFocusedHwnd = 0;
+      this.zoomScale = 1;
+      this.panX = 0;
+      this.panY = 0;
+      this.recomputeImeLift();
       return;
+    }
+    let focusSw = this.store.streamMeta.width;
+    let focusSh = this.store.streamMeta.height;
+    const mons = this.store.monitors;
+    if (win.monitor >= 0 && win.monitor < mons.length) {
+      const mon = mons[win.monitor];
+      if (mon.width > 0 && mon.height > 0) {
+        focusSw = mon.width;
+        focusSh = mon.height;
+      }
     }
     const focus = computeWindowAutoFocus(
       win.rx,
@@ -1231,8 +1846,8 @@ export struct FullscreenScreen {
       win.rh,
       this.containerWidth,
       this.containerHeight,
-      this.store.streamMeta.width,
-      this.store.streamMeta.height,
+      focusSw,
+      focusSh,
     );
     if (focus === null) {
       return;
@@ -1241,7 +1856,19 @@ export struct FullscreenScreen {
     this.zoomScale = focus.zoomScale;
     this.panX = focus.panX;
     this.panY = focus.panY;
+    this.cursorNormX = Math.max(0, Math.min(1, win.rx + win.rw * 0.5));
+    this.cursorNormY = Math.max(0, Math.min(1, win.ry + win.rh * 0.5));
     this.recomputeImeLift();
+  }
+
+  private captureDirectLiftAnchor(): void {
+    if (this.autoIme.owner !== null) {
+      this.lastDirectLiftAnchor = new Offset(this.autoIme.owner.anchor.x, this.autoIme.owner.anchor.y);
+    } else if (this.store.touchMode === TouchMode.Direct) {
+      this.lastDirectLiftAnchor = new Offset(this.lastTapNormX, this.lastTapNormY);
+    } else {
+      this.lastDirectLiftAnchor = new Offset(this.cursorNormX, this.cursorNormY);
+    }
   }
 
   private recomputeImeLift(): void {
@@ -1251,14 +1878,36 @@ export struct FullscreenScreen {
       }
       return;
     }
+    if (this.morphImeMode === MorphImeMode.Direct) {
+      this.captureDirectLiftAnchor();
+    } else if (this.imeHeightVp <= 0) {
+      this.lastDirectLiftAnchor = null;
+    }
     let nextLift = 0;
-    if (this.imeHeightVp > 0 && this.containerWidth > 0 && this.containerHeight > 0) {
+    const imeCovered: number = (this.morphImeMode === MorphImeMode.Direct ||
+      (this.morphImeMode === MorphImeMode.None && this.lastDirectLiftAnchor !== null))
+      ? this.imeHeightVp
+      : 0;
+    const coveredVp: number = Math.max(imeCovered, this.pcKeyboardOpen ? this.pcKbHeightVp : 0);
+    const bar: ViewportRect | null = (this.inputBarOpen && this.morphBarRect !== null)
+      ? {
+        left: this.morphBarRect.left,
+        top: this.morphBarRect.top,
+        right: this.morphBarRect.right,
+        bottom: this.morphBarRect.bottom,
+      }
+      : null;
+    if ((coveredVp > 0 || bar !== null) && this.containerWidth > 0 && this.containerHeight > 0) {
       const anchorNormX = this.autoIme.owner !== null
         ? this.autoIme.owner.anchor.x
-        : this.lastTapNormX;
+        : (this.lastDirectLiftAnchor !== null
+          ? this.lastDirectLiftAnchor.x
+          : (this.store.touchMode === TouchMode.Direct ? this.lastTapNormX : this.cursorNormX));
       const anchorNormY = this.autoIme.owner !== null
         ? this.autoIme.owner.anchor.y
-        : this.lastTapNormY;
+        : (this.lastDirectLiftAnchor !== null
+          ? this.lastDirectLiftAnchor.y
+          : (this.store.touchMode === TouchMode.Direct ? this.lastTapNormY : this.cursorNormY));
       const screenPt = mapStreamToScreen(
         anchorNormX,
         anchorNormY,
@@ -1272,19 +1921,11 @@ export struct FullscreenScreen {
       );
       if (screenPt !== null) {
         const focusPt: ViewportPoint = { x: screenPt.x, y: screenPt.y };
-        const bar: ViewportRect | null = this.morphBarRect !== null
-          ? {
-            left: this.morphBarRect.left,
-            top: this.morphBarRect.top,
-            right: this.morphBarRect.right,
-            bottom: this.morphBarRect.bottom,
-          }
-          : null;
         nextLift = imeViewportShift(
           focusPt,
           this.containerHeight,
           bar,
-          this.imeHeightVp,
+          coveredVp,
           IME_VIEWPORT_MARGIN_VP,
         );
       }
@@ -1343,6 +1984,17 @@ export struct FullscreenScreen {
 
   private openInputBar(mode: MorphImeMode): void {
     this.autoIme.manual();
+    this.menuExpanded = false;
+    if (this.store.virtualGamepadOpen) {
+      this.requestToggleVirtualGamepad(false);
+    }
+    if (this.store.virtualKbmOpen) {
+      this.kbmScheduler.cancelAll();
+      if (this.kbmEngine !== null) {
+        this.kbmEngine.releaseAll(true);
+      }
+      this.requestToggleVirtualKbm(false);
+    }
     this.inputBarOpen = true;
     this.pcKeyboardOpen = false;
     this.draftFocused = false;
@@ -1361,6 +2013,7 @@ export struct FullscreenScreen {
   private closeInputBar(): void {
     this.inputBarOpen = false;
     this.pcKeyboardOpen = false;
+    this.pcKbHeightVp = 0;
     this.morphImeMode = MorphImeMode.None;
     this.draftFocused = false;
     this.imeHeightVp = 0;
@@ -1377,7 +2030,7 @@ export struct FullscreenScreen {
     if (this.inputBarOpen) {
       this.closeInputBar();
     } else {
-      this.openInputBar(MorphImeMode.None);
+      this.openInputBar(MorphImeMode.Direct);
     }
   }
 
@@ -1393,16 +2046,67 @@ export struct FullscreenScreen {
 
   private sendDraftToRemote(text: string, withEnter: boolean, clearDraft: boolean = true): void {
     const clean = text.replace(MORPH_DRAFT_SENTINEL, '');
-    if (clean.length > 0) {
-      if (this.modMachine !== null && this.modMachine.hasActiveModifier()) {
-        this.modMachine.fireModifierChordText(clean);
-        this.refreshModStatesSnapshot();
+    if (clean.length > 0 && this.modMachine !== null && this.modMachine.hasActiveModifier()) {
+      this.modMachine.fireModifierChordText(clean);
+      if (withEnter) {
+        this.fireKeyWithModifiers(Scan.ENTER);
       } else {
-        this.store.sendText(clean);
+        this.modMachine.releaseArmed();
+      }
+      this.refreshModStatesSnapshot();
+      if (clearDraft) {
+        this.draftText = MORPH_DRAFT_SENTINEL;
+      }
+      return;
+    }
+    let end = clean.length;
+    if (!withEnter) {
+      while (end > 0 && (clean.charAt(end - 1) === '\r' || clean.charAt(end - 1) === '\n')) {
+        end--;
       }
     }
+    const body = withEnter ? clean : clean.slice(0, end);
+    let run = '';
+    for (let i = 0; i < body.length; i++) {
+      const ch = body.charAt(i);
+      if (ch === '\r') {
+        continue;
+      }
+      if (ch === '\n') {
+        if (run.length > 0) {
+          this.store.sendText(run);
+          run = '';
+        }
+        if (withEnter) {
+          this.store.sendKey(Scan.ENTER, true);
+          this.store.sendKey(Scan.ENTER, false);
+        } else {
+          this.store.sendKey(Scan.SHIFT, true);
+          this.store.sendKey(Scan.ENTER, true);
+          this.store.sendKey(Scan.ENTER, false);
+          this.store.sendKey(Scan.SHIFT, false);
+        }
+      } else if (ch === '\t') {
+        if (run.length > 0) {
+          this.store.sendText(run);
+          run = '';
+        }
+        this.store.sendKey(Scan.TAB, true);
+        this.store.sendKey(Scan.TAB, false);
+      } else {
+        run += ch;
+      }
+    }
+    if (run.length > 0) {
+      this.store.sendText(run);
+    }
     if (withEnter) {
-      this.fireKeyWithModifiers(Scan.ENTER);
+      this.store.sendKey(Scan.ENTER, true);
+      this.store.sendKey(Scan.ENTER, false);
+    }
+    if (this.modMachine !== null) {
+      this.modMachine.releaseArmed();
+      this.refreshModStatesSnapshot();
     }
     if (clearDraft) {
       this.draftText = MORPH_DRAFT_SENTINEL;
@@ -1490,6 +2194,12 @@ export struct FullscreenScreen {
   }
 
   private requestToggleVirtualGamepad(open: boolean): void {
+    if (open && this.store.hostMac) {
+      return;
+    }
+    if (open && this.inputBarOpen) {
+      this.closeInputBar();
+    }
     if (open && this.store.virtualKbmOpen) {
       this.store.setVirtualKbmOpen(false);
     }
@@ -1510,6 +2220,9 @@ export struct FullscreenScreen {
       this.kbmRiskDialogOpen = true;
       return;
     }
+    if (open && this.inputBarOpen) {
+      this.closeInputBar();
+    }
     if (open && this.store.virtualGamepadOpen) {
       this.store.setVirtualGamepadOpen(false);
       this.gamepadEditing = false;
@@ -1529,15 +2242,17 @@ export struct FullscreenScreen {
     this.store.sendKey(Scan.DELETE, false);
     this.store.sendKey(Scan.ALT, false);
     this.store.sendKey(Scan.CTRL, false);
+    this.store.showToast(this.strings.fsSentCtrlAltDel);
   }
 
   private sendForceQuitMac(): void {
-    this.store.sendKey(Scan.WIN, true);
-    this.store.sendKey(Scan.ALT, true);
+    this.store.sendKey(MacScan.OPTION, true);
+    this.store.sendKey(MacScan.COMMAND, true);
     this.store.sendKey(Scan.ESC, true);
     this.store.sendKey(Scan.ESC, false);
-    this.store.sendKey(Scan.ALT, false);
-    this.store.sendKey(Scan.WIN, false);
+    this.store.sendKey(MacScan.COMMAND, false);
+    this.store.sendKey(MacScan.OPTION, false);
+    this.store.showToast(this.strings.fsSentForceQuitMac);
   }
 
   private closeVirtualDisplayBySlot(slot: number): void {
@@ -1617,6 +2332,7 @@ export struct FullscreenScreen {
     if (this.morphPrefsStore !== null) {
       this.morphPrefsStore.putNumber(WINDOWS_MORPH_KEY_WIDTH_PCT, clamped);
     }
+    this.startMorphWidthPreview();
   }
 
   private resetMorphDefault(): void {
@@ -1624,6 +2340,7 @@ export struct FullscreenScreen {
     this.morphCustomKeys = [];
     this.morphOrder = keySet.defaultIds.slice();
     this.morphWidthPct = DEFAULT_MORPH_WIDTH_PCT;
+    this.clearMorphPos();
     if (this.morphPrefsStore !== null) {
       keySet.saveCustomKeys(this.morphPrefsStore, []);
       keySet.saveOrder(this.morphPrefsStore, this.morphOrder);
@@ -1651,9 +2368,14 @@ export struct FullscreenScreen {
       this.kbmRiskDialogOpen = false;
       return true;
     }
-    if (this.unlockDialogOpen) {
-      this.unlockPassword = '';
-      this.unlockDialogOpen = false;
+    if (this.lockOverlayVisible) {
+      if (this.unlockDialogOpen) {
+        this.unlockPassword = '';
+        this.unlockSaveSecret = false;
+        this.unlockDialogOpen = false;
+      } else {
+        this.onExitToHub();
+      }
       return true;
     }
     if (this.kbmEditorOpen) {
@@ -1666,21 +2388,23 @@ export struct FullscreenScreen {
       return true;
     }
     if (this.menuExpanded) {
-      this.menuExpanded = false;
+      if (this.controlCenterPage === ControlCenterPage.KeyboardMouseProfiles) {
+        this.setControlCenterPage(ControlCenterPage.KeyboardMouse);
+      } else if (this.controlCenterPage !== ControlCenterPage.Root) {
+        this.setControlCenterPage(ControlCenterPage.Root);
+      } else {
+        this.menuExpanded = false;
+      }
       return true;
     }
-    if (this.pcKeyboardOpen) {
-      this.pcKeyboardOpen = false;
+    if (this.pendingManualMouseCapture || (this.gameMouse !== null && this.gameMouse.armed)) {
+      this.pendingManualMouseCapture = false;
+      if (this.gameMouse !== null) {
+        this.gameMouse.releaseByUser();
+      }
       return true;
     }
-    if (this.morphImeMode !== MorphImeMode.None) {
-      this.morphImeMode = MorphImeMode.None;
-      this.draftFocused = false;
-      this.imeHeightVp = 0;
-      this.recomputeImeLift();
-      return true;
-    }
-    if (this.inputBarOpen) {
+    if (this.inputBarOpen || this.pcKeyboardOpen || this.morphImeMode !== MorphImeMode.None) {
       this.closeInputBar();
       return true;
     }
@@ -1689,11 +2413,28 @@ export struct FullscreenScreen {
       return true;
     }
     if (this.store.virtualGamepadOpen) {
-      this.requestToggleVirtualGamepad(false);
+      if (this.gamepadLayout.pureGamepadMode) {
+        this.saveGamepadLayout(this.gamepadLayout.copy({ pureGamepadMode: false }));
+      } else {
+        this.requestToggleVirtualGamepad(false);
+      }
       return true;
     }
     this.onExitToHub();
     return true;
+  }
+
+  private submitUnlockPassword(): void {
+    const secret: string = this.unlockPassword;
+    if (this.store.unlockBusy || secret.length === 0) {
+      return;
+    }
+    const shouldSave: boolean = this.unlockSaveSecret;
+    this.unlockPassword = '';
+    this.store.unlockWithSecret(secret, false, false);
+    if (shouldSave && this.store.activeDevice !== null) {
+      this.store.saveUnlockCredential(this.store.activeDevice.id, secret, false, false).catch((): void => {});
+    }
   }
 
   @Builder
@@ -1704,8 +2445,11 @@ export struct FullscreenScreen {
         .height('100%')
         .backgroundColor('#99000000')
         .onClick(() => {
-          this.unlockPassword = '';
-          this.unlockDialogOpen = false;
+          if (this.unlockDialogOpen) {
+            this.unlockPassword = '';
+            this.unlockSaveSecret = false;
+            this.unlockDialogOpen = false;
+          }
         })
 
       Column() {
@@ -1715,80 +2459,158 @@ export struct FullscreenScreen {
           darkOverlay: true,
           elevation: 18,
         }) {
-          Column({ space: 14 }) {
-            Text(this.strings.isEn ? 'Unlock Remote Computer' : '解锁远端电脑')
+          Column({ space: 12 }) {
+            Text(this.strings.isEn ? 'Unlock Computer' : '解锁电脑')
               .fontSize(17)
               .fontWeight(FontWeight.Medium)
               .fontColor(DarkRcPalette.label)
               .width('100%')
 
-            Text(this.strings.isEn
-              ? 'Enter the login password. If it is only a passwordless screensaver, close this dialog and tap the screen.'
-              : '请输入系统解锁密码。若对方仅处于无密码屏保，可关闭后直接点击画面唤醒。')
-              .fontSize(13)
-              .lineHeight(19)
-              .fontColor(DarkRcPalette.label2)
-              .width('100%')
+            if (this.store.activeDevice !== null && this.store.activeDevice.name.length > 0) {
+              Text(this.store.activeDevice.name)
+                .fontSize(13)
+                .fontColor(DarkRcPalette.label2)
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+                .width('100%')
+            }
 
             TextInput({
-              placeholder: this.strings.isEn ? 'Password' : '输入解锁密码',
+              placeholder: this.strings.isEn ? 'Enter password' : '输入解锁密码',
               text: this.unlockPassword,
             })
               .type(InputType.Password)
+              .enabled(!this.store.unlockBusy)
               .fontColor(DarkRcPalette.label)
               .placeholderColor(DarkRcPalette.label3)
               .backgroundColor('#22FFFFFF')
               .borderRadius(RcRadii.card)
               .width('100%')
               .onChange((val: string): void => {
-                this.unlockPassword = val;
+                this.unlockPassword = val.replace(/\n/g, '');
               })
               .onSubmit((): void => {
-                const secret: string = this.unlockPassword;
-                if (secret.length > 0) {
-                  this.unlockPassword = '';
-                  this.unlockDialogOpen = false;
-                  this.store.unlockWithSecret(secret, false, false);
-                }
+                this.submitUnlockPassword();
               })
 
-            Row({ space: 10 }) {
-              LiquidRowPillButton({
-                text: this.strings.isEn ? 'Cancel' : '取消',
-                pillStyle: PillButtonStyle.Secondary,
-                darkOverlay: true,
-                onAction: () => {
-                  this.unlockPassword = '';
-                  this.unlockDialogOpen = false;
-                },
-                onHaptic: () => this.playUiHaptic(),
-              })
+            if (this.store.unlockError !== null && this.store.unlockError.length > 0) {
+              Text(this.store.unlockError)
+                .fontSize(12.5)
+                .fontColor(DarkRcPalette.red)
+                .width('100%')
+            }
+
+            Row() {
+              Text(this.strings.isEn ? 'Remember password' : '记住密码')
+                .fontSize(14.5)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(DarkRcPalette.label)
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
                 .layoutWeight(1)
 
-              LiquidRowPillButton({
-                text: this.strings.isEn ? 'Unlock' : '解锁',
-                pillStyle: PillButtonStyle.Primary,
+              RcSwitch({
+                checked: this.unlockSaveSecret,
                 darkOverlay: true,
-                onAction: () => {
-                  const secret: string = this.unlockPassword;
-                  if (secret.length > 0) {
-                    this.unlockPassword = '';
-                    this.unlockDialogOpen = false;
-                    this.store.unlockWithSecret(secret, false, false);
+                onCheckedChange: (checked: boolean): void => {
+                  if (!this.store.unlockBusy) {
+                    this.unlockSaveSecret = checked;
                   }
                 },
-                onHaptic: () => this.playUiHaptic(),
+                onHaptic: (): void => this.playUiHaptic(),
               })
-                .layoutWeight(1)
             }
             .width('100%')
+            .alignItems(VerticalAlign.Center)
+
+            if (this.store.activeDevice !== null && this.store.unlockVaultMeta.has(this.store.activeDevice.id)) {
+              LiquidSheetButton({
+                text: this.strings.isEn ? 'One-click unlock (saved)' : '一键解锁（已存密码）',
+                primary: true,
+                isEnabled: !this.store.unlockBusy,
+                busy: this.store.unlockBusy,
+                darkOverlay: true,
+                onAction: (): void => {
+                  if (this.store.activeDevice !== null) {
+                    this.store.unlockWithVault(this.store.activeDevice.id).catch((): void => {});
+                  }
+                },
+                onHaptic: (): void => this.playUiHaptic(),
+              })
+
+              LiquidSheetButton({
+                text: this.strings.isEn ? 'Unlock with entered password' : '用输入的密码解锁',
+                primary: false,
+                isEnabled: !this.store.unlockBusy && this.unlockPassword.length > 0,
+                busy: false,
+                darkOverlay: true,
+                onAction: (): void => {
+                  this.submitUnlockPassword();
+                },
+                onHaptic: (): void => this.playUiHaptic(),
+              })
+
+              LiquidRowPillButton({
+                text: this.unlockDialogOpen
+                  ? (this.strings.isEn ? 'Cancel' : '取消')
+                  : (this.strings.isEn ? 'Back' : '返回'),
+                pillStyle: PillButtonStyle.Secondary,
+                darkOverlay: true,
+                onAction: (): void => {
+                  if (this.unlockDialogOpen) {
+                    this.unlockPassword = '';
+                    this.unlockSaveSecret = false;
+                    this.unlockDialogOpen = false;
+                  } else {
+                    this.onExitToHub();
+                  }
+                },
+                onHaptic: (): void => this.playUiHaptic(),
+              })
+                .width('100%')
+            } else {
+              Row({ space: 10 }) {
+                LiquidRowPillButton({
+                  text: this.unlockDialogOpen
+                    ? (this.strings.isEn ? 'Cancel' : '取消')
+                    : (this.strings.isEn ? 'Back' : '返回'),
+                  pillStyle: PillButtonStyle.Secondary,
+                  darkOverlay: true,
+                  onAction: (): void => {
+                    if (this.unlockDialogOpen) {
+                      this.unlockPassword = '';
+                      this.unlockSaveSecret = false;
+                      this.unlockDialogOpen = false;
+                    } else {
+                      this.onExitToHub();
+                    }
+                  },
+                  onHaptic: (): void => this.playUiHaptic(),
+                })
+                  .layoutWeight(1)
+
+                LiquidSheetButton({
+                  text: this.strings.isEn ? 'Unlock' : '解锁',
+                  primary: true,
+                  isEnabled: !this.store.unlockBusy && this.unlockPassword.length > 0,
+                  busy: this.store.unlockBusy,
+                  darkOverlay: true,
+                  onAction: (): void => {
+                    this.submitUnlockPassword();
+                  },
+                  onHaptic: (): void => this.playUiHaptic(),
+                })
+                  .layoutWeight(1)
+              }
+              .width('100%')
+            }
           }
           .padding(20)
           .width('100%')
         }
       }
       .width('86%')
-      .constraintSize({ maxWidth: 420 })
+      .constraintSize({ maxWidth: 380 })
     }
     .width('100%')
     .height('100%')
@@ -2084,6 +2906,7 @@ export struct FullscreenScreen {
           this.containerWidth = size.width;
           this.containerHeight = size.height;
           this.clampWheelOffset(this.wheelOffsetX, this.wheelOffsetY);
+          this.loadMorphPos(size.width > size.height);
           this.loadGamepadLayout(size.height >= size.width);
           this.updateViewport(this.zoomScale, this.panX, this.panY);
           this.maybeAutoFocusActiveWindow();
@@ -2119,6 +2942,73 @@ export struct FullscreenScreen {
         directHoldArmedPos: this.directHoldArmedPos,
         directDragPos: this.directDragPos,
       })
+
+      // Status / lock / reconnect overlay (sits below chrome so floating capsule and Control Center stay interactive)
+      FullscreenStatusOverlay({
+        phase: this.store.sessionPhase,
+        errorMessage: this.store.sessionMessage,
+        macPermissionMessage: this.store.hintCode === HINT_MAC_PERMISSION ? this.store.hintMessage : '',
+        noDisplay: this.noDisplayActive,
+        vdriverStatus: this.store.vdriverStatus,
+        vdriverError: this.store.vdriverError,
+        hostMac: this.store.hostMac,
+        hostLocked: this.store.remoteLocked && !this.lockBannerDismissed,
+        canUnlock: this.store.remoteCanUnlock,
+        canVaultUnlock: this.store.remoteCanUnlock &&
+          this.store.activeDevice !== null &&
+          this.store.unlockVaultMeta.has(this.store.activeDevice.id),
+        hideBottomBanners: this.pcKeyboardOpen || this.isImeActive || this.isSheetCoveringDesktop,
+        backdrop: this.activeBackdrop,
+        onReconnect: (): void => {
+          if (this.store.activeDevice !== null) {
+            this.store.connectDevice(this.store.activeDevice);
+          }
+        },
+        onReturnHub: (): void => {
+          this.onExitToHub();
+        },
+        onInstallVirtualDriver: (): void => {
+          this.store.installVirtualDisplayDriver();
+        },
+        onCreateVirtualDisplay: (): void => {
+          this.store.openCreateDisplay(true);
+        },
+        onDismissLockBanner: (): void => { this.lockBannerDismissed = true; },
+        onUnlockWithVault: (): void => {
+          if (this.store.activeDevice !== null) {
+            this.store.unlockWithVault(this.store.activeDevice.id).catch((): void => {});
+          }
+        },
+        onOpenUnlockDialog: (): void => {
+          this.menuExpanded = false;
+          this.unlockPassword = '';
+          this.unlockSaveSecret = false;
+          this.unlockDialogOpen = true;
+        },
+        onHaptic: (): void => this.playUiHaptic(),
+      })
+
+      // Windows RDP session warning scrim (sits below chrome so toolbar and Control Center stay interactive)
+      if (this.isConnected && !this.noDisplayActive && this.store.hintCode === HINT_RDP) {
+        Stack({ alignContent: Alignment.Center }) {
+          Text(this.store.hintMessage.length > 0
+            ? this.store.hintMessage
+            : (this.strings.isEn
+              ? 'Remote PC is in a Windows Remote Desktop (RDP) session. Video will resume automatically after RDP disconnects.'
+              : '对方正处于 Windows 远程桌面 (RDP) 会话中，断开 RDP 后画面会自动恢复'))
+            .fontColor('#FFFFC865')
+            .fontSize(14)
+            .fontWeight(FontWeight.Medium)
+            .textAlign(TextAlign.Center)
+            .constraintSize({ maxWidth: 420 })
+            .padding({ left: 24, right: 24 })
+            .hitTestBehavior(HitTestMode.None)
+        }
+        .width('100%')
+        .height('100%')
+        .backgroundColor('#CC0B0C10')
+        .hitTestBehavior(HitTestMode.None)
+      }
 
       StatsHudBadge({
         visible: this.store.quality.showStatsHud && this.isConnected,
@@ -2202,9 +3092,15 @@ export struct FullscreenScreen {
                 const ix: number = Math.round(Math.max(0, Math.min(1, this.lastTapNormX)) * 65535);
                 const iy: number = Math.round(Math.max(0, Math.min(1, this.lastTapNormY)) * 65535);
                 this.store.sendMouseMove(ix, iy);
+              } else {
+                this.recoverTrackpadCursor(true);
               }
             },
             onWheel: (delta: number, horizontal: boolean): void => {
+              if (this.modMachine !== null) {
+                this.modMachine.promoteHeldModifiersForChord();
+                this.refreshModStatesSnapshot();
+              }
               this.store.sendWheel(delta, horizontal);
             },
             onHaptic: (): void => this.playHaptic(
@@ -2240,7 +3136,7 @@ export struct FullscreenScreen {
         .hitTestBehavior(HitTestMode.None)
       }
 
-      if (this.store.virtualGamepadOpen) {
+      if (this.store.virtualGamepadOpen && !this.menuExpanded && !this.store.hostMac) {
         VirtualGamepadOverlay({
           layout: this.gamepadLayout,
           editing: this.gamepadEditing,
@@ -2284,7 +3180,7 @@ export struct FullscreenScreen {
         })
       }
 
-      if (this.store.virtualKbmOpen && !this.kbmEditorOpen) {
+      if (this.store.virtualKbmOpen && !this.kbmEditorOpen && !this.menuExpanded) {
         VirtualKbmOverlay({
           profile: this.activeKbmProfile,
           isPortrait: this.isPortrait,
@@ -2408,72 +3304,82 @@ export struct FullscreenScreen {
         Column() {
           Blank()
             .hitTestBehavior(HitTestMode.None)
-          RemoteKeyBar({
-            compact: this.isPortrait,
-            phoneKeyboardOn: this.morphImeMode === MorphImeMode.Direct,
-            pcKeyboardOpen: this.pcKeyboardOpen,
-            hasHardwareKeyboard: this.hasHardwareKeyboard,
-            modStates: this.modStates,
-            activeTab: this.activeKbTab,
-            suspendDirectIme: this.isSheetCoveringDesktop,
-            macHost: this.store.hostMac,
-            hostWindow: this.hostWindow,
-            onModifierDown: (scan: number): number => {
-              return this.modMachine !== null ? this.modMachine.onModifierDown(scan) : 0;
-            },
-            onModifierUp: (scan: number, canceled: boolean, gesture: number): void => {
-              if (this.modMachine !== null) {
-                this.modMachine.onModifierUp(scan, canceled, gesture);
-                this.refreshModStatesSnapshot();
-              }
-            },
-            onCollapse: (): void => {
-              this.pcKeyboardOpen = false;
-            },
-            onToggleModifier: (scan: number): void => {
-              if (this.modMachine !== null) {
-                const g = this.modMachine.onModifierDown(scan);
-                this.modMachine.onModifierUp(scan, false, g);
-                this.refreshModStatesSnapshot();
-              }
-            },
-            onKey: (scan: number): void => {
-              this.fireKeyWithModifiers(scan);
-            },
-            onSendDraft: (text: string, withEnter: boolean): void => {
-              this.sendDraftToRemote(text, withEnter);
-            },
-            onModifierChordText: (text: string): void => {
-              if (this.modMachine !== null) {
-                this.modMachine.fireModifierChordText(text);
-                this.refreshModStatesSnapshot();
-              }
-            },
-            onDraftFocused: (): void => {
-              this.draftFocused = true;
-            },
-            onDraftBlurred: (): void => {
-              this.draftFocused = false;
-            },
-            onTogglePhoneKeyboard: (): void => {
-              this.pcKeyboardOpen = false;
-              this.openInputBar(MorphImeMode.Direct);
-            },
-            onTogglePcKeyboard: (): void => {
-              this.pcKeyboardOpen = false;
-            },
-            onImeHeightChange: (heightVp: number): void => {
-              this.imeHeightVp = heightVp;
+          Column() {
+            RemoteKeyBar({
+              compact: this.isPortrait,
+              phoneKeyboardOn: this.morphImeMode === MorphImeMode.Direct,
+              pcKeyboardOpen: this.pcKeyboardOpen,
+              hasHardwareKeyboard: this.hasHardwareKeyboard,
+              modStates: this.modStates,
+              activeTab: this.activeKbTab,
+              suspendDirectIme: this.isSheetCoveringDesktop,
+              macHost: this.store.hostMac,
+              hostWindow: this.hostWindow,
+              onModifierDown: (scan: number): number => {
+                return this.modMachine !== null ? this.modMachine.onModifierDown(scan) : 0;
+              },
+              onModifierUp: (scan: number, canceled: boolean, gesture: number): void => {
+                if (this.modMachine !== null) {
+                  this.modMachine.onModifierUp(scan, canceled, gesture);
+                  this.refreshModStatesSnapshot();
+                }
+              },
+              onCollapse: (): void => {
+                this.pcKeyboardOpen = false;
+              },
+              onToggleModifier: (scan: number): void => {
+                if (this.modMachine !== null) {
+                  const g = this.modMachine.onModifierDown(scan);
+                  this.modMachine.onModifierUp(scan, false, g);
+                  this.refreshModStatesSnapshot();
+                }
+              },
+              onKey: (scan: number): void => {
+                this.fireKeyWithModifiers(scan);
+              },
+              onSendDraft: (text: string, withEnter: boolean): void => {
+                this.sendDraftToRemote(text, withEnter);
+              },
+              onModifierChordText: (text: string): void => {
+                if (this.modMachine !== null) {
+                  this.modMachine.fireModifierChordText(text);
+                  this.refreshModStatesSnapshot();
+                }
+              },
+              onDraftFocused: (): void => {
+                this.draftFocused = true;
+              },
+              onDraftBlurred: (): void => {
+                this.draftFocused = false;
+              },
+              onTogglePhoneKeyboard: (): void => {
+                this.pcKeyboardOpen = false;
+                this.openInputBar(MorphImeMode.Direct);
+              },
+              onTogglePcKeyboard: (): void => {
+                this.pcKeyboardOpen = false;
+              },
+              onImeHeightChange: (heightVp: number): void => {
+                this.imeHeightVp = heightVp;
+                this.recomputeImeLift();
+              },
+              onImeHiddenByUser: (): void => {
+                this.imeHeightVp = 0;
+                this.recomputeImeLift();
+              },
+              onBackPressedPreIme: (): void => {
+                this.handleBackPress();
+              },
+              onHaptic: (): void => this.playKeyWheelHaptic(),
+            })
+          }
+          .width('100%')
+          .onAreaChange((_oldVal: Area, newVal: Area): void => {
+            const h = typeof newVal.height === 'number' ? newVal.height : 0;
+            if (Math.abs(h - this.pcKbHeightVp) >= 0.5) {
+              this.pcKbHeightVp = h;
               this.recomputeImeLift();
-            },
-            onImeHiddenByUser: (): void => {
-              this.imeHeightVp = 0;
-              this.recomputeImeLift();
-            },
-            onBackPressedPreIme: (): void => {
-              this.handleBackPress();
-            },
-            onHaptic: (): void => this.playKeyWheelHaptic(),
+            }
           })
         }
         .width('100%')
@@ -2481,118 +3387,160 @@ export struct FullscreenScreen {
         .hitTestBehavior(HitTestMode.None)
       }
 
-      // Floating Morph Keyboard Bar
-      if (this.inputBarOpen && !this.kbmEditorOpen && !this.gamepadEditing) {
-        Column() {
-          MorphKeyboardBar({
-            isWide: this.isWideLayout,
-            isPhoneLandscape: this.isPhoneLandscape,
-            draftText: this.draftText,
-            imeMode: this.morphImeMode,
-            pcKeyboardOpen: this.pcKeyboardOpen,
-            shortcutOrder: this.morphOrder,
-            customKeys: this.morphCustomKeys,
-            modStates: this.modStates,
-            draftInputId: MORPH_DRAFT_INPUT_ID,
-            maxWidthVp: this.morphMaxWidthVp,
-            macHost: this.store.hostMac,
-            onModifierDown: (scan: number): number => {
-              return this.modMachine !== null ? this.modMachine.onModifierDown(scan) : 0;
-            },
-            onModifierUp: (scan: number, canceled: boolean, gesture: number): void => {
-              if (this.modMachine !== null) {
-                this.modMachine.onModifierUp(scan, canceled, gesture);
-                this.refreshModStatesSnapshot();
-              }
-            },
-            onDraftTextChange: (nextText: string): void => {
-              this.draftText = nextText;
-            },
-            onBackToCapsule: (): void => {
-              this.closeInputBar();
-            },
-            onBackToShortcuts: (): void => {
-              this.morphImeMode = MorphImeMode.None;
-              this.draftFocused = false;
-              this.recomputeImeLift();
-            },
-            onFocusDraftInput: (): void => {
-              this.autoIme.manual();
-              if (this.morphImeMode !== MorphImeMode.Draft) {
-                this.imeSwitchSuppressUntilMs = Date.now() + 450;
-              }
-              this.pcKeyboardOpen = false;
-              this.morphImeMode = MorphImeMode.Draft;
-              this.draftFocused = true;
-              try {
-                this.getUIContext().getFocusController().requestFocus(MORPH_DRAFT_INPUT_ID);
-              } catch {
-                // Ignore if input is not yet mounted.
-              }
-            },
-            onDraftFocusChanged: (focused: boolean): void => {
-              this.draftFocused = focused;
-              if (focused) {
+      // Floating Morph Keyboard Bar (draggable + persisted per-orientation + Control Center width preview)
+      if (((this.inputBarOpen && !this.menuExpanded) || this.previewMorphBar) && !this.kbmEditorOpen && !this.gamepadEditing) {
+        if (this.previewMorphBar) {
+          Stack({ alignContent: Alignment.Bottom }) {
+            MorphKeyboardBar({
+              isWide: this.isWideLayout,
+              isPhoneLandscape: this.isPhoneLandscape,
+              draftText: this.draftText,
+              imeMode: MorphImeMode.None,
+              pcKeyboardOpen: false,
+              shortcutOrder: this.morphOrder,
+              customKeys: this.morphCustomKeys,
+              modStates: this.modStates,
+              draftInputId: MORPH_DRAFT_INPUT_ID,
+              maxWidthVp: this.morphMaxWidthVp,
+              macHost: this.store.hostMac,
+              onHaptic: (): void => this.playKeyWheelHaptic(),
+            })
+          }
+          .width('100%')
+          .height('100%')
+          .padding({ bottom: this.env.safeBottom + 8, left: 8, right: 8 })
+          .enabled(false)
+          .zIndex(3)
+          .hitTestBehavior(HitTestMode.None)
+        } else {
+          Column() {
+            MorphKeyboardBar({
+              isWide: this.isWideLayout,
+              isPhoneLandscape: this.isPhoneLandscape,
+              draftText: this.draftText,
+              imeMode: this.morphImeMode,
+              pcKeyboardOpen: this.pcKeyboardOpen,
+              shortcutOrder: this.morphOrder,
+              customKeys: this.morphCustomKeys,
+              modStates: this.modStates,
+              draftInputId: MORPH_DRAFT_INPUT_ID,
+              maxWidthVp: this.morphMaxWidthVp,
+              macHost: this.store.hostMac,
+              onModifierDown: (scan: number): number => {
+                return this.modMachine !== null ? this.modMachine.onModifierDown(scan) : 0;
+              },
+              onModifierUp: (scan: number, canceled: boolean, gesture: number): void => {
+                if (this.modMachine !== null) {
+                  this.modMachine.onModifierUp(scan, canceled, gesture);
+                  this.refreshModStatesSnapshot();
+                }
+              },
+              onDraftTextChange: (nextText: string): void => {
+                this.draftText = nextText;
+              },
+              onBackToCapsule: (): void => {
+                this.closeInputBar();
+              },
+              onBackToShortcuts: (): void => {
+                this.morphImeMode = MorphImeMode.None;
+                this.draftFocused = false;
+                this.recomputeImeLift();
+              },
+              onFocusDraftInput: (): void => {
                 this.autoIme.manual();
                 if (this.morphImeMode !== MorphImeMode.Draft) {
                   this.imeSwitchSuppressUntilMs = Date.now() + 450;
                 }
                 this.pcKeyboardOpen = false;
                 this.morphImeMode = MorphImeMode.Draft;
-              }
-              this.recomputeImeLift();
-            },
-            onToggleDirectIme: (): void => {
-              this.autoIme.manual();
-              if (this.morphImeMode === MorphImeMode.Direct) {
-                this.morphImeMode = MorphImeMode.None;
-              } else {
-                if (this.morphImeMode === MorphImeMode.Draft) {
+                this.draftFocused = true;
+                try {
+                  this.getUIContext().getFocusController().requestFocus(MORPH_DRAFT_INPUT_ID);
+                } catch {
+                  // Ignore if input is not yet mounted.
+                }
+              },
+              onDraftFocusChanged: (focused: boolean): void => {
+                this.draftFocused = focused;
+                if (focused) {
+                  this.autoIme.manual();
+                  if (this.morphImeMode !== MorphImeMode.Draft) {
+                    this.imeSwitchSuppressUntilMs = Date.now() + 450;
+                  }
+                  this.pcKeyboardOpen = false;
+                  this.morphImeMode = MorphImeMode.Draft;
+                }
+                this.recomputeImeLift();
+              },
+              onToggleDirectIme: (): void => {
+                this.autoIme.manual();
+                if (this.morphImeMode === MorphImeMode.Direct) {
+                  this.morphImeMode = MorphImeMode.None;
+                } else {
+                  if (this.morphImeMode === MorphImeMode.Draft) {
+                    this.imeSwitchSuppressUntilMs = Date.now() + 450;
+                  }
+                  this.pcKeyboardOpen = false;
+                  this.draftFocused = false;
+                  this.morphImeMode = MorphImeMode.Direct;
+                  this.directImeShowToken++;
+                }
+                this.recomputeImeLift();
+              },
+              onSendDraft: (text: string, withEnter: boolean): void => {
+                this.sendDraftToRemote(text, withEnter);
+              },
+              onClearDraft: (): void => {
+                this.draftText = MORPH_DRAFT_SENTINEL;
+              },
+              onEmptyBackspace: (): void => {
+                this.fireKeyWithModifiers(Scan.BACKSPACE);
+              },
+              onHitShortcut: (def: MorphShortcutDef): void => {
+                this.handleMorphShortcutHit(def);
+              },
+              onTogglePcKeyboard: (): void => {
+                const nextOpen = !this.pcKeyboardOpen;
+                if (nextOpen && this.morphImeMode === MorphImeMode.Direct) {
                   this.imeSwitchSuppressUntilMs = Date.now() + 450;
                 }
-                this.pcKeyboardOpen = false;
-                this.draftFocused = false;
-                this.morphImeMode = MorphImeMode.Direct;
-                this.directImeShowToken++;
-              }
-              this.recomputeImeLift();
-            },
-            onSendDraft: (text: string, withEnter: boolean): void => {
-              this.sendDraftToRemote(text, withEnter);
-            },
-            onClearDraft: (): void => {
-              this.draftText = MORPH_DRAFT_SENTINEL;
-            },
-            onEmptyBackspace: (): void => {
-              this.fireKeyWithModifiers(Scan.BACKSPACE);
-            },
-            onHitShortcut: (def: MorphShortcutDef): void => {
-              this.handleMorphShortcutHit(def);
-            },
-            onTogglePcKeyboard: (): void => {
-              const nextOpen = !this.pcKeyboardOpen;
-              if (nextOpen && this.morphImeMode === MorphImeMode.Direct) {
-                this.imeSwitchSuppressUntilMs = Date.now() + 450;
-              }
-              this.pcKeyboardOpen = nextOpen;
-            },
-            onGrabBoundsChanged: (rect: MorphRect): void => {
-              this.morphBarRect = rect;
-              this.recomputeImeLift();
-            },
-            onDraftBoxBoundsChanged: (_rect: MorphRect): void => {},
-            onKeysStripBoundsChanged: (_rect: MorphRect): void => {},
-            onHaptic: (): void => this.playKeyWheelHaptic(),
+                this.pcKeyboardOpen = nextOpen;
+              },
+              onGrabBoundsChanged: (rect: MorphRect): void => {
+                this.morphBarRect = rect;
+                this.recomputeImeLift();
+              },
+              onDraftBoxBoundsChanged: (rect: MorphRect): void => {
+                this.morphDraftRect = rect;
+              },
+              onKeysStripBoundsChanged: (rect: MorphRect): void => {
+                this.morphKeysRect = rect;
+              },
+              onHaptic: (): void => this.playKeyWheelHaptic(),
+            })
+          }
+          .width(this.morphMaxWidthVp !== undefined
+            ? this.morphMaxWidthVp
+            : Math.max(240, (this.containerWidth > 0 ? this.containerWidth : this.env.windowWidthVp) - 16))
+          .position({ x: this.resolvedMorphX(), y: this.resolvedMorphY() })
+          .onAreaChange((_oldVal: Area, newVal: Area): void => {
+            const w = typeof newVal.width === 'number' ? newVal.width : 0;
+            const h = typeof newVal.height === 'number' ? newVal.height : 0;
+            if (w > 0 && Math.abs(w - this.morphMeasuredW) >= 0.5) {
+              this.morphMeasuredW = w;
+            }
+            if (h > 0 && Math.abs(h - this.morphMeasuredH) >= 0.5) {
+              this.morphMeasuredH = h;
+            }
+          })
+          .onTouch((event: TouchEvent): void => {
+            this.handleMorphBarTouch(event);
           })
         }
-        .width('100%')
-        .padding({ top: this.env.safeTop + 8, left: 8, right: 8 })
-        .alignItems(HorizontalAlign.Center)
-        .hitTestBehavior(HitTestMode.None)
       }
 
       // Top-level floating capsule toolbar (standalone Rotate button wired to onToggleOrientation)
-      if (!this.inputBarOpen && !this.kbmEditorOpen && !this.gamepadEditing) {
+      if (!this.inputBarOpen && !this.previewMorphBar && !this.kbmEditorOpen && !this.gamepadEditing) {
         FullscreenToolbar({
           touchMode: this.store.touchMode,
           zoomScale: this.zoomScale,
@@ -2601,9 +3549,10 @@ export struct FullscreenScreen {
           virtualGamepadOpen: this.store.virtualGamepadOpen,
           virtualKbmOpen: this.store.virtualKbmOpen,
           menuExpanded: this.menuExpanded,
-          gamepadPageActive: this.menuExpanded && this.controlCenterInitialPage === ControlCenterPage.Gamepad,
-          kbmPageActive: this.menuExpanded && this.controlCenterInitialPage === ControlCenterPage.KeyboardMouse,
+          gamepadPageActive: this.menuExpanded && this.controlCenterPage === ControlCenterPage.Gamepad,
+          kbmPageActive: this.menuExpanded && this.controlCenterPage === ControlCenterPage.KeyboardMouse,
           edgeAutoHide: this.edgeAutoHide,
+          capsuleScale: capsuleSizeScale(this.store.feedbackPrefs.capsuleSize),
           dimTrigger: this.capsuleDimTrigger,
           backdrop: this.activeBackdrop,
           onBack: (): void => {
@@ -2636,24 +3585,24 @@ export struct FullscreenScreen {
             this.toggleKeyboardFromToolbar();
           },
           onToggleGamepad: (): void => {
-            const active = this.menuExpanded && this.controlCenterInitialPage === ControlCenterPage.Gamepad;
+            const active = this.menuExpanded && this.controlCenterPage === ControlCenterPage.Gamepad;
             if (active) {
               this.menuExpanded = false;
             } else {
               this.gamepadEditing = false;
               this.kbmEditorOpen = false;
-              this.controlCenterInitialPage = ControlCenterPage.Gamepad;
+              this.setControlCenterPage(ControlCenterPage.Gamepad);
               this.menuExpanded = true;
             }
           },
           onToggleKbm: (): void => {
-            const active = this.menuExpanded && this.controlCenterInitialPage === ControlCenterPage.KeyboardMouse;
+            const active = this.menuExpanded && this.controlCenterPage === ControlCenterPage.KeyboardMouse;
             if (active) {
               this.menuExpanded = false;
             } else {
               this.gamepadEditing = false;
               this.kbmEditorOpen = false;
-              this.controlCenterInitialPage = ControlCenterPage.KeyboardMouse;
+              this.setControlCenterPage(ControlCenterPage.KeyboardMouse);
               this.menuExpanded = true;
             }
           },
@@ -2661,7 +3610,7 @@ export struct FullscreenScreen {
             this.onToggleOrientation();
           },
           onToggleMenu: (): void => {
-            this.controlCenterInitialPage = ControlCenterPage.Root;
+            this.setControlCenterPage(ControlCenterPage.Root);
             this.menuExpanded = !this.menuExpanded;
           },
           onCapsuleRectChange: (x: number, y: number, w: number, h: number): void => {
@@ -2691,54 +3640,43 @@ export struct FullscreenScreen {
         .hitTestBehavior(HitTestMode.None)
       }
 
-      // Status / lock / reconnect overlay
-      FullscreenStatusOverlay({
-        phase: this.store.sessionPhase,
-        errorMessage: this.store.sessionMessage,
-        macPermissionMessage: this.store.hintCode === HINT_MAC_PERMISSION ? this.store.hintMessage : '',
-        noDisplay: this.noDisplayActive,
-        vdriverStatus: this.store.vdriverStatus,
-        vdriverError: this.store.vdriverError,
-        hostMac: this.store.hostMac,
-        hostLocked: this.store.remoteLocked && !this.lockBannerDismissed,
-        canUnlock: this.store.remoteCanUnlock,
-        canVaultUnlock: this.store.remoteCanUnlock &&
-          this.store.activeDevice !== null &&
-          this.store.unlockVaultMeta.has(this.store.activeDevice.id),
-        hideBottomBanners: this.pcKeyboardOpen || this.isImeActive || this.isSheetCoveringDesktop,
-        backdrop: this.activeBackdrop,
-        onReconnect: (): void => {
-          if (this.store.activeDevice !== null) {
-            this.store.connectDevice(this.store.activeDevice);
+      // Non-blocking elevated / UAC top pill (video & input stay active)
+      if (this.isConnected &&
+        this.store.hintCode === HINT_ELEVATED &&
+        this.store.hintMessage.length > 0 &&
+        !this.kbmEditorOpen &&
+        !this.gamepadEditing &&
+        !this.menuExpanded &&
+        !this.inputBarOpen) {
+        Row() {
+          Row({ space: 8 }) {
+            Text(this.store.hintMessage)
+              .fontColor('#FFFFD480')
+              .fontSize(12)
+              .lineHeight(16)
+              .fontWeight(FontWeight.Medium)
+              .textAlign(TextAlign.Center)
+              .hitTestBehavior(HitTestMode.None)
           }
-        },
-        onReturnHub: (): void => {
-          this.onExitToHub();
-        },
-        onInstallVirtualDriver: (): void => {
-          this.store.installVirtualDisplayDriver();
-        },
-        onCreateVirtualDisplay: (): void => {
-          this.store.openCreateDisplay(true);
-        },
-        onDismissLockBanner: (): void => { this.lockBannerDismissed = true; },
-        onUnlockWithVault: (): void => {
-          if (this.store.activeDevice !== null) {
-            this.store.unlockWithVault(this.store.activeDevice.id).catch((): void => {});
-          }
-        },
-        onOpenUnlockDialog: (): void => {
-          this.menuExpanded = false;
-          this.unlockPassword = '';
-          this.unlockDialogOpen = true;
-        },
-        onHaptic: (): void => this.playUiHaptic(),
-      })
+          .constraintSize({ maxWidth: 460 })
+          .padding({ left: 14, right: 14, top: 7, bottom: 7 })
+          .borderRadius(999)
+          .backgroundColor('#D91A1610')
+          .border({ width: 0.75, color: '#80FFC865', radius: 999 })
+          .hitTestBehavior(HitTestMode.None)
+        }
+        .width('100%')
+        .justifyContent(FlexAlign.Center)
+        .padding({ top: this.env.safeTop + 56, left: 16, right: 16 })
+        .hitTestBehavior(HitTestMode.None)
+      }
 
       // Fullscreen Control Center drawer
-      FullscreenControlCenter({
-        visible: this.menuExpanded,
-        initialPage: this.controlCenterInitialPage,
+      Stack() {
+        FullscreenControlCenter({
+          visible: this.menuExpanded,
+          page: this.controlCenterPage,
+          onPageChange: (next: ControlCenterPage): void => this.setControlCenterPage(next),
         backdrop: this.activeBackdrop,
         deviceName: this.store.activeDevice !== null ? this.store.activeDevice.name : '',
         vpnDegraded: this.store.proxyVpnActive,
@@ -2760,6 +3698,7 @@ export struct FullscreenScreen {
         quality: this.store.quality,
         audio: this.store.audio,
         privacyScreen: this.store.privacyScreen,
+        privacyPhysical: this.store.privacyPhysical,
         privacyAllowed: this.store.privacyAllowed,
         pendingPrivacy: this.store.pendingPrivacy,
         privacyNotice: this.store.privacyNotice,
@@ -2850,6 +3789,7 @@ export struct FullscreenScreen {
         onOpenUnlockDialog: (): void => {
           this.menuExpanded = false;
           this.unlockPassword = '';
+          this.unlockSaveSecret = false;
           this.unlockDialogOpen = true;
         },
         onSendCtrlAltDel: (): void => {
@@ -2873,6 +3813,12 @@ export struct FullscreenScreen {
             this.store.pickAndSendFiles(this.store.activeDevice.id).catch((): void => {});
           }
         },
+        onOpenFileFolder: (): void => {
+          this.store.openReceiveFolder();
+        },
+        onOpenRemoteFileFolder: (): void => {
+          this.store.openRemoteFileTransferDir();
+        },
         onCancelFileTransfer: (jobId: string): void => {
           this.store.cancelFileTransfer(jobId);
         },
@@ -2883,14 +3829,8 @@ export struct FullscreenScreen {
           this.store.dismissFileTransfer(jobId);
         },
         onCaptureMouse: (): void => {
+          this.pendingManualMouseCapture = true;
           this.menuExpanded = false;
-          if (this.gameMouse !== null) {
-            this.gameMouse.start((): void => {
-              this.store.showToast(this.strings.isEn
-                ? 'Game mouse capture is unavailable on this device'
-                : '当前设备暂不支持游戏鼠标独占捕获');
-            });
-          }
         },
         onUpdateFeedbackPrefs: (next: FeedbackPrefs): void => {
           this.store.updateFeedbackPrefs(next);
@@ -2995,13 +3935,18 @@ export struct FullscreenScreen {
         },
         onHaptic: (): void => this.playUiHaptic(),
       })
+      }
+      .width('100%')
+      .height('100%')
+      .opacity(this.previewMorphBar ? 0.16 : 1)
+      .hitTestBehavior(HitTestMode.None)
 
       // Virtual KBM first-time anti-cheat risk notice dialog
       if (this.kbmRiskDialogOpen) {
         this.buildKbmRiskNoticeDialog()
       }
 
-      if (this.unlockDialogOpen && this.store.remoteLocked) {
+      if (this.lockOverlayVisible) {
         this.buildUnlockDialog()
       }
 

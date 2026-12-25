@@ -1,12 +1,20 @@
 import { common } from '@kit.AbilityKit';
 import { preferences } from '@kit.ArkData';
+import { curves } from '@kit.ArkUI';
 import { TouchMode } from '../model/Models';
+import { getPrefsStoreSync } from '../state/AppPrefs';
 import { windowEnv, WindowEnvStore } from '../state/WindowEnvStore';
 import { RcStrings, stringsFor } from './AppStrings';
-import { FloatingGlass, RcMediaIcons, RcSymbols } from './DesignSystem';
-import { GlassBackdrop } from './GlassBackdrop';
+import { BackArrowIcon, RcMediaIcons, RcSymbols } from './DesignSystem';
+import { GlassBackdrop, GlassRimStroke } from './GlassBackdrop';
 import { MotionParams, SCALE_PRESS_BUTTON } from './Motion';
-import { DarkRcPalette, RcRadii } from './Theme';
+import {
+  argbToCssRgba,
+  DarkRcPalette,
+  RcRadii,
+  scaleGlassBlurRadius,
+  scaleGlassGradientStops,
+} from './Theme';
 
 export enum CapsuleShape {
   Horizontal = 'Horizontal',
@@ -26,7 +34,13 @@ export interface CapsuleLayoutState {
   readonly edge: CapsuleEdge;
   readonly fracX: number;
   readonly fracY: number;
-  readonly hidden: boolean;
+}
+
+interface EdgeTabRect {
+  readonly x: number;
+  readonly y: number;
+  readonly w: number;
+  readonly h: number;
 }
 
 const CAPSULE_PREF_NAME: string = 'rc_fullscreen_capsule_v2';
@@ -35,12 +49,84 @@ const KEY_LANDSCAPE: string = 'capsule_landscape';
 const KEY_EDGE_AUTO_HIDE: string = 'capsule_edge_auto_hide';
 
 const DRAG_SLOP_VP: number = 8;
-const EDGE_MARGIN_VP: number = 10;
-const DOCK_PREVIEW_THICKNESS_VP: number = 4;
+const LONG_PRESS_DRAG_MS: number = 350;
+const SIDE_EDGE_PAD_VP: number = 2;
+const TOP_EDGE_MIN_VP: number = 3;
+const BOTTOM_EDGE_MIN_VP: number = 4;
+const DOCK_PREVIEW_THICKNESS_VP: number = 3.5;
 const DOCK_PREVIEW_LENGTH_VP: number = 128;
-const SNAP_EDGE_THRESHOLD_VP: number = 56;
+const DOCK_PREVIEW_INSET_VP: number = 3;
+const TOP_BOTTOM_BAND_VP: number = 22;
+const TOP_BOTTOM_CAP_PROXIMITY_VP: number = 10;
+const SIDE_VERTICAL_GUARD_VP: number = 36;
+const SIDE_FINGER_THRESHOLD_VP: number = 48;
+const SIDE_CAP_PROXIMITY_VP: number = 14;
 const IDLE_DIM_DELAY_MS: number = 3500;
-const HIDE_OVERSHOOT_VP: number = 38;
+const EDGE_TAB_DIM_DELAY_MS: number = 1400;
+
+// Android capsule's dark obsidian frosted glass (Air live-backdrop vs Fallback).
+const CAPSULE_AIR_FILL: Array<[string, number]> = [
+  ['#8F1A1E2A', 0.0],
+  ['#9E121620', 0.48],
+  ['#AB0C1018', 1.0],
+];
+const CAPSULE_FALLBACK_FILL: Array<[string, number]> = [
+  ['#B81A1E2A', 0.0],
+  ['#C4121620', 0.48],
+  ['#CC0C1018', 1.0],
+];
+const CAPSULE_TOP_SHEEN_STOPS: Array<[string, number]> = [
+  ['#1FFFFFFF', 0.0],
+  ['#08FFFFFF', 0.34],
+  ['#00FFFFFF', 0.56],
+  ['#10FFFFFF', 1.0],
+];
+const CAPSULE_SPECULAR_RIM_STOPS: Array<[number, string]> = [
+  [0.0, '#66FFFFFF'],
+  [0.34, '#20FFFFFF'],
+  [0.64, '#0FFFFFFF'],
+  [1.0, '#3DFFFFFF'],
+];
+const CAPSULE_DRAG_RIM_STOPS: Array<[number, string]> = [
+  [0.0, '#7AFFFFFF'],
+  [1.0, '#2EFFFFFF'],
+];
+const CAPSULE_INNER_MENISCUS_STOPS: Array<[number, string]> = [
+  [0.0, '#33FFFFFF'],
+  [0.22, '#00FFFFFF'],
+  [0.78, '#00FFFFFF'],
+  [1.0, '#14FFFFFF'],
+];
+const CAPSULE_LENS_FILL: Array<[string, number]> = [
+  ['#47FFFFFF', 0.0],
+  ['#26FFFFFF', 0.55],
+  ['#1CFFFFFF', 1.0],
+];
+const CAPSULE_LENS_ACCENT_GLOW: Array<[string, number]> = [
+  ['#384DA3FF', 0.0],
+  ['#2B0A84FF', 1.0],
+];
+const CAPSULE_LENS_RIM_STOPS: Array<[number, string]> = [
+  [0.0, '#C2FFFFFF'],
+  [0.42, '#5278BCFF'],
+  [1.0, '#3BFFFFFF'],
+];
+const DOCK_PREVIEW_GRADIENT: Array<[string, number]> = [
+  ['#28FFFFFF', 0.0],
+  ['#70FFFFFF', 0.5],
+  ['#28FFFFFF', 1.0],
+];
+const DOCK_PREVIEW_BACKING: string = '#3D1C1C1E';
+const DOCK_PREVIEW_RIM: string = '#80FFFFFF';
+const CAPSULE_IDLE_INK: string = '#E8FFFFFF';
+const CAPSULE_ACTIVE_INK: string = '#FF66B5FF';
+const CAPSULE_ZOOM_TEXT_INK: string = '#FFFFFFFF';
+const CAPSULE_SEP_COLOR: string = '#3DFFFFFF';
+const CAPSULE_DIMMED_RIM: string = '#22FFFFFF';
+const CAPSULE_DIMMED_ALPHA: number = 0.78;
+const EDGE_GRABBER_BG: string = '#99161922';
+const EDGE_GRABBER_RIM: string = '#38FFFFFF';
+const EDGE_GRABBER_CORE: string = '#D9F2F2F7';
 
 function clampNumber(value: number, min: number, max: number): number {
   if (value < min) {
@@ -52,6 +138,36 @@ function clampNumber(value: number, min: number, max: number): number {
   return value;
 }
 
+function traceCapsuleRoundedRect(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  radius: number,
+): void {
+  const r: number = Math.max(0, Math.min(radius, Math.min(w, h) / 2));
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.lineTo(x + w - r, y);
+  if (r > 0) {
+    ctx.arc(x + w - r, y + r, r, -Math.PI / 2, 0, false);
+  }
+  ctx.lineTo(x + w, y + h - r);
+  if (r > 0) {
+    ctx.arc(x + w - r, y + h - r, r, 0, Math.PI / 2, false);
+  }
+  ctx.lineTo(x + r, y + h);
+  if (r > 0) {
+    ctx.arc(x + r, y + h - r, r, Math.PI / 2, Math.PI, false);
+  }
+  ctx.lineTo(x, y + r);
+  if (r > 0) {
+    ctx.arc(x + r, y + r, r, Math.PI, Math.PI * 1.5, false);
+  }
+  ctx.closePath();
+}
+
 export class CapsuleLayoutStore {
   static defaultState(landscape: boolean = false): CapsuleLayoutState {
     if (landscape) {
@@ -60,7 +176,6 @@ export class CapsuleLayoutStore {
         edge: CapsuleEdge.Left,
         fracX: 0.0,
         fracY: 0.5,
-        hidden: false,
       };
     }
     return {
@@ -68,7 +183,6 @@ export class CapsuleLayoutStore {
       edge: CapsuleEdge.Bottom,
       fracX: 0.5,
       fracY: 1.0,
-      hidden: false,
     };
   }
 
@@ -77,7 +191,7 @@ export class CapsuleLayoutStore {
       return null;
     }
     try {
-      return preferences.getPreferencesSync(context, { name: CAPSULE_PREF_NAME });
+      return getPrefsStoreSync(context, CAPSULE_PREF_NAME);
     } catch {
       return null;
     }
@@ -111,13 +225,11 @@ export class CapsuleLayoutStore {
       }
       const fx: number = Number(parts[2]);
       const fy: number = Number(parts[3]);
-      const hidden: boolean = parts.length >= 5 && parts[4] === '1';
       return {
         shape: shape,
         edge: edge,
         fracX: Number.isFinite(fx) ? clampNumber(fx, 0, 1) : 0.5,
         fracY: Number.isFinite(fy) ? clampNumber(fy, 0, 1) : 0.0,
-        hidden: hidden,
       };
     } catch {
       return fallback;
@@ -131,7 +243,7 @@ export class CapsuleLayoutStore {
     }
     try {
       const encoded: string =
-        `${state.shape},${state.edge},${state.fracX.toFixed(4)},${state.fracY.toFixed(4)},${state.hidden ? '1' : '0'}`;
+        `${state.shape},${state.edge},${state.fracX.toFixed(4)},${state.fracY.toFixed(4)}`;
       prefs.putSync(landscape ? KEY_LANDSCAPE : KEY_PORTRAIT, encoded);
       prefs.flush();
     } catch {
@@ -142,12 +254,12 @@ export class CapsuleLayoutStore {
   static loadEdgeAutoHide(context: common.Context | undefined): boolean {
     const prefs = CapsuleLayoutStore.getPrefs(context);
     if (prefs === null) {
-      return true;
+      return false;
     }
     try {
-      return prefs.getSync(KEY_EDGE_AUTO_HIDE, true) as boolean;
+      return prefs.getSync(KEY_EDGE_AUTO_HIDE, false) as boolean;
     } catch {
-      return true;
+      return false;
     }
   }
 
@@ -165,10 +277,209 @@ export class CapsuleLayoutStore {
   }
 }
 
+/**
+ * Non-interactive Canvas layer for the capsule's 4-stop diagonal specular rim,
+ * brighter vertical dragging rim, 1vp inset inner meniscus, and dimmed 0.65vp rim.
+ * Matches Android FullscreenToolbar.kt:844-895.
+ */
+@ComponentV2
+struct CapsuleRimCanvas {
+  @Param rimW: number = 0;
+  @Param rimH: number = 0;
+  @Param dimmed: boolean = false;
+  @Param dragging: boolean = false;
+
+  private settings: RenderingContextSettings = new RenderingContextSettings(true);
+  private ctx: CanvasRenderingContext2D = new CanvasRenderingContext2D(this.settings);
+  private ready: boolean = false;
+
+  @Monitor('rimW', 'rimH', 'dimmed', 'dragging')
+  onVisualChange(): void {
+    this.draw();
+  }
+
+  private draw(): void {
+    if (!this.ready) {
+      return;
+    }
+    const w: number = this.ctx.width;
+    const h: number = this.ctx.height;
+    if (w <= 0 || h <= 0) {
+      return;
+    }
+    const ctx: CanvasRenderingContext2D = this.ctx;
+    ctx.clearRect(0, 0, w, h);
+    const minDim: number = Math.min(w, h);
+
+    if (this.dimmed && !this.dragging) {
+      const quietW: number = 0.65;
+      const halfW: number = quietW * 0.5;
+      const r: number = Math.max(0, minDim * 0.5 - halfW);
+      traceCapsuleRoundedRect(ctx, halfW, halfW, Math.max(0, w - quietW), Math.max(0, h - quietW), r);
+      ctx.strokeStyle = argbToCssRgba(CAPSULE_DIMMED_RIM);
+      ctx.lineWidth = quietW;
+      ctx.stroke();
+      return;
+    }
+
+    // 1. 1vp inset inner meniscus highlight
+    const inset: number = 1.0;
+    const innerR: number = Math.max(0, minDim * 0.5 - inset);
+    const meniscusGrad: CanvasGradient = ctx.createLinearGradient(0, 0, 0, h);
+    for (let i = 0; i < CAPSULE_INNER_MENISCUS_STOPS.length; i++) {
+      meniscusGrad.addColorStop(
+        CAPSULE_INNER_MENISCUS_STOPS[i][0],
+        argbToCssRgba(CAPSULE_INNER_MENISCUS_STOPS[i][1]),
+      );
+    }
+    traceCapsuleRoundedRect(ctx, inset, inset, Math.max(0, w - inset * 2), Math.max(0, h - inset * 2), innerR);
+    ctx.strokeStyle = meniscusGrad;
+    ctx.lineWidth = 1.0;
+    ctx.stroke();
+
+    // 2. Outer 1vp specular rim (brighter vertical drag rim when dragging, 4-stop diagonal otherwise)
+    const activeW: number = 1.0;
+    const halfW: number = activeW * 0.5;
+    const outerR: number = Math.max(0, minDim * 0.5 - halfW);
+    const rimGrad: CanvasGradient = this.dragging
+      ? ctx.createLinearGradient(0, 0, 0, h)
+      : ctx.createLinearGradient(0, 0, w, h);
+    const rimStops: Array<[number, string]> = this.dragging ? CAPSULE_DRAG_RIM_STOPS : CAPSULE_SPECULAR_RIM_STOPS;
+    for (let i = 0; i < rimStops.length; i++) {
+      rimGrad.addColorStop(rimStops[i][0], argbToCssRgba(rimStops[i][1]));
+    }
+    traceCapsuleRoundedRect(ctx, halfW, halfW, Math.max(0, w - activeW), Math.max(0, h - activeW), outerR);
+    ctx.strokeStyle = rimGrad;
+    ctx.lineWidth = activeW;
+    ctx.stroke();
+  }
+
+  build() {
+    Canvas(this.ctx)
+      .width(this.rimW)
+      .height(this.rimH)
+      .hitTestBehavior(HitTestMode.None)
+      .focusable(false)
+      .onReady(() => {
+        this.ready = true;
+        this.draw();
+      })
+      .onAreaChange(() => {
+        this.draw();
+      })
+  }
+}
+
+@ComponentV2
+struct VirtualKbmIconGlyph {
+  @Param iconSize: number = 15;
+  @Param color: string = CAPSULE_IDLE_INK;
+
+  build() {
+    SymbolGlyph($r('sys.symbol.keymouse_sharing'))
+      .fontSize(this.iconSize)
+      .fontColor([this.color])
+      .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+      .hitTestBehavior(HitTestMode.None)
+      .focusable(false)
+  }
+}
+
+/**
+ * Translucent Liquid Lens zoom reset pill matching Android `FullscreenToolbar.kt:968-1001`.
+ */
+@ComponentV2
+struct CapsuleZoomResetPill {
+  @Param label: string = '1.0×';
+  @Param pillHeight: number = 24;
+  @Param hPad: number = 7;
+  @Param fontSize: number = 10.5;
+  @Param accessibilityLabel: string = '';
+  @Param suppressClick: () => boolean = (): boolean => false;
+  @Event onAction: () => void = () => {};
+  @Event onHaptic: () => void = () => {};
+
+  @Local private pressed: boolean = false;
+  @Local private pillW: number = 0;
+  @Local private pillH: number = 0;
+
+  build() {
+    Stack({ alignContent: Alignment.Center }) {
+      if (this.pillW > 0 && this.pillH > 0) {
+        Column()
+          .width(this.pillW)
+          .height(this.pillH)
+          .borderRadius(RcRadii.pill)
+          .linearGradient({
+            angle: 180,
+            colors: CAPSULE_LENS_ACCENT_GLOW,
+          })
+          .hitTestBehavior(HitTestMode.None)
+          .focusable(false)
+      }
+
+      Text(this.label)
+        .fontSize(this.fontSize)
+        .fontWeight(FontWeight.Bold)
+        .fontColor(CAPSULE_ZOOM_TEXT_INK)
+        .maxLines(1)
+        .padding({ left: this.hPad, right: this.hPad })
+
+      if (this.pillW > 0 && this.pillH > 0) {
+        GlassRimStroke({
+          strokeW: this.pillW,
+          strokeH: this.pillH,
+          cornerRadius: this.pillH * 0.5,
+          strokeWidth: 0.9,
+          stops: CAPSULE_LENS_RIM_STOPS,
+        })
+      }
+    }
+    .height(this.pillHeight)
+    .borderRadius(RcRadii.pill)
+    .clip(true)
+    .linearGradient({
+      angle: 180,
+      colors: CAPSULE_LENS_FILL,
+    })
+    .scale({
+      x: this.pressed ? SCALE_PRESS_BUTTON : 1.0,
+      y: this.pressed ? SCALE_PRESS_BUTTON : 1.0,
+    })
+    .animation(MotionParams.liquidPress(this.pressed))
+    .accessibilityText(this.accessibilityLabel)
+    .onAreaChange((_oldArea: Area, newArea: Area) => {
+      const w: number = typeof newArea.width === 'number' ? newArea.width : 0;
+      const h: number = typeof newArea.height === 'number' ? newArea.height : 0;
+      if (w > 0 && h > 0 && (Math.abs(w - this.pillW) > 0.5 || Math.abs(h - this.pillH) > 0.5)) {
+        this.pillW = w;
+        this.pillH = h;
+      }
+    })
+    .onTouch((event: TouchEvent) => {
+      if (event.type === TouchType.Down) {
+        this.pressed = true;
+      } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+        this.pressed = false;
+      }
+    })
+    .onClick(() => {
+      if (this.suppressClick()) {
+        return;
+      }
+      this.onHaptic();
+      this.onAction();
+    })
+  }
+}
+
 @ComponentV2
 struct CapsuleIconButton {
   @Param symbol: Resource = RcSymbols.MORE;
   @Param mediaIcon: Resource | undefined = undefined;
+  @Param useVirtualKbmIcon: boolean = false;
+  @Param useBackArrow: boolean = false;
+  @Param buttonSize: number = 26;
   @Param iconSize: number = 15;
   @Param active: boolean = false;
   @Param showDotBadge: boolean = false;
@@ -181,32 +492,90 @@ struct CapsuleIconButton {
 
   build() {
     Stack({ alignContent: Alignment.Center }) {
-      if (this.mediaIcon !== undefined) {
+      // Dual-layer circular Liquid Lens highlight + 0.9vp gradient rim (no dark drop shadow)
+      Stack({ alignContent: Alignment.Center }) {
+        Column()
+          .width(this.buttonSize)
+          .height(this.buttonSize)
+          .borderRadius(RcRadii.pill)
+          .linearGradient({
+            angle: 180,
+            colors: CAPSULE_LENS_FILL,
+          })
+          .hitTestBehavior(HitTestMode.None)
+          .focusable(false)
+
+        Column()
+          .width(this.buttonSize)
+          .height(this.buttonSize)
+          .borderRadius(RcRadii.pill)
+          .linearGradient({
+            angle: 180,
+            colors: CAPSULE_LENS_ACCENT_GLOW,
+          })
+          .hitTestBehavior(HitTestMode.None)
+          .focusable(false)
+
+        GlassRimStroke({
+          strokeW: this.buttonSize,
+          strokeH: this.buttonSize,
+          cornerRadius: this.buttonSize * 0.5,
+          strokeWidth: 0.9,
+          stops: CAPSULE_LENS_RIM_STOPS,
+        })
+      }
+      .width(this.buttonSize)
+      .height(this.buttonSize)
+      .borderRadius(RcRadii.pill)
+      .clip(true)
+      .opacity(this.active ? 1.0 : 0.0)
+      .scale({
+        x: this.active ? 1.0 : 0.84,
+        y: this.active ? 1.0 : 0.84,
+      })
+      .animation(MotionParams.fade(180))
+      .hitTestBehavior(HitTestMode.None)
+      .focusable(false)
+
+      if (this.useVirtualKbmIcon) {
+        VirtualKbmIconGlyph({
+          iconSize: this.iconSize,
+          color: this.active ? CAPSULE_ACTIVE_INK : CAPSULE_IDLE_INK,
+        })
+      } else if (this.useBackArrow) {
+        BackArrowIcon({ iconSize: this.iconSize, tint: CAPSULE_IDLE_INK })
+      } else if (this.mediaIcon !== undefined) {
         Image(this.mediaIcon)
           .width(this.iconSize)
           .height(this.iconSize)
           .objectFit(ImageFit.Contain)
-          .fillColor(this.active ? DarkRcPalette.onPrimary : '#F2FFFFFF')
+          .fillColor(this.active ? CAPSULE_ACTIVE_INK : CAPSULE_IDLE_INK)
           .draggable(false)
       } else {
         SymbolGlyph(this.symbol)
           .fontSize(this.iconSize)
-          .fontColor([this.active ? DarkRcPalette.onPrimary : '#F2FFFFFF'])
+          .fontWeight(this.active ? FontWeight.Medium : FontWeight.Regular)
+          .fontColor([this.active ? CAPSULE_ACTIVE_INK : CAPSULE_IDLE_INK])
           .renderingStrategy(SymbolRenderingStrategy.SINGLE)
       }
 
       if (this.showDotBadge) {
-        Circle({ width: 5, height: 5 })
+        Circle({
+          width: Math.max(4, Math.round(5 * (this.buttonSize / 26))),
+          height: Math.max(4, Math.round(5 * (this.buttonSize / 26))),
+        })
           .fill(DarkRcPalette.warn)
-          .position({ x: 18, y: 3 })
+          .position({
+            x: Math.round(this.buttonSize * 0.69),
+            y: Math.round(this.buttonSize * 0.12),
+          })
           .hitTestBehavior(HitTestMode.None)
       }
     }
-    .width(26)
-    .height(26)
+    .width(this.buttonSize)
+    .height(this.buttonSize)
     .borderRadius(RcRadii.pill)
     .clip(true)
-    .backgroundColor(this.active ? '#F2FFFFFF' : '#00000000')
     .scale({
       x: this.pressed ? SCALE_PRESS_BUTTON : 1.0,
       y: this.pressed ? SCALE_PRESS_BUTTON : 1.0,
@@ -235,9 +604,8 @@ struct CapsuleIconButton {
  *
  * - Keeps a standalone top-level Rotate Screen button directly on the capsule.
  * - Outer container uses `HitTestMode.None` so empty areas pass through while the capsule consumes touches.
- * - Zero-lag drag: `.translate({ x: posX, y: posY })` is placed AFTER `.animation(...)`,
- *   snapping to the nearest edge on release with `this.getUIContext().animateTo(MotionParams.capsuleSnap())`.
- * - Tracks pressing pointer ID and suppresses button clicks via `wasDraggingThisGesture` (no `setTimeout` hack).
+ * - Long-press (350ms stationary hold) initiates zero-lag drag; sloppy taps on buttons never trigger drag.
+ * - Snaps to the nearest bezel on release with `this.getUIContext().animateTo(MotionParams.capsuleSnap())`.
  */
 @ComponentV2
 export struct FullscreenToolbar {
@@ -247,10 +615,14 @@ export struct FullscreenToolbar {
   @Param hasUnsentDraft: boolean = false;
   @Param virtualGamepadOpen: boolean = false;
   @Param virtualKbmOpen: boolean = false;
+  @Param hostMac: boolean = false;
   @Param menuExpanded: boolean = false;
   @Param gamepadPageActive: boolean = false;
   @Param kbmPageActive: boolean = false;
-  @Param edgeAutoHide: boolean = true;
+  @Param edgeAutoHide: boolean = false;
+  @Param capsuleScale: number = 1.0;
+  @Param glassBlur: number | undefined = undefined;
+  @Param glassTranslucency: number | undefined = undefined;
   @Param dimTrigger: number = 0;
   @Param backdrop: GlassBackdrop | undefined = undefined;
 
@@ -269,10 +641,14 @@ export struct FullscreenToolbar {
   @Local private posY: number = 0;
   @Local private shape: CapsuleShape = CapsuleShape.Horizontal;
   @Local private dockedEdge: CapsuleEdge = CapsuleEdge.Top;
-  @Local private edgeHidden: boolean = false;
+  @Local private lastDockedEdge: CapsuleEdge = CapsuleEdge.Top;
   @Local private dragging: boolean = false;
   @Local private previewEdge: CapsuleEdge | null = null;
   @Local private dimmed: boolean = false;
+  @Local private edgeTabDimmed: boolean = false;
+  @Local private animScale: number = 1.0;
+  @Local private sheenW: number = 0;
+  @Local private sheenH: number = 0;
 
   private readonly env: WindowEnvStore = windowEnv;
   private containerW: number = 0;
@@ -282,14 +658,19 @@ export struct FullscreenToolbar {
   private positionedOnce: boolean = false;
   private lastLandscape: boolean = false;
 
-  // Pointer-ID tracked drag state (zero-lag, zero setTimeout click hacks)
+  // Pointer-ID tracked 350ms long-press drag state
   private activePointerId: number = -1;
   private downWindowX: number = 0;
   private downWindowY: number = 0;
+  private lastWindowX: number = 0;
+  private lastWindowY: number = 0;
   private startPosX: number = 0;
   private startPosY: number = 0;
   private wasDraggingThisGesture: boolean = false;
+  private longPressAborted: boolean = false;
+  private longPressTimerId: number = -1;
   private dimTimerId: number = -1;
+  private edgeTabDimTimerId: number = -1;
 
   @Computed
   get strings(): RcStrings {
@@ -307,18 +688,67 @@ export struct FullscreenToolbar {
   }
 
   @Computed
+  get activeEdge(): CapsuleEdge {
+    return this.dockedEdge !== CapsuleEdge.Free ? this.dockedEdge : this.lastDockedEdge;
+  }
+
+  @Computed
   get isCollapsedEdgeTab(): boolean {
-    if (!this.edgeAutoHide || this.dragging || this.menuExpanded || this.inputBarOpen) {
-      return false;
+    return this.edgeAutoHide &&
+      this.dockedEdge !== CapsuleEdge.Free &&
+      this.dimmed &&
+      !this.dragging &&
+      !this.menuExpanded &&
+      !this.inputBarOpen;
+  }
+
+  @Computed
+  get hasLiveBackdrop(): boolean {
+    return this.backdrop === undefined || this.backdrop.active;
+  }
+
+  @Computed
+  get effectiveGlassTranslucency(): number {
+    return this.glassTranslucency !== undefined ? this.glassTranslucency : this.env.glassTranslucency;
+  }
+
+  @Computed
+  get capsuleFillStops(): Array<[string, number]> {
+    const base: Array<[string, number]> = this.hasLiveBackdrop ? CAPSULE_AIR_FILL : CAPSULE_FALLBACK_FILL;
+    return scaleGlassGradientStops(base, this.effectiveGlassTranslucency, 0.45);
+  }
+
+  @Computed
+  get isIdleDimmed(): boolean {
+    return this.dimmed && !this.dragging && !this.menuExpanded && !this.inputBarOpen;
+  }
+
+  @Computed
+  get effectiveBlurRadius(): number {
+    if (!this.hasLiveBackdrop) {
+      return 0;
     }
-    return this.edgeHidden || (this.dimmed && this.isDockedToEdge());
+    const blur: number = this.glassBlur !== undefined ? this.glassBlur : this.env.glassBlur;
+    return Math.max(0, scaleGlassBlurRadius(12, blur));
+  }
+
+  @Monitor('capsuleScale')
+  onCapsuleScaleChanged(): void {
+    try {
+      this.getUIContext().animateTo({ curve: curves.interpolatingSpring(0, 1, 420, 33.6) }, () => {
+        this.animScale = this.capsuleScale;
+      });
+    } catch {
+      this.animScale = this.capsuleScale;
+    }
   }
 
   @Monitor('dimTrigger')
   onExternalDimTrigger(): void {
-    if (!this.menuExpanded && !this.inputBarOpen && !this.dragging && !this.edgeHidden) {
+    if (!this.menuExpanded && !this.inputBarOpen && !this.dragging) {
       this.dimmed = true;
       this.clearDimTimer();
+      this.syncEdgeTabDimTimer();
       this.emitBlockedRect();
     }
   }
@@ -328,8 +758,10 @@ export struct FullscreenToolbar {
     if (this.menuExpanded) {
       this.dimmed = false;
       this.clearDimTimer();
+      this.syncEdgeTabDimTimer();
       this.emitBlockedRect();
     } else {
+      this.syncEdgeTabDimTimer();
       this.scheduleIdleDim();
     }
   }
@@ -339,31 +771,29 @@ export struct FullscreenToolbar {
     if (this.inputBarOpen) {
       this.dimmed = false;
       this.clearDimTimer();
+      this.syncEdgeTabDimTimer();
       this.emitBlockedRect();
     } else {
+      this.syncEdgeTabDimTimer();
       this.scheduleIdleDim();
     }
   }
 
   @Monitor('edgeAutoHide')
   onEdgeAutoHideChanged(): void {
-    if (!this.edgeAutoHide) {
-      if (this.edgeHidden) {
-        this.revealFromEdge(false);
-      } else {
-        this.emitBlockedRect();
-      }
-    } else {
-      this.emitBlockedRect();
-    }
+    this.syncEdgeTabDimTimer();
+    this.emitBlockedRect();
   }
 
   aboutToAppear(): void {
+    this.animScale = this.capsuleScale;
     this.scheduleIdleDim();
   }
 
   aboutToDisappear(): void {
     this.clearDimTimer();
+    this.clearLongPressTimer();
+    this.clearEdgeTabDimTimer();
   }
 
   private clearDimTimer(): void {
@@ -373,41 +803,46 @@ export struct FullscreenToolbar {
     }
   }
 
-  private isDockedToEdge(): boolean {
-    if (this.containerW <= 0 || this.containerH <= 0) {
-      return false;
+  private clearLongPressTimer(): void {
+    if (this.longPressTimerId >= 0) {
+      clearTimeout(this.longPressTimerId);
+      this.longPressTimerId = -1;
     }
-    const minX: number = this.safeMinX();
-    const maxX: number = this.safeMaxX(this.capsuleW);
-    const minY: number = this.safeMinY();
-    const maxY: number = this.safeMaxY(this.capsuleH);
-    const tol: number = 6;
-    if (this.isVertical) {
-      if (this.dockedEdge === CapsuleEdge.Left) {
-        return this.posX <= minX + tol;
+  }
+
+  private clearEdgeTabDimTimer(): void {
+    if (this.edgeTabDimTimerId >= 0) {
+      clearTimeout(this.edgeTabDimTimerId);
+      this.edgeTabDimTimerId = -1;
+    }
+  }
+
+  private syncEdgeTabDimTimer(): void {
+    if (this.isCollapsedEdgeTab) {
+      if (!this.edgeTabDimmed && this.edgeTabDimTimerId < 0) {
+        this.edgeTabDimTimerId = setTimeout(() => {
+          this.edgeTabDimTimerId = -1;
+          if (this.isCollapsedEdgeTab) {
+            this.edgeTabDimmed = true;
+          }
+        }, EDGE_TAB_DIM_DELAY_MS);
       }
-      if (this.dockedEdge === CapsuleEdge.Right) {
-        return this.posX >= maxX - tol;
+    } else {
+      this.clearEdgeTabDimTimer();
+      if (this.edgeTabDimmed) {
+        this.edgeTabDimmed = false;
       }
-      return false;
     }
-    if (this.dockedEdge === CapsuleEdge.Top) {
-      return this.posY <= minY + tol;
-    }
-    if (this.dockedEdge === CapsuleEdge.Bottom) {
-      return this.posY >= maxY - tol;
-    }
-    return false;
   }
 
   private scheduleIdleDim(): void {
     this.clearDimTimer();
-    if (this.menuExpanded || this.inputBarOpen || this.dragging || this.edgeHidden) {
+    if (this.menuExpanded || this.inputBarOpen || this.dragging) {
       return;
     }
     this.dimTimerId = setTimeout(() => {
       this.dimTimerId = -1;
-      if (!this.menuExpanded && !this.inputBarOpen && !this.dragging && !this.edgeHidden) {
+      if (!this.menuExpanded && !this.inputBarOpen && !this.dragging) {
         try {
           this.getUIContext().animateTo(MotionParams.fade(240), () => {
             this.dimmed = true;
@@ -415,6 +850,7 @@ export struct FullscreenToolbar {
         } catch {
           this.dimmed = true;
         }
+        this.syncEdgeTabDimTimer();
         this.emitBlockedRect();
       }
     }, IDLE_DIM_DELAY_MS);
@@ -423,25 +859,26 @@ export struct FullscreenToolbar {
   private wakeCapsule(): void {
     if (this.dimmed) {
       this.dimmed = false;
+      this.syncEdgeTabDimTimer();
       this.emitBlockedRect();
     }
     this.scheduleIdleDim();
   }
 
   private safeMinX(): number {
-    return this.env.safeLeft + EDGE_MARGIN_VP;
+    return SIDE_EDGE_PAD_VP;
   }
 
   private safeMaxX(w: number): number {
-    return Math.max(this.safeMinX(), this.containerW - this.env.safeRight - EDGE_MARGIN_VP - w);
+    return Math.max(this.safeMinX(), this.containerW - SIDE_EDGE_PAD_VP - w);
   }
 
   private safeMinY(): number {
-    return this.env.safeTop + EDGE_MARGIN_VP;
+    return Math.max(this.env.safeTop, TOP_EDGE_MIN_VP);
   }
 
   private safeMaxY(h: number): number {
-    return Math.max(this.safeMinY(), this.containerH - this.env.safeBottom - EDGE_MARGIN_VP - h);
+    return Math.max(this.safeMinY(), this.containerH - Math.max(this.env.safeBottom, BOTTOM_EDGE_MIN_VP) - h);
   }
 
   private getHostContext(): common.Context | undefined {
@@ -461,7 +898,9 @@ export struct FullscreenToolbar {
     const saved: CapsuleLayoutState = CapsuleLayoutStore.load(this.getHostContext(), landscape);
     this.shape = saved.shape;
     this.dockedEdge = saved.edge;
-    this.edgeHidden = this.edgeAutoHide && saved.hidden;
+    if (saved.edge !== CapsuleEdge.Free) {
+      this.lastDockedEdge = saved.edge;
+    }
 
     const wantVertical: boolean = saved.shape === CapsuleShape.Vertical;
     if ((wantVertical && this.capsuleW > this.capsuleH) || (!wantVertical && this.capsuleH > this.capsuleW)) {
@@ -489,32 +928,59 @@ export struct FullscreenToolbar {
     this.posX = clampNumber(x, minX, maxX);
     this.posY = clampNumber(y, minY, maxY);
     this.positionedOnce = true;
+    this.syncEdgeTabDimTimer();
     this.emitBlockedRect();
+  }
+
+  private computeEdgeTabRect(): EdgeTabRect {
+    const edge: CapsuleEdge = this.activeEdge;
+    const isVertPill: boolean = edge === CapsuleEdge.Left || edge === CapsuleEdge.Right;
+    const hitLen: number = Math.max(84, this.scaled(104));
+    const hitW: number = isVertPill ? 36 : hitLen;
+    const hitH: number = isVertPill ? hitLen : 36;
+    let pillX: number = 0;
+    let pillY: number = 0;
+    if (edge === CapsuleEdge.Left) {
+      pillX = 0;
+      pillY = clampNumber(
+        this.posY + this.capsuleH * 0.5 - hitH * 0.5,
+        this.safeMinY(),
+        this.safeMaxY(hitH),
+      );
+    } else if (edge === CapsuleEdge.Right) {
+      pillX = Math.max(0, this.containerW - hitW);
+      pillY = clampNumber(
+        this.posY + this.capsuleH * 0.5 - hitH * 0.5,
+        this.safeMinY(),
+        this.safeMaxY(hitH),
+      );
+    } else if (edge === CapsuleEdge.Top) {
+      pillX = clampNumber(
+        this.posX + this.capsuleW * 0.5 - hitW * 0.5,
+        this.safeMinX(),
+        this.safeMaxX(hitW),
+      );
+      pillY = 0;
+    } else {
+      pillX = clampNumber(
+        this.posX + this.capsuleW * 0.5 - hitW * 0.5,
+        this.safeMinX(),
+        this.safeMaxX(hitW),
+      );
+      pillY = Math.max(0, this.containerH - hitH);
+    }
+    return {
+      x: pillX,
+      y: pillY,
+      w: hitW,
+      h: hitH,
+    };
   }
 
   private emitBlockedRect(): void {
     if (this.isCollapsedEdgeTab) {
-      if (this.dockedEdge === CapsuleEdge.Left || this.dockedEdge === CapsuleEdge.Right) {
-        const x: number = this.dockedEdge === CapsuleEdge.Left
-          ? this.env.safeLeft + 2
-          : Math.max(0, this.containerW - this.env.safeRight - 20);
-        const y: number = clampNumber(
-          this.posY,
-          this.safeMinY(),
-          Math.max(this.safeMinY(), this.containerH - this.env.safeBottom - 64),
-        );
-        this.onCapsuleRectChange(x, y, 18, 54);
-      } else {
-        const x: number = clampNumber(
-          this.posX,
-          this.safeMinX(),
-          Math.max(this.safeMinX(), this.containerW - this.env.safeRight - 64),
-        );
-        const y: number = this.dockedEdge === CapsuleEdge.Top
-          ? this.env.safeTop + 2
-          : Math.max(0, this.containerH - this.env.safeBottom - 20);
-        this.onCapsuleRectChange(x, y, 54, 18);
-      }
+      const rect: EdgeTabRect = this.computeEdgeTabRect();
+      this.onCapsuleRectChange(rect.x, rect.y, rect.w, rect.h);
       return;
     }
     this.onCapsuleRectChange(this.posX, this.posY, this.capsuleW, this.capsuleH);
@@ -536,43 +1002,41 @@ export struct FullscreenToolbar {
       edge: this.dockedEdge,
       fracX: fracX,
       fracY: fracY,
-      hidden: this.edgeHidden,
     });
   }
 
   private detectSnapEdge(fingerX: number, fingerY: number, capX: number, capY: number): CapsuleEdge | null {
-    const dLeft: number = Math.min(
-      Math.max(0, capX - this.env.safeLeft),
-      Math.max(0, fingerX - this.env.safeLeft),
-    );
-    const dRight: number = Math.min(
-      Math.max(0, this.containerW - this.env.safeRight - (capX + this.capsuleW)),
-      Math.max(0, this.containerW - this.env.safeRight - fingerX),
-    );
-    const dTop: number = Math.min(
-      Math.max(0, capY - this.env.safeTop),
-      Math.max(0, fingerY - this.env.safeTop),
-    );
-    const dBottom: number = Math.min(
-      Math.max(0, this.containerH - this.env.safeBottom - (capY + this.capsuleH)),
-      Math.max(0, this.containerH - this.env.safeBottom - fingerY),
-    );
+    const leftSafe: number = this.safeMinX();
+    const rightSafe: number = SIDE_EDGE_PAD_VP;
+    const topSafe: number = this.safeMinY();
+    const bottomSafe: number = Math.max(this.env.safeBottom, BOTTOM_EDGE_MIN_VP);
 
-    let best: CapsuleEdge = CapsuleEdge.Top;
-    let bestDist: number = dTop;
-    if (dBottom < bestDist) {
-      bestDist = dBottom;
-      best = CapsuleEdge.Bottom;
+    // Check Top & Bottom first when clearly at top/bottom bezel.
+    if (fingerY <= topSafe + TOP_BOTTOM_BAND_VP || capY <= topSafe + TOP_BOTTOM_CAP_PROXIMITY_VP) {
+      return CapsuleEdge.Top;
     }
-    if (dLeft < bestDist) {
-      bestDist = dLeft;
-      best = CapsuleEdge.Left;
+    if (
+      fingerY >= this.containerH - bottomSafe - TOP_BOTTOM_BAND_VP ||
+      (capY + this.capsuleH) >= this.containerH - bottomSafe - TOP_BOTTOM_CAP_PROXIMITY_VP
+    ) {
+      return CapsuleEdge.Bottom;
     }
-    if (dRight < bestDist) {
-      bestDist = dRight;
-      best = CapsuleEdge.Right;
+    // Guard Left/Right behind a 36vp vertical band from top/bottom safe edges.
+    if (
+      fingerY > topSafe + SIDE_VERTICAL_GUARD_VP &&
+      fingerY < this.containerH - bottomSafe - SIDE_VERTICAL_GUARD_VP
+    ) {
+      if (capX <= leftSafe + SIDE_CAP_PROXIMITY_VP || fingerX <= leftSafe + SIDE_FINGER_THRESHOLD_VP) {
+        return CapsuleEdge.Left;
+      }
+      if (
+        (capX + this.capsuleW) >= this.containerW - rightSafe - SIDE_CAP_PROXIMITY_VP ||
+        fingerX >= this.containerW - rightSafe - SIDE_FINGER_THRESHOLD_VP
+      ) {
+        return CapsuleEdge.Right;
+      }
     }
-    return bestDist <= SNAP_EDGE_THRESHOLD_VP ? best : null;
+    return null;
   }
 
   private hasChangedTouch(event: TouchEvent, pointerId: number): boolean {
@@ -616,10 +1080,30 @@ export struct FullscreenToolbar {
       this.activePointerId = first.id;
       this.downWindowX = first.windowX;
       this.downWindowY = first.windowY;
+      this.lastWindowX = first.windowX;
+      this.lastWindowY = first.windowY;
       this.startPosX = this.posX;
       this.startPosY = this.posY;
       this.wasDraggingThisGesture = false;
+      this.longPressAborted = false;
       this.wakeCapsule();
+      this.clearLongPressTimer();
+      const pointerId: number = first.id;
+      this.longPressTimerId = setTimeout(() => {
+        this.longPressTimerId = -1;
+        if (this.activePointerId !== pointerId || this.longPressAborted || this.dragging) {
+          return;
+        }
+        this.downWindowX = this.lastWindowX;
+        this.downWindowY = this.lastWindowY;
+        this.startPosX = clampNumber(this.posX, this.safeMinX(), this.safeMaxX(this.capsuleW));
+        this.startPosY = clampNumber(this.posY, this.safeMinY(), this.safeMaxY(this.capsuleH));
+        this.dragging = true;
+        this.wasDraggingThisGesture = true;
+        this.previewEdge = null;
+        this.clearDimTimer();
+        this.onHaptic();
+      }, LONG_PRESS_DRAG_MS);
       return;
     }
 
@@ -632,30 +1116,34 @@ export struct FullscreenToolbar {
       if (pt === null) {
         return;
       }
+      this.lastWindowX = pt.windowX;
+      this.lastWindowY = pt.windowY;
+      if (!this.dragging) {
+        if (!this.longPressAborted) {
+          const dxPre: number = pt.windowX - this.downWindowX;
+          const dyPre: number = pt.windowY - this.downWindowY;
+          if (Math.hypot(dxPre, dyPre) > DRAG_SLOP_VP) {
+            this.longPressAborted = true;
+            this.clearLongPressTimer();
+          }
+        }
+        return;
+      }
       const dx: number = pt.windowX - this.downWindowX;
       const dy: number = pt.windowY - this.downWindowY;
-      if (!this.dragging && Math.hypot(dx, dy) > DRAG_SLOP_VP) {
-        this.dragging = true;
-        this.wasDraggingThisGesture = true;
-        this.clearDimTimer();
+      const rawX: number = this.startPosX + dx;
+      const rawY: number = this.startPosY + dy;
+      const minX: number = this.safeMinX();
+      const maxX: number = this.safeMaxX(this.capsuleW);
+      const minY: number = this.safeMinY();
+      const maxY: number = this.safeMaxY(this.capsuleH);
+      this.posX = clampNumber(rawX, minX, maxX);
+      this.posY = clampNumber(rawY, minY, maxY);
+      const nextPreview: CapsuleEdge | null = this.detectSnapEdge(pt.windowX, pt.windowY, this.posX, this.posY);
+      if (nextPreview !== null && nextPreview !== this.previewEdge) {
         this.onHaptic();
       }
-      if (this.dragging) {
-        const rawX: number = this.startPosX + dx;
-        const rawY: number = this.startPosY + dy;
-        const overshoot: number = this.edgeAutoHide ? (HIDE_OVERSHOOT_VP + 12) : 0;
-        const minX: number = this.safeMinX() - overshoot;
-        const maxX: number = this.safeMaxX(this.capsuleW) + overshoot;
-        const minY: number = this.safeMinY() - overshoot;
-        const maxY: number = this.safeMaxY(this.capsuleH) + overshoot;
-        this.posX = clampNumber(rawX, minX, maxX);
-        this.posY = clampNumber(rawY, minY, maxY);
-        const nextPreview: CapsuleEdge | null = this.detectSnapEdge(pt.windowX, pt.windowY, this.posX, this.posY);
-        if (nextPreview !== null && nextPreview !== this.previewEdge) {
-          this.onHaptic();
-        }
-        this.previewEdge = nextPreview;
-      }
+      this.previewEdge = nextPreview;
       return;
     }
 
@@ -663,6 +1151,8 @@ export struct FullscreenToolbar {
       if (event.type === TouchType.Up && !this.hasChangedTouch(event, this.activePointerId)) {
         return;
       }
+      this.clearLongPressTimer();
+      this.longPressAborted = false;
       const wasDragging: boolean = this.dragging;
       const snapEdge: CapsuleEdge | null = this.previewEdge;
       this.activePointerId = -1;
@@ -686,19 +1176,6 @@ export struct FullscreenToolbar {
     const targetW: number = shapeChanged ? this.capsuleH : this.capsuleW;
     const targetH: number = shapeChanged ? this.capsuleW : this.capsuleH;
 
-    const curMinX: number = this.safeMinX();
-    const curMaxX: number = this.safeMaxX(this.capsuleW);
-    const curMinY: number = this.safeMinY();
-    const curMaxY: number = this.safeMaxY(this.capsuleH);
-
-    // Detect intentional push past bezel to tuck into edge tab (only when edgeAutoHide is enabled)
-    const shouldHide: boolean = this.edgeAutoHide && edge !== null && (
-      (edge === CapsuleEdge.Left && this.posX < curMinX - HIDE_OVERSHOOT_VP) ||
-      (edge === CapsuleEdge.Right && this.posX > curMaxX + HIDE_OVERSHOOT_VP) ||
-      (edge === CapsuleEdge.Top && this.posY < curMinY - HIDE_OVERSHOOT_VP) ||
-      (edge === CapsuleEdge.Bottom && this.posY > curMaxY + HIDE_OVERSHOOT_VP)
-    );
-
     const minX: number = this.safeMinX();
     const maxX: number = this.safeMaxX(targetW);
     const minY: number = this.safeMinY();
@@ -720,6 +1197,7 @@ export struct FullscreenToolbar {
 
     this.dockedEdge = edge ?? CapsuleEdge.Free;
     if (edge !== null) {
+      this.lastDockedEdge = edge;
       this.onHaptic();
     }
     try {
@@ -727,18 +1205,17 @@ export struct FullscreenToolbar {
         this.shape = nextShape;
         this.posX = targetX;
         this.posY = targetY;
-        this.edgeHidden = shouldHide;
       });
     } catch {
       this.shape = nextShape;
       this.posX = targetX;
       this.posY = targetY;
-      this.edgeHidden = shouldHide;
     }
     if (shapeChanged) {
       this.capsuleW = targetW;
       this.capsuleH = targetH;
     }
+    this.syncEdgeTabDimTimer();
     this.emitBlockedRect();
     this.persistCurrentLayout();
   }
@@ -748,15 +1225,8 @@ export struct FullscreenToolbar {
       this.onHaptic();
     }
     this.dimmed = false;
-    try {
-      this.getUIContext().animateTo(MotionParams.capsuleSnap(), () => {
-        this.edgeHidden = false;
-      });
-    } catch {
-      this.edgeHidden = false;
-    }
+    this.syncEdgeTabDimTimer();
     this.emitBlockedRect();
-    this.persistCurrentLayout();
     this.scheduleIdleDim();
   }
 
@@ -764,25 +1234,141 @@ export struct FullscreenToolbar {
     return this.wasDraggingThisGesture;
   };
 
-  @Builder
-  private buildZoomResetPill(): void {
-    Stack({ alignContent: Alignment.Center }) {
-      Text(`${this.zoomScale.toFixed(1)}×`)
-        .fontSize(11)
-        .fontWeight(FontWeight.Medium)
-        .fontColor(DarkRcPalette.onPrimary)
-        .maxLines(1)
+  private scaled(base: number): number {
+    return Math.max(1, Math.round(base * this.animScale));
+  }
+
+  private edgeTabBorderRadius(edge: CapsuleEdge): BorderRadiuses {
+    if (edge === CapsuleEdge.Top) {
+      return { topLeft: 0, topRight: 0, bottomLeft: 6, bottomRight: 6 };
     }
-    .height(26)
-    .padding({ left: 8, right: 8 })
-    .borderRadius(RcRadii.pill)
-    .backgroundColor(DarkRcPalette.accent)
-    .onClick(() => {
-      if (this.wasDraggingThisGesture) {
-        return;
-      }
-      this.onHaptic();
-      this.onResetZoom();
+    if (edge === CapsuleEdge.Bottom) {
+      return { topLeft: 6, topRight: 6, bottomLeft: 0, bottomRight: 0 };
+    }
+    if (edge === CapsuleEdge.Left) {
+      return { topLeft: 0, topRight: 6, bottomLeft: 0, bottomRight: 6 };
+    }
+    return { topLeft: 6, topRight: 0, bottomLeft: 6, bottomRight: 0 };
+  }
+
+  private edgeTabAlignment(edge: CapsuleEdge): Alignment {
+    if (edge === CapsuleEdge.Left) {
+      return Alignment.Start;
+    }
+    if (edge === CapsuleEdge.Right) {
+      return Alignment.End;
+    }
+    if (edge === CapsuleEdge.Top) {
+      return Alignment.Top;
+    }
+    return Alignment.Bottom;
+  }
+
+  private capsuleTransition(): TransitionEffect {
+    const edge: CapsuleEdge = this.activeEdge;
+    let cx: string = '50%';
+    let cy: string = '0%';
+    let tx: number = 0;
+    let ty: number = -48;
+    if (edge === CapsuleEdge.Bottom) {
+      cx = '50%';
+      cy = '100%';
+      tx = 0;
+      ty = 48;
+    } else if (edge === CapsuleEdge.Left) {
+      cx = '0%';
+      cy = '50%';
+      tx = -48;
+      ty = 0;
+    } else if (edge === CapsuleEdge.Right) {
+      cx = '100%';
+      cy = '50%';
+      tx = 48;
+      ty = 0;
+    }
+    const enterSpring: AnimateParam = { curve: curves.interpolatingSpring(0, 1, 420, 31.2) };
+    const exitSpring: AnimateParam = { curve: curves.interpolatingSpring(0, 1, 460, 39.5) };
+    const enter: TransitionEffect = TransitionEffect.OPACITY
+      .animation(MotionParams.fade(180))
+      .combine(TransitionEffect.scale({ x: 0.72, y: 0.72, centerX: cx, centerY: cy }).animation(enterSpring))
+      .combine(TransitionEffect.translate({ x: tx, y: ty }).animation(enterSpring));
+    const exit: TransitionEffect = TransitionEffect.OPACITY
+      .animation(MotionParams.fade(180))
+      .combine(TransitionEffect.scale({ x: 0.72, y: 0.72, centerX: cx, centerY: cy }).animation(exitSpring))
+      .combine(TransitionEffect.translate({ x: tx, y: ty }).animation(exitSpring));
+    return TransitionEffect.asymmetric(enter, exit);
+  }
+
+  private edgeTabTransition(): TransitionEffect {
+    const edge: CapsuleEdge = this.activeEdge;
+    let cx: string = '50%';
+    let cy: string = '0%';
+    let tx: number = 0;
+    let ty: number = -28;
+    if (edge === CapsuleEdge.Bottom) {
+      cx = '50%';
+      cy = '100%';
+      tx = 0;
+      ty = 28;
+    } else if (edge === CapsuleEdge.Left) {
+      cx = '0%';
+      cy = '50%';
+      tx = -28;
+      ty = 0;
+    } else if (edge === CapsuleEdge.Right) {
+      cx = '100%';
+      cy = '50%';
+      tx = 28;
+      ty = 0;
+    }
+    const enterSpring: AnimateParam = { curve: curves.interpolatingSpring(0, 1, 480, 36.8) };
+    const enter: TransitionEffect = TransitionEffect.OPACITY
+      .animation({ duration: 220, delay: 90, curve: Curve.EaseInOut })
+      .combine(TransitionEffect.scale({ x: 0.65, y: 0.65, centerX: cx, centerY: cy }).animation(enterSpring))
+      .combine(TransitionEffect.translate({ x: tx, y: ty }).animation(enterSpring));
+    const exit: TransitionEffect = TransitionEffect.OPACITY
+      .animation(MotionParams.fade(100))
+      .combine(TransitionEffect.scale({ x: 0.65, y: 0.65, centerX: cx, centerY: cy }).animation(MotionParams.fade(120)))
+      .combine(TransitionEffect.translate({ x: tx, y: ty }).animation(MotionParams.fade(120)));
+    return TransitionEffect.asymmetric(enter, exit);
+  }
+
+  @Builder
+  private buildCapsuleSep(): void {
+    Column()
+      .width(this.isVertical ? this.scaled(15) : 0.5)
+      .height(this.isVertical ? 0.5 : this.scaled(15))
+      .backgroundColor(CAPSULE_SEP_COLOR)
+      .margin(this.isVertical ? { top: 1, bottom: 1 } : { left: 1, right: 1 })
+      .hitTestBehavior(HitTestMode.None)
+      .focusable(false)
+  }
+
+  @Builder
+  private buildGamepadQuickButton(): void {
+    CapsuleIconButton({
+      symbol: RcSymbols.GAMEPAD,
+      buttonSize: this.scaled(26),
+      iconSize: this.scaled(15),
+      active: this.gamepadPageActive,
+      accessibilityLabel: this.strings.fsGamepad,
+      suppressClick: this.isClickSuppressed,
+      onAction: () => this.onToggleGamepad(),
+      onHaptic: () => this.onHaptic(),
+    })
+  }
+
+  @Builder
+  private buildKbmQuickButton(): void {
+    CapsuleIconButton({
+      useVirtualKbmIcon: true,
+      buttonSize: this.scaled(26),
+      iconSize: this.scaled(15),
+      active: this.kbmPageActive,
+      accessibilityLabel: this.strings.kbmStrings.capsuleKbmDesc,
+      suppressClick: this.isClickSuppressed,
+      onAction: () => this.onToggleKbm(),
+      onHaptic: () => this.onHaptic(),
     })
   }
 
@@ -790,7 +1376,9 @@ export struct FullscreenToolbar {
   private buildCapsuleButtons(): void {
     // 1. Back to Hub
     CapsuleIconButton({
-      symbol: RcSymbols.BACK,
+      useBackArrow: true,
+      buttonSize: this.scaled(26),
+      iconSize: this.scaled(15),
       active: false,
       accessibilityLabel: this.strings.fsReturnHub,
       suppressClick: this.isClickSuppressed,
@@ -798,11 +1386,14 @@ export struct FullscreenToolbar {
       onHaptic: () => this.onHaptic(),
     })
 
+    this.buildCapsuleSep()
+
     // 2. Touch Mode toggle (Trackpad mouse icon <-> Direct Touch hand icon)
     CapsuleIconButton({
       symbol: RcSymbols.TOUCHPAD,
       mediaIcon: this.touchMode === TouchMode.Trackpad ? RcMediaIcons.MOUSE : undefined,
-      iconSize: this.touchMode === TouchMode.Trackpad ? 16 : 15,
+      buttonSize: this.scaled(26),
+      iconSize: this.scaled(16),
       active: false,
       accessibilityLabel: this.touchMode === TouchMode.Direct ? this.strings.fsDirectTouch : this.strings.fsTrackpad,
       suppressClick: this.isClickSuppressed,
@@ -812,13 +1403,25 @@ export struct FullscreenToolbar {
 
     // 3. Optional Zoom Reset pill when zoomed in
     if (this.showZoomPill) {
-      this.buildZoomResetPill()
+      CapsuleZoomResetPill({
+        label: `${this.zoomScale.toFixed(1)}×`,
+        pillHeight: this.scaled(24),
+        hPad: this.scaled(this.isVertical ? 4 : 7),
+        fontSize: Math.max(8.5, Math.round(10.5 * this.animScale * 2) / 2),
+        accessibilityLabel: this.strings.isEn ? 'Reset zoom' : '恢复全屏',
+        suppressClick: this.isClickSuppressed,
+        onAction: () => this.onResetZoom(),
+        onHaptic: () => this.onHaptic(),
+      })
     }
+
+    this.buildCapsuleSep()
 
     // 4. Keyboard bar toggle (with unsent draft indicator)
     CapsuleIconButton({
       symbol: RcSymbols.KEYBOARD,
-      iconSize: 15,
+      buttonSize: this.scaled(26),
+      iconSize: this.scaled(15),
       active: this.inputBarOpen,
       showDotBadge: this.hasUnsentDraft && !this.inputBarOpen,
       accessibilityLabel: this.strings.fsKeyboard,
@@ -830,7 +1433,8 @@ export struct FullscreenToolbar {
     // 5. Standalone top-level Rotate Screen button (HARD PRODUCT RULE: never tucked into More)
     CapsuleIconButton({
       mediaIcon: RcMediaIcons.ROTATE_SCREEN,
-      iconSize: 15,
+      buttonSize: this.scaled(26),
+      iconSize: this.scaled(15),
       active: false,
       accessibilityLabel: this.strings.rotateScreen,
       suppressClick: this.isClickSuppressed,
@@ -838,150 +1442,145 @@ export struct FullscreenToolbar {
       onHaptic: () => this.onHaptic(),
     })
 
-    // Divider before Control Center trigger
-    Column()
-      .width(this.shape === CapsuleShape.Vertical ? 14 : 0.75)
-      .height(this.shape === CapsuleShape.Vertical ? 0.75 : 14)
-      .backgroundColor('#2EFFFFFF')
-      .margin(this.shape === CapsuleShape.Vertical ? { top: 1, bottom: 1 } : { left: 1, right: 1 })
-
     // 6. Control Center (More)
     CapsuleIconButton({
       mediaIcon: RcMediaIcons.MORE_HORIZ,
-      iconSize: 16,
+      buttonSize: this.scaled(26),
+      iconSize: this.scaled(16),
       active: this.menuExpanded && !this.gamepadPageActive && !this.kbmPageActive,
       accessibilityLabel: this.strings.fsMenu,
       suppressClick: this.isClickSuppressed,
       onAction: () => this.onToggleMenu(),
       onHaptic: () => this.onHaptic(),
     })
-
-    // 7. Quick-access Gamepad / KBM subpage button to the right of "..." (matching Android)
-    if (this.virtualGamepadOpen || this.virtualKbmOpen) {
-      Column()
-        .width(this.shape === CapsuleShape.Vertical ? 16 : 0.75)
-        .height(this.shape === CapsuleShape.Vertical ? 0.75 : 16)
-        .backgroundColor('#2EFFFFFF')
-        .margin(this.shape === CapsuleShape.Vertical ? { top: 2, bottom: 2 } : { left: 2, right: 2 })
-
-      if (this.virtualGamepadOpen) {
-        CapsuleIconButton({
-          symbol: RcSymbols.GAMEPAD,
-          active: this.gamepadPageActive,
-          accessibilityLabel: this.strings.fsGamepad,
-          suppressClick: this.isClickSuppressed,
-          onAction: () => this.onToggleGamepad(),
-          onHaptic: () => this.onHaptic(),
-        })
-      } else {
-        CapsuleIconButton({
-          symbol: RcSymbols.GAMEPAD,
-          active: this.kbmPageActive,
-          accessibilityLabel: this.strings.kbmStrings.title,
-          suppressClick: this.isClickSuppressed,
-          onAction: () => this.onToggleKbm(),
-          onHaptic: () => this.onHaptic(),
-        })
-      }
-    }
   }
 
   @Builder
   private buildDockPreview(): void {
     if (this.dragging && this.previewEdge !== null) {
       if (this.previewEdge === CapsuleEdge.Top || this.previewEdge === CapsuleEdge.Bottom) {
-        Column()
-          .width(DOCK_PREVIEW_LENGTH_VP)
-          .height(DOCK_PREVIEW_THICKNESS_VP)
-          .borderRadius(RcRadii.pill)
-          .backgroundColor('#E6FFFFFF')
-          .border({ width: 0.5, color: '#FFFFFFFF', radius: RcRadii.pill })
-          .shadow({ radius: 12, color: '#99FFFFFF', offsetX: 0, offsetY: 0 })
-          .hitTestBehavior(HitTestMode.None)
-          .position({
-            x: clampNumber(
-              this.posX + (this.capsuleW - DOCK_PREVIEW_LENGTH_VP) * 0.5,
-              this.safeMinX(),
-              Math.max(this.safeMinX(), this.containerW - this.env.safeRight - EDGE_MARGIN_VP - DOCK_PREVIEW_LENGTH_VP),
-            ),
-            y: this.previewEdge === CapsuleEdge.Top
-              ? this.env.safeTop + 4
-              : Math.max(0, this.containerH - this.env.safeBottom - 8),
-          })
+        Stack({ alignContent: Alignment.Center }) {
+          Column()
+            .width(DOCK_PREVIEW_LENGTH_VP)
+            .height(DOCK_PREVIEW_THICKNESS_VP)
+            .linearGradient({
+              angle: 90,
+              colors: DOCK_PREVIEW_GRADIENT,
+            })
+            .hitTestBehavior(HitTestMode.None)
+            .focusable(false)
+        }
+        .width(DOCK_PREVIEW_LENGTH_VP)
+        .height(DOCK_PREVIEW_THICKNESS_VP)
+        .borderRadius(RcRadii.pill)
+        .clip(true)
+        .backgroundColor(DOCK_PREVIEW_BACKING)
+        .border({ width: 0.5, color: DOCK_PREVIEW_RIM, radius: RcRadii.pill })
+        .hitTestBehavior(HitTestMode.None)
+        .focusable(false)
+        .position({
+          x: clampNumber(
+            this.posX + (this.capsuleW - DOCK_PREVIEW_LENGTH_VP) * 0.5,
+            this.safeMinX(),
+            this.safeMaxX(DOCK_PREVIEW_LENGTH_VP),
+          ),
+          y: this.previewEdge === CapsuleEdge.Top
+            ? DOCK_PREVIEW_INSET_VP
+            : Math.max(0, this.containerH - DOCK_PREVIEW_THICKNESS_VP - DOCK_PREVIEW_INSET_VP),
+        })
       } else {
-        Column()
-          .width(DOCK_PREVIEW_THICKNESS_VP)
-          .height(DOCK_PREVIEW_LENGTH_VP)
-          .borderRadius(RcRadii.pill)
-          .backgroundColor('#E6FFFFFF')
-          .border({ width: 0.5, color: '#FFFFFFFF', radius: RcRadii.pill })
-          .shadow({ radius: 12, color: '#99FFFFFF', offsetX: 0, offsetY: 0 })
-          .hitTestBehavior(HitTestMode.None)
-          .position({
-            x: this.previewEdge === CapsuleEdge.Left
-              ? this.env.safeLeft + 4
-              : Math.max(0, this.containerW - this.env.safeRight - 8),
-            y: clampNumber(
-              this.posY + (this.capsuleH - DOCK_PREVIEW_LENGTH_VP) * 0.5,
-              this.safeMinY(),
-              Math.max(this.safeMinY(), this.containerH - this.env.safeBottom - EDGE_MARGIN_VP - DOCK_PREVIEW_LENGTH_VP),
-            ),
-          })
+        Stack({ alignContent: Alignment.Center }) {
+          Column()
+            .width(DOCK_PREVIEW_THICKNESS_VP)
+            .height(DOCK_PREVIEW_LENGTH_VP)
+            .linearGradient({
+              angle: 180,
+              colors: DOCK_PREVIEW_GRADIENT,
+            })
+            .hitTestBehavior(HitTestMode.None)
+            .focusable(false)
+        }
+        .width(DOCK_PREVIEW_THICKNESS_VP)
+        .height(DOCK_PREVIEW_LENGTH_VP)
+        .borderRadius(RcRadii.pill)
+        .clip(true)
+        .backgroundColor(DOCK_PREVIEW_BACKING)
+        .border({ width: 0.5, color: DOCK_PREVIEW_RIM, radius: RcRadii.pill })
+        .hitTestBehavior(HitTestMode.None)
+        .focusable(false)
+        .position({
+          x: this.previewEdge === CapsuleEdge.Left
+            ? DOCK_PREVIEW_INSET_VP
+            : Math.max(0, this.containerW - DOCK_PREVIEW_THICKNESS_VP - DOCK_PREVIEW_INSET_VP),
+          y: clampNumber(
+            this.posY + (this.capsuleH - DOCK_PREVIEW_LENGTH_VP) * 0.5,
+            this.safeMinY(),
+            this.safeMaxY(DOCK_PREVIEW_LENGTH_VP),
+          ),
+        })
       }
     }
   }
 
   @Builder
   private buildEdgeHiddenTab(): void {
-    if (this.dockedEdge === CapsuleEdge.Left || this.dockedEdge === CapsuleEdge.Right) {
+    Stack({ alignContent: this.edgeTabAlignment(this.activeEdge) }) {
+      // Flush bezel half-pill housing with crisp core hairline and 1.4s delayed dim (0.94 -> 0.72)
       Stack({ alignContent: Alignment.Center }) {
         Column()
-          .width(4)
-          .height(34)
+          .width(
+            (this.activeEdge === CapsuleEdge.Left || this.activeEdge === CapsuleEdge.Right)
+              ? Math.max(2, 2.5 * this.animScale)
+              : this.scaled(44),
+          )
+          .height(
+            (this.activeEdge === CapsuleEdge.Left || this.activeEdge === CapsuleEdge.Right)
+              ? this.scaled(44)
+              : Math.max(2, 2.5 * this.animScale),
+          )
           .borderRadius(RcRadii.pill)
-          .backgroundColor('#CCFFFFFF')
+          .backgroundColor(EDGE_GRABBER_CORE)
+          .hitTestBehavior(HitTestMode.None)
+          .focusable(false)
       }
-      .width(18)
-      .height(54)
-      .borderRadius(RcRadii.pill)
-      .backgroundColor('#9914151B')
-      .border({ width: 0.6, color: '#38FFFFFF', radius: RcRadii.pill })
-      .position({
-        x: this.dockedEdge === CapsuleEdge.Left ? this.env.safeLeft + 2 : Math.max(0, this.containerW - this.env.safeRight - 20),
-        y: clampNumber(this.posY, this.safeMinY(), Math.max(this.safeMinY(), this.containerH - this.env.safeBottom - 64)),
+      .width(
+        (this.activeEdge === CapsuleEdge.Left || this.activeEdge === CapsuleEdge.Right)
+          ? this.scaled(6)
+          : this.scaled(64),
+      )
+      .height(
+        (this.activeEdge === CapsuleEdge.Left || this.activeEdge === CapsuleEdge.Right)
+          ? this.scaled(64)
+          : this.scaled(6),
+      )
+      .borderRadius(this.edgeTabBorderRadius(this.activeEdge))
+      .clip(true)
+      .backgroundColor(EDGE_GRABBER_BG)
+      .border({
+        width: 0.5,
+        color: EDGE_GRABBER_RIM,
+        radius: this.edgeTabBorderRadius(this.activeEdge),
       })
-      .hitTestBehavior(HitTestMode.Block)
-      .onTouch((event: TouchEvent) => {
-        event.stopPropagation();
-      })
-      .onClick(() => {
-        this.revealFromEdge();
-      })
-    } else {
-      Stack({ alignContent: Alignment.Center }) {
-        Column()
-          .width(34)
-          .height(4)
-          .borderRadius(RcRadii.pill)
-          .backgroundColor('#CCFFFFFF')
-      }
-      .width(54)
-      .height(18)
-      .borderRadius(RcRadii.pill)
-      .backgroundColor('#9914151B')
-      .border({ width: 0.6, color: '#38FFFFFF', radius: RcRadii.pill })
-      .position({
-        x: clampNumber(this.posX, this.safeMinX(), Math.max(this.safeMinX(), this.containerW - this.env.safeRight - 64)),
-        y: this.dockedEdge === CapsuleEdge.Top ? this.env.safeTop + 2 : Math.max(0, this.containerH - this.env.safeBottom - 20),
-      })
-      .hitTestBehavior(HitTestMode.Block)
-      .onTouch((event: TouchEvent) => {
-        event.stopPropagation();
-      })
-      .onClick(() => {
-        this.revealFromEdge();
-      })
+      .opacity(this.edgeTabDimmed ? 0.72 : 0.94)
+      .animation(MotionParams.fade(420))
+      .hitTestBehavior(HitTestMode.None)
+      .focusable(false)
     }
+    .width(this.computeEdgeTabRect().w)
+    .height(this.computeEdgeTabRect().h)
+    .position({
+      x: this.computeEdgeTabRect().x,
+      y: this.computeEdgeTabRect().y,
+    })
+    .transition(this.edgeTabTransition())
+    .accessibilityText(this.strings.isEn ? 'Expand toolbar' : '展开工具栏')
+    .hitTestBehavior(HitTestMode.Block)
+    .onTouch((event: TouchEvent) => {
+      event.stopPropagation();
+      if (event.type === TouchType.Down) {
+        this.revealFromEdge();
+      }
+    })
   }
 
   build() {
@@ -992,34 +1591,123 @@ export struct FullscreenToolbar {
         this.buildEdgeHiddenTab()
       } else {
         Column() {
-          FloatingGlass({
-            cornerRadius: RcRadii.pill,
-            darkOverlay: true,
-            translucent: true,
-            elevation: this.dragging ? 18 : 12,
-            backdrop: this.backdrop,
-          }) {
+          Stack({ alignContent: Alignment.Center }) {
+            // Subtle top specular sheen behind buttons (explicit size from button container, no .overlay() hit-test blocker)
+            if (this.sheenW > 0 && this.sheenH > 0) {
+              Column()
+                .width(this.sheenW)
+                .height(this.sheenH)
+                .borderRadius(RcRadii.pill)
+                .clip(true)
+                .linearGradient({
+                  angle: 180,
+                  colors: CAPSULE_TOP_SHEEN_STOPS,
+                })
+                .opacity(this.isIdleDimmed ? 0.0 : 1.0)
+                .animation(MotionParams.fade(280))
+                .hitTestBehavior(HitTestMode.None)
+                .focusable(false)
+            }
+
             if (this.isVertical) {
-              Column({ space: 3 }) {
+              Column({ space: Math.max(2, this.scaled(3)) }) {
+                if (this.virtualGamepadOpen && !this.hostMac) {
+                  this.buildGamepadQuickButton()
+                  this.buildCapsuleSep()
+                } else if (this.virtualKbmOpen) {
+                  this.buildKbmQuickButton()
+                  this.buildCapsuleSep()
+                }
                 this.buildCapsuleButtons()
               }
-              .padding({ left: 4, right: 4, top: 5, bottom: 5 })
+              .width(this.scaled(34))
+              .padding({
+                top: this.scaled(5),
+                bottom: this.scaled(5),
+              })
               .alignItems(HorizontalAlign.Center)
+              .onAreaChange((_oldArea: Area, newArea: Area) => {
+                const w: number = typeof newArea.width === 'number' ? newArea.width : 0;
+                const h: number = typeof newArea.height === 'number' ? newArea.height : 0;
+                if (w > 0 && h > 0 && (Math.abs(w - this.sheenW) > 0.5 || Math.abs(h - this.sheenH) > 0.5)) {
+                  this.sheenW = w;
+                  this.sheenH = h;
+                }
+              })
             } else {
-              Row({ space: 3 }) {
+              Row({ space: Math.max(2, this.scaled(3)) }) {
                 this.buildCapsuleButtons()
+                if (this.virtualGamepadOpen && !this.hostMac) {
+                  this.buildCapsuleSep()
+                  this.buildGamepadQuickButton()
+                } else if (this.virtualKbmOpen) {
+                  this.buildCapsuleSep()
+                  this.buildKbmQuickButton()
+                }
               }
-              .padding({ left: 5, right: 5, top: 4, bottom: 4 })
+              .height(this.scaled(34))
+              .padding({
+                left: this.scaled(5),
+                right: this.scaled(5),
+              })
               .alignItems(VerticalAlign.Center)
+              .onAreaChange((_oldArea: Area, newArea: Area) => {
+                const w: number = typeof newArea.width === 'number' ? newArea.width : 0;
+                const h: number = typeof newArea.height === 'number' ? newArea.height : 0;
+                if (w > 0 && h > 0 && (Math.abs(w - this.sheenW) > 0.5 || Math.abs(h - this.sheenH) > 0.5)) {
+                  this.sheenW = w;
+                  this.sheenH = h;
+                }
+              })
+            }
+
+            // 4-stop diagonal specular rim, drag rim, and 1vp inset inner meniscus (non-hit-tested sibling)
+            if (this.sheenW > 0 && this.sheenH > 0) {
+              CapsuleRimCanvas({
+                rimW: this.sheenW,
+                rimH: this.sheenH,
+                dimmed: this.isIdleDimmed,
+                dragging: this.dragging,
+              })
+                .hitTestBehavior(HitTestMode.None)
             }
           }
+          .borderRadius(RcRadii.pill)
+          .clip(true)
+          .backgroundEffect({
+            radius: this.effectiveBlurRadius,
+            saturation: this.hasLiveBackdrop ? 2.0 : 1.0,
+            brightness: 1.0,
+            color: '#00000000',
+          })
+          .linearGradient({
+            angle: 180,
+            colors: this.capsuleFillStops,
+          })
+          .shadow(
+            this.isIdleDimmed
+              ? {
+                radius: 10,
+                color: '#29000000',
+                offsetX: 0,
+                offsetY: 3,
+              }
+              : {
+                radius: this.dragging ? 24 : 16,
+                color: '#52000000',
+                offsetX: 0,
+                offsetY: this.dragging ? 8 : 5,
+              },
+          )
+          .animation(MotionParams.fade(180))
         }
-        .opacity(this.dimmed && !this.dragging && !this.menuExpanded ? 0.58 : 1.0)
+        .opacity(this.isIdleDimmed ? CAPSULE_DIMMED_ALPHA : 1.0)
         .scale({
-          x: this.dragging ? 1.04 : 1.0,
-          y: this.dragging ? 1.04 : 1.0,
+          x: this.dragging ? 1.05 : 1.0,
+          y: this.dragging ? 1.05 : 1.0,
         })
         .animation(MotionParams.fade(160))
+        .transition(this.capsuleTransition())
         // Use .position() (NOT .translate()) so ArkUI child button hit-test rects stay aligned at any dragged coordinate.
         // Placed AFTER .animation so drag coordinates follow the finger with zero lag.
         .position({ x: this.posX, y: this.posY })

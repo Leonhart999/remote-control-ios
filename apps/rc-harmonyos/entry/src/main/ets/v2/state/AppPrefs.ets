@@ -31,6 +31,10 @@ import type { AppPrefsSnapshotInit } from './PrefsModel';
 const LOG_DOMAIN: number = 0x0000;
 const LOG_TAG: string = 'AppPrefs';
 
+export function getPrefsStoreSync(context: common.Context, name: string): preferences.Preferences {
+  return preferences.getPreferencesSync(context, { name });
+}
+
 /**
  * HarmonyOS preferences store for v2 state.
  * Preserves EntryAbility's cold-boot schema (`rc_app_prefs` / `prefs_json` with
@@ -45,32 +49,16 @@ export class AppPrefsStore implements EasyTierStorage {
   private cached: AppPrefsSnapshot = new AppPrefsSnapshot();
   private mainWrites: Promise<void> = Promise.resolve();
 
-  async init(context?: common.UIAbilityContext): Promise<void> {
-    const ctx: common.UIAbilityContext | undefined = context ?? getActiveAbilityContext();
-    if (!ctx) {
-      return;
-    }
-    try {
-      this.mainStore = await preferences.getPreferences(ctx, PREFS_STORE_NAME);
-      this.qualityStore = await preferences.getPreferences(ctx, QUALITY_PREFS_STORE);
-      this.feedbackStore = await preferences.getPreferences(ctx, FEEDBACK_PREFS_STORE);
-      this.settingsStore = await preferences.getPreferences(ctx, SETTINGS_PREFS_STORE);
-      this.reloadMainFromStore();
-    } catch {
-      hilog.warn(LOG_DOMAIN, LOG_TAG, '%{public}s', 'Failed to initialize preferences stores.');
-    }
-  }
-
   initSync(context?: common.UIAbilityContext): void {
     const ctx: common.UIAbilityContext | undefined = context ?? getActiveAbilityContext();
     if (!ctx) {
       return;
     }
     try {
-      this.mainStore = preferences.getPreferencesSync(ctx, { name: PREFS_STORE_NAME });
-      this.qualityStore = preferences.getPreferencesSync(ctx, { name: QUALITY_PREFS_STORE });
-      this.feedbackStore = preferences.getPreferencesSync(ctx, { name: FEEDBACK_PREFS_STORE });
-      this.settingsStore = preferences.getPreferencesSync(ctx, { name: SETTINGS_PREFS_STORE });
+      this.mainStore = getPrefsStoreSync(ctx, PREFS_STORE_NAME);
+      this.qualityStore = getPrefsStoreSync(ctx, QUALITY_PREFS_STORE);
+      this.feedbackStore = getPrefsStoreSync(ctx, FEEDBACK_PREFS_STORE);
+      this.settingsStore = getPrefsStoreSync(ctx, SETTINGS_PREFS_STORE);
       this.reloadMainFromStore();
     } catch {
       hilog.warn(LOG_DOMAIN, LOG_TAG, '%{public}s', 'Failed to initialize preferences stores synchronously.');
@@ -82,7 +70,7 @@ export class AppPrefsStore implements EasyTierStorage {
       const ctx: common.UIAbilityContext | undefined = getActiveAbilityContext();
       if (ctx) {
         try {
-          this.mainStore = preferences.getPreferencesSync(ctx, { name: PREFS_STORE_NAME });
+          this.mainStore = getPrefsStoreSync(ctx, PREFS_STORE_NAME);
           this.reloadMainFromStore();
         } catch {
           return undefined;
@@ -105,7 +93,7 @@ export class AppPrefsStore implements EasyTierStorage {
       return undefined;
     }
     try {
-      const s: preferences.Preferences = preferences.getPreferencesSync(ctx, { name });
+      const s: preferences.Preferences = getPrefsStoreSync(ctx, name);
       assign(s);
       return s;
     } catch {
@@ -300,6 +288,9 @@ export class AppPrefsStore implements EasyTierStorage {
       store.putSync(FeedbackPrefs.KEY_SHOW_PAN_WHEEL, prefs.showPanWheel);
       store.putSync(FeedbackPrefs.KEY_THREE_FINGER_AUTO_IME, prefs.threeFingerAutoIme);
       store.putSync(FeedbackPrefs.KEY_TAP_TEXT_AUTO_IME, prefs.tapTextAutoIme);
+      store.putSync(FeedbackPrefs.KEY_CAPSULE_SIZE, prefs.capsuleSize);
+      store.putSync(FeedbackPrefs.KEY_GLASS_TRANSLUCENCY, String(prefs.glassTranslucency));
+      store.putSync(FeedbackPrefs.KEY_GLASS_BLUR, String(prefs.glassBlur));
       store.flush().catch(() => {
         hilog.warn(LOG_DOMAIN, LOG_TAG, '%{public}s', 'Failed to flush feedback preferences.');
       });
