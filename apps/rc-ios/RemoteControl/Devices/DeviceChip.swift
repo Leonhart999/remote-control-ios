@@ -7,11 +7,14 @@ struct DeviceChip: View {
     var iconColor: Color = .secondary
     /// Spoken instead of `text` when the visible text is terse (for example "32 ms").
     var accessibilityText: String?
+    /// Optional fixed minimum width for the text label (e.g. RTT) so digit changes never shift adjacent chips.
+    var minWidth: CGFloat? = nil
 
     var body: some View {
         Label {
             Text(text)
                 .monospacedDigit()
+                .frame(minWidth: minWidth, alignment: .leading)
         } icon: {
             Image(systemName: systemImage)
                 .imageScale(.small)

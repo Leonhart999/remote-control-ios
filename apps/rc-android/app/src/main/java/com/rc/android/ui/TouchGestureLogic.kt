@@ -3,16 +3,16 @@ package com.rc.android.ui
 import androidx.compose.ui.geometry.Offset
 import kotlin.math.abs
 
-internal const val GESTURE_LONG_PRESS_MS = 380L
-internal const val DIRECT_LONG_PRESS_MS = 300L
+internal const val GESTURE_LONG_PRESS_MS = MobileUiTokens.Gesture.touchpadLongPressMs
+internal const val DIRECT_LONG_PRESS_MS = MobileUiTokens.Gesture.directLongPressMs
 internal const val DIRECT_HOLD_DRAG_SLOP_DP = 10f
-internal const val DIRECT_DOUBLE_TAP_WINDOW_MS = 400L
-internal const val DIRECT_DOUBLE_TAP_MAX_DIST_DP = 44f
+internal const val DIRECT_DOUBLE_TAP_WINDOW_MS = MobileUiTokens.Gesture.directDoubleTapWindowMs
+internal const val DIRECT_DOUBLE_TAP_MAX_DIST_DP = MobileUiTokens.Gesture.directDoubleTapMaxDistDp
 internal const val GESTURE_LONG_PRESS_RING_DELAY_MS = 100L
-internal const val TRACKPAD_DOUBLE_TAP_WINDOW_MS = 180L
-internal const val TRACKPAD_DOUBLE_TAP_LIFT_MAX_MS = 260L
-internal const val TWO_FINGER_TAP_MAX_MS = 270L
-internal const val THREE_FINGER_TAP_MAX_MS = 280L
+internal const val TRACKPAD_DOUBLE_TAP_WINDOW_MS = MobileUiTokens.Gesture.trackpadDoubleTapWindowMs
+internal const val TRACKPAD_DOUBLE_TAP_LIFT_MAX_MS = MobileUiTokens.Gesture.trackpadDoubleTapLiftMaxMs
+internal const val TWO_FINGER_TAP_MAX_MS = MobileUiTokens.Gesture.twoFingerTapMaxMs
+internal const val THREE_FINGER_TAP_MAX_MS = MobileUiTokens.Gesture.threeFingerTapMaxMs
 
 internal data class TouchPoint(val id: Long, val pos: Offset, val uptimeMs: Long = 0L)
 

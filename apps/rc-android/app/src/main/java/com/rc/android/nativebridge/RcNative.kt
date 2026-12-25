@@ -1,5 +1,8 @@
 package com.rc.android.nativebridge
 
+import android.util.Log
+import org.json.JSONObject
+
 interface NativeCallback {
     fun onDevicesUpdated(devicesJson: String)
     fun onClipboard(sessionToken: Long, format: Int, data: ByteArray) {}
@@ -62,7 +65,7 @@ object RcNative {
     external fun nativeSetBroadcasts(csv: String)
     /** [csv]: the current network's IPv4 addresses as "a.b.c.d/prefix" (which LAN addresses are reachable). */
     external fun nativeSetLocalSubnets(csv: String)
-    external fun nativeSetDeviceName(name: String)
+    fun nativeSetDeviceName(name: String) = command("set_device_name") { put("name", name) }
     external fun nativeSetLanguage(lang: String)
     external fun nativeSendFiles(json: String): Boolean
     external fun nativeSendFileText(json: String): Boolean
@@ -72,13 +75,14 @@ object RcNative {
     /** Hardware form factor: 3 = phone, 4 = tablet. */
     external fun nativeSetSelfForm(form: Int)
     /** Sets or clears a local display alias for peer [idHex]. Blank restores the peer's own name. */
-    external fun nativeRenameDevice(idHex: String, alias: String)
+    fun nativeRenameDevice(idHex: String, alias: String) =
+        deviceCommand("rename_device", idHex) { put("alias", alias) }
     external fun nativeTriggerScan()
     external fun nativeNetworkChanged()
     /** Sets the primary relay by URL; "" clears it (each connection picks the best relay). */
     external fun nativeDecodeRoom(code: String): String
     external fun nativeSetEasyTier(code: String): Boolean
-    external fun nativeSetPrimaryRelay(url: String)
+    fun nativeSetPrimaryRelay(url: String) = command("set_primary_relay") { put("url", url) }
     external fun nativeOnForeground()
     external fun nativeOnBackground()
     external fun nativePasteCode(text: String): String
@@ -99,7 +103,11 @@ object RcNative {
     external fun nativeDisconnect()
     external fun nativeSelectMonitor(index: Int)
     external fun nativeSetMonitorDpi(monitorId: String, dpiPercent: Int)
-    external fun nativeSetRememberMonitorDpi(idHex: String, sessionToken: Long, enabled: Boolean)
+    fun nativeSetRememberMonitorDpi(idHex: String, sessionToken: Long, enabled: Boolean) =
+        deviceCommand("set_remember_monitor_dpi", idHex) {
+            put("token", sessionToken.toRpcU64())
+            put("enabled", enabled)
+        }
     external fun nativeFocusWindow(hwnd: Long)
     external fun nativeMoveWindowToMonitor(hwnd: Long, monitor: Int)
     external fun nativeCreateVirtualDisplay(
@@ -115,9 +123,17 @@ object RcNative {
     external fun nativeInstallVirtualDisplayDriver()
     external fun nativeInstallGamepadDriver()
     external fun nativeSetPrivacyScreen(on: Boolean)
-    external fun nativeSetAutoPrivacy(idHex: String, sessionToken: Long, on: Boolean)
+    fun nativeSetAutoPrivacy(idHex: String, sessionToken: Long, on: Boolean) =
+        deviceCommand("set_auto_privacy", idHex) {
+            put("token", sessionToken.toRpcU64())
+            put("on", on)
+        }
     external fun nativeSetPrivacyOverlay(idHex: String, sessionToken: Long, overlay: Boolean)
-    external fun nativeSetLockOnDisconnect(idHex: String, sessionToken: Long, on: Boolean)
+    fun nativeSetLockOnDisconnect(idHex: String, sessionToken: Long, on: Boolean) =
+        deviceCommand("set_lock_on_disconnect", idHex) {
+            put("token", sessionToken.toRpcU64())
+            put("on", on)
+        }
     external fun nativeSendLockOnDisconnect(idHex: String, sessionToken: Long, on: Boolean)
     const val WIN_WATCH_OFF = 0
     const val WIN_WATCH_LIST = 1
@@ -166,12 +182,12 @@ object RcNative {
     external fun nativeSendClipboard(format: Int, data: ByteArray)
     external fun nativeSendText(text: String)
     external fun nativeReleaseAll()
-    external fun nativeRememberDevice(idHex: String)
-    external fun nativeForgetDevice(idHex: String)
-    external fun nativeAgreeRemember(idHex: String)
-    external fun nativeRefuseRemember(idHex: String)
-    external fun nativeCancelRemember(idHex: String)
-    external fun nativeRetryDevice(idHex: String)
+    fun nativeRememberDevice(idHex: String) = deviceCommand("remember_device", idHex)
+    fun nativeForgetDevice(idHex: String) = deviceCommand("forget_device", idHex)
+    fun nativeAgreeRemember(idHex: String) = deviceCommand("respond_remember", idHex) { put("accept", true) }
+    fun nativeRefuseRemember(idHex: String) = deviceCommand("respond_remember", idHex) { put("accept", false) }
+    fun nativeCancelRemember(idHex: String) = deviceCommand("cancel_remember", idHex)
+    fun nativeRetryDevice(idHex: String) = deviceCommand("retry_device", idHex)
     external fun nativeDiagnoseNetwork(netInfoJson: String): String
     external fun nativeSetAudioDeviceRate(rateHz: Int)
     external fun nativeToggleAudioEnabled()
@@ -179,4 +195,20 @@ object RcNative {
     external fun nativeSetAudioOptions(lossless: Boolean, channels: Int)
     external fun nativeSetHostAudioVolume(volume: Int, commit: Boolean)
     external fun nativeToggleHostAudioMute()
+    external fun dispatchJson(reqJson: String): String
+
+    // Preserve the old JNI jlong -> u64 bit pattern as an unquoted JSON integer.
+    private fun Long.toRpcU64() = toULong().toString().toBigInteger()
+
+    private fun deviceCommand(op: String, id: String, fields: JSONObject.() -> Unit = {}) =
+        command(op) {
+            put("id", id)
+            fields()
+        }
+
+    private fun command(op: String, fields: JSONObject.() -> Unit) {
+        val request = JSONObject().put("op", op).apply(fields)
+        val reply = JSONObject(dispatchJson(request.toString()))
+        if (!reply.getBoolean("ok")) Log.w("RcNative", "$op: ${reply.getString("error")}")
+    }
 }

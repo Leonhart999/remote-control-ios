@@ -1,54 +1,98 @@
 import SwiftUI
+import UIKit
 
-// Liquid Glass on iOS 26 and later, the previous material look before that. The deployment
-// target stays at iOS 16, so every glass API is gated here and screens call these helpers.
-// Use them only for the functional layer: controls floating over the remote screen.
+/// Scrub a single native backdrop effect instead of cross-fading full-radius materials.
+struct ContinuousGlassBlur: UIViewRepresentable {
+    let blur: Double
+    var style: UIBlurEffect.Style = .systemUltraThinMaterialDark
+
+    @MainActor
+    final class Coordinator {
+        private var animator: UIViewPropertyAnimator?
+        private var style: UIBlurEffect.Style?
+
+        func update(_ view: UIVisualEffectView, style: UIBlurEffect.Style, fraction: CGFloat) {
+            guard fraction > 0.001 else {
+                reset(view)
+                return
+            }
+            if self.style != style || animator?.state != .active {
+                reset(view)
+                let animator = UIViewPropertyAnimator(duration: 1, curve: .linear) {
+                    view.effect = UIBlurEffect(style: style)
+                }
+                animator.pauseAnimation()
+                self.animator = animator
+                self.style = style
+            }
+            animator?.fractionComplete = fraction
+        }
+
+        func reset(_ view: UIVisualEffectView) {
+            if let animator { Self.stop(animator) }
+            animator = nil
+            view.effect = nil
+        }
+
+        private static func stop(_ animator: UIViewPropertyAnimator) {
+            if animator.state == .active { animator.stopAnimation(true) }
+            if animator.state == .stopped { animator.finishAnimation(at: .current) }
+        }
+
+        deinit {
+            if let animator {
+                // Keep it alive until UIKit can dispose of it on the main actor.
+                Task { @MainActor in Coordinator.stop(animator) }
+            }
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeUIView(context: Context) -> UIVisualEffectView {
+        let view = UIVisualEffectView(effect: nil)
+        view.isUserInteractionEnabled = false
+        view.backgroundColor = .clear
+        return view
+    }
+
+    func updateUIView(_ view: UIVisualEffectView, context: Context) {
+        context.coordinator.update(view, style: style, fraction: GlassBlur.fraction(for: blur))
+    }
+
+    static func dismantleUIView(_ view: UIVisualEffectView, coordinator: Coordinator) {
+        coordinator.reset(view)
+    }
+}
 
 private struct FloatingGlassModifier<S: Shape>: ViewModifier {
     let shape: S
-    let interactive: Bool
     let tint: Color?
-    @AppStorage(GlassTranslucency.storageKey) private var translucency = GlassTranslucency.defaultValue
+    @Environment(\.colorScheme) var colorScheme
+    @AppStorage(GlassTranslucency.storageKey) var translucency = GlassTranslucency.defaultValue
+    @AppStorage(GlassBlur.storageKey) var glassBlur = GlassBlur.defaultValue
 
     func body(content: Content) -> some View {
-        if #available(iOS 26.0, *) {
-            let resolvedTint = GlassTranslucency.glassTint(base: tint, translucency: translucency)
-            content.glassEffect(Glass.regular.tint(resolvedTint).interactive(interactive), in: shape)
-        } else if translucency == GlassTranslucency.defaultValue {
-            if let tint {
-                content
-                    .background(.ultraThinMaterial, in: shape)
-                    .background(tint.opacity(0.55), in: shape)
-            } else {
-                content.background(.ultraThinMaterial, in: shape)
-            }
-        } else {
-            let matOpacity = GlassTranslucency.materialOpacity(for: translucency)
-            let boost = GlassTranslucency.opaqueBoost(for: translucency)
-            content.background {
-                shape
-                    .fill(.ultraThinMaterial)
-                    .opacity(matOpacity)
-                    .overlay {
-                        if boost > 0 {
-                            shape.fill(Theme.Colors.surface.opacity(boost))
-                        }
-                    }
-                    .overlay {
-                        if let tint {
-                            shape.fill(tint.opacity(GlassTranslucency.tintOpacity(for: translucency)))
-                        }
-                    }
+        let boost = GlassTranslucency.opaqueBoost(for: translucency)
+        content.background {
+            ZStack {
+                ContinuousGlassBlur(blur: glassBlur, style: colorScheme == .dark ? .systemUltraThinMaterialDark : .systemUltraThinMaterial)
+                    .clipShape(shape)
+                if boost > 0 {
+                    shape.fill(Theme.Colors.surface.opacity(boost))
+                }
+                if let tint {
+                    shape.fill(tint.opacity(GlassTranslucency.tintOpacity(for: translucency)))
+                }
             }
         }
     }
 }
 
 extension View {
-    /// Regular Liquid Glass in `shape`, or an ultra-thin material before iOS 26.
-    /// `interactive` is for custom views people touch; `tint` signals the primary control.
-    func floatingGlass<S: Shape>(in shape: S, interactive: Bool = false, tint: Color? = nil) -> some View {
-        modifier(FloatingGlassModifier(shape: shape, interactive: interactive, tint: tint))
+    /// An adjustable frosted backdrop; the foreground control handles interaction.
+    func floatingGlass<S: Shape>(in shape: S, interactive _: Bool = false, tint: Color? = nil) -> some View {
+        modifier(FloatingGlassModifier(shape: shape, tint: tint))
     }
 
     /// `glassEffectID` on iOS 26 and later; no-op before.

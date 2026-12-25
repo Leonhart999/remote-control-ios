@@ -65,7 +65,7 @@ struct DeviceItem: Identifiable, Equatable, Decodable {
 
 /// One self-hosted relay from the devices JSON; `primary` marks the one set as 首选.
 struct OwnRelay: Identifiable, Equatable, Decodable {
-    /// The relay's first URL, what `rc_set_primary_relay` takes.
+    /// The relay's first URL, used by the `set_primary_relay` command.
     var url: String
     var host: String
     var primary: Bool
@@ -222,10 +222,11 @@ enum VirtualDisplayKind: Int {
 struct QualityPrefs: Equatable {
     /// 0 自动, 1 原生, else the short side (1440 / 1080 / 720).
     var resPreset = 0
-    /// 0 自动, else 30 / 60 / 120 / 144.
+    /// 0 自动, else 30 / 60 / 90 / 120 / 144.
     var fpsPreset = 0
     /// 0 自动, else the cap in Mbps (2 / 5 / 10 / 20 / 40 / 80).
     var mbpsPreset = 0
+    var yuv444 = false
 
     struct Option: Identifiable {
         let value: Int
@@ -244,6 +245,7 @@ struct QualityPrefs: Equatable {
         Option(value: 0, label: "自动"),
         Option(value: 30, label: "30 fps"),
         Option(value: 60, label: "60 fps"),
+        Option(value: 90, label: "90 fps"),
         Option(value: 120, label: "120 fps"),
         Option(value: 144, label: "144 fps"),
     ]
@@ -274,6 +276,7 @@ struct QualityPrefs: Equatable {
         var fps: Int
         var kbps: Int
         var autoFps: Bool
+        var yuv444 = false
     }
 
     /// The small live preview on the hub.
@@ -296,8 +299,44 @@ struct QualityPrefs: Equatable {
         let autoFps = fpsPreset == 0
         let fps = autoFps ? 60 : min(max(fpsPreset, 15), 240)
         let kbps = mbpsPreset <= 0 ? 0 : mbpsPreset * 1000
-        return HostRequest(fitW: fitW, fitH: fitH, shortSide: shortSide, fps: fps, kbps: kbps, autoFps: autoFps)
+        return HostRequest(fitW: fitW, fitH: fitH, shortSide: shortSide, fps: fps, kbps: kbps, autoFps: autoFps, yuv444: yuv444)
     }
+}
+
+/// Global settings retain the upgrade defaults. Session edits belong only to the selected computer.
+struct StreamPreferences {
+    let defaults: UserDefaults
+    let deviceID: String?
+
+    private func key(_ name: String) -> String {
+        deviceID.map { "device.\($0).\(name)" } ?? name
+    }
+
+    private func value(_ name: String) -> NSNumber? {
+        (defaults.object(forKey: key(name)) ?? defaults.object(forKey: name)) as? NSNumber
+    }
+
+    var quality: QualityPrefs {
+        QualityPrefs(resPreset: value("quality_res")?.intValue ?? 0,
+                     fpsPreset: value("quality_fps")?.intValue ?? 0,
+                     mbpsPreset: value("quality_mbps")?.intValue ?? 0,
+                     yuv444: value("quality_yuv444")?.boolValue ?? false).sanitized()
+    }
+
+    var relayOnly: Bool { value("relay_only")?.boolValue ?? false }
+
+    func save(_ q: QualityPrefs) {
+        defaults.set(q.resPreset, forKey: key("quality_res"))
+        defaults.set(q.fpsPreset, forKey: key("quality_fps"))
+        defaults.set(q.mbpsPreset, forKey: key("quality_mbps"))
+        defaults.set(q.yuv444, forKey: key("quality_yuv444"))
+    }
+
+    func saveRelayOnly(_ on: Bool) { defaults.set(on, forKey: key("relay_only")) }
+}
+
+enum FullscreenOrientation: String, CaseIterable {
+    case auto, landscape, portrait
 }
 
 enum NetworkCheckLevel: String, Decodable {
@@ -578,58 +617,72 @@ enum HapticLevel: String, CaseIterable, Codable, Equatable {
     }
 }
 
+/// Floating fullscreen capsule size preset.
+enum CapsuleSize: String, Codable, CaseIterable, Equatable, Hashable {
+    case small
+    case medium
+    case large
+
+    var scale: CGFloat {
+        switch self {
+        case .small: return 1.0
+        case .medium: return 1.18
+        case .large: return 1.36
+        }
+    }
+
+    func label(isEnglish: Bool) -> String {
+        switch self {
+        case .small: return isEnglish ? "Small" : "小"
+        case .medium: return isEnglish ? "Medium" : "中"
+        case .large: return isEnglish ? "Large" : "大"
+        }
+    }
+}
+
 /// User preferences for touch ripples, haptics, floating wheel controls, and Auto-IME triggers.
 struct FeedbackPrefs: Equatable, Codable {
     var trackpadRipple: Bool = true
-    var trackpadHaptic: HapticLevel = .medium
+    var trackpadHoldRing: Bool = true
+    var trackpadHaptic: HapticLevel = .light
     var directRipple: Bool = true
-    var directHaptic: HapticLevel = .medium
-    var keyboardWheelHaptic: HapticLevel = .medium
-    var uiHaptic: HapticLevel = .medium
+    var directHoldRing: Bool = true
+    var directHaptic: HapticLevel = .light
+    var nativeTouchHaptic: HapticLevel = .light
+    var keyboardWheelHaptic: HapticLevel = .light
+    var uiHaptic: HapticLevel = .light
     var showScrollWheel: Bool = true
     var showPanWheel: Bool = true
-    var threeFingerAutoIme: Bool = false
-    var tapTextAutoIme: Bool = false
+    var threeFingerAutoIme: Bool = true
+    var tapTextAutoIme: Bool = true
+    var capsuleSize: CapsuleSize = .medium
 
     static let defaults = FeedbackPrefs()
 
     var isDefault: Bool { self == Self.defaults }
 
-    init(
-        trackpadRipple: Bool = true,
-        trackpadHaptic: HapticLevel = .medium,
-        directRipple: Bool = true,
-        directHaptic: HapticLevel = .medium,
-        keyboardWheelHaptic: HapticLevel = .medium,
-        uiHaptic: HapticLevel = .medium,
-        showScrollWheel: Bool = true,
-        showPanWheel: Bool = true,
-        threeFingerAutoIme: Bool = false,
-        tapTextAutoIme: Bool = false
-    ) {
-        self.trackpadRipple = trackpadRipple
-        self.trackpadHaptic = trackpadHaptic
-        self.directRipple = directRipple
-        self.directHaptic = directHaptic
-        self.keyboardWheelHaptic = keyboardWheelHaptic
-        self.uiHaptic = uiHaptic
-        self.showScrollWheel = showScrollWheel
-        self.showPanWheel = showPanWheel
-        self.threeFingerAutoIme = threeFingerAutoIme
-        self.tapTextAutoIme = tapTextAutoIme
+    func hasHoldCueWarning() -> Bool {
+        (!trackpadHoldRing && trackpadHaptic == .off) || (!directHoldRing && directHaptic == .off)
     }
+}
+
+extension FeedbackPrefs {
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         trackpadRipple = try c.decodeIfPresent(Bool.self, forKey: .trackpadRipple) ?? true
-        trackpadHaptic = try c.decodeIfPresent(HapticLevel.self, forKey: .trackpadHaptic) ?? .medium
+        trackpadHoldRing = try c.decodeIfPresent(Bool.self, forKey: .trackpadHoldRing) ?? true
+        trackpadHaptic = try c.decodeIfPresent(HapticLevel.self, forKey: .trackpadHaptic) ?? .light
         directRipple = try c.decodeIfPresent(Bool.self, forKey: .directRipple) ?? true
-        directHaptic = try c.decodeIfPresent(HapticLevel.self, forKey: .directHaptic) ?? .medium
-        keyboardWheelHaptic = try c.decodeIfPresent(HapticLevel.self, forKey: .keyboardWheelHaptic) ?? .medium
-        uiHaptic = try c.decodeIfPresent(HapticLevel.self, forKey: .uiHaptic) ?? .medium
+        directHoldRing = try c.decodeIfPresent(Bool.self, forKey: .directHoldRing) ?? true
+        directHaptic = try c.decodeIfPresent(HapticLevel.self, forKey: .directHaptic) ?? .light
+        nativeTouchHaptic = try c.decodeIfPresent(HapticLevel.self, forKey: .nativeTouchHaptic) ?? .light
+        keyboardWheelHaptic = try c.decodeIfPresent(HapticLevel.self, forKey: .keyboardWheelHaptic) ?? .light
+        uiHaptic = try c.decodeIfPresent(HapticLevel.self, forKey: .uiHaptic) ?? .light
         showScrollWheel = try c.decodeIfPresent(Bool.self, forKey: .showScrollWheel) ?? true
         showPanWheel = try c.decodeIfPresent(Bool.self, forKey: .showPanWheel) ?? true
-        threeFingerAutoIme = try c.decodeIfPresent(Bool.self, forKey: .threeFingerAutoIme) ?? false
-        tapTextAutoIme = try c.decodeIfPresent(Bool.self, forKey: .tapTextAutoIme) ?? false
+        threeFingerAutoIme = try c.decodeIfPresent(Bool.self, forKey: .threeFingerAutoIme) ?? true
+        tapTextAutoIme = try c.decodeIfPresent(Bool.self, forKey: .tapTextAutoIme) ?? true
+        capsuleSize = try c.decodeIfPresent(CapsuleSize.self, forKey: .capsuleSize) ?? .medium
     }
 }

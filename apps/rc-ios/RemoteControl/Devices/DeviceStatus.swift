@@ -25,6 +25,7 @@ struct DeviceStatus {
     }
 
     let device: DeviceItem
+    var isChinese: Bool = true
 
     // MARK: - State
 
@@ -77,20 +78,20 @@ struct DeviceStatus {
 
     /// The line under the device name. Path, latency and "已记住" have their own chips.
     var subtitle: String {
-        if askIn { return "想记住这台设备 · 同意后可长期保存" }
-        if askOut { return "已发送记住请求 · 等待电脑端同意" }
-        if isTryingDirect { return "正在尝试直连" }
-        if device.isOnline { return "在线" }
+        if askIn { return MobileUiStrings.devicesRememberAsking(isChinese: isChinese) }
+        if askOut { return MobileUiStrings.devicesRememberSent(isChinese: isChinese) }
+        if isTryingDirect { return isChinese ? "正在尝试直连" : "Trying direct connection…" }
+        if device.isOnline { return MobileUiStrings.devicesStatusOnline(isChinese: isChinese) }
         switch device.status {
         case "checking":
-            return "检测连接中…"
+            return MobileUiStrings.devicesStatusChecking(isChinese: isChinese)
         case "unreachable":
-            return "无法连接（点此重试）"
+            return isChinese ? "\(MobileUiStrings.devicesStatusUnreachable(isChinese: true))（点此重试）" : "\(MobileUiStrings.devicesStatusUnreachable(isChinese: false)) (tap to retry)"
         case "refused":
-            let reason = device.error.isEmpty ? "对方拒绝连接" : device.error
-            return "\(reason)（点此重试）"
+            let reason = device.error.isEmpty ? MobileUiStrings.devicesStatusRefused(isChinese: isChinese) : device.error
+            return isChinese ? "\(reason)（点此重试）" : "\(reason) (tap to retry)"
         default:
-            return "离线"
+            return MobileUiStrings.devicesStatusOffline(isChinese: isChinese)
         }
     }
 

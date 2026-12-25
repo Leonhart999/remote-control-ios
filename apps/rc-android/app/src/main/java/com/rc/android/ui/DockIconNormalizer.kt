@@ -1,25 +1,21 @@
 package com.rc.android.ui
 
 import android.graphics.Bitmap
-import android.graphics.BlurMaskFilter
 import android.graphics.Canvas
-import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Rect
 import android.graphics.RectF
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import kotlin.math.abs
 import kotlin.math.max
 
 /**
- * Pure Apple macOS-style optical icon normalization for the Dock.
+ * Pure Apple macOS-style icon normalization for the Dock.
  *
- * Principles matching macOS Dock:
- * - NEVER wraps free-form icons (Folder, VS Code, Chrome, OneNote, etc.) in artificial square boxes.
- * - NEVER crops away any opaque pixels (preserving stepped shapes like OneNote 100% intact).
- * - Trims only empty transparent margins, equalizes visual weight using Apple HIG optical overshoot
- *   (dense squircles ~86% matching Launchpad; circles/folders ~92-94%; open silhouettes ~95%),
- *   and bakes a subtle shape-hugging contact drop shadow once on decode (zero runtime GPU cost).
+ * - Strips opaque flat neutral-gray square backgrounds via border BFS flood-fill.
+ * - Trims empty transparent margins and scales cleanly to fill `OUT_SIZE x OUT_SIZE`
+ *   with zero baked drop shadow or border.
  */
 data class DockIconAsset(
     val bitmap: ImageBitmap,
@@ -28,6 +24,7 @@ data class DockIconAsset(
 object DockIconNormalizer {
     private const val OUT_SIZE = 128
     private const val ALPHA_THRESHOLD = 16
+    private const val MAX_STRIP_PIXELS = 512L * 512L
 
     fun normalize(src: Bitmap): DockIconAsset {
         val w = src.width
@@ -73,45 +70,169 @@ object DockIconNormalizer {
 
         val cw = maxX - minX + 1
         val ch = maxY - minY + 1
-        val boxArea = (cw * ch).coerceAtLeast(1)
-        val fillRatio = opaqueCount.toFloat() / boxArea.toFloat()
 
-        // Apple macOS HIG optical weight equalization on a transparent canvas:
-        // - Dense squircles (WeChat, Antigravity, Antigravity-tools): ~85% (matches Launchpad tile)
-        // - Circles / stepped icons (Chrome, OneNote, Folder): ~90-93%
-        // - Thin / open silhouettes (VS Code ribbon, Remote-control): ~94-95%
-        // Leave ~5% breathing room for the soft shape-hugging contact shadow so it never clips.
-        val targetFrac = (0.96f - 0.13f * fillRatio).coerceIn(0.84f, 0.94f)
-        val maxDim = max(cw, ch).toFloat()
+        var drawBmp = src
+        var srcRect = Rect(minX, minY, maxX + 1, maxY + 1)
+        var strippedBmp: Bitmap? = null
+
+        // Strip opaque flat neutral-gray square backgrounds BEFORE scaling.
+        if (cw >= 4 && ch >= 4 && cw.toLong() * ch.toLong() <= MAX_STRIP_PIXELS) {
+            val box = IntArray(cw * ch)
+            src.getPixels(box, 0, cw, minX, minY, cw, ch)
+            val corners = intArrayOf(
+                box[0],
+                box[cw - 1],
+                box[(ch - 1) * cw],
+                box[(ch - 1) * cw + (cw - 1)],
+            )
+            var cornersValid = true
+            var sumR = 0
+            var sumG = 0
+            var sumB = 0
+            for (c in corners) {
+                val a = c ushr 24
+                val r = (c ushr 16) and 0xFF
+                val g = (c ushr 8) and 0xFF
+                val b = c and 0xFF
+                val chroma = maxOf(r, g, b) - minOf(r, g, b)
+                val lum = 0.299f * r + 0.587f * g + 0.114f * b
+                if (a < 220 || chroma > 20 || lum < 60f || lum > 225f) {
+                    cornersValid = false
+                    break
+                }
+                sumR += r
+                sumG += g
+                sumB += b
+            }
+            if (cornersValid) {
+                val bgR = sumR / 4
+                val bgG = sumG / 4
+                val bgB = sumB / 4
+                for (c in corners) {
+                    val r = (c ushr 16) and 0xFF
+                    val g = (c ushr 8) and 0xFF
+                    val b = c and 0xFF
+                    if (abs(r - bgR) > 16 || abs(g - bgG) > 16 || abs(b - bgB) > 16) {
+                        cornersValid = false
+                        break
+                    }
+                }
+                if (cornersValid) {
+                    var perimTotal = 0
+                    var perimMatch = 0
+                    fun checkPerim(px: Int) {
+                        perimTotal++
+                        val r = (px ushr 16) and 0xFF
+                        val g = (px ushr 8) and 0xFF
+                        val b = px and 0xFF
+                        if ((px ushr 24) >= 220 &&
+                            abs(r - bgR) <= 22 &&
+                            abs(g - bgG) <= 22 &&
+                            abs(b - bgB) <= 22
+                        ) {
+                            perimMatch++
+                        }
+                    }
+                    for (x in 0 until cw) {
+                        checkPerim(box[x])
+                        checkPerim(box[(ch - 1) * cw + x])
+                    }
+                    for (y in 1 until ch - 1) {
+                        checkPerim(box[y * cw])
+                        checkPerim(box[y * cw + (cw - 1)])
+                    }
+                    if (perimTotal > 0 && perimMatch.toFloat() / perimTotal.toFloat() >= 0.85f) {
+                        val area = cw * ch
+                        val visited = BooleanArray(area)
+                        val queue = IntArray(area)
+                        var head = 0
+                        var tail = 0
+
+                        fun isBg(px: Int): Boolean {
+                            val a = px ushr 24
+                            if (a < ALPHA_THRESHOLD) return true
+                            val r = (px ushr 16) and 0xFF
+                            val g = (px ushr 8) and 0xFF
+                            val b = px and 0xFF
+                            return abs(r - bgR) <= 24 && abs(g - bgG) <= 24 && abs(b - bgB) <= 24
+                        }
+
+                        fun tryEnqueue(idx: Int) {
+                            if (!visited[idx] && isBg(box[idx])) {
+                                visited[idx] = true
+                                queue[tail++] = idx
+                            }
+                        }
+
+                        for (x in 0 until cw) {
+                            tryEnqueue(x)
+                            tryEnqueue((ch - 1) * cw + x)
+                        }
+                        for (y in 1 until ch - 1) {
+                            tryEnqueue(y * cw)
+                            tryEnqueue(y * cw + (cw - 1))
+                        }
+
+                        while (head < tail) {
+                            val idx = queue[head++]
+                            val x = idx % cw
+                            val y = idx / cw
+                            if (x > 0) tryEnqueue(idx - 1)
+                            if (x + 1 < cw) tryEnqueue(idx + 1)
+                            if (y > 0) tryEnqueue(idx - cw)
+                            if (y + 1 < ch) tryEnqueue(idx + cw)
+                        }
+
+                        var fgMinX = cw
+                        var fgMinY = ch
+                        var fgMaxX = -1
+                        var fgMaxY = -1
+                        var fgCount = 0
+                        for (y in 0 until ch) {
+                            val row = y * cw
+                            for (x in 0 until cw) {
+                                val idx = row + x
+                                if (!visited[idx] && (box[idx] ushr 24) >= ALPHA_THRESHOLD) {
+                                    fgMinX = minOf(fgMinX, x)
+                                    fgMaxX = maxOf(fgMaxX, x)
+                                    fgMinY = minOf(fgMinY, y)
+                                    fgMaxY = maxOf(fgMaxY, y)
+                                    fgCount++
+                                }
+                            }
+                        }
+
+                        if (fgCount >= 16 && fgCount.toFloat() < area * 0.85f && fgMaxX >= fgMinX && fgMaxY >= fgMinY) {
+                            for (i in 0 until area) {
+                                if (visited[i]) box[i] = 0
+                            }
+                            val cleaned = Bitmap.createBitmap(cw, ch, Bitmap.Config.ARGB_8888)
+                            cleaned.setPixels(box, 0, cw, 0, 0, cw, ch)
+                            strippedBmp = cleaned
+                            drawBmp = cleaned
+                            srcRect = Rect(fgMinX, fgMinY, fgMaxX + 1, fgMaxY + 1)
+                        }
+                    }
+                }
+            }
+        }
+
+        val drawW = srcRect.width()
+        val drawH = srcRect.height()
+        val targetFrac = 1.0f
+        val maxDim = max(drawW, drawH).toFloat()
         val scale = (OUT_SIZE * targetFrac) / maxDim
-        val dstW = cw * scale
-        val dstH = ch * scale
+        val dstW = drawW * scale
+        val dstH = drawH * scale
         val left = (OUT_SIZE - dstW) * 0.5f
-        val top = (OUT_SIZE - dstH) * 0.5f - 1.0f // Slight upward optical bias so shadow sits cleanly below
+        val top = (OUT_SIZE - dstH) * 0.5f
 
-        val srcRect = Rect(minX, minY, maxX + 1, maxY + 1)
         val dstRect = RectF(left, top, left + dstW, top + dstH)
-
-        // First render the clean trimmed & scaled icon onto a transparent layer
-        val glyphBmp = Bitmap.createBitmap(OUT_SIZE, OUT_SIZE, Bitmap.Config.ARGB_8888)
-        val glyphCanvas = Canvas(glyphBmp)
-        val iconPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG or Paint.DITHER_FLAG)
-        glyphCanvas.drawBitmap(src, srcRect, dstRect, iconPaint)
-
-        // Bake a subtle macOS contact drop shadow matching the icon's EXACT silhouette (never a square!)
         val out = Bitmap.createBitmap(OUT_SIZE, OUT_SIZE, Bitmap.Config.ARGB_8888)
         val outCanvas = Canvas(out)
-        val alphaMask = runCatching { glyphBmp.extractAlpha() }.getOrNull()
-        if (alphaMask != null) {
-            val shadowPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
-                color = Color.argb(62, 10, 14, 24)
-                maskFilter = BlurMaskFilter(4.5f, BlurMaskFilter.Blur.NORMAL)
-            }
-            outCanvas.drawBitmap(alphaMask, 0f, 3.0f, shadowPaint)
-            alphaMask.recycle()
-        }
-        outCanvas.drawBitmap(glyphBmp, 0f, 0f, iconPaint)
-        glyphBmp.recycle()
+        val iconPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG or Paint.DITHER_FLAG)
+        outCanvas.drawBitmap(drawBmp, srcRect, dstRect, iconPaint)
+        strippedBmp?.recycle()
 
         return DockIconAsset(bitmap = out.asImageBitmap())
     }

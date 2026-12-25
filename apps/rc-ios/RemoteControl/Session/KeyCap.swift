@@ -1,7 +1,6 @@
 import SwiftUI
 
-/// One key on the key bar. It sits on the glass panel, so it is a solid fill, never glass.
-/// An armed modifier gets the accent fill; a locked one a stronger accent and bold text.
+/// A shortcut pill; repeating keys share the full keyboard’s hold timing.
 struct KeyCap: View {
     let key: KeyBar.Key
     let state: ModifierState
@@ -9,20 +8,28 @@ struct KeyCap: View {
     /// Locks a modifier key at once; offered as the accessibility action 锁定.
     var onLock: () -> Void = {}
 
-    /// Key cap corner radius; reads concentric inside the panel's inner radius.
-    static let radius: CGFloat = 10
+    @State private var didRepeat = false
+    @State private var repeater: KeyRepeater?
 
     var body: some View {
-        Button(action: action) {
-            face
-                .font(capFont)
-                .frame(minWidth: Theme.Size.hit, minHeight: Theme.Size.hit)
-                .padding(.horizontal, Theme.Spacing.s)
-                .background(KeyCap.fill(state), in: RoundedRectangle(cornerRadius: Self.radius, style: .continuous))
-                .overlay(alignment: .bottom) { KeyCap.lockMark(state) }
-                .contentShape(RoundedRectangle(cornerRadius: Self.radius, style: .continuous))
+        Button {
+            if didRepeat {
+                didRepeat = false
+                return
+            }
+            action()
+        } label: {
+            Pill(key: key, state: state)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(
+            KeyCapPressStyle(
+                repeats: key.repeats,
+                onPressChanged: { pressing in
+                    handlePressChange(pressing)
+                }
+            )
+        )
+        .onDisappear { stopRepeat() }
         .accessibilityLabel(key.spoken ?? key.label)
         .accessibilityHint(key.mod ? KeyCap.modifierHint : "")
         .accessibilityValue(key.mod ? KeyCap.stateName(state) : "")
@@ -30,17 +37,73 @@ struct KeyCap: View {
         .modifier(KeyCap.LockAction(enabled: key.mod && state != .locked, lock: onLock))
     }
 
-    @ViewBuilder
-    private var face: some View {
-        if let symbol = key.symbol {
-            Image(systemName: symbol)
-        } else {
-            Text(key.label)
+    /// Shared face for tapped, repeatable, and held modifier shortcuts.
+    struct Pill: View {
+        let key: KeyBar.Key
+        let state: ModifierState
+        @Environment(\.verticalSizeClass) private var verticalSizeClass
+
+        private var slim: Bool { verticalSizeClass == .compact }
+        private static let danger = Color(red: 1, green: 69 / 255, blue: 58 / 255)
+        private var fill: Color {
+            switch state {
+            case .locked: return KeyCap.activeFill
+            case .armed: return .white.opacity(0x47 / 255)
+            case .off: return key.danger ? Self.danger.opacity(0x29 / 255) : .white.opacity(0x1A / 255)
+            }
+        }
+        private var border: Color {
+            switch state {
+            case .locked: return .white
+            case .armed: return .white.opacity(0x8C / 255)
+            case .off: return key.danger ? Self.danger.opacity(0x57 / 255) : .white.opacity(0x21 / 255)
+            }
+        }
+        private var ink: Color {
+            if state == .locked { return Theme.ControlCenter.inkDark }
+            return key.danger ? Color(red: 1, green: 105 / 255, blue: 97 / 255) : .white
+        }
+
+        var body: some View {
+            Group {
+                if let symbol = key.symbol { Image(systemName: symbol) }
+                else { Text(key.label) }
+            }
+            .font(.system(size: slim ? 11 : 12, weight: .semibold))
+            .lineLimit(1)
+            .foregroundStyle(ink)
+            .padding(.horizontal, slim ? 7 : 9)
+            .frame(minWidth: slim ? 30 : 36)
+            .frame(height: slim ? 26 : 32)
+            .background(fill, in: Capsule())
+            .overlay { Capsule().strokeBorder(border, lineWidth: 0.5) }
+            .overlay(alignment: .bottom) {
+                KeyCap.lockMark(state).colorMultiply(ink)
+            }
+            .contentShape(Capsule())
         }
     }
 
-    private var capFont: Font {
-        state != .off ? Font.subheadline.bold() : Font.subheadline.weight(.medium)
+    static let activeFill = Color(red: 245 / 255, green: 245 / 255, blue: 247 / 255)
+
+    private func handlePressChange(_ pressing: Bool) {
+        guard key.repeats else { return }
+        if pressing {
+            didRepeat = false
+            let r = KeyRepeater {
+                didRepeat = true
+                action()
+            }
+            repeater = r
+            r.start()
+        } else {
+            stopRepeat()
+        }
+    }
+
+    private func stopRepeat() {
+        repeater?.stop()
+        repeater = nil
     }
 
     static func fill(_ state: ModifierState) -> Color {
@@ -88,5 +151,23 @@ struct KeyCap: View {
         case .armed: return "已按住（单次）"
         case .locked: return "已锁定按住"
         }
+    }
+}
+
+/// Cooperates with horizontal `ScrollView` pan disambiguation while reporting press holds
+/// for repeatable keys and applying subtle Android-parity press scale (`0.93`).
+private struct KeyCapPressStyle: ButtonStyle {
+    let repeats: Bool
+    let onPressChanged: (Bool) -> Void
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.93 : 1.0)
+            .animation(.spring(response: 0.18, dampingFraction: 0.75), value: configuration.isPressed)
+            .onChange(of: configuration.isPressed) { pressing in
+                if repeats {
+                    onPressChanged(pressing)
+                }
+            }
     }
 }

@@ -105,8 +105,7 @@ enum ClipboardPayload: Equatable, Sendable {
         switch format {
         case .text:
             guard data.count <= ClipboardSyncLimits.maxTextBytes else { return nil }
-            let text = String(decoding: data, as: UTF8.self)
-            guard !text.isEmpty else { return nil }
+            guard let text = String(data: data, encoding: .utf8), !text.isEmpty else { return nil }
             return .text(text)
         case .png:
             guard data.count <= ClipboardSyncLimits.maxTransferBytes, isValidPngData(data) else { return nil }
@@ -165,7 +164,15 @@ enum ClipboardRemoteAction: Equatable, Sendable {
 /// 3. Defers remote payloads that arrive while backgrounded (when iOS restricts pasteboard
 ///    writes) and flushes the newest one immediately upon returning to the foreground.
 struct ClipboardSyncEngine: Equatable, Sendable {
-    var enabled: Bool
+    var enabled: Bool {
+        didSet {
+            if oldValue != enabled {
+                lastRemoteDigest = nil
+                lastPushedDigest = nil
+                pendingRemote = nil
+            }
+        }
+    }
     var autoPushOnForeground: Bool
 
     private(set) var lastObservedChangeCount: Int?
@@ -233,6 +240,7 @@ struct ClipboardSyncEngine: Equatable, Sendable {
         guard let payload = ClipboardPayload.decode(format: format, data: data) else { return .ignore }
         let digest = payload.digest
         if digest == lastRemoteDigest {
+            pendingRemote = nil
             return .ignore
         }
         if !isForeground {
@@ -241,6 +249,13 @@ struct ClipboardSyncEngine: Equatable, Sendable {
         }
         pendingRemote = nil
         return .applyNow(payload)
+    }
+
+    /// Discards a previously deferred remote payload if it still matches `pendingRemote`.
+    mutating func discardRemote(_ payload: ClipboardPayload) {
+        if pendingRemote == payload {
+            pendingRemote = nil
+        }
     }
 
     /// Must be called immediately after writing a remote payload into `UIPasteboard.general`.

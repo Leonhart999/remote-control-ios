@@ -15,46 +15,55 @@ struct SessionMonitorSection: View {
 
     var body: some View {
         if !model.hostMac || model.vdriverStatus == .installed || !model.monitors.isEmpty || model.vdisplayError != nil {
-            Section("显示器") {
-                ForEach(model.monitors) { monitor in
-                    HStack {
-                        Button {
-                            model.selectMonitor(monitor.index)
-                            onSelect()
-                        } label: {
-                            VStack(alignment: .leading) {
-                                Label(monitor.title, systemImage: monitor.isVirtual ? "display.2" : "display")
-                                Text(monitor.detail)
-                                    .font(.footnote)
-                                    .foregroundStyle(.secondary)
-                            }
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.borderless)
-                        .accessibilityAddTraits(monitor.index == model.currentMonitor ? .isSelected : [])
-                        if monitor.index == model.currentMonitor {
-                            Image(systemName: "checkmark").accessibilityHidden(true)
-                        }
-                        if monitor.isVirtual && monitor.kind != .persistent && !monitor.displayID.isEmpty {
-                            Button(role: .destructive) { pendingRemoval = monitor } label: {
-                                Label("关闭 \(monitor.title)", systemImage: "xmark.circle")
-                                    .labelStyle(.iconOnly)
-                                    .frame(minWidth: Theme.Size.hit, minHeight: Theme.Size.hit)
+            Section(model.tr("显示器", "Displays")) {
+                if model.monitors.isEmpty {
+                    Text(model.tr("暂无可用显示器", "No Display Available"))
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(model.monitors) { monitor in
+                        HStack {
+                            Button {
+                                model.selectMonitor(monitor.index)
+                                onSelect()
+                            } label: {
+                                VStack(alignment: .leading) {
+                                    Label(monitor.title, systemImage: monitor.isVirtual ? "display.2" : "display")
+                                    Text(monitor.detail)
+                                        .font(.footnote)
+                                        .foregroundStyle(.secondary)
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .contentShape(Rectangle())
                             }
                             .buttonStyle(.borderless)
+                            .accessibilityAddTraits(monitor.index == model.currentMonitor ? .isSelected : [])
+                            if monitor.index == model.currentMonitor {
+                                Image(systemName: "checkmark").accessibilityHidden(true)
+                            }
+                            if monitor.isVirtual && monitor.kind != .persistent && !monitor.displayID.isEmpty {
+                                Button(role: .destructive) { pendingRemoval = monitor } label: {
+                                    Label(model.tr("关闭 \(monitor.title)", "Close \(monitor.title)"), systemImage: "xmark.circle")
+                                        .labelStyle(.iconOnly)
+                                        .frame(minWidth: Theme.Size.hit, minHeight: Theme.Size.hit)
+                                }
+                                .buttonStyle(.borderless)
+                            }
                         }
                     }
                 }
                 if !model.hostMac || model.vdriverStatus == .installed {
                     Button(action: onCreate) {
-                        Label("新建虚拟屏", systemImage: "plus.rectangle")
+                        Label(model.tr("新建虚拟屏", "New Virtual Display"), systemImage: "plus.rectangle")
                     }
                     .disabled(!model.canOpenVirtualDisplay)
                     if model.virtualDisplayCount >= AppModel.maxVirtualDisplays {
-                        Text("已达到 \(AppModel.maxVirtualDisplays) 块虚拟屏的上限")
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
+                        Text(model.tr(
+                            "已达到 \(AppModel.maxVirtualDisplays) 块虚拟屏的上限",
+                            "Reached the limit of \(AppModel.maxVirtualDisplays) virtual displays"
+                        ))
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
                     }
                 }
                 if let error = model.vdisplayError {
@@ -108,6 +117,13 @@ struct SessionMonitorSection: View {
                 }
             }
             .disabled(model.pendingPrivacy != nil || !model.canTogglePrivacy)
+
+            if !model.privacyNotice.isEmpty {
+                Text(model.privacyNotice)
+                    .font(.footnote)
+                    .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
 
             if !model.hostMac {
                 VStack(alignment: .leading, spacing: Theme.Spacing.s) {
@@ -168,9 +184,47 @@ struct SessionMonitorSection: View {
                     set: { model.setLockOnDisconnect($0) }
                 )
             ) {
-                Label(model.tr("断开连接时自动锁屏", "Lock on Disconnect"), systemImage: "lock.fill")
+                HStack(spacing: 6) {
+                    Label(model.tr("断开连接时自动锁屏", "Lock on Disconnect"), systemImage: "lock.fill")
+                    if model.privacyScreen {
+                        Text(model.tr("隐私屏强制开启", "Forced"))
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(Color.accentColor)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(Color.accentColor.opacity(0.14), in: Capsule())
+                    }
+                }
             }
             .disabled(!model.privacyAllowed || model.privacyScreen || model.phase != .connected)
+            .contentShape(Rectangle())
+            .onTapGesture {
+                guard model.privacyScreen else { return }
+                playFeedbackHaptic(level: model.feedbackPrefs.uiHaptic, style: .light)
+                model.showToast(model.tr(
+                    "隐私屏开启时必须保持断开自动锁屏，关闭隐私屏后可更改。",
+                    "Lock on Disconnect is required while Privacy Screen is active."
+                ))
+            }
+
+            Button {
+                playFeedbackHaptic(level: model.feedbackPrefs.uiHaptic, style: .light)
+                if model.hostMac {
+                    model.sendMacForceQuit()
+                    model.showToast(model.tr("已发送强制退出 (⌘⌥Esc)", "Sent Force Quit (⌘⌥Esc)"))
+                } else {
+                    model.sendCtrlAltDel()
+                    model.showToast(model.tr("已发送 Ctrl+Alt+Del", "Sent Ctrl+Alt+Del"))
+                }
+            } label: {
+                Label(
+                    model.hostMac
+                        ? model.tr("强制退出 (⌘⌥Esc)", "Force Quit (⌘⌥Esc)")
+                        : model.tr("发送 Ctrl+Alt+Del", "Send Ctrl+Alt+Del"),
+                    systemImage: model.hostMac ? "xmark.octagon" : "key.horizontal"
+                )
+            }
+            .disabled(model.phase != .connected || !model.canSendSessionInput || model.remoteLocked || (!model.hostMac && model.hostLinux))
 
             if model.remoteLocked && model.remoteCanUnlock {
                 Button(action: model.triggerManualUnlock) {
@@ -196,32 +250,36 @@ struct SessionMonitorSection: View {
             Text(model.tr("请先在电脑上安装虚拟显示驱动，或继续使用黑屏遮罩。已保留自动隐私设置。",
                           "Install the virtual display driver on the computer or keep using Black Overlay. Auto-privacy has not changed."))
         }
-        .confirmationDialog("关闭虚拟屏", isPresented: Binding(get: { pendingRemoval != nil }, set: { if !$0 { pendingRemoval = nil } }), titleVisibility: .visible, presenting: pendingRemoval) { monitor in
-            Button("关闭 \(monitor.title)", role: .destructive) {
+        .confirmationDialog(model.tr("关闭虚拟屏", "Close Virtual Display"), isPresented: Binding(get: { pendingRemoval != nil }, set: { if !$0 { pendingRemoval = nil } }), titleVisibility: .visible, presenting: pendingRemoval) { monitor in
+            Button(model.tr("关闭 \(monitor.title)", "Close \(monitor.title)"), role: .destructive) {
                 if let current = model.monitors.first(where: { $0.displayID == monitor.displayID && $0.kind == monitor.kind }) {
                     model.closeVirtualDisplay(current)
                 }
             }
-            Button("取消", role: .cancel) {}
+            Button(model.tr("取消", "Cancel"), role: .cancel) {}
         } message: { _ in
-            Text("该虚拟屏将从电脑上移除。")
+            Text(model.tr("该虚拟屏将从电脑上移除。", "This virtual display will be removed from the computer."))
         }
     }
 
     private func dpiScalingSection(for monitor: MonitorInfo) -> some View {
-        Section {
+        let activeDpi = model.sessionMonitorDpi[monitor.displayID]
+            ?? (model.vdisplayPreferences.rememberMonitorDpi ? (model.vdisplayPreferences.monitorDpi[monitor.displayID] ?? 0) : 0)
+        let isDefaultDpi = activeDpi == 0
+        let scaleLabel = activeDpi != 0 ? "\(activeDpi)%" : monitor.scaleLabel
+        return Section {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: Theme.Spacing.xs) {
                     dpiChip(
                         title: model.tr("恢复默认", "Reset Default"),
-                        selected: false
+                        selected: isDefaultDpi
                     ) {
                         model.setMonitorDpi(monitorId: monitor.displayID, dpiPercent: 0)
                     }
                     ForEach(monitor.dpiSteps, id: \.self) { step in
                         dpiChip(
                             title: "\(step)%",
-                            selected: monitor.dpiPercent == step
+                            selected: activeDpi == step
                         ) {
                             model.setMonitorDpi(monitorId: monitor.displayID, dpiPercent: step)
                         }
@@ -240,7 +298,7 @@ struct SessionMonitorSection: View {
         } header: {
             HStack {
                 Text(model.tr("显示缩放", "Display Scale"))
-                if let label = monitor.scaleLabel {
+                if let label = scaleLabel {
                     Spacer()
                     Text(label)
                         .font(.footnote)

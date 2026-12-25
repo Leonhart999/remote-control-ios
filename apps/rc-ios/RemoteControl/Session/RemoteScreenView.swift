@@ -257,7 +257,6 @@ final class RemoteScreenView: UIView {
     // Tuning in points (Android uses the same numbers in dp).
     private let touchSlop: CGFloat = 8
     private let dragMicroSlop: CGFloat = 6
-    private let pinchSlop: CGFloat = 18
     private let doubleTapMaxDist: CGFloat = 44
     private let autoPanMargin: CGFloat = 28
 
@@ -267,29 +266,37 @@ final class RemoteScreenView: UIView {
     private var nativeToken: UInt64 = 0
     private var active: [UITouch] = []
     private var route = Route.none
+    private var cursorChecked = false
+    private var lastTrackpadMoveMs: Double?
     private var lastMouseSentMs: Double = 0
     private var lastSentMouseNorm: CGPoint?
     private var lastPanMouseMs: Double = 0
     private var longPressTimer: Timer?
     private var pendingTapTimer: Timer?
     private var edgeTimer: Timer?
-    private var scrollMomentum = ScrollMomentumEngine()
+    private enum MotionTarget { case wheel(Bool, WheelCarry), canvas(CGPoint) }
+    private var motionTarget: MotionTarget?
+    private var motionDecay = GestureDecay(velocity: 0, stopSpeed: 40)
+    private var snapStart: (time: Double, zoom: CGFloat, pan: CGPoint)?
+    private let holdRing = CAShapeLayer()
+    private let holdTrack = CAShapeLayer()
+    private let holdColor = UIColor(red: 1, green: 214.0 / 255, blue: 10.0 / 255, alpha: 1)
+    private var lastGestureLift: CGFloat = 0
+    private var previousGestureLift: CGFloat = 0
+    private var directOnVideo = true
     private var scrollMomentumTimer: Timer?
     private var lastMomentumTickMs: Double = 0
     private var directCursorFadeTimer: Timer?
     private var showTransientDirectCursor = false
     private var isDirectDragStreaming = false
     private var dragPos = CGPoint.zero
-    /// A mouse button went down during the current gesture.
-    private var pressedInGesture = false
     private lazy var trackpad = TrackpadGestureController(
         touchSlop: touchSlop,
         dragMicroSlopPx: dragMicroSlop,
         doubleTapMaxDistPx: doubleTapMaxDist,
-        pinchSlopPx: pinchSlop,
         callbacks: self
     )
-    private lazy var direct = DirectGestureController(touchSlop: touchSlop, pinchSlopPx: pinchSlop, callbacks: self)
+    private lazy var direct = DirectGestureController(touchSlop: touchSlop, callbacks: self)
 
     // Apple Pencil and iPad trackpad / mouse.
     private var penTouch: UITouch?
@@ -366,6 +373,15 @@ final class RemoteScreenView: UIView {
         fallbackCursorLayer.isHidden = true
         layer.addSublayer(fallbackCursorLayer)
         layer.addSublayer(pencilIndicator.layer)
+        holdTrack.fillColor = nil
+        holdTrack.strokeColor = holdColor.withAlphaComponent(0.22).cgColor
+        holdTrack.lineWidth = 2.5
+        holdTrack.isHidden = true
+        layer.addSublayer(holdTrack)
+        holdRing.fillColor = nil
+        holdRing.lineWidth = 2
+        holdRing.isHidden = true
+        layer.addSublayer(holdRing)
 
         // Cursor updates can arrive every frame. Update the layer without invalidating SwiftUI.
         hostCursorObservation = model.hostCursor.$position.sink { [weak self] position in
@@ -437,6 +453,7 @@ final class RemoteScreenView: UIView {
         pendingTapTimer?.invalidate()
         edgeTimer?.invalidate()
         scrollMomentumTimer?.invalidate()
+        nativeMoveTick?.invalidate()
         directCursorFadeTimer?.invalidate()
         pointerEdgeTimer?.invalidate()
         keyRepeatTimer?.invalidate()
@@ -582,8 +599,8 @@ final class RemoteScreenView: UIView {
         if touchMode != .trackpad { bridge.mouseMove(lastTapNorm.x, lastTapNorm.y) }
     }
 
-    private func toStream(_ p: CGPoint) -> CGPoint? {
-        ViewMapping.screenToStream(p, container: container, stream: streamSize, scale: zoom, pan: drawPan)
+    private func toStream(_ p: CGPoint, clamp: Bool = true) -> CGPoint? {
+        ViewMapping.screenToStream(p, container: container, stream: streamSize, scale: zoom, pan: drawPan, clamp: clamp)
     }
 
     private func toScreen(_ n: CGPoint) -> CGPoint? {
@@ -677,24 +694,24 @@ final class RemoteScreenView: UIView {
 
     /// White = left click, yellow = right click or long press reached (as on Android).
     private func ripple(at p: CGPoint, right: Bool) {
-        let color = right ? UIColor.systemYellow : UIColor.white
+        let color = right ? holdColor : UIColor.white
         let ring = CAShapeLayer()
         ring.path = UIBezierPath(ovalIn: CGRect(x: -22, y: -22, width: 44, height: 44)).cgPath
         ring.position = p
-        ring.fillColor = color.withAlphaComponent(0.18).cgColor
-        ring.strokeColor = color.withAlphaComponent(0.9).cgColor
-        ring.lineWidth = 2
+        ring.fillColor = nil
+        ring.strokeColor = color.cgColor
+        ring.lineWidth = 1.75
         layer.addSublayer(ring)
         let scale = CABasicAnimation(keyPath: "transform.scale")
-        scale.fromValue = 0.45
+        scale.fromValue = 6.0 / 22
         scale.toValue = 1
         let fade = CABasicAnimation(keyPath: "opacity")
-        fade.fromValue = 0.9
+        fade.fromValue = 0.72
         fade.toValue = 0
         let group = CAAnimationGroup()
         group.animations = [scale, fade]
-        group.duration = 0.35
-        group.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        group.duration = 0.21
+        group.timingFunction = CAMediaTimingFunction(controlPoints: 0.4, 0, 0.2, 1)
         ring.opacity = 0
         CATransaction.begin()
         CATransaction.setCompletionBlock { ring.removeFromSuperlayer() }
@@ -708,7 +725,9 @@ final class RemoteScreenView: UIView {
 
     private static func nowMsInt() -> Int64 { Int64(nowMs()) }
 
-    private func points() -> [CGPoint] { active.map { $0.location(in: self) } }
+    private func contact(_ t: UITouch) -> GestureContact {
+        GestureContact(id: Int(bitPattern: ObjectIdentifier(t)), pos: t.location(in: self))
+    }
 
     private func mouseMoveThrottled(_ n: CGPoint, force: Bool = false) {
         let now = Self.nowMs()
@@ -724,7 +743,7 @@ final class RemoteScreenView: UIView {
     }
 
     /// Moves the trackpad cursor by a finger delta with the acceleration curve.
-    private func moveCursorBy(_ dx: CGFloat, _ dy: CGFloat, dtMs: CGFloat, force: Bool) {
+    private func moveCursorBy(_ dx: CGFloat, _ dy: CGFloat, dtMs: CGFloat) {
         let sw = max(streamSize.width, 1)
         let sh = max(streamSize.height, 1)
         let fitted = ViewMapping.fittedSize(container: container, stream: streamSize) ?? container
@@ -740,7 +759,7 @@ final class RemoteScreenView: UIView {
             y: ViewMapping.clamp01(cursorNorm.y + dy * step / sh)
         )
         autoPanForCursor()
-        mouseMoveThrottled(cursorNorm, force: force)
+        sendMouseMove(nx: cursorNorm.x, ny: cursorNorm.y)
         if hasTypingOverlay {
             relayout()
         } else {
@@ -764,31 +783,14 @@ final class RemoteScreenView: UIView {
         }
     }
 
-    private func applyPinchPan(centroid: CGPoint, prev: CGPoint?, span: CGFloat, prevSpan: CGFloat, recenterCursor: Bool) {
+    private func applyPinchPan(centroid: CGPoint, prev: CGPoint?, span: CGFloat, prevSpan: CGFloat) {
         userAdjustedViewport = true
-        let ratio = prevSpan > 1 ? min(max(span / prevSpan, 0.75), 1.35) : 1
-        let newScale = min(max(zoom * ratio, 1), 6)
-        let raw = ViewMapping.pinchPan(currentPan: pan, scale: zoom, newScale: newScale, centroid: centroid,
-                                       prevCentroid: prev, container: container, stream: streamSize)
-        if newScale <= 1.02 {
-            zoom = 1
-            pan = .zero
-            relayout()
-            return
-        }
+        let newScale = min(span, prevSpan) < 24 ? zoom : min(max(zoom * span / prevSpan, 1), 6)
+        pan = ViewMapping.pinchPan(currentPan: pan, scale: zoom, newScale: newScale, centroid: centroid,
+                                   prevCentroid: prev, container: container, stream: streamSize,
+                                   previousLift: previousGestureLift, lift: drawPan.y - pan.y)
         zoom = newScale
-        pan = ViewMapping.clampPan(raw, scale: newScale, container: container, stream: streamSize)
         relayout()
-        guard recenterCursor else { return }
-        // A pinch that pushed the cursor off screen brings it back to the centre, so the next
-        // trackpad touch does not snap the view back to the old corner.
-        let cur = toScreen(cursorNorm)
-        let onScreen = cur.map { bounds.contains($0) } ?? false
-        if !onScreen, let c = toStream(CGPoint(x: container.width * 0.5, y: container.height * 0.5)) {
-            cursorNorm = c
-            bridge.mouseMove(c.x, c.y)
-            if hasTypingOverlay { relayout() } else { updateCursor() }
-        }
     }
 
     /// A direct-mode drag (or the iPad pointer) near an edge slides the zoomed picture that
@@ -882,8 +884,21 @@ final class RemoteScreenView: UIView {
     // MARK: - Native touch
 
     private var nativeHold: DispatchWorkItem?
+    private var nativeTap: NativeTapCandidate<ObjectIdentifier>?
+    private var pendingNativeMove: [FingerFrame.Contact]?
+    private var nativeMoveTick: CADisplayLink?
+
+    @objc private func flushNativeMove() {
+        nativeMoveTick?.invalidate(); nativeMoveTick = nil
+        guard let move = pendingNativeMove else { return }
+        pendingNativeMove = nil
+        guard canSendInput, video.isHost(self), model?.matchesSessionToken(nativeToken) == true,
+              model?.sessionSheetPresented == false else { cancelNativeFingers(); return }
+        bridge.touchFrame(move, sessionToken: nativeToken)
+    }
 
     private func cancelNativeFingers() {
+        nativeMoveTick?.invalidate(); nativeMoveTick = nil; pendingNativeMove = nil; nativeTap = nil
         nativeHold?.cancel()
         nativeHold = nil
         if nativeFingers.cancelAll() {
@@ -892,18 +907,25 @@ final class RemoteScreenView: UIView {
         nativeToken = 0
     }
 
-    private func nativeSample(_ touches: Set<UITouch>, phase: FingerFrame.Phase) {
+    private func nativeSample(_ touches: Set<UITouch>, phase: FingerFrame.Phase, event: UIEvent?) {
         guard touchMode == .native, penTouch == nil else { return }
         guard let model, model.touchCapable, model.touchMode == .native, !model.sessionSheetPresented,
               video.isHost(self), nativeToken == 0 || nativeToken == model.sessionGeneration,
-              let frame = ViewMapping.videoFrame(container: container, stream: streamSize, scale: zoom, pan: drawPan)
+              container.width > 0, container.height > 0
         else { cancelNativeFingers(); return }
         let points: [(ObjectIdentifier, CGPoint)] = touches.compactMap { touch in
             guard touch.type == .direct else { return nil }
             let point = touch.location(in: self)
-            guard phase != .down || frame.contains(point), let norm = toStream(point) else { return nil }
-            return (ObjectIdentifier(touch), norm)
+            guard let norm = toStream(point, clamp: phase != .down) else { return nil }
+            return (ObjectIdentifier(touch), FingerFrame.wirePoint(norm))
         }
+        let fingers = touches.filter { $0.type == .direct }
+        if phase == .down && !fingers.isEmpty { nativeTap = nil }
+        if let tap = nativeTap, let finger = fingers.first(where: { ObjectIdentifier($0) == tap.id }),
+           phase == .cancel || !tap.staysWithinSlop(finger.location(in: self), slop: touchSlop) {
+            nativeTap = nil
+        }
+        if phase != .move { flushNativeMove() }
         if phase == .up, let final = nativeFingers.finalMove(points) {
             bridge.touchFrame(final, sessionToken: nativeToken)
         }
@@ -915,7 +937,11 @@ final class RemoteScreenView: UIView {
         if phase == .down {
             nativeToken = model.sessionGeneration
             model.retireDirectIme()
-            if let first = contacts.first { lastTapNorm = first.point }
+            if contacts.count == 1, let finger = fingers.first,
+               event?.touches(for: self)?.filter({ $0.type == .direct && $0.phase != .ended && $0.phase != .cancelled }).count == 1 {
+                nativeTap = NativeTapCandidate(id: ObjectIdentifier(finger), origin: finger.location(in: self),
+                    downMs: Int64(finger.timestamp * 1000), imeEpoch: canProbeIme ? model.imeEpoch : nil)
+            }
             if nativeFingers.holding {
                 let token = nativeToken
                 let work = DispatchWorkItem { [weak self] in
@@ -927,8 +953,23 @@ final class RemoteScreenView: UIView {
                 DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(580), execute: work)
             }
         }
-        bridge.touchFrame(contacts, sessionToken: nativeToken)
+        if phase == .move {
+            pendingNativeMove = contacts
+            if nativeMoveTick == nil {
+                let link = CADisplayLink(target: self, selector: #selector(flushNativeMove))
+                link.add(to: .main, forMode: .common); nativeMoveTick = link
+            }
+        } else {
+            bridge.touchFrame(contacts, sessionToken: nativeToken)
+        }
         if nativeFingers.isEmpty {
+            if phase == .up, let tap = nativeTap, let finger = fingers.first(where: { ObjectIdentifier($0) == tap.id }),
+               tap.acceptsLift(finger.location(in: self), ms: Int64(finger.timestamp * 1000), slop: touchSlop),
+               let norm = toStream(finger.location(in: self)) {
+                lastTapNorm = norm
+                if tap.imeEpoch == model.imeEpoch && canProbeIme { model.sendImeProbe(nx: norm.x, ny: norm.y) }
+            }
+            nativeTap = nil
             nativeToken = 0
             releaseModifiersHandler()
             if hasTypingOverlay { relayout() }
@@ -949,25 +990,27 @@ final class RemoteScreenView: UIView {
         for t in touches where t.type == .pencil {
             penBegan(t)
         }
+        if active.isEmpty { directOnVideo = true }
         var added = false
         for t in touches where t.type != .pencil {
             if t.type == .indirectPointer {
                 pointerBegan(t, event: event)
             } else if penTouch == nil && touchMode != .native {
+                if touchMode == .direct, toStream(t.location(in: self), clamp: false) == nil { directOnVideo = false }
                 active.append(t)
                 added = true
             }
             // While the pen is down a palm or finger is ignored, as on Android.
         }
-        nativeSample(touches, phase: .down)
+        nativeSample(touches, phase: .down, event: event)
         guard added else { return }
         if route == .none {
             beginGesture(brakedMomentum: brakedMomentum)
             // Fingers that land together arrive in one call: the state machine must see them
             // all, or a two-finger tap reads as a one-finger tap.
-            if active.count > 1 { updateGesture() }
+            if active.count > 1 { updateGesture(event) }
         } else {
-            updateGesture()
+            updateGesture(event)
         }
     }
 
@@ -990,8 +1033,8 @@ final class RemoteScreenView: UIView {
                 moved = true
             }
         }
-        nativeSample(touches, phase: .move)
-        if moved && route != .none { updateGesture() }
+        nativeSample(touches, phase: .move, event: event)
+        if moved && route != .none { updateGesture(event) }
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
@@ -1015,59 +1058,62 @@ final class RemoteScreenView: UIView {
             } else if isPointerTouch(t) {
                 if cancelled { releasePointer() } else { pointerLifted(t, event: event) }
             } else if let i = active.firstIndex(where: { $0 === t }) {
+                if !cancelled {
+                    let lifted = contact(t)
+                    if route == .direct { direct.onLift(lifted) } else { trackpad.onLift(lifted) }
+                }
                 active.remove(at: i)
                 fingerLifted = true
             }
         }
-        nativeSample(touches, phase: cancelled ? .cancel : .up)
+        nativeSample(touches, phase: cancelled ? .cancel : .up, event: event)
         guard fingerLifted, route != .none else { return }
         if cancelled {
             // The system took the touches (a notification, a system gesture): nothing stays held.
             cancelGesture()
             return
         }
-        updateGesture()
+        updateGesture(event)
     }
 
     private func beginGesture(brakedMomentum: Bool) {
         guard let first = active.first else { return }
         let pos = first.location(in: self)
-        let now = Self.nowMsInt()
+        let now = Int64(first.timestamp * 1000)
+        let id = contact(first).id
+        lastGestureLift = drawPan.y - pan.y
         if touchMode == .direct {
-            let inVideo = ViewMapping.videoFrame(
-                container: container, stream: streamSize, scale: zoom, pan: drawPan
-            )?.contains(pos) ?? false
-            let suppressTap = brakedMomentum || !inVideo
-            if suppressTap {
-                trackpad.cancelPendingTap()
-            } else {
-                trackpad.flushPendingTap()
-            }
+            let suppressTap = brakedMomentum || !directOnVideo
             route = .direct
-            direct.onFirstDown(pos: pos, nowMs: now, suppressTap: suppressTap)
-            scheduleLongPress(direct.longPressRemainingMs(nowMs: now))
+            direct.onFirstDown(pos: pos, nowMs: now, id: id, onVideo: directOnVideo, suppressTap: suppressTap)
+            scheduleLongPress(direct.longPressRemainingMs(nowMs: Self.nowMsInt()), at: feedbackPrefs.directHoldRing ? pos : nil, total: directLongPressMs)
         } else {
             route = .trackpad
-            trackpad.onFirstDown(pos: pos, nowMs: now, suppressTap: brakedMomentum)
-            scheduleLongPress(trackpad.longPressRemainingMs(nowMs: now))
+            trackpad.onFirstDown(pos: pos, nowMs: now, id: id, suppressTap: brakedMomentum)
+            scheduleLongPress(trackpad.longPressRemainingMs(nowMs: Self.nowMsInt()), at: feedbackPrefs.trackpadHoldRing ? toScreen(cursorNorm) : nil, total: gestureLongPressMs)
         }
     }
 
     /// Feeds the fingers still down to the state machine; ends the gesture when none are left.
-    private func updateGesture() {
-        let now = Self.nowMsInt()
-        let pressed = points()
+    private func updateGesture(_ event: UIEvent?) {
+        let now = event.map { Int64($0.timestamp * 1000) } ?? Self.nowMsInt()
+        previousGestureLift = lastGestureLift
+        lastGestureLift = drawPan.y - pan.y
+        let pressed = active.map(contact)
         switch route {
         case .trackpad:
-            if trackpad.onPointerUpdate(pressed: pressed, nowMs: now) { endGesture() }
+            if trackpad.update(pressed, nowMs: now) { endGesture() }
+            else if trackpad.mode != .pending { cancelProgressRing() }
         case .direct:
-            if direct.onPointerUpdate(pressed: pressed, nowMs: now) { endGesture() }
+            if direct.update(pressed, nowMs: now, onVideo: directOnVideo) { endGesture() }
+            else if direct.mode != .pending { cancelProgressRing() }
         case .none:
             break
         }
     }
 
     private func endGesture() {
+        clearHoldRing()
         longPressTimer?.invalidate()
         longPressTimer = nil
         stopEdgeTimer()
@@ -1078,12 +1124,6 @@ final class RemoteScreenView: UIView {
             pendingDirectFocus = nil
             lastTapNorm = focus
             if hasTypingOverlay { relayout() }
-        }
-        // A press that ended any way (also a drag turned into a pinch) was the click armed
-        // modifiers were waiting for.
-        if pressedInGesture {
-            pressedInGesture = false
-            releaseModifiersHandler()
         }
     }
 
@@ -1127,10 +1167,52 @@ final class RemoteScreenView: UIView {
         endGesture()
     }
 
-    private func scheduleLongPress(_ remainingMs: Int64?) {
+    private func showHoldRing(at pos: CGPoint, radius: CGFloat, color: UIColor, width: CGFloat = 2.5, fill: UIColor? = nil) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        holdTrack.removeAllAnimations(); holdTrack.isHidden = true
+        holdRing.removeAllAnimations()
+        holdRing.lineWidth = width; holdRing.lineCap = .round
+        holdRing.fillColor = fill?.cgColor
+        holdRing.position = pos
+        holdRing.path = UIBezierPath(arcCenter: .zero, radius: radius, startAngle: -.pi / 2,
+                                     endAngle: 3 * .pi / 2, clockwise: true).cgPath
+        holdRing.strokeColor = color.cgColor
+        holdRing.strokeEnd = 1; holdRing.isHidden = false
+        CATransaction.commit()
+    }
+
+    func clearHoldRing() {
+        holdTrack.removeAllAnimations(); holdTrack.isHidden = true
+        holdRing.removeAllAnimations(); holdRing.isHidden = true
+    }
+
+    private func cancelProgressRing() {
+        if longPressTimer != nil {
+            longPressTimer?.invalidate(); longPressTimer = nil; clearHoldRing()
+        }
+    }
+
+    private func scheduleLongPress(_ remainingMs: Int64?, at pos: CGPoint?, total: Int64) {
         longPressTimer?.invalidate()
         longPressTimer = nil
         guard let ms = remainingMs else { return }
+        if let pos {
+            showHoldRing(at: pos, radius: route == .direct ? 36 : 24, color: holdColor.withAlphaComponent(0.9), width: 2.75)
+            CATransaction.begin(); CATransaction.setDisableActions(true)
+            holdTrack.position = pos; holdTrack.path = holdRing.path; holdTrack.isHidden = false
+            CATransaction.commit()
+            let fill = CABasicAnimation(keyPath: "strokeEnd")
+            fill.fromValue = 0; fill.toValue = 1
+            fill.duration = Double(total - 100) / 1000
+            fill.beginTime = holdRing.convertTime(CACurrentMediaTime(), from: nil) + Double(ms - total + 100) / 1000
+            fill.fillMode = .backwards
+            let show = CABasicAnimation(keyPath: "opacity")
+            show.fromValue = 0; show.toValue = 1; show.duration = 0.001
+            show.beginTime = fill.beginTime; show.fillMode = .backwards
+            holdTrack.add(show, forKey: "delay")
+            holdRing.add(fill, forKey: "progress")
+        }
         // Timers use target / selector so their callbacks run as plain main-thread methods.
         longPressTimer = Timer.scheduledTimer(
             timeInterval: Double(ms) / 1000, target: self, selector: #selector(longPressFired), userInfo: nil, repeats: false
@@ -1139,6 +1221,7 @@ final class RemoteScreenView: UIView {
 
     @objc private func longPressFired() {
         longPressTimer = nil
+        clearHoldRing()
         guard canSendInput else { return }
         switch route {
         case .trackpad: trackpad.onLongPressTimeout()
@@ -1186,39 +1269,51 @@ final class RemoteScreenView: UIView {
         }
     }
 
-    private func startScrollMomentum(vx: CGFloat, vy: CGFloat) {
+    private func startMotion(_ target: MotionTarget, velocity: CGFloat, stopSpeed: CGFloat) {
         stopScrollMomentum()
-        guard canSendInput else { return }
-        scrollMomentum.start(vx: vx, vy: vy)
-        guard scrollMomentum.isActive else { return }
+        motionTarget = target
+        motionDecay = GestureDecay(velocity: velocity, stopSpeed: stopSpeed)
+        startMotionTimer()
+    }
+
+    private func startMotionTimer() {
         lastMomentumTickMs = Self.nowMs()
-        scrollMomentumTimer = Timer.scheduledTimer(
-            timeInterval: 0.016, target: self, selector: #selector(scrollMomentumTick), userInfo: nil, repeats: true
-        )
+        scrollMomentumTimer = Timer.scheduledTimer(timeInterval: 0.016, target: self,
+            selector: #selector(scrollMomentumTick), userInfo: nil, repeats: true)
     }
 
     @discardableResult
     private func stopScrollMomentum() -> Bool {
-        let wasActive = scrollMomentum.isActive
-        scrollMomentumTimer?.invalidate()
-        scrollMomentumTimer = nil
-        scrollMomentum.stop()
-        return wasActive
+        let braking = motionTarget != nil
+        scrollMomentumTimer?.invalidate(); scrollMomentumTimer = nil
+        motionTarget = nil
+        if snapStart != nil { snapStart = nil; resetZoom() }
+        return braking
     }
 
     @objc private func scrollMomentumTick() {
-        guard canSendInput else {
-            stopScrollMomentum()
+        guard canSendInput else { stopScrollMomentum(); return }
+        let now = Self.nowMs()
+        if let start = snapStart {
+            let t = CGFloat(min(1, (now - start.time) / 160))
+            let remaining = (1 - t) * (1 - t) * (1 + 2 * t)
+            zoom = 1 + (start.zoom - 1) * remaining
+            pan = CGPoint(x: start.pan.x * remaining, y: start.pan.y * remaining)
+            relayout()
+            if t == 1 { snapStart = nil; stopScrollMomentum() }
             return
         }
-        let now = Self.nowMs()
-        let dt = CGFloat(max(now - lastMomentumTickMs, 1))
+        guard let target = motionTarget, let delta = motionDecay.step(seconds: CGFloat(now - lastMomentumTickMs) / 1000)
+        else { stopScrollMomentum(); return }
         lastMomentumTickMs = now
-        let keepGoing = scrollMomentum.step(dtMs: dt) { [weak self] delta, horizontal in
-            self?.bridge.wheel(delta, horizontal: horizontal)
-        }
-        if !keepGoing {
-            stopScrollMomentum()
+        switch target {
+        case let .wheel(horizontal, carry):
+            let step = carry.add(delta)
+            if step != 0 { bridge.wheel(step, horizontal: horizontal) }
+        case let .canvas(direction):
+            let prev = pan
+            onLocalPan(CGPoint(x: direction.x * delta, y: direction.y * delta))
+            if prev == pan { stopScrollMomentum() }
         }
     }
 
@@ -1772,10 +1867,23 @@ final class RemoteScreenView: UIView {
 // MARK: - Gesture callbacks
 
 extension RemoteScreenView: TrackpadCallbacks {
-    func currentCursor() -> CGPoint { cursorNorm }
+    private func recoverCursorIfNeeded(beforeWheel: Bool = false) {
+        guard !cursorChecked, touchMode == .trackpad else { return }
+        cursorChecked = true
+        guard !pointerHovering, pointerTouch == nil, pointerButtons.isEmpty, mouseLock == nil,
+              let pos = toScreen(hostCursorPosition ?? cursorNorm), !bounds.contains(pos),
+              let center = toStream(CGPoint(x: bounds.midX, y: bounds.midY)) else { return }
+        cursorNorm = center
+        if beforeWheel { sendMouseMove(nx: center.x, ny: center.y) }
+        updateCursor()
+    }
+
+    func currentCursor() -> CGPoint { recoverCursorIfNeeded(); return cursorNorm }
 
     func syncCursorForGestureStart() {
+        cursorChecked = false
         guard let hostCursorPosition else { return }
+        if let lastTrackpadMoveMs, Self.nowMs() - lastTrackpadMoveMs < 300 { return }
         cursorNorm = hostCursorPosition
         updateCursor()
     }
@@ -1783,6 +1891,7 @@ extension RemoteScreenView: TrackpadCallbacks {
     func sendMouseMove(nx: CGFloat, ny: CGFloat) {
         bridge.mouseMove(nx, ny)
         lastMouseSentMs = Self.nowMs()
+        lastTrackpadMoveMs = lastMouseSentMs
     }
 
     func sendMouseButton(button: Int, down: Bool) {
@@ -1801,14 +1910,15 @@ extension RemoteScreenView: TrackpadCallbacks {
         let alreadyRetired = button == 0 && down && retiredTapEpoch != nil && retiredTapEpoch == model?.imeEpoch
         if down { retiredTapEpoch = nil }
         bridge.mouseButton(button, down: down, resetIme: !alreadyRetired)
-        if down && route != .none { pressedInGesture = true }
     }
 
     func applyTrackpadDelta(dx: CGFloat, dy: CGFloat, dtMs: CGFloat, forceSend: Bool) {
-        moveCursorBy(dx, dy, dtMs: dtMs, force: forceSend)
+        recoverCursorIfNeeded()
+        moveCursorBy(dx, dy, dtMs: dtMs)
     }
 
     func sendWheel(delta: Int, horizontal: Bool) {
+        if route == .trackpad { recoverCursorIfNeeded(beforeWheel: true) }
         bridge.wheel(delta, horizontal: horizontal)
     }
 
@@ -1861,19 +1971,61 @@ extension RemoteScreenView: TrackpadCallbacks {
     // Shared by both protocols.
 
     func onLocalPinchPan(centroid: CGPoint, prevCentroid: CGPoint?, span: CGFloat, prevSpan: CGFloat) {
-        applyPinchPan(centroid: centroid, prev: prevCentroid, span: span, prevSpan: prevSpan, recenterCursor: route == .trackpad)
+        applyPinchPan(centroid: centroid, prev: prevCentroid, span: span, prevSpan: prevSpan)
     }
 
     func onReleaseModifiers() { releaseModifiersHandler() }
 
     func onToggleKeyboard() { toggleKeyboardHandler() }
 
-    func onScrollFling(vx: CGFloat, vy: CGFloat) {
-        startScrollMomentum(vx: vx, vy: vy)
+    func onTrackpadHoldArmed() {
+        if feedbackPrefs.trackpadHoldRing, let pos = toScreen(cursorNorm) {
+            showHoldRing(at: pos, radius: 24, color: holdColor.withAlphaComponent(0.95))
+        }
+    }
+
+    func onScrollStart(anchor: CGPoint?) {
+        if let anchor { onMouseTo(pos: anchor) }
+    }
+
+    func onTwoFingerTap(anchor: CGPoint?) {
+        if let anchor { directTwoFingerTap(at: anchor) } else { trackpadTwoFingerTap() }
+    }
+
+    func onPinchEnded() {
+        guard zoom > 1, zoom <= 1.04 else { return }
+        stopScrollMomentum()
+        snapStart = (Self.nowMs(), zoom, pan)
+        startMotionTimer()
+    }
+
+    func onScrollFling(velocity: CGFloat, horizontal: Bool, carry: WheelCarry) {
+        guard canSendInput, window?.isKeyWindow == true, modifiers?.anyActive != true else { return }
+        if route == .trackpad { recoverCursorIfNeeded(beforeWheel: true) }
+        startMotion(.wheel(horizontal, carry), velocity: velocity, stopSpeed: 40)
     }
 }
 
 extension RemoteScreenView: DirectCallbacks {
+    func zoomScale() -> CGFloat { zoom }
+
+    func onLocalPan(_ delta: CGPoint) {
+        guard zoom > 1 else { return }
+        pan = ViewMapping.clampPan(CGPoint(x: pan.x + delta.x, y: pan.y + delta.y), scale: zoom, container: container, stream: streamSize)
+        relayout()
+    }
+
+    func onPanFling(_ velocity: CGPoint) {
+        let speed = hypot(velocity.x, velocity.y)
+        startMotion(.canvas(CGPoint(x: velocity.x / speed, y: velocity.y / speed)), velocity: speed, stopSpeed: 20)
+    }
+
+    func onDirectHoldArmed(_ pos: CGPoint) {
+        if feedbackPrefs.directHoldRing { showHoldRing(at: pos, radius: 36, color: holdColor.withAlphaComponent(0.95)) }
+    }
+
+    func onDragHaptic() { playFeedbackHaptic(level: feedbackPrefs.directHaptic, style: .light) }
+
     func onMouseTo(pos: CGPoint) {
         // Intermediate drag moves are throttled; down/up/click and initial drag step are forced.
         let isIntermediateDrag = route == .direct && isDirectDragStreaming && direct.leftButtonDown
@@ -1882,12 +2034,19 @@ extension RemoteScreenView: DirectCallbacks {
 
     func onDragStarted(pos: CGPoint) {
         isDirectDragStreaming = true
+        if feedbackPrefs.directHoldRing {
+            let blue = UIColor(red: 77.0 / 255, green: 163.0 / 255, blue: 1, alpha: 1)
+            showHoldRing(at: pos, radius: 14, color: blue.withAlphaComponent(0.92), width: 2, fill: blue.withAlphaComponent(0.24))
+        }
         dragPos = pos
         syncEdgeTimer()
         updateCursor()
     }
 
     func onDragMoved(pos: CGPoint) {
+        CATransaction.begin(); CATransaction.setDisableActions(true)
+        holdRing.position = pos
+        CATransaction.commit()
         dragPos = pos
         syncEdgeTimer()
         updateCursor()
@@ -1897,8 +2056,7 @@ extension RemoteScreenView: DirectCallbacks {
         isDirectDragStreaming = false
         stopEdgeTimer()
         updateCursor()
-        // A drag interrupted by a second finger ends without the usual release.
-        releaseModifiersHandler()
+        clearHoldRing()
     }
 
     func onHoldBuzz() {

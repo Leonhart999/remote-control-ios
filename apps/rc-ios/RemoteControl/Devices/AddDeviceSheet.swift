@@ -17,10 +17,10 @@ struct AddDeviceSheet: View {
             Form {
                 Section {
                     Button { showScanner = true } label: {
-                        Label("扫描二维码", systemImage: "qrcode.viewfinder")
+                        Label(MobileUiStrings.devicesScanHeroTitle(isChinese: !model.isEnglish), systemImage: "qrcode.viewfinder")
                     }
                     .disabled(model.pasteBusy || model.pasteFeedback?.ok == true)
-                    TextField("粘贴 rc1… 连接码、rcr1… 中转码或 rcet1:… 房间码", text: $code, axis: .vertical)
+                    TextField(model.tr("粘贴 rc1… 连接码、rcr1… 中转码或 rcet1:… 房间码", "Paste an rc1… connection code, rcr1… relay code, or rcet1:… room code"), text: $code, axis: .vertical)
                         .lineLimit(3...6)
                         .autocorrectionDisabled()
                         .textInputAutocapitalization(.never)
@@ -42,18 +42,18 @@ struct AddDeviceSheet: View {
                     }
                 }
             }
-            .navigationTitle("添加电脑或中转")
+            .navigationTitle(MobileUiStrings.devicesAddSheetTitle(isChinese: !model.isEnglish))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("关闭", action: close)
+                    Button(MobileUiStrings.commonClose(isChinese: !model.isEnglish), action: close)
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     if model.pasteBusy {
                         ProgressView()
-                            .accessibilityLabel("正在添加")
+                            .accessibilityLabel(model.tr("正在添加", "Adding"))
                     } else {
-                        Button("添加", action: add)
+                        Button(MobileUiStrings.devicesBtnAdd(isChinese: !model.isEnglish), action: add)
                             .disabled(isCodeEmpty)
                     }
                 }

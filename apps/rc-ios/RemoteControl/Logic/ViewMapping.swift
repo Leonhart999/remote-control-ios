@@ -33,10 +33,11 @@ enum ViewMapping {
         )
     }
 
-    /// View point to normalized picture coordinates (0…1, clamped).
-    static func screenToStream(_ p: CGPoint, container: CGSize, stream: CGSize, scale: CGFloat, pan: CGPoint) -> CGPoint? {
+    /// Ignore a down in the letterbox; clamp moves and lifts of an accepted contact.
+    static func screenToStream(_ p: CGPoint, container: CGSize, stream: CGSize, scale: CGFloat, pan: CGPoint, clamp: Bool = true) -> CGPoint? {
         guard let f = videoFrame(container: container, stream: stream, scale: scale, pan: pan),
               f.width > 0, f.height > 0 else { return nil }
+        if !clamp && (!(f.minX...f.maxX).contains(p.x) || !(f.minY...f.maxY).contains(p.y)) { return nil }
         return CGPoint(
             x: clamp01((p.x - f.minX) / f.width),
             y: clamp01((p.y - f.minY) / f.height)
@@ -52,8 +53,8 @@ enum ViewMapping {
     /// Keeps a zoomed picture covering the view: no empty band can be dragged in.
     static func clampPan(_ pan: CGPoint, scale: CGFloat, container: CGSize, stream: CGSize) -> CGPoint {
         guard let base = fittedSize(container: container, stream: stream) else { return .zero }
-        let maxX = max(base.width * scale - container.width, 0) * 0.5
-        let maxY = max(base.height * scale - container.height, 0) * 0.5
+        let maxX = min((scale - 1) * base.width, abs(base.width * scale - container.width)) * 0.5
+        let maxY = min((scale - 1) * base.height, abs(base.height * scale - container.height)) * 0.5
         return CGPoint(x: min(max(pan.x, -maxX), maxX), y: min(max(pan.y, -maxY), maxY))
     }
 
@@ -61,14 +62,14 @@ enum ViewMapping {
     /// unless it would move the picture past a viewport edge.
     static func pinchPan(
         currentPan: CGPoint, scale: CGFloat, newScale: CGFloat, centroid: CGPoint,
-        prevCentroid: CGPoint?, container: CGSize, stream: CGSize
+        prevCentroid: CGPoint?, container: CGSize, stream: CGSize, previousLift: CGFloat = 0, lift: CGFloat = 0
     ) -> CGPoint {
         let old = prevCentroid ?? centroid
         let center = CGPoint(x: container.width * 0.5, y: container.height * 0.5)
         let factor = scale > 0 ? newScale / scale : 1
         let raw = CGPoint(
             x: (centroid.x - center.x) + (currentPan.x - (old.x - center.x)) * factor,
-            y: (centroid.y - center.y) + (currentPan.y - (old.y - center.y)) * factor
+            y: centroid.y - center.y - lift + (currentPan.y + previousLift - (old.y - center.y)) * factor
         )
         return clampPan(raw, scale: newScale, container: container, stream: stream)
     }

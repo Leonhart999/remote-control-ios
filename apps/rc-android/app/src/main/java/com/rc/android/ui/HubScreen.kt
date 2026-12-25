@@ -58,6 +58,7 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsIgnoringVisibility
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -457,8 +458,7 @@ fun HubScreen(
                 .windowInsetsPadding(stableNavInsets.only(WindowInsetsSides.Horizontal))
                 .displayCutoutPadding(),
         ) {
-            val compactDock = maxHeight < 520.dp
-            val dockH = if (compactDock) 64f else 74f
+            val dockH = DOCK_TRAY_HEIGHT.value
             val dockRoom = (if (showFloatingDock) dockH + 14f else 0f) + navBottomDp.value
             val stackedBottomClearance = (if (showFloatingDock) dockH + 14f + 24f else 20f).dp + navBottomDp
 
@@ -735,11 +735,6 @@ fun HubScreen(
             // Floating Liquid Glass Dock:
             // - Side-by-side: strictly centered directly beneath the left TV (never covers right cards!)
             // - Stacked: centered at the bottom with 14dp breathing margin
-            val dockAvailWidthDp = if (sideBySide && sideDockW > 0f) {
-                sideDockW
-            } else {
-                (maxWidth.value - 24f).coerceAtLeast(1f)
-            }
             val dockContainerMod = if (sideBySide && sideDockW > 0f) {
                 Modifier
                     .align(Alignment.BottomStart)
@@ -775,8 +770,6 @@ fun HubScreen(
                         hubAssetsFlow = hubAssetsFlow,
                         selectedAppKey = dockPinnedApp,
                         backdrop = if (sideBySide) null else glassBackdrop,
-                        compact = compactDock,
-                        availWidthDp = dockAvailWidthDp,
                         onSelectAll = { dockPinnedApp = null },
                         onTapApp = { key ->
                             if (dockPinnedApp == key) {
@@ -2658,38 +2651,17 @@ private fun WindowThumbCard(
     }
 }
 
-internal data class DockMetrics(
-    val tileDp: Float,
-    val gapDp: Float,
-    val needsScroll: Boolean,
-)
-
-internal fun computeDockMetrics(
-    availW: Float,
-    totalIcons: Int,
-    compact: Boolean,
-): DockMetrics {
-    val baseTile = if (compact) 50f else 56f
-    val minTile = if (compact) 44f else 48f
-    val baseGap = if (compact) 6f else 8f
-    val minGap = if (compact) 4f else 6f
-    val padH = if (compact) 10f else 12f
-    // Rendered width is 2*padH + divider (1dp + gap + (gap-2)) + inner row padding (4dp)
-    // = 2*padH + 3 + totalIcons*(tile + gap), plus 2dp rounding cushion.
-    val fixed = padH * 2f + 5f
-    val fullNeed = fixed + totalIcons * (baseTile + baseGap)
-    val minNeed = fixed + totalIcons * (minTile + minGap)
-    return when {
-        availW <= 0f || fullNeed <= availW -> DockMetrics(baseTile, baseGap, needsScroll = false)
-        minNeed <= availW -> {
-            val frac = ((availW - minNeed) / (fullNeed - minNeed).coerceAtLeast(1f)).coerceIn(0f, 1f)
-            val t = (minTile + frac * (baseTile - minTile)).coerceIn(minTile, baseTile)
-            val g = (minGap + frac * (baseGap - minGap)).coerceIn(minGap, baseGap)
-            DockMetrics(t, g, needsScroll = false)
-        }
-        else -> DockMetrics(minTile, minGap, needsScroll = true)
-    }
-}
+private val DOCK_TRAY_HEIGHT = MobileUiTokens.Dock.trayHeight
+private val DOCK_TILE_SIZE = MobileUiTokens.Dock.tileSize
+private val DOCK_PAD_V = MobileUiTokens.Dock.padV
+private val DOCK_PAD_H = MobileUiTokens.Dock.padH
+private val DOCK_GAP = MobileUiTokens.Dock.gap
+private val DOCK_RADIUS = MobileUiTokens.Dock.radius
+private val DOCK_DIVIDER_HEIGHT = MobileUiTokens.Dock.dividerHeight
+private val DOCK_DIVIDER_MARGIN = MobileUiTokens.Dock.dividerMargin
+private val DOCK_DOT_SIZE = MobileUiTokens.Dock.dotSize
+private val DOCK_ICON_RADIUS = MobileUiTokens.Dock.iconRadius
+private val DOCK_GLYPH_SIZE = MobileUiTokens.Dock.glyphSize
 
 private val TahoeAirDarkRim = Brush.linearGradient(
     0.00f to Color(0xADFFFFFF),
@@ -2726,33 +2698,6 @@ private val TahoeAirLightInnerMeniscus = Brush.verticalGradient(
     0.20f to Color.Transparent,
     0.80f to Color.Transparent,
     1.00f to Color(0x100F172A),
-)
-private val TahoeLensDarkFill = Brush.verticalGradient(
-    0.00f to Color(0x47FFFFFF),
-    0.55f to Color(0x26FFFFFF),
-    1.00f to Color(0x1CFFFFFF),
-)
-private val TahoeLensDarkAccentGlow = Brush.verticalGradient(
-    0.00f to Color(0x334DA3FF),
-    1.00f to Color(0x260A84FF),
-)
-private val TahoeLensLightFill = Brush.verticalGradient(
-    0.00f to Color(0xDBFFFFFF),
-    1.00f to Color(0xADFFFFFF),
-)
-private val TahoeLensLightAccentGlow = Brush.verticalGradient(
-    0.00f to Color(0x14007AFF),
-    1.00f to Color(0x1F007AFF),
-)
-private val TahoeLensDarkRim = Brush.linearGradient(
-    0.00f to Color(0xB8FFFFFF),
-    0.42f to Color(0x4D78BCFF),
-    1.00f to Color(0x33FFFFFF),
-)
-private val TahoeLensLightRim = Brush.linearGradient(
-    0.00f to Color.White,
-    0.55f to Color(0xCCFFFFFF),
-    1.00f to Color(0x40007AFF),
 )
 
 @Composable
@@ -2829,9 +2774,8 @@ private fun TahoeAirDockTray(
 
 /**
  * macOS 26 Tahoe Air Liquid Glass floating Dock:
- * - Ultra-clear Air glass tray (blur 20dp, saturation 195%, 142deg diagonal specular rim, dual
- *   top/bottom inner reflections) with strictly symmetric vertical padding.
- * - Smooth sliding Liquid Lens capsule concentrically framing the selected icon; zero dots.
+ * - Exact Tahoe tray/icon/padding/divider/dot ratios grounded in macOS 26 (`23.png`).
+ * - Clean active indicator dot beneath the selected icon; zero Liquid Lens overlay.
  * - Elastic rubbery press-down squish ("pinch") + spring bounce + immediate neighbor wave.
  */
 @Composable
@@ -2840,8 +2784,6 @@ private fun MacOsFloatingDock(
     hubAssetsFlow: StateFlow<HubAssetsState>,
     selectedAppKey: String?,
     backdrop: GlassBackdrop?,
-    compact: Boolean,
-    availWidthDp: Float,
     onSelectAll: () -> Unit,
     onTapApp: (String) -> Unit,
     modifier: Modifier = Modifier,
@@ -2851,10 +2793,6 @@ private fun MacOsFloatingDock(
     val dockIcons = assets.dockIcons
     val c = RcThemeColors.current
     val s = RcL10n.current
-    val density = LocalDensity.current
-    val dockRadius = if (compact) 22.dp else 24.dp
-    val padH = if (compact) 10.dp else 12.dp
-    val padV = if (compact) 7.dp else 9.dp
 
     // Dock-wide tap wave: index 0 = "All", indices 1..n = apps
     var waveIndex by remember { mutableIntStateOf(-1) }
@@ -2864,180 +2802,41 @@ private fun MacOsFloatingDock(
         if (selectedAppKey == null) 0
         else appGroups.indexOfFirst { it.appKey == selectedAppKey }.let { if (it >= 0) it + 1 else 0 }
     }
+    val sepColor = if (c.isDark) Color(0x38FFFFFF) else Color(0x290F172A)
 
     Box(
         modifier = modifier,
         contentAlignment = Alignment.BottomCenter,
     ) {
-        val availW = availWidthDp
-        val totalIcons = 1 + appGroups.size
-        val metrics = remember(availW, totalIcons, compact) {
-            computeDockMetrics(availW = availW, totalIcons = totalIcons, compact = compact)
-        }
-        val tileSizeDp = metrics.tileDp.dp
-        val gapDp = metrics.gapDp.dp
-        val needsScroll = metrics.needsScroll
-        // Uniform 7dp (portrait) / 6dp (landscape) Liquid Lens cushion on all 4 sides of every icon
-        val lensInsetDp = if (compact) 6.dp else 7.dp
-        val iconSizeDp = (tileSizeDp - lensInsetDp * 2f).coerceAtLeast(28.dp)
-        val iconCornerRadius = (iconSizeDp.value * 0.245f).dp
-        val iconGlyphSize = (iconSizeDp.value * 0.54f).dp
-        val sepHeight = iconSizeDp * 0.72f
-        val sepColor = if (c.isDark) Color(0x38FFFFFF) else Color(0x290F172A)
-
-        var trayRootX by remember { mutableFloatStateOf(Float.NaN) }
-        var scrollClipLeft by remember { mutableFloatStateOf(Float.NaN) }
-        var scrollClipRight by remember { mutableFloatStateOf(Float.NaN) }
-        val tileRootBounds = remember { mutableStateMapOf<Int, Pair<Float, Float>>() }
-        val lensLeftPx = remember { Animatable(Float.NaN) }
-        val lensWidthPx = remember { Animatable(0f) }
-        var lastLensIndex by remember { mutableIntStateOf(-1) }
-
-        val targetRaw = tileRootBounds[selectedIndex]
-        val targetRelX = if (trayRootX.isFinite() && targetRaw != null) {
-            targetRaw.first - trayRootX
-        } else {
-            Float.NaN
-        }
-        val targetWidth = targetRaw?.second ?: 0f
-        LaunchedEffect(selectedIndex, targetRelX, targetWidth) {
-            if (!targetRelX.isFinite() || targetWidth <= 0f) return@LaunchedEffect
-            val firstMount = !lensLeftPx.value.isFinite() || lensWidthPx.value <= 0f
-            val sameSelectionMoved = lastLensIndex == selectedIndex
-            lastLensIndex = selectedIndex
-            if (firstMount || sameSelectionMoved) {
-                lensLeftPx.snapTo(targetRelX)
-                lensWidthPx.snapTo(targetWidth)
-            } else {
-                val spec = spring<Float>(dampingRatio = 0.78f, stiffness = 360f)
-                coroutineScope {
-                    launch { lensLeftPx.animateTo(targetRelX, spec) }
-                    launch { lensWidthPx.animateTo(targetWidth, spec) }
-                }
-            }
-        }
-
-        val lensTopPx = with(density) { padV.toPx() }
-        val lensHeightPx = with(density) { tileSizeDp.toPx() }
-        val lensCornerPx = with(density) { (tileSizeDp.value * 0.285f).dp.toPx() }
-        val lensFill = if (c.isDark) TahoeLensDarkFill else TahoeLensLightFill
-        val lensAccentGlow = if (c.isDark) TahoeLensDarkAccentGlow else TahoeLensLightAccentGlow
-        val lensRim = if (c.isDark) TahoeLensDarkRim else TahoeLensLightRim
-        val lensShadowColor = if (c.isDark) Color(0x52000000) else Color(0x1A0F172A)
-        val lensTopSpec = if (c.isDark) Color(0xCCFFFFFF) else Color.White
-
         Box(
-            modifier = Modifier.onGloballyPositioned { coords ->
-                trayRootX = coords.positionInRoot().x
-            },
             contentAlignment = Alignment.Center,
         ) {
-            // Air Liquid Glass tray with symmetric top & bottom padding
             TahoeAirDockTray(
-                cornerRadius = dockRadius,
+                cornerRadius = DOCK_RADIUS,
                 backdrop = backdrop,
                 modifier = Modifier.matchParentSize(),
             )
 
-            // Sliding Liquid Lens droplet concentrically framing the selected icon (zero dots)
-            Box(
-                modifier = Modifier
-                    .matchParentSize()
-                    .drawBehind {
-                        val lx = lensLeftPx.value
-                        val lw = lensWidthPx.value
-                        if (!lx.isFinite() || lw <= 0f) return@drawBehind
-                        val r = lensCornerPx.coerceAtMost(minOf(lw, lensHeightPx) / 2f)
-                        val clipLeft = if (needsScroll && selectedIndex > 0 && scrollClipLeft.isFinite()) {
-                            scrollClipLeft
-                        } else {
-                            0f
-                        }
-                        val clipRight = if (needsScroll && selectedIndex > 0 && scrollClipRight.isFinite()) {
-                            scrollClipRight
-                        } else {
-                            size.width
-                        }
-                        if (clipRight <= clipLeft) return@drawBehind
-                        clipRect(left = clipLeft, top = 0f, right = clipRight, bottom = size.height) {
-                            val topLeft = Offset(lx, lensTopPx)
-                            val lensSize = Size(lw, lensHeightPx)
-                            val cr = CornerRadius(r, r)
-                            // Soft grounded contact shadow separating the droplet from the Air tray
-                            val shadowDy = 1.5.dp.toPx()
-                            drawRoundRect(
-                                color = lensShadowColor,
-                                topLeft = Offset(lx, lensTopPx + shadowDy),
-                                size = lensSize,
-                                cornerRadius = cr,
-                            )
-                            // Luminous crystal glass body + restrained Apple ice-blue optical glow
-                            drawRoundRect(
-                                brush = lensFill,
-                                topLeft = topLeft,
-                                size = lensSize,
-                                cornerRadius = cr,
-                            )
-                            drawRoundRect(
-                                brush = lensAccentGlow,
-                                topLeft = topLeft,
-                                size = lensSize,
-                                cornerRadius = cr,
-                            )
-                            val strokePx = 1.dp.toPx()
-                            drawRoundRect(
-                                brush = lensRim,
-                                topLeft = topLeft,
-                                size = lensSize,
-                                cornerRadius = cr,
-                                style = Stroke(width = strokePx),
-                            )
-                            // Crisp top internal meniscus reflection inside the lens
-                            drawRoundRect(
-                                brush = Brush.verticalGradient(
-                                    0.00f to lensTopSpec,
-                                    0.24f to Color.Transparent,
-                                    startY = lensTopPx,
-                                    endY = lensTopPx + lensHeightPx,
-                                ),
-                                topLeft = Offset(lx + strokePx, lensTopPx + strokePx),
-                                size = Size(
-                                    (lw - strokePx * 2f).coerceAtLeast(0f),
-                                    (lensHeightPx - strokePx * 2f).coerceAtLeast(0f),
-                                ),
-                                cornerRadius = CornerRadius((r - strokePx).coerceAtLeast(0f)),
-                                style = Stroke(width = 0.85.dp.toPx()),
-                            )
-                        }
-                    },
-            )
-
             Row(
-                modifier = Modifier.padding(
-                    horizontal = padH,
-                    vertical = padV,
-                ),
+                modifier = Modifier.padding(horizontal = DOCK_PAD_H),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 DockItemTile(
-                    slotSize = tileSizeDp,
-                    iconSize = iconSizeDp,
-                    iconCornerRadius = iconCornerRadius,
+                    tileSize = DOCK_TILE_SIZE,
+                    trayHeight = DOCK_TRAY_HEIGHT,
+                    padV = DOCK_PAD_V,
+                    dotSize = DOCK_DOT_SIZE,
+                    iconCornerRadius = DOCK_ICON_RADIUS,
                     label = s.hubAllApps,
                     dockAsset = null,
                     realIcon = null,
                     fallbackStyle = null,
                     isAllButton = true,
-                    iconGlyphSize = iconGlyphSize,
+                    iconGlyphSize = DOCK_GLYPH_SIZE,
                     selected = selectedIndex == 0,
                     itemIndex = 0,
                     waveIndex = waveIndex,
                     waveToken = waveToken,
-                    onBoundsInRoot = { rootX, widthPx ->
-                        if (widthPx > 0f) {
-                            tileRootBounds[0] = rootX to widthPx
-                        }
-                    },
                     onClick = {
                         waveIndex = 0
                         waveToken += 1
@@ -3048,58 +2847,17 @@ private fun MacOsFloatingDock(
                 if (appGroups.isNotEmpty()) {
                     Box(
                         modifier = Modifier
-                            .padding(
-                                start = gapDp,
-                                end = (gapDp - 2.dp).coerceAtLeast(2.dp),
-                            )
+                            .padding(horizontal = DOCK_DIVIDER_MARGIN)
                             .width(1.dp)
-                            .height(sepHeight)
+                            .height(DOCK_DIVIDER_HEIGHT)
                             .background(sepColor),
                     )
 
-                    val dockScroll = rememberScrollState()
-                    val fadeRight = needsScroll && dockScroll.canScrollForward
-                    val fadeLeft = needsScroll && dockScroll.canScrollBackward
-                    val needsFade = fadeLeft || fadeRight
                     Row(
                         modifier = Modifier
                             .weight(1f, fill = false)
-                            .onGloballyPositioned { coords ->
-                                if (trayRootX.isFinite()) {
-                                    val left = coords.positionInRoot().x - trayRootX
-                                    scrollClipLeft = left
-                                    scrollClipRight = left + coords.size.width.toFloat()
-                                }
-                            }
-                            .then(
-                                if (needsFade) {
-                                    Modifier
-                                        .graphicsLayer(compositingStrategy = CompositingStrategy.Offscreen)
-                                        .drawWithCache {
-                                            val edgePx = 22.dp.toPx().coerceAtMost(size.width * 0.18f)
-                                            val edgeSize = Size(edgePx, size.height)
-                                            val rightOrigin = Offset(size.width - edgePx, 0f)
-                                            val right = if (fadeRight && edgePx > 1f) Brush.horizontalGradient(
-                                                0f to Color.Black, 1f to Color.Transparent,
-                                                startX = rightOrigin.x, endX = size.width,
-                                            ) else null
-                                            val left = if (fadeLeft && edgePx > 1f) Brush.horizontalGradient(
-                                                0f to Color.Transparent, 1f to Color.Black,
-                                                startX = 0f, endX = edgePx,
-                                            ) else null
-                                            onDrawWithContent {
-                                                drawContent()
-                                                if (right != null) drawRect(right, rightOrigin, edgeSize, blendMode = BlendMode.DstIn)
-                                                if (left != null) drawRect(left, size = edgeSize, blendMode = BlendMode.DstIn)
-                                            }
-                                        }
-                                } else {
-                                    Modifier
-                                },
-                            )
-                            .then(if (needsScroll) Modifier.horizontalScroll(dockScroll) else Modifier)
-                            .padding(start = 2.dp, end = 2.dp),
-                        horizontalArrangement = Arrangement.spacedBy(gapDp),
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(DOCK_GAP),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         appGroups.forEachIndexed { idx, g ->
@@ -3107,24 +2865,21 @@ private fun MacOsFloatingDock(
                                 val style = remember(g.appKey) { appVisualFor(g.appKey) }
                                 val itemIdx = idx + 1
                                 DockItemTile(
-                                    slotSize = tileSizeDp,
-                                    iconSize = iconSizeDp,
-                                    iconCornerRadius = iconCornerRadius,
+                                    tileSize = DOCK_TILE_SIZE,
+                                    trayHeight = DOCK_TRAY_HEIGHT,
+                                    padV = DOCK_PAD_V,
+                                    dotSize = DOCK_DOT_SIZE,
+                                    iconCornerRadius = DOCK_ICON_RADIUS,
                                     label = g.appName,
                                     dockAsset = dockIcons[g.appKey],
                                     realIcon = appIcons[g.appKey],
                                     fallbackStyle = style,
                                     isAllButton = false,
-                                    iconGlyphSize = iconGlyphSize,
+                                    iconGlyphSize = DOCK_GLYPH_SIZE,
                                     selected = selectedIndex == itemIdx,
                                     itemIndex = itemIdx,
                                     waveIndex = waveIndex,
                                     waveToken = waveToken,
-                                    onBoundsInRoot = { rootX, widthPx ->
-                                        if (widthPx > 0f) {
-                                            tileRootBounds[itemIdx] = rootX to widthPx
-                                        }
-                                    },
                                     onClick = {
                                         waveIndex = itemIdx
                                         waveToken += 1
@@ -3147,27 +2902,27 @@ private fun LaunchpadGridIcon(
     size: Dp,
     modifier: Modifier = Modifier,
 ) {
-    val brush = when {
-        selected && isDark -> Brush.verticalGradient(listOf(Color(0xFF5CB0FF), Color(0xFF0A84FF)))
-        selected -> Brush.verticalGradient(listOf(Color(0xFF0A84FF), Color(0xFF0066D6)))
-        isDark -> Brush.verticalGradient(listOf(Color(0x94FFFFFF), Color(0x80DDE1EB)))
-        else -> Brush.verticalGradient(listOf(Color(0x8C2D2E33), Color(0x82141518)))
-    }
+    val tl = Brush.verticalGradient(listOf(Color(0xFF5AC8FA), Color(0xFF0A84FF)))
+    val tr = Brush.verticalGradient(listOf(Color(0xFF63E686), Color(0xFF30D158)))
+    val bl = Brush.verticalGradient(listOf(Color(0xFFFFB340), Color(0xFFFF7A00)))
+    val br = Brush.verticalGradient(listOf(Color(0xFFFF6482), Color(0xFFFF2D55)))
     Canvas(modifier = modifier.size(size)) {
         val u = this.size.minDimension / 24f
-        val sq = Size(6.5f * u, 6.5f * u)
-        val cr = CornerRadius(1.7f * u, 1.7f * u)
-        drawRoundRect(brush = brush, topLeft = Offset(4f * u, 4f * u), size = sq, cornerRadius = cr)
-        drawRoundRect(brush = brush, topLeft = Offset(13.5f * u, 4f * u), size = sq, cornerRadius = cr)
-        drawRoundRect(brush = brush, topLeft = Offset(4f * u, 13.5f * u), size = sq, cornerRadius = cr)
-        drawRoundRect(brush = brush, topLeft = Offset(13.5f * u, 13.5f * u), size = sq, cornerRadius = cr)
+        val sq = Size(8.4f * u, 8.4f * u)
+        val cr = CornerRadius(2.4f * u, 2.4f * u)
+        drawRoundRect(brush = tl, topLeft = Offset(2.4f * u, 2.4f * u), size = sq, cornerRadius = cr)
+        drawRoundRect(brush = tr, topLeft = Offset(13.2f * u, 2.4f * u), size = sq, cornerRadius = cr)
+        drawRoundRect(brush = bl, topLeft = Offset(2.4f * u, 13.2f * u), size = sq, cornerRadius = cr)
+        drawRoundRect(brush = br, topLeft = Offset(13.2f * u, 13.2f * u), size = sq, cornerRadius = cr)
     }
 }
 
 @Composable
 private fun DockItemTile(
-    slotSize: Dp,
-    iconSize: Dp,
+    tileSize: Dp,
+    trayHeight: Dp,
+    padV: Dp,
+    dotSize: Dp,
     iconCornerRadius: Dp,
     label: String,
     dockAsset: DockIconAsset?,
@@ -3179,7 +2934,6 @@ private fun DockItemTile(
     itemIndex: Int,
     waveIndex: Int,
     waveToken: Int,
-    onBoundsInRoot: (rootX: Float, widthPx: Float) -> Unit,
     onClick: () -> Unit,
 ) {
     val c = RcThemeColors.current
@@ -3279,28 +3033,30 @@ private fun DockItemTile(
         }
     }
 
-    val selectedScale by animateFloatAsState(
-        targetValue = if (selected) 1.04f else 0.94f,
-        animationSpec = spring(dampingRatio = 0.78f, stiffness = 420f),
-        label = "dockSelScale",
-    )
-    val selectedAlpha by animateFloatAsState(
-        targetValue = if (selected) 1f else if (c.isDark) 0.56f else 0.54f,
-        animationSpec = tween(200),
-        label = "dockSelAlpha",
-    )
+    // Pure Apple macOS Dock vibrancy: full 1.0 opacity with crisp saturation & gentle brightness lift
+    val dockIconColorFilter = remember {
+        val sat = androidx.compose.ui.graphics.ColorMatrix().apply { setToSaturation(1.22f) }
+        val bright = androidx.compose.ui.graphics.ColorMatrix(
+            floatArrayOf(
+                1.06f, 0f, 0f, 0f, 4f,
+                0f, 1.06f, 0f, 0f, 4f,
+                0f, 0f, 1.06f, 0f, 4f,
+                0f, 0f, 0f, 1f, 0f,
+            ),
+        )
+        sat.timesAssign(bright)
+        androidx.compose.ui.graphics.ColorFilter.colorMatrix(sat)
+    }
 
+    val iconSize = tileSize
     val iconShape = RoundedCornerShape(iconCornerRadius)
-    val shadowColor = if (c.isDark) Color(0x7A000000) else Color(0x3819243E)
     val hasRealAppIcon = !isAllButton && (dockAsset != null || realIcon != null)
 
     Box(
         contentAlignment = Alignment.Center,
         modifier = Modifier
-            .size(slotSize)
-            .onGloballyPositioned { coords ->
-                onBoundsInRoot(coords.positionInRoot().x, coords.size.width.toFloat())
-            }
+            .width(tileSize)
+            .height(trayHeight)
             .semantics { contentDescription = label }
             .clickable(
                 interactionSource = interaction,
@@ -3312,28 +3068,26 @@ private fun DockItemTile(
     ) {
         Box(
             modifier = Modifier
+                .align(Alignment.Center)
                 .size(iconSize)
                 .graphicsLayer {
                     transformOrigin = TransformOrigin.Center
-                    scaleX = pressSX * bounceSX.value * selectedScale
-                    scaleY = pressSY * bounceSY.value * selectedScale
+                    scaleX = pressSX * bounceSX.value
+                    scaleY = pressSY * bounceSY.value
                     translationY = (pressYDp + jumpYDp.value).dp.toPx()
-                    alpha = selectedAlpha
                 },
             contentAlignment = Alignment.Center,
         ) {
             when {
-                // Real Windows app icons float PURE and UNBOXED centered inside the slot
                 hasRealAppIcon -> {
                     Image(
                         bitmap = dockAsset?.bitmap ?: realIcon!!,
                         contentDescription = null,
                         contentScale = ContentScale.Fit,
-                        modifier = Modifier.fillMaxSize(),
+                        colorFilter = dockIconColorFilter,
+                        modifier = Modifier.size(iconSize),
                     )
                 }
-                // System Launchpad ("All Apps") & vector fallback icons use an Apple squircle
-                // matching the exact iconSize so all icons sit strictly concentric in their Liquid Lens.
                 else -> {
                     val squircleBg = when {
                         isAllButton && c.isDark ->
@@ -3345,22 +3099,9 @@ private fun DockItemTile(
                         else ->
                             Brush.verticalGradient(listOf(Color(0xFF434752), Color(0xFF2A2D35)))
                     }
-                    val squircleRim = when {
-                        isAllButton && selected && c.isDark -> Color(0x664DA3FF)
-                        isAllButton && selected -> Color(0x4D007AFF)
-                        isAllButton && c.isDark -> Color(0x30FFFFFF)
-                        isAllButton -> Color(0x1C0F172A)
-                        else -> if (c.isDark) Color(0x2EFFFFFF) else Color(0x1F0F172A)
-                    }
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
-                            .shadow(
-                                elevation = if (c.isDark) 5.dp else 4.dp,
-                                shape = iconShape,
-                                ambientColor = shadowColor,
-                                spotColor = shadowColor,
-                            )
                             .clip(iconShape)
                             .background(squircleBg)
                             .then(
@@ -3379,15 +3120,14 @@ private fun DockItemTile(
                                 } else {
                                     Modifier
                                 },
-                            )
-                            .border(width = 0.55.dp, color = squircleRim, shape = iconShape),
+                            ),
                         contentAlignment = Alignment.Center,
                     ) {
                         if (isAllButton) {
                             LaunchpadGridIcon(
                                 isDark = c.isDark,
                                 selected = selected,
-                                size = iconGlyphSize,
+                                size = (iconSize.value * 0.72f).dp,
                             )
                         } else if (fallbackStyle != null) {
                             Icon(
@@ -3401,6 +3141,17 @@ private fun DockItemTile(
                 }
             }
         }
+
+        if (selected) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(bottom = ((padV - dotSize) * 0.5f).coerceAtLeast(2.dp))
+                    .size(dotSize)
+                    .clip(CircleShape)
+                    .background(if (c.isDark) Color(0xD9FFFFFF) else Color(0x8C1D1D1F)),
+            )
+        }
     }
 }
 
@@ -3411,36 +3162,36 @@ private data class AppVisualStyle(
 )
 
 private fun appVisualFor(appKey: String): AppVisualStyle = when (appKey.lowercase()) {
-    "vscode", "code" -> AppVisualStyle(Color(0xFF2574B8), Color(0xFF195690), Icons.Rounded.Code)
-    "cursor" -> AppVisualStyle(Color(0xFF2E3440), Color(0xFF191D24), Icons.Rounded.Code)
-    "chrome" -> AppVisualStyle(Color(0xFF3F4654), Color(0xFF272C36), Icons.Rounded.Language)
-    "edge", "msedge" -> AppVisualStyle(Color(0xFF1D6B8A), Color(0xFF154E6B), Icons.Rounded.Language)
-    "firefox" -> AppVisualStyle(Color(0xFFC2592B), Color(0xFF8F3816), Icons.Rounded.Language)
-    "brave" -> AppVisualStyle(Color(0xFFB94D2B), Color(0xFF873018), Icons.Rounded.Shield)
-    "wechat", "weixin" -> AppVisualStyle(Color(0xFF2AA259), Color(0xFF1F7F44), Icons.Rounded.Forum)
-    "qq" -> AppVisualStyle(Color(0xFF374151), Color(0xFF1F2937), Icons.Rounded.Forum)
-    "telegram" -> AppVisualStyle(Color(0xFF2A87B8), Color(0xFF1B6189), Icons.AutoMirrored.Rounded.Send)
-    "discord" -> AppVisualStyle(Color(0xFF535BB8), Color(0xFF3B418B), Icons.Rounded.HeadsetMic)
-    "slack" -> AppVisualStyle(Color(0xFF5A3762), Color(0xFF3D2343), Icons.Rounded.Tag)
-    "feishu", "lark" -> AppVisualStyle(Color(0xFF2475B8), Color(0xFF185489), Icons.Rounded.Forum)
-    "dingtalk" -> AppVisualStyle(Color(0xFF2276BA), Color(0xFF16558A), Icons.Rounded.Forum)
-    "onenote" -> AppVisualStyle(Color(0xFF6D3B8E), Color(0xFF4F286A), Icons.Rounded.Description)
-    "notion" -> AppVisualStyle(Color(0xFF383A40), Color(0xFF202226), Icons.Rounded.Description)
-    "obsidian" -> AppVisualStyle(Color(0xFF60439B), Color(0xFF412B70), Icons.Rounded.Description)
+    "vscode", "code" -> AppVisualStyle(Color(0xFF2CA8FF), Color(0xFF007AFF), Icons.Rounded.Code)
+    "cursor" -> AppVisualStyle(Color(0xFF434B5E), Color(0xFF242936), Icons.Rounded.Code)
+    "chrome" -> AppVisualStyle(Color(0xFF4BA3FF), Color(0xFF1A73E8), Icons.Rounded.Language)
+    "edge", "msedge" -> AppVisualStyle(Color(0xFF26C6DA), Color(0xFF0078D4), Icons.Rounded.Language)
+    "firefox" -> AppVisualStyle(Color(0xFFFF8A3D), Color(0xFFFF3B30), Icons.Rounded.Language)
+    "brave" -> AppVisualStyle(Color(0xFFFF6D33), Color(0xFFE63917), Icons.Rounded.Shield)
+    "wechat", "weixin" -> AppVisualStyle(Color(0xFF34D867), Color(0xFF07C160), Icons.Rounded.Forum)
+    "qq" -> AppVisualStyle(Color(0xFF38B6FF), Color(0xFF0099FF), Icons.Rounded.Forum)
+    "telegram" -> AppVisualStyle(Color(0xFF3CC2FF), Color(0xFF0088CC), Icons.AutoMirrored.Rounded.Send)
+    "discord" -> AppVisualStyle(Color(0xFF7289FF), Color(0xFF5865F2), Icons.Rounded.HeadsetMic)
+    "slack" -> AppVisualStyle(Color(0xFFA855F7), Color(0xFF6B21A8), Icons.Rounded.Tag)
+    "feishu", "lark" -> AppVisualStyle(Color(0xFF33B5FF), Color(0xFF007AFF), Icons.Rounded.Forum)
+    "dingtalk" -> AppVisualStyle(Color(0xFF38A8FF), Color(0xFF007FFF), Icons.Rounded.Forum)
+    "onenote" -> AppVisualStyle(Color(0xFFA855F7), Color(0xFF7719AA), Icons.Rounded.Description)
+    "notion" -> AppVisualStyle(Color(0xFF4A4E5A), Color(0xFF262932), Icons.Rounded.Description)
+    "obsidian" -> AppVisualStyle(Color(0xFF9F7AEA), Color(0xFF6B46C1), Icons.Rounded.Description)
     "term", "terminal", "windowsterminal", "wt", "pwsh", "powershell", "cmd" ->
-        AppVisualStyle(Color(0xFF2C2D31), Color(0xFF191A1D), Icons.Rounded.Terminal)
-    "folder", "explorer" -> AppVisualStyle(Color(0xFF4B89D8), Color(0xFF3068B5), Icons.Rounded.Folder)
-    "music", "cloudmusic" -> AppVisualStyle(Color(0xFFB83B3B), Color(0xFF8B2828), Icons.Rounded.MusicNote)
-    "spotify" -> AppVisualStyle(Color(0xFF26934B), Color(0xFF196834), Icons.Rounded.MusicNote)
-    "qqmusic" -> AppVisualStyle(Color(0xFF2B8C59), Color(0xFF1C663F), Icons.Rounded.MusicNote)
-    "winword" -> AppVisualStyle(Color(0xFF285EA8), Color(0xFF1B427A), Icons.Rounded.Description)
-    "excel" -> AppVisualStyle(Color(0xFF277B4A), Color(0xFF1A5733), Icons.Rounded.TableChart)
-    "powerpnt" -> AppVisualStyle(Color(0xFFB84E32), Color(0xFF87331D), Icons.Rounded.Slideshow)
-    "notepad", "notepad++" -> AppVisualStyle(Color(0xFF3B6682), Color(0xFF26475D), Icons.Rounded.EditNote)
-    "steam" -> AppVisualStyle(Color(0xFF2A3E59), Color(0xFF192638), Icons.Rounded.SportsEsports)
-    "v2rayn", "clash" -> AppVisualStyle(Color(0xFF34567A), Color(0xFF213A55), Icons.Rounded.Public)
-    "remote-control" -> AppVisualStyle(Color(0xFF2F5E9E), Color(0xFF1E4172), Icons.Outlined.DesktopWindows)
-    else -> AppVisualStyle(Color(0xFF434752), Color(0xFF2A2D35), Icons.Rounded.WebAsset)
+        AppVisualStyle(Color(0xFF3E424D), Color(0xFF1E2026), Icons.Rounded.Terminal)
+    "folder", "explorer" -> AppVisualStyle(Color(0xFF64B5FF), Color(0xFF0A84FF), Icons.Rounded.Folder)
+    "music", "cloudmusic" -> AppVisualStyle(Color(0xFFFF4D5A), Color(0xFFD70015), Icons.Rounded.MusicNote)
+    "spotify" -> AppVisualStyle(Color(0xFF30E06C), Color(0xFF1DB954), Icons.Rounded.MusicNote)
+    "qqmusic" -> AppVisualStyle(Color(0xFF32D97A), Color(0xFF12B85B), Icons.Rounded.MusicNote)
+    "winword" -> AppVisualStyle(Color(0xFF3B8BFF), Color(0xFF185ABD), Icons.Rounded.Description)
+    "excel" -> AppVisualStyle(Color(0xFF34C769), Color(0xFF107C41), Icons.Rounded.TableChart)
+    "powerpnt" -> AppVisualStyle(Color(0xFFFF7043), Color(0xFFD24726), Icons.Rounded.Slideshow)
+    "notepad", "notepad++" -> AppVisualStyle(Color(0xFF4FC3F7), Color(0xFF0288D1), Icons.Rounded.EditNote)
+    "steam" -> AppVisualStyle(Color(0xFF3B6EA8), Color(0xFF1B3A63), Icons.Rounded.SportsEsports)
+    "v2rayn", "clash" -> AppVisualStyle(Color(0xFF4A90E2), Color(0xFF1E5799), Icons.Rounded.Public)
+    "remote-control" -> AppVisualStyle(Color(0xFF4DA3FF), Color(0xFF0A84FF), Icons.Outlined.DesktopWindows)
+    else -> AppVisualStyle(Color(0xFF5A6275), Color(0xFF363C4A), Icons.Rounded.WebAsset)
 }
 
 private fun formatConnectionStatus(sessionPhase: SessionPhase, stats: LiveStats, s: RcStrings): String {

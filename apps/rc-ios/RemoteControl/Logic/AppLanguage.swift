@@ -29,13 +29,7 @@ enum AppLanguage: String, CaseIterable, Identifiable, Equatable {
         case .en:
             return true
         case .system:
-            guard let primary = preferredLanguages.first?.lowercased() else {
-                return false
-            }
-            if primary.hasPrefix("zh") {
-                return false
-            }
-            return primary.hasPrefix("en")
+            return !MobileUiStrings.prefersChinese(languageCode: preferredLanguages.first)
         }
     }
 

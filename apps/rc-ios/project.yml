@@ -96,6 +96,7 @@ targets:
     sources:
       - path: RemoteControlTests
       - path: RemoteControl/Logic
+      - path: RemoteControl/UI/MobileUiSpec.swift
       - path: RemoteControl/Session/KeyBarTopRowLayout.swift
       - path: RemoteControl/Session/DraftTextField.swift
     settings:

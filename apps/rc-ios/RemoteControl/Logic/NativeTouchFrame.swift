@@ -9,6 +9,12 @@ struct NativeTouchFrame<ID: Hashable> {
         var point: CGPoint
     }
 
+    /// Match the Android packet's 16-bit truncation before hold/deadzone comparisons.
+    static func wirePoint(_ p: CGPoint) -> CGPoint {
+        CGPoint(x: (p.x * 65535).rounded(.towardZero) / 65535,
+                y: (p.y * 65535).rounded(.towardZero) / 65535)
+    }
+
     private var active: [ID: Contact] = [:]
     private var holdAnchor: CGPoint?
     var holding: Bool { holdAnchor != nil }
@@ -26,8 +32,8 @@ struct NativeTouchFrame<ID: Hashable> {
 
     private func stabilized(_ point: CGPoint) -> CGPoint {
         // Match Android's press-and-hold tolerance in 16-bit stream coordinates.
-        guard let anchor = holdAnchor, abs(point.x - anchor.x) * 65535 <= 180,
-              abs(point.y - anchor.y) * 65535 <= 180 else { return point }
+        guard let anchor = holdAnchor, abs(((point.x - anchor.x) * 65535).rounded()) <= 180,
+              abs(((point.y - anchor.y) * 65535).rounded()) <= 180 else { return point }
         return anchor
     }
 
@@ -42,7 +48,7 @@ struct NativeTouchFrame<ID: Hashable> {
                 holdAnchor = active.count == 1 ? p : nil
             } else {
                 guard var contact = active[id] else { continue }
-                contact.point = stabilized(p)
+                contact.point = phase == .cancel ? p : stabilized(p)
                 if phase != .move || contact.point != holdAnchor { holdAnchor = nil }
                 contact.phase = phase
                 active[id] = contact
@@ -70,3 +76,18 @@ struct NativeTouchFrame<ID: Hashable> {
 }
 
 typealias FingerFrame = NativeTouchFrame<ObjectIdentifier>
+
+struct NativeTapCandidate<ID: Hashable> {
+    let id: ID
+    let origin: CGPoint
+    let downMs: Int64
+    let imeEpoch: UInt64?
+
+    func staysWithinSlop(_ point: CGPoint, slop: CGFloat) -> Bool {
+        hypot(point.x - origin.x, point.y - origin.y) <= slop
+    }
+
+    func acceptsLift(_ point: CGPoint, ms: Int64, slop: CGFloat) -> Bool {
+        (0..<300).contains(ms - downMs) && staysWithinSlop(point, slop: slop)
+    }
+}

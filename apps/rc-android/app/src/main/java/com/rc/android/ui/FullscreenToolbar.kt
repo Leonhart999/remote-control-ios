@@ -121,7 +121,7 @@ internal enum class CapsuleSize(val key: String, val scale: Float) {
     }
 }
 
-private enum class CapsuleSnapEdge { Left, Right, Top, Bottom }
+internal enum class CapsuleSnapEdge { Left, Right, Top, Bottom }
 
 private val capsuleRound = RoundedCornerShape(999.dp)
 private val guideGlassH = Brush.horizontalGradient(listOf(Color(0x28FFFFFF), Color(0x70FFFFFF), Color(0x28FFFFFF)))
@@ -180,6 +180,14 @@ internal data class CapsuleLayoutState(
     val nx: Float = 0.5f,
     val ny: Float = 0.06f,
     val shape: CapsuleShape = CapsuleShape.Horizontal,
+    // Saved snaps pin the corresponding center coordinate to exactly 0 or 1.
+    val dockedEdge: CapsuleSnapEdge? = when {
+        shape == CapsuleShape.Vertical && nx == 0f -> CapsuleSnapEdge.Left
+        shape == CapsuleShape.Vertical && nx == 1f -> CapsuleSnapEdge.Right
+        shape == CapsuleShape.Horizontal && ny == 0f -> CapsuleSnapEdge.Top
+        shape == CapsuleShape.Horizontal && ny == 1f -> CapsuleSnapEdge.Bottom
+        else -> null
+    },
 )
 
 internal object CapsuleLayoutStore {
@@ -215,12 +223,14 @@ internal object CapsuleLayoutStore {
                 nx = 0.02f,
                 ny = 0.5f,
                 shape = CapsuleShape.Vertical,
+                dockedEdge = CapsuleSnapEdge.Left,
             )
         } else {
             CapsuleLayoutState(
                 nx = 0.5f,
                 ny = 0.94f,
                 shape = CapsuleShape.Horizontal,
+                dockedEdge = CapsuleSnapEdge.Bottom,
             )
         }
         val parts = raw.split(',')
@@ -424,29 +434,24 @@ internal fun FullscreenCapsuleOverlay(
         val cw = latestCapW
         val ch = latestCapH
         val edge = detectSnapEdge(capDragFingerRoot.x, capDragFingerRoot.y, finalX, finalY)
-        val prev = latestCapState
-        val nextState = when (edge) {
-            CapsuleSnapEdge.Left -> {
-                prev.copy(nx = 0f, ny = (finalY + ch / 2f) / sh, shape = CapsuleShape.Vertical)
-            }
-            CapsuleSnapEdge.Right -> {
-                prev.copy(nx = 1f, ny = (finalY + ch / 2f) / sh, shape = CapsuleShape.Vertical)
-            }
-            CapsuleSnapEdge.Top -> {
-                prev.copy(
-                    nx = (finalX + cw / 2f) / sw,
-                    ny = 0f,
-                    shape = CapsuleShape.Horizontal,
-                )
-            }
-            CapsuleSnapEdge.Bottom -> {
-                prev.copy(nx = (finalX + cw / 2f) / sw, ny = 1f, shape = CapsuleShape.Horizontal)
-            }
-            null -> prev.copy(
-                nx = (finalX + cw / 2f) / sw,
-                ny = (finalY + ch / 2f) / sh,
-            )
-        }
+        val nextState = CapsuleLayoutState(
+            nx = when (edge) {
+                CapsuleSnapEdge.Left -> 0f
+                CapsuleSnapEdge.Right -> 1f
+                else -> (finalX + cw / 2f) / sw
+            },
+            ny = when (edge) {
+                CapsuleSnapEdge.Top -> 0f
+                CapsuleSnapEdge.Bottom -> 1f
+                else -> (finalY + ch / 2f) / sh
+            },
+            shape = when (edge) {
+                CapsuleSnapEdge.Left, CapsuleSnapEdge.Right -> CapsuleShape.Vertical
+                CapsuleSnapEdge.Top, CapsuleSnapEdge.Bottom -> CapsuleShape.Horizontal
+                null -> latestCapState.shape
+            },
+            dockedEdge = edge,
+        )
         releaseOrigin = capDragPos
         capDragging = false
         capSnapEdge = null
@@ -567,13 +572,7 @@ internal fun FullscreenCapsuleOverlay(
     }
 
     val isVertCap = capState.shape == CapsuleShape.Vertical
-    val dockedEdge = when {
-        isVertCap && capState.nx <= 0.12f -> CapsuleSnapEdge.Left
-        isVertCap && capState.nx >= 0.88f -> CapsuleSnapEdge.Right
-        capState.ny <= 0.12f -> CapsuleSnapEdge.Top
-        capState.ny >= 0.88f -> CapsuleSnapEdge.Bottom
-        else -> null
-    }
+    val dockedEdge = capState.dockedEdge
     val isCollapsedEdgePill = edgeAutoHide &&
         dockedEdge != null &&
         capsuleDimmed &&
@@ -933,7 +932,7 @@ internal fun FullscreenCapsuleOverlay(
                         compact = isLandCap,
                         vertical = isVertCap,
                         contentDescription = if (s.isEn) "Switch touch mode" else "切换触控模式",
-                        active = !isTrackpad,
+                        active = false,
                         onClick = {
                             onTouchCapsule()
                             val next = if (isTrackpad) TouchMode.Direct else TouchMode.Trackpad
@@ -960,7 +959,7 @@ internal fun FullscreenCapsuleOverlay(
                         Icon(
                             imageVector = if (isTrackpad) Icons.Rounded.Mouse else Icons.Rounded.TouchApp,
                             contentDescription = null,
-                            tint = if (!isTrackpad) CapsuleActiveInk else CapsuleIdleInk,
+                            tint = CapsuleIdleInk,
                             modifier = Modifier.size(icon16Dp),
                         )
                     }

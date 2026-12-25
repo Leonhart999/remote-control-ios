@@ -21,7 +21,9 @@ struct DeviceCard: View {
     private let shadowRadius: CGFloat = 10
     private let shadowY: CGFloat = 3
 
-    private var status: DeviceStatus { DeviceStatus(device: device) }
+    private var deviceActionsTitle: String { model.tr("设备操作", "Device actions") }
+
+    private var status: DeviceStatus { DeviceStatus(device: device, isChinese: !model.isEnglish) }
 
     private var cardShape: RoundedRectangle {
         RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous)
@@ -42,15 +44,15 @@ struct DeviceCard: View {
                     filesButton
                     DeviceMenuItems(model: model, device: device, onRename: openRename)
                 } label: {
-                    Label("设备操作", systemImage: "ellipsis")
+                    Label(deviceActionsTitle, systemImage: "ellipsis")
                         .labelStyle(.iconOnly)
                         .font(.body.bold())
                         .foregroundStyle(.secondary)
                         .frame(width: Theme.Size.hit, height: Theme.Size.hit)
                         .contentShape(Rectangle())
                 }
-                .accessibilityLabel(Text("\(device.displayName) 的设备操作"))
-                .accessibilityInputLabels([Text("设备操作"), Text("\(device.displayName) 设备操作")])
+                .accessibilityLabel(Text(model.tr("\(device.displayName) 的设备操作", "Device actions for \(device.displayName)")))
+                .accessibilityInputLabels([Text(deviceActionsTitle), Text(model.tr("\(device.displayName) 设备操作", "\(device.displayName) device actions"))])
             }
 
             if status.hasFooter {

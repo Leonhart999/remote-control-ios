@@ -13,7 +13,6 @@ struct PanWheel: View {
     @State private var driver = PanDriver()
     /// Resets when the drag ends or the system cancels it.
     @GestureState private var dragging = false
-    @Environment(\.accessibilityShowButtonShapes) private var showButtonShapes
 
     /// Knob diameter as a fraction of the wheel.
     private static let knobRatio: CGFloat = 0.42
@@ -23,21 +22,13 @@ struct PanWheel: View {
             let size = min(geo.size.width, geo.size.height)
             let travel = (size - size * Self.knobRatio) / 2
             ZStack {
-                // Primary label colour, so ring and knob read on light and dark glass.
+                WheelGlassDisc(dragging: dragging)
                 Circle()
-                    .stroke(Color.primary.opacity(0.3), lineWidth: 1)
-                Circle()
-                    .fill(Color.primary.opacity(0.85))
+                    .fill(Color.white.opacity(0.85))
                     .frame(width: size * Self.knobRatio, height: size * Self.knobRatio)
                     .offset(knob)
-                if showButtonShapes {
-                    Circle()
-                        .strokeBorder(Color.primary.opacity(0.6), lineWidth: 1)
-                        .accessibilityHidden(true)
-                }
             }
             .frame(width: size, height: size)
-            .floatingGlass(in: Circle(), interactive: true)
             .contentShape(Circle())
             .gesture(
                 DragGesture(minimumDistance: 0)
@@ -65,6 +56,7 @@ struct PanWheel: View {
         }
         .onDisappear { driver.stop() }
         .accessibilityElement(children: .ignore)
+        .environment(\.colorScheme, .dark)
         .accessibilityLabel("移动轮盘")
         .accessibilityHint("拖动平移放大后的画面；使用旁白时可在操作菜单中选择方向")
         .accessibilityAction(named: "视野上移") { nudge(0, -1) }

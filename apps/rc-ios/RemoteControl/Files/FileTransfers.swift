@@ -60,6 +60,9 @@ final class FileTransfers: ObservableObject {
 
     var visibleJobs: [TransferJob] { jobs.filter { !dismissedJobIds.contains($0.jobId) } }
     var activeCount: Int { visibleJobs.filter(\.isActive).count }
+    var finishedDismissibleCount: Int {
+        visibleJobs.filter { !$0.isActive && !$0.canCancel }.count + texts.count
+    }
     var hasActivity: Bool { !visibleJobs.isEmpty || !texts.isEmpty }
 
     private var uploads: [String: [PickedFile]] = [:]
@@ -93,6 +96,13 @@ final class FileTransfers: ObservableObject {
         dismissedJobIds.insert(jobId)
     }
 
+    func clearFinished() {
+        for job in visibleJobs where !job.isActive && !job.canCancel {
+            dismissedJobIds.insert(job.jobId)
+        }
+        texts.removeAll()
+    }
+
     func update(_ json: String, model: AppModel) {
         guard let decoded = try? JSONDecoder().decode([TransferJob].self, from: Data(json.utf8)) else { return }
         jobs = decoded
@@ -119,6 +129,24 @@ final class FileTransfers: ObservableObject {
                     model.showToast(model.tr("相册写入失败，已保存至文件 · RemoteControl",
                                              "Photos unavailable. Saved in Files · RemoteControl."))
                 }
+            }
+        }
+    }
+
+    func openReceiveFolder(model: AppModel) {
+        let dir = URL.documentsDirectory.appendingPathComponent("RemoteControl", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let raw = dir.absoluteString
+        let urlString = raw.hasPrefix("file://")
+            ? "shareddocuments://" + raw.dropFirst("file://".count)
+            : "shareddocuments://" + dir.path
+        guard let url = URL(string: urlString) else {
+            model.showToast(model.tr("无法打开接收目录", "Couldn't open folder"))
+            return
+        }
+        UIApplication.shared.open(url) { ok in
+            if !ok {
+                model.showToast(model.tr("无法打开接收目录", "Couldn't open folder"))
             }
         }
     }
@@ -168,40 +196,229 @@ final class FileTransfers: ObservableObject {
     }
 }
 
+private func transferPhaseLabel(_ phase: String, model: AppModel) -> String {
+    switch phase {
+    case "Preparing": return model.tr("准备中", "Preparing")
+    case "Transferring": return model.tr("传输中", "Transferring")
+    case "Reconnecting": return model.tr("重连中", "Reconnecting")
+    case "Completed": return model.tr("已完成", "Completed")
+    case "Cancelled": return model.tr("已取消", "Cancelled")
+    case "Failed": return model.tr("失败", "Failed")
+    default: return phase
+    }
+}
+
 struct FileTransfersBanner: View {
     let model: AppModel
     let onOpen: () -> Void
     @ObservedObject private var files = FileTransfers.shared
+    @Environment(\.colorScheme) private var colorScheme
+
+    private static let maxVisibleRows = 3
+
+    private enum StripEntry: Identifiable {
+        case job(TransferJob)
+        case text(ReceivedText)
+
+        var id: String {
+            switch self {
+            case .job(let job): return "job-\(job.jobId)"
+            case .text(let item): return "text-\(item.id)"
+            }
+        }
+    }
+
+    private var entries: [StripEntry] {
+        // Active jobs first, then recent finished jobs, then received texts.
+        let active = files.visibleJobs.filter(\.isActive).map(StripEntry.job)
+        let finished = files.visibleJobs.filter { !$0.isActive }.map(StripEntry.job)
+        let texts = files.texts.map(StripEntry.text)
+        return active + finished + texts
+    }
+
+    private var stripFill: Color {
+        colorScheme == .dark ? Color.white.opacity(0.06) : Color.primary.opacity(0.04)
+    }
+
+    private var stripBorder: Color {
+        colorScheme == .dark ? Color.white.opacity(0.10) : Color.primary.opacity(0.10)
+    }
+
+    private var rowDivider: Color {
+        colorScheme == .dark ? Color.white.opacity(0.06) : Color.primary.opacity(0.06)
+    }
 
     var body: some View {
-        Button(action: onOpen) {
-            HStack(spacing: Theme.Spacing.m) {
-                Image(systemName: files.activeCount > 0 ? "arrow.up.arrow.down.circle.fill" : "tray.full")
-                    .font(.title3).foregroundStyle(Color.accentColor)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(title).font(.subheadline.weight(.semibold)).foregroundStyle(.primary).lineLimit(1)
-                    if let subtitle { Text(subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(1) }
+        let all = entries
+        if !all.isEmpty {
+            let shown = Array(all.prefix(Self.maxVisibleRows))
+            let hasOverflow = all.count > Self.maxVisibleRows
+            let showClear = files.finishedDismissibleCount >= 2
+
+            VStack(spacing: 0) {
+                ForEach(Array(shown.enumerated()), id: \.element.id) { idx, entry in
+                    if idx > 0 {
+                        Rectangle()
+                            .fill(rowDivider)
+                            .frame(height: 0.5)
+                            .padding(.horizontal, 10)
+                    }
+                    switch entry {
+                    case .job(let job):
+                        jobStripRow(job)
+                    case .text(let item):
+                        textStripRow(item)
+                    }
                 }
-                Spacer()
-                Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.tertiary)
+                if hasOverflow || showClear {
+                    Rectangle()
+                        .fill(rowDivider)
+                        .frame(height: 0.5)
+                        .padding(.horizontal, 10)
+                    HStack(spacing: 8) {
+                        if hasOverflow {
+                            Button(action: onOpen) {
+                                Text(model.tr("查看全部（\(all.count)）", "View all (\(all.count))"))
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        Spacer(minLength: 0)
+                        if showClear {
+                            Button {
+                                withAnimation(Theme.Motion.quick) { files.clearFinished() }
+                            } label: {
+                                Text(model.tr("清空", "Clear"))
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(model.tr("清空已完成记录", "Clear finished transfers"))
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                }
             }
-            .padding(Theme.Spacing.m)
-            .background(RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous).fill(Theme.Colors.surface))
+            .background(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(stripFill)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(stripBorder, lineWidth: 0.5)
+            )
         }
-        .buttonStyle(.plain)
     }
 
-    private var title: String {
-        if files.activeCount > 0 { return model.tr("正在传输 \(files.activeCount) 项", "\(files.activeCount) transfer(s) in progress") }
-        if !files.texts.isEmpty { return model.tr("收到 \(files.texts.count) 条文字", "\(files.texts.count) received text(s)") }
-        return model.tr("文件传输（\(files.visibleJobs.count)）", "File Transfers (\(files.visibleJobs.count))")
+    private func jobStripRow(_ job: TransferJob) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 7) {
+                Button(action: onOpen) {
+                    HStack(spacing: 6) {
+                        Image(systemName: job.phase == "Failed" ? "exclamationmark.circle" : (job.isReceive ? "arrow.down" : "arrow.up"))
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(statusColor(job.phase))
+                        Text(job.title.isEmpty ? model.tr("文件传输", "File Transfer") : job.title)
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(.primary.opacity(0.82))
+                            .lineLimit(1)
+                        Text(statusText(job))
+                            .font(.system(size: 12))
+                            .monospacedDigit()
+                            .foregroundStyle(statusColor(job.phase))
+                            .lineLimit(1)
+                            .layoutPriority(1)
+                        Spacer(minLength: 0)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                if !job.isActive && !job.canCancel {
+                    Button {
+                        withAnimation(Theme.Motion.quick) { files.dismissJob(job.jobId) }
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 22, height: 22)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(model.tr("清除此条记录", "Dismiss transfer"))
+                } else {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(.tertiary)
+                }
+            }
+
+            if job.isActive {
+                GeometryReader { geo in
+                    let fraction = job.bytesTotal > 0 ? job.progressFraction : 0.25
+                    ZStack(alignment: .leading) {
+                        Capsule()
+                            .fill(colorScheme == .dark ? Color.white.opacity(0.10) : Color.primary.opacity(0.10))
+                        Capsule()
+                            .fill(colorScheme == .dark ? Color.white.opacity(0.55) : Color.primary.opacity(0.45))
+                            .frame(width: max(4, geo.size.width * fraction))
+                    }
+                }
+                .frame(height: 2)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
     }
 
-    private var subtitle: String? {
-        if let active = files.visibleJobs.first(where: \.isActive) {
-            return active.progressLine.isEmpty ? active.title : "\(active.title) · \(active.progressLine)"
+    private func textStripRow(_ item: ReceivedText) -> some View {
+        HStack(spacing: 7) {
+            Button(action: onOpen) {
+                HStack(spacing: 6) {
+                    Image(systemName: "text.alignleft")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.secondary)
+                    Text(verbatim: item.text)
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(.primary.opacity(0.82))
+                        .lineLimit(1)
+                    Spacer(minLength: 0)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                withAnimation(Theme.Motion.quick) { files.dismissText(item) }
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 22, height: 22)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(model.tr("关闭", "Dismiss"))
         }
-        return files.texts.first?.text ?? files.visibleJobs.first?.title
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+    }
+
+    private func statusText(_ job: TransferJob) -> String {
+        if job.isActive, !job.progressLine.isEmpty {
+            return job.progressLine
+        }
+        return transferPhaseLabel(job.phase, model: model)
+    }
+
+    private func statusColor(_ phase: String) -> Color {
+        switch phase {
+        case "Failed": return Color.red.opacity(0.85)
+        case "Reconnecting": return Color.orange.opacity(0.85)
+        default: return .secondary
+        }
     }
 }
 
@@ -237,6 +454,11 @@ struct FileTransfersList: View {
                 Section(model.tr("发送到当前电脑", "Send to Computer")) {
                     Button { importing = true } label: { Label(model.tr("发文件", "Send Files"), systemImage: "doc") }
                     Button { pickingPhotos = true } label: { Label(model.tr("发照片或视频", "Send Photos or Videos"), systemImage: "photo") }
+                    Button { files.openReceiveFolder(model: model) } label: { Label(model.tr("打开目录", "Folder"), systemImage: "folder") }
+                }
+            } else {
+                Section {
+                    Button { files.openReceiveFolder(model: model) } label: { Label(model.tr("打开目录", "Folder"), systemImage: "folder") }
                 }
             }
             if !files.texts.isEmpty {
@@ -352,15 +574,7 @@ struct FileTransfersList: View {
     }
 
     private func phaseLabel(_ phase: String) -> String {
-        switch phase {
-        case "Preparing": return model.tr("准备中", "Preparing")
-        case "Transferring": return model.tr("传输中", "Transferring")
-        case "Reconnecting": return model.tr("重连中", "Reconnecting")
-        case "Completed": return model.tr("已完成", "Completed")
-        case "Cancelled": return model.tr("已取消", "Cancelled")
-        case "Failed": return model.tr("失败", "Failed")
-        default: return phase
-        }
+        transferPhaseLabel(phase, model: model)
     }
 
     private func phaseColor(_ phase: String) -> Color {

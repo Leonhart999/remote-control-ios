@@ -243,13 +243,14 @@ private val AmbientSweepColors = intArrayOf(
 private class HaloStroke(val strokeDp: Float, val blurDp: Float, val alpha: Float)
 
 private val HaloStrokes = arrayOf(
-    HaloStroke(4f, 8f, 0.55f),
-    HaloStroke(10f, 24f, 0.36f),
-    HaloStroke(18f, 52f, 0.26f),
-    HaloStroke(28f, 90f, 0.16f),
+    HaloStroke(5f, 12f, 0.85f),
+    HaloStroke(12f, 28f, 0.68f),
+    HaloStroke(22f, 60f, 0.50f),
+    HaloStroke(34f, 105f, 0.32f),
+    HaloStroke(44f, 150f, 0.16f),
 )
 
-private const val HALO_REACH_DP = 170f
+private const val HALO_REACH_DP = 260f
 private const val HALO_MASK_SCALE = 0.5f
 private const val HALO_TURN_MS = 7000L
 private const val HALO_FRAME_MS = 33L
@@ -425,7 +426,7 @@ fun DrawScope.drawHalo(
     halo.requestMaskIfNeeded(frame.width, frame.height, cornerPx, density)
     cache.matrix.setRotate(angle, frame.width / 2f, frame.height / 2f)
     cache.shader?.setLocalMatrix(cache.matrix)
-    cache.paint.alpha = ((if (isDark) 0.95f else 0.72f) * alpha * 255f).roundToInt()
+    cache.paint.alpha = ((if (isDark) 1.0f else 0.90f) * alpha * 255f).roundToInt()
     val canvas = drawContext.canvas.nativeCanvas
     canvas.save()
     canvas.translate(frame.left, frame.top)
@@ -1269,22 +1270,6 @@ fun SubtleGlassRing(
         center()
     }
 }
-
-val QualityResPresets = listOf(
-    0 to "自动",
-    1 to "原生",
-    1440 to "1440p",
-    1080 to "1080p",
-    720 to "720p",
-)
-
-val QualityFpsPresets = listOf(
-    0 to "自动",
-    30 to "30",
-    60 to "60",
-    120 to "120",
-    144 to "144",
-)
 
 /** Text colors used on dark floating surfaces (popovers, capsule, key bar). */
 object RcInk {

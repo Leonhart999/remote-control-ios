@@ -14,7 +14,8 @@ struct DeviceChipRow: View {
                     text: rtt,
                     systemImage: "circle.fill",
                     iconColor: status.rttColor,
-                    accessibilityText: status.rttAccessibilityText
+                    accessibilityText: status.rttAccessibilityText,
+                    minWidth: 54
                 )
             }
             if status.device.remembered {

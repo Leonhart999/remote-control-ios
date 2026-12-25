@@ -1,13 +1,14 @@
 /// Dimensions sent to the Windows virtual-display driver.
 struct VirtualDisplaySpec: Equatable {
-    var width: Int = 1920
-    var height: Int = 1080
-    var hz: Int = 60
+    var width: Int = MobileUiTokens.DisplaySpec.followFallbackW
+    var height: Int = MobileUiTokens.DisplaySpec.followFallbackH
+    var hz: Int = MobileUiTokens.DisplaySpec.hzMin
 
     /// Match the host's validation in either orientation.
     var isValid: Bool {
-        (1280...3840).contains(max(width, height)) &&
-            (720...2160).contains(min(width, height)) && (60...240).contains(hz)
+        (MobileUiTokens.DisplaySpec.longMin...MobileUiTokens.DisplaySpec.longMax).contains(max(width, height)) &&
+            (MobileUiTokens.DisplaySpec.shortMin...MobileUiTokens.DisplaySpec.shortMax).contains(min(width, height)) &&
+            (MobileUiTokens.DisplaySpec.hzMin...MobileUiTokens.DisplaySpec.hzMax).contains(hz)
     }
 
     /// The driver uses even dimensions; do not swap or landscape-lock the user's custom size.
@@ -17,8 +18,13 @@ struct VirtualDisplaySpec: Equatable {
     static func followingController(width: Int, height: Int, hz: Int) -> Self {
         let long = max(width, height)
         let short = min(width, height)
-        let refresh = min(max(hz, 60), 240)
-        guard long >= 640, short >= 480 else { return Self(hz: refresh) }
-        return Self(width: min(max(long, 1280), 3840), height: min(max(short, 720), 2160), hz: refresh).evenDimensions
+        let refresh = min(max(hz, MobileUiTokens.DisplaySpec.hzMin), MobileUiTokens.DisplaySpec.hzMax)
+        guard long >= MobileUiTokens.DisplaySpec.followMinLong,
+              short >= MobileUiTokens.DisplaySpec.followMinShort else { return Self(hz: refresh) }
+        return Self(
+            width: min(max(long, MobileUiTokens.DisplaySpec.longMin), MobileUiTokens.DisplaySpec.longMax),
+            height: min(max(short, MobileUiTokens.DisplaySpec.shortMin), MobileUiTokens.DisplaySpec.shortMax),
+            hz: refresh
+        ).evenDimensions
     }
 }
