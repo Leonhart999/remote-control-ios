@@ -411,6 +411,18 @@ pub fn pacing_path(conn: &Connection) -> (Option<u64>, PathKind, f64) {
     select_pacing_path(paths.iter(), |p| p.is_selected(), |p| path_kind(p.remote_addr()), |p| p.stats())
 }
 
+#[cfg(feature = "desktop")]
+/// Native bandwidth estimate on the currently selected live path only (never falls back to unselected paths).
+pub fn selected_path_bw(conn: &Connection) -> Option<u64> {
+    conn.paths()
+        .iter()
+        .find(|p| p.is_selected())
+        .map(|p| p.stats())
+        .filter(|s| s.cwnd > 0)
+        .and_then(|s| s.bandwidth_estimate)
+        .filter(|&bw| bw > 0)
+}
+
 #[cfg(any(test, feature = "desktop"))]
 fn select_pacing_path<P>(
     paths: impl IntoIterator<Item = P>,

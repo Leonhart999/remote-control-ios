@@ -241,13 +241,14 @@ impl Reorder {
         let gap = self.gap_wait();
         let stuck = self.stuck_wait();
         if self.asked.contains_key(&f) {
+            let min_back = self.rtt + RESEND_SLACK;
             let mut back = self.rtt.mul_f64(1.5) + RESEND_SLACK;
             if self.rtt < Duration::from_millis(250) {
-                back = back.min(Duration::from_millis(220));
+                back = back.min(Duration::from_millis(220).max(min_back));
             }
             let stuck_wait = stuck.max(self.tail_wait() + back);
             let stuck_capped = if self.rtt < Duration::from_millis(250) {
-                stuck_wait.min(Duration::from_millis(300))
+                stuck_wait.min(Duration::from_millis(300).max(self.tail_wait() + min_back))
             } else {
                 stuck_wait
             };
@@ -628,5 +629,21 @@ mod tests {
         assert_eq!(r.next_deadline(t), None);
         assert_eq!(push(&mut r, 1, 11, false, t), [11]);
         assert_eq!(r.next(), Some(12));
+    }
+
+    #[test]
+    fn high_rtt_tail_resend_is_not_aborted_before_one_rtt() {
+        let t = Instant::now();
+        let ms = |n| t + Duration::from_millis(n);
+        let mut r = playing(t);
+        r.rtt = Duration::from_millis(200);
+        // Incomplete tail frame arrives at t=0; tail NACK fires at 120 ms.
+        r.on_shard(1, 1, t);
+        assert_eq!(r.resends(ms(120)), [1]);
+        // At 300 ms (only 180 ms after NACK, < 1 RTT), reference chain must stay alive.
+        assert_eq!(r.tick(ms(300)), None);
+        // Resent shard arrives at 320 ms (1 RTT after NACK) and completes the frame cleanly.
+        assert_eq!(push(&mut r, 1, 1, false, ms(320)), [1]);
+        assert_eq!((r.lost, r.key_requests), (0, 1));
     }
 }

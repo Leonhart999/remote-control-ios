@@ -155,7 +155,6 @@ struct SentEntry {
     sent_at: Instant,
     deadline: Instant,
     resent: bool,
-    fec_observed: bool,
     packets: PacketSlab,
 }
 
@@ -172,7 +171,7 @@ impl Sent {
         if self.generation != generation { *self = Self { generation, ..Self::default() }; }
         self.bytes += packets.byte_len();
         self.frames.push_back(SentEntry {
-            frame, sent_at: now, deadline, resent: false, fec_observed: false, packets,
+            frame, sent_at: now, deadline, resent: false, packets,
         });
         while let Some(front) = self.frames.front()
             && (now.duration_since(front.sent_at) > RESEND_KEEP || self.bytes > RESEND_KEEP_BYTES)
@@ -210,40 +209,6 @@ impl SentEntry {
             r.shards.iter().filter_map(|&i| self.packets.slice_at(i as usize)).map(pick).collect()
         }
     }
-
-    fn missing_stats(&self, r: &Resend) -> Option<(u32, u32, u8)> {
-        let expected = self.packets.len() as u32;
-        if expected == 0 {
-            return None;
-        }
-        if r.shards.is_empty() {
-            let missing = self.data_count() as u32;
-            return (missing > 0).then_some((expected, missing, missing.min(u8::MAX as u32) as u8));
-        }
-        let mut idx: Vec<u16> = r
-            .shards
-            .iter()
-            .copied()
-            .filter(|&i| usize::from(i) < self.packets.len())
-            .collect();
-        if idx.is_empty() {
-            return None;
-        }
-        idx.sort_unstable();
-        idx.dedup();
-        let mut max_run = 1u32;
-        let mut run = 1u32;
-        for w in idx.windows(2) {
-            if w[1] == w[0] + 1 {
-                run += 1;
-                max_run = max_run.max(run);
-            } else {
-                run = 1;
-            }
-        }
-        let missing = idx.len() as u32;
-        Some((expected, missing, max_run.min(u8::MAX as u32) as u8))
-    }
 }
 
 struct State {
@@ -273,10 +238,21 @@ impl State {
         target.clamp(floor, self.max_bps)
     }
 
-    fn snap_bw(&mut self, native_bps: u64, now: Instant) {
+    fn clamp_bw(&self, native_bps: u64) -> u64 {
         let floor = MIN_ENCODER_BPS.min(self.max_bps);
         let wire_cap = self.max_bps.saturating_mul(2);
-        self.last_bw_bps = native_bps.clamp(floor, wire_cap);
+        native_bps.clamp(floor, wire_cap)
+    }
+
+    fn seed_initial_bw(&mut self, selected_bw: Option<u64>) {
+        self.last_bw_bps = match selected_bw.filter(|&bw| bw > 0) {
+            Some(bw) => self.clamp_bw(bw),
+            None => self.max_bps.min(INITIAL_WIRE_CAP_BPS),
+        };
+    }
+
+    fn snap_bw(&mut self, native_bps: u64, now: Instant) {
+        self.last_bw_bps = self.clamp_bw(native_bps);
         self.last_bw_poll = now;
     }
 }
@@ -352,7 +328,7 @@ impl VideoTx {
         let mut s = self.st.lock().unwrap();
         s.max_bps = max_u64;
         if s.frame == 0 {
-            s.last_bw_bps = max_u64.min(INITIAL_WIRE_CAP_BPS);
+            s.seed_initial_bw(net::selected_path_bw(&self.conn));
         } else {
             s.last_bw_bps = s.last_bw_bps.min(max_u64.saturating_mul(2));
         }
@@ -453,7 +429,8 @@ impl VideoTx {
                 let (fec_k, fec_n) = s.fec.codec_share(now);
                 let expected_payload = ((u64::from(chosen) / (8 * u64::from(fps))) as usize).max(MIN_PAYLOAD_BYTES);
                 let expected_wire = expected_payload.saturating_mul(fec_n as usize) / (fec_k as usize).max(1);
-                let queue_cap = playout_bytes(s.last_bw_bps, PLAYOUT_BUDGET, max).min(64 * 1024);
+                let queue_cap = playout_bytes(s.last_bw_bps, PLAYOUT_BUDGET, max)
+                    .min((64 * 1024).max(expected_wire.saturating_add(max)));
                 if queued.saturating_add(expected_wire) > queue_cap {
                     s.sec.skipped += 1;
                     return Plan::Skip;
@@ -737,19 +714,12 @@ impl VideoTx {
                         let s = self.st.lock().unwrap();
                         s.last_bw_bps.min(s.max_bps).max(MIN_ENCODER_BPS.min(s.max_bps))
                     };
-                    let playout = playout_bytes(bw, PLAYOUT_BUDGET, max);
                     let rtx_budget = playout_bytes(bw, PLAYOUT_BUDGET.max(rtt).saturating_mul(2), max);
-                    let (generation, again, fec_sample) = {
+                    let (generation, again) = {
                         let mut sent = self.sent.lock().unwrap();
                         let generation = sent.generation;
                         if !self.output.permits(generation) { continue; }
                         let Some(entry) = sent.entry_mut(r.frame) else { continue };
-                        let fec_sample = if !entry.fec_observed && queued <= playout {
-                            entry.fec_observed = true;
-                            entry.missing_stats(&r)
-                        } else {
-                            None
-                        };
                         let selected_bytes = entry.wanted_bytes(&r);
                         let admitted = !entry.resent
                             && selected_bytes > 0
@@ -762,12 +732,8 @@ impl VideoTx {
                         if admitted {
                             entry.resent = true;
                         }
-                        (generation, admitted.then(|| entry.wanted(&r)), fec_sample)
+                        (generation, admitted.then(|| entry.wanted(&r)))
                     };
-                    if let Some((expected, missing, max_run)) = fec_sample {
-                        let mut s = self.st.lock().unwrap();
-                        s.fec.observe(expected, expected.saturating_sub(missing), max_run, now);
-                    }
                     let Some(again) = again else { continue };
                     let mut resent_shards = 0u64;
                     for p in again {
@@ -883,7 +849,7 @@ mod tests {
         let encoded = FrameEncoder::new().encode_frame_parts_with_layout(7, &[], &body, layout);
         let now = Instant::now();
         let entry = SentEntry {
-            frame: 7, sent_at: now, deadline: now, resent: false, fec_observed: false,
+            frame: 7, sent_at: now, deadline: now, resent: false,
             packets: PacketSlab::new(Bytes::from(encoded.slab), encoded.pkt_len),
         };
         for (indices, expected) in [
@@ -941,6 +907,42 @@ mod tests {
         s.snap_bw(5_000, t0);
         assert_eq!(s.last_bw_bps, MIN_ENCODER_BPS);
         assert_eq!(s.effective_bps(t0), MIN_ENCODER_BPS);
+    }
+
+    #[test]
+    fn cold_init_uses_selected_estimate_or_safe_seed() {
+        let t0 = Instant::now();
+        let mut s = State {
+            fec: FecTracker::new(),
+            max_bps: 20_000_000,
+            last_bw_bps: INITIAL_WIRE_CAP_BPS,
+            last_bw_poll: t0,
+            frame: 0,
+            sec: Second::default(),
+            recovery_epoch: 0,
+            recovery_pending: false,
+            recovery_in_flight: false,
+            recovery_abort: None,
+            red_ctrl: crate::audio::red::RedLevelCtrl::new(),
+            started_at: t0,
+            last_path_loss: None,
+        };
+        // Selected live path estimate is adopted immediately before opening the encoder.
+        s.seed_initial_bw(Some(20_000_000));
+        assert_eq!(s.last_bw_bps, 20_000_000);
+        assert_eq!(s.effective_bps(t0), (20_000_000 - AUDIO_CTRL_RESERVE_BPS) * 95 / 100);
+
+        // Weak measured path starts even more conservatively than INITIAL_WIRE_CAP_BPS.
+        s.seed_initial_bw(Some(1_000_000));
+        assert_eq!(s.last_bw_bps, 1_000_000);
+        assert_eq!(s.effective_bps(t0), (1_000_000 - AUDIO_CTRL_RESERVE_BPS) * 95 / 100);
+
+        // Missing or zero estimate falls back to INITIAL_WIRE_CAP_BPS.
+        s.seed_initial_bw(None);
+        assert_eq!(s.last_bw_bps, INITIAL_WIRE_CAP_BPS);
+        assert_eq!(s.effective_bps(t0), (INITIAL_WIRE_CAP_BPS - AUDIO_CTRL_RESERVE_BPS) * 95 / 100);
+        s.seed_initial_bw(Some(0));
+        assert_eq!(s.last_bw_bps, INITIAL_WIRE_CAP_BPS);
     }
 
     #[tokio::test]

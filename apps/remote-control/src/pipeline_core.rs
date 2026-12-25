@@ -629,15 +629,15 @@ pub(crate) fn log_refined(r: &(u32, usize, Instant), why: &str) {
 }
 
 /// Whether to hand the encoder a new bitrate now. Dynamic encoders (`!expensive`)
-/// drop immediately on >20% cuts and debounce routine >10% adjustments by 300 ms.
-/// Encoders that rekey or rebuild on rate changes (`expensive`) wait at least 2 s
-/// and require a >25% change.
+/// apply large drops (>20%) or jumps (>25%) immediately and debounce routine >10%
+/// adjustments by 300 ms. Encoders that rekey or rebuild on rate changes (`expensive`)
+/// wait at least 2 s and require a >25% change.
 pub(crate) fn should_change(current: u32, wanted: u32, since_last: Duration, expensive: bool) -> bool {
     let cur = u64::from(current.max(1));
     let tgt = u64::from(wanted);
     let diff = tgt.abs_diff(cur);
     if !expensive {
-        if tgt * 100 < cur * 80 {
+        if tgt * 100 < cur * 80 || tgt * 4 > cur * 5 {
             return true;
         }
         return since_last >= Duration::from_millis(300) && diff * 100 > cur * 10;
@@ -1275,8 +1275,9 @@ mod tests {
         assert!(!change(20_000_000, 17_000_000, ms(299), false), "15% cut waits 300 ms");
         assert!(change(20_000_000, 17_000_000, ms(300), false));
         assert!(!change(20_000_000, 18_000_000, s(9), false), "10% deadband ignored");
-        assert!(!change(20_000_000, 25_000_000, ms(0), false), "upward jump still waits 300 ms");
+        assert!(!change(20_000_000, 25_000_000, ms(0), false), "exact +25% jump still waits 300 ms");
         assert!(change(20_000_000, 25_000_000, ms(300), false));
+        assert!(change(20_000_000, 25_000_001, ms(0), false), ">25% upward jump is immediate");
         // Expensive encoders: single 2 s cooldown + >25% deadband.
         assert!(!change(20_000_000, 15_000_000, s(9), true), "25% cut stays in deadband");
         assert!(!change(20_000_000, 14_000_000, ms(1999), true), "under 2 s cooldown");
