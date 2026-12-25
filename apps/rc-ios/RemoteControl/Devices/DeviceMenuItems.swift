@@ -16,27 +16,27 @@ struct DeviceMenuItems: View {
              : model.tr("未记住 · 需要双方同意后才能长期保存", "Not remembered · Both sides must agree to save"))
         if let onRename {
             Button(action: onRename) {
-                Label(model.tr("修改备注名", "Rename"), systemImage: "pencil")
+                Label(MobileUiStrings.devicesActionRename(isChinese: !model.isEnglish), systemImage: "pencil")
             }
         }
         if !device.remembered && device.isOnline && device.ask == "none" {
             Button(action: remember) {
-                Label("记住这台电脑", systemImage: "star")
+                Label(MobileUiStrings.devicesActionRequestRemember(isChinese: !model.isEnglish), systemImage: "star")
             }
         }
         if device.ask == "out" {
             Button(action: cancelRemember) {
-                Label("取消记住请求", systemImage: "xmark")
+                Label(MobileUiStrings.devicesActionCancelRemember(isChinese: !model.isEnglish), systemImage: "xmark")
             }
         }
         if isRetryableOrOffline {
             Button(action: retry) {
-                Label("重新连接检测", systemImage: "arrow.clockwise")
+                Label(MobileUiStrings.devicesActionRecheck(isChinese: !model.isEnglish), systemImage: "arrow.clockwise")
             }
         }
         if device.remembered || isRetryableOrOffline {
             Button(role: .destructive, action: forget) {
-                Label(device.remembered ? "忘记并删除这台电脑" : "从列表移除", systemImage: "trash")
+                Label(device.remembered ? MobileUiStrings.devicesActionForget(isChinese: !model.isEnglish) : MobileUiStrings.devicesActionRemove(isChinese: !model.isEnglish), systemImage: "trash")
             }
         }
     }

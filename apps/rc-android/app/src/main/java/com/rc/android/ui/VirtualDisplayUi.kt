@@ -64,6 +64,7 @@ import com.rc.android.model.VDRIVER_FAILED
 import com.rc.android.model.VDRIVER_INSTALLED
 import com.rc.android.model.VDRIVER_INSTALLING
 import com.rc.android.model.VdisplayPref
+import com.rc.android.model.vdisplaySpecValid
 
 private data class P2ResPreset(
     val labelZh: String,
@@ -81,12 +82,6 @@ private val P2ResPresets = listOf(
 )
 
 private val P2HzPresets = listOf(60, 90, 120, 144)
-
-private fun isP2VdisplaySpecValid(width: Int, height: Int, hz: Int): Boolean {
-    val hi = maxOf(width, height)
-    val lo = minOf(width, height)
-    return hi in 1280..3840 && lo in 720..2160 && hz in 60..240
-}
 
 @Composable
 fun NoDisplayHintContent(
@@ -251,7 +246,7 @@ fun CreateVirtualDisplayOverlay(
         val parsedH = heightText.toIntOrNull()
         val parsedHz = hzText.toIntOrNull()
         val customValid = parsedW != null && parsedH != null && parsedHz != null &&
-            isP2VdisplaySpecValid(parsedW, parsedH, parsedHz)
+            vdisplaySpecValid(parsedW, parsedH, parsedHz)
         val atLimit = virtualCount >= MAX_VIRTUAL_DISPLAYS
 
         val resSelectedIndex = P2ResPresets.indexOfFirst { it.width == parsedW && it.height == parsedH }

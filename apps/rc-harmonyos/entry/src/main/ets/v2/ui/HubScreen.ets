@@ -4,13 +4,18 @@ import { getActiveAbilityContext } from '../../entryability/EntryAbility';
 import {
   AppLayer,
   DeviceItem,
+  HINT_ELEVATED,
+  HINT_LOCKED,
   HINT_NO_DISPLAY,
+  isBlockingHint,
   keepCardOrder,
   MAX_VIRTUAL_DISPLAYS,
   MonitorInfo,
   RunningWindowItem,
   SessionPhase,
   StreamMeta,
+  VDISP_KIND_PERSISTENT,
+  VDRIVER_INSTALLED,
 } from '../model/Models';
 import { LiveStatsStore, liveStatsStore } from '../state/LiveStatsStore';
 import { RcAppStore, rcAppStore } from '../state/RcAppStore';
@@ -20,7 +25,6 @@ import {
   AmbientHalo,
   AmbientWallpaperBackground,
   LiquidNavCircleButton,
-  LiquidRowPillButton,
   NavBackButton,
   RcMediaIcons,
   RcSymbols,
@@ -28,12 +32,17 @@ import {
   SubtleGlassRing,
 } from './DesignSystem';
 import type { DockIconAsset } from './DockIconNormalizer';
+import { GlassRimStroke } from './GlassBackdrop';
 import {
   computeDockMetrics,
+  dockContentWidth,
   DockMetrics,
   HubLayout,
   HubLayoutResult,
+  HubStageFit,
+  HubStageFitResult,
 } from './HubLayout';
+import { MobileUiTokens } from './MobileUiSpec';
 import { MacNoDisplayHintContent } from './MacHostUi';
 import {
   animateMonitorPill,
@@ -42,7 +51,13 @@ import {
   SCALE_PRESS_PILL,
 } from './Motion';
 import { HubFlingTutorialOverlay, OnboardingModule, OnboardingStore } from './OnboardingGuide';
-import { getRcPalette, RcPalette } from './Theme';
+import {
+  argbToCssRgba,
+  getRcPalette,
+  RcPalette,
+  scaleGlassBlurRadius,
+  scaleGlassGradientStops,
+} from './Theme';
 import { HubStageVideoSurface } from './VideoSurface';
 import { NoDisplayHintContent } from './VirtualDisplayUi';
 
@@ -51,7 +66,6 @@ const HUB_TV_CORNER_RADIUS: number = 14;
 const HUB_WIDE_TOP_BAR_H: number = 48;
 const HUB_WIDE_TOP_BAR_COMPACT_H: number = 44;
 const HUB_TOP_BAR_GAP: number = 4;
-const DOCK_BOUNCE_HEADROOM: number = 14;
 const HUB_MONITOR_PILL_VIEWPORT_ID: string = 'rc_hub_monitor_pill_viewport';
 const HUB_TV_STAGE_ID: string = 'rc_hub_tv_stage';
 const HUB_FLING_TAB_EXPAND_VP: number = 10;
@@ -126,7 +140,14 @@ export function showHubNoDisplay(
   monitorCount: number,
   dismissed: boolean,
 ): boolean {
-  if (dismissed || phase !== SessionPhase.Connected) {
+  if (dismissed) {
+    return false;
+  }
+  const eligiblePhase: boolean =
+    phase === SessionPhase.Connecting ||
+    phase === SessionPhase.WaitingConsent ||
+    phase === SessionPhase.Connected;
+  if (!eligiblePhase) {
     return false;
   }
   if (hintCode === HINT_NO_DISPLAY) {
@@ -137,59 +158,172 @@ export function showHubNoDisplay(
 
 export function formatConnectionStatus(
   phase: SessionPhase,
-  sessionMessage: string,
+  _sessionMessage: string,
   pathKind: string,
   rttMs: number,
-  fps: number,
+  _fps: number,
   strings: RcStrings,
 ): string {
-  if (phase === SessionPhase.Connecting) {
-    return sessionMessage.length > 0 ? sessionMessage : strings.hubConnecting;
-  }
-  if (phase === SessionPhase.WaitingConsent) {
-    return strings.hubWaitingConsent;
-  }
-  if (phase === SessionPhase.Disconnected) {
-    return sessionMessage.length > 0 ? sessionMessage : strings.hubDisconnected;
-  }
-  if (phase === SessionPhase.Error) {
-    return sessionMessage.length > 0 ? sessionMessage : strings.hubConnFailed;
-  }
-  if (phase === SessionPhase.Connected) {
-    const parts: string[] = [];
-    if (pathKind === 'lan' || pathKind === 'lan_direct') {
-      parts.push(strings.statusLanDirect);
-    } else if (pathKind === 'direct' || pathKind === 'p2p') {
-      parts.push(strings.statusDirect);
-    } else if (pathKind === 'relay') {
-      parts.push(strings.statusRelay);
-    } else {
-      parts.push(strings.hubConnected);
+  switch (phase) {
+    case SessionPhase.Connected: {
+      const parts: string[] = [];
+      if (pathKind === 'lan' || pathKind === 'lan_direct') {
+        parts.push(strings.statusLanDirect);
+      } else if (pathKind === 'direct' || pathKind === 'p2p') {
+        parts.push(strings.statusDirect);
+      } else if (pathKind === 'relay') {
+        parts.push(strings.statusRelay);
+      } else if (pathKind === 'public') {
+        parts.push(strings.statusTryingDirect);
+      }
+      if (rttMs > 0) {
+        parts.push(`${Math.round(rttMs)} ms`);
+      }
+      if (parts.length === 0) {
+        parts.push(strings.hubConnected);
+      }
+      return parts.join(' · ');
     }
-    if (rttMs > 0) {
-      parts.push(`${Math.round(rttMs)}ms`);
-    }
-    if (fps > 0) {
-      parts.push(`${Math.round(fps)}fps`);
-    }
-    return parts.join(' · ');
+    case SessionPhase.WaitingConsent:
+      return strings.hubWaitingConsent;
+    case SessionPhase.Connecting:
+      return strings.hubConnecting;
+    case SessionPhase.Paused:
+      return strings.hubWaitingDirect;
+    case SessionPhase.Disconnected:
+      return strings.hubDisconnected;
+    case SessionPhase.Error:
+      return strings.hubConnFailed;
+    case SessionPhase.Idle:
+    default:
+      return '';
   }
-  return sessionMessage;
 }
 
-export function cleanWindowSubtitle(win: RunningWindowItem, strings: RcStrings): string {
-  if (win.minimized) {
-    return strings.hubMinimized;
-  }
-  const app: string = win.appName.trim();
+export function cleanWindowSubtitle(win: RunningWindowItem, _strings: RcStrings): string {
   const title: string = win.title.trim();
-  if (app.length === 0) {
+  const app: string = win.appName.trim();
+  if (title.length === 0 || (app.length > 0 && title.toLowerCase() === app.toLowerCase())) {
     return '';
   }
-  if (title.toLowerCase() === app.toLowerCase()) {
-    return '';
+  const suffixes: string[] = [
+    ` - ${app}`,
+    ` — ${app}`,
+    ` – ${app}`,
+    ` | ${app}`,
+    ' - Visual Studio Code',
+    ' - Google Chrome',
+    ' - Microsoft Edge',
+    ' — Mozilla Firefox',
+  ];
+  let cleaned: string = title;
+  const lowerTitle: string = cleaned.toLowerCase();
+  for (let i = 0; i < suffixes.length; i++) {
+    const suffix: string = suffixes[i];
+    if (suffix.length <= 3) {
+      continue;
+    }
+    if (cleaned.length > suffix.length && lowerTitle.endsWith(suffix.toLowerCase())) {
+      cleaned = cleaned.substring(0, cleaned.length - suffix.length).trim();
+      break;
+    }
   }
-  return app;
+  return (app.length > 0 && cleaned.toLowerCase() === app.toLowerCase()) ? '' : cleaned;
+}
+
+function traceCanvasRoundedRect(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  radius: number,
+): void {
+  const r: number = Math.max(0, Math.min(radius, Math.min(w, h) / 2));
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.lineTo(x + w - r, y);
+  if (r > 0) {
+    ctx.arc(x + w - r, y + r, r, -Math.PI / 2, 0, false);
+  }
+  ctx.lineTo(x + w, y + h - r);
+  if (r > 0) {
+    ctx.arc(x + w - r, y + h - r, r, 0, Math.PI / 2, false);
+  }
+  ctx.lineTo(x + r, y + h);
+  if (r > 0) {
+    ctx.arc(x + r, y + h - r, r, Math.PI / 2, Math.PI, false);
+  }
+  ctx.lineTo(x, y + r);
+  if (r > 0) {
+    ctx.arc(x + r, y + r, r, Math.PI, Math.PI * 1.5, false);
+  }
+  ctx.closePath();
+}
+
+/**
+ * Crisp diagonal OpenInFull icon matching Android `Icons.Rounded.OpenInFull`.
+ */
+@ComponentV2
+struct OpenInFullIcon {
+  @Param iconSize: number = 13;
+  @Param tint: string = '#FFFFFFFF';
+
+  private settings: RenderingContextSettings = new RenderingContextSettings(true);
+  private ctx: CanvasRenderingContext2D = new CanvasRenderingContext2D(this.settings);
+  private ready: boolean = false;
+
+  @Monitor('iconSize', 'tint')
+  onPropChange(): void {
+    this.draw();
+  }
+
+  private draw(): void {
+    if (!this.ready) {
+      return;
+    }
+    const w: number = this.ctx.width;
+    const h: number = this.ctx.height;
+    if (w <= 0 || h <= 0) {
+      return;
+    }
+    const ctx: CanvasRenderingContext2D = this.ctx;
+    ctx.clearRect(0, 0, w, h);
+    const u: number = Math.min(w, h) / 24;
+    ctx.strokeStyle = argbToCssRgba(this.tint);
+    ctx.lineWidth = Math.max(1.2, 2.2 * u);
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    // Top-right corner arrow
+    ctx.beginPath();
+    ctx.moveTo(14 * u, 4 * u);
+    ctx.lineTo(20 * u, 4 * u);
+    ctx.lineTo(20 * u, 10 * u);
+    ctx.moveTo(20 * u, 4 * u);
+    ctx.lineTo(13.5 * u, 10.5 * u);
+    // Bottom-left corner arrow
+    ctx.moveTo(10 * u, 20 * u);
+    ctx.lineTo(4 * u, 20 * u);
+    ctx.lineTo(4 * u, 14 * u);
+    ctx.moveTo(4 * u, 20 * u);
+    ctx.lineTo(10.5 * u, 13.5 * u);
+    ctx.stroke();
+  }
+
+  build() {
+    Canvas(this.ctx)
+      .width(this.iconSize)
+      .height(this.iconSize)
+      .hitTestBehavior(HitTestMode.None)
+      .focusable(false)
+      .onReady(() => {
+        this.ready = true;
+        this.draw();
+      })
+      .onAreaChange(() => {
+        this.draw();
+      })
+  }
 }
 
 function isRemoteControlApp(appKey: string): boolean {
@@ -262,6 +396,8 @@ export struct MonitorSpacesPill {
   @Param monitors: MonitorInfo[] = [];
   @Param currentIndex: number = 0;
   @Param hostMac: boolean = false;
+  @Param vdriverStatus: number = VDRIVER_INSTALLED;
+  @Param sessionPhase: SessionPhase = SessionPhase.Connected;
   @Param compact: boolean = false;
   @Param hotTargetMonitorIndex: number | null = null;
   @Event onSelectMonitor: (index: number) => void = () => {};
@@ -314,8 +450,13 @@ export struct MonitorSpacesPill {
   }
 
   @Computed
+  get showAddVirtualButton(): boolean {
+    return !(this.hostMac && this.vdriverStatus !== VDRIVER_INSTALLED);
+  }
+
+  @Computed
   get canAddVirtual(): boolean {
-    return !this.hostMac && this.virtualCount < MAX_VIRTUAL_DISPLAYS;
+    return this.sessionPhase === SessionPhase.Connected && this.virtualCount < MAX_VIRTUAL_DISPLAYS;
   }
 
   @Monitor('monitors')
@@ -431,31 +572,47 @@ export struct MonitorSpacesPill {
 
           Row({ space: 2 }) {
             ForEach(this.monitors, (m: MonitorInfo, idx: number) => {
-              Row({ space: 4 }) {
-                Text(this.strings.monitorTitle(m.index, m.primary, m.isVirtual, virtualMonitorOrdinal(this.monitors, idx)))
+              Row({ space: 5 }) {
+                Text(this.strings.monitorTitleAt(this.monitors, idx))
                   .fontSize(this.compact ? 11.5 : 12.5)
-                  .fontWeight(m.index === this.currentIndex ? 600 : FontWeight.Medium)
-                  .fontColor(m.index === this.currentIndex ? this.palette.label : this.palette.label2)
+                  .fontWeight(600)
+                  .fontColor((m.index === this.currentIndex || this.hotTargetMonitorIndex === m.index)
+                    ? this.palette.label
+                    : this.palette.label2)
                   .maxLines(1)
+
+                if (m.isVirtual && this.strings.monitorKind(m.kind).length > 0) {
+                  Row() {
+                    Text(this.strings.monitorKind(m.kind))
+                      .fontSize(10)
+                      .fontWeight(600)
+                      .fontColor(this.palette.label2)
+                      .maxLines(1)
+                  }
+                  .padding({ left: 6, right: 6, top: 1, bottom: 1 })
+                  .borderRadius(999)
+                  .backgroundColor(this.palette.bgField)
+                }
 
                 if (m.shortRes.length > 0 && !this.compact) {
                   Text(m.shortRes)
-                    .fontSize(10.5)
+                    .fontSize(11)
+                    .fontWeight(FontWeight.Medium)
                     .fontColor(this.palette.label3)
                     .maxLines(1)
                 }
 
-                if (m.isVirtual && m.index === this.currentIndex && m.id.length > 0) {
+                if (m.isVirtual && m.kind !== VDISP_KIND_PERSISTENT && m.id.length > 0) {
                   Stack({ alignContent: Alignment.Center }) {
                     SymbolGlyph(RcSymbols.CLOSE)
                       .fontSize(10)
                       .fontColor([this.palette.label2])
                       .renderingStrategy(SymbolRenderingStrategy.SINGLE)
                   }
-                  .width(18)
-                  .height(18)
-                  .borderRadius(9)
-                  .backgroundColor(this.palette.accentTint)
+                  .width(17)
+                  .height(17)
+                  .borderRadius(8.5)
+                  .backgroundColor(this.env.isDark ? '#1CFFFFFF' : '#14000000')
                   .accessibilityText(this.strings.closeVirtualDisplay)
                   .onClick(() => {
                     this.onHaptic();
@@ -466,16 +623,27 @@ export struct MonitorSpacesPill {
               .id(monitorTabElementId(m.index))
               .height(this.compact ? 26 : 30)
               .padding({
-                left: this.compact ? 9 : 11,
-                right: (m.isVirtual && m.index === this.currentIndex && m.id.length > 0) ? 5 : (this.compact ? 9 : 11),
+                left: this.compact ? 9 : 12,
+                right: (m.isVirtual && m.kind !== VDISP_KIND_PERSISTENT && m.id.length > 0)
+                  ? 8
+                  : (this.compact ? 9 : 12),
               })
               .borderRadius(999)
               .border({
-                width: this.hotTargetMonitorIndex === m.index ? 1.5 : 0,
-                color: this.hotTargetMonitorIndex === m.index ? this.palette.green : '#00000000',
+                width: this.hotTargetMonitorIndex === m.index ? 2.0 : 0,
+                color: this.hotTargetMonitorIndex === m.index
+                  ? (this.env.isDark ? '#EBFFFFFF' : this.palette.accent)
+                  : '#00000000',
                 radius: 999,
               })
-              .backgroundColor(this.hotTargetMonitorIndex === m.index ? this.palette.greenTint : '#00000000')
+              .backgroundColor(this.hotTargetMonitorIndex === m.index
+                ? (this.env.isDark ? '#24FFFFFF' : '#1F0A84FF')
+                : '#00000000')
+              .scale({
+                x: this.hotTargetMonitorIndex === m.index ? 1.05 : 1.0,
+                y: this.hotTargetMonitorIndex === m.index ? 1.05 : 1.0,
+              })
+              .animation({ curve: curves.interpolatingSpring(0, 1, 500, 32.2) })
               .alignItems(VerticalAlign.Center)
               .onAreaChange((_oldArea: Area, newArea: Area) => {
                 this.onTabMeasured(m, newArea);
@@ -486,21 +654,25 @@ export struct MonitorSpacesPill {
                   this.onSelectMonitor(m.index);
                 }
               })
-            }, (m: MonitorInfo, idx: number) => `${monitorStableKey(m)}_v${virtualMonitorOrdinal(this.monitors, idx)}`)
+            }, (m: MonitorInfo, idx: number) => `${monitorStableKey(m)}_v${virtualMonitorOrdinal(this.monitors, idx)}_k${m.kind}`)
 
-            if (this.canAddVirtual) {
+            if (this.showAddVirtualButton) {
               Stack({ alignContent: Alignment.Center }) {
                 SymbolGlyph(RcSymbols.PLUS)
-                  .fontSize(this.compact ? 12 : 14)
+                  .fontSize(this.compact ? 13 : 15)
                   .fontColor([this.palette.label2])
                   .renderingStrategy(SymbolRenderingStrategy.SINGLE)
               }
               .width(this.compact ? 26 : 30)
               .height(this.compact ? 26 : 30)
               .borderRadius(999)
-              .backgroundColor(this.palette.accentTint)
+              .opacity(this.canAddVirtual ? 1.0 : 0.35)
+              .enabled(this.canAddVirtual)
               .accessibilityText(this.strings.createVirtualDisplay)
               .onClick(() => {
+                if (!this.canAddVirtual) {
+                  return;
+                }
                 this.onHaptic();
                 this.onCreateDisplay();
               })
@@ -526,94 +698,263 @@ export struct MonitorSpacesPill {
   }
 }
 
+const TAHOE_DOCK_FILL_DARK: Array<[string, number]> = [
+  ['#1CFFFFFF', 0.0],
+  ['#2B141824', 0.48],
+  ['#3D0D101A', 1.0],
+];
+
+const TAHOE_DOCK_FILL_LIGHT: Array<[string, number]> = [
+  ['#66FFFFFF', 0.0],
+  ['#45F4F7FC', 0.48],
+  ['#59ECEFF8', 1.0],
+];
+
+const TAHOE_DOCK_SHEEN_DARK: Array<[string, number]> = [
+  ['#2EFFFFFF', 0.0],
+  ['#0AFFFFFF', 0.36],
+  ['#00FFFFFF', 0.58],
+  ['#14FFFFFF', 1.0],
+];
+
+const TAHOE_DOCK_SHEEN_LIGHT: Array<[string, number]> = [
+  ['#80FFFFFF', 0.0],
+  ['#14FFFFFF', 0.36],
+  ['#00FFFFFF', 0.58],
+  ['#14FFFFFF', 1.0],
+];
+
+const TAHOE_DOCK_RIM_DARK: Array<[number, string]> = [
+  [0.0, '#ADFFFFFF'],
+  [0.34, '#29FFFFFF'],
+  [0.64, '#14FFFFFF'],
+  [1.0, '#66FFFFFF'],
+];
+
+const TAHOE_DOCK_RIM_LIGHT: Array<[number, string]> = [
+  [0.0, '#F5FFFFFF'],
+  [0.34, '#140F172A'],
+  [0.64, '#1F0F172A'],
+  [1.0, '#D9FFFFFF'],
+];
+
 /**
- * 3x3 Launchpad grid icon for the pinned "All" item in MacOsFloatingDock.
+ * 2x2 macOS-style Launchpad squircle icon for the pinned "All" item in MacOsFloatingDock,
+ * matching Android `LaunchpadGridIcon` (`HubScreen.kt`).
  */
 @ComponentV2
 struct LaunchpadGridIcon {
-  @Param tileSize: number = 42;
+  @Param iconSize: number = MobileUiTokens.dock.tileSize;
   @Param active: boolean = false;
 
   private env: WindowEnvStore = windowEnv;
+  private settings: RenderingContextSettings = new RenderingContextSettings(true);
+  private ctx: CanvasRenderingContext2D = new CanvasRenderingContext2D(this.settings);
+  private ready: boolean = false;
 
-  @Computed
-  get palette(): RcPalette {
-    return getRcPalette(this.env.isDark);
+  @Monitor('iconSize', 'active', 'env.isDark')
+  onVisualChange(): void {
+    this.draw();
+  }
+
+  private draw(): void {
+    if (!this.ready) {
+      return;
+    }
+    const w: number = this.ctx.width;
+    const h: number = this.ctx.height;
+    if (w <= 0 || h <= 0) {
+      return;
+    }
+    const ctx: CanvasRenderingContext2D = this.ctx;
+    const isDark: boolean = this.env.isDark;
+    const r: number = Math.min(w, h) * (MobileUiTokens.dock.iconRadius / MobileUiTokens.dock.tileSize);
+
+    ctx.clearRect(0, 0, w, h);
+
+    // 1. Squircle base gradient fill
+    ctx.save();
+    traceCanvasRoundedRect(ctx, 0, 0, w, h, r);
+    const baseGrad: CanvasGradient = ctx.createLinearGradient(0, 0, 0, h);
+    if (isDark) {
+      baseGrad.addColorStop(0.0, argbToCssRgba('#FF424652'));
+      baseGrad.addColorStop(1.0, argbToCssRgba('#FF20222B'));
+    } else {
+      baseGrad.addColorStop(0.0, argbToCssRgba('#FFFFFFFF'));
+      baseGrad.addColorStop(1.0, argbToCssRgba('#FFE4EAF4'));
+    }
+    ctx.fillStyle = baseGrad;
+    ctx.fill();
+
+    // 2. Top 38% specular sheen clipped inside squircle
+    ctx.clip();
+    const sheenH: number = h * 0.38;
+    const sheenGrad: CanvasGradient = ctx.createLinearGradient(0, 0, 0, sheenH);
+    sheenGrad.addColorStop(0.0, argbToCssRgba(isDark ? '#29FFFFFF' : '#B8FFFFFF'));
+    sheenGrad.addColorStop(1.0, 'rgba(255, 255, 255, 0)');
+    ctx.fillStyle = sheenGrad;
+    ctx.fillRect(0, 0, w, sheenH);
+    ctx.restore();
+
+    // 3. 2x2 vibrant macOS Launchpad rounded squares inside glyphSize = iconSize * 0.72 (24u grid)
+    const glyphSize: number = Math.min(w, h) * 0.72;
+    const gx: number = (w - glyphSize) * 0.5;
+    const gy: number = (h - glyphSize) * 0.5;
+    const u: number = glyphSize / 24.0;
+    const cellSize: number = 8.4 * u;
+    const cellR: number = 2.4 * u;
+    const cells: Array<[number, number, string, string]> = [
+      [2.4 * u, 2.4 * u, '#FF5AC8FA', '#FF0A84FF'],
+      [13.2 * u, 2.4 * u, '#FF63E686', '#FF30D158'],
+      [2.4 * u, 13.2 * u, '#FFFFB340', '#FFFF7A00'],
+      [13.2 * u, 13.2 * u, '#FFFF6482', '#FFFF2D55'],
+    ];
+    for (let i = 0; i < cells.length; i++) {
+      const cx: number = gx + cells[i][0];
+      const cy: number = gy + cells[i][1];
+      const cellGrad: CanvasGradient = ctx.createLinearGradient(cx, cy, cx, cy + cellSize);
+      cellGrad.addColorStop(0.0, argbToCssRgba(cells[i][2]));
+      cellGrad.addColorStop(1.0, argbToCssRgba(cells[i][3]));
+      ctx.fillStyle = cellGrad;
+      traceCanvasRoundedRect(ctx, cx, cy, cellSize, cellSize, cellR);
+      ctx.fill();
+    }
   }
 
   build() {
     Stack({ alignContent: Alignment.Center }) {
-      Stack({ alignContent: Alignment.Center }) {
-        Column({ space: 3 }) {
-          ForEach([0, 1, 2], (row: number) => {
-            Row({ space: 3 }) {
-              ForEach([0, 1, 2], (col: number) => {
-                Column()
-                  .width(Math.max(4, Math.round(this.tileSize * 0.12)))
-                  .height(Math.max(4, Math.round(this.tileSize * 0.12)))
-                  .borderRadius(1.8)
-                  .backgroundColor(
-                    this.active
-                      ? this.palette.label
-                      : ((row + col) % 2 === 0 ? this.palette.label2 : this.palette.label3),
-                  )
-              }, (col: number) => `${row}_${col}`)
-            }
-          }, (row: number) => `${row}`)
-        }
-      }
-      .width(Math.round(this.tileSize * 0.85))
-      .height(Math.round(this.tileSize * 0.85))
-      .borderRadius(Math.round(this.tileSize * 0.85 * 0.245))
-      .backgroundColor(this.active ? this.palette.segThumb : this.palette.iconTileOff)
-      .border({
-        width: 0.6,
-        color: this.palette.iconTileRing,
-        radius: Math.round(this.tileSize * 0.85 * 0.245),
-      })
+      Canvas(this.ctx)
+        .width(this.iconSize)
+        .height(this.iconSize)
+        .hitTestBehavior(HitTestMode.None)
+        .focusable(false)
+        .onReady(() => {
+          this.ready = true;
+          this.draw();
+        })
+        .onAreaChange(() => {
+          this.draw();
+        })
     }
-    .width(this.tileSize)
-    .height(this.tileSize)
+    .width(this.iconSize)
+    .height(this.iconSize)
+    .borderRadius(this.iconSize * (MobileUiTokens.dock.iconRadius / MobileUiTokens.dock.tileSize))
+    .hitTestBehavior(HitTestMode.None)
   }
 }
 
 /**
- * Lightweight GPU-only animated Dock icon tile.
- * Runs RenderService-side spring tap bounce + immediate neighbor sympathetic wave
- * with zero idle timers or per-frame JS work.
+ * 1vp inset vertical inner meniscus stroke for the Tahoe Air Dock tray (`HubScreen.kt`).
+ */
+@ComponentV2
+struct DockInnerMeniscus {
+  @Param trayW: number = 0;
+  @Param trayH: number = 0;
+  @Param cornerRadius: number = MobileUiTokens.dock.radius;
+
+  private env: WindowEnvStore = windowEnv;
+  private settings: RenderingContextSettings = new RenderingContextSettings(true);
+  private ctx: CanvasRenderingContext2D = new CanvasRenderingContext2D(this.settings);
+  private ready: boolean = false;
+
+  @Monitor('trayW', 'trayH', 'cornerRadius', 'env.isDark')
+  onVisualChange(): void {
+    this.draw();
+  }
+
+  private draw(): void {
+    if (!this.ready) {
+      return;
+    }
+    const w: number = this.ctx.width;
+    const h: number = this.ctx.height;
+    if (w <= 4 || h <= 4) {
+      return;
+    }
+    const ctx: CanvasRenderingContext2D = this.ctx;
+    ctx.clearRect(0, 0, w, h);
+    const inset: number = 1.0;
+    const rw: number = Math.max(1, w - inset * 2);
+    const rh: number = Math.max(1, h - inset * 2);
+    const r: number = Math.max(1, this.cornerRadius - 1.0);
+    const grad: CanvasGradient = ctx.createLinearGradient(0, inset, 0, inset + rh);
+    if (this.env.isDark) {
+      grad.addColorStop(0.0, argbToCssRgba('#70FFFFFF'));
+      grad.addColorStop(0.20, 'rgba(255, 255, 255, 0)');
+      grad.addColorStop(0.80, 'rgba(255, 255, 255, 0)');
+      grad.addColorStop(1.0, argbToCssRgba('#24FFFFFF'));
+    } else {
+      grad.addColorStop(0.0, argbToCssRgba('#EBFFFFFF'));
+      grad.addColorStop(0.20, 'rgba(255, 255, 255, 0)');
+      grad.addColorStop(0.80, 'rgba(255, 255, 255, 0)');
+      grad.addColorStop(1.0, 'rgba(255, 255, 255, 0)');
+    }
+    traceCanvasRoundedRect(ctx, inset, inset, rw, rh, r);
+    ctx.lineWidth = 1.0;
+    ctx.strokeStyle = grad;
+    ctx.stroke();
+  }
+
+  build() {
+    Canvas(this.ctx)
+      .width(this.trayW)
+      .height(this.trayH)
+      .hitTestBehavior(HitTestMode.None)
+      .focusable(false)
+      .onReady(() => {
+        this.ready = true;
+        this.draw();
+      })
+      .onAreaChange(() => {
+        this.draw();
+      })
+  }
+}
+
+/**
+ * Lightweight GPU-only animated Dock icon tile matching macOS Tahoe proportions.
+ * Transforms and opacity apply strictly to the inner icon box so outer hit targets remain rock-solid.
  */
 @ComponentV2
 struct DockIconTile {
   @Param entry: DockAppEntry = { appKey: '', appName: '', count: 0 };
   @Param index: number = 0;
-  @Param tileSize: number = 42;
+  @Param tileSize: number = MobileUiTokens.dock.tileSize;
+  @Param trayHeight: number = MobileUiTokens.dock.trayHeight;
+  @Param padV: number = MobileUiTokens.dock.padV;
+  @Param compact: boolean = false;
   @Param selected: boolean = false;
+  @Param dimmed: boolean = false;
   @Param waveIndex: number = -99;
   @Param waveToken: number = 0;
   @Param iconBitmap: image.PixelMap | undefined = undefined;
   @Param isRemoteControl: boolean = false;
+  @Param isLaunchpad: boolean = false;
   @Event onSelect: () => void = () => {};
 
-  @Local private animScaleX: number = 1.0;
-  @Local private animScaleY: number = 1.0;
-  @Local private animOffsetY: number = 0;
+  @Local private pressScaleX: number = 1.0;
+  @Local private pressScaleY: number = 1.0;
+  @Local private pressOffsetY: number = 0;
+  @Local private waveScaleX: number = 1.0;
+  @Local private waveScaleY: number = 1.0;
+  @Local private waveOffsetY: number = 0;
 
   private env: WindowEnvStore = windowEnv;
-  private settleTimerId: number = -1;
-
-  @Computed
-  get palette(): RcPalette {
-    return getRcPalette(this.env.isDark);
-  }
+  private phase2TimerId: number = -1;
+  private phase3TimerId: number = -1;
 
   aboutToDisappear(): void {
-    this.clearSettleTimer();
+    this.clearWaveTimers();
   }
 
-  private clearSettleTimer(): void {
-    if (this.settleTimerId >= 0) {
-      clearTimeout(this.settleTimerId);
-      this.settleTimerId = -1;
+  private clearWaveTimers(): void {
+    if (this.phase2TimerId >= 0) {
+      clearTimeout(this.phase2TimerId);
+      this.phase2TimerId = -1;
+    }
+    if (this.phase3TimerId >= 0) {
+      clearTimeout(this.phase3TimerId);
+      this.phase3TimerId = -1;
     }
   }
 
@@ -626,114 +967,186 @@ struct DockIconTile {
     if (dist > 1) {
       return;
     }
-    this.clearSettleTimer();
-    const peakY: number = dist === 0 ? -10 : -4.5;
-    const peakScale: number = dist === 0 ? 1.12 : 1.05;
-    const upMs: number = dist === 0 ? 130 : 120;
-    const settleDelayMs: number = dist === 0 ? 115 : 105;
-
-    try {
-      this.getUIContext().animateTo({ duration: upMs, curve: Curve.FastOutSlowIn }, () => {
-        this.animOffsetY = peakY;
-        this.animScaleX = peakScale;
-        this.animScaleY = peakScale;
-      });
-    } catch {
-      this.animOffsetY = peakY;
-      this.animScaleX = peakScale;
-      this.animScaleY = peakScale;
-    }
-
-    this.settleTimerId = setTimeout(() => {
-      this.settleTimerId = -1;
+    this.clearWaveTimers();
+    if (dist === 0) {
+      // 3-phase tap bounce: P1 110ms -> P2 90ms -> P3 spring (0.54, 440)
       try {
-        this.getUIContext().animateTo(
-          { curve: curves.springMotion(dist === 0 ? 0.32 : 0.36, dist === 0 ? 0.72 : 0.78) },
-          () => {
-            this.animOffsetY = 0;
-            this.animScaleX = 1.0;
-            this.animScaleY = 1.0;
-          },
-        );
+        this.getUIContext().animateTo({ duration: 110, curve: Curve.EaseOut }, () => {
+          this.waveOffsetY = -4.5;
+          this.waveScaleX = 1.08;
+          this.waveScaleY = 1.12;
+        });
       } catch {
-        this.animOffsetY = 0;
-        this.animScaleX = 1.0;
-        this.animScaleY = 1.0;
+        this.waveOffsetY = -4.5;
+        this.waveScaleX = 1.08;
+        this.waveScaleY = 1.12;
       }
-    }, settleDelayMs);
+      this.phase2TimerId = setTimeout(() => {
+        this.phase2TimerId = -1;
+        try {
+          this.getUIContext().animateTo({ duration: 90, curve: Curve.EaseInOut }, () => {
+            this.waveOffsetY = 1.0;
+            this.waveScaleX = 1.04;
+            this.waveScaleY = 0.95;
+          });
+        } catch {
+          this.waveOffsetY = 1.0;
+          this.waveScaleX = 1.04;
+          this.waveScaleY = 0.95;
+        }
+      }, 110);
+      this.phase3TimerId = setTimeout(() => {
+        this.phase3TimerId = -1;
+        try {
+          this.getUIContext().animateTo(
+            { curve: curves.interpolatingSpring(0, 1, 440, 22.65) },
+            () => {
+              this.waveOffsetY = 0;
+              this.waveScaleX = 1.0;
+              this.waveScaleY = 1.0;
+            },
+          );
+        } catch {
+          this.waveOffsetY = 0;
+          this.waveScaleX = 1.0;
+          this.waveScaleY = 1.0;
+        }
+      }, 200);
+    } else {
+      // Neighbor sympathetic wave: 105ms -> spring (0.56, 420)
+      try {
+        this.getUIContext().animateTo({ duration: 105, curve: Curve.EaseOut }, () => {
+          this.waveOffsetY = -2.0;
+          this.waveScaleX = 1.05;
+          this.waveScaleY = 1.05;
+        });
+      } catch {
+        this.waveOffsetY = -2.0;
+        this.waveScaleX = 1.05;
+        this.waveScaleY = 1.05;
+      }
+      this.phase2TimerId = setTimeout(() => {
+        this.phase2TimerId = -1;
+        try {
+          this.getUIContext().animateTo(
+            { curve: curves.interpolatingSpring(0, 1, 420, 22.95) },
+            () => {
+              this.waveOffsetY = 0;
+              this.waveScaleX = 1.0;
+              this.waveScaleY = 1.0;
+            },
+          );
+        } catch {
+          this.waveOffsetY = 0;
+          this.waveScaleX = 1.0;
+          this.waveScaleY = 1.0;
+        }
+      }, 105);
+    }
   }
 
   private handleTouch(event: TouchEvent): void {
     if (event.type === TouchType.Down) {
-      this.clearSettleTimer();
       try {
-        this.getUIContext().animateTo({ duration: 80, curve: Curve.EaseOut }, () => {
-          this.animScaleX = 1.05;
-          this.animScaleY = 0.91;
-          this.animOffsetY = 1.5;
+        this.getUIContext().animateTo({ duration: 65, curve: Curve.FastOutSlowIn }, () => {
+          this.pressScaleX = 1.07;
+          this.pressScaleY = 0.82;
+          this.pressOffsetY = 1.5;
         });
       } catch {
-        this.animScaleX = 1.05;
-        this.animScaleY = 0.91;
-        this.animOffsetY = 1.5;
+        this.pressScaleX = 1.07;
+        this.pressScaleY = 0.82;
+        this.pressOffsetY = 1.5;
       }
-    } else if ((event.type === TouchType.Up || event.type === TouchType.Cancel) && this.settleTimerId < 0) {
+    } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
       try {
-        this.getUIContext().animateTo({ curve: curves.springMotion(0.30, 0.78) }, () => {
-          this.animScaleX = 1.0;
-          this.animScaleY = 1.0;
-          this.animOffsetY = 0;
-        });
+        this.getUIContext().animateTo(
+          { curve: curves.interpolatingSpring(0, 1, 580, 37.57) },
+          () => {
+            this.pressScaleX = 1.0;
+            this.pressScaleY = 1.0;
+            this.pressOffsetY = 0;
+          },
+        );
       } catch {
-        this.animScaleX = 1.0;
-        this.animScaleY = 1.0;
-        this.animOffsetY = 0;
+        this.pressScaleX = 1.0;
+        this.pressScaleY = 1.0;
+        this.pressOffsetY = 0;
       }
     }
   }
 
+  @Computed
+  get iconSize(): number {
+    return this.tileSize;
+  }
+
+  @Computed
+  get dotSize(): number {
+    return MobileUiTokens.dock.dotSize;
+  }
+
   build() {
-    Column({ space: 3 }) {
+    Stack({ alignContent: Alignment.Center }) {
       Stack({ alignContent: Alignment.Center }) {
-        if (this.iconBitmap !== undefined) {
-          // Real Windows app icons float pure and unboxed on the glass Dock (matching Android).
+        if (this.isLaunchpad) {
+          LaunchpadGridIcon({
+            iconSize: this.iconSize,
+            active: this.selected,
+          })
+        } else if (this.iconBitmap !== undefined) {
           Image(this.iconBitmap)
-            .width(this.tileSize)
-            .height(this.tileSize)
+            .width(this.iconSize)
+            .height(this.iconSize)
             .objectFit(ImageFit.Contain)
+            .interpolation(ImageInterpolation.High)
             .draggable(false)
         } else if (this.isRemoteControl) {
           Image($r('app.media.app_icon'))
-            .width(Math.round(this.tileSize * 0.85))
-            .height(Math.round(this.tileSize * 0.85))
-            .borderRadius(Math.round(this.tileSize * 0.85 * 0.245))
+            .width(this.iconSize)
+            .height(this.iconSize)
+            .borderRadius(MobileUiTokens.dock.iconRadius)
             .objectFit(ImageFit.Cover)
+            .interpolation(ImageInterpolation.High)
             .draggable(false)
         } else {
           Stack({ alignContent: Alignment.Center }) {
             Text(appVisualFor(this.entry.appKey, this.entry.appName).monogram)
-              .fontSize(Math.round(this.tileSize * 0.38))
-              .fontWeight(FontWeight.Bold)
+              .fontSize(Math.round(this.iconSize * 0.44))
+              .fontWeight(this.selected ? FontWeight.Bold : FontWeight.Medium)
               .fontColor(appVisualFor(this.entry.appKey, this.entry.appName).fg)
           }
-          .width(Math.round(this.tileSize * 0.85))
-          .height(Math.round(this.tileSize * 0.85))
-          .borderRadius(Math.round(this.tileSize * 0.85 * 0.245))
+          .width(this.iconSize)
+          .height(this.iconSize)
+          .borderRadius(MobileUiTokens.dock.iconRadius)
           .backgroundColor(appVisualFor(this.entry.appKey, this.entry.appName).bg)
         }
       }
-      .width(this.tileSize)
-      .height(this.tileSize)
+      .width(this.iconSize)
+      .height(this.iconSize)
+      .scale({
+        x: this.pressScaleX * this.waveScaleX,
+        y: this.pressScaleY * this.waveScaleY,
+      })
+      .translate({ x: 0, y: this.pressOffsetY + this.waveOffsetY })
+      .hitTestBehavior(HitTestMode.None)
 
-      Column()
-        .width(this.selected ? 5 : 4)
-        .height(this.selected ? 5 : 4)
-        .borderRadius(2.5)
-        .backgroundColor(this.selected ? this.palette.dockDot : '#00000000')
+      if (this.selected) {
+        Stack({ alignContent: Alignment.Bottom }) {
+          Column()
+            .width(this.dotSize)
+            .height(this.dotSize)
+            .borderRadius(this.dotSize / 2)
+            .backgroundColor(this.env.isDark ? '#D9FFFFFF' : '#8C1D1D1F')
+            .margin({ bottom: Math.max(2, (this.padV - this.dotSize) * 0.5) })
+        }
+        .width('100%')
+        .height('100%')
+        .hitTestBehavior(HitTestMode.None)
+      }
     }
-    .alignItems(HorizontalAlign.Center)
-    .scale({ x: this.animScaleX, y: this.animScaleY })
-    .translate({ x: 0, y: this.animOffsetY })
+    .width(this.tileSize)
+    .height(this.trayHeight)
     .accessibilityText(this.entry.appName)
     .onTouch((event: TouchEvent) => this.handleTouch(event))
     .onClick(() => this.onSelect())
@@ -741,10 +1154,7 @@ struct DockIconTile {
 }
 
 /**
- * Floating HarmonyOS Liquid Glass app filter dock.
- * - Uses native RenderService `BlurStyle.COMPONENT_ULTRA_THIN` + liquid-glass vertical sheen
- *   in both landscape and portrait for crisp glass translucency with minimal GPU overhead.
- * - Provides 14vp unclipped top headroom so icons bounce cleanly above the glass tray rim.
+ * Floating macOS 26 Tahoe Air Liquid Glass app filter dock.
  */
 @ComponentV2
 export struct MacOsFloatingDock {
@@ -752,6 +1162,7 @@ export struct MacOsFloatingDock {
   @Param selectedAppKey: string | null = null;
   @Param availableWidth: number = 320;
   @Param sideBySide: boolean = false;
+  @Param compact: boolean = false;
   @Param assetsRevision: number = 0;
   @Param store: RcAppStore = rcAppStore;
   @Event onSelectApp: (appKey: string | null) => void = () => {};
@@ -759,22 +1170,13 @@ export struct MacOsFloatingDock {
 
   @Local private waveIndex: number = -99;
   @Local private waveToken: number = 0;
-  @Local private allBounceY: number = 0;
-  @Local private allScale: number = 1.0;
 
   private env: WindowEnvStore = windowEnv;
-  private allTimerId: number = -1;
-
-  aboutToDisappear(): void {
-    if (this.allTimerId >= 0) {
-      clearTimeout(this.allTimerId);
-      this.allTimerId = -1;
-    }
-  }
+  private readonly dockScroller: Scroller = new Scroller();
 
   @Computed
-  get palette(): RcPalette {
-    return getRcPalette(this.env.isDark);
+  get isCompact(): boolean {
+    return this.compact;
   }
 
   @Computed
@@ -784,22 +1186,37 @@ export struct MacOsFloatingDock {
 
   @Computed
   get metrics(): DockMetrics {
-    return computeDockMetrics(this.availableWidth, this.apps.length + 1, this.sideBySide);
-  }
-
-  @Computed
-  get trayRadius(): number {
-    return this.sideBySide ? 20 : 22;
-  }
-
-  @Computed
-  get padH(): number {
-    return this.sideBySide ? 9 : 11;
+    return computeDockMetrics(this.availableWidth, this.apps.length + 1, this.isCompact);
   }
 
   @Computed
   get trayHeight(): number {
-    return this.metrics.tileDp + 18;
+    return MobileUiTokens.dock.trayHeight;
+  }
+
+  @Computed
+  get padV(): number {
+    return MobileUiTokens.dock.padV;
+  }
+
+  @Computed
+  get padH(): number {
+    return MobileUiTokens.dock.padH;
+  }
+
+  @Computed
+  get trayRadius(): number {
+    return MobileUiTokens.dock.radius;
+  }
+
+  @Computed
+  get dividerH(): number {
+    return MobileUiTokens.dock.dividerHeight;
+  }
+
+  @Computed
+  get dividerMargin(): number {
+    return MobileUiTokens.dock.dividerMargin;
   }
 
   @Computed
@@ -808,33 +1225,23 @@ export struct MacOsFloatingDock {
     if (this.metrics.needsScroll) {
       return maxW;
     }
-    const appCount: number = this.apps.length;
-    const appsRowW: number = appCount > 0
-      ? appCount * this.metrics.tileDp + (appCount - 1) * this.metrics.gapDp
-      : 0;
-    const contentW: number = this.padH * 2
-      + this.metrics.tileDp
-      + this.metrics.gapDp * 2
-      + 1
-      + appsRowW;
+    const contentW: number = dockContentWidth(MobileUiTokens.dock.tileSize, this.apps.length + 1);
     return Math.min(maxW, Math.ceil(contentW));
   }
 
   @Computed
-  get liquidGlassStops(): Array<[string, number]> {
-    if (this.env.isDark) {
-      return [
-        ['#3DFFFFFF', 0.0],
-        ['#18FFFFFF', 0.16],
-        ['#42181C26', 0.55],
-        ['#5E10131C', 1.0],
-      ];
-    }
-    return [
-      ['#CCFFFFFF', 0.0],
-      ['#8CFFFFFF', 0.24],
-      ['#73E8EEF8', 1.0],
-    ];
+  get trayFillStops(): Array<[string, number]> {
+    return scaleGlassGradientStops(
+      this.env.isDark ? TAHOE_DOCK_FILL_DARK : TAHOE_DOCK_FILL_LIGHT,
+      this.env.glassTranslucency,
+      this.env.isDark ? 0.30 : 0.34,
+      this.env.isDark ? 1.38 : 1.25,
+    );
+  }
+
+  @Computed
+  get trayBlurRadius(): number {
+    return Math.max(0, Math.round(scaleGlassBlurRadius(14, this.env.glassBlur)));
   }
 
   private resolveDockBitmap(appKey: string): image.PixelMap | undefined {
@@ -849,177 +1256,190 @@ export struct MacOsFloatingDock {
     return this.store.appIcons.get(appKey);
   }
 
-  private triggerWave(idx: number): void {
-    this.waveIndex = idx;
+  private triggerWave(tileIdx: number): void {
+    this.waveIndex = tileIdx;
     this.waveToken += 1;
-  }
-
-  private triggerAllBounce(): void {
-    if (this.allTimerId >= 0) {
-      clearTimeout(this.allTimerId);
-      this.allTimerId = -1;
-    }
-    try {
-      this.getUIContext().animateTo({ duration: 120, curve: Curve.FastOutSlowIn }, () => {
-        this.allBounceY = -8;
-        this.allScale = 1.1;
-      });
-    } catch {
-      this.allBounceY = -8;
-      this.allScale = 1.1;
-    }
-    this.allTimerId = setTimeout(() => {
-      this.allTimerId = -1;
-      try {
-        this.getUIContext().animateTo({ curve: curves.springMotion(0.32, 0.72) }, () => {
-          this.allBounceY = 0;
-          this.allScale = 1.0;
-        });
-      } catch {
-        this.allBounceY = 0;
-        this.allScale = 1.0;
-      }
-    }, 110);
   }
 
   @Builder
   private buildDockContent(): void {
-    Row({ space: this.metrics.gapDp }) {
-      // Pinned "All" Launchpad tile
-      Column({ space: 3 }) {
-        LaunchpadGridIcon({
-          tileSize: this.metrics.tileDp,
-          active: this.selectedAppKey === null,
-        })
-        Column()
-          .width(this.selectedAppKey === null ? 5 : 4)
-          .height(this.selectedAppKey === null ? 5 : 4)
-          .borderRadius(2.5)
-          .backgroundColor(this.selectedAppKey === null ? this.palette.dockDot : '#00000000')
-      }
-      .alignItems(HorizontalAlign.Center)
-      .scale({ x: this.allScale, y: this.allScale })
-      .translate({ x: 0, y: this.allBounceY })
-      .accessibilityText(this.strings.hubAllApps)
-      .onClick(() => {
-        this.onHaptic();
-        this.triggerAllBounce();
-        this.triggerWave(-1);
-        if (this.selectedAppKey !== null) {
-          this.onSelectApp(null);
-        }
+    Row() {
+      // Pinned "All" Launchpad tile (index 0 in wave coordinates)
+      DockIconTile({
+        entry: { appKey: '__all__', appName: this.strings.hubAllApps, count: this.apps.length },
+        index: 0,
+        tileSize: MobileUiTokens.dock.tileSize,
+        trayHeight: this.trayHeight,
+        padV: this.padV,
+        compact: this.isCompact,
+        selected: this.selectedAppKey === null,
+        dimmed: this.selectedAppKey !== null,
+        waveIndex: this.waveIndex,
+        waveToken: this.waveToken,
+        isLaunchpad: true,
+        onSelect: () => {
+          this.onHaptic();
+          this.triggerWave(0);
+          if (this.selectedAppKey !== null) {
+            this.onSelectApp(null);
+          }
+        },
       })
 
-      // Pinned divider
+      // Strictly centered divider sharing exact centerY with All & app tiles
       Column()
         .width(1)
-        .height(Math.round(this.metrics.tileDp * 0.62))
-        .backgroundColor(this.env.isDark ? '#38FFFFFF' : '#40142038')
-        .margin({ bottom: 6 })
+        .height(this.dividerH)
+        .margin({
+          left: this.dividerMargin,
+          right: this.dividerMargin,
+        })
+        .backgroundColor(this.env.isDark ? '#38FFFFFF' : '#290F172A')
 
-      // Scrollable app list with unclipped bounce headroom
+      // App list with identical slot height and strict vertical centering
       if (this.metrics.needsScroll) {
-        Scroll() {
-          Row({ space: this.metrics.gapDp }) {
+        Scroll(this.dockScroller) {
+          Row({ space: MobileUiTokens.dock.gap }) {
             ForEach(this.apps, (entry: DockAppEntry, index: number) => {
               DockIconTile({
                 entry: entry,
-                index: index,
-                tileSize: this.metrics.tileDp,
+                index: index + 1,
+                tileSize: MobileUiTokens.dock.tileSize,
+                trayHeight: this.trayHeight,
+                padV: this.padV,
+                compact: this.isCompact,
                 selected: this.selectedAppKey === entry.appKey,
+                dimmed: this.selectedAppKey !== null && this.selectedAppKey !== entry.appKey,
                 waveIndex: this.waveIndex,
                 waveToken: this.waveToken,
                 iconBitmap: this.resolveDockBitmap(entry.appKey),
                 isRemoteControl: isRemoteControlApp(entry.appKey),
                 onSelect: () => {
                   this.onHaptic();
-                  this.triggerWave(index);
+                  this.triggerWave(index + 1);
                   this.onSelectApp(this.selectedAppKey === entry.appKey ? null : entry.appKey);
                 },
               })
             }, (entry: DockAppEntry) => entry.appKey)
           }
-          .padding({ left: 2, right: 6, top: DOCK_BOUNCE_HEADROOM })
-          .alignItems(VerticalAlign.Bottom)
+          .height(this.trayHeight)
+          .alignItems(VerticalAlign.Center)
         }
         .scrollable(ScrollDirection.Horizontal)
         .scrollBar(BarState.Off)
         .edgeEffect(EdgeEffect.Spring)
         .fadingEdge(true, { fadingEdgeLength: LengthMetrics.vp(16) })
         .layoutWeight(1)
-        .height(this.metrics.tileDp + 8 + DOCK_BOUNCE_HEADROOM)
+        .height(this.trayHeight)
         .clip(false)
       } else {
-        Row({ space: this.metrics.gapDp }) {
+        Row({ space: MobileUiTokens.dock.gap }) {
           ForEach(this.apps, (entry: DockAppEntry, index: number) => {
             DockIconTile({
               entry: entry,
-              index: index,
-              tileSize: this.metrics.tileDp,
+              index: index + 1,
+              tileSize: MobileUiTokens.dock.tileSize,
+              trayHeight: this.trayHeight,
+              padV: this.padV,
+              compact: this.isCompact,
               selected: this.selectedAppKey === entry.appKey,
+              dimmed: this.selectedAppKey !== null && this.selectedAppKey !== entry.appKey,
               waveIndex: this.waveIndex,
               waveToken: this.waveToken,
               iconBitmap: this.resolveDockBitmap(entry.appKey),
               isRemoteControl: isRemoteControlApp(entry.appKey),
               onSelect: () => {
                 this.onHaptic();
-                this.triggerWave(index);
+                this.triggerWave(index + 1);
                 this.onSelectApp(this.selectedAppKey === entry.appKey ? null : entry.appKey);
               },
             })
           }, (entry: DockAppEntry) => entry.appKey)
         }
-        .padding({ top: DOCK_BOUNCE_HEADROOM })
-        .alignItems(VerticalAlign.Bottom)
+        .height(this.trayHeight)
+        .alignItems(VerticalAlign.Center)
       }
     }
+    .width(this.dockWidth)
+    .height(this.trayHeight)
     .padding({
       left: this.padH,
       right: this.padH,
-      bottom: 5,
     })
-    .alignItems(VerticalAlign.Bottom)
+    .alignItems(VerticalAlign.Center)
     .clip(false)
   }
 
   build() {
-    Stack({ alignContent: Alignment.Bottom }) {
-      // Native HarmonyOS Liquid Glass tray sized tightly to the Dock icon count
+    Stack({ alignContent: Alignment.TopStart }) {
+      // 0. Dedicated outer shadow layer separated from the translucent glass fill
       Column()
         .width(this.dockWidth)
         .height(this.trayHeight)
         .borderRadius(this.trayRadius)
-        .backgroundBlurStyle(BlurStyle.COMPONENT_ULTRA_THIN, {
-          colorMode: this.env.isDark ? ThemeColorMode.DARK : ThemeColorMode.LIGHT,
-          adaptiveColor: AdaptiveColor.DEFAULT,
-          scale: 0.85,
-        })
-        .linearGradient({
-          angle: 180,
-          colors: this.liquidGlassStops,
-        })
-        .border({
-          width: 0.85,
-          color: this.env.isDark ? '#4DFFFFFF' : '#E0FFFFFF',
-          radius: this.trayRadius,
-        })
         .shadow({
-          radius: this.sideBySide ? 18 : 22,
-          color: this.env.isDark ? '#59000000' : '#26142038',
+          radius: this.isCompact ? 18 : 22,
+          color: this.env.isDark ? '#5C000000' : '#1E0F172A',
           offsetX: 0,
-          offsetY: 7,
+          offsetY: 6,
         })
         .hitTestBehavior(HitTestMode.None)
 
+      // 1. macOS 26 Tahoe Air Liquid Glass tray backdrop
+      Stack({ alignContent: Alignment.TopStart }) {
+        // Frosted vertical sheen
+        Column()
+          .width(this.dockWidth)
+          .height(this.trayHeight)
+          .linearGradient({
+            angle: 180,
+            colors: this.env.isDark ? TAHOE_DOCK_SHEEN_DARK : TAHOE_DOCK_SHEEN_LIGHT,
+          })
+          .hitTestBehavior(HitTestMode.None)
+
+        // 4-stop diagonal specular rim
+        GlassRimStroke({
+          strokeW: this.dockWidth,
+          strokeH: this.trayHeight,
+          cornerRadius: this.trayRadius,
+          strokeWidth: 1.0,
+          stops: this.env.isDark ? TAHOE_DOCK_RIM_DARK : TAHOE_DOCK_RIM_LIGHT,
+        })
+
+        // 1vp inset vertical inner meniscus stroke
+        DockInnerMeniscus({
+          trayW: this.dockWidth,
+          trayH: this.trayHeight,
+          cornerRadius: this.trayRadius,
+        })
+      }
+      .width(this.dockWidth)
+      .height(this.trayHeight)
+      .borderRadius(this.trayRadius)
+      .clip(true)
+      .backgroundEffect({
+        radius: this.trayBlurRadius,
+        saturation: 2.0,
+        brightness: 1.0,
+        color: '#00000000',
+      })
+      .linearGradient({
+        angle: 180,
+        colors: this.trayFillStops,
+      })
+      .hitTestBehavior(HitTestMode.None)
+
+      // 2. Dock tiles (All + divider + apps)
       this.buildDockContent()
     }
     .width(this.dockWidth)
+    .height(this.trayHeight)
     .clip(false)
   }
 }
 
 /**
- * Single Mission Control window thumbnail card.
+ * Single Mission Control window thumbnail card matching Android `WindowThumbCard` (`HubScreen.kt`).
  * Long-press + pan fling gesture is mounted ONLY when `flingEnabled` is true.
  */
 @ComponentV2
@@ -1033,6 +1453,8 @@ struct WindowThumbCard {
   });
   @Param cardHeight: number = 112;
   @Param isActive: boolean = false;
+  @Param isPinned: boolean = false;
+  @Param pulseToken: number = 0;
   @Param isDraggingThis: boolean = false;
   @Param flingEnabled: boolean = false;
   @Param assetsRevision: number = 0;
@@ -1044,7 +1466,62 @@ struct WindowThumbCard {
   @Event onFlingCancel: () => void = () => {};
 
   @Local private pressed: boolean = false;
+  @Local private popScale: number = 1.0;
   private env: WindowEnvStore = windowEnv;
+  private popTimerId: number = -1;
+
+  aboutToDisappear(): void {
+    this.clearPopTimer();
+  }
+
+  private clearPopTimer(): void {
+    if (this.popTimerId >= 0) {
+      clearTimeout(this.popTimerId);
+      this.popTimerId = -1;
+    }
+  }
+
+  @Monitor('isPinned', 'pulseToken')
+  onPopPulseChanged(): void {
+    this.clearPopTimer();
+    if (this.isPinned && this.pulseToken > 0) {
+      this.popScale = 0.96;
+      try {
+        this.getUIContext().animateTo(
+          { curve: curves.interpolatingSpring(0, 1, 400, 20.8) },
+          () => {
+            this.popScale = 1.035;
+          },
+        );
+      } catch {
+        this.popScale = 1.035;
+      }
+      this.popTimerId = setTimeout(() => {
+        this.popTimerId = -1;
+        try {
+          this.getUIContext().animateTo(
+            { curve: curves.interpolatingSpring(0, 1, 200, 20.36) },
+            () => {
+              this.popScale = 1.0;
+            },
+          );
+        } catch {
+          this.popScale = 1.0;
+        }
+      }, 140);
+    } else if (this.popScale !== 1.0) {
+      try {
+        this.getUIContext().animateTo(
+          { curve: curves.interpolatingSpring(0, 1, 200, 20.36) },
+          () => {
+            this.popScale = 1.0;
+          },
+        );
+      } catch {
+        this.popScale = 1.0;
+      }
+    }
+  }
 
   @Computed
   get palette(): RcPalette {
@@ -1054,6 +1531,22 @@ struct WindowThumbCard {
   @Computed
   get strings(): RcStrings {
     return stringsFor(this.env.effectiveLang);
+  }
+
+  @Computed
+  get displayApp(): string {
+    if (this.win.appName.length > 0) {
+      return this.win.appName;
+    }
+    if (this.win.title.length > 0) {
+      return this.win.title;
+    }
+    return this.strings.isEn ? 'Window' : '窗口';
+  }
+
+  @Computed
+  get subtitle(): string {
+    return cleanWindowSubtitle(this.win, this.strings);
   }
 
   private resolveThumb(): image.PixelMap | undefined {
@@ -1083,134 +1576,214 @@ struct WindowThumbCard {
 
   @Builder
   private buildCardBody(): void {
-    Stack({ alignContent: Alignment.BottomStart }) {
-      // Preview thumbnail or clean app fallback
-      if (this.resolveThumb() !== undefined) {
-        Image(this.resolveThumb()!)
+    Stack({ alignContent: Alignment.Center }) {
+      // Outer 3vp soft selection halo drawn behind the card without shifting layout
+      if (this.isActive) {
+        Column()
           .width('100%')
-          .height('100%')
-          .objectFit(ImageFit.Cover)
-      } else {
-        Stack({ alignContent: Alignment.Center }) {
-          Column()
+          .height(this.cardHeight + 6)
+          .margin({ left: -3, right: -3 })
+          .borderRadius(19)
+          .backgroundColor(this.palette.accentTint)
+          .hitTestBehavior(HitTestMode.None)
+      }
+
+      Stack({ alignContent: Alignment.BottomStart }) {
+        // Preview thumbnail or clean app fallback
+        if (this.resolveThumb() !== undefined) {
+          Image(this.resolveThumb()!)
             .width('100%')
             .height('100%')
-            .linearGradient({
-              angle: 180,
-              colors: this.env.isDark
-                ? [['#FF1B1E28', 0.0], ['#FF11131A', 1.0]]
-                : [['#FFE6ECF5', 0.0], ['#FFDCE3EE', 1.0]],
-            })
+            .objectFit(ImageFit.Cover)
+            .opacity(this.win.minimized ? 0.60 : 1.0)
+        } else {
+          Stack({ alignContent: Alignment.Center }) {
+            Column()
+              .width('100%')
+              .height('100%')
+              .linearGradient({
+                angle: 180,
+                colors: this.env.isDark
+                  ? [['#FF1B1E28', 0.0], ['#FF11131A', 1.0]]
+                  : [['#FFE9EBEF', 0.0], ['#FFDFE4EE', 1.0]],
+              })
 
+            if (isRemoteControlApp(this.win.appKey)) {
+              Image($r('app.media.app_icon'))
+                .width(36)
+                .height(36)
+                .borderRadius(10)
+                .objectFit(ImageFit.Cover)
+                .opacity(0.90)
+                .margin({ bottom: 14 })
+            } else if (this.resolveAppIcon() !== undefined) {
+              Image(this.resolveAppIcon()!)
+                .width(36)
+                .height(36)
+                .borderRadius(10)
+                .objectFit(ImageFit.Contain)
+                .opacity(0.90)
+                .margin({ bottom: 14 })
+            } else {
+              Stack({ alignContent: Alignment.Center }) {
+                Text(appVisualFor(this.win.appKey, this.win.appName).monogram)
+                  .fontSize(16)
+                  .fontWeight(FontWeight.Bold)
+                  .fontColor(appVisualFor(this.win.appKey, this.win.appName).fg)
+              }
+              .width(36)
+              .height(36)
+              .borderRadius(10)
+              .backgroundColor(appVisualFor(this.win.appKey, this.win.appName).bg)
+              .opacity(0.90)
+              .margin({ bottom: 14 })
+            }
+          }
+          .width('100%')
+          .height('100%')
+        }
+
+        // Top-right "已最小化" badge when minimized
+        if (this.win.minimized) {
+          Stack({ alignContent: Alignment.TopEnd }) {
+            Row() {
+              Text(this.strings.hubMinimized)
+                .fontSize(10)
+                .fontWeight(600)
+                .fontColor('#FFFFFFFF')
+                .maxLines(1)
+            }
+            .padding({ left: 7, right: 7, top: 2, bottom: 2 })
+            .borderRadius(999)
+            .backgroundColor('#85000000')
+            .margin({ top: 7, right: 7 })
+          }
+          .width('100%')
+          .height('100%')
+          .hitTestBehavior(HitTestMode.None)
+        }
+
+        // Bottom progressive scrim (42% height, #94000000)
+        Column()
+          .width('100%')
+          .height('42%')
+          .linearGradient({
+            angle: 180,
+            colors: [['#00000000', 0.0], ['#94000000', 1.0]],
+          })
+          .hitTestBehavior(HitTestMode.None)
+
+        // Centered spring-animated "再点全屏" cue pill on active non-minimized cards
+        if (this.isActive && !this.win.minimized) {
+          Stack({ alignContent: Alignment.Center }) {
+            Row({ space: 5 }) {
+              OpenInFullIcon({ iconSize: 12.5, tint: '#FFFFFFFF' })
+              Text(this.strings.hubTapFullscreen)
+                .fontSize(11.5)
+                .fontWeight(600)
+                .fontColor('#FFFFFFFF')
+                .maxLines(1)
+            }
+            .height(28)
+            .padding({ left: 11, right: 11 })
+            .borderRadius(999)
+            .backgroundColor('#B814161C')
+            .border({ width: 0.75, color: '#47FFFFFF', radius: 999 })
+            .shadow({
+              radius: 8,
+              color: '#6B000000',
+              offsetX: 0,
+              offsetY: 3,
+            })
+            .margin({ bottom: 12 })
+          }
+          .width('100%')
+          .height('100%')
+          .transition(
+            TransitionEffect.OPACITY
+              .combine(TransitionEffect.scale({ x: 0.82, y: 0.82 }))
+              .animation({ curve: curves.interpolatingSpring(0, 1, 460, 26.6) }),
+          )
+          .hitTestBehavior(HitTestMode.None)
+        }
+
+        // Bottom-left 22vp floating glass pill: [13vp icon] AppName · cleanSubtitle
+        Row({ space: 4 }) {
           if (isRemoteControlApp(this.win.appKey)) {
             Image($r('app.media.app_icon'))
-              .width(34)
-              .height(34)
-              .borderRadius(8)
+              .width(13)
+              .height(13)
+              .borderRadius(3.5)
               .objectFit(ImageFit.Cover)
-              .opacity(this.win.minimized ? 0.55 : 0.92)
-              .margin({ bottom: 20 })
           } else if (this.resolveAppIcon() !== undefined) {
             Image(this.resolveAppIcon()!)
-              .width(34)
-              .height(34)
-              .borderRadius(8)
+              .width(13)
+              .height(13)
+              .borderRadius(3.5)
               .objectFit(ImageFit.Contain)
-              .opacity(this.win.minimized ? 0.55 : 0.92)
-              .margin({ bottom: 20 })
           } else {
             Stack({ alignContent: Alignment.Center }) {
               Text(appVisualFor(this.win.appKey, this.win.appName).monogram)
-                .fontSize(16)
+                .fontSize(8)
                 .fontWeight(FontWeight.Bold)
                 .fontColor(appVisualFor(this.win.appKey, this.win.appName).fg)
             }
-            .width(34)
-            .height(34)
-            .borderRadius(9)
+            .width(13)
+            .height(13)
+            .borderRadius(3.5)
             .backgroundColor(appVisualFor(this.win.appKey, this.win.appName).bg)
-            .opacity(this.win.minimized ? 0.55 : 0.92)
-            .margin({ bottom: 20 })
           }
-        }
-        .width('100%')
-        .height('100%')
-      }
 
-      // Bottom gradient scrim for legible title
-      Column()
-        .width('100%')
-        .height('54%')
-        .linearGradient({
-          angle: 180,
-          colors: [['#00000000', 0.0], ['#B8090B10', 1.0]],
-        })
+          Text() {
+            Span(this.displayApp)
+              .fontColor('#FFFFFFFF')
+              .fontWeight(600)
+            if (this.subtitle.length > 0) {
+              Span(` · ${this.subtitle}`)
+                .fontColor('#B8FFFFFF')
+                .fontWeight(FontWeight.Normal)
+            }
+          }
+          .fontSize(10.5)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .constraintSize({ maxWidth: '88%' })
+        }
+        .height(22)
+        .padding({ left: 5, right: 8 })
+        .margin({ left: 6, right: 6, bottom: 6 })
+        .borderRadius(999)
+        .backgroundColor('#A816181E')
+        .border({ width: 0.75, color: '#2EFFFFFF', radius: 999 })
+        .alignItems(VerticalAlign.Center)
         .hitTestBehavior(HitTestMode.None)
-
-      // Title + app badge row
-      Row({ space: 6 }) {
-        if (isRemoteControlApp(this.win.appKey)) {
-          Image($r('app.media.app_icon'))
-            .width(18)
-            .height(18)
-            .borderRadius(4)
-            .objectFit(ImageFit.Cover)
-        } else if (this.resolveAppIcon() !== undefined) {
-          Image(this.resolveAppIcon()!)
-            .width(18)
-            .height(18)
-            .borderRadius(4)
-            .objectFit(ImageFit.Contain)
-        } else {
-          Stack({ alignContent: Alignment.Center }) {
-            Text(appVisualFor(this.win.appKey, this.win.appName).monogram)
-              .fontSize(9.5)
-              .fontWeight(FontWeight.Bold)
-              .fontColor(appVisualFor(this.win.appKey, this.win.appName).fg)
-          }
-          .width(18)
-          .height(18)
-          .borderRadius(5)
-          .backgroundColor(appVisualFor(this.win.appKey, this.win.appName).bg)
-        }
-
-        Column({ space: 1 }) {
-          Text(this.win.title.length > 0 ? this.win.title : this.win.appName)
-            .fontSize(11.5)
-            .fontWeight(600)
-            .fontColor('#FFF5F5F7')
-            .maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
-
-          if (cleanWindowSubtitle(this.win, this.strings).length > 0) {
-            Text(cleanWindowSubtitle(this.win, this.strings))
-              .fontSize(10)
-              .fontColor(this.win.minimized ? '#FFFFD60A' : '#B3EBEBF5')
-              .maxLines(1)
-              .textOverflow({ overflow: TextOverflow.Ellipsis })
-          }
-        }
-        .alignItems(HorizontalAlign.Start)
-        .layoutWeight(1)
       }
       .width('100%')
-      .padding({ left: 8, right: 8, bottom: 7, top: 4 })
-      .alignItems(VerticalAlign.Center)
+      .height(this.cardHeight)
+      .borderRadius(16)
+      .clip(true)
+      .backgroundColor(this.env.isDark ? '#FF15161B' : '#FFE9EBEF')
+      .border({
+        width: this.isActive ? 2.0 : 0.75,
+        color: this.isActive
+          ? this.palette.accent
+          : (this.env.isDark ? '#1FFFFFFF' : '#14000000'),
+        radius: 16,
+      })
+      .shadow({
+        radius: this.isActive ? 11 : 7,
+        color: this.isActive ? '#73000000' : '#5E000000',
+        offsetX: 0,
+        offsetY: this.isActive ? 4 : 2.5,
+      })
     }
     .width('100%')
     .height(this.cardHeight)
-    .borderRadius(12)
-    .clip(true)
-    .backgroundColor(this.palette.bgCard)
-    .border({
-      width: this.isActive ? 1.5 : 0.8,
-      color: this.isActive ? this.palette.accent : this.palette.chipBorder,
-      radius: 12,
-    })
-    .opacity(this.isDraggingThis ? 0.35 : (this.win.minimized ? 0.78 : 1.0))
+    .clip(false)
+    .opacity(this.isDraggingThis ? 0.55 : 1.0)
     .scale({
-      x: this.pressed ? SCALE_PRESS_PILL : 1.0,
-      y: this.pressed ? SCALE_PRESS_PILL : 1.0,
+      x: this.popScale * (this.isDraggingThis ? 0.96 : 1.0) * (this.pressed ? SCALE_PRESS_PILL : 1.0),
+      y: this.popScale * (this.isDraggingThis ? 0.96 : 1.0) * (this.pressed ? SCALE_PRESS_PILL : 1.0),
     })
     .onTouch((ev: TouchEvent) => {
       if (ev.type === TouchType.Down) {
@@ -1272,8 +1845,144 @@ struct WindowThumbCard {
   }
 }
 
+const HUB_TRAY_RIM_DARK: Array<[number, string]> = [
+  [0.0, '#66FFFFFF'],
+  [0.30, '#14FFFFFF'],
+  [0.68, '#08FFFFFF'],
+  [1.0, '#38FFFFFF'],
+];
+
+const HUB_TRAY_RIM_LIGHT: Array<[number, string]> = [
+  [0.0, '#D9FFFFFF'],
+  [0.30, '#38FFFFFF'],
+  [0.68, '#1AFFFFFF'],
+  [1.0, '#8CFFFFFF'],
+];
+
 /**
- * Hub live desktop preview stage (TV frame + video surface + status/no-display overlays).
+ * Non-interactive Liquid Glass tray refraction & chroma-gated dominant color ambient wash
+ * overlay for portrait/ultrawide monitors inside HubLiveDesktop.
+ */
+@ComponentV2
+struct HubTrayPrismOverlay {
+  @Param stageW: number = 0;
+  @Param stageH: number = 0;
+  @Param cornerRadius: number = HUB_TV_CORNER_RADIUS;
+  @Param isDark: boolean = true;
+  @Param active: boolean = false;
+  @Param domR: number = 0;
+  @Param domG: number = 0;
+  @Param domB: number = 0;
+
+  private settings: RenderingContextSettings = new RenderingContextSettings(true);
+  private ctx: CanvasRenderingContext2D = new CanvasRenderingContext2D(this.settings);
+  private ready: boolean = false;
+  private phaseAngle: number = 0;
+  private timerId: number = -1;
+
+  aboutToAppear(): void {
+    this.syncTimer();
+  }
+
+  aboutToDisappear(): void {
+    this.stopTimer();
+  }
+
+  @Monitor('active')
+  onActiveChanged(): void {
+    this.syncTimer();
+  }
+
+  @Monitor('stageW', 'stageH', 'isDark', 'domR', 'domG', 'domB')
+  onVisualPropsChanged(): void {
+    this.draw();
+  }
+
+  private stopTimer(): void {
+    if (this.timerId >= 0) {
+      clearInterval(this.timerId);
+      this.timerId = -1;
+    }
+  }
+
+  private syncTimer(): void {
+    if (this.active) {
+      if (this.timerId < 0) {
+        this.timerId = setInterval(() => {
+          this.phaseAngle = (this.phaseAngle + 0.035) % (Math.PI * 2);
+          this.draw();
+        }, 90);
+      }
+    } else {
+      this.stopTimer();
+    }
+  }
+
+  private draw(): void {
+    if (!this.ready || this.stageW <= 1 || this.stageH <= 1) {
+      return;
+    }
+    const w: number = this.stageW;
+    const h: number = this.stageH;
+    const ctx: CanvasRenderingContext2D = this.ctx;
+    ctx.clearRect(0, 0, w, h);
+
+    // 1. Chroma-gated dominant color ambient radial wash
+    const maxC: number = Math.max(this.domR, this.domG, this.domB);
+    const minC: number = Math.min(this.domR, this.domG, this.domB);
+    if (maxC - minC > 18) {
+      const r: number = Math.round(this.domR);
+      const g: number = Math.round(this.domG);
+      const b: number = Math.round(this.domB);
+      const cx: number = w * 0.5;
+      const cy: number = h * 0.5;
+      const rad: number = Math.max(w, h) * 0.62;
+      const wash = ctx.createRadialGradient(cx, cy, rad * 0.08, cx, cy, rad);
+      const peakA: number = this.isDark ? 0.16 : 0.11;
+      wash.addColorStop(0.0, `rgba(${r},${g},${b},${peakA})`);
+      wash.addColorStop(0.55, `rgba(${r},${g},${b},${peakA * 0.35})`);
+      wash.addColorStop(1.0, `rgba(${r},${g},${b},0)`);
+      traceCanvasRoundedRect(ctx, 0, 0, w, h, this.cornerRadius);
+      ctx.fillStyle = wash;
+      ctx.fill();
+    }
+
+    // 2. Rotating subtle prismatic edge refraction
+    const cx: number = w * 0.5;
+    const cy: number = h * 0.5;
+    const span: number = Math.max(w, h) * 0.55;
+    const dx: number = Math.cos(this.phaseAngle) * span;
+    const dy: number = Math.sin(this.phaseAngle) * span;
+    const prism = ctx.createLinearGradient(cx - dx, cy - dy, cx + dx, cy + dy);
+    const edgeA: number = this.isDark ? 0.24 : 0.20;
+    prism.addColorStop(0.0, `rgba(120,205,255,${edgeA})`);
+    prism.addColorStop(0.35, `rgba(255,255,255,${edgeA * 0.35})`);
+    prism.addColorStop(0.7, `rgba(182,148,255,${edgeA * 0.85})`);
+    prism.addColorStop(1.0, `rgba(120,235,210,${edgeA * 0.65})`);
+    traceCanvasRoundedRect(ctx, 1.0, 1.0, Math.max(0, w - 2.0), Math.max(0, h - 2.0), Math.max(0, this.cornerRadius - 1.0));
+    ctx.strokeStyle = prism;
+    ctx.lineWidth = 1.1;
+    ctx.stroke();
+  }
+
+  build() {
+    Canvas(this.ctx)
+      .width(this.stageW)
+      .height(this.stageH)
+      .hitTestBehavior(HitTestMode.None)
+      .focusable(false)
+      .onReady(() => {
+        this.ready = true;
+        this.draw();
+      })
+      .onAreaChange(() => {
+        this.draw();
+      })
+  }
+}
+
+/**
+ * Hub live desktop preview stage (TV frame + video surface + Liquid Glass tray + status/no-display overlays).
  */
 @ComponentV2
 struct HubLiveDesktop {
@@ -1287,6 +1996,8 @@ struct HubLiveDesktop {
   @Param hostMac: boolean = false;
   @Param vdriverStatus: number = 0;
   @Param vdriverError: string = '';
+  @Param hintCode: number = 0;
+  @Param hintMessage: string = '';
   @Param hotDropTarget: boolean = false;
   @Param occluded: boolean = false;
   @Param store: RcAppStore = rcAppStore;
@@ -1296,7 +2007,18 @@ struct HubLiveDesktop {
   @Event onCreateDisplay: () => void = () => {};
   @Event onHaptic: () => void = () => {};
 
+  @Local private trayAlpha: number = 0;
+  @Local private domR: number = 0;
+  @Local private domG: number = 0;
+  @Local private domB: number = 0;
+  @Local private dropScale: number = 1.0;
+
   private env: WindowEnvStore = windowEnv;
+
+  aboutToAppear(): void {
+    this.trayAlpha = this.inTrayMode ? 1.0 : 0.0;
+    this.dropScale = this.hotDropTarget ? 1.02 : 1.0;
+  }
 
   @Computed
   get palette(): RcPalette {
@@ -1313,140 +2035,483 @@ struct HubLiveDesktop {
     return this.frameHeight < 220;
   }
 
-  build() {
-    Stack({ alignContent: Alignment.Center }) {
-      // Live video surface when connected and display is available
-      if (this.phase === SessionPhase.Connected && !this.showNoDisplay) {
-        HubStageVideoSurface({
-          streamWidth: this.streamMeta.width,
-          streamHeight: this.streamMeta.height,
-          frameWidth: this.frameWidth,
-          frameHeight: this.frameHeight,
-          outerCornerRadius: HUB_TV_CORNER_RADIUS,
-          darkTheme: this.env.isDark,
-          layer: AppLayer.Hub,
-          surfaceKey: 'rc_hub_stage_surface',
-          onAttachSurface: (layer: AppLayer, surfaceId: string): boolean => {
-            return this.store.attachSurface(layer, surfaceId);
-          },
-          onDetachSurface: (layer: AppLayer, surfaceId: string): void => {
-            this.store.detachSurface(layer, surfaceId);
-          },
-          occluded: this.occluded,
-        })
-      }
-
-      // Overlay states
-      if (this.showNoDisplay) {
-        Stack({ alignContent: Alignment.Center }) {
-          if (this.hostMac) {
-            MacNoDisplayHintContent({ compact: this.compactStage })
-          } else {
-            NoDisplayHintContent({
-              vdriverStatus: this.vdriverStatus,
-              vdriverError: this.vdriverError,
-              hostMac: this.hostMac,
-              compact: this.compactStage,
-              onInstallDriver: () => this.onInstallDriver(),
-              onCreateDisplay: () => this.onCreateDisplay(),
-              onHaptic: () => this.onHaptic(),
-            })
-          }
+  @Computed
+  get stageSrcWidth(): number {
+    if (this.hasFirstFrame && this.streamMeta.width > 0 && this.streamMeta.height > 0) {
+      return this.streamMeta.width;
+    }
+    const monitors: MonitorInfo[] = this.store.monitors;
+    let fallbackW: number = 0;
+    for (let i = 0; i < monitors.length; i++) {
+      const m: MonitorInfo = monitors[i];
+      if (m.width > 0 && m.height > 0) {
+        if (m.index === this.store.currentMonitorIndex) {
+          return m.width;
         }
-        .width('100%')
-        .height('100%')
-        .padding(14)
-        .backgroundColor('#E6101219')
-      } else if (
-        this.phase === SessionPhase.Connecting ||
-        this.phase === SessionPhase.WaitingConsent ||
-        (this.phase === SessionPhase.Connected && !this.hasFirstFrame)
-      ) {
-        Column({ space: 10 }) {
-          SubtleGlassRing({
-            ringSize: this.compactStage ? 46 : 56,
-            lightSurface: !this.env.isDark,
-          }) {
-            LoadingProgress()
-              .width(this.compactStage ? 22 : 26)
-              .height(this.compactStage ? 22 : 26)
-              .color(this.palette.label)
-          }
-
-          Text(
-            this.phase === SessionPhase.WaitingConsent
-              ? this.strings.hubWaitingConsent
-              : (this.phase === SessionPhase.Connected ? this.strings.hubLoadingFrame : this.strings.hubConnecting),
-          )
-            .fontSize(12.5)
-            .fontWeight(FontWeight.Medium)
-            .fontColor(this.palette.label2)
-            .maxLines(2)
-            .textAlign(TextAlign.Center)
+        if (fallbackW <= 0) {
+          fallbackW = m.width;
         }
-        .padding(16)
-        .alignItems(HorizontalAlign.Center)
-        .hitTestBehavior(HitTestMode.None)
-      } else if (this.phase === SessionPhase.Disconnected || this.phase === SessionPhase.Error) {
-        Column({ space: 10 }) {
-          Text(
-            this.sessionMessage.length > 0
-              ? this.sessionMessage
-              : (this.phase === SessionPhase.Error ? this.strings.hubConnFailed : this.strings.hubDisconnected),
-          )
-            .fontSize(13)
-            .fontWeight(FontWeight.Medium)
-            .fontColor(this.palette.label2)
-            .maxLines(2)
-            .textAlign(TextAlign.Center)
-
-          LiquidRowPillButton({
-            text: this.strings.hubReconnect,
-            primary: true,
-            darkOverlay: this.env.isDark,
-            onAction: () => this.onReconnect(),
-            onHaptic: () => this.onHaptic(),
-          })
-        }
-        .padding(16)
-        .alignItems(HorizontalAlign.Center)
-      } else if (this.phase === SessionPhase.Connected && this.hasFirstFrame) {
-        // Subtle bottom-right tap-for-fullscreen pill
-        Stack({ alignContent: Alignment.BottomEnd }) {
-          Row({ space: 4 }) {
-            Text(this.strings.hubTapFullscreen)
-              .fontSize(11)
-              .fontWeight(FontWeight.Medium)
-              .fontColor('#E6FFFFFF')
-          }
-          .padding({ left: 9, right: 9, top: 4, bottom: 4 })
-          .borderRadius(999)
-          .backgroundColor('#7A0D0E14')
-          .border({ width: 0.6, color: '#2EFFFFFF', radius: 999 })
-          .margin({ right: 10, bottom: 10 })
-        }
-        .width('100%')
-        .height('100%')
-        .hitTestBehavior(HitTestMode.None)
       }
     }
-    .id(HUB_TV_STAGE_ID)
+    if (fallbackW > 0) {
+      return fallbackW;
+    }
+    return this.frameWidth;
+  }
+
+  @Computed
+  get stageSrcHeight(): number {
+    if (this.hasFirstFrame && this.streamMeta.width > 0 && this.streamMeta.height > 0) {
+      return this.streamMeta.height;
+    }
+    const monitors: MonitorInfo[] = this.store.monitors;
+    let fallbackH: number = 0;
+    for (let i = 0; i < monitors.length; i++) {
+      const m: MonitorInfo = monitors[i];
+      if (m.width > 0 && m.height > 0) {
+        if (m.index === this.store.currentMonitorIndex) {
+          return m.height;
+        }
+        if (fallbackH <= 0) {
+          fallbackH = m.height;
+        }
+      }
+    }
+    if (fallbackH > 0) {
+      return fallbackH;
+    }
+    return this.frameHeight;
+  }
+
+  @Computed
+  get inTrayMode(): boolean {
+    const fit: HubStageFitResult = HubStageFit.compute(
+      this.frameWidth,
+      this.frameHeight,
+      this.stageSrcWidth,
+      this.stageSrcHeight,
+      HUB_TV_CORNER_RADIUS,
+    );
+    return fit.tray;
+  }
+
+  @Monitor('inTrayMode')
+  onTrayModeChanged(): void {
+    const target: number = this.inTrayMode ? 1.0 : 0.0;
+    try {
+      this.getUIContext().animateTo(
+        { duration: 200, curve: Curve.EaseOut },
+        () => {
+          this.trayAlpha = target;
+        },
+      );
+    } catch {
+      this.trayAlpha = target;
+    }
+  }
+
+  @Monitor('hotDropTarget')
+  onHotDropTargetChanged(): void {
+    const target: number = this.hotDropTarget ? 1.02 : 1.0;
+    try {
+      this.getUIContext().animateTo(
+        { curve: curves.interpolatingSpring(0, 1, 380, 26) },
+        () => {
+          this.dropScale = target;
+        },
+      );
+    } catch {
+      this.dropScale = target;
+    }
+  }
+
+  @Computed
+  get overBgColor(): string {
+    return this.env.isDark ? '#CC0E1118' : '#D9EEF2FA';
+  }
+
+  @Computed
+  get warningHintText(): string {
+    if (this.hintMessage.length > 0) {
+      return this.hintMessage;
+    }
+    if (this.hintCode === HINT_LOCKED) {
+      return this.strings.isEn ? 'Screen is locked' : '电脑已锁屏';
+    }
+    if (this.hintCode === HINT_ELEVATED) {
+      return this.strings.isEn ? 'Elevated window requires confirmation' : '管理员窗口需在电脑端确认';
+    }
+    return '';
+  }
+
+  @Computed
+  get showTopWarningPill(): boolean {
+    return (
+      this.phase === SessionPhase.Connected &&
+      !this.showNoDisplay &&
+      (this.hintCode === HINT_LOCKED || this.hintCode === HINT_ELEVATED)
+    );
+  }
+
+  @Computed
+  get showBlockingOverlay(): boolean {
+    return (
+      this.phase === SessionPhase.Connected &&
+      !this.showNoDisplay &&
+      isBlockingHint(this.hintCode, this.hasFirstFrame)
+    );
+  }
+
+  @Builder
+  private buildReconnectPill(): void {
+    Row({ space: 6 }) {
+      SymbolGlyph(RcSymbols.REFRESH)
+        .fontSize(13)
+        .fontColor(['#FFFFFFFF'])
+        .hitTestBehavior(HitTestMode.None)
+      Text(this.strings.hubReconnect)
+        .fontSize(12.5)
+        .fontWeight(600)
+        .fontColor('#FFFFFFFF')
+        .maxLines(1)
+    }
+    .height(34)
+    .padding({ left: 14, right: 14 })
+    .borderRadius(999)
+    .backgroundColor(this.palette.accent)
+    .border({ width: 0.75, color: '#40FFFFFF', radius: 999 })
+    .alignItems(VerticalAlign.Center)
+    .onClick(() => {
+      this.onHaptic();
+      this.onReconnect();
+    })
+  }
+
+  build() {
+    Stack({ alignContent: Alignment.Center }) {
+      // Outer drop-target glow halo when dragging a card onto the TV stage
+      if (this.hotDropTarget) {
+        Column()
+          .width(this.frameWidth + 12)
+          .height(this.frameHeight + 12)
+          .borderRadius(HUB_TV_CORNER_RADIUS + 6)
+          .border({ width: 2.5, color: this.palette.green, radius: HUB_TV_CORNER_RADIUS + 6 })
+          .shadow({
+            radius: 18,
+            color: '#8034C759',
+            offsetX: 0,
+            offsetY: 0,
+          })
+          .hitTestBehavior(HitTestMode.None)
+      }
+
+      Stack({ alignContent: Alignment.Center }) {
+        // Liquid Glass frosted tray backdrop (portrait/ultrawide monitors)
+        if (this.trayAlpha > 0.01) {
+          Column()
+            .width(this.frameWidth)
+            .height(this.frameHeight)
+            .backgroundEffect({
+              radius: scaleGlassBlurRadius(16, this.env.glassBlur),
+              saturation: 1.85,
+              brightness: 1.0,
+              color: this.env.isDark ? '#33121622' : '#59F2F5FC',
+            })
+            .opacity(this.trayAlpha)
+            .hitTestBehavior(HitTestMode.None)
+
+          HubTrayPrismOverlay({
+            stageW: this.frameWidth,
+            stageH: this.frameHeight,
+            cornerRadius: HUB_TV_CORNER_RADIUS,
+            isDark: this.env.isDark,
+            active: this.inTrayMode && !this.occluded && this.env.pageVisible,
+            domR: this.domR,
+            domG: this.domG,
+            domB: this.domB,
+          })
+            .opacity(this.trayAlpha)
+        }
+
+        // Live video surface when connected and display is available
+        if (this.phase === SessionPhase.Connected && !this.showNoDisplay) {
+          HubStageVideoSurface({
+            streamWidth: this.stageSrcWidth,
+            streamHeight: this.stageSrcHeight,
+            frameWidth: this.frameWidth,
+            frameHeight: this.frameHeight,
+            outerCornerRadius: HUB_TV_CORNER_RADIUS,
+            darkTheme: this.env.isDark,
+            layer: AppLayer.Hub,
+            surfaceKey: 'rc_hub_stage_surface',
+            sampleColor: this.inTrayMode,
+            onDominantColor: (r: number, g: number, b: number) => {
+              this.domR = r;
+              this.domG = g;
+              this.domB = b;
+            },
+            onAttachSurface: (layer: AppLayer, surfaceId: string): boolean => {
+              return this.store.attachSurface(layer, surfaceId);
+            },
+            onDetachSurface: (layer: AppLayer, surfaceId: string): void => {
+              this.store.detachSurface(layer, surfaceId);
+            },
+            occluded: this.occluded,
+          })
+        }
+
+        // 4-stop specular rim in Liquid Glass tray mode
+        if (this.trayAlpha > 0.01) {
+          GlassRimStroke({
+            strokeW: this.frameWidth,
+            strokeH: this.frameHeight,
+            cornerRadius: HUB_TV_CORNER_RADIUS,
+            strokeWidth: 0.95,
+            stops: this.env.isDark ? HUB_TRAY_RIM_DARK : HUB_TRAY_RIM_LIGHT,
+          })
+            .opacity(this.trayAlpha)
+        }
+
+        // Overlay states
+        if (this.showNoDisplay) {
+          Stack({ alignContent: Alignment.Center }) {
+            Scroll() {
+              Column({ space: 12 }) {
+                if (this.hostMac && this.vdriverStatus !== VDRIVER_INSTALLED) {
+                  MacNoDisplayHintContent({ compact: this.compactStage })
+                } else {
+                  NoDisplayHintContent({
+                    vdriverStatus: this.vdriverStatus,
+                    vdriverError: this.vdriverError,
+                    hostMac: this.hostMac,
+                    compact: this.compactStage,
+                    onInstallDriver: () => this.onInstallDriver(),
+                    onCreateDisplay: () => this.onCreateDisplay(),
+                    onHaptic: () => this.onHaptic(),
+                  })
+                }
+                this.buildReconnectPill()
+              }
+              .width('100%')
+              .padding(14)
+              .alignItems(HorizontalAlign.Center)
+            }
+            .width('100%')
+            .height('100%')
+            .scrollBar(BarState.Off)
+          }
+          .width('100%')
+          .height('100%')
+          .backgroundColor(this.overBgColor)
+          .backgroundEffect({
+            radius: scaleGlassBlurRadius(14, this.env.glassBlur),
+            saturation: 1.4,
+            brightness: 1.0,
+            color: this.overBgColor,
+          })
+        } else if (this.phase === SessionPhase.Paused) {
+          Stack({ alignContent: Alignment.Center }) {
+            Column({ space: 10 }) {
+              SubtleGlassRing({
+                ringSize: this.compactStage ? 46 : 56,
+                lightSurface: !this.env.isDark,
+              }) {
+                LoadingProgress()
+                  .width(this.compactStage ? 22 : 26)
+                  .height(this.compactStage ? 22 : 26)
+                  .color(this.palette.label)
+              }
+
+              Text(this.strings.hubWaitingDirect)
+                .fontSize(12.5)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(this.palette.label2)
+                .maxLines(2)
+                .textAlign(TextAlign.Center)
+            }
+            .padding(16)
+            .alignItems(HorizontalAlign.Center)
+          }
+          .width('100%')
+          .height('100%')
+          .backgroundColor(this.overBgColor)
+          .backgroundEffect({
+            radius: scaleGlassBlurRadius(14, this.env.glassBlur),
+            saturation: 1.4,
+            brightness: 1.0,
+            color: this.overBgColor,
+          })
+          .hitTestBehavior(HitTestMode.None)
+        } else if (this.showBlockingOverlay) {
+          Stack({ alignContent: Alignment.Center }) {
+            Column({ space: 10 }) {
+              SubtleGlassRing({
+                ringSize: this.compactStage ? 46 : 54,
+                lightSurface: !this.env.isDark,
+              }) {
+                SymbolGlyph(this.hintCode === HINT_LOCKED ? RcSymbols.LOCK : RcSymbols.SHIELD)
+                  .fontSize(this.compactStage ? 20 : 24)
+                  .fontColor([this.palette.warn])
+              }
+
+              Text(this.warningHintText)
+                .fontSize(12.5)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(this.palette.label)
+                .maxLines(3)
+                .textAlign(TextAlign.Center)
+            }
+            .padding(16)
+            .alignItems(HorizontalAlign.Center)
+          }
+          .width('100%')
+          .height('100%')
+          .backgroundColor(this.overBgColor)
+          .backgroundEffect({
+            radius: scaleGlassBlurRadius(14, this.env.glassBlur),
+            saturation: 1.4,
+            brightness: 1.0,
+            color: this.overBgColor,
+          })
+          .hitTestBehavior(HitTestMode.None)
+        } else if (
+          this.phase === SessionPhase.Connecting ||
+          this.phase === SessionPhase.WaitingConsent ||
+          (this.phase === SessionPhase.Connected && !this.hasFirstFrame)
+        ) {
+          Stack({ alignContent: Alignment.Center }) {
+            Column({ space: 10 }) {
+              SubtleGlassRing({
+                ringSize: this.compactStage ? 46 : 56,
+                lightSurface: !this.env.isDark,
+              }) {
+                LoadingProgress()
+                  .width(this.compactStage ? 22 : 26)
+                  .height(this.compactStage ? 22 : 26)
+                  .color(this.palette.label)
+              }
+
+              Text(
+                this.phase === SessionPhase.WaitingConsent
+                  ? this.strings.hubWaitingConsent
+                  : (this.phase === SessionPhase.Connected ? this.strings.hubLoadingFrame : this.strings.hubConnecting),
+              )
+                .fontSize(12.5)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(this.palette.label2)
+                .maxLines(2)
+                .textAlign(TextAlign.Center)
+            }
+            .padding(16)
+            .alignItems(HorizontalAlign.Center)
+          }
+          .width('100%')
+          .height('100%')
+          .backgroundColor(this.overBgColor)
+          .backgroundEffect({
+            radius: scaleGlassBlurRadius(14, this.env.glassBlur),
+            saturation: 1.4,
+            brightness: 1.0,
+            color: this.overBgColor,
+          })
+          .hitTestBehavior(HitTestMode.None)
+        } else if (this.phase === SessionPhase.Disconnected || this.phase === SessionPhase.Error) {
+          Stack({ alignContent: Alignment.Center }) {
+            Column({ space: 10 }) {
+              Text(
+                this.sessionMessage.length > 0
+                  ? this.sessionMessage
+                  : (this.phase === SessionPhase.Error ? this.strings.hubConnFailed : this.strings.hubDisconnected),
+              )
+                .fontSize(13)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(this.palette.label2)
+                .maxLines(2)
+                .textAlign(TextAlign.Center)
+
+              this.buildReconnectPill()
+            }
+            .padding(16)
+            .alignItems(HorizontalAlign.Center)
+          }
+          .width('100%')
+          .height('100%')
+          .backgroundColor(this.overBgColor)
+          .backgroundEffect({
+            radius: scaleGlassBlurRadius(14, this.env.glassBlur),
+            saturation: 1.4,
+            brightness: 1.0,
+            color: this.overBgColor,
+          })
+        } else if (this.phase === SessionPhase.Connected && this.hasFirstFrame) {
+          // Subtle bottom-right enter-fullscreen pill with OpenInFull icon
+          Stack({ alignContent: Alignment.BottomEnd }) {
+            Row({ space: 5 }) {
+              OpenInFullIcon({ iconSize: 11.5, tint: '#E6FFFFFF' })
+              Text(this.strings.hubEnterFullscreen)
+                .fontSize(11)
+                .fontWeight(FontWeight.Medium)
+                .fontColor('#E6FFFFFF')
+            }
+            .padding({ left: 9, right: 10, top: 4.5, bottom: 4.5 })
+            .borderRadius(999)
+            .backgroundColor('#7A0D0E14')
+            .border({ width: 0.6, color: '#2EFFFFFF', radius: 999 })
+            .margin({ right: 10, bottom: 10 })
+            .alignItems(VerticalAlign.Center)
+          }
+          .width('100%')
+          .height('100%')
+          .hitTestBehavior(HitTestMode.None)
+        }
+
+        // Top-center amber warning pill for HINT_LOCKED / HINT_ELEVATED
+        if (this.showTopWarningPill && !this.showBlockingOverlay && this.warningHintText.length > 0) {
+          Row({ space: 5 }) {
+            SymbolGlyph(this.hintCode === HINT_LOCKED ? RcSymbols.LOCK : RcSymbols.SHIELD)
+              .fontSize(12)
+              .fontColor(['#FFFFC466'])
+              .hitTestBehavior(HitTestMode.None)
+            Text(this.warningHintText)
+              .fontSize(11)
+              .fontWeight(FontWeight.Medium)
+              .fontColor('#FFFFE2B3')
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .constraintSize({ maxWidth: Math.max(120, this.frameWidth - 48) })
+          }
+          .padding({ left: 10, right: 11, top: 4.5, bottom: 4.5 })
+          .borderRadius(999)
+          .backgroundColor('#D92A1E08')
+          .border({ width: 0.8, color: '#80FFB340', radius: 999 })
+          .alignItems(VerticalAlign.Center)
+          .position({ x: '50%', y: 10 })
+          .markAnchor({ x: '50%', y: 0 })
+          .hitTestBehavior(HitTestMode.None)
+        }
+      }
+      .id(HUB_TV_STAGE_ID)
+      .width(this.frameWidth)
+      .height(this.frameHeight)
+      .borderRadius(HUB_TV_CORNER_RADIUS)
+      .clip(true)
+      .backgroundColor(this.env.isDark ? '#FF0A0B0F' : '#FFDCE3EE')
+      .border({
+        width: this.hotDropTarget ? 2.0 : 0.9,
+        color: this.hotDropTarget ? this.palette.green : this.palette.rimLo,
+        radius: HUB_TV_CORNER_RADIUS,
+      })
+      .onClick(() => {
+        if (this.phase === SessionPhase.Connected && !this.showNoDisplay) {
+          this.onHaptic();
+          this.onEnterFullscreen();
+        }
+      })
+    }
     .width(this.frameWidth)
     .height(this.frameHeight)
-    .borderRadius(HUB_TV_CORNER_RADIUS)
-    .clip(true)
-    .backgroundColor(this.env.isDark ? '#FF0A0B0F' : '#FFDCE3EE')
-    .border({
-      width: this.hotDropTarget ? 2.0 : 0.9,
-      color: this.hotDropTarget ? this.palette.green : this.palette.rimLo,
-      radius: HUB_TV_CORNER_RADIUS,
-    })
-    .onClick(() => {
-      if (this.phase === SessionPhase.Connected && !this.showNoDisplay) {
-        this.onHaptic();
-        this.onEnterFullscreen();
-      }
-    })
+    .clip(false)
+    .scale({ x: this.dropScale, y: this.dropScale })
   }
 }
 
@@ -1470,6 +2535,8 @@ export struct HubScreen {
   @Event onHaptic: () => void = () => {};
 
   @Local private selectedAppKey: string | null = null;
+  @Local private orderedBaseWindows: RunningWindowItem[] = [];
+  @Local private dockPulseToken: number = 0;
   @Local private bodyWidth: number = 0;
   @Local private bodyHeight: number = 0;
   @Local private bodyPosX: number = 0;
@@ -1482,25 +2549,51 @@ export struct HubScreen {
   @Local private draggingWin: RunningWindowItem | null = null;
   @Local private ghostWindowX: number = 0;
   @Local private ghostWindowY: number = 0;
+  @Local private ghostWidth: number = 176;
+  @Local private ghostHeight: number = 38;
   @Local private hotTargetMonitorIndex: number | null = null;
   @Local private hotTargetIsTv: boolean = false;
+  @Local private flingToastText: string = '';
+  @Local private flingToastVisible: boolean = false;
 
   // Fling onboarding overlay state
   @Local private showFlingTutorial: boolean = false;
+  @Local private canScrollWindowsUp: boolean = false;
+  @Local private canScrollWindowsDown: boolean = false;
 
   // Stable card ordering memory across Hub session
+  private readonly windowListScroller: ListScroller = new ListScroller();
   private shownHwndOrder: number[] = [];
   private lastTapWindowId: string = '';
   private lastTapMs: number = 0;
   private flingTutorialChecked: boolean = false;
+  private flingToastTimerId: number = -1;
 
   aboutToAppear(): void {
     if (this.env.windowWidthVp > 0 && this.env.windowHeightVp > 0) {
       this.bodyWidth = Math.max(0, this.env.windowWidthVp - this.env.safeLeft - this.env.safeRight);
-      this.bodyHeight = Math.max(0, this.env.windowHeightVp - this.env.safeTop - this.env.safeBottom);
+      this.bodyHeight = Math.max(0, this.env.windowHeightVp - this.env.safeTop);
       this.bodyPosX = this.env.safeLeft;
       this.bodyPosY = this.env.safeTop;
     }
+    this.syncOrderedBaseWindows();
+  }
+
+  aboutToDisappear(): void {
+    if (this.flingToastTimerId >= 0) {
+      clearTimeout(this.flingToastTimerId);
+      this.flingToastTimerId = -1;
+    }
+  }
+
+  private syncOrderedBaseWindows(): void {
+    const ordered: RunningWindowItem[] = keepCardOrder(this.shownHwndOrder, this.store.windows);
+    const nextOrder: number[] = [];
+    for (let i = 0; i < ordered.length; i++) {
+      nextOrder.push(ordered[i].hwnd);
+    }
+    this.shownHwndOrder = nextOrder;
+    this.orderedBaseWindows = ordered;
   }
 
   @Computed
@@ -1511,6 +2604,14 @@ export struct HubScreen {
   @Computed
   get strings(): RcStrings {
     return stringsFor(this.env.effectiveLang);
+  }
+
+  @Computed
+  get deviceDisplayName(): string {
+    if (this.store.activeDevice !== null && this.store.activeDevice.name.trim().length > 0) {
+      return this.store.activeDevice.name;
+    }
+    return this.store.hostMac ? 'Mac' : 'Windows';
   }
 
   @Computed
@@ -1572,16 +2673,27 @@ export struct HubScreen {
 
   @Computed
   get compactDock(): boolean {
-    return this.bodyWidth < 480 || this.bodyHeight < 520;
+    return this.bodyHeight < 520;
   }
 
   @Computed
-  get dockRoom(): number {
-    if (!this.showFloatingDock) {
-      return 0;
-    }
-    const dockH: number = this.compactDock ? 58 : 72;
-    return dockH + DOCK_BOUNCE_HEADROOM;
+  get dockTrayHeight(): number {
+    return MobileUiTokens.dock.trayHeight;
+  }
+
+  @Computed
+  get dockGap(): number {
+    return this.compactDock ? 14 : 20;
+  }
+
+  @Computed
+  get dockBottomMargin(): number {
+    return this.compactDock ? 14 : 18;
+  }
+
+  @Computed
+  get fixedDockRoom(): number {
+    return this.dockTrayHeight + this.dockGap + this.dockBottomMargin + this.env.safeBottom;
   }
 
   @Computed
@@ -1602,7 +2714,12 @@ export struct HubScreen {
       ? Math.max(96, this.portraitTopBarH)
       : this.portraitTopBarH;
     const stackedAh: number = Math.max(1, this.bodyHeight - stackedTopH);
-    return HubLayout.compute(aw, wideAh, this.pcAspectRatio, this.dockRoom, null, stackedAh);
+    // Keep the arrangement stable as the app count crosses the Dock visibility threshold.
+    const layout: HubLayoutResult = HubLayout.compute(aw, wideAh, this.pcAspectRatio, this.fixedDockRoom, null, stackedAh);
+    if (!layout.sideBySide && !this.showFloatingDock) {
+      return HubLayout.compute(aw, stackedAh, this.pcAspectRatio, this.env.safeBottom, false);
+    }
+    return layout;
   }
 
   @Computed
@@ -1644,25 +2761,24 @@ export struct HubScreen {
 
   @Computed
   get visibleWindows(): RunningWindowItem[] {
-    const base: RunningWindowItem[] = this.monitorWindows;
-    let filtered: RunningWindowItem[] = base;
-    if (this.selectedAppKey !== null) {
-      const targetKey: string = this.selectedAppKey;
-      filtered = [];
-      for (let i = 0; i < base.length; i++) {
-        const key: string = base[i].appKey.length > 0 ? base[i].appKey : base[i].appName;
-        if (key === targetKey) {
-          filtered.push(base[i]);
-        }
+    const base: RunningWindowItem[] = (this.orderedBaseWindows.length > 0 || this.store.windows.length === 0)
+      ? this.orderedBaseWindows
+      : this.store.windows;
+    if (this.selectedAppKey === null) {
+      return base;
+    }
+    const targetKey: string = this.selectedAppKey;
+    const matching: RunningWindowItem[] = [];
+    const rest: RunningWindowItem[] = [];
+    for (let i = 0; i < base.length; i++) {
+      const key: string = base[i].appKey.length > 0 ? base[i].appKey : base[i].appName;
+      if (key === targetKey) {
+        matching.push(base[i]);
+      } else {
+        rest.push(base[i]);
       }
     }
-    const ordered: RunningWindowItem[] = keepCardOrder(this.shownHwndOrder, filtered);
-    const nextOrder: number[] = [];
-    for (let i = 0; i < ordered.length; i++) {
-      nextOrder.push(ordered[i].hwnd);
-    }
-    this.shownHwndOrder = nextOrder;
-    return ordered;
+    return [...matching, ...rest];
   }
 
   @Computed
@@ -1721,6 +2837,7 @@ export struct HubScreen {
 
   @Monitor('store.windows')
   onWindowsChanged(): void {
+    this.syncOrderedBaseWindows();
     if (this.selectedAppKey !== null) {
       let exists: boolean = false;
       for (let i = 0; i < this.dockApps.length; i++) {
@@ -1739,6 +2856,29 @@ export struct HubScreen {
   @Monitor('store.currentMonitorIndex')
   onMonitorSwitched(): void {
     this.selectedAppKey = null;
+  }
+
+  private handleDockSelectApp(appKey: string | null): void {
+    this.selectedAppKey = appKey;
+    this.dockPulseToken += 1;
+    try {
+      this.windowListScroller.scrollToIndex(0, true);
+    } catch {
+      // ignore if list is empty
+    }
+  }
+
+  private showFlingToast(message: string): void {
+    if (this.flingToastTimerId >= 0) {
+      clearTimeout(this.flingToastTimerId);
+      this.flingToastTimerId = -1;
+    }
+    this.flingToastText = message;
+    this.flingToastVisible = true;
+    this.flingToastTimerId = setTimeout(() => {
+      this.flingToastTimerId = -1;
+      this.flingToastVisible = false;
+    }, 2600);
   }
 
   private maybeTriggerFlingTutorial(): void {
@@ -1829,17 +2969,18 @@ export struct HubScreen {
     if (win === null || targetIndex === null || !this.flingEnabled) {
       return;
     }
-    let targetStillExists: boolean = false;
+    let targetPos: number = -1;
     const monitors: MonitorInfo[] = this.store.monitors;
     for (let i = 0; i < monitors.length; i++) {
       if (monitors[i].index === targetIndex) {
-        targetStillExists = true;
+        targetPos = i;
         break;
       }
     }
-    if (!targetStillExists) {
+    if (targetPos < 0) {
       return;
     }
+    const monTitle: string = this.strings.monitorTitleAt(monitors, targetPos);
     this.onHaptic();
     if (targetIndex === win.monitor) {
       if (this.store.currentMonitorIndex !== targetIndex) {
@@ -1848,8 +2989,14 @@ export struct HubScreen {
       if (this.store.activeWindow === null || this.store.activeWindow.id !== win.id) {
         this.store.focusWindowForPreview(win.id);
       }
+      this.showFlingToast(
+        this.strings.isEn ? `Focused on ${monTitle}` : `已聚焦于 ${monTitle}`,
+      );
     } else {
       this.store.moveWindowToMonitor(win.id, targetIndex);
+      this.showFlingToast(
+        this.strings.isEn ? `Moved to ${monTitle}` : `已移至 ${monTitle}`,
+      );
     }
   }
 
@@ -1882,8 +3029,9 @@ export struct HubScreen {
   @Builder
   private buildTopBar(): void {
     if (this.layout.sideBySide) {
-      // Wide / split single-row top bar
-      Row({ space: 10 }) {
+      // Wide / split top bar: left interactive group and right rotate button positioned independently
+      // so empty middle/right space stays completely unobstructed for underlying WindowThumbCards.
+      Row({ space: 8 }) {
         NavBackButton({
           compact: true,
           accessibilityLabel: this.strings.back,
@@ -1891,51 +3039,58 @@ export struct HubScreen {
           onHaptic: () => this.onHaptic(),
         })
 
-        Column({ space: 1 }) {
-          Text(this.store.activeDevice !== null ? this.store.activeDevice.name : '')
+        Row({ space: 5 }) {
+          if (this.store.sessionPhase === SessionPhase.Connected) {
+            StatusDot({
+              color: this.palette.green,
+              breathing: false,
+              dotSize: 6.5,
+            })
+          }
+          Text(this.deviceDisplayName)
             .fontSize(14)
             .fontWeight(600)
             .fontColor(this.palette.label)
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .constraintSize({ maxWidth: 140 })
 
-          Row({ space: 5 }) {
-            StatusDot({
-              color: this.statusDotColor,
-              breathing: this.store.sessionPhase === SessionPhase.Connecting ||
-                this.store.sessionPhase === SessionPhase.WaitingConsent,
-              dotSize: 6,
-            })
+          if (this.statusSubtitle.length > 0) {
+            Text('·')
+              .fontSize(11.5)
+              .fontColor(this.palette.label3)
             Text(this.statusSubtitle)
-              .fontSize(11)
+              .fontSize(11.5)
               .fontColor(this.palette.label2)
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
-          }
-          .alignItems(VerticalAlign.Center)
-        }
-        .alignItems(HorizontalAlign.Start)
-        .constraintSize({ maxWidth: 190 })
-
-        Row() {
-          if (this.store.monitors.length > 0) {
-            MonitorSpacesPill({
-              monitors: this.store.monitors,
-              currentIndex: this.store.currentMonitorIndex,
-              hostMac: this.store.hostMac,
-              compact: true,
-              hotTargetMonitorIndex: this.hotTargetIsTv ? null : this.hotTargetMonitorIndex,
-              onSelectMonitor: (index: number) => this.store.selectMonitor(index),
-              onCreateDisplay: () => this.store.openCreateDisplay(false),
-              onCloseVirtualDisplay: (id: string) => this.store.closeVirtualDisplay(id),
-              onHaptic: () => this.onHaptic(),
-            })
+              .constraintSize({ maxWidth: 130 })
           }
         }
-        .layoutWeight(1)
-        .justifyContent(FlexAlign.Start)
         .alignItems(VerticalAlign.Center)
 
+        if (this.store.monitors.length > 0) {
+          MonitorSpacesPill({
+            monitors: this.store.monitors,
+            currentIndex: this.store.currentMonitorIndex,
+            hostMac: this.store.hostMac,
+            vdriverStatus: this.store.vdriverStatus,
+            sessionPhase: this.store.sessionPhase,
+            compact: true,
+            hotTargetMonitorIndex: this.hotTargetIsTv ? null : this.hotTargetMonitorIndex,
+            onSelectMonitor: (index: number) => this.store.selectMonitor(index),
+            onCreateDisplay: () => this.store.openCreateDisplay(false),
+            onCloseVirtualDisplay: (id: string) => this.store.closeVirtualDisplay(id),
+            onHaptic: () => this.onHaptic(),
+          })
+        }
+      }
+      .height(this.wideTopBarH)
+      .constraintSize({ maxWidth: Math.max(120, this.bodyWidth - HUB_PAD_H * 2 - 42) })
+      .alignItems(VerticalAlign.Center)
+      .position({ x: HUB_PAD_H, y: 0 })
+
+      Column() {
         LiquidNavCircleButton({
           btnSize: 32,
           accessibilityLabel: this.strings.rotateScreen,
@@ -1950,64 +3105,73 @@ export struct HubScreen {
             .draggable(false)
         }
       }
-      .width('100%')
-      .height(this.wideTopBarH)
-      .padding({ left: HUB_PAD_H, right: HUB_PAD_H, top: 4, bottom: 2 })
-      .alignItems(VerticalAlign.Center)
-      .hitTestBehavior(HitTestMode.Transparent)
+      .position({
+        x: Math.max(HUB_PAD_H, this.bodyWidth - HUB_PAD_H - 32),
+        y: Math.max(0, (this.wideTopBarH - 32) / 2),
+      })
     } else {
-      // Portrait / stacked two-row top bar
+      // Portrait / stacked two-row top bar with centered single-line title + status row
       Column({ space: 8 }) {
-        Row({ space: 10 }) {
+        Stack({ alignContent: Alignment.Center }) {
           NavBackButton({
             compact: false,
             accessibilityLabel: this.strings.back,
             onAction: () => this.onBack(),
             onHaptic: () => this.onHaptic(),
           })
+            .position({ x: 0, y: 0 })
 
-          Column({ space: 2 }) {
-            Text(this.store.activeDevice !== null ? this.store.activeDevice.name : '')
-              .fontSize(15.5)
+          Row({ space: 5 }) {
+            if (this.store.sessionPhase === SessionPhase.Connected) {
+              StatusDot({
+                color: this.palette.green,
+                breathing: false,
+                dotSize: 6.5,
+              })
+            }
+            Text(this.deviceDisplayName)
+              .fontSize(15)
               .fontWeight(600)
               .fontColor(this.palette.label)
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .constraintSize({ maxWidth: Math.max(80, this.bodyWidth - 224) })
 
-            Row({ space: 5 }) {
-              StatusDot({
-                color: this.statusDotColor,
-                breathing: this.store.sessionPhase === SessionPhase.Connecting ||
-                  this.store.sessionPhase === SessionPhase.WaitingConsent,
-                dotSize: 6.5,
-              })
+            if (this.statusSubtitle.length > 0) {
+              Text('·')
+                .fontSize(12)
+                .fontColor(this.palette.label3)
               Text(this.statusSubtitle)
-                .fontSize(11.5)
+                .fontSize(12)
                 .fontColor(this.palette.label2)
                 .maxLines(1)
                 .textOverflow({ overflow: TextOverflow.Ellipsis })
+                .constraintSize({ maxWidth: 112 })
             }
-            .alignItems(VerticalAlign.Center)
           }
-          .alignItems(HorizontalAlign.Start)
-          .layoutWeight(1)
+          .alignItems(VerticalAlign.Center)
+          .constraintSize({ maxWidth: Math.max(100, this.bodyWidth - HUB_PAD_H * 2 - 96) })
 
-          LiquidNavCircleButton({
-            btnSize: 36,
-            accessibilityLabel: this.strings.rotateScreen,
-            onAction: () => this.onToggleOrientation(),
-            onHaptic: () => this.onHaptic(),
-          }) {
-            Image(RcMediaIcons.ROTATE_SCREEN)
-              .width(17)
-              .height(17)
-              .objectFit(ImageFit.Contain)
-              .fillColor(this.palette.label)
-              .draggable(false)
+          Column() {
+            LiquidNavCircleButton({
+              btnSize: 36,
+              accessibilityLabel: this.strings.rotateScreen,
+              onAction: () => this.onToggleOrientation(),
+              onHaptic: () => this.onHaptic(),
+            }) {
+              Image(RcMediaIcons.ROTATE_SCREEN)
+                .width(17)
+                .height(17)
+                .objectFit(ImageFit.Contain)
+                .fillColor(this.palette.label)
+                .draggable(false)
+            }
           }
+          .position({ x: '100%', y: 0 })
+          .markAnchor({ x: '100%', y: 0 })
         }
         .width('100%')
-        .alignItems(VerticalAlign.Center)
+        .height(36)
 
         if (this.store.monitors.length > 0) {
           Row() {
@@ -2015,6 +3179,8 @@ export struct HubScreen {
               monitors: this.store.monitors,
               currentIndex: this.store.currentMonitorIndex,
               hostMac: this.store.hostMac,
+              vdriverStatus: this.store.vdriverStatus,
+              sessionPhase: this.store.sessionPhase,
               compact: false,
               hotTargetMonitorIndex: this.hotTargetIsTv ? null : this.hotTargetMonitorIndex,
               onSelectMonitor: (index: number) => this.store.selectMonitor(index),
@@ -2039,6 +3205,19 @@ export struct HubScreen {
     }
   }
 
+  private updateWindowListEdgeFades(): void {
+    const hasItems: boolean = this.visibleWindows.length > 0;
+    const offset = hasItems ? this.windowListScroller.currentOffset() : undefined;
+    const canScrollUp: boolean = hasItems && offset !== undefined && offset.yOffset > 2;
+    const canScrollDown: boolean = hasItems && !this.windowListScroller.isAtEnd();
+    if (canScrollUp !== this.canScrollWindowsUp) {
+      this.canScrollWindowsUp = canScrollUp;
+    }
+    if (canScrollDown !== this.canScrollWindowsDown) {
+      this.canScrollWindowsDown = canScrollDown;
+    }
+  }
+
   @Builder
   private buildWindowsGrid(): void {
     if (this.visibleWindows.length === 0) {
@@ -2047,19 +3226,28 @@ export struct HubScreen {
           .fontSize(12.5)
           .fontColor(this.palette.label3)
           .textAlign(TextAlign.Center)
-          .padding({ left: 20, right: 20, bottom: this.layout.sideBySide ? 0 : this.dockRoom })
+          .padding({
+            left: 20,
+            right: 20,
+            bottom: this.layout.sideBySide
+              ? this.env.safeBottom
+              : (this.showFloatingDock ? (this.dockTrayHeight + 22 + this.env.safeBottom) : this.env.safeBottom),
+          })
       }
       .width('100%')
       .height('100%')
     } else {
       Stack({ alignContent: Alignment.TopStart }) {
-        List({ space: HubLayout.CARD_GAP }) {
+        List({ space: HubLayout.CARD_GAP, scroller: this.windowListScroller }) {
           ForEach(this.visibleWindows, (win: RunningWindowItem) => {
             ListItem() {
               WindowThumbCard({
                 win: win,
                 cardHeight: this.gridCardHeight,
                 isActive: this.store.activeWindow !== null && this.store.activeWindow.id === win.id,
+                isPinned: this.selectedAppKey !== null &&
+                  (win.appKey.length > 0 ? win.appKey : win.appName) === this.selectedAppKey,
+                pulseToken: this.dockPulseToken,
                 isDraggingThis: this.draggingWin !== null && this.draggingWin.id === win.id,
                 flingEnabled: this.flingEnabled,
                 assetsRevision: this.store.hubAssetsRevision,
@@ -2073,39 +3261,79 @@ export struct HubScreen {
                 onFlingCancel: () => this.handleFlingCancel(),
               })
             }
-          }, (win: RunningWindowItem) => `${win.id}_${win.hwnd}_${win.title}_${win.appName}_${win.minimized ? 1 : 0}_${win.monitor}`)
+          }, (win: RunningWindowItem) => win.id)
         }
         .lanes(this.layout.columns, HubLayout.CARD_GAP)
         .contentStartOffset(this.layout.sideBySide ? this.wideContentTopOffset : 0)
-        .contentEndOffset(this.layout.sideBySide ? 24 : (this.showFloatingDock ? this.dockRoom : 20))
+        .contentEndOffset(
+          this.layout.sideBySide
+            ? (24 + this.env.safeBottom)
+            : (this.showFloatingDock
+              ? (this.dockTrayHeight + 22 + 24 + this.env.safeBottom)
+              : (20 + this.env.safeBottom)),
+        )
         .width('100%')
         .height('100%')
         .scrollBar(BarState.Off)
         .edgeEffect(EdgeEffect.Spring)
         .enableScrollInteraction(this.draggingWin === null)
+        .onDidScroll(() => {
+          this.updateWindowListEdgeFades();
+        })
+        .onScrollIndex(() => {
+          this.updateWindowListEdgeFades();
+        })
+        .onReachStart(() => {
+          this.canScrollWindowsUp = false;
+        })
+        .onReachEnd(() => {
+          this.canScrollWindowsDown = false;
+        })
+        .onAreaChange(() => {
+          this.updateWindowListEdgeFades();
+        })
 
-        // Top-only 28vp feather fade in landscape so cards scroll smoothly under the floating top bar
-        // without fading the bottom edge.
-        if (this.layout.sideBySide) {
-          Column()
-            .width('100%')
-            .height(28)
-            .linearGradient({
-              angle: 180,
-              colors: [
-                ['#FF000000', 0.0],
-                ['#66000000', 0.5],
-                ['#00000000', 1.0],
-              ],
-            })
-            .blendMode(BlendMode.DST_OUT, BlendApplyType.FAST)
-            .hitTestBehavior(HitTestMode.None)
-        }
+        // Top feather fade: always active in landscape (28vp under floating top bar), and active in
+        // portrait (20vp) while scrolled so cards dissolve cleanly below the TV without a hard clip.
+        Column()
+          .width('100%')
+          .height(this.layout.sideBySide ? 28 : 20)
+          .linearGradient({
+            angle: 180,
+            colors: [
+              ['#FF000000', 0.0],
+              ['#66000000', 0.5],
+              ['#00000000', 1.0],
+            ],
+          })
+          .opacity((this.layout.sideBySide || this.canScrollWindowsUp) ? 1.0 : 0.0)
+          .animation({ duration: 150, curve: Curve.EaseOut })
+          .blendMode(BlendMode.DST_OUT, BlendApplyType.FAST)
+          .hitTestBehavior(HitTestMode.None)
+
+        // Symmetrical bottom 28vp feather fade, visible only while more scrollable content exists below.
+        Column()
+          .width('100%')
+          .height(28)
+          .linearGradient({
+            angle: 180,
+            colors: [
+              ['#00000000', 0.0],
+              ['#66000000', 0.5],
+              ['#FF000000', 1.0],
+            ],
+          })
+          .opacity(this.canScrollWindowsDown ? 1.0 : 0.0)
+          .animation({ duration: 180, curve: Curve.EaseOut })
+          .blendMode(BlendMode.DST_OUT, BlendApplyType.FAST)
+          .position({ x: 0, y: '100%' })
+          .markAnchor({ x: 0, y: '100%' })
+          .hitTestBehavior(HitTestMode.None)
       }
       .width('100%')
       .height('100%')
-      .blendMode(this.layout.sideBySide ? BlendMode.SRC_OVER : BlendMode.NONE,
-        this.layout.sideBySide ? BlendApplyType.OFFSCREEN : BlendApplyType.FAST)
+      .clip(true)
+      .blendMode(BlendMode.SRC_OVER, BlendApplyType.OFFSCREEN)
     }
   }
 
@@ -2161,10 +3389,66 @@ export struct HubScreen {
         offsetY: 8,
       })
       .scale({ x: SCALE_PRESS_BUTTON + 0.14, y: SCALE_PRESS_BUTTON + 0.14 })
-      .position({
-        x: Math.max(8, this.ghostWindowX - this.rootOffsetX - 88),
-        y: Math.max(8, this.ghostWindowY - this.rootOffsetY - 46),
+      .onAreaChange((_oldArea: Area, newArea: Area) => {
+        const gw: number = typeof newArea.width === 'number' ? newArea.width : 0;
+        const gh: number = typeof newArea.height === 'number' ? newArea.height : 0;
+        if (gw > 10 && Math.abs(gw - this.ghostWidth) > 0.5) {
+          this.ghostWidth = gw;
+        }
+        if (gh > 10 && Math.abs(gh - this.ghostHeight) > 0.5) {
+          this.ghostHeight = gh;
+        }
       })
+      .position({
+        x: Math.max(
+          8,
+          Math.min(
+            Math.max(8, this.env.windowWidthVp - this.ghostWidth - 8),
+            this.ghostWindowX - this.rootOffsetX - this.ghostWidth * 0.5,
+          ),
+        ),
+        y: Math.max(8, this.ghostWindowY - this.rootOffsetY - this.ghostHeight * 0.5 - 34),
+      })
+      .hitTestBehavior(HitTestMode.None)
+    }
+  }
+
+  @Builder
+  private buildFlingToast(): void {
+    if (this.flingToastVisible && this.flingToastText.length > 0) {
+      Row({ space: 6 }) {
+        SymbolGlyph(RcSymbols.CHECK)
+          .fontSize(12.5)
+          .fontColor([this.palette.green])
+          .hitTestBehavior(HitTestMode.None)
+        Text(this.flingToastText)
+          .fontSize(12.5)
+          .fontWeight(FontWeight.Medium)
+          .fontColor('#FFF5F5F7')
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+      }
+      .padding({ left: 13, right: 14, top: 8, bottom: 8 })
+      .borderRadius(999)
+      .backgroundColor('#E6181A22')
+      .border({ width: 0.85, color: '#38FFFFFF', radius: 999 })
+      .shadow({
+        radius: 16,
+        color: '#66000000',
+        offsetX: 0,
+        offsetY: 6,
+      })
+      .alignItems(VerticalAlign.Center)
+      .position({
+        x: '50%',
+        y: Math.max(0, this.env.windowHeightVp - (this.showFloatingDock ? (this.dockTrayHeight + 28) : 28) - this.env.safeBottom),
+      })
+      .markAnchor({ x: '50%', y: '100%' })
+      .transition(
+        TransitionEffect.OPACITY
+          .combine(TransitionEffect.translate({ y: 12 }))
+          .animation({ duration: 220, curve: Curve.EaseOut }),
+      )
       .hitTestBehavior(HitTestMode.None)
     }
   }
@@ -2183,7 +3467,7 @@ export struct HubScreen {
           targetW: this.layout.tv.w,
           targetH: this.layout.tv.h,
           cornerRadius: HUB_TV_CORNER_RADIUS,
-          haloReach: 170,
+          haloReach: 105,
           isDark: this.env.isDark,
           active: this.showHalo && this.env.pageVisible,
         })
@@ -2192,9 +3476,7 @@ export struct HubScreen {
           .hitTestBehavior(HitTestMode.None)
       }
 
-      // 2. Outer safe-area padding container with full-height positioned Stack
-      //    In landscape (sideBySide), the top bar floats above y=0 so right-side window cards
-      //    scroll all the way to the top edge with a smooth fadingEdge exit.
+      // 2. Outer safe-area padding container (edge-to-edge at bottom; safeBottom applied in List & Dock)
       Stack({ alignContent: Alignment.TopStart }) {
         Stack({ alignContent: Alignment.TopStart }) {
           if (this.bodyWidth > 0 && this.bodyHeight > 0) {
@@ -2211,6 +3493,8 @@ export struct HubScreen {
                 hostMac: this.store.hostMac,
                 vdriverStatus: this.store.vdriverStatus,
                 vdriverError: this.store.vdriverError,
+                hintCode: this.store.hintCode,
+                hintMessage: this.store.hintMessage,
                 hotDropTarget: this.hotTargetIsTv && this.hotTargetMonitorIndex !== null,
                 occluded: this.occluded,
                 store: this.store,
@@ -2237,65 +3521,50 @@ export struct HubScreen {
               y: this.layout.sideBySide ? 0 : (this.topBarOffset + this.layout.list.y),
             })
 
-            // Floating HarmonyOS Liquid Glass Dock (shown only when >= 2 distinct apps, matching Android)
+            // Floating HarmonyOS Liquid Glass Dock positioned directly at its intrinsic width/height
             if (this.showFloatingDock) {
               if (this.layout.sideBySide) {
-                Row() {
-                  MacOsFloatingDock({
-                    apps: this.dockApps,
-                    selectedAppKey: this.selectedAppKey,
-                    availableWidth: this.layout.tv.w,
-                    sideBySide: true,
-                    assetsRevision: this.store.hubAssetsRevision,
-                    store: this.store,
-                    onSelectApp: (appKey: string | null) => {
-                      this.selectedAppKey = appKey;
-                    },
-                    onHaptic: () => this.onHaptic(),
-                  })
-                }
-                .width(this.layout.tv.w)
-                .height(this.dockRoom)
-                .justifyContent(FlexAlign.Center)
-                .alignItems(VerticalAlign.Bottom)
-                .padding({ bottom: 10 })
-                .position({
-                  x: HUB_PAD_H + this.layout.tv.x,
-                  y: Math.max(0, this.bodyHeight - this.dockRoom),
+                MacOsFloatingDock({
+                  apps: this.dockApps,
+                  selectedAppKey: this.selectedAppKey,
+                  availableWidth: this.layout.tv.w,
+                  sideBySide: true,
+                  compact: this.compactDock,
+                  assetsRevision: this.store.hubAssetsRevision,
+                  store: this.store,
+                  onSelectApp: (appKey: string | null) => this.handleDockSelectApp(appKey),
+                  onHaptic: () => this.onHaptic(),
                 })
-                .clip(false)
-                .hitTestBehavior(HitTestMode.Transparent)
+                  .position({
+                    x: HUB_PAD_H + this.layout.tv.x + this.layout.tv.w * 0.5,
+                    y: Math.min(
+                      Math.max(0, this.bodyHeight - this.dockBottomMargin - this.env.safeBottom),
+                      this.topBarOffset + this.layout.tv.y + this.layout.tv.h + this.dockGap + this.dockTrayHeight,
+                    ),
+                  })
+                  .markAnchor({ x: '50%', y: '100%' })
               } else {
-                Row() {
-                  MacOsFloatingDock({
-                    apps: this.dockApps,
-                    selectedAppKey: this.selectedAppKey,
-                    availableWidth: Math.max(120, this.bodyWidth - HUB_PAD_H * 2),
-                    sideBySide: false,
-                    assetsRevision: this.store.hubAssetsRevision,
-                    store: this.store,
-                    onSelectApp: (appKey: string | null) => {
-                      this.selectedAppKey = appKey;
-                    },
-                    onHaptic: () => this.onHaptic(),
-                  })
-                }
-                .width('100%')
-                .height(this.dockRoom)
-                .justifyContent(FlexAlign.Center)
-                .alignItems(VerticalAlign.Bottom)
-                .padding({ left: HUB_PAD_H, right: HUB_PAD_H, bottom: 12 })
-                .position({
-                  x: 0,
-                  y: Math.max(0, this.bodyHeight - this.dockRoom),
+                MacOsFloatingDock({
+                  apps: this.dockApps,
+                  selectedAppKey: this.selectedAppKey,
+                  availableWidth: Math.max(120, this.bodyWidth - HUB_PAD_H * 2),
+                  sideBySide: false,
+                  compact: this.compactDock,
+                  assetsRevision: this.store.hubAssetsRevision,
+                  store: this.store,
+                  onSelectApp: (appKey: string | null) => this.handleDockSelectApp(appKey),
+                  onHaptic: () => this.onHaptic(),
                 })
-                .clip(false)
-                .hitTestBehavior(HitTestMode.Transparent)
+                  .position({
+                    x: this.bodyWidth * 0.5,
+                    y: Math.max(0, this.bodyHeight - 22 - this.env.safeBottom),
+                  })
+                  .markAnchor({ x: '50%', y: '100%' })
               }
             }
           }
 
-          // Top bar floats over y=0 in landscape (with Transparent hitTest over empty right area)
+          // Top bar floats over y=0 in landscape with independent positioned left/right groups
           this.buildTopBar()
         }
         .width('100%')
@@ -2326,13 +3595,15 @@ export struct HubScreen {
       .height('100%')
       .padding({
         top: this.env.safeTop,
-        bottom: this.env.safeBottom,
         left: this.env.safeLeft,
         right: this.env.safeRight,
       })
 
       // 3. Root-level fling ghost pill (non-interactive)
       this.buildFlingGhost()
+
+      // 3b. Root-level fling drop feedback toast pill (non-interactive)
+      this.buildFlingToast()
 
       // 4. First-time fling gesture onboarding overlay
       HubFlingTutorialOverlay({

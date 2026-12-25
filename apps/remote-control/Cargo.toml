@@ -87,7 +87,7 @@ libc = "0.2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 egui-winit = { version = "0.35", default-features = false, features = ["clipboard", "links"], optional = true }
-ashpd = { version = "=0.14.3", default-features = false, features = ["tokio", "remote_desktop", "screencast", "clipboard"], optional = true }
+ashpd = { version = "=0.14.3", default-features = false, features = ["tokio", "remote_desktop", "screencast", "clipboard", "file_chooser"], optional = true }
 pipewire = { version = "=0.10.1", features = ["v0_3_65"], optional = true }
 reis = { version = "0.7", features = ["tokio"], optional = true }
 zbus = { version = "=6.6.0", default-features = false, features = ["tokio", "proxy"], optional = true }

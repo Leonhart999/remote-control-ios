@@ -2,6 +2,21 @@ import CoreGraphics
 import Foundation
 import XCTest
 
+// Simple fixtures number fingers in array order. Identity and staggered-lift tests use explicit IDs.
+private extension TrackpadGestureController {
+    @discardableResult
+    func onPointerUpdate(pressed: [CGPoint], nowMs: Int64) -> Bool {
+        update(pressed.enumerated().map { GestureContact(id: $0.offset, pos: $0.element) }, nowMs: nowMs)
+    }
+}
+
+private extension DirectGestureController {
+    @discardableResult
+    func onPointerUpdate(pressed: [CGPoint], nowMs: Int64) -> Bool {
+        update(pressed.enumerated().map { GestureContact(id: $0.offset, pos: $0.element) }, nowMs: nowMs)
+    }
+}
+
 private final class FakeTrackpadHost: TrackpadCallbacks {
     var cursorX: CGFloat = 0.5
     var cursorY: CGFloat = 0.5
@@ -51,6 +66,12 @@ private final class FakeTrackpadHost: TrackpadCallbacks {
         wheels.append((delta, horizontal))
     }
 
+    var holdRing = false
+    func clearHoldRing() { holdRing = false }
+    func onTrackpadHoldArmed() { holdRing = true }
+    func onPinchEnded() {}
+    func onScrollStart(anchor: CGPoint?) { XCTAssertNil(anchor) }
+    func onTwoFingerTap(anchor: CGPoint?) { XCTAssertNil(anchor); trackpadTwoFingerTap() }
     func onTapDragArmedHaptic() { tapDragHapticCount += 1 }
     func onTapHaptic() { tapHapticCount += 1 }
     func onLongPressRightBuzz() { buzzCount += 1 }
@@ -74,8 +95,8 @@ private final class FakeTrackpadHost: TrackpadCallbacks {
         scheduledDelayMs = nil
     }
 
-    func onScrollFling(vx: CGFloat, vy: CGFloat) {
-        flings.append(CGPoint(x: vx, y: vy))
+    func onScrollFling(velocity: CGFloat, horizontal: Bool, carry: WheelCarry) {
+        flings.append(horizontal ? CGPoint(x: velocity, y: 0) : CGPoint(x: 0, y: velocity))
     }
 
     func newController(touchSlop: CGFloat = 24, densityScale: CGFloat = 1) -> TrackpadGestureController {
@@ -83,7 +104,7 @@ private final class FakeTrackpadHost: TrackpadCallbacks {
             touchSlop: touchSlop,
             dragMicroSlopPx: 18,
             doubleTapMaxDistPx: 120,
-            pinchSlopPx: 54,
+            pinchSlopPx: 0,
             callbacks: self,
             densityScale: densityScale
         )
@@ -117,6 +138,19 @@ private final class FakeDirectHost: DirectCallbacks {
         events.append("wheel(\(delta),\(horizontal ? "H" : "V"))")
     }
 
+    var pans: [CGPoint] = []
+    var panFlings: [CGPoint] = []
+    var pinchEnds = 0
+    var zoom: CGFloat = 1
+    func zoomScale() -> CGFloat { zoom }
+    func onLocalPan(_ delta: CGPoint) { pans.append(delta) }
+    func onPanFling(_ velocity: CGPoint) { panFlings.append(velocity) }
+    func onDirectHoldArmed(_ pos: CGPoint) {}
+    func onDragHaptic() {}
+    func clearHoldRing() {}
+    func onPinchEnded() { pinchEnds += 1 }
+    func onScrollStart(anchor: CGPoint?) { onMouseTo(pos: anchor!) }
+    func onTwoFingerTap(anchor: CGPoint?) { directTwoFingerTap(at: anchor!) }
     func onDragStarted(pos: CGPoint) {
         dragActive = true
         events.append("dragStart")
@@ -141,14 +175,14 @@ private final class FakeDirectHost: DirectCallbacks {
     func onToggleKeyboard() { keyboardToggleCount += 1 }
 
     var flings: [CGPoint] = []
-    func onScrollFling(vx: CGFloat, vy: CGFloat) {
-        flings.append(CGPoint(x: vx, y: vy))
+    func onScrollFling(velocity: CGFloat, horizontal: Bool, carry: WheelCarry) {
+        flings.append(horizontal ? CGPoint(x: velocity, y: 0) : CGPoint(x: 0, y: velocity))
     }
 
     func newController(touchSlop: CGFloat = 24, densityScale: CGFloat = 1) -> DirectGestureController {
         DirectGestureController(
             touchSlop: touchSlop,
-            pinchSlopPx: 54,
+            pinchSlopPx: 0,
             callbacks: self,
             densityScale: densityScale
         )
@@ -156,7 +190,7 @@ private final class FakeDirectHost: DirectCallbacks {
 }
 
 final class TouchGestureLogicTests: XCTestCase {
-    func testTrackpadSingleTapFlushesAfter190ms() throws {
+    func testTrackpadSingleTapFlushesAfter180ms() throws {
         let host = FakeTrackpadHost()
         defer { withExtendedLifetime(host) {} }
         let ctrl = host.newController()
@@ -164,7 +198,7 @@ final class TouchGestureLogicTests: XCTestCase {
         ctrl.onFirstDown(pos: CGPoint(x: 500, y: 500), nowMs: 100)
         XCTAssertTrue(ctrl.onPointerUpdate(pressed: [], nowMs: 140))
         // Not sent yet — waiting for potential tap-2
-        XCTAssertEqual(host.events, ["rippleL"])
+        XCTAssertEqual(host.events, [])
         XCTAssertTrue(ctrl.hasPendingTap())
         XCTAssertEqual(host.scheduledDelayMs, trackpadDoubleTapWindowMs)
 
@@ -183,7 +217,7 @@ final class TouchGestureLogicTests: XCTestCase {
         ctrl.onPointerUpdate(pressed: [], nowMs: 140)
         XCTAssertTrue(ctrl.hasPendingTap())
 
-        // Touch down 300px away within 190ms: flushes tap-1 immediately and starts a fresh Pending
+        // Touch down 300px away within 180ms: flushes tap-1 immediately and starts a fresh Pending
         ctrl.onFirstDown(pos: CGPoint(x: 800, y: 500), nowMs: 200)
         XCTAssertFalse(ctrl.hasPendingTap())
         XCTAssertEqual(ctrl.mode, .pending)
@@ -199,21 +233,20 @@ final class TouchGestureLogicTests: XCTestCase {
         // Tap 1: down & up (held back)
         ctrl.onFirstDown(pos: CGPoint(x: 500, y: 500), nowMs: 100)
         ctrl.onPointerUpdate(pressed: [], nowMs: 140)
-        XCTAssertEqual(host.events, ["rippleL"])
+        XCTAssertEqual(host.events, [])
 
-        // Tap 2 down within 190ms: sends ONLY the 1st LeftDown (no double-click yet)
+        // Tap 2 down within 180ms: sends ONLY the 1st LeftDown (no double-click yet)
         ctrl.onFirstDown(pos: CGPoint(x: 506, y: 502), nowMs: 240)
         XCTAssertEqual(ctrl.mode, .tapDragArmed)
         XCTAssertTrue(ctrl.leftButtonDown)
         XCTAssertNil(ctrl.longPressRemainingMs(nowMs: 240))
         XCTAssertEqual(host.tapDragHapticCount, 1)
-        XCTAssertEqual(host.events, ["rippleL", "move(0.50,0.50)", "L:down"])
+        XCTAssertEqual(host.events, ["move(0.50,0.50)", "L:down"])
 
         // Tap 2 lifts quickly without moving past dragMicroSlopPx -> completes double-click ON LIFT
         XCTAssertTrue(ctrl.onPointerUpdate(pressed: [], nowMs: 310))
         XCTAssertFalse(ctrl.leftButtonDown)
         let expected: [String] = [
-            "rippleL",
             "move(0.50,0.50)",
             "L:down",
             "L:up",
@@ -272,51 +305,46 @@ final class TouchGestureLogicTests: XCTestCase {
         XCTAssertEqual(host.events.filter { $0 == "L:up" }.count, 1)
     }
 
-    func testTrackpadLongPressIsStrictlyRightClickNeverDrag() {
+    func testTrackpadHoldArmsAt380AndRightClicksOnlyOnLift() {
         let host = FakeTrackpadHost()
         defer { withExtendedLifetime(host) {} }
         let ctrl = host.newController()
-
-        XCTAssertEqual(gestureLongPressMs, 260)
-        ctrl.onFirstDown(pos: CGPoint(x: 500, y: 500), nowMs: 100)
-        XCTAssertEqual(ctrl.longPressRemainingMs(nowMs: 100), gestureLongPressMs)
+        ctrl.onFirstDown(pos: .zero, nowMs: 100)
+        XCTAssertEqual(ctrl.longPressRemainingMs(nowMs: 479), 1)
         ctrl.onLongPressTimeout()
-
-        // 1.3.7: Right-click fires immediately on timeout so context menus open without waiting for lift.
+        XCTAssertTrue(host.holdRing)
         XCTAssertEqual(ctrl.mode, .longPressed)
-        XCTAssertFalse(ctrl.leftButtonDown)
         XCTAssertEqual(host.buzzCount, 1)
+        XCTAssertTrue(host.events.isEmpty)
+        XCTAssertTrue(ctrl.onPointerUpdate(pressed: [], nowMs: 500))
+        XCTAssertFalse(host.holdRing)
         XCTAssertEqual(host.events, ["rippleR", "move(0.50,0.50)", "R:down", "R:up", "relMod"])
 
-        // Moving finger after long-press must NOT start left-drag
-        ctrl.onPointerUpdate(pressed: [CGPoint(x: 620, y: 560)], nowMs: 500)
-        XCTAssertEqual(ctrl.mode, .longPressed)
-        XCTAssertFalse(ctrl.leftButtonDown)
-        XCTAssertEqual(host.events.filter { $0.hasPrefix("L:") }.count, 0)
-
-        // Lifting is a clean no-op (no duplicate right-click)
-        XCTAssertTrue(ctrl.onPointerUpdate(pressed: [], nowMs: 550))
-        XCTAssertEqual(host.events, ["rippleR", "move(0.50,0.50)", "R:down", "R:up", "relMod"])
+        host.events.removeAll()
+        ctrl.onFirstDown(pos: .zero, nowMs: 1000)
+        ctrl.onLongPressTimeout()
+        ctrl.onPointerUpdate(pressed: [CGPoint(x: 25, y: 0)], nowMs: 1400)
+        XCTAssertEqual(ctrl.mode, .trackpadMove)
+        XCTAssertFalse(host.holdRing)
+        ctrl.onPointerUpdate(pressed: [], nowMs: 1410)
+        XCTAssertFalse(host.events.contains("R:down"))
+        XCTAssertFalse(host.events.contains("L:down"))
     }
 
-    func testTrackpadLongPressIgnoresSecondFingerWithoutDuplicateRightClick() {
+    func testSecondFingerAfterTrackpadHoldCanScrollWithoutRightClick() {
         let host = FakeTrackpadHost()
         defer { withExtendedLifetime(host) {} }
         let ctrl = host.newController()
-
         ctrl.onFirstDown(pos: CGPoint(x: 500, y: 500), nowMs: 100)
         ctrl.onLongPressTimeout()
-        XCTAssertEqual(ctrl.mode, .longPressed)
-        XCTAssertEqual(host.events.filter { $0 == "R:down" }.count, 1)
-
-        // Once right-click has already fired on timeout, a second finger is ignored (no scroll, no second right-click)
-        ctrl.onPointerUpdate(pressed: [CGPoint(x: 500, y: 500), CGPoint(x: 600, y: 500)], nowMs: 480)
-        XCTAssertEqual(ctrl.mode, .longPressed)
+        ctrl.onPointerUpdate(pressed: [CGPoint(x: 500, y: 500), CGPoint(x: 600, y: 500)], nowMs: 490)
+        XCTAssertEqual(ctrl.mode, .twoPending)
+        XCTAssertFalse(host.holdRing)
         ctrl.onPointerUpdate(pressed: [CGPoint(x: 500, y: 600), CGPoint(x: 600, y: 600)], nowMs: 540)
-        XCTAssertEqual(ctrl.mode, .longPressed)
+        XCTAssertEqual(ctrl.mode, .twoScroll)
         XCTAssertTrue(ctrl.onPointerUpdate(pressed: [], nowMs: 600))
-        XCTAssertEqual(host.events.filter { $0 == "R:down" }.count, 1)
-        XCTAssertTrue(host.wheels.isEmpty)
+        XCTAssertFalse(host.events.contains("R:down"))
+        XCTAssertFalse(host.wheels.isEmpty)
         XCTAssertEqual(host.pinchPanCount, 0)
     }
 
@@ -450,54 +478,46 @@ final class TouchGestureLogicTests: XCTestCase {
         XCTAssertEqual(host.events, ["rippleL", "to(320,440)", "L:down", "L:up", "relMod"])
     }
 
-    func testDirectSingleFingerImmediateDragNeedsNoLongPress() {
+    func testDirectSwipeWithoutHoldOnlyPansAndFlingsLocally() {
         let host = FakeDirectHost()
         defer { withExtendedLifetime(host) {} }
+        host.zoom = 2
         let ctrl = host.newController()
-
         ctrl.onFirstDown(pos: CGPoint(x: 300, y: 400), nowMs: 100)
-        // Move immediately at +20ms (> 24px touchSlop) -> immediate left-button drag!
         ctrl.onPointerUpdate(pressed: [CGPoint(x: 340, y: 400)], nowMs: 120)
-        XCTAssertEqual(ctrl.mode, .drag)
-        XCTAssertTrue(ctrl.leftButtonDown)
-        XCTAssertTrue(host.dragActive)
-
+        XCTAssertEqual(ctrl.mode, .pan)
+        XCTAssertFalse(ctrl.leftButtonDown)
         ctrl.onPointerUpdate(pressed: [CGPoint(x: 500, y: 420)], nowMs: 180)
         XCTAssertTrue(ctrl.onPointerUpdate(pressed: [], nowMs: 220))
-        XCTAssertFalse(ctrl.leftButtonDown)
-        XCTAssertFalse(host.dragActive)
-        let expected: [String] = [
-            "to(300,400)",
-            "L:down",
-            "to(340,400)",
-            "dragStart",
-            "to(500,420)",
-            "dragMove",
-            "to(500,420)",
-            "L:up",
-            "dragEnd",
-            "relMod",
-        ]
-        XCTAssertEqual(host.events, expected)
+        XCTAssertEqual(host.pans, [CGPoint(x: 40, y: 0), CGPoint(x: 160, y: 20)])
+        XCTAssertEqual(host.panFlings.count, 1)
+        XCTAssertTrue(host.events.isEmpty)
     }
 
-    func testDirectLongPressIsStrictlyRightClickNeverDrag() {
+    func testDirectHoldArmsAt300AndCrossing10StartsAnAnchoredDrag() {
         let host = FakeDirectHost()
         defer { withExtendedLifetime(host) {} }
         let ctrl = host.newController()
-
-        ctrl.onFirstDown(pos: CGPoint(x: 300, y: 400), nowMs: 100)
+        let pos = CGPoint(x: 300, y: 400)
+        ctrl.onFirstDown(pos: pos, nowMs: 100)
+        XCTAssertEqual(ctrl.longPressRemainingMs(nowMs: 399), 1)
         ctrl.onLongPressTimeout()
         XCTAssertEqual(ctrl.mode, .hold)
         XCTAssertEqual(host.buzzCount, 1)
-
-        // Move after hold -> ignored, never switches to left-drag
-        ctrl.onPointerUpdate(pressed: [CGPoint(x: 450, y: 400)], nowMs: 500)
-        XCTAssertEqual(ctrl.mode, .hold)
+        ctrl.onPointerUpdate(pressed: [CGPoint(x: 309, y: 400)], nowMs: 420)
         XCTAssertFalse(ctrl.leftButtonDown)
-
-        XCTAssertTrue(ctrl.onPointerUpdate(pressed: [], nowMs: 540))
+        ctrl.onPointerUpdate(pressed: [], nowMs: 430)
         XCTAssertEqual(host.events, ["rippleR", "to(300,400)", "R:down", "R:up", "relMod"])
+        host.events.removeAll()
+        ctrl.onFirstDown(pos: pos, nowMs: 600)
+        ctrl.onLongPressTimeout()
+        ctrl.onPointerUpdate(pressed: [CGPoint(x: 310, y: 400)], nowMs: 920)
+        XCTAssertEqual(ctrl.mode, .drag)
+        XCTAssertTrue(ctrl.leftButtonDown)
+        ctrl.onPointerUpdate(pressed: [CGPoint(x: 340, y: 420)], nowMs: 940)
+        ctrl.onPointerUpdate(pressed: [], nowMs: 960)
+        XCTAssertEqual(host.events, ["to(300,400)", "L:down", "to(310,400)", "dragStart",
+                                    "to(340,420)", "dragMove", "to(340,420)", "L:up", "dragEnd", "relMod"])
     }
 
     func testDirectTwoFingerTapFiresRightClickAtMidpoint() {
@@ -637,7 +657,7 @@ final class TouchGestureLogicTests: XCTestCase {
         ctrl.onGestureFinally()
         XCTAssertEqual(ctrl.mode, .done)
         XCTAssertFalse(ctrl.leftButtonDown)
-        XCTAssertEqual(host.events, ["rippleL", "move(0.50,0.50)", "L:down", "L:up"])
+        XCTAssertEqual(host.events, ["move(0.50,0.50)", "L:down", "L:up", "relMod"])
         XCTAssertEqual(host.events.filter { $0.hasPrefix("R:") }.count, 0)
     }
 
@@ -655,7 +675,7 @@ final class TouchGestureLogicTests: XCTestCase {
         ctrl.onGestureFinally()
         XCTAssertEqual(ctrl.mode, .done)
         XCTAssertFalse(ctrl.leftButtonDown)
-        XCTAssertEqual(host.events.last, "L:up")
+        XCTAssertEqual(Array(host.events.suffix(2)), ["L:up", "relMod"])
         XCTAssertEqual(host.events.filter { $0 == "L:down" }.count, 1)
         XCTAssertEqual(host.events.filter { $0 == "L:up" }.count, 1)
 
@@ -736,7 +756,7 @@ final class TouchGestureLogicTests: XCTestCase {
         host.hostCursor = CGPoint(x: 0.75, y: 0.25)
         ctrl.onFirstDown(pos: CGPoint(x: 504, y: 502), nowMs: 240)
         XCTAssertEqual(ctrl.mode, .tapDragArmed)
-        XCTAssertEqual(host.events, ["rippleL", "move(0.75,0.25)", "L:down"])
+        XCTAssertEqual(host.events, ["move(0.75,0.25)", "L:down"])
     }
 
     func testTrackpadStalePendingTapTokenSendsNothing() throws {
@@ -751,7 +771,7 @@ final class TouchGestureLogicTests: XCTestCase {
         // A timer from another tap: ignored, the tap still waits.
         ctrl.onPendingTapTimeout(token: token &+ 1)
         XCTAssertTrue(ctrl.hasPendingTap())
-        XCTAssertEqual(host.events, ["rippleL"])
+        XCTAssertEqual(host.events, [])
 
         // The tap went out already (a far touch flushed it): its own timer fires late.
         ctrl.onFirstDown(pos: CGPoint(x: 900, y: 500), nowMs: 200)
@@ -773,7 +793,7 @@ final class TouchGestureLogicTests: XCTestCase {
         ctrl.cancelPendingTap()
         XCTAssertNil(host.scheduledToken)
         ctrl.onPendingTapTimeout(token: token)
-        XCTAssertEqual(host.events, ["rippleL"])
+        XCTAssertEqual(host.events, [])
     }
 
     func testDirectGestureFinallyReleasesDrag() {
@@ -782,7 +802,8 @@ final class TouchGestureLogicTests: XCTestCase {
         let ctrl = host.newController()
 
         ctrl.onFirstDown(pos: CGPoint(x: 300, y: 400), nowMs: 100)
-        ctrl.onPointerUpdate(pressed: [CGPoint(x: 340, y: 400)], nowMs: 120)
+        ctrl.onLongPressTimeout()
+        ctrl.onPointerUpdate(pressed: [CGPoint(x: 340, y: 400)], nowMs: 420)
         XCTAssertEqual(ctrl.mode, .drag)
         XCTAssertTrue(host.dragActive)
 
@@ -790,8 +811,8 @@ final class TouchGestureLogicTests: XCTestCase {
         XCTAssertEqual(ctrl.mode, .done)
         XCTAssertFalse(ctrl.leftButtonDown)
         XCTAssertFalse(host.dragActive)
-        XCTAssertEqual(Array(host.events.suffix(2)), ["L:up", "dragEnd"])
-        XCTAssertEqual(host.events.filter { $0 == "relMod" }.count, 0)
+        XCTAssertEqual(Array(host.events.suffix(3)), ["L:up", "dragEnd", "relMod"])
+        XCTAssertEqual(host.events.filter { $0 == "relMod" }.count, 1)
 
         let count = host.events.count
         ctrl.onGestureFinally()
@@ -809,7 +830,7 @@ final class TouchGestureLogicTests: XCTestCase {
         ctrl.onGestureFinally()
         XCTAssertEqual(ctrl.mode, .done)
         // Only the hold feedback; a cancelled hold never right-clicks.
-        XCTAssertEqual(host.events, ["rippleR"])
+        XCTAssertEqual(host.events, [])
     }
 
     func testDirectThreeFingerTapTogglesKeyboard() {
@@ -840,13 +861,14 @@ final class TouchGestureLogicTests: XCTestCase {
         let ctrl = host.newController()
 
         ctrl.onFirstDown(pos: CGPoint(x: 300, y: 400), nowMs: 100)
-        ctrl.onPointerUpdate(pressed: [CGPoint(x: 340, y: 400)], nowMs: 120)
+        ctrl.onLongPressTimeout()
+        ctrl.onPointerUpdate(pressed: [CGPoint(x: 340, y: 400)], nowMs: 420)
         XCTAssertTrue(ctrl.leftButtonDown)
         let three = [CGPoint(x: 340, y: 400), CGPoint(x: 400, y: 400), CGPoint(x: 460, y: 400)]
-        ctrl.onPointerUpdate(pressed: three, nowMs: 140)
+        ctrl.onPointerUpdate(pressed: three, nowMs: 440)
         XCTAssertFalse(ctrl.leftButtonDown)
         XCTAssertEqual(host.events.filter { $0 == "L:up" }.count, 1)
-        XCTAssertTrue(ctrl.onPointerUpdate(pressed: [], nowMs: 200))
+        XCTAssertTrue(ctrl.onPointerUpdate(pressed: [], nowMs: 480))
         XCTAssertEqual(host.events.filter { $0 == "L:up" }.count, 1)
     }
 
@@ -877,7 +899,7 @@ final class TouchGestureLogicTests: XCTestCase {
         XCTAssertEqual(host.events, ["rippleL", "to(300,400)", "L:down", "L:up", "relMod"])
     }
 
-    func testDirectDoubleTapThenDragStartsFromAnchoredTarget() {
+    func testDirectDoubleTapThenSwipePansFromSecondDown() {
         let host = FakeDirectHost()
         defer { withExtendedLifetime(host) {} }
         let ctrl = host.newController(touchSlop: 8, densityScale: 1)
@@ -890,23 +912,19 @@ final class TouchGestureLogicTests: XCTestCase {
         // Tap 2 lands at (315, 405) within double-tap window/radius, then drags past boosted slop (14pt) to (360, 420)
         ctrl.onFirstDown(pos: CGPoint(x: 315, y: 405), nowMs: 240)
         ctrl.onPointerUpdate(pressed: [CGPoint(x: 360, y: 420)], nowMs: 270)
-        XCTAssertEqual(ctrl.mode, .drag)
-        XCTAssertTrue(ctrl.leftButtonDown)
+        XCTAssertEqual(ctrl.mode, .pan)
+        XCTAssertFalse(ctrl.leftButtonDown)
         XCTAssertTrue(ctrl.onPointerUpdate(pressed: [], nowMs: 310))
-        // L:down must engage at the anchored target (300, 400) before dragging to (360, 420)
-        XCTAssertEqual(host.events.prefix(4), ["to(300,400)", "L:down", "to(360,420)", "dragStart"])
+        XCTAssertEqual(host.pans, [CGPoint(x: 45, y: 15)])
+        XCTAssertTrue(host.events.isEmpty)
     }
 
-    func testTwoFingerScrollReversalHasZeroDeadZoneLag() {
-        let emitter = TwoFingerScrollEmitter(densityScale: 1)
-        var wheels: [Int] = []
-        // Scroll down +4pt (+18 units, just under the 20-unit threshold)
-        emitter.feed(dx: 0, dy: 4, nowMs: 100) { delta, _ in wheels.append(delta) }
-        XCTAssertTrue(wheels.isEmpty)
-
-        // Reverse direction by -5pt (-22.5 units): opposing residual (+18) is cleared immediately so -22 emits right away
-        emitter.feed(dx: 0, dy: -5, nowMs: 116) { delta, _ in wheels.append(delta) }
-        XCTAssertEqual(wheels, [-22])
+    func testWheelCarryThresholdAndDirectionReversal() {
+        let carry = WheelCarry()
+        XCTAssertEqual(carry.add(11.75), 0)
+        XCTAssertEqual(carry.add(0.5), 12)
+        XCTAssertEqual(carry.add(-12), 0)
+        XCTAssertEqual(carry.add(-0.5), -12)
     }
 
     func testTwoFingerScrollFlingEmitsOnFastLiftAndSupportsStaggeredLift() {
@@ -926,18 +944,18 @@ final class TouchGestureLogicTests: XCTestCase {
         XCTAssertLessThan(host.flings[0].y, -1.0)
     }
 
-    func testScrollMomentumEngineDecaysAndStopsCleanly() {
-        let engine = ScrollMomentumEngine(densityScale: 1)
-        engine.start(vx: 0, vy: -2.0)
-        XCTAssertTrue(engine.isActive)
-        var totalWheel = 0
-        var ticks = 0
-        while engine.step(dtMs: 16, sendWheel: { delta, _ in totalWheel += delta }) {
+    func testScrollDecayIntegratesVelocityUntilStopThreshold() {
+        var motion = GestureDecay(velocity: -2000, stopSpeed: 40)
+        let carry = WheelCarry()
+        var total = 0, ticks = 0
+        while let delta = motion.step(seconds: 0.016) {
+            total += carry.add(delta)
             ticks += 1
             XCTAssertLessThan(ticks, 200)
         }
-        XCTAssertFalse(engine.isActive)
-        XCTAssertLessThan(totalWheel, -100)
+        XCTAssertEqual(ticks, 31)
+        XCTAssertLessThanOrEqual(abs(total + 245), 12)
+        XCTAssertNil(motion.step(seconds: 0.016))
     }
 
     func testSecondFingerAfterActiveOneFingerMoveOrDragDoesNotFireTwoFingerRightClick() {
@@ -947,7 +965,7 @@ final class TouchGestureLogicTests: XCTestCase {
 
         ctrl.onFirstDown(pos: CGPoint(x: 200, y: 400), nowMs: 100)
         ctrl.onPointerUpdate(pressed: [CGPoint(x: 260, y: 400)], nowMs: 300)
-        XCTAssertEqual(ctrl.mode, .drag)
+        XCTAssertEqual(ctrl.mode, .pan)
         // Second finger brushes the screen at 500ms and both lift at 560ms without scrolling
         ctrl.onPointerUpdate(pressed: [CGPoint(x: 260, y: 400), CGPoint(x: 320, y: 400)], nowMs: 500)
         XCTAssertTrue(ctrl.onPointerUpdate(pressed: [], nowMs: 560))
@@ -1040,6 +1058,153 @@ final class TouchGestureLogicTests: XCTestCase {
         XCTAssertTrue(ctrl.onPointerUpdate(pressed: [], nowMs: 240))
         XCTAssertEqual(host.events, ["rippleL", "to(195,520)", "L:down", "L:up", "relMod"])
         XCTAssertEqual(host.tapHapticCount, 1)
+    }
+
+    func testTouchIDsNotIndicesSurviveReorderAndRejectReplacementChord() {
+        let host = FakeTrackpadHost()
+        defer { withExtendedLifetime(host) {} }
+        let ctrl = host.newController(touchSlop: 8)
+        func p(_ id: Int, _ x: Int, _ y: Int = 0) -> GestureContact {
+            GestureContact(id: id, pos: CGPoint(x: x, y: y))
+        }
+        ctrl.onFirstDown(pos: .zero, nowMs: 0, id: 7)
+        ctrl.update([p(7, 0), p(41, 60)], nowMs: 5)
+        ctrl.update([p(41, 60, 25), p(7, 0, 25)], nowMs: 30)
+        XCTAssertEqual(ctrl.mode, .twoScroll)
+        XCTAssertEqual(host.wheels.count, 1)
+        XCTAssertFalse(host.wheels[0].horizontal)
+        ctrl.update([], nowMs: 180)
+        ctrl.onFirstDown(pos: .zero, nowMs: 400, id: 7)
+        ctrl.update([p(7, 0), p(41, 60), p(20, 100)], nowMs: 410)
+        ctrl.update([p(7, 0), p(41, 60), p(11, 100)], nowMs: 420)
+        ctrl.update([], nowMs: 450)
+        XCTAssertEqual(host.keyboardToggleCount, 0)
+        XCTAssertFalse(host.events.contains("R:down"))
+    }
+
+    func testEarlySmallScrollCanBecomePinchThenHandoffConsumesDeadZone() {
+        let host = FakeDirectHost()
+        defer { withExtendedLifetime(host) {} }
+        host.zoom = 2
+        let ctrl = host.newController(touchSlop: 8)
+        func p(_ id: Int, _ x: Int, _ y: Int) -> GestureContact {
+            GestureContact(id: id, pos: CGPoint(x: x, y: y))
+        }
+        ctrl.onFirstDown(pos: .zero, nowMs: 0, id: 7)
+        ctrl.update([p(7, 0, 0), p(41, 60, 0)], nowMs: 10)
+        ctrl.update([p(7, 0, 8), p(41, 60, 8)], nowMs: 70)
+        XCTAssertEqual(ctrl.mode, .twoScroll)
+        XCTAssertEqual(host.wheels.map { $0.delta }, [24])
+        ctrl.update([p(41, 75, 0), p(7, -15, 0)], nowMs: 90)
+        XCTAssertEqual(ctrl.mode, .twoPinch)
+        XCTAssertEqual(host.pinchPanCount, 0, "conversion frame only rebases")
+        ctrl.update([p(7, -19, 0), p(41, 79, 0)], nowMs: 100)
+        XCTAssertEqual(host.pinchPanCount, 1)
+        ctrl.update([p(41, 79, 0)], nowMs: 110)
+        ctrl.update([p(41, 88, 0)], nowMs: 120)
+        XCTAssertEqual(ctrl.mode, .pan)
+        XCTAssertTrue(host.pans.isEmpty)
+        ctrl.update([p(41, 92, 3)], nowMs: 130)
+        XCTAssertEqual(host.pans, [CGPoint(x: 4, y: 3)])
+        ctrl.update([p(41, 92, 3), p(50, 130, 3)], nowMs: 140)
+        XCTAssertEqual(ctrl.mode, .twoPinch)
+        ctrl.update([], nowMs: 160)
+        XCTAssertEqual(host.pinchEnds, 1)
+        XCTAssertEqual(host.wheels.count, 1)
+    }
+
+    func testStickyWheelAxisRequires28PointsOfCrossTravel() {
+        let host = FakeTrackpadHost()
+        defer { withExtendedLifetime(host) {} }
+        let ctrl = host.newController(touchSlop: 8)
+        func pair(_ x: Int, _ y: Int) -> [CGPoint] {
+            [CGPoint(x: x, y: y), CGPoint(x: x + 100, y: y)]
+        }
+        ctrl.onFirstDown(pos: .zero, nowMs: 0)
+        ctrl.onPointerUpdate(pressed: pair(0, 0), nowMs: 1)
+        ctrl.onPointerUpdate(pressed: pair(0, 20), nowMs: 21)
+        ctrl.onPointerUpdate(pressed: pair(20, 20), nowMs: 41)
+        XCTAssertEqual(host.wheels.map { $0.horizontal }, [false])
+        ctrl.onPointerUpdate(pressed: pair(28, 20), nowMs: 61)
+        XCTAssertEqual(host.wheels.map { $0.horizontal }, [false, true])
+        XCTAssertLessThan(host.wheels[1].delta, 0)
+    }
+
+    func testLetterboxNewFingerKeepsEntireDirectSequenceLocal() {
+        let host = FakeDirectHost()
+        defer { withExtendedLifetime(host) {} }
+        let ctrl = host.newController(touchSlop: 8)
+        ctrl.onFirstDown(pos: .zero, nowMs: 0, onVideo: false)
+        XCTAssertNil(ctrl.longPressRemainingMs(nowMs: 0))
+        ctrl.onLongPressTimeout()
+        XCTAssertEqual(ctrl.mode, .pending)
+        ctrl.update([], nowMs: 400)
+        XCTAssertTrue(host.events.isEmpty)
+        ctrl.onFirstDown(pos: .zero, nowMs: 500)
+        ctrl.update([GestureContact(id: 0, pos: .zero), GestureContact(id: 1, pos: CGPoint(x: 40, y: 0))],
+                    nowMs: 510, onVideo: false)
+        ctrl.update([GestureContact(id: 0, pos: CGPoint(x: 0, y: 20)), GestureContact(id: 1, pos: CGPoint(x: 40, y: 20))], nowMs: 540)
+        ctrl.update([], nowMs: 560)
+        XCTAssertTrue(host.wheels.isEmpty)
+        XCTAssertTrue(host.events.isEmpty)
+        XCTAssertEqual(host.pinchPanCount, 1)
+    }
+
+    func testFinalLiftTravelCancelsDeferredClickAndSecondTapExpansion() {
+        let host = FakeTrackpadHost()
+        defer { withExtendedLifetime(host) {} }
+        let ctrl = host.newController(touchSlop: 8)
+        ctrl.onFirstDown(pos: .zero, nowMs: 20)
+        ctrl.onLift(GestureContact(id: 0, pos: CGPoint(x: 9, y: 0)))
+        ctrl.update([], nowMs: 60)
+        XCTAssertFalse(ctrl.hasPendingTap())
+        ctrl.onFirstDown(pos: .zero, nowMs: 100)
+        ctrl.update([], nowMs: 120)
+        ctrl.onFirstDown(pos: .zero, nowMs: 300)
+        XCTAssertEqual(ctrl.mode, .tapDragArmed)
+        ctrl.onLift(GestureContact(id: 0, pos: CGPoint(x: 19, y: 0)))
+        ctrl.update([], nowMs: 330)
+        XCTAssertEqual(host.events, ["move(0.50,0.50)", "L:down", "L:up", "relMod"])
+    }
+
+    func testNativeTapRequiresShortSingleContactTravelInScreenPoints() {
+        let candidate = NativeTapCandidate(id: 7, origin: .zero, downMs: 10, imeEpoch: 4)
+        XCTAssertTrue(candidate.acceptsLift(CGPoint(x: 8, y: 0), ms: 309, slop: 8))
+        XCTAssertFalse(candidate.acceptsLift(.zero, ms: 310, slop: 8))
+        XCTAssertFalse(candidate.acceptsLift(.zero, ms: 9, slop: 8))
+        XCTAssertFalse(candidate.staysWithinSlop(CGPoint(x: 6, y: 6), slop: 8))
+        XCTAssertFalse(candidate.acceptsLift(CGPoint(x: 6, y: 6), ms: 20, slop: 8))
+    }
+
+    func testNativeWireQuantizationAndHoldBoundary() throws {
+        var frame = NativeTouchFrame<Int>()
+        func point(_ units: CGFloat) -> CGPoint {
+            NativeTouchFrame<Int>.wirePoint(CGPoint(x: units / 65535, y: 0))
+        }
+        let down = point(100.9)
+        XCTAssertEqual((down.x * 65535).rounded(), 100)
+        _ = frame.update([(3, down)], phase: .down)
+        XCTAssertEqual(try XCTUnwrap(frame.update([(3, point(280.9))], phase: .move)).first?.point, down)
+        XCTAssertNil(frame.finalMove([(3, point(280.9))]))
+        let move = try XCTUnwrap(frame.finalMove([(3, point(281.1))]))
+        XCTAssertFalse(frame.holding)
+        XCTAssertEqual(move.first?.point, point(281.1))
+        XCTAssertEqual(frame.update([(3, point(281.1))], phase: .up)?.first?.phase, .up)
+    }
+
+    func testMappingAdmitsVideoEdgesAndPinchKeepsAnchorAcrossImeLift() {
+        let size = CGSize(width: 200, height: 200), stream = CGSize(width: 200, height: 100)
+        func map(_ y: CGFloat, clamp: Bool) -> CGPoint? {
+            ViewMapping.screenToStream(CGPoint(x: 200, y: y), container: size, stream: stream,
+                                       scale: 1, pan: .zero, clamp: clamp)
+        }
+        XCTAssertNil(map(151, clamp: false))
+        XCTAssertEqual(map(150, clamp: false), CGPoint(x: 1, y: 1))
+        XCTAssertEqual(map(151, clamp: true), CGPoint(x: 1, y: 1))
+        let anchor = CGPoint(x: 100, y: 100)
+        let pan = ViewMapping.pinchPan(currentPan: .zero, scale: 2, newScale: 2,
+            centroid: anchor, prevCentroid: anchor, container: size, stream: size, previousLift: -10, lift: -25)
+        XCTAssertEqual(pan, CGPoint(x: 0, y: 15))
     }
 
     func testDirectTapHapticFiresOnceOnConfirmedTapAndNotOnDragOrHold() {

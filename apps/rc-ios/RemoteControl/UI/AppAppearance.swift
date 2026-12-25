@@ -35,48 +35,65 @@ enum AppAppearance: String {
     }
 }
 
-/// Global glass translucency (0 = richer/more opaque, 50 = default baseline, 100 = clearer).
+/// Global glass translucency (0 = richer/more opaque, 50 = scaling baseline, 100 = clearer; default = 37).
 enum GlassTranslucency {
     static let storageKey = "glassTranslucency"
-    static let defaultValue: Double = 50
+    static let scaleBaseline: Double = 50
+    static let defaultValue: Double = 37
 
     static func clamped(_ value: Double) -> Double {
         min(max(value, 0), 100)
     }
 
-    /// Extra surface tint opacity when translucency drops below the 50% baseline (0 at 50..100, up to 0.42 at 0).
+    /// Scales a glass overlay alpha from user translucency (0..100), anchored at `scaleBaseline` (50).
+    /// 50 preserves `baseAlpha` verbatim; lower values interpolate up to `maxAlpha`;
+    /// higher values reduce opacity down to `baseAlpha * minFactor`.
+    static func scaleOverlayAlpha(
+        _ baseAlpha: Double,
+        translucency: Double,
+        maxAlpha: Double = 1.0,
+        minFactor: Double = 0.28
+    ) -> Double {
+        let t = clamped(translucency)
+        if t == scaleBaseline { return baseAlpha }
+        if t < scaleBaseline {
+            let k = (scaleBaseline - t) / scaleBaseline
+            return min(max(baseAlpha + (maxAlpha - baseAlpha) * k, 0), maxAlpha)
+        }
+        let k = (t - scaleBaseline) / (100 - scaleBaseline)
+        return min(max(baseAlpha * (1.0 - (1.0 - minFactor) * k), 0), maxAlpha)
+    }
+
+    /// Extra surface tint opacity when translucency drops below the 50% baseline (0 at 50..100, up to 1.0 at 0).
     static func opaqueBoost(for translucency: Double) -> Double {
         let t = clamped(translucency)
-        guard t < defaultValue else { return 0 }
-        return ((defaultValue - t) / defaultValue) * 0.42
+        guard t < scaleBaseline else { return 0 }
+        return (scaleBaseline - t) / scaleBaseline
     }
 
-    /// Material opacity for pre-iOS 26 fallback (1.0 at 0..50, down to 0.55 at 100 so text stays legible).
-    static func materialOpacity(for translucency: Double) -> Double {
-        let t = clamped(translucency)
-        guard t > defaultValue else { return 1.0 }
-        return 1.0 - ((t - defaultValue) / (100 - defaultValue)) * 0.45
-    }
-
-    /// Scales an explicit tint color opacity (0.55 baseline at 50, up to 0.78 at 0, down to 0.30 at 100).
+    /// Scales an explicit tint color opacity (0.55 baseline at 50, up to 1.0 at 0, down to 0.30 at 100).
     static func tintOpacity(for translucency: Double) -> Double {
         let t = clamped(translucency)
-        if t == defaultValue { return 0.55 }
-        if t < defaultValue {
-            return 0.55 + ((defaultValue - t) / defaultValue) * 0.23
+        if t == scaleBaseline { return 0.55 }
+        if t < scaleBaseline {
+            return 0.55 + ((scaleBaseline - t) / scaleBaseline) * 0.45
         }
-        return 0.55 - ((t - defaultValue) / (100 - defaultValue)) * 0.25
+        return 0.55 - ((t - scaleBaseline) / (100 - scaleBaseline)) * 0.25
+    }
+}
+
+/// Global glass blur intensity (0 = crystal clear / no frost, 50 = scaling baseline, 100 = heavy frost; default = 25).
+enum GlassBlur {
+    static let storageKey = "glass_blur"
+    static let scaleBaseline: Double = 50
+    static let defaultValue: Double = 25
+
+    static func clamped(_ value: Double) -> Double {
+        min(max(value, 0), 100)
     }
 
-    /// Tint passed to iOS 26 `Glass.regular.tint(...)`: preserves `base` at 50%, deepens below 50%, lightens above 50%.
-    static func glassTint(base: Color?, translucency: Double) -> Color? {
-        let t = clamped(translucency)
-        if t == defaultValue { return base }
-        if let base {
-            return base.opacity(tintOpacity(for: t) / 0.55)
-        }
-        let boost = opaqueBoost(for: t)
-        return boost > 0 ? Theme.Colors.surface.opacity(boost) : nil
+    static func fraction(for blur: Double) -> CGFloat {
+        CGFloat(clamped(blur) / 100 * 0.85)
     }
 }
 

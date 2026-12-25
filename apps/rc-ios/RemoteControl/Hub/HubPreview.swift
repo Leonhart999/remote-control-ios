@@ -5,20 +5,28 @@ import UIKit
 /// active (fullscreen takes ownership when it shows), fitted into the frame with the picture's aspect.
 final class HubPreviewView: UIView {
     var streamSize = CGSize(width: 1920, height: 1080) { didSet { if streamSize != oldValue { setNeedsLayout() } } }
-    var outerRadius: CGFloat = 12 { didSet { if outerRadius != oldValue { setNeedsLayout() } } }
+    var outerRadius: CGFloat = HubLayout.tvRadius { didSet { if outerRadius != oldValue { setNeedsLayout() } } }
     var isActive = false
     private let video: VideoPipeline
     private weak var model: AppModel?
+    private let stageShadowLayer = CALayer()
     private let stageBorderLayer = CALayer()
 
     init(video: VideoPipeline, model: AppModel) {
         self.video = video
         self.model = model
         super.init(frame: .zero)
-        backgroundColor = UIColor(red: 0.055, green: 0.059, blue: 0.071, alpha: 1)
+        backgroundColor = .clear
         layer.masksToBounds = true
-        stageBorderLayer.borderColor = UIColor(white: 1.0, alpha: 0.14).cgColor
+        stageShadowLayer.shadowColor = UIColor.black.cgColor
+        stageShadowLayer.shadowOpacity = 0.36
+        stageShadowLayer.shadowRadius = 10
+        stageShadowLayer.shadowOffset = CGSize(width: 0, height: 4)
+        stageShadowLayer.isHidden = true
+        layer.addSublayer(stageShadowLayer)
+        stageBorderLayer.borderColor = UIColor(white: 1.0, alpha: 0.22).cgColor
         stageBorderLayer.borderWidth = 0.75
+        stageBorderLayer.cornerCurve = .continuous
         stageBorderLayer.isHidden = true
         layer.addSublayer(stageBorderLayer)
         isUserInteractionEnabled = false
@@ -43,7 +51,7 @@ final class HubPreviewView: UIView {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         if video.displayLayer.superlayer !== layer {
-            layer.insertSublayer(video.displayLayer, at: 0)
+            layer.insertSublayer(video.displayLayer, above: stageShadowLayer)
         }
         let fit = HubStageFit.compute(
             fw: bounds.width,
@@ -53,8 +61,14 @@ final class HubPreviewView: UIView {
             outerR: outerRadius
         )
         video.displayLayer.frame = fit.rect
+        video.displayLayer.cornerCurve = .continuous
         video.displayLayer.cornerRadius = fit.hasStage ? fit.innerR : 0
         video.displayLayer.masksToBounds = fit.hasStage
+        stageShadowLayer.frame = fit.rect
+        stageShadowLayer.shadowPath = fit.hasStage
+            ? UIBezierPath(roundedRect: CGRect(origin: .zero, size: fit.rect.size), cornerRadius: fit.innerR).cgPath
+            : nil
+        stageShadowLayer.isHidden = !fit.hasStage
         stageBorderLayer.frame = fit.rect
         stageBorderLayer.cornerRadius = fit.innerR
         stageBorderLayer.isHidden = !fit.hasStage
@@ -66,7 +80,7 @@ struct HubPreview: UIViewRepresentable {
     let model: AppModel
     let streamSize: CGSize
     let active: Bool
-    var outerRadius: CGFloat = 12
+    var outerRadius: CGFloat = HubLayout.tvRadius
 
     func makeUIView(context: Context) -> HubPreviewView {
         let v = HubPreviewView(video: RcBridge.shared.video, model: model)

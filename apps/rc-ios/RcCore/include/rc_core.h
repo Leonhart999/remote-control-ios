@@ -93,12 +93,14 @@ void rc_install_gamepad_driver(uint64_t session_token);
 
 void rc_string_free(char *s);
 
+/// Dispatches a low-frequency JSON RPC command. Free the returned string with rc_string_free.
+char *rc_dispatch_json(const char *req_json);
+
 /// Returns "" on success, otherwise the error text.
 char *rc_init(const char *files_dir, const char *device_name, RcCallbacks callbacks);
 void rc_set_broadcasts(const char *csv);
 /// Current LAN interface IPv4 addresses and prefix lengths, comma-separated (e.g. 192.168.1.10/24).
 void rc_set_local_subnets(const char *csv);
-void rc_set_device_name(const char *name);
 void rc_set_language(const char *lang);
 bool rc_send_files(const char *json);
 bool rc_engine_send_text(const char *json);
@@ -106,11 +108,7 @@ bool rc_cancel_file_transfer(const char *json);
 bool rc_retry_file_transfer(const char *json);
 /// Sets this device's hardware form factor (3 = phone, 4 = tablet).
 void rc_set_self_form(int32_t form);
-/// Sets or clears a local display alias for peer id_hex.
-void rc_rename_device(const char *id_hex, const char *alias);
 void rc_trigger_scan(void);
-/// Sets the primary self-hosted relay by one of its URLs; "" clears it (best relay per connection).
-void rc_set_primary_relay(const char *url);
 /// Removes a self-hosted relay by one of its URLs (from `own_relays[].url`).
 void rc_remove_own_relay(const char *url);
 /// The default network changed; call debounced.
@@ -160,21 +158,16 @@ void rc_set_audio_options(bool lossless, int32_t channels);
 void rc_focus_window(uint64_t hwnd);
 void rc_move_window_to_monitor(uint64_t hwnd, int32_t monitor);
 void rc_set_monitor_dpi(const char *monitor_id, uint16_t dpi_percent);
-void rc_set_remember_monitor_dpi(const char *id_hex, uint64_t session_token, bool enabled);
 /// One-shot raise on the matching session; its monitor reports do not update the saved display.
 void rc_focus_window_for_preview(uint64_t session_token, uint64_t hwnd);
-/// Resume normal preference tracking after a same-capture raise has been confirmed.
-void rc_finish_live_preview_focus(uint64_t session_token);
 void rc_create_virtual_display(const char *id_hex, bool follow_controller, int32_t width, int32_t height,
                                int32_t hz, bool mark_has_auto, bool is_auto_kind);
 void rc_close_virtual_display(const char *id);
 void rc_install_virtual_display_driver(void);
 void rc_set_privacy_screen(bool on);
-void rc_set_auto_privacy(const char *id_hex, bool on);
 void rc_set_privacy_overlay(const char *id_hex, bool overlay);
 /// After a failed connection, change physical screen-off to overlay without disabling auto-privacy.
 bool rc_retry_privacy_with_overlay(const char *id_hex);
-void rc_set_lock_on_disconnect(const char *id_hex, uint64_t session_token, bool on);
 void rc_send_lock_on_disconnect(const char *id_hex, uint64_t session_token, bool on);
 void rc_request_keyframe(void);
 void rc_set_quality(int32_t fit_w, int32_t fit_h, int32_t short_side, int32_t fps, int32_t kbps, bool yuv444,
@@ -195,15 +188,9 @@ void rc_send_key(int32_t scan, bool down);
 void rc_send_text(const char *text);
 void rc_send_unlock(const char *secret, bool is_pin, bool auto_unlock);
 void rc_release_all(void);
+void rc_open_file_transfer_dir(void);
 /// Sends local clipboard data to the host (format: 1 = UTF-8 text, 2 = PNG image).
 void rc_send_clipboard(uint8_t format, const uint8_t *data, size_t len);
-
-void rc_remember_device(const char *id_hex);
-void rc_forget_device(const char *id_hex);
-void rc_agree_remember(const char *id_hex);
-void rc_refuse_remember(const char *id_hex);
-void rc_cancel_remember(const char *id_hex);
-void rc_retry_device(const char *id_hex);
 
 #ifdef __cplusplus
 }

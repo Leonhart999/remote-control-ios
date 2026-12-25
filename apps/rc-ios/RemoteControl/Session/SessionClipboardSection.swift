@@ -71,11 +71,23 @@ struct SessionClipboardSection: View {
     }
 
     private var syncBinding: Binding<Bool> {
-        Binding(get: { model.clipboardSyncEnabled }, set: { model.setClipboardSyncEnabled($0) })
+        Binding(
+            get: { model.clipboardSyncEnabled },
+            set: {
+                playFeedbackHaptic(level: model.feedbackPrefs.uiHaptic, style: .light)
+                model.setClipboardSyncEnabled($0)
+            }
+        )
     }
 
     private var autoPushBinding: Binding<Bool> {
-        Binding(get: { model.clipboardAutoPush }, set: { model.setClipboardAutoPush($0) })
+        Binding(
+            get: { model.clipboardAutoPush },
+            set: {
+                playFeedbackHaptic(level: model.feedbackPrefs.uiHaptic, style: .light)
+                model.setClipboardAutoPush($0)
+            }
+        )
     }
 
     private var footerText: String {

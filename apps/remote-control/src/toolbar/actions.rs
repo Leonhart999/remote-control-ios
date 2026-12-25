@@ -36,6 +36,7 @@ use crate::{
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_APP_DISPLAY_RESTORED: u32 = WM_APP + 4;
+const WM_APP_FILES_SENT: u32 = WM_APP + 5;
 
 /// The latest numbers (any thread).
 pub fn update(tone: Tone, badge: String, rows: Vec<(String, String)>, hold: bool) {
@@ -138,20 +139,12 @@ pub fn send_files(sources: Vec<std::path::PathBuf>) {
     }
     let win = crate::window::current_instance();
     let target = win.toolbar.file_peer.lock().unwrap().clone();
+    if !crate::viewer_menu::files_caps(window::input(), target.is_some()).can_send {
+        return;
+    }
     if let Some((peer, handle)) = target {
         let _ = handle.request(crate::files::FileCommand::Send { peer, sources });
-        with(|s| {
-            s.open = true;
-            s.files_menu = true;
-            s.stats = false;
-            s.menu = false;
-            s.audio_menu = false;
-            s.monitor_menu = false;
-            s.more_menu = false;
-            s.mon_hover = None;
-            s.mon_pressed = None;
-        });
-        changed();
+        post(WM_APP_FILES_SENT);
     }
 }
 
@@ -424,11 +417,11 @@ pub(crate) fn open(owner: HWND) -> windows::core::Result<()> {
             menu: false,
             audio_menu: false,
             files_menu: false,
+            files_scroll: 0,
+            files_wheel_remainder: 0,
             monitor_menu: false,
             more_menu: false,
-            more_privacy: false,
             more_guide: false,
-            more_mac_keys: false,
             mon_view: MonView::List,
             no_disp_create_open: false,
             mon_preset: MonPreset::Follow,
@@ -440,7 +433,6 @@ pub(crate) fn open(owner: HWND) -> windows::core::Result<()> {
             mon_hits: Vec::new(),
             mon_closing: HashSet::new(),
             mon_hover: None,
-            mon_hover_since: None,
             mon_pressed: None,
             sliders: Vec::new(),
             slider_hover: None,
@@ -747,7 +739,6 @@ pub(super) fn run_mon_action(st: &mut State, action: MonAction) -> MonEffect {
             st.mon_view = MonView::List;
             st.mon_field = None;
             st.mon_hover = None;
-            st.mon_hover_since = None;
             st.mon_pressed = None;
             return MonEffect::Select(index);
         }
@@ -757,7 +748,6 @@ pub(super) fn run_mon_action(st: &mut State, action: MonAction) -> MonEffect {
             st.mon_view = MonView::List;
             st.mon_field = None;
             st.mon_hover = None;
-            st.mon_hover_since = None;
             st.mon_pressed = None;
             window::request_remote_windows(false);
         }
@@ -881,19 +871,16 @@ pub(super) fn run_mon_action(st: &mut State, action: MonAction) -> MonEffect {
         }
         MonAction::MoreGameMouse => {
             st.more_menu = false;
-            st.more_privacy = false;
             st.more_guide = false;
             window::request_game_mouse(); // menu start runs after this no-activate popup closes
         }
         MonAction::MoreSendSas => {
             st.more_menu = false;
-            st.more_privacy = false;
             st.more_guide = false;
             window::send_sas();
         }
         MonAction::MoreUnlock => {
             st.more_menu = false;
-            st.more_privacy = false;
             st.more_guide = false;
             if !window::request_manual_unlock() {
                 window::open_unlock_dialog();
@@ -901,24 +888,11 @@ pub(super) fn run_mon_action(st: &mut State, action: MonAction) -> MonEffect {
         }
         MonAction::MoreTerminal => {
             st.more_menu = false;
-            st.more_privacy = false;
             st.more_guide = false;
             crate::term::open_for_session();
         }
-        MonAction::MoreOpenPrivacy => {
-            st.more_privacy = true;
-            st.more_guide = false;
-            st.mon_hover = None;
-            st.mon_pressed = None;
-        }
-        MonAction::MoreBackFromPrivacy => {
-            st.more_privacy = false;
-            st.mon_hover = None;
-            st.mon_pressed = None;
-        }
         MonAction::MoreOpenGuide => {
             st.more_guide = true;
-            st.more_privacy = false;
             st.mon_hover = None;
             st.mon_pressed = None;
         }
@@ -927,28 +901,21 @@ pub(super) fn run_mon_action(st: &mut State, action: MonAction) -> MonEffect {
             st.mon_hover = None;
             st.mon_pressed = None;
         }
-        MonAction::MoreOpenMacKeys => {
-            st.more_mac_keys = true;
-            st.mon_hover = None;
-            st.mon_pressed = None;
-        }
-        MonAction::MoreBackFromMacKeys => {
-            st.more_mac_keys = false;
-            st.mon_hover = None;
-            st.mon_pressed = None;
-        }
         MonAction::SendMacShortcut(i) => {
             if let Some(k) = crate::mac_keys::SHORTCUTS.get(i) {
                 st.more_menu = false;
-                st.more_mac_keys = false;
                 window::send_chord(k.scans);
             }
         }
         MonAction::FilesPick => {
-            pick_files_async(st.owner);
+            let win = crate::window::current_instance();
+            let has_peer = win.toolbar.file_peer.lock().unwrap().is_some();
+            if crate::viewer_menu::files_caps(window::input(), has_peer).can_send {
+                pick_files_async(st.owner);
+            }
         }
         MonAction::FilesOpenDefaultDir => {
-            if window::input() {
+            if crate::viewer_menu::files_caps(window::input(), false).can_open_remote_dir {
                 window::send_ctrl(Msg::OpenFileTransferDir);
             }
         }
@@ -1047,12 +1014,11 @@ pub(super) fn sync_timers(hwnd: HWND, st: &mut State) {
     let held = toolbar_hold_flags() || popup(st) || st.slider_drag.is_some();
     let hide = autohide_deadline(st, held, now);
     set_deadline(hwnd, TIMER_AUTOHIDE, &mut st.hide_at, hide, now);
-    let tip = if st.monitor_menu && st.mon_pressed.is_none()
-        && st.mon_hover.and_then(|i| st.mon_hits.get(i)).is_some_and(|(a, _)| matches!(a, MonAction::Detach(..) | MonAction::CloseVirtual(_))) {
-        st.mon_hover_since.map(|t| t + POP_TIP_DELAY)
-    } else if !popup(st) {
+    let tip = if !popup(st) {
         st.hover.and_then(|(k, t)| matches!(k, Hot::Part(p) if has_tip(p)).then_some(t + TIP_DELAY))
-    } else { None };
+    } else {
+        None
+    };
     set_deadline(hwnd, TIMER_TIP, &mut st.tip_at, tip.filter(|t| *t > now), now);
     let win = crate::window::current_instance();
     let files_done = st.files_menu && !st.files_hover && win.toolbar.all_files_completed();
@@ -1070,10 +1036,7 @@ fn timer_fired(hwnd: HWND, id: usize) {
             set_deadline(hwnd, id, &mut st.files_autoclose_at, None, now);
             let win = crate::window::current_instance();
             if st.files_menu && !st.files_hover && win.toolbar.all_files_completed() {
-                st.files_menu = false;
-                st.mon_hover = None;
-                st.mon_hover_since = None;
-                st.mon_pressed = None;
+                dismiss_popup_state(st);
                 win.toolbar.clear_completed_files();
                 sync_timers(hwnd, st);
                 return (false, true);
@@ -1102,7 +1065,7 @@ fn timer_fired(hwnd: HWND, id: usize) {
         (false, false)
     }).unwrap_or((false, false));
     if repaint_all {
-        sync_ui(hwnd, SyncDirty::ALL);
+        changed();
     } else if repaint_tip {
         sync_ui(hwnd, SyncDirty::TIP_ONLY);
     }
@@ -1174,28 +1137,16 @@ pub(super) fn mon_hit_at(st: &State, lp: LPARAM) -> Option<usize> {
     st.mon_hits.iter().rposition(|(_, r)| gdi::inside(r, x, y))
 }
 
-fn toggle_audio_menu() {
-    if window::detached() {
-        return;
-    }
-    let mut stop_win_watch = false;
-    with(|s| {
-        stop_win_watch = s.monitor_menu;
-        s.audio_menu = !s.audio_menu;
-        s.stats = false;
-        s.menu = false;
-        s.files_menu = false;
-        s.monitor_menu = false;
-        s.more_menu = false;
-        s.mon_view = MonView::List;
-        s.mon_field = None;
-        s.sliders.clear();
-        s.slider_hover = None;
-        s.slider_drag = None;
-        s.cascade.reset();
-    });
-    if stop_win_watch {
-        window::request_remote_windows(false);
+fn set_popup(field: fn(&mut State) -> &mut bool, open: impl FnOnce(bool) -> bool) {
+    let watch = with(|s| {
+        let was_watching = s.monitor_menu;
+        let opened = open(*field(s));
+        dismiss_popup_state(s);
+        *field(s) = opened;
+        (was_watching != s.monitor_menu).then_some(s.monitor_menu)
+    }).flatten();
+    if let Some(watch) = watch && !window::detached() {
+        window::request_remote_windows(watch);
     }
     changed();
 }
@@ -1204,128 +1155,19 @@ fn act(part: Part) {
     match part {
         Part::Badge => {
             let has_rows = !look().rows.is_empty();
-            let mut stop_win_watch = false;
-            with(|s| {
-                stop_win_watch = s.monitor_menu;
-                s.stats = if s.stats { false } else { has_rows };
-                s.menu = false;
-                s.audio_menu = false;
-                s.files_menu = false;
-                s.monitor_menu = false;
-                s.more_menu = false;
-                s.mon_view = MonView::List;
-                s.mon_field = None;
-                s.sliders.clear();
-                s.slider_hover = None;
-                s.slider_drag = None;
-                s.cascade.reset();
-            });
-            if stop_win_watch {
-                window::request_remote_windows(false);
-            }
-            changed();
+            set_popup(|s| &mut s.stats, |was| !was && has_rows);
         }
-        Part::Quality => {
-            let mut stop_win_watch = false;
-            with(|s| {
-                stop_win_watch = s.monitor_menu;
-                s.menu = !s.menu;
-                s.stats = false;
-                s.audio_menu = false;
-                s.files_menu = false;
-                s.monitor_menu = false;
-                s.more_menu = false;
-                s.mon_view = MonView::List;
-                s.mon_field = None;
-                s.sliders.clear();
-                s.slider_hover = None;
-                s.slider_drag = None;
-                s.cascade.reset();
-            });
-            if stop_win_watch {
-                window::request_remote_windows(false);
-            }
-            changed();
-        }
-        Part::Audio => toggle_audio_menu(),
-        Part::Files => {
-            let mut stop_win_watch = false;
-            with(|s| {
-                stop_win_watch = s.monitor_menu;
-                s.files_menu = !s.files_menu;
-                s.stats = false;
-                s.menu = false;
-                s.audio_menu = false;
-                s.monitor_menu = false;
-                s.more_menu = false;
-                s.mon_view = MonView::List;
-                s.mon_field = None;
-                s.mon_hover = None;
-                s.mon_hover_since = None;
-                s.mon_pressed = None;
-                s.sliders.clear();
-                s.slider_hover = None;
-                s.slider_drag = None;
-                s.cascade.reset();
-            });
-            if stop_win_watch {
-                window::request_remote_windows(false);
-            }
-            changed();
-        }
-        Part::Monitor => {
-            let opened = with(|s| {
-                s.monitor_menu = !s.monitor_menu;
-                s.mon_view = MonView::List;
-                s.stats = false;
-                s.menu = false;
-                s.audio_menu = false;
-                s.files_menu = false;
-                s.more_menu = false;
-                s.mon_field = None;
-                s.mon_hover = None;
-                s.mon_hover_since = None;
-                s.mon_pressed = None;
-                s.sliders.clear();
-                s.slider_hover = None;
-                s.slider_drag = None;
-                s.cascade.reset();
-                s.monitor_menu
-            })
-            .unwrap_or(false);
+        Part::Quality => set_popup(|s| &mut s.menu, |was| !was),
+        Part::Audio => {
             if !window::detached() {
-                window::request_remote_windows(opened);
+                set_popup(|s| &mut s.audio_menu, |was| !was);
             }
-            changed();
         }
+        Part::Files => set_popup(|s| &mut s.files_menu, |was| !was),
+        Part::Monitor => set_popup(|s| &mut s.monitor_menu, |was| !was),
         Part::More => {
-            let mut stop_win_watch = false;
-            with(|s| {
-                stop_win_watch = s.monitor_menu;
-                s.more_menu = !s.more_menu;
-                s.more_privacy = false;
-                s.more_guide = false;
-                s.more_mac_keys = false;
-                s.stats = false;
-                s.menu = false;
-                s.audio_menu = false;
-                s.files_menu = false;
-                s.monitor_menu = false;
-                s.mon_view = MonView::List;
-                s.mon_field = None;
-                s.mon_hover = None;
-                s.mon_hover_since = None;
-                s.mon_pressed = None;
-                s.sliders.clear();
-                s.slider_hover = None;
-                s.slider_drag = None;
-                s.cascade.reset();
-            });
             window::release_mouse_capture();
-            if stop_win_watch {
-                window::request_remote_windows(false);
-            }
-            changed();
+            set_popup(|s| &mut s.more_menu, |was| !was);
         }
         Part::Full => window::toggle_fullscreen(),
         Part::Disconnect => window::disconnect(),
@@ -1378,6 +1220,11 @@ unsafe fn wndproc_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                     }
                 });
                 changed();
+                LRESULT(0)
+            }
+            WM_APP_FILES_SENT => {
+                with(|s| s.open = true);
+                set_popup(|s| &mut s.files_menu, |_| true);
                 LRESULT(0)
             }
             WM_APP_UPDATE => {
@@ -1640,6 +1487,14 @@ unsafe fn pop_wndproc_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                 }
                 LRESULT(1)
             }
+            WM_MOUSEWHEEL if with(|s| s.files_menu).unwrap_or(false) => {
+                let delta = (wp.0 >> 16) as i16;
+                let count = window::current_instance().toolbar.file_jobs.lock().unwrap().len();
+                if with(|s| scroll_files(s, count, delta)) == Some(true) {
+                    sync_ui(toolbar(), SyncDirty { bar: false, pop: true, tip: false });
+                }
+                LRESULT(0)
+            }
             WM_MOUSEMOVE => {
                 let (dragging_vol, cascade_res, again, hide_tip, files_hover_changed) = with(|s| {
                     if let Some(id) = s.slider_drag
@@ -1668,7 +1523,6 @@ unsafe fn pop_wndproc_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                     let again = mon_changed || slider_changed;
                     if mon_changed {
                         s.mon_hover = mon_h;
-                        s.mon_hover_since = mon_h.map(|_| Instant::now());
                     }
                     s.mon_pressed = s.mon_pressed.filter(|i| Some(*i) == mon_h);
                     (None, None, again, mon_changed && s.tip_shown, files_hover_changed)
@@ -1715,7 +1569,6 @@ unsafe fn pop_wndproc_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                     }
                     if s.mon_hover.is_some() || s.slider_hover.is_some() {
                         s.mon_hover = None;
-                        s.mon_hover_since = None;
                         s.mon_pressed = None;
                         s.slider_hover = None;
                         return (true, false, s.tip_shown);
@@ -1737,7 +1590,6 @@ unsafe fn pop_wndproc_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
             }
             WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
                 let (start_vol, hide_tip) = with(|s| {
-                    s.mon_hover_since = None;
                     let hide_tip = s.tip_shown;
                     if let Some((id, track)) = slider_at(s, lp) {
                         s.slider_drag = Some(id);
@@ -1813,28 +1665,19 @@ unsafe fn pop_wndproc_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                     (None, mon)
                 })
                 .unwrap_or_default();
-                if let Some(action) = cascade_act {
-                    match with(|s| run_cascade_action(s, action)) {
-                        Some(MonEffect::Select(index)) => {
-                            window::select_monitor_index(index);
-                            if !window::detached() { window::request_remote_windows(false); }
-                            changed();
-                        }
-                        Some(MonEffect::Refresh) => changed(),
-                        _ => repaint_pop_now(hwnd),
-                    }
-                } else if let Some(action) = mon {
-                    match with(|s| run_mon_action(s, action)) {
-                        Some(MonEffect::Select(index)) => {
-                            window::select_monitor_index(index);
-                            if !window::detached() { window::request_remote_windows(false); }
-                            changed();
-                        }
-                        Some(MonEffect::Refresh) => changed(),
-                        _ => repaint_pop_now(hwnd),
-                    }
+                let effect = if let Some(action) = cascade_act {
+                    with(|s| run_cascade_action(s, action))
                 } else {
-                    repaint_pop_now(hwnd);
+                    mon.and_then(|action| with(|s| run_mon_action(s, action)))
+                };
+                match effect {
+                    Some(MonEffect::Select(index)) => {
+                        window::select_monitor_index(index);
+                        if !window::detached() { window::request_remote_windows(false); }
+                        changed();
+                    }
+                    Some(MonEffect::Refresh) => changed(),
+                    _ => repaint_pop_now(hwnd),
                 }
                 LRESULT(0)
             }

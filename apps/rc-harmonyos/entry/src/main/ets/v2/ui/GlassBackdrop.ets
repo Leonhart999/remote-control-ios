@@ -1,11 +1,11 @@
-import { windowEnv, WindowEnvStore } from '../state/WindowEnvStore';
 import {
-  FROSTED_DARK_GLASS_FILL,
-  FROSTED_LIGHT_GLASS_FILL,
-  OVERLAY_DARK_GLASS_FILL,
-  PLAIN_DARK_GLASS_FILL,
-  PLAIN_LIGHT_GLASS_FILL,
+  argbToCssRgba,
+  DARK_GLASS_RIM_STOPS,
+  scaleGlassBlurRadius,
+  scaleGlassOverlayAlpha,
 } from './Theme';
+
+export { scaleGlassBlurRadius, scaleGlassOverlayAlpha };
 
 /** HarmonyOS ArkUI provides native GPU backdropBlur on all supported API 12+ targets. */
 export const supportsBackdropBlur: boolean = true;
@@ -17,10 +17,10 @@ export const supportsBackdropBlur: boolean = true;
 @ObservedV2
 export class GlassBackdrop {
   @Trace active: boolean = true;
-  @Trace radius: number = 18;
-  @Trace saturation: number = 1.0;
+  @Trace radius: number = 14;
+  @Trace saturation: number = 1.15;
 
-  constructor(active: boolean = true, radius: number = 18, saturation: number = 1.0) {
+  constructor(active: boolean = true, radius: number = 14, saturation: number = 1.15) {
     this.active = active;
     this.radius = radius;
     this.saturation = saturation;
@@ -29,133 +29,104 @@ export class GlassBackdrop {
 
 export function createGlassBackdrop(
   active: boolean = true,
-  radius: number = 18,
-  saturation: number = 1.0,
+  radius: number = 14,
+  saturation: number = 1.15,
 ): GlassBackdrop {
   return new GlassBackdrop(active, radius, saturation);
 }
 
+export function traceRoundedRect(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  radius: number,
+): void {
+  const r: number = Math.max(0, Math.min(radius, Math.min(w, h) / 2));
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.lineTo(x + w - r, y);
+  if (r > 0) {
+    ctx.arc(x + w - r, y + r, r, -Math.PI / 2, 0, false);
+  }
+  ctx.lineTo(x + w, y + h - r);
+  if (r > 0) {
+    ctx.arc(x + w - r, y + h - r, r, 0, Math.PI / 2, false);
+  }
+  ctx.lineTo(x + r, y + h);
+  if (r > 0) {
+    ctx.arc(x + r, y + h - r, r, Math.PI / 2, Math.PI, false);
+  }
+  ctx.lineTo(x, y + r);
+  if (r > 0) {
+    ctx.arc(x + r, y + r, r, Math.PI, Math.PI * 1.5, false);
+  }
+  ctx.closePath();
+}
+
 /**
- * Reusable `@ComponentV2` frosted glass backdrop surface matching Android `GlassBackdrop.kt`.
- * Uses native `.backdropBlur(blurRadius)` when `active` is true, layered with tinted glass fill,
- * optional 22% top specular sheen, and pixel-aligned native ArkUI specular rim.
+ * Non-interactive 4-stop diagonal specular rim stroke drawn around a rounded rectangle perimeter,
+ * matching Android Compose `Modifier.border(width, Brush.linearGradient(...), RoundedCornerShape(...))`.
  */
 @ComponentV2
-export struct GlassBackdropSurface {
+export struct GlassRimStroke {
+  @Param strokeW: number = 0;
+  @Param strokeH: number = 0;
   @Param cornerRadius: number = 20;
-  @Param blurRadius: number = 18;
-  @Param darkOverlay: boolean = false;
-  @Param active: boolean = true;
-  @Param backdrop: GlassBackdrop | undefined = undefined;
-  @Param showSheen: boolean = true;
-  @Param showRim: boolean = true;
-  @Param rimWidth: number = 0.9;
-  @BuilderParam content: () => void = this.defaultEmptyBuilder;
+  @Param strokeWidth: number = 0.9;
+  @Param stops: Array<[number, string]> = DARK_GLASS_RIM_STOPS;
 
-  @Local private boxW: number = 0;
-  @Local private boxH: number = 0;
-  private env: WindowEnvStore = windowEnv;
+  private settings: RenderingContextSettings = new RenderingContextSettings(true);
+  private ctx: CanvasRenderingContext2D = new CanvasRenderingContext2D(this.settings);
+  private ready: boolean = false;
 
-  @Builder
-  private defaultEmptyBuilder(): void {
+  @Monitor('strokeW', 'strokeH', 'cornerRadius', 'strokeWidth', 'stops')
+  onVisualChange(): void {
+    this.drawRim();
   }
 
-  @Computed
-  get isDarkGlass(): boolean {
-    return this.darkOverlay || this.env.isDark;
-  }
-
-  @Computed
-  get isFrosted(): boolean {
-    if (!supportsBackdropBlur || !this.active) {
-      return false;
+  private drawRim(): void {
+    if (!this.ready) {
+      return;
     }
-    if (this.backdrop !== undefined) {
-      return this.backdrop.active;
+    const w: number = this.ctx.width;
+    const h: number = this.ctx.height;
+    if (w <= 0 || h <= 0) {
+      return;
     }
-    return true;
-  }
-
-  @Computed
-  get effectiveBlurRadius(): number {
-    if (!this.isFrosted) {
-      return 0;
+    const ctx: CanvasRenderingContext2D = this.ctx;
+    ctx.clearRect(0, 0, w, h);
+    const sw: number = Math.max(0.25, this.strokeWidth);
+    const inset: number = sw * 0.5;
+    const rw: number = w - sw;
+    const rh: number = h - sw;
+    if (rw <= 0 || rh <= 0) {
+      return;
     }
-    const r = this.backdrop !== undefined ? this.backdrop.radius : this.blurRadius;
-    return Math.max(0, r);
-  }
-
-  @Computed
-  get effectiveRadius(): number {
-    if (this.boxW > 0 && this.boxH > 0) {
-      return Math.min(this.cornerRadius, Math.min(this.boxW, this.boxH) / 2);
+    const r: number = Math.max(0, Math.min(this.cornerRadius - inset, Math.min(rw, rh) / 2));
+    const grad: CanvasGradient = ctx.createLinearGradient(0, 0, w, h);
+    for (let i = 0; i < this.stops.length; i++) {
+      grad.addColorStop(this.stops[i][0], argbToCssRgba(this.stops[i][1]));
     }
-    return this.cornerRadius;
-  }
-
-  @Computed
-  get fillStops(): Array<[string, number]> {
-    if (this.isFrosted) {
-      return this.isDarkGlass ? FROSTED_DARK_GLASS_FILL : FROSTED_LIGHT_GLASS_FILL;
-    }
-    if (this.darkOverlay) {
-      return OVERLAY_DARK_GLASS_FILL;
-    }
-    return this.env.isDark ? PLAIN_DARK_GLASS_FILL : PLAIN_LIGHT_GLASS_FILL;
-  }
-
-  @Computed
-  get sheenStops(): Array<[string, number]> {
-    return [
-      [this.isDarkGlass ? '#2EFFFFFF' : '#6BFFFFFF', 0.0],
-      ['#00FFFFFF', 0.22],
-      ['#00FFFFFF', 1.0],
-    ];
-  }
-
-  @Builder
-  private buildSheenOverlay(): void {
-    if (this.showSheen && this.boxW > 0 && this.boxH > 0) {
-      Column()
-        .width(this.boxW)
-        .height(this.boxH)
-        .borderRadius(this.effectiveRadius)
-        .clip(true)
-        .linearGradient({
-          angle: 180,
-          colors: this.sheenStops,
-        })
-        .hitTestBehavior(HitTestMode.None)
-    }
+    traceRoundedRect(ctx, inset, inset, rw, rh, r);
+    ctx.strokeStyle = grad;
+    ctx.lineWidth = sw;
+    ctx.stroke();
   }
 
   build() {
-    Stack({ alignContent: Alignment.TopStart }) {
-      this.content()
-    }
-    .borderRadius(this.effectiveRadius)
-    .clip(true)
-    .backdropBlur(this.effectiveBlurRadius)
-    .linearGradient({
-      angle: 180,
-      colors: this.fillStops,
-    })
-    .border(
-      this.showRim
-        ? {
-          width: this.rimWidth,
-          color: this.isDarkGlass ? '#38FFFFFF' : '#CCFFFFFF',
-          radius: this.effectiveRadius,
-        }
-        : { width: 0, color: '#00000000' },
-    )
-    .onAreaChange((_oldArea: Area, newArea: Area) => {
-      const w: number = typeof newArea.width === 'number' ? newArea.width : 0;
-      const h: number = typeof newArea.height === 'number' ? newArea.height : 0;
-      if (w > 0 && h > 0 && (Math.abs(w - this.boxW) > 0.5 || Math.abs(h - this.boxH) > 0.5)) {
-        this.boxW = w;
-        this.boxH = h;
-      }
-    })
+    Canvas(this.ctx)
+      .width(this.strokeW)
+      .height(this.strokeH)
+      .hitTestBehavior(HitTestMode.None)
+      .focusable(false)
+      .onReady(() => {
+        this.ready = true;
+        this.drawRim();
+      })
+      .onAreaChange(() => {
+        this.drawRim();
+      })
   }
 }

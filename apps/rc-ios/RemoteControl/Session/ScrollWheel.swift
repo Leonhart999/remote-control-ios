@@ -1,16 +1,54 @@
 import SwiftUI
 import UIKit
 
-/// Bottom-right four-way wheel: a tap is one notch, holding scrolls at a steady speed.
-///
-/// On iOS 26 and later it is an interactive Liquid Glass disc; the active direction is a
-/// plain accent fill on top of the glass, and the glyphs use the primary label colour so they
-/// read in light and dark appearance. Earlier systems keep the dark translucent disc, which
-/// dims while idle.
+/// Shared dark backdrop for the scroll wheel and pan joystick.
+struct WheelGlassDisc: View {
+    let dragging: Bool
+    @AppStorage(GlassBlur.storageKey) private var glassBlur = GlassBlur.defaultValue
+    @Environment(\.accessibilityShowButtonShapes) private var showButtonShapes
+
+    private static let fill = LinearGradient(colors: [
+        Color(red: 76.0 / 255.0, green: 80.0 / 255.0, blue: 94.0 / 255.0).opacity(92.0 / 255.0),
+        Color(red: 43.0 / 255.0, green: 46.0 / 255.0, blue: 56.0 / 255.0).opacity(74.0 / 255.0)
+    ], startPoint: .top, endPoint: .bottom)
+    private static let sheen = LinearGradient(stops: [
+        .init(color: .white.opacity(34.0 / 255.0), location: 0),
+        .init(color: .clear, location: 0.26)
+    ], startPoint: .top, endPoint: .bottom)
+    private static let rim = LinearGradient(stops: [
+        .init(color: .white.opacity(92.0 / 255.0), location: 0),
+        .init(color: .white.opacity(30.0 / 255.0), location: 0.35),
+        .init(color: .white.opacity(13.0 / 255.0), location: 0.65),
+        .init(color: .white.opacity(43.0 / 255.0), location: 1)
+    ], startPoint: .topLeading, endPoint: .bottomTrailing)
+    private static let raisedRim = LinearGradient(
+        colors: [.white.opacity(0.75), .white.opacity(0.55)],
+        startPoint: .topLeading, endPoint: .bottomTrailing
+    )
+
+    var body: some View {
+        ZStack {
+            ContinuousGlassBlur(blur: glassBlur, style: .systemUltraThinMaterialDark)
+                .clipShape(Circle())
+            Circle().fill(Self.fill)
+            Circle().fill(Self.sheen)
+            Circle().strokeBorder(dragging || showButtonShapes ? Self.raisedRim : Self.rim, lineWidth: 0.85)
+        }
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+}
+
+/// Bottom-right four-way wheel: a tap is one notch, holding scrolls at a steady speed,
+/// and long-pressing the center hub drags the wheel smoothly anywhere on screen.
 struct ScrollWheel: View {
     var hapticLevel: HapticLevel = .medium
+    var isDragging: Bool = false
     let onStart: () -> Void
     let onStep: (_ delta: Int, _ horizontal: Bool) -> Void
+    var onCenterDragStart: ((CGPoint) -> Void)? = nil
+    var onCenterDrag: ((CGPoint) -> Void)? = nil
+    var onCenterDragEnd: (() -> Void)? = nil
 
     private enum Dir: CaseIterable {
         case up, down, left, right
@@ -46,11 +84,21 @@ struct ScrollWheel: View {
         }
     }
 
+    private enum GestureMode {
+        case idle
+        case scrolling
+        case hubPending(startGlobal: CGPoint)
+        case hubDragging
+        case ignored
+    }
+
     @State private var dir: Dir?
     @State private var repeater = WheelRepeater()
+    @State private var gestureMode: GestureMode = .idle
+    @State private var hubHoldWork: DispatchWorkItem?
+    @State private var lastHubGlobalPos: CGPoint = .zero
     /// Resets when the drag ends or the system cancels it; `onEnded` is skipped on cancel.
     @GestureState private var touching = false
-    @Environment(\.accessibilityShowButtonShapes) private var showButtonShapes
 
     /// Inner ring diameter as a fraction of the wheel.
     private static let hubRatio: CGFloat = 0.45
@@ -60,27 +108,35 @@ struct ScrollWheel: View {
     private static let arcSpan: CGFloat = 0.22
     /// Width of the solid accent arc on the rim of the active direction.
     private static let rimWidth: CGFloat = 3
+    /// Long-press threshold on the center hub before drag-to-reposition activates (matches Android 260ms).
+    private static let hubHoldDuration: TimeInterval = 0.26
+    /// Movement slop during center-hub long-press wait (matches Android 10dp).
+    private static let hubDragSlop: CGFloat = 10
 
     var body: some View {
         GeometryReader { geo in
             let size = min(geo.size.width, geo.size.height)
+            let globalFrame = geo.frame(in: .global)
             face(size: size)
                 .frame(width: size, height: size)
+                .scaleEffect(isDragging ? 1.06 : 1.0)
+                .animation(Theme.Motion.quick, value: isDragging)
                 .contentShape(Circle())
-                .gesture(drag(size: size))
+                .gesture(drag(size: size, globalFrame: globalFrame))
         }
-        // A drag cancelled by the system never calls onEnded: stop the repeat timer here.
+        // A drag cancelled by the system never calls onEnded: stop the repeat timer and drag state here.
         .onChange(of: touching) { down in
-            if !down { change(to: nil) }
+            if !down { endGesture() }
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in
-            change(to: nil)
+            endGesture()
         }
         // Removal ends the drag without onEnded as well.
-        .onDisappear { repeater.stop() }
+        .onDisappear { endGesture() }
         .accessibilityElement(children: .ignore)
+        .environment(\.colorScheme, .dark)
         .accessibilityLabel("滚轮")
-        .accessibilityHint("按住方向键滚动；使用旁白时上下轻扫，或在操作菜单中选择方向")
+        .accessibilityHint("按住方向键滚动，长按中心可拖动位置；使用旁白时上下轻扫，或在操作菜单中选择方向")
         .accessibilityAdjustableAction { direction in
             switch direction {
             case .increment: stepOnce(120, horizontal: false)   // swipe up = scroll up
@@ -94,53 +150,20 @@ struct ScrollWheel: View {
         .accessibilityAction(named: "向右滚动") { stepOnce(120, horizontal: true) }
     }
 
-    @ViewBuilder
     private func face(size: CGFloat) -> some View {
-        if supportsLiquidGlass {
-            glassFace(size: size)
-        } else {
-            classicFace(size: size)
-                .opacity(dir == nil ? 0.62 : 0.95)
-        }
-    }
-
-    /// iOS 26 and later: glass disc, inner ring, accent highlight for the active direction.
-    private func glassFace(size: CGFloat) -> some View {
         ZStack {
+            WheelGlassDisc(dragging: isDragging)
             ForEach(Dir.allCases, id: \.self) { d in
                 highlight(d, size: size)
             }
             Circle()
-                .stroke(Color.primary.opacity(0.3), lineWidth: 1)
+                .stroke(Color.white.opacity(isDragging ? 0.45 : 0.24), lineWidth: 1)
                 .frame(width: size * Self.hubRatio, height: size * Self.hubRatio)
             ForEach(Dir.allCases, id: \.self) { d in
-                arrow(d, size: size, idle: Color.primary)
-            }
-            // Visible rim when Button Shapes / Show Borders is on.
-            if showButtonShapes {
-                Circle()
-                    .strokeBorder(Color.primary.opacity(0.6), lineWidth: 1)
-                    .accessibilityHidden(true)
+                arrow(d, size: size)
             }
         }
-        .frame(width: size, height: size)
-        .floatingGlass(in: Circle(), interactive: true)
         .animation(Theme.Motion.fade, value: dir)
-    }
-
-    /// Before iOS 26: the original dark translucent disc.
-    private func classicFace(size: CGFloat) -> some View {
-        ZStack {
-            Circle().fill(Color.black.opacity(0.34))
-            Circle().stroke(Color.white.opacity(0.24), lineWidth: 1)
-            Circle()
-                .fill(Color.black.opacity(0.0))
-                .frame(width: size * Self.hubRatio, height: size * Self.hubRatio)
-                .overlay { Circle().stroke(Color.white.opacity(0.24), lineWidth: 1) }
-            ForEach(Dir.allCases, id: \.self) { d in
-                arrow(d, size: size, idle: Color.white.opacity(0.85))
-            }
-        }
     }
 
     /// Accent wedge between the inner ring and the rim, plus a solid arc on the rim. It is a
@@ -164,21 +187,78 @@ struct ScrollWheel: View {
         .accessibilityHidden(true)
     }
 
-    private func arrow(_ d: Dir, size: CGFloat, idle: Color) -> some View {
+    private func arrow(_ d: Dir, size: CGFloat) -> some View {
         Image(systemName: d.symbol)
             .font(.system(size: 13, weight: .bold))
-            .foregroundStyle(dir == d ? Color.accentColor : idle)
+            .foregroundStyle(dir == d ? Color.accentColor : Color.white.opacity(0.85))
             .offset(d.offset(size: size))
     }
 
-    private func drag(size: CGFloat) -> some Gesture {
-        DragGesture(minimumDistance: 0)
+    private func drag(size: CGFloat, globalFrame: CGRect) -> some Gesture {
+        DragGesture(minimumDistance: 0, coordinateSpace: .global)
             .updating($touching) { _, state, _ in state = true }
             .onChanged { v in
-                let next = resolve(v.location, size: size)
-                if next != dir { change(to: next) }
+                let local = CGPoint(x: v.location.x - globalFrame.minX, y: v.location.y - globalFrame.minY)
+                switch gestureMode {
+                case .idle:
+                    if let next = resolve(local, size: size) {
+                        gestureMode = .scrolling
+                        change(to: next)
+                    } else {
+                        let dx = local.x - size / 2
+                        let dy = local.y - size / 2
+                        let dist = hypot(dx, dy)
+                        let innerR = (size / 2) * Self.hubRatio
+                        if dist <= innerR * 0.92, onCenterDrag != nil {
+                            gestureMode = .hubPending(startGlobal: v.location)
+                            lastHubGlobalPos = v.location
+                            scheduleHubHold()
+                        } else {
+                            gestureMode = .ignored
+                        }
+                    }
+                case .scrolling:
+                    let next = resolve(local, size: size)
+                    if next != dir { change(to: next) }
+                case .hubPending(let startGlobal):
+                    lastHubGlobalPos = v.location
+                    if hypot(v.location.x - startGlobal.x, v.location.y - startGlobal.y) > Self.hubDragSlop {
+                        hubHoldWork?.cancel()
+                        hubHoldWork = nil
+                        gestureMode = .ignored
+                    }
+                case .hubDragging:
+                    onCenterDrag?(v.location)
+                case .ignored:
+                    break
+                }
             }
-            .onEnded { _ in change(to: nil) }
+            .onEnded { _ in endGesture() }
+    }
+
+    private func scheduleHubHold() {
+        hubHoldWork?.cancel()
+        let work = DispatchWorkItem {
+            guard case .hubPending = gestureMode else { return }
+            hubHoldWork = nil
+            gestureMode = .hubDragging
+            playFeedbackHaptic(level: hapticLevel, style: .medium)
+            onCenterDragStart?(lastHubGlobalPos)
+        }
+        hubHoldWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.hubHoldDuration, execute: work)
+    }
+
+    private func endGesture() {
+        hubHoldWork?.cancel()
+        hubHoldWork = nil
+        if case .hubDragging = gestureMode {
+            onCenterDragEnd?()
+        }
+        if dir != nil {
+            change(to: nil)
+        }
+        gestureMode = .idle
     }
 
     private func resolve(_ p: CGPoint, size: CGFloat) -> Dir? {

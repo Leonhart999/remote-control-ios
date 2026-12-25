@@ -1,9 +1,14 @@
 import SwiftUI
 
 /// Status card shown until the first frame arrives: connecting, waiting for consent, paused,
-/// disconnected or failed. When the stream already had a frame, the video behind is dimmed.
+/// disconnected, Mac screen-recording permission required, or failed.
+/// When the stream already had a frame, the video behind is dimmed.
 struct ConnectingOverlay: View {
     @ObservedObject var model: AppModel
+    var onOpenUnlockDialog: (() -> Void)? = nil
+
+    /// Mirrors Android `HINT_MAC_PERMISSION = 5` from `rc-proto` / `Models.kt`.
+    static let macPermissionHintCode = 5
 
     /// Diameter of the state icon's circle.
     private static let iconSize: CGFloat = 56
@@ -70,10 +75,12 @@ struct ConnectingOverlay: View {
             stateSymbol("exclamationmark.triangle.fill", color: .orange)
         case .waitingConsent:
             stateSymbol("hand.raised.fill", color: .yellow)
-        case .connected where model.hasBlockingHint:
+        case .connected where model.hasBlockingHint || model.hintCode == Self.macPermissionHintCode:
             switch model.hintCode {
             case AppModel.rdpHintCode:
                 stateSymbol("display.trianglebadge.exclamationmark", color: .orange)
+            case Self.macPermissionHintCode:
+                stateSymbol("exclamationmark.shield.fill", color: .orange)
             case AppModel.lockedHintCode:
                 stateSymbol("lock.fill", color: .orange)
             case AppModel.uacHintCode:
@@ -134,11 +141,24 @@ struct ConnectingOverlay: View {
                 Button(model.tr("取消切换显示器", "Cancel Display Switch"), action: disconnect)
                     .buttonStyle(.bordered)
                     .tint(.primary)
+            } else if model.phase == .connected && model.hintCode == Self.macPermissionHintCode {
+                Button(action: reconnect) {
+                    Text(model.tr("重新连接", "Reconnect")).bold()
+                }
+                .buttonStyle(.borderedProminent)
+                Button(model.tr("返回桌面预览", "Back to Preview"), action: returnToHub)
+                    .buttonStyle(.bordered)
+                    .tint(.primary)
             } else if model.phase == .connected && model.hintCode == AppModel.lockedHintCode {
                 if model.remoteLocked && model.remoteCanUnlock {
                     if model.hasActiveUnlockCredential {
                         Button(action: model.triggerManualUnlock) {
                             Text(model.tr("解锁电脑", "Unlock Computer")).bold()
+                        }
+                        .buttonStyle(.borderedProminent)
+                    } else if let onOpenUnlockDialog {
+                        Button(action: onOpenUnlockDialog) {
+                            Text(model.tr("输入密码解锁", "Enter Password")).bold()
                         }
                         .buttonStyle(.borderedProminent)
                     } else {
@@ -174,6 +194,7 @@ struct ConnectingOverlay: View {
         case .connected:
             switch model.hintCode {
             case AppModel.rdpHintCode: return model.tr("远程桌面 (RDP) 占用中", "Remote Desktop (RDP) active")
+            case Self.macPermissionHintCode: return model.tr("需要 Mac 录屏权限", "Mac Screen Recording Required")
             case AppModel.lockedHintCode: return model.tr("已锁屏或正在屏保", "Locked or screensaver")
             case AppModel.uacHintCode: return model.tr("等待电脑端权限确认", "Waiting for UAC confirmation")
             case 0, AppModel.elevatedHintCode: return model.tr("正在接收画面…", "Receiving video…")
@@ -192,6 +213,13 @@ struct ConnectingOverlay: View {
         case .connecting: return model.hasBlockingHint ? model.hintMessage : ""
         case .idle: return ""
         default:
+            if model.phase == .connected && model.hintCode == Self.macPermissionHintCode {
+                if !model.hintMessage.isEmpty { return model.hintMessage }
+                return model.tr(
+                    "请在 Mac 的「系统设置 › 隐私与安全性 › 录屏与系统录音」中允许此应用，然后重新连接。",
+                    "Allow this app in Mac System Settings › Privacy & Security › Screen & System Audio Recording, then reconnect."
+                )
+            }
             if model.hasBlockingHint && !model.hintMessage.isEmpty && model.phase == .connected { return model.hintMessage }
             return model.phase == .connected ? "" : model.sessionMessage
         }

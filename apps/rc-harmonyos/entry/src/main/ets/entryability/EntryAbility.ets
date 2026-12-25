@@ -4,15 +4,41 @@ import { display, KeyboardAvoidMode, UIContext, window } from '@kit.ArkUI';
 import { i18n } from '@kit.LocalizationKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import * as core from 'libentry.so';
-import { AppLang, setAppLanguage, syncSystemLanguage } from '../theme/Strings';
+import { getPrefsStoreSync } from '../v2/state/AppPrefs';
 
 const LOG_DOMAIN = 0x0000;
 const LOG_TAG = 'RemoteControl';
 const PREFS_STORE_NAME = 'rc_app_prefs';
 const PREFS_KEY_JSON = 'prefs_json';
+const RC_APP_LANG_KEY = 'rcAppLang';
+const RC_SYSTEM_LANG_KEY = 'rcSystemLang';
+const RC_LANG_VERSION_KEY = 'rcLangVersion';
 
+type AppLang = 'system' | 'zh' | 'en';
 export type OrientationMode = 'portrait' | 'landscape' | 'auto';
 export type ThemePreference = 'system' | 'light' | 'dark';
+
+function bumpLangVersion(): void {
+  const cur: number = AppStorage.get<number>(RC_LANG_VERSION_KEY) ?? 0;
+  AppStorage.setOrCreate<number>(RC_LANG_VERSION_KEY, cur + 1);
+}
+
+function syncSystemLanguage(systemLang: string): void {
+  const normalized: string = systemLang.toLowerCase().startsWith('zh') ? 'zh' : 'en';
+  const prev: string | undefined = AppStorage.get<string>(RC_SYSTEM_LANG_KEY);
+  AppStorage.setOrCreate<string>(RC_SYSTEM_LANG_KEY, normalized);
+  if (prev !== normalized) {
+    bumpLangVersion();
+  }
+}
+
+function setAppLanguage(lang: AppLang): void {
+  const prev: AppLang | undefined = AppStorage.get<AppLang>(RC_APP_LANG_KEY);
+  AppStorage.setOrCreate<AppLang>(RC_APP_LANG_KEY, lang);
+  if (prev !== lang) {
+    bumpLangVersion();
+  }
+}
 
 interface BootPrefsSnapshot {
   themeMode: ThemePreference;
@@ -35,7 +61,7 @@ function readBootPrefsSync(context: common.UIAbilityContext): BootPrefsSnapshot 
   let themeMode: ThemePreference = 'system';
   let language: AppLang = 'system';
   try {
-    const store: preferences.Preferences = preferences.getPreferencesSync(context, { name: PREFS_STORE_NAME });
+    const store: preferences.Preferences = getPrefsStoreSync(context, PREFS_STORE_NAME);
     const raw: preferences.ValueType = store.getSync(PREFS_KEY_JSON, '');
     if (typeof raw === 'string' && raw.length > 0) {
       const parsed: Object = JSON.parse(raw) as Object;

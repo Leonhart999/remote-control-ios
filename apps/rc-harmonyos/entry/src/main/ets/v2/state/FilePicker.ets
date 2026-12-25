@@ -1,11 +1,12 @@
 import { common } from '@kit.AbilityKit';
+import { util } from '@kit.ArkTS';
 import { fileIo, picker } from '@kit.CoreFileKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { getActiveAbilityContext } from '../../entryability/EntryAbility';
+import { TRANSFER_CACHE_DIR, transferFileName } from './FileTransfers';
 
 const LOG_DOMAIN: number = 0x0000;
 const LOG_TAG: string = 'FilePicker';
-const STAGE_SUBDIR: string = 'rc_outgoing';
 const DEFAULT_MAX_AGE_MS: number = 24 * 60 * 60 * 1000;
 
 export interface PickedFile {
@@ -24,11 +25,44 @@ function extractFileName(uri: string, fallbackIndex: number): string {
   }
   const slashIdx: number = clean.lastIndexOf('/');
   const rawName: string = slashIdx >= 0 ? clean.substring(slashIdx + 1) : clean;
-  const sanitized: string = rawName.replace(/[\\/:*?"<>|]/g, '_').trim();
-  if (sanitized.length > 0) {
-    return sanitized;
+  return transferFileName(rawName, `file_${fallbackIndex}`);
+}
+
+function deduplicateName(baseName: string, usedNames: Set<string>): string {
+  if (!usedNames.has(baseName)) {
+    usedNames.add(baseName);
+    return baseName;
   }
-  return `file_${fallbackIndex}`;
+  const dotIdx: number = baseName.lastIndexOf('.');
+  const hasExt: boolean = dotIdx > 0 && dotIdx < baseName.length - 1;
+  const stem: string = hasExt ? baseName.slice(0, dotIdx) : baseName;
+  const ext: string = hasExt ? baseName.slice(dotIdx) : '';
+  let n: number = 2;
+  while (true) {
+    const candidate: string = `${stem} (${n})${ext}`;
+    if (!usedNames.has(candidate)) {
+      usedNames.add(candidate);
+      return candidate;
+    }
+    n += 1;
+  }
+}
+
+function deleteEntryRecursiveSync(targetPath: string): void {
+  try {
+    const stat: fileIo.Stat = fileIo.statSync(targetPath);
+    if (stat.isDirectory()) {
+      const children: string[] = fileIo.listFileSync(targetPath);
+      for (let i = 0; i < children.length; i++) {
+        deleteEntryRecursiveSync(`${targetPath}/${children[i]}`);
+      }
+      fileIo.rmdirSync(targetPath);
+    } else {
+      fileIo.unlinkSync(targetPath);
+    }
+  } catch {
+    // Ignore per-entry cleanup errors.
+  }
 }
 
 export class FilePicker {
@@ -41,11 +75,17 @@ export class FilePicker {
     if (maxSelectNumber !== undefined && maxSelectNumber > 0) {
       options.maxSelectNumber = maxSelectNumber;
     }
-    const uris: Array<string> = await docPicker.select(options);
+    let uris: Array<string> = [];
+    try {
+      uris = await docPicker.select(options);
+    } catch {
+      hilog.warn(LOG_DOMAIN, LOG_TAG, 'DocumentViewPicker.select failed or was cancelled');
+      return [];
+    }
     if (!uris || uris.length === 0) {
       return [];
     }
-    return this.stageUris(uris, ctx);
+    return await this.stageUris(uris, ctx);
   }
 
   async pickFilePaths(maxSelectNumber?: number, context?: common.UIAbilityContext): Promise<string[]> {
@@ -57,39 +97,40 @@ export class FilePicker {
     return paths;
   }
 
-  stageUris(uris: ReadonlyArray<string>, context?: common.UIAbilityContext): PickedFile[] {
+  async stageUris(uris: ReadonlyArray<string>, context?: common.UIAbilityContext): Promise<PickedFile[]> {
     const ctx: common.UIAbilityContext | undefined = context ?? getActiveAbilityContext();
     if (!ctx) {
       hilog.warn(LOG_DOMAIN, LOG_TAG, 'Cannot stage picked files: UIAbilityContext is unavailable');
       return [];
     }
 
-    const stageDir: string = `${ctx.cacheDir}/${STAGE_SUBDIR}`;
+    const batchId: string = util.generateRandomUUID(false).replace(/-/g, '').toLowerCase();
+    const batchDir: string = `${ctx.cacheDir}/${TRANSFER_CACHE_DIR}/${batchId}`;
     try {
-      fileIo.mkdirSync(stageDir, true);
+      fileIo.mkdirSync(batchDir, true);
     } catch {
       // Directory may already exist.
     }
 
     const staged: PickedFile[] = [];
-    const now: number = Date.now();
+    const usedNames: Set<string> = new Set<string>();
     for (let i = 0; i < uris.length; i++) {
       const uri: string = uris[i];
-      const fileName: string = extractFileName(uri, i);
-      const destPath: string = `${stageDir}/${now}_${i}_${fileName}`;
+      const safeName: string = deduplicateName(extractFileName(uri, i), usedNames);
+      const destPath: string = `${batchDir}/${safeName}`;
       let srcFile: fileIo.File | undefined = undefined;
       let destFile: fileIo.File | undefined = undefined;
       try {
-        srcFile = fileIo.openSync(uri, fileIo.OpenMode.READ_ONLY);
-        destFile = fileIo.openSync(
+        srcFile = await fileIo.open(uri, fileIo.OpenMode.READ_ONLY);
+        destFile = await fileIo.open(
           destPath,
           fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC,
         );
-        fileIo.copyFileSync(srcFile.fd, destFile.fd);
-        const stat: fileIo.Stat = fileIo.statSync(destPath);
+        await fileIo.copyFile(srcFile.fd, destFile.fd);
+        const stat: fileIo.Stat = await fileIo.stat(destPath);
         staged.push({
           uri,
-          name: fileName,
+          name: safeName,
           stagedPath: destPath,
           size: stat.size,
         });
@@ -98,14 +139,14 @@ export class FilePicker {
       } finally {
         if (destFile !== undefined) {
           try {
-            fileIo.closeSync(destFile);
+            await fileIo.close(destFile);
           } catch {
             // Ignore close errors.
           }
         }
         if (srcFile !== undefined) {
           try {
-            fileIo.closeSync(srcFile);
+            await fileIo.close(srcFile);
           } catch {
             // Ignore close errors.
           }
@@ -120,7 +161,7 @@ export class FilePicker {
     if (!ctx) {
       return;
     }
-    const stageDir: string = `${ctx.cacheDir}/${STAGE_SUBDIR}`;
+    const stageDir: string = `${ctx.cacheDir}/${TRANSFER_CACHE_DIR}`;
     try {
       if (!fileIo.accessSync(stageDir)) {
         return;
@@ -132,7 +173,7 @@ export class FilePicker {
         try {
           const stat: fileIo.Stat = fileIo.statSync(fullPath);
           if (stat.mtime < cutoffSec) {
-            fileIo.unlinkSync(fullPath);
+            deleteEntryRecursiveSync(fullPath);
           }
         } catch {
           // Ignore per-file cleanup errors.

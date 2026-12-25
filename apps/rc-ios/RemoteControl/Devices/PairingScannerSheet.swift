@@ -10,6 +10,7 @@ struct PairingScannerSheet: View {
     var uiHapticLevel: HapticLevel = .medium
     let onCode: (String) -> Void
     let openSettings: () -> Void
+    @AppStorage(AppLanguage.defaultsKey) private var language = AppLanguage.system
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var phase
     @State private var permission = AVCaptureDevice.authorizationStatus(for: .video)
@@ -29,38 +30,38 @@ struct PairingScannerSheet: View {
                     scanner
                 } else if permission == .denied {
                     Spacer(minLength: 0)
-                    Text("未获准使用相机。你可以在设置中允许访问，从相册选图，或返回粘贴连接码。")
-                    Button("前往设置", action: openSettings)
+                    Text(language.choose("未获准使用相机。你可以在设置中允许访问，从相册选图，或返回粘贴连接码。", "Camera access is off. Allow it in Settings, choose a photo, or go back to paste a code."))
+                    Button(language.choose("前往设置", "Open Settings"), action: openSettings)
                         .buttonStyle(.bordered)
                     fallbackActions
                     Spacer(minLength: 0)
                 } else if permission == .restricted || cameraState == .failed {
                     Spacer(minLength: 0)
-                    Text("相机不可用。你可以从相册选择二维码图片，或返回粘贴连接码。")
+                    Text(language.choose("相机不可用。你可以从相册选择二维码图片，或返回粘贴连接码。", "The camera is unavailable. Choose a QR code from Photos or go back to paste a code."))
                     if cameraState == .failed {
-                        Button("重试相机", action: resetCaptureState)
+                        Button(language.choose("重试相机", "Retry Camera"), action: resetCaptureState)
                             .buttonStyle(.bordered)
                     }
                     fallbackActions
                     Spacer(minLength: 0)
                 } else if !closing {
                     Spacer(minLength: 0)
-                    ProgressView("正在打开相机")
+                    ProgressView(language.choose("正在打开相机", "Opening camera"))
                     fallbackActions
                     Spacer(minLength: 0)
                 }
             }
             .multilineTextAlignment(.center)
             .padding(.horizontal, Theme.Spacing.l)
-            .navigationTitle("扫描二维码")
+            .navigationTitle(MobileUiStrings.scannerScannerTitle(isChinese: !language.resolvedIsEnglish()))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("返回", action: close)
+                    Button(MobileUiStrings.commonBack(isChinese: !language.resolvedIsEnglish()), action: close)
                 }
                 ToolbarItem(placement: .primaryAction) {
                     PhotosPicker(selection: $selectedPhoto, matching: .images) {
-                        Label("相册", systemImage: "photo.on.rectangle")
+                        Label(MobileUiStrings.scannerScannerPhotoPicker(isChinese: !language.resolvedIsEnglish()), systemImage: "photo.on.rectangle")
                     }
                 }
             }
@@ -93,7 +94,7 @@ struct PairingScannerSheet: View {
                 .overlay(alignment: .bottomTrailing) {
                     if torchAvailable && cameraState == .scanning {
                         Button { torchCommand &+= 1 } label: {
-                            Label(torchActive ? "关闭手电筒" : "打开手电筒",
+                            Label(torchActive ? language.choose("关闭手电筒", "Turn flashlight off") : language.choose("打开手电筒", "Turn flashlight on"),
                                   systemImage: torchActive ? "flashlight.on.fill" : "flashlight.off.fill")
                                 .labelStyle(.iconOnly)
                                 .frame(width: Theme.Size.hit, height: Theme.Size.hit)
@@ -120,12 +121,12 @@ struct PairingScannerSheet: View {
     private var fallbackActions: some View {
         HStack(spacing: Theme.Spacing.m) {
             PhotosPicker(selection: $selectedPhoto, matching: .images) {
-                Label("从相册选图", systemImage: "photo.on.rectangle")
+                Label(MobileUiStrings.scannerScannerPhotoPicker(isChinese: !language.resolvedIsEnglish()), systemImage: "photo.on.rectangle")
             }
             .buttonStyle(.bordered)
 
             Button(action: close) {
-                Label("粘贴连接码", systemImage: "doc.on.clipboard")
+                Label(MobileUiStrings.scannerScannerSwitchPaste(isChinese: !language.resolvedIsEnglish()), systemImage: "doc.on.clipboard")
             }
             .buttonStyle(.bordered)
         }
@@ -133,9 +134,9 @@ struct PairingScannerSheet: View {
 
     private var scannerHint: String {
         if let photoError { return photoError }
-        if cameraState == .interrupted { return "相机暂时不可用，恢复后会继续扫描。" }
-        if unrelated { return "这不是连接码、中转码或 EasyTier 房间码，请扫描电脑上的二维码。" }
-        return "将电脑上的配对二维码放入框内，或从相册选择截图。"
+        if cameraState == .interrupted { return language.choose("相机暂时不可用，恢复后会继续扫描。", "Scanning will resume when the camera is available.") }
+        if unrelated { return language.choose("这不是连接码、中转码或 EasyTier 房间码，请扫描电脑上的二维码。", "This is not a connection, relay, or EasyTier room code. Scan the QR code on the computer.") }
+        return language.choose("将电脑上的配对二维码放入框内，或从相册选择截图。", "Point the camera at the pairing QR code on the computer, or choose a screenshot from Photos.")
     }
 
     private func scanPhotoItem(_ item: PhotosPickerItem) {
@@ -143,7 +144,7 @@ struct PairingScannerSheet: View {
         Task {
             defer { selectedPhoto = nil }
             guard let data = try? await item.loadTransferable(type: Data.self) else {
-                photoError = "无法读取所选图片，请重试或直接粘贴连接码。"
+                photoError = language.choose("无法读取所选图片，请重试或直接粘贴连接码。", "Could not read the photo. Try again or paste the code.")
                 return
             }
             let result = await Task.detached(priority: .userInitiated) {
@@ -157,9 +158,9 @@ struct PairingScannerSheet: View {
                 onCode(code)
             case .unrelated:
                 unrelated = true
-                photoError = "图片中的二维码不是连接码、中转码或 EasyTier 房间码。"
+                photoError = language.choose("图片中的二维码不是连接码、中转码或 EasyTier 房间码。", "The QR code in this photo is not a connection, relay, or EasyTier room code.")
             case nil:
-                photoError = "未在图片中识别到二维码，请换一张清晰截图或直接粘贴连接码。"
+                photoError = language.choose("未在图片中识别到二维码，请换一张清晰截图或直接粘贴连接码。", "No QR code was found. Choose a clearer screenshot or paste the code.")
             }
         }
     }

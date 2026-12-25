@@ -13,7 +13,6 @@ struct SettingsSheet: View {
     @State private var releaseNotesPayload: ReleaseNotesPayload?
     @FocusState private var nameFocused: Bool
     @AppStorage(AppAppearance.storageKey) private var appearance = AppAppearance.system
-    @AppStorage(GlassTranslucency.storageKey) private var glassTranslucency = GlassTranslucency.defaultValue
 
     private var relayOnlyBinding: Binding<Bool> {
         Binding(get: { model.relayOnly }, set: { model.setRelayOnly($0) })
@@ -43,10 +42,10 @@ struct SettingsSheet: View {
                             .focused($nameFocused)
                             .onSubmit(save)
                             .submitLabel(.done)
-                            .accessibilityLabel(model.tr("设备名称", "Device Name"))
-                            .accessibilityHint("留空时使用 \(model.modelName)")
+                            .accessibilityLabel(MobileUiStrings.settingsDeviceNameLabel(isChinese: !model.isEnglish))
+                            .accessibilityHint(model.tr("留空时使用 \(model.modelName)", "Uses \(model.modelName) when left empty"))
                     } label: {
-                        Label(model.tr("设备名称", "Device Name"), systemImage: "ipad.and.iphone")
+                        Label(MobileUiStrings.settingsDeviceNameLabel(isChinese: !model.isEnglish), systemImage: "ipad.and.iphone")
                     }
                     if !model.localDeviceId.isEmpty {
                         LabeledContent {
@@ -55,7 +54,7 @@ struct SettingsSheet: View {
                                     .font(.system(.footnote, design: .monospaced))
                                     .foregroundStyle(.secondary)
                                     .lineLimit(1)
-                                Button(idCopied ? model.tr("已复制", "Copied") : model.tr("复制", "Copy")) {
+                                Button(idCopied ? model.tr("已复制", "Copied") : MobileUiStrings.settingsCopyBtn(isChinese: !model.isEnglish)) {
                                     UIPasteboard.general.string = model.localDeviceId
                                     idCopied = true
                                     UIAccessibility.post(notification: .announcement, argument: model.tr("已复制完整本机 ID", "Copied full device ID"))
@@ -65,70 +64,61 @@ struct SettingsSheet: View {
                                 .disabled(idCopied)
                             }
                         } label: {
-                            Label(model.tr("本机 ID", "Device ID"), systemImage: "number")
+                            Label(MobileUiStrings.settingsDeviceIdLabel(isChinese: !model.isEnglish), systemImage: "number")
                         }
                     }
                 } header: {
-                    Text(model.tr("本机", "This Device"))
+                    Text(MobileUiStrings.settingsSecThisDevice(isChinese: !model.isEnglish))
                 } footer: {
                     Text(saved ? model.tr("已保存设备名称", "Device name saved") : model.tr("电脑上看到的这台设备的名称，最多 \(AppModel.maxNameLength) 个字，留空则使用设备型号", "Name shown to computers (up to \(AppModel.maxNameLength) chars; leave empty for model name)"))
                 }
 
-                Section(model.tr("外观与语言", "Appearance & Language")) {
+                Section(MobileUiStrings.settingsSecAppearance(isChinese: !model.isEnglish)) {
                     Picker(selection: $appearance) {
-                        Text(model.tr("跟随系统", "System")).tag(AppAppearance.system)
-                        Text(model.tr("浅色", "Light")).tag(AppAppearance.light)
-                        Text(model.tr("深色", "Dark")).tag(AppAppearance.dark)
+                        Text(MobileUiStrings.settingsThemeSystem(isChinese: !model.isEnglish)).tag(AppAppearance.system)
+                        Text(MobileUiStrings.settingsThemeLight(isChinese: !model.isEnglish)).tag(AppAppearance.light)
+                        Text(MobileUiStrings.settingsThemeDark(isChinese: !model.isEnglish)).tag(AppAppearance.dark)
                     } label: {
-                        Label(model.tr("主题", "Theme"), systemImage: "circle.lefthalf.filled")
-                    }
-                    VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
-                        LabeledContent {
-                            Text(glassTranslucency.rounded() / 100, format: .percent.precision(.fractionLength(0)))
-                                .foregroundStyle(.secondary)
-                                .monospacedDigit()
-                        } label: {
-                            Label(model.tr("背景通透度", "Background Translucency"), systemImage: "square.2.layers.3d")
-                        }
-                        Slider(value: $glassTranslucency, in: 0...100, step: 1)
-                            .accessibilityLabel(model.tr("背景通透度", "Background Translucency"))
-                            .accessibilityValue(Text(glassTranslucency.rounded() / 100, format: .percent.precision(.fractionLength(0))))
+                        Label(MobileUiStrings.settingsThemeTitle(isChinese: !model.isEnglish), systemImage: "circle.lefthalf.filled")
                     }
                     Picker(selection: languageBinding) {
                         ForEach(AppLanguage.allCases) { lang in
                             Text(lang.label(isEnglish: model.isEnglish)).tag(lang)
                         }
                     } label: {
-                        Label(model.tr("语言", "Language"), systemImage: "globe")
+                        Label(MobileUiStrings.settingsLangTitle(isChinese: !model.isEnglish), systemImage: "globe")
                     }
                 }
 
                 Section {
                     if model.ownRelayCount > 0 {
                         Toggle(isOn: relayOnlyBinding) {
-                            Label("只走中转", systemImage: "arrow.triangle.branch")
+                            Label(model.tr("只走中转", "Relay Only"), systemImage: "arrow.triangle.branch")
                         }
                     }
                     Picker(selection: touchModeBinding) {
-                        Text("触控板").tag(TouchMode.trackpad)
-                        Text("直触").tag(TouchMode.direct)
+                        Text(model.tr("触控板", "Trackpad")).tag(TouchMode.trackpad)
+                        Text(model.tr("直触", "Direct")).tag(TouchMode.direct)
                     } label: {
-                        Label("默认触控模式", systemImage: "hand.point.up.left")
+                        Label(model.tr("默认触控模式", "Default Touch Mode"), systemImage: "hand.point.up.left")
                     }
                 } header: {
-                    Text("连接")
+                    Text(model.tr("连接", "Connection"))
                 } footer: {
                     Text(connectionFooter)
                 }
 
                 Section {
                     Toggle(isOn: Binding(get: { model.audioEnabled }, set: model.setAudioEnabled)) {
-                        Label("允许播放电脑声音", systemImage: "speaker.wave.2")
+                        Label(model.tr("允许播放电脑声音", "Play Computer Audio"), systemImage: "speaker.wave.2")
                     }
                 } header: {
-                    Text("声音")
+                    Text(MobileUiStrings.audioFsAudio(isChinese: !model.isEnglish))
                 } footer: {
-                    Text("开启后可在远程会话中调节本机播放音量。关闭不影响电脑自身的音量。")
+                    Text(model.tr(
+                        "开启后可在远程会话中调节本机播放音量。关闭不影响电脑自身的音量。",
+                        "When enabled, you can adjust playback volume during a session without changing the computer's own volume."
+                    ))
                 }
 
                 Section {
@@ -157,7 +147,7 @@ struct SettingsSheet: View {
 
                 NetworkCheckSection(model: model)
 
-                Section(model.tr("关于", "About")) {
+                Section(MobileUiStrings.settingsSecAbout(isChinese: !model.isEnglish)) {
                     LabeledContent {
                         Text(Self.version)
                     } label: {
@@ -180,7 +170,7 @@ struct SettingsSheet: View {
                     }
                 }
             }
-            .navigationTitle(model.tr("设置", "Settings"))
+            .navigationTitle(MobileUiStrings.commonSettings(isChinese: !model.isEnglish))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
@@ -212,7 +202,7 @@ struct SettingsSheet: View {
                 AddDeviceSheet(model: model).modifier(AppAppearanceModifier())
             }
             .confirmationDialog(
-                "移除自建中转",
+                model.tr("移除自建中转", "Remove Private Relay"),
                 isPresented: Binding(
                     get: { relayToRemove != nil },
                     set: { if !$0 { relayToRemove = nil } }
@@ -224,7 +214,7 @@ struct SettingsSheet: View {
                     model.removeOwnRelay(relay.url)
                     relayToRemove = nil
                 }
-                Button(model.tr("取消", "Cancel"), role: .cancel) {
+                Button(MobileUiStrings.commonCancel(isChinese: !model.isEnglish), role: .cancel) {
                     relayToRemove = nil
                 }
             } message: { _ in
@@ -383,7 +373,7 @@ struct NetworkCheckSection: View {
             HStack(spacing: Theme.Spacing.m) {
                 Label {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(model.tr("网络检测", "Network Diagnostics"))
+                        Text(MobileUiStrings.settingsNetCheckTitle(isChinese: !model.isEnglish))
                         Text(statusLine)
                             .font(.footnote)
                             .foregroundStyle(statusColor)
@@ -412,14 +402,14 @@ struct NetworkCheckSection: View {
                             .buttonStyle(.bordered)
                             .disabled(aiCopied)
                         }
-                        Button(copied ? model.tr("已复制", "Copied") : model.tr("复制诊断报告", "Copy Report"), action: copyReport)
+                        Button(copied ? model.tr("已复制", "Copied") : MobileUiStrings.settingsNetCheckCopyReport(isChinese: !model.isEnglish), action: copyReport)
                             .buttonStyle(.bordered)
                             .disabled(copied)
                     }
                 }
             }
         } header: {
-            Text(model.tr("网络", "Network"))
+            Text(MobileUiStrings.settingsSecNetwork(isChinese: !model.isEnglish))
         } footer: {
             Text(model.tr(
                 "仅作只读检测，不会修改这台设备的网络设置；连不上或延迟高时可复制诊断报告排查",
@@ -456,7 +446,7 @@ struct NetworkCheckSection: View {
     private var actions: some View {
         switch model.networkCheck {
         case .idle:
-            Button(model.tr("开始检测", "Run Check")) { model.runNetworkCheck() }
+            Button(MobileUiStrings.settingsNetCheckStart(isChinese: !model.isEnglish)) { model.runNetworkCheck() }
                 .buttonStyle(.bordered)
         case .running:
             ProgressView()
@@ -472,12 +462,12 @@ struct NetworkCheckSection: View {
                     .buttonStyle(.bordered)
                     .accessibilityLabel(collapsed ? model.tr("展开诊断详情", "Show diagnostics") : model.tr("收起诊断详情", "Hide diagnostics"))
                 }
-                Button(model.tr("重测", "Retest")) { model.runNetworkCheck() }
+                Button(MobileUiStrings.settingsNetCheckRetest(isChinese: !model.isEnglish)) { model.runNetworkCheck() }
                     .buttonStyle(.bordered)
                     .accessibilityLabel(model.tr("重新检测", "Run diagnostics again"))
             }
         case .failed:
-            Button(model.tr("重试", "Retry")) { model.runNetworkCheck() }
+            Button(MobileUiStrings.commonRetry(isChinese: !model.isEnglish)) { model.runNetworkCheck() }
                 .buttonStyle(.bordered)
         }
     }
@@ -485,7 +475,7 @@ struct NetworkCheckSection: View {
     private var statusLine: String {
         switch model.networkCheck {
         case .idle:
-            return model.tr("检测当前网络、IPv6、NAT 与中转连通性", "Check network, IPv6, NAT, and relay reachability")
+            return MobileUiStrings.settingsNetCheckIdle(isChinese: !model.isEnglish)
         case .running:
             return model.tr("正在检测，约 3–5 秒…", "Running diagnostics (~3–5s)…")
         case .done(let report):
@@ -522,7 +512,7 @@ struct NetworkCheckSection: View {
             HStack(alignment: .firstTextBaseline) {
                 Image(systemName: Self.symbol(.warn))
                     .foregroundStyle(Self.color(.warn))
-                    .accessibilityLabel(Self.levelName(.warn))
+                    .accessibilityLabel(Self.levelName(.warn, isEnglish: model.isEnglish))
                 Text(model.tr("本地网络权限", "Local Network Permission"))
                 Spacer(minLength: Theme.Spacing.s)
                 Text(model.tr("未开启", "Off"))
@@ -556,7 +546,7 @@ struct NetworkCheckSection: View {
             HStack(alignment: .firstTextBaseline) {
                 Image(systemName: Self.symbol(item.level))
                     .foregroundStyle(Self.color(item.level))
-                    .accessibilityLabel(Self.levelName(item.level))
+                    .accessibilityLabel(Self.levelName(item.level, isEnglish: model.isEnglish))
                 Text(item.title)
                 Spacer(minLength: Theme.Spacing.s)
                 Text(item.value)
@@ -590,12 +580,12 @@ struct NetworkCheckSection: View {
         }
     }
 
-    static func levelName(_ level: NetworkCheckLevel) -> String {
+    static func levelName(_ level: NetworkCheckLevel, isEnglish: Bool = false) -> String {
         switch level {
-        case .ok: return "正常"
-        case .info: return "信息"
-        case .warn: return "注意"
-        case .error: return "异常"
+        case .ok: return isEnglish ? "OK" : "正常"
+        case .info: return isEnglish ? "Info" : "信息"
+        case .warn: return isEnglish ? "Warning" : "注意"
+        case .error: return isEnglish ? "Error" : "异常"
         }
     }
 }
@@ -643,7 +633,7 @@ struct UpdateCheckRow: View {
                     .buttonStyle(.borderedProminent)
             }
         case .failed:
-            Button(model.tr("重试", "Retry")) { model.checkForUpdates() }
+            Button(MobileUiStrings.commonRetry(isChinese: !model.isEnglish)) { model.checkForUpdates() }
                 .buttonStyle(.bordered)
         }
     }
@@ -651,8 +641,8 @@ struct UpdateCheckRow: View {
     private var statusText: String {
         switch model.updatePhase {
         case .idle: return model.tr("手动检查 GitHub 最新版本", "Check GitHub for the latest release")
-        case .checking: return model.tr("正在检查更新…", "Checking for updates…")
-        case .upToDate: return model.tr("已是最新版本", "Up to date")
+        case .checking: return MobileUiStrings.settingsUpdChecking(isChinese: !model.isEnglish)
+        case .upToDate: return MobileUiStrings.settingsUpdUpToDate(isChinese: !model.isEnglish)
         case .available(let release): return model.tr("发现新版本 v\(release.version)", "Update available: v\(release.version)")
         case .failed(let message): return message
         }
@@ -769,7 +759,7 @@ struct AutoUnlockSettingsSection: View {
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
                     ToolbarItem(placement: .cancellationAction) {
-                        Button(model.tr("取消", "Cancel")) { editingDevice = nil }
+                        Button(MobileUiStrings.commonCancel(isChinese: !model.isEnglish)) { editingDevice = nil }
                     }
                     ToolbarItem(placement: .confirmationAction) {
                         Button(model.tr("保存", "Save")) {

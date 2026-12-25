@@ -49,7 +49,18 @@ struct Feedback: Equatable {
 /// App state, the iOS counterpart of Android's RcViewModel. Used on the main queue only;
 /// engine calls that may block go to a background queue.
 final class AppModel: ObservableObject {
-    @Published var layer: AppLayer = .devices
+    @Published var layer: AppLayer = .devices {
+        didSet {
+            guard layer != oldValue else { return }
+            if oldValue == .fullscreen {
+                virtualGamepadOpen = false
+                if fullscreenOrientation != .auto { unlockOrientation() }
+            }
+            if layer == .fullscreen && fullscreenOrientation != .auto {
+                applyFullscreenOrientation()
+            }
+        }
+    }
     @Published var localDeviceId = ""
     @Published var ownRelayCount = 0
     @Published var ownRelays: [OwnRelay] = []
@@ -77,6 +88,8 @@ final class AppModel: ObservableObject {
     @Published private(set) var vdisplayPreferences = VirtualDisplayPreferences()
     @Published private(set) var createVirtualDisplayOpen = false
     @Published private(set) var creatingDisplayForNoDisplay = false
+    @Published private(set) var sessionMonitorDpi: [String: Int] = [:]
+    @Published private(set) var privacyNotice = ""
     @Published private(set) var privacyScreen = false
     @Published private(set) var privacyAllowed = false
     @Published private(set) var privacyPhysical = false
@@ -108,8 +121,11 @@ final class AppModel: ObservableObject {
     }
     @Published private(set) var touchMode: TouchMode = .trackpad
     @Published private(set) var touchCapable = false
+    @Published private(set) var nativeMultiTouch = false
     @Published private(set) var gamepadDriver = GamepadDriver.unknown
     @Published private(set) var gamepadDriverError = ""
+    @Published private(set) var virtualGamepadOpen = false
+    @Published private(set) var physicalGamepadCount = 0
     @Published var gamepadEnabled = true
     @Published var gamepadRumbleEnabled = true
     @Published private(set) var directIme = false
@@ -149,6 +165,7 @@ final class AppModel: ObservableObject {
     @Published private(set) var hasLanTargets = false
     private var lanProbeGeneration = 0
     /// Interface orientations the app allows right now (the ⟳ button locks one).
+    @Published private(set) var fullscreenOrientation = FullscreenOrientation.auto
     @Published private(set) var orientationLock: UIInterfaceOrientationMask = .all
 
     let modelName: String
@@ -201,7 +218,7 @@ final class AppModel: ObservableObject {
     private var initState: InitState = .idle
     private var toastWork: DispatchWorkItem?
     private var privacyTimeoutWork: DispatchWorkItem?
-    private let io = DispatchQueue(label: "rc.io", qos: .userInitiated)
+    let io = DispatchQueue(label: "rc.io", qos: .userInitiated)
     /// The network check blocks for seconds; it must never hold up input on `io`.
     private let checkQueue = DispatchQueue(label: "rc.netcheck", qos: .userInitiated)
     /// Pasting a code blocks for up to tens of seconds (claims, relay registration): never on `io`.
@@ -257,7 +274,8 @@ final class AppModel: ObservableObject {
             maxLength: Self.maxNameLength
         )
         customName = defaults.string(forKey: "device_name") ?? ""
-        relayOnly = defaults.bool(forKey: "relay_only")
+        fullscreenOrientation = defaults.string(forKey: "fullscreen_orientation").flatMap(FullscreenOrientation.init(rawValue:)) ?? .auto
+        nativeMultiTouch = defaults.bool(forKey: "native_multi_touch")
         audioEnabled = defaults.bool(forKey: "audio_enabled")
         clipboardSyncEnabled = (defaults.object(forKey: "clipboard_sync_enabled") as? Bool) ?? true
         clipboardAutoPush = (defaults.object(forKey: "clipboard_auto_push") as? Bool) ?? true
@@ -272,11 +290,10 @@ final class AppModel: ObservableObject {
             preferredTouchMode = raw == "direct" ? .direct : .trackpad
         }
         touchMode = preferredTouchMode
-        quality = QualityPrefs(
-            resPreset: defaults.integer(forKey: "quality_res"),
-            fpsPreset: defaults.integer(forKey: "quality_fps"),
-            mbpsPreset: defaults.integer(forKey: "quality_mbps")
-        ).sanitized()
+        loadStreamPreferences(for: nil)
+        gamepads.$names.combineLatest($layer)
+            .map { names, layer in layer == .fullscreen ? names.count : 0 }
+            .removeDuplicates().assign(to: &$physicalGamepadCount)
         if let data = defaults.data(forKey: Self.feedbackPrefsKey),
            let decoded = try? JSONDecoder().decode(FeedbackPrefs.self, from: data) {
             feedbackPrefs = decoded
@@ -666,7 +683,7 @@ final class AppModel: ObservableObject {
         io.async {
             self.bridge.setLocalSubnets(lan.subnets)
             self.bridge.setLanTargets(lan.csv)
-            self.bridge.triggerScan()
+            self.bridge.listDevices()
         }
     }
 
@@ -820,19 +837,22 @@ final class AppModel: ObservableObject {
 
     // MARK: - Devices
 
-    func pasteCode(_ raw: String) {
+    func pasteCode(_ raw: String, showToastResult: Bool = false) {
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        pasteSeq += 1
+        func finish(_ result: Feedback) {
+            self.pasteBusy = false
+            self.pasteFeedback = showToastResult ? nil : result
+            if showToastResult { self.showToast(result.message) }
+        }
         guard !text.isEmpty else {
-            pasteFeedback = Feedback(ok: false, message: tr("请先粘贴连接码、中转码或房间码", "Paste a connection, relay, or room code first"))
+            finish(Feedback(ok: false, message: tr("请先粘贴连接码、中转码或房间码", "Paste a connection, relay, or room code first")))
             return
         }
         if text.hasPrefix(EasyTierRoomCodec.prefix) {
-            pasteSeq += 1
-            pasteBusy = false
-            pasteFeedback = applyEasyTierRoomCode(text, enable: true)
+            finish(applyEasyTierRoomCode(text, enable: true))
             return
         }
-        pasteSeq += 1
         let seq = pasteSeq
         pasteBusy = true
         pasteFeedback = nil
@@ -841,9 +861,8 @@ final class AppModel: ObservableObject {
             DispatchQueue.main.async {
                 // A newer paste or a reopened Add sheet owns the feedback now.
                 guard seq == self.pasteSeq else { return }
-                self.pasteBusy = false
                 let text = res?.message ?? "连接码解析失败，请检查后重试"
-                self.pasteFeedback = Feedback(ok: res?.ok ?? false, message: Self.forThisDevice(text))
+                finish(Feedback(ok: res?.ok ?? false, message: Self.forThisDevice(text)))
             }
         }
     }
@@ -1075,6 +1094,7 @@ final class AppModel: ObservableObject {
         pictureInPicture.cancel()
         let targetLayer: AppLayer = initialDisplay == nil ? .hub : layer
         let watchMode: WindowWatchMode = targetLayer == .hub ? .full : (window == nil ? .off : .list)
+        loadStreamPreferences(for: device.id)
         let request = targetLayer == .fullscreen ? quality.hostRequest : QualityPrefs.hubPreview
         sessionGeneration += 1
         let generation = sessionGeneration
@@ -1205,6 +1225,7 @@ final class AppModel: ObservableObject {
         }
         layer = .devices
         activeDevice = nil
+        loadStreamPreferences(for: nil)
         hostMac = false
         hostLinux = false
         phase = .idle
@@ -1273,6 +1294,13 @@ final class AppModel: ObservableObject {
             self.bridge.setWatchWindows(WindowWatchMode.full.rawValue)
         }
         syncHostQuality()
+    }
+
+    func moveWindowToMonitor(_ window: RunningWindowItem, monitorIndex: Int) {
+        guard phase == .connected, !remoteLocked, !hasBlockingHint, !monitorSwitch.isPending,
+              streamWindowList.contains(where: { $0.hwnd == window.hwnd }),
+              monitors.contains(where: { $0.index == monitorIndex }) else { return }
+        io.async { self.bridge.moveWindowToMonitor(window.hwnd, monitor: monitorIndex) }
     }
 
     /// First tap raises the window for the hub preview; tapping the selected card again enters fullscreen.
@@ -1396,22 +1424,34 @@ final class AppModel: ObservableObject {
     func setTouchMode(_ mode: TouchMode) {
         if mode == .native {
             guard touchCapable, canSendSessionInput else { return }
-            touchMode = .native
+            setNativeMultiTouch(true)
         } else {
+            if nativeMultiTouch { setNativeMultiTouch(false) }
             setDefaultTouchMode(mode)
         }
+    }
+
+    func setNativeMultiTouch(_ enabled: Bool) {
+        nativeMultiTouch = enabled
+        defaults.set(enabled, forKey: "native_multi_touch")
+        touchMode = enabled && touchCapable ? .native : preferredTouchMode
     }
 
     func onTouchCapability(_ supported: Bool) {
         guard sessionIsAlive else { return }
         if touchCapable != supported { touchCapable = supported }
-        if !supported && touchMode == .native { touchMode = preferredTouchMode }
+        touchMode = nativeMultiTouch && supported ? .native : preferredTouchMode
     }
 
     var gamepadSessionToken: UInt64? {
         guard gamepadEnabled, gamepadDriver == .installed, !hostMac, canSendSessionInput,
               !sessionSheetPresented, !createVirtualDisplayOpen, !remoteLocked else { return nil }
         return sessionGeneration
+    }
+
+    func setVirtualGamepadOpen(_ open: Bool) {
+        guard !open || (layer == .fullscreen && phase == .connected && !remoteLocked && !hostMac && !hostLinux && gamepadDriver != .unknown) else { return }
+        virtualGamepadOpen = open
     }
 
     func installGamepadDriver(for token: UInt64) {
@@ -1442,6 +1482,7 @@ final class AppModel: ObservableObject {
     private func resetHostInputCapabilities() {
         driverInstallTimeout?.cancel()
         driverInstallTimeout = nil
+        virtualGamepadOpen = false
         gamepadDriver = .unknown
         gamepadDriverError = ""
         touchCapable = false
@@ -1467,14 +1508,14 @@ final class AppModel: ObservableObject {
     func setDefaultTouchMode(_ mode: TouchMode) {
         guard mode != .native else { return }
         preferredTouchMode = mode
-        touchMode = mode
+        if !nativeMultiTouch || !touchCapable { touchMode = mode }
         defaults.set(mode == .direct ? "direct" : "trackpad", forKey: "touch_mode")
     }
 
     func setRelayOnly(_ on: Bool) {
         guard !monitorSwitch.isPending, on != relayOnly else { return }
         relayOnly = on
-        defaults.set(on, forKey: "relay_only")
+        streamPreferences.saveRelayOnly(on)
         if sessionIsAlive { io.async { self.bridge.setRelayOnly(on) } }
     }
 
@@ -1668,13 +1709,21 @@ final class AppModel: ObservableObject {
         updateFeedbackPrefs(.defaults)
     }
 
+    private var streamPreferences: StreamPreferences {
+        StreamPreferences(defaults: defaults, deviceID: activeDevice?.id)
+    }
+
+    private func loadStreamPreferences(for deviceID: String?) {
+        let prefs = StreamPreferences(defaults: defaults, deviceID: deviceID)
+        quality = prefs.quality
+        relayOnly = prefs.relayOnly
+    }
+
     func setQuality(_ next: QualityPrefs) {
         let q = next.sanitized()
         guard q != quality else { return }
         quality = q
-        defaults.set(q.resPreset, forKey: "quality_res")
-        defaults.set(q.fpsPreset, forKey: "quality_fps")
-        defaults.set(q.mbpsPreset, forKey: "quality_mbps")
+        streamPreferences.save(q)
         syncHostQuality()
     }
 
@@ -1688,7 +1737,7 @@ final class AppModel: ObservableObject {
     private func sendHostQuality(_ req: QualityPrefs.HostRequest) {
         bridge.setQuality(
             fitW: req.fitW, fitH: req.fitH, shortSide: req.shortSide,
-            fps: req.fps, kbps: req.kbps, autoFps: req.autoFps
+            fps: req.fps, kbps: req.kbps, autoFps: req.autoFps, yuv444: req.yuv444
         )
     }
 
@@ -1750,6 +1799,7 @@ final class AppModel: ObservableObject {
             return
         }
         let want = !privacyScreen
+        privacyNotice = ""
         pendingPrivacy = want
         privacyReported = false
         vdisplayError = nil
@@ -1758,7 +1808,8 @@ final class AppModel: ObservableObject {
         let timeout = DispatchWorkItem { [weak self] in
             guard let self, self.sessionGeneration == generation, self.pendingPrivacy != nil else { return }
             self.pendingPrivacy = nil
-            self.showToast("隐私屏操作超时，请重试")
+            self.privacyNotice = self.tr("隐私屏操作超时，请重试", "Privacy screen request timed out. Try again.")
+            self.showToast(self.privacyNotice)
         }
         privacyTimeoutWork = timeout
         DispatchQueue.main.asyncAfter(deadline: .now() + 15, execute: timeout)
@@ -1769,7 +1820,7 @@ final class AppModel: ObservableObject {
         guard !on || vdisplayPreferences.canEnableAutoPrivacy(hostMac: hostMac, driver: vdriverStatus) else { return }
         guard privacyAllowed, let id = activeDevice?.id, !id.isEmpty, vdisplayPreferences.autoPrivacy != on else { return }
         vdisplayPreferences.autoPrivacy = on
-        io.async { self.bridge.setAutoPrivacy(id: id, on: on) }
+        bridge.setAutoPrivacy(id: id, on: on)
     }
 
     func setPrivacyOverlay(_ overlay: Bool) {
@@ -1788,12 +1839,20 @@ final class AppModel: ObservableObject {
     }
 
     func setMonitorDpi(monitorId: String, dpiPercent: Int) {
-        guard phase == .connected, !monitorId.isEmpty else { return }
+        guard phase == .connected, !monitorId.isEmpty, UInt16(exactly: dpiPercent) != nil else { return }
+        sessionMonitorDpi[monitorId] = dpiPercent == 0 ? nil : dpiPercent
+        if vdisplayPreferences.rememberMonitorDpi { vdisplayPreferences.monitorDpi[monitorId] = sessionMonitorDpi[monitorId] }
         io.async { self.bridge.setMonitorDpi(monitorId: monitorId, dpiPercent: dpiPercent) }
     }
 
     func setRememberMonitorDpi(_ enabled: Bool) {
         guard let id = activeDevice?.id, !id.isEmpty, vdisplayPreferences.rememberMonitorDpi != enabled else { return }
+        if enabled {
+            vdisplayPreferences.monitorDpi.merge(sessionMonitorDpi) { _, session in session }
+        } else {
+            sessionMonitorDpi = vdisplayPreferences.monitorDpi.filter { $0.value != 0 }.merging(sessionMonitorDpi) { _, session in session }
+            vdisplayPreferences.monitorDpi.removeAll()
+        }
         vdisplayPreferences.rememberMonitorDpi = enabled
         let token = sessionGeneration
         io.async { self.bridge.setRememberMonitorDpi(id: id, sessionToken: token, enabled: enabled) }
@@ -1817,6 +1876,9 @@ final class AppModel: ObservableObject {
     func removeUnlockCredential(hostId: String) {
         if unlockVault.remove(hostId: hostId) {
             unlockCredentials = unlockVault.listMeta()
+            showToast(tr("已清除保存的解锁凭据", "Saved unlock credential cleared"))
+        } else {
+            showToast(tr("无法清除解锁凭据，请重试", "Could not clear the unlock credential. Try again."))
         }
     }
 
@@ -1873,6 +1935,8 @@ final class AppModel: ObservableObject {
         privacyScreen = false
         privacyAllowed = false
         privacyPhysical = false
+        privacyNotice = ""
+        sessionMonitorDpi.removeAll()
         pendingPrivacy = nil
         lockOnDisconnectSynced = false
         unlockPolicy.reset()
@@ -1889,6 +1953,19 @@ final class AppModel: ObservableObject {
         openCreateVirtualDisplay()
     }
 
+    func setFullscreenOrientation(_ value: FullscreenOrientation) {
+        fullscreenOrientation = value
+        defaults.set(value.rawValue, forKey: "fullscreen_orientation")
+        if layer == .fullscreen { applyFullscreenOrientation() }
+    }
+
+    private func applyFullscreenOrientation() {
+        guard fullscreenOrientation != .auto else { unlockOrientation(); return }
+        guard let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene })
+            .first(where: { $0.activationState == .foregroundActive }), !Self.isWindowed(scene) else { return }
+        requestOrientation(fullscreenOrientation, in: scene)
+    }
+
     /// ⟳: lock the other orientation; the system rotates right away.
     func toggleOrientation(in scene: UIWindowScene?) {
         guard let scene else { return }
@@ -1898,12 +1975,21 @@ final class AppModel: ObservableObject {
             showToast("窗口化显示时无法切换方向，请先将 App 全屏")
             return
         }
+        let target: FullscreenOrientation = scene.interfaceOrientation.isLandscape ? .portrait : .landscape
+        if layer == .fullscreen {
+            fullscreenOrientation = target
+            defaults.set(target.rawValue, forKey: "fullscreen_orientation")
+        }
+        requestOrientation(target, in: scene)
+    }
+
+    private func requestOrientation(_ target: FullscreenOrientation, in scene: UIWindowScene) {
         let previous = OrientationLock.mask
         // Both portrait orientations on iPad, as Android's SENSOR_PORTRAIT; the iPhone build
         // does not support upside-down portrait.
         let portrait: UIInterfaceOrientationMask =
             UIDevice.current.userInterfaceIdiom == .pad ? [.portrait, .portraitUpsideDown] : .portrait
-        let requested: UIInterfaceOrientationMask = scene.interfaceOrientation.isLandscape ? portrait : .landscape
+        let requested: UIInterfaceOrientationMask = target == .portrait ? portrait : .landscape
         let controller = scene.keyWindow?.rootViewController
         orientationLock = requested
         OrientationLock.mask = requested
@@ -1964,6 +2050,16 @@ final class AppModel: ObservableObject {
         for m in mods.reversed() { bridge.key(m, down: false) }
     }
 
+    func sendCtrlAltDel() {
+        guard !hostMac, !hostLinux, !remoteLocked else { return }
+        chord([Scan.ctrl, Scan.alt], Scan.delete)
+    }
+
+    func sendMacForceQuit() {
+        guard hostMac, !remoteLocked else { return }
+        chord([MacKeys.option, MacKeys.command], Scan.esc)
+    }
+
     func sendText(_ s: String) {
         guard canSendSessionInput, !s.isEmpty else { return }
         bridge.text(s)
@@ -1984,6 +2080,10 @@ final class AppModel: ObservableObject {
     func releaseAllInput() {
         bridge.releaseAll()
         onReleasedAll()
+    }
+
+    func openFileTransferDir() {
+        bridge.openFileTransferDir()
     }
 
     /// Main queue: everything was released on the computer (background, leaving fullscreen);
@@ -2371,14 +2471,14 @@ final class AppModel: ObservableObject {
         pendingPrivacy = nil
         if privacyScreen != on { privacyScreen = on }
         if privacyAllowed != allowed { privacyAllowed = allowed }
-        if privacyPhysical != physical { privacyPhysical = physical }
+        privacyPhysical = on && physical
+        privacyNotice = Self.forThisDevice(error)
         privacyReported = true
         syncLockOnDisconnectIfNeeded()
         if !error.isEmpty {
             cancelShortcut()
-            let adapted = Self.forThisDevice(error)
-            vdisplayError = adapted
-            showToast(adapted)
+            vdisplayError = privacyNotice
+            showToast(privacyNotice)
         } else {
             advanceShortcut()
         }
@@ -2512,7 +2612,7 @@ final class AppModel: ObservableObject {
     func onRouteChanged(_ relayOnly: Bool) {
         if self.relayOnly != relayOnly {
             self.relayOnly = relayOnly
-            defaults.set(relayOnly, forKey: "relay_only")
+            streamPreferences.saveRelayOnly(relayOnly)
         }
     }
 
@@ -2545,6 +2645,7 @@ final class AppModel: ObservableObject {
         let hasAuto = !hostId.isEmpty && unlockCredentials[hostId]?.auto == true
         let shouldAuto = unlockPolicy.onLockState(locked: locked, canUnlock: canUnlock, hasAutoCredential: hasAuto)
         if remoteLocked != unlockPolicy.remoteLocked { retireDirectIme(); remoteLocked = unlockPolicy.remoteLocked }
+        if remoteLocked { virtualGamepadOpen = false }
         if remoteCanUnlock != unlockPolicy.remoteCanUnlock { remoteCanUnlock = unlockPolicy.remoteCanUnlock }
         if shouldAuto, let cred = unlockVault.read(hostId: hostId) {
             let secret = cred.secret

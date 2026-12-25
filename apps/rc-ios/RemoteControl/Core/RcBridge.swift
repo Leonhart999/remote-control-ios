@@ -180,20 +180,32 @@ final class RcBridge {
 
     func setLanTargets(_ csv: String) { rc_set_broadcasts(csv) }
     func setLocalSubnets(_ csv: String) { rc_set_local_subnets(csv) }
-    func setDeviceName(_ name: String) { rc_set_device_name(name) }
+    func setDeviceName(_ name: String) { dispatch(["op": "set_device_name", "name": name]) }
     func setLanguage(_ lang: String) { rc_set_language(lang) }
     func sendFiles(_ json: String) -> Bool { rc_send_files(json) }
     func sendText(_ json: String) -> Bool { rc_engine_send_text(json) }
     func cancelFileTransfer(_ json: String) -> Bool { rc_cancel_file_transfer(json) }
     func retryFileTransfer(_ json: String) -> Bool { rc_retry_file_transfer(json) }
     func setSelfForm(_ form: Int) { rc_set_self_form(Int32(clamping: form)) }
-    func renameDevice(id: String, alias: String) { rc_rename_device(id, alias) }
+    func renameDevice(id: String, alias: String) { dispatch(["op": "rename_device", "id": id, "alias": alias]) }
+    func listDevices() { dispatch(["op": "list_devices"]) }
     func triggerScan() { rc_trigger_scan() }
-    func setPrimaryRelay(_ url: String) { rc_set_primary_relay(url) }
+    func setPrimaryRelay(_ url: String) { dispatch(["op": "set_primary_relay", "url": url]) }
     func removeOwnRelay(_ url: String) { rc_remove_own_relay(url) }
     func networkChanged() { rc_network_changed() }
     func onForeground() { rc_on_foreground() }
     func onBackground() { rc_on_background() }
+
+    /// Dispatches a low-frequency JSON RPC command to the engine.
+    func dispatchJson(_ reqJson: String) -> String {
+        RcBridge.take(rc_dispatch_json(reqJson))
+    }
+
+    private func dispatch(_ request: [String: Any]) {
+        // Internal requests contain only strings, booleans and unsigned integers.
+        let data = try! JSONSerialization.data(withJSONObject: request)
+        _ = dispatchJson(String(decoding: data, as: UTF8.self))
+    }
 
     /// Blocks a few seconds; call it off the main queue and off the input queue.
     func diagnoseNetwork(netInfoJson: String, platform: String) -> String {
@@ -269,15 +281,15 @@ final class RcBridge {
         rc_set_monitor_dpi(monitorId, UInt16(min(max(dpiPercent, 0), Int(UInt16.max))))
     }
     func setRememberMonitorDpi(id: String, sessionToken: UInt64, enabled: Bool) {
-        rc_set_remember_monitor_dpi(id, sessionToken, enabled)
+        dispatch(["op": "set_remember_monitor_dpi", "id": id, "token": NSNumber(value: sessionToken), "enabled": enabled])
     }
 
     func focusWindowForPreview(_ hwnd: UInt64, sessionToken: UInt64) {
-        rc_focus_window_for_preview(sessionToken, hwnd)
+        dispatch(["op": "focus_window_for_preview", "token": NSNumber(value: sessionToken), "hwnd": NSNumber(value: hwnd)])
     }
 
     func finishLivePreviewFocus(sessionToken: UInt64) {
-        rc_finish_live_preview_focus(sessionToken)
+        dispatch(["op": "finish_live_preview_focus", "token": NSNumber(value: sessionToken)])
     }
 
     func createVirtualDisplay(id: String, followController: Bool, width: Int, height: Int,
@@ -289,18 +301,23 @@ final class RcBridge {
     func closeVirtualDisplay(_ id: String) { rc_close_virtual_display(id) }
     func installVirtualDisplayDriver() { rc_install_virtual_display_driver() }
     func setPrivacyScreen(_ on: Bool) { rc_set_privacy_screen(on) }
-    func setAutoPrivacy(id: String, on: Bool) { rc_set_auto_privacy(id, on) }
+    func setAutoPrivacy(id: String, on: Bool) {
+        guard let model else { return }
+        model.io.async { [token = model.sessionGeneration] in
+            self.dispatch(["op": "set_auto_privacy", "id": id, "token": NSNumber(value: token), "on": on])
+        }
+    }
     func setPrivacyOverlay(id: String, overlay: Bool) { rc_set_privacy_overlay(id, overlay) }
     func retryPrivacyWithOverlay(id: String) -> Bool { rc_retry_privacy_with_overlay(id) }
     func setLockOnDisconnect(id: String, sessionToken: UInt64, on: Bool) {
-        rc_set_lock_on_disconnect(id, sessionToken, on)
+        dispatch(["op": "set_lock_on_disconnect", "id": id, "token": NSNumber(value: sessionToken), "on": on])
     }
     func sendLockOnDisconnect(id: String, sessionToken: UInt64, on: Bool) {
         rc_send_lock_on_disconnect(id, sessionToken, on)
     }
 
-    func setQuality(fitW: Int, fitH: Int, shortSide: Int, fps: Int, kbps: Int, autoFps: Bool) {
-        rc_set_quality(Int32(fitW), Int32(fitH), Int32(shortSide), Int32(fps), Int32(kbps), false, autoFps)
+    func setQuality(fitW: Int, fitH: Int, shortSide: Int, fps: Int, kbps: Int, autoFps: Bool, yuv444: Bool = false) {
+        rc_set_quality(Int32(fitW), Int32(fitH), Int32(shortSide), Int32(fps), Int32(kbps), yuv444, autoFps)
     }
 
     /// Normalized 0…1 position on the streamed monitor.
@@ -353,6 +370,7 @@ final class RcBridge {
         rc_send_unlock(secret, isPin, auto)
     }
     func releaseAll() { rc_release_all() }
+    func openFileTransferDir() { rc_open_file_transfer_dir() }
 
     /// Sends a local clipboard payload (`format`: 1 = UTF-8 text, 2 = PNG image).
     func sendClipboard(format: UInt8, data: Data) {
@@ -363,12 +381,12 @@ final class RcBridge {
         }
     }
 
-    func remember(_ id: String) { rc_remember_device(id) }
-    func forget(_ id: String) { rc_forget_device(id) }
-    func agreeRemember(_ id: String) { rc_agree_remember(id) }
-    func refuseRemember(_ id: String) { rc_refuse_remember(id) }
-    func cancelRemember(_ id: String) { rc_cancel_remember(id) }
-    func retry(_ id: String) { rc_retry_device(id) }
+    func remember(_ id: String) { dispatch(["op": "remember_device", "id": id]) }
+    func forget(_ id: String) { dispatch(["op": "forget_device", "id": id]) }
+    func agreeRemember(_ id: String) { dispatch(["op": "respond_remember", "id": id, "accept": true]) }
+    func refuseRemember(_ id: String) { dispatch(["op": "respond_remember", "id": id, "accept": false]) }
+    func cancelRemember(_ id: String) { dispatch(["op": "cancel_remember", "id": id]) }
+    func retry(_ id: String) { dispatch(["op": "retry_device", "id": id]) }
 
     // MARK: - Helpers
 

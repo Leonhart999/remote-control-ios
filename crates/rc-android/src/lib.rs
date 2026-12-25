@@ -17,6 +17,7 @@ use jni::{
 use rc_mobile::{
     doctor,
     engine::{self, Engine},
+    ffi_common::{i16c, u16c, unpack_touch_words},
 };
 use rc_viewer::session::Callback;
 
@@ -615,9 +616,7 @@ impl Callback for JniCallback {
 }
 
 fn jstr(env: &mut JNIEnv<'_>, s: JString<'_>) -> String {
-    env.get_string(&s)
-        .map(|g| g.to_string_lossy().into_owned())
-        .unwrap_or_default()
+    env.get_string(&s).map(String::from).unwrap_or_default()
 }
 
 fn to_jstring(env: &mut JNIEnv<'_>, s: &str) -> jstring {
@@ -781,14 +780,12 @@ pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeRetryFile
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSetDeviceName(
-    mut env: JNIEnv<'_>,
+pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeOpenFileTransferDir(
+    _env: JNIEnv<'_>,
     _cls: JClass<'_>,
-    name: JString<'_>,
 ) {
-    let name = jstr(&mut env, name);
     if let Some(eng) = get_engine() {
-        eng.set_device_name(&name);
+        eng.open_file_transfer_dir();
     }
 }
 
@@ -813,20 +810,6 @@ pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSetSelfFo
 ) {
     if let Some(eng) = get_engine() {
         eng.set_self_form(form.clamp(0, u8::MAX as i32) as u8);
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeRenameDevice(
-    mut env: JNIEnv<'_>,
-    _cls: JClass<'_>,
-    id_hex: JString<'_>,
-    alias: JString<'_>,
-) {
-    let id = jstr(&mut env, id_hex);
-    let alias = jstr(&mut env, alias);
-    if let Some(eng) = get_engine() {
-        eng.rename_device(&id, &alias);
     }
 }
 
@@ -856,19 +839,6 @@ pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSetEasyTi
 ) -> jboolean {
     let code = jstr(&mut env, value);
     get_engine().is_some_and(|e| e.set_easytier(&code).is_ok()) as jboolean
-}
-
-/// Sets the primary relay by one of its URLs; an empty string clears it.
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSetPrimaryRelay(
-    mut env: JNIEnv<'_>,
-    _cls: JClass<'_>,
-    url: JString<'_>,
-) {
-    let url = jstr(&mut env, url);
-    if let Some(eng) = get_engine() {
-        eng.set_primary_relay(url.trim());
-    }
 }
 
 /// The default network changed (from a debounced `ConnectivityManager` callback).
@@ -941,13 +911,13 @@ pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeConnect(
     let res = match get_engine() {
         Some(eng) => eng.connect_with_watch_windows_token(
             &id,
-            fit_w.clamp(0, u16::MAX as i32) as u16,
-            fit_h.clamp(0, u16::MAX as i32) as u16,
+            u16c(fit_w),
+            u16c(fit_h),
             fps.clamp(0, 120) as u8,
             relay_only != 0,
-            screen_w.clamp(0, u16::MAX as i32) as u16,
-            screen_h.clamp(0, u16::MAX as i32) as u16,
-            screen_hz.clamp(0, u16::MAX as i32) as u16,
+            u16c(screen_w),
+            u16c(screen_h),
+            u16c(screen_hz),
             rc_proto::proto::WIN_WATCH_FULL,
             session_token as u64,
         ),
@@ -1080,20 +1050,6 @@ pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSetMonito
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSetRememberMonitorDpi(
-    mut env: JNIEnv<'_>,
-    _cls: JClass<'_>,
-    id_hex: JString<'_>,
-    session_token: jlong,
-    enabled: jboolean,
-) {
-    let id = jstr(&mut env, id_hex);
-    if let Some(eng) = get_engine() {
-        eng.set_remember_monitor_dpi(&id, session_token as u64, enabled != 0);
-    }
-}
-
-#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSelectMonitor(
     _env: JNIEnv<'_>,
     _cls: JClass<'_>,
@@ -1212,9 +1168,9 @@ pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSetQualit
 ) {
     if let Some(eng) = get_engine() {
         eng.set_quality(
-            fit_w.clamp(0, u16::MAX as i32) as u16,
-            fit_h.clamp(0, u16::MAX as i32) as u16,
-            short_side.clamp(0, u16::MAX as i32) as u16,
+            u16c(fit_w),
+            u16c(fit_h),
+            u16c(short_side),
             fps.clamp(0, u8::MAX as i32) as u8,
             kbps.max(0) as u32,
             yuv444 != 0,
@@ -1231,7 +1187,7 @@ pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSendMouse
     y: jint,
 ) {
     if let Some(eng) = get_engine() {
-        eng.send_mouse_move(x.clamp(0, 65535) as u16, y.clamp(0, 65535) as u16);
+        eng.send_mouse_move(u16c(x), u16c(y));
     }
 }
 
@@ -1269,19 +1225,11 @@ pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeImeProbe(
 pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSendTouchFrame(
     env: JNIEnv<'_>, _cls: JClass<'_>, words: jni::objects::JIntArray<'_>,
 ) {
-    use rc_proto::proto::{MAX_TOUCH_CONTACTS, TouchContact, TouchFrame};
     let Ok(len) = env.get_array_length(&words) else { return };
-    let mut buf = [0i32; MAX_TOUCH_CONTACTS * 4];
+    let mut buf = [0i32; rc_proto::proto::MAX_TOUCH_CONTACTS * 4];
     let Some(words_buf) = buf.get_mut(..len as usize) else { return };
     if words_buf.len() % 4 != 0 || env.get_int_array_region(&words, 0, words_buf).is_err() { return; }
-    let mut contacts = Vec::with_capacity(words_buf.len() / 4);
-    for v in words_buf.chunks_exact(4) {
-        let (Ok(id), Ok(raw_phase), Ok(x), Ok(y)) =
-            (u8::try_from(v[0]), u8::try_from(v[1]), u16::try_from(v[2]), u16::try_from(v[3])) else { return };
-        let Ok(phase) = raw_phase.try_into() else { return };
-        contacts.push(TouchContact { id, phase, x, y });
-    }
-    if let (Ok(frame), Some(eng)) = (TouchFrame::new(contacts), get_engine()) {
+    if let (Some(frame), Some(eng)) = (unpack_touch_words(words_buf), get_engine()) {
         eng.send_touch_frame(frame);
     }
 }
@@ -1301,8 +1249,8 @@ pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSendPen(
     if let Some(eng) = get_engine() {
         eng.send_pen(
             phase.clamp(0, 4) as u8,
-            x.clamp(0, 65535) as u16,
-            y.clamp(0, 65535) as u16,
+            u16c(x),
+            u16c(y),
             pressure.clamp(0, 1024) as u16,
             tilt_x.clamp(-90, 90) as i8,
             tilt_y.clamp(-90, 90) as i8,
@@ -1319,10 +1267,7 @@ pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSendMouse
     dy: jint,
 ) {
     if let Some(eng) = get_engine() {
-        eng.send_mouse_delta(
-            dx.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
-            dy.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
-        );
+        eng.send_mouse_delta(i16c(dx), i16c(dy));
     }
 }
 
@@ -1343,9 +1288,9 @@ pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeCreateVir
         eng.create_virtual_display(
             &id,
             follow_controller != 0,
-            width.clamp(0, u16::MAX as i32) as u16,
-            height.clamp(0, u16::MAX as i32) as u16,
-            hz.clamp(0, u16::MAX as i32) as u16,
+            u16c(width),
+            u16c(height),
+            u16c(hz),
             mark_has_auto != 0,
             is_auto_kind != 0,
         );
@@ -1386,10 +1331,10 @@ pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSendGamep
             buttons: buttons.clamp(0, u16::MAX as i32) as u16,
             lt: lt.clamp(0, u8::MAX as i32) as u8,
             rt: rt.clamp(0, u8::MAX as i32) as u8,
-            lx: lx.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
-            ly: ly.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
-            rx: rx.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
-            ry: ry.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+            lx: i16c(lx),
+            ly: i16c(ly),
+            rx: i16c(rx),
+            ry: i16c(ry),
         });
     }
 }
@@ -1426,20 +1371,6 @@ pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSetPrivac
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSetAutoPrivacy(
-    mut env: JNIEnv<'_>,
-    _cls: JClass<'_>,
-    id_hex: JString<'_>,
-    session_token: jlong,
-    on: jboolean,
-) {
-    let id = jstr(&mut env, id_hex);
-    if let Some(eng) = get_engine() {
-        eng.set_session_auto_privacy(&id, session_token as u64, on != 0);
-    }
-}
-
-#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSetPrivacyOverlay(
     mut env: JNIEnv<'_>,
     _cls: JClass<'_>,
@@ -1450,20 +1381,6 @@ pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSetPrivac
     let id = jstr(&mut env, id_hex);
     if let Some(eng) = get_engine() {
         eng.set_session_privacy_overlay(&id, session_token as u64, overlay != 0);
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSetLockOnDisconnect(
-    mut env: JNIEnv<'_>,
-    _cls: JClass<'_>,
-    id_hex: JString<'_>,
-    session_token: jlong,
-    on: jboolean,
-) {
-    let id = jstr(&mut env, id_hex);
-    if let Some(eng) = get_engine() {
-        eng.set_lock_on_disconnect(&id, session_token as u64, on != 0);
     }
 }
 
@@ -1488,10 +1405,7 @@ pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSendWheel
     horizontal: jboolean,
 ) {
     if let Some(eng) = get_engine() {
-        eng.send_wheel(
-            delta.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
-            horizontal != 0,
-        );
+        eng.send_wheel(i16c(delta), horizontal != 0);
     }
 }
 
@@ -1503,7 +1417,7 @@ pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSendKey(
     down: jboolean,
 ) {
     if let Some(eng) = get_engine() {
-        eng.send_key(scan.clamp(0, 0xFFFF) as u16, down != 0);
+        eng.send_key(u16c(scan), down != 0);
     }
 }
 
@@ -1514,78 +1428,6 @@ pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeReleaseAl
 ) {
     if let Some(eng) = get_engine() {
         eng.send_release_all();
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeRememberDevice(
-    mut env: JNIEnv<'_>,
-    _cls: JClass<'_>,
-    id_hex: JString<'_>,
-) {
-    let id = jstr(&mut env, id_hex);
-    if let Some(eng) = get_engine() {
-        eng.remember_device(&id);
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeForgetDevice(
-    mut env: JNIEnv<'_>,
-    _cls: JClass<'_>,
-    id_hex: JString<'_>,
-) {
-    let id = jstr(&mut env, id_hex);
-    if let Some(eng) = get_engine() {
-        eng.forget_device(&id);
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeAgreeRemember(
-    mut env: JNIEnv<'_>,
-    _cls: JClass<'_>,
-    id_hex: JString<'_>,
-) {
-    let id = jstr(&mut env, id_hex);
-    if let Some(eng) = get_engine() {
-        eng.agree_remember(&id);
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeRefuseRemember(
-    mut env: JNIEnv<'_>,
-    _cls: JClass<'_>,
-    id_hex: JString<'_>,
-) {
-    let id = jstr(&mut env, id_hex);
-    if let Some(eng) = get_engine() {
-        eng.refuse_remember(&id);
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeCancelRemember(
-    mut env: JNIEnv<'_>,
-    _cls: JClass<'_>,
-    id_hex: JString<'_>,
-) {
-    let id = jstr(&mut env, id_hex);
-    if let Some(eng) = get_engine() {
-        eng.cancel_remember(&id);
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeRetryDevice(
-    mut env: JNIEnv<'_>,
-    _cls: JClass<'_>,
-    id_hex: JString<'_>,
-) {
-    let id = jstr(&mut env, id_hex);
-    if let Some(eng) = get_engine() {
-        eng.retry_device(&id);
     }
 }
 
@@ -1618,4 +1460,18 @@ pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeDiagnoseN
         )
     });
     to_jstring(&mut env, &json)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_dispatchJson(
+    mut env: JNIEnv<'_>,
+    _cls: JClass<'_>,
+    req_json: JString<'_>,
+) -> jstring {
+    let req = jstr(&mut env, req_json);
+    let resp = match get_engine() {
+        Some(eng) => rc_mobile::rpc::dispatch_json(&eng, &req),
+        None => r#"{"ok":false,"error":"Engine not initialized"}"#.into(),
+    };
+    to_jstring(&mut env, &resp)
 }

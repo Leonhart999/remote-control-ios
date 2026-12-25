@@ -12,6 +12,7 @@ import {
 } from './RemoteKeyboardLogic';
 
 const FOCUS_REASSERT_DELAY_MS: number = 80;
+const IME_ENTER_DEBOUNCE_MS: number = 70;
 const DEFAULT_DIRECT_IME_INPUT_ID: string = 'rc_v2_direct_ime_input';
 
 /**
@@ -195,6 +196,7 @@ export struct RemoteDirectImeSink {
   private nextFrameFocusTimer: number = -1;
   private refocusTimer: number = -1;
   private lastKeyboardHeightVp: number = 0;
+  private lastImeEnterMs: number = 0;
   private composing: boolean = false;
   private isDisposed: boolean = false;
 
@@ -211,7 +213,7 @@ export struct RemoteDirectImeSink {
     this.lastKeyboardHeightVp = heightVp;
     this.onImeHeightChange(heightVp);
 
-    if (prevHeight > 0 && heightVp <= 0 && this.effectivelyActive && !this.hasHardwareKeyboard) {
+    if (prevHeight > 0 && heightVp <= 0 && !this.hasHardwareKeyboard) {
       this.onImeHiddenByUser();
     }
   };
@@ -409,7 +411,19 @@ export struct RemoteDirectImeSink {
   }
 
   private submitEnter(): void {
-    if (this.effectivelyActive && !this.composing) {
+    if (!this.effectivelyActive) {
+      return;
+    }
+    const now: number = Date.now();
+    if (now - this.lastImeEnterMs < IME_ENTER_DEBOUNCE_MS) {
+      return;
+    }
+    this.lastImeEnterMs = now;
+    const pending: string = this.stripSentinel(this.buffer);
+    if (pending.length > 0) {
+      this.resetToSentinel(true);
+      this.onCommitText(pending, true);
+    } else {
       this.onKey(Scan.ENTER);
     }
   }
@@ -424,9 +438,22 @@ export struct RemoteDirectImeSink {
       }
     }
 
-    // Hold off committing while Chinese IME composition (Pinyin / Wubi / Cangjie) is active.
+    // Hold off committing while Chinese IME composition (Pinyin / Wubi / Cangjie) is active,
+    // except single-char ASCII modifier chords (e.g. Ctrl+C) emitted as composing/preview text.
     this.composing = previewText !== undefined && previewText.value.length > 0;
     if (this.composing) {
+      if (
+        this.effectivelyActive &&
+        this.modifierActive &&
+        previewText !== undefined &&
+        previewText.value.length === 1 &&
+        previewText.value.charCodeAt(0) < 128
+      ) {
+        this.buffer = value;
+        this.onModifierChordText(previewText.value);
+        this.resetToSentinel(true);
+        return;
+      }
       this.buffer = value;
       return;
     }

@@ -51,7 +51,7 @@ object HubStageFit {
         val boxR = safeFw / safeFh
         val picR = safePw / safePh
         val mismatch = max(boxR / picR, picR / boxR) - 1f
-        if (mismatch <= 0.04f) {
+        if (mismatch <= MobileUiTokens.HubLayout.stageMismatchThreshold) {
             return HubStageFitResult(
                 tray = false,
                 x = 0f,
@@ -62,7 +62,10 @@ object HubStageFit {
                 pad = 0f,
             )
         }
-        val pad = (min(safeFw, safeFh) * 0.055f).roundToInt().coerceIn(6, 14).toFloat()
+        val pad = (min(safeFw, safeFh) * MobileUiTokens.HubLayout.stagePadRatio)
+            .roundToInt()
+            .coerceIn(MobileUiTokens.HubLayout.stagePadMin.toInt(), MobileUiTokens.HubLayout.stagePadMax.toInt())
+            .toFloat()
         val aw = (safeFw - pad * 2f).coerceAtLeast(1f)
         val ah = (safeFh - pad * 2f).coerceAtLeast(1f)
         val w: Float
@@ -76,7 +79,10 @@ object HubStageFit {
         }
         val innerR = min(outerR - pad * 0.38f, min(w, h) * 0.12f)
             .roundToInt()
-            .coerceIn(5, 10)
+            .coerceIn(
+                MobileUiTokens.HubLayout.stageInnerRadiusMin.toInt(),
+                MobileUiTokens.HubLayout.stageInnerRadiusMax.toInt(),
+            )
             .toFloat()
         return HubStageFitResult(
             tray = true,
@@ -91,19 +97,20 @@ object HubStageFit {
 }
 
 object HubLayout {
-    const val GAP = 12f
-    const val CARD_GAP = 12f
-    const val CARD_MIN_W = 150f
-    const val CARD_MAX_W = 240f
-    const val SIDE_LIST_MIN_W = 314f
-    const val TV_MAX_FRACTION = 0.66f
+    const val GAP = MobileUiTokens.HubLayout.gap
+    const val CARD_GAP = MobileUiTokens.HubLayout.cardGap
+    const val CARD_MIN_W = MobileUiTokens.HubLayout.cardMinW
+    const val CARD_MAX_W = MobileUiTokens.HubLayout.cardMaxW
+    const val SIDE_LIST_MIN_W = MobileUiTokens.HubLayout.sideListMinW
+    const val TV_MAX_FRACTION = MobileUiTokens.HubLayout.tvMaxFraction
     /** Side by side wins when its picture is at least this share of the stacked one's. */
-    const val SIDE_BIAS = 0.9f
+    const val SIDE_BIAS = MobileUiTokens.HubLayout.sideBias
     /** Room the floating dock needs below the TV (side-by-side) or cards (stacked). */
-    const val DOCK_ROOM = 72f
+    const val DOCK_ROOM = MobileUiTokens.HubLayout.dockRoom
 
     /** Height of a window card: a full-bleed 16:10.8 thumbnail. */
-    fun cardHeight(cardW: Float): Float = cardW * 10.8f / 16f
+    fun cardHeight(cardW: Float): Float =
+        cardW * MobileUiTokens.HubLayout.cardAspectHeight / MobileUiTokens.HubLayout.cardAspectWidth
 
     /** Cards stay between CARD_MIN_W and CARD_MAX_W wide; up to 4 columns, 5 on very wide screens. */
     fun columnsFor(listW: Float): Int {

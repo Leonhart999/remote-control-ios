@@ -10,25 +10,26 @@ struct DeviceActionButtons: View {
     private static let labelMinHeight: CGFloat = 30
 
     var body: some View {
+        let isChinese = !model.isEnglish
         HStack(spacing: Theme.Spacing.s) {
             if status.askIn {
                 Button(action: refuse) {
-                    Text("拒绝").frame(minHeight: Self.labelMinHeight)
+                    Text(MobileUiStrings.devicesRememberDecline(isChinese: isChinese)).frame(minHeight: Self.labelMinHeight)
                 }
                 .buttonStyle(.bordered)
                 // Bold label: white on the accent fill needs the weight to stay readable.
                 Button(action: agree) {
-                    Text("同意").bold().frame(minHeight: Self.labelMinHeight)
+                    Text(MobileUiStrings.devicesRememberAccept(isChinese: isChinese)).bold().frame(minHeight: Self.labelMinHeight)
                 }
                 .buttonStyle(.borderedProminent)
             } else if status.askOut {
                 Button(action: cancel) {
-                    Text("取消").frame(minHeight: Self.labelMinHeight)
+                    Text(MobileUiStrings.commonCancel(isChinese: isChinese)).frame(minHeight: Self.labelMinHeight)
                 }
                 .buttonStyle(.bordered)
             } else if status.showsRememberButton {
                 Button(action: remember) {
-                    Text("记住").frame(minHeight: Self.labelMinHeight)
+                    Text(MobileUiStrings.devicesRememberTrust(isChinese: isChinese)).frame(minHeight: Self.labelMinHeight)
                 }
                 .buttonStyle(.bordered)
             }

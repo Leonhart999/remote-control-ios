@@ -9,7 +9,7 @@
 //! Strings returned by this library must be freed with [`rc_string_free`].
 
 use std::{
-    ffi::{CStr, CString, c_char, c_void},
+    ffi::{c_char, c_void},
     net::Ipv4Addr,
     path::PathBuf,
     sync::{Arc, Mutex, OnceLock, RwLock},
@@ -18,6 +18,10 @@ use std::{
 use rc_mobile::{
     doctor::{AndroidNetInfo, DoctorReport, Level},
     engine::{Engine, PasteResult},
+    ffi_common::{
+        cs, ffi_guard as ffi, free_c_string, i16c, out, pcm_le_bytes_to_i16,
+        retitle_doctor_report as retitle_report, rstr, u16c,
+    },
 };
 use rc_viewer::session::Callback;
 
@@ -138,11 +142,6 @@ impl CCallback {
     fn replace(&self, callbacks: RcCallbacks) {
         *self.0.write().unwrap_or_else(|e| e.into_inner()) = callbacks;
     }
-}
-
-/// A C string for a callback argument; interior NULs (never expected) become an empty string.
-fn cs(s: &str) -> CString {
-    CString::new(s).unwrap_or_default()
 }
 
 impl Callback for CCallback {
@@ -331,10 +330,7 @@ impl Callback for CCallback {
             return;
         }
         // The engine supplies little-endian bytes; Swift borrows aligned native i16 samples.
-        let pcm: Vec<i16> = pcm16
-            .chunks_exact(2)
-            .map(|b| i16::from_le_bytes([b[0], b[1]]))
-            .collect();
+        let pcm = pcm_le_bytes_to_i16(pcm16);
         callback(cb.ctx, session_token, sample_rate, channels, pcm.as_ptr(), pcm16.len() / bytes_per_frame);
     }
 
@@ -422,54 +418,31 @@ fn get_engine() -> Option<Arc<Engine>> {
     engine_slot().lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|(engine, _)| engine.clone())
 }
 
-/// Run the whole exported call inside the unwind boundary, including argument conversion.
-#[track_caller]
-fn ffi<T>(fallback: impl FnOnce() -> T, call: impl FnOnce() -> T) -> T {
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(call)) {
-        Ok(value) => value,
-        Err(_) => {
-            use std::io::Write;
-            let _ = writeln!(std::io::stderr(), "rc-ios: panic at FFI entry {}", std::panic::Location::caller());
-            fallback()
-        }
-    }
-}
-
-/// Borrowed C string to an owned Rust string; null becomes empty.
-///
-/// # Safety
-/// `p` must be null or a valid NUL-terminated string.
-unsafe fn rstr(p: *const c_char) -> String {
-    if p.is_null() {
-        return String::new();
-    }
-    unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
-}
-
-/// Owned string for the caller; free with [`rc_string_free`].
-fn out(s: &str) -> *mut c_char {
-    cs(s).into_raw()
-}
-
-fn u16c(v: i32) -> u16 {
-    v.clamp(0, u16::MAX as i32) as u16
-}
-
-fn i16c(v: i32) -> i16 {
-    v.clamp(i16::MIN as i32, i16::MAX as i32) as i16
-}
-
 /// Frees a string returned by this library. Null is fine.
 ///
 /// # Safety
 /// `s` must be null or a pointer returned by this library that was not freed yet.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rc_string_free(s: *mut c_char) {
-    ffi(|| (), || {
-        if !s.is_null() {
-            drop(unsafe { CString::from_raw(s) });
-        }
-    })
+    ffi(|| (), || unsafe { free_c_string(s) })
+}
+
+/// Dispatches a low-frequency JSON RPC command. Free the returned string with [`rc_string_free`].
+///
+/// # Safety
+/// `req_json` must be null or a valid NUL-terminated UTF-8 string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rc_dispatch_json(req_json: *const c_char) -> *mut c_char {
+    ffi(
+        || out(r#"{"ok":false,"error":"Engine panicked"}"#),
+        || {
+            let req = unsafe { rstr(req_json) };
+            match get_engine() {
+                Some(eng) => out(&rc_mobile::rpc::dispatch_json(&eng, &req)),
+                None => out(r#"{"ok":false,"error":"Engine not initialized"}"#),
+            }
+        },
+    )
 }
 
 /// Starts the engine (or swaps the callbacks of the running one). Returns an empty string on
@@ -527,18 +500,6 @@ pub unsafe extern "C" fn rc_set_broadcasts(csv: *const c_char) {
             .collect();
         if let Some(eng) = get_engine() {
             eng.set_broadcast_addrs(addrs);
-        }
-    })
-}
-
-/// # Safety
-/// `name` must be a valid NUL-terminated string.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rc_set_device_name(name: *const c_char) {
-    ffi(|| (), || {
-        let name = unsafe { rstr(name) };
-        if let Some(eng) = get_engine() {
-            eng.set_device_name(&name);
         }
     })
 }
@@ -602,41 +563,11 @@ pub extern "C" fn rc_set_self_form(form: i32) {
     })
 }
 
-/// Sets or clears a local display alias for peer `id_hex`.
-///
-/// # Safety
-/// `id_hex` and `alias` must be valid NUL-terminated strings.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rc_rename_device(id_hex: *const c_char, alias: *const c_char) {
-    ffi(|| (), || {
-        let id = unsafe { rstr(id_hex) };
-        let alias = unsafe { rstr(alias) };
-        if let Some(eng) = get_engine() {
-            eng.rename_device(&id, &alias);
-        }
-    })
-}
-
 #[unsafe(no_mangle)]
 pub extern "C" fn rc_trigger_scan() {
     ffi(|| (), || {
         if let Some(eng) = get_engine() {
             eng.trigger_scan();
-        }
-    })
-}
-
-/// Sets the primary self-hosted relay by one of its URLs (from `own_relays[].url` in the devices
-/// JSON); an empty string clears it, then every connection takes the best relay.
-///
-/// # Safety
-/// `url` must be a valid NUL-terminated string.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rc_set_primary_relay(url: *const c_char) {
-    ffi(|| (), || {
-        let url = unsafe { rstr(url) };
-        if let Some(eng) = get_engine() {
-            eng.set_primary_relay(url.trim());
         }
     })
 }
@@ -685,33 +616,6 @@ pub extern "C" fn rc_on_background() {
             eng.on_background();
         }
     })
-}
-
-/// The shared report is written for Android; name the platform the app really runs on.
-/// `platform` is "iOS" or "iPadOS".
-fn retitle_report(mut report: DoctorReport, platform: &str) -> DoctorReport {
-    let mut text = String::with_capacity(report.plain_text.len());
-    for (index, line) in report.plain_text.split_inclusive('\n').enumerate() {
-        if index == 0 {
-            if let Some(title) = line.strip_prefix("Remote Control Android ") {
-                text.push_str(&format!("Remote Control {platform} {title}"));
-                continue;
-            }
-        }
-        if index == 1 && (line.starts_with("设备: ") || line.starts_with("Device: ")) {
-            if let Some((device, version)) = line.rsplit_once(" · Android ") {
-                text.push_str(&format!("{device} · {platform} {version}"));
-                continue;
-            }
-        }
-        if let Some(rest) = line.strip_prefix("app=Remote Control Android ") {
-            text.push_str(&format!("app=Remote Control {platform} {rest}"));
-            continue;
-        }
-        text.push_str(line);
-    }
-    report.plain_text = text;
-    report
 }
 
 /// Read-only network check. Blocks for a few seconds: never call it on the main thread or on a
@@ -910,15 +814,6 @@ pub extern "C" fn rc_focus_window_for_preview(session_token: u64, hwnd: u64) {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn rc_finish_live_preview_focus(session_token: u64) {
-    ffi(|| (), || {
-        if let Some(eng) = get_engine() {
-            eng.finish_live_preview_focus(session_token);
-        }
-    })
-}
-
-#[unsafe(no_mangle)]
 pub extern "C" fn rc_focus_window(hwnd: u64) {
     ffi(|| (), || {
         if let Some(eng) = get_engine() {
@@ -944,18 +839,6 @@ pub unsafe extern "C" fn rc_set_monitor_dpi(monitor_id: *const c_char, dpi_perce
         let id = unsafe { rstr(monitor_id) };
         if let Some(eng) = get_engine() {
             eng.set_monitor_dpi(id, dpi_percent);
-        }
-    })
-}
-
-/// # Safety
-/// `id_hex` must be a valid NUL-terminated string.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rc_set_remember_monitor_dpi(id_hex: *const c_char, session_token: u64, enabled: bool) {
-    ffi(|| (), || {
-        let id = unsafe { rstr(id_hex) };
-        if let Some(eng) = get_engine() {
-            eng.set_remember_monitor_dpi(&id, session_token, enabled);
         }
     })
 }
@@ -1152,6 +1035,15 @@ pub extern "C" fn rc_release_all() {
     })
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn rc_open_file_transfer_dir() {
+    ffi(|| (), || {
+        if let Some(eng) = get_engine() {
+            eng.open_file_transfer_dir();
+        }
+    })
+}
+
 /// Sends a local clipboard payload to the connected host (`format`: 1 = UTF-8 text, 2 = PNG).
 ///
 /// # Safety
@@ -1218,18 +1110,6 @@ pub unsafe extern "C" fn rc_send_unlock(secret: *const c_char, is_pin: bool, aut
 /// # Safety
 /// `id_hex` must be a valid NUL-terminated string.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rc_set_auto_privacy(id_hex: *const c_char, on: bool) {
-    ffi(|| (), || {
-        let id = unsafe { rstr(id_hex) };
-        if let Some(eng) = get_engine() {
-            eng.set_auto_privacy(&id, on);
-        }
-    })
-}
-
-/// # Safety
-/// `id_hex` must be a valid NUL-terminated string.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn rc_retry_privacy_with_overlay(id_hex: *const c_char) -> bool {
     ffi(|| false, || {
         let id = unsafe { rstr(id_hex) };
@@ -1245,18 +1125,6 @@ pub unsafe extern "C" fn rc_set_privacy_overlay(id_hex: *const c_char, overlay: 
         let id = unsafe { rstr(id_hex) };
         if let Some(eng) = get_engine() {
             eng.set_privacy_overlay(&id, overlay);
-        }
-    })
-}
-
-/// # Safety
-/// `id_hex` must be a valid NUL-terminated string.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rc_set_lock_on_disconnect(id_hex: *const c_char, session_token: u64, on: bool) {
-    ffi(|| (), || {
-        let id = unsafe { rstr(id_hex) };
-        if let Some(eng) = get_engine() {
-            eng.set_lock_on_disconnect(&id, session_token, on);
         }
     })
 }
@@ -1285,15 +1153,10 @@ engine_call!(rc_set_host_audio_volume(volume: i32, commit: bool) => set_host_aud
 engine_call!(rc_toggle_host_audio_mute() => toggle_host_audio_mute);
 engine_call!(rc_set_audio_options(lossless: bool, channels: i32) => set_audio_options);
 
-string_call!(rc_remember_device => remember_device);
-string_call!(rc_forget_device => forget_device);
-string_call!(rc_agree_remember => agree_remember);
-string_call!(rc_refuse_remember => refuse_remember);
-string_call!(rc_cancel_remember => cancel_remember);
-string_call!(rc_retry_device => retry_device);
-
 #[cfg(test)]
 mod tests {
+    use std::ffi::{CStr, CString};
+
     use super::*;
 
     #[test]

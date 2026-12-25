@@ -2,6 +2,9 @@
 //! handle / Liquid Glass floating capsule, live stats / display / picture / audio / more
 //! popovers, and No-Display modal card.
 
+#[path = "cascade.rs"]
+mod cascade;
+
 use std::{
     collections::HashSet,
     sync::Mutex,
@@ -20,15 +23,15 @@ use crate::{
     i18n::{is_en, tr},
     mac_keys,
     proto::{
-        DPI_SCALE_STEPS, Msg, VDISP_KIND_AUTO, VDISP_KIND_PERSISTENT, VDRIVER_FAILED,
-        VDRIVER_INSTALLED, VDRIVER_INSTALLING, VDRIVER_NOT_INSTALLED,
+        Msg, VDISP_KIND_AUTO, VDISP_KIND_PERSISTENT, VDRIVER_FAILED, VDRIVER_INSTALLED,
+        VDRIVER_INSTALLING, VDRIVER_NOT_INSTALLED,
     },
-    quality::{self, BITRATES, FRAME_RATES, RESOLUTIONS},
-    theme,
+    quality, theme,
     vdisplay::{
-        DEFAULT_HEIGHT, DEFAULT_HZ, DEFAULT_WIDTH, MAX_HZ, MAX_LONG_SIDE, MAX_SHORT_SIDE,
-        MAX_VIRTUAL_DISPLAYS, MIN_HZ, MIN_LONG_SIDE, MIN_SHORT_SIDE,
+        DEFAULT_HEIGHT, DEFAULT_HZ, DEFAULT_WIDTH, MAX_HZ, MAX_LONG_SIDE, MAX_SHORT_SIDE, MIN_HZ,
+        MIN_LONG_SIDE, MIN_SHORT_SIDE,
     },
+    viewer_menu::{self, VDISP_HZ_PRESETS, VDISP_RES_PRESETS},
     window,
 };
 
@@ -130,7 +133,11 @@ pub fn send_files(sources: Vec<std::path::PathBuf>) {
     if sources.is_empty() {
         return;
     }
-    if let Some((peer, handle)) = FILE_PEER.lock().unwrap().clone() {
+    let peer_opt = FILE_PEER.lock().unwrap().clone();
+    if !viewer_menu::files_caps(window::input(), peer_opt.is_some()).can_send {
+        return;
+    }
+    if let Some((peer, handle)) = peer_opt {
         let _ = handle.request(crate::files::FileCommand::Send { peer, sources });
         OPEN_FILES_POPUP.store(true, std::sync::atomic::Ordering::Relaxed);
         refresh();
@@ -139,49 +146,19 @@ pub fn send_files(sources: Vec<std::path::PathBuf>) {
 
 fn pick_files_async() {
     *FILE_PICKER_ERR.lock().unwrap() = None;
-    std::thread::spawn(|| {
-        // Matches `lobby::ui::card_files::pick` (private module): a file name can contain newlines but not a slash.
-        let output = match std::process::Command::new("zenity")
-            .args(["--file-selection", "--multiple", "--separator=//"])
-            .output()
-        {
-            Ok(o) => o,
-            Err(e) => {
-                crate::log!("files: zenity file picker failed: {e}");
-                *FILE_PICKER_ERR.lock().unwrap() = Some(
-                    tr("无法打开文件选择器（需安装 zenity），可直接拖入文件发送", "File picker unavailable (install zenity), or drop files here to send").into(),
-                );
-                refresh();
-                return;
-            }
-        };
-        if output.status.code() == Some(1) {
-            return;
-        }
-        if !output.status.success() {
-            crate::log!(
-                "files: zenity exited with {}: {}",
-                output.status,
-                String::from_utf8_lossy(&output.stderr)
-            );
+    std::thread::spawn(|| match window::file_picker::pick(false) {
+        Ok(paths) => send_files(paths),
+        Err(e) => {
+            crate::log!("files: file picker failed: {e:#}");
             *FILE_PICKER_ERR.lock().unwrap() = Some(
-                tr("文件选择器启动失败，可直接拖入文件发送", "File picker failed; drop files here to send").into(),
+                tr(
+                    "无法打开文件选择器，可直接拖入文件发送",
+                    "File picker unavailable; drop files here to send",
+                )
+                .into(),
             );
             refresh();
-            return;
         }
-        let Ok(text) = std::str::from_utf8(&output.stdout) else {
-            crate::log!("files: zenity output was not valid UTF-8");
-            return;
-        };
-        let paths: Vec<std::path::PathBuf> = text
-            .strip_suffix('\n')
-            .unwrap_or(text)
-            .split("//")
-            .filter(|s| !s.is_empty())
-            .map(std::path::PathBuf::from)
-            .collect();
-        send_files(paths);
     });
 }
 
@@ -200,31 +177,25 @@ fn has_active_files() -> bool {
 pub(crate) enum Popup {
     Stats,
     Display,
+    DisplayCreate,
     Picture,
     Audio,
     Files,
     More,
+    Guide,
+    Unlock,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum DisplayView {
-    List,
-    Create,
+impl Popup {
+    fn is_cascade(self) -> bool {
+        matches!(self, Self::Display | Self::Picture | Self::Audio | Self::More)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum VdispPreset {
     Follow,
     Custom,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum MoreView {
-    Main,
-    Privacy,
-    Guide,
-    MacKeys,
-    Unlock,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -406,8 +377,8 @@ pub(crate) struct ToolbarUi {
     popup: Option<Popup>,
     popup_anchor_x: Option<f32>,
     popup_opened_at: Option<Instant>,
-    display_view: DisplayView,
-    more_view: MoreView,
+    files_autoclose_at: Option<Instant>,
+    cascade: cascade::CascadeState,
     no_disp_create_open: bool,
     vdisp_preset: VdispPreset,
     vdisp_w_buf: String,
@@ -436,8 +407,8 @@ impl ToolbarUi {
             popup: None,
             popup_anchor_x: None,
             popup_opened_at: None,
-            display_view: DisplayView::List,
-            more_view: MoreView::Main,
+            files_autoclose_at: None,
+            cascade: cascade::CascadeState::default(),
             no_disp_create_open: false,
             vdisp_preset: VdispPreset::Follow,
             vdisp_w_buf: DEFAULT_WIDTH.to_string(),
@@ -469,27 +440,35 @@ impl ToolbarUi {
         if prev == next {
             return;
         }
+        self.cascade.reset();
+        if prev == Some(Popup::Files) {
+            self.files_autoclose_at = None;
+        }
         if prev == Some(Popup::Display) {
             window::request_remote_windows(false);
-            self.display_view = DisplayView::List;
             self.closing_vdisp.clear();
         }
         if next == Some(Popup::Display) && !window::detached() {
             window::request_remote_windows(true);
             self.sync_vdisp_pref();
         }
-        if next == Some(Popup::More) {
+        if matches!(next, Some(Popup::More | Popup::Guide)) {
             self.cached_hotkeys = Some(Hotkeys::load_for_key(&crate::net::default_key_path()));
         }
-        if next != Some(Popup::More) {
-            self.more_view = MoreView::Main;
+        if prev == Some(Popup::Unlock) {
             window::wipe_string(&mut self.unlock_password);
+            self.unlock_focus_pending = false;
         }
         self.popup = next;
         self.popup_opened_at = next.map(|_| Instant::now());
         if next.is_none() {
             self.popup_anchor_x = None;
         }
+    }
+
+    fn open_unlock_popup(&mut self) {
+        self.set_popup(Some(Popup::Unlock));
+        self.unlock_focus_pending = true;
     }
 
     fn sync_vdisp_pref(&mut self) {
@@ -505,36 +484,49 @@ impl ToolbarUi {
         self.vdisp_hz_buf = pref.custom_hz.to_string();
     }
 
-    fn validate_vdisp_draft(&self) -> Option<&'static str> {
+    pub(super) fn open_custom_vdisp_create(&mut self) {
+        if let Some(dev) = quality::current_device_id() {
+            self.vdisp_synced_dev = dev.clone();
+            let pref = quality::vdisp_pref(&dev);
+            self.vdisp_w_buf = pref.custom_w.to_string();
+            self.vdisp_h_buf = pref.custom_h.to_string();
+            self.vdisp_hz_buf = pref.custom_hz.to_string();
+        }
+        self.vdisp_preset = VdispPreset::Custom;
+        self.set_popup(Some(Popup::DisplayCreate));
+    }
+
+    fn parsed_vdisp_draft(&self) -> Result<(u16, u16, u16, bool), &'static str> {
         if self.vdisp_preset == VdispPreset::Follow {
-            return None;
+            let follow = quality::follow_vdisplay_spec();
+            return Ok((follow.width, follow.height, follow.hz, true));
         }
         let w = self.vdisp_w_buf.trim().parse::<u16>().ok();
         let h = self.vdisp_h_buf.trim().parse::<u16>().ok();
         let hz = self.vdisp_hz_buf.trim().parse::<u16>().ok();
-        let res_ok = matches!((w, h), (Some(w), Some(h)) if {
-            let (long, short) = if w >= h { (w, h) } else { (h, w) };
-            (MIN_LONG_SIDE..=MAX_LONG_SIDE).contains(&long)
-                && (MIN_SHORT_SIDE..=MAX_SHORT_SIDE).contains(&short)
-        });
-        if !res_ok {
-            return Some(tr(
+        let (Some(w), Some(h)) = (w, h) else {
+            return Err(tr(
+                "分辨率范围：1280×720 到 3840×2160（横竖都可以）",
+                "Resolution: 1280×720 to 3840×2160 (landscape or portrait)",
+            ));
+        };
+        let (long, short) = if w >= h { (w, h) } else { (h, w) };
+        if !(MIN_LONG_SIDE..=MAX_LONG_SIDE).contains(&long)
+            || !(MIN_SHORT_SIDE..=MAX_SHORT_SIDE).contains(&short)
+        {
+            return Err(tr(
                 "分辨率范围：1280×720 到 3840×2160（横竖都可以）",
                 "Resolution: 1280×720 to 3840×2160 (landscape or portrait)",
             ));
         }
-        if !matches!(hz, Some(v) if (MIN_HZ..=MAX_HZ).contains(&v)) {
-            return Some(tr("刷新率范围：60 到 240 Hz", "Refresh rate: 60 to 240 Hz"));
-        }
-        None
+        let Some(hz) = hz.filter(|v| (MIN_HZ..=MAX_HZ).contains(v)) else {
+            return Err(tr("刷新率范围：60 到 240 Hz", "Refresh rate: 60 to 240 Hz"));
+        };
+        Ok((w, h, hz, false))
     }
 
-    fn submit_vdisp_create(&mut self) {
-        if self.validate_vdisp_draft().is_some() {
-            return;
-        }
+    fn create_vdisp_preset(&mut self, width: u16, height: u16, hz: u16, follow_controller: bool) {
         let follow = quality::follow_vdisplay_spec();
-        let follow_controller = self.vdisp_preset == VdispPreset::Follow;
         let is_no_display = window::no_display();
         let has_fallback = is_no_display
             || window::monitors_list().1.iter().any(|m| {
@@ -542,14 +534,7 @@ impl ToolbarUi {
                     && m.kind != VDISP_KIND_PERSISTENT
                     && (m.kind == VDISP_KIND_AUTO || m.protected)
             });
-        let (w, h, hz) = if follow_controller {
-            (follow.width, follow.height, follow.hz)
-        } else {
-            let Ok(pw) = self.vdisp_w_buf.trim().parse::<u16>() else { return };
-            let Ok(ph) = self.vdisp_h_buf.trim().parse::<u16>() else { return };
-            let Ok(phz) = self.vdisp_hz_buf.trim().parse::<u16>() else { return };
-            (pw & !1, ph & !1, phz)
-        };
+        let (w, h) = (width & !1, height & !1);
         window::clear_vdisplay_error();
         if !window::try_send_ctrl(Msg::VirtualDisplayCreate {
             width: w,
@@ -611,7 +596,9 @@ impl ToolbarUi {
         if !fullscreen && logical_pos.y <= CAPTION_H {
             return true;
         }
-        if self.popup_rect.is_some_and(|r| r.contains(logical_pos)) {
+        if self.popup_rect.is_some_and(|r| r.contains(logical_pos))
+            || self.cascade.contains(logical_pos, 0.0)
+        {
             return true;
         }
         if self.no_display_rect.is_some_and(|r| r.contains(logical_pos)) {
@@ -641,10 +628,8 @@ impl ToolbarUi {
         }
         let info = info();
         let held = self.is_held(&info);
-        let near = pointer_logical.is_some_and(|p| {
-            self.bar_rect.is_some_and(|r| r.expand(10.0).contains(p))
-                || self.popup_rect.is_some_and(|r| r.expand(10.0).contains(p))
-        });
+        let near = pointer_logical
+            .is_some_and(|p| self.bar_rect.is_some_and(|r| r.expand(10.0).contains(p)));
         let was_open = self.pill.open;
         let deadline = self.pill.tick(now, near, held);
         (deadline, was_open != self.pill.open)
@@ -696,21 +681,26 @@ impl ToolbarUi {
         match window::take_unlock_dialog_action() {
             1 if window::input() && !window::detached() && window::remote_can_unlock() => {
                 self.popup_anchor_x = None;
-                self.set_popup(Some(Popup::More));
-                self.more_view = MoreView::Unlock;
-                self.unlock_focus_pending = true;
+                self.open_unlock_popup();
                 if fullscreen {
                     self.pill.open = true;
                 }
             }
             2 => {
-                if self.popup == Some(Popup::More) && self.more_view == MoreView::Unlock {
+                if self.popup == Some(Popup::Unlock) {
                     self.set_popup(None);
                 }
                 self.unlock_focus_pending = false;
                 window::wipe_string(&mut self.unlock_password);
             }
             _ => {}
+        }
+
+        if OPEN_FILES_POPUP.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            if self.popup != Some(Popup::Files) {
+                self.popup_anchor_x = None;
+            }
+            self.set_popup(Some(Popup::Files));
         }
 
         let info = info();
@@ -734,7 +724,43 @@ impl ToolbarUi {
                 .popup_anchor_x
                 .or_else(|| self.bar_rect.map(|r| r.center().x))
                 .unwrap_or(screen.center().x);
-            self.show_popup(&ctx, pop, &info, pal, screen, anchor_x, anchor_y, now, &mut out);
+            let elapsed = self
+                .popup_opened_at
+                .map_or(POPUP_ANIM_SECS, |t| now.saturating_duration_since(t).as_secs_f32());
+            let t = (elapsed / POPUP_ANIM_SECS).clamp(0.0, 1.0);
+            if t < 1.0 {
+                ctx.request_repaint();
+            }
+            let alpha = ease_out_cubic(t);
+            let y = anchor_y - 6.0 * (1.0 - alpha);
+            if pop.is_cascade() {
+                if pop == Popup::Display && !self.closing_vdisp.is_empty() {
+                    if window::vdisplay_error().is_some() {
+                        self.closing_vdisp.clear();
+                    } else {
+                        let (_, list) = window::monitors_list();
+                        self.closing_vdisp.retain(|id| list.iter().any(|m| m.is_virtual && m.id == *id));
+                    }
+                }
+                let keys = self.cached_hotkeys.unwrap_or_default();
+                let items = cascade::build_menu(pop, &self.closing_vdisp, &keys);
+                let act = self.cascade.show(
+                    &ctx,
+                    &items,
+                    pal,
+                    screen,
+                    anchor_x,
+                    y,
+                    alpha,
+                    now,
+                    &mut self.glass_rects,
+                );
+                if let Some(act) = act {
+                    cascade::execute_action(act, self, &mut out);
+                }
+            } else {
+                self.show_popup(&ctx, pop, &info, pal, screen, anchor_x, y, alpha, now);
+            }
         } else if window::no_display() {
             self.show_no_display_card(&ctx, pal, screen, fullscreen);
         }
@@ -1023,9 +1049,6 @@ impl ToolbarUi {
         // 2. Action icon buttons
         let detached = window::detached();
         let privacy = !detached && window::privacy_screen();
-        if OPEN_FILES_POPUP.swap(false, std::sync::atomic::Ordering::Relaxed) {
-            self.set_popup(Some(Popup::Files));
-        }
         let icons: &[BarIcon] = if detached {
             &[BarIcon::Monitor, BarIcon::Quality, BarIcon::Files, BarIcon::More, BarIcon::Fullscreen(fullscreen)]
         } else {
@@ -1044,11 +1067,11 @@ impl ToolbarUi {
                 ui.add_space(2.0);
             }
             let active = match icon {
-                BarIcon::Monitor => self.popup == Some(Popup::Display),
+                BarIcon::Monitor => matches!(self.popup, Some(Popup::Display | Popup::DisplayCreate)),
                 BarIcon::Quality => self.popup == Some(Popup::Picture),
                 BarIcon::Audio => self.popup == Some(Popup::Audio),
                 BarIcon::Files => self.popup == Some(Popup::Files),
-                BarIcon::More => self.popup == Some(Popup::More),
+                BarIcon::More => matches!(self.popup, Some(Popup::More | Popup::Guide | Popup::Unlock)),
                 BarIcon::Fullscreen(_) => false,
             };
             let mut resp = icon_btn(ui, icon, active, fullscreen, on_glass, privacy, pal);
@@ -1175,81 +1198,64 @@ impl ToolbarUi {
         pal: Palette,
         screen: Rect,
         anchor_x: f32,
-        anchor_y: f32,
+        y: f32,
+        alpha: f32,
         now: Instant,
-        out: &mut ToolbarOutput,
     ) {
-        let elapsed = self
-            .popup_opened_at
-            .map_or(POPUP_ANIM_SECS, |t| now.saturating_duration_since(t).as_secs_f32());
-        let t = (elapsed / POPUP_ANIM_SECS).clamp(0.0, 1.0);
-        if t < 1.0 {
-            ctx.request_repaint();
-        }
-        let e = ease_out_cubic(t);
-        let y = anchor_y - 6.0 * (1.0 - e);
-
-        let host_mac = quality::host_mac();
         let width = match pop {
             Popup::Stats => 332.0,
-            Popup::Display => match self.display_view {
-                DisplayView::Create => 420.0,
-                DisplayView::List => if window::detached() { 336.0 } else { 392.0 },
-            },
-            Popup::Picture => if is_en() { 386.0 } else { 366.0 },
-            Popup::Audio => if is_en() { 346.0 } else { 326.0 },
-            Popup::Files => 340.0,
-            Popup::More => match self.more_view {
-                MoreView::Main => if host_mac && window::input() && !window::detached() { 320.0 } else { 276.0 },
-                MoreView::Privacy => 388.0,
-                MoreView::Guide => 368.0,
-                MoreView::MacKeys => 340.0,
-                MoreView::Unlock => 320.0,
-            },
+            Popup::DisplayCreate => 420.0,
+            Popup::Files => 348.0,
+            Popup::Guide => 368.0,
+            Popup::Unlock => 320.0,
+            _ => return,
         };
         let x = (anchor_x - width * 0.5).clamp(8.0, (screen.width() - width - 8.0).max(8.0));
         let glass = window::ENABLE_LIQUID_GLASS;
+        let mut files_all_completed = false;
 
         let resp = egui::Area::new(Id::new("rc_toolbar_popup"))
             .order(egui::Order::Tooltip)
             .fixed_pos(Pos2::new(x, y))
             .show(ctx, |ui| {
-                ui.multiply_opacity(e);
-                let frame = if glass {
-                    egui::Frame::NONE
-                        .fill(Color32::TRANSPARENT)
-                        .corner_radius(CornerRadius::same(POPUP_RADIUS as u8))
-                        .stroke(Stroke::NONE)
-                        .shadow(pal.glass_shadow())
-                        .inner_margin(egui::Margin::same(POPUP_MARGIN))
-                } else {
-                    egui::Frame::NONE
-                        .fill(pal.pop_bg)
-                        .corner_radius(CornerRadius::same(POPUP_RADIUS as u8))
-                        .stroke(Stroke::new(1.0, pal.capsule_border))
-                        .shadow(pal.glass_shadow())
-                        .inner_margin(egui::Margin::same(POPUP_MARGIN))
-                };
-                frame.show(ui, |ui| {
+                ui.multiply_opacity(alpha);
+                popup_frame(pal, glass, POPUP_MARGIN).show(ui, |ui| {
                     ui.set_width(width - f32::from(POPUP_MARGIN) * 2.0);
                     ui.visuals_mut().override_text_color = Some(pal.text);
                     match pop {
                         Popup::Stats => self.popup_stats(ui, info, pal),
-                        Popup::Display => self.popup_display(ui, pal, glass),
-                        Popup::Picture => self.popup_picture(ui, pal, glass),
-                        Popup::Audio => self.popup_audio(ui, pal, glass),
-                        Popup::Files => self.popup_files(ui, pal),
-                        Popup::More => self.popup_more(ui, pal, glass, out),
+                        Popup::DisplayCreate => self.popup_display_create(ui, pal, glass),
+                        Popup::Files => files_all_completed = self.popup_files(ui, pal, glass),
+                        Popup::Guide => self.popup_guide(ui, pal, glass),
+                        Popup::Unlock => self.popup_unlock(ui, pal, glass),
+                        _ => {}
                     }
                 });
             });
-        self.popup_rect = Some(resp.response.rect);
+        let rect = resp.response.rect;
+        self.popup_rect = Some(rect);
         if glass {
             self.glass_rects.push(GlassRect {
-                rect: resp.response.rect,
+                rect,
                 corner_radius: POPUP_RADIUS,
-                alpha: e,
+                alpha,
             });
+        }
+        if pop == Popup::Files {
+            let hovered = ctx.input(|i| i.pointer.hover_pos().is_some_and(|p| rect.contains(p)));
+            if files_all_completed && !hovered {
+                let deadline = *self
+                    .files_autoclose_at
+                    .get_or_insert(now + Duration::from_millis(2500));
+                if now >= deadline {
+                    self.set_popup(None);
+                    ctx.request_repaint();
+                } else {
+                    ctx.request_repaint_after(deadline.saturating_duration_since(now));
+                }
+            } else {
+                self.files_autoclose_at = None;
+            }
         }
     }
 
@@ -1274,22 +1280,7 @@ impl ToolbarUi {
             .pivot(Align2::CENTER_CENTER)
             .fixed_pos(Pos2::new(screen.center().x, center_y))
             .show(ctx, |ui| {
-                let frame = if glass {
-                    egui::Frame::NONE
-                        .fill(Color32::TRANSPARENT)
-                        .corner_radius(CornerRadius::same(POPUP_RADIUS as u8))
-                        .stroke(Stroke::NONE)
-                        .shadow(pal.glass_shadow())
-                        .inner_margin(egui::Margin::same(18))
-                } else {
-                    egui::Frame::NONE
-                        .fill(pal.pop_bg)
-                        .corner_radius(CornerRadius::same(POPUP_RADIUS as u8))
-                        .stroke(Stroke::new(1.0, pal.capsule_border))
-                        .shadow(pal.glass_shadow())
-                        .inner_margin(egui::Margin::same(18))
-                };
-                frame.show(ui, |ui| {
+                popup_frame(pal, glass, 18).show(ui, |ui| {
                     ui.set_width(width - 36.0);
                     ui.visuals_mut().override_text_color = Some(pal.text);
 
@@ -1377,7 +1368,7 @@ impl ToolbarUi {
                         if let Some((btxt, open_create)) = action {
                             ui.add_space(12.0);
                             let label = if open_create { format!("+ {btxt}") } else { btxt.to_owned() };
-                            if primary_pill_btn(ui, &label, true, 32.0, pal).clicked() {
+                            if primary_pill_btn(ui, &label, true, 32.0, false, pal).clicked() {
                                 if open_create {
                                     self.sync_vdisp_pref();
                                     self.no_disp_create_open = true;
@@ -1432,558 +1423,17 @@ impl ToolbarUi {
             });
     }
 
-    fn popup_display(&mut self, ui: &mut egui::Ui, pal: Palette, on_glass: bool) {
-        let host_mac = quality::host_mac();
-        let (cur, list) = window::monitors_list();
-        let vdisplay_err = window::vdisplay_error();
-
-        if !self.closing_vdisp.is_empty() {
-            if vdisplay_err.is_some() {
-                self.closing_vdisp.clear();
-            } else {
-                self.closing_vdisp.retain(|id| list.iter().any(|m| m.is_virtual && m.id == *id));
-            }
-        }
-
-        if let Some(err) = vdisplay_err {
-            error_banner(ui, &err, pal, on_glass, || window::clear_vdisplay_error());
-            ui.add_space(8.0);
-        }
-
-        if !host_mac && self.display_view == DisplayView::Create {
-            self.popup_display_create(ui, pal, on_glass);
-            return;
-        }
-
-        ui.label(egui::RichText::new(tr("显示器", "Displays")).size(11.5).color(pal.text3));
-        ui.add_space(6.0);
-
-        let is_detached = window::detached();
-        let input = window::input();
-        let popouts_supported = !host_mac && !is_detached && crate::view::can_detach_display();
-        let privacy_screen = window::privacy_screen();
-        let privacy_physical = window::privacy_physical();
-        let pending_privacy = window::pending_privacy();
-        let private = (privacy_screen && privacy_physical) || pending_privacy == Some(true);
-
-        let (opening, failed) = if popouts_supported {
-            let mut opening = window::opening_ids();
-            opening.extend(crate::view::pending_popouts());
-            (opening, window::failed_ids())
-        } else {
-            (Vec::new(), Vec::new())
-        };
-
-        let mut row_names: Vec<String> = Vec::with_capacity(list.len());
-        let mut phys_n = 0usize;
-        let mut virt_n = 0usize;
-
-        if list.is_empty() {
-            ui.label(
-                egui::RichText::new(tr("当前没有可用屏幕", "No displays available"))
-                    .size(12.5)
-                    .color(pal.text2),
-            );
-            ui.add_space(4.0);
-        } else {
-            ui.spacing_mut().item_spacing.y = 2.0;
-            for (i, m) in list.iter().enumerate() {
-                let (name, tag) = if !host_mac && m.is_virtual {
-                    virt_n += 1;
-                    let name = if is_en() {
-                        format!("Virtual {virt_n}")
-                    } else {
-                        format!("虚拟屏 {virt_n}")
-                    };
-                    let tag = if m.kind == VDISP_KIND_PERSISTENT {
-                        (tr("常驻", "Pinned"), pal.tag_host_bg_for(on_glass), pal.tag_host_fg)
-                    } else if m.kind == VDISP_KIND_AUTO || m.protected {
-                        (tr("兜底", "Fallback"), pal.tag_auto_bg_for(on_glass), pal.tag_auto_fg)
-                    } else {
-                        (tr("临时", "Temp"), pal.tag_temp_bg_for(on_glass), pal.tag_temp_fg)
-                    };
-                    (name, Some(tag))
-                } else {
-                    phys_n += 1;
-                    let n = if host_mac { i + 1 } else { phys_n };
-                    let name = if m.primary {
-                        format!("{} {n}", tr("主屏", "Primary"))
-                    } else {
-                        format!("{} {n}", tr("屏幕", "Display"))
-                    };
-                    (name, None)
-                };
-                row_names.push(name.clone());
-
-                let mut spec = format!("{}×{} · {}Hz", m.width, m.height, m.hz);
-                if !host_mac && m.dpi_percent != 0 {
-                    spec.push_str(&format!(" · {}%", m.dpi_percent));
-                }
-
-                let active = i == cur;
-                let switch_disabled = !host_mac && privacy_screen && privacy_physical && !active;
-
-                let is_opening = popouts_supported && opening.contains(&m.id);
-                let did_fail = popouts_supported && !is_opening && failed.contains(&m.id);
-                let can_popout = popouts_supported
-                    && pending_privacy != Some(false)
-                    && !m.id.is_empty()
-                    && !is_opening
-                    && !did_fail
-                    && (!private || crate::view::private_target(m, active));
-                let show_close = !host_mac
-                    && !is_detached
-                    && m.is_virtual
-                    && m.kind != VDISP_KIND_PERSISTENT
-                    && input
-                    && !m.id.is_empty();
-
-                let row_h = 32.0;
-                let (row_rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), row_h), Sense::hover());
-
-                // Compute right-aligned trailing action buttons first so row click doesn't overlap them.
-                let mut right_x = row_rect.right() - 6.0;
-                let close_rect = if show_close {
-                    let closing = !m.protected && self.closing_vdisp.contains(&m.id);
-                    let lbl = if m.protected {
-                        tr("保护中", "Protected")
-                    } else if closing {
-                        tr("关闭中", "Closing")
-                    } else {
-                        tr("关闭", "Close")
-                    };
-                    let cw = ui.painter().layout_no_wrap(lbl.to_owned(), FontId::proportional(11.0), pal.text).size().x + 14.0;
-                    let r = Rect::from_min_size(Pos2::new(right_x - cw, row_rect.center().y - 11.0), Vec2::new(cw, 22.0));
-                    right_x = r.left() - 6.0;
-                    Some((r, lbl, m.protected || closing))
-                } else {
-                    None
-                };
-
-                enum PopoutWidget {
-                    Btn(Rect),
-                    Status(Rect, &'static str),
-                    None,
-                }
-                let popout_widget = if can_popout {
-                    let r = Rect::from_min_size(Pos2::new(right_x - 24.0, row_rect.center().y - 11.0), Vec2::new(24.0, 22.0));
-                    right_x = r.left() - 6.0;
-                    PopoutWidget::Btn(r)
-                } else if is_opening {
-                    let lbl = tr("正在打开…", "Opening…");
-                    let pw = ui.painter().layout_no_wrap(lbl.to_owned(), FontId::proportional(11.0), pal.text2).size().x + 14.0;
-                    let r = Rect::from_min_size(Pos2::new(right_x - pw, row_rect.center().y - 11.0), Vec2::new(pw, 22.0));
-                    right_x = r.left() - 6.0;
-                    PopoutWidget::Status(r, lbl)
-                } else if did_fail {
-                    let lbl = tr("没能打开", "Could not open");
-                    let pw = ui.painter().layout_no_wrap(lbl.to_owned(), FontId::proportional(11.0), pal.text2).size().x + 14.0;
-                    let r = Rect::from_min_size(Pos2::new(right_x - pw, row_rect.center().y - 11.0), Vec2::new(pw, 22.0));
-                    right_x = r.left() - 6.0;
-                    PopoutWidget::Status(r, lbl)
-                } else {
-                    PopoutWidget::None
-                };
-
-                // Main row click area (left of trailing controls)
-                let main_rect = Rect::from_min_max(row_rect.left_top(), Pos2::new(right_x.max(row_rect.left() + 40.0), row_rect.bottom()));
-                let row_resp = ui.interact(
-                    main_rect,
-                    Id::new(("rc_disp_row", i)),
-                    if switch_disabled { Sense::hover() } else { Sense::click() },
-                );
-                let p = ui.painter();
-                if !switch_disabled {
-                    if row_resp.is_pointer_button_down_on() {
-                        p.rect_filled(row_rect, CornerRadius::same(8), pal.down_for(on_glass));
-                    } else if row_resp.hovered() {
-                        p.rect_filled(row_rect, CornerRadius::same(8), pal.hover_for(on_glass));
-                    }
-                }
-
-                // Vector radio indicator (neutral monochrome, matching macOS Liquid Glass restraint)
-                let radio_c = Pos2::new(row_rect.left() + 14.0, row_rect.center().y);
-                let ring_col = if active {
-                    pal.text
-                } else if switch_disabled {
-                    pal.text3
-                } else {
-                    pal.text2
-                };
-                p.circle_stroke(radio_c, 5.5, Stroke::new(1.5, ring_col));
-                if active {
-                    p.circle_filled(radio_c, 2.7, ring_col);
-                }
-
-                // Name + optional virtual tag + spec
-                let mut x = row_rect.left() + 28.0;
-                let name_font = FontId::proportional(12.5);
-                let name_col = if switch_disabled { pal.text3 } else { pal.text };
-                let name_g = p.layout_no_wrap(name.clone(), name_font, name_col);
-                let name_w = name_g.size().x;
-                p.galley(Pos2::new(x, row_rect.center().y - name_g.size().y * 0.5), name_g, name_col);
-                x += name_w + 6.0;
-
-                if let Some((tag_txt, tag_bg, tag_fg)) = tag {
-                    let tf = FontId::proportional(10.5);
-                    let tw = p.layout_no_wrap(tag_txt.to_owned(), tf.clone(), tag_fg).size().x + 12.0;
-                    let tr_rect = Rect::from_min_size(Pos2::new(x, row_rect.center().y - 9.0), Vec2::new(tw, 18.0));
-                    p.rect_filled(tr_rect, CornerRadius::same(9), tag_bg);
-                    p.text(tr_rect.center(), Align2::CENTER_CENTER, tag_txt, tf, tag_fg);
-                    x += tw + 6.0;
-                }
-
-                let spec_max = (right_x - x - 4.0).max(0.0);
-                if spec_max >= 20.0 {
-                    let spec_g = single_line(p, &spec, FontId::proportional(11.5), pal.text2, spec_max);
-                    p.galley(Pos2::new(x, row_rect.center().y - spec_g.size().y * 0.5), spec_g, pal.text2);
-                }
-
-                if !switch_disabled && row_resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                    window::select_monitor_index(i);
-                    self.set_popup(None);
-                }
-
-                // Pop-out button / status pill
-                match popout_widget {
-                    PopoutWidget::Btn(r) => {
-                        let resp = ui
-                            .interact(r, Id::new(("rc_disp_popout", i)), Sense::click())
-                            .on_hover_text(tr("在新窗口中打开此屏幕", "Open this display in a new window"));
-                        let bg = if resp.is_pointer_button_down_on() {
-                            pal.down_for(on_glass)
-                        } else if resp.hovered() {
-                            pal.chip_hover_for(on_glass)
-                        } else {
-                            pal.chip_bg_for(on_glass)
-                        };
-                        ui.painter().rect_filled(r, CornerRadius::same(6), bg);
-                        paint_action_icon(
-                            ui.painter(),
-                            r.center(),
-                            ActionIcon::Popout,
-                            if resp.hovered() { pal.text } else { pal.text2 },
-                        );
-                        if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                            crate::view::detach_display(m.id.clone(), name.clone(), private);
-                            self.set_popup(None);
-                        }
-                    }
-                    PopoutWidget::Status(r, lbl) => {
-                        ui.painter().rect_filled(r, CornerRadius::same(11), pal.chip_bg_for(on_glass));
-                        ui.painter().text(r.center(), Align2::CENTER_CENTER, lbl, FontId::proportional(10.5), pal.text3);
-                    }
-                    PopoutWidget::None => {}
-                }
-
-                // Close virtual display button
-                if let Some((r, lbl, disabled)) = close_rect {
-                    let resp = ui.interact(
-                        r,
-                        Id::new(("rc_disp_close", i)),
-                        if disabled { Sense::hover() } else { Sense::click() },
-                    );
-                    let (bg, fg) = if disabled {
-                        (pal.chip_bg_for(on_glass), pal.text3)
-                    } else if resp.is_pointer_button_down_on() {
-                        (pal.disc_down, Color32::WHITE)
-                    } else if resp.hovered() {
-                        (pal.disc_hover, Color32::WHITE)
-                    } else {
-                        (pal.disc_bg_for(on_glass), pal.red_fg)
-                    };
-                    ui.painter().rect_filled(r, CornerRadius::same(11), bg);
-                    ui.painter().text(r.center(), Align2::CENTER_CENTER, lbl, FontId::proportional(10.5), fg);
-                    if !disabled && resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                        self.closing_vdisp.insert(m.id.clone());
-                        window::clear_vdisplay_error();
-                        window::send_ctrl(Msg::VirtualDisplayClose { id: m.id.clone() });
-                    }
-                }
-            }
-        }
-
-        // Current Display DPI Scale (Windows host only)
-        if !host_mac && input {
-            let pref = quality::current().display_pref();
-            if let Some(mon) = list.get(cur)
-                && !mon.id.is_empty()
-            {
-                let remembered_dpi = window::active_monitor_dpi(&mon.id, &pref);
-                if mon.dpi_min_percent != 0 || remembered_dpi != 0 {
-                    ui.add_space(6.0);
-                    hsep(ui, pal.sep_for(on_glass));
-                    ui.add_space(6.0);
-
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            egui::RichText::new(tr("当前屏缩放", "Current display scale"))
-                                .size(11.5)
-                                .color(pal.text2),
-                        );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let sw = apple_toggle(
-                                ui,
-                                Id::new("rc_rem_dpi_sw"),
-                                pref.remember_monitor_dpi,
-                                true,
-                                pal,
-                                on_glass,
-                            );
-                            if sw.clicked() {
-                                window::toggle_remember_monitor_dpi();
-                            }
-                            ui.add_space(6.0);
-                            ui.label(
-                                egui::RichText::new(tr("记住缩放", "Remember"))
-                                    .size(11.5)
-                                    .color(if pref.remember_monitor_dpi { pal.text } else { pal.text2 }),
-                            );
-                        });
-                    });
-                    ui.add_space(6.0);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = Vec2::splat(5.0);
-                        for dpi in std::iter::once(0u16).chain(
-                            DPI_SCALE_STEPS
-                                .iter()
-                                .copied()
-                                .filter(|&v| window::supports_dpi(mon, v)),
-                        ) {
-                            let lbl = if dpi == 0 {
-                                tr("还原", "Restore").to_owned()
-                            } else {
-                                format!("{dpi}%")
-                            };
-                            if chip_btn(ui, &lbl, remembered_dpi == dpi, pal, on_glass).clicked() {
-                                window::set_monitor_dpi(mon.id.clone(), dpi);
-                            }
-                        }
-                    });
-                }
-            }
-        }
-
-        // Virtual display controls (Windows host, non-detached)
-        if !host_mac && !is_detached {
-            ui.add_space(6.0);
-            hsep(ui, pal.sep_for(on_glass));
-            ui.add_space(4.0);
-
-            let virt_count = list.iter().filter(|m| m.is_virtual && !m.is_privacy_auto).count();
-            let full = virt_count >= MAX_VIRTUAL_DISPLAYS;
-            let can_add = input && !full;
-            let aux = if !input {
-                Some(tr("仅观看模式", "View-only"))
-            } else if full {
-                Some(tr("最多 4 块虚拟屏", "Max 4 virtual displays"))
-            } else {
-                None
-            };
-
-            let (add_rect, add_resp) = ui.allocate_exact_size(
-                Vec2::new(ui.available_width(), 30.0),
-                if can_add { Sense::click() } else { Sense::hover() },
-            );
-            let p = ui.painter();
-            if can_add {
-                if add_resp.is_pointer_button_down_on() {
-                    p.rect_filled(add_rect, CornerRadius::same(8), pal.down_for(on_glass));
-                } else if add_resp.hovered() {
-                    p.rect_filled(add_rect, CornerRadius::same(8), pal.hover_for(on_glass));
-                }
-            }
-            let add_col = if can_add { pal.text } else { pal.text3 };
-            let cx = add_rect.left() + 14.0;
-            let cy = add_rect.center().y;
-            let plus_stroke = Stroke::new(1.6, add_col);
-            p.line_segment([Pos2::new(cx - 4.5, cy), Pos2::new(cx + 4.5, cy)], plus_stroke);
-            p.line_segment([Pos2::new(cx, cy - 4.5), Pos2::new(cx, cy + 4.5)], plus_stroke);
-            p.text(
-                Pos2::new(add_rect.left() + 28.0, cy),
-                Align2::LEFT_CENTER,
-                tr("新建虚拟屏", "New virtual display"),
-                FontId::proportional(12.5),
-                add_col,
-            );
-            if let Some(aux_txt) = aux {
-                p.text(
-                    Pos2::new(add_rect.right() - 8.0, cy),
-                    Align2::RIGHT_CENTER,
-                    aux_txt,
-                    FontId::proportional(11.0),
-                    pal.text3,
-                );
-            }
-            if can_add && add_resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                self.sync_vdisp_pref();
-                self.display_view = DisplayView::Create;
-            }
-
-            if input {
-                let pref = quality::current().display_pref();
-                let mem_supported = window::vdisplay_memory_supported();
-                let mem_disabled = !mem_supported && !pref.remember_vdisplays;
-                let aux_mem = if !mem_supported {
-                    Some(tr("对方尚未确认支持", "Host support unconfirmed").to_owned())
-                } else if pref.remember_vdisplays && !pref.remembered_vdisplays.is_empty() {
-                    let n = pref.remembered_vdisplays.len();
-                    Some(tr("已记住 {n} 块", "{n} saved").replace("{n}", &n.to_string()))
-                } else {
-                    None
-                };
-
-                ui.add_space(2.0);
-                if toggle_row(
-                    ui,
-                    Id::new("rc_rem_vdisp_sw"),
-                    tr("连接此电脑时恢复虚拟屏", "Restore virtual displays"),
-                    aux_mem.as_deref(),
-                    pref.remember_vdisplays,
-                    !mem_disabled,
-                    pal,
-                    on_glass,
-                ) {
-                    window::toggle_remember_vdisplays();
-                }
-            }
-        }
-
-        // Other displays' open windows (click to pull here)
-        if !is_detached && input && list.len() > 1 {
-            let remote_wins = window::remote_windows();
-            let other_wins: Vec<_> = remote_wins
-                .iter()
-                .filter(|w| {
-                    let m = w.monitor as usize;
-                    m != cur && m < list.len() && !w.title.is_empty()
-                })
-                .take(6)
-                .collect();
-
-            if !other_wins.is_empty() {
-                ui.add_space(6.0);
-                hsep(ui, pal.sep_for(on_glass));
-                ui.add_space(6.0);
-                ui.label(
-                    egui::RichText::new(tr("其他屏的窗口（点选拉到此屏）", "Other displays (click to pull here)"))
-                        .size(11.5)
-                        .color(pal.text3),
-                );
-                ui.add_space(4.0);
-                ui.spacing_mut().item_spacing.y = 2.0;
-
-                for (idx, w) in other_wins.iter().enumerate() {
-                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 30.0), Sense::click());
-                    let p = ui.painter();
-                    if resp.is_pointer_button_down_on() {
-                        p.rect_filled(rect, CornerRadius::same(8), pal.down_for(on_glass));
-                    } else if resp.hovered() {
-                        p.rect_filled(rect, CornerRadius::same(8), pal.hover_for(on_glass));
-                    }
-                    paint_action_icon(p, Pos2::new(rect.left() + 14.0, rect.center().y), ActionIcon::PullWindow, pal.text2);
-
-                    let src_name = row_names.get(w.monitor as usize).map(String::as_str).unwrap_or("");
-                    let text_r = if !src_name.is_empty() {
-                        let pf = FontId::proportional(10.5);
-                        let pw = p.layout_no_wrap(src_name.to_owned(), pf.clone(), pal.text2).size().x + 12.0;
-                        let pr = Rect::from_min_size(Pos2::new(rect.right() - 6.0 - pw, rect.center().y - 9.0), Vec2::new(pw, 18.0));
-                        p.rect_filled(pr, CornerRadius::same(9), pal.tag_host_bg_for(on_glass));
-                        p.text(pr.center(), Align2::CENTER_CENTER, src_name, pf, pal.text2);
-                        pr.left() - 8.0
-                    } else {
-                        rect.right() - 6.0
-                    };
-
-                    let app = if w.app_name.is_empty() { w.title.as_str() } else { w.app_name.as_str() };
-                    let text_l = rect.left() + 28.0;
-                    let show_sub = !w.title.is_empty() && w.title != app;
-                    let display = if show_sub {
-                        format!("{app} · {}", w.title)
-                    } else {
-                        app.to_owned()
-                    };
-                    let max_w = (text_r - text_l).max(20.0);
-                    let g = single_line(p, &display, FontId::proportional(12.0), pal.text, max_w);
-                    p.galley(Pos2::new(text_l, rect.center().y - g.size().y * 0.5), g, pal.text);
-
-                    if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                        let _ = idx;
-                        window::move_window_to_monitor(w.hwnd, cur);
-                        self.set_popup(None);
-                    }
-                }
-            }
-        }
-
-        ui.add_space(6.0);
-        ui.label(
-            egui::RichText::new(tr("Ctrl+Alt+Shift+→ 切到下一块", "Ctrl+Alt+Shift+→ Next display"))
-                .size(11.0)
-                .color(pal.text3),
-        );
-    }
-
     fn popup_display_create(&mut self, ui: &mut egui::Ui, pal: Palette, on_glass: bool) {
-        if sub_header(ui, tr("新建虚拟屏", "New virtual display"), pal, on_glass) {
-            self.display_view = DisplayView::List;
-            return;
-        }
+        ui.label(egui::RichText::new(tr("新建虚拟屏", "New virtual display")).strong().size(13.0));
+        ui.add_space(6.0);
+        hsep(ui, pal.sep_for(on_glass));
         ui.add_space(8.0);
-
-        let (vdriver_status, vdriver_error) = window::vdriver_status();
-        let input = window::input();
-        match vdriver_status {
-            VDRIVER_INSTALLED if input => {
-                if self.draw_vdisp_create_form(ui, pal, on_glass) {
-                    self.display_view = DisplayView::List;
-                }
-            }
-            VDRIVER_INSTALLING => {
-                ui.label(
-                    egui::RichText::new(tr("正在远程安装虚拟屏驱动…", "Installing virtual display driver…"))
-                        .size(12.5)
-                        .color(pal.text),
-                );
-                ui.add_space(4.0);
-                ui.label(
-                    egui::RichText::new(tr("对方电脑上不会弹窗", "No prompt on remote PC"))
-                        .size(11.5)
-                        .color(pal.text3),
-                );
-            }
-            _ => {
-                let hint = if vdriver_status == VDRIVER_FAILED && !vdriver_error.is_empty() {
-                    vdriver_error
-                } else if vdriver_status == VDRIVER_FAILED {
-                    tr("虚拟屏驱动安装失败", "Virtual display driver install failed").into()
-                } else {
-                    tr("对方未安装虚拟屏驱动", "Virtual display driver not installed").into()
-                };
-                let hint_col = if vdriver_status == VDRIVER_FAILED { pal.red_fg } else { pal.text };
-                ui.label(egui::RichText::new(hint).size(12.5).color(hint_col));
-                ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new(tr("安装后即可新建虚拟屏", "Install to add virtual displays"))
-                            .size(11.5)
-                            .color(pal.text2),
-                    );
-                    if input {
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let btxt = if vdriver_status == VDRIVER_FAILED {
-                                tr("重试安装", "Retry install")
-                            } else {
-                                tr("远程安装", "Install driver")
-                            };
-                            if primary_pill_btn(ui, btxt, true, 28.0, pal).clicked() {
-                                window::clear_vdisplay_error();
-                                window::send_ctrl(Msg::VirtualDisplayDriverInstall);
-                            }
-                        });
-                    }
-                });
-            }
+        if let Some(err) = window::vdisplay_error() {
+            error_banner(ui, &err, pal, on_glass, || window::clear_vdisplay_error());
+            ui.add_space(6.0);
+        }
+        if self.draw_vdisp_create_form(ui, pal, on_glass) {
+            self.set_popup(None);
         }
     }
 
@@ -1993,8 +1443,27 @@ impl ToolbarUi {
         let follow = quality::follow_vdisplay_spec();
         let follow_on = self.vdisp_preset == VdispPreset::Follow;
 
-        // Spec row
-        labeled_row(ui, label_w, tr("规格", "Spec"), pal, |ui| {
+        let form_row = |ui: &mut egui::Ui, label: &str, body: &mut dyn FnMut(&mut egui::Ui)| {
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let (lrect, _) = ui.allocate_exact_size(Vec2::new(label_w, CHIP_H), Sense::hover());
+                if !label.is_empty() {
+                    ui.painter().text(
+                        Pos2::new(lrect.left(), lrect.center().y),
+                        Align2::LEFT_CENTER,
+                        label,
+                        FontId::proportional(12.0),
+                        pal.text2,
+                    );
+                }
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::splat(5.0);
+                    body(ui);
+                });
+            });
+        };
+
+        form_row(ui, tr("规格", "Spec"), &mut |ui| {
             let auto_lbl = format!(
                 "{} {}×{} · {}Hz",
                 tr("自动", "Auto"),
@@ -2016,14 +1485,8 @@ impl ToolbarUi {
             let cur_hz = self.vdisp_hz_buf.trim().parse::<u16>().ok();
 
             ui.add_space(6.0);
-            labeled_row(ui, label_w, tr("分辨率", "Size"), pal, |ui| {
-                for (pw, ph) in [
-                    (1280u16, 720u16),
-                    (1920, 1080),
-                    (2560, 1440),
-                    (2560, 1600),
-                    (3840, 2160),
-                ] {
+            form_row(ui, tr("分辨率", "Size"), &mut |ui| {
+                for &(pw, ph) in VDISP_RES_PRESETS {
                     let lbl = format!("{pw}×{ph}");
                     if chip_btn(ui, &lbl, cur_w == Some(pw) && cur_h == Some(ph), pal, on_glass).clicked() {
                         self.vdisp_w_buf = pw.to_string();
@@ -2033,15 +1496,15 @@ impl ToolbarUi {
             });
 
             ui.add_space(4.0);
-            labeled_row(ui, label_w, "", pal, |ui| {
+            form_row(ui, "", &mut |ui| {
                 numeric_input(ui, &mut self.vdisp_w_buf, 4, 64.0, pal, on_glass);
                 ui.label(egui::RichText::new("×").size(12.0).color(pal.text2));
                 numeric_input(ui, &mut self.vdisp_h_buf, 4, 64.0, pal, on_glass);
             });
 
             ui.add_space(6.0);
-            labeled_row(ui, label_w, tr("刷新率", "Refresh"), pal, |ui| {
-                for hz in [60u16, 120, 144, 165, 240] {
+            form_row(ui, tr("刷新率", "Refresh"), &mut |ui| {
+                for &hz in VDISP_HZ_PRESETS {
                     let lbl = hz.to_string();
                     if chip_btn(ui, &lbl, cur_hz == Some(hz), pal, on_glass).clicked() {
                         self.vdisp_hz_buf = hz.to_string();
@@ -2050,18 +1513,19 @@ impl ToolbarUi {
             });
 
             ui.add_space(4.0);
-            labeled_row(ui, label_w, "", pal, |ui| {
+            form_row(ui, "", &mut |ui| {
                 numeric_input(ui, &mut self.vdisp_hz_buf, 3, 64.0, pal, on_glass);
                 ui.label(egui::RichText::new("Hz").size(12.0).color(pal.text2));
             });
-
-            if let Some(err) = self.validate_vdisp_draft() {
-                ui.add_space(4.0);
-                ui.label(egui::RichText::new(err).size(11.0).color(pal.red_fg));
-            }
         }
 
-        let valid = self.validate_vdisp_draft().is_none();
+        let draft = self.parsed_vdisp_draft();
+        if !follow_on && let Err(err) = draft {
+            ui.add_space(4.0);
+            ui.label(egui::RichText::new(err).size(11.0).color(pal.red_fg));
+        }
+
+        let valid = draft.is_ok();
         ui.add_space(10.0);
         let mut cancelled = false;
         ui.horizontal(|ui| {
@@ -2072,8 +1536,10 @@ impl ToolbarUi {
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
-                if primary_pill_btn(ui, tr("创建", "Create"), valid, 28.0, pal).clicked() && valid {
-                    self.submit_vdisp_create();
+                if primary_pill_btn(ui, tr("创建", "Create"), valid, 28.0, false, pal).clicked()
+                    && let Ok((w, h, hz, follow)) = draft
+                {
+                    self.create_vdisp_preset(w, h, hz, follow);
                 }
                 if ghost_pill_btn(ui, tr("取消", "Cancel"), 28.0, pal, on_glass).clicked() {
                     cancelled = true;
@@ -2083,622 +1549,163 @@ impl ToolbarUi {
         cancelled
     }
 
-    fn popup_picture(&self, ui: &mut egui::Ui, pal: Palette, on_glass: bool) {
-        let choice = quality::choice();
-        let label_w = if is_en() { 70.0 } else { 52.0 };
-        let auto = tr("自动", "Auto");
-
-        labeled_row(ui, label_w, tr("分辨率", "Resolution"), pal, |ui| {
-            for r in RESOLUTIONS {
-                if chip_btn(ui, r.label(), choice.res == r, pal, on_glass).clicked() {
-                    quality::choose(|c| c.res = r);
-                }
-            }
-        });
-        ui.add_space(6.0);
-
-        labeled_row(ui, label_w, tr("帧率", "Frame rate"), pal, |ui| {
-            for fps in FRAME_RATES {
-                let lbl = if fps == 0 { auto.to_owned() } else { fps.to_string() };
-                if chip_btn(ui, &lbl, choice.fps == fps, pal, on_glass).clicked() {
-                    quality::choose(|c| c.fps = fps);
-                }
-            }
-        });
-        ui.add_space(6.0);
-
-        labeled_row(ui, label_w, tr("码率上限", "Max bitrate"), pal, |ui| {
-            for mbps in BITRATES {
-                let lbl = if mbps == 0 { auto.to_owned() } else { format!("{mbps}M") };
-                if chip_btn(ui, &lbl, choice.mbps == mbps, pal, on_glass).clicked() {
-                    quality::choose(|c| c.mbps = mbps);
-                }
-            }
-        });
-
-        if quality::streaming().is_some_and(|(_, s)| s.can444) {
-            ui.add_space(6.0);
-            labeled_row(ui, label_w, tr("文字", "Text"), pal, |ui| {
-                if chip_btn(ui, tr("标准", "Standard"), !choice.sharp, pal, on_glass).clicked() {
-                    quality::choose(|c| c.sharp = false);
-                }
-                if chip_btn(ui, tr("清晰", "Sharp"), choice.sharp, pal, on_glass).clicked() {
-                    quality::choose(|c| c.sharp = true);
-                }
-            });
-        }
-
-        if quality::line_offered() {
-            ui.add_space(6.0);
-            labeled_row(ui, label_w, tr("线路", "Route"), pal, |ui| {
-                if chip_btn(ui, auto, !choice.relay_only, pal, on_glass).clicked() {
-                    quality::choose(|c| c.relay_only = false);
-                }
-                if chip_btn(ui, tr("只走中转", "Relay only"), choice.relay_only, pal, on_glass).clicked() {
-                    quality::choose(|c| c.relay_only = true);
-                }
-            });
-        }
-
-        ui.add_space(8.0);
-        hsep(ui, pal.sep_for(on_glass));
-        ui.add_space(6.0);
-        ui.label(egui::RichText::new(picture_menu_footer()).size(11.5).color(pal.text3));
-    }
-
-    fn popup_audio(&self, ui: &mut egui::Ui, pal: Palette, on_glass: bool) {
-        let cfg = audio::choice();
-        let label_w = if is_en() { 86.0 } else { 66.0 };
-
-        labeled_row(ui, label_w, tr("传回本机", "Remote audio"), pal, |ui| {
-            if chip_btn(ui, tr("开启", "On"), cfg.enabled, pal, on_glass).clicked() {
-                audio::choose(|c| c.enabled = true);
-            }
-            if chip_btn(ui, tr("静音", "Muted"), !cfg.enabled, pal, on_glass).clicked() {
-                audio::choose(|c| c.enabled = false);
-            }
-        });
-        ui.add_space(6.0);
-
-        let mut vol = audio::display_volume();
-        let (v_chg, v_done) = slider_row(
-            ui,
-            Id::new("rc_vol_viewer"),
-            label_w,
-            tr("传回音量", "Volume"),
-            &mut vol,
-            false,
-            pal,
-            on_glass,
-        );
-        if v_chg {
-            audio::set_volume_live(vol);
-        }
-        if v_done {
-            audio::commit_volume();
-        }
-        ui.add_space(4.0);
-
-        let mut hvol = audio::display_host_volume();
-        let (h_chg, h_done) = slider_row(
-            ui,
-            Id::new("rc_vol_host"),
-            label_w,
-            tr("对方扬声器", "Host speakers"),
-            &mut hvol,
-            true,
-            pal,
-            on_glass,
-        );
-        if h_chg {
-            audio::set_host_volume_live(hvol);
-        }
-        if h_done {
-            audio::commit_host_volume();
-        }
-        ui.add_space(6.0);
-
-        labeled_row(ui, label_w, tr("音质", "Quality"), pal, |ui| {
-            if chip_btn(ui, tr("标准", "Standard"), !cfg.lossless, pal, on_glass).clicked() {
-                audio::choose(|c| c.lossless = false);
-            }
-            if chip_btn(ui, tr("无损", "Lossless"), cfg.lossless, pal, on_glass).clicked() {
-                audio::choose(|c| c.lossless = true);
-            }
-        });
-        ui.add_space(6.0);
-
-        labeled_row(ui, label_w, tr("声道", "Channels"), pal, |ui| {
-            if chip_btn(ui, tr("立体声", "Stereo"), cfg.channels != 1, pal, on_glass).clicked() {
-                audio::choose(|c| c.channels = 2);
-            }
-            if chip_btn(ui, tr("单声道", "Mono"), cfg.channels == 1, pal, on_glass).clicked() {
-                audio::choose(|c| c.channels = 1);
-            }
-        });
-
-        ui.add_space(8.0);
-        hsep(ui, pal.sep_for(on_glass));
-        ui.add_space(6.0);
-        ui.label(egui::RichText::new(audio_menu_footer()).size(11.5).color(pal.text3));
-    }
-
-    fn popup_files(&mut self, ui: &mut egui::Ui, pal: Palette) {
+    fn popup_files(&mut self, ui: &mut egui::Ui, pal: Palette, on_glass: bool) -> bool {
         use crate::files::{Direction, FileCommand, Phase};
         let jobs = FILE_JOBS.lock().unwrap().clone();
         let handle = FILE_PEER.lock().unwrap().as_ref().map(|(_, h)| h.clone());
+        let caps = viewer_menu::files_caps(window::input(), handle.is_some());
+        let all_completed = !jobs.is_empty() && jobs.iter().all(|j| j.phase == Phase::Completed);
 
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new(tr("文件传输", "File transfer")).size(13.0).strong().color(pal.text));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let dir_btn = egui::Button::new(egui::RichText::new(tr("打开文件目录", "Open file folder")).size(12.0).color(pal.text))
-                    .corner_radius(egui::CornerRadius::same(12));
-                if ui.add_enabled(window::input(), dir_btn).clicked() {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if glass_pill_btn(ui, tr("打开文件目录", "Open file folder"), caps.can_open_remote_dir, 24.0, pal, on_glass).clicked()
+                    && caps.can_open_remote_dir
+                {
                     window::send_ctrl(Msg::OpenFileTransferDir);
                 }
-                let send_btn = egui::Button::new(egui::RichText::new(tr("发送文件", "Send files")).size(12.0).color(pal.text))
-                    .corner_radius(egui::CornerRadius::same(12));
-                if ui.add_enabled(handle.is_some(), send_btn).clicked() {
+                if glass_pill_btn(ui, tr("发送文件", "Send files"), caps.can_send, 24.0, pal, on_glass).clicked()
+                    && caps.can_send
+                {
                     pick_files_async();
                 }
             });
         });
-        ui.separator();
-        if let Some(err) = FILE_PICKER_ERR.lock().unwrap().clone() {
-            error_banner(ui, &err, pal, false, || {
+        ui.add_space(6.0);
+        hsep(ui, pal.sep_for(on_glass));
+        ui.add_space(6.0);
+        let picker_err = FILE_PICKER_ERR.lock().unwrap().clone();
+        if let Some(err) = picker_err {
+            error_banner(ui, &err, pal, on_glass, || {
                 *FILE_PICKER_ERR.lock().unwrap() = None;
             });
             ui.add_space(4.0);
         }
         if jobs.is_empty() {
-            ui.label(
-                egui::RichText::new(tr("拖入文件到此窗口即可发送", "Drop files onto this window to send"))
-                    .size(12.0)
-                    .color(pal.text2),
-            );
-            return;
+            let hint = if caps.can_drop {
+                tr("拖入文件到此窗口即可发送", "Drop files onto this window to send")
+            } else if !window::input() {
+                tr("只读会话无法发送文件", "File transfer is unavailable in a read-only session")
+            } else {
+                tr("文件传输通道连接中…", "Connecting file transfer channel…")
+            };
+            ui.label(egui::RichText::new(hint).size(12.0).color(pal.text2));
+            return false;
         }
 
-        for job in jobs.iter().take(6) {
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                let dir = match job.direction {
-                    Direction::Send => "↑",
-                    Direction::Receive => "↓",
-                };
-                ui.label(
-                    egui::RichText::new(format!("{dir} {}", job.title))
-                        .size(12.0)
-                        .color(pal.text),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    match job.phase {
-                        Phase::Preparing | Phase::Transferring | Phase::Reconnecting => {
-                            if let Some(h) = &handle {
-                                if ui.small_button(tr("取消", "Cancel")).clicked() {
-                                    let _ = h.request(FileCommand::Cancel { job_id: job.job_id.clone() });
+        egui::ScrollArea::vertical()
+            .id_salt("rc_files_jobs")
+            .max_height(260.0)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                for job in &jobs {
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        let dot_col = match job.phase {
+                            Phase::Completed => pal.green,
+                            Phase::Reconnecting => pal.amber,
+                            Phase::Failed => pal.red,
+                            Phase::Cancelled => pal.text2,
+                            _ => pal.slider_fill,
+                        };
+                        let (dot_rect, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+                        ui.painter().circle_filled(dot_rect.center(), 3.5, dot_col);
+                        ui.label(
+                            egui::RichText::new(&job.title)
+                                .size(12.0)
+                                .strong()
+                                .color(pal.text),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            match job.phase {
+                                Phase::Preparing | Phase::Transferring | Phase::Reconnecting => {
+                                    if let Some(h) = &handle
+                                        && compact_pill_btn(ui, tr("取消", "Cancel"), pal, on_glass).clicked()
+                                    {
+                                        let _ = h.request(FileCommand::Cancel { job_id: job.job_id.clone() });
+                                    }
                                 }
-                            }
-                        }
-                        Phase::Failed | Phase::Cancelled if job.can_retry => {
-                            if let Some(h) = &handle {
-                                if ui.small_button(tr("重试", "Retry")).clicked() {
-                                    let _ = h.request(FileCommand::Retry { job_id: job.job_id.clone() });
+                                Phase::Failed | Phase::Cancelled if job.can_retry => {
+                                    if let Some(h) = &handle
+                                        && compact_pill_btn(ui, tr("重试", "Retry"), pal, on_glass).clicked()
+                                    {
+                                        let _ = h.request(FileCommand::Retry { job_id: job.job_id.clone() });
+                                    }
                                 }
-                            }
-                        }
-                        Phase::Completed if job.direction == Direction::Receive => {
-                            if let Some(dest) = job.primary_saved_path.as_ref().or(job.saved_dir.as_ref()) {
-                                if ui.small_button(tr("打开文件夹", "Open folder")).clicked() {
-                                    let _ = crate::files::open_containing_folder(dest);
+                                Phase::Completed => {
+                                    if job.direction == Direction::Receive
+                                        && let Some(dest) = job.primary_saved_path.as_ref().or(job.saved_dir.as_ref())
+                                        && compact_pill_btn(ui, tr("打开", "Open"), pal, on_glass).clicked()
+                                    {
+                                        let _ = crate::files::open_containing_folder(dest);
+                                    }
+                                    let verb = match job.direction {
+                                        Direction::Send => tr("已发送", "Sent"),
+                                        Direction::Receive => tr("已接收", "Received"),
+                                    };
+                                    let done_meta = format!(
+                                        "{verb} · {}",
+                                        crate::files::format_bytes(job.bytes_total.max(job.bytes_done))
+                                    );
+                                    ui.label(egui::RichText::new(done_meta).size(11.0).color(pal.text2));
                                 }
+                                _ => {}
                             }
-                        }
-                        _ => {}
+                        });
+                    });
+                    if job.phase == Phase::Completed {
+                        continue;
                     }
-                });
+                    let frac = if job.bytes_total > 0 {
+                        (job.bytes_done as f32 / job.bytes_total as f32).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let fill = match job.phase {
+                        Phase::Reconnecting => pal.amber,
+                        Phase::Failed => pal.red,
+                        _ => pal.slider_fill,
+                    };
+                    let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 4.0), Sense::hover());
+                    ui.painter().rect_filled(bar_rect, CornerRadius::same(2), pal.slider_track_for(on_glass));
+                    if frac > 0.0 {
+                        let fill_rect = Rect::from_min_size(bar_rect.min, Vec2::new((bar_rect.width() * frac).max(3.0).min(bar_rect.width()), 4.0));
+                        ui.painter().rect_filled(fill_rect, CornerRadius::same(2), fill);
+                    }
+                    let (line, col) = match job.phase {
+                        Phase::Reconnecting => (tr("重连中…", "Reconnecting…").to_string(), pal.amber),
+                        Phase::Failed => (
+                            job.error_message
+                                .clone()
+                                .unwrap_or_else(|| tr("传输失败", "Transfer failed").to_string()),
+                            pal.red,
+                        ),
+                        Phase::Cancelled => (tr("已取消", "Canceled").to_string(), pal.text2),
+                        _ => {
+                            let mut s = job.progress_line();
+                            if let Some(eta) = job.eta_secs {
+                                s.push_str(&format!(" · ETA {eta}s"));
+                            }
+                            (s, pal.text2)
+                        }
+                    };
+                    ui.label(egui::RichText::new(line).size(11.0).color(col));
+                }
             });
-            let frac = if job.bytes_total > 0 {
-                (job.bytes_done as f32 / job.bytes_total as f32).clamp(0.0, 1.0)
-            } else if job.phase == Phase::Completed {
-                1.0
-            } else {
-                0.0
-            };
-            ui.add(egui::ProgressBar::new(frac).desired_height(4.0));
-            let line = match job.phase {
-                Phase::Reconnecting => tr("重连中…", "Reconnecting…").to_string(),
-                Phase::Failed => job
-                    .error_message
-                    .clone()
-                    .unwrap_or_else(|| tr("传输失败", "Transfer failed").to_string()),
-                Phase::Cancelled => tr("已取消", "Canceled").to_string(),
-                _ => {
-                    let mut s = job.progress_line();
-                    if let Some(eta) = job.eta_secs {
-                        s.push_str(&format!(" · ETA {eta}s"));
-                    }
-                    s
-                }
-            };
-            ui.label(egui::RichText::new(line).size(11.0).color(pal.text2));
-        }
+
+        all_completed
     }
 
-    fn popup_more(&mut self, ui: &mut egui::Ui, pal: Palette, on_glass: bool, out: &mut ToolbarOutput) {
-        match self.more_view {
-            MoreView::Privacy => {
-                self.popup_more_privacy(ui, pal, on_glass);
-                return;
-            }
-            MoreView::Guide => {
-                self.popup_more_guide(ui, pal, on_glass);
-                return;
-            }
-            MoreView::MacKeys => {
-                self.popup_more_mac_keys(ui, pal, on_glass);
-                return;
-            }
-            MoreView::Unlock => {
-                if !window::input() || window::detached() || !window::remote_can_unlock() {
-                    self.set_popup(None);
-                } else {
-                    self.popup_more_unlock(ui, pal, on_glass);
-                }
-                return;
-            }
-            MoreView::Main => {}
-        }
-
-        let host_mac = quality::host_mac();
-        let input = window::input();
-        let detached = window::detached();
-        let keys = self.cached_hotkeys.unwrap_or_default();
-        let hk_str = |a: HotkeyAction| keys.get(a).map(|h| h.label());
-
-        ui.spacing_mut().item_spacing.y = 2.0;
-
-        if input && !detached && window::remote_can_unlock() {
-            if menu_row(
-                ui,
-                ActionIcon::Privacy,
-                pal.green,
-                tr("解锁屏幕", "Unlock screen"),
-                Some(tr("输入密码", "Password")),
-                pal.text3,
-                true,
-                pal,
-                on_glass,
-            )
-            .clicked()
-            {
-                self.more_view = MoreView::Unlock;
-            }
-            ui.add_space(4.0);
-            hsep(ui, pal.sep_for(on_glass));
-            ui.add_space(4.0);
-        }
-
-        if host_mac {
-            if input && !detached {
-                if let Some(err) = window::privacy_error() {
-                    error_banner(ui, &err, pal, on_glass, || window::clear_privacy_error());
-                    ui.add_space(6.0);
-                }
-                draw_privacy_card(
-                    ui,
-                    pal,
-                    on_glass,
-                    tr("断开后先锁屏再移除遮挡", "Locks the Mac before uncovering it"),
-                    tr("开启后，Mac 屏幕被遮挡且本机键鼠失效", "Covers the Mac's screens and blocks its input"),
-                    tr("连接此 Mac 时自动开启", "Auto-enable on connect"),
-                    tr("断开后自动锁屏", "Auto-lock on disconnect"),
-                );
-                ui.add_space(6.0);
-                hsep(ui, pal.sep_for(on_glass));
-                ui.add_space(4.0);
-            }
-
-            if input {
-                let gm_on = window::game_mouse::active();
-                let gm_hint = hk_str(HotkeyAction::GameMouse);
-                if menu_row(
-                    ui,
-                    ActionIcon::GameMouse,
-                    if gm_on { pal.green } else { pal.text2 },
-                    tr("游戏鼠标", "Game mouse"),
-                    gm_hint.as_deref(),
-                    pal.text3,
-                    false,
-                    pal,
-                    on_glass,
-                )
-                .clicked()
-                {
-                    out.toggle_game_mouse = true;
-                    self.set_popup(None);
-                }
-
-                if menu_row(
-                    ui,
-                    ActionIcon::SendSas,
-                    pal.text2,
-                    tr("Mac 快捷键", "Mac shortcuts"),
-                    Some(tr("切换应用等", "App switcher…")),
-                    pal.text3,
-                    true,
-                    pal,
-                    on_glass,
-                )
-                .clicked()
-                {
-                    self.more_view = MoreView::MacKeys;
-                }
-
-                let q = quality::current();
-                let fq = mac_keys::SHORTCUTS
-                    .iter()
-                    .find(|s| s.pc == mac_keys::FORCE_QUIT_PC)
-                    .expect("FORCE_QUIT_PC in mac_keys::SHORTCUTS");
-                let fq_hint = fq.pc_hint(q.effective_swap_ctrl_cmd());
-                if menu_row(
-                    ui,
-                    ActionIcon::ForceQuit,
-                    pal.text2,
-                    tr("强制退出应用", "Force Quit"),
-                    Some(fq_hint.as_ref()),
-                    pal.text3,
-                    false,
-                    pal,
-                    on_glass,
-                )
-                .clicked()
-                {
-                    window::send_chord(fq.scans);
-                    self.set_popup(None);
-                }
-
-                let rel_lbl = if window::captured() {
-                    tr("释放键鼠", "Release input")
-                } else {
-                    tr("恢复键鼠控制", "Resume input")
-                };
-                let rel_hint = hk_str(HotkeyAction::Release);
-                if menu_row(
-                    ui,
-                    ActionIcon::Release,
-                    if window::captured() { pal.text2 } else { pal.amber },
-                    rel_lbl,
-                    rel_hint.as_deref(),
-                    pal.text3,
-                    false,
-                    pal,
-                    on_glass,
-                )
-                .clicked()
-                {
-                    out.release_input = true;
-                    self.set_popup(None);
-                }
-
-                let inv = q.invert_scroll();
-                if toggle_row(
-                    ui,
-                    Id::new("more_invert_scroll"),
-                    tr("反转滚轮方向", "Invert scroll direction"),
-                    None,
-                    inv,
-                    true,
-                    pal,
-                    on_glass,
-                ) {
-                    q.set_invert_scroll(!inv);
-                }
-
-                if q.show_swap_ctrl_cmd() {
-                    let swap = q.effective_swap_ctrl_cmd();
-                    if toggle_row(
-                        ui,
-                        Id::new("more_swap_ctrl_cmd"),
-                        tr("互换 Ctrl / Cmd", "Swap Ctrl / Cmd"),
-                        None,
-                        swap,
-                        true,
-                        pal,
-                        on_glass,
-                    ) {
-                        q.set_swap_ctrl_cmd(!swap);
-                    }
-                }
-
-                ui.add_space(4.0);
-                hsep(ui, pal.sep_for(on_glass));
-                ui.add_space(4.0);
-            }
-
-            if menu_row(
-                ui,
-                ActionIcon::Terminal,
-                pal.text2,
-                tr("打开远程终端", "Open remote terminal"),
-                Some("zsh"),
-                pal.text3,
-                false,
-                pal,
-                on_glass,
-            )
-            .clicked()
-            {
-                crate::term::open_for_session();
-                self.set_popup(None);
-            }
-
-            if menu_row(
-                ui,
-                ActionIcon::Guide,
-                pal.text2,
-                tr("使用指南", "User guide"),
-                Some(tr("按键对应", "Key map")),
-                pal.text3,
-                true,
-                pal,
-                on_glass,
-            )
-            .clicked()
-            {
-                self.more_view = MoreView::Guide;
-            }
-            return;
-        }
-
-        // Windows host More menu
-        if input && !detached {
-            let on = window::privacy_screen();
-            let pending = window::pending_privacy();
-            let hint = match pending {
-                Some(true) => tr("开启中…", "Turning on…"),
-                Some(false) => tr("关闭中…", "Turning off…"),
-                None if on => tr("已开启", "On"),
-                None => tr("已关闭", "Off"),
-            };
-            if menu_row(
-                ui,
-                ActionIcon::Privacy,
-                if on { pal.green } else { pal.text2 },
-                tr("隐私屏", "Privacy screen"),
-                Some(hint),
-                if on { pal.green_fg } else { pal.text3 },
-                true,
-                pal,
-                on_glass,
-            )
-            .clicked()
-            {
-                self.more_view = MoreView::Privacy;
-            }
-        }
-
-        if input {
-            let gm_on = window::game_mouse::active();
-            let gm_hint = hk_str(HotkeyAction::GameMouse);
-            if menu_row(
-                ui,
-                ActionIcon::GameMouse,
-                if gm_on { pal.green } else { pal.text2 },
-                tr("游戏鼠标", "Game mouse"),
-                gm_hint.as_deref(),
-                pal.text3,
-                false,
-                pal,
-                on_glass,
-            )
-            .clicked()
-            {
-                out.toggle_game_mouse = true;
-                self.set_popup(None);
-            }
-
-            let sas_hint = hk_str(HotkeyAction::Sas);
-            if menu_row(
-                ui,
-                ActionIcon::SendSas,
-                pal.text2,
-                tr("发送 Ctrl+Alt+Del", "Send Ctrl+Alt+Del"),
-                sas_hint.as_deref(),
-                pal.text3,
-                false,
-                pal,
-                on_glass,
-            )
-            .clicked()
-            {
-                window::send_sas();
-                self.set_popup(None);
-            }
-
-            let rel_lbl = if window::captured() {
-                tr("释放键鼠", "Release input")
-            } else {
-                tr("恢复键鼠控制", "Resume input")
-            };
-            let rel_hint = hk_str(HotkeyAction::Release);
-            if menu_row(
-                ui,
-                ActionIcon::Release,
-                if window::captured() { pal.text2 } else { pal.amber },
-                rel_lbl,
-                rel_hint.as_deref(),
-                pal.text3,
-                false,
-                pal,
-                on_glass,
-            )
-            .clicked()
-            {
-                out.release_input = true;
-                self.set_popup(None);
-            }
-
-            let q = quality::current();
-            let inv = q.invert_scroll();
-            if toggle_row(
-                ui,
-                Id::new("more_invert_scroll"),
-                tr("反转滚轮方向", "Invert scroll direction"),
-                None,
-                inv,
-                true,
-                pal,
-                on_glass,
-            ) {
-                q.set_invert_scroll(!inv);
-            }
-
-            ui.add_space(4.0);
-            hsep(ui, pal.sep_for(on_glass));
-            ui.add_space(4.0);
-        }
-
-        if menu_row(
-            ui,
-            ActionIcon::Terminal,
-            pal.text2,
-            tr("打开远程终端", "Open remote terminal"),
-            Some("PowerShell"),
-            pal.text3,
-            false,
-            pal,
-            on_glass,
-        )
-        .clicked()
-        {
-            crate::term::open_for_session();
+    fn popup_unlock(&mut self, ui: &mut egui::Ui, pal: Palette, on_glass: bool) {
+        if !window::input() || window::detached() || !window::remote_can_unlock() {
             self.set_popup(None);
-        }
-
-        if menu_row(
-            ui,
-            ActionIcon::Guide,
-            pal.text2,
-            tr("使用指南", "User guide"),
-            Some(tr("快捷键", "Shortcuts")),
-            pal.text3,
-            true,
-            pal,
-            on_glass,
-        )
-        .clicked()
-        {
-            self.more_view = MoreView::Guide;
-        }
-    }
-
-    fn popup_more_unlock(&mut self, ui: &mut egui::Ui, pal: Palette, on_glass: bool) {
-        if sub_header(ui, tr("解锁屏幕", "Unlock screen"), pal, on_glass) {
-            window::wipe_string(&mut self.unlock_password);
-            self.more_view = MoreView::Main;
             return;
         }
+        ui.label(egui::RichText::new(tr("解锁屏幕", "Unlock screen")).strong().size(13.0));
+        ui.add_space(6.0);
+        hsep(ui, pal.sep_for(on_glass));
         ui.add_space(8.0);
         ui.label(
             egui::RichText::new(tr(
@@ -2710,12 +1717,24 @@ impl ToolbarUi {
         );
         ui.add_space(8.0);
 
-        let edit = ui.add(
-            egui::TextEdit::singleline(&mut self.unlock_password)
-                .password(true)
-                .desired_width(f32::INFINITY)
-                .hint_text(tr("输入解锁密码", "Password")),
-        );
+        let frame = egui::Frame::NONE
+            .fill(pal.input_bg_for(on_glass))
+            .corner_radius(CornerRadius::same(8))
+            .stroke(Stroke::new(1.0, pal.input_edge_for(on_glass)))
+            .inner_margin(egui::Margin::symmetric(10, 6));
+        let edit = frame
+            .show(ui, |ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.unlock_password)
+                        .password(true)
+                        .frame(egui::Frame::NONE)
+                        .font(FontId::proportional(12.5))
+                        .text_color(pal.text)
+                        .desired_width(f32::INFINITY)
+                        .hint_text(tr("输入解锁密码", "Password")),
+                )
+            })
+            .inner;
         if std::mem::take(&mut self.unlock_focus_pending) {
             edit.request_focus();
         }
@@ -2729,127 +1748,17 @@ impl ToolbarUi {
 
         ui.add_space(8.0);
         let can_submit = !self.unlock_password.is_empty();
-        let clicked = ui
-            .add_enabled(
-                can_submit,
-                egui::Button::new(tr("解锁", "Unlock")).min_size(egui::vec2(ui.available_width(), 30.0)),
-            )
-            .clicked();
+        let clicked = primary_pill_btn(ui, tr("解锁", "Unlock"), can_submit, 30.0, true, pal).clicked();
         if (clicked || submit_enter) && can_submit {
             let secret = std::mem::take(&mut self.unlock_password);
             window::submit_unlock_password(secret);
         }
     }
 
-    fn popup_more_privacy(&mut self, ui: &mut egui::Ui, pal: Palette, on_glass: bool) {
-        if sub_header(ui, tr("隐私屏", "Privacy screen"), pal, on_glass) {
-            self.more_view = MoreView::Main;
-            return;
-        }
-        ui.add_space(8.0);
-
-        if let Some(err) = window::privacy_error() {
-            error_banner(ui, &err, pal, on_glass, || window::clear_privacy_error());
-            ui.add_space(6.0);
-        }
-
-        draw_privacy_card(
-            ui,
-            pal,
-            on_glass,
-            tr("断开后自动锁屏并恢复对方显示", "Locks PC and restores display on disconnect"),
-            tr("遮住对方桌面并阻止本地键鼠输入", "Covers the remote desktop and blocks local input"),
-            tr("连接此电脑时自动开启", "Auto-enable on connect"),
-            tr("断开后自动锁屏（不开隐私屏也生效）", "Auto-lock on disconnect (even without privacy)"),
-        );
-
-        let on = window::privacy_screen();
-        let physical = window::privacy_physical();
-        let allowed = window::privacy_allowed();
-        let pending = window::pending_privacy();
-        let q = quality::current();
-
-        ui.add_space(8.0);
-        hsep(ui, pal.sep_for(on_glass));
+    fn popup_guide(&self, ui: &mut egui::Ui, pal: Palette, on_glass: bool) {
+        ui.label(egui::RichText::new(tr("快捷键指南", "Shortcut Guide")).strong().size(13.0));
         ui.add_space(6.0);
-
-        ui.horizontal(|ui| {
-            ui.label(egui::RichText::new(tr("隐私方式", "Privacy mode")).size(11.5).color(pal.text3));
-            if on {
-                ui.add_space(6.0);
-                ui.label(
-                    egui::RichText::new(tr("关闭隐私屏后可切换", "Turn off privacy to switch"))
-                        .size(11.0)
-                        .color(pal.text3),
-                );
-            }
-        });
-        ui.add_space(4.0);
-
-        let host_linux = quality::host_linux();
-        let overlay_selected = if host_linux { true } else if on { !physical } else { q.privacy_overlay() };
-        let mode_locked = on || pending.is_some() || !allowed;
-        if radio_row(
-            ui,
-            tr("黑屏遮罩（兼容性强）", "Black-screen overlay (Best compatibility)"),
-            overlay_selected,
-            !mode_locked,
-            pal,
-            on_glass,
-        )
-        .clicked()
-            && !mode_locked
-        {
-            q.set_privacy_overlay(true);
-        }
-        if radio_row(
-            ui,
-            tr("物理熄屏", "Physical screen off"),
-            !overlay_selected,
-            !(mode_locked || host_linux),
-            pal,
-            on_glass,
-        )
-        .clicked()
-            && !mode_locked
-            && !host_linux
-        {
-            q.set_privacy_overlay(false);
-        }
-
-        ui.add_space(8.0);
         hsep(ui, pal.sep_for(on_glass));
-        ui.add_space(6.0);
-
-        let guide_lines = [
-            tr(
-                "黑屏遮罩：叠加黑幕并隐藏光标，不改显示器布局。",
-                "Black-screen overlay: covers local monitors and hides cursor without changing display layout.",
-            ),
-            tr(
-                "物理熄屏：切到虚拟屏并断开本地屏，不可用时自动回退遮罩。",
-                "Physical screen off: switches to a virtual display and disconnects local monitors; falls back to overlay if unavailable.",
-            ),
-            tr(
-                "手动关闭仅解除隐私保护（不锁屏）；断线后恢复原屏幕并按断开策略锁屏。",
-                "Turning off only removes privacy protection (no lock); disconnecting restores monitors and locks per disconnect policy.",
-            ),
-            tr(
-                "本地应急：遮罩按 Ctrl+Alt+Del；熄屏异常可按 Ctrl+Alt+Del 注销或长按电源键重启恢复。",
-                "Local recovery: press Ctrl+Alt+Del for overlay; use Ctrl+Alt+Del to sign out or hold the power button to reboot if screen-off gets stuck.",
-            ),
-        ];
-        ui.spacing_mut().item_spacing.y = 4.0;
-        for line in guide_lines {
-            ui.label(egui::RichText::new(format!("· {line}")).size(11.0).color(pal.text2));
-        }
-    }
-
-    fn popup_more_guide(&mut self, ui: &mut egui::Ui, pal: Palette, on_glass: bool) {
-        if sub_header(ui, tr("使用指南", "User guide"), pal, on_glass) {
-            self.more_view = MoreView::Main;
-            return;
-        }
         ui.add_space(6.0);
 
         let host_mac = quality::host_mac();
@@ -2868,7 +1777,7 @@ impl ToolbarUi {
             );
             ui.add_space(4.0);
             for (pc, mac) in mac_keys::key_map_for(swap) {
-                keycap_row(ui, pc, mac, false, pal, on_glass);
+                keycap_row(ui, pc, mac, pal, on_glass);
             }
             ui.add_space(6.0);
             hsep(ui, pal.sep_for(on_glass));
@@ -2899,7 +1808,7 @@ impl ToolbarUi {
             last_row,
         ];
         for (lbl, key) in shortcuts {
-            keycap_row(ui, lbl, &key, false, pal, on_glass);
+            keycap_row(ui, lbl, &key, pal, on_glass);
         }
 
         ui.add_space(6.0);
@@ -2931,33 +1840,6 @@ impl ToolbarUi {
             ui.label(egui::RichText::new(format!("· {tip}")).size(11.0).color(pal.text2));
         }
     }
-
-    fn popup_more_mac_keys(&mut self, ui: &mut egui::Ui, pal: Palette, on_glass: bool) {
-        if sub_header(ui, tr("Mac 快捷键", "Mac shortcuts"), pal, on_glass) {
-            self.more_view = MoreView::Main;
-            return;
-        }
-        ui.add_space(6.0);
-        ui.label(
-            egui::RichText::new(tr(
-                "点按发送到 Mac；右侧是本机键盘的按法",
-                "Click to send; right: the same keys here",
-            ))
-            .size(11.0)
-            .color(pal.text3),
-        );
-        ui.add_space(4.0);
-        ui.spacing_mut().item_spacing.y = 2.0;
-
-        let swap = quality::current().effective_swap_ctrl_cmd();
-        for k in mac_keys::SHORTCUTS {
-            let hint = k.pc_hint(swap);
-            if keycap_row(ui, k.label(), &hint, true, pal, on_glass).clicked() {
-                window::send_chord(k.scans);
-                self.set_popup(None);
-            }
-        }
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -2978,8 +1860,6 @@ struct Palette {
     glass_down: Color32,
     open: Color32,
     glass_open: Color32,
-    card_bg: Color32,
-    glass_card_bg: Color32,
     chip_bg: Color32,
     glass_chip_bg: Color32,
     chip_hover: Color32,
@@ -3014,15 +1894,6 @@ struct Palette {
     disc_hover_fg: Color32,
     close_hover: Color32,
     close_down: Color32,
-    tag_host_bg: Color32,
-    glass_tag_host_bg: Color32,
-    tag_host_fg: Color32,
-    tag_temp_bg: Color32,
-    glass_tag_temp_bg: Color32,
-    tag_temp_fg: Color32,
-    tag_auto_bg: Color32,
-    glass_tag_auto_bg: Color32,
-    tag_auto_fg: Color32,
 }
 
 impl Palette {
@@ -3045,8 +1916,6 @@ impl Palette {
                 glass_down: Color32::from_rgba_unmultiplied(0, 0, 0, 26),
                 open: Color32::from_rgb(0xe1, 0xe4, 0xec),
                 glass_open: Color32::from_rgba_unmultiplied(0, 0, 0, 26),
-                card_bg: Color32::from_rgb(0xed, 0xef, 0xf4),
-                glass_card_bg: Color32::from_rgba_unmultiplied(0, 0, 0, 12),
                 chip_bg: Color32::from_rgb(0xed, 0xef, 0xf4),
                 glass_chip_bg: Color32::from_rgba_unmultiplied(0, 0, 0, 15),
                 chip_hover: Color32::from_rgb(0xe2, 0xe5, 0xec),
@@ -3081,15 +1950,6 @@ impl Palette {
                 disc_hover_fg: Color32::WHITE,
                 close_hover: Color32::from_rgb(0xc4, 0x2b, 0x1c),
                 close_down: Color32::from_rgb(0xa8, 0x2a, 0x1c),
-                tag_host_bg: Color32::from_rgb(0xe4, 0xe6, 0xec),
-                glass_tag_host_bg: Color32::from_rgba_unmultiplied(0, 0, 0, 17),
-                tag_host_fg: Color32::from_rgb(0x2c, 0x2e, 0x34),
-                tag_temp_bg: Color32::from_rgb(0xed, 0xe6, 0xff),
-                glass_tag_temp_bg: Color32::from_rgba_unmultiplied(0x6d, 0x47, 0xd9, 32),
-                tag_temp_fg: Color32::from_rgb(0x6d, 0x47, 0xd9),
-                tag_auto_bg: Color32::from_rgb(0xdf, 0xf5, 0xe5),
-                glass_tag_auto_bg: Color32::from_rgba_unmultiplied(0x28, 0xb4, 0x4c, 34),
-                tag_auto_fg: Color32::from_rgb(0x1e, 0x8e, 0x3e),
             }
         } else {
             Self {
@@ -3109,8 +1969,6 @@ impl Palette {
                 glass_down: Color32::from_rgba_unmultiplied(255, 255, 255, 18),
                 open: Color32::from_rgb(0x31, 0x34, 0x40),
                 glass_open: Color32::from_rgba_unmultiplied(255, 255, 255, 41),
-                card_bg: Color32::from_rgb(0x2b, 0x2e, 0x38),
-                glass_card_bg: Color32::from_rgba_unmultiplied(255, 255, 255, 18),
                 chip_bg: Color32::from_rgb(0x31, 0x34, 0x3f),
                 glass_chip_bg: Color32::from_rgba_unmultiplied(255, 255, 255, 23),
                 chip_hover: Color32::from_rgb(0x3c, 0x40, 0x4d),
@@ -3145,15 +2003,6 @@ impl Palette {
                 disc_hover_fg: Color32::WHITE,
                 close_hover: Color32::from_rgb(0xc4, 0x2b, 0x1c),
                 close_down: Color32::from_rgb(0xa8, 0x2a, 0x1c),
-                tag_host_bg: Color32::from_rgb(0x31, 0x34, 0x40),
-                glass_tag_host_bg: Color32::from_rgba_unmultiplied(255, 255, 255, 26),
-                tag_host_fg: Color32::from_rgb(0xe6, 0xe7, 0xec),
-                tag_temp_bg: Color32::from_rgb(0x35, 0x30, 0x4a),
-                glass_tag_temp_bg: Color32::from_rgba_unmultiplied(0x9c, 0x82, 0xff, 52),
-                tag_temp_fg: Color32::from_rgb(0xc8, 0xba, 0xff),
-                tag_auto_bg: Color32::from_rgb(0x1f, 0x38, 0x29),
-                glass_tag_auto_bg: Color32::from_rgba_unmultiplied(0x30, 0xd1, 0x58, 46),
-                tag_auto_fg: Color32::from_rgb(0x7c, 0xe3, 0x9c),
             }
         }
     }
@@ -3162,7 +2011,6 @@ impl Palette {
     fn down_for(self, g: bool) -> Color32 { if g { self.glass_down } else { self.down } }
     fn open_for(self, g: bool) -> Color32 { if g { self.glass_open } else { self.open } }
     fn sep_for(self, g: bool) -> Color32 { if g { self.glass_sep } else { self.sep } }
-    fn card_bg_for(self, g: bool) -> Color32 { if g { self.glass_card_bg } else { self.card_bg } }
     fn chip_bg_for(self, g: bool) -> Color32 { if g { self.glass_chip_bg } else { self.chip_bg } }
     fn chip_hover_for(self, g: bool) -> Color32 { if g { self.glass_chip_hover } else { self.chip_hover } }
     fn disc_bg_for(self, g: bool) -> Color32 { if g { self.glass_disc_bg } else { self.disc_bg } }
@@ -3172,9 +2020,6 @@ impl Palette {
     fn green_tint_for(self, g: bool) -> Color32 { if g { self.glass_green_tint } else { self.green_tint } }
     fn amber_tint_for(self, g: bool) -> Color32 { if g { self.glass_amber_tint } else { self.amber_tint } }
     fn red_tint_for(self, g: bool) -> Color32 { if g { self.glass_red_tint } else { self.red_tint } }
-    fn tag_host_bg_for(self, g: bool) -> Color32 { if g { self.glass_tag_host_bg } else { self.tag_host_bg } }
-    fn tag_temp_bg_for(self, g: bool) -> Color32 { if g { self.glass_tag_temp_bg } else { self.tag_temp_bg } }
-    fn tag_auto_bg_for(self, g: bool) -> Color32 { if g { self.glass_tag_auto_bg } else { self.tag_auto_bg } }
 
     fn glass_shadow(self) -> Shadow {
         Shadow {
@@ -3193,56 +2038,6 @@ impl Palette {
 fn ease_out_cubic(t: f32) -> f32 {
     let u = 1.0 - t.clamp(0.0, 1.0);
     1.0 - u * u * u
-}
-
-fn mbps_text(kbps: u32) -> String {
-    let m = kbps as f64 / 1000.0;
-    if m < 10.0 { format!("{m:.1}") } else { format!("{m:.0}") }
-}
-
-fn picture_menu_footer() -> String {
-    match quality::streaming() {
-        None => tr("等对方发来画面…", "Waiting for remote display…").into(),
-        Some(((w, h), s)) => {
-            if is_en() {
-                format!(
-                    "Now {w}×{h} · {} fps · max {} Mbps{}",
-                    s.fps,
-                    mbps_text(s.max_kbps),
-                    if s.yuv444 { " · Sharp text" } else { "" }
-                )
-            } else {
-                format!(
-                    "现在 {w}×{h} · {} 帧/秒 · 最高 {} Mbps{}",
-                    s.fps,
-                    mbps_text(s.max_kbps),
-                    if s.yuv444 { " · 文字清晰" } else { "" }
-                )
-            }
-        }
-    }
-}
-
-fn audio_menu_footer() -> String {
-    let c = audio::choice();
-    let host_muted = audio::host_muted();
-    if !c.enabled {
-        return if host_muted {
-            tr("未传回本机 · 对方已静音", "Remote audio off · Host muted").into()
-        } else {
-            tr("未传回本机", "Remote audio off").into()
-        };
-    }
-    let ch = if c.channels == 1 { tr("单声道", "Mono") } else { tr("立体声", "Stereo") };
-    let rate_hz = audio::active_rate_hz();
-    let rate_str = if rate_hz.is_multiple_of(1000) {
-        format!("{} kHz", rate_hz / 1000)
-    } else {
-        format!("{:.1} kHz", rate_hz as f32 / 1000.0)
-    };
-    let q = if c.lossless { tr("无损 PCM", "Lossless PCM") } else { "Opus" };
-    let mute = if host_muted { tr(" · 对方已静音", " · Host muted") } else { "" };
-    format!("{q} · {ch} · {rate_str}{mute}")
 }
 
 fn disconnect_label() -> &'static str {
@@ -3626,17 +2421,31 @@ fn chip_btn(ui: &mut egui::Ui, label: &str, on: bool, pal: Palette, on_glass: bo
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
+fn popup_frame(pal: Palette, glass: bool, margin: i8) -> egui::Frame {
+    egui::Frame::NONE
+        .fill(if glass { Color32::TRANSPARENT } else { pal.pop_bg })
+        .corner_radius(CornerRadius::same(POPUP_RADIUS as u8))
+        .stroke(if glass { Stroke::NONE } else { Stroke::new(1.0, pal.capsule_border) })
+        .shadow(pal.glass_shadow())
+        .inner_margin(egui::Margin::same(margin))
+}
+
 fn primary_pill_btn(
     ui: &mut egui::Ui,
     label: &str,
     enabled: bool,
     height: f32,
+    wide: bool,
     pal: Palette,
 ) -> egui::Response {
-    let font = FontId::proportional(12.0);
-    let text_w = ui.painter().layout_no_wrap(label.to_owned(), font.clone(), Color32::WHITE).size().x;
+    let font = FontId::proportional(if wide { 12.5 } else { 12.0 });
+    let w = if wide {
+        ui.available_width()
+    } else {
+        ui.painter().layout_no_wrap(label.to_owned(), font.clone(), Color32::WHITE).size().x + 26.0
+    };
     let (rect, resp) = ui.allocate_exact_size(
-        Vec2::new(text_w + 26.0, height),
+        Vec2::new(w, height),
         if enabled { Sense::click() } else { Sense::hover() },
     );
     let bg = if !enabled {
@@ -3690,37 +2499,33 @@ fn ghost_pill_btn(
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// Custom-painted iOS/macOS pill toggle switch (`32x18` capsule with animated sliding white knob).
-fn apple_toggle(
+fn glass_pill_btn(
     ui: &mut egui::Ui,
-    id: Id,
-    on: bool,
+    label: &str,
     enabled: bool,
+    height: f32,
     pal: Palette,
     on_glass: bool,
 ) -> egui::Response {
-    let size = Vec2::new(32.0, 18.0);
-    let (rect, resp) = ui.allocate_exact_size(size, if enabled { Sense::click() } else { Sense::hover() });
-    let t = ui.ctx().animate_bool_with_time(id, on, 0.14);
-    let off_bg = pal.slider_track_for(on_glass);
-    let on_bg = pal.green;
-    let track_col = off_bg.lerp_to_gamma(on_bg, t);
-    let track_col = if enabled { track_col } else { track_col.gamma_multiply(0.55) };
-
-    let p = ui.painter();
-    p.rect_filled(rect, CornerRadius::same(9), track_col);
-
-    let knob_r = 7.0;
-    let knob_x = egui::lerp((rect.left() + 9.0)..=(rect.right() - 9.0), t);
-    let knob_c = Pos2::new(knob_x, rect.center().y);
-    p.circle_filled(
-        knob_c + Vec2::new(0.0, 0.8),
-        knob_r,
-        Color32::from_rgba_unmultiplied(0, 0, 0, if pal.light { 36 } else { 64 }),
+    let font = FontId::proportional(11.5);
+    let text_w = ui.painter().layout_no_wrap(label.to_owned(), font.clone(), pal.text).size().x;
+    let (rect, resp) = ui.allocate_exact_size(
+        Vec2::new(text_w + 18.0, height),
+        if enabled { Sense::click() } else { Sense::hover() },
     );
-    let knob_col = if enabled { Color32::WHITE } else { Color32::WHITE.gamma_multiply(0.75) };
-    p.circle_filled(knob_c, knob_r, knob_col);
-
+    let bg = if !enabled {
+        pal.chip_bg_for(on_glass).gamma_multiply(0.55)
+    } else if resp.is_pointer_button_down_on() {
+        pal.down_for(on_glass)
+    } else if resp.hovered() {
+        pal.chip_hover_for(on_glass)
+    } else {
+        pal.chip_bg_for(on_glass)
+    };
+    let fg = if enabled { pal.text } else { pal.text3 };
+    let p = ui.painter();
+    p.rect_filled(rect, CornerRadius::same((height * 0.5).round() as u8), bg);
+    p.text(rect.center(), Align2::CENTER_CENTER, label, font, fg);
     if enabled {
         resp.on_hover_cursor(egui::CursorIcon::PointingHand)
     } else {
@@ -3728,65 +2533,13 @@ fn apple_toggle(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn toggle_row(
+fn compact_pill_btn(
     ui: &mut egui::Ui,
-    id: Id,
     label: &str,
-    aux: Option<&str>,
-    on: bool,
-    enabled: bool,
     pal: Palette,
     on_glass: bool,
-) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(
-        Vec2::new(ui.available_width(), 30.0),
-        if enabled { Sense::click() } else { Sense::hover() },
-    );
-    let p = ui.painter();
-    if enabled {
-        if resp.is_pointer_button_down_on() {
-            p.rect_filled(rect, CornerRadius::same(8), pal.down_for(on_glass));
-        } else if resp.hovered() {
-            p.rect_filled(rect, CornerRadius::same(8), pal.hover_for(on_glass));
-        }
-    }
-
-    let sw_rect = Rect::from_min_size(
-        Pos2::new(rect.right() - 38.0, rect.center().y - 9.0),
-        Vec2::new(32.0, 18.0),
-    );
-    let t = ui.ctx().animate_bool_with_time(id, on, 0.14);
-    let track_col = pal.slider_track_for(on_glass).lerp_to_gamma(pal.green, t);
-    let track_col = if enabled { track_col } else { track_col.gamma_multiply(0.55) };
-    p.rect_filled(sw_rect, CornerRadius::same(9), track_col);
-    let knob_x = egui::lerp((sw_rect.left() + 9.0)..=(sw_rect.right() - 9.0), t);
-    let knob_c = Pos2::new(knob_x, sw_rect.center().y);
-    p.circle_filled(
-        knob_c + Vec2::new(0.0, 0.8),
-        7.0,
-        Color32::from_rgba_unmultiplied(0, 0, 0, if pal.light { 36 } else { 64 }),
-    );
-    p.circle_filled(
-        knob_c,
-        7.0,
-        if enabled { Color32::WHITE } else { Color32::WHITE.gamma_multiply(0.75) },
-    );
-
-    let mut text_r = sw_rect.left() - 8.0;
-    if let Some(aux_txt) = aux {
-        let af = FontId::proportional(11.0);
-        let aw = p.layout_no_wrap(aux_txt.to_owned(), af.clone(), pal.text3).size().x;
-        p.text(Pos2::new(text_r, rect.center().y), Align2::RIGHT_CENTER, aux_txt, af, pal.text3);
-        text_r -= aw + 8.0;
-    }
-
-    let text_col = if enabled { pal.text2 } else { pal.text3 };
-    let max_w = (text_r - (rect.left() + 8.0)).max(20.0);
-    let g = single_line(p, label, FontId::proportional(12.0), text_col, max_w);
-    p.galley(Pos2::new(rect.left() + 8.0, rect.center().y - g.size().y * 0.5), g, text_col);
-
-    enabled && resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+) -> egui::Response {
+    glass_pill_btn(ui, label, true, 20.0, pal, on_glass)
 }
 
 /// Custom-painted Apple volume slider row: label | 4pt rounded track + active fill + crisp thumb | `{pct}%`.
@@ -3882,32 +2635,6 @@ fn slider_row(
     (changed, done)
 }
 
-fn labeled_row(
-    ui: &mut egui::Ui,
-    label_w: f32,
-    label: &str,
-    pal: Palette,
-    add_contents: impl FnOnce(&mut egui::Ui),
-) {
-    ui.horizontal_top(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-        let (lrect, _) = ui.allocate_exact_size(Vec2::new(label_w, CHIP_H), Sense::hover());
-        if !label.is_empty() {
-            ui.painter().text(
-                Pos2::new(lrect.left(), lrect.center().y),
-                Align2::LEFT_CENTER,
-                label,
-                FontId::proportional(12.0),
-                pal.text2,
-            );
-        }
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::splat(5.0);
-            add_contents(ui);
-        });
-    });
-}
-
 fn numeric_input(
     ui: &mut egui::Ui,
     buf: &mut String,
@@ -3934,144 +2661,6 @@ fn numeric_input(
             buf.retain(|c| c.is_ascii_digit());
             if buf.len() > max_len {
                 buf.truncate(max_len);
-            }
-        }
-    });
-}
-
-fn draw_privacy_card(
-    ui: &mut egui::Ui,
-    pal: Palette,
-    on_glass: bool,
-    sub_on: &str,
-    sub_off: &str,
-    auto_label: &str,
-    lock_off_label: &str,
-) {
-    let on = window::privacy_screen();
-    let allowed = window::privacy_allowed();
-    let pending = window::pending_privacy();
-    let q = quality::current();
-
-    let bg = if on { pal.green_tint_for(on_glass) } else { pal.card_bg_for(on_glass) };
-    let border = if on { Stroke::new(1.0, pal.green.gamma_multiply(0.5)) } else { Stroke::NONE };
-
-    let frame = egui::Frame::NONE
-        .fill(bg)
-        .corner_radius(CornerRadius::same(10))
-        .stroke(border)
-        .inner_margin(egui::Margin::symmetric(10, 8));
-
-    frame.show(ui, |ui| {
-        ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 2.0;
-                let title = if on {
-                    tr("隐私屏已开启", "Privacy screen on")
-                } else {
-                    tr("隐私屏", "Privacy screen")
-                };
-                let title_col = if on {
-                    pal.green_fg
-                } else if allowed {
-                    pal.text
-                } else {
-                    pal.text2
-                };
-                ui.label(egui::RichText::new(title).strong().size(12.5).color(title_col));
-
-                let sub = if !allowed {
-                    tr("仅免确认设备（我的设备）可用", "Only auto-accept devices (My devices)")
-                } else if on {
-                    sub_on
-                } else {
-                    sub_off
-                };
-                ui.label(
-                    egui::RichText::new(sub)
-                        .size(11.0)
-                        .color(if on { pal.green_fg } else { pal.text3 }),
-                );
-            });
-
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let btn_txt = match pending {
-                    Some(true) => tr("正在开启…", "Turning on…"),
-                    Some(false) => tr("正在关闭…", "Turning off…"),
-                    None if on => tr("关闭", "Turn off"),
-                    None => tr("开启", "Turn on"),
-                };
-                let enabled = allowed && pending.is_none();
-                let font = FontId::proportional(11.5);
-                let bw = ui.painter().layout_no_wrap(btn_txt.to_owned(), font.clone(), Color32::WHITE).size().x + 20.0;
-                let (rect, resp) = ui.allocate_exact_size(
-                    Vec2::new(bw, 24.0),
-                    if enabled { Sense::click() } else { Sense::hover() },
-                );
-                let (bfill, bfg) = if !enabled {
-                    (pal.chip_bg_for(on_glass), pal.text3)
-                } else if on {
-                    let f = if resp.is_pointer_button_down_on() {
-                        pal.disc_down
-                    } else if resp.hovered() {
-                        pal.disc_hover
-                    } else {
-                        pal.disc_bg_for(on_glass)
-                    };
-                    (f, if resp.hovered() { Color32::WHITE } else { pal.red_fg })
-                } else {
-                    let f = if resp.is_pointer_button_down_on() {
-                        pal.chip_on.gamma_multiply(0.82)
-                    } else if resp.hovered() {
-                        pal.chip_on.gamma_multiply(0.92)
-                    } else {
-                        pal.chip_on
-                    };
-                    (f, pal.chip_on_fg)
-                };
-                ui.painter().rect_filled(rect, CornerRadius::same(12), bfill);
-                ui.painter().text(rect.center(), Align2::CENTER_CENTER, btn_txt, font, bfg);
-                if enabled && resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                    window::clear_vdisplay_error();
-                    window::request_privacy_screen(!on);
-                }
-            });
-        });
-
-        if allowed {
-            ui.add_space(6.0);
-            hsep(ui, pal.sep_for(on_glass));
-            ui.add_space(2.0);
-            if toggle_row(
-                ui,
-                Id::new("rc_auto_privacy_sw"),
-                auto_label,
-                None,
-                q.auto_privacy(),
-                true,
-                pal,
-                on_glass,
-            ) {
-                q.toggle_auto_privacy();
-            }
-            hsep(ui, pal.sep_for(on_glass));
-            let lock_lbl = if on {
-                tr("断开后自动锁屏（隐私屏已强制开启）", "Auto-lock on disconnect (forced by privacy)")
-            } else {
-                lock_off_label
-            };
-            if toggle_row(
-                ui,
-                Id::new("rc_lock_disc_sw"),
-                lock_lbl,
-                None,
-                on || q.lock_on_disconnect(),
-                !on,
-                pal,
-                on_glass,
-            ) {
-                let next = q.toggle_lock_on_disconnect();
-                window::send_ctrl(Msg::SetLockOnDisconnect { on: next });
             }
         }
     });
@@ -4106,40 +2695,6 @@ fn error_banner(
     });
 }
 
-/// Sub-view header with vector-drawn left chevron + title + divider. Returns `true` if Back clicked.
-fn sub_header(ui: &mut egui::Ui, title: &str, pal: Palette, on_glass: bool) -> bool {
-    let mut back = false;
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-        let (rect, resp) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
-        if resp.is_pointer_button_down_on() {
-            ui.painter().rect_filled(rect, CornerRadius::same(6), pal.down_for(on_glass));
-        } else if resp.hovered() {
-            ui.painter().rect_filled(rect, CornerRadius::same(6), pal.hover_for(on_glass));
-        }
-        paint_chevron_left(ui.painter(), rect.center(), pal.text);
-        if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-            back = true;
-        }
-        ui.label(egui::RichText::new(title).strong().size(13.0));
-    });
-    ui.add_space(6.0);
-    hsep(ui, pal.sep_for(on_glass));
-    back
-}
-
-fn paint_chevron_left(p: &egui::Painter, c: Pos2, color: Color32) {
-    let stroke = Stroke::new(1.6, color);
-    p.add(Shape::line(
-        vec![
-            Pos2::new(c.x + 2.5, c.y - 4.5),
-            Pos2::new(c.x - 2.0, c.y),
-            Pos2::new(c.x + 2.5, c.y + 4.5),
-        ],
-        stroke,
-    ));
-}
-
 fn paint_chevron_right(p: &egui::Painter, c: Pos2, color: Color32) {
     let stroke = Stroke::new(1.5, color);
     p.add(Shape::line(
@@ -4152,70 +2707,15 @@ fn paint_chevron_right(p: &egui::Painter, c: Pos2, color: Color32) {
     ));
 }
 
-#[allow(clippy::too_many_arguments)]
-fn menu_row(
-    ui: &mut egui::Ui,
-    icon: ActionIcon,
-    icon_color: Color32,
-    label: &str,
-    hint: Option<&str>,
-    hint_color: Color32,
-    chevron: bool,
-    pal: Palette,
-    on_glass: bool,
-) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 30.0), Sense::click());
-    let p = ui.painter();
-    if resp.is_pointer_button_down_on() {
-        p.rect_filled(rect, CornerRadius::same(8), pal.down_for(on_glass));
-    } else if resp.hovered() {
-        p.rect_filled(rect, CornerRadius::same(8), pal.hover_for(on_glass));
-    }
-    paint_action_icon(p, Pos2::new(rect.left() + 14.0, rect.center().y), icon, icon_color);
-    p.text(
-        Pos2::new(rect.left() + 30.0, rect.center().y),
-        Align2::LEFT_CENTER,
-        label,
-        FontId::proportional(12.5),
-        pal.text,
-    );
-    let mut right_x = rect.right() - 8.0;
-    if chevron {
-        paint_chevron_right(p, Pos2::new(right_x - 3.0, rect.center().y), pal.text3);
-        right_x -= 12.0;
-    }
-    if let Some(h) = hint {
-        p.text(
-            Pos2::new(right_x, rect.center().y),
-            Align2::RIGHT_CENTER,
-            h,
-            FontId::proportional(11.0),
-            hint_color,
-        );
-    }
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-}
-
 fn keycap_row(
     ui: &mut egui::Ui,
     label: &str,
     keys: &str,
-    clickable: bool,
     pal: Palette,
     on_glass: bool,
-) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(
-        Vec2::new(ui.available_width(), 28.0),
-        if clickable { Sense::click() } else { Sense::hover() },
-    );
+) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 28.0), Sense::hover());
     let p = ui.painter();
-    if clickable {
-        if resp.is_pointer_button_down_on() {
-            p.rect_filled(rect, CornerRadius::same(8), pal.down_for(on_glass));
-        } else if resp.hovered() {
-            p.rect_filled(rect, CornerRadius::same(8), pal.hover_for(on_glass));
-        }
-    }
     let kf = FontId::proportional(10.5);
     let kw = p.layout_no_wrap(keys.to_owned(), kf.clone(), pal.text2).size().x + 12.0;
     let kr = Rect::from_min_size(Pos2::new(rect.right() - 6.0 - kw, rect.center().y - 10.0), Vec2::new(kw, 20.0));
@@ -4225,57 +2725,6 @@ fn keycap_row(
     let max_w = (kr.left() - rect.left() - 14.0).max(20.0);
     let g = single_line(p, label, FontId::proportional(12.0), pal.text, max_w);
     p.galley(Pos2::new(rect.left() + 6.0, rect.center().y - g.size().y * 0.5), g, pal.text);
-
-    if clickable {
-        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-    } else {
-        resp
-    }
-}
-
-fn radio_row(
-    ui: &mut egui::Ui,
-    label: &str,
-    selected: bool,
-    enabled: bool,
-    pal: Palette,
-    on_glass: bool,
-) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(
-        Vec2::new(ui.available_width(), 28.0),
-        if enabled { Sense::click() } else { Sense::hover() },
-    );
-    let p = ui.painter();
-    if enabled && resp.is_pointer_button_down_on() {
-        p.rect_filled(rect, CornerRadius::same(8), pal.down_for(on_glass));
-    } else if enabled && resp.hovered() {
-        p.rect_filled(rect, CornerRadius::same(8), pal.hover_for(on_glass));
-    }
-    let center = Pos2::new(rect.left() + 12.0, rect.center().y);
-    let ring_col = if selected {
-        if enabled { pal.text } else { pal.text3 }
-    } else if enabled {
-        pal.text2
-    } else {
-        pal.text2.gamma_multiply(0.5)
-    };
-    p.circle_stroke(center, 5.5, Stroke::new(1.5, ring_col));
-    if selected {
-        p.circle_filled(center, 2.7, ring_col);
-    }
-    let text_col = if enabled { pal.text } else { pal.text3 };
-    p.text(
-        Pos2::new(rect.left() + 25.0, rect.center().y),
-        Align2::LEFT_CENTER,
-        label,
-        FontId::proportional(12.0),
-        text_col,
-    );
-    if enabled {
-        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-    } else {
-        resp
-    }
 }
 
 /// 14x14 vector icons for popup rows, matching Windows `toolbar/monitor.rs::paint_action_icon`.

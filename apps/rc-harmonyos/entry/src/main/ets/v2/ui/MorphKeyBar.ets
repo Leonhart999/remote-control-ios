@@ -1,7 +1,9 @@
+import { LengthMetrics } from '@kit.ArkUI';
 import { KeyCode } from '@kit.InputKit';
 import { windowEnv, WindowEnvStore } from '../state/WindowEnvStore';
 import { stringsFor } from './AppStrings';
 import { RcSymbols } from './DesignSystem';
+import { GlassRimStroke } from './GlassBackdrop';
 import {
   MAC_CUSTOM_KEY_CHOICES,
   MAC_CUSTOM_MODIFIERS,
@@ -34,7 +36,6 @@ import {
   REPEAT_MORPH_KEY_IDS,
   Scan,
 } from './RemoteKeyboardLogic';
-import { argbToCssRgba } from './Theme';
 
 export interface MorphRect {
   readonly left: number;
@@ -42,19 +43,6 @@ export interface MorphRect {
   readonly right: number;
   readonly bottom: number;
 }
-
-interface WidthPresetItem {
-  readonly pct: number;
-  readonly labelZh: string;
-  readonly labelEn: string;
-}
-
-const WIDTH_PRESETS: WidthPresetItem[] = [
-  { pct: MIN_MORPH_WIDTH_PCT, labelZh: '紧凑', labelEn: 'Compact' },
-  { pct: 65, labelZh: '适中', labelEn: 'Medium' },
-  { pct: DEFAULT_MORPH_WIDTH_PCT, labelZh: '标准', labelEn: 'Standard' },
-  { pct: MAX_MORPH_WIDTH_PCT, labelZh: '满宽', labelEn: 'Full' },
-];
 
 const WIN_CUSTOM_MODIFIERS: ReadonlyArray<MacModifierSymbol> = [
   { scan: Scan.CTRL, symbol: 'Ctrl' },
@@ -65,6 +53,18 @@ const WIN_CUSTOM_MODIFIERS: ReadonlyArray<MacModifierSymbol> = [
 
 const REPEAT_CANCEL_VP: number = 8;
 const REORDER_HOLD_MS: number = 140;
+
+const L2_CARD_BG_GRADIENT: Array<[string, number]> = [
+  ['#1AFFFFFF', 0.0],
+  ['#11FFFFFF', 1.0],
+];
+
+const L2_SPECULAR_RIM_STOPS: Array<[number, string]> = [
+  [0.0, '#85FFFFFF'],
+  [0.38, '#1FFFFFFF'],
+  [0.62, '#0AFFFFFF'],
+  [1.0, '#47FFFFFF'],
+];
 
 function areaToMorphRect(area: Area): MorphRect {
   const x: number = typeof area.globalPosition.x === 'number' ? area.globalPosition.x : 0;
@@ -83,84 +83,19 @@ function rectContains(rect: MorphRect, x: number, y: number): boolean {
   return x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom;
 }
 
-/**
- * WeChat / iOS SF Symbols style hollow outlined Backspace icon:
- * pointed left triangle + rounded right rectangle, with a small airy `×` centered inside.
- */
 @ComponentV2
 export struct MorphBackspaceIcon {
   @Param tint: string = '#FFFFFFFF';
   @Param iconWidth: number = 19;
   @Param iconHeight: number = 13.5;
 
-  private settings: RenderingContextSettings = new RenderingContextSettings(true);
-  private ctx: CanvasRenderingContext2D = new CanvasRenderingContext2D(this.settings);
-  private ready: boolean = false;
-
-  @Monitor('tint', 'iconWidth', 'iconHeight')
-  onVisualChange(): void {
-    this.drawIcon();
-  }
-
-  private drawIcon(): void {
-    if (!this.ready) {
-      return;
-    }
-    const w: number = this.ctx.width;
-    const h: number = this.ctx.height;
-    if (w <= 0 || h <= 0) {
-      return;
-    }
-    const ctx = this.ctx;
-    ctx.clearRect(0, 0, w, h);
-
-    const strokeW: number = Math.max(1.2, Math.min(1.7, h * 0.115));
-    const r: number = h * 0.16;
-    const leftTipX: number = w * 0.08;
-    const shoulderX: number = w * 0.34;
-    const rightX: number = w * 0.92;
-    const topY: number = h * 0.12;
-    const botY: number = h * 0.88;
-    const midY: number = h * 0.50;
-
-    ctx.strokeStyle = argbToCssRgba(this.tint);
-    ctx.lineWidth = strokeW;
-    ctx.lineCap = 'round';
-    ctx.lineJoin = 'round';
-
-    ctx.beginPath();
-    ctx.moveTo(leftTipX, midY);
-    ctx.lineTo(shoulderX, topY);
-    ctx.lineTo(rightX - r, topY);
-    ctx.quadraticCurveTo(rightX, topY, rightX, topY + r);
-    ctx.lineTo(rightX, botY - r);
-    ctx.quadraticCurveTo(rightX, botY, rightX - r, botY);
-    ctx.lineTo(shoulderX, botY);
-    ctx.closePath();
-    ctx.stroke();
-
-    const cx: number = (shoulderX + rightX) * 0.50;
-    const arm: number = h * 0.17;
-    ctx.beginPath();
-    ctx.moveTo(cx - arm, midY - arm);
-    ctx.lineTo(cx + arm, midY + arm);
-    ctx.moveTo(cx + arm, midY - arm);
-    ctx.lineTo(cx - arm, midY + arm);
-    ctx.stroke();
-  }
-
   build() {
-    Canvas(this.ctx)
+    SymbolGlyph($r('sys.symbol.delete_left'))
+      .fontSize(`${this.iconHeight}vp`)
+      .fontColor([this.tint])
       .width(this.iconWidth)
       .height(this.iconHeight)
       .hitTestBehavior(HitTestMode.None)
-      .onReady(() => {
-        this.ready = true;
-        this.drawIcon();
-      })
-      .onAreaChange(() => {
-        this.drawIcon();
-      })
   }
 }
 
@@ -429,6 +364,7 @@ export struct MorphKeyboardBar {
   @Param draftText: string = MORPH_DRAFT_SENTINEL;
   @Param imeMode: MorphImeMode = MorphImeMode.None;
   @Param pcKeyboardOpen: boolean = false;
+  @Param dragging: boolean = false;
   @Param shortcutOrder: ReadonlyArray<string> = [];
   @Param customKeys: ReadonlyArray<MorphShortcutDef> = [];
   @Param modStates: Map<number, KeyBarModState> = new Map<number, KeyBarModState>();
@@ -458,7 +394,9 @@ export struct MorphKeyboardBar {
   @Local private leftBtnPressed: boolean = false;
   @Local private directBtnPressed: boolean = false;
   @Local private pcBtnPressed: boolean = false;
-  @Local private draftLineCount: number = 1;
+  @Local private draftExplicitLines: number = 1;
+  @Local private draftMeasuredLines: number = 1;
+  @Local private wideRowW: number = 0;
   @Local private animWideTakeover: boolean = false;
 
   private env: WindowEnvStore = windowEnv;
@@ -574,6 +512,32 @@ export struct MorphKeyboardBar {
   }
 
   @Computed
+  get draftLineCount(): number {
+    if (!this.hasDraft || this.wideIdle) {
+      return 1;
+    }
+    return Math.max(1, this.draftExplicitLines, this.draftMeasuredLines);
+  }
+
+  @Computed
+  get isMultiLineDraft(): boolean {
+    return !this.wideIdle && this.hasDraft && this.draftLineCount > 1;
+  }
+
+  @Computed
+  get wideIdleDraftWidth(): number {
+    const minW: number = this.slim ? 92 : 110;
+    const maxW: number = this.slim ? 172 : 230;
+    if (this.wideRowW <= 0) {
+      return this.slim ? 120 : 156;
+    }
+    const fixedEst: number = this.slim ? 200 : 235;
+    const avail: number = Math.max(minW, this.wideRowW - fixedEst);
+    const target: number = Math.min(maxW, Math.max(minW, Math.round(avail * 0.42)));
+    return Math.min(target, avail);
+  }
+
+  @Computed
   get resolvedMaxWidth(): number | undefined {
     if (this.maxWidthVp !== undefined) {
       return this.maxWidthVp;
@@ -626,17 +590,25 @@ export struct MorphKeyboardBar {
   }
 
   private handleDraftChange(incoming: string): void {
-    if (!incoming.startsWith(MORPH_DRAFT_SENTINEL)) {
-      if (this.cleanDraft.length === 0) {
-        this.onEmptyBackspace();
+    if (incoming.length === 0 && this.cleanDraft.length === 0) {
+      this.onEmptyBackspace();
+    }
+    const stripped: string = incoming.split(MORPH_DRAFT_SENTINEL).join('');
+    const normalized: string = MORPH_DRAFT_SENTINEL + stripped;
+    this.draftExplicitLines = stripped.length === 0 ? 1 : Math.max(1, stripped.split('\n').length);
+    if (stripped.length === 0) {
+      this.draftMeasuredLines = 1;
+    }
+    if (incoming !== normalized) {
+      this.onDraftTextChange(normalized);
+      try {
+        this.draftController.caretPosition(normalized.length);
+      } catch {
+        // Ignore caret positioning errors before layout.
       }
-      const restored: string = MORPH_DRAFT_SENTINEL + incoming;
-      this.onDraftTextChange(restored);
       return;
     }
     this.onDraftTextChange(incoming);
-    const lines: number = incoming.split('\n').length;
-    this.draftLineCount = Math.max(1, lines);
   }
 
   @Builder
@@ -711,6 +683,8 @@ export struct MorphKeyboardBar {
     }
     .scrollable(ScrollDirection.Horizontal)
     .scrollBar(BarState.Off)
+    .align(Alignment.Start)
+    .fadingEdge(true, { fadingEdgeLength: LengthMetrics.vp(20) })
     .edgeEffect(EdgeEffect.Spring)
     .height(this.touchH)
     .layoutWeight(1)
@@ -765,6 +739,16 @@ export struct MorphKeyboardBar {
           .onClick(() => {
             this.onFocusDraftInput();
           })
+          .onAreaChange((_oldVal: Area, newVal: Area) => {
+            const h: number = typeof newVal.height === 'number' ? newVal.height : 0;
+            const singleH: number = this.slim ? 22 : 26;
+            if (this.hasDraft && !this.wideIdle && h > singleH + 6) {
+              const lineH: number = this.slim ? 16 : 19;
+              this.draftMeasuredLines = Math.max(2, Math.round((h - 4) / lineH));
+            } else {
+              this.draftMeasuredLines = 1;
+            }
+          })
           .onKeyPreIme((event: KeyEvent): boolean => {
             if (event.keyCode === KeyCode.KEYCODE_BACK) {
               if (event.type === KeyType.Down) {
@@ -795,6 +779,7 @@ export struct MorphKeyboardBar {
         }
         .width(this.slim ? 32 : 28)
         .height(this.slim ? 32 : 28)
+        .margin({ bottom: this.isMultiLineDraft ? (this.slim ? 1 : 2) : 0 })
         .accessibilityText(this.isEn ? 'Clear draft' : '清空草稿')
         .onClick(() => {
           this.onHaptic();
@@ -817,6 +802,7 @@ export struct MorphKeyboardBar {
       }
       .height(this.slim ? 32 : 28)
       .constraintSize({ minWidth: this.slim ? 42 : 44 })
+      .margin({ bottom: this.isMultiLineDraft ? 1 : 0 })
       .accessibilityText(this.isEn ? 'Send text' : '发送')
       .onClick(() => {
         if (this.hasDraft) {
@@ -827,6 +813,7 @@ export struct MorphKeyboardBar {
         }
       })
     }
+    .width('100%')
     .constraintSize({ minHeight: 32 })
     .borderRadius(this.wideIdle ? 999 : (this.wideTakeover ? 18 : 16))
     .clip(true)
@@ -845,10 +832,10 @@ export struct MorphKeyboardBar {
     .padding({
       left: this.slim ? 9 : 11,
       right: this.slim ? 3 : 4,
-      top: !this.wideIdle && this.hasDraft && this.draftLineCount > 1 ? (this.slim ? 2 : 3) : 0,
-      bottom: !this.wideIdle && this.hasDraft && this.draftLineCount > 1 ? (this.slim ? 2 : 3) : 0,
+      top: this.isMultiLineDraft ? (this.slim ? 2 : 3) : 0,
+      bottom: this.isMultiLineDraft ? (this.slim ? 2 : 3) : 0,
     })
-    .alignItems(!this.wideIdle && this.hasDraft && this.draftLineCount > 1 ? VerticalAlign.Bottom : VerticalAlign.Center)
+    .alignItems(this.isMultiLineDraft ? VerticalAlign.Bottom : VerticalAlign.Center)
     .onClick(() => {
       this.onFocusDraftInput();
     })
@@ -943,6 +930,43 @@ export struct MorphKeyboardBar {
     })
   }
 
+  @Builder
+  private buildRightGrabHandle(): void {
+    Stack({ alignContent: Alignment.Center }) {
+      Column({ space: this.slim ? 3 : 3.5 }) {
+        ForEach([0, 1, 2], (_rowIdx: number) => {
+          Row({ space: this.slim ? 3 : 3.5 }) {
+            Column()
+              .width(this.slim ? 2.5 : 3)
+              .height(this.slim ? 2.5 : 3)
+              .borderRadius(999)
+              .backgroundColor(this.dragging ? '#E8F5F5F7' : '#78FFFFFF')
+              .hitTestBehavior(HitTestMode.None)
+
+            Column()
+              .width(this.slim ? 2.5 : 3)
+              .height(this.slim ? 2.5 : 3)
+              .borderRadius(999)
+              .backgroundColor(this.dragging ? '#E8F5F5F7' : '#78FFFFFF')
+              .hitTestBehavior(HitTestMode.None)
+          }
+          .hitTestBehavior(HitTestMode.None)
+        }, (rowIdx: number) => `grip_row_${rowIdx}`)
+      }
+      .alignItems(HorizontalAlign.Center)
+      .hitTestBehavior(HitTestMode.None)
+    }
+    .height(this.slim ? 36 : 32)
+    .width(this.slim ? 32 : 26)
+    .borderRadius(999)
+    .clip(true)
+    .backgroundColor(this.dragging ? '#28FFFFFF' : '#00000000')
+    .accessibilityText(this.isEn ? 'Drag keyboard bar' : '拖动键盘栏')
+    .onAreaChange((_oldVal: Area, newVal: Area) => {
+      this.onGrabBoundsChanged(areaToMorphRect(newVal));
+    })
+  }
+
   build() {
     Column() {
       if (this.isWide) {
@@ -957,11 +981,13 @@ export struct MorphKeyboardBar {
               .width(0.5)
               .height(this.slim ? 16 : 20)
               .backgroundColor('#29FFFFFF')
+              .hitTestBehavior(HitTestMode.None)
           }
 
           Column() {
             this.buildDraftBox()
           }
+          .width(this.wideTakeover ? 0 : this.wideIdleDraftWidth)
           .layoutWeight(this.wideTakeover ? 1 : 0)
           .constraintSize(
             this.wideTakeover
@@ -974,14 +1000,22 @@ export struct MorphKeyboardBar {
           if (!this.wideTakeover) {
             this.buildPcBtn()
           }
+
+          this.buildRightGrabHandle()
         }
         .width('100%')
-        .alignItems(VerticalAlign.Center)
+        .alignItems(this.wideTakeover && this.isMultiLineDraft ? VerticalAlign.Bottom : VerticalAlign.Center)
         .padding({
           left: this.slim ? 5 : 6,
           right: this.slim ? 5 : 6,
           top: this.slim ? 2 : 4,
           bottom: this.slim ? 2 : 4,
+        })
+        .onAreaChange((_oldVal: Area, newVal: Area) => {
+          const w: number = typeof newVal.width === 'number' ? newVal.width : 0;
+          if (w > 0 && Math.abs(w - this.wideRowW) > 1) {
+            this.wideRowW = w;
+          }
         })
       } else {
         // Portrait: compact controls above the full-width draft box.
@@ -991,6 +1025,7 @@ export struct MorphKeyboardBar {
             this.buildShortcutStrip()
             this.buildDirectImeBtn()
             this.buildPcBtn()
+            this.buildRightGrabHandle()
           }
           .width('100%')
           .alignItems(VerticalAlign.Center)
@@ -1010,18 +1045,15 @@ export struct MorphKeyboardBar {
     .clip(true)
     .backgroundColor('#EB14151A')
     .border({
-      width: 0.75,
-      color: '#38FFFFFF',
+      width: this.dragging ? 1.25 : 0.75,
+      color: this.dragging ? '#75FFFFFF' : '#38FFFFFF',
       radius: this.barRadius,
     })
     .shadow({
-      radius: 10,
+      radius: this.dragging ? 16 : 10,
       color: '#66000000',
       offsetX: 0,
       offsetY: 4,
-    })
-    .onAreaChange((_oldVal: Area, newVal: Area) => {
-      this.onGrabBoundsChanged(areaToMorphRect(newVal));
     })
   }
 }
@@ -1036,10 +1068,12 @@ export struct MorphShortcutCustomizerContent {
   @Param customKeys: ReadonlyArray<MorphShortcutDef> = [];
   @Param widthPct: number = DEFAULT_MORPH_WIDTH_PCT;
   @Param macHost: boolean = false;
+  @Param isDualColumn: boolean = false;
 
   @Event onAddCustomKey: (def: MorphShortcutDef) => void = () => {};
   @Event onDeleteCustomKey: (id: string) => void = () => {};
   @Event onWidthPctChange: (pct: number) => void = () => {};
+  @Event onWidthPreviewActiveChange: (active: boolean) => void = () => {};
   @Event onBack: () => void = () => {};
   @Event onOrderChange: (nextOrder: string[]) => void = () => {};
   @Event onResetDefault: () => void = () => {};
@@ -1048,14 +1082,22 @@ export struct MorphShortcutCustomizerContent {
 
   @Local private draggingId: string | null = null;
   @Local private overId: string | null = null;
+  @Local private sliderDragging: boolean = false;
   @Local private customBuilderOpen: boolean = false;
   @Local private customMods: number[] = [Scan.WIN];
   @Local private customKeyIndex: number = 12; // 'M'
   @Local private customNameDraft: string = '';
+  @Local private widthTrackW: number = 0;
+  @Local private leftCardW: number = 0;
+  @Local private leftCardH: number = 0;
+  @Local private rightCardW: number = 0;
+  @Local private rightCardH: number = 0;
 
   private env: WindowEnvStore = windowEnv;
   private readonly chipBounds: Map<string, MorphRect> = new Map<string, MorphRect>();
   private holdTimer: number = -1;
+  private chipDownX: number = 0;
+  private chipDownY: number = 0;
 
   aboutToAppear(): void {
     this.resetBuilderDefaults();
@@ -1063,6 +1105,14 @@ export struct MorphShortcutCustomizerContent {
 
   aboutToDisappear(): void {
     this.clearHoldTimer();
+    this.setSliderDragging(false);
+  }
+
+  private setSliderDragging(active: boolean): void {
+    if (this.sliderDragging !== active) {
+      this.sliderDragging = active;
+      this.onWidthPreviewActiveChange(active);
+    }
   }
 
   @Monitor('macHost')
@@ -1214,6 +1264,8 @@ export struct MorphShortcutCustomizerContent {
     const touch = event.touches.length > 0 ? event.touches[0] : undefined;
     if (event.type === TouchType.Down) {
       this.clearHoldTimer();
+      this.chipDownX = touch !== undefined ? touch.windowX : 0;
+      this.chipDownY = touch !== undefined ? touch.windowY : 0;
       this.holdTimer = setTimeout(() => {
         this.holdTimer = -1;
         this.onHaptic();
@@ -1229,7 +1281,17 @@ export struct MorphShortcutCustomizerContent {
     }
 
     if (event.type === TouchType.Move) {
-      if (this.draggingId !== id || touch === undefined) {
+      if (this.draggingId !== id) {
+        if (this.holdTimer !== -1 && touch !== undefined) {
+          const dx: number = touch.windowX - this.chipDownX;
+          const dy: number = touch.windowY - this.chipDownY;
+          if (Math.hypot(dx, dy) > REPEAT_CANCEL_VP) {
+            this.clearHoldTimer();
+          }
+        }
+        return;
+      }
+      if (touch === undefined) {
         return;
       }
       event.stopPropagation();
@@ -1335,180 +1397,282 @@ export struct MorphShortcutCustomizerContent {
       .width('100%')
       .align(Alignment.Top)
       .scrollBar(BarState.Auto)
+      .enableScrollInteraction(this.draggingId === null && !this.sliderDragging)
     }
     .width('100%')
     .height('100%')
   }
 
-  @Builder
-  private buildShortcutSettings(): void {
-    Column({ space: 8 }) {
+  private emitWidthFromLocalX(localX: number): void {
+    if (this.widthTrackW <= 1) {
+      return;
+    }
+    const frac: number = Math.max(0, Math.min(1, localX / this.widthTrackW));
+    const nextPct: number = clampMorphWidthPct(
+      Math.round(MIN_MORPH_WIDTH_PCT + frac * (MAX_MORPH_WIDTH_PCT - MIN_MORPH_WIDTH_PCT)),
+    );
+    if (nextPct !== this.clampedWidthPct) {
+      this.onWidthPctChange(nextPct);
+    }
+  }
 
-      // Landscape keyboard bar width slider (50%..100%) + presets
-      Column({ space: 6 }) {
+  @Builder
+  private buildLeftShortcutColumn(): void {
+    Stack({ alignContent: Alignment.TopStart }) {
+      Column({ space: 9 }) {
+        // In-card compact live preview of the enabled shortcut order
+        Row({ space: 6 }) {
+          SymbolGlyph(RcSymbols.KEYBOARD)
+            .fontSize(13)
+            .fontColor(['#99FFFFFF'])
+            .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+            .hitTestBehavior(HitTestMode.None)
+
+          Column()
+            .width(0.75)
+            .height(14)
+            .backgroundColor('#26FFFFFF')
+            .hitTestBehavior(HitTestMode.None)
+
+          Scroll() {
+            Row({ space: 4 }) {
+              ForEach(this.enabledDefs, (def: MorphShortcutDef) => {
+                Stack({ alignContent: Alignment.Center }) {
+                  if (def.id === 'bksp' || def.id === MAC_DELETE_ID) {
+                    MorphBackspaceIcon({
+                      tint: '#FFFFFFFF',
+                      iconWidth: 15,
+                      iconHeight: 10,
+                    })
+                  } else {
+                    Text(def.labelEn)
+                      .fontColor('#FFFFFFFF')
+                      .fontSize(10)
+                      .fontWeight(FontWeight.Medium)
+                      .maxLines(1)
+                  }
+                }
+                .height(22)
+                .borderRadius(7)
+                .clip(true)
+                .backgroundColor('#24FFFFFF')
+                .border({ width: 0.5, color: '#2EFFFFFF', radius: 7 })
+                .padding({ left: 6.5, right: 6.5 })
+              }, (def: MorphShortcutDef) => `preview_${def.id}`)
+            }
+            .alignItems(VerticalAlign.Center)
+          }
+          .scrollable(ScrollDirection.Horizontal)
+          .scrollBar(BarState.Off)
+          .layoutWeight(1)
+        }
+        .width('100%')
+        .borderRadius(14)
+        .clip(true)
+        .backgroundColor('#88101216')
+        .border({ width: 0.75, color: '#2EFFFFFF', radius: 14 })
+        .padding({ left: 8, right: 8, top: 6, bottom: 6 })
+        .alignItems(VerticalAlign.Center)
+
+        // Landscape keyboard bar width slider (50%..100%)
+        Column({ space: 6 }) {
+          Row() {
+            Text(this.isEn ? 'Landscape Bar Width' : '横屏键盘条宽度')
+              .fontColor('#E6FFFFFF')
+              .fontSize(11.5)
+              .fontWeight(FontWeight.Medium)
+              .layoutWeight(1)
+
+            Text(
+              this.clampedWidthPct >= MAX_MORPH_WIDTH_PCT
+                ? (this.isEn ? 'Full · 100%' : '满宽 · 100%')
+                : `${this.clampedWidthPct}%`,
+            )
+              .fontColor('#FFF5F5F7')
+              .fontSize(11)
+              .fontWeight(FontWeight.Medium)
+              .fontFamily('monospace')
+          }
+          .width('100%')
+          .alignItems(VerticalAlign.Center)
+
+          Stack({ alignContent: Alignment.Start }) {
+            Column()
+              .width(
+                `${Math.round(
+                  ((this.clampedWidthPct - MIN_MORPH_WIDTH_PCT) /
+                    Math.max(1, MAX_MORPH_WIDTH_PCT - MIN_MORPH_WIDTH_PCT)) * 1000,
+                ) / 10}%`,
+              )
+              .height('100%')
+              .backgroundColor('#FFFFFFFF')
+              .hitTestBehavior(HitTestMode.None)
+          }
+          .width('100%')
+          .height(20)
+          .borderRadius(999)
+          .backgroundColor('#61000000')
+          .border({ width: 0.5, color: '#1FFFFFFF', radius: 999 })
+          .clip(true)
+          .hitTestBehavior(HitTestMode.Block)
+          .onAreaChange((_oldArea: Area, newArea: Area) => {
+            const w: number = typeof newArea.width === 'number' ? newArea.width : 0;
+            if (w > 0) {
+              this.widthTrackW = w;
+            }
+          })
+          .onTouch((event: TouchEvent) => {
+            event.stopPropagation();
+            if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+              this.setSliderDragging(false);
+              return;
+            }
+            const pt: TouchObject | undefined =
+              event.changedTouches.length > 0
+                ? event.changedTouches[0]
+                : (event.touches.length > 0 ? event.touches[0] : undefined);
+            if (pt === undefined) {
+              return;
+            }
+            if (event.type === TouchType.Down) {
+              this.setSliderDragging(true);
+              this.emitWidthFromLocalX(pt.x);
+            } else if (event.type === TouchType.Move) {
+              this.emitWidthFromLocalX(pt.x);
+            }
+          })
+        }
+        .width('100%')
+
+        Column()
+          .width('100%')
+          .height(0.5)
+          .backgroundColor('#17FFFFFF')
+          .hitTestBehavior(HitTestMode.None)
+
         Row() {
-          Text(this.isEn ? 'Landscape Bar Width' : '横屏键盘条宽度')
-            .fontColor('#E6FFFFFF')
+          Text(this.isEn ? `Enabled (${this.order.length})` : `已启用快捷键 (${this.order.length})`)
+            .fontColor('#FAFFFFFF')
             .fontSize(11.5)
             .fontWeight(FontWeight.Medium)
             .layoutWeight(1)
 
-          Text(
-            this.clampedWidthPct >= MAX_MORPH_WIDTH_PCT
-              ? (this.isEn ? 'Full · 100%' : '满宽 · 100%')
-              : `${this.clampedWidthPct}%`,
-          )
-            .fontColor('#FFF5F5F7')
-            .fontSize(11)
-            .fontWeight(FontWeight.Medium)
-            .fontFamily('monospace')
+          Text(this.isEn ? 'Hold & drag to reorder' : '按住拖动排序')
+            .fontColor('#8FFFFFFF')
+            .fontSize(10)
         }
         .width('100%')
         .alignItems(VerticalAlign.Center)
 
-        Slider({
-          value: this.clampedWidthPct,
-          min: MIN_MORPH_WIDTH_PCT,
-          max: MAX_MORPH_WIDTH_PCT,
-          step: 1,
-          style: SliderStyle.OutSet,
-        })
-          .width('100%')
-          .trackColor('#26FFFFFF')
-          .selectedColor('#FFF5F5F7')
-          .blockColor('#FFFFFFFF')
-          .onChange((val: number) => {
-            const nextPct: number = clampMorphWidthPct(Math.round(val));
-            if (nextPct !== this.clampedWidthPct) {
-              this.onWidthPctChange(nextPct);
-            }
-          })
+        // Enabled shortcuts flow container
+        Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center }) {
+          ForEach(this.enabledDefs, (def: MorphShortcutDef, idx: number) => {
+            Row({ space: 4 }) {
+              Text(`${idx + 1}`)
+                .fontColor('#73141519')
+                .fontSize(9)
+                .fontFamily('monospace')
 
-        Row() {
-          ForEach(WIDTH_PRESETS, (preset: WidthPresetItem) => {
-            Stack({ alignContent: Alignment.Center }) {
-              Text(this.isEn ? preset.labelEn : preset.labelZh)
-                .fontColor(Math.abs(this.clampedWidthPct - preset.pct) <= 2 ? '#FF141519' : '#B8EBEBF5')
-                .fontSize(10)
-                .fontWeight(Math.abs(this.clampedWidthPct - preset.pct) <= 2 ? FontWeight.Medium : FontWeight.Normal)
+              if (def.id === 'bksp' || def.id === MAC_DELETE_ID) {
+                MorphBackspaceIcon({
+                  tint: '#FF141519',
+                  iconWidth: 16,
+                  iconHeight: 11,
+                })
+              } else {
+                Text(def.labelEn)
+                  .fontColor('#FF141519')
+                  .fontSize(11)
+                  .fontWeight(FontWeight.Medium)
+                  .maxLines(1)
+              }
+
+              Stack({ alignContent: Alignment.Center }) {
+                Text('×')
+                  .fontColor('#FF141519')
+                  .fontSize(9.5)
+                  .fontWeight(FontWeight.Bold)
+              }
+              .width(14)
+              .height(14)
+              .borderRadius(999)
+              .backgroundColor('#1F000000')
+              .onClick(() => {
+                this.onHaptic();
+                if (this.order.length <= 1) {
+                  this.onShowToast(this.isEn ? 'Keep at least 1 shortcut' : '至少保留 1 个快捷键');
+                } else {
+                  this.onOrderChange(this.order.filter((item: string) => item !== def.id));
+                }
+              })
             }
+            .height(27)
             .borderRadius(999)
-            .backgroundColor(Math.abs(this.clampedWidthPct - preset.pct) <= 2 ? '#FFF5F5F7' : '#14FFFFFF')
+            .backgroundColor('#FFFFFFFF')
             .border({
-              width: 0.5,
-              color: Math.abs(this.clampedWidthPct - preset.pct) <= 2 ? '#FFFFFFFF' : '#24FFFFFF',
+              width: this.overId === def.id ? 1.5 : 0,
+              color: this.overId === def.id ? '#FF0A84FF' : '#00000000',
               radius: 999,
             })
-            .padding({ left: 9, right: 9, top: 3.5, bottom: 3.5 })
-            .onClick(() => {
-              this.onHaptic();
-              this.onWidthPctChange(preset.pct);
+            .padding({ left: 8, right: 5 })
+            .margin({ right: 6, bottom: 6 })
+            .scale({
+              x: this.draggingId === def.id ? 1.08 : 1.0,
+              y: this.draggingId === def.id ? 1.08 : 1.0,
             })
-          }, (preset: WidthPresetItem) => `preset_${preset.pct}`)
+            .alignItems(VerticalAlign.Center)
+            .onAreaChange((_oldVal: Area, newVal: Area) => {
+              this.chipBounds.set(def.id, areaToMorphRect(newVal));
+            })
+            .onTouch((event: TouchEvent) => {
+              this.handleEnabledChipTouch(def.id, event);
+            })
+          }, (def: MorphShortcutDef) => def.id)
         }
         .width('100%')
-        .justifyContent(FlexAlign.SpaceBetween)
-        .alignItems(VerticalAlign.Center)
       }
       .width('100%')
-      .borderRadius(14)
-      .backgroundColor('#0DFFFFFF')
-      .border({ width: 0.5, color: '#29FFFFFF', radius: 14 })
-      .padding({ left: 10, right: 10, top: 8, bottom: 8 })
+      .borderRadius(20)
+      .clip(true)
+      .linearGradient({ angle: 135, colors: L2_CARD_BG_GRADIENT })
+      .padding({ left: 13, right: 13, top: 11, bottom: 11 })
+      .onAreaChange((_oldVal: Area, newVal: Area) => {
+        const w: number = typeof newVal.width === 'number' ? newVal.width : 0;
+        const h: number = typeof newVal.height === 'number' ? newVal.height : 0;
+        if (Math.abs(w - this.leftCardW) > 0.5 || Math.abs(h - this.leftCardH) > 0.5) {
+          this.leftCardW = w;
+          this.leftCardH = h;
+        }
+      })
 
-      Text(
-        this.isEn
-          ? 'Enabled (hold & drag to reorder; saved automatically)'
-          : '已启用（按住左右/上下拖动排顺序，松手即记住）',
-      )
-        .fontColor('#8FEBEBF5')
-        .fontSize(11)
-        .fontWeight(FontWeight.Medium)
-        .width('100%')
-
-      // Enabled shortcuts flow container
-      Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center }) {
-        ForEach(this.enabledDefs, (def: MorphShortcutDef, idx: number) => {
-          Row({ space: 4 }) {
-            Text(`${idx + 1}`)
-              .fontColor(this.draggingId === def.id ? '#99141519' : '#8CFFFFFF')
-              .fontSize(9.5)
-              .fontFamily('monospace')
-
-            if (def.id === 'bksp' || def.id === MAC_DELETE_ID) {
-              MorphBackspaceIcon({
-                tint: this.draggingId === def.id ? '#FF141519' : '#FFFFFFFF',
-                iconWidth: 17,
-                iconHeight: 12,
-              })
-            } else {
-              Text(def.labelEn)
-                .fontColor(this.draggingId === def.id ? '#FF141519' : '#FFFFFFFF')
-                .fontSize(11.5)
-                .fontWeight(FontWeight.Medium)
-                .maxLines(1)
-            }
-
-            Stack({ alignContent: Alignment.Center }) {
-              Text('×')
-                .fontColor('#D9FFFFFF')
-                .fontSize(11)
-            }
-            .width(18)
-            .height(18)
-            .borderRadius(999)
-            .backgroundColor('#24FFFFFF')
-            .onClick(() => {
-              this.onHaptic();
-              if (this.order.length <= 1) {
-                this.onShowToast(this.isEn ? 'Keep at least 1 shortcut' : '至少保留 1 个快捷键');
-              } else {
-                this.onOrderChange(this.order.filter((item: string) => item !== def.id));
-              }
-            })
-          }
-          .height(30)
-          .borderRadius(999)
-          .backgroundColor(this.draggingId === def.id ? '#FFF5F5F7' : '#21FFFFFF')
-          .border({
-            width: this.overId === def.id ? 1.5 : 0.5,
-            color: this.overId === def.id
-              ? '#B3FFFFFF'
-              : (this.draggingId === def.id ? '#FFFFFFFF' : '#33FFFFFF'),
-            radius: 999,
-          })
-          .padding({ left: 8, right: 5 })
-          .margin({ right: 6, bottom: 6 })
-          .scale({
-            x: this.draggingId === def.id ? 1.08 : 1.0,
-            y: this.draggingId === def.id ? 1.08 : 1.0,
-          })
-          .alignItems(VerticalAlign.Center)
-          .onAreaChange((_oldVal: Area, newVal: Area) => {
-            this.chipBounds.set(def.id, areaToMorphRect(newVal));
-          })
-          .onTouch((event: TouchEvent) => {
-            this.handleEnabledChipTouch(def.id, event);
-          })
-        }, (def: MorphShortcutDef) => def.id)
+      if (this.leftCardW > 0 && this.leftCardH > 0) {
+        GlassRimStroke({
+          strokeW: this.leftCardW,
+          strokeH: this.leftCardH,
+          cornerRadius: 20,
+          strokeWidth: 0.9,
+          stops: L2_SPECULAR_RIM_STOPS,
+        })
       }
-      .width('100%')
-      .borderRadius(14)
-      .backgroundColor('#0DFFFFFF')
-      .border({ width: 0.5, color: '#29FFFFFF', radius: 14 })
-      .padding({ left: 8, right: 2, top: 8, bottom: 2 })
+    }
+    .width('100%')
+  }
 
-      // Available keys header + Custom builder toggle
-      Row() {
-        Text(
-          this.isEn
-            ? `Available keys (tap to add · ${this.poolKeys.length})`
-            : `可添加按键（点按加入 · 共 ${this.poolKeys.length} 个）`,
-        )
-          .fontColor('#8FEBEBF5')
-          .fontSize(11)
-          .fontWeight(FontWeight.Medium)
-          .layoutWeight(1)
+  @Builder
+  private buildRightShortcutColumn(): void {
+    Stack({ alignContent: Alignment.TopStart }) {
+      Column({ space: 9 }) {
+        // Available keys header + Custom builder toggle
+        Row() {
+          Text(
+            this.isEn
+              ? `Available Keys (${this.poolKeys.length})`
+              : `可添加按键 (${this.poolKeys.length})`,
+          )
+            .fontColor('#FAFFFFFF')
+            .fontSize(11.5)
+            .fontWeight(FontWeight.Medium)
+            .layoutWeight(1)
 
         Stack({ alignContent: Alignment.Center }) {
           Text(
@@ -1525,7 +1689,7 @@ export struct MorphShortcutCustomizerContent {
         .backgroundColor(this.customBuilderOpen ? '#FFF5F5F7' : '#21FFFFFF')
         .border({
           width: 0.5,
-          color: this.customBuilderOpen ? '#FFFFFFFF' : '#36FFFFFF',
+          color: this.customBuilderOpen ? '#FFFFFFFF' : '#24FFFFFF',
           radius: 999,
         })
         .padding({ left: 9, right: 9 })
@@ -1555,7 +1719,7 @@ export struct MorphShortcutCustomizerContent {
               .backgroundColor(this.customMods.includes(mod.scan) ? '#FFF5F5F7' : '#1AFFFFFF')
               .border({
                 width: 0.5,
-                color: this.customMods.includes(mod.scan) ? '#FFFFFFFF' : '#2BFFFFFF',
+                color: this.customMods.includes(mod.scan) ? '#FFFFFFFF' : '#1FFFFFFF',
                 radius: 999,
               })
               .onClick(() => {
@@ -1581,7 +1745,7 @@ export struct MorphShortcutCustomizerContent {
                 .backgroundColor(this.customKeyIndex === idx ? '#FFF5F5F7' : '#14FFFFFF')
                 .border({
                   width: 0.5,
-                  color: this.customKeyIndex === idx ? '#FFFFFFFF' : '#26FFFFFF',
+                  color: this.customKeyIndex === idx ? '#FFFFFFFF' : '#1FFFFFFF',
                   radius: 999,
                 })
                 .padding({ left: 9, right: 9 })
@@ -1606,7 +1770,7 @@ export struct MorphShortcutCustomizerContent {
               .height(30)
               .borderRadius(10)
               .backgroundColor('#24000000')
-              .border({ width: 0.5, color: '#33FFFFFF', radius: 10 })
+              .border({ width: 0.5, color: '#24FFFFFF', radius: 10 })
               .padding({ left: 9, right: 9, top: 0, bottom: 0 })
               .fontColor('#FFFFFFFF')
               .placeholderColor('#80EBEBF5')
@@ -1660,7 +1824,7 @@ export struct MorphShortcutCustomizerContent {
         .width('100%')
         .borderRadius(14)
         .backgroundColor('#14FFFFFF')
-        .border({ width: 0.6, color: '#33FFFFFF', radius: 14 })
+        .border({ width: 0.5, color: '#1FFFFFFF', radius: 14 })
         .padding(10)
       }
 
@@ -1706,7 +1870,7 @@ export struct MorphShortcutCustomizerContent {
           .height(29)
           .borderRadius(999)
           .backgroundColor('#12FFFFFF')
-          .border({ width: 0.5, color: '#29FFFFFF', radius: 999 })
+          .border({ width: 0.5, color: '#1FFFFFFF', radius: 999 })
           .padding({ left: 9, right: def.isCustom ? 5 : 9 })
           .margin({ right: 6, bottom: 6 })
           .alignItems(VerticalAlign.Center)
@@ -1720,7 +1884,56 @@ export struct MorphShortcutCustomizerContent {
       }
       .width('100%')
       .padding({ bottom: 4 })
+      }
+      .width('100%')
+      .borderRadius(20)
+      .clip(true)
+      .linearGradient({ angle: 135, colors: L2_CARD_BG_GRADIENT })
+      .padding({ left: 13, right: 13, top: 11, bottom: 11 })
+      .onAreaChange((_oldVal: Area, newVal: Area) => {
+        const w: number = typeof newVal.width === 'number' ? newVal.width : 0;
+        const h: number = typeof newVal.height === 'number' ? newVal.height : 0;
+        if (Math.abs(w - this.rightCardW) > 0.5 || Math.abs(h - this.rightCardH) > 0.5) {
+          this.rightCardW = w;
+          this.rightCardH = h;
+        }
+      })
+
+      if (this.rightCardW > 0 && this.rightCardH > 0) {
+        GlassRimStroke({
+          strokeW: this.rightCardW,
+          strokeH: this.rightCardH,
+          cornerRadius: 20,
+          strokeWidth: 0.9,
+          stops: L2_SPECULAR_RIM_STOPS,
+        })
+      }
     }
     .width('100%')
+  }
+
+  @Builder
+  private buildShortcutSettings(): void {
+    if (this.isDualColumn) {
+      Row({ space: 10 }) {
+        Column() {
+          this.buildLeftShortcutColumn()
+        }
+        .layoutWeight(48)
+
+        Column() {
+          this.buildRightShortcutColumn()
+        }
+        .layoutWeight(52)
+      }
+      .width('100%')
+      .alignItems(VerticalAlign.Top)
+    } else {
+      Column({ space: 8 }) {
+        this.buildLeftShortcutColumn()
+        this.buildRightShortcutColumn()
+      }
+      .width('100%')
+    }
   }
 }

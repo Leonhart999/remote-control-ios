@@ -1,4 +1,5 @@
 import { KBM_DEFAULT_PROFILE_ID } from '../input/VirtualKbmModels';
+import { MobileUiTokens } from '../ui/MobileUiSpec';
 
 function clampInt(value: number, min: number, max: number): number {
   if (value < min) {
@@ -102,11 +103,76 @@ export function hapticLevelFromPref(raw: string | null | undefined): HapticLevel
       return HapticLevel.OFF;
     case 'light':
       return HapticLevel.LIGHT;
+    case 'medium':
+      return HapticLevel.MEDIUM;
     case 'strong':
       return HapticLevel.STRONG;
     default:
-      return HapticLevel.MEDIUM;
+      return HapticLevel.LIGHT;
   }
+}
+
+export enum CapsuleSize {
+  SMALL = 'small',
+  MEDIUM = 'medium',
+  LARGE = 'large',
+}
+
+export function capsuleSizeScale(size: CapsuleSize): number {
+  switch (size) {
+    case CapsuleSize.SMALL:
+      return 1.0;
+    case CapsuleSize.LARGE:
+      return 1.36;
+    default:
+      return 1.18;
+  }
+}
+
+export function capsuleSizeFromPref(raw: string | null | undefined): CapsuleSize {
+  switch (raw) {
+    case 'small':
+      return CapsuleSize.SMALL;
+    case 'large':
+      return CapsuleSize.LARGE;
+    default:
+      return CapsuleSize.MEDIUM;
+  }
+}
+
+export const GLASS_SCALE_BASELINE: number = 50;
+export const DEFAULT_GLASS_TRANSLUCENCY: number = 50;
+
+export function clampGlassTranslucency(value: number): number {
+  if (!Number.isFinite(value)) {
+    return DEFAULT_GLASS_TRANSLUCENCY;
+  }
+  return Math.max(0, Math.min(100, Math.round(value)));
+}
+
+export function glassTranslucencyFromPref(raw: string | null | undefined): number {
+  if (raw === null || raw === undefined || raw.length === 0) {
+    return DEFAULT_GLASS_TRANSLUCENCY;
+  }
+  const parsed: number = Number(raw);
+  return Number.isFinite(parsed) ? clampGlassTranslucency(parsed) : DEFAULT_GLASS_TRANSLUCENCY;
+}
+
+export const DEFAULT_GLASS_BLUR: number = 45;
+
+export function clampGlassBlur(value: number): number {
+  if (!Number.isFinite(value)) {
+    return DEFAULT_GLASS_BLUR;
+  }
+  return Math.max(0, Math.min(100, Math.round(value)));
+}
+
+export function glassBlurFromPref(raw: string | null | undefined): number {
+  if (raw === null || raw === undefined || raw.length === 0) {
+    return DEFAULT_GLASS_BLUR;
+  }
+  const parsed: number = Number(raw);
+  return Number.isFinite(parsed) ? clampGlassBlur(parsed) : DEFAULT_GLASS_BLUR;
 }
 
 export interface FeedbackPrefsInit {
@@ -123,6 +189,9 @@ export interface FeedbackPrefsInit {
   showPanWheel?: boolean;
   threeFingerAutoIme?: boolean;
   tapTextAutoIme?: boolean;
+  capsuleSize?: CapsuleSize;
+  glassTranslucency?: number;
+  glassBlur?: number;
 }
 
 export class FeedbackPrefs {
@@ -140,6 +209,9 @@ export class FeedbackPrefs {
   static readonly KEY_SHOW_PAN_WHEEL: string = 'show_pan_wheel';
   static readonly KEY_THREE_FINGER_AUTO_IME: string = 'three_finger_auto_ime';
   static readonly KEY_TAP_TEXT_AUTO_IME: string = 'tap_text_auto_ime';
+  static readonly KEY_CAPSULE_SIZE: string = 'capsule_size';
+  static readonly KEY_GLASS_TRANSLUCENCY: string = 'glass_translucency';
+  static readonly KEY_GLASS_BLUR: string = 'glass_blur';
 
   readonly trackpadRipple: boolean;
   readonly trackpadHoldRing: boolean;
@@ -154,21 +226,31 @@ export class FeedbackPrefs {
   readonly showPanWheel: boolean;
   readonly threeFingerAutoIme: boolean;
   readonly tapTextAutoIme: boolean;
+  readonly capsuleSize: CapsuleSize;
+  readonly glassTranslucency: number;
+  readonly glassBlur: number;
 
   constructor(init?: FeedbackPrefsInit) {
     this.trackpadRipple = init !== undefined && init.trackpadRipple !== undefined ? init.trackpadRipple : true;
     this.trackpadHoldRing = init !== undefined && init.trackpadHoldRing !== undefined ? init.trackpadHoldRing : true;
-    this.trackpadHaptic = init !== undefined && init.trackpadHaptic !== undefined ? init.trackpadHaptic : HapticLevel.MEDIUM;
+    this.trackpadHaptic = init !== undefined && init.trackpadHaptic !== undefined ? init.trackpadHaptic : HapticLevel.LIGHT;
     this.directRipple = init !== undefined && init.directRipple !== undefined ? init.directRipple : true;
     this.directHoldRing = init !== undefined && init.directHoldRing !== undefined ? init.directHoldRing : true;
-    this.directHaptic = init !== undefined && init.directHaptic !== undefined ? init.directHaptic : HapticLevel.MEDIUM;
-    this.nativeTouchHaptic = init !== undefined && init.nativeTouchHaptic !== undefined ? init.nativeTouchHaptic : HapticLevel.MEDIUM;
-    this.keyboardWheelHaptic = init !== undefined && init.keyboardWheelHaptic !== undefined ? init.keyboardWheelHaptic : HapticLevel.MEDIUM;
-    this.uiHaptic = init !== undefined && init.uiHaptic !== undefined ? init.uiHaptic : HapticLevel.MEDIUM;
+    this.directHaptic = init !== undefined && init.directHaptic !== undefined ? init.directHaptic : HapticLevel.LIGHT;
+    this.nativeTouchHaptic = init !== undefined && init.nativeTouchHaptic !== undefined ? init.nativeTouchHaptic : HapticLevel.LIGHT;
+    this.keyboardWheelHaptic = init !== undefined && init.keyboardWheelHaptic !== undefined ? init.keyboardWheelHaptic : HapticLevel.LIGHT;
+    this.uiHaptic = init !== undefined && init.uiHaptic !== undefined ? init.uiHaptic : HapticLevel.LIGHT;
     this.showScrollWheel = init !== undefined && init.showScrollWheel !== undefined ? init.showScrollWheel : true;
     this.showPanWheel = init !== undefined && init.showPanWheel !== undefined ? init.showPanWheel : true;
     this.threeFingerAutoIme = init !== undefined && init.threeFingerAutoIme !== undefined ? init.threeFingerAutoIme : true;
-    this.tapTextAutoIme = init !== undefined && init.tapTextAutoIme !== undefined ? init.tapTextAutoIme : false;
+    this.tapTextAutoIme = init !== undefined && init.tapTextAutoIme !== undefined ? init.tapTextAutoIme : true;
+    this.capsuleSize = init !== undefined && init.capsuleSize !== undefined ? init.capsuleSize : CapsuleSize.MEDIUM;
+    this.glassTranslucency = init !== undefined && init.glassTranslucency !== undefined
+      ? clampGlassTranslucency(init.glassTranslucency)
+      : DEFAULT_GLASS_TRANSLUCENCY;
+    this.glassBlur = init !== undefined && init.glassBlur !== undefined
+      ? clampGlassBlur(init.glassBlur)
+      : DEFAULT_GLASS_BLUR;
   }
 
   copy(patch?: FeedbackPrefsInit): FeedbackPrefs {
@@ -186,6 +268,13 @@ export class FeedbackPrefs {
       showPanWheel: patch !== undefined && patch.showPanWheel !== undefined ? patch.showPanWheel : this.showPanWheel,
       threeFingerAutoIme: patch !== undefined && patch.threeFingerAutoIme !== undefined ? patch.threeFingerAutoIme : this.threeFingerAutoIme,
       tapTextAutoIme: patch !== undefined && patch.tapTextAutoIme !== undefined ? patch.tapTextAutoIme : this.tapTextAutoIme,
+      capsuleSize: patch !== undefined && patch.capsuleSize !== undefined ? patch.capsuleSize : this.capsuleSize,
+      glassTranslucency: patch !== undefined && patch.glassTranslucency !== undefined
+        ? patch.glassTranslucency
+        : this.glassTranslucency,
+      glassBlur: patch !== undefined && patch.glassBlur !== undefined
+        ? patch.glassBlur
+        : this.glassBlur,
     });
   }
 
@@ -209,6 +298,9 @@ export class FeedbackPrefs {
     map.set(FeedbackPrefs.KEY_SHOW_PAN_WHEEL, String(this.showPanWheel));
     map.set(FeedbackPrefs.KEY_THREE_FINGER_AUTO_IME, String(this.threeFingerAutoIme));
     map.set(FeedbackPrefs.KEY_TAP_TEXT_AUTO_IME, String(this.tapTextAutoIme));
+    map.set(FeedbackPrefs.KEY_CAPSULE_SIZE, this.capsuleSize);
+    map.set(FeedbackPrefs.KEY_GLASS_TRANSLUCENCY, String(this.glassTranslucency));
+    map.set(FeedbackPrefs.KEY_GLASS_BLUR, String(this.glassBlur));
     return map;
   }
 
@@ -229,7 +321,10 @@ export class FeedbackPrefs {
       showScrollWheel: readBool(FeedbackPrefs.KEY_SHOW_SCROLL_WHEEL, true),
       showPanWheel: readBool(FeedbackPrefs.KEY_SHOW_PAN_WHEEL, true),
       threeFingerAutoIme: readBool(FeedbackPrefs.KEY_THREE_FINGER_AUTO_IME, true),
-      tapTextAutoIme: readBool(FeedbackPrefs.KEY_TAP_TEXT_AUTO_IME, false),
+      tapTextAutoIme: readBool(FeedbackPrefs.KEY_TAP_TEXT_AUTO_IME, true),
+      capsuleSize: capsuleSizeFromPref(readString(FeedbackPrefs.KEY_CAPSULE_SIZE)),
+      glassTranslucency: glassTranslucencyFromPref(readString(FeedbackPrefs.KEY_GLASS_TRANSLUCENCY)),
+      glassBlur: glassBlurFromPref(readString(FeedbackPrefs.KEY_GLASS_BLUR)),
     });
   }
 
@@ -425,10 +520,21 @@ export class GamepadState {
 }
 
 export const HINT_NO_DISPLAY: number = 1;
+export const HINT_LOCKED: number = 3;
 export const HINT_RDP: number = 4;
 export const HINT_MAC_PERMISSION: number = 5;
 export const HINT_ELEVATED: number = 6;
 export const MAX_VIRTUAL_DISPLAYS: number = 4;
+
+export function isBlockingHint(hintCode: number, hasFirstFrame: boolean): boolean {
+  if (hintCode === 0 || hintCode === HINT_ELEVATED) {
+    return false;
+  }
+  if (hintCode === HINT_LOCKED) {
+    return !hasFirstFrame;
+  }
+  return true;
+}
 
 export interface MonitorInfoInit {
   index: number;
@@ -555,6 +661,22 @@ export class RunningWindowItem {
 
   get hasBounds(): boolean {
     return this.rw > 0.02 && this.rh > 0.02;
+  }
+
+  copy(patch?: Partial<RunningWindowItemInit>): RunningWindowItem {
+    return new RunningWindowItem({
+      hwnd: patch !== undefined && patch.hwnd !== undefined ? patch.hwnd : this.hwnd,
+      id: patch !== undefined && patch.id !== undefined ? patch.id : this.id,
+      appKey: patch !== undefined && patch.appKey !== undefined ? patch.appKey : this.appKey,
+      appName: patch !== undefined && patch.appName !== undefined ? patch.appName : this.appName,
+      title: patch !== undefined && patch.title !== undefined ? patch.title : this.title,
+      monitor: patch !== undefined && patch.monitor !== undefined ? patch.monitor : this.monitor,
+      minimized: patch !== undefined && patch.minimized !== undefined ? patch.minimized : this.minimized,
+      rx: patch !== undefined && patch.rx !== undefined ? patch.rx : this.rx,
+      ry: patch !== undefined && patch.ry !== undefined ? patch.ry : this.ry,
+      rw: patch !== undefined && patch.rw !== undefined ? patch.rw : this.rw,
+      rh: patch !== undefined && patch.rh !== undefined ? patch.rh : this.rh,
+    });
   }
 }
 
@@ -728,6 +850,19 @@ export class AudioState {
     return clampInt(this.hostVolume, 0, 100);
   }
 
+  copy(patch?: AudioStateInit): AudioState {
+    return new AudioState({
+      enabled: patch !== undefined && patch.enabled !== undefined ? patch.enabled : this.enabled,
+      volume: patch !== undefined && patch.volume !== undefined ? patch.volume : this.volume,
+      lastNonzeroVol: patch !== undefined && patch.lastNonzeroVol !== undefined ? patch.lastNonzeroVol : this.lastNonzeroVol,
+      channels: patch !== undefined && patch.channels !== undefined ? patch.channels : this.channels,
+      lossless: patch !== undefined && patch.lossless !== undefined ? patch.lossless : this.lossless,
+      activeRateHz: patch !== undefined && patch.activeRateHz !== undefined ? patch.activeRateHz : this.activeRateHz,
+      hostVolume: patch !== undefined && patch.hostVolume !== undefined ? patch.hostVolume : this.hostVolume,
+      hostLastNonzeroVol: patch !== undefined && patch.hostLastNonzeroVol !== undefined ? patch.hostLastNonzeroVol : this.hostLastNonzeroVol,
+    });
+  }
+
   get statusSummary(): string {
     const hostMuted = this.displayHostVolume === 0;
     if (!this.enabled || this.volume <= 0) {
@@ -791,6 +926,22 @@ export class VdisplayPref {
       ? new Map<string, number>(init.monitorDpi)
       : new Map<string, number>();
   }
+
+  copy(patch?: VdisplayPrefInit): VdisplayPref {
+    return new VdisplayPref({
+      lastDisplayId: patch !== undefined && patch.lastDisplayId !== undefined ? patch.lastDisplayId : this.lastDisplayId,
+      hasAuto: patch !== undefined && patch.hasAuto !== undefined ? patch.hasAuto : this.hasAuto,
+      autoMode: patch !== undefined && patch.autoMode !== undefined ? patch.autoMode : this.autoMode,
+      customW: patch !== undefined && patch.customW !== undefined ? patch.customW : this.customW,
+      customH: patch !== undefined && patch.customH !== undefined ? patch.customH : this.customH,
+      customHz: patch !== undefined && patch.customHz !== undefined ? patch.customHz : this.customHz,
+      autoPrivacy: patch !== undefined && patch.autoPrivacy !== undefined ? patch.autoPrivacy : this.autoPrivacy,
+      privacyOverlay: patch !== undefined && patch.privacyOverlay !== undefined ? patch.privacyOverlay : this.privacyOverlay,
+      lockOnDisconnect: patch !== undefined && patch.lockOnDisconnect !== undefined ? patch.lockOnDisconnect : this.lockOnDisconnect,
+      rememberMonitorDpi: patch !== undefined && patch.rememberMonitorDpi !== undefined ? patch.rememberMonitorDpi : this.rememberMonitorDpi,
+      monitorDpi: patch !== undefined && patch.monitorDpi !== undefined ? patch.monitorDpi : this.monitorDpi,
+    });
+  }
 }
 
 export interface PhoneDisplaySpecInit {
@@ -805,9 +956,9 @@ export class PhoneDisplaySpec {
   readonly hz: number;
 
   constructor(init?: PhoneDisplaySpecInit) {
-    this.width = init !== undefined && init.width !== undefined ? init.width : 1920;
-    this.height = init !== undefined && init.height !== undefined ? init.height : 1080;
-    this.hz = init !== undefined && init.hz !== undefined ? init.hz : 60;
+    this.width = init !== undefined && init.width !== undefined ? init.width : MobileUiTokens.displaySpec.followFallbackW;
+    this.height = init !== undefined && init.height !== undefined ? init.height : MobileUiTokens.displaySpec.followFallbackH;
+    this.hz = init !== undefined && init.hz !== undefined ? init.hz : MobileUiTokens.displaySpec.hzMin;
   }
 }
 
@@ -816,14 +967,16 @@ export function normalizePhoneDisplaySpec(screenW: number, screenH: number, scre
   const shortSide = Math.min(screenW, screenH);
   let w: number;
   let h: number;
-  if (longSide >= 640 && shortSide >= 480) {
-    w = clampInt(longSide, 1280, 3840) & ~1;
-    h = clampInt(shortSide, 720, 2160) & ~1;
+  if (longSide >= MobileUiTokens.displaySpec.followMinLong && shortSide >= MobileUiTokens.displaySpec.followMinShort) {
+    w = clampInt(longSide, MobileUiTokens.displaySpec.longMin, MobileUiTokens.displaySpec.longMax) & ~1;
+    h = clampInt(shortSide, MobileUiTokens.displaySpec.shortMin, MobileUiTokens.displaySpec.shortMax) & ~1;
   } else {
-    w = 1920;
-    h = 1080;
+    w = MobileUiTokens.displaySpec.followFallbackW;
+    h = MobileUiTokens.displaySpec.followFallbackH;
   }
-  const hz = screenHz >= 60 ? clampInt(screenHz, 60, 240) : 60;
+  const hz = screenHz >= MobileUiTokens.displaySpec.hzMin
+    ? clampInt(screenHz, MobileUiTokens.displaySpec.hzMin, MobileUiTokens.displaySpec.hzMax)
+    : MobileUiTokens.displaySpec.hzMin;
   return new PhoneDisplaySpec({ width: w, height: h, hz });
 }
 
@@ -831,9 +984,9 @@ export function normalizePhoneDisplaySpec(screenW: number, screenH: number, scre
 export function vdisplaySpecValid(width: number, height: number, hz: number): boolean {
   const longSide = Math.max(width, height);
   const shortSide = Math.min(width, height);
-  return longSide >= 1280 && longSide <= 3840 &&
-    shortSide >= 720 && shortSide <= 2160 &&
-    hz >= 60 && hz <= 240;
+  return longSide >= MobileUiTokens.displaySpec.longMin && longSide <= MobileUiTokens.displaySpec.longMax &&
+    shortSide >= MobileUiTokens.displaySpec.shortMin && shortSide <= MobileUiTokens.displaySpec.shortMax &&
+    hz >= MobileUiTokens.displaySpec.hzMin && hz <= MobileUiTokens.displaySpec.hzMax;
 }
 
 export interface PasteFeedback {
@@ -1018,6 +1171,8 @@ export interface RcUiStateInit {
   pendingPrivacy?: boolean | null;
   remoteLocked?: boolean;
   remoteCanUnlock?: boolean;
+  unlockBusy?: boolean;
+  unlockError?: string | null;
   unlockVaultMeta?: ReadonlyMap<string, UnlockVaultMeta>;
   vdisplayPref?: VdisplayPref;
   sessionMonitorDpi?: ReadonlyMap<string, number>;
@@ -1082,6 +1237,8 @@ export class RcUiState {
   readonly pendingPrivacy: boolean | null;
   readonly remoteLocked: boolean;
   readonly remoteCanUnlock: boolean;
+  readonly unlockBusy: boolean;
+  readonly unlockError: string | null;
   readonly unlockVaultMeta: Map<string, UnlockVaultMeta>;
   readonly vdisplayPref: VdisplayPref;
   readonly sessionMonitorDpi: Map<string, number>;
@@ -1149,6 +1306,8 @@ export class RcUiState {
     this.pendingPrivacy = init !== undefined && init.pendingPrivacy !== undefined ? init.pendingPrivacy : null;
     this.remoteLocked = init !== undefined && init.remoteLocked !== undefined ? init.remoteLocked : false;
     this.remoteCanUnlock = init !== undefined && init.remoteCanUnlock !== undefined ? init.remoteCanUnlock : false;
+    this.unlockBusy = init !== undefined && init.unlockBusy !== undefined ? init.unlockBusy : false;
+    this.unlockError = init !== undefined && init.unlockError !== undefined ? init.unlockError : null;
     this.unlockVaultMeta = init !== undefined && init.unlockVaultMeta !== undefined
       ? new Map<string, UnlockVaultMeta>(init.unlockVaultMeta)
       : new Map<string, UnlockVaultMeta>();
@@ -1229,6 +1388,8 @@ export class RcUiState {
       pendingPrivacy: patch !== undefined && patch.pendingPrivacy !== undefined ? patch.pendingPrivacy : this.pendingPrivacy,
       remoteLocked: patch !== undefined && patch.remoteLocked !== undefined ? patch.remoteLocked : this.remoteLocked,
       remoteCanUnlock: patch !== undefined && patch.remoteCanUnlock !== undefined ? patch.remoteCanUnlock : this.remoteCanUnlock,
+      unlockBusy: patch !== undefined && patch.unlockBusy !== undefined ? patch.unlockBusy : this.unlockBusy,
+      unlockError: patch !== undefined && patch.unlockError !== undefined ? patch.unlockError : this.unlockError,
       unlockVaultMeta: patch !== undefined && patch.unlockVaultMeta !== undefined ? patch.unlockVaultMeta : this.unlockVaultMeta,
       vdisplayPref: patch !== undefined && patch.vdisplayPref !== undefined ? patch.vdisplayPref : this.vdisplayPref,
       sessionMonitorDpi: patch !== undefined && patch.sessionMonitorDpi !== undefined ? patch.sessionMonitorDpi : this.sessionMonitorDpi,
@@ -1287,6 +1448,8 @@ export class RcUiState {
       pendingPrivacy: null,
       remoteLocked: false,
       remoteCanUnlock: false,
+      unlockBusy: false,
+      unlockError: null,
       vdisplayPref: new VdisplayPref(),
       sessionMonitorDpi: new Map<string, number>(),
       createDisplayOpen: false,

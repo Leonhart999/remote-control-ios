@@ -3,9 +3,12 @@ import SwiftUI
 /// Compact 4x2 touch & feedback matrix plus floating wheel toggles for the fullscreen More Options sheet.
 struct TouchFeedbackSection: View {
     @ObservedObject var model: AppModel
+    @AppStorage(GlassTranslucency.storageKey) private var glassTranslucency = GlassTranslucency.defaultValue
+    @AppStorage(GlassBlur.storageKey) private var glassBlur = GlassBlur.defaultValue
 
-    private static let rippleColWidth: CGFloat = 64
-    private static let hapticColWidth: CGFloat = 72
+    private static let rippleColWidth: CGFloat = 52
+    private static let holdRingColWidth: CGFloat = 60
+    private static let hapticColWidth: CGFloat = 60
 
     private var scrollWheelBinding: Binding<Bool> {
         Binding(
@@ -55,6 +58,18 @@ struct TouchFeedbackSection: View {
         )
     }
 
+    private var capsuleSizeBinding: Binding<CapsuleSize> {
+        Binding(
+            get: { model.feedbackPrefs.capsuleSize },
+            set: { next in
+                playFeedbackHaptic(level: model.feedbackPrefs.uiHaptic, style: .light)
+                var prefs = model.feedbackPrefs
+                prefs.capsuleSize = next
+                model.updateFeedbackPrefs(prefs)
+            }
+        )
+    }
+
     var body: some View {
         Section {
             matrix
@@ -88,10 +103,52 @@ struct TouchFeedbackSection: View {
                 )
             }
 
-            if !model.feedbackPrefs.isDefault {
+            HStack(alignment: .center) {
+                Label(
+                    model.tr("胶囊大小", "Capsule Size"),
+                    systemImage: "capsule"
+                )
+                Spacer(minLength: 12)
+                Picker(model.tr("胶囊大小", "Capsule Size"), selection: capsuleSizeBinding) {
+                    ForEach(CapsuleSize.allCases, id: \.self) { size in
+                        Text(size.label(isEnglish: model.isEnglish)).tag(size)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(width: 136)
+            }
+
+            LiquidSlimSlider(
+                title: model.tr("背景通透度", "Background Translucency"),
+                systemImage: "square.2.layers.3d",
+                value: $glassTranslucency,
+                range: 0...100,
+                detents: [0, GlassTranslucency.defaultValue, 50, 100],
+                hapticLevel: model.feedbackPrefs.uiHaptic,
+                style: .adaptive
+            )
+            .padding(.vertical, 2)
+
+            LiquidSlimSlider(
+                title: model.tr("背景磨砂", "Glass Blur"),
+                systemImage: "aqi.medium",
+                value: $glassBlur,
+                range: 0...100,
+                detents: [0, GlassBlur.defaultValue, 50, 100],
+                hapticLevel: model.feedbackPrefs.uiHaptic,
+                style: .adaptive
+            )
+            .padding(.vertical, 2)
+
+            if !model.feedbackPrefs.isDefault
+                || glassTranslucency != GlassTranslucency.defaultValue
+                || glassBlur != GlassBlur.defaultValue {
                 Button(role: .destructive) {
                     let level = model.feedbackPrefs.uiHaptic
                     model.resetFeedbackPrefs()
+                    glassTranslucency = GlassTranslucency.defaultValue
+                    glassBlur = GlassBlur.defaultValue
                     playFeedbackHaptic(level: level, style: .light)
                 } label: {
                     Label(model.tr("恢复默认", "Reset"), systemImage: "arrow.counterclockwise")
@@ -104,11 +161,13 @@ struct TouchFeedbackSection: View {
 
     private var matrix: some View {
         VStack(spacing: 10) {
-            HStack(spacing: 8) {
+            HStack(spacing: 6) {
                 Text(model.tr("操作方式", "Mode"))
                     .frame(maxWidth: .infinity, alignment: .leading)
                 Text(model.tr("波纹", "Ripple"))
                     .frame(width: Self.rippleColWidth)
+                Text(model.tr("长按圈", "Hold Ring"))
+                    .frame(width: Self.holdRingColWidth)
                 Text(model.tr("震动", "Haptic"))
                     .frame(width: Self.hapticColWidth)
             }
@@ -124,6 +183,13 @@ struct TouchFeedbackSection: View {
                     playFeedbackHaptic(level: model.feedbackPrefs.uiHaptic, style: .light)
                     var prefs = model.feedbackPrefs
                     prefs.trackpadRipple.toggle()
+                    model.updateFeedbackPrefs(prefs)
+                },
+                holdRing: model.feedbackPrefs.trackpadHoldRing,
+                onToggleHoldRing: {
+                    playFeedbackHaptic(level: model.feedbackPrefs.uiHaptic, style: .light)
+                    var prefs = model.feedbackPrefs
+                    prefs.trackpadHoldRing.toggle()
                     model.updateFeedbackPrefs(prefs)
                 },
                 haptic: model.feedbackPrefs.trackpadHaptic,
@@ -146,6 +212,13 @@ struct TouchFeedbackSection: View {
                     prefs.directRipple.toggle()
                     model.updateFeedbackPrefs(prefs)
                 },
+                holdRing: model.feedbackPrefs.directHoldRing,
+                onToggleHoldRing: {
+                    playFeedbackHaptic(level: model.feedbackPrefs.uiHaptic, style: .light)
+                    var prefs = model.feedbackPrefs
+                    prefs.directHoldRing.toggle()
+                    model.updateFeedbackPrefs(prefs)
+                },
                 haptic: model.feedbackPrefs.directHaptic,
                 onCycleHaptic: {
                     var prefs = model.feedbackPrefs
@@ -158,9 +231,28 @@ struct TouchFeedbackSection: View {
             Divider()
 
             matrixRow(
+                title: model.tr("原生多点", "Native Touch"),
+                ripple: nil,
+                onToggleRipple: nil,
+                holdRing: nil,
+                onToggleHoldRing: nil,
+                haptic: model.feedbackPrefs.nativeTouchHaptic,
+                onCycleHaptic: {
+                    var prefs = model.feedbackPrefs
+                    prefs.nativeTouchHaptic = prefs.nativeTouchHaptic.next()
+                    model.updateFeedbackPrefs(prefs)
+                    previewFeedbackHaptic(level: prefs.nativeTouchHaptic)
+                }
+            )
+
+            Divider()
+
+            matrixRow(
                 title: model.tr("键盘与滚轮", "Keys & Wheel"),
                 ripple: nil,
                 onToggleRipple: nil,
+                holdRing: nil,
+                onToggleHoldRing: nil,
                 haptic: model.feedbackPrefs.keyboardWheelHaptic,
                 onCycleHaptic: {
                     var prefs = model.feedbackPrefs
@@ -176,6 +268,8 @@ struct TouchFeedbackSection: View {
                 title: model.tr("界面按钮", "UI Controls"),
                 ripple: nil,
                 onToggleRipple: nil,
+                holdRing: nil,
+                onToggleHoldRing: nil,
                 haptic: model.feedbackPrefs.uiHaptic,
                 onCycleHaptic: {
                     var prefs = model.feedbackPrefs
@@ -184,6 +278,19 @@ struct TouchFeedbackSection: View {
                     previewFeedbackHaptic(level: prefs.uiHaptic)
                 }
             )
+
+            if model.feedbackPrefs.hasHoldCueWarning() {
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                    Text(model.tr("长按右键当前无视觉和震动提示", "Long-press right-click currently has no visual or haptic cue."))
+                        .font(.caption)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .foregroundStyle(.orange)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.top, 2)
+            }
         }
     }
 
@@ -191,10 +298,12 @@ struct TouchFeedbackSection: View {
         title: String,
         ripple: Bool?,
         onToggleRipple: (() -> Void)?,
+        holdRing: Bool?,
+        onToggleHoldRing: (() -> Void)?,
         haptic: HapticLevel,
         onCycleHaptic: @escaping () -> Void
     ) -> some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 6) {
             Text(title)
                 .font(.subheadline)
                 .foregroundStyle(.primary)
@@ -216,6 +325,22 @@ struct TouchFeedbackSection: View {
             }
             .frame(width: Self.rippleColWidth)
 
+            Group {
+                if let holdRing, let onToggleHoldRing {
+                    pillButton(
+                        title: holdRing ? model.tr("开", "On") : model.tr("关", "Off"),
+                        active: holdRing,
+                        action: onToggleHoldRing
+                    )
+                    .accessibilityLabel("\(title) \(model.tr("长按圈", "Hold Ring"))")
+                } else {
+                    Text("—")
+                        .font(.subheadline)
+                        .foregroundStyle(.tertiary)
+                }
+            }
+            .frame(width: Self.holdRingColWidth)
+
             pillButton(
                 title: haptic.label(isEnglish: model.isEnglish),
                 active: haptic != .off,
@@ -232,8 +357,8 @@ struct TouchFeedbackSection: View {
                 .font(.caption.weight(.medium))
                 .lineLimit(1)
                 .foregroundStyle(active ? Color.accentColor : .secondary)
-                .frame(minWidth: 48, minHeight: 28)
-                .padding(.horizontal, 8)
+                .frame(minWidth: 44, minHeight: 28)
+                .padding(.horizontal, 6)
                 .background(
                     Capsule()
                         .fill(active ? Color.accentColor.opacity(0.14) : Color.secondary.opacity(0.12))

@@ -86,7 +86,7 @@ internal fun charToScan(ch: Char): Int {
     }
 }
 
-internal const val MODIFIER_LOCK_WINDOW_MS = 380L
+internal const val MODIFIER_LOCK_WINDOW_MS = MobileUiTokens.Gesture.modifierLockWindowMs
 internal const val KEY_REPEAT_INITIAL_DELAY_MS = 320L
 
 internal fun keyRepeatIntervalMs(step: Int): Long = (110L - step * 11L).coerceAtLeast(55L)

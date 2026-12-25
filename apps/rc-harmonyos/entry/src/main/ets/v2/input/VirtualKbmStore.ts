@@ -385,6 +385,7 @@ export type PreferenceValue = string | number | boolean;
 export interface KeyValueStore {
   get(key: string): PreferenceValue | undefined;
   put(values: ReadonlyMap<string, PreferenceValue>): void;
+  remove?(key: string): void;
 }
 interface DeletedProfile {
   profile: KbmProfile;
@@ -469,6 +470,27 @@ export class VirtualKbmStore {
   acknowledgeRiskNotice(): void {
     this.acknowledged = true;
     this.prefs?.put(new Map<string, PreferenceValue>([['risk_notice_acknowledged', true]]));
+  }
+  isDeviceOpen(deviceId: string): boolean {
+    const trimmed: string = deviceId.trim();
+    if (trimmed.length === 0 || !this.acknowledged) {
+      return false;
+    }
+    return this.prefs?.get('device_open.' + trimmed) === true;
+  }
+  setDeviceOpen(deviceId: string, open: boolean): void {
+    const trimmed: string = deviceId.trim();
+    if (trimmed.length === 0 || this.prefs === undefined) {
+      return;
+    }
+    const key: string = 'device_open.' + trimmed;
+    if (open) {
+      this.prefs.put(new Map<string, PreferenceValue>([[key, true]]));
+    } else if (this.prefs.remove !== undefined) {
+      this.prefs.remove(key);
+    } else {
+      this.prefs.put(new Map<string, PreferenceValue>([[key, false]]));
+    }
   }
   pillPositions(): KbmPillPositions { return this.pills; }
   savePillPos(portrait: boolean, pos: KbmPillPos): KbmPillPositions {

@@ -36,8 +36,8 @@ export class ExternalMouseController {
   }
 
   onMouseEvent(event: MouseEvent, nowMs: number = Date.now()): boolean {
-    const buttons = this.extractButtons(event);
     if (event.action === MouseAction.Press) {
+      const buttons = this.extractButtons(event);
       this.state.onPress(buttons, nowMs, this.callbacks.sendMouseButton);
       return true;
     }
@@ -45,12 +45,13 @@ export class ExternalMouseController {
       if (this.callbacks.sendMouseMove !== undefined) {
         this.callbacks.sendMouseMove(event.x, event.y);
       }
+      const buttons = this.extractButtons(event);
       const pressed = buttons.size > 0;
       this.state.onMove(pressed, buttons, nowMs, this.callbacks.sendMouseButton);
       return true;
     }
     if (event.action === MouseAction.Release) {
-      const remaining = this.remainingAfterRelease(event.button);
+      const remaining = this.remainingAfterRelease(event);
       this.state.onRelease(remaining.size > 0, remaining, nowMs, this.callbacks.sendMouseButton);
       return true;
     }
@@ -119,8 +120,31 @@ export class ExternalMouseController {
     }
   }
 
+  private mapPressedButtons(pressedButtons: MouseButton[]): ReadonlySet<number> {
+    if (pressedButtons.length === 0) {
+      return ExternalMouseButtons.EMPTY_SET;
+    }
+    const next: Set<number> = new Set<number>();
+    for (let i = 0; i < pressedButtons.length; i++) {
+      const mapped = this.mapButton(pressedButtons[i]);
+      if (mapped !== null) {
+        next.add(mapped);
+      }
+    }
+    return next.size === 0 ? ExternalMouseButtons.EMPTY_SET : next;
+  }
+
   private extractButtons(event: MouseEvent): ReadonlySet<number> {
     const mapped = this.mapButton(event.button);
+    if (event.pressedButtons !== undefined) {
+      const fromEvent = this.mapPressedButtons(event.pressedButtons);
+      if (event.action === MouseAction.Press && mapped !== null && !fromEvent.has(mapped)) {
+        const next: Set<number> = new Set<number>(fromEvent);
+        next.add(mapped);
+        return next;
+      }
+      return fromEvent;
+    }
     if (event.action === MouseAction.Press) {
       const next: Set<number> = new Set<number>(this.state.currentHeldButtons());
       if (mapped !== null) {
@@ -134,8 +158,17 @@ export class ExternalMouseController {
     return ExternalMouseButtons.EMPTY_SET;
   }
 
-  private remainingAfterRelease(releasedButton: MouseButton): ReadonlySet<number> {
-    const mapped = this.mapButton(releasedButton);
+  private remainingAfterRelease(event: MouseEvent): ReadonlySet<number> {
+    const mapped = this.mapButton(event.button);
+    if (event.pressedButtons !== undefined) {
+      const fromEvent = this.mapPressedButtons(event.pressedButtons);
+      if (mapped !== null && fromEvent.has(mapped)) {
+        const next: Set<number> = new Set<number>(fromEvent);
+        next.delete(mapped);
+        return next.size === 0 ? ExternalMouseButtons.EMPTY_SET : next;
+      }
+      return fromEvent;
+    }
     if (mapped === null) {
       return ExternalMouseButtons.EMPTY_SET;
     }

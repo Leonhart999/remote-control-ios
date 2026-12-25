@@ -1,4 +1,6 @@
-import { KeyCode } from '@kit.InputKit';
+import { deviceInfo } from '@kit.BasicServicesKit';
+import { inputDevice, KeyCode } from '@kit.InputKit';
+import { vibrator } from '@kit.SensorServiceKit';
 import { GamepadState } from '../model/Models';
 import {
   GamepadKeyCode,
@@ -8,22 +10,38 @@ import {
 } from './GamepadMap';
 import type { GamepadAxesInput } from './GamepadMap';
 
+const API_LEVEL_DEVICE_VIBRATOR: number = 19;
+const API_LEVEL_IS_VIRTUAL: number = 23;
+const PHYSICAL_RUMBLE_DURATION_MS: number = 180;
+
 export interface GamepadControllerCallbacks {
   onSendState: (state: GamepadState) => void;
   onPhysicalCountChanged?: (count: number) => void;
   onVirtualRumble?: (largeMotor: number, smallMotor: number) => void;
   onStopVirtualRumble?: () => void;
+  onPhysicalRumble?: (deviceId: number, largeMotor: number, smallMotor: number) => void;
 }
 
 /**
  * ArkUI / HarmonyOS physical & virtual gamepad controller wrapper around [GamepadPipeline].
- * Schedules 125 Hz analog coalescing flushes and routes slot-0 virtual rumble via injected callbacks.
+ * Schedules 125 Hz analog coalescing flushes, discovers hotplugged controllers via InputKit,
+ * and routes virtual slot-0 and physical controller rumble.
  */
 export class GamepadController {
   private readonly callbacks: GamepadControllerCallbacks;
   private readonly pipeline: GamepadPipeline;
   private listening: boolean = false;
   private flushTimerId: number | null = null;
+  private readonly onInputDeviceChange = (event: inputDevice.DeviceListener): void => {
+    if (!this.listening) {
+      return;
+    }
+    if (event.type === 'add') {
+      this.probeAndRegisterDevice(event.deviceId);
+    } else if (event.type === 'remove') {
+      this.onDeviceRemoved(event.deviceId);
+    }
+  };
 
   constructor(callbacks: GamepadControllerCallbacks, clockMs?: () => number) {
     this.callbacks = callbacks;
@@ -40,6 +58,12 @@ export class GamepadController {
       return;
     }
     this.listening = true;
+    try {
+      inputDevice.on('change', this.onInputDeviceChange);
+    } catch {
+      // Input device hotplug listener unavailable on this platform/context.
+    }
+    this.scanConnectedDevices();
   }
 
   stop(): void {
@@ -48,6 +72,38 @@ export class GamepadController {
     }
     this.listening = false;
     this.cancelFlush();
+    try {
+      inputDevice.off('change', this.onInputDeviceChange);
+    } catch {
+      // Ignore listener teardown failures.
+    }
+  }
+
+  scanConnectedDevices(): void {
+    try {
+      inputDevice.getDeviceList().then((ids: number[]): void => {
+        if (!this.listening) {
+          return;
+        }
+        for (let i = 0; i < ids.length; i++) {
+          this.probeAndRegisterDevice(ids[i]);
+        }
+      }).catch((): void => {});
+    } catch {
+      // Input device enumeration unavailable.
+    }
+  }
+
+  private probeAndRegisterDevice(deviceId: number): void {
+    try {
+      const info: inputDevice.InputDeviceData = inputDevice.getDeviceInfoSync(deviceId);
+      const isVirtual: boolean = deviceInfo.sdkApiVersion >= API_LEVEL_IS_VIRTUAL && info.isVirtual === true;
+      if (!isVirtual && info.sources.includes('joystick')) {
+        this.onDeviceAdded(deviceId, GamepadSource.SOURCE_JOYSTICK);
+      }
+    } catch {
+      // Device may have disconnected before info query completed.
+    }
   }
 
   physicalCount(): number {
@@ -143,14 +199,83 @@ export class GamepadController {
   }
 
   onRumble(slot: number, largeMotor: number, smallMotor: number): void {
+    const amp: number = Math.max(0, Math.min(255, Math.max(largeMotor, smallMotor)));
     const deviceId = this.pipeline.deviceIdForSlot(slot);
-    if (
-      deviceId === GamepadPipeline.NO_DEVICE &&
-      slot === 0 &&
-      this.pipeline.isVirtualActive() &&
-      this.callbacks.onVirtualRumble !== undefined
-    ) {
-      this.callbacks.onVirtualRumble(largeMotor, smallMotor);
+    if (deviceId === GamepadPipeline.NO_DEVICE) {
+      if (
+        slot === 0 &&
+        this.pipeline.isVirtualActive() &&
+        this.callbacks.onVirtualRumble !== undefined
+      ) {
+        this.callbacks.onVirtualRumble(largeMotor, smallMotor);
+      }
+      return;
+    }
+    if (this.callbacks.onPhysicalRumble !== undefined) {
+      this.callbacks.onPhysicalRumble(deviceId, largeMotor, smallMotor);
+      return;
+    }
+    this.dispatchPhysicalRumble(deviceId, amp);
+  }
+
+  private dispatchPhysicalRumble(deviceId: number, amp: number): void {
+    if (deviceInfo.sdkApiVersion < API_LEVEL_DEVICE_VIBRATOR) {
+      return;
+    }
+    try {
+      const infos: vibrator.VibratorInfo[] = vibrator.getVibratorInfoSync({ deviceId });
+      let target: vibrator.VibratorInfo | null = null;
+      for (let i = 0; i < infos.length; i++) {
+        const info: vibrator.VibratorInfo = infos[i];
+        if (!info.isLocalVibrator && info.deviceId === deviceId) {
+          target = info;
+          break;
+        }
+      }
+      if (target === null) {
+        return;
+      }
+      if (amp === 0) {
+        vibrator.stopVibration({
+          deviceId: target.deviceId,
+          vibratorId: target.vibratorId,
+        }).catch((): void => {});
+        return;
+      }
+      const attr: vibrator.VibrateAttribute = {
+        deviceId: target.deviceId,
+        id: target.vibratorId,
+        usage: 'touch',
+      };
+      const intensity: number = Math.max(1, Math.min(100, Math.round((amp / 255) * 100)));
+      try {
+        const builder: vibrator.VibratorPatternBuilder = new vibrator.VibratorPatternBuilder();
+        const param: vibrator.ContinuousParam = {
+          intensity,
+          frequency: 50,
+          index: 0,
+        };
+        builder.addContinuousEvent(0, PHYSICAL_RUMBLE_DURATION_MS, param);
+        const patternEffect: vibrator.VibrateFromPattern = {
+          type: 'pattern',
+          pattern: builder.build(),
+        };
+        vibrator.startVibration(patternEffect, attr).catch((): void => {
+          const fallback: vibrator.VibrateTime = {
+            type: 'time',
+            duration: PHYSICAL_RUMBLE_DURATION_MS,
+          };
+          vibrator.startVibration(fallback, attr).catch((): void => {});
+        });
+      } catch {
+        const fallback: vibrator.VibrateTime = {
+          type: 'time',
+          duration: PHYSICAL_RUMBLE_DURATION_MS,
+        };
+        vibrator.startVibration(fallback, attr).catch((): void => {});
+      }
+    } catch {
+      // Physical controller vibrator unsupported or disconnected.
     }
   }
 

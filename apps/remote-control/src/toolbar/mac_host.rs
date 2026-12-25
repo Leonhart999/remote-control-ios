@@ -6,7 +6,7 @@
 //! key symbols.
 
 use super::*;
-use crate::mac_keys::{self, SHORTCUTS};
+use crate::mac_keys;
 
 /// Tooltips that differ from a Windows host's.
 pub(super) fn tip(part: Part, look: &Look) -> Option<String> {
@@ -39,146 +39,12 @@ pub(super) fn tip(part: Part, look: &Look) -> Option<String> {
 }
 
 
-/// ···: privacy screen, game mouse, Mac shortcuts, Force Quit, terminal, guide.
-pub(super) fn more_menu_layout_with_dc(
-    c: &Canvas,
-    fonts: PopupFonts,
-    px: &dyn Fn(i32) -> i32,
-    st: &State,
-    look: &Look,
-    pal: &Pal,
-) -> MonLayout {
-    if st.more_guide {
-        return guide_layout(c, fonts, px, pal, look.swap_ctrl_cmd);
-    }
-    if st.more_mac_keys {
-        return keys_layout(c, fonts, px, pal, look.swap_ctrl_cmd);
-    }
-    let pad = px(6);
-    let game_mouse = window::viewer_hotkeys().get(crate::hotkeys::Action::GameMouse).map(|h| h.to_string());
-    let mut actions: Vec<MoreRow<'_>> = Vec::new();
-    let mut prefs: Vec<MoreRow<'_>> = Vec::new();
-    if look.input {
-        actions.push(MoreRow {
-            icon: ActionIconKind::SendSas,
-            icon_color: None,
-            title: tr("Mac 快捷键", "Mac shortcuts"),
-            subtitle: None,
-            hint: Some(tr("切换应用等", "App switcher…")),
-            chevron: true,
-            checked: false,
-            action: MonAction::MoreOpenMacKeys,
-        });
-        actions.push(MoreRow::simple(
-            ActionIconKind::ForceQuit,
-            tr("强制退出应用", "Force Quit"),
-            Some(force_quit_hint(look.swap_ctrl_cmd)),
-            MonAction::MoreSendSas,
-        ));
-        actions.push(MoreRow::simple(
-            ActionIconKind::GameMouse,
-            tr("游戏鼠标", "Game mouse"),
-            game_mouse.as_deref(),
-            MonAction::MoreGameMouse,
-        ));
-        input_preference_rows(&mut prefs, look);
-    }
-    actions.push(MoreRow::simple(
-        ActionIconKind::Terminal,
-        tr("打开远程终端", "Open remote terminal"),
-        Some("zsh"),
-        MonAction::MoreTerminal,
-    ));
-    let guide = vec![MoreRow {
-        icon: ActionIconKind::Guide,
-        icon_color: None,
-        title: tr("使用指南", "User guide"),
-        subtitle: None,
-        hint: Some(tr("按键对应", "Key map")),
-        chevron: true,
-        checked: false,
-        action: MonAction::MoreOpenGuide,
-    }];
-
-    let is_detached = window::detached();
-    let mut need_w = if look.input && !is_detached { px(286) } else { px(236) };
-    for row in actions.iter().chain(prefs.iter()).chain(guide.iter()) {
-        need_w = need_w.max(more_row_width(c, fonts, px, pad, row));
-    }
-    let w = need_w.min(px(340));
-    let mut elems = Vec::new();
-    let mut y = pad;
-
-    // The privacy screen: as on Windows, but the Mac covers its own displays.
-    if look.input && !is_detached {
-        if let Some(err) = look.privacy_error.as_ref() {
-            error_banner(&mut elems, px, pal, pad, w, &mut y, err);
-        }
-        append_privacy_card(
-            c,
-            fonts,
-            &mut elems,
-            px,
-            pal,
-            pad,
-            w,
-            &mut y,
-            look,
-            tr("断开后先锁屏再移除遮挡", "Locks the Mac before uncovering it"),
-            tr("开启后，Mac 屏幕被遮挡且本机键鼠失效", "Covers the Mac's screens and blocks its input"),
-            tr("连接此 Mac 时自动开启", "Auto-enable on connect"),
-            tr("断开后自动锁屏", "Auto-lock on disconnect"),
-        );
-    }
-
-    append_more_rows(c, fonts, &mut elems, px, pal, pad, w, &mut y, actions);
-    if !prefs.is_empty() {
-        append_more_divider(&mut elems, px, pad, w, &mut y);
-        append_more_rows(c, fonts, &mut elems, px, pal, pad, w, &mut y, prefs);
-    }
-    append_more_divider(&mut elems, px, pad, w, &mut y);
-    append_more_rows(c, fonts, &mut elems, px, pal, pad, w, &mut y, guide);
-    MonLayout { size: (w, y + pad), radius: px(14), elems }
-}
-
-fn force_quit_hint(swap: bool) -> &'static str {
+pub(super) fn force_quit_hint(swap: bool) -> &'static str {
     if swap { mac_keys::FORCE_QUIT_PC } else { "Win+Alt+Esc" }
 }
 
-/// ··· › Mac 快捷键: click one to send it; the keys to type it here beside it.
-fn keys_layout(c: &Canvas, fonts: PopupFonts, px: &dyn Fn(i32) -> i32, pal: &Pal, swap: bool) -> MonLayout {
-    let (f_sm, f_xs) = (fonts.small, fonts.tiny);
-    let pad = px(6);
-    let note = tr("点按发送到 Mac；右侧是本机键盘的按法", "Click to send; right: the same keys here");
-    let mut need_w = px(300).max(pad * 2 + px(24) + c.text_width(note, f_xs));
-    for k in SHORTCUTS {
-        need_w = need_w.max(pad * 2 + px(16) + c.text_width(k.label(), f_sm) + px(24) + c.text_width(&k.pc_hint(swap), f_xs) + px(20));
-    }
-    let w = need_w.min(px(380));
-    let mut elems = Vec::new();
-    let mut y = pad;
-    sub_header(&mut elems, px, pal, pad, w, &mut y, tr("Mac 快捷键", "Mac shortcuts"), MonAction::MoreBackFromMacKeys);
-    section_heading(&mut elems, px, pal, pad, w, &mut y, note);
-    let rh = px(30);
-    for (i, k) in SHORTCUTS.iter().enumerate() {
-        elems.push(MonElem::Button {
-            r: rect(pad, y, w - pad, y + rh),
-            radius: px(8),
-            text: String::new(),
-            action: MonAction::SendMacShortcut(i),
-            style: BtnStyle::Row,
-            active: false,
-            disabled: false,
-            font: MonFont::Small,
-        });
-        key_row(c, f_xs, &mut elems, px, pal, pad, w, y, rh, k.label(), &k.pc_hint(swap));
-        y += rh;
-    }
-    MonLayout { size: (w, y + pad), radius: px(12), elems }
-}
-
 /// ··· › 使用指南: which key is which on the Mac, this window's shortcuts, tips.
-fn guide_layout(c: &Canvas, fonts: PopupFonts, px: &dyn Fn(i32) -> i32, pal: &Pal, swap: bool) -> MonLayout {
+pub(super) fn guide_layout(c: &Canvas, fonts: PopupFonts, px: &dyn Fn(i32) -> i32, pal: &Pal, swap: bool) -> MonLayout {
     let (f_sm, f_xs) = (fonts.small, fonts.tiny);
     let pad = px(6);
     let map = mac_keys::key_map_for(swap);

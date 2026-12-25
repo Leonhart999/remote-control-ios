@@ -1,3 +1,5 @@
+import { MobileUiTokens } from './MobileUiSpec';
+
 /** Windows set-1 scan codes used by the key bar and the keyboard sink. */
 export class Scan {
   static readonly ESC: number = 0x01;
@@ -99,7 +101,7 @@ export function charToScan(ch: string): number {
   }
 }
 
-export const MODIFIER_LOCK_WINDOW_MS: number = 380;
+export const MODIFIER_LOCK_WINDOW_MS: number = MobileUiTokens.gesture.modifierLockWindowMs;
 export const KEY_REPEAT_INITIAL_DELAY_MS: number = 320;
 
 export function keyRepeatIntervalMs(step: number): number {

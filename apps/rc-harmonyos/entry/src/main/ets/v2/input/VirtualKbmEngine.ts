@@ -219,6 +219,7 @@ export class DefaultKbmGestureEngine implements KbmGestureEngine {
       return c.copy({ x: pos[0], y: pos[1] });
     });
     this.ledger = new Ledger(out);
+    this.onStateChange?.();
     this.sync();
   }
   onRemoteRelativeMouse(relative: boolean): void { this.latest = relative; this.sync(); }
@@ -254,6 +255,8 @@ export class DefaultKbmGestureEngine implements KbmGestureEngine {
     this.unlock.auto = false;
     if (enable)
       this.releaseAll(true);
+    else
+      this.onStateChange?.();
   }
   private cx(c: KbmControl): number { return c.x * this.viewport.widthPx / 100; }
   private cy(c: KbmControl): number { return c.y * this.viewport.heightPx / 100; }
@@ -350,6 +353,7 @@ export class DefaultKbmGestureEngine implements KbmGestureEngine {
             this.onBlankHaptic(KbmHapticCue.KEY_CLICK);
             p.held = new KbmBinding({ mouseAction: KbmMouseAction.LMB });
             target.bind(p.held, true);
+            this.onStateChange?.();
           });
         }
     }
@@ -588,7 +592,7 @@ export class DefaultKbmGestureEngine implements KbmGestureEngine {
     this.pointers.forEach((p: Pointer): void => { if (!ids.has(p.id))
       this.onPointerCancel(p.id); });
   }
-  releaseAll(sendWireReleaseAll: boolean = true): void { this.clear(sendWireReleaseAll); this.sync(); }
+  releaseAll(sendWireReleaseAll: boolean = true): void { this.clear(sendWireReleaseAll); this.onStateChange?.(); this.sync(); }
   private clear(wire: boolean): void {
     this.pending = null;
     this.scheduler.cancelAll();

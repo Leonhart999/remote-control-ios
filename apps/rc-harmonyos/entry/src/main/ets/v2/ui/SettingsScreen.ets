@@ -1,6 +1,8 @@
 import { Want } from '@kit.AbilityKit';
+import { curves, window } from '@kit.ArkUI';
 import { pasteboard } from '@kit.BasicServicesKit';
-import { getActiveAbilityContext } from '../../entryability/EntryAbility';
+import { http } from '@kit.NetworkKit';
+import { getActiveAbilityContext, getActiveWindow } from '../../entryability/EntryAbility';
 import {
   AppLanguage,
   DeviceItem,
@@ -34,12 +36,18 @@ import {
   SectionHeader,
   StatusDot,
 } from './DesignSystem';
-import { createGlassBackdrop, GlassBackdrop } from './GlassBackdrop';
+import { createGlassBackdrop, GlassBackdrop, scaleGlassBlurRadius } from './GlassBackdrop';
+import { MotionParams, SCALE_PRESS_PILL } from './Motion';
 import { QrScannerScreen } from './QrScannerScreen';
 import { ReleaseNotesOverlay } from './ReleaseNotesOverlay';
 import { getRcPalette, RcPalette, RcRadii } from './Theme';
 
 const EASYTIER_PLUGIN_REPO_URL: string = 'https://github.com/Peteroooooooo/rc-easytier-plugin';
+const RELEASES_FALLBACK_URL: string = 'https://github.com/Peteroooooooo/remote-control/releases/latest';
+const UPDATE_MANIFEST_URLS: string[] = [
+  'https://cnb.cool/peteroooooooo/remote-control/-/releases/download/latest/latest.json',
+  'https://github.com/Peteroooooooo/remote-control/releases/latest/download/latest.json',
+];
 const MAX_DEVICE_NAME_LEN: number = 32;
 
 interface SegmentChoice {
@@ -85,16 +93,106 @@ function defaultPublicPeerUrls(): string[] {
   return out;
 }
 
-function splitWhitespacePeers(raw: string): string[] {
-  const parts: string[] = raw.split(/\s+/);
+function compareSemver(a: string, b: string): number {
+  const cleanA: string = a.trim().replace(/^v/i, '').split('-')[0];
+  const cleanB: string = b.trim().replace(/^v/i, '').split('-')[0];
+  const partsA: string[] = cleanA.split('.');
+  const partsB: string[] = cleanB.split('.');
+  const len: number = Math.max(partsA.length, partsB.length);
+  for (let i = 0; i < len; i++) {
+    const na: number = i < partsA.length ? Number(partsA[i]) : 0;
+    const nb: number = i < partsB.length ? Number(partsB[i]) : 0;
+    const va: number = Number.isFinite(na) ? na : 0;
+    const vb: number = Number.isFinite(nb) ? nb : 0;
+    if (va !== vb) {
+      return va > vb ? 1 : -1;
+    }
+  }
+  return 0;
+}
+
+function isValidEasyTierPeerUrl(peer: string): boolean {
+  if (/\s/.test(peer)) {
+    return false;
+  }
+  const sep: number = peer.indexOf('://');
+  if (sep <= 0) {
+    return false;
+  }
+  const scheme: string = peer.substring(0, sep);
+  const rest: string = peer.substring(sep + 3);
+  let allowPath: boolean = false;
+  if (scheme === 'tcp' || scheme === 'udp' || scheme === 'wg' || scheme === 'quic') {
+    allowPath = false;
+  } else if (scheme === 'ws' || scheme === 'wss') {
+    allowPath = true;
+  } else {
+    return false;
+  }
+  if (rest.indexOf('?') >= 0 || rest.indexOf('#') >= 0 || rest.indexOf('@') >= 0) {
+    return false;
+  }
+  const slash: number = rest.indexOf('/');
+  let authority: string;
+  if (allowPath) {
+    authority = slash >= 0 ? rest.substring(0, slash) : rest;
+  } else {
+    if (slash >= 0) {
+      return false;
+    }
+    authority = rest;
+  }
+  const colon: number = authority.lastIndexOf(':');
+  if (colon <= 0) {
+    return false;
+  }
+  const host: string = authority.substring(0, colon);
+  const port: string = authority.substring(colon + 1);
+  if (port.length === 0 || !/^\d+$/.test(port)) {
+    return false;
+  }
+  const portNum: number = Number.parseInt(port, 10);
+  if (!Number.isFinite(portNum) || portNum < 1 || portNum > 65535) {
+    return false;
+  }
+  if (host.startsWith('[')) {
+    if (!host.endsWith(']') || host.length <= 2) {
+      return false;
+    }
+    const inner: string = host.substring(1, host.length - 1);
+    return inner.indexOf('[') < 0 && inner.indexOf(']') < 0;
+  }
+  return host.indexOf(':') < 0 && host.indexOf('[') < 0 && host.indexOf(']') < 0;
+}
+
+function parseCustomEasyTierPeers(raw: string): string[] {
+  const parts: string[] = raw.split(/[\s,，;；]+/);
+  const seen: Set<string> = new Set<string>();
   const out: string[] = [];
   for (let i = 0; i < parts.length; i++) {
-    const t: string = parts[i].trim();
-    if (t.length > 0) {
-      out.push(t);
+    const tok: string = parts[i].trim();
+    if (tok.length === 0) {
+      continue;
+    }
+    const sep: number = tok.indexOf('://');
+    const normalized: string = sep > 0
+      ? tok.substring(0, sep).toLowerCase() + tok.substring(sep)
+      : tok;
+    if (!seen.has(normalized)) {
+      seen.add(normalized);
+      out.push(normalized);
     }
   }
   return out;
+}
+
+function firstInvalidEasyTierPeer(peers: string[]): string | null {
+  for (let i = 0; i < peers.length; i++) {
+    if (!isValidEasyTierPeerUrl(peers[i])) {
+      return peers[i];
+    }
+  }
+  return null;
 }
 
 @ComponentV2
@@ -105,6 +203,7 @@ struct CompactSegmentedControl {
   @Event onSelect: (id: string) => void = () => {};
   @Event onHaptic: () => void = () => {};
 
+  @Local private pressedId: string = '';
   private env: WindowEnvStore = windowEnv;
 
   @Computed
@@ -112,39 +211,80 @@ struct CompactSegmentedControl {
     return getRcPalette(this.env.isDark);
   }
 
+  @Computed
+  get selectedIndex(): number {
+    for (let i = 0; i < this.choices.length; i++) {
+      if (this.choices[i].id === this.selectedId) {
+        return i;
+      }
+    }
+    return 0;
+  }
+
+  @Computed
+  get segWidth(): number {
+    const count: number = Math.max(1, this.choices.length);
+    return (this.controlWidth - 6) / count;
+  }
+
   build() {
-    Row({ space: 2 }) {
-      ForEach(this.choices, (choice: SegmentChoice) => {
-        Stack({ alignContent: Alignment.Center }) {
-          Text(choice.label)
-            .fontSize(12)
-            .fontWeight(this.selectedId === choice.id ? 600 : FontWeight.Medium)
-            .fontColor(this.selectedId === choice.id ? this.palette.label : this.palette.label2)
-            .maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
-        }
-        .layoutWeight(1)
+    Stack({ alignContent: Alignment.Start }) {
+      Column()
+        .width(this.segWidth)
         .height(30)
-        .padding({ left: 4, right: 4 })
         .borderRadius(RcRadii.pill)
-        .backgroundColor(this.selectedId === choice.id ? this.palette.segThumb : '#00000000')
-        .border(
-          this.selectedId === choice.id
-            ? { width: 0.5, color: this.palette.segThumbBorder, radius: RcRadii.pill }
-            : { width: 0, color: '#00000000' },
-        )
+        .backgroundColor(this.palette.segThumb)
+        .border({ width: 0.5, color: this.palette.segThumbBorder, radius: RcRadii.pill })
         .shadow(
-          this.selectedId === choice.id && !this.env.isDark
+          !this.env.isDark
             ? { radius: 3, color: this.palette.segThumbShadow, offsetX: 0, offsetY: 1 }
             : { radius: 0, color: '#00000000', offsetX: 0, offsetY: 0 },
         )
-        .onClick(() => {
-          if (this.selectedId !== choice.id) {
-            this.onHaptic();
-            this.onSelect(choice.id);
+        .translate({ x: this.segWidth * this.selectedIndex })
+        .animation({ curve: curves.interpolatingSpring(0, 1, 460, 30.8) })
+        .hitTestBehavior(HitTestMode.None)
+        .focusable(false)
+
+      Row() {
+        ForEach(this.choices, (choice: SegmentChoice) => {
+          Stack({ alignContent: Alignment.Center }) {
+            Text(choice.label)
+              .fontSize(12)
+              .fontWeight(this.selectedId === choice.id ? 600 : FontWeight.Medium)
+              .fontColor(this.selectedId === choice.id ? this.palette.label : this.palette.label2)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .animation({ duration: 180, curve: Curve.EaseInOut })
           }
-        })
-      }, (choice: SegmentChoice) => `${choice.id}_${choice.label}`)
+          .layoutWeight(1)
+          .height(30)
+          .padding({ left: 4, right: 4 })
+          .borderRadius(RcRadii.pill)
+          .scale({
+            x: this.pressedId === choice.id ? SCALE_PRESS_PILL : 1.0,
+            y: this.pressedId === choice.id ? SCALE_PRESS_PILL : 1.0,
+          })
+          .animation(MotionParams.liquidPress(this.pressedId === choice.id))
+          .onTouch((event: TouchEvent) => {
+            if (event.type === TouchType.Down) {
+              this.pressedId = choice.id;
+            } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+              if (this.pressedId === choice.id) {
+                this.pressedId = '';
+              }
+            }
+          })
+          .onClick(() => {
+            if (this.selectedId !== choice.id) {
+              this.onHaptic();
+              this.onSelect(choice.id);
+            }
+          })
+        }, (choice: SegmentChoice) => `${choice.id}_${choice.label}`)
+      }
+      .width('100%')
+      .height(30)
+      .alignItems(VerticalAlign.Center)
     }
     .width(this.controlWidth)
     .height(36)
@@ -183,8 +323,20 @@ export struct SettingsScreen {
   @Local private easyTierSelectedPublic: string[] = defaultPublicPeerUrls();
   @Local private easyTierCustomPeers: string = '';
   @Local private easyTierFormError: string | null = null;
+  @Local private easyTierCustomPeerError: string | null = null;
+  @Local private easyTierSaving: boolean = false;
   @Local private easyTierShowSaved: boolean = false;
 
+  // Update check state
+  @Local private updatePhase: 'idle' | 'checking' | 'upToDate' | 'available' | 'failed' = 'idle';
+  @Local private latestVersion: string = '';
+  @Local private latestNotes: string = '';
+  @Local private latestDownloadUrl: string = '';
+  @Local private updateError: string = '';
+
+  // IME keyboard avoidance state
+  @Local private rootHeightVp: number = 0;
+  @Local private keyboardHeightVp: number = 0;
 
   @Local private localReleaseNotes: ReleaseNotesPayload | null = null;
 
@@ -196,14 +348,29 @@ export struct SettingsScreen {
   private copiedIdTimer: number = -1;
   private copiedNetTimer: number = -1;
   private easyTierSavedTimer: number = -1;
+  private keyboardWindow: window.Window | undefined = undefined;
+  private readonly onKeyboardHeight = (heightPx: number): void => {
+    this.keyboardHeightVp = this.getUIContext().px2vp(heightPx);
+  };
 
   aboutToAppear(): void {
     this.syncEasyTierFormFromRoom(this.store.easyTier.room);
     this.onRegisterBackHandler((): boolean => this.handleBack());
+    const win = getActiveWindow();
+    if (win !== undefined) {
+      win.on('keyboardHeightChange', this.onKeyboardHeight);
+      this.keyboardWindow = win;
+      this.onKeyboardHeight(win.getWindowAvoidArea(window.AvoidAreaType.TYPE_KEYBOARD).bottomRect.height);
+    }
   }
 
   aboutToDisappear(): void {
     this.onRegisterBackHandler(null);
+    if (this.keyboardWindow !== undefined) {
+      this.keyboardWindow.off('keyboardHeightChange', this.onKeyboardHeight);
+      this.keyboardWindow = undefined;
+    }
+    this.keyboardHeightVp = 0;
     if (this.copiedIdTimer >= 0) {
       clearTimeout(this.copiedIdTimer);
       this.copiedIdTimer = -1;
@@ -281,6 +448,11 @@ export struct SettingsScreen {
     this.easyTierSelectedPublic = selectedPub;
     this.easyTierCustomPeers = customList.join('\n');
     this.easyTierFormError = null;
+    this.easyTierCustomPeerError = null;
+  }
+
+  private invalidPeerMessage(peer: string): string {
+    return this.strings.isEn ? `Invalid peer address: ${peer}` : `无效节点地址：${peer}`;
   }
 
   private collectEasyTierPeers(): string[] {
@@ -293,7 +465,7 @@ export struct SettingsScreen {
         out.push(url);
       }
     }
-    const custom: string[] = splitWhitespacePeers(this.easyTierCustomPeers);
+    const custom: string[] = parseCustomEasyTierPeers(this.easyTierCustomPeers);
     for (let i = 0; i < custom.length; i++) {
       if (!seen.has(custom[i])) {
         seen.add(custom[i]);
@@ -331,17 +503,112 @@ export struct SettingsScreen {
     }, 1500);
   }
 
-  private openEasyTierRepo(): void {
+  private openExternalUrl(uri: string): void {
     const ctx = getActiveAbilityContext();
-    if (ctx === undefined) {
+    if (ctx === undefined || uri.trim().length === 0) {
       return;
     }
     const want: Want = {
       action: 'ohos.want.action.viewData',
       entities: ['entity.system.browsable'],
-      uri: EASYTIER_PLUGIN_REPO_URL,
+      uri: uri.trim(),
     };
     ctx.startAbility(want).catch(() => {});
+  }
+
+  private openEasyTierRepo(): void {
+    this.openExternalUrl(EASYTIER_PLUGIN_REPO_URL);
+  }
+
+  private async triggerUpdateCheck(): Promise<void> {
+    if (this.updatePhase === 'checking') {
+      return;
+    }
+    this.updatePhase = 'checking';
+    this.updateError = '';
+    this.latestVersion = '';
+    this.latestNotes = '';
+    this.latestDownloadUrl = '';
+
+    for (let i = 0; i < UPDATE_MANIFEST_URLS.length; i++) {
+      const req = http.createHttp();
+      try {
+        const resp = await req.request(UPDATE_MANIFEST_URLS[i], {
+          method: http.RequestMethod.GET,
+          connectTimeout: 8000,
+          readTimeout: 8000,
+          expectDataType: http.HttpDataType.STRING,
+        });
+        if (resp.responseCode >= 200 && resp.responseCode < 300 && typeof resp.result === 'string') {
+          const parsed: Object = JSON.parse(resp.result) as Object;
+          if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            const root = parsed as Record<string, Object>;
+            const sectionRaw = root['harmonyos'] ?? root['ohos'] ?? root['android'] ?? root;
+            const section = (sectionRaw !== null && typeof sectionRaw === 'object' && !Array.isArray(sectionRaw))
+              ? sectionRaw as Record<string, Object>
+              : root;
+            const rawVer = typeof section['version'] === 'string'
+              ? section['version'] as string
+              : (typeof root['version'] === 'string' ? root['version'] as string : '');
+            const cleanVer = rawVer.trim().replace(/^v/i, '');
+            const remoteCode = typeof section['code'] === 'number' ? section['code'] as number : 0;
+            const rawNotes = typeof section['notes'] === 'string'
+              ? section['notes'] as string
+              : (typeof root['notes'] === 'string' ? root['notes'] as string : '');
+            const rawUrl = typeof section['url'] === 'string'
+              ? section['url'] as string
+              : (typeof section['download_url'] === 'string'
+                ? section['download_url'] as string
+                : (typeof root['url'] === 'string' ? root['url'] as string : ''));
+            const hasNewer = (remoteCode > 0 && remoteCode > this.appVersionCode) ||
+              (cleanVer.length > 0 && compareSemver(cleanVer, this.appVersion) > 0);
+            if (hasNewer && cleanVer.length > 0) {
+              this.latestVersion = cleanVer;
+              this.latestNotes = rawNotes;
+              this.latestDownloadUrl = rawUrl;
+              this.updatePhase = 'available';
+            } else {
+              this.updatePhase = 'upToDate';
+            }
+            return;
+          }
+        }
+      } catch {
+        // Try next mirror URL.
+      } finally {
+        req.destroy();
+      }
+    }
+
+    this.updateError = this.strings.isEn ? 'Unable to reach update server' : '无法获取版本信息，请检查网络';
+    this.updatePhase = 'failed';
+  }
+
+  @Computed
+  get bottomInset(): number {
+    const removedHeight: number = this.rootHeightVp > 0 ? this.env.windowHeightVp - this.rootHeightVp : 0;
+    return Math.max(this.env.safeBottom, this.keyboardHeightVp - Math.max(0, removedHeight));
+  }
+
+  @Computed
+  get aboutSubtitle(): string {
+    const s: RcStrings = this.strings;
+    if (this.updatePhase === 'checking') {
+      return s.updChecking;
+    }
+    if (this.updatePhase === 'upToDate') {
+      return s.updUpToDate;
+    }
+    if (this.updatePhase === 'available') {
+      const firstLine: string = this.latestNotes.split('\n')[0].trim();
+      return firstLine.length > 0
+        ? `${s.updFoundPrefix}${this.latestVersion} · ${firstLine}`
+        : `${s.updFoundPrefix}${this.latestVersion}`;
+    }
+    if (this.updatePhase === 'failed') {
+      return `${s.updFailedPrefix}${this.updateError}`;
+    }
+    return `v${this.appVersion}`;
   }
 
   @Computed
@@ -528,7 +795,7 @@ export struct SettingsScreen {
     .width('100%')
     .padding({ top: this.env.safeTop })
     .backgroundColor(this.scrolled ? this.palette.navStuck : '#00000000')
-    .backdropBlur(this.scrolled ? 22 : 0)
+    .backdropBlur(this.scrolled ? Math.max(0, Math.round(scaleGlassBlurRadius(22, this.env.glassBlur))) : 0)
     .alignItems(HorizontalAlign.Center)
   }
 
@@ -988,27 +1255,68 @@ export struct SettingsScreen {
                   checked: this.store.easyTier.enabled,
                   darkOverlay: false,
                   onCheckedChange: async (enable: boolean) => {
+                    if (this.easyTierSaving) {
+                      return;
+                    }
                     const en: boolean = this.strings.isEn;
+                    const customPeers: string[] = parseCustomEasyTierPeers(this.easyTierCustomPeers);
+                    const peers: string[] = this.collectEasyTierPeers();
                     if (!enable) {
-                      const ok = await this.store.setEasyTier('', false);
-                      this.easyTierFormError = ok ? null : (en ? 'Could not pause EasyTier.' : '未能停用 EasyTier');
+                      this.easyTierSaving = true;
+                      try {
+                        const ok: boolean = await this.store.saveEasyTierRoom(
+                          this.easyTierName,
+                          this.easyTierPassword,
+                          peers,
+                          false,
+                        );
+                        if (!ok) {
+                          this.easyTierExpanded = true;
+                        }
+                        this.easyTierFormError = ok ? null : (en ? 'Could not turn off EasyTier.' : '无法停用 EasyTier。');
+                      } finally {
+                        this.easyTierSaving = false;
+                      }
                     } else if (this.easyTierName.trim().length === 0 || this.easyTierPassword.length === 0) {
                       this.easyTierExpanded = true;
                       this.easyTierFormError = en
-                        ? 'Enter room name and password, then tap Save.'
-                        : '请先填写房间名和密码，再点击保存';
+                        ? 'Enter room name and password, then tap Save & Apply.'
+                        : '请先填写房间名和密码，再点击保存并应用';
                     } else {
-                      const ok: boolean = await this.store.saveEasyTierRoom(
-                        this.easyTierName,
-                        this.easyTierPassword,
-                        this.collectEasyTierPeers(),
-                        true,
-                      );
-                      this.easyTierFormError = ok
-                        ? null
-                        : (en
-                          ? 'Could not save or apply the room. Check the room details.'
-                          : '无法保存或应用房间，请检查房间配置');
+                      const badPeer: string | null = firstInvalidEasyTierPeer(customPeers);
+                      if (badPeer !== null) {
+                        this.easyTierExpanded = true;
+                        const msg: string = this.invalidPeerMessage(badPeer);
+                        this.easyTierFormError = msg;
+                        this.easyTierCustomPeerError = msg;
+                      } else if (peers.length === 0) {
+                        this.easyTierExpanded = true;
+                        this.easyTierCustomPeerError = null;
+                        this.easyTierFormError = en
+                          ? 'Select at least one public peer or enter a custom peer.'
+                          : '请至少选择一个公共节点或填写自定义节点';
+                      } else {
+                        this.easyTierSaving = true;
+                        try {
+                          const ok: boolean = await this.store.saveEasyTierRoom(
+                            this.easyTierName,
+                            this.easyTierPassword,
+                            peers,
+                            true,
+                          );
+                          if (ok) {
+                            this.easyTierFormError = null;
+                            this.easyTierCustomPeerError = null;
+                          } else {
+                            this.easyTierExpanded = true;
+                            this.easyTierFormError = en
+                              ? 'Could not save or apply the room settings.'
+                              : '无法保存或应用房间设置';
+                          }
+                        } finally {
+                          this.easyTierSaving = false;
+                        }
+                      }
                     }
                   },
                   onHaptic: () => this.onHaptic(),
@@ -1184,24 +1492,60 @@ export struct SettingsScreen {
                 }
 
                 LiquidRowPillButton({
-                  text: this.strings.isEn ? 'Save' : '保存',
+                  text: this.easyTierSaving
+                    ? (this.strings.isEn ? 'Saving…' : '保存中…')
+                    : (this.strings.isEn ? 'Save & Apply' : '保存并应用'),
                   pillStyle: PillButtonStyle.Primary,
+                  isEnabled: !this.easyTierSaving,
                   onAction: async () => {
+                    if (this.easyTierSaving) {
+                      return;
+                    }
+                    const en: boolean = this.strings.isEn;
                     this.easyTierShowSaved = false;
-                    const ok: boolean = await this.store.saveEasyTierRoom(
-                      this.easyTierName,
-                      this.easyTierPassword,
-                      this.collectEasyTierPeers(),
-                      this.store.easyTier.enabled,
-                    );
-                    if (ok) {
-                      this.easyTierFormError = null;
-                      this.triggerEasyTierSavedBadge();
-                    } else {
-                      this.easyTierShowSaved = false;
-                      this.easyTierFormError = this.strings.isEn
-                        ? 'Could not save the room. Check the room details.'
-                        : '无法保存房间，请检查房间配置';
+                    const trimmedName: string = this.easyTierName.trim();
+                    const customPeers: string[] = parseCustomEasyTierPeers(this.easyTierCustomPeers);
+                    const badPeer: string | null = firstInvalidEasyTierPeer(customPeers);
+                    const peers: string[] = this.collectEasyTierPeers();
+                    if (trimmedName.length === 0 || this.easyTierPassword.length === 0) {
+                      this.easyTierFormError = en
+                        ? 'Enter room name and password.'
+                        : '请填写房间名和密码';
+                      return;
+                    }
+                    if (badPeer !== null) {
+                      const msg: string = this.invalidPeerMessage(badPeer);
+                      this.easyTierFormError = msg;
+                      this.easyTierCustomPeerError = msg;
+                      return;
+                    }
+                    if (peers.length === 0) {
+                      this.easyTierCustomPeerError = null;
+                      this.easyTierFormError = en
+                        ? 'Select at least one public peer or enter a custom peer.'
+                        : '请至少选择一个公共节点或填写自定义节点';
+                      return;
+                    }
+                    this.easyTierSaving = true;
+                    try {
+                      const ok: boolean = await this.store.saveEasyTierRoom(
+                        trimmedName,
+                        this.easyTierPassword,
+                        peers,
+                        true,
+                      );
+                      if (ok) {
+                        this.easyTierFormError = null;
+                        this.easyTierCustomPeerError = null;
+                        this.triggerEasyTierSavedBadge();
+                      } else {
+                        this.easyTierShowSaved = false;
+                        this.easyTierFormError = en
+                          ? 'Failed to save room settings.'
+                          : '保存房间设置失败';
+                      }
+                    } finally {
+                      this.easyTierSaving = false;
                     }
                   },
                   onHaptic: () => this.onHaptic(),
@@ -1297,15 +1641,63 @@ export struct SettingsScreen {
               .fontColor(this.palette.label)
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
-            Text(`v${this.appVersion}`)
+            Text(this.aboutSubtitle)
               .fontSize(12.5)
-              .fontColor(this.palette.label2)
+              .fontColor(this.updatePhase === 'failed' ? this.palette.redText : this.palette.label2)
               .lineHeight(17)
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
           }
           .alignItems(HorizontalAlign.Start)
           .layoutWeight(1)
+
+          if (this.updatePhase === 'idle') {
+            LiquidRowPillButton({
+              text: this.strings.updCheckBtn,
+              primary: false,
+              onAction: () => {
+                this.triggerUpdateCheck();
+              },
+              onHaptic: () => this.onHaptic(),
+            })
+          } else if (this.updatePhase === 'checking') {
+            LiquidRowPillButton({
+              text: this.strings.updCheckingBtn,
+              primary: false,
+              isEnabled: false,
+              onAction: () => {},
+              onHaptic: () => {},
+            })
+          } else if (this.updatePhase === 'upToDate') {
+            LiquidRowPillButton({
+              text: this.strings.updRecheckBtn,
+              primary: false,
+              onAction: () => {
+                this.triggerUpdateCheck();
+              },
+              onHaptic: () => this.onHaptic(),
+            })
+          } else if (this.updatePhase === 'available') {
+            LiquidRowPillButton({
+              text: this.strings.updNowBtn,
+              pillStyle: PillButtonStyle.Primary,
+              onAction: () => {
+                this.openExternalUrl(
+                  this.latestDownloadUrl.length > 0 ? this.latestDownloadUrl : RELEASES_FALLBACK_URL,
+                );
+              },
+              onHaptic: () => this.onHaptic(),
+            })
+          } else {
+            LiquidRowPillButton({
+              text: this.strings.retry,
+              primary: false,
+              onAction: () => {
+                this.triggerUpdateCheck();
+              },
+              onHaptic: () => this.onHaptic(),
+            })
+          }
         }
         .width('100%')
         .constraintSize({ minHeight: 64 })
@@ -1407,6 +1799,7 @@ export struct SettingsScreen {
         .width('92%')
         .constraintSize({ maxWidth: 420 })
         .padding(20)
+        .margin({ bottom: this.bottomInset })
         .borderRadius(24)
         .backgroundColor(this.palette.popBg)
         .border({ width: 1, color: this.palette.popBorder, radius: 24 })
@@ -1461,6 +1854,7 @@ export struct SettingsScreen {
                     this.easyTierSelectedPublic = defaultPublicPeerUrls();
                     this.easyTierCustomPeers = '';
                     this.easyTierFormError = null;
+                    this.easyTierCustomPeerError = null;
                   })
 
                 Stack({ alignContent: Alignment.Center }) {
@@ -1536,8 +1930,8 @@ export struct SettingsScreen {
               Column({ space: 8 }) {
                 Text(
                   this.strings.isEn
-                    ? 'Custom peers (optional, one per line or space-separated)'
-                    : '自定义节点（可选，每行或空格分隔）',
+                    ? 'Custom peers (optional, space/comma/semicolon/newline, tcp/udp/ws/wss/wg/quic)'
+                    : '自定义节点（可选，空格/逗号/分号/换行分隔，支持 tcp/udp/ws/wss/wg/quic）',
                 )
                   .fontSize(12.5)
                   .fontWeight(FontWeight.Medium)
@@ -1546,7 +1940,7 @@ export struct SettingsScreen {
 
                 TextArea({
                   text: this.easyTierCustomPeers,
-                  placeholder: 'tcp://your-node.example:11010',
+                  placeholder: 'tcp://node.example:11010\nwss://node.example:11011/ws',
                 })
                   .fontSize(12.5)
                   .fontFamily('monospace')
@@ -1561,7 +1955,16 @@ export struct SettingsScreen {
                   .onChange((val: string) => {
                     this.easyTierCustomPeers = val;
                     this.easyTierFormError = null;
+                    this.easyTierCustomPeerError = null;
                   })
+
+                if (this.easyTierCustomPeerError !== null) {
+                  Text(this.easyTierCustomPeerError)
+                    .fontSize(12)
+                    .fontColor(this.palette.redText)
+                    .lineHeight(16)
+                    .width('100%')
+                }
               }
               .width('100%')
               .alignItems(HorizontalAlign.Start)
@@ -1595,13 +1998,23 @@ export struct SettingsScreen {
                 text: this.strings.isEn ? 'Done' : '完成',
                 primary: true,
                 onAction: () => {
+                  const badPeer: string | null = firstInvalidEasyTierPeer(
+                    parseCustomEasyTierPeers(this.easyTierCustomPeers),
+                  );
+                  if (badPeer !== null) {
+                    const msg: string = this.invalidPeerMessage(badPeer);
+                    this.easyTierCustomPeerError = msg;
+                    this.easyTierFormError = msg;
+                    return;
+                  }
+                  this.easyTierCustomPeerError = null;
                   this.easyTierAdvancedOpen = false;
                 },
                 onHaptic: () => this.onHaptic(),
               })
             }
             .width('100%')
-            .padding({ left: 20, right: 20, top: 6, bottom: this.env.safeBottom + 20 })
+            .padding({ left: 20, right: 20, top: 6, bottom: this.bottomInset + 20 })
           }
           .scrollBar(BarState.Off)
           .constraintSize({ maxHeight: Math.max(320, this.env.windowHeightVp * 0.78) })
@@ -1609,8 +2022,10 @@ export struct SettingsScreen {
         .width('100%')
         .constraintSize({ maxWidth: 640 })
         .backgroundColor(this.palette.sheetBg)
+        .backdropBlur(Math.max(0, Math.round(scaleGlassBlurRadius(26, this.env.glassBlur))))
         .borderRadius({ topLeft: 28, topRight: 28 })
         .border({ width: 0.75, color: this.palette.sheetBorder, radius: { topLeft: 28, topRight: 28 } })
+        .clip(true)
         .onClick(() => {})
       }
       .width('100%')
@@ -1723,5 +2138,11 @@ export struct SettingsScreen {
     .width('100%')
     .height('100%')
     .backgroundColor(this.palette.bg)
+    .onAreaChange((_old: Area, area: Area) => {
+      const h: number = typeof area.height === 'number' ? area.height : 0;
+      if (h > 0) {
+        this.rootHeightVp = h;
+      }
+    })
   }
 }

@@ -107,5 +107,6 @@ final class AndroidSyncParityTests: XCTestCase {
         XCTAssertTrue(AppLanguage.en.resolvedIsEnglish(preferredLanguages: ["zh-Hans-CN"]))
         XCTAssertTrue(AppLanguage.system.resolvedIsEnglish(preferredLanguages: ["en-SG", "zh-Hans"]))
         XCTAssertFalse(AppLanguage.system.resolvedIsEnglish(preferredLanguages: ["zh-Hans-SG", "en-SG"]))
+        XCTAssertTrue(AppLanguage.system.resolvedIsEnglish(preferredLanguages: ["fr-FR"]))
     }
 }

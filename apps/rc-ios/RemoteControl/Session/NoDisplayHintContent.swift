@@ -7,28 +7,28 @@ struct NoDisplayHintContent: View {
     var body: some View {
         VStack(spacing: 8) {
             if model.hostMac && model.vdriverStatus != .installed {
-                Text("对方的 Mac 没有可用显示器")
+                Text(model.tr("对方的 Mac 没有可用显示器", "No display available on the Mac"))
                 if model.vdriverStatus == .failed && !model.vdriverError.isEmpty {
                     Text(model.vdriverError)
                         .foregroundStyle(.white.opacity(0.7))
                 } else {
-                    Text("打开 MacBook 的屏幕或接上显示器后，画面会自动恢复")
+                    Text(MobileUiStrings.displayVdNoDisplayMacHint(isChinese: !model.isEnglish))
                         .foregroundStyle(.white.opacity(0.7))
                 }
             } else {
                 switch model.vdriverStatus {
                 case .notInstalled:
-                    Text("对方没有可用显示器，且未安装虚拟屏驱动")
-                    driverButton("远程安装")
+                    Text(MobileUiStrings.displayVdNoDriverTitle(isChinese: !model.isEnglish))
+                    driverButton(MobileUiStrings.displayVdInstallDriverBtn(isChinese: !model.isEnglish))
                 case .installing:
                     ProgressView().tint(.white)
-                    Text("正在对方电脑上安装虚拟屏驱动…")
+                    Text(MobileUiStrings.displayVdInstallingDriver(isChinese: !model.isEnglish))
                 case .failed:
-                    Text(model.vdriverError.isEmpty ? "虚拟屏驱动安装失败" : "安装失败：\(model.vdriverError)")
-                    driverButton("重试安装")
+                    Text(model.vdriverError.isEmpty ? MobileUiStrings.displayVdDriverFailed(isChinese: !model.isEnglish) : model.tr("安装失败：", "Installation failed: ") + model.vdriverError)
+                    driverButton(model.tr("重试安装", "Retry Installation"))
                 case .installed:
-                    Text("对方没有可用显示器")
-                    Button("新建虚拟屏", action: model.openCreateVirtualDisplay)
+                    Text(MobileUiStrings.displayVdNoDisplayTitle(isChinese: !model.isEnglish))
+                    Button(MobileUiStrings.displayCreateVirtualDisplay(isChinese: !model.isEnglish), action: model.openCreateVirtualDisplay)
                         .glassButtonStyle(prominent: true)
                         .disabled(!model.canOpenVirtualDisplay)
                 }
@@ -43,7 +43,7 @@ struct NoDisplayHintContent: View {
         .environment(\.colorScheme, .dark)
     }
 
-    private func driverButton(_ title: LocalizedStringKey) -> some View {
+    private func driverButton(_ title: String) -> some View {
         Button(title, action: model.installVirtualDisplayDriver)
             .glassButtonStyle(prominent: true)
             .disabled(!model.canOpenVirtualDisplay)

@@ -11,19 +11,23 @@ struct HubLayoutResult: Equatable {
 }
 
 enum HubLayout {
-    static let gap: CGFloat = 12
-    static let cardGap: CGFloat = 14
-    static let cardMinW: CGFloat = 150
-    static let cardMaxW: CGFloat = 240
-    static let sideListMinW: CGFloat = 310
-    static let tvMaxFraction: CGFloat = 0.66
+    static let gap: CGFloat = MobileUiTokens.HubLayout.gap
+    static let cardGap: CGFloat = MobileUiTokens.HubLayout.cardGap
+    static let cardMinW: CGFloat = MobileUiTokens.HubLayout.cardMinW
+    static let cardMaxW: CGFloat = MobileUiTokens.HubLayout.cardMaxW
+    static let sideListMinW: CGFloat = MobileUiTokens.HubLayout.sideListMinW
+    static let tvMaxFraction: CGFloat = MobileUiTokens.HubLayout.tvMaxFraction
+    /// Outer corner radius of the hub desktop preview ("TV"), matching Android `HUB_TV_RADIUS`.
+    static let tvRadius: CGFloat = 14
     /// Side by side wins when its picture is at least this share of the stacked one's.
-    static let sideBias: CGFloat = 0.9
-    /// Room the floating dock needs below the last visible card row.
-    static let dockRoom: CGFloat = 68
+    static let sideBias: CGFloat = MobileUiTokens.HubLayout.sideBias
+    /// Room the floating dock needs below the TV (side-by-side) or cards (stacked).
+    static let dockRoom: CGFloat = MobileUiTokens.HubLayout.dockRoom
 
     /// Height of a window card: a full-bleed 16:10.8 thumbnail.
-    static func cardHeight(_ cardW: CGFloat) -> CGFloat { cardW * 10.8 / 16 }
+    static func cardHeight(_ cardW: CGFloat) -> CGFloat {
+        cardW * MobileUiTokens.HubLayout.cardAspectHeight / MobileUiTokens.HubLayout.cardAspectWidth
+    }
 
     /// Cards stay between `cardMinW` and `cardMaxW` wide; up to 4 columns, 5 on very wide screens.
     static func columns(for listW: CGFloat) -> Int {
@@ -53,14 +57,19 @@ enum HubLayout {
         let ratio: CGFloat = (pcRatio.isFinite && pcRatio > 0.1) ? pcRatio : 16.0 / 9.0
         let aw = max(w, 1)
         let ah = max(h, 1)
+        let sideAvailH = max(ah - dockRoom, 1)
 
-        // Side by side: the card column always fits two cards.
-        let listMin = max(sideListMinW, 2 * cardMinW + cardGap)
-        let sideW = max(min(ah * ratio, aw - gap - listMin), 0)
+        // Side by side: the card column always fits two balanced cards.
+        let listMin = max(
+            sideListMinW,
+            2 * cardMinW + cardGap,
+            min(370, (aw * 0.34).rounded())
+        )
+        let sideW = max(min(sideAvailH * ratio, aw - gap - listMin), 0)
         let sideArea = sideW * (sideW / ratio)
 
-        // Stacked: TV full width, at most tvMaxFraction of the height, and one whole row of
-        // cards (at their real size) plus the dock must stay visible below it.
+        // Stacked: TV full width (or centered if narrower), at most tvMaxFraction of the height,
+        // and one whole row of cards (at their real size) plus the dock must stay visible below it.
         let topCols = max(columns(for: aw), 2)
         let minRow = cardHeight(cardW(aw, topCols)) + dockRoom
         let topH = max(min(aw / ratio, ah * tvMaxFraction, ah - gap - minRow), 0)
@@ -68,13 +77,13 @@ enum HubLayout {
 
         let side = forceSide ?? (sideArea >= sideBias * topArea && sideW > 0)
         if side {
-            let tvW = max(0, min(max(sideW, aw * 0.35), aw - gap - cardMinW))
+            let tvW = min(max(sideW, aw * 0.35), max(aw - gap - listMin, aw * 0.35))
             // The frame hugs the picture: a narrower column makes the frame shorter instead
             // of leaving empty strips above and below.
-            let tvH = min(ah, tvW / ratio)
+            let tvH = min(sideAvailH, tvW / ratio)
             // Centred in the space above the floating dock.
-            let tvY = max((ah - dockRoom - tvH) * 0.5, 0)
-            let list = CGRect(x: tvW + gap, y: 0, width: max(0, aw - tvW - gap), height: ah)
+            let tvY = max((sideAvailH - tvH) * 0.5, 0)
+            let list = CGRect(x: tvW + gap, y: 0, width: max(aw - tvW - gap, 1), height: ah)
             return HubLayoutResult(
                 sideBySide: true,
                 tv: CGRect(x: 0, y: tvY, width: tvW, height: tvH),
@@ -83,11 +92,13 @@ enum HubLayout {
             )
         }
         // Never taller than the picture, so no empty strips above and below it.
-        let tvH = min(max(topH, 60), ah)
-        let list = CGRect(x: 0, y: tvH + gap, width: aw, height: max(0, ah - tvH - gap))
+        let tvH = max(topH, 60)
+        let tvW = min(aw, tvH * ratio)
+        let tvX = max((aw - tvW) * 0.5, 0)
+        let list = CGRect(x: 0, y: tvH + gap, width: aw, height: max(ah - tvH - gap, 1))
         return HubLayoutResult(
             sideBySide: false,
-            tv: CGRect(x: 0, y: 0, width: aw, height: tvH),
+            tv: CGRect(x: tvX, y: 0, width: tvW, height: tvH),
             list: list,
             columns: topCols
         )
@@ -111,7 +122,7 @@ struct HubStageFit: Equatable {
         fh: CGFloat,
         pw: Int,
         ph: Int,
-        outerR: CGFloat
+        outerR: CGFloat = HubLayout.tvRadius
     ) -> HubStageFit {
         guard fw > 1, fh > 1 else {
             return HubStageFit(
@@ -124,8 +135,10 @@ struct HubStageFit: Equatable {
         }
         let pRatio: CGFloat = (pw > 0 && ph > 0) ? (CGFloat(pw) / CGFloat(ph)) : (fw / fh)
         let fRatio = fw / fh
-        let mismatch = abs(pRatio - fRatio) / max(fRatio, 0.01) > 0.04
-        let pad: CGFloat = mismatch ? min(max(min(fw, fh) * 0.028, 7), 11) : 0
+        let mismatch = max(fRatio / pRatio, pRatio / fRatio) - 1 > MobileUiTokens.HubLayout.stageMismatchThreshold
+        let pad: CGFloat = mismatch
+            ? min(max((min(fw, fh) * MobileUiTokens.HubLayout.stagePadRatio).rounded(), MobileUiTokens.HubLayout.stagePadMin), MobileUiTokens.HubLayout.stagePadMax)
+            : 0
         let availW = max(fw - 2 * pad, 1)
         let availH = max(fh - 2 * pad, 1)
         let vw: CGFloat
@@ -142,7 +155,9 @@ struct HubStageFit: Equatable {
         }
         let ox = (fw - vw) * 0.5
         let oy = (fh - vh) * 0.5
-        let innerR: CGFloat = mismatch ? min(max(outerR - pad * 0.55, 5), 10) : outerR
+        let innerR: CGFloat = mismatch
+            ? min(max(min(outerR - pad * 0.38, min(vw, vh) * 0.12).rounded(), MobileUiTokens.HubLayout.stageInnerRadiusMin), MobileUiTokens.HubLayout.stageInnerRadiusMax)
+            : outerR
         return HubStageFit(
             rect: CGRect(x: ox, y: oy, width: vw, height: vh),
             innerR: innerR,

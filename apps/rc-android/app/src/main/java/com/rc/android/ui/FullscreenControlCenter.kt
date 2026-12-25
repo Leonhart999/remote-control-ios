@@ -160,6 +160,7 @@ import com.rc.android.model.TouchMode
 import com.rc.android.model.VDISP_KIND_PERSISTENT
 import com.rc.android.model.VDRIVER_INSTALLED
 import com.rc.android.state.FileTransferSnapshot
+import com.rc.android.ui.MobileUiTokens.ControlCenter as CcLayout
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -496,14 +497,9 @@ internal fun FullscreenControlCenterPopover(
         } else {
             minOf(effectiveW, 420.dp).coerceAtLeast(260.dp)
         }
-        val dualTargetHeight = minOf(
-            effectiveH,
-            if (isTablet) 408.dp else 368.dp,
-        )
-        val singleMaxHeight = minOf(
-            effectiveH,
-            680.dp,
-        )
+        val dualMaxHeight = minOf(effectiveH, CcLayout.dualMaxHeight)
+        val singleMaxHeight = minOf(effectiveH, CcLayout.singleMaxHeight)
+        val isDualSubpage = isDual && menuPage != ControlCenterPage.Root
 
         val sheetCorner = when {
             isTablet -> 30.dp
@@ -542,21 +538,19 @@ internal fun FullscreenControlCenterPopover(
                 .padding(slotPadding),
             contentAlignment = Alignment.Center,
         ) {
-            val sizeModifier = if (isDual) {
-                Modifier
-                    .width(sheetWidth)
-                    .height(dualTargetHeight)
+            val heightModifier = if (isDualSubpage) {
+                Modifier.height(dualMaxHeight)
             } else {
-                Modifier
-                    .width(sheetWidth)
-                    .heightIn(max = singleMaxHeight)
+                Modifier.heightIn(max = if (isDual) dualMaxHeight else singleMaxHeight)
             }
 
             Box(
-                modifier = sizeModifier
+                modifier = Modifier
+                    .width(sheetWidth)
                     .animateContentSize(
                         animationSpec = spring(dampingRatio = 0.82f, stiffness = 420f),
                     )
+                    .then(heightModifier)
                     .shadow(
                         elevation = 24.dp,
                         shape = sheetShape,
@@ -583,7 +577,7 @@ internal fun FullscreenControlCenterPopover(
 
                 // Content host
                 Box(
-                    modifier = (if (isDual) Modifier.fillMaxSize() else Modifier.fillMaxWidth())
+                    modifier = (if (isDualSubpage) Modifier.fillMaxSize() else Modifier.fillMaxWidth())
                         .padding(
                             start = sheetPadH,
                             top = sheetPadTop,
@@ -892,13 +886,13 @@ private fun ControlCenterRootPage(
     }
 
     val pageGap = when {
-        isTablet -> 13.dp
-        isNarrow -> 9.dp
-        else -> 11.dp
+        isTablet -> CcLayout.pageGapTablet
+        isNarrow -> CcLayout.pageGapNarrow
+        else -> CcLayout.pageGap
     }
 
     Column(
-        modifier = if (isDual) Modifier.fillMaxSize() else Modifier.fillMaxWidth(),
+        modifier = Modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(pageGap),
     ) {
         ControlCenterTopBar(
@@ -933,11 +927,23 @@ private fun ControlCenterRootPage(
         val leftColumn: @Composable (Modifier) -> Unit = { colModifier ->
             Column(
                 modifier = colModifier,
-                verticalArrangement = Arrangement.spacedBy(if (isTablet) 12.dp else if (isDual) 11.dp else 10.dp),
+                verticalArrangement = Arrangement.spacedBy(
+                    when {
+                        isTablet -> CcLayout.pillsToAudioGapTablet
+                        isDual -> CcLayout.pillsToAudioGapDual
+                        else -> CcLayout.pillsToAudioGap
+                    },
+                ),
             ) {
                 Column(
                     modifier = Modifier.fillMaxWidth(),
-                    verticalArrangement = Arrangement.spacedBy(if (isTablet) 14.dp else if (isDual) 13.dp else 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(
+                        when {
+                            isTablet -> CcLayout.orbToPillsGapTablet
+                            isDual -> CcLayout.orbToPillsGapDual
+                            else -> CcLayout.orbToPillsGap
+                        },
+                    ),
                 ) {
                     ControlCenterOrbRow(
                         state = state,
@@ -966,14 +972,13 @@ private fun ControlCenterRootPage(
 
                 ControlCenterAudioCard(
                     audio = state.audio,
-                    isDual = isDual,
                     isTablet = isTablet,
                     onToggleHostAudioMute = onToggleHostAudioMute,
                     onSetHostAudioVolume = onSetHostAudioVolume,
                     onToggleAudioEnabled = onToggleAudioEnabled,
                     onSetAudioVolume = onSetAudioVolume,
                     onOpenAudioSettings = { onNavigate(ControlCenterPage.Audio) },
-                    modifier = if (isDual) Modifier.fillMaxWidth().weight(1f) else Modifier.fillMaxWidth(),
+                    modifier = Modifier.fillMaxWidth(),
                 )
             }
         }
@@ -981,16 +986,15 @@ private fun ControlCenterRootPage(
         val rightColumn: @Composable (Modifier) -> Unit = { colModifier ->
             Column(
                 modifier = colModifier,
-                verticalArrangement = Arrangement.spacedBy(if (isTablet) 11.dp else 10.dp),
+                verticalArrangement = Arrangement.spacedBy(if (isTablet) CcLayout.cardGapTablet else CcLayout.cardGap),
             ) {
                 ControlCenterUnifiedNavCard(
                     state = state,
-                    isDual = isDual,
                     isNarrow = isNarrow,
                     qualitySummary = qualitySummary,
                     morphOrderCount = morphOrderCount,
                     onNavigate = onNavigate,
-                    modifier = if (isDual) Modifier.fillMaxWidth().weight(1f) else Modifier.fillMaxWidth(),
+                    modifier = Modifier.fillMaxWidth(),
                 )
 
                 ControlCenterFileTransferCard(
@@ -1009,12 +1013,12 @@ private fun ControlCenterRootPage(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .weight(1f),
-                horizontalArrangement = Arrangement.spacedBy(if (isTablet) 18.dp else 16.dp),
+                    .verticalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(if (isTablet) CcLayout.columnGapTablet else CcLayout.columnGap),
                 verticalAlignment = Alignment.Top,
             ) {
-                leftColumn(Modifier.weight(48f).fillMaxHeight())
-                rightColumn(Modifier.weight(52f).fillMaxHeight())
+                leftColumn(Modifier.weight(48f))
+                rightColumn(Modifier.weight(52f))
             }
         } else {
             Column(
@@ -1322,9 +1326,9 @@ private fun ControlCenterOrbRow(
 ) {
     val s = RcL10n.current
     val orbSize = when {
-        isTablet -> 46.dp
-        isNarrow -> 40.dp
-        else -> 44.dp
+        isTablet -> CcLayout.orbSizeTablet
+        isNarrow -> CcLayout.orbSizeNarrow
+        else -> CcLayout.orbSize
     }
     val privacyChecked = state.pendingPrivacy ?: state.privacyScreen
     val canTogglePrivacy = state.sessionPhase == SessionPhase.Connected &&
@@ -1336,7 +1340,7 @@ private fun ControlCenterOrbRow(
 
     Row(
         modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(2.dp),
+        horizontalArrangement = Arrangement.spacedBy(CcLayout.orbGap),
         verticalAlignment = Alignment.Top,
     ) {
         OrbToggleItem(
@@ -1367,7 +1371,7 @@ private fun ControlCenterOrbRow(
         )
         OrbToggleItem(
             icon = Icons.Rounded.ContentPaste,
-            label = if (s.isEn) "Clipboard" else "剪贴板同步",
+            label = MobileUiStrings.sessionCcClipboard(!s.isEn),
             active = state.clipboardSyncEnabled,
             enabled = true,
             orbSize = orbSize,
@@ -1377,7 +1381,7 @@ private fun ControlCenterOrbRow(
         )
         OrbToggleItem(
             icon = Icons.Rounded.TouchApp,
-            label = if (s.isEn) "Multi-Touch" else "原生多点触控",
+            label = MobileUiStrings.sessionCcNativeTouch(!s.isEn),
             active = nativeChecked,
             enabled = canUseNativeTouch,
             orbSize = orbSize,
@@ -1453,7 +1457,7 @@ private fun OrbToggleItem(
                 imageVector = icon,
                 contentDescription = label,
                 tint = iconTint,
-                modifier = Modifier.size(if (isNarrow) 16.dp else 18.dp),
+                modifier = Modifier.size(if (isNarrow) CcLayout.orbIconSizeNarrow else CcLayout.orbIconSize),
             )
         }
         Text(
@@ -1490,13 +1494,13 @@ private fun ControlCenterSplitPills(
 ) {
     val s = RcL10n.current
     val pillH = when {
-        isTablet -> 52.dp
-        isNarrow -> 46.dp
-        else -> 50.dp
+        isTablet -> CcLayout.splitPillHeightTablet
+        isNarrow -> CcLayout.splitPillHeightNarrow
+        else -> CcLayout.splitPillHeight
     }
     Row(
         modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        horizontalArrangement = Arrangement.spacedBy(CcLayout.splitPillGap),
     ) {
         if (!state.hostMac) {
             SplitTogglePill(
@@ -1646,7 +1650,6 @@ private fun SplitTogglePill(
 @Composable
 private fun ControlCenterAudioCard(
     audio: AudioState,
-    isDual: Boolean,
     isTablet: Boolean,
     onToggleHostAudioMute: () -> Unit,
     onSetHostAudioVolume: (Int, Boolean) -> Unit,
@@ -1657,7 +1660,7 @@ private fun ControlCenterAudioCard(
 ) {
     val s = RcL10n.current
     val cardShape = RoundedCornerShape(24.dp)
-    val sliderH = if (isTablet) 36.dp else 34.dp
+    val sliderH = if (isTablet) CcLayout.sliderHeightTablet else CcLayout.sliderHeight
 
     Column(
         modifier = modifier
@@ -1670,7 +1673,7 @@ private fun ControlCenterAudioCard(
                 end = if (isTablet) 16.dp else 15.dp,
                 bottom = if (isTablet) 15.dp else 14.dp,
             ),
-        verticalArrangement = if (isDual) Arrangement.SpaceBetween else Arrangement.spacedBy(9.dp),
+        verticalArrangement = Arrangement.spacedBy(CcLayout.audioCardGap),
     ) {
         Row(
             modifier = Modifier
@@ -1962,7 +1965,6 @@ private fun LiquidCapsuleSlider(
 @Composable
 private fun ControlCenterUnifiedNavCard(
     state: RcUiState,
-    isDual: Boolean,
     isNarrow: Boolean,
     qualitySummary: String,
     morphOrderCount: Int,
@@ -1978,7 +1980,7 @@ private fun ControlCenterUnifiedNavCard(
             .background(CcGlassCardBrush)
             .border(0.9.dp, CcGlassRimBrush, cardShape),
     ) {
-        val rowMod = if (isDual) Modifier.fillMaxWidth().weight(1f) else Modifier.fillMaxWidth().heightIn(min = 40.dp)
+        val rowMod = Modifier.fillMaxWidth().heightIn(min = CcLayout.navRowMinHeight)
         UnifiedNavRow(
             icon = Icons.Rounded.Tune,
             title = s.fsNavQualityTitle,
@@ -2039,7 +2041,10 @@ private fun NavHairline(isNarrow: Boolean = false) {
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(start = if (isNarrow) 44.dp else 50.dp, end = if (isNarrow) 11.dp else 16.dp)
+            .padding(
+                start = if (isNarrow) CcLayout.navHairlineStartNarrow else CcLayout.navHairlineStart,
+                end = if (isNarrow) CcLayout.navHairlineEndNarrow else CcLayout.navHairlineEnd,
+            )
             .height(0.5.dp)
             .background(CcHairline),
     )
@@ -2057,13 +2062,13 @@ private fun UnifiedNavRow(
     Row(
         modifier = modifier
             .liquidPress(pressedScale = 0.985f, onClick = onClick)
-            .padding(horizontal = if (isNarrow) 11.dp else 14.dp),
+            .padding(horizontal = if (isNarrow) CcLayout.navRowPadHNarrow else CcLayout.navRowPadH),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(if (isNarrow) 8.dp else 10.dp),
+        horizontalArrangement = Arrangement.spacedBy(if (isNarrow) CcLayout.navItemGapNarrow else CcLayout.navItemGap),
     ) {
         Box(
             modifier = Modifier
-                .size(if (isNarrow) 26.dp else 28.dp)
+                .size(if (isNarrow) CcLayout.navIconBgSizeNarrow else CcLayout.navIconBgSize)
                 .clip(CircleShape)
                 .background(Color(0x19FFFFFF)),
             contentAlignment = Alignment.Center,
@@ -2072,7 +2077,7 @@ private fun UnifiedNavRow(
                 imageVector = icon,
                 contentDescription = null,
                 tint = Color(0xF0FFFFFF),
-                modifier = Modifier.size(15.dp),
+                modifier = Modifier.size(CcLayout.navIconSize),
             )
         }
         Text(
@@ -2166,7 +2171,7 @@ private fun ControlCenterFileTransferCard(
             verticalArrangement = Arrangement.spacedBy(1.5.dp),
         ) {
             Text(
-                text = s.fileSend,
+                text = MobileUiStrings.sessionCcFiles(!s.isEn),
                 color = CcText1,
                 fontSize = 12.5.sp,
                 lineHeight = 15.sp,
@@ -2393,7 +2398,7 @@ private fun ControlCenterFilesPage(
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         P2SubHeader(
-            title = s.fileSend,
+            title = MobileUiStrings.sessionCcFiles(!s.isEn),
             onBack = onBack,
             onClose = onClose,
             headerAction = {
@@ -3119,6 +3124,12 @@ private fun ControlCenterDisplayPage(
     }
 }
 
+internal fun controlCenterBitrateText(kbps: Int): String = when {
+    kbps <= 0 -> "—"
+    kbps < 1000 -> "$kbps kbps"
+    else -> String.format(java.util.Locale.US, "%.1f Mbps", kbps / 1000f)
+}
+
 @Composable
 private fun ControlCenterQualityPage(
     state: RcUiState,
@@ -3259,11 +3270,7 @@ private fun ControlCenterQualityPage(
                     val activeMon = state.monitors.getOrNull(state.currentMonitorIndex)
                     val resText = if (activeMon != null) "${activeMon.width}×${activeMon.height}" else "—"
                     val stats = liveStats.value
-                    val mbpsText = if (stats.kbps > 0) {
-                        String.format(java.util.Locale.US, "%.1f Mbps", stats.kbps / 1000f)
-                    } else {
-                        "—"
-                    }
+                    val bitrateText = controlCenterBitrateText(stats.kbps)
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -3273,9 +3280,9 @@ private fun ControlCenterQualityPage(
                     ) {
                         Text(
                             text = if (s.isEn) {
-                                "Stream: $resText · ${stats.fps} fps · $mbpsText\nDecode: Auto hardware fallback"
+                                "Stream: $resText · ${stats.fps} fps · $bitrateText\nDecode: Auto hardware fallback"
                             } else {
-                                "当前流：$resText · ${stats.fps} fps · $mbpsText\n解码：硬件自动降级（不支持手动切换）"
+                                "当前流：$resText · ${stats.fps} fps · $bitrateText\n解码：硬件自动降级（不支持手动切换）"
                             },
                             color = CcText3,
                             fontSize = 10.5.sp,

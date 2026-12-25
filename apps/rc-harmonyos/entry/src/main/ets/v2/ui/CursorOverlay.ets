@@ -150,6 +150,50 @@ export struct CursorOverlay {
   }
 
   @Computed
+  get primaryTranslateX(): number {
+    const pos: Offset | null = this.screenPos;
+    const rect: CursorOverlayRect | null = this.primaryGlyphRect;
+    if (pos === null || rect === null) {
+      return 0;
+    }
+    const rawW: number = Math.max(this.cursorStore.glyphRawWidth, 1);
+    return pos.x - this.cursorStore.hotspotX * (rect.drawW / rawW);
+  }
+
+  @Computed
+  get primaryTranslateY(): number {
+    const pos: Offset | null = this.screenPos;
+    const rect: CursorOverlayRect | null = this.primaryGlyphRect;
+    if (pos === null || rect === null) {
+      return 0;
+    }
+    const rawH: number = Math.max(this.cursorStore.glyphRawHeight, 1);
+    return pos.y - this.cursorStore.hotspotY * (rect.drawH / rawH);
+  }
+
+  @Computed
+  get arrowTranslateX(): number {
+    const pos: Offset | null = this.screenPos;
+    const rect: CursorOverlayRect | null = this.arrowGlyphRect;
+    if (pos === null || rect === null) {
+      return 0;
+    }
+    const rawW: number = Math.max(this.cursorStore.arrowRawWidth, 1);
+    return pos.x - this.cursorStore.arrowHotX * (rect.drawW / rawW);
+  }
+
+  @Computed
+  get arrowTranslateY(): number {
+    const pos: Offset | null = this.screenPos;
+    const rect: CursorOverlayRect | null = this.arrowGlyphRect;
+    if (pos === null || rect === null) {
+      return 0;
+    }
+    const rawH: number = Math.max(this.cursorStore.arrowRawHeight, 1);
+    return pos.y - this.cursorStore.arrowHotY * (rect.drawH / rawH);
+  }
+
+  @Computed
   get vectorCursorScale(): number {
     return Math.max(17 * this.hostToScreen, MIN_CURSOR_BOX_DP * 0.6) / 1.12;
   }
@@ -190,7 +234,7 @@ export struct CursorOverlay {
             .interpolation(ImageInterpolation.High)
             .draggable(false)
             .hitTestBehavior(HitTestMode.None)
-            .translate({ x: this.primaryGlyphRect.offX, y: this.primaryGlyphRect.offY })
+            .translate({ x: this.primaryTranslateX, y: this.primaryTranslateY })
         } else if (this.useArrowGlyph && this.arrowGlyphRect !== null && this.cursorStore.arrowPixelMap !== null) {
           Image(this.cursorStore.arrowPixelMap)
             .width(this.arrowGlyphRect.drawW)
@@ -199,7 +243,7 @@ export struct CursorOverlay {
             .interpolation(ImageInterpolation.High)
             .draggable(false)
             .hitTestBehavior(HitTestMode.None)
-            .translate({ x: this.arrowGlyphRect.offX, y: this.arrowGlyphRect.offY })
+            .translate({ x: this.arrowTranslateX, y: this.arrowTranslateY })
         } else {
           Stack({ alignContent: Alignment.TopStart }) {
             Polygon({ width: this.vectorBoxW, height: this.vectorBoxH })
@@ -209,10 +253,12 @@ export struct CursorOverlay {
               .strokeWidth(VECTOR_STROKE_VP)
               .strokeLineJoin(LineJoinStyle.Round)
               .antiAlias(true)
+              .hitTestBehavior(HitTestMode.None)
             Polygon({ width: this.vectorBoxW, height: this.vectorBoxH })
               .points(this.vectorArrowPoints)
               .fill('#FFFFFFFF')
               .antiAlias(true)
+              .hitTestBehavior(HitTestMode.None)
           }
           .width(this.vectorBoxW)
           .height(this.vectorBoxH)

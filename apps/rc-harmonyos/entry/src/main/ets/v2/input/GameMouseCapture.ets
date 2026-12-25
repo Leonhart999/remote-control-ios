@@ -1,3 +1,5 @@
+import { deviceInfo } from '@kit.BasicServicesKit';
+import { inputDevice } from '@kit.InputKit';
 import { AppLayer, SessionPhase } from '../model/Models';
 import {
   AutoGameMouseAction,
@@ -10,6 +12,9 @@ import {
   MouseDeltas,
 } from './MouseMath';
 
+const API_LEVEL_IS_VIRTUAL: number = 23;
+const CAPTURE_DENY_TIMEOUT_MS: number = 1000;
+
 export interface GameMouseCaptureCallbacks {
   getLayer: () => AppLayer;
   getSessionPhase: () => SessionPhase;
@@ -19,14 +24,17 @@ export interface GameMouseCaptureCallbacks {
   sendWheel: (delta: number, horizontal: boolean) => void;
   hideHostCursor: () => void;
   onStateChanged?: (armed: boolean, granted: boolean, manual: boolean, absoluteFallback: boolean) => void;
+  requestPointerLock?: () => boolean;
+  releasePointerLock?: () => void;
+  hasPointerLock?: () => boolean;
 }
 
 /**
  * Window-scoped relative game-mouse capture state machine.
  *
- * Native cursor-lock N-API binding is not yet exported in `libentry.so`, so
- * [requestCapture] cleanly reports unavailable and remains uncaptured while
- * preserving the full capture policy, fallback cursor, and delta pipeline.
+ * Supports both host-driven auto-capture (external mouse) and manual opt-in when
+ * a platform/native pointer-lock hook is wired via [GameMouseCaptureCallbacks.requestPointerLock].
+ * When no pointer-lock hook is available, cleanly denies and keeps absolute fallback usable.
  */
 export class GameMouseCapture {
   private readonly callbacks: GameMouseCaptureCallbacks;
@@ -34,9 +42,11 @@ export class GameMouseCapture {
   private readonly motion: MouseDeltas;
   private readonly autoPolicy: AutoGameMousePolicy = new AutoGameMousePolicy();
 
+  private hostAttached: boolean = true;
   private _armed: boolean = false;
   private _granted: boolean = false;
   private onDenied: (() => void) | null = null;
+  private denyTimerId: number | null = null;
 
   constructor(callbacks: GameMouseCaptureCallbacks, externalMouseState?: ExternalMouseState) {
     this.callbacks = callbacks;
@@ -46,8 +56,10 @@ export class GameMouseCapture {
     });
   }
 
-  /** Native cursor-lock N-API binding is not yet exported in `libentry.so`. */
-  readonly supported: boolean = false;
+  /** True when a platform/native pointer-lock binding is wired. */
+  get supported(): boolean {
+    return this.callbacks.requestPointerLock !== undefined;
+  }
 
   get armed(): boolean {
     return this._armed;
@@ -65,9 +77,25 @@ export class GameMouseCapture {
     return this.autoPolicy.suppressed;
   }
 
+  attachHost(): void {
+    if (this.hostAttached) {
+      return;
+    }
+    this.releaseTransient();
+    this.hostAttached = true;
+  }
+
+  detachHost(): void {
+    if (!this.hostAttached) {
+      return;
+    }
+    this.releaseTransient();
+    this.hostAttached = false;
+  }
+
   /**
-   * Requests pointer capture. Returns false while native cursor-lock N-API is
-   * unavailable in `libentry.so`, invoking `unavailable` and keeping state uncaptured.
+   * Requests pointer capture. When a pointer-lock hook is provided, arms capture
+   * and starts a 1000ms denial timeout; otherwise cleanly invokes `unavailable`.
    */
   requestCapture(manual: boolean = true, unavailable?: () => void): boolean {
     if (
@@ -82,17 +110,43 @@ export class GameMouseCapture {
     if (this._armed) {
       return true;
     }
+    if (!this.hostAttached || this.callbacks.requestPointerLock === undefined) {
+      if (unavailable !== undefined) {
+        unavailable();
+      }
+      return false;
+    }
+    const requested: boolean = this.callbacks.requestPointerLock();
+    if (!requested) {
+      if (unavailable !== undefined) {
+        unavailable();
+      }
+      return false;
+    }
     if (manual) {
-      this.autoPolicy.onManualRelease(this.callbacks.isRemoteRelativeMouse());
+      this.autoPolicy.onManualStart(this.callbacks.isRemoteRelativeMouse());
     }
-    this._armed = false;
+    this._armed = true;
     this._granted = false;
-    this.onDenied = null;
+    this.onDenied = unavailable !== undefined ? unavailable : null;
+    this.clearDenyTimer();
+    this.denyTimerId = setTimeout((): void => {
+      this.denyTimerId = null;
+      if (!this._armed) {
+        return;
+      }
+      if (this.callbacks.hasPointerLock !== undefined && this.callbacks.hasPointerLock()) {
+        this.onCaptureChanged(true, this.hostAttached);
+        return;
+      }
+      const notify: (() => void) | null = this.onDenied;
+      this.finishCapture(!this._granted, false);
+      if (notify !== null) {
+        notify();
+      }
+    }, CAPTURE_DENY_TIMEOUT_MS);
     this.notifyState();
-    if (unavailable !== undefined) {
-      unavailable();
-    }
-    return false;
+    return true;
   }
 
   start(unavailable: () => void): void {
@@ -140,6 +194,8 @@ export class GameMouseCapture {
     switch (captureNotice(hasCapture, validTarget, this._granted)) {
       case CaptureNotice.GRANT:
         this._granted = true;
+        this.onDenied = null;
+        this.clearDenyTimer();
         this.notifyState();
         break;
       case CaptureNotice.REJECT:
@@ -234,7 +290,11 @@ export class GameMouseCapture {
     this._armed = false;
     this._granted = false;
     this.onDenied = null;
+    this.clearDenyTimer();
     if (wasArmed) {
+      if (this.callbacks.releasePointerLock !== undefined) {
+        this.callbacks.releasePointerLock();
+      }
       this.motion.reset();
       this.callbacks.hideHostCursor();
       if (!keepButtons) {
@@ -244,9 +304,36 @@ export class GameMouseCapture {
     this.notifyState();
   }
 
+  private clearDenyTimer(): void {
+    if (this.denyTimerId !== null) {
+      clearTimeout(this.denyTimerId);
+      this.denyTimerId = null;
+    }
+  }
+
   private notifyState(): void {
     if (this.callbacks.onStateChanged !== undefined) {
       this.callbacks.onStateChanged(this._armed, this._granted, this.isManualCapture, this.absoluteFallback);
     }
   }
+}
+
+export async function hasPhysicalExternalMouse(): Promise<boolean> {
+  try {
+    const ids: number[] = await inputDevice.getDeviceList();
+    for (let i = 0; i < ids.length; i++) {
+      try {
+        const info: inputDevice.InputDeviceData = inputDevice.getDeviceInfoSync(ids[i]);
+        const isVirtual: boolean = deviceInfo.sdkApiVersion >= API_LEVEL_IS_VIRTUAL && info.isVirtual === true;
+        if (!isVirtual && info.sources.includes('mouse')) {
+          return true;
+        }
+      } catch {
+        // Ignore devices that disappeared during enumeration.
+      }
+    }
+  } catch {
+    // Input device enumeration unavailable.
+  }
+  return false;
 }

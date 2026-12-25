@@ -5,6 +5,7 @@ import UIKit
 /// Coordinates physical key holds, auto-repeat timers, and modifier chords for `PcKeyboardView`.
 final class PcKeyboardController: ObservableObject {
     @Published private(set) var pressedScans: Set<Int> = []
+    @Published private(set) var capsOn = false
 
     weak var model: AppModel?
     weak var modifiers: KeyModifiers?
@@ -28,8 +29,12 @@ final class PcKeyboardController: ObservableObject {
         let result = hold.keyDown(key.scan)
         if result.marksModifierChord {
             modifiers?.markTouchModifiersUsed()
+            modifiers?.latchArmedForHold()
         }
         if result.startedHold {
+            if key.scan == PcKeyboardHold.capsLockScan {
+                capsOn.toggle()
+            }
             beforeRemoteInput()
             send(result.events)
             pressedScans.insert(key.scan)
@@ -63,10 +68,12 @@ final class PcKeyboardController: ObservableObject {
         }
         guard model?.canSendSessionInput == true else { return }
         beforeRemoteInput()
-        model?.sendKey(key.scan, down: true)
-        model?.sendKey(key.scan, down: false)
-        if key.scan != PcKeyboardHold.capsLockScan {
-            modifiers?.releaseArmed()
+        if key.scan == PcKeyboardHold.capsLockScan {
+            capsOn.toggle()
+            model?.sendKey(key.scan, down: true)
+            model?.sendKey(key.scan, down: false)
+        } else {
+            modifiers?.fireKey(key.scan)
         }
     }
 
@@ -131,10 +138,16 @@ struct PcKeyboardView: View {
     /// The PC rows, or a Mac host's (`MacKeyboardLayout.rows`).
     var rows: [[PcKeyboardLayout.Key]] = PcKeyboardLayout.rows
     var hapticLevel: HapticLevel = .medium
+    var onCollapse: (() -> Void)? = nil
 
     @Environment(\.verticalSizeClass) private var verticalSizeClass
 
     static let gap: CGFloat = 5
+    static let collapseButtonWidth: CGFloat = 26
+    static let dividerWidth: CGFloat = 1
+    static let dividerLeadingPad: CGFloat = 3
+    static let dividerTrailingPad: CGFloat = 1
+    static let collapseReservedWidth: CGFloat = gap * 2 + dividerLeadingPad + dividerWidth + dividerTrailingPad + collapseButtonWidth
 
     /// 38 pt rows, 30 pt in a short landscape window.
     private var rowHeight: CGFloat { verticalSizeClass == .compact ? 30 : 38 }
@@ -146,7 +159,9 @@ struct PcKeyboardView: View {
                     keys: rows[index],
                     rowHeight: rowHeight,
                     modifiers: modifiers,
-                    controller: controller
+                    controller: controller,
+                    hapticLevel: hapticLevel,
+                    onCollapse: index == 0 ? onCollapse : nil
                 )
             }
         }
@@ -156,6 +171,7 @@ struct PcKeyboardView: View {
                 rows: rows,
                 rowHeight: rowHeight,
                 gap: Self.gap,
+                firstRowTrailingReserve: onCollapse != nil ? Self.collapseReservedWidth : 0,
                 onKeyDown: { key in controller.keyDown(key, hapticLevel: hapticLevel) },
                 onKeyUp: { key, cancelled in controller.keyUp(key, cancelled: cancelled) }
             )
@@ -170,20 +186,67 @@ private struct PcKeyRow: View {
     let rowHeight: CGFloat
     @ObservedObject var modifiers: KeyModifiers
     @ObservedObject var controller: PcKeyboardController
+    let hapticLevel: HapticLevel
+    let onCollapse: (() -> Void)?
 
     var body: some View {
         GeometryReader { geo in
+            let trailingReserve = onCollapse != nil ? PcKeyboardView.collapseReservedWidth : 0
+            let keysTotalWidth = max(geo.size.width - trailingReserve, 1)
             HStack(spacing: PcKeyboardView.gap) {
                 ForEach(keys) { key in
+                    let isCaps = key.scan == PcKeyboardHold.capsLockScan
+                    let isLetter = key.label.count == 1 && key.label.first?.isLetter == true
+                    let shifted = isLetter ? (modifiers.shiftActive != controller.capsOn) : modifiers.shiftActive
+                    let capState: ModifierState = key.modifier
+                        ? modifiers.state(key.scan)
+                        : (isCaps && controller.capsOn ? .armed : .off)
                     PcKeyCap(
                         key: key,
-                        shifted: modifiers.shiftActive,
-                        state: key.modifier ? modifiers.state(key.scan) : .off,
+                        shifted: shifted,
+                        state: capState,
                         pressed: key.modifier ? modifiers.isTouchHeld(key.scan) : controller.isPressed(key.scan),
+                        isCapsLock: isCaps,
+                        capsOn: controller.capsOn,
                         onAccessibilityTap: { controller.tapForAccessibility(key) },
-                        onLock: { modifiers.lock(key.scan) }
+                        onLock: {
+                            playFeedbackHaptic(level: hapticLevel, style: .medium)
+                            modifiers.lock(key.scan)
+                        }
                     )
-                    .frame(width: width(of: key, total: geo.size.width))
+                    .frame(width: width(of: key, total: keysTotalWidth))
+                }
+                if let onCollapse {
+                    Rectangle()
+                        .fill(Color.white.opacity(0.20))
+                        .frame(width: PcKeyboardView.dividerWidth, height: rowHeight * 0.62)
+                        .padding(.leading, PcKeyboardView.dividerLeadingPad)
+                        .padding(.trailing, PcKeyboardView.dividerTrailingPad)
+                        .accessibilityHidden(true)
+
+                    Button {
+                        playFeedbackHaptic(level: hapticLevel, style: .light)
+                        onCollapse()
+                    } label: {
+                        Text("×")
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundStyle(Color(red: 255.0 / 255.0, green: 133.0 / 255.0, blue: 125.0 / 255.0))
+                            .frame(width: PcKeyboardView.collapseButtonWidth, height: rowHeight)
+                            .background(
+                                Theme.ControlCenter.dangerFill,
+                                in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            )
+                            .overlay {
+                                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                    .strokeBorder(
+                                        Color(red: 255.0 / 255.0, green: 69.0 / 255.0, blue: 58.0 / 255.0).opacity(0.30),
+                                        lineWidth: 0.5
+                                    )
+                            }
+                            .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("收起电脑键盘")
                 }
             }
         }
@@ -193,7 +256,7 @@ private struct PcKeyRow: View {
     private func width(of key: PcKeyboardLayout.Key, total: CGFloat) -> CGFloat {
         var sum: Double = 0
         for k in keys { sum += k.width }
-        let free = total - PcKeyboardView.gap * CGFloat(keys.count - 1)
+        let free = total - PcKeyboardView.gap * CGFloat(max(keys.count - 1, 0))
         return max(free * CGFloat(key.width / max(sum, 1)), 1)
     }
 }
@@ -203,6 +266,8 @@ private struct PcKeyCap: View {
     let shifted: Bool
     let state: ModifierState
     let pressed: Bool
+    let isCapsLock: Bool
+    let capsOn: Bool
     let onAccessibilityTap: () -> Void
     /// Locks a modifier key at once (accessibility action 锁定).
     let onLock: () -> Void
@@ -215,11 +280,25 @@ private struct PcKeyCap: View {
             .foregroundStyle(.primary)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(fill, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-            .overlay(alignment: .bottom) { KeyCap.lockMark(state) }
+            .overlay(alignment: .bottom) {
+                if isCapsLock && capsOn {
+                    Circle()
+                        .fill(Color.white)
+                        .frame(width: 4, height: 4)
+                        .padding(.bottom, 3)
+                        .accessibilityHidden(true)
+                } else {
+                    KeyCap.lockMark(state)
+                }
+            }
             .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
             .accessibilityElement()
             .accessibilityLabel(key.spoken ?? key.label(shifted: shifted))
-            .accessibilityValue(key.modifier ? KeyCap.stateName(state) : "")
+            .accessibilityValue(
+                key.modifier
+                    ? KeyCap.stateName(state)
+                    : (isCapsLock ? (capsOn ? "已开启" : "已关闭") : "")
+            )
             .accessibilityHint(key.modifier ? KeyCap.modifierHint : "")
             .accessibilityAddTraits(state != .off ? [.isButton, .isSelected] : .isButton)
             .accessibilityAction { onAccessibilityTap() }
@@ -237,6 +316,7 @@ private struct PcKeyboardTouchSurface: UIViewRepresentable {
     let rows: [[PcKeyboardLayout.Key]]
     let rowHeight: CGFloat
     let gap: CGFloat
+    let firstRowTrailingReserve: CGFloat
     let onKeyDown: (PcKeyboardLayout.Key) -> Void
     let onKeyUp: (PcKeyboardLayout.Key, Bool) -> Void
 
@@ -246,6 +326,7 @@ private struct PcKeyboardTouchSurface: UIViewRepresentable {
         view.rows = rows
         view.rowHeight = rowHeight
         view.gap = gap
+        view.firstRowTrailingReserve = firstRowTrailingReserve
         view.onKeyDown = onKeyDown
         view.onKeyUp = onKeyUp
         return view
@@ -259,6 +340,7 @@ private struct PcKeyboardTouchSurface: UIViewRepresentable {
         }
         view.rowHeight = rowHeight
         view.gap = gap
+        view.firstRowTrailingReserve = firstRowTrailingReserve
         view.onKeyDown = onKeyDown
         view.onKeyUp = onKeyUp
     }
@@ -269,6 +351,7 @@ private final class PcKeyboardTouchView: UIView {
     var rows: [[PcKeyboardLayout.Key]] = []
     var rowHeight: CGFloat = 38
     var gap: CGFloat = PcKeyboardView.gap
+    var firstRowTrailingReserve: CGFloat = 0
     var onKeyDown: ((PcKeyboardLayout.Key) -> Void)?
     var onKeyUp: ((PcKeyboardLayout.Key, Bool) -> Void)?
 
@@ -286,13 +369,26 @@ private final class PcKeyboardTouchView: UIView {
         fatalError("init(coder:) has not been implemented")
     }
 
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        if firstRowTrailingReserve > 0,
+           point.y >= 0, point.y <= rowHeight + gap * 0.5,
+           point.x >= bounds.width - firstRowTrailingReserve {
+            return nil
+        }
+        return super.hitTest(point, with: event)
+    }
+
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         for touch in touches {
             let id = ObjectIdentifier(touch)
             guard activeTouches[id] == nil else { continue }
             let point = touch.location(in: self)
+            let isFirstRow = point.y < rowHeight + gap * 0.5
+            let hitSize = isFirstRow && firstRowTrailingReserve > 0
+                ? CGSize(width: max(bounds.width - firstRowTrailingReserve, 1), height: bounds.height)
+                : bounds.size
             guard let key = PcKeyboardLayout.hitTest(
-                point: point, in: bounds.size, rows: rows, rowHeight: rowHeight, gap: gap
+                point: point, in: hitSize, rows: rows, rowHeight: rowHeight, gap: gap
             ) else { continue }
             activeTouches[id] = key
             onKeyDown?(key)
@@ -346,6 +442,14 @@ final class KeyRepeater: NSObject {
         self.onTick = onTick
     }
 
+    /// Repeats indefinitely until `stop()` is called (used by `KeyCap` shortcut pills).
+    convenience init(action: @escaping () -> Void) {
+        self.init {
+            action()
+            return true
+        }
+    }
+
     func start() {
         stop()
         step = 0
@@ -355,6 +459,7 @@ final class KeyRepeater: NSObject {
     func stop() {
         timer?.invalidate()
         timer = nil
+        step = 0
     }
 
     private func schedule(after interval: TimeInterval) {

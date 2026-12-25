@@ -319,24 +319,7 @@ pub(crate) fn pick(folder: bool) -> Result<Vec<PathBuf>> {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn pick(folder: bool) -> Result<Vec<PathBuf>> {
-    let mut picker = std::process::Command::new("zenity");
-    picker.arg("--file-selection");
-    if folder {
-        picker.arg("--directory");
-    } else {
-        // A file name can contain newlines but not a slash.
-        picker.args(["--multiple", "--separator=//"]);
-    }
-    let output = picker.output()?;
-    if output.status.code() == Some(1) {
-        return Ok(Vec::new());
-    }
-    ensure!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-    let text = std::str::from_utf8(&output.stdout)?;
-    let paths = text.strip_suffix('\n').unwrap_or(text);
-    Ok(paths.split("//").filter(|s| !s.is_empty()).map(PathBuf::from).collect())
-}
+use crate::window::file_picker::pick;
 
 #[cfg(windows)]
 fn pick_save(default_name: &str, owner: isize) -> Result<Option<PathBuf>> {

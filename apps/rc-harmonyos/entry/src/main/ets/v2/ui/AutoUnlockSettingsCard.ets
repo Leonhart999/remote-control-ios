@@ -1,3 +1,5 @@
+import { window } from '@kit.ArkUI';
+import { getActiveWindow } from '../../entryability/EntryAbility';
 import { DeviceItem, UnlockVaultMeta } from '../model/Models';
 import { windowEnv, WindowEnvStore } from '../state/WindowEnvStore';
 import { RcStrings, stringsFor } from './AppStrings';
@@ -10,7 +12,7 @@ import {
   RcSymbols,
 } from './DesignSystem';
 import { GlassBackdrop } from './GlassBackdrop';
-import { DarkRcPalette, getRcPalette, RcPalette } from './Theme';
+import { DarkRcPalette, getRcPalette, RcPalette, RcRadii } from './Theme';
 
 @ComponentV2
 export struct AutoUnlockExpandedContent {
@@ -142,20 +144,54 @@ export struct AutoUnlockCredentialSheet {
   @Local private isPin: boolean = true;
   @Local private autoUnlock: boolean = true;
   @Local private secretInput: string = '';
+  @Local private inputFocused: boolean = false;
   @Local private saving: boolean = false;
   @Local private saveError: string = '';
+  @Local private overlayHeightVp: number = 0;
+  @Local private keyboardHeightVp: number = 0;
   private env: WindowEnvStore = windowEnv;
+  private lastDeviceId: string = '';
+  private keyboardWindow: window.Window | undefined = undefined;
+  private readonly onKeyboardHeight = (heightPx: number): void => {
+    this.keyboardHeightVp = this.getUIContext().px2vp(heightPx);
+  };
 
   aboutToAppear(): void {
     this.syncFromMeta();
   }
 
-  @Monitor('device', 'existingMeta')
+  aboutToDisappear(): void {
+    this.detachKeyboardListener();
+  }
+
+  @Monitor('device')
   onTargetChanged(): void {
-    this.syncFromMeta();
+    const nextId: string = this.device !== null ? this.device.id : '';
+    if (nextId !== this.lastDeviceId) {
+      this.syncFromMeta();
+    }
+  }
+
+  private attachKeyboardListener(): void {
+    const win = getActiveWindow();
+    if (win !== undefined && this.keyboardWindow !== win) {
+      this.detachKeyboardListener();
+      win.on('keyboardHeightChange', this.onKeyboardHeight);
+      this.keyboardWindow = win;
+      this.onKeyboardHeight(win.getWindowAvoidArea(window.AvoidAreaType.TYPE_KEYBOARD).bottomRect.height);
+    }
+  }
+
+  private detachKeyboardListener(): void {
+    if (this.keyboardWindow !== undefined) {
+      this.keyboardWindow.off('keyboardHeightChange', this.onKeyboardHeight);
+      this.keyboardWindow = undefined;
+    }
+    this.keyboardHeightVp = 0;
   }
 
   private syncFromMeta(): void {
+    this.lastDeviceId = this.device !== null ? this.device.id : '';
     if (this.existingMeta !== null) {
       this.isPin = this.existingMeta.isPin;
       this.autoUnlock = this.existingMeta.auto;
@@ -164,8 +200,15 @@ export struct AutoUnlockCredentialSheet {
       this.autoUnlock = true;
     }
     this.secretInput = '';
+    this.inputFocused = false;
     this.saving = false;
     this.saveError = '';
+  }
+
+  @Computed
+  get bottomInset(): number {
+    const removedHeight: number = this.overlayHeightVp > 0 ? this.env.windowHeightVp - this.overlayHeightVp : 0;
+    return Math.max(this.env.safeBottom, this.keyboardHeightVp - Math.max(0, removedHeight));
   }
 
   @Computed
@@ -212,7 +255,7 @@ export struct AutoUnlockCredentialSheet {
     }
     .layoutWeight(1)
     .height(34)
-    .borderRadius(10)
+    .borderRadius(RcRadii.pill)
     .backgroundColor(selected ? this.palette.segThumb : '#00000000')
     .shadow(
       selected
@@ -220,6 +263,9 @@ export struct AutoUnlockCredentialSheet {
         : { radius: 0, color: '#00000000', offsetX: 0, offsetY: 0 },
     )
     .onClick(() => {
+      if (selected) {
+        return;
+      }
       this.onHaptic();
       onSelect();
     })
@@ -256,7 +302,7 @@ export struct AutoUnlockCredentialSheet {
             }
             .width('100%')
             .padding(3)
-            .borderRadius(12)
+            .borderRadius(RcRadii.pill)
             .backgroundColor(this.palette.segTrack)
 
             // Credential input
@@ -275,17 +321,27 @@ export struct AutoUnlockCredentialSheet {
               .backgroundColor(this.palette.bgField)
               .borderRadius(12)
               .border({
-                width: 0.75,
-                color: this.palette.chipBorder,
+                width: this.inputFocused ? 1 : 0.75,
+                color: this.inputFocused ? this.palette.accent : this.palette.chipBorder,
                 radius: 12,
               })
               .height(46)
+              .enterKeyType(EnterKeyType.Done)
               .width('100%')
+              .onFocus(() => {
+                this.inputFocused = true;
+              })
+              .onBlur(() => {
+                this.inputFocused = false;
+              })
               .onChange((val: string) => {
                 this.secretInput = val.replace(/\n/g, '');
                 if (this.saveError.length > 0) {
                   this.saveError = '';
                 }
+              })
+              .onSubmit(() => {
+                this.handleSave();
               })
 
             if (this.saveError.length > 0) {
@@ -335,7 +391,9 @@ export struct AutoUnlockCredentialSheet {
               }
               Blank()
               LiquidRowPillButton({
-                text: this.strings.isEn ? 'Save' : '保存',
+                text: this.saving
+                  ? (this.strings.isEn ? 'Saving…' : '保存中…')
+                  : (this.strings.isEn ? 'Save' : '保存'),
                 pillStyle: PillButtonStyle.Primary,
                 isEnabled: this.secretInput.length > 0 && !this.saving,
                 darkOverlay: this.darkOverlay,
@@ -362,10 +420,22 @@ export struct AutoUnlockCredentialSheet {
           }
         }
         .width('100%')
-        .padding({ left: 12, right: 12, bottom: this.env.safeBottom + 14 })
+        .padding({ left: 12, right: 12, bottom: this.bottomInset + 14 })
       }
       .width('100%')
       .height('100%')
+      .onAreaChange((_old: Area, area: Area) => {
+        const h: number = typeof area.height === 'number' ? area.height : 0;
+        if (h > 0) {
+          this.overlayHeightVp = h;
+        }
+      })
+      .onAppear(() => {
+        this.attachKeyboardListener();
+      })
+      .onDisAppear(() => {
+        this.detachKeyboardListener();
+      })
     }
   }
 }

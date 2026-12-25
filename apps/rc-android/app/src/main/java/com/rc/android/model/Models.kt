@@ -4,6 +4,7 @@ import androidx.compose.runtime.Immutable
 
 import androidx.compose.ui.graphics.ImageBitmap
 import com.rc.android.input.KBM_DEFAULT_PROFILE_ID
+import com.rc.android.ui.MobileUiTokens
 import java.util.Locale
 
 const val GLASS_SCALE_BASELINE = 50
@@ -467,26 +468,36 @@ data class VdisplayPref(
 
 @Immutable
 data class PhoneDisplaySpec(
-    val width: Int = 1920,
-    val height: Int = 1080,
-    val hz: Int = 60,
+    val width: Int = MobileUiTokens.DisplaySpec.followFallbackW,
+    val height: Int = MobileUiTokens.DisplaySpec.followFallbackH,
+    val hz: Int = MobileUiTokens.DisplaySpec.hzMin,
 )
 
 fun normalizePhoneDisplaySpec(screenW: Int, screenH: Int, screenHz: Int): PhoneDisplaySpec {
     val long = maxOf(screenW, screenH)
     val short = minOf(screenW, screenH)
-    val (w, h) = if (long >= 640 && short >= 480) {
-        (long.coerceIn(1280, 3840) and 1.inv()) to (short.coerceIn(720, 2160) and 1.inv())
+    val (w, h) = if (
+        long >= MobileUiTokens.DisplaySpec.followMinLong &&
+        short >= MobileUiTokens.DisplaySpec.followMinShort
+    ) {
+        (long.coerceIn(MobileUiTokens.DisplaySpec.longMin, MobileUiTokens.DisplaySpec.longMax) and 1.inv()) to
+            (short.coerceIn(MobileUiTokens.DisplaySpec.shortMin, MobileUiTokens.DisplaySpec.shortMax) and 1.inv())
     } else {
-        1920 to 1080
+        MobileUiTokens.DisplaySpec.followFallbackW to MobileUiTokens.DisplaySpec.followFallbackH
     }
-    val hz = if (screenHz >= 60) screenHz.coerceIn(60, 240) else 60
+    val hz = if (screenHz >= MobileUiTokens.DisplaySpec.hzMin) {
+        screenHz.coerceIn(MobileUiTokens.DisplaySpec.hzMin, MobileUiTokens.DisplaySpec.hzMax)
+    } else {
+        MobileUiTokens.DisplaySpec.hzMin
+    }
     return PhoneDisplaySpec(width = w, height = h, hz = hz)
 }
 
 /** The host's rule (`vdisplay::validate_spec`): long side 1280–3840, short side 720–2160, either orientation. */
 fun vdisplaySpecValid(width: Int, height: Int, hz: Int): Boolean =
-    maxOf(width, height) in 1280..3840 && minOf(width, height) in 720..2160 && hz in 60..240
+    maxOf(width, height) in MobileUiTokens.DisplaySpec.longMin..MobileUiTokens.DisplaySpec.longMax &&
+        minOf(width, height) in MobileUiTokens.DisplaySpec.shortMin..MobileUiTokens.DisplaySpec.shortMax &&
+        hz in MobileUiTokens.DisplaySpec.hzMin..MobileUiTokens.DisplaySpec.hzMax
 
 data class PasteFeedback(
     val ok: Boolean,

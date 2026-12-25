@@ -54,8 +54,8 @@ struct SessionVolumeSlider: View {
                     .overlay {
                         Capsule()
                             .strokeBorder(
-                                Color.white.opacity(isDragging ? 0.24 : 0.13),
-                                lineWidth: 0.75
+                                Color.white.opacity(isDragging ? 0.22 : 0.13),
+                                lineWidth: 0.5
                             )
                     }
 
@@ -66,18 +66,18 @@ struct SessionVolumeSlider: View {
                 )
 
                 // Fill layer: pure-white rounded capsule with dark ink (#141519) inverted contrast
-                if fillWidth > 0 {
-                    sliderContent(
-                        foreground: Theme.ControlCenter.inkDark,
-                        accentMuted: false
-                    )
-                    .background(Theme.ControlCenter.activeFill)
-                    .mask(alignment: .leading) {
-                        Capsule()
-                            .frame(width: fillWidth, height: height)
-                    }
-                    .allowsHitTesting(false)
+                sliderContent(
+                    foreground: Theme.ControlCenter.inkDark,
+                    accentMuted: false
+                )
+                .background(Theme.ControlCenter.activeFill)
+                .mask(alignment: .leading) {
+                    Capsule()
+                        .frame(width: fillWidth, height: height)
                 }
+                .opacity(fillWidth > 0 ? 1 : 0)
+                .animation(isDragging ? nil : Theme.Motion.quick, value: fillWidth)
+                .allowsHitTesting(false)
 
                 // Dedicated mute hit zone on the leading icon
                 HStack(spacing: 0) {
@@ -92,7 +92,7 @@ struct SessionVolumeSlider: View {
                 }
             }
             .clipShape(Capsule())
-            .scaleEffect(x: isDragging ? 1.01 : 1.0, y: isDragging ? 1.06 : 1.0)
+            .scaleEffect(x: isDragging ? 1.01 : 1.0, y: isDragging ? 1.07 : 1.0)
             .animation(Theme.Motion.quick, value: isDragging)
             .contentShape(Capsule())
             .gesture(

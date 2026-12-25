@@ -1,7 +1,10 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  DEFAULT_GLASS_BLUR,
+  DEFAULT_GLASS_TRANSLUCENCY,
   FeedbackPrefs,
+  GLASS_SCALE_BASELINE,
   HapticLevel,
   hapticLevelFromPref,
   hapticLevelNext,
@@ -22,7 +25,12 @@ describe('model/FeedbackPrefsTest', () => {
     assert.equal(prefs.showScrollWheel, true);
     assert.equal(prefs.showPanWheel, true);
     assert.equal(prefs.threeFingerAutoIme, true);
-    assert.equal(prefs.tapTextAutoIme, false);
+    assert.equal(prefs.tapTextAutoIme, true);
+    assert.equal(GLASS_SCALE_BASELINE, 50);
+    assert.equal(DEFAULT_GLASS_TRANSLUCENCY, 50);
+    assert.equal(DEFAULT_GLASS_BLUR, 45);
+    assert.equal(prefs.glassTranslucency, DEFAULT_GLASS_TRANSLUCENCY);
+    assert.equal(prefs.glassBlur, DEFAULT_GLASS_BLUR);
     assert.equal(prefs.hasHoldCueWarning(), false);
   });
 
@@ -56,7 +64,7 @@ describe('model/FeedbackPrefsTest', () => {
       showScrollWheel: false,
       showPanWheel: false,
       threeFingerAutoIme: false,
-      tapTextAutoIme: true,
+      tapTextAutoIme: false,
     });
     const restored = FeedbackPrefs.fromPrefMap(custom.toPrefMap());
     assert.deepEqual(restored, custom);
@@ -90,11 +98,11 @@ describe('model/FeedbackPrefsTest', () => {
 
   it('model/FeedbackPrefsTest.tapTextAutoImeToggleRoundTripsAndResets', () => {
     const defaults = new FeedbackPrefs();
-    assert.equal(defaults.tapTextAutoIme, false);
-    const on = defaults.copy({ tapTextAutoIme: true });
-    const saved = on.toPrefMap();
-    assert.equal(saved.get(FeedbackPrefs.KEY_TAP_TEXT_AUTO_IME), 'true');
-    assert.deepEqual(FeedbackPrefs.fromPrefMap(saved), on);
+    assert.equal(defaults.tapTextAutoIme, true);
+    const off = defaults.copy({ tapTextAutoIme: false });
+    const saved = off.toPrefMap();
+    assert.equal(saved.get(FeedbackPrefs.KEY_TAP_TEXT_AUTO_IME), 'false');
+    assert.deepEqual(FeedbackPrefs.fromPrefMap(saved), off);
     const withoutKey = new Map<string, string>(saved);
     withoutKey.delete(FeedbackPrefs.KEY_TAP_TEXT_AUTO_IME);
     assert.deepEqual(FeedbackPrefs.fromPrefMap(withoutKey), defaults);

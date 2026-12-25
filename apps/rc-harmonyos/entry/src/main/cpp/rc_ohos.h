@@ -71,6 +71,9 @@ _Static_assert(sizeof(RcOhosCallbacks) == 36 * sizeof(void *), "Unexpected RcOho
 
 void rc_ohos_string_free(char *s);
 
+/// Dispatches a low-frequency JSON RPC command. Free the returned string with rc_ohos_string_free.
+char *rc_ohos_dispatch_json(const char *req_json);
+
 /// Returns "" on success, otherwise error text.
 char *rc_ohos_init(const char *files_dir, const char *device_name, RcOhosCallbacks callbacks);
 
@@ -84,24 +87,13 @@ void rc_ohos_on_background(void);
 char *rc_ohos_diagnose_network(const char *net_info_json, const char *platform);
 
 /// Identity, discovery, relay, EasyTier.
-void rc_ohos_set_device_name(const char *name);
 void rc_ohos_set_language(const char *lang);
 void rc_ohos_set_self_form(int32_t form); // 3 = phone, 4 = tablet, 2 = pc/2in1
-void rc_ohos_rename_device(const char *id_hex, const char *alias);
 void rc_ohos_trigger_scan(void);
 char *rc_ohos_paste_code(const char *text);
 char *rc_ohos_decode_room(const char *code);
 bool rc_ohos_set_easytier(const char *code);
-void rc_ohos_set_primary_relay(const char *url);
 void rc_ohos_remove_own_relay(const char *url);
-
-/// Trust / pairing.
-void rc_ohos_remember_device(const char *id_hex);
-void rc_ohos_forget_device(const char *id_hex);
-void rc_ohos_agree_remember(const char *id_hex);
-void rc_ohos_refuse_remember(const char *id_hex);
-void rc_ohos_cancel_remember(const char *id_hex);
-void rc_ohos_retry_device(const char *id_hex);
 
 /// Session lifecycle & display management.
 void rc_ohos_set_hevc_supported(bool supported);
@@ -114,11 +106,9 @@ void rc_ohos_set_relay_only(bool relay_only);
 void rc_ohos_disconnect(void);
 void rc_ohos_select_monitor(int32_t index);
 void rc_ohos_set_monitor_dpi(const char *monitor_id, int32_t dpi_percent);
-void rc_ohos_set_remember_monitor_dpi(const char *id_hex, uint64_t session_token, bool enabled);
 void rc_ohos_set_watch_windows(uint8_t mode); // 0 off, 1 list+icons, 2 full+thumbs
 void rc_ohos_focus_window(uint64_t hwnd);
 void rc_ohos_focus_window_for_preview(uint64_t session_token, uint64_t hwnd);
-void rc_ohos_finish_live_preview_focus(uint64_t session_token);
 void rc_ohos_move_window_to_monitor(uint64_t hwnd, int32_t monitor);
 void rc_ohos_create_virtual_display(const char *id_hex, bool follow_controller, int32_t width, int32_t height,
                                     int32_t hz, bool mark_has_auto, bool is_auto_kind);
@@ -126,9 +116,7 @@ void rc_ohos_close_virtual_display(const char *id);
 void rc_ohos_install_virtual_display_driver(void);
 void rc_ohos_install_gamepad_driver(void);
 void rc_ohos_set_privacy_screen(bool on);
-void rc_ohos_set_auto_privacy(const char *id_hex, uint64_t session_token, bool on);
 void rc_ohos_set_privacy_overlay(const char *id_hex, uint64_t session_token, bool overlay);
-void rc_ohos_set_lock_on_disconnect(const char *id_hex, uint64_t session_token, bool on);
 void rc_ohos_send_lock_on_disconnect(const char *id_hex, uint64_t session_token, bool on);
 void rc_ohos_request_keyframe(void);
 void rc_ohos_set_quality(int32_t fit_w, int32_t fit_h, int32_t short_side, int32_t fps,
@@ -159,6 +147,7 @@ void rc_ohos_ime_tap_up(uint64_t token, uint64_t seq);
 void rc_ohos_ime_probe(uint64_t session_id, int32_t seq, float x, float y);
 void rc_ohos_send_unlock(const char *secret, bool is_pin, bool auto_unlock);
 void rc_ohos_release_all(void);
+void rc_ohos_open_file_transfer_dir(void);
 void rc_ohos_send_clipboard(uint8_t format, const uint8_t *data, size_t len);
 
 bool rc_ohos_send_files(const char *json);

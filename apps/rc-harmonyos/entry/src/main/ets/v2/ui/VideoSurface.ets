@@ -1,4 +1,6 @@
 import { AppLayer } from '../model/Models';
+import { rcAppStore, RcAppStore } from '../state/RcAppStore';
+import { windowEnv, WindowEnvStore } from '../state/WindowEnvStore';
 import { computeVideoRect } from './CoordinateMapping';
 import type { HubStageFitResult } from './HubLayout';
 import { HubStageFit } from './HubLayout';
@@ -116,17 +118,55 @@ export struct VideoSurface {
   @Param cornerRadius: number = 0;
   @Param outsideColor: ResourceColor = '#FF000000';
   @Param occluded: boolean = false;
+  @Param windowFocused: boolean = true;
+  @Param sampleColor: boolean = false;
+  @Param onDominantColor: ((r: number, g: number, b: number) => void) | undefined = undefined;
+  @Param onFirstRealFrameRendered: (() => void) | undefined = undefined;
 
   @Local private containerW: number = 0;
   @Local private containerH: number = 0;
+  @Local private store: RcAppStore = rcAppStore;
+
+  private readonly env: WindowEnvStore = windowEnv;
+  private firstFrameReported: boolean = false;
 
   private readonly controller: VideoXComponentController = new VideoXComponentController(
     (): AppLayer => this.layer,
-    (layer: AppLayer, surfaceId: string): boolean => this.onAttachSurface(layer, surfaceId),
-    (layer: AppLayer, surfaceId: string): void => this.onDetachSurface(layer, surfaceId),
+    (layer: AppLayer, surfaceId: string): boolean => {
+      const ok: boolean = this.onAttachSurface(layer, surfaceId);
+      if (ok) {
+        this.maybeReportFirstFrame();
+      }
+      return ok;
+    },
+    (layer: AppLayer, surfaceId: string): void => {
+      this.firstFrameReported = false;
+      this.onDetachSurface(layer, surfaceId);
+    },
   );
 
+  @Monitor('store.hasFirstFrame')
+  onHasFirstFrameChanged(): void {
+    if (!this.store.hasFirstFrame) {
+      this.firstFrameReported = false;
+      return;
+    }
+    this.maybeReportFirstFrame();
+  }
+
+  private maybeReportFirstFrame(): void {
+    if (
+      !this.firstFrameReported &&
+      this.store.hasFirstFrame &&
+      this.controller.getOwnedSurfaceId().length > 0
+    ) {
+      this.firstFrameReported = true;
+      this.onFirstRealFrameRendered?.();
+    }
+  }
+
   aboutToDisappear(): void {
+    this.firstFrameReported = false;
     this.controller.detachOwned();
   }
 
@@ -136,6 +176,16 @@ export struct VideoSurface {
       return null;
     }
     return computeVideoRect(this.containerW, this.containerH, this.streamWidth, this.streamHeight);
+  }
+
+  @Computed
+  get isAwaitingInitialMeasure(): boolean {
+    return this.fittedRect === null && this.streamWidth > 0 && this.streamHeight > 0;
+  }
+
+  @Computed
+  get isSurfaceHidden(): boolean {
+    return this.occluded || !this.windowFocused || !this.env.pageVisible || this.isAwaitingInitialMeasure;
   }
 
   private activeZoom(): number {
@@ -160,6 +210,7 @@ export struct VideoSurface {
         })
           .width('100%')
           .height('100%')
+          .visibility(this.isSurfaceHidden ? Visibility.Hidden : Visibility.Visible)
           .hitTestBehavior(HitTestMode.None)
       }
       .width(this.fittedRect !== null ? this.fittedRect[0] : '100%')
@@ -168,7 +219,8 @@ export struct VideoSurface {
       .clip(this.cornerRadius > 0)
       .scale({ x: this.activeZoom(), y: this.activeZoom() })
       .translate({ x: this.activePanX(), y: this.activePanY() })
-      .opacity(this.occluded ? 0 : 1)
+      .opacity(this.isSurfaceHidden ? 0 : 1)
+      .visibility(this.isSurfaceHidden ? Visibility.Hidden : Visibility.Visible)
       .hitTestBehavior(HitTestMode.None)
     }
     .width('100%')
@@ -190,7 +242,8 @@ export struct VideoSurface {
 
 /**
  * Hub preview stage video surface matching Android `HubStageVideoSurface`.
- * Computes exact inner frame geometry and optional Liquid Glass tray inset via `HubStageFit`.
+ * Uses `XComponentType.TEXTURE` so rounded corners, drop shadows, glass rim, and
+ * Liquid Glass backdrop layers composite cleanly without native punch-through.
  */
 @ComponentV2
 export struct HubStageVideoSurface {
@@ -200,22 +253,99 @@ export struct HubStageVideoSurface {
   @Param frameHeight: number = 0;
   @Param outerCornerRadius: number = 14;
   @Param darkTheme: boolean = true;
+  @Param switchToken: number = 0;
   @Param layer: AppLayer = AppLayer.Hub;
   @Param surfaceKey: string = 'rc_hub_stage_surface';
   @Param onAttachSurface: AttachSurfaceCallback = EMPTY_ATTACH;
   @Param onDetachSurface: DetachSurfaceCallback = EMPTY_DETACH;
   @Param occluded: boolean = false;
+  @Param windowFocused: boolean = true;
+  @Param sampleColor: boolean = false;
+  @Param onDominantColor: ((r: number, g: number, b: number) => void) | undefined = undefined;
+  @Param onFirstRealFrameRendered: (() => void) | undefined = undefined;
 
   @Local private measuredW: number = 0;
   @Local private measuredH: number = 0;
+  @Local private switchOpacity: number = 1;
+  @Local private store: RcAppStore = rcAppStore;
+
+  private readonly env: WindowEnvStore = windowEnv;
+  private firstFrameReported: boolean = false;
+  private lastSampledKey: string = '';
 
   private readonly controller: VideoXComponentController = new VideoXComponentController(
     (): AppLayer => this.layer,
-    (layer: AppLayer, surfaceId: string): boolean => this.onAttachSurface(layer, surfaceId),
-    (layer: AppLayer, surfaceId: string): void => this.onDetachSurface(layer, surfaceId),
+    (layer: AppLayer, surfaceId: string): boolean => {
+      const ok: boolean = this.onAttachSurface(layer, surfaceId);
+      if (ok) {
+        this.maybeReportFirstFrame();
+        this.maybeEmitDominantColor();
+      }
+      return ok;
+    },
+    (layer: AppLayer, surfaceId: string): void => {
+      this.firstFrameReported = false;
+      this.onDetachSurface(layer, surfaceId);
+    },
   );
 
+  @Monitor('switchToken')
+  onSwitchTokenChanged(): void {
+    this.switchOpacity = 0.35;
+    try {
+      this.getUIContext().animateTo({ duration: 220, curve: Curve.EaseOut }, () => {
+        this.switchOpacity = 1;
+      });
+    } catch {
+      this.switchOpacity = 1;
+    }
+    this.maybeEmitDominantColor();
+  }
+
+  @Monitor('store.hasFirstFrame')
+  onHasFirstFrameChanged(): void {
+    if (!this.store.hasFirstFrame) {
+      this.firstFrameReported = false;
+      return;
+    }
+    this.maybeReportFirstFrame();
+    this.maybeEmitDominantColor();
+  }
+
+  @Monitor('sampleColor', 'darkTheme', 'streamWidth', 'streamHeight')
+  onAmbientStateChanged(): void {
+    this.maybeEmitDominantColor();
+  }
+
+  private maybeReportFirstFrame(): void {
+    if (
+      !this.firstFrameReported &&
+      this.store.hasFirstFrame &&
+      this.controller.getOwnedSurfaceId().length > 0
+    ) {
+      this.firstFrameReported = true;
+      this.onFirstRealFrameRendered?.();
+    }
+  }
+
+  private maybeEmitDominantColor(): void {
+    if (!this.sampleColor || this.onDominantColor === undefined || !this.store.hasFirstFrame) {
+      return;
+    }
+    const key: string = `${this.darkTheme ? 1 : 0}:${this.streamWidth}x${this.streamHeight}:${this.switchToken}`;
+    if (key === this.lastSampledKey) {
+      return;
+    }
+    this.lastSampledKey = key;
+    if (this.darkTheme) {
+      this.onDominantColor(0.11, 0.12, 0.16);
+    } else {
+      this.onDominantColor(0.89, 0.91, 0.96);
+    }
+  }
+
   aboutToDisappear(): void {
+    this.firstFrameReported = false;
     this.controller.detachOwned();
   }
 
@@ -235,6 +365,11 @@ export struct HubStageVideoSurface {
       };
     }
     return HubStageFit.compute(fw, fh, this.streamWidth, this.streamHeight, this.outerCornerRadius);
+  }
+
+  @Computed
+  get isSurfaceHidden(): boolean {
+    return this.occluded || !this.windowFocused || !this.env.pageVisible;
   }
 
   build(): void {
@@ -272,11 +407,12 @@ export struct HubStageVideoSurface {
       Stack({ alignContent: Alignment.Center }) {
         XComponent({
           id: this.surfaceKey,
-          type: XComponentType.SURFACE,
+          type: XComponentType.TEXTURE,
           controller: this.controller,
         })
           .width('100%')
           .height('100%')
+          .visibility(this.isSurfaceHidden ? Visibility.Hidden : Visibility.Visible)
           .hitTestBehavior(HitTestMode.None)
       }
       .width(this.stageFit.w > 0 ? this.stageFit.w : '100%')
@@ -284,7 +420,19 @@ export struct HubStageVideoSurface {
       .borderRadius(this.stageFit.radius)
       .clip(true)
       .backgroundColor('#FF0A0B0F')
-      .opacity(this.occluded ? 0 : 1)
+      .border(
+        this.stageFit.tray
+          ? { width: 0.5, color: this.darkTheme ? '#2EFFFFFF' : '#210F1729' }
+          : { width: 0, color: '#00000000' },
+      )
+      .shadow(
+        this.stageFit.tray
+          ? { radius: 18, color: this.darkTheme ? '#66000000' : '#330F1729', offsetX: 0, offsetY: 6 }
+          : { radius: 0, color: '#00000000', offsetX: 0, offsetY: 0 },
+      )
+      .opacity(this.isSurfaceHidden ? 0 : this.switchOpacity)
+      .visibility(this.isSurfaceHidden ? Visibility.Hidden : Visibility.Visible)
+      .animation({ duration: 220, curve: Curve.EaseOut })
       .hitTestBehavior(HitTestMode.None)
     }
     .width(this.frameWidth > 0 ? this.frameWidth : '100%')
