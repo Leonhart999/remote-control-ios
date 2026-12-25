@@ -548,6 +548,8 @@ fn open_on_ui(state: Arc<WindowState>, title: &str, client: (u32, u32), show: bo
             None,
         )?;
         win.picture.store(pic.0 as isize, Ordering::Relaxed);
+        windows::Win32::UI::Shell::DragAcceptFiles(hwnd, true);
+        windows::Win32::UI::Shell::DragAcceptFiles(pic, true);
         // Coloured while still hidden, so the wrong frame tone never flashes.
         theme::viewer_frame(hwnd, crate::toolbar::caption_bg());
         theme::system_corners(hwnd);

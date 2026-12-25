@@ -566,20 +566,6 @@ unsafe fn file_operation(json: *const c_char, op: rc_mobile::files::Operation) -
 /// # Safety
 /// `json` must be a valid NUL-terminated string.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rc_accept_files(json: *const c_char) -> bool {
-    unsafe { file_operation(json, rc_mobile::files::Operation::AcceptFiles) }
-}
-
-/// # Safety
-/// `json` must be a valid NUL-terminated string.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rc_decline_files(json: *const c_char) -> bool {
-    unsafe { file_operation(json, rc_mobile::files::Operation::DeclineFiles) }
-}
-
-/// # Safety
-/// `json` must be a valid NUL-terminated string.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn rc_send_files(json: *const c_char) -> bool {
     unsafe { file_operation(json, rc_mobile::files::Operation::SendFiles) }
 }
@@ -594,8 +580,15 @@ pub unsafe extern "C" fn rc_engine_send_text(json: *const c_char) -> bool {
 /// # Safety
 /// `json` must be a valid NUL-terminated string.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rc_pull_files(json: *const c_char) -> bool {
-    unsafe { file_operation(json, rc_mobile::files::Operation::PullFiles) }
+pub unsafe extern "C" fn rc_cancel_file_transfer(json: *const c_char) -> bool {
+    unsafe { file_operation(json, rc_mobile::files::Operation::CancelTransfer) }
+}
+
+/// # Safety
+/// `json` must be a valid NUL-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rc_retry_file_transfer(json: *const c_char) -> bool {
+    unsafe { file_operation(json, rc_mobile::files::Operation::RetryTransfer) }
 }
 
 /// Sets this iOS/iPadOS device's hardware form factor (`3` = phone, `4` = tablet)

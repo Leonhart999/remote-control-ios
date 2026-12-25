@@ -607,6 +607,7 @@ data class RcUiState(
     val hasFirstFrame: Boolean = false,
     val touchMode: TouchMode = TouchMode.Trackpad,
     val nativeMultiTouch: Boolean = false,
+    val clipboardSyncEnabled: Boolean = true,
     val hostSupportsMultiTouch: Boolean = false,
     /** The host is a Mac (`Streaming::host_mac`): Mac keyboard, shortcuts and controls. */
     val hostMac: Boolean = false,

@@ -107,7 +107,115 @@ pub fn dismiss() -> bool {
 
 /// Whether any title-bar / floating-bar popup is currently open.
 pub fn has_popup() -> bool {
-    with(|s| s.stats || s.menu || s.audio_menu || s.monitor_menu || s.more_menu).unwrap_or(false)
+    with(|s| s.stats || s.menu || s.audio_menu || s.files_menu || s.monitor_menu || s.more_menu)
+        .unwrap_or(false)
+}
+
+pub fn set_file_transfer(target: Option<(iroh::EndpointId, crate::files::FileTransferHandle)>) {
+    let win = crate::window::current_instance();
+    let empty = target.is_none();
+    *win.toolbar.file_peer.lock().unwrap() = target;
+    if empty {
+        win.toolbar.file_jobs.lock().unwrap().clear();
+    }
+    refresh();
+}
+
+pub fn set_file_jobs(jobs: Vec<crate::files::TransferJobSnapshot>) {
+    let win = crate::window::current_instance();
+    *win.toolbar.file_jobs.lock().unwrap() = jobs;
+    refresh();
+}
+
+pub fn send_files(sources: Vec<std::path::PathBuf>) {
+    if sources.is_empty() {
+        return;
+    }
+    let win = crate::window::current_instance();
+    let target = win.toolbar.file_peer.lock().unwrap().clone();
+    if let Some((peer, handle)) = target {
+        let _ = handle.request(crate::files::FileCommand::Send { peer, sources });
+        with(|s| {
+            s.open = true;
+            s.files_menu = true;
+            s.stats = false;
+            s.menu = false;
+            s.audio_menu = false;
+            s.monitor_menu = false;
+            s.more_menu = false;
+            s.mon_hover = None;
+            s.mon_pressed = None;
+        });
+        changed();
+    }
+}
+
+fn pick_files_async(owner: HWND) {
+    let owner_raw = owner.0 as isize;
+    let win_handle = crate::window::bound_handle();
+    std::thread::spawn(move || {
+        let Ok(paths) = pick_windows_files(owner_raw) else {
+            return;
+        };
+        if paths.is_empty() {
+            return;
+        }
+        if let Some(w) = win_handle {
+            w.with(|| send_files(paths));
+        }
+    });
+}
+
+fn pick_windows_files(owner: isize) -> anyhow::Result<Vec<std::path::PathBuf>> {
+    use std::{ffi::OsString, os::windows::ffi::OsStringExt, path::PathBuf};
+    use windows::Win32::{
+        Foundation::ERROR_CANCELLED,
+        System::Com::{
+            CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+            CoTaskMemFree, CoUninitialize,
+        },
+        UI::Shell::{
+            FOS_ALLOWMULTISELECT, FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, FileOpenDialog,
+            IFileOpenDialog, SIGDN_FILESYSPATH,
+        },
+    };
+
+    unsafe {
+        let coinit = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+        let res = (|| -> anyhow::Result<Vec<PathBuf>> {
+            let picker: IFileOpenDialog =
+                CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
+            picker.SetOptions(
+                picker.GetOptions()?
+                    | FOS_FORCEFILESYSTEM
+                    | FOS_NOCHANGEDIR
+                    | FOS_ALLOWMULTISELECT,
+            )?;
+            if let Err(e) = picker.Show((owner != 0).then_some(HWND(owner as *mut _))) {
+                if e.code() == ERROR_CANCELLED.to_hresult() {
+                    return Ok(Vec::new());
+                }
+                return Err(e.into());
+            }
+            let items = picker.GetResults()?;
+            let mut out = Vec::new();
+            for i in 0..items.GetCount()? {
+                let raw = items.GetItemAt(i)?.GetDisplayName(SIGDN_FILESYSPATH)?;
+                let mut len = 0usize;
+                while *raw.0.add(len) != 0 {
+                    len += 1;
+                }
+                let s = OsString::from_wide(std::slice::from_raw_parts(raw.0, len));
+                CoTaskMemFree(Some(raw.0 as *const _));
+                out.push(PathBuf::from(s));
+            }
+            Ok(out)
+        })();
+        if coinit {
+            CoUninitialize();
+        }
+        res
+    }
 }
 
 pub fn on_no_display_changed(on: bool) {
@@ -308,6 +416,7 @@ pub(crate) fn open(owner: HWND) -> windows::core::Result<()> {
             stats: false,
             menu: false,
             audio_menu: false,
+            files_menu: false,
             monitor_menu: false,
             more_menu: false,
             more_privacy: false,
@@ -830,6 +939,24 @@ pub(super) fn run_mon_action(st: &mut State, action: MonAction) -> MonEffect {
                 window::send_chord(k.scans);
             }
         }
+        MonAction::FilesPick => {
+            pick_files_async(st.owner);
+        }
+        MonAction::FilesCancel(job_id) => {
+            let win = crate::window::current_instance();
+            if let Some((_, handle)) = win.toolbar.file_peer.lock().unwrap().clone() {
+                let _ = handle.request(crate::files::FileCommand::Cancel { job_id });
+            }
+        }
+        MonAction::FilesRetry(job_id) => {
+            let win = crate::window::current_instance();
+            if let Some((_, handle)) = win.toolbar.file_peer.lock().unwrap().clone() {
+                let _ = handle.request(crate::files::FileCommand::Retry { job_id });
+            }
+        }
+        MonAction::FilesOpenFolder(path) => {
+            let _ = crate::files::open_containing_folder(&path);
+        }
     }
     MonEffect::Refresh
 }
@@ -879,7 +1006,7 @@ fn toolbar_hold_flags() -> bool {
 }
 
 fn popup(st: &State) -> bool {
-    st.stats || st.menu || st.audio_menu || st.monitor_menu || st.more_menu
+    st.stats || st.menu || st.audio_menu || st.files_menu || st.monitor_menu || st.more_menu
 }
 
 pub(super) fn autohide_deadline(st: &mut State, held: bool, now: Instant) -> Option<Instant> {
@@ -1027,6 +1154,7 @@ fn toggle_audio_menu() {
         s.audio_menu = !s.audio_menu;
         s.stats = false;
         s.menu = false;
+        s.files_menu = false;
         s.monitor_menu = false;
         s.more_menu = false;
         s.mon_view = MonView::List;
@@ -1052,6 +1180,7 @@ fn act(part: Part) {
                 s.stats = if s.stats { false } else { has_rows };
                 s.menu = false;
                 s.audio_menu = false;
+                s.files_menu = false;
                 s.monitor_menu = false;
                 s.more_menu = false;
                 s.mon_view = MonView::List;
@@ -1072,6 +1201,7 @@ fn act(part: Part) {
                 s.menu = !s.menu;
                 s.stats = false;
                 s.audio_menu = false;
+                s.files_menu = false;
                 s.monitor_menu = false;
                 s.more_menu = false;
                 s.mon_view = MonView::List;
@@ -1087,6 +1217,31 @@ fn act(part: Part) {
             changed();
         }
         Part::Audio => toggle_audio_menu(),
+        Part::Files => {
+            let mut stop_win_watch = false;
+            with(|s| {
+                stop_win_watch = s.monitor_menu;
+                s.files_menu = !s.files_menu;
+                s.stats = false;
+                s.menu = false;
+                s.audio_menu = false;
+                s.monitor_menu = false;
+                s.more_menu = false;
+                s.mon_view = MonView::List;
+                s.mon_field = None;
+                s.mon_hover = None;
+                s.mon_hover_since = None;
+                s.mon_pressed = None;
+                s.chip_hover = None;
+                s.sliders.clear();
+                s.slider_hover = None;
+                s.slider_drag = None;
+            });
+            if stop_win_watch {
+                window::request_remote_windows(false);
+            }
+            changed();
+        }
         Part::Monitor => {
             let opened = with(|s| {
                 s.monitor_menu = !s.monitor_menu;
@@ -1094,6 +1249,7 @@ fn act(part: Part) {
                 s.stats = false;
                 s.menu = false;
                 s.audio_menu = false;
+                s.files_menu = false;
                 s.more_menu = false;
                 s.mon_field = None;
                 s.mon_hover = None;
@@ -1122,6 +1278,7 @@ fn act(part: Part) {
                 s.stats = false;
                 s.menu = false;
                 s.audio_menu = false;
+                s.files_menu = false;
                 s.monitor_menu = false;
                 s.mon_view = MonView::List;
                 s.mon_field = None;

@@ -26,6 +26,11 @@ import {
   VDRIVER_INSTALLING,
   VdisplayPref,
 } from '../model/Models';
+import {
+  isTransferActive,
+  TransferJobSnapshot,
+  transferProgressPercent,
+} from '../state/FileTransfers';
 import { liveStatsStore, LiveStatsStore } from '../state/LiveStatsStore';
 import { windowEnv, WindowEnvStore } from '../state/WindowEnvStore';
 import { RcStrings, stringsFor, virtualMonitorOrdinal } from './AppStrings';
@@ -35,11 +40,13 @@ import {
   HairlineDivider,
   LiquidRowPillButton,
   PillButtonStyle,
+  RcMediaIcons,
   RcSwitch,
   RcSymbols,
   StatusBadge,
 } from './DesignSystem';
 import { FeedbackMatrix } from './FeedbackMatrix';
+import { formatFileSize } from './FileActions';
 import { GlassBackdrop } from './GlassBackdrop';
 import { MorphShortcutCustomizerContent } from './MorphKeyBar';
 import { ControlCenterGuidePage } from './OnboardingGuide';
@@ -53,6 +60,7 @@ export enum ControlCenterPage {
   Display = 'Display',
   Quality = 'Quality',
   Audio = 'Audio',
+  FileTransfer = 'FileTransfer',
   Gamepad = 'Gamepad',
   KeyboardMouse = 'KeyboardMouse',
   KeyboardMouseProfiles = 'KeyboardMouseProfiles',
@@ -68,41 +76,134 @@ interface SegOption {
   readonly disabled?: boolean;
 }
 
+const CARD_BG: string = '#14FFFFFF';
+const CARD_BORDER: string = '#26FFFFFF';
+const PILL_ACTIVE_BG: string = '#F2FFFFFF';
+const PILL_ACTIVE_INK: string = '#FF141519';
+const PING_GREEN: string = '#FF6AF292';
+
+function clampVal(v: number, min: number, max: number): number {
+  if (v < min) {
+    return min;
+  }
+  if (v > max) {
+    return max;
+  }
+  return v;
+}
+
+@ComponentV2
+struct CcCircleCloseButton {
+  @Param btnSize: number = 28;
+  @Param iconSize: number = 12;
+  @Param accessibilityLabel: string = 'Close';
+  @Event onTap: () => void = () => {};
+  @Event onHaptic: () => void = () => {};
+
+  build() {
+    Stack({ alignContent: Alignment.Center }) {
+      SymbolGlyph(RcSymbols.CLOSE)
+        .fontSize(this.iconSize)
+        .fontColor(['#E6FFFFFF'])
+        .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+    }
+    .width(this.btnSize)
+    .height(this.btnSize)
+    .borderRadius(RcRadii.pill)
+    .backgroundColor('#1AFFFFFF')
+    .border({ width: 0.75, color: '#29FFFFFF' })
+    .accessibilityText(this.accessibilityLabel)
+    .onClick(() => {
+      this.onHaptic();
+      this.onTap();
+    })
+  }
+}
+
 @ComponentV2
 struct CcSubHeader {
   @Param title: string = '';
+  @Param backLabel: string = '';
+  @Param actionText: string = '';
+  @Param actionEnabled: boolean = true;
   @Event onBack: () => void = () => {};
+  @Event onClose: () => void = () => {};
+  @Event onAction: () => void = () => {};
   @Event onHaptic: () => void = () => {};
 
   build() {
     Column() {
-      Row({ space: 6 }) {
-        Stack({ alignContent: Alignment.Center }) {
+      Row({ space: 8 }) {
+        Row({ space: 4 }) {
           BackArrowIcon({
             tint: DarkRcPalette.label,
-            iconSize: 16,
+            iconSize: 13,
             strokeWidth: 2,
           })
+          if (this.backLabel.length > 0) {
+            Text(this.backLabel)
+              .fontSize(11.5)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(DarkRcPalette.label)
+              .maxLines(1)
+          }
         }
-        .width(30)
-        .height(30)
+        .height(28)
+        .padding({ left: 8, right: this.backLabel.length > 0 ? 10 : 8 })
         .borderRadius(RcRadii.pill)
-        .backgroundColor('#1AFFFFFF')
+        .backgroundColor('#17FFFFFF')
+        .border({ width: 0.75, color: '#29FFFFFF' })
+        .alignItems(VerticalAlign.Center)
         .onClick(() => {
           this.onHaptic();
           this.onBack();
         })
 
+        Column()
+          .width(0.75)
+          .height(14)
+          .backgroundColor('#26FFFFFF')
+
         Text(this.title)
-          .fontSize(15)
+          .fontSize(14.5)
           .fontWeight(FontWeight.Medium)
           .fontColor(DarkRcPalette.label)
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
           .layoutWeight(1)
+
+        if (this.actionText.length > 0) {
+          Row() {
+            Text(this.actionText)
+              .fontSize(11)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(PILL_ACTIVE_INK)
+              .maxLines(1)
+          }
+          .height(26)
+          .padding({ left: 10, right: 10 })
+          .borderRadius(RcRadii.pill)
+          .backgroundColor(PILL_ACTIVE_BG)
+          .opacity(this.actionEnabled ? 1 : 0.42)
+          .enabled(this.actionEnabled)
+          .alignItems(VerticalAlign.Center)
+          .onClick(() => {
+            if (this.actionEnabled) {
+              this.onHaptic();
+              this.onAction();
+            }
+          })
+        }
+
+        CcCircleCloseButton({
+          btnSize: 28,
+          iconSize: 12,
+          onTap: () => this.onClose(),
+          onHaptic: () => this.onHaptic(),
+        })
       }
       .width('100%')
-      .padding({ left: 2, right: 4, top: 2, bottom: 8 })
+      .padding({ left: 2, right: 2, top: 2, bottom: 8 })
       .alignItems(VerticalAlign.Center)
 
       HairlineDivider({ darkOverlay: true })
@@ -136,16 +237,16 @@ struct CcSubHeaderLinkRow {
   build() {
     Row({ space: 6 }) {
       Text(this.leftText)
-        .fontSize(11.5)
+        .fontSize(12)
         .fontWeight(FontWeight.Medium)
-        .fontColor(DarkRcPalette.label2)
+        .fontColor('#CCFFFFFF')
         .maxLines(1)
 
       Blank()
 
       Row({ space: 2 }) {
         Text(this.rightText)
-          .fontSize(11.5)
+          .fontSize(11)
           .fontWeight(FontWeight.Medium)
           .fontColor(DarkRcPalette.label2)
           .maxLines(1)
@@ -166,78 +267,298 @@ struct CcSubHeaderLinkRow {
       })
     }
     .width('100%')
-    .padding({ left: 4, right: 2, top: 2, bottom: 2 })
+    .padding({ left: 2, right: 2, top: 0, bottom: 2 })
     .alignItems(VerticalAlign.Center)
   }
 }
 
 @ComponentV2
-struct CcAudioSliderRow {
+struct CcOrbButton {
+  @Param symbol: Resource = RcSymbols.EYE_SLASH;
+  @Param mediaIcon: Resource | undefined = undefined;
+  @Param label: string = '';
+  @Param sublabel: string = '';
+  @Param active: boolean = false;
+  @Param isEnabled: boolean = true;
+  @Param compact: boolean = false;
+  @Event onTap: () => void = () => {};
+  @Event onHaptic: () => void = () => {};
+
+  build() {
+    Column({ space: 4 }) {
+      Stack({ alignContent: Alignment.Center }) {
+        if (this.mediaIcon !== undefined) {
+          Image(this.mediaIcon)
+            .width(this.compact ? 17 : 18)
+            .height(this.compact ? 17 : 18)
+            .objectFit(ImageFit.Contain)
+            .fillColor(this.active ? PILL_ACTIVE_INK : '#E6FFFFFF')
+            .draggable(false)
+        } else {
+          SymbolGlyph(this.symbol)
+            .fontSize(this.compact ? 17 : 18)
+            .fontColor([this.active ? PILL_ACTIVE_INK : '#E6FFFFFF'])
+            .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+        }
+      }
+      .width(this.compact ? 40 : 44)
+      .height(this.compact ? 40 : 44)
+      .borderRadius(RcRadii.pill)
+      .backgroundColor(this.active ? PILL_ACTIVE_BG : '#17FFFFFF')
+      .border({
+        width: 0.75,
+        color: this.active ? '#FFFFFFFF' : '#2EFFFFFF',
+      })
+
+      Column({ space: 1 }) {
+        Text(this.label)
+          .fontSize(10.5)
+          .fontWeight(FontWeight.Medium)
+          .fontColor('#F2FFFFFF')
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+
+        if (this.sublabel.length > 0) {
+          Text(this.sublabel)
+            .fontSize(9.5)
+            .fontColor(this.active ? '#D9FFFFFF' : '#78FFFFFF')
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+        }
+      }
+      .alignItems(HorizontalAlign.Center)
+    }
+    .layoutWeight(1)
+    .alignItems(HorizontalAlign.Center)
+    .opacity(this.isEnabled ? 1 : 0.42)
+    .enabled(this.isEnabled)
+    .onClick(() => {
+      if (this.isEnabled) {
+        this.onHaptic();
+        this.onTap();
+      }
+    })
+  }
+}
+
+@ComponentV2
+struct CcSplitPill {
+  @Param icon: Resource = RcSymbols.GAMEPAD;
+  @Param title: string = '';
+  @Param statusText: string = '';
+  @Param active: boolean = false;
+  @Event onToggle: () => void = () => {};
+  @Event onOpenSubpage: () => void = () => {};
+  @Event onHaptic: () => void = () => {};
+
+  build() {
+    Row() {
+      Row({ space: 8 }) {
+        SymbolGlyph(this.icon)
+          .fontSize(16)
+          .fontColor([this.active ? PILL_ACTIVE_INK : '#E6FFFFFF'])
+          .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+
+        Column({ space: 1 }) {
+          Text(this.title)
+            .fontSize(12)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(this.active ? PILL_ACTIVE_INK : '#F2FFFFFF')
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+
+          Text(this.statusText)
+            .fontSize(10)
+            .fontColor(this.active ? '#B3141519' : '#8CFFFFFF')
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+        }
+        .layoutWeight(1)
+        .alignItems(HorizontalAlign.Start)
+      }
+      .layoutWeight(1)
+      .height('100%')
+      .padding({ left: 13, right: 6 })
+      .alignItems(VerticalAlign.Center)
+      .onClick(() => {
+        this.onHaptic();
+        this.onToggle();
+      })
+
+      Column()
+        .width(0.75)
+        .height(22)
+        .backgroundColor(this.active ? '#26000000' : '#26FFFFFF')
+
+      Stack({ alignContent: Alignment.Center }) {
+        SymbolGlyph(RcSymbols.CHEVRON_RIGHT)
+          .fontSize(12)
+          .fontColor([this.active ? '#B3141519' : '#99FFFFFF'])
+          .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+      }
+      .width(32)
+      .height('100%')
+      .onClick(() => {
+        this.onHaptic();
+        this.onOpenSubpage();
+      })
+    }
+    .layoutWeight(1)
+    .height(50)
+    .borderRadius(RcRadii.pill)
+    .clip(true)
+    .backgroundColor(this.active ? PILL_ACTIVE_BG : '#17FFFFFF')
+    .border({
+      width: 0.75,
+      color: this.active ? '#FFFFFFFF' : '#2EFFFFFF',
+    })
+    .alignItems(VerticalAlign.Center)
+  }
+}
+
+/**
+ * Apple iOS 26 in-bar full-capsule volume slider:
+ * - Zero circular thumb; full pill-rounded white fill on translucent dark track.
+ * - Dual-layer inverted contrast (white text on dark track, dark ink #141519 on white fill).
+ * - Tap left icon zone (<= 38vp) to toggle mute; drag anywhere to adjust 0..100%.
+ */
+@ComponentV2
+struct CcCapsuleVolumeSlider {
   @Param label: string = '';
   @Param volume: number = 0;
   @Param active: boolean = true;
-  @Param mutedTint: string = '#FFFF9F0A';
+  @Param barHeight: number = 34;
+  @Param mutedText: string = '静音';
   @Event onToggleMute: () => void = () => {};
   @Event onSetVolume: (vol: number) => void = () => {};
   @Event onHaptic: () => void = () => {};
 
-  build() {
+  @Local private trackWidth: number = 280;
+  private downX: number = 0;
+  private moved: boolean = false;
+  private startedInMuteZone: boolean = false;
+  private lastEmittedVol: number = -1;
+
+  @Computed
+  get effectivePct(): number {
+    if (!this.active || this.volume <= 0) {
+      return 0;
+    }
+    return clampVal(Math.round(this.volume), 0, 100);
+  }
+
+  @Computed
+  get valueDisplay(): string {
+    if (!this.active || this.volume <= 0) {
+      return this.mutedText;
+    }
+    return `${Math.round(this.volume)}%`;
+  }
+
+  private emitFromX(localX: number): void {
+    const w: number = this.trackWidth > 0 ? this.trackWidth : 280;
+    const pct: number = Math.round(clampVal((localX / w) * 100, 0, 100));
+    if (pct !== this.lastEmittedVol) {
+      this.lastEmittedVol = pct;
+      this.onSetVolume(pct);
+    }
+  }
+
+  @Builder
+  private buildLabelLayer(inkColor: string, valueColor: string): void {
     Row({ space: 8 }) {
-      Stack({ alignContent: Alignment.Center }) {
-        SymbolGlyph(this.active ? RcSymbols.SPEAKER : RcSymbols.SPEAKER_MUTE)
-          .fontSize(15)
-          .fontColor([this.active ? DarkRcPalette.label : this.mutedTint])
-          .renderingStrategy(SymbolRenderingStrategy.SINGLE)
-      }
-      .width(30)
-      .height(30)
-      .borderRadius(RcRadii.pill)
-      .backgroundColor(this.active ? '#17FFFFFF' : '#10FFFFFF')
-      .border({ width: 0.75, color: '#1FFFFFFF' })
-      .onClick(() => {
-        this.onHaptic();
-        this.onToggleMute();
-      })
+      SymbolGlyph(this.effectivePct > 0 ? RcSymbols.SPEAKER : RcSymbols.SPEAKER_MUTE)
+        .fontSize(14)
+        .fontColor([inkColor])
+        .renderingStrategy(SymbolRenderingStrategy.SINGLE)
 
-      Column({ space: 2 }) {
+      Text(this.label)
+        .fontSize(12)
+        .fontWeight(FontWeight.Medium)
+        .fontColor(inkColor)
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+        .layoutWeight(1)
+
+      Text(this.valueDisplay)
+        .fontSize(11)
+        .fontWeight(FontWeight.Medium)
+        .fontColor(valueColor)
+        .fontFamily('monospace')
+        .maxLines(1)
+    }
+    .width(this.trackWidth > 0 ? this.trackWidth : '100%')
+    .height(this.barHeight)
+    .padding({ left: 12, right: 12 })
+    .alignItems(VerticalAlign.Center)
+  }
+
+  build() {
+    Stack({ alignContent: Alignment.Start }) {
+      // Base layer: light text on dark glass track
+      this.buildLabelLayer('#E6FFFFFF', '#B3FFFFFF')
+
+      // Fill layer: pure white pill clipped to effectivePct% with inverted dark ink
+      if (this.effectivePct > 0) {
         Row() {
-          Text(this.label)
-            .fontSize(12)
-            .fontWeight(FontWeight.Medium)
-            .fontColor(DarkRcPalette.label)
-            .maxLines(1)
-          Blank()
-          Text(`${this.volume}%`)
-            .fontSize(11.5)
-            .fontWeight(FontWeight.Medium)
-            .fontColor(DarkRcPalette.label2)
-            .fontFamily('monospace')
+          this.buildLabelLayer(PILL_ACTIVE_INK, '#B3141519')
         }
-        .width('100%')
-
-        Slider({
-          value: this.volume,
-          min: 0,
-          max: 100,
-          step: 1,
-          style: SliderStyle.OutSet,
-        })
-          .width('100%')
-          .height(22)
-          .trackColor('#33FFFFFF')
-          .selectedColor(this.active ? '#FFFFFFFF' : '#66FFFFFF')
-          .onChange((v: number, mode: SliderChangeMode) => {
-            if (mode === SliderChangeMode.Begin && Math.round(v) === Math.round(this.volume)) {
-              return;
-            }
-            this.onSetVolume(Math.round(v));
-          })
+        .width(`${this.effectivePct}%`)
+        .height(this.barHeight)
+        .backgroundColor('#FFFFFFFF')
+        .borderRadius(RcRadii.pill)
+        .clip(true)
+        .hitTestBehavior(HitTestMode.None)
       }
-      .layoutWeight(1)
     }
     .width('100%')
-    .padding({ left: 4, right: 4, top: 2, bottom: 2 })
-    .alignItems(VerticalAlign.Center)
+    .height(this.barHeight)
+    .borderRadius(RcRadii.pill)
+    .clip(true)
+    .backgroundColor('#5C000000')
+    .border({ width: 0.75, color: '#21FFFFFF' })
+    .onAreaChange((_oldArea: Area, newArea: Area) => {
+      const w: number = typeof newArea.width === 'number' ? newArea.width : 0;
+      if (w > 10 && Math.abs(w - this.trackWidth) > 0.5) {
+        this.trackWidth = w;
+      }
+    })
+    .onTouch((event: TouchEvent) => {
+      event.stopPropagation();
+      const pt: TouchObject | null =
+        event.changedTouches.length > 0
+          ? event.changedTouches[0]
+          : (event.touches.length > 0 ? event.touches[0] : null);
+      if (pt === null) {
+        return;
+      }
+      if (event.type === TouchType.Down) {
+        this.downX = pt.x;
+        this.moved = false;
+        this.startedInMuteZone = pt.x <= 38;
+        this.lastEmittedVol = this.effectivePct;
+      } else if (event.type === TouchType.Move) {
+        if (!this.moved && Math.abs(pt.x - this.downX) > 4) {
+          this.moved = true;
+        }
+        if (this.moved) {
+          this.emitFromX(pt.x);
+        }
+      } else if (event.type === TouchType.Up) {
+        if (!this.moved && this.startedInMuteZone) {
+          this.onHaptic();
+          this.onToggleMute();
+        } else if (!this.moved) {
+          this.onHaptic();
+          this.emitFromX(pt.x);
+        }
+        this.moved = false;
+        this.lastEmittedVol = -1;
+      } else if (event.type === TouchType.Cancel) {
+        this.moved = false;
+        this.lastEmittedVol = -1;
+      }
+    })
   }
 }
 
@@ -256,19 +577,19 @@ struct CcNavRow {
       if (this.icon !== undefined) {
         Stack({ alignContent: Alignment.Center }) {
           SymbolGlyph(this.icon)
-            .fontSize(16)
-            .fontColor([DarkRcPalette.label])
+            .fontSize(14)
+            .fontColor(['#E6FFFFFF'])
             .renderingStrategy(SymbolRenderingStrategy.SINGLE)
         }
-        .width(28)
-        .height(28)
-        .borderRadius(8)
-        .backgroundColor('#14FFFFFF')
+        .width(26)
+        .height(26)
+        .borderRadius(RcRadii.pill)
+        .backgroundColor('#17FFFFFF')
       }
 
-      Column({ space: 2 }) {
+      Column({ space: 1 }) {
         Text(this.title)
-          .fontSize(13.5)
+          .fontSize(13)
           .fontWeight(FontWeight.Medium)
           .fontColor(DarkRcPalette.label)
           .maxLines(1)
@@ -276,7 +597,7 @@ struct CcNavRow {
 
         if (this.subtitle.length > 0) {
           Text(this.subtitle)
-            .fontSize(11)
+            .fontSize(10.5)
             .fontColor(DarkRcPalette.label2)
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -287,20 +608,20 @@ struct CcNavRow {
 
       if (this.valueText.length > 0) {
         Text(this.valueText)
-          .fontSize(12)
+          .fontSize(11.5)
           .fontWeight(this.valueAccent ? FontWeight.Medium : FontWeight.Regular)
-          .fontColor(this.valueAccent ? DarkRcPalette.accent : DarkRcPalette.label2)
+          .fontColor(this.valueAccent ? '#FFFFFFFF' : DarkRcPalette.label2)
           .maxLines(1)
       }
 
       SymbolGlyph(RcSymbols.CHEVRON_RIGHT)
-        .fontSize(13)
+        .fontSize(12)
         .fontColor([DarkRcPalette.label3])
         .renderingStrategy(SymbolRenderingStrategy.SINGLE)
     }
     .width('100%')
-    .padding({ left: 8, right: 8, top: 9, bottom: 9 })
-    .borderRadius(RcRadii.tile)
+    .padding({ left: 10, right: 10, top: 8, bottom: 8 })
+    .borderRadius(12)
     .onClick(() => {
       this.onHaptic();
       this.onTap();
@@ -321,7 +642,7 @@ struct CcToggleRow {
     Row({ space: 10 }) {
       Column({ space: 2 }) {
         Text(this.title)
-          .fontSize(13.5)
+          .fontSize(13)
           .fontWeight(FontWeight.Medium)
           .fontColor(this.isEnabled ? DarkRcPalette.label : DarkRcPalette.label3)
           .maxLines(1)
@@ -352,7 +673,7 @@ struct CcToggleRow {
         .enabled(this.isEnabled)
     }
     .width('100%')
-    .padding({ left: 8, right: 8, top: 8, bottom: 8 })
+    .padding({ left: 8, right: 8, top: 7, bottom: 7 })
     .alignItems(VerticalAlign.Center)
   }
 }
@@ -371,14 +692,14 @@ struct CcSegmentedBar {
           Text(opt.label)
             .fontSize(11.5)
             .fontWeight(this.selectedKey === opt.key ? FontWeight.Medium : FontWeight.Normal)
-            .fontColor(this.selectedKey === opt.key ? '#FF141519' : DarkRcPalette.label)
+            .fontColor(this.selectedKey === opt.key ? PILL_ACTIVE_INK : DarkRcPalette.label)
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
         }
         .layoutWeight(1)
         .height(30)
         .borderRadius(RcRadii.pill)
-        .backgroundColor(this.selectedKey === opt.key ? '#F2FFFFFF' : Color.Transparent)
+        .backgroundColor(this.selectedKey === opt.key ? PILL_ACTIVE_BG : Color.Transparent)
         .opacity(opt.disabled === true ? 0.38 : 1)
         .enabled(opt.disabled !== true)
         .onClick(() => {
@@ -451,10 +772,13 @@ struct CcSliderRow {
 }
 
 /**
- * Fullscreen Control Center popover — 1:1 ArkUI V2 port of Android `FullscreenControlCenter.kt`.
+ * Fullscreen Control Center — SLIM-G6-A Apple iOS 26 Dark Liquid Glass design.
  *
- * Covers all 11 subpages: Root, Display, Quality, Audio, Gamepad, KeyboardMouse,
- * KeyboardMouseProfiles, Security, KeyboardShortcuts, TouchFeedback, and Guide.
+ * - Universal clamped layout driven purely from available window dimensions (availW, availH)
+ *   to support phones, wide phones, Pura X, Mate XT tri-fold, MatePad, and split-screen.
+ * - Zero blue accents; pure-white active pills/orbs with dark ink #141519.
+ * - Covers all 12 pages: Root, Display, Quality, Audio, FileTransfer, Gamepad,
+ *   KeyboardMouse, KeyboardMouseProfiles, Security, KeyboardShortcuts, TouchFeedback, Guide.
  */
 @ComponentV2
 export struct FullscreenControlCenter {
@@ -473,6 +797,8 @@ export struct FullscreenControlCenter {
   @Param hasOwnRelay: boolean = false;
   @Param edgeAutoHide: boolean = true;
   @Param canCaptureMouse: boolean = false;
+  @Param clipboardSyncEnabled: boolean = true;
+  @Param fileTransfers: ReadonlyArray<TransferJobSnapshot> = [];
 
   // Displays
   @Param monitors: ReadonlyArray<MonitorInfo> = [];
@@ -541,6 +867,11 @@ export struct FullscreenControlCenter {
   @Event onSendForceQuitMac: () => void = () => {};
   @Event onSetNativeMultiTouch: (enabled: boolean) => void = () => {};
   @Event onSetEdgeAutoHide: (enabled: boolean) => void = () => {};
+  @Event onSetClipboardSyncEnabled: (enabled: boolean) => void = () => {};
+  @Event onSendFile: () => void = () => {};
+  @Event onCancelFileTransfer: (jobId: string) => void = () => {};
+  @Event onRetryFileTransfer: (jobId: string) => void = () => {};
+  @Event onDismissFileTransfer: (jobId: string) => void = () => {};
   @Event onCaptureMouse: () => void = () => {};
   @Event onUpdateFeedbackPrefs: (next: FeedbackPrefs) => void = () => {};
   @Event onPreviewHaptic: (level: HapticLevel) => void = () => {};
@@ -592,6 +923,43 @@ export struct FullscreenControlCenter {
   }
 
   @Computed
+  get availW(): number {
+    return Math.max(280, this.env.windowWidthVp - this.env.safeLeft - this.env.safeRight);
+  }
+
+  @Computed
+  get availH(): number {
+    return Math.max(220, this.env.windowHeightVp - this.env.safeTop - this.env.safeBottom);
+  }
+
+  @Computed
+  get isDualColumn(): boolean {
+    return this.availW >= 580;
+  }
+
+  @Computed
+  get isTabletTier(): boolean {
+    return this.availW >= 960 && this.availH >= 560;
+  }
+
+  @Computed
+  get sheetWidth(): number {
+    if (this.isDualColumn) {
+      const cap: number = this.isTabletTier ? 820 : 760;
+      return Math.min(this.availW - 32, cap);
+    }
+    return Math.min(this.availW - 24, 420);
+  }
+
+  @Computed
+  get sheetMaxHeight(): number {
+    if (this.isDualColumn) {
+      return Math.min(this.availH - 24, this.availH >= 560 ? 440 : this.availH - 24);
+    }
+    return Math.min(this.availH - 36, 680);
+  }
+
+  @Computed
   get resolvedDeviceTitle(): string {
     const trimmed: string = this.deviceName.trim();
     if (trimmed.length > 0) {
@@ -629,23 +997,6 @@ export struct FullscreenControlCenter {
   }
 
   @Computed
-  get monitorSegmentOptions(): SegOption[] {
-    const result: SegOption[] = [];
-    let virtN = 0;
-    for (let i = 0; i < this.monitors.length; i++) {
-      const m: MonitorInfo = this.monitors[i];
-      if (m.isVirtual) {
-        virtN++;
-      }
-      result.push({
-        key: `${m.index}`,
-        label: this.strings.monitorTitle(m.index, m.primary, m.isVirtual, virtN),
-      });
-    }
-    return result;
-  }
-
-  @Computed
   get canUseNativeMultiTouch(): boolean {
     return this.touchMode === TouchMode.Direct && this.hostSupportsMultiTouch;
   }
@@ -663,18 +1014,6 @@ export struct FullscreenControlCenter {
     return mon.dpiPercent;
   }
 
-  @Computed
-  get popoverWidth(): number {
-    const maxW: number = Math.max(280, this.env.windowWidthVp - this.env.safeLeft - this.env.safeRight - 24);
-    return Math.min(344, maxW);
-  }
-
-  @Computed
-  get popoverMaxHeight(): number {
-    const availH: number = Math.max(0, this.env.windowHeightVp - this.env.safeTop - this.env.safeBottom - 36);
-    return Math.min(580, availH);
-  }
-
   private qualitySummary(): string {
     const s: RcStrings = this.strings;
     const resText: string =
@@ -682,7 +1021,35 @@ export struct FullscreenControlCenter {
         ? s.fsAuto
         : (this.quality.resPreset === 1 ? s.fsNative : `${this.quality.resPreset}p`);
     const fpsText: string = this.quality.fpsPreset === 0 ? s.fsAuto : `${this.quality.fpsPreset}fps`;
-    return `${resText} · ${fpsText}`;
+    const routeText: string = this.quality.relayOnly
+      ? (s.isEn ? 'Relay' : '中转')
+      : (s.isEn ? 'Direct' : '直连');
+    return `${routeText} · ${resText} · ${fpsText}`;
+  }
+
+  private fileTransferSummary(): string {
+    let activeCount: number = 0;
+    let firstActivePct: number = 0;
+    for (let i = 0; i < this.fileTransfers.length; i++) {
+      const job: TransferJobSnapshot = this.fileTransfers[i];
+      if (isTransferActive(job.phase)) {
+        if (activeCount === 0) {
+          firstActivePct = transferProgressPercent(job);
+        }
+        activeCount++;
+      }
+    }
+    if (activeCount > 0) {
+      return this.strings.isEn
+        ? `${activeCount} transferring · ${firstActivePct}%`
+        : `${activeCount} 项传输中 · ${firstActivePct}%`;
+    }
+    if (this.fileTransfers.length > 0) {
+      return this.strings.isEn
+        ? `${this.fileTransfers.length} transfer records`
+        : `共 ${this.fileTransfers.length} 条传输记录`;
+    }
+    return this.strings.isEn ? 'Send files & view progress' : '传输文件与查看进度';
   }
 
   private updateQualityPatch(
@@ -719,24 +1086,118 @@ export struct FullscreenControlCenter {
       p.tapTextAutoIme === d.tapTextAutoIme;
   }
 
-  private nativeMultiTouchSubtitle(): string {
-    if (this.touchMode !== TouchMode.Direct) {
-      return this.strings.isEn ? 'Direct mode only' : '仅直触模式可用';
+  private transferMetaText(job: TransferJobSnapshot): string {
+    if (job.progressLine.length > 0) {
+      return job.progressLine;
     }
-    if (!this.hostSupportsMultiTouch) {
-      return this.strings.isEn
-        ? 'Requires a supported Windows host and input permission'
-        : '需要支持此功能的 Windows 被控端和输入权限';
+    if (job.phase === 'Failed') {
+      return job.errorMessage !== null && job.errorMessage.length > 0
+        ? job.errorMessage
+        : (this.strings.isEn ? 'Transfer failed' : '传输失败');
     }
-    return this.strings.isEn ? 'Pass multi-touch · locked at 1:1' : '多指直传远程，画面锁定 1:1';
+    if (job.phase === 'Cancelled') {
+      return this.strings.isEn ? 'Transfer canceled' : '传输已取消';
+    }
+    if (job.phase === 'Completed') {
+      const sizeStr: string = job.bytesTotal > 0 ? formatFileSize(job.bytesTotal) : '';
+      const dirInfo: string = job.direction === 'Receive' && job.savedDir !== null && job.savedDir.length > 0
+        ? job.savedDir
+        : (this.strings.isEn ? `Sent to ${this.resolvedDeviceTitle}` : `已送达 ${this.resolvedDeviceTitle}`);
+      return sizeStr.length > 0
+        ? `${job.filesDone}/${job.filesTotal} · ${sizeStr} · ${dirInfo}`
+        : `${job.filesDone}/${job.filesTotal} · ${dirInfo}`;
+    }
+    const doneStr: string = formatFileSize(job.bytesDone);
+    const totalStr: string = formatFileSize(job.bytesTotal);
+    return `${doneStr} / ${totalStr}`;
   }
 
   @Builder
-  private buildRootPage() {
+  private buildMonitorPillStrip(): void {
     Scroll() {
-      Column({ space: 6 }) {
-        // 1. Top header row: green status dot + device name + live fps · rttMs + VPN hint
-        Row({ space: 8 }) {
+      Row({ space: 4 }) {
+        ForEach(this.monitors.slice(), (mon: MonitorInfo, idx: number) => {
+          Row() {
+            Text(this.strings.monitorTitle(mon.index, mon.primary, mon.isVirtual, virtualMonitorOrdinal(this.monitors, idx)))
+              .fontSize(11)
+              .fontWeight(mon.index === this.currentMonitorIndex ? FontWeight.Medium : FontWeight.Normal)
+              .fontColor(mon.index === this.currentMonitorIndex ? PILL_ACTIVE_INK : '#E6FFFFFF')
+              .maxLines(1)
+          }
+          .height(24)
+          .padding({ left: 9, right: 9 })
+          .borderRadius(RcRadii.pill)
+          .backgroundColor(mon.index === this.currentMonitorIndex ? PILL_ACTIVE_BG : '#14FFFFFF')
+          .border({
+            width: 0.75,
+            color: mon.index === this.currentMonitorIndex ? '#FFFFFFFF' : '#24FFFFFF',
+          })
+          .alignItems(VerticalAlign.Center)
+          .onClick(() => {
+            if (mon.index !== this.currentMonitorIndex) {
+              this.onHaptic();
+              this.onSelectMonitor(mon.index);
+            }
+          })
+        }, (mon: MonitorInfo, idx: number) => `top_mon_${mon.index}_${mon.id}_v${virtualMonitorOrdinal(this.monitors, idx)}`)
+
+        if (!this.hostMac) {
+          Stack({ alignContent: Alignment.Center }) {
+            SymbolGlyph(RcSymbols.PLUS)
+              .fontSize(12)
+              .fontColor(['#E6FFFFFF'])
+              .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+          }
+          .width(24)
+          .height(24)
+          .borderRadius(RcRadii.pill)
+          .backgroundColor(this.canCreateVirtualDisplay ? '#17FFFFFF' : '#0DFFFFFF')
+          .border({ width: 0.75, color: '#24FFFFFF' })
+          .opacity(this.canCreateVirtualDisplay ? 1 : 0.42)
+          .enabled(this.canCreateVirtualDisplay)
+          .onClick(() => {
+            if (this.canCreateVirtualDisplay) {
+              this.onHaptic();
+              this.onDismiss();
+              this.onOpenCreateDisplay();
+            }
+          })
+        }
+
+        Row({ space: 2 }) {
+          Text(this.strings.fsManage)
+            .fontSize(11)
+            .fontWeight(FontWeight.Medium)
+            .fontColor('#CCFFFFFF')
+            .maxLines(1)
+          SymbolGlyph(RcSymbols.CHEVRON_RIGHT)
+            .fontSize(10)
+            .fontColor(['#99FFFFFF'])
+            .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+        }
+        .height(24)
+        .padding({ left: 8, right: 7 })
+        .borderRadius(RcRadii.pill)
+        .backgroundColor('#12FFFFFF')
+        .border({ width: 0.75, color: '#1FFFFFFF' })
+        .alignItems(VerticalAlign.Center)
+        .onClick(() => {
+          this.onHaptic();
+          this.page = ControlCenterPage.Display;
+        })
+      }
+      .alignItems(VerticalAlign.Center)
+    }
+    .scrollable(ScrollDirection.Horizontal)
+    .scrollBar(BarState.Off)
+  }
+
+  @Builder
+  private buildRootHeader(): void {
+    Column({ space: 6 }) {
+      Row({ space: 8 }) {
+        // Left: status dot + device name + telemetry
+        Row({ space: 6 }) {
           Column()
             .width(7)
             .height(7)
@@ -744,109 +1205,189 @@ export struct FullscreenControlCenter {
             .backgroundColor(DarkRcPalette.green)
 
           Text(this.resolvedDeviceTitle)
-            .fontSize(14)
+            .fontSize(13.5)
             .fontWeight(FontWeight.Medium)
             .fontColor(DarkRcPalette.label)
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
-            .layoutWeight(1)
+            .constraintSize({ maxWidth: this.isDualColumn ? 130 : 140 })
 
-          Text(`${this.stats.fps} fps · ${this.stats.rttMs} ms`)
+          Column()
+            .width(0.75)
+            .height(12)
+            .backgroundColor('#2EFFFFFF')
+
+          Text(`${this.stats.fps} fps`)
             .fontSize(11)
             .fontColor(DarkRcPalette.label2)
             .fontFamily('monospace')
             .maxLines(1)
+
+          Text('·')
+            .fontSize(11)
+            .fontColor(DarkRcPalette.label3)
+
+          Text(`${this.stats.rttMs} ms`)
+            .fontSize(11)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(PING_GREEN)
+            .fontFamily('monospace')
+            .maxLines(1)
         }
-        .width('100%')
-        .padding({ left: 4, right: 4, top: 2, bottom: 2 })
         .alignItems(VerticalAlign.Center)
 
-        if (this.vpnDegraded) {
-          Text(this.strings.fsVpnDegradeHint)
-            .fontSize(11)
-            .lineHeight(15)
-            .fontColor(DarkRcPalette.warnText)
-            .width('100%')
-            .padding({ left: 4, right: 4, bottom: 2 })
+        if (this.isDualColumn) {
+          Column()
+            .width(0.75)
+            .height(14)
+            .backgroundColor('#26FFFFFF')
+
+          Column() {
+            this.buildMonitorPillStrip()
+          }
+          .layoutWeight(1)
+          .alignItems(HorizontalAlign.Start)
+        } else {
+          Blank()
         }
 
-        HairlineDivider({ darkOverlay: true })
+        // Right: ONLY circular × close button
+        CcCircleCloseButton({
+          btnSize: 28,
+          iconSize: 12,
+          accessibilityLabel: this.strings.close,
+          onTap: () => this.onDismiss(),
+          onHaptic: () => this.onHaptic(),
+        })
+      }
+      .width('100%')
+      .alignItems(VerticalAlign.Center)
 
-        // 2. Current Display section: "当前显示" + "管理 ›" + segmented monitor switcher + "+" button
-        CcSubHeaderLinkRow({
-          leftText: this.strings.fsCurrentDisplay,
-          rightText: this.strings.fsManage,
-          onRightClick: () => {
-            this.page = ControlCenterPage.Display;
+      if (!this.isDualColumn) {
+        Row() {
+          this.buildMonitorPillStrip()
+        }
+        .width('100%')
+      }
+
+      if (this.vpnDegraded) {
+        Text(this.strings.fsVpnDegradeHint)
+          .fontSize(10.5)
+          .lineHeight(14)
+          .fontColor(DarkRcPalette.warnText)
+          .width('100%')
+          .padding({ left: 2, right: 2 })
+      }
+    }
+    .width('100%')
+  }
+
+  @Builder
+  private buildLeftColumnContent(): void {
+    Column({ space: 10 }) {
+      // 1. 5-Orb Quick Toggles
+      Row({ space: 4 }) {
+        CcOrbButton({
+          symbol: RcSymbols.EYE_SLASH,
+          label: this.strings.isEn ? 'Privacy' : '隐私屏',
+          sublabel: (this.pendingPrivacy !== null ? this.pendingPrivacy : this.privacyScreen)
+            ? this.strings.fsStateOn
+            : this.strings.fsStateOff,
+          active: this.pendingPrivacy !== null ? this.pendingPrivacy : this.privacyScreen,
+          isEnabled: this.privacyAllowed && this.pendingPrivacy === null,
+          compact: this.availW < 380,
+          onTap: () => this.onSetPrivacyScreen(!this.privacyScreen),
+          onHaptic: () => this.onHaptic(),
+        })
+
+        CcOrbButton({
+          mediaIcon: RcMediaIcons.MOUSE,
+          label: this.strings.isEn ? 'Game Mouse' : '游戏鼠标',
+          sublabel: this.canCaptureMouse
+            ? (this.strings.isEn ? 'Capture' : '点击启用')
+            : (this.strings.isEn ? 'Unavailable' : '不可用'),
+          active: false,
+          isEnabled: this.canCaptureMouse,
+          compact: this.availW < 380,
+          onTap: () => {
+            this.onDismiss();
+            this.onCaptureMouse();
           },
           onHaptic: () => this.onHaptic(),
         })
 
-        Row({ space: 6 }) {
-          if (this.monitors.length > 0) {
-            Column() {
-              CcSegmentedBar({
-                options: this.monitorSegmentOptions,
-                selectedKey: `${this.activeMonitor !== null ? this.activeMonitor.index : this.currentMonitorIndex}`,
-                onSelect: (k: string) => this.onSelectMonitor(Number(k)),
-                onHaptic: () => this.onHaptic(),
-              })
-            }
-            .layoutWeight(1)
-          } else {
-            Text(this.strings.vdNoDisplayTitle)
-              .fontSize(12)
-              .fontColor(DarkRcPalette.label2)
-              .maxLines(1)
-              .textOverflow({ overflow: TextOverflow.Ellipsis })
-              .layoutWeight(1)
-              .padding({ left: 4 })
-          }
+        CcOrbButton({
+          symbol: RcSymbols.CLIPBOARD,
+          label: this.strings.isEn ? 'Clipboard' : '剪贴板同步',
+          sublabel: this.clipboardSyncEnabled ? this.strings.fsStateOn : this.strings.fsStateOff,
+          active: this.clipboardSyncEnabled,
+          isEnabled: true,
+          compact: this.availW < 380,
+          onTap: () => this.onSetClipboardSyncEnabled(!this.clipboardSyncEnabled),
+          onHaptic: () => this.onHaptic(),
+        })
 
-          if (!this.hostMac) {
-            Stack({ alignContent: Alignment.Center }) {
-              SymbolGlyph(RcSymbols.PLUS)
-                .fontSize(15)
-                .fontColor([DarkRcPalette.label])
-                .renderingStrategy(SymbolRenderingStrategy.SINGLE)
-            }
-            .width(34)
-            .height(34)
-            .borderRadius(RcRadii.pill)
-            .backgroundColor(this.canCreateVirtualDisplay ? '#17FFFFFF' : '#0DFFFFFF')
-            .border({ width: 0.75, color: '#1FFFFFFF' })
-            .opacity(this.canCreateVirtualDisplay ? 1 : 0.45)
-            .enabled(this.canCreateVirtualDisplay)
-            .onClick(() => {
-              if (this.canCreateVirtualDisplay) {
-                this.onHaptic();
-                this.onDismiss();
-                this.onOpenCreateDisplay();
-              }
-            })
-          }
-        }
-        .width('100%')
-        .padding({ left: 2, right: 2, bottom: 2 })
-        .alignItems(VerticalAlign.Center)
-
-        // 3. Native Multi-Touch toggle (non-Mac)
         if (!this.hostMac) {
-          HairlineDivider({ darkOverlay: true })
-
-          CcToggleRow({
-            title: this.strings.isEn ? 'Native multi-touch' : '原生多点触控',
-            subtitle: this.nativeMultiTouchSubtitle(),
-            checked: this.canUseNativeMultiTouch && this.nativeMultiTouch,
+          CcOrbButton({
+            symbol: RcSymbols.TOUCHPAD,
+            label: this.strings.isEn ? 'Multi-Touch' : '原生多点',
+            sublabel: (this.canUseNativeMultiTouch && this.nativeMultiTouch)
+              ? this.strings.fsStateOn
+              : this.strings.fsStateOff,
+            active: this.canUseNativeMultiTouch && this.nativeMultiTouch,
             isEnabled: this.canUseNativeMultiTouch,
-            onCheckedChange: (next: boolean) => this.onSetNativeMultiTouch(next),
+            compact: this.availW < 380,
+            onTap: () => this.onSetNativeMultiTouch(!this.nativeMultiTouch),
             onHaptic: () => this.onHaptic(),
           })
         }
 
-        HairlineDivider({ darkOverlay: true })
+        CcOrbButton({
+          symbol: RcSymbols.MORE,
+          label: this.strings.isEn ? 'Edge Hide' : '胶囊缩光条',
+          sublabel: this.edgeAutoHide ? this.strings.fsStateOn : this.strings.fsStateOff,
+          active: this.edgeAutoHide,
+          isEnabled: true,
+          compact: this.availW < 380,
+          onTap: () => this.onSetEdgeAutoHide(!this.edgeAutoHide),
+          onHaptic: () => this.onHaptic(),
+        })
+      }
+      .width('100%')
+      .alignItems(VerticalAlign.Top)
 
-        // 4. Audio section: "声音" + statusSummary link + dual volume sliders
+      // 2. Two Split Pills: Virtual Gamepad (non-Mac) + Virtual KBM
+      Row({ space: 8 }) {
+        if (!this.hostMac) {
+          CcSplitPill({
+            icon: RcSymbols.GAMEPAD,
+            title: this.strings.isEn ? 'Gamepad' : '虚拟手柄',
+            statusText: this.virtualGamepadOpen ? this.strings.fsStateOn : this.strings.fsStateOff,
+            active: this.virtualGamepadOpen,
+            onToggle: () => this.onSetVirtualGamepadOpen(!this.virtualGamepadOpen),
+            onOpenSubpage: () => {
+              this.page = ControlCenterPage.Gamepad;
+            },
+            onHaptic: () => this.onHaptic(),
+          })
+        }
+
+        CcSplitPill({
+          icon: RcSymbols.KEYBOARD,
+          title: this.strings.kbmStrings.title,
+          statusText: this.virtualKbmOpen ? this.strings.kbmStrings.stateOn : this.strings.kbmStrings.stateOff,
+          active: this.virtualKbmOpen,
+          onToggle: () => this.onSetVirtualKbmOpen(!this.virtualKbmOpen),
+          onOpenSubpage: () => {
+            this.page = ControlCenterPage.KeyboardMouse;
+          },
+          onHaptic: () => this.onHaptic(),
+        })
+      }
+      .width('100%')
+
+      // 3. Expanded 24vp Volume Glass Card with 2 in-bar full-capsule sliders
+      Column({ space: 8 }) {
         CcSubHeaderLinkRow({
           leftText: this.strings.fsAudio,
           rightText: this.audio.statusSummary,
@@ -856,33 +1397,45 @@ export struct FullscreenControlCenter {
           onHaptic: () => this.onHaptic(),
         })
 
-        CcAudioSliderRow({
+        CcCapsuleVolumeSlider({
           label: this.strings.fsHostSpeaker,
           volume: this.audio.displayHostVolume,
           active: this.audio.displayHostVolume > 0,
-          mutedTint: '#FFFF9F0A',
+          barHeight: this.isTabletTier ? 36 : 34,
+          mutedText: this.strings.isEn ? 'Muted' : '静音',
           onToggleMute: () => this.onToggleHostAudioMute(),
           onSetVolume: (v: number) => this.onSetHostAudioVolume(v),
           onHaptic: () => this.onHaptic(),
         })
 
-        CcAudioSliderRow({
+        CcCapsuleVolumeSlider({
           label: this.strings.fsStreamToPhone,
           volume: this.audio.displayVolume,
           active: this.audio.enabled && this.audio.volume > 0,
-          mutedTint: DarkRcPalette.label2,
+          barHeight: this.isTabletTier ? 36 : 34,
+          mutedText: this.strings.isEn ? 'Muted' : '静音',
           onToggleMute: () => this.onToggleAudioEnabled(),
           onSetVolume: (v: number) => this.onSetAudioVolume(v),
           onHaptic: () => this.onHaptic(),
         })
+      }
+      .width('100%')
+      .padding({ left: 12, right: 12, top: 11, bottom: 12 })
+      .borderRadius(24)
+      .backgroundColor(CARD_BG)
+      .border({ width: 0.75, color: CARD_BORDER })
+    }
+    .width('100%')
+  }
 
-        HairlineDivider({ darkOverlay: true })
-
-        // 5. Frequent subpages (exact Android order)
+  @Builder
+  private buildRightColumnContent(): void {
+    Column({ space: 10 }) {
+      // 1. Unified Settings Glass Card (5 nav rows)
+      Column({ space: 2 }) {
         CcNavRow({
           icon: RcSymbols.SETTINGS,
           title: this.strings.fsNavQualityTitle,
-          subtitle: this.strings.fsNavQualitySub,
           valueText: this.qualitySummary(),
           onTap: () => {
             this.page = ControlCenterPage.Quality;
@@ -890,10 +1443,11 @@ export struct FullscreenControlCenter {
           onHaptic: () => this.onHaptic(),
         })
 
+        HairlineDivider({ darkOverlay: true })
+
         CcNavRow({
           icon: RcSymbols.SHIELD,
           title: this.strings.fsNavSecurityTitle,
-          subtitle: this.strings.fsNavSecuritySub,
           valueText: this.privacyScreen ? this.strings.fsPrivacyOnShort : this.strings.fsSystemControlShort,
           valueAccent: this.privacyScreen,
           onTap: () => {
@@ -902,39 +1456,11 @@ export struct FullscreenControlCenter {
           onHaptic: () => this.onHaptic(),
         })
 
-        if (!this.hostMac) {
-          CcNavRow({
-            icon: RcSymbols.GAMEPAD,
-            title: this.strings.fsNavGamepadTitle,
-            subtitle: this.strings.fsNavGamepadSub,
-            valueText: this.virtualGamepadOpen ? this.strings.fsStateOn : this.strings.fsStateOff,
-            valueAccent: this.virtualGamepadOpen,
-            onTap: () => {
-              this.page = ControlCenterPage.Gamepad;
-            },
-            onHaptic: () => this.onHaptic(),
-          })
-        }
-
-        CcNavRow({
-          icon: RcSymbols.KEYBOARD,
-          title: this.strings.kbmStrings.title,
-          subtitle: this.strings.kbmStrings.subtitle,
-          valueText: this.virtualKbmOpen ? this.strings.kbmStrings.stateOn : this.strings.kbmStrings.stateOff,
-          valueAccent: this.virtualKbmOpen,
-          onTap: () => {
-            this.page = ControlCenterPage.KeyboardMouse;
-          },
-          onHaptic: () => this.onHaptic(),
-        })
-
         HairlineDivider({ darkOverlay: true })
 
-        // 6. Low-frequency preferences & guide (exact Android order)
         CcNavRow({
           icon: RcSymbols.KEYBOARD,
           title: this.strings.isEn ? 'Keyboard Shortcuts' : '自定义键盘快捷键',
-          subtitle: this.strings.isEn ? 'Drag to reorder · add or remove keys' : '拖拽排序 · 增删按键',
           valueText: this.strings.isEn ? `${this.morphOrder.length} keys` : `${this.morphOrder.length} 键`,
           onTap: () => {
             this.page = ControlCenterPage.KeyboardShortcuts;
@@ -942,36 +1468,11 @@ export struct FullscreenControlCenter {
           onHaptic: () => this.onHaptic(),
         })
 
-        if (this.canCaptureMouse) {
-          CcNavRow({
-            icon: RcSymbols.TOUCHPAD,
-            title: this.strings.isEn ? 'Game mouse' : '游戏鼠标',
-            subtitle: this.strings.isEn
-              ? "Auto-switches for most games; enable manually if camera won't turn"
-              : '大部分游戏自动切换；仅在视角转不动时手动开启',
-            valueText: this.strings.isEn ? 'Capture' : '启用',
-            onTap: () => {
-              this.onDismiss();
-              this.onCaptureMouse();
-            },
-            onHaptic: () => this.onHaptic(),
-          })
-        }
-
-        CcToggleRow({
-          title: this.strings.isEn ? 'Edge Pill Auto-Hide' : '胶囊贴边缩为光条',
-          subtitle: this.strings.isEn
-            ? 'Fold into a light bar at screen edges; tap to expand'
-            : '拖到屏幕边缘自动藏成光条，轻触弹回',
-          checked: this.edgeAutoHide,
-          onCheckedChange: (next: boolean) => this.onSetEdgeAutoHide(next),
-          onHaptic: () => this.onHaptic(),
-        })
+        HairlineDivider({ darkOverlay: true })
 
         CcNavRow({
           icon: RcSymbols.TOUCHPAD,
           title: this.strings.secTouchFeedback,
-          subtitle: this.strings.fbNavSubtitle,
           valueText: this.isFeedbackPrefsDefault()
             ? (this.strings.isEn ? 'Default' : '默认')
             : (this.strings.isEn ? 'Custom' : '已自定义'),
@@ -981,12 +1482,11 @@ export struct FullscreenControlCenter {
           onHaptic: () => this.onHaptic(),
         })
 
+        HairlineDivider({ darkOverlay: true })
+
         CcNavRow({
-          icon: RcSymbols.TOUCHPAD,
+          icon: RcSymbols.DISPLAY,
           title: this.strings.isEn ? 'Gesture & UI Guide' : '操作指南',
-          subtitle: this.hostMac
-            ? (this.strings.isEn ? 'Touch gestures · keyboard · Mac keys' : '手势说明 · 键盘自定义 · Mac 按键')
-            : (this.strings.isEn ? 'Touch gestures · keyboard · gamepad' : '手势说明 · 键盘自定义 · 手柄'),
           valueText: this.touchMode === TouchMode.Direct
             ? (this.strings.isEn ? 'Direct' : '直触')
             : (this.strings.isEn ? 'Trackpad' : '触控板'),
@@ -997,19 +1497,312 @@ export struct FullscreenControlCenter {
         })
       }
       .width('100%')
-      .padding({ bottom: 4 })
+      .padding({ left: 4, right: 4, top: 4, bottom: 4 })
+      .borderRadius(24)
+      .backgroundColor(CARD_BG)
+      .border({ width: 0.75, color: CARD_BORDER })
+
+      // 2. Standalone Bottom-Right File Transfer Card (ZERO "发送文字")
+      Row({ space: 10 }) {
+        Stack({ alignContent: Alignment.Center }) {
+          SymbolGlyph(RcSymbols.FILE)
+            .fontSize(15)
+            .fontColor(['#F2FFFFFF'])
+            .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+        }
+        .width(32)
+        .height(32)
+        .borderRadius(RcRadii.pill)
+        .backgroundColor('#17FFFFFF')
+
+        Column({ space: 1 }) {
+          Text(this.strings.isEn ? 'File Transfer' : '文件传输')
+            .fontSize(13)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(DarkRcPalette.label)
+            .maxLines(1)
+
+          Text(this.fileTransferSummary())
+            .fontSize(10.5)
+            .fontColor(DarkRcPalette.label2)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+        }
+        .layoutWeight(1)
+        .alignItems(HorizontalAlign.Start)
+
+        // Pure-white CTA pill: ↑ 发文件
+        Row({ space: 3 }) {
+          Text('↑')
+            .fontSize(11.5)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(PILL_ACTIVE_INK)
+          Text(this.strings.isEn ? 'Send' : '发文件')
+            .fontSize(11.5)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(PILL_ACTIVE_INK)
+            .maxLines(1)
+        }
+        .height(30)
+        .padding({ left: 11, right: 11 })
+        .borderRadius(RcRadii.pill)
+        .backgroundColor(PILL_ACTIVE_BG)
+        .alignItems(VerticalAlign.Center)
+        .onClick(() => {
+          this.onHaptic();
+          this.onSendFile();
+        })
+
+        SymbolGlyph(RcSymbols.CHEVRON_RIGHT)
+          .fontSize(12)
+          .fontColor([DarkRcPalette.label3])
+          .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+      }
+      .width('100%')
+      .constraintSize({ minHeight: 56 })
+      .padding({ left: 12, right: 10, top: 10, bottom: 10 })
+      .borderRadius(22)
+      .backgroundColor(CARD_BG)
+      .border({ width: 0.75, color: CARD_BORDER })
+      .alignItems(VerticalAlign.Center)
+      .onClick(() => {
+        this.onHaptic();
+        this.page = ControlCenterPage.FileTransfer;
+      })
     }
-    .scrollBar(BarState.Off).align(Alignment.Top)
+    .width('100%')
+  }
+
+  @Builder
+  private buildRootPage(): void {
+    Column({ space: 10 }) {
+      this.buildRootHeader()
+
+      Scroll() {
+        if (this.isDualColumn) {
+          Row({ space: 10 }) {
+            Column() {
+              this.buildLeftColumnContent()
+            }
+            .layoutWeight(48)
+            .alignItems(HorizontalAlign.Start)
+
+            Column() {
+              this.buildRightColumnContent()
+            }
+            .layoutWeight(52)
+            .alignItems(HorizontalAlign.Start)
+          }
+          .width('100%')
+          .alignItems(VerticalAlign.Top)
+          .padding({ bottom: 2 })
+        } else {
+          Column({ space: 10 }) {
+            this.buildLeftColumnContent()
+            this.buildRightColumnContent()
+          }
+          .width('100%')
+          .padding({ bottom: 4 })
+        }
+      }
+      .scrollBar(BarState.Off)
+      .align(Alignment.Top)
+      .layoutWeight(1)
+    }
+    .width('100%')
     .layoutWeight(1)
   }
 
   @Builder
-  private buildDisplayPage() {
+  private buildFileTransferPage(): void {
+    Column({ space: 8 }) {
+      CcSubHeader({
+        title: this.strings.isEn ? 'File Transfer' : '文件传输',
+        backLabel: this.strings.back,
+        actionText: this.strings.isEn ? '↑ Send File' : '↑ 发送文件',
+        onBack: () => {
+          this.page = ControlCenterPage.Root;
+        },
+        onClose: () => this.onDismiss(),
+        onAction: () => this.onSendFile(),
+        onHaptic: () => this.onHaptic(),
+      })
+
+      Column({ space: 8 }) {
+        Row({ space: 6 }) {
+          Text(this.strings.isEn ? 'Transfer Queue' : '传输任务')
+            .fontSize(12)
+            .fontWeight(FontWeight.Medium)
+            .fontColor('#CCFFFFFF')
+            .maxLines(1)
+          Blank()
+          Text(this.strings.isEn ? 'Saved to Download/RemoteControl/' : '接收目录：Download/RemoteControl/')
+            .fontSize(10.5)
+            .fontColor(DarkRcPalette.label3)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+        }
+        .width('100%')
+
+        Scroll() {
+          Column({ space: 8 }) {
+            if (this.fileTransfers.length === 0) {
+              Column({ space: 6 }) {
+                Text(this.strings.isEn ? 'No active transfers' : '当前没有传输任务')
+                  .fontSize(12.5)
+                  .fontColor(DarkRcPalette.label2)
+                Text(this.strings.isEn ? 'Tap "Send File" to pick files from this device' : '点击右上角「发送文件」从本机选择文件发送')
+                  .fontSize(11)
+                  .fontColor(DarkRcPalette.label3)
+              }
+              .width('100%')
+              .padding({ top: 32, bottom: 32 })
+              .alignItems(HorizontalAlign.Center)
+            } else {
+              ForEach(this.fileTransfers.slice(), (job: TransferJobSnapshot) => {
+                Column({ space: 6 }) {
+                  Row({ space: 8 }) {
+                    Stack({ alignContent: Alignment.Center }) {
+                      Text(job.direction === 'Send' ? '↑' : '↓')
+                        .fontSize(13)
+                        .fontWeight(FontWeight.Bold)
+                        .fontColor('#F2FFFFFF')
+                    }
+                    .width(26)
+                    .height(26)
+                    .borderRadius(RcRadii.pill)
+                    .backgroundColor('#1AFFFFFF')
+
+                    Column({ space: 2 }) {
+                      Text(job.title)
+                        .fontSize(12.5)
+                        .fontWeight(FontWeight.Medium)
+                        .fontColor(DarkRcPalette.label)
+                        .maxLines(1)
+                        .textOverflow({ overflow: TextOverflow.Ellipsis })
+
+                      Text(this.transferMetaText(job))
+                        .fontSize(10.5)
+                        .fontColor(DarkRcPalette.label2)
+                        .maxLines(1)
+                        .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    }
+                    .layoutWeight(1)
+                    .alignItems(HorizontalAlign.Start)
+
+                    StatusBadge({
+                      text: isTransferActive(job.phase)
+                        ? `${transferProgressPercent(job)}%`
+                        : (job.phase === 'Completed'
+                          ? (this.strings.isEn ? 'Done' : '已完成')
+                          : (job.phase === 'Failed'
+                            ? (this.strings.isEn ? 'Failed' : '失败')
+                            : (this.strings.isEn ? 'Canceled' : '已取消'))),
+                      tone: job.phase === 'Completed'
+                        ? 'online'
+                        : (job.phase === 'Failed' ? 'danger' : 'neutral'),
+                      compact: true,
+                      showDot: false,
+                      darkOverlay: true,
+                    })
+
+                    if (job.canCancel) {
+                      LiquidRowPillButton({
+                        text: this.strings.cancel,
+                        pillStyle: PillButtonStyle.Danger,
+                        darkOverlay: true,
+                        onAction: () => this.onCancelFileTransfer(job.jobId),
+                        onHaptic: () => this.onHaptic(),
+                      })
+                    }
+
+                    if (job.canRetry) {
+                      LiquidRowPillButton({
+                        text: this.strings.retry,
+                        pillStyle: PillButtonStyle.Secondary,
+                        darkOverlay: true,
+                        onAction: () => this.onRetryFileTransfer(job.jobId),
+                        onHaptic: () => this.onHaptic(),
+                      })
+                    }
+
+                    if (!isTransferActive(job.phase)) {
+                      CcCircleCloseButton({
+                        btnSize: 24,
+                        iconSize: 10,
+                        accessibilityLabel: this.strings.isEn ? 'Dismiss transfer' : '清除此条记录',
+                        onTap: () => this.onDismissFileTransfer(job.jobId),
+                        onHaptic: () => this.onHaptic(),
+                      })
+                    }
+                  }
+                  .width('100%')
+                  .alignItems(VerticalAlign.Center)
+
+                  if (isTransferActive(job.phase)) {
+                    Stack({ alignContent: Alignment.Start }) {
+                      Column()
+                        .width('100%')
+                        .height(3)
+                        .borderRadius(2)
+                        .backgroundColor('#1FFFFFFF')
+                      Column()
+                        .width(`${transferProgressPercent(job)}%`)
+                        .height(3)
+                        .borderRadius(2)
+                        .backgroundColor('#FFFFFFFF')
+                    }
+                    .width('100%')
+                    .height(3)
+                  }
+                }
+                .width('100%')
+                .padding({ left: 10, right: 10, top: 8, bottom: 8 })
+                .borderRadius(14)
+                .backgroundColor('#12FFFFFF')
+                .border({ width: 0.75, color: '#1FFFFFFF' })
+              }, (job: TransferJobSnapshot) => `ft_${job.jobId}_${job.phase}_${job.bytesDone}_${job.filesDone}`)
+            }
+          }
+          .width('100%')
+          .padding({ bottom: 4 })
+        }
+        .scrollBar(BarState.Off)
+        .align(Alignment.Top)
+        .layoutWeight(1)
+      }
+      .width('100%')
+      .layoutWeight(1)
+      .padding({ left: 12, right: 12, top: 10, bottom: 10 })
+      .borderRadius(22)
+      .backgroundColor(CARD_BG)
+      .border({ width: 0.75, color: CARD_BORDER })
+    }
+    .width('100%')
+    .layoutWeight(1)
+  }
+
+  @Builder
+  private buildDisplayPage(): void {
     Column({ space: 6 }) {
       CcSubHeader({
         title: this.hostMac ? this.strings.fsNavDisplayTitleMac : this.strings.fsNavDisplayTitle,
+        backLabel: this.strings.back,
+        actionText: !this.hostMac && this.vdriverStatus === VDRIVER_INSTALLED
+          ? (this.strings.isEn
+            ? `+ Virtual (${this.virtualDisplayCount}/${MAX_VIRTUAL_DISPLAYS})`
+            : `＋ 新建虚拟屏 (${this.virtualDisplayCount}/${MAX_VIRTUAL_DISPLAYS})`)
+          : '',
+        actionEnabled: this.canCreateVirtualDisplay,
         onBack: () => {
           this.page = ControlCenterPage.Root;
+        },
+        onClose: () => this.onDismiss(),
+        onAction: () => {
+          if (this.canCreateVirtualDisplay) {
+            this.onDismiss();
+            this.onOpenCreateDisplay();
+          }
         },
         onHaptic: () => this.onHaptic(),
       })
@@ -1032,7 +1825,7 @@ export struct FullscreenControlCenter {
                   if (mon.index === this.currentMonitorIndex) {
                     StatusBadge({
                       text: this.strings.fsCurrentBadge,
-                      tone: 'direct',
+                      tone: 'online',
                       compact: true,
                       showDot: false,
                       darkOverlay: true,
@@ -1082,7 +1875,11 @@ export struct FullscreenControlCenter {
             .width('100%')
             .padding({ left: 10, right: 8, top: 8, bottom: 8 })
             .borderRadius(RcRadii.tile)
-            .backgroundColor(mon.index === this.currentMonitorIndex ? '#1E0A84FF' : '#12FFFFFF')
+            .backgroundColor(mon.index === this.currentMonitorIndex ? '#21FFFFFF' : '#12FFFFFF')
+            .border({
+              width: 0.75,
+              color: mon.index === this.currentMonitorIndex ? '#47FFFFFF' : '#17FFFFFF',
+            })
           }, (mon: MonitorInfo, idx: number) => `mon_${mon.index}_${mon.id}_${mon.width}x${mon.height}_${mon.hz}_${mon.dpiPercent}_${mon.primary ? 1 : 0}_${mon.isVirtual ? 1 : 0}_${mon.slot}_v${virtualMonitorOrdinal(this.monitors, idx)}`)
 
           if (this.activeMonitor !== null && this.activeMonitor.dpiSteps.length > 0) {
@@ -1098,57 +1895,40 @@ export struct FullscreenControlCenter {
             })
           }
 
-          if (!this.hostMac) {
+          if (!this.hostMac && this.vdriverStatus !== VDRIVER_INSTALLED) {
             HairlineDivider({ darkOverlay: true })
-            if (this.vdriverStatus === VDRIVER_INSTALLED) {
-              Row() {
+            Row({ space: 8 }) {
+              Text(
+                this.vdriverStatus === VDRIVER_INSTALLING
+                  ? this.strings.vdInstallingDriver
+                  : (this.vdriverStatus === VDRIVER_FAILED
+                    ? this.strings.vdDriverFailed
+                    : this.strings.vdNoDriverTitle),
+              )
+                .fontSize(12)
+                .fontColor(DarkRcPalette.label2)
+                .layoutWeight(1)
+
+              if (this.vdriverStatus !== VDRIVER_INSTALLING) {
                 LiquidRowPillButton({
-                  text: this.strings.createVirtualDisplay,
+                  text: this.strings.vdInstallDriverBtn,
                   pillStyle: PillButtonStyle.Primary,
-                  isEnabled: this.virtualDisplayCount < MAX_VIRTUAL_DISPLAYS,
                   darkOverlay: true,
-                  onAction: () => {
-                    this.onDismiss();
-                    this.onOpenCreateDisplay();
-                  },
+                  onAction: () => this.onInstallVirtualDriver(),
                   onHaptic: () => this.onHaptic(),
                 })
               }
-              .width('100%')
-              .padding({ left: 6, right: 6, top: 4 })
-            } else {
-              Row({ space: 8 }) {
-                Text(
-                  this.vdriverStatus === VDRIVER_INSTALLING
-                    ? this.strings.vdInstallingDriver
-                    : (this.vdriverStatus === VDRIVER_FAILED
-                      ? this.strings.vdDriverFailed
-                      : this.strings.vdNoDriverTitle),
-                )
-                  .fontSize(12)
-                  .fontColor(DarkRcPalette.label2)
-                  .layoutWeight(1)
-
-                if (this.vdriverStatus !== VDRIVER_INSTALLING) {
-                  LiquidRowPillButton({
-                    text: this.strings.vdInstallDriverBtn,
-                    pillStyle: PillButtonStyle.Primary,
-                    darkOverlay: true,
-                    onAction: () => this.onInstallVirtualDriver(),
-                    onHaptic: () => this.onHaptic(),
-                  })
-                }
-              }
-              .width('100%')
-              .padding({ left: 8, right: 8, top: 4 })
-              .alignItems(VerticalAlign.Center)
             }
+            .width('100%')
+            .padding({ left: 8, right: 8, top: 4 })
+            .alignItems(VerticalAlign.Center)
           }
         }
         .width('100%')
         .padding({ bottom: 8 })
       }
-      .scrollBar(BarState.Off).align(Alignment.Top)
+      .scrollBar(BarState.Off)
+      .align(Alignment.Top)
       .layoutWeight(1)
     }
     .width('100%')
@@ -1156,13 +1936,15 @@ export struct FullscreenControlCenter {
   }
 
   @Builder
-  private buildQualityPage() {
+  private buildQualityPage(): void {
     Column({ space: 6 }) {
       CcSubHeader({
         title: this.strings.fsNavQualityTitle,
+        backLabel: this.strings.back,
         onBack: () => {
           this.page = ControlCenterPage.Root;
         },
+        onClose: () => this.onDismiss(),
         onHaptic: () => this.onHaptic(),
       })
 
@@ -1235,7 +2017,8 @@ export struct FullscreenControlCenter {
         .width('100%')
         .padding({ bottom: 8 })
       }
-      .scrollBar(BarState.Off).align(Alignment.Top)
+      .scrollBar(BarState.Off)
+      .align(Alignment.Top)
       .layoutWeight(1)
     }
     .width('100%')
@@ -1243,13 +2026,15 @@ export struct FullscreenControlCenter {
   }
 
   @Builder
-  private buildAudioPage() {
+  private buildAudioPage(): void {
     Column({ space: 6 }) {
       CcSubHeader({
         title: this.strings.fsAudioSubTitle,
+        backLabel: this.strings.back,
         onBack: () => {
           this.page = ControlCenterPage.Root;
         },
+        onClose: () => this.onDismiss(),
         onHaptic: () => this.onHaptic(),
       })
 
@@ -1280,7 +2065,8 @@ export struct FullscreenControlCenter {
         .width('100%')
         .padding({ bottom: 8 })
       }
-      .scrollBar(BarState.Off).align(Alignment.Top)
+      .scrollBar(BarState.Off)
+      .align(Alignment.Top)
       .layoutWeight(1)
     }
     .width('100%')
@@ -1288,13 +2074,15 @@ export struct FullscreenControlCenter {
   }
 
   @Builder
-  private buildGamepadPage() {
+  private buildGamepadPage(): void {
     Column({ space: 6 }) {
       CcSubHeader({
         title: this.strings.fsNavGamepadTitle,
+        backLabel: this.strings.back,
         onBack: () => {
           this.page = ControlCenterPage.Root;
         },
+        onClose: () => this.onDismiss(),
         onHaptic: () => this.onHaptic(),
       })
 
@@ -1442,7 +2230,8 @@ export struct FullscreenControlCenter {
         .width('100%')
         .padding({ bottom: 8 })
       }
-      .scrollBar(BarState.Off).align(Alignment.Top)
+      .scrollBar(BarState.Off)
+      .align(Alignment.Top)
       .layoutWeight(1)
     }
     .width('100%')
@@ -1450,13 +2239,15 @@ export struct FullscreenControlCenter {
   }
 
   @Builder
-  private buildSecurityPage() {
+  private buildSecurityPage(): void {
     Column({ space: 6 }) {
       CcSubHeader({
         title: this.strings.fsNavSecurityTitle,
+        backLabel: this.strings.back,
         onBack: () => {
           this.page = ControlCenterPage.Root;
         },
+        onClose: () => this.onDismiss(),
         onHaptic: () => this.onHaptic(),
       })
 
@@ -1604,7 +2395,8 @@ export struct FullscreenControlCenter {
         .width('100%')
         .padding({ bottom: 8 })
       }
-      .scrollBar(BarState.Off).align(Alignment.Top)
+      .scrollBar(BarState.Off)
+      .align(Alignment.Top)
       .layoutWeight(1)
     }
     .width('100%')
@@ -1626,146 +2418,150 @@ export struct FullscreenControlCenter {
 
         Column() {
           FloatingGlass({
-            cornerRadius: RcRadii.sheet,
+            cornerRadius: 28,
             darkOverlay: true,
-            elevation: 20,
+            elevation: 24,
             backdrop: this.backdrop,
           }) {
             Column() {
-            if (this.page === ControlCenterPage.Root) {
-              this.buildRootPage()
-            } else if (this.page === ControlCenterPage.Display) {
-              this.buildDisplayPage()
-            } else if (this.page === ControlCenterPage.Quality) {
-              this.buildQualityPage()
-            } else if (this.page === ControlCenterPage.Audio) {
-              this.buildAudioPage()
-            } else if (this.page === ControlCenterPage.Gamepad) {
-              this.buildGamepadPage()
-            } else if (this.page === ControlCenterPage.KeyboardMouse) {
-              ControlCenterKbmPage({
-                isEnabled: this.virtualKbmOpen,
-                activeProfile: this.kbmActiveProfile,
-                gyroSupported: this.gyroSupported,
-                backdrop: this.backdrop !== undefined ? this.backdrop : null,
-                onBack: () => {
-                  this.page = ControlCenterPage.Root;
-                },
-                onToggleEnabled: (enabled: boolean) => this.onSetVirtualKbmOpen(enabled),
-                onOpenProfiles: () => {
-                  this.page = ControlCenterPage.KeyboardMouseProfiles;
-                },
-                onOpenEditor: () => {
-                  this.onDismiss();
-                  this.onOpenKbmEditor();
-                },
-                onCameraModeChange: (mode: KbmCameraMode) => this.onKbmCameraModeChange(mode),
-                onBlankTapModeChange: (mode: KbmBlankTapMode) => this.onKbmBlankTapModeChange(mode),
-                onSensitivityChange: (value: number) => this.onKbmSensitivityChange(value),
-                onOpacityChange: (value: number) => this.onKbmOpacityChange(value),
-                onGyroModeChange: (mode: KbmGyroMode) => this.onKbmGyroModeChange(mode),
-                onGyroSensitivityChange: (value: number) => this.onKbmGyroSensitivityChange(value),
-                onHaptic: () => this.onHaptic(),
-              })
-            } else if (this.page === ControlCenterPage.KeyboardMouseProfiles) {
-              ControlCenterKbmProfilesPage({
-                profiles: this.kbmProfiles,
-                activeProfileId: this.kbmActiveProfileId,
-                backdrop: this.backdrop !== undefined ? this.backdrop : null,
-                onBack: () => {
-                  this.page = ControlCenterPage.KeyboardMouse;
-                },
-                onSelectProfile: (id: string) => this.onSelectKbmProfile(id),
-                onDuplicateProfile: (id: string) => this.onDuplicateKbmProfile(id),
-                onRenameProfile: (id: string, name: string) => this.onRenameKbmProfile(id, name),
-                onDeleteProfile: (id: string) => this.onDeleteKbmProfile(id),
-                onResetBuiltin: (id: string) => this.onResetKbmBuiltin(id),
-                onExportShareCode: (profile: KbmProfile) => this.onExportKbmShareCode(profile),
-                onImportShareCode: (code: string): KbmImportResult => this.onImportKbmShareCode(code),
-                onHaptic: () => this.onHaptic(),
-              })
-            } else if (this.page === ControlCenterPage.Security) {
-              this.buildSecurityPage()
-            } else if (this.page === ControlCenterPage.KeyboardShortcuts) {
-              MorphShortcutCustomizerContent({
-                order: this.morphOrder,
-                customKeys: this.morphCustomKeys,
-                widthPct: this.morphWidthPct,
-                macHost: this.hostMac,
-                onAddCustomKey: (def: MorphShortcutDef) => this.onMorphAddCustomKey(def),
-                onDeleteCustomKey: (id: string) => this.onMorphDeleteCustomKey(id),
-                onWidthPctChange: (pct: number) => this.onMorphWidthPctChange(pct),
-                onBack: () => {
-                  this.page = ControlCenterPage.Root;
-                },
-                onOrderChange: (nextOrder: string[]) => this.onMorphOrderChange(nextOrder),
-                onResetDefault: () => this.onMorphResetDefault(),
-                onShowToast: (msg: string) => this.onShowToast(msg),
-                onHaptic: () => this.onHaptic(),
-              })
-            } else if (this.page === ControlCenterPage.TouchFeedback) {
-              Column({ space: 6 }) {
-                CcSubHeader({
-                  title: this.strings.secTouchFeedback,
+              if (this.page === ControlCenterPage.Root) {
+                this.buildRootPage()
+              } else if (this.page === ControlCenterPage.Display) {
+                this.buildDisplayPage()
+              } else if (this.page === ControlCenterPage.Quality) {
+                this.buildQualityPage()
+              } else if (this.page === ControlCenterPage.Audio) {
+                this.buildAudioPage()
+              } else if (this.page === ControlCenterPage.FileTransfer) {
+                this.buildFileTransferPage()
+              } else if (this.page === ControlCenterPage.Gamepad) {
+                this.buildGamepadPage()
+              } else if (this.page === ControlCenterPage.KeyboardMouse) {
+                ControlCenterKbmPage({
+                  isEnabled: this.virtualKbmOpen,
+                  activeProfile: this.kbmActiveProfile,
+                  gyroSupported: this.gyroSupported,
+                  backdrop: this.backdrop !== undefined ? this.backdrop : null,
                   onBack: () => {
                     this.page = ControlCenterPage.Root;
                   },
+                  onToggleEnabled: (enabled: boolean) => this.onSetVirtualKbmOpen(enabled),
+                  onOpenProfiles: () => {
+                    this.page = ControlCenterPage.KeyboardMouseProfiles;
+                  },
+                  onOpenEditor: () => {
+                    this.onDismiss();
+                    this.onOpenKbmEditor();
+                  },
+                  onCameraModeChange: (mode: KbmCameraMode) => this.onKbmCameraModeChange(mode),
+                  onBlankTapModeChange: (mode: KbmBlankTapMode) => this.onKbmBlankTapModeChange(mode),
+                  onSensitivityChange: (value: number) => this.onKbmSensitivityChange(value),
+                  onOpacityChange: (value: number) => this.onKbmOpacityChange(value),
+                  onGyroModeChange: (mode: KbmGyroMode) => this.onKbmGyroModeChange(mode),
+                  onGyroSensitivityChange: (value: number) => this.onKbmGyroSensitivityChange(value),
                   onHaptic: () => this.onHaptic(),
                 })
-                Scroll() {
-                  FeedbackMatrix({
-                    prefs: this.feedbackPrefs,
-                    darkOverlay: true,
-                    onChange: (next: FeedbackPrefs) => this.onUpdateFeedbackPrefs(next),
-                    onPreviewHaptic: (level: HapticLevel) => this.onPreviewHaptic(level),
-                    onHaptic: () => this.onHaptic(),
-                  })
-                }
-                .scrollBar(BarState.Off).align(Alignment.Top)
-                .layoutWeight(1)
-              }
-              .width('100%')
-              .layoutWeight(1)
-            } else if (this.page === ControlCenterPage.Guide) {
-              Column({ space: 6 }) {
-                CcSubHeader({
-                  title: this.strings.isEn ? 'Gesture Guide' : '手势说明',
+              } else if (this.page === ControlCenterPage.KeyboardMouseProfiles) {
+                ControlCenterKbmProfilesPage({
+                  profiles: this.kbmProfiles,
+                  activeProfileId: this.kbmActiveProfileId,
+                  backdrop: this.backdrop !== undefined ? this.backdrop : null,
+                  onBack: () => {
+                    this.page = ControlCenterPage.KeyboardMouse;
+                  },
+                  onSelectProfile: (id: string) => this.onSelectKbmProfile(id),
+                  onDuplicateProfile: (id: string) => this.onDuplicateKbmProfile(id),
+                  onRenameProfile: (id: string, name: string) => this.onRenameKbmProfile(id, name),
+                  onDeleteProfile: (id: string) => this.onDeleteKbmProfile(id),
+                  onResetBuiltin: (id: string) => this.onResetKbmBuiltin(id),
+                  onExportShareCode: (profile: KbmProfile) => this.onExportKbmShareCode(profile),
+                  onImportShareCode: (code: string): KbmImportResult => this.onImportKbmShareCode(code),
+                  onHaptic: () => this.onHaptic(),
+                })
+              } else if (this.page === ControlCenterPage.Security) {
+                this.buildSecurityPage()
+              } else if (this.page === ControlCenterPage.KeyboardShortcuts) {
+                MorphShortcutCustomizerContent({
+                  order: this.morphOrder,
+                  customKeys: this.morphCustomKeys,
+                  widthPct: this.morphWidthPct,
+                  macHost: this.hostMac,
+                  onAddCustomKey: (def: MorphShortcutDef) => this.onMorphAddCustomKey(def),
+                  onDeleteCustomKey: (id: string) => this.onMorphDeleteCustomKey(id),
+                  onWidthPctChange: (pct: number) => this.onMorphWidthPctChange(pct),
                   onBack: () => {
                     this.page = ControlCenterPage.Root;
                   },
+                  onOrderChange: (nextOrder: string[]) => this.onMorphOrderChange(nextOrder),
+                  onResetDefault: () => this.onMorphResetDefault(),
+                  onShowToast: (msg: string) => this.onShowToast(msg),
                   onHaptic: () => this.onHaptic(),
                 })
-                Scroll() {
-                  ControlCenterGuidePage({
-                    activeMode: this.touchMode,
-                    hostMac: this.hostMac,
-                    darkOverlay: true,
-                    onReplayTutorials: () => {
-                      this.onDismiss();
-                      this.onReplayTutorials();
+              } else if (this.page === ControlCenterPage.TouchFeedback) {
+                Column({ space: 6 }) {
+                  CcSubHeader({
+                    title: this.strings.secTouchFeedback,
+                    backLabel: this.strings.back,
+                    onBack: () => {
+                      this.page = ControlCenterPage.Root;
                     },
+                    onClose: () => this.onDismiss(),
                     onHaptic: () => this.onHaptic(),
                   })
+                  Scroll() {
+                    FeedbackMatrix({
+                      prefs: this.feedbackPrefs,
+                      darkOverlay: true,
+                      onChange: (next: FeedbackPrefs) => this.onUpdateFeedbackPrefs(next),
+                      onPreviewHaptic: (level: HapticLevel) => this.onPreviewHaptic(level),
+                      onHaptic: () => this.onHaptic(),
+                    })
+                  }
+                  .scrollBar(BarState.Off)
+                  .align(Alignment.Top)
+                  .layoutWeight(1)
                 }
-                .scrollBar(BarState.Off).align(Alignment.Top)
+                .width('100%')
+                .layoutWeight(1)
+              } else if (this.page === ControlCenterPage.Guide) {
+                Column({ space: 6 }) {
+                  CcSubHeader({
+                    title: this.strings.isEn ? 'Gesture Guide' : '手势说明',
+                    backLabel: this.strings.back,
+                    onBack: () => {
+                      this.page = ControlCenterPage.Root;
+                    },
+                    onClose: () => this.onDismiss(),
+                    onHaptic: () => this.onHaptic(),
+                  })
+                  Scroll() {
+                    ControlCenterGuidePage({
+                      activeMode: this.touchMode,
+                      hostMac: this.hostMac,
+                      darkOverlay: true,
+                      onReplayTutorials: () => {
+                        this.onDismiss();
+                        this.onReplayTutorials();
+                      },
+                      onHaptic: () => this.onHaptic(),
+                    })
+                  }
+                  .scrollBar(BarState.Off)
+                  .align(Alignment.Top)
+                  .layoutWeight(1)
+                }
+                .width('100%')
                 .layoutWeight(1)
               }
-              .width('100%')
-              .layoutWeight(1)
             }
-          }
-            .width(this.popoverWidth)
-            .height(
-              this.page === ControlCenterPage.KeyboardShortcuts || this.page === ControlCenterPage.KeyboardMouse
-                ? this.popoverMaxHeight
-                : undefined,
-            )
-            .constraintSize({ maxHeight: this.popoverMaxHeight })
-            .padding({ left: 12, right: 12, top: 10, bottom: 10 })
+            .width(this.sheetWidth)
+            .height(this.sheetMaxHeight)
+            .constraintSize({ maxHeight: this.sheetMaxHeight })
+            .padding({ left: 14, right: 14, top: 12, bottom: 12 })
           }
         }
         .onClick(() => {
-          // Consume taps inside the popover so they do not dismiss via the scrim
+          // Consume taps inside the sheet so they do not dismiss via the scrim
         })
       }
       .width('100%')

@@ -1,4 +1,10 @@
 import { DeviceItem } from '../model/Models';
+import {
+  isTransferActive,
+  transferFileName,
+  transferProgressPercent,
+} from '../state/FileTransfers';
+import type { TransferJobSnapshot } from '../state/NativeEventMap';
 import { windowEnv, WindowEnvStore } from '../state/WindowEnvStore';
 import { RcStrings, stringsFor } from './AppStrings';
 import {
@@ -17,17 +23,6 @@ import { MotionParams, SCALE_PRESS_BUTTON } from './Motion';
 import { argbToCssRgba, DarkRcPalette, getRcPalette, RcPalette, RcRadii } from './Theme';
 
 const MAX_TRANSFER_TEXT_BYTES: number = 65536;
-const CONSENT_TIMEOUT_MS: number = 30000;
-
-export interface FileOfferItem {
-  readonly peer: string;
-  readonly batch: string;
-  readonly count: number;
-  readonly textCount: number;
-  readonly bytes: number;
-  readonly confirm: boolean;
-  readonly textPreview?: string;
-}
 
 export interface ReceivedTextItem {
   readonly id: string;
@@ -459,237 +454,6 @@ export struct TextPreviewSheet {
 }
 
 @ComponentV2
-export struct FileReceiveConsent {
-  @Param offer: FileOfferItem | null = null;
-  @Param device: DeviceItem | null = null;
-  @Param darkOverlay: boolean = false;
-  @Event onAccept: (peer: string, offer: FileOfferItem) => void = () => {};
-  @Event onDecline: (peer: string, offer: FileOfferItem) => void = () => {};
-  @Event onHaptic: () => void = () => {};
-
-  @Local private progress: number = 1.0;
-  private env: WindowEnvStore = windowEnv;
-  private timerId: number = -1;
-  private startedAt: number = 0;
-
-  @Computed
-  get palette(): RcPalette {
-    return this.darkOverlay ? DarkRcPalette : getRcPalette(this.env.isDark);
-  }
-
-  @Computed
-  get strings(): RcStrings {
-    return stringsFor(this.env.effectiveLang);
-  }
-
-  @Computed
-  get isOpen(): boolean {
-    return this.offer !== null && this.device !== null && this.offer.confirm;
-  }
-
-  aboutToAppear(): void {
-    this.syncCountdown();
-  }
-
-  aboutToDisappear(): void {
-    this.stopCountdown();
-  }
-
-  @Monitor('offer', 'device')
-  onOfferChanged(): void {
-    this.syncCountdown();
-  }
-
-  private stopCountdown(): void {
-    if (this.timerId >= 0) {
-      clearInterval(this.timerId);
-      this.timerId = -1;
-    }
-  }
-
-  private syncCountdown(): void {
-    this.stopCountdown();
-    if (!this.isOpen) {
-      this.progress = 1.0;
-      return;
-    }
-    this.progress = 1.0;
-    this.startedAt = Date.now();
-    this.timerId = setInterval(() => {
-      if (!this.isOpen || this.offer === null) {
-        this.stopCountdown();
-        return;
-      }
-      const elapsed = Date.now() - this.startedAt;
-      const frac = Math.max(0, 1 - elapsed / CONSENT_TIMEOUT_MS);
-      this.progress = frac;
-      if (frac <= 0) {
-        const peer = this.offer.peer;
-        const currentOffer = this.offer;
-        this.stopCountdown();
-        this.onDecline(peer, currentOffer);
-      }
-    }, 100);
-  }
-
-  build() {
-    if (this.isOpen && this.offer !== null && this.device !== null) {
-      Stack({ alignContent: Alignment.Center }) {
-        Column()
-          .width('100%')
-          .height('100%')
-          .backgroundColor(this.darkOverlay ? '#8F000000' : this.palette.sheetBackdrop)
-          .onClick(() => {
-            if (this.offer !== null) {
-              this.onDecline(this.offer.peer, this.offer);
-            }
-          })
-
-        Column({ space: 12 }) {
-          Row({ space: 12 }) {
-            if (this.offer.textCount > 0 && this.offer.count === this.offer.textCount) {
-              LiquidIconTile({
-                darkOverlay: this.darkOverlay,
-                symbol: RcSymbols.CLIPBOARD,
-                tint: this.palette.label,
-                tileSize: 40,
-                cornerRadius: 11,
-              })
-            } else {
-              DeviceFormIcon({
-                darkOverlay: this.darkOverlay,
-                form: this.device.form,
-                offline: false,
-                asking: false,
-                remembered: this.device.remembered,
-              })
-            }
-
-            Column({ space: 2 }) {
-              Text(this.offer.textCount > 0 ? this.strings.textFrom(this.device.name) : this.strings.fileReceiveTitle)
-                .fontSize(17)
-                .fontWeight(FontWeight.Bold)
-                .fontColor(this.palette.label)
-                .maxLines(2)
-                .textOverflow({ overflow: TextOverflow.Ellipsis })
-              if (this.offer.count > this.offer.textCount) {
-                Text(
-                  this.strings.filePendingSummary(
-                    this.device.name,
-                    this.offer.count,
-                    formatFileSize(this.offer.bytes),
-                  ),
-                )
-                  .fontSize(13)
-                  .fontColor(this.palette.label2)
-                  .maxLines(2)
-                  .textOverflow({ overflow: TextOverflow.Ellipsis })
-              }
-            }
-            .alignItems(HorizontalAlign.Start)
-            .layoutWeight(1)
-          }
-          .width('100%')
-          .alignItems(VerticalAlign.Center)
-
-          if (this.offer.textPreview !== undefined && this.offer.textPreview.trim().length > 0) {
-            Column() {
-              Text(this.offer.textPreview)
-                .fontSize(14)
-                .fontColor(this.palette.label)
-                .lineHeight(20)
-                .maxLines(4)
-                .textOverflow({ overflow: TextOverflow.Ellipsis })
-                .width('100%')
-            }
-            .width('100%')
-            .padding({ left: 14, right: 14, top: 11, bottom: 11 })
-            .borderRadius(14)
-            .backgroundColor(this.darkOverlay ? '#22FFFFFF' : this.palette.bgField)
-            .border({ width: 0.6, color: this.palette.separator, radius: 14 })
-          }
-
-          Column({ space: 5 }) {
-            Stack({ alignContent: Alignment.Start }) {
-              Column()
-                .width('100%')
-                .height(3)
-                .borderRadius(RcRadii.pill)
-                .backgroundColor(this.palette.separator)
-              Column()
-                .width(`${Math.round(this.progress * 100)}%`)
-                .height(3)
-                .borderRadius(RcRadii.pill)
-                .backgroundColor(argbToCssRgba(this.palette.accent, 0.72))
-            }
-            .width('100%')
-            .height(3)
-
-            Text(this.strings.fileConfirmCountdown)
-              .fontSize(11.5)
-              .fontColor(this.palette.label3)
-          }
-          .alignItems(HorizontalAlign.Start)
-          .width('100%')
-
-          Row({ space: 10 }) {
-            Column() {
-              LiquidSheetButton({
-                text: this.strings.cancel,
-                primary: false,
-                darkOverlay: this.darkOverlay,
-                onAction: () => {
-                  if (this.offer !== null) {
-                    this.onDecline(this.offer.peer, this.offer);
-                  }
-                },
-                onHaptic: () => this.onHaptic(),
-              })
-            }
-            .layoutWeight(1)
-
-            Column() {
-              LiquidSheetButton({
-                text: this.strings.fileReceive,
-                primary: true,
-                darkOverlay: this.darkOverlay,
-                onAction: () => {
-                  if (this.offer !== null) {
-                    this.onAccept(this.offer.peer, this.offer);
-                  }
-                },
-                onHaptic: () => this.onHaptic(),
-              })
-            }
-            .layoutWeight(1)
-          }
-          .width('100%')
-        }
-        .width('92%')
-        .constraintSize({ maxWidth: 440 })
-        .padding(18)
-        .borderRadius(24)
-        .clip(true)
-        .backdropBlur(28)
-        .backgroundColor(this.palette.isDark ? '#F51C1D24' : '#FAFFFFFF')
-        .border({ width: 1, color: this.palette.rimHi, radius: 24 })
-        .shadow({
-          radius: 32,
-          color: this.palette.isDark ? '#9E000000' : '#3D19243E',
-          offsetX: 0,
-          offsetY: 12,
-        })
-        .onClick(() => {
-          // Absorb taps inside modal.
-        })
-      }
-      .width('100%')
-      .height('100%')
-    }
-  }
-}
-
-@ComponentV2
 export struct FileShareTarget {
   @Param shared: SharedTransferItems | null = null;
   @Param devices: DeviceItem[] = [];
@@ -1006,24 +770,18 @@ export struct FileShareTarget {
   }
 }
 
-interface VisiblePendingOffer {
-  readonly offer: FileOfferItem;
-  readonly device: DeviceItem;
-}
-
 @ComponentV2
 export struct FilePendingRows {
   @Param devices: DeviceItem[] = [];
-  @Param pendingOffers: FileOfferItem[] = [];
-  @Param receivingPeers: ReadonlySet<string> = new Set<string>();
+  @Param fileTransfers: TransferJobSnapshot[] = [];
   @Param receivedTexts: ReceivedTextItem[] = [];
   @Param lastReceivedFile: ReceivedFileItem | null = null;
   @Param darkOverlay: boolean = false;
   @Event onPreviewText: (item: ReceivedTextItem) => void = () => {};
   @Event onUseText: (item: ReceivedTextItem, open: boolean) => void = () => {};
   @Event onDismissText: (item: ReceivedTextItem) => void = () => {};
-  @Event onReceiveFiles: (peer: string, offer: FileOfferItem) => void = () => {};
-  @Event onDeclineFiles: (peer: string, offer: FileOfferItem) => void = () => {};
+  @Event onCancelTransfer: (jobId: string) => void = () => {};
+  @Event onRetryTransfer: (jobId: string) => void = () => {};
   @Event onOpenFile: (file: ReceivedFileItem) => void = () => {};
   @Event onDismissLastFile: () => void = () => {};
   @Event onHaptic: () => void = () => {};
@@ -1041,30 +799,32 @@ export struct FilePendingRows {
   }
 
   @Computed
-  get visiblePending(): VisiblePendingOffer[] {
-    const out: VisiblePendingOffer[] = [];
-    for (let i = 0; i < this.pendingOffers.length; i++) {
-      const offer = this.pendingOffers[i];
-      if (offer.confirm || (offer.count === offer.textCount && this.receivingPeers.has(offer.peer))) {
-        continue;
-      }
-      let matched: DeviceItem | null = null;
-      for (let j = 0; j < this.devices.length; j++) {
-        if (this.devices[j].id === offer.peer && this.devices[j].isOnline) {
-          matched = this.devices[j];
-          break;
-        }
-      }
-      if (matched !== null) {
-        out.push({ offer: offer, device: matched });
-      }
-    }
-    return out;
+  get hasAnyRow(): boolean {
+    return this.receivedTexts.length > 0 || this.fileTransfers.length > 0 || this.lastReceivedFile !== null;
   }
 
-  @Computed
-  get hasAnyRow(): boolean {
-    return this.receivedTexts.length > 0 || this.visiblePending.length > 0 || this.lastReceivedFile !== null;
+  private transferStatusText(job: TransferJobSnapshot): string {
+    if (job.phase === 'Reconnecting') {
+      return job.progressLine.length > 0
+        ? `${this.strings.fileReconnecting} · ${job.progressLine}`
+        : this.strings.fileReconnecting;
+    }
+    if (job.phase === 'Failed') {
+      return job.errorMessage !== null ? job.errorMessage : this.strings.fileFailed;
+    }
+    if (job.progressLine.length > 0) {
+      return job.progressLine;
+    }
+    if (job.phase === 'Preparing') {
+      return this.strings.filePreparing;
+    }
+    if (job.phase === 'Cancelled') {
+      return this.strings.fileCancelled;
+    }
+    if (job.phase === 'Completed') {
+      return this.strings.fileComplete;
+    }
+    return this.strings.fileRunning;
   }
 
   build() {
@@ -1160,7 +920,7 @@ export struct FilePendingRows {
             .width('100%')
           }, (item: ReceivedTextItem) => item.id)
 
-          ForEach(this.visiblePending, (entry: VisiblePendingOffer, idx: number) => {
+          ForEach(this.fileTransfers, (job: TransferJobSnapshot, idx: number) => {
             Column() {
               if (idx > 0 || this.receivedTexts.length > 0) {
                 HairlineDivider({ insetStart: 66, darkOverlay: this.darkOverlay })
@@ -1173,61 +933,101 @@ export struct FilePendingRows {
                     tileSize: 40,
                     cornerRadius: 11,
                   })
-                  Column({ space: 2 }) {
-                    Text(entry.device.name)
+                  Column({ space: 4 }) {
+                    Text(job.title.length > 0 ? job.title : resolvePeerName(this.devices, job.peerId))
                       .fontSize(14.5)
                       .fontWeight(600)
                       .fontColor(this.palette.label)
                       .maxLines(1)
                       .textOverflow({ overflow: TextOverflow.Ellipsis })
-                    Text(
-                      this.strings.filePendingSummary(
-                        entry.device.name,
-                        entry.offer.count,
-                        formatFileSize(entry.offer.bytes),
-                      ),
-                    )
+                    Text(this.transferStatusText(job))
                       .fontSize(13)
-                      .fontColor(this.palette.label2)
+                      .fontColor(job.phase === 'Failed' ? this.palette.redText : this.palette.label2)
                       .maxLines(2)
                       .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    if (isTransferActive(job.phase)) {
+                      Stack({ alignContent: Alignment.Start }) {
+                        Column()
+                          .width('100%')
+                          .height(4)
+                          .borderRadius(RcRadii.pill)
+                          .backgroundColor(this.palette.separator)
+                        Column()
+                          .width(`${transferProgressPercent(job)}%`)
+                          .height(4)
+                          .borderRadius(RcRadii.pill)
+                          .backgroundColor(
+                            argbToCssRgba(this.palette.accent, job.phase === 'Reconnecting' ? 0.45 : 0.85),
+                          )
+                      }
+                      .width('100%')
+                      .height(4)
+                      .margin({ top: 2 })
+                    }
                   }
                   .alignItems(HorizontalAlign.Start)
                   .layoutWeight(1)
-
-                  SmallDismissButton({
-                    accessibilityLabel: this.strings.close,
-                    darkOverlay: this.darkOverlay,
-                    onDismiss: () => this.onDeclineFiles(entry.offer.peer, entry.offer),
-                    onHaptic: () => this.onHaptic(),
-                  })
                 }
                 .width('100%')
                 .alignItems(VerticalAlign.Top)
 
-                Row({ space: 8 }) {
-                  LiquidRowPillButton({
-                    text: this.receivingPeers.has(entry.offer.peer) ? this.strings.fileRunning : this.strings.fileReceive,
-                    primary: true,
-                    isEnabled: !this.receivingPeers.has(entry.offer.peer),
-                    darkOverlay: this.darkOverlay,
-                    onAction: () => this.onReceiveFiles(entry.offer.peer, entry.offer),
-                    onHaptic: () => this.onHaptic(),
-                  })
+                if (
+                  job.canCancel ||
+                  job.canRetry ||
+                  (job.phase === 'Completed' && job.direction === 'Receive' && job.primarySavedPath !== null)
+                ) {
+                  Row({ space: 8 }) {
+                    if (job.canCancel) {
+                      LiquidRowPillButton({
+                        text: this.strings.cancel,
+                        primary: false,
+                        darkOverlay: this.darkOverlay,
+                        onAction: () => this.onCancelTransfer(job.jobId),
+                        onHaptic: () => this.onHaptic(),
+                      })
+                    }
+                    if (job.canRetry) {
+                      LiquidRowPillButton({
+                        text: this.strings.retry,
+                        primary: true,
+                        darkOverlay: this.darkOverlay,
+                        onAction: () => this.onRetryTransfer(job.jobId),
+                        onHaptic: () => this.onHaptic(),
+                      })
+                    }
+                    if (job.phase === 'Completed' && job.direction === 'Receive' && job.primarySavedPath !== null) {
+                      LiquidRowPillButton({
+                        text: job.primarySavedPath.toLowerCase().endsWith('.hap')
+                          ? this.strings.fileInstall
+                          : this.strings.fileOpen,
+                        primary: true,
+                        darkOverlay: this.darkOverlay,
+                        onAction: () => {
+                          if (job.primarySavedPath !== null) {
+                            this.onOpenFile({
+                              name: transferFileName(job.primarySavedPath),
+                              uri: job.primarySavedPath,
+                            });
+                          }
+                        },
+                        onHaptic: () => this.onHaptic(),
+                      })
+                    }
+                  }
+                  .width('100%')
+                  .padding({ left: 52 })
                 }
-                .width('100%')
-                .padding({ left: 52 })
               }
               .width('100%')
               .padding({ left: 14, right: 12, top: 12, bottom: 12 })
             }
             .width('100%')
-          }, (entry: VisiblePendingOffer) =>
-            `${entry.offer.peer}_${entry.offer.batch}_${entry.offer.count}_${entry.offer.bytes}_${entry.offer.textCount}`)
+          }, (job: TransferJobSnapshot) =>
+            `${job.jobId}_${job.phase}_${job.bytesDone}_${job.filesDone}_${job.progressLine}`)
 
           if (this.lastReceivedFile !== null) {
             Column() {
-              if (this.receivedTexts.length > 0 || this.visiblePending.length > 0) {
+              if (this.receivedTexts.length > 0 || this.fileTransfers.length > 0) {
                 HairlineDivider({ insetStart: 66, darkOverlay: this.darkOverlay })
               }
               Column({ space: 10 }) {

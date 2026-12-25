@@ -63,6 +63,7 @@ pub(super) fn tip(part: Part, look: &Look) -> Option<String> {
                 main.into()
             }
         }
+        Part::Files => tr("文件传输（也可直接拖入文件）", "File transfer (or drop files here)").into(),
         Part::More => {
             if window::detached() {
                 tr("更多：Ctrl+Alt+Del、终端、指南", "More: Ctrl+Alt+Del, terminal, guide").into()
@@ -153,9 +154,9 @@ fn layout(px: &dyn Fn(i32) -> i32, m: &Metrics, h: i32, x0: i32, badge_w: i32, e
     // A new window can freely switch displays on its own, while session-wide
     // audio stays on the main window so audio is never duplicated.
     let icons: &[Part] = if window::detached() {
-        &[Part::Monitor, Part::Quality, Part::More, Part::Full]
+        &[Part::Monitor, Part::Quality, Part::Files, Part::More, Part::Full]
     } else {
-        &[Part::Monitor, Part::Quality, Part::Audio, Part::More, Part::Full]
+        &[Part::Monitor, Part::Quality, Part::Audio, Part::Files, Part::More, Part::Full]
     };
     let (t, b) = span(m.icon_h);
     for &p in icons {
@@ -211,6 +212,7 @@ struct Paint<'a> {
     stats: bool,
     menu: bool,
     audio_menu: bool,
+    files_menu: bool,
     monitor_menu: bool,
     more_menu: bool,
     /// The controls react (the bar is down).
@@ -322,6 +324,7 @@ fn paint_parts(c: &Canvas, lay: &Layout, dy: i32, h: i32, m: &Metrics, look: &Lo
             _ => {
                 let open = (*part == Part::Quality && p.menu)
                     || (*part == Part::Audio && p.audio_menu)
+                    || (*part == Part::Files && p.files_menu)
                     || (*part == Part::Monitor && p.monitor_menu)
                     || (*part == Part::More && p.more_menu);
                 if glass {
@@ -359,7 +362,9 @@ fn paint_parts(c: &Canvas, lay: &Layout, dy: i32, h: i32, m: &Metrics, look: &Lo
                     pal.text2
                 };
                 icon(c, *part, &r, p.pf, rgb(color), look, pal);
-                if *part == Part::More && look.privacy_screen {
+                if (*part == Part::More && look.privacy_screen)
+                    || (*part == Part::Files && look.file_active)
+                {
                     c.circle(r.right - px(5), r.top + px(5), px(3), Some(rgb(pal.green)), None);
                 }
             }
@@ -409,11 +414,34 @@ pub fn paint_caption(hwnd: HWND) {
     let controls_left = lay.parts.first().map_or(w - cw * 3 - px(8), |(_, r)| r.left);
     let name_max_w = (controls_left - left - px(12)).max(px(32));
     c.text(&rect(left, 0, left + (name_w + 2).min(name_max_w), h), &name, name_f, rgb(if active { pal.text } else { pal.text2 }), false);
-    let (hover, pressed, stats, menu, audio_menu, monitor_menu, more_menu) = with(|s| {
-        (s.hover.map(|h| h.0), s.pressed, s.stats, s.menu, s.audio_menu, s.monitor_menu, s.more_menu)
+    let (hover, pressed, stats, menu, audio_menu, files_menu, monitor_menu, more_menu) = with(|s| {
+        (
+            s.hover.map(|h| h.0),
+            s.pressed,
+            s.stats,
+            s.menu,
+            s.audio_menu,
+            s.files_menu,
+            s.monitor_menu,
+            s.more_menu,
+        )
     })
-    .unwrap_or((None, None, false, false, false, false, false));
-    let paint = Paint { px: &px, pf: &pf, font: f, hover, pressed, stats, menu, audio_menu, monitor_menu, more_menu, live: true, pal };
+    .unwrap_or((None, None, false, false, false, false, false, false));
+    let paint = Paint {
+        px: &px,
+        pf: &pf,
+        font: f,
+        hover,
+        pressed,
+        stats,
+        menu,
+        audio_menu,
+        files_menu,
+        monitor_menu,
+        more_menu,
+        live: true,
+        pal,
+    };
     paint_parts(&c, &lay, 0, h, &IN_CAPTION, &look, &paint);
 
     let caps = [(Hot::Min, rect(w - cw * 3, 0, w - cw * 2, h)), (Hot::Max, rect(w - cw * 2, 0, w - cw, h)), (Hot::Close, rect(w - cw, 0, w, h))];
@@ -430,7 +458,15 @@ pub fn paint_caption(hwnd: HWND) {
     let need_follow = with(|s| {
         let changed = s.caption != hits;
         s.caption = hits;
-        changed && (s.stats || s.menu || s.audio_menu || s.monitor_menu || s.more_menu || s.tip_shown || window::no_display())
+        changed
+            && (s.stats
+                || s.menu
+                || s.audio_menu
+                || s.files_menu
+                || s.monitor_menu
+                || s.more_menu
+                || s.tip_shown
+                || window::no_display())
     })
     .unwrap_or(false);
     if need_follow {
@@ -754,7 +790,8 @@ fn due_tip(st: &State, look: &Look) -> Option<(Part, String)> {
                 && !st.menu
                 && !st.audio_menu
                 && !st.monitor_menu
-                && !st.more_menu =>
+                && !st.more_menu
+                && !st.files_menu =>
         {
             tip(p, look).map(|t| (p, t))
         }
@@ -797,6 +834,192 @@ fn paint_panel(c: &Canvas, r: &RECT, px: &dyn Fn(i32) -> i32, f: HFONT, look: &L
         let row = rect(r.left + px(16), y, r.right - px(16), y + px(ROW_H));
         c.text(&row, k, f, rgb(pal.text2), false);
         c.text(&rect(row.right - value_w - 2, y, row.right, y + px(ROW_H)), v, f, rgb(pal.text), false);
+    }
+}
+
+fn files_panel_size(px: &dyn Fn(i32) -> i32, look: &Look) -> (i32, i32) {
+    let w = px(340);
+    let count = look.file_jobs.len().min(6);
+    let body = if count == 0 { px(38) } else { px(58) * count as i32 };
+    (w, px(12) + px(34) + body + px(10))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_files_panel(
+    c: &Canvas,
+    r: &RECT,
+    px: &dyn Fn(i32) -> i32,
+    fonts: PopupFonts,
+    st: &State,
+    look: &Look,
+    pal: &Pal,
+    hits: &mut Vec<(MonAction, RECT)>,
+) {
+    if !c.is_glass() {
+        c.round(r, px(12), Some(rgb(pal.pop_bg)), None);
+    }
+    let pad = px(14);
+    let mut y = r.top + px(12);
+    let btn_label = tr("发送文件…", "Send files…");
+    let btn_w = (c.text_width(btn_label, fonts.regular) + px(18)).max(px(76));
+    let btn_r = rect(r.right - pad - btn_w, y + px(2), r.right - pad, y + px(26));
+    let pick_idx = hits.len();
+    let pick_hot = st.mon_hover == Some(pick_idx);
+    let pick_down = st.mon_pressed == Some(pick_idx);
+    let pick_bg = if pick_down {
+        pal.primary_down
+    } else if pick_hot {
+        pal.primary_hover
+    } else {
+        pal.primary
+    };
+    c.round(&btn_r, px(6), Some(rgb(pick_bg)), None);
+    c.text(&btn_r, btn_label, fonts.regular, rgb(pal.chip_on_fg), true);
+    hits.push((MonAction::FilesPick, btn_r));
+
+    c.text(
+        &rect(r.left + pad, y, btn_r.left - px(8), y + px(28)),
+        tr("文件传输", "File transfer"),
+        fonts.bold,
+        rgb(pal.text),
+        false,
+    );
+    y += px(34);
+
+    if look.file_jobs.is_empty() {
+        c.text(
+            &rect(r.left + pad, y, r.right - pad, y + px(32)),
+            tr("拖入文件到此窗口，或点击上方发送", "Drop files here or click Send files…"),
+            fonts.regular,
+            rgb(pal.text2),
+            false,
+        );
+        return;
+    }
+
+    for job in look.file_jobs.iter().take(6) {
+        let row_top = y;
+        let act_h = px(22);
+        let mut act_right = r.right - pad;
+        let mut push_btn = |label: &str, action: MonAction, bg: u32, fg: u32| {
+            let bw = (c.text_width(label, fonts.regular) + px(14)).max(px(46));
+            let br = rect(act_right - bw, row_top + px(2), act_right, row_top + px(2) + act_h);
+            let idx = hits.len();
+            let hot = st.mon_hover == Some(idx);
+            let fill = if hot { pal.chip_hover } else { bg };
+            c.round(&br, px(5), Some(rgb(fill)), None);
+            c.text(&br, label, fonts.regular, rgb(fg), true);
+            hits.push((action, br));
+            act_right = br.left - px(6);
+        };
+
+        if job.can_cancel {
+            push_btn(
+                tr("取消", "Cancel"),
+                MonAction::FilesCancel(job.job_id.clone()),
+                pal.chip_bg,
+                pal.text,
+            );
+        } else if job.can_retry {
+            push_btn(
+                tr("重试", "Retry"),
+                MonAction::FilesRetry(job.job_id.clone()),
+                pal.chip_bg,
+                pal.text,
+            );
+        } else if job.phase == crate::files::Phase::Completed
+            && let Some(path) = job.primary_saved_path.as_ref().or(job.saved_dir.as_ref())
+        {
+            push_btn(
+                tr("打开文件夹", "Open folder"),
+                MonAction::FilesOpenFolder(path.clone()),
+                pal.chip_bg,
+                pal.text,
+            );
+        }
+
+        let dir_prefix = match job.direction {
+            crate::files::Direction::Send => "↑ ",
+            crate::files::Direction::Receive => "↓ ",
+        };
+        let title = format!("{dir_prefix}{}", job.title);
+        c.text(
+            &rect(r.left + pad, row_top, (act_right - px(6)).max(r.left + pad + px(40)), row_top + px(24)),
+            &title,
+            fonts.regular,
+            rgb(pal.text),
+            false,
+        );
+
+        let bar_y = row_top + px(27);
+        let bar_h = px(4).max(3);
+        let bar_r = rect(r.left + pad, bar_y, r.right - pad, bar_y + bar_h);
+        c.round(&bar_r, bar_h / 2, Some(rgb(pal.slider_track)), None);
+        let frac = if job.phase == crate::files::Phase::Completed {
+            1.0
+        } else if job.bytes_total > 0 {
+            (job.bytes_done as f64 / job.bytes_total as f64).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let fill_w = ((bar_r.right - bar_r.left) as f64 * frac).round() as i32;
+        if fill_w > 0 {
+            let fill_col = match job.phase {
+                crate::files::Phase::Completed => pal.green,
+                crate::files::Phase::Reconnecting => pal.amber,
+                crate::files::Phase::Failed => pal.red,
+                _ => pal.primary,
+            };
+            c.round(
+                &rect(bar_r.left, bar_r.top, (bar_r.left + fill_w).min(bar_r.right), bar_r.bottom),
+                bar_h / 2,
+                Some(rgb(fill_col)),
+                None,
+            );
+        }
+
+        let detail = match job.phase {
+            crate::files::Phase::Preparing | crate::files::Phase::Transferring => {
+                let mut line = job.progress_line();
+                if let Some(eta) = job.eta_secs {
+                    if is_en() {
+                        line.push_str(&format!(" · {eta}s left"));
+                    } else {
+                        line.push_str(&format!(" · 剩 {eta} 秒"));
+                    }
+                }
+                line
+            }
+            crate::files::Phase::Reconnecting => format!(
+                "{} · {}",
+                tr("正在重连…", "Reconnecting…"),
+                job.progress_line()
+            ),
+            crate::files::Phase::Completed => format!(
+                "{} · {}",
+                tr("已完成", "Completed"),
+                crate::files::format_bytes(job.bytes_total.max(job.bytes_done))
+            ),
+            crate::files::Phase::Cancelled => tr("已取消", "Cancelled").into(),
+            crate::files::Phase::Failed => job
+                .error_message
+                .clone()
+                .unwrap_or_else(|| tr("传输失败", "Transfer failed").into()),
+        };
+        let detail_col = match job.phase {
+            crate::files::Phase::Reconnecting => pal.amber,
+            crate::files::Phase::Failed => pal.red,
+            crate::files::Phase::Completed => pal.green,
+            _ => pal.text2,
+        };
+        c.text(
+            &rect(r.left + pad, row_top + px(34), r.right - pad, row_top + px(54)),
+            &detail,
+            fonts.regular,
+            rgb(detail_col),
+            false,
+        );
+        y += px(58);
     }
 }
 
@@ -978,7 +1201,12 @@ fn clamp_rect(r: RECT, bounds: &RECT, pad: i32) -> RECT {
 
 fn plan_sync(st: &mut State) -> Option<SyncPlan> {
     sync_mon_pref(st);
-    let need_full = st.stats || st.monitor_menu || st.more_menu || !st.mon_closing.is_empty() || window::no_display();
+    let need_full = st.stats
+        || st.files_menu
+        || st.monitor_menu
+        || st.more_menu
+        || !st.mon_closing.is_empty()
+        || window::no_display();
     let look = if need_full { look() } else { look_bar() };
     prune_mon_closing(st, &look);
     if st.stats && look.rows.is_empty() {
@@ -1023,6 +1251,7 @@ fn plan_sync(st: &mut State) -> Option<SyncPlan> {
             && !st.audio_menu
             && !st.monitor_menu
             && !st.more_menu
+            && !st.files_menu
             && !st.stats
             && st.hover.is_none();
         let geom = owner_geom(st.owner);
@@ -1197,6 +1426,14 @@ fn plan_sync(st: &mut State) -> Option<SyncPlan> {
                 let l = (b.left - px(6)).min(origin.x + client_w - w - px(6)).max(origin.x + px(6));
                 clamp_rect(rect(l, b.bottom + px(8), l + w, b.bottom + px(8) + h), &work, px(6))
             })
+        } else if st.files_menu {
+            find_in(&st.caption, Hot::Part(Part::Files)).map(|b| {
+                let (w, h) = files_panel_size(&px, &look);
+                let l = ((b.left + b.right) / 2 - w / 2)
+                    .min(origin.x + client_w - w - px(6))
+                    .max(origin.x + px(6));
+                clamp_rect(rect(l, b.bottom + px(8), l + w, b.bottom + px(8) + h), &work, px(6))
+            })
         } else if st.monitor_menu {
             find_in(&st.caption, Hot::Part(Part::Monitor)).map(|b| {
                 let (w, h) = cached_mon(st, &px, &look, pal_pop, MonPopupKind::Monitor).size;
@@ -1290,6 +1527,8 @@ fn popup_size(
         (cached_menu(st, px, look, false).size, true)
     } else if st.audio_menu {
         (cached_menu(st, px, look, true).size, true)
+    } else if st.files_menu {
+        (files_panel_size(px, look), true)
     } else if st.monitor_menu {
         (cached_mon(st, px, look, pal, MonPopupKind::Monitor).size, true)
     } else if st.more_menu {
@@ -1422,6 +1661,7 @@ pub(super) fn paint_bar_window(hwnd: HWND) {
             stats: st.stats,
             menu: st.menu,
             audio_menu: st.audio_menu,
+            files_menu: st.files_menu,
             monitor_menu: st.monitor_menu,
             more_menu: st.more_menu,
             live: st.t > 0.9,
@@ -1434,7 +1674,12 @@ pub(super) fn paint_bar_window(hwnd: HWND) {
 
 pub(super) fn paint_pop_window(hwnd: HWND) {
     let need_full = with(|st| {
-        st.monitor_menu || st.more_menu || st.stats || !st.mon_closing.is_empty() || window::no_display()
+        st.files_menu
+            || st.monitor_menu
+            || st.more_menu
+            || st.stats
+            || !st.mon_closing.is_empty()
+            || window::no_display()
     })
     .unwrap_or(true);
     let look = if need_full { look() } else { look_bar() };
@@ -1463,6 +1708,11 @@ pub(super) fn paint_pop_window(hwnd: HWND) {
             let (chips, sliders) = paint_menu(&c, &m, at, &px, fonts.regular, st, pal);
             st.chips = chips;
             st.sliders = sliders;
+        } else if st.files_menu {
+            let r = c.size;
+            let mut hits = Vec::new();
+            paint_files_panel(&c, &r, &px, fonts, st, &look, pal, &mut hits);
+            st.mon_hits = hits;
         } else if st.monitor_menu {
             let m = cached_mon(st, &px, &look, pal, MonPopupKind::Monitor);
             let mut hits = Vec::new();
@@ -1558,6 +1808,11 @@ fn icon(c: &Canvas, part: Part, r: &RECT, pf: &dyn Fn(f32) -> f32, color: COLORR
                 let rim = (!c.is_glass()).then_some((rgb(pal.bar_bg), 1));
                 c.circle(dx.round() as i32, dy.round() as i32, dr, Some(rgb(pal.amber)), rim);
             }
+        }
+        Part::Files => {
+            line(&[(8.0, 2.5), (8.0, 10.2)]);
+            line(&[(5.2, 5.3), (8.0, 2.5), (10.8, 5.3)]);
+            line(&[(2.8, 10.5), (2.8, 13.2), (13.2, 13.2), (13.2, 10.5)]);
         }
         Part::More => {
             let dr = pf(1.0).round().max(1.0) as i32;

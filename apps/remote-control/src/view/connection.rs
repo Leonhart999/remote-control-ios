@@ -251,6 +251,93 @@ impl Link {
     pub(super) fn proof(&self) -> String { self.relays.token.clone().unwrap_or_default() }
     pub(super) fn testing_relay(&self) -> bool { !self.primary.is_empty() }
 
+    /// Spawns a viewer-scoped file transfer worker whose dialer strictly excludes public relays.
+    fn spawn_file_worker(&self, rt: &tokio::runtime::Runtime) -> (crate::files::FileTransferHandle, tokio::task::JoinHandle<()>) {
+        let (handle, rx) = crate::files::FileTransferHandle::channel();
+        let hub = Arc::new(crate::files::TransferHub::new());
+        let id = self.id;
+        let secret = self.secret.clone();
+        let primary = self.primary.clone();
+        #[cfg(windows)]
+        let source = self.source.clone();
+        let addrs = self.addrs.clone();
+        let via: Vec<RelayUrl> = self.via.iter().filter(|u| net::public_index(u).is_none()).cloned().collect();
+        let mut policy = self.relays.clone();
+        policy.public = false;
+        policy.own.retain(|u| net::public_index(u).is_none());
+        policy.theirs.retain(|u| net::public_index(u).is_none());
+        let fallback_proof = self.proof();
+        #[cfg(windows)]
+        let win_handle = crate::window::bound_handle();
+
+        let task = rt.spawn(crate::session_log::task(crate::files::client::run(
+            rx,
+            hub,
+            move |ev| {
+                if let crate::files::FileUiEvent::Jobs(jobs) = ev {
+                    #[cfg(windows)]
+                    if let Some(w) = &win_handle {
+                        w.with(|| crate::toolbar::set_file_jobs(jobs));
+                        return;
+                    }
+                    crate::toolbar::set_file_jobs(jobs);
+                }
+            },
+            move |_peer| {
+                let secret = secret.clone();
+                let primary = primary.clone();
+                #[cfg(windows)]
+                let source = source.clone();
+                let addrs = addrs.clone();
+                let via = via.clone();
+                let policy = policy.clone();
+                let fallback_proof = fallback_proof.clone();
+                async move {
+                    #[cfg(windows)]
+                    let (ep, proof) = if let Some(source) = source {
+                        let mut policy = policy;
+                        policy.token = None;
+                        let out = source.open(policy, primary, false, false).await?;
+                        (out.endpoint, out.proof)
+                    } else {
+                        let key = secret.ok_or_else(|| anyhow!("missing viewer file key"))?;
+                        let ep = net::viewer_endpoint(key, &policy, true, Some(primary)).await?;
+                        (ep, fallback_proof)
+                    };
+                    #[cfg(not(windows))]
+                    let (ep, proof) = {
+                        let key = secret.ok_or_else(|| anyhow!("missing viewer file key"))?;
+                        let ep = net::viewer_endpoint(key, &policy, true, Some(primary)).await?;
+                        (ep, fallback_proof)
+                    };
+                    let outcome = net::connect_with_fallback(
+                        &ep,
+                        id,
+                        &addrs,
+                        &via,
+                        &[],
+                        rc_proto::files::FILES_ALPN,
+                        Duration::from_secs(15),
+                        || None,
+                    )
+                    .await;
+                    let conn = match outcome.result {
+                        net::DialResult::Connected(c) => c,
+                        net::DialResult::Failed(e) => {
+                            ep.close().await;
+                            return Err(e.into());
+                        }
+                        net::DialResult::TimedOut => {
+                            ep.close().await;
+                            bail!("file connection timed out");
+                        }
+                    };
+                    Ok(crate::files::client::FileLink::delegated(conn, ep, proof))
+                }
+            },
+        )));
+        (handle, task)
+    }
 }
 
 /// How long 只走中转 tries the relay before it goes 自动 again; never with a
@@ -708,6 +795,16 @@ fn run_core(a: &ViewArgs, #[cfg(windows)] input: Option<(crate::lobby::ViewerSou
         let first_stream = rt.block_on(while_open(Some(&conn), super::session::send_hello(&conn, hello, primary)))?;
         log!("viewer startup: QUIC connected in {dial_ms} ms via {} (rtt {}), funnel: [{}]",
             net::path_label(init_path), format_rtt_log(init_path, init_rtt_ms), format_dial_funnel(&initial_dial.funnel, retried));
+        let (file_handle, file_task) = link.spawn_file_worker(rt);
+        crate::toolbar::set_file_transfer(Some((a.id, file_handle)));
+        struct FileWorkerGuard(tokio::task::JoinHandle<()>);
+        impl Drop for FileWorkerGuard {
+            fn drop(&mut self) {
+                self.0.abort();
+                crate::toolbar::set_file_transfer(None);
+            }
+        }
+        let _file_worker = FileWorkerGuard(file_task);
         run_connected(
             rt,
             a,

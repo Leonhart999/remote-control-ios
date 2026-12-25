@@ -17,6 +17,24 @@ import type {
   NetworkCheckReport,
   OwnRelay,
 } from '../model/Models';
+import {
+  parseFilePendingPayload,
+  parseFileTransfersPayload,
+} from './FileTransfers';
+import type {
+  ParsedFilePendingPayload,
+  TransferDirection,
+  TransferJobSnapshot,
+  TransferPhase,
+} from './FileTransfers';
+
+export { parseFilePendingPayload, parseFileTransfersPayload };
+export type {
+  ParsedFilePendingPayload,
+  TransferDirection,
+  TransferJobSnapshot,
+  TransferPhase,
+};
 
 type JsonRecord = Record<string, Object | null | undefined>;
 
@@ -89,28 +107,6 @@ export interface ParsedDevicesPayload {
   readonly devices: DeviceItem[];
 }
 
-export interface ParsedTransferJob {
-  readonly id: string;
-  readonly state: string;
-  readonly paths: string[];
-  readonly texts: string[];
-  readonly error: string;
-}
-
-export interface ParsedFilePendingPayload {
-  readonly peer: string;
-  readonly batch: string;
-  readonly count: number;
-  readonly textCount: number;
-  readonly bytes: number;
-  readonly confirm: boolean;
-  readonly textPreview: string;
-}
-
-export interface ParsedFileTransfersPayload {
-  readonly peer: string;
-  readonly jobs: ParsedTransferJob[];
-}
 
 export interface ParsedCursorShapeMeta {
   readonly id: number;
@@ -161,7 +157,7 @@ export type ParsedNativeEvent =
   | { readonly kind: 'routeChanged'; readonly sessionToken: number; readonly relayOnly: boolean }
   | { readonly kind: 'audioState'; readonly sessionToken: number; readonly audio: AudioState }
   | { readonly kind: 'filePending'; readonly payload: ParsedFilePendingPayload }
-  | { readonly kind: 'fileTransfersUpdated'; readonly payload: ParsedFileTransfersPayload };
+  | { readonly kind: 'fileTransfersUpdated'; readonly jobs: TransferJobSnapshot[] };
 
 export function parseSessionPhase(state: string): SessionPhase {
   switch (state) {
@@ -372,73 +368,6 @@ export function parseAudioStatePayload(rawJson: string): AudioState | null {
   });
 }
 
-export function parseFilePendingPayload(rawJson: string): ParsedFilePendingPayload | null {
-  const obj: JsonRecord | null = parseJsonObject(rawJson);
-  if (obj === null) {
-    return null;
-  }
-  const peer: string = readString(obj, 'peer', '');
-  if (peer.length === 0) {
-    return null;
-  }
-  return {
-    peer,
-    batch: readString(obj, 'batch', ''),
-    count: Math.trunc(readNumber(obj, 'count', 0)),
-    textCount: Math.trunc(readNumber(obj, 'textCount', readNumber(obj, 'text_count', 0))),
-    bytes: Math.trunc(readNumber(obj, 'bytes', 0)),
-    confirm: readBool(obj, 'confirm', false),
-    textPreview: readString(obj, 'textPreview', readString(obj, 'text_preview', '')),
-  };
-}
-
-export function parseFileTransfersPayload(rawJson: string): ParsedFileTransfersPayload | null {
-  const obj: JsonRecord | null = parseJsonObject(rawJson);
-  if (obj === null) {
-    return null;
-  }
-  const peer: string = readString(obj, 'peer', '');
-  const rawJobs: Array<Object | null | undefined> = asArray(obj['jobs']);
-  const jobs: ParsedTransferJob[] = [];
-  for (let i = 0; i < rawJobs.length; i++) {
-    const j: JsonRecord | null = asRecord(rawJobs[i]);
-    if (j === null) {
-      continue;
-    }
-    const paths: string[] = [];
-    const rawPaths: Array<Object | null | undefined> = asArray(j['paths']);
-    for (let k = 0; k < rawPaths.length; k++) {
-      const p: Object | null | undefined = rawPaths[k];
-      if (typeof p === 'string' && p.length > 0) {
-        paths.push(p);
-      }
-    }
-    const texts: string[] = [];
-    const rawTexts: Array<Object | null | undefined> = asArray(j['texts']);
-    for (let k = 0; k < rawTexts.length; k++) {
-      const t: Object | null | undefined = rawTexts[k];
-      if (typeof t === 'string') {
-        texts.push(t);
-      } else {
-        const rec: JsonRecord | null = asRecord(t);
-        if (rec !== null) {
-          const textVal: string = readString(rec, 'text', '');
-          if (textVal.length > 0) {
-            texts.push(textVal);
-          }
-        }
-      }
-    }
-    jobs.push({
-      id: readString(j, 'id', ''),
-      state: readString(j, 'state', ''),
-      paths,
-      texts,
-      error: readString(j, 'error', ''),
-    });
-  }
-  return { peer, jobs };
-}
 
 export function parseCursorShapeMeta(metaJson: string): ParsedCursorShapeMeta | null {
   const obj: JsonRecord | null = parseJsonObject(metaJson);
@@ -757,8 +686,8 @@ export function parseNativeEvent(rawJson: string): ParsedNativeEvent | null {
       return payload !== null ? { kind: 'filePending', payload } : null;
     }
     case 'fileTransfersUpdated': {
-      const payload: ParsedFileTransfersPayload | null = parseFileTransfersPayload(readString(ev, 'json', ''));
-      return payload !== null ? { kind: 'fileTransfersUpdated', payload } : null;
+      const jobs: TransferJobSnapshot[] | null = parseFileTransfersPayload(readString(ev, 'json', ''));
+      return jobs !== null ? { kind: 'fileTransfersUpdated', jobs } : null;
     }
     default:
       return null;

@@ -242,11 +242,14 @@ pub fn meet_transport_config() -> QuicTransportConfig {
 }
 
 fn transport(idle: Duration, keep_alive: Duration) -> QuicTransportConfig {
-    iroh::endpoint::set_fast_failover_alpns([ALPN.to_vec()]);
+    iroh::endpoint::set_fast_failover_alpns([ALPN.to_vec(), rc_proto::files::FILES_ALPN.to_vec()]);
     QuicTransportConfig::builder()
         .initial_rtt(Duration::from_millis(150))
         .congestion_controller_factory(Arc::new(Bbr3Config::default()))
-        .mtu_discovery_config(None)
+        // Keep per-stream rwnd <= 1.5 MiB so Wi-Fi packet loss stays below
+        // noq-proto's Assembler MAX_CHUNKS (1024) gap limit.
+        .stream_receive_window((1536u32 * 1024).into())
+        .receive_window((4u32 * 1024 * 1024).into())
         .datagram_send_buffer_size(SEND_BUFFER)
         .max_idle_timeout(Some(IdleTimeout::try_from(idle).expect("a few seconds fit")))
         .keep_alive_interval(keep_alive)
@@ -756,6 +759,18 @@ pub fn selected_path_sample(conn: &Connection) -> Option<(PathId, PathKind, f64)
 /// Whether the connection has a direct path open, selected or not.
 pub fn has_direct_path(conn: &Connection) -> bool {
     conn.paths().iter().any(|p| matches!(p.remote_addr(), TransportAddr::Ip(_)))
+}
+
+/// Strictly allows direct or self-hosted relay paths for file data; never public relays.
+pub fn is_file_path_allowed(conn: &Connection) -> bool {
+    match selected_path(conn).0 {
+        PathKind::Direct | PathKind::Relay => true,
+        PathKind::Public => false,
+        PathKind::None => conn
+            .paths()
+            .iter()
+            .any(|p| matches!(path_kind(p.remote_addr()), PathKind::Direct | PathKind::Relay)),
+    }
 }
 
 /// Whether the connection has a path open through one of `relay`'s addresses.

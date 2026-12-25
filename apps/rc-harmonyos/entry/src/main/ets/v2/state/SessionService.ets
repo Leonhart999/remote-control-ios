@@ -1,10 +1,12 @@
 import { wantAgent } from '@kit.AbilityKit';
 import type { common, WantAgent } from '@kit.AbilityKit';
 import { backgroundTaskManager } from '@kit.BackgroundTasksKit';
+import { notificationManager } from '@kit.NotificationKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 
 const LOG_DOMAIN: number = 0x0000;
 const LOG_TAG: string = 'SessionService';
+const TRANSFER_NOTIFICATION_ID: number = 4201;
 
 // One service per ability. The store holds it while a control session or file transfer is active.
 export class SessionService {
@@ -12,6 +14,7 @@ export class SessionService {
   private context: common.UIAbilityContext;
   private running: boolean = false;
   private pending: Promise<void> = Promise.resolve();
+  private lastNotifKey: string = '';
 
   constructor(context: common.UIAbilityContext) {
     this.context = context;
@@ -22,7 +25,41 @@ export class SessionService {
   }
 
   stop(): Promise<void> {
+    this.clearTransferProgress();
     return this.setRunning(false);
+  }
+
+  updateTransferProgress(title: string, progressLine: string): void {
+    const key: string = `${title}\n${progressLine}`;
+    if (key === this.lastNotifKey) {
+      return;
+    }
+    this.lastNotifKey = key;
+    const req: notificationManager.NotificationRequest = {
+      id: TRANSFER_NOTIFICATION_ID,
+      content: {
+        notificationContentType: notificationManager.ContentType.NOTIFICATION_CONTENT_BASIC_TEXT,
+        normal: {
+          title,
+          text: progressLine,
+        },
+      },
+      isOngoing: true,
+      isUnremovable: false,
+    };
+    notificationManager.publish(req).catch((err: Object): void => {
+      hilog.warn(LOG_DOMAIN, LOG_TAG, 'publish transfer notification failed: %{public}s', String(err));
+    });
+  }
+
+  clearTransferProgress(): void {
+    if (this.lastNotifKey.length === 0) {
+      return;
+    }
+    this.lastNotifKey = '';
+    notificationManager.cancel(TRANSFER_NOTIFICATION_ID).catch((err: Object): void => {
+      hilog.warn(LOG_DOMAIN, LOG_TAG, 'cancel transfer notification failed: %{public}s', String(err));
+    });
   }
 
   private setRunning(active: boolean): Promise<void> {

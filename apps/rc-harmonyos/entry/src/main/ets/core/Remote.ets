@@ -1650,18 +1650,6 @@ export class RemoteController {
     });
     return libentry.sendFileText(payload);
   }
-
-  pullFiles(json: string): boolean {
-    return libentry.pullFiles(json);
-  }
-
-  acceptFiles(json: string): boolean {
-    return libentry.acceptFiles(json);
-  }
-
-  declineFiles(json: string): boolean {
-    return libentry.declineFiles(json);
-  }
 }
 
 export const remote: RemoteController = new RemoteController();

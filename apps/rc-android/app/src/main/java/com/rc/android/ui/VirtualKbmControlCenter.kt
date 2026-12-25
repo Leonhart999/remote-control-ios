@@ -72,7 +72,7 @@ internal fun ControlCenterKbmPage(
         gyroEdit.finish()
     }
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        P2SubHeader(strings.title) { finishEdits(); onBack() }
+        P2SubHeader(strings.title, onBack = { finishEdits(); onBack() })
         P2ToggleRow(strings.showToggleTitle, enabled, onToggleEnabled, strings.showToggleSub)
         P2SubHeaderLinkRow(strings.currentProfile, strings.manageProfiles) { finishEdits(); onOpenManageProfiles() }
         Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {

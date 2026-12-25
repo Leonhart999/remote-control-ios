@@ -165,6 +165,5 @@ export function sendClipboardImage(png: ArrayBuffer): void;
 // Files
 export function sendFiles(json: string): boolean;
 export function sendFileText(json: string): boolean;
-export function pullFiles(json: string): boolean;
-export function acceptFiles(json: string): boolean;
-export function declineFiles(json: string): boolean;
+export function cancelFileTransfer(json: string): boolean;
+export function retryFileTransfer(json: string): boolean;

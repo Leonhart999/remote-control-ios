@@ -9,7 +9,7 @@ private enum ClipboardTransferError: Error {
 
 /// Transferable wrapper for iOS 16+ `PasteButton` so both plain text and images can be sent
 /// directly to the host without triggering an iOS paste confirmation alert.
-private struct ClipboardTransferItem: Transferable {
+struct ClipboardTransferItem: Transferable {
     let payload: ClipboardPayload
 
     static var transferRepresentation: some TransferRepresentation {

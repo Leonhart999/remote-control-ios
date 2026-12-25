@@ -7,6 +7,7 @@ struct DevicesView: View {
     @ObservedObject private var files = FileTransfers.shared
     @State private var showAdd = false
     @State private var showSettings = false
+    @State private var showTransfers = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var available: [DeviceItem] {
@@ -27,13 +28,8 @@ struct DevicesView: View {
                     if model.localNetworkDenied {
                         LocalNetworkBanner(onOpenSettings: model.openAppSettings)
                     }
-                    let offers = model.devices.compactMap { device -> FileOffer? in
-                        if let transfer = files.receiving[device.id] { return transfer.offer }
-                        guard device.isOnline, let offer = files.pending[device.id], !offer.confirm else { return nil }
-                        return offer
-                    }
-                    if !offers.isEmpty || !files.received.isEmpty || !files.texts.isEmpty {
-                        FileInbox(model: model, offers: offers)
+                    if files.hasActivity {
+                        FileTransfersBanner(model: model, onOpen: openTransfers)
                     }
                     availableSection
                     if !offline.isEmpty {
@@ -53,6 +49,9 @@ struct DevicesView: View {
             .modifier(NavigationSubtitleModifier(subtitle: navigationSubtitle))
             .toolbar {
                 ToolbarItemGroup(placement: .primaryAction) {
+                    Button(action: openTransfers) {
+                        Label(model.tr("文件传输", "File Transfers"), systemImage: "arrow.up.arrow.down")
+                    }
                     Button(action: scan) {
                         Label("扫描局域网", systemImage: "arrow.clockwise")
                     }
@@ -70,6 +69,9 @@ struct DevicesView: View {
             }
             .sheet(isPresented: $showSettings) {
                 SettingsSheet(model: model).modifier(AppAppearanceModifier())
+            }
+            .sheet(isPresented: $showTransfers) {
+                FileTransfersSheet(model: model).modifier(AppAppearanceModifier())
             }
         }
         // Engine notices (remember refused, removed by a computer…) also show on this layer.
@@ -133,4 +135,5 @@ struct DevicesView: View {
     private func scan() { model.refreshLan() }
     private func openAdd() { showAdd = true }
     private func openSettings() { showSettings = true }
+    private func openTransfers() { showTransfers = true }
 }

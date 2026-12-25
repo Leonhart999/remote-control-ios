@@ -174,8 +174,7 @@ fun DevicesScreen(
     }
     val devices by fileVm.devices.collectAsState()
     val incomingTexts by RcViewModel.receivedTexts.collectAsState()
-    val pendingFiles by fileVm.pendingFiles.collectAsState()
-    val busyFiles by fileVm.receivingFiles.collectAsState()
+    val fileTransfers by RcViewModel.fileTransfers.collectAsState()
     val recentFile by fileVm.lastReceivedFile.collectAsState()
     val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
@@ -426,11 +425,7 @@ fun DevicesScreen(
                             bottom = 42.dp,
                         ),
                     ) {
-                        val hasFileDelivery = incomingTexts.isNotEmpty() || recentFile != null || devices.any { d ->
-                            val offer = pendingFiles[d.id]
-                            d.isOnline && offer != null && !offer.confirm &&
-                                !(offer.count == offer.textCount && d.id in busyFiles)
-                        }
+                        val hasFileDelivery = incomingTexts.isNotEmpty() || fileTransfers.isNotEmpty() || recentFile != null
                         if (hasFileDelivery) {
                             item(key = "file_delivery") {
                                 Box(Modifier.padding(bottom = 22.dp)) {

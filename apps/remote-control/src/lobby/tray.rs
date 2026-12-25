@@ -42,6 +42,7 @@ const CMD_RESTORE: usize = 3;
 const WM_BIND_BOSS: u32 = WM_APP + 3;
 const WM_TRAY_HINT: u32 = WM_APP + 4;
 const WM_TRAY_TEXT: u32 = WM_APP + 5;
+const WM_TRAY_FILES: u32 = WM_APP + 6;
 // Read by viewers spawned while the group is hidden.
 const BOSS_HIDDEN_PROP: PCWSTR = w!("remote-control.boss-hidden");
 use crate::hotkeys::{Action, Hotkey, Hotkeys, win};
@@ -146,6 +147,8 @@ struct Handlers {
 static HANDLERS: OnceLock<Handlers> = OnceLock::new();
 static TASKBAR_CREATED: OnceLock<u32> = OnceLock::new();
 static HOST_WAKE: Mutex<Option<Arc<dyn Fn() + Send + Sync>>> = Mutex::new(None);
+static PENDING_FILE_NOTIFY: Mutex<Option<(String, String, std::path::PathBuf)>> = Mutex::new(None);
+static BALLOON_FILE_TARGET: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
 
 pub fn set_host_wake(f: impl Fn() + Send + Sync + 'static) {
     *HOST_WAKE.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(f));
@@ -214,7 +217,13 @@ pub fn notify_text() {
     if window().is_some_and(|h| unsafe { IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() }) {
         return;
     }
+    *BALLOON_FILE_TARGET.lock().unwrap_or_else(|e| e.into_inner()) = None;
     post_balloon(WM_TRAY_TEXT);
+}
+
+pub(super) fn notify_files(title: String, body: String, target: std::path::PathBuf) {
+    *PENDING_FILE_NOTIFY.lock().unwrap_or_else(|e| e.into_inner()) = Some((title, body, target));
+    post_balloon(WM_TRAY_FILES);
 }
 
 fn tray_visible() -> bool {
@@ -354,8 +363,21 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
         WM_TRAY_TEXT if tray_visible() => notify(
             hwnd, "Remote Control", crate::i18n::tr("收到新文字，点击查看", "New text received. Click to view."),
         ),
+        WM_TRAY_FILES if tray_visible() => {
+            if let Some((title, body, target)) = PENDING_FILE_NOTIFY.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                *BALLOON_FILE_TARGET.lock().unwrap_or_else(|e| e.into_inner()) = Some(target);
+                notify(hwnd, &title, &body);
+            }
+        }
         WM_TRAY => match (lp.0 & 0xffff) as u32 {
-            WM_LBUTTONUP | NIN_BALLOONUSERCLICK if tray_visible() => show(),
+            WM_LBUTTONUP if tray_visible() => show(),
+            NIN_BALLOONUSERCLICK if tray_visible() => {
+                if let Some(target) = BALLOON_FILE_TARGET.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    let _ = crate::files::open_containing_folder(&target);
+                } else {
+                    show();
+                }
+            }
             WM_RBUTTONUP | WM_CONTEXTMENU => menu(hwnd),
             _ => {}
         },

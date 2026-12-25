@@ -260,17 +260,6 @@ impl Node {
         let parse_id = |i: usize| f.get(i).and_then(|s| s.trim().parse::<EndpointId>().ok());
         match f[0] {
             #[cfg(feature = "desktop")]
-            "file-action" => {
-                let result = (|| -> Result<String> {
-                    let cmd = serde_json::from_str(f.get(1).context("missing file action")?)?;
-                    Ok(serde_json::to_string(&self.file_action(&cmd)?)?)
-                })();
-                return match result {
-                    Ok(payload) => format!("ok\t{payload}"),
-                    Err(e) => format!("err\t{e:#}"),
-                };
-            }
-            #[cfg(feature = "desktop")]
             "easytier-room" => {
                 let r = match f.as_slice() {
                     ["easytier-room"] => self
@@ -375,6 +364,11 @@ impl Node {
                     self.sh.files.inbox.lock().unwrap().pop_front()
                 } else { None };
                 serde_json::to_string(&item).map_err(Into::into)
+            }
+            #[cfg(feature = "desktop")]
+            "file-received" => {
+                let items: Vec<_> = self.sh.files.received_notices.lock().unwrap().drain(..).collect();
+                serde_json::to_string(&items).map_err(Into::into)
             }
             "relay-probe" => {
                 let failed: Vec<Vec<RelayUrl>> = {
@@ -691,6 +685,8 @@ impl Node {
         out += "files-supported\n";
         #[cfg(win_mac_desktop)]
         if !sh.files.inbox.lock().unwrap().is_empty() { out += "file-text\n"; }
+        #[cfg(feature = "desktop")]
+        if !sh.files.received_notices.lock().unwrap().is_empty() { out += "file-received\n"; }
         if self.file_sessions_active() {
             out += "files-active\n";
         }

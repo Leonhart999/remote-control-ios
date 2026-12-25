@@ -53,12 +53,21 @@ function clampNumber(value: number, min: number, max: number): number {
 }
 
 export class CapsuleLayoutStore {
-  static defaultState(): CapsuleLayoutState {
+  static defaultState(landscape: boolean = false): CapsuleLayoutState {
+    if (landscape) {
+      return {
+        shape: CapsuleShape.Vertical,
+        edge: CapsuleEdge.Left,
+        fracX: 0.0,
+        fracY: 0.5,
+        hidden: false,
+      };
+    }
     return {
       shape: CapsuleShape.Horizontal,
-      edge: CapsuleEdge.Top,
+      edge: CapsuleEdge.Bottom,
       fracX: 0.5,
-      fracY: 0.0,
+      fracY: 1.0,
       hidden: false,
     };
   }
@@ -75,7 +84,7 @@ export class CapsuleLayoutStore {
   }
 
   static load(context: common.Context | undefined, landscape: boolean): CapsuleLayoutState {
-    const fallback: CapsuleLayoutState = CapsuleLayoutStore.defaultState();
+    const fallback: CapsuleLayoutState = CapsuleLayoutStore.defaultState(landscape);
     const prefs = CapsuleLayoutStore.getPrefs(context);
     if (prefs === null) {
       return fallback;
@@ -160,7 +169,7 @@ export class CapsuleLayoutStore {
 struct CapsuleIconButton {
   @Param symbol: Resource = RcSymbols.MORE;
   @Param mediaIcon: Resource | undefined = undefined;
-  @Param iconSize: number = 17;
+  @Param iconSize: number = 15;
   @Param active: boolean = false;
   @Param showDotBadge: boolean = false;
   @Param accessibilityLabel: string = '';
@@ -187,17 +196,17 @@ struct CapsuleIconButton {
       }
 
       if (this.showDotBadge) {
-        Circle({ width: 6, height: 6 })
+        Circle({ width: 5, height: 5 })
           .fill(DarkRcPalette.warn)
-          .position({ x: 25, y: 5 })
+          .position({ x: 18, y: 3 })
           .hitTestBehavior(HitTestMode.None)
       }
     }
-    .width(36)
-    .height(36)
+    .width(26)
+    .height(26)
     .borderRadius(RcRadii.pill)
     .clip(true)
-    .backgroundColor(this.active ? DarkRcPalette.accent : '#00000000')
+    .backgroundColor(this.active ? '#F2FFFFFF' : '#00000000')
     .scale({
       x: this.pressed ? SCALE_PRESS_BUTTON : 1.0,
       y: this.pressed ? SCALE_PRESS_BUTTON : 1.0,
@@ -268,8 +277,8 @@ export struct FullscreenToolbar {
   private readonly env: WindowEnvStore = windowEnv;
   private containerW: number = 0;
   private containerH: number = 0;
-  private capsuleW: number = 240;
-  private capsuleH: number = 46;
+  private capsuleW: number = 190;
+  private capsuleH: number = 34;
   private positionedOnce: boolean = false;
   private lastLandscape: boolean = false;
 
@@ -793,7 +802,7 @@ export struct FullscreenToolbar {
     CapsuleIconButton({
       symbol: RcSymbols.TOUCHPAD,
       mediaIcon: this.touchMode === TouchMode.Trackpad ? RcMediaIcons.MOUSE : undefined,
-      iconSize: this.touchMode === TouchMode.Trackpad ? 18 : 17,
+      iconSize: this.touchMode === TouchMode.Trackpad ? 16 : 15,
       active: false,
       accessibilityLabel: this.touchMode === TouchMode.Direct ? this.strings.fsDirectTouch : this.strings.fsTrackpad,
       suppressClick: this.isClickSuppressed,
@@ -809,6 +818,7 @@ export struct FullscreenToolbar {
     // 4. Keyboard bar toggle (with unsent draft indicator)
     CapsuleIconButton({
       symbol: RcSymbols.KEYBOARD,
+      iconSize: 15,
       active: this.inputBarOpen,
       showDotBadge: this.hasUnsentDraft && !this.inputBarOpen,
       accessibilityLabel: this.strings.fsKeyboard,
@@ -820,7 +830,7 @@ export struct FullscreenToolbar {
     // 5. Standalone top-level Rotate Screen button (HARD PRODUCT RULE: never tucked into More)
     CapsuleIconButton({
       mediaIcon: RcMediaIcons.ROTATE_SCREEN,
-      iconSize: 17,
+      iconSize: 15,
       active: false,
       accessibilityLabel: this.strings.rotateScreen,
       suppressClick: this.isClickSuppressed,
@@ -828,10 +838,17 @@ export struct FullscreenToolbar {
       onHaptic: () => this.onHaptic(),
     })
 
+    // Divider before Control Center trigger
+    Column()
+      .width(this.shape === CapsuleShape.Vertical ? 14 : 0.75)
+      .height(this.shape === CapsuleShape.Vertical ? 0.75 : 14)
+      .backgroundColor('#2EFFFFFF')
+      .margin(this.shape === CapsuleShape.Vertical ? { top: 1, bottom: 1 } : { left: 1, right: 1 })
+
     // 6. Control Center (More)
     CapsuleIconButton({
       mediaIcon: RcMediaIcons.MORE_HORIZ,
-      iconSize: 18,
+      iconSize: 16,
       active: this.menuExpanded && !this.gamepadPageActive && !this.kbmPageActive,
       accessibilityLabel: this.strings.fsMenu,
       suppressClick: this.isClickSuppressed,
@@ -879,7 +896,7 @@ export struct FullscreenToolbar {
           .borderRadius(RcRadii.pill)
           .backgroundColor('#E6FFFFFF')
           .border({ width: 0.5, color: '#FFFFFFFF', radius: RcRadii.pill })
-          .shadow({ radius: 14, color: '#B378C8FF', offsetX: 0, offsetY: 0 })
+          .shadow({ radius: 12, color: '#99FFFFFF', offsetX: 0, offsetY: 0 })
           .hitTestBehavior(HitTestMode.None)
           .position({
             x: clampNumber(
@@ -898,7 +915,7 @@ export struct FullscreenToolbar {
           .borderRadius(RcRadii.pill)
           .backgroundColor('#E6FFFFFF')
           .border({ width: 0.5, color: '#FFFFFFFF', radius: RcRadii.pill })
-          .shadow({ radius: 14, color: '#B378C8FF', offsetX: 0, offsetY: 0 })
+          .shadow({ radius: 12, color: '#99FFFFFF', offsetX: 0, offsetY: 0 })
           .hitTestBehavior(HitTestMode.None)
           .position({
             x: this.previewEdge === CapsuleEdge.Left
@@ -983,16 +1000,16 @@ export struct FullscreenToolbar {
             backdrop: this.backdrop,
           }) {
             if (this.isVertical) {
-              Column({ space: 4 }) {
+              Column({ space: 3 }) {
                 this.buildCapsuleButtons()
               }
-              .padding({ left: 5, right: 5, top: 6, bottom: 6 })
+              .padding({ left: 4, right: 4, top: 5, bottom: 5 })
               .alignItems(HorizontalAlign.Center)
             } else {
-              Row({ space: 4 }) {
+              Row({ space: 3 }) {
                 this.buildCapsuleButtons()
               }
-              .padding({ left: 6, right: 6, top: 5, bottom: 5 })
+              .padding({ left: 5, right: 5, top: 4, bottom: 4 })
               .alignItems(VerticalAlign.Center)
             }
           }

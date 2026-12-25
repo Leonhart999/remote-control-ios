@@ -88,7 +88,6 @@ import com.rc.android.model.backLeavesAtOnce
 import com.rc.android.state.RcViewModel
 import com.rc.android.ui.CreateVirtualDisplayOverlay
 import com.rc.android.ui.DevicesScreen
-import com.rc.android.ui.FileReceiveConsent
 import com.rc.android.ui.FileShareTarget
 import com.rc.android.ui.FloatingGlass
 import com.rc.android.ui.FullscreenScreen
@@ -529,6 +528,7 @@ class MainActivity : ComponentActivity() {
                                     onToggleOrientation = { toggleOrientation() },
                                     onSetTouchMode = { vm.setTouchMode(it) },
                                     onNativeMultiTouchChange = vm::setNativeMultiTouch,
+                                    onSetClipboardSyncEnabled = vm::setClipboardSyncEnabled,
                                     onUpdateFeedbackPrefs = vm::updateFeedbackPrefs,
                                     onResetFeedbackPrefs = vm::resetFeedbackPrefs,
                                     onTouchFrame = vm::sendTouchFrame,
@@ -735,11 +735,6 @@ class MainActivity : ComponentActivity() {
                     )
 
                     FileShareTarget(
-                        vm = vm,
-                        darkOverlay = isFullscreenOverlay,
-                    )
-
-                    FileReceiveConsent(
                         vm = vm,
                         darkOverlay = isFullscreenOverlay,
                     )

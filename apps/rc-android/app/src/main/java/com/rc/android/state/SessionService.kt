@@ -65,11 +65,24 @@ class SessionService : Service() {
         }
         val name = intent?.getStringExtra(EXTRA_NAME)
         val transferring = intent?.getBooleanExtra(EXTRA_FILES, false) == true
+        val transferTitle = intent?.getStringExtra(EXTRA_TRANSFER_TITLE)
+        val transferText = intent?.getStringExtra(EXTRA_TRANSFER_TEXT)
+        val transferProgress = intent?.getIntExtra(EXTRA_TRANSFER_PROGRESS, 0) ?: 0
+        val transferMax = intent?.getIntExtra(EXTRA_TRANSFER_MAX, 0) ?: 0
+        val transferIndeterminate = intent?.getBooleanExtra(EXTRA_TRANSFER_INDETERMINATE, false) == true
         try {
             ServiceCompat.startForeground(
                 this,
                 NOTIFICATION_ID,
-                notification(name, transferring),
+                notification(
+                    name = name,
+                    transferring = transferring,
+                    transferTitle = transferTitle,
+                    transferText = transferText,
+                    transferProgress = transferProgress,
+                    transferMax = transferMax,
+                    transferIndeterminate = transferIndeterminate,
+                ),
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE,
             )
         } catch (e: Exception) {
@@ -100,7 +113,15 @@ class SessionService : Service() {
         super.onTaskRemoved(rootIntent)
     }
 
-    private fun notification(name: String?, transferring: Boolean): Notification {
+    private fun notification(
+        name: String?,
+        transferring: Boolean,
+        transferTitle: String? = null,
+        transferText: String? = null,
+        transferProgress: Int = 0,
+        transferMax: Int = 0,
+        transferIndeterminate: Boolean = false,
+    ): Notification {
         val prefs = getSharedPreferences(RcViewModel.SETTINGS_PREFS, Context.MODE_PRIVATE)
         val s = resolveRcStrings(AppLanguage.fromPref(prefs.getString("app_language", null)))
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
@@ -125,24 +146,33 @@ class SessionService : Service() {
             Intent(this, SessionService::class.java).setAction(ACTION_DISCONNECT),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
+        val contentTitle = when {
+            name == null -> transferTitle?.takeIf { it.isNotBlank() } ?: s.fileSending
+            name.isEmpty() -> if (s.isEn) "Controlling computer" else "正在控制电脑"
+            else -> if (s.isEn) "Controlling $name" else "正在控制 $name"
+        }
+        val contentText = when {
+            transferring && !transferText.isNullOrBlank() ->
+                if (name != null && !transferTitle.isNullOrBlank()) "$transferTitle · $transferText" else transferText
+            transferring -> s.fileNotification
+            s.isEn -> "Disconnects automatically after 3 min in background"
+            else -> "在后台超过 3 分钟会自动断开"
+        }
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_rc)
             .setColor(NOTIFICATION_COLOR)
-            .setContentTitle(when {
-                name == null -> s.fileSending
-                name.isEmpty() -> if (s.isEn) "Controlling computer" else "正在控制电脑"
-                else -> if (s.isEn) "Controlling $name" else "正在控制 $name"
-            })
-            .setContentText(
-                if (transferring) s.fileNotification
-                else if (s.isEn) "Disconnects automatically after 3 min in background"
-                else "在后台超过 3 分钟会自动断开",
-            )
+            .setContentTitle(contentTitle)
+            .setContentText(contentText)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .setContentIntent(open)
-            .apply { if (name != null) addAction(0, s.fsDisconnect, disconnect) }
+            .apply {
+                if (transferring && (transferMax > 0 || transferIndeterminate)) {
+                    setProgress(transferMax, transferProgress, transferIndeterminate)
+                }
+                if (name != null) addAction(0, s.fsDisconnect, disconnect)
+            }
             .build()
     }
 
@@ -153,9 +183,16 @@ class SessionService : Service() {
         private const val NOTIFICATION_COLOR = 0xFF2E5180.toInt()
         private const val EXTRA_NAME = "name"
         private const val EXTRA_FILES = "files"
+        private const val EXTRA_TRANSFER_TITLE = "transfer_title"
+        private const val EXTRA_TRANSFER_TEXT = "transfer_text"
+        private const val EXTRA_TRANSFER_PROGRESS = "transfer_progress"
+        private const val EXTRA_TRANSFER_MAX = "transfer_max"
+        private const val EXTRA_TRANSFER_INDETERMINATE = "transfer_indeterminate"
         private val ACTION_DISCONNECT = "${BuildConfig.APPLICATION_ID}.DISCONNECT"
         private const val TEXT_CHANNEL = "incoming_text"
         private const val TEXT_ID = 7844
+        private const val TRANSFER_DONE_CHANNEL = "transfer_done"
+        private const val TRANSFER_DONE_ID = 7846
         internal val VIEW_TEXT = "${BuildConfig.APPLICATION_ID}.VIEW_TEXT"
         internal val COPY_TEXT = "${BuildConfig.APPLICATION_ID}.COPY_TEXT"
         internal val OPEN_TEXT = "${BuildConfig.APPLICATION_ID}.OPEN_TEXT"
@@ -218,10 +255,54 @@ class SessionService : Service() {
         @Volatile
         private var startedHere = false
 
-        fun start(context: Context, name: String?, transferring: Boolean) {
+        internal fun notifyTransferComplete(context: Context, s: RcStrings, title: String, detail: String?) {
+            val manager = context.getSystemService(NotificationManager::class.java) ?: return
+            if (!manager.areNotificationsEnabled()) return
+            if (manager.getNotificationChannel(TRANSFER_DONE_CHANNEL) == null) {
+                manager.createNotificationChannel(
+                    NotificationChannel(TRANSFER_DONE_CHANNEL, s.fileCompletedNotification, NotificationManager.IMPORTANCE_DEFAULT),
+                )
+            }
+            val open = PendingIntent.getActivity(
+                context,
+                0,
+                Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+            )
+            val notice = NotificationCompat.Builder(context, TRANSFER_DONE_CHANNEL)
+                .setSmallIcon(R.drawable.ic_stat_rc)
+                .setColor(NOTIFICATION_COLOR)
+                .setContentTitle(title.ifBlank { s.fileCompletedNotification })
+                .setContentText(detail?.takeIf { it.isNotBlank() } ?: s.fileCompletedNotification)
+                .setAutoCancel(true)
+                .setContentIntent(open)
+                .build()
+            try {
+                manager.notify(TRANSFER_DONE_ID, notice)
+            } catch (e: SecurityException) {
+                Log.w(TAG, "Cannot post transfer completion notification", e)
+            }
+        }
+
+        fun start(
+            context: Context,
+            name: String?,
+            transferring: Boolean,
+            transferTitle: String? = null,
+            transferText: String? = null,
+            transferProgress: Int = 0,
+            transferMax: Int = 0,
+            transferIndeterminate: Boolean = false,
+        ) {
             startedHere = true
-            val i = Intent(context, SessionService::class.java).putExtra(EXTRA_NAME, name)
+            val i = Intent(context, SessionService::class.java)
+                .putExtra(EXTRA_NAME, name)
                 .putExtra(EXTRA_FILES, transferring)
+                .putExtra(EXTRA_TRANSFER_TITLE, transferTitle)
+                .putExtra(EXTRA_TRANSFER_TEXT, transferText)
+                .putExtra(EXTRA_TRANSFER_PROGRESS, transferProgress)
+                .putExtra(EXTRA_TRANSFER_MAX, transferMax)
+                .putExtra(EXTRA_TRANSFER_INDETERMINATE, transferIndeterminate)
             try {
                 context.startForegroundService(i)
             } catch (e: Exception) {

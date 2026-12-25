@@ -334,12 +334,17 @@ data class RcStrings(
     val textTapToPreview get() = if (isEn) "Tap to preview" else "点按查看全文"
     val textPreviewTitle get() = if (isEn) "Received text" else "收到的文字"
     val textActionFailed get() = if (isEn) "Action failed. Try again." else "操作失败，请重试"
-    val textReceiptFailed get() = if (isEn) "Could not send receipt" else "未能确认收件"
     val fileIncomingSection get() = if (isEn) "Transfers" else "收发记录"
-    val fileConfirmCountdown get() = if (isEn) "Expires in 30s" else "30 秒后自动取消"
     val fileChooseDeviceHint get() = if (isEn) "Choose an online computer" else "选择一台在线电脑"
+    val filePreparing get() = if (isEn) "Preparing" else "准备中"
     val fileRunning get() = if (isEn) "Transferring" else "传输中"
+    val fileReconnecting get() = if (isEn) "Reconnecting" else "正在重连"
     val fileComplete get() = if (isEn) "Completed" else "已完成"
+    val fileCancelled get() = if (isEn) "Cancelled" else "已取消"
+    val fileRetry get() = if (isEn) "Retry" else "重试"
+    val fileEmpty get() = if (isEn) "No transfers yet" else "暂无传输记录"
+    val fileNavSubtitle get() = if (isEn) "Send files or text · view progress" else "发送文件或文字 · 查看进度"
+    val fileCompletedNotification get() = if (isEn) "Transfer completed" else "传输已完成"
     fun fileOpenFailed(reason: String?) = if (isEn) "Cannot open: $reason" else "无法打开：$reason"
     val fileNoViewer get() = if (isEn) "No app can open this item. Find it in Files." else "没有应用可打开此项，请在系统文件管理器中查看"
     val fileOpen get() = if (isEn) "Open" else "打开"
@@ -377,11 +382,7 @@ data class RcStrings(
             else -> raw
         }
     }
-    val fileReceiveTitle get() = if (isEn) "Accept these files?" else "接收这些文件？"
-    val fileReceive get() = if (isEn) "Receive" else "接收"
     val fileInstall get() = if (isEn) "Install" else "安装"
-    fun filePendingSummary(name: String, count: Int, size: String) =
-        if (isEn) "$name · $count to receive · $size" else "$name · 待收 $count 项 · $size"
     fun fileReceived(name: String) = if (isEn) "Received: $name" else "已接收：$name"
 
     fun countDevices(n: Int): String = if (isEn) "$n" else "$n $unitDevices"
@@ -801,8 +802,8 @@ val ZhRcStrings = RcStrings(
     fsReturnHub = "返回导播台",
     fsCurrentDisplay = "当前显示器",
     fsManage = "管理",
-    fsHostSpeaker = "对方扬声器",
-    fsStreamToPhone = "传回手机",
+    fsHostSpeaker = "电脑扬声器",
+    fsStreamToPhone = "传回本机",
     fsClipboardAuto = "自动同步剪贴板",
     fsClipboardSend = "发送本机剪贴板",
     fsClipboardUnavailable = "没有可发送的剪贴板内容",
@@ -1054,7 +1055,7 @@ val EnRcStrings = RcStrings(
     fsCurrentDisplay = "Current Display",
     fsManage = "Manage",
     fsHostSpeaker = "Host Speaker",
-    fsStreamToPhone = "Stream to Phone",
+    fsStreamToPhone = "Stream to Device",
     fsClipboardAuto = "Sync Clipboard Automatically",
     fsClipboardSend = "Send Local Clipboard",
     fsClipboardUnavailable = "No supported clipboard content to send",

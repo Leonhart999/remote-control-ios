@@ -90,6 +90,30 @@ pub(super) unsafe extern "system" fn picture_proc(hwnd: HWND, msg: u32, wparam: 
     crate::window::dispatch_ui(hwnd, msg, wparam, lparam, picture_proc_message)
 }
 
+unsafe fn handle_drop_files(wparam: WPARAM) {
+    use std::{ffi::OsString, os::windows::ffi::OsStringExt, path::PathBuf};
+    use windows::Win32::UI::Shell::{DragFinish, DragQueryFileW, HDROP};
+
+    let hdrop = HDROP(wparam.0 as *mut _);
+    let count = unsafe { DragQueryFileW(hdrop, u32::MAX, None) };
+    let mut paths = Vec::with_capacity(count as usize);
+    for i in 0..count {
+        let len = unsafe { DragQueryFileW(hdrop, i, None) } as usize;
+        if len == 0 {
+            continue;
+        }
+        let mut buf = vec![0u16; len + 1];
+        let copied = unsafe { DragQueryFileW(hdrop, i, Some(&mut buf)) } as usize;
+        if copied > 0 {
+            paths.push(PathBuf::from(OsString::from_wide(&buf[..copied])));
+        }
+    }
+    unsafe { DragFinish(hdrop); }
+    if !paths.is_empty() {
+        crate::toolbar::send_files(paths);
+    }
+}
+
 unsafe fn picture_proc_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let win = crate::window::current_instance();
     let native_ctx = crate::window::ui_ctx();
@@ -121,6 +145,10 @@ unsafe fn picture_proc_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
         }
     }
     match msg {
+        windows::Win32::UI::WindowsAndMessaging::WM_DROPFILES => {
+            unsafe { handle_drop_files(wparam) };
+            return LRESULT(0);
+        }
         WM_INPUT => {
             game_mouse::raw(lparam);
             return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
@@ -355,6 +383,10 @@ unsafe fn wndproc_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) 
         return r;
     }
     match msg {
+        windows::Win32::UI::WindowsAndMessaging::WM_DROPFILES => {
+            unsafe { handle_drop_files(wparam) };
+            return LRESULT(0);
+        }
         WM_NCCALCSIZE if wparam.0 != 0 => return calc_size(hwnd, wparam, lparam),
         WM_NCHITTEST => return hit_test(hwnd, lparam),
         WM_PAINT => crate::toolbar::paint_caption(hwnd),

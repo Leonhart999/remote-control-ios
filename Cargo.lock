@@ -4828,6 +4828,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "rc-files"
+version = "1.5.0"
+dependencies = [
+ "anyhow",
+ "iroh",
+ "rc-net",
+ "rc-proto",
+ "serde",
+ "tokio",
+ "tokio-util",
+ "walkdir",
+]
+
+[[package]]
 name = "rc-ident"
 version = "1.5.0"
 dependencies = [
@@ -4860,6 +4874,7 @@ dependencies = [
  "libc",
  "netwatch",
  "rc-audio",
+ "rc-files",
  "rc-ident",
  "rc-net",
  "rc-node",
@@ -4870,6 +4885,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "tokio-util",
  "tracing",
 ]
 
@@ -4923,6 +4939,8 @@ version = "1.5.0"
 dependencies = [
  "anyhow",
  "bytes",
+ "postcard",
+ "serde",
  "serde_json",
 ]
 
@@ -5155,6 +5173,7 @@ dependencies = [
  "pollster",
  "raw-window-handle",
  "rc-audio",
+ "rc-files",
  "rc-ident",
  "rc-net",
  "rc-node",
@@ -5170,6 +5189,7 @@ dependencies = [
  "sha2",
  "smithay-clipboard",
  "tokio",
+ "tokio-util",
  "tracing-subscriber",
  "vigem-client",
  "wayland-backend",
@@ -6142,6 +6162,7 @@ dependencies = [
  "bytes",
  "libc",
  "mio",
+ "parking_lot",
  "pin-project-lite",
  "signal-hook-registry",
  "socket2",

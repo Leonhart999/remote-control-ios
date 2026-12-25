@@ -13,6 +13,8 @@ import android.view.PointerIcon as AndroidPointerIcon
 import android.view.Surface
 import android.view.ViewTreeObserver
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -57,6 +59,7 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -243,17 +246,8 @@ internal fun offscreenCursorCenter(
 
 // MainActivity draws these scrims in the same window, so they don't cause focus loss.
 @Composable
-private fun transferScrimVisible(vm: RcViewModel): Boolean {
-    if (vm.sharedItems.collectAsState().value != null || vm.textPreview.collectAsState().value != null) return true
-    val pending by vm.pendingFiles.collectAsState()
-    val busy by vm.receivingFiles.collectAsState()
-    val peer = pending.entries.firstOrNull { it.value.confirm && it.key !in busy }?.key ?: return false
-    return key(vm, peer) {
-        remember(vm, peer) {
-            vm.devices.map { devices -> devices.any { it.id == peer && it.isOnline } }
-        }.collectAsState(initial = vm.devices.value.any { it.id == peer && it.isOnline }).value
-    }
-}
+private fun transferScrimVisible(vm: RcViewModel): Boolean =
+    vm.sharedItems.collectAsState().value != null || vm.textPreview.collectAsState().value != null
 
 @Composable
 private fun FullscreenPointerHoverBox(
@@ -354,6 +348,7 @@ fun FullscreenScreen(
     onToggleOrientation: () -> Unit,
     onSetTouchMode: (TouchMode) -> Unit,
     onNativeMultiTouchChange: (Boolean) -> Unit,
+    onSetClipboardSyncEnabled: (Boolean) -> Unit = {},
     onUpdateFeedbackPrefs: ((FeedbackPrefs) -> FeedbackPrefs) -> Unit = {},
     onResetFeedbackPrefs: () -> Unit = {},
     onTouchFrame: (IntArray) -> Unit,
@@ -428,6 +423,11 @@ fun FullscreenScreen(
     val config = LocalConfiguration.current
     val density = LocalDensity.current
     val vm = viewModel<RcViewModel>()
+    val fileTransfers by RcViewModel.fileTransfers.collectAsState()
+    var fsSendTextOpen by remember { mutableStateOf(false) }
+    val fsFilePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        state.activeDevice?.id?.let { vm.sendFiles(it, uris) }
+    }
     val cursorVisibility by remember(vm) {
         vm.cursorVisual.map { it.cursorVisible to it.cursorHiddenSeq }.distinctUntilChanged()
     }.collectAsState(initial = vm.cursorVisual.value.let { it.cursorVisible to it.cursorHiddenSeq })
@@ -719,6 +719,14 @@ fun FullscreenScreen(
     var pendingManualMouseCapture by remember(gameMouse, state.activeDevice?.id, state.currentMonitorIndex) {
         mutableStateOf(false)
     }
+    var gameMouseArmedOnMenuOpen by remember(gameMouse, state.activeDevice?.id, state.currentMonitorIndex) {
+        mutableStateOf(false)
+    }
+    LaunchedEffect(menuExpanded) {
+        if (menuExpanded) {
+            gameMouseArmedOnMenuOpen = gameMouse?.armed == true
+        }
+    }
     val menuTransitionState = remember { MutableTransitionState(menuExpanded) }
     menuTransitionState.targetState = menuExpanded
     // If enter is reversed before it settles, both states may already be false during exit.
@@ -729,16 +737,24 @@ fun FullscreenScreen(
         state.hasFirstFrame && !inputBarOpen && !imeShown && !state.createDisplayOpen &&
         !state.virtualGamepadOpen && !state.virtualKbmOpen && !kbmEditing &&
         !touchTutorialVisible && !kbTutorialVisible && !gamepadTutorialVisible && !transferScrimVisible(vm)
+    val gameMouseActive = gameMouse?.armed == true ||
+        pendingManualMouseCapture ||
+        (menuExpanded && gameMouseArmedOnMenuOpen) ||
+        (state.remoteRelativeMouse && gameMouse?.absoluteFallback != true)
     LaunchedEffect(
         gameMouse, gameMouseAvailable, menuExpanded, menuHiddenIdle, gameMouseHostAttached,
         state.remoteRelativeMouse, externalMouseActive, gameMouse?.armed, cursorVisible,
     ) {
-        if (!gameMouseAvailable || menuExpanded) {
+        if (!gameMouseAvailable) {
             pendingManualMouseCapture = false
+            gameMouseArmedOnMenuOpen = false
+            gameMouse?.releaseTransient()
+        } else if (menuExpanded) {
             gameMouse?.releaseTransient()
         } else if (menuHiddenIdle && gameMouseHostAttached) {
-            if (pendingManualMouseCapture) {
+            if (pendingManualMouseCapture || gameMouseArmedOnMenuOpen) {
                 pendingManualMouseCapture = false
+                gameMouseArmedOnMenuOpen = false
                 gameMouse?.start {
                     onShowToast(
                         if (s.isEn) "Mouse capture unavailable in this window; switch to fullscreen and retry"
@@ -2368,36 +2384,46 @@ fun FullscreenScreen(
             }
         }
 
-        // Apple Control Center 1+4 Unified Popover Menu (dynamically clears the top capsule or live keyboard preview)
+        // Apple iOS 26 Dark Liquid Glass Control Center (universally clamped & centered via BoxWithConstraints)
         AnimatedVisibility(
             visibleState = menuTransitionState,
-            enter = fadeIn(tween(150)) + scaleIn(
-                initialScale = 0.92f,
-                transformOrigin = TransformOrigin(0.5f, 0f),
+            enter = fadeIn(tween(160)) + scaleIn(
+                initialScale = 0.94f,
+                transformOrigin = TransformOrigin.Center,
                 animationSpec = spring(
                     dampingRatio = Spring.DampingRatioNoBouncy,
                     stiffness = Spring.StiffnessMedium,
                 ),
             ),
-            exit = fadeOut(tween(120)) + scaleOut(
-                targetScale = 0.94f,
-                transformOrigin = TransformOrigin(0.5f, 0f),
+            exit = fadeOut(tween(130)) + scaleOut(
+                targetScale = 0.96f,
+                transformOrigin = TransformOrigin.Center,
             ),
             modifier = Modifier
-                .align(Alignment.TopCenter)
+                .fillMaxSize()
+                .statusBarsPadding()
                 .navigationBarsPadding()
-                .padding(popoverTopPadding)
-                .padding(start = 12.dp, end = 12.dp, bottom = 12.dp),
+                .displayCutoutPadding(),
         ) {
             FullscreenControlCenterPopover(
                 state = state,
                 liveStats = liveStats,
                 menuPage = menuPage,
-                onCaptureMouse = if (!gameMouseAvailable) null else ({
-                    gameMouseNoticeShown = false
-                    pendingManualMouseCapture = true
-                    onMenuExpandedChange(false)
+                onClose = { onMenuExpandedChange(false) },
+                gameMouseActive = gameMouseActive,
+                onToggleGameMouse = if (!gameMouseAvailable) null else ({
+                    if (gameMouseActive) {
+                        gameMouseArmedOnMenuOpen = false
+                        pendingManualMouseCapture = false
+                        gameMouse?.releaseByUser()
+                    } else {
+                        gameMouseNoticeShown = false
+                        gameMouseArmedOnMenuOpen = true
+                        pendingManualMouseCapture = true
+                        onMenuExpandedChange(false)
+                    }
                 }),
+                onSetClipboardSyncEnabled = onSetClipboardSyncEnabled,
                 onNavigate = { menuPage = it },
                 gamepadLayout = gamepadLayout,
                 onGamepadLayoutChange = { updateGamepadLayout(it) },
@@ -2573,6 +2599,10 @@ fun FullscreenScreen(
                     morphPosResetTick++
                     onShowToast(if (s.isEn) "Shortcuts, width & position reset" else "已恢复默认快捷键、宽度与位置")
                 },
+                fileTransfers = fileTransfers,
+                onSendFiles = { fsFilePicker.launch(arrayOf("*/*")) },
+                onCancelTransfer = { vm.cancelFileTransfer(it) },
+                onRetryTransfer = { vm.retryFileTransfer(it) },
                 onReplayTouchDemo = {
                     onMenuExpandedChange(false)
                     touchTutorialVisible = true
@@ -2586,6 +2616,15 @@ fun FullscreenScreen(
                 onShowToast = onShowToast,
             )
         }
+
+        SendTextDialog(
+            targetName = if (fsSendTextOpen) state.activeDevice?.name else null,
+            onSend = { text ->
+                val peer = state.activeDevice?.id ?: return@SendTextDialog false
+                vm.sendText(peer, text)
+            },
+            onDismiss = { fsSendTextOpen = false },
+        )
 
         // Left-Thumb Pan Joystick (Trackpad mode only when zoomed in; Direct mode pans directly with 1 finger)
         val isLandscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE

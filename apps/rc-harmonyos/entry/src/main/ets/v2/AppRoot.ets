@@ -30,8 +30,6 @@ import { InputDeviceCaps, InputDevices, InputDeviceScan } from './ui/RemoteKeybo
 import { FloatingGlass, LiquidRowPillButton } from './ui/DesignSystem';
 import { DevicesScreen } from './ui/DevicesScreen';
 import {
-  FileOfferItem,
-  FileReceiveConsent,
   FileShareTarget,
   IncomingTextBanner,
   ReceivedFileItem,
@@ -216,32 +214,6 @@ export struct AppRoot {
       return null;
     }
     return this.postUpdateNotes;
-  }
-
-  @Computed
-  get confirmOffer(): FileOfferItem | null {
-    const offers: FileOfferItem[] = this.store.pendingOffers;
-    for (let i = 0; i < offers.length; i++) {
-      if (offers[i].confirm) {
-        return offers[i];
-      }
-    }
-    return null;
-  }
-
-  @Computed
-  get confirmOfferDevice(): DeviceItem | null {
-    const offer = this.confirmOffer;
-    if (offer === null) {
-      return null;
-    }
-    const list: DeviceItem[] = this.store.devices;
-    for (let i = 0; i < list.length; i++) {
-      if (list[i].id === offer.peer) {
-        return list[i];
-      }
-    }
-    return null;
   }
 
   aboutToAppear(): void {
@@ -602,10 +574,6 @@ export struct AppRoot {
   }
 
   private handleBackPress(): boolean {
-    if (this.confirmOffer !== null && this.confirmOfferDevice !== null) {
-      this.store.declineFileOffer(this.confirmOffer.peer, this.confirmOffer);
-      return true;
-    }
     if (this.qrScannerOpen) {
       this.qrScannerOpen = false;
       return true;
@@ -1024,20 +992,6 @@ export struct AppRoot {
 
       // Session-layer overlays (Hub & Fullscreen)
       this.buildSessionOverlays()
-
-      // File receive consent card
-      FileReceiveConsent({
-        offer: this.confirmOffer,
-        device: this.confirmOfferDevice,
-        darkOverlay: this.isFullscreenLayer,
-        onAccept: (peer: string, offer: FileOfferItem) => {
-          this.store.acceptFileOffer(peer, offer);
-        },
-        onDecline: (peer: string, offer: FileOfferItem) => {
-          this.store.declineFileOffer(peer, offer);
-        },
-        onHaptic: () => this.triggerUiHaptic(),
-      })
 
       // Floating Liquid Glass Toast
       this.buildToastOverlay()

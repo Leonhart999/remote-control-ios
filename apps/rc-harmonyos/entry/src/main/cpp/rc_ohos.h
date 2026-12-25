@@ -64,9 +64,9 @@ typedef struct RcOhosCallbacks {
 } RcOhosCallbacks;
 
 #ifdef __cplusplus
-static_assert(sizeof(RcOhosCallbacks) == 35 * sizeof(void *), "Unexpected RcOhosCallbacks layout");
+static_assert(sizeof(RcOhosCallbacks) == 36 * sizeof(void *), "Unexpected RcOhosCallbacks layout");
 #else
-_Static_assert(sizeof(RcOhosCallbacks) == 35 * sizeof(void *), "Unexpected RcOhosCallbacks layout");
+_Static_assert(sizeof(RcOhosCallbacks) == 36 * sizeof(void *), "Unexpected RcOhosCallbacks layout");
 #endif
 
 void rc_ohos_string_free(char *s);
@@ -163,9 +163,8 @@ void rc_ohos_send_clipboard(uint8_t format, const uint8_t *data, size_t len);
 
 bool rc_ohos_send_files(const char *json);
 bool rc_ohos_send_file_text(const char *json);
-bool rc_ohos_pull_files(const char *json);
-bool rc_ohos_accept_files(const char *json);
-bool rc_ohos_decline_files(const char *json);
+bool rc_ohos_cancel_file_transfer(const char *json);
+bool rc_ohos_retry_file_transfer(const char *json);
 
 #ifdef __cplusplus
 }

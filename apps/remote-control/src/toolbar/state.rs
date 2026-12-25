@@ -331,6 +331,7 @@ pub(super) enum Part {
     Monitor,
     Quality,
     Audio,
+    Files,
     More,
     Full,
     Disconnect,
@@ -417,6 +418,10 @@ pub(super) enum MonAction {
     MoreBackFromMacKeys,
     /// Mac host: send `mac_keys::SHORTCUTS[i]`.
     SendMacShortcut(usize),
+    FilesPick,
+    FilesCancel(String),
+    FilesRetry(String),
+    FilesOpenFolder(std::path::PathBuf),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -499,6 +504,8 @@ pub(super) struct Look {
     pub(super) host_linux: bool,
     pub(super) invert_scroll: bool,
     pub(super) swap_ctrl_cmd: bool,
+    pub(super) file_active: bool,
+    pub(super) file_jobs: Vec<crate::files::TransferJobSnapshot>,
 }
 
 /// Lightweight snapshot for caption/bar repaints and non-popup ticks:
@@ -547,6 +554,8 @@ pub(super) fn look_bar() -> Look {
         host_linux: quality.host_linux(),
         invert_scroll: quality.invert_scroll(),
         swap_ctrl_cmd: quality.effective_swap_ctrl_cmd(),
+        file_active: win.toolbar.has_active_files(),
+        file_jobs: Vec::new(),
     }
 }
 
@@ -596,6 +605,8 @@ pub(super) fn look() -> Look {
         host_linux: quality.host_linux(),
         invert_scroll: quality.invert_scroll(),
         swap_ctrl_cmd: quality.effective_swap_ctrl_cmd(),
+        file_active: win.toolbar.has_active_files(),
+        file_jobs: win.toolbar.file_jobs.lock().unwrap().clone(),
     }
 }
 
@@ -632,6 +643,8 @@ pub(super) struct State {
     pub(super) menu: bool,
     /// The 声音 menu is open.
     pub(super) audio_menu: bool,
+    /// The minimalist file transfer floating panel is open.
+    pub(super) files_menu: bool,
     /// The 屏幕 / 虚拟屏 dropdown menu is open.
     pub(super) monitor_menu: bool,
     /// The ··· more utilities menu is open.
@@ -726,6 +739,7 @@ pub(super) fn dismiss_popup_state(s: &mut State) -> bool {
     let closed = std::mem::take(&mut s.stats)
         | std::mem::take(&mut s.menu)
         | std::mem::take(&mut s.audio_menu)
+        | std::mem::take(&mut s.files_menu)
         | std::mem::take(&mut s.monitor_menu)
         | std::mem::take(&mut s.more_menu);
     if closed {
@@ -787,11 +801,24 @@ pub(crate) struct ToolbarInstance {
     /// Picture paused or session over; read by the timer without building a Look.
     pub(crate) hold: AtomicBool,
     pub(crate) hwnd: AtomicIsize,
+    pub(super) file_peer: Mutex<Option<(iroh::EndpointId, crate::files::FileTransferHandle)>>,
+    pub(super) file_jobs: Mutex<Vec<crate::files::TransferJobSnapshot>>,
 }
 
 impl ToolbarInstance {
     #[cfg(test)]
     pub(crate) fn badge(&self) -> String { self.info.lock().unwrap().badge.clone() }
+
+    pub(super) fn has_active_files(&self) -> bool {
+        self.file_jobs.lock().unwrap().iter().any(|j| {
+            matches!(
+                j.phase,
+                crate::files::Phase::Preparing
+                    | crate::files::Phase::Transferring
+                    | crate::files::Phase::Reconnecting
+            )
+        })
+    }
 
     pub(crate) fn refresh(&self) {
         let hwnd = HWND(self.hwnd.load(Ordering::Acquire) as *mut _);
@@ -803,6 +830,8 @@ impl ToolbarInstance {
             info: Mutex::new(Info { tone: Tone::Fair, badge: String::new(), rows: Vec::new() }),
             hold: AtomicBool::new(false),
             hwnd: AtomicIsize::new(0),
+            file_peer: Mutex::new(None),
+            file_jobs: Mutex::new(Vec::new()),
         }
     }
 }

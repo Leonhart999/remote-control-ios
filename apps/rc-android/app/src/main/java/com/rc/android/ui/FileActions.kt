@@ -5,11 +5,8 @@ import android.content.Intent
 import android.content.res.Configuration
 import android.net.Uri
 import android.provider.Settings
-import android.text.format.Formatter
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
@@ -54,7 +51,9 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.TextFields
+import androidx.compose.material.icons.rounded.Upload
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -93,6 +92,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.rc.android.model.DeviceItem
+import com.rc.android.state.FileTransferSnapshot
 import com.rc.android.state.RcViewModel
 import com.rc.android.state.ReceivedText
 import com.rc.android.state.fileMime
@@ -455,209 +455,135 @@ internal fun BoxScope.TextPreviewSheet(
 }
 
 @Composable
-internal fun BoxScope.FileReceiveConsent(
-    vm: RcViewModel,
+internal fun FileTransferItemRow(
+    job: FileTransferSnapshot,
+    peerName: String,
     darkOverlay: Boolean = false,
+    onCancel: () -> Unit,
+    onRetry: () -> Unit,
 ) {
-    val c = RcThemeColors.current
+    val palette = if (darkOverlay) DarkRcPalette else RcThemeColors.current
     val s = RcL10n.current
-    val ctx = LocalContext.current
-    val palette = if (darkOverlay) DarkRcPalette else c
-    val pending by vm.pendingFiles.collectAsState()
-    val busy by vm.receivingFiles.collectAsState()
-    val activeEntry = pending.entries.firstOrNull { it.value.confirm && it.key !in busy }
-    val activeDevice = activeEntry?.let { (peer, _) ->
-        vm.devices.collectAsState().value.firstOrNull { it.id == peer && it.isOnline }
+    val statusText = when (job.phase) {
+        "Preparing" -> s.filePreparing
+        "Transferring" -> s.fileRunning
+        "Reconnecting" -> s.fileReconnecting
+        "Completed" -> s.fileComplete
+        "Cancelled" -> s.fileCancelled
+        "Failed" -> s.fileFailed
+        else -> job.phase
     }
-    val open = activeEntry != null && activeDevice != null
-
-    val declineActive: () -> Unit = {
-        activeEntry?.let { (peer, offer) -> vm.declineFiles(peer, offer) }
+    val statusColor = when (job.phase) {
+        "Reconnecting" -> Color(0xFFFF9F0A)
+        "Failed" -> palette.redText
+        "Completed" -> Color(0xFF30D158)
+        else -> palette.label2
     }
-
-    BackHandler(enabled = open) {
-        declineActive()
+    val detailText = when {
+        job.phase == "Failed" && !job.errorMessage.isNullOrBlank() -> job.errorMessage
+        job.progressLine.isNotBlank() -> job.progressLine
+        else -> statusText
     }
-
-    LaunchedEffect(activeEntry?.key, activeEntry?.value?.batch, open) {
-        if (open) {
-            delay(30_000)
-            declineActive()
-        }
-    }
-
-    AnimatedVisibility(
-        visible = open,
-        enter = fadeIn(tween(180)),
-        exit = fadeOut(tween(150)),
-        modifier = Modifier.fillMaxSize(),
-    ) {
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(if (darkOverlay) Color(0x8F000000) else c.sheetBackdrop)
-                .clickable(
-                    interactionSource = remember { MutableInteractionSource() },
-                    indication = null,
-                    onClick = declineActive,
-                ),
-        )
-    }
-
-    AnimatedVisibility(
-        visible = open,
-        enter = fadeIn(tween(180)) + scaleIn(
-            initialScale = 0.94f,
-            animationSpec = spring(
-                dampingRatio = Spring.DampingRatioNoBouncy,
-                stiffness = Spring.StiffnessMediumLow,
-            ),
-        ),
-        exit = fadeOut(tween(140)) + scaleOut(targetScale = 0.96f, animationSpec = tween(140)),
+    Column(
         modifier = Modifier
-            .align(Alignment.Center)
-            .statusBarsPadding()
-            .navigationBarsPadding()
-            .padding(horizontal = 18.dp, vertical = 16.dp),
+            .fillMaxWidth()
+            .padding(start = 14.dp, end = 12.dp, top = 12.dp, bottom = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        val entry = activeEntry ?: return@AnimatedVisibility
-        val device = activeDevice ?: return@AnimatedVisibility
-        val (peer, offer) = entry
-        val progress = remember(peer, offer.batch) { Animatable(1f) }
-        LaunchedEffect(peer, offer.batch) {
-            progress.snapTo(1f)
-            progress.animateTo(
-                targetValue = 0f,
-                animationSpec = tween(durationMillis = 30_000, easing = LinearEasing),
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.Top,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            LiquidIconTile(
+                icon = if (job.isReceive) Icons.Rounded.Download else Icons.Rounded.Upload,
+                tint = palette.label,
+                size = 38.dp,
+                cornerRadius = 11.dp,
             )
-        }
-
-        CompositionLocalProvider(LocalRcColors provides palette) {
-            GlassModalSurface(
-                cornerRadius = 24.dp,
-                darkOverlay = darkOverlay,
-                elevation = 24.dp,
-                modifier = Modifier
-                    .widthIn(max = 440.dp)
-                    .fillMaxWidth()
-                    .clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null,
-                    ) {},
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
-                Column(
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(
+                        text = job.title.ifBlank { s.fileSend },
+                        color = palette.label,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Text(
+                        text = statusText,
+                        color = statusColor,
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                    )
+                }
+                Text(
+                    text = if (peerName.isNotBlank()) "$peerName · $detailText" else detailText,
+                    color = if (job.phase == "Failed") palette.redText else palette.label2,
+                    fontSize = 12.5.sp,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+        if (job.isActive || job.phase == "Completed") {
+            val trackColor = if (darkOverlay) Color(0x26FFFFFF) else palette.separator
+            val barColor = if (job.phase == "Reconnecting") Color(0xFFFF9F0A) else palette.accent
+            if (job.isActive && job.bytesTotal <= 0L) {
+                LinearProgressIndicator(
+                    color = barColor,
+                    trackColor = trackColor,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 18.dp, vertical = 18.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    ) {
-                        if (offer.textCount > 0 && offer.count == offer.textCount) {
-                            LiquidIconTile(
-                                icon = Icons.Rounded.TextFields,
-                                tint = palette.label,
-                                size = 40.dp,
-                                cornerRadius = 11.dp,
-                            )
-                        } else {
-                            DeviceFormIcon(
-                                form = device.form,
-                                offline = false,
-                                asking = false,
-                                remembered = device.remembered,
-                            )
-                        }
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = if (offer.textCount > 0) s.textFrom(device.name) else s.fileReceiveTitle,
-                                color = palette.label,
-                                fontSize = 17.sp,
-                                fontWeight = FontWeight.Bold,
-                                letterSpacing = (-0.2).sp,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            if (offer.count > offer.textCount) {
-                                Text(
-                                    text = s.filePendingSummary(
-                                        device.name,
-                                        offer.count,
-                                        Formatter.formatFileSize(ctx, offer.bytes),
-                                    ),
-                                    color = palette.label2,
-                                    fontSize = 13.sp,
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.padding(top = 2.dp),
-                                )
-                            }
-                        }
-                    }
-
-                    offer.textPreview?.takeIf { it.isNotBlank() }?.let { previewText ->
-                        val wellShape = RoundedCornerShape(14.dp)
-                        val wellBg = if (darkOverlay) Color(0x22FFFFFF) else palette.bgField
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(wellShape)
-                                .background(wellBg)
-                                .border(0.6.dp, palette.separator, wellShape)
-                                .padding(horizontal = 14.dp, vertical = 11.dp),
-                        ) {
-                            Text(
-                                text = previewText,
-                                color = palette.label,
-                                fontSize = 14.sp,
-                                lineHeight = 20.sp,
-                                maxLines = 4,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                    }
-
-                    Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                        Canvas(Modifier.fillMaxWidth().height(3.dp).clip(CircleShape).background(palette.separator)) {
-                            val width = size.width * progress.value
-                            val left = if (layoutDirection == LayoutDirection.Rtl) size.width - width else 0f
-                            val radius = minOf(width, size.height) / 2f
-                            drawRoundRect(
-                                color = palette.accent.copy(alpha = 0.72f),
-                                topLeft = Offset(left, 0f),
-                                size = Size(width, size.height),
-                                cornerRadius = CornerRadius(radius),
-                            )
-                        }
-                        Text(
-                            text = s.fileConfirmCountdown,
-                            color = palette.label3,
-                            fontSize = 11.5.sp,
-                        )
-                    }
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        LiquidSheetButton(
-                            text = s.cancel,
-                            onClick = { vm.declineFiles(peer, offer) },
-                            primary = false,
-                            darkOverlay = darkOverlay,
-                            modifier = Modifier.weight(1f),
-                        )
-                        LiquidSheetButton(
-                            text = s.fileReceive,
-                            onClick = { vm.receiveFiles(peer, offer) },
-                            primary = true,
-                            darkOverlay = darkOverlay,
-                            modifier = Modifier.weight(1f),
-                        )
-                    }
+                        .padding(start = 50.dp)
+                        .height(4.dp)
+                        .clip(CircleShape),
+                )
+            } else {
+                LinearProgressIndicator(
+                    progress = { job.progressFraction },
+                    color = barColor,
+                    trackColor = trackColor,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 50.dp)
+                        .height(4.dp)
+                        .clip(CircleShape),
+                )
+            }
+        }
+        if (job.canCancel || job.canRetry) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 50.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                if (job.canRetry) {
+                    LiquidRowPillButton(
+                        text = s.fileRetry,
+                        onClick = onRetry,
+                        primary = true,
+                        darkOverlay = darkOverlay,
+                    )
+                }
+                if (job.canCancel) {
+                    LiquidRowPillButton(
+                        text = s.cancel,
+                        onClick = onCancel,
+                        primary = false,
+                        darkOverlay = darkOverlay,
+                    )
                 }
             }
         }
@@ -988,21 +914,14 @@ internal fun BoxScope.FileShareTarget(
 @Composable
 internal fun FilePendingRows(devices: List<DeviceItem>) {
     val vm = viewModel<RcViewModel>()
-    val pending by vm.pendingFiles.collectAsState()
-    val busy by vm.receivingFiles.collectAsState()
+    val transfers by RcViewModel.fileTransfers.collectAsState()
     val recent by vm.lastReceivedFile.collectAsState()
     val texts by RcViewModel.receivedTexts.collectAsState()
     val ctx = LocalContext.current
     val c = RcThemeColors.current
     val s = RcL10n.current
 
-    val visiblePending = pending.entries.mapNotNull { (peer, offer) ->
-        if (offer.confirm || (offer.count == offer.textCount && peer in busy)) return@mapNotNull null
-        val device = devices.firstOrNull { it.id == peer && it.isOnline } ?: return@mapNotNull null
-        Triple(peer, offer, device)
-    }
-
-    val totalCount = texts.size + visiblePending.size + (if (recent != null) 1 else 0)
+    val totalCount = texts.size + transfers.size + (if (recent != null) 1 else 0)
     if (totalCount == 0) return
 
     var rendered = 0
@@ -1110,72 +1029,19 @@ internal fun FilePendingRows(devices: List<DeviceItem>) {
                 }
             }
 
-            for ((peer, offer, device) in visiblePending) {
+            for (job in transfers) {
                 if (rendered > 0) {
                     HairlineDivider(modifier = Modifier.padding(start = 66.dp))
                 }
                 rendered += 1
-                val isBusy = peer in busy
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(start = 14.dp, end = 12.dp, top = 12.dp, bottom = 12.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.Top,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    ) {
-                        LiquidIconTile(
-                            icon = Icons.Rounded.Download,
-                            tint = c.label,
-                            size = 40.dp,
-                            cornerRadius = 11.dp,
-                        )
-                        Column(
-                            modifier = Modifier.weight(1f),
-                            verticalArrangement = Arrangement.spacedBy(2.dp),
-                        ) {
-                            Text(
-                                text = device.name,
-                                color = c.label,
-                                fontSize = 14.5.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            Text(
-                                text = s.filePendingSummary(
-                                    device.name,
-                                    offer.count,
-                                    Formatter.formatFileSize(ctx, offer.bytes),
-                                ),
-                                color = c.label2,
-                                fontSize = 13.sp,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                        SmallDismissButton(
-                            contentDescription = s.close,
-                            onClick = { vm.declineFiles(peer, offer) },
-                        )
-                    }
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(start = 52.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        LiquidRowPillButton(
-                            text = if (isBusy) s.fileRunning else s.fileReceive,
-                            onClick = { vm.receiveFiles(peer, offer) },
-                            primary = true,
-                            enabled = !isBusy,
-                        )
-                    }
-                }
+                val peerName = devices.firstOrNull { it.id == job.peerId }?.name ?: job.peerId.take(8)
+                FileTransferItemRow(
+                    job = job,
+                    peerName = peerName,
+                    darkOverlay = false,
+                    onCancel = { vm.cancelFileTransfer(job.jobId) },
+                    onRetry = { vm.retryFileTransfer(job.jobId) },
+                )
             }
 
             recent?.let { file ->

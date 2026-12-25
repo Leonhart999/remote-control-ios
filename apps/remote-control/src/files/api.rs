@@ -1,8 +1,18 @@
-use std::path::PathBuf;
-use tokio::sync::mpsc;
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::Mutex,
+};
 
 use iroh::EndpointId;
-use serde::{Deserialize, Serialize};
+#[allow(unused_imports)]
+pub use rc_files::{
+    Direction, Phase, TransferJobSnapshot, format_bytes, format_progress_line, format_speed,
+};
+use tokio::sync::{mpsc, watch};
+use tokio_util::sync::CancellationToken;
+
+const MAX_RETAINED_JOBS: usize = 64;
 
 #[derive(Clone)]
 pub struct FileTransferHandle(mpsc::UnboundedSender<FileCommand>);
@@ -18,45 +28,142 @@ impl FileTransferHandle {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub enum FileCommand {
     Send { peer: EndpointId, sources: Vec<PathBuf> },
     SendText { peer: EndpointId, text: String },
-    Refresh { peer: EndpointId },
-    Cancel { peer: EndpointId, job: u128 },
+    Cancel { job_id: String },
+    Retry { job_id: String },
 }
 
-impl FileCommand {
-    pub(crate) fn peer(&self) -> EndpointId {
-        match *self {
-            Self::Send { peer, .. } | Self::SendText { peer, .. } | Self::Refresh { peer } | Self::Cancel { peer, .. } => peer,
-        }
-    }
-}
-
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum FileUiEvent {
-    Jobs { peer: EndpointId, jobs: Vec<TransferSnapshot> },
+    Jobs(Vec<TransferJobSnapshot>),
     Text { from: String, text: String },
     Error { message: String },
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct TransferSnapshot {
-    pub id: u128,
-    pub label: String,
-    pub bytes_done: u64,
-    pub bytes_total: u64,
-    pub state: TransferState,
+#[derive(Default)]
+struct HubInner {
+    jobs: Vec<TransferJobSnapshot>,
+    cancels: HashMap<String, (Option<EndpointId>, CancellationToken)>,
+    retries: HashMap<String, (EndpointId, Vec<PathBuf>, [u8; 16])>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub enum TransferState {
-    Pending,
-    Queued,
-    Running,
-    Interrupted,
-    Complete,
-    Cancelled,
-    Failed,
+/// Single transfer state hub shared by file workers and UI subscribers.
+pub struct TransferHub {
+    tx: watch::Sender<Vec<TransferJobSnapshot>>,
+    tracker: rc_files::RecvTracker,
+    inner: Mutex<HubInner>,
+}
+
+impl Default for TransferHub {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TransferHub {
+    pub fn new() -> Self {
+        let (tx, _) = watch::channel(Vec::new());
+        Self {
+            tx,
+            tracker: rc_files::RecvTracker::default(),
+            inner: Mutex::default(),
+        }
+    }
+
+    pub fn subscribe(&self) -> watch::Receiver<Vec<TransferJobSnapshot>> {
+        self.tx.subscribe()
+    }
+
+    #[allow(dead_code)]
+    pub fn snapshots(&self) -> Vec<TransferJobSnapshot> {
+        self.tx.borrow().clone()
+    }
+
+    pub fn tracker(&self) -> &rc_files::RecvTracker {
+        &self.tracker
+    }
+
+    pub fn register_cancel(&self, job_id: String, peer: Option<EndpointId>, token: CancellationToken) {
+        self.inner.lock().unwrap().cancels.insert(job_id, (peer, token));
+    }
+
+    pub fn finish_cancel(&self, job_id: &str) {
+        self.inner.lock().unwrap().cancels.remove(job_id);
+    }
+
+    pub fn register_retry(&self, job_id: String, peer: EndpointId, sources: Vec<PathBuf>, batch_id: [u8; 16]) {
+        self.inner.lock().unwrap().retries.insert(job_id, (peer, sources, batch_id));
+    }
+
+    pub fn get_retry(&self, job_id: &str) -> Option<(EndpointId, Vec<PathBuf>, [u8; 16])> {
+        self.inner.lock().unwrap().retries.get(job_id).cloned()
+    }
+
+    pub fn cancel(&self, job_id: &str) -> bool {
+        if let Some((_, token)) = self.inner.lock().unwrap().cancels.get(job_id) {
+            token.cancel();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn cancel_peer(&self, peer: EndpointId) {
+        let inner = self.inner.lock().unwrap();
+        for (p, token) in inner.cancels.values() {
+            if *p == Some(peer) {
+                token.cancel();
+            }
+        }
+    }
+
+    pub fn cancel_all(&self) {
+        let inner = self.inner.lock().unwrap();
+        for (_, token) in inner.cancels.values() {
+            token.cancel();
+        }
+    }
+
+    pub fn upsert(&self, snap: TransferJobSnapshot) {
+        let terminal = matches!(snap.phase, Phase::Completed | Phase::Cancelled | Phase::Failed);
+        let completed = snap.phase == Phase::Completed;
+        let id = snap.job_id.clone();
+
+        let next = {
+            let mut inner = self.inner.lock().unwrap();
+            if terminal {
+                inner.cancels.remove(&id);
+            }
+            if completed {
+                inner.retries.remove(&id);
+            }
+            if let Some(existing) = inner.jobs.iter_mut().find(|j| j.job_id == snap.job_id) {
+                *existing = snap;
+            } else {
+                inner.jobs.insert(0, snap);
+            }
+            while inner.jobs.len() > MAX_RETAINED_JOBS {
+                if let Some(idx) = inner.jobs.iter().rposition(|j| {
+                    matches!(j.phase, Phase::Completed | Phase::Cancelled | Phase::Failed)
+                }) {
+                    let removed = inner.jobs.remove(idx);
+                    inner.retries.remove(&removed.job_id);
+                } else {
+                    break;
+                }
+            }
+            inner.jobs.clone()
+        };
+        self.tx.send_replace(next);
+    }
+
+    #[allow(dead_code)]
+    pub fn has_active(&self) -> bool {
+        self.tx.borrow().iter().any(|j| {
+            matches!(j.phase, Phase::Preparing | Phase::Transferring | Phase::Reconnecting)
+        })
+    }
 }

@@ -5,7 +5,7 @@ use anyhow::Result;
 use anyhow::ensure;
 use egui::Ui;
 use crate::{
-    files::api::{TransferSnapshot, TransferState},
+    files::api::{Phase, TransferJobSnapshot},
     i18n::{is_en, tr},
 };
 
@@ -13,13 +13,12 @@ pub(super) struct TextSendModal {
     pub(super) id: iroh::EndpointId,
     pub(super) name: String,
     pub(super) body: String,
-    pub(super) offline: bool,
     pub(super) focus: bool,
 }
 
 impl TextSendModal {
-    pub(super) fn new(id: iroh::EndpointId, name: String, online: bool) -> Self {
-        Self { id, name, body: String::new(), offline: !online, focus: true }
+    pub(super) fn new(id: iroh::EndpointId, name: String) -> Self {
+        Self { id, name, body: String::new(), focus: true }
     }
 
     pub(super) fn error(&self) -> Option<&'static str> {
@@ -96,59 +95,107 @@ pub(super) fn folder_message() -> &'static str {
     tr("仅在线电脑支持发送文件夹", "Folders can only be sent to online computers")
 }
 
-pub(super) fn drop_error(sources: &[PathBuf], online: bool, phone: bool, own: bool) -> Option<&'static str> {
-    if (phone || !online) && sources.iter().any(|p| p.is_dir()) {
+pub(super) fn drop_error(sources: &[PathBuf], online: bool, phone: bool) -> Option<&'static str> {
+    if !online {
+        Some(tr("设备离线，无法发送", "Device is offline"))
+    } else if phone && sources.iter().any(|p| p.is_dir()) {
         Some(folder_message())
-    } else if !online && !own {
-        Some(tr("仅我的设备支持离线待取", "Offline delivery is only available for My Devices"))
     } else {
         None
     }
 }
 
-pub(super) fn badge(jobs: &[TransferSnapshot], own: bool) -> Option<String> {
-    let active = jobs.iter().filter_map(|job| {
-        let (priority, label) = match job.state {
-            TransferState::Running => (0, tr("正在发送", "Sending")),
-            TransferState::Interrupted => (1, tr("文件传输重连中…", "Reconnecting file transfer…")),
-            TransferState::Queued => (2, tr("等待接收", "Waiting for acceptance")),
-            _ => return None,
-        };
-        Some((priority, label, job))
-    }).min_by_key(|(priority, _, _)| *priority);
-    if let Some((_, label, job)) = active {
-        if !matches!(job.state, TransferState::Queued) && job.bytes_total > 0 {
-            return Some(format!("{label} {:.0}%", job.bytes_done as f64 * 100.0 / job.bytes_total as f64));
-        }
-        return Some(label.to_owned());
-    }
-    let n = jobs.iter().filter(|j| own && matches!(j.state, TransferState::Pending)).count();
-    (n > 0).then(|| if is_en() { format!("{n} pending · Keep this PC online") } else { format!("待取 {n} 项（需本机在线）") })
+pub(super) enum FileMenuAction {
+    Cancel(String),
+    Retry(String),
+    OpenFolder(PathBuf),
 }
 
-pub(super) fn cancel_menu(button: &egui::Response, jobs: &[TransferSnapshot], own: bool) -> Option<u128> {
-    let mut cancel = None;
+pub(super) fn badge(jobs: &[&TransferJobSnapshot]) -> Option<String> {
+    let active = jobs
+        .iter()
+        .copied()
+        .filter_map(|job| {
+            let priority = match job.phase {
+                Phase::Transferring => 0,
+                Phase::Reconnecting => 1,
+                Phase::Preparing => 2,
+                Phase::Failed => 3,
+                Phase::Completed | Phase::Cancelled => return None,
+            };
+            Some((priority, job))
+        })
+        .min_by_key(|(priority, _)| *priority);
+    let (_, job) = active?;
+    let text = match job.phase {
+        Phase::Transferring => job.progress_line(),
+        Phase::Reconnecting => format!(
+            "{} {}",
+            tr("重连中…", "Reconnecting…"),
+            job.progress_line()
+        ),
+        Phase::Preparing => tr("准备发送…", "Preparing…").to_owned(),
+        Phase::Failed => tr("传输失败（点击重试）", "Transfer failed (click to retry)").to_owned(),
+        Phase::Completed | Phase::Cancelled => return None,
+    };
+    Some(text)
+}
+
+pub(super) fn job_menu(button: &egui::Response, jobs: &[&TransferJobSnapshot]) -> Option<FileMenuAction> {
+    let mut action = None;
     egui::Popup::menu(button).show(|ui| {
-        ui.set_width(260.0);
-        egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
-            for job in jobs.iter().filter(|j| match j.state {
-                TransferState::Queued | TransferState::Running | TransferState::Interrupted => true,
-                TransferState::Pending => own,
-                _ => false,
-            }) {
-                ui.push_id(job.id, |ui| {
-                    ui.horizontal(|ui| {
-                        if ui.button(tr("取消", "Cancel")).clicked() {
-                            cancel = Some(job.id);
-                            ui.close();
+        ui.set_width(280.0);
+        egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+            for job in jobs {
+                ui.push_id(&job.job_id, |ui| {
+                    ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.add(egui::Label::new(egui::RichText::new(job.title.as_str()).strong()).truncate());
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                match job.phase {
+                                    Phase::Preparing | Phase::Transferring | Phase::Reconnecting => {
+                                        if ui.button(tr("取消", "Cancel")).clicked() {
+                                            action = Some(FileMenuAction::Cancel(job.job_id.clone()));
+                                            ui.close();
+                                        }
+                                    }
+                                    Phase::Failed | Phase::Cancelled if job.can_retry => {
+                                        if ui.button(tr("重试", "Retry")).clicked() {
+                                            action = Some(FileMenuAction::Retry(job.job_id.clone()));
+                                            ui.close();
+                                        }
+                                    }
+                                    Phase::Failed | Phase::Cancelled => {}
+                                    Phase::Completed => {
+                                        if let Some(target) = job.primary_saved_path.clone().or_else(|| job.saved_dir.clone())
+                                            && ui.button(tr("打开所在文件夹", "Open folder")).clicked()
+                                        {
+                                            action = Some(FileMenuAction::OpenFolder(target));
+                                            ui.close();
+                                        }
+                                    }
+                                }
+                            });
+                        });
+                        if job.bytes_total > 0 && matches!(job.phase, Phase::Transferring | Phase::Reconnecting) {
+                            let frac = (job.bytes_done as f32 / job.bytes_total as f32).clamp(0.0, 1.0);
+                            ui.add(egui::ProgressBar::new(frac).desired_height(6.0));
                         }
-                        ui.add(egui::Label::new(job.label.as_str()).truncate());
+                        let detail = match job.phase {
+                            Phase::Reconnecting => format!("{} · {}", tr("重连中…", "Reconnecting…"), job.progress_line()),
+                            Phase::Failed => job.error_message.clone().unwrap_or_else(|| tr("传输失败", "Failed").into()),
+                            Phase::Cancelled => tr("已取消", "Cancelled").into(),
+                            Phase::Completed => tr("已完成", "Completed").into(),
+                            _ => job.progress_line(),
+                        };
+                        ui.label(egui::RichText::new(detail).small().weak());
                     });
+                    ui.separator();
                 });
             }
         });
     });
-    cancel
+    action
 }
 
 pub(crate) fn take_drop(ui: &Ui, rect: egui::Rect) -> Vec<PathBuf> {
@@ -384,26 +431,37 @@ mod tests {
     }
 
     #[test]
-    fn folder_drop_requires_an_online_computer_even_for_my_devices() {
+    fn drop_requires_online_and_computer_for_folders() {
         let mixed = [PathBuf::from("Cargo.toml"), PathBuf::from(".")];
-        for (online, phone, own) in [(true, true, true), (false, false, true), (false, false, false)] {
-            assert_eq!(drop_error(&mixed, online, phone, own), Some(folder_message()));
-        }
-        assert_eq!(drop_error(&mixed, true, false, false), None);
-        assert_eq!(drop_error(&mixed[..1], false, true, true), None);
-        assert!(drop_error(&mixed[..1], false, false, false).is_some());
+        assert!(drop_error(&mixed, false, false).is_some());
+        assert_eq!(drop_error(&mixed, true, true), Some(folder_message()));
+        assert_eq!(drop_error(&mixed, true, false), None);
+        assert_eq!(drop_error(&mixed[..1], true, true), None);
     }
 
     #[test]
-    fn interrupted_file_badge_shows_progress_before_offline_pending() {
-        let jobs = [
-            TransferSnapshot { id: 1, label: "pending".into(), bytes_done: 0, bytes_total: 2, state: TransferState::Pending },
-            TransferSnapshot { id: 2, label: "interrupted".into(), bytes_done: 1, bytes_total: 2, state: TransferState::Interrupted },
-        ];
-        assert_eq!(
-            badge(&jobs, true),
-            Some(format!("{} 50%", tr("文件传输重连中…", "Reconnecting file transfer…"))),
-        );
-        assert!(badge(&jobs[..1], false).is_none());
+    fn reconnecting_badge_uses_progress_line() {
+        use crate::files::api::Direction;
+        let job = TransferJobSnapshot {
+            job_id: "j1".into(),
+            peer_id: "peer".into(),
+            direction: Direction::Send,
+            phase: Phase::Reconnecting,
+            title: "demo.bin".into(),
+            files_done: 0,
+            files_total: 1,
+            bytes_done: 512,
+            bytes_total: 1024,
+            speed_bps: 0.0,
+            eta_secs: None,
+            primary_saved_path: None,
+            saved_dir: None,
+            error_message: None,
+            can_retry: false,
+            can_cancel: true,
+            updated_at_ms: 0,
+        };
+        let label = badge(&[&job]).unwrap();
+        assert!(label.contains("50%"));
     }
 }

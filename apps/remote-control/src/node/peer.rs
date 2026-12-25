@@ -532,7 +532,7 @@ async fn upgrade_public_meet(sh: &Arc<Shared>, old: &Connection, redial: u64, re
         let st = sh.st.lock().unwrap();
         if !current(&st) { return Ok(None); }
         let (hi, _) = sh.hello(&st, &id);
-        if !matches!(&hi, Msg::MeetHi { token: None, event: meet::EVENT_NONE | meet::EVENT_FILES_PENDING, .. }) { return Ok(None); }
+        if !matches!(&hi, Msg::MeetHi { token: None, event: meet::EVENT_NONE, .. }) { return Ok(None); }
         hi
     };
     let Msg::MeetWelcome { name, home, event, platform, form, version, direct_wan_candidates } =
@@ -543,12 +543,10 @@ async fn upgrade_public_meet(sh: &Arc<Shared>, old: &Connection, redial: u64, re
         || net::has_direct_path(old) || !candidate.paths().iter().any(|p| p.is_selected()
             && matches!(p.remote_addr(), iroh::TransportAddr::Relay(url) if relays.iter().any(|r| rc_net::select::same_relay(r, url))))
     { return Ok(None); }
-    let regular = matches!(event, meet::EVENT_NONE | meet::EVENT_FILES_PENDING) && st.store.get(&id).is_some_and(|d| !d.tell);
+    let regular = event == meet::EVENT_NONE && st.store.get(&id).is_some_and(|d| !d.tell);
     sh.welcomed(&mut st, &id, &candidate, name, home, meet::EVENT_NONE, event, platform, form, version);
     if regular { sh.receive_meet_wan(&mut st, &candidate, direct_wan_candidates); }
     drop(st);
-    #[cfg(feature = "desktop")]
-    if event == meet::EVENT_FILES_PENDING { super::hosting::receive_offers(sh, id); }
     sh.track(&candidate);
     old.close(0u32.into(), b"relay upgraded");
     sh.changed();
@@ -589,7 +587,7 @@ async fn talk(sh: &Arc<Shared>, id: EndpointId, conn: &mut Connection, wake: &No
             (hi, sent, is_lan_temp(&st, &id) || is_room_temp(&st, &id), probe)
         };
         let batch_token = match &hi { Msg::BatchEnroll { token, .. } => Some(*token), _ => None };
-        let regular_hi = matches!(&hi, Msg::MeetHi { token: None, event: meet::EVENT_NONE | meet::EVENT_FILES_PENDING, .. });
+        let regular_hi = matches!(&hi, Msg::MeetHi { token: None, event: meet::EVENT_NONE, .. });
         let reply = if lan_temp {
             meet::ask_within(conn, &hi, LAN_ASK_WAIT).await
         } else if probe {
@@ -612,16 +610,12 @@ async fn talk(sh: &Arc<Shared>, id: EndpointId, conn: &mut Connection, wake: &No
                         if let Err(e) = sh.confirm_pending(&mut st, id) { log!("save batch confirmation: {e:#}"); return false; }
                     }
                     let first = sent != meet::EVENT_FORGET && st.peers.get(&id).is_none_or(|p| p.conn.is_none());
-                    let regular = regular_hi && matches!(event, meet::EVENT_NONE | meet::EVENT_FILES_PENDING) && conn.remote_id() == id
+                    let regular = regular_hi && event == meet::EVENT_NONE && conn.remote_id() == id
                         && st.store.get(&id).is_some_and(|d| !d.tell);
                     sh.welcomed(&mut st, &id, conn, name.clone(), home, sent, event, platform, form, version);
                     if regular { sh.receive_meet_wan(&mut st, conn, direct_wan_candidates); }
                     (first, sent == meet::EVENT_FORGET || !sh.wanted(&st, &id))
                 };
-                #[cfg(feature = "desktop")]
-                if regular_hi && event == meet::EVENT_FILES_PENDING && conn.remote_id() == id {
-                    super::hosting::receive_offers(sh, id);
-                }
                 if first {
                     let (k, addr, rtt) = net::selected_path(conn);
                     log!("met {} ({name}) via {} {addr}, {rtt:.0} ms", id.fmt_short(), net::path_label(k));
@@ -828,10 +822,6 @@ async fn serve_meet(sh: Arc<Shared>, conn: Connection) {
                 }
                 if forget {
                     break;
-                }
-                #[cfg(feature = "desktop")]
-                if welcomed && token.is_none() && event == meet::EVENT_FILES_PENDING {
-                    super::hosting::receive_offers(&sh, from);
                 }
                 if welcomed && !watching {
                     watching = true;

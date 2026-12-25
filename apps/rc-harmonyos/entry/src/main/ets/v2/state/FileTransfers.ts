@@ -1,8 +1,172 @@
-import { AppLayer } from '../model/Models';
-
 export const TRANSFER_CACHE_DIR: string = 'file_transfer';
 export const MAX_TRANSFER_TEXT_BYTES: number = 65536;
 export const MAX_TRANSFER_FILE_NAME_LEN: number = 120;
+
+export type TransferDirection = 'Send' | 'Receive';
+
+export type TransferPhase =
+  | 'Preparing'
+  | 'Transferring'
+  | 'Reconnecting'
+  | 'Completed'
+  | 'Cancelled'
+  | 'Failed';
+
+export interface TransferJobSnapshot {
+  readonly jobId: string;
+  readonly peerId: string;
+  readonly direction: TransferDirection;
+  readonly phase: TransferPhase;
+  readonly title: string;
+  readonly filesDone: number;
+  readonly filesTotal: number;
+  readonly bytesDone: number;
+  readonly bytesTotal: number;
+  readonly speedBps: number;
+  readonly etaSecs: number | null;
+  readonly primarySavedPath: string | null;
+  readonly savedDir: string | null;
+  readonly errorMessage: string | null;
+  readonly canRetry: boolean;
+  readonly canCancel: boolean;
+  readonly updatedAtMs: number;
+  readonly progressLine: string;
+}
+
+export interface ParsedFilePendingPayload {
+  readonly peer: string;
+  readonly text: string;
+  readonly updatedAtMs: number;
+}
+
+type JsonRecord = Record<string, Object | null | undefined>;
+
+function asRecord(val: Object | null | undefined): JsonRecord | null {
+  if (val === null || val === undefined || typeof val !== 'object' || Array.isArray(val)) {
+    return null;
+  }
+  return val as JsonRecord;
+}
+
+function readString(obj: JsonRecord, key: string, fallback: string = ''): string {
+  const v: Object | null | undefined = obj[key];
+  return typeof v === 'string' ? v : fallback;
+}
+
+function readNumber(obj: JsonRecord, key: string, fallback: number = 0): number {
+  const v: Object | null | undefined = obj[key];
+  if (typeof v === 'number' && Number.isFinite(v)) {
+    return v;
+  }
+  return fallback;
+}
+
+function readBool(obj: JsonRecord, key: string, fallback: boolean = false): boolean {
+  const v: Object | null | undefined = obj[key];
+  return typeof v === 'boolean' ? v : fallback;
+}
+
+function readOptionalString(obj: JsonRecord, key: string): string | null {
+  const v: Object | null | undefined = obj[key];
+  return typeof v === 'string' && v.length > 0 ? v : null;
+}
+
+function readOptionalNumber(obj: JsonRecord, key: string): number | null {
+  const v: Object | null | undefined = obj[key];
+  return typeof v === 'number' && Number.isFinite(v) ? Math.trunc(v) : null;
+}
+
+function parseTransferPhase(raw: string): TransferPhase {
+  switch (raw) {
+    case 'Preparing':
+    case 'Transferring':
+    case 'Reconnecting':
+    case 'Completed':
+    case 'Cancelled':
+    case 'Failed':
+      return raw;
+    default:
+      return 'Failed';
+  }
+}
+
+export function parseFilePendingPayload(rawJson: string): ParsedFilePendingPayload | null {
+  if (rawJson.trim().length === 0) {
+    return null;
+  }
+  let parsed: Object | null = null;
+  try {
+    parsed = JSON.parse(rawJson) as Object | null;
+  } catch {
+    return null;
+  }
+  const obj: JsonRecord | null = asRecord(parsed);
+  if (obj === null) {
+    return null;
+  }
+  const kind: string = readString(obj, 'type', '');
+  if (kind.length > 0 && kind !== 'text') {
+    return null;
+  }
+  const peer: string = readString(obj, 'peer', '');
+  const text: string = readString(obj, 'text', '');
+  if (peer.length === 0 || text.length === 0) {
+    return null;
+  }
+  return {
+    peer,
+    text,
+    updatedAtMs: Math.trunc(readNumber(obj, 'updated_at_ms', 0)),
+  };
+}
+
+export function parseFileTransfersPayload(rawJson: string): TransferJobSnapshot[] | null {
+  if (rawJson.trim().length === 0) {
+    return null;
+  }
+  let parsed: Object | null = null;
+  try {
+    parsed = JSON.parse(rawJson) as Object | null;
+  } catch {
+    return null;
+  }
+  if (!Array.isArray(parsed)) {
+    return null;
+  }
+  const rawJobs: Array<Object | null | undefined> = parsed as Array<Object | null | undefined>;
+  const jobs: TransferJobSnapshot[] = [];
+  for (let i = 0; i < rawJobs.length; i++) {
+    const j: JsonRecord | null = asRecord(rawJobs[i]);
+    if (j === null) {
+      continue;
+    }
+    const jobId: string = readString(j, 'job_id', '');
+    if (jobId.length === 0) {
+      continue;
+    }
+    jobs.push({
+      jobId,
+      peerId: readString(j, 'peer_id', ''),
+      direction: readString(j, 'direction', 'Receive') === 'Send' ? 'Send' : 'Receive',
+      phase: parseTransferPhase(readString(j, 'phase', 'Failed')),
+      title: readString(j, 'title', ''),
+      filesDone: Math.trunc(readNumber(j, 'files_done', 0)),
+      filesTotal: Math.trunc(readNumber(j, 'files_total', 0)),
+      bytesDone: Math.max(0, readNumber(j, 'bytes_done', 0)),
+      bytesTotal: Math.max(0, readNumber(j, 'bytes_total', 0)),
+      speedBps: Math.max(0, readNumber(j, 'speed_bps', 0)),
+      etaSecs: readOptionalNumber(j, 'eta_secs'),
+      primarySavedPath: readOptionalString(j, 'primary_saved_path'),
+      savedDir: readOptionalString(j, 'saved_dir'),
+      errorMessage: readOptionalString(j, 'error_message'),
+      canRetry: readBool(j, 'can_retry', false),
+      canCancel: readBool(j, 'can_cancel', false),
+      updatedAtMs: Math.trunc(readNumber(j, 'updated_at_ms', 0)),
+      progressLine: readString(j, 'progress_line', ''),
+    });
+  }
+  return jobs;
+}
 
 export interface TransferCacheFs {
   join(base: string, name: string): string;
@@ -12,48 +176,50 @@ export interface TransferCacheFs {
   deleteRecursive(path: string): boolean;
 }
 
-export interface ReceivedText {
-  readonly id: string;
-  readonly peer: string;
+export interface TransferNotificationContent {
+  readonly title: string;
   readonly text: string;
-  readonly isLink: boolean;
-  readonly token: number;
 }
 
-export interface PeerRef {
-  value: string | null;
+export function isTransferActive(phase: TransferPhase): boolean {
+  return phase === 'Preparing' || phase === 'Transferring' || phase === 'Reconnecting';
 }
 
-export class TransferCancellationError extends Error {
-  constructor(message: string = 'Transfer cancelled') {
-    super(message);
-    this.name = 'TransferCancellationError';
+export function transferProgressPercent(job: TransferJobSnapshot): number {
+  if (job.phase === 'Completed') {
+    return 100;
   }
-}
-
-export interface PublishBatchResult<T> {
-  readonly published: T[];
-  readonly failed: number;
-  readonly cancelled: boolean;
-}
-
-export interface RollbackPublishResult<T> {
-  readonly committed: T | null;
-  readonly rolledBack: boolean;
-  readonly cause: Error | null;
-  readonly rollbackError: Error | null;
-}
-
-export interface AcknowledgeCleanupResult {
-  readonly ackError: Error | null;
-  readonly cleanedUp: boolean;
-}
-
-function toError(err: Object | null | undefined): Error {
-  if (err instanceof Error) {
-    return err;
+  if (job.bytesTotal > 0) {
+    return Math.max(0, Math.min(100, Math.round((job.bytesDone / job.bytesTotal) * 100)));
   }
-  return new Error(String(err));
+  if (job.filesTotal > 0) {
+    return Math.max(0, Math.min(100, Math.round((job.filesDone / job.filesTotal) * 100)));
+  }
+  return 0;
+}
+
+/**
+ * Builds concise notification title + text from Rust's active transfer snapshots,
+ * delegating progress formatting to Rust's `progressLine`.
+ */
+export function activeTransferNotification(
+  jobs: ReadonlyArray<TransferJobSnapshot>,
+): TransferNotificationContent | null {
+  const active: TransferJobSnapshot[] = [];
+  for (let i = 0; i < jobs.length; i++) {
+    if (isTransferActive(jobs[i].phase)) {
+      active.push(jobs[i]);
+    }
+  }
+  if (active.length === 0) {
+    return null;
+  }
+  const lead: TransferJobSnapshot = active[0];
+  const title: string = active.length === 1
+    ? (lead.title.length > 0 ? lead.title : 'File transfer')
+    : `${lead.title.length > 0 ? lead.title : 'File transfer'} (+${active.length - 1})`;
+  const text: string = lead.progressLine.length > 0 ? lead.progressLine : lead.phase;
+  return { title, text };
 }
 
 /**
@@ -80,33 +246,6 @@ export function clearTransferCache(
       fs.deleteRecursive(child);
     }
   }
-}
-
-/**
- * Only posts an incoming text system notification when the app is in the background.
- */
-export function shouldNotifyText(inForeground: boolean, _layer: AppLayer): boolean {
-  return !inForeground;
-}
-
-/**
- * Looks up a pending incoming text notification item by live token without consuming
- * it from `queue`. Returns null when the device is locked or the token is not live.
- */
-export function notificationText(
-  queue: ReadonlyArray<ReceivedText>,
-  token: number,
-  keyguardLocked: boolean,
-): ReceivedText | null {
-  if (keyguardLocked || token <= 0) {
-    return null;
-  }
-  for (let i = 0; i < queue.length; i++) {
-    if (queue[i].token === token) {
-      return queue[i];
-    }
-  }
-  return null;
 }
 
 /**
@@ -301,7 +440,6 @@ export function transferFileName(rawName: string | null, fallbackBase: string = 
   if (rawName === null || rawName.trim().length === 0) {
     return fallbackBase;
   }
-  // Take only the last path segment across both / and \ separators.
   const slashIdx: number = Math.max(rawName.lastIndexOf('/'), rawName.lastIndexOf('\\'));
   const baseSegment: string = slashIdx >= 0 ? rawName.slice(slashIdx + 1) : rawName;
 
@@ -389,118 +527,4 @@ export function fileMime(name: string): string {
     default:
       return 'application/octet-stream';
   }
-}
-
-/**
- * Consumes a pending file-send peer ID once and clears the reference.
- */
-export function takeFileSendPeer(ref: PeerRef): string | null {
-  const peer: string | null = ref.value;
-  ref.value = null;
-  return peer;
-}
-
-/**
- * Publishes received files sequentially, excluding failed items from the published
- * receipt list and retaining already-published items if cancellation interrupts the batch.
- */
-export async function publishReceivedFiles<T>(
-  paths: ReadonlyArray<string>,
-  publishOne: (path: string) => Promise<T | null>,
-): Promise<PublishBatchResult<T>> {
-  const published: T[] = [];
-  let failed: number = 0;
-  let cancelled: boolean = false;
-  for (let i = 0; i < paths.length; i++) {
-    try {
-      const item: T | null = await publishOne(paths[i]);
-      if (item !== null) {
-        published.push(item);
-      } else {
-        failed += 1;
-      }
-    } catch (err) {
-      if (err instanceof TransferCancellationError) {
-        cancelled = true;
-        break;
-      }
-      failed += 1;
-    }
-  }
-  return { published, failed, cancelled };
-}
-
-/**
- * Creates a pending destination entry, writes data, and commits it.
- * If writing or committing fails (including cancellation), rolls back by deleting the
- * pending entry and reports any rollback deletion failure without masking the cause.
- */
-export async function publishWithRollback<T>(
-  createPending: () => Promise<T>,
-  writeData: (pending: T) => Promise<void>,
-  commit: (pending: T) => Promise<void>,
-  deletePending: (pending: T) => Promise<void>,
-): Promise<RollbackPublishResult<T>> {
-  const pending: T = await createPending();
-  try {
-    await writeData(pending);
-    await commit(pending);
-    return {
-      committed: pending,
-      rolledBack: false,
-      cause: null,
-      rollbackError: null,
-    };
-  } catch (err) {
-    const cause: Error = toError(err as Object);
-    try {
-      await deletePending(pending);
-      return {
-        committed: null,
-        rolledBack: true,
-        cause,
-        rollbackError: null,
-      };
-    } catch (delErr) {
-      return {
-        committed: null,
-        rolledBack: false,
-        cause,
-        rollbackError: toError(delErr as Object),
-      };
-    }
-  }
-}
-
-/**
- * Runs receipt acknowledgement and guarantees staged file cleanup executes even
- * when acknowledgement throws.
- */
-export async function acknowledgeAndCleanup(
-  acknowledge: () => Promise<void>,
-  cleanup: () => Promise<void>,
-): Promise<AcknowledgeCleanupResult> {
-  let ackError: Error | null = null;
-  let cleanedUp: boolean = false;
-  try {
-    await acknowledge();
-  } catch (err) {
-    ackError = toError(err as Object);
-  } finally {
-    await cleanup();
-    cleanedUp = true;
-  }
-  return { ackError, cleanedUp };
-}
-
-/**
- * Guards background notification checks so a stale/cleared store instance cannot
- * misreport foreground state when another active owner is in the foreground.
- */
-export function isUiForeground(
-  activeOwnerId: number,
-  callerOwnerId: number,
-  ownerForeground: boolean,
-): boolean {
-  return activeOwnerId === callerOwnerId && ownerForeground;
 }

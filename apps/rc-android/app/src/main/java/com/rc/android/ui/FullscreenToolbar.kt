@@ -140,24 +140,32 @@ internal object CapsuleLayoutStore {
 
     fun load(context: Context, landscape: Boolean): CapsuleLayoutState {
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        val key = if (landscape) "cap_land_v1" else "cap_port_v1"
-        val raw = prefs.getString(key, null) ?: return CapsuleLayoutState(
-            nx = 0.5f,
-            ny = if (landscape) 0.08f else 0.065f,
-            shape = CapsuleShape.Horizontal,
-        )
+        val key = if (landscape) "cap_land_v2" else "cap_port_v2"
+        val raw = prefs.getString(key, null) ?: return if (landscape) {
+            CapsuleLayoutState(
+                nx = 0.02f,
+                ny = 0.5f,
+                shape = CapsuleShape.Vertical,
+            )
+        } else {
+            CapsuleLayoutState(
+                nx = 0.5f,
+                ny = 0.94f,
+                shape = CapsuleShape.Horizontal,
+            )
+        }
         val parts = raw.split(',')
         if (parts.size < 3) return CapsuleLayoutState()
         return CapsuleLayoutState(
             nx = (parts[0].toFloatOrNull() ?: 0.5f).coerceIn(0f, 1f),
-            ny = (parts[1].toFloatOrNull() ?: 0.065f).coerceIn(0f, 1f),
+            ny = (parts[1].toFloatOrNull() ?: 0.94f).coerceIn(0f, 1f),
             shape = CapsuleShape.fromKey(parts[2]),
         )
     }
 
     fun save(context: Context, landscape: Boolean, st: CapsuleLayoutState) {
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        val key = if (landscape) "cap_land_v1" else "cap_port_v1"
+        val key = if (landscape) "cap_land_v2" else "cap_port_v2"
         prefs.edit().putString(
             key,
             String.format(java.util.Locale.US, "%.4f,%.4f,%s", st.nx.coerceIn(0f, 1f), st.ny.coerceIn(0f, 1f), st.shape.key),
@@ -880,16 +888,16 @@ internal fun FullscreenCapsuleOverlay(
                         )
                     }
 
+                    val menuBtnActive = menuExpanded &&
+                        menuPage != ControlCenterPage.Gamepad &&
+                        menuPage != ControlCenterPage.KeyboardMouse &&
+                        menuPage != ControlCenterPage.KeyboardMouseProfiles
                     CapsuleItem(
                         g = capsuleGrow,
                         compact = isLandCap,
                         vertical = isVertCap,
                         contentDescription = s.fsMenu,
-                        active = menuExpanded &&
-                            menuPage != ControlCenterPage.Gamepad &&
-                            menuPage != ControlCenterPage.KeyboardMouse &&
-                            menuPage != ControlCenterPage.KeyboardMouseProfiles,
-                        neutralActive = true,
+                        active = menuBtnActive,
                         onClick = {
                             onTouchCapsule()
                             if (menuExpanded) {
@@ -902,8 +910,8 @@ internal fun FullscreenCapsuleOverlay(
                         Icon(
                             imageVector = Icons.Rounded.MoreHoriz,
                             contentDescription = null,
-                            tint = Color.White,
-                            modifier = Modifier.size(if (isLandCap) 16.dp else 18.dp),
+                            tint = if (menuBtnActive) RcInk.onAccent else Color.White,
+                            modifier = Modifier.size(16.dp),
                         )
                     }
                 }
@@ -965,8 +973,8 @@ internal fun FullscreenCapsuleOverlay(
                     Column(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         modifier = Modifier
-                            .width(if (isLandCap) 36.dp else 42.dp)
-                            .padding(vertical = if (isLandCap) 4.dp else 5.dp),
+                            .width(34.dp)
+                            .padding(vertical = 3.dp),
                     ) {
                         if (state.virtualGamepadOpen && !state.hostMac) {
                             gamepadQuickButton()
@@ -981,8 +989,8 @@ internal fun FullscreenCapsuleOverlay(
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         modifier = Modifier
-                            .height(if (isLandCap) 36.dp else 42.dp)
-                            .padding(horizontal = if (isLandCap) 4.dp else 5.dp),
+                            .height(34.dp)
+                            .padding(horizontal = 3.dp),
                     ) {
                         capsuleButtons()
                         if (state.virtualGamepadOpen && !state.hostMac) {
@@ -1024,8 +1032,8 @@ private fun CapsuleItem(
         animationSpec = tween(160),
         label = "capsuleItemBg",
     )
-    val itemCross = if (compact) (26f + 2f * g).dp else (32f + 2f * g).dp
-    val itemMain = if (compact) (34f + 2f * g).dp else (40f + 2f * g).dp
+    val itemCross = (26f + 2f * g).dp
+    val itemMain = (30f + 2f * g).dp
     Box(
         modifier = Modifier
             .then(

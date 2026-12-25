@@ -791,6 +791,30 @@ final class AppModel: ObservableObject {
         var values = URLResourceValues()
         values.isExcludedFromBackup = true
         try? dir.setResourceValues(values)
+        // Rust writes incoming transfers under <filesDir>/RemoteControl. Point it at
+        // Documents/RemoteControl so received trees land directly in the user-visible Files app.
+        let documentsRecv = URL.documentsDirectory.appendingPathComponent("RemoteControl", isDirectory: true)
+        try? fm.createDirectory(at: documentsRecv, withIntermediateDirectories: true)
+        let engineRecv = dir.appendingPathComponent("RemoteControl", isDirectory: false)
+        if let attrs = try? fm.attributesOfItem(atPath: engineRecv.path),
+           let type = attrs[.type] as? FileAttributeType {
+            if type == .typeSymbolicLink {
+                if (try? fm.destinationOfSymbolicLink(atPath: engineRecv.path)) != documentsRecv.path {
+                    try? fm.removeItem(at: engineRecv)
+                }
+            } else {
+                if let items = try? fm.contentsOfDirectory(at: engineRecv, includingPropertiesForKeys: nil) {
+                    for item in items {
+                        let dst = documentsRecv.appendingPathComponent(item.lastPathComponent)
+                        if !fm.fileExists(atPath: dst.path) { try? fm.moveItem(at: item, to: dst) }
+                    }
+                }
+                try? fm.removeItem(at: engineRecv)
+            }
+        }
+        if (try? fm.attributesOfItem(atPath: engineRecv.path)) == nil {
+            try? fm.createSymbolicLink(at: engineRecv, withDestinationURL: documentsRecv)
+        }
         return dir.path
     }
 

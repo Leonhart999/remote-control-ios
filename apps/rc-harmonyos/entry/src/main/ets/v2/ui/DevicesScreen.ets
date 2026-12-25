@@ -23,7 +23,6 @@ import {
   StatusDot,
 } from './DesignSystem';
 import {
-  FileOfferItem,
   FilePendingRows,
   FileShareTarget,
   ReceivedFileItem,
@@ -1288,8 +1287,7 @@ export struct DevicesScreen {
             Column({ space: 16 }) {
               FilePendingRows({
                 devices: this.store.devices,
-                pendingOffers: this.store.pendingOffers,
-                receivingPeers: this.store.receivingPeers,
+                fileTransfers: this.store.fileTransfers,
                 receivedTexts: this.store.receivedTexts,
                 lastReceivedFile: this.store.lastReceivedFile,
                 darkOverlay: false,
@@ -1308,11 +1306,11 @@ export struct DevicesScreen {
                 onDismissText: (item: ReceivedTextItem) => {
                   this.store.dismissReceivedText(item);
                 },
-                onReceiveFiles: (peer: string, offer: FileOfferItem) => {
-                  this.store.acceptFileOffer(peer, offer);
+                onCancelTransfer: (jobId: string) => {
+                  this.store.cancelFileTransfer(jobId);
                 },
-                onDeclineFiles: (peer: string, offer: FileOfferItem) => {
-                  this.store.declineFileOffer(peer, offer);
+                onRetryTransfer: (jobId: string) => {
+                  this.store.retryFileTransfer(jobId);
                 },
                 onOpenFile: (file: ReceivedFileItem) => {
                   this.onOpenFile(file);

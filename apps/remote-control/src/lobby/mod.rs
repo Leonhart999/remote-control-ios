@@ -3,6 +3,7 @@
 //! notification area: closing the window hides it, 退出 there quits.
 
 mod backend;
+pub(crate) mod file_notify;
 #[cfg(windows)]
 pub(crate) use backend::ViewerSource;
 pub(crate) use backend::OutboundEndpoint;

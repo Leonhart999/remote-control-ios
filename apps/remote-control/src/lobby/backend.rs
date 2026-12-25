@@ -4,7 +4,7 @@
 //! methods here.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -22,7 +22,7 @@ use std::io::BufRead;
 use std::io::Write;
 #[cfg(win_mac_desktop)]
 use crate::host::HostArgs;
-use crate::{files::api::{FileTransferHandle, FileUiEvent, TransferState}, install, log, net::{self, PathKind}, node};
+use crate::{files::api::{FileTransferHandle, FileUiEvent, TransferHub}, install, log, net::{self, PathKind}, node};
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Snap {
@@ -195,10 +195,9 @@ impl Dev {
             && matches!(self.platform, rc_proto::proto::PLATFORM_WINDOWS | rc_proto::proto::PLATFORM_MACOS)
     }
 
-    /// Online sends now, offline queues only for My Devices. None disables submission.
-    pub(super) fn send_online(&self) -> Option<bool> {
-        let online = matches!(self.status, Status::Online { .. });
-        (online || self.listed && self.auto).then_some(online)
+    /// Online direct push only.
+    pub(super) fn send_online(&self) -> bool {
+        matches!(self.status, Status::Online { .. })
     }
 }
 
@@ -289,7 +288,7 @@ fn parse_snap(text: &str) -> Result<(Snap, bool, bool, bool)> {
         let width = match f[0] {
             "me" | "code" => 4, "settings" => 17, "dev" => 16, "batch" | "relay" => 5,
             "hosting" | "notice" | "easytier" | "gdriver" => 3, "asking" | "suggest" | "gen" | "group" => 2,
-            "files-supported" | "files-active" | "file-text" => 1,
+            "files-supported" | "files-active" | "file-text" | "file-received" => 1,
             "vdriver" => 6, "vdisp" => 12,
             tag => anyhow::bail!("unknown snapshot record: {tag}"),
         };
@@ -536,15 +535,6 @@ fn take_idle_outbound(cache: &mut Option<WarmClientEndpoint>, users: &Arc<()>, n
     } else { None }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum FileRefresh { All, Tasks }
-
-fn file_refresh_due(shown_changed: bool, now: Instant, next_tasks: Instant, next_all: Instant) -> Option<FileRefresh> {
-    if shown_changed || now >= next_all { Some(FileRefresh::All) }
-    else if now >= next_tasks { Some(FileRefresh::Tasks) }
-    else { None }
-}
-
 fn prewarm_allowed(visible: bool, host_only: bool, has_consumer: bool) -> bool {
     visible && !host_only && has_consumer
 }
@@ -700,19 +690,9 @@ enum Mode {
     Off,
 }
 
-fn queue_file_event(events: &mut Vec<FileUiEvent>, mut event: FileUiEvent) {
-    if let FileUiEvent::Jobs { peer, jobs } = &mut event
-        && let Some(index) = events.iter().position(|e| matches!(e, FileUiEvent::Jobs { peer: p, .. } if p == peer))
-        && let FileUiEvent::Jobs { jobs: older, .. } = events.remove(index)
-    {
-        // A completed job disappears from the next snapshot; keep it until the UI reads it.
-        for complete in older.into_iter().filter(|job| matches!(job.state, TransferState::Complete)) {
-            if let Some(next) = jobs.iter_mut().find(|job| job.id == complete.id) {
-                *next = complete;
-            } else {
-                jobs.push(complete);
-            }
-        }
+fn queue_file_event(events: &mut Vec<FileUiEvent>, event: FileUiEvent) {
+    if matches!(event, FileUiEvent::Jobs(_)) {
+        events.retain(|e| !matches!(e, FileUiEvent::Jobs(_)));
     }
     events.push(event);
 }
@@ -813,8 +793,7 @@ struct Sh {
     // A visible viewer or a service file dial holds a token through disconnect.
     outbound_users: Arc<()>,
     file_events: Mutex<Vec<FileUiEvent>>,
-    file_task_peers: Mutex<BTreeSet<EndpointId>>,
-    file_jobs_peers: Mutex<BTreeSet<EndpointId>>,
+    file_hub: Arc<TransferHub>,
     snap: Mutex<Arc<Snap>>,
     /// Bumped before mutations and explicit refreshes so older in-flight polls
     /// never overwrite fresher snapshots.
@@ -968,17 +947,6 @@ mod admin_reply_tests {
         next.codes.clear();
         preserve_hidden_code_ages(&mut next, &old, false);
         assert_ne!(next, old);
-    }
-
-    #[test]
-    fn issue111_file_poll_refreshes_all_on_show_and_tracks_active_jobs_in_between() {
-        let t = Instant::now();
-        let active = t + Duration::from_secs(5);
-        let all = t + Duration::from_secs(30);
-        assert_eq!(file_refresh_due(true, t, active, all), Some(FileRefresh::All));
-        assert_eq!(file_refresh_due(false, active - Duration::from_millis(1), active, all), None);
-        assert_eq!(file_refresh_due(false, active, active, all), Some(FileRefresh::Tasks));
-        assert_eq!(file_refresh_due(false, all, active, all), Some(FileRefresh::All));
     }
 
     #[test]
@@ -1232,25 +1200,6 @@ impl Sh {
 
     fn file_event(&self, event: FileUiEvent) {
         let mut events = self.file_events.lock().unwrap();
-        if let FileUiEvent::Jobs { peer, jobs } = &event {
-            let mut peers = self.file_task_peers.lock().unwrap();
-            if jobs.iter().any(|job| matches!(job.state, TransferState::Pending | TransferState::Queued | TransferState::Running | TransferState::Interrupted)) {
-                peers.insert(*peer);
-            } else {
-                peers.remove(peer);
-            }
-            drop(peers);
-            let mut jobs_peers = self.file_jobs_peers.lock().unwrap();
-            if jobs.is_empty() {
-                let had_jobs = jobs_peers.remove(peer);
-                let has_queued = events.iter().any(|e| matches!(e, FileUiEvent::Jobs { peer: p, .. } if p == peer));
-                if !had_jobs && !has_queued {
-                    return;
-                }
-            } else {
-                jobs_peers.insert(*peer);
-            }
-        }
         let notify = matches!(event, FileUiEvent::Text { .. });
         queue_file_event(&mut events, event);
         drop(events);
@@ -1325,6 +1274,7 @@ impl Sh {
         let dial = events.clone();
         self.rt.spawn(crate::files::client::run(
             rx,
+            self.file_hub.clone(),
             move |event| {
                 if let Some(sh) = events.upgrade() { sh.file_event(event); }
             },
@@ -1332,7 +1282,6 @@ impl Sh {
                 let dial = dial.clone();
                 async move { dial.upgrade().context("lobby closed")?.dial_service_files(peer).await }
             },
-            crate::files::client::service_policy,
         ));
         *self.mode.lock().unwrap() = Mode::Remote(handle);
     }
@@ -1345,10 +1294,19 @@ impl Sh {
             (snap.me.parse().context("missing service identity")?, snap_primary_relays(&snap))
         };
         let plan = self.request_async(format!("dial\t{peer}")).await?;
-        let plan = crate::view::DialPlan::from_node(&plan)?;
-        let key = WarmKey { device, policy: plan.policy(), primary };
-        let user = self.outbound_users.clone();
-        let link = self.outbound(key, true, self.confirms(&plan, device)).await?;
+        let mut plan = crate::view::DialPlan::from_node(&plan)?;
+        plan.public = false;
+        plan.via.retain(|u| rc_net::net::public_index(u).is_none());
+        plan.own.retain(|u| rc_net::net::public_index(u).is_none());
+        let mut policy = plan.policy();
+        policy.public = false;
+        policy.own.retain(|u| rc_net::net::public_index(u).is_none());
+        let primary: Vec<_> = primary
+            .into_iter()
+            .filter(|u| rc_net::net::public_index(u).is_none())
+            .collect();
+        let key = WarmKey { device, policy, primary };
+        let link = self.outbound(key, true, false).await?;
         let result = net::connect_with_fallback(
             &link.endpoint, peer, &plan.addrs, &plan.via, &[], rc_proto::files::FILES_ALPN, Duration::from_secs(15), || None,
         ).await;
@@ -1363,11 +1321,6 @@ impl Sh {
                 anyhow::bail!("could not reach the file peer");
             }
         };
-        if link.borrowed {
-            // The weak waiter never prolongs the connection or the transfer.
-            let closed = conn.weak_handle().closed();
-            self.rt.spawn(async move { closed.await; drop(user); });
-        }
         Ok(crate::files::client::FileLink::delegated(conn, link.endpoint, link.proof))
     }
 
@@ -1502,11 +1455,8 @@ impl Sh {
     /// removed from the command line) and the snapshot fresh.
     fn poll(self: &Arc<Self>) {
         let mut generation = None;
-        let mut next_files = Instant::now();
-        let mut next_idle_files = next_files;
         let mut prewarmed_showing = None;
         let mut hidden_window: Option<(u32, Instant)> = None;
-        let mut files_shown = self.shown.load(Ordering::SeqCst);
         let mut last_mode_check = Instant::now() - Duration::from_secs(10);
         let mut last_scm_check = Instant::now() - Duration::from_secs(60);
         let mut last_visible = self.visible.load(Ordering::SeqCst);
@@ -1607,31 +1557,20 @@ impl Sh {
                             Err(e) => log!("lobby: receive text: {e}"),
                         }
                     }
-                    let shown = self.shown.load(Ordering::SeqCst);
-                    let visible = self.visible.load(Ordering::SeqCst);
-                    let now = Instant::now();
-                    if visible && !s.host_only
-                        && let Some(scope) = file_refresh_due(shown != files_shown, now, next_files, next_idle_files)
-                        && let Some(files) = self.file_transfer()
-                    {
-                        let full = scope == FileRefresh::All;
-                        files_shown = shown;
-                        next_files = now + Duration::from_secs(5);
-                        if full { next_idle_files = now + Duration::from_secs(30); }
-                        let task_peers = self.file_task_peers.lock().unwrap();
-                        let refresh: Vec<_> = if full || !task_peers.is_empty() {
-                            s.devs.iter().filter(|d| task_peers.contains(&d.id)
-                                || full && (matches!(d.status, Status::Online { .. }) || d.listed && d.auto))
-                                .map(|d| d.id).collect()
-                        } else { Vec::new() };
-                        drop(task_peers);
-                        for peer in refresh {
-                            if let Err(e) = files.request(crate::files::api::FileCommand::Refresh { peer }) {
-                                log!("lobby: refresh file transfers: {e}");
-                                break;
+                    if text.lines().any(|line| line == "file-received") {
+                        match self.request("file-received").and_then(|s| {
+                            Ok(serde_json::from_str::<Vec<(String, String, String, std::path::PathBuf, u32)>>(&s)?)
+                        }) {
+                            Ok(items) => {
+                                for (from, label, save_dir, target, count) in items {
+                                    super::file_notify::notify_received_parts(&from, &label, &save_dir, count, target);
+                                }
                             }
+                            Err(e) => log!("lobby: receive file notice: {e}"),
                         }
                     }
+                    let shown = self.shown.load(Ordering::SeqCst);
+                    let visible = self.visible.load(Ordering::SeqCst);
                     // On Unix the local viewer is a child process and local file
                     // transfers use the node endpoint: neither borrows this cache.
                     let has_consumer = cfg!(windows) || matches!(*self.mode.lock().unwrap(), Mode::Remote(_));
@@ -1730,8 +1669,7 @@ impl Backend {
             warm: Default::default(),
             outbound_users: Arc::new(()),
             file_events: Mutex::default(),
-            file_task_peers: Mutex::default(),
-            file_jobs_peers: Mutex::default(),
+            file_hub: Arc::new(TransferHub::new()),
             snap: Mutex::default(),
             snap_gen: AtomicU64::new(0),
             trouble: Mutex::new(Some(crate::i18n::tr("正在启动…", "Starting up…").into())),
@@ -1889,10 +1827,10 @@ impl Backend {
         Arc::clone(&self.sh.snap.lock().unwrap())
     }
 
-    pub(super) fn text_target_online(&self, id: EndpointId) -> Option<bool> {
+    pub(super) fn text_target_online(&self, id: EndpointId) -> bool {
         let snap = self.sh.snap.lock().unwrap();
-        if snap.host_only || !snap.files_supported { return None; }
-        snap.devs.iter().find(|d| d.id == id)?.send_online()
+        if snap.host_only || !snap.files_supported { return false; }
+        snap.devs.iter().find(|d| d.id == id).is_some_and(Dev::send_online)
     }
 
     pub fn trouble(&self) -> Option<String> {
@@ -3358,38 +3296,45 @@ mod tests {
     }
 
     #[test]
-    fn text_send_follows_online_and_trust_changes() {
+    fn text_send_requires_online_peer() {
         let peer = SecretKey::generate().public();
         let mut snap = parse(&format!("dev\t{peer}\t1\t0\tlan\tonline\t0\t0\t0\tPC\t-\t0\t0\t\t0\t\n"));
         let device = &mut snap.devs[0];
-        assert_eq!(device.send_online(), Some(true));
+        assert!(device.send_online());
         device.status = Status::Offline;
-        assert_eq!(device.send_online(), None);
+        assert!(!device.send_online());
         device.auto = true;
-        assert_eq!(device.send_online(), Some(false));
-        device.listed = false;
-        assert_eq!(device.send_online(), None);
+        assert!(!device.send_online());
         device.status = Status::Online { rtt_ms: 1.0, path: PathKind::from_code(0) };
-        assert_eq!(device.send_online(), Some(true));
+        assert!(device.send_online());
     }
 
     #[test]
-    fn file_event_keeps_completion_when_a_refresh_replaces_the_snapshot() {
-        use crate::files::api::TransferSnapshot;
+    fn file_event_replaces_prior_jobs_snapshot() {
+        use crate::files::api::{Direction, Phase, TransferJobSnapshot};
 
-        let peer = SecretKey::generate().public();
         let mut events = Vec::new();
-        queue_file_event(&mut events, FileUiEvent::Jobs { peer, jobs: vec![TransferSnapshot {
-            id: 1, label: "file".into(), bytes_done: 1, bytes_total: 1, state: TransferState::Complete,
-        }] });
-        for _ in 0..2 {
-            queue_file_event(&mut events, FileUiEvent::Jobs { peer, jobs: Vec::new() });
-        }
-        assert!(matches!(&events[..], [FileUiEvent::Jobs { jobs, .. }] if jobs.len() == 1
-            && matches!(jobs[0].state, TransferState::Complete)));
-        events.clear();
-        queue_file_event(&mut events, FileUiEvent::Jobs { peer, jobs: Vec::new() });
-        assert!(matches!(&events[..], [FileUiEvent::Jobs { jobs, .. }] if jobs.is_empty()));
+        queue_file_event(&mut events, FileUiEvent::Jobs(vec![TransferJobSnapshot {
+            job_id: "j1".into(),
+            peer_id: "peer".into(),
+            direction: Direction::Send,
+            phase: Phase::Transferring,
+            title: "file".into(),
+            files_done: 0,
+            files_total: 1,
+            bytes_done: 1,
+            bytes_total: 2,
+            speed_bps: 10.0,
+            eta_secs: Some(1),
+            primary_saved_path: None,
+            saved_dir: None,
+            error_message: None,
+            can_retry: false,
+            can_cancel: true,
+            updated_at_ms: 0,
+        }]));
+        queue_file_event(&mut events, FileUiEvent::Jobs(Vec::new()));
+        assert!(matches!(&events[..], [FileUiEvent::Jobs(jobs)] if jobs.is_empty()));
     }
 
     #[test]

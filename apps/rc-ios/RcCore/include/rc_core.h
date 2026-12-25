@@ -78,10 +78,10 @@ typedef struct RcTouchContact {
 } RcTouchContact;
 
 #ifdef __cplusplus
-static_assert(sizeof(RcCallbacks) == 35 * sizeof(void *), "Unexpected RcCallbacks layout");
+static_assert(sizeof(RcCallbacks) == 36 * sizeof(void *), "Unexpected RcCallbacks layout");
 static_assert(sizeof(RcTouchContact) == 6, "Unexpected touch layout");
 #else
-_Static_assert(sizeof(RcCallbacks) == 35 * sizeof(void *), "Unexpected RcCallbacks layout");
+_Static_assert(sizeof(RcCallbacks) == 36 * sizeof(void *), "Unexpected RcCallbacks layout");
 _Static_assert(sizeof(RcTouchContact) == 6, "Unexpected touch layout");
 #endif
 
@@ -100,11 +100,10 @@ void rc_set_broadcasts(const char *csv);
 void rc_set_local_subnets(const char *csv);
 void rc_set_device_name(const char *name);
 void rc_set_language(const char *lang);
-bool rc_accept_files(const char *json);
-bool rc_decline_files(const char *json);
 bool rc_send_files(const char *json);
 bool rc_engine_send_text(const char *json);
-bool rc_pull_files(const char *json);
+bool rc_cancel_file_transfer(const char *json);
+bool rc_retry_file_transfer(const char *json);
 /// Sets this device's hardware form factor (3 = phone, 4 = tablet).
 void rc_set_self_form(int32_t form);
 /// Sets or clears a local display alias for peer id_hex.

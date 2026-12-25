@@ -422,9 +422,7 @@ impl Shared {
                 name: st.settings.shown_name(),
                 home,
                 token,
-                event: if event == meet::EVENT_NONE && token.is_none() && super::hosting::has_file_offers(self, st, *id) {
-                    meet::EVENT_FILES_PENDING
-                } else { event },
+                event,
                 platform: LOCAL_PLATFORM,
                 form: discovery::local_device_form(),
                 version: crate::release::APP_VERSION.to_string(),
@@ -638,14 +636,12 @@ impl Shared {
         let mut st = self.st.lock().unwrap();
         // Capture the trust state before heard() can add a device. No disclosure on pairing,
         // forgetting or refusal, even if the response itself says EVENT_NONE.
-        let regular = matches!(event, meet::EVENT_NONE | meet::EVENT_FILES_PENDING) && token.is_none() && conn.remote_id() == from
+        let regular = event == meet::EVENT_NONE && token.is_none() && conn.remote_id() == from
             && st.store.get(&from).is_some_and(|d| !d.tell);
         let welcome = |st: &St, event: u8| Msg::MeetWelcome {
             name: st.settings.shown_name(),
             home: url_list(&self.home_list(st)),
-            event: if event == meet::EVENT_NONE && token.is_none() && super::hosting::has_file_offers(self, st, from) {
-                meet::EVENT_FILES_PENDING
-            } else { event },
+            event,
             platform: LOCAL_PLATFORM,
             form: discovery::local_device_form(),
             version: crate::release::APP_VERSION.to_string(),

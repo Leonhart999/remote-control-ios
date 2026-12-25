@@ -65,7 +65,6 @@ import { GamepadController } from '../input/GamepadController';
 import { DockIconNormalizer } from '../ui/DockIconNormalizer';
 import type { DockIconAsset } from '../ui/DockIconNormalizer';
 import type {
-  FileOfferItem,
   ReceivedFileItem,
   ReceivedTextItem,
   SharedTransferItems,
@@ -80,12 +79,14 @@ import { ClipboardSyncManager } from './ClipboardSyncManager';
 import { filePicker } from './FilePicker';
 import type { PickedFile } from './FilePicker';
 import {
+  activeTransferNotification,
   clearTransferCache,
+  isTransferActive,
   isWebLink,
   transferFileName,
   validTransferText,
 } from './FileTransfers';
-import type { TransferCacheFs } from './FileTransfers';
+import type { TransferCacheFs, TransferNotificationContent } from './FileTransfers';
 import { hostCursorStore } from './HostCursorStore';
 import { liveStatsStore } from './LiveStatsStore';
 import {
@@ -103,7 +104,7 @@ import {
 import type {
   ParsedCursorShapeMeta,
   ParsedNativeEvent,
-  ParsedTransferJob,
+  TransferJobSnapshot,
 } from './NativeEventMap';
 import { NetworkWatcher } from './NetworkWatcher';
 import { SessionService } from './SessionService';
@@ -492,14 +493,15 @@ export class RcAppStore {
   readonly windowThumbs: Map<string, image.PixelMap> = new Map<string, image.PixelMap>();
 
   // ---- File & text transfers ----
-  @Trace pendingOffers: FileOfferItem[] = [];
-  @Trace receivingPeers: Set<string> = new Set<string>();
+  @Trace fileTransfers: TransferJobSnapshot[] = [];
   @Trace receivedTexts: ReceivedTextItem[] = [];
   @Trace lastReceivedFile: ReceivedFileItem | null = null;
   @Trace sharedItems: SharedTransferItems | null = null;
   @Trace incomingTextBanner: ReceivedTextItem | null = null;
   @Trace previewTextItem: ReceivedTextItem | null = null;
   @Trace sendTextTarget: DeviceItem | null = null;
+  private readonly seenTerminalTransfers: Map<string, string> = new Map<string, string>();
+  private readonly dismissedTransferIds: Set<string> = new Set<string>();
 
   // ---- Internal runtime state ----
   private initialized: boolean = false;
@@ -890,19 +892,11 @@ export class RcAppStore {
         return;
       }
       case 'filePending': {
-        this.upsertPendingOffer({
-          peer: ev.payload.peer,
-          batch: ev.payload.batch,
-          count: ev.payload.count,
-          textCount: ev.payload.textCount,
-          bytes: ev.payload.bytes,
-          confirm: ev.payload.confirm,
-          textPreview: ev.payload.textPreview,
-        });
+        this.handleIncomingText(ev.payload.peer, ev.payload.text);
         return;
       }
       case 'fileTransfersUpdated': {
-        this.handleFileTransfersUpdated(ev.payload.peer, ev.payload.jobs);
+        this.handleFileTransfersUpdated(ev.jobs);
         return;
       }
       default:
@@ -923,12 +917,12 @@ export class RcAppStore {
         this.hintMessage = next.hintMessage;
         this.hasFirstFrame = next.hasFirstFrame;
         if (ev.phase === SessionPhase.Connected) {
-          this.sessionService?.start();
+          this.syncSessionService();
           this.clipboardSync?.session(this.activeSessionToken);
           this.applyQualityToNative();
           RcNative.setWatchWindows(this.layer === AppLayer.Hub ? WATCH_WINDOWS_HUB : WATCH_WINDOWS_OFF);
         } else if (ev.phase === SessionPhase.Disconnected || ev.phase === SessionPhase.Error || ev.phase === SessionPhase.Idle) {
-          this.sessionService?.stop();
+          this.syncSessionService();
           this.clipboardSync?.session(null);
           this.gamepadController?.disconnectAll();
           liveStatsStore.reset();
@@ -1412,12 +1406,12 @@ export class RcAppStore {
     liveStatsStore.reset();
     this.clipboardSync?.session(null);
     this.gamepadController?.disconnectAll();
-    this.sessionService?.stop();
 
     const cleared: RcUiState = this.snapshotUiState().withoutSession();
     this.activeDevice = cleared.activeDevice;
     this.sessionPhase = cleared.sessionPhase;
     this.sessionMessage = cleared.sessionMessage;
+    this.syncSessionService();
     this.monitors = cleared.monitors;
     this.currentMonitorIndex = cleared.currentMonitorIndex;
     this.windows = cleared.windows;
@@ -2232,7 +2226,7 @@ export class RcAppStore {
     }
     const ok: boolean = RcNative.sendFiles(JSON.stringify({
       peer: peerId,
-      id: newTransferIdHex(),
+      job_id: newTransferIdHex(),
       sources: paths,
     }));
     if (!ok) {
@@ -2249,7 +2243,6 @@ export class RcAppStore {
     }
     const ok: boolean = RcNative.sendFileText(JSON.stringify({
       peer: peerId,
-      id: newTransferIdHex(),
       text,
     }));
     if (!ok) {
@@ -2258,31 +2251,31 @@ export class RcAppStore {
     return ok;
   }
 
-  acceptFileOffer(peer: string, offer: FileOfferItem): void {
-    const nextReceiving: Set<string> = new Set<string>(this.receivingPeers);
-    nextReceiving.add(peer);
-    this.receivingPeers = nextReceiving;
-
-    const ctx: common.UIAbilityContext | undefined = getActiveAbilityContext();
-    const destDir: string = ctx ? `${ctx.cacheDir}/file_transfer` : '';
-    const payload: string = JSON.stringify({
-      peer,
-      id: newTransferIdHex(),
-      batch: offer.batch,
-      dest: destDir,
-    });
-    const ok: boolean = RcNative.pullFiles(payload);
-    if (!ok) {
-      const reverted: Set<string> = new Set<string>(this.receivingPeers);
-      reverted.delete(peer);
-      this.receivingPeers = reverted;
-      this.showToast(stringsFor(windowEnv.effectiveLang).fileStartError);
+  cancelFileTransfer(jobId: string): boolean {
+    if (jobId.length === 0) {
+      return false;
     }
+    return RcNative.cancelFileTransfer(JSON.stringify({ job_id: jobId }));
   }
 
-  declineFileOffer(peer: string, offer: FileOfferItem): void {
-    RcNative.declineFiles(JSON.stringify({ peer, batch: offer.batch }));
-    this.removePendingOffer(peer, offer.batch);
+  retryFileTransfer(jobId: string): boolean {
+    if (jobId.length === 0) {
+      return false;
+    }
+    this.dismissedTransferIds.delete(jobId);
+    const ok: boolean = RcNative.retryFileTransfer(JSON.stringify({ job_id: jobId }));
+    if (!ok) {
+      this.showToast(stringsFor(windowEnv.effectiveLang).fileStartError);
+    }
+    return ok;
+  }
+
+  dismissFileTransfer(jobId: string): void {
+    if (jobId.length === 0) {
+      return;
+    }
+    this.dismissedTransferIds.add(jobId);
+    this.fileTransfers = this.fileTransfers.filter((job: TransferJobSnapshot): boolean => job.jobId !== jobId);
   }
 
   copyReceivedText(item: ReceivedTextItem): boolean {
@@ -2336,70 +2329,62 @@ export class RcAppStore {
     this.sendTextTarget = null;
   }
 
-  private upsertPendingOffer(offer: FileOfferItem): void {
-    const filtered: FileOfferItem[] = this.pendingOffers.filter(
-      (existing: FileOfferItem): boolean => existing.peer !== offer.peer,
-    );
-    if (offer.count > 0 || offer.textCount > 0) {
-      filtered.push(offer);
+  private handleIncomingText(peer: string, text: string): void {
+    if (!validTransferText(text)) {
+      return;
     }
-    this.pendingOffers = filtered;
+    this.textSeq += 1;
+    const item: ReceivedTextItem = {
+      id: `txt_${this.textSeq}`,
+      peer,
+      text,
+      isLink: isWebLink(text),
+    };
+    this.receivedTexts = [item].concat(this.receivedTexts);
+    this.incomingTextBanner = item;
   }
 
-  private removePendingOffer(peer: string, batch: string): void {
-    this.pendingOffers = this.pendingOffers.filter(
-      (existing: FileOfferItem): boolean => !(existing.peer === peer && existing.batch === batch),
-    );
-  }
-
-  private handleFileTransfersUpdated(peer: string, jobs: ReadonlyArray<ParsedTransferJob>): void {
-    let anyActive: boolean = false;
+  private handleFileTransfersUpdated(jobs: ReadonlyArray<TransferJobSnapshot>): void {
     const strings = stringsFor(windowEnv.effectiveLang);
 
     for (let i = 0; i < jobs.length; i++) {
-      const job: ParsedTransferJob = jobs[i];
-      if (job.state === 'running' || job.state === 'pending') {
-        anyActive = true;
-      } else if (job.state === 'done' || job.state === 'completed') {
-        if (job.texts.length > 0) {
-          const added: ReceivedTextItem[] = [];
-          for (let t = 0; t < job.texts.length; t++) {
-            const txt: string = job.texts[t];
-            if (validTransferText(txt)) {
-              this.textSeq += 1;
-              added.push({
-                id: `txt_${this.textSeq}`,
-                peer,
-                text: txt,
-                isLink: isWebLink(txt),
-              });
-            }
-          }
-          if (added.length > 0) {
-            this.receivedTexts = added.concat(this.receivedTexts);
-            this.incomingTextBanner = added[0];
-          }
-        }
-        if (job.paths.length > 0) {
-          const lastPath: string = job.paths[job.paths.length - 1];
-          this.lastReceivedFile = {
-            name: transferFileName(lastPath),
-            uri: lastPath,
-          };
-        }
-      } else if (job.state === 'failed' || job.state === 'error') {
-        this.showToast(strings.fileTransferError(job.error.length > 0 ? job.error : null));
+      const job: TransferJobSnapshot = jobs[i];
+      if (isTransferActive(job.phase)) {
+        this.seenTerminalTransfers.delete(job.jobId);
+        this.dismissedTransferIds.delete(job.jobId);
+        continue;
+      }
+      const prevPhase: string | undefined = this.seenTerminalTransfers.get(job.jobId);
+      if (prevPhase === job.phase) {
+        continue;
+      }
+      this.seenTerminalTransfers.set(job.jobId, job.phase);
+      if (job.phase === 'Completed' && job.direction === 'Receive' && job.primarySavedPath !== null) {
+        this.lastReceivedFile = {
+          name: transferFileName(job.primarySavedPath),
+          uri: job.primarySavedPath,
+        };
+      } else if (job.phase === 'Failed') {
+        this.showToast(strings.fileTransferError(job.errorMessage));
       }
     }
 
-    if (peer.length > 0) {
-      const nextReceiving: Set<string> = new Set<string>(this.receivingPeers);
-      if (anyActive) {
-        nextReceiving.add(peer);
-      } else {
-        nextReceiving.delete(peer);
-      }
-      this.receivingPeers = nextReceiving;
+    this.fileTransfers = jobs.filter((job: TransferJobSnapshot): boolean => !this.dismissedTransferIds.has(job.jobId));
+    this.syncSessionService();
+  }
+
+  private syncSessionService(): void {
+    const notif: TransferNotificationContent | null = activeTransferNotification(this.fileTransfers);
+    const keepAlive: boolean = this.sessionPhase === SessionPhase.Connected || notif !== null;
+    if (keepAlive) {
+      this.sessionService?.start();
+    } else {
+      this.sessionService?.stop();
+    }
+    if (notif !== null) {
+      this.sessionService?.updateTransferProgress(notif.title, notif.text);
+    } else {
+      this.sessionService?.clearTransferProgress();
     }
   }
 

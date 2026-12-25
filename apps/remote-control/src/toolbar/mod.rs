@@ -27,7 +27,7 @@ mod state;
 mod tests;
 
 use crate::{
-    gdi::{Canvas, rect, rgb},
+    gdi::{Canvas, rect},
     i18n::{is_en, tr},
     window,
 };
@@ -39,7 +39,8 @@ pub(in crate::toolbar) use state::*;
 
 pub use actions::{
     caption_hit, caption_mouse, closed, dismiss, follow, has_modal_popup, has_popup,
-    on_char, on_key, on_no_display_changed, on_privacy_changed, refresh, update, wants_keyboard,
+    on_char, on_key, on_no_display_changed, on_privacy_changed, refresh, send_files,
+    set_file_jobs, set_file_transfer, update, wants_keyboard,
 };
 pub use layout::paint_caption;
 pub use state::{CAPTION, Tone, caption_bg};

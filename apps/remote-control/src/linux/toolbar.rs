@@ -106,12 +106,53 @@ pub fn refresh() {
     crate::window::refresh_chrome();
 }
 
+static FILE_PEER: Mutex<Option<(iroh::EndpointId, crate::files::FileTransferHandle)>> = Mutex::new(None);
+static FILE_JOBS: Mutex<Vec<crate::files::TransferJobSnapshot>> = Mutex::new(Vec::new());
+static OPEN_FILES_POPUP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_file_transfer(target: Option<(iroh::EndpointId, crate::files::FileTransferHandle)>) {
+    let empty = target.is_none();
+    *FILE_PEER.lock().unwrap() = target;
+    if empty {
+        FILE_JOBS.lock().unwrap().clear();
+    }
+    refresh();
+}
+
+pub fn set_file_jobs(jobs: Vec<crate::files::TransferJobSnapshot>) {
+    *FILE_JOBS.lock().unwrap() = jobs;
+    refresh();
+}
+
+pub fn send_files(sources: Vec<std::path::PathBuf>) {
+    if sources.is_empty() {
+        return;
+    }
+    if let Some((peer, handle)) = FILE_PEER.lock().unwrap().clone() {
+        let _ = handle.request(crate::files::FileCommand::Send { peer, sources });
+        OPEN_FILES_POPUP.store(true, std::sync::atomic::Ordering::Relaxed);
+        refresh();
+    }
+}
+
+fn has_active_files() -> bool {
+    FILE_JOBS.lock().unwrap().iter().any(|j| {
+        matches!(
+            j.phase,
+            crate::files::Phase::Preparing
+                | crate::files::Phase::Transferring
+                | crate::files::Phase::Reconnecting
+        )
+    })
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Popup {
     Stats,
     Display,
     Picture,
     Audio,
+    Files,
     More,
 }
 
@@ -141,6 +182,7 @@ enum BarIcon {
     Monitor,
     Quality,
     Audio,
+    Files,
     More,
     Fullscreen(bool),
 }
@@ -687,7 +729,7 @@ impl ToolbarUi {
                 let disc_label = disconnect_label();
                 let disc_w = DISC_MIN_W_WIN
                     .max(ui.painter().layout_no_wrap(disc_label.to_owned(), bar_font.clone(), pal.disc_fg).size().x + 22.0);
-                let n_icons = if window::detached() { 4 } else { 5 } as f32;
+                let n_icons = if window::detached() { 5 } else { 6 } as f32;
                 let icons_w = n_icons * ICON_W + (n_icons - 1.0) * 2.0;
                 let controls_w = badge_w + 14.0 + icons_w + 12.0 + disc_w;
                 let status_text = status_chip_text(false);
@@ -931,13 +973,17 @@ impl ToolbarUi {
         // 2. Action icon buttons
         let detached = window::detached();
         let privacy = !detached && window::privacy_screen();
+        if OPEN_FILES_POPUP.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            self.set_popup(Some(Popup::Files));
+        }
         let icons: &[BarIcon] = if detached {
-            &[BarIcon::Monitor, BarIcon::Quality, BarIcon::More, BarIcon::Fullscreen(fullscreen)]
+            &[BarIcon::Monitor, BarIcon::Quality, BarIcon::Files, BarIcon::More, BarIcon::Fullscreen(fullscreen)]
         } else {
             &[
                 BarIcon::Monitor,
                 BarIcon::Quality,
                 BarIcon::Audio,
+                BarIcon::Files,
                 BarIcon::More,
                 BarIcon::Fullscreen(fullscreen),
             ]
@@ -951,6 +997,7 @@ impl ToolbarUi {
                 BarIcon::Monitor => self.popup == Some(Popup::Display),
                 BarIcon::Quality => self.popup == Some(Popup::Picture),
                 BarIcon::Audio => self.popup == Some(Popup::Audio),
+                BarIcon::Files => self.popup == Some(Popup::Files),
                 BarIcon::More => self.popup == Some(Popup::More),
                 BarIcon::Fullscreen(_) => false,
             };
@@ -968,6 +1015,7 @@ impl ToolbarUi {
                     BarIcon::Monitor => self.toggle_popup(Popup::Display, resp.rect.center().x),
                     BarIcon::Quality => self.toggle_popup(Popup::Picture, resp.rect.center().x),
                     BarIcon::Audio => self.toggle_popup(Popup::Audio, resp.rect.center().x),
+                    BarIcon::Files => self.toggle_popup(Popup::Files, resp.rect.center().x),
                     BarIcon::More => self.toggle_popup(Popup::More, resp.rect.center().x),
                     BarIcon::Fullscreen(_) => out.toggle_fullscreen = true,
                 }
@@ -1100,6 +1148,7 @@ impl ToolbarUi {
             },
             Popup::Picture => if is_en() { 386.0 } else { 366.0 },
             Popup::Audio => if is_en() { 346.0 } else { 326.0 },
+            Popup::Files => 340.0,
             Popup::More => match self.more_view {
                 MoreView::Main => if host_mac && window::input() && !window::detached() { 320.0 } else { 276.0 },
                 MoreView::Privacy => 388.0,
@@ -1139,6 +1188,7 @@ impl ToolbarUi {
                         Popup::Display => self.popup_display(ui, pal, glass),
                         Popup::Picture => self.popup_picture(ui, pal, glass),
                         Popup::Audio => self.popup_audio(ui, pal, glass),
+                        Popup::Files => self.popup_files(ui, pal),
                         Popup::More => self.popup_more(ui, pal, glass, out),
                     }
                 });
@@ -2121,6 +2171,88 @@ impl ToolbarUi {
         hsep(ui, pal.sep_for(on_glass));
         ui.add_space(6.0);
         ui.label(egui::RichText::new(audio_menu_footer()).size(11.5).color(pal.text3));
+    }
+
+    fn popup_files(&mut self, ui: &mut egui::Ui, pal: Palette) {
+        use crate::files::{Direction, FileCommand, Phase};
+        let jobs = FILE_JOBS.lock().unwrap().clone();
+        let handle = FILE_PEER.lock().unwrap().as_ref().map(|(_, h)| h.clone());
+
+        ui.label(egui::RichText::new(tr("文件传输", "File transfer")).size(13.0).strong().color(pal.text));
+        ui.add_space(6.0);
+        if jobs.is_empty() {
+            ui.label(
+                egui::RichText::new(tr("拖入文件到此窗口即可发送", "Drop files onto this window to send"))
+                    .size(12.0)
+                    .color(pal.text2),
+            );
+            return;
+        }
+
+        for job in jobs.iter().take(6) {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                let dir = match job.direction {
+                    Direction::Send => "↑",
+                    Direction::Receive => "↓",
+                };
+                ui.label(
+                    egui::RichText::new(format!("{dir} {}", job.title))
+                        .size(12.0)
+                        .color(pal.text),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    match job.phase {
+                        Phase::Preparing | Phase::Transferring | Phase::Reconnecting => {
+                            if let Some(h) = &handle {
+                                if ui.small_button(tr("取消", "Cancel")).clicked() {
+                                    let _ = h.request(FileCommand::Cancel { job_id: job.job_id.clone() });
+                                }
+                            }
+                        }
+                        Phase::Failed | Phase::Cancelled if job.can_retry => {
+                            if let Some(h) = &handle {
+                                if ui.small_button(tr("重试", "Retry")).clicked() {
+                                    let _ = h.request(FileCommand::Retry { job_id: job.job_id.clone() });
+                                }
+                            }
+                        }
+                        Phase::Completed if job.direction == Direction::Receive => {
+                            if let Some(dest) = job.primary_saved_path.as_ref().or(job.saved_dir.as_ref()) {
+                                if ui.small_button(tr("打开文件夹", "Open folder")).clicked() {
+                                    let _ = crate::files::open_containing_folder(dest);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                });
+            });
+            let frac = if job.bytes_total > 0 {
+                (job.bytes_done as f32 / job.bytes_total as f32).clamp(0.0, 1.0)
+            } else if job.phase == Phase::Completed {
+                1.0
+            } else {
+                0.0
+            };
+            ui.add(egui::ProgressBar::new(frac).desired_height(4.0));
+            let line = match job.phase {
+                Phase::Reconnecting => tr("重连中…", "Reconnecting…").to_string(),
+                Phase::Failed => job
+                    .error_message
+                    .clone()
+                    .unwrap_or_else(|| tr("传输失败", "Transfer failed").to_string()),
+                Phase::Cancelled => tr("已取消", "Canceled").to_string(),
+                _ => {
+                    let mut s = job.progress_line();
+                    if let Some(eta) = job.eta_secs {
+                        s.push_str(&format!(" · ETA {eta}s"));
+                    }
+                    s
+                }
+            };
+            ui.label(egui::RichText::new(line).size(11.0).color(pal.text2));
+        }
     }
 
     fn popup_more(&mut self, ui: &mut egui::Ui, pal: Palette, on_glass: bool, out: &mut ToolbarOutput) {
@@ -3150,6 +3282,7 @@ fn icon_tooltip(icon: BarIcon, privacy_screen: bool) -> String {
                 main.into()
             }
         }
+        BarIcon::Files => tr("文件传输（也可直接拖入文件）", "File transfer (or drop files here)").into(),
         BarIcon::More => {
             if window::detached() {
                 if host_mac {
@@ -3265,6 +3398,14 @@ fn icon_btn(
                 let rim_col = fill.unwrap_or(if fullscreen { pal.capsule_bg } else { pal.bar_bg });
                 let dot_pos = pt(13.8, 2.2);
                 p.circle(dot_pos, 2.4, pal.amber, Stroke::new(1.0, rim_col));
+            }
+        }
+        BarIcon::Files => {
+            poly(&[(8.0, 2.5), (8.0, 10.2)]);
+            poly(&[(5.2, 5.3), (8.0, 2.5), (10.8, 5.3)]);
+            poly(&[(2.8, 10.5), (2.8, 13.2), (13.2, 13.2), (13.2, 10.5)]);
+            if has_active_files() {
+                p.circle_filled(Pos2::new(rect.right() - 5.0, rect.top() + 5.0), 3.0, pal.green);
             }
         }
         BarIcon::More => {
