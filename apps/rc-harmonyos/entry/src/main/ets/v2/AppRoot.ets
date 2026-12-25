@@ -974,8 +974,7 @@ export struct AppRoot {
             hostWindow: getActiveWindow(),
             inputDevices: this.inputDevices,
             appModalVisible: this.store.createDisplayOpen || this.store.sharedItems !== null ||
-              this.store.previewTextItem !== null || this.incomingAskDevice !== null ||
-              (this.confirmOffer !== null && this.confirmOfferDevice !== null),
+              this.store.previewTextItem !== null || this.incomingAskDevice !== null,
             backdrop: this.overlayBackdrop,
             onExitToHub: () => this.handleExitFullscreenToHub(),
             onDisconnect: () => this.handleDisconnectToDevices(),
