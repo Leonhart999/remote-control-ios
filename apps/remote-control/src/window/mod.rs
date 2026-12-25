@@ -53,7 +53,7 @@ mod proc;
 #[allow(unused_imports)]
 pub use cursor_state::{
     HostCursorOverlay, host_cursor_overlay, remote_cursor, set_cursor_dump, set_cursor_wake, set_host_cursor,
-    take_host_cursor_dirty, viewer_cursor_target_size,
+    take_host_cursor_dirty, viewer_cursor_target_size, wake_present,
 };
 pub(crate) use detached::START_GRACE;
 pub use detached::{
@@ -81,6 +81,7 @@ pub use unlock_dialog::{
     close as close_unlock_dialog, on_result as on_unlock_result, open as open_unlock_dialog,
 };
 pub use placement::{fullscreen, initial_client_size, toggle_fullscreen};
+pub(crate) use placement::{video_dest, video_top_px};
 
 use cursor_state::{clear_built_cursors, handle_app_cursor, refresh_cursor, set_cursor};
 use detached::{
@@ -99,7 +100,8 @@ use placement::{
     bring_to_foreground, caption_px, place_picture, resolve_initial_placement, save_current_window_pref,
     show_quietly, toggle_fullscreen_on_ui,
 };
-use proc::{invalidate_caption, picture_proc, wndproc};
+pub(crate) use proc::invalidate_caption;
+use proc::{picture_proc, wndproc};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LastPos {
@@ -211,6 +213,7 @@ const WM_APP_PICK_MONITOR: u32 = WM_APP + 7;
 const WM_APP_SESSION_SHORTCUT: u32 = WM_APP + 8;
 const WM_APP_REVEAL: u32 = WM_APP + 9;
 const WM_APP_UNLOCK_DIALOG: u32 = WM_APP + 10;
+const WM_APP_CAPTION_MODE: u32 = WM_APP + 11;
 
 // Shared registered-message and profile contract with the lobby tray.
 use crate::hotkeys::win as hotkey_win;
@@ -467,6 +470,9 @@ fn open_on_ui(state: Arc<WindowState>, title: &str, client: (u32, u32), show: bo
         bail!("this viewer instance already owns a window");
     }
     win.has_frame.store(false, Ordering::Release);
+    win.embedded_caption.store(false, Ordering::Release);
+    *win.caption_snapshot.lock().unwrap() = None;
+    win.caption_dirty.store(false, Ordering::Release);
     unsafe {
         let inst = GetModuleHandleW(None)?;
         // One copy of the name: `is_session_window` tells this program's windows
@@ -499,7 +505,7 @@ fn open_on_ui(state: Arc<WindowState>, title: &str, client: (u32, u32), show: bo
         let mut r = RECT { left: 0, top: 0, right: w, bottom: h };
         AdjustWindowRectEx(&mut r, style, false, WINDOW_EX_STYLE::default())?;
         // The title bar is client area: no frame above it, only below.
-        let caption = crate::toolbar::CAPTION * GetDpiForSystem().max(96) as i32 / 96;
+        let caption = crate::gdi::scale_dpi(GetDpiForSystem())(crate::toolbar::CAPTION);
         let default_w = r.right - r.left;
         let default_h = caption + h + (r.bottom - h);
         let (win_x, win_y, win_w, win_h, start_maximized, start_fullscreen) =
@@ -650,6 +656,13 @@ impl ViewerUiCtx {
 
 type Sessions = (Arc<crate::quality::QualitySession>, Arc<crate::audio::config::AudioSession>);
 
+pub(crate) struct CaptionPixels {
+    pub(crate) version: u64,
+    pub(crate) w: u32,
+    pub(crate) h: u32,
+    pub(crate) bgra: Vec<u8>,
+}
+
 pub struct WindowInstance {
     pub(crate) local: Arc<crate::view::ViewLocal>,
     lifecycle: Mutex<(Option<Result<(), String>>, bool)>,
@@ -659,7 +672,10 @@ pub struct WindowInstance {
     sessions: OnceLock<Sessions>, // The legacy primary can receive connection events before start().
     state: OnceLock<Arc<WindowState>>,
     window: AtomicIsize,
-    /// The picture: a child window below the title bar (all of the window in full screen).
+    embedded_caption: AtomicBool,
+    pub(crate) caption_snapshot: Mutex<Option<Arc<CaptionPixels>>>,
+    pub(crate) caption_dirty: AtomicBool,
+    /// The picture child, including the caption when hardware composition is active.
     picture: AtomicIsize,
     #[cfg(feature = "preview")]
     preview_mode: AtomicBool,
@@ -691,6 +707,9 @@ impl WindowInstance {
             state: OnceLock::new(),
             window: AtomicIsize::new(0),
             picture: AtomicIsize::new(0),
+            embedded_caption: AtomicBool::new(false),
+            caption_snapshot: Mutex::new(None),
+            caption_dirty: AtomicBool::new(false),
             #[cfg(feature = "preview")]
             preview_mode: AtomicBool::new(false),
             has_frame: AtomicBool::new(false),
@@ -787,6 +806,13 @@ impl ViewerWindowHandle {
     }
 
     pub fn picture(&self) -> HWND { HWND(self.0.picture.load(Ordering::Acquire) as *mut _) }
+    pub(crate) fn notify_caption_mode(&self) {
+        let owner = HWND(self.0.window.load(Ordering::Acquire) as *mut _);
+        if !owner.is_invalid() {
+            unsafe { let _ = PostMessageW(Some(owner), WM_APP_CAPTION_MODE, WPARAM(0), LPARAM(0)); }
+        }
+    }
+
     pub fn close(&self) { self.0.closing.send_replace(true); self.with(close) }
 
     pub(crate) async fn cancelled(&self) {

@@ -381,6 +381,7 @@ pub async fn session(
     hello: Hello,
     cfg: PipeConfig,
     service: bool,
+    key_path: PathBuf,
     peer_id: String,
     peer_name: String,
     vdisplay: Option<VirtualDisplayManager>,
@@ -399,6 +400,7 @@ pub async fn session(
         hello,
         cfg,
         service,
+        key_path,
         peer_id.clone(),
         peer_name,
         vdisplay.clone(),
@@ -598,6 +600,7 @@ async fn stream(
     hello: Hello,
     cfg: PipeConfig,
     service: bool,
+    key_path: PathBuf,
     peer_id: String,
     peer_name: String,
     vdisplay: Option<VirtualDisplayManager>,
@@ -1230,6 +1233,8 @@ async fn stream(
         clip.as_deref(),
         audio.map(Arc::as_ref),
         shared_services,
+        service,
+        &key_path,
         vdisplay.as_ref(),
         &privacy,
         &peer_id,
@@ -2224,6 +2229,8 @@ async fn control_loop(
     clip: Option<&ClipSync>,
     audio_host: Option<&AudioControl>,
     shared_services: bool,
+    service: bool,
+    key_path: &std::path::Path,
     vdisplay: Option<&VirtualDisplayManager>,
     privacy: &crate::privacy::PrivacyController,
     peer_id: &str,
@@ -2766,6 +2773,15 @@ async fn control_loop(
             }
             Msg::ReleaseAll => {
                 let _ = send_input(InjectCmd::ReleaseAll { display, reason: "viewer_release_all" });
+            }
+            Msg::OpenFileTransferDir if shared_services => {
+                let key = key_path.to_path_buf();
+                // Dedicated OS thread so `desktop::follow()` never mutates a Tokio pool thread.
+                let _ = std::thread::Builder::new().name("open-dir".into()).spawn(move || {
+                    if let Err(e) = crate::files::open_host_transfer_dir(service, Some(&key)) {
+                        log!("files: open transfer dir failed: {e:#}");
+                    }
+                });
             }
             Msg::Throttle { fps } if fps == crate::proto::THROTTLE_AWAY => {
                 let _ = send_input(InjectCmd::CancelTouch("viewer_away"));

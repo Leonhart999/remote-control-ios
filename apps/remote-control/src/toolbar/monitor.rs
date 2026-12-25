@@ -203,30 +203,18 @@ pub(super) fn key_row(
 pub(super) fn switch(
     elems: &mut Vec<MonElem>,
     px: &dyn Fn(i32) -> i32,
-    pal: &Pal,
+    _pal: &Pal,
     right: i32,
     y: i32,
     rh: i32,
     on: bool,
+    disabled: bool,
 ) {
     let sw_w = px(28);
     let sw_h = px(16);
-    let knob_d = px(12);
     let sw_l = right - sw_w;
     let sw_t = y + (rh - sw_h) / 2;
-    elems.push(MonElem::Fill {
-        r: rect(sw_l, sw_t, right, sw_t + sw_h),
-        radius: sw_h / 2,
-        fill: Some(if on { pal.green } else { pal.slider_track }),
-        outline: None,
-    });
-    let knob_x = if on { right - px(2) - knob_d } else { sw_l + px(2) };
-    elems.push(MonElem::Fill {
-        r: rect(knob_x, sw_t + px(2), knob_x + knob_d, sw_t + px(2) + knob_d),
-        radius: knob_d / 2,
-        fill: Some(pal.slider_knob),
-        outline: None,
-    });
+    elems.push(MonElem::Switch { r: rect(sw_l, sw_t, right, sw_t + sw_h), on, disabled });
 }
 
 /// Shared "Other displays' open windows (click to pull here)" section.
@@ -356,43 +344,54 @@ pub(super) fn append_privacy_card(
     auto_label: &str,
     lock_off_label: &str,
 ) {
-    let pv_top_h = px(44);
-    let sw_row_h = px(30);
+    let pv_top_h = px(48);
+    let sw_row_h = px(32);
     let pv_h = pv_top_h + if look.privacy_allowed { sw_row_h * 2 } else { 0 };
     let btn_txt = match look.privacy_pending {
-        Some(true) => tr("正在开启…", "Turning on…"),
-        Some(false) => tr("正在关闭…", "Turning off…"),
+        Some(true) => tr("开启中…", "Turning on…"),
+        Some(false) => tr("关闭中…", "Turning off…"),
         None if look.privacy_screen => tr("关闭", "Turn off"),
         None => tr("开启", "Turn on"),
     };
     let btn_w = c.text_width(btn_txt, fonts.tiny) + px(22);
     let btn_h = px(24);
-    let btn_l = w - pad - px(8) - btn_w;
+    let btn_l = w - pad - px(12) - btn_w;
     let btn_t = *y + (pv_top_h - btn_h) / 2;
     elems.push(MonElem::Fill {
         r: rect(pad + px(4), *y, w - pad - px(4), *y + pv_h),
-        radius: px(8),
-        fill: Some(if look.privacy_screen { pal.green_tint } else { pal.hover }),
-        outline: look.privacy_screen.then_some((pal.green, 1)),
+        radius: px(10),
+        fill: Some(pal.hover),
+        outline: Some((pal.sep, 1)),
     });
+    let title_l = if look.privacy_screen {
+        elems.push(MonElem::StatusDot {
+            cx: pad + px(16),
+            cy: *y + px(15),
+            r: px(3).max(3),
+            color: pal.green,
+        });
+        pad + px(25)
+    } else {
+        pad + px(12)
+    };
     elems.push(MonElem::Text {
-        r: rect(pad + px(12), *y + px(5), btn_l - px(8), *y + px(23)),
+        r: rect(title_l, *y + px(6), btn_l - px(8), *y + px(24)),
         text: if look.privacy_screen { tr("隐私屏已开启", "Privacy screen on") } else { tr("隐私屏", "Privacy screen") }.into(),
-        color: if look.privacy_screen { pal.green_fg } else if look.privacy_allowed { pal.text } else { pal.text2 },
+        color: if look.privacy_screen || look.privacy_allowed { pal.text } else { pal.text2 },
         center: false,
         font: MonFont::Bold,
     });
     let pv_sub = if !look.privacy_allowed {
-        tr("仅免确认设备（我的设备）可用", "Only auto-accept devices (My devices)")
+        tr("仅「我的设备」免确认连接可用", "Available for My Devices only")
     } else if look.privacy_screen {
         sub_on
     } else {
         sub_off
     };
     elems.push(MonElem::Text {
-        r: rect(pad + px(12), *y + px(23), btn_l - px(8), *y + px(39)),
+        r: rect(pad + px(12), *y + px(25), btn_l - px(8), *y + px(42)),
         text: pv_sub.into(),
-        color: if look.privacy_screen { pal.green_fg } else { pal.text3 },
+        color: pal.text2,
         center: false,
         font: MonFont::Tiny,
     });
@@ -401,7 +400,7 @@ pub(super) fn append_privacy_card(
         radius: btn_h / 2,
         text: btn_txt.into(),
         action: MonAction::TogglePrivacy,
-        style: if look.privacy_screen { BtnStyle::Danger } else { BtnStyle::Chip },
+        style: BtnStyle::Chip,
         active: !look.privacy_screen && look.privacy_allowed && look.privacy_pending.is_none(),
         disabled: !look.privacy_allowed || look.privacy_pending.is_some(),
         font: MonFont::Tiny,
@@ -414,7 +413,7 @@ pub(super) fn append_privacy_card(
             (
                 MonAction::ToggleLockOnDisconnect,
                 if look.privacy_screen {
-                    tr("断开后自动锁屏（隐私屏已强制开启）", "Auto-lock on disconnect (forced by privacy)")
+                    tr("断开后自动锁屏 · 已强制", "Auto-lock on disconnect · Required")
                 } else {
                     lock_off_label
                 },
@@ -438,11 +437,11 @@ pub(super) fn append_privacy_card(
             elems.push(MonElem::Text {
                 r: rect(pad + px(12), ry + px(4), sw_l - px(8), ry + sw_row_h - px(4)),
                 text: label.into(),
-                color: if disabled { pal.text3 } else { pal.text2 },
+                color: if disabled { pal.text3 } else { pal.text },
                 center: false,
                 font: MonFont::Small,
             });
-            switch(elems, px, pal, sw_r, ry, sw_row_h, on);
+            switch(elems, px, pal, sw_r, ry, sw_row_h, on, disabled);
             ry += sw_row_h;
         }
     }
@@ -451,16 +450,70 @@ pub(super) fn append_privacy_card(
     *y += px(4);
 }
 
-pub(super) fn input_preference_rows(items: &mut Vec<(ActionIconKind, &str, Option<&str>, MonAction)>, look: &Look) {
-    items.push((ActionIconKind::Checkbox(look.invert_scroll),
-        tr("反转滚轮方向（上下和左右）", "Invert Scroll Direction (Vertical & Horizontal)"), None, MonAction::ToggleInvertScroll));
-    if look.host_mac {
-        items.push((ActionIconKind::Checkbox(look.swap_ctrl_cmd),
-            tr("交换 Ctrl 与 Win（对方 Mac）", "Swap Ctrl & Win (Mac Host)"), None, MonAction::ToggleSwapCtrlCmd));
+pub(super) struct MoreRow<'a> {
+    pub(super) icon: ActionIconKind,
+    pub(super) icon_color: Option<u32>,
+    pub(super) title: &'a str,
+    pub(super) subtitle: Option<(&'a str, Option<u32>)>,
+    pub(super) hint: Option<&'a str>,
+    pub(super) chevron: bool,
+    pub(super) checked: bool,
+    pub(super) action: MonAction,
+}
+
+impl<'a> MoreRow<'a> {
+    pub(super) fn simple(
+        icon: ActionIconKind,
+        title: &'a str,
+        hint: Option<&'a str>,
+        action: MonAction,
+    ) -> Self {
+        Self { icon, icon_color: None, title, subtitle: None, hint, chevron: false, checked: false, action }
     }
 }
 
-/// Shared action rows in the `···` menu.
+pub(super) fn input_preference_rows<'a>(items: &mut Vec<MoreRow<'a>>, look: &Look) {
+    if look.host_mac {
+        items.push(MoreRow {
+            icon: ActionIconKind::SendSas,
+            icon_color: None,
+            title: tr("交换 Ctrl 与 Win", "Swap Ctrl & Win"),
+            subtitle: Some((tr("控制 Mac 设备时", "When controlling a Mac"), None)),
+            hint: None,
+            chevron: false,
+            checked: look.swap_ctrl_cmd,
+            action: MonAction::ToggleSwapCtrlCmd,
+        });
+    }
+    items.push(MoreRow {
+        icon: ActionIconKind::ScrollArrows,
+        icon_color: None,
+        title: tr("反转滚轮方向", "Invert scroll direction"),
+        subtitle: Some((tr("上下和左右", "Vertical and horizontal"), None)),
+        hint: None,
+        chevron: false,
+        checked: look.invert_scroll,
+        action: MonAction::ToggleInvertScroll,
+    });
+}
+
+pub(super) fn more_row_width(c: &Canvas, fonts: PopupFonts, px: &dyn Fn(i32) -> i32, pad: i32, row: &MoreRow<'_>) -> i32 {
+    let title_w = c.text_width(row.title, fonts.regular);
+    let sub_w = row.subtitle.map_or(0, |(s, _)| c.text_width(s, fonts.tiny));
+    let label_w = title_w.max(sub_w);
+    let mut right_w = 0;
+    if let Some(h) = row.hint {
+        right_w += px(14) + c.text_width(h, fonts.tiny);
+    }
+    if row.chevron {
+        right_w += px(14);
+    } else if row.checked {
+        right_w += px(18);
+    }
+    pad * 2 + px(36) + label_w + right_w + px(14)
+}
+
+/// Shared action rows in the `···` menu (single-line or two-line Mac-style rows).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn append_more_rows(
     c: &Canvas,
@@ -471,43 +524,90 @@ pub(super) fn append_more_rows(
     pad: i32,
     w: i32,
     y: &mut i32,
-    items: Vec<(ActionIconKind, &str, Option<&str>, MonAction)>,
+    items: Vec<MoreRow<'_>>,
 ) {
-    let rh = px(34);
-    for (icon_kind, title, hint, action) in items {
+    for row in items {
+        let two_line = row.subtitle.is_some();
+        let rh = if two_line { px(44) } else { px(30) };
         elems.push(MonElem::Button {
             r: rect(pad, *y, w - pad, *y + rh),
             radius: px(8),
             text: String::new(),
-            action,
+            action: row.action,
             style: BtnStyle::Row,
             active: false,
             disabled: false,
             font: MonFont::Regular,
         });
-        elems.push(MonElem::ActionIcon { cx: pad + px(16), cy: *y + rh / 2, kind: icon_kind, color: pal.text2 });
-        let right_r = if let Some(h) = hint {
+        elems.push(MonElem::ActionIcon {
+            cx: pad + px(16),
+            cy: *y + rh / 2,
+            kind: row.icon,
+            color: row.icon_color.unwrap_or(pal.text2),
+        });
+
+        let mut right_r = w - pad - px(10);
+        if row.chevron {
+            elems.push(MonElem::ActionIcon {
+                cx: right_r - px(4),
+                cy: *y + rh / 2,
+                kind: ActionIconKind::Chevron,
+                color: pal.text3,
+            });
+            right_r -= px(14);
+        } else if row.checked {
+            elems.push(MonElem::ActionIcon {
+                cx: right_r - px(5),
+                cy: *y + rh / 2,
+                kind: ActionIconKind::Checkmark,
+                color: pal.text,
+            });
+            right_r -= px(18);
+        }
+        if let Some(h) = row.hint {
             let hw = c.text_width(h, fonts.tiny);
             elems.push(MonElem::Text {
-                r: rect(w - pad - px(10) - hw - 2, *y, w - pad - px(10), *y + rh),
+                r: rect(right_r - hw - 2, *y, right_r, *y + rh),
                 text: h.into(),
                 color: pal.text3,
                 center: false,
                 font: MonFont::Tiny,
             });
-            w - pad - px(10) - hw - px(12)
+            right_r -= hw + px(10);
+        }
+
+        if let Some((sub, sub_col)) = row.subtitle {
+            elems.push(MonElem::Text {
+                r: rect(pad + px(34), *y + px(5), right_r, *y + px(23)),
+                text: row.title.into(),
+                color: pal.text,
+                center: false,
+                font: MonFont::Regular,
+            });
+            elems.push(MonElem::Text {
+                r: rect(pad + px(34), *y + px(23), right_r, *y + px(39)),
+                text: sub.into(),
+                color: sub_col.unwrap_or(pal.text3),
+                center: false,
+                font: MonFont::Tiny,
+            });
         } else {
-            w - pad - px(10)
-        };
-        elems.push(MonElem::Text {
-            r: rect(pad + px(34), *y, right_r, *y + rh),
-            text: title.into(),
-            color: pal.text,
-            center: false,
-            font: MonFont::Regular,
-        });
+            elems.push(MonElem::Text {
+                r: rect(pad + px(34), *y, right_r, *y + rh),
+                text: row.title.into(),
+                color: pal.text,
+                center: false,
+                font: MonFont::Regular,
+            });
+        }
         *y += rh;
     }
+}
+
+pub(super) fn append_more_divider(elems: &mut Vec<MonElem>, px: &dyn Fn(i32) -> i32, pad: i32, w: i32, y: &mut i32) {
+    *y += px(4);
+    elems.push(MonElem::Line { l: pad + px(10), r: w - pad - px(10), y: *y });
+    *y += px(5);
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -526,17 +626,47 @@ pub(super) enum ActionIconKind {
     PullWindow,
     Privacy,
     GameMouse,
-    Checkbox(bool),
+    ScrollArrows,
+    Chevron,
+    Checkmark,
     SendSas,
     Terminal,
     Guide,
     /// Mac host: Force Quit.
     ForceQuit,
+    // Mac-parity menu icons
+    Key,
+    Command,
+    ShieldPlus,
+    Lock,
+    ShieldHalf,
+    HelpCircle,
+    Display,
+    VirtualDisplay,
+    Viewfinder,
+    Pin,
+    TextFormat,
+    Route,
+    Moon,
+    Overlay,
+    Unlock,
+    Keyboard,
+    Laptop,
+    DownloadCircle,
+    SpeakerSlash,
+    Gauge,
+    Sparkles,
+    Speaker,
+    Waveform,
+    PlusCircle,
+    Trash,
 }
 
 pub(super) enum MonElem {
     Fill { r: RECT, radius: i32, fill: Option<u32>, outline: Option<(u32, i32)> },
-    Radio { cx: i32, cy: i32, r: i32, active: bool },
+    Switch { r: RECT, on: bool, disabled: bool },
+    StatusDot { cx: i32, cy: i32, r: i32, color: u32 },
+    Radio { cx: i32, cy: i32, r: i32, active: bool, disabled: bool },
     PlusIcon { cx: i32, cy: i32, half: i32, color: u32 },
     ActionIcon { cx: i32, cy: i32, kind: ActionIconKind, color: u32 },
     Line { l: i32, r: i32, y: i32 },
@@ -1201,7 +1331,7 @@ pub(super) fn monitor_menu_layout_inner_with_dc(
             });
             let radio_cx = pad + px(10) + px(6);
             let radio_cy = y + rh / 2;
-            elems.push(MonElem::Radio { cx: radio_cx, cy: radio_cy, r: px(6), active });
+            elems.push(MonElem::Radio { cx: radio_cx, cy: radio_cy, r: px(6), active, disabled: false });
 
             let name_l = pad + px(10) + px(13) + px(10);
             let name_w = c.text_width(&row.name, f);
@@ -1366,7 +1496,7 @@ pub(super) fn monitor_menu_layout_inner_with_dc(
             center: false,
             font: MonFont::Small,
         });
-        switch(&mut elems, px, pal, sw_r, y, h, look.remember_monitor_dpi);
+        switch(&mut elems, px, pal, sw_r, y, h, look.remember_monitor_dpi, false);
         y += h;
         let mut x = left;
         for dpi in std::iter::once(0).chain(dpi_steps.iter().copied())
@@ -1480,7 +1610,7 @@ pub(super) fn monitor_menu_layout_inner_with_dc(
                     font: MonFont::Tiny,
                 });
             }
-            switch(&mut elems, px, pal, sw_r, y, mem_h, look.remember_vdisplays);
+            switch(&mut elems, px, pal, sw_r, y, mem_h, look.remember_vdisplays, false);
             y += mem_h;
         }
     }
@@ -1584,26 +1714,34 @@ fn more_privacy_layout(
     let f_xs = fonts.tiny;
     let pad = px(6);
 
+    let overlay_sub = tr(
+        "覆盖黑幕并隐藏光标，不改变显示布局",
+        "Covers screen & hides cursor; layout unchanged",
+    );
+    let phys_sub = if look.host_linux {
+        tr("仅支持 Windows 被控端", "Windows hosts only")
+    } else {
+        tr(
+            "切至虚拟屏并熄灭本地屏，不可用时自动回退遮罩",
+            "Uses virtual display; falls back to overlay if unavailable",
+        )
+    };
     let guide_lines = [
         tr(
-            "黑屏遮罩：叠加黑幕并隐藏光标，不改显示器布局。",
-            "Black-screen overlay: covers local monitors and hides cursor without changing display layout.",
+            "手动关闭不锁屏；断线自动恢复显示并按策略锁屏。",
+            "Turning off won't lock; disconnect restores & locks.",
         ),
         tr(
-            "物理熄屏：切到虚拟屏并断开本地屏，不可用时自动回退遮罩。",
-            "Physical screen off: switches to a virtual display and disconnects local monitors; falls back to overlay if unavailable.",
-        ),
-        tr(
-            "手动关闭仅解除隐私保护（不锁屏）；断线后恢复原屏幕并按断开策略锁屏。",
-            "Turning off only removes privacy protection (no lock); disconnecting restores monitors and locks per disconnect policy.",
-        ),
-        tr(
-            "本地应急：遮罩按 Ctrl+Alt+Del；熄屏异常可按 Ctrl+Alt+Del 注销或长按电源键重启恢复。",
-            "Local recovery: press Ctrl+Alt+Del for overlay; use Ctrl+Alt+Del to sign out or hold the power button to reboot if screen-off gets stuck.",
+            "应急恢复：按 Ctrl+Alt+Del 退出或注销，异常时重启。",
+            "Recovery: Ctrl+Alt+Del to exit/sign out, or reboot.",
         ),
     ];
 
-    let mut need_w = px(332);
+    let mut need_w = px(344);
+    for line in [overlay_sub, phys_sub] {
+        let lw = c.text_width(line, f_xs) + pad * 2 + px(42);
+        need_w = need_w.max(lw);
+    }
     for line in &guide_lines {
         let lw = c.text_width(&format!("· {line}"), f_xs) + pad * 2 + px(24);
         need_w = need_w.max(lw);
@@ -1657,27 +1795,27 @@ fn more_privacy_layout(
         w,
         &mut y,
         look,
-        tr("断开后自动锁屏并恢复对方显示", "Locks PC and restores display on disconnect"),
-        tr("遮住对方桌面并阻止本地键鼠输入", "Covers the remote desktop and blocks local input"),
-        tr("连接此电脑时自动开启", "Auto-enable on connect"),
-        tr("断开后自动锁屏（不开隐私屏也生效）", "Auto-lock on disconnect (even without privacy)"),
+        tr("对方屏幕已隐藏，断开后自动锁屏", "Remote screen hidden; locks on disconnect"),
+        tr("隐藏对方屏幕并屏蔽本地键鼠", "Hides remote screen and blocks local input"),
+        tr("连接时自动开启", "Auto-enable on connect"),
+        tr("断开后自动锁屏", "Auto-lock on disconnect"),
     );
     y += px(4);
 
     // Privacy mode switcher (black-screen overlay default vs physical screen off).
-    let mode_title = tr("隐私方式", "Privacy mode");
+    let mode_title = tr("隐私模式", "Privacy mode");
     let mode_title_w = c.text_width(mode_title, f_xs);
     elems.push(MonElem::Text {
         r: rect(pad + px(10), y, pad + px(10) + mode_title_w + 4, y + px(16)),
         text: mode_title.into(),
-        color: pal.text3,
+        color: pal.text2,
         center: false,
         font: MonFont::Tiny,
     });
     if look.privacy_screen {
         elems.push(MonElem::Text {
             r: rect(pad + px(10) + mode_title_w + px(8), y, w - pad - px(10), y + px(16)),
-            text: tr("关闭隐私屏后可切换", "Turn off privacy to switch").into(),
+            text: tr("· 关闭后可切换", "· Turn off to switch").into(),
             color: pal.text3,
             center: false,
             font: MonFont::Tiny,
@@ -1693,17 +1831,17 @@ fn more_privacy_layout(
         look.privacy_overlay
     };
     let mode_rows = [
-        (true, tr("黑屏遮罩（兼容性强）", "Black-screen overlay (Best compatibility)"), overlay_selected),
-        (false, tr("物理熄屏", "Physical screen off"), !overlay_selected),
+        (true, tr("黑屏遮罩（推荐）", "Black-screen overlay (Recommended)"), overlay_sub, overlay_selected),
+        (false, tr("物理熄屏", "Physical screen off"), phys_sub, !overlay_selected),
     ];
-    let mode_rh = px(28);
+    let mode_rh = px(44);
     let radio_cx = pad + px(12) + px(6);
     let text_l = radio_cx + px(12);
-    for (overlay, label, selected) in mode_rows {
+    for (overlay, label, sub, selected) in mode_rows {
         let row_disabled = look.privacy_screen || (!overlay && look.host_linux);
         elems.push(MonElem::Button {
             r: rect(pad + px(4), y, w - pad - px(4), y + mode_rh),
-            radius: px(6),
+            radius: px(8),
             text: String::new(),
             action: MonAction::SetPrivacyMode(overlay),
             style: BtnStyle::Row,
@@ -1711,13 +1849,26 @@ fn more_privacy_layout(
             disabled: row_disabled,
             font: MonFont::Small,
         });
-        elems.push(MonElem::Radio { cx: radio_cx, cy: y + mode_rh / 2, r: px(5), active: selected });
+        elems.push(MonElem::Radio {
+            cx: radio_cx,
+            cy: y + px(15),
+            r: px(5),
+            active: selected,
+            disabled: row_disabled,
+        });
         elems.push(MonElem::Text {
-            r: rect(text_l, y, w - pad - px(10), y + mode_rh),
+            r: rect(text_l, y + px(5), w - pad - px(10), y + px(23)),
             text: label.into(),
-            color: if row_disabled { pal.text3 } else if selected { pal.text } else { pal.text2 },
+            color: if row_disabled { pal.text2 } else if selected { pal.text } else { pal.text2 },
             center: false,
             font: MonFont::Small,
+        });
+        elems.push(MonElem::Text {
+            r: rect(text_l, y + px(23), w - pad - px(10), y + px(39)),
+            text: sub.into(),
+            color: pal.text3,
+            center: false,
+            font: MonFont::Tiny,
         });
         y += mode_rh;
     }
@@ -1765,74 +1916,102 @@ pub(super) fn more_menu_layout_with_dc(
     if st.more_privacy && look.input && !is_detached {
         return more_privacy_layout(c, fonts, px, look, pal);
     }
-    let (f, f_xs) = (fonts.regular, fonts.tiny);
     let pad = px(6);
     let keys = window::viewer_hotkeys();
     let sas = keys.get(crate::hotkeys::Action::Sas).map(|h| h.to_string());
     let game_mouse = keys.get(crate::hotkeys::Action::GameMouse).map(|h| h.to_string());
-    let mut items: Vec<(ActionIconKind, &str, Option<&str>, MonAction)> = Vec::new();
-    if look.input && !is_detached {
-        let pv_hint = if look.privacy_screen {
-            tr("已开启 ›", "On ›")
-        } else {
-            tr("已关闭 ›", "Off ›")
-        };
-        items.push((
-            ActionIconKind::Privacy,
-            tr("隐私屏", "Privacy screen"),
-            Some(pv_hint),
-            MonAction::MoreOpenPrivacy,
-        ));
-    }
+
+    let mut groups: Vec<Vec<MoreRow<'_>>> = Vec::new();
+
+    // Group 1: Quick actions (matching Mac's top section)
+    let mut actions = Vec::new();
     if look.input {
-        items.push((
-            ActionIconKind::GameMouse,
-            tr("游戏鼠标", "Game mouse"),
-            game_mouse.as_deref(),
-            MonAction::MoreGameMouse,
-        ));
-        input_preference_rows(&mut items, look);
-    }
-    if look.input && window::remote_can_unlock() {
-        items.push((
-            ActionIconKind::SendSas,
-            tr("一键解锁", "Unlock Now"),
-            None,
-            MonAction::MoreUnlock,
-        ));
-    }
-    if look.input {
-        items.push((
+        if window::remote_can_unlock() {
+            actions.push(MoreRow::simple(
+                ActionIconKind::SendSas,
+                tr("一键解锁", "Unlock Now"),
+                None,
+                MonAction::MoreUnlock,
+            ));
+        }
+        actions.push(MoreRow::simple(
             ActionIconKind::SendSas,
             tr("发送 Ctrl+Alt+Del", "Send Ctrl+Alt+Del"),
             sas.as_deref(),
             MonAction::MoreSendSas,
         ));
+        actions.push(MoreRow::simple(
+            ActionIconKind::GameMouse,
+            tr("游戏鼠标", "Game mouse"),
+            game_mouse.as_deref(),
+            MonAction::MoreGameMouse,
+        ));
     }
-    items.push((
+    actions.push(MoreRow::simple(
         ActionIconKind::Terminal,
         tr("打开远程终端", "Open remote terminal"),
         Some("PowerShell"),
         MonAction::MoreTerminal,
     ));
-    items.push((
-        ActionIconKind::Guide,
-        tr("使用指南", "User guide"),
-        Some(tr("快捷键 ›", "Shortcuts ›")),
-        MonAction::MoreOpenGuide,
-    ));
+    groups.push(actions);
 
-    let mut need_w = px(244);
-    for (_, title, hint, _) in &items {
-        let hint_w = hint.map_or(0, |h| px(16) + c.text_width(h, f_xs));
-        need_w = need_w.max(pad * 2 + px(36) + c.text_width(title, f) + hint_w + px(14));
+    // Group 2: Privacy screen (Mac-style two-line section with eye.slash + chevron)
+    if look.input && !is_detached {
+        let (pv_sub, pv_col) = if look.privacy_screen {
+            (tr("已开启", "On"), Some(pal.green))
+        } else {
+            (tr("已关闭", "Off"), None)
+        };
+        groups.push(vec![MoreRow {
+            icon: ActionIconKind::Privacy,
+            icon_color: pv_col,
+            title: tr("隐私屏", "Privacy screen"),
+            subtitle: Some((pv_sub, pv_col)),
+            hint: None,
+            chevron: true,
+            checked: false,
+            action: MonAction::MoreOpenPrivacy,
+        }]);
     }
-    let w = need_w.min(px(340));
+
+    // Group 3: Input preferences
+    if look.input {
+        let mut prefs = Vec::new();
+        input_preference_rows(&mut prefs, look);
+        if !prefs.is_empty() {
+            groups.push(prefs);
+        }
+    }
+
+    // Group 4: Guide / shortcuts
+    groups.push(vec![MoreRow {
+        icon: ActionIconKind::Guide,
+        icon_color: None,
+        title: tr("使用指南", "User guide"),
+        subtitle: None,
+        hint: Some(tr("快捷键", "Shortcuts")),
+        chevron: true,
+        checked: false,
+        action: MonAction::MoreOpenGuide,
+    }]);
+
+    let mut need_w = px(236);
+    for g in &groups {
+        for row in g {
+            need_w = need_w.max(more_row_width(c, fonts, px, pad, row));
+        }
+    }
+    let w = need_w.min(px(308));
     let mut elems = Vec::new();
     let mut y = pad;
 
-    append_more_rows(c, fonts, &mut elems, px, pal, pad, w, &mut y, items);
-    MonLayout { size: (w, y + pad), radius: px(12), elems }
+    for (gi, group) in groups.into_iter().enumerate() {
+        if gi > 0 {
+            append_more_divider(&mut elems, px, pad, w, &mut y);
+        }
+        append_more_rows(c, fonts, &mut elems, px, pal, pad, w, &mut y, group);
+    }
+    MonLayout { size: (w, y + pad), radius: px(14), elems }
 }
 
 #[allow(dead_code)]
@@ -2016,86 +2195,320 @@ pub(super) fn no_display_card_layout_with_dc(
     MonLayout { size: (w, y + pad), radius: px(14), elems }
 }
 
-fn paint_action_icon(c: &Canvas, px: &dyn Fn(i32) -> i32, cx: i32, cy: i32, kind: ActionIconKind, color: u32) {
+pub(super) fn paint_action_icon(c: &Canvas, px: &dyn Fn(i32) -> i32, cx: i32, cy: i32, kind: ActionIconKind, color: u32) {
+    use std::f32::consts::{FRAC_PI_2, PI, TAU};
+
+    c.flush();
     let s = px(16) as f32 / 16.0;
     let (ox, oy) = (cx as f32 - 7.0 * s, cy as f32 - 7.0 * s);
     let pt = |x: f32, y: f32| (ox + x * s, oy + y * s);
-    let sw = 1.4 * s;
+    let sw = 1.35 * s;
     let col = rgb(color);
-    let ln = |pts: &[(f32, f32)]| c.lines(&pts.iter().map(|&(x, y)| pt(x, y)).collect::<Vec<_>>(), sw, col);
+
+    let seg = |a: (f32, f32), b: (f32, f32)| c.aa_segment(pt(a.0, a.1), pt(b.0, b.1), sw, col, 1.0);
+    let poly = |pts: &[(f32, f32)]| {
+        let mut buf = [(0.0f32, 0.0f32); 16];
+        let n = pts.len().min(buf.len());
+        for (dst, &(x, y)) in buf[..n].iter_mut().zip(pts.iter()) {
+            *dst = pt(x, y);
+        }
+        c.aa_polyline(&buf[..n], sw, col, 1.0);
+    };
+    let ring = |x: f32, y: f32, r: f32| c.aa_circle_ring(ox + x * s, oy + y * s, r * s, sw, col, 1.0);
+    let disc = |x: f32, y: f32, r: f32| c.aa_disc(ox + x * s, oy + y * s, r * s, col, 1.0);
+    let arc = |x: f32, y: f32, r: f32, start: f32, sweep: f32| {
+        c.aa_arc(ox + x * s, oy + y * s, r * s, start, sweep, sw, col, 1.0);
+    };
+    let rrect = |l: f32, t: f32, r: f32, b: f32, rad: f32| {
+        c.aa_round_rect_stroke([ox + l * s, oy + t * s, ox + r * s, oy + b * s], rad * s, sw, col, 1.0);
+    };
+    let rfill = |l: f32, t: f32, r: f32, b: f32, rad: f32| {
+        c.aa_round_rect_fill([ox + l * s, oy + t * s, ox + r * s, oy + b * s], rad * s, col, 1.0);
+    };
+    let quad = |p0: (f32, f32), p1: (f32, f32), p2: (f32, f32)| {
+        c.aa_quad(pt(p0.0, p0.1), pt(p1.0, p1.1), pt(p2.0, p2.1), sw, col, 1.0);
+    };
+
     match kind {
         ActionIconKind::Popout => {
-            // Apple SF Symbols `arrow.up.forward.square`-inspired pop-out icon.
-            let psw = 1.35 * s;
-            let pln = |pts: &[(f32, f32)]| c.lines(&pts.iter().map(|&(x, y)| pt(x, y)).collect::<Vec<_>>(), psw, col);
-            pln(&[
-                (6.2, 2.5),
-                (3.4, 2.5),
-                (2.5, 3.4),
-                (2.5, 10.6),
-                (3.4, 11.5),
-                (10.6, 11.5),
-                (11.5, 10.6),
-                (11.5, 7.8),
-            ]);
-            pln(&[(8.1, 2.5), (11.5, 2.5), (11.5, 5.9)]);
-            pln(&[(6.4, 7.6), (11.3, 2.7)]);
+            // Apple SF Symbols `arrow.up.forward.square` with clean corner gap.
+            seg((5.7, 2.7), (3.6, 2.7));
+            arc(3.6, 4.4, 1.7, -FRAC_PI_2, -FRAC_PI_2);
+            seg((1.9, 4.4), (1.9, 10.4));
+            arc(3.6, 10.4, 1.7, PI, -FRAC_PI_2);
+            seg((3.6, 12.1), (9.6, 12.1));
+            arc(9.6, 10.4, 1.7, FRAC_PI_2, -FRAC_PI_2);
+            seg((11.3, 10.4), (11.3, 8.3));
+            poly(&[(8.4, 2.0), (12.0, 2.0), (12.0, 5.6)]);
+            seg((6.6, 7.4), (11.7, 2.3));
         }
         ActionIconKind::PullWindow => {
-            // Compact window box with pull-in arrow.
-            ln(&[(2.0, 2.5), (12.0, 2.5), (12.0, 11.5), (2.0, 11.5), (2.0, 2.5)]);
-            ln(&[(2.0, 5.2), (12.0, 5.2)]);
-            ln(&[(8.8, 7.2), (5.4, 9.6)]);
-            ln(&[(5.4, 7.2), (5.4, 9.6), (7.8, 9.6)]);
+            // Compact rounded window box with title bar and pull-in arrow.
+            rrect(1.6, 2.2, 12.4, 11.8, 1.8);
+            seg((1.6, 4.9), (12.4, 4.9));
+            seg((9.1, 6.7), (5.2, 9.8));
+            poly(&[(5.2, 7.2), (5.2, 9.8), (7.8, 9.8)]);
         }
         ActionIconKind::Privacy => {
-            // Shield outline with diagonal privacy slash.
-            ln(&[
-                (7.0, 1.5),
-                (12.0, 3.3),
-                (12.0, 7.2),
-                (10.3, 10.6),
-                (7.0, 12.6),
-                (3.7, 10.6),
-                (2.0, 7.2),
-                (2.0, 3.3),
-                (7.0, 1.5),
-            ]);
-            ln(&[(4.5, 4.5), (9.5, 9.5)]);
+            // Apple SF Symbols `eye.slash` proportions.
+            quad((1.4, 7.0), (7.0, 1.8), (12.6, 7.0));
+            quad((1.4, 7.0), (7.0, 12.2), (12.6, 7.0));
+            ring(7.0, 7.0, 1.65);
+            seg((2.3, 2.3), (11.7, 11.7));
         }
-        ActionIconKind::Checkbox(on) => {
-            ln(&[(1.5, 1.5), (12.5, 1.5), (12.5, 12.5), (1.5, 12.5), (1.5, 1.5)]);
-            if on { ln(&[(3.5, 7.0), (6.1, 9.4), (10.5, 4.4)]); }
+        ActionIconKind::ScrollArrows => {
+            // Vertical up/down scroll arrows (`arrow.up.arrow.down`).
+            seg((4.5, 11.5), (4.5, 2.5));
+            poly(&[(2.3, 4.7), (4.5, 2.5), (6.7, 4.7)]);
+            seg((9.5, 2.5), (9.5, 11.5));
+            poly(&[(7.3, 9.3), (9.5, 11.5), (11.7, 9.3)]);
+        }
+        ActionIconKind::Chevron => {
+            poly(&[(5.3, 3.3), (8.9, 7.0), (5.3, 10.7)]);
+        }
+        ActionIconKind::Checkmark => {
+            poly(&[(2.4, 7.4), (5.4, 10.4), (11.6, 3.6)]);
         }
         ActionIconKind::GameMouse => {
-            ln(&[(7.0, 1.0), (7.0, 5.0)]);
-            ln(&[(7.0, 9.0), (7.0, 13.0)]);
-            ln(&[(1.0, 7.0), (5.0, 7.0)]);
-            ln(&[(9.0, 7.0), (13.0, 7.0)]);
+            // Smooth capsule mouse outline with scroll wheel (`computermouse`).
+            rrect(3.4, 1.6, 10.6, 12.4, 3.6);
+            seg((7.0, 3.7), (7.0, 5.9));
         }
         ActionIconKind::SendSas => {
-            // Keyboard glyph.
-            ln(&[(1.5, 3.5), (12.5, 3.5), (12.5, 10.5), (1.5, 10.5), (1.5, 3.5)]);
-            ln(&[(3.8, 7.0), (3.9, 7.0)]);
-            ln(&[(6.0, 7.0), (6.1, 7.0)]);
-            ln(&[(8.2, 7.0), (10.5, 7.0)]);
+            // Compact rounded keyboard glyph.
+            rrect(1.4, 3.3, 12.6, 10.7, 1.7);
+            disc(4.0, 5.8, 0.72);
+            disc(7.0, 5.8, 0.72);
+            disc(10.0, 5.8, 0.72);
+            seg((4.2, 8.3), (9.8, 8.3));
         }
         ActionIconKind::Terminal => {
-            // Terminal >_ glyph.
-            ln(&[(1.5, 2.5), (12.5, 2.5), (12.5, 11.5), (1.5, 11.5), (1.5, 2.5)]);
-            ln(&[(3.8, 5.5), (6.0, 7.2), (3.8, 8.9)]);
-            ln(&[(7.2, 9.2), (10.2, 9.2)]);
+            // Rounded terminal >_ glyph.
+            rrect(1.4, 2.3, 12.6, 11.7, 1.8);
+            poly(&[(3.8, 5.2), (6.1, 7.0), (3.8, 8.8)]);
+            seg((7.1, 8.9), (10.2, 8.9));
         }
         ActionIconKind::Guide => {
-            // Open book / guide glyph.
-            ln(&[(1.8, 3.0), (6.4, 3.8), (6.4, 11.4), (1.8, 10.6), (1.8, 3.0)]);
-            ln(&[(12.2, 3.0), (7.6, 3.8), (7.6, 11.4), (12.2, 10.6), (12.2, 3.0)]);
+            // Open book (`book`) with curved pages.
+            seg((7.0, 3.6), (7.0, 11.2));
+            seg((1.8, 2.8), (1.8, 10.4));
+            seg((12.2, 2.8), (12.2, 10.4));
+            quad((1.8, 2.8), (4.8, 2.6), (7.0, 3.6));
+            quad((1.8, 10.4), (4.8, 10.2), (7.0, 11.2));
+            quad((12.2, 2.8), (9.2, 2.6), (7.0, 3.6));
+            quad((12.2, 10.4), (9.2, 10.2), (7.0, 11.2));
         }
         ActionIconKind::ForceQuit => {
-            // Stop sign with a cross.
-            ln(&[(4.8, 1.5), (9.2, 1.5), (12.5, 4.8), (12.5, 9.2), (9.2, 12.5), (4.8, 12.5), (1.5, 9.2), (1.5, 4.8), (4.8, 1.5)]);
-            ln(&[(5.0, 5.0), (9.0, 9.0)]);
-            ln(&[(9.0, 5.0), (5.0, 9.0)]);
+            // Stop octagon with cross (`xmark.octagon`).
+            poly(&[
+                (4.7, 1.4), (9.3, 1.4), (12.6, 4.7), (12.6, 9.3),
+                (9.3, 12.6), (4.7, 12.6), (1.4, 9.3), (1.4, 4.7), (4.7, 1.4),
+            ]);
+            seg((5.0, 5.0), (9.0, 9.0));
+            seg((9.0, 5.0), (5.0, 9.0));
+        }
+        ActionIconKind::Key => {
+            // Horizontal key (`key.horizontal`) with true circular bow.
+            ring(4.3, 7.0, 2.25);
+            seg((6.55, 7.0), (12.3, 7.0));
+            seg((9.9, 7.0), (9.9, 9.2));
+            seg((11.9, 7.0), (11.9, 8.7));
+        }
+        ActionIconKind::Command => {
+            // Mac `⌘` command symbol (`command`) with smooth rounded corner loops.
+            let csw = 1.26 * s;
+            let cseg = |a: (f32, f32), b: (f32, f32)| c.aa_segment(pt(a.0, a.1), pt(b.0, b.1), csw, col, 1.0);
+            let carc = |x: f32, y: f32, r: f32, start: f32, sweep: f32| {
+                c.aa_arc(ox + x * s, oy + y * s, r * s, start, sweep, csw, col, 1.0);
+            };
+            cseg((5.2, 3.55), (5.2, 10.45));
+            cseg((8.8, 3.55), (8.8, 10.45));
+            cseg((3.55, 5.2), (10.45, 5.2));
+            cseg((3.55, 8.8), (10.45, 8.8));
+            carc(3.55, 3.55, 1.65, FRAC_PI_2, 1.5 * PI);
+            carc(10.45, 3.55, 1.65, PI, 1.5 * PI);
+            carc(10.45, 10.45, 1.65, -FRAC_PI_2, 1.5 * PI);
+            carc(3.55, 10.45, 1.65, 0.0, 1.5 * PI);
+        }
+        ActionIconKind::ShieldPlus => {
+            // Curved shield with `+` inside.
+            poly(&[(2.4, 3.4), (7.0, 1.7), (11.6, 3.4)]);
+            quad((2.4, 3.4), (2.4, 9.2), (7.0, 12.4));
+            quad((11.6, 3.4), (11.6, 9.2), (7.0, 12.4));
+            seg((7.0, 4.9), (7.0, 8.9));
+            seg((5.0, 6.9), (9.0, 6.9));
+        }
+        ActionIconKind::Lock => {
+            // Padlock (`lock`) with semicircular shackle and rounded body.
+            arc(7.0, 4.4, 2.2, PI, PI);
+            seg((4.8, 4.4), (4.8, 6.2));
+            seg((9.2, 4.4), (9.2, 6.2));
+            rrect(2.9, 6.2, 11.1, 12.1, 1.6);
+            seg((7.0, 8.4), (7.0, 9.9));
+        }
+        ActionIconKind::ShieldHalf => {
+            // Curved shield with left-half fill (`shield.lefthalf.filled`).
+            poly(&[(2.4, 3.4), (7.0, 1.7), (11.6, 3.4)]);
+            quad((2.4, 3.4), (2.4, 9.2), (7.0, 12.4));
+            quad((11.6, 3.4), (11.6, 9.2), (7.0, 12.4));
+            seg((7.0, 2.0), (7.0, 12.1));
+            seg((4.8, 3.8), (4.8, 9.5));
+            seg((5.9, 3.1), (5.9, 10.6));
+        }
+        ActionIconKind::HelpCircle => {
+            // Circle with `?` (`questionmark.circle`).
+            ring(7.0, 7.0, 5.35);
+            arc(7.0, 5.4, 1.55, PI * 1.08, PI * 1.38);
+            seg((7.0, 7.0), (7.0, 8.1));
+            disc(7.0, 9.95, 0.78);
+        }
+        ActionIconKind::Display => {
+            // Sleek macOS widescreen display (`display`).
+            rrect(1.4, 2.0, 12.6, 9.2, 1.6);
+            seg((7.0, 9.2), (7.0, 11.4));
+            seg((4.6, 11.4), (9.4, 11.4));
+        }
+        ActionIconKind::VirtualDisplay => {
+            // Symmetrical dashed rounded rectangle (`rectangle.dashed`) with uniform gaps.
+            arc(3.4, 4.3, 1.8, PI, FRAC_PI_2);
+            arc(10.6, 4.3, 1.8, -FRAC_PI_2, FRAC_PI_2);
+            arc(10.6, 9.7, 1.8, 0.0, FRAC_PI_2);
+            arc(3.4, 9.7, 1.8, FRAC_PI_2, FRAC_PI_2);
+            seg((5.8, 2.5), (8.2, 2.5));
+            seg((5.8, 11.5), (8.2, 11.5));
+            seg((1.6, 6.65), (1.6, 7.35));
+            seg((12.4, 6.65), (12.4, 7.35));
+        }
+        ActionIconKind::Viewfinder => {
+            // Four rounded corner brackets (`viewfinder`).
+            arc(3.6, 3.6, 1.8, PI, FRAC_PI_2);
+            seg((3.6, 1.8), (4.9, 1.8));
+            seg((1.8, 3.6), (1.8, 4.9));
+            arc(10.4, 3.6, 1.8, -FRAC_PI_2, FRAC_PI_2);
+            seg((9.1, 1.8), (10.4, 1.8));
+            seg((12.2, 3.6), (12.2, 4.9));
+            arc(10.4, 10.4, 1.8, 0.0, FRAC_PI_2);
+            seg((12.2, 9.1), (12.2, 10.4));
+            seg((9.1, 12.2), (10.4, 12.2));
+            arc(3.6, 10.4, 1.8, FRAC_PI_2, FRAC_PI_2);
+            seg((3.6, 12.2), (4.9, 12.2));
+            seg((1.8, 9.1), (1.8, 10.4));
+        }
+        ActionIconKind::Pin => {
+            // Diagonal pin (`pin`) for Remember Scale.
+            seg((7.8, 2.0), (12.0, 6.2));
+            poly(&[(8.6, 2.8), (5.7, 5.7), (4.0, 6.1), (7.9, 10.0), (8.3, 8.3), (11.2, 5.4)]);
+            seg((5.9, 8.1), (2.2, 11.8));
+        }
+        ActionIconKind::TextFormat => {
+            // Crisp 'A' glyph (`textformat`) for Sharp Text (4:4:4).
+            poly(&[(3.0, 11.6), (7.0, 2.4), (11.0, 11.6)]);
+            seg((4.5, 8.5), (9.5, 8.5));
+        }
+        ActionIconKind::Route => {
+            // Branching arrow (`arrow.triangle.branch`) with smooth curve.
+            seg((3.6, 2.3), (3.6, 11.7));
+            quad((3.6, 8.8), (4.2, 5.6), (7.2, 5.6));
+            seg((7.2, 5.6), (10.6, 5.6));
+            poly(&[(8.6, 3.7), (10.6, 5.6), (8.6, 7.5)]);
+        }
+        ActionIconKind::Moon => {
+            // Crescent moon (`moon`) from two exact intersecting circular arcs.
+            let (ocx, ocy, r_out) = (7.0f32, 7.0f32, 5.0f32);
+            let (icx, icy, r_in) = (10.4f32, 5.8f32, 4.2f32);
+            let (dx, dy) = (icx - ocx, icy - ocy);
+            let d = dx.hypot(dy);
+            let phi = dy.atan2(dx);
+            let alpha = ((r_out * r_out + d * d - r_in * r_in) / (2.0 * r_out * d)).acos();
+            let t1 = phi - alpha;
+            let t2 = phi + alpha;
+            let p1 = (ocx + r_out * t1.cos(), ocy + r_out * t1.sin());
+            let p2 = (ocx + r_out * t2.cos(), ocy + r_out * t2.sin());
+            let it1 = (p1.1 - icy).atan2(p1.0 - icx);
+            let it2 = (p2.1 - icy).atan2(p2.0 - icx);
+            let in_sweep = (it1 - it2).rem_euclid(TAU);
+            arc(ocx, ocy, r_out, t2, TAU - 2.0 * alpha);
+            arc(icx, icy, r_in, it2, in_sweep);
+        }
+        ActionIconKind::Overlay => {
+            // Outer rounded rectangle with filled inset (`rectangle.inset.filled`).
+            rrect(1.5, 2.5, 12.5, 11.5, 1.8);
+            rfill(3.7, 4.7, 10.3, 9.3, 1.0);
+        }
+        ActionIconKind::Unlock => {
+            // Open padlock (`lock.open`) with raised open shackle and rounded body.
+            arc(7.0, 4.0, 2.2, PI, PI * 0.80);
+            seg((4.8, 4.0), (4.8, 6.2));
+            rrect(2.9, 6.2, 11.1, 12.1, 1.6);
+            seg((7.0, 8.4), (7.0, 9.9));
+        }
+        ActionIconKind::Keyboard => {
+            // Compact rounded keyboard (`keyboard`).
+            rrect(1.4, 3.3, 12.6, 10.7, 1.7);
+            seg((3.5, 5.7), (4.5, 5.7));
+            seg((6.5, 5.7), (7.5, 5.7));
+            seg((9.5, 5.7), (10.5, 5.7));
+            seg((4.2, 8.3), (9.8, 8.3));
+        }
+        ActionIconKind::Laptop => {
+            // Laptop (`laptopcomputer`) with rounded display bezel.
+            rrect(2.5, 2.6, 11.5, 9.2, 1.3);
+            seg((1.2, 11.1), (12.8, 11.1));
+        }
+        ActionIconKind::DownloadCircle => {
+            // Circle with down arrow (`arrow.down.circle`).
+            ring(7.0, 7.0, 5.35);
+            seg((7.0, 4.1), (7.0, 9.5));
+            poly(&[(4.8, 7.4), (7.0, 9.6), (9.2, 7.4)]);
+        }
+        ActionIconKind::SpeakerSlash => {
+            // Speaker cone with diagonal slash (`speaker.slash`).
+            poly(&[(2.1, 5.4), (4.4, 5.4), (7.4, 2.9), (7.4, 11.1), (4.4, 8.6), (2.1, 8.6), (2.1, 5.4)]);
+            seg((2.1, 2.1), (11.9, 11.9));
+        }
+        ActionIconKind::Gauge => {
+            // Circular gauge dial with needle and pivot (`gauge.with.needle`).
+            arc(7.0, 7.8, 5.1, PI * 0.82, PI * 1.36);
+            seg((7.0, 8.6), (9.8, 5.3));
+            disc(7.0, 8.6, 1.0);
+        }
+        ActionIconKind::Sparkles => {
+            // SF Symbols `sparkles`: crisp 4-point concave star + delicate accent star.
+            quad((6.0, 3.1), (6.45, 7.15), (10.5, 7.6));
+            quad((10.5, 7.6), (6.45, 8.05), (6.0, 12.1));
+            quad((6.0, 12.1), (5.55, 8.05), (1.5, 7.6));
+            quad((1.5, 7.6), (5.55, 7.15), (6.0, 3.1));
+            let ssw = 1.15 * s;
+            c.aa_segment(pt(10.8, 1.6), pt(10.8, 4.8), ssw, col, 1.0);
+            c.aa_segment(pt(9.2, 3.2), pt(12.4, 3.2), ssw, col, 1.0);
+        }
+        ActionIconKind::Speaker => {
+            // Speaker cone with true circular sound waves (`speaker.wave.2`).
+            poly(&[(1.7, 5.4), (4.0, 5.4), (7.0, 2.9), (7.0, 11.1), (4.0, 8.6), (1.7, 8.6), (1.7, 5.4)]);
+            arc(7.0, 7.0, 2.65, -0.24 * PI, 0.48 * PI);
+            arc(7.0, 7.0, 4.85, -0.28 * PI, 0.56 * PI);
+        }
+        ActionIconKind::Waveform => {
+            // Vertical pill bars (`waveform`).
+            seg((2.2, 6.0), (2.2, 8.0));
+            seg((4.6, 4.0), (4.6, 10.0));
+            seg((7.0, 2.0), (7.0, 12.0));
+            seg((9.4, 4.2), (9.4, 9.8));
+            seg((11.8, 5.8), (11.8, 8.2));
+        }
+        ActionIconKind::PlusCircle => {
+            // Circle with `+` (`plus.circle`).
+            ring(7.0, 7.0, 5.35);
+            seg((7.0, 4.4), (7.0, 9.6));
+            seg((4.4, 7.0), (9.6, 7.0));
+        }
+        ActionIconKind::Trash => {
+            // Trash can (`trash`) with lid handle and rounded bottom.
+            seg((2.4, 3.8), (11.6, 3.8));
+            poly(&[(5.1, 3.8), (5.4, 2.1), (8.6, 2.1), (8.9, 3.8)]);
+            poly(&[(3.6, 3.8), (4.2, 11.0), (4.9, 11.8), (9.1, 11.8), (9.8, 11.0), (10.4, 3.8)]);
+            seg((5.8, 5.8), (5.8, 9.7));
+            seg((8.2, 5.8), (8.2, 9.7));
         }
     }
 }
@@ -2144,7 +2557,9 @@ pub(super) fn paint_mon_layout_with_fonts(
         match elem {
             MonElem::Fill { r: er, radius, fill, outline } => {
                 if glass {
-                    let fa = if *fill == Some(pal.tag_host_bg) {
+                    let fa = if *fill == Some(pal.hover) {
+                        if theme::light() { (0x000000, 0.045) } else { (0xffffff, 0.075) }
+                    } else if *fill == Some(pal.tag_host_bg) {
                         if theme::light() { (0x000000, 0.065) } else { (0xffffff, 0.10) }
                     } else if *fill == Some(pal.tag_temp_bg) {
                         if theme::light() { (0x6d47d9, 0.12) } else { (0x9c82ff, 0.20) }
@@ -2155,21 +2570,63 @@ pub(super) fn paint_mon_layout_with_fonts(
                     } else {
                         (fill.unwrap_or(0), 0.72)
                     };
+                    let oa = outline.map(|(col, w)| {
+                        if col == pal.sep {
+                            if theme::light() { (rgb(0x000000), 0.09, w) } else { (rgb(0xffffff), 0.14, w) }
+                        } else {
+                            (rgb(col), 0.55, w)
+                        }
+                    });
                     c.round_alpha(
                         &moved(er, dx, dy),
                         *radius,
                         fill.map(|_| (rgb(fa.0), fa.1)),
-                        outline.map(|(col, w)| (rgb(col), 0.55, w)),
+                        oa,
                     );
                 } else {
                     c.round(&moved(er, dx, dy), *radius, fill.map(rgb), outline.map(|(col, w)| (rgb(col), w)));
                 }
             }
-            MonElem::Radio { cx, cy, r: cr, active } => {
-                let ring = if *active { pal.radio_on } else { pal.radio_off };
-                c.circle(dx + cx, dy + cy, *cr, None, Some((rgb(ring), px(2).max(1))));
-                if *active {
-                    c.circle(dx + cx, dy + cy, px(2).max(2), Some(rgb(pal.radio_on)), None);
+            MonElem::Switch { r: sr, on, disabled } => {
+                let dr = moved(sr, dx, dy);
+                let sw_h = (dr.bottom - dr.top).max(1);
+                let knob_d = (sw_h - px(4)).max(4);
+                let knob_x = if *on { dr.right - px(2) - knob_d } else { dr.left + px(2) };
+                let knob_r = rect(knob_x, dr.top + px(2), knob_x + knob_d, dr.top + px(2) + knob_d);
+                if glass {
+                    let (tr_col, tr_a) = if *on {
+                        (pal.green, if *disabled { 0.44 } else { 0.90 })
+                    } else {
+                        (pal.glass_slider_track.0, if *disabled { pal.glass_slider_track.1 * 0.6 } else { pal.glass_slider_track.1 })
+                    };
+                    c.round_alpha(&dr, sw_h / 2, Some((rgb(tr_col), tr_a)), None);
+                    c.round_alpha(&knob_r, knob_d / 2, Some((rgb(pal.slider_knob), if *disabled { 0.72 } else { 0.96 })), None);
+                } else {
+                    let track = if *on { pal.green } else { pal.slider_track };
+                    c.round(&dr, sw_h / 2, Some(rgb(track)), None);
+                    c.round(&knob_r, knob_d / 2, Some(rgb(pal.slider_knob)), None);
+                }
+            }
+            MonElem::StatusDot { cx, cy, r: cr, color } => {
+                if glass {
+                    c.circle_alpha(dx + cx, dy + cy, *cr + px(2), Some((rgb(*color), 0.24)), None);
+                }
+                c.circle(dx + cx, dy + cy, *cr, Some(rgb(*color)), None);
+            }
+            MonElem::Radio { cx, cy, r: cr, active, disabled } => {
+                if glass && *disabled {
+                    let base = if theme::light() { 0x000000 } else { 0xffffff };
+                    let a = if *active { 0.56 } else { 0.34 };
+                    c.circle_alpha(dx + cx, dy + cy, *cr, None, Some((rgb(base), a, px(2).max(1))));
+                    if *active {
+                        c.circle_alpha(dx + cx, dy + cy, px(2).max(2), Some((rgb(base), a)), None);
+                    }
+                } else {
+                    let ring = if *active { pal.radio_on } else { pal.radio_off };
+                    c.circle(dx + cx, dy + cy, *cr, None, Some((rgb(ring), px(2).max(1))));
+                    if *active {
+                        c.circle(dx + cx, dy + cy, px(2).max(2), Some(rgb(pal.radio_on)), None);
+                    }
                 }
             }
             MonElem::PlusIcon { cx, cy, half, color } => {
@@ -2189,7 +2646,18 @@ pub(super) fn paint_mon_layout_with_fonts(
                 }
             }
             MonElem::Text { r: tr_, text, color, center, font } => {
-                c.text(&moved(tr_, dx, dy), text, pick_font(*font), rgb(*color), *center);
+                let col = if glass {
+                    if *color == pal.text2 {
+                        if theme::light() { 0x3b3f4a } else { 0xcad0dc }
+                    } else if *color == pal.text3 {
+                        if theme::light() { 0x5c606c } else { 0x9ea5b4 }
+                    } else {
+                        *color
+                    }
+                } else {
+                    *color
+                };
+                c.text(&moved(tr_, dx, dy), text, pick_font(*font), rgb(col), *center);
             }
             MonElem::Button { r: br, radius, text, action, style, active, disabled, font } => {
                 let dr = moved(br, dx, dy);

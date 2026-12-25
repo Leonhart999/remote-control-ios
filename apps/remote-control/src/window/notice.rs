@@ -77,6 +77,7 @@ fn show_inner(title: &str, line: &str, shown: Option<Duration>) {
     if owner.is_invalid() || pic.is_invalid() || unsafe { GetWindowRect(pic, &mut r) }.is_err() {
         return;
     }
+    r.top += super::video_top_px(pic);
     let Some(h) = window_for(owner) else { return };
     let px = gdi::scale(pic);
     let w = {

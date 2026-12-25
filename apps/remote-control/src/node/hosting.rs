@@ -297,6 +297,7 @@ pub(super) async fn serve_desktop(sh: Arc<Shared>, conn: Connection) {
         hello,
         sh.opts.pipe,
         sh.opts.service,
+        sh.opts.key.clone(),
         peer_id,
         name.clone(),
         sh.vdisplay.clone(),

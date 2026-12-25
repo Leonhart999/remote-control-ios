@@ -130,7 +130,7 @@ pub(super) fn esc_held(down: bool, time: u32) -> bool {
     }
 }
 
-pub(super) fn active() -> bool {
+pub(crate) fn active() -> bool {
     let win = crate::window::current_instance(); win.game.mode.load(Ordering::Acquire) & 1 != 0 }
 
 /// How long the notice "game mouse is on, here is how to leave" stays up.
@@ -497,11 +497,16 @@ fn start_with(manual: bool) -> bool {
         // Only explicit user actions can move keyboard focus into the picture.
         if manual && GetFocus() != pic { let _ = SetFocus(Some(pic)); }
         if GetFocus() != pic { return false; }
+        let mut r = RECT::default();
+        if GetWindowRect(pic, &mut r).is_err() { return false; }
+        r.top += super::video_top_px(pic);
+        if r.right - r.left < 8 || r.bottom - r.top < 8 { return false; }
         if !manual {
             // Foreground keyboard focus is not pointer consent: it may be on a
             // toolbar, another monitor, or another app that the user hasn't clicked.
             let mut p = POINT::default();
-            if GetCursorPos(&mut p).is_err() || WindowFromPoint(p) != pic { return false; }
+            if GetCursorPos(&mut p).is_err() || WindowFromPoint(p) != pic
+                || !crate::gdi::inside(&r, p.x, p.y) { return false; }
         }
         // SetFocus can synchronously trigger WM_SETFOCUS -> sync_auto.
         if active() {
@@ -512,8 +517,6 @@ fn start_with(manual: bool) -> bool {
             }
             return true;
         }
-        let mut r = RECT::default();
-        if GetWindowRect(pic, &mut r).is_err() || r.right - r.left < 8 || r.bottom - r.top < 8 { return false; }
         let x = r.left + (r.right - r.left) / 2;
         let y = r.top + (r.bottom - r.top) / 2;
         let anchor = RECT { left: x, top: y, right: x + 1, bottom: y + 1 };

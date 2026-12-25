@@ -477,6 +477,7 @@ fn show_dialog(owner: HWND, status: Option<&str>, is_error: bool) {
             let mut r = RECT::default();
             let target = if !picture().is_invalid() { picture() } else { owner };
             if unsafe { GetWindowRect(target, &mut r) }.is_ok() {
+                if target != owner { r.top += super::video_top_px(target); }
                 let cx = (r.left + r.right) / 2;
                 let cy = (r.top + r.bottom) / 2;
                 d.at = (

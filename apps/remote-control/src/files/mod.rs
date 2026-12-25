@@ -13,6 +13,28 @@ pub(crate) use platform::{clip_child, clip_fd_path, clip_parent};
 #[cfg(feature = "desktop")]
 pub(crate) use platform::open_containing_folder;
 
+/// Opens the host's configured or default file-transfer directory in the active user's file manager,
+/// creating it first if needed.
+#[cfg(feature = "desktop")]
+pub(crate) fn open_host_transfer_dir(service: bool, key_path: Option<&std::path::Path>) -> Result<()> {
+    let key = key_path.map(std::path::Path::to_path_buf).unwrap_or_else(crate::net::default_key_path);
+    let settings = crate::store::Settings::load(&crate::store::settings_path(&key));
+    let dir = crate::term_proc::as_file_user(service, |home| {
+        platform::default_dir(home, settings.file_save_dir.as_deref(), true)
+    })?;
+    #[cfg(windows)]
+    {
+        if crate::winlist::focus_explorer_for_dir(&dir) {
+            return Ok(());
+        }
+        crate::term_proc::open_folder_as_user(service, &dir)
+    }
+    #[cfg(not(windows))]
+    {
+        platform::open_containing_folder(&dir)
+    }
+}
+
 use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail};

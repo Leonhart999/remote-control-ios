@@ -16,6 +16,10 @@ use crate::{
     proto::{MonitorDesc, WindowDesc},
 };
 
+pub(super) fn test_state_for_cascade() -> State {
+    test_state()
+}
+
 fn test_state() -> State {
     let now = Instant::now();
     State {
@@ -29,6 +33,8 @@ fn test_state() -> State {
         held: false,
         tip_at: None,
         hide_at: None,
+        files_autoclose_at: None,
+        files_hover: false,
         measure_dc: None,
         stats: false,
         menu: false,
@@ -52,9 +58,6 @@ fn test_state() -> State {
         mon_hover: None,
         mon_hover_since: None,
         mon_pressed: None,
-        chips: Vec::new(),
-        chip_hover: None,
-        chip_pressed: None,
         sliders: Vec::new(),
         slider_hover: None,
         slider_drag: None,
@@ -69,11 +72,15 @@ fn test_state() -> State {
         bar_glass: false,
         pop_glass: false,
         tip_glass: false,
+        bar_gpu_glass: false,
+        pop_gpu_glass: false,
+        tip_gpu_glass: false,
         last_light: false,
         last_trans: true,
         parts: Vec::new(),
         bar_screen: RECT::default(),
         panel_screen: None,
+        cascade: CascadeState::new(),
         tip_text: String::new(),
         tab_x_ratio: 0.5,
         tab_hover: false,
@@ -313,7 +320,7 @@ fn monitor_row_follows_its_display_across_hotplug() {
     assert_eq!(resolve_monitor_row(&list, 1, ""), None);
 }
 
-fn test_look() -> Look {
+pub(super) fn test_look() -> Look {
     Look {
         tone: Tone::Good,
         badge: "局域网直连 · 3 ms".into(),
@@ -699,11 +706,16 @@ fn invert_and_swap_rows_follow_input_host_and_checked_state() {
                 look.invert_scroll = on;
                 look.swap_ctrl_cmd = !on;
                 let layout = more_menu_layout(&|v| v, &st, &look, &PAL_DARK);
-                let row = |want| layout.elems.windows(2).find_map(|pair| match pair {
-                    [MonElem::Button { action, .. }, MonElem::ActionIcon { kind: ActionIconKind::Checkbox(on), .. }]
-                        if *action == want => Some(*on),
-                    _ => None,
-                });
+                let row = |want| {
+                    let idx = layout.elems.iter().position(|e| {
+                        matches!(e, MonElem::Button { action, .. } if *action == want)
+                    })?;
+                    let checked = layout.elems[idx + 1..]
+                        .iter()
+                        .take_while(|e| !matches!(e, MonElem::Button { .. } | MonElem::Line { .. }))
+                        .any(|e| matches!(e, MonElem::ActionIcon { kind: ActionIconKind::Checkmark, .. }));
+                    Some(checked)
+                };
                 assert_eq!(row(MonAction::ToggleInvertScroll), input.then_some(on));
                 assert_eq!(row(MonAction::ToggleSwapCtrlCmd), (input && mac).then_some(!on));
             }
@@ -783,18 +795,33 @@ fn validate_mon_draft_accepts_portrait_and_rejects_out_of_range() {
     assert!(validate_mon_draft(&st).is_some());
 }
 
+fn paint_test_cascade(st: &mut State, px: &dyn Fn(i32) -> i32) {
+    let bounds = rect(0, 0, px(1100), px(800));
+    let plan = plan_cascade_layout(st, px, &test_look(), 18, 36, bounds).unwrap();
+    let r = plan.union_screen;
+    let c = Canvas::offscreen(r.right - r.left, r.bottom - r.top, rgb(PAL_DARK.pop_bg));
+    let fonts = st.measure_dc.as_ref().unwrap().fonts();
+    paint_cascade_cached(&c, st, px, fonts, &PAL_DARK);
+}
+
 #[test]
 fn picture_menu_fits_all_bitrate_cap_presets() {
     for scale in [100, 150] {
-        let menu = menu_layout(&|v| v * scale / 100);
-        let (_, label) = menu.labels.iter().find(|(s, _)| *s == tr("码率上限", "Max bitrate")).unwrap();
-        let mut right = label.right;
+        let mut st = test_state();
+        st.menu = true;
+        st.cascade.open_path.push("pic_mbps".into());
+        paint_test_cascade(&mut st, &|v| v * scale / 100);
+        let card = st.cascade.local_cards[1];
+        let mut bottom = card.top;
         let mut rates = Vec::new();
-        for (chip, _, r) in &menu.chips {
-            if let Chip::Mbps(rate) = chip {
-                assert!(r.left >= right && r.right > r.left && r.right <= menu.size.0);
-                assert!(r.top >= label.top && r.bottom <= label.bottom);
-                right = r.right;
+        for hit in &st.cascade.hits {
+            if let Some(CascadeAction::Chip(Chip::Mbps(rate))) = &hit.action {
+                let r = hit.rect;
+                assert_eq!(hit.depth, 1);
+                assert!(!hit.disabled);
+                assert!(r.left >= card.left && r.right <= card.right && r.right > r.left);
+                assert!(r.top >= bottom && r.bottom > r.top && r.bottom <= card.bottom);
+                bottom = r.bottom;
                 rates.push(*rate);
             }
         }
@@ -805,18 +832,14 @@ fn picture_menu_fits_all_bitrate_cap_presets() {
 #[test]
 fn audio_menu_sliders_hit_test() {
     let mut st = test_state();
-    let px = |v: i32| v;
-    let menu = audio_menu_layout(&px);
-    assert_eq!(menu.sliders.len(), 2);
-    assert_eq!(menu.sliders[0].id, SliderId::Viewer);
-    assert_eq!(menu.sliders[1].id, SliderId::Host);
-    assert_eq!(menu.chips.len(), 6);
-
-    let mut c = Canvas::offscreen(menu.size.0 + 16, menu.size.1 + 16, rgb(PAL_DARK.pop_bg));
-    let f = c.font(13, false);
-    let (_chips, sliders) = paint_menu(&c, &menu, POINT { x: 8, y: 8 }, &px, f, &st, &PAL_DARK);
-    assert_eq!(sliders.len(), 2);
-    st.sliders = sliders;
+    st.audio_menu = true;
+    paint_test_cascade(&mut st, &|v| v);
+    assert_eq!(st.sliders.iter().map(|s| s.0).collect::<Vec<_>>(), [SliderId::Viewer, SliderId::Host]);
+    let items = &st.cascade.cached_items;
+    assert!(items.iter().any(|it| matches!(it, CascadeItem::Row { action: CascadeAction::Chip(Chip::AudioEnabled(_)), .. })));
+    for (id, choices) in [("snd_quality", 2), ("snd_channels", 2)] {
+        assert!(items.iter().any(|it| matches!(it, CascadeItem::Submenu { id: key, children, .. } if key == id && children.len() == choices)));
+    }
 
     for (expected_id, sr) in &st.sliders {
         let cx = (sr.track.left + sr.track.right) / 2;

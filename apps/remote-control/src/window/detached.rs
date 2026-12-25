@@ -558,6 +558,7 @@ pub(super) fn hand_pointer_in(x: i32, y: i32) {
         let _ = ScreenToClient(pic, &mut p);
         let _ = GetClientRect(pic, &mut c);
     }
+    c.top = super::video_top_px(pic);
     if !on_top || outside(p.x, p.y, c) {
         if parent_hwnd() == 0 {
             relay_pointer(x, y);

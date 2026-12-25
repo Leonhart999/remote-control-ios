@@ -54,29 +54,56 @@ pub(super) fn more_menu_layout_with_dc(
     if st.more_mac_keys {
         return keys_layout(c, fonts, px, pal, look.swap_ctrl_cmd);
     }
-    let (f, f_xs) = (fonts.regular, fonts.tiny);
     let pad = px(6);
     let game_mouse = window::viewer_hotkeys().get(crate::hotkeys::Action::GameMouse).map(|h| h.to_string());
-    let mut items: Vec<(ActionIconKind, &str, Option<&str>, MonAction)> = Vec::new();
+    let mut actions: Vec<MoreRow<'_>> = Vec::new();
+    let mut prefs: Vec<MoreRow<'_>> = Vec::new();
     if look.input {
-        items.push((
+        actions.push(MoreRow {
+            icon: ActionIconKind::SendSas,
+            icon_color: None,
+            title: tr("Mac 快捷键", "Mac shortcuts"),
+            subtitle: None,
+            hint: Some(tr("切换应用等", "App switcher…")),
+            chevron: true,
+            checked: false,
+            action: MonAction::MoreOpenMacKeys,
+        });
+        actions.push(MoreRow::simple(
+            ActionIconKind::ForceQuit,
+            tr("强制退出应用", "Force Quit"),
+            Some(force_quit_hint(look.swap_ctrl_cmd)),
+            MonAction::MoreSendSas,
+        ));
+        actions.push(MoreRow::simple(
             ActionIconKind::GameMouse,
             tr("游戏鼠标", "Game mouse"),
             game_mouse.as_deref(),
             MonAction::MoreGameMouse,
         ));
-        input_preference_rows(&mut items, look);
-        items.push((ActionIconKind::SendSas, tr("Mac 快捷键", "Mac shortcuts"), Some(tr("切换应用等 ›", "App switcher… ›")), MonAction::MoreOpenMacKeys));
-        items.push((ActionIconKind::ForceQuit, tr("强制退出应用", "Force Quit"), Some(force_quit_hint(look.swap_ctrl_cmd)), MonAction::MoreSendSas));
+        input_preference_rows(&mut prefs, look);
     }
-    items.push((ActionIconKind::Terminal, tr("打开远程终端", "Open remote terminal"), Some("zsh"), MonAction::MoreTerminal));
-    items.push((ActionIconKind::Guide, tr("使用指南", "User guide"), Some(tr("按键对应 ›", "Key map ›")), MonAction::MoreOpenGuide));
+    actions.push(MoreRow::simple(
+        ActionIconKind::Terminal,
+        tr("打开远程终端", "Open remote terminal"),
+        Some("zsh"),
+        MonAction::MoreTerminal,
+    ));
+    let guide = vec![MoreRow {
+        icon: ActionIconKind::Guide,
+        icon_color: None,
+        title: tr("使用指南", "User guide"),
+        subtitle: None,
+        hint: Some(tr("按键对应", "Key map")),
+        chevron: true,
+        checked: false,
+        action: MonAction::MoreOpenGuide,
+    }];
 
     let is_detached = window::detached();
     let mut need_w = if look.input && !is_detached { px(286) } else { px(236) };
-    for (_, title, hint, _) in &items {
-        let hint_w = hint.map_or(0, |h| px(16) + c.text_width(h, f_xs));
-        need_w = need_w.max(pad * 2 + px(36) + c.text_width(title, f) + hint_w + px(14));
+    for row in actions.iter().chain(prefs.iter()).chain(guide.iter()) {
+        need_w = need_w.max(more_row_width(c, fonts, px, pad, row));
     }
     let w = need_w.min(px(340));
     let mut elems = Vec::new();
@@ -104,8 +131,14 @@ pub(super) fn more_menu_layout_with_dc(
         );
     }
 
-    append_more_rows(c, fonts, &mut elems, px, pal, pad, w, &mut y, items);
-    MonLayout { size: (w, y + pad), radius: px(12), elems }
+    append_more_rows(c, fonts, &mut elems, px, pal, pad, w, &mut y, actions);
+    if !prefs.is_empty() {
+        append_more_divider(&mut elems, px, pad, w, &mut y);
+        append_more_rows(c, fonts, &mut elems, px, pal, pad, w, &mut y, prefs);
+    }
+    append_more_divider(&mut elems, px, pad, w, &mut y);
+    append_more_rows(c, fonts, &mut elems, px, pal, pad, w, &mut y, guide);
+    MonLayout { size: (w, y + pad), radius: px(14), elems }
 }
 
 fn force_quit_hint(swap: bool) -> &'static str {

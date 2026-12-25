@@ -17,10 +17,10 @@
 //! and message loop.
 
 mod actions;
+mod cascade;
 mod layout;
 /// The menus for a Mac host, kept apart from the Windows ones.
 mod mac_host;
-mod menu;
 mod monitor;
 mod state;
 #[cfg(test)]
@@ -32,8 +32,8 @@ use crate::{
     window,
 };
 
+pub(in crate::toolbar) use cascade::*;
 pub(in crate::toolbar) use layout::*;
-pub(in crate::toolbar) use menu::*;
 pub(in crate::toolbar) use monitor::*;
 pub(in crate::toolbar) use state::*;
 
@@ -43,6 +43,7 @@ pub use actions::{
     set_file_jobs, set_file_transfer, update, wants_keyboard,
 };
 pub use layout::paint_caption;
+pub(crate) use layout::publish_caption;
 pub use state::{CAPTION, Tone, caption_bg};
 
 pub(crate) use actions::open as try_create;

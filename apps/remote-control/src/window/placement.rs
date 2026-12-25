@@ -5,7 +5,6 @@ use windows::Win32::{
     Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, MonitorFromWindow},
     System::Threading::{AttachThreadInput, GetCurrentThreadId},
     UI::{
-        HiDpi::GetDpiForWindow,
         Input::KeyboardAndMouse::{GetFocus, SetFocus},
         WindowsAndMessaging::*,
     },
@@ -306,14 +305,30 @@ pub(super) fn place_picture(hwnd: HWND) {
     let mut c = RECT::default();
     unsafe {
         let _ = GetClientRect(hwnd, &mut c);
-        let top = if fullscreen() { 0 } else { caption_px(hwnd) };
+        let top = if fullscreen() || super::current_instance().embedded_caption.load(std::sync::atomic::Ordering::Acquire) { 0 } else { caption_px(hwnd) };
         let _ = MoveWindow(pic, 0, top, c.right, (c.bottom - top).max(1), true);
     }
     refresh_cursor(pic);
 }
 
 pub(super) fn caption_px(hwnd: HWND) -> i32 {
-    crate::toolbar::CAPTION * unsafe { GetDpiForWindow(hwnd) }.max(96) as i32 / 96
+    crate::gdi::scale(hwnd)(crate::toolbar::CAPTION)
+}
+
+pub(crate) fn video_top_px(hwnd: HWND) -> i32 {
+    if super::current_instance().embedded_caption.load(std::sync::atomic::Ordering::Acquire) && !fullscreen() {
+        caption_px(hwnd)
+    } else {
+        0
+    }
+}
+
+/// Letterbox the stream inside the video area, in picture-client coordinates.
+pub(crate) fn video_dest(stream: (u32, u32), client: (u32, u32), top: i32) -> RECT {
+    let mut r = letterbox(stream, (client.0, client.1.saturating_sub(top as u32).max(1)));
+    r.top += top;
+    r.bottom += top;
+    r
 }
 
 /// A client size that fits 85% of the screen's work area with the stream's aspect.
@@ -389,6 +404,7 @@ pub(super) fn toggle_fullscreen_on_ui(hwnd: HWND) {
         }
     }
     place_picture(hwnd);
+    super::invalidate_caption(hwnd);
     crate::toolbar::refresh();
 }
 

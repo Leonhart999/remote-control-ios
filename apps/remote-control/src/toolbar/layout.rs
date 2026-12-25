@@ -18,7 +18,6 @@ use windows::Win32::{
 
 use super::{mac_host, *};
 use crate::{
-    audio,
     gdi::{self, Canvas, coverage, rect, rgb},
     i18n::{is_en, tr},
     quality, theme, window,
@@ -385,20 +384,50 @@ fn paint_parts(c: &Canvas, lay: &Layout, dy: i32, h: i32, m: &Metrics, look: &Lo
 
 /// The title bar of the session window `hwnd` (its WM_PAINT).
 pub fn paint_caption(hwnd: HWND) {
+    let mut c = Canvas::begin_top(hwnd, rgb(pal_window().bar_bg), gdi::scale(hwnd)(CAPTION));
+    commit_caption_hits(draw_caption(hwnd, &mut c));
+}
+
+pub(crate) fn publish_caption(hwnd: HWND) -> bool {
+    use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
+    static NEXT_VERSION: AtomicU64 = AtomicU64::new(1);
+    let mut r = RECT::default();
+    unsafe { let _ = GetClientRect(hwnd, &mut r); }
+    let h = gdi::scale(hwnd)(CAPTION);
+    let snap = if !window::fullscreen() && r.right > 0 && r.bottom >= h {
+        let mut c = Canvas::offscreen(r.right, h, rgb(pal_window().bar_bg));
+        let hits = draw_caption(hwnd, &mut c);
+        let mut bgra = Vec::new();
+        if !c.copy_bgrx_opaque(&mut bgra) { return false; }
+        commit_caption_hits(hits);
+        Some(Arc::new(window::CaptionPixels {
+            version: NEXT_VERSION.fetch_add(1, Ordering::Relaxed), w: r.right as u32, h: h as u32, bgra,
+        }))
+    } else {
+        commit_caption_hits(Vec::new());
+        None
+    };
+    let win = window::current_instance();
+    *win.caption_snapshot.lock().unwrap() = snap;
+    win.caption_dirty.store(true, Ordering::Release);
+    window::wake_present();
+    true
+}
+
+fn draw_caption(hwnd: HWND, c: &mut Canvas) -> Vec<(Hot, RECT)> {
     let px = gdi::scale(hwnd);
     let pf = |v: f32| v * px(96) as f32 / 96.0;
     let pal = pal_window();
     let h = px(CAPTION);
-    let mut c = Canvas::begin_top(hwnd, rgb(pal.bar_bg), h);
     let look = look_bar();
     if look.full {
-        return;
+        return Vec::new();
     }
     let name_f = c.font(px(13), false);
     let f = c.font(px(IN_CAPTION.font), false);
     let name = window::name();
     let name_w = c.text_width(&name, name_f);
-    let badge_w = stable_badge_width(&c, &look.badge, f);
+    let badge_w = stable_badge_width(c, &look.badge, f);
     let end_w = px(IN_CAPTION.min_end_w).max(c.text_width(disconnect_label(), f) + px(22));
     let note_w = c.text_width(released_note(), f);
     let active = unsafe { GetForegroundWindow() } == hwnd;
@@ -442,7 +471,7 @@ pub fn paint_caption(hwnd: HWND) {
         live: true,
         pal,
     };
-    paint_parts(&c, &lay, 0, h, &IN_CAPTION, &look, &paint);
+    paint_parts(c, &lay, 0, h, &IN_CAPTION, &look, &paint);
 
     let caps = [(Hot::Min, rect(w - cw * 3, 0, w - cw * 2, h)), (Hot::Max, rect(w - cw * 2, 0, w - cw, h)), (Hot::Close, rect(w - cw, 0, w, h))];
     let zoomed = unsafe { IsZoomed(hwnd) }.as_bool();
@@ -450,11 +479,14 @@ pub fn paint_caption(hwnd: HWND) {
         // The caption buttons win over controls a narrow window pushes under them.
         c.fill(r, rgb(pal.bar_bg));
         let hot = hover == Some(*k);
-        paint_cap(&c, *k, r, hot, hot && pressed == Some(*k), zoomed, active, &pf, pal);
+        paint_cap(c, *k, r, hot, hot && pressed == Some(*k), zoomed, active, &pf, pal);
     }
-    c.fill(&rect(0, h - 1, w, h), rgb(pal.sep));
     let mut hits: Vec<(Hot, RECT)> = caps.to_vec();
     hits.extend(lay.parts.iter().filter(|(_, r)| r.right <= w - cw * 3).map(|(p, r)| (Hot::Part(*p), *r)));
+    hits
+}
+
+fn commit_caption_hits(hits: Vec<(Hot, RECT)>) {
     let need_follow = with(|s| {
         let changed = s.caption != hits;
         s.caption = hits;
@@ -529,20 +561,15 @@ enum MonPopupKind {
     NoDisplay,
 }
 
-enum CachedPopup {
-    Menu(Rc<Menu>),
-    Mon(Rc<MonLayout>),
-}
-
 struct PopupCache {
     key: u64,
-    layout: CachedPopup,
+    layout: Rc<MonLayout>,
 }
 
 /// The offscreen DC owns its cached GDI fonts and popup layout cache,
 /// dropping all GDI handles together when recreated on DPI change or exit.
 pub(super) struct MeasureDc {
-    canvas: Canvas,
+    pub(super) canvas: Canvas,
     dpi_px: i32,
     bar_font_px: i32,
     bar: HFONT,
@@ -554,14 +581,14 @@ pub(super) struct MeasureDc {
 }
 
 impl MeasureDc {
-    fn ensure<'a>(st: &'a mut State, px: &dyn Fn(i32) -> i32, bar_font_dp: i32) -> &'a mut Self {
+    pub(super) fn ensure<'a>(st: &'a mut State, px: &dyn Fn(i32) -> i32, bar_font_dp: i32) -> &'a mut Self {
         let dpi_px = px(96);
         let bar_font_px = px(bar_font_dp);
         if st.measure_dc.as_ref().is_none_or(|dc| dc.dpi_px != dpi_px || dc.bar_font_px != bar_font_px) {
             let mut canvas = Canvas::offscreen(1, 1, rgb(PAL_DARK.bar_bg));
             let bar = canvas.font(bar_font_px, false);
             let regular = canvas.font(px(13), false);
-            let bold = canvas.font_weight(px(14), 600);
+            let bold = canvas.font_weight(px(14), FONT_WEIGHT_SEMIBOLD);
             let small = canvas.font(px(12), false);
             let tiny = canvas.font(px(11), false);
             st.measure_dc = Some(MeasureDc {
@@ -579,26 +606,11 @@ impl MeasureDc {
         st.measure_dc.as_mut().expect("created above")
     }
 
-    fn fonts(&self) -> PopupFonts {
+    pub(super) fn fonts(&self) -> PopupFonts {
         PopupFonts { regular: self.regular, bold: self.bold, small: self.small, tiny: self.tiny }
     }
 }
 
-fn menu_cache_key(dpi_px: i32, look_full: bool, audio_menu: bool) -> u64 {
-    let mut h = DefaultHasher::new();
-    (if audio_menu { 2u8 } else { 1u8 }, dpi_px, look_full, theme::light(), is_en()).hash(&mut h);
-    if audio_menu {
-        let c = audio::config::choice();
-        (c.enabled, c.channels, c.lossless, audio::config::host_muted(), audio::config::active_rate_hz()).hash(&mut h);
-    } else {
-        quality::line_offered().hash(&mut h);
-        match quality::streaming() {
-            Some(((w, h_px), s)) => (1u8, w, h_px, s.fps, s.max_kbps, s.yuv444, s.can444).hash(&mut h),
-            None => 0u8.hash(&mut h),
-        }
-    }
-    h.finish()
-}
 
 fn mon_cache_key(dpi_px: i32, st: &State, look: &Look, kind: MonPopupKind) -> u64 {
     let mut h = DefaultHasher::new();
@@ -720,24 +732,6 @@ fn mon_cache_key(dpi_px: i32, st: &State, look: &Look, kind: MonPopupKind) -> u6
     h.finish()
 }
 
-fn cached_menu(st: &mut State, px: &dyn Fn(i32) -> i32, look: &Look, audio_menu: bool) -> Rc<Menu> {
-    let key = menu_cache_key(px(96), look.full, audio_menu);
-    let dc = MeasureDc::ensure(st, px, IN_BAR.font);
-    if let Some(cache) = &dc.popup_cache
-        && cache.key == key
-        && let CachedPopup::Menu(m) = &cache.layout
-    {
-        return Rc::clone(m);
-    }
-    let menu = Rc::new(if audio_menu {
-        audio_menu_layout_with_dc(&dc.canvas, dc.regular, px)
-    } else {
-        menu_layout_with_dc(&dc.canvas, dc.regular, px)
-    });
-    dc.popup_cache = Some(PopupCache { key, layout: CachedPopup::Menu(Rc::clone(&menu)) });
-    menu
-}
-
 fn cached_mon(
     st: &mut State,
     px: &dyn Fn(i32) -> i32,
@@ -749,9 +743,8 @@ fn cached_mon(
     let dc = MeasureDc::ensure(st, px, IN_BAR.font);
     if let Some(cache) = &dc.popup_cache
         && cache.key == key
-        && let CachedPopup::Mon(m) = &cache.layout
     {
-        return Rc::clone(m);
+        return Rc::clone(&cache.layout);
     }
     let mut dc = st.measure_dc.take().expect("created above");
     let fonts = dc.fonts();
@@ -760,7 +753,7 @@ fn cached_mon(
         MonPopupKind::More => more_menu_layout_with_dc(&dc.canvas, fonts, px, st, look, pal),
         MonPopupKind::NoDisplay => no_display_card_layout_with_dc(&dc.canvas, fonts, px, st, look, pal),
     });
-    dc.popup_cache = Some(PopupCache { key, layout: CachedPopup::Mon(Rc::clone(&built)) });
+    dc.popup_cache = Some(PopupCache { key, layout: Rc::clone(&built) });
     st.measure_dc = Some(dc);
     built
 }
@@ -827,7 +820,7 @@ fn panel_size(px: &dyn Fn(i32) -> i32, look: &Look, key_w: i32, value_w: i32) ->
 
 fn paint_panel(c: &Canvas, r: &RECT, px: &dyn Fn(i32) -> i32, f: HFONT, look: &Look, value_w: i32, pal: &Pal) {
     if !c.is_glass() {
-        c.round(r, px(12), Some(rgb(pal.pop_bg)), None);
+        c.round(r, px(14), Some(rgb(pal.pop_bg)), None);
     }
     for (i, (k, v)) in look.rows.iter().enumerate() {
         let y = r.top + px(14) + px(ROW_H) * i as i32;
@@ -838,10 +831,67 @@ fn paint_panel(c: &Canvas, r: &RECT, px: &dyn Fn(i32) -> i32, f: HFONT, look: &L
 }
 
 fn files_panel_size(px: &dyn Fn(i32) -> i32, look: &Look) -> (i32, i32) {
-    let w = px(340);
-    let count = look.file_jobs.len().min(6);
-    let body = if count == 0 { px(38) } else { px(58) * count as i32 };
-    (w, px(12) + px(34) + body + px(10))
+    let w = if look.file_jobs.is_empty() { px(244) } else { px(304) };
+    // Top pad + muted section header + 2 menu rows + hairline divider.
+    let top_part = px(8) + px(20) + px(30) * 2 + px(11);
+    let body: i32 = if look.file_jobs.is_empty() {
+        px(24)
+    } else {
+        let count = look.file_jobs.len().min(6) as i32;
+        let rows: i32 = look
+            .file_jobs
+            .iter()
+            .take(6)
+            .map(|j| {
+                if j.phase == crate::files::Phase::Completed {
+                    px(40)
+                } else {
+                    px(56)
+                }
+            })
+            .sum();
+        px(20) + rows + (count - 1).max(0) * px(2)
+    };
+    (w, top_part + body + px(8))
+}
+
+fn paint_files_upload_icon(c: &Canvas, px: &dyn Fn(i32) -> i32, cx: i32, cy: i32, color: u32) {
+    let u = (px(16) as f32 / 16.0).max(1.0);
+    let sw = 1.5 * u;
+    let (x, y) = (cx as f32, cy as f32);
+    // Upward arrow
+    c.lines(&[(x, y + 2.0 * u), (x, y - 5.0 * u)], sw, rgb(color));
+    c.lines(&[(x - 3.0 * u, y - 2.2 * u), (x, y - 5.2 * u), (x + 3.0 * u, y - 2.2 * u)], sw, rgb(color));
+    // Open tray
+    c.lines(
+        &[
+            (x - 5.2 * u, y + 1.5 * u),
+            (x - 5.2 * u, y + 5.0 * u),
+            (x + 5.2 * u, y + 5.0 * u),
+            (x + 5.2 * u, y + 1.5 * u),
+        ],
+        sw,
+        rgb(color),
+    );
+}
+
+fn paint_files_folder_icon(c: &Canvas, px: &dyn Fn(i32) -> i32, cx: i32, cy: i32, color: u32) {
+    let u = (px(16) as f32 / 16.0).max(1.0);
+    let sw = 1.5 * u;
+    let (x, y) = (cx as f32, cy as f32);
+    c.lines(
+        &[
+            (x - 5.5 * u, y - 4.2 * u),
+            (x - 1.2 * u, y - 4.2 * u),
+            (x + 0.4 * u, y - 2.4 * u),
+            (x + 5.5 * u, y - 2.4 * u),
+            (x + 5.5 * u, y + 4.4 * u),
+            (x - 5.5 * u, y + 4.4 * u),
+            (x - 5.5 * u, y - 4.2 * u),
+        ],
+        sw,
+        rgb(color),
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -855,109 +905,238 @@ fn paint_files_panel(
     pal: &Pal,
     hits: &mut Vec<(MonAction, RECT)>,
 ) {
-    if !c.is_glass() {
-        c.round(r, px(12), Some(rgb(pal.pop_bg)), None);
+    let glass = c.is_glass();
+    let light = theme::light();
+    if !glass {
+        c.round(r, px(14), Some(rgb(pal.pop_bg)), None);
     }
-    let pad = px(14);
-    let mut y = r.top + px(12);
-    let btn_label = tr("发送文件…", "Send files…");
-    let btn_w = (c.text_width(btn_label, fonts.regular) + px(18)).max(px(76));
-    let btn_r = rect(r.right - pad - btn_w, y + px(2), r.right - pad, y + px(26));
-    let pick_idx = hits.len();
-    let pick_hot = st.mon_hover == Some(pick_idx);
-    let pick_down = st.mon_pressed == Some(pick_idx);
-    let pick_bg = if pick_down {
-        pal.primary_down
-    } else if pick_hot {
-        pal.primary_hover
+    let text2 = if glass {
+        if light { 0x3b3f4a } else { 0xcad0dc }
     } else {
-        pal.primary
+        pal.text2
     };
-    c.round(&btn_r, px(6), Some(rgb(pick_bg)), None);
-    c.text(&btn_r, btn_label, fonts.regular, rgb(pal.chip_on_fg), true);
-    hits.push((MonAction::FilesPick, btn_r));
+    let text3 = if glass {
+        if light { 0x5c606c } else { 0x9ea5b4 }
+    } else {
+        pal.text3
+    };
 
+    let pad_x = px(6);
+    let inset_x = px(12);
+    let row_h = px(30);
+    let row_r = px(8);
+    let blue_pill = if light { 0x007AFF } else { 0x0A84FF };
+    let mut y = r.top + px(8);
+
+    // Muted macOS-style section header.
     c.text(
-        &rect(r.left + pad, y, btn_r.left - px(8), y + px(28)),
+        &rect(r.left + inset_x, y, r.right - inset_x, y + px(20)),
         tr("文件传输", "File transfer"),
-        fonts.bold,
-        rgb(pal.text),
+        fonts.small,
+        rgb(text3),
         false,
     );
-    y += px(34);
+    y += px(20);
+
+    // Standard macOS menu rows: "发送文件…" and "打开文件目录".
+    let menu_rows = [
+        (0u8, tr("发送文件…", "Send files…"), MonAction::FilesPick),
+        (1u8, tr("打开文件目录", "Open file folder"), MonAction::FilesOpenDefaultDir),
+    ];
+    for (icon_kind, label, action) in menu_rows {
+        let rr = rect(r.left + pad_x, y, r.right - pad_x, y + row_h);
+        let idx = hits.len();
+        let hot = st.mon_hover == Some(idx);
+        let down = hot && st.mon_pressed == Some(idx);
+        if hot {
+            let a = if down { 0.78 } else { 0.90 };
+            c.round_alpha(&rr, row_r, Some((rgb(blue_pill), a)), None);
+        }
+        let fg = if hot { 0xffffff } else { pal.text };
+        let icon_cx = rr.left + px(16);
+        let icon_cy = y + row_h / 2;
+        if icon_kind == 0 {
+            paint_files_upload_icon(c, px, icon_cx, icon_cy, fg);
+        } else {
+            paint_files_folder_icon(c, px, icon_cx, icon_cy, fg);
+        }
+        c.text(
+            &rect(rr.left + px(32), y, rr.right - px(10), y + row_h),
+            label,
+            fonts.regular,
+            rgb(fg),
+            false,
+        );
+        hits.push((action, rr));
+        y += row_h;
+    }
+
+    // Subtle 1px hairline divider (matches Monitor / Quality / More menus).
+    let sep_y = y + px(5);
+    let sep_r = rect(r.left + inset_x, sep_y, r.right - inset_x, sep_y + 1);
+    if glass {
+        c.fill_alpha(&sep_r, rgb(pal.glass_sep.0), pal.glass_sep.1);
+    } else {
+        c.fill(&sep_r, rgb(pal.sep));
+    }
+    y += px(11);
 
     if look.file_jobs.is_empty() {
         c.text(
-            &rect(r.left + pad, y, r.right - pad, y + px(32)),
-            tr("拖入文件到此窗口，或点击上方发送", "Drop files here or click Send files…"),
-            fonts.regular,
-            rgb(pal.text2),
+            &rect(r.left + inset_x, y, r.right - inset_x, y + px(24)),
+            tr("直接拖入窗口即可发送", "Drop files onto window to send"),
+            fonts.small,
+            rgb(text3),
             false,
         );
         return;
     }
 
+    // Muted section header for transfer list.
+    c.text(
+        &rect(r.left + inset_x, y, r.right - inset_x, y + px(20)),
+        tr("传输记录", "Transfers"),
+        fonts.small,
+        rgb(text3),
+        false,
+    );
+    y += px(20);
+
     for job in look.file_jobs.iter().take(6) {
-        let row_top = y;
-        let act_h = px(22);
-        let mut act_right = r.right - pad;
-        let mut push_btn = |label: &str, action: MonAction, bg: u32, fg: u32| {
-            let bw = (c.text_width(label, fonts.regular) + px(14)).max(px(46));
-            let br = rect(act_right - bw, row_top + px(2), act_right, row_top + px(2) + act_h);
+        let is_done = job.phase == crate::files::Phase::Completed;
+        let item_h = if is_done { px(40) } else { px(56) };
+        let item_r = rect(r.left + pad_x, y, r.right - pad_x, y + item_h);
+
+        if is_done {
+            let open_path = job.primary_saved_path.as_ref().or(job.saved_dir.as_ref());
+            let row_hot = if open_path.is_some() {
+                let idx = hits.len();
+                let hot = st.mon_hover == Some(idx);
+                let down = hot && st.mon_pressed == Some(idx);
+                if hot {
+                    let a = if down { 0.78 } else { 0.90 };
+                    c.round_alpha(&item_r, row_r, Some((rgb(blue_pill), a)), None);
+                }
+                hot
+            } else {
+                false
+            };
+
+            let dot_r = px(3).max(3);
+            let dot_cx = item_r.left + px(14);
+            let dot_cy = y + item_h / 2;
+            let dot_fg = if row_hot { 0xffffff } else { pal.green };
+            if glass && !row_hot {
+                c.circle_alpha(dot_cx, dot_cy, dot_r + px(2), Some((rgb(pal.green), 0.24)), None);
+            }
+            c.circle(dot_cx, dot_cy, dot_r, Some(rgb(dot_fg)), None);
+
+            let mut right_x = item_r.right - px(10);
+            if let Some(path) = open_path {
+                let label = tr("打开", "Open");
+                let bw = c.text_width(label, fonts.small) + px(6);
+                let act_col = if row_hot { 0xffffff } else { text3 };
+                c.text(
+                    &rect(right_x - bw, y, right_x, y + item_h),
+                    label,
+                    fonts.small,
+                    rgb(act_col),
+                    true,
+                );
+                hits.push((MonAction::FilesOpenFolder(path.clone()), item_r));
+                right_x -= bw + px(6);
+            }
+
+            let text_left = item_r.left + px(26);
+            let text_right = right_x.max(text_left + px(40));
+            c.text(
+                &rect(text_left, y + px(4), text_right, y + px(21)),
+                &job.title,
+                fonts.regular,
+                rgb(if row_hot { 0xffffff } else { pal.text }),
+                false,
+            );
+            let dir_verb = match job.direction {
+                crate::files::Direction::Send => tr("已发送", "Sent"),
+                crate::files::Direction::Receive => tr("已接收", "Received"),
+            };
+            let meta = format!(
+                "{dir_verb} · {}",
+                crate::files::format_bytes(job.bytes_total.max(job.bytes_done))
+            );
+            c.text(
+                &rect(text_left, y + px(21), text_right, y + px(36)),
+                &meta,
+                fonts.small,
+                rgb(if row_hot { 0xe8f2ff } else { text2 }),
+                false,
+            );
+            y += item_h + px(2);
+            continue;
+        }
+
+        let row_top = y + px(4);
+        let act_h = px(20);
+        let dot_r = px(3).max(3);
+        let dot_cx = item_r.left + px(14);
+        let dot_cy = row_top + act_h / 2;
+        let dot_col = match job.phase {
+            crate::files::Phase::Reconnecting => pal.amber,
+            crate::files::Phase::Failed => pal.red,
+            crate::files::Phase::Cancelled => text3,
+            _ => pal.slider_fill,
+        };
+        if glass && job.phase != crate::files::Phase::Cancelled {
+            c.circle_alpha(dot_cx, dot_cy, dot_r + px(2), Some((rgb(dot_col), 0.24)), None);
+        }
+        c.circle(dot_cx, dot_cy, dot_r, Some(rgb(dot_col)), None);
+
+        let mut act_right = item_r.right - px(8);
+        let mut push_btn = |label: &str, action: MonAction| {
+            let bw = (c.text_width(label, fonts.small) + px(12)).max(px(38));
+            let br = rect(act_right - bw, row_top, act_right, row_top + act_h);
             let idx = hits.len();
             let hot = st.mon_hover == Some(idx);
-            let fill = if hot { pal.chip_hover } else { bg };
-            c.round(&br, px(5), Some(rgb(fill)), None);
-            c.text(&br, label, fonts.regular, rgb(fg), true);
+            let down = hot && st.mon_pressed == Some(idx);
+            if hot {
+                let a = if down { 0.78 } else { 0.90 };
+                c.round_alpha(&br, px(6), Some((rgb(blue_pill), a)), None);
+            }
+            c.text(&br, label, fonts.small, rgb(if hot { 0xffffff } else { text2 }), true);
             hits.push((action, br));
-            act_right = br.left - px(6);
+            act_right = br.left - px(4);
         };
 
         if job.can_cancel {
-            push_btn(
-                tr("取消", "Cancel"),
-                MonAction::FilesCancel(job.job_id.clone()),
-                pal.chip_bg,
-                pal.text,
-            );
+            push_btn(tr("取消", "Cancel"), MonAction::FilesCancel(job.job_id.clone()));
         } else if job.can_retry {
-            push_btn(
-                tr("重试", "Retry"),
-                MonAction::FilesRetry(job.job_id.clone()),
-                pal.chip_bg,
-                pal.text,
-            );
-        } else if job.phase == crate::files::Phase::Completed
-            && let Some(path) = job.primary_saved_path.as_ref().or(job.saved_dir.as_ref())
-        {
-            push_btn(
-                tr("打开文件夹", "Open folder"),
-                MonAction::FilesOpenFolder(path.clone()),
-                pal.chip_bg,
-                pal.text,
-            );
+            push_btn(tr("重试", "Retry"), MonAction::FilesRetry(job.job_id.clone()));
         }
 
-        let dir_prefix = match job.direction {
-            crate::files::Direction::Send => "↑ ",
-            crate::files::Direction::Receive => "↓ ",
-        };
-        let title = format!("{dir_prefix}{}", job.title);
+        let text_left = item_r.left + px(26);
         c.text(
-            &rect(r.left + pad, row_top, (act_right - px(6)).max(r.left + pad + px(40)), row_top + px(24)),
-            &title,
+            &rect(
+                text_left,
+                row_top,
+                (act_right - px(4)).max(text_left + px(40)),
+                row_top + act_h,
+            ),
+            &job.title,
             fonts.regular,
             rgb(pal.text),
             false,
         );
 
-        let bar_y = row_top + px(27);
-        let bar_h = px(4).max(3);
-        let bar_r = rect(r.left + pad, bar_y, r.right - pad, bar_y + bar_h);
-        c.round(&bar_r, bar_h / 2, Some(rgb(pal.slider_track)), None);
-        let frac = if job.phase == crate::files::Phase::Completed {
-            1.0
-        } else if job.bytes_total > 0 {
+        let bar_y = row_top + px(24);
+        let bar_h = px(3).max(2);
+        let bar_r = rect(text_left, bar_y, item_r.right - px(10), bar_y + bar_h);
+        if glass {
+            let (col, a) = pal.glass_slider_track;
+            c.round_alpha(&bar_r, bar_h / 2, Some((rgb(col), a)), None);
+        } else {
+            c.round(&bar_r, bar_h / 2, Some(rgb(pal.slider_track)), None);
+        }
+        let frac = if job.bytes_total > 0 {
             (job.bytes_done as f64 / job.bytes_total as f64).clamp(0.0, 1.0)
         } else {
             0.0
@@ -965,22 +1144,25 @@ fn paint_files_panel(
         let fill_w = ((bar_r.right - bar_r.left) as f64 * frac).round() as i32;
         if fill_w > 0 {
             let fill_col = match job.phase {
-                crate::files::Phase::Completed => pal.green,
                 crate::files::Phase::Reconnecting => pal.amber,
                 crate::files::Phase::Failed => pal.red,
-                _ => pal.primary,
+                _ => pal.slider_fill,
             };
-            c.round(
-                &rect(bar_r.left, bar_r.top, (bar_r.left + fill_w).min(bar_r.right), bar_r.bottom),
-                bar_h / 2,
-                Some(rgb(fill_col)),
-                None,
-            );
+            let fill_r = rect(bar_r.left, bar_r.top, (bar_r.left + fill_w).min(bar_r.right), bar_r.bottom);
+            if glass {
+                c.round_alpha(&fill_r, bar_h / 2, Some((rgb(fill_col), 0.92)), None);
+            } else {
+                c.round(&fill_r, bar_h / 2, Some(rgb(fill_col)), None);
+            }
         }
 
+        let dir_tag = match job.direction {
+            crate::files::Direction::Send => tr("发送中", "Sending"),
+            crate::files::Direction::Receive => tr("接收中", "Receiving"),
+        };
         let detail = match job.phase {
             crate::files::Phase::Preparing | crate::files::Phase::Transferring => {
-                let mut line = job.progress_line();
+                let mut line = format!("{dir_tag} · {}", job.progress_line());
                 if let Some(eta) = job.eta_secs {
                     if is_en() {
                         line.push_str(&format!(" · {eta}s left"));
@@ -995,31 +1177,26 @@ fn paint_files_panel(
                 tr("正在重连…", "Reconnecting…"),
                 job.progress_line()
             ),
-            crate::files::Phase::Completed => format!(
-                "{} · {}",
-                tr("已完成", "Completed"),
-                crate::files::format_bytes(job.bytes_total.max(job.bytes_done))
-            ),
             crate::files::Phase::Cancelled => tr("已取消", "Cancelled").into(),
             crate::files::Phase::Failed => job
                 .error_message
                 .clone()
                 .unwrap_or_else(|| tr("传输失败", "Transfer failed").into()),
+            crate::files::Phase::Completed => unreachable!(),
         };
         let detail_col = match job.phase {
             crate::files::Phase::Reconnecting => pal.amber,
             crate::files::Phase::Failed => pal.red,
-            crate::files::Phase::Completed => pal.green,
-            _ => pal.text2,
+            _ => text2,
         };
         c.text(
-            &rect(r.left + pad, row_top + px(34), r.right - pad, row_top + px(54)),
+            &rect(text_left, row_top + px(31), item_r.right - px(10), row_top + px(48)),
             &detail,
-            fonts.regular,
+            fonts.small,
             rgb(detail_col),
             false,
         );
-        y += px(58);
+        y += item_h + px(2);
     }
 }
 
@@ -1288,20 +1465,44 @@ fn plan_sync(st: &mut State) -> Option<SyncPlan> {
         let show_bar = e > 0.02;
         let bar = show_bar.then_some(bar_rect);
 
-        let (pop_size, has_pop) = popup_size(&px, st, &look, m.key_w, m.value_w, pal_pop);
-        let pop = if has_pop && show_bar {
-            let (pw, ph) = pop_size;
-            let pl = anchored_left(origin.x, client_w, pw, st.tab_x_ratio, px(6));
-            let pt = bar_rect.bottom + px(8);
+        let pop = if show_bar && is_cascade_active(st) {
             let work = work_area(st.owner);
-            let pr = clamp_rect(rect(pl, pt, pl + pw, pt + ph), &work, px(6));
-            Some(pr)
+            let bounds = pic_screen_rect(window::picture()).unwrap_or(work);
+            let active_part = if st.menu {
+                Part::Quality
+            } else if st.audio_menu {
+                Part::Audio
+            } else if st.monitor_menu {
+                Part::Monitor
+            } else {
+                Part::More
+            };
+            let anchor_l = st
+                .parts
+                .iter()
+                .find(|(p, _)| *p == active_part)
+                .map(|(_, br)| bar_rect.left + br.left - px(6))
+                .unwrap_or_else(|| anchored_left(origin.x, client_w, px(220), st.tab_x_ratio, px(6)));
+            let anchor_t = bar_rect.bottom + px(3);
+            plan_cascade_layout(st, &px, &look, anchor_l, anchor_t, bounds).map(|p| p.union_screen)
         } else {
-            None
+            st.cascade.screen_cards.clear();
+            st.cascade.local_cards.clear();
+            st.cascade.local_bridges.clear();
+            let (pop_size, has_pop) = popup_size(&px, st, &look, m.key_w, m.value_w, pal_pop);
+            if has_pop && show_bar {
+                let (pw, ph) = pop_size;
+                let pl = anchored_left(origin.x, client_w, pw, st.tab_x_ratio, px(6));
+                let pt = bar_rect.bottom + px(4);
+                let work = work_area(st.owner);
+                let pr = clamp_rect(rect(pl, pt, pl + pw, pt + ph), &work, px(6));
+                Some(pr)
+            } else {
+                None
+            }
         };
         st.panel_screen = pop;
         if pop.is_none() {
-            st.chips.clear();
             st.sliders.clear();
             st.mon_hits.clear();
         }
@@ -1408,62 +1609,81 @@ fn plan_sync(st: &mut State) -> Option<SyncPlan> {
         let find_in = |caption: &[(Hot, RECT)], k: Hot| caption.iter().find(|(h, _)| *h == k).map(|(_, r)| screen(r));
         let (origin, client_w) = owner_top(owner);
 
-        let pop = if st.stats && !look.rows.is_empty() {
-            find_in(&st.caption, Hot::Part(Part::Badge)).map(|b| {
-                let (w, h) = panel_size(&px, &look, m.key_w, m.value_w);
-                let top = b.bottom + px(8);
-                clamp_rect(rect(b.left - px(6), top, b.left - px(6) + w, top + h), &work, px(6))
+        // Overlap the top of floating glass menus slightly onto the titlebar bottom edge,
+        // matching macOS Tahoe where menus tuck right up against the toolbar button.
+        let tuck_top = origin.y + px(CAPTION) - px(6);
+        let cascade_bounds = pic_screen_rect(window::picture())
+            .map(|p| {
+                rect(
+                    p.left.max(work.left),
+                    p.top.min(tuck_top).max(work.top),
+                    p.right.min(work.right),
+                    p.bottom.min(work.bottom),
+                )
             })
-        } else if st.menu {
-            find_in(&st.caption, Hot::Part(Part::Quality)).map(|b| {
-                let (w, h) = cached_menu(st, &px, &look, false).size;
-                let l = (b.left - px(6)).min(origin.x + client_w - w - px(6)).max(origin.x + px(6));
-                clamp_rect(rect(l, b.bottom + px(8), l + w, b.bottom + px(8) + h), &work, px(6))
+            .unwrap_or(work);
+
+        let pop = if is_cascade_active(st) {
+            let active_part = if st.menu {
+                Part::Quality
+            } else if st.audio_menu {
+                Part::Audio
+            } else if st.monitor_menu {
+                Part::Monitor
+            } else {
+                Part::More
+            };
+            find_in(&st.caption, Hot::Part(active_part)).and_then(|b| {
+                plan_cascade_layout(st, &px, &look, b.left - px(6), tuck_top, cascade_bounds)
+                    .map(|p| p.union_screen)
             })
-        } else if st.audio_menu {
-            find_in(&st.caption, Hot::Part(Part::Audio)).map(|b| {
-                let (w, h) = cached_menu(st, &px, &look, true).size;
-                let l = (b.left - px(6)).min(origin.x + client_w - w - px(6)).max(origin.x + px(6));
-                clamp_rect(rect(l, b.bottom + px(8), l + w, b.bottom + px(8) + h), &work, px(6))
-            })
-        } else if st.files_menu {
-            find_in(&st.caption, Hot::Part(Part::Files)).map(|b| {
-                let (w, h) = files_panel_size(&px, &look);
-                let l = ((b.left + b.right) / 2 - w / 2)
-                    .min(origin.x + client_w - w - px(6))
-                    .max(origin.x + px(6));
-                clamp_rect(rect(l, b.bottom + px(8), l + w, b.bottom + px(8) + h), &work, px(6))
-            })
-        } else if st.monitor_menu {
-            find_in(&st.caption, Hot::Part(Part::Monitor)).map(|b| {
-                let (w, h) = cached_mon(st, &px, &look, pal_pop, MonPopupKind::Monitor).size;
-                let l = (b.left - px(6)).min(origin.x + client_w - w - px(6)).max(origin.x + px(6));
-                clamp_rect(rect(l, b.bottom + px(8), l + w, b.bottom + px(8) + h), &work, px(6))
-            })
-        } else if st.more_menu {
-            find_in(&st.caption, Hot::Part(Part::More)).map(|b| {
-                let (w, h) = cached_mon(st, &px, &look, pal_pop, MonPopupKind::More).size;
-                let l = ((b.left + b.right) / 2 - w / 2).min(origin.x + client_w - w - px(6)).max(origin.x + px(6));
-                clamp_rect(rect(l, b.bottom + px(8), l + w, b.bottom + px(8) + h), &work, px(6))
-            })
-        } else if look.no_display {
-            let mut p = POINT::default();
-            let mut cr = RECT::default();
-            unsafe {
-                let _ = ClientToScreen(owner, &mut p);
-                let _ = GetClientRect(owner, &mut cr);
-            }
-            let (cw, ch) = cached_mon(st, &px, &look, pal_pop, MonPopupKind::NoDisplay).size;
-            let cap_h = px(CAPTION);
-            let cx = p.x + ((cr.right - cw) / 2).max(0);
-            let cy = p.y + cap_h + (((cr.bottom - cap_h) - ch) / 2).max(px(24));
-            Some(clamp_rect(rect(cx, cy, cx + cw, cy + ch), &work, px(6)))
         } else {
-            None
+            st.cascade.screen_cards.clear();
+            st.cascade.local_cards.clear();
+            st.cascade.local_bridges.clear();
+            if st.stats && !look.rows.is_empty() {
+                find_in(&st.caption, Hot::Part(Part::Badge)).map(|b| {
+                    let (w, h) = panel_size(&px, &look, m.key_w, m.value_w);
+                    clamp_rect(rect(b.left - px(6), tuck_top, b.left - px(6) + w, tuck_top + h), &work, px(6))
+                })
+            } else if st.files_menu {
+                find_in(&st.caption, Hot::Part(Part::Files)).map(|b| {
+                    let (w, h) = files_panel_size(&px, &look);
+                    let l = ((b.left + b.right) / 2 - w / 2)
+                        .min(origin.x + client_w - w - px(6))
+                        .max(origin.x + px(6));
+                    clamp_rect(rect(l, tuck_top, l + w, tuck_top + h), &work, px(6))
+                })
+            } else if st.monitor_menu {
+                find_in(&st.caption, Hot::Part(Part::Monitor)).map(|b| {
+                    let (w, h) = cached_mon(st, &px, &look, pal_pop, MonPopupKind::Monitor).size;
+                    let l = (b.left - px(6)).min(origin.x + client_w - w - px(6)).max(origin.x + px(6));
+                    clamp_rect(rect(l, tuck_top, l + w, tuck_top + h), &work, px(6))
+                })
+            } else if st.more_menu {
+                find_in(&st.caption, Hot::Part(Part::More)).map(|b| {
+                    let (w, h) = cached_mon(st, &px, &look, pal_pop, MonPopupKind::More).size;
+                    let l = ((b.left + b.right) / 2 - w / 2).min(origin.x + client_w - w - px(6)).max(origin.x + px(6));
+                    clamp_rect(rect(l, tuck_top, l + w, tuck_top + h), &work, px(6))
+                })
+            } else if look.no_display {
+                let mut p = POINT::default();
+                let mut cr = RECT::default();
+                unsafe {
+                    let _ = ClientToScreen(owner, &mut p);
+                    let _ = GetClientRect(owner, &mut cr);
+                }
+                let (cw, ch) = cached_mon(st, &px, &look, pal_pop, MonPopupKind::NoDisplay).size;
+                let cap_h = px(CAPTION);
+                let cx = p.x + ((cr.right - cw) / 2).max(0);
+                let cy = p.y + cap_h + (((cr.bottom - cap_h) - ch) / 2).max(px(24));
+                Some(clamp_rect(rect(cx, cy, cx + cw, cy + ch), &work, px(6)))
+            } else {
+                None
+            }
         };
         st.panel_screen = pop;
         if pop.is_none() {
-            st.chips.clear();
             st.sliders.clear();
             st.mon_hits.clear();
         }
@@ -1523,11 +1743,7 @@ fn popup_size(
     value_w: i32,
     pal: &Pal,
 ) -> ((i32, i32), bool) {
-    if st.menu {
-        (cached_menu(st, px, look, false).size, true)
-    } else if st.audio_menu {
-        (cached_menu(st, px, look, true).size, true)
-    } else if st.files_menu {
+    if st.files_menu {
         (files_panel_size(px, look), true)
     } else if st.monitor_menu {
         (cached_mon(st, px, look, pal, MonPopupKind::Monitor).size, true)
@@ -1588,8 +1804,103 @@ fn draw_tab_window(tab_hwnd: HWND, tab: &TabPlan) {
     }
 }
 
+fn pic_screen_rect(pic: HWND) -> Option<RECT> {
+    if pic.0.is_null() {
+        return None;
+    }
+    let mut cr = RECT::default();
+    let mut pt = POINT::default();
+    unsafe {
+        if GetClientRect(pic, &mut cr).is_err() || cr.right <= 0 || cr.bottom <= 0 {
+            return None;
+        }
+        if !ClientToScreen(pic, &mut pt).as_bool() {
+            return None;
+        }
+    }
+    Some(RECT { left: pt.x, top: pt.y, right: pt.x + cr.right, bottom: pt.y + cr.bottom })
+}
+
+fn rect_inside(r: RECT, bounds: RECT) -> bool {
+    r.left >= bounds.left && r.top >= bounds.top && r.right <= bounds.right && r.bottom <= bounds.bottom
+}
+
+fn bar_fits_pic(r: RECT, bounds: RECT) -> bool {
+    let h = (r.bottom - r.top).max(1);
+    r.left >= bounds.left
+        && r.right <= bounds.right
+        && r.bottom <= bounds.bottom
+        && r.bottom > bounds.top
+        && r.top >= bounds.top - h
+}
+
+fn set_gpu_glass_mode(hwnd: HWND, enable: bool, cur: &mut bool, extra_ex: WINDOW_EX_STYLE) -> bool {
+    if *cur == enable || hwnd.0.is_null() {
+        return false;
+    }
+    *cur = enable;
+    unsafe {
+        if enable {
+            theme::disable_floating_backdrop(hwnd);
+            let style = WS_POPUP.0 as isize;
+            let ex = (WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | extra_ex).0 as isize;
+            SetWindowLongPtrW(hwnd, GWL_STYLE, style);
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex);
+        } else {
+            let style = (WS_POPUP | WS_THICKFRAME | WS_CLIPCHILDREN).0 as isize;
+            let ex = (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | extra_ex).0 as isize;
+            SetWindowLongPtrW(hwnd, GWL_STYLE, style);
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex);
+            theme::floating_backdrop(hwnd);
+        }
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+    }
+    true
+}
+
+fn place_and_paint_layered(hwnd: HWND, r: RECT, repaint: bool, paint_fn: impl FnOnce(HWND, RECT)) {
+    if hwnd.0.is_null() {
+        return;
+    }
+    unsafe {
+        let was_visible = IsWindowVisible(hwnd).as_bool();
+        let mut cur = RECT::default();
+        let cur = GetWindowRect(hwnd, &mut cur).is_ok().then_some(cur);
+        let op = plan_window_op(was_visible, cur, r, repaint);
+        if op.paint || !was_visible {
+            paint_fn(hwnd, r);
+        } else if op.reposition.is_some() {
+            let (w, h) = ((r.right - r.left).max(1), (r.bottom - r.top).max(1));
+            let _ = SetWindowPos(hwnd, None, r.left, r.top, w, h, SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSIZE);
+        }
+        if op.show_top {
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_TOP),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+            );
+        }
+    }
+}
+
 pub(super) fn sync_ui(hwnd: HWND, dirty: SyncDirty) {
     if crate::window::boss_hidden() {
+        let pic = window::picture();
+        if crate::liquid_glass::clear_overlay(pic) {
+            window::wake_present();
+        }
         if let Some((pop, tip, tab)) = with(|s| (s.pop_hwnd, s.tip_hwnd, s.tab_hwnd)) {
             for w in [hwnd, pop, tip, tab] {
                 show(w, false);
@@ -1604,28 +1915,155 @@ pub(super) fn sync_ui(hwnd: HWND, dirty: SyncDirty) {
     }).flatten() else {
         return;
     };
+    let owner = with(|st| st.owner).unwrap_or_default();
+    let px = gdi::scale(owner);
+    let pic = window::picture();
+    let pic_rect = if !pic.0.is_null()
+        && crate::liquid_glass::is_gpu_ready(pic)
+        && theme::transparency_enabled()
+    {
+        pic_screen_rect(pic)
+    } else {
+        None
+    };
+
+    let pop_cards = with(|st| {
+        if is_cascade_active(st) {
+            st.cascade.screen_cards.clone()
+        } else {
+            Vec::new()
+        }
+    })
+    .unwrap_or_default();
+
+    let bar_use_gpu = plan.bar.is_some_and(|r| pic_rect.is_some_and(|p| bar_fits_pic(r, p)));
+    let pop_use_gpu = plan.pop.is_some_and(|r| pic_rect.is_some_and(|p| rect_inside(r, p)));
+    let tip_use_gpu = plan.tip.is_some_and(|r| pic_rect.is_some_and(|p| rect_inside(r, p)));
+
+    let pop_radius = px(14) as f32;
+    let tip_radius = px(8) as f32;
+    if let Some(pr) = pic_rect {
+        let ppp = px(96) as f32 / 96.0;
+        let menu_refract = if !window::fullscreen() && super::has_popup() { -11.0 } else { 34.0 } * ppp;
+        let mut rects = Vec::with_capacity(crate::liquid_glass::MAX_GLASS_RECTS);
+        if bar_use_gpu && let Some(r) = plan.bar {
+            let h = (r.bottom - r.top).max(1) as f32;
+            rects.push(crate::liquid_glass::GlassRect {
+                x: (r.left - pr.left) as f32,
+                y: (r.top - pr.top) as f32,
+                w: (r.right - r.left).max(1) as f32,
+                h,
+                radius: h * 0.5,
+                alpha: 1.0,
+                refract_px: menu_refract,
+            });
+        }
+        if pop_use_gpu {
+            if !pop_cards.is_empty() {
+                for r in &pop_cards {
+                    rects.push(crate::liquid_glass::GlassRect {
+                        x: (r.left - pr.left) as f32,
+                        y: (r.top - pr.top) as f32,
+                        w: (r.right - r.left).max(1) as f32,
+                        h: (r.bottom - r.top).max(1) as f32,
+                        radius: pop_radius,
+                        alpha: 1.0,
+                        refract_px: menu_refract,
+                    });
+                }
+            } else if let Some(r) = plan.pop {
+                rects.push(crate::liquid_glass::GlassRect {
+                    x: (r.left - pr.left) as f32,
+                    y: (r.top - pr.top) as f32,
+                    w: (r.right - r.left).max(1) as f32,
+                    h: (r.bottom - r.top).max(1) as f32,
+                    radius: pop_radius,
+                    alpha: 1.0,
+                    refract_px: menu_refract,
+                });
+            }
+        }
+        if tip_use_gpu && let Some(r) = plan.tip {
+            rects.push(crate::liquid_glass::GlassRect {
+                x: (r.left - pr.left) as f32,
+                y: (r.top - pr.top) as f32,
+                w: (r.right - r.left).max(1) as f32,
+                h: (r.bottom - r.top).max(1) as f32,
+                radius: tip_radius,
+                alpha: 1.0,
+                refract_px: 34.0 * ppp,
+            });
+        }
+        let changed = if rects.is_empty() {
+            crate::liquid_glass::clear_overlay(pic)
+        } else {
+            crate::liquid_glass::update_overlay(pic, rects, ppp, theme::light())
+        };
+        if changed {
+            window::wake_present();
+        }
+    } else if !pic.0.is_null() && crate::liquid_glass::clear_overlay(pic) {
+        window::wake_present();
+    }
+
+    let (bar_mode_changed, pop_mode_changed, tip_mode_changed) = with(|st| {
+        let bm = if plan.bar.is_some() {
+            set_gpu_glass_mode(hwnd, bar_use_gpu, &mut st.bar_gpu_glass, WINDOW_EX_STYLE(0))
+        } else {
+            false
+        };
+        let pm = if plan.pop.is_some() {
+            set_gpu_glass_mode(plan.pop_hwnd, pop_use_gpu, &mut st.pop_gpu_glass, WINDOW_EX_STYLE(0))
+        } else {
+            false
+        };
+        let tm = if plan.tip.is_some() {
+            set_gpu_glass_mode(plan.tip_hwnd, tip_use_gpu, &mut st.tip_gpu_glass, WS_EX_TRANSPARENT)
+        } else {
+            false
+        };
+        (bm, pm, tm)
+    })
+    .unwrap_or((false, false, false));
+
     if plan.theme_changed {
-        theme::refresh_floating_backdrop(hwnd);
-        theme::refresh_floating_backdrop(plan.pop_hwnd);
-        theme::refresh_floating_backdrop(plan.tip_hwnd);
+        if !bar_use_gpu {
+            theme::refresh_floating_backdrop(hwnd);
+        }
+        if !pop_use_gpu {
+            theme::refresh_floating_backdrop(plan.pop_hwnd);
+        }
+        if !tip_use_gpu {
+            theme::refresh_floating_backdrop(plan.tip_hwnd);
+        }
     }
     if plan.start_anim {
         unsafe {
             SetTimer(Some(hwnd), TIMER_ANIMATE, 15, None);
         }
     }
-    let bar_paint = dirty.bar || plan.theme_changed;
-    let pop_paint = dirty.pop || plan.theme_changed;
-    let tip_paint = dirty.tip || plan.theme_changed || plan.tip_changed;
+    let bar_paint = dirty.bar || plan.theme_changed || bar_mode_changed;
+    let pop_paint = dirty.pop || plan.theme_changed || pop_mode_changed;
+    let tip_paint = dirty.tip || plan.theme_changed || plan.tip_changed || tip_mode_changed;
     match plan.bar {
+        Some(r) if bar_use_gpu => {
+            let rad = (r.bottom - r.top).max(1) as f32 * 0.5;
+            place_and_paint_layered(hwnd, r, bar_paint, |h, rect| paint_bar_layered(h, rect, rad));
+        }
         Some(r) => place_and_paint(hwnd, r, bar_paint),
         None => show(hwnd, false),
     }
     match plan.pop {
+        Some(r) if pop_use_gpu => {
+            place_and_paint_layered(plan.pop_hwnd, r, pop_paint, |h, rect| paint_pop_layered(h, rect, pop_radius));
+        }
         Some(r) => place_and_paint(plan.pop_hwnd, r, pop_paint),
         None => show(plan.pop_hwnd, false),
     }
     match plan.tip {
+        Some(r) if tip_use_gpu => {
+            place_and_paint_layered(plan.tip_hwnd, r, tip_paint, |h, rect| paint_tip_layered(h, rect, tip_radius));
+        }
         Some(r) => place_and_paint(plan.tip_hwnd, r, tip_paint),
         None => show(plan.tip_hwnd, false),
     }
@@ -1635,44 +2073,111 @@ pub(super) fn sync_ui(hwnd: HWND, dirty: SyncDirty) {
     }
 }
 
+fn paint_glass_frame(c: &Canvas, px: &dyn Fn(i32) -> i32, pal: &Pal) {
+    c.glass_frame(
+        &c.size,
+        px(14),
+        (rgb(pal.glass_rim_top.0), pal.glass_rim_top.1),
+        (rgb(pal.glass_rim_bot.0), pal.glass_rim_bot.1),
+        (rgb(pal.glass_spec.0), pal.glass_spec.1),
+        (rgb(pal.glass_sheen.0), pal.glass_sheen.1),
+    );
+}
+
+fn paint_bar_contents(c: &Canvas, st: &mut State, look: &Look, pal: &Pal) {
+    let px = gdi::scale(st.owner);
+    let k = (px(96) as f32 / 96.0).max(1.0);
+    let pf = |v: f32| v * k;
+    let m = measure(st, &px, &IN_BAR, look, None);
+    let h = px(BAR_H);
+    let lay = layout(&px, &IN_BAR, h, px(6), m.badge_w, m.end_w, m.note_w, look);
+    let f = MeasureDc::ensure(st, &px, IN_BAR.font).bar;
+    let paint = Paint {
+        px: &px,
+        pf: &pf,
+        font: f,
+        hover: st.hover.map(|h| h.0),
+        pressed: st.pressed,
+        stats: st.stats,
+        menu: st.menu,
+        audio_menu: st.audio_menu,
+        files_menu: st.files_menu,
+        monitor_menu: st.monitor_menu,
+        more_menu: st.more_menu,
+        live: st.t > 0.9,
+        pal,
+    };
+    paint_parts(c, &lay, 0, h, &IN_BAR, look, &paint);
+    st.parts = lay.parts;
+}
+
+fn paint_bar_layered(hwnd: HWND, r: RECT, radius: f32) {
+    let look = look_bar();
+    with(|st| {
+        let pal = pal_full_bar();
+        let (w, h) = ((r.right - r.left).max(1), (r.bottom - r.top).max(1));
+        gdi::with_glass_canvas(w, h, |c| {
+            paint_bar_contents(c, st, &look, pal);
+            c.present_layered_glass(hwnd, r.left, r.top, radius, true);
+        });
+    });
+}
+
 pub(super) fn paint_bar_window(hwnd: HWND) {
     let look = look_bar();
     with(|st| {
         let px = gdi::scale(st.owner);
-        let k = (px(96) as f32 / 96.0).max(1.0);
-        let pf = |v: f32| v * k;
         let pal = pal_full_bar();
-        let (tint, tint_a) = if st.bar_glass && theme::transparency_enabled() {
+        let glass = st.bar_glass && theme::transparency_enabled();
+        let (tint, tint_a) = if glass {
             (pal.glass_tint, pal.glass_bar_a)
         } else {
             (pal.bar_bg, 1.0)
         };
         let c = Canvas::begin_glass(hwnd, rgb(tint), tint_a);
-        let m = measure(st, &px, &IN_BAR, &look, None);
-        let h = px(BAR_H);
-        let lay = layout(&px, &IN_BAR, h, px(6), m.badge_w, m.end_w, m.note_w, &look);
-        let f = MeasureDc::ensure(st, &px, IN_BAR.font).bar;
-        let paint = Paint {
-            px: &px,
-            pf: &pf,
-            font: f,
-            hover: st.hover.map(|h| h.0),
-            pressed: st.pressed,
-            stats: st.stats,
-            menu: st.menu,
-            audio_menu: st.audio_menu,
-            files_menu: st.files_menu,
-            monitor_menu: st.monitor_menu,
-            more_menu: st.more_menu,
-            live: st.t > 0.9,
-            pal,
-        };
-        paint_parts(&c, &lay, 0, h, &IN_BAR, &look, &paint);
-        st.parts = lay.parts;
+        if glass {
+            paint_glass_frame(&c, &px, pal);
+        }
+        paint_bar_contents(&c, st, &look, pal);
     });
 }
 
-pub(super) fn paint_pop_window(hwnd: HWND) {
+fn paint_pop_contents(c: &Canvas, st: &mut State, look: &Look, pal: &Pal) {
+    let px = gdi::scale(st.owner);
+    let fonts = MeasureDc::ensure(st, &px, IN_BAR.font).fonts();
+    st.sliders.clear();
+    st.mon_hits.clear();
+    let at = POINT { x: 0, y: 0 };
+    if is_cascade_active(st) {
+        paint_cascade(c, st, &px, fonts, look, pal);
+    } else if st.files_menu {
+        let r = c.size;
+        let mut hits = Vec::new();
+        paint_files_panel(c, &r, &px, fonts, st, look, pal, &mut hits);
+        st.mon_hits = hits;
+    } else if st.monitor_menu {
+        let m = cached_mon(st, &px, look, pal, MonPopupKind::Monitor);
+        let mut hits = Vec::new();
+        paint_mon_layout_with_fonts(c, &m, at, &px, fonts, st, pal, &mut hits);
+        st.mon_hits = hits;
+    } else if st.more_menu {
+        let m = cached_mon(st, &px, look, pal, MonPopupKind::More);
+        let mut hits = Vec::new();
+        paint_mon_layout_with_fonts(c, &m, at, &px, fonts, st, pal, &mut hits);
+        st.mon_hits = hits;
+    } else if st.stats && !look.rows.is_empty() {
+        let m = measure(st, &px, &IN_CAPTION, look, None);
+        let r = c.size;
+        paint_panel(c, &r, &px, fonts.regular, look, m.value_w, pal);
+    } else if look.no_display {
+        let m = cached_mon(st, &px, look, pal, MonPopupKind::NoDisplay);
+        let mut hits = Vec::new();
+        paint_mon_layout_with_fonts(c, &m, at, &px, fonts, st, pal, &mut hits);
+        st.mon_hits = hits;
+    }
+}
+
+fn pop_look() -> Look {
     let need_full = with(|st| {
         st.files_menu
             || st.monitor_menu
@@ -1682,57 +2187,101 @@ pub(super) fn paint_pop_window(hwnd: HWND) {
             || window::no_display()
     })
     .unwrap_or(true);
-    let look = if need_full { look() } else { look_bar() };
+    if need_full { look() } else { look_bar() }
+}
+
+pub(super) fn paint_pop_layered(hwnd: HWND, r: RECT, radius: f32) {
+    // Fast hover/animation path: when a cascading menu already has its cached item tree,
+    // skip `pop_look()` and `pic_screen_rect` and reuse the cached offscreen glass surface.
+    let use_cached_cascade = with(|st| {
+        is_cascade_active(st) && !st.cascade.cached_items.is_empty() && !st.cascade.local_cards.is_empty()
+    })
+    .unwrap_or(false);
+    if use_cached_cascade {
+        with(|st| {
+            let px = gdi::scale(st.owner);
+            let fonts = MeasureDc::ensure(st, &px, IN_BAR.font).fonts();
+            let pal = pal_popup(st.full);
+            let (w, h) = ((r.right - r.left).max(1), (r.bottom - r.top).max(1));
+            gdi::with_glass_canvas(w, h, |c| {
+                paint_cascade_cached(c, st, &px, fonts, pal);
+                let mut shapes = [(RECT::default(), 0.0f32); MAX_CASCADE_DEPTH];
+                let n = st.cascade.local_cards.len().min(MAX_CASCADE_DEPTH);
+                for (dst, &cr) in shapes.iter_mut().zip(st.cascade.local_cards.iter()).take(n) {
+                    *dst = (cr, radius);
+                }
+                c.present_layered_glass_rects(
+                    hwnd,
+                    r.left,
+                    r.top,
+                    &shapes[..n],
+                    &st.cascade.local_bridges,
+                    true,
+                );
+            });
+        });
+        return;
+    }
+    let look = pop_look();
+    with(|st| {
+        prune_mon_closing(st, &look);
+        let pal = pal_popup(look.full);
+        let (w, h) = ((r.right - r.left).max(1), (r.bottom - r.top).max(1));
+        gdi::with_glass_canvas(w, h, |c| {
+            paint_pop_contents(c, st, &look, pal);
+            if is_cascade_active(st) && !st.cascade.local_cards.is_empty() {
+                let mut shapes = [(RECT::default(), 0.0f32); MAX_CASCADE_DEPTH];
+                let n = st.cascade.local_cards.len().min(MAX_CASCADE_DEPTH);
+                for (dst, &cr) in shapes.iter_mut().zip(st.cascade.local_cards.iter()).take(n) {
+                    *dst = (cr, radius);
+                }
+                c.present_layered_glass_rects(
+                    hwnd,
+                    r.left,
+                    r.top,
+                    &shapes[..n],
+                    &st.cascade.local_bridges,
+                    true,
+                );
+            } else {
+                let full = [(c.size, radius)];
+                c.present_layered_glass_rects(hwnd, r.left, r.top, &full, &[], true);
+            }
+        });
+    });
+}
+
+pub(super) fn paint_pop_window(hwnd: HWND) {
+    let look = pop_look();
     with(|st| {
         prune_mon_closing(st, &look);
         let px = gdi::scale(st.owner);
         let pal = pal_popup(look.full);
-        let (tint, tint_a) = if st.pop_glass && theme::transparency_enabled() {
+        let glass = st.pop_glass && theme::transparency_enabled();
+        let (tint, tint_a) = if glass {
             (pal.glass_tint, pal.glass_pop_a)
         } else {
             (pal.pop_bg, 1.0)
         };
         let c = Canvas::begin_glass(hwnd, rgb(tint), tint_a);
-        let fonts = MeasureDc::ensure(st, &px, IN_BAR.font).fonts();
-        st.chips.clear();
-        st.sliders.clear();
-        st.mon_hits.clear();
-        let at = POINT { x: 0, y: 0 };
-        if st.menu {
-            let m = cached_menu(st, &px, &look, false);
-            let (chips, sliders) = paint_menu(&c, &m, at, &px, fonts.regular, st, pal);
-            st.chips = chips;
-            st.sliders = sliders;
-        } else if st.audio_menu {
-            let m = cached_menu(st, &px, &look, true);
-            let (chips, sliders) = paint_menu(&c, &m, at, &px, fonts.regular, st, pal);
-            st.chips = chips;
-            st.sliders = sliders;
-        } else if st.files_menu {
-            let r = c.size;
-            let mut hits = Vec::new();
-            paint_files_panel(&c, &r, &px, fonts, st, &look, pal, &mut hits);
-            st.mon_hits = hits;
-        } else if st.monitor_menu {
-            let m = cached_mon(st, &px, &look, pal, MonPopupKind::Monitor);
-            let mut hits = Vec::new();
-            paint_mon_layout_with_fonts(&c, &m, at, &px, fonts, st, pal, &mut hits);
-            st.mon_hits = hits;
-        } else if st.more_menu {
-            let m = cached_mon(st, &px, &look, pal, MonPopupKind::More);
-            let mut hits = Vec::new();
-            paint_mon_layout_with_fonts(&c, &m, at, &px, fonts, st, pal, &mut hits);
-            st.mon_hits = hits;
-        } else if st.stats && !look.rows.is_empty() {
-            let m = measure(st, &px, &IN_CAPTION, &look, None);
-            let r = c.size;
-            paint_panel(&c, &r, &px, fonts.regular, &look, m.value_w, pal);
-        } else if look.no_display {
-            let m = cached_mon(st, &px, &look, pal, MonPopupKind::NoDisplay);
-            let mut hits = Vec::new();
-            paint_mon_layout_with_fonts(&c, &m, at, &px, fonts, st, pal, &mut hits);
-            st.mon_hits = hits;
+        if glass {
+            paint_glass_frame(&c, &px, pal);
         }
+        paint_pop_contents(&c, st, &look, pal);
+    });
+}
+
+fn paint_tip_layered(hwnd: HWND, r: RECT, radius: f32) {
+    with(|st| {
+        let px = gdi::scale(st.owner);
+        let pal = pal_popup(st.full);
+        let (w, h) = ((r.right - r.left).max(1), (r.bottom - r.top).max(1));
+        let f = MeasureDc::ensure(st, &px, IN_BAR.font).regular;
+        gdi::with_glass_canvas(w, h, |c| {
+            let sz = c.size;
+            paint_tip(c, &sz, &px, f, &st.tip_text, pal);
+            c.present_layered_glass(hwnd, r.left, r.top, radius, false);
+        });
     });
 }
 
@@ -1740,12 +2289,16 @@ pub(super) fn paint_tip_window(hwnd: HWND) {
     with(|st| {
         let px = gdi::scale(st.owner);
         let pal = pal_popup(st.full);
-        let (tint, tint_a) = if st.tip_glass && theme::transparency_enabled() {
+        let glass = st.tip_glass && theme::transparency_enabled();
+        let (tint, tint_a) = if glass {
             (pal.glass_tint, pal.glass_bar_a)
         } else {
             (pal.pop_bg, 1.0)
         };
         let c = Canvas::begin_glass(hwnd, rgb(tint), tint_a);
+        if glass {
+            paint_glass_frame(&c, &px, pal);
+        }
         let f = MeasureDc::ensure(st, &px, IN_BAR.font).regular;
         let r = c.size;
         paint_tip(&c, &r, &px, f, &st.tip_text, pal);
