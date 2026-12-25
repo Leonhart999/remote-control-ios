@@ -129,6 +129,10 @@ unsafe impl Sync for RcCallbacks {}
 struct CCallback(RwLock<RcCallbacks>);
 
 impl CCallback {
+    fn new(callbacks: RcCallbacks) -> Self {
+        Self(RwLock::new(callbacks))
+    }
+
     fn current(&self) -> RcCallbacks {
         *self.0.read().unwrap_or_else(|e| e.into_inner())
     }
@@ -481,16 +485,19 @@ pub unsafe extern "C" fn rc_init(
         let _init_guard = init_lock().lock().unwrap_or_else(|e| e.into_inner());
         let existing = engine_slot().lock().unwrap_or_else(|e| e.into_inner()).clone();
         if let Some((eng, cb)) = existing {
-            drop(_init_guard);
             cb.replace(callbacks);
+            drop(_init_guard);
             eng.refresh_devices();
             return out("");
         }
-        let cb = Arc::new(CCallback(RwLock::new(callbacks)));
+        let cb = Arc::new(CCallback::new(callbacks));
         match Engine::start_deferred(dir, name, cb.clone(), false) {
             Ok((eng, notices)) => {
                 let eng = Arc::new(eng);
-                *engine_slot().lock().unwrap_or_else(|e| e.into_inner()) = Some((eng.clone(), cb));
+                {
+                    let mut slot = engine_slot().lock().unwrap_or_else(|e| e.into_inner());
+                    *slot = Some((eng.clone(), cb));
+                }
                 drop(_init_guard);
                 for msg in notices {
                     eng.emit_notice(&msg);

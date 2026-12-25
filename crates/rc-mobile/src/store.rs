@@ -125,17 +125,38 @@ struct StoreDisk {
     writing: Mutex<()>,
 }
 
+fn create_new_file(path: &Path, owner_only: bool) -> std::io::Result<File> {
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    if owner_only {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    #[cfg(not(unix))]
+    let _ = owner_only;
+    opts.open(path)
+}
+
 // Callers serialize writes to a given name, including recovery of a stale temporary file.
-fn write_file_atomic(dir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
+fn write_file_atomic_inner(dir: &Path, name: &str, bytes: &[u8], owner_only: bool) -> Result<()> {
     let tmp = dir.join(format!("{name}.tmp"));
-    let mut file = match File::create_new(&tmp) {
+    let mut file = match create_new_file(&tmp, owner_only) {
         Err(err) if err.kind() == ErrorKind::AlreadyExists => {
             fs::remove_file(&tmp)?;
-            File::create_new(&tmp)?
+            create_new_file(&tmp, owner_only)?
         }
         result => result?,
     };
-    let written = file.write_all(bytes).and_then(|_| file.sync_all());
+    let written = (|| -> std::io::Result<()> {
+        #[cfg(unix)]
+        if owner_only {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+        }
+        file.write_all(bytes)?;
+        file.sync_all()
+    })();
     drop(file);
     if let Err(err) = written.and_then(|_| fs::rename(&tmp, dir.join(name))) {
         fs::remove_file(&tmp)
@@ -145,6 +166,14 @@ fn write_file_atomic(dir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
     #[cfg(unix)]
     File::open(dir)?.sync_all()?;
     Ok(())
+}
+
+fn write_file_atomic(dir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
+    write_file_atomic_inner(dir, name, bytes, false)
+}
+
+fn write_file_atomic_secret(dir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
+    write_file_atomic_inner(dir, name, bytes, true)
 }
 
 impl Store {
@@ -162,6 +191,11 @@ impl Store {
         let key_path = dir.join("device.key");
         let key = match std::fs::read(&key_path) {
             Ok(bytes) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600));
+                }
                 let arr: [u8; 32] = bytes
                     .as_slice()
                     .try_into()
@@ -170,7 +204,7 @@ impl Store {
             }
             Err(err) if err.kind() == ErrorKind::NotFound => {
                 let k = SecretKey::generate();
-                write_file_atomic(dir, "device.key", &k.to_bytes())
+                write_file_atomic_secret(dir, "device.key", &k.to_bytes())
                     .with_context(|| format!("write {}", key_path.display()))?;
                 k
             }
@@ -772,6 +806,11 @@ mod tests {
         let (key, _) = Store::load(&dir).unwrap();
         assert!(!tmp.exists());
         assert_eq!(fs::read(&key_path).unwrap(), key.to_bytes());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&key_path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
         assert_eq!(Store::load(&dir).unwrap().0.public(), key.public());
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -780,9 +819,27 @@ mod tests {
     fn failed_device_key_rename_cleans_up_tmp() {
         let dir = std::env::temp_dir().join(format!("rc-key-{}", SecretKey::generate().public()));
         fs::create_dir_all(dir.join("device.key")).unwrap();
-        assert!(write_file_atomic(&dir, "device.key", &[0; 32]).is_err());
+        assert!(write_file_atomic_secret(&dir, "device.key", &[0; 32]).is_err());
         assert!(!dir.join("device.key.tmp").exists());
         assert!(dir.join("device.key").is_dir());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn existing_device_key_permissions_are_tightened_on_load() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("rc-key-perm-{}", SecretKey::generate().public()));
+        fs::create_dir_all(&dir).unwrap();
+        let original = SecretKey::generate();
+        let key_path = dir.join("device.key");
+        fs::write(&key_path, original.to_bytes()).unwrap();
+        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(fs::metadata(&key_path).unwrap().permissions().mode() & 0o777, 0o644);
+
+        let (loaded, _) = Store::load(&dir).unwrap();
+        assert_eq!(loaded.public(), original.public());
+        assert_eq!(fs::metadata(&key_path).unwrap().permissions().mode() & 0o777, 0o600);
         fs::remove_dir_all(&dir).unwrap();
     }
 

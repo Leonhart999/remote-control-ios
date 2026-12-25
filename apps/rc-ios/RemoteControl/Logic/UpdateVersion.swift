@@ -95,7 +95,7 @@ enum AppUpdateParser {
             let version = String(release.tagName.dropFirst(5))
             guard compareVersions(version, currentVersion) > 0,
                   let rawURL = release.htmlURL, let url = URL(string: rawURL),
-                  url.scheme == "https", url.host != nil else { continue }
+                  url.scheme?.lowercased() == "https", url.host?.lowercased() == "github.com" else { continue }
             let candidate = AppReleaseInfo(tag: release.tagName, version: version,
                                            notes: release.body ?? "", htmlURL: url)
             latest = preferredRelease(latest, candidate)

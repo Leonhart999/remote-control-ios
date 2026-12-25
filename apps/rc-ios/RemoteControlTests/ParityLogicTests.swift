@@ -54,12 +54,19 @@ final class ParityLogicTests: XCTestCase {
             release("ios-v2.0", draft: true), release("v3"), release("ios-v0.9"),
             release("ios-v0.10"), release("ios-v0.8"), release("ios-v99..1"),
             release("ios-v4.0", url: "/releases/relative"),
+            release("ios-v5.0", url: "https://evil.example/releases/tag/ios-v5.0"),
+            release("ios-v5.1", url: "https://evilgithub.com/releases/tag/ios-v5.1"),
+            release("ios-v5.2", url: "https://github.com.evil.example/releases/tag/ios-v5.2"),
         ])
         let selected = try XCTUnwrap(AppUpdateParser.latestIOSRelease(from: data, currentVersion: "0.8").get())
         XCTAssertEqual(selected.tag, "ios-v0.10")
         XCTAssertEqual(selected.version, "0.10")
         XCTAssertEqual(selected.notes, "Notes")
         XCTAssertEqual(selected.htmlURL.absoluteString, "https://github.com/example/releases/tag/ios-v0.10")
+        let mixedCase = try JSONSerialization.data(withJSONObject: [
+            release("ios-v0.11", url: "HTTPS://GitHub.com/example/releases/tag/ios-v0.11"),
+        ])
+        XCTAssertEqual(try AppUpdateParser.latestIOSRelease(from: mixedCase, currentVersion: "0.10").get()?.tag, "ios-v0.11")
         XCTAssertNil(try AppUpdateParser.latestIOSRelease(from: data, currentVersion: "v0.10.0").get())
         XCTAssertNil(try AppUpdateParser.latestIOSRelease(from: data, currentVersion: "ios-v0.10.0").get())
         XCTAssertNil(try AppUpdateParser.latestIOSRelease(from: data, currentVersion: "0.11").get())

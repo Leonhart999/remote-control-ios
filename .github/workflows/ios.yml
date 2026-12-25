@@ -41,6 +41,7 @@ jobs:
     env:
       RUSTUP_TOOLCHAIN: 1.100.1
       XCODEGEN_VERSION: 2.42.0
+      XCODEGEN_SHA256: a760b4bf97460341316a2c00d8c87b2946c6c2729eb57e9a72abb3ef7bc0ef82
     steps:
       - uses: actions/checkout@v4
 
@@ -112,6 +113,7 @@ jobs:
         run: |
           curl --fail --location --retry 3 -o "$RUNNER_TEMP/xcodegen.zip" \
             "https://github.com/yonaskolb/XcodeGen/releases/download/$XCODEGEN_VERSION/xcodegen.zip"
+          echo "$XCODEGEN_SHA256  $RUNNER_TEMP/xcodegen.zip" | shasum -a 256 -c -
           unzip -q "$RUNNER_TEMP/xcodegen.zip" -d "$RUNNER_TEMP"
           cd apps/rc-ios
           "$RUNNER_TEMP/xcodegen/bin/xcodegen" generate

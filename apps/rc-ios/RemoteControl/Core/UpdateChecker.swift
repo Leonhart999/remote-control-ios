@@ -1,11 +1,15 @@
 import Foundation
 
 enum UpdateChecker {
+    private static let maxPages = 10
+
     static func check(currentVersion: String) async -> AppUpdatePhase {
         var next = URL(string: "https://api.github.com/repos/Peteroooooooo/remote-control/releases?per_page=100")
         var latest: AppReleaseInfo?
+        var pages = 0
         do {
-            while let url = next {
+            while let url = next, pages < maxPages {
+                pages += 1
                 var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
                 request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
                 request.setValue("RemoteControl-iOS", forHTTPHeaderField: "User-Agent")
@@ -32,7 +36,7 @@ enum UpdateChecker {
         guard let link = linkHeader?.split(separator: ",").first(where: { $0.contains("rel=\"next\"") }),
               let start = link.firstIndex(of: "<"), let end = link.firstIndex(of: ">"), start < end,
               let url = URL(string: String(link[link.index(after: start)..<end])),
-              url.scheme == "https", url.host == "api.github.com" else { return nil }
+              url.scheme?.lowercased() == "https", url.host?.lowercased() == "api.github.com" else { return nil }
         return url
     }
 }
