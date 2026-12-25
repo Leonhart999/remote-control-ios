@@ -1619,6 +1619,7 @@ pub(crate) fn request_timeout(req: &str, default: Duration) -> Duration {
         }
         #[cfg(all(win_mac_desktop, target_os = "macos"))]
         "privacy-recover-local" => 30,
+        "easytier-room" | "easytier-save" => 5,
         "admin-trigger-update" => 200,
         "admin-check-update" | "admin-get-config" | "admin-set-config" | "prepare-update" => 30,
         "code" | "batch-code" | "batch-code-reuse" | "batch-revoke" | "revoke" |
@@ -1627,6 +1628,16 @@ pub(crate) fn request_timeout(req: &str, default: Duration) -> Duration {
         _ => 0,
     };
     default.max(Duration::from_secs(seconds))
+}
+
+#[cfg(test)]
+#[test]
+fn plugin_easytier_room_ipc_deadlines_are_scoped_to_room_requests() {
+    let default = Duration::from_secs(1);
+    for line in ["easytier-room", "easytier-room\tqr", "easytier-save\t{}"] {
+        assert_eq!(request_timeout(line, default), Duration::from_secs(5));
+    }
+    assert_eq!(request_timeout("easytier-remove", default), default);
 }
 
 /// One request to the running node: the service's, else the one in this

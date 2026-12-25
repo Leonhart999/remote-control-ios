@@ -60,6 +60,31 @@ const SUDOVDA_REPO_URL: &str = "https://github.com/SudoMaker/SudoVDA";
 #[cfg(windows)]
 const VIGEMBUS_REPO_URL: &str = crate::gamepad::VIGEMBUS_REPO_URL;
 
+type RoomRx<T> = std::sync::mpsc::Receiver<anyhow::Result<T>>;
+
+enum RoomJob {
+    Load(RoomRx<crate::plugin_easytier::RoomSummary>),
+    Save { previous: bool, result: RoomRx<()> },
+    Qr(RoomRx<Option<qr::QrCode>>),
+}
+
+fn room_worker<T: Send + 'static>(
+    ctx: &egui::Context,
+    work: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
+) -> RoomRx<T> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let repaint = ctx.clone();
+    let sender = tx.clone();
+    if let Err(e) = std::thread::Builder::new().name("easytier-room".into()).spawn(move || {
+        let _ = sender.send(work());
+        repaint.request_repaint();
+    }) {
+        let _ = tx.send(Err(e.into()));
+        ctx.request_repaint();
+    }
+    rx
+}
+
 pub(super) struct RoomEditor {
     id: iroh::EndpointId,
     service: bool,
@@ -69,6 +94,7 @@ pub(super) struct RoomEditor {
     has_secret: bool,
     new_secret: String,
     load_error: Option<String>,
+    job: Option<RoomJob>,
     public_peers: Vec<bool>,
     custom_peers: String,
     custom_peers_error: Option<String>,
@@ -89,8 +115,92 @@ impl Drop for RoomEditor {
 }
 
 impl RoomEditor {
+    fn new(id: iroh::EndpointId, service: bool, preview: bool) -> Self {
+        let peers = crate::plugin_easytier::Room::default().peers;
+        let (public_peers, custom_peers) = RoomEditor::split_peers(&peers);
+        Self {
+            id,
+            service,
+            enabled: preview,
+            room_name: if preview { "my-home-room".into() } else { String::new() },
+            peers,
+            has_secret: preview,
+            new_secret: String::new(),
+            load_error: None,
+            job: None,
+            public_peers,
+            custom_peers,
+            custom_peers_error: None,
+            qr: None,
+            expanded: false,
+            info_open: false,
+            advanced_open: false,
+            was_installing: false,
+            dirty: false,
+            pending_save_at: None,
+            preview: PreviewSim::NotInstalled,
+        }
+    }
+
     pub(super) fn clear_qr(&mut self) {
         self.qr = None;
+        if matches!(self.job, Some(RoomJob::Qr(_))) {
+            self.job = None;
+        }
+    }
+
+    fn load(&mut self, ctx: &egui::Context, b: Backend) {
+        self.job = Some(RoomJob::Load(room_worker(ctx, move || {
+            serde_json::from_str(&b.request("easytier-room")?)
+                .map_err(|_| anyhow::anyhow!("房间设置无效"))
+        })));
+    }
+
+    fn poll(&mut self) -> Option<String> {
+        fn ready<T>(rx: &RoomRx<T>) -> Option<anyhow::Result<T>> {
+            match rx.try_recv() {
+                Ok(r) => Some(r),
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                Err(e) => Some(Err(e.into())),
+            }
+        }
+
+        let mut error = None;
+        match self.job.as_ref()? {
+            RoomJob::Load(rx) => match ready(rx)? {
+                Ok(room) => {
+                    self.has_secret = room.has_secret;
+                    if !self.dirty {
+                        self.enabled = room.enabled;
+                        self.room_name = room.room_name;
+                        self.peers = room.peers;
+                        (self.public_peers, self.custom_peers) = Self::split_peers(&self.peers);
+                    }
+                    self.load_error = None;
+                }
+                Err(e) => self.load_error = Some(e.to_string()),
+            },
+            RoomJob::Save { previous, result } => match ready(result)? {
+                Ok(()) => {
+                    self.has_secret |= !self.new_secret.is_empty();
+                    crate::plugin_easytier::wipe_string(&mut self.new_secret);
+                    self.load_error = None;
+                    self.dirty = false;
+                    self.qr = None;
+                    self.pending_save_at = Some(Instant::now());
+                }
+                Err(e) => {
+                    self.enabled = *previous;
+                    error = Some(e.to_string());
+                }
+            },
+            RoomJob::Qr(rx) => match ready(rx)? {
+                Ok(qr) => self.qr = qr,
+                Err(e) => error = Some(e.to_string()),
+            },
+        }
+        self.job = None;
+        error
     }
 
     fn has_effective_secret(&self) -> bool {
@@ -585,6 +695,47 @@ fn easytier_phase(status: &str) -> InstallPhase {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn plugin_easytier_room_worker_leaves_ui_free_while_request_waits() {
+    let (release, gate) = std::sync::mpsc::channel();
+    let wait = Duration::from_secs(5);
+    let result = room_worker(&egui::Context::default(), move || {
+        gate.recv_timeout(wait)?;
+        Ok(std::thread::current().id())
+    });
+    assert!(matches!(result.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
+    release.send(()).unwrap();
+    assert_ne!(result.recv_timeout(wait).unwrap().unwrap(), std::thread::current().id());
+}
+
+#[cfg(test)]
+#[test]
+fn plugin_easytier_failed_load_allows_replacement_and_drops_hidden_qr() {
+    use std::sync::mpsc::channel;
+    assert!(easytier_phase(crate::plugin_easytier::ROOM_READ_FAILED) == InstallPhase::Installed);
+    assert!(easytier_phase("插件不可用：校验失败") == InstallPhase::Unavailable);
+    let mut e = RoomEditor::new(iroh::SecretKey::generate().public(), false, false);
+    let (tx, rx) = channel();
+    e.job = Some(RoomJob::Load(rx));
+    tx.send(Err(anyhow::anyhow!("test read error"))).unwrap();
+    assert!(e.poll().is_none() && e.job.is_none() && e.load_error.is_some());
+    e.room_name = "test-room".into();
+    e.new_secret = "test-replacement".into();
+    e.sync_peers();
+    assert!(e.has_effective_secret() && !e.peers.is_empty());
+    let save: crate::plugin_easytier::RoomSave = serde_json::from_str(&e.build_save_json().unwrap()).unwrap();
+    assert_eq!(save.new_secret.as_deref(), Some("test-replacement"));
+    let (tx, rx) = channel();
+    e.job = Some(RoomJob::Save { previous: false, result: rx });
+    tx.send(Ok(())).unwrap();
+    assert!(e.poll().is_none() && e.load_error.is_none() && e.has_secret && e.new_secret.is_empty());
+    let (tx, rx) = channel();
+    e.job = Some(RoomJob::Qr(rx));
+    e.clear_qr();
+    assert!(tx.send(Ok(qr::QrCode::encode("test-only"))).is_err() && e.qr.is_none());
+}
+
 fn easytier_status_badge(status: &str, available: bool, c: &Pal) -> (&'static str, Color32, Color32) {
     if !available || status == "无 IPv4 监听端口" {
         return (tr("未就绪", "Unavailable"), c.fill, c.text2);
@@ -677,6 +828,7 @@ impl App {
             let intro = tr("异地组网与跨网设备发现", "Mesh networking & cross-network device discovery");
 
             let Some(id) = snap.easytier_available.then(|| snap.me.parse().ok()).flatten() else {
+                self.easytier = None;
                 let (badge_text, badge_bg, badge_fg) = easytier_status_badge(&snap.easytier, false, &c);
                 Item::new(Lead::Icon(ic::GLOBE), "EasyTier")
                     .title_badge(badge_text, badge_bg, badge_fg)
@@ -687,70 +839,20 @@ impl App {
             };
 
             if self.easytier.as_ref().is_none_or(|e| e.id != id || e.service != snap.service) {
-                let loaded = if super::backend::PREVIEW {
-                    Ok(crate::plugin_easytier::RoomSummary {
-                        enabled: true,
-                        room_name: "my-home-room".into(),
-                        peers: crate::plugin_easytier::Room::default().peers,
-                        has_secret: true,
-                    })
-                } else {
-                    self.b
-                        .request("easytier-room")
-                        .and_then(|raw| {
-                            serde_json::from_str::<crate::plugin_easytier::RoomSummary>(&raw)
-                                .map_err(|_| anyhow::anyhow!("房间设置无效"))
-                        })
-                };
-                let (summary, load_error) = match loaded {
-                    Ok(summary) => (summary, None),
-                    Err(e) => (
-                        crate::plugin_easytier::RoomSummary {
-                            enabled: false,
-                            room_name: String::new(),
-                            peers: Vec::new(),
-                            has_secret: false,
-                        },
-                        Some(e.to_string()),
-                    ),
-                };
-                let (public_peers, custom_peers) = RoomEditor::split_peers(&summary.peers);
-                self.easytier = Some(RoomEditor {
-                    id,
-                    service: snap.service,
-                    enabled: summary.enabled,
-                    room_name: summary.room_name,
-                    peers: summary.peers,
-                    has_secret: summary.has_secret,
-                    new_secret: String::new(),
-                    load_error,
-                    public_peers,
-                    custom_peers,
-                    custom_peers_error: None,
-                    qr: None,
-                    expanded: false,
-                    info_open: false,
-                    advanced_open: false,
-                    was_installing: false,
-                    dirty: false,
-                    pending_save_at: None,
-                    preview: PreviewSim::NotInstalled,
-                });
+                let preview = super::backend::PREVIEW;
+                let mut editor = RoomEditor::new(id, snap.service, preview);
+                if !preview {
+                    editor.load(ui.ctx(), self.b.clone());
+                }
+                self.easytier = Some(editor);
             }
 
             let editor = self.easytier.as_mut().unwrap();
-            if let Some(err) = editor.load_error.clone() {
-                Item::new(Lead::Icon(ic::GLOBE), "EasyTier")
-                    .title_badge(tr("异常", "Error"), c.red_tint, c.danger)
-                    .desc(&err)
-                    .first(true)
-                    .right_width(88.0)
-                    .show(ui, |ui| {
-                        if Btn::new(tr("重试", "Retry")).height(30.0).show(ui).clicked() {
-                            retry_load = true;
-                        }
-                    });
-                return;
+            if let Some(err) = editor.poll() {
+                toast_msg = Some((Tone::Err, err));
+            }
+            if editor.job.is_some() {
+                ui.disable();
             }
 
             let (phase, status_text) = if super::backend::PREVIEW {
@@ -763,7 +865,7 @@ impl App {
                 editor.was_installing = p == InstallPhase::Installing;
                 // 若后台拒绝了启用（如节点地址校验失败），超时后将开关回正为实际停用态。
                 if snap.easytier == "已安装，未启用" {
-                    if editor.enabled && !editor.dirty {
+                    if editor.enabled && !editor.dirty && editor.job.is_none() {
                         let wait = editor.pending_save_at.map_or(Duration::ZERO, |t| {
                             Duration::from_millis(1500).saturating_sub(t.elapsed())
                         });
@@ -783,7 +885,7 @@ impl App {
             if phase != InstallPhase::Installed {
                 editor.expanded = false;
                 editor.advanced_open = false;
-                editor.qr = None;
+                editor.clear_qr();
             }
 
             let (badge, desc, right_w) = match phase {
@@ -860,6 +962,21 @@ impl App {
             });
             if info_resp.is_some_and(|r| r.clicked()) {
                 editor.info_open = !editor.info_open;
+            }
+
+            if phase == InstallPhase::Installed
+                && (editor.load_error.is_some() || status_text == crate::plugin_easytier::ROOM_READ_FAILED)
+            {
+                ui.horizontal_wrapped(|ui| {
+                    let msg = editor.load_error.as_deref().unwrap_or(tr(
+                        "请重试读取设置，或填写新的房间名和密码后保存。",
+                        "Retry loading the settings, or save a new room name and password.",
+                    ));
+                    ui.colored_label(c.danger, msg);
+                    if Btn::new(tr("重试", "Retry")).height(28.0).show(ui).clicked() {
+                        retry_load = true;
+                    }
+                });
             }
 
             reveal(ui, Id::new("et-help"), editor.info_open, 0.0, |ui| {
@@ -1172,8 +1289,8 @@ impl App {
             });
         });
 
-        if retry_load {
-            self.easytier = None;
+        if retry_load && let Some(editor) = self.easytier.as_mut() {
+            editor.load(ui.ctx(), self.b.clone());
         }
         if install_plugin {
             self.b.act("easytier-install");
@@ -1181,45 +1298,29 @@ impl App {
         if remove_plugin {
             self.b.act("easytier-remove");
         }
-        if let Some((prev_enabled, mut json)) = save_req {
+        if let Some((previous, mut json)) = save_req {
             if super::backend::PREVIEW {
                 self.b.preview_only();
-            } else {
+            } else if let Some(editor) = self.easytier.as_mut() {
+                let b = self.b.clone();
                 let mut line = format!("easytier-save\t{json}");
-                let res = self.b.request(&line);
-                crate::plugin_easytier::wipe_string(&mut line);
-                crate::plugin_easytier::wipe_string(&mut json);
-                match res {
-                    Ok(_) => {
-                        if let Some(editor) = self.easytier.as_mut() {
-                            if !editor.new_secret.is_empty() {
-                                editor.has_secret = true;
-                                crate::plugin_easytier::wipe_string(&mut editor.new_secret);
-                            }
-                            editor.dirty = false;
-                            editor.qr = None;
-                            editor.pending_save_at = Some(Instant::now());
-                        }
-                    }
-                    Err(e) => {
-                        if let Some(editor) = self.easytier.as_mut() {
-                            editor.enabled = prev_enabled;
-                        }
-                        toast_msg = Some((Tone::Err, e.to_string()));
-                    }
-                }
+                let result = room_worker(ui.ctx(), move || {
+                    let r = b.request(&line);
+                    crate::plugin_easytier::wipe_string(&mut line);
+                    r.map(|_| ())
+                });
+                editor.job = Some(RoomJob::Save { previous, result });
             }
+            crate::plugin_easytier::wipe_string(&mut json);
         }
-        if fetch_qr {
-            match self.b.request("easytier-room\tqr") {
-                Ok(mut code) => {
-                    if let Some(editor) = self.easytier.as_mut() {
-                        editor.qr = qr::QrCode::encode(&code);
-                    }
-                    crate::plugin_easytier::wipe_string(&mut code);
-                }
-                Err(e) => toast_msg = Some((Tone::Err, e.to_string())),
-            }
+        if fetch_qr && let Some(editor) = self.easytier.as_mut() {
+            let b = self.b.clone();
+            editor.job = Some(RoomJob::Qr(room_worker(ui.ctx(), move || {
+                let mut code = b.request("easytier-room\tqr")?;
+                let qr = qr::QrCode::encode(&code);
+                crate::plugin_easytier::wipe_string(&mut code);
+                Ok(qr)
+            })));
         }
         if open_repo && let Err(e) = crate::doctor::open_shell_target(EASYTIER_PLUGIN_REPO_URL) {
             self.toast(Tone::Warn, format!("{e:#}"));

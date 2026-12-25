@@ -1009,6 +1009,7 @@ impl App {
         if self.page != page {
             if page != Page::Devices {
                 self.renaming = None;
+                self.group_edit = None;
             }
             if page != Page::Plugins
                 && let Some(e) = &mut self.easytier

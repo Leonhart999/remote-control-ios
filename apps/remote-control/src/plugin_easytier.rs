@@ -60,6 +60,7 @@ const EXE: &str = "rc-easytier.exe";
 #[cfg(unix)]
 const EXE: &str = "rc-easytier";
 const PIN: &str = "verified.json";
+pub(crate) const ROOM_READ_FAILED: &str = "已安装，房间设置读取失败";
 // Protected DACL: SYSTEM and Administrators full control, Built-in Users read-only.
 #[cfg(windows)]
 const PRIVILEGED_DIR_SDDL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FRFX;;;BU)";
@@ -620,7 +621,8 @@ impl Room {
         }
         #[cfg(target_os = "linux")]
         {
-            rt.block_on(linux_secret_service::get(me))
+            rt.block_on(async { timeout(Duration::from_secs(5), linux_secret_service::get(me)).await })
+                .context("读取系统密钥环超时")?
         }
     }
     fn write_protected(
@@ -648,7 +650,8 @@ impl Room {
         }
         #[cfg(target_os = "linux")]
         {
-            rt.block_on(linux_secret_service::set(me, plain))
+            rt.block_on(async { timeout(Duration::from_secs(5), linux_secret_service::set(me, plain)).await })
+                .context("写入系统密钥环超时")?
         }
     }
     fn write_secure_no_cleanup(
@@ -1330,6 +1333,10 @@ impl Plugin {
         let mut room = Room::read_secure(&self.rt, &dir, self.privileged, self.me)?;
         let summary = room.summary();
         room.wipe();
+        let mut s = self.state.lock().unwrap();
+        if s.status == ROOM_READ_FAILED {
+            self.restart(&mut s);
+        }
         Ok(summary)
     }
     pub fn room_qr_code(&self) -> Result<String> {
@@ -1357,7 +1364,7 @@ impl Plugin {
                         if !save.enabled {
                             let mut s = self.state.lock().unwrap();
                             Self::retire(&mut s, &self.peers_tx);
-                            s.status = "已停用".into();
+                            s.status = if dir.join(EXE).is_file() { ROOM_READ_FAILED } else { "未安装" }.into();
                         }
                         return Err(e);
                     }
@@ -1473,10 +1480,12 @@ async fn run(
     }
     let rt = tokio::runtime::Handle::current();
     let dir_for_read = dir.to_owned();
-    let mut room = tokio::task::spawn_blocking(move || {
+    let mut room = match tokio::task::spawn_blocking(move || {
         Room::read_secure(&rt, &dir_for_read, privileged, me)
-    })
-    .await??;
+    }).await? {
+        Ok(room) => room,
+        Err(_) => return Ok(ROOM_READ_FAILED),
+    };
     if !room.enabled {
         room.wipe();
         return Ok("已安装，未启用");
@@ -1900,6 +1909,14 @@ mod tests {
         // 4. Corrupt ciphertext can be recovered by supplying a fresh new_secret.
         fs::write(secret_path(&root, id), b"corrupt-bytes").unwrap();
         assert!(plugin.room_summary().is_err());
+        fs::write(root.join(EXE), b"inert test fixture").unwrap();
+        plugin.sync(Some(38100), false, true);
+        timeout(Duration::from_secs(5), async {
+            while plugin.state.lock().unwrap().tx.is_some() {
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
+        assert_eq!(plugin.status(), ROOM_READ_FAILED);
         plugin
             .configure(RoomSave {
                 enabled: false,

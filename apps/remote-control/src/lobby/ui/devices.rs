@@ -963,7 +963,113 @@ enum PillEditOutcome {
     Cancel,
 }
 
-fn pill_inline_input(ui: &mut egui::Ui, id: Id, rect: Rect, text: &mut String, hint: &str) -> PillEditOutcome {
+const PILL_H: f32 = 30.0;
+const PILL_GAP: f32 = 8.0;
+const PILL_EDIT_W: f32 = 128.0;
+
+struct GroupPills {
+    visible: Vec<(Arc<egui::Galley>, f32)>,
+    more: Option<(Arc<egui::Galley>, bool)>,
+    trailing_editor: bool,
+}
+
+fn group_pills(ui: &egui::Ui, groups: &[String], active: Option<&str>, edit: Option<&GroupEdit>, width: f32) -> GroupPills {
+    const MAX_VISIBLE: usize = 5;
+    let rename = match edit {
+        Some(GroupEdit::Rename { old, .. }) => Some(old),
+        _ => None,
+    };
+    let active = active.and_then(|name| groups.iter().position(|g| g == name));
+    let label = |name: &str, on: bool, limit| {
+        one_line(ui, name, if on { bold(12.5) } else { font(12.5) }, Color32::PLACEHOLDER, limit)
+    };
+    let mut visible: Vec<_> = groups.iter().take(MAX_VISIBLE).enumerate().map(|(i, g)| {
+        let galley = label(g, active == Some(i), 112.0);
+        let w = if rename == Some(g) { PILL_EDIT_W } else { (galley.size().x + 26.0).ceil() };
+        (galley, w)
+    }).collect();
+    let mut used = PILL_H + PILL_GAP + visible.iter().map(|(_, w)| w + PILL_GAP).sum::<f32>();
+    loop {
+        let end = visible.len();
+        let more = (end < groups.len()).then(|| {
+            let selected = active.filter(|&i| i >= end);
+            let name = selected.map_or(tr("更多", "More"), |i| groups[i].as_str());
+            (label(name, selected.is_some(), 96.0), selected.is_some())
+        });
+        let trailing_editor = edit.is_some() && !rename.is_some_and(|g| groups[..end].contains(g));
+        let tail = if trailing_editor { PILL_EDIT_W } else { PILL_H };
+        let more_width = more.as_ref().map_or(0.0, |(g, _)| (g.size().x + 39.0).ceil() + PILL_GAP);
+        if used + more_width + tail <= width || visible.is_empty() {
+            return GroupPills { visible, more, trailing_editor };
+        }
+        used -= visible.pop().unwrap().1 + PILL_GAP;
+    }
+}
+
+#[cfg(test)]
+mod group_pill_tests {
+    use super::*;
+
+    #[test]
+    fn moving_rename_editor_keeps_draft_focus_and_finishes() {
+        for (key, expected) in [(egui::Key::Enter, PillEditOutcome::Enter), (egui::Key::Escape, PillEditOutcome::Cancel)] {
+            let ctx = egui::Context::default();
+            setup(&ctx);
+            let mut edit = GroupEdit::Rename { old: "Sample".into(), text: String::new() };
+            let mut frame = |x, events| {
+                let mut outcome = PillEditOutcome::None;
+                let _ = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                    let rect = Rect::from_min_size(pos2(x, 0.0), vec2(PILL_EDIT_W, PILL_H));
+                    outcome = pill_inline_input(ui, rect, &mut edit);
+                });
+                outcome
+            };
+            assert!(frame(180.0, vec![]) == PillEditOutcome::None);
+            assert!(frame(40.0, vec![egui::Event::Text("New".into())]) == PillEditOutcome::None);
+            let event = egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
+            assert!(frame(40.0, vec![event]) == expected);
+            assert!(matches!(edit, GroupEdit::Rename { old, text } if old == "Sample" && text == "New"));
+        }
+    }
+
+    #[test]
+    fn width_and_count_overflow_reserve_the_actual_controls() {
+        let ctx = egui::Context::default();
+        setup(&ctx);
+        let groups: Vec<_> = (1..=6).map(|i| format!("Sample group {i}")).collect();
+        let _ = ctx.run_ui(Default::default(), |ui| {
+            let wide = group_pills(ui, &groups, None, None, 1200.0);
+            assert_eq!(wide.visible.len(), 5);
+            assert!(wide.more.is_some());
+
+            let five = &groups[..5];
+            let all = group_pills(ui, five, Some(&five[4]), None, 1200.0);
+            let exact = 2.0 * PILL_H + PILL_GAP + all.visible.iter().map(|(_, w)| w + PILL_GAP).sum::<f32>();
+            assert!(group_pills(ui, five, Some(&five[4]), None, exact).more.is_none());
+            let narrow = group_pills(ui, five, Some(&five[4]), None, exact - 1.0);
+            assert!(narrow.visible.len() < 5);
+            let (more, selected) = narrow.more.unwrap();
+            assert!(selected);
+            assert_eq!(more.job.text, five[4]);
+            let used = 2.0 * PILL_H + 2.0 * PILL_GAP + (more.size().x + 39.0).ceil()
+                + narrow.visible.iter().map(|(_, w)| w + PILL_GAP).sum::<f32>();
+            assert!(used <= exact - 1.0);
+
+            for (count, idx, width, tail) in [(6, 5, 1200.0, true), (5, 4, 400.0, true), (5, 0, 1200.0, false)] {
+                let edit = GroupEdit::Rename { old: groups[idx].clone(), text: String::new() };
+                let row = group_pills(ui, &groups[..count], None, Some(&edit), width);
+                assert_eq!(row.trailing_editor, tail);
+                assert_eq!(idx >= row.visible.len(), tail);
+            }
+        });
+    }
+}
+
+fn pill_inline_input(ui: &mut egui::Ui, rect: Rect, edit: &mut GroupEdit) -> PillEditOutcome {
+    let (id, text, hint) = match edit {
+        GroupEdit::Rename { old, text } => (Id::new(("dev-pill-edit", old)), text, tr("留空回车删除", "Empty + Enter deletes")),
+        GroupEdit::Create { text, .. } => (Id::new("dev-pill-create"), text, tr("分组名称…", "Group name…")),
+    };
     let c = pal();
     let p = ui.painter();
     p.rect_stroke(rect.expand(2.0), 17.0, Stroke::new(2.5, c.av_tint), StrokeKind::Middle);
@@ -1151,10 +1257,7 @@ impl App {
     /// Top single-line Liquid Glass capsules for device groups: Home icon + up to 5 custom groups
     /// + optional `更多 ▾` overflow + `+` create button.
     fn dev_pills_bar(&mut self, ui: &mut egui::Ui, snap: &Snap) {
-        const PILL_H: f32 = 30.0;
         const PILL_R: f32 = PILL_H * 0.5;
-        const PILL_GAP: f32 = 8.0;
-        const MAX_VISIBLE: usize = 5;
 
         let c = pal();
         let ctx = ui.ctx().clone();
@@ -1195,9 +1298,8 @@ impl App {
             }
         };
 
-        let visible_n = groups.len().min(MAX_VISIBLE);
-        let visible = &groups[..visible_n];
-        let overflow = &groups[visible_n..];
+        let pills = group_pills(ui, &groups, self.active_group.as_deref(), self.group_edit.as_ref(), w);
+        let (visible, overflow) = groups.split_at(pills.visible.len());
 
         let mut x = row_rect.left();
         let y = row_rect.top();
@@ -1206,8 +1308,8 @@ impl App {
         let mut dissolve_target: Option<String> = None;
         let mut drop_assign: Option<(EndpointId, String)> = None;
         let mut drop_create_for: Option<EndpointId> = None;
-        let mut commit_edit: Option<(GroupEdit, bool)> = None;
-        let mut cancel_edit = false;
+        let mut add_clicked = false;
+        let mut edit_rect = None;
         let mut pill_rects: Vec<(usize, Rect, String)> = Vec::new();
         let mut lifted_drag: Option<(Rect, String)> = None;
 
@@ -1252,35 +1354,14 @@ impl App {
         }
 
         // 2. Visible custom group Liquid Glass capsules (up to 5).
-        for (idx, g) in visible.iter().enumerate() {
-            if let Some(GroupEdit::Rename { old, text }) = &mut self.group_edit
-                && old == g
-            {
-                let edit_w = 128.0f32.min((row_rect.right() - x).max(60.0));
-                let rect = Rect::from_min_size(pos2(x, y), vec2(edit_w, PILL_H));
-                let hint = tr("留空回车删除", "Empty + Enter deletes");
-                match pill_inline_input(ui, Id::new(("dev-pill-edit", g)), rect, text, hint) {
-                    PillEditOutcome::Cancel => cancel_edit = true,
-                    PillEditOutcome::Enter => {
-                        commit_edit = Some((GroupEdit::Rename { old: old.clone(), text: text.clone() }, true));
-                    }
-                    PillEditOutcome::Blur => {
-                        commit_edit = Some((GroupEdit::Rename { old: old.clone(), text: text.clone() }, false));
-                    }
-                    PillEditOutcome::None => {}
-                }
-                x += edit_w + PILL_GAP;
+        for (idx, (g, (lbl_g, pw))) in visible.iter().zip(pills.visible).enumerate() {
+            let rect = Rect::from_min_size(pos2(x, y), vec2(pw, PILL_H));
+            x += pw + PILL_GAP;
+            if matches!(&self.group_edit, Some(GroupEdit::Rename { old, .. }) if old == g) {
+                edit_rect = Some(rect);
                 continue;
             }
-
             let on = self.active_group.as_deref() == Some(g.as_str());
-            let f = if on { bold(12.5) } else { font(12.5) };
-            let lbl_g = one_line(ui, g, f.clone(), c.text, 112.0);
-            let pw = (lbl_g.size().x + 26.0).ceil();
-            if x + pw > row_rect.right() - 38.0 && idx > 0 {
-                break;
-            }
-            let rect = Rect::from_min_size(pos2(x, y), vec2(pw, PILL_H));
             pill_rects.push((idx, rect, g.clone()));
 
             let id = Id::new(("dev-pill-grp", g));
@@ -1306,7 +1387,6 @@ impl App {
             if is_drag_src {
                 lifted_drag = Some((rect, g.clone()));
                 ui.painter().rect_filled(rect, PILL_R, c.fill.gamma_multiply(0.45));
-                x += pw + PILL_GAP;
                 continue;
             }
 
@@ -1322,7 +1402,6 @@ impl App {
             } else {
                 c.text2.lerp_to_gamma(c.text, ht)
             };
-            let lbl_g = one_line(ui, g, f, fg, 112.0);
             p.galley(pos2(rect.center().x - lbl_g.size().x / 2.0, rect.center().y - lbl_g.size().y / 2.0), lbl_g, fg);
 
             if drop_hot && !ctx.input(|i| i.pointer.primary_down())
@@ -1350,18 +1429,11 @@ impl App {
                     ui.close();
                 }
             });
-
-            x += pw + PILL_GAP;
         }
 
-        // 3. Overflow `更多 ▾` Liquid Glass capsule (when > 5 groups).
-        if !overflow.is_empty() {
-            let overflow_active = self.active_group.as_deref().and_then(|ag| overflow.iter().find(|g| g.as_str() == ag));
-            let label = overflow_active.map_or(tr("更多", "More"), |s| s.as_str());
-            let on = overflow_active.is_some();
-            let f = if on { bold(12.5) } else { font(12.5) };
-            let g = one_line(ui, label, f.clone(), c.text, 96.0);
-            let pw = (13.0 + g.size().x + 5.0 + 10.0 + 11.0).ceil();
+        // 3. Overflow contains every group that did not fit.
+        if let Some((g, on)) = pills.more {
+            let pw = (g.size().x + 39.0).ceil();
             let rect = Rect::from_min_size(pos2(x, y), vec2(pw, PILL_H));
             let id = Id::new("dev-pill-more");
             let r = ui.interact(rect, id, Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -1369,7 +1441,6 @@ impl App {
             let p = ui.painter();
             paint_glass_pill(p, rect, on, ht, false);
             let fg = if on { c.text } else { c.text2.lerp_to_gamma(c.text, ht) };
-            let g = one_line(ui, label, f, fg, 96.0);
             p.galley(pos2(rect.left() + 13.0, rect.center().y - g.size().y / 2.0), g, fg);
             dev_glyph(p, pos2(rect.right() - 14.0, rect.center().y + 0.5), ic::CHEVRON_DOWN, 9.5, fg, 0.0);
 
@@ -1401,22 +1472,10 @@ impl App {
             x += pw + PILL_GAP;
         }
 
-        // 4. Inline create input OR individual circular Liquid Glass `+` capsule.
-        if let Some(GroupEdit::Create { text, assign_dev }) = &mut self.group_edit {
-            let edit_w = 124.0f32.min((row_rect.right() - x).max(60.0));
-            let rect = Rect::from_min_size(pos2(x, y), vec2(edit_w, PILL_H));
-            let ph = tr("分组名称…", "Group name…");
-            match pill_inline_input(ui, Id::new("dev-pill-create"), rect, text, ph) {
-                PillEditOutcome::Cancel => cancel_edit = true,
-                PillEditOutcome::Enter => {
-                    commit_edit = Some((GroupEdit::Create { text: text.clone(), assign_dev: *assign_dev }, true));
-                }
-                PillEditOutcome::Blur => {
-                    commit_edit = Some((GroupEdit::Create { text: text.clone(), assign_dev: *assign_dev }, false));
-                }
-                PillEditOutcome::None => {}
-            }
-        } else if x + PILL_H <= row_rect.right() + 2.0 {
+        // 4. Create and overflow rename share the trailing slot with the add button.
+        if pills.trailing_editor {
+            edit_rect = Some(Rect::from_min_size(pos2(x, y), vec2(PILL_EDIT_W, PILL_H)));
+        } else {
             let rect = Rect::from_min_size(pos2(x, y), vec2(PILL_H, PILL_H));
             let id = Id::new("dev-pill-add");
             let r = ui.interact(rect, id, Sense::click());
@@ -1432,8 +1491,8 @@ impl App {
                 && let Some((drag_id, _)) = self.dragging_dev.clone()
             {
                 drop_create_for = Some(drag_id);
-            } else if r.clicked() {
-                self.start_create_group(None);
+            } else {
+                add_clicked = r.clicked();
             }
             dev_hover_tip(
                 &ctx,
@@ -1489,10 +1548,13 @@ impl App {
         }
 
         // Apply deferred state mutations cleanly.
-        if cancel_edit {
+        let outcome = match (edit_rect, &mut self.group_edit) {
+            (Some(rect), Some(edit)) => pill_inline_input(ui, rect, edit),
+            _ => PillEditOutcome::None,
+        };
+        if outcome == PillEditOutcome::Cancel {
             self.group_edit = None;
-        } else if let Some((edit, via_enter)) = commit_edit {
-            self.group_edit = None;
+        } else if outcome != PillEditOutcome::None && let Some(edit) = self.group_edit.take() {
             match edit {
                 GroupEdit::Create { text, assign_dev } => {
                     let target = self.ensure_group_exists(snap, &text);
@@ -1513,7 +1575,7 @@ impl App {
                 }
                 GroupEdit::Rename { old, text } => {
                     if crate::store::clean_group(&text).is_empty() {
-                        if via_enter {
+                        if outcome == PillEditOutcome::Enter {
                             self.dissolve_group(snap, &old);
                         }
                     } else {
@@ -1521,6 +1583,9 @@ impl App {
                     }
                 }
             }
+        }
+        if add_clicked {
+            self.start_create_group(None);
         }
         if let Some((drag_id, g)) = drop_assign {
             self.dragging_dev = None;
