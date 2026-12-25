@@ -91,7 +91,7 @@ fn request_unlock_in_process(bytes: &[u8]) -> u8 {
     };
     if !pam_verify(&username, bytes) {
         limiter.lock().unwrap().record_failure(uid, Instant::now());
-        return proto::UNLOCK_INVALID;
+        return proto::UNLOCK_STILL_LOCKED;
     }
     limiter.lock().unwrap().record_success(uid);
 
@@ -215,7 +215,7 @@ async fn process_client(stream: &mut tokio::net::UnixStream, limiter: &Mutex<Rat
         Ok(Ok(true)) => limiter.lock().unwrap().record_success(uid),
         Ok(Ok(false)) => {
             limiter.lock().unwrap().record_failure(uid, Instant::now());
-            return proto::UNLOCK_INVALID;
+            return proto::UNLOCK_STILL_LOCKED;
         }
         Ok(Err(code)) => return code,
         Err(_) => return proto::UNLOCK_DISABLED,
