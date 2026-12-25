@@ -628,16 +628,21 @@ pub(crate) fn log_refined(r: &(u32, usize, Instant), why: &str) {
     }
 }
 
-/// Whether to hand the encoder a new bitrate now. Most encoders follow every
-/// change, even for a single frame. One that starts a key frame on each change
-/// (`Encoder::rekeys_on_rate_change`) only gets large, lasting changes: down
-/// by a fifth at most once a second, up by a quarter at most every 3 s.
+/// Whether to hand the encoder a new bitrate now. Dynamic encoders (`!expensive`)
+/// drop immediately on >20% cuts and debounce routine >10% adjustments by 300 ms.
+/// Encoders that rekey or rebuild on rate changes (`expensive`) wait at least 2 s
+/// and require a >25% change.
 pub(crate) fn should_change(current: u32, wanted: u32, since_last: Duration, expensive: bool) -> bool {
-    let ratio = wanted as f64 / current.max(1) as f64;
+    let cur = u64::from(current.max(1));
+    let tgt = u64::from(wanted);
+    let diff = tgt.abs_diff(cur);
     if !expensive {
-        return (ratio - 1.0).abs() > 0.03;
+        if tgt * 100 < cur * 80 {
+            return true;
+        }
+        return since_last >= Duration::from_millis(300) && diff * 100 > cur * 10;
     }
-    (ratio < 0.8 && since_last >= Duration::from_secs(1)) || (ratio > 1.25 && since_last >= Duration::from_secs(3))
+    since_last >= Duration::from_secs(2) && diff * 100 > cur * 25
 }
 
 #[cfg(test)]
@@ -1174,15 +1179,25 @@ mod tests {
 
     #[test]
     fn expensive_rate_changes_are_rare_and_large() {
-        let s = |n| Duration::from_secs(n);
+        let ms = Duration::from_millis;
+        let s = Duration::from_secs;
         let change = should_change;
-        assert!(change(20_000_000, 19_000_000, s(0), false));
-        assert!(!change(20_000_000, 19_800_000, s(9), false));
-        assert!(!change(20_000_000, 17_000_000, s(9), true), "a 15% cut waits for a bigger one");
-        assert!(!change(20_000_000, 15_000_000, Duration::from_millis(500), true));
-        assert!(change(20_000_000, 15_000_000, s(1), true));
-        assert!(!change(10_000_000, 13_000_000, s(2), true));
-        assert!(change(10_000_000, 13_000_000, s(3), true));
+        // Dynamic encoders: >20% cut fires immediately; routine >10% adjustments debounce 300 ms.
+        assert!(change(20_000_000, 15_000_000, ms(0), false), ">20% drop is immediate");
+        assert!(!change(20_000_000, 16_000_000, ms(0), false), "exact 20% drop waits 300 ms");
+        assert!(change(20_000_000, 16_000_000, ms(300), false));
+        assert!(!change(20_000_000, 17_000_000, ms(299), false), "15% cut waits 300 ms");
+        assert!(change(20_000_000, 17_000_000, ms(300), false));
+        assert!(!change(20_000_000, 18_000_000, s(9), false), "10% deadband ignored");
+        assert!(!change(20_000_000, 25_000_000, ms(0), false), "upward jump still waits 300 ms");
+        assert!(change(20_000_000, 25_000_000, ms(300), false));
+        // Expensive encoders: single 2 s cooldown + >25% deadband.
+        assert!(!change(20_000_000, 15_000_000, s(9), true), "25% cut stays in deadband");
+        assert!(!change(20_000_000, 14_000_000, ms(1999), true), "under 2 s cooldown");
+        assert!(change(20_000_000, 14_000_000, s(2), true));
+        assert!(!change(10_000_000, 12_500_000, s(9), true), "25% rise stays in deadband");
+        assert!(!change(10_000_000, 13_000_000, ms(1999), true));
+        assert!(change(10_000_000, 13_000_000, s(2), true));
     }
 
     #[test]

@@ -10,7 +10,7 @@ use tokio::sync::{mpsc, watch};
 
 use super::Frame;
 use crate::{
-    codec::{self, Backend, Encoder},
+    codec::{self, Encoder},
     proto::{FrameHeader, Msg, Quality, Streaming},
     video_tx::{OutputFence, Plan, SubmitOutcome, VideoTx},
 };
@@ -52,36 +52,20 @@ impl Format {
     }
 }
 
-// A VA-API rate change costs a fresh encoder and a keyframe. Ignore brief
-// excursions (and excursions that reverse direction) instead of chasing them.
-struct RateChanges {
-    last: Instant,
-    drift: Option<(bool, Instant)>,
-}
-
-impl RateChanges {
-    fn new(now: Instant) -> Self {
-        Self { last: now, drift: None }
+// Mirrors `pipeline_core::should_change` (`pipeline_core` is gated on `win_mac_desktop`):
+// dynamic encoders drop immediately on >20% cuts and debounce routine >10% adjustments
+// by 300 ms; expensive encoders (VA-API rebuild + keyframe) wait 2 s and require >25%.
+fn should_change(current: u32, wanted: u32, since_last: Duration, expensive: bool) -> bool {
+    let cur = u64::from(current.max(1));
+    let tgt = u64::from(wanted);
+    let diff = tgt.abs_diff(cur);
+    if !expensive {
+        if tgt * 100 < cur * 80 {
+            return true;
+        }
+        return since_last >= Duration::from_millis(300) && diff * 100 > cur * 10;
     }
-
-    fn due(&mut self, backend: Backend, current: u32, target: u32, now: Instant) -> bool {
-        let delta = target.abs_diff(current);
-        if backend.supports_dynamic_bitrate() {
-            return delta > current / 5 && (!backend.is_hw() || now.duration_since(self.last) >= Duration::from_secs(1));
-        }
-        if delta <= current * 2 / 5 {
-            self.drift = None;
-            return false;
-        }
-        let rising = target > current;
-        match self.drift {
-            Some((direction, since)) if direction == rising => now.duration_since(since) >= Duration::from_secs(3),
-            _ => {
-                self.drift = Some((rising, now));
-                false
-            }
-        }
-    }
+    since_last >= Duration::from_secs(2) && diff * 100 > cur * 25
 }
 
 pub(super) struct Video {
@@ -139,7 +123,7 @@ impl Video {
         let mut hw_disabled = false;
         let mut max_bps = 0;
         let mut bitrate = 0;
-        let mut rates = RateChanges::new(Instant::now());
+        let mut last_rate_change = Instant::now();
         let mut last = Instant::now() - Duration::from_secs(1);
         // Keep the latest raw frame for the current generation so static-desktop
         // RequestKeyframe can immediately re-encode an IDR without waiting for a new repaint.
@@ -203,7 +187,7 @@ impl Video {
                     bitrate = (self.tx.bitrate() as u32).min(limit);
                     let encoder = self.open(&mut format, bitrate, limit, &mut hw_disabled, true)?;
                     stream = Some((format, encoder));
-                    rates = RateChanges::new(Instant::now());
+                    last_rate_change = Instant::now();
                     keyed_generation = None;
                 } else if let Some((_, encoder)) = &stream {
                     self.response.blocking_send(format.info(encoder, limit))?;
@@ -215,12 +199,10 @@ impl Video {
                 format.fps
             };
             self.target_fps.store(pace_fps, Ordering::Relaxed);
-            // Only a usable key of this format and generation can cover a
-            // duplicate request. Keep self.key set until tx.plan() grants the
-            // encode slot, because recovery keyframes check want_key inside plan().
+            // Keep self.key set until tx.plan() grants the encode slot, because
+            // recovery keyframes check want_key inside plan().
             let want_key = self.key.load(Ordering::Acquire);
-            let force_key = keyed_generation != Some(generation)
-                || (want_key && !self.tx.key_frame_queued());
+            let force_key = keyed_generation != Some(generation) || want_key;
             if !force_key
                 && started.duration_since(last).as_micros() + 750 < 1_000_000 / u128::from(pace_fps)
             {
@@ -231,16 +213,15 @@ impl Video {
                 retry.store(true, Ordering::Release);
                 continue;
             };
-            if self.key.swap(false, Ordering::AcqRel)
-                && keyed_generation == Some(generation) && !self.tx.key_frame_queued()
-            {
+            if self.key.swap(false, Ordering::AcqRel) && keyed_generation == Some(generation) {
                 keyed_generation = None;
             }
             let force_key = keyed_generation != Some(generation);
             let (_, mut encoder) = stream.take().expect("configured above");
             let chosen = chosen.min(limit);
             let backend = encoder.backend();
-            if limit < bitrate || rates.due(backend, bitrate, chosen, Instant::now()) {
+            let expensive = !backend.supports_dynamic_bitrate();
+            if limit < bitrate || should_change(bitrate, chosen, last_rate_change.elapsed(), expensive) {
                 if backend.supports_dynamic_bitrate() {
                     encoder.set_bitrate(chosen)?;
                 } else {
@@ -248,7 +229,7 @@ impl Video {
                     encoder = self.open(&mut format, chosen, limit, &mut hw_disabled, false)?;
                 }
                 bitrate = chosen;
-                rates = RateChanges::new(Instant::now());
+                last_rate_change = Instant::now();
             }
             if force_key {
                 encoder.request_key();
@@ -296,12 +277,10 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn a_queued_key_only_suppresses_duplicate_requests() -> Result<()> {
+    async fn keyframe_requests_and_format_changes_emit_keyframes() -> Result<()> {
         use crate::net;
         use rc_stream::wire::ShardHeader;
 
-        // Leave a small, deterministic queue bias: the previous key still
-        // looks queued but the normal frame budget easily covers it.
         let config = iroh::endpoint::QuicTransportConfig::builder()
             .datagram_send_buffer_size(net::SEND_BUFFER - 4096).build();
         let (_host, _peer, local, remote) = super::super::tests::test_pair(config, Default::default()).await?;
@@ -322,10 +301,9 @@ mod tests {
         };
         let (frames, rx) = mpsc::channel(1);
         let worker = tokio::task::spawn_blocking(move || video.run(rx, watch::channel(Settings::default()).1, std::sync::mpsc::sync_channel(3).0, &AtomicBool::new(false)));
-        for (n, width, expected_key) in [(0, 64, true), (1, 64, false), (2, 64, false), (3, 64, true), (4, 80, true)] {
+        for (n, width, expected_key) in [(0, 64, true), (1, 64, false), (2, 64, true), (3, 64, true), (4, 80, true)] {
             if n > 0 {
                 tokio::time::sleep(Duration::from_millis(25)).await;
-                assert!(tx.key_frame_queued());
             }
             if n == 2 { key.store(true, Ordering::Release); }
             if n == 3 { output.block(); output.resume(); }
@@ -422,19 +400,19 @@ mod tests {
     }
 
     #[test]
-    fn hardware_rate_changes_ignore_pulses_and_restart_on_reversal() {
-        let now = Instant::now();
-        let at = |ms| now + Duration::from_millis(ms);
-        let mut rates = RateChanges::new(now);
-        assert!(rates.due(Backend::X264, 1000, 799, now));
-        assert!(!rates.due(Backend::NvencH264, 1000, 799, at(999)));
-        assert!(rates.due(Backend::NvencHevc, 1000, 799, at(1000)));
-        let va = Backend::VaapiH264;
-        assert!(!rates.due(va, 1000, 599, at(1000)));
-        assert!(!rates.due(va, 1000, 600, at(3900))); // Back inside the band.
-        assert!(!rates.due(va, 1000, 590, at(4100)));
-        assert!(!rates.due(va, 1000, 1500, at(6000)));
-        assert!(!rates.due(va, 1000, 1500, at(8999)));
-        assert!(rates.due(va, 1000, 1490, at(9000)));
+    fn rate_change_contract_matches_pipeline_core() {
+        let ms = Duration::from_millis;
+        let s = Duration::from_secs;
+        // Dynamic backends (x264 / NVENC): immediate >20% drop, 300 ms debounce + 10% deadband.
+        assert!(should_change(1000, 799, ms(0), false));
+        assert!(!should_change(1000, 800, ms(0), false));
+        assert!(should_change(1000, 800, ms(300), false));
+        assert!(!should_change(1000, 900, s(9), false));
+        // Expensive backends (VA-API rebuild + keyframe): 2 s cooldown + >25% deadband.
+        assert!(!should_change(1000, 750, s(9), true));
+        assert!(!should_change(1000, 740, ms(1999), true));
+        assert!(should_change(1000, 740, s(2), true));
+        assert!(!should_change(1000, 1250, s(9), true));
+        assert!(should_change(1000, 1260, s(2), true));
     }
 }

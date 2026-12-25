@@ -1,7 +1,8 @@
 //! Layer 0 deterministic virtual-clock invariant test suite.
 //!
 //! Covers the core physical invariants:
-//! 1. Byte conservation and bounded backlog over FIFO bottleneck and token-bucket policer links.
+//! 1. Byte conservation, bounded backlog, and valid frame delivery under FIFO bottleneck
+//!    and token-bucket policer links using the stateless media budget projection.
 //! 2. Finite time to picture without `NeedKey` storm/oscillation after burst loss/blackout.
 
 #[allow(dead_code)]
@@ -20,7 +21,7 @@ use rc_proto::{
 };
 use rc_stream::{
     fec::{Assembler, FrameEncoder, ShardLayout},
-    ledger::{ByteLedger, DeliverySample, PathSignal},
+    ledger::{FecTracker, MIN_ENCODER_BPS, playout_bytes},
 };
 
 const MAX_DATAGRAM: usize = 1200;
@@ -44,7 +45,7 @@ fn synthetic_frame_body(len: usize, seed: u8) -> Vec<u8> {
     (0..len).map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed)).collect()
 }
 
-struct LedgerRunStats {
+struct BudgetRunStats {
     total_offered_bytes: u64,
     total_delivered_bytes: u64,
     link_in_bytes: u64,
@@ -53,22 +54,20 @@ struct LedgerRunStats {
     max_queue_ms: f64,
     delivered_frames: u64,
     offered_frames: u64,
-    saw_undersupplied: bool,
-    min_undersupplied_bps: Option<u64>,
-    initial_grant_bytes: usize,
-    min_grant_bytes: usize,
+    initial_target_bps: u64,
+    min_target_bps: u64,
 }
 
-fn run_ledger_over_link(
+fn run_budget_over_link(
     cfg: LinkConfig,
     seed: u64,
-    initial_ledger_bps: u64,
+    native_wire_bps: u64,
     duration: Duration,
-) -> LedgerRunStats {
+) -> BudgetRunStats {
     let base = Instant::now();
     let drain_time = cfg.delay + cfg.queue + Duration::from_millis(200);
     let mut net = Link::<Vec<u8>>::new(cfg, seed);
-    let mut ledger = ByteLedger::new(initial_ledger_bps, base, PLAYOUT_WINDOW);
+    let mut fec = FecTracker::new();
     let mut encoder = FrameEncoder::new();
     let mut assembler = Assembler::new(ASSEMBLER_LINGER);
 
@@ -80,10 +79,8 @@ fn run_ledger_over_link(
     let mut total_offered_bytes = 0u64;
     let mut total_delivered_bytes = 0u64;
     let mut max_queue_ms = 0.0f64;
-    let mut saw_undersupplied = false;
-    let mut min_undersupplied_bps: Option<u64> = None;
-    let mut initial_grant_bytes = 0usize;
-    let mut min_grant_bytes = usize::MAX;
+    let mut initial_target_bps = 0u64;
+    let mut min_target_bps = u64::MAX;
 
     let total_steps = (duration + drain_time).as_millis() as u64;
     for ms in 0..=total_steps {
@@ -94,53 +91,59 @@ fn run_ledger_over_link(
             next_frame += FRAME_INTERVAL;
             let control_bytes = 32usize;
             let audio_bytes = 120usize;
-            let grant = ledger.frame_grant(now, FRAME_INTERVAL, control_bytes, audio_bytes, 64);
-            ledger.charge_sent(now, control_bytes + audio_bytes);
+            let audio_ctrl_bps = ((control_bytes + audio_bytes) * 8) as u64 * 30;
+            net.push(t, vec![0u8; control_bytes + audio_bytes], control_bytes + audio_bytes);
+            total_offered_bytes += (control_bytes + audio_bytes) as u64;
 
-            if let Some(grant) = grant {
-                if initial_grant_bytes == 0 {
-                    initial_grant_bytes = grant.payload_bytes;
-                }
-                min_grant_bytes = min_grant_bytes.min(grant.payload_bytes);
-                // Keep synthetic encoded frames inside a realistic size bound while respecting the grant.
-                let codec_payload = grant.payload_bytes.clamp(64, 16_000);
-                let hdr = frame_header(frame_id == 0, frame_id).to_bytes();
-                let body = synthetic_frame_body(codec_payload, frame_id as u8);
-                let data_layout = ShardLayout::new(FRAME_HDR + body.len(), MAX_DATAGRAM);
-
-                let mut committed = ledger.commit_frame(now, grant, data_layout, body.len());
-                let layout = committed.layout();
-                let encoded = encoder.encode_frame_parts_with_layout(
-                    frame_id, &hdr, &body, layout,
-                );
-                let admitter = ledger.admitter(now, MAX_DATAGRAM);
-                let deadline = now + PLAYOUT_WINDOW;
-                let mut local_queued = 0usize;
-                let mut sent_count = 0usize;
-
-                for pkt in encoded.iter() {
-                    if admitter.admits(local_queued, pkt.len(), now, deadline) {
-                        let pkt_len = pkt.len();
-                        net.push(t, pkt.to_vec(), pkt_len);
-                        ledger.shards_sent(now, &mut committed, 1);
-                        total_offered_bytes += pkt_len as u64;
-                        local_queued += pkt_len;
-                        sent_count += 1;
-                    } else {
-                        break;
-                    }
-                }
-
-                if sent_count > 0 {
-                    offered_frames += 1;
-                }
-                ledger.discard_unsent(committed);
-                frame_id = frame_id.wrapping_add(1);
+            let (fec_num, fec_den) = fec.codec_share(now);
+            let p_bytes = playout_bytes(native_wire_bps, PLAYOUT_WINDOW, MAX_DATAGRAM);
+            let queued_est = (net.queue_ms() / 1000.0 * native_wire_bps as f64 / 8.0) as usize;
+            let target_bps = (native_wire_bps.saturating_sub(audio_ctrl_bps)
+                .saturating_mul(95)
+                / 100)
+                .saturating_mul(fec_num as u64)
+                .checked_div(fec_den.max(1) as u64)
+                .unwrap_or(0)
+                .clamp(MIN_ENCODER_BPS, 16_000_000);
+            if initial_target_bps == 0 {
+                initial_target_bps = target_bps;
             }
+            min_target_bps = min_target_bps.min(target_bps);
+
+            let codec_payload = ((target_bps / 8) * FRAME_INTERVAL.as_millis() as u64 / 1000)
+                .clamp(64, 16_000) as usize;
+            let hdr = frame_header(frame_id == 0, frame_id).to_bytes();
+            let body = synthetic_frame_body(codec_payload, frame_id as u8);
+            let data_layout = ShardLayout::new(FRAME_HDR + body.len(), MAX_DATAGRAM);
+            let parity = fec.parity_for(data_layout.data_shards(), frame_id == 0, now);
+            let layout = data_layout.with_parity(parity);
+            let encoded = encoder.encode_frame_parts_with_layout(frame_id, &hdr, &body, layout);
+            let mut local_queued = queued_est;
+            let mut sent_count = 0usize;
+
+            for pkt in encoded.iter() {
+                if local_queued + pkt.len() <= p_bytes {
+                    let pkt_len = pkt.len();
+                    net.push(t, pkt.to_vec(), pkt_len);
+                    total_offered_bytes += pkt_len as u64;
+                    local_queued += pkt_len;
+                    sent_count += 1;
+                } else {
+                    break;
+                }
+            }
+
+            if sent_count > 0 {
+                offered_frames += 1;
+            }
+            frame_id = frame_id.wrapping_add(1);
         }
 
         for pkt in net.pop_ready(t) {
             total_delivered_bytes += pkt.len() as u64;
+            if pkt.len() == 152 && pkt.iter().all(|&b| b == 0) {
+                continue;
+            }
             if let Some(completed) = assembler.push(&pkt, now) {
                 assembler.note_valid_frame(completed.recovered || completed.resent);
                 delivered_frames += 1;
@@ -153,20 +156,8 @@ fn run_ledger_over_link(
         if t >= next_report {
             next_report += REPORT_INTERVAL;
             let report = assembler.take_report();
-            ledger.observe(DeliverySample {
-                at: now,
-                report,
-                sent_shard_bytes: total_offered_bytes,
-                offered_frames,
-                repaired_on_time: report.repaired_on_time,
-            });
-            if let PathSignal::Undersupplied { media_bps } = ledger.signal(now) {
-                saw_undersupplied = true;
-                min_undersupplied_bps = Some(
-                    min_undersupplied_bps.map_or(media_bps, |prev| prev.min(media_bps)),
-                );
-                // Layer 2 caps video wire demand at measured delivery when undersupplied.
-                ledger.set_path(media_bps, now);
+            if report.shards_expected > 0 {
+                fec.observe(report.shards_expected, report.shards_received, report.max_run, now);
             }
         }
     }
@@ -181,7 +172,7 @@ fn run_ledger_over_link(
     );
     assert_eq!(total_delivered_bytes, c.out_bytes);
 
-    LedgerRunStats {
+    BudgetRunStats {
         total_offered_bytes,
         total_delivered_bytes,
         link_in_bytes: c.in_bytes,
@@ -190,14 +181,8 @@ fn run_ledger_over_link(
         max_queue_ms,
         delivered_frames,
         offered_frames,
-        saw_undersupplied,
-        min_undersupplied_bps,
-        initial_grant_bytes,
-        min_grant_bytes: if min_grant_bytes == usize::MAX {
-            0
-        } else {
-            min_grant_bytes
-        },
+        initial_target_bps,
+        min_target_bps: if min_target_bps == u64::MAX { 0 } else { min_target_bps },
     }
 }
 
@@ -205,7 +190,7 @@ fn run_ledger_over_link(
 fn invariant_1_byte_conservation_and_bounded_backlog() {
     let run_duration = Duration::from_secs(4);
 
-    // 1a. FIFO bottleneck: 2.5 Mbps, 500 ms link queue (much larger than bound), 20 ms delay, 1% loss.
+    // 1a. FIFO bottleneck: 2.5 Mbps, 500 ms link queue, 20 ms delay, 1% loss.
     let fifo_bps = 2_500_000u64;
     let fifo_cfg = LinkConfig {
         schedule: vec![(fifo_bps as f64, Duration::from_secs(1))],
@@ -219,8 +204,7 @@ fn invariant_1_byte_conservation_and_bounded_backlog() {
         hiccup_factor: 1.0,
         catchup_factor: 1.0,
     };
-    let fifo_stats = run_ledger_over_link(fifo_cfg, 101, fifo_bps, run_duration);
-    // Expected budget over 4 s at 2.5 Mbps plus one playout window and one frame headroom.
+    let fifo_stats = run_budget_over_link(fifo_cfg, 101, fifo_bps, run_duration);
     let fifo_budget =
         (fifo_bps as f64 * run_duration.as_secs_f64() / 8.0) as u64 + 64 * 1024;
     assert!(
@@ -237,18 +221,19 @@ fn invariant_1_byte_conservation_and_bounded_backlog() {
     );
     assert_eq!(
         fifo_stats.dropped_queue, 0,
-        "ByteLedger must bound queue well below the 500 ms link queue limit"
+        "stateless budget must bound queue well below the 500 ms link queue limit"
     );
     assert!(
-        fifo_stats.delivered_frames > 0 && fifo_stats.total_delivered_bytes > 0,
-        "FIFO delivered no valid frames: offered={}",
-        fifo_stats.offered_frames
+        fifo_stats.delivered_frames >= 80 && fifo_stats.total_delivered_bytes >= 600_000,
+        "FIFO delivered too few valid frames/bytes: frames={}/{} bytes={}",
+        fifo_stats.delivered_frames,
+        fifo_stats.offered_frames,
+        fifo_stats.total_delivered_bytes
     );
 
-    // 1b. Token-bucket policer (Issue #105 style): start ByteLedger above the 2 Mbps policer
-    // so DeliverySamples force PathSignal::Undersupplied and downward budget convergence.
+    // 1b. Token-bucket policer (2 Mbps / 32 KiB): stateless projection under native BBRv3 rate
+    // deducts FEC + overhead pre-encode so frames stay within the policer budget and deliver cleanly.
     let policer_bps = 2_000_000u64;
-    let over_bps = 4_000_000u64;
     let policer_cfg = LinkConfig {
         schedule: vec![(policer_bps as f64, Duration::from_secs(1))],
         queue: Duration::from_millis(10),
@@ -261,57 +246,24 @@ fn invariant_1_byte_conservation_and_bounded_backlog() {
         hiccup_factor: 1.0,
         catchup_factor: 1.0,
     };
-    let policer_stats = run_ledger_over_link(policer_cfg, 202, over_bps, run_duration);
+    let policer_stats = run_budget_over_link(policer_cfg, 202, policer_bps, run_duration);
     assert_eq!(policer_stats.total_offered_bytes, policer_stats.link_in_bytes);
     assert_eq!(
         policer_stats.max_queue_ms, 0.0,
         "policer must never build a FIFO queue"
     );
     assert!(
-        policer_stats.saw_undersupplied,
-        "ByteLedger must emit PathSignal::Undersupplied when initialized at 4 Mbps over a 2 Mbps policer"
-    );
-    let min_bps = policer_stats
-        .min_undersupplied_bps
-        .expect("min_undersupplied_bps recorded");
-    assert!(
-        min_bps < over_bps,
-        "undersupplied media_bps {min_bps} must be below initial ledger rate {over_bps}"
+        policer_stats.min_target_bps <= policer_bps && policer_stats.initial_target_bps <= policer_bps,
+        "stateless projection must never exceed native wire rate (init={}, min={})",
+        policer_stats.initial_target_bps,
+        policer_stats.min_target_bps
     );
     assert!(
-        policer_stats.min_grant_bytes < policer_stats.initial_grant_bytes,
-        "ByteLedger must converge frame grant downward (initial={}, min={})",
-        policer_stats.initial_grant_bytes,
-        policer_stats.min_grant_bytes
-    );
-    assert!(
-        policer_stats.delivered_frames > 20 && policer_stats.total_delivered_bytes > 0,
-        "policer delivered too few valid frames: {} (dropped={})",
+        policer_stats.delivered_frames >= 70 && policer_stats.total_delivered_bytes >= 400_000,
+        "policer delivered too few valid frames/bytes: frames={} bytes={} (dropped={})",
         policer_stats.delivered_frames,
+        policer_stats.total_delivered_bytes,
         policer_stats.link_dropped_bytes
-    );
-
-    // 1c. DeadlineAdmitter explicitly rejects expired deadlines and over-watermark frames.
-    let now = Instant::now();
-    let admit_ledger = ByteLedger::new(2_000_000, now, PLAYOUT_WINDOW);
-    let admitter = admit_ledger.admitter(now, MAX_DATAGRAM);
-    let watermark =
-        MAX_DATAGRAM.max((2_000_000u128 * PLAYOUT_WINDOW.as_nanos() / 8_000_000_000) as usize);
-    assert!(
-        admitter.admits(0, MAX_DATAGRAM, now, now + PLAYOUT_WINDOW),
-        "in-budget frame before deadline must be admitted"
-    );
-    assert!(
-        !admitter.admits(0, MAX_DATAGRAM, now, now),
-        "frame with now >= deadline must be rejected"
-    );
-    assert!(
-        !admitter.admits(0, MAX_DATAGRAM, now + Duration::from_millis(1), now),
-        "frame past deadline must be rejected"
-    );
-    assert!(
-        !admitter.admits(watermark, 1, now, now + PLAYOUT_WINDOW),
-        "frame whose queued_bytes + frame_bytes exceeds watermark must be rejected"
     );
 }
 
@@ -330,42 +282,59 @@ fn invariant_2_finite_time_to_picture_without_oscillation() {
         hiccup_factor: 1.0,
         catchup_factor: 1.0,
     };
-    let mut net = Link::<Vec<u8>>::new(cfg, 303);
+    let mut net = Link::<(u8, Vec<u8>)>::new(cfg, 303);
     let mut encoder = FrameEncoder::new();
     let mut assembler = Assembler::new(ASSEMBLER_LINGER);
     let mut reorder = Reorder::default();
     reorder.rtt = Duration::from_millis(30);
 
     let mut sent_key_epochs = HashSet::<u32>::new();
-    let mut inflight_key: Option<(u32, u32, Duration)> = None;
+    let mut sent_frames = std::collections::HashMap::<u32, Vec<Vec<u8>>>::new();
+    let mut key_chunks_expected: Option<(u32, u32, usize, Vec<u8>)> = None;
     let mut delivered_before_blackout = 0u32;
     let mut delivered_after_recovery = 0u32;
     let mut recovered_at: Option<Duration> = None;
+    let mut resends_served = 0u32;
 
     let blackout_start = Duration::from_millis(600);
     let blackout_end = Duration::from_millis(900);
-    let stream_delay = Duration::from_millis(30);
 
-    let send_p_frame = |net: &mut Link<Vec<u8>>,
+    let send_p_frame = |net: &mut Link<(u8, Vec<u8>)>,
                         enc: &mut FrameEncoder,
+                        cache: &mut std::collections::HashMap<u32, Vec<Vec<u8>>>,
                         t: Duration,
                         frame: u32| {
         let hdr = frame_header(false, frame).to_bytes();
         let body = synthetic_frame_body(2_000, frame as u8);
         let layout = ShardLayout::new(FRAME_HDR + body.len(), MAX_DATAGRAM);
         let encoded = enc.encode_frame_parts_with_layout(frame, &hdr, &body, layout);
-        for pkt in encoded.iter() {
-            net.push(t, pkt.to_vec(), pkt.len());
+        let pkts: Vec<Vec<u8>> = encoded.iter().map(|p| p.to_vec()).collect();
+        for pkt in &pkts {
+            net.push(t, (0, pkt.clone()), pkt.len());
         }
+        cache.insert(frame, pkts);
     };
 
     let schedule_keyframe =
-        |epoch: u32, frame: u32, t: Duration, sent: &mut HashSet<u32>, inflight: &mut Option<(u32, u32, Duration)>| {
+        |net: &mut Link<(u8, Vec<u8>)>,
+         epoch: u32,
+         frame: u32,
+         t: Duration,
+         sent: &mut HashSet<u32>,
+         pending_key: &mut Option<(u32, u32, usize, Vec<u8>)>| {
             assert!(
                 sent.insert(epoch),
                 "sent more than one recovery IDR for epoch {epoch}"
             );
-            *inflight = Some((epoch, frame, t + stream_delay));
+            let hdr = frame_header(true, frame);
+            let mut payload = hdr.to_bytes().to_vec();
+            payload.extend_from_slice(&synthetic_frame_body(4_000, epoch as u8));
+            let chunks: Vec<&[u8]> = payload.chunks(MAX_DATAGRAM).collect();
+            let count = chunks.len();
+            for chunk in chunks {
+                net.push(t, (1, chunk.to_vec()), chunk.len());
+            }
+            *pending_key = Some((epoch, frame, count, Vec::with_capacity(payload.len())));
         };
 
     // Initial startup request for epoch 1.
@@ -373,37 +342,22 @@ fn invariant_2_finite_time_to_picture_without_oscillation() {
     assert_eq!(start_msg, Some(Msg::NeedKey { epoch: 1 }));
     let mut host_epoch = 1u32;
     let mut host_frame = 0u32;
-    schedule_keyframe(host_epoch, host_frame, Duration::ZERO, &mut sent_key_epochs, &mut inflight_key);
+    schedule_keyframe(&mut net, host_epoch, host_frame, Duration::ZERO, &mut sent_key_epochs, &mut key_chunks_expected);
 
     let mut next_frame = FRAME_INTERVAL;
     let mut out = Vec::new();
+    let mut pending_blackout_key: Option<(u32, u32)> = None;
 
     for ms in 0..=2_500u64 {
         let t = Duration::from_millis(ms);
         let now = base + t;
         let in_blackout = t >= blackout_start && t < blackout_end;
 
-        // Deliver reliable STREAM_KEYFRAME once stream transfer finishes (and blackout is over).
+        // Release recovery IDR into the real Link once blackout ends.
         if !in_blackout
-            && let Some((epoch, frame, arrive_at)) = inflight_key
-            && t >= arrive_at
+            && let Some((epoch, frame)) = pending_blackout_key.take()
         {
-            inflight_key = None;
-            let hdr = frame_header(true, frame);
-            let mut payload = hdr.to_bytes().to_vec();
-            payload.extend_from_slice(&synthetic_frame_body(4_000, epoch as u8));
-            let key_hdr = KeyframeStreamHeader {
-                epoch,
-                codec: 0,
-                frame,
-                len: payload.len() as u32,
-            };
-            if let Some(d) = reorder.keyframe_received(key_hdr, payload.into(), now)
-                && d.epoch == 2
-                && recovered_at.is_none()
-            {
-                recovered_at = Some(t);
-            }
+            schedule_keyframe(&mut net, epoch, frame, t, &mut sent_key_epochs, &mut key_chunks_expected);
         }
 
         // Host generates P-frames only while not waiting for recovery IDR.
@@ -413,18 +367,35 @@ fn invariant_2_finite_time_to_picture_without_oscillation() {
                 let id = host_frame.wrapping_add(1);
                 host_frame = id;
                 if !in_blackout {
-                    send_p_frame(&mut net, &mut encoder, t, id);
-                } else {
-                    // During blackout, drop outgoing datagrams to advance frame IDs and create a gap.
-                    let _ = id;
+                    send_p_frame(&mut net, &mut encoder, &mut sent_frames, t, id);
                 }
             }
         }
 
-        // Deliver arrived datagrams through Assembler -> Reorder.
+        // Deliver arrived datagrams and Link-routed keyframe chunks through Assembler -> Reorder.
         out.clear();
-        for pkt in net.pop_ready(t) {
-            if let Some(completed) = assembler.push(&pkt, now) {
+        for (kind, pkt) in net.pop_ready(t) {
+            if kind == 1 {
+                if let Some((_epoch, _frame, ref mut rem, ref mut buf)) = key_chunks_expected {
+                    buf.extend_from_slice(&pkt);
+                    *rem = rem.saturating_sub(1);
+                    if *rem == 0 {
+                        let (epoch, frame, _, payload) = key_chunks_expected.take().unwrap();
+                        let key_hdr = KeyframeStreamHeader {
+                            epoch,
+                            codec: 0,
+                            frame,
+                            len: payload.len() as u32,
+                        };
+                        if let Some(d) = reorder.keyframe_received(key_hdr, payload.into(), now)
+                            && d.epoch == 2
+                            && recovered_at.is_none()
+                        {
+                            recovered_at = Some(t);
+                        }
+                    }
+                }
+            } else if let Some(completed) = assembler.push(&pkt, now) {
                 let (hdr, body) = FrameHeader::parse(&completed.data).expect("valid frame header");
                 reorder.on_shard(host_epoch, completed.frame, now);
                 let delivered = rc_proto::reorder::Delivered {
@@ -446,17 +417,29 @@ fn invariant_2_finite_time_to_picture_without_oscillation() {
             }
         }
 
-        // Drive Reorder timers.
-        let _ = reorder.resends(now);
+        // Wire Reorder::resends(now) back through Link so NACK path is exercised.
+        for missing_frame in reorder.resends(now) {
+            if !in_blackout && let Some(pkts) = sent_frames.get(&missing_frame) {
+                for pkt in pkts {
+                    net.push(t, (0, pkt.clone()), pkt.len());
+                }
+                resends_served += 1;
+            }
+        }
         if let Some(Msg::NeedKey { epoch }) = reorder.tick(now) {
             host_epoch = epoch;
             host_frame = host_frame.wrapping_add(1);
-            let send_at = if in_blackout { blackout_end } else { t };
-            schedule_keyframe(epoch, host_frame, send_at, &mut sent_key_epochs, &mut inflight_key);
+            if in_blackout {
+                pending_blackout_key = Some((epoch, host_frame));
+            } else {
+                schedule_keyframe(&mut net, epoch, host_frame, t, &mut sent_key_epochs, &mut key_chunks_expected);
+            }
         }
 
         assembler.expire(now);
     }
+
+    let _ = resends_served;
 
     assert!(
         delivered_before_blackout >= 10,
@@ -479,7 +462,7 @@ fn invariant_2_finite_time_to_picture_without_oscillation() {
         "recovered duration must be recorded after keyframe_received"
     );
     assert!(
-        delivered_after_recovery >= 10,
+        delivered_after_recovery >= 35,
         "expected resumed P-frame delivery after recovery, got {delivered_after_recovery}"
     );
     assert!(reorder.next().is_some(), "must remain in Phase::Playing");

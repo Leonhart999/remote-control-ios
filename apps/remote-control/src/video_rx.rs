@@ -31,12 +31,11 @@ pub struct RxCounters {
     /// Frames asked for again, and of those completed in time.
     pub resend_asked: u64,
     pub resend_saved: u64,
-    /// Parity shards per 100 data shards of the largest frame.
+    /// Parity shards per 100 data shards of the latest frame.
     pub fec_pct: u32,
-    largest: u16,
 }
 
-const FRAME_QUEUE_CAP: usize = 8;
+const FRAME_QUEUE_CAP: usize = 48;
 const FRAME_QUEUE_BYTE_CAP: usize = 8 * 1024 * 1024;
 
 /// Wakeable queue between `video_rx::run` and `view::render_loop`: lets window
@@ -212,8 +211,7 @@ async fn run_reader(
                 {
                     let mut k = counters.lock().unwrap();
                     k.rx_shard_bytes += len as u64;
-                    if (h.index == 0 || h.index == h.data) && h.data >= k.largest {
-                        k.largest = h.data;
+                    if h.index == 0 || h.index == h.data {
                         k.fec_pct = h.parity as u32 * 100 / h.data.max(1) as u32;
                     }
                 }

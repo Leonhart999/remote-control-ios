@@ -2988,7 +2988,7 @@ impl Connection {
             }
         };
 
-        if self.detect_spurious_loss(now, &ack, space, path) {
+        if self.detect_spurious_loss(&ack, space, path) {
             self.path_stats.get_mut(path).spurious_congestion_events += 1;
             self.path_data_mut(path)
                 .congestion
@@ -3124,32 +3124,21 @@ impl Connection {
         Ok(())
     }
 
-    fn detect_spurious_loss(
-        &mut self,
-        now: Instant,
-        ack: &frame::Ack,
-        space: SpaceId,
-        path: PathId,
-    ) -> bool {
+    fn detect_spurious_loss(&mut self, ack: &frame::Ack, space: SpaceId, path: PathId) -> bool {
         let lost_packets = &mut self.spaces[space].for_path(path).lost_packets;
 
         if lost_packets.is_empty() {
             return false;
         }
 
-        let mut max_reorder_dist: Option<u64> = None;
-        let mut max_spurious_rtt = Duration::ZERO;
         for range in ack.iter() {
-            let spurious_losses: Vec<(u64, Instant)> = lost_packets
+            let spurious_losses: Vec<u64> = lost_packets
                 .iter_range(range.clone())
-                .map(|(pn, info)| (pn, info.time_sent))
+                .map(|(pn, _)| pn)
                 .collect();
 
-            for (pn, time_sent) in spurious_losses {
+            for pn in spurious_losses {
                 lost_packets.remove(pn);
-                let dist = ack.largest.saturating_sub(pn);
-                max_reorder_dist = Some(max_reorder_dist.map_or(dist, |m| m.max(dist)));
-                max_spurious_rtt = max_spurious_rtt.max(now.saturating_duration_since(time_sent));
             }
         }
 
@@ -3157,30 +3146,7 @@ impl Connection {
         // then we have raised a spurious congestion event in the past.
         // We cannot conclude when there are remaining packets,
         // but future ACK frames might indicate a spurious loss detection.
-        let all_spurious = lost_packets.is_empty();
-
-        if space == SpaceId::Data
-            && let Some(max_reorder_dist) = max_reorder_dist
-        {
-            let pkt_ceiling = MAX_ADAPTIVE_PACKET_THRESHOLD.max(self.config.packet_threshold);
-            let time_ceiling = MAX_ADAPTIVE_TIME_THRESHOLD.max(self.config.time_threshold);
-            let path_data = self.path_data_mut(path);
-            let needed_pkt = max_reorder_dist.saturating_add(1).min(pkt_ceiling as u64) as u32;
-            if needed_pkt > path_data.packet_threshold {
-                path_data.packet_threshold = needed_pkt;
-            }
-
-            let rtt = path_data.rtt.conservative();
-            if !rtt.is_zero() {
-                let needed_time = (max_spurious_rtt.as_secs_f32() / rtt.as_secs_f32() + 0.125)
-                    .min(time_ceiling);
-                if needed_time > path_data.time_threshold {
-                    path_data.time_threshold = needed_time;
-                }
-            }
-        }
-
-        all_spurious
+        lost_packets.is_empty()
     }
 
     /// Drain lost packets that we reasonably think will never arrive
@@ -3363,18 +3329,10 @@ impl Connection {
 
         let path = self.path_data(path_id);
         let in_flight_mtu_probe = path.mtud.in_flight_mtu_probe();
-        let (packet_threshold, time_threshold) = if pn_space == SpaceId::Data {
-            (path.packet_threshold as u64, path.time_threshold)
-        } else {
-            (
-                self.config.packet_threshold as u64,
-                self.config.time_threshold,
-            )
-        };
         let loss_delay = path
             .rtt
             .conservative()
-            .mul_f32(time_threshold)
+            .mul_f32(self.config.time_threshold)
             .max(TIMER_GRANULARITY);
         let first_packet_after_rtt_sample = path.first_packet_after_rtt_sample;
 
@@ -3403,7 +3361,7 @@ impl Connection {
             // However, we avoid subtraction as it can panic and there's no
             // saturating equivalent of this subtraction operation with a Duration.
             let packet_too_old = now.saturating_duration_since(info.time_sent) >= loss_delay;
-            if packet_too_old || largest_acked_packet_pn >= packet + packet_threshold {
+            if packet_too_old || largest_acked_packet_pn >= packet + self.config.packet_threshold as u64 {
                 // The packet should be declared lost.
                 if Some(packet) == in_flight_mtu_probe {
                     // MTU probes are handled separately: they should not trigger
@@ -3590,14 +3548,7 @@ impl Connection {
 
             if lost_ack_eliciting {
                 self.path_stats.get_mut(path_id).congestion_events += 1;
-                let (cfg_pkt_threshold, cfg_time_threshold) =
-                    (self.config.packet_threshold, self.config.time_threshold);
-                let path = self.path_data_mut(path_id);
-                if in_persistent_congestion {
-                    path.packet_threshold = cfg_pkt_threshold;
-                    path.time_threshold = cfg_time_threshold;
-                }
-                path.congestion.on_congestion_event(
+                self.path_data_mut(path_id).congestion.on_congestion_event(
                     now,
                     largest_lost_sent,
                     in_persistent_congestion,
@@ -3720,21 +3671,25 @@ impl Connection {
                     Duration::ZERO
                 };
                 let pto_base = path.rtt.pto_base() + max_ack_delay;
-                let mut duration = pto_base;
-                for i in 1..=pto_count {
-                    let exponential_duration = pto_base * 2u32.pow(i.min(MAX_BACKOFF_EXPONENT));
-                    let max_duration = duration + max_interval;
-                    duration = exponential_duration.min(max_duration);
-                }
-                duration
+                let cap = max_interval.max(path.rtt.get().max(TIMER_GRANULARITY));
+                pto_base
+                    .saturating_mul(2u32.pow(pto_count.min(MAX_BACKOFF_EXPONENT)))
+                    .min(cap)
             };
 
             let Some(last_ack_eliciting) = pns.time_of_last_ack_eliciting_packet else {
                 continue;
             };
             // Base the deadline on when the last probe was sent, so the PTO
-            // doesn't fire before the response has had time to arrive.
-            let pto = last_ack_eliciting + duration;
+            // doesn't fire before the response has had time to arrive. If the
+            // capped deadline is already at or before `now` (e.g. inside
+            // `handle_timeout` before the probe is sent, or when a probe could
+            // not be sent), advance from `now` so the timer strictly progresses.
+            let pto = if last_ack_eliciting + duration <= now {
+                now + duration
+            } else {
+                last_ack_eliciting + duration
+            };
             if result.is_none_or(|(earliest_pto, _)| pto < earliest_pto) {
                 if path.anti_amplification_blocked(1) {
                     // Nothing would be able to be sent.
@@ -6999,13 +6954,6 @@ impl Connection {
         self.path_data(path_id).current_mtu()
     }
 
-    /// Returns the current adaptive Data-space `(packet_threshold, time_threshold)` for a path
-    #[cfg(test)]
-    pub(crate) fn path_thresholds(&self, path_id: PathId) -> (u32, f32) {
-        let path = self.path_data(path_id);
-        (path.packet_threshold, path.time_threshold)
-    }
-
     /// Triggers path validation on all paths
     #[cfg(test)]
     pub(crate) fn trigger_path_validation(&mut self) {
@@ -7670,12 +7618,6 @@ fn get_max_ack_delay(params: &TransportParameters) -> Duration {
 /// Prevents overflow and improves behavior in extreme circumstances.
 const MAX_BACKOFF_EXPONENT: u32 = 16;
 
-/// Upper bound on adaptive RFC 9002 §6.1.1 packet reordering threshold for Data space.
-const MAX_ADAPTIVE_PACKET_THRESHOLD: u32 = 128;
-
-/// Upper bound on adaptive RFC 9002 §6.1.2 time reordering threshold multiplier for Data space.
-const MAX_ADAPTIVE_TIME_THRESHOLD: f32 = 2.5;
-
 /// The max interval between successive tail-loss probes.
 ///
 /// This is the "normal" value we use.
@@ -7688,7 +7630,7 @@ const MIN_IDLE_FOR_FAST_PTO: Duration = Duration::from_secs(25);
 ///
 /// If the path or connection idle time is less than [`MIN_IDLE_FOR_FAST_PTO`] then we use
 /// this value to ensure we have plenty of retransmits before we reach the idle time.
-const MAX_PTO_FAST_INTERVAL: Duration = Duration::from_secs(1);
+const MAX_PTO_FAST_INTERVAL: Duration = Duration::from_millis(250);
 
 /// The RTT threshold above which we cap the PTO interval to 1.5 * smoothed_rtt
 ///

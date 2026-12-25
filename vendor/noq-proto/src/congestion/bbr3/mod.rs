@@ -174,6 +174,8 @@ enum BbrState {
 /// equivalent to BBR.ack_phase states <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-5.3.3.6>
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 enum AckPhase {
+    /// equivalent to ACKS_INIT
+    Init,
     /// equivalent to ACKS_PROBE_STARTING
     ProbeStarting,
     /// equivalent to ACKS_PROBE_STOPPING
@@ -525,6 +527,15 @@ pub struct Bbr3 {
     bw_probe_samples: bool,
     /// equivalent to BBR.loss_round_delivered: C.delivered during the first loss of the round
     loss_round_delivered: u64,
+    /// C.delivered at the start of the current loss round, paired with `loss_round_lost`.
+    loss_round_start_delivered: u64,
+    /// Bytes declared lost during the current loss round.
+    loss_round_lost: u64,
+    /// Configured loss threshold (`LOSS_THRESH` by default).
+    loss_thresh: f64,
+    /// Minimum and random added wait before entering `ProbeBw::Refill`.
+    min_probe_wait_ms: u64,
+    max_added_probe_wait_ms: u64,
     /// equivalent to BBR.loss_in_round: flag set to true when loss occurs during the round
     loss_in_round: bool,
     /// equivalent to BBR.loss_events_in_round: count of discontiguous loss events
@@ -653,7 +664,7 @@ impl Bbr3 {
             undo_inflight_shortterm: u64::MAX,
             bw_latest: 0.0,
             inflight_latest: 0,
-            max_bw_filter: MaxFilter::new(MAX_BW_FILTER_LEN as u64),
+            max_bw_filter: MaxFilter::new((MAX_BW_FILTER_LEN - 1) as u64),
             extra_acked_interval_start: None,
             extra_acked_delivered: 0,
             extra_acked_filter: MaxFilter::new(EXTRA_ACKED_FILTER_LEN as u64),
@@ -690,6 +701,15 @@ impl Bbr3 {
             in_recovery: false,
             reno_rounds_bound: RENO_ROUNDS_BOUNDS[0],
             loss_round_delivered: 0,
+            loss_round_start_delivered: 0,
+            loss_round_lost: 0,
+            loss_thresh: config.loss_thresh.unwrap_or(LOSS_THRESH),
+            min_probe_wait_ms: config
+                .min_probe_wait
+                .map_or(MIN_PROBE_WAIT_MS, |d| d.as_millis().min(u64::MAX as u128) as u64),
+            max_added_probe_wait_ms: config
+                .max_added_probe_wait
+                .map_or(MAX_ADDED_PROBE_WAIT_MS, |d| d.as_millis().min(u64::MAX as u128) as u64),
             loss_in_round: false,
             probe_rtt_done_stamp: None,
             probe_rtt_round_done: false,
@@ -744,6 +764,8 @@ impl Bbr3 {
         }
         self.adapt_lower_bounds_from_congestion();
         self.loss_in_round = false;
+        self.loss_round_lost = 0;
+        self.loss_round_start_delivered = self.delivered;
     }
 
     /// equivalent to BBRUpdateMaxBw <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-5.5.5>
@@ -781,9 +803,21 @@ impl Bbr3 {
         match self.state {
             BbrState::ProbeBw(ProbeBwSubstate::Refill)
             | BbrState::ProbeBw(ProbeBwSubstate::Up)
-            | BbrState::Startup => {}
+            | BbrState::Startup
+            | BbrState::ProbeRtt => {}
             _ => {
                 if self.loss_in_round {
+                    if self.loss_thresh > LOSS_THRESH {
+                        let round_delivered = self
+                            .delivered
+                            .saturating_sub(self.loss_round_start_delivered);
+                        let total = round_delivered.saturating_add(self.loss_round_lost);
+                        if self.loss_round_lost <= 2 * self.smss
+                            || (self.loss_round_lost as f64) <= (total as f64) * self.loss_thresh
+                        {
+                            return;
+                        }
+                    }
                     self.init_lower_bounds();
                     self.loss_lower_bounds();
                 }
@@ -840,7 +874,7 @@ impl Bbr3 {
             self.extra_acked_filter.update_max(self.round_count, extra);
             self.extra_acked = self.extra_acked_filter.get_max();
         } else {
-            self.extra_acked = extra; // In startup, just remember 1 round
+            self.extra_acked = Ord::min(extra, Ord::max(self.bdp, self.initial_cwnd));
         }
     }
 
@@ -962,6 +996,7 @@ impl Bbr3 {
         if !self.full_bw_reached {
             return;
         }
+        let growing_at_hi = self.is_cwnd_limited && self.cwnd >= self.inflight_longterm;
         self.adapt_long_term_model();
         let state = self.state;
         match state {
@@ -979,7 +1014,7 @@ impl Bbr3 {
                 self.bw_probe_samples = true;
                 self.start_probe_bw_up();
             }
-            BbrState::ProbeBw(ProbeBwSubstate::Up) if self.maybe_go_down() => {
+            BbrState::ProbeBw(ProbeBwSubstate::Up) if self.maybe_go_down(growing_at_hi) => {
                 self.start_probe_bw_down(now);
             }
             _ => {}
@@ -991,13 +1026,15 @@ impl Bbr3 {
         if self.ack_phase == AckPhase::ProbeStarting && self.round_start {
             self.ack_phase = AckPhase::ProbeFeedback;
         }
-        if self.ack_phase == AckPhase::ProbeStopping
-            && self.round_start
-            && let BbrState::ProbeBw(_) = self.state
-            && let Some(rate_sample) = self.rs
-            && !rate_sample.is_app_limited
-        {
-            self.advance_max_bw_filter();
+        if self.ack_phase == AckPhase::ProbeStopping && self.round_start {
+            self.ack_phase = AckPhase::Init;
+            self.bw_probe_samples = false;
+            if let BbrState::ProbeBw(_) = self.state
+                && let Some(rate_sample) = self.rs
+                && !rate_sample.is_app_limited
+            {
+                self.advance_max_bw_filter();
+            }
         }
         if !self.is_inflight_too_high() {
             if self.inflight_longterm == u64::MAX {
@@ -1080,13 +1117,13 @@ impl Bbr3 {
 
     /// equivalent to BBRInflight <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-5.6.4.2-2>
     fn get_inflight(&mut self, gain: f64) -> u64 {
-        let inflight_cap = self.bdp_multiple(self.max_bw, gain);
+        let inflight_cap = self.bdp_multiple(self.bw, gain);
         self.quantization_budget(inflight_cap)
     }
 
     /// equivalent to BBRIsTimeToGoDown <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-5.3.3.6-6>
-    fn maybe_go_down(&mut self) -> bool {
-        if self.is_cwnd_limited && self.cwnd >= self.inflight_longterm {
+    fn maybe_go_down(&mut self, growing_at_hi: bool) -> bool {
+        if growing_at_hi {
             self.reset_full_bw();
             if let Some(rate_sample) = self.rs {
                 self.full_bw = rate_sample.delivery_rate;
@@ -1266,6 +1303,7 @@ impl Bbr3 {
         if self.inflight == 0 && self.app_limited != 0 {
             self.idle_restart = true;
             self.extra_acked_interval_start = Some(now);
+            self.extra_acked_delivered = 0;
             match self.state {
                 BbrState::ProbeBw(_) => {
                     self.set_pacing_rate_with_gain(1.0);
@@ -1283,6 +1321,10 @@ impl Bbr3 {
         if let Some(probe_rtt_done_stamp) = self.probe_rtt_done_stamp
             && now > probe_rtt_done_stamp
         {
+            if self.probe_rtt_min_delay != Duration::from_secs(u64::MAX) {
+                self.min_rtt = self.probe_rtt_min_delay;
+                self.min_rtt_stamp = Some(now);
+            }
             self.probe_rtt_min_stamp = Some(now);
             self.restore_cwnd();
             self.exit_probe_rtt(now);
@@ -1347,7 +1389,7 @@ impl Bbr3 {
 
     /// equivalent to BBRUpdateMaxInflight <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-5.6.4.2-2>
     fn update_max_inflight(&mut self) {
-        let mut inflight_cap = self.bdp_multiple(self.max_bw, self.cwnd_gain);
+        let mut inflight_cap = self.bdp_multiple(self.bw, self.cwnd_gain);
         inflight_cap += self.extra_acked;
         self.max_inflight = self.quantization_budget(inflight_cap);
     }
@@ -1489,11 +1531,19 @@ impl Bbr3 {
             return;
         }
         if let Some(mut rate_sample) = self.rs {
-            rate_sample.tx_in_flight = p.tx_in_flight;
-            rate_sample.lost = self.lost.saturating_sub(p.lost);
+            let lost = self.lost.saturating_sub(p.lost);
+            rate_sample.tx_in_flight = if self.loss_thresh > LOSS_THRESH {
+                let resolved = self.delivered.saturating_sub(p.delivered).saturating_add(lost);
+                Ord::max(p.tx_in_flight, resolved)
+            } else {
+                p.tx_in_flight
+            };
+            rate_sample.lost = lost;
             rate_sample.is_app_limited = p.is_app_limited;
             self.rs = Some(rate_sample);
-            if self.is_inflight_too_high() {
+            if self.is_inflight_too_high()
+                && (self.loss_thresh <= LOSS_THRESH || lost > 2 * self.smss)
+            {
                 rate_sample.tx_in_flight = self.inflight_at_loss(p.size as u64);
                 self.rs = Some(rate_sample);
                 self.handle_inflight_too_high(now);
@@ -1536,7 +1586,7 @@ impl Bbr3 {
     /// equivalent to IsInflightTooHigh <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-5.5.10.2-1>
     fn is_inflight_too_high(&self) -> bool {
         if let Some(rate_sample) = self.rs {
-            return rate_sample.lost as f64 > rate_sample.tx_in_flight as f64 * LOSS_THRESH;
+            return rate_sample.lost as f64 > rate_sample.tx_in_flight as f64 * self.loss_thresh;
         }
         false
     }
@@ -1549,8 +1599,9 @@ impl Bbr3 {
         };
         let inflight_prev = rate_sample.tx_in_flight.saturating_sub(packet_size) as f64;
         let lost_prev = rate_sample.lost.saturating_sub(packet_size) as f64;
-        let lost_prefix = (LOSS_THRESH * inflight_prev - lost_prev) / (1.0 - LOSS_THRESH);
-        (inflight_prev + lost_prefix) as u64
+        let lost_prefix =
+            (self.loss_thresh * inflight_prev - lost_prev) / (1.0 - self.loss_thresh);
+        (inflight_prev + lost_prefix).max(self.min_pipe_cwnd as f64) as u64
     }
 
     /// equivalent to BBRHandleInflightTooHigh <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-5.5.10.2-1>
@@ -1597,6 +1648,8 @@ impl Bbr3 {
     /// equivalent to BBRResetCongestionSignals <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-5.5.10.3-8>
     fn reset_congestion_signals(&mut self) {
         self.loss_in_round = false;
+        self.loss_round_lost = 0;
+        self.loss_round_start_delivered = self.delivered;
         self.bw_latest = 0.0;
         self.inflight_latest = 0;
     }
@@ -1606,7 +1659,8 @@ impl Bbr3 {
         // 0 or 1
         self.rounds_since_bw_probe = self.probe_rng.random_bool(0.5) as u64;
         self.bw_probe_wait = Duration::from_millis(
-            MIN_PROBE_WAIT_MS + self.probe_rng.random_range(0..=MAX_ADDED_PROBE_WAIT_MS),
+            self.min_probe_wait_ms
+                + self.probe_rng.random_range(0..=self.max_added_probe_wait_ms),
         );
         // T_reno_bound = pick_randomly_either({62, 63})
         self.reno_rounds_bound = RENO_ROUNDS_BOUNDS[self.probe_rng.random_bool(0.5) as usize];
@@ -1787,6 +1841,7 @@ impl Bbr3 {
         // only process ecn here, regular packet loss is detected per packet in on_packet_lost.
         if is_ecn {
             self.lost += lost_bytes;
+            self.loss_round_lost = self.loss_round_lost.saturating_add(lost_bytes);
             let p_index_result = self.packets[space as usize]
                 .binary_search_by_key(&largest_lost_pn, |p| p.packet_number);
             if let Ok(p_index) = p_index_result {
@@ -1803,9 +1858,11 @@ impl Bbr3 {
             self.reset_short_term_model();
             self.inflight_longterm = u64::MAX;
             self.loss_in_round = false;
+            self.loss_round_lost = 0;
+            self.loss_round_start_delivered = self.delivered;
             self.max_bw = 0.0;
             self.bw = 0.0;
-            self.max_bw_filter = MaxFilter::new(MAX_BW_FILTER_LEN as u64);
+            self.max_bw_filter = MaxFilter::new((MAX_BW_FILTER_LEN - 1) as u64);
             self.full_bw_reached = false;
             self.reset_full_bw();
             self.enter_startup();
@@ -1822,6 +1879,7 @@ impl Bbr3 {
     ) {
         let lost_bytes_64 = lost_bytes as u64;
         self.lost += lost_bytes_64;
+        self.loss_round_lost = self.loss_round_lost.saturating_add(lost_bytes_64);
         let p_index_result =
             self.packets[space as usize].binary_search_by_key(&packet_number, |p| p.packet_number);
         if let Ok(p_index) = p_index_result {
@@ -2026,6 +2084,9 @@ pub struct Bbr3Config {
     drain_pacing_gain: Option<f64>,
     pacing_margin_percent: Option<f64>,
     default_cwnd_gain: Option<f64>,
+    loss_thresh: Option<f64>,
+    min_probe_wait: Option<Duration>,
+    max_added_probe_wait: Option<Duration>,
 }
 
 impl Bbr3Config {
@@ -2034,6 +2095,19 @@ impl Bbr3Config {
     /// Recommended value: `min(10 * max_datagram_size, max(2 * max_datagram_size, 14720))`
     pub fn initial_window(&mut self, value: u64) -> &mut Self {
         self.initial_window = value;
+        self
+    }
+
+    /// Maximum tolerated per-round loss ratio before treating loss as congestion (default 0.02).
+    pub fn loss_thresh(&mut self, value: f64) -> &mut Self {
+        self.loss_thresh = Some(value.clamp(0.01, 0.5));
+        self
+    }
+
+    /// Minimum and random added wait before entering `ProbeBw::Refill` (default 2s + 0..1s).
+    pub fn probe_wait(&mut self, min_wait: Duration, max_added: Duration) -> &mut Self {
+        self.min_probe_wait = Some(min_wait);
+        self.max_added_probe_wait = Some(max_added);
         self
     }
 }
@@ -2054,6 +2128,9 @@ impl Default for Bbr3Config {
             drain_pacing_gain: None,
             pacing_margin_percent: None,
             default_cwnd_gain: None,
+            loss_thresh: None,
+            min_probe_wait: None,
+            max_added_probe_wait: None,
         }
     }
 }
@@ -2237,6 +2314,7 @@ mod test {
             drain_pacing_gain: None,
             pacing_margin_percent: None,
             default_cwnd_gain: None,
+            ..Bbr3Config::default()
         };
         let mut bbr3 = Bbr3::new(Arc::new(config), 2500);
         bbr3.pick_probe_wait();

@@ -313,7 +313,9 @@ impl AudioSender {
                 self.conn.max_datagram_size().unwrap_or(MAX_RED_DATAGRAM).min(MAX_RED_DATAGRAM)
             };
             let pkt = self.red_enc.encode_with_limit(seq, ch, payload, level, now_ms, max_red);
-            let _ = self.conn.send_datagram(Bytes::from(pkt));
+            if crate::video_tx::audio_datagram_admitted(&self.conn, pkt.len()) {
+                let _ = self.conn.send_datagram(Bytes::from(pkt));
+            }
         } else if codec == CODEC_PCM24 {
             self.red_enc.reset();
             let body_len = 8 + payload.len();

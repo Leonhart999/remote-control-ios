@@ -702,7 +702,7 @@ async fn run_media(
 #[allow(clippy::too_many_arguments)]
 async fn stream(
     lease: &Lease,
-    send: SendStream,
+    mut send: SendStream,
     recv: RecvStream,
     quality: Quality,
     caps: u8,
@@ -710,6 +710,7 @@ async fn stream(
     access: Access,
 ) -> Result<()> {
     let conn = &lease.conn;
+    let _ = send.set_priority(100);
     let (input, input_rx) = mpsc::channel(64);
     let (clip_tx, clipboard) = mpsc::channel(4);
     let (local_clip_tx, local_clip_rx) = mpsc::channel(4);

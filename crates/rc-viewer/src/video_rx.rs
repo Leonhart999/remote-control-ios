@@ -1,8 +1,8 @@
 //! One datagram reader per connection. Playback queues, audio sinks and diagnostics
-//! belong to the endpoint, but ACK timing, repair and ordering do not.
+//! belong to the endpoint, but repair and ordering do not.
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::HashMap,
     time::{Duration, Instant},
 };
 
@@ -14,7 +14,7 @@ use rc_proto::{
 };
 use rc_stream::{
     fec::Assembler,
-    wire::{self, Ack, Resend, ShardHeader, T_AUDIO, T_AUDIO_RED},
+    wire::{self, Resend, ShardHeader, T_AUDIO, T_AUDIO_RED},
 };
 use tokio::sync::mpsc;
 
@@ -77,7 +77,6 @@ pub enum Sample {
 struct Pictures {
     asm: Assembler,
     ro: Reorder,
-    recent_acked: VecDeque<u32>,
     /// Tracks `repaired` for assembled frames until `push()` confirms they are queued.
     assembled_meta: HashMap<(u32, u32), bool>,
 }
@@ -87,7 +86,6 @@ impl Pictures {
         Self {
             asm: Assembler::new(FRAME_LINGER),
             ro: Reorder::default(),
-            recent_acked: VecDeque::with_capacity(64),
             assembled_meta: HashMap::new(),
         }
     }
@@ -105,7 +103,6 @@ impl Pictures {
         datagram: &[u8],
         now: Instant,
         out: &mut Vec<Delivered>,
-        ack: impl FnOnce(Ack),
         sample: &mut impl FnMut(Sample),
     ) {
         let Some((h, _)) = ShardHeader::parse(datagram) else { return };
@@ -115,19 +112,6 @@ impl Pictures {
         let pooled = Bytes::from_owner(self.asm.pooled_data(c.data));
         let (frame, recovered, resent) = (c.frame, c.recovered, c.resent);
         sample(Sample::Complete(frame));
-        let mut prev_mask = 0u32;
-        for &f in &self.recent_acked {
-            let diff = frame.wrapping_sub(f);
-            if (1..=32).contains(&diff) {
-                prev_mask |= 1u32 << (diff - 1);
-            }
-        }
-        if self.recent_acked.len() == 64 {
-            self.recent_acked.pop_front();
-        }
-        self.recent_acked.push_back(frame);
-        // ACK assembly, not playout: out-of-order frames can wait for their predecessors.
-        ack(Ack { frame, recovered, resent, prev_mask });
 
         let Some((header, body)) = FrameHeader::parse(&pooled) else { return };
         let bytes = pooled.len();
@@ -167,8 +151,7 @@ pub async fn run(
 ) {
     let mut first_idr_since = Some(Instant::now());
     let mut rx = Pictures::new();
-    rx.ro.rtt = Duration::from_secs_f64(rc_net::net::selected_path(&conn).1.max(0.0) / 1000.0);
-    rx.set_linger(rx.ro.frame_linger());
+    refresh_rtt(&mut rx, &conn);
     let mut tick = tokio::time::interval(REPORT_EVERY);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut delivered = Vec::new();
@@ -196,10 +179,7 @@ pub async fn run(
                     continue;
                 }
                 let now = Instant::now();
-                let ack = |a: Ack| {
-                    let _ = conn.send_datagram(Bytes::copy_from_slice(&a.encode()));
-                };
-                rx.push(&d, now, &mut delivered, ack, &mut sample);
+                rx.push(&d, now, &mut delivered, &mut sample);
                 if !deliver_frames(&mut rx, &ctrl, &mut delivered, &mut first_idr_since, &mut push, now) {
                     return;
                 }
@@ -252,9 +232,7 @@ pub async fn run(
             }
             _ = tick.tick(), if reporting => {
                 let now = Instant::now();
-                rx.ro.rtt = Duration::from_secs_f64(rc_net::net::selected_path(&conn).1.max(0.0) / 1000.0);
-                // Shards sent again must still find their frame.
-                rx.set_linger(rx.ro.frame_linger());
+                refresh_rtt(&mut rx, &conn);
                 rx.expire(now);
                 let r = rx.asm.take_report();
                 if r.shards_expected > 0 || r.rx_bytes > prev_rx_bytes {
@@ -314,6 +292,12 @@ fn deliver_frames(
     true
 }
 
+fn refresh_rtt(rx: &mut Pictures, conn: &Connection) {
+    rx.ro.rtt = Duration::from_secs_f64(rc_net::net::selected_path(conn).1.max(0.0) / 1000.0);
+    // Shards sent again must still find their frame.
+    rx.set_linger(rx.ro.frame_linger());
+}
+
 fn run_deadline(
     rx: &mut Pictures,
     conn: &Connection,
@@ -321,9 +305,12 @@ fn run_deadline(
     now: Instant,
     sample: &mut impl FnMut(Sample),
 ) {
+    refresh_rtt(rx, conn);
     for f in rx.ro.resends(now) {
         if let Some(shards) = rx.asm.wanted(f) {
             let _ = conn.send_datagram(Resend { frame: f, shards }.encode().into());
+        } else {
+            rx.ro.cancel_resend(f);
         }
     }
     let lost = rx.ro.lost;
@@ -365,12 +352,11 @@ mod tests {
     }
 
     #[test]
-    fn ack_recovered_frame_and_reorder_before_playout() {
+    fn recovered_frame_reorders_before_playout() {
         let now = Instant::now();
         let mut rx = Pictures::new();
         let epoch = start_epoch(&mut rx, now);
         let mut encoder = FrameEncoder::new();
-        let mut acks = Vec::new();
         let mut delivered = Vec::new();
         for frame in [11u32, 13, 12] {
             let header = FrameHeader { key: frame == 11, hevc: false, yuv444: false, width: 640, height: 480, host_us: frame };
@@ -389,15 +375,12 @@ mod tests {
                 if frame == 11 && i == 0 {
                     continue;
                 }
-                rx.push(pkt, now, &mut delivered, |a| acks.push(a), &mut |_| {});
+                rx.push(pkt, now, &mut delivered, &mut |_| {});
             }
             if frame == 13 {
-                assert_eq!(acks[1].frame, 13);
-                assert_eq!(acks[1].prev_mask, 0b10);
                 assert_eq!(delivered.len(), 1);
             }
         }
-        assert_eq!(acks[2].prev_mask, 1);
         assert_eq!(delivered.iter().map(|d| (d.epoch, d.frame)).collect::<Vec<_>>(), [(epoch, 11), (epoch, 12), (epoch, 13)]);
         for d in delivered {
             assert_eq!(d.header.host_us, d.frame);
@@ -431,11 +414,9 @@ mod tests {
         let layout = ShardLayout::new(fh.to_bytes().len() + body.len(), wire::SHARD_HDR + 12);
         let cur = enc.encode_frame_parts_with_layout(2, &fh.to_bytes(), &body, layout);
         let mut out = Vec::new();
-        let mut acks = Vec::new();
         for pkt in cur.iter() {
-            rx.push(pkt, now, &mut out, |a| acks.push(a), &mut |_| {});
+            rx.push(pkt, now, &mut out, &mut |_| {});
         }
-        assert_eq!(acks.len(), 1);
         assert_eq!(out.len(), 1);
         rx.note_queued(out[0].epoch, out[0].frame);
         let r = rx.asm.take_report();

@@ -1821,8 +1821,6 @@ fn stream(
     let mut last_change = Instant::now();
     // When the encoder's bitrate was last changed in place.
     let mut changed_at: Option<Instant> = None;
-    // Backoff after a failed or clamped set_bitrate so we don't spin Reset every frame.
-    let mut rate_cooldown_until: Option<Instant> = None;
     // Since when the encoder has been handing back nothing.
     let mut no_output_since: Option<Instant> = None;
     let mut inflight: Option<InFlightFrame> = None;
@@ -2047,10 +2045,6 @@ fn stream(
             let res = bridge.poll_output(&mut enc, ENCODE_TIMEOUT);
             (res, meta)
         } else {
-            if sh.want_key.load(Ordering::Relaxed) && tx.key_frame_queued() {
-                sh.want_key.store(false, Ordering::Relaxed);
-                log!("a key frame was asked for while the last one is still on its way: not sending another");
-            }
             if pending.is_none() && have_image && sh.want_key.load(Ordering::Relaxed) {
                 // A key frame was asked for while the screen is still: send the last image again.
                 pending = Some(qpc());
@@ -2069,7 +2063,7 @@ fn stream(
             if due.is_some_and(|d| Instant::now() < d) {
                 continue;
             }
-            let expensive = enc.is_qsv() || enc.rekeys_on_rate_change || quirks.rekeys || quirks.dies;
+            let expensive = enc.rekeys_on_rate_change || quirks.rekeys || quirks.dies;
             let Plan::Encode { chosen } = tx.plan() else {
                 // Pace to the next frame slot so we don't spin-call tx.plan() while
                 // the send buffer drains. A real screen update stays pending: it
@@ -2088,9 +2082,7 @@ fn stream(
                 quirks.rekeys = true;
                 quirks.remember_rate(rate_adapter, &enc);
                 last_change = Instant::now();
-            } else if rate_cooldown_until.is_none_or(|t| Instant::now() >= t)
-                && should_change(enc.bitrate, rate, last_change.elapsed(), expensive)
-            {
+            } else if should_change(enc.bitrate, rate, last_change.elapsed(), expensive) {
                 if quirks.dies {
                     // A new encoder starts with a key frame, like a change on an
                     // encoder that rekeys anyway.
@@ -2117,7 +2109,6 @@ fn stream(
                     no_output_since = None;
                     inflight = None;
                     changed_at = None;
-                    rate_cooldown_until = None;
                     if enc.preferred_input_size().unwrap_or((w, h)) != (pic_w, pic_h) {
                         return Ok(Next::Picture);
                     }
@@ -2126,11 +2117,6 @@ fn stream(
                     enc.set_bitrate(rate);
                     if enc.bitrate != prev {
                         changed_at = Some(Instant::now());
-                    }
-                    if should_change(enc.bitrate, rate, Duration::MAX, false) {
-                        rate_cooldown_until = Some(Instant::now() + Duration::from_secs(3));
-                    } else {
-                        rate_cooldown_until = None;
                     }
                 }
                 last_change = Instant::now();
@@ -2261,7 +2247,6 @@ fn stream(
                     quirks.no_hevc = true;
                 }
                 changed_at = None;
-                rate_cooldown_until = None;
                 no_output_since = None;
                 inflight = None;
                 let prev_bitrate = enc.bitrate;
@@ -2300,7 +2285,6 @@ fn stream(
                 quirks.dies = true;
                 quirks.remember_rate(rate_adapter, &enc);
                 changed_at = None;
-                rate_cooldown_until = None;
                 no_output_since = None;
                 inflight = None;
                 let prev_bitrate = enc.bitrate;
@@ -2324,7 +2308,6 @@ fn stream(
                     );
                     frames_since_rebuild = 0;
                     changed_at = None;
-                    rate_cooldown_until = None;
                     no_output_since = None;
                     inflight = None;
                     let prev_bitrate = enc.bitrate;
@@ -2545,8 +2528,8 @@ mod tests {
 
         // Cold session: no rate change when controller keeps the startup bitrate.
         assert!(!should_change(20_000_000, 20_000_000, Duration::ZERO, quirks.rekeys || quirks.dies));
-        // First real adjustment (>3%) passes through while quirks are unknown.
-        assert!(should_change(20_000_000, 18_000_000, Duration::ZERO, quirks.rekeys || quirks.dies));
+        // First real adjustment (>20% drop immediately, or >10% after 300 ms) passes through while quirks are unknown.
+        assert!(should_change(20_000_000, 15_000_000, Duration::ZERO, quirks.rekeys || quirks.dies));
 
         // Once the first real adjustment reveals rekey-on-rate-change, persist it
         // and switch subsequent adjustments to expensive gating.
@@ -2557,7 +2540,7 @@ mod tests {
         next.load_cached(adapter, enc_name, Codec::H264, false);
         assert!(next.rekeys && !next.dies);
         assert!(!should_change(18_000_000, 16_000_000, Duration::from_secs(2), next.rekeys || next.dies));
-        assert!(should_change(18_000_000, 14_000_000, Duration::from_secs(1), next.rekeys || next.dies));
+        assert!(should_change(18_000_000, 11_000_000, Duration::from_secs(3), next.rekeys || next.dies));
 
         // Recording `dies` is inherited by MFT encoders but never by QSV.
         next.dies = true;
