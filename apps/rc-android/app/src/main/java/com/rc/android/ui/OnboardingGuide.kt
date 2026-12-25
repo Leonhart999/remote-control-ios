@@ -15,6 +15,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
@@ -23,6 +24,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -1123,172 +1125,221 @@ internal fun ControlCenterGuidePage(
     onResetGuide: () -> Unit,
     macHost: Boolean = false,
 ) {
-    val sections = if (macHost) macGuideSections(activeMode, isEn) else GuideCatalog.guideSections(activeMode, isEn)
-    Column(
-        modifier = Modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(bottom = 2.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
+    val sections = remember(activeMode, isEn, macHost) {
+        if (macHost) macGuideSections(activeMode, isEn) else GuideCatalog.guideSections(activeMode, isEn)
+    }
+    val modeLabel = when (activeMode) {
+        TouchMode.Direct -> if (isEn) "Direct" else "直触模式"
+        TouchMode.Trackpad -> if (isEn) "Trackpad" else "触控板模式"
+    }
+
+    val leftCard: @Composable (Modifier) -> Unit = { cardMod ->
+        L2GlassCard(modifier = cardMod, contentSpacing = 10.dp) {
             Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(7.dp),
-                modifier = Modifier.weight(1f),
             ) {
+                Text(
+                    text = if (isEn) "Tutorials & Tips" else "教学与提示",
+                    color = L2Text1,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    style = L2TightTextStyle,
+                )
                 Box(
                     modifier = Modifier
-                        .height(26.dp)
-                        .clip(RoundedCornerShape(999.dp))
-                        .background(Color(0x1AFFFFFF))
-                        .border(0.5.dp, Color(0x1AFFFFFF), RoundedCornerShape(999.dp))
-                        .clickable(onClick = onBack)
-                        .padding(start = 7.dp, end = 10.dp),
+                        .clip(CircleShape)
+                        .background(Color(0x1DFFFFFF))
+                        .padding(horizontal = 8.dp, vertical = 3.dp),
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(
-                        text = if (isEn) "‹ Back" else "‹ 返回",
-                        color = Color.White,
-                        fontSize = 11.5.sp,
+                        text = modeLabel,
+                        color = L2Text2,
+                        fontSize = 10.sp,
                         fontWeight = FontWeight.Medium,
-                        style = GuideTightTextStyle,
+                        style = L2TightTextStyle,
                     )
                 }
+            }
+
+            Text(
+                text = if (isEn) {
+                    "Replay the interactive touch animation anytime, or reset onboarding tips to show first-use guides again."
+                } else {
+                    "随时重看触控手势动画演示，或重置全部引导提示以便下次进入各模块时重新显示。"
+                },
+                color = L2Text3,
+                fontSize = 10.5.sp,
+                lineHeight = 15.sp,
+            )
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(32.dp)
+                    .clip(CircleShape)
+                    .background(Color.White)
+                    .liquidPress(pressedScale = 0.97f, onClick = onReplayTouchDemo)
+                    .padding(horizontal = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.Center,
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.PlayArrow,
+                    contentDescription = null,
+                    tint = L2InkDark,
+                    modifier = Modifier.size(15.dp),
+                )
+                Spacer(modifier = Modifier.size(4.dp))
                 Text(
-                    text = if (isEn) "Gesture & UI Guide" else "操作指南",
-                    color = Color.White,
-                    fontSize = 13.5.sp,
+                    text = if (isEn) "Play Animated Touch Tutorial" else "观看触控动画教学",
+                    color = L2InkDark,
+                    fontSize = 11.5.sp,
                     fontWeight = FontWeight.SemiBold,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
-                    style = GuideTightTextStyle,
+                    style = L2TightTextStyle,
+                )
+            }
+
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(32.dp)
+                    .clip(CircleShape)
+                    .background(Color(0x18FFFFFF))
+                    .border(0.5.dp, Color(0x26FFFFFF), CircleShape)
+                    .liquidPress(pressedScale = 0.97f, onClick = onResetGuide)
+                    .padding(horizontal = 12.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = if (isEn) "Reset All Tutorials" else "重置全部教学提示",
+                    color = L2Text1,
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    style = L2TightTextStyle,
                 )
             }
         }
+    }
 
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(0.5.dp)
-                .background(Color(0x17FFFFFF)),
-        )
-
-        // One-tap replay of the animated Touch Guide
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(36.dp)
-                .clip(RoundedCornerShape(12.dp))
-                .background(Color(0xFFF5F5F7))
-                .clickable(onClick = onReplayTouchDemo)
-                .padding(horizontal = 12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.Center,
-        ) {
-            Icon(
-                imageVector = Icons.Rounded.PlayArrow,
-                contentDescription = null,
-                tint = Color(0xFF141519),
-                modifier = Modifier.size(16.dp),
-            )
-            Spacer(modifier = Modifier.size(4.dp))
-            Text(
-                text = if (isEn) "Play Animated Touch Tutorial" else "观看触控动画教学",
-                color = Color(0xFF141519),
-                fontSize = 12.sp,
-                fontWeight = FontWeight.SemiBold,
-                style = GuideTightTextStyle,
-            )
-        }
-
-        sections.forEach { sec ->
-            val cardShape = RoundedCornerShape(14.dp)
+    val rightCard: @Composable (Modifier, Boolean) -> Unit = { cardMod, wide ->
+        L2GlassCard(modifier = cardMod, contentSpacing = 8.dp) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(cardShape)
-                    .background(Color(0x0DFFFFFF))
-                    .border(0.5.dp, Color(0x26FFFFFF), cardShape)
-                    .padding(horizontal = 10.dp, vertical = 8.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
+                    .then(
+                        if (wide) {
+                            Modifier
+                                .heightIn(max = 310.dp)
+                                .verticalScroll(rememberScrollState())
+                        } else {
+                            Modifier
+                        },
+                    ),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    Icon(
-                        imageVector = sec.icon,
-                        contentDescription = null,
-                        tint = Color(0xE6FFFFFF),
-                        modifier = Modifier.size(13.5.dp),
-                    )
-                    Text(
-                        text = sec.title,
-                        color = Color(0xFFF5F5F7),
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        style = GuideTightTextStyle,
-                    )
-                    if (sec.badge != null) {
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(999.dp))
-                                .background(Color(0xFFF5F5F7))
-                                .padding(horizontal = 6.dp, vertical = 2.dp),
-                            contentAlignment = Alignment.Center,
+                sections.forEach { sec ->
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(Color(0x11FFFFFF))
+                            .padding(horizontal = 11.dp, vertical = 9.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
-                            Text(
-                                text = sec.badge,
-                                color = Color(0xFF141519),
-                                fontSize = 9.5.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                style = GuideTightTextStyle,
+                            Icon(
+                                imageVector = sec.icon,
+                                contentDescription = null,
+                                tint = L2Text1,
+                                modifier = Modifier.size(13.5.dp),
                             )
+                            Text(
+                                text = sec.title,
+                                color = L2Text1,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                style = L2TightTextStyle,
+                            )
+                            if (sec.badge != null) {
+                                Box(
+                                    modifier = Modifier
+                                        .clip(CircleShape)
+                                        .background(Color.White)
+                                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(
+                                        text = sec.badge,
+                                        color = L2InkDark,
+                                        fontSize = 9.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        style = L2TightTextStyle,
+                                    )
+                                }
+                            }
                         }
-                    }
-                }
-                sec.items.forEach { item ->
-                    Column(verticalArrangement = Arrangement.spacedBy(1.5.dp)) {
-                        Text(
-                            text = item.action,
-                            color = Color(0xE6FFFFFF),
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Medium,
-                            style = GuideTightTextStyle,
-                        )
-                        Text(
-                            text = item.detail,
-                            color = Color(0x99EBEBF5),
-                            fontSize = 10.5.sp,
-                            lineHeight = 14.sp,
-                            style = GuideTightTextStyle,
-                        )
+                        sec.items.forEach { item ->
+                            Column(verticalArrangement = Arrangement.spacedBy(1.5.dp)) {
+                                Text(
+                                    text = item.action,
+                                    color = L2Text1,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    style = L2TightTextStyle,
+                                )
+                                Text(
+                                    text = item.detail,
+                                    color = L2Text3,
+                                    fontSize = 10.5.sp,
+                                    lineHeight = 14.sp,
+                                )
+                            }
+                        }
                     }
                 }
             }
         }
+    }
 
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(34.dp)
-                .clip(RoundedCornerShape(11.dp))
-                .background(Color(0x14FFFFFF))
-                .border(0.5.dp, Color(0x26FFFFFF), RoundedCornerShape(11.dp))
-                .clickable(onClick = onResetGuide),
-            contentAlignment = Alignment.Center,
-        ) {
-            Text(
-                text = if (isEn) "Reset All Tutorials" else "重置全部教学提示",
-                color = Color(0xCCFFFFFF),
-                fontSize = 11.5.sp,
-                fontWeight = FontWeight.Medium,
-                style = GuideTightTextStyle,
-            )
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        L2SubHeader(
+            title = if (isEn) "Gesture & UI Guide" else "操作指南",
+            backLabel = if (isEn) "Back" else "返回",
+            onBack = onBack,
+        )
+        BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+            val wide = maxWidth >= L2WideBreakpoint
+            if (wide) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalAlignment = Alignment.Top,
+                ) {
+                    leftCard(Modifier.weight(0.36f))
+                    rightCard(Modifier.weight(0.64f), true)
+                }
+            } else {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    leftCard(Modifier.fillMaxWidth())
+                    rightCard(Modifier.fillMaxWidth(), false)
+                }
+            }
         }
     }
 }

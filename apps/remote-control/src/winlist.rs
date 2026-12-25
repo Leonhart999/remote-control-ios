@@ -234,6 +234,90 @@ pub fn focus_window_only(hwnd_raw: u64, monitors: &[MonitorDesc]) -> Option<u8> 
         .map(|r| monitor_for_rect(&r, monitors))
 }
 
+fn matches_explorer_title(title: &str, full: &str, leaf: &str) -> bool {
+    let t = title.trim();
+    let match_target = |target: &str| {
+        if target.is_empty() {
+            return false;
+        }
+        let n = target.len();
+        if t.len() == n {
+            return t.eq_ignore_ascii_case(target);
+        }
+        if let Some(prefix) = t.get(..n)
+            && prefix.eq_ignore_ascii_case(target)
+        {
+            let rest = &t[n..];
+            return rest.starts_with(" - ")
+                || rest.starts_with(" 和另外")
+                || rest.starts_with(" and ");
+        }
+        false
+    };
+    match_target(full) || match_target(leaf)
+}
+
+/// If a visible File Explorer (`CabinetWClass`) window already has `dir` as its active folder,
+/// brings it straight to the foreground and returns `true`.
+pub fn focus_explorer_for_dir(dir: &Path) -> bool {
+    let full = dir.to_string_lossy();
+    let full = full.trim_end_matches(['\\', '/']);
+    let leaf = dir.file_name().map(|s| s.to_string_lossy()).unwrap_or_default();
+    if full.is_empty() && leaf.is_empty() {
+        return false;
+    }
+    let _ = crate::desktop::follow();
+
+    struct Search<'a> {
+        full: &'a str,
+        leaf: &'a str,
+        found: u64,
+    }
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let s = unsafe { &mut *(lparam.0 as *mut Search<'_>) };
+        unsafe {
+            if !IsWindowVisible(hwnd).as_bool() || IsHungAppWindow(hwnd).as_bool() {
+                return BOOL(1);
+            }
+            let mut cloaked: u32 = 0;
+            let _ = DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAKED,
+                &mut cloaked as *mut u32 as *mut _,
+                size_of::<u32>() as u32,
+            );
+            if cloaked != 0 {
+                return BOOL(1);
+            }
+            let mut cls = [0u16; 64];
+            let cn = GetClassNameW(hwnd, &mut cls);
+            if cn <= 0 || String::from_utf16_lossy(&cls[..cn as usize]) != "CabinetWClass" {
+                return BOOL(1);
+            }
+            let tlen = GetWindowTextLengthW(hwnd);
+            if tlen <= 0 {
+                return BOOL(1);
+            }
+            let mut buf = vec![0u16; tlen as usize + 1];
+            let n = GetWindowTextW(hwnd, &mut buf);
+            if n > 0 {
+                let title = String::from_utf16_lossy(&buf[..n as usize]);
+                if matches_explorer_title(&title, s.full, s.leaf) {
+                    s.found = hwnd.0 as usize as u64;
+                    return BOOL(0);
+                }
+            }
+        }
+        BOOL(1)
+    }
+
+    let mut search = Search { full, leaf: &leaf, found: 0 };
+    unsafe {
+        let _ = EnumWindows(Some(enum_proc), LPARAM(&mut search as *mut Search<'_> as isize));
+    }
+    search.found != 0 && bring_to_front(search.found)
+}
+
 /// Computes a centered, work-area-clamped `(x, y, w, h)` placement on `work` for a
 /// window currently occupying `cur = (left, top, right, bottom)`.
 fn compute_target_rect(cur: (i32, i32, i32, i32), work: (i32, i32, i32, i32)) -> (i32, i32, i32, i32) {
@@ -1338,6 +1422,20 @@ fn friendly_app_name(app_key: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explorer_title_matches_single_and_multi_tab_windows() {
+        let full = r"C:\Users\admin\Downloads\RemoteControl";
+        let leaf = "RemoteControl";
+        assert!(matches_explorer_title("RemoteControl - 文件资源管理器", full, leaf));
+        assert!(matches_explorer_title("RemoteControl - File Explorer", full, leaf));
+        assert!(matches_explorer_title("RemoteControl 和另外 2 个标签页 - 文件资源管理器", full, leaf));
+        assert!(matches_explorer_title("RemoteControl and 1 more tab - File Explorer", full, leaf));
+        assert!(matches_explorer_title(r"C:\Users\admin\Downloads\RemoteControl - File Explorer", full, leaf));
+        assert!(matches_explorer_title("remotecontrol", full, leaf));
+        assert!(!matches_explorer_title("RemoteControl2 - File Explorer", full, leaf));
+        assert!(!matches_explorer_title("Downloads - 文件资源管理器", full, leaf));
+    }
 
     #[test]
     fn compute_target_rect_centers_and_clamps() {

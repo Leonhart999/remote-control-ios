@@ -90,10 +90,15 @@ class VirtualKbmGyroController(
     context: Context,
     private val onMouseDelta: (Int, Int) -> Unit,
 ) {
-    private val sensorManager = context.applicationContext.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
-    private val gyroSensor: Sensor? = sensorManager?.getDefaultSensor(Sensor.TYPE_GYROSCOPE)
+    private val appContext = context.applicationContext
+    private val sensorManager by lazy(LazyThreadSafetyMode.NONE) {
+        appContext.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
+    }
+    private val gyroSensor by lazy(LazyThreadSafetyMode.NONE) {
+        sensorManager?.getDefaultSensor(Sensor.TYPE_GYROSCOPE)
+    }
 
-    val hasGyroscope: Boolean = gyroSensor != null
+    val hasGyroscope: Boolean get() = gyroSensor != null
 
     private var started = false
     private var registered = false
@@ -167,10 +172,10 @@ class VirtualKbmGyroController(
     }
 
     private fun syncRegistration() {
-        val manager = sensorManager ?: return
-        val sensor = gyroSensor ?: return
         val shouldRegister = started && active
         if (shouldRegister == registered) return
+        val manager = sensorManager ?: return
+        val sensor = gyroSensor ?: return
         if (shouldRegister) {
             registered = manager.registerListener(listener, sensor, SensorManager.SENSOR_DELAY_GAME)
         } else {

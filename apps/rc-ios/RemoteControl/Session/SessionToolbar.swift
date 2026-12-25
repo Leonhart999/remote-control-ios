@@ -2,22 +2,19 @@ import SwiftUI
 import UIKit
 
 /// Controls floating at the top of the remote screen: back to the hub, touch mode, zoom reset,
-/// keyboard and the overflow menu (connection info, picture quality, relay route). Separate Liquid Glass controls on iOS 26 and later; one
-/// material capsule with thin dividers before. The caller places it in a `GlassGroup`.
+/// keyboard and the SLIM-G6-A control center toggle. Uses Dark Liquid Glass with pure-white
+/// active states and `#141519` dark ink (zero blue accent). The caller places it in a `GlassGroup`.
 struct SessionToolbar: View {
     @ObservedObject var model: AppModel
     @ObservedObject var screen: ScreenController
-    let gamepads: GamepadController
     let keyBarOpen: Bool
+    let controlCenterOpen: Bool
     let dimmed: Bool
     let isStreaming: Bool
     let onTouch: () -> Void
     let onKeyboard: () -> Void
+    let onToggleControlCenter: () -> Void
 
-    @State private var showingOptions = false
-    @State private var lockMouseAfterDismiss = false
-    @State private var rotateAfterDismiss = false
-    @State private var createDisplayAfterDismiss = false
     @Namespace private var glassNamespace
     @Environment(\.accessibilityShowButtonShapes) private var showButtonShapes
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -32,29 +29,14 @@ struct SessionToolbar: View {
         }
         // The controls have fixed 44 pt frames, so cap the glyph size at large text sizes.
         .dynamicTypeSize(...DynamicTypeSize.xxLarge)
-        // Outside the cap: the options form follows the user's full text size.
-        .sheet(isPresented: $showingOptions, onDismiss: optionsDismissed) {
-            NavigationStack {
-                optionsForm
-                    .navigationTitle("更多选项")
-                    .navigationBarTitleDisplayMode(.inline)
-                    .toolbar {
-                        ToolbarItem(placement: .confirmationAction) {
-                            Button("完成") { showingOptions = false }
-                        }
-                    }
-            }
-            .modifier(AppAppearanceModifier())
-        }
-        .opacity(dimmed && !keyBarOpen ? 0.36 : 1)
-        .scaleEffect(dimmed && !keyBarOpen && !reduceMotion ? 0.94 : 1)
+        .opacity(dimmed && !keyBarOpen && !controlCenterOpen ? 0.36 : 1)
+        .scaleEffect(dimmed && !keyBarOpen && !controlCenterOpen && !reduceMotion ? 0.94 : 1)
         .animation(Theme.Motion.fade, value: dimmed)
     }
 
     // MARK: - Layouts
 
-    /// iOS 26 and later: one glass shape per control, tinted keyboard button while the key
-    /// bar is open. Keep the reset slot in place so pinching never shifts the hit targets.
+    /// iOS 26 and later: one glass shape per control, pure-white active fill for keyboard / control center.
     private var glassLayout: some View {
         HStack(spacing: Theme.Spacing.s) {
             backButton
@@ -70,19 +52,21 @@ struct SessionToolbar: View {
             zoomResetSlot
 
             keyboardButton
+                .background(keyBarOpen ? Theme.ControlCenter.activeFill : Color.clear, in: Circle())
                 .overlay { borderIfNeeded(Circle()) }
-                .floatingGlass(in: Circle(), interactive: true, tint: keyboardTint)
+                .floatingGlass(in: Circle(), interactive: true)
                 .glassID("keyboard", in: glassNamespace)
 
             moreMenu
+                .background(controlCenterOpen ? Theme.ControlCenter.activeFill : Color.clear, in: Circle())
                 .overlay { borderIfNeeded(Circle()) }
                 .floatingGlass(in: Circle(), interactive: true)
                 .glassID("more", in: glassNamespace)
         }
-        .foregroundStyle(.primary)
+        .foregroundStyle(Theme.ControlCenter.textPrimary)
     }
 
-    /// Before iOS 26: a single material capsule with thin dividers.
+    /// Before iOS 26: a single dark liquid glass capsule with thin dividers.
     private var capsuleLayout: some View {
         HStack(spacing: 2) {
             backButton
@@ -92,13 +76,19 @@ struct SessionToolbar: View {
             zoomResetSlot
             divider
             keyboardButton
-                .background(keyboardFallbackFill, in: Circle())
+                .background(keyBarOpen ? Theme.ControlCenter.activeFill : Color.clear, in: Circle())
             divider
             moreMenu
+                .background(controlCenterOpen ? Theme.ControlCenter.activeFill : Color.clear, in: Circle())
         }
-        .foregroundStyle(.primary)
+        .foregroundStyle(Theme.ControlCenter.textPrimary)
         .padding(.horizontal, Theme.Spacing.xs)
         .floatingGlass(in: Capsule())
+        .overlay {
+            Capsule()
+                .strokeBorder(Theme.ControlCenter.rimGradient, lineWidth: 0.75)
+                .allowsHitTesting(false)
+        }
     }
 
     @ViewBuilder
@@ -161,6 +151,7 @@ struct SessionToolbar: View {
             onKeyboard()
         } label: {
             iconLabel("键盘", systemImage: keyBarOpen ? "keyboard.chevron.compact.down" : "keyboard")
+                .foregroundStyle(keyBarOpen ? Theme.ControlCenter.inkDark : Theme.ControlCenter.textPrimary)
         }
         .buttonStyle(.plain)
         .disabled(!isStreaming)
@@ -172,99 +163,14 @@ struct SessionToolbar: View {
         Button {
             playFeedbackHaptic(level: model.feedbackPrefs.uiHaptic, style: .light)
             onTouch()
-            model.setSessionSheetPresented(true)
-            showingOptions = true
+            onToggleControlCenter()
         } label: {
             iconLabel("更多选项", systemImage: "ellipsis")
+                .foregroundStyle(controlCenterOpen ? Theme.ControlCenter.inkDark : Theme.ControlCenter.textPrimary)
         }
         .buttonStyle(.plain)
-        .accessibilityHint("连接信息、显示器、画质、声音和断开连接")
-    }
-
-    private var optionsForm: some View {
-        Form {
-            Section {
-                HStack {
-                    Text(headerTitle)
-                    if model.privacyScreen {
-                        Spacer()
-                        Label(
-                            model.privacyPhysical
-                                ? model.tr("物理熄屏", "Physical Off")
-                                : model.tr("黑屏遮罩", "Black Overlay"),
-                            systemImage: model.privacyPhysical ? "power" : "eye.slash.fill"
-                        )
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(Color.accentColor)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .background(Color.accentColor.opacity(0.12), in: Capsule())
-                    }
-                }
-                if let w = model.activeWindow {
-                    let sub = RunningWindowItem.cleanSubtitle(title: w.title, appName: w.appName)
-                    if !sub.isEmpty { Text(sub) }
-                }
-                SessionOptionsReadout(streamSize: model.streamSize, telemetry: model.telemetry, isEnglish: model.isEnglish)
-            }
-            if model.phase == .connected || model.hasNoDisplay {
-                SessionMonitorSection(model: model, onSelect: hideOptions, onCreate: createDisplay)
-            }
-            SessionPictureInPictureSection(model: model, onAction: hideOptions)
-            Section("画质") {
-                qualityPicker("分辨率", options: QualityPrefs.resOptions, value: resBinding)
-                qualityPicker("帧率", options: QualityPrefs.fpsOptions, value: fpsBinding)
-                qualityPicker(model.tr("码率上限", "Max Bitrate"), options: QualityPrefs.mbpsOptions, value: mbpsBinding)
-            }
-            if UIDevice.current.userInterfaceIdiom == .pad, isStreaming {
-                Section {
-                    if screen.mouseLockPaused {
-                        Button(action: screen.cancelPausedMouseLock) {
-                            Label(model.tr("取消鼠标自动恢复", "Cancel Mouse Lock Resume"), systemImage: "lock.open")
-                        }
-                    } else {
-                        Button {
-                            lockMouseAfterDismiss = true
-                            hideOptions()
-                        } label: {
-                            Label(model.tr("锁定外接鼠标", "Lock External Mouse"), systemImage: "computermouse")
-                        }
-                    }
-                } footer: {
-                    Text(model.tr("短按 Esc 发送到电脑，长按 1 秒或轻点「解锁鼠标」退出锁定。游戏光标重新出现时会暂停手动锁定。",
-                                  "Tap Esc to send it to the computer. Hold for 1 second or tap Unlock Mouse to release. Manual capture pauses when the game cursor returns."))
-                }
-            }
-            if model.phase == .connected {
-                SessionInputSection(model: model, gamepads: gamepads)
-                SessionAudioSection(model: model)
-                SessionClipboardSection(model: model)
-            }
-            Section {
-                if showRouteOption {
-                    Toggle("只走中转", isOn: relayOnlyBinding)
-                }
-                Toggle("显示帧率与延迟", isOn: statsHudBinding)
-                NavigationLink {
-                    Form {
-                        TouchFeedbackSection(model: model)
-                    }
-                    .navigationTitle(model.tr("触控与反馈", "Touch & Feedback"))
-                    .navigationBarTitleDisplayMode(.inline)
-                } label: {
-                    Label(model.tr("触控与反馈", "Touch & Feedback"), systemImage: "hand.tap")
-                }
-                Button {
-                    rotateAfterDismiss = true
-                    showingOptions = false
-                } label: {
-                    Label("切换横竖屏", systemImage: "rotate.right")
-                }
-            }
-            Button(role: .destructive, action: disconnect) {
-                Label("断开连接", systemImage: "xmark.circle")
-            }
-        }
+        .accessibilityAddTraits(controlCenterOpen ? .isSelected : [])
+        .accessibilityHint("控制中心：显示器、声音、画质、文件传输和断开连接")
     }
 
     /// An icon-only label in a 44 pt circle that keeps its text for VoiceOver.
@@ -280,7 +186,7 @@ struct SessionToolbar: View {
     @ViewBuilder
     private func borderIfNeeded<S: InsettableShape>(_ shape: S) -> some View {
         if showButtonShapes {
-            shape.strokeBorder(Color.primary.opacity(0.6), lineWidth: 1)
+            shape.strokeBorder(Color.white.opacity(0.6), lineWidth: 1)
                 .allowsHitTesting(false)
                 .accessibilityHidden(true)
         }
@@ -288,7 +194,7 @@ struct SessionToolbar: View {
 
     private var divider: some View {
         Rectangle()
-            .fill(Color.primary.opacity(0.18))
+            .fill(Color.white.opacity(0.20))
             .frame(width: 0.5, height: 20)
             .accessibilityHidden(true)
     }
@@ -313,115 +219,7 @@ struct SessionToolbar: View {
         return model.touchMode == .trackpad ? model.tr("轻点切换为直触", "Switch to direct touch") : model.tr("轻点切换为触控板", "Switch to trackpad")
     }
 
-    /// Accent glass on the keyboard button while the key bar is open: the one tinted control.
-    private var keyboardTint: Color? {
-        keyBarOpen ? Color.accentColor : nil
-    }
-
-    /// The same open-state signal for the pre-iOS 26 capsule, as a fill inside the material.
-    private var keyboardFallbackFill: Color {
-        keyBarOpen ? Theme.Colors.onGlassActive : Color.clear
-    }
-
-    /// "电脑名 · 主屏 1", or the focused window's app instead of the computer.
-    private var headerTitle: String {
-        let monitor = model.monitors.first(where: { $0.index == model.currentMonitor })?.title ?? "主屏 1"
-        if let w = model.activeWindow {
-            return "\(w.displayApp) · \(monitor)"
-        }
-        return "\(model.activeDevice?.displayName ?? "电脑") · \(monitor)"
-    }
-
-    /// The relay switch only matters when a self-hosted relay exists.
-    private var showRouteOption: Bool {
-        model.ownRelayCount > 0 || model.activeDevice?.hasSelfHostedRelay == true
-    }
-
-    private func qualityPicker(_ title: String, options: [QualityPrefs.Option], value: Binding<Int>) -> some View {
-        Picker(title, selection: value) {
-            ForEach(options) { option in
-                Text(option.value == 0 ? model.tr(option.label, "Auto") : option.label).tag(option.value)
-            }
-        }
-        .pickerStyle(.menu)
-    }
-
-    private var resBinding: Binding<Int> {
-        Binding(get: { model.quality.resPreset }, set: { v in
-            onTouch()
-            var q = model.quality
-            q.resPreset = v
-            model.setQuality(q)
-        })
-    }
-
-    private var fpsBinding: Binding<Int> {
-        Binding(get: { model.quality.fpsPreset }, set: { v in
-            onTouch()
-            var q = model.quality
-            q.fpsPreset = v
-            model.setQuality(q)
-        })
-    }
-
-    private var mbpsBinding: Binding<Int> {
-        Binding(get: { model.quality.mbpsPreset }, set: { v in
-            onTouch()
-            var q = model.quality
-            q.mbpsPreset = v
-            model.setQuality(q)
-        })
-    }
-
-    private var relayOnlyBinding: Binding<Bool> {
-        Binding(get: { model.relayOnly }, set: {
-            onTouch()
-            model.setRelayOnly($0)
-        })
-    }
-
-    private var statsHudBinding: Binding<Bool> {
-        Binding(get: { model.showStatsHud }, set: {
-            onTouch()
-            model.setShowStatsHud($0)
-        })
-    }
-
     // MARK: - Actions
-
-    private func disconnect() {
-        model.disconnect()
-    }
-
-    private func hideOptions() {
-        onTouch()
-        showingOptions = false
-    }
-
-    private func createDisplay() {
-        createDisplayAfterDismiss = true
-        hideOptions()
-    }
-
-    private func optionsDismissed() {
-        let rotate = rotateAfterDismiss
-        let create = createDisplayAfterDismiss
-        let lockMouse = lockMouseAfterDismiss
-        rotateAfterDismiss = false
-        createDisplayAfterDismiss = false
-        lockMouseAfterDismiss = false
-        guard model.layer == .fullscreen else { return }
-        model.setSessionSheetPresented(false)
-        if create && !model.createVirtualDisplayOpen { model.openCreateVirtualDisplay() }
-        if lockMouse {
-            onTouch()
-            DispatchQueue.main.async { screen.startMouseLock() }
-        }
-        guard rotate else { return }
-        onTouch()
-        let scene = UIApplication.shared.connectedScenes.first { $0.activationState == .foregroundActive } as? UIWindowScene
-        model.toggleOrientation(in: scene)
-    }
 
     private func toggleTouchMode() {
         playFeedbackHaptic(level: model.feedbackPrefs.uiHaptic, style: .light)
@@ -451,7 +249,7 @@ private struct ZoomResetControl: View {
                 .monospacedDigit()
                 .lineLimit(1)
                 .minimumScaleFactor(0.65)
-                .foregroundStyle(Color.accentColor)
+                .foregroundStyle(Theme.ControlCenter.textPrimary)
                 .frame(width: 58, height: Theme.Size.hit)
                 .contentShape(Capsule())
         }
@@ -459,37 +257,5 @@ private struct ZoomResetControl: View {
         .accessibilityLabel("恢复原大小")
         .accessibilityValue(String(format: "%.1f 倍", Double(badge.scale)))
         .accessibilityHint("把放大的画面还原为 1 倍")
-    }
-}
-
-/// Keep frequent statistics updates local to this row so open quality pickers stay stable.
-private struct SessionOptionsReadout: View {
-    let streamSize: CGSize
-    @ObservedObject var telemetry: SessionTelemetry
-    let isEnglish: Bool
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text("\(Int(streamSize.width))×\(Int(streamSize.height))")
-            Text(metricsLine)
-            if telemetry.isVpnDegraded {
-                Text(isEnglish ? "VPN detected. Set relay domains to DIRECT in your proxy app or use rule mode." : "检测到系统 VPN，请在代理 App 中将中转域名设为 DIRECT 或切到规则模式")
-                    .font(.caption2)
-                    .foregroundStyle(.orange)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-        }
-        .monospacedDigit()
-        .foregroundStyle(.secondary)
-        .animation(nil, value: metricsLine)
-        .animation(nil, value: streamSize)
-    }
-
-    private var metricsLine: String {
-        let stats = telemetry.stats
-        var parts = ["\(stats.fps)\u{00A0}fps", "\(stats.rttMs)\u{00A0}ms"]
-        let path = stats.pathLabel(isEnglish: isEnglish)
-        if !path.isEmpty { parts.append(path) }
-        return parts.joined(separator: " · ")
     }
 }

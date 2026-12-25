@@ -96,12 +96,8 @@ impl Shared {
         true
     }
 
-    pub(super) fn revoke_file_offers(&self, st: &mut St, peer: EndpointId) {
+    pub(super) fn revoke_file_offers(&self, _st: &mut St, peer: EndpointId) {
         self.files.disconnect(Some(peer));
-        if let Err(e) = self.files.clear_offers(self.me, self.opts.service, |id| id == peer) {
-            let prefix = crate::i18n::tr("无法清理待取文件：", "Couldn't clear pending files: ");
-            self.notice(st, format!("{prefix}{e:#}"));
-        }
     }
 
     /// Codes void, temporary devices forgotten (`lobby_closed`), and their
@@ -116,9 +112,6 @@ impl Shared {
         }
         for &id in st.peers.keys().filter(|&&id| abandoned(id)) {
             self.files.disconnect(Some(id));
-        }
-        if let Err(e) = self.files.clear_offers(self.me, self.opts.service, abandoned) {
-            log!("clear forgotten file offers: {e:#}");
         }
     }
 

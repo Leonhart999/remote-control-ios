@@ -5,27 +5,37 @@ struct SessionAudioSection: View {
 
     var body: some View {
         Section {
+            SessionVolumeSlider(
+                title: model.tr("电脑扬声器", "Host Speaker"),
+                volume: model.audio.hostVolume,
+                active: model.audio.hostVolume > 0,
+                systemImage: "speaker.wave.2.fill",
+                mutedSystemImage: "speaker.slash.fill",
+                onMute: model.toggleHostAudioMute,
+                onSetVolume: model.setHostAudioVolume
+            )
             if model.audioEnabled {
                 SessionVolumeSlider(
-                    title: "传回本机", volume: model.audio.displayVolume, active: model.audio.isAudible,
-                    onMute: model.toggleStreamAudio, onSetVolume: model.setAudioVolume
+                    title: model.tr("传回本机", "This Device"),
+                    volume: model.audio.displayVolume,
+                    active: model.audio.isAudible,
+                    systemImage: "iphone",
+                    mutedSystemImage: "iphone.slash",
+                    onMute: model.toggleStreamAudio,
+                    onSetVolume: model.setAudioVolume
                 )
-                Toggle("无损 PCM", isOn: lossless)
-                Picker("声道", selection: channels) {
-                    Text("单声道").tag(1)
-                    Text("立体声").tag(2)
+                Toggle(model.tr("无损 PCM", "Lossless PCM"), isOn: lossless)
+                Picker(model.tr("声道", "Channels"), selection: channels) {
+                    Text(model.tr("单声道", "Mono")).tag(1)
+                    Text(model.tr("立体声", "Stereo")).tag(2)
                 }
             } else {
-                Button("启用电脑声音") { model.setAudioEnabled(true) }
+                Button(model.tr("启用电脑声音", "Enable Computer Audio")) { model.setAudioEnabled(true) }
             }
-            SessionVolumeSlider(
-                title: "对方电脑", volume: model.audio.hostVolume, active: model.audio.hostVolume > 0,
-                onMute: model.toggleHostAudioMute, onSetVolume: model.setHostAudioVolume
-            )
         } header: {
-            Text("声音")
+            Text(model.tr("声音", "Audio"))
         } footer: {
-            Text(model.audioEnabled ? model.audio.statusSummary : "未启用声音传回；仍可调节电脑音量。")
+            Text(model.audioEnabled ? model.audio.statusSummary : model.tr("未启用声音传回；仍可调节电脑音量。", "Audio stream off; you can still adjust computer volume."))
         }
     }
 

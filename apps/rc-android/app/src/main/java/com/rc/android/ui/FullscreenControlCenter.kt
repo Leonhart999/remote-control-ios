@@ -1,8 +1,14 @@
 package com.rc.android.ui
 
+import android.graphics.ColorMatrix
+import android.graphics.ColorMatrixColorFilter
+import android.graphics.Shader
+import android.os.Build
 import android.os.SystemClock
+import androidx.annotation.RequiresApi
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
@@ -19,13 +25,19 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -41,28 +53,39 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.HelpOutline
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
+import androidx.compose.material.icons.automirrored.rounded.ViewSidebar
 import androidx.compose.material.icons.automirrored.rounded.VolumeOff
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.DesktopAccessDisabled
+import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Keyboard
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Mouse
-import androidx.compose.material.icons.rounded.PowerSettingsNew
+import androidx.compose.material.icons.rounded.PhonelinkOff
 import androidx.compose.material.icons.rounded.Shield
+import androidx.compose.material.icons.rounded.Smartphone
 import androidx.compose.material.icons.rounded.SportsEsports
+import androidx.compose.material.icons.rounded.SwapVert
 import androidx.compose.material.icons.rounded.TouchApp
 import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material.icons.rounded.Upload
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableLongStateOf
@@ -74,26 +97,43 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.scale
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.RoundRect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.RenderEffect
+import androidx.compose.ui.graphics.asComposeRenderEffect
+import androidx.compose.ui.graphics.drawscope.clipPath
+import androidx.compose.ui.graphics.drawscope.translate
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.rc.android.input.KbmBlankTapMode
@@ -108,6 +148,8 @@ import com.rc.android.model.FeedbackPrefs
 import com.rc.android.model.GDRIVER_FAILED
 import com.rc.android.model.GDRIVER_INSTALLED
 import com.rc.android.model.GDRIVER_INSTALLING
+import com.rc.android.model.DEFAULT_GLASS_BLUR
+import com.rc.android.model.DEFAULT_GLASS_TRANSLUCENCY
 import com.rc.android.model.GDRIVER_NOT_INSTALLED
 import com.rc.android.model.LiveStats
 import com.rc.android.model.MAX_VIRTUAL_DISPLAYS
@@ -117,14 +159,98 @@ import com.rc.android.model.SessionPhase
 import com.rc.android.model.TouchMode
 import com.rc.android.model.VDISP_KIND_PERSISTENT
 import com.rc.android.model.VDRIVER_INSTALLED
+import com.rc.android.state.FileTransferSnapshot
 import kotlin.math.abs
 import kotlin.math.roundToInt
+
+// Apple iOS 26 Dark Liquid Glass tokens (monochrome white-active, zero blue, zero flat gray wireframes)
+private val CcSheetTintTop = Color(0x5C121622)
+private val CcSheetTintBottom = Color(0x730B0E17)
+private val CcSheetFallbackTop = Color(0xB8181C26)
+private val CcSheetFallbackBottom = Color(0xC80D1119)
+
+internal val CcGlassRimBrush = Brush.linearGradient(
+    colorStops = arrayOf(
+        0.00f to Color(0x85FFFFFF),
+        0.38f to Color(0x1FFFFFFF),
+        0.62f to Color(0x0AFFFFFF),
+        1.00f to Color(0x47FFFFFF),
+    ),
+    start = Offset.Zero,
+    end = Offset(Float.POSITIVE_INFINITY, Float.POSITIVE_INFINITY),
+)
+
+internal val CcWhiteActiveRimBrush = Brush.linearGradient(
+    colorStops = arrayOf(
+        0.00f to Color(0xFFFFFFFF),
+        0.40f to Color(0x73FFFFFF),
+        0.64f to Color(0x33FFFFFF),
+        1.00f to Color(0xC7FFFFFF),
+    ),
+    start = Offset.Zero,
+    end = Offset(Float.POSITIVE_INFINITY, Float.POSITIVE_INFINITY),
+)
+
+private val CcSheetOpticalRimBrush = Brush.linearGradient(
+    colorStops = arrayOf(
+        0.00f to Color(0xA3FFFFFF),
+        0.36f to Color(0x29FFFFFF),
+        0.60f to Color(0x0DFFFFFF),
+        1.00f to Color(0x5CFFFFFF),
+    ),
+    start = Offset.Zero,
+    end = Offset(Float.POSITIVE_INFINITY, Float.POSITIVE_INFINITY),
+)
+
+private val CcGlassCardBrush = Brush.linearGradient(
+    colors = listOf(Color(0x1BFFFFFF), Color(0x13FFFFFF)),
+    start = Offset.Zero,
+    end = Offset(Float.POSITIVE_INFINITY, Float.POSITIVE_INFINITY),
+)
+
+private val CcHairline = Color(0x1CFFFFFF)
+private val CcHeaderSep = Color(0x3DFFFFFF)
+private val CcTrackDark = Color(0x5C000000)
+private val CcSegTrackDark = Color(0x47000000)
+private val CcTrackRim = Color(0x21FFFFFF)
+private val CcWhiteActive = Color(0xF2FFFFFF)
+private val CcInkDark = Color(0xFF141519)
+private val CcText1 = Color(0xFAFFFFFF)
+private val CcText2 = Color(0xC2FFFFFF)
+private val CcText3 = Color(0x8FFFFFFF)
+private val CcTextOff = Color(0x75FFFFFF)
+private val CcGreen = Color(0xFF38D862)
+private val CcPingGreen = Color(0xFF6AF292)
+private val CcBadgeGreenBg = Color(0x2E38D862)
+private val CcBadgeGreenFg = Color(0xFF7DF59E)
+private val CcDanger = Color(0xFFFF6961)
+private val CcDangerBg = Color(0x29FF453A)
+private val CcWarn = Color(0xFFFFD166)
+private val CcMutedCoral = Color(0xFFFFA69E)
+
+@RequiresApi(Build.VERSION_CODES.S)
+private fun createCcGlassRenderEffect(radiusPx: Float, saturation: Float): RenderEffect? {
+    if (radiusPx <= 0.5f) {
+        return if (saturation != 1f) {
+            val cm = ColorMatrix().apply { setSaturation(saturation) }
+            android.graphics.RenderEffect.createColorFilterEffect(ColorMatrixColorFilter(cm))
+                .asComposeRenderEffect()
+        } else {
+            null
+        }
+    }
+    val blur = android.graphics.RenderEffect.createBlurEffect(radiusPx, radiusPx, Shader.TileMode.CLAMP)
+    val cm = ColorMatrix().apply { setSaturation(saturation) }
+    val sat = android.graphics.RenderEffect.createColorFilterEffect(ColorMatrixColorFilter(cm))
+    return android.graphics.RenderEffect.createChainEffect(sat, blur).asComposeRenderEffect()
+}
 
 internal enum class ControlCenterPage {
     Root,
     Display,
     Quality,
     Audio,
+    Files,
     Gamepad,
     KeyboardMouse,
     KeyboardMouseProfiles,
@@ -135,11 +261,104 @@ internal enum class ControlCenterPage {
 }
 
 @Composable
+private fun ControlCenterBackdropLayers(
+    translucency: Int,
+    glassEffect: androidx.compose.ui.graphics.RenderEffect?,
+    viewportSizePx: IntSize,
+    viewportOffsetInRoot: Offset,
+    sheetOffsetInRoot: Offset,
+    modifier: Modifier = Modifier,
+) {
+    val videoBackdrop = LocalVideoBackdrop.current
+    val hasBackdrop = videoBackdrop != null
+    val tintTop = (if (hasBackdrop) CcSheetTintTop else CcSheetFallbackTop)
+        .withGlassTranslucency(translucency)
+    val tintBottom = (if (hasBackdrop) CcSheetTintBottom else CcSheetFallbackBottom)
+        .withGlassTranslucency(translucency)
+    val sheetTintBrush = remember(tintTop, tintBottom) {
+        Brush.linearGradient(
+            colors = listOf(tintTop, tintBottom),
+            start = Offset.Zero,
+            end = Offset(Float.POSITIVE_INFINITY, Float.POSITIVE_INFINITY),
+        )
+    }
+
+    Box(modifier = modifier) {
+        if (videoBackdrop != null && viewportSizePx.width > 0 && viewportSizePx.height > 0) {
+            Canvas(
+                modifier = Modifier
+                    .matchParentSize()
+                    .graphicsLayer {
+                        if (glassEffect != null) {
+                            renderEffect = glassEffect
+                        }
+                        clip = true
+                    },
+            ) {
+                val dx = -(sheetOffsetInRoot.x - viewportOffsetInRoot.x)
+                val dy = -(sheetOffsetInRoot.y - viewportOffsetInRoot.y)
+                translate(dx, dy) {
+                    drawImage(
+                        image = videoBackdrop,
+                        dstOffset = IntOffset.Zero,
+                        dstSize = viewportSizePx,
+                    )
+                }
+            }
+        }
+
+        Box(
+            modifier = Modifier
+                .matchParentSize()
+                .background(sheetTintBrush)
+                .drawBehind {
+                    // Top vertical specular sheen (0x1A -> 0x05 @ 18% -> Transparent @ 44%)
+                    drawRect(
+                        brush = Brush.verticalGradient(
+                            colorStops = arrayOf(
+                                0.00f to Color(0x1AFFFFFF),
+                                0.18f to Color(0x05FFFFFF),
+                                0.44f to Color.Transparent,
+                                1.00f to Color.Transparent,
+                            ),
+                        ),
+                    )
+                    // Top-left radial glass highlight
+                    val tlRadius = size.width * 0.56f
+                    if (tlRadius > 1f) {
+                        drawRect(
+                            brush = Brush.radialGradient(
+                                colors = listOf(Color(0x1FFFFFFF), Color.Transparent),
+                                center = Offset(size.width * 0.14f, 0f),
+                                radius = tlRadius,
+                            ),
+                        )
+                    }
+                    // Bottom-right subtle counter-glow
+                    val brRadius = size.width * 0.44f
+                    if (brRadius > 1f) {
+                        drawRect(
+                            brush = Brush.radialGradient(
+                                colors = listOf(Color(0x0FFFFFFF), Color.Transparent),
+                                center = Offset(size.width * 0.92f, size.height),
+                                radius = brRadius,
+                            ),
+                        )
+                    }
+                },
+        )
+    }
+}
+
+@Composable
 internal fun FullscreenControlCenterPopover(
     state: RcUiState,
     liveStats: State<LiveStats>,
     menuPage: ControlCenterPage,
-    onCaptureMouse: (() -> Unit)?,
+    onClose: () -> Unit = {},
+    gameMouseActive: Boolean = false,
+    onToggleGameMouse: (() -> Unit)? = null,
+    onSetClipboardSyncEnabled: (Boolean) -> Unit = {},
     onNavigate: (ControlCenterPage) -> Unit,
     gamepadLayout: VirtualGamepadLayoutConfig,
     onGamepadLayoutChange: (VirtualGamepadLayoutConfig) -> Unit,
@@ -188,9 +407,13 @@ internal fun FullscreenControlCenterPopover(
     onDisconnect: () -> Unit,
     edgeAutoHide: Boolean,
     onToggleEdgeAutoHide: (Boolean) -> Unit,
+    capsuleSize: CapsuleSize = CapsuleSize.Medium,
+    onCapsuleSizeChange: (CapsuleSize) -> Unit = {},
     onNativeMultiTouchChange: (Boolean) -> Unit,
     onUpdateFeedbackPrefs: ((FeedbackPrefs) -> FeedbackPrefs) -> Unit = {},
     onResetFeedbackPrefs: () -> Unit = {},
+    onSetGlassTranslucency: (Int, Boolean) -> Unit = { _, _ -> },
+    onSetGlassBlur: (Int, Boolean) -> Unit = { _, _ -> },
     morphOrder: List<String>,
     onMorphOrderChange: (List<String>) -> Unit,
     customMorphKeys: List<MorphShortcutDef>,
@@ -198,190 +421,407 @@ internal fun FullscreenControlCenterPopover(
     onDeleteCustomMorphKey: (String) -> Unit,
     morphWidthPct: Int,
     onMorphWidthPctChange: (Int) -> Unit,
+    onMorphWidthPreviewActiveChange: (Boolean) -> Unit = {},
     onResetMorphShortcuts: () -> Unit,
+    fileTransfers: List<FileTransferSnapshot> = emptyList(),
+    onSendFiles: () -> Unit = {},
+    onOpenRemoteFileDir: () -> Unit = {},
+    onCancelTransfer: (String) -> Unit = {},
+    onRetryTransfer: (String) -> Unit = {},
     onReplayTouchDemo: () -> Unit,
     onResetOnboarding: () -> Unit,
     onShowToast: (String) -> Unit,
 ) {
     val s = RcL10n.current
     val cfg = LocalConfiguration.current
-    val maxPopoverH = (cfg.screenHeightDp.dp - 88.dp).coerceAtLeast(180.dp)
-    val maxPopoverW = (cfg.screenWidthDp.dp - 20.dp).coerceAtLeast(240.dp)
-    val popoverW = minOf(334.dp, maxPopoverW)
+    val density = LocalDensity.current
+    val translucency = LocalGlassTranslucency.current
+    val glassBlur = LocalGlassBlur.current
     val canCreateVirtualDisplay = state.sessionPhase == SessionPhase.Connected &&
         state.monitors.count { it.isVirtual } < MAX_VIRTUAL_DISPLAYS
 
-    FloatingGlass(
-        cornerRadius = 26.dp,
-        darkOverlay = true,
-        elevation = 20.dp,
+    var viewportSizePx by remember { mutableStateOf(IntSize.Zero) }
+    var viewportOffsetInRoot by remember { mutableStateOf(Offset.Zero) }
+    var sheetOffsetInRoot by remember { mutableStateOf(Offset.Zero) }
+
+    BoxWithConstraints(
         modifier = Modifier
-            .width(popoverW)
-            .heightIn(max = maxPopoverH),
+            .fillMaxSize()
+            .onGloballyPositioned { coords ->
+                viewportSizePx = coords.size
+                viewportOffsetInRoot = coords.positionInRoot()
+            }
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = onClose,
+            ),
+        contentAlignment = Alignment.Center,
     ) {
-        Column(
+        val availW = maxWidth
+        val availH = maxHeight
+        val isDual = availW >= 580.dp
+        val isTablet = availW >= 960.dp && availH >= 560.dp
+        val isNarrow = availW < 390.dp
+
+        // FullscreenControlCenterPopover only renders inside immersive AppLayer.Fullscreen
+        // (systemBars hidden). Reading statusBars/navigationBars/systemBars here causes a
+        // 1-2 frame layout bounce when returning from non-immersive system pickers.
+        val layoutDirection = LocalLayoutDirection.current
+        val symHorizInset = with(density) {
+            maxOf(
+                WindowInsets.displayCutout.getLeft(density, layoutDirection),
+                WindowInsets.displayCutout.getRight(density, layoutDirection),
+            ).toDp()
+        }
+        val topInset = with(density) {
+            WindowInsets.displayCutout.getTop(density).toDp()
+        }
+        val bottomInset = with(density) {
+            WindowInsets.displayCutout.getBottom(density).toDp()
+        }
+        val horizPad = maxOf(symHorizInset + 8.dp, 12.dp)
+        val topPad = topInset + 12.dp
+        val bottomPad = bottomInset + 12.dp
+        val slotPadding = PaddingValues(
+            start = horizPad,
+            end = horizPad,
+            top = topPad,
+            bottom = bottomPad,
+        )
+        val effectiveW = (availW - horizPad * 2).coerceAtLeast(if (isDual) 320.dp else 260.dp)
+        val effectiveH = (availH - topPad - bottomPad).coerceAtLeast(220.dp)
+        val sheetWidth = if (isDual) {
+            minOf(effectiveW, if (isTablet) 820.dp else 760.dp).coerceAtLeast(320.dp)
+        } else {
+            minOf(effectiveW, 420.dp).coerceAtLeast(260.dp)
+        }
+        val dualTargetHeight = minOf(
+            effectiveH,
+            if (isTablet) 408.dp else 368.dp,
+        )
+        val singleMaxHeight = minOf(
+            effectiveH,
+            680.dp,
+        )
+
+        val sheetCorner = when {
+            isTablet -> 30.dp
+            isNarrow -> 26.dp
+            else -> 28.dp
+        }
+        val sheetPadTop = when {
+            isTablet -> 15.dp
+            isNarrow -> 11.dp
+            else -> 12.dp
+        }
+        val sheetPadH = when {
+            isTablet -> 18.dp
+            isNarrow -> 11.dp
+            else -> 16.dp
+        }
+        val sheetPadBottom = when {
+            isTablet -> 16.dp
+            isNarrow -> 12.dp
+            else -> 13.dp
+        }
+        val sheetShape = RoundedCornerShape(sheetCorner)
+        val slideOffsetPx = with(density) { 12.dp.roundToPx() }
+        val blurPx = with(density) { scaleGlassBlurRadius(16.dp, glassBlur).toPx() }
+        val glassEffect = remember(blurPx) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                createCcGlassRenderEffect(blurPx, 2.0f)
+            } else {
+                null
+            }
+        }
+
+        Box(
             modifier = Modifier
-                .fillMaxWidth()
-                .background(Color(0xD618191D))
-                .verticalScroll(rememberScrollState())
-                .clickable(
-                    interactionSource = remember { MutableInteractionSource() },
-                    indication = null,
-                ) {}
-                .padding(start = 13.dp, end = 13.dp, top = 11.dp, bottom = 10.dp),
+                .fillMaxSize()
+                .padding(slotPadding),
+            contentAlignment = Alignment.Center,
         ) {
-            AnimatedContent(
-                targetState = menuPage,
-                transitionSpec = {
-                    val goingForward = (targetState != ControlCenterPage.Root && initialState == ControlCenterPage.Root) ||
-                        (initialState == ControlCenterPage.KeyboardMouse && targetState == ControlCenterPage.KeyboardMouseProfiles)
-                    if (goingForward) {
-                        (fadeIn(tween(150)) + slideInHorizontally(tween(170)) { it / 5 }) togetherWith
-                            (fadeOut(tween(110)) + slideOutHorizontally(tween(150)) { -it / 6 })
-                    } else {
-                        (fadeIn(tween(150)) + slideInHorizontally(tween(170)) { -it / 5 }) togetherWith
-                            (fadeOut(tween(110)) + slideOutHorizontally(tween(150)) { it / 6 })
+            val sizeModifier = if (isDual) {
+                Modifier
+                    .width(sheetWidth)
+                    .height(dualTargetHeight)
+            } else {
+                Modifier
+                    .width(sheetWidth)
+                    .heightIn(max = singleMaxHeight)
+            }
+
+            Box(
+                modifier = sizeModifier
+                    .animateContentSize(
+                        animationSpec = spring(dampingRatio = 0.82f, stiffness = 420f),
+                    )
+                    .shadow(
+                        elevation = 24.dp,
+                        shape = sheetShape,
+                        ambientColor = Color(0x8F000000),
+                        spotColor = Color(0x8F000000),
+                    )
+                    .clip(sheetShape)
+                    .onGloballyPositioned { coords ->
+                        sheetOffsetInRoot = coords.positionInRoot()
                     }
-                },
-                label = "controlCenterPage",
-            ) { page ->
-                when (page) {
-                    ControlCenterPage.Root -> ControlCenterRootPage(
-                        state = state,
-                        liveStats = liveStats,
-                        canCreateVirtualDisplay = canCreateVirtualDisplay,
-                        onSelectMonitor = onSelectMonitor,
-                        onOpenCreateVirtualDisplay = onOpenCreateVirtualDisplay,
-                        onToggleAudioEnabled = onToggleAudioEnabled,
-                        onSetAudioVolume = onSetAudioVolume,
-                        onToggleHostAudioMute = onToggleHostAudioMute,
-                        onSetHostAudioVolume = onSetHostAudioVolume,
-                        edgeAutoHide = edgeAutoHide,
-                        onToggleEdgeAutoHide = onToggleEdgeAutoHide,
-                        onNativeMultiTouchChange = onNativeMultiTouchChange,
-                        morphOrderCount = morphOrder.size,
-                        onCaptureMouse = onCaptureMouse,
-                        onNavigate = onNavigate,
-                    )
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                    ) {},
+            ) {
+                ControlCenterBackdropLayers(
+                    translucency = translucency,
+                    glassEffect = glassEffect,
+                    viewportSizePx = viewportSizePx,
+                    viewportOffsetInRoot = viewportOffsetInRoot,
+                    sheetOffsetInRoot = sheetOffsetInRoot,
+                    modifier = Modifier.matchParentSize(),
+                )
 
-                    ControlCenterPage.Display -> ControlCenterDisplayPage(
-                        state = state,
-                        onSetMonitorDpi = onSetMonitorDpi,
-                        onToggleRememberMonitorDpi = onToggleRememberMonitorDpi,
-                        canCreate = canCreateVirtualDisplay,
-                        onBack = { onNavigate(ControlCenterPage.Root) },
-                        onSelectMonitor = onSelectMonitor,
-                        onCloseVirtualDisplay = onCloseVirtualDisplay,
-                        onOpenCreateVirtualDisplay = onOpenCreateVirtualDisplay,
-                    )
+                // Content host
+                Box(
+                    modifier = (if (isDual) Modifier.fillMaxSize() else Modifier.fillMaxWidth())
+                        .padding(
+                            start = sheetPadH,
+                            top = sheetPadTop,
+                            end = sheetPadH,
+                            bottom = sheetPadBottom,
+                        ),
+                ) {
+                    AnimatedContent(
+                        targetState = menuPage,
+                        transitionSpec = {
+                            val goingForward =
+                                (targetState != ControlCenterPage.Root && initialState == ControlCenterPage.Root) ||
+                                    (initialState == ControlCenterPage.KeyboardMouse &&
+                                        targetState == ControlCenterPage.KeyboardMouseProfiles)
+                            if (goingForward) {
+                                (fadeIn(tween(220)) + slideInHorizontally(tween(220)) { slideOffsetPx }) togetherWith
+                                    (fadeOut(tween(180)) + slideOutHorizontally(tween(220)) { -slideOffsetPx })
+                            } else {
+                                (fadeIn(tween(220)) + slideInHorizontally(tween(220)) { -slideOffsetPx }) togetherWith
+                                    (fadeOut(tween(180)) + slideOutHorizontally(tween(220)) { slideOffsetPx })
+                            }
+                        },
+                        label = "controlCenterPage",
+                    ) { page ->
+                        when (page) {
+                            ControlCenterPage.Root -> ControlCenterRootPage(
+                                state = state,
+                                liveStats = liveStats,
+                                isDual = isDual,
+                                isTablet = isTablet,
+                                isNarrow = isNarrow,
+                                canCreateVirtualDisplay = canCreateVirtualDisplay,
+                                fileTransfers = fileTransfers,
+                                gameMouseActive = gameMouseActive,
+                                onToggleGameMouse = onToggleGameMouse,
+                                onSetClipboardSyncEnabled = onSetClipboardSyncEnabled,
+                                onTogglePrivacyScreen = onTogglePrivacyScreen,
+                                onToggleVirtualGamepad = onToggleVirtualGamepad,
+                                onToggleVirtualKbm = onToggleVirtualKbm,
+                                onSelectMonitor = onSelectMonitor,
+                                onOpenCreateVirtualDisplay = onOpenCreateVirtualDisplay,
+                                onToggleAudioEnabled = onToggleAudioEnabled,
+                                onSetAudioVolume = onSetAudioVolume,
+                                onToggleHostAudioMute = onToggleHostAudioMute,
+                                onSetHostAudioVolume = onSetHostAudioVolume,
+                                edgeAutoHide = edgeAutoHide,
+                                onToggleEdgeAutoHide = onToggleEdgeAutoHide,
+                                onNativeMultiTouchChange = onNativeMultiTouchChange,
+                                morphOrderCount = morphOrder.size,
+                                onSendFiles = onSendFiles,
+                                onOpenRemoteFileDir = onOpenRemoteFileDir,
+                                onShowToast = onShowToast,
+                                onClose = onClose,
+                                onNavigate = onNavigate,
+                            )
 
-                    ControlCenterPage.Quality -> ControlCenterQualityPage(
-                        state = state,
-                        liveStats = liveStats,
-                        onBack = { onNavigate(ControlCenterPage.Root) },
-                        onUpdateQuality = onUpdateQuality,
-                    )
+                            ControlCenterPage.Files -> ControlCenterFilesPage(
+                                peerName = state.activeDevice?.name.orEmpty(),
+                                transfers = fileTransfers,
+                                isDual = isDual,
+                                onSendFiles = onSendFiles,
+                                onOpenRemoteFileDir = onOpenRemoteFileDir,
+                                onCancel = onCancelTransfer,
+                                onRetry = onRetryTransfer,
+                                onShowToast = onShowToast,
+                                onBack = { onNavigate(ControlCenterPage.Root) },
+                                onClose = onClose,
+                            )
 
-                    ControlCenterPage.Audio -> ControlCenterAudioPage(
-                        audio = state.audio,
-                        onBack = { onNavigate(ControlCenterPage.Root) },
-                        onSetLossless = onSetAudioLossless,
-                        onSetChannels = onSetAudioChannels,
-                    )
+                            ControlCenterPage.Display -> ControlCenterDisplayPage(
+                                state = state,
+                                isDual = isDual,
+                                onSetMonitorDpi = onSetMonitorDpi,
+                                onToggleRememberMonitorDpi = onToggleRememberMonitorDpi,
+                                canCreate = canCreateVirtualDisplay,
+                                onBack = { onNavigate(ControlCenterPage.Root) },
+                                onClose = onClose,
+                                onSelectMonitor = onSelectMonitor,
+                                onCloseVirtualDisplay = onCloseVirtualDisplay,
+                                onOpenCreateVirtualDisplay = onOpenCreateVirtualDisplay,
+                            )
 
-                    ControlCenterPage.Gamepad -> ControlCenterGamepadPage(
-                        virtualGamepadOpen = state.virtualGamepadOpen,
-                        gamepadDriverStatus = state.gamepadDriverStatus,
-                        gamepadDriverError = state.gamepadDriverError,
-                        layout = gamepadLayout,
-                        onBack = { onNavigate(ControlCenterPage.Root) },
-                        onToggleGamepad = onToggleVirtualGamepad,
-                        onStartEditLayout = onStartEditGamepadLayout,
-                        onLayoutChange = onGamepadLayoutChange,
-                        onInstallDriver = onInstallGamepadDriver,
-                    )
+                            ControlCenterPage.Quality -> ControlCenterQualityPage(
+                                state = state,
+                                liveStats = liveStats,
+                                isDual = isDual,
+                                onBack = { onNavigate(ControlCenterPage.Root) },
+                                onClose = onClose,
+                                onUpdateQuality = onUpdateQuality,
+                            )
 
-                    ControlCenterPage.KeyboardMouse -> ControlCenterKbmPage(
-                        enabled = state.virtualKbmOpen,
-                        activeProfile = activeKbmProfile,
-                        profiles = kbmProfiles,
-                        strings = s.kbmStrings,
-                        onBack = { onNavigate(ControlCenterPage.Root) },
-                        onToggleEnabled = onToggleVirtualKbm,
-                        onSelectProfile = onSelectKbmProfile,
-                        onOpenManageProfiles = { onNavigate(ControlCenterPage.KeyboardMouseProfiles) },
-                        onSetCameraMode = onSetKbmCameraMode,
-                        onSetBlankTapMode = onSetKbmBlankTapMode,
-                        onSetSensitivity = onSetKbmSensitivity,
-                        onSetOpacity = onSetKbmOpacity,
-                        onPreviewOpacity = onPreviewKbmOpacity,
-                        onOpenEditLayout = onStartEditKbmLayout,
-                        hasGyroscope = hasGyroscope,
-                        onSetGyroMode = onSetKbmGyroMode,
-                        onSetGyroSensitivity = onSetKbmGyroSensitivity,
-                    )
+                            ControlCenterPage.Audio -> ControlCenterAudioPage(
+                                audio = state.audio,
+                                isDual = isDual,
+                                onBack = { onNavigate(ControlCenterPage.Root) },
+                                onClose = onClose,
+                                onSetLossless = onSetAudioLossless,
+                                onSetChannels = onSetAudioChannels,
+                            )
 
-                    ControlCenterPage.KeyboardMouseProfiles -> ControlCenterKbmProfilesPage(
-                        activeProfileId = activeKbmProfile.id,
-                        profiles = kbmProfiles,
-                        isPortrait = cfg.orientation == android.content.res.Configuration.ORIENTATION_PORTRAIT,
-                        strings = s.kbmStrings,
-                        onBack = { onNavigate(ControlCenterPage.KeyboardMouse) },
-                        onSelectProfile = onSelectKbmProfile,
-                        onCreateProfile = onCreateKbmProfile,
-                        onRenameProfile = onRenameKbmProfile,
-                        onDuplicateProfile = onDuplicateKbmProfile,
-                        onDeleteProfile = onDeleteKbmProfile,
-                        deletedProfileName = deletedKbmProfileName,
-                        onUndoDelete = onUndoDeleteKbmProfile,
-                        onExportShareCode = onExportKbmShareCode,
-                        onImportShareCode = onImportKbmShareCode,
-                    )
+                            ControlCenterPage.Gamepad -> ControlCenterGamepadPage(
+                                virtualGamepadOpen = state.virtualGamepadOpen,
+                                gamepadDriverStatus = state.gamepadDriverStatus,
+                                gamepadDriverError = state.gamepadDriverError,
+                                layout = gamepadLayout,
+                                isDual = isDual,
+                                onBack = { onNavigate(ControlCenterPage.Root) },
+                                onClose = onClose,
+                                onToggleGamepad = onToggleVirtualGamepad,
+                                onStartEditLayout = onStartEditGamepadLayout,
+                                onLayoutChange = onGamepadLayoutChange,
+                                onInstallDriver = onInstallGamepadDriver,
+                            )
 
-                    ControlCenterPage.Security -> ControlCenterSecurityPage(
-                        state = state,
-                        onBack = { onNavigate(ControlCenterPage.Root) },
-                        onTogglePrivacyScreen = onTogglePrivacyScreen,
-                        onToggleAutoPrivacy = onToggleAutoPrivacy,
-                        onSetPrivacyOverlay = onSetPrivacyOverlay,
-                        onToggleLockOnDisconnect = onToggleLockOnDisconnect,
-                        onUnlockNow = onUnlockNow,
-                        onSendCtrlAltDel = onSendCtrlAltDel,
-                        onDisconnect = onDisconnect,
-                        onShowToast = onShowToast,
-                    )
+                            ControlCenterPage.KeyboardMouse -> Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .verticalScroll(rememberScrollState()),
+                            ) {
+                                ControlCenterKbmPage(
+                                    enabled = state.virtualKbmOpen,
+                                    activeProfile = activeKbmProfile,
+                                    profiles = kbmProfiles,
+                                    strings = s.kbmStrings,
+                                    onBack = { onNavigate(ControlCenterPage.Root) },
+                                    onToggleEnabled = onToggleVirtualKbm,
+                                    onSelectProfile = onSelectKbmProfile,
+                                    onOpenManageProfiles = { onNavigate(ControlCenterPage.KeyboardMouseProfiles) },
+                                    onSetCameraMode = onSetKbmCameraMode,
+                                    onSetBlankTapMode = onSetKbmBlankTapMode,
+                                    onSetSensitivity = onSetKbmSensitivity,
+                                    onSetOpacity = onSetKbmOpacity,
+                                    onPreviewOpacity = onPreviewKbmOpacity,
+                                    hasGyroscope = hasGyroscope,
+                                    onSetGyroMode = onSetKbmGyroMode,
+                                    onSetGyroSensitivity = onSetKbmGyroSensitivity,
+                                    onOpenEditLayout = onStartEditKbmLayout,
+                                )
+                            }
 
-                    ControlCenterPage.KeyboardShortcuts -> MorphShortcutCustomizerContent(
-                        isEn = s.isEn,
-                        order = morphOrder,
-                        customKeys = customMorphKeys,
-                        onAddCustomKey = onAddCustomMorphKey,
-                        onDeleteCustomKey = onDeleteCustomMorphKey,
-                        widthPct = morphWidthPct,
-                        onWidthPctChange = onMorphWidthPctChange,
-                        onBack = { onNavigate(ControlCenterPage.Root) },
-                        onOrderChange = onMorphOrderChange,
-                        onResetDefault = onResetMorphShortcuts,
-                        onShowToast = onShowToast,
-                        macHost = state.hostMac,
-                    )
+                            ControlCenterPage.KeyboardMouseProfiles -> Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .verticalScroll(rememberScrollState()),
+                            ) {
+                                ControlCenterKbmProfilesPage(
+                                    activeProfileId = activeKbmProfile.id,
+                                    profiles = kbmProfiles,
+                                    isPortrait = cfg.orientation == android.content.res.Configuration.ORIENTATION_PORTRAIT,
+                                    strings = s.kbmStrings,
+                                    onBack = { onNavigate(ControlCenterPage.KeyboardMouse) },
+                                    onSelectProfile = onSelectKbmProfile,
+                                    onCreateProfile = onCreateKbmProfile,
+                                    onRenameProfile = onRenameKbmProfile,
+                                    onDuplicateProfile = onDuplicateKbmProfile,
+                                    onDeleteProfile = onDeleteKbmProfile,
+                                    deletedProfileName = deletedKbmProfileName,
+                                    onUndoDelete = onUndoDeleteKbmProfile,
+                                    onExportShareCode = onExportKbmShareCode,
+                                    onImportShareCode = onImportKbmShareCode,
+                                )
+                            }
 
-                    ControlCenterPage.TouchFeedback -> ControlCenterTouchFeedbackPage(
-                        prefs = state.feedbackPrefs,
-                        onUpdate = onUpdateFeedbackPrefs,
-                        onReset = onResetFeedbackPrefs,
-                        onBack = { onNavigate(ControlCenterPage.Root) },
-                    )
+                            ControlCenterPage.Security -> ControlCenterSecurityPage(
+                                state = state,
+                                isDual = isDual,
+                                onBack = { onNavigate(ControlCenterPage.Root) },
+                                onClose = onClose,
+                                onTogglePrivacyScreen = onTogglePrivacyScreen,
+                                onToggleAutoPrivacy = onToggleAutoPrivacy,
+                                onSetPrivacyOverlay = onSetPrivacyOverlay,
+                                onToggleLockOnDisconnect = onToggleLockOnDisconnect,
+                                onUnlockNow = onUnlockNow,
+                                onSendCtrlAltDel = onSendCtrlAltDel,
+                                onShowToast = onShowToast,
+                            )
 
-                    ControlCenterPage.Guide -> ControlCenterGuidePage(
-                        activeMode = state.touchMode,
-                        isEn = s.isEn,
-                        onBack = { onNavigate(ControlCenterPage.Root) },
-                        onReplayTouchDemo = onReplayTouchDemo,
-                        onResetGuide = onResetOnboarding,
-                        macHost = state.hostMac,
-                    )
+                            ControlCenterPage.KeyboardShortcuts -> Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .verticalScroll(rememberScrollState()),
+                            ) {
+                                MorphShortcutCustomizerContent(
+                                    isEn = s.isEn,
+                                    order = morphOrder,
+                                    customKeys = customMorphKeys,
+                                    onAddCustomKey = onAddCustomMorphKey,
+                                    onDeleteCustomKey = onDeleteCustomMorphKey,
+                                    widthPct = morphWidthPct,
+                                    onWidthPctChange = onMorphWidthPctChange,
+                                    onWidthPreviewActiveChange = onMorphWidthPreviewActiveChange,
+                                    onBack = { onNavigate(ControlCenterPage.Root) },
+                                    onOrderChange = onMorphOrderChange,
+                                    onResetDefault = onResetMorphShortcuts,
+                                    onShowToast = onShowToast,
+                                    macHost = state.hostMac,
+                                )
+                            }
+
+                            ControlCenterPage.TouchFeedback -> ControlCenterTouchFeedbackPage(
+                                prefs = state.feedbackPrefs,
+                                capsuleSize = capsuleSize,
+                                glassTranslucency = state.glassTranslucency,
+                                glassBlur = state.glassBlur,
+                                isDual = isDual,
+                                onUpdate = onUpdateFeedbackPrefs,
+                                onCapsuleSizeChange = onCapsuleSizeChange,
+                                onSetGlassTranslucency = onSetGlassTranslucency,
+                                onSetGlassBlur = onSetGlassBlur,
+                                onReset = onResetFeedbackPrefs,
+                                onBack = { onNavigate(ControlCenterPage.Root) },
+                                onClose = onClose,
+                            )
+
+                            ControlCenterPage.Guide -> Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .verticalScroll(rememberScrollState()),
+                            ) {
+                                ControlCenterGuidePage(
+                                    activeMode = state.touchMode,
+                                    isEn = s.isEn,
+                                    onBack = { onNavigate(ControlCenterPage.Root) },
+                                    onReplayTouchDemo = onReplayTouchDemo,
+                                    onResetGuide = onResetOnboarding,
+                                    macHost = state.hostMac,
+                                )
+                            }
+                        }
+                    }
                 }
+
+                // Layer 4: Directional 135deg Optical Rim (1.25.dp)
+                Box(
+                    modifier = Modifier
+                        .matchParentSize()
+                        .border(1.25.dp, CcSheetOpticalRimBrush, sheetShape),
+                )
             }
         }
     }
@@ -391,7 +831,17 @@ internal fun FullscreenControlCenterPopover(
 private fun ControlCenterRootPage(
     state: RcUiState,
     liveStats: State<LiveStats>,
+    isDual: Boolean,
+    isTablet: Boolean,
+    isNarrow: Boolean,
     canCreateVirtualDisplay: Boolean,
+    fileTransfers: List<FileTransferSnapshot>,
+    gameMouseActive: Boolean,
+    onToggleGameMouse: (() -> Unit)?,
+    onSetClipboardSyncEnabled: (Boolean) -> Unit,
+    onTogglePrivacyScreen: () -> Unit,
+    onToggleVirtualGamepad: (Boolean) -> Unit,
+    onToggleVirtualKbm: (Boolean) -> Unit,
     onSelectMonitor: (Int) -> Unit,
     onOpenCreateVirtualDisplay: () -> Unit,
     onToggleAudioEnabled: () -> Unit,
@@ -402,11 +852,26 @@ private fun ControlCenterRootPage(
     onToggleEdgeAutoHide: (Boolean) -> Unit,
     onNativeMultiTouchChange: (Boolean) -> Unit,
     morphOrderCount: Int,
-    onCaptureMouse: (() -> Unit)?,
+    onSendFiles: () -> Unit,
+    onOpenRemoteFileDir: () -> Unit,
+    onShowToast: (String) -> Unit,
+    onClose: () -> Unit,
     onNavigate: (ControlCenterPage) -> Unit,
 ) {
     val s = RcL10n.current
-    val stats = liveStats.value
+    val pathKind by remember(liveStats) { derivedStateOf { liveStats.value.pathKind } }
+    val showVpnHint by remember(liveStats, state.proxyVpnActive, state.sessionPhase) {
+        derivedStateOf {
+            if (!state.proxyVpnActive) {
+                false
+            } else {
+                val stats = liveStats.value
+                state.sessionPhase == SessionPhase.Paused ||
+                    stats.pathKind == "public" ||
+                    (stats.pathKind == "relay" && stats.rttMs >= 150)
+            }
+        }
+    }
     val fallbackPc = if (s.isEn) "Computer" else "电脑"
     val deviceTitle = state.activeDevice?.name?.ifBlank { fallbackPc } ?: fallbackPc
     val resSummary = when (state.quality.resPreset) {
@@ -415,260 +880,1964 @@ private fun ControlCenterRootPage(
         else -> "${state.quality.resPreset}p"
     }
     val fpsSummary = if (state.quality.fpsPreset == 0) s.fsAuto else "${state.quality.fpsPreset}fps"
-    val qualitySummary = "$resSummary · $fpsSummary"
+    val pathShort = when (pathKind) {
+        "direct" -> if (s.isEn) "Direct" else "直连"
+        "relay" -> if (s.isEn) "Relay" else "中转"
+        else -> ""
+    }
+    val qualitySummary = if (pathShort.isNotEmpty()) {
+        "$pathShort · $resSummary · $fpsSummary"
+    } else {
+        "$resSummary · $fpsSummary"
+    }
 
-    Column(modifier = Modifier.fillMaxWidth()) {
-        // Header: green dot + device name + live fps · ms stats
+    val pageGap = when {
+        isTablet -> 13.dp
+        isNarrow -> 9.dp
+        else -> 11.dp
+    }
+
+    Column(
+        modifier = if (isDual) Modifier.fillMaxSize() else Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(pageGap),
+    ) {
+        ControlCenterTopBar(
+            deviceTitle = deviceTitle,
+            liveStats = liveStats,
+            state = state,
+            isDual = isDual,
+            canCreateVirtualDisplay = canCreateVirtualDisplay,
+            onSelectMonitor = onSelectMonitor,
+            onOpenCreateVirtualDisplay = onOpenCreateVirtualDisplay,
+            onManageDisplays = { onNavigate(ControlCenterPage.Display) },
+            onClose = onClose,
+        )
+        if (showVpnHint) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(Color(0x24FFD166))
+                    .border(0.5.dp, Color(0x57FFD166), RoundedCornerShape(12.dp))
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+            ) {
+                Text(
+                    text = s.fsVpnDegradeHint,
+                    color = CcWarn,
+                    fontSize = 10.5.sp,
+                    lineHeight = 14.sp,
+                )
+            }
+        }
+
+        val leftColumn: @Composable (Modifier) -> Unit = { colModifier ->
+            Column(
+                modifier = colModifier,
+                verticalArrangement = Arrangement.spacedBy(if (isTablet) 12.dp else if (isDual) 11.dp else 10.dp),
+            ) {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(if (isTablet) 14.dp else if (isDual) 13.dp else 10.dp),
+                ) {
+                    ControlCenterOrbRow(
+                        state = state,
+                        isTablet = isTablet,
+                        isNarrow = isNarrow,
+                        gameMouseActive = gameMouseActive,
+                        onToggleGameMouse = onToggleGameMouse,
+                        onSetClipboardSyncEnabled = onSetClipboardSyncEnabled,
+                        onTogglePrivacyScreen = onTogglePrivacyScreen,
+                        edgeAutoHide = edgeAutoHide,
+                        onToggleEdgeAutoHide = onToggleEdgeAutoHide,
+                        onNativeMultiTouchChange = onNativeMultiTouchChange,
+                        onShowToast = onShowToast,
+                    )
+
+                    ControlCenterSplitPills(
+                        state = state,
+                        isTablet = isTablet,
+                        isNarrow = isNarrow,
+                        onToggleVirtualGamepad = onToggleVirtualGamepad,
+                        onToggleVirtualKbm = onToggleVirtualKbm,
+                        onOpenGamepad = { onNavigate(ControlCenterPage.Gamepad) },
+                        onOpenKbm = { onNavigate(ControlCenterPage.KeyboardMouse) },
+                    )
+                }
+
+                ControlCenterAudioCard(
+                    audio = state.audio,
+                    isDual = isDual,
+                    isTablet = isTablet,
+                    onToggleHostAudioMute = onToggleHostAudioMute,
+                    onSetHostAudioVolume = onSetHostAudioVolume,
+                    onToggleAudioEnabled = onToggleAudioEnabled,
+                    onSetAudioVolume = onSetAudioVolume,
+                    onOpenAudioSettings = { onNavigate(ControlCenterPage.Audio) },
+                    modifier = if (isDual) Modifier.fillMaxWidth().weight(1f) else Modifier.fillMaxWidth(),
+                )
+            }
+        }
+
+        val rightColumn: @Composable (Modifier) -> Unit = { colModifier ->
+            Column(
+                modifier = colModifier,
+                verticalArrangement = Arrangement.spacedBy(if (isTablet) 11.dp else 10.dp),
+            ) {
+                ControlCenterUnifiedNavCard(
+                    state = state,
+                    isDual = isDual,
+                    isNarrow = isNarrow,
+                    qualitySummary = qualitySummary,
+                    morphOrderCount = morphOrderCount,
+                    onNavigate = onNavigate,
+                    modifier = if (isDual) Modifier.fillMaxWidth().weight(1f) else Modifier.fillMaxWidth(),
+                )
+
+                ControlCenterFileTransferCard(
+                    fileTransfers = fileTransfers,
+                    isDual = isDual,
+                    isTablet = isTablet,
+                    isNarrow = isNarrow,
+                    onSendFiles = onSendFiles,
+                    onOpenRemoteFileDir = onOpenRemoteFileDir,
+                    onOpenFiles = { onNavigate(ControlCenterPage.Files) },
+                )
+            }
+        }
+
+        if (isDual) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+                horizontalArrangement = Arrangement.spacedBy(if (isTablet) 18.dp else 16.dp),
+                verticalAlignment = Alignment.Top,
+            ) {
+                leftColumn(Modifier.weight(48f).fillMaxHeight())
+                rightColumn(Modifier.weight(52f).fillMaxHeight())
+            }
+        } else {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                leftColumn(Modifier.fillMaxWidth())
+                rightColumn(Modifier.fillMaxWidth())
+            }
+        }
+    }
+}
+
+@Composable
+private fun ControlCenterTopBar(
+    deviceTitle: String,
+    liveStats: State<LiveStats>,
+    state: RcUiState,
+    isDual: Boolean,
+    canCreateVirtualDisplay: Boolean,
+    onSelectMonitor: (Int) -> Unit,
+    onOpenCreateVirtualDisplay: () -> Unit,
+    onManageDisplays: () -> Unit,
+    onClose: () -> Unit,
+) {
+    val s = RcL10n.current
+    val telemetryBlock: @Composable () -> Unit = {
+        val stats = liveStats.value
+        val tnumStyle = TextStyle(fontFeatureSettings = "tnum")
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = "${stats.fps} fps",
+                color = Color(0xE0FFFFFF),
+                fontSize = 11.5.sp,
+                fontWeight = FontWeight.Medium,
+                style = tnumStyle,
+                textAlign = TextAlign.End,
+                maxLines = 1,
+                softWrap = false,
+                modifier = Modifier.widthIn(min = 46.dp),
+            )
+            Text(
+                text = " · ",
+                color = Color(0xE0FFFFFF),
+                fontSize = 11.5.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                softWrap = false,
+            )
+            Text(
+                text = "${stats.rttMs} ms",
+                color = CcPingGreen,
+                fontSize = 11.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                style = tnumStyle,
+                textAlign = TextAlign.Start,
+                maxLines = 1,
+                softWrap = false,
+                modifier = Modifier.widthIn(min = 46.dp),
+            )
+        }
+    }
+
+    val dispGroup: @Composable (Modifier) -> Unit = { groupModifier ->
+        Row(
+            modifier = groupModifier
+                .clip(CircleShape)
+                .background(Color(0x16FFFFFF))
+                .border(0.75.dp, CcGlassRimBrush, CircleShape)
+                .padding(start = 2.dp, top = 2.dp, end = 4.dp, bottom = 2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Row(
+                modifier = Modifier
+                    .weight(1f, fill = !isDual)
+                    .horizontalScroll(rememberScrollState()),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                if (state.monitors.isEmpty()) {
+                    Text(
+                        text = s.vdNoDisplayTitle,
+                        color = CcText3,
+                        fontSize = 11.sp,
+                        maxLines = 1,
+                        modifier = Modifier.padding(horizontal = 8.dp),
+                    )
+                } else {
+                    state.monitors.forEachIndexed { idx, _ ->
+                        val active = idx == state.currentMonitorIndex
+                        val title = s.monitorTitle(state.monitors, idx)
+                        Box(
+                            modifier = Modifier
+                                .height(24.dp)
+                                .clip(CircleShape)
+                                .background(if (active) CcWhiteActive else Color.Transparent)
+                                .liquidPress(pressedScale = 0.955f) { onSelectMonitor(idx) }
+                                .padding(horizontal = 10.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = title,
+                                color = if (active) CcInkDark else Color(0xE0FFFFFF),
+                                fontSize = 11.sp,
+                                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                                maxLines = 1,
+                            )
+                        }
+                    }
+                }
+
+                if (!state.hostMac || state.vdriverStatus == VDRIVER_INSTALLED) {
+                    Box(
+                        modifier = Modifier
+                            .size(24.dp)
+                            .clip(CircleShape)
+                            .background(Color(0x1AFFFFFF))
+                            .alpha(if (canCreateVirtualDisplay) 1f else 0.42f)
+                            .semantics { contentDescription = s.createVirtualDisplay }
+                            .then(
+                                if (canCreateVirtualDisplay) {
+                                    Modifier.liquidPress(pressedScale = 0.92f, onClick = onOpenCreateVirtualDisplay)
+                                } else {
+                                    Modifier
+                                },
+                            ),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Add,
+                            contentDescription = null,
+                            tint = Color.White,
+                            modifier = Modifier.size(13.dp),
+                        )
+                    }
+                }
+            }
+
+            Row(
+                modifier = Modifier
+                    .height(24.dp)
+                    .clip(CircleShape)
+                    .liquidPress(pressedScale = 0.955f, onClick = onManageDisplays)
+                    .padding(start = 8.dp, end = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Text(
+                    text = s.fsManage,
+                    color = Color(0xD1FFFFFF),
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                )
+                Icon(
+                    imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                    contentDescription = null,
+                    tint = CcText3,
+                    modifier = Modifier.size(12.dp),
+                )
+            }
+        }
+    }
+
+    val closeButton: @Composable () -> Unit = {
+        CcCircleIconButton(
+            icon = Icons.Rounded.Close,
+            contentDescription = s.close,
+            onClick = onClose,
+        )
+    }
+
+    if (isDual) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(bottom = 7.dp),
+                .height(30.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            StatusDot(color = Color(0xFF30D158), size = 7.dp)
-            Text(
-                text = deviceTitle,
-                color = Color.White,
-                fontSize = 14.sp,
-                lineHeight = 17.sp,
-                fontWeight = FontWeight.SemiBold,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(7.dp),
+            ) {
+                StatusDot(color = CcGreen, size = 6.5.dp)
+                Text(
+                    text = deviceTitle,
+                    color = Color.White,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    letterSpacing = (-0.15).sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.widthIn(max = 148.dp),
+                )
+                Box(
+                    modifier = Modifier
+                        .width(1.dp)
+                        .height(11.dp)
+                        .background(CcHeaderSep),
+                )
+                telemetryBlock()
+            }
+            Box(
+                modifier = Modifier
+                    .width(1.dp)
+                    .height(11.dp)
+                    .background(CcHeaderSep),
+            )
+            Box(
                 modifier = Modifier.weight(1f),
-            )
-            Text(
-                text = "${stats.fps} fps · ${stats.rttMs} ms",
-                color = Color(0x94EBEBF5),
-                fontSize = 11.sp,
-                lineHeight = 14.sp,
-                style = TextStyle(fontFeatureSettings = "tnum"),
-                maxLines = 1,
-            )
+                contentAlignment = Alignment.CenterStart,
+            ) {
+                dispGroup(Modifier)
+            }
+            closeButton()
         }
-        val showVpnHint = state.proxyVpnActive && (
-            state.sessionPhase == SessionPhase.Paused ||
-                stats.pathKind == "public" ||
-                (stats.pathKind == "relay" && stats.rttMs >= 150)
-            )
-        if (showVpnHint) {
-            Text(
-                text = s.fsVpnDegradeHint,
-                color = Color(0xFFFFD60A),
-                fontSize = 11.sp,
-                lineHeight = 14.sp,
+    } else {
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(bottom = 7.dp),
+                    .heightIn(min = 28.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(7.dp),
+            ) {
+                Row(
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(7.dp),
+                ) {
+                    StatusDot(color = CcGreen, size = 6.5.dp)
+                    Text(
+                        text = deviceTitle,
+                        color = Color.White,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                    Box(
+                        modifier = Modifier
+                            .width(1.dp)
+                            .height(11.dp)
+                            .background(CcHeaderSep),
+                    )
+                    telemetryBlock()
+                }
+                closeButton()
+            }
+            dispGroup(Modifier.fillMaxWidth())
+        }
+    }
+}
+
+@Composable
+private fun CcCircleIconButton(
+    icon: ImageVector,
+    contentDescription: String,
+    size: Dp = 28.dp,
+    iconSize: Dp = 13.dp,
+    onClick: () -> Unit,
+) {
+    Box(
+        modifier = Modifier
+            .size(size)
+            .clip(CircleShape)
+            .background(Color(0x1DFFFFFF))
+            .border(0.75.dp, CcGlassRimBrush, CircleShape)
+            .semantics { this.contentDescription = contentDescription }
+            .liquidPress(pressedScale = 0.92f, onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = Color(0xF0FFFFFF),
+            modifier = Modifier.size(iconSize),
+        )
+    }
+}
+
+@Composable
+private fun ControlCenterOrbRow(
+    state: RcUiState,
+    isTablet: Boolean,
+    isNarrow: Boolean,
+    gameMouseActive: Boolean,
+    onToggleGameMouse: (() -> Unit)?,
+    onSetClipboardSyncEnabled: (Boolean) -> Unit,
+    onTogglePrivacyScreen: () -> Unit,
+    edgeAutoHide: Boolean,
+    onToggleEdgeAutoHide: (Boolean) -> Unit,
+    onNativeMultiTouchChange: (Boolean) -> Unit,
+    onShowToast: (String) -> Unit,
+) {
+    val s = RcL10n.current
+    val orbSize = when {
+        isTablet -> 46.dp
+        isNarrow -> 40.dp
+        else -> 44.dp
+    }
+    val privacyChecked = state.pendingPrivacy ?: state.privacyScreen
+    val canTogglePrivacy = state.sessionPhase == SessionPhase.Connected &&
+        state.privacyAllowed &&
+        state.pendingPrivacy == null
+    val direct = state.touchMode == TouchMode.Direct
+    val canUseNativeTouch = !state.hostMac && direct && state.hostSupportsMultiTouch
+    val nativeChecked = canUseNativeTouch && state.nativeMultiTouch
+
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(2.dp),
+        verticalAlignment = Alignment.Top,
+    ) {
+        OrbToggleItem(
+            icon = Icons.Rounded.VisibilityOff,
+            label = if (s.isEn) "Privacy" else "隐私屏",
+            active = privacyChecked,
+            enabled = canTogglePrivacy,
+            orbSize = orbSize,
+            isNarrow = isNarrow,
+            onClick = {
+                if (canTogglePrivacy) {
+                    onTogglePrivacyScreen()
+                } else if (!state.privacyAllowed) {
+                    onShowToast(s.privacyNoPerm)
+                }
+            },
+            modifier = Modifier.weight(1f),
+        )
+        OrbToggleItem(
+            icon = Icons.Rounded.Mouse,
+            label = if (s.isEn) "Game Mouse" else "游戏鼠标",
+            active = gameMouseActive,
+            enabled = onToggleGameMouse != null,
+            orbSize = orbSize,
+            isNarrow = isNarrow,
+            onClick = { onToggleGameMouse?.invoke() },
+            modifier = Modifier.weight(1f),
+        )
+        OrbToggleItem(
+            icon = Icons.Rounded.ContentPaste,
+            label = if (s.isEn) "Clipboard" else "剪贴板同步",
+            active = state.clipboardSyncEnabled,
+            enabled = true,
+            orbSize = orbSize,
+            isNarrow = isNarrow,
+            onClick = { onSetClipboardSyncEnabled(!state.clipboardSyncEnabled) },
+            modifier = Modifier.weight(1f),
+        )
+        OrbToggleItem(
+            icon = Icons.Rounded.TouchApp,
+            label = if (s.isEn) "Multi-Touch" else "原生多点触控",
+            active = nativeChecked,
+            enabled = canUseNativeTouch,
+            orbSize = orbSize,
+            isNarrow = isNarrow,
+            onClick = {
+                if (canUseNativeTouch) {
+                    onNativeMultiTouchChange(!state.nativeMultiTouch)
+                } else {
+                    val hint = when {
+                        state.hostMac -> if (s.isEn) "Unavailable on Mac host" else "Mac 被控端暂不支持原生多点触控"
+                        !direct -> if (s.isEn) "Switch to Direct mode first" else "请先切换到直触模式"
+                        else -> if (s.isEn) "Host does not support native multi-touch" else "需要支持此功能的 Windows 被控端"
+                    }
+                    onShowToast(hint)
+                }
+            },
+            modifier = Modifier.weight(1f),
+        )
+        OrbToggleItem(
+            icon = Icons.AutoMirrored.Rounded.ViewSidebar,
+            label = if (s.isEn) "Edge Hide" else "胶囊缩光条",
+            active = edgeAutoHide,
+            enabled = true,
+            orbSize = orbSize,
+            isNarrow = isNarrow,
+            onClick = { onToggleEdgeAutoHide(!edgeAutoHide) },
+            modifier = Modifier.weight(1f),
+        )
+    }
+}
+
+@Composable
+private fun OrbToggleItem(
+    icon: ImageVector,
+    label: String,
+    active: Boolean,
+    enabled: Boolean,
+    orbSize: Dp,
+    isNarrow: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val s = RcL10n.current
+    val bg by animateColorAsState(
+        targetValue = if (active) CcWhiteActive else Color(0x1BFFFFFF),
+        animationSpec = tween(180),
+        label = "orbBg",
+    )
+    val iconTint by animateColorAsState(
+        targetValue = if (active) CcInkDark else Color(0xEBFFFFFF),
+        animationSpec = tween(180),
+        label = "orbIcon",
+    )
+    Column(
+        modifier = modifier.alpha(if (enabled) 1f else 0.48f),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .size(orbSize)
+                .clip(CircleShape)
+                .background(bg)
+                .border(
+                    width = 0.85.dp,
+                    brush = if (active) CcWhiteActiveRimBrush else CcGlassRimBrush,
+                    shape = CircleShape,
+                )
+                .liquidPress(pressedScale = 0.94f, onClick = onClick),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = label,
+                tint = iconTint,
+                modifier = Modifier.size(if (isNarrow) 16.dp else 18.dp),
             )
         }
-        P2MenuSep(verticalPadding = 0.dp)
-        Spacer(modifier = Modifier.height(7.dp))
-
-        // Current monitor segmented switcher + "+" button + "管理 ›" link
-        P2SubHeaderLinkRow(
-            left = s.fsCurrentDisplay,
-            right = s.fsManage,
-            onRightClick = { onNavigate(ControlCenterPage.Display) },
+        Text(
+            text = label,
+            color = Color(0xEDFFFFFF),
+            fontSize = if (isNarrow) 9.5.sp else 10.5.sp,
+            lineHeight = 12.5.sp,
+            letterSpacing = (-0.25).sp,
+            fontWeight = FontWeight.Medium,
+            textAlign = TextAlign.Center,
+            maxLines = 1,
+            softWrap = false,
         )
+        Text(
+            text = if (active) s.fsStateOn else s.fsStateOff,
+            color = if (active) Color(0xEBFFFFFF) else CcTextOff,
+            fontSize = if (isNarrow) 9.sp else 9.5.sp,
+            lineHeight = 11.sp,
+            maxLines = 1,
+            softWrap = false,
+        )
+    }
+}
+
+@Composable
+private fun ControlCenterSplitPills(
+    state: RcUiState,
+    isTablet: Boolean,
+    isNarrow: Boolean,
+    onToggleVirtualGamepad: (Boolean) -> Unit,
+    onToggleVirtualKbm: (Boolean) -> Unit,
+    onOpenGamepad: () -> Unit,
+    onOpenKbm: () -> Unit,
+) {
+    val s = RcL10n.current
+    val pillH = when {
+        isTablet -> 52.dp
+        isNarrow -> 46.dp
+        else -> 50.dp
+    }
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        if (!state.hostMac) {
+            SplitTogglePill(
+                icon = Icons.Rounded.SportsEsports,
+                title = if (s.isEn) "Gamepad" else "虚拟手柄",
+                active = state.virtualGamepadOpen,
+                height = pillH,
+                isNarrow = isNarrow,
+                onToggle = { onToggleVirtualGamepad(!state.virtualGamepadOpen) },
+                onOpenDetail = onOpenGamepad,
+                modifier = Modifier.weight(1f),
+            )
+        }
+        SplitTogglePill(
+            icon = VirtualKbmIcon,
+            title = s.kbmStrings.title,
+            active = state.virtualKbmOpen,
+            height = pillH,
+            isNarrow = isNarrow,
+            onToggle = { onToggleVirtualKbm(!state.virtualKbmOpen) },
+            onOpenDetail = onOpenKbm,
+            modifier = Modifier.weight(1f),
+        )
+    }
+}
+
+@Composable
+private fun SplitTogglePill(
+    icon: ImageVector,
+    title: String,
+    active: Boolean,
+    height: Dp,
+    isNarrow: Boolean,
+    onToggle: () -> Unit,
+    onOpenDetail: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val s = RcL10n.current
+    val bg by animateColorAsState(
+        targetValue = if (active) CcWhiteActive else Color(0x1AFFFFFF),
+        animationSpec = tween(180),
+        label = "splitBg",
+    )
+    val badgeBg by animateColorAsState(
+        targetValue = if (active) Color(0x17141519) else Color(0x1FFFFFFF),
+        animationSpec = tween(180),
+        label = "splitBadgeBg",
+    )
+    val fg by animateColorAsState(
+        targetValue = if (active) CcInkDark else Color(0xF5FFFFFF),
+        animationSpec = tween(180),
+        label = "splitFg",
+    )
+    val subFg by animateColorAsState(
+        targetValue = if (active) Color(0xAD141519) else CcTextOff,
+        animationSpec = tween(180),
+        label = "splitSubFg",
+    )
+    val chevFg by animateColorAsState(
+        targetValue = if (active) Color(0xA3141519) else Color(0xB3FFFFFF),
+        animationSpec = tween(180),
+        label = "splitChevFg",
+    )
+    val sepColor = if (active) Color(0x29141519) else Color(0x33FFFFFF)
+
+    Row(
+        modifier = modifier
+            .height(height)
+            .clip(CircleShape)
+            .background(bg)
+            .border(
+                width = 0.85.dp,
+                brush = if (active) CcWhiteActiveRimBrush else CcGlassRimBrush,
+                shape = CircleShape,
+            ),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Row(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxHeight()
+                .liquidPress(pressedScale = 0.96f, onClick = onToggle)
+                .padding(start = 9.dp, end = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(7.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(if (isNarrow) 24.dp else 26.dp)
+                    .clip(CircleShape)
+                    .background(badgeBg),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    tint = fg,
+                    modifier = Modifier.size(15.dp),
+                )
+            }
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(1.dp),
+            ) {
+                Text(
+                    text = title,
+                    color = fg,
+                    fontSize = if (isNarrow) 11.sp else 11.5.sp,
+                    lineHeight = 13.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = if (active) s.fsStateOn else s.fsStateOff,
+                    color = subFg,
+                    fontSize = 9.5.sp,
+                    lineHeight = 11.sp,
+                    maxLines = 1,
+                )
+            }
+        }
+        Box(
+            modifier = Modifier
+                .width(0.5.dp)
+                .height(20.dp)
+                .background(sepColor),
+        )
+        Box(
+            modifier = Modifier
+                .width(if (isNarrow) 26.dp else 31.dp)
+                .fillMaxHeight()
+                .liquidPress(pressedScale = 0.92f, onClick = onOpenDetail)
+                .padding(end = 3.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                contentDescription = null,
+                tint = chevFg,
+                modifier = Modifier.size(12.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun ControlCenterAudioCard(
+    audio: AudioState,
+    isDual: Boolean,
+    isTablet: Boolean,
+    onToggleHostAudioMute: () -> Unit,
+    onSetHostAudioVolume: (Int, Boolean) -> Unit,
+    onToggleAudioEnabled: () -> Unit,
+    onSetAudioVolume: (Int, Boolean) -> Unit,
+    onOpenAudioSettings: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val s = RcL10n.current
+    val cardShape = RoundedCornerShape(24.dp)
+    val sliderH = if (isTablet) 36.dp else 34.dp
+
+    Column(
+        modifier = modifier
+            .clip(cardShape)
+            .background(CcGlassCardBrush)
+            .border(0.9.dp, CcGlassRimBrush, cardShape)
+            .padding(
+                start = if (isTablet) 16.dp else 15.dp,
+                top = if (isTablet) 14.dp else 13.dp,
+                end = if (isTablet) 16.dp else 15.dp,
+                bottom = if (isTablet) 15.dp else 14.dp,
+            ),
+        verticalArrangement = if (isDual) Arrangement.SpaceBetween else Arrangement.spacedBy(9.dp),
+    ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(bottom = 2.dp),
+                .heightIn(min = 20.dp)
+                .padding(horizontal = 2.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            if (state.monitors.isNotEmpty()) {
-                val monOptions = state.monitors.mapIndexed { idx, _ ->
-                    idx to s.monitorTitle(state.monitors, idx)
-                }
-                P2SegmentedBar(
-                    options = monOptions,
-                    selectedValue = state.currentMonitorIndex.coerceIn(0, state.monitors.lastIndex),
-                    onSelect = onSelectMonitor,
-                    modifier = Modifier.weight(1f),
-                )
-            } else {
+            Text(
+                text = s.fsAudio,
+                color = CcText2,
+                fontSize = 11.5.sp,
+                lineHeight = 15.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+            )
+            Spacer(modifier = Modifier.weight(1f))
+            Row(
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .liquidPress(pressedScale = 0.95f, onClick = onOpenAudioSettings)
+                    .padding(horizontal = 4.dp, vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
                 Text(
-                    text = s.vdNoDisplayTitle,
-                    color = Color(0x80EBEBF5),
-                    fontSize = 12.sp,
+                    text = audio.statusSummary,
+                    color = CcText3,
+                    fontSize = 10.5.sp,
+                    lineHeight = 14.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.widthIn(max = 185.dp),
+                )
+                Icon(
+                    imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                    contentDescription = null,
+                    tint = CcText3,
+                    modifier = Modifier.size(12.dp),
+                )
+            }
+        }
+
+        LiquidCapsuleSlider(
+            label = s.fsHostSpeaker,
+            volume = audio.displayHostVolume,
+            active = audio.displayHostVolume > 0,
+            height = sliderH,
+            activeIcon = Icons.AutoMirrored.Rounded.VolumeUp,
+            mutedIcon = Icons.AutoMirrored.Rounded.VolumeOff,
+            onToggleMute = onToggleHostAudioMute,
+            onSetVolume = onSetHostAudioVolume,
+        )
+
+        LiquidCapsuleSlider(
+            label = s.fsStreamToPhone,
+            volume = audio.displayVolume,
+            active = audio.enabled && audio.volume > 0,
+            height = sliderH,
+            activeIcon = Icons.Rounded.Smartphone,
+            mutedIcon = Icons.Rounded.PhonelinkOff,
+            onToggleMute = onToggleAudioEnabled,
+            onSetVolume = onSetAudioVolume,
+        )
+    }
+}
+
+/**
+ * In-bar capsule slider: full pill, NO circular knob, smooth rounded-pill clip mask,
+ * dual-layer inverted-color clipping (#141519 dark ink on pure white fill, light ink on dark track).
+ * Tapping the left icon zone toggles mute; dragging or tapping elsewhere scrubs volume.
+ */
+@Composable
+private fun LiquidCapsuleSlider(
+    label: String,
+    volume: Int,
+    active: Boolean,
+    height: Dp,
+    activeIcon: ImageVector = Icons.AutoMirrored.Rounded.VolumeUp,
+    mutedIcon: ImageVector = Icons.AutoMirrored.Rounded.VolumeOff,
+    onToggleMute: () -> Unit,
+    onSetVolume: (Int, Boolean) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val s = RcL10n.current
+    val context = LocalContext.current
+    val density = LocalDensity.current
+    val currentFeedbackPrefs by rememberUpdatedState(LocalFeedbackPrefs.current)
+    val currentOnToggleMute by rememberUpdatedState(onToggleMute)
+    val currentOnSetVolume by rememberUpdatedState(onSetVolume)
+
+    var dragging by remember { mutableStateOf(false) }
+    var dragFraction by remember { mutableStateOf(volume / 100f) }
+
+    val shownVolume = if (dragging) (dragFraction * 100f).roundToInt().coerceIn(0, 100) else volume.coerceIn(0, 100)
+    val targetFraction = (if (active) volume / 100f else 0f).coerceIn(0f, 1f)
+    val animatedFraction by animateFloatAsState(
+        targetValue = targetFraction,
+        animationSpec = spring(dampingRatio = 0.85f, stiffness = 500f),
+        label = "liquidSliderFrac",
+    )
+    val effectiveFraction = if (dragging) dragFraction.coerceIn(0f, 1f) else animatedFraction.coerceIn(0f, 1f)
+    val isNowActive = if (dragging) shownVolume > 0 else active
+
+    val fillAlpha by animateFloatAsState(
+        targetValue = if (isNowActive) 1f else 0f,
+        animationSpec = tween(160),
+        label = "liquidSliderFillAlpha",
+    )
+    val dragScaleX by animateFloatAsState(
+        targetValue = if (dragging) 1.01f else 1f,
+        animationSpec = spring(dampingRatio = 0.8f, stiffness = 500f),
+        label = "liquidSliderScaleX",
+    )
+    val dragScaleY by animateFloatAsState(
+        targetValue = if (dragging) 1.07f else 1f,
+        animationSpec = spring(dampingRatio = 0.8f, stiffness = 500f),
+        label = "liquidSliderScaleY",
+    )
+    val iconTapZonePx = with(density) { 34.dp.toPx() }
+    val valueText = if (!isNowActive) (if (s.isEn) "Muted" else "静音") else "$shownVolume%"
+
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .height(height)
+            .graphicsLayer {
+                scaleX = dragScaleX
+                scaleY = dragScaleY
+            }
+            .clip(CircleShape)
+            .background(CcTrackDark)
+            .border(0.5.dp, CcTrackRim, CircleShape)
+            .pointerInput(iconTapZonePx) {
+                fun xToFraction(xPx: Float): Float {
+                    val w = size.width.toFloat().coerceAtLeast(1f)
+                    return (xPx / w).coerceIn(0f, 1f)
+                }
+
+                val touchSlop = viewConfiguration.touchSlop
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = true)
+                    var claimed = false
+                    var lastFrac = xToFraction(down.position.x)
+                    var lastPct = (lastFrac * 100f).roundToInt().coerceIn(0, 100)
+
+                    while (true) {
+                        val event = awaitPointerEvent()
+                        val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                        if (change.isConsumed) return@awaitEachGesture
+                        if (!change.pressed) {
+                            change.consume()
+                            if (down.position.x <= iconTapZonePx) {
+                                playTouchHaptic(context, currentFeedbackPrefs.uiHaptic)
+                                currentOnToggleMute()
+                            } else {
+                                lastFrac = xToFraction(change.position.x)
+                                playTouchHaptic(context, currentFeedbackPrefs.uiHaptic)
+                                currentOnSetVolume((lastFrac * 100f).roundToInt().coerceIn(0, 100), true)
+                            }
+                            return@awaitEachGesture
+                        }
+                        val delta = change.position - down.position
+                        val absX = abs(delta.x)
+                        val absY = abs(delta.y)
+                        if (absX >= touchSlop || absY >= touchSlop) {
+                            if (absX > absY * 1.15f) {
+                                claimed = true
+                                change.consume()
+                                dragging = true
+                                lastFrac = xToFraction(change.position.x)
+                                dragFraction = lastFrac
+                                lastPct = (lastFrac * 100f).roundToInt().coerceIn(0, 100)
+                                playTouchHaptic(context, currentFeedbackPrefs.uiHaptic)
+                                currentOnSetVolume(lastPct, false)
+                                break
+                            } else {
+                                return@awaitEachGesture
+                            }
+                        }
+                    }
+
+                    if (!claimed) return@awaitEachGesture
+                    try {
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val change = event.changes.firstOrNull { it.id == down.id }
+                                ?: event.changes.firstOrNull()
+                                ?: break
+                            if (!change.pressed) {
+                                change.consume()
+                                break
+                            }
+                            if (change.positionChange() != Offset.Zero) {
+                                change.consume()
+                                lastFrac = xToFraction(change.position.x)
+                                dragFraction = lastFrac
+                                val pct = (lastFrac * 100f).roundToInt().coerceIn(0, 100)
+                                if (pct != lastPct) {
+                                    lastPct = pct
+                                    currentOnSetVolume(pct, false)
+                                }
+                            }
+                        }
+                    } finally {
+                        dragging = false
+                        currentOnSetVolume((lastFrac * 100f).roundToInt().coerceIn(0, 100), true)
+                    }
+                }
+            },
+        contentAlignment = Alignment.CenterStart,
+    ) {
+        val contentRow: @Composable (Color, Color, Color) -> Unit = { iconInk, labelInk, valInk ->
+            Row(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(start = 12.dp, end = 13.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Icon(
+                    imageVector = if (isNowActive) activeIcon else mutedIcon,
+                    contentDescription = label,
+                    tint = iconInk,
+                    modifier = Modifier.size(14.dp),
+                )
+                Text(
+                    text = label,
+                    color = labelInk,
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    letterSpacing = (-0.1).sp,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
-            }
-            if (!state.hostMac || state.vdriverStatus == VDRIVER_INSTALLED) Box(
-                modifier = Modifier
-                    .size(34.dp)
-                    .clip(CircleShape)
-                    .background(if (canCreateVirtualDisplay) Color(0x17FFFFFF) else Color(0x0DFFFFFF))
-                    .border(0.75.dp, Color(0x1FFFFFFF), CircleShape)
-                    .alpha(if (canCreateVirtualDisplay) 1f else 0.45f)
-                    .semantics { contentDescription = s.createVirtualDisplay }
-                    .then(
-                        if (canCreateVirtualDisplay) {
-                            Modifier.liquidPress(pressedScale = 0.9f, onClick = onOpenCreateVirtualDisplay)
-                        } else {
-                            Modifier
-                        },
-                    ),
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.Add,
-                    contentDescription = null,
-                    tint = Color.White,
-                    modifier = Modifier.size(16.dp),
+                Text(
+                    text = valueText,
+                    color = valInk,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    style = TextStyle(fontFeatureSettings = "tnum"),
+                    maxLines = 1,
                 )
             }
         }
 
-        if (!state.hostMac) {
-            val direct = state.touchMode == TouchMode.Direct
-            val canUseNativeTouch = direct && state.hostSupportsMultiTouch
-            P2MenuSep()
-            P2ToggleRow(
-                title = if (s.isEn) "Native multi-touch" else "原生多点触控",
-                subtitle = when {
-                    !direct -> if (s.isEn) "Direct mode only" else "仅直触模式可用"
-                    !state.hostSupportsMultiTouch -> if (s.isEn) "Requires a supported Windows host and input permission" else "需要支持此功能的 Windows 被控端和输入权限"
-                    s.isEn -> "Pass multi-touch · locked at 1:1"
-                    else -> "多指直传远程，画面锁定 1:1"
-                },
-                checked = canUseNativeTouch && state.nativeMultiTouch,
-                enabled = canUseNativeTouch,
-                onCheckedChange = onNativeMultiTouchChange,
-            )
+        // Layer 1: Base text/icon on dark unfilled track (coral accent when muted)
+        val baseIconColor = if (isNowActive) Color(0xE6FFFFFF) else CcMutedCoral
+        val baseValColor = if (isNowActive) Color(0xE6FFFFFF) else CcMutedCoral
+        contentRow(baseIconColor, Color(0xE6FFFFFF), baseValColor)
+
+        // Layer 2: Pure-white fill + dark ink clipped by a smooth rounded-pill Path
+        if (effectiveFraction > 0.001f && fillAlpha > 0.001f) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer { alpha = fillAlpha }
+                    .drawWithContent {
+                        val fillW = (size.width * effectiveFraction).coerceIn(0f, size.width)
+                        if (fillW > 0.5f) {
+                            val r = (size.height / 2f).coerceAtMost(fillW / 2f)
+                            val pillPath = Path().apply {
+                                addRoundRect(
+                                    RoundRect(
+                                        left = 0f,
+                                        top = 0f,
+                                        right = fillW,
+                                        bottom = size.height,
+                                        cornerRadius = CornerRadius(r, r),
+                                    ),
+                                )
+                            }
+                            clipPath(pillPath) {
+                                this@drawWithContent.drawContent()
+                            }
+                        }
+                    }
+                    .background(Color.White),
+            ) {
+                contentRow(CcInkDark, CcInkDark, CcInkDark)
+            }
         }
+    }
+}
 
-        P2MenuSep()
+@Composable
+private fun ControlCenterUnifiedNavCard(
+    state: RcUiState,
+    isDual: Boolean,
+    isNarrow: Boolean,
+    qualitySummary: String,
+    morphOrderCount: Int,
+    onNavigate: (ControlCenterPage) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val s = RcL10n.current
+    val cardShape = RoundedCornerShape(if (isNarrow) 22.dp else 24.dp)
 
-        // Audio section: summary link to aud subpage + dual volume sliders (Host speaker / Stream to phone)
-        P2SubHeaderLinkRow(
-            left = s.fsAudio,
-            right = state.audio.statusSummary,
-            onRightClick = { onNavigate(ControlCenterPage.Audio) },
-        )
-        P2AudioSliderRow(
-            label = s.fsHostSpeaker,
-            volume = state.audio.displayHostVolume,
-            active = state.audio.displayHostVolume > 0,
-            mutedAccent = Color(0xFFFF9F0A),
-            onToggleMute = onToggleHostAudioMute,
-            onSetVolume = onSetHostAudioVolume,
-        )
-        Spacer(modifier = Modifier.height(2.dp))
-        P2AudioSliderRow(
-            label = s.fsStreamToPhone,
-            volume = state.audio.displayVolume,
-            active = state.audio.enabled && state.audio.volume > 0,
-            mutedAccent = RcInk.secondary,
-            onToggleMute = onToggleAudioEnabled,
-            onSetVolume = onSetAudioVolume,
-        )
-
-        P2MenuSep()
-
-        // Frequent subpages
-        P2NavRow(
+    Column(
+        modifier = modifier
+            .clip(cardShape)
+            .background(CcGlassCardBrush)
+            .border(0.9.dp, CcGlassRimBrush, cardShape),
+    ) {
+        val rowMod = if (isDual) Modifier.fillMaxWidth().weight(1f) else Modifier.fillMaxWidth().heightIn(min = 40.dp)
+        UnifiedNavRow(
             icon = Icons.Rounded.Tune,
             title = s.fsNavQualityTitle,
-            subtitle = s.fsNavQualitySub,
             summary = qualitySummary,
+            isNarrow = isNarrow,
             onClick = { onNavigate(ControlCenterPage.Quality) },
+            modifier = rowMod,
         )
-        P2NavRow(
+        NavHairline(isNarrow = isNarrow)
+        UnifiedNavRow(
             icon = Icons.Rounded.Shield,
             title = s.fsNavSecurityTitle,
-            subtitle = s.fsNavSecuritySub,
             summary = if (state.privacyScreen) s.fsPrivacyOnShort else s.fsSystemControlShort,
+            isNarrow = isNarrow,
             onClick = { onNavigate(ControlCenterPage.Security) },
+            modifier = rowMod,
         )
-        if (!state.hostMac) P2NavRow(
-            icon = Icons.Rounded.SportsEsports,
-            title = s.fsNavGamepadTitle,
-            subtitle = s.fsNavGamepadSub,
-            summary = if (state.virtualGamepadOpen) s.fsStateOn else s.fsStateOff,
-            onClick = { onNavigate(ControlCenterPage.Gamepad) },
-        )
-        P2NavRow(
-            icon = VirtualKbmIcon,
-            title = s.kbmStrings.title,
-            subtitle = s.kbmStrings.subtitle,
-            summary = if (state.virtualKbmOpen) s.kbmStrings.stateOn else s.kbmStrings.stateOff,
-            onClick = { onNavigate(ControlCenterPage.KeyboardMouse) },
-        )
-
-        P2MenuSep()
-
-        // Low-frequency preferences & guide
-        P2NavRow(
+        NavHairline(isNarrow = isNarrow)
+        UnifiedNavRow(
             icon = Icons.Rounded.Keyboard,
             title = if (s.isEn) "Keyboard Shortcuts" else "自定义键盘快捷键",
-            subtitle = if (s.isEn) "Drag to reorder · add or remove keys" else "拖拽排序 · 增删按键",
             summary = if (s.isEn) "$morphOrderCount keys" else "$morphOrderCount 键",
+            isNarrow = isNarrow,
             onClick = { onNavigate(ControlCenterPage.KeyboardShortcuts) },
+            modifier = rowMod,
         )
-        if (onCaptureMouse != null) P2NavRow(
-            icon = Icons.Rounded.Mouse,
-            title = if (s.isEn) "Game mouse" else "游戏鼠标",
-            subtitle = if (s.isEn) {
-                "Auto-switches for most games; enable manually if camera won't turn"
-            } else {
-                "大部分游戏自动切换；仅在视角转不动时手动开启"
-            },
-            summary = if (s.isEn) "Capture" else "启用",
-            onClick = onCaptureMouse,
-        )
-        P2ToggleRow(
-            title = if (s.isEn) "Edge Pill Auto-Hide" else "胶囊贴边缩为光条",
-            subtitle = if (s.isEn) "Fold into a light bar at screen edges; tap to expand" else "拖到屏幕边缘自动藏成光条，轻触弹回",
-            checked = edgeAutoHide,
-            onCheckedChange = onToggleEdgeAutoHide,
-        )
-        P2NavRow(
-            icon = Icons.Rounded.Tune,
+        NavHairline(isNarrow = isNarrow)
+        UnifiedNavRow(
+            icon = Icons.Rounded.TouchApp,
             title = s.secTouchFeedback,
-            subtitle = s.fbNavSubtitle,
             summary = if (state.feedbackPrefs == FeedbackPrefs()) {
                 if (s.isEn) "Default" else "默认"
             } else {
                 if (s.isEn) "Custom" else "已自定义"
             },
+            isNarrow = isNarrow,
             onClick = { onNavigate(ControlCenterPage.TouchFeedback) },
+            modifier = rowMod,
         )
-        P2NavRow(
-            icon = Icons.Rounded.TouchApp,
+        NavHairline(isNarrow = isNarrow)
+        UnifiedNavRow(
+            icon = Icons.AutoMirrored.Rounded.HelpOutline,
             title = if (s.isEn) "Gesture & UI Guide" else "操作指南",
-            subtitle = if (state.hostMac) {
-                if (s.isEn) "Touch gestures · keyboard · Mac keys" else "手势说明 · 键盘自定义 · Mac 按键"
-            } else if (s.isEn) "Touch gestures · keyboard · gamepad" else "手势说明 · 键盘自定义 · 手柄",
             summary = if (state.touchMode == TouchMode.Direct) {
                 if (s.isEn) "Direct" else "直触"
             } else {
                 if (s.isEn) "Trackpad" else "触控板"
             },
+            isNarrow = isNarrow,
             onClick = { onNavigate(ControlCenterPage.Guide) },
+            modifier = rowMod,
         )
+    }
+}
+
+@Composable
+private fun NavHairline(isNarrow: Boolean = false) {
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(start = if (isNarrow) 44.dp else 50.dp, end = if (isNarrow) 11.dp else 16.dp)
+            .height(0.5.dp)
+            .background(CcHairline),
+    )
+}
+
+@Composable
+private fun UnifiedNavRow(
+    icon: ImageVector,
+    title: String,
+    summary: String,
+    isNarrow: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Row(
+        modifier = modifier
+            .liquidPress(pressedScale = 0.985f, onClick = onClick)
+            .padding(horizontal = if (isNarrow) 11.dp else 14.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(if (isNarrow) 8.dp else 10.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .size(if (isNarrow) 26.dp else 28.dp)
+                .clip(CircleShape)
+                .background(Color(0x19FFFFFF)),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = Color(0xF0FFFFFF),
+                modifier = Modifier.size(15.dp),
+            )
+        }
+        Text(
+            text = title,
+            color = CcText1,
+            fontSize = if (isNarrow) 12.sp else 12.5.sp,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        Text(
+            text = summary,
+            color = CcText2,
+            fontSize = if (isNarrow) 10.5.sp else 11.sp,
+            style = TextStyle(fontFeatureSettings = "tnum"),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.widthIn(max = if (isNarrow) 108.dp else 136.dp),
+        )
+        Icon(
+            imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+            contentDescription = null,
+            tint = Color(0x8AFFFFFF),
+            modifier = Modifier.size(12.dp),
+        )
+    }
+}
+
+@Composable
+private fun ControlCenterFileTransferCard(
+    fileTransfers: List<FileTransferSnapshot>,
+    isDual: Boolean,
+    isTablet: Boolean,
+    isNarrow: Boolean,
+    onSendFiles: () -> Unit,
+    onOpenRemoteFileDir: () -> Unit,
+    onOpenFiles: () -> Unit,
+) {
+    val s = RcL10n.current
+    val cardH = when {
+        isTablet -> 58.dp
+        isDual -> 56.dp
+        isNarrow -> 52.dp
+        else -> 54.dp
+    }
+    val cardShape = RoundedCornerShape(if (isNarrow) 20.dp else 22.dp)
+    val active = fileTransfers.filter { it.isActive }
+    val subtitle = when {
+        active.isNotEmpty() -> {
+            val first = active.first()
+            val pct = (first.progressFraction * 100f).roundToInt().coerceIn(0, 100)
+            if (s.isEn) "${active.size} active · $pct%" else "${active.size} 项传输中 · $pct%"
+        }
+        fileTransfers.isNotEmpty() -> {
+            if (s.isEn) "${fileTransfers.size} transfer records" else "共 ${fileTransfers.size} 条传输记录"
+        }
+        else -> {
+            if (s.isEn) "Send files & view progress" else "传输文件与查看进度"
+        }
+    }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(cardH)
+            .clip(cardShape)
+            .background(CcGlassCardBrush)
+            .border(0.9.dp, CcGlassRimBrush, cardShape)
+            .liquidPress(pressedScale = 0.985f, onClick = onOpenFiles)
+            .padding(start = 14.dp, end = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .size(28.dp)
+                .clip(CircleShape)
+                .background(Color(0x19FFFFFF)),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.SwapVert,
+                contentDescription = null,
+                tint = Color(0xF0FFFFFF),
+                modifier = Modifier.size(15.dp),
+            )
+        }
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(1.5.dp),
+        ) {
+            Text(
+                text = s.fileSend,
+                color = CcText1,
+                fontSize = 12.5.sp,
+                lineHeight = 15.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = subtitle,
+                color = CcText3,
+                fontSize = 10.sp,
+                lineHeight = 12.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(30.dp)
+                    .clip(CircleShape)
+                    .background(Color(0x1FFFFFFF))
+                    .border(0.75.dp, CcGlassRimBrush, CircleShape)
+                    .liquidPress(pressedScale = 0.94f, onClick = onOpenRemoteFileDir),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.FolderOpen,
+                    contentDescription = s.fileOpenDir,
+                    tint = CcText1,
+                    modifier = Modifier.size(14.dp),
+                )
+            }
+            Row(
+                modifier = Modifier
+                    .height(30.dp)
+                    .clip(CircleShape)
+                    .background(Color.White)
+                    .liquidPress(pressedScale = 0.95f, onClick = onSendFiles)
+                    .padding(horizontal = if (isNarrow) 10.dp else 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Upload,
+                    contentDescription = null,
+                    tint = CcInkDark,
+                    modifier = Modifier.size(13.dp),
+                )
+                Text(
+                    text = if (s.isEn) "Send" else "发文件",
+                    color = CcInkDark,
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    softWrap = false,
+                )
+            }
+            Icon(
+                imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                contentDescription = null,
+                tint = Color(0x8AFFFFFF),
+                modifier = Modifier.size(12.dp),
+            )
+        }
+    }
+}
+
+// ─────────────────────────── Shared L2 Glass Primitives ───────────────────────────
+
+@Composable
+internal fun CcGlassCard(
+    modifier: Modifier = Modifier,
+    cornerRadius: Dp = 20.dp,
+    contentPadding: PaddingValues = PaddingValues(horizontal = 13.dp, vertical = 11.dp),
+    verticalArrangement: Arrangement.Vertical = Arrangement.spacedBy(9.dp),
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    val shape = RoundedCornerShape(cornerRadius)
+    Column(
+        modifier = modifier
+            .clip(shape)
+            .background(CcGlassCardBrush)
+            .border(0.9.dp, CcGlassRimBrush, shape)
+            .padding(contentPadding),
+        verticalArrangement = verticalArrangement,
+        content = content,
+    )
+}
+
+@Composable
+internal fun CcSubGrid2(
+    wide: Boolean,
+    leftWeight: Float,
+    rightWeight: Float,
+    modifier: Modifier = Modifier,
+    left: @Composable () -> Unit,
+    right: @Composable () -> Unit,
+) {
+    if (wide) {
+        Row(
+            modifier = modifier.fillMaxSize(),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalAlignment = Alignment.Top,
+        ) {
+            Box(modifier = Modifier.weight(leftWeight).fillMaxHeight()) { left() }
+            Box(modifier = Modifier.weight(rightWeight).fillMaxHeight()) { right() }
+        }
+    } else {
+        Column(
+            modifier = modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            left()
+            right()
+        }
+    }
+}
+
+@Composable
+private fun CcCardHeader(
+    title: String,
+    meta: String? = null,
+    trailing: (@Composable () -> Unit)? = null,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Text(
+            text = title,
+            color = CcText2,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        if (trailing != null) {
+            trailing()
+        } else if (meta != null) {
+            Text(
+                text = meta,
+                color = CcText3,
+                fontSize = 10.5.sp,
+                style = TextStyle(fontFeatureSettings = "tnum"),
+                maxLines = 1,
+            )
+        }
+    }
+}
+
+@Composable
+private fun CcHeaderActionPill(
+    label: String,
+    icon: ImageVector? = null,
+    white: Boolean = true,
+    enabled: Boolean = true,
+    onClick: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .height(26.dp)
+            .clip(CircleShape)
+            .background(if (white) Color.White else Color(0x1FFFFFFF))
+            .then(
+                if (white) Modifier else Modifier.border(0.75.dp, CcGlassRimBrush, CircleShape),
+            )
+            .alpha(if (enabled) 1f else 0.42f)
+            .then(
+                if (enabled) Modifier.liquidPress(pressedScale = 0.95f, onClick = onClick) else Modifier,
+            )
+            .padding(horizontal = 11.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        if (icon != null) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = if (white) CcInkDark else CcText1,
+                modifier = Modifier.size(13.dp),
+            )
+        }
+        Text(
+            text = label,
+            color = if (white) CcInkDark else CcText1,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+        )
+    }
+}
+
+// ─────────────────────────── Internal Level-2 Subpages ───────────────────────────
+
+@Composable
+private fun ControlCenterFilesPage(
+    peerName: String,
+    transfers: List<FileTransferSnapshot>,
+    isDual: Boolean,
+    onSendFiles: () -> Unit,
+    onOpenRemoteFileDir: () -> Unit,
+    onCancel: (String) -> Unit,
+    onRetry: (String) -> Unit,
+    onShowToast: (String) -> Unit,
+    onBack: () -> Unit,
+    onClose: () -> Unit,
+) {
+    val s = RcL10n.current
+    val ctx = LocalContext.current
+    var dismissedJobIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    val visibleTransfers = remember(transfers, dismissedJobIds) {
+        transfers.filterNot { it.jobId in dismissedJobIds }
+    }
+
+    Column(
+        modifier = if (isDual) Modifier.fillMaxSize() else Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        P2SubHeader(
+            title = s.fileSend,
+            onBack = onBack,
+            onClose = onClose,
+            headerAction = {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    CcHeaderActionPill(
+                        label = s.fileOpenDir,
+                        icon = Icons.Rounded.FolderOpen,
+                        white = false,
+                        onClick = onOpenRemoteFileDir,
+                    )
+                    CcHeaderActionPill(
+                        label = if (s.isEn) "Send Files" else "发送文件",
+                        icon = Icons.Rounded.Upload,
+                        white = true,
+                        onClick = onSendFiles,
+                    )
+                }
+            },
+        )
+
+        CcGlassCard(
+            modifier = if (isDual) Modifier.fillMaxWidth().weight(1f) else Modifier.fillMaxWidth(),
+        ) {
+            CcCardHeader(
+                title = if (s.isEn) "Transfers" else "传输任务",
+                meta = if (s.isEn) "Saved to Download/RemoteControl/" else "接收目录：Download/RemoteControl/",
+            )
+
+            if (visibleTransfers.isEmpty()) {
+                Box(
+                    modifier = if (isDual) {
+                        Modifier.fillMaxWidth().weight(1f)
+                    } else {
+                        Modifier.fillMaxWidth().padding(vertical = 24.dp)
+                    },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = s.fileEmpty,
+                        color = CcText3,
+                        fontSize = 12.sp,
+                        textAlign = TextAlign.Center,
+                    )
+                }
+            } else {
+                Column(
+                    modifier = (if (isDual) Modifier.fillMaxWidth().weight(1f) else Modifier.fillMaxWidth().heightIn(max = 360.dp))
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(7.dp),
+                ) {
+                    visibleTransfers.forEach { job ->
+                        key(job.jobId) {
+                            ControlCenterFileTransferRow(
+                                job = job,
+                                peerName = peerName,
+                                onCancel = { onCancel(job.jobId) },
+                                onRetry = { onRetry(job.jobId) },
+                                onOpenDir = if (job.phase == "Completed") {
+                                    if (job.isReceive) {
+                                        { openTransferDirectory(ctx, s, onShowToast) }
+                                    } else {
+                                        onOpenRemoteFileDir
+                                    }
+                                } else {
+                                    null
+                                },
+                                onDismiss = if (!job.isActive) {
+                                    { dismissedJobIds = dismissedJobIds + job.jobId }
+                                } else {
+                                    null
+                                },
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ControlCenterFileTransferRow(
+    job: FileTransferSnapshot,
+    peerName: String,
+    onCancel: () -> Unit,
+    onRetry: () -> Unit,
+    onOpenDir: (() -> Unit)? = null,
+    onDismiss: (() -> Unit)?,
+) {
+    val s = RcL10n.current
+    val pct = (job.progressFraction * 100f).roundToInt().coerceIn(0, 100)
+    val badgeText = when (job.phase) {
+        "Preparing" -> s.filePreparing
+        "Transferring" -> "$pct%"
+        "Reconnecting" -> s.fileReconnecting
+        "Completed" -> s.fileComplete
+        "Cancelled" -> s.fileCancelled
+        "Failed" -> s.fileFailed
+        else -> job.phase
+    }
+    val badgeBg = when (job.phase) {
+        "Completed" -> CcBadgeGreenBg
+        "Failed" -> CcDangerBg
+        "Reconnecting" -> Color(0x2EFFD166)
+        else -> Color(0x24FFFFFF)
+    }
+    val badgeFg = when (job.phase) {
+        "Completed" -> CcBadgeGreenFg
+        "Failed" -> CcDanger
+        "Reconnecting" -> CcWarn
+        else -> Color(0xE6FFFFFF)
+    }
+    val detailText = when {
+        job.phase == "Failed" && !job.errorMessage.isNullOrBlank() -> job.errorMessage
+        job.progressLine.isNotBlank() -> job.progressLine
+        else -> badgeText
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(15.dp))
+            .background(Color(0x11FFFFFF))
+            .padding(horizontal = 11.dp, vertical = 9.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(9.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(26.dp)
+                    .clip(CircleShape)
+                    .background(Color(0x1FFFFFFF)),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = if (job.isReceive) Icons.Rounded.Download else Icons.Rounded.Upload,
+                    contentDescription = null,
+                    tint = CcText1,
+                    modifier = Modifier.size(13.dp),
+                )
+            }
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(1.5.dp),
+            ) {
+                Text(
+                    text = job.title.ifBlank { s.fileSend },
+                    color = CcText1,
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = if (peerName.isNotBlank() && job.phase == "Completed") {
+                        "$detailText · $peerName"
+                    } else {
+                        detailText
+                    },
+                    color = if (job.phase == "Failed") CcDanger else CcText3,
+                    fontSize = 10.sp,
+                    style = TextStyle(fontFeatureSettings = "tnum"),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+
+            Box(
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .background(badgeBg)
+                    .padding(horizontal = 7.dp, vertical = 2.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = badgeText,
+                    color = badgeFg,
+                    fontSize = 9.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    style = TextStyle(fontFeatureSettings = "tnum"),
+                    maxLines = 1,
+                )
+            }
+
+            if (job.canCancel) {
+                Box(
+                    modifier = Modifier
+                        .height(24.dp)
+                        .clip(CircleShape)
+                        .background(CcDangerBg)
+                        .liquidPress(pressedScale = 0.94f, onClick = onCancel)
+                        .padding(horizontal = 9.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = s.cancel,
+                        color = CcDanger,
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                    )
+                }
+            }
+            if (job.canRetry) {
+                Box(
+                    modifier = Modifier
+                        .height(24.dp)
+                        .clip(CircleShape)
+                        .background(Color(0x1DFFFFFF))
+                        .border(0.75.dp, CcGlassRimBrush, CircleShape)
+                        .liquidPress(pressedScale = 0.94f, onClick = onRetry)
+                        .padding(horizontal = 9.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = s.fileRetry,
+                        color = CcText1,
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                    )
+                }
+            }
+            if (onOpenDir != null) {
+                Box(
+                    modifier = Modifier
+                        .height(24.dp)
+                        .clip(CircleShape)
+                        .background(Color(0x1DFFFFFF))
+                        .border(0.75.dp, CcGlassRimBrush, CircleShape)
+                        .liquidPress(pressedScale = 0.94f, onClick = onOpenDir)
+                        .padding(horizontal = 9.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = s.fileOpenDir,
+                        color = CcText1,
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                    )
+                }
+            }
+            if (onDismiss != null) {
+                CcCircleIconButton(
+                    icon = Icons.Rounded.Close,
+                    contentDescription = s.close,
+                    size = 24.dp,
+                    iconSize = 12.dp,
+                    onClick = onDismiss,
+                )
+            }
+        }
+
+        // Hide progress bar when completed / failed / canceled
+        if (job.isActive) {
+            val barColor = if (job.phase == "Reconnecting") CcWarn else Color.White
+            if (job.bytesTotal <= 0L) {
+                LinearProgressIndicator(
+                    color = barColor,
+                    trackColor = CcTrackDark,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(4.dp)
+                        .clip(CircleShape),
+                )
+            } else {
+                LinearProgressIndicator(
+                    progress = { job.progressFraction },
+                    color = barColor,
+                    trackColor = CcTrackDark,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(4.dp)
+                        .clip(CircleShape),
+                )
+            }
+        }
     }
 }
 
 @Composable
 private fun ControlCenterTouchFeedbackPage(
     prefs: FeedbackPrefs,
+    capsuleSize: CapsuleSize,
+    glassTranslucency: Int,
+    glassBlur: Int,
+    isDual: Boolean,
     onUpdate: ((FeedbackPrefs) -> FeedbackPrefs) -> Unit,
+    onCapsuleSizeChange: (CapsuleSize) -> Unit,
+    onSetGlassTranslucency: (Int, Boolean) -> Unit,
+    onSetGlassBlur: (Int, Boolean) -> Unit,
     onReset: () -> Unit,
     onBack: () -> Unit,
+    onClose: () -> Unit,
 ) {
     val s = RcL10n.current
-    Column(modifier = Modifier.fillMaxWidth()) {
-        P2SubHeader(title = s.secTouchFeedback, onBack = onBack)
+    val clampedTranslucency = glassTranslucency.coerceIn(0, 100)
+    var latestDraggedTranslucency by remember(clampedTranslucency) { mutableStateOf(clampedTranslucency) }
+    val clampedBlur = glassBlur.coerceIn(0, 100)
+    var latestDraggedBlur by remember(clampedBlur) { mutableStateOf(clampedBlur) }
+    val isModified = prefs != FeedbackPrefs() ||
+        capsuleSize != CapsuleSize.Medium ||
+        clampedTranslucency != DEFAULT_GLASS_TRANSLUCENCY ||
+        clampedBlur != DEFAULT_GLASS_BLUR
+    val resetAll = {
+        onReset()
+        onCapsuleSizeChange(CapsuleSize.Medium)
+        onSetGlassTranslucency(DEFAULT_GLASS_TRANSLUCENCY, true)
+        onSetGlassBlur(DEFAULT_GLASS_BLUR, true)
+    }
+    val appearanceCard: @Composable () -> Unit = {
+        L2GlassCard(modifier = Modifier.fillMaxWidth(), contentSpacing = 4.dp) {
+            Text(
+                text = s.fbAppearanceCardTitle,
+                color = L2Text2,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
+                style = L2TightTextStyle,
+                modifier = Modifier.padding(bottom = 2.dp),
+            )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 40.dp)
+                    .padding(vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text(
+                    text = s.fbCapsuleSizeShort,
+                    color = CcText1,
+                    fontSize = 12.sp,
+                    lineHeight = 15.sp,
+                    fontWeight = FontWeight.Medium,
+                    style = L2TightTextStyle,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                P2SegmentedBar(
+                    options = listOf(
+                        0 to s.fbCapsuleSizeSmall,
+                        1 to s.fbCapsuleSizeMedium,
+                        2 to s.fbCapsuleSizeLarge,
+                    ),
+                    selectedValue = capsuleSize.ordinal,
+                    onSelect = { idx ->
+                        CapsuleSize.entries.getOrNull(idx)?.let(onCapsuleSizeChange)
+                    },
+                    compactText = true,
+                    modifier = Modifier
+                        .width(114.dp)
+                        .height(28.dp),
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(0.5.dp)
+                    .background(Color(0x17FFFFFF)),
+            )
+            L2SlimSlider(
+                label = s.glassTranslucencyTitle,
+                valueText = "$latestDraggedTranslucency%",
+                fraction = latestDraggedTranslucency / 100f,
+                onFractionChange = { frac ->
+                    val next = (frac * 100f).roundToInt().coerceIn(0, 100)
+                    latestDraggedTranslucency = next
+                    onSetGlassTranslucency(next, false)
+                },
+                onValueChangeFinished = {
+                    onSetGlassTranslucency(latestDraggedTranslucency, true)
+                },
+                modifier = Modifier.padding(top = 6.dp, bottom = 2.dp),
+            )
+            L2SlimSlider(
+                label = s.glassBlurTitle,
+                valueText = "$latestDraggedBlur%",
+                fraction = latestDraggedBlur / 100f,
+                onFractionChange = { frac ->
+                    val next = (frac * 100f).roundToInt().coerceIn(0, 100)
+                    latestDraggedBlur = next
+                    onSetGlassBlur(next, false)
+                },
+                onValueChangeFinished = {
+                    onSetGlassBlur(latestDraggedBlur, true)
+                },
+                modifier = Modifier.padding(top = 6.dp, bottom = 2.dp),
+            )
+        }
+    }
+    val resetChip: @Composable () -> Unit = {
+        Box(
+            modifier = Modifier
+                .height(22.dp)
+                .clip(CircleShape)
+                .background(Color(0x14FFFFFF))
+                .border(0.6.dp, Color(0x28FFFFFF), CircleShape)
+                .clickable(onClick = resetAll)
+                .padding(horizontal = 9.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                text = s.fbResetDefault,
+                color = CcText2,
+                fontSize = 10.5.sp,
+                lineHeight = 13.sp,
+                fontWeight = FontWeight.Medium,
+                style = L2TightTextStyle,
+                maxLines = 1,
+            )
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(if (isDual) 10.dp else 8.dp),
+    ) {
+        P2SubHeader(
+            title = s.secTouchFeedback,
+            onBack = onBack,
+            onClose = onClose,
+            titleAccessory = if (isModified) {
+                { resetChip() }
+            } else {
+                null
+            },
+        )
         FeedbackMatrix(
             prefs = prefs,
             onUpdate = onUpdate,
-            onReset = onReset,
+            onReset = resetAll,
             darkOverlay = true,
+            rightSecondaryCard = appearanceCard,
         )
     }
 }
@@ -676,8 +2845,10 @@ private fun ControlCenterTouchFeedbackPage(
 @Composable
 private fun ControlCenterDisplayPage(
     state: RcUiState,
+    isDual: Boolean,
     canCreate: Boolean,
     onBack: () -> Unit,
+    onClose: () -> Unit,
     onSelectMonitor: (Int) -> Unit,
     onCloseVirtualDisplay: (String) -> Unit,
     onSetMonitorDpi: (String, Int) -> Unit,
@@ -685,136 +2856,266 @@ private fun ControlCenterDisplayPage(
     onOpenCreateVirtualDisplay: () -> Unit,
 ) {
     val s = RcL10n.current
-    Column(modifier = Modifier.fillMaxWidth()) {
-        val monitors = state.monitors
-        val currentIndex = state.currentMonitorIndex
-        P2SubHeader(
-            title = if (state.hostMac && state.vdriverStatus != VDRIVER_INSTALLED) s.fsNavDisplayTitleMac else s.fsNavDisplayTitle,
-            onBack = onBack,
-        )
-        P2SectionLabel(s.fsAllDisplays)
+    val monitors = state.monitors
+    val currentIndex = state.currentMonitorIndex
+    val vCount = monitors.count { it.isVirtual }
+    val showCreatePill = !state.hostMac || state.vdriverStatus == VDRIVER_INSTALLED
 
-        if (monitors.isEmpty()) {
-            Text(
-                text = s.vdNoDisplayTitle,
-                color = Color(0x80EBEBF5),
-                fontSize = 12.sp,
-                modifier = Modifier.padding(vertical = 8.dp),
-            )
-        } else {
-            monitors.forEachIndexed { i, m ->
-                val isCurrent = i == currentIndex
-                val title = s.monitorTitle(monitors, i)
-                val kind = s.monitorKind(m.kind)
-                val spec = buildString {
-                    append("${m.width}×${m.height} · ${m.hz} Hz${m.scaleLabel}")
-                    if (m.isVirtual) {
-                        append(" · ${s.monVirtual}")
-                        if (kind.isNotEmpty()) append(" ($kind)")
-                    }
-                }
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(vertical = 7.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+    Column(
+        modifier = if (isDual) Modifier.fillMaxSize() else Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        P2SubHeader(
+            title = if (state.hostMac && state.vdriverStatus != VDRIVER_INSTALLED) {
+                s.fsNavDisplayTitleMac
+            } else {
+                s.fsNavDisplayTitle
+            },
+            onBack = onBack,
+            onClose = onClose,
+        )
+
+        CcSubGrid2(
+            wide = isDual,
+            leftWeight = 56f,
+            rightWeight = 44f,
+            modifier = if (isDual) Modifier.weight(1f) else Modifier,
+            left = {
+                Column(
+                    modifier = if (isDual) Modifier.fillMaxSize() else Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Column(
-                        modifier = Modifier
-                            .weight(1f)
-                            .clip(RoundedCornerShape(10.dp))
-                            .clickable(
-                                interactionSource = remember { MutableInteractionSource() },
-                                indication = null,
-                            ) { onSelectMonitor(i) },
-                    ) {
+                    if (showCreatePill) {
+                        val btnShape = RoundedCornerShape(16.dp)
                         Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(40.dp)
+                                .clip(btnShape)
+                                .background(CcGlassCardBrush)
+                                .border(0.9.dp, CcGlassRimBrush, btnShape)
+                                .alpha(if (canCreate) 1f else 0.45f)
+                                .then(
+                                    if (canCreate) {
+                                        Modifier.liquidPress(pressedScale = 0.985f, onClick = onOpenCreateVirtualDisplay)
+                                    } else {
+                                        Modifier
+                                    },
+                                )
+                                .padding(horizontal = 11.dp),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(22.dp)
+                                    .clip(CircleShape)
+                                    .background(Color(0x1EFFFFFF)),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Add,
+                                    contentDescription = null,
+                                    tint = CcText1,
+                                    modifier = Modifier.size(13.dp),
+                                )
+                            }
                             Text(
-                                text = title,
-                                color = Color.White,
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.Medium,
+                                text = s.createVirtualDisplay,
+                                color = CcText1,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
                             )
-                            if (isCurrent) {
-                                Text(
-                                    text = "● ${s.fsCurrentBadge}",
-                                    color = Color(0xFF30D158),
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    maxLines = 1,
+                            Text(
+                                text = "$vCount/$MAX_VIRTUAL_DISPLAYS",
+                                color = CcText3,
+                                fontSize = 10.5.sp,
+                                fontWeight = FontWeight.Medium,
+                                style = TextStyle(fontFeatureSettings = "tnum"),
+                                maxLines = 1,
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .size(22.dp)
+                                    .clip(CircleShape)
+                                    .background(Color.White),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Add,
+                                    contentDescription = s.createVirtualDisplay,
+                                    tint = CcInkDark,
+                                    modifier = Modifier.size(13.dp),
                                 )
                             }
                         }
-                        Text(
-                            text = spec,
-                            color = Color(0x80EBEBF5),
-                            fontSize = 11.sp,
-                            style = TextStyle(fontFeatureSettings = "tnum"),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.padding(top = 2.dp),
-                        )
                     }
 
-                    if (m.isVirtual && m.kind != VDISP_KIND_PERSISTENT && m.id.isNotEmpty()) {
-                        P2PillButton(
-                            label = s.fsRemove,
-                            danger = true,
-                            onClick = { onCloseVirtualDisplay(m.id) },
+                    CcGlassCard(
+                        modifier = if (isDual) Modifier.fillMaxWidth().weight(1f, fill = false) else Modifier.fillMaxWidth(),
+                        contentPadding = PaddingValues(horizontal = 11.dp, vertical = 9.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        CcCardHeader(
+                            title = s.fsAllDisplays,
+                            meta = if (s.isEn) "${monitors.size} total" else "共 ${monitors.size} 块",
+                        )
+
+                        if (monitors.isEmpty()) {
+                            Text(
+                                text = s.vdNoDisplayTitle,
+                                color = CcText3,
+                                fontSize = 11.5.sp,
+                                modifier = Modifier.padding(vertical = 8.dp),
+                            )
+                        } else {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .verticalScroll(rememberScrollState()),
+                                verticalArrangement = Arrangement.spacedBy(5.dp),
+                            ) {
+                                monitors.forEachIndexed { i, m ->
+                                    val isCurrent = i == currentIndex
+                                    val title = s.monitorTitle(monitors, i)
+                                    val spec = "${m.width}×${m.height} · ${m.hz}Hz${m.scaleLabel}"
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .background(if (isCurrent) Color(0x21FFFFFF) else Color(0x0FFFFFFF))
+                                            .then(
+                                                if (isCurrent) {
+                                                    Modifier.border(0.5.dp, Color(0x47FFFFFF), RoundedCornerShape(12.dp))
+                                                } else {
+                                                    Modifier
+                                                },
+                                            )
+                                            .clickable(
+                                                interactionSource = remember { MutableInteractionSource() },
+                                                indication = null,
+                                            ) { onSelectMonitor(i) }
+                                            .padding(horizontal = 9.dp, vertical = 6.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.weight(1f),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                        ) {
+                                            Text(
+                                                text = title,
+                                                color = CcText1,
+                                                fontSize = 11.5.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                maxLines = 1,
+                                                softWrap = false,
+                                            )
+                                            if (m.isVirtual) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .clip(CircleShape)
+                                                        .background(Color(0x24FFFFFF))
+                                                        .padding(horizontal = 5.dp, vertical = 1.dp),
+                                                ) {
+                                                    Text(
+                                                        text = s.monVirtual,
+                                                        color = Color(0xE6FFFFFF),
+                                                        fontSize = 9.sp,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        maxLines = 1,
+                                                        softWrap = false,
+                                                    )
+                                                }
+                                            }
+                                            Text(
+                                                text = spec,
+                                                color = CcText3,
+                                                fontSize = 10.sp,
+                                                style = TextStyle(fontFeatureSettings = "tnum"),
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f, fill = false),
+                                            )
+                                        }
+
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                        ) {
+                                            if (!isCurrent) {
+                                                P2PillButton(
+                                                    label = s.fsSwitch,
+                                                    primary = false,
+                                                    onClick = { onSelectMonitor(i) },
+                                                )
+                                            } else {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .clip(CircleShape)
+                                                        .background(CcBadgeGreenBg)
+                                                        .padding(horizontal = 7.dp, vertical = 2.5.dp),
+                                                ) {
+                                                    Text(
+                                                        text = "● ${s.fsCurrentBadge}",
+                                                        color = CcBadgeGreenFg,
+                                                        fontSize = 9.5.sp,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        maxLines = 1,
+                                                        softWrap = false,
+                                                    )
+                                                }
+                                            }
+                                            if (m.isVirtual && m.kind != VDISP_KIND_PERSISTENT && m.id.isNotEmpty()) {
+                                                P2PillButton(
+                                                    label = s.fsRemove,
+                                                    danger = true,
+                                                    onClick = { onCloseVirtualDisplay(m.id) },
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            right = {
+                CcGlassCard(
+                    modifier = Modifier.fillMaxWidth(),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    if (state.dpiMonitor != null) {
+                        MonitorDpiRow(
+                            state = state,
+                            onSet = onSetMonitorDpi,
+                            onToggleRememberMonitorDpi = onToggleRememberMonitorDpi,
+                            darkSurface = true,
                         )
                     } else {
-                        P2PillButton(
-                            label = if (isCurrent) s.fsInUse else s.fsSwitch,
-                            primary = isCurrent,
-                            onClick = { onSelectMonitor(i) },
+                        CcCardHeader(
+                            title = if (s.isEn) "Display Scaling" else "当前屏缩放",
+                        )
+                        Text(
+                            text = if (s.isEn) {
+                                "DPI scaling controls appear when the host reports supported scale steps."
+                            } else {
+                                "主机上报缩放档位后可在此实时调节显示器 DPI。"
+                            },
+                            color = CcText3,
+                            fontSize = 11.sp,
+                            lineHeight = 15.sp,
                         )
                     }
                 }
-            }
-        }
-
-        Spacer(modifier = Modifier.height(6.dp))
-        if (state.dpiMonitor != null) {
-            MonitorDpiRow(
-                state = state,
-                onSet = onSetMonitorDpi,
-                onToggleRememberMonitorDpi = onToggleRememberMonitorDpi,
-                darkSurface = true,
-            )
-            Spacer(modifier = Modifier.height(6.dp))
-        }
-        // Full-width bottom "+ 新建虚拟屏" button
-        if (!state.hostMac || state.vdriverStatus == VDRIVER_INSTALLED) Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(36.dp)
-                .clip(RoundedCornerShape(999.dp))
-                .background(if (canCreate) Color(0x17FFFFFF) else Color(0x0DFFFFFF))
-                .border(0.9.dp, Color(0x33FFFFFF), RoundedCornerShape(999.dp))
-                .alpha(if (canCreate) 1f else 0.45f)
-                .then(
-                    if (canCreate) {
-                        Modifier.liquidPress(pressedScale = 0.97f, onClick = onOpenCreateVirtualDisplay)
-                    } else {
-                        Modifier
-                    },
-                ),
-            contentAlignment = Alignment.Center,
-        ) {
-            Text(
-                text = "＋ ${s.createVirtualDisplay}",
-                color = Color.White,
-                fontSize = 12.5.sp,
-                fontWeight = FontWeight.Medium,
-                maxLines = 1,
-            )
-        }
+            },
+        )
     }
 }
 
@@ -822,18 +3123,20 @@ private fun ControlCenterDisplayPage(
 private fun ControlCenterQualityPage(
     state: RcUiState,
     liveStats: State<LiveStats>,
+    isDual: Boolean,
     onBack: () -> Unit,
+    onClose: () -> Unit,
     onUpdateQuality: ((QualityPrefs) -> QualityPrefs) -> Unit,
 ) {
     val s = RcL10n.current
     val q = state.quality
-    val stats = liveStats.value
+    val pathKind by remember(liveStats) { derivedStateOf { liveStats.value.pathKind } }
     val showRouteOption = state.ownRelayCount > 0 || state.activeDevice?.hasSelfHostedRelay == true
-    val pathLabel = when (stats.pathKind) {
+    val pathLabel = when (pathKind) {
         "direct" -> s.statusDirect
         "relay" -> s.statusRelay
         "public" -> if (s.isEn) "Trying direct" else "等待直连"
-        else -> ""
+        else -> if (q.relayOnly) s.statusRelay else s.statusDirect
     }
 
     val resOptions = remember(s) {
@@ -865,62 +3168,123 @@ private fun ControlCenterQualityPage(
         )
     }
 
-    Column(modifier = Modifier.fillMaxWidth()) {
-        P2SubHeader(title = s.fsNavQualityTitle, onBack = onBack)
+    Column(
+        modifier = if (isDual) Modifier.fillMaxSize() else Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        P2SubHeader(title = s.fsNavQualityTitle, onBack = onBack, onClose = onClose)
 
-        P2SectionLabel(s.fsResolution)
-        P2SegmentedBar(
-            options = resOptions,
-            selectedValue = q.resPreset,
-            onSelect = { v -> onUpdateQuality { it.copy(resPreset = v) } },
-            modifier = Modifier.padding(bottom = 10.dp),
-        )
+        CcSubGrid2(
+            wide = isDual,
+            leftWeight = 56f,
+            rightWeight = 44f,
+            modifier = if (isDual) Modifier.weight(1f) else Modifier,
+            left = {
+                CcGlassCard(
+                    modifier = if (isDual) Modifier.fillMaxSize() else Modifier.fillMaxWidth(),
+                    verticalArrangement = if (isDual) Arrangement.SpaceBetween else Arrangement.spacedBy(9.dp),
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        P2SectionLabel(s.fsResolution)
+                        P2SegmentedBar(
+                            options = resOptions,
+                            selectedValue = q.resPreset,
+                            onSelect = { v -> onUpdateQuality { it.copy(resPreset = v) } },
+                        )
+                    }
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        P2SectionLabel("${s.fsFps} (fps)")
+                        P2SegmentedBar(
+                            options = fpsOptions,
+                            selectedValue = q.fpsPreset,
+                            compactText = true,
+                            onSelect = { v -> onUpdateQuality { it.copy(fpsPreset = v) } },
+                        )
+                    }
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        P2SectionLabel(s.fsBitrateLimit)
+                        P2SegmentedBar(
+                            options = brOptions,
+                            selectedValue = q.mbpsPreset,
+                            compactText = true,
+                            onSelect = { v -> onUpdateQuality { it.copy(mbpsPreset = v) } },
+                        )
+                    }
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        P2SectionLabel(s.fsChromaTitle)
+                        P2SegmentedBar(
+                            options = chromaOptions,
+                            selectedValue = if (q.yuv444) 1 else 0,
+                            onSelect = { v -> onUpdateQuality { it.copy(yuv444 = v == 1) } },
+                        )
+                    }
+                }
+            },
+            right = {
+                CcGlassCard(
+                    modifier = if (isDual) Modifier.fillMaxSize() else Modifier.fillMaxWidth(),
+                ) {
+                    CcCardHeader(
+                        title = if (s.isEn) "Connection & HUD" else "连接与状态浮层",
+                        trailing = {
+                            P2StatusBadge(text = pathLabel, accentGreen = true)
+                        },
+                    )
 
-        P2SectionLabel("${s.fsFps} (fps)")
-        P2SegmentedBar(
-            options = fpsOptions,
-            selectedValue = q.fpsPreset,
-            compactText = true,
-            onSelect = { v -> onUpdateQuality { it.copy(fpsPreset = v) } },
-            modifier = Modifier.padding(bottom = 10.dp),
-        )
+                    if (showRouteOption) {
+                        P2ToggleRow(
+                            title = s.fsRelayOnlyTitle,
+                            subtitle = "${s.fsRelayOnlySub} · ${if (s.isEn) "Now: $pathLabel" else "当前：$pathLabel"}",
+                            checked = q.relayOnly,
+                            onCheckedChange = { on -> onUpdateQuality { it.copy(relayOnly = on) } },
+                        )
+                        P2MenuSep(verticalPadding = 0.dp)
+                    }
 
-        P2SectionLabel(s.fsBitrateLimit)
-        P2SegmentedBar(
-            options = brOptions,
-            selectedValue = q.mbpsPreset,
-            compactText = true,
-            onSelect = { v -> onUpdateQuality { it.copy(mbpsPreset = v) } },
-            modifier = Modifier.padding(bottom = 4.dp),
-        )
+                    P2ToggleRow(
+                        title = s.fsShowStatsHudTitle,
+                        subtitle = if (s.isEn) {
+                            "Live fps, latency, bitrate & route overlay"
+                        } else {
+                            "实时显示 fps、延迟、码率与传输路径"
+                        },
+                        checked = q.showStatsHud,
+                        onCheckedChange = { on -> onUpdateQuality { it.copy(showStatsHud = on) } },
+                    )
 
-        P2MenuSep()
+                    if (isDual) {
+                        Spacer(modifier = Modifier.weight(1f))
+                    }
 
-        P2SectionLabel(s.fsChromaTitle)
-        P2SegmentedBar(
-            options = chromaOptions,
-            selectedValue = if (q.yuv444) 1 else 0,
-            onSelect = { v -> onUpdateQuality { it.copy(yuv444 = v == 1) } },
-            modifier = Modifier.padding(bottom = 6.dp),
-        )
-
-        if (showRouteOption) {
-            P2ToggleRow(
-                title = s.fsRelayOnlyTitle,
-                subtitle = if (pathLabel.isNotEmpty()) {
-                    "${s.fsRelayOnlySub} · ${if (s.isEn) "Now: $pathLabel" else "当前：$pathLabel"}"
-                } else {
-                    s.fsRelayOnlySub
-                },
-                checked = q.relayOnly,
-                onCheckedChange = { on -> onUpdateQuality { it.copy(relayOnly = on) } },
-            )
-        }
-
-        P2ToggleRow(
-            title = s.fsShowStatsHudTitle,
-            checked = q.showStatsHud,
-            onCheckedChange = { on -> onUpdateQuality { it.copy(showStatsHud = on) } },
+                    val activeMon = state.monitors.getOrNull(state.currentMonitorIndex)
+                    val resText = if (activeMon != null) "${activeMon.width}×${activeMon.height}" else "—"
+                    val stats = liveStats.value
+                    val mbpsText = if (stats.kbps > 0) {
+                        String.format(java.util.Locale.US, "%.1f Mbps", stats.kbps / 1000f)
+                    } else {
+                        "—"
+                    }
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(13.dp))
+                            .background(Color(0x38000000))
+                            .padding(horizontal = 11.dp, vertical = 9.dp),
+                    ) {
+                        Text(
+                            text = if (s.isEn) {
+                                "Stream: $resText · ${stats.fps} fps · $mbpsText\nDecode: Auto hardware fallback"
+                            } else {
+                                "当前流：$resText · ${stats.fps} fps · $mbpsText\n解码：硬件自动降级（不支持手动切换）"
+                            },
+                            color = CcText3,
+                            fontSize = 10.5.sp,
+                            lineHeight = 15.5.sp,
+                            fontFamily = FontFamily.Monospace,
+                        )
+                    }
+                }
+            },
         )
     }
 }
@@ -928,7 +3292,9 @@ private fun ControlCenterQualityPage(
 @Composable
 private fun ControlCenterAudioPage(
     audio: AudioState,
+    isDual: Boolean,
     onBack: () -> Unit,
+    onClose: () -> Unit,
     onSetLossless: (Boolean) -> Unit,
     onSetChannels: (Int) -> Unit,
 ) {
@@ -945,22 +3311,112 @@ private fun ControlCenterAudioPage(
             1 to s.fsMono,
         )
     }
-    Column(modifier = Modifier.fillMaxWidth()) {
-        P2SubHeader(title = s.fsAudioSubTitle, onBack = onBack)
+    val rateText = if (audio.activeRateHz > 0) {
+        if (audio.activeRateHz % 1000 == 0) {
+            "${audio.activeRateHz / 1000} kHz"
+        } else {
+            String.format(java.util.Locale.US, "%.1f kHz", audio.activeRateHz / 1000.0)
+        }
+    } else {
+        "48 kHz"
+    }
 
-        P2SectionLabel(s.fsAudioCodec)
-        P2SegmentedBar(
-            options = codecOptions,
-            selectedValue = if (audio.lossless) 1 else 0,
-            onSelect = { onSetLossless(it == 1) },
-            modifier = Modifier.padding(bottom = 10.dp),
-        )
+    Column(
+        modifier = if (isDual) Modifier.fillMaxSize() else Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        P2SubHeader(title = s.fsAudioSubTitle, onBack = onBack, onClose = onClose)
 
-        P2SectionLabel(s.fsAudioChannel)
-        P2SegmentedBar(
-            options = channelOptions,
-            selectedValue = audio.channels,
-            onSelect = { onSetChannels(it) },
+        CcSubGrid2(
+            wide = isDual,
+            leftWeight = 50f,
+            rightWeight = 50f,
+            modifier = if (isDual) Modifier.weight(1f) else Modifier,
+            left = {
+                CcGlassCard(
+                    modifier = if (isDual) Modifier.fillMaxSize() else Modifier.fillMaxWidth(),
+                ) {
+                    CcCardHeader(
+                        title = s.fsAudioCodec,
+                        meta = if (audio.lossless) s.fsAudioLosslessShort else "Opus",
+                    )
+                    P2SegmentedBar(
+                        options = codecOptions,
+                        selectedValue = if (audio.lossless) 1 else 0,
+                        onSelect = { onSetLossless(it == 1) },
+                    )
+                    Text(
+                        text = if (audio.lossless) {
+                            if (s.isEn) {
+                                "Lossless PCM: zero compression loss for LAN listening and media; higher bandwidth."
+                            } else {
+                                "无损 24-bit PCM：零压缩损耗，适合局域网监听与影音，带宽占用较高。"
+                            }
+                        } else {
+                            if (s.isEn) {
+                                "Standard Opus 48 kHz: ultra-low latency and bandwidth, stays stable on weak networks."
+                            } else {
+                                "标准 Opus 48 kHz：极低延迟与低带宽占用，弱网下依然稳定清晰。"
+                            }
+                        },
+                        color = CcText3,
+                        fontSize = 11.sp,
+                        lineHeight = 16.sp,
+                        modifier = Modifier.padding(top = 4.dp),
+                    )
+                }
+            },
+            right = {
+                CcGlassCard(
+                    modifier = if (isDual) Modifier.fillMaxSize() else Modifier.fillMaxWidth(),
+                ) {
+                    CcCardHeader(
+                        title = s.fsAudioChannel,
+                        meta = if (audio.channels == 1) s.fsMono else s.fsStereo,
+                    )
+                    P2SegmentedBar(
+                        options = channelOptions,
+                        selectedValue = audio.channels,
+                        onSelect = { onSetChannels(it) },
+                    )
+                    if (isDual) {
+                        Spacer(modifier = Modifier.weight(1f))
+                    }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(1.5.dp),
+                        ) {
+                            Text(
+                                text = if (s.isEn) "Sample Rate (Auto)" else "当前采样率（系统自动协商）",
+                                color = CcText1,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = if (s.isEn) {
+                                    "Matched to native AudioTrack output"
+                                } else {
+                                    "由本机 AudioTrack 原生输出采样率决定"
+                                },
+                                color = CcText3,
+                                fontSize = 10.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        P2StatusBadge(text = rateText, accentGreen = false)
+                    }
+                }
+            },
         )
     }
 }
@@ -971,7 +3427,9 @@ private fun ControlCenterGamepadPage(
     gamepadDriverStatus: Int,
     gamepadDriverError: String,
     layout: VirtualGamepadLayoutConfig,
+    isDual: Boolean,
     onBack: () -> Unit,
+    onClose: () -> Unit,
     onToggleGamepad: (Boolean) -> Unit,
     onStartEditLayout: () -> Unit,
     onLayoutChange: (VirtualGamepadLayoutConfig) -> Unit,
@@ -980,190 +3438,208 @@ private fun ControlCenterGamepadPage(
     val s = RcL10n.current
     val context = LocalContext.current
     var lastPreviewMs by remember { mutableLongStateOf(0L) }
+    val compact = LocalConfiguration.current.screenWidthDp < 560
+    var sliderLayout by remember(compact, layout) { mutableStateOf(layout) }
+    val alphaEdit = rememberSliderEdit(compact) { alpha ->
+        sliderLayout = sliderLayout.withAlpha(alpha)
+        onLayoutChange(sliderLayout)
+    }
+    val rumbleEdit = rememberSliderEdit(Unit) { strength ->
+        sliderLayout = sliderLayout.withRumbleStrength(strength)
+        onLayoutChange(sliderLayout)
+    }
+    val rumble = rumbleEdit.pending ?: layout.rumbleStrength
+    LaunchedEffect(compact, rumble) {
+        VirtualGamepadHaptics.setRumbleStrength(rumble)
+        if (rumble <= 0f) VirtualGamepadHaptics.stopGameRumble(context)
+    }
 
-    Column(modifier = Modifier.fillMaxWidth()) {
-        P2SubHeader(title = s.fsNavGamepadTitle, onBack = onBack)
+    Column(
+        modifier = if (isDual) Modifier.fillMaxSize() else Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        P2SubHeader(title = s.fsNavGamepadTitle, onBack = onBack, onClose = onClose)
 
-        P2ToggleRow(
-            title = s.fsShowGamepad,
-            subtitle = s.fsShowGamepadSub,
-            checked = virtualGamepadOpen,
-            onCheckedChange = onToggleGamepad,
-        )
+        CcSubGrid2(
+            wide = isDual,
+            leftWeight = 52f,
+            rightWeight = 48f,
+            modifier = if (isDual) Modifier.weight(1f) else Modifier,
+            left = {
+                CcGlassCard(
+                    modifier = if (isDual) Modifier.fillMaxSize() else Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    CcCardHeader(title = if (s.isEn) "Gamepad Mode" else "手柄模式")
 
-        val lockForced = layout.pureGamepadMode
-        P2ToggleRow(
-            title = if (s.isEn) "Lock Touch (No Mouse)" else "防误触锁定（屏蔽鼠标）",
-            subtitle = if (lockForced) {
-                if (s.isEn) "Locked on in Pure Gamepad mode" else "纯手柄模式下强制开启，防止误触桌面"
-            } else {
-                if (s.isEn) "Block stray touches outside gamepad buttons" else "拦截空白区触摸，滑出按键也不会甩飞鼠标"
-            },
-            checked = layout.effectiveLockTouch,
-            enabled = !lockForced,
-            onCheckedChange = { next ->
-                onLayoutChange(layout.copy(lockTouch = next))
-            },
-        )
+                    P2ToggleRow(
+                        title = s.fsShowGamepad,
+                        subtitle = s.fsShowGamepadSub,
+                        checked = virtualGamepadOpen,
+                        onCheckedChange = onToggleGamepad,
+                    )
+                    P2MenuSep(verticalPadding = 0.dp)
 
-        P2ToggleRow(
-            title = if (s.isEn) "Pure Gamepad (Black Screen)" else "纯手柄模式（黑屏省电）",
-            subtitle = if (s.isEn) "OLED black background, controls only" else "手机纯黑省电只显示按键，无线当手柄用",
-            checked = layout.pureGamepadMode,
-            onCheckedChange = { next ->
-                onLayoutChange(layout.copy(pureGamepadMode = next))
-                if (next && !virtualGamepadOpen) {
-                    onToggleGamepad(true)
-                }
-            },
-        )
+                    val lockForced = layout.pureGamepadMode
+                    P2ToggleRow(
+                        title = if (s.isEn) "Lock Touch (No Mouse)" else "防误触锁定（屏蔽鼠标）",
+                        subtitle = if (lockForced) {
+                            if (s.isEn) "Locked on in Pure Gamepad mode" else "纯手柄模式下强制开启"
+                        } else {
+                            if (s.isEn) "Block stray touches outside buttons" else "开启后空白区域不再触发鼠标点击"
+                        },
+                        checked = layout.effectiveLockTouch,
+                        enabled = !lockForced,
+                        onCheckedChange = { next ->
+                            onLayoutChange(layout.copy(lockTouch = next))
+                        },
+                    )
+                    P2MenuSep(verticalPadding = 0.dp)
 
-        Spacer(modifier = Modifier.height(6.dp))
-        P2ActionRow(
-            title = s.fsEditGamepadLayout,
-            trailingText = if (s.isEn) "Position · Size · Per-key feel ›" else "位置 · 大小 · 单键手感 ›",
-            onClick = onStartEditLayout,
-        )
-        Spacer(modifier = Modifier.height(6.dp))
+                    P2ToggleRow(
+                        title = if (s.isEn) "Pure Gamepad (Black Screen)" else "纯手柄模式（黑屏省电）",
+                        subtitle = if (s.isEn) "OLED black background, controls only" else "隐藏视频画面，仅将手机作为纯无线手柄",
+                        checked = layout.pureGamepadMode,
+                        onCheckedChange = { next ->
+                            onLayoutChange(layout.copy(pureGamepadMode = next))
+                            if (next && !virtualGamepadOpen) {
+                                onToggleGamepad(true)
+                            }
+                        },
+                    )
 
-        // Overall transparency (0% = fully opaque, 100% = fully transparent)
-        val compact = LocalConfiguration.current.screenWidthDp < 560
-        var sliderLayout by remember(compact, layout) { mutableStateOf(layout) }
-        val alphaEdit = rememberSliderEdit(compact) { alpha ->
-            sliderLayout = sliderLayout.withAlpha(alpha)
-            onLayoutChange(sliderLayout)
-        }
-        val transparency = (1f - (alphaEdit.pending ?: layout.alpha)).coerceIn(0f, 1f)
-        val transparencyPct = (transparency * 100f).roundToInt().coerceIn(0, 100)
-        P2GamepadSliderRow(
-            label = s.fsGpOpacity,
-            valueText = "$transparencyPct%",
-            fraction = transparency,
-            onValueChangeFinished = alphaEdit::finish,
-            onFractionChange = { f ->
-                alphaEdit.preview(1f - f.coerceIn(0f, 1f))
-            },
-        )
+                    if (isDual) {
+                        Spacer(modifier = Modifier.weight(1f))
+                    }
 
-        Spacer(modifier = Modifier.height(6.dp))
-
-        // Game rumble strength (0%–100% / Off) with live preview
-        val rumbleEdit = rememberSliderEdit(Unit) { strength ->
-            sliderLayout = sliderLayout.withRumbleStrength(strength)
-            onLayoutChange(sliderLayout)
-        }
-        val rumble = rumbleEdit.pending ?: layout.rumbleStrength
-        LaunchedEffect(compact, rumble) {
-            VirtualGamepadHaptics.setRumbleStrength(rumble)
-            if (rumble <= 0f) VirtualGamepadHaptics.stopGameRumble(context)
-        }
-        val rumPct = (rumble * 100f).roundToInt().coerceIn(0, 100)
-        P2GamepadSliderRow(
-            label = s.fsGpGameRumble,
-            valueText = if (rumPct == 0) (if (s.isEn) "Off" else "关") else "$rumPct%",
-            fraction = rumble.coerceIn(0f, 1f),
-            onValueChangeFinished = rumbleEdit::finish,
-            onFractionChange = { f ->
-                rumbleEdit.preview(f)
-                VirtualGamepadHaptics.setRumbleStrength(f)
-                if (f <= 0f) VirtualGamepadHaptics.stopGameRumble(context)
-                val now = SystemClock.elapsedRealtime()
-                if (f > 0.01f && now - lastPreviewMs >= 160L) {
-                    lastPreviewMs = now
-                    VirtualGamepadHaptics.playRumblePreview(context, f)
-                }
-            },
-        )
-
-        P2MenuSep()
-
-        // Real ViGEmBus driver status row
-        val driverSub = when (gamepadDriverStatus) {
-            GDRIVER_INSTALLED -> s.fsGpDriverReadySub
-            GDRIVER_NOT_INSTALLED -> s.fsGpDriverMissingSub
-            GDRIVER_INSTALLING -> s.fsGpDriverInstallingSub
-            GDRIVER_FAILED -> gamepadDriverError.ifBlank { s.fsGpDriverFailedSub }
-            else -> s.fsGpDriverUnknownSub
-        }
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = s.fsGpDriverTitle,
-                    color = Color.White,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.Medium,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Text(
-                    text = driverSub,
-                    color = if (gamepadDriverStatus == GDRIVER_FAILED) Color(0xFFFF6961) else Color(0x80EBEBF5),
-                    fontSize = 11.sp,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.padding(top = 2.dp),
-                )
-            }
-            when (gamepadDriverStatus) {
-                GDRIVER_INSTALLED -> {
-                    P2StatusBadge(text = s.fsGpDriverReadyBadge, accentGreen = true)
-                }
-                GDRIVER_NOT_INSTALLED -> {
-                    P2PillButton(
-                        label = s.btnInstallGamepadDriver,
-                        primary = true,
-                        onClick = onInstallDriver,
+                    P2ActionRow(
+                        title = s.fsEditGamepadLayout,
+                        trailingText = if (s.isEn) "Position · Size · Feel ›" else "位置 · 大小 · 单键手感 ›",
+                        onClick = onStartEditLayout,
                     )
                 }
-                GDRIVER_INSTALLING -> {
-                    Box(
-                        modifier = Modifier
-                            .height(28.dp)
-                            .clip(RoundedCornerShape(999.dp))
-                            .background(Color(0x14FFFFFF))
-                            .border(0.75.dp, Color(0x1FFFFFFF), RoundedCornerShape(999.dp))
-                            .padding(horizontal = 12.dp),
-                        contentAlignment = Alignment.Center,
+            },
+            right = {
+                CcGlassCard(
+                    modifier = if (isDual) Modifier.fillMaxSize() else Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    CcCardHeader(title = if (s.isEn) "Opacity · Rumble · Driver" else "透明度 · 震动 · 驱动")
+
+                    val transparency = (1f - (alphaEdit.pending ?: layout.alpha)).coerceIn(0f, 1f)
+                    val transparencyPct = (transparency * 100f).roundToInt().coerceIn(0, 100)
+                    P2GamepadSliderRow(
+                        label = s.fsGpOpacity,
+                        valueText = "$transparencyPct%",
+                        fraction = transparency,
+                        onValueChangeFinished = alphaEdit::finish,
+                        onFractionChange = { f ->
+                            alphaEdit.preview(1f - f.coerceIn(0f, 1f))
+                        },
+                    )
+
+                    val rumPct = (rumble * 100f).roundToInt().coerceIn(0, 100)
+                    P2GamepadSliderRow(
+                        label = s.fsGpGameRumble,
+                        valueText = if (rumPct == 0) (if (s.isEn) "Off" else "关") else "$rumPct%",
+                        fraction = rumble.coerceIn(0f, 1f),
+                        onValueChangeFinished = rumbleEdit::finish,
+                        onFractionChange = { f ->
+                            rumbleEdit.preview(f)
+                            VirtualGamepadHaptics.setRumbleStrength(f)
+                            if (f <= 0f) VirtualGamepadHaptics.stopGameRumble(context)
+                            val now = SystemClock.elapsedRealtime()
+                            if (f > 0.01f && now - lastPreviewMs >= 160L) {
+                                lastPreviewMs = now
+                                VirtualGamepadHaptics.playRumblePreview(context, f)
+                            }
+                        },
+                    )
+
+                    if (isDual) {
+                        Spacer(modifier = Modifier.weight(1f))
+                    }
+
+                    val driverSub = when (gamepadDriverStatus) {
+                        GDRIVER_INSTALLED -> s.fsGpDriverReadySub
+                        GDRIVER_NOT_INSTALLED -> s.fsGpDriverMissingSub
+                        GDRIVER_INSTALLING -> s.fsGpDriverInstallingSub
+                        GDRIVER_FAILED -> gamepadDriverError.ifBlank { s.fsGpDriverFailedSub }
+                        else -> s.fsGpDriverUnknownSub
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        CircularProgressIndicator(
-                            color = Color.White,
-                            strokeWidth = 2.dp,
-                            modifier = Modifier.size(14.dp),
-                        )
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(1.5.dp),
+                        ) {
+                            Text(
+                                text = s.fsGpDriverTitle,
+                                color = CcText1,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = driverSub,
+                                color = if (gamepadDriverStatus == GDRIVER_FAILED) CcDanger else CcText3,
+                                fontSize = 10.sp,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        when (gamepadDriverStatus) {
+                            GDRIVER_INSTALLED -> P2StatusBadge(text = s.fsGpDriverReadyBadge, accentGreen = true)
+                            GDRIVER_NOT_INSTALLED -> P2PillButton(
+                                label = s.btnInstallGamepadDriver,
+                                primary = true,
+                                onClick = onInstallDriver,
+                            )
+                            GDRIVER_INSTALLING -> Box(
+                                modifier = Modifier
+                                    .height(26.dp)
+                                    .clip(CircleShape)
+                                    .background(Color(0x1DFFFFFF))
+                                    .border(0.75.dp, CcGlassRimBrush, CircleShape)
+                                    .padding(horizontal = 12.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                CircularProgressIndicator(
+                                    color = CcText1,
+                                    strokeWidth = 2.dp,
+                                    modifier = Modifier.size(13.dp),
+                                )
+                            }
+                            GDRIVER_FAILED -> P2PillButton(
+                                label = s.retry,
+                                danger = true,
+                                onClick = onInstallDriver,
+                            )
+                            else -> P2StatusBadge(text = s.fsGpDriverOldBadge, accentGreen = false)
+                        }
                     }
                 }
-                GDRIVER_FAILED -> {
-                    P2PillButton(
-                        label = s.retry,
-                        danger = true,
-                        onClick = onInstallDriver,
-                    )
-                }
-                else -> {
-                    P2StatusBadge(text = s.fsGpDriverOldBadge, accentGreen = false)
-                }
-            }
-        }
+            },
+        )
     }
 }
 
 @Composable
 private fun ControlCenterSecurityPage(
     state: RcUiState,
+    isDual: Boolean,
     onBack: () -> Unit,
+    onClose: () -> Unit,
     onTogglePrivacyScreen: () -> Unit,
     onToggleAutoPrivacy: () -> Unit,
     onSetPrivacyOverlay: (Boolean) -> Unit,
     onToggleLockOnDisconnect: () -> Unit,
     onUnlockNow: () -> Unit,
     onSendCtrlAltDel: () -> Unit,
-    onDisconnect: () -> Unit,
     onShowToast: (String) -> Unit,
 ) {
     val s = RcL10n.current
@@ -1172,7 +3648,13 @@ private fun ControlCenterSecurityPage(
         state.pendingPrivacy == null
     val lockForced = state.privacyScreen
     val canSwitchMode = state.privacyAllowed && !state.privacyScreen && state.pendingPrivacy == null
-    val activeOverlay = if (state.hostLinux) true else if (state.privacyScreen) !state.privacyPhysical else state.vdisplayPref.privacyOverlay
+    val activeOverlay = if (state.hostLinux) {
+        true
+    } else if (state.privacyScreen) {
+        !state.privacyPhysical
+    } else {
+        state.vdisplayPref.privacyOverlay
+    }
     val privacySub = when {
         !state.privacyAllowed -> s.privacyNoPerm
         state.pendingPrivacy == true -> s.privacyStarting
@@ -1180,213 +3662,175 @@ private fun ControlCenterSecurityPage(
         state.privacyScreen -> s.privacyOnDesc
         else -> s.privacyOffDesc
     }
-    val cardShape = RoundedCornerShape(14.dp)
 
-    Column(modifier = Modifier.fillMaxWidth()) {
-        P2SubHeader(title = s.fsNavSecurityTitle, onBack = onBack)
+    Column(
+        modifier = if (isDual) Modifier.fillMaxSize() else Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        P2SubHeader(title = s.fsNavSecurityTitle, onBack = onBack, onClose = onClose)
 
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(cardShape)
-                .background(Color(0x0DFFFFFF))
-                .border(0.75.dp, Color(0x14FFFFFF), cardShape)
-                .padding(horizontal = 10.dp, vertical = 4.dp),
-        ) {
-            P2ToggleRow(
-                title = s.privacyScreen,
-                subtitle = privacySub,
-                checked = state.pendingPrivacy ?: state.privacyScreen,
-                enabled = canTogglePrivacy,
-                onCheckedChange = { onTogglePrivacyScreen() },
-            )
-
-            if (state.privacyNotice.isNotEmpty()) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(top = 2.dp, bottom = 6.dp)
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(Color(0x1AFF453A))
-                        .border(0.75.dp, Color(0x33FF453A), RoundedCornerShape(10.dp))
-                        .padding(horizontal = 9.dp, vertical = 6.dp),
+        CcSubGrid2(
+            wide = isDual,
+            leftWeight = 54f,
+            rightWeight = 46f,
+            modifier = if (isDual) Modifier.weight(1f) else Modifier,
+            left = {
+                CcGlassCard(
+                    modifier = if (isDual) Modifier.fillMaxSize() else Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(5.dp),
                 ) {
-                    Text(
-                        text = state.privacyNotice,
-                        color = Color(0xFFFF6961),
-                        fontSize = 11.5.sp,
-                        lineHeight = 15.sp,
+                    CcCardHeader(
+                        title = if (s.isEn) "Privacy & Auto-Lock" else "隐私屏与自动锁屏",
+                        trailing = if (state.privacyScreen) {
+                            { P2StatusBadge(text = s.fsPrivacyOnShort, accentGreen = true) }
+                        } else {
+                            null
+                        },
                     )
-                }
-            }
 
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(vertical = 2.dp)
-                    .height(0.75.dp)
-                    .background(Color(0x12FFFFFF)),
-            )
-
-            P2ToggleRow(
-                title = s.privacyAutoEnable,
-                subtitle = if (s.isEn) "Auto-enable privacy screen next time you connect" else "下次连入该主机时自动启用隐私屏",
-                checked = state.vdisplayPref.autoPrivacy,
-                enabled = state.privacyAllowed,
-                onCheckedChange = { onToggleAutoPrivacy() },
-            )
-
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(vertical = 2.dp)
-                    .height(0.75.dp)
-                    .background(Color(0x12FFFFFF)),
-            )
-
-            P2ToggleRow(
-                title = s.lockOnDisconnect,
-                subtitle = when {
-                    lockForced -> s.fsPrivacyForcedLockSub
-                    state.hostMac -> s.fsLockOnDiscMacSub
-                    else -> s.fsLockOnDiscNormalSub
-                },
-                checked = state.vdisplayPref.lockOnDisconnect || lockForced,
-                enabled = state.privacyAllowed && !lockForced,
-                lockedBadge = if (lockForced) s.fsPrivacyLockedBadge else null,
-                onDisabledClick = if (lockForced) {
-                    { onShowToast(s.fsPrivacyForcedLockSub) }
-                } else {
-                    null
-                },
-                onCheckedChange = { onToggleLockOnDisconnect() },
-            )
-        }
-
-        if (!state.hostMac) {
-            Spacer(modifier = Modifier.height(10.dp))
-
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(cardShape)
-                    .background(Color(0x0DFFFFFF))
-                    .border(0.75.dp, Color(0x14FFFFFF), cardShape)
-                    .padding(horizontal = 11.dp, vertical = 10.dp),
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Text(
-                        text = s.privacyModeLabel,
-                        color = Color.White,
-                        fontSize = 12.5.sp,
-                        lineHeight = 16.sp,
-                        fontWeight = FontWeight.Medium,
-                        maxLines = 1,
+                    P2ToggleRow(
+                        title = s.privacyScreen,
+                        subtitle = privacySub,
+                        checked = state.pendingPrivacy ?: state.privacyScreen,
+                        enabled = canTogglePrivacy,
+                        onCheckedChange = { onTogglePrivacyScreen() },
                     )
-                    if (state.privacyScreen) {
-                        Row(
+
+                    if (state.privacyNotice.isNotEmpty()) {
+                        Box(
                             modifier = Modifier
-                                .clip(RoundedCornerShape(999.dp))
-                                .background(Color(0x17FFFFFF))
-                                .border(0.5.dp, Color(0x21FFFFFF), RoundedCornerShape(999.dp))
-                                .padding(horizontal = 7.dp, vertical = 2.5.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(3.dp),
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(CcDangerBg)
+                                .padding(horizontal = 9.dp, vertical = 5.dp),
                         ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Lock,
-                                contentDescription = null,
-                                tint = Color(0xC7FFFFFF),
-                                modifier = Modifier.size(10.dp),
-                            )
                             Text(
-                                text = s.privacyModeSwitchHint,
-                                color = Color(0xC7FFFFFF),
-                                fontSize = 10.sp,
-                                lineHeight = 12.sp,
-                                fontWeight = FontWeight.Medium,
-                                maxLines = 1,
+                                text = state.privacyNotice,
+                                color = CcDanger,
+                                fontSize = 10.5.sp,
+                                lineHeight = 14.sp,
+                            )
+                        }
+                    }
+
+                    P2MenuSep(verticalPadding = 0.dp)
+
+                    P2ToggleRow(
+                        title = s.privacyAutoEnable,
+                        subtitle = if (s.isEn) "Auto-enable when connecting to this PC" else "建立会话后自动启用隐私屏",
+                        checked = state.vdisplayPref.autoPrivacy,
+                        enabled = state.privacyAllowed,
+                        onCheckedChange = { onToggleAutoPrivacy() },
+                    )
+
+                    P2MenuSep(verticalPadding = 0.dp)
+
+                    P2ToggleRow(
+                        title = s.lockOnDisconnect,
+                        subtitle = when {
+                            lockForced -> s.fsPrivacyForcedLockSub
+                            state.hostMac -> s.fsLockOnDiscMacSub
+                            else -> s.fsLockOnDiscNormalSub
+                        },
+                        checked = state.vdisplayPref.lockOnDisconnect || lockForced,
+                        enabled = state.privacyAllowed && !lockForced,
+                        lockedBadge = if (lockForced) s.fsPrivacyLockedBadge else null,
+                        onDisabledClick = if (lockForced) {
+                            { onShowToast(s.fsPrivacyForcedLockSub) }
+                        } else {
+                            null
+                        },
+                        onCheckedChange = { onToggleLockOnDisconnect() },
+                    )
+
+                    if (!state.hostMac) {
+                        if (isDual) {
+                            Spacer(modifier = Modifier.weight(1f))
+                        }
+                        Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text(
+                                    text = s.privacyModeLabel,
+                                    color = CcText2,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1,
+                                )
+                                if (state.privacyScreen) {
+                                    Text(
+                                        text = s.privacyModeSwitchHint,
+                                        color = CcText3,
+                                        fontSize = 10.sp,
+                                        maxLines = 1,
+                                    )
+                                }
+                            }
+                            P2PrivacyModeSelector(
+                                overlaySelected = activeOverlay,
+                                overlayLabel = s.privacyModeOverlay,
+                                physicalLabel = s.privacyModePhysical,
+                                enabled = canSwitchMode,
+                                physicalEnabled = !state.hostLinux,
+                                onSelect = onSetPrivacyOverlay,
+                                onDisabledClick = if (state.privacyScreen) {
+                                    { onShowToast(s.privacyModeSwitchHint) }
+                                } else {
+                                    null
+                                },
                             )
                         }
                     }
                 }
+            },
+            right = {
+                CcGlassCard(
+                    modifier = if (isDual) Modifier.fillMaxSize() else Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    CcCardHeader(title = s.fsSystemControlShort)
 
-                Spacer(modifier = Modifier.height(8.dp))
-
-                P2PrivacyModeSelector(
-                    overlaySelected = activeOverlay,
-                    overlayLabel = s.privacyModeOverlay,
-                    physicalLabel = s.privacyModePhysical,
-                    enabled = canSwitchMode,
-                    physicalEnabled = !state.hostLinux,
-                    onSelect = onSetPrivacyOverlay,
-                    onDisabledClick = if (state.privacyScreen) {
-                        { onShowToast(s.privacyModeSwitchHint) }
+                    if (state.hostMac) {
+                        P2ActionRow(
+                            title = s.fsForceQuitMac,
+                            trailingText = "⌥⌘Esc",
+                            onClick = onSendCtrlAltDel,
+                        )
                     } else {
-                        null
-                    },
-                )
+                        P2ActionRow(
+                            title = s.fsSendCtrlAltDel,
+                            subtitle = if (s.isEn) "Open remote Windows security options" else "呼出远程 Windows 安全选项界面",
+                            trailingText = "${s.fsSecurityScreenHint} ›",
+                            onClick = onSendCtrlAltDel,
+                        )
+                    }
 
-                Spacer(modifier = Modifier.height(7.dp))
-
-                AnimatedContent(
-                    targetState = activeOverlay,
-                    transitionSpec = { fadeIn(tween(140)) togetherWith fadeOut(tween(110)) },
-                    label = "privacyModeDesc",
-                ) { isOverlay ->
-                    Text(
-                        text = if (isOverlay) s.privacyModeOverlayDesc else s.privacyModePhysicalDesc,
-                        color = Color(0x8CEBEBF5),
-                        fontSize = 10.5.sp,
-                        lineHeight = 14.5.sp,
-                        modifier = Modifier.padding(horizontal = 2.dp),
-                    )
+                    if (state.remoteLocked && state.remoteCanUnlock) {
+                        val hasSaved = state.activeDevice?.id?.let { state.unlockVaultMeta.containsKey(it) } == true
+                        P2ActionRow(
+                            title = if (s.isEn) {
+                                if (hasSaved) "Unlock Now" else "Unlock Screen"
+                            } else {
+                                if (hasSaved) "一键解锁" else "解锁屏幕"
+                            },
+                            subtitle = if (s.isEn) {
+                                "Enter PIN or password while locked"
+                            } else {
+                                "对方处于锁屏状态时输入 PIN / 密码解锁"
+                            },
+                            trailingText = if (s.isEn) {
+                                "Unlock ›"
+                            } else {
+                                if (hasSaved) "已存凭据 ›" else "解锁 ›"
+                            },
+                            onClick = onUnlockNow,
+                        )
+                    }
                 }
-            }
-        }
-
-        P2MenuSep(verticalPadding = 10.dp)
-
-        if (state.remoteLocked && state.remoteCanUnlock) {
-            val hasSaved = state.activeDevice?.id?.let { state.unlockVaultMeta.containsKey(it) } == true
-            P2ActionRow(
-                title = if (s.isEn) {
-                    if (hasSaved) "Unlock Now" else "Unlock Screen"
-                } else {
-                    if (hasSaved) "一键解锁" else "解锁屏幕"
-                },
-                trailingText = if (s.isEn) {
-                    "PIN / Password"
-                } else {
-                    if (hasSaved) "发送已存凭据" else "输入密码"
-                },
-                onClick = onUnlockNow,
-            )
-            Spacer(modifier = Modifier.height(7.dp))
-        }
-        if (state.hostMac) {
-            P2ActionRow(
-                title = s.fsForceQuitMac,
-                trailingText = "⌥⌘Esc",
-                onClick = onSendCtrlAltDel,
-            )
-        } else {
-            P2ActionRow(
-                title = s.fsSendCtrlAltDel,
-                trailingText = s.fsSecurityScreenHint,
-                onClick = onSendCtrlAltDel,
-            )
-        }
-        Spacer(modifier = Modifier.height(7.dp))
-        P2ActionRow(
-            title = s.fsDisconnectRemote,
-            danger = true,
-            trailingIcon = Icons.Rounded.PowerSettingsNew,
-            onClick = onDisconnect,
+            },
         )
     }
 }
@@ -1409,16 +3853,16 @@ private fun P2PrivacyModeSelector(
         animationSpec = spring(dampingRatio = 0.85f, stiffness = Spring.StiffnessMediumLow),
         label = "privacyModeThumb",
     )
-    val pillShape = RoundedCornerShape(999.dp)
+    val pillShape = CircleShape
 
     BoxWithConstraints(
         modifier = Modifier
             .fillMaxWidth()
-            .height(36.dp)
-            .alpha(if (enabled) 1f else 0.52f)
+            .height(30.dp)
+            .alpha(if (enabled) 1f else 0.45f)
             .clip(pillShape)
-            .background(Color(0x14FFFFFF))
-            .border(0.75.dp, Color(0x1AFFFFFF), pillShape)
+            .background(CcSegTrackDark)
+            .border(0.5.dp, CcTrackRim, pillShape)
             .padding(3.dp),
     ) {
         val segW = maxWidth / 2
@@ -1428,12 +3872,7 @@ private fun P2PrivacyModeSelector(
                 .width(segW)
                 .fillMaxHeight()
                 .clip(pillShape)
-                .background(
-                    Brush.verticalGradient(
-                        listOf(Color(0x45FFFFFF), Color(0x26FFFFFF)),
-                    ),
-                )
-                .border(0.75.dp, Color(0x3DFFFFFF), pillShape),
+                .background(Color.White),
         )
         Row(
             modifier = Modifier.fillMaxSize(),
@@ -1448,9 +3887,9 @@ private fun P2PrivacyModeSelector(
                 val itemEnabled = enabled && optionAllowed
                 val contentColor by animateColorAsState(
                     targetValue = when {
-                        selected -> Color.White
+                        selected -> CcInkDark
                         !optionAllowed -> Color(0x47FFFFFF)
-                        else -> Color(0xADFFFFFF)
+                        else -> Color(0xC7FFFFFF)
                     },
                     animationSpec = tween(150),
                     label = "privacyModeOptionColor",
@@ -1475,18 +3914,18 @@ private fun P2PrivacyModeSelector(
                         }
                         .padding(horizontal = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterHorizontally),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally),
                 ) {
                     Icon(
                         imageVector = icon,
                         contentDescription = null,
                         tint = contentColor,
-                        modifier = Modifier.size(14.dp),
+                        modifier = Modifier.size(13.dp),
                     )
                     Text(
                         text = label,
                         color = contentColor,
-                        fontSize = 11.5.sp,
+                        fontSize = 10.5.sp,
                         fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
@@ -1497,56 +3936,93 @@ private fun P2PrivacyModeSelector(
     }
 }
 
+// ─────────────────────────── Shared P2 Controls ───────────────────────────
+
 @Composable
 internal fun P2SubHeader(
     title: String,
     onBack: () -> Unit,
 ) {
+    P2SubHeader(title = title, onBack = onBack, onClose = null, headerAction = null)
+}
+
+@Composable
+internal fun P2SubHeader(
+    title: String,
+    onBack: () -> Unit,
+    onClose: (() -> Unit)?,
+    headerAction: (@Composable RowScope.() -> Unit)? = null,
+    titleAccessory: (@Composable RowScope.() -> Unit)? = null,
+) {
     val s = RcL10n.current
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(bottom = 10.dp),
+            .heightIn(min = 30.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Row(
             modifier = Modifier
-                .height(26.dp)
-                .clip(RoundedCornerShape(999.dp))
-                .background(Color(0x1AFFFFFF))
-                .border(0.75.dp, Color(0x1AFFFFFF), RoundedCornerShape(999.dp))
-                .liquidPress(pressedScale = 0.94f, onClick = onBack)
-                .padding(start = 5.dp, end = 10.dp),
+                .height(28.dp)
+                .clip(CircleShape)
+                .background(Color(0x1DFFFFFF))
+                .border(0.75.dp, CcGlassRimBrush, CircleShape)
+                .liquidPress(pressedScale = 0.95f, onClick = onBack)
+                .padding(start = 7.dp, end = 11.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(2.dp),
         ) {
             Icon(
                 imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowLeft,
                 contentDescription = null,
-                tint = Color.White,
-                modifier = Modifier.size(15.dp),
+                tint = Color(0xF2FFFFFF),
+                modifier = Modifier.size(14.dp),
             )
             Text(
                 text = s.back,
-                color = Color.White,
-                fontSize = 12.sp,
+                color = Color(0xF2FFFFFF),
+                fontSize = 11.5.sp,
                 fontWeight = FontWeight.Medium,
                 maxLines = 1,
             )
         }
-        Text(
-            text = title,
-            color = Color.White,
-            fontSize = 14.sp,
-            fontWeight = FontWeight.SemiBold,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f),
+        Box(
+            modifier = Modifier
+                .width(1.dp)
+                .height(11.dp)
+                .background(CcHeaderSep),
         )
+        Row(
+            modifier = Modifier.weight(1f),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                text = title,
+                color = Color.White,
+                fontSize = 13.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                letterSpacing = (-0.15).sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false),
+            )
+            if (titleAccessory != null) {
+                titleAccessory()
+            }
+        }
+        if (headerAction != null) {
+            headerAction()
+        }
+        if (onClose != null) {
+            CcCircleIconButton(
+                icon = Icons.Rounded.Close,
+                contentDescription = s.close,
+                onClick = onClose,
+            )
+        }
     }
-    P2MenuSep(verticalPadding = 0.dp)
-    Spacer(modifier = Modifier.height(10.dp))
 }
 
 @Composable
@@ -1564,16 +4040,16 @@ internal fun P2SubHeaderLinkRow(
     ) {
         Text(
             text = left,
-            color = Color(0x8FEBEBF5),
-            fontSize = 11.5.sp,
+            color = CcText3,
+            fontSize = 11.sp,
             lineHeight = 14.sp,
-            fontWeight = FontWeight.Normal,
+            fontWeight = FontWeight.Medium,
             maxLines = 1,
         )
         Spacer(modifier = Modifier.weight(1f))
         Row(
             modifier = Modifier
-                .clip(RoundedCornerShape(999.dp))
+                .clip(CircleShape)
                 .clickable(
                     interactionSource = remember { MutableInteractionSource() },
                     indication = null,
@@ -1585,8 +4061,8 @@ internal fun P2SubHeaderLinkRow(
         ) {
             Text(
                 text = right,
-                color = Color(0xBDFFFFFF),
-                fontSize = 11.5.sp,
+                color = CcText2,
+                fontSize = 11.sp,
                 lineHeight = 14.sp,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
@@ -1595,8 +4071,8 @@ internal fun P2SubHeaderLinkRow(
             Icon(
                 imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
                 contentDescription = null,
-                tint = Color(0x94FFFFFF),
-                modifier = Modifier.size(14.dp),
+                tint = CcText3,
+                modifier = Modifier.size(13.dp),
             )
         }
     }
@@ -1606,95 +4082,24 @@ internal fun P2SubHeaderLinkRow(
 internal fun P2SectionLabel(text: String) {
     Text(
         text = text,
-        color = Color(0x8FEBEBF5),
-        fontSize = 11.5.sp,
+        color = CcText2,
+        fontSize = 11.sp,
         lineHeight = 14.sp,
-        fontWeight = FontWeight.Normal,
+        fontWeight = FontWeight.Medium,
         maxLines = 1,
-        modifier = Modifier.padding(start = 2.dp, bottom = 4.dp),
+        modifier = Modifier.padding(start = 2.dp, bottom = 3.dp),
     )
 }
 
 @Composable
-internal fun P2MenuSep(verticalPadding: Dp = 6.dp) {
+internal fun P2MenuSep(verticalPadding: Dp = 4.dp) {
     Box(
         modifier = Modifier
             .fillMaxWidth()
             .padding(vertical = verticalPadding)
-            .height(0.75.dp)
+            .height(0.5.dp)
             .background(Color(0x17FFFFFF)),
     )
-}
-
-@Composable
-private fun P2NavRow(
-    icon: ImageVector,
-    title: String,
-    subtitle: String,
-    summary: String,
-    onClick: () -> Unit,
-) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(10.dp))
-            .liquidPress(pressedScale = 0.98f, onClick = onClick)
-            .padding(horizontal = 4.dp, vertical = 5.5.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(9.dp),
-    ) {
-        Box(
-            modifier = Modifier
-                .size(26.dp)
-                .clip(CircleShape)
-                .background(Color(0x17FFFFFF)),
-            contentAlignment = Alignment.Center,
-        ) {
-            Icon(
-                imageVector = icon,
-                contentDescription = null,
-                tint = Color(0xE6FFFFFF),
-                modifier = Modifier.size(14.dp),
-            )
-        }
-        Column(modifier = Modifier.weight(1f)) {
-            Text(
-                text = title,
-                color = Color.White,
-                fontSize = 13.sp,
-                lineHeight = 16.sp,
-                fontWeight = FontWeight.Medium,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Text(
-                text = subtitle,
-                color = Color(0x80EBEBF5),
-                fontSize = 10.5.sp,
-                lineHeight = 13.5.sp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(2.dp),
-        ) {
-            Text(
-                text = summary,
-                color = Color(0x94EBEBF5),
-                fontSize = 11.5.sp,
-                lineHeight = 14.sp,
-                maxLines = 1,
-            )
-            Icon(
-                imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
-                contentDescription = null,
-                tint = Color(0x8CEBEBF5),
-                modifier = Modifier.size(14.dp),
-            )
-        }
-    }
 }
 
 @Composable
@@ -1722,7 +4127,7 @@ internal fun P2ToggleRow(
                     Modifier
                 },
             )
-            .padding(horizontal = 2.dp, vertical = 5.dp),
+            .padding(vertical = 3.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
@@ -1733,9 +4138,9 @@ internal fun P2ToggleRow(
             ) {
                 Text(
                     text = title,
-                    color = Color.White,
-                    fontSize = 13.sp,
-                    lineHeight = 16.sp,
+                    color = CcText1,
+                    fontSize = 12.sp,
+                    lineHeight = 15.sp,
                     fontWeight = FontWeight.Medium,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -1743,24 +4148,24 @@ internal fun P2ToggleRow(
                 if (lockedBadge != null) {
                     Row(
                         modifier = Modifier
-                            .clip(RoundedCornerShape(999.dp))
-                            .background(Color(0x1AFFFFFF))
-                            .padding(horizontal = 7.dp, vertical = 2.dp),
+                            .clip(CircleShape)
+                            .background(Color(0x24FFFFFF))
+                            .padding(horizontal = 6.dp, vertical = 1.5.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(3.dp),
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.Lock,
                             contentDescription = null,
-                            tint = Color(0xC7FFFFFF),
-                            modifier = Modifier.size(10.dp),
+                            tint = CcText2,
+                            modifier = Modifier.size(9.5.dp),
                         )
                         Text(
                             text = lockedBadge,
-                            color = Color(0xC7FFFFFF),
-                            fontSize = 10.sp,
-                            lineHeight = 12.sp,
-                            fontWeight = FontWeight.Medium,
+                            color = CcText2,
+                            fontSize = 9.5.sp,
+                            lineHeight = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
                             maxLines = 1,
                         )
                     }
@@ -1769,9 +4174,9 @@ internal fun P2ToggleRow(
             if (!subtitle.isNullOrEmpty()) {
                 Text(
                     text = subtitle,
-                    color = Color(0x80EBEBF5),
-                    fontSize = 10.5.sp,
-                    lineHeight = 13.5.sp,
+                    color = CcText3,
+                    fontSize = 10.sp,
+                    lineHeight = 13.sp,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.padding(top = 1.dp),
@@ -1793,37 +4198,50 @@ internal fun P2ActionRow(
     trailingText: String? = null,
     trailingIcon: ImageVector? = null,
     danger: Boolean = false,
+    subtitle: String? = null,
     onClick: () -> Unit,
 ) {
-    val bg = if (danger) Color(0x14FF453A) else Color(0x0FFFFFFF)
-    val border = if (danger) Color(0x33FF453A) else Color(0x14FFFFFF)
-    val contentColor = if (danger) Color(0xFFFF6961) else Color.White
+    val bg = if (danger) CcDangerBg else Color(0x11FFFFFF)
+    val contentColor = if (danger) CcDanger else CcText1
 
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(14.dp))
+            .clip(RoundedCornerShape(13.dp))
             .background(bg)
-            .border(0.75.dp, border, RoundedCornerShape(14.dp))
-            .liquidPress(pressedScale = 0.98f, onClick = onClick)
-            .padding(horizontal = 12.dp, vertical = 10.dp),
+            .liquidPress(pressedScale = 0.985f, onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        Text(
-            text = title,
-            color = contentColor,
-            fontSize = 12.5.sp,
-            fontWeight = FontWeight.Medium,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
+        Column(
             modifier = Modifier.weight(1f),
-        )
+            verticalArrangement = Arrangement.spacedBy(1.5.dp),
+        ) {
+            Text(
+                text = title,
+                color = contentColor,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (!subtitle.isNullOrEmpty()) {
+                Text(
+                    text = subtitle,
+                    color = if (danger) CcDanger.copy(alpha = 0.75f) else CcText3,
+                    fontSize = 10.sp,
+                    lineHeight = 13.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
         if (trailingText != null) {
             Text(
                 text = trailingText,
-                color = contentColor.copy(alpha = 0.58f),
-                fontSize = 11.5.sp,
+                color = if (danger) CcDanger else CcText3,
+                fontSize = 10.5.sp,
                 maxLines = 1,
             )
         }
@@ -1832,7 +4250,7 @@ internal fun P2ActionRow(
                 imageVector = trailingIcon,
                 contentDescription = null,
                 tint = contentColor,
-                modifier = Modifier.size(16.dp),
+                modifier = Modifier.size(15.dp),
             )
         }
     }
@@ -1847,34 +4265,35 @@ internal fun P2PillButton(
 ) {
     val bg = when {
         primary -> Color.White
-        danger -> Color(0x1FFF453A)
-        else -> Color(0x1FFFFFFF)
-    }
-    val border = when {
-        primary -> Color.White
-        danger -> Color(0x3DFF453A)
-        else -> Color(0x24FFFFFF)
+        danger -> CcDangerBg
+        else -> Color(0x1DFFFFFF)
     }
     val textColor = when {
-        primary -> Color(0xFF111111)
-        danger -> Color(0xFFFF6961)
-        else -> Color.White
+        primary -> CcInkDark
+        danger -> CcDanger
+        else -> Color(0xF0FFFFFF)
     }
     Box(
         modifier = Modifier
-            .height(28.dp)
-            .clip(RoundedCornerShape(999.dp))
+            .height(if (danger) 24.dp else 28.dp)
+            .clip(CircleShape)
             .background(bg)
-            .border(0.75.dp, border, RoundedCornerShape(999.dp))
-            .liquidPress(pressedScale = 0.94f, onClick = onClick)
-            .padding(horizontal = 11.dp),
+            .then(
+                if (!primary && !danger) {
+                    Modifier.border(0.75.dp, CcGlassRimBrush, CircleShape)
+                } else {
+                    Modifier
+                },
+            )
+            .liquidPress(pressedScale = 0.95f, onClick = onClick)
+            .padding(horizontal = if (danger) 9.dp else 11.dp),
         contentAlignment = Alignment.Center,
     ) {
         Text(
             text = label,
             color = textColor,
-            fontSize = 11.5.sp,
-            fontWeight = if (primary) FontWeight.SemiBold else FontWeight.Medium,
+            fontSize = if (danger) 10.5.sp else 11.sp,
+            fontWeight = if (primary || danger) FontWeight.SemiBold else FontWeight.Medium,
             maxLines = 1,
         )
     }
@@ -1885,23 +4304,20 @@ internal fun P2StatusBadge(
     text: String,
     accentGreen: Boolean,
 ) {
-    val bg = if (accentGreen) Color(0x1F30D158) else Color(0x14FFFFFF)
-    val border = if (accentGreen) Color(0x4030D158) else Color(0x1FFFFFFF)
-    val color = if (accentGreen) Color(0xFF30D158) else Color(0xD1EBEBF5)
+    val bg = if (accentGreen) CcBadgeGreenBg else Color(0x24FFFFFF)
+    val color = if (accentGreen) CcBadgeGreenFg else Color(0xE6FFFFFF)
     Box(
         modifier = Modifier
-            .height(26.dp)
-            .clip(RoundedCornerShape(999.dp))
+            .clip(CircleShape)
             .background(bg)
-            .border(0.75.dp, border, RoundedCornerShape(999.dp))
-            .padding(horizontal = 11.dp),
+            .padding(horizontal = 8.dp, vertical = 2.5.dp),
         contentAlignment = Alignment.Center,
     ) {
         Text(
             text = text,
             color = color,
-            fontSize = 11.5.sp,
-            fontWeight = FontWeight.Medium,
+            fontSize = 10.sp,
+            fontWeight = FontWeight.SemiBold,
             maxLines = 1,
         )
     }
@@ -1917,22 +4333,22 @@ private fun P2Switch(
 ) {
     val context = LocalContext.current
     val currentFeedbackPrefs by rememberUpdatedState(LocalFeedbackPrefs.current)
-    val trackW = 36.dp
-    val trackH = 20.dp
+    val trackW = 38.dp
+    val trackH = 22.dp
     val pad = 2.dp
-    val knobSize = 16.dp
+    val knobSize = 18.dp
     val track by animateColorAsState(
-        targetValue = if (checked) Color(0xE8FFFFFF) else Color(0x22FFFFFF),
+        targetValue = if (checked) Color.White else Color(0x57000000),
         animationSpec = tween(180),
         label = "p2SwitchTrack",
     )
     val rim by animateColorAsState(
-        targetValue = if (checked) Color(0x00FFFFFF) else Color(0x2AFFFFFF),
+        targetValue = if (checked) Color.Transparent else Color(0x29FFFFFF),
         animationSpec = tween(180),
         label = "p2SwitchRim",
     )
     val knobColor by animateColorAsState(
-        targetValue = if (checked) Color(0xFF18191D) else Color(0xB8FFFFFF),
+        targetValue = if (checked) CcInkDark else Color(0xE0FFFFFF),
         animationSpec = tween(180),
         label = "p2SwitchKnobColor",
     )
@@ -1944,10 +4360,10 @@ private fun P2Switch(
     Box(
         modifier = modifier
             .size(width = trackW, height = trackH)
-            .alpha(if (enabled) 1f else 0.68f)
+            .alpha(if (enabled) 1f else 0.45f)
             .clip(CircleShape)
             .background(track)
-            .border(0.75.dp, rim, CircleShape)
+            .border(0.5.dp, rim, CircleShape)
             .clickable(
                 enabled = enabled || onDisabledClick != null,
                 interactionSource = remember { MutableInteractionSource() },
@@ -1990,14 +4406,14 @@ internal fun P2SegmentedBar(
         animationSpec = spring(dampingRatio = 0.85f, stiffness = Spring.StiffnessMediumLow),
         label = "p2SegThumb",
     )
-    val pillShape = RoundedCornerShape(999.dp)
+    val pillShape = CircleShape
     BoxWithConstraints(
         modifier = modifier
             .fillMaxWidth()
-            .height(34.dp)
+            .height(30.dp)
             .clip(pillShape)
-            .background(Color(0x13FFFFFF))
-            .border(0.75.dp, Color(0x17FFFFFF), pillShape)
+            .background(CcSegTrackDark)
+            .border(0.5.dp, CcTrackRim, pillShape)
             .padding(3.dp),
     ) {
         val segW = maxWidth / options.size
@@ -2007,26 +4423,18 @@ internal fun P2SegmentedBar(
                 .width(segW)
                 .fillMaxHeight()
                 .clip(pillShape)
-                .background(
-                    Brush.verticalGradient(
-                        listOf(Color(0x42FFFFFF), Color(0x24FFFFFF)),
-                    ),
-                )
-                .border(0.75.dp, Color(0x38FFFFFF), pillShape),
+                .background(Color.White),
         )
         Row(modifier = Modifier.fillMaxSize(), verticalAlignment = Alignment.CenterVertically) {
             options.forEachIndexed { i, (value, label) ->
                 key(value) {
                     val selected = i == selectedIndex
-                    val showSep = i > 0 && i != selectedIndex && i - 1 != selectedIndex
                     Box(
                         modifier = Modifier
                             .weight(1f)
                             .fillMaxHeight()
-                            .clickable(
-                                interactionSource = remember { MutableInteractionSource() },
-                                indication = null,
-                            ) {
+                            .clip(pillShape)
+                            .liquidPress(pressedScale = 0.96f) {
                                 if (!selected) {
                                     playTouchHaptic(context, currentFeedbackPrefs.uiHaptic)
                                     currentOnSelect(value)
@@ -2035,20 +4443,14 @@ internal fun P2SegmentedBar(
                             .padding(horizontal = 3.dp),
                         contentAlignment = Alignment.Center,
                     ) {
-                        if (showSep) {
-                            Box(
-                                modifier = Modifier
-                                    .align(Alignment.CenterStart)
-                                    .width(0.75.dp)
-                                    .height(14.dp)
-                                    .background(Color(0x1FFFFFFF)),
-                            )
-                        }
                         Text(
                             text = label,
-                            color = if (selected) Color.White else Color(0xADFFFFFF),
-                            fontSize = if (compactText) 11.sp else 11.5.sp,
+                            color = if (selected) CcInkDark else Color(0xC7FFFFFF),
+                            fontSize = if (compactText) 11.sp else 11.sp,
+                            lineHeight = 13.sp,
                             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                            style = L2TightTextStyle,
+                            textAlign = TextAlign.Center,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
@@ -2056,95 +4458,6 @@ internal fun P2SegmentedBar(
                 }
             }
         }
-    }
-}
-
-@Composable
-private fun P2AudioSliderRow(
-    label: String,
-    volume: Int,
-    active: Boolean,
-    mutedAccent: Color,
-    onToggleMute: () -> Unit,
-    onSetVolume: (Int, Boolean) -> Unit,
-) {
-    val context = LocalContext.current
-    val currentFeedbackPrefs by rememberUpdatedState(LocalFeedbackPrefs.current)
-    val currentOnSetVolume by rememberUpdatedState(onSetVolume)
-    var dragging by remember { mutableStateOf(false) }
-    var dragFraction by remember { mutableStateOf(volume / 100f) }
-
-    val shownVolume = if (dragging) (dragFraction * 100f).roundToInt().coerceIn(0, 100) else volume
-    val activeFraction = if (dragging) dragFraction.coerceIn(0f, 1f) else (volume / 100f).coerceIn(0f, 1f)
-    val isNowActive = if (dragging) shownVolume > 0 else active
-
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(vertical = 2.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
-    ) {
-        Box(
-            modifier = Modifier
-                .size(24.dp)
-                .clip(CircleShape)
-                .liquidPress(pressedScale = 0.88f, onClick = onToggleMute),
-            contentAlignment = Alignment.Center,
-        ) {
-            Icon(
-                imageVector = if (isNowActive) {
-                    Icons.AutoMirrored.Rounded.VolumeUp
-                } else {
-                    Icons.AutoMirrored.Rounded.VolumeOff
-                },
-                contentDescription = label,
-                tint = if (isNowActive) RcInk.primary else mutedAccent,
-                modifier = Modifier.size(15.dp),
-            )
-        }
-        Text(
-            text = label,
-            color = Color(0xB8EBEBF5),
-            fontSize = 11.5.sp,
-            lineHeight = 14.sp,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.width(62.dp),
-        )
-        P2Slider(
-            fraction = activeFraction,
-            dragging = dragging,
-            accentColor = if (isNowActive) Color(0xFFF5F5F7) else mutedAccent,
-            onDragStart = { frac ->
-                dragging = true
-                dragFraction = frac
-                playTouchHaptic(context, currentFeedbackPrefs.uiHaptic)
-                currentOnSetVolume((frac * 100f).roundToInt().coerceIn(0, 100), false)
-            },
-            onDragMove = { frac, changed ->
-                dragFraction = frac
-                if (changed) {
-                    currentOnSetVolume((frac * 100f).roundToInt().coerceIn(0, 100), false)
-                }
-            },
-            onDragEnd = { frac ->
-                dragging = false
-                dragFraction = frac
-                currentOnSetVolume((frac * 100f).roundToInt().coerceIn(0, 100), true)
-            },
-            modifier = Modifier.weight(1f),
-        )
-        Text(
-            text = "$shownVolume%",
-            color = RcInk.primary,
-            fontSize = 11.5.sp,
-            lineHeight = 14.sp,
-            style = TextStyle(fontFeatureSettings = "tnum"),
-            textAlign = TextAlign.End,
-            maxLines = 1,
-            modifier = Modifier.width(34.dp),
-        )
     }
 }
 
@@ -2189,49 +4502,56 @@ internal fun P2GamepadSliderRow(
     val currentOnChange by rememberUpdatedState(onFractionChange)
     var dragging by remember { mutableStateOf(false) }
 
-    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-        Text(
-            text = label,
-            color = Color(0x8FEBEBF5),
-            fontSize = 11.5.sp,
-            modifier = Modifier.padding(start = 2.dp),
-        )
+    Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
         Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 2.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
         ) {
-            P2Slider(
-                fraction = fraction,
-                dragging = dragging,
-                accentColor = Color(0xFFF5F5F7),
-                onDragStart = { frac ->
-                    dragging = true
-                    currentOnChange(frac)
-                },
-                onDragMove = { frac, _ ->
-                    currentOnChange(frac)
-                },
-                onDragEnd = { frac ->
-                    dragging = false
-                    currentOnChange(frac)
-                    currentOnFinish()
-                },
-                modifier = Modifier.weight(1f),
+            Text(
+                text = label,
+                color = CcText1,
+                fontSize = 11.5.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
             Text(
                 text = valueText,
-                color = RcInk.primary,
-                fontSize = 12.sp,
+                color = CcText2,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
                 style = TextStyle(fontFeatureSettings = "tnum"),
-                textAlign = TextAlign.End,
                 maxLines = 1,
-                modifier = Modifier.width(36.dp),
             )
         }
+        P2Slider(
+            fraction = fraction,
+            dragging = dragging,
+            accentColor = Color.White,
+            onDragStart = { frac ->
+                dragging = true
+                currentOnChange(frac)
+            },
+            onDragMove = { frac, _ ->
+                currentOnChange(frac)
+            },
+            onDragEnd = { frac ->
+                dragging = false
+                currentOnChange(frac)
+                currentOnFinish()
+            },
+            modifier = Modifier.fillMaxWidth(),
+        )
     }
 }
 
+/**
+ * Slim full-capsule slider (.apple-track.slim, 20.dp height) for secondary pages:
+ * pure white rounded pill fill over translucent dark track, animated drag stretch, NO circular knob.
+ */
 @Composable
 internal fun P2Slider(
     fraction: Float,
@@ -2241,28 +4561,36 @@ internal fun P2Slider(
     onDragMove: (Float, Boolean) -> Unit,
     onDragEnd: (Float) -> Unit,
     modifier: Modifier = Modifier,
-    trackColor: Color = RcInk.fill,
+    trackColor: Color = Color(0x61000000),
 ) {
-    val thumbSize = 17.dp
-    val trackHeight = 4.dp
-    val density = LocalDensity.current
-    val thumbRadiusPx = with(density) { (thumbSize / 2).toPx() }
     val currentOnStart by rememberUpdatedState(onDragStart)
     val currentOnMove by rememberUpdatedState(onDragMove)
     val currentOnEnd by rememberUpdatedState(onDragEnd)
-    val thumbScale by animateFloatAsState(
-        targetValue = if (dragging) 1.12f else 1f,
-        animationSpec = spring(dampingRatio = 0.8f, stiffness = Spring.StiffnessMediumLow),
-        label = "p2SliderThumb",
+
+    val scaleX by animateFloatAsState(
+        targetValue = if (dragging) 1.01f else 1f,
+        animationSpec = spring(dampingRatio = 0.8f, stiffness = 500f),
+        label = "p2SliderScaleX",
+    )
+    val scaleY by animateFloatAsState(
+        targetValue = if (dragging) 1.08f else 1f,
+        animationSpec = spring(dampingRatio = 0.8f, stiffness = 500f),
+        label = "p2SliderScaleY",
     )
 
-    BoxWithConstraints(
+    Box(
         modifier = modifier
-            .height(28.dp)
-            .pointerInput(thumbRadiusPx) {
+            .height(20.dp)
+            .graphicsLayer {
+                this.scaleX = scaleX
+                this.scaleY = scaleY
+            }
+            .clip(CircleShape)
+            .border(0.5.dp, CcTrackRim, CircleShape)
+            .pointerInput(Unit) {
                 fun xToFraction(xPx: Float): Float {
-                    val travel = (size.width.toFloat() - 2f * thumbRadiusPx).coerceAtLeast(1f)
-                    return ((xPx - thumbRadiusPx) / travel).coerceIn(0f, 1f)
+                    val w = size.width.toFloat().coerceAtLeast(1f)
+                    return (xPx / w).coerceIn(0f, 1f)
                 }
 
                 val touchSlop = viewConfiguration.touchSlop
@@ -2311,7 +4639,7 @@ internal fun P2Slider(
                                 change.consume()
                                 break
                             }
-                            if (change.positionChange() != androidx.compose.ui.geometry.Offset.Zero) {
+                            if (change.positionChange() != Offset.Zero) {
                                 change.consume()
                                 lastFrac = xToFraction(change.position.x)
                                 val pct = (lastFrac * 100f).roundToInt().coerceIn(0, 100)
@@ -2328,39 +4656,22 @@ internal fun P2Slider(
         contentAlignment = Alignment.CenterStart,
     ) {
         val clamped = fraction.coerceIn(0f, 1f)
-        val usableWidth = (maxWidth - thumbSize).coerceAtLeast(0.dp)
-
-        Canvas(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(trackHeight)
-                .align(Alignment.Center),
-        ) {
+        Canvas(modifier = Modifier.fillMaxSize()) {
             val r = size.height / 2f
             drawRoundRect(
                 color = trackColor,
                 cornerRadius = CornerRadius(r, r),
                 size = size,
             )
-            val travelPx = (size.width - 2f * thumbRadiusPx).coerceAtLeast(0f)
-            val fillWidth = (thumbRadiusPx + travelPx * clamped).coerceIn(0f, size.width)
-            if (clamped > 0f && fillWidth > 0f) {
+            val fillW = (size.width * clamped).coerceIn(0f, size.width)
+            if (fillW > 0.5f) {
+                val fillR = r.coerceAtMost(fillW / 2f)
                 drawRoundRect(
                     color = accentColor,
-                    cornerRadius = CornerRadius(r, r),
-                    size = Size(fillWidth, size.height),
+                    cornerRadius = CornerRadius(fillR, fillR),
+                    size = Size(fillW, size.height),
                 )
             }
         }
-
-        Box(
-            modifier = Modifier
-                .offset(x = usableWidth * clamped)
-                .size(thumbSize)
-                .scale(thumbScale)
-                .shadow(3.dp, CircleShape)
-                .clip(CircleShape)
-                .background(Color.White),
-        )
     }
 }

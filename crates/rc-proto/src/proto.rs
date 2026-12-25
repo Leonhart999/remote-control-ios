@@ -892,6 +892,8 @@ pub enum Msg {
     /// Viewer -> host: in-band codec preference/fallback switch without tearing down the QUIC session.
     /// `epoch` is monotonic per viewer session so out-of-order/stale requests can be ignored.
     SetCodec { hevc: bool, yuv444: bool, epoch: u32 },
+    /// Viewer -> host: open the host's configured or default file-transfer directory in its file manager.
+    OpenFileTransferDir,
 }
 
 pub const UNLOCK_OK: u8 = 0;
@@ -1262,6 +1264,7 @@ impl Msg {
             Msg::ImeTapUp { .. } => 100,
             Msg::ImeTarget { .. } => 101,
             Msg::ImeProbe { .. } => 102,
+            Msg::OpenFileTransferDir => 103,
         }
     }
 
@@ -1369,7 +1372,8 @@ impl Msg {
             | Msg::SendSas
             | Msg::CursorHidden
             | Msg::VirtualDisplayDriverInstall
-            | Msg::GamepadDriverInstall => {}
+            | Msg::GamepadDriverInstall
+            | Msg::OpenFileTransferDir => {}
             Msg::Ping { t_us } | Msg::Pong { t_us } => {
                 w.u64(*t_us);
             }
@@ -1860,6 +1864,7 @@ impl Msg {
                 if !r.0.is_empty() { bail!("trailing IME frame bytes"); }
                 msg
             }
+            103 => Msg::OpenFileTransferDir,
             t => bail!("unknown message type {t}"),
         })
     }
@@ -2187,6 +2192,7 @@ mod tests {
             Msg::GamepadDriverInstall,
             Msg::GamepadDriverStatus { status: GDRIVER_INSTALLED, error: String::new() },
             Msg::GamepadDriverStatus { status: GDRIVER_FAILED, error: "ViGEmBus missing".into() },
+            Msg::OpenFileTransferDir,
         ];
         for m in all {
             let e = m.encode();

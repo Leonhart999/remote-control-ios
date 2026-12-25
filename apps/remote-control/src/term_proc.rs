@@ -51,7 +51,7 @@ use windows::{
                 GetCurrentProcess, GetExitCodeProcess, INFINITE, InitializeProcThreadAttributeList,
                 LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcessToken, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
                 PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, PROCESS_INFORMATION, ResumeThread, STARTF_USESTDHANDLES,
-                STARTUPINFOEXW, UpdateProcThreadAttribute, WaitForSingleObject,
+                STARTUPINFOEXW, STARTUPINFOW, UpdateProcThreadAttribute, WaitForSingleObject,
             },
         },
         UI::Shell::GetUserProfileDirectoryW,
@@ -246,6 +246,73 @@ pub fn as_file_user<T>(service: bool, f: impl FnOnce(&Path) -> Result<T>) -> Res
     let token = Owned(handle);
     let home = profile_dir(&token)?;
     with_token(&token, || f(&home))?
+}
+
+/// Opens `path` in File Explorer inside the active console user's interactive desktop session.
+pub fn open_folder_as_user(service: bool, path: &Path) -> Result<()> {
+    if !service {
+        std::process::Command::new("explorer.exe")
+            .arg(path)
+            .spawn()
+            .context("launch explorer.exe")?;
+        return Ok(());
+    }
+    let session = unsafe { WTSGetActiveConsoleSessionId() };
+    if session == u32::MAX {
+        return Err(NoFileUser.into());
+    }
+    let mut handle = HANDLE::default();
+    match unsafe { WTSQueryUserToken(session, &mut handle) } {
+        Ok(()) => {}
+        Err(e) if e.code() == windows::Win32::Foundation::ERROR_NO_TOKEN.to_hresult() => return Err(NoFileUser.into()),
+        Err(e) => return Err(e).context("query signed-in console user for Explorer"),
+    }
+    let token = Owned(handle);
+    let mut env: *mut c_void = std::ptr::null_mut();
+    unsafe { CreateEnvironmentBlock(&mut env, Some(token.0), false) }.context("CreateEnvironmentBlock")?;
+    struct Env(*mut c_void);
+    impl Drop for Env {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    let _ = DestroyEnvironmentBlock(self.0);
+                }
+            }
+        }
+    }
+    let _env = Env(env);
+
+    let root = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    let explorer = root.join("explorer.exe");
+    let mut cmd = wide(&format!("\"{}\" \"{}\"", explorer.display(), path.display()));
+    let mut desktop = wide("winsta0\\default");
+    let mut si = STARTUPINFOW {
+        cb: size_of::<STARTUPINFOW>() as u32,
+        lpDesktop: PWSTR(desktop.as_mut_ptr()),
+        ..Default::default()
+    };
+    let mut pi = PROCESS_INFORMATION::default();
+    unsafe {
+        CreateProcessAsUserW(
+            Some(token.0),
+            PCWSTR::null(),
+            Some(PWSTR(cmd.as_mut_ptr())),
+            None,
+            None,
+            false,
+            CREATE_UNICODE_ENVIRONMENT,
+            Some(env as *const c_void),
+            PCWSTR::null(),
+            &si,
+            &mut pi,
+        )
+        .context("CreateProcessAsUserW (explorer.exe)")?;
+        let _ = CloseHandle(pi.hThread);
+        let _ = CloseHandle(pi.hProcess);
+    }
+    Ok(())
 }
 
 fn with_token<T>(token: &Owned, f: impl FnOnce() -> T) -> Result<T> {

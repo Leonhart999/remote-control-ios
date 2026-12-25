@@ -29,7 +29,6 @@ mod share;
 
 use consent::Approval;
 pub(crate) use consent::is_prompt_active;
-pub use consent::lobby_active;
 
 #[cfg(test)]
 pub(crate) const POPOUT_REBIND: &[u8] = b"privacy display rebind";
@@ -324,6 +323,7 @@ pub async fn session(
     mut send: SendStream,
     recv: RecvStream,
     hello: Hello,
+    key_path: std::path::PathBuf,
     peer: String,
     device: EndpointId,
     trusted: bool,
@@ -450,6 +450,7 @@ pub async fn session(
         auto_privacy,
         privacy.clone(),
         lock_on_disconnect.clone(),
+        key_path,
         Access {
             display,
             control,
@@ -557,6 +558,7 @@ struct Channels {
     lock_on_disconnect: Arc<AtomicBool>,
     locked: Arc<AtomicBool>,
     unlock_busy: Arc<AtomicBool>,
+    key_path: std::path::PathBuf,
 }
 
 fn should_lock_on_disconnect(
@@ -854,6 +856,7 @@ async fn stream(
     auto_privacy: bool,
     privacy: Arc<crate::privacy::BacklightPrivacy>,
     lock_on_disconnect: Arc<AtomicBool>,
+    key_path: std::path::PathBuf,
     access: Access,
 ) -> Result<()> {
     let conn = &lease.conn;
@@ -919,6 +922,7 @@ async fn stream(
         lock_on_disconnect,
         locked: Arc::new(AtomicBool::new(false)),
         unlock_busy: Arc::new(AtomicBool::new(false)),
+        key_path,
     };
     let files = (access.control && access.clipboard && matches!(access.display, Display::X11)).then(|| {
         let (conn, away, ready, stopped, control) = (conn.clone(), channels.away.clone(),
@@ -1394,6 +1398,16 @@ async fn handle(
                 crate::log!("privacy: lock-on-disconnect set to {on}");
             }
         }
+        Msg::OpenFileTransferDir => {
+            if access.control {
+                let key_path = ch.key_path.clone();
+                tokio::task::spawn_blocking(move || {
+                    if let Err(e) = crate::files::open_host_transfer_dir(false, Some(&key_path)) {
+                        crate::log!("files: open transfer dir failed: {e:#}");
+                    }
+                });
+            }
+        }
         Msg::TextInput { ref text } if !printable(text) => {
             ch.gate.reject(
                 "Linux text input only accepts printable ASCII; the entire text was rejected."
@@ -1600,6 +1614,7 @@ mod tests {
             lock_on_disconnect: Arc::new(AtomicBool::new(false)),
             locked: Arc::new(AtomicBool::new(false)),
             unlock_busy: Arc::new(AtomicBool::new(false)),
+            key_path: std::path::PathBuf::new(),
         };
         (channels, rx)
     }

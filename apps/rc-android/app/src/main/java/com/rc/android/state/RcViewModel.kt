@@ -22,8 +22,10 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.wifi.WifiManager
 import android.os.Build
+import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -47,7 +49,6 @@ import com.rc.android.input.KbmPillPositions
 import com.rc.android.input.KbmProfile
 import com.rc.android.input.VirtualKbmCodec
 import com.rc.android.input.VirtualKbmStore
-import com.rc.android.input.VirtualKbmTemplates
 import com.rc.android.model.AppLanguage
 import com.rc.android.model.AppLayer
 import com.rc.android.model.AudioState
@@ -94,6 +95,7 @@ import com.rc.android.update.AppUpdater
 import com.rc.android.video.VideoDecoder
 import androidx.core.content.IntentCompat
 import kotlin.coroutines.coroutineContext
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.Dispatchers
@@ -118,12 +120,12 @@ import kotlinx.coroutines.flow.update
 import org.json.JSONArray
 import com.rc.android.model.EasyTierOp
 import com.rc.android.model.EasyTierRoom
-import com.rc.android.model.EasyTierState
 import org.json.JSONObject
 import java.net.Inet4Address
 import java.net.Inet6Address
 import java.nio.ByteBuffer
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
@@ -192,10 +194,117 @@ internal fun parseCustomEasyTierPeers(raw: String): List<String> {
 internal fun firstInvalidEasyTierPeer(peers: Iterable<String>): String? =
     peers.firstOrNull { !isValidEasyTierPeerUrl(it) }
 
-internal data class PendingFiles(
-    val batch: String, val count: Int, val bytes: Long, val confirm: Boolean,
-    val textCount: Int, val textPreview: String?,
+internal data class FileTransferSnapshot(
+    val jobId: String,
+    val peerId: String,
+    val direction: String,
+    val phase: String,
+    val title: String,
+    val filesDone: Int,
+    val filesTotal: Int,
+    val bytesDone: Long,
+    val bytesTotal: Long,
+    val speedBps: Double,
+    val etaSecs: Long?,
+    val primarySavedPath: String?,
+    val savedDir: String?,
+    val errorMessage: String?,
+    val canRetry: Boolean,
+    val canCancel: Boolean,
+    val updatedAtMs: Long,
+    val progressLine: String,
+) {
+    val isActive: Boolean get() = phase == "Preparing" || phase == "Transferring" || phase == "Reconnecting"
+    val isTerminal: Boolean get() = phase == "Completed" || phase == "Cancelled" || phase == "Failed"
+    val isReceive: Boolean get() = direction == "Receive"
+    val progressFraction: Float
+        get() = when {
+            bytesTotal > 0L -> (bytesDone.toDouble() / bytesTotal.toDouble()).toFloat().coerceIn(0f, 1f)
+            phase == "Completed" -> 1f
+            else -> 0f
+        }
+}
+
+internal fun parseFileTransferSnapshots(json: String): List<FileTransferSnapshot> {
+    val arr = JSONArray(json)
+    val out = ArrayList<FileTransferSnapshot>(arr.length())
+    for (i in 0 until arr.length()) {
+        val obj = arr.optJSONObject(i) ?: continue
+        fun optStr(key: String): String? =
+            if (obj.isNull(key)) null else obj.optString(key).takeIf { it.isNotEmpty() }
+        out += FileTransferSnapshot(
+            jobId = obj.optString("job_id"),
+            peerId = obj.optString("peer_id"),
+            direction = obj.optString("direction"),
+            phase = obj.optString("phase"),
+            title = obj.optString("title"),
+            filesDone = obj.optInt("files_done", 0),
+            filesTotal = obj.optInt("files_total", 0),
+            bytesDone = obj.optLong("bytes_done", 0L),
+            bytesTotal = obj.optLong("bytes_total", 0L),
+            speedBps = obj.optDouble("speed_bps", 0.0),
+            etaSecs = if (obj.isNull("eta_secs")) null else obj.optLong("eta_secs"),
+            primarySavedPath = optStr("primary_saved_path"),
+            savedDir = optStr("saved_dir"),
+            errorMessage = optStr("error_message"),
+            canRetry = obj.optBoolean("can_retry", false),
+            canCancel = obj.optBoolean("can_cancel", false),
+            updatedAtMs = obj.optLong("updated_at_ms", 0L),
+            progressLine = obj.optString("progress_line"),
+        )
+    }
+    return out
+}
+
+internal data class TransferNotificationState(
+    val title: String,
+    val text: String,
+    val progress: Int,
+    val max: Int,
+    val indeterminate: Boolean,
 )
+
+internal fun buildTransferNotificationState(
+    transfers: List<FileTransferSnapshot>,
+    s: com.rc.android.ui.RcStrings,
+): TransferNotificationState? {
+    val active = transfers.filter { it.isActive }
+    if (active.isEmpty()) return null
+    val primary = active.first()
+    val baseTitle = primary.title.ifBlank { s.fileSending }
+    val title = if (active.size > 1) "$baseTitle (+${active.size - 1})" else baseTitle
+    val line = primary.progressLine.ifBlank { s.fileNotification }
+    val text = if (primary.phase == "Reconnecting") "${s.fileReconnecting} · $line" else line
+    val hasBytes = primary.bytesTotal > 0L
+    val max = if (hasBytes) 1000 else 0
+    val progress = if (hasBytes) ((primary.bytesDone * 1000L) / primary.bytesTotal).toInt().coerceIn(0, 1000) else 0
+    return TransferNotificationState(
+        title = title,
+        text = text,
+        progress = progress,
+        max = max,
+        indeterminate = !hasBytes,
+    )
+}
+
+internal fun shouldEmitTransferNotification(
+    previous: TransferNotificationState?,
+    next: TransferNotificationState?,
+    nowMs: Long,
+    lastEmitMs: Long,
+    minIntervalMs: Long = 1000L,
+): Boolean {
+    if (previous == next) return false
+    if (previous == null || next == null) return true
+    if (previous.title != next.title || previous.indeterminate != next.indeterminate) return true
+    return nowMs - lastEmitMs >= minIntervalMs
+}
+
+internal fun mediaStoreRelativePath(relDir: String?): String {
+    val clean = relDir?.replace('\\', '/')?.trim('/')
+    return if (clean.isNullOrEmpty()) "Download/RemoteControl/" else "Download/RemoteControl/$clean/"
+}
+
 internal data class SavedFile(val name: String, val uri: Uri)
 internal data class SharedItems(val files: List<Uri>, val text: String?)
 internal data class ReceivedText(val peer: String, val job: String, val id: String, val text: String) {
@@ -210,10 +319,6 @@ internal fun shouldNotifyText(inForeground: Boolean, layer: AppLayer): Boolean =
 
 internal fun List<ReceivedText>.notificationText(token: String?, keyguardLocked: Boolean?): ReceivedText? =
     if (keyguardLocked == false) firstOrNull { it.token == token } else null
-
-private data class FileStage(val peer: String, val dir: File?, val batch: String?) {
-    val pull get() = batch != null
-}
 
 internal fun isWebLink(text: String): Boolean {
     val uri = try { java.net.URI(text) } catch (_: java.net.URISyntaxException) { return false }
@@ -257,23 +362,6 @@ internal fun clearTransferCache(directory: File, idle: Boolean) {
     }
 }
 
-internal suspend fun publishReceivedFiles(
-    paths: List<String>,
-    saved: MutableList<String>,
-    publish: suspend (String) -> Unit,
-    onFailure: (Exception) -> Unit,
-) {
-    for (path in paths) {
-        try {
-            publish(path)
-            saved += path
-        } catch (e: Exception) {
-            if (e is kotlinx.coroutines.CancellationException) throw e
-            onFailure(e)
-        }
-    }
-}
-
 private suspend fun copyStream(src: java.io.InputStream, out: java.io.OutputStream) {
     val buffer = ByteArray(64 * 1024)
     while (true) {
@@ -284,39 +372,6 @@ private suspend fun copyStream(src: java.io.InputStream, out: java.io.OutputStre
     }
 }
 
-internal suspend fun publishWithRollback(
-    copy: suspend () -> Unit,
-    commit: () -> Boolean,
-    delete: () -> Int,
-    onDeleteFailed: () -> Unit = {},
-) {
-    try {
-        copy()
-        coroutineContext.ensureActive()
-        check(commit())
-    } catch (e: Exception) {
-        try {
-            if (delete() != 1) onDeleteFailed()
-        } catch (cleanup: Exception) {
-            e.addSuppressed(cleanup)
-        }
-        throw e
-    }
-}
-
-internal inline fun acknowledgeAndCleanup(
-    sendReceipt: () -> Boolean,
-    cleanup: () -> Unit,
-    onError: (Exception) -> Unit = {},
-): Boolean = try {
-    sendReceipt()
-} catch (e: Exception) {
-    onError(e)
-    false
-} finally {
-    cleanup()
-}
-
 internal fun isUiForeground(
     ownerPresent: Boolean,
     ownerInForeground: Boolean,
@@ -324,28 +379,55 @@ internal fun isUiForeground(
     selfCleared: Boolean,
 ): Boolean = if (ownerPresent) ownerInForeground else (selfInForeground && !selfCleared)
 
-private suspend fun publishFile(resolver: ContentResolver, file: File): Uri {
-    val mime = fileMime(file.name)
-    // Keep one copy. MediaStore indexes the original MIME type in Downloads for gallery apps.
-    val uri = requireNotNull(resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, ContentValues().apply {
-        put(MediaStore.MediaColumns.DISPLAY_NAME, file.name)
-        put(MediaStore.MediaColumns.MIME_TYPE, mime)
-        put(MediaStore.MediaColumns.RELATIVE_PATH, "Download/RemoteControl/")
-        put(MediaStore.MediaColumns.IS_PENDING, 1)
-    }))
-    publishWithRollback(
-        copy = {
+internal fun shouldPublishReceived(pendingDir: String?, list: List<FileTransferSnapshot>): Boolean =
+    pendingDir != null && list.none { it.isReceive && !it.isTerminal }
+
+private suspend fun publishReceivedToDownloads(ctx: Context, savedDirPath: String): SavedFile? {
+    val root = File(savedDirPath).canonicalFile
+    val privateRoots = listOf(ctx.filesDir.canonicalFile, ctx.cacheDir.canonicalFile)
+    if (!root.isDirectory || privateRoots.none { root.path == it.path || root.path.startsWith(it.path + File.separator) }) {
+        return null
+    }
+    val resolver: ContentResolver = ctx.contentResolver
+    var firstSaved: SavedFile? = null
+    val files = mutableListOf<File>()
+    val dirs = mutableListOf<File>()
+    root.walkTopDown().forEach { f ->
+        if (f == root || Files.isSymbolicLink(f.toPath())) return@forEach
+        if (f.isDirectory) dirs += f
+        else if (!f.name.endsWith(".rcpart") && !f.name.endsWith(".part")) files += f
+    }
+    for (file in files) {
+        val relParent = file.parentFile?.relativeTo(root)?.path?.takeUnless { it.isEmpty() || it == "." }
+        val values = ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, file.name)
+            put(MediaStore.MediaColumns.MIME_TYPE, fileMime(file.name))
+            put(MediaStore.MediaColumns.RELATIVE_PATH, mediaStoreRelativePath(relParent))
+            put(MediaStore.MediaColumns.IS_PENDING, 1)
+        }
+        val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: continue
+        try {
             file.inputStream().use { src ->
                 requireNotNull(resolver.openOutputStream(uri)).use { out -> copyStream(src, out) }
             }
-        },
-        commit = {
-            resolver.update(uri, ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }, null, null) == 1
-        },
-        delete = { resolver.delete(uri, null, null) },
-        onDeleteFailed = { Log.w("RcViewModel", "Failed to delete rolled-back MediaStore entry") },
-    )
-    return uri
+            resolver.update(uri, ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }, null, null)
+            if (firstSaved == null) firstSaved = SavedFile(file.name, uri)
+            file.delete()
+        } catch (e: Exception) {
+            runCatching { resolver.delete(uri, null, null) }
+            if (e is kotlinx.coroutines.CancellationException) throw e
+            Log.w("RcViewModel", "Publish to Downloads failed: ${e.javaClass.simpleName}")
+        }
+    }
+    val publicDownloads = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+    for (dir in dirs.sortedByDescending { it.path.length }) {
+        val rel = dir.relativeTo(root).path
+        if (dir.list().isNullOrEmpty()) {
+            runCatching { File(publicDownloads, "RemoteControl/$rel").mkdirs() }
+            dir.delete()
+        }
+    }
+    return firstSaved
 }
 
 internal fun RcUiState.withDecodedFrame(activeToken: Long, frameToken: Long, width: Int, height: Int): RcUiState =
@@ -369,7 +451,7 @@ class RcViewModel : ViewModel(), NativeCallback {
     val liveStats: StateFlow<LiveStats> = _liveStats.asStateFlow()
     private val _hostCursor = MutableStateFlow(HostCursor())
     val hostCursor: StateFlow<HostCursor> = _hostCursor.asStateFlow()
-    private val _virtualKbmProfiles = MutableStateFlow(VirtualKbmTemplates.builtinProfiles())
+    private val _virtualKbmProfiles = MutableStateFlow<List<KbmProfile>>(emptyList())
     val virtualKbmProfiles: StateFlow<List<KbmProfile>> = _virtualKbmProfiles.asStateFlow()
     private val _virtualKbmPillPositions = MutableStateFlow(KbmPillPositions())
     val virtualKbmPillPositions: StateFlow<KbmPillPositions> = _virtualKbmPillPositions.asStateFlow()
@@ -389,6 +471,7 @@ class RcViewModel : ViewModel(), NativeCallback {
     private val lifecycleExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "rc-lifecycle").apply { isDaemon = true }
     }
+    private val lifecycleDispatcher = lifecycleExecutor.asCoroutineDispatcher()
     /** Serializes audio control JNI calls so rapid volume drags and option taps stay ordered. */
     private val audioExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "rc-audio-ctrl").apply { isDaemon = true }
@@ -398,7 +481,7 @@ class RcViewModel : ViewModel(), NativeCallback {
         Thread(r, "rc-session-ctrl").apply { isDaemon = true }
     }
     /** Decodes icon/thumbnail PNGs: the native thread that delivers them also forwards input. */
-    private val imageExecutor = Executors.newSingleThreadExecutor { r ->
+    private val imageExecutor = Executors.newSingleThreadScheduledExecutor { r ->
         Thread(r, "rc-image-decode").apply { isDaemon = true }
     }
 
@@ -411,6 +494,22 @@ class RcViewModel : ViewModel(), NativeCallback {
     private val pendingThumbs = LinkedHashMap<Long, ByteArray>()
     private var thumbWorkerActive = false
     private var decodingThumb: Long? = null
+    private var hubAssetsPending = false
+    private val publishHubAssets = Runnable {
+        synchronized(visualLock) {
+            hubAssetsPending = false
+            if (!cleared) _hubAssets.value = HubAssetsState(icons.toMap(), docks.toMap(), thumbs.toMap())
+        }
+    }
+
+    // All callers hold visualLock; one snapshot includes every decode since the last flush.
+    private fun scheduleHubAssets() {
+        if (!cleared && !hubAssetsPending) {
+            hubAssetsPending = true
+            imageExecutor.schedule(publishHubAssets, 40L, TimeUnit.MILLISECONDS)
+        }
+    }
+
     private var cursorSelection = 0L
     private var localCursorOverride = false
 
@@ -421,6 +520,8 @@ class RcViewModel : ViewModel(), NativeCallback {
 
     private fun beginSessionGeneration(): Long = synchronized(visualLock) {
         val token = sessionGen.incrementAndGet()
+        fullscreenQualityAt = 0L
+        mainHandler.removeCallbacks(fullscreenQuality)
         mainHandler.removeCallbacks(privacyTimeout)
         glyphs.clear()
         icons.clear()
@@ -503,8 +604,7 @@ class RcViewModel : ViewModel(), NativeCallback {
     private var appUpdater: AppUpdater? = null
 
     internal val sharedItems = MutableStateFlow<SharedItems?>(null)
-    internal val pendingFiles = MutableStateFlow<Map<String, PendingFiles>>(emptyMap())
-    internal val receivingFiles = MutableStateFlow<Set<String>>(emptySet())
+    internal val fileTransfers: StateFlow<List<FileTransferSnapshot>> get() = Companion.fileTransfers
     internal val lastReceivedFile = MutableStateFlow<SavedFile?>(null)
     internal val textPreview = MutableStateFlow<ReceivedText?>(null)
     private val fileStrings get() = resolveRcStrings(ui.value.appLanguage)
@@ -565,16 +665,6 @@ class RcViewModel : ViewModel(), NativeCallback {
         receivedTexts.value -= item
         if (textPreview.value == item) textPreview.value = null
         SessionService.cancelText(context, item.notificationTag)
-        fileScope.launch {
-            val sent = withContext(Dispatchers.IO) {
-                RcNative.nativeAcceptFiles(JSONObject().put("peer", item.peer).put("id", item.job)
-                    .put("paths", JSONArray()).put("texts", JSONArray().put(item.id)).toString())
-            }
-            if (!sent) {
-                queueReceivedTexts(listOf(item))
-                showToast(fileStrings.textReceiptFailed)
-            }
-        }
     }
 
     internal fun dismissText(context: Context, item: ReceivedText) {
@@ -582,31 +672,16 @@ class RcViewModel : ViewModel(), NativeCallback {
         receivedTexts.value -= item
         if (textPreview.value?.id == item.id) textPreview.value = null
         SessionService.cancelText(context, item.notificationTag)
-        fileScope.launch(Dispatchers.IO) {
-            RcNative.nativeAcceptFiles(JSONObject().put("peer", item.peer).put("id", item.job)
-                .put("paths", JSONArray()).put("texts", JSONArray().put(item.id)).toString())
-        }
     }
 
     override fun onFilePending(json: String) {
-        val value = JSONObject(json)
-        val peer = value.getString("peer")
-        val count = value.getInt("count")
-        mainHandler.post {
-            val previous = pendingFiles.value[peer]
-            if (previous?.textPreview != null && previous.confirm) appContext?.let { SessionService.cancelText(it, previous.batch) }
-            if (count == 0) {
-                pendingFiles.value -= peer
-                return@post
-            }
-            val offer = PendingFiles(value.getString("batch"), count, value.getLong("bytes"), value.getBoolean("confirm"),
-                value.getInt("textCount"), value.optString("textPreview").takeIf { value.has("textPreview") })
-            pendingFiles.value += peer to offer
-            if (offer.textCount > 0) {
-                if (!offer.confirm) receiveFiles(peer, offer, textOnly = true)
-                else if (!activeUiForeground()) notifyText(peer, offer.batch, null)
-            }
-        }
+        val value = try { JSONObject(json) } catch (_: Exception) { return }
+        if (value.optString("type") != "text") return
+        val peer = value.optString("peer").takeIf { it.isNotEmpty() } ?: return
+        val text = value.optString("text").takeIf { it.isNotEmpty() } ?: return
+        val ts = value.optLong("updated_at_ms", System.currentTimeMillis()).toString()
+        val item = ReceivedText(peer = peer, job = ts, id = UUID.randomUUID().toString(), text = text)
+        mainHandler.post { queueReceivedTexts(listOf(item)) }
     }
 
     private fun activeUiForeground(): Boolean {
@@ -627,21 +702,36 @@ class RcViewModel : ViewModel(), NativeCallback {
         appContext?.let { SessionService.notifyText(it, fileStrings, name, tag, item) }
     }
 
-    internal fun receiveFiles(peer: String, offer: PendingFiles, textOnly: Boolean = offer.textCount == offer.count) {
-        if (pendingFiles.value[peer]?.batch != offer.batch || peer in receivingFiles.value) return
-        if (offer.confirm && offer.textCount > 0) appContext?.let { SessionService.cancelText(it, offer.batch) }
-        receivingFiles.value += peer
-        startFiles(peer, batch = offer.batch, textOnly = textOnly) { _, dir, req ->
-            req.put("batch", offer.batch).put("dest", dir?.absolutePath)
+    internal fun cancelFileTransfer(jobId: String) {
+        fileScope.launch(Dispatchers.IO) {
+            RcNative.nativeCancelFileTransfer(JSONObject().put("job_id", jobId).toString())
         }
     }
 
-    internal fun declineFiles(peer: String, offer: PendingFiles) {
-        if (pendingFiles.value[peer]?.batch != offer.batch) return
-        pendingFiles.value -= peer
-        if (offer.textCount > 0) appContext?.let { SessionService.cancelText(it, offer.batch) }
+    internal fun retryFileTransfer(jobId: String) {
+        Companion.dismissedFileTransferIds.value = Companion.dismissedFileTransferIds.value - jobId
         fileScope.launch(Dispatchers.IO) {
-            RcNative.nativeDeclineFiles(JSONObject().put("peer", peer).put("batch", offer.batch).toString())
+            val ok = RcNative.nativeRetryFileTransfer(JSONObject().put("job_id", jobId).toString())
+            if (!ok) mainHandler.post { showToast(fileStrings.fileStartError) }
+        }
+    }
+
+    internal fun openFileTransferDir() {
+        RcNative.nativeOpenFileTransferDir()
+    }
+
+    internal fun dismissFileTransfer(jobId: String) {
+        Companion.dismissedFileTransferIds.value = Companion.dismissedFileTransferIds.value + jobId
+    }
+
+    internal fun clearFinishedFileTransfers() {
+        val finishedIds = Companion.fileTransfers.value
+            .asSequence()
+            .filter { it.isTerminal }
+            .map { it.jobId }
+            .toSet()
+        if (finishedIds.isNotEmpty()) {
+            Companion.dismissedFileTransferIds.value = Companion.dismissedFileTransferIds.value + finishedIds
         }
     }
 
@@ -651,7 +741,10 @@ class RcViewModel : ViewModel(), NativeCallback {
             showToast(fileStrings.fileTargetUnavailable(dev?.status ?: "offline"))
             return false
         }
-        startFiles(peer, textOnly = true) { _, _, request -> request.put("text", text) }
+        fileScope.launch(Dispatchers.IO) {
+            val ok = RcNative.nativeSendFileText(JSONObject().put("peer", peer).put("text", text).toString())
+            if (!ok) mainHandler.post { reportFileFailure("send-text", fileStrings.fileStartError) }
+        }
         return true
     }
 
@@ -662,70 +755,61 @@ class RcViewModel : ViewModel(), NativeCallback {
             showToast(fileStrings.fileTargetUnavailable(dev?.status ?: "offline"))
             return
         }
-        startFiles(peer) { ctx, stage, request ->
-            requireNotNull(stage)
-            val sources = JSONArray()
-            var skipped = 0
-            for (uri in items) {
-                try {
-                    val displayName = ctx.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
-                        ?.use { if (it.moveToFirst()) it.getString(0) else null }
-                    val name = transferFileName(displayName)
-                    var copy = File(stage, name)
-                    var n = 1
-                    while (!copy.createNewFile()) {
-                        val ext = File(name).extension.let { if (it.isEmpty()) "" else ".$it" }
-                        copy = File(stage, "${name.removeSuffix(ext)} (${n++})$ext")
-                    }
-                    requireNotNull(ctx.contentResolver.openInputStream(uri)).use { src ->
-                        copy.outputStream().use { out -> copyStream(src, out) }
-                    }
-                    sources.put(copy.absolutePath)
-                } catch (e: Exception) {
-                    if (e !is SecurityException && e !is java.io.IOException && e !is IllegalArgumentException) throw e
-                    Log.w(TAG, "File staging skipped an item: ${e.javaClass.simpleName}")
-                    skipped++
-                }
-            }
-            check(sources.length() > 0) { fileStrings.fileUnreadable }
-            if (skipped > 0) mainHandler.post { showToast(fileStrings.fileSkipped(skipped)) }
-            request.put("sources", sources)
-        }
-    }
-
-    private fun startFiles(
-        peer: String, batch: String? = null, textOnly: Boolean = false,
-        prepare: suspend (Context, File?, JSONObject) -> Unit,
-    ) {
         val ctx = appContext ?: return
         val id = UUID.randomUUID().toString().replace("-", "")
-        val stage = if (textOnly) null else File(ctx.cacheDir, "transfer/$id")
-        fileStages[id] = FileStage(peer, stage, batch)
-        fileWork.value++
+        val stage = File(ctx.cacheDir, "transfer/$id")
+        stagingWorkCount++
+        refreshFileWork()
         fileScope.launch {
             try {
-                if (stage != null) cacheCleanup?.join()
-                val dispatcher = if (batch == null && !textOnly) fileIo else Dispatchers.IO
-                val accepted = withContext(dispatcher) {
-                    check(stage == null || stage.mkdirs()) { fileStrings.fileCacheError }
-                    val request = JSONObject().put("peer", peer).put("id", id)
-                    prepare(ctx, stage, request)
-                    val json = request.toString()
-                    when {
-                        batch != null -> RcNative.nativePullFiles(json)
-                        textOnly -> RcNative.nativeSendFileText(json)
-                        else -> RcNative.nativeSendFiles(json)
+                cacheCleanup?.join()
+                val accepted = withContext(fileIo) {
+                    check(stage.mkdirs()) { fileStrings.fileCacheError }
+                    val sources = JSONArray()
+                    var skipped = 0
+                    for (uri in items) {
+                        try {
+                            val displayName = ctx.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+                                ?.use { if (it.moveToFirst()) it.getString(0) else null }
+                            val name = transferFileName(displayName)
+                            var copy = File(stage, name)
+                            var n = 1
+                            while (!copy.createNewFile()) {
+                                val ext = File(name).extension.let { if (it.isEmpty()) "" else ".$it" }
+                                copy = File(stage, "${name.removeSuffix(ext)} (${n++})$ext")
+                            }
+                            requireNotNull(ctx.contentResolver.openInputStream(uri)).use { src ->
+                                copy.outputStream().use { out -> copyStream(src, out) }
+                            }
+                            sources.put(copy.absolutePath)
+                        } catch (e: Exception) {
+                            if (e !is SecurityException && e !is java.io.IOException && e !is IllegalArgumentException) throw e
+                            Log.w(TAG, "File staging skipped an item: ${e.javaClass.simpleName}")
+                            skipped++
+                        }
                     }
+                    check(sources.length() > 0) { fileStrings.fileUnreadable }
+                    if (skipped > 0) mainHandler.post { showToast(fileStrings.fileSkipped(skipped)) }
+                    val request = JSONObject().put("peer", peer).put("job_id", id).put("sources", sources)
+                    RcNative.nativeSendFiles(request.toString())
                 }
                 check(accepted) { fileStrings.fileStartError }
+                mainHandler.post {
+                    val snap = Companion.fileTransfers.value.firstOrNull { it.jobId == id }
+                    if (snap != null && snap.isTerminal && !snap.canRetry) {
+                        fileScope.launch(Dispatchers.IO) { stage.deleteRecursively() }
+                    } else {
+                        sendStageDirs[id] = stage
+                    }
+                }
             } catch (e: Exception) {
-                fileStages.remove(id)
-                if (batch != null) receivingFiles.value -= peer
-                finishFileWork()
                 if (e !is kotlinx.coroutines.CancellationException) {
                     reportFileFailure("start (${e.javaClass.simpleName})", fileStrings.fileTransferError(e.message))
                 }
-                withContext(NonCancellable + Dispatchers.IO) { stage?.deleteRecursively() }
+                withContext(NonCancellable + Dispatchers.IO) { stage.deleteRecursively() }
+            } finally {
+                stagingWorkCount = (stagingWorkCount - 1).coerceAtLeast(0)
+                refreshFileWork()
             }
         }
     }
@@ -761,87 +845,90 @@ class RcViewModel : ViewModel(), NativeCallback {
     }
 
     override fun onFileTransfersUpdated(json: String) {
-        val data = JSONObject(json)
-        val peer = data.getString("peer")
-        val jobs = data.getJSONArray("jobs").let { a -> (0 until a.length()).map { a.getJSONObject(it) } }
+        val list = try { parseFileTransferSnapshots(json) } catch (e: Exception) {
+            Log.w(TAG, "Failed to parse transfer snapshots: ${e.message}")
+            return
+        }
         mainHandler.post {
-            for (job in jobs) {
-                val id = job.getString("id")
-                val state = job.getString("state")
-                if (state !in listOf("completed", "failed", "canceled")) continue
-                val stage = fileStages[id]?.takeIf { it.peer == peer } ?: continue
-                fileStages.remove(id)
-                fileScope.launch {
-                    val saved = mutableListOf<String>()
-                    try {
-                        var failed = 0
-                        if (stage.pull && stage.dir != null) {
-                            val paths = job.optJSONArray("paths")?.let { a ->
-                                List(a.length()) { a.getString(it) }
-                            }.orEmpty()
-                            val ctx = requireNotNull(appContext)
-                            var first: SavedFile? = null
-                            withContext(fileIo) {
-                                val root = stage.dir.canonicalFile
-                                publishReceivedFiles(paths, saved, publish = { path ->
-                                    val file = File(path)
-                                    check(file.parentFile?.canonicalFile == root && !java.nio.file.Files.isSymbolicLink(file.toPath()))
-                                    val uri = publishFile(ctx.contentResolver, file)
-                                    if (first == null) first = SavedFile(file.name, uri)
-                                }, onFailure = { error ->
-                                    Log.w(TAG, "File save failed: ${error.javaClass.simpleName}")
-                                    failed++
-                                })
-                            }
-                            if (first != null) lastReceivedFile.value = first
-                        }
-                        val error = job.optString("error").takeUnless { it.isEmpty() || it == "null" }
-                        when {
-                            state == "failed" || (state != "canceled" && error != null) ->
-                                reportFileFailure(if (stage.pull) "receive" else "send", fileStrings.fileTransferError(error))
-                            failed > 0 -> reportFileFailure("save", fileStrings.fileSaveError(fileStrings.fileSkipped(failed)))
-                            state == "completed" -> fileUi?.let { vm ->
-                                if (!stage.pull || vm.ui.value.layer != AppLayer.Devices) vm.showToast(vm.fileStrings.fileComplete)
-                            }
-                        }
-                    } finally {
-                        val acknowledged = withContext(NonCancellable + Dispatchers.IO) {
-                            acknowledgeAndCleanup(
-                                sendReceipt = {
-                                    !stage.pull || stage.dir == null || RcNative.nativeAcceptFiles(
-                                        JSONObject().put("peer", peer).put("id", id).put("paths", JSONArray(saved)).toString(),
-                                    )
-                                },
-                                cleanup = { stage.dir?.deleteRecursively() },
-                                onError = { e -> Log.w(TAG, "File receipt failed: ${e.javaClass.simpleName}") },
-                            )
-                        }
-                        if (stage.pull) {
-                            val texts = job.optJSONArray("texts")
-                            if (texts != null) {
-                                val items = List(texts.length()) { index ->
-                                    val entry = texts.getJSONObject(index)
-                                    ReceivedText(peer, id, entry.getString("id"), entry.getString("text"))
+            Companion.fileTransfers.value = list
+            val restartedIds = list.asSequence().filter { it.isActive }.map { it.jobId }.toSet()
+            if (restartedIds.isNotEmpty()) {
+                val dismissed = Companion.dismissedFileTransferIds.value
+                if (dismissed.any { it in restartedIds }) {
+                    Companion.dismissedFileTransferIds.value = dismissed - restartedIds
+                }
+            }
+            val activeIds = list.mapTo(HashSet()) { it.jobId }
+            val toDelete = mutableListOf<File>()
+            val stageIter = sendStageDirs.entries.iterator()
+            while (stageIter.hasNext()) {
+                val (id, dir) = stageIter.next()
+                val snap = list.firstOrNull { it.jobId == id }
+                if (snap == null || (snap.isTerminal && !snap.canRetry)) {
+                    stageIter.remove()
+                    toDelete += dir
+                }
+            }
+            if (toDelete.isNotEmpty()) {
+                fileScope.launch(Dispatchers.IO) { toDelete.forEach { it.deleteRecursively() } }
+            }
+
+            for (snap in list) {
+                val prevPhase = lastTransferPhases[snap.jobId]
+                lastTransferPhases[snap.jobId] = snap.phase
+                if (prevPhase == snap.phase) continue
+
+                if (snap.isReceive && snap.phase == "Completed" && snap.savedDir != null && publishedReceiveJobs.add(snap.jobId)) {
+                    pendingPublishDir = snap.savedDir
+                }
+
+                if (prevPhase != null && snap.isTerminal) {
+                    when (snap.phase) {
+                        "Completed" -> {
+                            val fg = fileUi
+                            if (fg != null) {
+                                if (!snap.isReceive || fg.ui.value.layer != AppLayer.Devices) {
+                                    fg.showToast(fg.fileStrings.fileComplete)
                                 }
-                                queueReceivedTexts(items)
-                            }
-                            receivingFiles.value -= peer
-                            val next = pendingFiles.value[peer]
-                            if (next != null && next.batch != stage.batch && !next.confirm && next.textCount > 0) {
-                                receiveFiles(peer, next, textOnly = true)
+                            } else {
+                                appContext?.let {
+                                    SessionService.notifyTransferComplete(it, fileStrings, snap.title, snap.progressLine)
+                                }
                             }
                         }
-                        if (!acknowledged) reportFileFailure("receipt", fileStrings.textReceiptFailed)
-                        finishFileWork()
+                        "Failed" -> reportFileFailure(
+                            if (snap.isReceive) "receive" else "send",
+                            fileStrings.fileTransferError(snap.errorMessage),
+                        )
                     }
                 }
             }
+            lastTransferPhases.keys.retainAll(activeIds)
+            val publishDir = pendingPublishDir
+            if (shouldPublishReceived(publishDir, list)) {
+                pendingPublishDir = null
+                appContext?.let { ctx ->
+                    fileScope.launch {
+                        val saved = withContext(fileIo) { publishReceivedToDownloads(ctx, publishDir!!) }
+                        if (saved != null) lastReceivedFile.value = saved
+                    }
+                }
+            }
+
+            val nextNotif = buildTransferNotificationState(list, fileStrings)
+            val nowMs = System.currentTimeMillis()
+            if (shouldEmitTransferNotification(transferNotification.value, nextNotif, nowMs, lastTransferNotifAtMs)) {
+                lastTransferNotifAtMs = nowMs
+                transferNotification.value = nextNotif
+            }
+            refreshFileWork()
         }
     }
 
-    private fun finishFileWork() {
-        fileWork.value--
-        if (cleared && fileWork.value == 0 && serviceDeviceName(ui.value) == null) {
+    private fun refreshFileWork() {
+        val activeCount = Companion.fileTransfers.value.count { it.isActive } + stagingWorkCount
+        fileWork.value = activeCount
+        if (cleared && activeCount == 0 && serviceDeviceName(ui.value) == null) {
             appContext?.let { SessionService.stopOrphaned(it) }
         }
     }
@@ -881,7 +968,6 @@ class RcViewModel : ViewModel(), NativeCallback {
     fun ensureInitialized(context: Context) {
         val appCtx = context.applicationContext
         appContext = appCtx
-        _ui.update { it.copy(unlockVaultMeta = UnlockVault.listMeta(appCtx)) }
         if (gamepadController == null) {
             gamepadController = GamepadController(
                 context = appCtx,
@@ -891,25 +977,13 @@ class RcViewModel : ViewModel(), NativeCallback {
                 },
             ).also { it.start() }
         }
-        if (kbmStore == null) {
-            val store = VirtualKbmStore(appCtx)
-            kbmStore = store
-            _virtualKbmProfiles.value = store.profiles
-            _virtualKbmPillPositions.value = store.pillPositions()
-            _ui.update {
-                it.copy(
-                    virtualKbmActiveProfileId = store.currentProfile.id,
-                    virtualKbmRiskNoticeAcknowledged = store.riskNoticeAcknowledged,
-                )
-            }
-        }
         if (initialized) {
             scheduleLaunchScan()
             return
         }
         initialized = true
         if (cacheCleanup == null) {
-            val idle = fileStages.isEmpty()
+            val idle = sendStageDirs.isEmpty() && Companion.fileTransfers.value.none { it.isActive }
             cacheCleanup = fileScope.launch(Dispatchers.IO) {
                 try {
                     clearTransferCache(File(appCtx.cacheDir, "transfer"), idle)
@@ -922,16 +996,18 @@ class RcViewModel : ViewModel(), NativeCallback {
         val modelName = buildDeviceName()
         val sp = appCtx.getSharedPreferences(SETTINGS_PREFS, Context.MODE_PRIVATE)
         roomStore = EasyTierRoomStore(sp)
+        val clipboardSyncEnabled = sp.getBoolean("clipboard_sync_enabled", true)
         clipboardSync = ClipboardSyncManager(appCtx, viewModelScope, ::canSendClipboard, { token, payload, _ ->
             sessionCtrlExecutor.execute {
                 if (canSendClipboard(token)) {
                     RcNative.nativeSendClipboard(payload.format, payload.bytes)
                 }
             }
-        }, {}).also { it.enabled(true) }
+        }, {}).also { it.enabled(clipboardSyncEnabled) }
         val customName = sp.getString("device_name", "").orEmpty()
         val themeMode = ThemeMode.fromPref(sp.getString("theme_mode", null))
         val glassTranslucency = sp.getInt("glass_translucency", com.rc.android.model.DEFAULT_GLASS_TRANSLUCENCY).coerceIn(0, 100)
+        val glassBlur = sp.getInt("glass_blur", com.rc.android.model.DEFAULT_GLASS_BLUR).coerceIn(0, 100)
         val appLanguage = AppLanguage.fromPref(sp.getString("app_language", null))
         val touchMode = TouchMode.fromPref(sp.getString("touch_mode", null))
         val fullscreenOrientation = FullscreenOrientation.fromPref(sp.getString("fullscreen_orientation", null))
@@ -943,10 +1019,12 @@ class RcViewModel : ViewModel(), NativeCallback {
                 modelName = modelName,
                 themeMode = themeMode,
                 glassTranslucency = glassTranslucency,
+                glassBlur = glassBlur,
                 appLanguage = appLanguage,
                 feedbackPrefs = feedbackPrefs,
                 touchMode = touchMode,
                 nativeMultiTouch = sp.getBoolean("native_multi_touch", false),
+                clipboardSyncEnabled = clipboardSyncEnabled,
                 fullscreenOrientation = fullscreenOrientation,
             )
         }
@@ -954,6 +1032,18 @@ class RcViewModel : ViewModel(), NativeCallback {
         val selfForm = if (appCtx.resources.configuration.smallestScreenWidthDp >= 600) 4 else 3
         updateMulticastLock(appCtx)
         lifecycleExecutor.execute {
+            val store = VirtualKbmStore(appCtx)
+            kbmStore = store
+            _virtualKbmProfiles.value = store.profiles
+            _virtualKbmPillPositions.value = store.pillPositions()
+            val vaultMeta = UnlockVault.listMeta(appCtx)
+            _ui.update {
+                it.copy(
+                    unlockVaultMeta = vaultMeta,
+                    virtualKbmActiveProfileId = store.currentProfile.id,
+                    virtualKbmRiskNoticeAcknowledged = store.riskNoticeAcknowledged,
+                )
+            }
             syncNativeLanguage()
             val initialKey = queryActiveNetwork(appCtx).key
             val err = RcNative.nativeInit(appCtx, appCtx.filesDir.absolutePath, deviceName, this)
@@ -971,7 +1061,7 @@ class RcViewModel : ViewModel(), NativeCallback {
             val installed = EasyTierPluginInstaller.installed(appCtx.filesDir)
             val enabled = installed && saved != null && sp.getBoolean("et_enabled", false)
             RcNative.nativeSetEasyTier(if (enabled) saved!!.first else "")
-            _ui.update { it.copy(easyTier = EasyTierState(installed, enabled, room = saved?.second)) }
+            _ui.update { it.copy(easyTier = it.easyTier.copy(installed = installed, enabled = enabled, room = saved?.second)) }
             RcNative.nativeSetSelfForm(selfForm)
             val nativeRate = runCatching {
                 AudioTrack.getNativeOutputSampleRate(AudioManager.STREAM_MUSIC)
@@ -1006,12 +1096,25 @@ class RcViewModel : ViewModel(), NativeCallback {
     private fun watchSessionService(appCtx: Context) {
         SessionService.onDisconnect = serviceDisconnect
         viewModelScope.launch {
-            combine(ui.map { serviceDeviceName(it) }, fileWork) { name, count ->
-                name to (count > 0)
-            }.distinctUntilChanged().collectLatest { (name, transferring) ->
+            combine(
+                ui.map { serviceDeviceName(it) },
+                fileWork,
+                transferNotification,
+            ) { name, count, notif ->
+                Triple(name, count > 0, notif)
+            }.distinctUntilChanged().collectLatest { (name, transferring, notif) ->
                 if (name != null || transferring) {
                     if (appInForeground) askNotificationPermission?.invoke()
-                    SessionService.start(appCtx, name, transferring)
+                    SessionService.start(
+                        context = appCtx,
+                        name = name,
+                        transferring = transferring,
+                        transferTitle = notif?.title,
+                        transferText = notif?.text,
+                        transferProgress = notif?.progress ?: 0,
+                        transferMax = notif?.max ?: 0,
+                        transferIndeterminate = notif?.indeterminate == true,
+                    )
                 } else {
                     // Keep the network a moment longer: in the background Android blocks it
                     // as soon as the service stops, and the session's close would be lost
@@ -1273,6 +1376,17 @@ class RcViewModel : ViewModel(), NativeCallback {
         }
     }
 
+    fun setGlassBlur(value: Int, commit: Boolean = true) {
+        val clamped = value.coerceIn(0, 100)
+        if (_ui.value.glassBlur != clamped) {
+            _ui.update { it.copy(glassBlur = clamped) }
+        }
+        if (commit) {
+            appContext?.getSharedPreferences(SETTINGS_PREFS, Context.MODE_PRIVATE)
+                ?.edit()?.putInt("glass_blur", clamped)?.apply()
+        }
+    }
+
     fun setAppLanguage(lang: AppLanguage) {
         if (_ui.value.appLanguage == lang) return
         _ui.update { it.copy(appLanguage = lang) }
@@ -1355,40 +1469,35 @@ class RcViewModel : ViewModel(), NativeCallback {
     private fun applyRoom(code: String?, room: EasyTierRoom?, enable: Boolean): Boolean {
         val ctx = appContext ?: return false
         if (_ui.value.easyTier.busy) return false
-        val installed = EasyTierPluginInstaller.installed(ctx.filesDir)
-        if (!enable || installed) {
-            if (!RcNative.nativeSetEasyTier(if (enable) checkNotNull(code) else "")) return false
+        _ui.update { it.copy(easyTier = it.easyTier.copy(op = EasyTierOp.Saving, error = null)) }
+        viewModelScope.launch(lifecycleDispatcher) {
+            var applied = false
+            var installing = false
             try {
-                roomStore.save(code, enable && installed)
-            } catch (_: Exception) {
-                if (enable) RcNative.nativeSetEasyTier("")
-                return false
-            }
-            _ui.update { it.copy(easyTier = it.easyTier.copy(enabled = enable, installed = installed, room = room ?: it.easyTier.room)) }
-            return true
-        }
-        try {
-            roomStore.save(code, false)
-        } catch (_: Exception) {
-            return false
-        }
-        _ui.update { it.copy(easyTier = it.easyTier.copy(op = EasyTierOp.Installing, error = null, room = room)) }
-        viewModelScope.launch(Dispatchers.IO) {
-            try {
-                EasyTierPluginInstaller.install(ctx.filesDir)
-                check(RcNative.nativeSetEasyTier(checkNotNull(code)))
-                try {
-                    roomStore.save(null, true)
-                } catch (e: Exception) {
-                    RcNative.nativeSetEasyTier("")
-                    throw e
+                if (enable && !EasyTierPluginInstaller.installed(ctx.filesDir)) {
+                    roomStore.save(code, false)
+                    installing = true
+                    _ui.update { it.copy(easyTier = it.easyTier.copy(op = EasyTierOp.Installing, room = room)) }
+                    withContext(Dispatchers.IO) { EasyTierPluginInstaller.install(ctx.filesDir) }
                 }
-                _ui.update { it.copy(easyTier = it.easyTier.copy(installed = true, enabled = true, op = EasyTierOp.Idle, error = null, room = room)) }
+                check(RcNative.nativeSetEasyTier(if (enable) checkNotNull(code) else ""))
+                applied = true
+                roomStore.save(if (installing) null else code, enable)
+                val installed = EasyTierPluginInstaller.installed(ctx.filesDir)
+                _ui.update { it.copy(easyTier = it.easyTier.copy(
+                    installed = installed, enabled = enable, op = EasyTierOp.Idle, room = room ?: it.easyTier.room,
+                )) }
             } catch (e: Exception) {
-                val exists = EasyTierPluginInstaller.installed(ctx.filesDir)
-                val msg = if (_ui.value.appLanguage == com.rc.android.model.AppLanguage.En)
-                    "Could not install or enable EasyTier." else "无法安装或启用 EasyTier 插件。"
-                _ui.update { it.copy(easyTier = it.easyTier.copy(installed = exists, enabled = false, op = EasyTierOp.Idle, error = msg)) }
+                if (applied && enable) RcNative.nativeSetEasyTier("")
+                val en = _ui.value.appLanguage == AppLanguage.En
+                val msg = if (installing) {
+                    if (en) "Could not install or enable EasyTier." else "无法安装或启用 EasyTier 插件。"
+                } else {
+                    if (en) "Could not save the EasyTier room." else "无法保存 EasyTier 房间。"
+                }
+                val installed = EasyTierPluginInstaller.installed(ctx.filesDir)
+                _ui.update { it.copy(easyTier = it.easyTier.copy(installed = installed,
+                    enabled = it.easyTier.enabled && !applied && !installing, op = EasyTierOp.Idle, error = msg)) }
                 showToast(msg)
             }
         }
@@ -1466,6 +1575,13 @@ class RcViewModel : ViewModel(), NativeCallback {
         _ui.update { it.copy(nativeMultiTouch = enabled) }
         appContext?.getSharedPreferences(SETTINGS_PREFS, Context.MODE_PRIVATE)
             ?.edit()?.putBoolean("native_multi_touch", enabled)?.apply()
+    }
+
+    fun setClipboardSyncEnabled(enabled: Boolean) {
+        _ui.update { it.copy(clipboardSyncEnabled = enabled) }
+        clipboardSync?.enabled(enabled)
+        appContext?.getSharedPreferences(SETTINGS_PREFS, Context.MODE_PRIVATE)
+            ?.edit()?.putBoolean("clipboard_sync_enabled", enabled)?.apply()
     }
 
     fun setTouchMode(mode: TouchMode) {
@@ -1598,6 +1714,7 @@ class RcViewModel : ViewModel(), NativeCallback {
         val st = _ui.value
         if (st.layer == AppLayer.Hub) {
             val needClearFocus = st.activeWindow != null
+            deferFullscreenQuality()
             decoder.setActiveLayer(AppLayer.Fullscreen.ordinal)
             _ui.update {
                 it.copy(
@@ -1611,7 +1728,6 @@ class RcViewModel : ViewModel(), NativeCallback {
                 }
                 sendWatchWindowsNow()
             }
-            syncHostQuality()
         }
     }
 
@@ -1619,6 +1735,7 @@ class RcViewModel : ViewModel(), NativeCallback {
         val st = _ui.value
         if (st.layer == AppLayer.Fullscreen) {
             releaseVirtualKbm(false)
+            deferLayerQuality(200L)
             val needRestore = st.activeWindow != null
             decoder.setActiveLayer(AppLayer.Hub.ordinal)
             _ui.update {
@@ -1634,7 +1751,6 @@ class RcViewModel : ViewModel(), NativeCallback {
                 }
                 sendWatchWindowsNow()
             }
-            syncHostQuality()
         }
     }
 
@@ -1824,6 +1940,8 @@ class RcViewModel : ViewModel(), NativeCallback {
     fun focusWindow(window: RunningWindowItem) {
         val stNow = _ui.value
         val alreadyPreviewing = stNow.layer == AppLayer.Hub && stNow.activeWindow?.hwnd == window.hwnd
+        val openFullscreen = alreadyPreviewing && stNow.sessionPhase == SessionPhase.Connected
+        if (openFullscreen) deferFullscreenQuality()
         if (window.monitor in stNow.monitors.indices && window.monitor != stNow.currentMonitorIndex) {
             if (stNow.hostSupportsMultiTouch) sendTouchFrame(IntArray(0))
             decoder.markStreamSwitch(sessionGen.get())
@@ -1836,7 +1954,7 @@ class RcViewModel : ViewModel(), NativeCallback {
             }
             // First tap brings the window to front for live preview in the Hub TV;
             // tapping the selected card again (or double-tapping) enters Fullscreen.
-            val nextLayer = if (alreadyPreviewing && st.sessionPhase == SessionPhase.Connected) {
+            val nextLayer = if (openFullscreen && st.sessionPhase == SessionPhase.Connected) {
                 AppLayer.Fullscreen
             } else {
                 st.layer
@@ -1855,7 +1973,7 @@ class RcViewModel : ViewModel(), NativeCallback {
                 sendWatchWindowsNow()
             }
         }
-        syncHostQuality()
+        if (!openFullscreen) syncHostQuality()
     }
 
     fun moveWindowToMonitor(window: RunningWindowItem, monitorIndex: Int) {
@@ -2044,6 +2162,19 @@ class RcViewModel : ViewModel(), NativeCallback {
     }
 
     private val hostQualityLock = Any()
+    @Volatile private var fullscreenQualityAt = 0L
+    private val fullscreenQuality = Runnable {
+        val layer = _ui.value.layer
+        if (!cleared && (layer == AppLayer.Fullscreen || layer == AppLayer.Hub)) syncHostQuality()
+    }
+
+    private fun deferFullscreenQuality() = deferLayerQuality(180L)
+
+    private fun deferLayerQuality(delayMs: Long) {
+        fullscreenQualityAt = SystemClock.uptimeMillis() + delayMs
+        mainHandler.removeCallbacks(fullscreenQuality)
+        mainHandler.postAtTime(fullscreenQuality, fullscreenQualityAt)
+    }
 
     /**
      * Tells the host which picture to stream for the current layer: the Hub's small live
@@ -2057,10 +2188,12 @@ class RcViewModel : ViewModel(), NativeCallback {
     private fun sendHostQualityNow() {
         synchronized(hostQualityLock) {
             val st = _ui.value
+            if (SystemClock.uptimeMillis() < fullscreenQualityAt) return
             if (st.layer == AppLayer.Hub) {
                 RcNative.nativeSetQuality(0, 0, HUB_PREVIEW_SHORT, HUB_PREVIEW_FPS, HUB_PREVIEW_KBPS, false, false)
                 return
             }
+            if (st.layer != AppLayer.Fullscreen) return
             val q = st.quality
             val (fitW, fitH, shortSide) = when (q.resPreset) {
                 0 -> Triple(3840, 2160, 0) // 自动：默认原生清晰度（上限 4K），弱网时电脑自动降档
@@ -2234,7 +2367,7 @@ class RcViewModel : ViewModel(), NativeCallback {
     }
 
     private fun requireKbmStore(): VirtualKbmStore =
-        kbmStore ?: VirtualKbmStore(appContext).also { kbmStore = it }
+        checkNotNull(kbmStore) // Loaded before nativeInit can publish the first device/session.
 
     private fun syncKbmStore(store: VirtualKbmStore) {
         _virtualKbmProfiles.value = store.profiles
@@ -2432,48 +2565,91 @@ class RcViewModel : ViewModel(), NativeCallback {
         }
     }
 
-    fun saveUnlockCredential(hostId: String, secret: String, isPin: Boolean, auto: Boolean): Boolean {
+    private fun refreshUnlockMeta(ctx: Context) {
+        val meta = UnlockVault.listMeta(ctx)
+        _ui.update { it.copy(unlockVaultMeta = meta) }
+    }
+
+    fun saveUnlockCredential(
+        hostId: String,
+        secret: String,
+        isPin: Boolean,
+        auto: Boolean,
+        onResult: ((Boolean) -> Unit)? = null,
+    ): Boolean {
         val ctx = appContext ?: return false
-        val en = _ui.value.appLanguage == com.rc.android.model.AppLanguage.En
-        val ok = UnlockVault.save(ctx, hostId, secret, isPin, auto)
-        if (ok) {
-            _ui.update { it.copy(unlockVaultMeta = UnlockVault.listMeta(ctx)) }
-            showToast(if (en) "Unlock credential saved securely" else "已加密保存解锁凭据")
-        } else {
-            showToast(if (en) "Failed to save unlock credential" else "保存解锁凭据失败")
+        val en = _ui.value.appLanguage == AppLanguage.En
+        val error = if (en) "Failed to save unlock credential" else "保存解锁凭据失败"
+        val valid = secret.toByteArray(Charsets.UTF_8).let { bytes ->
+            UnlockVault.validInput(hostId, bytes.size).also { bytes.fill(0) }
         }
-        return ok
+        if (!valid) {
+            showToast(error)
+            return false
+        }
+        lifecycleExecutor.execute {
+            val saved = UnlockVault.save(ctx, hostId, secret, isPin, auto)
+            if (saved) {
+                refreshUnlockMeta(ctx)
+                showToast(if (en) "Unlock credential saved securely" else "已加密保存解锁凭据")
+            } else {
+                showToast(error)
+            }
+            onResult?.let { cb -> mainHandler.post { cb(saved) } }
+        }
+        return true
     }
 
     fun setUnlockAuto(hostId: String, auto: Boolean) {
         val ctx = appContext ?: return
-        if (UnlockVault.setAuto(ctx, hostId, auto)) {
-            _ui.update { it.copy(unlockVaultMeta = UnlockVault.listMeta(ctx)) }
+        lifecycleExecutor.execute {
+            if (UnlockVault.setAuto(ctx, hostId, auto)) refreshUnlockMeta(ctx)
         }
     }
 
     fun clearUnlockCredential(hostId: String) {
         val ctx = appContext ?: return
-        val en = _ui.value.appLanguage == com.rc.android.model.AppLanguage.En
-        if (UnlockVault.remove(ctx, hostId)) {
-            _ui.update { it.copy(unlockVaultMeta = UnlockVault.listMeta(ctx)) }
-            showToast(if (en) "Unlock credential cleared" else "已清除解锁凭据")
+        val en = _ui.value.appLanguage == AppLanguage.En
+        lifecycleExecutor.execute {
+            if (UnlockVault.remove(ctx, hostId)) {
+                refreshUnlockMeta(ctx)
+                showToast(if (en) "Unlock credential cleared" else "已清除解锁凭据")
+            }
         }
     }
 
     fun requestManualUnlock() {
+        requestStoredUnlock(sessionGen.get(), auto = false)
+    }
+
+    private fun requestStoredUnlock(token: Long, auto: Boolean) {
         val ctx = appContext ?: return
-        val en = _ui.value.appLanguage == com.rc.android.model.AppLanguage.En
         val devId = _ui.value.activeDevice?.id ?: return
-        val entry = UnlockVault.decrypt(ctx, devId)
-        if (entry == null) {
-            showToast(if (en) "No unlock credential saved for this device" else "尚未为该设备保存解锁凭据")
-            return
+        fun stillEligible(): Boolean {
+            val st = _ui.value
+            return !cleared && sessionGen.get() == token && st.activeDevice?.id == devId &&
+                st.remoteLocked && st.remoteCanUnlock
         }
-        val (secret, meta) = entry
-        _ui.update { it.copy(unlockBusy = true, unlockError = null) }
-        sessionCtrlExecutor.execute {
-            RcNative.nativeSendUnlock(secret, meta.isPin, false)
+        viewModelScope.launch(lifecycleDispatcher) {
+            if (!stillEligible() || (auto && autoUnlockSent)) return@launch
+            val entry = UnlockVault.decrypt(ctx, devId)
+            if (entry == null) {
+                if (!auto && stillEligible()) {
+                    val en = _ui.value.appLanguage == AppLanguage.En
+                    showToast(if (en) "No unlock credential saved for this device" else "尚未为该设备保存解锁凭据")
+                }
+                return@launch
+            }
+            val (secret, meta) = entry
+            if (!stillEligible() || (auto && !meta.auto)) return@launch
+            sessionCtrlExecutor.execute {
+                if (!stillEligible()) return@execute
+                val saved = _ui.value.unlockVaultMeta[devId] ?: return@execute
+                if (auto && (autoUnlockSent || !saved.auto)) return@execute
+                if (auto) autoUnlockSent = true
+                _ui.update { it.copy(unlockBusy = true, unlockError = null) }
+                RcNative.nativeSendUnlock(secret, meta.isPin, auto)
+            }
         }
     }
 
@@ -2632,6 +2808,8 @@ class RcViewModel : ViewModel(), NativeCallback {
             }
         }
         if (leave && !cleared) {
+            fullscreenQualityAt = 0L
+            mainHandler.removeCallbacks(fullscreenQuality)
             runCatching { decoder.setActiveLayer(AppLayer.Hub.ordinal) }
         }
         if (phase != SessionPhase.Connected && phase != SessionPhase.Paused) {
@@ -2748,7 +2926,7 @@ class RcViewModel : ViewModel(), NativeCallback {
             pendingThumbs.keys.retainAll(liveHwnds)
             if (decodingThumb !in liveHwnds) decodingThumb = null
             if (thumbs.keys.retainAll(liveHwnds)) {
-                _hubAssets.value = _hubAssets.value.copy(windowThumbs = thumbs.toMap())
+                scheduleHubAssets()
             }
         }
         _ui.update { st ->
@@ -2775,7 +2953,7 @@ class RcViewModel : ViewModel(), NativeCallback {
                 if (sessionGen.get() != sessionToken || _ui.value.activeDevice == null) return@decodeImage
                 icons.putLimited(appKey, decoded.first, 128)
                 docks.putLimited(appKey, decoded.second, 128)
-                _hubAssets.value = _hubAssets.value.copy(appIcons = icons.toMap(), dockIcons = docks.toMap())
+                scheduleHubAssets()
             }
         }
     }
@@ -2811,7 +2989,7 @@ class RcViewModel : ViewModel(), NativeCallback {
                 synchronized(visualLock) {
                     if (token == sessionGen.get() && !cleared && decodingThumb == hwnd) {
                         thumbs.putLimited(hwnd, bmp, 64)
-                        _hubAssets.value = _hubAssets.value.copy(windowThumbs = thumbs.toMap())
+                        scheduleHubAssets()
                     }
                 }
             }
@@ -3073,21 +3251,7 @@ class RcViewModel : ViewModel(), NativeCallback {
             pendingUnlockSave = null
             return
         }
-        if (canUnlock && !autoUnlockSent) {
-            val ctx = appContext ?: return
-            val devId = _ui.value.activeDevice?.id ?: return
-            val entry = UnlockVault.decrypt(ctx, devId) ?: return
-            val (secret, meta) = entry
-            if (meta.auto) {
-                autoUnlockSent = true
-                _ui.update { it.copy(unlockBusy = true, unlockError = null) }
-                sessionCtrlExecutor.execute {
-                    if (sessionGen.get() == sessionToken) {
-                        RcNative.nativeSendUnlock(secret, meta.isPin, true)
-                    }
-                }
-            }
-        }
+        if (canUnlock && !autoUnlockSent) requestStoredUnlock(sessionToken, auto = true)
     }
 
     override fun onUnlockResult(sessionToken: Long, ok: Boolean, reason: Int) {
@@ -3098,9 +3262,11 @@ class RcViewModel : ViewModel(), NativeCallback {
             val ctx = appContext
             if (ctx != null) {
                 val (devId, secret) = pending
-                val existing = _ui.value.unlockVaultMeta[devId]
-                if (UnlockVault.save(ctx, devId, secret, isPin = false, auto = existing?.auto ?: false)) {
-                    _ui.update { it.copy(unlockVaultMeta = UnlockVault.listMeta(ctx)) }
+                viewModelScope.launch(lifecycleDispatcher) {
+                    val existing = _ui.value.unlockVaultMeta[devId]
+                    if (UnlockVault.save(ctx, devId, secret, isPin = false, auto = existing?.auto ?: false)) {
+                        refreshUnlockMeta(ctx)
+                    }
                 }
             }
         }
@@ -3231,6 +3397,7 @@ class RcViewModel : ViewModel(), NativeCallback {
         // service without this view model. With no session left the service stops now
         // (its watcher ended with viewModelScope).
         cleared = true
+        mainHandler.removeCallbacks(fullscreenQuality)
         if (SessionService.onDisconnect === serviceDisconnect) SessionService.onDisconnect = null
         if (serviceDeviceName(_ui.value) == null) {
             appContext?.let { SessionService.stopOrphaned(it) }
@@ -3454,11 +3621,18 @@ class RcViewModel : ViewModel(), NativeCallback {
         @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
         private val fileIo = Dispatchers.IO.limitedParallelism(2)
         private val fileScope = kotlinx.coroutines.CoroutineScope(Dispatchers.Main.immediate + kotlinx.coroutines.SupervisorJob())
-        private val fileStages = mutableMapOf<String, FileStage>()
+        private val sendStageDirs = mutableMapOf<String, File>()
+        private val publishedReceiveJobs = mutableSetOf<String>()
+        private var pendingPublishDir: String? = null
+        private val lastTransferPhases = mutableMapOf<String, String>()
+        private var stagingWorkCount = 0
+        private var lastTransferNotifAtMs = 0L
         private var cacheCleanup: kotlinx.coroutines.Job? = null
         private var fileOwner: WeakReference<RcViewModel>? = null
         private val fileUi get() = fileOwner?.get()?.takeIf { it.appInForeground && !it.cleared }
-        // Pending text is held for exactly as long as the engine remembers its receipt IDs.
+        internal val fileTransfers = MutableStateFlow<List<FileTransferSnapshot>>(emptyList())
+        internal val dismissedFileTransferIds = MutableStateFlow<Set<String>>(emptySet())
+        internal val transferNotification = MutableStateFlow<TransferNotificationState?>(null)
         internal val receivedTexts = MutableStateFlow<List<ReceivedText>>(emptyList())
         internal val fileWork = MutableStateFlow(0)
 

@@ -350,14 +350,16 @@ object VirtualKbmCodec {
 }
 
 object VirtualKbmTemplates {
-    fun builtinProfiles(): List<KbmProfile> = listOf(
-        defaultProfile(),
+    private val profiles = listOf(
+        KbmProfile(KBM_BUILTIN_FPS_ID, "FPS", true, KbmCameraMode.FPS_LOOK,
+            layouts = KbmLayouts(fps(false), fps(true))),
         KbmProfile(KBM_BUILTIN_MMO_ID, "MMO", true, KbmCameraMode.PASSTHROUGH,
             layouts = KbmLayouts(mmo(false), mmo(true))),
     )
 
-    fun defaultProfile() = KbmProfile(KBM_BUILTIN_FPS_ID, "FPS", true, KbmCameraMode.FPS_LOOK,
-        layouts = KbmLayouts(fps(false), fps(true)))
+    fun builtinProfiles(): List<KbmProfile> = profiles
+
+    fun defaultProfile(): KbmProfile = profiles.first()
 
     fun forkFrom(source: KbmProfile, customSuffix: String, idGenerator: () -> String): KbmProfile {
         val suffix = customSuffix.filterNot { it.isISOControl() }.take(KBM_MAX_PROFILE_NAME_LEN)
@@ -425,7 +427,7 @@ class VirtualKbmStore private constructor(private val prefs: SharedPreferences?)
             blankTapMode = blankTap?.let(KbmBlankTapMode::fromWire) ?: p.blankTapMode,
             gyroMode = gyro?.let(KbmGyroMode::fromWire) ?: p.gyroMode,
             gyroSensitivity = prefs?.getFloat(p.id + ".gyroSensitivity", p.gyroSensitivity) ?: p.gyroSensitivity,
-        ).clamped()
+        ).withClampedSettings()
     }.associateBy { it.id }.toMutableMap()
     private val customs = prefs?.getString("custom_v2", null)?.let {
         try {

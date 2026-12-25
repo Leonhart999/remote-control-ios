@@ -33,7 +33,6 @@ struct RemoteControlApp: App {
                 )
             }
             .modifier(AppAppearanceModifier())
-            .modifier(FileReceiveConsent(model: model))
             .sheet(isPresented: Binding(
                 get: { model.createVirtualDisplayOpen },
                 set: { if !$0 { model.dismissCreateVirtualDisplay() } }

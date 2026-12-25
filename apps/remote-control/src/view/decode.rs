@@ -580,7 +580,16 @@ fn render_ready(sh: &Shared, frames: Arc<FrameQueue>, hwnd: HWND, selected: Sele
         if !frames.take_wait_into(wait, &mut batch) {
             break;
         }
-        if epoch & 1 != 0 || current_epoch() != epoch {
+        if current_epoch() != epoch { continue; }
+        let surface_dirty = |p: &Presenter| {
+            window::current_instance().caption_dirty.swap(false, Ordering::AcqRel)
+                | crate::liquid_glass::take_dirty(hwnd) | p.resized()
+        };
+        let p = pres.as_ref().expect("present above");
+        if !minimized && last.is_none() && p.shown && surface_dirty(p) {
+            blank_pending = true;
+        }
+        if epoch & 1 != 0 {
             continue;
         }
 
@@ -665,7 +674,9 @@ fn render_ready(sh: &Shared, frames: Arc<FrameQueue>, hwnd: HWND, selected: Sele
             last = Some((f.pic, f.size));
         } else if !minimized
             && let Some((p, s)) = &last
-            && (pending_present || pres.as_ref().is_some_and(Presenter::resized) || window::take_host_cursor_dirty())
+            && (pending_present
+                || surface_dirty(pres.as_ref().expect("present above"))
+                || window::take_host_cursor_dirty())
         {
             let Some(result) = with_current_picture(detached, epoch, || {
                 show(pres.as_mut().expect("present above"), &gpu, p, *s, hwnd)

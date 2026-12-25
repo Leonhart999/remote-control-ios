@@ -1001,11 +1001,20 @@ export class RcStrings implements RcStringsData {
   get fileChooseDeviceHint(): string {
     return this.isEn ? 'Choose an online computer' : '选择一台在线电脑';
   }
+  get filePreparing(): string {
+    return this.isEn ? 'Preparing...' : '准备中…';
+  }
   get fileRunning(): string {
     return this.isEn ? 'Transferring' : '传输中';
   }
+  get fileReconnecting(): string {
+    return this.isEn ? 'Reconnecting...' : '正在重连…';
+  }
   get fileComplete(): string {
     return this.isEn ? 'Completed' : '已完成';
+  }
+  get fileCancelled(): string {
+    return this.isEn ? 'Cancelled' : '已取消';
   }
   fileOpenFailed(reason: string | null): string {
     return this.isEn ? `Cannot open: ${reason}` : `无法打开：${reason}`;
@@ -1566,8 +1575,8 @@ export const ZhRcStrings: RcStrings = new RcStrings({
   fsReturnHub: '返回导播台',
   fsCurrentDisplay: '当前显示器',
   fsManage: '管理',
-  fsHostSpeaker: '对方扬声器',
-  fsStreamToPhone: '传回手机',
+  fsHostSpeaker: '电脑扬声器',
+  fsStreamToPhone: '传回本机',
   fsClipboardAuto: '自动同步剪贴板',
   fsClipboardSend: '发送本机剪贴板',
   fsClipboardUnavailable: '没有可发送的剪贴板内容',
@@ -1814,7 +1823,7 @@ export const EnRcStrings: RcStrings = new RcStrings({
   fsCurrentDisplay: 'Current Display',
   fsManage: 'Manage',
   fsHostSpeaker: 'Host Speaker',
-  fsStreamToPhone: 'Stream to Phone',
+  fsStreamToPhone: 'Stream to Device',
   fsClipboardAuto: 'Sync Clipboard Automatically',
   fsClipboardSend: 'Send Local Clipboard',
   fsClipboardUnavailable: 'No supported clipboard content to send',

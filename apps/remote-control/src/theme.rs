@@ -18,9 +18,9 @@ use windows::{
     Win32::{
         Foundation::{HWND, LPARAM, WPARAM},
         Graphics::Dwm::{
-            DWM_SYSTEMBACKDROP_TYPE, DWMSBT_TRANSIENTWINDOW, DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR,
+            DWM_SYSTEMBACKDROP_TYPE, DWMSBT_NONE, DWMSBT_TRANSIENTWINDOW, DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR,
             DWMWA_COLOR_DEFAULT, DWMWA_COLOR_NONE, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
-            DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DEFAULT, DWMWCP_ROUND, DWMWINDOWATTRIBUTE,
+            DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DEFAULT, DWMWCP_DONOTROUND, DWMWCP_ROUND, DWMWINDOWATTRIBUTE,
             DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
         },
         System::LibraryLoader::GetModuleHandleW,
@@ -245,6 +245,20 @@ pub fn refresh_floating_backdrop(hwnd: HWND) {
     set(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &i32::from(!light()));
     set(hwnd, DWMWA_BORDER_COLOR, &DWMWA_COLOR_NONE);
     suppress_caption_color(hwnd);
+}
+
+/// Disables DWM Acrylic, rounding, and extended frame on a floating window so
+/// `WS_EX_LAYERED` + `UpdateLayeredWindow` can composite cleanly over GPU Liquid Glass.
+#[cfg(windows)]
+pub fn disable_floating_backdrop(hwnd: HWND) {
+    set(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &DWMWCP_DONOTROUND);
+    if win_build() >= 22621 {
+        set(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &DWMSBT_NONE);
+    }
+    let zero = MARGINS::default();
+    unsafe {
+        let _ = DwmExtendFrameIntoClientArea(hwnd, &zero);
+    }
 }
 
 #[path = "theme_settings.rs"]

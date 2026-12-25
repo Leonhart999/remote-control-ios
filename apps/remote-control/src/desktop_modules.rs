@@ -84,6 +84,8 @@ mod pipeline_core;
 #[cfg_attr(target_os = "linux", path = "linux/power.rs")]
 mod power;
 #[cfg(windows)]
+mod liquid_glass;
+#[cfg(windows)]
 mod present;
 mod popout_link;
 #[cfg_attr(target_os = "macos", path = "mac/privacy.rs")]

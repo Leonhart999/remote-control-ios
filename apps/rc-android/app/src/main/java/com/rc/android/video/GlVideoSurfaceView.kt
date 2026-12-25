@@ -36,6 +36,18 @@ import kotlin.math.roundToInt
 
 internal class DecoderRenderSurface(texture: SurfaceTexture, val renderer: GlVideoRenderer) : Surface(texture)
 
+private class TextureWindowSurface(private val texture: SurfaceTexture) : Surface(texture) {
+    // The second side to finish releases the texture: GL directly, or TextureView via true.
+    private val oneSideDone = AtomicBoolean(false)
+
+    fun onViewDestroyed(): Boolean = oneSideDone.getAndSet(true)
+
+    fun onGlDetached() {
+        release()
+        if (oneSideDone.getAndSet(true)) texture.release()
+    }
+}
+
 /**
  * Shared MediaCodec -> SurfaceTexture (OES) -> EGL/GLES 2.0 video renderer used by both:
  * - [GlVideoSurfaceView] (`SurfaceView`, opaque, zero extra latency) for Fullscreen control.
@@ -67,6 +79,8 @@ internal class GlVideoRenderer(
     @Volatile private var colorSampleDirty: Boolean = true
     @Volatile private var colorSampleDirtyMs: Long = 0L
     @Volatile private var onDominantColor: ((Float, Float, Float) -> Unit)? = null
+    @Volatile private var onFirstRealFrameRendered: (() -> Unit)? = null
+    private val firstRealFrameDispatched = AtomicBoolean(false)
 
     private val mainHandler = Handler(Looper.getMainLooper())
     @Volatile var displayHz = 60f
@@ -86,6 +100,10 @@ internal class GlVideoRenderer(
         if (videoOccluded == covered) return
         videoOccluded = covered
         renderThread?.requestRender()
+    }
+
+    fun setOnFirstRealFrameRendered(cb: (() -> Unit)?) {
+        onFirstRealFrameRendered = cb
     }
 
     private var renderThread: RenderThread? = null
@@ -163,6 +181,7 @@ internal class GlVideoRenderer(
     fun start(surface: Surface, width: Int, height: Int, refreshRate: Float) {
         displayHz = refreshRate
         stop()
+        firstRealFrameDispatched.set(false)
         val rt = RenderThread(surface, width.coerceAtLeast(1), height.coerceAtLeast(1))
         renderThread = rt
         rt.start()
@@ -315,6 +334,7 @@ internal class GlVideoRenderer(
         fun stopWindow() {
             running.set(false)
             synchronized(lock) { lock.notifyAll() }
+            if (windowSurface is TextureWindowSurface) return
             try {
                 if (!windowDetached.await(1500L, TimeUnit.MILLISECONDS)) {
                     Log.w(TAG, "Timed out waiting for GL window detach")
@@ -332,6 +352,7 @@ internal class GlVideoRenderer(
                 try {
                     detachWindow()
                 } finally {
+                    (windowSurface as? TextureWindowSurface)?.onGlDetached()
                     windowDetached.countDown()
                 }
                 try {
@@ -343,12 +364,19 @@ internal class GlVideoRenderer(
             }
         }
 
+        // A retiring Hub thread must not publish a late surface over its replacement.
+        private fun publishIfRunning(surface: Surface) {
+            synchronized(lock) {
+                if (running.get()) onDecoderSurfaceReady(surface)
+            }
+        }
+
         private fun renderLoop() {
             if (!initGl()) {
                 detachWindow()
                 releaseGl()
                 Log.e(TAG, "GL init failed; falling back to direct window Surface")
-                onDecoderSurfaceReady(windowSurface)
+                publishIfRunning(windowSurface)
                 while (running.get()) {
                     synchronized(lock) {
                         if (running.get()) {
@@ -376,7 +404,7 @@ internal class GlVideoRenderer(
             val decSurf = DecoderRenderSurface(st, this@GlVideoRenderer)
             surfaceTexture = st
             decoderSurface = decSurf
-            onDecoderSurfaceReady(decSurf)
+            publishIfRunning(decSurf)
 
             var activePolicy: Boolean? = null
             var hasReceivedFrame = false
@@ -525,15 +553,36 @@ internal class GlVideoRenderer(
                                 colorSampleDirtyMs = animStartMs
                                 colorSampleDirty = true
                             } else if (!switchArmed && transparentMode && hubStageMode && curDrawnValid && sizeChanged) {
-                                // Spontaneous aspect change (e.g. host monitor rotation or virtual display closed)
-                                System.arraycopy(curDrawnRect, 0, animFromRect, 0, 4)
-                                animFromRadius = curDrawnRadius
-                                animFromTray = curDrawnTray
-                                animating = true
-                                animUseCrossfade = false
-                                animStartMs = SystemClock.uptimeMillis()
-                                colorSampleDirtyMs = animStartMs
-                                colorSampleDirty = true
+                                // Spontaneous aspect change (e.g. host monitor rotation or virtual display closed).
+                                // Skip the 190ms morph loop on equal-aspect downscales (e.g. 1080p -> 720p)
+                                // whose Hub stage rect/radius/tray are visually unchanged.
+                                val dens = density.coerceAtLeast(0.5f)
+                                val cw = lastDrawnVw.toFloat().coerceAtLeast(1f)
+                                val ch = lastDrawnVh.toFloat().coerceAtLeast(1f)
+                                val nextStage = HubStageFit.compute(
+                                    fw = cw / dens,
+                                    fh = ch / dens,
+                                    pw = fw.toFloat(),
+                                    ph = fh.toFloat(),
+                                    outerR = outerCornerRadiusDp,
+                                )
+                                val nextTray = if (nextStage.tray) 1f else 0f
+                                val stageChanged = kotlin.math.abs(nextStage.x * dens - curDrawnRect[0]) > 0.5f ||
+                                    kotlin.math.abs(nextStage.y * dens - curDrawnRect[1]) > 0.5f ||
+                                    kotlin.math.abs(nextStage.w * dens - curDrawnRect[2]) > 0.5f ||
+                                    kotlin.math.abs(nextStage.h * dens - curDrawnRect[3]) > 0.5f ||
+                                    kotlin.math.abs(nextStage.radius * dens - curDrawnRadius) > 0.5f ||
+                                    kotlin.math.abs(nextTray - curDrawnTray) > 0.01f
+                                if (stageChanged) {
+                                    System.arraycopy(curDrawnRect, 0, animFromRect, 0, 4)
+                                    animFromRadius = curDrawnRadius
+                                    animFromTray = curDrawnTray
+                                    animating = true
+                                    animUseCrossfade = false
+                                    animStartMs = SystemClock.uptimeMillis()
+                                    colorSampleDirtyMs = animStartMs
+                                    colorSampleDirty = true
+                                }
                             }
 
                             if (fw > 0 && fh > 0) {
@@ -571,7 +620,12 @@ internal class GlVideoRenderer(
                     val workStart = System.nanoTime()
                     drawFrame(vw, vh, hasReceivedFrame, latchedW, latchedH)
                     if (Build.VERSION.SDK_INT >= 31) hint?.reportActualWorkDuration((System.nanoTime() - workStart).coerceAtLeast(1L))
-                    if (!videoOccluded) EGL14.eglSwapBuffers(eglDisplay, eglSurface)
+                    if (!videoOccluded) {
+                        EGL14.eglSwapBuffers(eglDisplay, eglSurface)
+                        if (hasReceivedFrame && firstRealFrameDispatched.compareAndSet(false, true)) {
+                            mainHandler.post { onFirstRealFrameRendered?.invoke() }
+                        }
+                    }
                     if (!switchArmed && !animating && prevTexId != 0) releasePrevFrameGl()
                     if (hasReceivedFrame && !switchArmed) {
                         maybeSampleDominantColor()
@@ -1634,37 +1688,44 @@ class GlVideoSurfaceView(
         )
     }
 
-    private var requestedRate = Float.NaN
+    private var requestedHighRate: Boolean? = null
 
     fun setWindowFocused(focused: Boolean) {
         focusAllowed = focused
-        renderer.setWindowFocused(focusAllowed && hasWindowFocus())
+        val effective = focused && hasWindowFocus()
+        if (renderer.videoFocused == effective) return
+        renderer.setWindowFocused(effective)
         applyFrameRate()
     }
 
     fun setOccluded(occluded: Boolean) {
         covered = occluded
-        renderer.setOccluded(covered || !visibleInWindow)
+        val effective = occluded || !visibleInWindow
+        if (renderer.videoOccluded == effective) return
+        renderer.setOccluded(effective)
         applyFrameRate()
+    }
+
+    fun setOnFirstRealFrameRendered(cb: (() -> Unit)?) {
+        renderer.setOnFirstRealFrameRendered(cb)
     }
 
     private fun applyFrameRate() {
         if (Build.VERSION.SDK_INT < 30) return
-        val rate = when {
-            !renderer.videoFocused || renderer.videoOccluded -> 0f
-            else -> display?.let { d ->
-                val cur = d.mode
-                d.supportedModes
-                    .filter { it.physicalWidth == cur.physicalWidth && it.physicalHeight == cur.physicalHeight }
-                    .maxOfOrNull { it.refreshRate }
-                    ?: d.refreshRate
-            } ?: 0f
-        }
-        if (rate == requestedRate || !holder.surface.isValid) return
+        val highRate = renderer.videoFocused && !renderer.videoOccluded
+        if (requestedHighRate == highRate || !holder.surface.isValid) return
+        val rate = if (highRate) {
+            val d = display ?: return
+            val cur = d.mode
+            d.supportedModes
+                .filter { it.physicalWidth == cur.physicalWidth && it.physicalHeight == cur.physicalHeight }
+                .maxOfOrNull { it.refreshRate }
+                ?: d.refreshRate
+        } else 0f
         if (Build.VERSION.SDK_INT >= 31) holder.surface.setFrameRate(rate,
             Surface.FRAME_RATE_COMPATIBILITY_DEFAULT, Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS)
         else holder.surface.setFrameRate(rate, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT)
-        requestedRate = rate
+        requestedHighRate = highRate
     }
 
     override fun onAttachedToWindow() {
@@ -1686,7 +1747,7 @@ class GlVideoSurfaceView(
 
     override fun surfaceCreated(holder: SurfaceHolder) {
         renderer.setWindowFocused(focusAllowed && hasWindowFocus())
-        requestedRate = Float.NaN
+        requestedHighRate = null
         applyFrameRate()
         renderer.start(holder.surface, width, height, display?.refreshRate ?: 60f)
     }
@@ -1722,7 +1783,7 @@ class GlVideoTextureView(
         onDecoderSurfaceReady = onDecoderSurfaceReady,
         onDecoderSurfaceDestroyed = onDecoderSurfaceDestroyed,
     )
-    private var windowSurface: Surface? = null
+    private var windowSurface: TextureWindowSurface? = null
 
     private var focusAllowed = true
     private var covered = false
@@ -1770,6 +1831,10 @@ class GlVideoTextureView(
         renderer.setOccluded(covered || !visibleInWindow)
     }
 
+    fun setOnFirstRealFrameRendered(cb: (() -> Unit)?) {
+        renderer.setOnFirstRealFrameRendered(cb)
+    }
+
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
         renderer.setWindowFocused(focusAllowed && hasWindowFocus())
@@ -1787,9 +1852,8 @@ class GlVideoTextureView(
     }
 
     override fun onSurfaceTextureAvailable(surface: SurfaceTexture, width: Int, height: Int) {
-        stopAndReleaseSurface()
         renderer.setWindowFocused(focusAllowed && hasWindowFocus())
-        val s = Surface(surface)
+        val s = TextureWindowSurface(surface)
         windowSurface = s
         renderer.start(s, width, height, display?.refreshRate ?: 60f)
     }
@@ -1799,19 +1863,16 @@ class GlVideoTextureView(
     }
 
     override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean {
-        stopAndReleaseSurface()
-        return true
+        renderer.stop()
+        val window = windowSurface
+        windowSurface = null
+        return window?.onViewDestroyed() ?: true
     }
 
     override fun onSurfaceTextureUpdated(surface: SurfaceTexture) = Unit
 
     fun release() {
-        stopAndReleaseSurface()
-    }
-
-    private fun stopAndReleaseSurface() {
+        // Compose disposal can precede onSurfaceTextureDestroyed; the view still owns its texture.
         renderer.stop()
-        windowSurface?.release()
-        windowSurface = null
     }
 }

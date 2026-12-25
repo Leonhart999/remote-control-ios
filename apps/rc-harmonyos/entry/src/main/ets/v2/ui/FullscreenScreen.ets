@@ -2786,6 +2786,8 @@ export struct FullscreenScreen {
         hasOwnRelay: this.store.ownRelayCount > 0,
         edgeAutoHide: this.edgeAutoHide,
         canCaptureMouse: this.gameMouse !== null && this.gameMouse.supported,
+        clipboardSyncEnabled: this.store.clipboardSyncEnabled,
+        fileTransfers: this.store.fileTransfers,
         monitors: this.store.monitors,
         currentMonitorIndex: this.store.currentMonitorIndex,
         vdriverStatus: this.store.vdriverStatus,
@@ -2898,6 +2900,23 @@ export struct FullscreenScreen {
         onSetEdgeAutoHide: (enabled: boolean): void => {
           this.edgeAutoHide = enabled;
           CapsuleLayoutStore.saveEdgeAutoHide(this.getHostContext(), enabled);
+        },
+        onSetClipboardSyncEnabled: (enabled: boolean): void => {
+          this.store.setClipboardSyncEnabled(enabled);
+        },
+        onSendFile: (): void => {
+          if (this.store.activeDevice !== null) {
+            this.store.pickAndSendFiles(this.store.activeDevice.id).catch((): void => {});
+          }
+        },
+        onCancelFileTransfer: (jobId: string): void => {
+          this.store.cancelFileTransfer(jobId);
+        },
+        onRetryFileTransfer: (jobId: string): void => {
+          this.store.retryFileTransfer(jobId);
+        },
+        onDismissFileTransfer: (jobId: string): void => {
+          this.store.dismissFileTransfer(jobId);
         },
         onCaptureMouse: (): void => {
           this.menuExpanded = false;

@@ -1,5 +1,6 @@
 package com.rc.android.ui
 
+import androidx.compose.ui.unit.dp
 import com.rc.android.model.AppLanguage
 import com.rc.android.model.MonitorInfo
 import com.rc.android.model.ThemeMode
@@ -69,13 +70,28 @@ class AppPrefsL10nTest {
         assertEquals(base, scaleGlassOverlayAlpha(base, 50), 0.0001f)
         val opaque = scaleGlassOverlayAlpha(base, 0)
         val clear = scaleGlassOverlayAlpha(base, 100)
-        assertTrue(opaque > base && opaque <= 0.96f)
-        assertTrue(clear < base && clear >= base * 0.48f - 0.001f)
+        assertEquals(1.0f, opaque, 0.0001f)
+        assertEquals(base * 0.28f, clear, 0.0001f)
+        assertEquals(1.0f, scaleGlassOverlayAlpha(0.36f, 0), 0.0001f)
+        assertEquals(0.22f, scaleGlassOverlayAlpha(0.08f, 0, maxAlpha = 0.22f), 0.0001f)
         assertEquals(opaque, scaleGlassOverlayAlpha(base, -25), 0.0001f)
         assertEquals(clear, scaleGlassOverlayAlpha(base, 150), 0.0001f)
 
         assertEquals("背景通透度", ZhRcStrings.glassTranslucencyTitle)
         assertEquals("Background Translucency", EnRcStrings.glassTranslucencyTitle)
+    }
+
+    @Test
+    fun glassBlurScalesRadiusAndPreservesBaseline() {
+        val base = 16.dp
+        assertEquals(base, scaleGlassBlurRadius(base, 50))
+        assertEquals(0.dp, scaleGlassBlurRadius(base, 0))
+        assertEquals(32.dp, scaleGlassBlurRadius(base, 100))
+        assertEquals(0.dp, scaleGlassBlurRadius(base, -25))
+        assertEquals(32.dp, scaleGlassBlurRadius(base, 150))
+
+        assertEquals("背景磨砂", ZhRcStrings.glassBlurTitle)
+        assertEquals("Glass Blur", EnRcStrings.glassBlurTitle)
     }
 
     @Test

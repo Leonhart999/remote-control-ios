@@ -99,11 +99,11 @@ class HubLayoutTest {
 
     @Test fun dockMetricsNeverOverflowWidthAndScrollWhenBelowMin() {
         for (compact in listOf(true, false)) {
-            val baseTile = if (compact) 42f else 48f
-            val minTile = if (compact) 34f else 38f
+            val baseTile = if (compact) 50f else 56f
+            val minTile = if (compact) 44f else 48f
             val baseGap = if (compact) 6f else 8f
-            val minGap = 4f
-            val padH = if (compact) 8f else 10f
+            val minGap = if (compact) 4f else 6f
+            val padH = if (compact) 10f else 12f
             val fixed = padH * 2f + 5f
 
             for (appCount in 2..12) {
@@ -158,11 +158,11 @@ class HubLayoutTest {
 
     @Test fun dockMetricsBoundaryAndNonPositiveWidth() {
         for (compact in listOf(true, false)) {
-            val baseTile = if (compact) 42f else 48f
-            val minTile = if (compact) 34f else 38f
+            val baseTile = if (compact) 50f else 56f
+            val minTile = if (compact) 44f else 48f
             val baseGap = if (compact) 6f else 8f
-            val minGap = 4f
-            val padH = if (compact) 8f else 10f
+            val minGap = if (compact) 4f else 6f
+            val padH = if (compact) 10f else 12f
             val fixed = padH * 2f + 5f
 
             val zero = computeDockMetrics(0f, totalIcons = 8, compact = compact)

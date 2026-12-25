@@ -1,8 +1,10 @@
 package com.rc.android
 
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import android.Manifest
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
@@ -28,7 +30,11 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.ExperimentalAnimationApi
+import androidx.compose.animation.SizeTransform
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
@@ -42,6 +48,7 @@ import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
@@ -51,11 +58,14 @@ import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -63,20 +73,34 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlin.math.roundToInt
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import com.rc.android.input.GameMouseCapture
@@ -86,13 +110,14 @@ import com.rc.android.model.SessionPhase
 import com.rc.android.model.ThemeMode
 import com.rc.android.model.backLeavesAtOnce
 import com.rc.android.state.RcViewModel
+import com.rc.android.ui.AmbientWallpaperBackground
 import com.rc.android.ui.CreateVirtualDisplayOverlay
 import com.rc.android.ui.DevicesScreen
-import com.rc.android.ui.FileReceiveConsent
 import com.rc.android.ui.FileShareTarget
 import com.rc.android.ui.FloatingGlass
 import com.rc.android.ui.FullscreenScreen
 import com.rc.android.ui.HubScreen
+import com.rc.android.ui.IosNavEasing
 import com.rc.android.ui.IncomingTextBanner
 import com.rc.android.ui.QrScannerScreen
 import com.rc.android.ui.ReleaseNotesOverlay
@@ -108,6 +133,162 @@ import com.rc.android.ui.resolveRcStrings
 
 internal fun shouldHandleMouseBackKey(scanCode: Int, keyboardType: Int): Boolean =
     scanCode != 1 && keyboardType != InputDevice.KEYBOARD_TYPE_ALPHABETIC
+
+private data class HeroZoomState(
+    val entering: Boolean,
+    val image: ImageBitmap,
+    val startRect: Rect,
+    val endRect: Rect,
+    val orientation: Int,
+    val token: Int,
+    val baseFrameSignal: Int,
+)
+
+private fun computeFullscreenVideoRect(
+    rootSize: IntSize,
+    streamW: Int,
+    streamH: Int,
+): Rect {
+    val rw = rootSize.width.toFloat()
+    val rh = rootSize.height.toFloat()
+    if (rw <= 0f || rh <= 0f) return Rect.Zero
+    if (streamW <= 0 || streamH <= 0) return Rect(0f, 0f, rw, rh)
+    val viewAspect = rw / rh
+    val streamAspect = streamW.toFloat() / streamH.toFloat()
+    return if (streamAspect > viewAspect) {
+        val h = rw / streamAspect
+        val top = (rh - h) * 0.5f
+        Rect(0f, top, rw, top + h)
+    } else {
+        val w = rh * streamAspect
+        val left = (rw - w) * 0.5f
+        Rect(left, 0f, left + w, rh)
+    }
+}
+
+@Composable
+private fun HeroZoomOverlay(
+    hero: HeroZoomState,
+    liveHubBounds: Rect,
+    getFullscreenFirstFrameSignal: () -> Int,
+    getHubFirstFrameSignal: () -> Int,
+    onChromeProgress: (Float) -> Unit,
+    onCommitEnterFullscreen: () -> Unit,
+    onRevealHubVideo: () -> Unit,
+    onFinished: (Int) -> Unit,
+) {
+    val density = LocalDensity.current
+    val progress = remember(hero.token) { Animatable(0f) }
+    val overlayAlpha = remember(hero.token) { Animatable(1f) }
+    val latestOnChromeProgress by rememberUpdatedState(onChromeProgress)
+    val latestCommitEnter by rememberUpdatedState(onCommitEnterFullscreen)
+    val latestOnRevealHubVideo by rememberUpdatedState(onRevealHubVideo)
+    val latestOnFinished by rememberUpdatedState(onFinished)
+
+    LaunchedEffect(hero.token) {
+        if (hero.entering) {
+            var committed = false
+            var beforeSig = 0
+            progress.animateTo(1f, tween(280, easing = IosNavEasing)) {
+                val p = value
+                latestOnChromeProgress((p * 1.45f).coerceIn(0f, 1f))
+                if (!committed && p >= 0.78f) {
+                    committed = true
+                    beforeSig = getFullscreenFirstFrameSignal()
+                    latestCommitEnter()
+                }
+            }
+            if (!committed) {
+                beforeSig = getFullscreenFirstFrameSignal()
+                latestCommitEnter()
+            }
+            if (getFullscreenFirstFrameSignal() <= beforeSig) {
+                withTimeoutOrNull(180L) {
+                    snapshotFlow { getFullscreenFirstFrameSignal() }.first { it > beforeSig }
+                }
+            }
+            overlayAlpha.animateTo(0f, tween(60))
+            latestOnChromeProgress(0f)
+            latestOnFinished(hero.token)
+        } else {
+            val beforeHubSig = hero.baseFrameSignal
+            latestOnChromeProgress(1f)
+            progress.animateTo(1f, tween(280, easing = IosNavEasing)) {
+                val p = value
+                latestOnChromeProgress(1f - ((p - 0.12f) / 0.88f).coerceIn(0f, 1f))
+            }
+            if (getHubFirstFrameSignal() <= beforeHubSig) {
+                withTimeoutOrNull(60L) {
+                    snapshotFlow { getHubFirstFrameSignal() }.first { it > beforeHubSig }
+                }
+            }
+            latestOnRevealHubVideo()
+            overlayAlpha.animateTo(0f, tween(50))
+            latestOnChromeProgress(0f)
+            latestOnFinished(hero.token)
+        }
+    }
+
+    val targetRect = if (!hero.entering && liveHubBounds.width > 10f && liveHubBounds.height > 10f) {
+        liveHubBounds
+    } else {
+        hero.endRect
+    }
+    val baseRect = if (hero.entering) targetRect else hero.startRect
+    val baseW = baseRect.width.coerceAtLeast(1f)
+    val baseH = baseRect.height.coerceAtLeast(1f)
+    val corner14Px = with(density) { 14.dp.toPx() }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .graphicsLayer { alpha = overlayAlpha.value },
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .graphicsLayer {
+                    val p = progress.value
+                    alpha = if (hero.entering) {
+                        p.coerceIn(0f, 1f)
+                    } else {
+                        (1f - p * 1.25f).coerceIn(0f, 1f)
+                    }
+                }
+                .background(Color.Black),
+        )
+        Image(
+            bitmap = hero.image,
+            contentDescription = null,
+            contentScale = ContentScale.FillBounds,
+            modifier = Modifier
+                .offset { IntOffset(baseRect.left.roundToInt(), baseRect.top.roundToInt()) }
+                .size(
+                    width = with(density) { baseW.toDp() },
+                    height = with(density) { baseH.toDp() },
+                )
+                .graphicsLayer {
+                    val p = progress.value
+                    val curLeft = hero.startRect.left + (targetRect.left - hero.startRect.left) * p
+                    val curTop = hero.startRect.top + (targetRect.top - hero.startRect.top) * p
+                    val curW = (hero.startRect.width + (targetRect.width - hero.startRect.width) * p).coerceAtLeast(1f)
+                    val curH = (hero.startRect.height + (targetRect.height - hero.startRect.height) * p).coerceAtLeast(1f)
+                    transformOrigin = TransformOrigin(0f, 0f)
+                    translationX = curLeft - baseRect.left
+                    translationY = curTop - baseRect.top
+                    val sx = (curW / baseW).coerceAtLeast(0.01f)
+                    val sy = (curH / baseH).coerceAtLeast(0.01f)
+                    scaleX = sx
+                    scaleY = sy
+                    val clampedP = p.coerceIn(0f, 1f)
+                    val cornerPx = if (hero.entering) corner14Px * (1f - clampedP) else corner14Px * clampedP
+                    val avgScale = ((sx + sy) * 0.5f).coerceAtLeast(0.05f)
+                    clip = true
+                    shape = RoundedCornerShape(cornerPx / avgScale)
+                },
+        )
+    }
+}
 
 class MainActivity : ComponentActivity() {
     private val vm: RcViewModel by viewModels()
@@ -196,6 +377,112 @@ class MainActivity : ComponentActivity() {
             var lastHubBackMs by remember { mutableLongStateOf(0L) }
             var prevLayer by remember { mutableStateOf(state.layer) }
             var hubInheritedLandscape by remember { mutableStateOf(false) }
+            var hubVideoBounds by remember { mutableStateOf(Rect.Zero) }
+            var hubEnterCapture by remember { mutableStateOf<(() -> android.graphics.Bitmap?)?>(null) }
+            var fullscreenExitCapture by remember { mutableStateOf<((((android.graphics.Bitmap?) -> Unit) -> Unit)?)>(null) }
+            var heroState by remember { mutableStateOf<HeroZoomState?>(null) }
+            var heroHideHubVideo by remember { mutableStateOf(false) }
+            val heroChromeProgress = remember { mutableFloatStateOf(0f) }
+            var heroToken by remember { mutableIntStateOf(0) }
+            var exitCaptureInFlight by remember { mutableStateOf(false) }
+            var fullscreenFirstFrameSignal by remember { mutableIntStateOf(0) }
+            var hubFirstFrameSignal by remember { mutableIntStateOf(0) }
+            var rootSize by remember { mutableStateOf(IntSize.Zero) }
+
+            LaunchedEffect(heroState, state.layer) {
+                if (heroState == null && state.layer == AppLayer.Hub) {
+                    heroHideHubVideo = false
+                    heroChromeProgress.floatValue = 0f
+                }
+            }
+
+            LaunchedEffect(config.orientation, state.sessionPhase, state.layer) {
+                if (state.layer != AppLayer.Fullscreen) {
+                    exitCaptureInFlight = false
+                }
+                val active = heroState ?: return@LaunchedEffect
+                if (config.orientation != active.orientation ||
+                    state.sessionPhase != SessionPhase.Connected ||
+                    state.layer == AppLayer.Devices
+                ) {
+                    heroState = null
+                    heroHideHubVideo = false
+                    heroChromeProgress.floatValue = 0f
+                }
+            }
+
+            fun requestEnterFullscreen() {
+                val willRotate = (state.fullscreenOrientation == FullscreenOrientation.Landscape &&
+                    config.orientation != Configuration.ORIENTATION_LANDSCAPE) ||
+                    (state.fullscreenOrientation == FullscreenOrientation.Portrait &&
+                        config.orientation != Configuration.ORIENTATION_PORTRAIT)
+                val eligible = heroState == null &&
+                    state.hasFirstFrame &&
+                    state.sessionPhase == SessionPhase.Connected &&
+                    hubVideoBounds.width > 10f &&
+                    hubVideoBounds.height > 10f &&
+                    rootSize.width > 0 &&
+                    rootSize.height > 0 &&
+                    !willRotate
+                val bmp = if (eligible) hubEnterCapture?.invoke() else null
+                if (bmp == null) {
+                    vm.enterFullscreen()
+                    return
+                }
+                heroToken += 1
+                heroHideHubVideo = true
+                heroState = HeroZoomState(
+                    entering = true,
+                    image = bmp.asImageBitmap(),
+                    startRect = hubVideoBounds,
+                    endRect = computeFullscreenVideoRect(rootSize, state.streamMeta.width, state.streamMeta.height),
+                    orientation = config.orientation,
+                    token = heroToken,
+                    baseFrameSignal = fullscreenFirstFrameSignal,
+                )
+            }
+
+            fun requestReturnToHub() {
+                if (exitCaptureInFlight) return
+                val capture = fullscreenExitCapture
+                val eligible = heroState == null &&
+                    state.hasFirstFrame &&
+                    state.sessionPhase == SessionPhase.Connected &&
+                    hubVideoBounds.width > 10f &&
+                    hubVideoBounds.height > 10f &&
+                    rootSize.width > 0 &&
+                    rootSize.height > 0 &&
+                    capture != null
+                if (!eligible) {
+                    vm.returnToHub()
+                    return
+                }
+                exitCaptureInFlight = true
+                val startRect = computeFullscreenVideoRect(rootSize, state.streamMeta.width, state.streamMeta.height)
+                val endRect = hubVideoBounds
+                val orient = config.orientation
+                capture { bmp ->
+                    exitCaptureInFlight = false
+                    if (vm.ui.value.layer != AppLayer.Fullscreen) return@capture
+                    if (bmp == null) {
+                        vm.returnToHub()
+                        return@capture
+                    }
+                    heroToken += 1
+                    heroHideHubVideo = true
+                    heroState = HeroZoomState(
+                        entering = false,
+                        image = bmp.asImageBitmap(),
+                        startRect = startRect,
+                        endRect = endRect,
+                        orientation = orient,
+                        token = heroToken,
+                        baseFrameSignal = hubFirstFrameSignal,
+                    )
+                    heroChromeProgress.floatValue = 1f
+                    vm.returnToHub()
+                }
+            }
 
             LaunchedEffect(state.layer, state.fullscreenOrientation) {
                 val cameFromFullscreen = prevLayer == AppLayer.Fullscreen
@@ -288,11 +575,17 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
-            LaunchedEffect(state.layer, state.sessionPhase, config.orientation, config.smallestScreenWidthDp, isDark, qrScannerOpen) {
+            LaunchedEffect(state.layer, config.orientation, isDark, qrScannerOpen) {
                 applySystemBars(state.layer, isDark || qrScannerOpen)
+            }
+
+            LaunchedEffect(state.layer) {
                 if (state.layer != AppLayer.Fullscreen) {
                     fullscreenMenuOpen = false
                 }
+            }
+
+            LaunchedEffect(state.layer, state.sessionPhase) {
                 val liveSession = state.sessionPhase == SessionPhase.Connecting ||
                     state.sessionPhase == SessionPhase.WaitingConsent ||
                     state.sessionPhase == SessionPhase.Connected ||
@@ -310,7 +603,7 @@ class MainActivity : ComponentActivity() {
                         if (fullscreenMenuOpen) {
                             fullscreenMenuOpen = false
                         } else {
-                            vm.returnToHub()
+                            requestReturnToHub()
                         }
                     }
                     AppLayer.Hub -> {
@@ -354,43 +647,63 @@ class MainActivity : ComponentActivity() {
             RcTheme(
                 darkTheme = isDark,
                 glassTranslucency = state.glassTranslucency,
+                glassBlur = state.glassBlur,
                 strings = strings,
             ) {
                 val receivedTexts by RcViewModel.receivedTexts.collectAsState()
                 val textPreview by vm.textPreview.collectAsState()
                 val isFullscreenOverlay = state.layer == AppLayer.Fullscreen
                 val c = RcThemeColors.current
+                val layerTransition = updateTransition(state.layer, label = "layerTransition")
+                val hubRouteSettled =
+                    layerTransition.currentState == AppLayer.Hub && layerTransition.targetState == AppLayer.Hub
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .then(if (isFullscreenOverlay) Modifier else Modifier.background(c.bg)),
+                        .onSizeChanged { rootSize = it }
+                        .background(if (isFullscreenOverlay) Color.Black else c.bg),
                 ) {
-                    AnimatedContent(
-                        targetState = state.layer,
+                    if (!isFullscreenOverlay) {
+                        AmbientWallpaperBackground()
+                    }
+                    layerTransition.AnimatedContent(
                         transitionSpec = {
-                            val forward = targetState.ordinal > initialState.ordinal
-                            val enter = fadeIn(tween(190)) + scaleIn(
-                                initialScale = if (forward) 0.968f else 1.022f,
-                                animationSpec = spring(
-                                    dampingRatio = Spring.DampingRatioNoBouncy,
-                                    stiffness = Spring.StiffnessMediumLow,
-                                ),
-                            )
-                            val exit = fadeOut(tween(145)) + scaleOut(
-                                targetScale = if (forward) 1.022f else 0.972f,
-                                animationSpec = tween(145),
-                            )
-                            enter togetherWith exit
+                            val involvesFullscreen =
+                                targetState == AppLayer.Fullscreen || initialState == AppLayer.Fullscreen
+                            if (involvesFullscreen) {
+                                if (heroState != null) {
+                                    (EnterTransition.None togetherWith ExitTransition.None)
+                                        .using(SizeTransform(clip = false))
+                                } else {
+                                    (fadeIn(tween(180, easing = IosNavEasing)) togetherWith
+                                        fadeOut(tween(160, easing = IosNavEasing)))
+                                        .using(SizeTransform(clip = false))
+                                }
+                            } else {
+                                val forward = targetState.ordinal > initialState.ordinal
+                                val enterDur = if (forward) 240 else 220
+                                val enterDelay = if (forward) 40 else 30
+                                val enter = fadeIn(tween(enterDur, delayMillis = enterDelay, easing = IosNavEasing)) +
+                                    scaleIn(
+                                        tween(enterDur, delayMillis = enterDelay, easing = IosNavEasing),
+                                        initialScale = 0.97f,
+                                    )
+                                val exit = fadeOut(tween(140, easing = IosNavEasing)) +
+                                    scaleOut(tween(140, easing = IosNavEasing), targetScale = 0.97f)
+                                (enter togetherWith exit).apply {
+                                    targetContentZIndex = if (forward) 1f else 0f
+                                }.using(SizeTransform(clip = false))
+                            }
                         },
-                        label = "layerTransition",
                     ) { layer ->
                         when (layer) {
                             AppLayer.Devices -> Box(Modifier.fillMaxSize()) {
                                 val settingsTransition = updateTransition(settingsOpen, label = "settingsVis")
                                 val qrTransition = updateTransition(qrScannerOpen, label = "qrVis")
                                 val devicesAnimationsActive =
-                                    !(settingsTransition.currentState && settingsTransition.targetState) &&
-                                        !(qrTransition.currentState && qrTransition.targetState)
+                                    state.layer == AppLayer.Devices &&
+                                        !settingsOpen && !settingsTransition.currentState &&
+                                        !qrScannerOpen && !qrTransition.currentState
                                 DevicesScreen(
                                     state = state,
                                     onOpenSettings = { settingsOpen = true },
@@ -418,10 +731,13 @@ class MainActivity : ComponentActivity() {
                                 )
                                 settingsTransition.AnimatedVisibility(
                                     visible = { it },
-                                    enter = fadeIn(tween(180)) + slideInHorizontally(tween(240)) { it / 3 },
-                                    exit = fadeOut(tween(150)) + slideOutHorizontally(tween(200)) { it / 3 },
+                                    enter = slideInHorizontally(
+                                        tween(240, easing = IosNavEasing),
+                                    ) { it },
+                                    exit = slideOutHorizontally(
+                                        tween(200, easing = IosNavEasing),
+                                    ) { it },
                                 ) {
-                                    val settingsDevices by vm.devices.collectAsState()
                                     SettingsScreen(
                                         localDeviceId = state.localDeviceId,
                                         customName = state.customName,
@@ -430,8 +746,6 @@ class MainActivity : ComponentActivity() {
                                         onSetName = { vm.setDeviceName(it) },
                                         themeMode = state.themeMode,
                                         onSetThemeMode = { vm.setThemeMode(it) },
-                                        glassTranslucency = state.glassTranslucency,
-                                        onSetGlassTranslucency = { v, commit -> vm.setGlassTranslucency(v, commit) },
                                         appLanguage = state.appLanguage,
                                         onSetAppLanguage = { vm.setAppLanguage(it) },
                                         ownRelays = state.ownRelays,
@@ -440,9 +754,11 @@ class MainActivity : ComponentActivity() {
                                         onRoomSave = vm::saveRoom,
                                         onRoomInstall = vm::installRoomPlugin,
                                         onRoomScan = { qrScannerOpen = true },
-                                        devices = settingsDevices,
+                                        devicesFlow = vm.devices,
                                         unlockVaultMeta = state.unlockVaultMeta,
-                                        onSaveUnlockCredential = vm::saveUnlockCredential,
+                                        onSaveUnlockCredential = { hostId, secret, isPin, auto, onResult ->
+                                            vm.saveUnlockCredential(hostId, secret, isPin, auto, onResult)
+                                        },
                                         onSetUnlockAuto = vm::setUnlockAuto,
                                         onClearUnlockCredential = vm::clearUnlockCredential,
                                         networkCheck = state.networkCheck,
@@ -493,7 +809,7 @@ class MainActivity : ComponentActivity() {
                                     state = state,
                                     liveStats = liveStats,
                                     onBackToDevices = { vm.disconnectAndReturnToDevices() },
-                                    onEnterFullscreen = { vm.enterFullscreen() },
+                                    onEnterFullscreen = { requestEnterFullscreen() },
                                     onFocusWindow = { vm.focusWindow(it) },
                                     onMoveWindowToMonitor = { win, mon -> vm.moveWindowToMonitor(win, mon) },
                                     onSelectMonitor = { vm.selectMonitor(it) },
@@ -510,6 +826,12 @@ class MainActivity : ComponentActivity() {
                                     },
                                     onSurfaceReady = { vm.attachSurface(AppLayer.Hub, it) },
                                     onSurfaceDestroyed = { vm.detachSurface(AppLayer.Hub, it) },
+                                    routeSettled = hubRouteSettled,
+                                    heroTransitionActive = heroHideHubVideo,
+                                    heroChromeProgress = { heroChromeProgress.floatValue },
+                                    onVideoBoundsChanged = { hubVideoBounds = it },
+                                    onRegisterHeroEnterCapture = { hubEnterCapture = it },
+                                    onFirstRealFrameRendered = { hubFirstFrameSignal += 1 },
                                 )
                             }
 
@@ -524,13 +846,16 @@ class MainActivity : ComponentActivity() {
                                     hostCursor = hostCursor,
                                     menuExpanded = fullscreenMenuOpen,
                                     onMenuExpandedChange = { fullscreenMenuOpen = it },
-                                    onReturnToHub = { vm.returnToHub() },
+                                    onReturnToHub = { requestReturnToHub() },
                                     onDisconnect = { vm.disconnectAndReturnToDevices() },
                                     onToggleOrientation = { toggleOrientation() },
                                     onSetTouchMode = { vm.setTouchMode(it) },
                                     onNativeMultiTouchChange = vm::setNativeMultiTouch,
+                                    onSetClipboardSyncEnabled = vm::setClipboardSyncEnabled,
                                     onUpdateFeedbackPrefs = vm::updateFeedbackPrefs,
                                     onResetFeedbackPrefs = vm::resetFeedbackPrefs,
+                                    onSetGlassTranslucency = { v, commit -> vm.setGlassTranslucency(v, commit) },
+                                    onSetGlassBlur = { v, commit -> vm.setGlassBlur(v, commit) },
                                     onTouchFrame = vm::sendTouchFrame,
                                     onUpdateQuality = { vm.setQuality(it) },
                                     onToggleAudioEnabled = { vm.toggleAudioEnabled() },
@@ -599,9 +924,30 @@ class MainActivity : ComponentActivity() {
                                     onRegisterKbmReleaseHook = { vm.registerKbmReleaseHook(it) },
                                     onSurfaceReady = { vm.attachSurface(AppLayer.Fullscreen, it) },
                                     onSurfaceDestroyed = { vm.detachSurface(AppLayer.Fullscreen, it) },
+                                    onFirstRealFrameRendered = { fullscreenFirstFrameSignal += 1 },
+                                    onRegisterHeroExitCapture = { fullscreenExitCapture = it },
+                                    heroTransitionActive = heroState != null,
                                 )
                             }
                         }
+                    }
+
+                    heroState?.let { activeHero ->
+                        HeroZoomOverlay(
+                            hero = activeHero,
+                            liveHubBounds = hubVideoBounds,
+                            getFullscreenFirstFrameSignal = { fullscreenFirstFrameSignal },
+                            getHubFirstFrameSignal = { hubFirstFrameSignal },
+                            onChromeProgress = { heroChromeProgress.floatValue = it },
+                            onCommitEnterFullscreen = { vm.enterFullscreen() },
+                            onRevealHubVideo = { heroHideHubVideo = false },
+                            onFinished = { token ->
+                                if (heroState?.token == token) {
+                                    heroHideHubVideo = false
+                                    heroState = null
+                                }
+                            },
+                        )
                     }
 
                     val incomingAsk = if (state.layer != AppLayer.Devices) {
@@ -735,11 +1081,6 @@ class MainActivity : ComponentActivity() {
                     )
 
                     FileShareTarget(
-                        vm = vm,
-                        darkOverlay = isFullscreenOverlay,
-                    )
-
-                    FileReceiveConsent(
                         vm = vm,
                         darkOverlay = isFullscreenOverlay,
                     )
@@ -1114,7 +1455,14 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private var lastSystemBarSpec: Triple<AppLayer, Boolean, Boolean>? = null
+
     private fun applySystemBars(layer: AppLayer, isDark: Boolean) {
+        val isLandscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+        val spec = Triple(layer, isDark, isLandscape)
+        if (spec == lastSystemBarSpec) return
+        lastSystemBarSpec = spec
+
         val controller = WindowInsetsControllerCompat(window, window.decorView)
         val lightIcons = when (layer) {
             AppLayer.Fullscreen -> false
@@ -1122,8 +1470,6 @@ class MainActivity : ComponentActivity() {
         }
         controller.isAppearanceLightStatusBars = lightIcons
         controller.isAppearanceLightNavigationBars = lightIcons
-
-        val isLandscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
 
         when {
             // Fullscreen on all devices: hide both status & navigation bars

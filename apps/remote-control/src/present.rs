@@ -48,7 +48,7 @@ use crate::{
 pub struct Presenter {
     hwnd: HWND,
     window: crate::window::ViewerWindowHandle,
-    shown: bool,
+    pub(crate) shown: bool,
     swap: IDXGISwapChain1,
     waitable: Option<HANDLE>,
     wait_acquired: bool,
@@ -56,11 +56,42 @@ pub struct Presenter {
     size: (u32, u32),
     /// None once it failed: the video processor draws from then on.
     shader: Option<ToRgb>,
+    liquid_glass: Option<crate::liquid_glass::LiquidGlass>,
+    caption: Option<CaptionTexture>,
     nv12_path: Nv12Path,
     ayuv_uses_vp: bool,
     probe: Option<Nv12Probe>,
     rtv: Option<ID3D11RenderTargetView>,
     vp: Option<Vp>,
+}
+
+struct CaptionTexture {
+    texture: ID3D11Texture2D,
+    size: (u32, u32),
+    version: u64,
+}
+
+impl CaptionTexture {
+    fn copy(slot: &mut Option<Self>, gpu: &Gpu, back: &ID3D11Texture2D, s: &crate::window::CaptionPixels) -> Result<()> {
+        if slot.as_ref().is_none_or(|c| c.size != (s.w, s.h)) {
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: s.w, Height: s.h, Format: DXGI_FORMAT_B8G8R8A8_UNORM, MipLevels: 1, ArraySize: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Usage: D3D11_USAGE_DEFAULT, ..Default::default()
+            };
+            let mut texture = None;
+            unsafe { gpu.device.CreateTexture2D(&desc, None, Some(&mut texture)) }?;
+            *slot = Some(CaptionTexture { texture: texture.context("no caption texture")?, size: (s.w, s.h), version: 0 });
+        }
+        let c = slot.as_mut().expect("created above");
+        unsafe {
+            if c.version != s.version {
+                gpu.ctx.UpdateSubresource(&c.texture, 0, None, s.bgra.as_ptr().cast(), s.w * 4, 0);
+                c.version = s.version;
+            }
+            gpu.ctx.CopySubresourceRegion(back, 0, 0, 0, 0, &c.texture, 0, None);
+        }
+        Ok(())
+    }
 }
 
 type ProbeKey = (u32, u32, (u32, u32), (u32, u32));
@@ -299,8 +330,19 @@ impl Presenter {
                 }
                 None
             };
+            let liquid_glass = if gpu.is_warp {
+                None
+            } else {
+                match crate::liquid_glass::LiquidGlass::new(gpu) {
+                    Ok(lg) => Some(lg),
+                    Err(e) => {
+                        crate::log!("liquid glass shader: {e:#}; using fallback");
+                        None
+                    }
+                }
+            };
             Ok(Presenter { hwnd, window: crate::window::bound_handle().context("renderer window is not bound")?, shown: false, swap, waitable, wait_acquired: false, cur_latency: 1, size,
-                shader, ayuv_uses_vp: false, nv12_path: Nv12Path::Unchecked, probe: None, rtv: None, vp: None })
+                shader, liquid_glass, caption: None, ayuv_uses_vp: false, nv12_path: Nv12Path::Unchecked, probe: None, rtv: None, vp: None })
         }
     }
 
@@ -331,16 +373,44 @@ impl Presenter {
         }
     }
 
+    fn resize_to_client(&mut self) -> Result<bool> {
+        let (w, h) = raw_client_size(self.hwnd);
+        if w <= 0 || h <= 0 { return Ok(false); }
+        let size = (w as u32, h as u32);
+        if size != self.size {
+            self.vp = None;
+            self.rtv = None;
+            unsafe {
+                self.swap.ResizeBuffers(0, size.0, size.1, DXGI_FORMAT_UNKNOWN,
+                    DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT).context("ResizeBuffers")?;
+            }
+            self.size = size;
+        }
+        Ok(true)
+    }
+
+    fn composite(&mut self, gpu: &Gpu, back: &ID3D11Texture2D, top: u32) -> Result<()> {
+        if gpu.is_warp { return Ok(()); }
+        if top > 0 && top <= self.size.1 {
+            let snap = crate::window::current_instance().caption_snapshot.lock().unwrap().clone();
+            if let Some(s) = snap.filter(|s| (s.w, s.h) == (self.size.0, top)) {
+                CaptionTexture::copy(&mut self.caption, gpu, back, &s)?;
+            }
+        }
+        self.overlay_liquid_glass(gpu, back);
+        Ok(())
+    }
+
     /// Replaces the submitted picture, not just its CPU-side cache. Retry on restore/occlusion.
     pub fn blank(&mut self, gpu: &Gpu) -> Result<bool> {
-        if is_minimized(self.hwnd) || !self.wait_ready(0) {
+        if is_minimized(self.hwnd) || !self.resize_to_client()? || !self.wait_ready(0) {
             return Ok(false);
         }
         unsafe {
             let back: ID3D11Texture2D = self.swap.GetBuffer(0)?;
-            let mut target = None;
-            gpu.device.CreateRenderTargetView(&back, None, Some(&mut target))?;
-            gpu.ctx.ClearRenderTargetView(target.as_ref().context("no blanking render target")?, &[0.0, 0.0, 0.0, 1.0]);
+            let target = target_view(gpu, &back, &mut self.rtv)?;
+            gpu.ctx.ClearRenderTargetView(target, &[0.0, 0.0, 0.0, 1.0]);
+            self.composite(gpu, &back, crate::window::video_top_px(self.hwnd) as u32)?;
             self.wait_acquired = false;
             let hr = self.swap.Present(0, DXGI_PRESENT(0));
             hr.ok().context("blank Present")?;
@@ -352,32 +422,11 @@ impl Presenter {
     /// Returns `Ok(None)` when skipped (window minimized, zero-sized, or wait timed out).
     pub fn present(&mut self, gpu: &Gpu, pic: &Picture, stream: (u32, u32)) -> Result<Option<()>> {
         unsafe {
-            if is_minimized(self.hwnd) {
+            if is_minimized(self.hwnd) || !self.resize_to_client()? || !self.wait_ready(100) {
                 return Ok(None);
             }
-            let raw = raw_client_size(self.hwnd);
-            if raw.0 <= 0 || raw.1 <= 0 {
-                return Ok(None);
-            }
-            let now = (raw.0 as u32, raw.1 as u32);
-            if now != self.size {
-                self.vp = None;
-                self.rtv = None;
-                self.swap
-                    .ResizeBuffers(
-                        0,
-                        now.0,
-                        now.1,
-                        DXGI_FORMAT_UNKNOWN,
-                        DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
-                    )
-                    .context("ResizeBuffers")?;
-                self.size = now;
-            }
-            if !self.wait_ready(100) {
-                return Ok(None);
-            }
-            let dest = vp::letterbox(stream, self.size);
+            let top = crate::window::video_top_px(self.hwnd);
+            let dest = crate::window::video_dest(stream, self.size, top);
             let back: ID3D11Texture2D = self.swap.GetBuffer(0)?;
             let ayuv = pic.is_ayuv();
             if (ayuv && self.ayuv_uses_vp) || !self.shade(gpu, pic, stream, &back, dest, ayuv)? {
@@ -395,9 +444,10 @@ impl Presenter {
                 }
                 self.ayuv_uses_vp |= ayuv;
             }
-            if let Err(e) = self.overlay_cursor(gpu, stream, &back, dest) {
+            if let Err(e) = self.overlay_cursor(gpu, stream, &back, dest, top as u32) {
                 crate::log!("cursor overlay: {e:#}");
             }
+            self.composite(gpu, &back, top as u32)?;
             drop(back);
             let own_refresh = self.shown && self.window.own_refresh();
             let want_latency = if own_refresh { 1 } else { 2 };
@@ -411,7 +461,13 @@ impl Presenter {
             let hr = self.swap.Present(u32::from(own_refresh), DXGI_PRESENT(0));
             hr.ok().context("Present")?;
             if hr != windows::Win32::Foundation::S_OK { return Ok(None); }
-            self.shown = true;
+            if !self.shown {
+                self.shown = true;
+                if self.liquid_glass.is_some() {
+                    crate::liquid_glass::set_gpu_ready(self.hwnd, true);
+                    self.window.notify_caption_mode();
+                }
+            }
             Ok(Some(()))
         }
     }
@@ -439,7 +495,7 @@ impl Presenter {
         Ok(true)
     }
 
-    fn overlay_cursor(&mut self, gpu: &Gpu, stream: (u32, u32), back: &ID3D11Texture2D, dest: RECT) -> Result<()> {
+    fn overlay_cursor(&mut self, gpu: &Gpu, stream: (u32, u32), back: &ID3D11Texture2D, dest: RECT, top: u32) -> Result<()> {
         let Some(shader) = self.shader.as_mut() else { return Ok(()); };
         let Some(cur) = crate::window::host_cursor_overlay() else { return Ok(()); };
         let rtv = target_view(gpu, back, &mut self.rtv)?;
@@ -447,7 +503,7 @@ impl Presenter {
             cur.disp_w,
             cur.disp_h,
             stream,
-            self.size,
+            (self.size.0, self.size.1.saturating_sub(top)),
             cur.monitor_wh,
         );
         let hx = cur.hot_x as f32 * tw as f32 / cur.width.max(1) as f32;
@@ -470,6 +526,22 @@ impl Presenter {
         )
     }
 
+    fn overlay_liquid_glass(&mut self, gpu: &Gpu, back: &ID3D11Texture2D) {
+        let Some(lg) = self.liquid_glass.as_mut() else {
+            return;
+        };
+        let rtv = match target_view(gpu, back, &mut self.rtv) {
+            Ok(rtv) => rtv,
+            Err(e) => {
+                crate::log!("liquid glass rtv: {e:#}");
+                return;
+            }
+        };
+        if let Err(e) = lg.draw(gpu, self.hwnd, back, rtv, self.size) {
+            crate::log!("liquid glass draw: {e:#}");
+        }
+    }
+
     /// The window's client area no longer matches the back buffers.
     pub fn resized(&self) -> bool {
         if is_minimized(self.hwnd) {
@@ -482,6 +554,8 @@ impl Presenter {
 
 impl Drop for Presenter {
     fn drop(&mut self) {
+        crate::liquid_glass::remove_presenter(self.hwnd);
+        if self.shown && self.liquid_glass.is_some() { self.window.notify_caption_mode(); }
         if let Some(h) = self.waitable {
             unsafe {
                 let _ = CloseHandle(h);
@@ -493,6 +567,57 @@ impl Drop for Presenter {
 #[cfg(test)]
 mod tests {
     use super::{compare_nv12_probe, Probe};
+
+
+    #[test]
+    fn opaque_caption_is_copied_to_each_backbuffer_and_only_uploaded_on_change() -> anyhow::Result<()> {
+        use super::*;
+        use crate::gdi::{Canvas, rect, rgb};
+        use windows::Win32::Graphics::Direct3D11::D3D11_SUBRESOURCE_DATA;
+
+        // The DIB is wider than its logical area: the padding must not become row 2.
+        let mut c = Canvas::offscreen(4, 2, rgb(0x102030));
+        c.fill(&rect(0, 1, 2, 2), rgb(0x405060));
+        c.size.right = 2;
+        let mut s = crate::window::CaptionPixels { version: 1, w: 2, h: 2, bgra: Vec::new() };
+        assert!(c.copy_bgrx_opaque(&mut s.bgra));
+        assert_eq!(s.bgra, [[0x30,0x20,0x10,0xff]; 2].concat().into_iter()
+            .chain([[0x60,0x50,0x40,0xff]; 2].concat()).collect::<Vec<_>>());
+
+        // Offscreen WARP supplies an actual D3D11 device; no viewer or remote session.
+        let gpu = Gpu::warp()?;
+        let mut desc = D3D11_TEXTURE2D_DESC {
+            Width: 2, Height: 3, MipLevels: 1, ArraySize: 1, Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Usage: D3D11_USAGE_DEFAULT, ..Default::default()
+        };
+        let bg = [0x99000042u32; 6];
+        let init = D3D11_SUBRESOURCE_DATA { pSysMem: bg.as_ptr().cast(), SysMemPitch: 8, ..Default::default() };
+        let mut back = None;
+        unsafe { gpu.device.CreateTexture2D(&desc, Some(&init), Some(&mut back)) }?;
+        let back = back.unwrap();
+        desc.Usage = D3D11_USAGE_STAGING;
+        desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+        let mut read = None;
+        unsafe { gpu.device.CreateTexture2D(&desc, None, Some(&mut read)) }?;
+        let read = read.unwrap();
+        let mut cache = None;
+        for (version, expected) in [(1, [0xff102030, 0xff405060]), (1, [0xff102030, 0xff405060]), (2, [u32::MAX; 2])] {
+            s.version = version;
+            unsafe { gpu.ctx.UpdateSubresource(&back, 0, None, bg.as_ptr().cast(), 8, 0); }
+            CaptionTexture::copy(&mut cache, &gpu, &back, &s)?;
+            let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+            unsafe {
+                gpu.ctx.CopyResource(&read, &back);
+                gpu.ctx.Map(&read, 0, D3D11_MAP_READ, 0, Some(&mut m))?;
+                let rows: Vec<[u32; 2]> = (0..3).map(|y| m.pData.cast::<u8>()
+                    .add(y * m.RowPitch as usize).cast::<[u32; 2]>().read_unaligned()).collect();
+                gpu.ctx.Unmap(&read, 0);
+                assert_eq!(rows, [[expected[0]; 2], [expected[1]; 2], [bg[0]; 2]]);
+            }
+            s.bgra.fill(0xff); // Same version must reuse its GPU pixels on the next buffer.
+        }
+        Ok(())
+    }
 
     #[test]
     fn nv12_probe_tolerates_rounding_and_ignores_alpha() {

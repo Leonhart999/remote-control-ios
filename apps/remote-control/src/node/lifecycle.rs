@@ -402,8 +402,6 @@ impl Node {
         tokio::spawn(v6_loop(sh.clone(), v6_wake.clone()));
         tokio::spawn(resume_loop(sh.clone(), v6_wake));
         let node = Node { sh };
-        #[cfg(feature = "desktop")]
-        node.load_file_offers();
         Ok(node)
     }
 

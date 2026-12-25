@@ -1,7 +1,7 @@
 package com.rc.android.ui
 
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Typography
@@ -12,8 +12,11 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.staticCompositionLocalOf
+import com.rc.android.model.DEFAULT_GLASS_BLUR
 import com.rc.android.model.DEFAULT_GLASS_TRANSLUCENCY
+import com.rc.android.model.GLASS_SCALE_BASELINE
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -118,7 +121,7 @@ val DarkRcPalette = RcColorPalette(
     askGradA = Color(0x3DFFBA40),
     askGradB = Color(0x1CFFAA32),
     askGradC = Color(0x08FFA028),
-    dockBg = Color(0xBA24252E),
+    dockBg = Color(0x781A1C26),
     dockBorder = Color(0x33FFFFFF),
     dockSpecularTop = Color(0x42FFFFFF),
     dockSep = Color(0x29FFFFFF),
@@ -128,10 +131,10 @@ val DarkRcPalette = RcColorPalette(
     segThumbBorder = Color(0x2EFFFFFF),
     segThumbShadow = Color(0x47000000),
     chipBorder = Color(0x26FFFFFF),
-    sheetBg = Color(0xE61C1D24),
+    sheetBg = Color(0xB8161822),
     sheetBorder = Color(0x2EFFFFFF),
     sheetBackdrop = Color(0x8F000000),
-    popBg = Color(0xEB202129),
+    popBg = Color(0xC21A1C26),
     popBorder = Color(0x33FFFFFF),
 )
 
@@ -174,7 +177,7 @@ val LightRcPalette = RcColorPalette(
     askGradA = Color(0x3DFFB020),
     askGradB = Color(0x1AFFB028),
     askGradC = Color(0x08FFB028),
-    dockBg = Color(0xDBFFFFFF),
+    dockBg = Color(0xA6FFFFFF),
     dockBorder = Color(0x20000000),
     dockSpecularTop = Color(0xFFFFFFFF),
     dockSep = Color(0x1A000000),
@@ -184,10 +187,10 @@ val LightRcPalette = RcColorPalette(
     segThumbBorder = Color(0x59FFFFFF),
     segThumbShadow = Color(0x28000000),
     chipBorder = Color(0x1A000000),
-    sheetBg = Color(0xEBFAFBFE),
+    sheetBg = Color(0xCCFAFBFE),
     sheetBorder = Color(0xA6FFFFFF),
     sheetBackdrop = Color(0x42121622),
-    popBg = Color(0xF2FFFFFF),
+    popBg = Color(0xD4FFFFFF),
     popBorder = Color(0xB8FFFFFF),
 )
 
@@ -205,97 +208,87 @@ object RcThemeColors {
  */
 @Composable
 fun AmbientWallpaperBackground(modifier: Modifier = Modifier) {
-    val c = RcThemeColors.current
-    Canvas(modifier = modifier.fillMaxSize()) {
-        val w = size.width
-        val h = size.height
-        if (w <= 0f || h <= 0f) return@Canvas
-        val diag = maxOf(w, h)
-        if (c.isDark) {
-            drawRect(
-                brush = Brush.verticalGradient(
-                    0.0f to Color(0xFF040711),
-                    0.5f to Color(0xFF060A16),
-                    1.0f to Color(0xFF05060C),
-                ),
-            )
-            // Soft aurora green-cyan top-left band
-            drawRect(
-                brush = Brush.radialGradient(
-                    0.0f to Color(0x3018C996),
-                    0.55f to Color(0x120B7BB5),
-                    1.0f to Color.Transparent,
-                    center = Offset(w * 0.20f, h * 0.24f),
-                    radius = diag * 0.65f,
-                ),
-            )
-            // Soft cyan-indigo upper-right glow
-            drawRect(
-                brush = Brush.radialGradient(
-                    0.0f to Color(0x28009CE6),
-                    0.6f to Color(0x1055359E),
-                    1.0f to Color.Transparent,
-                    center = Offset(w * 0.84f, h * 0.20f),
-                    radius = diag * 0.62f,
-                ),
-            )
-            // Subtle deep violet base glow
-            drawRect(
-                brush = Brush.radialGradient(
-                    0.0f to Color(0x2932155A),
-                    0.7f to Color.Transparent,
-                    center = Offset(w * 0.55f, h * 0.92f),
-                    radius = diag * 0.60f,
-                ),
-            )
-        } else {
-            // Desaturated morning sky -> neutral mist -> warm sunrise horizon
-            drawRect(
-                brush = Brush.verticalGradient(
-                    0.0f to Color(0xFFE7EDF5),
-                    0.52f to Color(0xFFF0F2F6),
-                    1.0f to Color(0xFFF3EEE9),
-                ),
-            )
-            // Upper-right soft sky blue mist
-            drawRect(
-                brush = Brush.radialGradient(
-                    0.0f to Color(0x5CA9C6E8),
-                    0.65f to Color(0x1CA9C6E8),
-                    1.0f to Color.Transparent,
-                    center = Offset(w * 0.82f, h * 0.16f),
-                    radius = diag * 0.68f,
-                ),
-            )
-            // Upper-left cool pale mist
-            drawRect(
-                brush = Brush.radialGradient(
-                    0.0f to Color(0x47CDDBEA),
-                    0.65f to Color.Transparent,
-                    center = Offset(w * 0.16f, h * 0.22f),
-                    radius = diag * 0.54f,
-                ),
-            )
-            // Lower-left warm sunrise tint
-            drawRect(
-                brush = Brush.radialGradient(
-                    0.0f to Color(0x4AF1C9A3),
-                    0.68f to Color.Transparent,
-                    center = Offset(w * 0.22f, h * 0.86f),
-                    radius = diag * 0.66f,
-                ),
-            )
-            // Lower-right soft champagne glow
-            drawRect(
-                brush = Brush.radialGradient(
-                    0.0f to Color(0x3CF4DCC2),
-                    0.7f to Color.Transparent,
-                    center = Offset(w * 0.84f, h * 0.88f),
-                    radius = diag * 0.52f,
-                ),
-            )
-        }
-    }
+    val isDark = RcThemeColors.current.isDark
+    Box(
+        modifier = modifier
+            .fillMaxSize()
+            .drawWithCache {
+                val w = size.width
+                val h = size.height
+                if (w <= 0f || h <= 0f) {
+                    onDrawBehind {}
+                } else {
+                    val diag = maxOf(w, h)
+                    val brushes = if (isDark) {
+                        listOf(
+                            Brush.verticalGradient(
+                                0.0f to Color(0xFF040711),
+                                0.5f to Color(0xFF060A16),
+                                1.0f to Color(0xFF05060C),
+                            ),
+                            Brush.radialGradient(
+                                0.0f to Color(0x3018C996),
+                                0.55f to Color(0x120B7BB5),
+                                1.0f to Color.Transparent,
+                                center = Offset(w * 0.20f, h * 0.24f),
+                                radius = diag * 0.65f,
+                            ),
+                            Brush.radialGradient(
+                                0.0f to Color(0x28009CE6),
+                                0.6f to Color(0x1055359E),
+                                1.0f to Color.Transparent,
+                                center = Offset(w * 0.84f, h * 0.20f),
+                                radius = diag * 0.62f,
+                            ),
+                            Brush.radialGradient(
+                                0.0f to Color(0x2932155A),
+                                0.7f to Color.Transparent,
+                                center = Offset(w * 0.55f, h * 0.92f),
+                                radius = diag * 0.60f,
+                            ),
+                        )
+                    } else {
+                        listOf(
+                            Brush.verticalGradient(
+                                0.0f to Color(0xFFE7EDF5),
+                                0.52f to Color(0xFFF0F2F6),
+                                1.0f to Color(0xFFF3EEE9),
+                            ),
+                            Brush.radialGradient(
+                                0.0f to Color(0x5CA9C6E8),
+                                0.65f to Color(0x1CA9C6E8),
+                                1.0f to Color.Transparent,
+                                center = Offset(w * 0.82f, h * 0.16f),
+                                radius = diag * 0.68f,
+                            ),
+                            Brush.radialGradient(
+                                0.0f to Color(0x47CDDBEA),
+                                0.65f to Color.Transparent,
+                                center = Offset(w * 0.16f, h * 0.22f),
+                                radius = diag * 0.54f,
+                            ),
+                            Brush.radialGradient(
+                                0.0f to Color(0x4AF1C9A3),
+                                0.68f to Color.Transparent,
+                                center = Offset(w * 0.22f, h * 0.86f),
+                                radius = diag * 0.66f,
+                            ),
+                            Brush.radialGradient(
+                                0.0f to Color(0x3CF4DCC2),
+                                0.7f to Color.Transparent,
+                                center = Offset(w * 0.84f, h * 0.88f),
+                                radius = diag * 0.52f,
+                            ),
+                        )
+                    }
+                    onDrawBehind {
+                        for (brush in brushes) {
+                            drawRect(brush = brush)
+                        }
+                    }
+                }
+            },
+    )
 }
 
 private val RcTypography = Typography(
@@ -322,7 +315,7 @@ private val RcTypography = Typography(
 
 private fun RcColorPalette.withGlassTranslucency(translucency: Int): RcColorPalette {
     val t = translucency.coerceIn(0, 100)
-    if (t == DEFAULT_GLASS_TRANSLUCENCY) return this
+    if (t == GLASS_SCALE_BASELINE) return this
     return if (isDark) {
         copy(
             // White-tint surfaces on obsidian stay subtle so light text keeps high contrast.
@@ -336,13 +329,13 @@ private fun RcColorPalette.withGlassTranslucency(translucency: Int): RcColorPale
         )
     } else {
         copy(
-            bgGrouped = bgGrouped.withGlassTranslucency(t, maxAlpha = 0.96f, minFactor = 0.45f, maxFactor = 1.25f),
-            bgGroupedMuted = bgGroupedMuted.withGlassTranslucency(t, maxAlpha = 0.72f, minFactor = 0.45f, maxFactor = 1.30f),
-            navBtnBg = navBtnBg.withGlassTranslucency(t, maxAlpha = 0.96f, minFactor = 0.45f, maxFactor = 1.25f),
-            navStuck = navStuck.withGlassTranslucency(t, maxAlpha = 0.96f, minFactor = 0.45f, maxFactor = 1.25f),
-            dockBg = dockBg.withGlassTranslucency(t, maxAlpha = 0.96f, minFactor = 0.45f, maxFactor = 1.25f),
-            sheetBg = sheetBg.withGlassTranslucency(t, maxAlpha = 0.98f, minFactor = 0.55f, maxFactor = 1.15f),
-            popBg = popBg.withGlassTranslucency(t, maxAlpha = 0.98f, minFactor = 0.55f, maxFactor = 1.15f),
+            bgGrouped = bgGrouped.withGlassTranslucency(t, maxAlpha = 0.96f, minFactor = 0.36f, maxFactor = 1.25f),
+            bgGroupedMuted = bgGroupedMuted.withGlassTranslucency(t, maxAlpha = 0.72f, minFactor = 0.36f, maxFactor = 1.30f),
+            navBtnBg = navBtnBg.withGlassTranslucency(t, maxAlpha = 0.96f, minFactor = 0.36f, maxFactor = 1.25f),
+            navStuck = navStuck.withGlassTranslucency(t, maxAlpha = 0.96f, minFactor = 0.36f, maxFactor = 1.25f),
+            dockBg = dockBg.withGlassTranslucency(t, maxAlpha = 1.0f, minFactor = 0.34f, maxFactor = 1.25f),
+            sheetBg = sheetBg.withGlassTranslucency(t, maxAlpha = 1.0f, minFactor = 0.42f, maxFactor = 1.15f),
+            popBg = popBg.withGlassTranslucency(t, maxAlpha = 1.0f, minFactor = 0.42f, maxFactor = 1.15f),
         )
     }
 }
@@ -351,45 +344,50 @@ private fun RcColorPalette.withGlassTranslucency(translucency: Int): RcColorPale
 fun RcTheme(
     darkTheme: Boolean = isSystemInDarkTheme(),
     glassTranslucency: Int = DEFAULT_GLASS_TRANSLUCENCY,
+    glassBlur: Int = DEFAULT_GLASS_BLUR,
     strings: RcStrings = ZhRcStrings,
     content: @Composable () -> Unit,
 ) {
     val clampedTranslucency = glassTranslucency.coerceIn(0, 100)
+    val clampedBlur = glassBlur.coerceIn(0, 100)
     val basePalette = if (darkTheme) DarkRcPalette else LightRcPalette
     val palette = remember(basePalette, clampedTranslucency) {
         basePalette.withGlassTranslucency(clampedTranslucency)
     }
-    val colorScheme = if (darkTheme) {
-        darkColorScheme(
-            primary = palette.accent,
-            onPrimary = palette.onPrimary,
-            background = palette.bg,
-            onBackground = palette.label,
-            surface = palette.bgGrouped,
-            onSurface = palette.label,
-            surfaceVariant = palette.bgCard,
-            onSurfaceVariant = palette.label2,
-            outline = palette.separator,
-            error = palette.red,
-        )
-    } else {
-        lightColorScheme(
-            primary = palette.accent,
-            onPrimary = palette.onPrimary,
-            background = palette.bg,
-            onBackground = palette.label,
-            surface = palette.bgGrouped,
-            onSurface = palette.label,
-            surfaceVariant = palette.bgCard,
-            onSurfaceVariant = palette.label2,
-            outline = palette.separator,
-            error = palette.red,
-        )
+    val colorScheme = remember(palette) {
+        if (palette.isDark) {
+            darkColorScheme(
+                primary = palette.accent,
+                onPrimary = palette.onPrimary,
+                background = palette.bg,
+                onBackground = palette.label,
+                surface = palette.bgGrouped,
+                onSurface = palette.label,
+                surfaceVariant = palette.bgCard,
+                onSurfaceVariant = palette.label2,
+                outline = palette.separator,
+                error = palette.red,
+            )
+        } else {
+            lightColorScheme(
+                primary = palette.accent,
+                onPrimary = palette.onPrimary,
+                background = palette.bg,
+                onBackground = palette.label,
+                surface = palette.bgGrouped,
+                onSurface = palette.label,
+                surfaceVariant = palette.bgCard,
+                onSurfaceVariant = palette.label2,
+                outline = palette.separator,
+                error = palette.red,
+            )
+        }
     }
 
     CompositionLocalProvider(
         LocalRcColors provides palette,
         LocalGlassTranslucency provides clampedTranslucency,
+        LocalGlassBlur provides clampedBlur,
         LocalRcStrings provides strings,
     ) {
         MaterialTheme(

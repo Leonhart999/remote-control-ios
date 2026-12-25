@@ -23,7 +23,6 @@ use crate::{
     keys::{self, KeyRouter, Mods, Route},
     log,
     proto::Msg,
-    vp::letterbox,
 };
 
 use super::{
@@ -424,6 +423,7 @@ pub(super) fn mouse_down_outside_picture(pic: HWND) -> bool {
         if GetWindowRect(pic, &mut r).is_err() || GetCursorPos(&mut p).is_err() {
             return false;
         }
+        r.top += super::video_top_px(pic);
         !PtInRect(&r, p).as_bool()
     }
 }
@@ -431,7 +431,7 @@ pub(super) fn mouse_down_outside_picture(pic: HWND) -> bool {
 /// Whether the point is outside the client area: the pointer has left the
 /// picture (as it does while the drag it started is captured).
 pub(super) fn outside(x: i32, y: i32, c: RECT) -> bool {
-    x < 0 || y < 0 || x >= c.right || y >= c.bottom
+    x < c.left || y < c.top || x >= c.right || y >= c.bottom
 }
 
 /// Window position to stream position (0..=65535), clamped to the picture, and
@@ -446,7 +446,8 @@ pub(super) fn to_stream(hwnd: HWND, lparam: LPARAM) -> Option<(u16, u16, bool)> 
     unsafe {
         let _ = GetClientRect(hwnd, &mut c);
     }
-    let r = letterbox(stream, (c.right.max(1) as u32, c.bottom.max(1) as u32));
+    c.top = super::video_top_px(hwnd);
+    let r = super::video_dest(stream, (c.right.max(1) as u32, c.bottom.max(1) as u32), c.top);
     let norm = |v: i32, a: i32, b: i32| -> u16 {
         let span = (b - a - 1).max(1) as i64;
         ((v - a).clamp(0, span as i32) as i64 * 65535 / span) as u16
@@ -992,6 +993,10 @@ mod tests {
         assert!(outside(800, 300, c), "the client area ends before its width");
         assert!(outside(300, 600, c));
         assert!(outside(-1, 300, c));
+        let embedded = RECT { top: 43, ..c };
+        assert!(outside(400, 42, embedded));
+        assert!(!outside(400, 43, embedded));
+        assert_eq!(super::super::video_dest((800, 557), (800, 600), 43), embedded);
     }
 
     #[test]

@@ -170,6 +170,14 @@ fn wake_host_cursor(win: &super::WindowInstance) {
     }
 }
 
+/// Wakes the viewer's decode/present loop so overlays (e.g. Liquid Glass) re-present immediately.
+pub fn wake_present() {
+    let win = crate::window::current_instance();
+    if let Some(cb) = win.cursor.host_cursor_state.wake.lock().unwrap().clone() {
+        cb();
+    }
+}
+
 pub fn set_host_cursor(pos: Option<(u16, u16)>) {
     let win = crate::window::current_instance();
     let changed = {
@@ -336,7 +344,7 @@ fn picture_client_size(pic: HWND) -> (u32, u32) {
             let _ = GetClientRect(pic, &mut pic_rect);
         }
     }
-    (pic_rect.right.max(1) as u32, pic_rect.bottom.max(1) as u32)
+    (pic_rect.right.max(1) as u32, (pic_rect.bottom - super::video_top_px(pic)).max(1) as u32)
 }
 
 fn cursor_y_in_picture(pic: HWND) -> Option<i32> {

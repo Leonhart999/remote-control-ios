@@ -90,6 +90,30 @@ pub(super) unsafe extern "system" fn picture_proc(hwnd: HWND, msg: u32, wparam: 
     crate::window::dispatch_ui(hwnd, msg, wparam, lparam, picture_proc_message)
 }
 
+unsafe fn handle_drop_files(wparam: WPARAM) {
+    use std::{ffi::OsString, os::windows::ffi::OsStringExt, path::PathBuf};
+    use windows::Win32::UI::Shell::{DragFinish, DragQueryFileW, HDROP};
+
+    let hdrop = HDROP(wparam.0 as *mut _);
+    let count = unsafe { DragQueryFileW(hdrop, u32::MAX, None) };
+    let mut paths = Vec::with_capacity(count as usize);
+    for i in 0..count {
+        let len = unsafe { DragQueryFileW(hdrop, i, None) } as usize;
+        if len == 0 {
+            continue;
+        }
+        let mut buf = vec![0u16; len + 1];
+        let copied = unsafe { DragQueryFileW(hdrop, i, Some(&mut buf)) } as usize;
+        if copied > 0 {
+            paths.push(PathBuf::from(OsString::from_wide(&buf[..copied])));
+        }
+    }
+    unsafe { DragFinish(hdrop); }
+    if !paths.is_empty() {
+        crate::toolbar::send_files(paths);
+    }
+}
+
 unsafe fn picture_proc_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let win = crate::window::current_instance();
     let native_ctx = crate::window::ui_ctx();
@@ -121,6 +145,17 @@ unsafe fn picture_proc_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
         }
     }
     match msg {
+        WM_NCHITTEST => {
+            let mut p = POINT { x: lparam.0 as i16 as i32, y: (lparam.0 >> 16) as i16 as i32 };
+            if unsafe { ScreenToClient(hwnd, &mut p) }.as_bool() && (0..super::video_top_px(hwnd)).contains(&p.y) {
+                return LRESULT(HTTRANSPARENT as isize);
+            }
+            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+        }
+        windows::Win32::UI::WindowsAndMessaging::WM_DROPFILES => {
+            unsafe { handle_drop_files(wparam) };
+            return LRESULT(0);
+        }
         WM_INPUT => {
             game_mouse::raw(lparam);
             return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
@@ -171,6 +206,11 @@ unsafe fn picture_proc_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             }
         }
         WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
+            let top = super::video_top_px(hwnd);
+            if top > 0 {
+                let mut p = POINT { x: lparam.0 as i16 as i32, y: (lparam.0 >> 16) as i16 as i32 };
+                if unsafe { ScreenToClient(hwnd, &mut p) }.as_bool() && p.y < top { return LRESULT(0); }
+            }
             if active() && !crate::toolbar::has_modal_popup() && !crate::toolbar::has_popup() {
                 let delta = ((wparam.0 >> 16) & 0xffff) as u16 as i16;
                 send(Msg::Wheel { delta, horizontal: msg == WM_MOUSEHWHEEL });
@@ -335,7 +375,17 @@ fn hit_test(hwnd: HWND, lparam: LPARAM) -> LRESULT {
     }
 }
 
-pub(super) fn invalidate_caption(hwnd: HWND) {
+pub(crate) fn invalidate_caption(hwnd: HWND) {
+    let win = super::current_instance();
+    if win.embedded_caption.load(Ordering::Acquire) {
+        if crate::toolbar::publish_caption(hwnd) { return; }
+        // No readable DIB: retain native caption controls, not invisible hit targets.
+        win.embedded_caption.store(false, Ordering::Release);
+        *win.caption_snapshot.lock().unwrap() = None;
+        place_picture(hwnd);
+        crate::toolbar::refresh();
+        super::wake_present();
+    }
     let mut c = RECT::default();
     unsafe {
         let _ = GetClientRect(hwnd, &mut c);
@@ -355,8 +405,31 @@ unsafe fn wndproc_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) 
         return r;
     }
     match msg {
+        windows::Win32::UI::WindowsAndMessaging::WM_DROPFILES => {
+            unsafe { handle_drop_files(wparam) };
+            return LRESULT(0);
+        }
         WM_NCCALCSIZE if wparam.0 != 0 => return calc_size(hwnd, wparam, lparam),
         WM_NCHITTEST => return hit_test(hwnd, lparam),
+        super::WM_APP_CAPTION_MODE => {
+            let ready = crate::liquid_glass::is_gpu_ready(picture());
+            #[cfg(feature = "preview")]
+            let ready = ready && !win.preview_mode.load(Ordering::Relaxed);
+            if win.embedded_caption.swap(ready, Ordering::AcqRel) != ready {
+                place_picture(hwnd);
+                if !ready {
+                    *win.caption_snapshot.lock().unwrap() = None;
+                }
+                invalidate_caption(hwnd);
+                crate::toolbar::refresh();
+                super::wake_present();
+            }
+        }
+        WM_PAINT if win.embedded_caption.load(Ordering::Acquire) => unsafe {
+            let mut ps = PAINTSTRUCT::default();
+            let _ = BeginPaint(hwnd, &mut ps);
+            let _ = EndPaint(hwnd, &ps);
+        },
         WM_PAINT => crate::toolbar::paint_caption(hwnd),
         WM_ERASEBKGND => return LRESULT(1),
         WM_CHAR => {
@@ -397,8 +470,8 @@ unsafe fn wndproc_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) 
                 set_focused(true);
                 refresh_cursor(picture());
                 game_mouse::sync_lock_notice();
+                invalidate_caption(hwnd);
             }
-            invalidate_caption(hwnd);
             return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
         }
         WM_ACTIVATEAPP => {

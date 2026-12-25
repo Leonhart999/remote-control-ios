@@ -30,7 +30,7 @@ final class RcBridge {
         }
         cb.on_file_pending = { ctx, json in
             let value = RcBridge.str(json)
-            RcBridge.main(ctx) { FileTransfers.shared.receiveOffer(value, model: $0) }
+            RcBridge.main(ctx) { FileTransfers.shared.receivePending(value, model: $0) }
         }
         cb.on_file_transfers_updated = { ctx, json in
             let value = RcBridge.str(json)
@@ -182,11 +182,10 @@ final class RcBridge {
     func setLocalSubnets(_ csv: String) { rc_set_local_subnets(csv) }
     func setDeviceName(_ name: String) { rc_set_device_name(name) }
     func setLanguage(_ lang: String) { rc_set_language(lang) }
-    func acceptFiles(_ json: String) -> Bool { rc_accept_files(json) }
-    func declineFiles(_ json: String) -> Bool { rc_decline_files(json) }
     func sendFiles(_ json: String) -> Bool { rc_send_files(json) }
     func sendText(_ json: String) -> Bool { rc_engine_send_text(json) }
-    func pullFiles(_ json: String) -> Bool { rc_pull_files(json) }
+    func cancelFileTransfer(_ json: String) -> Bool { rc_cancel_file_transfer(json) }
+    func retryFileTransfer(_ json: String) -> Bool { rc_retry_file_transfer(json) }
     func setSelfForm(_ form: Int) { rc_set_self_form(Int32(clamping: form)) }
     func renameDevice(id: String, alias: String) { rc_rename_device(id, alias) }
     func triggerScan() { rc_trigger_scan() }

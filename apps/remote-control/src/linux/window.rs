@@ -3210,6 +3210,10 @@ impl ApplicationHandler<WinCmd> for ViewerApp {
                     v.window.request_redraw();
                 }
             }
+            WindowEvent::DroppedFile(ref path) => {
+                crate::toolbar::send_files(vec![path.clone()]);
+                v.window.request_redraw();
+            }
             other => {
                 if v.egui_state.on_window_event(&v.window, &other).repaint {
                     v.window.request_redraw();

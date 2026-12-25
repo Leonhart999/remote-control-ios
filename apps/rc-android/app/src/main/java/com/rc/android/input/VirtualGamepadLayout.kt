@@ -292,16 +292,22 @@ object VirtualGamepadLayoutStore {
     private const val KEY_LANDSCAPE = "layout_landscape_v1"
     private const val KEY_RUMBLE_STRENGTH = "rumble_strength_v1"
 
+    private val parsedLayouts = mutableMapOf<String, Pair<String?, VirtualGamepadLayoutConfig>>()
+
     private fun normalizedRumbleStrength(value: Float): Float =
         if (value.isFinite()) value.coerceIn(0f, 1f) else VirtualGamepadLayoutConfig.DEFAULT_RUMBLE_STRENGTH
 
     fun load(context: Context, compact: Boolean): VirtualGamepadLayoutConfig {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val key = if (compact) KEY_PORTRAIT else KEY_LANDSCAPE
-        val parsed = VirtualGamepadLayoutConfig.fromJson(prefs.getString(key, null), compact)
+        val raw = prefs.getString(key, null)
+        val cached = parsedLayouts[key]
+        val parsed = if (cached != null && cached.first == raw) cached.second else {
+            VirtualGamepadLayoutConfig.fromJson(raw, compact).also { parsedLayouts[key] = raw to it }
+        }
         val sharedRumble = normalizedRumbleStrength(prefs.getFloat(KEY_RUMBLE_STRENGTH, parsed.rumbleStrength))
         VirtualGamepadHaptics.setRumbleStrength(sharedRumble)
-        return parsed.copy(rumbleStrength = sharedRumble)
+        return if (sharedRumble == parsed.rumbleStrength) parsed else parsed.copy(rumbleStrength = sharedRumble)
     }
 
     fun save(context: Context, compact: Boolean, config: VirtualGamepadLayoutConfig) {

@@ -1,15 +1,18 @@
 package com.rc.android.ui
 
+import android.app.Activity
+import android.app.DownloadManager
 import android.content.ActivityNotFoundException
+import android.content.Context
 import android.content.Intent
 import android.content.res.Configuration
 import android.net.Uri
+import android.os.Environment
+import android.provider.DocumentsContract
 import android.provider.Settings
-import android.text.format.Formatter
+import java.io.File
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
@@ -51,10 +54,10 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.InsertDriveFile
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.TextFields
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -93,6 +96,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.rc.android.model.DeviceItem
+import com.rc.android.state.FileTransferSnapshot
 import com.rc.android.state.RcViewModel
 import com.rc.android.state.ReceivedText
 import com.rc.android.state.fileMime
@@ -454,211 +458,291 @@ internal fun BoxScope.TextPreviewSheet(
     }
 }
 
-@Composable
-internal fun BoxScope.FileReceiveConsent(
-    vm: RcViewModel,
-    darkOverlay: Boolean = false,
+internal fun openTransferDirectory(
+    ctx: Context,
+    s: RcStrings,
+    onError: (String) -> Unit,
 ) {
-    val c = RcThemeColors.current
-    val s = RcL10n.current
-    val ctx = LocalContext.current
-    val palette = if (darkOverlay) DarkRcPalette else c
-    val pending by vm.pendingFiles.collectAsState()
-    val busy by vm.receivingFiles.collectAsState()
-    val activeEntry = pending.entries.firstOrNull { it.value.confirm && it.key !in busy }
-    val activeDevice = activeEntry?.let { (peer, _) ->
-        vm.devices.collectAsState().value.firstOrNull { it.id == peer && it.isOnline }
+    runCatching {
+        File(
+            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+            "RemoteControl",
+        ).mkdirs()
     }
-    val open = activeEntry != null && activeDevice != null
-
-    val declineActive: () -> Unit = {
-        activeEntry?.let { (peer, offer) -> vm.declineFiles(peer, offer) }
-    }
-
-    BackHandler(enabled = open) {
-        declineActive()
-    }
-
-    LaunchedEffect(activeEntry?.key, activeEntry?.value?.batch, open) {
-        if (open) {
-            delay(30_000)
-            declineActive()
+    val newTaskFlag = if (ctx is Activity) 0 else Intent.FLAG_ACTIVITY_NEW_TASK
+    val candidates = listOf(
+        Intent(Intent.ACTION_VIEW).apply {
+            val uri = DocumentsContract.buildDocumentUri(
+                "com.android.externalstorage.documents",
+                "primary:Download/RemoteControl",
+            )
+            setDataAndType(uri, DocumentsContract.Document.MIME_TYPE_DIR)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or newTaskFlag)
+        },
+        Intent(Intent.ACTION_VIEW).apply {
+            val uri = DocumentsContract.buildDocumentUri(
+                "com.android.externalstorage.documents",
+                "primary:Download",
+            )
+            setDataAndType(uri, DocumentsContract.Document.MIME_TYPE_DIR)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or newTaskFlag)
+        },
+        Intent(DownloadManager.ACTION_VIEW_DOWNLOADS).apply {
+            if (newTaskFlag != 0) addFlags(newTaskFlag)
+        },
+    )
+    for (intent in candidates) {
+        try {
+            ctx.startActivity(intent)
+            return
+        } catch (_: ActivityNotFoundException) {
+            // Try next fallback.
+        } catch (_: SecurityException) {
+            // Try next fallback.
         }
     }
+    onError(s.fileOpenDirFailed)
+}
 
-    AnimatedVisibility(
-        visible = open,
-        enter = fadeIn(tween(180)),
-        exit = fadeOut(tween(150)),
-        modifier = Modifier.fillMaxSize(),
-    ) {
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(if (darkOverlay) Color(0x8F000000) else c.sheetBackdrop)
-                .clickable(
-                    interactionSource = remember { MutableInteractionSource() },
-                    indication = null,
-                    onClick = declineActive,
-                ),
-        )
-    }
+@Composable
+internal fun HubFileTransferStrip(
+    transfers: List<FileTransferSnapshot>,
+    onCancel: (String) -> Unit,
+    onRetry: (String) -> Unit,
+    onDismiss: (String) -> Unit,
+    onClearFinished: () -> Unit,
+    onOpenDir: (() -> Unit)? = null,
+    modifier: Modifier = Modifier,
+) {
+    if (transfers.isEmpty()) return
+    val c = RcThemeColors.current
+    val s = RcL10n.current
+    val shape = RoundedCornerShape(13.dp)
+    val bgColor = if (c.isDark) Color(0x0DFFFFFF) else Color(0x6BFFFFFF)
+    val borderColor = if (c.isDark) Color(0x1AFFFFFF) else Color(0x14000000)
+    val dividerColor = if (c.isDark) Color(0x12FFFFFF) else Color(0x10000000)
+    val primaryInk = if (c.isDark) Color(0xCCFFFFFF) else Color(0xCC1D1D1F)
+    val secondaryInk = if (c.isDark) Color(0x88FFFFFF) else Color(0x883C3C43)
+    val finishedCount = remember(transfers) { transfers.count { it.isTerminal } }
 
-    AnimatedVisibility(
-        visible = open,
-        enter = fadeIn(tween(180)) + scaleIn(
-            initialScale = 0.94f,
-            animationSpec = spring(
-                dampingRatio = Spring.DampingRatioNoBouncy,
-                stiffness = Spring.StiffnessMediumLow,
-            ),
-        ),
-        exit = fadeOut(tween(140)) + scaleOut(targetScale = 0.96f, animationSpec = tween(140)),
-        modifier = Modifier
-            .align(Alignment.Center)
-            .statusBarsPadding()
-            .navigationBarsPadding()
-            .padding(horizontal = 18.dp, vertical = 16.dp),
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(bgColor)
+            .border(width = 0.5.dp, color = borderColor, shape = shape),
     ) {
-        val entry = activeEntry ?: return@AnimatedVisibility
-        val device = activeDevice ?: return@AnimatedVisibility
-        val (peer, offer) = entry
-        val progress = remember(peer, offer.batch) { Animatable(1f) }
-        LaunchedEffect(peer, offer.batch) {
-            progress.snapTo(1f)
-            progress.animateTo(
-                targetValue = 0f,
-                animationSpec = tween(durationMillis = 30_000, easing = LinearEasing),
+        if (finishedCount >= 2) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text = if (s.isEn) "${transfers.size} transfers" else "${transfers.size} 项传输",
+                    color = secondaryInk,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                )
+                Text(
+                    text = if (s.isEn) "Clear" else "清空",
+                    color = primaryInk,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .liquidPress(pressedScale = 0.92f, onClick = onClearFinished)
+                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(0.5.dp)
+                    .background(dividerColor),
             )
         }
 
-        CompositionLocalProvider(LocalRcColors provides palette) {
-            GlassModalSurface(
-                cornerRadius = 24.dp,
-                darkOverlay = darkOverlay,
-                elevation = 24.dp,
-                modifier = Modifier
-                    .widthIn(max = 440.dp)
-                    .fillMaxWidth()
-                    .clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null,
-                    ) {},
-            ) {
-                Column(
+        transfers.forEachIndexed { idx, job ->
+            if (idx > 0) {
+                Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 18.dp, vertical = 18.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                        .padding(horizontal = 12.dp)
+                        .height(0.5.dp)
+                        .background(dividerColor),
+                )
+            }
+            CompactFileTransferRow(
+                job = job,
+                isDark = c.isDark,
+                primaryInk = primaryInk,
+                secondaryInk = secondaryInk,
+                onCancel = { onCancel(job.jobId) },
+                onRetry = { onRetry(job.jobId) },
+                onDismiss = { onDismiss(job.jobId) },
+                onOpenDir = onOpenDir,
+            )
+        }
+    }
+}
+
+@Composable
+private fun CompactFileTransferRow(
+    job: FileTransferSnapshot,
+    isDark: Boolean,
+    primaryInk: Color,
+    secondaryInk: Color,
+    onCancel: () -> Unit,
+    onRetry: () -> Unit,
+    onDismiss: () -> Unit,
+    onOpenDir: (() -> Unit)? = null,
+) {
+    val s = RcL10n.current
+    val pct = (job.progressFraction * 100f).toInt().coerceIn(0, 100)
+    val statusText = when (job.phase) {
+        "Preparing" -> s.filePreparing
+        "Transferring" -> if (job.bytesTotal > 0L) "$pct%" else s.fileRunning
+        "Reconnecting" -> s.fileReconnecting
+        "Completed" -> when {
+            job.isReceive && s.isEn -> "Received"
+            job.isReceive -> "已接收"
+            s.isEn -> "Sent"
+            else -> "已发送"
+        }
+        "Cancelled" -> s.fileCancelled
+        "Failed" -> if (s.isEn) "Failed" else "失败"
+        else -> job.phase
+    }
+    val greenDot = if (isDark) Color(0xBF30D158) else Color(0xBF248A3D)
+    val redTint = if (isDark) Color(0xCCFF6961) else Color(0xCCD70015)
+    val warnTint = if (isDark) Color(0xCCFF9F0A) else Color(0xCCB86800)
+    val dotColor = when (job.phase) {
+        "Completed" -> greenDot
+        "Failed" -> redTint
+        "Reconnecting" -> warnTint
+        else -> secondaryInk
+    }
+    val statusColor = when (job.phase) {
+        "Failed" -> redTint
+        "Reconnecting" -> warnTint
+        else -> secondaryInk
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 7.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(5.dp)
+                    .clip(CircleShape)
+                    .background(dotColor),
+            )
+            Text(
+                text = job.title.ifBlank { s.fileSend },
+                color = primaryInk,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            Text(
+                text = statusText,
+                color = statusColor,
+                style = TextStyle(
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Normal,
+                    fontFeatureSettings = "tnum",
+                ),
+                maxLines = 1,
+            )
+            if (job.isReceive && job.phase == "Completed" && onOpenDir != null) {
+                Text(
+                    text = s.fileOpenDir,
+                    color = primaryInk,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .liquidPress(pressedScale = 0.9f, onClick = onOpenDir)
+                        .padding(horizontal = 4.dp, vertical = 2.dp),
+                )
+            }
+            if (job.canRetry) {
+                Text(
+                    text = s.fileRetry,
+                    color = primaryInk,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .liquidPress(pressedScale = 0.9f, onClick = onRetry)
+                        .padding(horizontal = 4.dp, vertical = 2.dp),
+                )
+            }
+            if (job.isTerminal || job.canCancel) {
+                Box(
+                    modifier = Modifier
+                        .size(24.dp)
+                        .clip(CircleShape)
+                        .liquidPress(
+                            pressedScale = 0.86f,
+                            onClick = if (job.isTerminal) onDismiss else onCancel,
+                        ),
+                    contentAlignment = Alignment.Center,
                 ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    ) {
-                        if (offer.textCount > 0 && offer.count == offer.textCount) {
-                            LiquidIconTile(
-                                icon = Icons.Rounded.TextFields,
-                                tint = palette.label,
-                                size = 40.dp,
-                                cornerRadius = 11.dp,
-                            )
-                        } else {
-                            DeviceFormIcon(
-                                form = device.form,
-                                offline = false,
-                                asking = false,
-                                remembered = device.remembered,
-                            )
-                        }
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = if (offer.textCount > 0) s.textFrom(device.name) else s.fileReceiveTitle,
-                                color = palette.label,
-                                fontSize = 17.sp,
-                                fontWeight = FontWeight.Bold,
-                                letterSpacing = (-0.2).sp,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            if (offer.count > offer.textCount) {
-                                Text(
-                                    text = s.filePendingSummary(
-                                        device.name,
-                                        offer.count,
-                                        Formatter.formatFileSize(ctx, offer.bytes),
-                                    ),
-                                    color = palette.label2,
-                                    fontSize = 13.sp,
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.padding(top = 2.dp),
-                                )
-                            }
-                        }
-                    }
-
-                    offer.textPreview?.takeIf { it.isNotBlank() }?.let { previewText ->
-                        val wellShape = RoundedCornerShape(14.dp)
-                        val wellBg = if (darkOverlay) Color(0x22FFFFFF) else palette.bgField
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(wellShape)
-                                .background(wellBg)
-                                .border(0.6.dp, palette.separator, wellShape)
-                                .padding(horizontal = 14.dp, vertical = 11.dp),
-                        ) {
-                            Text(
-                                text = previewText,
-                                color = palette.label,
-                                fontSize = 14.sp,
-                                lineHeight = 20.sp,
-                                maxLines = 4,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                    }
-
-                    Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                        Canvas(Modifier.fillMaxWidth().height(3.dp).clip(CircleShape).background(palette.separator)) {
-                            val width = size.width * progress.value
-                            val left = if (layoutDirection == LayoutDirection.Rtl) size.width - width else 0f
-                            val radius = minOf(width, size.height) / 2f
-                            drawRoundRect(
-                                color = palette.accent.copy(alpha = 0.72f),
-                                topLeft = Offset(left, 0f),
-                                size = Size(width, size.height),
-                                cornerRadius = CornerRadius(radius),
-                            )
-                        }
-                        Text(
-                            text = s.fileConfirmCountdown,
-                            color = palette.label3,
-                            fontSize = 11.5.sp,
-                        )
-                    }
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        LiquidSheetButton(
-                            text = s.cancel,
-                            onClick = { vm.declineFiles(peer, offer) },
-                            primary = false,
-                            darkOverlay = darkOverlay,
-                            modifier = Modifier.weight(1f),
-                        )
-                        LiquidSheetButton(
-                            text = s.fileReceive,
-                            onClick = { vm.receiveFiles(peer, offer) },
-                            primary = true,
-                            darkOverlay = darkOverlay,
-                            modifier = Modifier.weight(1f),
-                        )
-                    }
+                    Icon(
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = if (job.isTerminal) s.close else s.cancel,
+                        tint = secondaryInk,
+                        modifier = Modifier.size(13.dp),
+                    )
                 }
+            }
+        }
+        if (job.isActive) {
+            Spacer(Modifier.height(5.dp))
+            val trackColor = if (isDark) Color(0x1AFFFFFF) else Color(0x14000000)
+            val barColor = if (job.phase == "Reconnecting") {
+                warnTint
+            } else if (isDark) {
+                Color(0x99FFFFFF)
+            } else {
+                Color(0x881D1D1F)
+            }
+            if (job.bytesTotal <= 0L) {
+                LinearProgressIndicator(
+                    color = barColor,
+                    trackColor = trackColor,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(2.dp)
+                        .clip(CircleShape),
+                )
+            } else {
+                LinearProgressIndicator(
+                    progress = { job.progressFraction },
+                    color = barColor,
+                    trackColor = trackColor,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(2.dp)
+                        .clip(CircleShape),
+                )
             }
         }
     }
@@ -988,280 +1072,232 @@ internal fun BoxScope.FileShareTarget(
 @Composable
 internal fun FilePendingRows(devices: List<DeviceItem>) {
     val vm = viewModel<RcViewModel>()
-    val pending by vm.pendingFiles.collectAsState()
-    val busy by vm.receivingFiles.collectAsState()
+    val transfers by RcViewModel.fileTransfers.collectAsState()
+    val dismissedIds by RcViewModel.dismissedFileTransferIds.collectAsState()
+    val visibleTransfers = remember(transfers, dismissedIds) {
+        transfers.filter { it.isActive || it.jobId !in dismissedIds }
+    }
     val recent by vm.lastReceivedFile.collectAsState()
     val texts by RcViewModel.receivedTexts.collectAsState()
     val ctx = LocalContext.current
     val c = RcThemeColors.current
     val s = RcL10n.current
 
-    val visiblePending = pending.entries.mapNotNull { (peer, offer) ->
-        if (offer.confirm || (offer.count == offer.textCount && peer in busy)) return@mapNotNull null
-        val device = devices.firstOrNull { it.id == peer && it.isOnline } ?: return@mapNotNull null
-        Triple(peer, offer, device)
-    }
+    val hasTextsOrRecent = texts.isNotEmpty() || recent != null
+    if (!hasTextsOrRecent && visibleTransfers.isEmpty()) return
 
-    val totalCount = texts.size + visiblePending.size + (if (recent != null) 1 else 0)
-    if (totalCount == 0) return
-
-    var rendered = 0
     Column(
         modifier = Modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(7.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        Text(
-            text = s.fileIncomingSection,
-            color = c.label2,
-            fontSize = 12.5.sp,
-            fontWeight = FontWeight.Medium,
-            letterSpacing = 0.1.sp,
-            modifier = Modifier.padding(horizontal = 14.dp),
-        )
-        LiquidGlassGroup(cornerRadius = 22.dp) {
-            for (item in texts) {
-                if (rendered > 0) {
-                    HairlineDivider(modifier = Modifier.padding(start = 66.dp))
-                }
-                rendered += 1
-                val name = devices.firstOrNull { it.id == item.peer }?.name ?: item.peer.take(8)
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(start = 14.dp, end = 12.dp, top = 12.dp, bottom = 12.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.Top,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    ) {
-                        LiquidIconTile(
-                            icon = if (item.isLink) Icons.Rounded.Link else Icons.Rounded.TextFields,
-                            tint = c.label,
-                            size = 40.dp,
-                            cornerRadius = 11.dp,
-                            modifier = Modifier.clickable(
-                                interactionSource = remember { MutableInteractionSource() },
-                                indication = null,
-                            ) { vm.textPreview.value = item },
-                        )
+        if (visibleTransfers.isNotEmpty()) {
+            HubFileTransferStrip(
+                transfers = visibleTransfers,
+                onCancel = { vm.cancelFileTransfer(it) },
+                onRetry = { vm.retryFileTransfer(it) },
+                onDismiss = { vm.dismissFileTransfer(it) },
+                onClearFinished = { vm.clearFinishedFileTransfers() },
+                onOpenDir = { openTransferDirectory(ctx, s) { vm.showToast(it) } },
+            )
+        }
+
+        if (hasTextsOrRecent) {
+            var rendered = 0
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(7.dp),
+            ) {
+                Text(
+                    text = s.fileIncomingSection,
+                    color = c.label2,
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.Medium,
+                    letterSpacing = 0.1.sp,
+                    modifier = Modifier.padding(horizontal = 14.dp),
+                )
+                LiquidGlassGroup(cornerRadius = 22.dp) {
+                    for (item in texts) {
+                        if (rendered > 0) {
+                            HairlineDivider(modifier = Modifier.padding(start = 66.dp))
+                        }
+                        rendered += 1
+                        val name = devices.firstOrNull { it.id == item.peer }?.name ?: item.peer.take(8)
                         Column(
                             modifier = Modifier
-                                .weight(1f)
-                                .clickable(
-                                    interactionSource = remember { MutableInteractionSource() },
-                                    indication = null,
-                                ) { vm.textPreview.value = item },
-                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                                .fillMaxWidth()
+                                .padding(start = 14.dp, end = 12.dp, top = 12.dp, bottom = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
-                            Text(
-                                text = s.textFrom(name),
-                                color = c.label,
-                                fontSize = 14.5.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            Text(
-                                text = item.text,
-                                color = c.label2,
-                                fontSize = 13.5.sp,
-                                lineHeight = 18.5.sp,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            Text(
-                                text = s.textTapToPreview,
-                                color = c.label3,
-                                fontSize = 11.5.sp,
-                            )
-                        }
-                        SmallDismissButton(
-                            contentDescription = s.close,
-                            onClick = { vm.dismissText(ctx, item) },
-                        )
-                    }
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(start = 52.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        if (item.isLink) {
-                            LiquidRowPillButton(
-                                text = s.textOpenLink,
-                                onClick = { vm.useText(ctx, item, open = true) },
-                                primary = true,
-                            )
-                            LiquidRowPillButton(
-                                text = s.copyBtn,
-                                onClick = { vm.useText(ctx, item, open = false) },
-                                primary = false,
-                            )
-                        } else {
-                            LiquidRowPillButton(
-                                text = s.copyBtn,
-                                onClick = { vm.useText(ctx, item, open = false) },
-                                primary = true,
-                            )
-                        }
-                    }
-                }
-            }
-
-            for ((peer, offer, device) in visiblePending) {
-                if (rendered > 0) {
-                    HairlineDivider(modifier = Modifier.padding(start = 66.dp))
-                }
-                rendered += 1
-                val isBusy = peer in busy
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(start = 14.dp, end = 12.dp, top = 12.dp, bottom = 12.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.Top,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    ) {
-                        LiquidIconTile(
-                            icon = Icons.Rounded.Download,
-                            tint = c.label,
-                            size = 40.dp,
-                            cornerRadius = 11.dp,
-                        )
-                        Column(
-                            modifier = Modifier.weight(1f),
-                            verticalArrangement = Arrangement.spacedBy(2.dp),
-                        ) {
-                            Text(
-                                text = device.name,
-                                color = c.label,
-                                fontSize = 14.5.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            Text(
-                                text = s.filePendingSummary(
-                                    device.name,
-                                    offer.count,
-                                    Formatter.formatFileSize(ctx, offer.bytes),
-                                ),
-                                color = c.label2,
-                                fontSize = 13.sp,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                        SmallDismissButton(
-                            contentDescription = s.close,
-                            onClick = { vm.declineFiles(peer, offer) },
-                        )
-                    }
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(start = 52.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        LiquidRowPillButton(
-                            text = if (isBusy) s.fileRunning else s.fileReceive,
-                            onClick = { vm.receiveFiles(peer, offer) },
-                            primary = true,
-                            enabled = !isBusy,
-                        )
-                    }
-                }
-            }
-
-            recent?.let { file ->
-                if (rendered > 0) {
-                    HairlineDivider(modifier = Modifier.padding(start = 66.dp))
-                }
-                val isApk = file.name.endsWith(".apk", ignoreCase = true)
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(start = 14.dp, end = 12.dp, top = 12.dp, bottom = 12.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.Top,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    ) {
-                        LiquidIconTile(
-                            icon = Icons.AutoMirrored.Rounded.InsertDriveFile,
-                            tint = c.label,
-                            size = 40.dp,
-                            cornerRadius = 11.dp,
-                        )
-                        Column(
-                            modifier = Modifier.weight(1f),
-                            verticalArrangement = Arrangement.spacedBy(2.dp),
-                        ) {
-                            Text(
-                                text = s.fileComplete,
-                                color = c.label2,
-                                fontSize = 12.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            Text(
-                                text = s.fileReceived(file.name),
-                                color = c.label,
-                                fontSize = 14.5.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                        SmallDismissButton(
-                            contentDescription = s.close,
-                            onClick = { vm.lastReceivedFile.value = null },
-                        )
-                    }
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(start = 52.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        LiquidRowPillButton(
-                            text = if (isApk) s.fileInstall else s.fileOpen,
-                            onClick = {
-                                try {
-                                    if (isApk && !ctx.packageManager.canRequestPackageInstalls()) {
-                                        ctx.startActivity(
-                                            Intent(
-                                                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                                                Uri.parse("package:${ctx.packageName}"),
-                                            ),
-                                        )
-                                    } else {
-                                        val mime = if (isApk) {
-                                            fileMime(file.name)
-                                        } else {
-                                            ctx.contentResolver.getType(file.uri) ?: fileMime(file.name)
-                                        }
-                                        ctx.startActivity(
-                                            Intent(Intent.ACTION_VIEW)
-                                                .setDataAndType(file.uri, mime)
-                                                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION),
-                                        )
-                                    }
-                                } catch (_: ActivityNotFoundException) {
-                                    vm.showToast(s.fileNoViewer)
-                                } catch (e: SecurityException) {
-                                    vm.showToast(s.fileOpenFailed(e.message))
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.Top,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
+                                LiquidIconTile(
+                                    icon = if (item.isLink) Icons.Rounded.Link else Icons.Rounded.TextFields,
+                                    tint = c.label,
+                                    size = 40.dp,
+                                    cornerRadius = 11.dp,
+                                    modifier = Modifier.clickable(
+                                        interactionSource = remember { MutableInteractionSource() },
+                                        indication = null,
+                                    ) { vm.textPreview.value = item },
+                                )
+                                Column(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clickable(
+                                            interactionSource = remember { MutableInteractionSource() },
+                                            indication = null,
+                                        ) { vm.textPreview.value = item },
+                                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                                ) {
+                                    Text(
+                                        text = s.textFrom(name),
+                                        color = c.label,
+                                        fontSize = 14.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Text(
+                                        text = item.text,
+                                        color = c.label2,
+                                        fontSize = 13.5.sp,
+                                        lineHeight = 18.5.sp,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Text(
+                                        text = s.textTapToPreview,
+                                        color = c.label3,
+                                        fontSize = 11.5.sp,
+                                    )
                                 }
-                            },
-                            primary = true,
-                        )
+                                SmallDismissButton(
+                                    contentDescription = s.close,
+                                    onClick = { vm.dismissText(ctx, item) },
+                                )
+                            }
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(start = 52.dp),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                if (item.isLink) {
+                                    LiquidRowPillButton(
+                                        text = s.textOpenLink,
+                                        onClick = { vm.useText(ctx, item, open = true) },
+                                        primary = true,
+                                    )
+                                    LiquidRowPillButton(
+                                        text = s.copyBtn,
+                                        onClick = { vm.useText(ctx, item, open = false) },
+                                        primary = false,
+                                    )
+                                } else {
+                                    LiquidRowPillButton(
+                                        text = s.copyBtn,
+                                        onClick = { vm.useText(ctx, item, open = false) },
+                                        primary = true,
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    recent?.let { file ->
+                        if (rendered > 0) {
+                            HairlineDivider(modifier = Modifier.padding(start = 66.dp))
+                        }
+                        val isApk = file.name.endsWith(".apk", ignoreCase = true)
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 14.dp, end = 12.dp, top = 12.dp, bottom = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.Top,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
+                                LiquidIconTile(
+                                    icon = Icons.AutoMirrored.Rounded.InsertDriveFile,
+                                    tint = c.label,
+                                    size = 40.dp,
+                                    cornerRadius = 11.dp,
+                                )
+                                Column(
+                                    modifier = Modifier.weight(1f),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                                ) {
+                                    Text(
+                                        text = s.fileComplete,
+                                        color = c.label2,
+                                        fontSize = 12.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Text(
+                                        text = s.fileReceived(file.name),
+                                        color = c.label,
+                                        fontSize = 14.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                SmallDismissButton(
+                                    contentDescription = s.close,
+                                    onClick = { vm.lastReceivedFile.value = null },
+                                )
+                            }
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(start = 52.dp),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                LiquidRowPillButton(
+                                    text = if (isApk) s.fileInstall else s.fileOpen,
+                                    onClick = {
+                                        try {
+                                            if (isApk && !ctx.packageManager.canRequestPackageInstalls()) {
+                                                ctx.startActivity(
+                                                    Intent(
+                                                        Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                                        Uri.parse("package:${ctx.packageName}"),
+                                                    ),
+                                                )
+                                            } else {
+                                                val mime = if (isApk) {
+                                                    fileMime(file.name)
+                                                } else {
+                                                    ctx.contentResolver.getType(file.uri) ?: fileMime(file.name)
+                                                }
+                                                ctx.startActivity(
+                                                    Intent(Intent.ACTION_VIEW)
+                                                        .setDataAndType(file.uri, mime)
+                                                        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION),
+                                                )
+                                            }
+                                        } catch (_: ActivityNotFoundException) {
+                                            vm.showToast(s.fileNoViewer)
+                                        } catch (e: SecurityException) {
+                                            vm.showToast(s.fileOpenFailed(e.message))
+                                        }
+                                    },
+                                    primary = true,
+                                )
+                                LiquidRowPillButton(
+                                    text = s.fileOpenDir,
+                                    onClick = { openTransferDirectory(ctx, s) { vm.showToast(it) } },
+                                    primary = false,
+                                )
+                            }
+                        }
                     }
                 }
             }

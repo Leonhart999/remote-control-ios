@@ -287,7 +287,7 @@ pub(super) async fn serve_desktop(sh: Arc<Shared>, conn: Connection) {
     };
     #[cfg(linux_desktop)]
     let r = host::session(
-        conn.clone(), send, recv, hello, format!("{name} ({device})"), device, paired, auto_accept, lock_control,
+        conn.clone(), send, recv, hello, sh.opts.key.clone(), format!("{name} ({device})"), device, paired, auto_accept, lock_control,
     ).await;
     #[cfg(win_mac_desktop)]
     let r = host::session(
@@ -297,6 +297,7 @@ pub(super) async fn serve_desktop(sh: Arc<Shared>, conn: Connection) {
         hello,
         sh.opts.pipe,
         sh.opts.service,
+        sh.opts.key.clone(),
         peer_id,
         name.clone(),
         sh.vdisplay.clone(),
@@ -371,68 +372,24 @@ impl Node {
     ) -> crate::files::api::FileTransferHandle {
         let (tx, rx) = crate::files::api::FileTransferHandle::channel();
         let node = self.sh.clone();
-        let local = self.clone();
-        self.sh.rt.spawn(crate::files::client::run(rx, on_event, move |target| {
-            let sh = node.clone();
-            async move {
-                {
-                    let st = sh.st.lock().unwrap();
-                    anyhow::ensure!(!sh.opts.service && !st.settings.host_only, "file client requires a local user");
-                    outbound_file_access(&sh, &st, target).map_err(|code| anyhow!("{}", net::close_text(code)))?;
+        self.sh.rt.spawn(crate::files::client::run(
+            rx,
+            self.sh.files.hub.clone(),
+            on_event,
+            move |target| {
+                let sh = node.clone();
+                async move {
+                    {
+                        let st = sh.st.lock().unwrap();
+                        anyhow::ensure!(!sh.opts.service && !st.settings.host_only, "file client requires a local user");
+                        outbound_file_access(&sh, &st, target).map_err(|code| anyhow!("{}", net::close_text(code)))?;
+                    }
+                    let conn = dial_fresh(&sh, target, rc_proto::files::FILES_ALPN).await?;
+                    Ok(crate::files::client::FileLink::direct(conn))
                 }
-                let conn = dial_fresh(&sh, target, rc_proto::files::FILES_ALPN).await?;
-                Ok(crate::files::client::FileLink::direct(conn))
-            }
-        }, move |cmd| local.file_action(cmd)));
+            },
+        ));
         tx
-    }
-
-    #[cfg(feature = "desktop")]
-    pub(super) fn file_action(
-        &self, cmd: &crate::files::api::FileCommand,
-    ) -> Result<Option<Vec<crate::files::api::TransferSnapshot>>> {
-        use crate::files::api::FileCommand;
-        let sh = &self.sh;
-        let peer = cmd.peer();
-        let st = sh.st.lock().unwrap();
-        let saved = st.store.get(&peer);
-        let live = st.peers.get(&peer);
-        let outbound = outbound_file_access(sh, &st, peer);
-        if matches!(cmd, FileCommand::Send { .. } | FileCommand::SendText { .. }) {
-            anyhow::ensure!(!st.settings.host_only, "file transfer unavailable");
-            outbound.map_err(|code| anyhow!("{}", net::close_text(code)))?;
-        }
-        let own = outbound == Ok(FileAccess::Own);
-        let online = outbound.is_ok() && live.is_some_and(|p| matches!(p.status, Status::Online { .. }));
-        let phone = saved.is_some_and(|d| d.phone) || live.is_some_and(|p| p.phone);
-        let outcome = sh.files.action(sh.me, sh.opts.service, cmd, own, online, phone)?;
-        if !matches!(cmd, FileCommand::Refresh { .. }) && outcome.is_some() && let Some(p) = live {
-            p.wake.notify_one();
-        }
-        Ok(outcome)
-    }
-
-    #[cfg(feature = "desktop")]
-    pub(crate) fn load_file_offers(&self) {
-        let weak = Arc::downgrade(&self.sh);
-        self.sh.rt.spawn(async move {
-            while let Some(sh) = weak.upgrade() {
-                if sh.is_stopped() { break; }
-                let result = tokio::task::spawn_blocking(move || sh.files.reload(sh.me, sh.opts.service)).await;
-                match result {
-                    Ok(Ok(())) => {}
-                    Ok(Err(e)) => log!("file offers: {e:#}"),
-                    Err(e) => log!("file offer task: {e}"),
-                }
-                tokio::time::sleep(Duration::from_secs(60)).await;
-            }
-        });
-    }
-
-    #[cfg(linux_desktop)]
-    pub(crate) fn take_text(&self) -> Option<crate::files::api::FileUiEvent> {
-        let (from, text) = self.sh.files.inbox.lock().unwrap().pop_front()?;
-        Some(crate::files::api::FileUiEvent::Text { from, text })
     }
 
     pub fn file_sessions_active(&self) -> bool {
@@ -465,10 +422,6 @@ fn outbound_grant(
         None if known => Ok(FileAccess::Ask),
         None => Err(net::CLOSE_NOT_MET),
     }
-}
-
-pub(super) fn has_file_offers(sh: &Shared, st: &St, peer: EndpointId) -> bool {
-    outbound_file_access(sh, st, peer).is_ok_and(|grant| sh.files.has_offers(peer, grant == FileAccess::Own))
 }
 
 #[cfg(linux_desktop)]
@@ -684,65 +637,6 @@ async fn admit_files(sh: &Shared, _conn: &Connection, peer: EndpointId, _preview
     Ok((access, String::new()))
 }
 
-#[cfg(feature = "desktop")]
-struct PullGuard {
-    node: Arc<Shared>,
-    peer: EndpointId,
-}
-
-#[cfg(feature = "desktop")]
-impl Drop for PullGuard {
-    fn drop(&mut self) {
-        self.node.files.pulling.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.peer);
-    }
-}
-
-#[cfg(feature = "desktop")]
-pub(super) fn receive_offers(sh: &Arc<Shared>, peer: EndpointId) {
-    if !sh.files.pulling.lock().unwrap().insert(peer) { return; }
-    let guard = PullGuard { node: sh.clone(), peer };
-    let node = sh.clone();
-    sh.rt.spawn(async move {
-        if let Err(e) = receive_pending(&node, peer, guard).await {
-            log!("file offers from {}: {e:#}", peer.fmt_short());
-        }
-    });
-}
-
-#[cfg(feature = "desktop")]
-async fn receive_pending(sh: &Arc<Shared>, peer: EndpointId, guard: PullGuard) -> Result<()> {
-    let (save, allow_public, from) = {
-        let Ok((FileAccess::Own, st)) = file_access(sh, peer).await else { return Ok(()); };
-        (st.settings.file_save_dir.clone(), sh.opts.service && st.settings.lock_control, sh.shown_name(&st, &peer))
-    };
-    let conn = dial_fresh(sh, peer, rc_proto::files::FILES_ALPN).await?;
-    net::send_file_identity(&conn, "pending:").await?;
-    let service = sh.opts.service;
-    let node = sh.clone();
-    let rt = tokio::runtime::Handle::current();
-    tokio::task::spawn_blocking(move || {
-        let _guard = guard;
-        let valid = async || matches!(file_access(&node, peer).await, Ok((FileAccess::Own, _)));
-        let result = crate::term_proc::as_file_user(service, |home| {
-            rt.block_on(crate::files::client::collect(
-                &conn, &node.files.unacked, || crate::files::default_download_dir(home, save.as_deref(), true), &valid,
-                async || text_available(&node).await.is_ok(), |text| publish_text(&node, from.clone(), text).is_ok(),
-            ))
-        });
-        #[cfg(windows)]
-        if allow_public && result.as_ref().is_err_and(|e| e.is::<crate::term_proc::NoFileUser>()) {
-            let public_valid = async || {
-                let st = node.st.lock().unwrap();
-                st.settings.lock_control && file_grant(&node, &st, peer) == Ok(FileAccess::Own)
-            };
-            return rt.block_on(crate::files::client::collect(&conn, &node.files.unacked, crate::files::public_download_dir, public_valid, async || false, |_| false));
-        }
-        #[cfg(not(windows))]
-        let _ = allow_public;
-        result
-    }).await?
-}
-
 #[cfg(win_mac_desktop)]
 fn check_text_session(lobby: bool, logged_in: bool, unlocked: Option<bool>, private: bool) -> Result<(), u16> {
     if !lobby || !logged_in || unlocked != Some(true) || private { return Err(403); }
@@ -789,7 +683,7 @@ async fn text_available(_sh: &Shared) -> Result<(), u32> {
     {
         // Text is displayed locally, even when locked file delivery is allowed.
         if !file_desktop_unlocked().await { return Err(net::CLOSE_LOCKED); }
-        if host::lobby_active() { Ok(()) } else { Err(net::CLOSE_DENIED) }
+        if super::request::text_lobby_active(_sh) { Ok(()) } else { Err(net::CLOSE_DENIED) }
     }
 }
 
@@ -797,7 +691,7 @@ async fn text_available(_sh: &Shared) -> Result<(), u32> {
 fn publish_text(sh: &Shared, from: String, text: String) -> Result<(), u16> {
     {
         let mut inbox = sh.files.inbox.lock().unwrap();
-        if inbox.len() >= rc_proto::files::MAX_OFFERS { return Err(429); }
+        if inbox.len() >= 64 { return Err(429); }
         inbox.push_back((from, text));
     }
     sh.changed();
@@ -827,13 +721,11 @@ async fn accept_text(_: &Shared, _: &Connection, _: EndpointId, _: String) -> Re
 }
 
 #[derive(Debug, PartialEq)]
-enum FileIntent { Upload, Pending, Text }
+enum FileIntent { Upload, Text }
 
 async fn file_device(conn: &Connection) -> Result<(EndpointId, FileIntent)> {
     let proof = net::read_file_identity(conn).await?;
-    let (identity, intent) = if let Some(s) = proof.strip_prefix("pending:") {
-        (s, FileIntent::Pending)
-    } else if let Some(s) = proof.strip_prefix("text:") {
+    let (identity, intent) = if let Some(s) = proof.strip_prefix("text:") {
         (s, FileIntent::Text)
     } else {
         (proof.as_str(), FileIntent::Upload)
@@ -844,21 +736,17 @@ async fn file_device(conn: &Connection) -> Result<(EndpointId, FileIntent)> {
 struct FileConnectionGuard<'a> {
     sh: &'a Shared,
     conn_id: usize,
-    end_offer: bool,
     notify_change: bool,
 }
 
 impl<'a> FileConnectionGuard<'a> {
-    fn new(sh: &'a Shared, conn_id: usize, end_offer: bool, notify_change: bool) -> Self {
-        Self { sh, conn_id, end_offer, notify_change }
+    fn new(sh: &'a Shared, conn_id: usize, notify_change: bool) -> Self {
+        Self { sh, conn_id, notify_change }
     }
 }
 
 impl Drop for FileConnectionGuard<'_> {
     fn drop(&mut self) {
-        if self.end_offer {
-            self.sh.files.end_offer_session(self.conn_id);
-        }
         self.sh.files.connections.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.conn_id);
         if self.notify_change {
             self.sh.changed();
@@ -883,7 +771,7 @@ pub(super) async fn serve_files(sh: Arc<Shared>, conn: Connection) {
             };
             #[cfg(win_mac_desktop)]
             if let Err(code) = check_update_handoff(&sh.pending_update) { return reject(peer, code, "update handoff"); }
-            let tracked = FileConnectionGuard::new(&sh, conn.stable_id(), false, true);
+            let tracked = FileConnectionGuard::new(&sh, conn.stable_id(), true);
             sh.files.connections.lock().unwrap().insert(conn.stable_id(), (peer, conn.clone()));
             tracked
         };
@@ -897,26 +785,7 @@ pub(super) async fn serve_files(sh: Arc<Shared>, conn: Connection) {
         }
         return;
     }
-    if intent == FileIntent::Pending {
-        let (grant, _tracked) = {
-            let st = sh.st.lock().unwrap();
-            let Ok(grant) = outbound_file_access(&sh, &st, peer) else {
-                return reject(peer, net::CLOSE_DENIED, "file offer denied");
-            };
-            #[cfg(win_mac_desktop)]
-            if let Err(code) = check_update_handoff(&sh.pending_update) { return reject(peer, code, "update handoff"); }
-            let tracked = FileConnectionGuard::new(&sh, conn.stable_id(), true, false);
-            sh.files.connections.lock().unwrap().insert(conn.stable_id(), (peer, conn.clone()));
-            (grant, tracked)
-        };
-        let valid = || outbound_file_access(&sh, &sh.st.lock().unwrap(), peer) == Ok(grant);
-        if let Err(e) = sh.files.serve_pending(&conn, sh.me, peer, sh.opts.service, grant != FileAccess::Own, valid).await {
-            log!("file request from {}: {e:#}", peer.fmt_short());
-            reject(peer, net::CLOSE_DISCONNECTED, "file offer ended");
-        }
-        return;
-    }
-    let (grant, _name) = match admit_files(&sh, &conn, peer, None).await {
+    let (grant, from_name) = match admit_files(&sh, &conn, peer, None).await {
         Ok(permit) => permit,
         Err(code) => return reject(peer, code, "file permission refused"),
     };
@@ -924,15 +793,18 @@ pub(super) async fn serve_files(sh: Arc<Shared>, conn: Connection) {
     #[cfg(target_os = "macos")]
     let _file_session = sh.privacy.file_session(&peer.to_string());
     let node = sh.clone();
-    let access = async move || {
-        let (access, st) = file_access(&node, peer).await.ok()?;
-        (access == grant).then_some(grant == FileAccess::Own && st.settings.lock_control)
+    let access = move || {
+        let node = node.clone();
+        async move {
+            let (access, st) = file_access(&node, peer).await.ok()?;
+            (access == grant).then_some(grant == FileAccess::Own && st.settings.lock_control)
+        }
     };
     let (configured, _tracked) = {
         let st = sh.st.lock().unwrap();
         #[cfg(win_mac_desktop)]
         if let Err(code) = check_update_handoff(&sh.pending_update) { return reject(peer, code, "update handoff"); }
-        let tracked = FileConnectionGuard::new(&sh, conn.stable_id(), false, true);
+        let tracked = FileConnectionGuard::new(&sh, conn.stable_id(), true);
         sh.files.connections.lock().unwrap().insert(conn.stable_id(), (peer, conn.clone()));
         (st.settings.file_save_dir.clone(), tracked)
     };
@@ -941,13 +813,40 @@ pub(super) async fn serve_files(sh: Arc<Shared>, conn: Connection) {
         let disconnect_sh = sh.clone();
         let node = Arc::downgrade(&sh);
         Some(ctlbar::show_with_receiving(
-            &_name,
+            &from_name,
             move || disconnect_sh.files.disconnect(Some(peer)),
             move || node.upgrade().is_some_and(|sh| sh.files.receiving()),
         ))
     } else { None };
     sh.changed();
-    if let Err(e) = sh.files.serve(&conn, peer, sh.opts.service, configured, access).await {
+    let notify_from = from_name.clone();
+    #[cfg(feature = "desktop")]
+    let notify_sh = sh.clone();
+    let on_complete = move |snap: crate::files::api::TransferJobSnapshot| {
+        #[cfg(feature = "desktop")]
+        if notify_sh.opts.service {
+            if let Some(target) = snap.primary_saved_path.clone().or_else(|| snap.saved_dir.clone()) {
+                let save_dir = snap
+                    .saved_dir
+                    .as_deref()
+                    .or_else(|| target.parent())
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default();
+                let mut q = notify_sh.files.received_notices.lock().unwrap();
+                if q.len() >= 64 {
+                    q.pop_front();
+                }
+                q.push_back((notify_from.clone(), snap.title.clone(), save_dir, target, snap.files_total));
+                drop(q);
+                notify_sh.changed();
+            }
+        } else {
+            crate::lobby::file_notify::notify_received(&notify_from, &snap);
+        }
+        #[cfg(not(feature = "desktop"))]
+        let _ = (&notify_from, snap);
+    };
+    if let Err(e) = sh.files.serve(&conn, peer, sh.opts.service, configured, access, on_complete).await {
         log!("file transfer from {}: {e:#}", peer.fmt_short());
         reject(peer, net::CLOSE_DENIED, "file scope unavailable");
     }
@@ -985,12 +884,15 @@ async fn file_identity_keeps_direct_peers_and_checks_service_delegation() -> Res
 
 /// Dial over this node's already-warm, authenticated endpoint.
 pub(super) async fn dial_fresh(sh: &Arc<Shared>, target: EndpointId, alpn: &[u8]) -> Result<Connection> {
-    let ((addrs, relays), redial, file_lease) = {
+    let ((addrs, mut relays), redial, file_lease) = {
         let st = sh.st.lock().unwrap();
         // Same admission fence as the final renewal check, before taking an endpoint handle.
         let lease = (alpn == rc_proto::files::FILES_ALPN).then(|| sh.outbound_files.clone());
         (sh.session_plan(&st, &target), st.peers.get(&target).map(|p| p.redial), lease)
     };
+    if alpn == rc_proto::files::FILES_ALPN {
+        relays.retain(|u| rc_net::net::public_index(u).is_none());
+    }
     rc_relay::tls::learn_all(&relays);
     let ep = sh.ep();
     let outcome = net::connect_with_fallback(&ep, target, &addrs, &relays, &[], alpn, Duration::from_secs(15), || None).await;

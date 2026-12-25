@@ -2540,11 +2540,10 @@ impl App {
         let menu_open = egui::Popup::is_id_open(&ctx, more_id.with("popup")) || egui::Popup::is_id_open(&ctx, id.with("popup"));
         // `:hover` (also over the card's buttons); `:focus-within` keeps 「…」.
         let hot = ui.rect_contains_pointer(rect);
-        let own = d.listed && d.auto;
         if !renaming && self.b.file_transfer().is_some() {
             let sources = card_files::take_drop(ui, rect);
             if !sources.is_empty() {
-                if let Some(error) = card_files::drop_error(&sources, online, d.phone, own) {
+                if let Some(error) = card_files::drop_error(&sources, online, d.phone) {
                     self.toast(Tone::Warn, error);
                 } else {
                     self.file_request(FileCommand::Send { peer: d.id, sources });
@@ -2786,16 +2785,32 @@ impl App {
         } else if reconnecting {
             (sub, sub_color, spin) = (tr("正在重连…", "Reconnecting…").into(), c.amber_text, true);
         }
-        if !asked && !renaming && let Some(jobs) = self.file_jobs.get(&d.id)
-            && let Some(label) = card_files::badge(jobs, own)
+        let peer_str = d.id.to_string();
+        let peer_jobs: Vec<_> = self
+            .file_jobs
+            .iter()
+            .filter(|j| j.peer_id == peer_str)
+            .collect();
+        if !asked && !renaming && !peer_jobs.is_empty()
+            && let Some(label) = card_files::badge(&peer_jobs)
         {
             let hit = Rect::from_min_size(pos2(tx, rect.top() + 32.0), vec2(tw, 19.0));
             let badge = ui.interact(hit, id.with("file-badge"), Sense::click())
                 .on_hover_cursor(egui::CursorIcon::PointingHand);
             badge.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, &label));
             (sub, sub_color, spin) = (label, dev_blue_text(), false);
-            if let Some(job) = card_files::cancel_menu(&badge, jobs, own) {
-                self.file_request(FileCommand::Cancel { peer: d.id, job });
+            if let Some(action) = card_files::job_menu(&badge, &peer_jobs) {
+                match action {
+                    card_files::FileMenuAction::Cancel(job_id) => {
+                        self.file_request(FileCommand::Cancel { job_id });
+                    }
+                    card_files::FileMenuAction::Retry(job_id) => {
+                        self.file_request(FileCommand::Retry { job_id });
+                    }
+                    card_files::FileMenuAction::OpenFolder(path) => {
+                        let _ = crate::files::open_containing_folder(&path);
+                    }
+                }
             }
         }
         let spin_w = if spin { 13.0 + 6.0 } else { 0.0 };
@@ -2930,10 +2945,10 @@ impl App {
         let online = matches!(d.status, Status::Online { .. });
         let can_term = !self.host_only && !d.phone;
         if self.b.file_transfer().is_some() {
-            let can_send = d.send_online().is_some();
+            let can_send = d.send_online();
             let can_file = self.file_picker.is_none() && can_send;
             let can_folder = self.file_picker.is_none() && online && !d.phone;
-            let offline_hint = (!can_send).then(|| tr("仅我的设备支持离线待取", "Offline pending delivery is only for My Devices"));
+            let offline_hint = (!can_send).then(|| tr("设备离线，无法发送", "Device is offline"));
             let folder_hint = if !can_send {
                 offline_hint
             } else if d.phone || !online {
@@ -2953,7 +2968,7 @@ impl App {
                 match choice {
                     0 => self.file_picker = Some((Some(d.id), card_files::start_picker(ui, false))),
                     1 => self.file_picker = Some((Some(d.id), card_files::start_picker(ui, true))),
-                    2 => self.text_send = Some(TextSendModal::new(d.id, d.name.clone(), online)),
+                    2 => self.text_send = Some(TextSendModal::new(d.id, d.name.clone())),
                     _ => {}
                 }
             }
@@ -3148,7 +3163,6 @@ impl App {
     pub(super) fn text_send_dialog(&mut self, ctx: &egui::Context) {
         let Some(mut m) = self.text_send.take() else { return };
         let online = self.b.text_target_online(m.id);
-        m.offline = online != Some(true);
         let screen = ctx.content_rect();
         let now = ctx.input(|i| i.time);
         let since = |id: Id| egui::AreaState::load(ctx, id).and_then(|s| s.last_became_visible_at).map_or(0.0, |t| (now - t) as f32);
@@ -3225,15 +3239,17 @@ impl App {
                         tr("Ctrl+Enter 发送", "Ctrl+Enter to send")
                     };
                     let error = m.error();
-                    let enabled = online.is_some() && error.is_none() && !m.body.trim().is_empty();
+                    let enabled = online && error.is_none() && !m.body.trim().is_empty();
                     send &= enabled;
                     let color = if error.is_some() { pal().danger } else { pal().text3 };
                     ui.label(RichText::new(error.unwrap_or(shortcut)).size(12.0).color(color));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
-                        let send_label = if online.is_none() {
+                        let send_label = if online {
+                            tr("发送", "Send")
+                        } else {
                             tr("不可发送", "Unavailable")
-                        } else if m.offline { tr("存入待取", "Queue") } else { tr("发送", "Send") };
+                        };
                         if Btn::new(send_label).look(Look::Primary).enabled(enabled).height(34.0).min_width(82.0).show(ui).clicked() {
                             send = true;
                         }

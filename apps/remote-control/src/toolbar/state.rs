@@ -18,7 +18,7 @@ use windows::Win32::{
 use crate::{
     audio,
     i18n::tr,
-    proto::{AudioCfg, MonitorDesc, WindowDesc},
+    proto::{MonitorDesc, WindowDesc},
     quality::{self, Res},
     theme,
     window,
@@ -40,16 +40,14 @@ pub(super) const BAR_TAB_PAD_B: i32 = 4;
 pub(super) const BAR_TAB_DRAG_THRESHOLD: i32 = 8;
 pub(super) const STATS_W: i32 = 340;
 pub(super) const ROW_H: i32 = 22;
-/// The 画面 menu: a row of chips per setting, its name on the left.
-pub(super) const MENU_ROW: i32 = 34;
-pub(super) const MENU_LABEL_W: i32 = 52;
-pub(super) const CHIP_H: i32 = 26;
 /// The full-screen bar shows this long when full screen starts.
 pub(super) const FIRST_SHOW: Duration = Duration::from_millis(1500);
 /// Goes up this long after the pointer left the expanded bar.
 pub(super) const LINGER: Duration = Duration::from_millis(700);
 pub(super) const TIP_DELAY: Duration = Duration::from_millis(500);
 pub(super) const POP_TIP_DELAY: Duration = Duration::from_millis(220);
+/// Auto-close the file transfer panel this long after all transfers complete.
+pub(super) const FILES_AUTOCLOSE: Duration = Duration::from_millis(2500);
 pub(super) const SLIDE: f32 = 0.26;
 
 pub(super) fn released_note() -> &'static str {
@@ -69,6 +67,8 @@ pub(super) fn disconnect_label() -> &'static str {
 pub(super) const TIMER_ANIMATE: usize = 1;
 pub(super) const TIMER_TIP: usize = 2;
 pub(super) const TIMER_AUTOHIDE: usize = 3;
+pub(super) const TIMER_FILES_AUTOCLOSE: usize = 4;
+pub(super) const TIMER_POP_ANIM: usize = 5;
 pub(super) const WM_APP_UPDATE: u32 = WM_APP + 1;
 pub(super) const WM_APP_FOLLOW: u32 = WM_APP + 2;
 pub(super) const WM_APP_STATS: u32 = WM_APP + 3;
@@ -84,6 +84,10 @@ pub(super) struct Pal {
     pub(super) glass_tint: u32,
     pub(super) glass_bar_a: f32,
     pub(super) glass_pop_a: f32,
+    pub(super) glass_rim_top: (u32, f32),
+    pub(super) glass_rim_bot: (u32, f32),
+    pub(super) glass_spec: (u32, f32),
+    pub(super) glass_sheen: (u32, f32),
     pub(super) glass_hover: (u32, f32),
     pub(super) glass_down: (u32, f32),
     pub(super) glass_open: (u32, f32),
@@ -115,7 +119,6 @@ pub(super) struct Pal {
     pub(super) slider_track: u32,
     pub(super) slider_fill: u32,
     pub(super) slider_knob: u32,
-    pub(super) slider_knob_drag: u32,
     pub(super) radio_on: u32,
     pub(super) radio_off: u32,
     pub(super) primary: u32,
@@ -154,12 +157,16 @@ pub(super) const PAL_DARK: Pal = Pal {
     bar_bg: 0x1b1d24,
     pop_bg: 0x22252e,
     glass_tint: 0x0b0e17,
-    glass_bar_a: 0.16,
-    glass_pop_a: 0.24,
-    glass_hover: (0xffffff, 0.11),
-    glass_down: (0xffffff, 0.07),
-    glass_open: (0xffffff, 0.16),
-    glass_sep: (0xffffff, 0.09),
+    glass_bar_a: 0.12,
+    glass_pop_a: 0.18,
+    glass_rim_top: (0xffffff, 0.20),
+    glass_rim_bot: (0xffffff, 0.07),
+    glass_spec: (0xffffff, 0.18),
+    glass_sheen: (0xffffff, 0.045),
+    glass_hover: (0xffffff, 0.16),
+    glass_down: (0xffffff, 0.10),
+    glass_open: (0xffffff, 0.15),
+    glass_sep: (0xffffff, 0.12),
     glass_chip_bg: (0xffffff, 0.08),
     glass_chip_hover: (0xffffff, 0.15),
     glass_disc_bg: (0xff453a, 0.22),
@@ -187,7 +194,6 @@ pub(super) const PAL_DARK: Pal = Pal {
     slider_track: 0x3d404d,
     slider_fill: 0xf0f1f5,
     slider_knob: 0xffffff,
-    slider_knob_drag: 0xffffff,
     radio_on: 0xf5f5f7,
     radio_off: 0x858996,
     primary: 0x3484e0,
@@ -226,8 +232,12 @@ pub(super) const PAL_LIGHT: Pal = Pal {
     bar_bg: 0xf3f4f7,
     pop_bg: 0xf7f8fb,
     glass_tint: 0xffffff,
-    glass_bar_a: 0.38,
-    glass_pop_a: 0.48,
+    glass_bar_a: 0.28,
+    glass_pop_a: 0.38,
+    glass_rim_top: (0x000000, 0.07),
+    glass_rim_bot: (0x000000, 0.12),
+    glass_spec: (0xffffff, 0.85),
+    glass_sheen: (0xffffff, 0.16),
     glass_hover: (0x000000, 0.065),
     glass_down: (0x000000, 0.11),
     glass_open: (0x000000, 0.095),
@@ -259,7 +269,6 @@ pub(super) const PAL_LIGHT: Pal = Pal {
     slider_track: 0xd8dbe3,
     slider_fill: 0x1d1d1f,
     slider_knob: 0xffffff,
-    slider_knob_drag: 0x1d1d1f,
     radio_on: 0x1d1d1f,
     radio_off: 0x8e919c,
     primary: 0x167be8,
@@ -331,6 +340,7 @@ pub(super) enum Part {
     Monitor,
     Quality,
     Audio,
+    Files,
     More,
     Full,
     Disconnect,
@@ -350,19 +360,6 @@ pub(super) enum Chip {
 }
 
 impl Chip {
-    pub(super) fn on(self, q: &quality::Choice, a: &AudioCfg) -> bool {
-        match self {
-            Chip::Res(r) => q.res == r,
-            Chip::Fps(f) => q.fps == f,
-            Chip::Mbps(m) => q.mbps == m,
-            Chip::Sharp(s) => q.sharp == s,
-            Chip::RelayOnly(r) => q.relay_only == r,
-            Chip::AudioEnabled(e) => a.enabled == e,
-            Chip::AudioLossless(l) => a.lossless == l,
-            Chip::AudioCh(ch) => a.channels == ch,
-        }
-    }
-
     pub(super) fn choose(self) {
         match self {
             Chip::Res(r) => quality::choose(|c| c.res = r),
@@ -417,6 +414,11 @@ pub(super) enum MonAction {
     MoreBackFromMacKeys,
     /// Mac host: send `mac_keys::SHORTCUTS[i]`.
     SendMacShortcut(usize),
+    FilesPick,
+    FilesOpenDefaultDir,
+    FilesCancel(String),
+    FilesRetry(String),
+    FilesOpenFolder(std::path::PathBuf),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -457,6 +459,14 @@ pub(super) struct Metrics {
     pub(super) end_h: i32,
     pub(super) sep_h: i32,
 }
+
+/// Typography weights for macOS-like menu and toolbar legibility (`FW_MEDIUM = 500`).
+#[allow(dead_code)]
+pub(super) const FONT_WEIGHT_REGULAR: i32 = 400;
+#[allow(dead_code)]
+pub(super) const FONT_WEIGHT_MEDIUM: i32 = 500;
+#[allow(dead_code)]
+pub(super) const FONT_WEIGHT_SEMIBOLD: i32 = 600;
 
 pub(super) const IN_CAPTION: Metrics = Metrics { font: 12, badge_h: 24, icon_w: 30, icon_h: 26, min_end_w: 50, end_h: 24, sep_h: 14 };
 pub(super) const IN_BAR: Metrics = Metrics { font: 12, badge_h: 26, icon_w: 30, icon_h: 26, min_end_w: 48, end_h: 26, sep_h: 14 };
@@ -499,6 +509,8 @@ pub(super) struct Look {
     pub(super) host_linux: bool,
     pub(super) invert_scroll: bool,
     pub(super) swap_ctrl_cmd: bool,
+    pub(super) file_active: bool,
+    pub(super) file_jobs: Vec<crate::files::TransferJobSnapshot>,
 }
 
 /// Lightweight snapshot for caption/bar repaints and non-popup ticks:
@@ -547,6 +559,8 @@ pub(super) fn look_bar() -> Look {
         host_linux: quality.host_linux(),
         invert_scroll: quality.invert_scroll(),
         swap_ctrl_cmd: quality.effective_swap_ctrl_cmd(),
+        file_active: win.toolbar.has_active_files(),
+        file_jobs: Vec::new(),
     }
 }
 
@@ -596,6 +610,8 @@ pub(super) fn look() -> Look {
         host_linux: quality.host_linux(),
         invert_scroll: quality.invert_scroll(),
         swap_ctrl_cmd: quality.effective_swap_ctrl_cmd(),
+        file_active: win.toolbar.has_active_files(),
+        file_jobs: win.toolbar.file_jobs.lock().unwrap().clone(),
     }
 }
 
@@ -626,12 +642,16 @@ pub(super) struct State {
     pub(super) held: bool,
     pub(super) tip_at: Option<Instant>,
     pub(super) hide_at: Option<Instant>,
+    pub(super) files_autoclose_at: Option<Instant>,
+    pub(super) files_hover: bool,
     pub(super) measure_dc: Option<super::layout::MeasureDc>,
     pub(super) stats: bool,
-    /// The 画面 menu is open; its chips in this window's pixels.
+    /// The picture cascade is open.
     pub(super) menu: bool,
     /// The 声音 menu is open.
     pub(super) audio_menu: bool,
+    /// The minimalist file transfer floating panel is open.
+    pub(super) files_menu: bool,
     /// The 屏幕 / 虚拟屏 dropdown menu is open.
     pub(super) monitor_menu: bool,
     /// The ··· more utilities menu is open.
@@ -655,9 +675,6 @@ pub(super) struct State {
     pub(super) mon_hover: Option<usize>,
     pub(super) mon_hover_since: Option<Instant>,
     pub(super) mon_pressed: Option<usize>,
-    pub(super) chips: Vec<(Chip, RECT)>,
-    pub(super) chip_hover: Option<Chip>,
-    pub(super) chip_pressed: Option<Chip>,
     /// The 声音 menu's volume sliders in this window's pixels.
     pub(super) sliders: Vec<(SliderId, SliderRects)>,
     pub(super) slider_hover: Option<SliderId>,
@@ -675,6 +692,10 @@ pub(super) struct State {
     pub(super) bar_glass: bool,
     pub(super) pop_glass: bool,
     pub(super) tip_glass: bool,
+    /// Whether each floating window is currently in `WS_EX_LAYERED` GPU Liquid Glass mode.
+    pub(super) bar_gpu_glass: bool,
+    pub(super) pop_gpu_glass: bool,
+    pub(super) tip_gpu_glass: bool,
     pub(super) last_light: bool,
     pub(super) last_trans: bool,
     /// Full-screen bar controls in `bar_hwnd`'s client pixels.
@@ -682,6 +703,8 @@ pub(super) struct State {
     /// Current screen rects of the full-screen bar and active popup (for `near()`).
     pub(super) bar_screen: RECT,
     pub(super) panel_screen: Option<RECT>,
+    /// Mac-parity multi-level hover-cascading menu state.
+    pub(super) cascade: super::cascade::CascadeState,
     /// Tooltip text currently displayed in `tip_hwnd`.
     pub(super) tip_text: String,
     /// Horizontal center ratio (`0.0..=1.0`, default `0.5`) of the fullscreen handle & bar.
@@ -726,6 +749,7 @@ pub(super) fn dismiss_popup_state(s: &mut State) -> bool {
     let closed = std::mem::take(&mut s.stats)
         | std::mem::take(&mut s.menu)
         | std::mem::take(&mut s.audio_menu)
+        | std::mem::take(&mut s.files_menu)
         | std::mem::take(&mut s.monitor_menu)
         | std::mem::take(&mut s.more_menu);
     if closed {
@@ -741,6 +765,9 @@ pub(super) fn dismiss_popup_state(s: &mut State) -> bool {
         s.mon_hover_since = None;
         s.mon_pressed = None;
         s.mon_closing.clear();
+        s.files_autoclose_at = None;
+        s.files_hover = false;
+        s.cascade.reset();
     }
     closed
 }
@@ -787,11 +814,37 @@ pub(crate) struct ToolbarInstance {
     /// Picture paused or session over; read by the timer without building a Look.
     pub(crate) hold: AtomicBool,
     pub(crate) hwnd: AtomicIsize,
+    pub(super) file_peer: Mutex<Option<(iroh::EndpointId, crate::files::FileTransferHandle)>>,
+    pub(super) file_jobs: Mutex<Vec<crate::files::TransferJobSnapshot>>,
 }
 
 impl ToolbarInstance {
     #[cfg(test)]
     pub(crate) fn badge(&self) -> String { self.info.lock().unwrap().badge.clone() }
+
+    pub(super) fn has_active_files(&self) -> bool {
+        self.file_jobs.lock().unwrap().iter().any(|j| {
+            matches!(
+                j.phase,
+                crate::files::Phase::Preparing
+                    | crate::files::Phase::Transferring
+                    | crate::files::Phase::Reconnecting
+            )
+        })
+    }
+
+    pub(super) fn all_files_completed(&self) -> bool {
+        let jobs = self.file_jobs.lock().unwrap();
+        !jobs.is_empty() && jobs.iter().all(|j| j.phase == crate::files::Phase::Completed)
+    }
+
+    pub(super) fn clear_completed_files(&self) {
+        self.file_jobs
+            .lock()
+            .unwrap()
+            .retain(|j| j.phase != crate::files::Phase::Completed);
+    }
+
 
     pub(crate) fn refresh(&self) {
         let hwnd = HWND(self.hwnd.load(Ordering::Acquire) as *mut _);
@@ -803,6 +856,8 @@ impl ToolbarInstance {
             info: Mutex::new(Info { tone: Tone::Fair, badge: String::new(), rows: Vec::new() }),
             hold: AtomicBool::new(false),
             hwnd: AtomicIsize::new(0),
+            file_peer: Mutex::new(None),
+            file_jobs: Mutex::new(Vec::new()),
         }
     }
 }

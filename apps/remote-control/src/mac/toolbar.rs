@@ -54,3 +54,45 @@ pub fn closed(why: &str) {
 pub fn refresh() {
     crate::window::refresh_chrome();
 }
+
+static FILE_PEER: Mutex<Option<(iroh::EndpointId, crate::files::FileTransferHandle)>> = Mutex::new(None);
+static FILE_JOBS: Mutex<Vec<crate::files::TransferJobSnapshot>> = Mutex::new(Vec::new());
+
+pub fn set_file_transfer(target: Option<(iroh::EndpointId, crate::files::FileTransferHandle)>) {
+    let empty = target.is_none();
+    *FILE_PEER.lock().unwrap() = target;
+    if empty {
+        FILE_JOBS.lock().unwrap().clear();
+    }
+    refresh();
+}
+
+pub fn set_file_jobs(jobs: Vec<crate::files::TransferJobSnapshot>) {
+    *FILE_JOBS.lock().unwrap() = jobs;
+    refresh();
+}
+
+pub fn file_jobs() -> Vec<crate::files::TransferJobSnapshot> {
+    FILE_JOBS.lock().unwrap().clone()
+}
+
+pub fn send_files(sources: Vec<std::path::PathBuf>) {
+    if sources.is_empty() {
+        return;
+    }
+    if let Some((peer, handle)) = FILE_PEER.lock().unwrap().clone() {
+        let _ = handle.request(crate::files::FileCommand::Send { peer, sources });
+    }
+}
+
+pub fn cancel_file_job(job_id: String) {
+    if let Some((_, handle)) = FILE_PEER.lock().unwrap().clone() {
+        let _ = handle.request(crate::files::FileCommand::Cancel { job_id });
+    }
+}
+
+pub fn retry_file_job(job_id: String) {
+    if let Some((_, handle)) = FILE_PEER.lock().unwrap().clone() {
+        let _ = handle.request(crate::files::FileCommand::Retry { job_id });
+    }
+}

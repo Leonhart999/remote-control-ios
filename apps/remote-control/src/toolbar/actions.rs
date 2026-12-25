@@ -1,11 +1,15 @@
 //! Public toolbar API, window creation, input/action dispatch, timers, and Win32 window procs.
 
-use std::{collections::HashSet, sync::atomic::Ordering, time::Instant};
+use std::{
+    collections::HashSet,
+    sync::atomic::Ordering,
+    time::{Duration, Instant},
+};
 
 use windows::{
     Win32::{
         Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
-        Graphics::Gdi::{InvalidateRect, ScreenToClient, UpdateWindow},
+        Graphics::Gdi::{InvalidateRect, ScreenToClient, UpdateWindow, ValidateRect},
         System::LibraryLoader::GetModuleHandleW,
         UI::{
             Input::KeyboardAndMouse::{
@@ -19,6 +23,7 @@ use windows::{
 };
 
 use super::*;
+use crate::window::invalidate_caption;
 use crate::{
     audio, gdi,
     i18n::tr,
@@ -107,7 +112,115 @@ pub fn dismiss() -> bool {
 
 /// Whether any title-bar / floating-bar popup is currently open.
 pub fn has_popup() -> bool {
-    with(|s| s.stats || s.menu || s.audio_menu || s.monitor_menu || s.more_menu).unwrap_or(false)
+    with(|s| s.stats || s.menu || s.audio_menu || s.files_menu || s.monitor_menu || s.more_menu)
+        .unwrap_or(false)
+}
+
+pub fn set_file_transfer(target: Option<(iroh::EndpointId, crate::files::FileTransferHandle)>) {
+    let win = crate::window::current_instance();
+    let empty = target.is_none();
+    *win.toolbar.file_peer.lock().unwrap() = target;
+    if empty {
+        win.toolbar.file_jobs.lock().unwrap().clear();
+    }
+    refresh();
+}
+
+pub fn set_file_jobs(jobs: Vec<crate::files::TransferJobSnapshot>) {
+    let win = crate::window::current_instance();
+    *win.toolbar.file_jobs.lock().unwrap() = jobs;
+    refresh();
+}
+
+pub fn send_files(sources: Vec<std::path::PathBuf>) {
+    if sources.is_empty() {
+        return;
+    }
+    let win = crate::window::current_instance();
+    let target = win.toolbar.file_peer.lock().unwrap().clone();
+    if let Some((peer, handle)) = target {
+        let _ = handle.request(crate::files::FileCommand::Send { peer, sources });
+        with(|s| {
+            s.open = true;
+            s.files_menu = true;
+            s.stats = false;
+            s.menu = false;
+            s.audio_menu = false;
+            s.monitor_menu = false;
+            s.more_menu = false;
+            s.mon_hover = None;
+            s.mon_pressed = None;
+        });
+        changed();
+    }
+}
+
+fn pick_files_async(owner: HWND) {
+    let owner_raw = owner.0 as isize;
+    let win_handle = crate::window::bound_handle();
+    std::thread::spawn(move || {
+        let Ok(paths) = pick_windows_files(owner_raw) else {
+            return;
+        };
+        if paths.is_empty() {
+            return;
+        }
+        if let Some(w) = win_handle {
+            w.with(|| send_files(paths));
+        }
+    });
+}
+
+fn pick_windows_files(owner: isize) -> anyhow::Result<Vec<std::path::PathBuf>> {
+    use std::{ffi::OsString, os::windows::ffi::OsStringExt, path::PathBuf};
+    use windows::Win32::{
+        Foundation::ERROR_CANCELLED,
+        System::Com::{
+            CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+            CoTaskMemFree, CoUninitialize,
+        },
+        UI::Shell::{
+            FOS_ALLOWMULTISELECT, FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, FileOpenDialog,
+            IFileOpenDialog, SIGDN_FILESYSPATH,
+        },
+    };
+
+    unsafe {
+        let coinit = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+        let res = (|| -> anyhow::Result<Vec<PathBuf>> {
+            let picker: IFileOpenDialog =
+                CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
+            picker.SetOptions(
+                picker.GetOptions()?
+                    | FOS_FORCEFILESYSTEM
+                    | FOS_NOCHANGEDIR
+                    | FOS_ALLOWMULTISELECT,
+            )?;
+            if let Err(e) = picker.Show((owner != 0).then_some(HWND(owner as *mut _))) {
+                if e.code() == ERROR_CANCELLED.to_hresult() {
+                    return Ok(Vec::new());
+                }
+                return Err(e.into());
+            }
+            let items = picker.GetResults()?;
+            let mut out = Vec::new();
+            for i in 0..items.GetCount()? {
+                let raw = items.GetItemAt(i)?.GetDisplayName(SIGDN_FILESYSPATH)?;
+                let mut len = 0usize;
+                while *raw.0.add(len) != 0 {
+                    len += 1;
+                }
+                let s = OsString::from_wide(std::slice::from_raw_parts(raw.0, len));
+                CoTaskMemFree(Some(raw.0 as *const _));
+                out.push(PathBuf::from(s));
+            }
+            Ok(out)
+        })();
+        if coinit {
+            CoUninitialize();
+        }
+        res
+    }
 }
 
 pub fn on_no_display_changed(on: bool) {
@@ -304,10 +417,13 @@ pub(crate) fn open(owner: HWND) -> windows::core::Result<()> {
             held: false,
             tip_at: None,
             hide_at: None,
+            files_autoclose_at: None,
+            files_hover: false,
             measure_dc: None,
             stats: false,
             menu: false,
             audio_menu: false,
+            files_menu: false,
             monitor_menu: false,
             more_menu: false,
             more_privacy: false,
@@ -326,9 +442,6 @@ pub(crate) fn open(owner: HWND) -> windows::core::Result<()> {
             mon_hover: None,
             mon_hover_since: None,
             mon_pressed: None,
-            chips: Vec::new(),
-            chip_hover: None,
-            chip_pressed: None,
             sliders: Vec::new(),
             slider_hover: None,
             slider_drag: None,
@@ -343,11 +456,15 @@ pub(crate) fn open(owner: HWND) -> windows::core::Result<()> {
             bar_glass,
             pop_glass,
             tip_glass,
+            bar_gpu_glass: false,
+            pop_gpu_glass: false,
+            tip_gpu_glass: false,
             last_light: theme::light(),
             last_trans: theme::transparency_enabled(),
             parts: Vec::new(),
             bar_screen: RECT::default(),
             panel_screen: None,
+            cascade: CascadeState::new(),
             tip_text: String::new(),
             tab_x_ratio: 0.5,
             tab_hover: false,
@@ -378,6 +495,13 @@ fn changed() {
     }
 }
 
+/// Hovering onto or off a cascading submenu: relayout and repaint only `pop_hwnd`,
+/// reusing the cached item tree without repainting the bar or title bar.
+fn cascade_layout_changed() {
+    with(|s| s.cascade.reuse_items_once = true);
+    sync_ui(toolbar(), SyncDirty { bar: false, pop: true, tip: false });
+}
+
 /// Periodic network stats tick (`update`/`closed`): only repaint the bar when its
 /// badge/tone/hold actually changed, and only repaint `pop_hwnd` when the stats
 /// panel itself is open so static settings panels never redraw or churn Z-order.
@@ -399,16 +523,6 @@ fn stats_changed() {
         if !full && bar_changed && !owner.0.is_null() {
             invalidate_caption(owner);
         }
-    }
-}
-
-fn invalidate_caption(owner: HWND) {
-    let px = gdi::scale(owner);
-    let mut c = RECT::default();
-    unsafe {
-        let _ = GetClientRect(owner, &mut c);
-        c.bottom = c.bottom.min(px(CAPTION));
-        let _ = InvalidateRect(Some(owner), Some(&c), false);
     }
 }
 
@@ -830,6 +944,29 @@ pub(super) fn run_mon_action(st: &mut State, action: MonAction) -> MonEffect {
                 window::send_chord(k.scans);
             }
         }
+        MonAction::FilesPick => {
+            pick_files_async(st.owner);
+        }
+        MonAction::FilesOpenDefaultDir => {
+            if window::input() {
+                window::send_ctrl(Msg::OpenFileTransferDir);
+            }
+        }
+        MonAction::FilesCancel(job_id) => {
+            let win = crate::window::current_instance();
+            if let Some((_, handle)) = win.toolbar.file_peer.lock().unwrap().clone() {
+                let _ = handle.request(crate::files::FileCommand::Cancel { job_id });
+            }
+        }
+        MonAction::FilesRetry(job_id) => {
+            let win = crate::window::current_instance();
+            if let Some((_, handle)) = win.toolbar.file_peer.lock().unwrap().clone() {
+                let _ = handle.request(crate::files::FileCommand::Retry { job_id });
+            }
+        }
+        MonAction::FilesOpenFolder(path) => {
+            let _ = crate::files::open_containing_folder(&path);
+        }
     }
     MonEffect::Refresh
 }
@@ -879,7 +1016,7 @@ fn toolbar_hold_flags() -> bool {
 }
 
 fn popup(st: &State) -> bool {
-    st.stats || st.menu || st.audio_menu || st.monitor_menu || st.more_menu
+    st.stats || st.menu || st.audio_menu || st.files_menu || st.monitor_menu || st.more_menu
 }
 
 pub(super) fn autohide_deadline(st: &mut State, held: bool, now: Instant) -> Option<Instant> {
@@ -917,16 +1054,38 @@ pub(super) fn sync_timers(hwnd: HWND, st: &mut State) {
         st.hover.and_then(|(k, t)| matches!(k, Hot::Part(p) if has_tip(p)).then_some(t + TIP_DELAY))
     } else { None };
     set_deadline(hwnd, TIMER_TIP, &mut st.tip_at, tip.filter(|t| *t > now), now);
+    let win = crate::window::current_instance();
+    let files_done = st.files_menu && !st.files_hover && win.toolbar.all_files_completed();
+    let files_at = files_done.then(|| st.files_autoclose_at.unwrap_or(now + FILES_AUTOCLOSE));
+    set_deadline(hwnd, TIMER_FILES_AUTOCLOSE, &mut st.files_autoclose_at, files_at, now);
 }
 
 fn timer_fired(hwnd: HWND, id: usize) {
-    let repaint_tip = with(|st| {
+    let (repaint_tip, repaint_all) = with(|st| {
         let now = Instant::now();
+        if id == TIMER_FILES_AUTOCLOSE {
+            if st.files_autoclose_at.is_none_or(|at| at > now) {
+                return (false, false);
+            }
+            set_deadline(hwnd, id, &mut st.files_autoclose_at, None, now);
+            let win = crate::window::current_instance();
+            if st.files_menu && !st.files_hover && win.toolbar.all_files_completed() {
+                st.files_menu = false;
+                st.mon_hover = None;
+                st.mon_hover_since = None;
+                st.mon_pressed = None;
+                win.toolbar.clear_completed_files();
+                sync_timers(hwnd, st);
+                return (false, true);
+            }
+            sync_timers(hwnd, st);
+            return (false, false);
+        }
         let slot = if id == TIMER_TIP { &mut st.tip_at } else { &mut st.hide_at };
         // A queued WM_TIMER can outlive a mouse move, hold transition or cancellation.
-        if slot.is_none_or(|at| at > now) { return false; }
+        if slot.is_none_or(|at| at > now) { return (false, false); }
         set_deadline(hwnd, id, slot, None, now);
-        if id == TIMER_TIP { return true; }
+        if id == TIMER_TIP { return (true, false); }
         let held = toolbar_hold_flags() || popup(st) || st.slider_drag.is_some();
         if autohide_deadline(st, held, now).is_some_and(|at| at <= now) {
             if near(hwnd, st) {
@@ -940,9 +1099,13 @@ fn timer_fired(hwnd: HWND, id: usize) {
             }
         }
         sync_timers(hwnd, st);
-        false
-    }).unwrap_or(false);
-    if repaint_tip { sync_ui(hwnd, SyncDirty::TIP_ONLY); }
+        (false, false)
+    }).unwrap_or((false, false));
+    if repaint_all {
+        sync_ui(hwnd, SyncDirty::ALL);
+    } else if repaint_tip {
+        sync_ui(hwnd, SyncDirty::TIP_ONLY);
+    }
 }
 
 fn animate(hwnd: HWND) {
@@ -972,12 +1135,6 @@ fn part_at(st: &State, lp: LPARAM) -> Option<Part> {
         return None;
     }
     st.parts.iter().find(|(_, r)| gdi::inside(r, x, y)).map(|(p, _)| *p)
-}
-
-/// The 画面 menu's chip at a point in this window.
-fn chip_at(st: &State, lp: LPARAM) -> Option<Chip> {
-    let (x, y) = ((lp.0 & 0xffff) as i16 as i32, ((lp.0 >> 16) & 0xffff) as i16 as i32);
-    st.chips.iter().find(|(_, r)| gdi::inside(r, x, y)).map(|(c, _)| *c)
 }
 
 pub(super) fn slider_at(st: &State, lp: LPARAM) -> Option<(SliderId, RECT)> {
@@ -1027,14 +1184,15 @@ fn toggle_audio_menu() {
         s.audio_menu = !s.audio_menu;
         s.stats = false;
         s.menu = false;
+        s.files_menu = false;
         s.monitor_menu = false;
         s.more_menu = false;
         s.mon_view = MonView::List;
         s.mon_field = None;
-        s.chip_hover = None;
         s.sliders.clear();
         s.slider_hover = None;
         s.slider_drag = None;
+        s.cascade.reset();
     });
     if stop_win_watch {
         window::request_remote_windows(false);
@@ -1052,6 +1210,7 @@ fn act(part: Part) {
                 s.stats = if s.stats { false } else { has_rows };
                 s.menu = false;
                 s.audio_menu = false;
+                s.files_menu = false;
                 s.monitor_menu = false;
                 s.more_menu = false;
                 s.mon_view = MonView::List;
@@ -1059,6 +1218,7 @@ fn act(part: Part) {
                 s.sliders.clear();
                 s.slider_hover = None;
                 s.slider_drag = None;
+                s.cascade.reset();
             });
             if stop_win_watch {
                 window::request_remote_windows(false);
@@ -1072,14 +1232,15 @@ fn act(part: Part) {
                 s.menu = !s.menu;
                 s.stats = false;
                 s.audio_menu = false;
+                s.files_menu = false;
                 s.monitor_menu = false;
                 s.more_menu = false;
                 s.mon_view = MonView::List;
                 s.mon_field = None;
-                s.chip_hover = None;
                 s.sliders.clear();
                 s.slider_hover = None;
                 s.slider_drag = None;
+                s.cascade.reset();
             });
             if stop_win_watch {
                 window::request_remote_windows(false);
@@ -1087,6 +1248,31 @@ fn act(part: Part) {
             changed();
         }
         Part::Audio => toggle_audio_menu(),
+        Part::Files => {
+            let mut stop_win_watch = false;
+            with(|s| {
+                stop_win_watch = s.monitor_menu;
+                s.files_menu = !s.files_menu;
+                s.stats = false;
+                s.menu = false;
+                s.audio_menu = false;
+                s.monitor_menu = false;
+                s.more_menu = false;
+                s.mon_view = MonView::List;
+                s.mon_field = None;
+                s.mon_hover = None;
+                s.mon_hover_since = None;
+                s.mon_pressed = None;
+                s.sliders.clear();
+                s.slider_hover = None;
+                s.slider_drag = None;
+                s.cascade.reset();
+            });
+            if stop_win_watch {
+                window::request_remote_windows(false);
+            }
+            changed();
+        }
         Part::Monitor => {
             let opened = with(|s| {
                 s.monitor_menu = !s.monitor_menu;
@@ -1094,15 +1280,16 @@ fn act(part: Part) {
                 s.stats = false;
                 s.menu = false;
                 s.audio_menu = false;
+                s.files_menu = false;
                 s.more_menu = false;
                 s.mon_field = None;
                 s.mon_hover = None;
                 s.mon_hover_since = None;
                 s.mon_pressed = None;
-                s.chip_hover = None;
                 s.sliders.clear();
                 s.slider_hover = None;
                 s.slider_drag = None;
+                s.cascade.reset();
                 s.monitor_menu
             })
             .unwrap_or(false);
@@ -1122,16 +1309,17 @@ fn act(part: Part) {
                 s.stats = false;
                 s.menu = false;
                 s.audio_menu = false;
+                s.files_menu = false;
                 s.monitor_menu = false;
                 s.mon_view = MonView::List;
                 s.mon_field = None;
                 s.mon_hover = None;
                 s.mon_hover_since = None;
                 s.mon_pressed = None;
-                s.chip_hover = None;
                 s.sliders.clear();
                 s.slider_hover = None;
                 s.slider_drag = None;
+                s.cascade.reset();
             });
             window::release_mouse_capture();
             if stop_win_watch {
@@ -1162,13 +1350,18 @@ unsafe fn wndproc_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             WM_ERASEBKGND => LRESULT(1),
             WM_NCACTIVATE => DefWindowProcW(hwnd, WM_NCACTIVATE, WPARAM(1), lp),
             WM_PAINT => {
-                paint_bar_window(hwnd);
+                if with(|s| s.bar_gpu_glass).unwrap_or(false) {
+                    let _ = ValidateRect(Some(hwnd), None);
+                } else {
+                    paint_bar_window(hwnd);
+                }
                 LRESULT(0)
             }
             WM_TIMER => {
                 match wp.0 {
                     TIMER_ANIMATE => animate(hwnd),
-                    TIMER_TIP | TIMER_AUTOHIDE => timer_fired(hwnd, wp.0),
+                    TIMER_POP_ANIM => animate_pop(hwnd),
+                    TIMER_TIP | TIMER_AUTOHIDE | TIMER_FILES_AUTOCLOSE => timer_fired(hwnd, wp.0),
                     _ => {}
                 }
                 LRESULT(0)
@@ -1283,6 +1476,10 @@ unsafe fn wndproc_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 LRESULT(0)
             }
             WM_DESTROY => {
+                let pic = window::picture();
+                if crate::liquid_glass::clear_overlay(pic) {
+                    window::wake_present();
+                }
                 with(|s| { s.measure_dc = None; });
                 LRESULT(0)
             }
@@ -1303,6 +1500,112 @@ unsafe fn wndproc_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESU
     }
 }
 
+fn repaint_pop_now(hwnd: HWND) {
+    let (gpu_glass, panel_rect, owner) = with(|s| (s.pop_gpu_glass, s.panel_screen, s.owner))
+        .unwrap_or((false, None, HWND::default()));
+    if gpu_glass && let Some(r) = panel_rect {
+        let px = gdi::scale(owner);
+        paint_pop_layered(hwnd, r, px(14) as f32);
+    } else {
+        unsafe {
+            let _ = InvalidateRect(Some(hwnd), None, false);
+            let _ = UpdateWindow(hwnd);
+        }
+    }
+}
+
+fn animate_pop(hwnd: HWND) {
+    let (repaint, keep, pop_hwnd) = with(|s| {
+        let (repaint, keep) = step_cascade_anim(s);
+        (repaint, keep, s.pop_hwnd)
+    })
+    .unwrap_or((false, false, HWND::default()));
+    if !keep {
+        unsafe {
+            let _ = KillTimer(Some(hwnd), TIMER_POP_ANIM);
+        }
+    }
+    if repaint && !pop_hwnd.0.is_null() {
+        repaint_pop_now(pop_hwnd);
+    }
+}
+
+fn run_cascade_action(st: &mut State, action: CascadeAction) -> MonEffect {
+    match action {
+        CascadeAction::Chip(c) => {
+            c.choose();
+            MonEffect::Refresh
+        }
+        CascadeAction::Mon(m) => {
+            let close_after = matches!(
+                m,
+                MonAction::SetMonitorDpi(..)
+                    | MonAction::InstallDriver
+                    | MonAction::MoreGameMouse
+                    | MonAction::MoreSendSas
+                    | MonAction::MoreUnlock
+                    | MonAction::MoreTerminal
+                    | MonAction::SendMacShortcut(_)
+            );
+            let eff = run_mon_action(st, m);
+            if close_after {
+                dismiss_popup_state(st);
+            }
+            eff
+        }
+        CascadeAction::SendPcShortcut(i) => {
+            if let Some(sc) = PC_SHORTCUTS.get(i) {
+                dismiss_popup_state(st);
+                window::send_chord(sc.scans);
+            }
+            MonEffect::Refresh
+        }
+        CascadeAction::CreateVdisplayPreset { width, height, hz, follow } => {
+            if !window::input() {
+                return MonEffect::Refresh;
+            }
+            let (w, h, r, dpi) = if follow {
+                let s = quality::follow_vdisplay_spec();
+                (s.width, s.height, s.hz, s.dpi_percent)
+            } else {
+                (width, height, hz, 0)
+            };
+            if crate::vdisplay::validate_spec(w, h, r).is_err() {
+                return MonEffect::Refresh;
+            }
+            let auto = window::no_display();
+            window::clear_vdisplay_error();
+            if window::try_send_ctrl(Msg::VirtualDisplayCreate {
+                width: w,
+                height: h,
+                hz: r,
+                dpi_percent: dpi,
+                auto,
+            }) {
+                if let Some(dev) = quality::current_device_id() {
+                    quality::save_vdisp_pref(&dev, |p| {
+                        p.auto_mode = follow;
+                        if auto {
+                            p.has_auto = true;
+                        }
+                        if !follow {
+                            p.custom_w = w;
+                            p.custom_h = h;
+                            p.custom_hz = r;
+                        }
+                    });
+                }
+                dismiss_popup_state(st);
+            } else {
+                window::set_vdisplay_error(
+                    tr("未发送创建请求：连接已断开", "Disconnected; display creation was not sent").into(),
+                );
+            }
+            MonEffect::Refresh
+        }
+    }
+}
+
 /// Popup window proc (Stats, Quality, Audio, Monitor, More, No-Display card).
 unsafe extern "system" fn pop_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     crate::window::dispatch_ui(hwnd, msg, wp, lp, pop_wndproc_message)
@@ -1317,13 +1620,17 @@ unsafe fn pop_wndproc_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
             WM_NCACTIVATE => DefWindowProcW(hwnd, WM_NCACTIVATE, WPARAM(1), lp),
             WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
             WM_PAINT => {
-                paint_pop_window(hwnd);
+                if with(|s| s.pop_gpu_glass).unwrap_or(false) {
+                    let _ = ValidateRect(Some(hwnd), None);
+                } else {
+                    paint_pop_window(hwnd);
+                }
                 LRESULT(0)
             }
             WM_SETCURSOR => {
                 let hand = with(|s| {
-                    s.chip_hover.is_some()
-                        || s.mon_hover.is_some()
+                    s.mon_hover.is_some()
+                        || s.cascade.hover.is_some()
                         || s.slider_hover.is_some()
                         || s.slider_drag.is_some()
                 })
@@ -1334,38 +1641,61 @@ unsafe fn pop_wndproc_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                 LRESULT(1)
             }
             WM_MOUSEMOVE => {
-                let (dragging_vol, again, hide_tip) = with(|s| {
+                let (dragging_vol, cascade_res, again, hide_tip, files_hover_changed) = with(|s| {
                     if let Some(id) = s.slider_drag
                         && let Some(track) = slider_track(s, id)
                     {
                         let x = (lp.0 & 0xffff) as i16 as i32;
-                        return (Some((id, slider_vol(&track, x))), false, false);
+                        return (Some((id, slider_vol(&track, x))), None, false, false, false);
                     }
-                    let chip = chip_at(s, lp);
-                    let mon_h = mon_hit_at(s, lp);
+                    let files_hover_changed = s.files_menu && !s.files_hover;
+                    if s.files_menu {
+                        s.files_hover = true;
+                    }
                     let s_hover = slider_at(s, lp).map(|(id, _)| id);
+                    let slider_changed = s_hover != s.slider_hover;
+                    s.slider_hover = s_hover;
+                    if is_cascade_active(s) {
+                        let pt = POINT {
+                            x: (lp.0 & 0xffff) as i16 as i32,
+                            y: ((lp.0 >> 16) & 0xffff) as i16 as i32,
+                        };
+                        let res = handle_cascade_move(s, pt);
+                        return (None, Some(res), slider_changed, false, files_hover_changed);
+                    }
+                    let mon_h = mon_hit_at(s, lp);
                     let mon_changed = mon_h != s.mon_hover;
-                    let again = chip != s.chip_hover || mon_changed || s_hover != s.slider_hover;
-                    s.chip_hover = chip;
-                    s.chip_pressed = s.chip_pressed.filter(|c| Some(*c) == chip);
+                    let again = mon_changed || slider_changed;
                     if mon_changed {
                         s.mon_hover = mon_h;
                         s.mon_hover_since = mon_h.map(|_| Instant::now());
                     }
                     s.mon_pressed = s.mon_pressed.filter(|i| Some(*i) == mon_h);
-                    s.slider_hover = s_hover;
-                    (None, again, mon_changed && s.tip_shown)
+                    (None, None, again, mon_changed && s.tip_shown, files_hover_changed)
                 })
-                .unwrap_or((None, false, false));
+                .unwrap_or((None, None, false, false, false));
                 if let Some((id, vol)) = dragging_vol {
                     apply_slider_live(id, vol);
-                    let _ = InvalidateRect(Some(hwnd), None, false);
-                    let _ = UpdateWindow(hwnd);
+                    repaint_pop_now(hwnd);
+                } else if let Some(res) = cascade_res {
+                    if res.start_anim {
+                        SetTimer(Some(toolbar()), TIMER_POP_ANIM, 10, None);
+                    }
+                    if res.layout_changed {
+                        cascade_layout_changed();
+                    } else if res.repaint || again {
+                        let paint_now = again
+                            || res.start_anim
+                            || with(|s| !s.cascade.anim_running || s.cascade.last_anim.elapsed() >= Duration::from_millis(8))
+                                .unwrap_or(true);
+                        if paint_now {
+                            repaint_pop_now(hwnd);
+                        }
+                    }
                 } else if again {
-                    let _ = InvalidateRect(Some(hwnd), None, false);
-                    let _ = UpdateWindow(hwnd);
+                    repaint_pop_now(hwnd);
                 }
-                if again { with(|s| sync_timers(toolbar(), s)); }
+                if again || files_hover_changed { with(|s| sync_timers(toolbar(), s)); }
                 if hide_tip {
                     sync_ui(toolbar(), SyncDirty::TIP_ONLY);
                 }
@@ -1373,26 +1703,32 @@ unsafe fn pop_wndproc_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                 LRESULT(0)
             }
             WM_MOUSELEAVE => {
-                let (again, hide_tip) = with(|s| {
+                let (again, start_anim, hide_tip) = with(|s| {
+                    s.files_hover = false;
                     if s.slider_drag.is_some() {
-                        return (false, false);
+                        return (false, false, false);
                     }
-                    if s.chip_hover.is_some() || s.mon_hover.is_some() || s.slider_hover.is_some() {
-                        s.chip_hover = None;
-                        s.chip_pressed = None;
+                    if is_cascade_active(s) {
+                        let (changed_hover, anim) = handle_cascade_leave(s);
+                        let had_slider = s.slider_hover.take().is_some();
+                        return (changed_hover || had_slider, anim, false);
+                    }
+                    if s.mon_hover.is_some() || s.slider_hover.is_some() {
                         s.mon_hover = None;
                         s.mon_hover_since = None;
                         s.mon_pressed = None;
                         s.slider_hover = None;
-                        return (true, s.tip_shown);
+                        return (true, false, s.tip_shown);
                     }
-                    (false, false)
+                    (false, false, false)
                 })
-                .unwrap_or((false, false));
+                .unwrap_or((false, false, false));
                 with(|s| { s.last_near = Instant::now(); sync_timers(toolbar(), s); });
+                if start_anim {
+                    SetTimer(Some(toolbar()), TIMER_POP_ANIM, 10, None);
+                }
                 if again {
-                    let _ = InvalidateRect(Some(hwnd), None, false);
-                    let _ = UpdateWindow(hwnd);
+                    repaint_pop_now(hwnd);
                 }
                 if hide_tip {
                     sync_ui(toolbar(), SyncDirty::TIP_ONLY);
@@ -1406,12 +1742,20 @@ unsafe fn pop_wndproc_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                     if let Some((id, track)) = slider_at(s, lp) {
                         s.slider_drag = Some(id);
                         s.slider_hover = Some(id);
-                        s.chip_pressed = None;
                         s.mon_pressed = None;
+                        s.cascade.pressed = None;
                         let x = (lp.0 & 0xffff) as i16 as i32;
                         return (Some((id, slider_vol(&track, x))), hide_tip);
                     }
-                    s.chip_pressed = chip_at(s, lp);
+                    if is_cascade_active(s) {
+                        let pt = POINT {
+                            x: (lp.0 & 0xffff) as i16 as i32,
+                            y: ((lp.0 >> 16) & 0xffff) as i16 as i32,
+                        };
+                        let hit = s.cascade.hit_at(pt);
+                        s.cascade.pressed = hit;
+                        return (None, hide_tip);
+                    }
                     s.mon_pressed = mon_hit_at(s, lp);
                     (None, hide_tip)
                 })
@@ -1423,8 +1767,7 @@ unsafe fn pop_wndproc_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                 if hide_tip {
                     sync_ui(toolbar(), SyncDirty::TIP_ONLY);
                 }
-                let _ = InvalidateRect(Some(hwnd), None, false);
-                let _ = UpdateWindow(hwnd);
+                repaint_pop_now(hwnd);
                 LRESULT(0)
             }
             WM_LBUTTONUP => {
@@ -1447,19 +1790,39 @@ unsafe fn pop_wndproc_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                     changed();
                     return LRESULT(0);
                 }
-                let (chip, mon) = with(|s| {
-                    let chip = s.chip_pressed.take().filter(|c| chip_at(s, lp) == Some(*c));
+                let (cascade_act, mon) = with(|s| {
+                    if is_cascade_active(s) {
+                        let pt = POINT {
+                            x: (lp.0 & 0xffff) as i16 as i32,
+                            y: ((lp.0 >> 16) & 0xffff) as i16 as i32,
+                        };
+                        let hit = s.cascade.hit_at(pt);
+                        let act = s
+                            .cascade
+                            .pressed
+                            .take()
+                            .filter(|i| hit == Some(*i))
+                            .and_then(|i| s.cascade.hits.get(i).and_then(|h| h.action.clone()));
+                        return (act, None);
+                    }
                     let mon = s
                         .mon_pressed
                         .take()
                         .filter(|i| mon_hit_at(s, lp) == Some(*i))
                         .and_then(|i| s.mon_hits.get(i).map(|(a, _)| a.clone()));
-                    (chip, mon)
+                    (None, mon)
                 })
                 .unwrap_or_default();
-                if let Some(c) = chip {
-                    c.choose();
-                    changed();
+                if let Some(action) = cascade_act {
+                    match with(|s| run_cascade_action(s, action)) {
+                        Some(MonEffect::Select(index)) => {
+                            window::select_monitor_index(index);
+                            if !window::detached() { window::request_remote_windows(false); }
+                            changed();
+                        }
+                        Some(MonEffect::Refresh) => changed(),
+                        _ => repaint_pop_now(hwnd),
+                    }
                 } else if let Some(action) = mon {
                     match with(|s| run_mon_action(s, action)) {
                         Some(MonEffect::Select(index)) => {
@@ -1468,11 +1831,10 @@ unsafe fn pop_wndproc_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                             changed();
                         }
                         Some(MonEffect::Refresh) => changed(),
-                        _ => { let _ = InvalidateRect(Some(hwnd), None, false); }
+                        _ => repaint_pop_now(hwnd),
                     }
                 } else {
-                    let _ = InvalidateRect(Some(hwnd), None, false);
-                    let _ = UpdateWindow(hwnd);
+                    repaint_pop_now(hwnd);
                 }
                 LRESULT(0)
             }
@@ -1503,7 +1865,11 @@ unsafe fn tip_wndproc_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
             WM_NCACTIVATE => DefWindowProcW(hwnd, WM_NCACTIVATE, WPARAM(1), lp),
             WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
             WM_PAINT => {
-                paint_tip_window(hwnd);
+                if with(|s| s.tip_gpu_glass).unwrap_or(false) {
+                    let _ = ValidateRect(Some(hwnd), None);
+                } else {
+                    paint_tip_window(hwnd);
+                }
                 LRESULT(0)
             }
             _ => DefWindowProcW(hwnd, msg, wp, lp),

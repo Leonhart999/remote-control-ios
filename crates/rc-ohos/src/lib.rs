@@ -1849,25 +1849,19 @@ pub unsafe extern "C" fn rc_ohos_send_file_text(json: *const c_char) -> bool {
     unsafe { file_operation(json, rc_mobile::files::Operation::SendText) }
 }
 
+
 /// # Safety
 /// `json` must be null or a valid NUL-terminated UTF-8 string.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rc_ohos_pull_files(json: *const c_char) -> bool {
-    unsafe { file_operation(json, rc_mobile::files::Operation::PullFiles) }
+pub unsafe extern "C" fn rc_ohos_cancel_file_transfer(json: *const c_char) -> bool {
+    unsafe { file_operation(json, rc_mobile::files::Operation::CancelTransfer) }
 }
 
 /// # Safety
 /// `json` must be null or a valid NUL-terminated UTF-8 string.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rc_ohos_accept_files(json: *const c_char) -> bool {
-    unsafe { file_operation(json, rc_mobile::files::Operation::AcceptFiles) }
-}
-
-/// # Safety
-/// `json` must be null or a valid NUL-terminated UTF-8 string.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rc_ohos_decline_files(json: *const c_char) -> bool {
-    unsafe { file_operation(json, rc_mobile::files::Operation::DeclineFiles) }
+pub unsafe extern "C" fn rc_ohos_retry_file_transfer(json: *const c_char) -> bool {
+    unsafe { file_operation(json, rc_mobile::files::Operation::RetryTransfer) }
 }
 
 #[cfg(test)]

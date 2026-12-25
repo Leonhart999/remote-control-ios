@@ -274,7 +274,7 @@ pub async fn create_endpoint(
     let map = build_relay_map(own_relays, &[], true);
     let mut builder = Endpoint::builder(presets::Minimal)
         .secret_key(secret)
-        .alpns(vec![ALPN.to_vec(), MEET_ALPN.to_vec()])
+        .alpns(vec![ALPN.to_vec(), MEET_ALPN.to_vec(), rc_proto::files::FILES_ALPN.to_vec()])
         .transport_config(meet_transport_config())
         .ca_tls_config(rc_relay::tls::ca())
         .path_selector(selector())

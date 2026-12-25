@@ -19,6 +19,10 @@ struct SessionView: View {
     @State private var keyBarOpen = false
     @State private var keyBarSystemKeyboard = false
     @State private var keyBarAutoOpened = false
+    @State private var controlCenterOpen = false
+    @State private var lockMouseAfterDismiss = false
+    @State private var rotateAfterDismiss = false
+    @State private var createDisplayAfterDismiss = false
     @State private var toolbarDimmed = false
     @State private var dimWork: DispatchWorkItem?
     @State private var lastToolbarWake: TimeInterval = 0
@@ -67,12 +71,13 @@ struct SessionView: View {
                         SessionToolbar(
                             model: model,
                             screen: screen,
-                            gamepads: gamepads,
                             keyBarOpen: keyBarOpen && isStreaming,
+                            controlCenterOpen: controlCenterOpen,
                             dimmed: toolbarDimmed && isStreaming,
                             isStreaming: isStreaming,
                             onTouch: { wakeToolbar() },
-                            onKeyboard: { toggleKeyBar() }
+                            onKeyboard: { toggleKeyBar() },
+                            onToggleControlCenter: { toggleControlCenter() }
                         )
                         if keyBarOpen && isStreaming {
                             KeyBar(
@@ -133,8 +138,32 @@ struct SessionView: View {
                     .animation(Theme.Motion.fade, value: model.hintCode)
             }
 
-            if isStreaming && !screen.capturingMouse {
+            if isStreaming && !screen.capturingMouse && !controlCenterOpen {
                 wheels
+            }
+
+            if controlCenterOpen && !screen.capturingMouse {
+                SessionControlCenter(
+                    model: model,
+                    screen: screen,
+                    gamepads: gamepads,
+                    isStreaming: isStreaming,
+                    onClose: { closeControlCenter() },
+                    onRotate: {
+                        rotateAfterDismiss = true
+                        closeControlCenter()
+                    },
+                    onCreateDisplay: {
+                        createDisplayAfterDismiss = true
+                        closeControlCenter()
+                    },
+                    onLockMouse: {
+                        lockMouseAfterDismiss = true
+                        closeControlCenter()
+                    }
+                )
+                .transition(reduceMotion ? .opacity : .scale(scale: 0.96).combined(with: .opacity))
+                .zIndex(20)
             }
 
             SessionToast(
@@ -189,6 +218,13 @@ struct SessionView: View {
         .onChange(of: model.gamepadSessionToken) { _ in gamepads.refresh() }
         .onChange(of: model.gamepadRumbleEnabled) { if !$0 { gamepads.stopRumble() } }
         .onChange(of: keyBarOpen) { _ in wakeToolbar() }
+        .onChange(of: controlCenterOpen) { _ in wakeToolbar() }
+        .onChange(of: model.layer) { layer in
+            if layer != .fullscreen && controlCenterOpen {
+                controlCenterOpen = false
+                model.setSessionSheetPresented(false)
+            }
+        }
         .onChange(of: isStreaming) { streaming in
             if !streaming && keyBarOpen { closeKeyBar(restoreFocus: false) }
         }
@@ -375,9 +411,49 @@ struct SessionView: View {
         if restoreFocus { screen.focusScreen() }
     }
 
+    private func toggleControlCenter() {
+        if controlCenterOpen {
+            closeControlCenter()
+        } else {
+            if keyBarOpen { closeKeyBar(restoreFocus: false) }
+            model.setSessionSheetPresented(true)
+            withAnimation(reduceMotion ? Theme.Motion.fade : Theme.Motion.quick) {
+                controlCenterOpen = true
+            }
+        }
+    }
+
+    private func closeControlCenter() {
+        guard controlCenterOpen else { return }
+        withAnimation(reduceMotion ? Theme.Motion.fade : Theme.Motion.quick) {
+            controlCenterOpen = false
+        }
+        let rotate = rotateAfterDismiss
+        let create = createDisplayAfterDismiss
+        let lockMouse = lockMouseAfterDismiss
+        rotateAfterDismiss = false
+        createDisplayAfterDismiss = false
+        lockMouseAfterDismiss = false
+        guard model.layer == .fullscreen else {
+            model.setSessionSheetPresented(false)
+            return
+        }
+        model.setSessionSheetPresented(false)
+        if create && !model.createVirtualDisplayOpen { model.openCreateVirtualDisplay() }
+        if lockMouse {
+            wakeToolbar()
+            DispatchQueue.main.async { screen.startMouseLock() }
+        }
+        if rotate {
+            wakeToolbar()
+            let scene = UIApplication.shared.connectedScenes.first { $0.activationState == .foregroundActive } as? UIWindowScene
+            model.toggleOrientation(in: scene)
+        }
+    }
+
     private func wakeToolbar() {
         if toolbarDimmed { toolbarDimmed = false }
-        if keyBarOpen {
+        if keyBarOpen || controlCenterOpen {
             dimWork?.cancel()
             dimWork = nil
             return
@@ -398,7 +474,7 @@ struct SessionView: View {
     /// Working on the picture tucks the toolbar away at once, as on Android; only the toolbar
     /// itself, the key bar and the options wake it.
     private func dimToolbar() {
-        guard !keyBarOpen else { return }
+        guard !keyBarOpen && !controlCenterOpen else { return }
         dimWork?.cancel()
         dimWork = nil
         if !toolbarDimmed { toolbarDimmed = true }

@@ -36,7 +36,7 @@ use super::{
     host, qr,
 };
 use crate::{
-    files::api::{FileCommand, FileUiEvent, TransferSnapshot, TransferState},
+    files::api::{Direction, FileCommand, FileUiEvent, Phase, TransferJobSnapshot},
     i18n::{self, LangPref, is_en, tr},
     meet,
     net::PathKind,
@@ -370,7 +370,7 @@ pub struct App {
     pub(super) theme_save_due: Option<(theme::ThemeAxes, Instant)>,
     pub(super) hosting_active: bool,
     file_picker: Option<(Option<EndpointId>, card_files::PickResult)>,
-    file_jobs: std::collections::HashMap<EndpointId, Vec<TransferSnapshot>>,
+    file_jobs: Vec<TransferJobSnapshot>,
     remote_cfg: Option<RemoteConfigModal>,
     pub(super) remote_cfg_generation: u64,
     admin_events: Arc<Mutex<Vec<RemoteAdminEvent>>>,
@@ -691,11 +691,13 @@ impl host::LobbyApp for App {
             match event {
                 FileUiEvent::Text { from, text } => self.incoming_text = Some((from, text)),
                 FileUiEvent::Error { message, .. } => self.toast(Tone::Err, message),
-                FileUiEvent::Jobs { peer, jobs } => {
-                    let previous = self.file_jobs.entry(peer).or_default();
-                    let sent = jobs.iter().any(|j| matches!(j.state, TransferState::Complete) &&
-                        !previous.iter().any(|old| old.id == j.id && matches!(old.state, TransferState::Complete)));
-                    *previous = jobs;
+                FileUiEvent::Jobs(jobs) => {
+                    let sent = jobs.iter().any(|j| {
+                        j.direction == Direction::Send
+                            && j.phase == Phase::Completed
+                            && !self.file_jobs.iter().any(|old| old.job_id == j.job_id && old.phase == Phase::Completed)
+                    });
+                    self.file_jobs = jobs;
                     if sent {
                         self.toast(Tone::Ok, tr("已送达", "Delivered"));
                     }

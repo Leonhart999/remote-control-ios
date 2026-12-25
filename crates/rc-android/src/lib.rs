@@ -753,20 +753,6 @@ fn file_operation(env: &mut JNIEnv<'_>, json: JString<'_>, op: rc_mobile::files:
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeAcceptFiles(
-    mut env: JNIEnv<'_>, _cls: JClass<'_>, json: JString<'_>,
-) -> jboolean {
-    file_operation(&mut env, json, rc_mobile::files::Operation::AcceptFiles)
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeDeclineFiles(
-    mut env: JNIEnv<'_>, _cls: JClass<'_>, json: JString<'_>,
-) -> jboolean {
-    file_operation(&mut env, json, rc_mobile::files::Operation::DeclineFiles)
-}
-
-#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSendFiles(
     mut env: JNIEnv<'_>, _cls: JClass<'_>, json: JString<'_>,
 ) -> jboolean {
@@ -781,10 +767,17 @@ pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSendFileT
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativePullFiles(
+pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeCancelFileTransfer(
     mut env: JNIEnv<'_>, _cls: JClass<'_>, json: JString<'_>,
 ) -> jboolean {
-    file_operation(&mut env, json, rc_mobile::files::Operation::PullFiles)
+    file_operation(&mut env, json, rc_mobile::files::Operation::CancelTransfer)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeRetryFileTransfer(
+    mut env: JNIEnv<'_>, _cls: JClass<'_>, json: JString<'_>,
+) -> jboolean {
+    file_operation(&mut env, json, rc_mobile::files::Operation::RetryTransfer)
 }
 
 #[unsafe(no_mangle)]

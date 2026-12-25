@@ -112,7 +112,6 @@ enum PeerStatus {
 }
 
 struct PeerState {
-    files: Option<files::Handle>,
     name: String,
     form: u8,
     lan: Option<(SocketAddr, Instant)>,
@@ -178,7 +177,6 @@ impl Drop for Keeper {
 impl PeerState {
     fn new() -> Self {
         Self {
-            files: None,
             name: String::new(),
             form: FORM_UNKNOWN,
             lan: None,
@@ -752,6 +750,7 @@ struct Inner {
     bg_tx: watch::Sender<bool>,
     background_gen: AtomicU64,
     guests_wake: Arc<Notify>,
+    file_manager: Arc<files::FileManager>,
 }
 
 impl Inner {
@@ -1188,6 +1187,7 @@ impl Engine {
             bg_tx: watch::channel(false).0,
             background_gen: AtomicU64::new(0),
             guests_wake: Arc::new(Notify::new()),
+            file_manager: Arc::new(files::FileManager::new(files_dir.join("RemoteControl"))),
         });
 
         spawn_endpoint_loops(&rt, inner.clone(), ep);
@@ -1231,10 +1231,9 @@ impl Engine {
         }
         self.disconnect();
         self.refresh_devices();
-        for sender in self.inner.peers.lock().unwrap().values().filter_map(|p| p.files.as_ref()) {
-            let _ = sender.send(files::Command::Refresh);
-        }
+        self.inner.file_manager.emit_now(&self.inner);
     }
+
 
     /// Publishes the current lobby state after the app has swapped its callback table.
     pub fn refresh_devices(&self) {
@@ -2559,6 +2558,12 @@ impl Engine {
         }
     }
 
+    pub fn open_file_transfer_dir(&self) {
+        if let Some(s) = self.inner.session.lock().unwrap().as_ref() {
+            s.send(Msg::OpenFileTransferDir);
+        }
+    }
+
     pub fn send_clipboard(&self, format: u8, data: Vec<u8>) {
         if !rc_viewer::clipboard::validate_payload(format, data.len()) {
             return;
@@ -2777,9 +2782,7 @@ impl Engine {
                 st.remove_device(&target);
             }
             let mut peers = self.inner.peers.lock().unwrap();
-            if let Some(sender) = peers.get_mut(&target).and_then(|p| p.files.take()) {
-                let _ = sender.send(files::Command::Stop);
-            }
+            self.inner.file_manager.cancel_peer(&self.inner, target);
             if was_remembered {
                 peers.get_mut(&target).map(|p| {
                     p.pairing_gen = p.pairing_gen.wrapping_add(1);
@@ -2795,7 +2798,7 @@ impl Engine {
                     if let Some(c) = p.conn.take_if(|c| c.side().is_server()) {
                         c.close(0u32.into(), b"forgotten");
                         p.conn_since = None;
-                        p.file_peer_offline();
+                        p.status = PeerStatus::Offline;
                     }
                     p.redial()
                 })
@@ -3574,6 +3577,8 @@ async fn accept_loop(inner: Arc<Inner>, ep: Endpoint) {
             };
             if conn.alpn() == MEET_ALPN {
                 serve_meet(inner, conn).await;
+            } else if conn.alpn() == rc_proto::files::FILES_ALPN {
+                files::serve_incoming(inner, conn).await;
             } else {
                 conn.close(0u32.into(), b"unsupported");
             }
@@ -3661,7 +3666,7 @@ async fn serve_meet(inner: Arc<Inner>, conn: Connection) {
                 .is_some_and(|c| c.stable_id() == conn.stable_id())
         {
             p.conn = None;
-            p.file_peer_offline();
+            p.status = PeerStatus::Offline;
             p.wake.notify_one();
             changed = true;
         }
@@ -3730,7 +3735,6 @@ fn purge_cached_addrs(inner: &Inner, id: &EndpointId, key: &(Arc<Notify>, u64)) 
 
 fn reset_peer_for_lan(p: &mut PeerState) {
     p.pairing_gen = p.pairing_gen.wrapping_add(1);
-    if let Some(tx) = p.files.take() { let _ = tx.send(files::Command::Stop); }
     p.remembered = false;
     p.tell_remember = false;
     p.ask = Ask::None;
@@ -3945,7 +3949,6 @@ fn on_hi(
     }
     let notice = heard(&mut st, &mut peers, from, event, &inner.guests_wake);
     let mine = if let Some(p) = peers.get_mut(&from) {
-        p.file_hint(inner, from, event);
         let mine = wish_for(&st, &from, p);
         if mine == EVENT_NO { p.say_no = false; }
         mine
@@ -4069,7 +4072,7 @@ async fn peer_loop(inner: Arc<Inner>, id: EndpointId, wake: Arc<Notify>) {
                                 && p.status == PeerStatus::Checking
                                 && p.conn.as_ref().is_none_or(|c| c.close_reason().is_some())
                             {
-                                p.file_peer_offline();
+                                p.status = PeerStatus::Offline;
                                 true
                             } else {
                                 false
@@ -4120,7 +4123,7 @@ async fn peer_loop(inner: Arc<Inner>, id: EndpointId, wake: Arc<Notify>) {
                             let Some(p) = peers.get_mut(&id).filter(|p| p.matches_dial(&key)) else { continue };
                             // An incoming connection established meanwhile still shows the card.
                             if p.conn.as_ref().is_none_or(|c| c.close_reason().is_some()) {
-                                p.file_peer_offline();
+                                p.status = PeerStatus::Offline;
                                 p.rtt_filter.reset();
                                 p.conn = None;
                             }
@@ -4177,7 +4180,7 @@ async fn peer_loop(inner: Arc<Inner>, id: EndpointId, wake: Arc<Notify>) {
                             p.status = PeerStatus::Checking;
                             forget_peer_local(&mut st, &mut peers, &id, &inner.guests_wake);
                         } else if st.is_remembered(&id) {
-                            p.file_peer_offline();
+                            p.status = PeerStatus::Offline;
                         } else {
                             peers.remove(&id);
                         }
@@ -4232,7 +4235,6 @@ async fn peer_loop(inner: Arc<Inner>, id: EndpointId, wake: Arc<Notify>) {
                     } else {
                         PeerStatus::Online { rtt_ms: shown_rtt.round() as i32, path: path_kind }
                     };
-                    p.file_hint(&inner, id, reply_ev);
                     let flags = (p.remembered, p.lan_addr_with_ttl(inner.lan_ttl()).is_some());
                     if event == EVENT_REMEMBER {
                         st.set_tell_remember(&id, false);
@@ -4289,7 +4291,7 @@ async fn peer_loop(inner: Arc<Inner>, id: EndpointId, wake: Arc<Notify>) {
                                 {
                                     p.conn = None;
                                     p.rtt_filter.reset();
-                                    p.file_peer_offline();
+                                    p.status = PeerStatus::Offline;
                                 }
                             }
                             emit_devices(&inner);
@@ -4438,7 +4440,7 @@ async fn peer_loop(inner: Arc<Inner>, id: EndpointId, wake: Arc<Notify>) {
                     let Some(p) = peers.get_mut(&id).filter(|p| p.matches_dial(&key)) else { continue };
                     if p.conn.as_ref().is_none_or(|c| c.stable_id() == conn.stable_id() || c.close_reason().is_some()) {
                         p.conn = None;
-                        p.file_peer_offline();
+                        p.status = PeerStatus::Offline;
                     }
                     p.fails = p.fails.saturating_add(1);
                     rc_node::peer_book::redial_wait(p.fails)
@@ -5348,6 +5350,7 @@ mod keep_tests {
             bg_tx: watch::channel(false).0,
             background_gen: AtomicU64::new(0),
             guests_wake: Arc::new(Notify::new()),
+            file_manager: Arc::new(files::FileManager::new(dir.join("RemoteControl"))),
         };
 
         // Temporary display creation does not stage or save headless preferences.
@@ -5463,7 +5466,9 @@ mod keep_tests {
             fn on_window_thumb(&self, _: u64, _: u64, _: &[u8]) {}
             fn on_stats(&self, _: u64, _: i32, _: i32, _: i32, _: &str) {}
             fn on_hint(&self, _: u64, _: i32, _: &str) {}
-            fn on_notice(&self, _: u64, _: &str) {}
+            fn on_notice(&self, token: u64, message: &str) {
+                if token == 0 && let Some(tx) = &self.0 { let _ = tx.send(("notice", message.to_owned())); }
+            }
             fn on_cursor_shape(&self, _: u64, _: i32, _: i32, _: i32, _: i32, _: i32, _: i32, _: i32, _: &[u8]) {}
             fn on_cursor_use(&self, _: u64, _: i32) {}
             fn on_cursor_hidden(&self, _: u64) {}
@@ -5513,6 +5518,7 @@ mod keep_tests {
             bg_tx: watch::channel(false).0,
             background_gen: AtomicU64::new(0),
             guests_wake: Arc::new(Notify::new()),
+            file_manager: Arc::new(files::FileManager::new(dir.join("RemoteControl"))),
         })
     }
 

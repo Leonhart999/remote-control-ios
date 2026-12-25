@@ -64,6 +64,7 @@ png = { version = "0.17", optional = true }
 # The lobby window's HWND, to colour its frame; the version eframe uses.
 raw-window-handle = { version = "0.6", optional = true }
 rc-audio = { path = "../../crates/rc-audio", optional = true }
+rc-files = { path = "../../crates/rc-files" }
 rc-ident = { path = "../../crates/rc-ident" }
 rc-net = { path = "../../crates/rc-net" }
 rc-node = { path = "../../crates/rc-node" }
@@ -77,7 +78,8 @@ rusty-opus = { version = "1.2", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = { version = "0.11", optional = true }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util", "fs"] }
+tokio-util = "0.7.20"
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "ansi"] }
 
 [target.'cfg(unix)'.dependencies]
@@ -127,6 +129,7 @@ features = [
     "Win32_Graphics_Direct3D_Fxc",
     "Win32_Graphics_Direct3D11",
     "Win32_Graphics_DirectComposition",
+    "Win32_Graphics_DirectWrite",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",

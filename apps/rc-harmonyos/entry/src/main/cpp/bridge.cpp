@@ -490,9 +490,8 @@ napi_value moduleInit(napi_env e,napi_value exports) {
         METHOD(sendClipboardImage, (pasteImage(a),none(e))),
         METHOD(sendFiles, boolean(e,rc_ohos_send_files(a.s(0).c_str()))),
         METHOD(sendFileText, boolean(e,rc_ohos_send_file_text(a.s(0).c_str()))),
-        METHOD(pullFiles, boolean(e,rc_ohos_pull_files(a.s(0).c_str()))),
-        METHOD(acceptFiles, boolean(e,rc_ohos_accept_files(a.s(0).c_str()))),
-        METHOD(declineFiles, boolean(e,rc_ohos_decline_files(a.s(0).c_str()))),
+        METHOD(cancelFileTransfer, boolean(e,rc_ohos_cancel_file_transfer(a.s(0).c_str()))),
+        METHOD(retryFileTransfer, boolean(e,rc_ohos_retry_file_transfer(a.s(0).c_str()))),
     };
     if (napi_define_properties(e,exports,sizeof(entries)/sizeof(entries[0]),entries)!=napi_ok ||
         napi_add_env_cleanup_hook(e,[](void *p){clearBoth(static_cast<napi_env>(p));},e)!=napi_ok) return nullptr;
