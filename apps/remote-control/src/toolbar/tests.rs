@@ -1,14 +1,11 @@
-use std::{
-    collections::HashSet,
-    time::{Duration, Instant},
-};
+use std::{collections::HashSet, time::Instant};
 
 use windows::Win32::{
     Foundation::{HWND, LPARAM, POINT, RECT},
     UI::WindowsAndMessaging::{SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER},
 };
 
-use super::actions::{MonEffect, mon_hit_at, run_mon_action, slider_at, slider_vol};
+use super::actions::{MonEffect, run_mon_action, slider_at, slider_vol};
 use super::*;
 use crate::{
     gdi::{Canvas, rect, rgb},
@@ -16,11 +13,7 @@ use crate::{
     proto::{MonitorDesc, WindowDesc},
 };
 
-pub(super) fn test_state_for_cascade() -> State {
-    test_state()
-}
-
-fn test_state() -> State {
+pub(super) fn test_state() -> State {
     let now = Instant::now();
     State {
         owner: HWND::default(),
@@ -40,11 +33,11 @@ fn test_state() -> State {
         menu: false,
         audio_menu: false,
         files_menu: false,
+        files_scroll: 0,
+        files_wheel_remainder: 0,
         monitor_menu: true,
         more_menu: false,
-        more_privacy: false,
         more_guide: false,
-        more_mac_keys: false,
         mon_view: MonView::List,
         no_disp_create_open: false,
         mon_preset: MonPreset::Custom,
@@ -56,7 +49,6 @@ fn test_state() -> State {
         mon_hits: Vec::new(),
         mon_closing: HashSet::new(),
         mon_hover: None,
-        mon_hover_since: None,
         mon_pressed: None,
         sliders: Vec::new(),
         slider_hover: None,
@@ -130,124 +122,6 @@ fn dragged_tab_ratio_moves_linearly_and_clamps_within_margins() {
 }
 
 #[test]
-fn popout_buttons_align_vertically_across_physical_and_virtual_rows() {
-    let st = test_state();
-    let look = test_look();
-    let px = |v: i32| v;
-    let layout = monitor_menu_layout_inner(&px, &st, &look, &PAL_DARK, true);
-    let hits = paint_hits(&layout, &st);
-    let detach_xs: Vec<(i32, i32)> = hits
-        .iter()
-        .filter_map(|(a, r)| matches!(a, MonAction::Detach(..)).then_some((r.left, r.right)))
-        .collect();
-    assert_eq!(detach_xs.len(), 3, "every display row gets a pop-out button");
-    assert!(detach_xs.windows(2).all(|w| w[0] == w[1]), "pop-out buttons must align in one column: {detach_xs:?}");
-}
-
-#[test]
-fn private_popout_click_does_not_wait_for_grant_or_hide_for_physical_neighbors() {
-    let st = test_state();
-    let mut look = test_look();
-    let ids = |look: &Look, supported| paint_hits(&monitor_menu_layout_inner(&|v| v, &st, look, &PAL_DARK, supported), &st)
-        .into_iter().filter_map(|(a, _)| if let MonAction::Detach(id, ..) = a { Some(id) } else { None }).collect::<Vec<_>>();
-    let all = ids(&look, true);
-    assert_eq!(all.len(), 3);
-    look.monitor_idx = 1;
-    for (on, pending) in [(false, Some(true)), (true, None)] {
-        look.privacy_screen = on;
-        look.privacy_physical = on;
-        look.privacy_pending = pending;
-        assert_eq!(ids(&look, true), vec!["virt-2"]);
-        assert!(ids(&look, false).is_empty());
-    }
-    look.privacy_screen = true;
-    look.privacy_physical = true;
-    look.privacy_pending = Some(false);
-    assert!(ids(&look, true).is_empty());
-    look.privacy_screen = false;
-    look.privacy_physical = false;
-    look.privacy_pending = None;
-    assert_eq!(ids(&look, true), all);
-}
-
-#[test]
-fn issue34_headless_owner_can_only_pop_the_other_virtual_display() {
-    let st = test_state();
-    let mut look = test_look();
-    look.monitor_list.retain(|m| m.is_virtual);
-    look.privacy_screen = true;
-    look.privacy_physical = true;
-    let hits = |look: &Look| paint_hits(&monitor_menu_layout_inner(&|v| v, &st, look, &PAL_DARK, true), &st)
-        .into_iter().filter_map(|(a, _)| if let MonAction::Detach(id, ..) = a { Some(id) } else { None }).collect::<Vec<_>>();
-    assert_eq!(hits(&look), vec![look.monitor_list[1].id.clone()]);
-    look.privacy_pending = Some(false);
-    assert!(hits(&look).is_empty());
-    look.privacy_pending = None;
-    look.monitor_list[1].is_virtual = false;
-    assert!(hits(&look).is_empty());
-}
-
-#[test]
-fn private_primary_switch_menu_requires_new_host_and_all_virtual_roster() {
-    let st = test_state();
-    let mut look = test_look();
-    look.privacy_screen = true;
-    look.privacy_physical = true;
-    let selectable = |look: &Look| paint_hits(
-        &monitor_menu_layout_inner(&|v| v, &st, look, &PAL_DARK, false), &st).iter()
-        .any(|(a, _)| matches!(a, MonAction::SelectMonitor(_, id) if id == "virt-2"));
-    look.private_switch = true;
-    assert!(!selectable(&look)); // old mixed roster has no actionable secondary row
-    look.monitor_list.retain(|m| m.is_virtual);
-    look.monitor_idx = 0;
-    assert!(selectable(&look));
-    look.private_switch = false;
-    assert!(!selectable(&look));
-}
-
-#[test]
-fn close_hit_is_disabled_only_for_protected_screen() {
-    let st = test_state();
-    let mut look = test_look();
-    look.monitor_list[2].kind = crate::proto::VDISP_KIND_TEMP;
-    look.monitor_idx = 1;
-    let px = |v: i32| v;
-    for on in [false, true, false] {
-        look.privacy_screen = on;
-        look.privacy_physical = on;
-        look.monitor_list[1].protected = on;
-        let layout = monitor_menu_layout_inner(&px, &st, &look, &PAL_DARK, false);
-        let hits = paint_hits(&layout, &st);
-        assert_eq!(hits.iter().any(|(a, _)| matches!(a, MonAction::CloseVirtual(id) if id == "virt-1")), !on);
-        assert!(hits.iter().any(|(a, _)| matches!(a, MonAction::CloseVirtual(id) if id == "virt-2")));
-        assert_eq!(hits.iter().any(|(a, _)| matches!(a, MonAction::SelectMonitor(_, id) if id == "virt-2")), !on);
-    }
-}
-
-#[test]
-fn closing_virtual_display_disables_only_its_close_button() {
-    let mut st = test_state();
-    let mut look = test_look();
-    look.monitor_list[2].kind = crate::proto::VDISP_KIND_TEMP;
-    let px = |v: i32| v;
-    st.mon_closing.insert("virt-1".into());
-    let layout = monitor_menu_layout_inner(&px, &st, &look, &PAL_DARK, false);
-    let hits = paint_hits(&layout, &st);
-    assert!(!hits.iter().any(|(a, _)| matches!(a, MonAction::CloseVirtual(id) if id == "virt-1")));
-    assert!(hits.iter().any(|(a, _)| matches!(a, MonAction::CloseVirtual(id) if id == "virt-2")));
-    assert!(layout.elems.iter().any(|e| matches!(
-        e,
-        MonElem::Button {
-            action: MonAction::CloseVirtual(id),
-            style: BtnStyle::Ghost,
-            disabled: true,
-            text,
-            ..
-        } if id == "virt-1" && text == tr("关闭中", "Closing")
-    )));
-}
-
-#[test]
 fn mon_closing_clears_on_removal_error_and_dismiss() {
     let mut st = test_state();
     let mut look = test_look();
@@ -279,36 +153,6 @@ fn mon_closing_clears_on_removal_error_and_dismiss() {
 }
 
 #[test]
-fn mon_action_tip_explains_popout_and_virtual_close() {
-    assert!(mon_action_tip(&MonAction::Detach("phys-1".into(), "主屏 1".into(), false)).is_some());
-    assert!(mon_action_tip(&MonAction::CloseVirtual("virt-1".into())).is_some());
-    assert!(mon_action_tip(&MonAction::SelectMonitor(0, "phys-1".into())).is_none());
-
-    let mut st = test_state();
-    let r = rect(280, 36, 306, 58);
-    st.mon_hits = vec![
-        (MonAction::SelectMonitor(0, "phys-1".into()), rect(8, 30, 340, 64)),
-        (MonAction::Detach("phys-1".into(), "主屏 1".into(), false), r),
-    ];
-    st.mon_hover = Some(1);
-    // Before delay: no tip yet.
-    st.mon_hover_since = Some(Instant::now());
-    assert!(due_pop_tip(&st).is_none());
-    // After delay: shows tooltip anchored to the pop-out button rect.
-    st.mon_hover_since = Some(Instant::now() - POP_TIP_DELAY - Duration::from_millis(20));
-    let (tip_rect, tip_text) = due_pop_tip(&st).expect("popout tooltip due");
-    assert_eq!((tip_rect.left, tip_rect.top, tip_rect.right, tip_rect.bottom), (r.left, r.top, r.right, r.bottom));
-    assert!(!tip_text.is_empty());
-    // Pressing hides the tooltip.
-    st.mon_pressed = Some(1);
-    assert!(due_pop_tip(&st).is_none());
-    // Hovering a display selection row has no popup tooltip.
-    st.mon_pressed = None;
-    st.mon_hover = Some(0);
-    assert!(due_pop_tip(&st).is_none());
-}
-
-#[test]
 fn monitor_row_follows_its_display_across_hotplug() {
     let mut list = test_look().monitor_list;
     list.swap(0, 1);
@@ -326,6 +170,7 @@ pub(super) fn test_look() -> Look {
         badge: "局域网直连 · 3 ms".into(),
         rows: Vec::new(),
         file_active: false,
+        has_file_peer: true,
         file_jobs: Vec::new(),
         hold: false,
         input: true,
@@ -433,144 +278,50 @@ pub(super) fn test_look() -> Look {
 fn paint_hits(layout: &MonLayout, st: &State) -> Vec<(MonAction, RECT)> {
     let px = |v: i32| v;
     let mut c = Canvas::offscreen(layout.size.0 + 16, layout.size.1 + 16, rgb(PAL_DARK.pop_bg));
-    let f = c.font(13, false);
-    let f_sm = c.font(12, false);
+    let fonts = PopupFonts::from_canvas(&mut c, &px);
     let mut hits = Vec::new();
-    paint_mon_layout(&mut c, layout, POINT { x: 8, y: 8 }, &px, f, f_sm, st, &PAL_DARK, &mut hits);
+    paint_mon_layout_with_fonts(&c, layout, POINT { x: 8, y: 8 }, &px, fonts, st, &PAL_DARK, &mut hits);
     hits
 }
 
-#[test]
-fn mon_hit_prefers_close_over_row() {
-    let mut st = test_state();
-    let mut look = test_look();
+fn guide_layout_for_test(look: &Look) -> MonLayout {
     let px = |v: i32| v;
-    let layout = monitor_menu_layout(&px, &st, &look, &PAL_DARK);
-    let hits = paint_hits(&layout, &st);
-    let close_rect = hits
-        .iter()
-        .find_map(|(a, r)| matches!(a, MonAction::CloseVirtual(id) if id == "virt-1").then_some(*r))
-        .expect("close button hit rect");
-    st.mon_hits = hits;
-    let cx = (close_rect.left + close_rect.right) / 2;
-    let cy = (close_rect.top + close_rect.bottom) / 2;
-    let lp = LPARAM(((cy & 0xffff) << 16) as isize | (cx & 0xffff) as isize);
-    let idx = mon_hit_at(&st, lp).expect("hit");
-    assert!(matches!(st.mon_hits[idx].0, MonAction::CloseVirtual(ref id) if id == "virt-1"));
-    assert!(st.mon_hits.iter().any(|(a, _)| matches!(a, MonAction::ToggleRememberVdisplays)));
-    assert!(st.mon_hits.iter().any(|(a, _)| matches!(a, MonAction::ToggleRememberMonitorDpi)));
-
-    // Unsupported host disables turning remember ON, but still allows turning it OFF.
-    look.vdisplay_memory_supported = false;
-    look.remember_vdisplays = false;
-    let hits_legacy_off = paint_hits(&monitor_menu_layout(&px, &st, &look, &PAL_DARK), &st);
-    assert!(!hits_legacy_off.iter().any(|(a, _)| matches!(a, MonAction::ToggleRememberVdisplays)));
-    look.remember_vdisplays = true;
-    let hits_legacy_on = paint_hits(&monitor_menu_layout(&px, &st, &look, &PAL_DARK), &st);
-    assert!(hits_legacy_on.iter().any(|(a, _)| matches!(a, MonAction::ToggleRememberVdisplays)));
+    let mut c = Canvas::offscreen(1, 1, rgb(PAL_DARK.pop_bg));
+    let fonts = PopupFonts::from_canvas(&mut c, &px);
+    more_guide_layout_with_dc(&c, fonts, &px, look, &PAL_DARK)
 }
 
-#[test]
-fn more_menu_exposes_privacy_and_lock_on_disconnect() {
-    let mut st = test_state();
-    let mut look = test_look();
-    look.privacy_error = Some("privacy notice".into());
+fn no_display_layout_for_test(st: &State, look: &Look) -> MonLayout {
     let px = |v: i32| v;
-    let mon_layout = monitor_menu_layout(&px, &st, &look, &PAL_DARK);
-    let mon_hits = paint_hits(&mon_layout, &st);
-    assert!(!mon_hits.iter().any(|(a, _)| matches!(a, MonAction::TogglePrivacy)));
-    assert!(!texts(&mon_layout).iter().any(|t| t == "privacy notice"));
+    let mut c = Canvas::offscreen(1, 1, rgb(PAL_DARK.pop_bg));
+    let fonts = PopupFonts::from_canvas(&mut c, &px);
+    no_display_card_layout_with_dc(&c, fonts, &px, st, look, &PAL_DARK)
+}
 
-    // Level 1 More menu lists Privacy as a peer row and never shows the privacy error banner.
-    let top_layout = more_menu_layout(&px, &st, &look, &PAL_DARK);
-    let top_hits = paint_hits(&top_layout, &st);
-    assert!(top_hits.iter().any(|(a, _)| matches!(a, MonAction::MoreOpenPrivacy)));
-    assert!(top_hits.iter().any(|(a, _)| matches!(a, MonAction::MoreOpenGuide)));
-    assert!(!top_hits.iter().any(|(a, _)| matches!(a, MonAction::TogglePrivacy)));
-    assert!(!texts(&top_layout).iter().any(|t| t == "privacy notice"));
-
-    // Clicking Privacy opens the dedicated Privacy subview with controls, error banner, and mode switcher.
-    assert_eq!(run_mon_action(&mut st, MonAction::MoreOpenPrivacy), MonEffect::Refresh);
-    assert!(st.more_privacy);
-    let layout = more_menu_layout(&px, &st, &look, &PAL_DARK);
-    assert!(texts(&layout).iter().any(|t| t == "privacy notice"));
-    let hits = paint_hits(&layout, &st);
-    assert!(hits.iter().any(|(a, _)| matches!(a, MonAction::MoreBackFromPrivacy)));
-    let toggle_rect = hits
-        .iter()
-        .find_map(|(a, r)| matches!(a, MonAction::TogglePrivacy).then_some(*r))
-        .expect("privacy toggle button hit rect");
-    assert!(hits.iter().any(|(a, _)| matches!(a, MonAction::ToggleAutoPrivacy)));
-    assert!(hits.iter().any(|(a, _)| matches!(a, MonAction::ToggleLockOnDisconnect)));
-    assert!(hits.iter().any(|(a, _)| matches!(a, MonAction::SetPrivacyMode(false))));
-    assert!(hits.iter().any(|(a, _)| matches!(a, MonAction::SetPrivacyMode(true))));
-    let sub_texts = texts(&layout);
-    assert!(sub_texts.iter().any(|t| t.contains("物理熄屏") || t.contains("Physical screen off")));
-    assert!(sub_texts.iter().any(|t| t.contains("黑屏遮罩") || t.contains("Black-screen overlay")));
-    st.mon_hits = hits;
-    let cx = (toggle_rect.left + toggle_rect.right) / 2;
-    let cy = (toggle_rect.top + toggle_rect.bottom) / 2;
-    let lp = LPARAM(((cy & 0xffff) << 16) as isize | (cx & 0xffff) as isize);
-    let idx = mon_hit_at(&st, lp).expect("privacy hit");
-    assert_eq!(st.mon_hits[idx].0, MonAction::TogglePrivacy);
-
-    // Linux host keeps Privacy mode visible with overlay selected, disabling only Physical screen off.
-    look.host_linux = true;
-    look.privacy_overlay = false;
-    let hits_linux = paint_hits(&more_menu_layout(&px, &st, &look, &PAL_DARK), &st);
-    assert!(!hits_linux.iter().any(|(a, _)| matches!(a, MonAction::SetPrivacyMode(false))));
-    assert!(hits_linux.iter().any(|(a, _)| matches!(a, MonAction::SetPrivacyMode(true))));
-    look.host_linux = false;
-    look.privacy_overlay = true;
-
-    // Active privacy screen keeps toggle & auto-enable clickable, and disables lock-on-disconnect and mode switcher.
-    look.privacy_screen = true;
-    let hits_on = paint_hits(&more_menu_layout(&px, &st, &look, &PAL_DARK), &st);
-    assert!(hits_on.iter().any(|(a, _)| matches!(a, MonAction::TogglePrivacy)));
-    assert!(hits_on.iter().any(|(a, _)| matches!(a, MonAction::ToggleAutoPrivacy)));
-    assert!(!hits_on.iter().any(|(a, _)| matches!(a, MonAction::ToggleLockOnDisconnect)));
-    assert!(!hits_on.iter().any(|(a, _)| matches!(a, MonAction::SetPrivacyMode(false))));
-    assert!(!hits_on.iter().any(|(a, _)| matches!(a, MonAction::SetPrivacyMode(true))));
-
-    // Disallowed state disables toggle and hides auto-enable & lock-on-disconnect rows.
-    look.privacy_allowed = false;
-    look.privacy_screen = false;
-    let hits_denied = paint_hits(&more_menu_layout(&px, &st, &look, &PAL_DARK), &st);
-    assert!(!hits_denied.iter().any(|(a, _)| matches!(a, MonAction::TogglePrivacy)));
-    assert!(!hits_denied.iter().any(|(a, _)| matches!(a, MonAction::ToggleAutoPrivacy)));
-    assert!(!hits_denied.iter().any(|(a, _)| matches!(a, MonAction::ToggleLockOnDisconnect)));
-    assert!(hits_denied.iter().any(|(a, _)| matches!(a, MonAction::MoreBackFromPrivacy)));
-
-    // Back returns to level 1 More menu.
-    assert_eq!(run_mon_action(&mut st, MonAction::MoreBackFromPrivacy), MonEffect::Refresh);
-    assert!(!st.more_privacy);
+fn create_layout_for_test(st: &State, look: &Look) -> MonLayout {
+    let px = |v: i32| v;
+    let mut c = Canvas::offscreen(1, 1, rgb(PAL_DARK.pop_bg));
+    let fonts = PopupFonts::from_canvas(&mut c, &px);
+    monitor_create_layout_with_dc(&c, fonts, &px, st, look, &PAL_DARK)
 }
 
 #[test]
 fn more_menu_opens_and_closes_user_guide_subview() {
     let mut st = test_state();
     let look = test_look();
-    let px = |v: i32| v;
 
     assert_eq!(run_mon_action(&mut st, MonAction::MoreOpenGuide), MonEffect::Refresh);
     assert!(st.more_guide);
-    let guide = more_menu_layout(&px, &st, &look, &PAL_DARK);
+    let guide = guide_layout_for_test(&look);
     assert!(guide.size.0 >= 324 && guide.size.1 > 160);
     let hits = paint_hits(&guide, &st);
     assert!(hits.iter().any(|(a, _)| matches!(a, MonAction::MoreBackFromGuide)));
-    let texts: Vec<&str> = guide
-        .elems
-        .iter()
-        .filter_map(|e| match e {
-            MonElem::Text { text, .. } => Some(text.as_str()),
-            _ => None,
-        })
-        .collect();
-    assert!(texts.contains(&"Ctrl+Alt+Shift+Z"));
-    assert!(texts.contains(&"Ctrl+Alt+Shift+G"));
-    assert!(texts.contains(&tr("长按 Esc", "Hold Esc")));
-    assert!(texts.contains(&"Ctrl+Alt+Shift+Q"));
-    assert!(texts.contains(&"Ctrl+Alt+End"));
+    let texts = texts(&guide);
+    assert!(texts.iter().any(|t| t == "Ctrl+Alt+Shift+Z"));
+    assert!(texts.iter().any(|t| t == "Ctrl+Alt+Shift+G"));
+    assert!(texts.iter().any(|t| t == tr("长按 Esc", "Hold Esc")));
+    assert!(texts.iter().any(|t| t == "Ctrl+Alt+Shift+Q"));
+    assert!(texts.iter().any(|t| t == "Ctrl+Alt+End"));
 
     assert_eq!(run_mon_action(&mut st, MonAction::MoreBackFromGuide), MonEffect::Refresh);
     assert!(!st.more_guide);
@@ -588,80 +339,246 @@ fn texts(layout: &MonLayout) -> Vec<String> {
 }
 
 #[test]
-fn mac_host_menus_support_virtual_displays_while_keeping_mac_rules() {
+fn displays_cascade_supports_restore_vdisplays_on_windows_and_mac() {
+    let st = test_state();
+    let mut look = test_look();
+
+    // Windows host: restore row is enabled when memory_supported, disabled when unsupported & off,
+    // still clickable to turn off when unsupported & on, and shows saved count when on.
+    let items = display_menu_items(&st, &look, false, true, &[], &[]);
+    assert!(items.iter().any(|it| matches!(
+        it,
+        CascadeItem::Row {
+            id,
+            checked: false,
+            disabled: false,
+            subtitle: None,
+            action: CascadeAction::Mon(MonAction::ToggleRememberVdisplays),
+            ..
+        } if id == "vdisp_restore"
+    )));
+
+    look.remember_vdisplays = true;
+    look.remembered_vdisplay_count = 2;
+    let items = display_menu_items(&st, &look, false, true, &[], &[]);
+    assert!(items.iter().any(|it| matches!(
+        it,
+        CascadeItem::Row {
+            id,
+            checked: true,
+            disabled: false,
+            subtitle: Some(sub),
+            action: CascadeAction::Mon(MonAction::ToggleRememberVdisplays),
+            ..
+        } if id == "vdisp_restore" && sub == &tr("已记住 2 块", "2 saved")
+    )));
+
+    look.vdisplay_memory_supported = false;
+    look.remember_vdisplays = false;
+    let items = display_menu_items(&st, &look, false, true, &[], &[]);
+    assert!(items.iter().any(|it| matches!(
+        it,
+        CascadeItem::Row {
+            id,
+            checked: false,
+            disabled: true,
+            subtitle: Some(sub),
+            ..
+        } if id == "vdisp_restore" && sub == tr("对方尚未确认支持", "Host support unconfirmed")
+    )));
+
+    look.remember_vdisplays = true;
+    let items = display_menu_items(&st, &look, false, true, &[], &[]);
+    assert!(items.iter().any(|it| matches!(
+        it,
+        CascadeItem::Row { id, checked: true, disabled: false, .. } if id == "vdisp_restore"
+    )));
+
+    // Mac host: supports Create + Restore when installed, Unavailable note on FAILED, never InstallDriver.
+    look.host_mac = true;
+    look.vdisplay_memory_supported = true;
+    let mac_items = display_menu_items(&st, &look, false, false, &[], &[]);
+    assert!(mac_items.iter().any(|it| matches!(it, CascadeItem::Submenu { id, disabled: false, .. } if id == "vdisp_create")));
+    assert!(mac_items.iter().any(|it| matches!(it, CascadeItem::Row { id, .. } if id == "vdisp_restore")));
+    assert!(!mac_items.iter().any(|it| matches!(it, CascadeItem::Row { id, .. } if id == "vdisp_install")));
+
+    look.vdriver_status = crate::proto::VDRIVER_FAILED;
+    let mac_failed = display_menu_items(&st, &look, false, false, &[], &[]);
+    assert!(mac_failed.iter().any(|it| matches!(it, CascadeItem::Note { text, .. } if text == tr("对方 Mac 虚拟屏不可用", "Virtual displays unavailable on this Mac"))));
+    assert!(!mac_failed.iter().any(|it| matches!(it, CascadeItem::Row { id, .. } if id == "vdisp_install")));
+
+    // Detached and Linux host hide virtual display creation and restore.
+    look.vdriver_status = crate::proto::VDRIVER_INSTALLED;
+    let detached_items = display_menu_items(&st, &look, true, false, &[], &[]);
+    assert!(!detached_items.iter().any(|it| matches!(it, CascadeItem::Submenu { id, .. } if id == "vdisp_create")));
+    assert!(!detached_items.iter().any(|it| matches!(it, CascadeItem::Row { id, .. } if id == "vdisp_restore")));
+
+    look.host_mac = false;
+    look.host_linux = true;
+    let linux_items = display_menu_items(&st, &look, false, false, &[], &[]);
+    assert!(!linux_items.iter().any(|it| matches!(it, CascadeItem::Submenu { id, .. } if id == "vdisp_create")));
+    assert!(!linux_items.iter().any(|it| matches!(it, CascadeItem::Row { id, .. } if id == "vdisp_restore")));
+}
+
+#[test]
+fn more_cascade_mac_host_exposes_force_quit_and_privacy_without_mode() {
     let mut st = test_state();
     let mut look = test_look();
     look.host_mac = true;
-    for m in &mut look.monitor_list {
-        m.dpi_percent = 0;
-        m.dpi_min_percent = 0;
-        m.dpi_max_percent = 0;
-    }
-    let px = |v: i32| v;
-    let mon = monitor_menu_layout(&px, &st, &look, &PAL_DARK);
-    let hits = paint_hits(&mon, &st);
-    assert_eq!(hits.iter().filter(|(a, _)| matches!(a, MonAction::SelectMonitor(..))).count(), 3);
-    assert!(hits.iter().any(|(a, _)| matches!(a, MonAction::PullWindow(_))));
-    assert!(hits.iter().any(|(a, _)| *a == MonAction::OpenCreate));
-    assert!(hits.iter().any(|(a, _)| matches!(a, MonAction::CloseVirtual(id) if id == "virt-1")));
-    assert!(hits.iter().any(|(a, _)| *a == MonAction::ToggleRememberVdisplays));
-    assert!(!hits.iter().any(|(a, _)| matches!(
-        a,
-        MonAction::Detach(..)
-            | MonAction::SetMonitorDpi(..)
-            | MonAction::ToggleRememberMonitorDpi
-            | MonAction::InstallDriver
+
+    let items = more_menu_items(&look, false);
+    assert!(items.iter().any(|it| matches!(
+        it,
+        CascadeItem::Row {
+            id,
+            icon: Some(ActionIconKind::ForceQuit),
+            hint: Some(h),
+            disabled: false,
+            action: CascadeAction::Mon(MonAction::MoreSendSas),
+            ..
+        } if id == "more_force_quit" && h == crate::mac_keys::FORCE_QUIT_PC
     )));
+    let priv_children = items.iter().find_map(|it| match it {
+        CascadeItem::Submenu { id, children, .. } if id == "more_privacy" => Some(children),
+        _ => None,
+    }).expect("Mac host exposes Privacy Screen submenu");
+    assert!(priv_children.iter().any(|it| matches!(it, CascadeItem::Row { id, disabled: false, .. } if id == "priv_toggle")));
+    assert!(!priv_children.iter().any(|it| matches!(it, CascadeItem::Submenu { id, .. } if id == "priv_mode")));
 
-    // Headless Mac with installed virtual display support offers virtual display creation.
-    let no_disp = no_display_card_layout(&px, &st, &look, &PAL_DARK);
-    assert!(paint_hits(&no_disp, &st).iter().any(|(a, _)| *a == MonAction::OpenNoDisplayCreate));
+    // Detached window hides Privacy Screen on Mac.
+    let detached = more_menu_items(&look, true);
+    assert!(!detached.iter().any(|it| matches!(it, CascadeItem::Submenu { id, .. } if id == "more_privacy")));
 
-    // When virtual display support is unavailable on Mac, never offer Windows driver install.
-    look.vdriver_status = crate::proto::VDRIVER_NOT_INSTALLED;
-    let no_disp_unavail = no_display_card_layout(&px, &st, &look, &PAL_DARK);
-    assert!(!paint_hits(&no_disp_unavail, &st).iter().any(|(a, _)| *a == MonAction::InstallDriver));
-    st.mon_view = MonView::Create;
-    let create_unavail = monitor_menu_layout(&px, &st, &look, &PAL_DARK);
-    assert!(!paint_hits(&create_unavail, &st).iter().any(|(a, _)| *a == MonAction::InstallDriver));
-    st.mon_view = MonView::List;
-    look.vdriver_status = crate::proto::VDRIVER_INSTALLED;
-
-    // The privacy screen of a Mac covers every display: switching stays open.
-    look.privacy_screen = true;
-    let hits = paint_hits(&monitor_menu_layout(&px, &st, &look, &PAL_DARK), &st);
-    assert_eq!(hits.iter().filter(|(a, _)| matches!(a, MonAction::SelectMonitor(..))).count(), 3);
-    look.privacy_screen = false;
-
-    let more = more_menu_layout(&px, &st, &look, &PAL_DARK);
-    let hits = paint_hits(&more, &st);
-    for want in [MonAction::TogglePrivacy, MonAction::MoreOpenMacKeys, MonAction::MoreSendSas, MonAction::MoreTerminal, MonAction::MoreOpenGuide] {
-        assert!(hits.iter().any(|(a, _)| *a == want), "{want:?}");
-    }
-    assert!(!texts(&more).iter().any(|t| t.contains("Ctrl+Alt+Del") || t.contains("PowerShell")));
-    // Force Quit names the same keys here as in the shortcut list.
-    assert!(texts(&more).iter().any(|t| t == crate::mac_keys::FORCE_QUIT_PC));
-
-    assert_eq!(run_mon_action(&mut st, MonAction::MoreOpenMacKeys), MonEffect::Refresh);
-    let keys = more_menu_layout(&px, &st, &look, &PAL_DARK);
-    let hits = paint_hits(&keys, &st);
-    assert!(hits.iter().any(|(a, _)| *a == MonAction::MoreBackFromMacKeys));
-    let sends = hits.iter().filter(|(a, _)| matches!(a, MonAction::SendMacShortcut(_))).count();
-    assert_eq!(sends, crate::mac_keys::SHORTCUTS.len());
-    assert!(texts(&keys).iter().any(|t| t == "Ctrl+Tab"));
-    assert!(texts(&keys).iter().any(|t| t == crate::mac_keys::FORCE_QUIT_PC));
-    assert_eq!(run_mon_action(&mut st, MonAction::MoreBackFromMacKeys), MonEffect::Refresh);
-    assert!(!st.more_mac_keys);
-
-    assert_eq!(run_mon_action(&mut st, MonAction::MoreOpenGuide), MonEffect::Refresh);
-    let guide = texts(&more_menu_layout(&px, &st, &look, &PAL_DARK));
+    // Unswapped Ctrl/Win updates Force Quit hint and Mac guide.
+    look.swap_ctrl_cmd = false;
+    let unswapped = more_menu_items(&look, false);
+    assert!(unswapped.iter().any(|it| matches!(
+        it,
+        CascadeItem::Row { id, hint: Some(h), .. } if id == "more_force_quit" && h == "Win+Alt+Esc"
+    )));
+    let guide = texts(&guide_layout_for_test(&look));
     assert!(guide.iter().any(|t| t == "Command"));
-    assert!(guide.iter().any(|t| t == "Ctrl+Alt+Shift+G"));
-    assert!(guide.iter().any(|t| t == tr("长按 Esc", "Hold Esc")));
-    assert!(guide.iter().any(|t| t.starts_with(crate::mac_keys::FORCE_QUIT_PC) && t.ends_with("End")));
-    // No Mac key symbols: the Windows UI font has none.
+    assert!(guide.iter().any(|t| t.contains("Win+C / Win+V")));
+    assert!(guide.iter().any(|t| t.starts_with("Win+Alt+Esc") && t.ends_with("End")));
     assert!(!guide.iter().any(|t| t.contains(['⌘', '⌥', '⌃', '⇧'])));
+
+    // Headless Mac card & create view never offer Windows driver install when unavailable.
+    let no_disp = no_display_layout_for_test(&st, &look);
+    assert!(paint_hits(&no_disp, &st).iter().any(|(a, _)| *a == MonAction::OpenNoDisplayCreate));
+    look.vdriver_status = crate::proto::VDRIVER_NOT_INSTALLED;
+    assert!(!paint_hits(&no_display_layout_for_test(&st, &look), &st).iter().any(|(a, _)| *a == MonAction::InstallDriver));
+    st.mon_view = MonView::Create;
+    assert!(!paint_hits(&create_layout_for_test(&st, &look), &st).iter().any(|(a, _)| *a == MonAction::InstallDriver));
+
+    // Windows host keeps priv_mode submenu with physical screen off enabled; Linux disables physical.
+    look.host_mac = false;
+    let win_items = more_menu_items(&look, false);
+    let win_priv = win_items.iter().find_map(|it| match it {
+        CascadeItem::Submenu { id, children, .. } if id == "more_privacy" => Some(children),
+        _ => None,
+    }).expect("Windows privacy");
+    assert!(win_priv.iter().any(|it| matches!(it, CascadeItem::Submenu { id, .. } if id == "priv_mode")));
+
+    look.host_linux = true;
+    let linux_items = more_menu_items(&look, false);
+    let linux_mode = linux_items.iter().find_map(|it| match it {
+        CascadeItem::Submenu { id, children, .. } if id == "more_privacy" => {
+            children.iter().find_map(|c| match c {
+                CascadeItem::Submenu { id, children, .. } if id == "priv_mode" => Some(children),
+                _ => None,
+            })
+        }
+        _ => None,
+    }).expect("Linux privacy mode");
+    assert!(linux_mode.iter().any(|it| matches!(it, CascadeItem::Row { id, disabled: true, .. } if id == "priv_mode_physical")));
+    assert!(linux_mode.iter().any(|it| matches!(it, CascadeItem::Row { id, disabled: false, checked: true, .. } if id == "priv_mode_overlay")));
 }
+
+#[test]
+fn files_panel_gates_actions_by_input_and_file_peer() {
+    let st = test_state();
+    let px = |v: i32| v;
+    let paint_file_hits = |input: bool, has_peer: bool| {
+        let mut look = test_look();
+        look.input = input;
+        look.has_file_peer = has_peer;
+        let r = rect(0, 0, 244, 140);
+        let mut c = Canvas::offscreen(244, 140, rgb(PAL_DARK.pop_bg));
+        let fonts = PopupFonts::from_canvas(&mut c, &px);
+        let mut hits = Vec::new();
+        paint_files_panel(&c, &r, &px, fonts, &st, &look, &PAL_DARK, &mut hits);
+        hits
+    };
+
+    let full_hits = paint_file_hits(true, true);
+    assert!(full_hits.iter().any(|(a, _)| *a == MonAction::FilesPick));
+    assert!(full_hits.iter().any(|(a, _)| *a == MonAction::FilesOpenDefaultDir));
+
+    let no_peer_hits = paint_file_hits(true, false);
+    assert!(!no_peer_hits.iter().any(|(a, _)| *a == MonAction::FilesPick));
+    assert!(no_peer_hits.iter().any(|(a, _)| *a == MonAction::FilesOpenDefaultDir));
+
+    for peer in [false, true] {
+        let view_only_hits = paint_file_hits(false, peer);
+        assert!(!view_only_hits.iter().any(|(a, _)| *a == MonAction::FilesPick));
+        assert!(!view_only_hits.iter().any(|(a, _)| *a == MonAction::FilesOpenDefaultDir));
+    }
+}
+
+#[test]
+fn files_wheel_pages_mixed_jobs_and_clamps_after_removal() {
+    use crate::files::{Direction, Phase, TransferJobSnapshot};
+
+    let mut look = test_look();
+    look.file_jobs = (0..9).map(|i| {
+        let phase = match i { 6 => Phase::Transferring, 7 => Phase::Failed, _ => Phase::Completed };
+        TransferJobSnapshot {
+            direction: Direction::Receive, phase, job_id: i.to_string(), peer_id: String::new(),
+            title: i.to_string(), files_done: 0, files_total: 1, bytes_done: 0, bytes_total: 1,
+            speed_bps: 0.0, eta_secs: None, primary_saved_path: Some(i.to_string().into()),
+            saved_dir: None, error_message: None, can_retry: i == 7, can_cancel: i == 6, updated_at_ms: 0,
+        }
+    }).collect();
+    let mut st = test_state();
+    st.files_menu = true;
+    let paint = |st: &State, look: &Look| {
+        let (w, h) = files_panel_size(&|v| v, look, st.files_scroll);
+        let r = rect(0, 0, w, h);
+        let mut c = Canvas::offscreen(w, h, rgb(PAL_DARK.pop_bg));
+        let fonts = PopupFonts::from_canvas(&mut c, &|v| v);
+        let mut hits = Vec::new();
+        paint_files_panel(&c, &r, &|v| v, fonts, st, look, &PAL_DARK, &mut hits);
+        assert!(hits.iter().all(|(_, r)| r.bottom <= h));
+        (h, hits.into_iter().skip(2).map(|(a, _)| a).collect::<Vec<_>>())
+    };
+    let (first_h, first) = paint(&st, &look);
+    assert_eq!(first, (0..6).map(|i| MonAction::FilesOpenFolder(i.to_string().into())).collect::<Vec<_>>());
+    st.mon_pressed = Some(2);
+    assert!(!scroll_files(&mut st, 9, -60));
+    assert!(scroll_files(&mut st, 9, -60));
+    assert_eq!(st.files_scroll, 1);
+    assert_eq!(st.mon_pressed, None);
+    assert!(scroll_files(&mut st, 9, -720));
+    assert!(!scroll_files(&mut st, 9, -120));
+    let (last_h, last) = paint(&st, &look);
+    assert_eq!(last_h - first_h, 32);
+    assert_eq!(last, [
+        MonAction::FilesOpenFolder("3".into()), MonAction::FilesOpenFolder("4".into()),
+        MonAction::FilesOpenFolder("5".into()), MonAction::FilesCancel("6".into()),
+        MonAction::FilesRetry("7".into()), MonAction::FilesOpenFolder("8".into()),
+    ]);
+    assert!(scroll_files(&mut st, 9, 1200));
+    assert_eq!(st.files_scroll, 0);
+    assert!(scroll_files(&mut st, 9, -360));
+    look.file_jobs.truncate(2);
+    assert_eq!(paint(&st, &look).1, first[..2]);
+    assert!(scroll_files(&mut st, 2, 0));
+    assert_eq!(st.files_scroll, 0);
+    assert!(scroll_files(&mut st, 9, -120));
+    assert!(dismiss_popup_state(&mut st));
+    assert_eq!(st.files_scroll, 0);
+}
+
 
 #[cfg(not(feature = "preview"))]
 #[test]
@@ -692,73 +609,6 @@ fn swap_and_invert_actions_refresh_only_after_a_saved_preference() {
     viewer.close();
     viewer.wait_closed();
     std::fs::remove_dir_all(dir).unwrap();
-}
-
-#[test]
-fn invert_and_swap_rows_follow_input_host_and_checked_state() {
-    let mut st = test_state();
-    let mut look = test_look();
-    for mac in [false, true] {
-        look.host_mac = mac;
-        for input in [false, true] {
-            look.input = input;
-            for on in [false, true] {
-                look.invert_scroll = on;
-                look.swap_ctrl_cmd = !on;
-                let layout = more_menu_layout(&|v| v, &st, &look, &PAL_DARK);
-                let row = |want| {
-                    let idx = layout.elems.iter().position(|e| {
-                        matches!(e, MonElem::Button { action, .. } if *action == want)
-                    })?;
-                    let checked = layout.elems[idx + 1..]
-                        .iter()
-                        .take_while(|e| !matches!(e, MonElem::Button { .. } | MonElem::Line { .. }))
-                        .any(|e| matches!(e, MonElem::ActionIcon { kind: ActionIconKind::Checkmark, .. }));
-                    Some(checked)
-                };
-                assert_eq!(row(MonAction::ToggleInvertScroll), input.then_some(on));
-                assert_eq!(row(MonAction::ToggleSwapCtrlCmd), (input && mac).then_some(!on));
-            }
-        }
-    }
-    look.input = true;
-    look.host_mac = true;
-    look.swap_ctrl_cmd = false;
-    st.more_mac_keys = true;
-    let keys = texts(&more_menu_layout(&|v| v, &st, &look, &PAL_DARK));
-    for hint in ["Win+Tab", "Ctrl+↑", "Win+Alt+Esc"] { assert!(keys.iter().any(|s| s == hint)); }
-    st.more_mac_keys = false;
-    st.more_guide = true;
-    let guide = texts(&more_menu_layout(&|v| v, &st, &look, &PAL_DARK));
-    assert!(guide.iter().any(|s| s.contains("Win+C / Win+V")));
-    assert!(guide.iter().any(|s| s.starts_with("Win+Alt+Esc") && s.ends_with("End")));
-}
-
-#[test]
-fn game_mouse_is_a_shortcut_action_only_for_interactive_sessions() {
-    let st = test_state();
-    let mut look = test_look();
-    for mac in [false, true] {
-        look.host_mac = mac;
-        for input in [true, false] {
-            look.input = input;
-            let menu = more_menu_layout(&|v| v, &st, &look, &PAL_DARK);
-            assert_eq!(texts(&menu).iter().any(|t| t == "Ctrl+Alt+Shift+G"), input);
-            assert_eq!(paint_hits(&menu, &st).iter().any(|(a, _)| *a == MonAction::MoreGameMouse), input);
-        }
-    }
-}
-
-#[test]
-fn windows_host_menus_are_unchanged_by_the_mac_ones() {
-    let st = test_state();
-    let look = test_look();
-    let px = |v: i32| v;
-    let hits = paint_hits(&monitor_menu_layout(&px, &st, &look, &PAL_DARK), &st);
-    assert!(hits.iter().any(|(a, _)| *a == MonAction::OpenCreate));
-    let more = more_menu_layout(&px, &st, &look, &PAL_DARK);
-    assert!(!paint_hits(&more, &st).iter().any(|(a, _)| *a == MonAction::MoreOpenMacKeys));
-    assert!(texts(&more).iter().any(|t| t.contains("Ctrl+Alt+Del")));
 }
 
 #[test]
@@ -855,23 +705,6 @@ fn audio_menu_sliders_hit_test() {
 }
 
 #[test]
-fn monitor_menu_lists_only_other_display_windows_for_pull() {
-    let st = test_state();
-    let look = test_look();
-    let px = |v: i32| v;
-    let layout = monitor_menu_layout(&px, &st, &look, &PAL_DARK);
-    let hits = paint_hits(&layout, &st);
-    let pulls: Vec<u64> = hits
-        .iter()
-        .filter_map(|(a, _)| match a {
-            MonAction::PullWindow(h) => Some(*h),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(pulls, vec![0x2001]);
-}
-
-#[test]
 fn fullscreen_badge_text_compacts_when_healthy() {
     let mut look = test_look();
     assert_eq!(badge_text(&look), "局域网直连 · 3 ms");
@@ -932,22 +765,4 @@ fn plan_window_op_avoids_redundant_zorder_and_repaint() {
         plan_window_op(false, Some(r), r, false),
         WindowOp { pre_bounds: false, show_top: true, reposition: None, paint: true }
     );
-}
-
-#[test]
-fn mac_host_monitor_menu_uses_primary_flag_for_labels() {
-    let st = test_state();
-    let mut look = test_look();
-    look.host_mac = true;
-    look.monitor_list.truncate(2);
-    look.monitor_list[0].is_virtual = false;
-    look.monitor_list[0].primary = false;
-    look.monitor_list[1].is_virtual = false;
-    look.monitor_list[1].primary = true;
-    let px = |v: i32| v;
-    let layout = monitor_menu_layout(&px, &st, &look, &PAL_DARK);
-    let labels = texts(&layout);
-    assert!(labels.iter().any(|t| t == tr("屏幕 1", "Display 1")), "labels: {labels:?}");
-    assert!(labels.iter().any(|t| t == tr("主屏 2", "Primary 2")), "labels: {labels:?}");
-    assert!(!labels.iter().any(|t| t == tr("主屏 1", "Primary 1")), "labels: {labels:?}");
 }

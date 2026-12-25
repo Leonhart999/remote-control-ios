@@ -14,12 +14,13 @@ use super::*;
 use crate::{
     audio,
     gdi::{Canvas, rect, rgb},
-    i18n::{is_en, tr},
-    proto::{
-        VDISP_KIND_AUTO, VDISP_KIND_PERSISTENT, VDRIVER_FAILED, VDRIVER_INSTALLED,
-        VDRIVER_INSTALLING, VDRIVER_NOT_INSTALLED, dpi_steps_for,
+    i18n::tr,
+    proto::{VDISP_KIND_PERSISTENT, dpi_steps_for},
+    quality, theme,
+    viewer_menu::{
+        self, PrivacyState, VDISP_HZ_PRESETS, VDISP_RES_PRESETS, VdispSectionAction, VdispState,
     },
-    quality, theme, window,
+    window,
 };
 
 pub(super) const MAX_CASCADE_DEPTH: usize = 3;
@@ -39,16 +40,6 @@ pub(super) const PC_SHORTCUTS: &[PcShortcut] = &[
     PcShortcut { zh: "切换输入法", en: "Switch Input Language", keys: "Win+Space", scans: &[0xE05B, 0x39] },
     PcShortcut { zh: "显示桌面", en: "Show Desktop", keys: "Win+D", scans: &[0xE05B, 0x20] },
 ];
-
-const VDISP_RES_PRESETS: &[(u16, u16)] = &[
-    (1280, 720),
-    (1920, 1080),
-    (2560, 1440),
-    (2560, 1600),
-    (3840, 2160),
-];
-const VDISP_HZ_PRESETS: &[u16] = &[60, 120, 144, 165, 240];
-const HOST_VDISPLAY_LIMIT: usize = 4;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum CascadeAction {
@@ -77,7 +68,6 @@ pub(super) enum CascadeItem {
         icon: Option<ActionIconKind>,
         checked: bool,
         disabled: bool,
-        danger: bool,
         action: CascadeAction,
     },
     DisplayRow {
@@ -249,35 +239,8 @@ pub(super) fn build_active_cascade(st: &State, look: &Look) -> Vec<CascadeItem> 
     }
 }
 
-fn mbps_text(kbps: u32) -> String {
-    if kbps.is_multiple_of(1000) {
-        format!("{}", kbps / 1000)
-    } else {
-        format!("{:.1}", kbps as f64 / 1000.0)
-    }
-}
-
 fn picture_footer() -> String {
-    match quality::streaming() {
-        None => tr("等待画面…", "Waiting…").into(),
-        Some(((w, h), s)) => {
-            if is_en() {
-                format!(
-                    "{w}×{h} · {} fps · max {} Mbps{}",
-                    s.fps,
-                    mbps_text(s.max_kbps),
-                    if s.yuv444 { " · 4:4:4" } else { "" }
-                )
-            } else {
-                format!(
-                    "{w}×{h} · {} 帧/秒 · 最高 {} Mbps{}",
-                    s.fps,
-                    mbps_text(s.max_kbps),
-                    if s.yuv444 { " · 4:4:4" } else { "" }
-                )
-            }
-        }
-    }
+    viewer_menu::picture_footer(quality::streaming())
 }
 
 fn build_picture_menu() -> Vec<CascadeItem> {
@@ -294,7 +257,6 @@ fn build_picture_menu() -> Vec<CascadeItem> {
             icon: None,
             checked: q.res == r,
             disabled: false,
-            danger: false,
             action: CascadeAction::Chip(Chip::Res(r)),
         })
         .collect();
@@ -309,7 +271,6 @@ fn build_picture_menu() -> Vec<CascadeItem> {
             icon: None,
             checked: q.fps == v,
             disabled: false,
-            danger: false,
             action: CascadeAction::Chip(Chip::Fps(v)),
         })
         .collect();
@@ -324,7 +285,6 @@ fn build_picture_menu() -> Vec<CascadeItem> {
             icon: None,
             checked: q.mbps == v,
             disabled: false,
-            danger: false,
             action: CascadeAction::Chip(Chip::Mbps(v)),
         })
         .collect();
@@ -332,7 +292,7 @@ fn build_picture_menu() -> Vec<CascadeItem> {
     let streaming = quality::streaming();
     let res_sub = streaming.map(|((w, h), _)| format!("{w}×{h}"));
     let fps_sub = streaming.map(|(_, s)| format!("{} fps", s.fps));
-    let mbps_sub = streaming.map(|(_, s)| format!("{} Mbps", mbps_text(s.max_kbps)));
+    let mbps_sub = streaming.map(|(_, s)| viewer_menu::fmt_mbps(s.max_kbps));
 
     let mut items = vec![
         CascadeItem::Submenu {
@@ -375,7 +335,6 @@ fn build_picture_menu() -> Vec<CascadeItem> {
             icon: Some(ActionIconKind::TextFormat),
             checked: q.sharp,
             disabled: false,
-            danger: false,
             action: CascadeAction::Chip(Chip::Sharp(!q.sharp)),
         });
     }
@@ -388,7 +347,6 @@ fn build_picture_menu() -> Vec<CascadeItem> {
             icon: Some(ActionIconKind::Route),
             checked: q.relay_only,
             disabled: false,
-            danger: false,
             action: CascadeAction::Chip(Chip::RelayOnly(!q.relay_only)),
         });
     }
@@ -398,21 +356,11 @@ fn build_picture_menu() -> Vec<CascadeItem> {
 }
 
 fn sound_footer() -> String {
-    let c = audio::config::choice();
-    let host_muted = audio::config::host_muted();
-    if !c.enabled {
-        return if host_muted {
-            tr("未传回本机 · 对方已静音", "Remote audio off · Host muted").into()
-        } else {
-            tr("未传回本机", "Remote audio off").into()
-        };
-    }
-    let ch = if c.channels == 1 { tr("单声道", "Mono") } else { tr("立体声", "Stereo") };
-    let rate_hz = audio::config::active_rate_hz();
-    let rate_str = format!("{:.1} kHz", rate_hz as f32 / 1000.0);
-    let q = if c.lossless { "PCM" } else { "Opus" };
-    let mute = if host_muted { tr(" · 对方已静音", " · Host muted") } else { "" };
-    format!("{q} · {ch} · {rate_str}{mute}")
+    viewer_menu::sound_footer(
+        audio::config::choice(),
+        audio::config::active_rate_hz(),
+        audio::config::host_muted(),
+    )
 }
 
 fn build_sound_menu(look: &Look) -> Vec<CascadeItem> {
@@ -440,7 +388,6 @@ fn build_sound_menu(look: &Look) -> Vec<CascadeItem> {
             icon: Some(if a.enabled { ActionIconKind::Speaker } else { ActionIconKind::SpeakerSlash }),
             checked: a.enabled,
             disabled: false,
-            danger: false,
             action: CascadeAction::Chip(Chip::AudioEnabled(!a.enabled)),
         },
         CascadeItem::Separator,
@@ -459,7 +406,6 @@ fn build_sound_menu(look: &Look) -> Vec<CascadeItem> {
                     icon: None,
                     checked: !a.lossless,
                     disabled: false,
-                    danger: false,
                     action: CascadeAction::Chip(Chip::AudioLossless(false)),
                 },
                 CascadeItem::Row {
@@ -470,7 +416,6 @@ fn build_sound_menu(look: &Look) -> Vec<CascadeItem> {
                     icon: None,
                     checked: a.lossless,
                     disabled: false,
-                    danger: false,
                     action: CascadeAction::Chip(Chip::AudioLossless(true)),
                 },
             ],
@@ -490,7 +435,6 @@ fn build_sound_menu(look: &Look) -> Vec<CascadeItem> {
                     icon: None,
                     checked: a.channels != 1,
                     disabled: false,
-                    danger: false,
                     action: CascadeAction::Chip(Chip::AudioCh(2)),
                 },
                 CascadeItem::Row {
@@ -501,7 +445,6 @@ fn build_sound_menu(look: &Look) -> Vec<CascadeItem> {
                     icon: None,
                     checked: a.channels == 1,
                     disabled: false,
-                    danger: false,
                     action: CascadeAction::Chip(Chip::AudioCh(1)),
                 },
             ],
@@ -522,38 +465,6 @@ fn build_sound_menu(look: &Look) -> Vec<CascadeItem> {
         CascadeItem::Separator,
         CascadeItem::Note { text: sound_footer(), tone: None },
     ]
-}
-
-fn display_title(displays: &[crate::proto::MonitorDesc], idx: usize) -> String {
-    let Some(m) = displays.get(idx) else { return String::new() };
-    if m.is_virtual {
-        let n = if m.slot > 0 {
-            m.slot as usize
-        } else {
-            displays[..=idx].iter().filter(|d| d.is_virtual).count()
-        };
-        let kind = if m.kind == VDISP_KIND_PERSISTENT {
-            tr("常驻", "Pinned")
-        } else if m.kind == VDISP_KIND_AUTO || m.protected {
-            tr("兜底", "Fallback")
-        } else {
-            tr("临时", "Temp")
-        };
-        if is_en() {
-            format!("Virtual Display {n} · {kind}")
-        } else {
-            format!("虚拟屏 {n} · {kind}")
-        }
-    } else {
-        let phys = displays[..=idx].iter().filter(|d| !d.is_virtual).count();
-        if m.primary {
-            if is_en() { format!("Primary Display {phys}") } else { format!("主屏 {phys}") }
-        } else if is_en() {
-            format!("Display {phys}")
-        } else {
-            format!("屏幕 {phys}")
-        }
-    }
 }
 
 fn display_subtitle(m: &crate::proto::MonitorDesc) -> String {
@@ -583,7 +494,7 @@ fn build_displays_menu(st: &State, look: &Look) -> Vec<CascadeItem> {
     display_menu_items(st, look, detached, popouts, &opening, &failed)
 }
 
-fn display_menu_items(
+pub(super) fn display_menu_items(
     st: &State, look: &Look, detached: bool, popouts: bool, opening: &[String], failed: &[String],
 ) -> Vec<CascadeItem> {
     let mut items = Vec::new();
@@ -608,7 +519,7 @@ fn display_menu_items(
             let is_opening = opening.contains(&m.id);
             let did_fail = !is_opening && failed.contains(&m.id);
             let closing = st.mon_closing.contains(&m.id);
-            let title = display_title(&look.monitor_list, i);
+            let title = viewer_menu::monitor_label(&look.monitor_list, i);
             let spec = display_subtitle(m);
             let subtitle = [
                 (!spec.is_empty()).then_some(spec.as_str()),
@@ -646,107 +557,127 @@ fn display_menu_items(
         }
     }
 
-    if !look.host_mac && !look.host_linux && !detached {
-        match look.vdriver_status {
-            VDRIVER_INSTALLED => {
-                let virtual_count = look.monitor_list.iter().filter(|m| m.is_virtual).count();
-                let at_limit = virtual_count >= HOST_VDISPLAY_LIMIT;
-                let follow = quality::follow_vdisplay_spec();
-                let mut create_children = vec![
-                    CascadeItem::Row {
-                        id: "vdisp_follow".into(),
-                        label: tr("跟随本机屏幕", "Match This Display").into(),
-                        subtitle: Some(format!("{}×{} · {} Hz", follow.width, follow.height, follow.hz)),
-                        hint: None,
-                        icon: Some(ActionIconKind::Laptop),
-                        checked: false,
-                        disabled: !look.input || at_limit,
-                        danger: false,
-                        action: CascadeAction::CreateVdisplayPreset {
-                            width: follow.width,
-                            height: follow.height,
-                            hz: follow.hz,
-                            follow: true,
-                        },
+    let (vdisp_action, restore) = viewer_menu::vdisp_section_policy(VdispState {
+        host: look.host_os(),
+        detached,
+        input: look.input,
+        driver: look.vdriver_status,
+        displays: &look.monitor_list,
+        memory_supported: look.vdisplay_memory_supported,
+        remember: look.remember_vdisplays,
+        saved_count: look.remembered_vdisplay_count,
+    });
+    match vdisp_action {
+        VdispSectionAction::Create { at_limit, enabled } => {
+            let follow = quality::follow_vdisplay_spec();
+            let mut create_children = vec![
+                CascadeItem::Row {
+                    id: "vdisp_follow".into(),
+                    label: tr("跟随本机屏幕", "Match This Display").into(),
+                    subtitle: Some(format!("{}×{} · {} Hz", follow.width, follow.height, follow.hz)),
+                    hint: None,
+                    icon: Some(ActionIconKind::Laptop),
+                    checked: false,
+                    disabled: !enabled,
+                    action: CascadeAction::CreateVdisplayPreset {
+                        width: follow.width,
+                        height: follow.height,
+                        hz: follow.hz,
+                        follow: true,
                     },
-                    CascadeItem::Separator,
-                ];
-                for &(w, h) in VDISP_RES_PRESETS {
-                    let hz_children = VDISP_HZ_PRESETS
-                        .iter()
-                        .map(|&hz| CascadeItem::Row {
-                            id: format!("vdisp_{w}x{h}_{hz}"),
-                            label: format!("{hz} Hz"),
-                            subtitle: None,
-                            hint: None,
-                            icon: None,
-                            checked: false,
-                            disabled: !look.input || at_limit,
-                            danger: false,
-                            action: CascadeAction::CreateVdisplayPreset {
-                                width: w,
-                                height: h,
-                                hz,
-                                follow: false,
-                            },
-                        })
-                        .collect();
-                    create_children.push(CascadeItem::Submenu {
-                        id: format!("vdisp_res_{w}x{h}"),
-                        label: format!("{w}×{h}"),
+                },
+                CascadeItem::Separator,
+            ];
+            for &(w, h) in VDISP_RES_PRESETS {
+                let hz_children = VDISP_HZ_PRESETS
+                    .iter()
+                    .map(|&hz| CascadeItem::Row {
+                        id: format!("vdisp_{w}x{h}_{hz}"),
+                        label: format!("{hz} Hz"),
                         subtitle: None,
+                        hint: None,
                         icon: None,
-                        disabled: !look.input || at_limit,
-                        children: hz_children,
-                    });
-                }
-                create_children.push(CascadeItem::Separator);
-                create_children.push(CascadeItem::Row {
-                    id: "vdisp_custom".into(),
-                    label: tr("自定义…", "Custom…").into(),
+                        checked: false,
+                        disabled: !enabled,
+                        action: CascadeAction::CreateVdisplayPreset {
+                            width: w,
+                            height: h,
+                            hz,
+                            follow: false,
+                        },
+                    })
+                    .collect();
+                create_children.push(CascadeItem::Submenu {
+                    id: format!("vdisp_res_{w}x{h}"),
+                    label: format!("{w}×{h}"),
                     subtitle: None,
-                    hint: None,
                     icon: None,
-                    checked: false,
-                    disabled: !look.input || at_limit,
-                    danger: false,
-                    action: CascadeAction::Mon(MonAction::OpenCreate),
+                    disabled: !enabled,
+                    children: hz_children,
                 });
+            }
+            create_children.push(CascadeItem::Separator);
+            create_children.push(CascadeItem::Row {
+                id: "vdisp_custom".into(),
+                label: tr("自定义…", "Custom…").into(),
+                subtitle: None,
+                hint: None,
+                icon: None,
+                checked: false,
+                disabled: !enabled,
+                action: CascadeAction::Mon(MonAction::OpenCreate),
+            });
 
-                items.push(CascadeItem::Submenu {
-                    id: "vdisp_create".into(),
-                    label: tr("新建虚拟显示器", "Create Virtual Display").into(),
-                    subtitle: at_limit.then(|| tr("已达上限", "Limit reached").into()),
-                    icon: Some(ActionIconKind::PlusCircle),
-                    disabled: !look.input || at_limit,
-                    children: create_children,
-                });
-            }
-            VDRIVER_INSTALLING => {
-                items.push(CascadeItem::Note {
-                    text: tr("正在安装虚拟屏驱动…", "Installing virtual display driver…").into(),
-                    tone: Some(Tone::Fair),
-                });
-            }
-            VDRIVER_NOT_INSTALLED | VDRIVER_FAILED => {
-                items.push(CascadeItem::Row {
-                    id: "vdisp_install".into(),
-                    label: if look.vdriver_status == VDRIVER_FAILED {
-                        tr("重试安装", "Retry Install").into()
-                    } else {
-                        tr("安装虚拟屏驱动", "Install Virtual Display Driver").into()
-                    },
-                    subtitle: (!look.vdriver_error.is_empty()).then(|| look.vdriver_error.clone()),
-                    hint: None,
-                    icon: Some(ActionIconKind::DownloadCircle),
-                    checked: false,
-                    disabled: !look.input,
-                    danger: false,
-                    action: CascadeAction::Mon(MonAction::InstallDriver),
-                });
-            }
-            _ => {}
+            items.push(CascadeItem::Submenu {
+                id: "vdisp_create".into(),
+                label: tr("新建虚拟显示器", "Create Virtual Display").into(),
+                subtitle: at_limit.then(|| tr("已达上限", "Limit reached").into()),
+                icon: Some(ActionIconKind::PlusCircle),
+                disabled: !enabled,
+                children: create_children,
+            });
         }
+        VdispSectionAction::Installing => {
+            items.push(CascadeItem::Note {
+                text: tr("正在安装虚拟屏驱动…", "Installing virtual display driver…").into(),
+                tone: Some(Tone::Fair),
+            });
+        }
+        VdispSectionAction::InstallDriver { retry, enabled } => {
+            items.push(CascadeItem::Row {
+                id: "vdisp_install".into(),
+                label: if retry {
+                    tr("重试安装", "Retry Install").into()
+                } else {
+                    tr("安装虚拟屏驱动", "Install Virtual Display Driver").into()
+                },
+                subtitle: (!look.vdriver_error.is_empty()).then(|| look.vdriver_error.clone()),
+                hint: None,
+                icon: Some(ActionIconKind::DownloadCircle),
+                checked: false,
+                disabled: !enabled,
+                action: CascadeAction::Mon(MonAction::InstallDriver),
+            });
+        }
+        VdispSectionAction::Unavailable(msg) => {
+            items.push(CascadeItem::Note {
+                text: msg.into(),
+                tone: Some(Tone::Fair),
+            });
+        }
+        VdispSectionAction::Hidden => {}
+    }
+    if restore.visible {
+        items.push(CascadeItem::Row {
+            id: "vdisp_restore".into(),
+            label: tr("自动恢复虚拟屏", "Restore Virtual Displays").into(),
+            subtitle: restore.subtitle,
+            hint: None,
+            icon: Some(ActionIconKind::Pin),
+            checked: restore.checked,
+            disabled: restore.disabled,
+            action: CascadeAction::Mon(MonAction::ToggleRememberVdisplays),
+        });
     }
 
     let mut view_rows = Vec::new();
@@ -769,7 +700,6 @@ fn display_menu_items(
                     icon: None,
                     checked: active_dpi == 0,
                     disabled: !look.input,
-                    danger: false,
                     action: CascadeAction::Mon(MonAction::SetMonitorDpi(cur.id.clone(), 0)),
                 }];
                 dpi_children.extend(steps.iter().copied().map(|d| CascadeItem::Row {
@@ -780,7 +710,6 @@ fn display_menu_items(
                     icon: None,
                     checked: active_dpi == d,
                     disabled: !look.input,
-                    danger: false,
                     action: CascadeAction::Mon(MonAction::SetMonitorDpi(cur.id.clone(), d)),
                 }));
                 dpi_children.push(CascadeItem::Separator);
@@ -792,7 +721,6 @@ fn display_menu_items(
                     icon: Some(ActionIconKind::Pin),
                     checked: look.remember_monitor_dpi,
                     disabled: !look.input,
-                    danger: false,
                     action: CascadeAction::Mon(MonAction::ToggleRememberMonitorDpi),
                 });
                 view_rows.push(CascadeItem::Submenu {
@@ -826,14 +754,13 @@ fn display_menu_items(
                 id: format!("pull_{}", w.hwnd),
                 label: w.title.clone(),
                 subtitle: Some({
-                    let source = display_title(&look.monitor_list, usize::from(w.monitor));
+                    let source = viewer_menu::monitor_label(&look.monitor_list, usize::from(w.monitor));
                     if w.app_name.is_empty() { source } else { format!("{} · {source}", w.app_name) }
                 }),
                 hint: None,
                 icon: None,
                 checked: false,
                 disabled: false,
-                danger: false,
                 action: CascadeAction::Mon(MonAction::PullWindow(w.hwnd)),
             })
             .collect();
@@ -861,6 +788,10 @@ fn display_menu_items(
 }
 
 fn build_more_menu(look: &Look) -> Vec<CascadeItem> {
+    more_menu_items(look, window::detached())
+}
+
+pub(super) fn more_menu_items(look: &Look, detached: bool) -> Vec<CascadeItem> {
     let mut items = Vec::new();
     if let Some(err) = look.privacy_error.as_ref() {
         items.push(CascadeItem::ErrorBanner(err.clone()));
@@ -881,7 +812,6 @@ fn build_more_menu(look: &Look) -> Vec<CascadeItem> {
                 icon: None,
                 checked: false,
                 disabled: !look.input,
-                danger: false,
                 action: CascadeAction::Mon(MonAction::SendMacShortcut(i)),
             })
             .collect();
@@ -893,6 +823,16 @@ fn build_more_menu(look: &Look) -> Vec<CascadeItem> {
             disabled: !look.input,
             children: mac_children,
         });
+        items.push(CascadeItem::Row {
+            id: "more_force_quit".into(),
+            label: tr("强制退出应用", "Force Quit").into(),
+            subtitle: None,
+            hint: Some(mac_host::force_quit_hint(look.swap_ctrl_cmd).into()),
+            icon: Some(ActionIconKind::ForceQuit),
+            checked: false,
+            disabled: !look.input,
+            action: CascadeAction::Mon(MonAction::MoreSendSas),
+        });
     } else {
         if window::remote_can_unlock() {
             items.push(CascadeItem::Row {
@@ -903,7 +843,6 @@ fn build_more_menu(look: &Look) -> Vec<CascadeItem> {
                 icon: Some(ActionIconKind::Unlock),
                 checked: false,
                 disabled: !look.input,
-                danger: false,
                 action: CascadeAction::Mon(MonAction::MoreUnlock),
             });
         }
@@ -915,7 +854,6 @@ fn build_more_menu(look: &Look) -> Vec<CascadeItem> {
             icon: Some(ActionIconKind::Key),
             checked: false,
             disabled: !look.input,
-            danger: false,
             action: CascadeAction::Mon(MonAction::MoreSendSas),
         });
         let pc_children: Vec<CascadeItem> = PC_SHORTCUTS
@@ -929,7 +867,6 @@ fn build_more_menu(look: &Look) -> Vec<CascadeItem> {
                 icon: None,
                 checked: false,
                 disabled: !look.input,
-                danger: false,
                 action: CascadeAction::SendPcShortcut(i),
             })
             .collect();
@@ -952,7 +889,6 @@ fn build_more_menu(look: &Look) -> Vec<CascadeItem> {
             icon: Some(ActionIconKind::GameMouse),
             checked: window::game_mouse::active(),
             disabled: false,
-            danger: false,
             action: CascadeAction::Mon(MonAction::MoreGameMouse),
         });
     }
@@ -964,12 +900,21 @@ fn build_more_menu(look: &Look) -> Vec<CascadeItem> {
         icon: Some(ActionIconKind::Terminal),
         checked: false,
         disabled: !look.input,
-        danger: false,
         action: CascadeAction::Mon(MonAction::MoreTerminal),
     });
 
-    // Privacy Screen 3-level hover submenu (matching macOS!)
-    if !look.host_mac && !window::detached() {
+    // Privacy Screen hover submenu (Windows/Linux 3-level; Mac 2-level without mode submenu)
+    let priv_view = viewer_menu::privacy_policy(PrivacyState {
+        host: look.host_os(),
+        detached,
+        input: look.input,
+        allowed: look.privacy_allowed,
+        on: look.privacy_screen,
+        pending: look.privacy_pending,
+        privacy_physical: look.privacy_physical,
+        overlay_pref: look.privacy_overlay,
+    });
+    if priv_view.visible {
         items.push(CascadeItem::Separator);
         let privacy_sub = if look.privacy_pending.is_some() {
             tr("切换中…", "Switching…")
@@ -978,69 +923,31 @@ fn build_more_menu(look: &Look) -> Vec<CascadeItem> {
         } else {
             tr("已关闭", "Off")
         };
-        let mode_base = if look.privacy_overlay || look.host_linux {
-            tr("黑屏遮罩", "Black-screen overlay")
-        } else {
-            tr("物理熄屏", "Physical screen off")
-        };
-        let mode_sub = if look.privacy_screen {
-            format!("{mode_base}{}", tr(" · 关闭隐私屏后可切换", " · Turn off to switch"))
-        } else {
-            mode_base.to_string()
-        };
-        let mode_children = vec![
-            CascadeItem::Row {
-                id: "priv_mode_overlay".into(),
-                label: tr("黑屏遮罩（推荐）", "Black-screen overlay (Recommended)").into(),
-                subtitle: Some(tr("兼容性强", "Best compatibility").into()),
-                hint: None,
-                icon: Some(ActionIconKind::Overlay),
-                checked: look.privacy_overlay || look.host_linux,
-                disabled: look.privacy_screen || !look.input,
-                danger: false,
-                action: CascadeAction::Mon(MonAction::SetPrivacyMode(true)),
-            },
-            CascadeItem::Row {
-                id: "priv_mode_physical".into(),
-                label: tr("物理熄屏", "Physical screen off").into(),
-                subtitle: if look.host_linux {
-                    Some(tr("Linux 被控端不支持", "Unavailable on Linux host").into())
-                } else {
-                    None
-                },
-                hint: None,
-                icon: Some(ActionIconKind::Moon),
-                checked: !look.privacy_overlay && !look.host_linux,
-                disabled: look.privacy_screen || look.host_linux || !look.input,
-                danger: false,
-                action: CascadeAction::Mon(MonAction::SetPrivacyMode(false)),
-            },
-        ];
-        let priv_title = match look.privacy_pending {
-            Some(true) => tr("正在开启…", "Turning on…"),
-            Some(false) => tr("正在关闭…", "Turning off…"),
-            None => tr("隐私屏", "Privacy Screen"),
-        };
         let priv_note = if !look.input {
             tr("只读会话不能更改隐私屏", "Read-only session cannot change privacy screen")
         } else if !look.privacy_allowed {
             tr("仅免确认设备（我的设备）可用", "Only available for trusted devices")
+        } else if look.host_mac {
+            if look.privacy_screen {
+                tr("断开后先锁屏再移除遮挡", "Locks the Mac before uncovering it")
+            } else {
+                tr("开启后，Mac 屏幕被遮挡且本机键鼠失效", "Covers the Mac's screens and blocks its input")
+            }
         } else if look.privacy_screen {
             tr("断开后自动锁屏并恢复对方显示", "Locks host & restores display on disconnect")
         } else {
             tr("遮住对方桌面并阻止本地键鼠输入", "Hides host screen & blocks local input")
         };
         let priv_can_edit = look.privacy_allowed && look.input;
-        let priv_children = vec![
+        let mut priv_children = vec![
             CascadeItem::Row {
                 id: "priv_toggle".into(),
-                label: priv_title.into(),
+                label: priv_view.title.into(),
                 subtitle: Some(priv_note.into()),
                 hint: None,
                 icon: Some(ActionIconKind::Privacy),
                 checked: look.privacy_screen,
-                disabled: !priv_can_edit || look.privacy_pending.is_some(),
-                danger: false,
+                disabled: !priv_view.toggle_enabled,
                 action: CascadeAction::Mon(MonAction::TogglePrivacy),
             },
             CascadeItem::Row {
@@ -1051,7 +958,6 @@ fn build_more_menu(look: &Look) -> Vec<CascadeItem> {
                 icon: Some(ActionIconKind::ShieldPlus),
                 checked: look.privacy_auto,
                 disabled: !priv_can_edit,
-                danger: false,
                 action: CascadeAction::Mon(MonAction::ToggleAutoPrivacy),
             },
             CascadeItem::Row {
@@ -1066,19 +972,56 @@ fn build_more_menu(look: &Look) -> Vec<CascadeItem> {
                 icon: Some(ActionIconKind::Lock),
                 checked: look.privacy_screen || look.lock_on_disconnect,
                 disabled: !priv_can_edit || look.privacy_screen,
-                danger: false,
                 action: CascadeAction::Mon(MonAction::ToggleLockOnDisconnect),
             },
-            CascadeItem::Separator,
-            CascadeItem::Submenu {
+        ];
+        if priv_view.mode_visible {
+            let mode_base = if priv_view.overlay_selected {
+                tr("黑屏遮罩", "Black-screen overlay")
+            } else {
+                tr("物理熄屏", "Physical screen off")
+            };
+            let mode_sub = if look.privacy_screen {
+                format!("{mode_base}{}", tr(" · 关闭隐私屏后可切换", " · Turn off to switch"))
+            } else {
+                mode_base.to_string()
+            };
+            let mode_children = vec![
+                CascadeItem::Row {
+                    id: "priv_mode_overlay".into(),
+                    label: tr("黑屏遮罩（推荐）", "Black-screen overlay (Recommended)").into(),
+                    subtitle: Some(tr("兼容性强", "Best compatibility").into()),
+                    hint: None,
+                    icon: Some(ActionIconKind::Overlay),
+                    checked: priv_view.overlay_selected,
+                    disabled: !priv_view.mode_enabled,
+                    action: CascadeAction::Mon(MonAction::SetPrivacyMode(true)),
+                },
+                CascadeItem::Row {
+                    id: "priv_mode_physical".into(),
+                    label: tr("物理熄屏", "Physical screen off").into(),
+                    subtitle: if look.host_linux {
+                        Some(tr("Linux 被控端不支持", "Unavailable on Linux host").into())
+                    } else {
+                        None
+                    },
+                    hint: None,
+                    icon: Some(ActionIconKind::Moon),
+                    checked: !priv_view.overlay_selected,
+                    disabled: !priv_view.physical_enabled,
+                    action: CascadeAction::Mon(MonAction::SetPrivacyMode(false)),
+                },
+            ];
+            priv_children.push(CascadeItem::Separator);
+            priv_children.push(CascadeItem::Submenu {
                 id: "priv_mode".into(),
                 label: tr("隐私方式", "Privacy Mode").into(),
                 subtitle: Some(mode_sub),
                 icon: Some(ActionIconKind::ShieldHalf),
-                disabled: !priv_can_edit || look.privacy_screen,
+                disabled: !priv_view.mode_enabled,
                 children: mode_children,
-            },
-        ];
+            });
+        }
         items.push(CascadeItem::Submenu {
             id: "more_privacy".into(),
             label: tr("隐私屏", "Privacy Screen").into(),
@@ -1100,7 +1043,6 @@ fn build_more_menu(look: &Look) -> Vec<CascadeItem> {
             icon: Some(ActionIconKind::Keyboard),
             checked: look.swap_ctrl_cmd,
             disabled: !look.input,
-            danger: false,
             action: CascadeAction::Mon(MonAction::ToggleSwapCtrlCmd),
         });
     }
@@ -1112,7 +1054,6 @@ fn build_more_menu(look: &Look) -> Vec<CascadeItem> {
         icon: Some(ActionIconKind::ScrollArrows),
         checked: look.invert_scroll,
         disabled: !look.input,
-        danger: false,
         action: CascadeAction::Mon(MonAction::ToggleInvertScroll),
     });
 
@@ -1125,7 +1066,6 @@ fn build_more_menu(look: &Look) -> Vec<CascadeItem> {
         icon: Some(ActionIconKind::HelpCircle),
         checked: false,
         disabled: false,
-        danger: false,
         action: CascadeAction::Mon(MonAction::MoreOpenGuide),
     });
 
@@ -1351,7 +1291,7 @@ pub(super) fn plan_cascade_layout(
             } else if r1.left - gap - m2.width >= bounds.left + px(4) {
                 r1.left - gap - m2.width
             } else {
-                (bounds.left + px(4)).min(r0.left - gap - m2.width).max(bounds.left + px(4))
+                bounds.left + px(4)
             };
             let r2_t = trigger_top2.min(bounds.bottom - m2.height - px(4)).max(bounds.top + px(1));
             let r2 = rect(r2_l, r2_t, r2_l + m2.width, r2_t + m2.height);
@@ -1532,10 +1472,10 @@ pub(super) fn paint_cascade_cached(
             match it {
                 CascadeItem::Row { id, label, subtitle, checked, disabled, action, .. }
                 | CascadeItem::DisplayRow { id, label, subtitle, checked, disabled, action, .. } => {
-                    let (hint, danger, text_inset) = if let CascadeItem::Row { hint, danger, .. } = it {
-                        (hint.as_deref(), *danger, 0)
+                    let (hint, text_inset) = if let CascadeItem::Row { hint, .. } = it {
+                        (hint.as_deref(), 0)
                     } else {
-                        (None, false, trailing_w)
+                        (None, trailing_w)
                     };
                     let h = if subtitle.is_some() { m.row_sub_h } else { m.row_h };
                     let rr = rect(card_r.left + m.pad_x, y, card_r.right - m.pad_x, y + h);
@@ -1561,8 +1501,6 @@ pub(super) fn paint_cascade_cached(
                         glass_disabled_fg
                     } else if is_hov {
                         0xffffff
-                    } else if danger {
-                        pal.red_fg
                     } else {
                         pal.text
                     };
@@ -1577,8 +1515,6 @@ pub(super) fn paint_cascade_cached(
                         glass_disabled_fg
                     } else if is_hov {
                         0xffffff
-                    } else if danger {
-                        pal.red_fg
                     } else {
                         glass_icon_fg
                     };
@@ -1921,18 +1857,7 @@ pub(super) fn handle_cascade_move(st: &mut State, pt: POINT) -> CascadeMoveResul
             layout_changed = true;
         }
     } else {
-        // Pointer is in padding/bridge/outside rows: fade out pills on cards not containing pointer.
-        let in_card = st.cascade.local_cards.iter().position(|r| crate::gdi::inside(r, pt.x, pt.y));
-        for d in 0..MAX_CASCADE_DEPTH {
-            if Some(d) != in_card
-                && let Some(p) = st.cascade.pills[d].as_mut()
-            {
-                p.target_alpha = 0.0;
-            }
-        }
-        if let Some(d) = in_card
-            && let Some(p) = st.cascade.pills[d].as_mut()
-        {
+        for p in st.cascade.pills.iter_mut().flatten() {
             p.target_alpha = 0.0;
         }
     }
@@ -2011,7 +1936,7 @@ pub(super) fn step_cascade_anim(st: &mut State) -> (bool, bool) {
 mod tests {
     use super::*;
 
-    use super::super::tests::{test_look, test_state_for_cascade};
+    use super::super::tests::{test_look, test_state};
 
     fn submenu<'a>(items: &'a [CascadeItem], key: &str) -> &'a [CascadeItem] {
         items.iter().find_map(|it| match it {
@@ -2022,7 +1947,7 @@ mod tests {
 
     #[test]
     fn displays_place_create_then_scale_and_pull_under_one_divider() {
-        let st = test_state_for_cascade();
+        let st = test_state();
         let mut look = test_look();
         look.remember_monitor_dpi = true;
         look.remembered_dpi = 150;
@@ -2036,9 +1961,10 @@ mod tests {
         assert!(matches!(&items[..], [
             CascadeItem::Section(_), CascadeItem::DisplayRow { .. }, CascadeItem::DisplayRow { .. },
             CascadeItem::DisplayRow { .. }, CascadeItem::Submenu { id: create, .. },
+            CascadeItem::Row { id: restore, .. },
             CascadeItem::Separator, CascadeItem::Submenu { id: dpi, subtitle: Some(s), .. },
             CascadeItem::Submenu { id: pull, .. },
-        ] if create == "vdisp_create" && dpi == "disp_scale" && pull == "disp_pull"
+        ] if create == "vdisp_create" && restore == "vdisp_restore" && dpi == "disp_scale" && pull == "disp_pull"
             && s == &format!("150% · {}", tr("已记住", "Remembered"))));
         let create = submenu(&items, "vdisp_create");
         assert!(matches!(&create[0], CascadeItem::Row { action: CascadeAction::CreateVdisplayPreset { follow: true, .. }, .. }));
@@ -2056,7 +1982,7 @@ mod tests {
             CascadeItem::Row { checked: true, action: CascadeAction::Mon(MonAction::ToggleRememberMonitorDpi), .. }] if id == "dpi_0"));
         let pull = submenu(&items, "disp_pull");
         assert_eq!(pull.len(), 6);
-        let source = display_title(&look.monitor_list, 1);
+        let source = viewer_menu::monitor_label(&look.monitor_list, 1);
         for (n, it) in pull.iter().enumerate() {
             let expected = if n == 0 { format!("VS Code · {source}") } else { source.clone() };
             assert!(matches!(it, CascadeItem::Row { action: CascadeAction::Mon(MonAction::PullWindow(hwnd)), subtitle: Some(s), .. }
@@ -2066,7 +1992,7 @@ mod tests {
 
     #[test]
     fn display_actions_respect_privacy_capabilities_and_transient_states() {
-        let mut st = test_state_for_cascade();
+        let mut st = test_state();
         let mut look = test_look();
         look.privacy_pending = Some(true);
         st.mon_closing.insert("virt-1".into());
@@ -2098,7 +2024,7 @@ mod tests {
 
     #[test]
     fn display_commands_hide_on_single_or_detached_and_never_offer_protected_trash() {
-        let st = test_state_for_cascade();
+        let st = test_state();
         let mut look = test_look();
         look.monitor_list[1].protected = true;
         let items = display_menu_items(&st, &look, false, true, &[], &[]);
@@ -2118,7 +2044,7 @@ mod tests {
         let mut look = test_look();
         for scale in [100, 125, 150] {
             let px = |v: i32| v * scale / 100;
-            let mut st = test_state_for_cascade();
+            let mut st = test_state();
             look.monitor_list[1].protected = false;
             let mut last_popout = None;
             for with_trash in [true, false] {
@@ -2185,7 +2111,7 @@ mod tests {
 
     #[test]
     fn cascade_hover_expands_three_levels_and_animates_pill() {
-        let mut st = super::super::tests::test_state_for_cascade();
+        let mut st = super::super::tests::test_state();
         st.cascade.hits = vec![
             CascadeHit {
                 depth: 0,

@@ -20,7 +20,7 @@ struct GlassRectGpu {
 struct GlassUniforms {
     screen_info: vec4<f32>, // xy = screen_size_px, z = pixels_per_point, w = is_light (0 or 1)
     flags: vec4<f32>,       // x = is_srgb (0 or 1), y = rect_count, zw = blur_tex_size_px
-    rects: array<GlassRectGpu, 4>,
+    rects: array<GlassRectGpu, 6>,
 };
 
 @group(0) @binding(0) var<uniform> u: GlassUniforms;

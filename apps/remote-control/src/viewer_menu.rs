@@ -1,0 +1,290 @@
+//! Desktop viewer menu presentation only. No commands, settings writes or host authorization.
+use crate::i18n::tr;
+use crate::proto::{AudioCfg, MonitorDesc, Streaming, VDISP_KIND_AUTO, VDISP_KIND_PERSISTENT,
+    VDRIVER_FAILED, VDRIVER_INSTALLED, VDRIVER_INSTALLING, VDRIVER_NOT_INSTALLED};
+
+pub(crate) const HOST_VDISPLAY_LIMIT: usize = 4;
+pub(crate) const VDISP_RES_PRESETS: &[(u16, u16)] = &[
+    (1280, 720), (1920, 1080), (2560, 1440), (2560, 1600), (3840, 2160),
+];
+pub(crate) const VDISP_HZ_PRESETS: &[u16] = &[60, 120, 144, 165, 240];
+
+pub(crate) fn fmt_mbps(kbps: u32) -> String {
+    if kbps.is_multiple_of(1000) { format!("{} Mbps", kbps / 1000) }
+    else { format!("{:.1} Mbps", f64::from(kbps) / 1000.0) }
+}
+
+pub(crate) fn monitor_label(displays: &[MonitorDesc], index: usize) -> String {
+    let Some(m) = displays.get(index) else { return String::new() };
+    let ordinal = || displays[..=index].iter().filter(|d| d.is_virtual == m.is_virtual).count();
+    if !m.is_virtual {
+        let name = if m.primary { tr("主屏", "Primary Display") } else { tr("屏幕", "Display") };
+        return format!("{name} {}", ordinal());
+    }
+    let n = if m.slot > 0 { usize::from(m.slot) } else { ordinal() };
+    let kind = if m.kind == VDISP_KIND_PERSISTENT { tr("常驻", "Pinned") }
+        else if m.kind == VDISP_KIND_AUTO || m.protected { tr("兜底", "Fallback") }
+        else { tr("临时", "Temp") };
+    format!("{} {n} · {kind}", tr("虚拟屏", "Virtual Display"))
+}
+
+pub(crate) fn picture_footer(live: Option<((u32, u32), Streaming)>) -> String {
+    let Some(((w, h), s)) = live else { return tr("等待画面…", "Waiting…").into() };
+    let unit = tr("帧/秒 · 最高", "fps · max");
+    let sharp = if s.yuv444 { " · 4:4:4" } else { "" };
+    format!("{w}×{h} · {} {unit} {}{sharp}", s.fps, fmt_mbps(s.max_kbps))
+}
+
+pub(crate) fn sound_footer(cfg: AudioCfg, rate_hz: u32, host_muted: bool) -> String {
+    let muted = if host_muted { tr(" · 对方已静音", " · Host muted") } else { "" };
+    if !cfg.enabled { return format!("{}{muted}", tr("未传回本机", "Remote audio off")); }
+    let codec = if cfg.lossless { "PCM" } else { "Opus" };
+    let channels = if cfg.channels == 1 { tr("单声道", "Mono") } else { tr("立体声", "Stereo") };
+    format!("{codec} · {channels} · {:.1} kHz{muted}", f64::from(rate_hz) / 1000.0)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HostOs { Windows, Mac, Linux }
+
+pub(crate) struct PrivacyState {
+    pub host: HostOs,
+    pub detached: bool,
+    pub input: bool,
+    pub allowed: bool,
+    pub on: bool,
+    pub pending: Option<bool>,
+    pub privacy_physical: bool,
+    pub overlay_pref: bool,
+}
+
+pub(crate) struct PrivacyView {
+    pub visible: bool,
+    pub title: &'static str,
+    pub toggle_enabled: bool,
+    pub mode_visible: bool,
+    pub mode_enabled: bool,
+    pub physical_enabled: bool,
+    pub overlay_selected: bool,
+}
+
+pub(crate) fn privacy_policy(s: PrivacyState) -> PrivacyView {
+    let visible = !s.detached;
+    let toggle_enabled = visible && s.allowed && s.input && s.pending.is_none();
+    let mode_visible = visible && s.host != HostOs::Mac;
+    let mode_enabled = mode_visible && toggle_enabled && !s.on;
+    let title = match s.pending {
+        Some(true) => tr("正在开启…", "Turning on…"),
+        Some(false) => tr("正在关闭…", "Turning off…"),
+        None => tr("隐私屏", "Privacy Screen"),
+    };
+    PrivacyView {
+        visible, title, toggle_enabled, mode_visible, mode_enabled,
+        physical_enabled: mode_enabled && s.host == HostOs::Windows,
+        overlay_selected: if s.on { !s.privacy_physical } else { s.host == HostOs::Linux || s.overlay_pref },
+    }
+}
+
+pub(crate) struct VdispState<'a> {
+    pub host: HostOs,
+    pub detached: bool,
+    pub input: bool,
+    pub driver: u8,
+    pub displays: &'a [MonitorDesc],
+    pub memory_supported: bool,
+    pub remember: bool,
+    pub saved_count: usize,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum VdispSectionAction {
+    Create { at_limit: bool, enabled: bool },
+    Installing,
+    InstallDriver { retry: bool, enabled: bool },
+    Unavailable(&'static str),
+    Hidden,
+}
+
+pub(crate) struct RestoreVdispState {
+    pub visible: bool,
+    pub checked: bool,
+    pub disabled: bool,
+    pub subtitle: Option<String>,
+}
+
+pub(crate) fn vdisp_section_policy(s: VdispState<'_>) -> (VdispSectionAction, RestoreVdispState) {
+    use VdispSectionAction::*;
+    let action = match (s.host, s.driver) {
+        _ if s.detached || s.host == HostOs::Linux => Hidden,
+        (_, VDRIVER_INSTALLED) => {
+            let count = s.displays.iter().filter(|m| m.is_virtual && !m.is_privacy_auto).count();
+            let at_limit = count >= HOST_VDISPLAY_LIMIT;
+            Create { at_limit, enabled: s.input && !at_limit }
+        }
+        (HostOs::Windows, VDRIVER_INSTALLING) => Installing,
+        (HostOs::Windows, VDRIVER_NOT_INSTALLED | VDRIVER_FAILED) =>
+            InstallDriver { retry: s.driver == VDRIVER_FAILED, enabled: s.input },
+        (HostOs::Mac, VDRIVER_FAILED) =>
+            Unavailable(tr("对方 Mac 虚拟屏不可用", "Virtual displays unavailable on this Mac")),
+        _ => Hidden,
+    };
+    let visible = s.input && matches!(action, Create { .. });
+    let subtitle = if visible && !s.memory_supported {
+        Some(tr("对方尚未确认支持", "Host support unconfirmed").into())
+    } else if visible && s.remember && s.saved_count > 0 {
+        Some(tr("已记住 {n} 块", "{n} saved").replace("{n}", &s.saved_count.to_string()))
+    } else { None };
+    let restore = RestoreVdispState { visible, checked: s.remember, subtitle,
+        disabled: !visible || (!s.memory_supported && !s.remember) };
+    (action, restore)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct FilesCaps {
+    pub can_send: bool,
+    pub can_drop: bool,
+    pub can_open_remote_dir: bool,
+}
+
+pub(crate) fn files_caps(input: bool, has_file_peer: bool) -> FilesCaps {
+    let transfer = input && has_file_peer;
+    // Opening the directory uses the control stream, not the file peer.
+    FilesCaps { can_send: transfer, can_drop: transfer, can_open_remote_dir: input }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use HostOs::*;
+    use VdispSectionAction::*;
+    fn flags<const N: usize>() -> impl Iterator<Item = [bool; N]> {
+        (0..1_usize << N).map(|bits| std::array::from_fn(|i| bits & (1 << i) != 0))
+    }
+
+    #[test]
+    fn presets_and_limit_match_the_host() {
+        assert_eq!(HOST_VDISPLAY_LIMIT, 4);
+        assert_eq!(HOST_VDISPLAY_LIMIT, crate::vdisplay::MAX_VIRTUAL_DISPLAYS);
+        assert_eq!(VDISP_RES_PRESETS, [(1280, 720), (1920, 1080), (2560, 1440), (2560, 1600), (3840, 2160)]);
+        assert_eq!(VDISP_HZ_PRESETS, [60, 120, 144, 165, 240]);
+    }
+
+    #[test]
+    fn picture_uses_the_live_format_not_capability_or_cap_settings() {
+        assert_eq!(fmt_mbps(0), "0 Mbps");
+        assert_eq!(fmt_mbps(500), "0.5 Mbps");
+        assert_eq!(fmt_mbps(25_000), "25 Mbps");
+        assert_eq!(fmt_mbps(12_680), "12.7 Mbps");
+        assert_eq!(picture_footer(None), tr("等待画面…", "Waiting…"));
+        for (active, tail) in [(true, " · 4:4:4"), (false, "")] {
+            let live = Streaming { fps: 144, max_kbps: 5500, yuv444: active, can444: true, ..Default::default() };
+            assert_eq!(picture_footer(Some(((2560, 1440), live))),
+                format!("{}{tail}", tr("2560×1440 · 144 帧/秒 · 最高 5.5 Mbps", "2560×1440 · 144 fps · max 5.5 Mbps")));
+        }
+    }
+
+    #[test]
+    fn sound_covers_stream_off_mute_codecs_channels_and_live_rate() {
+        for [enabled, muted, lossless, mono] in flags() {
+            let channels = if mono { 1 } else { 2 };
+            let cfg = AudioCfg { enabled, channels, lossless, max_rate_hz: 96000, ..Default::default() };
+            let prefix = match (enabled, lossless, channels) {
+                (false, _, _) => tr("未传回本机", "Remote audio off"),
+                (true, true, 1) => tr("PCM · 单声道 · 44.1 kHz", "PCM · Mono · 44.1 kHz"),
+                (true, true, _) => tr("PCM · 立体声 · 44.1 kHz", "PCM · Stereo · 44.1 kHz"),
+                (true, false, 1) => tr("Opus · 单声道 · 44.1 kHz", "Opus · Mono · 44.1 kHz"),
+                (true, false, _) => tr("Opus · 立体声 · 44.1 kHz", "Opus · Stereo · 44.1 kHz"),
+            };
+            let tail = if muted { tr(" · 对方已静音", " · Host muted") } else { "" };
+            assert_eq!(sound_footer(cfg, 44100, muted), format!("{prefix}{tail}"));
+        }
+    }
+
+    #[test]
+    fn monitor_labels_keep_physical_ordinals_and_virtual_slots_separate() {
+        let list = [
+            MonitorDesc { is_virtual: true, slot: 4, kind: VDISP_KIND_PERSISTENT, ..Default::default() },
+            MonitorDesc { primary: true, ..Default::default() },
+            MonitorDesc { is_virtual: true, kind: VDISP_KIND_AUTO, ..Default::default() },
+            MonitorDesc::default(),
+            MonitorDesc { is_virtual: true, protected: true, ..Default::default() },
+            MonitorDesc { is_virtual: true, ..Default::default() },
+        ];
+        let labels = [
+            tr("虚拟屏 4 · 常驻", "Virtual Display 4 · Pinned"), tr("主屏 1", "Primary Display 1"),
+            tr("虚拟屏 2 · 兜底", "Virtual Display 2 · Fallback"), tr("屏幕 2", "Display 2"),
+            tr("虚拟屏 3 · 兜底", "Virtual Display 3 · Fallback"), tr("虚拟屏 4 · 临时", "Virtual Display 4 · Temp"), "",
+        ];
+        for (i, label) in labels.iter().enumerate() { assert_eq!(monitor_label(&list, i), *label); }
+    }
+
+    #[test]
+    fn privacy_toggle_and_mode_matrix() {
+        for host in [Windows, Mac, Linux] {
+            for (pending, title) in [
+                (None, tr("隐私屏", "Privacy Screen")), (Some(true), tr("正在开启…", "Turning on…")),
+                (Some(false), tr("正在关闭…", "Turning off…")),
+            ] {
+                for [detached, input, allowed, on, privacy_physical, overlay_pref] in flags() {
+                    let v = privacy_policy(PrivacyState { host, detached, input, allowed, on, pending, privacy_physical, overlay_pref });
+                    assert_eq!(v.title, title);
+                    assert_eq!(v.visible, !detached);
+                    assert_eq!(v.mode_visible, !detached && host != Mac);
+                    let blocked = detached || !allowed || !input || pending.is_some();
+                    assert_eq!(v.toggle_enabled, !blocked);
+                    assert_eq!(v.mode_enabled, !blocked && !on && host != Mac);
+                    assert_eq!(v.physical_enabled, !blocked && !on && host == Windows);
+                    if on { assert_ne!(v.overlay_selected, privacy_physical); }
+                    else if host == Linux { assert!(v.overlay_selected); }
+                    else { assert_eq!(v.overlay_selected, overlay_pref); }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn vdisplay_host_driver_input_limits_and_restore_matrix() {
+        for host in [Windows, Mac, Linux] {
+            for driver in [VDRIVER_NOT_INSTALLED, VDRIVER_INSTALLING, VDRIVER_INSTALLED, VDRIVER_FAILED, u8::MAX] {
+                for n in [3, 4, 5] {
+                    let mut displays = vec![MonitorDesc { is_virtual: true, ..Default::default() }; n];
+                    displays.extend([MonitorDesc::default(), MonitorDesc { is_virtual: true, is_privacy_auto: true, ..Default::default() }]);
+                    for [detached, input, memory_supported, remember, saved] in flags() {
+                        let saved_count = if saved { 2 } else { 0 };
+                        let (action, restore) = vdisp_section_policy(VdispState {
+                            host, detached, input, driver, displays: &displays, memory_supported, remember, saved_count,
+                        });
+                        let expected = match (detached, host, driver) {
+                            (true, _, _) | (_, Linux, _) => Hidden,
+                            (_, _, VDRIVER_INSTALLED) => Create { at_limit: n >= 4, enabled: n < 4 && input },
+                            (_, Windows, VDRIVER_NOT_INSTALLED) => InstallDriver { retry: false, enabled: input },
+                            (_, Windows, VDRIVER_FAILED) => InstallDriver { retry: true, enabled: input },
+                            (_, Windows, VDRIVER_INSTALLING) => Installing,
+                            (_, Mac, VDRIVER_FAILED) => Unavailable(tr("对方 Mac 虚拟屏不可用", "Virtual displays unavailable on this Mac")),
+                            _ => Hidden,
+                        };
+                        assert_eq!(action, expected);
+                        let visible = !detached && host != Linux && input && driver == VDRIVER_INSTALLED;
+                        assert_eq!(restore.visible, visible);
+                        assert_eq!(restore.checked, remember);
+                        assert_eq!(!restore.disabled, visible && (remember || memory_supported));
+                        assert_eq!(restore.subtitle.as_deref(), match (visible, memory_supported, remember, saved_count) {
+                            (true, false, _, _) => Some(tr("对方尚未确认支持", "Host support unconfirmed")),
+                            (true, true, true, 2) => Some(tr("已记住 2 块", "2 saved")),
+                            _ => None,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn file_controls_use_their_own_transport_and_require_input() {
+        for (input, peer, send, drop, dir) in [
+            (false, false, false, false, false), (false, true, false, false, false),
+            (true, false, false, false, true), (true, true, true, true, true),
+        ] {
+            assert_eq!(files_caps(input, peer), FilesCaps { can_send: send, can_drop: drop, can_open_remote_dir: dir });
+        }
+    }
+}

@@ -12,7 +12,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    api::{FileCommand, FileUiEvent, Phase, TransferHub},
+    api::{Direction, FileCommand, FileUiEvent, Phase, TransferHub, TransferJobSnapshot},
     new_batch_id, new_job_id,
 };
 
@@ -124,21 +124,28 @@ fn spawn_send(
         };
         let cancel = CancellationToken::new();
         hub.register_cancel(job_id.clone(), Some(peer), cancel.clone());
-        hub.register_retry(job_id.clone(), peer, sources.clone(), batch_id);
-
-        let collected = match tokio::task::spawn_blocking(move || rc_files::collect_sources(&sources)).await {
-            Ok(Ok(entries)) => entries,
-            Ok(Err(e)) => {
-                hub.finish_cancel(&job_id);
-                (emit)(FileUiEvent::Error { message: format!("{e:#}") });
-                return;
-            }
+        let title = sources.first().and_then(|path| path.file_name())
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| crate::i18n::tr("文件传输", "File transfer").into());
+        let scan = tokio::task::spawn_blocking(move || {
+            rc_files::collect_sources(&sources).map(|entries| (entries, sources))
+        }).await;
+        let (collected, sources) = match scan.unwrap_or_else(|join_error| Err(join_error.into())) {
+            Ok(batch) => batch,
             Err(e) => {
-                hub.finish_cancel(&job_id);
-                (emit)(FileUiEvent::Error { message: format!("{e}") });
+                let message = format!("{e:#}");
+                hub.upsert(TransferJobSnapshot {
+                    job_id, peer_id: peer.to_string(), direction: Direction::Send, phase: Phase::Failed,
+                    title, files_done: 0, files_total: 0, bytes_done: 0, bytes_total: 0,
+                    speed_bps: 0.0, eta_secs: None, primary_saved_path: None, saved_dir: None,
+                    error_message: Some(message.clone()), can_retry: false, can_cancel: false,
+                    updated_at_ms: TransferJobSnapshot::now_ms(),
+                });
+                (emit)(FileUiEvent::Error { message });
                 return;
             }
         };
+        hub.register_retry(job_id.clone(), peer, sources, batch_id);
 
         let held_link: Arc<Mutex<Option<FileLink>>> = Arc::new(Mutex::new(None));
         let dial_fn = {
@@ -228,6 +235,56 @@ mod tests {
         #[cfg(unix)]
         let dir = dir.canonicalize().unwrap();
         dir
+    }
+
+    #[tokio::test]
+    async fn missing_send_source_reports_failed_job_and_error_without_retry() -> Result<()> {
+        let root = test_dir();
+        let missing = root.join("missing.txt");
+        let peer = iroh::SecretKey::from_bytes(&[7; 32]).public();
+
+        for retry in [false, true] {
+            let (handle, rx) = FileTransferHandle::channel();
+            let hub = Arc::new(TransferHub::new());
+            let (events, mut inbox) = tokio::sync::mpsc::unbounded_channel();
+            let worker = tokio::spawn(run(rx, hub.clone(), move |ev| {
+                events.send(ev).unwrap();
+            }, |_| async { panic!("pre-flight failure must not dial") }));
+
+            let sources = vec![missing.clone()];
+            let cmd = if retry {
+                let job_id = new_job_id()?;
+                hub.register_retry(job_id.clone(), peer, sources, new_batch_id()?);
+                FileCommand::Retry { job_id }
+            } else {
+                FileCommand::Send { peer, sources }
+            };
+            handle.request(cmd)?;
+            timeout(Duration::from_secs(5), async {
+                let (mut failed, mut error) = (None, None);
+                while failed.is_none() || error.is_none() {
+                    match inbox.recv().await.expect("file client stopped") {
+                        FileUiEvent::Jobs(jobs) => {
+                            let job = jobs.into_iter().next().expect("missing failed job");
+                            assert_eq!(job.phase, Phase::Failed);
+                            assert_eq!(job.title, "missing.txt");
+                            assert!(!job.can_retry && !job.can_cancel);
+                            assert!(hub.get_retry(&job.job_id).is_none());
+                            assert!(!hub.cancel(&job.job_id));
+                            failed = Some(job.error_message.expect("missing job error"));
+                        }
+                        FileUiEvent::Error { message } => error = Some(message),
+                        FileUiEvent::Text { .. } => panic!("unexpected text"),
+                    }
+                }
+                assert!(error.as_ref().unwrap().contains("missing.txt"));
+                assert_eq!(failed, error);
+            }).await?;
+            drop(handle);
+            worker.await?;
+        }
+        fs::remove_dir(root)?;
+        Ok(())
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

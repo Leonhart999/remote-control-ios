@@ -67,6 +67,10 @@ pub fn set_file_transfer(target: Option<(iroh::EndpointId, crate::files::FileTra
     refresh();
 }
 
+pub fn has_file_peer() -> bool {
+    FILE_PEER.lock().unwrap().is_some()
+}
+
 pub fn set_file_jobs(jobs: Vec<crate::files::TransferJobSnapshot>) {
     *FILE_JOBS.lock().unwrap() = jobs;
     refresh();
@@ -77,7 +81,7 @@ pub fn file_jobs() -> Vec<crate::files::TransferJobSnapshot> {
 }
 
 pub fn send_files(sources: Vec<std::path::PathBuf>) {
-    if sources.is_empty() {
+    if sources.is_empty() || !crate::window::input() {
         return;
     }
     if let Some((peer, handle)) = FILE_PEER.lock().unwrap().clone() {

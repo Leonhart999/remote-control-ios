@@ -45,7 +45,6 @@ pub(super) const FIRST_SHOW: Duration = Duration::from_millis(1500);
 /// Goes up this long after the pointer left the expanded bar.
 pub(super) const LINGER: Duration = Duration::from_millis(700);
 pub(super) const TIP_DELAY: Duration = Duration::from_millis(500);
-pub(super) const POP_TIP_DELAY: Duration = Duration::from_millis(220);
 /// Auto-close the file transfer panel this long after all transfers complete.
 pub(super) const FILES_AUTOCLOSE: Duration = Duration::from_millis(2500);
 pub(super) const SLIDE: f32 = 0.26;
@@ -118,13 +117,9 @@ pub(super) struct Pal {
     pub(super) chip_on_sub: u32,
     pub(super) slider_track: u32,
     pub(super) slider_fill: u32,
-    pub(super) slider_knob: u32,
-    pub(super) radio_on: u32,
-    pub(super) radio_off: u32,
     pub(super) primary: u32,
     pub(super) primary_hover: u32,
     pub(super) primary_down: u32,
-    pub(super) link: u32,
     pub(super) green: u32,
     pub(super) green_tint: u32,
     pub(super) green_fg: u32,
@@ -145,12 +140,6 @@ pub(super) struct Pal {
     pub(super) input_bg: u32,
     pub(super) input_focus: u32,
     pub(super) input_edge: u32,
-    pub(super) tag_host_bg: u32,
-    pub(super) tag_host_fg: u32,
-    pub(super) tag_temp_bg: u32,
-    pub(super) tag_temp_fg: u32,
-    pub(super) tag_auto_bg: u32,
-    pub(super) tag_auto_fg: u32,
 }
 
 pub(super) const PAL_DARK: Pal = Pal {
@@ -193,13 +182,9 @@ pub(super) const PAL_DARK: Pal = Pal {
     chip_on_sub: 0x4d505b,
     slider_track: 0x3d404d,
     slider_fill: 0xf0f1f5,
-    slider_knob: 0xffffff,
-    radio_on: 0xf5f5f7,
-    radio_off: 0x858996,
     primary: 0x3484e0,
     primary_hover: 0x4694ee,
     primary_down: 0x2872c8,
-    link: 0x6cb6ff,
     green: 0x30d158,
     green_tint: 0x1f3829,
     green_fg: 0x6ee59a,
@@ -220,12 +205,6 @@ pub(super) const PAL_DARK: Pal = Pal {
     input_bg: 0x1a1c23,
     input_focus: 0x1f222b,
     input_edge: 0x3c3f4c,
-    tag_host_bg: 0x313440,
-    tag_host_fg: 0xe6e7ec,
-    tag_temp_bg: 0x35304a,
-    tag_temp_fg: 0xc8baff,
-    tag_auto_bg: 0x1f3829,
-    tag_auto_fg: 0x7ce39c,
 };
 
 pub(super) const PAL_LIGHT: Pal = Pal {
@@ -268,13 +247,9 @@ pub(super) const PAL_LIGHT: Pal = Pal {
     chip_on_sub: 0xc6c8d0,
     slider_track: 0xd8dbe3,
     slider_fill: 0x1d1d1f,
-    slider_knob: 0xffffff,
-    radio_on: 0x1d1d1f,
-    radio_off: 0x8e919c,
     primary: 0x167be8,
     primary_hover: 0x2888f2,
     primary_down: 0x0d68cc,
-    link: 0x0066d6,
     green: 0x28b44c,
     green_tint: 0xe3f6e8,
     green_fg: 0x1e8e3e,
@@ -295,25 +270,10 @@ pub(super) const PAL_LIGHT: Pal = Pal {
     input_bg: 0xf1f3f7,
     input_focus: 0xffffff,
     input_edge: 0xd0d4de,
-    tag_host_bg: 0xe4e6ec,
-    tag_host_fg: 0x2c2e34,
-    tag_temp_bg: 0xede6ff,
-    tag_temp_fg: 0x6d47d9,
-    tag_auto_bg: 0xdff5e5,
-    tag_auto_fg: 0x1e8e3e,
 };
 
 pub(super) fn pal_window() -> &'static Pal {
     if theme::light() { &PAL_LIGHT } else { &PAL_DARK }
-}
-
-pub(super) fn pal_full_bar() -> &'static Pal {
-    pal_window()
-}
-
-/// Popups always follow the active Light/Dark theme to stay unified across windowed and full-screen modes.
-pub(super) fn pal_popup(_full: bool) -> &'static Pal {
-    pal_window()
 }
 
 /// Title-bar colour for the session window's DWM frame.
@@ -405,13 +365,8 @@ pub(super) enum MonAction {
     MoreSendSas,
     MoreUnlock,
     MoreTerminal,
-    MoreOpenPrivacy,
-    MoreBackFromPrivacy,
     MoreOpenGuide,
     MoreBackFromGuide,
-    /// Mac host: the list of Mac shortcuts in the ··· menu.
-    MoreOpenMacKeys,
-    MoreBackFromMacKeys,
     /// Mac host: send `mac_keys::SHORTCUTS[i]`.
     SendMacShortcut(usize),
     FilesPick,
@@ -460,12 +415,6 @@ pub(super) struct Metrics {
     pub(super) sep_h: i32,
 }
 
-/// Typography weights for macOS-like menu and toolbar legibility (`FW_MEDIUM = 500`).
-#[allow(dead_code)]
-pub(super) const FONT_WEIGHT_REGULAR: i32 = 400;
-#[allow(dead_code)]
-pub(super) const FONT_WEIGHT_MEDIUM: i32 = 500;
-#[allow(dead_code)]
 pub(super) const FONT_WEIGHT_SEMIBOLD: i32 = 600;
 
 pub(super) const IN_CAPTION: Metrics = Metrics { font: 12, badge_h: 24, icon_w: 30, icon_h: 26, min_end_w: 50, end_h: 24, sep_h: 14 };
@@ -510,7 +459,20 @@ pub(super) struct Look {
     pub(super) invert_scroll: bool,
     pub(super) swap_ctrl_cmd: bool,
     pub(super) file_active: bool,
+    pub(super) has_file_peer: bool,
     pub(super) file_jobs: Vec<crate::files::TransferJobSnapshot>,
+}
+
+impl Look {
+    pub(super) fn host_os(&self) -> crate::viewer_menu::HostOs {
+        if self.host_mac {
+            crate::viewer_menu::HostOs::Mac
+        } else if self.host_linux {
+            crate::viewer_menu::HostOs::Linux
+        } else {
+            crate::viewer_menu::HostOs::Windows
+        }
+    }
 }
 
 /// Lightweight snapshot for caption/bar repaints and non-popup ticks:
@@ -560,6 +522,7 @@ pub(super) fn look_bar() -> Look {
         invert_scroll: quality.invert_scroll(),
         swap_ctrl_cmd: quality.effective_swap_ctrl_cmd(),
         file_active: win.toolbar.has_active_files(),
+        has_file_peer: false,
         file_jobs: Vec::new(),
     }
 }
@@ -611,6 +574,7 @@ pub(super) fn look() -> Look {
         invert_scroll: quality.invert_scroll(),
         swap_ctrl_cmd: quality.effective_swap_ctrl_cmd(),
         file_active: win.toolbar.has_active_files(),
+        has_file_peer: win.toolbar.file_peer.lock().unwrap().is_some(),
         file_jobs: win.toolbar.file_jobs.lock().unwrap().clone(),
     }
 }
@@ -652,16 +616,14 @@ pub(super) struct State {
     pub(super) audio_menu: bool,
     /// The minimalist file transfer floating panel is open.
     pub(super) files_menu: bool,
+    pub(super) files_scroll: usize,
+    pub(super) files_wheel_remainder: i32,
     /// The 屏幕 / 虚拟屏 dropdown menu is open.
     pub(super) monitor_menu: bool,
     /// The ··· more utilities menu is open.
     pub(super) more_menu: bool,
-    /// The 隐私屏 sub-view inside the ··· menu is open.
-    pub(super) more_privacy: bool,
     /// The 使用指南 sub-view inside the ··· menu is open.
     pub(super) more_guide: bool,
-    /// Mac host: the Mac shortcuts sub-view inside the ··· menu is open.
-    pub(super) more_mac_keys: bool,
     pub(super) mon_view: MonView,
     pub(super) no_disp_create_open: bool,
     pub(super) mon_preset: MonPreset,
@@ -673,7 +635,6 @@ pub(super) struct State {
     pub(super) mon_hits: Vec<(MonAction, RECT)>,
     pub(super) mon_closing: HashSet<String>,
     pub(super) mon_hover: Option<usize>,
-    pub(super) mon_hover_since: Option<Instant>,
     pub(super) mon_pressed: Option<usize>,
     /// The 声音 menu's volume sliders in this window's pixels.
     pub(super) sliders: Vec<(SliderId, SliderRects)>,
@@ -753,19 +714,17 @@ pub(super) fn dismiss_popup_state(s: &mut State) -> bool {
         | std::mem::take(&mut s.monitor_menu)
         | std::mem::take(&mut s.more_menu);
     if closed {
-        s.more_privacy = false;
         s.more_guide = false;
-        s.more_mac_keys = false;
         s.sliders.clear();
         s.slider_hover = None;
         s.slider_drag = None;
         s.mon_view = MonView::List;
         s.mon_field = None;
         s.mon_hover = None;
-        s.mon_hover_since = None;
         s.mon_pressed = None;
         s.mon_closing.clear();
-        s.files_autoclose_at = None;
+        s.files_scroll = 0;
+        s.files_wheel_remainder = 0;
         s.files_hover = false;
         s.cascade.reset();
     }

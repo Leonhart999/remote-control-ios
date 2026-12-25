@@ -619,88 +619,25 @@ fn mon_cache_key(dpi_px: i32, st: &State, look: &Look, kind: MonPopupKind) -> u6
         MonPopupKind::More => 4u8,
         MonPopupKind::NoDisplay => 5u8,
     };
-    let is_detached = window::detached();
-    (tag, dpi_px, look.full, theme::light(), is_en(), is_detached).hash(&mut h);
-    (
-        look.host_mac,
-        look.host_linux,
-        look.input,
-        look.monitor_idx,
-        look.remembered_dpi,
-        look.remember_monitor_dpi,
-        look.vdriver_status,
-        look.vdriver_error.as_str(),
-        look.vdisplay_error.as_deref(),
-        look.privacy_screen,
-        look.privacy_physical,
-    )
-        .hash(&mut h);
-    (
-        look.private_switch,
-        look.privacy_allowed,
-        look.privacy_auto,
-        look.lock_on_disconnect,
-        look.remember_vdisplays,
-        look.remembered_vdisplay_count,
-        look.vdisplay_memory_supported,
-        look.privacy_pending,
-        look.privacy_error.as_deref(),
-        look.no_display,
-    )
-        .hash(&mut h);
+    (tag, dpi_px, look.full, theme::light(), is_en(), look.host_mac).hash(&mut h);
     match kind {
         MonPopupKind::Monitor => {
-            look.monitor_list.len().hash(&mut h);
-            for m in &look.monitor_list {
-                (
-                    m.id.as_str(),
-                    m.width,
-                    m.height,
-                    m.hz,
-                    m.primary,
-                    m.is_virtual,
-                    m.kind,
-                    m.dpi_percent,
-                    m.dpi_min_percent,
-                    m.dpi_max_percent,
-                )
-                    .hash(&mut h);
-            }
-            look.windows.len().hash(&mut h);
-            for w in &look.windows {
-                (w.hwnd, w.monitor, w.app_name.as_str(), w.title.as_str()).hash(&mut h);
-            }
             (
-                std::mem::discriminant(&st.mon_view),
+                look.input,
+                look.vdriver_status,
+                look.vdriver_error.as_str(),
+                look.vdisplay_error.as_deref(),
                 std::mem::discriminant(&st.mon_preset),
                 st.mon_w_buf.as_str(),
                 st.mon_h_buf.as_str(),
                 st.mon_hz_buf.as_str(),
             )
                 .hash(&mut h);
-            let mut closing_xor = 0u64;
-            for id in &st.mon_closing {
-                let mut ih = DefaultHasher::new();
-                id.hash(&mut ih);
-                closing_xor ^= ih.finish();
-            }
-            (st.mon_closing.len(), closing_xor).hash(&mut h);
-            if !look.host_mac {
-                if st.mon_view == MonView::Create {
-                    let f = quality::follow_vdisplay_spec();
-                    (f.width, f.height, f.hz, f.dpi_percent).hash(&mut h);
-                }
-                let popouts_supported = !is_detached && crate::view::can_detach_display();
-                popouts_supported.hash(&mut h);
-                if popouts_supported {
-                    window::opening_ids().hash(&mut h);
-                    crate::view::pending_popouts().hash(&mut h);
-                    window::failed_ids().hash(&mut h);
-                }
-            }
+            let f = quality::follow_vdisplay_spec();
+            (f.width, f.height, f.hz, f.dpi_percent).hash(&mut h);
         }
         MonPopupKind::More => {
-            (st.more_privacy, st.more_guide, st.more_mac_keys, look.privacy_overlay, window::remote_can_unlock()).hash(&mut h);
+            look.swap_ctrl_cmd.hash(&mut h);
             let keys = window::viewer_hotkeys();
             use crate::hotkeys::Action;
             for action in [
@@ -716,6 +653,10 @@ fn mon_cache_key(dpi_px: i32, st: &State, look: &Look, kind: MonPopupKind) -> u6
         }
         MonPopupKind::NoDisplay => {
             (
+                look.input,
+                look.vdriver_status,
+                look.vdriver_error.as_str(),
+                look.vdisplay_error.as_deref(),
                 st.no_disp_create_open,
                 std::mem::discriminant(&st.mon_preset),
                 st.mon_w_buf.as_str(),
@@ -749,8 +690,8 @@ fn cached_mon(
     let mut dc = st.measure_dc.take().expect("created above");
     let fonts = dc.fonts();
     let built = Rc::new(match kind {
-        MonPopupKind::Monitor => monitor_menu_layout_with_dc(&dc.canvas, fonts, px, st, look, pal),
-        MonPopupKind::More => more_menu_layout_with_dc(&dc.canvas, fonts, px, st, look, pal),
+        MonPopupKind::Monitor => monitor_create_layout_with_dc(&dc.canvas, fonts, px, st, look, pal),
+        MonPopupKind::More => more_guide_layout_with_dc(&dc.canvas, fonts, px, look, pal),
         MonPopupKind::NoDisplay => no_display_card_layout_with_dc(&dc.canvas, fonts, px, st, look, pal),
     });
     dc.popup_cache = Some(PopupCache { key, layout: Rc::clone(&built) });
@@ -792,28 +733,6 @@ fn due_tip(st: &State, look: &Look) -> Option<(Part, String)> {
     }
 }
 
-pub(super) fn mon_action_tip(action: &MonAction) -> Option<String> {
-    match action {
-        MonAction::Detach(..) => Some(tr("在新窗口中打开此屏幕", "Open this display in a new window").into()),
-        MonAction::CloseVirtual(_) => Some(tr("关闭并移除此虚拟屏", "Close and remove this virtual display").into()),
-        _ => None,
-    }
-}
-
-pub(super) fn due_pop_tip(st: &State) -> Option<(RECT, String)> {
-    if !st.monitor_menu || st.mon_pressed.is_some() {
-        return None;
-    }
-    let idx = st.mon_hover?;
-    let since = st.mon_hover_since?;
-    if since.elapsed() < POP_TIP_DELAY {
-        return None;
-    }
-    let (action, br) = st.mon_hits.get(idx)?;
-    let text = mon_action_tip(action)?;
-    Some((*br, text))
-}
-
 fn panel_size(px: &dyn Fn(i32) -> i32, look: &Look, key_w: i32, value_w: i32) -> (i32, i32) {
     (px(STATS_W).max(key_w + value_w + px(32 + 24)), px(14) * 2 + px(ROW_H) * look.rows.len() as i32)
 }
@@ -830,18 +749,39 @@ fn paint_panel(c: &Canvas, r: &RECT, px: &dyn Fn(i32) -> i32, f: HFONT, look: &L
     }
 }
 
-fn files_panel_size(px: &dyn Fn(i32) -> i32, look: &Look) -> (i32, i32) {
+const FILES_VISIBLE_ROWS: usize = 6;
+
+pub(super) fn scroll_files(st: &mut State, count: usize, delta: i16) -> bool {
+    let max = count.saturating_sub(FILES_VISIBLE_ROWS);
+    st.files_wheel_remainder += i32::from(delta);
+    let steps = st.files_wheel_remainder / WHEEL_DELTA as i32;
+    st.files_wheel_remainder %= WHEEL_DELTA as i32;
+    let next = st.files_scroll.min(max).saturating_add_signed(-(steps as isize)).min(max);
+    if st.files_scroll == next {
+        return false;
+    }
+    st.files_scroll = next;
+    st.mon_hover = None;
+    st.mon_pressed = None;
+    true
+}
+
+fn file_page(look: &Look, scroll: usize) -> &[crate::files::TransferJobSnapshot] {
+    let jobs = &look.file_jobs;
+    let start = scroll.min(jobs.len().saturating_sub(FILES_VISIBLE_ROWS));
+    &jobs[start..start + jobs.len().min(FILES_VISIBLE_ROWS)]
+}
+
+pub(super) fn files_panel_size(px: &dyn Fn(i32) -> i32, look: &Look, scroll: usize) -> (i32, i32) {
     let w = if look.file_jobs.is_empty() { px(244) } else { px(304) };
     // Top pad + muted section header + 2 menu rows + hairline divider.
     let top_part = px(8) + px(20) + px(30) * 2 + px(11);
     let body: i32 = if look.file_jobs.is_empty() {
         px(24)
     } else {
-        let count = look.file_jobs.len().min(6) as i32;
-        let rows: i32 = look
-            .file_jobs
-            .iter()
-            .take(6)
+        let jobs = file_page(look, scroll);
+        let count = jobs.len() as i32;
+        let rows: i32 = jobs.iter()
             .map(|j| {
                 if j.phase == crate::files::Phase::Completed {
                     px(40)
@@ -895,7 +835,7 @@ fn paint_files_folder_icon(c: &Canvas, px: &dyn Fn(i32) -> i32, cx: i32, cy: i32
 }
 
 #[allow(clippy::too_many_arguments)]
-fn paint_files_panel(
+pub(super) fn paint_files_panel(
     c: &Canvas,
     r: &RECT,
     px: &dyn Fn(i32) -> i32,
@@ -938,21 +878,34 @@ fn paint_files_panel(
     );
     y += px(20);
 
+    let caps = crate::viewer_menu::files_caps(look.input, look.has_file_peer);
+
     // Standard macOS menu rows: "发送文件…" and "打开文件目录".
     let menu_rows = [
-        (0u8, tr("发送文件…", "Send files…"), MonAction::FilesPick),
-        (1u8, tr("打开文件目录", "Open file folder"), MonAction::FilesOpenDefaultDir),
+        (0u8, tr("发送文件…", "Send files…"), MonAction::FilesPick, caps.can_send),
+        (1u8, tr("打开文件目录", "Open file folder"), MonAction::FilesOpenDefaultDir, caps.can_open_remote_dir),
     ];
-    for (icon_kind, label, action) in menu_rows {
+    for (icon_kind, label, action, enabled) in menu_rows {
         let rr = rect(r.left + pad_x, y, r.right - pad_x, y + row_h);
-        let idx = hits.len();
-        let hot = st.mon_hover == Some(idx);
-        let down = hot && st.mon_pressed == Some(idx);
-        if hot {
-            let a = if down { 0.78 } else { 0.90 };
-            c.round_alpha(&rr, row_r, Some((rgb(blue_pill), a)), None);
-        }
-        let fg = if hot { 0xffffff } else { pal.text };
+        let hot = if enabled {
+            let idx = hits.len();
+            let hot = st.mon_hover == Some(idx);
+            let down = hot && st.mon_pressed == Some(idx);
+            if hot {
+                let a = if down { 0.78 } else { 0.90 };
+                c.round_alpha(&rr, row_r, Some((rgb(blue_pill), a)), None);
+            }
+            hot
+        } else {
+            false
+        };
+        let fg = if !enabled {
+            text3
+        } else if hot {
+            0xffffff
+        } else {
+            pal.text
+        };
         let icon_cx = rr.left + px(16);
         let icon_cy = y + row_h / 2;
         if icon_kind == 0 {
@@ -967,7 +920,9 @@ fn paint_files_panel(
             rgb(fg),
             false,
         );
-        hits.push((action, rr));
+        if enabled {
+            hits.push((action, rr));
+        }
         y += row_h;
     }
 
@@ -982,9 +937,16 @@ fn paint_files_panel(
     y += px(11);
 
     if look.file_jobs.is_empty() {
+        let empty_hint = if !look.input {
+            tr("只读会话不能发送文件", "Read-only session cannot send files")
+        } else if !caps.can_drop {
+            tr("文件传输通道连接中…", "Connecting file transfer…")
+        } else {
+            tr("直接拖入窗口即可发送", "Drop files onto window to send")
+        };
         c.text(
             &rect(r.left + inset_x, y, r.right - inset_x, y + px(24)),
-            tr("直接拖入窗口即可发送", "Drop files onto window to send"),
+            empty_hint,
             fonts.small,
             rgb(text3),
             false,
@@ -1002,7 +964,8 @@ fn paint_files_panel(
     );
     y += px(20);
 
-    for job in look.file_jobs.iter().take(6) {
+    let list_top = y;
+    for job in file_page(look, st.files_scroll) {
         let is_done = job.phase == crate::files::Phase::Completed;
         let item_h = if is_done { px(40) } else { px(56) };
         let item_r = rect(r.left + pad_x, y, r.right - pad_x, y + item_h);
@@ -1198,6 +1161,14 @@ fn paint_files_panel(
         );
         y += item_h + px(2);
     }
+    let count = look.file_jobs.len();
+    if count > FILES_VISIBLE_ROWS {
+        let track = y - px(2) - list_top;
+        let h = ((track as f32 * FILES_VISIBLE_ROWS as f32 / count as f32).round() as i32).max(px(12));
+        let max = count - FILES_VISIBLE_ROWS;
+        let top = list_top + ((track - h) as f32 * st.files_scroll.min(max) as f32 / max as f32).round() as i32;
+        c.round(&rect(r.right - px(5), top, r.right - px(2), top + h), px(2), Some(rgb(text3)), None);
+    }
 }
 
 fn paint_tip(c: &Canvas, r: &RECT, px: &dyn Fn(i32) -> i32, f: HFONT, text: &str, pal: &Pal) {
@@ -1385,6 +1356,9 @@ fn plan_sync(st: &mut State) -> Option<SyncPlan> {
         || !st.mon_closing.is_empty()
         || window::no_display();
     let look = if need_full { look() } else { look_bar() };
+    if st.files_menu && st.files_scroll > look.file_jobs.len().saturating_sub(FILES_VISIBLE_ROWS) {
+        scroll_files(st, look.file_jobs.len(), 0);
+    }
     prune_mon_closing(st, &look);
     if st.stats && look.rows.is_empty() {
         st.stats = false;
@@ -1416,7 +1390,7 @@ fn plan_sync(st: &mut State) -> Option<SyncPlan> {
     }
 
     let px = gdi::scale(st.owner);
-    let pal_pop = pal_popup(look.full);
+    let pal_pop = pal_window();
     let mut start_anim = false;
 
     if look.full {
@@ -1442,11 +1416,7 @@ fn plan_sync(st: &mut State) -> Option<SyncPlan> {
         }
 
         let tip_due = due_tip(st, &look);
-        let pop_tip_due = if tip_due.is_none() { due_pop_tip(st) } else { None };
-        let tip_str = tip_due
-            .as_ref()
-            .map(|t| t.1.as_str())
-            .or_else(|| pop_tip_due.as_ref().map(|t| t.1.as_str()));
+        let tip_str = tip_due.as_ref().map(|t| t.1.as_str());
         let m = measure(st, &px, &IN_BAR, &look, tip_str);
         let h = px(BAR_H);
         let fy = px(BAR_FLOAT_Y);
@@ -1520,23 +1490,6 @@ fn plan_sync(st: &mut State) -> Option<SyncPlan> {
             st.tip_text = text;
             st.tip_shown = true;
             Some(clamp_rect(rect(tl, tt, tl + tw, tt + px(26)), &work, px(6)))
-        } else if let Some((br, text)) = pop_tip_due
-            && let Some(pop_rect) = pop
-        {
-            let tw = m.tip_w + px(18);
-            let th = px(26);
-            let work = work_area(st.owner);
-            let tl = pop_rect.left + (br.left + br.right) / 2 - tw / 2;
-            let below = pop_rect.top + br.bottom + px(6);
-            let tt = if below + th <= work.bottom - px(6) {
-                below
-            } else {
-                pop_rect.top + br.top - px(6) - th
-            };
-            tip_changed = st.tip_text != text;
-            st.tip_text = text;
-            st.tip_shown = true;
-            Some(clamp_rect(rect(tl, tt, tl + tw, tt + th), &work, px(6)))
         } else {
             st.tip_shown = false;
             st.tip_text.clear();
@@ -1591,11 +1544,7 @@ fn plan_sync(st: &mut State) -> Option<SyncPlan> {
         st.bar_screen = RECT::default();
 
         let tip_due = due_tip(st, &look);
-        let pop_tip_due = if tip_due.is_none() { due_pop_tip(st) } else { None };
-        let tip_str = tip_due
-            .as_ref()
-            .map(|t| t.1.as_str())
-            .or_else(|| pop_tip_due.as_ref().map(|t| t.1.as_str()));
+        let tip_str = tip_due.as_ref().map(|t| t.1.as_str());
         let m = measure(st, &px, &IN_CAPTION, &look, tip_str);
         let owner = st.owner;
         let work = work_area(owner);
@@ -1648,7 +1597,7 @@ fn plan_sync(st: &mut State) -> Option<SyncPlan> {
                 })
             } else if st.files_menu {
                 find_in(&st.caption, Hot::Part(Part::Files)).map(|b| {
-                    let (w, h) = files_panel_size(&px, &look);
+                    let (w, h) = files_panel_size(&px, &look, st.files_scroll);
                     let l = ((b.left + b.right) / 2 - w / 2)
                         .min(origin.x + client_w - w - px(6))
                         .max(origin.x + px(6));
@@ -1698,22 +1647,6 @@ fn plan_sync(st: &mut State) -> Option<SyncPlan> {
             st.tip_text = text;
             st.tip_shown = true;
             Some(clamp_rect(rect(tl, r.bottom + px(8), tl + tw, r.bottom + px(8) + px(26)), &work, px(6)))
-        } else if let Some((br, text)) = pop_tip_due
-            && let Some(pop_rect) = pop
-        {
-            let tw = m.tip_w + px(18);
-            let th = px(26);
-            let tl = pop_rect.left + (br.left + br.right) / 2 - tw / 2;
-            let below = pop_rect.top + br.bottom + px(6);
-            let tt = if below + th <= work.bottom - px(6) {
-                below
-            } else {
-                pop_rect.top + br.top - px(6) - th
-            };
-            tip_changed = st.tip_text != text;
-            st.tip_text = text;
-            st.tip_shown = true;
-            Some(clamp_rect(rect(tl, tt, tl + tw, tt + th), &work, px(6)))
         } else {
             st.tip_shown = false;
             st.tip_text.clear();
@@ -1744,7 +1677,7 @@ fn popup_size(
     pal: &Pal,
 ) -> ((i32, i32), bool) {
     if st.files_menu {
-        (files_panel_size(px, look), true)
+        (files_panel_size(px, look, st.files_scroll), true)
     } else if st.monitor_menu {
         (cached_mon(st, px, look, pal, MonPopupKind::Monitor).size, true)
     } else if st.more_menu {
@@ -2114,7 +2047,7 @@ fn paint_bar_contents(c: &Canvas, st: &mut State, look: &Look, pal: &Pal) {
 fn paint_bar_layered(hwnd: HWND, r: RECT, radius: f32) {
     let look = look_bar();
     with(|st| {
-        let pal = pal_full_bar();
+        let pal = pal_window();
         let (w, h) = ((r.right - r.left).max(1), (r.bottom - r.top).max(1));
         gdi::with_glass_canvas(w, h, |c| {
             paint_bar_contents(c, st, &look, pal);
@@ -2127,7 +2060,7 @@ pub(super) fn paint_bar_window(hwnd: HWND) {
     let look = look_bar();
     with(|st| {
         let px = gdi::scale(st.owner);
-        let pal = pal_full_bar();
+        let pal = pal_window();
         let glass = st.bar_glass && theme::transparency_enabled();
         let (tint, tint_a) = if glass {
             (pal.glass_tint, pal.glass_bar_a)
@@ -2201,7 +2134,7 @@ pub(super) fn paint_pop_layered(hwnd: HWND, r: RECT, radius: f32) {
         with(|st| {
             let px = gdi::scale(st.owner);
             let fonts = MeasureDc::ensure(st, &px, IN_BAR.font).fonts();
-            let pal = pal_popup(st.full);
+            let pal = pal_window();
             let (w, h) = ((r.right - r.left).max(1), (r.bottom - r.top).max(1));
             gdi::with_glass_canvas(w, h, |c| {
                 paint_cascade_cached(c, st, &px, fonts, pal);
@@ -2225,7 +2158,7 @@ pub(super) fn paint_pop_layered(hwnd: HWND, r: RECT, radius: f32) {
     let look = pop_look();
     with(|st| {
         prune_mon_closing(st, &look);
-        let pal = pal_popup(look.full);
+        let pal = pal_window();
         let (w, h) = ((r.right - r.left).max(1), (r.bottom - r.top).max(1));
         gdi::with_glass_canvas(w, h, |c| {
             paint_pop_contents(c, st, &look, pal);
@@ -2256,7 +2189,7 @@ pub(super) fn paint_pop_window(hwnd: HWND) {
     with(|st| {
         prune_mon_closing(st, &look);
         let px = gdi::scale(st.owner);
-        let pal = pal_popup(look.full);
+        let pal = pal_window();
         let glass = st.pop_glass && theme::transparency_enabled();
         let (tint, tint_a) = if glass {
             (pal.glass_tint, pal.glass_pop_a)
@@ -2274,7 +2207,7 @@ pub(super) fn paint_pop_window(hwnd: HWND) {
 fn paint_tip_layered(hwnd: HWND, r: RECT, radius: f32) {
     with(|st| {
         let px = gdi::scale(st.owner);
-        let pal = pal_popup(st.full);
+        let pal = pal_window();
         let (w, h) = ((r.right - r.left).max(1), (r.bottom - r.top).max(1));
         let f = MeasureDc::ensure(st, &px, IN_BAR.font).regular;
         gdi::with_glass_canvas(w, h, |c| {
@@ -2288,7 +2221,7 @@ fn paint_tip_layered(hwnd: HWND, r: RECT, radius: f32) {
 pub(super) fn paint_tip_window(hwnd: HWND) {
     with(|st| {
         let px = gdi::scale(st.owner);
-        let pal = pal_popup(st.full);
+        let pal = pal_window();
         let glass = st.tip_glass && theme::transparency_enabled();
         let (tint, tint_a) = if glass {
             (pal.glass_tint, pal.glass_bar_a)

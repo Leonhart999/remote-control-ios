@@ -77,11 +77,6 @@ impl TransferHub {
         self.tx.subscribe()
     }
 
-    #[allow(dead_code)]
-    pub fn snapshots(&self) -> Vec<TransferJobSnapshot> {
-        self.tx.borrow().clone()
-    }
-
     pub fn tracker(&self) -> &rc_files::RecvTracker {
         &self.tracker
     }
@@ -129,16 +124,15 @@ impl TransferHub {
 
     pub fn upsert(&self, snap: TransferJobSnapshot) {
         let terminal = matches!(snap.phase, Phase::Completed | Phase::Cancelled | Phase::Failed);
-        let completed = snap.phase == Phase::Completed;
         let id = snap.job_id.clone();
 
         let next = {
             let mut inner = self.inner.lock().unwrap();
             if terminal {
                 inner.cancels.remove(&id);
-            }
-            if completed {
-                inner.retries.remove(&id);
+                if !snap.can_retry {
+                    inner.retries.remove(&id);
+                }
             }
             if let Some(existing) = inner.jobs.iter_mut().find(|j| j.job_id == snap.job_id) {
                 *existing = snap;
@@ -158,12 +152,5 @@ impl TransferHub {
             inner.jobs.clone()
         };
         self.tx.send_replace(next);
-    }
-
-    #[allow(dead_code)]
-    pub fn has_active(&self) -> bool {
-        self.tx.borrow().iter().any(|j| {
-            matches!(j.phase, Phase::Preparing | Phase::Transferring | Phase::Reconnecting)
-        })
     }
 }

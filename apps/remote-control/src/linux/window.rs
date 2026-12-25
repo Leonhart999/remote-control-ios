@@ -63,6 +63,8 @@ use crate::{
     winit_util::{init_wgpu, keycode_to_vk, load_cjk_font, resize_cursor, resize_edge, winit_theme},
 };
 
+#[path = "file_picker.rs"]
+pub(crate) mod file_picker;
 #[path = "liquid_glass.rs"]
 mod liquid_glass;
 
@@ -985,7 +987,42 @@ pub fn tracked_child(display: &str) -> Option<u32> {
     map.get(display).map(|entry| entry.child.id())
 }
 
-pub fn focus_tracked_child(_pid: u32, _display: &str) {}
+pub fn is_wayland() -> bool {
+    std::env::var_os("WAYLAND_DISPLAY").is_some()
+        || std::env::var("XDG_SESSION_TYPE").as_deref() == Ok("wayland")
+}
+
+pub fn focus_tracked_child(pid: u32, _display: &str) {
+    if is_wayland() {
+        return;
+    }
+    let _ = request_x11_focus(pid);
+}
+
+fn request_x11_focus(pid: u32) -> Result<()> {
+    use x11rb::{connection::Connection, protocol::xproto::{AtomEnum, ClientMessageEvent, ConnectionExt as _, EventMask}};
+
+    let (conn, screen) = x11rb::connect(None)?;
+    let root = conn.setup().roots[screen].root;
+    let atom = |name: &[u8]| -> Result<u32> { Ok(conn.intern_atom(true, name)?.reply()?.atom) };
+    let clients = atom(b"_NET_CLIENT_LIST")?;
+    let pid_atom = atom(b"_NET_WM_PID")?;
+    let active = atom(b"_NET_ACTIVE_WINDOW")?;
+    if [clients, pid_atom, active].contains(&x11rb::NONE) {
+        return Ok(());
+    }
+    let list = conn.get_property(false, root, clients, AtomEnum::WINDOW, 0, u32::MAX)?.reply()?;
+    for window in list.value32().into_iter().flatten() {
+        // A listed window may close while we're walking the snapshot.
+        let Ok(property) = conn.get_property(false, window, pid_atom, AtomEnum::CARDINAL, 0, 1)?.reply() else { continue };
+        if property.value32().and_then(|mut values| values.next()) == Some(pid) {
+            let event = ClientMessageEvent::new(32, window, active, [1, x11rb::CURRENT_TIME, 0, 0, 0]);
+            conn.send_event(false, root, EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY, event)?.check()?;
+            break;
+        }
+    }
+    Ok(())
+}
 
 pub fn opening_ids() -> Vec<String> {
     let mut map = DETACHED_CHILDREN.lock().unwrap();

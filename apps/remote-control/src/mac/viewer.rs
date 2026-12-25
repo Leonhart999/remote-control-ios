@@ -18,6 +18,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "files_popover.rs"]
+mod files_popover;
 #[path = "session_menu.rs"]
 mod session_menu;
 use session_menu::{Action, Row, SliderKind};
@@ -34,16 +36,19 @@ use objc2_app_kit::{
     NSAppearanceCustomization, NSAppearanceNameDarkAqua,
     NSApplication, NSApplicationActivationPolicy, NSApplicationPresentationOptions, NSAutoresizingMaskOptions,
     NSBackingStoreType, NSButton, NSCellImagePosition, NSColor, NSControlStateValueOff,
-    NSControlStateValueOn, NSCursor, NSEvent, NSEventMask, NSEventModifierFlags, NSEventPhase, NSEventType, NSFont,
+    NSControlStateValueOn, NSCursor, NSDragOperation, NSDraggingDestination, NSDraggingInfo,
+    NSEvent, NSEventMask, NSEventModifierFlags, NSEventPhase, NSEventType, NSFont,
     NSFontWeightMedium, NSFontWeightSemibold, NSImage, NSImageSymbolConfiguration, NSMenu, NSMenuDelegate, NSMenuItem,
-    NSMenuItemValidation, NSMenuToolbarItem, NSModalResponse, NSResponder, NSScreen, NSSecureTextField, NSSlider,
+    NSMenuItemValidation, NSMenuToolbarItem, NSModalResponse, NSModalResponseCancel,
+    NSModalResponseOK, NSOpenPanel,
+    NSPasteboard, NSPasteboardTypeFileURL, NSResponder, NSScreen, NSSecureTextField, NSSlider,
     NSTextAlignment,
     NSTextField, NSTitlebarSeparatorStyle, NSToolbar, NSToolbarDelegate, NSToolbarDisplayMode,
     NSToolbarFlexibleSpaceItemIdentifier, NSToolbarItem, NSToolbarItemIdentifier,
     NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView, NSWindow,
     NSWindowDelegate, NSWindowStyleMask, NSWindowTitleVisibility, NSWindowToolbarStyle,
 };
-use objc2_foundation::{NSArray, NSDate, NSDefaultRunLoopMode, NSNotification, NSPoint, NSRect, NSSet, NSSize, NSString};
+use objc2_foundation::{NSArray, NSDate, NSDefaultRunLoopMode, NSNotification, NSPoint, NSRect, NSSet, NSSize, NSString, NSURL};
 use objc2_quartz_core::{CALayer, CATransaction, kCAGravityResizeAspect};
 
 use crate::{
@@ -890,6 +895,35 @@ define_class!(
 
     unsafe impl NSObjectProtocol for PictureView {}
 
+    unsafe impl NSDraggingDestination for PictureView {
+        #[unsafe(method(draggingEntered:))]
+        fn dragging_entered(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
+            let caps = crate::viewer_menu::files_caps(window::input(), crate::toolbar::has_file_peer());
+            if !caps.can_drop || pasteboard_file_paths(&sender.draggingPasteboard()).is_empty() {
+                NSDragOperation::None
+            } else {
+                NSDragOperation::Copy
+            }
+        }
+
+        #[unsafe(method(performDragOperation:))]
+        fn perform_drag_operation(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> bool {
+            let caps = crate::viewer_menu::files_caps(window::input(), crate::toolbar::has_file_peer());
+            if !caps.can_drop {
+                false
+            } else {
+                let paths = pasteboard_file_paths(&sender.draggingPasteboard());
+                if paths.is_empty() {
+                    false
+                } else {
+                    crate::toolbar::send_files(paths);
+                    show_files_popover();
+                    true
+                }
+            }
+        }
+    }
+
     impl PictureView {
         #[unsafe(method(layout))]
         fn layout(&self) {
@@ -1262,6 +1296,22 @@ impl HudView {
     }
 }
 
+fn pasteboard_file_paths(pb: &NSPasteboard) -> Vec<std::path::PathBuf> {
+    let mut files = Vec::new();
+    if let Some(items) = pb.pasteboardItems() {
+        let file_url_type = NSString::from_str("public.file-url");
+        for item in items.iter() {
+            if let Some(s) = item.stringForType(&file_url_type)
+                && let Some(url) = NSURL::URLWithString(&s)
+                && let Some(p) = url.path()
+            {
+                files.push(std::path::PathBuf::from(p.to_string()));
+            }
+        }
+    }
+    files
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Panel {
     Status,
@@ -1358,33 +1408,31 @@ define_class!(
     }
 );
 
-fn sf_symbol_tinted(name: &str, desc: Option<&str>, color: Option<&NSColor>) -> Option<Retained<NSImage>> {
+pub(self) fn symbol_image(name: &str, pt: f64, desc: Option<&str>, color: Option<&NSColor>) -> Option<Retained<NSImage>> {
     let d = desc.map(NSString::from_str);
     let base = NSImage::imageWithSystemSymbolName_accessibilityDescription(&NSString::from_str(name), d.as_deref())?;
-    let mut cfg = NSImageSymbolConfiguration::configurationWithPointSize_weight(15.0, unsafe { NSFontWeightMedium });
+    let mut cfg = NSImageSymbolConfiguration::configurationWithPointSize_weight(pt, unsafe { NSFontWeightMedium });
     if let Some(c) = color {
         let color_cfg = NSImageSymbolConfiguration::configurationWithHierarchicalColor(c);
         cfg = cfg.configurationByApplyingConfiguration(&color_cfg);
     }
     base.imageWithSymbolConfiguration(&cfg).or(Some(base))
+}
+
+fn sf_symbol_tinted(name: &str, desc: Option<&str>, color: Option<&NSColor>) -> Option<Retained<NSImage>> {
+    symbol_image(name, 15.0, desc, color)
 }
 
 fn sf_symbol(name: &str, desc: Option<&str>) -> Option<Retained<NSImage>> {
-    sf_symbol_tinted(name, desc, None)
+    symbol_image(name, 15.0, desc, None)
 }
 
 fn menu_symbol_tinted(name: &str, color: Option<&NSColor>) -> Option<Retained<NSImage>> {
-    let base = NSImage::imageWithSystemSymbolName_accessibilityDescription(&NSString::from_str(name), None)?;
-    let mut cfg = NSImageSymbolConfiguration::configurationWithPointSize_weight(13.0, unsafe { NSFontWeightMedium });
-    if let Some(c) = color {
-        let color_cfg = NSImageSymbolConfiguration::configurationWithHierarchicalColor(c);
-        cfg = cfg.configurationByApplyingConfiguration(&color_cfg);
-    }
-    base.imageWithSymbolConfiguration(&cfg).or(Some(base))
+    symbol_image(name, 13.0, None, color)
 }
 
 fn menu_symbol(name: &str) -> Option<Retained<NSImage>> {
-    menu_symbol_tinted(name, None)
+    symbol_image(name, 13.0, None, None)
 }
 
 fn status_dot(tone: crate::toolbar::Tone) -> Option<Retained<NSImage>> {
@@ -1393,11 +1441,7 @@ fn status_dot(tone: crate::toolbar::Tone) -> Option<Retained<NSImage>> {
         crate::toolbar::Tone::Fair => NSColor::systemOrangeColor(),
         crate::toolbar::Tone::Bad => NSColor::systemRedColor(),
     };
-    let base = NSImage::imageWithSystemSymbolName_accessibilityDescription(&NSString::from_str("circle.fill"), None)?;
-    let size_cfg = NSImageSymbolConfiguration::configurationWithPointSize_weight(8.0, unsafe { NSFontWeightMedium });
-    let color_cfg = NSImageSymbolConfiguration::configurationWithHierarchicalColor(&color);
-    let cfg = size_cfg.configurationByApplyingConfiguration(&color_cfg);
-    base.imageWithSymbolConfiguration(&cfg).or(Some(base))
+    symbol_image("circle.fill", 8.0, None, Some(&color))
 }
 
 fn slider_fill_color(enabled: bool, muted: bool) -> Retained<NSColor> {
@@ -1497,41 +1541,61 @@ struct TargetState {
     status_button: RefCell<Option<Retained<NSButton>>>,
     status_menu: RefCell<Option<Retained<NSMenu>>>,
     sound_item: RefCell<Option<Retained<NSToolbarItem>>>,
+    files_item: RefCell<Option<Retained<NSToolbarItem>>>,
+    files_button: RefCell<Option<Retained<NSButton>>>,
+    files_popover: RefCell<Option<Retained<files_popover::FilesPopover>>>,
     fullscreen_item: RefCell<Option<Retained<NSToolbarItem>>>,
     session_item: RefCell<Option<Retained<NSToolbarItem>>>,
     watching: Cell<bool>,
     window_baseline: Cell<Option<u64>>,
     guide: Cell<Option<Retained<NSWindow>>>,
+    file_panel_sheet: Cell<Option<Retained<NSWindow>>>,
     unlock_sheet: Cell<Option<Retained<NSWindow>>>,
 }
 
-fn privacy_status() -> session_menu::PrivacyStatus {
-    session_menu::privacy_status(session_menu::PrivacyState {
-        input: window::input(),
-        allowed: window::privacy_allowed(),
-        pending: window::pending_privacy(),
-        on: window::privacy_screen(),
-        mac: crate::quality::host_mac(),
-        driver: window::vdriver_status().0,
-    })
+fn host_os() -> crate::viewer_menu::HostOs {
+    if crate::quality::host_mac() {
+        crate::viewer_menu::HostOs::Mac
+    } else if crate::quality::host_linux() {
+        crate::viewer_menu::HostOs::Linux
+    } else {
+        crate::viewer_menu::HostOs::Windows
+    }
 }
 
-fn privacy_mode() -> session_menu::PrivacyModeMenu {
-    session_menu::privacy_mode(session_menu::PrivacyModeState {
-        mac: crate::quality::host_mac(),
-        linux: crate::quality::host_linux(),
+fn privacy_view() -> crate::viewer_menu::PrivacyView {
+    crate::viewer_menu::privacy_policy(crate::viewer_menu::PrivacyState {
+        host: host_os(),
+        detached: window::detached(),
         input: window::input(),
         allowed: window::privacy_allowed(),
-        pending: window::pending_privacy().is_some(),
         on: window::privacy_screen(),
-        physical: window::privacy_physical(),
+        pending: window::pending_privacy(),
+        privacy_physical: window::privacy_physical(),
         overlay_pref: crate::quality::current().privacy_overlay(),
     })
 }
 
+fn privacy_note() -> &'static str {
+    let mac = crate::quality::host_mac();
+    if !window::privacy_allowed() {
+        tr("仅免确认设备（我的设备）可用", "Only auto-accept devices (My devices)")
+    } else if !window::input() {
+        tr("只读会话不能更改隐私屏", "Privacy screen is unavailable in a read-only session")
+    } else if window::privacy_screen() && mac {
+        tr("断开后先锁屏再移除遮挡", "Locks the Mac before uncovering it")
+    } else if window::privacy_screen() {
+        tr("断开后自动锁屏并恢复对方显示", "Locks PC and restores display on disconnect")
+    } else if mac {
+        tr("开启后，Mac 屏幕被遮挡且本机键鼠失效", "Covers the Mac's screens and blocks its input")
+    } else {
+        tr("遮住对方桌面并阻止本地键鼠输入", "Covers the remote desktop and blocks local input")
+    }
+}
+
 /// Tags of the rows under "Privacy Screen" in a session menu (found again by
 /// tag, also in a copy AppKit makes of a toolbar menu).
-const PRIVACY_INSTALL_TAG: isize = 0x5243_0101;
+const PRIVACY_PARENT_TAG: isize = 0x5243_0100;
 const PRIVACY_MODE_HEADER_TAG: isize = 0x5243_0103;
 const PRIVACY_MODE_OVERLAY_TAG: isize = 0x5243_0104;
 const PRIVACY_MODE_PHYSICAL_TAG: isize = 0x5243_0105;
@@ -1542,23 +1606,30 @@ const PRIVACY_TURN_ON: isize = 1;
 const PRIVACY_TURN_OFF: isize = 2;
 
 fn update_privacy_rows(menu: &NSMenu) {
-    let status = privacy_status();
-    if let Some(install) = menu.itemWithTag(PRIVACY_INSTALL_TAG) {
-        if let Some(title) = status.install {
-            install.setTitle(&NSString::from_str(title));
-        }
-        install.setHidden(status.install.is_none());
+    let view = privacy_view();
+    if let Some(parent) = menu.itemWithTag(PRIVACY_PARENT_TAG) {
+        let sub = if window::privacy_screen() {
+            tr("已开启", "On")
+        } else {
+            tr("已关闭", "Off")
+        };
+        set_subtitle(&parent, Some(sub));
+        parent.setHidden(!view.visible);
     }
-    let mode = privacy_mode();
     if let Some(header) = menu.itemWithTag(PRIVACY_MODE_HEADER_TAG) {
-        header.setTitle(&NSString::from_str(&mode.header));
-        let sub = if mode.overlay_selected {
+        let title = if window::privacy_screen() {
+            format!("{} · {}", tr("隐私方式", "Privacy mode"), tr("关闭隐私屏后可切换", "Turn off privacy to switch"))
+        } else {
+            tr("隐私方式", "Privacy mode").into()
+        };
+        header.setTitle(&NSString::from_str(&title));
+        let sub = if view.overlay_selected {
             tr("黑屏遮罩", "Black-screen overlay")
         } else {
             tr("物理熄屏", "Physical screen off")
         };
         set_subtitle(&header, Some(sub));
-        header.setHidden(!mode.visible);
+        header.setHidden(!view.mode_visible);
     }
     if let Some(unlock) = menu.itemWithTag(UNLOCK_NOW_TAG) {
         unlock.setHidden(!(window::input() && window::remote_can_unlock()));
@@ -1679,41 +1750,16 @@ fn panel_rows(kind: Panel, window_baseline: Option<u64>) -> Vec<Row> {
         Panel::Picture => {
             let stream = quality::streaming();
             let sharp = stream.as_ref().is_some_and(|(_, s)| s.can444);
-            let live = stream.map(|((w, h), s)| session_menu::PictureLive {
-                width: w,
-                height: h,
-                fps: s.fps,
-                max_kbps: s.max_kbps,
-            });
-            session_menu::picture(quality::choice(), sharp, quality::line_offered(), live)
+            session_menu::picture(quality::choice(), sharp, quality::line_offered(), stream)
         }
-        Panel::Sound => {
-            let c = audio::choice();
-            let footer = if !c.enabled {
-                tr("未传回本机", "Remote audio off").into()
-            } else {
-                format!(
-                    "{} · {} · {:.1} kHz",
-                    if c.lossless { "PCM" } else { "Opus" },
-                    if c.channels == 1 { tr("单声道", "Mono") } else { tr("立体声", "Stereo") },
-                    audio::active_rate_hz() as f64 / 1000.,
-                )
-            };
-            let host_muted = audio::host_muted();
-            let footer = if host_muted {
-                format!("{footer} · {}", tr("对方已静音", "Host muted"))
-            } else {
-                footer
-            };
-            session_menu::sound(
-                c,
-                audio::display_volume(),
-                audio::display_host_volume(),
-                host_muted,
-                window::input(),
-                footer,
-            )
-        }
+        Panel::Sound => session_menu::sound(
+            audio::choice(),
+            audio::display_volume(),
+            audio::display_host_volume(),
+            audio::host_muted(),
+            window::input(),
+            audio::active_rate_hz(),
+        ),
         Panel::Status => {
             let i = crate::toolbar::info();
             let title = if i.badge.is_empty() { tr("连接信息", "Connection Info").into() } else { i.badge };
@@ -1783,7 +1829,7 @@ fn panel_rows(kind: Panel, window_baseline: Option<u64>) -> Vec<Row> {
             }
             let failed = window::failed_ids();
             rows.extend(session_menu::displays(&session_menu::DisplayState {
-                mac: quality::host_mac(),
+                host: host_os(),
                 input: window::input(),
                 current,
                 list: &list,
@@ -1862,7 +1908,7 @@ fn choose_session(action: &Action, window_baseline: Option<u64>) {
                 && window::vdriver_status().0 == crate::proto::VDRIVER_INSTALLED =>
         {
             let (_, monitors) = window::monitors_list();
-            if monitors.iter().filter(|m| m.is_virtual).count() >= session_menu::HOST_VDISPLAY_LIMIT {
+            if monitors.iter().filter(|m| m.is_virtual && !m.is_privacy_auto).count() >= crate::viewer_menu::HOST_VDISPLAY_LIMIT {
                 return;
             }
             let s = if *follow { quality::follow_vdisplay_spec() } else { *s };
@@ -1905,6 +1951,71 @@ fn choose_session(action: &Action, window_baseline: Option<u64>) {
         InstallDriver => install_driver(),
         _ => {}
     }
+}
+
+fn close_files_popover() {
+    let pop = UI.with(|cell| {
+        cell.try_borrow().ok().and_then(|ui| {
+            ui.as_ref().and_then(|u| u.target.ivars().files_popover.borrow().clone())
+        })
+    });
+    if let Some(pop) = pop {
+        pop.close();
+    }
+}
+
+fn show_files_popover() {
+    let pair = UI.with(|cell| {
+        cell.try_borrow().ok().and_then(|ui| {
+            let u = ui.as_ref()?;
+            let pop = u.target.ivars().files_popover.borrow().clone()?;
+            let btn = u.target.ivars().files_button.borrow().clone()?;
+            Some((pop, btn))
+        })
+    });
+    if let Some((pop, btn)) = pair {
+        pop.show(&btn);
+    }
+}
+
+pub(self) fn open_send_files_panel() {
+    if !crate::viewer_menu::files_caps(window::input(), crate::toolbar::has_file_peer()).can_send {
+        return;
+    }
+    let Some(mtm) = MainThreadMarker::new() else { return };
+    let owner = UI.with(|cell| {
+        cell.try_borrow().ok().and_then(|ui| ui.as_ref().map(|ui| (ui.window.clone(), ui.target.clone())))
+    });
+    let Some((win, target)) = owner else { return };
+    if window::is_closed() || win.attachedSheet().is_some() {
+        return;
+    }
+    close_files_popover();
+    let panel = NSOpenPanel::openPanel(mtm);
+    panel.setCanChooseFiles(true);
+    panel.setCanChooseDirectories(true);
+    panel.setAllowsMultipleSelection(true);
+    let panel_win: &NSWindow = &panel;
+    target.ivars().file_panel_sheet.set(Some(panel_win.retain()));
+    let target_cb = target.retain();
+    let panel_cb = panel.clone();
+    let block = block2::RcBlock::new(move |resp: NSModalResponse| {
+        target_cb.ivars().file_panel_sheet.set(None);
+        if resp != NSModalResponseOK {
+            return;
+        }
+        let paths: Vec<std::path::PathBuf> = panel_cb
+            .URLs()
+            .iter()
+            .filter_map(|u| u.path().map(|p| std::path::PathBuf::from(p.to_string())))
+            .collect();
+        if !paths.is_empty() {
+            crate::toolbar::send_files(paths);
+            show_files_popover();
+        }
+    });
+    panel.beginSheetModalForWindow_completionHandler(&win, &block);
+    wake_ui();
 }
 
 fn show_custom_vdisplay_dialog() {
@@ -2068,6 +2179,7 @@ fn centered_toolbar_ids() -> Retained<NSSet<NSToolbarItemIdentifier>> {
     if !window::detached() {
         ids.push(NSString::from_str("rc.sound"));
     }
+    ids.push(NSString::from_str("rc.files"));
     ids.push(NSString::from_str("rc.fullscreen"));
     ids.push(NSString::from_str("rc.session"));
     NSSet::from_retained_slice(&ids)
@@ -2084,6 +2196,7 @@ fn toolbar_ids() -> Retained<NSArray<NSToolbarItemIdentifier>> {
     if !window::detached() {
         ids.push(NSString::from_str("rc.sound"));
     }
+    ids.push(NSString::from_str("rc.files"));
     ids.push(NSString::from_str("rc.fullscreen"));
     ids.push(NSString::from_str("rc.session"));
     ids.push(flex());
@@ -2098,10 +2211,38 @@ fn toolbar_item(target: &Target, id: &NSToolbarItemIdentifier, insert: bool) -> 
         "rc.displays" => (Panel::Displays.title(), "display", Some(Panel::Displays)),
         "rc.picture" => (Panel::Picture.title(), "slider.horizontal.3", Some(Panel::Picture)),
         "rc.sound" => (Panel::Sound.title(), "speaker.wave.2", Some(Panel::Sound)),
+        "rc.files" => (tr("文件", "Files"), "arrow.up.arrow.down.circle", None),
         "rc.fullscreen" => (tr("全屏", "Full Screen"), "arrow.up.left.and.arrow.down.right", None),
         "rc.session" => (tr("会话", "Session"), "ellipsis.circle", None),
         _ => return None,
     };
+    if key == "rc.files" {
+        let btn = unsafe {
+            NSButton::buttonWithTitle_target_action(
+                &NSString::from_str(""),
+                Some(target),
+                Some(sel!(toggleFilesPopover:)),
+                mtm,
+            )
+        };
+        btn.setBordered(false);
+        btn.setImagePosition(NSCellImagePosition::ImageOnly);
+        btn.setFrame(NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(28.0, 24.0)));
+        let item = NSToolbarItem::initWithItemIdentifier(NSToolbarItem::alloc(mtm), id);
+        item.setBordered(false);
+        item.setLabel(&NSString::from_str(title));
+        item.setPaletteLabel(&NSString::from_str(title));
+        item.setView(Some(&btn));
+        update_files_chrome(&item, &btn, &crate::toolbar::file_jobs());
+        if insert {
+            target.ivars().files_item.replace(Some(item.clone()));
+            target.ivars().files_button.replace(Some(btn));
+            if target.ivars().files_popover.borrow().is_none() {
+                target.ivars().files_popover.replace(Some(files_popover::FilesPopover::new(mtm)));
+            }
+        }
+        return Some(item);
+    }
     if key == "rc.fullscreen" {
         let item = NSToolbarItem::initWithItemIdentifier(NSToolbarItem::alloc(mtm), id);
         item.setBordered(false);
@@ -2247,6 +2388,18 @@ fn update_sound_chrome(item: &NSToolbarItem) {
     item.setToolTip(Some(&NSString::from_str(tip)));
 }
 
+fn update_files_chrome(item: &NSToolbarItem, btn: &NSButton, jobs: &[crate::files::TransferJobSnapshot]) {
+    let title = tr("文件", "Files");
+    let active = jobs.iter().any(|j| files_popover::is_active_phase(j.phase));
+    let color = active.then(NSColor::controlAccentColor);
+    if let Some(img) = sf_symbol_tinted("arrow.up.arrow.down.circle", Some(title), color.as_deref()) {
+        btn.setImage(Some(&img));
+    }
+    let tip = if active { tr("文件（传输中）", "Files (Transferring)") } else { title };
+    item.setToolTip(Some(&NSString::from_str(tip)));
+    btn.setToolTip(Some(&NSString::from_str(tip)));
+}
+
 fn update_fullscreen_chrome(item: &NSToolbarItem) {
     let full = FULLSCREEN.load(Ordering::Relaxed);
     let (sym, tip) = if full {
@@ -2342,28 +2495,36 @@ define_class!(
             let on = |b: bool| if b { NSControlStateValueOn } else { NSControlStateValueOff };
             let action = item.action();
             if action == Some(sel!(togglePrivacy:)) {
-                let status = privacy_status();
-                item.setTitle(&NSString::from_str(status.title));
-                set_subtitle(item, (!status.note.is_empty()).then_some(status.note));
+                let view = privacy_view();
+                item.setTitle(&NSString::from_str(view.title));
+                set_subtitle(item, Some(privacy_note()));
                 item.setState(on(window::privacy_screen()));
                 item.setTag(if window::privacy_screen() { PRIVACY_TURN_OFF } else { PRIVACY_TURN_ON });
-                status.enabled
-            } else if action == Some(sel!(installDriver:)) {
-                privacy_status().install.is_some()
+                view.toggle_enabled
             } else if action == Some(sel!(toggleAutoPrivacy:)) {
                 let auto = crate::quality::current_device_id()
                     .is_some_and(|dev| crate::quality::vdisp_pref(&dev).auto_privacy);
                 item.setState(on(auto));
                 window::input() && window::privacy_allowed()
             } else if action == Some(sel!(toggleLockOnDisconnect:)) {
-                item.setState(on(crate::quality::lock_on_disconnect()));
-                window::input() && window::privacy_allowed() && !window::privacy_screen()
+                let privacy_on = window::privacy_screen();
+                item.setTitle(&NSString::from_str(if privacy_on {
+                    tr("断开后自动锁屏 · 已强制", "Auto-lock on disconnect · Required")
+                } else {
+                    tr("断开后自动锁屏", "Auto-lock on disconnect")
+                }));
+                item.setState(on(privacy_on || crate::quality::lock_on_disconnect()));
+                window::input() && window::privacy_allowed() && !privacy_on
             } else if action == Some(sel!(selectPrivacyMode:)) {
-                let mode = privacy_mode();
+                let view = privacy_view();
                 let is_overlay = item.tag() == PRIVACY_MODE_OVERLAY_TAG;
-                item.setHidden(!mode.visible);
-                item.setState(on(if is_overlay { mode.overlay_selected } else { !mode.overlay_selected }));
-                if is_overlay { mode.enabled } else { mode.physical_enabled }
+                item.setHidden(!view.mode_visible);
+                item.setState(on(if is_overlay { view.overlay_selected } else { !view.overlay_selected }));
+                if is_overlay { view.mode_enabled } else { view.physical_enabled }
+            } else if action == Some(sel!(sendFiles:)) {
+                crate::viewer_menu::files_caps(window::input(), crate::toolbar::has_file_peer()).can_send
+            } else if action == Some(sel!(openRemoteFolder:)) {
+                crate::viewer_menu::files_caps(window::input(), crate::toolbar::has_file_peer()).can_open_remote_dir
             } else if action == Some(sel!(sendSas:)) {
                 input_active()
             } else if action == Some(sel!(toggleGameMouse:)) {
@@ -2411,6 +2572,9 @@ define_class!(
 
         #[unsafe(method(windowWillClose:))]
         fn window_will_close(&self, _n: &NSNotification) {
+            if let Some(pop) = self.ivars().files_popover.borrow().clone() {
+                pop.close();
+            }
             if self.ivars().watching.replace(false) {
                 window::request_remote_windows(false);
             }
@@ -2418,6 +2582,7 @@ define_class!(
             release_all();
             reset_local_cursor();
             crate::audio::config::set_boss_muted(false);
+            self.ivars().file_panel_sheet.set(None);
             self.ivars().unlock_sheet.set(None);
             window::clear_pending_save();
             window::set_unlock_dialog_active(false);
@@ -2638,6 +2803,26 @@ define_class!(
             }
         }
 
+        #[unsafe(method(toggleFilesPopover:))]
+        fn toggle_files_popover(&self, sender: &NSButton) {
+            let pop = self.ivars().files_popover.borrow().clone();
+            if let Some(pop) = pop {
+                pop.toggle(sender);
+            }
+        }
+
+        #[unsafe(method(sendFiles:))]
+        fn send_files_menu(&self, _sender: Option<&AnyObject>) {
+            open_send_files_panel();
+        }
+
+        #[unsafe(method(openRemoteFolder:))]
+        fn open_remote_folder_menu(&self, _sender: Option<&AnyObject>) {
+            if crate::viewer_menu::files_caps(window::input(), crate::toolbar::has_file_peer()).can_open_remote_dir {
+                window::send_ctrl(Msg::OpenFileTransferDir);
+            }
+        }
+
         /// A Mac host's shortcut (`mac_keys::SHORTCUTS[tag]`).
         #[unsafe(method(sendShortcut:))]
         fn send_shortcut(&self, sender: Option<&NSMenuItem>) {
@@ -2690,14 +2875,9 @@ define_class!(
                 Some(PRIVACY_TURN_OFF) => false,
                 _ => !on,
             };
-            if want != on && privacy_status().enabled {
+            if want != on && privacy_view().toggle_enabled {
                 window::request_privacy_screen(want);
             }
-        }
-
-        #[unsafe(method(installDriver:))]
-        fn install_driver_now(&self, _sender: Option<&AnyObject>) {
-            install_driver();
         }
 
         /// A Terminal window with `remote-control shell` to the host (as the
@@ -2724,13 +2904,13 @@ define_class!(
 
         #[unsafe(method(selectPrivacyMode:))]
         fn select_privacy_mode(&self, sender: Option<&NSMenuItem>) {
-            let mode = privacy_mode();
-            if !mode.enabled {
+            let view = privacy_view();
+            if !view.mode_enabled {
                 return;
             }
             let overlay = match sender.map(|it| it.tag()) {
                 Some(PRIVACY_MODE_OVERLAY_TAG) => true,
-                Some(PRIVACY_MODE_PHYSICAL_TAG) if mode.physical_enabled => false,
+                Some(PRIVACY_MODE_PHYSICAL_TAG) if view.physical_enabled => false,
                 _ => return,
             };
             crate::quality::current().set_privacy_overlay(overlay);
@@ -2840,6 +3020,17 @@ fn build_menus(mtm: MainThreadMarker, app: &NSApplication, target: &Target) {
         it.setSubmenu(Some(&dynamic_menu(mtm, target, kind)));
         bar.addItem(&it);
     }
+    let files_title = tr("文件", "Files");
+    let files_menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str(files_title));
+    let send_it = item(mtm, tr("发送文件…", "Send Files…"), Some(sel!(sendFiles:)), "", Some(target));
+    set_menu_icon(&send_it, "paperplane");
+    files_menu.addItem(&send_it);
+    let folder_it = item(mtm, tr("打开文件目录", "Open File Folder"), Some(sel!(openRemoteFolder:)), "", Some(target));
+    set_menu_icon(&folder_it, "folder");
+    files_menu.addItem(&folder_it);
+    let files_item = item(mtm, files_title, None, "", None);
+    files_item.setSubmenu(Some(&files_menu));
+    bar.addItem(&files_item);
     let session = session(mtm, target, true, true);
     let session_item = item(mtm, tr("会话", "Session"), None, "", None);
     session_item.setSubmenu(Some(&session));
@@ -2881,16 +3072,18 @@ fn set_menu_icon(it: &NSMenuItem, name: &str) {
 fn session(mtm: MainThreadMarker, target: &Target, shortcuts: bool, keep: bool) -> Retained<NSMenu> {
     let ctl_cmd = NSEventModifierFlags::Control | NSEventModifierFlags::Command;
     let session = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str(tr("会话", "Session")));
-    let full = item(
-        mtm,
-        tr("全屏", "Full Screen"),
-        Some(sel!(toggleFull:)),
-        if shortcuts { "f" } else { "" },
-        Some(target),
-    );
-    full.setKeyEquivalentModifierMask(ctl_cmd);
-    set_menu_icon(&full, "arrow.up.left.and.arrow.down.right");
-    session.addItem(&full);
+    if shortcuts {
+        let full = item(
+            mtm,
+            tr("全屏", "Full Screen"),
+            Some(sel!(toggleFull:)),
+            "f",
+            Some(target),
+        );
+        full.setKeyEquivalentModifierMask(ctl_cmd);
+        set_menu_icon(&full, "arrow.up.left.and.arrow.down.right");
+        session.addItem(&full);
+    }
     let unlock = item(
         mtm,
         tr("一键解锁", "Unlock Now"),
@@ -2952,41 +3145,35 @@ fn session(mtm: MainThreadMarker, target: &Target, shortcuts: bool, keep: bool) 
     set_menu_icon(&terminal, "terminal");
     session.addItem(&terminal);
     session.addItem(&NSMenuItem::separatorItem(mtm));
-    session.addItem(&section_header(mtm, tr("隐私与安全", "Privacy")));
-    // The privacy screen, in the menubar's and the toolbar's session menu alike.
-    let privacy = item(mtm, tr("隐私屏", "Privacy Screen"), Some(sel!(togglePrivacy:)), "", Some(target));
+    // Privacy screen submenu, matching the Windows More menu hierarchy and copy.
+    let privacy_menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str(tr("隐私屏", "Privacy screen")));
+    let privacy = item(mtm, tr("隐私屏", "Privacy screen"), Some(sel!(togglePrivacy:)), "", Some(target));
     set_menu_icon(&privacy, "eye.slash");
-    let status = privacy_status();
-    if !status.note.is_empty() {
-        set_subtitle(&privacy, Some(status.note));
-    }
-    session.addItem(&privacy);
-    let install = item(mtm, "", Some(sel!(installDriver:)), "", Some(target));
-    install.setTag(PRIVACY_INSTALL_TAG);
-    set_menu_icon(&install, "arrow.down.circle");
-    session.addItem(&install);
+    set_subtitle(&privacy, Some(privacy_note()));
+    privacy_menu.addItem(&privacy);
     let auto_privacy = item(
         mtm,
-        tr("连接时自动开启隐私屏", "Privacy Screen on Connect"),
+        tr("连接时自动开启", "Auto-enable on connect"),
         Some(sel!(toggleAutoPrivacy:)),
         "",
         Some(target),
     );
     set_menu_icon(&auto_privacy, "bolt.shield");
-    session.addItem(&auto_privacy);
+    privacy_menu.addItem(&auto_privacy);
     let lock_disconnect = item(
         mtm,
-        tr("断开后锁屏", "Lock on Disconnect"),
+        tr("断开后自动锁屏", "Auto-lock on disconnect"),
         Some(sel!(toggleLockOnDisconnect:)),
         "",
         Some(target),
     );
     set_menu_icon(&lock_disconnect, "lock");
-    session.addItem(&lock_disconnect);
-    let mode_menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str(tr("隐私方式", "Privacy Mode")));
+    privacy_menu.addItem(&lock_disconnect);
+    privacy_menu.addItem(&NSMenuItem::separatorItem(mtm));
+    let mode_menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str(tr("隐私模式", "Privacy mode")));
     let mode_overlay = item(
         mtm,
-        tr("黑屏遮罩", "Black-screen overlay"),
+        tr("黑屏遮罩（推荐）", "Black-screen overlay (Recommended)"),
         Some(sel!(selectPrivacyMode:)),
         "",
         Some(target),
@@ -3005,11 +3192,18 @@ fn session(mtm: MainThreadMarker, target: &Target, shortcuts: bool, keep: bool) 
     set_menu_icon(&mode_physical, "moon");
     mode_physical.setTag(PRIVACY_MODE_PHYSICAL_TAG);
     mode_menu.addItem(&mode_physical);
-    let mode_header = item(mtm, tr("隐私方式", "Privacy Mode"), None, "", None);
+    let mode_header = item(mtm, tr("隐私模式", "Privacy mode"), None, "", None);
     mode_header.setTag(PRIVACY_MODE_HEADER_TAG);
     set_menu_icon(&mode_header, "shield.lefthalf.filled");
     mode_header.setSubmenu(Some(&mode_menu));
-    session.addItem(&mode_header);
+    privacy_menu.addItem(&mode_header);
+    update_privacy_rows(&privacy_menu);
+    privacy_menu.setDelegate(Some(ProtocolObject::from_ref(target)));
+    let privacy_parent = item(mtm, tr("隐私屏", "Privacy screen"), None, "", None);
+    privacy_parent.setTag(PRIVACY_PARENT_TAG);
+    set_menu_icon(&privacy_parent, "eye.slash");
+    privacy_parent.setSubmenu(Some(&privacy_menu));
+    session.addItem(&privacy_parent);
     session.addItem(&NSMenuItem::separatorItem(mtm));
     update_privacy_rows(&session);
     session.setDelegate(Some(ProtocolObject::from_ref(target)));
@@ -3136,6 +3330,7 @@ pub fn create(state: Arc<WindowState>, title: &str, client: (u32, u32)) -> Resul
     win.setDelegate(Some(ProtocolObject::from_ref(&*target)));
     win.setAcceptsMouseMovedEvents(true);
     let view = PictureView::new(mtm, rect);
+    view.registerForDraggedTypes(&NSArray::from_slice(&[unsafe { NSPasteboardTypeFileURL }]));
     view.setWantsLayer(true);
     let layer = view.layer().ok_or_else(|| anyhow::anyhow!("the picture view has no layer"))?;
     layer.setContentsGravity(unsafe { kCAGravityResizeAspect });
@@ -3326,7 +3521,7 @@ fn update_chrome(win: &NSWindow, view: &PictureView, hud: &HudView, target: &Tar
     let mut title = window::name();
     if window::detached() {
         let (current, list) = window::monitors_list();
-        let label = session_menu::monitor_label(&list, current);
+        let label = crate::viewer_menu::monitor_label(&list, current);
         if !label.is_empty() && !title.contains(&label) {
             title = if title.is_empty() { label } else { format!("{title} · {label}") };
         }
@@ -3357,6 +3552,15 @@ fn update_chrome(win: &NSWindow, view: &PictureView, hud: &HudView, target: &Tar
     }
     if let Some(item) = target.ivars().sound_item.borrow().clone() {
         update_sound_chrome(&item);
+    }
+    let file_jobs = crate::toolbar::file_jobs();
+    let files_item = target.ivars().files_item.borrow().clone();
+    let files_btn = target.ivars().files_button.borrow().clone();
+    if let (Some(item), Some(btn)) = (files_item, files_btn.as_ref()) {
+        update_files_chrome(&item, btn, &file_jobs);
+    }
+    if let Some(pop) = target.ivars().files_popover.borrow().clone() {
+        pop.refresh_if_shown(&file_jobs);
     }
     if let Some(item) = target.ivars().fullscreen_item.borrow().clone() {
         update_fullscreen_chrome(&item);
@@ -3469,17 +3673,24 @@ impl GroupWindows {
             if let Some(sheet) = win.attachedSheet() {
                 // End only our own sheet, once. AppKit detaches it asynchronously;
                 // keep requested set and resume after the sheet is gone.
-                let end_if_match = |slot: &Cell<Option<Retained<NSWindow>>>| -> bool {
+                let end_if_match = |slot: &Cell<Option<Retained<NSWindow>>>, code: Option<NSModalResponse>| -> bool {
                     if let Some(owned) = slot.take() {
                         if std::ptr::eq(&*owned, &*sheet) {
-                            win.endSheet(&sheet);
+                            if let Some(code) = code {
+                                win.endSheet_returnCode(&sheet, code);
+                            } else {
+                                win.endSheet(&sheet);
+                            }
                             return true;
                         }
                         slot.set(Some(owned));
                     }
                     false
                 };
-                if !end_if_match(&target.ivars().guide) && end_if_match(&target.ivars().unlock_sheet) {
+                if !end_if_match(&target.ivars().guide, None)
+                    && !end_if_match(&target.ivars().file_panel_sheet, Some(NSModalResponseCancel))
+                    && end_if_match(&target.ivars().unlock_sheet, None)
+                {
                     window::set_unlock_dialog_active(false);
                 }
                 return;

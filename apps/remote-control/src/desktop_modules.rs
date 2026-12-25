@@ -113,6 +113,8 @@ mod vdisplay_driver;
 mod video_rx;
 mod video_tx;
 mod view;
+#[allow(dead_code)] // Shared menu policy is consumed when the platform UIs are wired up.
+mod viewer_menu;
 #[cfg(windows)]
 mod vp;
 #[cfg(all(test, windows))]

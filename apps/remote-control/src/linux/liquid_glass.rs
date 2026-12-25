@@ -14,7 +14,7 @@ use egui_wgpu::wgpu;
 use crate::toolbar::GlassRect;
 
 const LIQUID_GLASS_WGSL: &str = include_str!("liquid_glass.wgsl");
-pub(crate) const MAX_GLASS_RECTS: usize = 4;
+pub(crate) const MAX_GLASS_RECTS: usize = 6;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -31,7 +31,7 @@ struct GlassUniforms {
     rects: [GlassRectGpu; MAX_GLASS_RECTS],
 }
 
-const _: () = assert!(std::mem::size_of::<GlassUniforms>() == 160);
+const _: () = assert!(std::mem::size_of::<GlassUniforms>() == 224);
 
 impl GlassUniforms {
     fn as_bytes(&self) -> &[u8] {

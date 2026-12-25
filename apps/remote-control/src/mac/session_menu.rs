@@ -1,11 +1,9 @@
 //! Platform-independent rows for the macOS session menus. No command is sent while building a menu.
 use crate::{
     i18n::tr,
-    proto::{
-        AudioCfg, MonitorDesc, VDISP_KIND_AUTO, VDISP_KIND_PERSISTENT, VDRIVER_FAILED,
-        VDRIVER_INSTALLED, VDRIVER_INSTALLING, VdisplaySpec, WindowDesc, dpi_steps_for,
-    },
+    proto::{AudioCfg, MonitorDesc, Streaming, VDISP_KIND_PERSISTENT, VdisplaySpec, WindowDesc, dpi_steps_for},
     quality::{self, Choice, Res},
+    viewer_menu::{self, HostOs, VdispSectionAction, VdispState},
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -104,48 +102,24 @@ fn auto(v: u16, unit: &str) -> String {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-pub(super) struct PictureLive {
-    pub width: u32,
-    pub height: u32,
-    pub fps: u8,
-    pub max_kbps: u32,
-}
-
-fn fmt_mbps(kbps: u32) -> String {
-    if kbps % 1000 == 0 {
-        format!("{} Mbps", kbps / 1000)
-    } else {
-        format!("{:.1} Mbps", kbps as f64 / 1000.)
-    }
-}
-
-pub(super) fn picture(c: Choice, sharp: bool, route: bool, live: Option<PictureLive>) -> Vec<Row> {
+pub(super) fn picture(c: Choice, sharp: bool, route: bool, live: Option<((u32, u32), Streaming)>) -> Vec<Row> {
     use Action::*;
-    let (res_sub, fps_sub, rate_sub) = match live {
-        Some(l) => (
-            Some(format!("{}×{}", l.width, l.height)),
-            Some(format!("{} fps", l.fps)),
-            Some(fmt_mbps(l.max_kbps)),
-        ),
-        None => (None, None, None),
-    };
     let mut rows = vec![
         group_rich(
             tr("分辨率", "Resolution"),
-            res_sub,
+            None,
             Some("aspectratio"),
             quality::RESOLUTIONS.map(|r| opt(r.label(), Res(r), c.res == r, true)),
         ),
         group_rich(
             tr("帧率", "Frame Rate"),
-            fps_sub,
+            None,
             Some("gauge.with.needle"),
             quality::FRAME_RATES.map(|v| opt(auto(v.into(), "fps"), Fps(v), c.fps == v, true)),
         ),
         group_rich(
             tr("码率上限", "Max Bitrate"),
-            rate_sub,
+            None,
             Some("waveform.path.ecg"),
             quality::BITRATES.map(|v| opt(auto(v, "Mbps"), Rate(v), c.mbps == v, true)),
         ),
@@ -173,10 +147,8 @@ pub(super) fn picture(c: Choice, sharp: bool, route: bool, live: Option<PictureL
             true,
         ));
     }
-    if live.is_none() {
-        rows.push(Row::Separator);
-        rows.push(Row::Note(tr("等待画面…", "Waiting…").into()));
-    }
+    rows.push(Row::Separator);
+    rows.push(Row::Note(viewer_menu::picture_footer(live)));
     rows
 }
 
@@ -186,7 +158,7 @@ pub(super) fn sound(
     host_vol: u8,
     host_muted: bool,
     interactive: bool,
-    footer: String,
+    rate_hz: u32,
 ) -> Vec<Row> {
     let quality_sub = if c.lossless { tr("无损", "Lossless") } else { tr("标准", "Standard") };
     let ch_sub = if c.channels == 1 { tr("单声道", "Mono") } else { tr("立体声", "Stereo") };
@@ -234,97 +206,12 @@ pub(super) fn sound(
             muted: host_muted || host_vol == 0,
         },
         Row::Separator,
-        Row::Note(footer),
+        Row::Note(viewer_menu::sound_footer(c, rate_hz, host_muted)),
     ]
 }
 
-/// What the privacy screen items depend on.
-#[derive(Clone, Copy, Debug)]
-pub(super) struct PrivacyState {
-    pub input: bool,
-    pub allowed: bool,
-    pub pending: Option<bool>,
-    pub on: bool,
-    pub mac: bool,
-    pub driver: u8,
-}
-
-/// Presentation of an existing action, never a request to the host.
-pub(super) struct PrivacyStatus {
-    pub title: &'static str,
-    /// Why it cannot be used, or what it does (as the Windows viewer says).
-    pub note: &'static str,
-    pub enabled: bool,
-    /// A Windows host needs its virtual display driver first: the item that installs it.
-    pub install: Option<&'static str>,
-}
-
-pub(super) fn privacy_status(s: PrivacyState) -> PrivacyStatus {
-    let title = match s.pending {
-        Some(true) => tr("正在开启…", "Turning on…"),
-        Some(false) => tr("正在关闭…", "Turning off…"),
-        None => tr("隐私屏", "Privacy Screen"),
-    };
-    let note = if !s.allowed {
-        tr("仅免确认设备（我的设备）可用", "Only auto-accept devices (My devices)")
-    } else if !s.input {
-        tr("只读会话不能更改隐私屏", "Privacy screen is unavailable in a read-only session")
-    } else if s.on && s.mac {
-        tr("断开后先锁屏再移除遮挡", "Locks the Mac before uncovering it")
-    } else if s.on {
-        tr("断开后自动锁屏并恢复对方显示", "Locks PC and restores display on disconnect")
-    } else if s.mac {
-        tr("开启后，Mac 屏幕被遮挡且本机键鼠失效", "Covers the Mac's screens and blocks its input")
-    } else {
-        tr("遮住对方桌面并阻止本地键鼠输入", "Covers the remote desktop and blocks local input")
-    };
-    PrivacyStatus { title, note, enabled: s.input && s.allowed && s.pending.is_none(), install: None }
-}
-
-/// What the "Privacy mode" switcher items depend on.
-#[derive(Clone, Copy, Debug)]
-pub(super) struct PrivacyModeState {
-    pub mac: bool,
-    pub linux: bool,
-    pub input: bool,
-    pub allowed: bool,
-    pub pending: bool,
-    pub on: bool,
-    pub physical: bool,
-    pub overlay_pref: bool,
-}
-
-/// Presentation of the "Privacy mode" switcher (Windows and Linux hosts).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct PrivacyModeMenu {
-    pub visible: bool,
-    pub header: String,
-    pub overlay_selected: bool,
-    pub enabled: bool,
-    pub physical_enabled: bool,
-}
-
-pub(super) fn privacy_mode(s: PrivacyModeState) -> PrivacyModeMenu {
-    let header = if s.on {
-        format!("{} · {}", tr("隐私方式", "Privacy mode"), tr("关闭隐私屏后可切换", "Turn off privacy to switch"))
-    } else {
-        tr("隐私方式", "Privacy mode").into()
-    };
-    let enabled = !s.mac && s.input && s.allowed && !s.on && !s.pending;
-    PrivacyModeMenu {
-        visible: !s.mac,
-        header,
-        overlay_selected: if s.linux { true } else if s.on { !s.physical } else { s.overlay_pref },
-        enabled,
-        physical_enabled: enabled && !s.linux,
-    }
-}
-
-// Cap advertised by the Windows vdisplay provider; the wire protocol has no limit field.
-pub(super) const HOST_VDISPLAY_LIMIT: usize = crate::vdisplay::MAX_VIRTUAL_DISPLAYS;
-
 pub(super) struct DisplayState<'a> {
-    pub mac: bool,
+    pub host: HostOs,
     pub input: bool,
     pub current: usize,
     pub list: &'a [MonitorDesc],
@@ -347,36 +234,13 @@ pub(super) struct DisplayState<'a> {
 
 pub(super) fn displays(s: &DisplayState<'_>) -> Vec<Row> {
     let mut rows = Vec::new();
-    let (mut phys, mut virt) = (0, 0);
     let mut closes = Vec::new();
     if !s.list.is_empty() {
         rows.push(Row::Section(tr("显示器", "Displays").into()));
     }
     for (idx, m) in s.list.iter().enumerate() {
-        let (name, icon) = if m.is_virtual {
-            virt += 1;
-            let kind = if m.kind == VDISP_KIND_PERSISTENT {
-                tr("常驻", "Pinned")
-            } else if m.kind == VDISP_KIND_AUTO || m.protected {
-                tr("兜底", "Fallback")
-            } else {
-                tr("临时", "Temp")
-            };
-            (
-                format!(
-                    "{} {} · {kind}",
-                    tr("虚拟屏", "Virtual Display"),
-                    if m.slot > 0 { m.slot as usize } else { virt },
-                ),
-                "rectangle.dashed",
-            )
-        } else {
-            phys += 1;
-            (
-                format!("{} {phys}", if m.primary { tr("主屏", "Primary Display") } else { tr("屏幕", "Display") }),
-                "display",
-            )
-        };
+        let name = viewer_menu::monitor_label(s.list, idx);
+        let icon = if m.is_virtual { "rectangle.dashed" } else { "display" };
         let scale = if m.dpi_percent == 0 { String::new() } else { format!(" · {}%", m.dpi_percent) };
         let spec = format!("{}×{} · {} Hz{scale}", m.width, m.height, m.hz);
         rows.push(opt_rich(
@@ -390,7 +254,12 @@ pub(super) fn displays(s: &DisplayState<'_>) -> Vec<Row> {
         if m.is_virtual && m.kind != VDISP_KIND_PERSISTENT && !m.id.is_empty() {
             let pending = s.closing.contains(&m.id);
             let title = if pending { format!("{name} · {}", tr("正在关闭…", "Closing…")) } else { name };
-            closes.push(opt(title, Action::Close(m.id.clone()), false, s.input && !pending && (!s.privacy || (s.can_switch && idx != s.current))));
+            closes.push(opt(
+                title,
+                Action::Close(m.id.clone()),
+                false,
+                s.input && !pending && (!s.privacy || (s.can_switch && idx != s.current)),
+            ));
         }
     }
     if s.list.is_empty() {
@@ -404,10 +273,10 @@ pub(super) fn displays(s: &DisplayState<'_>) -> Vec<Row> {
             if m.id.is_empty() {
                 continue;
             }
-            if !s.mac && s.privacy_physical && !crate::view::private_target(m, idx == s.current) {
+            if s.host != HostOs::Mac && s.privacy_physical && !crate::view::private_target(m, idx == s.current) {
                 continue;
             }
-            let label = monitor_label(s.list, idx);
+            let label = viewer_menu::monitor_label(s.list, idx);
             let is_opening = s.opening.iter().any(|id| id == &m.id);
             let is_failed = s.failed.iter().any(|id| id == &m.id);
             let sub = if is_opening {
@@ -417,7 +286,14 @@ pub(super) fn displays(s: &DisplayState<'_>) -> Vec<Row> {
             } else {
                 format!("{}×{}", m.width, m.height)
             };
-            popouts.push(opt_rich(label.clone(), Some(sub), Some(if m.is_virtual { "rectangle.dashed" } else { "display" }), Action::PopOut(m.id.clone(), label), false, !is_opening));
+            popouts.push(opt_rich(
+                label.clone(),
+                Some(sub),
+                Some(if m.is_virtual { "rectangle.dashed" } else { "display" }),
+                Action::PopOut(m.id.clone(), label),
+                false,
+                !is_opening,
+            ));
         }
         if !popouts.is_empty() {
             view_rows.push(group_rich(tr("独立窗口打开", "Pop Out Display"), None, Some("macwindow.on.rectangle"), popouts));
@@ -441,79 +317,83 @@ pub(super) fn displays(s: &DisplayState<'_>) -> Vec<Row> {
     }
 
     if s.input {
+        let (action, restore) = viewer_menu::vdisp_section_policy(VdispState {
+            host: s.host,
+            detached: s.detached,
+            input: s.input,
+            driver: s.driver,
+            displays: s.list,
+            memory_supported: s.vdisp_mem_supported,
+            remember: s.remember_vdisplays,
+            saved_count: s.remembered_vdisplay_count,
+        });
         let mut vdisp_rows = Vec::new();
-        if s.driver == VDRIVER_INSTALLED && virt >= HOST_VDISPLAY_LIMIT {
-            vdisp_rows.push(Row::Note(tr("新建虚拟显示器：已达到数量上限", "Create Virtual Display: limit reached").into()));
-        } else if s.driver == VDRIVER_INSTALLED {
-            let f = s.follow;
-            let mut choices = vec![opt_rich(
-                tr("跟随本机屏幕", "Match This Display"),
-                Some(format!("{}×{} · {} Hz", f.width, f.height, f.hz)),
-                Some("laptopcomputer"),
-                Action::Create(f, true),
-                false,
-                true,
-            )];
-            choices.push(Row::Separator);
-            for (w, h) in [(1280, 720), (1920, 1080), (2560, 1440), (2560, 1600), (3840, 2160)] {
-                let mut hz = vec![60, 120, 144, 165, 240];
-                if !hz.contains(&f.hz) && (60..=240).contains(&f.hz) {
-                    hz.push(f.hz);
-                    hz.sort_unstable();
-                }
-                choices.push(group(
-                    format!("{w}×{h}"),
-                    hz.into_iter().map(|hz| {
-                        opt(
-                            format!("{hz} Hz"),
-                            Action::Create(VdisplaySpec { width: w, height: h, hz, dpi_percent: f.dpi_percent }, false),
-                            false,
-                            true,
-                        )
-                    }),
-                ));
+        match action {
+            VdispSectionAction::Create { at_limit: true, .. } => {
+                vdisp_rows.push(Row::Note(tr("新建虚拟显示器：已达到数量上限", "Create Virtual Display: limit reached").into()));
             }
-            choices.push(Row::Separator);
-            choices.push(opt(tr("自定义…", "Custom…"), Action::CustomVdisplay, false, true));
-            vdisp_rows.push(group_rich(tr("新建虚拟显示器", "Create Virtual Display"), None, Some("plus.rectangle"), choices));
-        } else if !s.mac {
-            // As the Windows viewer: say so, and offer to install it there (toolbar.rs, InstallDriver).
-            vdisp_rows.push(Row::Note(
-                match s.driver {
-                    VDRIVER_INSTALLING => tr("对方正在安装虚拟屏驱动…", "Installing the virtual display driver…"),
-                    VDRIVER_FAILED => tr("虚拟屏驱动安装失败", "Virtual display driver install failed"),
-                    _ => tr("对方未安装虚拟屏驱动", "Virtual display driver not installed"),
+            VdispSectionAction::Create { at_limit: false, enabled: true } => {
+                let f = s.follow;
+                let mut choices = vec![opt_rich(
+                    tr("跟随本机屏幕", "Match This Display"),
+                    Some(format!("{}×{} · {} Hz", f.width, f.height, f.hz)),
+                    Some("laptopcomputer"),
+                    Action::Create(f, true),
+                    false,
+                    true,
+                )];
+                choices.push(Row::Separator);
+                for &(w, h) in viewer_menu::VDISP_RES_PRESETS {
+                    let mut hz = viewer_menu::VDISP_HZ_PRESETS.to_vec();
+                    if !hz.contains(&f.hz) && (60..=240).contains(&f.hz) {
+                        hz.push(f.hz);
+                        hz.sort_unstable();
+                    }
+                    choices.push(group(
+                        format!("{w}×{h}"),
+                        hz.into_iter().map(|hz| {
+                            opt(
+                                format!("{hz} Hz"),
+                                Action::Create(VdisplaySpec { width: w, height: h, hz, dpi_percent: f.dpi_percent }, false),
+                                false,
+                                true,
+                            )
+                        }),
+                    ));
                 }
-                .into(),
-            ));
-            if s.driver != VDRIVER_INSTALLING {
-                let title = if s.driver == VDRIVER_FAILED {
+                choices.push(Row::Separator);
+                choices.push(opt(tr("自定义…", "Custom…"), Action::CustomVdisplay, false, true));
+                vdisp_rows.push(group_rich(tr("新建虚拟显示器", "Create Virtual Display"), None, Some("plus.rectangle"), choices));
+            }
+            VdispSectionAction::Installing => {
+                vdisp_rows.push(Row::Note(tr("对方正在安装虚拟屏驱动…", "Installing the virtual display driver…").into()));
+            }
+            VdispSectionAction::InstallDriver { retry, enabled: true } => {
+                vdisp_rows.push(Row::Note(if retry {
+                    tr("虚拟屏驱动安装失败", "Virtual display driver install failed")
+                } else {
+                    tr("对方未安装虚拟屏驱动", "Virtual display driver not installed")
+                }.into()));
+                let title = if retry {
                     tr("重试安装", "Retry Install")
                 } else {
                     tr("安装虚拟屏驱动", "Install Virtual Display Driver")
                 };
                 vdisp_rows.push(opt_rich(title, None, Some("arrow.down.circle"), Action::InstallDriver, false, true));
             }
-        } else if s.driver == VDRIVER_FAILED {
-            vdisp_rows.push(Row::Note(tr("对方 Mac 虚拟屏不可用", "Virtual displays unavailable on this Mac").into()));
+            VdispSectionAction::Unavailable(msg) => {
+                vdisp_rows.push(Row::Note(msg.into()));
+            }
+            VdispSectionAction::Create { .. } | VdispSectionAction::InstallDriver { .. } | VdispSectionAction::Hidden => {}
         }
-        if s.driver == VDRIVER_INSTALLED {
-            let mem_enabled = s.vdisp_mem_supported || s.remember_vdisplays;
-            let mem_sub = if !s.vdisp_mem_supported {
-                Some(tr("对方未确认支持", "Host support unconfirmed").into())
-            } else if s.remember_vdisplays && s.remembered_vdisplay_count > 0 {
-                let n = s.remembered_vdisplay_count;
-                Some(tr("已记住 {n} 块", "{n} saved").replace("{n}", &n.to_string()))
-            } else {
-                None
-            };
+        if restore.visible {
             vdisp_rows.push(opt_rich(
                 tr("恢复虚拟屏", "Restore Virtual Displays"),
-                mem_sub,
+                restore.subtitle,
                 Some("clock.arrow.circlepath"),
                 Action::RememberVdisplays,
-                s.remember_vdisplays,
-                mem_enabled,
+                restore.checked,
+                !restore.disabled,
             ));
         }
         if !closes.is_empty() {
@@ -530,21 +410,6 @@ pub(super) fn displays(s: &DisplayState<'_>) -> Vec<Row> {
         rows.push(Row::Pull);
     }
     rows
-}
-
-pub(super) fn monitor_label(displays: &[MonitorDesc], index: usize) -> String {
-    let Some(m) = displays.get(index) else { return String::new() };
-    if m.is_virtual {
-        let n = if m.slot > 0 {
-            m.slot as usize
-        } else {
-            displays[..=index].iter().filter(|d| d.is_virtual).count()
-        };
-        format!("{} {n}", tr("虚拟屏", "Virtual"))
-    } else {
-        let n = displays[..=index].iter().filter(|d| !d.is_virtual).count();
-        format!("{} {n}", if m.primary { tr("主屏", "Primary") } else { tr("屏幕", "Display") })
-    }
 }
 
 pub(super) fn pull(current: usize, displays: &[MonitorDesc], list: &[WindowDesc], revision: u64) -> Vec<Row> {
@@ -569,7 +434,7 @@ pub(super) fn pull(current: usize, displays: &[MonitorDesc], list: &[WindowDesc]
             } else {
                 title.to_owned()
             };
-            let src = monitor_label(displays, usize::from(w.monitor));
+            let src = viewer_menu::monitor_label(displays, usize::from(w.monitor));
             let label = if src.is_empty() { body } else { format!("{body} ({src})") };
             opt(label, Action::Move(w.hwnd, to.id.clone(), revision), false, true)
         })
@@ -579,6 +444,7 @@ pub(super) fn pull(current: usize, displays: &[MonitorDesc], list: &[WindowDesc]
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::proto::{VDRIVER_FAILED, VDRIVER_INSTALLED, VDRIVER_INSTALLING, VDRIVER_NOT_INSTALLED};
 
     fn has(rows: &[Row], f: &impl Fn(&Action, bool, bool) -> bool) -> bool {
         rows.iter().any(|r| match r {
@@ -586,75 +452,6 @@ mod tests {
             Row::Group { children, .. } => has(children, f),
             _ => false,
         })
-    }
-
-    #[test]
-    fn privacy_status_disables_pending_or_unavailable_actions() {
-        let ready = PrivacyState {
-            input: true,
-            allowed: true,
-            pending: None,
-            on: false,
-            mac: false,
-            driver: VDRIVER_INSTALLED,
-        };
-        for pending in [Some(true), Some(false)] {
-            assert!(!privacy_status(PrivacyState { pending, ..ready }).enabled);
-        }
-        for s in [PrivacyState { input: false, ..ready }, PrivacyState { allowed: false, ..ready }] {
-            let status = privacy_status(s);
-            assert!(!status.enabled && status.install.is_none());
-        }
-        let status = privacy_status(ready);
-        assert!(status.enabled && status.install.is_none());
-        // Default Windows black-screen overlay works even without the virtual display driver.
-        let missing = PrivacyState { driver: crate::proto::VDRIVER_NOT_INSTALLED, ..ready };
-        let status = privacy_status(missing);
-        assert!(status.enabled && status.install.is_none());
-        assert!(privacy_status(PrivacyState { driver: VDRIVER_FAILED, ..ready }).install.is_none());
-        assert!(privacy_status(PrivacyState { driver: VDRIVER_INSTALLING, ..ready }).install.is_none());
-        // Turning it off never needs the driver; a Mac host never does.
-        assert!(privacy_status(PrivacyState { on: true, ..missing }).enabled);
-        let mac = privacy_status(PrivacyState { mac: true, ..missing });
-        assert!(mac.enabled && mac.install.is_none());
-    }
-
-    #[test]
-    fn privacy_mode_tracks_active_state_and_locks_while_on() {
-        let off_overlay = PrivacyModeState {
-            mac: false,
-            linux: false,
-            input: true,
-            allowed: true,
-            pending: false,
-            on: false,
-            physical: false,
-            overlay_pref: true,
-        };
-        let m = privacy_mode(off_overlay);
-        assert!(m.visible && m.enabled && m.physical_enabled && m.overlay_selected);
-        assert!(!m.header.contains("·"));
-
-        let off_phys = privacy_mode(PrivacyModeState { overlay_pref: false, ..off_overlay });
-        assert!(off_phys.visible && off_phys.enabled && off_phys.physical_enabled && !off_phys.overlay_selected);
-
-        // Linux host keeps switcher visible, forces overlay selected, and disables physical mode.
-        let linux_host = privacy_mode(PrivacyModeState { linux: true, overlay_pref: false, ..off_overlay });
-        assert!(linux_host.visible && linux_host.enabled && !linux_host.physical_enabled && linux_host.overlay_selected);
-
-        // When ON, reflects actual host privacy_physical and disables switching.
-        let on_phys = privacy_mode(PrivacyModeState { on: true, physical: true, overlay_pref: true, ..off_overlay });
-        assert!(on_phys.visible && !on_phys.enabled && !on_phys.physical_enabled && !on_phys.overlay_selected);
-        assert!(on_phys.header.contains("·"));
-
-        let on_overlay = privacy_mode(PrivacyModeState { on: true, physical: false, overlay_pref: false, ..off_overlay });
-        assert!(on_overlay.visible && !on_overlay.enabled && !on_overlay.physical_enabled && on_overlay.overlay_selected);
-
-        // Pending or read-only disables switching; Mac host hides the switcher.
-        assert!(!privacy_mode(PrivacyModeState { pending: true, ..off_overlay }).enabled);
-        assert!(!privacy_mode(PrivacyModeState { input: false, ..off_overlay }).enabled);
-        let mac = privacy_mode(PrivacyModeState { mac: true, ..off_overlay });
-        assert!(!mac.visible && !mac.enabled && !mac.physical_enabled);
     }
 
     #[test]
@@ -667,6 +464,10 @@ mod tests {
         let yes = picture(c, true, true, None);
         assert!(has(&yes, &|a, _, _| matches!(a, Action::Sharp(true))));
         assert!(has(&yes, &|a, _, _| matches!(a, Action::Relay(true))));
+        let live = Some(((1920, 1080), Streaming { fps: 60, max_kbps: 20_000, yuv444: true, can444: true, ..Default::default() }));
+        let live_rows = picture(Choice { sharp: false, ..c }, true, false, live);
+        assert!(has(&live_rows, &|a, on, _| matches!(a, Action::Sharp(true)) && !on));
+        assert!(live_rows.iter().any(|r| matches!(r, Row::Note(s) if *s == viewer_menu::picture_footer(live))));
     }
 
     #[test]
@@ -680,7 +481,7 @@ mod tests {
             ..Default::default()
         }];
         let mut s = DisplayState {
-            mac: false,
+            host: HostOs::Windows,
             input: true,
             current: 0,
             list: &list,
@@ -713,7 +514,7 @@ mod tests {
             dpi_two_step: true,
             ..Default::default()
         }];
-        s.mac = true;
+        s.host = HostOs::Mac;
         s.list = &mac_virt;
         let mac_rows = displays(&s);
         assert!(has(&mac_rows, &|a, _, enabled| matches!(a, Action::Dpi(_, 100)) && enabled));
@@ -721,7 +522,7 @@ mod tests {
         assert!(!has(&mac_rows, &|a, _, _| matches!(a, Action::Dpi(_, 125 | 150 | 175))));
         assert!(has(&mac_rows, &|a, _, enabled| matches!(a, Action::Create(..)) && enabled));
         assert!(has(&mac_rows, &|a, _, _| matches!(a, Action::Close(_))));
-        s.mac = false;
+        s.host = HostOs::Windows;
         s.list = &list;
         s.input = false;
         assert!(!has(&displays(&s), &|a, _, enabled| matches!(a, Action::Create(..) | Action::Dpi(..)) && enabled));
@@ -732,7 +533,7 @@ mod tests {
         let mut monitor = MonitorDesc { id: "mirror".into(), is_virtual: true, ..Default::default() };
         monitor.dpi_min_percent = 0;
         let state = DisplayState {
-            mac: false, input: true, current: 0, list: std::slice::from_ref(&monitor),
+            host: HostOs::Windows, input: true, current: 0, list: std::slice::from_ref(&monitor),
             scale: 150, remember: true, vdisp_mem_supported: false, remember_vdisplays: false, remembered_vdisplay_count: 0,
             privacy: false, privacy_physical: false, can_switch: true,
             closing: &["mirror".to_string()].into_iter().collect(), driver: VDRIVER_INSTALLED, follow: Default::default(),
@@ -746,11 +547,11 @@ mod tests {
 
     #[test]
     fn full_virtual_display_list_has_no_create_action() {
-        let list: Vec<_> = (0..HOST_VDISPLAY_LIMIT)
+        let list: Vec<_> = (0..viewer_menu::HOST_VDISPLAY_LIMIT)
             .map(|n| MonitorDesc { id: n.to_string(), is_virtual: true, ..Default::default() })
             .collect();
         let state = DisplayState {
-            mac: false, input: true, current: 0, list: &list, scale: 0, remember: false,
+            host: HostOs::Windows, input: true, current: 0, list: &list, scale: 0, remember: false,
             vdisp_mem_supported: false, remember_vdisplays: false, remembered_vdisplay_count: 0,
             privacy: true, privacy_physical: true, can_switch: false, closing: &Default::default(),
             driver: VDRIVER_INSTALLED, follow: Default::default(),
@@ -764,7 +565,7 @@ mod tests {
     #[test]
     fn a_missing_driver_can_be_installed_from_here_unless_it_is_installing() {
         let mut state = DisplayState {
-            mac: false,
+            host: HostOs::Windows,
             input: true,
             current: 0,
             list: &[],
@@ -777,7 +578,7 @@ mod tests {
             privacy_physical: false,
             can_switch: true,
             closing: &Default::default(),
-            driver: crate::proto::VDRIVER_NOT_INSTALLED,
+            driver: VDRIVER_NOT_INSTALLED,
             follow: Default::default(),
             detached: false,
             can_popout: false,
@@ -785,7 +586,7 @@ mod tests {
             failed: &[],
         };
         for (driver, install) in
-            [(crate::proto::VDRIVER_NOT_INSTALLED, true), (VDRIVER_INSTALLING, false), (VDRIVER_FAILED, true)]
+            [(VDRIVER_NOT_INSTALLED, true), (VDRIVER_INSTALLING, false), (VDRIVER_FAILED, true)]
         {
             state.driver = driver;
             let rows = displays(&state);
@@ -793,18 +594,20 @@ mod tests {
             assert_eq!(has(&rows, &|a, _, enabled| *a == Action::InstallDriver && enabled), install);
             assert!(!has(&rows, &|a, _, enabled| *a != Action::InstallDriver && enabled));
         }
-        // Not for a Mac host, nor when only watching.
-        state.driver = crate::proto::VDRIVER_NOT_INSTALLED;
-        state.mac = true;
+        // Not for a Mac or Linux host, nor when only watching.
+        state.driver = VDRIVER_NOT_INSTALLED;
+        state.host = HostOs::Mac;
         assert!(!has(&displays(&state), &|a, _, _| *a == Action::InstallDriver));
-        state.mac = false;
+        state.host = HostOs::Linux;
+        assert!(!has(&displays(&state), &|a, _, _| *a == Action::InstallDriver));
+        state.host = HostOs::Windows;
         state.input = false;
         assert!(!has(&displays(&state), &|a, _, _| *a == Action::InstallDriver));
     }
 
     #[test]
     fn playback_does_not_require_host_input() {
-        let rows = sound(Default::default(), 50, 75, false, false, String::new());
+        let rows = sound(Default::default(), 50, 75, false, false, 48_000);
         assert!(rows.iter().any(|r| matches!(
             r,
             Row::Slider { kind: SliderKind::Viewer, value: 50, enabled: true, muted: false, .. }
@@ -824,7 +627,7 @@ mod tests {
         let opening = vec!["p1".to_string()];
         let failed = vec!["v1".to_string()];
         let mut s = DisplayState {
-            mac: false,
+            host: HostOs::Windows,
             input: true,
             current: 0,
             list: &list,
