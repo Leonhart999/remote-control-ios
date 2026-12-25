@@ -645,9 +645,95 @@ pub(crate) fn should_change(current: u32, wanted: u32, since_last: Duration, exp
     since_last >= Duration::from_secs(2) && diff * 100 > cur * 25
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RateAction {
+    Keep,
+    Rebuild(u32),
+    RebuildCapped { top: u32, room: u32, rate: u32 },
+    SetBitrate(u32),
+}
+
+/// Decide how to apply `wanted` bitrate for the current encoder without resetting
+/// `last_change` on a capped no-op (e.g. QSV already at `max_bitrate()`, waiting
+/// for the 2 s rebuild threshold).
+pub(crate) fn plan_rate_action(
+    current: u32,
+    wanted: u32,
+    max_bitrate: Option<u32>,
+    enc_max_bps: u32,
+    since_last: Duration,
+    expensive: bool,
+    dies: bool,
+) -> RateAction {
+    if !should_change(current, wanted, since_last, expensive) {
+        return RateAction::Keep;
+    }
+    if dies {
+        return RateAction::Rebuild(wanted);
+    }
+    if let Some(top) = max_bitrate
+        && wanted > top
+    {
+        if should_change(top, wanted, since_last, true) {
+            let room = (wanted as u64 * 2).min(enc_max_bps as u64) as u32;
+            return RateAction::RebuildCapped { top, room, rate: wanted };
+        }
+        if current < top && should_change(current, top, since_last, expensive) {
+            return RateAction::SetBitrate(top);
+        }
+        return RateAction::Keep;
+    }
+    RateAction::SetBitrate(wanted)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capped_encoder_rebuilds_under_continuous_frames_without_timer_starvation() {
+        let mut current = 5_000_000u32;
+        let top = 5_000_000u32;
+        let enc_max_bps = 40_000_000u32;
+        let wanted = 10_000_000u32;
+        let last_change_ms = 0u64;
+        let mut rebuilt = None;
+
+        // Simulate continuous 60 fps frames for 3 seconds: before 2 s the capped
+        // encoder must return Keep so `last_change` is not starved, then rebuild at 2 s.
+        for frame in 1..=180u64 {
+            let now_ms = frame * 16;
+            let since = Duration::from_millis(now_ms - last_change_ms);
+            match plan_rate_action(current, wanted, Some(top), enc_max_bps, since, false, false) {
+                RateAction::Keep => {}
+                RateAction::RebuildCapped { top: t, room, rate } => {
+                    assert_eq!(t, top);
+                    assert_eq!(room, 20_000_000);
+                    assert_eq!(rate, wanted);
+                    rebuilt = Some(now_ms);
+                    break;
+                }
+                other => panic!("unexpected action at {now_ms} ms: {other:?}"),
+            }
+        }
+        assert!(matches!(rebuilt, Some(ms) if (2_000..=2_050).contains(&ms)), "rebuilt={rebuilt:?}");
+
+        // Starting below the cap climbs to `top` in place first, then rebuilds 2 s later.
+        current = 2_000_000;
+        assert_eq!(
+            plan_rate_action(current, wanted, Some(top), enc_max_bps, Duration::from_millis(300), false, false),
+            RateAction::SetBitrate(top),
+        );
+        current = top;
+        assert_eq!(
+            plan_rate_action(current, wanted, Some(top), enc_max_bps, Duration::from_millis(1_900), false, false),
+            RateAction::Keep,
+        );
+        assert_eq!(
+            plan_rate_action(current, wanted, Some(top), enc_max_bps, Duration::from_millis(2_000), false, false),
+            RateAction::RebuildCapped { top, room: 20_000_000, rate: wanted },
+        );
+    }
 
     #[test]
     fn software_fallback_caps_size_and_fps() {

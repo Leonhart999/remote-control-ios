@@ -66,10 +66,12 @@ use crate::{
 pub use crate::pipeline_core::{PipeConfig, PipeShared, encode_size, picture_size};
 pub(crate) use crate::pipeline_core::{CaptureFailed, ExactCaptureUnavailable, effective_pace_fps};
 use crate::pipeline_core::{
-    AutoSize, ENCODE_TIMEOUT, Next, Pace, REFINE, REFINE_FLAT_RUN, REFINE_IDLE, REFINE_SW, cap_software_stream,
-    capture_wait, log_refined, normalize_quality_orientation, refine_done, refine_flat, refine_tiny_run, should_change,
-    stream_bps, stream_fps,
+    AutoSize, ENCODE_TIMEOUT, Next, Pace, REFINE, REFINE_FLAT_RUN, REFINE_IDLE, REFINE_SW, RateAction,
+    cap_software_stream, capture_wait, log_refined, normalize_quality_orientation, plan_rate_action, refine_done,
+    refine_flat, refine_tiny_run, stream_bps, stream_fps,
 };
+#[cfg(test)]
+use crate::pipeline_core::should_change;
 
 /// HEVC encoders built before H.264 takes over for the session.
 const HEVC_TRIES: u32 = 2;
@@ -2082,44 +2084,56 @@ fn stream(
                 quirks.rekeys = true;
                 quirks.remember_rate(rate_adapter, &enc);
                 last_change = Instant::now();
-            } else if should_change(enc.bitrate, rate, last_change.elapsed(), expensive) {
-                if quirks.dies {
-                    // A new encoder starts with a key frame, like a change on an
-                    // encoder that rekeys anyway.
-                    enc = picture_result!(bridge.rebuild_encoder(gpu, w, h, fps, &cfg, quirks, rate, yuv444));
-                    if enc.preferred_input_size().unwrap_or((w, h)) != (pic_w, pic_h) { return Ok(Next::Picture); }
-                    announce_444 = yuv444;
-                    no_output_since = None;
-                    inflight = None;
-                } else if let Some(top) =
-                    enc.max_bitrate().filter(|&top| rate > top && should_change(top, rate, last_change.elapsed(), true))
-                {
-                    // QSV goes no higher than the rate it was made with, and one
-                    // made mid-session starts at the link's rate then (see above):
-                    // once the link carries more, only a new encoder can follow.
-                    // It starts with a key frame, so only for a clearly higher
-                    // rate. Room for twice the rate, so a climbing rate needs few of them.
-                    let room = (rate as u64 * 2).min(enc_max_bps as u64) as u32;
-                    log!("encoder tops out at {:.1} Mbps, the rate is {:.1}: new encoder for up to {:.1}", top as f64 / 1e6, rate as f64 / 1e6, room as f64 / 1e6);
-                    enc = picture_result!(bridge.rebuild_encoder(gpu, w, h, fps, &cfg, quirks, room, yuv444));
-                    announce_444 = yuv444;
-                    if room > rate {
-                        enc.set_bitrate(rate);
+            } else {
+                match plan_rate_action(
+                    enc.bitrate,
+                    rate,
+                    enc.max_bitrate(),
+                    enc_max_bps,
+                    last_change.elapsed(),
+                    expensive,
+                    quirks.dies,
+                ) {
+                    RateAction::Keep => {}
+                    RateAction::Rebuild(target) => {
+                        // A new encoder starts with a key frame, like a change on an
+                        // encoder that rekeys anyway.
+                        enc = picture_result!(bridge.rebuild_encoder(gpu, w, h, fps, &cfg, quirks, target, yuv444));
+                        if enc.preferred_input_size().unwrap_or((w, h)) != (pic_w, pic_h) { return Ok(Next::Picture); }
+                        announce_444 = yuv444;
+                        no_output_since = None;
+                        inflight = None;
+                        last_change = Instant::now();
                     }
-                    no_output_since = None;
-                    inflight = None;
-                    changed_at = None;
-                    if enc.preferred_input_size().unwrap_or((w, h)) != (pic_w, pic_h) {
-                        return Ok(Next::Picture);
+                    RateAction::RebuildCapped { top, room, rate } => {
+                        // QSV goes no higher than the rate it was made with, and one
+                        // made mid-session starts at the link's rate then (see above):
+                        // once the link carries more, only a new encoder can follow.
+                        // It starts with a key frame, so only for a clearly higher
+                        // rate. Room for twice the rate, so a climbing rate needs few of them.
+                        log!("encoder tops out at {:.1} Mbps, the rate is {:.1}: new encoder for up to {:.1}", top as f64 / 1e6, rate as f64 / 1e6, room as f64 / 1e6);
+                        enc = picture_result!(bridge.rebuild_encoder(gpu, w, h, fps, &cfg, quirks, room, yuv444));
+                        announce_444 = yuv444;
+                        if room > rate {
+                            enc.set_bitrate(rate);
+                        }
+                        no_output_since = None;
+                        inflight = None;
+                        changed_at = None;
+                        last_change = Instant::now();
+                        if enc.preferred_input_size().unwrap_or((w, h)) != (pic_w, pic_h) {
+                            return Ok(Next::Picture);
+                        }
                     }
-                } else {
-                    let prev = enc.bitrate;
-                    enc.set_bitrate(rate);
-                    if enc.bitrate != prev {
-                        changed_at = Some(Instant::now());
+                    RateAction::SetBitrate(target) => {
+                        let prev = enc.bitrate;
+                        enc.set_bitrate(target);
+                        if enc.bitrate != prev {
+                            changed_at = Some(Instant::now());
+                        }
+                        last_change = Instant::now();
                     }
                 }
-                last_change = Instant::now();
             }
             let t_enc = Instant::now();
             let enc_start_qpc = qpc();
