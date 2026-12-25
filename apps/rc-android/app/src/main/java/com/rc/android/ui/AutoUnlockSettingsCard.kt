@@ -39,10 +39,14 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -68,14 +72,15 @@ private val NoFontPadding = PlatformTextStyle(includeFontPadding = false)
 
 @Composable
 fun AutoUnlockExpandedContent(
-    devices: List<DeviceItem>,
+    devicesFlow: StateFlow<List<DeviceItem>>,
     vaultMeta: Map<String, UnlockVaultMeta>,
     en: Boolean,
-    onSave: (hostId: String, secret: String, isPin: Boolean, auto: Boolean) -> Boolean,
+    onSave: (hostId: String, secret: String, isPin: Boolean, auto: Boolean, onResult: (Boolean) -> Unit) -> Boolean,
     onSetAuto: (hostId: String, auto: Boolean) -> Unit,
     onClear: (hostId: String) -> Unit,
 ) {
     val c = RcThemeColors.current
+    val devices by devicesFlow.collectAsState()
     val targetDevices = remember(devices) {
         devices.filter { it.remembered && it.form != "phone" && it.form != "tablet" }
     }
@@ -127,7 +132,9 @@ fun AutoUnlockExpandedContent(
             existingMeta = vaultMeta[activeDevice.id],
             en = en,
             onDismiss = { sheetDeviceId = null },
-            onSave = { secret, isPin, auto -> onSave(activeDevice.id, secret, isPin, auto) },
+            onSave = { secret, isPin, auto, onResult ->
+                onSave(activeDevice.id, secret, isPin, auto, onResult)
+            },
             onClear = { onClear(activeDevice.id) },
         )
     }
@@ -215,18 +222,25 @@ private fun AutoUnlockCredentialSheet(
     existingMeta: UnlockVaultMeta?,
     en: Boolean,
     onDismiss: () -> Unit,
-    onSave: (secret: String, isPin: Boolean, auto: Boolean) -> Boolean,
+    onSave: (secret: String, isPin: Boolean, auto: Boolean, onResult: (Boolean) -> Unit) -> Boolean,
     onClear: () -> Unit,
 ) {
     val c = RcThemeColors.current
     val focusManager = LocalFocusManager.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val scope = rememberCoroutineScope()
+    val dismissAnimated: () -> Unit = {
+        scope.launch { sheetState.hide() }.invokeOnCompletion {
+            if (!sheetState.isVisible) onDismiss()
+        }
+    }
 
     var secretInput by remember(device.id) { mutableStateOf("") }
     var showSecret by remember(device.id) { mutableStateOf(false) }
     var isPinInput by remember(device.id) { mutableStateOf(existingMeta?.isPin ?: true) }
     var autoInput by remember(device.id) { mutableStateOf(existingMeta?.auto ?: true) }
     var inputFocused by remember(device.id) { mutableStateOf(false) }
+    var saving by remember(device.id) { mutableStateOf(false) }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -278,7 +292,7 @@ private fun AutoUnlockCredentialSheet(
                         .size(30.dp)
                         .clip(CircleShape)
                         .background(c.bgField)
-                        .liquidPress(pressedScale = 0.9f, onClick = onDismiss),
+                        .liquidPress(pressedScale = 0.9f, onClick = dismissAnimated),
                     contentAlignment = Alignment.Center,
                 ) {
                     Icon(
@@ -414,21 +428,23 @@ private fun AutoUnlockCredentialSheet(
                         onClick = {
                             focusManager.clearFocus()
                             onClear()
-                            onDismiss()
+                            dismissAnimated()
                         },
                     )
                 }
                 Spacer(Modifier.weight(1f))
                 LiquidRowPillButton(
-                    text = if (en) "Save" else "保存",
+                    text = if (saving) (if (en) "Saving…" else "保存中…") else (if (en) "Save" else "保存"),
                     style = PillButtonStyle.Primary,
-                    enabled = secretInput.isNotEmpty(),
+                    enabled = secretInput.isNotEmpty() && !saving,
                     onClick = {
                         focusManager.clearFocus()
-                        val ok = onSave(secretInput, isPinInput, autoInput)
-                        if (ok) {
-                            onDismiss()
+                        saving = true
+                        val accepted = onSave(secretInput, isPinInput, autoInput) { saved ->
+                            saving = false
+                            if (saved) dismissAnimated()
                         }
+                        if (!accepted) saving = false
                     },
                 )
             }

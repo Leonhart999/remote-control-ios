@@ -21,18 +21,15 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.systemGestureExclusion
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -58,7 +55,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.CompositingStrategy
@@ -66,6 +67,7 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.path
@@ -78,7 +80,6 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.PlatformTextStyle
@@ -108,12 +109,68 @@ internal enum class CapsuleShape(val key: String) {
     }
 }
 
+internal enum class CapsuleSize(val key: String, val scale: Float) {
+    Small("sm", 1.0f),
+    Medium("md", 1.18f),
+    Large("lg", 1.36f),
+    ;
+
+    companion object {
+        fun fromKey(key: String?): CapsuleSize =
+            entries.firstOrNull { it.key == key } ?: Medium
+    }
+}
+
 private enum class CapsuleSnapEdge { Left, Right, Top, Bottom }
 
 private val capsuleRound = RoundedCornerShape(999.dp)
 private val guideGlassH = Brush.horizontalGradient(listOf(Color(0x28FFFFFF), Color(0x70FFFFFF), Color(0x28FFFFFF)))
 private val guideGlassV = Brush.verticalGradient(listOf(Color(0x28FFFFFF), Color(0x70FFFFFF), Color(0x28FFFFFF)))
-private val dragGlassRim = Brush.verticalGradient(listOf(Color(0xA6FFFFFF), Color(0x40FFFFFF)))
+private val dragGlassRim = Brush.verticalGradient(listOf(Color(0x7AFFFFFF), Color(0x2EFFFFFF)))
+private val capsuleDimmedRimColor = Color(0x22FFFFFF)
+private val capsuleSpecularRim = Brush.linearGradient(
+    0.00f to Color(0x66FFFFFF),
+    0.34f to Color(0x20FFFFFF),
+    0.64f to Color(0x0FFFFFFF),
+    1.00f to Color(0x3DFFFFFF),
+)
+private val capsuleTopSheen = Brush.verticalGradient(
+    0.00f to Color(0x1FFFFFFF),
+    0.34f to Color(0x08FFFFFF),
+    0.56f to Color.Transparent,
+    1.00f to Color(0x10FFFFFF),
+)
+private val capsuleInnerMeniscus = Brush.verticalGradient(
+    0.00f to Color(0x33FFFFFF),
+    0.22f to Color.Transparent,
+    0.78f to Color.Transparent,
+    1.00f to Color(0x14FFFFFF),
+)
+// Unified dark obsidian frosted glass (~60% opacity) so white icons stay crisp over both light and dark screens.
+private val CapsuleAirTop = Color(0x8F1A1E2A)
+private val CapsuleAirMid = Color(0x9E121620)
+private val CapsuleAirBot = Color(0xAB0C1018)
+private val CapsuleFallbackTop = Color(0xB81A1E2A)
+private val CapsuleFallbackMid = Color(0xC4121620)
+private val CapsuleFallbackBot = Color(0xCC0C1018)
+private val CapsuleIdleInk = Color(0xE8FFFFFF)
+private val CapsuleActiveInk = Color(0xFF66B5FF)
+private val CapsuleZoomTextInk = Color(0xFFFFFFFF)
+private val CapsuleLensFill = Brush.verticalGradient(
+    0.00f to Color(0x47FFFFFF),
+    0.55f to Color(0x26FFFFFF),
+    1.00f to Color(0x1CFFFFFF),
+)
+private val CapsuleLensAccentGlow = Brush.verticalGradient(
+    0.00f to Color(0x384DA3FF),
+    1.00f to Color(0x2B0A84FF),
+)
+private val CapsuleLensRim = Brush.linearGradient(
+    0.00f to Color(0xC2FFFFFF),
+    0.42f to Color(0x5278BCFF),
+    1.00f to Color(0x3BFFFFFF),
+)
+private val CapsuleSepColor = Color(0x3DFFFFFF)
 private val tabTop = RoundedCornerShape(bottomStart = 6.dp, bottomEnd = 6.dp)
 private val tabBottom = RoundedCornerShape(topStart = 6.dp, topEnd = 6.dp)
 private val tabLeft = RoundedCornerShape(topEnd = 6.dp, bottomEnd = 6.dp)
@@ -128,6 +185,7 @@ internal data class CapsuleLayoutState(
 internal object CapsuleLayoutStore {
     private const val PREFS = "rc_fullscreen_capsule"
     private const val KEY_EDGE_AUTO_HIDE = "edge_auto_hide_v2"
+    private const val KEY_CAPSULE_SIZE = "capsule_size_v1"
 
     fun isEdgeAutoHide(context: Context): Boolean =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -136,6 +194,17 @@ internal object CapsuleLayoutStore {
     fun setEdgeAutoHide(context: Context, enabled: Boolean) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .edit().putBoolean(KEY_EDGE_AUTO_HIDE, enabled).apply()
+    }
+
+    fun loadCapsuleSize(context: Context): CapsuleSize =
+        CapsuleSize.fromKey(
+            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .getString(KEY_CAPSULE_SIZE, null),
+        )
+
+    fun saveCapsuleSize(context: Context, size: CapsuleSize) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit().putString(KEY_CAPSULE_SIZE, size.key).apply()
     }
 
     fun load(context: Context, landscape: Boolean): CapsuleLayoutState {
@@ -203,6 +272,7 @@ internal fun FullscreenCapsuleOverlay(
     capsuleGrow: Float,
     capsuleDimmed: Boolean,
     edgeAutoHide: Boolean,
+    capsuleSize: CapsuleSize = CapsuleSize.Medium,
     menuExpanded: Boolean,
     menuPage: ControlCenterPage,
     inputBarOpen: Boolean,
@@ -259,15 +329,8 @@ internal fun FullscreenCapsuleOverlay(
     val capW = capMeasured.width.toFloat().coerceAtLeast(with(density) { 42.dp.toPx() })
     val isLandCap = capCfg.orientation == Configuration.ORIENTATION_LANDSCAPE
     val capH = capMeasured.height.toFloat().coerceAtLeast(with(density) { (if (isLandCap) 34.dp else 38.dp).toPx() })
-    val layoutDirection = LocalLayoutDirection.current
-    val leftSafePx = maxOf(
-        WindowInsets.displayCutout.getLeft(density, layoutDirection).toFloat(),
-        edgePadPx,
-    )
-    val rightSafePx = maxOf(
-        WindowInsets.displayCutout.getRight(density, layoutDirection).toFloat(),
-        edgePadPx,
-    )
+    val leftSafePx = edgePadPx
+    val rightSafePx = edgePadPx
     val maxCapX = (screenW - capW - rightSafePx).coerceAtLeast(leftSafePx)
     val maxCapY = (screenH - capH - bottomSafePx).coerceAtLeast(topSafePx)
     val baseCapX = (capState.nx * screenW - capW / 2f).coerceIn(leftSafePx, maxCapX)
@@ -594,9 +657,30 @@ internal fun FullscreenCapsuleOverlay(
             CapsuleSnapEdge.Right -> slideOutHorizontally(animationSpec = tween(120)) { it }
         }
 
+    val sz by animateFloatAsState(
+        targetValue = capsuleSize.scale,
+        animationSpec = spring(dampingRatio = 0.82f, stiffness = 420f),
+        label = "capsuleSizeScale",
+    )
+    val slotSizeDp = (26f * sz).dp
+    val icon15Dp = (15f * sz).dp
+    val icon16Dp = (16f * sz).dp
+    val backStrokeDp = (1.85f * sz).dp
+    val trackThickDp = (34f * sz).dp
+    val trackPadDp = (5f * sz).dp
+    val itemGapDp = (3f * sz).dp
+    val sepLenDp = (15f * sz).dp
+    val zoomHeightDp = (24f * sz).dp
+    val zoomFontSp = (10.5f * sz).sp
+
     val isVertPill = activeEdge == CapsuleSnapEdge.Left || activeEdge == CapsuleSnapEdge.Right
-    val hitW = if (isVertPill) 36.dp else 104.dp
-    val hitH = if (isVertPill) 104.dp else 36.dp
+    val hitLenDp = (104f * sz).coerceAtLeast(84f).dp
+    val hitW = if (isVertPill) 36.dp else hitLenDp
+    val hitH = if (isVertPill) hitLenDp else 36.dp
+    val tabThickDp = (6f * sz).dp
+    val tabLenDp = (64f * sz).dp
+    val tabCoreThickDp = (2.5f * sz).dp
+    val tabCoreLenDp = (44f * sz).dp
     val hitWPx = with(density) { hitW.toPx() }
     val hitHPx = with(density) { hitH.toPx() }
     val pillX = when (activeEdge) {
@@ -637,7 +721,7 @@ internal fun FullscreenCapsuleOverlay(
             tabDimmed = true
         }
         val tabAlpha by animateFloatAsState(
-            targetValue = if (tabDimmed) 0.65f else 0.92f,
+            targetValue = if (tabDimmed) 0.72f else 0.94f,
             animationSpec = tween(420),
             label = "edgeTabAlpha",
         )
@@ -661,28 +745,27 @@ internal fun FullscreenCapsuleOverlay(
                 },
             contentAlignment = pillAlign,
         ) {
-            // Apple iPadOS / Liquid Glass edge grabber: translucent dark-frosted glass housing
-            // with delicate specular rim and soft silver-white core hairline.
+            // Apple iPadOS / Liquid Glass edge grabber: dark frosted obsidian housing with crisp core hairline.
             Box(
                 modifier = Modifier
                     .alpha(tabAlpha)
                     .size(
-                        width = if (isVertPill) 6.dp else 64.dp,
-                        height = if (isVertPill) 64.dp else 6.dp,
+                        width = if (isVertPill) tabThickDp else tabLenDp,
+                        height = if (isVertPill) tabLenDp else tabThickDp,
                     )
                     .clip(tabShape)
-                    .background(Color(0x6E1C1C1E))
-                    .border(0.5.dp, Color(0x52FFFFFF), tabShape),
+                    .background(Color(0x99161922))
+                    .border(0.5.dp, Color(0x38FFFFFF), tabShape),
                 contentAlignment = Alignment.Center,
             ) {
                 Box(
                     modifier = Modifier
                         .size(
-                            width = if (isVertPill) 2.5.dp else 44.dp,
-                            height = if (isVertPill) 44.dp else 2.5.dp,
+                            width = if (isVertPill) tabCoreThickDp else tabCoreLenDp,
+                            height = if (isVertPill) tabCoreLenDp else tabCoreThickDp,
                         )
                         .clip(capsuleRound)
-                        .background(Color(0xCCF2F2F7)),
+                        .background(Color(0xD9F2F2F7)),
                 )
             }
         }
@@ -718,40 +801,118 @@ internal fun FullscreenCapsuleOverlay(
                     compositingStrategy = CompositingStrategy.ModulateAlpha
                 },
         ) {
-            FloatingGlass(
-                cornerRadius = 999.dp,
-                darkOverlay = true,
-                elevation = if (capDragging) 18.dp else 0.dp,
+            val videoBackdrop = LocalVideoBackdrop.current
+            val translucency = LocalGlassTranslucency.current
+            val hasLiveBackdrop = videoBackdrop != null
+            val rimEnergy by animateFloatAsState(
+                targetValue = if (!capsuleDimmed || capDragging || menuExpanded) 1f else 0f,
+                animationSpec = tween(280),
+                label = "capRimEnergy",
+            )
+            val capsuleFillBrush = remember(hasLiveBackdrop, translucency) {
+                val (top, mid, bot) = if (hasLiveBackdrop) {
+                    Triple(CapsuleAirTop, CapsuleAirMid, CapsuleAirBot)
+                } else {
+                    Triple(CapsuleFallbackTop, CapsuleFallbackMid, CapsuleFallbackBot)
+                }
+                Brush.verticalGradient(
+                    0.00f to top.withGlassTranslucency(translucency, minFactor = 0.45f),
+                    0.48f to mid.withGlassTranslucency(translucency, minFactor = 0.45f),
+                    1.00f to bot.withGlassTranslucency(translucency, minFactor = 0.45f),
+                )
+            }
+            Box(
                 modifier = Modifier
-                    .then(
-                        if (capDragging) {
-                            Modifier.border(
-                                width = 1.dp,
-                                brush = dragGlassRim,
-                                shape = capsuleRound,
-                            )
-                        } else {
-                            Modifier
-                        },
-                    ),
+                    .shadow(
+                        elevation = if (capDragging) 18.dp else 12.dp,
+                        shape = capsuleRound,
+                        ambientColor = Color(0x5C000000),
+                        spotColor = Color(0x5C000000),
+                    )
+                    .clip(capsuleRound),
             ) {
+                VideoGlassBackdropLayer(
+                    backdrop = videoBackdrop,
+                    shape = capsuleRound,
+                    blurRadiusDp = scaleGlassBlurRadius(12.dp, LocalGlassBlur.current),
+                    saturation = 2.0f,
+                    modifier = Modifier.matchParentSize(),
+                )
+                Box(
+                    modifier = Modifier
+                        .matchParentSize()
+                        .drawBehind {
+                            drawRect(brush = capsuleFillBrush)
+                            if (rimEnergy > 0.005f) {
+                                drawRect(brush = capsuleTopSheen, alpha = rimEnergy)
+                                val inset = 1.dp.toPx()
+                                val r = (size.minDimension / 2f - inset).coerceAtLeast(0f)
+                                drawRoundRect(
+                                    brush = capsuleInnerMeniscus,
+                                    topLeft = Offset(inset, inset),
+                                    size = Size(
+                                        (size.width - inset * 2f).coerceAtLeast(0f),
+                                        (size.height - inset * 2f).coerceAtLeast(0f),
+                                    ),
+                                    cornerRadius = CornerRadius(r, r),
+                                    alpha = rimEnergy,
+                                    style = Stroke(width = 1.dp.toPx()),
+                                )
+                            }
+                            val quietAlpha = (1f - rimEnergy).coerceIn(0f, 1f)
+                            if (quietAlpha > 0.005f) {
+                                val quietW = 0.65.dp.toPx()
+                                val halfW = quietW * 0.5f
+                                val r = (size.minDimension / 2f - halfW).coerceAtLeast(0f)
+                                drawRoundRect(
+                                    color = capsuleDimmedRimColor,
+                                    topLeft = Offset(halfW, halfW),
+                                    size = Size(
+                                        (size.width - quietW).coerceAtLeast(0f),
+                                        (size.height - quietW).coerceAtLeast(0f),
+                                    ),
+                                    cornerRadius = CornerRadius(r, r),
+                                    alpha = quietAlpha,
+                                    style = Stroke(width = quietW),
+                                )
+                            }
+                            if (rimEnergy > 0.005f) {
+                                val activeW = 1.dp.toPx()
+                                val halfW = activeW * 0.5f
+                                val r = (size.minDimension / 2f - halfW).coerceAtLeast(0f)
+                                drawRoundRect(
+                                    brush = if (capDragging) dragGlassRim else capsuleSpecularRim,
+                                    topLeft = Offset(halfW, halfW),
+                                    size = Size(
+                                        (size.width - activeW).coerceAtLeast(0f),
+                                        (size.height - activeW).coerceAtLeast(0f),
+                                    ),
+                                    cornerRadius = CornerRadius(r, r),
+                                    alpha = rimEnergy,
+                                    style = Stroke(width = activeW),
+                                )
+                            }
+                        },
+                )
+
                 val sep: @Composable () -> Unit = {
                     if (isVertCap) {
                         Box(
                             modifier = Modifier
-                                .padding(vertical = 2.dp)
-                                .width(16.dp)
-                                .height(0.75.dp)
-                                .background(Color(0x2EFFFFFF)),
+                                .padding(vertical = 1.dp)
+                                .width(sepLenDp)
+                                .height(0.5.dp)
+                                .background(CapsuleSepColor),
                         )
                     } else {
-                        CapsuleDivider()
+                        CapsuleDivider(length = sepLenDp)
                     }
                 }
 
                 val capsuleButtons: @Composable () -> Unit = {
                     CapsuleItem(
                         g = capsuleGrow,
+                        slotSize = slotSizeDp,
                         compact = isLandCap,
                         vertical = isVertCap,
                         contentDescription = s.back,
@@ -760,7 +921,7 @@ internal fun FullscreenCapsuleOverlay(
                             onReturnToHub()
                         },
                     ) {
-                        BackArrowIcon(tint = Color.White, size = (if (isLandCap) 16.dp else 18.dp), strokeWidth = 1.85.dp)
+                        BackArrowIcon(tint = CapsuleIdleInk, size = icon15Dp, strokeWidth = backStrokeDp)
                     }
 
                     sep()
@@ -768,9 +929,11 @@ internal fun FullscreenCapsuleOverlay(
                     val isTrackpad = state.touchMode == TouchMode.Trackpad
                     CapsuleItem(
                         g = capsuleGrow,
+                        slotSize = slotSizeDp,
                         compact = isLandCap,
                         vertical = isVertCap,
                         contentDescription = if (s.isEn) "Switch touch mode" else "切换触控模式",
+                        active = !isTrackpad,
                         onClick = {
                             onTouchCapsule()
                             val next = if (isTrackpad) TouchMode.Direct else TouchMode.Trackpad
@@ -797,30 +960,31 @@ internal fun FullscreenCapsuleOverlay(
                         Icon(
                             imageVector = if (isTrackpad) Icons.Rounded.Mouse else Icons.Rounded.TouchApp,
                             contentDescription = null,
-                            tint = Color.White,
-                            modifier = Modifier.size(if (isLandCap) 17.5.dp else 19.5.dp),
+                            tint = if (!isTrackpad) CapsuleActiveInk else CapsuleIdleInk,
+                            modifier = Modifier.size(icon16Dp),
                         )
                     }
 
                     if (zoomScale > 1.02f) {
                         Box(
                             modifier = Modifier
-                                .padding(horizontal = 2.dp, vertical = if (isVertCap) 2.dp else 0.dp)
-                                .height(if (isLandCap) 28.dp else 34.dp)
+                                .height(zoomHeightDp)
                                 .clip(capsuleRound)
-                                .background(RcInk.accent)
+                                .background(CapsuleLensFill)
+                                .background(CapsuleLensAccentGlow)
+                                .border(0.9.dp, CapsuleLensRim, capsuleRound)
                                 .semantics { contentDescription = if (s.isEn) "Reset zoom" else "恢复全屏" }
                                 .liquidPress(pressedScale = 0.9f) {
                                     onTouchCapsule()
                                     onResetZoom()
                                 }
-                                .padding(horizontal = if (isVertCap) 6.dp else 9.dp),
+                                .padding(horizontal = ((if (isVertCap) 4f else 7f) * sz).dp),
                             contentAlignment = Alignment.Center,
                         ) {
                             Text(
                                 text = String.format(java.util.Locale.US, "%.1f×", zoomScale),
-                                color = RcInk.onAccent,
-                                fontSize = if (isLandCap) 11.5.sp else 12.sp,
+                                color = CapsuleZoomTextInk,
+                                fontSize = zoomFontSp,
                                 fontWeight = FontWeight.Bold,
                                 style = TextStyle(
                                     fontFeatureSettings = "tnum",
@@ -840,6 +1004,7 @@ internal fun FullscreenCapsuleOverlay(
 
                     CapsuleItem(
                         g = capsuleGrow,
+                        slotSize = slotSizeDp,
                         compact = isLandCap,
                         vertical = isVertCap,
                         contentDescription = s.fsKeyboard,
@@ -849,29 +1014,17 @@ internal fun FullscreenCapsuleOverlay(
                             onToggleKeyboard()
                         },
                     ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(
-                                imageVector = Icons.Rounded.Keyboard,
-                                contentDescription = null,
-                                tint = if (inputBarOpen) RcInk.onAccent else Color.White,
-                                modifier = Modifier.size(if (isLandCap) 16.dp else 18.dp),
-                            )
-                            if (hasUnsentDraft && !inputBarOpen) {
-                                Box(
-                                    modifier = Modifier
-                                        .align(Alignment.TopEnd)
-                                        .offset(x = 2.dp, y = (-2).dp)
-                                        .size(5.5.dp)
-                                        .clip(CircleShape)
-                                        .background(Color(0xFFF5F5F7))
-                                        .border(0.75.dp, Color(0xCC14151A), CircleShape),
-                                )
-                            }
-                        }
+                        Icon(
+                            imageVector = Icons.Rounded.Keyboard,
+                            contentDescription = null,
+                            tint = if (inputBarOpen) CapsuleActiveInk else CapsuleIdleInk,
+                            modifier = Modifier.size(icon15Dp),
+                        )
                     }
 
                     CapsuleItem(
                         g = capsuleGrow,
+                        slotSize = slotSizeDp,
                         compact = isLandCap,
                         vertical = isVertCap,
                         contentDescription = s.rotateScreen,
@@ -883,8 +1036,8 @@ internal fun FullscreenCapsuleOverlay(
                         Icon(
                             imageVector = Icons.Rounded.ScreenRotation,
                             contentDescription = null,
-                            tint = Color.White,
-                            modifier = Modifier.size(if (isLandCap) 15.dp else 17.dp),
+                            tint = CapsuleIdleInk,
+                            modifier = Modifier.size(icon15Dp),
                         )
                     }
 
@@ -894,6 +1047,7 @@ internal fun FullscreenCapsuleOverlay(
                         menuPage != ControlCenterPage.KeyboardMouseProfiles
                     CapsuleItem(
                         g = capsuleGrow,
+                        slotSize = slotSizeDp,
                         compact = isLandCap,
                         vertical = isVertCap,
                         contentDescription = s.fsMenu,
@@ -910,8 +1064,8 @@ internal fun FullscreenCapsuleOverlay(
                         Icon(
                             imageVector = Icons.Rounded.MoreHoriz,
                             contentDescription = null,
-                            tint = if (menuBtnActive) RcInk.onAccent else Color.White,
-                            modifier = Modifier.size(16.dp),
+                            tint = if (menuBtnActive) CapsuleActiveInk else CapsuleIdleInk,
+                            modifier = Modifier.size(icon16Dp),
                         )
                     }
                 }
@@ -920,6 +1074,7 @@ internal fun FullscreenCapsuleOverlay(
                     val gpPageActive = menuExpanded && menuPage == ControlCenterPage.Gamepad
                     CapsuleItem(
                         g = capsuleGrow,
+                        slotSize = slotSizeDp,
                         compact = isLandCap,
                         vertical = isVertCap,
                         contentDescription = if (s.isEn) "Virtual Gamepad" else "虚拟手柄",
@@ -936,8 +1091,8 @@ internal fun FullscreenCapsuleOverlay(
                         Icon(
                             imageVector = Icons.Rounded.SportsEsports,
                             contentDescription = null,
-                            tint = if (gpPageActive) RcInk.onAccent else Color.White,
-                            modifier = Modifier.size(if (isLandCap) 16.dp else 18.dp),
+                            tint = if (gpPageActive) CapsuleActiveInk else CapsuleIdleInk,
+                            modifier = Modifier.size(icon15Dp),
                         )
                     }
                 }
@@ -947,6 +1102,7 @@ internal fun FullscreenCapsuleOverlay(
                         (menuPage == ControlCenterPage.KeyboardMouse || menuPage == ControlCenterPage.KeyboardMouseProfiles)
                     CapsuleItem(
                         g = capsuleGrow,
+                        slotSize = slotSizeDp,
                         compact = isLandCap,
                         vertical = isVertCap,
                         contentDescription = s.kbmStrings.capsuleKbmDesc,
@@ -963,8 +1119,8 @@ internal fun FullscreenCapsuleOverlay(
                         Icon(
                             imageVector = VirtualKbmIcon,
                             contentDescription = null,
-                            tint = if (kbmPageActive) RcInk.onAccent else Color.White,
-                            modifier = Modifier.size(if (isLandCap) 16.dp else 18.dp),
+                            tint = if (kbmPageActive) CapsuleActiveInk else CapsuleIdleInk,
+                            modifier = Modifier.size(icon15Dp),
                         )
                     }
                 }
@@ -972,9 +1128,10 @@ internal fun FullscreenCapsuleOverlay(
                 if (isVertCap) {
                     Column(
                         horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(itemGapDp),
                         modifier = Modifier
-                            .width(34.dp)
-                            .padding(vertical = 3.dp),
+                            .width(trackThickDp)
+                            .padding(vertical = trackPadDp),
                     ) {
                         if (state.virtualGamepadOpen && !state.hostMac) {
                             gamepadQuickButton()
@@ -988,9 +1145,10 @@ internal fun FullscreenCapsuleOverlay(
                 } else {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(itemGapDp),
                         modifier = Modifier
-                            .height(34.dp)
-                            .padding(horizontal = 3.dp),
+                            .height(trackThickDp)
+                            .padding(horizontal = trackPadDp),
                     ) {
                         capsuleButtons()
                         if (state.virtualGamepadOpen && !state.hostMac) {
@@ -1008,12 +1166,13 @@ internal fun FullscreenCapsuleOverlay(
 }
 
 /**
- * One tappable slot on the fullscreen capsule. `g` (0 idle → 1 touched) grows it slightly.
- * `active` gives it a soft accent tint (or a neutral one for the `⋯` menu).
+ * One tappable circular slot on the fullscreen capsule.
+ * Active state uses a crisp cool-white / ice-blue Liquid Lens highlight strictly centered on the icon.
  */
 @Composable
 private fun CapsuleItem(
     g: Float,
+    slotSize: Dp = 26.dp,
     contentDescription: String,
     compact: Boolean = false,
     vertical: Boolean = false,
@@ -1023,32 +1182,30 @@ private fun CapsuleItem(
     onClick: () -> Unit,
     content: @Composable () -> Unit,
 ) {
-    val bg by animateColorAsState(
-        targetValue = when {
-            !active -> Color.Transparent
-            neutralActive -> Color(0x29FFFFFF)
-            else -> RcInk.accent
-        },
-        animationSpec = tween(160),
-        label = "capsuleItemBg",
+    val lensAlpha by animateFloatAsState(
+        targetValue = if (active) 1f else 0f,
+        animationSpec = tween(180),
+        label = "capsuleItemLensAlpha",
     )
-    val itemCross = (26f + 2f * g).dp
-    val itemMain = (30f + 2f * g).dp
     Box(
         modifier = Modifier
-            .then(
-                if (vertical) {
-                    Modifier
-                        .width(itemCross)
-                        .heightIn(min = itemMain)
-                } else {
-                    Modifier
-                        .height(itemCross)
-                        .widthIn(min = itemMain)
-                },
-            )
-            .clip(capsuleRound)
-            .background(bg)
+            .size(slotSize)
+            .clip(CircleShape)
+            .drawBehind {
+                if (lensAlpha <= 0.005f) return@drawBehind
+                val a = if (neutralActive) lensAlpha * 0.55f else lensAlpha
+                drawCircle(brush = CapsuleLensFill, alpha = a)
+                if (!neutralActive) {
+                    drawCircle(brush = CapsuleLensAccentGlow, alpha = a)
+                }
+                val strokePx = 0.9.dp.toPx()
+                drawCircle(
+                    brush = CapsuleLensRim,
+                    radius = (size.minDimension / 2f - strokePx * 0.5f).coerceAtLeast(0f),
+                    alpha = a,
+                    style = Stroke(width = strokePx),
+                )
+            }
             .semantics { this.contentDescription = contentDescription }
             .liquidPress(pressedScale = 0.9f, onClick = onClick)
             .padding(horizontal = horizontalPadding),
@@ -1059,13 +1216,13 @@ private fun CapsuleItem(
 }
 
 @Composable
-private fun CapsuleDivider() {
+private fun CapsuleDivider(length: Dp = 15.dp) {
     Box(
         modifier = Modifier
-            .padding(horizontal = 2.dp)
-            .width(0.75.dp)
-            .height(16.dp)
-            .background(Color(0x2EFFFFFF)),
+            .padding(horizontal = 1.dp)
+            .width(0.5.dp)
+            .height(length)
+            .background(CapsuleSepColor),
     )
 }
 

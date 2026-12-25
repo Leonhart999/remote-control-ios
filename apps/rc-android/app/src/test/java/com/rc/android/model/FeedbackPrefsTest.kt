@@ -11,17 +11,17 @@ class FeedbackPrefsTest {
         val prefs = FeedbackPrefs()
         assertTrue(prefs.trackpadRipple)
         assertTrue(prefs.trackpadHoldRing)
-        assertEquals(HapticLevel.MEDIUM, prefs.trackpadHaptic)
+        assertEquals(HapticLevel.LIGHT, prefs.trackpadHaptic)
         assertTrue(prefs.directRipple)
         assertTrue(prefs.directHoldRing)
-        assertEquals(HapticLevel.MEDIUM, prefs.directHaptic)
-        assertEquals(HapticLevel.MEDIUM, prefs.nativeTouchHaptic)
-        assertEquals(HapticLevel.MEDIUM, prefs.keyboardWheelHaptic)
-        assertEquals(HapticLevel.MEDIUM, prefs.uiHaptic)
+        assertEquals(HapticLevel.LIGHT, prefs.directHaptic)
+        assertEquals(HapticLevel.LIGHT, prefs.nativeTouchHaptic)
+        assertEquals(HapticLevel.LIGHT, prefs.keyboardWheelHaptic)
+        assertEquals(HapticLevel.LIGHT, prefs.uiHaptic)
         assertTrue(prefs.showScrollWheel)
         assertTrue(prefs.showPanWheel)
         assertTrue(prefs.threeFingerAutoIme)
-        assertFalse(prefs.tapTextAutoIme)
+        assertTrue(prefs.tapTextAutoIme)
         assertFalse(prefs.hasHoldCueWarning())
     }
 
@@ -39,8 +39,8 @@ class FeedbackPrefsTest {
         assertEquals(HapticLevel.LIGHT, HapticLevel.fromPref("light"))
         assertEquals(HapticLevel.MEDIUM, HapticLevel.fromPref("medium"))
         assertEquals(HapticLevel.STRONG, HapticLevel.fromPref("strong"))
-        assertEquals(HapticLevel.MEDIUM, HapticLevel.fromPref(null))
-        assertEquals(HapticLevel.MEDIUM, HapticLevel.fromPref("unexpected"))
+        assertEquals(HapticLevel.LIGHT, HapticLevel.fromPref(null))
+        assertEquals(HapticLevel.LIGHT, HapticLevel.fromPref("unexpected"))
     }
 
     @Test
@@ -58,7 +58,7 @@ class FeedbackPrefsTest {
             showScrollWheel = false,
             showPanWheel = false,
             threeFingerAutoIme = false,
-            tapTextAutoIme = true,
+            tapTextAutoIme = false,
         )
         val restored = FeedbackPrefs.fromPrefMap(custom.toPrefMap())
         assertEquals(custom, restored)
@@ -93,11 +93,11 @@ class FeedbackPrefsTest {
     @Test
     fun tapTextAutoImeToggleRoundTripsAndResets() {
         val defaults = FeedbackPrefs()
-        assertFalse(defaults.tapTextAutoIme)
-        val on = defaults.copy(tapTextAutoIme = true)
-        val saved = on.toPrefMap()
-        assertEquals("true", saved[FeedbackPrefs.KEY_TAP_TEXT_AUTO_IME])
-        assertEquals(on, FeedbackPrefs.fromPrefMap(saved))
+        assertTrue(defaults.tapTextAutoIme)
+        val off = defaults.copy(tapTextAutoIme = false)
+        val saved = off.toPrefMap()
+        assertEquals("false", saved[FeedbackPrefs.KEY_TAP_TEXT_AUTO_IME])
+        assertEquals(off, FeedbackPrefs.fromPrefMap(saved))
         assertEquals(defaults, FeedbackPrefs.fromPrefMap(saved - FeedbackPrefs.KEY_TAP_TEXT_AUTO_IME))
     }
 

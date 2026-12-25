@@ -860,10 +860,9 @@ class VideoDecoder(
         }
     }
 
-    private fun pauseOutputLocked() {
+    private fun pauseOutputLocked(discardFrames: Boolean = false) {
         outputLock.withLock {
             outputCodec = null
-            inFlightFrames = 0
             outputCond.signalAll()
             while (outputInCall) {
                 try {
@@ -872,13 +871,15 @@ class VideoDecoder(
                     break
                 }
             }
+            if (discardFrames) inFlightFrames = 0
         }
     }
 
     private fun resumeOutputLocked(c: MediaCodec) {
         outputLock.withLock {
             outputCodec = c
-            inFlightFrames = 0
+            // A surface switch keeps the codec's output queue, even after a parked interval.
+            if (inFlightFrames > 0) lastInputAtMs = SystemClock.uptimeMillis()
             outputCond.signalAll()
         }
     }
@@ -1061,7 +1062,7 @@ class VideoDecoder(
     private fun releaseCodecLocked() {
         warmExpiry?.cancel(false)
         warmExpiry = null
-        pauseOutputLocked()
+        pauseOutputLocked(discardFrames = true)
         val c = codec
         codec = null
         configuredCodec = -1

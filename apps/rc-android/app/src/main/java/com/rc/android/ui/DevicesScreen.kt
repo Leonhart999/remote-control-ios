@@ -175,6 +175,10 @@ fun DevicesScreen(
     val devices by fileVm.devices.collectAsState()
     val incomingTexts by RcViewModel.receivedTexts.collectAsState()
     val fileTransfers by RcViewModel.fileTransfers.collectAsState()
+    val dismissedTransferIds by RcViewModel.dismissedFileTransferIds.collectAsState()
+    val visibleFileTransfers = remember(fileTransfers, dismissedTransferIds) {
+        fileTransfers.filter { it.isActive || it.jobId !in dismissedTransferIds }
+    }
     val recentFile by fileVm.lastReceivedFile.collectAsState()
     val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
@@ -240,7 +244,9 @@ fun DevicesScreen(
                 .fillMaxSize()
                 .glassBackdropSource(glassBackdrop, active = addSheetOpen || textPeer != null),
         ) {
-            AmbientWallpaperBackground()
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S && (addSheetOpen || textPeer != null)) {
+                AmbientWallpaperBackground()
+            }
 
             Column(
                 modifier = Modifier
@@ -425,10 +431,10 @@ fun DevicesScreen(
                             bottom = 42.dp,
                         ),
                     ) {
-                        val hasFileDelivery = incomingTexts.isNotEmpty() || fileTransfers.isNotEmpty() || recentFile != null
+                        val hasFileDelivery = incomingTexts.isNotEmpty() || visibleFileTransfers.isNotEmpty() || recentFile != null
                         if (hasFileDelivery) {
                             item(key = "file_delivery") {
-                                Box(Modifier.padding(bottom = 22.dp)) {
+                                Box(Modifier.padding(bottom = 12.dp)) {
                                     FilePendingRows(devices)
                                 }
                             }
@@ -628,7 +634,12 @@ fun DevicesScreen(
                     .clip(sheetShape)
                     .then(
                         if (supportsBackdropBlur) {
-                            Modifier.glassBackdropBlur(glassBackdrop, pageColor = c.bg, radius = 32.dp)
+                            Modifier.glassBackdropBlur(
+                                glassBackdrop,
+                                pageColor = c.bg,
+                                radius = scaleGlassBlurRadius(16.dp, LocalGlassBlur.current),
+                                saturation = 1.6f,
+                            )
                         } else {
                             Modifier
                         },

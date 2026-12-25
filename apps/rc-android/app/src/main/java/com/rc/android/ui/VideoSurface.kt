@@ -1,6 +1,7 @@
 package com.rc.android.ui
 
 import android.view.Surface
+import android.view.SurfaceView
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
@@ -41,30 +42,6 @@ internal class ViewportTransformState {
  * and adaptive zoom sharpening without SurfaceView/Compose punch-through artifacts.
  */
 @Composable
-fun VideoSurface(
-    streamWidth: Int,
-    streamHeight: Int,
-    onSurfaceReady: (Surface) -> Unit,
-    onSurfaceDestroyed: (Surface) -> Unit,
-    modifier: Modifier = Modifier,
-    zoomScale: Float = 1f,
-    panX: Float = 0f,
-    panY: Float = 0f,
-    cornerRadius: Dp = 0.dp,
-    outsideColor: Color = Color.Black,
-    sampleColor: Boolean = false,
-    onDominantColor: ((Float, Float, Float) -> Unit)? = null,
-    windowFocused: Boolean = LocalWindowInfo.current.isWindowFocused,
-    occluded: Boolean = false,
-) {
-    ViewportVideoSurface(
-        streamWidth, streamHeight, onSurfaceReady, onSurfaceDestroyed,
-        modifier, cornerRadius, outsideColor, sampleColor, onDominantColor,
-        windowFocused, occluded,
-    ) { AutoFocusViewport(zoomScale, panX, panY) }
-}
-
-@Composable
 internal fun ViewportVideoSurface(
     streamWidth: Int,
     streamHeight: Int,
@@ -78,6 +55,8 @@ internal fun ViewportVideoSurface(
     windowFocused: Boolean = LocalWindowInfo.current.isWindowFocused,
     occluded: Boolean = false,
     onVideoViewChanged: ((GlVideoSurfaceView?) -> Unit)? = null,
+    onSurfaceViewReady: ((SurfaceView?) -> Unit)? = null,
+    onFirstRealFrameRendered: (() -> Unit)? = null,
     readViewport: () -> AutoFocusViewport,
 ) {
     val density = LocalDensity.current
@@ -86,7 +65,9 @@ internal fun ViewportVideoSurface(
 
     DisposableEffect(Unit) {
         onDispose {
+            glViewRef?.setOnFirstRealFrameRendered(null)
             onVideoViewChanged?.invoke(null)
+            onSurfaceViewReady?.invoke(null)
             glViewRef?.release()
             glViewRef = null
         }
@@ -102,10 +83,13 @@ internal fun ViewportVideoSurface(
                     onDecoderSurfaceDestroyed = onSurfaceDestroyed,
                 ).also { view ->
                     glViewRef = view
+                    view.setOnFirstRealFrameRendered(onFirstRealFrameRendered)
                     onVideoViewChanged?.invoke(view)
+                    onSurfaceViewReady?.invoke(view)
                 }
             },
             update = { view ->
+                view.setOnFirstRealFrameRendered(onFirstRealFrameRendered)
                 view.setWindowFocused(windowFocused)
                 view.setOccluded(occluded)
                 // AndroidView observes these snapshot reads independently of the screen composition.
@@ -146,9 +130,12 @@ fun HubStageVideoSurface(
     modifier: Modifier = Modifier,
     sampleColor: Boolean = false,
     onDominantColor: ((Float, Float, Float) -> Unit)? = null,
+    onTextureViewChanged: ((GlVideoTextureView?) -> Unit)? = null,
+    onFirstRealFrameRendered: (() -> Unit)? = null,
 ) = HubStageVideoSurface(
     streamWidth, streamHeight, outerCornerRadius, darkTheme, switchToken,
     onSurfaceReady, onSurfaceDestroyed, modifier, sampleColor, false, onDominantColor,
+    onTextureViewChanged, onFirstRealFrameRendered,
 )
 
 @Composable
@@ -164,6 +151,8 @@ fun HubStageVideoSurface(
     sampleColor: Boolean = false,
     occluded: Boolean,
     onDominantColor: ((Float, Float, Float) -> Unit)? = null,
+    onTextureViewChanged: ((GlVideoTextureView?) -> Unit)? = null,
+    onFirstRealFrameRendered: (() -> Unit)? = null,
 ) {
     val windowFocused = LocalWindowInfo.current.isWindowFocused
     val density = LocalDensity.current.density
@@ -171,6 +160,8 @@ fun HubStageVideoSurface(
 
     DisposableEffect(Unit) {
         onDispose {
+            glViewRef?.setOnFirstRealFrameRendered(null)
+            onTextureViewChanged?.invoke(null)
             glViewRef?.release()
             glViewRef = null
         }
@@ -185,6 +176,8 @@ fun HubStageVideoSurface(
                 onDecoderSurfaceDestroyed = onSurfaceDestroyed,
             ).also { view ->
                 glViewRef = view
+                view.setOnFirstRealFrameRendered(onFirstRealFrameRendered)
+                onTextureViewChanged?.invoke(view)
                 view.updateRenderParams(
                     streamW = streamWidth,
                     streamH = streamHeight,
@@ -198,6 +191,7 @@ fun HubStageVideoSurface(
             }
         },
         update = { view ->
+            view.setOnFirstRealFrameRendered(onFirstRealFrameRendered)
             view.setWindowFocused(windowFocused)
             view.setOccluded(occluded)
             view.updateRenderParams(

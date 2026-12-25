@@ -25,6 +25,7 @@ import android.os.Build
 import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -48,7 +49,6 @@ import com.rc.android.input.KbmPillPositions
 import com.rc.android.input.KbmProfile
 import com.rc.android.input.VirtualKbmCodec
 import com.rc.android.input.VirtualKbmStore
-import com.rc.android.input.VirtualKbmTemplates
 import com.rc.android.model.AppLanguage
 import com.rc.android.model.AppLayer
 import com.rc.android.model.AudioState
@@ -95,6 +95,7 @@ import com.rc.android.update.AppUpdater
 import com.rc.android.video.VideoDecoder
 import androidx.core.content.IntentCompat
 import kotlin.coroutines.coroutineContext
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.Dispatchers
@@ -119,12 +120,12 @@ import kotlinx.coroutines.flow.update
 import org.json.JSONArray
 import com.rc.android.model.EasyTierOp
 import com.rc.android.model.EasyTierRoom
-import com.rc.android.model.EasyTierState
 import org.json.JSONObject
 import java.net.Inet4Address
 import java.net.Inet6Address
 import java.nio.ByteBuffer
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
@@ -450,7 +451,7 @@ class RcViewModel : ViewModel(), NativeCallback {
     val liveStats: StateFlow<LiveStats> = _liveStats.asStateFlow()
     private val _hostCursor = MutableStateFlow(HostCursor())
     val hostCursor: StateFlow<HostCursor> = _hostCursor.asStateFlow()
-    private val _virtualKbmProfiles = MutableStateFlow(VirtualKbmTemplates.builtinProfiles())
+    private val _virtualKbmProfiles = MutableStateFlow<List<KbmProfile>>(emptyList())
     val virtualKbmProfiles: StateFlow<List<KbmProfile>> = _virtualKbmProfiles.asStateFlow()
     private val _virtualKbmPillPositions = MutableStateFlow(KbmPillPositions())
     val virtualKbmPillPositions: StateFlow<KbmPillPositions> = _virtualKbmPillPositions.asStateFlow()
@@ -470,6 +471,7 @@ class RcViewModel : ViewModel(), NativeCallback {
     private val lifecycleExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "rc-lifecycle").apply { isDaemon = true }
     }
+    private val lifecycleDispatcher = lifecycleExecutor.asCoroutineDispatcher()
     /** Serializes audio control JNI calls so rapid volume drags and option taps stay ordered. */
     private val audioExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "rc-audio-ctrl").apply { isDaemon = true }
@@ -479,7 +481,7 @@ class RcViewModel : ViewModel(), NativeCallback {
         Thread(r, "rc-session-ctrl").apply { isDaemon = true }
     }
     /** Decodes icon/thumbnail PNGs: the native thread that delivers them also forwards input. */
-    private val imageExecutor = Executors.newSingleThreadExecutor { r ->
+    private val imageExecutor = Executors.newSingleThreadScheduledExecutor { r ->
         Thread(r, "rc-image-decode").apply { isDaemon = true }
     }
 
@@ -492,6 +494,22 @@ class RcViewModel : ViewModel(), NativeCallback {
     private val pendingThumbs = LinkedHashMap<Long, ByteArray>()
     private var thumbWorkerActive = false
     private var decodingThumb: Long? = null
+    private var hubAssetsPending = false
+    private val publishHubAssets = Runnable {
+        synchronized(visualLock) {
+            hubAssetsPending = false
+            if (!cleared) _hubAssets.value = HubAssetsState(icons.toMap(), docks.toMap(), thumbs.toMap())
+        }
+    }
+
+    // All callers hold visualLock; one snapshot includes every decode since the last flush.
+    private fun scheduleHubAssets() {
+        if (!cleared && !hubAssetsPending) {
+            hubAssetsPending = true
+            imageExecutor.schedule(publishHubAssets, 40L, TimeUnit.MILLISECONDS)
+        }
+    }
+
     private var cursorSelection = 0L
     private var localCursorOverride = false
 
@@ -502,6 +520,8 @@ class RcViewModel : ViewModel(), NativeCallback {
 
     private fun beginSessionGeneration(): Long = synchronized(visualLock) {
         val token = sessionGen.incrementAndGet()
+        fullscreenQualityAt = 0L
+        mainHandler.removeCallbacks(fullscreenQuality)
         mainHandler.removeCallbacks(privacyTimeout)
         glyphs.clear()
         icons.clear()
@@ -689,9 +709,29 @@ class RcViewModel : ViewModel(), NativeCallback {
     }
 
     internal fun retryFileTransfer(jobId: String) {
+        Companion.dismissedFileTransferIds.value = Companion.dismissedFileTransferIds.value - jobId
         fileScope.launch(Dispatchers.IO) {
             val ok = RcNative.nativeRetryFileTransfer(JSONObject().put("job_id", jobId).toString())
             if (!ok) mainHandler.post { showToast(fileStrings.fileStartError) }
+        }
+    }
+
+    internal fun openFileTransferDir() {
+        RcNative.nativeOpenFileTransferDir()
+    }
+
+    internal fun dismissFileTransfer(jobId: String) {
+        Companion.dismissedFileTransferIds.value = Companion.dismissedFileTransferIds.value + jobId
+    }
+
+    internal fun clearFinishedFileTransfers() {
+        val finishedIds = Companion.fileTransfers.value
+            .asSequence()
+            .filter { it.isTerminal }
+            .map { it.jobId }
+            .toSet()
+        if (finishedIds.isNotEmpty()) {
+            Companion.dismissedFileTransferIds.value = Companion.dismissedFileTransferIds.value + finishedIds
         }
     }
 
@@ -811,6 +851,13 @@ class RcViewModel : ViewModel(), NativeCallback {
         }
         mainHandler.post {
             Companion.fileTransfers.value = list
+            val restartedIds = list.asSequence().filter { it.isActive }.map { it.jobId }.toSet()
+            if (restartedIds.isNotEmpty()) {
+                val dismissed = Companion.dismissedFileTransferIds.value
+                if (dismissed.any { it in restartedIds }) {
+                    Companion.dismissedFileTransferIds.value = dismissed - restartedIds
+                }
+            }
             val activeIds = list.mapTo(HashSet()) { it.jobId }
             val toDelete = mutableListOf<File>()
             val stageIter = sendStageDirs.entries.iterator()
@@ -921,7 +968,6 @@ class RcViewModel : ViewModel(), NativeCallback {
     fun ensureInitialized(context: Context) {
         val appCtx = context.applicationContext
         appContext = appCtx
-        _ui.update { it.copy(unlockVaultMeta = UnlockVault.listMeta(appCtx)) }
         if (gamepadController == null) {
             gamepadController = GamepadController(
                 context = appCtx,
@@ -930,18 +976,6 @@ class RcViewModel : ViewModel(), NativeCallback {
                     _ui.update { if (it.physicalGamepadCount == count) it else it.copy(physicalGamepadCount = count) }
                 },
             ).also { it.start() }
-        }
-        if (kbmStore == null) {
-            val store = VirtualKbmStore(appCtx)
-            kbmStore = store
-            _virtualKbmProfiles.value = store.profiles
-            _virtualKbmPillPositions.value = store.pillPositions()
-            _ui.update {
-                it.copy(
-                    virtualKbmActiveProfileId = store.currentProfile.id,
-                    virtualKbmRiskNoticeAcknowledged = store.riskNoticeAcknowledged,
-                )
-            }
         }
         if (initialized) {
             scheduleLaunchScan()
@@ -973,6 +1007,7 @@ class RcViewModel : ViewModel(), NativeCallback {
         val customName = sp.getString("device_name", "").orEmpty()
         val themeMode = ThemeMode.fromPref(sp.getString("theme_mode", null))
         val glassTranslucency = sp.getInt("glass_translucency", com.rc.android.model.DEFAULT_GLASS_TRANSLUCENCY).coerceIn(0, 100)
+        val glassBlur = sp.getInt("glass_blur", com.rc.android.model.DEFAULT_GLASS_BLUR).coerceIn(0, 100)
         val appLanguage = AppLanguage.fromPref(sp.getString("app_language", null))
         val touchMode = TouchMode.fromPref(sp.getString("touch_mode", null))
         val fullscreenOrientation = FullscreenOrientation.fromPref(sp.getString("fullscreen_orientation", null))
@@ -984,6 +1019,7 @@ class RcViewModel : ViewModel(), NativeCallback {
                 modelName = modelName,
                 themeMode = themeMode,
                 glassTranslucency = glassTranslucency,
+                glassBlur = glassBlur,
                 appLanguage = appLanguage,
                 feedbackPrefs = feedbackPrefs,
                 touchMode = touchMode,
@@ -996,6 +1032,18 @@ class RcViewModel : ViewModel(), NativeCallback {
         val selfForm = if (appCtx.resources.configuration.smallestScreenWidthDp >= 600) 4 else 3
         updateMulticastLock(appCtx)
         lifecycleExecutor.execute {
+            val store = VirtualKbmStore(appCtx)
+            kbmStore = store
+            _virtualKbmProfiles.value = store.profiles
+            _virtualKbmPillPositions.value = store.pillPositions()
+            val vaultMeta = UnlockVault.listMeta(appCtx)
+            _ui.update {
+                it.copy(
+                    unlockVaultMeta = vaultMeta,
+                    virtualKbmActiveProfileId = store.currentProfile.id,
+                    virtualKbmRiskNoticeAcknowledged = store.riskNoticeAcknowledged,
+                )
+            }
             syncNativeLanguage()
             val initialKey = queryActiveNetwork(appCtx).key
             val err = RcNative.nativeInit(appCtx, appCtx.filesDir.absolutePath, deviceName, this)
@@ -1013,7 +1061,7 @@ class RcViewModel : ViewModel(), NativeCallback {
             val installed = EasyTierPluginInstaller.installed(appCtx.filesDir)
             val enabled = installed && saved != null && sp.getBoolean("et_enabled", false)
             RcNative.nativeSetEasyTier(if (enabled) saved!!.first else "")
-            _ui.update { it.copy(easyTier = EasyTierState(installed, enabled, room = saved?.second)) }
+            _ui.update { it.copy(easyTier = it.easyTier.copy(installed = installed, enabled = enabled, room = saved?.second)) }
             RcNative.nativeSetSelfForm(selfForm)
             val nativeRate = runCatching {
                 AudioTrack.getNativeOutputSampleRate(AudioManager.STREAM_MUSIC)
@@ -1328,6 +1376,17 @@ class RcViewModel : ViewModel(), NativeCallback {
         }
     }
 
+    fun setGlassBlur(value: Int, commit: Boolean = true) {
+        val clamped = value.coerceIn(0, 100)
+        if (_ui.value.glassBlur != clamped) {
+            _ui.update { it.copy(glassBlur = clamped) }
+        }
+        if (commit) {
+            appContext?.getSharedPreferences(SETTINGS_PREFS, Context.MODE_PRIVATE)
+                ?.edit()?.putInt("glass_blur", clamped)?.apply()
+        }
+    }
+
     fun setAppLanguage(lang: AppLanguage) {
         if (_ui.value.appLanguage == lang) return
         _ui.update { it.copy(appLanguage = lang) }
@@ -1410,40 +1469,35 @@ class RcViewModel : ViewModel(), NativeCallback {
     private fun applyRoom(code: String?, room: EasyTierRoom?, enable: Boolean): Boolean {
         val ctx = appContext ?: return false
         if (_ui.value.easyTier.busy) return false
-        val installed = EasyTierPluginInstaller.installed(ctx.filesDir)
-        if (!enable || installed) {
-            if (!RcNative.nativeSetEasyTier(if (enable) checkNotNull(code) else "")) return false
+        _ui.update { it.copy(easyTier = it.easyTier.copy(op = EasyTierOp.Saving, error = null)) }
+        viewModelScope.launch(lifecycleDispatcher) {
+            var applied = false
+            var installing = false
             try {
-                roomStore.save(code, enable && installed)
-            } catch (_: Exception) {
-                if (enable) RcNative.nativeSetEasyTier("")
-                return false
-            }
-            _ui.update { it.copy(easyTier = it.easyTier.copy(enabled = enable, installed = installed, room = room ?: it.easyTier.room)) }
-            return true
-        }
-        try {
-            roomStore.save(code, false)
-        } catch (_: Exception) {
-            return false
-        }
-        _ui.update { it.copy(easyTier = it.easyTier.copy(op = EasyTierOp.Installing, error = null, room = room)) }
-        viewModelScope.launch(Dispatchers.IO) {
-            try {
-                EasyTierPluginInstaller.install(ctx.filesDir)
-                check(RcNative.nativeSetEasyTier(checkNotNull(code)))
-                try {
-                    roomStore.save(null, true)
-                } catch (e: Exception) {
-                    RcNative.nativeSetEasyTier("")
-                    throw e
+                if (enable && !EasyTierPluginInstaller.installed(ctx.filesDir)) {
+                    roomStore.save(code, false)
+                    installing = true
+                    _ui.update { it.copy(easyTier = it.easyTier.copy(op = EasyTierOp.Installing, room = room)) }
+                    withContext(Dispatchers.IO) { EasyTierPluginInstaller.install(ctx.filesDir) }
                 }
-                _ui.update { it.copy(easyTier = it.easyTier.copy(installed = true, enabled = true, op = EasyTierOp.Idle, error = null, room = room)) }
+                check(RcNative.nativeSetEasyTier(if (enable) checkNotNull(code) else ""))
+                applied = true
+                roomStore.save(if (installing) null else code, enable)
+                val installed = EasyTierPluginInstaller.installed(ctx.filesDir)
+                _ui.update { it.copy(easyTier = it.easyTier.copy(
+                    installed = installed, enabled = enable, op = EasyTierOp.Idle, room = room ?: it.easyTier.room,
+                )) }
             } catch (e: Exception) {
-                val exists = EasyTierPluginInstaller.installed(ctx.filesDir)
-                val msg = if (_ui.value.appLanguage == com.rc.android.model.AppLanguage.En)
-                    "Could not install or enable EasyTier." else "无法安装或启用 EasyTier 插件。"
-                _ui.update { it.copy(easyTier = it.easyTier.copy(installed = exists, enabled = false, op = EasyTierOp.Idle, error = msg)) }
+                if (applied && enable) RcNative.nativeSetEasyTier("")
+                val en = _ui.value.appLanguage == AppLanguage.En
+                val msg = if (installing) {
+                    if (en) "Could not install or enable EasyTier." else "无法安装或启用 EasyTier 插件。"
+                } else {
+                    if (en) "Could not save the EasyTier room." else "无法保存 EasyTier 房间。"
+                }
+                val installed = EasyTierPluginInstaller.installed(ctx.filesDir)
+                _ui.update { it.copy(easyTier = it.easyTier.copy(installed = installed,
+                    enabled = it.easyTier.enabled && !applied && !installing, op = EasyTierOp.Idle, error = msg)) }
                 showToast(msg)
             }
         }
@@ -1660,6 +1714,7 @@ class RcViewModel : ViewModel(), NativeCallback {
         val st = _ui.value
         if (st.layer == AppLayer.Hub) {
             val needClearFocus = st.activeWindow != null
+            deferFullscreenQuality()
             decoder.setActiveLayer(AppLayer.Fullscreen.ordinal)
             _ui.update {
                 it.copy(
@@ -1673,7 +1728,6 @@ class RcViewModel : ViewModel(), NativeCallback {
                 }
                 sendWatchWindowsNow()
             }
-            syncHostQuality()
         }
     }
 
@@ -1681,6 +1735,7 @@ class RcViewModel : ViewModel(), NativeCallback {
         val st = _ui.value
         if (st.layer == AppLayer.Fullscreen) {
             releaseVirtualKbm(false)
+            deferLayerQuality(200L)
             val needRestore = st.activeWindow != null
             decoder.setActiveLayer(AppLayer.Hub.ordinal)
             _ui.update {
@@ -1696,7 +1751,6 @@ class RcViewModel : ViewModel(), NativeCallback {
                 }
                 sendWatchWindowsNow()
             }
-            syncHostQuality()
         }
     }
 
@@ -1886,6 +1940,8 @@ class RcViewModel : ViewModel(), NativeCallback {
     fun focusWindow(window: RunningWindowItem) {
         val stNow = _ui.value
         val alreadyPreviewing = stNow.layer == AppLayer.Hub && stNow.activeWindow?.hwnd == window.hwnd
+        val openFullscreen = alreadyPreviewing && stNow.sessionPhase == SessionPhase.Connected
+        if (openFullscreen) deferFullscreenQuality()
         if (window.monitor in stNow.monitors.indices && window.monitor != stNow.currentMonitorIndex) {
             if (stNow.hostSupportsMultiTouch) sendTouchFrame(IntArray(0))
             decoder.markStreamSwitch(sessionGen.get())
@@ -1898,7 +1954,7 @@ class RcViewModel : ViewModel(), NativeCallback {
             }
             // First tap brings the window to front for live preview in the Hub TV;
             // tapping the selected card again (or double-tapping) enters Fullscreen.
-            val nextLayer = if (alreadyPreviewing && st.sessionPhase == SessionPhase.Connected) {
+            val nextLayer = if (openFullscreen && st.sessionPhase == SessionPhase.Connected) {
                 AppLayer.Fullscreen
             } else {
                 st.layer
@@ -1917,7 +1973,7 @@ class RcViewModel : ViewModel(), NativeCallback {
                 sendWatchWindowsNow()
             }
         }
-        syncHostQuality()
+        if (!openFullscreen) syncHostQuality()
     }
 
     fun moveWindowToMonitor(window: RunningWindowItem, monitorIndex: Int) {
@@ -2106,6 +2162,19 @@ class RcViewModel : ViewModel(), NativeCallback {
     }
 
     private val hostQualityLock = Any()
+    @Volatile private var fullscreenQualityAt = 0L
+    private val fullscreenQuality = Runnable {
+        val layer = _ui.value.layer
+        if (!cleared && (layer == AppLayer.Fullscreen || layer == AppLayer.Hub)) syncHostQuality()
+    }
+
+    private fun deferFullscreenQuality() = deferLayerQuality(180L)
+
+    private fun deferLayerQuality(delayMs: Long) {
+        fullscreenQualityAt = SystemClock.uptimeMillis() + delayMs
+        mainHandler.removeCallbacks(fullscreenQuality)
+        mainHandler.postAtTime(fullscreenQuality, fullscreenQualityAt)
+    }
 
     /**
      * Tells the host which picture to stream for the current layer: the Hub's small live
@@ -2119,10 +2188,12 @@ class RcViewModel : ViewModel(), NativeCallback {
     private fun sendHostQualityNow() {
         synchronized(hostQualityLock) {
             val st = _ui.value
+            if (SystemClock.uptimeMillis() < fullscreenQualityAt) return
             if (st.layer == AppLayer.Hub) {
                 RcNative.nativeSetQuality(0, 0, HUB_PREVIEW_SHORT, HUB_PREVIEW_FPS, HUB_PREVIEW_KBPS, false, false)
                 return
             }
+            if (st.layer != AppLayer.Fullscreen) return
             val q = st.quality
             val (fitW, fitH, shortSide) = when (q.resPreset) {
                 0 -> Triple(3840, 2160, 0) // 自动：默认原生清晰度（上限 4K），弱网时电脑自动降档
@@ -2296,7 +2367,7 @@ class RcViewModel : ViewModel(), NativeCallback {
     }
 
     private fun requireKbmStore(): VirtualKbmStore =
-        kbmStore ?: VirtualKbmStore(appContext).also { kbmStore = it }
+        checkNotNull(kbmStore) // Loaded before nativeInit can publish the first device/session.
 
     private fun syncKbmStore(store: VirtualKbmStore) {
         _virtualKbmProfiles.value = store.profiles
@@ -2494,48 +2565,91 @@ class RcViewModel : ViewModel(), NativeCallback {
         }
     }
 
-    fun saveUnlockCredential(hostId: String, secret: String, isPin: Boolean, auto: Boolean): Boolean {
+    private fun refreshUnlockMeta(ctx: Context) {
+        val meta = UnlockVault.listMeta(ctx)
+        _ui.update { it.copy(unlockVaultMeta = meta) }
+    }
+
+    fun saveUnlockCredential(
+        hostId: String,
+        secret: String,
+        isPin: Boolean,
+        auto: Boolean,
+        onResult: ((Boolean) -> Unit)? = null,
+    ): Boolean {
         val ctx = appContext ?: return false
-        val en = _ui.value.appLanguage == com.rc.android.model.AppLanguage.En
-        val ok = UnlockVault.save(ctx, hostId, secret, isPin, auto)
-        if (ok) {
-            _ui.update { it.copy(unlockVaultMeta = UnlockVault.listMeta(ctx)) }
-            showToast(if (en) "Unlock credential saved securely" else "已加密保存解锁凭据")
-        } else {
-            showToast(if (en) "Failed to save unlock credential" else "保存解锁凭据失败")
+        val en = _ui.value.appLanguage == AppLanguage.En
+        val error = if (en) "Failed to save unlock credential" else "保存解锁凭据失败"
+        val valid = secret.toByteArray(Charsets.UTF_8).let { bytes ->
+            UnlockVault.validInput(hostId, bytes.size).also { bytes.fill(0) }
         }
-        return ok
+        if (!valid) {
+            showToast(error)
+            return false
+        }
+        lifecycleExecutor.execute {
+            val saved = UnlockVault.save(ctx, hostId, secret, isPin, auto)
+            if (saved) {
+                refreshUnlockMeta(ctx)
+                showToast(if (en) "Unlock credential saved securely" else "已加密保存解锁凭据")
+            } else {
+                showToast(error)
+            }
+            onResult?.let { cb -> mainHandler.post { cb(saved) } }
+        }
+        return true
     }
 
     fun setUnlockAuto(hostId: String, auto: Boolean) {
         val ctx = appContext ?: return
-        if (UnlockVault.setAuto(ctx, hostId, auto)) {
-            _ui.update { it.copy(unlockVaultMeta = UnlockVault.listMeta(ctx)) }
+        lifecycleExecutor.execute {
+            if (UnlockVault.setAuto(ctx, hostId, auto)) refreshUnlockMeta(ctx)
         }
     }
 
     fun clearUnlockCredential(hostId: String) {
         val ctx = appContext ?: return
-        val en = _ui.value.appLanguage == com.rc.android.model.AppLanguage.En
-        if (UnlockVault.remove(ctx, hostId)) {
-            _ui.update { it.copy(unlockVaultMeta = UnlockVault.listMeta(ctx)) }
-            showToast(if (en) "Unlock credential cleared" else "已清除解锁凭据")
+        val en = _ui.value.appLanguage == AppLanguage.En
+        lifecycleExecutor.execute {
+            if (UnlockVault.remove(ctx, hostId)) {
+                refreshUnlockMeta(ctx)
+                showToast(if (en) "Unlock credential cleared" else "已清除解锁凭据")
+            }
         }
     }
 
     fun requestManualUnlock() {
+        requestStoredUnlock(sessionGen.get(), auto = false)
+    }
+
+    private fun requestStoredUnlock(token: Long, auto: Boolean) {
         val ctx = appContext ?: return
-        val en = _ui.value.appLanguage == com.rc.android.model.AppLanguage.En
         val devId = _ui.value.activeDevice?.id ?: return
-        val entry = UnlockVault.decrypt(ctx, devId)
-        if (entry == null) {
-            showToast(if (en) "No unlock credential saved for this device" else "尚未为该设备保存解锁凭据")
-            return
+        fun stillEligible(): Boolean {
+            val st = _ui.value
+            return !cleared && sessionGen.get() == token && st.activeDevice?.id == devId &&
+                st.remoteLocked && st.remoteCanUnlock
         }
-        val (secret, meta) = entry
-        _ui.update { it.copy(unlockBusy = true, unlockError = null) }
-        sessionCtrlExecutor.execute {
-            RcNative.nativeSendUnlock(secret, meta.isPin, false)
+        viewModelScope.launch(lifecycleDispatcher) {
+            if (!stillEligible() || (auto && autoUnlockSent)) return@launch
+            val entry = UnlockVault.decrypt(ctx, devId)
+            if (entry == null) {
+                if (!auto && stillEligible()) {
+                    val en = _ui.value.appLanguage == AppLanguage.En
+                    showToast(if (en) "No unlock credential saved for this device" else "尚未为该设备保存解锁凭据")
+                }
+                return@launch
+            }
+            val (secret, meta) = entry
+            if (!stillEligible() || (auto && !meta.auto)) return@launch
+            sessionCtrlExecutor.execute {
+                if (!stillEligible()) return@execute
+                val saved = _ui.value.unlockVaultMeta[devId] ?: return@execute
+                if (auto && (autoUnlockSent || !saved.auto)) return@execute
+                if (auto) autoUnlockSent = true
+                _ui.update { it.copy(unlockBusy = true, unlockError = null) }
+                RcNative.nativeSendUnlock(secret, meta.isPin, auto)
+            }
         }
     }
 
@@ -2694,6 +2808,8 @@ class RcViewModel : ViewModel(), NativeCallback {
             }
         }
         if (leave && !cleared) {
+            fullscreenQualityAt = 0L
+            mainHandler.removeCallbacks(fullscreenQuality)
             runCatching { decoder.setActiveLayer(AppLayer.Hub.ordinal) }
         }
         if (phase != SessionPhase.Connected && phase != SessionPhase.Paused) {
@@ -2810,7 +2926,7 @@ class RcViewModel : ViewModel(), NativeCallback {
             pendingThumbs.keys.retainAll(liveHwnds)
             if (decodingThumb !in liveHwnds) decodingThumb = null
             if (thumbs.keys.retainAll(liveHwnds)) {
-                _hubAssets.value = _hubAssets.value.copy(windowThumbs = thumbs.toMap())
+                scheduleHubAssets()
             }
         }
         _ui.update { st ->
@@ -2837,7 +2953,7 @@ class RcViewModel : ViewModel(), NativeCallback {
                 if (sessionGen.get() != sessionToken || _ui.value.activeDevice == null) return@decodeImage
                 icons.putLimited(appKey, decoded.first, 128)
                 docks.putLimited(appKey, decoded.second, 128)
-                _hubAssets.value = _hubAssets.value.copy(appIcons = icons.toMap(), dockIcons = docks.toMap())
+                scheduleHubAssets()
             }
         }
     }
@@ -2873,7 +2989,7 @@ class RcViewModel : ViewModel(), NativeCallback {
                 synchronized(visualLock) {
                     if (token == sessionGen.get() && !cleared && decodingThumb == hwnd) {
                         thumbs.putLimited(hwnd, bmp, 64)
-                        _hubAssets.value = _hubAssets.value.copy(windowThumbs = thumbs.toMap())
+                        scheduleHubAssets()
                     }
                 }
             }
@@ -3135,21 +3251,7 @@ class RcViewModel : ViewModel(), NativeCallback {
             pendingUnlockSave = null
             return
         }
-        if (canUnlock && !autoUnlockSent) {
-            val ctx = appContext ?: return
-            val devId = _ui.value.activeDevice?.id ?: return
-            val entry = UnlockVault.decrypt(ctx, devId) ?: return
-            val (secret, meta) = entry
-            if (meta.auto) {
-                autoUnlockSent = true
-                _ui.update { it.copy(unlockBusy = true, unlockError = null) }
-                sessionCtrlExecutor.execute {
-                    if (sessionGen.get() == sessionToken) {
-                        RcNative.nativeSendUnlock(secret, meta.isPin, true)
-                    }
-                }
-            }
-        }
+        if (canUnlock && !autoUnlockSent) requestStoredUnlock(sessionToken, auto = true)
     }
 
     override fun onUnlockResult(sessionToken: Long, ok: Boolean, reason: Int) {
@@ -3160,9 +3262,11 @@ class RcViewModel : ViewModel(), NativeCallback {
             val ctx = appContext
             if (ctx != null) {
                 val (devId, secret) = pending
-                val existing = _ui.value.unlockVaultMeta[devId]
-                if (UnlockVault.save(ctx, devId, secret, isPin = false, auto = existing?.auto ?: false)) {
-                    _ui.update { it.copy(unlockVaultMeta = UnlockVault.listMeta(ctx)) }
+                viewModelScope.launch(lifecycleDispatcher) {
+                    val existing = _ui.value.unlockVaultMeta[devId]
+                    if (UnlockVault.save(ctx, devId, secret, isPin = false, auto = existing?.auto ?: false)) {
+                        refreshUnlockMeta(ctx)
+                    }
                 }
             }
         }
@@ -3293,6 +3397,7 @@ class RcViewModel : ViewModel(), NativeCallback {
         // service without this view model. With no session left the service stops now
         // (its watcher ended with viewModelScope).
         cleared = true
+        mainHandler.removeCallbacks(fullscreenQuality)
         if (SessionService.onDisconnect === serviceDisconnect) SessionService.onDisconnect = null
         if (serviceDeviceName(_ui.value) == null) {
             appContext?.let { SessionService.stopOrphaned(it) }
@@ -3526,6 +3631,7 @@ class RcViewModel : ViewModel(), NativeCallback {
         private var fileOwner: WeakReference<RcViewModel>? = null
         private val fileUi get() = fileOwner?.get()?.takeIf { it.appInForeground && !it.cleared }
         internal val fileTransfers = MutableStateFlow<List<FileTransferSnapshot>>(emptyList())
+        internal val dismissedFileTransferIds = MutableStateFlow<Set<String>>(emptySet())
         internal val transferNotification = MutableStateFlow<TransferNotificationState?>(null)
         internal val receivedTexts = MutableStateFlow<List<ReceivedText>>(emptyList())
         internal val fileWork = MutableStateFlow(0)

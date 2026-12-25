@@ -12,6 +12,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -426,13 +427,15 @@ internal fun MorphKeyboardBar(
     // into a single [⚡] icon, temporarily hide [全键盘], and let the SAME native EditText span full width.
     val wideTakeover = isWide && imeMode == MorphImeMode.Draft
     val wideIdle = isWide && !wideTakeover
-    val barShape = RoundedCornerShape(
-        when {
-            wideIdle -> 999.dp
-            wideTakeover -> if (isPhoneLandscape) 18.dp else 22.dp
-            else -> 20.dp
-        },
-    )
+    val barShape = remember(wideIdle, wideTakeover, isPhoneLandscape) {
+        RoundedCornerShape(
+            when {
+                wideIdle -> 999.dp
+                wideTakeover -> if (isPhoneLandscape) 18.dp else 22.dp
+                else -> 20.dp
+            },
+        )
+    }
     val keyMap = remember(customKeys, macHost) {
         ((if (macHost) MAC_MORPH_KEYS else ALL_MORPH_KEYS) + customKeys).associateBy { it.id }
     }
@@ -828,11 +831,6 @@ internal fun MorphKeyboardBar(
                             }
                         },
                         update = { edit ->
-                            edit.onTextChangedCallback = { latestOnDraftTextChange(it) }
-                            edit.onFocusChangedCallback = { focused -> latestOnDraftFocusChanged(focused) }
-                            edit.onEmptyBackspaceCallback = { latestOnEmptyBackspace() }
-                            edit.onBackPressedPreImeCallback = { latestOnBackToCapsule() }
-                            edit.onLineCountChangedCallback = { count -> draftLineCount = count }
                             edit.applyTypography(draftTextSizeSp, draftLineHeightSp, draftMaxLines)
                             edit.syncText(curClean)
                         },
@@ -1156,6 +1154,7 @@ internal fun MorphShortcutCustomizerContent(
     onDeleteCustomKey: (String) -> Unit = {},
     widthPct: Int,
     onWidthPctChange: (Int) -> Unit,
+    onWidthPreviewActiveChange: (Boolean) -> Unit = {},
     onBack: () -> Unit,
     onOrderChange: (List<String>) -> Unit,
     onResetDefault: () -> Unit,
@@ -1166,12 +1165,27 @@ internal fun MorphShortcutCustomizerContent(
     val currentFeedbackPrefs by rememberUpdatedState(LocalFeedbackPrefs.current)
     val allKeys = remember(customKeys, macHost) { (if (macHost) MAC_MORPH_KEYS else ALL_MORPH_KEYS) + customKeys }
     val keyMap = remember(allKeys) { allKeys.associateBy { it.id } }
+    val pool = remember(allKeys, order) {
+        val activeSet = order.toHashSet()
+        allKeys.filter { it.id !in activeSet }
+    }
     val chipBounds = remember { mutableStateMapOf<String, Rect>() }
     var draggingId by remember { mutableStateOf<String?>(null) }
     var overId by remember { mutableStateOf<String?>(null) }
-    var widthSliderDragging by remember { mutableStateOf(false) }
     var customBuilderOpen by remember { mutableStateOf(false) }
-    val keyChoices = if (macHost) MAC_CUSTOM_KEY_CHOICES else CUSTOM_KEY_CHOICES
+    val keyChoices = remember(macHost) { if (macHost) MAC_CUSTOM_KEY_CHOICES else CUSTOM_KEY_CHOICES }
+    val modDefs = remember(macHost) {
+        if (macHost) {
+            MAC_CUSTOM_MODIFIERS
+        } else {
+            listOf(
+                Scan.CTRL to "Ctrl",
+                Scan.SHIFT to "Shift",
+                Scan.ALT to "Alt",
+                Scan.WIN to "Win",
+            )
+        }
+    }
     var customMods by remember(macHost) { mutableStateOf<List<Int>>(listOf(if (macHost) MacScan.COMMAND else Scan.WIN)) }
     var customKeyChoice by remember(macHost) { mutableStateOf(keyChoices.first { it.label == "M" }) }
     var customNameDraft by remember { mutableStateOf("") }
@@ -1182,605 +1196,545 @@ internal fun MorphShortcutCustomizerContent(
         chipBounds.keys.retainAll(order.toSet())
     }
 
-    Column(
-        modifier = Modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        // Header: ‹ 返回 | 自定义键盘快捷键 | [重置默认]
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(bottom = 4.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
+    val clampedWidthPct = widthPct.coerceIn(MIN_MORPH_WIDTH_PCT, MAX_MORPH_WIDTH_PCT)
+    val widthFrac = (clampedWidthPct - MIN_MORPH_WIDTH_PCT).toFloat() /
+        (MAX_MORPH_WIDTH_PCT - MIN_MORPH_WIDTH_PCT).toFloat()
+    fun fracToPct(frac: Float): Int =
+        (MIN_MORPH_WIDTH_PCT + frac.coerceIn(0f, 1f) * (MAX_MORPH_WIDTH_PCT - MIN_MORPH_WIDTH_PCT))
+            .roundToInt()
+            .coerceIn(MIN_MORPH_WIDTH_PCT, MAX_MORPH_WIDTH_PCT)
+
+    var sliderDragging by remember { mutableStateOf(false) }
+    val latestOnWidthPreviewActiveChange by rememberUpdatedState(onWidthPreviewActiveChange)
+    LaunchedEffect(sliderDragging) {
+        latestOnWidthPreviewActiveChange(sliderDragging)
+    }
+    DisposableEffect(Unit) {
+        onDispose { latestOnWidthPreviewActiveChange(false) }
+    }
+
+    val leftCard: @Composable (Modifier, Boolean) -> Unit = { cardMod, wide ->
+        L2GlassCard(modifier = cardMod, contentSpacing = 9.dp) {
+            // In-card compact live preview of the enabled shortcut order
             Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(Color(0x88101216))
+                    .border(0.75.dp, Color(0x2EFFFFFF), RoundedCornerShape(14.dp))
+                    .padding(horizontal = 8.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(7.dp),
-                modifier = Modifier.weight(1f),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
+                Icon(
+                    imageVector = Icons.Rounded.Keyboard,
+                    contentDescription = null,
+                    tint = Color(0x99FFFFFF),
+                    modifier = Modifier.size(13.dp),
+                )
                 Box(
                     modifier = Modifier
-                        .height(26.dp)
-                        .clip(RoundedCornerShape(999.dp))
-                        .background(Color(0x1AFFFFFF))
-                        .border(0.5.dp, Color(0x1AFFFFFF), RoundedCornerShape(999.dp))
-                        .clickable(onClick = onBack)
-                        .padding(start = 7.dp, end = 10.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        text = if (isEn) "‹ Back" else "‹ 返回",
-                        color = Color.White,
-                        fontSize = 11.5.sp,
-                        fontWeight = FontWeight.Medium,
-                    )
-                }
-                Text(
-                    text = if (isEn) "Keyboard Shortcuts" else "自定义键盘快捷键",
-                    color = Color.White,
-                    fontSize = 13.5.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-            Box(
-                modifier = Modifier
-                    .height(26.dp)
-                    .clip(RoundedCornerShape(999.dp))
-                    .background(Color(0x1FFFFFFF))
-                    .border(0.5.dp, Color(0x24FFFFFF), RoundedCornerShape(999.dp))
-                    .clickable(onClick = onResetDefault)
-                    .padding(horizontal = 10.dp),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(
-                    text = if (isEn) "Reset" else "重置默认",
-                    color = Color.White,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Medium,
-                )
-            }
-        }
-
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(0.5.dp)
-                .background(Color(0x17FFFFFF)),
-        )
-
-        Text(
-            text = if (isEn) {
-                "Live 1:1 preview above · drag slider to resize"
-            } else {
-                "上方半透明键盘条 1:1 实时预览 · 拖动滑条调横屏宽度"
-            },
-            color = Color(0x8FEBEBF5),
-            fontSize = 10.5.sp,
-            style = MorphPillTextStyle,
-        )
-
-        // Landscape keyboard bar width slider (50%..100%) + live mini preview with actual shortcuts
-        val widthCardShape = RoundedCornerShape(14.dp)
-        val clampedWidthPct = widthPct.coerceIn(MIN_MORPH_WIDTH_PCT, MAX_MORPH_WIDTH_PCT)
-        val widthFrac = (clampedWidthPct - MIN_MORPH_WIDTH_PCT).toFloat() /
-            (MAX_MORPH_WIDTH_PCT - MIN_MORPH_WIDTH_PCT).toFloat()
-        fun fracToPct(frac: Float): Int =
-            (MIN_MORPH_WIDTH_PCT + frac.coerceIn(0f, 1f) * (MAX_MORPH_WIDTH_PCT - MIN_MORPH_WIDTH_PCT))
-                .roundToInt()
-                .coerceIn(MIN_MORPH_WIDTH_PCT, MAX_MORPH_WIDTH_PCT)
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(widthCardShape)
-                .background(Color(0x0DFFFFFF))
-                .border(0.5.dp, Color(0x29FFFFFF), widthCardShape)
-                .padding(horizontal = 10.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    text = if (isEn) "Landscape Bar Width" else "横屏键盘条宽度",
-                    color = Color(0xE6FFFFFF),
-                    fontSize = 11.5.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    style = MorphPillTextStyle,
-                )
-                Text(
-                    text = if (clampedWidthPct >= MAX_MORPH_WIDTH_PCT) {
-                        if (isEn) "Full · 100%" else "满宽 · 100%"
-                    } else {
-                        "$clampedWidthPct%"
-                    },
-                    color = Color(0xFFF5F5F7),
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    fontFamily = FontFamily.Monospace,
-                    style = MorphPillTextStyle,
-                )
-            }
-
-            P2Slider(
-                fraction = widthFrac,
-                dragging = widthSliderDragging,
-                accentColor = Color(0xFFF5F5F7),
-                onDragStart = { frac ->
-                    widthSliderDragging = true
-                    onWidthPctChange(fracToPct(frac))
-                },
-                onDragMove = { frac, changed ->
-                    if (changed) onWidthPctChange(fracToPct(frac))
-                },
-                onDragEnd = { frac ->
-                    widthSliderDragging = false
-                    onWidthPctChange(fracToPct(frac))
-                },
-                modifier = Modifier.fillMaxWidth(),
-            )
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                val presets = listOf(
-                    MIN_MORPH_WIDTH_PCT to (if (isEn) "Compact" else "紧凑"),
-                    65 to (if (isEn) "Medium" else "适中"),
-                    DEFAULT_MORPH_WIDTH_PCT to (if (isEn) "Standard" else "标准"),
-                    MAX_MORPH_WIDTH_PCT to (if (isEn) "Full" else "满宽"),
-                )
-                presets.forEach { (presetPct, label) ->
-                    val selected = kotlin.math.abs(clampedWidthPct - presetPct) <= 2
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(999.dp))
-                            .background(if (selected) Color(0xFFF5F5F7) else Color(0x14FFFFFF))
-                            .border(
-                                width = 0.5.dp,
-                                color = if (selected) Color.White else Color(0x24FFFFFF),
-                                shape = RoundedCornerShape(999.dp),
-                            )
-                            .clickable { onWidthPctChange(presetPct) }
-                            .padding(horizontal = 9.dp, vertical = 3.5.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            text = label,
-                            color = if (selected) Color(0xFF141519) else Color(0xB8EBEBF5),
-                            fontSize = 10.sp,
-                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                            style = MorphPillTextStyle,
-                        )
-                    }
-                }
-            }
-        }
-
-        Text(
-            text = if (isEn) {
-                "Enabled (hold & drag to reorder; saved automatically)"
-            } else {
-                "已启用（按住左右/上下拖动排顺序，松手即记住）"
-            },
-            color = Color(0x8FEBEBF5),
-            fontSize = 11.sp,
-            fontWeight = FontWeight.SemiBold,
-        )
-
-        val slotShape = RoundedCornerShape(14.dp)
-        FlowRow(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(slotShape)
-                .background(Color(0x0DFFFFFF))
-                .border(0.5.dp, Color(0x29FFFFFF), slotShape)
-                .padding(8.dp),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            order.forEachIndexed { idx, id ->
-                val def = keyMap[id] ?: return@forEachIndexed
-                val isDrag = draggingId == id
-                val isOver = overId == id
-                var chipCoords by remember(id) { mutableStateOf<LayoutCoordinates?>(null) }
-                val sc by animateFloatAsState(
-                    targetValue = if (isDrag) 1.08f else 1f,
-                    animationSpec = spring(dampingRatio = 0.7f, stiffness = 500f),
-                    label = "kbscDragScale_$id",
+                        .width(0.75.dp)
+                        .height(14.dp)
+                        .background(Color(0x26FFFFFF)),
                 )
                 Row(
                     modifier = Modifier
-                        .onGloballyPositioned { coords ->
-                            chipCoords = coords
-                            if (coords.isAttached) chipBounds[id] = coords.boundsInRoot()
-                        }
-                        .graphicsLayer { scaleX = sc; scaleY = sc }
-                        .height(30.dp)
-                        .clip(RoundedCornerShape(999.dp))
-                        .background(if (isDrag) Color(0xFFF5F5F7) else Color(0x21FFFFFF))
-                        .border(
-                            width = if (isOver) 1.5.dp else 0.5.dp,
-                            color = when {
-                                isOver -> Color(0xB3FFFFFF)
-                                isDrag -> Color.White
-                                else -> Color(0x33FFFFFF)
-                            },
-                            shape = RoundedCornerShape(999.dp),
-                        )
-                        .pointerInput(id) {
-                            awaitEachGesture {
-                                val down = awaitFirstDown(requireUnconsumed = false)
-                                val pid = down.id
-                                val aborted = withTimeoutOrNull(140L) {
-                                    while (true) {
-                                        val ev = awaitPointerEvent(PointerEventPass.Initial)
-                                        val ch = ev.changes.firstOrNull { it.id == pid } ?: return@withTimeoutOrNull true
-                                        if (!ch.pressed) return@withTimeoutOrNull true
-                                    }
-                                    @Suppress("UNREACHABLE_CODE") true
-                                } ?: false
-                                if (aborted) return@awaitEachGesture
-                                draggingId = id
-                                playTouchHaptic(hapticContext, currentFeedbackPrefs.uiHaptic)
-                                try {
-                                    while (true) {
-                                        val ev = awaitPointerEvent(PointerEventPass.Initial)
-                                        val ch = ev.changes.firstOrNull { it.id == pid } ?: break
-                                        ch.consume()
-                                        if (!ch.pressed) break
-                                        val c = chipCoords?.takeIf { it.isAttached } ?: continue
-                                        val rootPos = c.localToRoot(ch.position)
-                                        val cur = latestOrder.toMutableList()
-                                        val target = chipBounds.entries.firstOrNull { (k, rect) ->
-                                            k != id && k in cur && rect.contains(rootPos)
-                                        }?.key
-                                        overId = target
-                                        if (target != null) {
-                                            val from = cur.indexOf(id)
-                                            val to = cur.indexOf(target)
-                                            if (from >= 0 && to >= 0 && from != to) {
-                                                cur.removeAt(from)
-                                                cur.add(to, id)
-                                                latestOnOrderChange(cur)
-                                            }
-                                        }
-                                    }
-                                } finally {
-                                    draggingId = null
-                                    overId = null
-                                }
-                            }
-                        }
-                        .padding(start = 8.dp, end = 5.dp),
+                        .weight(1f)
+                        .horizontalScroll(rememberScrollState()),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                    Text(
-                        text = "${idx + 1}",
-                        color = if (isDrag) Color(0x99141519) else Color(0x8CFFFFFF),
-                        fontSize = 9.5.sp,
-                        fontFamily = FontFamily.Monospace,
-                    )
-                    if (def.id == "bksp" || def.id == MAC_DELETE_ID) {
-                        MorphBackspaceIcon(
-                            tint = if (isDrag) Color(0xFF141519) else Color.White,
-                            modifier = Modifier.size(width = 17.dp, height = 12.dp),
-                        )
-                    } else {
-                        Text(
-                            text = def.labelEn,
-                            color = if (isDrag) Color(0xFF141519) else Color.White,
-                            fontSize = 11.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            style = MorphPillTextStyle,
-                        )
-                    }
-                    Box(
-                        modifier = Modifier
-                            .size(18.dp)
-                            .clip(CircleShape)
-                            .background(Color(0x24FFFFFF))
-                            .clickable {
-                                if (order.size <= 1) {
-                                    onShowToast(if (isEn) "Keep at least 1 shortcut" else "至少保留 1 个快捷键")
-                                } else {
-                                    onOrderChange(order.filter { it != id })
-                                }
-                            },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            text = "×",
-                            color = Color(0xD9FFFFFF),
-                            fontSize = 11.sp,
-                            lineHeight = 11.sp,
-                        )
+                    order.forEach { id ->
+                        val def = keyMap[id] ?: return@forEach
+                        Box(
+                            modifier = Modifier
+                                .height(22.dp)
+                                .clip(RoundedCornerShape(7.dp))
+                                .background(Color(0x24FFFFFF))
+                                .border(0.5.dp, Color(0x2EFFFFFF), RoundedCornerShape(7.dp))
+                                .padding(horizontal = 6.5.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            if (def.id == "bksp" || def.id == MAC_DELETE_ID) {
+                                MorphBackspaceIcon(
+                                    tint = Color.White,
+                                    modifier = Modifier.size(width = 15.dp, height = 10.dp),
+                                )
+                            } else {
+                                Text(
+                                    text = def.labelEn,
+                                    color = Color.White,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    style = L2TightTextStyle,
+                                )
+                            }
+                        }
                     }
                 }
             }
-        }
 
-        val pool = allKeys.filter { it.id !in order }
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(
-                text = if (isEn) {
-                    "Available keys (tap to add · ${pool.size})"
+            L2SlimSlider(
+                label = if (isEn) "Landscape Bar Width" else "横屏键盘条宽度",
+                valueText = if (clampedWidthPct >= MAX_MORPH_WIDTH_PCT) {
+                    if (isEn) "Full · 100%" else "满宽 · 100%"
                 } else {
-                    "可添加按键（点按加入 · 共 ${pool.size} 个）"
+                    "$clampedWidthPct%"
                 },
-                color = Color(0x8FEBEBF5),
-                fontSize = 11.sp,
-                fontWeight = FontWeight.SemiBold,
+                fraction = widthFrac,
+                onFractionChange = { onWidthPctChange(fracToPct(it)) },
+                onDragStateChange = { sliderDragging = it },
             )
+
             Box(
                 modifier = Modifier
-                    .height(24.dp)
-                    .clip(RoundedCornerShape(999.dp))
-                    .background(if (customBuilderOpen) Color(0xFFF5F5F7) else Color(0x21FFFFFF))
-                    .border(
-                        width = 0.5.dp,
-                        color = if (customBuilderOpen) Color.White else Color(0x36FFFFFF),
-                        shape = RoundedCornerShape(999.dp),
-                    )
-                    .clickable { customBuilderOpen = !customBuilderOpen }
-                    .padding(horizontal = 9.dp),
-                contentAlignment = Alignment.Center,
+                    .fillMaxWidth()
+                    .height(0.5.dp)
+                    .background(L2Hairline),
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    text = if (customBuilderOpen) {
-                        if (isEn) "Close" else "收起"
-                    } else {
-                        if (isEn) "＋ Custom" else "＋ 自定义"
-                    },
-                    color = if (customBuilderOpen) Color(0xFF141519) else Color.White,
-                    fontSize = 10.5.sp,
+                    text = if (isEn) "Enabled (${order.size})" else "已启用快捷键 (${order.size})",
+                    color = L2Text1,
+                    fontSize = 11.5.sp,
                     fontWeight = FontWeight.SemiBold,
-                    style = MorphPillTextStyle,
+                    style = L2TightTextStyle,
+                )
+                Text(
+                    text = if (isEn) "Hold & drag to reorder" else "按住拖动排序",
+                    color = L2Text3,
+                    fontSize = 10.sp,
+                    style = L2TightTextStyle,
                 )
             }
-        }
 
-        if (customBuilderOpen) {
-            val builderShape = RoundedCornerShape(14.dp)
-            val modDefs = if (macHost) {
-                MAC_CUSTOM_MODIFIERS
-            } else {
-                listOf(
-                    Scan.CTRL to "Ctrl",
-                    Scan.SHIFT to "Shift",
-                    Scan.ALT to "Alt",
-                    Scan.WIN to "Win",
-                )
-            }
-            val orderedModLabels = modDefs.filter { it.first in customMods }.map { it.second }
-            val autoLabel = if (macHost) {
-                macComboLabel(customMods, customKeyChoice.label)
-            } else {
-                (orderedModLabels + customKeyChoice.label).joinToString("+")
-            }
-            Column(
+            FlowRow(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(builderShape)
-                    .background(Color(0x14FFFFFF))
-                    .border(0.6.dp, Color(0x33FFFFFF), builderShape)
-                    .padding(10.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
+                    .then(
+                        if (wide) {
+                            Modifier
+                                .heightIn(max = 176.dp)
+                                .verticalScroll(rememberScrollState())
+                        } else {
+                            Modifier
+                        },
+                    ),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                // Step 1: Modifiers (multi-select)
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    modDefs.forEach { (scan, label) ->
-                        val active = scan in customMods
+                order.forEachIndexed { idx, id ->
+                    val def = keyMap[id] ?: return@forEachIndexed
+                    val isDrag = draggingId == id
+                    val isOver = overId == id
+                    var chipCoords by remember(id) { mutableStateOf<LayoutCoordinates?>(null) }
+                    val sc by animateFloatAsState(
+                        targetValue = if (isDrag) 1.08f else 1f,
+                        animationSpec = spring(dampingRatio = 0.7f, stiffness = 500f),
+                        label = "kbscDragScale_$id",
+                    )
+                    Row(
+                        modifier = Modifier
+                            .onGloballyPositioned { coords ->
+                                chipCoords = coords
+                                if (coords.isAttached) chipBounds[id] = coords.boundsInRoot()
+                            }
+                            .graphicsLayer { scaleX = sc; scaleY = sc }
+                            .height(27.dp)
+                            .clip(CircleShape)
+                            .background(Color.White)
+                            .then(
+                                if (isOver) {
+                                    Modifier.border(1.5.dp, Color(0xFF0A84FF), CircleShape)
+                                } else {
+                                    Modifier
+                                },
+                            )
+                            .pointerInput(id) {
+                                awaitEachGesture {
+                                    val down = awaitFirstDown(requireUnconsumed = false)
+                                    val pid = down.id
+                                    val aborted = withTimeoutOrNull(140L) {
+                                        while (true) {
+                                            val ev = awaitPointerEvent(PointerEventPass.Initial)
+                                            val ch = ev.changes.firstOrNull { it.id == pid } ?: return@withTimeoutOrNull true
+                                            if (!ch.pressed) return@withTimeoutOrNull true
+                                        }
+                                        @Suppress("UNREACHABLE_CODE") true
+                                    } ?: false
+                                    if (aborted) return@awaitEachGesture
+                                    draggingId = id
+                                    playTouchHaptic(hapticContext, currentFeedbackPrefs.uiHaptic)
+                                    try {
+                                        while (true) {
+                                            val ev = awaitPointerEvent(PointerEventPass.Initial)
+                                            val ch = ev.changes.firstOrNull { it.id == pid } ?: break
+                                            ch.consume()
+                                            if (!ch.pressed) break
+                                            val c = chipCoords?.takeIf { it.isAttached } ?: continue
+                                            val rootPos = c.localToRoot(ch.position)
+                                            val cur = latestOrder.toMutableList()
+                                            val target = chipBounds.entries.firstOrNull { (k, rect) ->
+                                                k != id && k in cur && rect.contains(rootPos)
+                                            }?.key
+                                            overId = target
+                                            if (target != null) {
+                                                val from = cur.indexOf(id)
+                                                val to = cur.indexOf(target)
+                                                if (from >= 0 && to >= 0 && from != to) {
+                                                    cur.removeAt(from)
+                                                    cur.add(to, id)
+                                                    latestOnOrderChange(cur)
+                                                }
+                                            }
+                                        }
+                                    } finally {
+                                        draggingId = null
+                                        overId = null
+                                    }
+                                }
+                            }
+                            .padding(start = 8.dp, end = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Text(
+                            text = "${idx + 1}",
+                            color = Color(0x73141519),
+                            fontSize = 9.sp,
+                            fontFamily = FontFamily.Monospace,
+                            style = L2TightTextStyle,
+                        )
+                        if (def.id == "bksp" || def.id == MAC_DELETE_ID) {
+                            MorphBackspaceIcon(
+                                tint = L2InkDark,
+                                modifier = Modifier.size(width = 16.dp, height = 11.dp),
+                            )
+                        } else {
+                            Text(
+                                text = def.labelEn,
+                                color = L2InkDark,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                style = L2TightTextStyle,
+                            )
+                        }
                         Box(
                             modifier = Modifier
-                                .weight(1f)
-                                .height(28.dp)
-                                .clip(RoundedCornerShape(999.dp))
-                                .background(if (active) Color(0xFFF5F5F7) else Color(0x1AFFFFFF))
-                                .border(
-                                    width = 0.5.dp,
-                                    color = if (active) Color.White else Color(0x2BFFFFFF),
-                                    shape = RoundedCornerShape(999.dp),
-                                )
+                                .size(14.dp)
+                                .clip(CircleShape)
+                                .background(Color(0x1F000000))
                                 .clickable {
-                                    customMods = if (active) customMods - scan else customMods + scan
+                                    if (order.size <= 1) {
+                                        onShowToast(if (isEn) "Keep at least 1 shortcut" else "至少保留 1 个快捷键")
+                                    } else {
+                                        onOrderChange(order.filter { it != id })
+                                    }
                                 },
                             contentAlignment = Alignment.Center,
                         ) {
                             Text(
-                                text = label,
-                                color = if (active) Color(0xFF141519) else Color(0xD9FFFFFF),
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                style = MorphPillTextStyle,
+                                text = "×",
+                                color = L2InkDark,
+                                fontSize = 9.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                style = L2TightTextStyle,
                             )
                         }
-                    }
-                }
-                // Step 2: Key picker (compact horizontal strip)
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(5.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    keyChoices.forEach { choice ->
-                        val selected = choice == customKeyChoice
-                        Box(
-                            modifier = Modifier
-                                .height(27.dp)
-                                .clip(RoundedCornerShape(999.dp))
-                                .background(if (selected) Color(0xFFF5F5F7) else Color(0x14FFFFFF))
-                                .border(
-                                    width = 0.5.dp,
-                                    color = if (selected) Color.White else Color(0x26FFFFFF),
-                                    shape = RoundedCornerShape(999.dp),
-                                )
-                                .clickable { customKeyChoice = choice }
-                                .padding(horizontal = 9.dp),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Text(
-                                text = choice.label,
-                                color = if (selected) Color(0xFF141519) else Color(0xD9FFFFFF),
-                                fontSize = 11.sp,
-                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                                style = MorphPillTextStyle,
-                            )
-                        }
-                    }
-                }
-                // Step 3: Optional rename (defaults to autoLabel like Win+M) + Add button
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(30.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(Color(0x24000000))
-                            .border(0.5.dp, Color(0x33FFFFFF), RoundedCornerShape(10.dp))
-                            .padding(horizontal = 9.dp),
-                        contentAlignment = Alignment.CenterStart,
-                    ) {
-                        if (customNameDraft.isEmpty()) {
-                            Text(
-                                text = if (isEn) "$autoLabel (optional rename)" else "$autoLabel（可留空直接用）",
-                                color = Color(0x80EBEBF5),
-                                fontSize = 11.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                style = MorphPillTextStyle,
-                            )
-                        }
-                        BasicTextField(
-                            value = customNameDraft,
-                            onValueChange = { if (it.length <= 16) customNameDraft = it },
-                            singleLine = true,
-                            cursorBrush = SolidColor(Color.White),
-                            textStyle = TextStyle(
-                                color = Color.White,
-                                fontSize = 11.5.sp,
-                                fontWeight = FontWeight.Medium,
-                            ),
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                    }
-                    Box(
-                        modifier = Modifier
-                            .height(30.dp)
-                            .clip(RoundedCornerShape(999.dp))
-                            .background(Color(0xFFF5F5F7))
-                            .clickable {
-                                val finalLabel = customNameDraft.trim().ifEmpty { autoLabel }
-                                val orderedMods = modDefs.map { it.first }.filter { it in customMods }
-                                val id = "custom_${System.currentTimeMillis()}"
-                                val created = MorphShortcutDef(
-                                    id = id,
-                                    labelZh = finalLabel,
-                                    labelEn = finalLabel,
-                                    mods = orderedMods,
-                                    scan = customKeyChoice.scan,
-                                    isCustom = true,
-                                )
-                                onAddCustomKey(created)
-                                customNameDraft = ""
-                                customBuilderOpen = false
-                            }
-                            .padding(horizontal = 13.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            text = if (isEn) "Add" else "添加",
-                            color = Color(0xFF141519),
-                            fontSize = 11.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            style = MorphPillTextStyle,
-                        )
                     }
                 }
             }
         }
+    }
 
-        FlowRow(
-            modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(max = 210.dp)
-                .verticalScroll(rememberScrollState())
-                .padding(bottom = 4.dp),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            pool.forEach { def ->
-                Row(
-                    modifier = Modifier
-                        .height(29.dp)
-                        .clip(RoundedCornerShape(999.dp))
-                        .background(Color(0x12FFFFFF))
-                        .border(0.5.dp, Color(0x29FFFFFF), RoundedCornerShape(999.dp))
-                        .clickable {
-                            if (def.id !in order) onOrderChange(order + def.id)
-                        }
-                        .padding(start = 9.dp, end = if (def.isCustom) 5.dp else 9.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    if (def.id == "bksp") {
-                        Text(
-                            text = "＋",
-                            color = Color(0xD6FFFFFF),
-                            fontSize = 11.5.sp,
-                            fontWeight = FontWeight.Medium,
-                            style = MorphPillTextStyle,
-                        )
-                        MorphBackspaceIcon(
-                            tint = Color(0xD6FFFFFF),
-                            modifier = Modifier.size(width = 16.dp, height = 11.5.dp),
-                        )
+    val rightCard: @Composable (Modifier, Boolean) -> Unit = { cardMod, wide ->
+        L2GlassCard(modifier = cardMod, contentSpacing = 9.dp) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = if (isEn) "Available Keys (${pool.size})" else "可添加按键 (${pool.size})",
+                    color = L2Text1,
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    style = L2TightTextStyle,
+                )
+                L2HeaderPill(
+                    label = if (customBuilderOpen) {
+                        if (isEn) "Close" else "收起"
                     } else {
-                        Text(
-                            text = if (macHost) "＋ ${macMorphPoolLabel(def, isEn)}" else "＋ ${def.labelEn}",
-                            color = Color(0xD6FFFFFF),
-                            fontSize = 11.5.sp,
-                            fontWeight = FontWeight.Medium,
-                            style = MorphPillTextStyle,
-                        )
+                        if (isEn) "＋ Custom" else "＋ 自定义"
+                    },
+                    white = customBuilderOpen,
+                    onClick = { customBuilderOpen = !customBuilderOpen },
+                )
+            }
+
+            if (customBuilderOpen) {
+                val builderShape = RoundedCornerShape(13.dp)
+                val orderedModLabels = modDefs.filter { it.first in customMods }.map { it.second }
+                val autoLabel = if (macHost) {
+                    macComboLabel(customMods, customKeyChoice.label)
+                } else {
+                    (orderedModLabels + customKeyChoice.label).joinToString("+")
+                }
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(builderShape)
+                        .background(Color(0x42000000))
+                        .border(0.5.dp, Color(0x24FFFFFF), builderShape)
+                        .padding(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        modDefs.forEach { (scan, label) ->
+                            val active = scan in customMods
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(26.dp)
+                                    .clip(CircleShape)
+                                    .background(if (active) Color.White else Color(0x18FFFFFF))
+                                    .then(
+                                        if (active) Modifier else Modifier.border(0.5.dp, Color(0x24FFFFFF), CircleShape),
+                                    )
+                                    .clickable {
+                                        customMods = if (active) customMods - scan else customMods + scan
+                                    },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = label,
+                                    color = if (active) L2InkDark else Color(0xE0FFFFFF),
+                                    fontSize = 10.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    style = L2TightTextStyle,
+                                )
+                            }
+                        }
                     }
-                    if (def.isCustom) {
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        keyChoices.forEach { choice ->
+                            val selected = choice == customKeyChoice
+                            Box(
+                                modifier = Modifier
+                                    .height(25.dp)
+                                    .clip(CircleShape)
+                                    .background(if (selected) Color.White else Color(0x16FFFFFF))
+                                    .then(
+                                        if (selected) Modifier else Modifier.border(0.5.dp, Color(0x24FFFFFF), CircleShape),
+                                    )
+                                    .clickable { customKeyChoice = choice }
+                                    .padding(horizontal = 9.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = choice.label,
+                                    color = if (selected) L2InkDark else Color(0xE0FFFFFF),
+                                    fontSize = 10.5.sp,
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                    style = L2TightTextStyle,
+                                )
+                            }
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
                         Box(
                             modifier = Modifier
-                                .size(17.dp)
+                                .weight(1f)
+                                .height(30.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(Color(0x4D000000))
+                                .border(0.5.dp, Color(0x2BFFFFFF), RoundedCornerShape(10.dp))
+                                .padding(horizontal = 9.dp),
+                            contentAlignment = Alignment.CenterStart,
+                        ) {
+                            if (customNameDraft.isEmpty()) {
+                                Text(
+                                    text = if (isEn) "$autoLabel (optional rename)" else "$autoLabel（可留空直接用）",
+                                    color = L2Text3,
+                                    fontSize = 11.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    style = L2TightTextStyle,
+                                )
+                            }
+                            BasicTextField(
+                                value = customNameDraft,
+                                onValueChange = { if (it.length <= 16) customNameDraft = it },
+                                singleLine = true,
+                                cursorBrush = SolidColor(Color.White),
+                                textStyle = TextStyle(
+                                    color = Color.White,
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.Medium,
+                                ),
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .height(30.dp)
                                 .clip(CircleShape)
-                                .background(Color(0x24FFFFFF))
-                                .clickable { onDeleteCustomKey(def.id) },
+                                .background(Color.White)
+                                .liquidPress(pressedScale = 0.95f) {
+                                    val finalLabel = customNameDraft.trim().ifEmpty { autoLabel }
+                                    val orderedMods = modDefs.map { it.first }.filter { it in customMods }
+                                    val id = "custom_${System.currentTimeMillis()}"
+                                    val created = MorphShortcutDef(
+                                        id = id,
+                                        labelZh = finalLabel,
+                                        labelEn = finalLabel,
+                                        mods = orderedMods,
+                                        scan = customKeyChoice.scan,
+                                        isCustom = true,
+                                    )
+                                    onAddCustomKey(created)
+                                    customNameDraft = ""
+                                    customBuilderOpen = false
+                                }
+                                .padding(horizontal = 13.dp),
                             contentAlignment = Alignment.Center,
                         ) {
                             Text(
-                                text = "×",
-                                color = Color(0xCCFFFFFF),
-                                fontSize = 10.sp,
-                                style = MorphPillTextStyle,
+                                text = if (isEn) "Add" else "添加",
+                                color = L2InkDark,
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                style = L2TightTextStyle,
                             )
                         }
                     }
+                }
+            }
+
+            FlowRow(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = if (wide) 248.dp else 210.dp)
+                    .verticalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                pool.forEach { def ->
+                    Row(
+                        modifier = Modifier
+                            .height(27.dp)
+                            .clip(CircleShape)
+                            .background(Color(0x18FFFFFF))
+                            .border(0.5.dp, Color(0x26FFFFFF), CircleShape)
+                            .clickable {
+                                if (def.id !in order) onOrderChange(order + def.id)
+                            }
+                            .padding(start = 9.dp, end = if (def.isCustom) 5.dp else 9.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        if (def.id == "bksp") {
+                            Text(
+                                text = "＋",
+                                color = Color(0xE0FFFFFF),
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium,
+                                style = L2TightTextStyle,
+                            )
+                            MorphBackspaceIcon(
+                                tint = Color(0xE0FFFFFF),
+                                modifier = Modifier.size(width = 15.dp, height = 11.dp),
+                            )
+                        } else {
+                            Text(
+                                text = if (macHost) "＋ ${macMorphPoolLabel(def, isEn)}" else "＋ ${def.labelEn}",
+                                color = Color(0xE0FFFFFF),
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium,
+                                style = L2TightTextStyle,
+                            )
+                        }
+                        if (def.isCustom) {
+                            Box(
+                                modifier = Modifier
+                                    .size(15.dp)
+                                    .clip(CircleShape)
+                                    .background(Color(0x26FFFFFF))
+                                    .clickable { onDeleteCustomKey(def.id) },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = "×",
+                                    color = Color(0xE0FFFFFF),
+                                    fontSize = 9.5.sp,
+                                    style = L2TightTextStyle,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        L2SubHeader(
+            title = if (isEn) "Keyboard Shortcuts" else "自定义键盘快捷键",
+            backLabel = if (isEn) "Back" else "返回",
+            onBack = onBack,
+            trailing = {
+                L2HeaderPill(
+                    label = if (isEn) "Reset" else "重置默认",
+                    onClick = onResetDefault,
+                )
+            },
+        )
+        BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+            val wide = maxWidth >= L2WideBreakpoint
+            if (wide) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalAlignment = Alignment.Top,
+                ) {
+                    leftCard(Modifier.weight(0.48f), true)
+                    rightCard(Modifier.weight(0.52f), true)
+                }
+            } else {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    leftCard(Modifier.fillMaxWidth(), false)
+                    rightCard(Modifier.fillMaxWidth(), false)
                 }
             }
         }

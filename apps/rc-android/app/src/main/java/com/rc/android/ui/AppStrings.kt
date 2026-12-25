@@ -32,6 +32,7 @@ data class RcStrings(
     val themeLight: String,
     val themeDark: String,
     val glassTranslucencyTitle: String,
+    val glassBlurTitle: String,
     val langTitle: String,
     val langSystem: String,
     val langZh: String,
@@ -289,6 +290,7 @@ data class RcStrings(
 
     // Touch & Feedback Matrix
     val secTouchFeedback get() = if (isEn) "Touch & Feedback" else "触控与反馈"
+    val fbAppearanceCardTitle get() = if (isEn) "Appearance" else "界面外观"
     val fbColMode get() = if (isEn) "Mode" else "操作方式"
     val fbColRipple get() = if (isEn) "Ripple" else "波纹"
     val fbColHoldRing get() = if (isEn) "Hold Ring" else "长按圈"
@@ -316,6 +318,11 @@ data class RcStrings(
     val fbThreeFingerAutoImeSubtitle get() = if (isEn) "Also open system keyboard in Direct & Trackpad modes (4-finger avoids system screenshot; off: toolbar only)" else "直触与触控板模式下同步弹出系统键盘，支持四指避开系统截屏（关闭仅展开工具栏）"
     val fbTapTextAutoImeTitle get() = if (isEn) "Auto-Open Keyboard on Text Tap" else "点击输入框自动弹出系统键盘"
     val fbTapTextAutoImeSubtitle get() = if (isEn) "Open the system keyboard automatically when tapping a remote text field (off by default)" else "点击远程文本输入区域时自动弹出系统键盘（默认关闭）"
+    val fbCapsuleSizeTitle get() = if (isEn) "Floating Capsule Size" else "悬浮胶囊大小"
+    val fbCapsuleSizeShort get() = if (isEn) "Capsule Size" else "胶囊大小"
+    val fbCapsuleSizeSmall get() = if (isEn) "Small" else "小"
+    val fbCapsuleSizeMedium get() = if (isEn) "Medium" else "中"
+    val fbCapsuleSizeLarge get() = if (isEn) "Large" else "大"
 
     // File transfer
     fun fileSendTo(count: Int) = if (isEn) "Send to a computer ($count)" else "发送 $count 项到电脑"
@@ -348,6 +355,8 @@ data class RcStrings(
     fun fileOpenFailed(reason: String?) = if (isEn) "Cannot open: $reason" else "无法打开：$reason"
     val fileNoViewer get() = if (isEn) "No app can open this item. Find it in Files." else "没有应用可打开此项，请在系统文件管理器中查看"
     val fileOpen get() = if (isEn) "Open" else "打开"
+    val fileOpenDir get() = if (isEn) "Folder" else "打开目录"
+    val fileOpenDirFailed get() = if (isEn) "No file manager found. Check Download/RemoteControl." else "未找到可打开目录的文件管理器，请查看 Download/RemoteControl"
     val fileNoItems get() = if (isEn) "Nothing to send" else "没有可发送的内容"
     val fileUnreadable get() = if (isEn) "Cannot read selected files" else "无法读取所选文件"
     fun fileSkipped(count: Int) = if (isEn) "Skipped: $count unreadable" else "跳过 $count 个无法读取的文件"
@@ -648,6 +657,7 @@ val ZhRcStrings = RcStrings(
     themeLight = "浅色",
     themeDark = "深色",
     glassTranslucencyTitle = "背景通透度",
+    glassBlurTitle = "背景磨砂",
     langTitle = "语言",
     langSystem = "跟随系统",
     langZh = "中文",
@@ -900,6 +910,7 @@ val EnRcStrings = RcStrings(
     themeLight = "Light",
     themeDark = "Dark",
     glassTranslucencyTitle = "Background Translucency",
+    glassBlurTitle = "Glass Blur",
     langTitle = "Language",
     langSystem = "Auto",
     langZh = "中文",

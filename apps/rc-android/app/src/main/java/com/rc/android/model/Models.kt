@@ -6,7 +6,9 @@ import androidx.compose.ui.graphics.ImageBitmap
 import com.rc.android.input.KBM_DEFAULT_PROFILE_ID
 import java.util.Locale
 
-const val DEFAULT_GLASS_TRANSLUCENCY = 50
+const val GLASS_SCALE_BASELINE = 50
+const val DEFAULT_GLASS_TRANSLUCENCY = 37
+const val DEFAULT_GLASS_BLUR = 25
 
 enum class AppLayer {
     Devices,
@@ -90,8 +92,9 @@ enum class HapticLevel(val prefValue: String) {
         fun fromPref(raw: String?): HapticLevel = when (raw) {
             "off" -> OFF
             "light" -> LIGHT
+            "medium" -> MEDIUM
             "strong" -> STRONG
-            else -> MEDIUM
+            else -> LIGHT
         }
     }
 }
@@ -100,17 +103,17 @@ enum class HapticLevel(val prefValue: String) {
 data class FeedbackPrefs(
     val trackpadRipple: Boolean = true,
     val trackpadHoldRing: Boolean = true,
-    val trackpadHaptic: HapticLevel = HapticLevel.MEDIUM,
+    val trackpadHaptic: HapticLevel = HapticLevel.LIGHT,
     val directRipple: Boolean = true,
     val directHoldRing: Boolean = true,
-    val directHaptic: HapticLevel = HapticLevel.MEDIUM,
-    val nativeTouchHaptic: HapticLevel = HapticLevel.MEDIUM,
-    val keyboardWheelHaptic: HapticLevel = HapticLevel.MEDIUM,
-    val uiHaptic: HapticLevel = HapticLevel.MEDIUM,
+    val directHaptic: HapticLevel = HapticLevel.LIGHT,
+    val nativeTouchHaptic: HapticLevel = HapticLevel.LIGHT,
+    val keyboardWheelHaptic: HapticLevel = HapticLevel.LIGHT,
+    val uiHaptic: HapticLevel = HapticLevel.LIGHT,
     val showScrollWheel: Boolean = true,
     val showPanWheel: Boolean = true,
     val threeFingerAutoIme: Boolean = true,
-    val tapTextAutoIme: Boolean = false,
+    val tapTextAutoIme: Boolean = true,
 ) {
     fun hasHoldCueWarning(): Boolean =
         (!trackpadHoldRing && trackpadHaptic == HapticLevel.OFF) ||
@@ -164,7 +167,7 @@ data class FeedbackPrefs(
             showScrollWheel = readBool(KEY_SHOW_SCROLL_WHEEL, true),
             showPanWheel = readBool(KEY_SHOW_PAN_WHEEL, true),
             threeFingerAutoIme = readBool(KEY_THREE_FINGER_AUTO_IME, true),
-            tapTextAutoIme = readBool(KEY_TAP_TEXT_AUTO_IME, false),
+            tapTextAutoIme = readBool(KEY_TAP_TEXT_AUTO_IME, true),
         )
 
         fun fromPrefMap(map: Map<String, String?>): FeedbackPrefs = fromPrefReader(
@@ -545,7 +548,7 @@ data class HubAssetsState(
 data class EasyTierRoom(val name: String, val password: String, val peers: List<String>) {
     override fun toString() = "EasyTierRoom(redacted)"
 }
-enum class EasyTierOp { Idle, Installing, Uninstalling }
+enum class EasyTierOp { Idle, Installing, Uninstalling, Saving }
 data class EasyTierState(
     val installed: Boolean = false,
     val enabled: Boolean = false,
@@ -622,6 +625,7 @@ data class RcUiState(
     val modelName: String = "",
     val themeMode: ThemeMode = ThemeMode.System,
     val glassTranslucency: Int = DEFAULT_GLASS_TRANSLUCENCY,
+    val glassBlur: Int = DEFAULT_GLASS_BLUR,
     val appLanguage: AppLanguage = AppLanguage.System,
     val feedbackPrefs: FeedbackPrefs = FeedbackPrefs(),
     val networkCheck: NetworkCheckPhase = NetworkCheckPhase.Idle,

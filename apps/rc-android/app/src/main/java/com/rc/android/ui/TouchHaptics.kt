@@ -13,7 +13,7 @@ internal fun holdRingRadiusDp(mode: TouchMode): Int = if (mode == TouchMode.Dire
 
 internal fun playTouchHaptic(
     context: Context,
-    level: HapticLevel = HapticLevel.MEDIUM,
+    level: HapticLevel = HapticLevel.LIGHT,
     preview: Boolean = false,
 ) {
     VirtualGamepadHaptics.play(context, level, preview)

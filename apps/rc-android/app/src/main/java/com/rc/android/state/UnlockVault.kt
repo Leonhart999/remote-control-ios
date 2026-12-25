@@ -29,6 +29,9 @@ object UnlockVault {
     private const val MAX_SECRET_BYTES = 256
     private const val FILE_NAME = "unlock-vault.json"
 
+    internal fun validInput(hostId: String, utf8Size: Int): Boolean =
+        hostId.isNotBlank() && utf8Size in 1..MAX_SECRET_BYTES
+
     private fun vaultFile(context: Context): File = File(context.filesDir, FILE_NAME)
 
     private fun getOrCreateKey(): SecretKey {
@@ -96,9 +99,8 @@ object UnlockVault {
         isPin: Boolean,
         auto: Boolean,
     ): Boolean {
-        if (hostId.isBlank() || secret.isEmpty()) return false
         val plain = secret.toByteArray(Charsets.UTF_8)
-        if (plain.size > MAX_SECRET_BYTES) {
+        if (!validInput(hostId, plain.size)) {
             plain.fill(0)
             return false
         }

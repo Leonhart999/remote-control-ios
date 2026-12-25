@@ -68,6 +68,7 @@ object RcNative {
     external fun nativeSendFileText(json: String): Boolean
     external fun nativeCancelFileTransfer(json: String): Boolean
     external fun nativeRetryFileTransfer(json: String): Boolean
+    external fun nativeOpenFileTransferDir()
     /** Hardware form factor: 3 = phone, 4 = tablet. */
     external fun nativeSetSelfForm(form: Int)
     /** Sets or clears a local display alias for peer [idHex]. Blank restores the peer's own name. */

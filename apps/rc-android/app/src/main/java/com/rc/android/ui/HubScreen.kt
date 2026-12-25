@@ -1,5 +1,6 @@
 package com.rc.android.ui
 
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Canvas as AndroidCanvas
 import android.graphics.Matrix
@@ -9,6 +10,7 @@ import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.SweepGradient
 import android.view.Surface
+import com.rc.android.video.GlVideoTextureView
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
@@ -37,9 +39,12 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -47,13 +52,18 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.navigationBarsIgnoringVisibility
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsIgnoringVisibility
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
@@ -99,6 +109,8 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.rc.android.state.RcViewModel
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.movableContentOf
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
@@ -125,6 +137,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -134,6 +148,7 @@ import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInParent
 import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.contentDescription
@@ -153,6 +168,7 @@ import androidx.compose.ui.zIndex
 import com.rc.android.model.HINT_ELEVATED
 import com.rc.android.model.HINT_LOCKED
 import com.rc.android.model.HINT_NO_DISPLAY
+import com.rc.android.model.HubAssetsState
 import com.rc.android.model.isBlockingHint
 import com.rc.android.model.LiveStats
 import com.rc.android.model.MAX_VIRTUAL_DISPLAYS
@@ -168,6 +184,7 @@ import kotlin.math.ceil
 import kotlin.math.roundToInt
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 
 private data class DockAppGroup(
@@ -186,6 +203,7 @@ private sealed interface HubFlingTarget {
         }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun HubScreen(
     state: RcUiState,
@@ -202,6 +220,12 @@ fun HubScreen(
     onToggleOrientation: () -> Unit,
     onSurfaceReady: (Surface) -> Unit,
     onSurfaceDestroyed: (Surface) -> Unit,
+    routeSettled: Boolean = true,
+    heroTransitionActive: Boolean = false,
+    heroChromeProgress: () -> Float = { 0f },
+    onVideoBoundsChanged: (Rect) -> Unit = {},
+    onRegisterHeroEnterCapture: ((() -> Bitmap?)?) -> Unit = {},
+    onFirstRealFrameRendered: (() -> Unit)? = null,
 ) {
     val c = RcThemeColors.current
 
@@ -252,9 +276,14 @@ fun HubScreen(
         }
     }
     val glassBackdrop = rememberGlassBackdrop()
-    val showHalo = state.sessionPhase == SessionPhase.Connected && state.monitors.isNotEmpty()
-    val assets by viewModel<RcViewModel>().hubAssets.collectAsState()
-    val halo = rememberHalo(active = showHalo)
+    val haloVisible = state.sessionPhase == SessionPhase.Connected && state.hasFirstFrame && !heroTransitionActive
+    val hubAssetsFlow = viewModel<RcViewModel>().hubAssets
+    val halo = rememberHalo(active = routeSettled && haloVisible)
+    val haloAlphaState = animateFloatAsState(
+        targetValue = if (haloVisible) 1f else 0f,
+        animationSpec = tween(if (haloVisible) 300 else 160),
+        label = "haloAlpha",
+    )
     var tvBounds by remember { mutableStateOf(Rect.Zero) }
     var haloOrigin by remember { mutableStateOf(Offset.Zero) }
 
@@ -310,79 +339,93 @@ fun HubScreen(
         stale.forEach { monitorPillBounds.remove(it) }
     }
 
-    fun resolveFlingTarget(posInRoot: Offset): HubFlingTarget? {
-        val slopPx = with(density) { 10.dp.toPx() }
-        for ((monIdx, rect) in monitorPillBounds) {
-            if (!rect.isEmpty && rect.inflate(slopPx).contains(posInRoot)) {
-                return HubFlingTarget.MonitorPill(monIdx)
-            }
-        }
-        if (!tvBounds.isEmpty && tvBounds.contains(posInRoot)) {
-            val cur = latestState.currentMonitorIndex
-            if (latestState.monitors.any { it.index == cur }) {
-                return HubFlingTarget.TvPreview(cur)
-            }
-        }
-        return null
-    }
-
-    val handleFlingStart: (RunningWindowItem, Offset) -> Unit = { win, rootPos ->
-        playTouchHaptic(hubCtx, currentFeedbackPrefs.uiHaptic)
-        flingWindow = win
-        flingFingerRoot = rootPos
-        flingTarget = resolveFlingTarget(rootPos)
-    }
-
-    val handleFlingMove: (Offset) -> Unit = { rootPos ->
-        flingFingerRoot = rootPos
-        val nextTarget = resolveFlingTarget(rootPos)
-        if (nextTarget != flingTarget) {
-            if (nextTarget != null) {
-                playTouchHaptic(hubCtx, currentFeedbackPrefs.uiHaptic)
-            }
-            flingTarget = nextTarget
-        }
-    }
-
-    val handleFlingCancel: () -> Unit = {
-        flingWindow = null
-        flingTarget = null
-    }
-
-    val handleFlingEnd: () -> Unit = {
-        val droppedWin = flingWindow
-        val droppedTarget = flingTarget
-        flingWindow = null
-        flingTarget = null
-        if (droppedWin != null && droppedTarget != null) {
-            val st = latestState
-            val targetMonIdx = droppedTarget.targetMonitorIndex
-            val targetPos = st.monitors.indexOfFirst { it.index == targetMonIdx }
-            if (targetPos >= 0) {
-                playTouchHaptic(hubCtx, currentFeedbackPrefs.uiHaptic)
-                val monTitle = s.monitorTitle(st.monitors, targetPos)
-                val winLabel = droppedWin.title.ifBlank { droppedWin.appName }
-                if (droppedWin.monitor == targetMonIdx) {
-                    if (st.currentMonitorIndex != targetMonIdx) {
-                        latestOnSelectMonitor(targetMonIdx)
-                    }
-                    if (st.activeWindow?.hwnd != droppedWin.hwnd) {
-                        latestOnFocusWindow(droppedWin)
-                    }
-                    flingToastText = if (s.isEn) {
-                        "Focused \"$winLabel\" on $monTitle (tap preview for fullscreen)"
-                    } else {
-                        "已在 $monTitle 置顶「$winLabel」（点击预览进入全屏）"
-                    }
-                } else {
-                    latestOnMoveWindowToMonitor(droppedWin, targetMonIdx)
-                    flingToastText = if (s.isEn) {
-                        "Moved \"$winLabel\" to $monTitle (tap preview for fullscreen)"
-                    } else {
-                        "已将「$winLabel」移至 $monTitle（点击预览进入全屏）"
-                    }
+    val latestStrings by rememberUpdatedState(s)
+    val flingSlopPx = with(density) { 10.dp.toPx() }
+    val resolveFlingTarget: (Offset) -> HubFlingTarget? = remember(flingSlopPx) {
+        { posInRoot ->
+            var found: HubFlingTarget? = null
+            for ((monIdx, rect) in monitorPillBounds) {
+                if (!rect.isEmpty && rect.inflate(flingSlopPx).contains(posInRoot)) {
+                    found = HubFlingTarget.MonitorPill(monIdx)
+                    break
                 }
-                flingToastToken += 1
+            }
+            if (found == null && !tvBounds.isEmpty && tvBounds.contains(posInRoot)) {
+                val cur = latestState.currentMonitorIndex
+                if (latestState.monitors.any { it.index == cur }) {
+                    found = HubFlingTarget.TvPreview(cur)
+                }
+            }
+            found
+        }
+    }
+
+    val handleFlingStart: (RunningWindowItem, Offset) -> Unit = remember(hubCtx, resolveFlingTarget) {
+        { win, rootPos ->
+            playTouchHaptic(hubCtx, currentFeedbackPrefs.uiHaptic)
+            flingWindow = win
+            flingFingerRoot = rootPos
+            flingTarget = resolveFlingTarget(rootPos)
+        }
+    }
+
+    val handleFlingMove: (Offset) -> Unit = remember(hubCtx, resolveFlingTarget) {
+        { rootPos ->
+            flingFingerRoot = rootPos
+            val nextTarget = resolveFlingTarget(rootPos)
+            if (nextTarget != flingTarget) {
+                if (nextTarget != null) {
+                    playTouchHaptic(hubCtx, currentFeedbackPrefs.uiHaptic)
+                }
+                flingTarget = nextTarget
+            }
+        }
+    }
+
+    val handleFlingCancel: () -> Unit = remember {
+        {
+            flingWindow = null
+            flingTarget = null
+        }
+    }
+
+    val handleFlingEnd: () -> Unit = remember(hubCtx) {
+        {
+            val droppedWin = flingWindow
+            val droppedTarget = flingTarget
+            flingWindow = null
+            flingTarget = null
+            if (droppedWin != null && droppedTarget != null) {
+                val st = latestState
+                val strings = latestStrings
+                val targetMonIdx = droppedTarget.targetMonitorIndex
+                val targetPos = st.monitors.indexOfFirst { it.index == targetMonIdx }
+                if (targetPos >= 0) {
+                    playTouchHaptic(hubCtx, currentFeedbackPrefs.uiHaptic)
+                    val monTitle = strings.monitorTitle(st.monitors, targetPos)
+                    val winLabel = droppedWin.title.ifBlank { droppedWin.appName }
+                    if (droppedWin.monitor == targetMonIdx) {
+                        if (st.currentMonitorIndex != targetMonIdx) {
+                            latestOnSelectMonitor(targetMonIdx)
+                        }
+                        if (st.activeWindow?.hwnd != droppedWin.hwnd) {
+                            latestOnFocusWindow(droppedWin)
+                        }
+                        flingToastText = if (strings.isEn) {
+                            "Focused \"$winLabel\" on $monTitle (tap preview for fullscreen)"
+                        } else {
+                            "已在 $monTitle 置顶「$winLabel」（点击预览进入全屏）"
+                        }
+                    } else {
+                        latestOnMoveWindowToMonitor(droppedWin, targetMonIdx)
+                        flingToastText = if (strings.isEn) {
+                            "Moved \"$winLabel\" to $monTitle (tap preview for fullscreen)"
+                        } else {
+                            "已将「$winLabel」移至 $monTitle（点击预览进入全屏）"
+                        }
+                    }
+                    flingToastToken += 1
+                }
             }
         }
     }
@@ -395,35 +438,95 @@ fun HubScreen(
             .fillMaxSize()
             .onGloballyPositioned { hubRootOrigin = it.positionInRoot() },
     ) {
-        AmbientWallpaperBackground()
+        val isLandscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
+        val stableNavInsets = WindowInsets.navigationBarsIgnoringVisibility
+        val stableStatusInsets = if (isLandscape) WindowInsets(0, 0, 0, 0) else WindowInsets.statusBarsIgnoringVisibility
+        val navBottomDp = with(LocalDensity.current) {
+            stableNavInsets.getBottom(this).toDp()
+        }
 
+        // Only apply horizontal navigation-bar inset on the outer frame so the scrolling window
+        // card viewport bleeds all the way to the physical bottom edge (bottom clearance is
+        // applied inside LazyVerticalGrid's contentPadding and on the floating Dock).
+        // Use visibility-independent insets so restoring system bars after exiting Fullscreen
+        // never animates layout bounds or resizes the live video TextureView frame-by-frame.
         BoxWithConstraints(
             modifier = Modifier
                 .fillMaxSize()
-                .statusBarsPadding()
-                .navigationBarsPadding()
+                .windowInsetsPadding(stableStatusInsets)
+                .windowInsetsPadding(stableNavInsets.only(WindowInsetsSides.Horizontal))
                 .displayCutoutPadding(),
         ) {
-            val compactDock = maxWidth < 480.dp || maxHeight < 520.dp
-            val dockH = if (compactDock) 58f else 72f
-            val dockRoom = if (showFloatingDock) dockH + 14f else 0f
-            val stackedBottomClearance = if (showFloatingDock) (dockRoom + 24f).dp else 20.dp
+            val compactDock = maxHeight < 520.dp
+            val dockH = if (compactDock) 64f else 74f
+            val dockRoom = (if (showFloatingDock) dockH + 14f else 0f) + navBottomDp.value
+            val stackedBottomClearance = (if (showFloatingDock) dockH + 14f + 24f else 20f).dp + navBottomDp
 
             // First pass on the whole area decides the arrangement, which picks the top bar;
-            // the second pass below sizes everything in the space that is really left.
+            // keep dockRoom fixed to the full dock height here so async window list updates
+            // crossing 1 <-> 2 app groups never flip the whole Hub between stacked and side-by-side.
             val sideBySide = HubLayout.compute(
                 w = maxWidth.value - HUB_PAD_H * 2,
                 h = maxHeight.value - 58f,
                 pcRatio = mainRatio,
-                dockRoom = dockRoom,
+                dockRoom = dockH + 14f + navBottomDp.value,
             ).sideBySide
             val compactBar = sideBySide && maxHeight < 520.dp
             val showSpacesPill = state.sessionPhase == SessionPhase.Connected || state.monitors.isNotEmpty()
             val canCreateVirtual = state.sessionPhase == SessionPhase.Connected &&
                 state.monitors.count { it.isVirtual } < MAX_VIRTUAL_DISPLAYS
 
+            val latestDropHot by rememberUpdatedState(isTvDropHot)
+            val latestUseBackdrop by rememberUpdatedState(!sideBySide)
+            val latestRouteSettled by rememberUpdatedState(routeSettled)
+            val latestHeroTransitionActive by rememberUpdatedState(heroTransitionActive)
+            val latestOnVideoBoundsChanged by rememberUpdatedState(onVideoBoundsChanged)
+            val latestOnRegisterHeroEnterCapture by rememberUpdatedState(onRegisterHeroEnterCapture)
+            val latestOnFirstRealFrameRendered by rememberUpdatedState(onFirstRealFrameRendered)
+            val liveDesktopSlot = remember(
+                halo,
+                glassBackdrop,
+                onEnterFullscreen,
+                onOpenCreateVirtualDisplay,
+                onInstallVirtualDisplayDriver,
+                onReconnect,
+                onSurfaceReady,
+                onSurfaceDestroyed,
+            ) {
+                movableContentOf<Float, Float, Modifier> { tvW, tvH, slotMod ->
+                    HubLiveDesktop(
+                        state = latestState,
+                        tvWidthDp = tvW,
+                        tvHeightDp = tvH,
+                        cornerRadius = HUB_TV_RADIUS,
+                        halo = halo,
+                        routeSettled = latestRouteSettled,
+                        heroTransitionActive = latestHeroTransitionActive,
+                        onVideoBoundsChanged = latestOnVideoBoundsChanged,
+                        onRegisterHeroEnterCapture = latestOnRegisterHeroEnterCapture,
+                        onFirstRealFrameRendered = latestOnFirstRealFrameRendered,
+                        backdrop = if (latestUseBackdrop) glassBackdrop else null,
+                        isDropHot = latestDropHot,
+                        onEnterFullscreen = onEnterFullscreen,
+                        onOpenCreateVirtualDisplay = onOpenCreateVirtualDisplay,
+                        onInstallVirtualDisplayDriver = onInstallVirtualDisplayDriver,
+                        onReconnect = onReconnect,
+                        onSurfaceReady = onSurfaceReady,
+                        onSurfaceDestroyed = onSurfaceDestroyed,
+                        modifier = slotMod,
+                    )
+                }
+            }
+
             var sideDockX by remember { mutableStateOf(0f) }
             var sideDockW by remember { mutableStateOf(0f) }
+            val chromeModifier = Modifier.graphicsLayer {
+                val t = heroChromeProgress().coerceIn(0f, 1f)
+                alpha = 1f - t
+                val s = 1f - 0.04f * t
+                scaleX = s
+                scaleY = s
+            }
 
             if (sideBySide) {
                 val availH = maxHeight
@@ -433,7 +536,7 @@ fun HubScreen(
                     w = (maxWidth.value - HUB_PAD_H * 2).coerceAtLeast(1f),
                     h = (availH.value - contentTopOffset.value).coerceAtLeast(1f),
                     pcRatio = mainRatio,
-                    dockRoom = dockRoom,
+                    dockRoom = dockH + 14f + navBottomDp.value,
                     forceSide = true,
                 )
                 sideDockX = HUB_PAD_H + layout.tv.x
@@ -447,15 +550,15 @@ fun HubScreen(
                     // Dock sits strictly under the left TV, so right cards only need 24dp bottom breathing room.
                     MissionControlWindowsSection(
                         windows = orderedWindows,
-                        appIcons = assets.appIcons,
-                        windowThumbs = assets.windowThumbs,
+                        hubAssetsFlow = hubAssetsFlow,
                         selectedWindowHwnd = state.activeWindow?.hwnd,
                         pinnedAppKey = dockPinnedApp,
                         pulseToken = dockPulseToken,
                         columns = layout.columns,
                         topClearance = contentTopOffset,
-                        bottomClearance = 24.dp,
+                        bottomClearance = 24.dp + navBottomDp,
                         topFeather = true,
+                        bottomFeather = true,
                         onTapWindow = onFocusWindow,
                         flingEnabled = flingEnabled,
                         draggingWindowHwnd = flingWindow?.hwnd,
@@ -465,22 +568,13 @@ fun HubScreen(
                         onFlingCancel = handleFlingCancel,
                         modifier = Modifier
                             .offset(x = (HUB_PAD_H + layout.list.x).dp, y = 0.dp)
-                            .size(width = layout.list.w.dp, height = availH),
+                            .size(width = layout.list.w.dp, height = availH)
+                            .then(chromeModifier),
                     )
-                    HubLiveDesktop(
-                        state = state,
-                        tvWidthDp = layout.tv.w,
-                        tvHeightDp = layout.tv.h,
-                        cornerRadius = HUB_TV_RADIUS,
-                        halo = halo,
-                        isDropHot = isTvDropHot,
-                        onEnterFullscreen = onEnterFullscreen,
-                        onOpenCreateVirtualDisplay = onOpenCreateVirtualDisplay,
-                        onInstallVirtualDisplayDriver = onInstallVirtualDisplayDriver,
-                        onReconnect = onReconnect,
-                        onSurfaceReady = onSurfaceReady,
-                        onSurfaceDestroyed = onSurfaceDestroyed,
-                        modifier = Modifier
+                    liveDesktopSlot(
+                        layout.tv.w,
+                        layout.tv.h,
+                        Modifier
                             .offset(
                                 x = (HUB_PAD_H + layout.tv.x).dp,
                                 y = contentTopOffset + layout.tv.y.dp,
@@ -501,7 +595,7 @@ fun HubScreen(
                         onOpenCreateVirtualDisplay = onOpenCreateVirtualDisplay,
                         onCloseVirtualDisplay = onCloseVirtualDisplay,
                         onToggleOrientation = onToggleOrientation,
-                        modifier = Modifier.align(Alignment.TopStart),
+                        modifier = Modifier.align(Alignment.TopStart).then(chromeModifier),
                     )
                 }
             } else {
@@ -511,9 +605,23 @@ fun HubScreen(
                         liveStats = liveStats,
                         onBackToDevices = onBackToDevices,
                         onToggleOrientation = onToggleOrientation,
+                        modifier = chromeModifier,
                     )
-                    if (showSpacesPill) {
-                        Box(Modifier.fillMaxWidth().padding(top = 2.dp, bottom = 6.dp), contentAlignment = Alignment.Center) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(44.dp)
+                            .then(chromeModifier),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        androidx.compose.animation.AnimatedVisibility(
+                            visible = showSpacesPill,
+                            enter = fadeIn(tween(140, easing = IosNavEasing)) + scaleIn(
+                                tween(140, easing = IosNavEasing),
+                                initialScale = 0.96f,
+                            ),
+                            exit = fadeOut(tween(100)),
+                        ) {
                             MonitorSpacesPill(
                                 monitors = state.monitors,
                                 currentIndex = state.currentMonitorIndex,
@@ -569,15 +677,16 @@ fun HubScreen(
                         // behind the floating TV tray and Dock — never wrap animated HubLiveDesktop inside it.
                         MissionControlWindowsSection(
                             windows = orderedWindows,
-                            appIcons = assets.appIcons,
-                            windowThumbs = assets.windowThumbs,
+                            hubAssetsFlow = hubAssetsFlow,
                             selectedWindowHwnd = state.activeWindow?.hwnd,
                             pinnedAppKey = dockPinnedApp,
                             pulseToken = dockPulseToken,
                             columns = layout.columns,
                             topClearance = (layout.list.y + 6f).dp,
                             bottomClearance = stackedBottomClearance,
-                            topFeather = false,
+                            topFeather = true,
+                            topFeatherSolid = (layout.tv.h - 14f).coerceAtLeast(0f).dp,
+                            bottomFeather = true,
                             onTapWindow = onFocusWindow,
                             flingEnabled = flingEnabled,
                             draggingWindowHwnd = flingWindow?.hwnd,
@@ -588,23 +697,13 @@ fun HubScreen(
                             modifier = Modifier
                                 .offset(listBox.x.dp, listBox.y.dp)
                                 .size(listBox.w.dp, listBox.h.dp)
+                                .then(chromeModifier)
                                 .glassBackdropSource(glassBackdrop, active = showFloatingDock || stackedTrayBackdropAlive),
                         )
-                        HubLiveDesktop(
-                            state = state,
-                            tvWidthDp = layout.tv.w,
-                            tvHeightDp = layout.tv.h,
-                            cornerRadius = HUB_TV_RADIUS,
-                            halo = halo,
-                            backdrop = glassBackdrop,
-                            isDropHot = isTvDropHot,
-                            onEnterFullscreen = onEnterFullscreen,
-                            onOpenCreateVirtualDisplay = onOpenCreateVirtualDisplay,
-                            onInstallVirtualDisplayDriver = onInstallVirtualDisplayDriver,
-                            onReconnect = onReconnect,
-                            onSurfaceReady = onSurfaceReady,
-                            onSurfaceDestroyed = onSurfaceDestroyed,
-                            modifier = Modifier
+                        liveDesktopSlot(
+                            layout.tv.w,
+                            layout.tv.h,
+                            Modifier
                                 .offset(layout.tv.x.dp, layout.tv.y.dp)
                                 .size(layout.tv.w.dp, layout.tv.h.dp)
                                 .onGloballyPositioned { tvBounds = it.boundsInRoot() },
@@ -613,56 +712,71 @@ fun HubScreen(
                 }
             }
 
-            // Outer rotating halo + crisp 1.5dp luminous edge ring (drawn only when connected,
-            // outside the glassBackdropSource so the halo's turning never re-blurs the Dock).
-            if (showHalo) {
-                Box(
-                    Modifier
-                        .matchParentSize()
-                        .onGloballyPositioned { haloOrigin = it.positionInRoot() }
-                        .ambientHalo(halo, { tvBounds.translate(-haloOrigin) }, HUB_TV_RADIUS, isDark = c.isDark),
-                )
-            }
+            // Outer rotating halo + crisp 1.5dp luminous edge ring (drawn outside
+            // glassBackdropSource so the halo's turning never re-blurs the Dock).
+            Box(
+                Modifier
+                    .matchParentSize()
+                    .onGloballyPositioned { haloOrigin = it.positionInRoot() }
+                    .drawBehind {
+                        val a = haloAlphaState.value
+                        if (a > 0.005f) {
+                            drawHalo(
+                                halo = halo,
+                                frame = tvBounds.translate(-haloOrigin),
+                                cornerRadius = HUB_TV_RADIUS,
+                                isDark = c.isDark,
+                                alpha = a,
+                            )
+                        }
+                    },
+            )
 
-            // Floating Liquid Glass Dock with spring `dock-in` entrance:
+            // Floating Liquid Glass Dock:
             // - Side-by-side: strictly centered directly beneath the left TV (never covers right cards!)
             // - Stacked: centered at the bottom with 14dp breathing margin
+            val dockAvailWidthDp = if (sideBySide && sideDockW > 0f) {
+                sideDockW
+            } else {
+                (maxWidth.value - 24f).coerceAtLeast(1f)
+            }
             val dockContainerMod = if (sideBySide && sideDockW > 0f) {
                 Modifier
                     .align(Alignment.BottomStart)
                     .offset(x = sideDockX.dp)
                     .width(sideDockW.dp)
-                    .padding(bottom = 10.dp)
+                    .padding(bottom = 10.dp + navBottomDp)
             } else {
                 Modifier
                     .align(Alignment.BottomCenter)
                     .padding(horizontal = 12.dp)
-                    .padding(bottom = 14.dp)
+                    .padding(bottom = 14.dp + navBottomDp)
             }
+            val dockSlidePx = with(density) { 12.dp.roundToPx() }
             Box(
-                modifier = dockContainerMod,
+                modifier = dockContainerMod.then(chromeModifier),
                 contentAlignment = Alignment.BottomCenter,
             ) {
                 AnimatedVisibility(
                     visible = showFloatingDock,
-                    enter = fadeIn(tween(240)) +
+                    enter = fadeIn(tween(180, easing = IosNavEasing)) +
                         slideInVertically(
-                            initialOffsetY = { (it * 0.7f).toInt().coerceAtLeast(36) },
-                            animationSpec = spring(dampingRatio = 0.76f, stiffness = 360f),
-                        ) +
-                        scaleIn(
-                            initialScale = 0.92f,
-                            animationSpec = spring(dampingRatio = 0.76f, stiffness = 360f),
+                            initialOffsetY = { dockSlidePx },
+                            animationSpec = tween(180, easing = IosNavEasing),
                         ),
-                    exit = fadeOut(tween(150)) + slideOutVertically(tween(150)) { it / 2 },
+                    exit = fadeOut(tween(120, easing = IosNavEasing)) +
+                        slideOutVertically(
+                            targetOffsetY = { dockSlidePx },
+                            animationSpec = tween(120, easing = IosNavEasing),
+                        ),
                 ) {
                     MacOsFloatingDock(
                         appGroups = appGroups,
-                        appIcons = assets.appIcons,
-                        dockIcons = assets.dockIcons,
+                        hubAssetsFlow = hubAssetsFlow,
                         selectedAppKey = dockPinnedApp,
                         backdrop = if (sideBySide) null else glassBackdrop,
                         compact = compactDock,
+                        availWidthDp = dockAvailWidthDp,
                         onSelectAll = { dockPinnedApp = null },
                         onTapApp = { key ->
                             if (dockPinnedApp == key) {
@@ -789,20 +903,51 @@ private const val HUB_PAD_H = 14f
 private val HUB_TV_RADIUS = 14.dp
 
 @Composable
+private fun HubConnectionStatusText(
+    sessionPhase: SessionPhase,
+    liveStats: State<LiveStats>,
+    modifier: Modifier = Modifier,
+) {
+    val c = RcThemeColors.current
+    val s = RcL10n.current
+    val connStatus = formatConnectionStatus(sessionPhase, liveStats.value, s)
+    Box(
+        modifier = modifier.width(if (s.isEn) 112.dp else 96.dp),
+        contentAlignment = Alignment.CenterStart,
+    ) {
+        if (connStatus.isNotEmpty()) {
+            Text(
+                text = connStatus,
+                color = c.label2,
+                style = TextStyle(
+                    fontSize = 12.5.sp,
+                    lineHeight = 15.sp,
+                    fontWeight = FontWeight.Medium,
+                    fontFeatureSettings = "tnum",
+                    platformStyle = PlatformTextStyle(includeFontPadding = false),
+                ),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+@Composable
 private fun PortraitHubTopBar(
     state: RcUiState,
     liveStats: State<LiveStats>,
     onBackToDevices: () -> Unit,
     onToggleOrientation: () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     val c = RcThemeColors.current
     val s = RcL10n.current
     val devName = state.activeDevice?.name ?: if (state.hostMac) "Mac" else "Windows"
-    val connStatus = formatConnectionStatus(state, liveStats.value, s)
     val isLive = state.sessionPhase == SessionPhase.Connected
 
     Box(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .heightIn(min = 48.dp)
             .padding(horizontal = 10.dp, vertical = 4.dp),
@@ -819,8 +964,13 @@ private fun PortraitHubTopBar(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            if (isLive) {
-                StatusDot(color = c.green, size = 6.dp)
+            Box(
+                modifier = Modifier.size(6.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                if (isLive) {
+                    StatusDot(color = c.green, size = 6.dp)
+                }
             }
             Text(
                 text = devName,
@@ -835,20 +985,10 @@ private fun PortraitHubTopBar(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f, fill = false),
             )
-            if (connStatus.isNotEmpty()) {
-                Text(
-                    text = connStatus,
-                    color = c.label2,
-                    style = TextStyle(
-                        fontSize = 12.5.sp,
-                        lineHeight = 15.sp,
-                        fontWeight = FontWeight.Medium,
-                        fontFeatureSettings = "tnum",
-                        platformStyle = PlatformTextStyle(includeFontPadding = false),
-                    ),
-                    maxLines = 1,
-                )
-            }
+            HubConnectionStatusText(
+                sessionPhase = state.sessionPhase,
+                liveStats = liveStats,
+            )
         }
 
         LiquidNavCircleButton(
@@ -885,7 +1025,6 @@ private fun WideHubTopBar(
     val c = RcThemeColors.current
     val s = RcL10n.current
     val devName = state.activeDevice?.name ?: if (state.hostMac) "Mac" else "Windows"
-    val connStatus = formatConnectionStatus(state, liveStats.value, s)
     val isLive = state.sessionPhase == SessionPhase.Connected
 
     Row(
@@ -914,8 +1053,13 @@ private fun WideHubTopBar(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                if (isLive) {
-                    StatusDot(color = c.green, size = 6.dp)
+                Box(
+                    modifier = Modifier.size(6.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (isLive) {
+                        StatusDot(color = c.green, size = 6.dp)
+                    }
                 }
                 Text(
                     text = devName,
@@ -928,20 +1072,10 @@ private fun WideHubTopBar(
                     ),
                     maxLines = 1,
                 )
-                if (connStatus.isNotEmpty()) {
-                    Text(
-                        text = connStatus,
-                        color = c.label2,
-                        style = TextStyle(
-                            fontSize = 12.5.sp,
-                            lineHeight = 15.sp,
-                            fontWeight = FontWeight.Medium,
-                            fontFeatureSettings = "tnum",
-                            platformStyle = PlatformTextStyle(includeFontPadding = false),
-                        ),
-                        maxLines = 1,
-                    )
-                }
+                HubConnectionStatusText(
+                    sessionPhase = state.sessionPhase,
+                    liveStats = liveStats,
+                )
             }
         }
 
@@ -1001,17 +1135,22 @@ private fun MonitorSpacesPill(
     val pillShape = RoundedCornerShape(999.dp)
     val tabBounds = remember { mutableStateMapOf<Int, Pair<Float, Float>>() }
     val activeBounds = tabBounds[currentIndex]
+    val thumbLeftAnim = remember { Animatable(0f) }
+    val thumbWidthAnim = remember { Animatable(0f) }
+    var thumbInitialized by remember { mutableStateOf(false) }
 
-    val thumbLeftPx by animateFloatAsState(
-        targetValue = activeBounds?.first ?: 0f,
-        animationSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = 520f),
-        label = "monThumbX",
-    )
-    val thumbWidthPx by animateFloatAsState(
-        targetValue = activeBounds?.second ?: 0f,
-        animationSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = 520f),
-        label = "monThumbW",
-    )
+    LaunchedEffect(activeBounds) {
+        val bounds = activeBounds ?: return@LaunchedEffect
+        if (!thumbInitialized) {
+            thumbInitialized = true
+            thumbLeftAnim.snapTo(bounds.first)
+            thumbWidthAnim.snapTo(bounds.second)
+        } else {
+            val spec = spring<Float>(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = 520f)
+            launch { thumbLeftAnim.animateTo(bounds.first, spec) }
+            launch { thumbWidthAnim.animateTo(bounds.second, spec) }
+        }
+    }
 
     Box(
         modifier = modifier
@@ -1020,6 +1159,8 @@ private fun MonitorSpacesPill(
             .padding(3.dp)
             .horizontalScroll(rememberScrollState()),
     ) {
+        val thumbLeftPx = if (thumbInitialized) thumbLeftAnim.value else (activeBounds?.first ?: 0f)
+        val thumbWidthPx = if (thumbInitialized) thumbWidthAnim.value else (activeBounds?.second ?: 0f)
         if (activeBounds != null && thumbWidthPx > 1f) {
             val leftDp = with(density) { thumbLeftPx.toDp() }
             val widthDp = with(density) { thumbWidthPx.toDp() }
@@ -1369,6 +1510,11 @@ private fun HubLiveDesktop(
     tvHeightDp: Float,
     cornerRadius: Dp,
     halo: HaloState,
+    routeSettled: Boolean,
+    heroTransitionActive: Boolean,
+    onVideoBoundsChanged: (Rect) -> Unit,
+    onRegisterHeroEnterCapture: ((() -> Bitmap?)?) -> Unit,
+    onFirstRealFrameRendered: (() -> Unit)?,
     onEnterFullscreen: () -> Unit,
     onOpenCreateVirtualDisplay: () -> Unit,
     onInstallVirtualDisplayDriver: () -> Unit,
@@ -1394,7 +1540,7 @@ private fun HubLiveDesktop(
 
     // Always prefer live decoded stream dimensions so tapping a window on a portrait/ultrawide
     // monitor smoothly transitions into the Scheme 2 Liquid Glass tray even before monitor-tab sync.
-    val (_, isTray) = remember(
+    val (stage, isTray) = remember(
         state.monitors,
         state.currentMonitorIndex,
         state.sessionPhase,
@@ -1407,6 +1553,63 @@ private fun HubLiveDesktop(
         cornerRadius,
     ) {
         computeHubStage(state, tvWidthDp, tvHeightDp, cornerRadius.value)
+    }
+
+    var textureViewRef by remember { mutableStateOf<GlVideoTextureView?>(null) }
+    var outerBoundsInRoot by remember { mutableStateOf(Rect.Zero) }
+    val latestStage by rememberUpdatedState(stage)
+    val latestTvW by rememberUpdatedState(tvWidthDp)
+    val latestTvH by rememberUpdatedState(tvHeightDp)
+    val latestOnVideoBoundsChanged by rememberUpdatedState(onVideoBoundsChanged)
+    val latestOnRegisterHeroEnterCapture by rememberUpdatedState(onRegisterHeroEnterCapture)
+
+    LaunchedEffect(outerBoundsInRoot, stage, tvWidthDp, tvHeightDp) {
+        if (!outerBoundsInRoot.isEmpty && tvWidthDp > 0f && tvHeightDp > 0f) {
+            val sx = outerBoundsInRoot.width / tvWidthDp
+            val sy = outerBoundsInRoot.height / tvHeightDp
+            val videoRect = Rect(
+                left = outerBoundsInRoot.left + stage.x * sx,
+                top = outerBoundsInRoot.top + stage.y * sy,
+                right = outerBoundsInRoot.left + (stage.x + stage.w) * sx,
+                bottom = outerBoundsInRoot.top + (stage.y + stage.h) * sy,
+            )
+            latestOnVideoBoundsChanged(videoRect)
+        }
+    }
+
+    DisposableEffect(Unit) {
+        latestOnRegisterHeroEnterCapture {
+            val view = textureViewRef ?: return@latestOnRegisterHeroEnterCapture null
+            if (!view.isAvailable || view.width <= 0 || view.height <= 0) {
+                return@latestOnRegisterHeroEnterCapture null
+            }
+            try {
+                val vw = view.width
+                val vh = view.height
+                val longEdge = maxOf(vw, vh)
+                val scale = if (longEdge > 720) 720f / longEdge else 1f
+                val bw = (vw * scale).roundToInt().coerceAtLeast(1)
+                val bh = (vh * scale).roundToInt().coerceAtLeast(1)
+                val full = view.getBitmap(bw, bh) ?: return@latestOnRegisterHeroEnterCapture null
+                val st = latestStage
+                if (!st.tray || latestTvW <= 0f || latestTvH <= 0f) {
+                    full
+                } else {
+                    val cx = ((st.x / latestTvW) * full.width).roundToInt().coerceIn(0, full.width - 1)
+                    val cy = ((st.y / latestTvH) * full.height).roundToInt().coerceIn(0, full.height - 1)
+                    val cw = ((st.w / latestTvW) * full.width).roundToInt().coerceIn(1, full.width - cx)
+                    val ch = ((st.h / latestTvH) * full.height).roundToInt().coerceIn(1, full.height - cy)
+                    val cropped = Bitmap.createBitmap(full, cx, cy, cw, ch)
+                    if (cropped !== full) full.recycle()
+                    cropped
+                }
+            } catch (_: Throwable) {
+                null
+            }
+        }
+        onDispose {
+            latestOnRegisterHeroEnterCapture(null)
+        }
     }
 
     // Increment synchronously on monitor change so the GL renderer snapshots the previous
@@ -1491,9 +1694,11 @@ private fun HubLiveDesktop(
 
     Box(
         modifier = modifier
+            .onGloballyPositioned { outerBoundsInRoot = it.boundsInRoot() }
             .graphicsLayer {
                 scaleX = tvHotScale
                 scaleY = tvHotScale
+                alpha = if (heroTransitionActive) 0f else 1f
             }
             .drawBehind {
                 if (isDropHot) {
@@ -1546,8 +1751,8 @@ private fun HubLiveDesktop(
                                 Modifier.glassBackdropBlur(
                                     backdrop = backdrop!!,
                                     pageColor = c.bg,
-                                    radius = 32.dp,
-                                    saturation = 1.65f,
+                                    radius = scaleGlassBlurRadius(16.dp, LocalGlassBlur.current),
+                                    saturation = 1.85f,
                                 )
                             } else {
                                 Modifier
@@ -1602,34 +1807,54 @@ private fun HubLiveDesktop(
             // Fixed-size transparent RGBA TextureView filling the outer TV box: GPU shader draws
             // the rounded floating video card, soft shadow, glass rim, smooth aspect morph, and
             // 1-FBO cross-dissolve — zero SurfaceView resize wobble and full Liquid Glass visibility.
-            HubStageVideoSurface(
-                streamWidth = state.streamMeta.width,
-                streamHeight = state.streamMeta.height,
-                outerCornerRadius = cornerRadius,
-                darkTheme = c.isDark,
-                switchToken = switchToken,
-                onSurfaceReady = onSurfaceReady,
-                onSurfaceDestroyed = onSurfaceDestroyed,
-                sampleColor = isTray && isLive && state.hasFirstFrame,
-                onDominantColor = { r, g, b ->
-                    val prev = sampledRgb
-                    if (prev == null ||
-                        abs(prev.first - r) > 0.025f ||
-                        abs(prev.second - g) > 0.025f ||
-                        abs(prev.third - b) > 0.025f
-                    ) {
-                        sampledRgb = Triple(r, g, b)
-                    }
-                },
-                modifier = Modifier.fillMaxSize(),
-            )
+            // Defer cold TextureView + EGL/shader init until the Devices -> Hub route settles;
+            // Fullscreen -> Hub already has a frame and mounts at once.
+            var stageSurfaceReady by remember { mutableStateOf(state.hasFirstFrame || routeSettled) }
+            LaunchedEffect(state.hasFirstFrame, routeSettled) {
+                if (!stageSurfaceReady && (state.hasFirstFrame || routeSettled)) {
+                    stageSurfaceReady = true
+                }
+            }
+            if (stageSurfaceReady) {
+                HubStageVideoSurface(
+                    streamWidth = state.streamMeta.width,
+                    streamHeight = state.streamMeta.height,
+                    outerCornerRadius = cornerRadius,
+                    darkTheme = c.isDark,
+                    switchToken = switchToken,
+                    onSurfaceReady = onSurfaceReady,
+                    onSurfaceDestroyed = onSurfaceDestroyed,
+                    onTextureViewChanged = { textureViewRef = it },
+                    onFirstRealFrameRendered = onFirstRealFrameRendered,
+                    sampleColor = isTray && isLive && state.hasFirstFrame,
+                    onDominantColor = { r, g, b ->
+                        val prev = sampledRgb
+                        if (prev == null ||
+                            abs(prev.first - r) > 0.025f ||
+                            abs(prev.second - g) > 0.025f ||
+                            abs(prev.third - b) > 0.025f
+                        ) {
+                            sampledRgb = Triple(r, g, b)
+                        }
+                    },
+                    modifier = Modifier.fillMaxSize(),
+                )
+            }
 
             // Bottom-right translucent glass "进入全屏" pill matching android.html `.tv-full`
-            if (isLive && state.hasFirstFrame && !noDisplay) {
+            AnimatedVisibility(
+                visible = isLive && state.hasFirstFrame && !noDisplay && !heroTransitionActive,
+                enter = fadeIn(tween(160, delayMillis = 60, easing = IosNavEasing)) + scaleIn(
+                    tween(160, delayMillis = 60, easing = IosNavEasing),
+                    initialScale = 0.94f,
+                ),
+                exit = fadeOut(tween(100)),
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(10.dp),
+            ) {
                 Row(
                     modifier = Modifier
-                        .align(Alignment.BottomEnd)
-                        .padding(10.dp)
                         .shadow(
                             elevation = 8.dp,
                             shape = RoundedCornerShape(999.dp),
@@ -1723,7 +1948,7 @@ private fun HubLiveDesktop(
             AnimatedVisibility(
                 visible = showOverlay,
                 enter = fadeIn(tween(240)),
-                exit = fadeOut(tween(200)),
+                exit = fadeOut(tween(200, easing = IosNavEasing)),
                 modifier = Modifier.fillMaxSize(),
             ) {
                 Box(
@@ -1859,8 +2084,7 @@ private fun HubLiveDesktop(
 @Composable
 private fun MissionControlWindowsSection(
     windows: List<RunningWindowItem>,
-    appIcons: Map<String, ImageBitmap>,
-    windowThumbs: Map<Long, ImageBitmap>,
+    hubAssetsFlow: StateFlow<HubAssetsState>,
     selectedWindowHwnd: Long?,
     pinnedAppKey: String?,
     pulseToken: Int,
@@ -1868,6 +2092,8 @@ private fun MissionControlWindowsSection(
     topClearance: Dp,
     bottomClearance: Dp,
     topFeather: Boolean = false,
+    topFeatherSolid: Dp = 0.dp,
+    bottomFeather: Boolean = false,
     onTapWindow: (RunningWindowItem) -> Unit,
     flingEnabled: Boolean = false,
     draggingWindowHwnd: Long? = null,
@@ -1877,59 +2103,146 @@ private fun MissionControlWindowsSection(
     onFlingCancel: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
+    val assets by hubAssetsFlow.collectAsState()
+    val appIcons = assets.appIcons
+    val windowThumbs = assets.windowThumbs
     val c = RcThemeColors.current
     val s = RcL10n.current
     val gridState = rememberLazyGridState()
     val compact = false
 
+    var lastScrollTrigger by remember { mutableStateOf(pinnedAppKey to pulseToken) }
     LaunchedEffect(pinnedAppKey, pulseToken) {
+        val trigger = pinnedAppKey to pulseToken
+        if (trigger == lastScrollTrigger) return@LaunchedEffect
+        lastScrollTrigger = trigger
         if (windows.isNotEmpty()) {
             gridState.animateScrollToItem(0)
         }
     }
 
-    val featherModifier = if (topFeather) {
+    val canScrollForward by remember(gridState) { derivedStateOf { gridState.canScrollForward } }
+    val bottomFadeStrength by animateFloatAsState(
+        targetValue = if (bottomFeather && canScrollForward) 1f else 0f,
+        animationSpec = tween(180),
+        label = "hubGridBottomFade",
+    )
+
+    val featherModifier = if (windows.isNotEmpty() && (topFeather || bottomFeather)) {
         Modifier
             .graphicsLayer(compositingStrategy = CompositingStrategy.Offscreen)
             .drawWithCache {
                 val fadePx = 28.dp.toPx().coerceAtMost(size.height * 0.2f)
-                val fade = Brush.verticalGradient(
-                    0f to Color.Transparent, 0.5f to Color(0x99000000), 1f to Color.Black,
-                    startY = 0f, endY = fadePx,
-                )
+                val solidTopPx = if (topFeather) {
+                    topFeatherSolid.toPx().coerceIn(0f, (size.height - fadePx).coerceAtLeast(0f))
+                } else {
+                    0f
+                }
+                val topFade = if (topFeather && fadePx > 1f) {
+                    Brush.verticalGradient(
+                        0f to Color.Transparent, 0.5f to Color(0x99000000), 1f to Color.Black,
+                        startY = solidTopPx, endY = solidTopPx + fadePx,
+                    )
+                } else {
+                    null
+                }
+                val bottomStartY = (size.height - fadePx).coerceAtLeast(0f)
+                val bottomCutout = if (bottomFeather && fadePx > 1f) {
+                    Brush.verticalGradient(
+                        0f to Color.Transparent,
+                        0.5f to Color(0x66000000),
+                        1f to Color.Black,
+                        startY = bottomStartY,
+                        endY = size.height,
+                    )
+                } else {
+                    null
+                }
                 onDrawWithContent {
                     drawContent()
-                    if (fadePx > 1f) drawRect(fade, size = Size(size.width, fadePx), blendMode = BlendMode.DstIn)
+                    if (solidTopPx > 0.5f) {
+                        drawRect(
+                            color = Color.Transparent,
+                            topLeft = Offset.Zero,
+                            size = Size(size.width, solidTopPx),
+                            blendMode = BlendMode.DstIn,
+                        )
+                    }
+                    if (topFade != null) {
+                        drawRect(
+                            brush = topFade,
+                            topLeft = Offset(0f, solidTopPx),
+                            size = Size(size.width, fadePx),
+                            blendMode = BlendMode.DstIn,
+                        )
+                    }
+                    val strength = bottomFadeStrength
+                    if (bottomCutout != null && strength > 0.01f) {
+                        drawRect(
+                            brush = bottomCutout,
+                            topLeft = Offset(0f, bottomStartY),
+                            size = Size(size.width, fadePx),
+                            alpha = strength,
+                            blendMode = BlendMode.DstOut,
+                        )
+                    }
                 }
             }
     } else {
         Modifier
     }
 
+    val hasWindows = windows.isNotEmpty()
+    val gridAppearState = animateFloatAsState(
+        targetValue = if (hasWindows) 1f else 0f,
+        animationSpec = tween(180, easing = IosNavEasing),
+        label = "hubGridAppear",
+    )
+    var showEmptyHint by remember { mutableStateOf(false) }
+    LaunchedEffect(hasWindows) {
+        if (hasWindows) {
+            showEmptyHint = false
+        } else {
+            delay(500L)
+            showEmptyHint = true
+        }
+    }
+
     Box(modifier = modifier.then(featherModifier)) {
-        if (windows.isEmpty()) {
-            Box(
-                modifier = Modifier
-                    .padding(top = topClearance)
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(15.dp))
-                    .background(c.bgCard)
-                    .padding(horizontal = 16.dp, vertical = 22.dp),
-                contentAlignment = Alignment.Center,
+        if (!hasWindows) {
+            androidx.compose.animation.AnimatedVisibility(
+                visible = showEmptyHint,
+                enter = fadeIn(tween(180, easing = IosNavEasing)),
+                exit = fadeOut(tween(100)),
             ) {
-                Text(
-                    text = s.hubWaitingWindows,
-                    color = c.label3,
-                    fontSize = 12.sp,
-                    lineHeight = 18.sp,
-                )
+                Box(
+                    modifier = Modifier
+                        .padding(top = topClearance)
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(15.dp))
+                        .background(c.bgCard)
+                        .padding(horizontal = 16.dp, vertical = 22.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = s.hubWaitingWindows,
+                        color = c.label3,
+                        fontSize = 12.sp,
+                        lineHeight = 18.sp,
+                    )
+                }
             }
         } else {
             LazyVerticalGrid(
                 state = gridState,
                 columns = GridCells.Fixed(columns),
                 modifier = Modifier
-                    .fillMaxSize(),
+                    .fillMaxSize()
+                    .graphicsLayer {
+                        val a = gridAppearState.value
+                        alpha = a
+                        translationY = (1f - a) * 6.dp.toPx()
+                    },
                 contentPadding = PaddingValues(top = topClearance, bottom = bottomClearance),
                 horizontalArrangement = Arrangement.spacedBy(HubLayout.CARD_GAP.dp),
                 verticalArrangement = Arrangement.spacedBy(HubLayout.CARD_GAP.dp),
@@ -1990,6 +2303,13 @@ private fun cleanWindowSubtitle(rawTitle: String, appName: String): String {
     return if (cleaned.equals(app, ignoreCase = true)) "" else cleaned
 }
 
+private val WindowCardRadius = 16.dp
+private val WindowCardShape = RoundedCornerShape(WindowCardRadius)
+private val WindowCardScrimBrush = Brush.verticalGradient(
+    0.0f to Color.Transparent,
+    1.0f to Color(0x94000000),
+)
+
 /**
  * A2+ Pure Apple Thumbnail Card:
  * - Zero solid black footer; full-bleed 16:10.5 rounded window thumbnail
@@ -2017,8 +2337,21 @@ private fun WindowThumbCard(
     val c = RcThemeColors.current
     val s = RcL10n.current
     val style = remember(window.appKey) { appVisualFor(window.appKey) }
-    val cardRadius = 16.dp
-    val cardShape = RoundedCornerShape(cardRadius)
+    val cardRadius = WindowCardRadius
+    val cardShape = WindowCardShape
+    val fallbackGlowBrush = remember(style, c.isDark) {
+        Brush.radialGradient(
+            colors = listOf(
+                style.topColor.copy(alpha = if (c.isDark) 0.28f else 0.16f),
+                Color.Transparent,
+            ),
+            center = Offset(0.5f, 0.38f),
+            radius = 420f,
+        )
+    }
+    val fallbackIconBrush = remember(style) {
+        Brush.verticalGradient(listOf(style.topColor, style.bottomColor))
+    }
     val subtitle = remember(window.title, window.appName) {
         cleanWindowSubtitle(window.title, window.appName)
     }
@@ -2145,16 +2478,7 @@ private fun WindowThumbCard(
                     modifier = Modifier
                         .fillMaxSize()
                         .background(baseBg)
-                        .background(
-                            Brush.radialGradient(
-                                colors = listOf(
-                                    style.topColor.copy(alpha = if (c.isDark) 0.28f else 0.16f),
-                                    Color.Transparent,
-                                ),
-                                center = Offset(0.5f, 0.38f),
-                                radius = 420f,
-                            ),
-                        ),
+                        .background(fallbackGlowBrush),
                     contentAlignment = Alignment.Center,
                 ) {
                     val iconSize = if (compact) 30.dp else 36.dp
@@ -2174,9 +2498,7 @@ private fun WindowThumbCard(
                                 .padding(bottom = 14.dp)
                                 .size(iconSize)
                                 .clip(RoundedCornerShape(10.dp))
-                                .background(
-                                    Brush.verticalGradient(listOf(style.topColor, style.bottomColor)),
-                                ),
+                                .background(fallbackIconBrush),
                             contentAlignment = Alignment.Center,
                         ) {
                             Icon(
@@ -2219,12 +2541,7 @@ private fun WindowThumbCard(
                     .align(Alignment.BottomCenter)
                     .fillMaxWidth()
                     .fillMaxHeight(0.42f)
-                    .background(
-                        Brush.verticalGradient(
-                            0.0f to Color.Transparent,
-                            1.0f to Color(0x94000000),
-                        ),
-                    ),
+                    .background(WindowCardScrimBrush),
             )
 
             // Centered glass cue pill on selected non-minimized card (`.card .go-cue`, top 44%, spring `cue-in`)
@@ -2300,7 +2617,7 @@ private fun WindowThumbCard(
                         modifier = Modifier
                             .size(13.dp)
                             .clip(RoundedCornerShape(3.5.dp))
-                            .background(Brush.verticalGradient(listOf(style.topColor, style.bottomColor))),
+                            .background(fallbackIconBrush),
                         contentAlignment = Alignment.Center,
                     ) {
                         Icon(
@@ -2341,8 +2658,6 @@ private fun WindowThumbCard(
     }
 }
 
-private val DOCK_HEADROOM = 16.dp
-
 internal data class DockMetrics(
     val tileDp: Float,
     val gapDp: Float,
@@ -2354,11 +2669,11 @@ internal fun computeDockMetrics(
     totalIcons: Int,
     compact: Boolean,
 ): DockMetrics {
-    val baseTile = if (compact) 42f else 48f
-    val minTile = if (compact) 34f else 38f
+    val baseTile = if (compact) 50f else 56f
+    val minTile = if (compact) 44f else 48f
     val baseGap = if (compact) 6f else 8f
-    val minGap = 4f
-    val padH = if (compact) 8f else 10f
+    val minGap = if (compact) 4f else 6f
+    val padH = if (compact) 10f else 12f
     // Rendered width is 2*padH + divider (1dp + gap + (gap-2)) + inner row padding (4dp)
     // = 2*padH + 3 + totalIcons*(tile + gap), plus 2dp rounding cushion.
     val fixed = padH * 2f + 5f
@@ -2376,92 +2691,353 @@ internal fun computeDockMetrics(
     }
 }
 
+private val TahoeAirDarkRim = Brush.linearGradient(
+    0.00f to Color(0xADFFFFFF),
+    0.34f to Color(0x29FFFFFF),
+    0.64f to Color(0x14FFFFFF),
+    1.00f to Color(0x66FFFFFF),
+)
+private val TahoeAirLightRim = Brush.linearGradient(
+    0.00f to Color(0xF5FFFFFF),
+    0.34f to Color(0x140F172A),
+    0.64f to Color(0x1F0F172A),
+    1.00f to Color(0xD9FFFFFF),
+)
+private val TahoeAirDarkSheen = Brush.verticalGradient(
+    0.00f to Color(0x2EFFFFFF),
+    0.36f to Color(0x0AFFFFFF),
+    0.58f to Color.Transparent,
+    1.00f to Color(0x14FFFFFF),
+)
+private val TahoeAirLightSheen = Brush.verticalGradient(
+    0.00f to Color(0x80FFFFFF),
+    0.36f to Color(0x14FFFFFF),
+    0.58f to Color.Transparent,
+    1.00f to Color(0x14FFFFFF),
+)
+private val TahoeAirDarkInnerMeniscus = Brush.verticalGradient(
+    0.00f to Color(0x70FFFFFF),
+    0.20f to Color.Transparent,
+    0.80f to Color.Transparent,
+    1.00f to Color(0x24FFFFFF),
+)
+private val TahoeAirLightInnerMeniscus = Brush.verticalGradient(
+    0.00f to Color(0xEBFFFFFF),
+    0.20f to Color.Transparent,
+    0.80f to Color.Transparent,
+    1.00f to Color(0x100F172A),
+)
+private val TahoeLensDarkFill = Brush.verticalGradient(
+    0.00f to Color(0x47FFFFFF),
+    0.55f to Color(0x26FFFFFF),
+    1.00f to Color(0x1CFFFFFF),
+)
+private val TahoeLensDarkAccentGlow = Brush.verticalGradient(
+    0.00f to Color(0x334DA3FF),
+    1.00f to Color(0x260A84FF),
+)
+private val TahoeLensLightFill = Brush.verticalGradient(
+    0.00f to Color(0xDBFFFFFF),
+    1.00f to Color(0xADFFFFFF),
+)
+private val TahoeLensLightAccentGlow = Brush.verticalGradient(
+    0.00f to Color(0x14007AFF),
+    1.00f to Color(0x1F007AFF),
+)
+private val TahoeLensDarkRim = Brush.linearGradient(
+    0.00f to Color(0xB8FFFFFF),
+    0.42f to Color(0x4D78BCFF),
+    1.00f to Color(0x33FFFFFF),
+)
+private val TahoeLensLightRim = Brush.linearGradient(
+    0.00f to Color.White,
+    0.55f to Color(0xCCFFFFFF),
+    1.00f to Color(0x40007AFF),
+)
+
+@Composable
+private fun TahoeAirDockTray(
+    cornerRadius: Dp,
+    backdrop: GlassBackdrop?,
+    modifier: Modifier = Modifier,
+) {
+    val c = RcThemeColors.current
+    val translucency = LocalGlassTranslucency.current
+    val shape = remember(cornerRadius) { RoundedCornerShape(cornerRadius) }
+    val frosted = backdrop != null && supportsBackdropBlur
+    val fillBrush = remember(frosted, c.isDark, translucency) {
+        val (top, mid, bot) = when {
+            frosted && c.isDark -> Triple(Color(0x1CFFFFFF), Color(0x2B141824), Color(0x3D0D101A))
+            frosted -> Triple(Color(0x66FFFFFF), Color(0x45F4F7FC), Color(0x59ECEFF8))
+            c.isDark -> Triple(Color(0x78242834), Color(0x8F181C26), Color(0xA310141E))
+            else -> Triple(Color(0xBAFFFFFF), Color(0xA6F2F5FA), Color(0xB5EAEFF6))
+        }
+        val minFactor = if (c.isDark) 0.30f else 0.34f
+        val maxFactor = if (c.isDark) 1.38f else 1.25f
+        Brush.verticalGradient(
+            0.00f to top.withGlassTranslucency(translucency, minFactor = minFactor, maxFactor = maxFactor),
+            0.48f to mid.withGlassTranslucency(translucency, minFactor = minFactor, maxFactor = maxFactor),
+            1.00f to bot.withGlassTranslucency(translucency, minFactor = minFactor, maxFactor = maxFactor),
+        )
+    }
+    val shadowAmbient = if (c.isDark) Color(0x66000000) else Color(0x260F172A)
+    val rimBrush = if (c.isDark) TahoeAirDarkRim else TahoeAirLightRim
+    val sheenBrush = if (c.isDark) TahoeAirDarkSheen else TahoeAirLightSheen
+    val meniscusBrush = if (c.isDark) TahoeAirDarkInnerMeniscus else TahoeAirLightInnerMeniscus
+
+    Box(
+        modifier = modifier
+            .shadow(
+                elevation = if (c.isDark) 14.dp else 12.dp,
+                shape = shape,
+                ambientColor = shadowAmbient,
+                spotColor = shadowAmbient,
+            )
+            .clip(shape)
+            .then(
+                if (frosted) {
+                    Modifier.glassBackdropBlur(
+                        backdrop = backdrop!!,
+                        pageColor = c.bg,
+                        radius = scaleGlassBlurRadius(14.dp, LocalGlassBlur.current),
+                        saturation = 2.0f,
+                    )
+                } else {
+                    Modifier
+                },
+            )
+            .background(fillBrush)
+            .drawBehind {
+                val r = cornerRadius.toPx().coerceAtMost(size.minDimension / 2f)
+                drawRoundRect(
+                    brush = sheenBrush,
+                    cornerRadius = CornerRadius(r, r),
+                )
+                val inset = 1.dp.toPx()
+                val innerR = (r - inset).coerceAtLeast(0f)
+                drawRoundRect(
+                    brush = meniscusBrush,
+                    topLeft = Offset(inset, inset),
+                    size = Size((size.width - inset * 2f).coerceAtLeast(0f), (size.height - inset * 2f).coerceAtLeast(0f)),
+                    cornerRadius = CornerRadius(innerR, innerR),
+                    style = Stroke(width = 1.dp.toPx()),
+                )
+            }
+            .border(width = 1.dp, brush = rimBrush, shape = shape),
+    )
+}
+
 /**
- * True Apple macOS / Liquid Glass floating Dock:
- * - FloatingGlass sits strictly as the bottom background tray while icons enjoy 16dp of unclipped
- *   top headroom (including inside the horizontal scroll viewport) so spring-bouncing icons pop
- *   proudly above the Dock rim.
- * - Elastic rubbery press-down squish ("pinch") + 3-phase spring launch + immediate neighbor wave.
- * - Theme-distinct Launchpad "All Apps" icon and optically normalized full-bleed / squircle app tiles.
+ * macOS 26 Tahoe Air Liquid Glass floating Dock:
+ * - Ultra-clear Air glass tray (blur 20dp, saturation 195%, 142deg diagonal specular rim, dual
+ *   top/bottom inner reflections) with strictly symmetric vertical padding.
+ * - Smooth sliding Liquid Lens capsule concentrically framing the selected icon; zero dots.
+ * - Elastic rubbery press-down squish ("pinch") + spring bounce + immediate neighbor wave.
  */
 @Composable
 private fun MacOsFloatingDock(
     appGroups: List<DockAppGroup>,
-    appIcons: Map<String, ImageBitmap>,
-    dockIcons: Map<String, DockIconAsset>,
+    hubAssetsFlow: StateFlow<HubAssetsState>,
     selectedAppKey: String?,
     backdrop: GlassBackdrop?,
     compact: Boolean,
+    availWidthDp: Float,
     onSelectAll: () -> Unit,
     onTapApp: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val assets by hubAssetsFlow.collectAsState()
+    val appIcons = assets.appIcons
+    val dockIcons = assets.dockIcons
     val c = RcThemeColors.current
     val s = RcL10n.current
-    val dockRadius = if (compact) 22.dp else 26.dp
-    val padH = if (compact) 8.dp else 10.dp
-    val padTop = if (compact) 6.dp else 7.dp
-    val padBottom = if (compact) 5.dp else 6.dp
-    val headroomTop = DOCK_HEADROOM + padTop
+    val density = LocalDensity.current
+    val dockRadius = if (compact) 22.dp else 24.dp
+    val padH = if (compact) 10.dp else 12.dp
+    val padV = if (compact) 7.dp else 9.dp
 
     // Dock-wide tap wave: index 0 = "All", indices 1..n = apps
     var waveIndex by remember { mutableIntStateOf(-1) }
     var waveToken by remember { mutableIntStateOf(0) }
 
-    BoxWithConstraints(
+    val selectedIndex = remember(selectedAppKey, appGroups) {
+        if (selectedAppKey == null) 0
+        else appGroups.indexOfFirst { it.appKey == selectedAppKey }.let { if (it >= 0) it + 1 else 0 }
+    }
+
+    Box(
         modifier = modifier,
         contentAlignment = Alignment.BottomCenter,
     ) {
-        val availW = maxWidth.value
+        val availW = availWidthDp
         val totalIcons = 1 + appGroups.size
-        // True macOS Dock auto-fit: smoothly scales icon size & gap so 8–10 icons all fit
-        // completely intact without ever slicing the rightmost app icon (e.g. OneNote) in half.
         val metrics = remember(availW, totalIcons, compact) {
             computeDockMetrics(availW = availW, totalIcons = totalIcons, compact = compact)
         }
         val tileSizeDp = metrics.tileDp.dp
         val gapDp = metrics.gapDp.dp
         val needsScroll = metrics.needsScroll
-        // Launchpad "All" squircle occupies 85% of the icon slot, matching Apple HIG squircles (WeChat, etc.)
-        val launchpadSize = tileSizeDp * 0.85f
-        val launchpadRadius = (launchpadSize.value * 0.245f).dp
-        val iconGlyphSize = (launchpadSize.value * 0.50f).dp
+        // Uniform 7dp (portrait) / 6dp (landscape) Liquid Lens cushion on all 4 sides of every icon
+        val lensInsetDp = if (compact) 6.dp else 7.dp
+        val iconSizeDp = (tileSizeDp - lensInsetDp * 2f).coerceAtLeast(28.dp)
+        val iconCornerRadius = (iconSizeDp.value * 0.245f).dp
+        val iconGlyphSize = (iconSizeDp.value * 0.54f).dp
+        val sepHeight = iconSizeDp * 0.72f
+        val sepColor = if (c.isDark) Color(0x38FFFFFF) else Color(0x290F172A)
 
-        Box(contentAlignment = Alignment.BottomCenter) {
-            // Bottom Liquid Glass tray (leaves DOCK_HEADROOM unclipped above for bouncing icons)
-            FloatingGlass(
+        var trayRootX by remember { mutableFloatStateOf(Float.NaN) }
+        var scrollClipLeft by remember { mutableFloatStateOf(Float.NaN) }
+        var scrollClipRight by remember { mutableFloatStateOf(Float.NaN) }
+        val tileRootBounds = remember { mutableStateMapOf<Int, Pair<Float, Float>>() }
+        val lensLeftPx = remember { Animatable(Float.NaN) }
+        val lensWidthPx = remember { Animatable(0f) }
+        var lastLensIndex by remember { mutableIntStateOf(-1) }
+
+        val targetRaw = tileRootBounds[selectedIndex]
+        val targetRelX = if (trayRootX.isFinite() && targetRaw != null) {
+            targetRaw.first - trayRootX
+        } else {
+            Float.NaN
+        }
+        val targetWidth = targetRaw?.second ?: 0f
+        LaunchedEffect(selectedIndex, targetRelX, targetWidth) {
+            if (!targetRelX.isFinite() || targetWidth <= 0f) return@LaunchedEffect
+            val firstMount = !lensLeftPx.value.isFinite() || lensWidthPx.value <= 0f
+            val sameSelectionMoved = lastLensIndex == selectedIndex
+            lastLensIndex = selectedIndex
+            if (firstMount || sameSelectionMoved) {
+                lensLeftPx.snapTo(targetRelX)
+                lensWidthPx.snapTo(targetWidth)
+            } else {
+                val spec = spring<Float>(dampingRatio = 0.78f, stiffness = 360f)
+                coroutineScope {
+                    launch { lensLeftPx.animateTo(targetRelX, spec) }
+                    launch { lensWidthPx.animateTo(targetWidth, spec) }
+                }
+            }
+        }
+
+        val lensTopPx = with(density) { padV.toPx() }
+        val lensHeightPx = with(density) { tileSizeDp.toPx() }
+        val lensCornerPx = with(density) { (tileSizeDp.value * 0.285f).dp.toPx() }
+        val lensFill = if (c.isDark) TahoeLensDarkFill else TahoeLensLightFill
+        val lensAccentGlow = if (c.isDark) TahoeLensDarkAccentGlow else TahoeLensLightAccentGlow
+        val lensRim = if (c.isDark) TahoeLensDarkRim else TahoeLensLightRim
+        val lensShadowColor = if (c.isDark) Color(0x52000000) else Color(0x1A0F172A)
+        val lensTopSpec = if (c.isDark) Color(0xCCFFFFFF) else Color.White
+
+        Box(
+            modifier = Modifier.onGloballyPositioned { coords ->
+                trayRootX = coords.positionInRoot().x
+            },
+            contentAlignment = Alignment.Center,
+        ) {
+            // Air Liquid Glass tray with symmetric top & bottom padding
+            TahoeAirDockTray(
                 cornerRadius = dockRadius,
-                darkOverlay = false,
-                elevation = 14.dp,
                 backdrop = backdrop,
+                modifier = Modifier.matchParentSize(),
+            )
+
+            // Sliding Liquid Lens droplet concentrically framing the selected icon (zero dots)
+            Box(
                 modifier = Modifier
                     .matchParentSize()
-                    .padding(top = DOCK_HEADROOM),
-            ) {}
+                    .drawBehind {
+                        val lx = lensLeftPx.value
+                        val lw = lensWidthPx.value
+                        if (!lx.isFinite() || lw <= 0f) return@drawBehind
+                        val r = lensCornerPx.coerceAtMost(minOf(lw, lensHeightPx) / 2f)
+                        val clipLeft = if (needsScroll && selectedIndex > 0 && scrollClipLeft.isFinite()) {
+                            scrollClipLeft
+                        } else {
+                            0f
+                        }
+                        val clipRight = if (needsScroll && selectedIndex > 0 && scrollClipRight.isFinite()) {
+                            scrollClipRight
+                        } else {
+                            size.width
+                        }
+                        if (clipRight <= clipLeft) return@drawBehind
+                        clipRect(left = clipLeft, top = 0f, right = clipRight, bottom = size.height) {
+                            val topLeft = Offset(lx, lensTopPx)
+                            val lensSize = Size(lw, lensHeightPx)
+                            val cr = CornerRadius(r, r)
+                            // Soft grounded contact shadow separating the droplet from the Air tray
+                            val shadowDy = 1.5.dp.toPx()
+                            drawRoundRect(
+                                color = lensShadowColor,
+                                topLeft = Offset(lx, lensTopPx + shadowDy),
+                                size = lensSize,
+                                cornerRadius = cr,
+                            )
+                            // Luminous crystal glass body + restrained Apple ice-blue optical glow
+                            drawRoundRect(
+                                brush = lensFill,
+                                topLeft = topLeft,
+                                size = lensSize,
+                                cornerRadius = cr,
+                            )
+                            drawRoundRect(
+                                brush = lensAccentGlow,
+                                topLeft = topLeft,
+                                size = lensSize,
+                                cornerRadius = cr,
+                            )
+                            val strokePx = 1.dp.toPx()
+                            drawRoundRect(
+                                brush = lensRim,
+                                topLeft = topLeft,
+                                size = lensSize,
+                                cornerRadius = cr,
+                                style = Stroke(width = strokePx),
+                            )
+                            // Crisp top internal meniscus reflection inside the lens
+                            drawRoundRect(
+                                brush = Brush.verticalGradient(
+                                    0.00f to lensTopSpec,
+                                    0.24f to Color.Transparent,
+                                    startY = lensTopPx,
+                                    endY = lensTopPx + lensHeightPx,
+                                ),
+                                topLeft = Offset(lx + strokePx, lensTopPx + strokePx),
+                                size = Size(
+                                    (lw - strokePx * 2f).coerceAtLeast(0f),
+                                    (lensHeightPx - strokePx * 2f).coerceAtLeast(0f),
+                                ),
+                                cornerRadius = CornerRadius((r - strokePx).coerceAtLeast(0f)),
+                                style = Stroke(width = 0.85.dp.toPx()),
+                            )
+                        }
+                    },
+            )
 
             Row(
                 modifier = Modifier.padding(
-                    start = padH,
-                    end = padH,
-                    bottom = padBottom,
+                    horizontal = padH,
+                    vertical = padV,
                 ),
-                verticalAlignment = Alignment.Bottom,
+                verticalAlignment = Alignment.CenterVertically,
             ) {
                 DockItemTile(
                     slotSize = tileSizeDp,
-                    launchpadSize = launchpadSize,
-                    launchpadRadius = launchpadRadius,
-                    headroomTop = headroomTop,
+                    iconSize = iconSizeDp,
+                    iconCornerRadius = iconCornerRadius,
                     label = s.hubAllApps,
                     dockAsset = null,
                     realIcon = null,
                     fallbackStyle = null,
                     isAllButton = true,
                     iconGlyphSize = iconGlyphSize,
-                    selected = selectedAppKey == null,
+                    selected = selectedIndex == 0,
                     itemIndex = 0,
                     waveIndex = waveIndex,
                     waveToken = waveToken,
+                    onBoundsInRoot = { rootX, widthPx ->
+                        if (widthPx > 0f) {
+                            tileRootBounds[0] = rootX to widthPx
+                        }
+                    },
                     onClick = {
                         waveIndex = 0
                         waveToken += 1
@@ -2470,17 +3046,15 @@ private fun MacOsFloatingDock(
                 )
 
                 if (appGroups.isNotEmpty()) {
-                    // Vertical separator aligned cleanly with the bottom Dock glass tray
                     Box(
                         modifier = Modifier
                             .padding(
                                 start = gapDp,
-                                end = (gapDp - 2.dp).coerceAtLeast(1.dp),
-                                bottom = if (compact) 11.dp else 12.dp,
+                                end = (gapDp - 2.dp).coerceAtLeast(2.dp),
                             )
                             .width(1.dp)
-                            .height(launchpadSize * 0.72f)
-                            .background(c.label.copy(alpha = 0.16f)),
+                            .height(sepHeight)
+                            .background(sepColor),
                     )
 
                     val dockScroll = rememberScrollState()
@@ -2490,6 +3064,13 @@ private fun MacOsFloatingDock(
                     Row(
                         modifier = Modifier
                             .weight(1f, fill = false)
+                            .onGloballyPositioned { coords ->
+                                if (trayRootX.isFinite()) {
+                                    val left = coords.positionInRoot().x - trayRootX
+                                    scrollClipLeft = left
+                                    scrollClipRight = left + coords.size.width.toFloat()
+                                }
+                            }
                             .then(
                                 if (needsFade) {
                                     Modifier
@@ -2519,7 +3100,7 @@ private fun MacOsFloatingDock(
                             .then(if (needsScroll) Modifier.horizontalScroll(dockScroll) else Modifier)
                             .padding(start = 2.dp, end = 2.dp),
                         horizontalArrangement = Arrangement.spacedBy(gapDp),
-                        verticalAlignment = Alignment.Bottom,
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
                         appGroups.forEachIndexed { idx, g ->
                             key(g.appKey) {
@@ -2527,19 +3108,23 @@ private fun MacOsFloatingDock(
                                 val itemIdx = idx + 1
                                 DockItemTile(
                                     slotSize = tileSizeDp,
-                                    launchpadSize = launchpadSize,
-                                    launchpadRadius = launchpadRadius,
-                                    headroomTop = headroomTop,
+                                    iconSize = iconSizeDp,
+                                    iconCornerRadius = iconCornerRadius,
                                     label = g.appName,
                                     dockAsset = dockIcons[g.appKey],
                                     realIcon = appIcons[g.appKey],
                                     fallbackStyle = style,
                                     isAllButton = false,
                                     iconGlyphSize = iconGlyphSize,
-                                    selected = selectedAppKey == g.appKey,
+                                    selected = selectedIndex == itemIdx,
                                     itemIndex = itemIdx,
                                     waveIndex = waveIndex,
                                     waveToken = waveToken,
+                                    onBoundsInRoot = { rootX, widthPx ->
+                                        if (widthPx > 0f) {
+                                            tileRootBounds[itemIdx] = rootX to widthPx
+                                        }
+                                    },
                                     onClick = {
                                         waveIndex = itemIdx
                                         waveToken += 1
@@ -2558,13 +3143,15 @@ private fun MacOsFloatingDock(
 @Composable
 private fun LaunchpadGridIcon(
     isDark: Boolean,
+    selected: Boolean,
     size: Dp,
     modifier: Modifier = Modifier,
 ) {
-    val brush = if (isDark) {
-        Brush.verticalGradient(listOf(Color(0xFFFFFFFF), Color(0xFFDDE1EB)))
-    } else {
-        Brush.verticalGradient(listOf(Color(0xFF2D2E33), Color(0xFF141518)))
+    val brush = when {
+        selected && isDark -> Brush.verticalGradient(listOf(Color(0xFF5CB0FF), Color(0xFF0A84FF)))
+        selected -> Brush.verticalGradient(listOf(Color(0xFF0A84FF), Color(0xFF0066D6)))
+        isDark -> Brush.verticalGradient(listOf(Color(0x94FFFFFF), Color(0x80DDE1EB)))
+        else -> Brush.verticalGradient(listOf(Color(0x8C2D2E33), Color(0x82141518)))
     }
     Canvas(modifier = modifier.size(size)) {
         val u = this.size.minDimension / 24f
@@ -2580,9 +3167,8 @@ private fun LaunchpadGridIcon(
 @Composable
 private fun DockItemTile(
     slotSize: Dp,
-    launchpadSize: Dp,
-    launchpadRadius: Dp,
-    headroomTop: Dp,
+    iconSize: Dp,
+    iconCornerRadius: Dp,
     label: String,
     dockAsset: DockIconAsset?,
     realIcon: ImageBitmap?,
@@ -2593,6 +3179,7 @@ private fun DockItemTile(
     itemIndex: Int,
     waveIndex: Int,
     waveToken: Int,
+    onBoundsInRoot: (rootX: Float, widthPx: Float) -> Unit,
     onClick: () -> Unit,
 ) {
     val c = RcThemeColors.current
@@ -2628,7 +3215,7 @@ private fun DockItemTile(
         label = "dockPressSY",
     )
     val pressYDp by animateFloatAsState(
-        targetValue = if (pressed) 2.5f else 0f,
+        targetValue = if (pressed) 1.5f else 0f,
         animationSpec = if (pressed) {
             tween(65, easing = FastOutSlowInEasing)
         } else {
@@ -2657,20 +3244,20 @@ private fun DockItemTile(
         val runSelf = bounceToken > 0 && bounceToken != lastBounceRun[0]
         if (runSelf) {
             lastBounceRun[0] = bounceToken
-            // Phase 1: Spring UP & magnify
+            // Phase 1: Crisp lift & magnify inside the slot
             coroutineScope {
-                launch { jumpYDp.animateTo(-10f, tween(115, easing = FastOutSlowInEasing)) }
-                launch { bounceSX.animateTo(1.10f, tween(115, easing = FastOutSlowInEasing)) }
-                launch { bounceSY.animateTo(1.18f, tween(115, easing = FastOutSlowInEasing)) }
+                launch { jumpYDp.animateTo(-4.5f, tween(110, easing = FastOutSlowInEasing)) }
+                launch { bounceSX.animateTo(1.08f, tween(110, easing = FastOutSlowInEasing)) }
+                launch { bounceSY.animateTo(1.12f, tween(110, easing = FastOutSlowInEasing)) }
             }
             // Phase 2: Elastic soft landing squish
             coroutineScope {
-                launch { jumpYDp.animateTo(1.5f, tween(95, easing = FastOutSlowInEasing)) }
-                launch { bounceSX.animateTo(1.06f, tween(95, easing = FastOutSlowInEasing)) }
-                launch { bounceSY.animateTo(0.92f, tween(95, easing = FastOutSlowInEasing)) }
+                launch { jumpYDp.animateTo(1.0f, tween(90, easing = FastOutSlowInEasing)) }
+                launch { bounceSX.animateTo(1.04f, tween(90, easing = FastOutSlowInEasing)) }
+                launch { bounceSY.animateTo(0.95f, tween(90, easing = FastOutSlowInEasing)) }
             }
-            // Phase 3: Spring settle back to rest
-            val settle = spring<Float>(dampingRatio = 0.50f, stiffness = 420f)
+            // Phase 3: Spring settle strictly back to exact center
+            val settle = spring<Float>(dampingRatio = 0.54f, stiffness = 440f)
             coroutineScope {
                 launch { jumpYDp.animateTo(0f, settle) }
                 launch { bounceSX.animateTo(1f, settle) }
@@ -2679,11 +3266,11 @@ private fun DockItemTile(
         } else if (neighborTrigger > 0) {
             // Companion macOS Dock wave for immediate left/right neighbors
             coroutineScope {
-                launch { jumpYDp.animateTo(-3.5f, tween(110, easing = FastOutSlowInEasing)) }
-                launch { bounceSX.animateTo(1.07f, tween(110, easing = FastOutSlowInEasing)) }
-                launch { bounceSY.animateTo(1.07f, tween(110, easing = FastOutSlowInEasing)) }
+                launch { jumpYDp.animateTo(-2.0f, tween(105, easing = FastOutSlowInEasing)) }
+                launch { bounceSX.animateTo(1.05f, tween(105, easing = FastOutSlowInEasing)) }
+                launch { bounceSY.animateTo(1.05f, tween(105, easing = FastOutSlowInEasing)) }
             }
-            val waveSettle = spring<Float>(dampingRatio = 0.54f, stiffness = 400f)
+            val waveSettle = spring<Float>(dampingRatio = 0.56f, stiffness = 420f)
             coroutineScope {
                 launch { jumpYDp.animateTo(0f, waveSettle) }
                 launch { bounceSX.animateTo(1f, waveSettle) }
@@ -2692,23 +3279,28 @@ private fun DockItemTile(
         }
     }
 
-    val dotAlphaState = animateFloatAsState(
-        targetValue = if (selected) 0.95f else 0.28f,
-        animationSpec = tween(220),
-        label = "dockDotA",
+    val selectedScale by animateFloatAsState(
+        targetValue = if (selected) 1.04f else 0.94f,
+        animationSpec = spring(dampingRatio = 0.78f, stiffness = 420f),
+        label = "dockSelScale",
+    )
+    val selectedAlpha by animateFloatAsState(
+        targetValue = if (selected) 1f else if (c.isDark) 0.56f else 0.54f,
+        animationSpec = tween(200),
+        label = "dockSelAlpha",
     )
 
-    val launchpadShape = RoundedCornerShape(launchpadRadius)
+    val iconShape = RoundedCornerShape(iconCornerRadius)
     val shadowColor = if (c.isDark) Color(0x7A000000) else Color(0x3819243E)
     val hasRealAppIcon = !isAllButton && (dockAsset != null || realIcon != null)
 
-    Column(
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(3.dp),
+    Box(
+        contentAlignment = Alignment.Center,
         modifier = Modifier
-            // Headroom padding sits OUTSIDE clickable so transparent air above the Dock
-            // stays pass-through while expanding any scroll viewport upwards.
-            .padding(top = headroomTop)
+            .size(slotSize)
+            .onGloballyPositioned { coords ->
+                onBoundsInRoot(coords.positionInRoot().x, coords.size.width.toFloat())
+            }
             .semantics { contentDescription = label }
             .clickable(
                 interactionSource = interaction,
@@ -2720,18 +3312,18 @@ private fun DockItemTile(
     ) {
         Box(
             modifier = Modifier
-                .size(slotSize)
+                .size(iconSize)
                 .graphicsLayer {
-                    transformOrigin = TransformOrigin(0.5f, 0.90f)
-                    scaleX = pressSX * bounceSX.value
-                    scaleY = pressSY * bounceSY.value
+                    transformOrigin = TransformOrigin.Center
+                    scaleX = pressSX * bounceSX.value * selectedScale
+                    scaleY = pressSY * bounceSY.value * selectedScale
                     translationY = (pressYDp + jumpYDp.value).dp.toPx()
+                    alpha = selectedAlpha
                 },
             contentAlignment = Alignment.Center,
         ) {
             when {
-                // Real Windows app icons float PURE and UNBOXED directly on the frosted glass Dock
-                // (just like macOS Dock: Folder, VS Code, Chrome, OneNote, WeChat keep their authentic shape!)
+                // Real Windows app icons float PURE and UNBOXED centered inside the slot
                 hasRealAppIcon -> {
                     Image(
                         bitmap = dockAsset?.bitmap ?: realIcon!!,
@@ -2740,8 +3332,8 @@ private fun DockItemTile(
                         modifier = Modifier.fillMaxSize(),
                     )
                 }
-                // System Launchpad ("All Apps") & vector fallback icons use an Apple squircle matched
-                // to the exact 85% HIG footprint of WeChat / Antigravity squircle icons.
+                // System Launchpad ("All Apps") & vector fallback icons use an Apple squircle
+                // matching the exact iconSize so all icons sit strictly concentric in their Liquid Lens.
                 else -> {
                     val squircleBg = when {
                         isAllButton && c.isDark ->
@@ -2754,26 +3346,28 @@ private fun DockItemTile(
                             Brush.verticalGradient(listOf(Color(0xFF434752), Color(0xFF2A2D35)))
                     }
                     val squircleRim = when {
+                        isAllButton && selected && c.isDark -> Color(0x664DA3FF)
+                        isAllButton && selected -> Color(0x4D007AFF)
                         isAllButton && c.isDark -> Color(0x30FFFFFF)
                         isAllButton -> Color(0x1C0F172A)
                         else -> if (c.isDark) Color(0x2EFFFFFF) else Color(0x1F0F172A)
                     }
                     Box(
                         modifier = Modifier
-                            .size(launchpadSize)
+                            .fillMaxSize()
                             .shadow(
                                 elevation = if (c.isDark) 5.dp else 4.dp,
-                                shape = launchpadShape,
+                                shape = iconShape,
                                 ambientColor = shadowColor,
                                 spotColor = shadowColor,
                             )
-                            .clip(launchpadShape)
+                            .clip(iconShape)
                             .background(squircleBg)
                             .then(
                                 if (isAllButton) {
                                     Modifier.drawWithContent {
                                         drawContent()
-                                        val r = launchpadRadius.toPx().coerceAtMost(this.size.minDimension / 2f)
+                                        val r = iconCornerRadius.toPx().coerceAtMost(this.size.minDimension / 2f)
                                         drawRoundRect(
                                             brush = Brush.verticalGradient(
                                                 0.0f to Color.White.copy(alpha = if (c.isDark) 0.16f else 0.72f),
@@ -2786,12 +3380,13 @@ private fun DockItemTile(
                                     Modifier
                                 },
                             )
-                            .border(width = 0.55.dp, color = squircleRim, shape = launchpadShape),
+                            .border(width = 0.55.dp, color = squircleRim, shape = iconShape),
                         contentAlignment = Alignment.Center,
                     ) {
                         if (isAllButton) {
                             LaunchpadGridIcon(
                                 isDark = c.isDark,
+                                selected = selected,
                                 size = iconGlyphSize,
                             )
                         } else if (fallbackStyle != null) {
@@ -2806,15 +3401,6 @@ private fun DockItemTile(
                 }
             }
         }
-
-        // Rock-steady 4dp baseline indicator dot (never scales or shifts vertically)
-        Spacer(
-            modifier = Modifier
-                .size(4.dp)
-                .drawBehind {
-                    drawCircle(color = c.label.copy(alpha = dotAlphaState.value))
-                },
-        )
     }
 }
 
@@ -2857,8 +3443,8 @@ private fun appVisualFor(appKey: String): AppVisualStyle = when (appKey.lowercas
     else -> AppVisualStyle(Color(0xFF434752), Color(0xFF2A2D35), Icons.Rounded.WebAsset)
 }
 
-private fun formatConnectionStatus(state: RcUiState, stats: LiveStats, s: RcStrings): String {
-    return when (state.sessionPhase) {
+private fun formatConnectionStatus(sessionPhase: SessionPhase, stats: LiveStats, s: RcStrings): String {
+    return when (sessionPhase) {
         SessionPhase.Connected -> buildString {
             val route = when (stats.pathKind) {
                 "direct" -> s.statusDirect

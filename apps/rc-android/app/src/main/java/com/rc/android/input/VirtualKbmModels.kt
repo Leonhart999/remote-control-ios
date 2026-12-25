@@ -253,15 +253,17 @@ data class KbmProfile(
     val gyroMode: KbmGyroMode = KbmGyroMode.OFF,
     val gyroSensitivity: Float = KBM_DEFAULT_GYRO_SENSITIVITY,
 ) {
-    fun clamped(): KbmProfile = copy(
+    fun clamped(): KbmProfile = withClampedSettings(KbmLayouts(
+        landscape = layouts.landscape.take(KBM_MAX_CONTROLS).map { it.clamped() },
+        portrait = layouts.portrait.take(KBM_MAX_CONTROLS).map { it.clamped() },
+    ))
+
+    internal fun withClampedSettings(layouts: KbmLayouts = this.layouts): KbmProfile = copy(
         sensitivity = (if (sensitivity.isFinite()) sensitivity else 1.0f)
             .coerceIn(KBM_MIN_SENSITIVITY, KBM_MAX_SENSITIVITY),
         opacity = (if (opacity.isFinite()) opacity else 0.75f)
             .coerceIn(KBM_MIN_OPACITY, KBM_MAX_OPACITY),
-        layouts = KbmLayouts(
-            landscape = layouts.landscape.take(KBM_MAX_CONTROLS).map { it.clamped() },
-            portrait = layouts.portrait.take(KBM_MAX_CONTROLS).map { it.clamped() },
-        ),
+        layouts = layouts,
         gyroSensitivity = (if (gyroSensitivity.isFinite()) gyroSensitivity else KBM_DEFAULT_GYRO_SENSITIVITY)
             .coerceIn(KBM_MIN_GYRO_SENSITIVITY, KBM_MAX_GYRO_SENSITIVITY),
     )
