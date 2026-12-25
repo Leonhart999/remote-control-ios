@@ -14,7 +14,7 @@ use iroh::{
 };
 
 #[cfg(any(test, feature = "desktop"))]
-use iroh::endpoint::PathStats;
+use iroh::endpoint::{PathId, PathStats};
 use crate::log;
 #[cfg(any(test, feature = "desktop"))]
 use crate::proto::ALPN;
@@ -373,6 +373,28 @@ fn select_path_congestion(paths: impl IntoIterator<Item = (bool, PathStats)>) ->
     }
     let s = best?;
     Some((s.cwnd, s.bandwidth_estimate, s.lost_packets, s.congestion_events))
+}
+
+#[cfg(feature = "desktop")]
+/// Selected (or busiest live) path non-probe packet counters: `(path_id, sent_packets, lost_packets)`.
+pub fn selected_path_loss_stats(conn: &Connection) -> Option<(PathId, u64, u64)> {
+    let paths = conn.paths();
+    let mut best: Option<(u64, PathId, u64, u64)> = None;
+    for p in paths.iter() {
+        let s = p.stats();
+        if s.cwnd == 0 {
+            continue;
+        }
+        let sent = s.sent_packets.saturating_sub(s.sent_plpmtud_probes);
+        let lost = s.lost_packets.saturating_sub(s.lost_plpmtud_probes);
+        if p.is_selected() {
+            return Some((p.id(), sent, lost));
+        }
+        if best.as_ref().is_none_or(|(b_sent, _, _, _)| s.sent_bytes >= *b_sent) {
+            best = Some((s.sent_bytes, p.id(), sent, lost));
+        }
+    }
+    best.map(|(_, id, sent, lost)| (id, sent, lost))
 }
 
 #[cfg(feature = "desktop")]

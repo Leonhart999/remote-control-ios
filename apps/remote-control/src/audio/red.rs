@@ -17,7 +17,6 @@ pub const PATH_BOOST_MS: u64 = 3000;
 const SILENCE_GAP_MS: u64 = 100;
 const DECAY_2_TO_1_MS: u64 = 8000;
 const DECAY_1_TO_0_MS: u64 = 6000;
-const TIMEOUT_ESCALATE_MS: u64 = 2000;
 
 /// Stateful encoder that bundles up to 2 prior Opus frames into `T_AUDIO_RED` datagrams,
 /// falling back to plain `T_AUDIO` when redundancy is 0, unavailable, or exceeds MTU.
@@ -138,7 +137,6 @@ pub struct RedLevelCtrl {
     last_high_loss_ms: Option<u64>,
     last_any_loss_ms: Option<u64>,
     path_boost_until_ms: Option<u64>,
-    last_timeout_ms: Option<u64>,
 }
 
 impl RedLevelCtrl {
@@ -179,20 +177,6 @@ impl RedLevelCtrl {
         }
 
         self.tick(now_ms);
-    }
-
-    pub fn on_timeout(&mut self, now_ms: u64) {
-        let repeat = self
-            .last_timeout_ms
-            .is_some_and(|prev| now_ms.saturating_sub(prev) <= TIMEOUT_ESCALATE_MS);
-        self.last_timeout_ms = Some(now_ms);
-        self.last_any_loss_ms = Some(now_ms);
-        if repeat {
-            self.level = 2;
-            self.last_high_loss_ms = Some(now_ms);
-        } else {
-            self.level = self.level.max(1);
-        }
     }
 
     pub fn tick(&mut self, now_ms: u64) -> u8 {
@@ -449,15 +433,6 @@ mod tests {
         assert_eq!(ctrl.level(), 2);
         assert_eq!(ctrl.tick(33_000), 1);
         assert_eq!(ctrl.tick(39_000), 0);
-
-        // Single timeout -> 1; repeat timeout within 2000 ms -> 2.
-        ctrl.on_timeout(40_000);
-        assert_eq!(ctrl.level(), 1);
-        ctrl.on_timeout(41_500);
-        assert_eq!(ctrl.level(), 2);
-        assert_eq!(ctrl.tick(49_499), 2);
-        assert_eq!(ctrl.tick(49_500), 1);
-        assert_eq!(ctrl.tick(55_500), 0);
     }
 
     #[test]

@@ -86,7 +86,9 @@ pub async fn capture(
                 let limit = conn.max_datagram_size().unwrap_or(MAX_RED_DATAGRAM).min(MAX_RED_DATAGRAM);
                 let wire = encoder.encode_with_limit(n, ch, &payload, red.load(Ordering::Relaxed),
                                                      crate::stats::now_us() / 1000, limit);
-                conn.send_datagram(Bytes::from(wire))?;
+                if crate::video_tx::audio_datagram_admitted(&conn, wire.len()) {
+                    conn.send_datagram(Bytes::from(wire))?;
+                }
             }
         }
         worker.await?

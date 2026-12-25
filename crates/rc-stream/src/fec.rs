@@ -56,12 +56,14 @@ impl ShardLayout {
 }
 
 /// Buys whole repair datagrams from explicit per-frame byte grants, never from elapsed time.
+#[cfg(test)]
 pub(crate) struct ParityBudget {
     window: Duration,
     // Timestamp of the oldest unspent grant. Adding bytes must not renew old credit.
     carry: Option<(Instant, usize)>,
 }
 
+#[cfg(test)]
 impl ParityBudget {
     pub(crate) fn new(playout_window: Duration) -> Self {
         Self { window: playout_window, carry: None }
@@ -493,8 +495,8 @@ impl Assembler {
     }
 
     /// The shards of `frame` to ask for again: as many of the missing ones
-    /// as it still needs (data shards first) and one more, in case one of
-    /// them is lost too. Empty when nothing of it came: then all its data
+    /// as it still needs (data shards first) and two spares, so a single round
+    /// survives burst-2 loss. Empty when nothing of it came: then all its data
     /// shards. `None` when it is complete or already given up.
     pub fn wanted(&self, frame: u32) -> Option<Vec<u16>> {
         if self.is_retired(frame) {
@@ -504,7 +506,7 @@ impl Assembler {
         if p.done.is_some() {
             return None;
         }
-        let need = (p.data.saturating_sub(p.received)).max(1) as usize + 1;
+        let need = (p.data.saturating_sub(p.received)).max(1) as usize + 2;
         Some(
             (0..p.data as usize + p.parity as usize)
                 .filter(|&i| !p.seen.has(i))
@@ -786,8 +788,8 @@ mod tests {
         for p in &pkts[lost..] {
             assert!(a.push(p, t0).is_none());
         }
-        // Two shards short: the first three missing ones.
-        assert_eq!(a.wanted(9), Some(vec![0, 1, 2]));
+        // Two shards short: the first four missing ones (2 needed + 2 spares).
+        assert_eq!(a.wanted(9), Some(vec![0, 1, 2, 3]));
         assert!(a.push(&crate::wire::resent_shard(&pkts[0]), t0).is_none());
         let c = a.push(&crate::wire::resent_shard(&pkts[2]), t0).expect("complete");
         assert_eq!((c.data, c.resent), (data, true));

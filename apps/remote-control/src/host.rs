@@ -933,6 +933,7 @@ async fn stream(
             let mut mac_announced = false;
             loop {
                 let mut m = tokio::select! {
+                    biased;
                     m = wrx.recv() => match m {
                         // Mac rosters must carry both an output generation and an accepted revision.
                         #[cfg(target_os = "macos")]

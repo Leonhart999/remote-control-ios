@@ -1125,7 +1125,7 @@ impl Drop for ConnTasks {
     }
 }
 
-const FRAME_QUEUE_CAP: usize = 8;
+const FRAME_QUEUE_CAP: usize = 48;
 
 struct FrameQueueState {
     frames: VecDeque<Delivered>,
@@ -2336,16 +2336,16 @@ mod tests {
             complete_at: Instant::now(),
             frame,
         };
-        for i in 0..8 {
+        for i in 0..FRAME_QUEUE_CAP as u32 {
             assert!(matches!(q.push(picture(i, i == 0)), FramePush::Queued));
         }
-        assert!(matches!(q.push(picture(8, false)), FramePush::DroppedPFrame));
-        assert!(matches!(q.push(picture(9, true)), FramePush::Queued));
-        assert_eq!(q.pop().unwrap().frame, 9);
-        assert!(matches!(q.push(picture(10, false)), FramePush::Queued));
+        assert!(matches!(q.push(picture(FRAME_QUEUE_CAP as u32, false)), FramePush::DroppedPFrame));
+        assert!(matches!(q.push(picture(FRAME_QUEUE_CAP as u32 + 1, true)), FramePush::Queued));
+        assert_eq!(q.pop().unwrap().frame, FRAME_QUEUE_CAP as u32 + 1);
+        assert!(matches!(q.push(picture(FRAME_QUEUE_CAP as u32 + 2, false)), FramePush::Queued));
         q.close();
         assert!(q.pop().is_none());
-        assert!(matches!(q.push(picture(10, true)), FramePush::Closed));
+        assert!(matches!(q.push(picture(FRAME_QUEUE_CAP as u32 + 2, true)), FramePush::Closed));
     }
 
     #[test]

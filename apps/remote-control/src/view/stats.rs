@@ -378,8 +378,9 @@ pub(super) async fn stats_loop(
         }
         let ms = |us: u32| us as f64 / 1000.0;
         let (host_ms, local_ms) = (percentile(&r.host_ms, 50.0), percentile(&r.local_ms, 50.0));
-        // One way for a whole frame: its round trip minus the ack's way back.
-        let frame_rtt = ms(host.frame_rtt_p50_us);
+        // Native QUIC path RTT (or host-reported frame RTT if present).
+        let frame_rtt = if host.frame_rtt_p50_us > 0 { ms(host.frame_rtt_p50_us) } else { path_rtt };
+        let frame_rtt_p95 = if host.frame_rtt_p95_us > 0 { ms(host.frame_rtt_p95_us) } else { path_rtt };
         let net_ms = (frame_rtt - path_rtt / 2.0).max(path_rtt / 2.0);
         let total = host_ms + net_ms + local_ms;
         let (in50, in95) = (percentile(&inp, 50.0), percentile(&inp, 95.0));
@@ -466,7 +467,7 @@ pub(super) async fn stats_loop(
             };
             let rate_str = if has_host { format!("{rate_mbps:.2}") } else { String::new() };
             let fr50_str = if has_host { format!("{frame_rtt:.2}") } else { String::new() };
-            let fr95_str = if has_host { format!("{:.2}", ms(host.frame_rtt_p95_us)) } else { String::new() };
+            let fr95_str = if has_host { format!("{frame_rtt_p95:.2}") } else { String::new() };
             let enc_str = if has_host { format!("{:.2}", ms(host.encode_p50_us)) } else { String::new() };
             let skip_str = if has_host { format!("{skipped:.1}") } else { String::new() };
             let sz50_str = if has_host { host.size_p50_pct.to_string() } else { String::new() };

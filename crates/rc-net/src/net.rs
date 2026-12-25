@@ -210,7 +210,7 @@ pub fn public_round(home: &[RelayUrl], round: u32) -> bool {
 
 /// Outgoing datagram queue. Large enough for a key frame many times the size
 /// of a normal frame; the frame budget keeps it short the rest of the time.
-pub const SEND_BUFFER: usize = 4 * 1024 * 1024;
+pub const SEND_BUFFER: usize = 512 * 1024;
 
 /// A peer that sends nothing for this long is gone: a host killed or cut
 /// off sends no close, and quinn's default of 30 s left the viewer showing a
@@ -243,9 +243,13 @@ pub fn meet_transport_config() -> QuicTransportConfig {
 
 fn transport(idle: Duration, keep_alive: Duration) -> QuicTransportConfig {
     iroh::endpoint::set_fast_failover_alpns([ALPN.to_vec()]);
+    let mut bbr = Bbr3Config::default();
+    bbr.loss_thresh(0.15)
+        .probe_wait(Duration::from_millis(1500), Duration::from_millis(500));
     QuicTransportConfig::builder()
         .initial_rtt(Duration::from_millis(150))
-        .congestion_controller_factory(Arc::new(Bbr3Config::default()))
+        .packet_threshold(8)
+        .congestion_controller_factory(Arc::new(bbr))
         .mtu_discovery_config(None)
         .datagram_send_buffer_size(SEND_BUFFER)
         .max_idle_timeout(Some(IdleTimeout::try_from(idle).expect("a few seconds fit")))

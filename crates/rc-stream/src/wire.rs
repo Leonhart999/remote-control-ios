@@ -4,10 +4,6 @@
 //!   parity shard count, frame length in bytes, then the shard bytes.
 //!   Indexes `0..data` are data shards, `data..data + parity` are parity shards.
 //!   A shard sent again on request has type `T_SHARD_RESENT`, otherwise the same.
-//! - Ack (receiver -> sender): type, frame, flags (bit 0: parity was needed,
-//!   bit 1: shards sent again were needed), and a 4-byte `prev_mask` bitmap
-//!   of recent prior frames already assembled. Sent as soon as a frame can be
-//!   decoded.
 //! - Resend request (receiver -> sender): type, frame, then the shard indexes
 //!   wanted, 2 bytes each; none means all data shards (nothing of the frame came).
 //! - Report (receiver -> sender, every 100 ms): shard and frame counts for frames
@@ -16,7 +12,6 @@
 //!   The same report includes path-scoped cumulative unique shard bytes and usable on-time frames.
 
 pub const T_SHARD: u8 = 0x10;
-pub const T_ACK: u8 = 0x11;
 pub const T_REPORT: u8 = 0x12;
 pub const T_AUDIO: u8 = 0x13;
 pub const T_AUDIO_PCM24: u8 = 0x14;
@@ -29,7 +24,6 @@ pub const T_AUDIO_RED: u8 = 0x19;
 pub const RESEND_MAX: usize = 256;
 
 pub const SHARD_HDR: usize = 1 + 4 + 2 + 2 + 2 + 4;
-pub const ACK_LEN: usize = 10;
 pub const REPORT_LEN: usize = 16 + 8 + 8 + 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,41 +76,6 @@ pub fn resent_shard(b: &[u8]) -> Vec<u8> {
     let mut v = b.to_vec();
     v[0] = T_SHARD_RESENT;
     v
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Ack {
-    pub frame: u32,
-    /// The frame needed parity shards to decode.
-    pub recovered: bool,
-    /// The frame needed shards sent again (its ack says nothing about the
-    /// path's delay).
-    pub resent: bool,
-    /// Bit `i` (`0..32`) is 1 if `frame.wrapping_sub(i + 1)` has already been assembled.
-    pub prev_mask: u32,
-}
-
-impl Ack {
-    pub fn encode(&self) -> [u8; ACK_LEN] {
-        let mut out = [0u8; ACK_LEN];
-        out[0] = T_ACK;
-        out[1..5].copy_from_slice(&self.frame.to_be_bytes());
-        out[5] = self.recovered as u8 | (self.resent as u8) << 1;
-        out[6..10].copy_from_slice(&self.prev_mask.to_be_bytes());
-        out
-    }
-
-    pub fn parse(b: &[u8]) -> Option<Ack> {
-        if b.len() < ACK_LEN || b[0] != T_ACK {
-            return None;
-        }
-        Some(Ack {
-            frame: u32::from_be_bytes(b[1..5].try_into().ok()?),
-            recovered: b[5] & 1 != 0,
-            resent: b[5] & 2 != 0,
-            prev_mask: u32::from_be_bytes(b[6..10].try_into().ok()?),
-        })
-    }
 }
 
 /// Asks the sender for shards of `frame` again; no `shards` means all its data shards.
@@ -223,11 +182,6 @@ mod tests {
         v.extend_from_slice(&[1, 2]);
         assert_eq!(ShardHeader::parse(&v), Some((h, &[1u8, 2][..])));
 
-        let a = Ack { frame: 9, recovered: true, resent: false, prev_mask: 0xdead_beef };
-        assert_eq!(Ack::parse(&a.encode()), Some(a));
-        let a = Ack { frame: 9, recovered: false, resent: true, prev_mask: 0 };
-        assert_eq!(Ack::parse(&a.encode()), Some(a));
-
         let q = Resend { frame: 12, shards: vec![0, 3, 7] };
         assert_eq!(Resend::parse(&q.encode()), Some(q));
         let all = Resend { frame: 13, shards: vec![] };
@@ -266,19 +220,12 @@ mod tests {
     }
 
     #[test]
-    fn acks_and_reports_need_their_full_length() {
-        let a = Ack { frame: 42, recovered: true, resent: false, prev_mask: 0b1010_0101 }.encode();
-        assert_eq!(a.len(), ACK_LEN);
-        assert!(Ack::parse(&a[..ACK_LEN - 1]).is_none());
-        let mut wrong = a;
-        wrong[0] = T_REPORT;
-        assert!(Ack::parse(&wrong).is_none());
-
+    fn reports_need_their_full_length() {
         let r = Report { shards_expected: 10, ..Default::default() }.encode();
         assert_eq!(r.len(), REPORT_LEN);
         assert!((0..REPORT_LEN).all(|n| Report::parse(&r[..n]).is_none()));
         let mut wrong = r.clone();
-        wrong[0] = T_ACK;
+        wrong[0] = T_SHARD;
         assert!(Report::parse(&wrong).is_none());
     }
 }

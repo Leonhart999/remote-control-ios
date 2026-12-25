@@ -1,6 +1,6 @@
 //! Viewer-side datagram ordering and reliable keyframe recovery. All time is supplied by the caller.
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap},
     time::{Duration, Instant},
 };
 
@@ -23,9 +23,14 @@ const STUCK_WAIT_MIN: Duration = Duration::from_millis(150);
 pub const REPORT_EVERY: Duration = Duration::from_millis(100);
 /// More frames than this missing at once (an outage, not a loss): a key
 /// frame costs less than sending them all again.
-const BEHIND_MAX: u32 = 8;
+const BEHIND_MAX: u32 = 24;
+/// Upper bound on RTT-scaled out-of-order repair window for high-FPS WAN links.
+const BEHIND_MAX_CAP: u32 = 48;
 /// Floor for re-requesting a recovery keyframe while waiting on `STREAM_KEYFRAME`.
-const WAIT_KEY_MIN: Duration = Duration::from_secs(2);
+const WAIT_KEY_MIN: Duration = Duration::from_millis(3000);
+/// Spacing before sending one duplicate `Resend` datagram for a frame still incomplete
+/// (recovers reverse-path burst loss without double-counting `resend_asked`; host deduplicates).
+const RESEND_RETRY_MIN: Duration = Duration::from_millis(15);
 
 pub struct Delivered {
     /// Generation stamped by the sender; keep it with the frame through decoder output.
@@ -53,7 +58,7 @@ pub struct Reorder {
     gap_since: Option<Instant>,
     incomplete: BTreeMap<u32, Instant>,
     behind: BTreeMap<u32, Instant>,
-    asked: HashSet<u32>,
+    asked: HashMap<u32, (Instant, bool)>,
     newest: Option<u32>,
     lost_at: Option<Instant>,
     last_out: Option<Instant>,
@@ -138,6 +143,20 @@ impl Reorder {
         Some(Delivered { epoch: h.epoch, frame: h.frame, header, data: payload.slice(FRAME_HDR..), complete_at: now })
     }
 
+    /// Undo a resend request when the assembler already evicted or completed the frame.
+    pub fn cancel_resend(&mut self, frame: u32) {
+        if self.asked.remove(&frame).is_some() {
+            self.resend_asked = self.resend_asked.saturating_sub(1);
+        }
+        self.behind.remove(&frame);
+        self.incomplete.remove(&frame);
+    }
+
+    fn behind_max(&self) -> u32 {
+        let rtt_ms = self.rtt.as_millis().min(u32::MAX as u128) as u32;
+        (rtt_ms.saturating_mul(2) / 6).clamp(BEHIND_MAX, BEHIND_MAX_CAP)
+    }
+
     /// Only datagrams in the live reference chain participate in selective repair.
     pub fn on_shard(&mut self, epoch: u32, frame: u32, now: Instant) {
         let Some(n) = self.next() else { return };
@@ -146,7 +165,7 @@ impl Reorder {
         }
         self.incomplete.insert(frame, now);
         if self.newest.is_none_or(|m| frame > m) {
-            if frame - n <= BEHIND_MAX {
+            if frame - n <= self.behind_max() {
                 for f in n..frame {
                     if !self.pending.contains_key(&f) {
                         self.behind.entry(f).or_insert(now);
@@ -166,11 +185,16 @@ impl Reorder {
     }
 
     fn tail_wait(&self) -> Duration {
-        TAIL_WAIT_MIN.max(self.rtt.mul_f64(1.25))
+        TAIL_WAIT_MIN.max(self.rtt.mul_f64(1.25)).min(Duration::from_millis(120))
     }
 
     fn stuck_wait(&self) -> Duration {
-        STUCK_WAIT_MIN.max(self.rtt.saturating_mul(2))
+        let raw = STUCK_WAIT_MIN.max(self.rtt.saturating_mul(2));
+        if self.rtt < Duration::from_millis(250) {
+            raw.min(Duration::from_millis(300))
+        } else {
+            raw
+        }
     }
 
     /// Assembler linger duration matched to the current SRTT so resent shards still find their frame.
@@ -178,47 +202,75 @@ impl Reorder {
         FRAME_LINGER.max(self.tail_wait() + self.rtt.mul_f64(1.5) + RESEND_SLACK)
     }
 
-    /// One selective repair per missing frame; QUIC, not this map, repairs keyframe streams.
+    fn resend_retry_after(&self) -> Option<Duration> {
+        (self.rtt >= Duration::from_millis(30)).then(|| RESEND_RETRY_MIN.max(self.rtt / 3))
+    }
+
+    /// One selective repair per missing frame (with one spaced retry on WAN to survive reverse loss);
+    /// QUIC, not this map, repairs keyframe streams.
     pub fn resends(&mut self, now: Instant) -> Vec<u32> {
         let resend_after = self.resend_after();
         let tail_wait = self.tail_wait();
-        let mut out: Vec<_> = self.behind.iter()
-            .filter(|&(f, t)| now.duration_since(*t) >= resend_after && !self.asked.contains(f))
+        let mut first: Vec<u32> = self.behind.iter()
+            .filter(|&(f, t)| now.duration_since(*t) >= resend_after && !self.asked.contains_key(f))
             .map(|(&f, _)| f)
             .collect();
         if let Some((&f, &t)) = self.incomplete.last_key_value()
             && self.newest == Some(f)
             && now.duration_since(t) >= tail_wait
-            && !self.asked.contains(&f)
+            && !self.asked.contains_key(&f)
         {
-            out.push(f);
+            first.push(f);
         }
-        self.asked.extend(&out);
-        self.resend_asked += out.len() as u64;
-        out
+        for &f in &first {
+            self.asked.insert(f, (now, false));
+        }
+        self.resend_asked += first.len() as u64;
+        if let Some(retry_after) = self.resend_retry_after() {
+            for (&f, &mut (asked_at, ref mut retried)) in &mut self.asked {
+                if !*retried && now.duration_since(asked_at) >= retry_after {
+                    *retried = true;
+                    first.push(f);
+                }
+            }
+        }
+        first
     }
 
     fn waits(&self, f: u32) -> (Duration, Duration) {
         let gap = self.gap_wait();
         let stuck = self.stuck_wait();
-        if self.asked.contains(&f) {
-            let back = self.rtt.mul_f64(1.5) + RESEND_SLACK;
-            (gap.max(self.resend_after() + back), stuck.max(self.tail_wait() + back))
+        if self.asked.contains_key(&f) {
+            let mut back = self.rtt.mul_f64(1.5) + RESEND_SLACK;
+            if self.rtt < Duration::from_millis(250) {
+                back = back.min(Duration::from_millis(220));
+            }
+            let stuck_wait = stuck.max(self.tail_wait() + back);
+            let stuck_capped = if self.rtt < Duration::from_millis(250) {
+                stuck_wait.min(Duration::from_millis(300))
+            } else {
+                stuck_wait
+            };
+            (gap.max(self.resend_after() + back), stuck_capped)
         } else {
             (gap, stuck)
         }
     }
 
-    /// A complete datagram frame. It cannot start or recover a chain.
+    /// A complete datagram frame. It cannot start or recover a chain;
+    /// frames arriving while `Waiting` on `STREAM_KEYFRAME` are dropped directly.
     pub fn push_into(&mut self, d: Delivered, now: Instant, out: &mut Vec<Delivered>) {
+        if d.epoch != self.epoch {
+            return;
+        }
         let Some(mut n) = self.next() else { return };
         let frame = d.frame;
-        if d.epoch != self.epoch || frame < n {
+        if frame < n {
             return;
         }
         self.incomplete.remove(&frame);
         self.behind.remove(&frame);
-        if self.asked.remove(&frame) {
+        if self.asked.remove(&frame).is_some() {
             self.resend_saved += 1;
         }
         if frame != n && !d.header.key {
@@ -231,7 +283,7 @@ impl Reorder {
             self.pending.retain(|&f, _| f > frame);
             self.incomplete.retain(|&f, _| f > frame);
             self.behind.retain(|&f, _| f > frame);
-            self.asked.retain(|&f| f > frame);
+            self.asked.retain(|&f, _| f > frame);
         }
         out.push(d);
         n = frame.wrapping_add(1);
@@ -262,13 +314,20 @@ impl Reorder {
         let resend_after = self.resend_after();
         for (&f, &t) in &self.incomplete {
             schedule(t + self.waits(f).1 + after);
-            if self.newest == Some(f) && !self.asked.contains(&f) {
+            if self.newest == Some(f) && !self.asked.contains_key(&f) {
                 schedule(t + tail_wait);
             }
         }
         for (&f, &t) in &self.behind {
-            if !self.asked.contains(&f) {
+            if !self.asked.contains_key(&f) {
                 schedule(t + resend_after);
+            }
+        }
+        if let Some(retry_after) = self.resend_retry_after() {
+            for &(asked_at, retried) in self.asked.values() {
+                if !retried {
+                    schedule(asked_at + retry_after);
+                }
             }
         }
         earliest
@@ -553,5 +612,21 @@ mod tests {
         assert_eq!(r.tick(t + Duration::from_millis(500)), None);
         assert_eq!(r.next_deadline(t), None);
         assert_eq!(r.lost, 0);
+    }
+
+    #[test]
+    fn waiting_drops_p_frames_until_keyframe_arrives() {
+        let t = Instant::now();
+        let mut r = Reorder { rtt: Duration::from_millis(40), ..Default::default() };
+        assert_eq!(r.tick(t), need(1));
+        assert!(push(&mut r, 1, 9, false, t).is_empty());
+        assert!(push(&mut r, 1, 11, false, t).is_empty());
+
+        let key = receive(&mut r, frame(1, 10, true, t)).unwrap();
+        assert_eq!(key.frame, 10);
+        assert_eq!(r.next(), Some(11));
+        assert_eq!(r.next_deadline(t), None);
+        assert_eq!(push(&mut r, 1, 11, false, t), [11]);
+        assert_eq!(r.next(), Some(12));
     }
 }
