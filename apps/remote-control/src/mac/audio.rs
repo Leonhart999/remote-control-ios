@@ -492,6 +492,13 @@ impl CaptureGuard {
         }
     }
 
+    fn sck_stop_error(&self) -> Option<anyhow::Error> {
+        match self {
+            Self::Tap(_) => None,
+            Self::Sck(c) => c.check_running().err(),
+        }
+    }
+
     fn tap_callbacks(&self) -> Option<u64> {
         match self {
             Self::Tap(c) => Some(c.callbacks_seen()),
@@ -505,6 +512,13 @@ impl CaptureGuard {
 /// or has already proven it can deliver non-silent audio in this session.
 fn should_use_tap(tap_disabled: bool, tap_verified: bool, host_silenced: bool) -> bool {
     !tap_disabled && (tap_verified || host_silenced)
+}
+
+/// Returns true when ScreenCaptureKit stopped for a terminal reason (user
+/// stopped sharing or Screen Recording permission was withdrawn), so the
+/// capture loop should pause instead of reopening every 100 ms.
+fn is_terminal_sck_stop(cause: crate::macsck::Cause) -> bool {
+    matches!(cause, crate::macsck::Cause::Permission | crate::macsck::Cause::UserStopped)
 }
 
 // One budget spans format reopens. Starting an IOProc is not proof it delivered audio.
@@ -569,6 +583,7 @@ impl CaptureLoop {
         let mut tap_verified = false;
         let mut tap_stops = 0u32;
         let mut tap_recovery = TapRecovery::default();
+        let mut sck_halted = false;
 
         while !shared.stop.load(Ordering::Relaxed) {
             let cur_gen = shared.host_volume_gen.load(Ordering::Relaxed);
@@ -584,7 +599,11 @@ impl CaptureLoop {
             if dev_dirty.swap(false, Ordering::AcqRel) {
                 vol_watch.rebind_device();
             }
-            if !shared.enabled.load(Ordering::Relaxed) {
+            let enabled = shared.enabled.load(Ordering::Relaxed);
+            if !enabled {
+                sck_halted = false;
+            }
+            if !enabled || sck_halted {
                 tap_recovery = TapRecovery::default();
                 let wait = if vol_guard.has_target() {
                     Duration::from_secs(1).saturating_sub(last_idle_poll.elapsed())
@@ -595,7 +614,7 @@ impl CaptureLoop {
                     let guard = shared.wake.0.lock().unwrap_or_else(|e| e.into_inner());
                     let _ = shared.wake.1.wait_timeout_while(guard, wait, |_| {
                         !shared.stop.load(Ordering::Relaxed)
-                            && !shared.enabled.load(Ordering::Relaxed)
+                            && shared.enabled.load(Ordering::Relaxed) == enabled
                             && shared.host_volume_gen.load(Ordering::Relaxed) == last_vol_gen
                             && !hw_dirty.load(Ordering::Acquire)
                             && !dev_dirty.load(Ordering::Acquire)
@@ -728,7 +747,15 @@ impl CaptureLoop {
                         }
                     }
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
-                    Err(mpsc::RecvTimeoutError::Disconnected) => break 'reopen,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        if let Some(err) = cap.sck_stop_error()
+                            && is_terminal_sck_stop(crate::macsck::cause(&err))
+                        {
+                            log!("audio capture: ScreenCaptureKit stopped ({err:#}); pausing until audio is re-enabled");
+                            sck_halted = true;
+                        }
+                        break 'reopen;
+                    }
                 }
                 if let Some(cb) = cap.tap_callbacks() {
                     if tap_recovery.stalled(Instant::now(), cb != last_tap_cb) {
@@ -758,7 +785,14 @@ impl CaptureLoop {
                     }
                 }
                 if cap.stopped() {
-                    log!("audio capture: the stream stopped");
+                    if let Some(err) = cap.sck_stop_error()
+                        && is_terminal_sck_stop(crate::macsck::cause(&err))
+                    {
+                        log!("audio capture: ScreenCaptureKit stopped ({err:#}); pausing until audio is re-enabled");
+                        sck_halted = true;
+                    } else {
+                        log!("audio capture: the stream stopped");
+                    }
                     if cap.tap_callbacks().is_some() {
                         tap_stops += 1;
                         if tap_stops >= 2 {
@@ -806,7 +840,7 @@ impl CaptureLoop {
 
             drop(cap);
             last_idle_poll = Instant::now();
-            if !shared.stop.load(Ordering::Relaxed) && shared.enabled.load(Ordering::Relaxed) {
+            if !shared.stop.load(Ordering::Relaxed) && shared.enabled.load(Ordering::Relaxed) && !sck_halted {
                 std::thread::sleep(Duration::from_millis(100));
             }
         }
@@ -1311,6 +1345,15 @@ impl Player {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_sck_stop_causes_pause_reopen() {
+        assert!(is_terminal_sck_stop(crate::macsck::Cause::UserStopped));
+        assert!(is_terminal_sck_stop(crate::macsck::Cause::Permission));
+        assert!(!is_terminal_sck_stop(crate::macsck::Cause::StreamLost));
+        assert!(!is_terminal_sck_stop(crate::macsck::Cause::Topology));
+        assert!(!is_terminal_sck_stop(crate::macsck::Cause::Other));
+    }
 
     #[test]
     fn audio_ring_full_empty_wrap_and_clear() {
