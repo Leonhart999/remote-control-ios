@@ -838,6 +838,7 @@ jobs:
             echo "::error::Expected unsigned HAP output under apps/rc-harmonyos/entry/build/default/outputs"
             exit 1
           fi
+          unzip -t "$HAP" libs/arm64-v8a/librc_easytier.so
           cd ../..
           mkdir -p dist
           if [[ -n "$VERSION" ]]; then
