@@ -1485,17 +1485,18 @@ fn agent_cli_v2_pooled_multistream_e2e() {
     let (proxy_addr, tok_hex) = rest.split_once('\t').unwrap();
     let token = term::decode_hex_32(tok_hex).unwrap();
 
+    let open_via_proxy = |open: term::Open| async move {
+        let mut tcp = tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
+        tcp.write_all(&token).await.unwrap();
+        tcp.write_all(host_id.as_bytes()).await.unwrap();
+        term::write_frame_io(&mut tcp, term::OPEN, &open.encode()).await.unwrap();
+        let ready = term::read_frame_io(&mut tcp).await.unwrap().expect("READY");
+        assert_eq!(ready, (term::READY, term::READY_V2.to_vec()));
+        tcp
+    };
     let run_via_proxy = |open: term::Open, script: Option<Vec<u8>>| {
-        let proxy_addr = proxy_addr.to_string();
-        rt.block_on(async move {
-            let stream = tokio::net::TcpStream::connect(&proxy_addr).await.unwrap();
-            let (mut r, mut w) = stream.into_split();
-            w.write_all(&token).await.unwrap();
-            w.write_all(host_id.as_bytes()).await.unwrap();
-            term::write_frame_io(&mut w, term::OPEN, &open.encode()).await.unwrap();
-            let (k, ready_payload) = term::read_frame_io(&mut r).await.unwrap().unwrap();
-            assert_eq!(k, term::READY);
-            assert_eq!(ready_payload, term::READY_V2);
+        rt.block_on(async {
+            let (mut r, mut w) = open_via_proxy(open).await.into_split();
             if let Some(bytes) = script {
                 for chunk in bytes.chunks(64 * 1024) {
                     term::write_frame_io(&mut w, term::SCRIPT, chunk).await.unwrap();
@@ -1665,6 +1666,66 @@ fn agent_cli_v2_pooled_multistream_e2e() {
     assert!(audit_lines.len() >= 5, "expected >=5 audit lines, got {}", audit_lines.len());
     let last: serde_json::Value = serde_json::from_str(audit_lines.last().unwrap()).unwrap();
     assert_eq!(last["what"], "Gui");
+
+    // Cancel A with B still waiting for stdin on the same pooled connection.
+    rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let entry = ctrl_node.sh.term_pool.lock().unwrap()[&host_id].clone();
+            let conn = entry.conn.lock().await.as_ref().unwrap().clone();
+            assert_eq!(conn.stable_id(), pooled_id_1);
+            let mut b = open_via_proxy(term::Open::basic(term::What::Exec,
+                "[Console]::Out.Write([Console]::In.ReadToEnd())".into(), String::new())).await;
+            const INPUT: u8 = 10; // rc/term/1 stdin frame on the wire.
+            term::write_frame_io(&mut b, INPUT, b"stdin-survived").await.unwrap();
+
+            let mut a = open_via_proxy(term::Open::basic(term::What::Exec, concat!(
+                "[void][Console]::In.ReadToEnd(); ",
+                "$child = Start-Process powershell.exe -NoNewWindow -PassThru ",
+                "-ArgumentList '-NoProfile -NonInteractive -Command Start-Sleep -Seconds 30'; ",
+                "[Console]::WriteLine(\"$PID $($child.Id)\"); Start-Sleep -Seconds 30"
+            ).into(), String::new())).await;
+            term::write_frame_io(&mut a, term::INPUT_END, &[]).await.unwrap();
+            let mut pids = Vec::new();
+            while !pids.contains(&b'\n') {
+                let (k, p) = term::read_frame_io(&mut a).await.unwrap().expect("process IDs");
+                assert_eq!(k, term::OUTPUT, "{}", String::from_utf8_lossy(&p));
+                pids.extend(p);
+            }
+            let pids: Vec<_> = std::str::from_utf8(&pids).unwrap().split_whitespace().collect();
+            assert_eq!(pids.len(), 2);
+            assert_ne!(pids[0], pids[1]);
+            assert!(pids.iter().all(|pid| super::state::process_alive(pid)));
+            assert_eq!(host_node.sh.st.lock().unwrap().active_terms, 2);
+
+            drop(a); // The local CLI disappears, without half-closing after INPUT_END.
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while host_node.sh.st.lock().unwrap().active_terms != 1
+                    || pids.iter().any(|pid| super::state::process_alive(pid)) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await.expect("A's process tree and hosting use must end promptly");
+            assert!(conn.close_reason().is_none());
+
+            // B sees a normal stdin EOF even though the TCP write half stays open.
+            term::write_frame_io(&mut b, term::INPUT_END, &[]).await.unwrap();
+            let mut stdout = Vec::new();
+            loop {
+                let (k, p) = term::read_frame_io(&mut b).await.unwrap().expect("B's stdout/EXIT");
+                match k {
+                    term::OUTPUT => stdout.extend(p),
+                    term::EXIT => { assert_eq!(term::Fields::new(&p).u32().unwrap(), 0); break; }
+                    _ => panic!("unexpected frame {k}: {}", String::from_utf8_lossy(&p)),
+                }
+            }
+            assert_eq!(stdout, b"stdin-survived");
+        }).await.expect("concurrent pooled CLI streams");
+    });
+    let mut next = term::Open::basic(term::What::Exec, "echo after-abort".into(), String::new());
+    next.shell = crate::term_proc::ShellKind::Cmd;
+    let (code, timed_out, stdout, _) = run_via_proxy(next, None);
+    assert!(code == 0 && !timed_out && stdout.contains("after-abort"));
+    let entry = ctrl_node.sh.term_pool.lock().unwrap()[&host_id].clone();
+    rt.block_on(async { assert_eq!(entry.conn.lock().await.as_ref().unwrap().stable_id(), pooled_id_1); });
 
     rt.block_on(ctrl_node.stop());
     rt.block_on(host_node.stop());
