@@ -144,89 +144,53 @@ class MacHostKeysTest {
         assertEquals(listOf("custom_7", "mac_copy"), parseMacMorphOrder("custom_7,mac_copy", listOf(custom)))
     }
 
-    @Test
-    fun macControlIsAPlainStickyModifier() {
-        var nowMs = 1_000L
-        val states = mutableMapOf<Int, KeyBarModState>()
-        val events = mutableListOf<String>()
-        val sm = ModifierStateMachine(
-            states = states,
-            onSendKey = { scan, down -> events += "key($scan,${if (down) "D" else "U"})" },
-            onTapKey = { scan -> events += "tap($scan)" },
-            macHost = { true },
-            clockMs = { nowMs },
-        )
-
-        // Tap ⌃ (Win scan): armed, no Start-menu tap, then ⌃↑ goes out as one chord.
-        sm.onModifierDown(Scan.WIN)
-        nowMs += 40L
-        sm.onModifierUp(Scan.WIN)
-        assertEquals(KeyBarModState.Armed, states[Scan.WIN])
-        assertTrue(events.isEmpty())
-        sm.fireKey(Scan.UP)
-        assertEquals(listOf("key(${Scan.WIN},D)", "tap(${Scan.UP})", "key(${Scan.WIN},U)"), events)
-        assertEquals(KeyBarModState.Off, states[Scan.WIN])
-
-        // Tap twice after > 380ms: cancels with zero packets.
-        events.clear()
-        sm.onModifierDown(Scan.WIN)
-        nowMs += 40L
-        sm.onModifierUp(Scan.WIN)
-        nowMs += MODIFIER_LOCK_WINDOW_MS + 50L
-        sm.onModifierDown(Scan.WIN)
-        nowMs += 40L
-        sm.onModifierUp(Scan.WIN)
-        assertEquals(KeyBarModState.Off, states[Scan.WIN])
-        assertTrue(events.isEmpty())
-
-        // Double-tap within 380ms locks and holds it down until the next tap.
-        sm.onModifierDown(Scan.WIN)
-        nowMs += 40L
-        sm.onModifierUp(Scan.WIN)
-        nowMs += 120L
-        sm.onModifierDown(Scan.WIN)
-        nowMs += 40L
-        sm.onModifierUp(Scan.WIN)
-        assertEquals(KeyBarModState.Locked, states[Scan.WIN])
-        assertEquals(listOf("key(${Scan.WIN},D)"), events)
-        nowMs += 100L
-        sm.onModifierDown(Scan.WIN)
-        nowMs += 40L
-        sm.onModifierUp(Scan.WIN)
-        assertEquals(KeyBarModState.Off, states[Scan.WIN])
-        assertEquals(listOf("key(${Scan.WIN},D)", "key(${Scan.WIN},U)"), events)
-
-        // Right ⌘ (0xE01D) is its own sticky modifier.
-        events.clear()
-        sm.onModifierDown(MacScan.RIGHT_COMMAND)
-        nowMs += 40L
-        sm.onModifierUp(MacScan.RIGHT_COMMAND)
-        sm.fireKey(0x2E)
-        assertEquals(listOf("key(${0xE01D},D)", "tap(${0x2E})", "key(${0xE01D},U)"), events)
+    @Test fun rightCommandCUsesRightCommandScanNotRightMeta() = withKeyboard {
+        val b = binding()
+        tap(b, MacScan.RIGHT_COMMAND)
+        assertEquals(KeyBarModState.Armed, b.states[0xE01D])
+        assertEquals(KeyBarModState.Off, b.states[0x1D])
+        assertTrue(edges.isEmpty())
+        b.shortcut(0x2E)
+        assertEquals(listOf(0xE01D to true, 0x002E to true, 0x002E to false, 0xE01D to false), edges)
     }
 
-    @Test
-    fun pcHostKeepsTheWindowsStartKeyRules() {
-        var macHost = false
-        val states = mutableMapOf<Int, KeyBarModState>()
-        val events = mutableListOf<String>()
-        val sm = ModifierStateMachine(
-            states = states,
-            onSendKey = { scan, down -> events += "key($scan,${if (down) "D" else "U"})" },
-            onTapKey = { scan -> events += "tap($scan)" },
-            macHost = { macHost },
-        )
-        sm.onModifierDown(Scan.WIN)
-        sm.onModifierUp(Scan.WIN)
-        assertEquals(listOf("tap(${Scan.WIN})"), events)
-        assertFalse(sm.hasActiveModifier())
+    @Test fun macControlIsStickyButPcWinOpensStartAndLayoutRetiresOldFingers() = withKeyboard {
+        val pc = binding(mac = false)
+        tap(pc, Scan.WIN)
+        assertEquals(listOf(Scan.WIN to true, Scan.WIN to false), edges)
+        assertFalse(pc.anyActive)
+        edges.clear()
+        tap(pc, Scan.CTRL); assertTrue(tap(pc, Scan.CTRL))
+        val old = pc.press(Scan.ALT)!!
+        pc.retire()
+        val mac = binding()
+        assertEquals(listOf(Scan.CTRL to true, Scan.CTRL to false), edges)
+        edges.clear()
+        val current = mac.press(Scan.ALT)!!
+        assertFalse(mac.release(Scan.ALT, false, old))
+        assertEquals(KeyBarModState.Off, mac.states[Scan.ALT])
+        mac.release(Scan.ALT, true, current)
+        tap(mac, Scan.WIN)
+        assertEquals(KeyBarModState.Armed, mac.states[Scan.WIN])
+        mac.shortcut(Scan.UP)
+        assertEquals(listOf(Scan.WIN to true, Scan.UP to true, Scan.UP to false, Scan.WIN to false), edges)
+    }
 
-        // The flag is read live: the same machine follows the host once it says it is a Mac.
-        macHost = true
-        events.clear()
-        sm.onModifierDown(Scan.WIN)
-        sm.onModifierUp(Scan.WIN)
-        assertEquals(KeyBarModState.Armed, states[Scan.WIN])
-        assertTrue(events.isEmpty())
+    @Test fun bothSidesOfEveryModifierAreIndependent() = withKeyboard {
+        val b = binding()
+        for ((left, right) in listOf(0x1D to 0xE01D, 0x38 to 0xE038, 0x2A to 0x36, 0xE05B to 0xE05C)) {
+            val a = b.press(left)!!
+            val z = b.press(right)!!
+            assertTrue(b.anyActive)
+            assertEquals(KeyBarModState.Off, b.states[left])
+            assertEquals(KeyBarModState.Off, b.states[right])
+            assertTrue(b.begin(false)); assertTrue(b.begin(false))
+            b.release(right, false, z)
+            assertTrue(b.anyActive)
+            b.release(left, false, a)
+            assertFalse(b.anyActive)
+            assertEquals(listOf(left to true, right to true, right to false, left to false), edges)
+            edges.clear()
+        }
     }
 }

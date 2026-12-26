@@ -12,6 +12,28 @@ import org.junit.Assert.assertNull
 import org.junit.Test
 
 class CoordinateMappingTest {
+    companion object {
+        private lateinit var rust: RustInputHost
+        @JvmStatic @org.junit.BeforeClass fun startCore() { rust = RustInputHost() }
+        @JvmStatic @org.junit.AfterClass fun stopCore() { rust.close() }
+    }
+
+    // Exercise the actual live Rust pinch step, then assert against the Android screen projection below.
+    private fun corePinch(
+        scale: Float, panX: Float, panY: Float, prevCentroid: Offset, centroid: Offset, prevSpan: Float, span: Float,
+        cw: Float, ch: Float, sw: Int, sh: Int, densityScale: Float = 1f, prevImeLiftY: Float = 0f,
+        imeLiftY: Float = prevImeLiftY,
+    ): AutoFocusViewport {
+        fun p(x: Float, y: Float) = mapOf("x" to x / densityScale, "y" to y / densityScale)
+        val (w, h) = computeVideoRect(cw, ch, sw, sh)!!
+        val r = rust.request("test_pinch", "view" to mapOf("size" to p(cw, ch), "video" to p(w, h),
+            "pan" to p(panX, panY), "zoom" to scale, "ime_lift_y" to imeLiftY / densityScale,
+            "cursor" to p(0f, 0f), "precision_hover" to false),
+            "old" to listOf(p(prevCentroid.x, prevCentroid.y), prevSpan / densityScale),
+            "new" to listOf(p(centroid.x, centroid.y), span / densityScale), "old_lift" to prevImeLiftY / densityScale) as List<*>
+        return AutoFocusViewport((r[0] as Number).toFloat(), (r[1] as Number).toFloat() * densityScale,
+            (r[2] as Number).toFloat() * densityScale)
+    }
 
     @Test
     fun zoomChecksTheDrawnCursorAndRechecksAfterImeLiftEnds() {
@@ -110,7 +132,7 @@ class CoordinateMappingTest {
 
         val dx = 40f
         val dy = -30f
-        val step = computePinchPanStep(
+        val step = corePinch(
             scale, panX, panY, centroid, centroid + Offset(dx, dy), 100f, 240f, cw, ch, sw, sh,
         )
         scale = step.zoomScale
@@ -139,7 +161,7 @@ class CoordinateMappingTest {
             val next = center + Offset(1.25f, -0.5f)
             val nextLift = lift - 1.5f
             val nextSpan = if (i % 2 == 1) 200f else 100f
-            step = computePinchPanStep(
+            step = corePinch(
                 step.zoomScale, step.panX, step.panY, center, next, span, nextSpan,
                 1600f, 900f, 1600, 900, prevImeLiftY = lift, imeLiftY = nextLift,
             )
@@ -158,12 +180,12 @@ class CoordinateMappingTest {
     @Test
     fun nearUnityDoesNotSnapAndTinySpanOnlyTranslates() {
         val center = Offset(800f, 450f)
-        val near = computePinchPanStep(
+        val near = corePinch(
             1f, 0f, 0f, center, center, 100f, 101f, 1600f, 900f, 1600, 900,
         )
         assertEquals(1.01f, near.zoomScale, 0.0001f)
         for ((previous, current) in listOf(47f to 70f, 70f to 47f)) {
-            val step = computePinchPanStep(
+            val step = corePinch(
                 2f, 0f, 0f, center, center + Offset(12f, -13f), previous, current,
                 1600f, 900f, 1600, 900, densityScale = 2f,
             )

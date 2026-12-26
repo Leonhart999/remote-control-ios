@@ -20,6 +20,32 @@ class ClipboardSyncLogicTest {
         assertFalse(logic.outgoing(text("different"), manual = false))
     }
 
+    @Test fun localCopyAfterRemoteChangeMayRepeatAnEarlierLocalValue() {
+        val logic = ClipboardSyncLogic()
+        val a = text("A")
+        val b = text("B")
+        assertTrue(logic.outgoing(a, manual = false))
+        logic.receive(b)
+        assertSame(b, logic.pendingRemote)
+        logic.applied(b)
+        assertFalse(logic.outgoing(b, manual = false))
+        assertTrue(logic.outgoing(a, manual = false))
+        assertFalse(logic.outgoing(a, manual = false))
+    }
+
+    @Test fun remoteCopyAfterLocalChangeMayRepeatAnEarlierRemoteValue() {
+        val logic = ClipboardSyncLogic()
+        val a = text("A")
+        val b = text("B")
+        logic.receive(a)
+        logic.applied(a)
+        assertTrue(logic.outgoing(b, manual = false))
+        logic.receive(a)
+        assertSame(a, logic.pendingRemote)
+        logic.applied(a)
+        assertFalse(logic.outgoing(a, manual = false))
+    }
+
     @Test fun latestDeferredPayloadWinsAndSessionResetClearsIt() {
         val logic = ClipboardSyncLogic()
         val older = text("A")

@@ -4,7 +4,8 @@ import android.content.Intent
 import androidx.compose.runtime.mutableStateOf
 import com.rc.android.model.AppLanguage
 import com.rc.android.model.AppLayer
-import com.rc.android.ui.resolveRcStrings
+import com.rc.android.ui.MobileUiStrings
+import com.rc.android.ui.usesChinese
 import com.rc.android.ui.takeFileSendPeer
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -120,6 +121,12 @@ class FileTransferTest {
         assertTrue(sending.canCancel)
         assertFalse(sending.canRetry)
         assertEquals(0.42f, sending.progressFraction, 0.001f)
+        val sent = sending.copy(phase = "Completed", canCancel = false)
+        assertTrue(sent.canOpenRemoteDirectory("peer-a"))
+        assertFalse(sent.canOpenRemoteDirectory("peer-b"))
+        assertFalse(sent.canOpenRemoteDirectory(null))
+        assertFalse(sent.copy(direction = "Receive").canOpenRemoteDirectory("peer-a"))
+        assertFalse(sending.canOpenRemoteDirectory("peer-a"))
 
         val reconnecting = sending.copy(phase = "Reconnecting", bytesTotal = 0L)
         assertTrue(reconnecting.isActive)
@@ -157,7 +164,7 @@ class FileTransferTest {
     }
 
     @Test fun transferNotificationReflectsActiveProgressAndThrottlesAtOneHz() {
-        val s = resolveRcStrings(AppLanguage.En)
+        val zh = AppLanguage.En.usesChinese()
         val active = FileTransferSnapshot(
             jobId = "j1", peerId = "p1", direction = "Send", phase = "Transferring",
             title = "video.mp4", filesDone = 0, filesTotal = 1, bytesDone = 500, bytesTotal = 1000,
@@ -165,7 +172,7 @@ class FileTransferTest {
             errorMessage = null, canRetry = false, canCancel = true, updatedAtMs = 1L,
             progressLine = "50% · 500 / 1000 B · 100 B/s",
         )
-        val notif1 = buildTransferNotificationState(listOf(active), s)
+        val notif1 = buildTransferNotificationState(listOf(active), zh)
         assertNotNull(notif1)
         assertEquals("video.mp4", notif1!!.title)
         assertEquals("50% · 500 / 1000 B · 100 B/s", notif1.text)
@@ -174,8 +181,8 @@ class FileTransferTest {
         assertFalse(notif1.indeterminate)
 
         val reconnecting = active.copy(phase = "Reconnecting")
-        val notifReconnect = buildTransferNotificationState(listOf(reconnecting), s)!!
-        assertTrue(notifReconnect.text.startsWith(s.fileReconnecting))
+        val notifReconnect = buildTransferNotificationState(listOf(reconnecting), zh)!!
+        assertTrue(notifReconnect.text.startsWith(MobileUiStrings.filesFileReconnecting(zh)))
 
         assertTrue(shouldEmitTransferNotification(null, notif1, nowMs = 1000L, lastEmitMs = 0L))
         assertFalse(shouldEmitTransferNotification(notif1, notif1.copy(progress = 550), nowMs = 1500L, lastEmitMs = 1000L))
@@ -183,7 +190,7 @@ class FileTransferTest {
         assertTrue(shouldEmitTransferNotification(notif1, null, nowMs = 1100L, lastEmitMs = 1000L))
 
         val completed = active.copy(phase = "Completed", bytesDone = 1000)
-        assertNull(buildTransferNotificationState(listOf(completed), s))
+        assertNull(buildTransferNotificationState(listOf(completed), zh))
     }
 
     @Test fun staleClearedViewModelDoesNotNotifyWhenActiveOwnerIsForeground() {
@@ -201,6 +208,11 @@ class FileTransferTest {
             errorMessage = null, canRetry = false, canCancel = false, updatedAtMs = 1L,
             progressLine = "100%",
         )
+        assertEquals("Received", base.publishedView(null, false).phase)
+        val publishing = base.copy(phase = "Preparing")
+        assertEquals(publishing, base.publishedView(publishing, false))
+        assertEquals("Completed", base.publishedView(base, false).phase)
+        assertEquals("Completed", base.copy(direction = "Send").publishedView(null, false).phase)
         val activeRecv = base.copy(jobId = "r2", phase = "Transferring")
         val activeSend = base.copy(jobId = "s1", direction = "Send", phase = "Transferring")
 
