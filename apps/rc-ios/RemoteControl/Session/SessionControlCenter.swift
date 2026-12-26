@@ -439,20 +439,16 @@ struct SessionControlCenter: View {
                 .foregroundStyle(Theme.ControlCenter.textPrimary)
                 .padding(.leading, 8)
                 .padding(.trailing, 11)
-                .frame(height: 28)
-                .background(Theme.ControlCenter.controlFill, in: Capsule())
-                .overlay {
-                    Capsule()
-                        .strokeBorder(Theme.ControlCenter.rimGradient, lineWidth: 0.75)
-                        .allowsHitTesting(false)
-                }
+                .frame(minWidth: 44, minHeight: 36)
+                .controlGlass(in: Capsule(), interactive: true)
             }
             .buttonStyle(LiquidPressButtonStyle(pressedScale: 0.95))
 
             Text(title)
-                .font(.system(size: 13.5, weight: .semibold))
+                .font(.headline.weight(.semibold))
                 .foregroundStyle(Theme.ControlCenter.textPrimary)
-                .lineLimit(1)
+                .lineLimit(2)
+                .minimumScaleFactor(0.82)
 
             titleAccessory()
 
@@ -951,125 +947,136 @@ struct SessionControlCenter: View {
         }
     }
 
-    private var displaysListCard: some View {
-        glassCard(title: model.tr("显示器列表", "Displays")) {
-            VStack(spacing: 7) {
-                if model.monitors.isEmpty {
-                    VStack(spacing: 6) {
-                        Image(systemName: "display.trianglebadge.exclamationmark")
-                            .font(.system(size: 18, weight: .medium))
-                            .foregroundStyle(Theme.ControlCenter.textTertiary)
-                        Text(model.tr("暂无可用显示器", "No Display Available"))
-                            .font(.system(size: 11.5, weight: .medium))
-                            .foregroundStyle(Theme.ControlCenter.textSecondary)
-                        Text(model.tr(
-                            "可在下方新建虚拟屏以开始远程画面控制。",
-                            "Create a virtual display below to start streaming."
-                        ))
-                        .font(.system(size: 10))
-                        .foregroundStyle(Theme.ControlCenter.textTertiary)
-                        .multilineTextAlignment(.center)
+    private func monitorDescription(_ monitor: MonitorInfo) -> String {
+        guard model.isEnglish, let kind = monitor.kind.title else { return monitor.detail }
+        let label: String
+        switch monitor.kind {
+        case .persistent: label = "Persistent"
+        case .temporary: label = "Temporary"
+        case .automatic: label = "Automatic"
+        case .none: return monitor.detail
+        }
+        return monitor.detail.replacingOccurrences(of: kind, with: label)
+    }
+
+    private func displayRow(_ monitor: MonitorInfo) -> some View {
+        let selected = monitor.index == model.currentMonitor
+        let title = monitorTitle(monitor)
+        return HStack(spacing: 4) {
+            Button {
+                playFeedbackHaptic(level: model.feedbackPrefs.uiHaptic, style: .light)
+                model.selectMonitor(monitor.index)
+            } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: monitor.isVirtual ? "display.2" : "display")
+                        .font(.body)
+                        .foregroundStyle(selected ? Color.cyan : Color.secondary)
+                        .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(title)
+                            .font(.subheadline.weight(.semibold))
+                        Text(monitorDescription(monitor))
+                            .font(.caption)
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
                     }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 10)
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                    if selected {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.body)
+                            .foregroundStyle(.cyan)
+                            .accessibilityHidden(true)
+                    }
+                }
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityAddTraits(selected ? .isSelected : [])
+
+            if monitor.isVirtual && monitor.kind != .persistent && !monitor.displayID.isEmpty {
+                Button(role: .destructive) {
+                    pendingRemoval = monitor
+                } label: {
+                    Image(systemName: "xmark.circle")
+                        .font(.title3)
+                        .foregroundStyle(Theme.ControlCenter.danger)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(model.tr("关闭 \(title)", "Close \(title)"))
+            }
+        }
+    }
+
+    private var displaysListCard: some View {
+        let showCreate = !model.hostMac || model.vdriverStatus == .installed
+        return glassCard(title: model.tr("显示器列表", "Displays"), icon: "display", tint: .cyan) {
+            VStack(spacing: 5) {
+                if model.monitors.isEmpty {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(model.tr("暂无可用显示器", "No Display Available"))
+                            .font(.subheadline.weight(.medium))
+                        if showCreate && model.canOpenVirtualDisplay {
+                            Text(model.tr("新建虚拟屏即可开始查看桌面。", "Create a virtual display to view the desktop."))
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .fixedSize(horizontal: false, vertical: true)
                 } else {
                     ForEach(model.monitors) { monitor in
-                        let selected = monitor.index == model.currentMonitor
-                        HStack(spacing: 8) {
-                            Button {
-                                playFeedbackHaptic(level: model.feedbackPrefs.uiHaptic, style: .light)
-                                model.selectMonitor(monitor.index)
-                            } label: {
-                                HStack(spacing: 9) {
-                                    Image(systemName: monitor.isVirtual ? "display.2" : "display")
-                                        .font(.system(size: 13.5, weight: .semibold))
-                                        .foregroundStyle(selected ? Theme.ControlCenter.inkDark : Theme.ControlCenter.textPrimary)
-                                        .frame(width: 28, height: 28)
-                                        .background(
-                                            selected ? Theme.ControlCenter.activeFill : Color.white.opacity(0.10),
-                                            in: Circle()
-                                        )
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(monitor.title)
-                                            .font(.system(size: 12, weight: .semibold))
-                                            .foregroundStyle(Theme.ControlCenter.textPrimary)
-                                        Text(monitor.detail)
-                                            .font(.system(size: 10, weight: .medium))
-                                            .foregroundStyle(Theme.ControlCenter.textTertiary)
-                                    }
-                                    Spacer(minLength: 4)
-                                    if selected {
-                                        Image(systemName: "checkmark")
-                                            .font(.system(size: 11, weight: .bold))
-                                            .foregroundStyle(Theme.ControlCenter.textPrimary)
-                                    }
-                                }
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-
-                            if monitor.isVirtual && monitor.kind != .persistent && !monitor.displayID.isEmpty {
-                                Button {
-                                    pendingRemoval = monitor
-                                } label: {
-                                    Image(systemName: "xmark")
-                                        .font(.system(size: 10, weight: .bold))
-                                        .foregroundStyle(Theme.ControlCenter.danger)
-                                        .frame(width: 26, height: 26)
-                                        .background(Theme.ControlCenter.dangerFill, in: Circle())
-                                }
-                                .buttonStyle(.plain)
-                                .accessibilityLabel(model.tr("关闭 \(monitor.title)", "Close \(monitor.title)"))
-                            }
-                        }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 8)
-                        .background(
-                            Color.white.opacity(selected ? 0.13 : 0.06),
-                            in: RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        )
+                        if monitor.id != model.monitors.first?.id { Divider() }
+                        displayRow(monitor)
                     }
                 }
 
-                if !model.hostMac || model.vdriverStatus == .installed {
+                if showCreate {
+                    Divider()
                     Button {
                         playFeedbackHaptic(level: model.feedbackPrefs.uiHaptic, style: .light)
                         onCreateDisplay()
                     } label: {
-                        HStack(spacing: 5) {
-                            Image(systemName: "plus")
-                                .font(.system(size: 11, weight: .bold))
-                            Text(model.tr(
-                                "新建虚拟屏 (\(model.virtualDisplayCount)/\(AppModel.maxVirtualDisplays))",
-                                "New Virtual Display (\(model.virtualDisplayCount)/\(AppModel.maxVirtualDisplays))"
-                            ))
-                            .font(.system(size: 11.5, weight: .semibold))
-                            .lineLimit(1)
+                        HStack(spacing: 8) {
+                            Label(model.tr("新建虚拟屏", "New Virtual Display"), systemImage: "plus.circle.fill")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.cyan)
+                                .multilineTextAlignment(.leading)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Spacer(minLength: 0)
+                            Text("\(model.virtualDisplayCount)/\(AppModel.maxVirtualDisplays)")
+                                .font(.footnote)
+                                .monospacedDigit()
+                                .foregroundStyle(.secondary)
+                                .fixedSize()
                         }
-                        .foregroundStyle(Theme.ControlCenter.inkDark)
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 32)
-                        .background(Theme.ControlCenter.activeFill, in: Capsule())
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .disabled(!model.canOpenVirtualDisplay)
-                    .opacity(model.canOpenVirtualDisplay ? 1 : 0.45)
 
                     if model.virtualDisplayCount >= AppModel.maxVirtualDisplays {
                         Text(model.tr(
                             "已达到 \(AppModel.maxVirtualDisplays) 块虚拟屏的上限",
                             "Reached the limit of \(AppModel.maxVirtualDisplays) virtual displays"
                         ))
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(Theme.ControlCenter.textTertiary)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                     }
                 }
 
                 if let error = model.vdisplayError {
                     Text(error)
-                        .font(.system(size: 10.5))
+                        .font(.footnote)
                         .foregroundStyle(Theme.ControlCenter.danger)
                         .frame(maxWidth: .infinity, alignment: .leading)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
         }
@@ -1083,7 +1090,9 @@ struct SessionControlCenter: View {
             let isDefaultDpi = activeDpi == 0
             glassCard(
                 title: model.tr("显示缩放", "Display Scale"),
-                meta: activeDpi != 0 ? "\(activeDpi)%" : dpiMonitor.scaleLabel
+                meta: activeDpi != 0 ? "\(activeDpi)%" : dpiMonitor.scaleLabel,
+                icon: "rectangle.resize",
+                tint: .cyan
             ) {
                 VStack(spacing: 8) {
                     ScrollView(.horizontal, showsIndicators: false) {
@@ -1123,7 +1132,7 @@ struct SessionControlCenter: View {
                 }
             }
         } else {
-            glassCard(title: model.tr("显示缩放", "Display Scale")) {
+            glassCard(title: model.tr("显示缩放", "Display Scale"), icon: "rectangle.resize", tint: .cyan) {
                 Text(model.tr(
                     "当前显示器不支持远程 DPI 缩放，或尚未获取到可用缩放档位。",
                     "Remote DPI scaling is unavailable for the current display or no scale steps were reported."
@@ -1140,7 +1149,7 @@ struct SessionControlCenter: View {
     private var shortcutDisplayCard: some View {
         if let record = model.shortcutCatalog.computers.first(where: { $0.host == model.activeDevice?.id }) {
             let available = model.monitors.filter { ShortcutWorkspace.monitor($0.displayID, in: model.monitors) != nil }
-            glassCard(title: model.tr("快捷入口默认显示器", "Shortcut Display")) {
+            glassCard(title: model.tr("快捷入口默认显示器", "Shortcut Display"), icon: "sparkles.rectangle.stack", tint: .indigo) {
                 VStack(alignment: .leading, spacing: 6) {
                     Picker(
                         model.tr("快捷入口默认显示器", "Shortcut Display"),
@@ -1175,7 +1184,7 @@ struct SessionControlCenter: View {
 
     private func audioSubpage(isDualColumn: Bool, sliderHeight: CGFloat) -> some View {
         subpageDualColumn(isDualColumn: isDualColumn) {
-            glassCard(title: model.tr("音量控制", "Volume"), meta: audioHeaderSummary) {
+            glassCard(title: model.tr("音量控制", "Volume"), meta: audioHeaderSummary, icon: "speaker.wave.2.fill", tint: .blue) {
                 VStack(spacing: 10) {
                     glassSwitchRow(
                         title: model.tr("传回电脑声音到本机", "Stream Computer Audio to This Device"),
@@ -1189,7 +1198,7 @@ struct SessionControlCenter: View {
                 }
             }
         } right: {
-            glassCard(title: model.tr("编码与声道", "Codec & Channels")) {
+            glassCard(title: model.tr("编码与声道", "Codec & Channels"), icon: "waveform", tint: .blue) {
                 VStack(spacing: 10) {
                     HStack(spacing: 8) {
                         Text(model.tr("当前采样率", "Sample Rate"))
@@ -1261,7 +1270,7 @@ struct SessionControlCenter: View {
 
     private func qualitySubpage(isDualColumn: Bool) -> some View {
         subpageDualColumn(isDualColumn: isDualColumn) {
-            glassCard(title: model.tr("画质预设", "Video Quality")) {
+            glassCard(title: model.tr("画质预设", "Video Quality"), icon: "sparkles.tv", tint: .cyan) {
                 VStack(alignment: .leading, spacing: 10) {
                     presetRow(title: MobileUiStrings.sessionFsResolution(isChinese: !model.isEnglish),
                               options: QualityPrefs.resOptions, key: "res", selected: model.quality.resPreset)
@@ -1286,7 +1295,7 @@ struct SessionControlCenter: View {
             }
         } right: {
             VStack(spacing: 10) {
-                glassCard(title: model.tr("当前连接与解码", "Connection & Decode")) {
+                glassCard(title: model.tr("当前连接与解码", "Connection & Decode"), icon: "network", tint: .green) {
                     VStack(alignment: .leading, spacing: 8) {
                         HStack(spacing: 8) {
                             telemetryStatBox(
@@ -1335,7 +1344,7 @@ struct SessionControlCenter: View {
                     }
                 }
 
-                glassCard(title: model.tr("连接与显示", "Route & HUD")) {
+                glassCard(title: model.tr("连接与显示", "Route & HUD"), icon: "point.3.connected.trianglepath.dotted", tint: .green) {
                     VStack(spacing: 10) {
                         if showRouteOption {
                             glassSwitchRow(
@@ -1403,83 +1412,60 @@ struct SessionControlCenter: View {
 
     private func securitySubpage(isDualColumn: Bool) -> some View {
         subpageDualColumn(isDualColumn: isDualColumn) {
-            glassCard(title: MobileUiStrings.securityPrivacyScreen(isChinese: !model.isEnglish)) {
+            glassCard(title: MobileUiStrings.securityPrivacyScreen(isChinese: !model.isEnglish), icon: "checkmark.shield.fill", tint: .mint) {
                 VStack(alignment: .leading, spacing: 10) {
                     Button {
                         playFeedbackHaptic(level: model.feedbackPrefs.uiHaptic, style: .light)
                         model.togglePrivacyScreen()
                     } label: {
                         HStack(spacing: 10) {
-                            Image(systemName: model.privacyScreen ? (model.privacyPhysical ? "power" : "eye.slash.fill") : "eye.slash")
-                                .font(.system(size: 15, weight: .semibold))
-                                .foregroundStyle(model.privacyScreen ? Theme.ControlCenter.inkDark : Theme.ControlCenter.textPrimary)
-                                .frame(width: 32, height: 32)
-                                .background(
-                                    model.privacyScreen ? Theme.ControlCenter.activeFill : Color.white.opacity(0.11),
-                                    in: Circle()
-                                )
-
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(
-                                    model.privacyScreen
-                                        ? model.tr("关闭隐私屏", "Turn Off Privacy Screen")
-                                        : model.tr("开启隐私屏", "Turn On Privacy Screen")
-                                )
-                                .font(.system(size: 12.5, weight: .semibold))
-                                .foregroundStyle(Theme.ControlCenter.textPrimary)
-
-                                Text(privacySubtitle)
-                                    .font(.system(size: 10.5))
-                                    .foregroundStyle(Theme.ControlCenter.textTertiary)
-                            }
-
-                            Spacer(minLength: 6)
-
-                            if model.pendingPrivacy != nil {
-                                ProgressView().tint(.white)
-                            } else if model.privacyScreen {
-                                Text(model.privacyPhysical ? model.tr("物理熄屏中", "Physical Off") : model.tr("黑屏遮罩中", "Overlay On"))
-                                    .font(.system(size: 10, weight: .semibold))
-                                    .foregroundStyle(Theme.ControlCenter.inkDark)
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 4)
-                                    .background(Theme.ControlCenter.activeFill, in: Capsule())
-                            }
+                            Label(
+                                model.privacyScreen
+                                    ? model.tr("关闭隐私屏", "Turn Off Privacy Screen")
+                                    : model.tr("开启隐私屏", "Turn On Privacy Screen"),
+                                systemImage: model.privacyScreen ? (model.privacyPhysical ? "power" : "eye.slash.fill") : "eye.slash"
+                            )
+                            .font(.subheadline.weight(.semibold))
+                            .fixedSize(horizontal: false, vertical: true)
+                            Spacer(minLength: 0)
+                            if model.pendingPrivacy != nil { ProgressView().tint(.mint) }
                         }
-                        .padding(10)
-                        .background(Color.white.opacity(0.065), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                     }
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(model.privacyScreen ? Theme.ControlCenter.inkDark : Theme.ControlCenter.textPrimary)
+                    .padding(.horizontal, 13)
+                    .frame(maxWidth: .infinity, minHeight: 46, alignment: .leading)
+                    .background(model.privacyScreen ? Theme.ControlCenter.activeFill : Color.white.opacity(0.10), in: Capsule())
+                    .overlay { Capsule().strokeBorder(Color.white.opacity(0.16), lineWidth: 0.6).allowsHitTesting(false) }
                     .buttonStyle(.plain)
                     .disabled(model.pendingPrivacy != nil || !model.canTogglePrivacy)
-                    .opacity((model.pendingPrivacy != nil || !model.canTogglePrivacy) ? 0.45 : 1)
+                    .opacity((model.pendingPrivacy != nil || !model.canTogglePrivacy) ? 0.48 : 1)
+
+                    if model.pendingPrivacy == nil && model.privacyScreen {
+                        Text(model.privacyPhysical ? model.tr("物理熄屏中", "Physical Off") : model.tr("黑屏遮罩中", "Overlay On"))
+                            .font(.footnote.weight(.semibold))
+                        .foregroundStyle(Theme.ControlCenter.textSecondary)
+                    }
+                    Text(privacySubtitle)
+                        .font(.footnote)
+                        .foregroundStyle(Theme.ControlCenter.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
 
                     if !model.privacyNotice.isEmpty {
-                        HStack(spacing: 6) {
-                            Image(systemName: "exclamationmark.triangle.fill")
-                                .font(.system(size: 11, weight: .semibold))
-                            Text(model.privacyNotice)
-                                .font(.system(size: 11, weight: .medium))
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                        .foregroundStyle(Theme.ControlCenter.danger)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 8)
-                        .background(Theme.ControlCenter.dangerFill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        Label(model.privacyNotice, systemImage: "exclamationmark.triangle.fill")
+                            .font(.footnote.weight(.medium))
+                            .foregroundStyle(Theme.ControlCenter.danger)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
 
                     if !model.hostMac {
                         VStack(alignment: .leading, spacing: 6) {
-                            HStack {
-                                Text(model.tr("隐私方式", "Privacy Mode"))
-                                    .font(.system(size: 11.5, weight: .medium))
-                                    .foregroundStyle(Theme.ControlCenter.textPrimary)
-                                Spacer()
-                                if model.privacyScreen {
-                                    Text(model.tr("关闭隐私屏后可切换", "Turn off to switch"))
-                                        .font(.system(size: 10))
-                                        .foregroundStyle(Theme.ControlCenter.textTertiary)
-                                }
+                            Text(model.tr("隐私方式", "Privacy Mode"))
+                                .font(.subheadline.weight(.medium))
+                            if model.privacyScreen {
+                                Text(model.tr("关闭隐私屏后可切换", "Turn off to switch"))
+                                    .font(.footnote)
+                                    .foregroundStyle(Theme.ControlCenter.textSecondary)
                             }
 
                             glassSegmented(
@@ -1511,53 +1497,50 @@ struct SessionControlCenter: View {
                             !model.vdisplayPreferences.canEnableAutoPrivacy(hostMac: model.hostMac, driver: model.vdriverStatus))
                     )
 
-                    let lockForcedByPrivacy = model.privacyScreen
-                    HStack(spacing: 8) {
-                        VStack(alignment: .leading, spacing: 3) {
-                            HStack(spacing: 6) {
-                                Text(model.tr("断开连接时自动锁屏", "Lock on Disconnect"))
-                                    .font(.system(size: 12, weight: .medium))
-                                    .foregroundStyle(Theme.ControlCenter.textPrimary)
-                                if lockForcedByPrivacy {
-                                    Text(model.tr("隐私屏强制开启", "Forced"))
-                                        .font(.system(size: 9.5, weight: .semibold))
-                                        .foregroundStyle(Theme.ControlCenter.inkDark)
-                                        .padding(.horizontal, 6)
-                                        .padding(.vertical, 2)
-                                        .background(Theme.ControlCenter.activeFill.opacity(0.9), in: Capsule())
+                    let lockTitle = model.tr("断开连接时自动锁屏", "Lock on Disconnect")
+                    if model.privacyScreen {
+                        Button {
+                            playFeedbackHaptic(level: model.feedbackPrefs.uiHaptic, style: .light)
+                            model.showToast(model.tr(
+                                "隐私屏开启时必须保持断开自动锁屏，关闭隐私屏后可更改。",
+                                "Lock on Disconnect is required while Privacy Screen is active."
+                            ))
+                        } label: {
+                            HStack(spacing: 10) {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(lockTitle)
+                                        .font(.subheadline.weight(.medium))
+                                    Text(model.tr("隐私屏开启期间断开自动锁屏", "Required while Privacy Screen is active"))
+                                        .font(.footnote)
+                                        .foregroundStyle(Theme.ControlCenter.textSecondary)
                                 }
+                                Spacer(minLength: 0)
+                                Image(systemName: "lock.fill")
+                                    .foregroundStyle(.mint)
                             }
-                            if lockForcedByPrivacy {
-                                Text(model.tr("隐私屏开启期间断开自动锁屏", "Required while Privacy Screen is active"))
-                                    .font(.system(size: 10))
-                                    .foregroundStyle(Theme.ControlCenter.textTertiary)
-                            }
+                            .multilineTextAlignment(.leading)
+                            .padding(.horizontal, 13)
+                            .frame(maxWidth: .infinity, minHeight: 46, alignment: .leading)
+                            .background(Color.white.opacity(0.10), in: Capsule())
+                            .overlay { Capsule().strokeBorder(Color.white.opacity(0.16), lineWidth: 0.6).allowsHitTesting(false) }
+                            .contentShape(Rectangle())
                         }
-                        Spacer(minLength: 8)
-                        GlassSwitch(
+                        .buttonStyle(.plain)
+                        .accessibilityValue(model.tr("隐私屏强制开启", "Forced"))
+                    } else {
+                        glassSwitchRow(
+                            title: lockTitle,
                             isOn: Binding(
-                                get: { model.privacyScreen || model.vdisplayPreferences.lockOnDisconnect },
+                                get: { model.vdisplayPreferences.lockOnDisconnect },
                                 set: { model.setLockOnDisconnect($0) }
                             ),
-                            disabled: !model.privacyAllowed || model.privacyScreen || model.phase != .connected
-                        ) {
-                            playFeedbackHaptic(level: model.feedbackPrefs.uiHaptic, style: .light)
-                        }
-                    }
-                    .opacity((!model.privacyAllowed || model.privacyScreen || model.phase != .connected) ? 0.55 : 1)
-                    .contentShape(Rectangle())
-                    .onTapGesture {
-                        guard lockForcedByPrivacy else { return }
-                        playFeedbackHaptic(level: model.feedbackPrefs.uiHaptic, style: .light)
-                        model.showToast(model.tr(
-                            "隐私屏开启时必须保持断开自动锁屏，关闭隐私屏后可更改。",
-                            "Lock on Disconnect is required while Privacy Screen is active."
-                        ))
+                            disabled: !model.privacyAllowed || model.phase != .connected
+                        )
                     }
                 }
             }
         } right: {
-            glassCard(title: model.tr("系统控制", "System Controls")) {
+            glassCard(title: model.tr("系统控制", "System Controls"), icon: "keyboard", tint: .mint) {
                 VStack(spacing: 9) {
                     let sysKeyDisabled = model.phase != .connected
                         || !model.canSendSessionInput
@@ -1573,54 +1556,47 @@ struct SessionControlCenter: View {
                             model.showToast(model.tr("已发送 Ctrl+Alt+Del", "Sent Ctrl+Alt+Del"))
                         }
                     } label: {
-                        HStack(spacing: 8) {
-                            Image(systemName: model.hostMac ? "xmark.octagon" : "key.horizontal")
-                                .font(.system(size: 13, weight: .semibold))
-                            Text(
-                                model.hostMac
-                                    ? model.tr("强制退出 (⌘⌥Esc)", "Force Quit (⌘⌥Esc)")
-                                    : model.tr("发送 Ctrl+Alt+Del", "Send Ctrl+Alt+Del")
-                            )
-                            .font(.system(size: 12, weight: .semibold))
-                            Spacer()
-                            Image(systemName: "arrow.up.right")
-                                .font(.system(size: 10, weight: .semibold))
-                                .foregroundStyle(Theme.ControlCenter.textTertiary)
-                        }
-                        .foregroundStyle(Theme.ControlCenter.textPrimary)
-                        .padding(.horizontal, 12)
-                        .frame(height: 36)
-                        .background(Color.white.opacity(0.085), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                        .overlay {
-                            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                .strokeBorder(Color.white.opacity(0.12), lineWidth: 0.5)
-                                .allowsHitTesting(false)
-                        }
+                        Label(
+                            model.hostMac
+                                ? model.tr("强制退出 (⌘⌥Esc)", "Force Quit (⌘⌥Esc)")
+                                : model.tr("发送 Ctrl+Alt+Del", "Send Ctrl+Alt+Del"),
+                            systemImage: model.hostMac ? "xmark.octagon" : "key.horizontal"
+                        )
+                        .font(.subheadline.weight(.semibold))
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity)
                     }
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(Theme.ControlCenter.textPrimary)
+                    .padding(.horizontal, 13)
+                    .frame(maxWidth: .infinity, minHeight: 46, alignment: .leading)
+                    .background(Color.white.opacity(0.10), in: Capsule())
+                    .overlay { Capsule().strokeBorder(Color.white.opacity(0.16), lineWidth: 0.6).allowsHitTesting(false) }
                     .buttonStyle(.plain)
                     .disabled(sysKeyDisabled)
-                    .opacity(sysKeyDisabled ? 0.45 : 1)
+                    .opacity(sysKeyDisabled ? 0.48 : 1)
 
                     if model.remoteLocked && model.remoteCanUnlock {
                         Button {
                             playFeedbackHaptic(level: model.feedbackPrefs.uiHaptic, style: .light)
                             model.triggerManualUnlock()
                         } label: {
-                            HStack {
+                            VStack(spacing: 3) {
                                 Label(model.tr("解锁电脑", "Unlock Computer"), systemImage: "lock.open.fill")
-                                    .font(.system(size: 12, weight: .semibold))
-                                    .foregroundStyle(Theme.ControlCenter.inkDark)
-                                Spacer()
+                                    .font(.subheadline.weight(.semibold))
                                 if !model.hasActiveUnlockCredential {
                                     Text(model.tr("未配置凭据", "Not Set"))
-                                        .font(.system(size: 10.5, weight: .medium))
-                                        .foregroundStyle(Theme.ControlCenter.inkDark.opacity(0.65))
+                                        .font(.footnote)
                                 }
                             }
-                            .padding(.horizontal, 12)
-                            .frame(height: 36)
-                            .background(Theme.ControlCenter.activeFill, in: Capsule())
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity)
                         }
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Theme.ControlCenter.inkDark)
+                        .padding(.horizontal, 13)
+                        .frame(maxWidth: .infinity, minHeight: 46)
+                        .background(Theme.ControlCenter.activeFill, in: Capsule())
                         .buttonStyle(.plain)
                     }
                 }
@@ -1633,7 +1609,7 @@ struct SessionControlCenter: View {
     private func inputSubpage(isDualColumn: Bool) -> some View {
         subpageDualColumn(isDualColumn: isDualColumn) {
             VStack(spacing: 10) {
-                glassCard(title: model.tr("画中画与触控", "PiP & Touch")) {
+                glassCard(title: model.tr("画中画与触控", "PiP & Touch"), icon: "pip.enter", tint: .purple) {
                     VStack(alignment: .leading, spacing: 10) {
                         Button {
                             playFeedbackHaptic(level: model.feedbackPrefs.uiHaptic, style: .light)
@@ -1656,7 +1632,8 @@ struct SessionControlCenter: View {
                             }
                             .padding(.horizontal, 10)
                             .frame(height: 36)
-                            .background(Color.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .background(Color.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                            .overlay { RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(Color.white.opacity(0.14), lineWidth: 0.6).allowsHitTesting(false) }
                         }
                         .buttonStyle(.plain)
                         .disabled(model.pictureInPicturePhase == .stopping ||
@@ -1679,7 +1656,7 @@ struct SessionControlCenter: View {
                 }
 
                 if UIDevice.current.userInterfaceIdiom == .pad, isStreaming {
-                    glassCard(title: model.tr("外接鼠标锁定", "External Mouse Lock")) {
+                    glassCard(title: model.tr("外接鼠标锁定", "External Mouse Lock"), icon: "computermouse.fill", tint: .purple) {
                         VStack(alignment: .leading, spacing: 8) {
                             if screen.mouseLockPaused {
                                 Button {
@@ -1721,7 +1698,7 @@ struct SessionControlCenter: View {
         } right: {
             VStack(spacing: 10) {
                 if model.phase == .connected {
-                    glassCard(title: model.tr("剪贴板", "Clipboard")) {
+                        glassCard(title: model.tr("剪贴板", "Clipboard"), icon: "doc.on.clipboard.fill", tint: .purple) {
                         VStack(alignment: .leading, spacing: 10) {
                             glassSwitchRow(
                                 title: model.tr("剪贴板双向同步", "Clipboard Sync"),
@@ -1763,7 +1740,7 @@ struct SessionControlCenter: View {
                 }
 
                 if model.phase == .connected && !model.hostMac {
-                    glassCard(title: model.tr("外接手柄", "Game Controllers"), meta: gamepadDriverStatus) {
+                    glassCard(title: model.tr("外接手柄", "Game Controllers"), meta: gamepadDriverStatus, icon: "gamecontroller.fill", tint: .purple) {
                         VStack(alignment: .leading, spacing: 10) {
                             glassSwitchRow(
                                 title: model.tr("转发外接手柄", "Forward Controllers"),
@@ -1830,7 +1807,7 @@ struct SessionControlCenter: View {
     }
 
     private var rippleHapticCard: some View {
-        glassCard(title: model.tr("波纹与震动反馈", "Ripple & Haptic Matrix")) {
+        glassCard(title: model.tr("波纹与震动反馈", "Ripple & Haptic Matrix"), icon: "waveform.path", tint: .orange) {
             VStack(spacing: 8) {
                 HStack(spacing: 6) {
                     Text(model.tr("操作方式", "Mode"))
@@ -1872,7 +1849,7 @@ struct SessionControlCenter: View {
     }
 
     private var wheelsKeyboardCard: some View {
-        glassCard(title: model.tr("辅助轮盘与键盘", "Wheels & Auto-Keyboard")) {
+        glassCard(title: model.tr("辅助轮盘与键盘", "Wheels & Auto-Keyboard"), icon: "dial.low", tint: .orange) {
             VStack(spacing: 10) {
                 MultiplierCapsuleSlider(
                     title: MobileUiStrings.feedbackFbScrollSpeedTitle(isChinese: !model.isEnglish),
@@ -1895,7 +1872,7 @@ struct SessionControlCenter: View {
     }
 
     private var appearanceCard: some View {
-        glassCard(title: model.tr("界面外观", "Appearance")) {
+        glassCard(title: model.tr("界面外观", "Appearance"), icon: "circle.lefthalf.filled", tint: .purple) {
             VStack(spacing: 10) {
                 HStack(alignment: .center, spacing: 10) {
                     Text(model.tr("胶囊大小", "Capsule Size"))
@@ -2048,7 +2025,7 @@ struct SessionControlCenter: View {
                 .disabled(model.activeDevice == nil)
             }
 
-            glassCard(title: model.tr("传输记录", "Transfers"), meta: "\(files.entries.count)") {
+            glassCard(title: model.tr("传输记录", "Transfers"), meta: "\(files.entries.count)", icon: "arrow.up.arrow.down", tint: .orange) {
                 if files.entries.isEmpty {
                     Text(model.tr("暂无传输记录", "No transfers yet"))
                         .font(.system(size: 11.5))
@@ -2194,43 +2171,55 @@ struct SessionControlCenter: View {
     private func glassCard<Content: View>(
         title: String,
         meta: String? = nil,
+        icon: String? = nil,
+        tint: Color = .white,
         @ViewBuilder content: () -> Content
     ) -> some View {
         VStack(alignment: .leading, spacing: 9) {
             HStack {
-                Text(title)
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(Theme.ControlCenter.textSecondary)
+                HStack(spacing: 7) {
+                    if let icon {
+                        Image(systemName: icon)
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(tint)
+                            .frame(width: 18, height: 18)
+                            .accessibilityHidden(true)
+                    }
+                    Text(title)
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(Theme.ControlCenter.textPrimary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 Spacer()
                 if let meta {
                     Text(meta)
                         .font(.system(size: 10.5, weight: .medium))
-                        .foregroundStyle(Theme.ControlCenter.textTertiary)
+                        .foregroundStyle(Theme.ControlCenter.textSecondary)
                         .monospacedDigit()
+                        .lineLimit(1)
                 }
             }
             content()
         }
         .padding(.horizontal, 13)
         .padding(.vertical, 11)
-        .background(glassCardBackground(cornerRadius: 20))
-        .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 20, style: .continuous)
-                .strokeBorder(Theme.ControlCenter.rimGradient, lineWidth: 0.7)
-                .allowsHitTesting(false)
-        }
+        .controlGlass(in: RoundedRectangle(cornerRadius: 24, style: .continuous), interactive: false)
     }
 
+    @ViewBuilder
     private func glassCardBackground(cornerRadius: CGFloat) -> some View {
-        RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-            .fill(
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        if #available(iOS 26.0, *) {
+            Color.clear.glassEffect(.regular, in: shape)
+        } else {
+            shape.fill(
                 LinearGradient(
                     colors: [Theme.ControlCenter.cardTop, Theme.ControlCenter.cardBottom],
                     startPoint: .topLeading,
                     endPoint: .bottomTrailing
                 )
             )
+        }
     }
 
     private func glassChip(title: String, selected: Bool, action: @escaping () -> Void) -> some View {
