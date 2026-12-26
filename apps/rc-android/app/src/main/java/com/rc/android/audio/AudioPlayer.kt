@@ -1,7 +1,10 @@
 package com.rc.android.audio
 
 import android.media.AudioAttributes
+import android.media.AudioDeviceInfo
 import android.media.AudioFormat
+import android.media.AudioManager
+import android.media.AudioRouting
 import android.media.AudioTrack
 import android.os.Build
 import android.os.SystemClock
@@ -16,20 +19,41 @@ import java.util.concurrent.atomic.AtomicLong
  * Thread-safe: [writePcm] may be called from native worker threads while
  * [stopAndRelease] is invoked from UI/lifecycle threads.
  */
-class AudioPlayer {
+class AudioPlayer(audioManager: AudioManager? = null) {
     private val lock = Any()
     private val generation = AtomicLong()
+    @Volatile
+    private var audioManager: AudioManager? = audioManager
+    private val mediaAttributes: AudioAttributes = AudioAttributes.Builder()
+        .setUsage(AudioAttributes.USAGE_MEDIA)
+        .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
+        .build()
     private var trackGeneration = 0L
     private var nextBuildWarningMs = 0L
     private var nextShortWriteWarningMs = 0L
     private var track: AudioTrack? = null
+    private var routingListener: AudioRouting.OnRoutingChangedListener? = null
     private var currentSampleRate: Int = 0
     private var currentChannels: Int = 0
+    private var trackIsBluetooth = false
+    private var trackRoutedDeviceId = 0
+    private var routeRebuildPending = false
+    private var pendingRouteIsBluetooth: Boolean? = null
     /** Frames written into [track]; wraps like its playback head. */
     private var framesWritten: Int = 0
-    /** Dropping packets until the queue is down to [LOW_QUEUED_MS]; how many so far. */
+    private var lastHead: Int = 0
+    private var lastHeadAdvanceMs: Long = 0L
+    /** Dropping packets until the queue is down to the low watermark; how many so far. */
     private var draining = false
     private var dropped = 0
+    /** Bounded frame-aligned tail bytes left over from short non-blocking writes. */
+    private var pendingBytes = ByteArray(0)
+    private var pendingOffset = 0
+    private var pendingSize = 0
+
+    fun setAudioManager(manager: AudioManager?) {
+        audioManager = manager
+    }
 
     fun currentGeneration(): Long = generation.get()
 
@@ -51,17 +75,46 @@ class AudioPlayer {
                 if (activeTrack.playState != AudioTrack.PLAYSTATE_PLAYING) {
                     activeTrack.play()
                 }
-                // The native side keeps at most 80 ms queued, but it counts from the first write:
-                // an output that starts late (a speaker wakes up in 70-160 ms) leaves what came
-                // meanwhile in the track as lasting delay. Over MAX_QUEUED_MS, drop packets down to
-                // LOW_QUEUED_MS: cut only to the limit, the queue stays on it and every burst drops again.
+                val nowMs = SystemClock.elapsedRealtime()
                 val head = activeTrack.playbackHeadPosition
+                val headDelta = head - lastHead
+                val queuedMs = (framesWritten - head).toLong() * 1000L / sampleRate
+                if ((lastHead != 0 && (head == 0 || headDelta < 0)) || queuedMs < 0L) {
+                    Log.w(
+                        TAG,
+                        "AudioTrack playback head reset/regressed (head=$head, lastHead=$lastHead, queuedMs=$queuedMs); resetting track",
+                    )
+                    retireTrackLocked()
+                    return
+                }
+                if (head != lastHead) {
+                    lastHead = head
+                    lastHeadAdvanceMs = nowMs
+                } else if (framesWritten > 0) {
+                    if (lastHeadAdvanceMs == 0L) {
+                        lastHeadAdvanceMs = nowMs
+                    } else if (
+                        (draining && nowMs - lastHeadAdvanceMs >= HEAD_STALL_RESET_MS) ||
+                        (head == 0 && framesWritten > sampleRate && nowMs - lastHeadAdvanceMs >= START_STALL_RESET_MS)
+                    ) {
+                        Log.w(TAG, "AudioTrack playback head stalled (head=$head, draining=$draining); resetting track")
+                        retireTrackLocked()
+                        return
+                    }
+                }
+                // The native side keeps at most 80 ms queued, but it counts from the first write:
+                // an output that starts late (a speaker wakes up in 70-160 ms, BT A2DP longer)
+                // leaves what came meanwhile in the track as lasting delay. Over the high watermark,
+                // drop packets down to the low watermark to avoid oscillating on the limit.
+                val maxQueuedMs = if (trackIsBluetooth) MAX_QUEUED_MS_BT else MAX_QUEUED_MS
+                val lowQueuedMs = if (trackIsBluetooth) LOW_QUEUED_MS_BT else LOW_QUEUED_MS
                 if (head != 0) {
-                    val queuedMs = (framesWritten - head).toLong() * 1000 / sampleRate
-                    if (queuedMs > MAX_QUEUED_MS) draining = true
+                    if (queuedMs > maxQueuedMs) draining = true
                     if (draining) {
-                        if (queuedMs > LOW_QUEUED_MS) {
+                        if (queuedMs > lowQueuedMs) {
                             dropped++
+                            pendingOffset = 0
+                            pendingSize = 0
                             return
                         }
                         Log.i(TAG, "dropped $dropped packet(s) to bring the queue down to $queuedMs ms")
@@ -72,16 +125,47 @@ class AudioPlayer {
                 // Stop may have overtaken a slow build/play. Only an already in-flight
                 // nonblocking write can still finish on the retired track.
                 if (expectedGeneration != generation.get()) return
+                val maxPendingBytes = ((sampleRate.toLong() * MAX_PENDING_MS / 1000L).toInt() * frameBytes)
+                    .coerceAtLeast(frameBytes)
+                if (pendingSize > 0) {
+                    val flushed = activeTrack.write(
+                        pendingBytes,
+                        pendingOffset,
+                        pendingSize,
+                        AudioTrack.WRITE_NON_BLOCKING,
+                    )
+                    if (flushed < 0) {
+                        Log.w(TAG, "AudioTrack.write failed with code $flushed; resetting track")
+                        retireTrackLocked()
+                        return
+                    }
+                    if (flushed > 0) {
+                        framesWritten += flushed / frameBytes
+                        pendingOffset += flushed
+                        pendingSize -= flushed
+                        if (pendingSize == 0) pendingOffset = 0
+                    }
+                    if (pendingSize > 0) {
+                        queuePendingLocked(pcm16, validBytes, frameBytes, maxPendingBytes)
+                        return
+                    }
+                }
                 val written = activeTrack.write(pcm16, validBytes, AudioTrack.WRITE_NON_BLOCKING)
-                if (written > 0) framesWritten += written / frameBytes
                 if (written < 0) {
                     Log.w(TAG, "AudioTrack.write failed with code $written; resetting track")
                     retireTrackLocked()
-                } else if (written < validBytes) {
-                    val now = SystemClock.elapsedRealtime()
-                    if (now >= nextShortWriteWarningMs) {
-                        nextShortWriteWarningMs = now + WARN_INTERVAL_MS
-                        Log.w(TAG, "AudioTrack buffer full: wrote $written of $validBytes bytes")
+                } else {
+                    if (written > 0) framesWritten += written / frameBytes
+                    val remaining = validBytes - written
+                    if (remaining > 0) {
+                        queuePendingLocked(pcm16, remaining, frameBytes, maxPendingBytes)
+                        if (nowMs >= nextShortWriteWarningMs) {
+                            nextShortWriteWarningMs = nowMs + WARN_INTERVAL_MS
+                            Log.w(
+                                TAG,
+                                "AudioTrack buffer full: wrote $written of $validBytes bytes (pending=$pendingSize)",
+                            )
+                        }
                     }
                 }
             } catch (e: IllegalStateException) {
@@ -100,8 +184,83 @@ class AudioPlayer {
             val old = synchronized(lock) {
                 if (trackGeneration == retired) detachTrackLocked() else null
             }
-            if (old != null) releaseTrack(old)
+            if (old != null) releaseTrack(old.first, old.second)
         }
+    }
+
+    private fun queuePendingLocked(
+        src: ByteBuffer,
+        count: Int,
+        frameBytes: Int,
+        maxPendingBytes: Int,
+    ) {
+        val misalign = count % frameBytes
+        if (misalign > 0) {
+            src.position(src.position() + misalign)
+        }
+        val alignedCount = count - misalign
+        if (alignedCount <= 0) return
+
+        if (alignedCount >= maxPendingBytes) {
+            src.position(src.position() + (alignedCount - maxPendingBytes))
+            if (pendingBytes.size < maxPendingBytes) {
+                pendingBytes = ByteArray(maxPendingBytes)
+            }
+            src.get(pendingBytes, 0, maxPendingBytes)
+            pendingOffset = 0
+            pendingSize = maxPendingBytes
+            return
+        }
+
+        val keepPending = (maxPendingBytes - alignedCount).coerceAtMost(pendingSize)
+        val dropPending = pendingSize - keepPending
+        if (dropPending > 0) {
+            pendingOffset += dropPending
+            pendingSize = keepPending
+        }
+        if (pendingBytes.size < maxPendingBytes) {
+            val resized = ByteArray(maxPendingBytes)
+            if (pendingSize > 0) {
+                System.arraycopy(pendingBytes, pendingOffset, resized, 0, pendingSize)
+            }
+            pendingBytes = resized
+            pendingOffset = 0
+        } else if (pendingOffset + pendingSize + alignedCount > pendingBytes.size) {
+            if (pendingSize > 0) {
+                System.arraycopy(pendingBytes, pendingOffset, pendingBytes, 0, pendingSize)
+            }
+            pendingOffset = 0
+        }
+        src.get(pendingBytes, pendingOffset + pendingSize, alignedCount)
+        pendingSize += alignedCount
+    }
+
+    private fun isBluetoothOutputType(type: Int): Boolean {
+        if (type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP || type == AudioDeviceInfo.TYPE_HEARING_AID) {
+            return true
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+            (type == AudioDeviceInfo.TYPE_BLE_HEADSET || type == AudioDeviceInfo.TYPE_BLE_SPEAKER)
+        ) {
+            return true
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            type == AudioDeviceInfo.TYPE_BLE_BROADCAST
+        ) {
+            return true
+        }
+        return false
+    }
+
+    private fun isBluetoothOutputActive(): Boolean {
+        val am = audioManager ?: return false
+        return runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                am.getAudioDevicesForAttributes(mediaAttributes).any { isBluetoothOutputType(it.type) }
+            } else {
+                am.getDevices(AudioManager.GET_DEVICES_OUTPUTS).any { isBluetoothOutputType(it.type) }
+            }
+        }.getOrDefault(false)
     }
 
     private fun ensureTrackLocked(sampleRate: Int, channels: Int, packetBytes: Int): AudioTrack? {
@@ -109,11 +268,14 @@ class AudioPlayer {
         if (existing != null &&
             existing.state == AudioTrack.STATE_INITIALIZED &&
             currentSampleRate == sampleRate &&
-            currentChannels == channels
+            currentChannels == channels &&
+            !routeRebuildPending
         ) {
             return existing
         }
 
+        val routeOverride = if (routeRebuildPending) pendingRouteIsBluetooth else null
+        val useBluetooth = routeOverride ?: isBluetoothOutputActive()
         retireTrackLocked()
 
         val channelMask = if (channels == 1) {
@@ -127,37 +289,74 @@ class AudioPlayer {
             channelMask,
             AudioFormat.ENCODING_PCM_16BIT,
         )
-        val fallbackBuf = (sampleRate / 10) * frameBytes
-        val baseMin = if (minBuf > 0) minBuf else fallbackBuf
-        val cappedPacket = packetBytes.coerceAtMost(fallbackBuf)
-        // At least 100 ms: the native worker queues up to 80 ms plus one packet,
-        // and a non-blocking write into a smaller buffer drops the tail (a click).
-        val rawBuf = maxOf(baseMin * 2, fallbackBuf, cappedPacket * 4, frameBytes * 4)
+        val targetBufMs = if (useBluetooth) BT_BUFFER_MS else LOW_LATENCY_BUFFER_MS
+        val targetBuf = ((sampleRate.toLong() * targetBufMs) / 1000L).toInt() * frameBytes
+        val baseMin = if (minBuf > 0) minBuf else targetBuf
+        val cappedPacket = packetBytes.coerceAtMost(targetBuf)
+        // At least 100 ms for speaker/wired (240 ms for BT A2DP): the native worker queues
+        // up to 80 ms plus one packet, and BT A2DP needs extra headroom to avoid underruns.
+        val rawBuf = maxOf(baseMin * 2, targetBuf, cappedPacket * 4, frameBytes * 4)
         val bufferSize = ((rawBuf + frameBytes - 1) / frameBytes) * frameBytes
 
-        val built = buildTrack(sampleRate, channelMask, bufferSize, lowLatency = true)
-            ?: buildTrack(sampleRate, channelMask, bufferSize, lowLatency = false)
-            ?: return null
+        val built = if (useBluetooth) {
+            buildTrack(sampleRate, channelMask, bufferSize, lowLatency = false)
+        } else {
+            buildTrack(sampleRate, channelMask, bufferSize, lowLatency = true)
+                ?: buildTrack(sampleRate, channelMask, bufferSize, lowLatency = false)
+        } ?: return null
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            // Outputs without a fast path (Bluetooth, many USB DACs) wait for a full buffer
+        if (!useBluetooth && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            // Non-BT outputs without a fast path (e.g. some USB DACs) wait for a full buffer
             // by default (~100 ms) before they play: start after one packet instead.
             runCatching { built.setStartThresholdInFrames((cappedPacket / frameBytes).coerceAtLeast(1)) }
                 .onFailure { Log.w(TAG, "setStartThresholdInFrames failed: ${it.message}") }
         }
 
+        val listener = AudioRouting.OnRoutingChangedListener { routing ->
+            val routed = routing.routedDevice ?: return@OnRoutingChangedListener
+            val routedIsBt = isBluetoothOutputType(routed.type)
+            synchronized(lock) {
+                if (track !== routing) return@synchronized
+                val prevDeviceId = trackRoutedDeviceId
+                if (prevDeviceId == 0) {
+                    trackRoutedDeviceId = routed.id
+                    if (routedIsBt != trackIsBluetooth) {
+                        pendingRouteIsBluetooth = routedIsBt
+                        routeRebuildPending = true
+                    }
+                } else if (routed.id != prevDeviceId) {
+                    pendingRouteIsBluetooth = routedIsBt
+                    routeRebuildPending = true
+                }
+            }
+        }
+        runCatching { built.addOnRoutingChangedListener(listener, null) }
+            .onFailure { Log.w(TAG, "addOnRoutingChangedListener failed: ${it.message}") }
+
         try {
             built.play()
         } catch (e: Throwable) {
             warnBuild { "AudioTrack.play failed: ${e.message}" }
-            cleanup.execute { releaseTrack(built) }
+            cleanup.execute { releaseTrack(built, listener) }
             return null
         }
 
         track = built
+        routingListener = listener
+        trackIsBluetooth = useBluetooth
+        val initialRouted = runCatching { built.routedDevice }.getOrNull()
+        trackRoutedDeviceId = initialRouted?.id ?: 0
+        if (initialRouted != null && isBluetoothOutputType(initialRouted.type) != useBluetooth) {
+            pendingRouteIsBluetooth = isBluetoothOutputType(initialRouted.type)
+            routeRebuildPending = true
+        }
         framesWritten = 0
+        lastHead = 0
+        lastHeadAdvanceMs = 0L
         draining = false
         dropped = 0
+        pendingOffset = 0
+        pendingSize = 0
         currentSampleRate = sampleRate
         currentChannels = channels
         return built
@@ -170,17 +369,13 @@ class AudioPlayer {
         lowLatency: Boolean,
     ): AudioTrack? {
         return try {
-            val attrs = AudioAttributes.Builder()
-                .setUsage(AudioAttributes.USAGE_MEDIA)
-                .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
-                .build()
             val format = AudioFormat.Builder()
                 .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
                 .setSampleRate(sampleRate)
                 .setChannelMask(channelMask)
                 .build()
             val builder = AudioTrack.Builder()
-                .setAudioAttributes(attrs)
+                .setAudioAttributes(mediaAttributes)
                 .setAudioFormat(format)
                 .setBufferSizeInBytes(bufferSize)
                 .setTransferMode(AudioTrack.MODE_STREAM)
@@ -215,18 +410,41 @@ class AudioPlayer {
         }
     }
 
-    private fun detachTrackLocked(): AudioTrack? = track.also { track = null }
+    private fun detachTrackLocked(): Pair<AudioTrack, AudioRouting.OnRoutingChangedListener?>? {
+        val oldTrack = track
+        val oldListener = routingListener
+        track = null
+        routingListener = null
+        trackIsBluetooth = false
+        trackRoutedDeviceId = 0
+        routeRebuildPending = false
+        pendingRouteIsBluetooth = null
+        framesWritten = 0
+        lastHead = 0
+        lastHeadAdvanceMs = 0L
+        draining = false
+        dropped = 0
+        pendingOffset = 0
+        pendingSize = 0
+        return oldTrack?.let { it to oldListener }
+    }
 
     private fun retireTrackLocked() {
         val old = detachTrackLocked() ?: return
-        cleanup.execute { releaseTrack(old) }
+        cleanup.execute { releaseTrack(old.first, old.second) }
     }
 
     companion object {
         private val cleanup = Executors.newSingleThreadExecutor { Thread(it, "rc-audio-release").apply { isDaemon = true } }
         private const val WARN_INTERVAL_MS = 5_000L
 
-        private fun releaseTrack(old: AudioTrack) {
+        private fun releaseTrack(
+            old: AudioTrack,
+            listener: AudioRouting.OnRoutingChangedListener? = null,
+        ) {
+            if (listener != null) {
+                runCatching { old.removeOnRoutingChangedListener(listener) }
+            }
             try {
                 if (old.playState == AudioTrack.PLAYSTATE_PLAYING) {
                     old.pause()
@@ -245,7 +463,14 @@ class AudioPlayer {
         }
 
         private const val TAG = "AudioPlayer"
+        private const val LOW_LATENCY_BUFFER_MS = 100
+        private const val BT_BUFFER_MS = 240
         private const val MAX_QUEUED_MS = 100
         private const val LOW_QUEUED_MS = 60
+        private const val MAX_QUEUED_MS_BT = 220
+        private const val LOW_QUEUED_MS_BT = 140
+        private const val MAX_PENDING_MS = 40
+        private const val HEAD_STALL_RESET_MS = 600L
+        private const val START_STALL_RESET_MS = 1_500L
     }
 }
