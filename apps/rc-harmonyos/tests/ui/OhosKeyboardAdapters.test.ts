@@ -6,6 +6,7 @@ import { runInNewContext } from 'node:vm';
 import { computePinchPanStep, computeVideoRect, mapScreenToStream, NativeTapTracker, Offset } from '../../entry/src/main/ets/v2/ui/CoordinateMapping';
 import { HINT_LOCKED } from '../../entry/src/main/ets/v2/model/Models';
 import { charToScan, desktopKeyRoute, DesktopKeyRoute, macPhysicalScan, MetaKeyCapture, OhosKeyboardType, MORPH_DRAFT_SENTINEL, MorphImeMode, Scan } from '../../entry/src/main/ets/v2/ui/KeyboardCatalog';
+import { encodeTouchContact } from '../../entry/src/main/ets/v2/input/TouchWire';
 
 // Run the production adapters without loading ArkUI components/decorated models in Node.
 // Only SDK event values and the outgoing endpoints are supplied by this boundary test.
@@ -353,12 +354,16 @@ test('blocked and letterbox touches never send orphan frames, accepted taps prob
   const g = componentMethods('FullscreenGestures', ['private handleNativeMultiTouch('], {
     Offset, TouchType, SourceTool: { Finger: 1 }, nsToMs: (t: number) => t,
     touchPhaseCode: (phase: number) => phase, clampNumber: (n: number) => n,
+    encodeTouchContact, TOUCH_WIRE_MAX_WORDS: 40,
   });
   const events: string[] = [];
   Object.assign(g, { suppressedNativeTouchIds: new Set(), nativeTapTracker: new NativeTapTracker(8),
     liveMapToStream: (p: Offset) => p.x < 0 ? null : [0.5, 0.5], isTouchBlocked: (id: number) => id === 1,
     onCapsuleDimmed() {}, onUserAdjustedViewport() {}, requestFocusIfAllowed() {}, hasHardwareModifiers: () => false,
-    onSendTouchFrame: (words: Int32Array) => events.push('phase ' + (words[0] >> 8)),
+    onSendTouchFrame: (words: Int32Array) => {
+      assert.equal(words.length % 4, 0);
+      events.push('phase ' + words[1]);
+    },
     onNativeTapConfirmed: () => events.push('probe'), onLastTapNormChange() {} });
   for (const [id, x] of [[1, 10], [2, -1], [2, 42]]) {
     for (const type of [1, 2, 3]) {
@@ -367,6 +372,36 @@ test('blocked and letterbox touches never send orphan frames, accepted taps prob
     }
   }
   assert.deepEqual(events, ['phase 1', 'phase 2', 'phase 3', 'probe']);
+});
+
+test('local multi-touch frames use the four-field RcTouchContact ABI', () => {
+  const TouchType = { Down: 1, Move: 2, Up: 3, Cancel: 4 };
+  const g = componentMethods('FullscreenGestures', ['private handleTouchEvent('], {
+    SourceType: { Mouse: 6 }, TouchType, SourceTool: { Finger: 1 },
+    RC_LOCAL_SURFACE_PHASE: 0x80, touchPhaseCode: (type: number) => type,
+    clampNumber: (value: number) => value,
+    encodeTouchContact, TOUCH_WIRE_MAX_WORDS: 40,
+  });
+  const frames: number[][] = [];
+  Object.assign(g, {
+    gesturesEnabled: true, externalMouseActive: false, nativeInteractive: false,
+    suppressedTouchIds: new Set(), swallowUntilUp: false, menuExpanded: false,
+    surfaceBound: true, containerW: 800, containerH: 600,
+    store: { getActiveSessionToken: () => 7, feedLocalTouch: (words: number[]) => frames.push(Array.from(words)) },
+    handleStylusTouch: () => false, isTouchBlocked: () => false, onExternalMouseActiveChange() {},
+    onCapsuleDimmed() {}, onUserAdjustedViewport() {}, onMenuExpandedChange() {},
+    requestFocusIfAllowed() {}, nextClockMs: (now: number) => now, tickSurface() {},
+  });
+  const touches = [
+    { id: 3, x: 200, y: 240, type: TouchType.Down },
+    { id: 7, x: 600, y: 360, type: TouchType.Down },
+  ];
+  g.handleTouchEvent({ source: 1, type: TouchType.Down, changedTouches: touches, touches });
+  assert.deepEqual(frames, [[3, 0x81, 16384, 26214, 7, 0x81, 49151, 39321]]);
+});
+
+test('touch wire encoder normalizes the shared ABI tuple', () => {
+  assert.deepEqual(encodeTouchContact(-1, 0x81, 49151.4, 65536), [15, 0x81, 49151, 65535]);
 });
 
 test('surface binding uses aspect-fitted coordinates and the required Rust precision_hover field', () => {

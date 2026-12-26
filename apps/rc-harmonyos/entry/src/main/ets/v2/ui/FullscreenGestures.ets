@@ -13,6 +13,7 @@ import {
   kbmProfileToRust,
   SurfaceView,
 } from '../input/VirtualKbmModels';
+import { encodeTouchContact, TOUCH_WIRE_MAX_WORDS } from '../input/TouchWire';
 
 import { StreamMeta, TouchMode } from '../model/Models';
 import { RC_LOCAL_SURFACE_PHASE, RcAppStore } from '../state/RcAppStore';
@@ -469,7 +470,7 @@ export struct FullscreenGestures {
       return;
     }
     const nowMs = this.nextClockMs(Date.now());
-    this.store.feedLocalTouch([(0 & 0xFF) | ((4 | RC_LOCAL_SURFACE_PHASE) << 8), 0, 0], nowMs);
+    this.store.feedLocalTouch(encodeTouchContact(0, 4 | RC_LOCAL_SURFACE_PHASE, 0, 0), nowMs);
     this.tickSurface(nowMs);
   }
 
@@ -914,7 +915,7 @@ export struct FullscreenGestures {
     const words: number[] = [];
     const seenIds: Set<number> = new Set<number>();
     const appendNative = (touch: TouchObject, phase: number): void => {
-      if (words.length >= 30 || seenIds.has(touch.id) || this.suppressedNativeTouchIds.has(touch.id)) {
+      if (words.length >= TOUCH_WIRE_MAX_WORDS || seenIds.has(touch.id) || this.suppressedNativeTouchIds.has(touch.id)) {
         return;
       }
       const mapped = this.liveMapToStream(new Offset(touch.x, touch.y), phase !== 1);
@@ -922,10 +923,12 @@ export struct FullscreenGestures {
         return;
       }
       seenIds.add(touch.id);
-      const idByte = ((touch.id % 16) + 16) % 16;
-      words.push((idByte & 0xFF) | (phase << 8));
-      words.push(Math.round(clampNumber(mapped[0], 0, 1) * 65535));
-      words.push(Math.round(clampNumber(mapped[1], 0, 1) * 65535));
+      words.push(...encodeTouchContact(
+        touch.id,
+        phase,
+        clampNumber(mapped[0], 0, 1) * 65535,
+        clampNumber(mapped[1], 0, 1) * 65535,
+      ));
     };
     for (let i = 0; i < changed.length; i++) {
       appendNative(changed[i], touchPhaseCode(changed[i].type));
@@ -1038,16 +1041,13 @@ export struct FullscreenGestures {
     const words: number[] = [];
     const seenIds: Set<number> = new Set<number>();
     const appendLocal = (touch: TouchObject, phase: number): void => {
-      if (words.length >= 30 || seenIds.has(touch.id) || this.suppressedTouchIds.has(touch.id)) {
+      if (words.length >= TOUCH_WIRE_MAX_WORDS || seenIds.has(touch.id) || this.suppressedTouchIds.has(touch.id)) {
         return;
       }
       seenIds.add(touch.id);
-      const idByte = ((touch.id % 16) + 16) % 16;
       const nx = Math.round(clampNumber(touch.x / this.containerW, 0, 1) * 65535);
       const ny = Math.round(clampNumber(touch.y / this.containerH, 0, 1) * 65535);
-      words.push((idByte & 0xFF) | ((phase | RC_LOCAL_SURFACE_PHASE) << 8));
-      words.push(nx);
-      words.push(ny);
+      words.push(...encodeTouchContact(touch.id, phase | RC_LOCAL_SURFACE_PHASE, nx, ny));
     };
     for (let i = 0; i < changed.length; i++) {
       const ch = changed[i];

@@ -21,6 +21,7 @@ import type { KbmPillPos } from '../input/VirtualKbmModels';
 import { VirtualKbmTemplates } from '../input/VirtualKbmStore';
 import { VirtualKbmHapticsPlayer } from '../input/VirtualKbmHaptics';
 import { RC_LOCAL_SURFACE_PHASE, RcAppStore } from '../state/RcAppStore';
+import { encodeTouchContact, TOUCH_WIRE_MAX_WORDS } from '../input/TouchWire';
 import { windowEnv, WindowEnvStore } from '../state/WindowEnvStore';
 import { GlassBackdrop } from './GlassBackdrop';
 import { MotionParams } from './Motion';
@@ -796,16 +797,13 @@ export struct VirtualKbmOverlay {
     const words: number[] = [];
     const seenIds: Set<number> = new Set<number>();
     const appendTouch = (touch: TouchObject, phase: number): void => {
-      if (words.length >= 30 || seenIds.has(touch.id)) {
+      if (words.length >= TOUCH_WIRE_MAX_WORDS || seenIds.has(touch.id)) {
         return;
       }
       seenIds.add(touch.id);
       const nx = Math.round(clampVal(touch.x / this.innerW, 0, 1) * 65535);
       const ny = Math.round(clampVal(touch.y / this.innerH, 0, 1) * 65535);
-      const idByte = ((touch.id % 16) + 16) % 16;
-      words.push((idByte & 0xFF) | ((phase | RC_LOCAL_SURFACE_PHASE) << 8));
-      words.push(nx);
-      words.push(ny);
+      words.push(...encodeTouchContact(touch.id, phase | RC_LOCAL_SURFACE_PHASE, nx, ny));
     };
     const phaseOf = (t: TouchType): number => {
       if (t === TouchType.Down) return 1;
