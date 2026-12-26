@@ -4,9 +4,7 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
-/// Apple iOS 26 Dark Liquid Glass session control center (`SLIM-G6-A`).
-/// Layout is driven purely from `GeometryReader` safe-area dimensions with universal clamping
-/// so iPad Pro 13", Stage Manager, Split View, and landscape/portrait iPhones stay centered and compact.
+/// Floating session controls and their existing detail pages.
 struct SessionControlCenter: View {
     @ObservedObject var model: AppModel
     @ObservedObject var screen: ScreenController
@@ -39,6 +37,9 @@ struct SessionControlCenter: View {
     @AppStorage(GlassBlur.storageKey) private var glassBlur = GlassBlur.defaultValue
     @AppStorage(FloatingCapsuleOverlay.edgeAutoHideStorageKey) private var edgeAutoHide = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.dynamicTypeSize) private var typeSize
 
     init(
         model: AppModel,
@@ -69,21 +70,10 @@ struct SessionControlCenter: View {
             let availH = geo.size.height
             let isDualColumn = availW >= MobileUiTokens.controlCenterDualMinWidth
             let isLargeDual = availW >= MobileUiTokens.controlCenterTabletMinWidth && availH >= MobileUiTokens.controlCenterTabletMinHeight
-            let isNarrow = availW < MobileUiTokens.controlCenterNarrowWidth
             let horizontalMargin: CGFloat = isLargeDual ? 48 : 32
-            let verticalMargin: CGFloat = isLargeDual ? 48 : 28
             let sheetWidth: CGFloat = isDualColumn
                 ? min(max(availW - horizontalMargin, 280), isLargeDual ? 820 : 760)
                 : min(max(availW - 24, 260), 420)
-            let sheetMaxHeight: CGFloat = isDualColumn
-                ? min(max(availH - verticalMargin, 240), MobileUiTokens.controlCenterDualMaxHeight)
-                : min(max(availH - verticalMargin, 280), MobileUiTokens.controlCenterSingleMaxHeight)
-            let sliderHeight: CGFloat = isLargeDual ? MobileUiTokens.controlCenterSliderHeightTablet : MobileUiTokens.controlCenterSliderHeight
-            let sheetRadius: CGFloat = isLargeDual ? 30 : (isNarrow ? 26 : 28)
-            let sheetPadH: CGFloat = isLargeDual ? 18 : (isNarrow ? 11 : 16)
-            let sheetPadTop: CGFloat = isLargeDual ? 15 : (isNarrow ? 11 : 12)
-            let sheetPadBottom: CGFloat = isLargeDual ? 16 : (isNarrow ? 12 : 13)
-
             ZStack {
                 if showScrim {
                     Theme.ControlCenter.scrim
@@ -92,69 +82,14 @@ struct SessionControlCenter: View {
                         .onTapGesture { onClose() }
                 }
 
-                VStack(spacing: isLargeDual ? MobileUiTokens.controlCenterPageGapTablet : (isNarrow ? MobileUiTokens.controlCenterPageGapNarrow : MobileUiTokens.controlCenterPageGap)) {
-                    if page == .root {
-                        rootHeader(isDualColumn: isDualColumn)
-                    } else {
-                        subpageHeader(title: pageTitle(page)) {
-                            if page == .touchFeedback && isTouchFeedbackModified {
-                                touchFeedbackResetChip
-                            }
-                        }
-                    }
-
-                    let bodyContent = Group {
-                        switch page {
-                        case .root:
-                            rootBody(
-                                isDualColumn: isDualColumn,
-                                isLargeDual: isLargeDual,
-                                isNarrow: isNarrow,
-                                sliderHeight: sliderHeight
-                            )
-                        case .display:
-                            displaySubpage(isDualColumn: isDualColumn)
-                        case .audio:
-                            audioSubpage(isDualColumn: isDualColumn, sliderHeight: sliderHeight)
-                        case .quality:
-                            qualitySubpage(isDualColumn: isDualColumn)
-                        case .security:
-                            securitySubpage(isDualColumn: isDualColumn)
-                        case .input:
-                            inputSubpage(isDualColumn: isDualColumn)
-                        case .touchFeedback:
-                            touchFeedbackSubpage(isDualColumn: isDualColumn)
-                        case .fileTransfer:
-                            fileTransferSubpage
-                        }
-                    }
-                    .id(page)
-                    .transition(subpageTransition)
-                    .frame(maxWidth: .infinity, alignment: .topLeading)
-                    ViewThatFits(in: .vertical) {
-                        bodyContent
-                        ScrollView(.vertical, showsIndicators: false) { bodyContent }
-                    }
-                    .clipped()
-                    .frame(maxWidth: .infinity)
-                }
-                .padding(.horizontal, sheetPadH)
-                .padding(.top, sheetPadTop)
-                .padding(.bottom, sheetPadBottom)
-                .frame(width: sheetWidth)
-                .background {
-                    sheetBackground(cornerRadius: sheetRadius)
-                }
-                .clipShape(RoundedRectangle(cornerRadius: sheetRadius, style: .continuous))
-                .overlay {
-                    RoundedRectangle(cornerRadius: sheetRadius, style: .continuous)
-                        .strokeBorder(Theme.ControlCenter.rimStrongGradient, lineWidth: 1.25)
+                if page == .root {
+                    rootBackdrop
+                        .ignoresSafeArea()
                         .allowsHitTesting(false)
+                    rootPanel(width: sheetWidth, height: availH, dual: isDualColumn, large: isLargeDual)
+                } else {
+                    detailPanel(width: sheetWidth, size: geo.size, isDualColumn: isDualColumn, isLargeDual: isLargeDual)
                 }
-                .shadow(color: Color.black.opacity(0.56), radius: 24, y: 12)
-                .frame(maxHeight: sheetMaxHeight)
-                .animation(reduceMotion ? nil : Theme.Motion.controlCenterResize, value: page)
-                .environment(\.colorScheme, .dark)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
@@ -221,6 +156,134 @@ struct SessionControlCenter: View {
                 "Windows may request administrator approval. No driver will be installed on this device."
             ))
         }
+    }
+
+    // Keep the video and the dismissal hit area in SessionView. Only the root
+    // gets a full-screen backdrop, so the detail pages keep their own sheet.
+    @ViewBuilder
+    private var rootBackdrop: some View {
+        if reduceTransparency {
+            Color(white: 0.08)
+        } else {
+            ContinuousGlassBlur(blur: glassBlur, style: .systemThinMaterialDark)
+                .overlay {
+                    let tint = GlassTranslucency.scaleOverlayAlpha(
+                        contrast == .increased ? 0.72 : 0.48,
+                        translucency: glassTranslucency, minFactor: 0.78
+                    )
+                    Color.black.opacity(tint)
+                }
+        }
+    }
+
+    private func rootPanel(width: CGFloat, height: CGFloat, dual: Bool, large: Bool) -> some View {
+        let gap: CGFloat = large ? 28 : (width < 640 ? 16 : 24)
+        let column = dual ? (width - gap) / 2 : width
+        let compact = height < 392 || column < 310
+        let slider: CGFloat = large ? 54 : (compact ? 46 : 52)
+        let orb: CGFloat = min(large ? 60 : 56, max(44, (column - 40) / 5))
+        let tileHeight: CGFloat = large ? 96 : (compact ? 82 : 89)
+        let layout = dual
+            ? AnyLayout(HStackLayout(alignment: .top, spacing: gap))
+            : AnyLayout(VStackLayout(spacing: 20))
+
+        return VStack(spacing: compact ? 10 : 16) {
+            rootHeader(isDualColumn: dual)
+                .layoutPriority(1)
+            let modules = GlassGroup(spacing: 2) {
+                layout {
+                    VStack(spacing: compact ? 12 : 18) {
+                        quickToggleOrbRow(orbSize: orb, iconSize: orb * 0.43)
+                        volumeControls(height: slider)
+                    }
+                    .frame(width: column)
+                    VStack(spacing: compact ? 8 : 12) {
+                        settingsTiles(height: tileHeight, compact: compact)
+                        if model.phase == .connected {
+                            fileTransferRootCard(narrow: column < 310 || typeSize > .large)
+                        }
+                    }
+                    .frame(width: column)
+                }
+                .glassMaterializeTransition()
+            }
+            ViewThatFits(in: .vertical) {
+                modules
+                ScrollView(.vertical) { modules }
+            }
+        }
+        .frame(width: width)
+        .frame(maxHeight: max(0, height - 20))
+        .environment(\.colorScheme, .dark)
+    }
+
+    private func detailPanel(width sheetWidth: CGFloat, size: CGSize, isDualColumn: Bool, isLargeDual: Bool) -> some View {
+        let availW = size.width
+        let availH = size.height
+        let isNarrow = availW < MobileUiTokens.controlCenterNarrowWidth
+        let verticalMargin: CGFloat = isLargeDual ? 48 : 28
+        let sheetMaxHeight: CGFloat = isDualColumn
+            ? min(max(availH - verticalMargin, 240), MobileUiTokens.controlCenterDualMaxHeight)
+            : min(max(availH - verticalMargin, 280), MobileUiTokens.controlCenterSingleMaxHeight)
+        let sliderHeight: CGFloat = isLargeDual ? MobileUiTokens.controlCenterSliderHeightTablet : MobileUiTokens.controlCenterSliderHeight
+        let sheetRadius: CGFloat = isLargeDual ? 30 : (isNarrow ? 26 : 28)
+        let sheetPadH: CGFloat = isLargeDual ? 18 : (isNarrow ? 11 : 16)
+        let sheetPadTop: CGFloat = isLargeDual ? 15 : (isNarrow ? 11 : 12)
+        let sheetPadBottom: CGFloat = isLargeDual ? 16 : (isNarrow ? 12 : 13)
+
+        return VStack(spacing: isLargeDual ? MobileUiTokens.controlCenterPageGapTablet : (isNarrow ? MobileUiTokens.controlCenterPageGapNarrow : MobileUiTokens.controlCenterPageGap)) {
+            subpageHeader(title: pageTitle(page)) {
+                if page == .touchFeedback && isTouchFeedbackModified {
+                    touchFeedbackResetChip
+                }
+            }
+
+            let bodyContent = Group {
+                switch page {
+                case .root: EmptyView()
+                case .display:
+                    displaySubpage(isDualColumn: isDualColumn)
+                case .audio:
+                    audioSubpage(isDualColumn: isDualColumn, sliderHeight: sliderHeight)
+                case .quality:
+                    qualitySubpage(isDualColumn: isDualColumn)
+                case .security:
+                    securitySubpage(isDualColumn: isDualColumn)
+                case .input:
+                    inputSubpage(isDualColumn: isDualColumn)
+                case .touchFeedback:
+                    touchFeedbackSubpage(isDualColumn: isDualColumn)
+                case .fileTransfer:
+                    fileTransferSubpage
+                }
+            }
+            .id(page)
+            .transition(subpageTransition)
+            .frame(maxWidth: .infinity, alignment: .topLeading)
+            ViewThatFits(in: .vertical) {
+                bodyContent
+                ScrollView(.vertical, showsIndicators: false) { bodyContent }
+            }
+            .clipped()
+            .frame(maxWidth: .infinity)
+        }
+        .padding(.horizontal, sheetPadH)
+        .padding(.top, sheetPadTop)
+        .padding(.bottom, sheetPadBottom)
+        .frame(width: sheetWidth)
+        .background {
+            sheetBackground(cornerRadius: sheetRadius)
+        }
+        .clipShape(RoundedRectangle(cornerRadius: sheetRadius, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: sheetRadius, style: .continuous)
+                .strokeBorder(Theme.ControlCenter.rimStrongGradient, lineWidth: 1.25)
+                .allowsHitTesting(false)
+        }
+        .shadow(color: Color.black.opacity(0.56), radius: 24, y: 12)
+        .frame(maxHeight: sheetMaxHeight)
+        .animation(reduceMotion ? nil : Theme.Motion.controlCenterResize, value: page)
+        .environment(\.colorScheme, .dark)
     }
 
     // MARK: - Sheet Background
@@ -296,32 +359,30 @@ struct SessionControlCenter: View {
 
     // MARK: - Top Bar
 
-    @ViewBuilder
     private func rootHeader(isDualColumn: Bool) -> some View {
-        if isDualColumn {
-            HStack(spacing: 8) {
+        let inline = isDualColumn && !typeSize.isAccessibilitySize
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 12) {
                 deviceTelemetryStrip
-                if showMonitorStrip {
-                    headerSeparator
+                if inline && showMonitorStrip {
                     monitorPillGroup
                 }
-                Spacer(minLength: 8)
-                closeCircleButton
+                Spacer(minLength: 0)
+                Button {
+                    playFeedbackHaptic(level: model.feedbackPrefs.uiHaptic, style: .light)
+                    onClose()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.body.weight(.semibold))
+                        .frame(width: 44, height: 44)
+                        .contentShape(Circle())
+                        .controlGlass(in: Circle(), interactive: true)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(model.tr("收起控制中心", "Close Control Center"))
             }
-            .frame(minHeight: 30)
-        } else {
-            VStack(spacing: 8) {
-                HStack(spacing: 8) {
-                    deviceTelemetryStrip
-                    Spacer(minLength: 6)
-                    closeCircleButton
-                }
-                if showMonitorStrip {
-                    HStack(spacing: 0) {
-                        monitorPillGroup
-                        Spacer(minLength: 0)
-                    }
-                }
+            if !inline && showMonitorStrip {
+                monitorPillGroup
             }
         }
     }
@@ -403,41 +464,32 @@ struct SessionControlCenter: View {
     }
 
     private var deviceTelemetryStrip: some View {
-        HStack(spacing: 7) {
+        let name = Text(model.activeDevice?.displayName ?? model.tr("电脑", "Computer"))
+            .font(.subheadline.weight(.semibold))
+            .lineLimit(1)
+        let stats = Text("\(telemetry.stats.fps) fps  ·  \(telemetry.stats.rttMs) ms")
+            .font(.footnote.weight(.medium))
+            .monospacedDigit()
+            .foregroundStyle(Theme.ControlCenter.textSecondary)
+            .lineLimit(1)
+        return HStack(spacing: 8) {
             Circle()
                 .fill(model.phase == .connected ? Theme.ControlCenter.liveGreen : Theme.ControlCenter.warn)
-                .frame(width: 6.5, height: 6.5)
-                .shadow(color: (model.phase == .connected ? Theme.ControlCenter.liveGreen : Theme.ControlCenter.warn).opacity(0.65), radius: 4)
-
-            Text(model.activeDevice?.displayName ?? model.tr("电脑", "Computer"))
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(Theme.ControlCenter.textPrimary)
-                .lineLimit(1)
-
-            headerSeparator
-
-            HStack(spacing: 4) {
-                Text("\(telemetry.stats.fps) fps")
-                    .foregroundStyle(Theme.ControlCenter.textPrimary.opacity(0.88))
-                    .frame(minWidth: 46, alignment: .trailing)
-                Text("·")
-                    .foregroundStyle(Theme.ControlCenter.textTertiary)
-                Text("\(telemetry.stats.rttMs) ms")
-                    .foregroundStyle(Theme.ControlCenter.pingGreen)
-                    .fontWeight(.semibold)
-                    .frame(minWidth: 46, alignment: .leading)
+                .frame(width: 8, height: 8)
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 10) {
+                    name
+                    Divider().frame(height: 13)
+                    stats
+                }
+                VStack(alignment: .leading, spacing: 1) {
+                    name
+                    stats.minimumScaleFactor(0.8)
+                }
             }
-            .font(.system(size: 11.5, weight: .medium))
-            .monospacedDigit()
-            .lineLimit(1)
         }
-        .fixedSize(horizontal: true, vertical: false)
-    }
-
-    private var headerSeparator: some View {
-        Rectangle()
-            .fill(Color.white.opacity(0.24))
-            .frame(width: 1, height: 11)
+        .accessibilityElement(children: .combine)
+        .accessibilityValue(model.phase == .connected ? model.tr("已连接", "Connected") : model.tr("未连接", "Not connected"))
     }
 
     private var showMonitorStrip: Bool {
@@ -451,10 +503,10 @@ struct SessionControlCenter: View {
                 let tabs = HStack(spacing: 4) {
                     if model.monitors.isEmpty {
                         Text(model.tr("暂无可用显示器", "No Display"))
-                            .font(.system(size: 11, weight: .medium))
+                            .font(.footnote.weight(.medium))
                             .foregroundStyle(Theme.ControlCenter.textTertiary)
                             .padding(.horizontal, 10)
-                            .frame(height: 24)
+                            .frame(minHeight: 44)
                     } else {
                         ForEach(model.monitors) { monitor in
                             let selected = monitor.index == model.currentMonitor
@@ -465,19 +517,22 @@ struct SessionControlCenter: View {
                                 Text(monitor.title)
                                     .lineLimit(1)
                                     .truncationMode(.tail)
-                                    .font(.system(size: 11, weight: selected ? .semibold : .medium))
+                                    .font(.footnote.weight(selected ? .semibold : .medium))
                                     .foregroundStyle(selected ? Theme.ControlCenter.inkDark : Theme.ControlCenter.textPrimary.opacity(0.88))
                                     .padding(.horizontal, 10)
-                                    .frame(height: 24)
+                                    .frame(minWidth: 44, minHeight: 44)
+                                    .contentShape(Rectangle())
                                     .background {
                                         if selected {
                                             Capsule()
                                                 .fill(Theme.ControlCenter.activeFill)
+                                                .padding(.vertical, 5)
                                                 .matchedGeometryEffect(id: "activeMonitorPill", in: monitorPillNamespace)
                                         }
                                     }
                             }
-                            .buttonStyle(LiquidPressButtonStyle(pressedScale: 0.955))
+                            .buttonStyle(.plain)
+                            .accessibilityAddTraits(selected ? .isSelected : [])
                         }
                     }
 
@@ -487,12 +542,12 @@ struct SessionControlCenter: View {
                             onCreateDisplay()
                         } label: {
                             Image(systemName: "plus")
-                                .font(.system(size: 13, weight: .semibold))
+                                .font(.body.weight(.semibold))
                                 .foregroundStyle(Theme.ControlCenter.textPrimary)
-                                .frame(width: 24, height: 24)
-                                .background(Color.white.opacity(0.10), in: Circle())
+                                .frame(width: 44, height: 44)
+                                .contentShape(Rectangle())
                         }
-                        .buttonStyle(LiquidPressButtonStyle(pressedScale: 0.94))
+                        .buttonStyle(.plain)
                         .disabled(!model.canOpenVirtualDisplay)
                         .opacity(model.canOpenVirtualDisplay ? 1 : 0.42)
                         .accessibilityLabel(MobileUiStrings.displayVdModalTitle(isChinese: !model.isEnglish))
@@ -505,6 +560,7 @@ struct SessionControlCenter: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
 
+            Divider().frame(height: 16)
             Button {
                 playFeedbackHaptic(level: model.feedbackPrefs.uiHaptic, style: .light)
                 navigate(to: .display)
@@ -514,25 +570,18 @@ struct SessionControlCenter: View {
                     Image(systemName: "chevron.right")
                         .font(.system(size: 12, weight: .semibold))
                 }
-                .font(.system(size: 11, weight: .medium))
+                .font(.footnote.weight(.medium))
                 .foregroundStyle(Theme.ControlCenter.textPrimary.opacity(0.84))
                 .padding(.leading, 8)
                 .padding(.trailing, 6)
-                .frame(height: 24)
+                .frame(minHeight: 44)
                 .contentShape(Capsule())
             }
-            .buttonStyle(LiquidPressButtonStyle(pressedScale: 0.955))
+            .buttonStyle(.plain)
             .fixedSize(horizontal: true, vertical: false)
         }
-        .padding(.vertical, 2)
-        .padding(.leading, 2)
-        .padding(.trailing, 4)
-        .background(Color.white.opacity(0.085), in: Capsule())
-        .overlay {
-            Capsule()
-                .strokeBorder(Theme.ControlCenter.rimGradient, lineWidth: 0.75)
-                .allowsHitTesting(false)
-        }
+        .padding(.horizontal, 5)
+        .controlGlass(in: Capsule())
     }
 
     private var closeCircleButton: some View {
@@ -555,56 +604,24 @@ struct SessionControlCenter: View {
         .accessibilityLabel(model.tr("收起控制中心", "Close Control Center"))
     }
 
-    // MARK: - Root Page (SLIM-G6-A Dual-Column / Single-Column)
-
-    @ViewBuilder
-    private func rootBody(isDualColumn: Bool, isLargeDual: Bool, isNarrow: Bool, sliderHeight: CGFloat) -> some View {
-        let orbSize = isLargeDual ? MobileUiTokens.controlCenterOrbSizeTablet : (isNarrow ? MobileUiTokens.controlCenterOrbSizeNarrow : MobileUiTokens.controlCenterOrbSize)
-        let iconSize = isNarrow ? MobileUiTokens.controlCenterOrbIconSizeNarrow : MobileUiTokens.controlCenterOrbIconSize
-        if isDualColumn {
-            HStack(alignment: .top, spacing: isLargeDual ? MobileUiTokens.controlCenterColumnGapTablet : MobileUiTokens.controlCenterColumnGap) {
-                // Left column: Quick toggles + Audio card
-                VStack(spacing: isLargeDual ? 12 : 10) {
-                    quickToggleOrbRow(orbSize: orbSize, iconSize: iconSize)
-                    volumeGlassCard(sliderHeight: sliderHeight)
-                }
-                .frame(maxWidth: .infinity, alignment: .top)
-
-                // Right column: Settings nav card + standalone bottom-right File Transfer card
-                VStack(spacing: isLargeDual ? MobileUiTokens.controlCenterCardGapTablet : MobileUiTokens.controlCenterCardGap) {
-                    settingsUnifiedCard(isNarrow: isNarrow)
-                    if model.phase == .connected {
-                        fileTransferRootCard(isDualColumn: isDualColumn, isLargeDual: isLargeDual, isNarrow: isNarrow)
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .top)
-            }
-        } else {
-            VStack(spacing: MobileUiTokens.controlCenterCardGap) {
-                quickToggleOrbRow(orbSize: orbSize, iconSize: iconSize)
-                volumeGlassCard(sliderHeight: sliderHeight)
-                settingsUnifiedCard(isNarrow: isNarrow)
-                if model.phase == .connected {
-                    fileTransferRootCard(isDualColumn: isDualColumn, isLargeDual: isLargeDual, isNarrow: isNarrow)
-                }
-            }
-        }
-    }
+    // MARK: - Quick controls
 
     private func quickToggleOrbRow(orbSize: CGFloat, iconSize: CGFloat) -> some View {
         let gameMouseActive = screen.capturingMouse || screen.mouseLockPaused
-        let gameMouseSubtitle: String = {
+        let gameMouseSubtitle: String? = {
             if screen.capturingMouse { return model.tr("已锁定", "Locked") }
             if screen.mouseLockPaused { return model.tr("已暂停", "Paused") }
-            return MobileUiStrings.sessionFsStateOff(isChinese: !model.isEnglish)
+            return nil
         }()
 
-        return HStack(alignment: .top, spacing: MobileUiTokens.controlCenterOrbGap) {
+        let columns = typeSize.isAccessibilitySize ? 2 : 5
+        let grid = Array(repeating: GridItem(.flexible(), spacing: 4, alignment: .top), count: columns)
+        return LazyVGrid(columns: grid, spacing: 12) {
             quickOrb(
                 title: model.tr("隐私屏", "Privacy"),
                 subtitle: model.privacyScreen
                     ? (model.privacyPhysical ? model.tr("物理熄屏", "Physical Off") : model.tr("遮罩中", "On"))
-                    : MobileUiStrings.sessionFsStateOff(isChinese: !model.isEnglish),
+                    : nil,
                 systemImage: model.privacyScreen ? (model.privacyPhysical ? "power" : "eye.slash.fill") : "eye.slash",
                 active: model.privacyScreen,
                 disabled: model.pendingPrivacy != nil || !model.canTogglePrivacy,
@@ -632,7 +649,6 @@ struct SessionControlCenter: View {
 
             quickOrb(
                 title: MobileUiStrings.sessionCcClipboard(isChinese: !model.isEnglish),
-                subtitle: model.clipboardSyncEnabled ? MobileUiStrings.sessionFsStateOn(isChinese: !model.isEnglish) : MobileUiStrings.sessionFsStateOff(isChinese: !model.isEnglish),
                 systemImage: "doc.on.clipboard",
                 active: model.clipboardSyncEnabled,
                 disabled: model.phase != .connected,
@@ -642,8 +658,7 @@ struct SessionControlCenter: View {
             }
 
             quickOrb(
-                title: MobileUiStrings.sessionCcNativeTouch(isChinese: !model.isEnglish),
-                subtitle: model.touchMode == .native ? MobileUiStrings.sessionFsStateOn(isChinese: !model.isEnglish) : MobileUiStrings.sessionFsStateOff(isChinese: !model.isEnglish),
+                title: model.tr("多点触控", "Multi-Touch"),
                 systemImage: "hand.draw",
                 active: model.touchMode == .native,
                 disabled: !model.touchCapable || !model.canSendSessionInput,
@@ -653,8 +668,7 @@ struct SessionControlCenter: View {
             }
 
             quickOrb(
-                title: model.tr("胶囊缩光条", "Edge Hide"),
-                subtitle: edgeAutoHide ? MobileUiStrings.sessionFsStateOn(isChinese: !model.isEnglish) : MobileUiStrings.sessionFsStateOff(isChinese: !model.isEnglish),
+                title: model.tr("贴边收起", "Edge Hide"),
                 systemImage: edgeAutoHide ? "sidebar.right" : "capsule",
                 active: edgeAutoHide,
                 disabled: false,
@@ -667,283 +681,223 @@ struct SessionControlCenter: View {
 
     private func quickOrb(
         title: String,
-        subtitle: String,
+        subtitle: String? = nil,
         systemImage: String,
         active: Bool,
         disabled: Bool,
         size: CGFloat, iconSize: CGFloat,
         action: @escaping () -> Void
     ) -> some View {
-        Button {
-            playFeedbackHaptic(level: model.feedbackPrefs.uiHaptic, style: .light)
-            action()
-        } label: {
-            VStack(spacing: 4) {
-                Image(systemName: systemImage)
-                    .font(.system(size: iconSize, weight: .semibold))
-                    .foregroundStyle(active ? Theme.ControlCenter.inkDark : Theme.ControlCenter.textPrimary)
-                    .frame(width: size, height: size)
-                    .background(
-                        active ? Theme.ControlCenter.activeFill : Theme.ControlCenter.controlFill,
-                        in: Circle()
-                    )
-                    .overlay {
-                        Circle()
-                            .strokeBorder(
-                                active ? Theme.ControlCenter.rimWhiteActive : Theme.ControlCenter.rimGradient,
-                                lineWidth: 0.85
-                            )
-                            .allowsHitTesting(false)
-                    }
-                    .shadow(color: active ? Color.white.opacity(0.24) : Color.black.opacity(0.24), radius: 6, y: 2)
-                    .animation(reduceMotion ? nil : Theme.Motion.orbState, value: active)
-
-                Text(title)
-                    .font(.system(size: 10.5, weight: .medium))
-                    .foregroundStyle(Theme.ControlCenter.textPrimary.opacity(0.93))
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.8)
-
-                Text(subtitle)
-                    .font(.system(size: 9.5, weight: .medium))
-                    .foregroundStyle(active ? Theme.ControlCenter.textPrimary.opacity(0.9) : Theme.ControlCenter.textOff)
-                    .lineLimit(1)
-            }
-            .frame(maxWidth: .infinity)
-        }
-        .buttonStyle(LiquidPressButtonStyle(pressedScale: 0.94))
-        .disabled(disabled)
-        .opacity(disabled ? 0.42 : 1)
-    }
-
-    private func settingsUnifiedCard(isNarrow: Bool) -> some View {
-        let cardCorner: CGFloat = isNarrow ? 22 : 24
-        return VStack(spacing: 0) {
-            ForEach(MobileUiTokens.controlCenterMenuOrder, id: \.rawValue) { item in
-                switch item {
-                case .quality:
-                    settingsNavRow(isNarrow: isNarrow, icon: "display",
-                                   title: MobileUiStrings.sessionFsNavQualityTitle(isChinese: !model.isEnglish),
-                                   value: qualitySummary) { navigate(to: .quality) }
-                case .security:
-                    settingsNavRow(isNarrow: isNarrow, icon: "checkmark.shield",
-                                   title: MobileUiStrings.securityFsNavSecurityTitle(isChinese: !model.isEnglish),
-                                   value: securitySummary) { navigate(to: .security) }
-                case .input:
-                    settingsNavRow(isNarrow: isNarrow, icon: "gamecontroller",
-                                   title: model.tr("输入与外设", "Input & Peripherals"),
-                                   value: inputSummary) { navigate(to: .input) }
-                case .touchFeedback:
-                    settingsNavRow(isNarrow: isNarrow, icon: "hand.tap",
-                                   title: MobileUiStrings.feedbackSecTouchFeedback(isChinese: !model.isEnglish),
-                                   value: isTouchFeedbackModified ? model.tr("自定义", "Custom") : MobileUiStrings.commonDefault(isChinese: !model.isEnglish)) { navigate(to: .touchFeedback) }
-                case .keyboardShortcuts, .guide: // Not in the iOS menu.
-                    EmptyView()
-                }
-                if item != MobileUiTokens.controlCenterMenuOrder.last {
-                    rowDivider(isNarrow: isNarrow)
-                }
-            }
-        }
-        .background(glassCardBackground(cornerRadius: cardCorner))
-        .clipShape(RoundedRectangle(cornerRadius: cardCorner, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: cardCorner, style: .continuous)
-                .strokeBorder(Theme.ControlCenter.rimGradient, lineWidth: 0.9)
-                .allowsHitTesting(false)
-        }
-    }
-
-    private func settingsNavRow(
-        isNarrow: Bool,
-        icon: String,
-        title: String,
-        value: String,
-        action: @escaping () -> Void
-    ) -> some View {
-        let iconBgSize = isNarrow ? MobileUiTokens.controlCenterNavIconBgSizeNarrow : MobileUiTokens.controlCenterNavIconBgSize
+        let state = active ? MobileUiStrings.sessionFsStateOn(isChinese: !model.isEnglish)
+                           : MobileUiStrings.sessionFsStateOff(isChinese: !model.isEnglish)
         return Button {
             playFeedbackHaptic(level: model.feedbackPrefs.uiHaptic, style: .light)
             action()
         } label: {
-            HStack(spacing: isNarrow ? MobileUiTokens.controlCenterNavItemGapNarrow : MobileUiTokens.controlCenterNavItemGap) {
-                Image(systemName: icon)
-                    .font(.system(size: MobileUiTokens.controlCenterNavIconSize, weight: .semibold))
-                    .foregroundStyle(Theme.ControlCenter.textPrimary)
-                    .frame(width: iconBgSize, height: iconBgSize)
-                    .background(Color.white.opacity(0.105), in: Circle())
-
+            VStack(spacing: 6) {
+                Image(systemName: systemImage)
+                    .font(.system(size: iconSize, weight: .medium))
+                    .frame(width: size, height: size)
+                    .controlGlass(in: Circle(), active: active, interactive: true)
+                    .overlay(alignment: .bottom) {
+                        if active {
+                            Circle().fill(.white).frame(width: 5, height: 5)
+                                .padding(.bottom, size * 0.1)
+                        }
+                    }
                 Text(title)
-                    .font(.system(size: 12.5, weight: .medium))
-                    .foregroundStyle(Theme.ControlCenter.textPrimary)
-                    .lineLimit(1)
-
-                Spacer(minLength: 6)
-
-                Text(value)
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(Theme.ControlCenter.textSecondary)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(Color.white.opacity(0.54))
+                    .font(.caption.weight(.medium))
+                    .multilineTextAlignment(.center)
+                    .minimumScaleFactor(0.88)
+                    .fixedSize(horizontal: false, vertical: true)
+                if let subtitle {
+                    Text(subtitle)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
-            .padding(.horizontal, isNarrow ? MobileUiTokens.controlCenterNavRowPadHNarrow : MobileUiTokens.controlCenterNavRowPadH)
-            .frame(minHeight: MobileUiTokens.controlCenterNavRowMinHeight)
+            .frame(maxWidth: .infinity)
             .contentShape(Rectangle())
         }
-        .buttonStyle(LiquidPressButtonStyle(pressedScale: 0.985))
+        .buttonStyle(.plain)
+        .foregroundStyle(.white)
+        .disabled(disabled)
+        .opacity(disabled ? 0.52 : 1)
+        .accessibilityLabel(title)
+        .accessibilityValue(subtitle ?? state)
+        .accessibilityAddTraits(active ? .isSelected : [])
     }
 
-    private func rowDivider(isNarrow: Bool) -> some View {
-        Rectangle()
-            .fill(Color.white.opacity(0.11))
-            .frame(height: 0.5)
-            .padding(.leading, isNarrow ? MobileUiTokens.controlCenterNavHairlineStartNarrow : MobileUiTokens.controlCenterNavHairlineStart)
-            .padding(.trailing, isNarrow ? MobileUiTokens.controlCenterNavHairlineEndNarrow : MobileUiTokens.controlCenterNavHairlineEnd)
-    }
+    // MARK: - Settings and transfers
 
-    // MARK: - Expanded 24pt Volume Glass Card
-
-    private func volumeGlassCard(sliderHeight: CGFloat) -> some View {
-        VStack(alignment: .leading, spacing: MobileUiTokens.controlCenterAudioCardGap) {
-            HStack(spacing: 8) {
-                Text(MobileUiStrings.audioFsAudio(isChinese: !model.isEnglish))
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundStyle(Theme.ControlCenter.textSecondary)
-
-                Spacer(minLength: 6)
-
-                Button {
-                    playFeedbackHaptic(level: model.feedbackPrefs.uiHaptic, style: .light)
-                    navigate(to: .audio)
-                } label: {
-                    HStack(spacing: 3) {
-                        Text(audioHeaderSummary)
-                            .font(.system(size: 10.5, weight: .medium))
-                            .lineLimit(1)
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 9.5, weight: .semibold))
-                    }
-                    .foregroundStyle(Theme.ControlCenter.textTertiary)
+    private func settingsTiles(height: CGFloat, compact: Bool) -> some View {
+        let spacing: CGFloat = compact ? 8 : 12
+        let columns = Array(repeating: GridItem(.flexible(), spacing: spacing), count: typeSize.isAccessibilitySize ? 1 : 2)
+        return LazyVGrid(columns: columns, spacing: spacing) {
+            ForEach(MobileUiTokens.controlCenterMenuOrder, id: \.rawValue) { item in
+                switch item {
+                case .quality:
+                    settingsTile(.quality, icon: "display", tint: .cyan,
+                                 title: MobileUiStrings.sessionFsNavQualityTitle(isChinese: !model.isEnglish),
+                                 value: qualitySummary, height: height)
+                case .security:
+                    settingsTile(.security, icon: "checkmark.shield", tint: .mint,
+                                 title: MobileUiStrings.securityFsNavSecurityTitle(isChinese: !model.isEnglish),
+                                 value: securitySummary, height: height)
+                case .input:
+                    settingsTile(.input, icon: "gamecontroller", tint: Color(red: 0.77, green: 0.73, blue: 1),
+                                 title: model.tr("输入与外设", "Input & Peripherals"),
+                                 value: inputSummary, height: height)
+                case .touchFeedback:
+                    settingsTile(.touchFeedback, icon: "hand.tap", tint: .orange,
+                                 title: MobileUiStrings.feedbackSecTouchFeedback(isChinese: !model.isEnglish),
+                                 value: isTouchFeedbackModified ? model.tr("自定义", "Custom") : MobileUiStrings.commonDefault(isChinese: !model.isEnglish),
+                                 height: height)
+                case .keyboardShortcuts, .guide:
+                    EmptyView()
                 }
-                .buttonStyle(LiquidPressButtonStyle(pressedScale: 0.95))
             }
-
-            volumeSliders(height: sliderHeight, owner: .root)
-        }
-        .padding(.horizontal, 15)
-        .padding(.vertical, 14)
-        .background(glassCardBackground(cornerRadius: 24))
-        .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 24, style: .continuous)
-                .strokeBorder(Theme.ControlCenter.rimGradient, lineWidth: 0.9)
-                .allowsHitTesting(false)
         }
     }
 
-    // MARK: - Standalone Bottom-Right File Transfer Card
+    private func settingsTile(_ target: Page, icon: String, tint: Color, title: String, value: String, height: CGFloat) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 25, style: .continuous)
+        return Button {
+            playFeedbackHaptic(level: model.feedbackPrefs.uiHaptic, style: .light)
+            navigate(to: target)
+        } label: {
+            VStack(alignment: .leading, spacing: 3) {
+                HStack {
+                    Image(systemName: icon)
+                        .font(.title3.weight(.medium))
+                        .foregroundStyle(contrast == .increased ? Color.white : tint)
+                    Spacer()
+                    Image(systemName: "chevron.right")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                }
+                Text(title)
+                    .font(.subheadline.weight(.semibold))
+                    .fixedSize(horizontal: false, vertical: true)
+                Text(value)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(typeSize.isAccessibilitySize ? nil : 2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .multilineTextAlignment(.leading)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .frame(maxWidth: .infinity, minHeight: height, alignment: .leading)
+            .contentShape(shape)
+            .controlGlass(in: shape, interactive: true)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(title)
+        .accessibilityValue(value)
+    }
 
-    private func fileTransferRootCard(isDualColumn: Bool, isLargeDual: Bool, isNarrow: Bool) -> some View {
-        let cardHeight: CGFloat = isLargeDual ? 58 : (isDualColumn ? 56 : (isNarrow ? 52 : 54))
-        let cardCorner: CGFloat = isNarrow ? 20 : 22
-        return HStack(spacing: 10) {
+    private func volumeControls(height: CGFloat) -> some View {
+        VStack(spacing: 8) {
+            Button {
+                playFeedbackHaptic(level: model.feedbackPrefs.uiHaptic, style: .light)
+                navigate(to: .audio)
+            } label: {
+                HStack(spacing: 6) {
+                    Text(MobileUiStrings.audioFsAudio(isChinese: !model.isEnglish))
+                        .font(.subheadline.weight(.semibold))
+                    Spacer(minLength: 4)
+                    Text(audioHeaderSummary)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                    Image(systemName: "chevron.right")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 8)
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            volumeSliders(height: height, owner: .root)
+        }
+    }
+
+    private func fileTransferRootCard(narrow: Bool) -> some View {
+        let layout = typeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8))
+            : AnyLayout(HStackLayout(spacing: 6))
+        return layout {
             Button {
                 playFeedbackHaptic(level: model.feedbackPrefs.uiHaptic, style: .light)
                 navigate(to: .fileTransfer)
             } label: {
-                HStack(spacing: 10) {
+                HStack(spacing: 8) {
                     Image(systemName: "arrow.up.arrow.down")
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(Theme.ControlCenter.textPrimary)
-                        .frame(width: 28, height: 28)
-                        .background(Color.white.opacity(0.105), in: Circle())
-
+                        .font(.body.weight(.medium))
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(MobileUiStrings.sessionCcFiles(isChinese: !model.isEnglish))
-                            .font(.system(size: 12.5, weight: .semibold))
-                            .foregroundStyle(Theme.ControlCenter.textPrimary)
+                        Text(model.tr("文件传输", "Files"))
+                            .font(.subheadline.weight(.semibold))
                             .lineLimit(1)
-
                         Text(fileTransferSummary)
-                            .font(.system(size: 10, weight: .medium))
-                            .foregroundStyle(Theme.ControlCenter.textTertiary)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                             .lineLimit(1)
-                            .truncationMode(.tail)
                     }
-                    Spacer(minLength: 4)
+                    Image(systemName: "chevron.right")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
                 }
+                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                 .contentShape(Rectangle())
             }
-            .buttonStyle(LiquidPressButtonStyle(pressedScale: 0.985))
+            .buttonStyle(.plain)
+            .accessibilityLabel(model.tr("打开文件传输详情", "Open File Transfers"))
+            .accessibilityValue(fileTransferSummary)
 
-            HStack(spacing: 7) {
+            HStack(spacing: 6) {
                 Button {
                     playFeedbackHaptic(level: model.feedbackPrefs.uiHaptic, style: .light)
                     model.openFileTransferDir()
                     onClose()
                 } label: {
                     Image(systemName: "folder")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(Theme.ControlCenter.textPrimary)
-                        .frame(width: 30, height: 30)
-                        .background(Theme.ControlCenter.controlFill, in: Circle())
-                        .overlay {
-                            Circle()
-                                .strokeBorder(Theme.ControlCenter.rimGradient, lineWidth: 0.75)
-                                .allowsHitTesting(false)
-                        }
+                        .font(.title3)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
                 }
-                .buttonStyle(LiquidPressButtonStyle(pressedScale: 0.94))
-                .disabled(model.activeDevice == nil)
                 .accessibilityLabel(model.tr("打开目录", "Open Folder"))
 
                 Button {
                     playFeedbackHaptic(level: model.feedbackPrefs.uiHaptic, style: .light)
                     importingFiles = true
                 } label: {
-                    HStack(spacing: 4) {
+                    HStack(spacing: 5) {
                         Image(systemName: "arrow.up")
-                            .font(.system(size: 11, weight: .bold))
-                        Text(model.tr("发文件", "Send"))
-                            .font(.system(size: 11.5, weight: .semibold))
+                        if !narrow || typeSize.isAccessibilitySize {
+                            Text(model.tr("发文件", "Send"))
+                        }
                     }
+                    .font(.footnote.weight(.semibold))
                     .foregroundStyle(Theme.ControlCenter.inkDark)
-                    .padding(.horizontal, 12)
-                    .frame(height: 30)
+                    .padding(.horizontal, 13)
+                    .padding(.vertical, 9)
                     .background(Theme.ControlCenter.activeFill, in: Capsule())
-                    .shadow(color: Color.black.opacity(0.24), radius: 4, y: 2)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Capsule())
                 }
-                .buttonStyle(LiquidPressButtonStyle(pressedScale: 0.95))
-                .disabled(model.activeDevice == nil)
-
-                Button {
-                    playFeedbackHaptic(level: model.feedbackPrefs.uiHaptic, style: .light)
-                    navigate(to: .fileTransfer)
-                } label: {
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundStyle(Color.white.opacity(0.58))
-                        .frame(width: 18, height: 30)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(LiquidPressButtonStyle(pressedScale: 0.92))
-                .accessibilityLabel(model.tr("打开文件传输详情", "Open File Transfers"))
+                .fixedSize(horizontal: true, vertical: false)
+                .accessibilityLabel(model.tr("发文件", "Send Files"))
             }
+            .buttonStyle(.plain)
+            .disabled(model.activeDevice == nil)
         }
-        .padding(.leading, 14)
+        .padding(.leading, 16)
         .padding(.trailing, 10)
-        .frame(height: cardHeight)
-        .background(glassCardBackground(cornerRadius: cardCorner))
-        .clipShape(RoundedRectangle(cornerRadius: cardCorner, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: cardCorner, style: .continuous)
-                .strokeBorder(Theme.ControlCenter.rimGradient, lineWidth: 0.9)
-                .allowsHitTesting(false)
-        }
+        .padding(.vertical, 9)
+        .controlGlass(in: RoundedRectangle(cornerRadius: 31, style: .continuous))
     }
 
     @ViewBuilder
@@ -958,6 +912,7 @@ struct SessionControlCenter: View {
                 systemImage: host ? "speaker.wave.2.fill" : "iphone",
                 mutedSystemImage: host ? "speaker.slash.fill" : "iphone.slash",
                 height: height,
+                standalone: owner == .root,
                 mutedLabel: host || model.audioEnabled ? model.tr("已静音", "Muted") : MobileUiStrings.sessionFsStateOff(isChinese: !model.isEnglish),
                 onMute: {
                     if owner == .root { playFeedbackHaptic(level: model.feedbackPrefs.uiHaptic, style: .light) }
@@ -2797,6 +2752,17 @@ struct LiquidSlimSlider: View {
 }
 
 private extension View {
+    @ViewBuilder
+    func controlGlass<S: Shape>(in shape: S, active: Bool = false, interactive: Bool = false) -> some View {
+        if #available(iOS 26.0, *) {
+            glassEffect(.regular.tint(active ? .blue : nil).interactive(interactive), in: shape)
+        } else if active {
+            background(Color.blue, in: shape)
+        } else {
+            background(.regularMaterial, in: shape)
+        }
+    }
+
     func transferAction(ink: Color, fill: Color) -> some View {
         font(.system(size: 10.5, weight: .semibold))
             .foregroundStyle(ink).padding(.horizontal, 10).frame(height: 24)

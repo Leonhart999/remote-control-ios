@@ -1,7 +1,6 @@
 import SwiftUI
 
-/// Apple iOS 26 Dark Liquid Glass in-bar full-capsule volume slider (`SLIM-G6-A`).
-/// No circular thumb; pure-white rounded capsule fill with dual-layer inverted-color text/icon contrast.
+/// A standalone Control Center volume bar or a recessed bar on the audio page.
 /// Tap the left icon area to toggle mute; drag anywhere along the bar to scrub volume smoothly.
 struct SessionVolumeSlider: View {
     let title: String
@@ -10,12 +9,17 @@ struct SessionVolumeSlider: View {
     var systemImage: String = "speaker.wave.2.fill"
     var mutedSystemImage: String = "speaker.slash.fill"
     var height: CGFloat = 34
+    var standalone: Bool = false
     var mutedLabel: String? = nil
     let onMute: () -> Void
     let onEdit: (String, Int?) -> Void
 
     @State private var dragValue: Double?
-    @State private var isDragging = false
+    @State private var dragAxis: Axis?
+    @GestureState private var gestureActive = false
+    private var isDragging: Bool { dragAxis == .horizontal }
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var displayedVolume: Int {
         Int((dragValue ?? Double(volume)).rounded())
@@ -40,49 +44,58 @@ struct SessionVolumeSlider: View {
         return "\(displayedVolume)%"
     }
 
+    @ViewBuilder
+    private var track: some View {
+        if !standalone {
+            Capsule()
+                .fill(Theme.ControlCenter.trackFill)
+                .overlay {
+                    Capsule().strokeBorder(Color.white.opacity(isDragging ? 0.22 : 0.13), lineWidth: 0.5)
+                }
+        } else if reduceTransparency {
+            Capsule().fill(Color(white: 0.22))
+        } else if #available(iOS 26.0, *) {
+            Color.clear.glassEffect(.regular, in: Capsule())
+        } else {
+            Capsule().fill(.regularMaterial)
+        }
+    }
+
     var body: some View {
         GeometryReader { geo in
             let width = max(geo.size.width, 1)
-            let fillWidth: CGFloat = fraction > 0
-                ? min(width, max(height * 0.72, width * fraction))
-                : 0
+            let minimumFill = standalone ? 0 : height * 0.72
+            let fillWidth = fraction > 0 ? min(width, max(minimumFill, width * fraction)) : 0
+            let reduceEffects = standalone && reduceMotion
+            let stretch = isDragging && !reduceEffects
 
             ZStack(alignment: .leading) {
-                // Dark recessed capsule track
-                Capsule()
-                    .fill(Theme.ControlCenter.trackFill)
-                    .overlay {
-                        Capsule()
-                            .strokeBorder(
-                                Color.white.opacity(isDragging ? 0.22 : 0.13),
-                                lineWidth: 0.5
-                            )
-                    }
-
-                // Base layer: light content on dark track
                 sliderContent(
                     foreground: Theme.ControlCenter.textPrimary.opacity(0.92),
-                    accentMuted: !isEffectivelyActive
+                    accentMuted: !standalone && !isEffectivelyActive
                 )
 
-                // Fill layer: pure-white rounded capsule with dark ink (#141519) inverted contrast
+                // Clip the inverted labels and fill together at the current level.
                 sliderContent(
                     foreground: Theme.ControlCenter.inkDark,
                     accentMuted: false
                 )
                 .background(Theme.ControlCenter.activeFill)
                 .mask(alignment: .leading) {
-                    Capsule()
-                        .frame(width: fillWidth, height: height)
+                    if standalone {
+                        Rectangle().frame(width: fillWidth, height: height)
+                    } else {
+                        Capsule().frame(width: fillWidth, height: height)
+                    }
                 }
                 .opacity(fillWidth > 0 ? 1 : 0)
-                .animation(isDragging ? nil : Theme.Motion.quick, value: fillWidth)
+                .animation(isDragging || reduceEffects ? nil : Theme.Motion.quick, value: fillWidth)
                 .allowsHitTesting(false)
 
                 // Dedicated mute hit zone on the leading icon
                 HStack(spacing: 0) {
                     Color.clear
-                        .frame(width: 40, height: height)
+                        .frame(width: standalone ? 44 : 40, height: height)
                         .contentShape(Rectangle())
                         .onTapGesture {
                             guard !isDragging else { return }
@@ -92,33 +105,43 @@ struct SessionVolumeSlider: View {
                 }
             }
             .clipShape(Capsule())
-            .scaleEffect(x: isDragging ? 1.01 : 1.0, y: isDragging ? 1.07 : 1.0)
-            .animation(Theme.Motion.quick, value: isDragging)
+            .background { track }
+            .scaleEffect(x: stretch ? 1.01 : 1.0, y: stretch ? 1.07 : 1.0)
+            .animation(reduceEffects ? nil : Theme.Motion.quick, value: isDragging)
             .contentShape(Capsule())
-            .gesture(
+            .simultaneousGesture(
                 DragGesture(minimumDistance: 4)
+                    .updating($gestureActive) { _, active, _ in active = true }
                     .onChanged { value in
-                        if !isDragging {
-                            isDragging = true
+                        // Keep a scroll vertical even if the finger later drifts sideways.
+                        if dragAxis == nil {
+                            let delta = value.translation
+                            dragAxis = standalone && abs(delta.height) >= abs(delta.width) ? .vertical : .horizontal
                         }
+                        guard isDragging else { return }
                         let pct = min(max(value.location.x / width, 0), 1) * 100.0
                         dragValue = pct
                         onEdit("preview", Int(pct.rounded()))
                     }
                     .onEnded { value in
+                        defer { dragAxis = nil }
+                        guard isDragging else { return }
                         let pct = min(max(value.location.x / width, 0), 1) * 100.0
                         let finalVol = Int(pct.rounded())
                         dragValue = nil
-                        isDragging = false
                         onEdit("preview", finalVol)
                         onEdit("finish", nil)
                     }
             )
+            .onChange(of: gestureActive) { active in
+                if !active { dragAxis = nil; dragValue = nil }
+            }
         }
         .frame(height: height)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(Text(title))
         .accessibilityValue(Text(valueText))
+        .accessibilityAction { onMute() }
         .accessibilityAdjustableAction { direction in
             let current = isEffectivelyActive ? displayedVolume : 0
             switch direction {
@@ -136,27 +159,28 @@ struct SessionVolumeSlider: View {
     }
 
     private func sliderContent(foreground: Color, accentMuted: Bool) -> some View {
-        HStack(spacing: 6) {
+        HStack(spacing: standalone ? 10 : 6) {
             Image(systemName: isEffectivelyActive ? systemImage : mutedSystemImage)
-                .font(.system(size: 12.5, weight: .semibold))
+                .font(.system(size: standalone ? 18 : 12.5, weight: .semibold))
                 .foregroundStyle(accentMuted ? Theme.ControlCenter.mutedTint : foreground)
-                .frame(width: 16, height: 16)
+                .frame(width: standalone ? 22 : 16, height: standalone ? 22 : 16)
 
             Text(title)
-                .font(.system(size: 11.5, weight: .semibold))
+                .font(standalone ? .subheadline.weight(.semibold) : .system(size: 11.5, weight: .semibold))
                 .foregroundStyle(foreground)
                 .lineLimit(1)
 
             Spacer(minLength: 6)
 
             Text(valueText)
-                .font(.system(size: 11, weight: .semibold))
+                .font(standalone ? .subheadline.weight(.semibold) : .system(size: 11, weight: .semibold))
                 .monospacedDigit()
                 .foregroundStyle(accentMuted ? Theme.ControlCenter.mutedTint : foreground)
                 .lineLimit(1)
         }
-        .padding(.leading, 12)
-        .padding(.trailing, 13)
+        .minimumScaleFactor(standalone ? 0.8 : 1)
+        .padding(.leading, standalone ? 16 : 12)
+        .padding(.trailing, standalone ? 18 : 13)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
