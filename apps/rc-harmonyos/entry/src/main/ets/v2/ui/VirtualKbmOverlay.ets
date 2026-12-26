@@ -1,29 +1,30 @@
+import { MobileUiStrings as Texts } from './MobileUiSpec';
 import {
   baseDiameterDp,
   clampControlPercent,
+  kbmHapticFromNativeCue,
+  kbmButtonLabelFontSizeSp,
   KbmCameraMode,
   KbmControl,
   KbmControlHaptic,
   KbmControlType,
+  kbmEditorControlLabel,
+  KbmHapticCue,
   KbmOverlaySnapshot,
+  kbmOverlaySnapshotFromRust,
   KbmProfile,
+  kbmProfileToRust,
   KbmTriggerMode,
-  KbmViewport,
   KbmWheelSector,
 } from '../input/VirtualKbmModels';
-import type { KbmPillPos, KbmStrings } from '../input/VirtualKbmModels';
-import { DefaultKbmGestureEngine, KbmHapticCue } from '../input/VirtualKbmEngine';
+import type { KbmPillPos } from '../input/VirtualKbmModels';
 import { VirtualKbmTemplates } from '../input/VirtualKbmStore';
 import { VirtualKbmHapticsPlayer } from '../input/VirtualKbmHaptics';
+import { RC_LOCAL_SURFACE_PHASE, RcAppStore } from '../state/RcAppStore';
 import { windowEnv, WindowEnvStore } from '../state/WindowEnvStore';
-import { RcStrings, stringsFor } from './AppStrings';
 import { GlassBackdrop } from './GlassBackdrop';
 import { MotionParams } from './Motion';
 import { RcRadii } from './Theme';
-import {
-  kbmButtonLabelFontSizeSp,
-  kbmEditorControlLabel,
-} from './VirtualKbmEditorLogic';
 
 const KBM_GLASS: string = '#6B16181E';
 const KBM_PILL_GLASS: string = '#B816181E';
@@ -581,9 +582,10 @@ struct KbmOverlayWheel {
   }
 }
 
+
 /**
  * Live Virtual Keyboard & Mouse (KBM) overlay.
- * Consumes [DefaultKbmGestureEngine] for multi-touch routing, draws active controls and radial wheel,
+ * Renders Rust `input_surface` KBM snapshots (or binds a `testing: true` preview surface in Test Mode)
  * and provides the magnetic-snapping cursor-unlock pill.
  */
 @ComponentV2
@@ -592,7 +594,8 @@ export struct VirtualKbmOverlay {
   @Param isPortrait: boolean = false;
   @Param pillPos: KbmPillPos | null = null;
   @Param gyroActive: boolean = false;
-  @Param engine: DefaultKbmGestureEngine | null = null;
+  @Param store: RcAppStore | null = null;
+  @Param liveSnapshot: KbmOverlaySnapshot | null = null;
   @Param haptics: VirtualKbmHapticsPlayer | null = null;
   @Param backdrop: GlassBackdrop | null = null;
   @Param isTesting: boolean = false;
@@ -601,11 +604,10 @@ export struct VirtualKbmOverlay {
   @Event onCursorUnlockedChange: (unlocked: boolean) => void = () => {};
   @Event onOpenEditor: () => void = () => {};
   @Event onHaptic: (level: KbmControlHaptic, cue?: KbmHapticCue) => void = () => {};
-  @Event onClaimTouch: (id: number, claimed: boolean) => void = () => {};
 
   @Local private innerW: number = 0;
   @Local private innerH: number = 0;
-  @Local private snapshot: KbmOverlaySnapshot = new KbmOverlaySnapshot();
+  @Local private localSnapshot: KbmOverlaySnapshot = new KbmOverlaySnapshot();
   @Local private pillW: number = 0;
   @Local private pillH: number = PILL_HEIGHT_VP;
   @Local private pillDragging: boolean = false;
@@ -621,18 +623,14 @@ export struct VirtualKbmOverlay {
   private pillDragArmed: boolean = false;
   private pillLongPressTimer: number | null = null;
   private pillIdleTimer: number | null = null;
+  private testingTickTimer: number | null = null;
+  private lastTestingClockMs: number = 0;
   private lastCursorUnlocked: boolean = false;
-  private readonly claimedTouchIds: Set<number> = new Set<number>();
   private env: WindowEnvStore = windowEnv;
 
   @Computed
-  get strings(): RcStrings {
-    return stringsFor(this.env.effectiveLang);
-  }
-
-  @Computed
-  get kbmStrings(): KbmStrings {
-    return this.strings.kbmStrings;
+  get snapshot(): KbmOverlaySnapshot {
+    return !this.isTesting && this.liveSnapshot !== null ? this.liveSnapshot : this.localSnapshot;
   }
 
   @Computed
@@ -647,29 +645,27 @@ export struct VirtualKbmOverlay {
 
   @Monitor('profile', 'isPortrait', 'isTesting')
   onConfigChanged(): void {
-    this.syncEngineConfig();
+    this.syncTestingSurface();
+  }
+
+  @Monitor('liveSnapshot')
+  onLiveSnapshotChanged(): void {
+    if (!this.isTesting) {
+      this.syncUnlockedState();
+    }
   }
 
   aboutToAppear(): void {
-    if (this.engine !== null) {
-      this.engine.onStateChange = (): void => {
-        this.refreshSnapshot();
-      };
-    }
-    this.syncEngineConfig();
+    this.syncTestingSurface();
     this.schedulePillIdleFade();
   }
 
   aboutToDisappear(): void {
     this.clearPillTimers();
-    if (this.engine !== null) {
-      this.engine.releaseAll(true);
-      this.engine.onStateChange = undefined;
+    this.clearTestingTimer();
+    if (this.isTesting && this.store !== null && this.store.getActiveSessionToken() > 0) {
+      this.store.bindInputSurface(null);
     }
-    this.claimedTouchIds.forEach((id: number): void => {
-      this.onClaimTouch(id, false);
-    });
-    this.claimedTouchIds.clear();
   }
 
   private clearPillTimers(): void {
@@ -681,6 +677,19 @@ export struct VirtualKbmOverlay {
       clearTimeout(this.pillIdleTimer);
       this.pillIdleTimer = null;
     }
+  }
+
+  private clearTestingTimer(): void {
+    if (this.testingTickTimer !== null) {
+      clearTimeout(this.testingTickTimer);
+      this.testingTickTimer = null;
+    }
+  }
+
+  private nextTestingClockMs(rawMs: number): number {
+    const candidate = Math.max(0, Math.trunc(rawMs));
+    this.lastTestingClockMs = candidate >= this.lastTestingClockMs ? candidate : this.lastTestingClockMs;
+    return this.lastTestingClockMs;
   }
 
   private schedulePillIdleFade(): void {
@@ -707,34 +716,116 @@ export struct VirtualKbmOverlay {
     }
   }
 
-  private syncEngineConfig(): void {
-    if (this.engine !== null) {
-      this.engine.onStateChange = (): void => {
-        this.refreshSnapshot();
-      };
+  private syncUnlockedState(): void {
+    const unlocked: boolean = this.snapshot.effectiveCursorUnlocked;
+    if (unlocked !== this.lastCursorUnlocked) {
+      this.lastCursorUnlocked = unlocked;
+      this.onCursorUnlockedChange(unlocked);
+      this.schedulePillIdleFade();
     }
-    if (this.engine === null || this.innerW <= 0 || this.innerH <= 0) {
-      return;
-    }
-    const viewport: KbmViewport = {
-      widthPx: this.innerW,
-      heightPx: this.innerH,
-      density: 1,
-      isPortrait: this.isPortrait,
-    };
-    this.engine.updateConfig(this.profile, viewport, this.isTesting);
-    this.refreshSnapshot();
   }
 
-  private refreshSnapshot(): void {
-    if (this.engine !== null) {
-      this.snapshot = this.engine.getSnapshot();
-      const unlocked: boolean = this.snapshot.effectiveCursorUnlocked;
-      if (unlocked !== this.lastCursorUnlocked) {
-        this.lastCursorUnlocked = unlocked;
-        this.onCursorUnlockedChange(unlocked);
-        this.schedulePillIdleFade();
+  private syncTestingSurface(): void {
+    if (!this.isTesting || this.store === null || this.store.getActiveSessionToken() <= 0 || this.innerW <= 0 || this.innerH <= 0) {
+      return;
+    }
+    this.clearTestingTimer();
+    this.lastTestingClockMs = 0;
+    this.store.bindInputSurface({
+      view: {
+        size: { x: this.innerW, y: this.innerH },
+        video: { x: this.innerW, y: this.innerH },
+        zoom: 1,
+        pan: { x: 0, y: 0 },
+        ime_lift_y: 0,
+        cursor: { x: 0.5, y: 0.5 },
+        precision_hover: false,
+      },
+      mode: 'direct',
+      density: 1,
+      slop: 8,
+      pinch_slop: 8,
+      profile: kbmProfileToRust(this.profile),
+      testing: true,
+    });
+    this.refreshTestingSnapshot();
+  }
+
+  private refreshTestingSnapshot(): void {
+    if (!this.isTesting || this.store === null || this.store.getActiveSessionToken() <= 0) {
+      return;
+    }
+    const snapshot = this.store.inputSurfaceSnapshot();
+    if (snapshot) {
+      this.localSnapshot = kbmOverlaySnapshotFromRust(snapshot);
+      this.syncUnlockedState();
+    }
+  }
+
+  private tickTestingSurface(nowMs: number): void {
+    if (!this.isTesting || this.store === null || this.store.getActiveSessionToken() <= 0) {
+      return;
+    }
+    this.clearTestingTimer();
+    const effects = this.store.tickFrame(nowMs);
+    if (effects.status === 0) {
+      const level = kbmHapticFromNativeCue(effects.hapticsCue);
+      if (level !== KbmControlHaptic.OFF) {
+        if (this.haptics !== null) {
+          this.haptics.playPreview(level, KbmHapticCue.KEY_CLICK);
+        } else {
+          this.onHaptic(level, KbmHapticCue.KEY_CLICK);
+        }
       }
+      if (effects.nextDeadlineMs > 0) {
+        const delayMs = Math.max(1, effects.nextDeadlineMs - nowMs);
+        this.testingTickTimer = setTimeout((): void => {
+          this.testingTickTimer = null;
+          this.tickTestingSurface(this.nextTestingClockMs(Date.now()));
+        }, delayMs);
+      }
+    }
+    this.refreshTestingSnapshot();
+  }
+
+  private handleTestingTouch(event: TouchEvent): void {
+    if (!this.isTesting || this.store === null || this.store.getActiveSessionToken() <= 0 || this.innerW <= 0 || this.innerH <= 0) {
+      return;
+    }
+    const nowMs = this.nextTestingClockMs(Date.now());
+    const words: number[] = [];
+    const seenIds: Set<number> = new Set<number>();
+    const appendTouch = (touch: TouchObject, phase: number): void => {
+      if (words.length >= 30 || seenIds.has(touch.id)) {
+        return;
+      }
+      seenIds.add(touch.id);
+      const nx = Math.round(clampVal(touch.x / this.innerW, 0, 1) * 65535);
+      const ny = Math.round(clampVal(touch.y / this.innerH, 0, 1) * 65535);
+      const idByte = ((touch.id % 16) + 16) % 16;
+      words.push((idByte & 0xFF) | ((phase | RC_LOCAL_SURFACE_PHASE) << 8));
+      words.push(nx);
+      words.push(ny);
+    };
+    const phaseOf = (t: TouchType): number => {
+      if (t === TouchType.Down) return 1;
+      if (t === TouchType.Move) return 2;
+      if (t === TouchType.Up) return 3;
+      return 4;
+    };
+    for (let i = 0; i < event.changedTouches.length; i++) {
+      const ch = event.changedTouches[i];
+      appendTouch(ch, phaseOf(ch.type));
+    }
+    for (let i = 0; i < event.touches.length; i++) {
+      const t = event.touches[i];
+      if (t.type !== TouchType.Up && t.type !== TouchType.Cancel) {
+        appendTouch(t, 2);
+      }
+    }
+    if (words.length > 0) {
+      this.store.feedLocalTouch(words, nowMs);
+      this.tickTestingSurface(nowMs);
     }
   }
 
@@ -858,9 +949,15 @@ export struct VirtualKbmOverlay {
           );
           this.onPillPosChange(snapped);
         } else if (!movedPastSlop) {
-          if (this.engine !== null) {
-            this.engine.toggleManualCursorUnlock();
-            this.refreshSnapshot();
+          if (this.isTesting && this.store !== null && this.store.getActiveSessionToken() > 0) {
+            const nowMs = this.nextTestingClockMs(Date.now());
+            this.store.dispatchJson(JSON.stringify({
+              op: 'input_surface_cursor',
+              token: this.store.getActiveSessionToken(),
+              now_ms: nowMs,
+              action: 'toggle',
+            }));
+            this.refreshTestingSnapshot();
           }
           this.playLightHaptic();
           this.onToggleManualCursorUnlock();
@@ -937,8 +1034,8 @@ export struct VirtualKbmOverlay {
     Row({ space: 6 }) {
       Text(
         this.snapshot.effectiveCursorUnlocked
-          ? this.kbmStrings.restoreKbm
-          : this.kbmStrings.unlockCursor,
+          ? Texts.kbmRestoreKbm(this.env.isChinese)
+          : Texts.kbmUnlockCursor(this.env.isChinese),
       )
         .fontSize(12)
         .fontWeight(FontWeight.Medium)
@@ -1028,74 +1125,20 @@ export struct VirtualKbmOverlay {
       }
       .width('100%')
       .height('100%')
-      .hitTestBehavior(
-        this.snapshot.effectiveCursorUnlocked
-          ? HitTestMode.None
-          : (this.profile.cameraMode === KbmCameraMode.PASSTHROUGH ||
-            this.profile.cameraMode === KbmCameraMode.MMO_BLANK_RMB)
-            ? HitTestMode.Transparent
-            : HitTestMode.Default,
-      )
+      .hitTestBehavior(this.isTesting ? HitTestMode.Default : HitTestMode.None)
       .onAreaChange((_oldArea: Area, newArea: Area): void => {
         const w: number = Number(newArea.width);
         const h: number = Number(newArea.height);
         if (Number.isFinite(w) && Number.isFinite(h) && (w !== this.innerW || h !== this.innerH)) {
           this.innerW = w;
           this.innerH = h;
-          this.syncEngineConfig();
+          this.syncTestingSurface();
         }
       })
       .onTouch((event: TouchEvent): void => {
-        if (this.engine === null) {
-          return;
+        if (this.isTesting) {
+          this.handleTestingTouch(event);
         }
-        const nowMs: number = Date.now();
-        for (let i = 0; i < event.changedTouches.length; i++) {
-          const touch: TouchObject = event.changedTouches[i];
-          if (touch.type === TouchType.Down) {
-            const consumed: boolean = this.engine.onPointerDown(touch.id, touch.x, touch.y, nowMs);
-            if (consumed) {
-              this.claimedTouchIds.add(touch.id);
-              this.onClaimTouch(touch.id, true);
-            }
-          } else if (touch.type === TouchType.Move) {
-            const consumed: boolean = this.engine.onPointerMove(touch.id, touch.x, touch.y, nowMs);
-            if (consumed && !this.claimedTouchIds.has(touch.id)) {
-              this.claimedTouchIds.add(touch.id);
-              this.onClaimTouch(touch.id, true);
-            }
-          } else if (touch.type === TouchType.Up) {
-            this.engine.onPointerUp(touch.id, touch.x, touch.y, nowMs);
-            if (this.claimedTouchIds.delete(touch.id)) {
-              this.onClaimTouch(touch.id, false);
-            }
-          } else if (touch.type === TouchType.Cancel) {
-            this.engine.onPointerCancel(touch.id);
-            if (this.claimedTouchIds.delete(touch.id)) {
-              this.onClaimTouch(touch.id, false);
-            }
-          }
-        }
-        const pressedIds: Set<number> = new Set<number>();
-        for (let i = 0; i < event.touches.length; i++) {
-          const t: TouchObject = event.touches[i];
-          if (t.type !== TouchType.Up && t.type !== TouchType.Cancel) {
-            pressedIds.add(t.id);
-          }
-        }
-        this.engine.onSyncActivePointers(pressedIds);
-        const staleClaimed: number[] = [];
-        this.claimedTouchIds.forEach((id: number): void => {
-          if (!pressedIds.has(id)) {
-            staleClaimed.push(id);
-          }
-        });
-        for (let i = 0; i < staleClaimed.length; i++) {
-          const id: number = staleClaimed[i];
-          this.claimedTouchIds.delete(id);
-          this.onClaimTouch(id, false);
-        }
-        this.refreshSnapshot();
       })
     }
     .width('100%')

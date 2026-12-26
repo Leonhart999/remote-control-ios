@@ -4,7 +4,6 @@ import { RunningWindowItem, keepCardOrder } from '../../entry/src/main/ets/v2/mo
 
 function win(hwnd: number): RunningWindowItem {
   return new RunningWindowItem({
-    hwnd,
     id: String(hwnd),
     appKey: `a${hwnd}`,
     appName: '',
@@ -13,7 +12,7 @@ function win(hwnd: number): RunningWindowItem {
 }
 
 function order(shown: number[], pc: number[]): number[] {
-  return keepCardOrder(shown, pc.map(win)).map((w: RunningWindowItem): number => w.hwnd);
+  return keepCardOrder(shown.map(String), pc.map(win)).map((w: RunningWindowItem): number => Number(w.id));
 }
 
 describe('model/WindowCardOrderTest', () => {

@@ -1,7 +1,7 @@
+import { MobileUiStrings as Texts } from './MobileUiSpec';
 import { TouchMode } from '../model/Models';
 import type { WindowEnvStore } from '../state/WindowEnvStore';
 import { windowEnv } from '../state/WindowEnvStore';
-import { stringsFor } from './AppStrings';
 import { RcSymbols } from './DesignSystem';
 
 @ComponentV2
@@ -15,12 +15,12 @@ export struct MacNoDisplayHintContent {
         .fontSize(this.compact ? 26 : 34)
         .fontColor(['#CCFFFFFF'])
         .accessibilityLevel('no')
-      Text(stringsFor(this.env.effectiveLang).vdNoDisplayTitle)
+      Text(Texts.displayVdNoDisplayTitle(this.env.isChinese))
         .fontColor(Color.White)
         .fontSize(this.compact ? 13 : 15)
         .fontWeight(FontWeight.Medium)
         .textAlign(TextAlign.Center)
-      Text(stringsFor(this.env.effectiveLang).vdNoDisplayMacHint)
+      Text(Texts.displayVdNoDisplayMacHint(this.env.isChinese))
         .fontColor('#99FFFFFF')
         .fontSize(12)
         .textAlign(TextAlign.Center)

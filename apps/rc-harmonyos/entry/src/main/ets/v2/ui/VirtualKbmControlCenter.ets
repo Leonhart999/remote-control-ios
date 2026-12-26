@@ -1,3 +1,5 @@
+import { MobileUiStrings as Texts } from './MobileUiSpec';
+import { kbmShareError } from './UiTextFormat';
 import { LengthMetrics } from '@kit.ArkUI';
 import {
   KBM_DEFAULT_PROFILE_ID,
@@ -14,10 +16,9 @@ import {
   KbmImportErrorCode,
   KbmProfile,
 } from '../input/VirtualKbmModels';
-import type { KbmImportError, KbmImportResult, KbmStrings } from '../input/VirtualKbmModels';
+import type { KbmImportError, KbmImportResult } from '../input/VirtualKbmModels';
 import { VirtualKbmTemplates } from '../input/VirtualKbmStore';
 import { windowEnv, WindowEnvStore } from '../state/WindowEnvStore';
-import { kbmShareError, RcStrings, stringsFor } from './AppStrings';
 import {
   BackArrowIcon,
   FloatingGlass,
@@ -33,7 +34,7 @@ import {
   formatKbmMultiplier,
   formatKbmPercent,
   kbmProfileDisplayName,
-} from './VirtualKbmEditorLogic';
+} from '../input/VirtualKbmModels';
 
 export interface KbmSegmentOption {
   readonly value: string;
@@ -210,16 +211,6 @@ export struct ControlCenterKbmPage {
   private env: WindowEnvStore = windowEnv;
 
   @Computed
-  get strings(): RcStrings {
-    return stringsFor(this.env.effectiveLang);
-  }
-
-  @Computed
-  get kbmStrings(): KbmStrings {
-    return this.strings.kbmStrings;
-  }
-
-  @Computed
   get sortedProfiles(): KbmProfile[] {
     const source: KbmProfile[] = this.profiles.length > 0 ? this.profiles : [this.activeProfile];
     const custom: KbmProfile[] = [];
@@ -238,18 +229,18 @@ export struct ControlCenterKbmPage {
   @Computed
   get cameraOptions(): KbmSegmentOption[] {
     return [
-      { value: KbmCameraMode.FPS_LOOK, label: this.kbmStrings.cameraFps },
-      { value: KbmCameraMode.MMO_BLANK_RMB, label: this.kbmStrings.cameraMmoRmb },
-      { value: KbmCameraMode.PASSTHROUGH, label: this.kbmStrings.cameraPassthrough },
+      { value: KbmCameraMode.FPS_LOOK, label: Texts.kbmCameraFps(this.env.isChinese) },
+      { value: KbmCameraMode.MMO_BLANK_RMB, label: Texts.kbmCameraMmoRmb(this.env.isChinese) },
+      { value: KbmCameraMode.PASSTHROUGH, label: Texts.kbmCameraPassthrough(this.env.isChinese) },
     ];
   }
 
   @Computed
   get gyroOptions(): KbmSegmentOption[] {
     return [
-      { value: KbmGyroMode.OFF, label: this.kbmStrings.gyroOff },
-      { value: KbmGyroMode.AIM_OR_FIRE, label: this.kbmStrings.gyroAimOrFire },
-      { value: KbmGyroMode.ALWAYS, label: this.kbmStrings.gyroAlways },
+      { value: KbmGyroMode.OFF, label: Texts.kbmGyroOff(this.env.isChinese) },
+      { value: KbmGyroMode.AIM_OR_FIRE, label: Texts.kbmGyroAimOrFire(this.env.isChinese) },
+      { value: KbmGyroMode.ALWAYS, label: Texts.kbmGyroAlways(this.env.isChinese) },
     ];
   }
 
@@ -316,7 +307,7 @@ export struct ControlCenterKbmPage {
           this.onBack();
         })
 
-        Text(this.kbmStrings.title)
+        Text(Texts.kbmTitle(this.env.isChinese))
           .fontSize(15)
           .fontWeight(FontWeight.Bold)
           .fontColor(DarkRcPalette.label)
@@ -374,13 +365,13 @@ export struct ControlCenterKbmPage {
       // KBM master toggle row with title + subtitle
       Row({ space: 10 }) {
         Column({ space: 2 }) {
-          Text(this.kbmStrings.showToggleTitle)
+          Text(Texts.kbmShowToggleTitle(this.env.isChinese))
             .fontSize(13)
             .fontWeight(FontWeight.Medium)
             .fontColor(DarkRcPalette.label)
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
-          Text(this.kbmStrings.showToggleSub)
+          Text(Texts.kbmShowToggleSub(this.env.isChinese))
             .fontSize(10)
             .lineHeight(13)
             .fontColor(DarkRcPalette.label2)
@@ -404,12 +395,12 @@ export struct ControlCenterKbmPage {
 
       // Current profile header + Manage Profiles link
       Row() {
-        Text(this.kbmStrings.currentProfile)
+        Text(Texts.kbmCurrentProfile(this.env.isChinese))
           .fontSize(11.5)
           .fontWeight(FontWeight.Medium)
           .fontColor(DarkRcPalette.label2)
         Blank()
-        Text(`${this.kbmStrings.manageProfiles} ›`)
+        Text(`${Texts.kbmManageProfiles(this.env.isChinese)} ›`)
           .fontSize(11)
           .fontWeight(FontWeight.Medium)
           .fontColor(DarkRcPalette.label2)
@@ -430,7 +421,7 @@ export struct ControlCenterKbmPage {
           this.sortedProfiles,
           (p: KbmProfile): void => {
             Stack({ alignContent: Alignment.Center }) {
-              Text(kbmProfileDisplayName(p, this.kbmStrings))
+              Text(kbmProfileDisplayName(p, this.env.isChinese))
                 .fontSize(11)
                 .fontWeight(p.id === this.activeProfile.id ? FontWeight.Bold : FontWeight.Medium)
                 .fontColor(p.id === this.activeProfile.id ? '#FF141519' : DarkRcPalette.label)
@@ -461,7 +452,7 @@ export struct ControlCenterKbmPage {
 
       // Opacity slider with live preview + commit on release
       KbmSliderRow({
-        label: this.kbmStrings.opacityLabel,
+        label: Texts.kbmOpacityLabel(this.env.isChinese),
         valueText: formatKbmPercent(this.previewOpacityVal !== null ? this.previewOpacityVal : this.activeProfile.opacity),
         value: this.activeProfile.opacity,
         minVal: KBM_MIN_OPACITY,
@@ -480,7 +471,7 @@ export struct ControlCenterKbmPage {
 
       // Edit Layout action row
       Row({ space: 8 }) {
-        Text(this.kbmStrings.editLayoutTitle)
+        Text(Texts.kbmEditLayoutTitle(this.env.isChinese))
           .fontSize(12)
           .fontWeight(FontWeight.Medium)
           .fontColor(DarkRcPalette.label)
@@ -488,7 +479,7 @@ export struct ControlCenterKbmPage {
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
 
-        Text(this.kbmStrings.editLayoutHint)
+        Text(Texts.kbmEditLayoutHint(this.env.isChinese))
           .fontSize(11)
           .fontColor(DarkRcPalette.label2)
           .maxLines(1)
@@ -516,7 +507,7 @@ export struct ControlCenterKbmPage {
   private buildKbmRightCard(): void {
     Column({ space: 10 }) {
       Column({ space: 6 }) {
-        Text(this.kbmStrings.cameraModeLabel)
+        Text(Texts.kbmCameraModeLabel(this.env.isChinese))
           .fontSize(12)
           .fontWeight(FontWeight.Medium)
           .fontColor(DarkRcPalette.label2)
@@ -542,11 +533,11 @@ export struct ControlCenterKbmPage {
       if (this.showBlankTap) {
         Row({ space: 8 }) {
           Column({ space: 2 }) {
-            Text(this.kbmStrings.blankTapTitle)
+            Text(Texts.kbmBlankTapTitle(this.env.isChinese))
               .fontSize(12)
               .fontWeight(FontWeight.Medium)
               .fontColor(DarkRcPalette.label)
-            Text(this.kbmStrings.blankTapSubtitle)
+            Text(Texts.kbmBlankTapSubtitle(this.env.isChinese))
               .fontSize(10)
               .fontColor(DarkRcPalette.label2)
               .maxLines(2)
@@ -569,7 +560,7 @@ export struct ControlCenterKbmPage {
 
       // Always rendered; dimmed/disabled when !showLookSensitivity
       KbmSliderRow({
-        label: this.kbmStrings.sensitivityLabel,
+        label: Texts.kbmSensitivityLabel(this.env.isChinese),
         valueText: formatKbmMultiplier(
           this.previewSensitivityVal !== null ? this.previewSensitivityVal : this.activeProfile.sensitivity,
         ),
@@ -591,7 +582,7 @@ export struct ControlCenterKbmPage {
 
       // Always render Gyro Aiming section (shows gyroUnavailableHint when unsupported)
       Column({ space: 6 }) {
-        Text(this.kbmStrings.gyroModeLabel)
+        Text(Texts.kbmGyroModeLabel(this.env.isChinese))
           .fontSize(12)
           .fontWeight(FontWeight.Medium)
           .fontColor(DarkRcPalette.label2)
@@ -615,7 +606,7 @@ export struct ControlCenterKbmPage {
 
           if (this.activeProfile.gyroMode !== KbmGyroMode.OFF) {
             KbmSliderRow({
-              label: this.kbmStrings.gyroSensitivityLabel,
+              label: Texts.kbmGyroSensitivityLabel(this.env.isChinese),
               valueText: formatKbmMultiplier(
                 this.previewGyroSensitivityVal !== null
                   ? this.previewGyroSensitivityVal
@@ -635,7 +626,7 @@ export struct ControlCenterKbmPage {
             })
           }
         } else {
-          Text(this.kbmStrings.gyroUnavailableHint)
+          Text(Texts.kbmGyroUnavailableHint(this.env.isChinese))
             .fontSize(11)
             .lineHeight(14)
             .fontColor(DarkRcPalette.label2)
@@ -666,11 +657,11 @@ export struct ControlCenterKbmProfilesPage {
   @Param isDualColumn: boolean = false;
   @Event onBack: () => void = () => {};
   @Event onSelectProfile: (id: string) => void = () => {};
-  @Event onCreateProfile: () => void = () => {};
+  @Event onCreateProfile: (name: string) => void = () => {};
   @Event onDuplicateProfile: (id: string) => void = () => {};
   @Event onRenameProfile: (id: string, name: string) => void = () => {};
-  @Event onDeleteProfile: (id: string) => void = () => {};
-  @Event onUndoDelete: () => void = () => {};
+  @Event onDeleteProfile: (id: string) => boolean = () => false;
+  @Event onUndoDelete: () => boolean = () => false;
   @Event onResetBuiltin: (id: string) => void = () => {};
   @Event onExportShareCode: (profile: KbmProfile) => void = () => {};
   @Event onImportShareCode: (code: string) => KbmImportResult = (): KbmImportResult => ({
@@ -689,16 +680,6 @@ export struct ControlCenterKbmProfilesPage {
   private undoTimerId: number | null = null;
   private noticeTimerId: number | null = null;
   private env: WindowEnvStore = windowEnv;
-
-  @Computed
-  get strings(): RcStrings {
-    return stringsFor(this.env.effectiveLang);
-  }
-
-  @Computed
-  get kbmStrings(): KbmStrings {
-    return this.strings.kbmStrings;
-  }
 
   @Computed
   get customProfiles(): KbmProfile[] {
@@ -815,7 +796,7 @@ export struct ControlCenterKbmProfilesPage {
 
       Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(6), cross: LengthMetrics.vp(6) } }) {
         LiquidRowPillButton({
-          text: this.kbmStrings.rename,
+          text: Texts.devicesActionRename(this.env.isChinese),
           darkOverlay: true,
           onAction: (): void => {
             const latest = this.profiles.find((p: KbmProfile): boolean => p.id === profile.id) ?? profile;
@@ -826,19 +807,20 @@ export struct ControlCenterKbmProfilesPage {
         })
 
         LiquidRowPillButton({
-          text: this.kbmStrings.duplicate,
+          text: Texts.kbmDuplicate(this.env.isChinese),
           darkOverlay: true,
           onAction: (): void => this.onDuplicateProfile(profile.id),
           onHaptic: (): void => this.onHaptic(),
         })
 
         LiquidRowPillButton({
-          text: this.kbmStrings.delete,
+          text: Texts.kbmDelete(this.env.isChinese),
           darkOverlay: true,
           onAction: (): void => {
-            this.localDeletedName = profile.name;
-            this.startUndoBannerTimer();
-            this.onDeleteProfile(profile.id);
+            if (this.onDeleteProfile(profile.id)) {
+              this.localDeletedName = profile.name;
+              this.startUndoBannerTimer();
+            }
           },
           onHaptic: (): void => this.onHaptic(),
         })
@@ -861,7 +843,7 @@ export struct ControlCenterKbmProfilesPage {
   @Builder
   private renderBuiltinProfileRow(profile: KbmProfile) {
     Row({ space: 8 }) {
-      Text((profile.id === this.activeProfileId ? '✓ ' : '') + kbmProfileDisplayName(profile, this.kbmStrings))
+      Text((profile.id === this.activeProfileId ? '✓ ' : '') + kbmProfileDisplayName(profile, this.env.isChinese))
         .fontSize(12)
         .fontWeight(profile.id === this.activeProfileId ? FontWeight.Bold : FontWeight.Medium)
         .fontColor(DarkRcPalette.label)
@@ -870,14 +852,14 @@ export struct ControlCenterKbmProfilesPage {
         .textOverflow({ overflow: TextOverflow.Ellipsis })
 
       LiquidRowPillButton({
-        text: this.kbmStrings.duplicate,
+        text: Texts.kbmDuplicate(this.env.isChinese),
         darkOverlay: true,
         onAction: (): void => this.onDuplicateProfile(profile.id),
         onHaptic: (): void => this.onHaptic(),
       })
 
       LiquidRowPillButton({
-        text: this.kbmStrings.editorResetLabel,
+        text: Texts.kbmEditorResetLabel(this.env.isChinese),
         darkOverlay: true,
         onAction: (): void => this.onResetBuiltin(profile.id),
         onHaptic: (): void => this.onHaptic(),
@@ -907,7 +889,7 @@ export struct ControlCenterKbmProfilesPage {
       // 3-second Undo Delete banner
       if (this.activeUndoName !== null) {
         Row({ space: 8 }) {
-          Text(`${this.kbmStrings.deletedToast} · ${this.activeUndoName}`)
+          Text(`${Texts.kbmDeletedToast(this.env.isChinese)} · ${this.activeUndoName}`)
             .fontSize(11)
             .fontColor(DarkRcPalette.label2)
             .layoutWeight(1)
@@ -915,12 +897,13 @@ export struct ControlCenterKbmProfilesPage {
             .textOverflow({ overflow: TextOverflow.Ellipsis })
 
           LiquidRowPillButton({
-            text: this.kbmStrings.undo,
+            text: Texts.kbmUndo(this.env.isChinese),
             primary: true,
             darkOverlay: true,
             onAction: (): void => {
-              this.hideUndoBanner();
-              this.onUndoDelete();
+              if (this.onUndoDelete()) {
+                this.hideUndoBanner();
+              }
             },
             onHaptic: (): void => this.onHaptic(),
           })
@@ -933,14 +916,14 @@ export struct ControlCenterKbmProfilesPage {
       }
 
       // Custom section
-      Text(this.kbmStrings.customSection)
+      Text(Texts.kbmCustomSection(this.env.isChinese))
         .fontSize(11)
         .fontWeight(FontWeight.Medium)
         .fontColor(DarkRcPalette.label2)
         .width('100%')
 
       if (this.customProfiles.length === 0) {
-        Text(this.kbmStrings.emptyCustomHint)
+        Text(Texts.kbmEmptyCustomHint(this.env.isChinese))
           .fontSize(11)
           .lineHeight(14)
           .fontColor(DarkRcPalette.label2)
@@ -959,7 +942,7 @@ export struct ControlCenterKbmProfilesPage {
       HairlineDivider({ darkOverlay: true })
 
       // Templates section
-      Text(this.kbmStrings.templatesSection)
+      Text(Texts.kbmTemplatesSection(this.env.isChinese))
         .fontSize(11)
         .fontWeight(FontWeight.Medium)
         .fontColor(DarkRcPalette.label2)
@@ -984,7 +967,7 @@ export struct ControlCenterKbmProfilesPage {
   @Builder
   private renderShareRightCard() {
     Column({ space: 9 }) {
-      Text(this.kbmStrings.isEn ? 'Share Code' : '方案分享码')
+      Text(!this.env.isChinese ? 'Share Code' : '方案分享码')
         .fontSize(12)
         .fontWeight(FontWeight.Bold)
         .fontColor(DarkRcPalette.label)
@@ -992,7 +975,7 @@ export struct ControlCenterKbmProfilesPage {
 
       if (this.activeProfile !== null) {
         Row({ space: 8 }) {
-          Text(this.kbmStrings.copyShareCode)
+          Text(Texts.kbmCopyShareCode(this.env.isChinese))
             .fontSize(12)
             .fontWeight(FontWeight.Medium)
             .fontColor(DarkRcPalette.label)
@@ -1016,20 +999,20 @@ export struct ControlCenterKbmProfilesPage {
           const current = this.activeProfile;
           if (current !== null) {
             this.onExportShareCode(current);
-            this.showNotice(this.kbmStrings.shareCopied);
+            this.showNotice(Texts.kbmShareCopied(this.env.isChinese));
           }
         })
       }
 
       HairlineDivider({ darkOverlay: true })
 
-      Text(this.kbmStrings.importShareCode)
+      Text(Texts.kbmImportShareCode(this.env.isChinese))
         .fontSize(11)
         .fontWeight(FontWeight.Medium)
         .fontColor(DarkRcPalette.label2)
         .width('100%')
 
-      TextArea({ text: this.importDraft, placeholder: this.kbmStrings.importDialogPlaceholder })
+      TextArea({ text: this.importDraft, placeholder: Texts.kbmImportDialogPlaceholder(this.env.isChinese) })
         .height(84)
         .fontSize(11.5)
         .fontColor(DarkRcPalette.label)
@@ -1055,7 +1038,7 @@ export struct ControlCenterKbmProfilesPage {
       }
 
       Stack({ alignContent: Alignment.Center }) {
-        Text(this.kbmStrings.importShareCode)
+        Text(Texts.kbmImportShareCode(this.env.isChinese))
           .fontSize(11.5)
           .fontWeight(FontWeight.Medium)
           .fontColor('#FF141519')
@@ -1076,10 +1059,10 @@ export struct ControlCenterKbmProfilesPage {
         if (res.ok) {
           this.importDraft = '';
           this.importError = '';
-          this.showNotice(this.kbmStrings.importSuccess);
+          this.showNotice(Texts.kbmImportSuccess(this.env.isChinese));
         } else {
           const err = res as KbmImportError;
-          this.importError = `${this.kbmStrings.importFailed} · ${kbmShareError(this.kbmStrings, err.code)}`;
+          this.importError = `${Texts.kbmImportFailed(this.env.isChinese)} · ${kbmShareError(this.env.isChinese, err.code)}`;
         }
       })
 
@@ -1108,13 +1091,13 @@ export struct ControlCenterKbmProfilesPage {
           backdrop: this.backdrop ?? undefined,
         }) {
           Column({ space: 10 }) {
-            Text(this.kbmStrings.rename)
+            Text(Texts.devicesActionRename(this.env.isChinese))
               .fontSize(14)
               .fontWeight(FontWeight.Bold)
               .fontColor(DarkRcPalette.label)
               .width('100%')
 
-            TextInput({ text: this.renameDraft, placeholder: this.kbmStrings.rename })
+            TextInput({ text: this.renameDraft, placeholder: Texts.devicesActionRename(this.env.isChinese) })
               .maxLength(KBM_MAX_PROFILE_NAME_LEN)
               .fontColor(DarkRcPalette.label)
               .placeholderColor(DarkRcPalette.label3)
@@ -1127,7 +1110,7 @@ export struct ControlCenterKbmProfilesPage {
             Row({ space: 8 }) {
               Blank()
               LiquidRowPillButton({
-                text: this.kbmStrings.cancel,
+                text: Texts.commonCancel(this.env.isChinese),
                 darkOverlay: true,
                 onAction: (): void => {
                   this.renamingId = null;
@@ -1135,7 +1118,7 @@ export struct ControlCenterKbmProfilesPage {
                 onHaptic: (): void => this.onHaptic(),
               })
               LiquidRowPillButton({
-                text: this.kbmStrings.confirm,
+                text: Texts.commonConfirm(this.env.isChinese),
                 primary: true,
                 darkOverlay: true,
                 isEnabled: this.renameDraft.trim().length > 0,
@@ -1179,7 +1162,7 @@ export struct ControlCenterKbmProfilesPage {
             this.onBack();
           })
 
-          Text(this.kbmStrings.profilesTitle)
+          Text(Texts.kbmProfilesTitle(this.env.isChinese))
             .fontSize(15)
             .fontWeight(FontWeight.Bold)
             .fontColor(DarkRcPalette.label)
@@ -1188,10 +1171,10 @@ export struct ControlCenterKbmProfilesPage {
             .textOverflow({ overflow: TextOverflow.Ellipsis })
 
           LiquidRowPillButton({
-            text: `＋ ${this.kbmStrings.newProfile}`,
+            text: `＋ ${Texts.kbmNewProfile(this.env.isChinese)}`,
             primary: true,
             darkOverlay: true,
-            onAction: (): void => this.onCreateProfile(),
+            onAction: (): void => this.onCreateProfile(`${Texts.kbmNewProfile(this.env.isChinese)} ${this.customProfiles.length + 1}`),
             onHaptic: (): void => this.onHaptic(),
           })
         }

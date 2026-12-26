@@ -1,3 +1,4 @@
+import { MobileUiStrings as Texts } from './MobileUiSpec';
 import { Want } from '@kit.AbilityKit';
 import { curves, window } from '@kit.ArkUI';
 import { pasteboard } from '@kit.BasicServicesKit';
@@ -21,7 +22,6 @@ import {
 } from '../state/RcAppStore';
 import { windowEnv, WindowEnvStore } from '../state/WindowEnvStore';
 import { ReleaseNotesPayload, ReleaseNotesPrefs, ReleaseNotesStore } from '../update/ReleaseNotesStore';
-import { RcStrings, stringsFor } from './AppStrings';
 import { AutoUnlockCredentialSheet, AutoUnlockExpandedContent } from './AutoUnlockSettingsCard';
 import {
   AmbientWallpaperBackground,
@@ -452,7 +452,7 @@ export struct SettingsScreen {
   }
 
   private invalidPeerMessage(peer: string): string {
-    return this.strings.isEn ? `Invalid peer address: ${peer}` : `无效节点地址：${peer}`;
+    return !this.env.isChinese ? `Invalid peer address: ${peer}` : `无效节点地址：${peer}`;
   }
 
   private collectEasyTierPeers(): string[] {
@@ -580,7 +580,7 @@ export struct SettingsScreen {
       }
     }
 
-    this.updateError = this.strings.isEn ? 'Unable to reach update server' : '无法获取版本信息，请检查网络';
+    this.updateError = !this.env.isChinese ? 'Unable to reach update server' : '无法获取版本信息，请检查网络';
     this.updatePhase = 'failed';
   }
 
@@ -592,21 +592,21 @@ export struct SettingsScreen {
 
   @Computed
   get aboutSubtitle(): string {
-    const s: RcStrings = this.strings;
+    const zh: boolean = this.env.isChinese;
     if (this.updatePhase === 'checking') {
-      return s.updChecking;
+      return Texts.settingsUpdChecking(zh);
     }
     if (this.updatePhase === 'upToDate') {
-      return s.updUpToDate;
+      return Texts.settingsUpdUpToDate(zh);
     }
     if (this.updatePhase === 'available') {
       const firstLine: string = this.latestNotes.split('\n')[0].trim();
       return firstLine.length > 0
-        ? `${s.updFoundPrefix}${this.latestVersion} · ${firstLine}`
-        : `${s.updFoundPrefix}${this.latestVersion}`;
+        ? `${Texts.settingsUpdFoundPrefix(zh)}${this.latestVersion} · ${firstLine}`
+        : `${Texts.settingsUpdFoundPrefix(zh)}${this.latestVersion}`;
     }
     if (this.updatePhase === 'failed') {
-      return `${s.updFailedPrefix}${this.updateError}`;
+      return `${Texts.settingsUpdFailedPrefix(zh)}${this.updateError}`;
     }
     return `v${this.appVersion}`;
   }
@@ -614,11 +614,6 @@ export struct SettingsScreen {
   @Computed
   get palette(): RcPalette {
     return getRcPalette(this.env.isDark);
-  }
-
-  @Computed
-  get strings(): RcStrings {
-    return stringsFor(this.env.effectiveLang);
   }
 
   @Computed
@@ -663,18 +658,18 @@ export struct SettingsScreen {
   @Computed
   get themeChoices(): SegmentChoice[] {
     return [
-      { id: ThemeMode.System, label: this.strings.themeSystem },
-      { id: ThemeMode.Light, label: this.strings.themeLight },
-      { id: ThemeMode.Dark, label: this.strings.themeDark },
+      { id: ThemeMode.System, label: Texts.settingsThemeSystem(this.env.isChinese) },
+      { id: ThemeMode.Light, label: Texts.settingsThemeLight(this.env.isChinese) },
+      { id: ThemeMode.Dark, label: Texts.settingsThemeDark(this.env.isChinese) },
     ];
   }
 
   @Computed
   get langChoices(): SegmentChoice[] {
     return [
-      { id: AppLanguage.System, label: this.strings.langSystem },
-      { id: AppLanguage.Zh, label: this.strings.langZh },
-      { id: AppLanguage.En, label: this.strings.langEn },
+      { id: AppLanguage.System, label: Texts.settingsLangSystem(this.env.isChinese) },
+      { id: AppLanguage.Zh, label: Texts.settingsLangZh(this.env.isChinese) },
+      { id: AppLanguage.En, label: Texts.settingsLangEn(this.env.isChinese) },
     ];
   }
 
@@ -685,7 +680,7 @@ export struct SettingsScreen {
 
   @Computed
   get easyTierSubtitle(): string {
-    const en: boolean = this.strings.isEn;
+    const en: boolean = !this.env.isChinese;
     if (!this.store.easyTier.installed) {
       return en ? 'Unavailable on HarmonyOS' : '鸿蒙版暂不支持';
     }
@@ -701,7 +696,7 @@ export struct SettingsScreen {
 
   @Computed
   get autoUnlockSubtitle(): string {
-    const en: boolean = this.strings.isEn;
+    const en: boolean = !this.env.isChinese;
     const count: number = this.store.unlockVaultMeta.size;
     if (count > 0) {
       return en ? `${count} saved` : `已配置 ${count} 台`;
@@ -743,7 +738,7 @@ export struct SettingsScreen {
       this.releaseNotesPrefs,
       this.appVersion,
       this.appVersionCode,
-      this.strings.isEn,
+      !this.env.isChinese,
     );
     if (payload !== null) {
       this.localReleaseNotes = payload;
@@ -763,14 +758,14 @@ export struct SettingsScreen {
       Row({ space: 8 }) {
         NavBackButton({
           compact: false,
-          accessibilityLabel: this.strings.back,
+          accessibilityLabel: Texts.commonBack(this.env.isChinese),
           onAction: () => {
             this.onBack();
           },
           onHaptic: () => this.onHaptic(),
         })
 
-        Text(this.strings.settings)
+        Text(Texts.commonSettings(this.env.isChinese))
           .fontSize(18)
           .fontWeight(600)
           .fontColor(this.palette.label)
@@ -804,12 +799,12 @@ export struct SettingsScreen {
   @Builder
   private buildThisDeviceSection(): void {
     Column({ space: 8 }) {
-      SectionHeader({ title: this.strings.secThisDevice, darkOverlay: false })
+      SectionHeader({ title: Texts.settingsSecThisDevice(this.env.isChinese), darkOverlay: false })
 
       LiquidGlassGroup({ cornerRadius: RcRadii.card }) {
         // Device Name row
         Row({ space: 10 }) {
-          Text(this.strings.deviceNameLabel)
+          Text(Texts.settingsDeviceNameLabel(this.env.isChinese))
             .fontSize(15)
             .fontWeight(FontWeight.Medium)
             .fontColor(this.palette.label)
@@ -845,7 +840,7 @@ export struct SettingsScreen {
           HairlineDivider({ insetStart: 16, insetEnd: 0, darkOverlay: false })
 
           Row({ space: 10 }) {
-            Text(this.strings.deviceIdLabel)
+            Text(Texts.settingsDeviceIdLabel(this.env.isChinese))
               .fontSize(15)
               .fontWeight(FontWeight.Medium)
               .fontColor(this.palette.label)
@@ -859,7 +854,7 @@ export struct SettingsScreen {
                   .fontSize(14)
                   .fontColor([this.palette.greenText])
                   .renderingStrategy(SymbolRenderingStrategy.SINGLE)
-                Text(this.strings.isEn ? 'Copied' : '已复制')
+                Text(!this.env.isChinese ? 'Copied' : '已复制')
                   .fontSize(13.5)
                   .fontWeight(600)
                   .fontColor(this.palette.greenText)
@@ -896,11 +891,11 @@ export struct SettingsScreen {
   @Builder
   private buildAppearanceSection(): void {
     Column({ space: 8 }) {
-      SectionHeader({ title: this.strings.secAppearance, darkOverlay: false })
+      SectionHeader({ title: Texts.settingsSecAppearance(this.env.isChinese), darkOverlay: false })
 
       LiquidGlassGroup({ cornerRadius: RcRadii.card }) {
         Row({ space: 10 }) {
-          Text(this.strings.themeTitle)
+          Text(Texts.settingsThemeTitle(this.env.isChinese))
             .fontSize(15)
             .fontWeight(FontWeight.Medium)
             .fontColor(this.palette.label)
@@ -926,7 +921,7 @@ export struct SettingsScreen {
         HairlineDivider({ insetStart: 16, insetEnd: 0, darkOverlay: false })
 
         Row({ space: 10 }) {
-          Text(this.strings.langTitle)
+          Text(Texts.settingsLangTitle(this.env.isChinese))
             .fontSize(15)
             .fontWeight(FontWeight.Medium)
             .fontColor(this.palette.label)
@@ -959,11 +954,11 @@ export struct SettingsScreen {
   private buildPrimaryRelaySection(): void {
     if (this.store.ownRelays.length > 0) {
       Column({ space: 8 }) {
-        SectionHeader({ title: this.strings.secPrimaryRelay, darkOverlay: false })
+        SectionHeader({ title: Texts.settingsSecPrimaryRelay(this.env.isChinese), darkOverlay: false })
 
         LiquidGlassGroup({ cornerRadius: RcRadii.card }) {
           Row({ space: 10 }) {
-            Text(this.strings.relayAuto)
+            Text(Texts.settingsRelayAuto(this.env.isChinese))
               .fontSize(15)
               .fontWeight(FontWeight.Medium)
               .fontColor(this.palette.label)
@@ -1032,13 +1027,13 @@ export struct SettingsScreen {
   @Builder
   private buildNetworkSection(): void {
     Column({ space: 8 }) {
-      SectionHeader({ title: this.strings.secNetwork, darkOverlay: false })
+      SectionHeader({ title: Texts.settingsSecNetwork(this.env.isChinese), darkOverlay: false })
 
       LiquidGlassGroup({ cornerRadius: RcRadii.card }) {
         Column() {
           Row({ space: 10 }) {
             Column({ space: 2 }) {
-              Text(this.strings.netCheckTitle)
+              Text(Texts.settingsNetCheckTitle(this.env.isChinese))
                 .fontSize(15)
                 .fontWeight(FontWeight.Medium)
                 .fontColor(this.palette.label)
@@ -1046,7 +1041,7 @@ export struct SettingsScreen {
                 .textOverflow({ overflow: TextOverflow.Ellipsis })
 
               if (this.store.networkCheck.kind === 'running') {
-                Text(this.strings.netCheckRunning)
+                Text(Texts.settingsNetCheckRunning(this.env.isChinese))
                   .fontSize(12.5)
                   .fontColor(this.palette.label2)
                   .lineHeight(17)
@@ -1062,7 +1057,7 @@ export struct SettingsScreen {
                   .maxLines(1)
                   .textOverflow({ overflow: TextOverflow.Ellipsis })
               } else if (this.store.networkCheck.kind === 'failed') {
-                Text(this.strings.netCheckFailedPrefix + this.store.networkCheck.message)
+                Text(Texts.settingsNetCheckFailedPrefix(this.env.isChinese) + this.store.networkCheck.message)
                   .fontSize(12.5)
                   .fontColor(this.palette.redText)
                   .lineHeight(17)
@@ -1076,7 +1071,7 @@ export struct SettingsScreen {
             Row({ space: 8 }) {
               if (this.store.networkCheck.kind === 'idle') {
                 LiquidRowPillButton({
-                  text: this.strings.netCheckStart,
+                  text: Texts.settingsNetCheckStart(this.env.isChinese),
                   primary: false,
                   onAction: () => {
                     this.store.runNetworkDiagnosis();
@@ -1085,7 +1080,7 @@ export struct SettingsScreen {
                 })
               } else if (this.store.networkCheck.kind === 'running') {
                 LiquidRowPillButton({
-                  text: this.strings.netCheckBusy,
+                  text: Texts.settingsNetCheckBusy(this.env.isChinese),
                   primary: false,
                   isEnabled: false,
                   onAction: () => {},
@@ -1093,7 +1088,7 @@ export struct SettingsScreen {
                 })
               } else if (this.store.networkCheck.kind === 'done') {
                 LiquidRowPillButton({
-                  text: this.strings.netCheckRetest,
+                  text: Texts.settingsNetCheckRetest(this.env.isChinese),
                   primary: false,
                   onAction: () => {
                     this.store.runNetworkDiagnosis();
@@ -1110,7 +1105,7 @@ export struct SettingsScreen {
                 }
               } else {
                 LiquidRowPillButton({
-                  text: this.strings.retry,
+                  text: Texts.commonRetry(this.env.isChinese),
                   primary: false,
                   onAction: () => {
                     this.store.runNetworkDiagnosis();
@@ -1194,7 +1189,7 @@ export struct SettingsScreen {
               Row() {
                 Blank()
                 LiquidRowPillButton({
-                  text: this.copiedNetReport ? this.strings.copiedTick : this.strings.netCheckCopyReport,
+                  text: this.copiedNetReport ? Texts.settingsCopiedTick(this.env.isChinese) : Texts.settingsNetCheckCopyReport(this.env.isChinese),
                   primary: false,
                   onAction: () => {
                     if (this.store.networkCheck.kind === 'done') {
@@ -1224,7 +1219,7 @@ export struct SettingsScreen {
   private buildPluginsSection(): void {
     Column({ space: 8 }) {
       SectionHeader({
-        title: this.strings.isEn ? 'Plugins' : '插件',
+        title: !this.env.isChinese ? 'Plugins' : '插件',
         darkOverlay: false,
       })
 
@@ -1258,7 +1253,7 @@ export struct SettingsScreen {
                     if (this.easyTierSaving) {
                       return;
                     }
-                    const en: boolean = this.strings.isEn;
+                    const en: boolean = !this.env.isChinese;
                     const customPeers: string[] = parseCustomEasyTierPeers(this.easyTierCustomPeers);
                     const peers: string[] = this.collectEasyTierPeers();
                     if (!enable) {
@@ -1350,7 +1345,7 @@ export struct SettingsScreen {
 
               // Room name row
               Row({ space: 10 }) {
-                Text(this.strings.isEn ? 'Room name' : '房间名')
+                Text(!this.env.isChinese ? 'Room name' : '房间名')
                   .fontSize(14.5)
                   .fontWeight(FontWeight.Medium)
                   .fontColor(this.palette.label)
@@ -1358,7 +1353,7 @@ export struct SettingsScreen {
 
                 TextInput({
                   text: this.easyTierName,
-                  placeholder: this.strings.isEn ? 'Enter room name' : '输入房间名',
+                  placeholder: !this.env.isChinese ? 'Enter room name' : '输入房间名',
                 })
                   .fontSize(14.5)
                   .fontColor(this.palette.label)
@@ -1382,7 +1377,7 @@ export struct SettingsScreen {
 
               // Room password row
               Row({ space: 10 }) {
-                Text(this.strings.isEn ? 'Password' : '房间密码')
+                Text(!this.env.isChinese ? 'Password' : '房间密码')
                   .fontSize(14.5)
                   .fontWeight(FontWeight.Medium)
                   .fontColor(this.palette.label)
@@ -1390,7 +1385,7 @@ export struct SettingsScreen {
 
                 TextInput({
                   text: this.easyTierPassword,
-                  placeholder: this.strings.isEn ? 'Enter password' : '输入房间密码',
+                  placeholder: !this.env.isChinese ? 'Enter password' : '输入房间密码',
                 })
                   .type(this.easyTierShowPassword ? InputType.Normal : InputType.Password)
                   .showPasswordIcon(false)
@@ -1439,14 +1434,14 @@ export struct SettingsScreen {
 
               // Advanced Nodes row
               Row({ space: 8 }) {
-                Text(this.strings.isEn ? 'Advanced Nodes' : '高级节点')
+                Text(!this.env.isChinese ? 'Advanced Nodes' : '高级节点')
                   .fontSize(14.5)
                   .fontWeight(FontWeight.Medium)
                   .fontColor(this.palette.label)
                   .layoutWeight(1)
 
                 Text(
-                  this.strings.isEn
+                  !this.env.isChinese
                     ? `${this.totalEasyTierPeerCount} selected`
                     : `已选 ${this.totalEasyTierPeerCount} 个`,
                 )
@@ -1473,7 +1468,7 @@ export struct SettingsScreen {
               // Action bar: Scan QR left, Saved + Save right
               Row({ space: 8 }) {
                 LiquidRowPillButton({
-                  text: this.strings.isEn ? 'Scan QR' : '扫码同步',
+                  text: !this.env.isChinese ? 'Scan QR' : '扫码同步',
                   primary: false,
                   onAction: () => {
                     this.onQrScannerChange(true);
@@ -1484,7 +1479,7 @@ export struct SettingsScreen {
                 Blank()
 
                 if (this.easyTierShowSaved) {
-                  Text(this.strings.isEn ? 'Saved' : '已保存')
+                  Text(!this.env.isChinese ? 'Saved' : '已保存')
                     .fontSize(12)
                     .fontWeight(600)
                     .fontColor(this.palette.greenText)
@@ -1493,15 +1488,15 @@ export struct SettingsScreen {
 
                 LiquidRowPillButton({
                   text: this.easyTierSaving
-                    ? (this.strings.isEn ? 'Saving…' : '保存中…')
-                    : (this.strings.isEn ? 'Save & Apply' : '保存并应用'),
+                    ? (!this.env.isChinese ? 'Saving…' : '保存中…')
+                    : (!this.env.isChinese ? 'Save & Apply' : '保存并应用'),
                   pillStyle: PillButtonStyle.Primary,
                   isEnabled: !this.easyTierSaving,
                   onAction: async () => {
                     if (this.easyTierSaving) {
                       return;
                     }
-                    const en: boolean = this.strings.isEn;
+                    const en: boolean = !this.env.isChinese;
                     this.easyTierShowSaved = false;
                     const trimmedName: string = this.easyTierName.trim();
                     const customPeers: string[] = parseCustomEasyTierPeers(this.easyTierCustomPeers);
@@ -1567,7 +1562,7 @@ export struct SettingsScreen {
         Column() {
           Row({ space: 10 }) {
             Column({ space: 2 }) {
-              Text(this.strings.isEn ? 'Auto-Unlock' : '自动解锁')
+              Text(!this.env.isChinese ? 'Auto-Unlock' : '自动解锁')
                 .fontSize(15)
                 .fontWeight(FontWeight.Medium)
                 .fontColor(this.palette.label)
@@ -1630,7 +1625,7 @@ export struct SettingsScreen {
   @Builder
   private buildAboutSection(): void {
     Column({ space: 8 }) {
-      SectionHeader({ title: this.strings.secAbout, darkOverlay: false })
+      SectionHeader({ title: Texts.settingsSecAbout(this.env.isChinese), darkOverlay: false })
 
       LiquidGlassGroup({ cornerRadius: RcRadii.card }) {
         Row({ space: 10 }) {
@@ -1653,7 +1648,7 @@ export struct SettingsScreen {
 
           if (this.updatePhase === 'idle') {
             LiquidRowPillButton({
-              text: this.strings.updCheckBtn,
+              text: Texts.settingsUpdCheckBtn(this.env.isChinese),
               primary: false,
               onAction: () => {
                 this.triggerUpdateCheck();
@@ -1662,7 +1657,7 @@ export struct SettingsScreen {
             })
           } else if (this.updatePhase === 'checking') {
             LiquidRowPillButton({
-              text: this.strings.updCheckingBtn,
+              text: Texts.settingsUpdCheckingBtn(this.env.isChinese),
               primary: false,
               isEnabled: false,
               onAction: () => {},
@@ -1670,7 +1665,7 @@ export struct SettingsScreen {
             })
           } else if (this.updatePhase === 'upToDate') {
             LiquidRowPillButton({
-              text: this.strings.updRecheckBtn,
+              text: Texts.settingsUpdRecheckBtn(this.env.isChinese),
               primary: false,
               onAction: () => {
                 this.triggerUpdateCheck();
@@ -1679,7 +1674,7 @@ export struct SettingsScreen {
             })
           } else if (this.updatePhase === 'available') {
             LiquidRowPillButton({
-              text: this.strings.updNowBtn,
+              text: Texts.settingsUpdNowBtn(this.env.isChinese),
               pillStyle: PillButtonStyle.Primary,
               onAction: () => {
                 this.openExternalUrl(
@@ -1690,7 +1685,7 @@ export struct SettingsScreen {
             })
           } else {
             LiquidRowPillButton({
-              text: this.strings.retry,
+              text: Texts.commonRetry(this.env.isChinese),
               primary: false,
               onAction: () => {
                 this.triggerUpdateCheck();
@@ -1727,7 +1722,7 @@ export struct SettingsScreen {
           })
 
         Column({ space: 14 }) {
-          Text(this.strings.deviceNameLabel)
+          Text(Texts.settingsDeviceNameLabel(this.env.isChinese))
             .fontSize(17)
             .fontWeight(600)
             .fontColor(this.palette.label)
@@ -1772,7 +1767,7 @@ export struct SettingsScreen {
           Row({ space: 10 }) {
             Column() {
               LiquidSheetButton({
-                text: this.strings.cancel,
+                text: Texts.commonCancel(this.env.isChinese),
                 primary: false,
                 onAction: () => {
                   this.showRenameDialog = false;
@@ -1784,7 +1779,7 @@ export struct SettingsScreen {
 
             Column() {
               LiquidSheetButton({
-                text: this.strings.isEn ? 'Save' : '保存',
+                text: !this.env.isChinese ? 'Save' : '保存',
                 primary: true,
                 onAction: () => {
                   this.saveDeviceName();
@@ -1838,14 +1833,14 @@ export struct SettingsScreen {
             Column({ space: 14 }) {
               // Header: title + Reset + Close
               Row({ space: 12 }) {
-                Text(this.strings.isEn ? 'Advanced Nodes' : '高级节点')
+                Text(!this.env.isChinese ? 'Advanced Nodes' : '高级节点')
                   .fontSize(18)
                   .fontWeight(FontWeight.Bold)
                   .fontColor(this.palette.label)
                   .letterSpacing(-0.2)
                   .layoutWeight(1)
 
-                Text(this.strings.isEn ? 'Reset' : '恢复默认')
+                Text(!this.env.isChinese ? 'Reset' : '恢复默认')
                   .fontSize(13)
                   .fontWeight(FontWeight.Medium)
                   .fontColor(this.palette.accent)
@@ -1877,7 +1872,7 @@ export struct SettingsScreen {
 
               // Public peers (multi-select chips)
               Column({ space: 8 }) {
-                Text(this.strings.isEn ? 'Public peers' : '公共节点（多选）')
+                Text(!this.env.isChinese ? 'Public peers' : '公共节点（多选）')
                   .fontSize(12.5)
                   .fontWeight(FontWeight.Medium)
                   .fontColor(this.palette.label2)
@@ -1886,7 +1881,7 @@ export struct SettingsScreen {
                 Flex({ wrap: FlexWrap.Wrap }) {
                   ForEach(Array.from(EASYTIER_PUBLIC_PEERS), (preset: EasyTierPublicPeer) => {
                     Stack({ alignContent: Alignment.Center }) {
-                      Text(this.strings.isEn ? preset.labelEn : preset.labelZh)
+                      Text(!this.env.isChinese ? preset.labelEn : preset.labelZh)
                         .fontSize(12.5)
                         .fontWeight(
                           this.easyTierSelectedPublic.indexOf(preset.url) >= 0
@@ -1929,7 +1924,7 @@ export struct SettingsScreen {
               // Custom peers multiline input
               Column({ space: 8 }) {
                 Text(
-                  this.strings.isEn
+                  !this.env.isChinese
                     ? 'Custom peers (optional, space/comma/semicolon/newline, tcp/udp/ws/wss/wg/quic)'
                     : '自定义节点（可选，空格/逗号/分号/换行分隔，支持 tcp/udp/ws/wss/wg/quic）',
                 )
@@ -1972,7 +1967,7 @@ export struct SettingsScreen {
               // Proxy footnote + GitHub link
               Row({ space: 12 }) {
                 Text(
-                  this.strings.isEn
+                  !this.env.isChinese
                     ? 'Bypass loopback traffic in your proxy. Restart app after reinstall.'
                     : '请让回环流量绕过代理。重装插件后需重启应用生效。',
                 )
@@ -1995,7 +1990,7 @@ export struct SettingsScreen {
 
               // Done button
               LiquidSheetButton({
-                text: this.strings.isEn ? 'Done' : '完成',
+                text: !this.env.isChinese ? 'Done' : '完成',
                 primary: true,
                 onAction: () => {
                   const badPeer: string | null = firstInvalidEasyTierPeer(
@@ -2106,14 +2101,14 @@ export struct SettingsScreen {
             if (parsed !== null) {
               if (await this.store.setEasyTier(code, true)) {
                 this.easyTierFormError = null;
-                this.store.showToast(this.strings.savedTick);
+                this.store.showToast(Texts.commonSavedTick(this.env.isChinese));
               } else {
-                this.easyTierFormError = this.strings.isEn
+                this.easyTierFormError = !this.env.isChinese
                   ? 'Failed to apply EasyTier room.'
                   : '应用 EasyTier 房间失败';
               }
             } else {
-              this.easyTierFormError = this.strings.isEn
+              this.easyTierFormError = !this.env.isChinese
                 ? 'Invalid EasyTier QR code.'
                 : '无效的 EasyTier 二维码';
             }

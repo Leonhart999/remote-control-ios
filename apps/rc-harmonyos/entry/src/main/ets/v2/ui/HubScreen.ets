@@ -1,3 +1,4 @@
+import { monitorTitleAt, monitorKind, virtualMonitorOrdinal } from './UiTextFormat';
 import { componentUtils, curves, LengthMetrics, UIContext } from '@kit.ArkUI';
 import { image } from '@kit.ImageKit';
 import { getActiveAbilityContext } from '../../entryability/EntryAbility';
@@ -8,7 +9,6 @@ import {
   HINT_LOCKED,
   HINT_NO_DISPLAY,
   isBlockingHint,
-  keepCardOrder,
   MAX_VIRTUAL_DISPLAYS,
   MonitorInfo,
   RunningWindowItem,
@@ -20,7 +20,6 @@ import {
 import { LiveStatsStore, liveStatsStore } from '../state/LiveStatsStore';
 import { RcAppStore, rcAppStore } from '../state/RcAppStore';
 import { WindowEnvStore, windowEnv } from '../state/WindowEnvStore';
-import { RcStrings, stringsFor, virtualMonitorOrdinal } from './AppStrings';
 import {
   AmbientHalo,
   AmbientWallpaperBackground,
@@ -42,7 +41,7 @@ import {
   HubStageFit,
   HubStageFitResult,
 } from './HubLayout';
-import { MobileUiTokens } from './MobileUiSpec';
+import { MobileUiTokens, MobileUiStrings as Texts } from './MobileUiSpec';
 import { MacNoDisplayHintContent } from './MacHostUi';
 import {
   animateMonitorPill,
@@ -162,45 +161,45 @@ export function formatConnectionStatus(
   pathKind: string,
   rttMs: number,
   _fps: number,
-  strings: RcStrings,
+  zh: boolean,
 ): string {
   switch (phase) {
     case SessionPhase.Connected: {
       const parts: string[] = [];
       if (pathKind === 'lan' || pathKind === 'lan_direct') {
-        parts.push(strings.statusLanDirect);
+        parts.push(Texts.devicesStatusLanDirect(zh));
       } else if (pathKind === 'direct' || pathKind === 'p2p') {
-        parts.push(strings.statusDirect);
+        parts.push(Texts.devicesStatusDirect(zh));
       } else if (pathKind === 'relay') {
-        parts.push(strings.statusRelay);
+        parts.push(Texts.devicesStatusRelay(zh));
       } else if (pathKind === 'public') {
-        parts.push(strings.statusTryingDirect);
+        parts.push(Texts.devicesStatusTryingDirect(zh));
       }
       if (rttMs > 0) {
         parts.push(`${Math.round(rttMs)} ms`);
       }
       if (parts.length === 0) {
-        parts.push(strings.hubConnected);
+        parts.push(Texts.hubHubConnected(zh));
       }
       return parts.join(' · ');
     }
     case SessionPhase.WaitingConsent:
-      return strings.hubWaitingConsent;
+      return Texts.hubHubWaitingConsent(zh);
     case SessionPhase.Connecting:
-      return strings.hubConnecting;
+      return Texts.hubHubConnecting(zh);
     case SessionPhase.Paused:
-      return strings.hubWaitingDirect;
+      return Texts.hubHubWaitingDirect(zh);
     case SessionPhase.Disconnected:
-      return strings.hubDisconnected;
+      return Texts.hubHubDisconnected(zh);
     case SessionPhase.Error:
-      return strings.hubConnFailed;
+      return Texts.hubHubConnFailed(zh);
     case SessionPhase.Idle:
     default:
       return '';
   }
 }
 
-export function cleanWindowSubtitle(win: RunningWindowItem, _strings: RcStrings): string {
+export function cleanWindowSubtitle(win: RunningWindowItem): string {
   const title: string = win.title.trim();
   const app: string = win.appName.trim();
   if (title.length === 0 || (app.length > 0 && title.toLowerCase() === app.toLowerCase())) {
@@ -434,11 +433,6 @@ export struct MonitorSpacesPill {
   }
 
   @Computed
-  get strings(): RcStrings {
-    return stringsFor(this.env.effectiveLang);
-  }
-
-  @Computed
   get virtualCount(): number {
     let count: number = 0;
     for (let i = 0; i < this.monitors.length; i++) {
@@ -573,7 +567,7 @@ export struct MonitorSpacesPill {
           Row({ space: 2 }) {
             ForEach(this.monitors, (m: MonitorInfo, idx: number) => {
               Row({ space: 5 }) {
-                Text(this.strings.monitorTitleAt(this.monitors, idx))
+                Text(monitorTitleAt(this.env.isChinese, this.monitors, idx))
                   .fontSize(this.compact ? 11.5 : 12.5)
                   .fontWeight(600)
                   .fontColor((m.index === this.currentIndex || this.hotTargetMonitorIndex === m.index)
@@ -581,9 +575,9 @@ export struct MonitorSpacesPill {
                     : this.palette.label2)
                   .maxLines(1)
 
-                if (m.isVirtual && this.strings.monitorKind(m.kind).length > 0) {
+                if (m.isVirtual && monitorKind(this.env.isChinese, m.kind).length > 0) {
                   Row() {
-                    Text(this.strings.monitorKind(m.kind))
+                    Text(monitorKind(this.env.isChinese, m.kind))
                       .fontSize(10)
                       .fontWeight(600)
                       .fontColor(this.palette.label2)
@@ -613,7 +607,7 @@ export struct MonitorSpacesPill {
                   .height(17)
                   .borderRadius(8.5)
                   .backgroundColor(this.env.isDark ? '#1CFFFFFF' : '#14000000')
-                  .accessibilityText(this.strings.closeVirtualDisplay)
+                  .accessibilityText(Texts.displayCloseVirtualDisplay(this.env.isChinese))
                   .onClick(() => {
                     this.onHaptic();
                     this.onCloseVirtualDisplay(m.id);
@@ -668,7 +662,7 @@ export struct MonitorSpacesPill {
               .borderRadius(999)
               .opacity(this.canAddVirtual ? 1.0 : 0.35)
               .enabled(this.canAddVirtual)
-              .accessibilityText(this.strings.createVirtualDisplay)
+              .accessibilityText(Texts.displayCreateVirtualDisplay(this.env.isChinese))
               .onClick(() => {
                 if (!this.canAddVirtual) {
                   return;
@@ -1180,11 +1174,6 @@ export struct MacOsFloatingDock {
   }
 
   @Computed
-  get strings(): RcStrings {
-    return stringsFor(this.env.effectiveLang);
-  }
-
-  @Computed
   get metrics(): DockMetrics {
     return computeDockMetrics(this.availableWidth, this.apps.length + 1, this.isCompact);
   }
@@ -1266,7 +1255,7 @@ export struct MacOsFloatingDock {
     Row() {
       // Pinned "All" Launchpad tile (index 0 in wave coordinates)
       DockIconTile({
-        entry: { appKey: '__all__', appName: this.strings.hubAllApps, count: this.apps.length },
+        entry: { appKey: '__all__', appName: Texts.hubHubAllApps(this.env.isChinese), count: this.apps.length },
         index: 0,
         tileSize: MobileUiTokens.dock.tileSize,
         trayHeight: this.trayHeight,
@@ -1445,7 +1434,6 @@ export struct MacOsFloatingDock {
 @ComponentV2
 struct WindowThumbCard {
   @Param win: RunningWindowItem = new RunningWindowItem({
-    hwnd: 0,
     id: '',
     appKey: '',
     appName: '',
@@ -1529,11 +1517,6 @@ struct WindowThumbCard {
   }
 
   @Computed
-  get strings(): RcStrings {
-    return stringsFor(this.env.effectiveLang);
-  }
-
-  @Computed
   get displayApp(): string {
     if (this.win.appName.length > 0) {
       return this.win.appName;
@@ -1541,12 +1524,12 @@ struct WindowThumbCard {
     if (this.win.title.length > 0) {
       return this.win.title;
     }
-    return this.strings.isEn ? 'Window' : '窗口';
+    return !this.env.isChinese ? 'Window' : '窗口';
   }
 
   @Computed
   get subtitle(): string {
-    return cleanWindowSubtitle(this.win, this.strings);
+    return cleanWindowSubtitle(this.win);
   }
 
   private resolveThumb(): image.PixelMap | undefined {
@@ -1554,7 +1537,7 @@ struct WindowThumbCard {
     if (rev < 0) {
       return undefined;
     }
-    return this.store.windowThumbs.get(this.win.id) ?? this.store.windowThumbs.get(String(this.win.hwnd));
+    return this.store.windowThumbs.get(this.win.id);
   }
 
   private resolveAppIcon(): image.PixelMap | undefined {
@@ -1647,7 +1630,7 @@ struct WindowThumbCard {
         if (this.win.minimized) {
           Stack({ alignContent: Alignment.TopEnd }) {
             Row() {
-              Text(this.strings.hubMinimized)
+              Text(Texts.hubHubMinimized(this.env.isChinese))
                 .fontSize(10)
                 .fontWeight(600)
                 .fontColor('#FFFFFFFF')
@@ -1678,7 +1661,7 @@ struct WindowThumbCard {
           Stack({ alignContent: Alignment.Center }) {
             Row({ space: 5 }) {
               OpenInFullIcon({ iconSize: 12.5, tint: '#FFFFFFFF' })
-              Text(this.strings.hubTapFullscreen)
+              Text(Texts.hubHubTapFullscreen(this.env.isChinese))
                 .fontSize(11.5)
                 .fontWeight(600)
                 .fontColor('#FFFFFFFF')
@@ -1860,7 +1843,7 @@ const HUB_TRAY_RIM_LIGHT: Array<[number, string]> = [
 ];
 
 /**
- * Non-interactive Liquid Glass tray refraction & chroma-gated dominant color ambient wash
+ * Non-interactive Liquid Glass tray refraction
  * overlay for portrait/ultrawide monitors inside HubLiveDesktop.
  */
 @ComponentV2
@@ -1870,9 +1853,6 @@ struct HubTrayPrismOverlay {
   @Param cornerRadius: number = HUB_TV_CORNER_RADIUS;
   @Param isDark: boolean = true;
   @Param active: boolean = false;
-  @Param domR: number = 0;
-  @Param domG: number = 0;
-  @Param domB: number = 0;
 
   private settings: RenderingContextSettings = new RenderingContextSettings(true);
   private ctx: CanvasRenderingContext2D = new CanvasRenderingContext2D(this.settings);
@@ -1893,7 +1873,7 @@ struct HubTrayPrismOverlay {
     this.syncTimer();
   }
 
-  @Monitor('stageW', 'stageH', 'isDark', 'domR', 'domG', 'domB')
+  @Monitor('stageW', 'stageH', 'isDark')
   onVisualPropsChanged(): void {
     this.draw();
   }
@@ -1927,27 +1907,7 @@ struct HubTrayPrismOverlay {
     const ctx: CanvasRenderingContext2D = this.ctx;
     ctx.clearRect(0, 0, w, h);
 
-    // 1. Chroma-gated dominant color ambient radial wash
-    const maxC: number = Math.max(this.domR, this.domG, this.domB);
-    const minC: number = Math.min(this.domR, this.domG, this.domB);
-    if (maxC - minC > 18) {
-      const r: number = Math.round(this.domR);
-      const g: number = Math.round(this.domG);
-      const b: number = Math.round(this.domB);
-      const cx: number = w * 0.5;
-      const cy: number = h * 0.5;
-      const rad: number = Math.max(w, h) * 0.62;
-      const wash = ctx.createRadialGradient(cx, cy, rad * 0.08, cx, cy, rad);
-      const peakA: number = this.isDark ? 0.16 : 0.11;
-      wash.addColorStop(0.0, `rgba(${r},${g},${b},${peakA})`);
-      wash.addColorStop(0.55, `rgba(${r},${g},${b},${peakA * 0.35})`);
-      wash.addColorStop(1.0, `rgba(${r},${g},${b},0)`);
-      traceCanvasRoundedRect(ctx, 0, 0, w, h, this.cornerRadius);
-      ctx.fillStyle = wash;
-      ctx.fill();
-    }
-
-    // 2. Rotating subtle prismatic edge refraction
+    // Rotating subtle prismatic edge refraction
     const cx: number = w * 0.5;
     const cy: number = h * 0.5;
     const span: number = Math.max(w, h) * 0.55;
@@ -2008,9 +1968,6 @@ struct HubLiveDesktop {
   @Event onHaptic: () => void = () => {};
 
   @Local private trayAlpha: number = 0;
-  @Local private domR: number = 0;
-  @Local private domG: number = 0;
-  @Local private domB: number = 0;
   @Local private dropScale: number = 1.0;
 
   private env: WindowEnvStore = windowEnv;
@@ -2023,11 +1980,6 @@ struct HubLiveDesktop {
   @Computed
   get palette(): RcPalette {
     return getRcPalette(this.env.isDark);
-  }
-
-  @Computed
-  get strings(): RcStrings {
-    return stringsFor(this.env.effectiveLang);
   }
 
   @Computed
@@ -2136,10 +2088,10 @@ struct HubLiveDesktop {
       return this.hintMessage;
     }
     if (this.hintCode === HINT_LOCKED) {
-      return this.strings.isEn ? 'Screen is locked' : '电脑已锁屏';
+      return !this.env.isChinese ? 'Screen is locked' : '电脑已锁屏';
     }
     if (this.hintCode === HINT_ELEVATED) {
-      return this.strings.isEn ? 'Elevated window requires confirmation' : '管理员窗口需在电脑端确认';
+      return !this.env.isChinese ? 'Elevated window requires confirmation' : '管理员窗口需在电脑端确认';
     }
     return '';
   }
@@ -2169,7 +2121,7 @@ struct HubLiveDesktop {
         .fontSize(13)
         .fontColor(['#FFFFFFFF'])
         .hitTestBehavior(HitTestMode.None)
-      Text(this.strings.hubReconnect)
+      Text(Texts.hubHubReconnect(this.env.isChinese))
         .fontSize(12.5)
         .fontWeight(600)
         .fontColor('#FFFFFFFF')
@@ -2226,9 +2178,6 @@ struct HubLiveDesktop {
             cornerRadius: HUB_TV_CORNER_RADIUS,
             isDark: this.env.isDark,
             active: this.inTrayMode && !this.occluded && this.env.pageVisible,
-            domR: this.domR,
-            domG: this.domG,
-            domB: this.domB,
           })
             .opacity(this.trayAlpha)
         }
@@ -2244,12 +2193,6 @@ struct HubLiveDesktop {
             darkTheme: this.env.isDark,
             layer: AppLayer.Hub,
             surfaceKey: 'rc_hub_stage_surface',
-            sampleColor: this.inTrayMode,
-            onDominantColor: (r: number, g: number, b: number) => {
-              this.domR = r;
-              this.domG = g;
-              this.domB = b;
-            },
             onAttachSurface: (layer: AppLayer, surfaceId: string): boolean => {
               return this.store.attachSurface(layer, surfaceId);
             },
@@ -2322,7 +2265,7 @@ struct HubLiveDesktop {
                   .color(this.palette.label)
               }
 
-              Text(this.strings.hubWaitingDirect)
+              Text(Texts.hubHubWaitingDirect(this.env.isChinese))
                 .fontSize(12.5)
                 .fontWeight(FontWeight.Medium)
                 .fontColor(this.palette.label2)
@@ -2393,8 +2336,8 @@ struct HubLiveDesktop {
 
               Text(
                 this.phase === SessionPhase.WaitingConsent
-                  ? this.strings.hubWaitingConsent
-                  : (this.phase === SessionPhase.Connected ? this.strings.hubLoadingFrame : this.strings.hubConnecting),
+                  ? Texts.hubHubWaitingConsent(this.env.isChinese)
+                  : (this.phase === SessionPhase.Connected ? Texts.hubHubLoadingFrame(this.env.isChinese) : Texts.hubHubConnecting(this.env.isChinese)),
               )
                 .fontSize(12.5)
                 .fontWeight(FontWeight.Medium)
@@ -2421,7 +2364,7 @@ struct HubLiveDesktop {
               Text(
                 this.sessionMessage.length > 0
                   ? this.sessionMessage
-                  : (this.phase === SessionPhase.Error ? this.strings.hubConnFailed : this.strings.hubDisconnected),
+                  : (this.phase === SessionPhase.Error ? Texts.hubHubConnFailed(this.env.isChinese) : Texts.hubHubDisconnected(this.env.isChinese)),
               )
                 .fontSize(13)
                 .fontWeight(FontWeight.Medium)
@@ -2448,7 +2391,7 @@ struct HubLiveDesktop {
           Stack({ alignContent: Alignment.BottomEnd }) {
             Row({ space: 5 }) {
               OpenInFullIcon({ iconSize: 11.5, tint: '#E6FFFFFF' })
-              Text(this.strings.hubEnterFullscreen)
+              Text(Texts.hubHubEnterFullscreen(this.env.isChinese))
                 .fontSize(11)
                 .fontWeight(FontWeight.Medium)
                 .fontColor('#E6FFFFFF')
@@ -2535,7 +2478,6 @@ export struct HubScreen {
   @Event onHaptic: () => void = () => {};
 
   @Local private selectedAppKey: string | null = null;
-  @Local private orderedBaseWindows: RunningWindowItem[] = [];
   @Local private dockPulseToken: number = 0;
   @Local private bodyWidth: number = 0;
   @Local private bodyHeight: number = 0;
@@ -2561,9 +2503,7 @@ export struct HubScreen {
   @Local private canScrollWindowsUp: boolean = false;
   @Local private canScrollWindowsDown: boolean = false;
 
-  // Stable card ordering memory across Hub session
   private readonly windowListScroller: ListScroller = new ListScroller();
-  private shownHwndOrder: number[] = [];
   private lastTapWindowId: string = '';
   private lastTapMs: number = 0;
   private flingTutorialChecked: boolean = false;
@@ -2576,7 +2516,6 @@ export struct HubScreen {
       this.bodyPosX = this.env.safeLeft;
       this.bodyPosY = this.env.safeTop;
     }
-    this.syncOrderedBaseWindows();
   }
 
   aboutToDisappear(): void {
@@ -2586,24 +2525,9 @@ export struct HubScreen {
     }
   }
 
-  private syncOrderedBaseWindows(): void {
-    const ordered: RunningWindowItem[] = keepCardOrder(this.shownHwndOrder, this.store.windows);
-    const nextOrder: number[] = [];
-    for (let i = 0; i < ordered.length; i++) {
-      nextOrder.push(ordered[i].hwnd);
-    }
-    this.shownHwndOrder = nextOrder;
-    this.orderedBaseWindows = ordered;
-  }
-
   @Computed
   get palette(): RcPalette {
     return getRcPalette(this.env.isDark);
-  }
-
-  @Computed
-  get strings(): RcStrings {
-    return stringsFor(this.env.effectiveLang);
   }
 
   @Computed
@@ -2761,9 +2685,7 @@ export struct HubScreen {
 
   @Computed
   get visibleWindows(): RunningWindowItem[] {
-    const base: RunningWindowItem[] = (this.orderedBaseWindows.length > 0 || this.store.windows.length === 0)
-      ? this.orderedBaseWindows
-      : this.store.windows;
+    const base = this.store.windows;
     if (this.selectedAppKey === null) {
       return base;
     }
@@ -2789,7 +2711,7 @@ export struct HubScreen {
       this.stats.pathKind,
       this.stats.rttMs,
       this.stats.fps,
-      this.strings,
+      this.env.isChinese,
     );
   }
 
@@ -2837,7 +2759,6 @@ export struct HubScreen {
 
   @Monitor('store.windows')
   onWindowsChanged(): void {
-    this.syncOrderedBaseWindows();
     if (this.selectedAppKey !== null) {
       let exists: boolean = false;
       for (let i = 0; i < this.dockApps.length; i++) {
@@ -2980,7 +2901,7 @@ export struct HubScreen {
     if (targetPos < 0) {
       return;
     }
-    const monTitle: string = this.strings.monitorTitleAt(monitors, targetPos);
+    const monTitle: string = monitorTitleAt(this.env.isChinese, monitors, targetPos);
     this.onHaptic();
     if (targetIndex === win.monitor) {
       if (this.store.currentMonitorIndex !== targetIndex) {
@@ -2990,12 +2911,12 @@ export struct HubScreen {
         this.store.focusWindowForPreview(win.id);
       }
       this.showFlingToast(
-        this.strings.isEn ? `Focused on ${monTitle}` : `已聚焦于 ${monTitle}`,
+        !this.env.isChinese ? `Focused on ${monTitle}` : `已聚焦于 ${monTitle}`,
       );
     } else {
       this.store.moveWindowToMonitor(win.id, targetIndex);
       this.showFlingToast(
-        this.strings.isEn ? `Moved to ${monTitle}` : `已移至 ${monTitle}`,
+        !this.env.isChinese ? `Moved to ${monTitle}` : `已移至 ${monTitle}`,
       );
     }
   }
@@ -3034,7 +2955,7 @@ export struct HubScreen {
       Row({ space: 8 }) {
         NavBackButton({
           compact: true,
-          accessibilityLabel: this.strings.back,
+          accessibilityLabel: Texts.commonBack(this.env.isChinese),
           onAction: () => this.onBack(),
           onHaptic: () => this.onHaptic(),
         })
@@ -3093,7 +3014,7 @@ export struct HubScreen {
       Column() {
         LiquidNavCircleButton({
           btnSize: 32,
-          accessibilityLabel: this.strings.rotateScreen,
+          accessibilityLabel: Texts.commonRotateScreen(this.env.isChinese),
           onAction: () => this.onToggleOrientation(),
           onHaptic: () => this.onHaptic(),
         }) {
@@ -3115,7 +3036,7 @@ export struct HubScreen {
         Stack({ alignContent: Alignment.Center }) {
           NavBackButton({
             compact: false,
-            accessibilityLabel: this.strings.back,
+            accessibilityLabel: Texts.commonBack(this.env.isChinese),
             onAction: () => this.onBack(),
             onHaptic: () => this.onHaptic(),
           })
@@ -3155,7 +3076,7 @@ export struct HubScreen {
           Column() {
             LiquidNavCircleButton({
               btnSize: 36,
-              accessibilityLabel: this.strings.rotateScreen,
+              accessibilityLabel: Texts.commonRotateScreen(this.env.isChinese),
               onAction: () => this.onToggleOrientation(),
               onHaptic: () => this.onHaptic(),
             }) {
@@ -3222,7 +3143,7 @@ export struct HubScreen {
   private buildWindowsGrid(): void {
     if (this.visibleWindows.length === 0) {
       Stack({ alignContent: Alignment.Center }) {
-        Text(this.strings.hubWaitingWindows)
+        Text(Texts.hubHubWaitingWindows(this.env.isChinese))
           .fontSize(12.5)
           .fontColor(this.palette.label3)
           .textAlign(TextAlign.Center)

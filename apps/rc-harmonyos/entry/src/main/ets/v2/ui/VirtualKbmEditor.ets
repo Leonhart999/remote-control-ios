@@ -1,7 +1,13 @@
+import { MobileUiStrings as Texts } from './MobileUiSpec';
 import { LengthMetrics } from '@kit.ArkUI';
 import {
   baseDiameterDp,
+  buildKeyComboBinding,
+  buildMouseComboBinding,
   clampControlPercent,
+  controlsEqual,
+  formatKbmPercent,
+  initialArmedModifiers,
   KBM_MAX_CONTROLS,
   KBM_MAX_LABEL_LEN,
   KBM_MAX_SCALE,
@@ -9,46 +15,36 @@ import {
   KBM_MIN_SCALE,
   KBM_MIN_TURBO_RATE_HZ,
   KbmBinding,
+  kbmButtonLabelFontSizeSp,
   KbmCameraMode,
   KbmComboPreset,
   KbmControl,
+  kbmControlFromRust,
   KbmControlHaptic,
+  kbmControlHapticName,
+  kbmControlModeName,
+  kbmControlToRust,
   KbmControlType,
+  kbmControlTypeName,
+  kbmEditorControlLabel,
+  KbmHapticCue,
   KbmKeyCatalog,
   KbmMouseAction,
   kbmMouseActionMeta,
   KbmProfile,
   KbmTriggerMode,
   KbmWheelSector,
+  toggleBindingModifier,
 } from '../input/VirtualKbmModels';
-import type {
-  KbmInputSink,
-  KbmPillPos,
-  KbmStrings,
-  KbmTimerScheduler,
-} from '../input/VirtualKbmModels';
-import { DefaultKbmGestureEngine, KbmHapticCue } from '../input/VirtualKbmEngine';
+import type { KbmPillPos, RustKbmControl } from '../input/VirtualKbmModels';
 import { VirtualKbmHapticsPlayer } from '../input/VirtualKbmHaptics';
 import { VirtualKbmTemplates } from '../input/VirtualKbmStore';
+import { RcAppStore } from '../state/RcAppStore';
 import { windowEnv, WindowEnvStore } from '../state/WindowEnvStore';
-import { kbmRedo, RcStrings, stringsFor } from './AppStrings';
 import { FloatingGlass, HairlineDivider, LiquidRowPillButton } from './DesignSystem';
 import { GlassBackdrop } from './GlassBackdrop';
 import { MotionParams } from './Motion';
 import { DarkRcPalette, RcRadii } from './Theme';
-import {
-  buildKeyComboBinding,
-  buildMouseComboBinding,
-  formatKbmPercent,
-  initialArmedModifiers,
-  kbmButtonLabelFontSizeSp,
-  kbmControlHapticName,
-  kbmControlModeName,
-  kbmControlTypeName,
-  kbmEditorControlLabel,
-  KbmEditorState,
-  toggleBindingModifier,
-} from './VirtualKbmEditorLogic';
 import { VirtualKbmOverlay } from './VirtualKbmOverlay';
 
 const PILL_HEIGHT_VP: number = 30;
@@ -164,62 +160,6 @@ function previewCueForControl(type: KbmControlType): KbmHapticCue {
   }
 }
 
-function bindingsStructEqual(a: KbmBinding | null, b: KbmBinding | null): boolean {
-  if (a === b) {
-    return true;
-  }
-  if (a === null || b === null) {
-    return false;
-  }
-  if (a.mouseAction !== b.mouseAction || a.label !== b.label || a.keyIds.length !== b.keyIds.length) {
-    return false;
-  }
-  for (let i = 0; i < a.keyIds.length; i++) {
-    if (a.keyIds[i] !== b.keyIds[i]) {
-      return false;
-    }
-  }
-  return true;
-}
-
-function sectorsStructEqual(a: ReadonlyArray<KbmWheelSector>, b: ReadonlyArray<KbmWheelSector>): boolean {
-  if (a.length !== b.length) {
-    return false;
-  }
-  for (let i = 0; i < a.length; i++) {
-    if (a[i].index !== b[i].index || !bindingsStructEqual(a[i].binding, b[i].binding)) {
-      return false;
-    }
-  }
-  return true;
-}
-
-function controlsStructEqual(a: ReadonlyArray<KbmControl>, b: ReadonlyArray<KbmControl>): boolean {
-  if (a.length !== b.length) {
-    return false;
-  }
-  for (let i = 0; i < a.length; i++) {
-    const ca: KbmControl = a[i];
-    const cb: KbmControl = b[i];
-    if (
-      ca.id !== cb.id ||
-      ca.type !== cb.type ||
-      ca.x !== cb.x ||
-      ca.y !== cb.y ||
-      ca.scale !== cb.scale ||
-      ca.triggerMode !== cb.triggerMode ||
-      ca.stickMode !== cb.stickMode ||
-      ca.turboRateHz !== cb.turboRateHz ||
-      ca.haptic !== cb.haptic ||
-      !bindingsStructEqual(ca.binding, cb.binding) ||
-      !sectorsStructEqual(ca.sectors, cb.sectors)
-    ) {
-      return false;
-    }
-  }
-  return true;
-}
-
 function pillPosEqual(a: KbmPillPos | null, b: KbmPillPos | null): boolean {
   if (a === b) {
     return true;
@@ -230,65 +170,43 @@ function pillPosEqual(a: KbmPillPos | null, b: KbmPillPos | null): boolean {
   return a.x === b.x && a.y === b.y;
 }
 
-class PreviewKbmSink implements KbmInputSink {
-  sendKey(_scan: number, _down: boolean): void {}
-  sendMouseButton(_button: number, _down: boolean): void {}
-  sendMouseDelta(_dx: number, _dy: number): void {}
-  sendWheel(_delta: number, _horizontal: boolean): void {}
-  releaseAll(): void {}
+interface VkbmEditAction {
+  kind: string;
+  id?: string | null;
+  control?: string | RustKbmControl;
+  controls?: RustKbmControl[];
+  position?: [number, number];
+  size_dp?: [number, number];
+  scale?: number;
 }
 
-interface PreviewTimerHandle {
-  readonly kind: 'timeout' | 'interval';
-  readonly handle: number;
+interface VkbmEditGuides {
+  x?: number | null;
+  y?: number | null;
 }
 
-class PreviewKbmTimerScheduler implements KbmTimerScheduler {
-  private readonly timers: Map<string, PreviewTimerHandle> = new Map<string, PreviewTimerHandle>();
+interface VkbmEditResponse {
+  ok?: boolean;
+  controls?: RustKbmControl[];
+  selection?: string | null;
+  can_undo?: boolean;
+  can_redo?: boolean;
+  guides?: VkbmEditGuides | null;
+}
 
-  scheduleOnce(key: string, delayMs: number, action: () => void): void {
-    this.cancel(key);
-    const id: number = setTimeout((): void => {
-      this.timers.delete(key);
-      action();
-    }, Math.max(0, delayMs));
-    this.timers.set(key, { kind: 'timeout', handle: id });
-  }
-
-  scheduleRepeat(key: string, initialDelayMs: number, periodMs: number, action: () => void): void {
-    this.cancel(key);
-    const safePeriod: number = Math.max(10, periodMs);
-    const firstId: number = setTimeout((): void => {
-      action();
-      const repeatId: number = setInterval((): void => {
-        action();
-      }, safePeriod);
-      this.timers.set(key, { kind: 'interval', handle: repeatId });
-    }, Math.max(0, initialDelayMs));
-    this.timers.set(key, { kind: 'timeout', handle: firstId });
-  }
-
-  cancel(key: string): void {
-    const entry: PreviewTimerHandle | undefined = this.timers.get(key);
-    if (entry !== undefined) {
-      if (entry.kind === 'timeout') {
-        clearTimeout(entry.handle);
-      } else {
-        clearInterval(entry.handle);
-      }
-      this.timers.delete(key);
-    }
-  }
-
-  cancelAll(): void {
-    this.timers.forEach((entry: PreviewTimerHandle): void => {
-      if (entry.kind === 'timeout') {
-        clearTimeout(entry.handle);
-      } else {
-        clearInterval(entry.handle);
-      }
-    });
-    this.timers.clear();
+function kbmKindToRust(type: KbmControlType): string {
+  switch (type) {
+    case KbmControlType.FIRE_AIM:
+      return 'fire_aim';
+    case KbmControlType.LOOK_ORB:
+      return 'look_orb';
+    case KbmControlType.STICK:
+      return 'stick';
+    case KbmControlType.WHEEL:
+      return 'wheel';
+    case KbmControlType.KEY:
+    default:
+      return 'key';
   }
 }
 
@@ -308,16 +226,6 @@ struct KbmBindingSheet {
   @Local private armedModifiers: string[] = [];
   @Local private labelText: string = '';
   private env: WindowEnvStore = windowEnv;
-
-  @Computed
-  get strings(): RcStrings {
-    return stringsFor(this.env.effectiveLang);
-  }
-
-  @Computed
-  get kbmStrings(): KbmStrings {
-    return this.strings.kbmStrings;
-  }
 
   @Computed
   get isWheel(): boolean {
@@ -440,8 +348,8 @@ struct KbmBindingSheet {
                 Row({ space: 8 }) {
                   Text(
                     this.isWheel
-                      ? `${this.kbmStrings.typeWheel} (${this.activeSectorIdx + 1}/6)`
-                      : this.kbmStrings.propBind,
+                      ? `${Texts.kbmTypeWheel(this.env.isChinese)} (${this.activeSectorIdx + 1}/6)`
+                      : Texts.kbmPropBind(this.env.isChinese),
                   )
                     .fontSize(14)
                     .fontWeight(FontWeight.Bold)
@@ -451,14 +359,14 @@ struct KbmBindingSheet {
                   Text(
                     this.currentBinding !== null && !this.currentBinding.isEmpty()
                       ? this.currentBinding.displayText()
-                      : this.kbmStrings.pickerNoKey,
+                      : Texts.kbmPickerNoKey(this.env.isChinese),
                   )
                     .fontSize(12)
                     .fontWeight(FontWeight.Medium)
                     .fontColor(KBM_GUIDE_BLUE)
 
                   LiquidRowPillButton({
-                    text: this.kbmStrings.pickerClear,
+                    text: Texts.kbmPickerClear(this.env.isChinese),
                     darkOverlay: true,
                     onAction: (): void => {
                       this.setCurrentBinding(null, true);
@@ -531,7 +439,7 @@ struct KbmBindingSheet {
                 .width('100%')
 
                 // Custom label field
-                TextInput({ text: this.labelText, placeholder: this.kbmStrings.pickerLabelPlaceholder })
+                TextInput({ text: this.labelText, placeholder: Texts.kbmPickerLabelPlaceholder(this.env.isChinese) })
                   .maxLength(KBM_MAX_LABEL_LEN)
                   .height(34)
                   .fontSize(12)
@@ -550,7 +458,7 @@ struct KbmBindingSheet {
                 // Picker mode tabs (Common vs Full keyboard)
                 Row({ space: 4 }) {
                   Stack({ alignContent: Alignment.Center }) {
-                    Text(this.kbmStrings.pickerTabCommon)
+                    Text(Texts.kbmPickerTabCommon(this.env.isChinese))
                       .fontSize(11)
                       .fontWeight(this.pickerTab === 0 ? FontWeight.Bold : FontWeight.Medium)
                       .fontColor(this.pickerTab === 0 ? '#FF141519' : DarkRcPalette.label)
@@ -564,7 +472,7 @@ struct KbmBindingSheet {
                   })
 
                   Stack({ alignContent: Alignment.Center }) {
-                    Text(this.kbmStrings.pickerTabFull)
+                    Text(Texts.kbmPickerTabFull(this.env.isChinese))
                       .fontSize(11)
                       .fontWeight(this.pickerTab === 1 ? FontWeight.Bold : FontWeight.Medium)
                       .fontColor(this.pickerTab === 1 ? '#FF141519' : DarkRcPalette.label)
@@ -700,13 +608,13 @@ struct KbmBindingSheet {
             Row({ space: 8 }) {
               Blank()
               LiquidRowPillButton({
-                text: this.kbmStrings.cancel,
+                text: Texts.commonCancel(this.env.isChinese),
                 darkOverlay: true,
                 onAction: (): void => this.onDismiss(),
                 onHaptic: (): void => this.onHaptic(),
               })
               LiquidRowPillButton({
-                text: this.kbmStrings.done,
+                text: Texts.kbmDone(this.env.isChinese),
                 primary: true,
                 darkOverlay: true,
                 onAction: (): void => {
@@ -744,13 +652,17 @@ export struct VirtualKbmEditor {
   @Param profile: KbmProfile = VirtualKbmTemplates.defaultProfile();
   @Param isPortrait: boolean = false;
   @Param pillPos: KbmPillPos | null = null;
+  @Param store: RcAppStore | null = null;
   @Param backdrop: GlassBackdrop | null = null;
   @Param haptics: VirtualKbmHapticsPlayer | null = null;
   @Event onSave: (landscape: KbmControl[], portrait: KbmControl[], pillPos: KbmPillPos | null) => void = () => {};
   @Event onCancel: () => void = () => {};
   @Event onHaptic: (level: KbmControlHaptic, cue?: KbmHapticCue) => void = () => {};
 
-  @Local private editor: KbmEditorState = new KbmEditorState([]);
+  @Local private controls: KbmControl[] = [];
+  @Local private selectedId: string | null = null;
+  @Local private canUndo: boolean = false;
+  @Local private canRedo: boolean = false;
   @Local private innerW: number = 0;
   @Local private innerH: number = 0;
   @Local private dragControlId: string | null = null;
@@ -778,26 +690,22 @@ export struct VirtualKbmEditor {
   private editingPortrait: boolean = false;
   private initialControls: KbmControl[] = [];
   private initialPillPos: KbmPillPos | null = null;
-  private previewTimers: PreviewKbmTimerScheduler | null = null;
-  private previewEngine: DefaultKbmGestureEngine | null = null;
   private readonly gridSettings: RenderingContextSettings = new RenderingContextSettings(true);
   private readonly gridCtx: CanvasRenderingContext2D = new CanvasRenderingContext2D(this.gridSettings);
   private gridReady: boolean = false;
   private env: WindowEnvStore = windowEnv;
 
   @Computed
-  get strings(): RcStrings {
-    return stringsFor(this.env.effectiveLang);
-  }
-
-  @Computed
-  get kbmStrings(): KbmStrings {
-    return this.strings.kbmStrings;
-  }
-
-  @Computed
   get selectedControl(): KbmControl | null {
-    return this.editor.selected;
+    if (this.selectedId === null) {
+      return null;
+    }
+    for (let i = 0; i < this.controls.length; i++) {
+      if (this.controls[i].id === this.selectedId) {
+        return this.controls[i];
+      }
+    }
+    return null;
   }
 
   @Computed
@@ -808,7 +716,7 @@ export struct VirtualKbmEditor {
   @Computed
   get isDirty(): boolean {
     return (
-      !controlsStructEqual(this.editor.controls, this.initialControls) ||
+      !controlsEqual(this.controls, this.initialControls) ||
       !pillPosEqual(this.draftPillPos, this.initialPillPos)
     );
   }
@@ -816,7 +724,7 @@ export struct VirtualKbmEditor {
   @Computed
   get previewProfile(): KbmProfile {
     return this.profile.copy({
-      layouts: this.profile.layouts.withOrientation(this.editingPortrait, this.editor.controls),
+      layouts: this.profile.layouts.withOrientation(this.editingPortrait, this.controls),
     });
   }
 
@@ -825,41 +733,65 @@ export struct VirtualKbmEditor {
     const initialControls: KbmControl[] = this.profile.layouts.forOrientation(this.editingPortrait);
     this.initialControls = initialControls.slice();
     this.initialPillPos = this.pillPos;
-    this.editor = new KbmEditorState(initialControls);
+    this.controls = initialControls.slice();
     this.draftPillPos = this.pillPos;
+    this.dispatchVkbmEdit({
+      kind: 'open',
+      controls: initialControls.map((c: KbmControl): RustKbmControl => kbmControlToRust(c)),
+    });
   }
 
   aboutToDisappear(): void {
-    this.stopPreviewEngine();
+    this.dispatchVkbmEdit({ kind: 'close' });
   }
 
-  private ensurePreviewEngine(): DefaultKbmGestureEngine {
-    if (this.previewTimers === null) {
-      this.previewTimers = new PreviewKbmTimerScheduler();
+  private dispatchVkbmEdit(action: VkbmEditAction): VkbmEditGuides | null {
+    if (this.store === null || this.store.getActiveSessionToken() <= 0) {
+      return null;
     }
-    if (this.previewEngine === null) {
-      this.previewEngine = new DefaultKbmGestureEngine(
-        new PreviewKbmSink(),
-        this.previewTimers,
-        undefined,
-        (cue: KbmHapticCue, level: KbmControlHaptic): void => {
-          this.playFeedback(level, cue);
-        },
-        (cue: KbmHapticCue): void => {
-          this.playFeedback(KbmControlHaptic.LIGHT, cue);
-        },
-      );
+    const response = this.store.dispatchJson<VkbmEditResponse>(JSON.stringify({
+      op: 'vkbm_edit',
+      token: this.store.getActiveSessionToken(),
+      action,
+    }));
+    if (!response?.ok) return null;
+    if (response.controls !== undefined) {
+      this.controls = response.controls.map((c: RustKbmControl): KbmControl => kbmControlFromRust(c));
+      this.selectedId = response.selection ?? null;
     }
-    return this.previewEngine;
+    this.canUndo = response.can_undo === true;
+    this.canRedo = response.can_redo === true;
+    return response.guides ?? null;
   }
 
-  private stopPreviewEngine(): void {
-    if (this.previewEngine !== null) {
-      this.previewEngine.releaseAll(false);
+  private previewSnap(control: KbmControl, rawX: number, rawY: number): [number, number, number | null, number | null] {
+    const targetX = clampVal(rawX, 0, 100);
+    const targetY = clampVal(rawY, 0, 100);
+    const rangeX = this.innerW > 0 ? 600 / this.innerW : 0;
+    const rangeY = this.innerH > 0 ? 600 / this.innerH : 0;
+    let bestGx: number | null = Math.abs(targetX - 50) <= rangeX ? 50 : null;
+    let bestGy: number | null = Math.abs(targetY - 50) <= rangeY ? 50 : null;
+    for (let i = 0; i < this.controls.length; i++) {
+      const other = this.controls[i];
+      if (other.id === control.id) continue;
+      const dx = Math.abs(targetX - other.x);
+      if (dx <= rangeX && (bestGx === null || dx < Math.abs(targetX - bestGx))) {
+        bestGx = other.x;
+      }
+      const dy = Math.abs(targetY - other.y);
+      if (dy <= rangeY && (bestGy === null || dy < Math.abs(targetY - bestGy))) {
+        bestGy = other.y;
+      }
     }
-    if (this.previewTimers !== null) {
-      this.previewTimers.cancelAll();
-    }
+    const radiusDp = (baseDiameterDp(control) * control.scale) / 2;
+    const clamped = clampControlPercent(
+      bestGx !== null ? bestGx : targetX,
+      bestGy !== null ? bestGy : targetY,
+      radiusDp,
+      this.innerW,
+      this.innerH,
+    );
+    return [clamped[0], clamped[1], bestGx, bestGy];
   }
 
   private enterTestMode(): void {
@@ -867,12 +799,10 @@ export struct VirtualKbmEditor {
     this.bindingSheetOpen = false;
     this.draftScale = null;
     this.draftTurboRate = null;
-    this.ensurePreviewEngine();
     this.isTesting = true;
   }
 
   private exitTestMode(): void {
-    this.stopPreviewEngine();
     this.isTesting = false;
   }
 
@@ -912,7 +842,7 @@ export struct VirtualKbmEditor {
   }
 
   private effectiveControlScale(control: KbmControl): number {
-    if (this.editor.selectedId === control.id && this.draftScale !== null) {
+    if (this.selectedId === control.id && this.draftScale !== null) {
       return this.draftScale;
     }
     return control.scale;
@@ -962,8 +892,8 @@ export struct VirtualKbmEditor {
   }
 
   private commitSave(): void {
-    const landscape = this.editingPortrait ? this.profile.layouts.landscape : this.editor.controls;
-    const portrait = this.editingPortrait ? this.editor.controls : this.profile.layouts.portrait;
+    const landscape = this.editingPortrait ? this.profile.layouts.landscape : this.controls;
+    const portrait = this.editingPortrait ? this.controls : this.profile.layouts.portrait;
     this.onSave(landscape, portrait, this.draftPillPos);
   }
 
@@ -979,20 +909,20 @@ export struct VirtualKbmEditor {
           Scroll() {
             Row({ space: 6 }) {
               LiquidRowPillButton({
-                text: `+ ${this.kbmStrings.addControl}`,
+                text: `+ ${Texts.kbmAddControl(this.env.isChinese)}`,
                 darkOverlay: true,
-                isEnabled: this.editor.controls.length < KBM_MAX_CONTROLS && !this.isDragging,
+                isEnabled: this.controls.length < KBM_MAX_CONTROLS && !this.isDragging,
                 onAction: (): void => {
-                  if (this.editor.controls.length < KBM_MAX_CONTROLS) {
+                  if (this.controls.length < KBM_MAX_CONTROLS) {
                     this.addMenuOpen = !this.addMenuOpen;
                     this.playFeedback(KbmControlHaptic.LIGHT);
                   }
                 },
               })
-                .opacity(this.editor.controls.length < KBM_MAX_CONTROLS ? 1 : 0.4)
+                .opacity(this.controls.length < KBM_MAX_CONTROLS ? 1 : 0.4)
 
               LiquidRowPillButton({
-                text: this.kbmStrings.testMode,
+                text: Texts.kbmTestMode(this.env.isChinese),
                 darkOverlay: true,
                 isEnabled: !this.isDragging,
                 onAction: (): void => {
@@ -1002,34 +932,34 @@ export struct VirtualKbmEditor {
               })
 
               LiquidRowPillButton({
-                text: this.kbmStrings.undo,
+                text: Texts.kbmUndo(this.env.isChinese),
                 darkOverlay: true,
-                isEnabled: this.editor.canUndo && !this.isDragging,
+                isEnabled: this.canUndo && !this.isDragging,
                 onAction: (): void => {
-                  if (this.editor.canUndo) {
+                  if (this.canUndo) {
                     this.draftScale = null;
                     this.draftTurboRate = null;
-                    this.editor = this.editor.undo();
+                    this.dispatchVkbmEdit({ kind: 'undo' });
                     this.playFeedback(KbmControlHaptic.LIGHT);
                   }
                 },
               })
-                .opacity(this.editor.canUndo ? 1 : 0.4)
+                .opacity(this.canUndo ? 1 : 0.4)
 
               LiquidRowPillButton({
-                text: kbmRedo(this.kbmStrings),
+                text: Texts.kbmRedo(this.env.isChinese),
                 darkOverlay: true,
-                isEnabled: this.editor.canRedo && !this.isDragging,
+                isEnabled: this.canRedo && !this.isDragging,
                 onAction: (): void => {
-                  if (this.editor.canRedo) {
+                  if (this.canRedo) {
                     this.draftScale = null;
                     this.draftTurboRate = null;
-                    this.editor = this.editor.redo();
+                    this.dispatchVkbmEdit({ kind: 'redo' });
                     this.playFeedback(KbmControlHaptic.LIGHT);
                   }
                 },
               })
-                .opacity(this.editor.canRedo ? 1 : 0.4)
+                .opacity(this.canRedo ? 1 : 0.4)
             }
           }
           .scrollable(ScrollDirection.Horizontal)
@@ -1038,7 +968,7 @@ export struct VirtualKbmEditor {
           .layoutWeight(1)
 
           LiquidRowPillButton({
-            text: this.kbmStrings.cancel,
+            text: Texts.commonCancel(this.env.isChinese),
             darkOverlay: true,
             isEnabled: !this.isDragging,
             onAction: (): void => {
@@ -1048,7 +978,7 @@ export struct VirtualKbmEditor {
           })
 
           LiquidRowPillButton({
-            text: this.kbmStrings.done,
+            text: Texts.kbmDone(this.env.isChinese),
             primary: true,
             darkOverlay: true,
             isEnabled: !this.isDragging,
@@ -1084,12 +1014,12 @@ export struct VirtualKbmEditor {
             CONTROL_TYPES_TO_ADD as KbmControlType[],
             (type: KbmControlType): void => {
               LiquidRowPillButton({
-                text: kbmControlTypeName(this.kbmStrings, type),
+                text: kbmControlTypeName(this.env.isChinese, type),
                 darkOverlay: true,
                 onAction: (): void => {
                   this.draftScale = null;
                   this.draftTurboRate = null;
-                  this.editor = this.editor.addControl(type);
+                  this.dispatchVkbmEdit({ kind: 'add', control: kbmKindToRust(type) });
                   this.addMenuOpen = false;
                   this.playFeedback(KbmControlHaptic.MEDIUM);
                 },
@@ -1114,14 +1044,14 @@ export struct VirtualKbmEditor {
         Text(kbmEditorControlLabel(control))
           .fontSize(kbmButtonLabelFontSizeSp(kbmEditorControlLabel(control), this.effectiveControlScale(control)))
           .fontWeight(FontWeight.Bold)
-          .fontColor(this.editor.selectedId === control.id ? '#FF111318' : '#F2FFFFFF')
+          .fontColor(this.selectedId === control.id ? '#FF111318' : '#F2FFFFFF')
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Clip })
 
         if (control.type === KbmControlType.KEY || control.type === KbmControlType.FIRE_AIM) {
-          Text(kbmControlModeName(this.kbmStrings, control))
+          Text(kbmControlModeName(this.env.isChinese, control))
             .fontSize(Math.max(7, 8 * this.effectiveControlScale(control)))
-            .fontColor(this.editor.selectedId === control.id ? '#CC111318' : '#B3FFFFFF')
+            .fontColor(this.selectedId === control.id ? '#CC111318' : '#B3FFFFFF')
         }
       }
 
@@ -1140,15 +1070,15 @@ export struct VirtualKbmEditor {
     .height(baseDiameterDp(control) * this.effectiveControlScale(control))
     .borderRadius((baseDiameterDp(control) * this.effectiveControlScale(control)) / 2)
     .backgroundColor(
-      this.editor.selectedId === control.id
+      this.selectedId === control.id
         ? '#E6FFFFFF'
         : control.type === KbmControlType.FIRE_AIM
           ? '#592B1618'
           : '#4D141720',
     )
     .border({
-      width: this.editor.selectedId === control.id ? 2.2 : 1.2,
-      color: this.editor.selectedId === control.id ? KBM_GUIDE_BLUE : '#66FFFFFF',
+      width: this.selectedId === control.id ? 2.2 : 1.2,
+      color: this.selectedId === control.id ? KBM_GUIDE_BLUE : '#66FFFFFF',
     })
     .position({
       x: this.controlDisplayX(control),
@@ -1159,7 +1089,7 @@ export struct VirtualKbmEditor {
       this.addMenuOpen = false;
       this.draftScale = null;
       this.draftTurboRate = null;
-      this.editor = this.editor.select(control.id);
+      this.dispatchVkbmEdit({ kind: 'select', id: control.id });
       this.playFeedback(KbmControlHaptic.LIGHT);
     })
     .gesture(
@@ -1168,7 +1098,7 @@ export struct VirtualKbmEditor {
           this.addMenuOpen = false;
           this.draftScale = null;
           this.draftTurboRate = null;
-          this.editor = this.editor.select(control.id);
+          this.dispatchVkbmEdit({ kind: 'select', id: control.id });
           const clamped: [number, number] = this.clampedControlPercent(control);
           this.dragControlId = control.id;
           this.dragStartPctX = clamped[0];
@@ -1182,16 +1112,20 @@ export struct VirtualKbmEditor {
           }
           const rawX: number = this.dragStartPctX + (event.offsetX / this.innerW) * 100;
           const rawY: number = this.dragStartPctY + (event.offsetY / this.innerH) * 100;
-          const radiusDp: number = (baseDiameterDp(control) * control.scale) / 2;
-          const snapped = this.editor.snap(control.id, rawX, rawY, this.innerW, this.innerH, radiusDp);
-          this.dragX = snapped.x;
-          this.dragY = snapped.y;
-          this.guideX = snapped.guideX;
-          this.guideY = snapped.guideY;
+          const snapped = this.previewSnap(control, rawX, rawY);
+          this.dragX = snapped[0];
+          this.dragY = snapped[1];
+          this.guideX = snapped[2];
+          this.guideY = snapped[3];
         })
         .onActionEnd((): void => {
           if (this.dragControlId === control.id) {
-            this.editor = this.editor.moveControl(control.id, this.dragX, this.dragY);
+            this.dispatchVkbmEdit({
+              kind: 'move',
+              id: control.id,
+              position: [this.dragX, this.dragY],
+              size_dp: [this.innerW, this.innerH],
+            });
             this.dragControlId = null;
             this.guideX = null;
             this.guideY = null;
@@ -1210,7 +1144,7 @@ export struct VirtualKbmEditor {
   @Builder
   private renderEditorUnlockPill() {
     Row({ space: 6 }) {
-      Text(this.kbmStrings.unlockCursor)
+      Text(Texts.kbmUnlockCursor(this.env.isChinese))
         .fontSize(12)
         .fontWeight(FontWeight.Medium)
         .fontColor('#FFFFFFFF')
@@ -1295,7 +1229,7 @@ export struct VirtualKbmEditor {
           Column({ space: 8 }) {
             Scroll() {
               Row({ space: 6 }) {
-                Text(`${kbmControlTypeName(this.kbmStrings, this.selectedControl!.type)} · ${kbmEditorControlLabel(this.selectedControl!)}`)
+                Text(`${kbmControlTypeName(this.env.isChinese, this.selectedControl!.type)} · ${kbmEditorControlLabel(this.selectedControl!)}`)
                   .fontSize(12)
                   .fontWeight(FontWeight.Bold)
                   .fontColor(DarkRcPalette.label)
@@ -1307,7 +1241,7 @@ export struct VirtualKbmEditor {
                   this.selectedControl!.type === KbmControlType.WHEEL
                 ) {
                   LiquidRowPillButton({
-                    text: this.selectedControl!.type === KbmControlType.WHEEL ? this.kbmStrings.propSectors : this.kbmStrings.propBind,
+                    text: this.selectedControl!.type === KbmControlType.WHEEL ? Texts.kbmPropSectors(this.env.isChinese) : Texts.kbmPropBind(this.env.isChinese),
                     primary: true,
                     darkOverlay: true,
                     onAction: (): void => {
@@ -1323,13 +1257,13 @@ export struct VirtualKbmEditor {
                   this.selectedControl!.type === KbmControlType.STICK
                 ) {
                   LiquidRowPillButton({
-                    text: kbmControlModeName(this.kbmStrings, this.selectedControl!),
+                    text: kbmControlModeName(this.env.isChinese, this.selectedControl!),
                     darkOverlay: true,
                     onAction: (): void => {
                       const target = this.selectedControl;
                       if (target !== null) {
                         this.draftTurboRate = null;
-                        this.editor = this.editor.cycleMode(target.id);
+                        this.dispatchVkbmEdit({ kind: 'cycle', id: target.id });
                         this.playFeedback(KbmControlHaptic.LIGHT);
                       }
                     },
@@ -1337,25 +1271,25 @@ export struct VirtualKbmEditor {
                 }
 
                 LiquidRowPillButton({
-                  text: this.kbmStrings.propClone,
+                  text: Texts.kbmPropClone(this.env.isChinese),
                   darkOverlay: true,
-                  isEnabled: this.editor.controls.length < KBM_MAX_CONTROLS,
+                  isEnabled: this.controls.length < KBM_MAX_CONTROLS,
                   onAction: (): void => {
                     this.draftScale = null;
                     this.draftTurboRate = null;
-                    this.editor = this.editor.cloneSelected();
+                    this.dispatchVkbmEdit({ kind: 'clone' });
                     this.playFeedback(KbmControlHaptic.LIGHT);
                   },
                 })
-                  .opacity(this.editor.controls.length < KBM_MAX_CONTROLS ? 1 : 0.4)
+                  .opacity(this.controls.length < KBM_MAX_CONTROLS ? 1 : 0.4)
 
                 LiquidRowPillButton({
-                  text: this.kbmStrings.delete,
+                  text: Texts.kbmDelete(this.env.isChinese),
                   darkOverlay: true,
                   onAction: (): void => {
                     this.draftScale = null;
                     this.draftTurboRate = null;
-                    this.editor = this.editor.deleteSelected();
+                    this.dispatchVkbmEdit({ kind: 'delete' });
                     this.playFeedback(KbmControlHaptic.MEDIUM);
                   },
                 })
@@ -1369,7 +1303,7 @@ export struct VirtualKbmEditor {
             // Per-control 4-option haptic row with control-type preview cue
             Scroll() {
               Row({ space: 6 }) {
-                Text(this.kbmStrings.editorHapticLabel)
+                Text(Texts.feedbackFbColHaptic(this.env.isChinese))
                   .fontSize(11)
                   .fontColor(DarkRcPalette.label2)
 
@@ -1377,13 +1311,16 @@ export struct VirtualKbmEditor {
                   HAPTIC_OPTIONS as KbmControlHaptic[],
                   (option: KbmControlHaptic): void => {
                     LiquidRowPillButton({
-                      text: kbmControlHapticName(this.kbmStrings, option),
+                      text: kbmControlHapticName(this.env.isChinese, option),
                       primary: this.selectedControl !== null && this.selectedControl.haptic === option,
                       darkOverlay: true,
                       onAction: (): void => {
                         const target = this.selectedControl;
                         if (target !== null) {
-                          this.editor = this.editor.setHaptic(target.id, option);
+                          this.dispatchVkbmEdit({
+                            kind: 'update',
+                            control: kbmControlToRust(target.copy({ haptic: option })),
+                          });
                           if (option !== KbmControlHaptic.OFF) {
                             this.playFeedback(option, previewCueForControl(target.type));
                           }
@@ -1402,7 +1339,7 @@ export struct VirtualKbmEditor {
 
             // Scale slider with draft state + Reset (100%) button
             Row({ space: 8 }) {
-              Text(this.kbmStrings.editorSizeLabel)
+              Text(Texts.kbmPropSize(this.env.isChinese))
                 .fontSize(11)
                 .fontColor(DarkRcPalette.label2)
 
@@ -1426,7 +1363,12 @@ export struct VirtualKbmEditor {
                     this.draftScale = val;
                   } else if (mode === SliderChangeMode.End || mode === SliderChangeMode.Click) {
                     this.draftScale = null;
-                    this.editor = this.editor.setScale(target.id, val, this.innerW, this.innerH);
+                    this.dispatchVkbmEdit({
+                      kind: 'resize',
+                      id: target.id,
+                      scale: val,
+                      size_dp: [this.innerW, this.innerH],
+                    });
                   }
                 })
 
@@ -1437,14 +1379,19 @@ export struct VirtualKbmEditor {
                 .textAlign(TextAlign.End)
 
               LiquidRowPillButton({
-                text: this.kbmStrings.editorResetLabel,
+                text: Texts.kbmEditorResetLabel(this.env.isChinese),
                 darkOverlay: true,
                 isEnabled: (this.draftScale !== null ? this.draftScale : this.selectedControl!.scale) !== 1,
                 onAction: (): void => {
                   const target = this.selectedControl;
                   if (target !== null) {
                     this.draftScale = null;
-                    this.editor = this.editor.setScale(target.id, 1, this.innerW, this.innerH);
+                    this.dispatchVkbmEdit({
+                      kind: 'resize',
+                      id: target.id,
+                      scale: 1,
+                      size_dp: [this.innerW, this.innerH],
+                    });
                     this.playFeedback(KbmControlHaptic.LIGHT);
                   }
                 },
@@ -1460,7 +1407,7 @@ export struct VirtualKbmEditor {
               this.selectedControl!.triggerMode === KbmTriggerMode.TURBO
             ) {
               Row({ space: 6 }) {
-                Text(this.kbmStrings.turboRateLabel)
+                Text(Texts.kbmTurboRateLabel(this.env.isChinese))
                   .fontSize(11)
                   .fontColor(DarkRcPalette.label2)
 
@@ -1473,7 +1420,10 @@ export struct VirtualKbmEditor {
                     if (target !== null) {
                       const cur: number = this.draftTurboRate !== null ? this.draftTurboRate : target.turboRateHz;
                       this.draftTurboRate = null;
-                      this.editor = this.editor.setTurboRate(target.id, Math.max(KBM_MIN_TURBO_RATE_HZ, cur - 1));
+                      this.dispatchVkbmEdit({
+                        kind: 'update',
+                        control: kbmControlToRust(target.copy({ turboRateHz: Math.max(KBM_MIN_TURBO_RATE_HZ, cur - 1) })),
+                      });
                       this.playFeedback(KbmControlHaptic.LIGHT);
                     }
                   },
@@ -1500,7 +1450,10 @@ export struct VirtualKbmEditor {
                       this.draftTurboRate = rounded;
                     } else if (mode === SliderChangeMode.End || mode === SliderChangeMode.Click) {
                       this.draftTurboRate = null;
-                      this.editor = this.editor.setTurboRate(target.id, rounded);
+                      this.dispatchVkbmEdit({
+                        kind: 'update',
+                        control: kbmControlToRust(target.copy({ turboRateHz: rounded })),
+                      });
                     }
                   })
 
@@ -1513,14 +1466,17 @@ export struct VirtualKbmEditor {
                     if (target !== null) {
                       const cur: number = this.draftTurboRate !== null ? this.draftTurboRate : target.turboRateHz;
                       this.draftTurboRate = null;
-                      this.editor = this.editor.setTurboRate(target.id, Math.min(KBM_MAX_TURBO_RATE_HZ, cur + 1));
+                      this.dispatchVkbmEdit({
+                        kind: 'update',
+                        control: kbmControlToRust(target.copy({ turboRateHz: Math.min(KBM_MAX_TURBO_RATE_HZ, cur + 1) })),
+                      });
                       this.playFeedback(KbmControlHaptic.LIGHT);
                     }
                   },
                 })
                   .opacity((this.draftTurboRate !== null ? this.draftTurboRate : this.selectedControl!.turboRateHz) < KBM_MAX_TURBO_RATE_HZ ? 1 : 0.4)
 
-                Text(`${this.draftTurboRate !== null ? this.draftTurboRate : this.selectedControl!.turboRateHz} ${this.kbmStrings.turboRateUnit}`)
+                Text(`${this.draftTurboRate !== null ? this.draftTurboRate : this.selectedControl!.turboRateHz} ${Texts.kbmTurboRateUnit(this.env.isChinese)}`)
                   .fontSize(11)
                   .fontColor(KBM_TURBO_AMBER)
                   .maxLines(1)
@@ -1528,7 +1484,7 @@ export struct VirtualKbmEditor {
               .width('100%')
               .alignItems(VerticalAlign.Center)
 
-              Text(this.kbmStrings.turboAntiCheatHint)
+              Text(Texts.kbmTurboAntiCheatHint(this.env.isChinese))
                 .fontSize(11)
                 .lineHeight(14)
                 .fontColor(KBM_TURBO_AMBER)
@@ -1559,7 +1515,7 @@ export struct VirtualKbmEditor {
           backdrop: this.backdrop ?? undefined,
         }) {
           Column({ space: 12 }) {
-            Text(this.kbmStrings.editorDiscardTitle)
+            Text(Texts.kbmEditorDiscardTitle(this.env.isChinese))
               .fontSize(14)
               .fontWeight(FontWeight.Bold)
               .fontColor(DarkRcPalette.label)
@@ -1568,7 +1524,7 @@ export struct VirtualKbmEditor {
             Row({ space: 8 }) {
               Blank()
               LiquidRowPillButton({
-                text: this.kbmStrings.editorKeepEditing,
+                text: Texts.kbmEditorKeepEditing(this.env.isChinese),
                 darkOverlay: true,
                 onAction: (): void => {
                   this.showDiscardModal = false;
@@ -1576,7 +1532,7 @@ export struct VirtualKbmEditor {
                 onHaptic: (): void => this.playFeedback(KbmControlHaptic.LIGHT),
               })
               LiquidRowPillButton({
-                text: this.kbmStrings.editorDiscardAction,
+                text: Texts.kbmEditorDiscardAction(this.env.isChinese),
                 primary: true,
                 darkOverlay: true,
                 onAction: (): void => {
@@ -1607,7 +1563,7 @@ export struct VirtualKbmEditor {
           isPortrait: this.editingPortrait,
           pillPos: this.draftPillPos,
           gyroActive: false,
-          engine: this.previewEngine,
+          store: this.store,
           haptics: this.haptics,
           backdrop: this.backdrop,
           isTesting: true,
@@ -1620,7 +1576,7 @@ export struct VirtualKbmEditor {
         })
 
         Row() {
-          Text(this.kbmStrings.editorTestingBadge)
+          Text(Texts.kbmEditorTestingBadge(this.env.isChinese))
             .fontSize(12)
             .fontWeight(FontWeight.Medium)
             .fontColor('#FF16181E')
@@ -1677,7 +1633,7 @@ export struct VirtualKbmEditor {
 
               // Editable controls
               ForEach(
-                this.editor.controls,
+                this.controls,
                 (control: KbmControl): void => {
                   this.renderEditableControl(control)
                 },
@@ -1698,7 +1654,7 @@ export struct VirtualKbmEditor {
             this.addMenuOpen = false;
             this.draftScale = null;
             this.draftTurboRate = null;
-            this.editor = this.editor.select(null);
+            this.dispatchVkbmEdit({ kind: 'select', id: null });
           })
           .onAreaChange((_oldArea: Area, newArea: Area): void => {
             const w: number = Number(newArea.width);
@@ -1735,14 +1691,24 @@ export struct VirtualKbmEditor {
               onApplyBinding: (binding: KbmBinding | null): void => {
                 const target = this.selectedControl;
                 if (target !== null) {
-                  this.editor = this.editor.updateBinding(target.id, binding);
+                  this.dispatchVkbmEdit({
+                    kind: 'update',
+                    control: kbmControlToRust(target.copy({ binding: binding })),
+                  });
                 }
                 this.bindingSheetOpen = false;
               },
               onApplyWheelSectors: (bindings: Array<KbmBinding | null>): void => {
                 const target = this.selectedControl;
                 if (target !== null) {
-                  this.editor = this.editor.updateWheelSectors(target.id, bindings);
+                  const sectors: KbmWheelSector[] = [];
+                  for (let i = 0; i < 6; i++) {
+                    sectors.push(new KbmWheelSector(i, i < bindings.length ? bindings[i] : null));
+                  }
+                  this.dispatchVkbmEdit({
+                    kind: 'update',
+                    control: kbmControlToRust(target.copy({ sectors: sectors })),
+                  });
                 }
                 this.bindingSheetOpen = false;
               },

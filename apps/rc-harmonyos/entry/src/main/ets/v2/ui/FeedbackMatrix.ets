@@ -1,3 +1,4 @@
+import { MobileUiStrings as Texts } from './MobileUiSpec';
 import {
   CapsuleSize,
   DEFAULT_GLASS_BLUR,
@@ -7,7 +8,6 @@ import {
   hapticLevelNext,
 } from '../model/Models';
 import { windowEnv, WindowEnvStore } from '../state/WindowEnvStore';
-import { RcStrings, stringsFor } from './AppStrings';
 import {
   HairlineDivider,
   LiquidGlassGroup,
@@ -139,16 +139,16 @@ function isDefaultFeedbackPrefs(p: FeedbackPrefs): boolean {
   );
 }
 
-function hapticLabel(s: RcStrings, level: HapticLevel): string {
+function hapticLabel(zh: boolean, level: HapticLevel): string {
   switch (level) {
     case HapticLevel.OFF:
-      return s.fbHapticOff;
+      return Texts.feedbackFbHapticOff(zh);
     case HapticLevel.LIGHT:
-      return s.fbHapticLight;
+      return Texts.feedbackFbHapticLight(zh);
     case HapticLevel.MEDIUM:
-      return s.fbHapticMedium;
+      return Texts.feedbackFbHapticMedium(zh);
     case HapticLevel.STRONG:
-      return s.fbHapticStrong;
+      return Texts.feedbackFbHapticStrong(zh);
   }
 }
 
@@ -167,14 +167,9 @@ struct FeedbackTogglePill {
     return this.darkOverlay ? DarkRcPalette : getRcPalette(this.env.isDark);
   }
 
-  @Computed
-  get strings(): RcStrings {
-    return stringsFor(this.env.effectiveLang);
-  }
-
   build() {
     Stack({ alignContent: Alignment.Center }) {
-      Text(this.isEnabled ? this.strings.fbToggleOn : this.strings.fbToggleOff)
+      Text(this.isEnabled ? Texts.feedbackFbToggleOn(this.env.isChinese) : Texts.feedbackFbToggleOff(this.env.isChinese))
         .fontSize(this.darkOverlay ? 10 : 11.5)
         .fontWeight(600)
         .fontColor(
@@ -232,18 +227,13 @@ struct HapticLevelPill {
   }
 
   @Computed
-  get strings(): RcStrings {
-    return stringsFor(this.env.effectiveLang);
-  }
-
-  @Computed
   get isActive(): boolean {
     return this.level !== HapticLevel.OFF;
   }
 
   build() {
     Stack({ alignContent: Alignment.Center }) {
-      Text(hapticLabel(this.strings, this.level))
+      Text(hapticLabel(this.env.isChinese, this.level))
         .fontSize(this.darkOverlay ? 10 : 11.5)
         .fontWeight(600)
         .fontColor(
@@ -301,11 +291,6 @@ export struct FeedbackMatrixTable {
     return this.darkOverlay ? DarkRcPalette : getRcPalette(this.env.isDark);
   }
 
-  @Computed
-  get strings(): RcStrings {
-    return stringsFor(this.env.effectiveLang);
-  }
-
   @Builder
   private buildDash(colWidth: number): void {
     Text('—')
@@ -319,24 +304,24 @@ export struct FeedbackMatrixTable {
     Column() {
       // Header row
       Row() {
-        Text(this.strings.fbColMode)
+        Text(Texts.feedbackFbColMode(this.env.isChinese))
           .fontSize(this.darkOverlay ? 11 : 12)
           .fontWeight(FontWeight.Medium)
           .fontColor(this.darkOverlay ? '#8FFFFFFF' : this.palette.label3)
           .layoutWeight(1)
-        Text(this.strings.fbColRipple)
+        Text(Texts.feedbackFbColRipple(this.env.isChinese))
           .fontSize(this.darkOverlay ? 11 : 12)
           .fontWeight(FontWeight.Medium)
           .fontColor(this.darkOverlay ? '#8FFFFFFF' : this.palette.label3)
           .textAlign(TextAlign.Center)
           .width(COL_RIPPLE_W)
-        Text(this.strings.fbColHoldRing)
+        Text(Texts.feedbackFbColHoldRing(this.env.isChinese))
           .fontSize(this.darkOverlay ? 11 : 12)
           .fontWeight(FontWeight.Medium)
           .fontColor(this.darkOverlay ? '#8FFFFFFF' : this.palette.label3)
           .textAlign(TextAlign.Center)
           .width(COL_HOLD_W)
-        Text(this.strings.fbColHaptic)
+        Text(Texts.feedbackFbColHaptic(this.env.isChinese))
           .fontSize(this.darkOverlay ? 11 : 12)
           .fontWeight(FontWeight.Medium)
           .fontColor(this.darkOverlay ? '#8FFFFFFF' : this.palette.label3)
@@ -360,7 +345,7 @@ export struct FeedbackMatrixTable {
 
       // Row 1: Trackpad
       Row() {
-        Text(this.strings.fbRowTrackpad)
+        Text(Texts.sessionFsTrackpad(this.env.isChinese))
           .fontSize(this.darkOverlay ? 12.5 : 14)
           .fontWeight(FontWeight.Medium)
           .fontColor(this.darkOverlay ? '#FAFFFFFF' : this.palette.label)
@@ -418,7 +403,7 @@ export struct FeedbackMatrixTable {
 
       // Row 2: Direct Touch
       Row() {
-        Text(this.strings.fbRowDirect)
+        Text(Texts.feedbackFbRowDirect(this.env.isChinese))
           .fontSize(this.darkOverlay ? 12.5 : 14)
           .fontWeight(FontWeight.Medium)
           .fontColor(this.darkOverlay ? '#FAFFFFFF' : this.palette.label)
@@ -476,7 +461,7 @@ export struct FeedbackMatrixTable {
 
       // Row 3: Native Touch
       Row() {
-        Text(this.strings.fbRowNative)
+        Text(Texts.feedbackFbRowNative(this.env.isChinese))
           .fontSize(this.darkOverlay ? 12.5 : 14)
           .fontWeight(FontWeight.Medium)
           .fontColor(this.darkOverlay ? '#FAFFFFFF' : this.palette.label)
@@ -514,7 +499,7 @@ export struct FeedbackMatrixTable {
 
       // Row 4: Keys & Wheel
       Row() {
-        Text(this.strings.fbRowKeysWheel)
+        Text(Texts.feedbackFbRowKeysWheel(this.env.isChinese))
           .fontSize(this.darkOverlay ? 12.5 : 14)
           .fontWeight(FontWeight.Medium)
           .fontColor(this.darkOverlay ? '#FAFFFFFF' : this.palette.label)
@@ -552,7 +537,7 @@ export struct FeedbackMatrixTable {
 
       // Row 5: UI Controls
       Row() {
-        Text(this.strings.fbRowUi)
+        Text(Texts.feedbackFbRowUi(this.env.isChinese))
           .fontSize(this.darkOverlay ? 12.5 : 14)
           .fontWeight(FontWeight.Medium)
           .fontColor(this.darkOverlay ? '#FAFFFFFF' : this.palette.label)
@@ -663,15 +648,10 @@ export struct FeedbackWheelToggles {
 
   private env: WindowEnvStore = windowEnv;
 
-  @Computed
-  get strings(): RcStrings {
-    return stringsFor(this.env.effectiveLang);
-  }
-
   build() {
     Column() {
       if (this.darkOverlay) {
-        Text(this.strings.isEn ? 'Helpers & Auto Keyboard' : '辅助控件与自动键盘')
+        Text(!this.env.isChinese ? 'Helpers & Auto Keyboard' : '辅助控件与自动键盘')
           .fontSize(11)
           .fontWeight(600)
           .fontColor('#C2FFFFFF')
@@ -679,8 +659,8 @@ export struct FeedbackWheelToggles {
           .padding({ bottom: 2 })
       }
       FeedbackSwitchRow({
-        title: this.strings.fbScrollWheelTitle,
-        subtitle: this.strings.fbScrollWheelSubtitle,
+        title: Texts.feedbackFbScrollWheelTitle(this.env.isChinese),
+        subtitle: Texts.feedbackFbScrollWheelSubtitle(this.env.isChinese),
         checked: this.prefs.showScrollWheel,
         darkOverlay: this.darkOverlay,
         onToggle: (next: boolean) => {
@@ -694,8 +674,8 @@ export struct FeedbackWheelToggles {
         darkOverlay: this.darkOverlay,
       })
       FeedbackSwitchRow({
-        title: this.strings.fbPanWheelTitle,
-        subtitle: this.strings.fbPanWheelSubtitle,
+        title: Texts.feedbackFbPanWheelTitle(this.env.isChinese),
+        subtitle: Texts.feedbackFbPanWheelSubtitle(this.env.isChinese),
         checked: this.prefs.showPanWheel,
         darkOverlay: this.darkOverlay,
         onToggle: (next: boolean) => {
@@ -709,8 +689,8 @@ export struct FeedbackWheelToggles {
         darkOverlay: this.darkOverlay,
       })
       FeedbackSwitchRow({
-        title: this.strings.fbThreeFingerAutoImeTitle,
-        subtitle: this.strings.fbThreeFingerAutoImeSubtitle,
+        title: Texts.feedbackFbThreeFingerAutoImeTitle(this.env.isChinese),
+        subtitle: Texts.feedbackFbThreeFingerAutoImeSubtitle(this.env.isChinese),
         checked: this.prefs.threeFingerAutoIme,
         darkOverlay: this.darkOverlay,
         onToggle: (next: boolean) => {
@@ -724,8 +704,8 @@ export struct FeedbackWheelToggles {
         darkOverlay: this.darkOverlay,
       })
       FeedbackSwitchRow({
-        title: this.strings.fbTapTextAutoImeTitle,
-        subtitle: this.strings.fbTapTextAutoImeSubtitle,
+        title: Texts.feedbackFbTapTextAutoImeTitle(this.env.isChinese),
+        subtitle: Texts.feedbackFbTapTextAutoImeSubtitle(this.env.isChinese),
         checked: this.prefs.tapTextAutoIme,
         darkOverlay: this.darkOverlay,
         onToggle: (next: boolean) => {
@@ -752,15 +732,10 @@ export struct FeedbackAppearanceSection {
     return this.darkOverlay ? DarkRcPalette : getRcPalette(this.env.isDark);
   }
 
-  @Computed
-  get strings(): RcStrings {
-    return stringsFor(this.env.effectiveLang);
-  }
-
   build() {
     Column() {
       Row() {
-        Text(this.strings.fbAppearanceTitle)
+        Text(Texts.feedbackFbAppearanceCardTitle(this.env.isChinese))
           .fontSize(this.darkOverlay ? 11 : 12)
           .fontWeight(600)
           .fontColor(this.darkOverlay ? '#C2FFFFFF' : this.palette.label2)
@@ -792,7 +767,7 @@ export struct FeedbackAppearanceSection {
         darkOverlay: this.darkOverlay,
       })
       FeedbackPercentSliderRow({
-        title: this.strings.fbGlassTranslucencyTitle,
+        title: Texts.settingsGlassTranslucencyTitle(this.env.isChinese),
         value: this.prefs.glassTranslucency,
         darkOverlay: this.darkOverlay,
         onPreviewValue: (next: number) => {
@@ -806,7 +781,7 @@ export struct FeedbackAppearanceSection {
         HairlineDivider({ insetStart: 14, insetEnd: 14, darkOverlay: false })
       }
       FeedbackPercentSliderRow({
-        title: this.strings.fbGlassBlurTitle,
+        title: Texts.settingsGlassBlurTitle(this.env.isChinese),
         value: this.prefs.glassBlur,
         darkOverlay: this.darkOverlay,
         onPreviewValue: (next: number) => {
@@ -833,11 +808,6 @@ struct FeedbackCapsuleSizeRow {
   @Computed
   get palette(): RcPalette {
     return this.darkOverlay ? DarkRcPalette : getRcPalette(this.env.isDark);
-  }
-
-  @Computed
-  get strings(): RcStrings {
-    return stringsFor(this.env.effectiveLang);
   }
 
   @Builder
@@ -868,7 +838,7 @@ struct FeedbackCapsuleSizeRow {
 
   build() {
     Row({ space: 10 }) {
-      Text(this.strings.fbCapsuleSizeTitle)
+      Text(Texts.feedbackFbCapsuleSizeShort(this.env.isChinese))
         .fontSize(this.darkOverlay ? 12 : 14)
         .lineHeight(this.darkOverlay ? 15 : 18)
         .fontWeight(FontWeight.Medium)
@@ -878,9 +848,9 @@ struct FeedbackCapsuleSizeRow {
         .layoutWeight(1)
 
       Row({ space: 2 }) {
-        this.buildSegment(CapsuleSize.SMALL, this.strings.fbCapsuleSizeSmall)
-        this.buildSegment(CapsuleSize.MEDIUM, this.strings.fbCapsuleSizeMedium)
-        this.buildSegment(CapsuleSize.LARGE, this.strings.fbCapsuleSizeLarge)
+        this.buildSegment(CapsuleSize.SMALL, Texts.feedbackFbCapsuleSizeSmall(this.env.isChinese))
+        this.buildSegment(CapsuleSize.MEDIUM, Texts.feedbackFbCapsuleSizeMedium(this.env.isChinese))
+        this.buildSegment(CapsuleSize.LARGE, Texts.feedbackFbCapsuleSizeLarge(this.env.isChinese))
       }
       .width(114)
       .height(28)
@@ -1060,11 +1030,6 @@ export struct FeedbackMatrixFooter {
   }
 
   @Computed
-  get strings(): RcStrings {
-    return stringsFor(this.env.effectiveLang);
-  }
-
-  @Computed
   get isModified(): boolean {
     return !isDefaultFeedbackPrefs(this.prefs);
   }
@@ -1073,7 +1038,7 @@ export struct FeedbackMatrixFooter {
     Column({ space: 8 }) {
       if (this.prefs.hasHoldCueWarning()) {
         Row() {
-          Text(this.strings.fbHoldCueWarning)
+          Text(Texts.feedbackFbHoldCueWarning(this.env.isChinese))
             .fontSize(12)
             .fontColor(this.palette.warnText)
             .lineHeight(17)
@@ -1086,7 +1051,7 @@ export struct FeedbackMatrixFooter {
       }
 
       Row({ space: 10 }) {
-        Text(this.strings.fbNativeNote)
+        Text(Texts.feedbackFbNativeNote(this.env.isChinese))
           .fontSize(12)
           .fontColor(this.palette.label3)
           .lineHeight(17)
@@ -1094,7 +1059,7 @@ export struct FeedbackMatrixFooter {
 
         if (this.showReset && this.isModified) {
           LiquidRowPillButton({
-            text: this.strings.fbResetDefault,
+            text: Texts.feedbackFbResetDefault(this.env.isChinese),
             pillStyle: PillButtonStyle.Secondary,
             darkOverlay: this.darkOverlay,
             onAction: () => {
@@ -1123,11 +1088,6 @@ export struct FeedbackMatrix {
 
   private env: WindowEnvStore = windowEnv;
 
-  @Computed
-  get strings(): RcStrings {
-    return stringsFor(this.env.effectiveLang);
-  }
-
   @Builder
   private buildDarkLeftCard(): void {
     L2GlassCard({ contentSpacing: 8 }) {
@@ -1141,7 +1101,7 @@ export struct FeedbackMatrix {
 
       if (this.prefs.hasHoldCueWarning()) {
         Row() {
-          Text(this.strings.fbHoldCueWarning)
+          Text(Texts.feedbackFbHoldCueWarning(this.env.isChinese))
             .fontSize(10.5)
             .lineHeight(14)
             .fontWeight(FontWeight.Medium)

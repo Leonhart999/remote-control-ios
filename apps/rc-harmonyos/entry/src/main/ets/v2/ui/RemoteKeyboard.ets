@@ -1,4 +1,5 @@
 import { window } from '@kit.ArkUI';
+import { RcNative } from '../nativebridge/RcNative';
 import { KeyCode } from '@kit.InputKit';
 import { harmonyKeyCodeToGamepad } from '../input/GamepadController';
 import {
@@ -9,7 +10,18 @@ import {
   InputDevices,
   MORPH_DRAFT_SENTINEL,
   Scan,
-} from './RemoteKeyboardLogic';
+  ViewportRect,
+} from './KeyboardCatalog';
+
+interface OcclusionRequest {
+  op: string;
+  keyboard: ViewportRect;
+  bounds: ViewportRect;
+}
+
+interface OcclusionResult {
+  bottom: number;
+}
 
 const FOCUS_REASSERT_DELAY_MS: number = 80;
 const IME_ENTER_DEBOUNCE_MS: number = 70;
@@ -172,14 +184,12 @@ export struct RemoteDirectImeSink {
   @Param active: boolean = false;
   @Param suspendDirectIme: boolean = false;
   @Param hasHardwareKeyboard: boolean = false;
-  @Param modifierActive: boolean = false;
   @Param showToken: number = 0;
   @Param inputId: string = DEFAULT_DIRECT_IME_INPUT_ID;
   @Param hostWindow: window.Window | undefined = undefined;
 
   @Event onCommitText: (text: string, withEnter: boolean) => void = () => {};
   @Event onKey: (scan: number) => void = () => {};
-  @Event onModifierChordText: (text: string) => void = () => {};
   @Event onFocused: () => void = () => {};
   @Event onBlurred: () => void = () => {};
   @Event onImeHeightChange: (heightVp: number) => void = () => {};
@@ -197,23 +207,28 @@ export struct RemoteDirectImeSink {
   private refocusTimer: number = -1;
   private lastKeyboardHeightVp: number = 0;
   private lastImeEnterMs: number = 0;
-  private composing: boolean = false;
   private isDisposed: boolean = false;
 
   private readonly keyboardHeightListener = (heightPx: number): void => {
-    let heightVp: number = 0;
+    let bottomVp: number = 0;
     if (heightPx > 0) {
-      try {
-        heightVp = Math.max(0, this.getUIContext().px2vp(heightPx));
-      } catch {
-        heightVp = Math.max(0, heightPx / 3);
-      }
+      if (this.boundWindow === undefined) return;
+      const keyboard = this.boundWindow.getWindowAvoidArea(window.AvoidAreaType.TYPE_KEYBOARD).bottomRect;
+      const bounds = this.boundWindow.getWindowProperties().windowRect;
+      const req: OcclusionRequest = {
+        op: 'bottom_occlusion',
+        keyboard: { left: keyboard.left, top: keyboard.top, right: keyboard.left + keyboard.width,
+          bottom: keyboard.top + keyboard.height },
+        bounds: { left: 0, top: 0, right: bounds.width, bottom: bounds.height },
+      };
+      const result = JSON.parse(RcNative.dispatchJson(JSON.stringify(req))) as OcclusionResult;
+      bottomVp = this.getUIContext().px2vp(result.bottom);
     }
     const prevHeight: number = this.lastKeyboardHeightVp;
-    this.lastKeyboardHeightVp = heightVp;
-    this.onImeHeightChange(heightVp);
+    this.lastKeyboardHeightVp = heightPx > 0 ? this.getUIContext().px2vp(heightPx) : 0;
+    this.onImeHeightChange(bottomVp);
 
-    if (prevHeight > 0 && heightVp <= 0 && !this.hasHardwareKeyboard) {
+    if (prevHeight > 0 && heightPx <= 0 && !this.hasHardwareKeyboard) {
       this.onImeHiddenByUser();
     }
   };
@@ -381,7 +396,6 @@ export struct RemoteDirectImeSink {
   }
 
   private resetToSentinel(force: boolean): void {
-    this.composing = false;
     if (force || this.buffer !== MORPH_DRAFT_SENTINEL) {
       this.suppressResetChange = true;
       this.buffer = MORPH_DRAFT_SENTINEL;
@@ -397,17 +411,6 @@ export struct RemoteDirectImeSink {
       return raw.substring(0, raw.length - MORPH_DRAFT_SENTINEL.length);
     }
     return raw.split(MORPH_DRAFT_SENTINEL).join('');
-  }
-
-  private commitDelta(delta: string): void {
-    if (delta.length === 0) {
-      return;
-    }
-    if (this.modifierActive) {
-      this.onModifierChordText(delta);
-    } else {
-      this.onCommitText(delta, false);
-    }
   }
 
   private submitEnter(): void {
@@ -438,22 +441,7 @@ export struct RemoteDirectImeSink {
       }
     }
 
-    // Hold off committing while Chinese IME composition (Pinyin / Wubi / Cangjie) is active,
-    // except single-char ASCII modifier chords (e.g. Ctrl+C) emitted as composing/preview text.
-    this.composing = previewText !== undefined && previewText.value.length > 0;
-    if (this.composing) {
-      if (
-        this.effectivelyActive &&
-        this.modifierActive &&
-        previewText !== undefined &&
-        previewText.value.length === 1 &&
-        previewText.value.charCodeAt(0) < 128
-      ) {
-        this.buffer = value;
-        this.onModifierChordText(previewText.value);
-        this.resetToSentinel(true);
-        return;
-      }
+    if (previewText !== undefined && previewText.value.length > 0) {
       this.buffer = value;
       return;
     }
@@ -481,7 +469,7 @@ export struct RemoteDirectImeSink {
 
     const delta: string = this.stripSentinel(value);
     if (delta.length > 0) {
-      this.commitDelta(delta);
+      this.onCommitText(delta, false);
     }
     this.resetToSentinel(true);
   }

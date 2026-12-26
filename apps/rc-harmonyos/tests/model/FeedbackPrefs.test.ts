@@ -15,13 +15,13 @@ describe('model/FeedbackPrefsTest', () => {
     const prefs = new FeedbackPrefs();
     assert.equal(prefs.trackpadRipple, true);
     assert.equal(prefs.trackpadHoldRing, true);
-    assert.equal(prefs.trackpadHaptic, HapticLevel.MEDIUM);
+    assert.equal(prefs.trackpadHaptic, HapticLevel.LIGHT);
     assert.equal(prefs.directRipple, true);
     assert.equal(prefs.directHoldRing, true);
-    assert.equal(prefs.directHaptic, HapticLevel.MEDIUM);
-    assert.equal(prefs.nativeTouchHaptic, HapticLevel.MEDIUM);
-    assert.equal(prefs.keyboardWheelHaptic, HapticLevel.MEDIUM);
-    assert.equal(prefs.uiHaptic, HapticLevel.MEDIUM);
+    assert.equal(prefs.directHaptic, HapticLevel.LIGHT);
+    assert.equal(prefs.nativeTouchHaptic, HapticLevel.LIGHT);
+    assert.equal(prefs.keyboardWheelHaptic, HapticLevel.LIGHT);
+    assert.equal(prefs.uiHaptic, HapticLevel.LIGHT);
     assert.equal(prefs.showScrollWheel, true);
     assert.equal(prefs.showPanWheel, true);
     assert.equal(prefs.threeFingerAutoIme, true);
@@ -46,8 +46,8 @@ describe('model/FeedbackPrefsTest', () => {
     assert.equal(hapticLevelFromPref('light'), HapticLevel.LIGHT);
     assert.equal(hapticLevelFromPref('medium'), HapticLevel.MEDIUM);
     assert.equal(hapticLevelFromPref('strong'), HapticLevel.STRONG);
-    assert.equal(hapticLevelFromPref(null), HapticLevel.MEDIUM);
-    assert.equal(hapticLevelFromPref('unexpected'), HapticLevel.MEDIUM);
+    assert.equal(hapticLevelFromPref(null), HapticLevel.LIGHT);
+    assert.equal(hapticLevelFromPref('unexpected'), HapticLevel.LIGHT);
   });
 
   it('model/FeedbackPrefsTest.prefMapRoundTripsAllFields', () => {

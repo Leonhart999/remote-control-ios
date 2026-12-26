@@ -11,11 +11,11 @@ import {
   parseMorphOrder,
   parseWindowsMorphOrder,
   serializeMorphCustomKeys,
-} from './RemoteKeyboardLogic';
-import type { CustomKeyChoice, MorphShortcutDef, PcKeyDef } from './RemoteKeyboardLogic';
+} from './KeyboardCatalog';
+import type { CustomKeyChoice, MorphShortcutDef, PcKeyDef } from './KeyboardCatalog';
 
 /*
- * Keys for a Mac host (`RcUiState.hostMac`). The wire still carries PC set-1 scans; the Mac host maps
+ * Keys for a Mac host (`RcAppStore.hostMac`). The wire still carries PC set-1 scans; the Mac host maps
  * them by function: Ctrl -> ⌘ Command, Win -> ⌃ Control, Alt -> ⌥ Option, Backspace -> delete ⌫,
  * Delete -> forward delete ⌦. So ⌘C is sent as Ctrl+C and ⌃↑ as Win+Up.
  * Everything for a Windows host stays in RemoteKeyboardLogic.ts.

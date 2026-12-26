@@ -201,14 +201,13 @@ export function registerGlassTranslucencyProvider(provider: () => number): void 
  * HarmonyOS RenderService applies a much heavier Gaussian blur per unit radius
  * than Android's RenderEffect, so calibrate by 0.30 to match Android's visual clarity.
  */
-const OHOS_BLUR_CALIBRATION: number = 0.30;
 
 export function scaleGlassBlurRadius(baseRadius: number, blur: number): number {
   const b: number = Math.max(0, Math.min(100, Math.round(blur)));
   if (b === 0) {
     return 0;
   }
-  const scaled: number = baseRadius * OHOS_BLUR_CALIBRATION * (b / GLASS_SCALE_BASELINE);
+  const scaled: number = baseRadius * MobileUiTokens.blurCalibration * (b / GLASS_SCALE_BASELINE);
   return Math.round(scaled * 10) / 10;
 }
 
@@ -513,13 +512,13 @@ export interface RcRadiusTokens {
 }
 
 export const RcRadii: RcRadiusTokens = {
-  card: 22,
+  card: MobileUiTokens.radii.card,
   floatingGlass: 20,
-  sheet: 30,
-  button: 15,
+  sheet: MobileUiTokens.radii.sheet,
+  button: MobileUiTokens.radii.button,
   tile: 11,
   chip: 10,
-  pill: 999,
+  pill: MobileUiTokens.radii.pill,
 };
 
 /** FloatingGlass fill gradients matching Android translucent dark obsidian (`0x5C..0x73`). */
@@ -562,51 +561,6 @@ export const LIGHT_GLASS_RIM_STOPS: Array<[number, string]> = [
   [0.65, '#26FFFFFF'],
   [1.0, '#D1FFFFFF'],
 ];
-
-/** macOS 26 Tahoe Air Liquid Glass + Liquid Lens tokens (ultra-clear low-haze glass, zero dots). */
-export const AIR_DARK_GLASS_FILL: Array<[string, number]> = [
-  ['#24FFFFFF', 0.0],
-  ['#3D181C26', 0.48],
-  ['#5210141E', 1.0],
-];
-
-export const AIR_LIGHT_GLASS_FILL: Array<[string, number]> = [
-  ['#8AFFFFFF', 0.0],
-  ['#61F4F7FC', 0.48],
-  ['#7AEBF0F8', 1.0],
-];
-
-export const AIR_DARK_SHEEN_STOPS: Array<[string, number]> = [
-  ['#38FFFFFF', 0.0],
-  ['#12FFFFFF', 0.28],
-  ['#00FFFFFF', 0.56],
-  ['#18FFFFFF', 1.0],
-];
-
-export const AIR_LIGHT_SHEEN_STOPS: Array<[string, number]> = [
-  ['#8CFFFFFF', 0.0],
-  ['#1AFFFFFF', 0.34],
-  ['#00FFFFFF', 0.62],
-  ['#2EFFFFFF', 1.0],
-];
-
-export const LIQUID_LENS_DARK_FILL: Array<[string, number]> = [
-  ['#42FFFFFF', 0.0],
-  ['#334DA3FF', 0.48],
-  ['#2E5AC8FA', 1.0],
-];
-
-export const LIQUID_LENS_LIGHT_FILL: Array<[string, number]> = [
-  ['#DBFFFFFF', 0.0],
-  ['#ADF2F7FF', 1.0],
-];
-
-export const LIQUID_LENS_DARK_RIM: string = '#99FFFFFF';
-export const LIQUID_LENS_LIGHT_RIM: string = '#FFFFFFFF';
-export const LIQUID_LENS_ACCENT_DARK: string = '#5AC8FA';
-export const LIQUID_LENS_ACCENT_LIGHT: string = '#007AFF';
-export const LIQUID_LENS_INACTIVE_DARK: string = '#8FFFFFFF';
-export const LIQUID_LENS_INACTIVE_LIGHT: string = '#8A0F172A';
 
 /** Ambient wallpaper vertical gradient stops matching Android `Theme.kt:212-258`. */
 export function getAmbientWallpaperStops(isDark: boolean): Array<[string, number]> {

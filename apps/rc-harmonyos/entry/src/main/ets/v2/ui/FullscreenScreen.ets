@@ -1,3 +1,4 @@
+import { MobileUiStrings as Texts } from './MobileUiSpec';
 import { common } from '@kit.AbilityKit';
 import { display, FrameCallback, KeyboardAvoidMode, window } from '@kit.ArkUI';
 import { deviceInfo, pasteboard } from '@kit.BasicServicesKit';
@@ -28,9 +29,7 @@ import {
   VirtualGamepadLayoutStore,
   VirtualGamepadPrefsStorage,
 } from '../input/VirtualGamepadLayout';
-import { DefaultKbmGestureEngine, KbmHapticCue } from '../input/VirtualKbmEngine';
 import { VirtualKbmGyroController } from '../input/VirtualKbmGyroController';
-import { GyroRotation } from '../input/VirtualKbmGyroMath';
 import { VirtualKbmHapticsPlayer } from '../input/VirtualKbmHaptics';
 import {
   KbmBlankTapMode,
@@ -38,19 +37,26 @@ import {
   KbmControl,
   KbmControlHaptic,
   KbmGyroMode,
+  KbmHapticCue,
   KbmImportResult,
-  KbmInputSink,
+  KbmOverlaySnapshot,
   KbmPillPos,
   KbmProfile,
-  KbmTimerScheduler,
-  KbmViewport,
 } from '../input/VirtualKbmModels';
 import { VirtualKbmTemplates } from '../input/VirtualKbmStore';
 import { getPrefsStoreSync } from '../state/AppPrefs';
 import { hostCursorStore, HostCursorStore } from '../state/HostCursorStore';
-import { rcAppStore, RcAppStore } from '../state/RcAppStore';
+import {
+  AutoImeEvent,
+  RC_IME_BACKSPACE,
+  RC_IME_ENTER,
+  RC_IME_FINALIZE,
+  RC_IME_SEND_DRAFT,
+  RC_IME_SEND_DRAFT_ENTER,
+  rcAppStore,
+  RcAppStore,
+} from '../state/RcAppStore';
 import { windowEnv, WindowEnvStore } from '../state/WindowEnvStore';
-import { RcStrings, stringsFor } from './AppStrings';
 import {
   clampPanOffset,
   computeVideoRect,
@@ -60,7 +66,6 @@ import {
   offscreenCursorCenter,
   Offset,
 } from './CoordinateMapping';
-import { AutoIme, AutoImeOwner } from './AutoIme';
 import { CursorOverlay } from './CursorOverlay';
 import { FloatingGlass, LiquidRowPillButton, LiquidSheetButton, PillButtonStyle, RcSwitch } from './DesignSystem';
 import { ControlCenterPage, FullscreenControlCenter } from './FullscreenControlCenter';
@@ -80,39 +85,38 @@ import {
 } from './FullscreenOverlays';
 import { CapsuleLayoutStore, FullscreenToolbar } from './FullscreenToolbar';
 import { createGlassBackdrop, GlassBackdrop } from './GlassBackdrop';
-import { imeViewportShift, ViewportPoint, ViewportRect } from './ImeViewportShift';
 import { RemoteKeyBar } from './KeyBar';
 import { MacScan, morphKeySet, MorphKeySet, MorphKeyValueStore } from './MacHostKeys';
 import { MorphKeyboardBar, MorphRect } from './MorphKeyBar';
 import { MotionParams } from './Motion';
 import {
   FullscreenGestureTutorialOverlay,
-  MorphKeyboardTutorialOverlay,
+  TipsTutorialOverlay,
   OnboardingModule,
   OnboardingStore,
-  VirtualGamepadTutorialOverlay,
 } from './OnboardingGuide';
 import { dispatchDesktopKey, harmonyKeyCodeToScan, RemoteDirectImeSink } from './RemoteKeyboard';
 import {
+  charToScan,
   clampMorphWidthPct,
   DEFAULT_MORPH_WIDTH_PCT,
   hasTypingKeyboard,
   InputDeviceCaps,
   InputDevices,
-  KbTab,
   KeyBarModState,
   macPhysicalScan,
   MetaKeyCapture,
-  ModifierStateMachine,
+  MODIFIER_LOCK_WINDOW_MS,
   MORPH_DRAFT_SENTINEL,
   MORPH_PREFS_NAME,
   MorphImeMode,
   MorphShortcutDef,
   Scan,
+  ViewportPoint,
+  ViewportRect,
   WINDOWS_MORPH_KEY_WIDTH_PCT,
-} from './RemoteKeyboardLogic';
+} from './KeyboardCatalog';
 import { DarkRcPalette, RcRadii } from './Theme';
-import { imeDismissDelayMs, ThreeFingerKeyboardAction } from './ThreeFingerKeyboardLogic';
 import { ActiveMotorOwner, VirtualGamepadHaptics } from './TouchHaptics';
 import { VideoSurface } from './VideoSurface';
 import { GamepadDriverBanner, VirtualGamepadOverlay } from './VirtualGamepadOverlay';
@@ -259,51 +263,35 @@ class PreferencesGamepadStorage implements VirtualGamepadPrefsStorage {
   }
 }
 
-class TimerBackedKbmScheduler implements KbmTimerScheduler {
-  private readonly timers: Map<string, number> = new Map<string, number>();
-  private readonly intervals: Map<string, number> = new Map<string, number>();
+interface ModifierStatesJson {
+  ctrl?: string;
+  alt?: string;
+  shift?: string;
+  meta?: string;
+}
 
-  scheduleOnce(key: string, delayMs: number, action: () => void): void {
-    this.cancel(key);
-    const id = setTimeout((): void => {
-      this.timers.delete(key);
-      action();
-    }, Math.max(0, Math.round(delayMs)));
-    this.timers.set(key, id);
-  }
+interface ModifierAction {
+  kind: string;
+  key?: string;
+  gesture?: number;
+  cancelled?: boolean;
+  consume_one_shots?: boolean;
+}
 
-  scheduleRepeat(key: string, initialDelayMs: number, periodMs: number, action: () => void): void {
-    this.cancel(key);
-    const firstId = setTimeout((): void => {
-      this.timers.delete(key);
-      action();
-      const repeatId = setInterval((): void => {
-        action();
-      }, Math.max(16, Math.round(periodMs)));
-      this.intervals.set(key, repeatId);
-    }, Math.max(0, Math.round(initialDelayMs)));
-    this.timers.set(key, firstId);
-  }
+interface ModifierRpcResp {
+  ok?: boolean;
+  gesture?: number;
+  edges?: Array<[string, boolean]>;
+  states?: ModifierStatesJson;
+}
 
-  cancel(key: string): void {
-    const tid = this.timers.get(key);
-    if (tid !== undefined) {
-      clearTimeout(tid);
-      this.timers.delete(key);
-    }
-    const iid = this.intervals.get(key);
-    if (iid !== undefined) {
-      clearInterval(iid);
-      this.intervals.delete(key);
-    }
-  }
+interface ImeTransitionResp {
+  ok?: boolean;
+  generation?: number;
+}
 
-  cancelAll(): void {
-    this.timers.forEach((id: number): void => clearTimeout(id));
-    this.intervals.forEach((id: number): void => clearInterval(id));
-    this.timers.clear();
-    this.intervals.clear();
-  }
+interface ImeLiftResp {
+  lift?: number;
 }
 
 class DesktopFocusFrame extends FrameCallback {
@@ -379,9 +367,9 @@ export struct FullscreenScreen {
   @Local private trackpadMoved: boolean = false;
 
   // Toolbar, Control Center, Keyboard & IME state
-  @Local private menuExpanded: boolean = false;
+  @Computed get menuExpanded(): boolean { return this.store.controlPage !== null; }
   @Local private lockBannerDismissed: boolean = false;
-  @Local private controlCenterPage: ControlCenterPage = ControlCenterPage.Root;
+  @Computed get controlCenterPage(): ControlCenterPage { return (this.store.controlPage ?? 'root') as ControlCenterPage; }
   @Local private capsuleDimTrigger: number = 0;
   @Local private edgeAutoHide: boolean = true;
   @Local private wheelOffsetX: number = 0;
@@ -406,7 +394,6 @@ export struct FullscreenScreen {
   @Local private morphMeasuredH: number = 44;
   @Local private morphWidthPreviewActive: boolean = false;
   @Local private modStates: Map<number, KeyBarModState> = new Map<number, KeyBarModState>();
-  @Local private activeKbTab: KbTab | undefined = undefined;
 
   // Virtual Gamepad & Virtual KBM state
   @Local private gamepadLayout: VirtualGamepadLayoutConfig = VirtualGamepadLayoutConfig.defaultLandscape();
@@ -418,6 +405,7 @@ export struct FullscreenScreen {
   @Local private unlockSaveSecret: boolean = false;
   @Local private kbmGyroActive: boolean = false;
   @Local private kbmCursorUnlocked: boolean = false;
+  @Local private kbmLiveSnapshot: KbmOverlaySnapshot = new KbmOverlaySnapshot();
 
   // Game mouse capture reactive state
   @Local private pendingManualMouseCapture: boolean = false;
@@ -434,7 +422,14 @@ export struct FullscreenScreen {
   private readonly gesturesController: FullscreenGesturesController = new FullscreenGesturesController();
   private mounted: boolean = false;
   private focusPending: boolean = false;
-  private readonly autoIme: AutoIme = new AutoIme();
+  private autoImeAnchor: Offset | null = null;
+  private autoImeOpenedBar: boolean = false;
+  private imeGeneration: number = 0;
+  private nativeImeSequence: number = 0;
+  private lastModSetupToken: number = -1;
+  private lastModSetupHostMac: boolean = false;
+  private readonly heldPcKeys: Set<number> = new Set<number>();
+  private pcKeyGestureGen: number = 0;
   /** Without the interception permission the system keeps Meta shortcuts, so Ctrl stays Command on a Mac host. */
   private readonly canInterceptKeys: boolean = this.store.canInterceptKeys();
   private readonly metaCapture: MetaKeyCapture =
@@ -444,21 +439,15 @@ export struct FullscreenScreen {
   /** The keyboard whose keys were sent last. Diverted keys carry no device, but follow a Meta that does. */
   private keyboardId: number = -1;
   private readonly hapticsPlayer: VirtualKbmHapticsPlayer = new VirtualKbmHapticsPlayer();
-  private readonly kbmScheduler: TimerBackedKbmScheduler = new TimerBackedKbmScheduler();
   private readonly claimedGamepadTouchIds: Set<number> = new Set<number>();
-  private readonly claimedKbmTouchIds: Set<number> = new Set<number>();
-  private kbmEngine: DefaultKbmGestureEngine | null = null;
   private kbmGyro: VirtualKbmGyroController | null = null;
   private gameMouse: GameMouseCapture | null = null;
-  private readonly modMachineStates: Map<number, KeyBarModState> = new Map<number, KeyBarModState>();
-  private modMachine: ModifierStateMachine | null = null;
   private kbmEditorOpenedPortrait: boolean = false;
   private morphPrefsStore: PreferencesMorphStore | null = null;
   private gamepadPrefsStorage: PreferencesGamepadStorage | null = null;
   private userAdjustedViewport: boolean = false;
-  private autoFocusedHwnd: number = 0;
   private lastAutoFocusMonitor: number = -1;
-  private lastAutoFocusHwnd: number = -1;
+  private lastAutoFocusHwnd: string = '';
   private lastDirectLiftAnchor: Offset | null = null;
   private gameMouseArmedOnMenuOpen: boolean = false;
   private gameMouseNoticeShown: boolean = false;
@@ -483,7 +472,6 @@ export struct FullscreenScreen {
   private wheelDragStartOffX: number = 0;
   private wheelDragStartOffY: number = 0;
   private nextRippleId: number = 1;
-  private nextImeSeq: number = 1;
   private imeSwitchSuppressUntilMs: number = 0;
   private lastMorphHostMac: boolean = false;
   private lastGamepadCompact: boolean | null = null;
@@ -499,11 +487,6 @@ export struct FullscreenScreen {
   @Computed
   get activeBackdrop(): GlassBackdrop {
     return this.backdrop !== undefined ? this.backdrop : this.fallbackBackdrop;
-  }
-
-  @Computed
-  get strings(): RcStrings {
-    return stringsFor(this.env.effectiveLang);
   }
 
   @Computed
@@ -567,8 +550,12 @@ export struct FullscreenScreen {
 
   @Computed
   get desktopOwnsKeys(): boolean {
-    return this.store.layer === AppLayer.Fullscreen && this.env.pageVisible && this.isConnected &&
-      !this.isSheetCoveringDesktop && !this.isImeActive;
+    return this.desktopInteractive && !this.isImeActive;
+  }
+
+  @Computed
+  get desktopInteractive(): boolean {
+    return this.store.canSendSessionInput && !this.isSheetCoveringDesktop;
   }
 
   @Computed
@@ -738,37 +725,36 @@ export struct FullscreenScreen {
 
   @Monitor('store.remoteRelativeMouse')
   onRemoteRelativeMouseChanged(): void {
-    if (this.kbmEngine !== null) {
-      this.kbmEngine.onRemoteRelativeMouse(this.store.remoteRelativeMouse);
-      this.kbmCursorUnlocked = this.kbmEngine.getSnapshot().effectiveCursorUnlocked;
-    }
+    this.gesturesController.setKbmRemoteRelative(this.store.remoteRelativeMouse);
     this.syncGameMouseLifecycle();
   }
 
-  @Monitor('env.pageVisible')
-  onPageVisibleChanged(): void {
-    if (!this.env.pageVisible) {
+  @Monitor('desktopInteractive')
+  onDesktopInteractiveChanged(): void {
+    this.store.setDesktopInteractive(this.desktopInteractive);
+    if (!this.desktopInteractive) {
       this.metaCapture.cancel();
       this.resetAutoIme(true);
-      if (this.kbmGyro !== null) {
-        this.kbmGyro.stop();
-      }
-      this.kbmGyroActive = false;
       this.releaseAllInputs();
     } else {
-      this.syncKbmRuntime();
+      if (this.morphImeMode === MorphImeMode.Direct) {
+        this.transitionIme('open_direct');
+      }
+      this.syncAutoImeSetup();
     }
+    this.syncKbmRuntime();
     this.syncGameMouseLifecycle();
   }
 
-  @Monitor('menuExpanded', 'isSheetCoveringDesktop', 'noDisplayActive', 'store.hintCode', 'store.hasFirstFrame', 'store.createDisplayOpen')
+  @Monitor('menuExpanded', 'isSheetCoveringDesktop', 'noDisplayActive', 'store.hintCode', 'store.hasFirstFrame', 'store.createDisplayOpen',
+    'store.inputUnlocked')
   onOverlayLifecycleChanged(): void {
     if (this.menuExpanded) {
       this.gameMouseArmedOnMenuOpen = this.gameMouse !== null && this.gameMouse.armed;
       this.gamepadEditing = false;
       this.kbmEditorOpen = false;
-      if (this.store.virtualKbmOpen && this.kbmEngine !== null) {
-        this.kbmEngine.releaseAll(true);
+      if (this.store.virtualKbmOpen) {
+        this.gesturesController.cancelActiveGestures();
       }
     } else {
       this.clearMorphWidthPreview();
@@ -777,6 +763,8 @@ export struct FullscreenScreen {
       this.store.hintCode === HINT_RDP || this.store.hintCode === HINT_MAC_PERMISSION ||
       this.store.createDisplayOpen) {
       this.resetAutoIme(false);
+    } else {
+      this.syncAutoImeSetup();
     }
     this.syncKbmRuntime();
     this.syncGameMouseLifecycle();
@@ -824,7 +812,7 @@ export struct FullscreenScreen {
   onAutoFocusContextChanged(): void {
     const mon = this.store.currentMonitorIndex;
     const win = this.store.activeWindow;
-    const hwnd = win !== null ? win.hwnd : 0;
+    const hwnd = win?.id ?? '0';
     const monitorChanged = this.lastAutoFocusMonitor !== mon;
     const hwndChanged = this.lastAutoFocusHwnd !== hwnd;
     if (monitorChanged) {
@@ -926,10 +914,10 @@ export struct FullscreenScreen {
 
   @Monitor('pcKeyboardOpen')
   onPcKeyboardOpenChanged(): void {
-    if (!this.pcKeyboardOpen && this.modMachine !== null) {
-      this.modMachine.releaseHeldKeys();
-      this.refreshModStatesSnapshot();
+    if (!this.pcKeyboardOpen) {
+      this.releaseHeldPcKeys();
     }
+    this.syncAutoImeSetup();
   }
 
   @Monitor('store.sessionPhase')
@@ -952,7 +940,6 @@ export struct FullscreenScreen {
       this.unlockPassword = '';
       this.unlockSaveSecret = false;
       this.unlockDialogOpen = false;
-      this.releaseAllInputs();
       this.cancelTouchTutorialTimer();
     }
     this.syncKbmRuntime();
@@ -960,6 +947,7 @@ export struct FullscreenScreen {
 
   aboutToAppear(): void {
     this.mounted = true;
+    this.store.setDesktopInteractive(this.desktopInteractive);
     this.applyKeyboardAvoidModeNone();
     this.initControllers();
     this.lastMorphHostMac = this.store.hostMac;
@@ -969,9 +957,10 @@ export struct FullscreenScreen {
     if (this.store.hostMac && this.store.virtualGamepadOpen) {
       this.requestToggleVirtualGamepad(false);
     }
-    this.registerImeTargetListener();
+    this.registerInputDomainListeners();
     this.store.setSystemKeyListener((keyCode: number, down: boolean): void => this.handleDivertedKey(keyCode, down));
     this.onRegisterBackHandler((): boolean => this.handleBackPress());
+    this.syncAutoImeSetup(true);
     this.syncKbmRuntime();
     this.syncVirtualRumbleListeners();
     this.syncGameMouseLifecycle();
@@ -986,8 +975,12 @@ export struct FullscreenScreen {
 
   aboutToDisappear(): void {
     this.mounted = false;
+    this.store.setDesktopInteractive(false);
     this.onRegisterBackHandler(null);
-    this.store.setImeTargetListener(null);
+    this.store.setAutoImeListener(null);
+    this.store.setImeChordTextListener(null);
+    this.store.setConfirmedTapListener(null);
+    this.store.setToggleKeyboardListener(null);
     this.metaCapture.cancel();
     this.store.setSystemKeyListener(null);
     this.store.setVirtualRumbleListeners(null, null);
@@ -1000,11 +993,6 @@ export struct FullscreenScreen {
     if (this.kbmGyro !== null) {
       this.kbmGyro.stop();
       this.kbmGyro = null;
-    }
-    this.kbmScheduler.cancelAll();
-    if (this.kbmEngine !== null) {
-      this.kbmEngine.releaseAll(false);
-      this.kbmEngine = null;
     }
     this.restoreKeyboardAvoidModeResize();
   }
@@ -1049,23 +1037,6 @@ export struct FullscreenScreen {
     this.morphPrefsStore = new PreferencesMorphStore(hostCtx);
     this.gamepadPrefsStorage = new PreferencesGamepadStorage(hostCtx);
 
-    this.modMachine = new ModifierStateMachine({
-      states: this.modMachineStates,
-      onSendKey: (scan: number, down: boolean): void => {
-        this.store.sendKey(scan, down);
-        this.refreshModStatesSnapshot();
-      },
-      onTapKey: (scan: number): void => {
-        this.store.sendKey(scan, true);
-        this.store.sendKey(scan, false);
-        this.refreshModStatesSnapshot();
-      },
-      onSendText: (text: string): void => {
-        this.store.sendText(text);
-      },
-      macHost: (): boolean => this.store.hostMac,
-    });
-
     this.gameMouse = new GameMouseCapture({
       getLayer: (): AppLayer => this.store.layer,
       getSessionPhase: (): SessionPhase => this.store.sessionPhase,
@@ -1082,88 +1053,265 @@ export struct FullscreenScreen {
         this.gameMouseAbsoluteFallback = absoluteFallback;
         if (granted && !this.gameMouseNoticeShown) {
           this.gameMouseNoticeShown = true;
-          this.store.showToast(this.strings.isEn
+          this.store.showToast(!this.env.isChinese
             ? 'Game mouse active · Hold Esc 1s to release'
             : '游戏视角已开启 · 长按 Esc 1 秒释放鼠标');
         }
       },
     });
 
-    const kbmSink: KbmInputSink = {
-      sendKey: (scan: number, down: boolean): void => this.store.sendKey(scan, down),
-      sendMouseButton: (button: number, down: boolean): void => this.store.sendMouseButton(button, down),
-      sendMouseDelta: (dx: number, dy: number): void => this.store.sendMouseDelta(dx, dy),
-      sendWheel: (delta: number, horizontal: boolean): void => this.store.sendWheel(delta, horizontal),
-      releaseAll: (): void => this.store.releaseAll(),
-    };
-    this.kbmEngine = new DefaultKbmGestureEngine(
-      kbmSink,
-      this.kbmScheduler,
-      undefined,
-      (cue: KbmHapticCue, level: KbmControlHaptic): void => {
-        this.hapticsPlayer.play(level, cue);
-      },
-      (cue: KbmHapticCue): void => {
-        this.hapticsPlayer.play(this.store.feedbackPrefs.trackpadHaptic, cue);
-      },
-    );
     this.kbmGyro = new VirtualKbmGyroController(
-      (dx: number, dy: number): void => {
-        this.store.sendMouseDelta(dx, dy);
-      },
       (): boolean => {
         if (this.activeKbmProfile.gyroMode !== KbmGyroMode.AIM_OR_FIRE) {
           return true;
         }
-        return this.kbmEngine !== null && this.kbmEngine.getSnapshot().isAimingOrFiring;
+        return this.kbmLiveSnapshot.isAimingOrFiring;
       },
     );
   }
 
+  private scanToModifierKey(scan: number): string | null {
+    if (scan === Scan.CTRL || scan === 0xE01D) return 'ctrl';
+    if (scan === Scan.ALT || scan === 0xE038) return 'alt';
+    if (scan === Scan.SHIFT || scan === 0x36) return 'shift';
+    if (scan === Scan.WIN || scan === 0xE05C) return 'meta';
+    return null;
+  }
+
+  private modifierKeyToScan(key: string): number {
+    if (key === 'ctrl') return Scan.CTRL;
+    if (key === 'alt') return Scan.ALT;
+    if (key === 'shift') return Scan.SHIFT;
+    if (key === 'meta') return Scan.WIN;
+    return 0;
+  }
+
+  private parseModState(raw: string | undefined): KeyBarModState {
+    if (raw === 'locked') return KeyBarModState.Locked;
+    if (raw === 'armed') return KeyBarModState.Armed;
+    return KeyBarModState.Off;
+  }
+
+  private applyModifierResponse(resp: ModifierRpcResp | null): ModifierRpcResp | null {
+    if (!resp?.ok) return null;
+    if (resp.edges !== undefined) {
+      for (let i = 0; i < resp.edges.length; i++) {
+        const edge = resp.edges[i];
+        const scan = this.modifierKeyToScan(edge[0]);
+        if (scan !== 0) {
+          this.store.sendKey(scan, edge[1]);
+        }
+      }
+    }
+    if (resp.states !== undefined) {
+      const next = new Map<number, KeyBarModState>();
+      const ctrl = this.parseModState(resp.states.ctrl);
+      const alt = this.parseModState(resp.states.alt);
+      const shift = this.parseModState(resp.states.shift);
+      const meta = this.parseModState(resp.states.meta);
+      next.set(Scan.CTRL, ctrl);
+      next.set(0xE01D, ctrl);
+      next.set(Scan.ALT, alt);
+      next.set(0xE038, alt);
+      next.set(Scan.SHIFT, shift);
+      next.set(0x36, shift);
+      next.set(Scan.WIN, meta);
+      next.set(0xE05C, meta);
+      this.modStates = next;
+    }
+    return resp;
+  }
+
+  private ensureModifierSetup(): boolean {
+    const token = this.store.getActiveSessionToken();
+    if (token === 0) {
+      return false;
+    }
+    if (this.lastModSetupToken === token && this.lastModSetupHostMac === this.store.hostMac) {
+      return true;
+    }
+    const raw = this.store.dispatchJson<ModifierRpcResp>(JSON.stringify({
+      op: 'modifier_setup',
+      token,
+      lock_window_ms: MODIFIER_LOCK_WINDOW_MS,
+      meta_taps_start: !this.store.hostMac,
+    }));
+    const resp = this.applyModifierResponse(raw);
+    if (resp !== null) {
+      this.lastModSetupToken = token;
+      this.lastModSetupHostMac = this.store.hostMac;
+      return true;
+    }
+    return false;
+  }
+
+  private dispatchModifierAction(action: ModifierAction): ModifierRpcResp | null {
+    if (!this.ensureModifierSetup()) {
+      return null;
+    }
+    const raw = this.store.dispatchJson<ModifierRpcResp>(JSON.stringify({
+      op: 'modifier_action',
+      token: this.store.getActiveSessionToken(),
+      action,
+    }));
+    return this.applyModifierResponse(raw);
+  }
+
+  private modPress(scan: number): number {
+    const key = this.scanToModifierKey(scan);
+    if (key === null) return 0;
+    const resp = this.dispatchModifierAction({ kind: 'press', key });
+    return resp !== null && typeof resp.gesture === 'number' ? resp.gesture : 0;
+  }
+
+  private modRelease(scan: number, cancelled: boolean, gesture: number): void {
+    const key = this.scanToModifierKey(scan);
+    if (key === null) return;
+    this.dispatchModifierAction({ kind: 'release', key, gesture, cancelled });
+    this.syncAutoImeSetup();
+  }
+
+  private modBeginChord(consumeOneShots: boolean): void {
+    this.dispatchModifierAction({ kind: 'begin_chord', consume_one_shots: consumeOneShots });
+  }
+
+  private modEndChord(): void {
+    this.dispatchModifierAction({ kind: 'end_chord' });
+    this.syncAutoImeSetup();
+  }
+
+  private modReleaseAll(): void {
+    this.pcKeyGestureGen++;
+    this.heldPcKeys.forEach((scan: number): void => this.store.sendKey(scan, false));
+    this.heldPcKeys.clear();
+    if (this.store.getActiveSessionToken() !== 0 && this.lastModSetupToken === this.store.getActiveSessionToken()) {
+      this.dispatchModifierAction({ kind: 'release_all' });
+    } else if (this.modStates.size > 0) {
+      this.modStates = new Map<number, KeyBarModState>();
+    }
+    this.syncAutoImeSetup();
+  }
+
+  private onPcKeyDown(scan: number): number {
+    this.modBeginChord(true);
+    this.heldPcKeys.add(scan);
+    this.store.sendKey(scan, true);
+    return this.pcKeyGestureGen;
+  }
+
+  private onPcKeyRepeat(scan: number, gesture: number): void {
+    if (gesture !== this.pcKeyGestureGen || !this.heldPcKeys.has(scan)) {
+      return;
+    }
+    this.store.sendKey(scan, true);
+  }
+
+  private onPcKeyUp(scan: number, gesture: number): void {
+    if (gesture !== this.pcKeyGestureGen) {
+      return;
+    }
+    if (this.heldPcKeys.delete(scan)) {
+      this.store.sendKey(scan, false);
+    }
+    if (this.heldPcKeys.size === 0) {
+      this.modEndChord();
+    }
+  }
+
+  private releaseHeldPcKeys(): void {
+    if (this.heldPcKeys.size === 0) {
+      return;
+    }
+    this.heldPcKeys.forEach((scan: number): void => this.store.sendKey(scan, false));
+    this.heldPcKeys.clear();
+    this.modEndChord();
+  }
+
+  private transitionIme(intent: string): boolean {
+    this.imeGeneration = 0;
+    const token = this.store.getActiveSessionToken();
+    if (token === 0) return false;
+    const resp = this.store.dispatchJson<ImeTransitionResp>(JSON.stringify({
+      op: 'ime_transition',
+      token,
+      intent,
+    }));
+    if (!resp?.ok || !resp.generation) return false;
+    this.imeGeneration = resp.generation;
+    return true;
+  }
+
   private canProbeAutoIme(): boolean {
-    return this.store.feedbackPrefs.tapTextAutoIme &&
-      this.store.layer === AppLayer.Fullscreen &&
-      this.store.sessionPhase === SessionPhase.Connected &&
-      this.store.hasFirstFrame &&
+    return this.desktopInteractive && this.store.feedbackPrefs.tapTextAutoIme &&
       !this.hasHardwareKeyboard &&
       !this.externalMouseActive &&
       !this.store.remoteRelativeMouse &&
       !(this.gameMouse !== null && this.gameMouse.armed) &&
       !this.store.virtualGamepadOpen &&
       !this.store.virtualKbmOpen &&
-      !this.store.createDisplayOpen &&
-      !this.isSheetCoveringDesktop &&
-      this.store.hintCode !== HINT_NO_DISPLAY &&
-      this.store.hintCode !== HINT_RDP &&
-      this.store.hintCode !== HINT_MAC_PERMISSION &&
-      this.env.pageVisible &&
-      !(this.modMachine !== null && this.modMachine.hasActiveModifier()) &&
+      !this.hasActiveModifiers &&
       !this.pcKeyboardOpen &&
-      (this.morphImeMode === MorphImeMode.None || this.autoIme.owner !== null);
+      (this.morphImeMode === MorphImeMode.None || this.autoImeAnchor !== null);
   }
 
-  private closeAutoIme(previous: AutoImeOwner | null): void {
-    if (previous === null) {
+  private syncAutoImeSetup(clearDismissed?: boolean): void {
+    const token = this.store.getActiveSessionToken();
+    if (token === 0) {
       return;
     }
-    if (previous.openedBar) {
+    const payload = clearDismissed !== undefined
+      ? JSON.stringify({
+        op: 'auto_ime_setup',
+        token,
+        enabled: this.canProbeAutoIme(),
+        bar_open: this.inputBarOpen,
+        clear_dismissed: clearDismissed,
+      })
+      : JSON.stringify({
+        op: 'auto_ime_setup',
+        token,
+        enabled: this.canProbeAutoIme(),
+        bar_open: this.inputBarOpen,
+      });
+    this.store.dispatchJson(payload);
+  }
+
+  private dismissAutoImeManual(): void {
+    this.autoImeAnchor = null;
+    this.autoImeOpenedBar = false;
+    const token = this.store.getActiveSessionToken();
+    if (token !== 0) {
+      this.store.dispatchJson(JSON.stringify({ op: 'auto_ime_dismiss', token }));
+    }
+  }
+
+  private closeAutoIme(openedBar: boolean): void {
+    this.autoImeAnchor = null;
+    this.autoImeOpenedBar = false;
+    if (openedBar) {
       this.closeInputBar();
     } else if (this.morphImeMode === MorphImeMode.Direct) {
       this.morphImeMode = MorphImeMode.None;
+      this.transitionIme('hide');
       this.recomputeImeLift();
     }
   }
 
   private resetAutoIme(clearDismissed: boolean = true): void {
-    const previous = this.autoIme.owner;
-    this.autoIme.reset(clearDismissed);
-    this.closeAutoIme(previous);
+    const hadOwner = this.autoImeAnchor !== null;
+    const openedBar = this.autoImeOpenedBar;
+    this.autoImeAnchor = null;
+    this.autoImeOpenedBar = false;
+    this.syncAutoImeSetup(clearDismissed);
+    if (hadOwner) {
+      this.closeAutoIme(openedBar);
+    }
   }
 
   @Computed
   get autoImeContextKey(): string {
     const devId = this.store.activeDevice !== null ? this.store.activeDevice.id : '';
-    const hwnd = this.store.activeWindow !== null ? this.store.activeWindow.hwnd : 0;
+    const hwnd = this.store.activeWindow?.id ?? '0';
     const monId = this.activeMonitor !== null ? this.activeMonitor.id : '';
     return `${devId}_${this.store.feedbackPrefs.tapTextAutoIme ? 1 : 0}_${this.store.currentMonitorIndex}_${monId}_${hwnd}_${this.store.touchMode}_${this.isNativeMultiTouchMode ? 1 : 0}_${this.store.sessionPhase}_${this.store.virtualGamepadOpen ? 1 : 0}_${this.store.virtualKbmOpen ? 1 : 0}_${this.store.remoteRelativeMouse ? 1 : 0}`;
   }
@@ -1173,32 +1321,41 @@ export struct FullscreenScreen {
     this.resetAutoIme(true);
   }
 
-  private registerImeTargetListener(): void {
-    this.store.setImeTargetListener((seq: number, field: number): void => {
-      if (seq === 0) {
-        this.resetAutoIme(true);
-        return;
-      }
-      if (!this.canProbeAutoIme()) {
-        return;
-      }
-      const previous = this.autoIme.owner;
-      const acceptedInput = this.autoIme.receive(seq, field, Date.now(), this.inputBarOpen);
-      const owner = this.autoIme.owner;
-      if (owner !== null && previous === null) {
-        this.inputBarOpen = true;
-        this.pcKeyboardOpen = false;
-        this.draftFocused = false;
-        this.morphImeMode = MorphImeMode.Direct;
-        this.directImeShowToken++;
-        this.recomputeImeLift();
-      } else if (acceptedInput && owner !== null) {
-        if (this.imeHeightVp <= 0) {
+  private registerInputDomainListeners(): void {
+    this.store.setAutoImeListener((ev: AutoImeEvent): void => {
+      if (ev.open) {
+        if (!this.canProbeAutoIme()) return;
+        const wasOpen = this.autoImeAnchor !== null;
+        this.autoImeAnchor = new Offset(ev.x, ev.y);
+        this.autoImeOpenedBar = ev.openedBar;
+        if (!wasOpen) {
+          this.inputBarOpen = true;
+          this.pcKeyboardOpen = false;
+          this.draftFocused = false;
+          this.morphImeMode = MorphImeMode.Direct;
+          this.transitionIme('open_direct');
+          this.directImeShowToken++;
+          this.recomputeImeLift();
+        } else if (this.imeHeightVp <= 0) {
           this.directImeShowToken++;
         }
-      } else if (owner === null && previous !== null) {
-        this.closeAutoIme(previous);
+        this.syncAutoImeSetup();
+      } else if (this.autoImeAnchor !== null) {
+        this.closeAutoIme(this.autoImeOpenedBar);
       }
+    });
+    this.store.setImeChordTextListener((generation: number, text: string): void => {
+      if (this.desktopInteractive && generation !== 0 && generation === this.imeGeneration) {
+        this.fireModifierChordText(text);
+      }
+    });
+    this.store.setConfirmedTapListener((nx: number, ny: number): void => {
+      this.lastTapNormX = nx;
+      this.lastTapNormY = ny;
+      this.recomputeImeLift();
+    });
+    this.store.setToggleKeyboardListener((): void => {
+      if (this.desktopInteractive) this.handleThreeFingerKeyboard();
     });
   }
 
@@ -1261,13 +1418,9 @@ export struct FullscreenScreen {
     if (gm === null) {
       return;
     }
-    const available = this.store.layer === AppLayer.Fullscreen &&
-      this.isConnected &&
-      this.env.pageVisible &&
-      this.store.hasFirstFrame &&
+    const available = this.store.canSendSessionInput && !this.appModalVisible &&
       !this.inputBarOpen &&
       !this.isImeActive &&
-      !this.store.createDisplayOpen &&
       !this.store.virtualGamepadOpen &&
       !this.store.virtualKbmOpen &&
       !this.kbmEditorOpen &&
@@ -1291,7 +1444,7 @@ export struct FullscreenScreen {
       this.pendingManualMouseCapture = false;
       this.gameMouseArmedOnMenuOpen = false;
       gm.start((): void => {
-        this.store.showToast(this.strings.isEn
+        this.store.showToast(!this.env.isChinese
           ? 'Mouse capture unavailable in this window; switch to fullscreen and retry'
           : '当前窗口未获鼠标捕获，请切回全屏重试');
       });
@@ -1404,8 +1557,14 @@ export struct FullscreenScreen {
   }
 
   private setControlCenterPage(next: ControlCenterPage): void {
-    this.controlCenterPage = next;
+    this.store.sessionUi({ 'action': 'open_page', 'page': next });
     this.clearMorphWidthPreview();
+  }
+
+  private closeMenu(): void {
+    while (this.store.controlPage !== null) {
+      if (this.store.sessionUi({ 'action': 'back' })['ok'] !== true) { return; }
+    }
   }
 
   private clearMorphWidthPreview(): void {
@@ -1502,7 +1661,7 @@ export struct FullscreenScreen {
       }
       const wx = t.windowX;
       const wy = t.windowY;
-      this.autoIme.manual();
+      this.dismissAutoImeManual();
       this.cancelMorphDragLongPress();
       const isGrab = this.pointInMorphRect(this.morphBarRect, wx, wy);
       if (!isGrab && (this.pointInMorphRect(this.morphDraftRect, wx, wy) || this.pointInMorphRect(this.morphKeysRect, wx, wy))) {
@@ -1570,24 +1729,12 @@ export struct FullscreenScreen {
     this.sentScans.clear();
     this.gesturesController.cancelActiveGestures();
     this.gesturesController.releaseExternalMouseButtons();
-    if (this.modMachine !== null) {
-      this.modMachine.releaseAll();
-      this.refreshModStatesSnapshot();
-    }
-    if (this.kbmEngine !== null) {
-      this.kbmEngine.releaseAll(false);
-    }
-    this.claimedKbmTouchIds.clear();
+    this.modReleaseAll();
+    this.lastModSetupToken = -1;
+    this.modStates = new Map<number, KeyBarModState>();
+    this.imeGeneration = 0;
     this.resetVirtualGamepadState();
     this.store.releaseAll();
-  }
-
-  private refreshModStatesSnapshot(): void {
-    const next = new Map<number, KeyBarModState>();
-    this.modMachineStates.forEach((value: KeyBarModState, key: number): void => {
-      next.set(key, value);
-    });
-    this.modStates = next;
   }
 
   private loadMorphPrefs(): void {
@@ -1626,47 +1773,20 @@ export struct FullscreenScreen {
   }
 
   private syncKbmRuntime(): void {
-    const engine = this.kbmEngine;
     const gyro = this.kbmGyro;
-    if (engine === null) {
-      return;
-    }
-    const open = this.store.virtualKbmOpen && !this.kbmEditorOpen && !this.menuExpanded && this.isConnected;
+    const open = this.store.virtualKbmOpen && this.desktopInteractive;
     const profile: KbmProfile = this.activeKbmProfile;
-    const cw = this.containerWidth > 0 ? this.containerWidth : this.env.windowWidthVp;
-    const ch = this.containerHeight > 0 ? this.containerHeight : this.env.windowHeightVp;
-    const vp: KbmViewport = {
-      widthPx: Math.max(1, cw),
-      heightPx: Math.max(1, ch),
-      density: 1,
-      isPortrait: this.isPortrait,
-    };
-    engine.updateConfig(profile, vp, false);
-    engine.onRemoteRelativeMouse(this.store.remoteRelativeMouse);
-    this.kbmCursorUnlocked = engine.getSnapshot().effectiveCursorUnlocked;
     if (!open) {
-      engine.releaseAll(this.menuExpanded);
-    }
-    if (!open || profile.cameraMode !== KbmCameraMode.PASSTHROUGH) {
-      this.claimedKbmTouchIds.clear();
+      this.kbmCursorUnlocked = false;
     }
 
     if (gyro !== null) {
       const gyroEnabled = open &&
-        this.store.hasFirstFrame &&
-        this.env.pageVisible &&
-        !this.store.createDisplayOpen &&
-        !this.isSheetCoveringDesktop &&
-        this.store.hintCode !== HINT_NO_DISPLAY &&
-        this.store.hintCode !== HINT_RDP &&
-        this.store.hintCode !== HINT_MAC_PERMISSION &&
         !this.kbmCursorUnlocked &&
         gyro.hasGyroscope &&
         profile.gyroMode !== KbmGyroMode.OFF;
-      const rotation = this.currentDisplayGyroRotation();
-      gyro.updateConfig(gyroEnabled, profile.gyroSensitivity, rotation);
       if (gyroEnabled) {
-        gyro.start();
+        gyro.start(this.store.getActiveSessionToken(), profile.gyroSensitivity, this.currentDisplayGyroRotation());
       } else {
         gyro.stop();
       }
@@ -1676,19 +1796,9 @@ export struct FullscreenScreen {
 
   private currentDisplayGyroRotation(): number {
     try {
-      const rot: number = display.getDefaultDisplaySync().rotation;
-      switch (rot) {
-        case 1:
-          return GyroRotation.R90;
-        case 2:
-          return GyroRotation.R180;
-        case 3:
-          return GyroRotation.R270;
-        default:
-          return GyroRotation.R0;
-      }
+      return display.getDefaultDisplaySync().rotation;
     } catch {
-      return this.isPortrait ? GyroRotation.R0 : GyroRotation.R90;
+      return this.isPortrait ? 0 : 1;
     }
   }
 
@@ -1831,7 +1941,6 @@ export struct FullscreenScreen {
     }
     const win = this.store.activeWindow;
     if (win === null || !win.hasBounds || win.monitor !== this.store.currentMonitorIndex) {
-      this.autoFocusedHwnd = 0;
       this.zoomScale = 1;
       this.panX = 0;
       this.panY = 0;
@@ -1861,7 +1970,6 @@ export struct FullscreenScreen {
     if (focus === null) {
       return;
     }
-    this.autoFocusedHwnd = win.hwnd;
     this.zoomScale = focus.zoomScale;
     this.panX = focus.panX;
     this.panY = focus.panY;
@@ -1871,8 +1979,8 @@ export struct FullscreenScreen {
   }
 
   private captureDirectLiftAnchor(): void {
-    if (this.autoIme.owner !== null) {
-      this.lastDirectLiftAnchor = new Offset(this.autoIme.owner.anchor.x, this.autoIme.owner.anchor.y);
+    if (this.autoImeAnchor !== null) {
+      this.lastDirectLiftAnchor = new Offset(this.autoImeAnchor.x, this.autoImeAnchor.y);
     } else if (this.store.touchMode === TouchMode.Direct) {
       this.lastDirectLiftAnchor = new Offset(this.lastTapNormX, this.lastTapNormY);
     } else {
@@ -1907,13 +2015,13 @@ export struct FullscreenScreen {
       }
       : null;
     if ((coveredVp > 0 || bar !== null) && this.containerWidth > 0 && this.containerHeight > 0) {
-      const anchorNormX = this.autoIme.owner !== null
-        ? this.autoIme.owner.anchor.x
+      const anchorNormX = this.autoImeAnchor !== null
+        ? this.autoImeAnchor.x
         : (this.lastDirectLiftAnchor !== null
           ? this.lastDirectLiftAnchor.x
           : (this.store.touchMode === TouchMode.Direct ? this.lastTapNormX : this.cursorNormX));
-      const anchorNormY = this.autoIme.owner !== null
-        ? this.autoIme.owner.anchor.y
+      const anchorNormY = this.autoImeAnchor !== null
+        ? this.autoImeAnchor.y
         : (this.lastDirectLiftAnchor !== null
           ? this.lastDirectLiftAnchor.y
           : (this.store.touchMode === TouchMode.Direct ? this.lastTapNormY : this.cursorNormY));
@@ -1930,13 +2038,16 @@ export struct FullscreenScreen {
       );
       if (screenPt !== null) {
         const focusPt: ViewportPoint = { x: screenPt.x, y: screenPt.y };
-        nextLift = imeViewportShift(
-          focusPt,
-          this.containerHeight,
+        const resp = this.store.dispatchJson<ImeLiftResp>(JSON.stringify({
+          op: 'ime_lift',
+          focus: focusPt,
+          height: this.containerHeight,
+          top: 0,
+          bottom: coveredVp,
+          margin: IME_VIEWPORT_MARGIN_VP,
           bar,
-          coveredVp,
-          IME_VIEWPORT_MARGIN_VP,
-        );
+        }));
+        nextLift = resp?.lift ?? 0;
       }
     }
     if (Math.abs(nextLift - this.imeLiftY) < 0.5) {
@@ -1992,22 +2103,19 @@ export struct FullscreenScreen {
   }
 
   private openInputBar(mode: MorphImeMode): void {
-    this.autoIme.manual();
-    this.menuExpanded = false;
+    this.dismissAutoImeManual();
+    this.closeMenu();
     if (this.store.virtualGamepadOpen) {
       this.requestToggleVirtualGamepad(false);
     }
     if (this.store.virtualKbmOpen) {
-      this.kbmScheduler.cancelAll();
-      if (this.kbmEngine !== null) {
-        this.kbmEngine.releaseAll(true);
-      }
       this.requestToggleVirtualKbm(false);
     }
     this.inputBarOpen = true;
     this.pcKeyboardOpen = false;
     this.draftFocused = false;
     this.morphImeMode = mode;
+    this.transitionIme(mode === MorphImeMode.Direct ? 'open_direct' : 'hide');
     if (mode === MorphImeMode.Direct) {
       this.directImeShowToken++;
     } else if (mode === MorphImeMode.None && !this.isImeActive) {
@@ -2016,6 +2124,7 @@ export struct FullscreenScreen {
         this.showMorphTutorial = true;
       }
     }
+    this.syncAutoImeSetup();
     this.recomputeImeLift();
   }
 
@@ -2026,11 +2135,10 @@ export struct FullscreenScreen {
     this.morphImeMode = MorphImeMode.None;
     this.draftFocused = false;
     this.imeHeightVp = 0;
-    this.autoIme.manual();
-    if (this.modMachine !== null) {
-      this.modMachine.releaseAll();
-      this.refreshModStatesSnapshot();
-    }
+    this.dismissAutoImeManual();
+    this.modReleaseAll();
+    this.transitionIme('hide');
+    this.syncAutoImeSetup();
     this.recomputeImeLift();
     this.scheduleDesktopFocus();
   }
@@ -2043,105 +2151,70 @@ export struct FullscreenScreen {
     }
   }
 
-  private handleThreeFingerKeyboard(action: ThreeFingerKeyboardAction): void {
-    if (action === ThreeFingerKeyboardAction.CloseBar) {
-      this.closeInputBar();
-    } else if (action === ThreeFingerKeyboardAction.OpenBarAndDirectIme) {
-      this.openInputBar(MorphImeMode.Direct);
-    } else {
-      this.openInputBar(MorphImeMode.None);
+  private handleThreeFingerKeyboard(): void {
+    if (this.inputBarOpen) this.closeInputBar();
+    else this.openInputBar(this.store.feedbackPrefs.threeFingerAutoIme ? MorphImeMode.Direct : MorphImeMode.None);
+  }
+
+  private fireModifierChordText(text: string): void {
+    this.modBeginChord(true);
+    for (let i = 0; i < text.length; i++) {
+      const ch = text.charAt(i);
+      const scan = charToScan(ch);
+      if (scan !== 0) {
+        this.store.sendKey(scan, true);
+        this.store.sendKey(scan, false);
+      } else {
+        this.store.sendText(ch);
+      }
+    }
+    this.modEndChord();
+  }
+
+  private commitDirect(text: string, withEnter: boolean): void {
+    if (!this.desktopInteractive || this.morphImeMode !== MorphImeMode.Direct || this.imeGeneration === 0) return;
+    if (this.store.imeEdit(RC_IME_FINALIZE, this.imeGeneration, text) === 0 && withEnter) {
+      this.store.imeEdit(RC_IME_ENTER, this.imeGeneration, '');
     }
   }
 
-  private sendDraftToRemote(text: string, withEnter: boolean, clearDraft: boolean = true): void {
-    const clean = text.replace(MORPH_DRAFT_SENTINEL, '');
-    if (clean.length > 0 && this.modMachine !== null && this.modMachine.hasActiveModifier()) {
-      this.modMachine.fireModifierChordText(clean);
-      if (withEnter) {
-        this.fireKeyWithModifiers(Scan.ENTER);
-      } else {
-        this.modMachine.releaseArmed();
-      }
-      this.refreshModStatesSnapshot();
-      if (clearDraft) {
-        this.draftText = MORPH_DRAFT_SENTINEL;
-      }
-      return;
-    }
-    let end = clean.length;
-    if (!withEnter) {
-      while (end > 0 && (clean.charAt(end - 1) === '\r' || clean.charAt(end - 1) === '\n')) {
-        end--;
-      }
-    }
-    const body = withEnter ? clean : clean.slice(0, end);
-    let run = '';
-    for (let i = 0; i < body.length; i++) {
-      const ch = body.charAt(i);
-      if (ch === '\r') {
-        continue;
-      }
-      if (ch === '\n') {
-        if (run.length > 0) {
-          this.store.sendText(run);
-          run = '';
-        }
-        if (withEnter) {
-          this.store.sendKey(Scan.ENTER, true);
-          this.store.sendKey(Scan.ENTER, false);
-        } else {
-          this.store.sendKey(Scan.SHIFT, true);
-          this.store.sendKey(Scan.ENTER, true);
-          this.store.sendKey(Scan.ENTER, false);
-          this.store.sendKey(Scan.SHIFT, false);
-        }
-      } else if (ch === '\t') {
-        if (run.length > 0) {
-          this.store.sendText(run);
-          run = '';
-        }
-        this.store.sendKey(Scan.TAB, true);
-        this.store.sendKey(Scan.TAB, false);
-      } else {
-        run += ch;
-      }
-    }
-    if (run.length > 0) {
-      this.store.sendText(run);
-    }
-    if (withEnter) {
-      this.store.sendKey(Scan.ENTER, true);
-      this.store.sendKey(Scan.ENTER, false);
-    }
-    if (this.modMachine !== null) {
-      this.modMachine.releaseArmed();
-      this.refreshModStatesSnapshot();
-    }
-    if (clearDraft) {
+  private sendDraftToRemote(text: string, withEnter: boolean): void {
+    if (!this.desktopInteractive || !this.transitionIme('focus_draft')) return;
+    const kind = withEnter ? RC_IME_SEND_DRAFT_ENTER : RC_IME_SEND_DRAFT;
+    if (this.store.imeEdit(kind, this.imeGeneration, text) === 0) {
       this.draftText = MORPH_DRAFT_SENTINEL;
+    }
+    if (this.morphImeMode === MorphImeMode.Direct) {
+      this.transitionIme('open_direct');
     }
   }
 
   private fireKeyWithModifiers(scan: number): void {
-    if (this.modMachine !== null) {
-      this.modMachine.fireKey(scan);
-      this.refreshModStatesSnapshot();
-    } else {
-      this.store.sendKey(scan, true);
-      this.store.sendKey(scan, false);
-    }
+    this.modBeginChord(true);
+    this.store.sendKey(scan, true);
+    this.store.sendKey(scan, false);
+    this.modEndChord();
   }
 
   private handleMorphShortcutHit(def: MorphShortcutDef): void {
-    if (def.modifierScan !== null && this.modMachine !== null) {
-      const g = this.modMachine.onModifierDown(def.modifierScan);
-      this.modMachine.onModifierUp(def.modifierScan, false, g);
-      this.refreshModStatesSnapshot();
+    if (def.modifierScan !== null) {
+      const g = this.modPress(def.modifierScan);
+      this.modRelease(def.modifierScan, false, g);
       return;
     }
-    if (def.mods.length > 0 && this.modMachine !== null) {
-      this.modMachine.fireChord(def.mods, def.scan);
-      this.refreshModStatesSnapshot();
+    if (def.mods.length > 0) {
+      this.modBeginChord(false);
+      for (let i = 0; i < def.mods.length; i++) {
+        this.store.sendKey(def.mods[i], true);
+      }
+      if (def.scan > 0) {
+        this.store.sendKey(def.scan, true);
+        this.store.sendKey(def.scan, false);
+      }
+      for (let i = def.mods.length - 1; i >= 0; i--) {
+        this.store.sendKey(def.mods[i], false);
+      }
+      this.modEndChord();
       return;
     }
     if (def.scan > 0) {
@@ -2245,23 +2318,25 @@ export struct FullscreenScreen {
   }
 
   private sendCtrlAltDel(): void {
+    if (!this.store.canSendSessionInput) return;
     this.store.sendKey(Scan.CTRL, true);
     this.store.sendKey(Scan.ALT, true);
     this.store.sendKey(Scan.DELETE, true);
     this.store.sendKey(Scan.DELETE, false);
     this.store.sendKey(Scan.ALT, false);
     this.store.sendKey(Scan.CTRL, false);
-    this.store.showToast(this.strings.fsSentCtrlAltDel);
+    this.store.showToast(Texts.securityFsSentCtrlAltDel(this.env.isChinese));
   }
 
   private sendForceQuitMac(): void {
+    if (!this.store.canSendSessionInput) return;
     this.store.sendKey(MacScan.OPTION, true);
     this.store.sendKey(MacScan.COMMAND, true);
     this.store.sendKey(Scan.ESC, true);
     this.store.sendKey(Scan.ESC, false);
     this.store.sendKey(MacScan.COMMAND, false);
     this.store.sendKey(MacScan.OPTION, false);
-    this.store.showToast(this.strings.fsSentForceQuitMac);
+    this.store.showToast(Texts.securityFsSentForceQuitMac(this.env.isChinese));
   }
 
   private closeVirtualDisplayBySlot(slot: number): void {
@@ -2279,9 +2354,9 @@ export struct FullscreenScreen {
     try {
       const data = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, code);
       pasteboard.getSystemPasteboard().setDataSync(data);
-      this.store.showToast(this.strings.kbmStrings.shareCopied);
+      this.store.showToast(Texts.kbmShareCopied(this.env.isChinese));
     } catch {
-      this.store.showToast(this.strings.fsClipboardUnavailable);
+      this.store.showToast(Texts.clipboardFsClipboardUnavailable(this.env.isChinese));
     }
   }
 
@@ -2397,13 +2472,7 @@ export struct FullscreenScreen {
       return true;
     }
     if (this.menuExpanded) {
-      if (this.controlCenterPage === ControlCenterPage.KeyboardMouseProfiles) {
-        this.setControlCenterPage(ControlCenterPage.KeyboardMouse);
-      } else if (this.controlCenterPage !== ControlCenterPage.Root) {
-        this.setControlCenterPage(ControlCenterPage.Root);
-      } else {
-        this.menuExpanded = false;
-      }
+      this.store.sessionUi({ 'action': 'back' });
       return true;
     }
     if (this.pendingManualMouseCapture || (this.gameMouse !== null && this.gameMouse.armed)) {
@@ -2469,7 +2538,7 @@ export struct FullscreenScreen {
           elevation: 18,
         }) {
           Column({ space: 12 }) {
-            Text(this.strings.isEn ? 'Unlock Computer' : '解锁电脑')
+            Text(!this.env.isChinese ? 'Unlock Computer' : '解锁电脑')
               .fontSize(17)
               .fontWeight(FontWeight.Medium)
               .fontColor(DarkRcPalette.label)
@@ -2485,7 +2554,7 @@ export struct FullscreenScreen {
             }
 
             TextInput({
-              placeholder: this.strings.isEn ? 'Enter password' : '输入解锁密码',
+              placeholder: !this.env.isChinese ? 'Enter password' : '输入解锁密码',
               text: this.unlockPassword,
             })
               .type(InputType.Password)
@@ -2510,7 +2579,7 @@ export struct FullscreenScreen {
             }
 
             Row() {
-              Text(this.strings.isEn ? 'Remember password' : '记住密码')
+              Text(!this.env.isChinese ? 'Remember password' : '记住密码')
                 .fontSize(14.5)
                 .fontWeight(FontWeight.Medium)
                 .fontColor(DarkRcPalette.label)
@@ -2534,7 +2603,7 @@ export struct FullscreenScreen {
 
             if (this.store.activeDevice !== null && this.store.unlockVaultMeta.has(this.store.activeDevice.id)) {
               LiquidSheetButton({
-                text: this.strings.isEn ? 'One-click unlock (saved)' : '一键解锁（已存密码）',
+                text: !this.env.isChinese ? 'One-click unlock (saved)' : '一键解锁（已存密码）',
                 primary: true,
                 isEnabled: !this.store.unlockBusy,
                 busy: this.store.unlockBusy,
@@ -2548,7 +2617,7 @@ export struct FullscreenScreen {
               })
 
               LiquidSheetButton({
-                text: this.strings.isEn ? 'Unlock with entered password' : '用输入的密码解锁',
+                text: !this.env.isChinese ? 'Unlock with entered password' : '用输入的密码解锁',
                 primary: false,
                 isEnabled: !this.store.unlockBusy && this.unlockPassword.length > 0,
                 busy: false,
@@ -2561,8 +2630,8 @@ export struct FullscreenScreen {
 
               LiquidRowPillButton({
                 text: this.unlockDialogOpen
-                  ? (this.strings.isEn ? 'Cancel' : '取消')
-                  : (this.strings.isEn ? 'Back' : '返回'),
+                  ? (!this.env.isChinese ? 'Cancel' : '取消')
+                  : (!this.env.isChinese ? 'Back' : '返回'),
                 pillStyle: PillButtonStyle.Secondary,
                 darkOverlay: true,
                 onAction: (): void => {
@@ -2581,8 +2650,8 @@ export struct FullscreenScreen {
               Row({ space: 10 }) {
                 LiquidRowPillButton({
                   text: this.unlockDialogOpen
-                    ? (this.strings.isEn ? 'Cancel' : '取消')
-                    : (this.strings.isEn ? 'Back' : '返回'),
+                    ? (!this.env.isChinese ? 'Cancel' : '取消')
+                    : (!this.env.isChinese ? 'Back' : '返回'),
                   pillStyle: PillButtonStyle.Secondary,
                   darkOverlay: true,
                   onAction: (): void => {
@@ -2599,7 +2668,7 @@ export struct FullscreenScreen {
                   .layoutWeight(1)
 
                 LiquidSheetButton({
-                  text: this.strings.isEn ? 'Unlock' : '解锁',
+                  text: !this.env.isChinese ? 'Unlock' : '解锁',
                   primary: true,
                   isEnabled: !this.store.unlockBusy && this.unlockPassword.length > 0,
                   busy: this.store.unlockBusy,
@@ -2644,13 +2713,13 @@ export struct FullscreenScreen {
           elevation: 18,
         }) {
           Column({ space: 14 }) {
-            Text(this.strings.kbmStrings.riskNoticeTitle)
+            Text(Texts.kbmRiskNoticeTitle(this.env.isChinese))
               .fontSize(17)
               .fontWeight(FontWeight.Medium)
               .fontColor(DarkRcPalette.label)
               .width('100%')
 
-            Text(this.strings.kbmStrings.riskNoticeBody)
+            Text(Texts.kbmRiskNoticeBody(this.env.isChinese))
               .fontSize(13.5)
               .lineHeight(20)
               .fontColor(DarkRcPalette.label2)
@@ -2658,7 +2727,7 @@ export struct FullscreenScreen {
 
             Row({ space: 10 }) {
               LiquidRowPillButton({
-                text: this.strings.kbmStrings.riskNoticeCancel,
+                text: Texts.commonCancel(this.env.isChinese),
                 pillStyle: PillButtonStyle.Secondary,
                 darkOverlay: true,
                 onAction: () => {
@@ -2669,7 +2738,7 @@ export struct FullscreenScreen {
                 .layoutWeight(1)
 
               LiquidRowPillButton({
-                text: this.strings.kbmStrings.riskNoticeConfirm,
+                text: Texts.kbmRiskNoticeConfirm(this.env.isChinese),
                 pillStyle: PillButtonStyle.Primary,
                 darkOverlay: true,
                 onAction: () => {
@@ -2735,11 +2804,8 @@ export struct FullscreenScreen {
       // LAYER 2 — INPUT & GESTURES
       // ================================================================
       FullscreenGestures({
-        gesturesEnabled: (!this.store.virtualKbmOpen ||
-            this.activeKbmProfile.cameraMode === KbmCameraMode.PASSTHROUGH ||
-            this.kbmCursorUnlocked) &&
-          !this.kbmEditorOpen &&
-          !this.gamepadEditing &&
+        store: this.store,
+        gesturesEnabled: this.desktopInteractive &&
           !(this.store.virtualGamepadOpen && this.gamepadLayout.effectiveLockTouch),
         connected: this.isConnected,
         desktopOwnsKeys: this.desktopOwnsKeys,
@@ -2749,14 +2815,14 @@ export struct FullscreenScreen {
         allowDirectMultiTouch: true,
         menuExpanded: this.menuExpanded,
         virtualKbmOpen: this.store.virtualKbmOpen,
+        activeKbmProfile: (this.store.virtualKbmOpen && !this.kbmEditorOpen && !this.menuExpanded)
+          ? this.activeKbmProfile
+          : null,
         imeActive: this.isImeActive,
         sheetCoveringDesktop: this.isSheetCoveringDesktop,
-        inputBarOpen: this.inputBarOpen,
         hasActiveModifiers: this.hasActiveModifiers,
         externalMouseActive: this.externalMouseActive,
         streamMeta: this.store.streamMeta,
-        hostCursor: this.hostCursorSnapshot,
-        feedbackPrefs: this.store.feedbackPrefs,
         zoomScale: this.zoomScale,
         panX: this.panX,
         panY: this.panY,
@@ -2764,23 +2830,18 @@ export struct FullscreenScreen {
         cursorNormX: this.cursorNormX,
         cursorNormY: this.cursorNormY,
         cursorMetaKind: this.cursorStore.cursorMetaKind,
-        cursorVisible: this.cursorStore.posVisible && this.cursorStore.shapeVisible,
         focusId: DEFAULT_GESTURES_FOCUS_ID,
         gameMouse: this.gameMouse,
-        autoIme: this.autoIme,
         controller: this.gesturesController,
         blockedRect: (!this.inputBarOpen && !this.kbmEditorOpen && !this.gamepadEditing) ? this.capsuleRect : null,
-        isTouchClaimed: (id: number): boolean =>
-          this.claimedGamepadTouchIds.has(id) || this.claimedKbmTouchIds.has(id),
-        queryImeGesture: (): number | null => {
-          return this.canProbeAutoIme() ? this.autoIme.interaction : null;
-        },
+        isTouchClaimed: (id: number): boolean => this.claimedGamepadTouchIds.has(id),
         onViewportChange: (zoom: number, px: number, py: number): void => {
           this.updateViewport(zoom, px, py);
         },
         onCursorNormChange: (nx: number, ny: number): void => {
           this.cursorNormX = nx;
           this.cursorNormY = ny;
+          this.trackpadMoved = this.store.touchMode === TouchMode.Trackpad && !this.externalMouseActive;
         },
         onLastTapNormChange: (nx: number, ny: number): void => {
           this.lastTapNormX = nx;
@@ -2793,14 +2854,12 @@ export struct FullscreenScreen {
           this.store.sendMouseMove(ix, iy);
         },
         onMouseButton: (button: number, down: boolean): void => {
-          if (down && this.modMachine !== null) {
-            this.modMachine.promoteHeldModifiersForChord();
-            this.refreshModStatesSnapshot();
+          if (down) {
+            this.modBeginChord(true);
           }
           this.store.sendMouseButton(button, down);
-          if (!down && this.modMachine !== null) {
-            this.modMachine.releaseArmed();
-            this.refreshModStatesSnapshot();
+          if (!down) {
+            this.modEndChord();
           }
         },
         onPen: (
@@ -2826,48 +2885,26 @@ export struct FullscreenScreen {
           );
         },
         onWheel: (delta: number, horizontal: boolean): void => {
-          if (this.modMachine !== null) {
-            this.modMachine.promoteHeldModifiersForChord();
-            this.refreshModStatesSnapshot();
-          }
+          this.modBeginChord(false);
           this.store.sendWheel(delta, horizontal);
         },
         onSendTouchFrame: (words: Int32Array): void => {
           this.store.sendTouchFrame(Array.from(words));
         },
-        onConfirmedTapUp: (gesture: number | null, anchor: Offset): void => {
-          const confirmed: boolean =
-            this.canProbeAutoIme() &&
-            this.autoIme.confirm(gesture, { x: anchor.x, y: anchor.y }, Date.now(), (): number => {
-              const seq = this.nextImeSeq++;
-              this.store.imeTapUp(seq);
-              return seq;
-            });
-          if (!confirmed) {
-            this.store.sendMouseButton(0, false);
-            if (this.modMachine !== null) {
-              this.modMachine.releaseArmed();
-              this.refreshModStatesSnapshot();
-            }
+        onNativeTapConfirmed: (anchor: Offset): void => {
+          if (this.canProbeAutoIme() && this.store.nativeTouchAllowed()) {
+            this.nativeImeSequence = this.nativeImeSequence === 0xFFFFFFFF ? 1 : this.nativeImeSequence + 1;
+            this.store.imeProbe(this.nativeImeSequence, anchor.x, anchor.y);
           }
         },
         onReleaseModifiers: (): void => {
-          if (this.modMachine !== null) {
-            this.modMachine.releaseArmed();
-            this.refreshModStatesSnapshot();
-          }
-        },
-        onThreeFingerKeyboard: (action: ThreeFingerKeyboardAction): void => {
-          this.handleThreeFingerKeyboard(action);
+          this.modEndChord();
         },
         onMenuExpandedChange: (expanded: boolean): void => {
-          this.menuExpanded = expanded;
+          if (expanded) { this.setControlCenterPage(ControlCenterPage.Root); } else { this.closeMenu(); }
         },
         onExternalMouseActiveChange: (active: boolean): void => {
           this.externalMouseActive = active;
-        },
-        onTrackpadRevealedCursor: (): void => {
-          this.trackpadMoved = true;
         },
         onCapsuleDimmed: (): void => {
           this.capsuleDimTrigger++;
@@ -2882,33 +2919,21 @@ export struct FullscreenScreen {
             heavy ? KbmHapticCue.TRIGGER_HEAVY : KbmHapticCue.KEY_CLICK,
           );
         },
-        onNativeTouchHoldHaptic: (): void => {
-          this.playHaptic(this.store.feedbackPrefs.nativeTouchHaptic, false, KbmHapticCue.TRIGGER_HEAVY);
+        onKbmHaptic: (level: KbmControlHaptic, cue?: KbmHapticCue): void => {
+          this.hapticsPlayer.play(level, cue);
         },
-        onStartLongPressRing: (pos: Offset, durationMs: number): void => {
-          this.longPressPos = pos;
-          this.longPressDurationMs = durationMs;
-          this.longPressSeq++;
-        },
-        onCancelLongPressRing: (): void => {
-          this.longPressPos = null;
+        onKbmSnapshotChange: (snapshot: KbmOverlaySnapshot): void => {
+          this.kbmLiveSnapshot = snapshot;
+          this.kbmCursorUnlocked = snapshot.effectiveCursorUnlocked;
+          this.syncKbmRuntime();
         },
         onDirectHoldArmedPos: (pos: Offset | null): void => {
           this.directHoldArmedPos = pos;
         },
-        onDirectDragPos: (pos: Offset | null): void => {
-          this.directDragPos = pos;
-        },
-        onTriggerRipple: (pos: Offset, isRight: boolean): void => {
-          this.triggerRipple(pos, isRight);
-        },
         onReleaseAllKeys: (): void => {
           this.metaCapture.cancel();
           this.sentScans.clear();
-          if (this.modMachine !== null) {
-            this.modMachine.releaseAll();
-            this.refreshModStatesSnapshot();
-          }
+          this.modReleaseAll();
           this.store.releaseAll();
         },
         onContainerSizeChange: (size: IntSize): void => {
@@ -2989,7 +3014,7 @@ export struct FullscreenScreen {
           }
         },
         onOpenUnlockDialog: (): void => {
-          this.menuExpanded = false;
+          this.closeMenu();
           this.unlockPassword = '';
           this.unlockSaveSecret = false;
           this.unlockDialogOpen = true;
@@ -3002,7 +3027,7 @@ export struct FullscreenScreen {
         Stack({ alignContent: Alignment.Center }) {
           Text(this.store.hintMessage.length > 0
             ? this.store.hintMessage
-            : (this.strings.isEn
+            : (!this.env.isChinese
               ? 'Remote PC is in a Windows Remote Desktop (RDP) session. Video will resume automatically after RDP disconnects.'
               : '对方正处于 Windows 远程桌面 (RDP) 会话中，断开 RDP 后画面会自动恢复'))
             .fontColor('#FFFFC865')
@@ -3106,10 +3131,7 @@ export struct FullscreenScreen {
               }
             },
             onWheel: (delta: number, horizontal: boolean): void => {
-              if (this.modMachine !== null) {
-                this.modMachine.promoteHeldModifiersForChord();
-                this.refreshModStatesSnapshot();
-              }
+              this.modBeginChord(false);
               this.store.sendWheel(delta, horizontal);
             },
             onHaptic: (): void => this.playHaptic(
@@ -3195,16 +3217,15 @@ export struct FullscreenScreen {
           isPortrait: this.isPortrait,
           pillPos: this.activeKbmPillPos,
           gyroActive: this.kbmGyroActive,
-          engine: this.kbmEngine,
+          store: this.store,
+          liveSnapshot: this.kbmLiveSnapshot,
           haptics: this.hapticsPlayer,
           backdrop: this.activeBackdrop,
           onPillPosChange: (pos: KbmPillPos): void => {
             this.store.saveKbmPillPos(this.isPortrait, pos);
           },
           onToggleManualCursorUnlock: (): void => {
-            if (this.kbmEngine !== null) {
-              this.kbmCursorUnlocked = this.kbmEngine.getSnapshot().effectiveCursorUnlocked;
-            }
+            this.gesturesController.toggleKbmCursor();
           },
           onCursorUnlockedChange: (unlocked: boolean): void => {
             this.kbmCursorUnlocked = unlocked;
@@ -3217,13 +3238,6 @@ export struct FullscreenScreen {
           onHaptic: (level: KbmControlHaptic, cue?: KbmHapticCue): void => {
             this.hapticsPlayer.play(level, cue);
           },
-          onClaimTouch: (id: number, claimed: boolean): void => {
-            if (claimed) {
-              this.claimedKbmTouchIds.add(id);
-            } else {
-              this.claimedKbmTouchIds.delete(id);
-            }
-          },
         })
       }
 
@@ -3232,11 +3246,12 @@ export struct FullscreenScreen {
           profile: this.activeKbmProfile,
           isPortrait: this.isPortrait,
           pillPos: this.activeKbmPillPos,
+          store: this.store,
           backdrop: this.activeBackdrop,
           haptics: this.hapticsPlayer,
           onSave: (landscape: KbmControl[], portrait: KbmControl[], pillPos: KbmPillPos | null): void => {
             const activeId = this.activeKbmProfile.id;
-            const suffix = this.strings.kbmStrings.isEn ? ' (Custom)' : '（自定义）';
+            const suffix = !this.env.isChinese ? ' (Custom)' : '（自定义）';
             const first = this.store.updateKbmLayout(activeId, false, landscape, suffix);
             const targetId = first !== null ? first.id : activeId;
             this.store.updateKbmLayout(targetId, true, portrait, suffix);
@@ -3259,23 +3274,20 @@ export struct FullscreenScreen {
       // Hidden zero-draft Direct IME sink
       RemoteDirectImeSink({
         active: this.morphImeMode === MorphImeMode.Direct && !this.pcKeyboardOpen,
-        suspendDirectIme: this.draftFocused || this.isSheetCoveringDesktop,
+        suspendDirectIme: this.draftFocused || !this.desktopInteractive,
         hasHardwareKeyboard: this.hasHardwareKeyboard,
-        modifierActive: this.hasActiveModifiers,
         showToken: this.directImeShowToken,
         hostWindow: this.hostWindow,
         onCommitText: (text: string, withEnter: boolean): void => {
-          this.sendDraftToRemote(text, withEnter, false);
+          this.commitDirect(text, withEnter);
         },
         onKey: (scan: number): void => {
-          this.fireKeyWithModifiers(scan);
-        },
-        onModifierChordText: (text: string): void => {
-          if (this.modMachine !== null) {
-            this.modMachine.fireModifierChordText(text);
-            this.refreshModStatesSnapshot();
-          } else {
-            this.store.sendText(text);
+          if (this.desktopInteractive && this.imeGeneration !== 0 && this.morphImeMode === MorphImeMode.Direct) {
+            if (this.hasActiveModifiers) {
+              this.fireKeyWithModifiers(scan);
+            } else {
+              this.store.imeEdit(scan === Scan.ENTER ? RC_IME_ENTER : RC_IME_BACKSPACE, this.imeGeneration, '');
+            }
           }
         },
         onFocused: (): void => {
@@ -3289,16 +3301,17 @@ export struct FullscreenScreen {
           this.recomputeImeLift();
         },
         onImeHiddenByUser: (): void => {
-          if (this.pcKeyboardOpen || imeDismissDelayMs(Date.now(), this.imeSwitchSuppressUntilMs) > 0) {
+          if (this.pcKeyboardOpen || Date.now() < this.imeSwitchSuppressUntilMs) {
             return;
           }
           if (this.inputBarOpen && this.morphImeMode !== MorphImeMode.None) {
             this.closeInputBar();
             return;
           }
-          this.autoIme.manual();
+          this.dismissAutoImeManual();
           if (this.morphImeMode === MorphImeMode.Direct) {
             this.morphImeMode = MorphImeMode.None;
+            this.transitionIme('hide');
           }
           this.imeHeightVp = 0;
           this.recomputeImeLift();
@@ -3316,46 +3329,22 @@ export struct FullscreenScreen {
           Column() {
             RemoteKeyBar({
               compact: this.isPortrait,
-              phoneKeyboardOn: this.morphImeMode === MorphImeMode.Direct,
-              pcKeyboardOpen: this.pcKeyboardOpen,
-              hasHardwareKeyboard: this.hasHardwareKeyboard,
               modStates: this.modStates,
-              activeTab: this.activeKbTab,
-              suspendDirectIme: this.isSheetCoveringDesktop,
               macHost: this.store.hostMac,
-              hostWindow: this.hostWindow,
               onModifierDown: (scan: number): number => {
-                return this.modMachine !== null ? this.modMachine.onModifierDown(scan) : 0;
+                return this.modPress(scan);
               },
               onModifierUp: (scan: number, canceled: boolean, gesture: number): void => {
-                if (this.modMachine !== null) {
-                  this.modMachine.onModifierUp(scan, canceled, gesture);
-                  this.refreshModStatesSnapshot();
-                }
+                this.modRelease(scan, canceled, gesture);
               },
               onKeyDown: (scan: number): number => {
-                if (this.modMachine !== null) {
-                  const gesture = this.modMachine.onKeyDown(scan);
-                  this.refreshModStatesSnapshot();
-                  return gesture;
-                }
-                this.store.sendKey(scan, true);
-                return 0;
+                return this.onPcKeyDown(scan);
               },
               onKeyRepeat: (scan: number, gesture: number): void => {
-                if (this.modMachine !== null) {
-                  this.modMachine.onKeyRepeat(scan, gesture);
-                } else {
-                  this.store.sendKey(scan, true);
-                }
+                this.onPcKeyRepeat(scan, gesture);
               },
               onKeyUp: (scan: number, gesture: number): void => {
-                if (this.modMachine !== null) {
-                  this.modMachine.onKeyUp(scan, gesture);
-                  this.refreshModStatesSnapshot();
-                } else {
-                  this.store.sendKey(scan, false);
-                }
+                this.onPcKeyUp(scan, gesture);
               },
               onCapsKey: (down: boolean): void => {
                 this.store.sendKey(Scan.CAPS, down);
@@ -3365,39 +3354,6 @@ export struct FullscreenScreen {
               },
               onKey: (scan: number): void => {
                 this.fireKeyWithModifiers(scan);
-              },
-              onSendDraft: (text: string, withEnter: boolean): void => {
-                this.sendDraftToRemote(text, withEnter);
-              },
-              onModifierChordText: (text: string): void => {
-                if (this.modMachine !== null) {
-                  this.modMachine.fireModifierChordText(text);
-                  this.refreshModStatesSnapshot();
-                }
-              },
-              onDraftFocused: (): void => {
-                this.draftFocused = true;
-              },
-              onDraftBlurred: (): void => {
-                this.draftFocused = false;
-              },
-              onTogglePhoneKeyboard: (): void => {
-                this.pcKeyboardOpen = false;
-                this.openInputBar(MorphImeMode.Direct);
-              },
-              onTogglePcKeyboard: (): void => {
-                this.pcKeyboardOpen = false;
-              },
-              onImeHeightChange: (heightVp: number): void => {
-                this.imeHeightVp = heightVp;
-                this.recomputeImeLift();
-              },
-              onImeHiddenByUser: (): void => {
-                this.imeHeightVp = 0;
-                this.recomputeImeLift();
-              },
-              onBackPressedPreIme: (): void => {
-                this.handleBackPress();
               },
               onHaptic: (): void => this.playKeyWheelHaptic(),
             })
@@ -3456,13 +3412,10 @@ export struct FullscreenScreen {
               maxWidthVp: this.morphMaxWidthVp,
               macHost: this.store.hostMac,
               onModifierDown: (scan: number): number => {
-                return this.modMachine !== null ? this.modMachine.onModifierDown(scan) : 0;
+                return this.modPress(scan);
               },
               onModifierUp: (scan: number, canceled: boolean, gesture: number): void => {
-                if (this.modMachine !== null) {
-                  this.modMachine.onModifierUp(scan, canceled, gesture);
-                  this.refreshModStatesSnapshot();
-                }
+                this.modRelease(scan, canceled, gesture);
               },
               onDraftTextChange: (nextText: string): void => {
                 this.draftText = nextText;
@@ -3473,16 +3426,20 @@ export struct FullscreenScreen {
               onBackToShortcuts: (): void => {
                 this.morphImeMode = MorphImeMode.None;
                 this.draftFocused = false;
+                this.transitionIme('hide');
+                this.syncAutoImeSetup();
                 this.recomputeImeLift();
               },
               onFocusDraftInput: (): void => {
-                this.autoIme.manual();
+                this.dismissAutoImeManual();
                 if (this.morphImeMode !== MorphImeMode.Draft) {
                   this.imeSwitchSuppressUntilMs = Date.now() + 450;
                 }
                 this.pcKeyboardOpen = false;
                 this.morphImeMode = MorphImeMode.Draft;
                 this.draftFocused = true;
+                this.transitionIme('focus_draft');
+                this.syncAutoImeSetup();
                 try {
                   this.getUIContext().getFocusController().requestFocus(MORPH_DRAFT_INPUT_ID);
                 } catch {
@@ -3492,19 +3449,22 @@ export struct FullscreenScreen {
               onDraftFocusChanged: (focused: boolean): void => {
                 this.draftFocused = focused;
                 if (focused) {
-                  this.autoIme.manual();
+                  this.dismissAutoImeManual();
                   if (this.morphImeMode !== MorphImeMode.Draft) {
                     this.imeSwitchSuppressUntilMs = Date.now() + 450;
                   }
                   this.pcKeyboardOpen = false;
                   this.morphImeMode = MorphImeMode.Draft;
+                  this.transitionIme('focus_draft');
+                  this.syncAutoImeSetup();
                 }
                 this.recomputeImeLift();
               },
               onToggleDirectIme: (): void => {
-                this.autoIme.manual();
+                this.dismissAutoImeManual();
                 if (this.morphImeMode === MorphImeMode.Direct) {
                   this.morphImeMode = MorphImeMode.None;
+                  this.transitionIme('hide');
                 } else {
                   if (this.morphImeMode === MorphImeMode.Draft) {
                     this.imeSwitchSuppressUntilMs = Date.now() + 450;
@@ -3512,8 +3472,10 @@ export struct FullscreenScreen {
                   this.pcKeyboardOpen = false;
                   this.draftFocused = false;
                   this.morphImeMode = MorphImeMode.Direct;
+                  this.transitionIme('open_direct');
                   this.directImeShowToken++;
                 }
+                this.syncAutoImeSetup();
                 this.recomputeImeLift();
               },
               onSendDraft: (text: string, withEnter: boolean): void => {
@@ -3592,7 +3554,7 @@ export struct FullscreenScreen {
               ? TouchMode.Direct
               : TouchMode.Trackpad;
             this.store.setTouchMode(next);
-            const isEn = this.strings.isEn;
+            const isEn = !this.env.isChinese;
             if (next === TouchMode.Trackpad) {
               this.store.showToast(isEn
                 ? 'Trackpad: 1-finger cursor, 2-finger zoom/scroll, or bottom-right wheel'
@@ -3616,31 +3578,28 @@ export struct FullscreenScreen {
           onToggleGamepad: (): void => {
             const active = this.menuExpanded && this.controlCenterPage === ControlCenterPage.Gamepad;
             if (active) {
-              this.menuExpanded = false;
+              this.closeMenu();
             } else {
               this.gamepadEditing = false;
               this.kbmEditorOpen = false;
               this.setControlCenterPage(ControlCenterPage.Gamepad);
-              this.menuExpanded = true;
             }
           },
           onToggleKbm: (): void => {
             const active = this.menuExpanded && this.controlCenterPage === ControlCenterPage.KeyboardMouse;
             if (active) {
-              this.menuExpanded = false;
+              this.closeMenu();
             } else {
               this.gamepadEditing = false;
               this.kbmEditorOpen = false;
               this.setControlCenterPage(ControlCenterPage.KeyboardMouse);
-              this.menuExpanded = true;
             }
           },
           onRotateScreen: (): void => {
             this.onToggleOrientation();
           },
           onToggleMenu: (): void => {
-            this.setControlCenterPage(ControlCenterPage.Root);
-            this.menuExpanded = !this.menuExpanded;
+            if (this.menuExpanded) { this.closeMenu(); } else { this.setControlCenterPage(ControlCenterPage.Root); }
           },
           onCapsuleRectChange: (x: number, y: number, w: number, h: number): void => {
             this.capsuleRect = (w > 0 && h > 0) ? new GestureBlockedRect(x, y, w, h) : null;
@@ -3749,10 +3708,10 @@ export struct FullscreenScreen {
         morphCustomKeys: this.morphCustomKeys,
         morphWidthPct: this.morphWidthPct,
         onDismiss: (): void => {
-          this.menuExpanded = false;
+          this.closeMenu();
         },
         onDisconnect: (): void => {
-          this.menuExpanded = false;
+          this.closeMenu();
           this.onDisconnect();
         },
         onSelectMonitor: (index: number): void => {
@@ -3765,7 +3724,7 @@ export struct FullscreenScreen {
           this.store.setRememberMonitorDpi(remember);
         },
         onOpenCreateDisplay: (): void => {
-          this.menuExpanded = false;
+          this.closeMenu();
           this.store.openCreateDisplay(false);
         },
         onCloseVirtualDisplay: (slot: number): void => {
@@ -3786,15 +3745,16 @@ export struct FullscreenScreen {
         onToggleAudioEnabled: (): void => {
           this.store.toggleAudioEnabled();
         },
-        onSetAudioVolume: (vol: number): void => {
-          this.store.setAudioVolume(vol, true);
+        sessionToken: this.store.getActiveSessionToken(),
+        onVolumeEdit: (token: number, control: string, stage: string, value?: number): void => {
+          if (token === this.store.getActiveSessionToken() && this.store.controlPage === 'root') {
+            this.store.editVolume(control, stage, value);
+          }
         },
         onToggleHostAudioMute: (): void => {
           this.store.toggleHostAudioMute();
         },
-        onSetHostAudioVolume: (vol: number): void => {
-          this.store.setHostAudioVolume(vol, true);
-        },
+
         onSetAudioOptions: (channels: number, lossless: boolean): void => {
           this.store.setAudioOptions(lossless, channels);
         },
@@ -3816,7 +3776,7 @@ export struct FullscreenScreen {
           }
         },
         onOpenUnlockDialog: (): void => {
-          this.menuExpanded = false;
+          this.closeMenu();
           this.unlockPassword = '';
           this.unlockSaveSecret = false;
           this.unlockDialogOpen = true;
@@ -3859,7 +3819,7 @@ export struct FullscreenScreen {
         },
         onCaptureMouse: (): void => {
           this.pendingManualMouseCapture = true;
-          this.menuExpanded = false;
+          this.closeMenu();
         },
         onUpdateFeedbackPrefs: (next: FeedbackPrefs): void => {
           this.store.updateFeedbackPrefs(next);
@@ -3871,7 +3831,7 @@ export struct FullscreenScreen {
           this.requestToggleVirtualGamepad(open);
         },
         onOpenGamepadEditor: (): void => {
-          this.menuExpanded = false;
+          this.closeMenu();
           if (!this.store.virtualGamepadOpen) {
             this.requestToggleVirtualGamepad(true);
           }
@@ -3886,12 +3846,12 @@ export struct FullscreenScreen {
         },
         onSetVirtualKbmOpen: (open: boolean): void => {
           if (open && !this.store.virtualKbmRiskNoticeAcknowledged) {
-            this.menuExpanded = false;
+            this.closeMenu();
           }
           this.requestToggleVirtualKbm(open);
         },
         onOpenKbmEditor: (): void => {
-          this.menuExpanded = false;
+          this.closeMenu();
           this.kbmEditorOpenedPortrait = this.isPortrait;
           this.kbmEditorOpen = true;
           this.syncKbmRuntime();
@@ -3920,16 +3880,18 @@ export struct FullscreenScreen {
         onSelectKbmProfile: (id: string): void => {
           this.store.selectKbmProfile(id);
         },
+        onCreateKbmProfile: (name: string): void => {
+          this.store.createKbmProfile(name);
+        },
         onDuplicateKbmProfile: (id: string): void => {
-          const suffix = this.strings.kbmStrings.isEn ? ' (Copy)' : '（副本）';
+          const suffix = !this.env.isChinese ? ' (Copy)' : '（副本）';
           this.store.duplicateKbmProfile(id, suffix);
         },
         onRenameKbmProfile: (id: string, name: string): void => {
           this.store.renameKbmProfile(id, name);
         },
-        onDeleteKbmProfile: (id: string): void => {
-          this.store.deleteKbmProfile(id);
-        },
+        onDeleteKbmProfile: (id: string): boolean => this.store.deleteKbmProfile(id),
+        onUndoDeleteKbmProfile: (): boolean => this.store.undoDeleteKbmProfile(),
         onResetKbmBuiltin: (id: string): void => {
           this.resetKbmBuiltinProfile(id);
         },
@@ -3956,7 +3918,7 @@ export struct FullscreenScreen {
         },
         onReplayTutorials: (): void => {
           OnboardingStore.resetAll(this.getHostContext());
-          this.menuExpanded = false;
+          this.closeMenu();
           this.showTouchTutorial = true;
         },
         onShowToast: (message: string): void => {
@@ -3993,7 +3955,8 @@ export struct FullscreenScreen {
         onHaptic: (): void => this.playUiHaptic(),
       })
 
-      MorphKeyboardTutorialOverlay({
+      TipsTutorialOverlay({
+        keyboard: true,
         visible: this.showMorphTutorial,
         onDismiss: (): void => {
           this.showMorphTutorial = false;
@@ -4002,7 +3965,7 @@ export struct FullscreenScreen {
         onHaptic: (): void => this.playUiHaptic(),
       })
 
-      VirtualGamepadTutorialOverlay({
+      TipsTutorialOverlay({
         visible: this.showGamepadTutorial,
         onDismiss: (): void => {
           this.showGamepadTutorial = false;

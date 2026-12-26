@@ -1,3 +1,4 @@
+import { MobileUiStrings as Texts } from './MobileUiSpec';
 import {
   GDRIVER_FAILED,
   GDRIVER_INSTALLING,
@@ -29,7 +30,6 @@ import {
   VirtualGamepadLayoutConfig,
 } from '../input/VirtualGamepadLayout';
 import { windowEnv, WindowEnvStore } from '../state/WindowEnvStore';
-import { RcStrings, stringsFor } from './AppStrings';
 import { FloatingGlass, LiquidRowPillButton } from './DesignSystem';
 import { GlassBackdrop } from './GlassBackdrop';
 import { MotionParams } from './Motion';
@@ -123,13 +123,8 @@ export struct GamepadDriverBanner {
   private env: WindowEnvStore = windowEnv;
 
   @Computed
-  get strings(): RcStrings {
-    return stringsFor(this.env.effectiveLang);
-  }
-
-  @Computed
   get isZh(): boolean {
-    return this.env.effectiveLang === 'zh';
+    return this.env.isChinese;
   }
 
   private statusText(): string {
@@ -190,7 +185,7 @@ export struct GamepadDriverBanner {
               .fontSize(14)
               .fontColor(DarkRcPalette.label2)
               .backgroundColor(DarkRcPalette.bgField)
-              .accessibilityText(this.strings.close)
+              .accessibilityText(Texts.commonClose(this.env.isChinese))
               .onClick((): void => this.onDismiss())
           }
           .padding({ left: 14, right: 10, top: 8, bottom: 8 })
@@ -952,13 +947,8 @@ export struct VirtualGamepadOverlay {
   }
 
   @Computed
-  get strings(): RcStrings {
-    return stringsFor(this.env.effectiveLang);
-  }
-
-  @Computed
   get isZh(): boolean {
-    return this.env.effectiveLang === 'zh';
+    return this.env.isChinese;
   }
 
   @Computed

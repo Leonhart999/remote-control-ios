@@ -1,9 +1,9 @@
+import { MobileUiStrings as Texts } from './MobileUiSpec';
 import { abilityAccessCtrl, bundleManager, common, Permissions } from '@kit.AbilityKit';
 import { BusinessError, pasteboard } from '@kit.BasicServicesKit';
 import { photoAccessHelper } from '@kit.MediaLibraryKit';
 import { customScan, detectBarcode, scanBarcode, scanCore } from '@kit.ScanKit';
 import { windowEnv, WindowEnvStore } from '../state/WindowEnvStore';
-import { RcStrings, stringsFor } from './AppStrings';
 import { LiquidSheetButton, RcSymbols } from './DesignSystem';
 import { MotionParams, MotionTransitions, SCALE_PRESS_BUTTON } from './Motion';
 import { extractValidRcCode } from './QrCodeExtract';
@@ -111,11 +111,6 @@ export struct QrScannerScreen {
   }
 
   @Computed
-  get strings(): RcStrings {
-    return stringsFor(this.env.effectiveLang);
-  }
-
-  @Computed
   get isLandscape(): boolean {
     return this.env.windowWidthVp > this.env.windowHeightVp;
   }
@@ -139,13 +134,13 @@ export struct QrScannerScreen {
   get hintMessage(): string {
     switch (this.hintKind) {
       case ScanHintKind.Recognized:
-        return this.strings.scannerRecognized;
+        return Texts.scannerScannerRecognized(this.env.isChinese);
       case ScanHintKind.NoQrInPhoto:
-        return this.strings.scannerNoQrInPhoto;
+        return Texts.scannerScannerNoQrInPhoto(this.env.isChinese);
       case ScanHintKind.InvalidCode:
-        return this.strings.scannerInvalidCode;
+        return Texts.scannerScannerInvalidCode(this.env.isChinese);
       default:
-        return this.strings.scannerAlignHint;
+        return Texts.scannerScannerAlignHint(this.env.isChinese);
     }
   }
 
@@ -824,7 +819,7 @@ export struct QrScannerScreen {
       .backgroundColor('#9E1C202A')
       .border({ width: 0.8, color: '#33FFFFFF', radius: 19 })
       .shadow({ radius: 12, color: '#8C000000', offsetX: 0, offsetY: 2 })
-      .accessibilityText(this.strings.close)
+      .accessibilityText(Texts.commonClose(this.env.isChinese))
       .scale({
         x: this.closePressed ? SCALE_PRESS_BUTTON : 1.0,
         y: this.closePressed ? SCALE_PRESS_BUTTON : 1.0,
@@ -842,7 +837,7 @@ export struct QrScannerScreen {
         this.dismiss(() => this.onClose());
       })
 
-      Text(this.strings.scannerTitle)
+      Text(Texts.scannerScannerTitle(this.env.isChinese))
         .fontSize(16.5)
         .fontWeight(600)
         .fontColor('#FFFFFFFF')
@@ -866,7 +861,7 @@ export struct QrScannerScreen {
         .backgroundColor(this.torchOn ? '#E0FFD60A' : '#9E1C202A')
         .border({ width: 0.8, color: this.torchOn ? '#66FFFFFF' : '#33FFFFFF', radius: 19 })
         .shadow({ radius: 12, color: '#8C000000', offsetX: 0, offsetY: 2 })
-        .accessibilityText(this.strings.scannerTorch)
+        .accessibilityText(Texts.scannerScannerTorch(this.env.isChinese))
         .scale({
           x: this.torchPressed ? SCALE_PRESS_BUTTON : 1.0,
           y: this.torchPressed ? SCALE_PRESS_BUTTON : 1.0,
@@ -903,7 +898,7 @@ export struct QrScannerScreen {
       if (this.isLandscape) {
         Column({ space: 8 }) {
           this.buildScannerDockPill(
-            this.strings.scannerPhotoPicker,
+            Texts.scannerScannerPhotoPicker(this.env.isChinese),
             SYMBOL_PHOTO,
             true,
             this.photoPressed,
@@ -915,7 +910,7 @@ export struct QrScannerScreen {
             },
           )
           this.buildScannerDockPill(
-            this.strings.scannerSwitchPaste,
+            Texts.scannerScannerSwitchPaste(this.env.isChinese),
             RcSymbols.KEYBOARD,
             true,
             this.pastePressed,
@@ -935,7 +930,7 @@ export struct QrScannerScreen {
       } else {
         Row({ space: 10 }) {
           this.buildScannerDockPill(
-            this.strings.scannerPhotoPicker,
+            Texts.scannerScannerPhotoPicker(this.env.isChinese),
             SYMBOL_PHOTO,
             false,
             this.photoPressed,
@@ -947,7 +942,7 @@ export struct QrScannerScreen {
             },
           )
           this.buildScannerDockPill(
-            this.strings.scannerSwitchPaste,
+            Texts.scannerScannerSwitchPaste(this.env.isChinese),
             RcSymbols.KEYBOARD,
             false,
             this.pastePressed,
@@ -994,7 +989,7 @@ export struct QrScannerScreen {
       Stack({ alignContent: Alignment.Bottom }) {
         Column({ space: 12 }) {
           Row() {
-            Text(this.strings.scannerSwitchPaste)
+            Text(Texts.scannerScannerSwitchPaste(this.env.isChinese))
               .fontSize(17)
               .fontWeight(FontWeight.Bold)
               .fontColor(this.palette.label)
@@ -1020,7 +1015,7 @@ export struct QrScannerScreen {
 
           TextInput({
             text: this.manualInput,
-            placeholder: this.strings.pastePlaceholder,
+            placeholder: Texts.devicesPastePlaceholder(this.env.isChinese),
           })
             .id('rcQrManualInput')
             .fontSize(14.5)
@@ -1069,7 +1064,7 @@ export struct QrScannerScreen {
 
             Column() {
               LiquidSheetButton({
-                text: this.strings.btnAdd,
+                text: Texts.devicesBtnAdd(this.env.isChinese),
                 primary: true,
                 isEnabled: this.manualInput.trim().length > 0,
                 darkOverlay: true,
@@ -1194,20 +1189,20 @@ export struct QrScannerScreen {
         } else {
           // Camera permission fallback (offers one-tap grant / system scan + direct Photo Picker in dock)
           Column({ space: 12 }) {
-            Text(this.strings.scannerPermTitle)
+            Text(Texts.scannerScannerPermTitle(this.env.isChinese))
               .fontSize(15.5)
               .fontWeight(600)
               .fontColor('#FFFFFFFF')
               .textAlign(TextAlign.Center)
 
-            Text(this.strings.scannerPermSubtitle)
+            Text(Texts.scannerScannerPermSubtitle(this.env.isChinese))
               .fontSize(13)
               .fontColor('#A6EBEBF5')
               .textAlign(TextAlign.Center)
               .lineHeight(19)
 
             Stack({ alignContent: Alignment.Center }) {
-              Text(this.strings.scannerPermGrant)
+              Text(Texts.scannerScannerPermGrant(this.env.isChinese))
                 .fontSize(14)
                 .fontWeight(600)
                 .fontColor('#FF141519')
