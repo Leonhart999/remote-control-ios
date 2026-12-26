@@ -217,17 +217,25 @@ fn bundle_id(pid: i32) -> Option<String> {
     })
 }
 
+/// Both the window frame and display bounds are in Quartz global points.
+fn window_center_in_rect(frame: &CGRect, bounds: Rect) -> bool {
+    let cx = frame.origin.x + frame.size.width / 2.0;
+    let cy = frame.origin.y + frame.size.height / 2.0;
+    bounds.width() > 0
+        && bounds.height() > 0
+        && cx >= f64::from(bounds.left)
+        && cx < f64::from(bounds.right)
+        && cy >= f64::from(bounds.top)
+        && cy < f64::from(bounds.bottom)
+}
+
 /// The display (index in `monitors`) a window's centre is on.
 fn monitor_of(frame: &CGRect, monitors: &[MonitorDesc]) -> (u8, Rect) {
-    let (cx, cy) = (frame.origin.x + frame.size.width / 2.0, frame.origin.y + frame.size.height / 2.0);
     let rects: Vec<Rect> = monitors
         .iter()
         .map(|m| m.name.parse::<u32>().map(macsys::display_bounds).unwrap_or_default())
         .collect();
-    let idx = rects
-        .iter()
-        .position(|r| cx >= r.left as f64 && cx < r.right as f64 && cy >= r.top as f64 && cy < r.bottom as f64)
-        .unwrap_or(0);
+    let idx = rects.iter().position(|r| window_center_in_rect(frame, *r)).unwrap_or(0);
     (idx as u8, rects.get(idx).copied().unwrap_or_default())
 }
 
@@ -333,6 +341,16 @@ fn window_number(hwnd: u64) -> Option<u32> {
 pub(crate) fn window_by_id(hwnd: u64) -> Option<Info> {
     let id = window_number(hwnd)?;
     windows(Some(id)).into_iter().find(|w| w.id == id)
+}
+
+/// Unlike window-list enumeration, placement must not default to display zero.
+pub(crate) fn window_on_monitor(hwnd: u64, monitor_idx: u8, monitors: &[MonitorDesc]) -> Option<bool> {
+    let w = window_by_id(hwnd)?;
+    let Some(display_id) = monitors.get(monitor_idx as usize).and_then(|m| m.name.parse::<u32>().ok()) else {
+        return Some(false);
+    };
+    let bounds = macsys::display_bounds(display_id);
+    Some(w.onscreen && window_center_in_rect(&w.frame, bounds))
 }
 
 /// Whether `pid` currently owns any normal-layer on-screen window.
@@ -466,7 +484,7 @@ pub fn bring_to_front(hwnd: u64) -> bool {
     let front = front
         || autoreleasepool(|_| {
             NSRunningApplication::runningApplicationWithProcessIdentifier(w.pid)
-                .is_some_and(|app| app.activateWithOptions(NSApplicationActivationOptions::empty()))
+                .is_some_and(|app| app.isActive() || app.activateWithOptions(NSApplicationActivationOptions::empty()))
         });
     // Activation may bring another of the app's windows along; this one goes on top.
     if let Some(ax) = &ax {
@@ -519,16 +537,22 @@ pub fn move_window_to_monitor(hwnd: u64, monitor_idx: u8, monitors: &[MonitorDes
     if ax_bool(ax.ptr(), "AXMinimized") == Some(true) {
         ax_set_bool(ax.ptr(), "AXMinimized", false);
     }
-    if ax_bool(ax.ptr(), "AXFullScreen") != Some(true) {
-        let to = fit_on(w.frame.size.width, w.frame.size.height, work_area(dest));
-        // Size first (a big window may not fit the other display), then the
-        // place, then the size again (some apps limit it to their display).
-        ax_set_size(ax.ptr(), to.size);
-        if !ax_set_point(ax.ptr(), to.origin) {
-            return false;
-        }
-        ax_set_size(ax.ptr(), to.size);
+    if ax_bool(ax.ptr(), "AXFullScreen") == Some(true) {
+        bring_to_front(hwnd);
+        return window_center_in_rect(&w.frame, macsys::display_bounds(dest));
     }
+    let work = work_area(dest);
+    if work.width() <= 0 || work.height() <= 0 {
+        return false;
+    }
+    let to = fit_on(w.frame.size.width, w.frame.size.height, work);
+    // Size first (a big window may not fit the other display), then the
+    // place, then the size again (some apps limit it to their display).
+    ax_set_size(ax.ptr(), to.size);
+    if !ax_set_point(ax.ptr(), to.origin) {
+        return false;
+    }
+    ax_set_size(ax.ptr(), to.size);
     bring_to_front(hwnd);
     true
 }
@@ -564,5 +588,35 @@ mod tests {
         assert_eq!(window_number(u64::from(u32::MAX)), Some(u32::MAX));
         assert_eq!(window_number((1u64 << 32) + 17), None);
         assert_eq!(window_number(u64::MAX), None);
+    }
+
+    #[test]
+    fn window_centres_use_half_open_logical_bounds() {
+        let bounds = Rect { left: -100, top: -80, right: 100, bottom: 80 };
+        let frame_at = |cx: f64, cy: f64| CGRect {
+            origin: CGPoint { x: cx - 8.0, y: cy - 4.0 },
+            size: CGSize { width: 16.0, height: 8.0 },
+        };
+        assert!(window_center_in_rect(&frame_at(-100.0, -80.0), bounds));
+        assert!(window_center_in_rect(&frame_at(99.5, 79.5), bounds));
+        assert!(!window_center_in_rect(&frame_at(100.0, 0.0), bounds));
+        assert!(!window_center_in_rect(&frame_at(0.0, 80.0), bounds));
+        let centre = frame_at(0.0, 0.0);
+        assert!(!window_center_in_rect(&centre, Rect { right: bounds.left, ..bounds }));
+        assert!(!window_center_in_rect(&centre, Rect { bottom: bounds.top, ..bounds }));
+    }
+
+    #[test]
+    fn hidpi_backing_pixels_do_not_enlarge_logical_bounds() {
+        // A 2x display is 2880 pixels wide, but ends at 1440 Quartz points.
+        let bounds = Rect { left: 0, top: 0, right: 1440, bottom: 900 };
+        let frame = CGRect { origin: CGPoint { x: 1400.0, y: 200.0 }, size: CGSize { width: 100.0, height: 80.0 } };
+        assert!(!window_center_in_rect(&frame, bounds));
+    }
+
+    #[test]
+    fn window_on_monitor_rejects_missing_or_overflowing_ids() {
+        assert_eq!(window_on_monitor(u64::from(kCGNullWindowID), 0, &[]), None);
+        assert_eq!(window_on_monitor((1u64 << 32) + 17, 0, &[]), None);
     }
 }
