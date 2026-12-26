@@ -103,14 +103,7 @@ pub(crate) enum PrivacyRequest {
 }
 
 pub(crate) fn confirmed_headless(vd: Option<&VirtualDisplayManager>) -> Result<bool> {
-    let list = crate::monitors::observe_preflight()?;
-    let vdisp_ids: Vec<u32> = vd
-        .map(|m| m.list().into_iter().map(|d| d.target_id).collect())
-        .unwrap_or_default();
-    let has_physical = list.iter().any(|m| {
-        m.name.parse::<u32>().ok().is_none_or(|id| !vdisp_ids.contains(&id))
-    });
-    Ok(!has_physical)
+    Ok(crate::monitors::enumerate_with(vd)?.iter().all(|m| m.is_virtual))
 }
 
 /// A saved custom size without permission to auto-create a headless display

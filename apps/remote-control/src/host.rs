@@ -1935,7 +1935,9 @@ async fn display_op_worker(
                 match res {
                     Ok(Ok(closed)) => {
                         #[cfg(target_os = "macos")]
-                        let was_closed = closed.is_some();
+                        if closed.is_some() && sh.monitors.virtual_display_closed(&closed_id) {
+                            sh.notify_wake();
+                        }
                         if supports_vdisplay_memory
                             && let Some(info) = closed
                             && info.kind == DisplayKind::Temporary
@@ -1944,10 +1946,6 @@ async fn display_op_worker(
                             let _ = wtx.send(Msg::VdisplayMemory(crate::proto::VdisplayMemoryEvent::Closed {
                                 id: info.id,
                             }));
-                        }
-                        #[cfg(target_os = "macos")]
-                        if was_closed && sh.monitors.clear_selected_if_unpinned(&closed_id) {
-                            sh.notify_wake();
                         }
                         let _ = wtx.send(crate::monitors::refresh_after_change(&sh.monitors));
                         close_detached_for_display(&closed_id);

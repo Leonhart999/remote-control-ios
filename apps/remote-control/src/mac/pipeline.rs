@@ -354,8 +354,9 @@ impl Recovery {
         let reason = match (self.streamed, crate::macsck::cause(&e)) {
             (false, Cause::Permission) => "Screen recording permission denied",
             (true, Cause::Permission) => "Screen recording permission revoked",
-            (false, Cause::Stopped) => "Screen capture stopped before the first frame",
-            (true, Cause::Stopped) => "Screen capture stopped by user or system",
+            (false, Cause::UserStopped | Cause::StreamLost) => "Screen capture stopped before the first frame",
+            (true, Cause::UserStopped) => "Screen capture stopped by user",
+            (true, Cause::StreamLost) => "Screen capture stopped by system",
             (false, _) => "Video capture could not start",
             (true, _) => "Video capture interrupted",
         };
@@ -651,7 +652,7 @@ pub fn run(cfg: PipeConfig, tx: Arc<VideoTx>, sh: Arc<PipeShared>, info: Notific
         if sh.stop.load(Ordering::Relaxed) { break; }
         let Err(e) = result else { continue };
         let cause = crate::macsck::cause(&e);
-        if matches!(cause, Cause::Permission | Cause::Stopped) {
+        if matches!(cause, Cause::Permission | Cause::UserStopped | Cause::StreamLost) {
             return Err(sh.recovery().failure(e));
         }
         if !sh.output.permits(generation) { continue; }
@@ -756,19 +757,74 @@ fn run_once(
         }
     }
     let mut cap: Option<Capture> = None;
-    while !sh.stop.load(Ordering::Relaxed) && sh.output.permits(generation) {
-        match sh.wait_paused(tx, generation, cap.as_ref(), power)? {
-            PauseStep::Active => {}
-            PauseStep::Waited => continue,
-            PauseStep::Release => break,
+    let result = (|| {
+        while !sh.stop.load(Ordering::Relaxed) && sh.output.permits(generation) {
+            match sh.wait_paused(tx, generation, cap.as_ref(), power)? {
+                PauseStep::Active => {}
+                PauseStep::Waited => continue,
+                PauseStep::Release => break,
+            }
+            sh.recovery().check(Instant::now())?;
+            if let Next::Capture = stream(cfg, tx, sh, info, quirks, auto, &mut cap, &target,
+                (cw, ch), generation, &mut source, &mut rect, power)? {
+                break;
+            }
         }
-        sh.recovery().check(Instant::now())?;
-        if let Next::Capture = stream(cfg, tx, sh, info, quirks, auto, &mut cap, &target,
-            (cw, ch), generation, &mut source, &mut rect, power)? {
-            break;
-        }
+        // A switch can end the loop at the same time as a stop callback.
+        cap.as_ref().map_or(Ok(()), Capture::check_running)
+    })();
+    // FRAME_STOPPED may precede didStopWithError. Both already wake this
+    // pipe. Wait outside grab(), which can itself hold the wake mutex.
+    let delegate_error = || cap.as_ref().and_then(Capture::stop_error);
+    if cap.as_ref().is_some_and(Capture::stopped) {
+        let _ = sh.pause_wake.1.wait_timeout_while(sh.recovery(), Duration::from_millis(50),
+            |_| delegate_error().is_none()).unwrap();
     }
+    let Err(error) = capture_result(result, delegate_error()) else { return Ok(()) };
+    if !matches!(target, Target::Display(_)) || crate::macsck::cause(&error) != Cause::StreamLost {
+        return Err(error);
+    }
+    wait_for_display_removal(sh, generation, error, delegate_error, || source.display_removed())?;
+    crate::macsck::ensure_permission()?;
+    // A failed start must use the existing retry budget and backoff.
+    if cap.is_none() { return Err(crate::monitors::DisplayPending.into()); }
     Ok(())
+}
+
+// A concurrent display query can return a retryable error while the user
+// stops sharing. Honor the delegate even when stream() returned early.
+fn capture_result(result: Result<()>, delegate: Option<anyhow::Error>) -> Result<()> {
+    match delegate {
+        Some(e) if matches!(crate::macsck::cause(&e), Cause::Permission | Cause::UserStopped) => Err(e),
+        _ => result,
+    }
+}
+
+fn wait_for_display_removal(
+    sh: &PipeShared,
+    generation: u64,
+    mut error: anyhow::Error,
+    delegate_error: impl Fn() -> Option<anyhow::Error>,
+    removed: impl Fn() -> bool,
+) -> Result<()> {
+    let deadline = Instant::now() + sh.limit(Duration::from_secs(1));
+    loop {
+        // Query CoreGraphics outside the lock used by its reconfiguration callback.
+        let changed = removed() || crate::monitors::switch_pending(&sh.monitors);
+        let guard = sh.recovery();
+        // Give the delegate the last word on every exit, including a retired
+        // output generation and a timeout during display reconfiguration.
+        if let Some(e) = delegate_error() {
+            if crate::macsck::cause(&e) != Cause::StreamLost { return Err(e); }
+            error = e;
+        }
+        if changed || sh.stop.load(Ordering::Acquire) || !sh.output.permits(generation) {
+            return Ok(());
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() { return Err(error); }
+        let _ = sh.pause_wake.1.wait_timeout(guard, left.min(SOURCE_CHECK)).unwrap();
+    }
 }
 
 fn new_encoder(w: u32, h: u32, fps: u32, cfg: &PipeConfig, quirks: &mut Quirks, bitrate: u32, yuv444: bool) -> Result<Encoder> {
@@ -1142,6 +1198,36 @@ fn wait_frame_or_control(sh: &PipeShared, wait: Duration,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn user_stop_and_revocation_override_a_concurrent_roster_retry() {
+        use crate::macsck::{cause, test_stream_error};
+        for (code, expected) in [(-3817, Cause::UserStopped), (-3801, Cause::Permission)] {
+            let retry = Err(crate::monitors::DisplayPending.into());
+            let error = capture_result(retry, Some(test_stream_error(code))).unwrap_err();
+            assert_eq!(cause(&error), expected);
+        }
+    }
+
+    #[test]
+    fn display_loss_requires_evidence_and_delegate_errors_win_even_on_exit() {
+        use crate::macsck::{cause, test_stream_error};
+        let sh = PipeShared::default();
+        // Exhaust the budget so a missing display and a timeout are deterministic.
+        sh.recovery().deadline = Some(Instant::now());
+        let resolve = |removed, code: Option<isize>| {
+            wait_for_display_removal(&sh, 0, test_stream_error(-3821),
+                || code.map(test_stream_error), || removed)
+        };
+        assert!(resolve(true, None).is_ok());
+        assert_eq!(cause(&resolve(false, None).unwrap_err()), Cause::StreamLost);
+        assert_eq!(cause(&resolve(true, Some(-3801)).unwrap_err()), Cause::Permission);
+        assert_eq!(cause(&resolve(false, Some(-3815)).unwrap_err()), Cause::Topology);
+        assert_eq!(cause(&resolve(false, Some(-3817)).unwrap_err()), Cause::UserStopped);
+        assert!(sh.output.block());
+        assert_eq!(cause(&resolve(false, Some(-3817)).unwrap_err()), Cause::UserStopped);
+        assert!(resolve(false, Some(-3821)).is_ok());
+    }
 
     #[test]
     fn macpipeline_pause_grace_is_continuous_and_rearms_after_a_flutter() {
