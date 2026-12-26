@@ -32,6 +32,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
@@ -246,19 +247,19 @@ private fun createCcGlassRenderEffect(radiusPx: Float, saturation: Float): Rende
     return android.graphics.RenderEffect.createChainEffect(sat, blur).asComposeRenderEffect()
 }
 
-internal enum class ControlCenterPage {
-    Root,
-    Display,
-    Quality,
-    Audio,
-    Files,
-    Gamepad,
-    KeyboardMouse,
-    KeyboardMouseProfiles,
-    Security,
-    KeyboardShortcuts,
-    TouchFeedback,
-    Guide,
+internal enum class ControlCenterPage(val wire: String) {
+    Root("root"),
+    Display("display"),
+    Quality("quality"),
+    Audio("audio"),
+    Files("files"),
+    Gamepad("gamepad"),
+    KeyboardMouse("keyboard_mouse"),
+    KeyboardMouseProfiles("keyboard_mouse_profiles"),
+    Security("security"),
+    KeyboardShortcuts("keyboard_shortcuts"),
+    TouchFeedback("touch_feedback"),
+    Guide("guide"),
 }
 
 @Composable
@@ -370,9 +371,8 @@ internal fun FullscreenControlCenterPopover(
     onToggleRememberMonitorDpi: () -> Unit,
     onUpdateQuality: ((QualityPrefs) -> QualityPrefs) -> Unit,
     onToggleAudioEnabled: () -> Unit,
-    onSetAudioVolume: (Int, Boolean) -> Unit,
+    onEditVolume: (Long, String, String, Int?) -> Unit,
     onToggleHostAudioMute: () -> Unit,
-    onSetHostAudioVolume: (Int, Boolean) -> Unit,
     onSetAudioLossless: (Boolean) -> Unit,
     onSetAudioChannels: (Int) -> Unit,
     onToggleVirtualGamepad: (Boolean) -> Unit,
@@ -429,11 +429,12 @@ internal fun FullscreenControlCenterPopover(
     onOpenRemoteFileDir: () -> Unit = {},
     onCancelTransfer: (String) -> Unit = {},
     onRetryTransfer: (String) -> Unit = {},
+    onDismissTransfer: (String) -> Unit,
     onReplayTouchDemo: () -> Unit,
     onResetOnboarding: () -> Unit,
     onShowToast: (String) -> Unit,
 ) {
-    val s = RcL10n.current
+    val zh = LocalUiChinese.current
     val cfg = LocalConfiguration.current
     val density = LocalDensity.current
     val translucency = LocalGlassTranslucency.current
@@ -586,12 +587,12 @@ internal fun FullscreenControlCenterPopover(
                         ),
                 ) {
                     AnimatedContent(
-                        targetState = menuPage,
+                        targetState = menuPage to state.pageGeneration,
                         transitionSpec = {
                             val goingForward =
-                                (targetState != ControlCenterPage.Root && initialState == ControlCenterPage.Root) ||
-                                    (initialState == ControlCenterPage.KeyboardMouse &&
-                                        targetState == ControlCenterPage.KeyboardMouseProfiles)
+                                (targetState.first != ControlCenterPage.Root && initialState.first == ControlCenterPage.Root) ||
+                                    (initialState.first == ControlCenterPage.KeyboardMouse &&
+                                        targetState.first == ControlCenterPage.KeyboardMouseProfiles)
                             if (goingForward) {
                                 (fadeIn(tween(220)) + slideInHorizontally(tween(220)) { slideOffsetPx }) togetherWith
                                     (fadeOut(tween(180)) + slideOutHorizontally(tween(220)) { -slideOffsetPx })
@@ -601,7 +602,7 @@ internal fun FullscreenControlCenterPopover(
                             }
                         },
                         label = "controlCenterPage",
-                    ) { page ->
+                    ) { (page, generation) ->
                         when (page) {
                             ControlCenterPage.Root -> ControlCenterRootPage(
                                 state = state,
@@ -620,9 +621,8 @@ internal fun FullscreenControlCenterPopover(
                                 onSelectMonitor = onSelectMonitor,
                                 onOpenCreateVirtualDisplay = onOpenCreateVirtualDisplay,
                                 onToggleAudioEnabled = onToggleAudioEnabled,
-                                onSetAudioVolume = onSetAudioVolume,
+                                onEditVolume = { control, stage, value -> onEditVolume(generation, control, stage, value) },
                                 onToggleHostAudioMute = onToggleHostAudioMute,
-                                onSetHostAudioVolume = onSetHostAudioVolume,
                                 edgeAutoHide = edgeAutoHide,
                                 onToggleEdgeAutoHide = onToggleEdgeAutoHide,
                                 onNativeMultiTouchChange = onNativeMultiTouchChange,
@@ -635,6 +635,7 @@ internal fun FullscreenControlCenterPopover(
                             )
 
                             ControlCenterPage.Files -> ControlCenterFilesPage(
+                                activePeerId = state.activeDevice?.id,
                                 peerName = state.activeDevice?.name.orEmpty(),
                                 transfers = fileTransfers,
                                 isDual = isDual,
@@ -642,6 +643,7 @@ internal fun FullscreenControlCenterPopover(
                                 onOpenRemoteFileDir = onOpenRemoteFileDir,
                                 onCancel = onCancelTransfer,
                                 onRetry = onRetryTransfer,
+                                onDismiss = onDismissTransfer,
                                 onShowToast = onShowToast,
                                 onBack = { onNavigate(ControlCenterPage.Root) },
                                 onClose = onClose,
@@ -701,7 +703,7 @@ internal fun FullscreenControlCenterPopover(
                                     enabled = state.virtualKbmOpen,
                                     activeProfile = activeKbmProfile,
                                     profiles = kbmProfiles,
-                                    strings = s.kbmStrings,
+                                    zh = zh,
                                     onBack = { onNavigate(ControlCenterPage.Root) },
                                     onToggleEnabled = onToggleVirtualKbm,
                                     onSelectProfile = onSelectKbmProfile,
@@ -727,7 +729,7 @@ internal fun FullscreenControlCenterPopover(
                                     activeProfileId = activeKbmProfile.id,
                                     profiles = kbmProfiles,
                                     isPortrait = cfg.orientation == android.content.res.Configuration.ORIENTATION_PORTRAIT,
-                                    strings = s.kbmStrings,
+                                    zh = zh,
                                     onBack = { onNavigate(ControlCenterPage.KeyboardMouse) },
                                     onSelectProfile = onSelectKbmProfile,
                                     onCreateProfile = onCreateKbmProfile,
@@ -761,7 +763,7 @@ internal fun FullscreenControlCenterPopover(
                                     .verticalScroll(rememberScrollState()),
                             ) {
                                 MorphShortcutCustomizerContent(
-                                    isEn = s.isEn,
+                                    isEn = !zh,
                                     order = morphOrder,
                                     customKeys = customMorphKeys,
                                     onAddCustomKey = onAddCustomMorphKey,
@@ -799,7 +801,7 @@ internal fun FullscreenControlCenterPopover(
                             ) {
                                 ControlCenterGuidePage(
                                     activeMode = state.touchMode,
-                                    isEn = s.isEn,
+                                    isEn = !zh,
                                     onBack = { onNavigate(ControlCenterPage.Root) },
                                     onReplayTouchDemo = onReplayTouchDemo,
                                     onResetGuide = onResetOnboarding,
@@ -839,9 +841,8 @@ private fun ControlCenterRootPage(
     onSelectMonitor: (Int) -> Unit,
     onOpenCreateVirtualDisplay: () -> Unit,
     onToggleAudioEnabled: () -> Unit,
-    onSetAudioVolume: (Int, Boolean) -> Unit,
+    onEditVolume: (String, String, Int?) -> Unit,
     onToggleHostAudioMute: () -> Unit,
-    onSetHostAudioVolume: (Int, Boolean) -> Unit,
     edgeAutoHide: Boolean,
     onToggleEdgeAutoHide: (Boolean) -> Unit,
     onNativeMultiTouchChange: (Boolean) -> Unit,
@@ -852,7 +853,7 @@ private fun ControlCenterRootPage(
     onClose: () -> Unit,
     onNavigate: (ControlCenterPage) -> Unit,
 ) {
-    val s = RcL10n.current
+    val zh = LocalUiChinese.current
     val pathKind by remember(liveStats) { derivedStateOf { liveStats.value.pathKind } }
     val showVpnHint by remember(liveStats, state.proxyVpnActive, state.sessionPhase) {
         derivedStateOf {
@@ -866,17 +867,17 @@ private fun ControlCenterRootPage(
             }
         }
     }
-    val fallbackPc = if (s.isEn) "Computer" else "电脑"
+    val fallbackPc = MobileUiStrings.commonComputer(zh)
     val deviceTitle = state.activeDevice?.name?.ifBlank { fallbackPc } ?: fallbackPc
     val resSummary = when (state.quality.resPreset) {
-        0 -> s.fsAuto
-        1 -> s.fsNative
+        0 -> MobileUiStrings.sessionFsAuto(zh)
+        1 -> MobileUiStrings.sessionFsNative(zh)
         else -> "${state.quality.resPreset}p"
     }
-    val fpsSummary = if (state.quality.fpsPreset == 0) s.fsAuto else "${state.quality.fpsPreset}fps"
+    val fpsSummary = if (state.quality.fpsPreset == 0) MobileUiStrings.sessionFsAuto(zh) else "${state.quality.fpsPreset}fps"
     val pathShort = when (pathKind) {
-        "direct" -> if (s.isEn) "Direct" else "直连"
-        "relay" -> if (s.isEn) "Relay" else "中转"
+        "direct" -> MobileUiStrings.devicesStatusDirect(zh)
+        "relay" -> MobileUiStrings.devicesStatusRelay(zh)
         else -> ""
     }
     val qualitySummary = if (pathShort.isNotEmpty()) {
@@ -916,7 +917,7 @@ private fun ControlCenterRootPage(
                     .padding(horizontal = 10.dp, vertical = 6.dp),
             ) {
                 Text(
-                    text = s.fsVpnDegradeHint,
+                    text = MobileUiStrings.sessionFsVpnDegradeHint(zh),
                     color = CcWarn,
                     fontSize = 10.5.sp,
                     lineHeight = 14.sp,
@@ -974,9 +975,8 @@ private fun ControlCenterRootPage(
                     audio = state.audio,
                     isTablet = isTablet,
                     onToggleHostAudioMute = onToggleHostAudioMute,
-                    onSetHostAudioVolume = onSetHostAudioVolume,
                     onToggleAudioEnabled = onToggleAudioEnabled,
-                    onSetAudioVolume = onSetAudioVolume,
+                    onEditVolume = onEditVolume,
                     onOpenAudioSettings = { onNavigate(ControlCenterPage.Audio) },
                     modifier = Modifier.fillMaxWidth(),
                 )
@@ -991,10 +991,11 @@ private fun ControlCenterRootPage(
                 ControlCenterUnifiedNavCard(
                     state = state,
                     isNarrow = isNarrow,
+                    stretchRows = isDual,
                     qualitySummary = qualitySummary,
                     morphOrderCount = morphOrderCount,
                     onNavigate = onNavigate,
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = if (isDual) Modifier.fillMaxWidth().weight(1f) else Modifier.fillMaxWidth(),
                 )
 
                 ControlCenterFileTransferCard(
@@ -1010,15 +1011,21 @@ private fun ControlCenterRootPage(
         }
 
         if (isDual) {
-            Row(
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .verticalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(if (isTablet) CcLayout.columnGapTablet else CcLayout.columnGap),
-                verticalAlignment = Alignment.Top,
             ) {
-                leftColumn(Modifier.weight(48f))
-                rightColumn(Modifier.weight(52f))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(IntrinsicSize.Min),
+                    horizontalArrangement = Arrangement.spacedBy(if (isTablet) CcLayout.columnGapTablet else CcLayout.columnGap),
+                    verticalAlignment = Alignment.Top,
+                ) {
+                    leftColumn(Modifier.weight(48f))
+                    rightColumn(Modifier.weight(52f).fillMaxHeight())
+                }
             }
         } else {
             Column(
@@ -1046,7 +1053,7 @@ private fun ControlCenterTopBar(
     onManageDisplays: () -> Unit,
     onClose: () -> Unit,
 ) {
-    val s = RcL10n.current
+    val zh = LocalUiChinese.current
     val telemetryBlock: @Composable () -> Unit = {
         val stats = liveStats.value
         val tnumStyle = TextStyle(fontFeatureSettings = "tnum")
@@ -1105,7 +1112,7 @@ private fun ControlCenterTopBar(
             ) {
                 if (state.monitors.isEmpty()) {
                     Text(
-                        text = s.vdNoDisplayTitle,
+                        text = MobileUiStrings.displayVdNoDisplayTitle(zh),
                         color = CcText3,
                         fontSize = 11.sp,
                         maxLines = 1,
@@ -1114,7 +1121,7 @@ private fun ControlCenterTopBar(
                 } else {
                     state.monitors.forEachIndexed { idx, _ ->
                         val active = idx == state.currentMonitorIndex
-                        val title = s.monitorTitle(state.monitors, idx)
+                        val title = monitorTitle(zh, state.monitors, idx)
                         Box(
                             modifier = Modifier
                                 .height(24.dp)
@@ -1142,7 +1149,7 @@ private fun ControlCenterTopBar(
                             .clip(CircleShape)
                             .background(Color(0x1AFFFFFF))
                             .alpha(if (canCreateVirtualDisplay) 1f else 0.42f)
-                            .semantics { contentDescription = s.createVirtualDisplay }
+                            .semantics { contentDescription = MobileUiStrings.displayCreateVirtualDisplay(zh) }
                             .then(
                                 if (canCreateVirtualDisplay) {
                                     Modifier.liquidPress(pressedScale = 0.92f, onClick = onOpenCreateVirtualDisplay)
@@ -1172,7 +1179,7 @@ private fun ControlCenterTopBar(
                 horizontalArrangement = Arrangement.spacedBy(2.dp),
             ) {
                 Text(
-                    text = s.fsManage,
+                    text = MobileUiStrings.sessionFsManage(zh),
                     color = Color(0xD1FFFFFF),
                     fontSize = 11.sp,
                     fontWeight = FontWeight.Medium,
@@ -1191,7 +1198,7 @@ private fun ControlCenterTopBar(
     val closeButton: @Composable () -> Unit = {
         CcCircleIconButton(
             icon = Icons.Rounded.Close,
-            contentDescription = s.close,
+            contentDescription = MobileUiStrings.commonClose(zh),
             onClick = onClose,
         )
     }
@@ -1324,7 +1331,7 @@ private fun ControlCenterOrbRow(
     onNativeMultiTouchChange: (Boolean) -> Unit,
     onShowToast: (String) -> Unit,
 ) {
-    val s = RcL10n.current
+    val zh = LocalUiChinese.current
     val orbSize = when {
         isTablet -> CcLayout.orbSizeTablet
         isNarrow -> CcLayout.orbSizeNarrow
@@ -1345,7 +1352,7 @@ private fun ControlCenterOrbRow(
     ) {
         OrbToggleItem(
             icon = Icons.Rounded.VisibilityOff,
-            label = if (s.isEn) "Privacy" else "隐私屏",
+            label = MobileUiStrings.securityPrivacyShort(zh),
             active = privacyChecked,
             enabled = canTogglePrivacy,
             orbSize = orbSize,
@@ -1354,14 +1361,14 @@ private fun ControlCenterOrbRow(
                 if (canTogglePrivacy) {
                     onTogglePrivacyScreen()
                 } else if (!state.privacyAllowed) {
-                    onShowToast(s.privacyNoPerm)
+                    onShowToast(MobileUiStrings.securityPrivacyNoPerm(zh))
                 }
             },
             modifier = Modifier.weight(1f),
         )
         OrbToggleItem(
             icon = Icons.Rounded.Mouse,
-            label = if (s.isEn) "Game Mouse" else "游戏鼠标",
+            label = MobileUiStrings.sessionGameMouse(zh),
             active = gameMouseActive,
             enabled = onToggleGameMouse != null,
             orbSize = orbSize,
@@ -1371,7 +1378,7 @@ private fun ControlCenterOrbRow(
         )
         OrbToggleItem(
             icon = Icons.Rounded.ContentPaste,
-            label = MobileUiStrings.sessionCcClipboard(!s.isEn),
+            label = MobileUiStrings.sessionCcClipboard(zh),
             active = state.clipboardSyncEnabled,
             enabled = true,
             orbSize = orbSize,
@@ -1381,7 +1388,7 @@ private fun ControlCenterOrbRow(
         )
         OrbToggleItem(
             icon = Icons.Rounded.TouchApp,
-            label = MobileUiStrings.sessionCcNativeTouch(!s.isEn),
+            label = MobileUiStrings.sessionCcNativeTouch(zh),
             active = nativeChecked,
             enabled = canUseNativeTouch,
             orbSize = orbSize,
@@ -1391,9 +1398,9 @@ private fun ControlCenterOrbRow(
                     onNativeMultiTouchChange(!state.nativeMultiTouch)
                 } else {
                     val hint = when {
-                        state.hostMac -> if (s.isEn) "Unavailable on Mac host" else "Mac 被控端暂不支持原生多点触控"
-                        !direct -> if (s.isEn) "Switch to Direct mode first" else "请先切换到直触模式"
-                        else -> if (s.isEn) "Host does not support native multi-touch" else "需要支持此功能的 Windows 被控端"
+                        state.hostMac -> if (!zh) "Unavailable on Mac host" else "Mac 被控端暂不支持原生多点触控"
+                        !direct -> if (!zh) "Switch to Direct mode first" else "请先切换到直触模式"
+                        else -> if (!zh) "Host does not support native multi-touch" else "需要支持此功能的 Windows 被控端"
                     }
                     onShowToast(hint)
                 }
@@ -1402,7 +1409,7 @@ private fun ControlCenterOrbRow(
         )
         OrbToggleItem(
             icon = Icons.AutoMirrored.Rounded.ViewSidebar,
-            label = if (s.isEn) "Edge Hide" else "胶囊缩光条",
+            label = MobileUiStrings.sessionEdgeHide(zh),
             active = edgeAutoHide,
             enabled = true,
             orbSize = orbSize,
@@ -1424,7 +1431,7 @@ private fun OrbToggleItem(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val s = RcL10n.current
+    val zh = LocalUiChinese.current
     val bg by animateColorAsState(
         targetValue = if (active) CcWhiteActive else Color(0x1BFFFFFF),
         animationSpec = tween(180),
@@ -1472,7 +1479,7 @@ private fun OrbToggleItem(
             softWrap = false,
         )
         Text(
-            text = if (active) s.fsStateOn else s.fsStateOff,
+            text = if (active) MobileUiStrings.sessionFsStateOn(zh) else MobileUiStrings.sessionFsStateOff(zh),
             color = if (active) Color(0xEBFFFFFF) else CcTextOff,
             fontSize = if (isNarrow) 9.sp else 9.5.sp,
             lineHeight = 11.sp,
@@ -1492,7 +1499,7 @@ private fun ControlCenterSplitPills(
     onOpenGamepad: () -> Unit,
     onOpenKbm: () -> Unit,
 ) {
-    val s = RcL10n.current
+    val zh = LocalUiChinese.current
     val pillH = when {
         isTablet -> CcLayout.splitPillHeightTablet
         isNarrow -> CcLayout.splitPillHeightNarrow
@@ -1505,7 +1512,7 @@ private fun ControlCenterSplitPills(
         if (!state.hostMac) {
             SplitTogglePill(
                 icon = Icons.Rounded.SportsEsports,
-                title = if (s.isEn) "Gamepad" else "虚拟手柄",
+                title = if (!zh) "Gamepad" else "虚拟手柄",
                 active = state.virtualGamepadOpen,
                 height = pillH,
                 isNarrow = isNarrow,
@@ -1516,7 +1523,7 @@ private fun ControlCenterSplitPills(
         }
         SplitTogglePill(
             icon = VirtualKbmIcon,
-            title = s.kbmStrings.title,
+            title = MobileUiStrings.kbmTitle(zh),
             active = state.virtualKbmOpen,
             height = pillH,
             isNarrow = isNarrow,
@@ -1538,7 +1545,7 @@ private fun SplitTogglePill(
     onOpenDetail: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val s = RcL10n.current
+    val zh = LocalUiChinese.current
     val bg by animateColorAsState(
         targetValue = if (active) CcWhiteActive else Color(0x1AFFFFFF),
         animationSpec = tween(180),
@@ -1615,7 +1622,7 @@ private fun SplitTogglePill(
                     overflow = TextOverflow.Ellipsis,
                 )
                 Text(
-                    text = if (active) s.fsStateOn else s.fsStateOff,
+                    text = if (active) MobileUiStrings.sessionFsStateOn(zh) else MobileUiStrings.sessionFsStateOff(zh),
                     color = subFg,
                     fontSize = 9.5.sp,
                     lineHeight = 11.sp,
@@ -1652,13 +1659,12 @@ private fun ControlCenterAudioCard(
     audio: AudioState,
     isTablet: Boolean,
     onToggleHostAudioMute: () -> Unit,
-    onSetHostAudioVolume: (Int, Boolean) -> Unit,
     onToggleAudioEnabled: () -> Unit,
-    onSetAudioVolume: (Int, Boolean) -> Unit,
+    onEditVolume: (String, String, Int?) -> Unit,
     onOpenAudioSettings: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val s = RcL10n.current
+    val zh = LocalUiChinese.current
     val cardShape = RoundedCornerShape(24.dp)
     val sliderH = if (isTablet) CcLayout.sliderHeightTablet else CcLayout.sliderHeight
 
@@ -1684,7 +1690,7 @@ private fun ControlCenterAudioCard(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Text(
-                text = s.fsAudio,
+                text = MobileUiStrings.audioFsAudio(zh),
                 color = CcText2,
                 fontSize = 11.5.sp,
                 lineHeight = 15.sp,
@@ -1720,25 +1726,25 @@ private fun ControlCenterAudioCard(
         }
 
         LiquidCapsuleSlider(
-            label = s.fsHostSpeaker,
+            label = MobileUiStrings.audioFsHostSpeaker(zh),
             volume = audio.displayHostVolume,
             active = audio.displayHostVolume > 0,
             height = sliderH,
             activeIcon = Icons.AutoMirrored.Rounded.VolumeUp,
             mutedIcon = Icons.AutoMirrored.Rounded.VolumeOff,
             onToggleMute = onToggleHostAudioMute,
-            onSetVolume = onSetHostAudioVolume,
+            onEdit = { stage, value -> onEditVolume("host_volume", stage, value) },
         )
 
         LiquidCapsuleSlider(
-            label = s.fsStreamToPhone,
+            label = MobileUiStrings.audioFsStreamToPhone(zh),
             volume = audio.displayVolume,
             active = audio.enabled && audio.volume > 0,
             height = sliderH,
             activeIcon = Icons.Rounded.Smartphone,
             mutedIcon = Icons.Rounded.PhonelinkOff,
             onToggleMute = onToggleAudioEnabled,
-            onSetVolume = onSetAudioVolume,
+            onEdit = { stage, value -> onEditVolume("volume", stage, value) },
         )
     }
 }
@@ -1757,15 +1763,19 @@ private fun LiquidCapsuleSlider(
     activeIcon: ImageVector = Icons.AutoMirrored.Rounded.VolumeUp,
     mutedIcon: ImageVector = Icons.AutoMirrored.Rounded.VolumeOff,
     onToggleMute: () -> Unit,
-    onSetVolume: (Int, Boolean) -> Unit,
+    onEdit: (String, Int?) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val s = RcL10n.current
+    val zh = LocalUiChinese.current
     val context = LocalContext.current
     val density = LocalDensity.current
     val currentFeedbackPrefs by rememberUpdatedState(LocalFeedbackPrefs.current)
     val currentOnToggleMute by rememberUpdatedState(onToggleMute)
-    val currentOnSetVolume by rememberUpdatedState(onSetVolume)
+    val edit by rememberUpdatedState(onEdit)
+    DisposableEffect(Unit) {
+        onEdit("begin", null)
+        onDispose { onEdit("dispose", null) }
+    }
 
     var dragging by remember { mutableStateOf(false) }
     var dragFraction by remember { mutableStateOf(volume / 100f) }
@@ -1796,7 +1806,7 @@ private fun LiquidCapsuleSlider(
         label = "liquidSliderScaleY",
     )
     val iconTapZonePx = with(density) { 34.dp.toPx() }
-    val valueText = if (!isNowActive) (if (s.isEn) "Muted" else "静音") else "$shownVolume%"
+    val valueText = if (!isNowActive) (if (!zh) "Muted" else "静音") else "$shownVolume%"
 
     Box(
         modifier = modifier
@@ -1834,7 +1844,8 @@ private fun LiquidCapsuleSlider(
                             } else {
                                 lastFrac = xToFraction(change.position.x)
                                 playTouchHaptic(context, currentFeedbackPrefs.uiHaptic)
-                                currentOnSetVolume((lastFrac * 100f).roundToInt().coerceIn(0, 100), true)
+                                edit("preview", (lastFrac * 100f).roundToInt().coerceIn(0, 100))
+                                edit("finish", null)
                             }
                             return@awaitEachGesture
                         }
@@ -1850,7 +1861,7 @@ private fun LiquidCapsuleSlider(
                                 dragFraction = lastFrac
                                 lastPct = (lastFrac * 100f).roundToInt().coerceIn(0, 100)
                                 playTouchHaptic(context, currentFeedbackPrefs.uiHaptic)
-                                currentOnSetVolume(lastPct, false)
+                                edit("preview", lastPct)
                                 break
                             } else {
                                 return@awaitEachGesture
@@ -1876,13 +1887,13 @@ private fun LiquidCapsuleSlider(
                                 val pct = (lastFrac * 100f).roundToInt().coerceIn(0, 100)
                                 if (pct != lastPct) {
                                     lastPct = pct
-                                    currentOnSetVolume(pct, false)
+                                    edit("preview", pct)
                                 }
                             }
                         }
                     } finally {
                         dragging = false
-                        currentOnSetVolume((lastFrac * 100f).roundToInt().coerceIn(0, 100), true)
+                        edit("finish", null)
                     }
                 }
             },
@@ -1966,12 +1977,13 @@ private fun LiquidCapsuleSlider(
 private fun ControlCenterUnifiedNavCard(
     state: RcUiState,
     isNarrow: Boolean,
+    stretchRows: Boolean = false,
     qualitySummary: String,
     morphOrderCount: Int,
     onNavigate: (ControlCenterPage) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val s = RcL10n.current
+    val zh = LocalUiChinese.current
     val cardShape = RoundedCornerShape(if (isNarrow) 22.dp else 24.dp)
 
     Column(
@@ -1980,59 +1992,27 @@ private fun ControlCenterUnifiedNavCard(
             .background(CcGlassCardBrush)
             .border(0.9.dp, CcGlassRimBrush, cardShape),
     ) {
-        val rowMod = Modifier.fillMaxWidth().heightIn(min = CcLayout.navRowMinHeight)
-        UnifiedNavRow(
-            icon = Icons.Rounded.Tune,
-            title = s.fsNavQualityTitle,
-            summary = qualitySummary,
-            isNarrow = isNarrow,
-            onClick = { onNavigate(ControlCenterPage.Quality) },
-            modifier = rowMod,
-        )
-        NavHairline(isNarrow = isNarrow)
-        UnifiedNavRow(
-            icon = Icons.Rounded.Shield,
-            title = s.fsNavSecurityTitle,
-            summary = if (state.privacyScreen) s.fsPrivacyOnShort else s.fsSystemControlShort,
-            isNarrow = isNarrow,
-            onClick = { onNavigate(ControlCenterPage.Security) },
-            modifier = rowMod,
-        )
-        NavHairline(isNarrow = isNarrow)
-        UnifiedNavRow(
-            icon = Icons.Rounded.Keyboard,
-            title = if (s.isEn) "Keyboard Shortcuts" else "自定义键盘快捷键",
-            summary = if (s.isEn) "$morphOrderCount keys" else "$morphOrderCount 键",
-            isNarrow = isNarrow,
-            onClick = { onNavigate(ControlCenterPage.KeyboardShortcuts) },
-            modifier = rowMod,
-        )
-        NavHairline(isNarrow = isNarrow)
-        UnifiedNavRow(
-            icon = Icons.Rounded.TouchApp,
-            title = s.secTouchFeedback,
-            summary = if (state.feedbackPrefs == FeedbackPrefs()) {
-                if (s.isEn) "Default" else "默认"
-            } else {
-                if (s.isEn) "Custom" else "已自定义"
-            },
-            isNarrow = isNarrow,
-            onClick = { onNavigate(ControlCenterPage.TouchFeedback) },
-            modifier = rowMod,
-        )
-        NavHairline(isNarrow = isNarrow)
-        UnifiedNavRow(
-            icon = Icons.AutoMirrored.Rounded.HelpOutline,
-            title = if (s.isEn) "Gesture & UI Guide" else "操作指南",
-            summary = if (state.touchMode == TouchMode.Direct) {
-                if (s.isEn) "Direct" else "直触"
-            } else {
-                if (s.isEn) "Trackpad" else "触控板"
-            },
-            isNarrow = isNarrow,
-            onClick = { onNavigate(ControlCenterPage.Guide) },
-            modifier = rowMod,
-        )
+        val rowMod = if (stretchRows) {
+            Modifier.fillMaxWidth().weight(1f).heightIn(min = CcLayout.navRowMinHeight)
+        } else {
+            Modifier.fillMaxWidth().heightIn(min = CcLayout.navRowMinHeight)
+        }
+        MobileUiTokens.controlCenterMenuOrder.forEachIndexed { i, item ->
+            val (icon, title, summary) = when (item) {
+                MobileControlCenterMenuItem.Quality -> Triple(Icons.Rounded.Tune, MobileUiStrings.sessionFsNavQualityTitle(zh), qualitySummary)
+                MobileControlCenterMenuItem.Security -> Triple(Icons.Rounded.Shield, MobileUiStrings.securityFsNavSecurityTitle(zh),
+                    if (state.privacyScreen) MobileUiStrings.securityFsPrivacyOnShort(zh) else MobileUiStrings.securityFsSystemControlShort(zh))
+                MobileControlCenterMenuItem.KeyboardShortcuts -> Triple(Icons.Rounded.Keyboard, MobileUiStrings.sessionKeyboardShortcutsTitle(zh),
+                    if (zh) "$morphOrderCount 键" else "$morphOrderCount keys")
+                MobileControlCenterMenuItem.TouchFeedback -> Triple(Icons.Rounded.TouchApp, MobileUiStrings.feedbackSecTouchFeedback(zh),
+                    if (state.feedbackPrefs == FeedbackPrefs()) MobileUiStrings.commonDefault(zh) else if (zh) "已自定义" else "Custom")
+                MobileControlCenterMenuItem.Guide -> Triple(Icons.AutoMirrored.Rounded.HelpOutline, MobileUiStrings.sessionGuideTitle(zh),
+                    if (state.touchMode == TouchMode.Direct) MobileUiStrings.sessionDirectModeShort(zh) else MobileUiStrings.sessionFsTrackpad(zh))
+                MobileControlCenterMenuItem.Input -> error("Input is not an Android control-center row")
+            }
+            if (i != 0) NavHairline(isNarrow)
+            UnifiedNavRow(icon, title, summary, isNarrow, { onNavigate(ControlCenterPage.valueOf(item.name)) }, rowMod)
+        }
     }
 }
 
@@ -2117,7 +2097,7 @@ private fun ControlCenterFileTransferCard(
     onOpenRemoteFileDir: () -> Unit,
     onOpenFiles: () -> Unit,
 ) {
-    val s = RcL10n.current
+    val zh = LocalUiChinese.current
     val cardH = when {
         isTablet -> 58.dp
         isDual -> 56.dp
@@ -2130,13 +2110,13 @@ private fun ControlCenterFileTransferCard(
         active.isNotEmpty() -> {
             val first = active.first()
             val pct = (first.progressFraction * 100f).roundToInt().coerceIn(0, 100)
-            if (s.isEn) "${active.size} active · $pct%" else "${active.size} 项传输中 · $pct%"
+            if (!zh) "${active.size} active · $pct%" else "${active.size} 项传输中 · $pct%"
         }
         fileTransfers.isNotEmpty() -> {
-            if (s.isEn) "${fileTransfers.size} transfer records" else "共 ${fileTransfers.size} 条传输记录"
+            if (!zh) "${fileTransfers.size} transfer records" else "共 ${fileTransfers.size} 条传输记录"
         }
         else -> {
-            if (s.isEn) "Send files & view progress" else "传输文件与查看进度"
+            if (!zh) "Send files & view progress" else "传输文件与查看进度"
         }
     }
 
@@ -2171,7 +2151,7 @@ private fun ControlCenterFileTransferCard(
             verticalArrangement = Arrangement.spacedBy(1.5.dp),
         ) {
             Text(
-                text = MobileUiStrings.sessionCcFiles(!s.isEn),
+                text = MobileUiStrings.sessionCcFiles(zh),
                 color = CcText1,
                 fontSize = 12.5.sp,
                 lineHeight = 15.sp,
@@ -2203,7 +2183,7 @@ private fun ControlCenterFileTransferCard(
             ) {
                 Icon(
                     imageVector = Icons.Rounded.FolderOpen,
-                    contentDescription = s.fileOpenDir,
+                    contentDescription = MobileUiStrings.filesFileOpenDir(zh),
                     tint = CcText1,
                     modifier = Modifier.size(14.dp),
                 )
@@ -2225,7 +2205,7 @@ private fun ControlCenterFileTransferCard(
                     modifier = Modifier.size(13.dp),
                 )
                 Text(
-                    text = if (s.isEn) "Send" else "发文件",
+                    text = MobileUiStrings.filesSendFilesShort(zh),
                     color = CcInkDark,
                     fontSize = 11.5.sp,
                     fontWeight = FontWeight.SemiBold,
@@ -2375,6 +2355,7 @@ private fun CcHeaderActionPill(
 
 @Composable
 private fun ControlCenterFilesPage(
+    activePeerId: String?,
     peerName: String,
     transfers: List<FileTransferSnapshot>,
     isDual: Boolean,
@@ -2382,23 +2363,20 @@ private fun ControlCenterFilesPage(
     onOpenRemoteFileDir: () -> Unit,
     onCancel: (String) -> Unit,
     onRetry: (String) -> Unit,
+    onDismiss: (String) -> Unit,
     onShowToast: (String) -> Unit,
     onBack: () -> Unit,
     onClose: () -> Unit,
 ) {
-    val s = RcL10n.current
+    val zh = LocalUiChinese.current
     val ctx = LocalContext.current
-    var dismissedJobIds by remember { mutableStateOf<Set<String>>(emptySet()) }
-    val visibleTransfers = remember(transfers, dismissedJobIds) {
-        transfers.filterNot { it.jobId in dismissedJobIds }
-    }
 
     Column(
         modifier = if (isDual) Modifier.fillMaxSize() else Modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         P2SubHeader(
-            title = MobileUiStrings.sessionCcFiles(!s.isEn),
+            title = MobileUiStrings.sessionCcFiles(zh),
             onBack = onBack,
             onClose = onClose,
             headerAction = {
@@ -2407,13 +2385,13 @@ private fun ControlCenterFilesPage(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     CcHeaderActionPill(
-                        label = s.fileOpenDir,
+                        label = MobileUiStrings.filesFileOpenDir(zh),
                         icon = Icons.Rounded.FolderOpen,
                         white = false,
                         onClick = onOpenRemoteFileDir,
                     )
                     CcHeaderActionPill(
-                        label = if (s.isEn) "Send Files" else "发送文件",
+                        label = if (!zh) "Send Files" else "发送文件",
                         icon = Icons.Rounded.Upload,
                         white = true,
                         onClick = onSendFiles,
@@ -2426,11 +2404,11 @@ private fun ControlCenterFilesPage(
             modifier = if (isDual) Modifier.fillMaxWidth().weight(1f) else Modifier.fillMaxWidth(),
         ) {
             CcCardHeader(
-                title = if (s.isEn) "Transfers" else "传输任务",
-                meta = if (s.isEn) "Saved to Download/RemoteControl/" else "接收目录：Download/RemoteControl/",
+                title = if (!zh) "Transfers" else "传输任务",
+                meta = if (!zh) "Saved to Download/RemoteControl/" else "接收目录：Download/RemoteControl/",
             )
 
-            if (visibleTransfers.isEmpty()) {
+            if (transfers.isEmpty()) {
                 Box(
                     modifier = if (isDual) {
                         Modifier.fillMaxWidth().weight(1f)
@@ -2440,7 +2418,7 @@ private fun ControlCenterFilesPage(
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(
-                        text = s.fileEmpty,
+                        text = MobileUiStrings.filesFileEmpty(zh),
                         color = CcText3,
                         fontSize = 12.sp,
                         textAlign = TextAlign.Center,
@@ -2452,24 +2430,20 @@ private fun ControlCenterFilesPage(
                         .verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(7.dp),
                 ) {
-                    visibleTransfers.forEach { job ->
+                    transfers.forEach { job ->
                         key(job.jobId) {
                             ControlCenterFileTransferRow(
                                 job = job,
-                                peerName = peerName,
+                                peerName = if (job.peerId == activePeerId) peerName else job.peerId.take(8),
                                 onCancel = { onCancel(job.jobId) },
                                 onRetry = { onRetry(job.jobId) },
-                                onOpenDir = if (job.phase == "Completed") {
-                                    if (job.isReceive) {
-                                        { openTransferDirectory(ctx, s, onShowToast) }
-                                    } else {
-                                        onOpenRemoteFileDir
-                                    }
-                                } else {
-                                    null
+                                onOpenDir = when {
+                                    job.isReceive && job.phase == "Completed" -> ({ openTransferDirectory(ctx, zh, onShowToast) })
+                                    job.canOpenRemoteDirectory(activePeerId) -> onOpenRemoteFileDir
+                                    else -> null
                                 },
-                                onDismiss = if (!job.isActive) {
-                                    { dismissedJobIds = dismissedJobIds + job.jobId }
+                                onDismiss = if (job.isTerminal) {
+                                    { onDismiss(job.jobId) }
                                 } else {
                                     null
                                 },
@@ -2491,15 +2465,16 @@ private fun ControlCenterFileTransferRow(
     onOpenDir: (() -> Unit)? = null,
     onDismiss: (() -> Unit)?,
 ) {
-    val s = RcL10n.current
+    val zh = LocalUiChinese.current
     val pct = (job.progressFraction * 100f).roundToInt().coerceIn(0, 100)
     val badgeText = when (job.phase) {
-        "Preparing" -> s.filePreparing
+        "Preparing" -> MobileUiStrings.filesFilePreparing(zh)
         "Transferring" -> "$pct%"
-        "Reconnecting" -> s.fileReconnecting
-        "Completed" -> s.fileComplete
-        "Cancelled" -> s.fileCancelled
-        "Failed" -> s.fileFailed
+        "Reconnecting" -> MobileUiStrings.filesFileReconnecting(zh)
+        "Received" -> if (zh) "已接收" else "Received"
+        "Completed" -> MobileUiStrings.filesFileComplete(zh)
+        "Cancelled" -> MobileUiStrings.filesFileCancelled(zh)
+        "Failed" -> MobileUiStrings.filesFileFailed(zh)
         else -> job.phase
     }
     val badgeBg = when (job.phase) {
@@ -2552,7 +2527,7 @@ private fun ControlCenterFileTransferRow(
                 verticalArrangement = Arrangement.spacedBy(1.5.dp),
             ) {
                 Text(
-                    text = job.title.ifBlank { s.fileSend },
+                    text = job.title.ifBlank { MobileUiStrings.sessionCcFiles(zh) },
                     color = CcText1,
                     fontSize = 11.5.sp,
                     fontWeight = FontWeight.SemiBold,
@@ -2601,7 +2576,7 @@ private fun ControlCenterFileTransferRow(
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(
-                        text = s.cancel,
+                        text = MobileUiStrings.commonCancel(zh),
                         color = CcDanger,
                         fontSize = 10.5.sp,
                         fontWeight = FontWeight.SemiBold,
@@ -2621,7 +2596,7 @@ private fun ControlCenterFileTransferRow(
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(
-                        text = s.fileRetry,
+                        text = MobileUiStrings.commonRetry(zh),
                         color = CcText1,
                         fontSize = 10.5.sp,
                         fontWeight = FontWeight.Medium,
@@ -2641,7 +2616,7 @@ private fun ControlCenterFileTransferRow(
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(
-                        text = s.fileOpenDir,
+                        text = MobileUiStrings.filesFileOpenDir(zh),
                         color = CcText1,
                         fontSize = 10.5.sp,
                         fontWeight = FontWeight.Medium,
@@ -2652,7 +2627,7 @@ private fun ControlCenterFileTransferRow(
             if (onDismiss != null) {
                 CcCircleIconButton(
                     icon = Icons.Rounded.Close,
-                    contentDescription = s.close,
+                    contentDescription = MobileUiStrings.commonClose(zh),
                     size = 24.dp,
                     iconSize = 12.dp,
                     onClick = onDismiss,
@@ -2702,7 +2677,7 @@ private fun ControlCenterTouchFeedbackPage(
     onBack: () -> Unit,
     onClose: () -> Unit,
 ) {
-    val s = RcL10n.current
+    val zh = LocalUiChinese.current
     val clampedTranslucency = glassTranslucency.coerceIn(0, 100)
     var latestDraggedTranslucency by remember(clampedTranslucency) { mutableStateOf(clampedTranslucency) }
     val clampedBlur = glassBlur.coerceIn(0, 100)
@@ -2720,7 +2695,7 @@ private fun ControlCenterTouchFeedbackPage(
     val appearanceCard: @Composable () -> Unit = {
         L2GlassCard(modifier = Modifier.fillMaxWidth(), contentSpacing = 4.dp) {
             Text(
-                text = s.fbAppearanceCardTitle,
+                text = MobileUiStrings.feedbackFbAppearanceCardTitle(zh),
                 color = L2Text2,
                 fontSize = 11.sp,
                 fontWeight = FontWeight.SemiBold,
@@ -2736,7 +2711,7 @@ private fun ControlCenterTouchFeedbackPage(
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 Text(
-                    text = s.fbCapsuleSizeShort,
+                    text = MobileUiStrings.feedbackFbCapsuleSizeShort(zh),
                     color = CcText1,
                     fontSize = 12.sp,
                     lineHeight = 15.sp,
@@ -2748,9 +2723,9 @@ private fun ControlCenterTouchFeedbackPage(
                 )
                 P2SegmentedBar(
                     options = listOf(
-                        0 to s.fbCapsuleSizeSmall,
-                        1 to s.fbCapsuleSizeMedium,
-                        2 to s.fbCapsuleSizeLarge,
+                        0 to MobileUiStrings.feedbackFbCapsuleSizeSmall(zh),
+                        1 to MobileUiStrings.feedbackFbCapsuleSizeMedium(zh),
+                        2 to MobileUiStrings.feedbackFbCapsuleSizeLarge(zh),
                     ),
                     selectedValue = capsuleSize.ordinal,
                     onSelect = { idx ->
@@ -2769,7 +2744,7 @@ private fun ControlCenterTouchFeedbackPage(
                     .background(Color(0x17FFFFFF)),
             )
             L2SlimSlider(
-                label = s.glassTranslucencyTitle,
+                label = MobileUiStrings.settingsGlassTranslucencyTitle(zh),
                 valueText = "$latestDraggedTranslucency%",
                 fraction = latestDraggedTranslucency / 100f,
                 onFractionChange = { frac ->
@@ -2783,7 +2758,7 @@ private fun ControlCenterTouchFeedbackPage(
                 modifier = Modifier.padding(top = 6.dp, bottom = 2.dp),
             )
             L2SlimSlider(
-                label = s.glassBlurTitle,
+                label = MobileUiStrings.settingsGlassBlurTitle(zh),
                 valueText = "$latestDraggedBlur%",
                 fraction = latestDraggedBlur / 100f,
                 onFractionChange = { frac ->
@@ -2810,7 +2785,7 @@ private fun ControlCenterTouchFeedbackPage(
             contentAlignment = Alignment.Center,
         ) {
             Text(
-                text = s.fbResetDefault,
+                text = MobileUiStrings.feedbackFbResetDefault(zh),
                 color = CcText2,
                 fontSize = 10.5.sp,
                 lineHeight = 13.sp,
@@ -2828,7 +2803,7 @@ private fun ControlCenterTouchFeedbackPage(
         verticalArrangement = Arrangement.spacedBy(if (isDual) 10.dp else 8.dp),
     ) {
         P2SubHeader(
-            title = s.secTouchFeedback,
+            title = MobileUiStrings.feedbackSecTouchFeedback(zh),
             onBack = onBack,
             onClose = onClose,
             titleAccessory = if (isModified) {
@@ -2860,7 +2835,7 @@ private fun ControlCenterDisplayPage(
     onToggleRememberMonitorDpi: () -> Unit,
     onOpenCreateVirtualDisplay: () -> Unit,
 ) {
-    val s = RcL10n.current
+    val zh = LocalUiChinese.current
     val monitors = state.monitors
     val currentIndex = state.currentMonitorIndex
     val vCount = monitors.count { it.isVirtual }
@@ -2872,9 +2847,9 @@ private fun ControlCenterDisplayPage(
     ) {
         P2SubHeader(
             title = if (state.hostMac && state.vdriverStatus != VDRIVER_INSTALLED) {
-                s.fsNavDisplayTitleMac
+                MobileUiStrings.displayFsNavDisplayTitleMac(zh)
             } else {
-                s.fsNavDisplayTitle
+                MobileUiStrings.displayFsNavDisplayTitle(zh)
             },
             onBack = onBack,
             onClose = onClose,
@@ -2926,7 +2901,7 @@ private fun ControlCenterDisplayPage(
                                 )
                             }
                             Text(
-                                text = s.createVirtualDisplay,
+                                text = MobileUiStrings.displayCreateVirtualDisplay(zh),
                                 color = CcText1,
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.SemiBold,
@@ -2951,7 +2926,7 @@ private fun ControlCenterDisplayPage(
                             ) {
                                 Icon(
                                     imageVector = Icons.Rounded.Add,
-                                    contentDescription = s.createVirtualDisplay,
+                                    contentDescription = MobileUiStrings.displayCreateVirtualDisplay(zh),
                                     tint = CcInkDark,
                                     modifier = Modifier.size(13.dp),
                                 )
@@ -2965,13 +2940,13 @@ private fun ControlCenterDisplayPage(
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         CcCardHeader(
-                            title = s.fsAllDisplays,
-                            meta = if (s.isEn) "${monitors.size} total" else "共 ${monitors.size} 块",
+                            title = MobileUiStrings.displayFsAllDisplays(zh),
+                            meta = if (!zh) "${monitors.size} total" else "共 ${monitors.size} 块",
                         )
 
                         if (monitors.isEmpty()) {
                             Text(
-                                text = s.vdNoDisplayTitle,
+                                text = MobileUiStrings.displayVdNoDisplayTitle(zh),
                                 color = CcText3,
                                 fontSize = 11.5.sp,
                                 modifier = Modifier.padding(vertical = 8.dp),
@@ -2985,7 +2960,7 @@ private fun ControlCenterDisplayPage(
                             ) {
                                 monitors.forEachIndexed { i, m ->
                                     val isCurrent = i == currentIndex
-                                    val title = s.monitorTitle(monitors, i)
+                                    val title = monitorTitle(zh, monitors, i)
                                     val spec = "${m.width}×${m.height} · ${m.hz}Hz${m.scaleLabel}"
                                     Row(
                                         modifier = Modifier
@@ -3028,7 +3003,7 @@ private fun ControlCenterDisplayPage(
                                                         .padding(horizontal = 5.dp, vertical = 1.dp),
                                                 ) {
                                                     Text(
-                                                        text = s.monVirtual,
+                                                        text = MobileUiStrings.displayMonVirtual(zh),
                                                         color = Color(0xE6FFFFFF),
                                                         fontSize = 9.sp,
                                                         fontWeight = FontWeight.SemiBold,
@@ -3054,7 +3029,7 @@ private fun ControlCenterDisplayPage(
                                         ) {
                                             if (!isCurrent) {
                                                 P2PillButton(
-                                                    label = s.fsSwitch,
+                                                    label = MobileUiStrings.displayFsSwitch(zh),
                                                     primary = false,
                                                     onClick = { onSelectMonitor(i) },
                                                 )
@@ -3066,7 +3041,7 @@ private fun ControlCenterDisplayPage(
                                                         .padding(horizontal = 7.dp, vertical = 2.5.dp),
                                                 ) {
                                                     Text(
-                                                        text = "● ${s.fsCurrentBadge}",
+                                                        text = "● ${MobileUiStrings.displayFsCurrentBadge(zh)}",
                                                         color = CcBadgeGreenFg,
                                                         fontSize = 9.5.sp,
                                                         fontWeight = FontWeight.SemiBold,
@@ -3077,7 +3052,7 @@ private fun ControlCenterDisplayPage(
                                             }
                                             if (m.isVirtual && m.kind != VDISP_KIND_PERSISTENT && m.id.isNotEmpty()) {
                                                 P2PillButton(
-                                                    label = s.fsRemove,
+                                                    label = MobileUiStrings.displayFsRemove(zh),
                                                     danger = true,
                                                     onClick = { onCloseVirtualDisplay(m.id) },
                                                 )
@@ -3101,14 +3076,13 @@ private fun ControlCenterDisplayPage(
                             state = state,
                             onSet = onSetMonitorDpi,
                             onToggleRememberMonitorDpi = onToggleRememberMonitorDpi,
-                            darkSurface = true,
                         )
                     } else {
                         CcCardHeader(
-                            title = if (s.isEn) "Display Scaling" else "当前屏缩放",
+                            title = if (!zh) "Display Scaling" else "当前屏缩放",
                         )
                         Text(
-                            text = if (s.isEn) {
+                            text = if (!zh) {
                                 "DPI scaling controls appear when the host reports supported scale steps."
                             } else {
                                 "主机上报缩放档位后可在此实时调节显示器 DPI。"
@@ -3139,29 +3113,29 @@ private fun ControlCenterQualityPage(
     onClose: () -> Unit,
     onUpdateQuality: ((QualityPrefs) -> QualityPrefs) -> Unit,
 ) {
-    val s = RcL10n.current
+    val zh = LocalUiChinese.current
     val q = state.quality
     val pathKind by remember(liveStats) { derivedStateOf { liveStats.value.pathKind } }
     val showRouteOption = state.ownRelayCount > 0 || state.activeDevice?.hasSelfHostedRelay == true
     val pathLabel = when (pathKind) {
-        "direct" -> s.statusDirect
-        "relay" -> s.statusRelay
-        "public" -> if (s.isEn) "Trying direct" else "等待直连"
-        else -> if (q.relayOnly) s.statusRelay else s.statusDirect
+        "direct" -> MobileUiStrings.devicesStatusDirect(zh)
+        "relay" -> MobileUiStrings.devicesStatusRelay(zh)
+        "public" -> if (!zh) "Trying direct" else "等待直连"
+        else -> if (q.relayOnly) MobileUiStrings.devicesStatusRelay(zh) else MobileUiStrings.devicesStatusDirect(zh)
     }
 
-    val resOptions = remember(s) {
+    val resOptions = remember(zh) {
         listOf(
-            0 to s.fsAuto,
-            1 to s.fsNative,
+            0 to MobileUiStrings.sessionFsAuto(zh),
+            1 to MobileUiStrings.sessionFsNative(zh),
             1440 to "1440p",
             1080 to "1080p",
             720 to "720p",
         )
     }
-    val fpsOptions = remember(s) {
+    val fpsOptions = remember(zh) {
         listOf(
-            0 to s.fsAuto,
+            0 to MobileUiStrings.sessionFsAuto(zh),
             30 to "30",
             60 to "60",
             90 to "90",
@@ -3169,13 +3143,13 @@ private fun ControlCenterQualityPage(
             144 to "144",
         )
     }
-    val brOptions = remember(s) {
-        QualityPrefs.bitrateCapsMbps.map { mbps -> mbps to if (mbps == 0) s.fsAuto else "${mbps}M" }
+    val brOptions = remember(zh) {
+        QualityPrefs.bitrateCapsMbps.map { mbps -> mbps to if (mbps == 0) MobileUiStrings.sessionFsAuto(zh) else "${mbps}M" }
     }
-    val chromaOptions = remember(s) {
+    val chromaOptions = remember(zh) {
         listOf(
-            0 to s.fsChromaSave,
-            1 to s.fsChromaSharp,
+            0 to MobileUiStrings.sessionFsChromaSave(zh),
+            1 to MobileUiStrings.sessionFsChromaSharp(zh),
         )
     }
 
@@ -3183,7 +3157,7 @@ private fun ControlCenterQualityPage(
         modifier = if (isDual) Modifier.fillMaxSize() else Modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        P2SubHeader(title = s.fsNavQualityTitle, onBack = onBack, onClose = onClose)
+        P2SubHeader(title = MobileUiStrings.sessionFsNavQualityTitle(zh), onBack = onBack, onClose = onClose)
 
         CcSubGrid2(
             wide = isDual,
@@ -3196,7 +3170,7 @@ private fun ControlCenterQualityPage(
                     verticalArrangement = if (isDual) Arrangement.SpaceBetween else Arrangement.spacedBy(9.dp),
                 ) {
                     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        P2SectionLabel(s.fsResolution)
+                        P2SectionLabel(MobileUiStrings.sessionFsResolution(zh))
                         P2SegmentedBar(
                             options = resOptions,
                             selectedValue = q.resPreset,
@@ -3204,7 +3178,7 @@ private fun ControlCenterQualityPage(
                         )
                     }
                     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        P2SectionLabel("${s.fsFps} (fps)")
+                        P2SectionLabel("${MobileUiStrings.sessionFsFps(zh)} (fps)")
                         P2SegmentedBar(
                             options = fpsOptions,
                             selectedValue = q.fpsPreset,
@@ -3213,7 +3187,7 @@ private fun ControlCenterQualityPage(
                         )
                     }
                     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        P2SectionLabel(s.fsBitrateLimit)
+                        P2SectionLabel(MobileUiStrings.sessionFsBitrateLimit(zh))
                         P2SegmentedBar(
                             options = brOptions,
                             selectedValue = q.mbpsPreset,
@@ -3222,7 +3196,7 @@ private fun ControlCenterQualityPage(
                         )
                     }
                     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        P2SectionLabel(s.fsChromaTitle)
+                        P2SectionLabel(MobileUiStrings.sessionFsChromaTitle(zh))
                         P2SegmentedBar(
                             options = chromaOptions,
                             selectedValue = if (q.yuv444) 1 else 0,
@@ -3236,7 +3210,7 @@ private fun ControlCenterQualityPage(
                     modifier = if (isDual) Modifier.fillMaxSize() else Modifier.fillMaxWidth(),
                 ) {
                     CcCardHeader(
-                        title = if (s.isEn) "Connection & HUD" else "连接与状态浮层",
+                        title = if (!zh) "Connection & HUD" else "连接与状态浮层",
                         trailing = {
                             P2StatusBadge(text = pathLabel, accentGreen = true)
                         },
@@ -3244,8 +3218,8 @@ private fun ControlCenterQualityPage(
 
                     if (showRouteOption) {
                         P2ToggleRow(
-                            title = s.fsRelayOnlyTitle,
-                            subtitle = "${s.fsRelayOnlySub} · ${if (s.isEn) "Now: $pathLabel" else "当前：$pathLabel"}",
+                            title = MobileUiStrings.sessionFsRelayOnlyTitle(zh),
+                            subtitle = "${MobileUiStrings.sessionFsRelayOnlySub(zh)} · ${if (!zh) "Now: $pathLabel" else "当前：$pathLabel"}",
                             checked = q.relayOnly,
                             onCheckedChange = { on -> onUpdateQuality { it.copy(relayOnly = on) } },
                         )
@@ -3253,8 +3227,8 @@ private fun ControlCenterQualityPage(
                     }
 
                     P2ToggleRow(
-                        title = s.fsShowStatsHudTitle,
-                        subtitle = if (s.isEn) {
+                        title = MobileUiStrings.sessionFsShowStatsHudTitle(zh),
+                        subtitle = if (!zh) {
                             "Live fps, latency, bitrate & route overlay"
                         } else {
                             "实时显示 fps、延迟、码率与传输路径"
@@ -3279,7 +3253,7 @@ private fun ControlCenterQualityPage(
                             .padding(horizontal = 11.dp, vertical = 9.dp),
                     ) {
                         Text(
-                            text = if (s.isEn) {
+                            text = if (!zh) {
                                 "Stream: $resText · ${stats.fps} fps · $bitrateText\nDecode: Auto hardware fallback"
                             } else {
                                 "当前流：$resText · ${stats.fps} fps · $bitrateText\n解码：硬件自动降级（不支持手动切换）"
@@ -3305,17 +3279,17 @@ private fun ControlCenterAudioPage(
     onSetLossless: (Boolean) -> Unit,
     onSetChannels: (Int) -> Unit,
 ) {
-    val s = RcL10n.current
-    val codecOptions = remember(s) {
+    val zh = LocalUiChinese.current
+    val codecOptions = remember(zh) {
         listOf(
-            0 to s.fsAudioStd,
-            1 to s.fsAudioLosslessShort,
+            0 to MobileUiStrings.audioFsAudioStd(zh),
+            1 to MobileUiStrings.audioFsAudioLosslessShort(zh),
         )
     }
-    val channelOptions = remember(s) {
+    val channelOptions = remember(zh) {
         listOf(
-            2 to s.fsStereo,
-            1 to s.fsMono,
+            2 to MobileUiStrings.audioFsStereo(zh),
+            1 to MobileUiStrings.audioFsMono(zh),
         )
     }
     val rateText = if (audio.activeRateHz > 0) {
@@ -3332,7 +3306,7 @@ private fun ControlCenterAudioPage(
         modifier = if (isDual) Modifier.fillMaxSize() else Modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        P2SubHeader(title = s.fsAudioSubTitle, onBack = onBack, onClose = onClose)
+        P2SubHeader(title = MobileUiStrings.audioFsAudioSubTitle(zh), onBack = onBack, onClose = onClose)
 
         CcSubGrid2(
             wide = isDual,
@@ -3344,8 +3318,8 @@ private fun ControlCenterAudioPage(
                     modifier = if (isDual) Modifier.fillMaxSize() else Modifier.fillMaxWidth(),
                 ) {
                     CcCardHeader(
-                        title = s.fsAudioCodec,
-                        meta = if (audio.lossless) s.fsAudioLosslessShort else "Opus",
+                        title = MobileUiStrings.audioFsAudioCodec(zh),
+                        meta = if (audio.lossless) MobileUiStrings.audioFsAudioLosslessShort(zh) else "Opus",
                     )
                     P2SegmentedBar(
                         options = codecOptions,
@@ -3354,13 +3328,13 @@ private fun ControlCenterAudioPage(
                     )
                     Text(
                         text = if (audio.lossless) {
-                            if (s.isEn) {
+                            if (!zh) {
                                 "Lossless PCM: zero compression loss for LAN listening and media; higher bandwidth."
                             } else {
                                 "无损 24-bit PCM：零压缩损耗，适合局域网监听与影音，带宽占用较高。"
                             }
                         } else {
-                            if (s.isEn) {
+                            if (!zh) {
                                 "Standard Opus 48 kHz: ultra-low latency and bandwidth, stays stable on weak networks."
                             } else {
                                 "标准 Opus 48 kHz：极低延迟与低带宽占用，弱网下依然稳定清晰。"
@@ -3378,8 +3352,8 @@ private fun ControlCenterAudioPage(
                     modifier = if (isDual) Modifier.fillMaxSize() else Modifier.fillMaxWidth(),
                 ) {
                     CcCardHeader(
-                        title = s.fsAudioChannel,
-                        meta = if (audio.channels == 1) s.fsMono else s.fsStereo,
+                        title = MobileUiStrings.audioFsAudioChannel(zh),
+                        meta = if (audio.channels == 1) MobileUiStrings.audioFsMono(zh) else MobileUiStrings.audioFsStereo(zh),
                     )
                     P2SegmentedBar(
                         options = channelOptions,
@@ -3401,7 +3375,7 @@ private fun ControlCenterAudioPage(
                             verticalArrangement = Arrangement.spacedBy(1.5.dp),
                         ) {
                             Text(
-                                text = if (s.isEn) "Sample Rate (Auto)" else "当前采样率（系统自动协商）",
+                                text = if (!zh) "Sample Rate (Auto)" else "当前采样率（系统自动协商）",
                                 color = CcText1,
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.Medium,
@@ -3409,7 +3383,7 @@ private fun ControlCenterAudioPage(
                                 overflow = TextOverflow.Ellipsis,
                             )
                             Text(
-                                text = if (s.isEn) {
+                                text = if (!zh) {
                                     "Matched to native AudioTrack output"
                                 } else {
                                     "由本机 AudioTrack 原生输出采样率决定"
@@ -3442,7 +3416,7 @@ private fun ControlCenterGamepadPage(
     onLayoutChange: (VirtualGamepadLayoutConfig) -> Unit,
     onInstallDriver: () -> Unit,
 ) {
-    val s = RcL10n.current
+    val zh = LocalUiChinese.current
     val context = LocalContext.current
     var lastPreviewMs by remember { mutableLongStateOf(0L) }
     val compact = LocalConfiguration.current.screenWidthDp < 560
@@ -3465,7 +3439,7 @@ private fun ControlCenterGamepadPage(
         modifier = if (isDual) Modifier.fillMaxSize() else Modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        P2SubHeader(title = s.fsNavGamepadTitle, onBack = onBack, onClose = onClose)
+        P2SubHeader(title = MobileUiStrings.gamepadFsNavGamepadTitle(zh), onBack = onBack, onClose = onClose)
 
         CcSubGrid2(
             wide = isDual,
@@ -3477,11 +3451,11 @@ private fun ControlCenterGamepadPage(
                     modifier = if (isDual) Modifier.fillMaxSize() else Modifier.fillMaxWidth(),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    CcCardHeader(title = if (s.isEn) "Gamepad Mode" else "手柄模式")
+                    CcCardHeader(title = if (!zh) "Gamepad Mode" else "手柄模式")
 
                     P2ToggleRow(
-                        title = s.fsShowGamepad,
-                        subtitle = s.fsShowGamepadSub,
+                        title = MobileUiStrings.gamepadFsShowGamepad(zh),
+                        subtitle = MobileUiStrings.gamepadFsShowGamepadSub(zh),
                         checked = virtualGamepadOpen,
                         onCheckedChange = onToggleGamepad,
                     )
@@ -3489,11 +3463,11 @@ private fun ControlCenterGamepadPage(
 
                     val lockForced = layout.pureGamepadMode
                     P2ToggleRow(
-                        title = if (s.isEn) "Lock Touch (No Mouse)" else "防误触锁定（屏蔽鼠标）",
+                        title = if (!zh) "Lock Touch (No Mouse)" else "防误触锁定（屏蔽鼠标）",
                         subtitle = if (lockForced) {
-                            if (s.isEn) "Locked on in Pure Gamepad mode" else "纯手柄模式下强制开启"
+                            if (!zh) "Locked on in Pure Gamepad mode" else "纯手柄模式下强制开启"
                         } else {
-                            if (s.isEn) "Block stray touches outside buttons" else "开启后空白区域不再触发鼠标点击"
+                            if (!zh) "Block stray touches outside buttons" else "开启后空白区域不再触发鼠标点击"
                         },
                         checked = layout.effectiveLockTouch,
                         enabled = !lockForced,
@@ -3504,8 +3478,8 @@ private fun ControlCenterGamepadPage(
                     P2MenuSep(verticalPadding = 0.dp)
 
                     P2ToggleRow(
-                        title = if (s.isEn) "Pure Gamepad (Black Screen)" else "纯手柄模式（黑屏省电）",
-                        subtitle = if (s.isEn) "OLED black background, controls only" else "隐藏视频画面，仅将手机作为纯无线手柄",
+                        title = if (!zh) "Pure Gamepad (Black Screen)" else "纯手柄模式（黑屏省电）",
+                        subtitle = if (!zh) "OLED black background, controls only" else "隐藏视频画面，仅将手机作为纯无线手柄",
                         checked = layout.pureGamepadMode,
                         onCheckedChange = { next ->
                             onLayoutChange(layout.copy(pureGamepadMode = next))
@@ -3520,8 +3494,8 @@ private fun ControlCenterGamepadPage(
                     }
 
                     P2ActionRow(
-                        title = s.fsEditGamepadLayout,
-                        trailingText = if (s.isEn) "Position · Size · Feel ›" else "位置 · 大小 · 单键手感 ›",
+                        title = MobileUiStrings.gamepadFsEditGamepadLayout(zh),
+                        trailingText = if (!zh) "Position · Size · Feel ›" else "位置 · 大小 · 单键手感 ›",
                         onClick = onStartEditLayout,
                     )
                 }
@@ -3531,12 +3505,12 @@ private fun ControlCenterGamepadPage(
                     modifier = if (isDual) Modifier.fillMaxSize() else Modifier.fillMaxWidth(),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    CcCardHeader(title = if (s.isEn) "Opacity · Rumble · Driver" else "透明度 · 震动 · 驱动")
+                    CcCardHeader(title = if (!zh) "Opacity · Rumble · Driver" else "透明度 · 震动 · 驱动")
 
                     val transparency = (1f - (alphaEdit.pending ?: layout.alpha)).coerceIn(0f, 1f)
                     val transparencyPct = (transparency * 100f).roundToInt().coerceIn(0, 100)
                     P2GamepadSliderRow(
-                        label = s.fsGpOpacity,
+                        label = MobileUiStrings.gamepadFsGpOpacity(zh),
                         valueText = "$transparencyPct%",
                         fraction = transparency,
                         onValueChangeFinished = alphaEdit::finish,
@@ -3547,8 +3521,8 @@ private fun ControlCenterGamepadPage(
 
                     val rumPct = (rumble * 100f).roundToInt().coerceIn(0, 100)
                     P2GamepadSliderRow(
-                        label = s.fsGpGameRumble,
-                        valueText = if (rumPct == 0) (if (s.isEn) "Off" else "关") else "$rumPct%",
+                        label = MobileUiStrings.gamepadFsGpGameRumble(zh),
+                        valueText = if (rumPct == 0) (MobileUiStrings.feedbackFbToggleOff(zh)) else "$rumPct%",
                         fraction = rumble.coerceIn(0f, 1f),
                         onValueChangeFinished = rumbleEdit::finish,
                         onFractionChange = { f ->
@@ -3568,11 +3542,11 @@ private fun ControlCenterGamepadPage(
                     }
 
                     val driverSub = when (gamepadDriverStatus) {
-                        GDRIVER_INSTALLED -> s.fsGpDriverReadySub
-                        GDRIVER_NOT_INSTALLED -> s.fsGpDriverMissingSub
-                        GDRIVER_INSTALLING -> s.fsGpDriverInstallingSub
-                        GDRIVER_FAILED -> gamepadDriverError.ifBlank { s.fsGpDriverFailedSub }
-                        else -> s.fsGpDriverUnknownSub
+                        GDRIVER_INSTALLED -> MobileUiStrings.gamepadFsGpDriverReadySub(zh)
+                        GDRIVER_NOT_INSTALLED -> MobileUiStrings.gamepadFsGpDriverMissingSub(zh)
+                        GDRIVER_INSTALLING -> MobileUiStrings.gamepadFsGpDriverInstallingSub(zh)
+                        GDRIVER_FAILED -> gamepadDriverError.ifBlank { MobileUiStrings.gamepadFsGpDriverFailedSub(zh) }
+                        else -> MobileUiStrings.gamepadFsGpDriverUnknownSub(zh)
                     }
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -3584,7 +3558,7 @@ private fun ControlCenterGamepadPage(
                             verticalArrangement = Arrangement.spacedBy(1.5.dp),
                         ) {
                             Text(
-                                text = s.fsGpDriverTitle,
+                                text = MobileUiStrings.gamepadFsGpDriverTitle(zh),
                                 color = CcText1,
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.Medium,
@@ -3600,9 +3574,9 @@ private fun ControlCenterGamepadPage(
                             )
                         }
                         when (gamepadDriverStatus) {
-                            GDRIVER_INSTALLED -> P2StatusBadge(text = s.fsGpDriverReadyBadge, accentGreen = true)
+                            GDRIVER_INSTALLED -> P2StatusBadge(text = MobileUiStrings.gamepadFsGpDriverReadyBadge(zh), accentGreen = true)
                             GDRIVER_NOT_INSTALLED -> P2PillButton(
-                                label = s.btnInstallGamepadDriver,
+                                label = MobileUiStrings.gamepadBtnInstallGamepadDriver(zh),
                                 primary = true,
                                 onClick = onInstallDriver,
                             )
@@ -3622,11 +3596,11 @@ private fun ControlCenterGamepadPage(
                                 )
                             }
                             GDRIVER_FAILED -> P2PillButton(
-                                label = s.retry,
+                                label = MobileUiStrings.commonRetry(zh),
                                 danger = true,
                                 onClick = onInstallDriver,
                             )
-                            else -> P2StatusBadge(text = s.fsGpDriverOldBadge, accentGreen = false)
+                            else -> P2StatusBadge(text = MobileUiStrings.gamepadFsGpDriverOldBadge(zh), accentGreen = false)
                         }
                     }
                 }
@@ -3649,7 +3623,7 @@ private fun ControlCenterSecurityPage(
     onSendCtrlAltDel: () -> Unit,
     onShowToast: (String) -> Unit,
 ) {
-    val s = RcL10n.current
+    val zh = LocalUiChinese.current
     val canTogglePrivacy = state.sessionPhase == SessionPhase.Connected &&
         state.privacyAllowed &&
         state.pendingPrivacy == null
@@ -3663,18 +3637,18 @@ private fun ControlCenterSecurityPage(
         state.vdisplayPref.privacyOverlay
     }
     val privacySub = when {
-        !state.privacyAllowed -> s.privacyNoPerm
-        state.pendingPrivacy == true -> s.privacyStarting
-        state.pendingPrivacy == false -> s.privacyStopping
-        state.privacyScreen -> s.privacyOnDesc
-        else -> s.privacyOffDesc
+        !state.privacyAllowed -> MobileUiStrings.securityPrivacyNoPerm(zh)
+        state.pendingPrivacy == true -> MobileUiStrings.securityPrivacyStarting(zh)
+        state.pendingPrivacy == false -> MobileUiStrings.securityPrivacyStopping(zh)
+        state.privacyScreen -> MobileUiStrings.securityPrivacyOnDesc(zh)
+        else -> MobileUiStrings.securityPrivacyOffDesc(zh)
     }
 
     Column(
         modifier = if (isDual) Modifier.fillMaxSize() else Modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        P2SubHeader(title = s.fsNavSecurityTitle, onBack = onBack, onClose = onClose)
+        P2SubHeader(title = MobileUiStrings.securityFsNavSecurityTitle(zh), onBack = onBack, onClose = onClose)
 
         CcSubGrid2(
             wide = isDual,
@@ -3687,16 +3661,16 @@ private fun ControlCenterSecurityPage(
                     verticalArrangement = Arrangement.spacedBy(5.dp),
                 ) {
                     CcCardHeader(
-                        title = if (s.isEn) "Privacy & Auto-Lock" else "隐私屏与自动锁屏",
+                        title = if (!zh) "Privacy & Auto-Lock" else "隐私屏与自动锁屏",
                         trailing = if (state.privacyScreen) {
-                            { P2StatusBadge(text = s.fsPrivacyOnShort, accentGreen = true) }
+                            { P2StatusBadge(text = MobileUiStrings.securityFsPrivacyOnShort(zh), accentGreen = true) }
                         } else {
                             null
                         },
                     )
 
                     P2ToggleRow(
-                        title = s.privacyScreen,
+                        title = MobileUiStrings.securityPrivacyScreen(zh),
                         subtitle = privacySub,
                         checked = state.pendingPrivacy ?: state.privacyScreen,
                         enabled = canTogglePrivacy,
@@ -3723,8 +3697,8 @@ private fun ControlCenterSecurityPage(
                     P2MenuSep(verticalPadding = 0.dp)
 
                     P2ToggleRow(
-                        title = s.privacyAutoEnable,
-                        subtitle = if (s.isEn) "Auto-enable when connecting to this PC" else "建立会话后自动启用隐私屏",
+                        title = MobileUiStrings.securityPrivacyAutoEnable(zh),
+                        subtitle = if (!zh) "Auto-enable when connecting to this PC" else "建立会话后自动启用隐私屏",
                         checked = state.vdisplayPref.autoPrivacy,
                         enabled = state.privacyAllowed,
                         onCheckedChange = { onToggleAutoPrivacy() },
@@ -3733,17 +3707,17 @@ private fun ControlCenterSecurityPage(
                     P2MenuSep(verticalPadding = 0.dp)
 
                     P2ToggleRow(
-                        title = s.lockOnDisconnect,
+                        title = MobileUiStrings.securityLockOnDisconnect(zh),
                         subtitle = when {
-                            lockForced -> s.fsPrivacyForcedLockSub
-                            state.hostMac -> s.fsLockOnDiscMacSub
-                            else -> s.fsLockOnDiscNormalSub
+                            lockForced -> MobileUiStrings.securityFsPrivacyForcedLockSub(zh)
+                            state.hostMac -> MobileUiStrings.securityFsLockOnDiscMacSub(zh)
+                            else -> MobileUiStrings.securityFsLockOnDiscNormalSub(zh)
                         },
                         checked = state.vdisplayPref.lockOnDisconnect || lockForced,
                         enabled = state.privacyAllowed && !lockForced,
-                        lockedBadge = if (lockForced) s.fsPrivacyLockedBadge else null,
+                        lockedBadge = if (lockForced) MobileUiStrings.securityFsPrivacyLockedBadge(zh) else null,
                         onDisabledClick = if (lockForced) {
-                            { onShowToast(s.fsPrivacyForcedLockSub) }
+                            { onShowToast(MobileUiStrings.securityFsPrivacyForcedLockSub(zh)) }
                         } else {
                             null
                         },
@@ -3761,7 +3735,7 @@ private fun ControlCenterSecurityPage(
                                 horizontalArrangement = Arrangement.SpaceBetween,
                             ) {
                                 Text(
-                                    text = s.privacyModeLabel,
+                                    text = MobileUiStrings.securityPrivacyModeLabel(zh),
                                     color = CcText2,
                                     fontSize = 11.sp,
                                     fontWeight = FontWeight.Medium,
@@ -3769,7 +3743,7 @@ private fun ControlCenterSecurityPage(
                                 )
                                 if (state.privacyScreen) {
                                     Text(
-                                        text = s.privacyModeSwitchHint,
+                                        text = MobileUiStrings.securityPrivacyModeSwitchHint(zh),
                                         color = CcText3,
                                         fontSize = 10.sp,
                                         maxLines = 1,
@@ -3778,13 +3752,13 @@ private fun ControlCenterSecurityPage(
                             }
                             P2PrivacyModeSelector(
                                 overlaySelected = activeOverlay,
-                                overlayLabel = s.privacyModeOverlay,
-                                physicalLabel = s.privacyModePhysical,
+                                overlayLabel = MobileUiStrings.securityPrivacyModeOverlay(zh),
+                                physicalLabel = MobileUiStrings.securityPrivacyModePhysical(zh),
                                 enabled = canSwitchMode,
                                 physicalEnabled = !state.hostLinux,
                                 onSelect = onSetPrivacyOverlay,
                                 onDisabledClick = if (state.privacyScreen) {
-                                    { onShowToast(s.privacyModeSwitchHint) }
+                                    { onShowToast(MobileUiStrings.securityPrivacyModeSwitchHint(zh)) }
                                 } else {
                                     null
                                 },
@@ -3798,19 +3772,19 @@ private fun ControlCenterSecurityPage(
                     modifier = if (isDual) Modifier.fillMaxSize() else Modifier.fillMaxWidth(),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    CcCardHeader(title = s.fsSystemControlShort)
+                    CcCardHeader(title = MobileUiStrings.securityFsSystemControlShort(zh))
 
                     if (state.hostMac) {
                         P2ActionRow(
-                            title = s.fsForceQuitMac,
+                            title = MobileUiStrings.securityFsForceQuitMac(zh),
                             trailingText = "⌥⌘Esc",
                             onClick = onSendCtrlAltDel,
                         )
                     } else {
                         P2ActionRow(
-                            title = s.fsSendCtrlAltDel,
-                            subtitle = if (s.isEn) "Open remote Windows security options" else "呼出远程 Windows 安全选项界面",
-                            trailingText = "${s.fsSecurityScreenHint} ›",
+                            title = MobileUiStrings.securityFsSendCtrlAltDel(zh),
+                            subtitle = if (!zh) "Open remote Windows security options" else "呼出远程 Windows 安全选项界面",
+                            trailingText = "${MobileUiStrings.securityFsSecurityScreenHint(zh)} ›",
                             onClick = onSendCtrlAltDel,
                         )
                     }
@@ -3818,17 +3792,17 @@ private fun ControlCenterSecurityPage(
                     if (state.remoteLocked && state.remoteCanUnlock) {
                         val hasSaved = state.activeDevice?.id?.let { state.unlockVaultMeta.containsKey(it) } == true
                         P2ActionRow(
-                            title = if (s.isEn) {
+                            title = if (!zh) {
                                 if (hasSaved) "Unlock Now" else "Unlock Screen"
                             } else {
                                 if (hasSaved) "一键解锁" else "解锁屏幕"
                             },
-                            subtitle = if (s.isEn) {
+                            subtitle = if (!zh) {
                                 "Enter PIN or password while locked"
                             } else {
                                 "对方处于锁屏状态时输入 PIN / 密码解锁"
                             },
-                            trailingText = if (s.isEn) {
+                            trailingText = if (!zh) {
                                 "Unlock ›"
                             } else {
                                 if (hasSaved) "已存凭据 ›" else "解锁 ›"
@@ -3949,19 +3923,11 @@ private fun P2PrivacyModeSelector(
 internal fun P2SubHeader(
     title: String,
     onBack: () -> Unit,
-) {
-    P2SubHeader(title = title, onBack = onBack, onClose = null, headerAction = null)
-}
-
-@Composable
-internal fun P2SubHeader(
-    title: String,
-    onBack: () -> Unit,
-    onClose: (() -> Unit)?,
+    onClose: (() -> Unit)? = null,
     headerAction: (@Composable RowScope.() -> Unit)? = null,
     titleAccessory: (@Composable RowScope.() -> Unit)? = null,
 ) {
-    val s = RcL10n.current
+    val zh = LocalUiChinese.current
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -3987,7 +3953,7 @@ internal fun P2SubHeader(
                 modifier = Modifier.size(14.dp),
             )
             Text(
-                text = s.back,
+                text = MobileUiStrings.commonBack(zh),
                 color = Color(0xF2FFFFFF),
                 fontSize = 11.5.sp,
                 fontWeight = FontWeight.Medium,
@@ -4025,61 +3991,8 @@ internal fun P2SubHeader(
         if (onClose != null) {
             CcCircleIconButton(
                 icon = Icons.Rounded.Close,
-                contentDescription = s.close,
+                contentDescription = MobileUiStrings.commonClose(zh),
                 onClick = onClose,
-            )
-        }
-    }
-}
-
-@Composable
-internal fun P2SubHeaderLinkRow(
-    left: String,
-    right: String,
-    onRightClick: () -> Unit,
-) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 2.dp, vertical = 2.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        Text(
-            text = left,
-            color = CcText3,
-            fontSize = 11.sp,
-            lineHeight = 14.sp,
-            fontWeight = FontWeight.Medium,
-            maxLines = 1,
-        )
-        Spacer(modifier = Modifier.weight(1f))
-        Row(
-            modifier = Modifier
-                .clip(CircleShape)
-                .clickable(
-                    interactionSource = remember { MutableInteractionSource() },
-                    indication = null,
-                    onClick = onRightClick,
-                )
-                .padding(horizontal = 2.dp, vertical = 1.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(2.dp),
-        ) {
-            Text(
-                text = right,
-                color = CcText2,
-                fontSize = 11.sp,
-                lineHeight = 14.sp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.widthIn(max = 176.dp),
-            )
-            Icon(
-                imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
-                contentDescription = null,
-                tint = CcText3,
-                modifier = Modifier.size(13.dp),
             )
         }
     }

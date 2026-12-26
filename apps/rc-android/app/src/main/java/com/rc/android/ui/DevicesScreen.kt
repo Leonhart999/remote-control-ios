@@ -153,7 +153,7 @@ fun DevicesScreen(
     onOpenSettings: () -> Unit,
 ) {
     val c = RcThemeColors.current
-    val s = RcL10n.current
+    val zh = LocalUiChinese.current
     val clipboard = LocalClipboardManager.current
     val fileVm: RcViewModel = androidx.lifecycle.viewmodel.compose.viewModel()
     val pendingSendPeerId = rememberSaveable { mutableStateOf<String?>(null) }
@@ -162,7 +162,7 @@ fun DevicesScreen(
     }
     val sendFiles: (DeviceItem) -> Unit = { device ->
         if (!device.isOnline) {
-            fileVm.showToast(s.fileTargetUnavailable(device.status))
+            fileVm.showToast(fileTargetUnavailable(zh, device.status))
         } else if (pendingSendPeerId.value == null) {
             pendingSendPeerId.value = device.id
             filePicker.launch(arrayOf("*/*"))
@@ -170,15 +170,11 @@ fun DevicesScreen(
     }
     var textPeer by remember { mutableStateOf<String?>(null) }
     val sendText: (DeviceItem) -> Unit = { device ->
-        if (device.isOnline) textPeer = device.id else fileVm.showToast(s.fileTargetUnavailable(device.status))
+        if (device.isOnline) textPeer = device.id else fileVm.showToast(fileTargetUnavailable(zh, device.status))
     }
     val devices by fileVm.devices.collectAsState()
     val incomingTexts by RcViewModel.receivedTexts.collectAsState()
-    val fileTransfers by RcViewModel.fileTransfers.collectAsState()
-    val dismissedTransferIds by RcViewModel.dismissedFileTransferIds.collectAsState()
-    val visibleFileTransfers = remember(fileTransfers, dismissedTransferIds) {
-        fileTransfers.filter { it.isActive || it.jobId !in dismissedTransferIds }
-    }
+    val visibleFileTransfers by RcViewModel.visibleFileTransfers.collectAsState()
     val recentFile by fileVm.lastReceivedFile.collectAsState()
     val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
@@ -282,7 +278,7 @@ fun DevicesScreen(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             DevicesAddButton(
-                                contentDescription = s.addComputerDesc,
+                                contentDescription = MobileUiStrings.devicesAddComputerDesc(zh),
                                 onClick = {
                                     onClearPasteFeedback()
                                     addSheetOpen = true
@@ -291,7 +287,7 @@ fun DevicesScreen(
                             )
                             LiquidNavCircleButton(
                                 onClick = onOpenSettings,
-                                contentDescription = s.settings,
+                                contentDescription = MobileUiStrings.commonSettings(zh),
                             ) {
                                 GearIcon(tint = c.label, size = 17.5.dp, strokeWidth = 1.65.dp)
                             }
@@ -397,9 +393,9 @@ fun DevicesScreen(
                                 Spacer(Modifier.width(8.dp))
                                 Text(
                                     text = when {
-                                        isRefreshing -> s.scanningLan
-                                        readyToRefresh -> s.releaseToRefresh
-                                        else -> s.pullToRefresh
+                                        isRefreshing -> MobileUiStrings.devicesScanningLan(zh)
+                                        readyToRefresh -> MobileUiStrings.devicesReleaseToRefresh(zh)
+                                        else -> MobileUiStrings.devicesPullToRefresh(zh)
                                     },
                                     color = c.label2,
                                     fontSize = 12.5.sp,
@@ -446,7 +442,7 @@ fun DevicesScreen(
                                     modifier = Modifier.padding(bottom = 22.dp),
                                 ) {
                                     Text(
-                                        text = "${s.initFailedPrefix}${state.initError}",
+                                        text = "${MobileUiStrings.devicesInitFailedPrefix(zh)}${state.initError}",
                                         color = c.redText,
                                         fontSize = 13.sp,
                                         modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
@@ -458,7 +454,7 @@ fun DevicesScreen(
                         if (activeDevices.isNotEmpty()) {
                             deviceGroupItems(
                                 groupKey = "active",
-                                title = s.availableComputers,
+                                title = MobileUiStrings.devicesDiscoveredSection(zh),
                                 devices = activeDevices,
                                 wideRows = activeRows,
                                 isWide = isWide,
@@ -496,7 +492,7 @@ fun DevicesScreen(
                                         .padding(bottom = 22.dp),
                                     verticalArrangement = Arrangement.spacedBy(7.dp),
                                 ) {
-                                    DeviceSectionHeader(title = s.availableComputers, count = 0)
+                                    DeviceSectionHeader(title = MobileUiStrings.devicesDiscoveredSection(zh), count = 0)
                                     LiquidGlassGroup {
                                         Row(
                                             modifier = Modifier
@@ -508,7 +504,7 @@ fun DevicesScreen(
                                             StatusDot(color = c.label2, breathing = animationsActive, size = 7.dp)
                                             Spacer(Modifier.width(10.dp))
                                             Text(
-                                                text = s.scanningLanEmpty,
+                                                text = MobileUiStrings.devicesScanningLanEmpty(zh),
                                                 color = c.label2,
                                                 fontSize = 13.5.sp,
                                             )
@@ -521,7 +517,7 @@ fun DevicesScreen(
                         if (offlineDevices.isNotEmpty()) {
                             deviceGroupItems(
                                 groupKey = "offline",
-                                title = s.offlineComputers,
+                                title = MobileUiStrings.devicesOfflineSection(zh),
                                 devices = offlineDevices,
                                 wideRows = offlineRows,
                                 isWide = isWide,
@@ -555,7 +551,7 @@ fun DevicesScreen(
 
                         item(key = "footnote") {
                             Text(
-                                text = s.homeFootnote,
+                                text = MobileUiStrings.devicesHomeFootnote(zh),
                                 color = c.label3,
                                 fontSize = 12.sp,
                                 lineHeight = 18.sp,
@@ -673,7 +669,7 @@ fun DevicesScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
                         Text(
-                            text = s.addSheetTitle,
+                            text = MobileUiStrings.devicesAddSheetTitle(zh),
                             color = c.label,
                             fontSize = 18.sp,
                             fontWeight = FontWeight.Bold,
@@ -692,7 +688,7 @@ fun DevicesScreen(
                         ) {
                             Icon(
                                 imageVector = Icons.Rounded.Close,
-                                contentDescription = s.close,
+                                contentDescription = MobileUiStrings.commonClose(zh),
                                 tint = c.label2,
                                 modifier = Modifier.size(15.dp),
                             )
@@ -746,14 +742,14 @@ fun DevicesScreen(
                         }
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = s.scanHeroTitle,
+                                text = MobileUiStrings.devicesScanHeroTitle(zh),
                                 color = c.label,
                                 fontSize = 15.5.sp,
                                 fontWeight = FontWeight.Bold,
                                 letterSpacing = (-0.15).sp,
                             )
                             Text(
-                                text = s.scanHeroSubtitle,
+                                text = MobileUiStrings.devicesScanHeroSubtitle(zh),
                                 color = c.label2,
                                 fontSize = 12.sp,
                                 lineHeight = 16.sp,
@@ -777,7 +773,7 @@ fun DevicesScreen(
                     ) {
                         Box(Modifier.weight(1f).height(0.5.dp).background(c.separator))
                         Text(
-                            text = s.addSheetOr,
+                            text = MobileUiStrings.devicesAddSheetOr(zh),
                             color = c.label3,
                             fontSize = 11.5.sp,
                             fontWeight = FontWeight.Medium,
@@ -804,7 +800,7 @@ fun DevicesScreen(
                     ) {
                         if (codeText.isEmpty()) {
                             Text(
-                                text = s.pastePlaceholder,
+                                text = MobileUiStrings.devicesPastePlaceholder(zh),
                                 color = c.label3,
                                 fontSize = 14.sp,
                             )
@@ -849,7 +845,7 @@ fun DevicesScreen(
                                 )
                             }
                             Text(
-                                text = s.localizeNativeMessage(fb.message),
+                                text = localizeNativeMessage(zh, fb.message),
                                 color = if (fb.ok) c.greenText else c.redText,
                                 fontSize = 12.5.sp,
                             )
@@ -875,7 +871,7 @@ fun DevicesScreen(
                             contentAlignment = Alignment.Center,
                         ) {
                             Text(
-                                text = s.pasteFromClipboard,
+                                text = MobileUiStrings.devicesPasteFromClipboard(zh),
                                 color = c.label,
                                 fontSize = 15.sp,
                                 fontWeight = FontWeight.SemiBold,
@@ -905,7 +901,7 @@ fun DevicesScreen(
                                 )
                             } else {
                                 Text(
-                                    text = s.btnAdd,
+                                    text = MobileUiStrings.devicesBtnAdd(zh),
                                     color = c.onPrimary,
                                     fontSize = 15.sp,
                                     fontWeight = FontWeight.SemiBold,
@@ -999,7 +995,7 @@ private fun DeviceSectionHeader(
     count: Int,
 ) {
     val c = RcThemeColors.current
-    val s = RcL10n.current
+    val zh = LocalUiChinese.current
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -1015,7 +1011,7 @@ private fun DeviceSectionHeader(
             letterSpacing = 0.1.sp,
         )
         Text(
-            text = s.countDevices(count),
+            text = MobileUiStrings.devicesDeviceCount(zh, count.toString()),
             color = c.label3,
             fontSize = 11.5.sp,
             fontWeight = FontWeight.Medium,
@@ -1172,7 +1168,7 @@ private fun DeviceRow(
     onSendText: () -> Unit,
 ) {
     val c = RcThemeColors.current
-    val s = RcL10n.current
+    val zh = LocalUiChinese.current
     val askIn = device.ask == "in"
     val askOut = device.ask == "out"
     val isOffline = device.status == "offline" && !askIn
@@ -1294,25 +1290,25 @@ private fun DeviceRow(
             }
             val dotBreathing = askIn || askOut || device.status == "checking" || (device.isOnline && device.path == "public")
             val subText = when {
-                askIn -> s.statusAsking
-                askOut -> s.statusSentRemember
-                device.status == "checking" -> s.statusChecking
-                device.status == "unreachable" -> s.statusUnreachable
-                device.status == "refused" -> if (device.error.isEmpty()) s.statusRefused else s.localizeNativeMessage(device.error)
-                isOffline -> s.statusOffline
-                device.isOnline && device.path == "public" -> s.statusTryingDirect
+                askIn -> MobileUiStrings.devicesRememberAsking(zh)
+                askOut -> MobileUiStrings.devicesRememberSent(zh)
+                device.status == "checking" -> MobileUiStrings.devicesStatusChecking(zh)
+                device.status == "unreachable" -> MobileUiStrings.devicesStatusUnreachable(zh)
+                device.status == "refused" -> if (device.error.isEmpty()) MobileUiStrings.devicesStatusRefused(zh) else localizeNativeMessage(zh, device.error)
+                isOffline -> MobileUiStrings.devicesStatusOffline(zh)
+                device.isOnline && device.path == "public" -> MobileUiStrings.devicesStatusTryingDirect(zh)
                 device.isOnline -> buildString {
                     val kind = when (device.path) {
-                        "direct" -> s.statusDirect
-                        "relay" -> s.statusRelay
-                        else -> if (s.isEn) "Online" else "在线"
+                        "direct" -> MobileUiStrings.devicesStatusDirect(zh)
+                        "relay" -> MobileUiStrings.devicesStatusRelay(zh)
+                        else -> MobileUiStrings.devicesStatusOnline(zh)
                     }
                     append(kind)
                     if (device.rttMs > 0) {
                         append(" · ${device.rttMs} ms")
                     }
                 }
-                else -> s.statusOffline
+                else -> MobileUiStrings.devicesStatusOffline(zh)
             }
             val subColor = when {
                 askIn -> c.warnText
@@ -1343,13 +1339,13 @@ private fun DeviceRow(
             askIn -> {
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     RowPillButton(
-                        label = s.btnRefuse,
+                        label = MobileUiStrings.devicesRememberDecline(zh),
                         fg = c.label,
                         bg = c.bgField,
                         onClick = onRefuse,
                     )
                     RowPillButton(
-                        label = s.btnAgree,
+                        label = MobileUiStrings.devicesRememberAccept(zh),
                         fg = c.onPrimary,
                         bgBrush = Brush.verticalGradient(listOf(c.primaryTop, c.primaryBottom)),
                         onClick = onAgree,
@@ -1358,7 +1354,7 @@ private fun DeviceRow(
             }
             askOut -> {
                 RowPillButton(
-                    label = s.cancel,
+                    label = MobileUiStrings.commonCancel(zh),
                     fg = c.label,
                     bg = c.bgField,
                     onClick = onCancelAsk,
@@ -1370,7 +1366,7 @@ private fun DeviceRow(
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
                     RowPillButton(
-                        label = s.retry,
+                        label = MobileUiStrings.commonRetry(zh),
                         icon = Icons.Rounded.Refresh,
                         fg = c.label,
                         bg = c.bgField,
@@ -1397,7 +1393,7 @@ private fun DeviceRow(
                 ) {
                     if (!device.remembered && device.isOnline) {
                         RowPillButton(
-                            label = s.btnRemember,
+                            label = MobileUiStrings.devicesRememberTrust(zh),
                             fg = c.label,
                             bg = c.bgField,
                             onClick = onRemember,
@@ -1430,7 +1426,7 @@ private fun InlineRenameField(
     onCancel: () -> Unit,
 ) {
     val c = RcThemeColors.current
-    val s = RcL10n.current
+    val zh = LocalUiChinese.current
     val focusManager = LocalFocusManager.current
     val windowInfo = LocalWindowInfo.current
     val keyboard = LocalSoftwareKeyboardController.current
@@ -1514,7 +1510,7 @@ private fun InlineRenameField(
         ) {
             Icon(
                 imageVector = Icons.Rounded.Close,
-                contentDescription = if (s.isEn) "Cancel rename" else "取消重命名",
+                contentDescription = if (!zh) "Cancel rename" else "取消重命名",
                 tint = c.label2,
                 modifier = Modifier.size(14.dp),
             )
@@ -1536,7 +1532,7 @@ private fun DeviceMenuAnchor(
     onSendText: () -> Unit,
 ) {
     val c = RcThemeColors.current
-    val s = RcL10n.current
+    val zh = LocalUiChinese.current
     val canRecheck = device.status == "offline" || device.status == "unreachable" || device.status == "refused"
     val canRemove = device.remembered || canRecheck
     val canRemember = !device.remembered && device.isOnline && device.ask == "none"
@@ -1550,7 +1546,7 @@ private fun DeviceMenuAnchor(
         ) {
             Icon(
                 imageVector = Icons.Rounded.MoreHoriz,
-                contentDescription = if (s.isEn) "Device actions" else "设备操作",
+                contentDescription = MobileUiStrings.devicesActions(zh),
                 tint = c.label2,
                 modifier = Modifier.size(18.dp),
             )
@@ -1595,11 +1591,11 @@ private fun DeviceMenuAnchor(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
-                            SendTile(s.fileSend, Icons.Rounded.AttachFile) {
+                            SendTile(MobileUiStrings.sessionCcFiles(zh), Icons.Rounded.AttachFile) {
                                 onExpandedChange(false)
                                 onSendFiles()
                             }
-                            SendTile(s.textTile, Icons.Rounded.TextFields) {
+                            SendTile(MobileUiStrings.filesTextTile(zh), Icons.Rounded.TextFields) {
                                 onExpandedChange(false)
                                 onSendText()
                             }
@@ -1607,7 +1603,7 @@ private fun DeviceMenuAnchor(
                         HairlineDivider(modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp))
                     }
                     PopoverMenuItem(
-                        label = s.menuRename,
+                        label = MobileUiStrings.devicesActionRename(zh),
                         icon = Icons.Rounded.Edit,
                         onClick = {
                             onExpandedChange(false)
@@ -1616,7 +1612,7 @@ private fun DeviceMenuAnchor(
                     )
                     if (canRemember) {
                         PopoverMenuItem(
-                            label = if (s.isEn) "Remember Computer" else "记住这台电脑",
+                            label = if (!zh) "Remember Computer" else "记住这台电脑",
                             icon = Icons.Rounded.Check,
                             onClick = {
                                 onExpandedChange(false)
@@ -1626,7 +1622,7 @@ private fun DeviceMenuAnchor(
                     }
                     if (device.ask == "out") {
                         PopoverMenuItem(
-                            label = if (s.isEn) "Cancel Request" else "取消记住请求",
+                            label = if (!zh) "Cancel Request" else "取消记住请求",
                             icon = Icons.Rounded.Close,
                             onClick = {
                                 onExpandedChange(false)
@@ -1636,7 +1632,7 @@ private fun DeviceMenuAnchor(
                     }
                     if (canRecheck) {
                         PopoverMenuItem(
-                            label = s.menuRecheck,
+                            label = MobileUiStrings.devicesActionRecheck(zh),
                             icon = Icons.Rounded.Refresh,
                             onClick = {
                                 onExpandedChange(false)
@@ -1647,7 +1643,7 @@ private fun DeviceMenuAnchor(
                     if (canRemove) {
                         HairlineDivider(modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp))
                         PopoverMenuItem(
-                            label = if (device.remembered) s.menuForget else s.menuRemove,
+                            label = if (device.remembered) MobileUiStrings.devicesActionForget(zh) else MobileUiStrings.devicesActionRemove(zh),
                             icon = Icons.Rounded.DeleteOutline,
                             destructive = true,
                             onClick = {

@@ -178,7 +178,7 @@ fun QrScannerScreen(
     onSwitchToPaste: () -> Unit,
     onClose: () -> Unit,
 ) {
-    val s = RcL10n.current
+    val zh = LocalUiChinese.current
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
@@ -200,10 +200,10 @@ fun QrScannerScreen(
     var scanState by remember { mutableStateOf(ScanVisualState.Idle) }
     var hintKind by remember { mutableStateOf(ScanHint.Align) }
     val hintMessage = when (hintKind) {
-        ScanHint.Align -> s.scannerAlignHint
-        ScanHint.Recognized -> s.scannerRecognized
-        ScanHint.NoQrInPhoto -> s.scannerNoQrInPhoto
-        ScanHint.InvalidCode -> s.scannerInvalidCode
+        ScanHint.Align -> MobileUiStrings.scannerScannerAlignHint(zh)
+        ScanHint.Recognized -> MobileUiStrings.scannerScannerRecognized(zh)
+        ScanHint.NoQrInPhoto -> MobileUiStrings.scannerScannerNoQrInPhoto(zh)
+        ScanHint.InvalidCode -> MobileUiStrings.scannerScannerInvalidCode(zh)
     }
     var lastBadRaw by remember { mutableStateOf<String?>(null) }
     var lastBadAtMs by remember { mutableStateOf(0L) }
@@ -396,14 +396,14 @@ fun QrScannerScreen(
                     modifier = Modifier.padding(horizontal = 32.dp),
                 ) {
                     Text(
-                        text = s.scannerPermTitle,
+                        text = MobileUiStrings.scannerScannerPermTitle(zh),
                         color = Color.White,
                         fontSize = 15.5.sp,
                         fontWeight = FontWeight.SemiBold,
                         textAlign = TextAlign.Center,
                     )
                     Text(
-                        text = s.scannerPermSubtitle,
+                        text = MobileUiStrings.scannerScannerPermSubtitle(zh),
                         color = Color(0xA6EBEBF5),
                         fontSize = 13.sp,
                         textAlign = TextAlign.Center,
@@ -421,7 +421,7 @@ fun QrScannerScreen(
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(
-                            text = s.scannerPermGrant,
+                            text = MobileUiStrings.scannerScannerPermGrant(zh),
                             color = Color(0xFF141519),
                             fontSize = 14.sp,
                             fontWeight = FontWeight.SemiBold,
@@ -675,7 +675,7 @@ fun QrScannerScreen(
         ) {
             ScannerCircleButton(
                 onClick = { dismiss(onClose) },
-                contentDescription = s.close,
+                contentDescription = MobileUiStrings.commonClose(zh),
             ) {
                 Icon(
                     imageVector = Icons.Rounded.Close,
@@ -686,7 +686,7 @@ fun QrScannerScreen(
             }
 
             Text(
-                text = s.scannerTitle,
+                text = MobileUiStrings.scannerScannerTitle(zh),
                 color = Color.White,
                 fontSize = 16.5.sp,
                 fontWeight = FontWeight.SemiBold,
@@ -697,7 +697,7 @@ fun QrScannerScreen(
                 ScannerCircleButton(
                     active = torchOn,
                     onClick = { torchOn = !torchOn },
-                    contentDescription = s.scannerTorch,
+                    contentDescription = MobileUiStrings.scannerScannerTorch(zh),
                 ) {
                     Icon(
                         imageVector = if (torchOn) Icons.Rounded.FlashlightOn else Icons.Rounded.FlashlightOff,
@@ -752,13 +752,13 @@ fun QrScannerScreen(
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
                     ScannerDockPill(
-                        label = s.scannerPhotoPicker,
+                        label = MobileUiStrings.scannerScannerPhotoPicker(zh),
                         icon = Icons.Rounded.PhotoLibrary,
                         fullWidth = true,
                         onClick = openAlbum,
                     )
                     ScannerDockPill(
-                        label = s.scannerSwitchPaste,
+                        label = MobileUiStrings.scannerScannerSwitchPaste(zh),
                         icon = Icons.Rounded.Keyboard,
                         fullWidth = true,
                         onClick = { dismiss(onSwitchToPaste) },
@@ -770,12 +770,12 @@ fun QrScannerScreen(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     ScannerDockPill(
-                        label = s.scannerPhotoPicker,
+                        label = MobileUiStrings.scannerScannerPhotoPicker(zh),
                         icon = Icons.Rounded.PhotoLibrary,
                         onClick = openAlbum,
                     )
                     ScannerDockPill(
-                        label = s.scannerSwitchPaste,
+                        label = MobileUiStrings.scannerScannerSwitchPaste(zh),
                         icon = Icons.Rounded.Keyboard,
                         onClick = { dismiss(onSwitchToPaste) },
                     )

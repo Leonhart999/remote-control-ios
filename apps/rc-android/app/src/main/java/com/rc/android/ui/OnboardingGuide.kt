@@ -1,6 +1,7 @@
 package com.rc.android.ui
 
-import android.content.Context
+import com.rc.android.nativebridge.RcNative
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
@@ -8,7 +9,6 @@ import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -54,13 +54,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
-import androidx.compose.ui.geometry.CornerRadius
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.PathEffect
-import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.TextStyle
@@ -73,10 +67,8 @@ import androidx.compose.ui.unit.sp
 import com.rc.android.model.TouchMode
 
 internal enum class OnboardingModule(val key: String) {
-    HubFling("hub_fling_v2"),
-    FullscreenTouch("fs_touch_v2"),
-    MorphKeyboard("morph_kb_v2"),
-    VirtualGamepad("gamepad_v2"),
+    HubFling("hub_fling"), FullscreenTouch("fullscreen_touch"),
+    MorphKeyboard("morph_keyboard"), VirtualGamepad("virtual_gamepad"),
 }
 
 internal data class GuideRowItem(
@@ -97,7 +89,9 @@ internal data class GuideSection(
  */
 internal object GuideCatalog {
     fun guideSections(activeMode: TouchMode, isEn: Boolean): List<GuideSection> {
-        val activeBadge = if (isEn) "Active" else "当前"
+        fun row(en: String, enDetail: String, zh: String, zhDetail: String) =
+            if (isEn) GuideRowItem(en, enDetail) else GuideRowItem(zh, zhDetail)
+        val activeBadge = MobileUiStrings.displayFsCurrentBadge(!isEn)
         val scroll = if (isEn) {
             GuideRowItem("Swipe two fingers together", "Scroll the remote page, or use the wheel at the bottom right")
         } else {
@@ -117,106 +111,75 @@ internal object GuideCatalog {
             title = if (isEn) "Direct Touch" else "直触模式",
             icon = Icons.Rounded.TouchApp,
             badge = if (activeMode == TouchMode.Direct) activeBadge else null,
-            items = if (isEn) {
-                listOf(
-                    GuideRowItem("Single tap", "Instant left-click; tap twice to double-click"),
-                    GuideRowItem("One-finger swipe", "After zooming in, drag to pan without moving files"),
-                    GuideRowItem("Hold 0.3s", "Release in place for right-click, or drag out for left-drag & text selection"),
-                    GuideRowItem("Two-finger tap", "Right-click"),
-                    scroll,
-                    zoom,
-                    threeFinger,
-                )
-            } else {
-                listOf(
-                    GuideRowItem("单指轻点", "即时左键单击，连点即原生双击"),
-                    GuideRowItem("单指滑动", "放大后可拖动画布，不会误拖文件"),
-                    GuideRowItem("按住 0.3 秒", "震动后原地松手右键，拖走切蓝环左键划选或拖拽"),
-                    GuideRowItem("双指轻点", "点击右键"),
-                    scroll,
-                    zoom,
-                    threeFinger,
-                )
-            },
+            items = listOf(
+                row("Single tap", "Instant left-click; tap twice to double-click",
+                    "单指轻点", "即时左键单击，连点即原生双击"),
+                row("One-finger swipe", "After zooming in, drag to pan without moving files",
+                    "单指滑动", "放大后可拖动画布，不会误拖文件"),
+                row("Hold 0.3s", "Release in place for right-click, or drag out for left-drag & text selection",
+                    "按住 0.3 秒", "震动后原地松手右键，拖走切蓝环左键划选或拖拽"),
+                row("Two-finger tap", "Right-click",
+                    "双指轻点", "点击右键"),
+                scroll,
+                zoom,
+                threeFinger,
+            ),
         )
         val trackpadSection = GuideSection(
             title = if (isEn) "Trackpad Mode" else "触控板模式",
             icon = Icons.Rounded.TouchApp,
             badge = if (activeMode == TouchMode.Trackpad) activeBadge else null,
-            items = if (isEn) {
-                listOf(
-                    GuideRowItem("Move & tap", "Slide to move cursor; single tap for left-click"),
-                    GuideRowItem("Double-tap & drag", "Double-tap and hold to lock left button for dragging or text selection"),
-                    GuideRowItem("2-finger tap / hold", "2-finger tap or hold-and-release for right-click"),
-                    scroll,
-                    zoom,
-                    threeFinger,
-                )
-            } else {
-                listOf(
-                    GuideRowItem("单指滑动 / 轻点", "移动远程光标，轻点即左键单击"),
-                    GuideRowItem("双击并拖拽", "双击按住不放锁定左键，拖动窗口、文件或划选文字"),
-                    GuideRowItem("双指轻点 / 长按松手", "呼出右键菜单"),
-                    scroll,
-                    zoom,
-                    threeFinger,
-                )
-            },
+            items = listOf(
+                row("Move & tap", "Slide to move cursor; single tap for left-click",
+                    "单指滑动 / 轻点", "移动远程光标，轻点即左键单击"),
+                row("Double-tap & drag", "Double-tap and hold to lock left button for dragging or text selection",
+                    "双击并拖拽", "双击按住不放锁定左键，拖动窗口、文件或划选文字"),
+                row("2-finger tap / hold", "2-finger tap or hold-and-release for right-click",
+                    "双指轻点 / 长按松手", "呼出右键菜单"),
+                scroll,
+                zoom,
+                threeFinger,
+            ),
         )
         val hubAndKeyboardSection = GuideSection(
             title = if (isEn) "Hub, Capsule & Keyboard" else "导播台、悬浮胶囊与键盘",
             icon = Icons.Rounded.Keyboard,
-            items = if (isEn) {
-                listOf(
-                    GuideRowItem("Fling window to display", "In Hub, long-press any window card and drag it into a top display to move it"),
-                    GuideRowItem("Floating capsule", "Switches Touch/Trackpad, Keyboard, Rotate & Control Center (⋯); drag to snap edges"),
-                    GuideRowItem("Control Center · Native multi-touch", "In Direct mode, this sends touches to Windows and locks the local view at 1:1"),
-                    GuideRowItem("Dual input & 6-dot grip", "Draft edits multiline text; Aa streams live; drag right 6-dot grip to move bar"),
-                    GuideRowItem("Modifier keys", "Tap once to arm, double-tap to lock, or hold with another key for a live combo"),
-                    GuideRowItem("Custom keys & width", "Landscape bar defaults to 80% width; reorder keys & live-preview width in Control Center"),
-                )
-            } else {
-                listOf(
-                    GuideRowItem("甩卡片投屏", "导播台首页长按窗口卡片，直接拖进顶部显示器即可把窗口移过去"),
-                    GuideRowItem("悬浮胶囊", "切触控模式、开键盘、旋转与进控制中心（⋯）；长按拖动可贴边停靠"),
-                    GuideRowItem("控制中心 · 原生多点触控", "仅直触模式可用。开启后手势直传 Windows，本地画面锁定 1:1"),
-                    GuideRowItem("双输入与 6 点把手", "草稿框多行编辑再发；Aa 实时直输；拖最右侧 6 点把手移动键盘条"),
-                    GuideRowItem("修饰键（Ctrl/Alt/Shift）", "单击待命一次，双击锁定连发，或按住搭配其他键实时组合"),
-                    GuideRowItem("自定义键位与宽度", "横屏默认 80% 宽度，在控制中心可排快捷键并 1:1 实时预览宽度"),
-                )
-            },
+            items = listOf(
+                row("Fling window to display", "In Hub, long-press any window card and drag it into a top display to move it",
+                    "甩卡片投屏", "导播台首页长按窗口卡片，直接拖进顶部显示器即可把窗口移过去"),
+                row("Floating capsule", "Switches Touch/Trackpad, Keyboard, Rotate & Control Center (⋯); drag to snap edges",
+                    "悬浮胶囊", "切触控模式、开键盘、旋转与进控制中心（⋯）；长按拖动可贴边停靠"),
+                row("Control Center · Native multi-touch", "In Direct mode, this sends touches to Windows and locks the local view at 1:1",
+                    "控制中心 · 原生多点触控", "仅直触模式可用。开启后手势直传 Windows，本地画面锁定 1:1"),
+                row("Dual input & 6-dot grip", "Draft edits multiline text; Aa streams live; drag right 6-dot grip to move bar",
+                    "双输入与 6 点把手", "草稿框多行编辑再发；Aa 实时直输；拖最右侧 6 点把手移动键盘条"),
+                row("Modifier keys", "Tap once to arm, double-tap to lock, or hold with another key for a live combo",
+                    "修饰键（Ctrl/Alt/Shift）", "单击待命一次，双击锁定连发，或按住搭配其他键实时组合"),
+                row("Custom keys & width", "Landscape bar defaults to 80% width; reorder keys & live-preview width in Control Center",
+                    "自定义键位与宽度", "横屏默认 80% 宽度，在控制中心可排快捷键并 1:1 实时预览宽度"),
+            ),
         )
         val gamepadSection = GuideSection(
             title = if (isEn) "Virtual Gamepad" else "虚拟手柄",
             icon = Icons.Rounded.SportsEsports,
-            items = if (isEn) {
-                listOf(
-                    GuideRowItem("Open & exit", "Open via ⋯ → Gamepad (once enabled, a shortcut appears on the capsule); tap capsule or Back anytime to exit"),
-                    GuideRowItem("Layout & Test mode", "Edit button positions, sizes & haptics in Control Center; tap Test to feel before saving"),
-                )
-            } else {
-                listOf(
-                    GuideRowItem("开启与退出", "在 ⋯ → 虚拟手柄 中开启（开启后胶囊会显示快捷按钮），点胶囊或系统返回键随时退出纯手柄模式"),
-                    GuideRowItem("自定义与试用", "在控制中心可调每个按键位置、大小与震动，编辑模式可先点「试用」测手感"),
-                )
-            },
+            items = listOf(
+                row("Open & exit", "Open via ⋯ → Gamepad (once enabled, a shortcut appears on the capsule); tap capsule or Back anytime to exit",
+                    "开启与退出", "在 ⋯ → 虚拟手柄 中开启（开启后胶囊会显示快捷按钮），点胶囊或系统返回键随时退出纯手柄模式"),
+                row("Layout & Test mode", "Edit button positions, sizes & haptics in Control Center; tap Test to feel before saving",
+                    "自定义与试用", "在控制中心可调每个按键位置、大小与震动，编辑模式可先点「试用」测手感"),
+            ),
         )
         val externalMouseSection = GuideSection(
             title = if (isEn) "External Mouse & Game Mode" else "外接键鼠与游戏鼠标",
             icon = Icons.Rounded.Mouse,
-            items = if (isEn) {
-                listOf(
-                    GuideRowItem("Auto by default", "Most 3D games switch automatically; menus restore the cursor"),
-                    GuideRowItem("Camera won't turn", "Enable Game mouse in Control Center (⋯) or press Ctrl+Alt+Shift+G"),
-                    GuideRowItem("Esc & force release", "Tap Esc to send to the game; hold Esc 1s to release the mouse"),
-                )
-            } else {
-                listOf(
-                    GuideRowItem("默认全自动", "大部分 3D 游戏自动切视角，按 M / Esc 开菜单自动恢复指针"),
-                    GuideRowItem("视角转不动", "在控制中心（⋯）点「游戏鼠标」或按 Ctrl+Alt+Shift+G 手动开启"),
-                    GuideRowItem("短按 / 长按 Esc", "短按 Esc 直接发给电脑游戏；长按 Esc 1 秒强制释放鼠标"),
-                )
-            },
+            items = listOf(
+                row("Auto by default", "Most 3D games switch automatically; menus restore the cursor",
+                    "默认全自动", "大部分 3D 游戏自动切视角，按 M / Esc 开菜单自动恢复指针"),
+                row("Camera won't turn", "Enable Game mouse in Control Center (⋯) or press Ctrl+Alt+Shift+G",
+                    "视角转不动", "在控制中心（⋯）点「游戏鼠标」或按 Ctrl+Alt+Shift+G 手动开启"),
+                row("Esc & force release", "Tap Esc to send to the game; hold Esc 1s to release the mouse",
+                    "短按 / 长按 Esc", "短按 Esc 直接发给电脑游戏；长按 Esc 1 秒强制释放鼠标"),
+            ),
         )
         return if (activeMode == TouchMode.Direct) {
             listOf(directSection, trackpadSection, hubAndKeyboardSection, externalMouseSection, gamepadSection)
@@ -226,58 +189,12 @@ internal object GuideCatalog {
     }
 }
 
-/**
- * Per-module persistent onboarding store:
- * - Each of the 4 teaching modules has its own independent key so updates never replay seen tutorials.
- * - Existing users (detected via legacy prefs or >1 saved devices) skip the initial Fullscreen touch
- *   tutorial unless they explicitly tap "Reset Onboarding Tips".
- */
 internal object OnboardingStore {
-    private const val PREFS = "rc_onboarding_v2"
-    private const val KEY_SEEN_PREFIX = "seen_"
-    private const val KEY_FORCE_REPLAY = "force_replay"
-
-    private val LEGACY_PREF_FILES = listOf(
-        "rc_settings",
-        "rc_quality_prefs",
-        "rc_fullscreen_capsule",
-        "rc_virtual_gamepad_layout",
-    )
-
-    private fun isExistingUser(context: Context, savedDeviceCount: Int): Boolean {
-        if (savedDeviceCount > 1) return true
-        for (name in LEGACY_PREF_FILES) {
-            val sp = context.getSharedPreferences(name, Context.MODE_PRIVATE)
-            if (sp.all.isNotEmpty()) return true
-        }
-        return false
-    }
-
-    fun shouldShow(context: Context, module: OnboardingModule, savedDeviceCount: Int = 0): Boolean {
-        val sp = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        if (sp.getBoolean(KEY_SEEN_PREFIX + module.key, false)) return false
-        if (sp.getBoolean(KEY_FORCE_REPLAY, false)) return true
-        if (module == OnboardingModule.FullscreenTouch && isExistingUser(context, savedDeviceCount)) {
-            sp.edit().putBoolean(KEY_SEEN_PREFIX + module.key, true).apply()
-            return false
-        }
-        return true
-    }
-
-    fun markSeen(context: Context, module: OnboardingModule) {
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .edit()
-            .putBoolean(KEY_SEEN_PREFIX + module.key, true)
-            .apply()
-    }
-
-    fun resetAll(context: Context) {
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .edit()
-            .clear()
-            .putBoolean(KEY_FORCE_REPLAY, true)
-            .apply()
-    }
+    fun shouldShow(module: OnboardingModule): Boolean =
+        RcNative.dispatch("guide_decision") { put("guide", module.key); put("legacy_settings", false) }
+            .optString("decision") == "show"
+    fun markSeen(module: OnboardingModule) { RcNative.dispatch("guide_seen") { put("guide", module.key) } }
+    fun resetAll() { RcNative.dispatch("guide_replay") }
 }
 
 private val GuideTightTextStyle = TextStyle(
@@ -365,96 +282,16 @@ internal fun HubFlingTutorialOverlay(
                     .background(Color(0x990B0C10))
                     .border(0.5.dp, Color(0x26FFFFFF), RoundedCornerShape(16.dp)),
             ) {
-                Canvas(modifier = Modifier.fillMaxSize()) {
-                    val w = size.width
-                    val h = size.height
-                    val monW = w * 0.34f
-                    val monH = h * 0.25f
-                    val monY = h * 0.12f
-                    val mon1X = w * 0.12f
-                    val mon2X = w * 0.54f
-
-                    // Drop phase: 0..0.2 hold, 0.2..0.75 drag arc, 0.75..1.0 landed glow
-                    val dragT = ((phase - 0.18f) / 0.56f).coerceIn(0f, 1f)
-                    val landed = phase >= 0.72f
-
-                    // Monitor 1 pill
-                    drawRoundRect(
-                        color = Color(0x24FFFFFF),
-                        topLeft = Offset(mon1X, monY),
-                        size = Size(monW, monH),
-                        cornerRadius = CornerRadius(10.dp.toPx(), 10.dp.toPx()),
-                    )
-                    drawRoundRect(
-                        color = Color(0x40FFFFFF),
-                        topLeft = Offset(mon1X, monY),
-                        size = Size(monW, monH),
-                        cornerRadius = CornerRadius(10.dp.toPx(), 10.dp.toPx()),
-                        style = Stroke(width = 1.dp.toPx()),
-                    )
-
-                    // Monitor 2 pill (lights up as target!)
-                    drawRoundRect(
-                        color = if (landed) Color(0x4DFFFFFF) else Color(0x24FFFFFF),
-                        topLeft = Offset(mon2X, monY),
-                        size = Size(monW, monH),
-                        cornerRadius = CornerRadius(10.dp.toPx(), 10.dp.toPx()),
-                    )
-                    drawRoundRect(
-                        color = if (landed) Color.White else Color(0x4DFFFFFF),
-                        topLeft = Offset(mon2X, monY),
-                        size = Size(monW, monH),
-                        cornerRadius = CornerRadius(10.dp.toPx(), 10.dp.toPx()),
-                        style = Stroke(width = if (landed) 1.8.dp.toPx() else 1.dp.toPx()),
-                    )
-
-                    // Dashed flight path from bottom-left card to Monitor 2
-                    val startCenter = Offset(w * 0.30f, h * 0.76f)
-                    val endCenter = Offset(mon2X + monW / 2f, monY + monH / 2f)
-                    drawLine(
-                        color = Color(0x45FFFFFF),
-                        start = startCenter,
-                        end = endCenter,
-                        strokeWidth = 1.5.dp.toPx(),
-                        cap = StrokeCap.Round,
-                        pathEffect = PathEffect.dashPathEffect(floatArrayOf(8f, 8f), 0f),
-                    )
-
-                    // Moving window card
-                    val curX = startCenter.x + (endCenter.x - startCenter.x) * dragT
-                    val curY = startCenter.y + (endCenter.y - startCenter.y) * dragT -
-                        kotlin.math.sin(dragT * Math.PI).toFloat() * h * 0.10f
-                    val cardScale = 1f - 0.36f * dragT
-                    val cardW = w * 0.26f * cardScale
-                    val cardH = h * 0.26f * cardScale
-                    val cardAlpha = if (phase > 0.86f) ((1f - phase) / 0.14f).coerceIn(0f, 1f) else 1f
-                    drawRoundRect(
-                        color = Color(0xE62A2D36).copy(alpha = cardAlpha),
-                        topLeft = Offset(curX - cardW / 2f, curY - cardH / 2f),
-                        size = Size(cardW, cardH),
-                        cornerRadius = CornerRadius(8.dp.toPx(), 8.dp.toPx()),
-                    )
-                    drawRoundRect(
-                        color = Color.White.copy(alpha = 0.75f * cardAlpha),
-                        topLeft = Offset(curX - cardW / 2f, curY - cardH / 2f),
-                        size = Size(cardW, cardH),
-                        cornerRadius = CornerRadius(8.dp.toPx(), 8.dp.toPx()),
-                        style = Stroke(width = 1.2.dp.toPx()),
-                    )
-
-                    // Glowing finger dot
-                    val fingerAlpha = if (phase > 0.80f) ((1f - phase) / 0.20f).coerceIn(0f, 1f) else 0.95f
-                    drawCircle(
-                        color = Color(0x45FFFFFF).copy(alpha = 0.45f * fingerAlpha),
-                        radius = 12.dp.toPx(),
-                        center = Offset(curX, curY),
-                    )
-                    drawCircle(
-                        color = Color.White.copy(alpha = fingerAlpha),
-                        radius = 5.dp.toPx(),
-                        center = Offset(curX, curY),
-                    )
+                Row(Modifier.fillMaxWidth().padding(12.dp), horizontalArrangement = Arrangement.SpaceEvenly) {
+                    repeat(2) { Icon(Icons.Rounded.DesktopWindows, null, Modifier.size(38.dp), tint = Color.White) }
                 }
+                Icon(Icons.Rounded.DesktopWindows, null, modifier = Modifier.align(Alignment.Center).size(32.dp)
+                    .graphicsLayer {
+                        val drag = ((phase - .18f) / .56f).coerceIn(0f, 1f)
+                        translationX = (-48 + 102 * drag).dp.toPx()
+                        translationY = (34 - 66 * drag).dp.toPx()
+                        scaleX = 1 - .35f * drag; scaleY = scaleX
+                    }, tint = Color.White)
             }
 
             Text(
@@ -626,8 +463,8 @@ internal fun FullscreenGestureTutorialOverlay(
                             .padding(2.dp),
                     ) {
                         listOf(
-                            TouchMode.Direct to (if (isEn) "Direct" else "直触"),
-                            TouchMode.Trackpad to (if (isEn) "Trackpad" else "触控板"),
+                            TouchMode.Direct to (MobileUiStrings.sessionDirectModeShort(!isEn)),
+                            TouchMode.Trackpad to (MobileUiStrings.sessionFsTrackpad(!isEn)),
                         ).forEach { (mode, label) ->
                             val sel = previewMode == mode
                             Box(
@@ -755,107 +592,29 @@ private fun GestureDemoCard(
                 .clip(RoundedCornerShape(10.dp))
                 .background(Color(0x8A0B0C10)),
         ) {
-            Canvas(modifier = Modifier.fillMaxSize()) {
-                val cx = size.width * 0.5f
-                val cy = size.height * 0.52f
-                val tick = tickState.value
-                when (tile.anim) {
-                    GestureAnimKind.Tap -> {
-                        val pulse = (tick * 2f) % 1f
-                        val r = 6.dp.toPx() + 14.dp.toPx() * pulse
-                        drawCircle(
-                            color = Color.White.copy(alpha = (1f - pulse) * 0.6f),
-                            radius = r,
-                            center = Offset(cx, cy),
-                            style = Stroke(width = 1.5.dp.toPx()),
-                        )
-                        drawCircle(Color.White, radius = 5.dp.toPx(), center = Offset(cx, cy))
+            val two = tile.anim == GestureAnimKind.TwoFinger || tile.anim == GestureAnimKind.TwoFingerRight
+            repeat(if (two) 2 else 1) { finger ->
+                Box(Modifier.align(Alignment.Center).size(12.dp).graphicsLayer {
+                    val t = tickState.value
+                    val side = if (finger == 0) -1 else 1
+                    val travel = when (tile.anim) {
+                        GestureAnimKind.Tap -> 0f
+                        GestureAnimKind.Pan -> -22 + 44 * t
+                        GestureAnimKind.HoldRightOrSelect -> -18 + 36 * ((t - .42f) / .48f).coerceIn(0f, 1f)
+                        GestureAnimKind.TwoFinger -> side * (7 + 14 * kotlin.math.sin(t * Math.PI).toFloat())
+                        GestureAnimKind.TrackpadMoveTap -> -20 + 40 * kotlin.math.sin(t * Math.PI).toFloat()
+                        GestureAnimKind.DoubleTapDrag -> -20 + 40 * ((t - .35f) / .55f).coerceIn(0f, 1f)
+                        GestureAnimKind.TwoFingerRight -> side * 10f
                     }
-                    GestureAnimKind.Pan -> {
-                        val p = ((tick * 1.2f) % 1f).coerceIn(0f, 1f)
-                        val sx = size.width * 0.25f
-                        val ex = size.width * 0.75f
-                        val x = sx + (ex - sx) * p
-                        drawLine(
-                            color = Color(0x4DFFFFFF),
-                            start = Offset(sx, cy),
-                            end = Offset(x, cy),
-                            strokeWidth = 3.dp.toPx(),
-                            cap = StrokeCap.Round,
-                        )
-                        drawCircle(Color(0x40FFFFFF), radius = 10.dp.toPx(), center = Offset(x, cy))
-                        drawCircle(Color.White, radius = 5.dp.toPx(), center = Offset(x, cy))
+                    translationX = travel.dp.toPx()
+                    val pulse = when (tile.anim) {
+                        GestureAnimKind.Tap, GestureAnimKind.TwoFingerRight -> (t * 2) % 1
+                        GestureAnimKind.DoubleTapDrag -> if (t < .35f) (t / .175f) % 1 else 0f
+                        GestureAnimKind.HoldRightOrSelect -> (1 - t / .42f).coerceAtLeast(0f)
+                        else -> 0f
                     }
-                    GestureAnimKind.HoldRightOrSelect -> {
-                        // Phase 1 (0..0.42): hold hollow ring; Phase 2 (0.42..1.0): blue solid ring + upper crosshair dragging
-                        val startX = size.width * 0.30f
-                        val endX = size.width * 0.74f
-                        val holdDone = tick >= 0.42f
-                        val dragT = ((tick - 0.42f) / 0.48f).coerceIn(0f, 1f)
-                        val x = startX + (endX - startX) * dragT
-                        // Highlighted text bar when dragging
-                        if (holdDone && dragT > 0.05f) {
-                            drawRoundRect(
-                                color = Color(0x4D3B82F6),
-                                topLeft = Offset(startX, cy - 16.dp.toPx()),
-                                size = Size((x - startX).coerceAtLeast(4f), 8.dp.toPx()),
-                                cornerRadius = CornerRadius(4.dp.toPx(), 4.dp.toPx()),
-                            )
-                        }
-                        if (!holdDone) {
-                            val ringP = (tick / 0.42f).coerceIn(0f, 1f)
-                            drawCircle(
-                                color = Color.White.copy(alpha = 0.85f),
-                                radius = (8.dp.toPx() + 6.dp.toPx() * ringP),
-                                center = Offset(startX, cy + 4.dp.toPx()),
-                                style = Stroke(width = 2.dp.toPx()),
-                            )
-                            drawCircle(Color.White, radius = 4.5.dp.toPx(), center = Offset(startX, cy + 4.dp.toPx()))
-                        } else {
-                            // Blue drag ring
-                            drawCircle(Color(0xFF3B82F6), radius = 8.dp.toPx(), center = Offset(x, cy + 4.dp.toPx()))
-                        }
-                    }
-                    GestureAnimKind.TwoFinger -> {
-                        val spread = 8.dp.toPx() + 14.dp.toPx() * kotlin.math.abs(kotlin.math.sin(tick * Math.PI)).toFloat()
-                        drawCircle(Color(0x3BFFFFFF), radius = 8.dp.toPx(), center = Offset(cx - spread, cy))
-                        drawCircle(Color.White, radius = 4.5.dp.toPx(), center = Offset(cx - spread, cy))
-                        drawCircle(Color(0x3BFFFFFF), radius = 8.dp.toPx(), center = Offset(cx + spread, cy))
-                        drawCircle(Color.White, radius = 4.5.dp.toPx(), center = Offset(cx + spread, cy))
-                    }
-                    GestureAnimKind.TrackpadMoveTap -> {
-                        val p = kotlin.math.sin(tick * Math.PI).toFloat()
-                        val x = size.width * (0.28f + 0.44f * p)
-                        drawCircle(Color(0x3BFFFFFF), radius = 9.dp.toPx(), center = Offset(x, cy))
-                        drawCircle(Color.White, radius = 4.5.dp.toPx(), center = Offset(x, cy))
-                    }
-                    GestureAnimKind.DoubleTapDrag -> {
-                        val dragT = ((tick - 0.35f) / 0.55f).coerceIn(0f, 1f)
-                        val sx = size.width * 0.28f
-                        val ex = size.width * 0.74f
-                        val x = sx + (ex - sx) * dragT
-                        if (tick < 0.35f) {
-                            val r = 6.dp.toPx() + 10.dp.toPx() * ((tick / 0.175f) % 1f)
-                            drawCircle(Color.White.copy(alpha = 0.7f), radius = r, center = Offset(sx, cy), style = Stroke(1.5.dp.toPx()))
-                        } else {
-                            drawLine(Color(0x66FFFFFF), Offset(sx, cy), Offset(x, cy), 3.dp.toPx(), StrokeCap.Round)
-                        }
-                        drawCircle(Color.White, radius = 5.dp.toPx(), center = Offset(x, cy))
-                    }
-                    GestureAnimKind.TwoFingerRight -> {
-                        val pulse = (tick * 2f) % 1f
-                        val gap = 10.dp.toPx()
-                        listOf(cx - gap, cx + gap).forEach { fx ->
-                            drawCircle(
-                                color = Color.White.copy(alpha = (1f - pulse) * 0.55f),
-                                radius = 5.dp.toPx() + 9.dp.toPx() * pulse,
-                                center = Offset(fx, cy),
-                                style = Stroke(1.3.dp.toPx()),
-                            )
-                            drawCircle(Color.White, radius = 4.2.dp.toPx(), center = Offset(fx, cy))
-                        }
-                    }
-                }
+                    scaleX = 1 + pulse * .55f; scaleY = scaleX; alpha = 1 - pulse * .5f
+                }.background(Color.White, CircleShape))
             }
         }
         Text(
@@ -885,102 +644,16 @@ internal fun MorphKeyboardTutorialOverlay(
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    Box(
-        modifier = modifier
-            .fillMaxSize()
-            .background(Color(0x9E000000))
-            .clickable(
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null,
-                onClick = onDismiss,
-            )
-            .padding(top = barBottomDp.coerceIn(56.dp, 130.dp), start = 16.dp, end = 16.dp, bottom = 16.dp),
-        contentAlignment = Alignment.TopCenter,
-    ) {
-        val shape = RoundedCornerShape(20.dp)
-        Column(
-            modifier = Modifier
-                .widthIn(max = 420.dp)
-                .fillMaxWidth()
-                .shadow(20.dp, shape)
-                .clip(shape)
-                .background(Color(0xF217181E))
-                .border(0.75.dp, Color(0x3DFFFFFF), shape)
-                .clickable(
-                    interactionSource = remember { MutableInteractionSource() },
-                    indication = null,
-                ) {}
-                .padding(15.dp),
-            verticalArrangement = Arrangement.spacedBy(9.dp),
-        ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.Keyboard,
-                    contentDescription = null,
-                    tint = Color(0xFFF5F5F7),
-                    modifier = Modifier.size(17.dp),
-                )
-                Text(
-                    text = if (isEn) "Floating Keyboard Bar" else "变形键盘条玩法",
-                    color = Color.White,
-                    fontSize = 14.5.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    style = GuideTightTextStyle,
-                )
-            }
-            TutorialBullet(
-                title = if (isEn) "Draft · Aa · Full PC Keyboard" else "草稿框 · Aa 直输 · PC 全键盘",
-                body = if (isEn) {
-                    "Tap the input box for multiline drafts; Aa streams keystrokes live; keyboard icon opens the full PC layout."
-                } else {
-                    "点输入框可写多行草稿再发；点 Aa 实时直输上屏；右侧键盘图标呼出完整 PC 键盘。"
-                },
-            )
-            TutorialBullet(
-                title = if (isEn) "Right 6-Dot Grip" else "最右侧 6 点把手",
-                body = if (isEn) {
-                    "Hold & drag the 6-dot handle on the right edge to place the bar anywhere."
-                } else {
-                    "按住最右侧 6 个点可直接拖到屏幕任意位置。"
-                },
-            )
-            TutorialBullet(
-                title = if (isEn) "Modifier Keys" else "修饰键用法",
-                body = if (isEn) {
-                    "Tap once to arm for the next key, double-tap to lock, or hold with another key for a live combo."
-                } else {
-                    "单击待命一次，双击锁定连发，或按住搭配其他键实时组合。"
-                },
-            )
-            TutorialBullet(
-                title = if (isEn) "Custom Shortcuts & Width" else "自定义键位与横屏宽度",
-                body = if (isEn) {
-                    "Landscape width defaults to 80%. Reorder shortcuts or live-preview width in Control Center → Keyboard Shortcuts."
-                } else {
-                    "横屏默认已加宽至 80%；想增删排序或微调宽度，进控制中心 → 自定义键盘快捷键即可 1:1 实时预览。"
-                },
-            )
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(36.dp)
-                    .clip(RoundedCornerShape(999.dp))
-                    .background(Color(0xFFF5F5F7))
-                    .clickable(onClick = onDismiss),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(
-                    text = if (isEn) "Got it" else "知道了",
-                    color = Color(0xFF141519),
-                    fontSize = 12.5.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    style = GuideTightTextStyle,
-                )
-            }
-        }
+    TutorialSheet(modifier, if (isEn) "Floating Keyboard Bar" else "变形键盘条玩法", if (isEn) "Got it" else "知道了",
+        Icons.Rounded.Keyboard, barBottomDp, onDismiss) {
+        TutorialBullet(if (isEn) "Draft · Aa · Full PC Keyboard" else "草稿框 · Aa 直输 · PC 全键盘",
+            if (isEn) "Tap the input box for multiline drafts; Aa streams keystrokes live; keyboard icon opens the full PC layout." else "点输入框可写多行草稿再发；点 Aa 实时直输上屏；右侧键盘图标呼出完整 PC 键盘。")
+        TutorialBullet(if (isEn) "Right 6-Dot Grip" else "最右侧 6 点把手",
+            if (isEn) "Hold & drag the 6-dot handle on the right edge to place the bar anywhere." else "按住最右侧 6 个点可直接拖到屏幕任意位置。")
+        TutorialBullet(if (isEn) "Modifier Keys" else "修饰键用法",
+            if (isEn) "Tap once to arm for the next key, double-tap to lock, or hold with another key for a live combo." else "单击待命一次，双击锁定连发，或按住搭配其他键实时组合。")
+        TutorialBullet(if (isEn) "Custom Shortcuts & Width" else "自定义键位与横屏宽度",
+            if (isEn) "Landscape width defaults to 80%. Reorder shortcuts or live-preview width in Control Center → Keyboard Shortcuts." else "横屏默认已加宽至 80%；想增删排序或微调宽度，进控制中心 → 自定义键盘快捷键即可 1:1 实时预览。")
     }
 }
 
@@ -993,92 +666,43 @@ internal fun VirtualGamepadTutorialOverlay(
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    Box(
-        modifier = modifier
-            .fillMaxSize()
-            .background(Color(0xA6000000))
-            .clickable(
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null,
-                onClick = onDismiss,
-            )
-            .padding(20.dp),
-        contentAlignment = Alignment.Center,
-    ) {
-        val shape = RoundedCornerShape(22.dp)
-        Column(
-            modifier = Modifier
-                .widthIn(max = 380.dp)
-                .fillMaxWidth()
-                .shadow(22.dp, shape)
-                .clip(shape)
-                .background(Color(0xF217181E))
-                .border(0.75.dp, Color(0x3DFFFFFF), shape)
-                .clickable(
-                    interactionSource = remember { MutableInteractionSource() },
-                    indication = null,
-                ) {}
-                .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.SportsEsports,
-                    contentDescription = null,
-                    tint = Color(0xFFF5F5F7),
-                    modifier = Modifier.size(18.dp),
-                )
-                Text(
-                    text = if (isEn) "Virtual Gamepad Tips" else "虚拟手柄上手",
-                    color = Color.White,
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    style = GuideTightTextStyle,
-                )
+    TutorialSheet(modifier, if (isEn) "Virtual Gamepad Tips" else "虚拟手柄上手", if (isEn) "Start Playing" else "开始使用",
+        Icons.Rounded.SportsEsports, null, onDismiss) {
+        TutorialBullet(if (isEn) "Exit Anytime" else "随时退出不卡死",
+            if (isEn) "Tap the top floating capsule or press system Back anytime to leave pure gamepad mode." else "点顶部悬浮胶囊或按系统返回键，随时可以退出纯手柄模式。")
+        TutorialBullet(if (isEn) "Customize Layout & Haptics" else "自定义键位与震动",
+            if (isEn) "Open Control Center → Gamepad to adjust every button's position, size, opacity and vibration." else "进控制中心 → 虚拟手柄，可以逐个拖动按键位置、调大小、透明度和震动强度。")
+        TutorialBullet(if (isEn) "Try Before Saving" else "先「试用」再保存",
+            if (isEn) "Inside the layout editor, tap Test to try sticks & buttons locally before saving." else "编辑布局时点「试用」，可以先在本地直接测摇杆和按键手感，满意再保存。")
+    }
+}
+
+@Composable
+private fun TutorialSheet(modifier: Modifier, title: String, button: String, icon: ImageVector,
+                          barBottom: Dp?, onDismiss: () -> Unit, content: @Composable () -> Unit) {
+    val keyboard = barBottom != null
+    val shape = RoundedCornerShape(if (keyboard) 20.dp else 22.dp)
+    val padding = if (barBottom != null) Modifier.padding(start = 16.dp, end = 16.dp,
+        top = barBottom.coerceIn(56.dp, 130.dp), bottom = 16.dp) else Modifier.padding(20.dp)
+    Box(modifier.fillMaxSize().background(if (keyboard) Color(0x9E000000) else Color(0xA6000000))
+        .clickable(remember { MutableInteractionSource() }, indication = null, onClick = onDismiss).then(padding),
+        contentAlignment = if (keyboard) Alignment.TopCenter else Alignment.Center) {
+        Column(Modifier.widthIn(max = if (keyboard) 420.dp else 380.dp).fillMaxWidth()
+            .shadow(if (keyboard) 20.dp else 22.dp, shape).clip(shape).background(Color(0xF217181E))
+            .border(.75.dp, Color(0x3DFFFFFF), shape)
+            .clickable(remember { MutableInteractionSource() }, indication = null) {}
+            .padding(if (keyboard) 15.dp else 16.dp),
+            verticalArrangement = Arrangement.spacedBy(if (keyboard) 9.dp else 10.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Icon(icon, null, Modifier.size(if (keyboard) 17.dp else 18.dp), Color(0xFFF5F5F7))
+                Text(title, color = Color.White, fontSize = if (keyboard) 14.5.sp else 15.sp,
+                    fontWeight = FontWeight.SemiBold, style = GuideTightTextStyle)
             }
-            TutorialBullet(
-                title = if (isEn) "Exit Anytime" else "随时退出不卡死",
-                body = if (isEn) {
-                    "Tap the top floating capsule or press system Back anytime to leave pure gamepad mode."
-                } else {
-                    "点顶部悬浮胶囊或按系统返回键，随时可以退出纯手柄模式。"
-                },
-            )
-            TutorialBullet(
-                title = if (isEn) "Customize Layout & Haptics" else "自定义键位与震动",
-                body = if (isEn) {
-                    "Open Control Center → Gamepad to adjust every button's position, size, opacity and vibration."
-                } else {
-                    "进控制中心 → 虚拟手柄，可以逐个拖动按键位置、调大小、透明度和震动强度。"
-                },
-            )
-            TutorialBullet(
-                title = if (isEn) "Try Before Saving" else "先「试用」再保存",
-                body = if (isEn) {
-                    "Inside the layout editor, tap Test to try sticks & buttons locally before saving."
-                } else {
-                    "编辑布局时点「试用」，可以先在本地直接测摇杆和按键手感，满意再保存。"
-                },
-            )
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(38.dp)
-                    .clip(RoundedCornerShape(999.dp))
-                    .background(Color(0xFFF5F5F7))
-                    .clickable(onClick = onDismiss),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(
-                    text = if (isEn) "Start Playing" else "开始使用",
-                    color = Color(0xFF141519),
-                    fontSize = 12.5.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    style = GuideTightTextStyle,
-                )
+            content()
+            Box(Modifier.fillMaxWidth().height(if (keyboard) 36.dp else 38.dp).clip(CircleShape)
+                .background(Color(0xFFF5F5F7)).clickable(onClick = onDismiss), contentAlignment = Alignment.Center) {
+                Text(button, color = Color(0xFF141519), fontSize = 12.5.sp,
+                    fontWeight = FontWeight.SemiBold, style = GuideTightTextStyle)
             }
         }
     }
@@ -1316,8 +940,8 @@ internal fun ControlCenterGuidePage(
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         L2SubHeader(
-            title = if (isEn) "Gesture & UI Guide" else "操作指南",
-            backLabel = if (isEn) "Back" else "返回",
+            title = MobileUiStrings.sessionGuideTitle(!isEn),
+            backLabel = MobileUiStrings.commonBack(!isEn),
             onBack = onBack,
         )
         BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {

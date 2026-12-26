@@ -150,7 +150,7 @@ private fun AutoUnlockDeviceRow(
 ) {
     val c = RcThemeColors.current
     val subtitle = if (meta != null) {
-        val kind = if (meta.isPin) "PIN" else if (en) "Password" else "密码"
+        val kind = if (meta.isPin) "PIN" else MobileUiStrings.commonPassword(!en)
         val mode = if (meta.auto) {
             if (en) "Auto on connect" else "自动解锁"
         } else {
@@ -297,7 +297,7 @@ private fun AutoUnlockCredentialSheet(
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.Close,
-                        contentDescription = if (en) "Close" else "关闭",
+                        contentDescription = MobileUiStrings.commonClose(!en),
                         tint = c.label2,
                         modifier = Modifier.size(15.dp),
                     )
@@ -434,7 +434,7 @@ private fun AutoUnlockCredentialSheet(
                 }
                 Spacer(Modifier.weight(1f))
                 LiquidRowPillButton(
-                    text = if (saving) (if (en) "Saving…" else "保存中…") else (if (en) "Save" else "保存"),
+                    text = if (saving) (if (en) "Saving…" else "保存中…") else (MobileUiStrings.commonSave(!en)),
                     style = PillButtonStyle.Primary,
                     enabled = secretInput.isNotEmpty() && !saving,
                     onClick = {
@@ -517,7 +517,7 @@ private fun CredentialKindSegmentedToggle(
             modifier = Modifier.fillMaxSize(),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            listOf(true to "PIN", false to (if (en) "Password" else "密码")).forEach { (pinFlag, label) ->
+            listOf(true to "PIN", false to (MobileUiStrings.commonPassword(!en))).forEach { (pinFlag, label) ->
                 val selected = isPin == pinFlag
                 val textColor by animateColorAsState(
                     targetValue = if (selected) c.label else c.label2,

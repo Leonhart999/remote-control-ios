@@ -26,7 +26,7 @@ import com.rc.android.model.TouchMode
  */
 @Composable
 fun MacNoDisplayHintContent(compact: Boolean = false) {
-    val s = RcL10n.current
+    val zh = LocalUiChinese.current
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(if (compact) 8.dp else 12.dp),
@@ -39,14 +39,14 @@ fun MacNoDisplayHintContent(compact: Boolean = false) {
             modifier = Modifier.size(if (compact) 26.dp else 34.dp),
         )
         Text(
-            text = s.vdNoDisplayTitle,
+            text = MobileUiStrings.displayVdNoDisplayTitle(zh),
             color = Color.White,
             fontSize = if (compact) 13.sp else 15.sp,
             fontWeight = FontWeight.Medium,
             textAlign = TextAlign.Center,
         )
         Text(
-            text = s.vdNoDisplayMacHint,
+            text = MobileUiStrings.displayVdNoDisplayMacHint(zh),
             color = Color(0x99FFFFFF),
             fontSize = 12.sp,
             textAlign = TextAlign.Center,

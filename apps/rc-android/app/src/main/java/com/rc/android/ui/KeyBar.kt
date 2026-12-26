@@ -96,12 +96,11 @@ private val PcRows: List<List<K>> = listOf(
 internal fun RemoteKeyBar(
     compact: Boolean,
     modStates: Map<Int, KeyBarModState>,
-    onModifierDown: (Int) -> Long,
-    onModifierUp: (Int, Boolean, Long) -> Unit,
-    onKeyDown: (Int) -> Long,
-    onKeyRepeat: (Int, Long) -> Unit,
-    onKeyUp: (Int, Long) -> Unit,
-    onCapsKey: (Boolean) -> Unit,
+    onModifierDown: (Int) -> KeyPress?,
+    onModifierUp: (Int, Boolean, KeyPress) -> Boolean,
+    onKeyDown: (Int) -> KeyPress?,
+    onKeyRepeat: (Int, KeyPress) -> Unit,
+    onKeyUp: (Int, KeyPress) -> Unit,
     modifier: Modifier = Modifier,
     onCollapse: (() -> Unit)? = null,
     macHost: Boolean = false,
@@ -114,7 +113,6 @@ internal fun RemoteKeyBar(
     val currentOnKeyDown by rememberUpdatedState(onKeyDown)
     val currentOnKeyRepeat by rememberUpdatedState(onKeyRepeat)
     val currentOnKeyUp by rememberUpdatedState(onKeyUp)
-    val currentOnCapsKey by rememberUpdatedState(onCapsKey)
 
     Box(modifier = modifier) {
         val shape = RoundedCornerShape(20.dp)
@@ -156,11 +154,7 @@ internal fun RemoteKeyBar(
                                     modStates = modStates,
                                     onModifierDown = onModifierDown,
                                     onModifierUp = onModifierUp,
-                                    onCapsDown = {
-                                        capsOn = !capsOn
-                                        currentOnCapsKey(true)
-                                    },
-                                    onCapsUp = { currentOnCapsKey(false) },
+                                    toggleCaps = { capsOn = !capsOn },
                                     onKeyDown = currentOnKeyDown,
                                     onKeyRepeat = currentOnKeyRepeat,
                                     onKeyUp = currentOnKeyUp,
@@ -206,13 +200,12 @@ private fun RowScope.PcKey(
     shift: Boolean,
     capsOn: Boolean,
     modStates: Map<Int, KeyBarModState>,
-    onModifierDown: (Int) -> Long,
-    onModifierUp: (Int, Boolean, Long) -> Unit,
-    onCapsDown: () -> Unit,
-    onCapsUp: () -> Unit,
-    onKeyDown: (Int) -> Long,
-    onKeyRepeat: (Int, Long) -> Unit,
-    onKeyUp: (Int, Long) -> Unit,
+    onModifierDown: (Int) -> KeyPress?,
+    onModifierUp: (Int, Boolean, KeyPress) -> Boolean,
+    toggleCaps: () -> Unit,
+    onKeyDown: (Int) -> KeyPress?,
+    onKeyRepeat: (Int, KeyPress) -> Unit,
+    onKeyUp: (Int, KeyPress) -> Unit,
 ) {
     val st = when {
         k.mod -> modStates[k.scan] ?: KeyBarModState.Off
@@ -227,32 +220,17 @@ private fun RowScope.PcKey(
             height = height,
             highlight = st,
             modifier = Modifier.weight(k.w),
-            isLocked = { (modStates[k.scan] ?: KeyBarModState.Off) == KeyBarModState.Locked },
             onDown = { onModifierDown(k.scan) },
             onUp = { canceled, gesture -> onModifierUp(k.scan, canceled, gesture) },
-        )
-    } else if (k.caps) {
-        KeyCap(
-            label = label,
-            height = height,
-            highlight = st,
-            repeat = false,
-            modifier = Modifier.weight(k.w),
-            onDown = {
-                onCapsDown()
-                0L
-            },
-            onRepeat = {},
-            onUp = { onCapsUp() },
         )
     } else {
         KeyCap(
             label = label,
             height = height,
             highlight = st,
-            repeat = true,
+            repeat = !k.caps,
             modifier = Modifier.weight(k.w),
-            onDown = { onKeyDown(k.scan) },
+            onDown = { onKeyDown(k.scan)?.also { if (k.caps) toggleCaps() } },
             onRepeat = { gesture -> onKeyRepeat(k.scan, gesture) },
             onUp = { gesture -> onKeyUp(k.scan, gesture) },
         )
@@ -271,13 +249,11 @@ private fun ModifierKeyCap(
     height: Dp,
     highlight: KeyBarModState,
     modifier: Modifier,
-    isLocked: () -> Boolean,
-    onDown: () -> Long,
-    onUp: (canceled: Boolean, gesture: Long) -> Unit,
+    onDown: () -> KeyPress?,
+    onUp: (canceled: Boolean, gesture: KeyPress) -> Boolean,
 ) {
     val hapticContext = LocalContext.current
     val currentFeedbackPrefs by rememberUpdatedState(LocalFeedbackPrefs.current)
-    val currentIsLocked by rememberUpdatedState(isLocked)
     val currentOnDown by rememberUpdatedState(onDown)
     val currentOnUp by rememberUpdatedState(onUp)
     var pressed by remember { mutableStateOf(false) }
@@ -310,15 +286,14 @@ private fun ModifierKeyCap(
                     awaitFirstDown(requireUnconsumed = false).consume()
                     pressed = true
                     playTouchHaptic(hapticContext, currentFeedbackPrefs.keyboardWheelHaptic)
-                    val gesture = currentOnDown()
+                    val gesture = currentOnDown() ?: run { pressed = false; return@awaitEachGesture }
                     var canceled = true
                     try {
                         canceled = waitForUpOrCancellation() == null
                     } finally {
                         pressed = false
-                        val wasLocked = currentIsLocked()
-                        currentOnUp(canceled, gesture)
-                        if (!canceled && !wasLocked && currentIsLocked()) {
+                        val locked = currentOnUp(canceled, gesture)
+                        if (!canceled && locked) {
                             playTouchHaptic(hapticContext, currentFeedbackPrefs.keyboardWheelHaptic)
                         }
                     }
@@ -348,9 +323,9 @@ private fun KeyCap(
     highlight: KeyBarModState,
     repeat: Boolean,
     modifier: Modifier,
-    onDown: () -> Long,
-    onRepeat: (Long) -> Unit,
-    onUp: (Long) -> Unit,
+    onDown: () -> KeyPress?,
+    onRepeat: (KeyPress) -> Unit,
+    onUp: (KeyPress) -> Unit,
 ) {
     val hapticContext = LocalContext.current
     val currentFeedbackPrefs by rememberUpdatedState(LocalFeedbackPrefs.current)
@@ -388,7 +363,7 @@ private fun KeyCap(
                     awaitFirstDown(requireUnconsumed = false).consume()
                     pressed = true
                     playTouchHaptic(hapticContext, currentFeedbackPrefs.keyboardWheelHaptic)
-                    val gesture = currentOnDown()
+                    val gesture = currentOnDown() ?: run { pressed = false; return@awaitEachGesture }
                     var job: Job? = null
                     if (repeat) {
                         job = scope.launch {

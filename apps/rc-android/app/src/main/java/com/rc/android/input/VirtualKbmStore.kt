@@ -20,7 +20,7 @@ private fun newId(candidate: String, reserved: Set<String> = KBM_BUILTIN_IDS): S
     if (candidate.isNotBlank() && candidate !in reserved) candidate else UUID.randomUUID().toString()
 
 // The Android platform JSON parser is lenient and unavailable to local JVM tests.
-private class KbmJson(private val text: String) {
+internal class KbmJson(private val text: String) {
     private var pos = 0
 
     fun parse(): Any? = value(0).also {
@@ -118,7 +118,7 @@ private class KbmJson(private val text: String) {
     }
 }
 
-private fun json(value: Any?): String = when (value) {
+internal fun json(value: Any?): String = when (value) {
     null -> "null"
     is String -> buildString {
         append('"')
@@ -129,8 +129,9 @@ private fun json(value: Any?): String = when (value) {
         }
         append('"')
     }
-    is Int -> value.toString()
+    is Boolean, is Int, is Long, is java.math.BigDecimal -> value.toString()
     is Float -> if (value.isFinite()) value.toString() else invalid(INVALID_NUMBER)
+    is Double -> if (value.isFinite()) value.toString() else invalid(INVALID_NUMBER)
     is List<*> -> value.joinToString(",", "[", "]") { json(it) }
     is Map<*, *> -> value.entries.joinToString(",", "{", "}") { json(it.key) + ":" + json(it.value) }
     else -> error("Unsupported KBM JSON value")

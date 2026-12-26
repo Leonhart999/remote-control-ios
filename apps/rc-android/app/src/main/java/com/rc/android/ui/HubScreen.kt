@@ -104,6 +104,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.collectAsState
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -253,6 +254,10 @@ fun HubScreen(
         order.values.toList()
     }
 
+    if (dockPinnedApp != null && appGroups.none { it.appKey == dockPinnedApp }) {
+        SideEffect { dockPinnedApp = null }
+    }
+
     val orderedWindows = remember(windows, dockPinnedApp) {
         val pinned = dockPinnedApp
         if (pinned == null) {
@@ -289,7 +294,7 @@ fun HubScreen(
     var haloOrigin by remember { mutableStateOf(Offset.Zero) }
 
     // P2 Hub Mission Control Card Fling state (long-press-drag window card -> monitor pill or TV preview)
-    val s = RcL10n.current
+    val zh = LocalUiChinese.current
     val currentFeedbackPrefs by rememberUpdatedState(LocalFeedbackPrefs.current)
     val density = LocalDensity.current
     val flingEnabled = state.sessionPhase == SessionPhase.Connected && state.monitors.size >= 2
@@ -311,9 +316,9 @@ fun HubScreen(
 
     LaunchedEffect(flingEnabled, state.windows.isNotEmpty()) {
         if (flingEnabled && state.windows.isNotEmpty() && !showHubFlingTutorial) {
-            if (OnboardingStore.shouldShow(hubCtx, OnboardingModule.HubFling)) {
+            if (OnboardingStore.shouldShow(OnboardingModule.HubFling)) {
                 delay(420L)
-                if (OnboardingStore.shouldShow(hubCtx, OnboardingModule.HubFling)) {
+                if (OnboardingStore.shouldShow(OnboardingModule.HubFling)) {
                     showHubFlingTutorial = true
                 }
             }
@@ -340,7 +345,7 @@ fun HubScreen(
         stale.forEach { monitorPillBounds.remove(it) }
     }
 
-    val latestStrings by rememberUpdatedState(s)
+    val latestUiChinese by rememberUpdatedState(zh)
     val flingSlopPx = with(density) { 10.dp.toPx() }
     val resolveFlingTarget: (Offset) -> HubFlingTarget? = remember(flingSlopPx) {
         { posInRoot ->
@@ -398,12 +403,12 @@ fun HubScreen(
             flingTarget = null
             if (droppedWin != null && droppedTarget != null) {
                 val st = latestState
-                val strings = latestStrings
+                val zh = latestUiChinese
                 val targetMonIdx = droppedTarget.targetMonitorIndex
                 val targetPos = st.monitors.indexOfFirst { it.index == targetMonIdx }
                 if (targetPos >= 0) {
                     playTouchHaptic(hubCtx, currentFeedbackPrefs.uiHaptic)
-                    val monTitle = strings.monitorTitle(st.monitors, targetPos)
+                    val monTitle = monitorTitle(zh, st.monitors, targetPos)
                     val winLabel = droppedWin.title.ifBlank { droppedWin.appName }
                     if (droppedWin.monitor == targetMonIdx) {
                         if (st.currentMonitorIndex != targetMonIdx) {
@@ -412,14 +417,14 @@ fun HubScreen(
                         if (st.activeWindow?.hwnd != droppedWin.hwnd) {
                             latestOnFocusWindow(droppedWin)
                         }
-                        flingToastText = if (strings.isEn) {
+                        flingToastText = if (!zh) {
                             "Focused \"$winLabel\" on $monTitle (tap preview for fullscreen)"
                         } else {
                             "已在 $monTitle 置顶「$winLabel」（点击预览进入全屏）"
                         }
                     } else {
                         latestOnMoveWindowToMonitor(droppedWin, targetMonIdx)
-                        flingToastText = if (strings.isEn) {
+                        flingToastText = if (!zh) {
                             "Moved \"$winLabel\" to $monTitle (tap preview for fullscreen)"
                         } else {
                             "已将「$winLabel」移至 $monTitle（点击预览进入全屏）"
@@ -458,7 +463,7 @@ fun HubScreen(
                 .windowInsetsPadding(stableNavInsets.only(WindowInsetsSides.Horizontal))
                 .displayCutoutPadding(),
         ) {
-            val dockH = DOCK_TRAY_HEIGHT.value
+            val dockH = MobileUiTokens.Dock.trayHeight.value
             val dockRoom = (if (showFloatingDock) dockH + 14f else 0f) + navBottomDp.value
             val stackedBottomClearance = (if (showFloatingDock) dockH + 14f + 24f else 20f).dp + navBottomDp
 
@@ -822,7 +827,7 @@ fun HubScreen(
                     .padding(horizontal = 14.dp, vertical = 8.dp),
             ) {
                 Text(
-                    text = if (s.isEn) "Fling to Display · $ghostLabel" else "甩至屏幕 · $ghostLabel",
+                    text = if (!zh) "Fling to Display · $ghostLabel" else "甩至屏幕 · $ghostLabel",
                     color = Color.White,
                     fontSize = 12.sp,
                     fontWeight = FontWeight.SemiBold,
@@ -882,10 +887,10 @@ fun HubScreen(
                 .zIndex(60f),
         ) {
             HubFlingTutorialOverlay(
-                isEn = s.isEn,
+                isEn = !zh,
                 onDismiss = {
                     showHubFlingTutorial = false
-                    OnboardingStore.markSeen(hubCtx, OnboardingModule.HubFling)
+                    OnboardingStore.markSeen(OnboardingModule.HubFling)
                 },
             )
         }
@@ -902,10 +907,10 @@ private fun HubConnectionStatusText(
     modifier: Modifier = Modifier,
 ) {
     val c = RcThemeColors.current
-    val s = RcL10n.current
-    val connStatus = formatConnectionStatus(sessionPhase, liveStats.value, s)
+    val zh = LocalUiChinese.current
+    val connStatus = formatConnectionStatus(sessionPhase, liveStats.value, zh)
     Box(
-        modifier = modifier.width(if (s.isEn) 112.dp else 96.dp),
+        modifier = modifier.width(if (!zh) 112.dp else 96.dp),
         contentAlignment = Alignment.CenterStart,
     ) {
         if (connStatus.isNotEmpty()) {
@@ -935,7 +940,7 @@ private fun PortraitHubTopBar(
     modifier: Modifier = Modifier,
 ) {
     val c = RcThemeColors.current
-    val s = RcL10n.current
+    val zh = LocalUiChinese.current
     val devName = state.activeDevice?.name ?: if (state.hostMac) "Mac" else "Windows"
     val isLive = state.sessionPhase == SessionPhase.Connected
 
@@ -986,7 +991,7 @@ private fun PortraitHubTopBar(
 
         LiquidNavCircleButton(
             onClick = onToggleOrientation,
-            contentDescription = s.rotateScreen,
+            contentDescription = MobileUiStrings.commonRotateScreen(zh),
             modifier = Modifier.align(Alignment.CenterEnd),
         ) {
             Icon(
@@ -1016,7 +1021,7 @@ private fun WideHubTopBar(
     modifier: Modifier = Modifier,
 ) {
     val c = RcThemeColors.current
-    val s = RcL10n.current
+    val zh = LocalUiChinese.current
     val devName = state.activeDevice?.name ?: if (state.hostMac) "Mac" else "Windows"
     val isLive = state.sessionPhase == SessionPhase.Connected
 
@@ -1093,7 +1098,7 @@ private fun WideHubTopBar(
 
         LiquidNavCircleButton(
             onClick = onToggleOrientation,
-            contentDescription = s.rotateScreen,
+            contentDescription = MobileUiStrings.commonRotateScreen(zh),
             size = if (compact) 34.dp else 36.dp,
         ) {
             Icon(
@@ -1123,7 +1128,7 @@ private fun MonitorSpacesPill(
     modifier: Modifier = Modifier,
 ) {
     val c = RcThemeColors.current
-    val s = RcL10n.current
+    val zh = LocalUiChinese.current
     val density = LocalDensity.current
     val pillShape = RoundedCornerShape(999.dp)
     val tabBounds = remember { mutableStateMapOf<Int, Pair<Float, Float>>() }
@@ -1191,7 +1196,7 @@ private fun MonitorSpacesPill(
             monitors.forEachIndexed { pos, m ->
                 val active = m.index == currentIndex
                 val isDropHot = hotMonitorIndex == m.index
-                val kindLabel = s.monitorKind(m.kind)
+                val kindLabel = monitorKind(zh, m.kind)
                 val canClose = m.isVirtual && m.kind != VDISP_KIND_PERSISTENT && m.id.isNotEmpty() && onCloseVirtual != null
                 val textColor by animateColorAsState(
                     targetValue = if (active || isDropHot) c.label else c.label2,
@@ -1247,7 +1252,7 @@ private fun MonitorSpacesPill(
                     horizontalArrangement = Arrangement.spacedBy(5.dp),
                 ) {
                     Text(
-                        text = s.monitorTitle(monitors, pos),
+                        text = monitorTitle(zh, monitors, pos),
                         color = textColor,
                         style = TextStyle(
                             fontSize = 12.5.sp,
@@ -1301,7 +1306,7 @@ private fun MonitorSpacesPill(
                         ) {
                             Icon(
                                 imageVector = Icons.Rounded.Close,
-                                contentDescription = s.closeVirtualDisplay,
+                                contentDescription = MobileUiStrings.displayCloseVirtualDisplay(zh),
                                 tint = textColor.copy(alpha = 0.82f),
                                 modifier = Modifier.size(10.dp),
                             )
@@ -1320,7 +1325,7 @@ private fun MonitorSpacesPill(
             ) {
                 Icon(
                     imageVector = Icons.Rounded.Add,
-                    contentDescription = s.createVirtualDisplay,
+                    contentDescription = MobileUiStrings.displayCreateVirtualDisplay(zh),
                     tint = c.label2,
                     modifier = Modifier.size(15.dp),
                 )
@@ -1519,7 +1524,7 @@ private fun HubLiveDesktop(
     isDropHot: Boolean = false,
 ) {
     val c = RcThemeColors.current
-    val s = RcL10n.current
+    val zh = LocalUiChinese.current
     val isLive = state.sessionPhase == SessionPhase.Connected
     val noDisplay = state.hintCode == HINT_NO_DISPLAY
     val showPc = state.monitors.isNotEmpty() &&
@@ -1870,7 +1875,7 @@ private fun HubLiveDesktop(
                         modifier = Modifier.size(13.dp),
                     )
                     Text(
-                        text = s.hubEnterFullscreen,
+                        text = MobileUiStrings.hubHubEnterFullscreen(zh),
                         color = Color.White,
                         style = TextStyle(
                             fontSize = 12.sp,
@@ -1898,7 +1903,6 @@ private fun HubLiveDesktop(
                         .padding(horizontal = 10.dp, vertical = 5.dp),
                 ) {
                     if (state.hintCode == HINT_LOCKED) {
-                        val en = state.appLanguage == com.rc.android.model.AppLanguage.En
                         Icon(
                             imageVector = Icons.Rounded.Lock,
                             contentDescription = null,
@@ -1906,7 +1910,7 @@ private fun HubLiveDesktop(
                             modifier = Modifier.size(12.dp),
                         )
                         Text(
-                            text = if (en) "Locked or screensaver" else "已锁屏或正在屏保",
+                            text = MobileUiStrings.securityLockedOrScreensaver(zh),
                             color = Color(0xFFFFD480),
                             fontSize = 11.sp,
                             lineHeight = 14.sp,
@@ -1981,9 +1985,9 @@ private fun HubLiveDesktop(
                                 Text(
                                     text = state.sessionMessage.ifEmpty {
                                         if (state.sessionPhase == SessionPhase.WaitingConsent) {
-                                            s.hubWaitingConsent
+                                            MobileUiStrings.hubHubWaitingConsent(zh)
                                         } else {
-                                            s.hubConnecting
+                                            MobileUiStrings.hubHubConnecting(zh)
                                         }
                                     },
                                     color = overInk,
@@ -2004,7 +2008,7 @@ private fun HubLiveDesktop(
                                         StatusDot(color = c.green, breathing = true, size = 11.dp)
                                     }
                                     Text(
-                                        text = s.hubLoadingFrame,
+                                        text = MobileUiStrings.hubHubLoadingFrame(zh),
                                         color = overInk.copy(alpha = 0.78f),
                                         fontSize = 13.sp,
                                         fontWeight = FontWeight.Medium,
@@ -2022,7 +2026,7 @@ private fun HubLiveDesktop(
 
                             SessionPhase.Disconnected, SessionPhase.Error -> {
                                 Text(
-                                    text = state.sessionMessage.ifEmpty { s.hubDisconnected },
+                                    text = state.sessionMessage.ifEmpty { MobileUiStrings.hubHubDisconnected(zh) },
                                     color = c.redText,
                                     fontSize = 13.5.sp,
                                     fontWeight = FontWeight.SemiBold,
@@ -2056,7 +2060,7 @@ private fun HubLiveDesktop(
                                     modifier = Modifier.size(14.dp),
                                 )
                                 Text(
-                                    text = s.hubReconnect,
+                                    text = MobileUiStrings.hubHubReconnect(zh),
                                     color = overInk,
                                     fontSize = 12.5.sp,
                                     fontWeight = FontWeight.SemiBold,
@@ -2100,9 +2104,8 @@ private fun MissionControlWindowsSection(
     val appIcons = assets.appIcons
     val windowThumbs = assets.windowThumbs
     val c = RcThemeColors.current
-    val s = RcL10n.current
+    val zh = LocalUiChinese.current
     val gridState = rememberLazyGridState()
-    val compact = false
 
     var lastScrollTrigger by remember { mutableStateOf(pinnedAppKey to pulseToken) }
     LaunchedEffect(pinnedAppKey, pulseToken) {
@@ -2218,7 +2221,7 @@ private fun MissionControlWindowsSection(
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(
-                        text = s.hubWaitingWindows,
+                        text = MobileUiStrings.hubHubWaitingWindows(zh),
                         color = c.label3,
                         fontSize = 12.sp,
                         lineHeight = 18.sp,
@@ -2251,7 +2254,6 @@ private fun MissionControlWindowsSection(
                         selected = isSelected,
                         pinned = isPinned,
                         pulseToken = if (isPinned) pulseToken else 0,
-                        compact = compact,
                         onClick = { onTapWindow(win) },
                         flingEnabled = flingEnabled,
                         isDragging = isDragging,
@@ -2317,7 +2319,6 @@ private fun WindowThumbCard(
     selected: Boolean,
     pinned: Boolean,
     pulseToken: Int,
-    compact: Boolean,
     onClick: () -> Unit,
     flingEnabled: Boolean = false,
     isDragging: Boolean = false,
@@ -2328,7 +2329,7 @@ private fun WindowThumbCard(
     modifier: Modifier = Modifier,
 ) {
     val c = RcThemeColors.current
-    val s = RcL10n.current
+    val zh = LocalUiChinese.current
     val style = remember(window.appKey) { appVisualFor(window.appKey) }
     val cardRadius = WindowCardRadius
     val cardShape = WindowCardShape
@@ -2348,7 +2349,7 @@ private fun WindowThumbCard(
     val subtitle = remember(window.title, window.appName) {
         cleanWindowSubtitle(window.title, window.appName)
     }
-    val displayApp = window.appName.ifEmpty { window.title.ifEmpty { if (s.isEn) "Window" else "窗口" } }
+    val displayApp = window.appName.ifEmpty { window.title.ifEmpty { if (!zh) "Window" else "窗口" } }
 
     var cardTopLeftInRoot by remember { mutableStateOf(Offset.Zero) }
     val latestWindow by rememberUpdatedState(window)
@@ -2474,7 +2475,7 @@ private fun WindowThumbCard(
                         .background(fallbackGlowBrush),
                     contentAlignment = Alignment.Center,
                 ) {
-                    val iconSize = if (compact) 30.dp else 36.dp
+                    val iconSize = 36.dp
                     if (realIcon != null) {
                         Image(
                             bitmap = realIcon,
@@ -2516,7 +2517,7 @@ private fun WindowThumbCard(
                         .padding(horizontal = 7.dp, vertical = 2.dp),
                 ) {
                     Text(
-                        text = s.hubMinimized,
+                        text = MobileUiStrings.hubHubMinimized(zh),
                         color = Color.White,
                         style = TextStyle(
                             fontSize = 10.sp,
@@ -2570,7 +2571,7 @@ private fun WindowThumbCard(
                         modifier = Modifier.size(12.5.dp),
                     )
                     Text(
-                        text = s.hubTapFullscreen,
+                        text = MobileUiStrings.hubHubTapFullscreen(zh),
                         color = Color.White,
                         style = TextStyle(
                             fontSize = 11.5.sp,
@@ -2650,18 +2651,6 @@ private fun WindowThumbCard(
         }
     }
 }
-
-private val DOCK_TRAY_HEIGHT = MobileUiTokens.Dock.trayHeight
-private val DOCK_TILE_SIZE = MobileUiTokens.Dock.tileSize
-private val DOCK_PAD_V = MobileUiTokens.Dock.padV
-private val DOCK_PAD_H = MobileUiTokens.Dock.padH
-private val DOCK_GAP = MobileUiTokens.Dock.gap
-private val DOCK_RADIUS = MobileUiTokens.Dock.radius
-private val DOCK_DIVIDER_HEIGHT = MobileUiTokens.Dock.dividerHeight
-private val DOCK_DIVIDER_MARGIN = MobileUiTokens.Dock.dividerMargin
-private val DOCK_DOT_SIZE = MobileUiTokens.Dock.dotSize
-private val DOCK_ICON_RADIUS = MobileUiTokens.Dock.iconRadius
-private val DOCK_GLYPH_SIZE = MobileUiTokens.Dock.glyphSize
 
 private val TahoeAirDarkRim = Brush.linearGradient(
     0.00f to Color(0xADFFFFFF),
@@ -2792,7 +2781,7 @@ private fun MacOsFloatingDock(
     val appIcons = assets.appIcons
     val dockIcons = assets.dockIcons
     val c = RcThemeColors.current
-    val s = RcL10n.current
+    val zh = LocalUiChinese.current
 
     // Dock-wide tap wave: index 0 = "All", indices 1..n = apps
     var waveIndex by remember { mutableIntStateOf(-1) }
@@ -2812,27 +2801,27 @@ private fun MacOsFloatingDock(
             contentAlignment = Alignment.Center,
         ) {
             TahoeAirDockTray(
-                cornerRadius = DOCK_RADIUS,
+                cornerRadius = MobileUiTokens.Dock.radius,
                 backdrop = backdrop,
                 modifier = Modifier.matchParentSize(),
             )
 
             Row(
-                modifier = Modifier.padding(horizontal = DOCK_PAD_H),
+                modifier = Modifier.padding(horizontal = MobileUiTokens.Dock.padH),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 DockItemTile(
-                    tileSize = DOCK_TILE_SIZE,
-                    trayHeight = DOCK_TRAY_HEIGHT,
-                    padV = DOCK_PAD_V,
-                    dotSize = DOCK_DOT_SIZE,
-                    iconCornerRadius = DOCK_ICON_RADIUS,
-                    label = s.hubAllApps,
+                    tileSize = MobileUiTokens.Dock.tileSize,
+                    trayHeight = MobileUiTokens.Dock.trayHeight,
+                    padV = MobileUiTokens.Dock.padV,
+                    dotSize = MobileUiTokens.Dock.dotSize,
+                    iconCornerRadius = MobileUiTokens.Dock.iconRadius,
+                    label = MobileUiStrings.hubHubAllApps(zh),
                     dockAsset = null,
                     realIcon = null,
                     fallbackStyle = null,
                     isAllButton = true,
-                    iconGlyphSize = DOCK_GLYPH_SIZE,
+                    iconGlyphSize = MobileUiTokens.Dock.glyphSize,
                     selected = selectedIndex == 0,
                     itemIndex = 0,
                     waveIndex = waveIndex,
@@ -2847,9 +2836,9 @@ private fun MacOsFloatingDock(
                 if (appGroups.isNotEmpty()) {
                     Box(
                         modifier = Modifier
-                            .padding(horizontal = DOCK_DIVIDER_MARGIN)
+                            .padding(horizontal = MobileUiTokens.Dock.dividerMargin)
                             .width(1.dp)
-                            .height(DOCK_DIVIDER_HEIGHT)
+                            .height(MobileUiTokens.Dock.dividerHeight)
                             .background(sepColor),
                     )
 
@@ -2857,7 +2846,7 @@ private fun MacOsFloatingDock(
                         modifier = Modifier
                             .weight(1f, fill = false)
                             .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(DOCK_GAP),
+                        horizontalArrangement = Arrangement.spacedBy(MobileUiTokens.Dock.gap),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         appGroups.forEachIndexed { idx, g ->
@@ -2865,17 +2854,17 @@ private fun MacOsFloatingDock(
                                 val style = remember(g.appKey) { appVisualFor(g.appKey) }
                                 val itemIdx = idx + 1
                                 DockItemTile(
-                                    tileSize = DOCK_TILE_SIZE,
-                                    trayHeight = DOCK_TRAY_HEIGHT,
-                                    padV = DOCK_PAD_V,
-                                    dotSize = DOCK_DOT_SIZE,
-                                    iconCornerRadius = DOCK_ICON_RADIUS,
+                                    tileSize = MobileUiTokens.Dock.tileSize,
+                                    trayHeight = MobileUiTokens.Dock.trayHeight,
+                                    padV = MobileUiTokens.Dock.padV,
+                                    dotSize = MobileUiTokens.Dock.dotSize,
+                                    iconCornerRadius = MobileUiTokens.Dock.iconRadius,
                                     label = g.appName,
                                     dockAsset = dockIcons[g.appKey],
                                     realIcon = appIcons[g.appKey],
                                     fallbackStyle = style,
                                     isAllButton = false,
-                                    iconGlyphSize = DOCK_GLYPH_SIZE,
+                                    iconGlyphSize = MobileUiTokens.Dock.glyphSize,
                                     selected = selectedIndex == itemIdx,
                                     itemIndex = itemIdx,
                                     waveIndex = waveIndex,
@@ -3194,13 +3183,13 @@ private fun appVisualFor(appKey: String): AppVisualStyle = when (appKey.lowercas
     else -> AppVisualStyle(Color(0xFF5A6275), Color(0xFF363C4A), Icons.Rounded.WebAsset)
 }
 
-private fun formatConnectionStatus(sessionPhase: SessionPhase, stats: LiveStats, s: RcStrings): String {
+private fun formatConnectionStatus(sessionPhase: SessionPhase, stats: LiveStats, zh: Boolean): String {
     return when (sessionPhase) {
         SessionPhase.Connected -> buildString {
             val route = when (stats.pathKind) {
-                "direct" -> s.statusDirect
-                "relay" -> s.statusRelay
-                "public" -> s.statusTryingDirect
+                "direct" -> MobileUiStrings.devicesStatusDirect(zh)
+                "relay" -> MobileUiStrings.devicesStatusRelay(zh)
+                "public" -> MobileUiStrings.devicesStatusTryingDirect(zh)
                 else -> ""
             }
             if (route.isNotEmpty()) append(route)
@@ -3208,13 +3197,13 @@ private fun formatConnectionStatus(sessionPhase: SessionPhase, stats: LiveStats,
                 if (isNotEmpty()) append(" · ")
                 append("${stats.rttMs} ms")
             }
-            if (isEmpty()) append(s.hubConnected)
+            if (isEmpty()) append(MobileUiStrings.hubHubConnected(zh))
         }
-        SessionPhase.WaitingConsent -> s.hubWaitingConsent
-        SessionPhase.Connecting -> s.hubConnecting
-        SessionPhase.Paused -> s.hubWaitingDirect
-        SessionPhase.Disconnected -> s.hubDisconnected
-        SessionPhase.Error -> s.hubConnFailed
+        SessionPhase.WaitingConsent -> MobileUiStrings.hubHubWaitingConsent(zh)
+        SessionPhase.Connecting -> MobileUiStrings.hubHubConnecting(zh)
+        SessionPhase.Paused -> MobileUiStrings.hubHubWaitingDirect(zh)
+        SessionPhase.Disconnected -> MobileUiStrings.hubHubDisconnected(zh)
+        SessionPhase.Error -> MobileUiStrings.hubHubConnFailed(zh)
         SessionPhase.Idle -> ""
     }
 }

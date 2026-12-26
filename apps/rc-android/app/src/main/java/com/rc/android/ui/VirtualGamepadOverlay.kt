@@ -119,8 +119,8 @@ fun VirtualGamepadOverlay(
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
-    val s = RcL10n.current
-    val isZh = s.btnInstallGamepadDriver.any { it.code > 127 }
+    val zh = LocalUiChinese.current
+    val isZh = MobileUiStrings.gamepadBtnInstallGamepadDriver(zh).any { it.code > 127 }
 
     val compactLayout = LocalConfiguration.current.screenWidthDp < 560
     var draft by remember(compactLayout, layout) { mutableStateOf(layout) }
@@ -517,7 +517,7 @@ fun VirtualGamepadOverlay(
                             )
 
                             EditorChip(
-                                label = if (isZh) "重置" else "Reset",
+                                label = MobileUiStrings.kbmEditorResetLabel(isZh),
                                 active = false,
                                 onClick = { updateLayout(VirtualGamepadLayoutConfig.defaultFor(compact)) },
                             )
@@ -558,7 +558,7 @@ fun VirtualGamepadOverlay(
                                 .padding(horizontal = 12.dp, vertical = 5.dp),
                         ) {
                             Text(
-                                text = if (isZh) "完成" else "Done",
+                                text = MobileUiStrings.kbmDone(isZh),
                                 color = Color(0xFF141519),
                                 fontSize = 11.5.sp,
                                 fontWeight = FontWeight.SemiBold,
@@ -614,10 +614,10 @@ fun VirtualGamepadOverlay(
                         )
                         for (level in HapticLevel.entries) {
                             val tierLabel = when (level) {
-                                HapticLevel.OFF -> if (isZh) "无" else "Off"
-                                HapticLevel.LIGHT -> if (isZh) "轻" else "Light"
-                                HapticLevel.MEDIUM -> if (isZh) "中" else "Med"
-                                HapticLevel.STRONG -> if (isZh) "强" else "Strong"
+                                HapticLevel.OFF -> MobileUiStrings.feedbackFbHapticOff(isZh)
+                                HapticLevel.LIGHT -> MobileUiStrings.feedbackFbHapticLight(isZh)
+                                HapticLevel.MEDIUM -> MobileUiStrings.feedbackFbHapticMedium(isZh)
+                                HapticLevel.STRONG -> MobileUiStrings.feedbackFbHapticStrong(isZh)
                             }
                             EditorChip(
                                 label = tierLabel,
@@ -1244,7 +1244,7 @@ fun GamepadDriverBanner(
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val s = RcL10n.current
+    val zh = LocalUiChinese.current
     AnimatedVisibility(
         visible = visible && status != GDRIVER_UNKNOWN && status != GDRIVER_INSTALLED,
         enter = fadeIn(tween(160)) + slideInVertically(initialOffsetY = { -it / 2 }),
@@ -1252,9 +1252,9 @@ fun GamepadDriverBanner(
         modifier = modifier,
     ) {
         val message = when (status) {
-            GDRIVER_INSTALLING -> s.gamepadDriverInstalling
-            GDRIVER_FAILED -> if (error.isNotBlank()) "${s.gamepadDriverFailed}：$error" else s.gamepadDriverFailed
-            else -> s.gamepadDriverMissing
+            GDRIVER_INSTALLING -> MobileUiStrings.gamepadGamepadDriverInstalling(zh)
+            GDRIVER_FAILED -> if (error.isNotBlank()) "${MobileUiStrings.gamepadGamepadDriverFailed(zh)}：$error" else MobileUiStrings.gamepadGamepadDriverFailed(zh)
+            else -> MobileUiStrings.gamepadGamepadDriverMissing(zh)
         }
         FloatingGlass(
             cornerRadius = 18.dp,
@@ -1287,7 +1287,7 @@ fun GamepadDriverBanner(
                             .padding(horizontal = 11.dp, vertical = 6.dp),
                     ) {
                         Text(
-                            text = s.btnInstallGamepadDriver,
+                            text = MobileUiStrings.gamepadBtnInstallGamepadDriver(zh),
                             color = Color(0xFF141519),
                             fontSize = 11.5.sp,
                             fontWeight = FontWeight.SemiBold,

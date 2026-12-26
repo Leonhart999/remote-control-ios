@@ -18,8 +18,6 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.*
-import androidx.compose.runtime.saveable.listSaver
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -44,196 +42,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
 import com.rc.android.input.*
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
-import java.io.ByteArrayOutputStream
-import java.util.zip.GZIPInputStream
-import java.util.zip.GZIPOutputStream
-import kotlin.math.PI
-import kotlin.math.abs
-import kotlin.math.cos
-import kotlin.math.hypot
 import kotlin.math.roundToInt
-import kotlin.math.sin
 
-internal data class KbmSnap(val x: Float, val y: Float, val guideX: Float?, val guideY: Float?)
-
-private fun KbmControl.withSupportedTrigger() =
-    if (triggerMode == KbmTriggerMode.TOGGLE && binding?.mouseAction?.wheelDelta != null) {
-        copy(triggerMode = KbmTriggerMode.TAP)
-    } else this
-
-internal class KbmEditorState private constructor(
-    private val history: List<Pair<List<KbmControl>, String?>>,
-    private val index: Int,
-) {
-    constructor(initial: List<KbmControl>) : this(
-        listOf(initial.take(KBM_MAX_CONTROLS).map { it.withSupportedTrigger() } to null), 0,
-    )
-
-    val controls get() = history[index].first
-    val selectedId get() = history[index].second
-    val selected get() = controls.find { it.id == selectedId }
-    val canUndo get() = index > 0
-    val canRedo get() = index < history.lastIndex
-    fun select(id: String?) = KbmEditorState(history.mapIndexed { i, step ->
-        if (i == index) controls to id else step
-    }, index)
-
-    private fun commit(next: List<KbmControl>, selection: String? = selectedId): KbmEditorState {
-        if (next == controls) return this
-        val steps = history.subList((index - 9).coerceAtLeast(0), index + 1) + (next to selection)
-        return KbmEditorState(steps, steps.lastIndex)
-    }
-
-    fun undo() = if (canUndo) KbmEditorState(history, index - 1) else this
-    fun redo() = if (canRedo) KbmEditorState(history, index + 1) else this
-
-    companion object {
-        // Keep the timeline compact in the saved-state Bundle. A share code has a separate size limit.
-        fun saver(profileId: String) = listSaver<KbmEditorState, Any>(
-            save = { state ->
-                val snapshots = state.history.mapIndexed { i, (controls, _) ->
-                    KbmProfile(i.toString(), "", false, KbmCameraMode.PASSTHROUGH, layouts = KbmLayouts(controls))
-                }
-                val bytes = ByteArrayOutputStream()
-                GZIPOutputStream(bytes).bufferedWriter().use { it.write(VirtualKbmCodec.encodeCustomProfiles(snapshots)) }
-                listOf(profileId, state.index, bytes.toByteArray()) + state.history.map { it.second.orEmpty() }
-            },
-            restore = { saved ->
-                if (saved[0] != profileId) return@listSaver null
-                val json = GZIPInputStream((saved[2] as ByteArray).inputStream()).bufferedReader().use { it.readText() }
-                val history = VirtualKbmCodec.decodeCustomProfiles(json).mapIndexed { i, snapshot ->
-                    snapshot.layouts.landscape to (saved[i + 3] as String).ifEmpty { null }
-                }
-                KbmEditorState(history, saved[1] as Int)
-            },
-        )
-    }
-
-    private fun insert(control: KbmControl): KbmEditorState {
-        if (controls.size >= KBM_MAX_CONTROLS) return this
-        val id = (1..KBM_MAX_CONTROLS).map { "key$it" }.first { id -> controls.none { it.id == id } }
-        return commit(controls + control.copy(id = id).clamped(), id)
-    }
-
-    internal fun findEmptySlot(clearancePct: Float = 11f): Pair<Float, Float> {
-        fun minDist(cx: Float, cy: Float): Float =
-            controls.minOfOrNull { hypot(it.x - cx, it.y - cy) } ?: Float.POSITIVE_INFINITY
-
-        if (minDist(50f, 50f) >= clearancePct) return 50f to 50f
-
-        var bestPoint = 50f to 50f
-        var bestDist = minDist(50f, 50f)
-        val radiusStep = 12f
-        for (ring in 1..6) {
-            val radius = ring * radiusStep
-            val steps = 8 * ring
-            for (step in 0 until steps) {
-                val angle = 2.0 * PI * step / steps
-                val cx = 50f + (radius * cos(angle)).toFloat()
-                val cy = 50f + (radius * sin(angle)).toFloat()
-                if (cx !in KBM_MIN_X..KBM_MAX_X || cy !in KBM_MIN_Y..KBM_MAX_Y) continue
-                val d = minDist(cx, cy)
-                if (d >= clearancePct) return cx to cy
-                if (d > bestDist) {
-                    bestDist = d
-                    bestPoint = cx to cy
-                }
-            }
-        }
-        return bestPoint
-    }
-
-    fun addControl(type: KbmControlType): KbmEditorState {
-        val binding = when (type) {
-            KbmControlType.FIRE_AIM -> KbmBinding(mouseAction = KbmMouseAction.LMB)
-            KbmControlType.KEY -> KbmBinding(keyIds = listOf("Space"))
-            else -> null
-        }
-        val haptic = when (type) {
-            KbmControlType.FIRE_AIM -> KbmControlHaptic.STRONG
-            KbmControlType.STICK, KbmControlType.LOOK_ORB -> KbmControlHaptic.LIGHT
-            KbmControlType.KEY, KbmControlType.WHEEL -> KbmControlHaptic.MEDIUM
-        }
-        val (x, y) = findEmptySlot()
-        return insert(KbmControl("", type, x, y, binding = binding, haptic = haptic))
-    }
-
-    fun cloneSelected() = selected?.let {
-        val nextX = if (it.x > 85f) it.x - 8f else it.x + 8f
-        insert(it.copy(x = nextX))
-    } ?: this
-
-    fun deleteSelected() = commit(controls.filterNot { it.id == selectedId }, null)
-    private fun edit(id: String, change: (KbmControl) -> KbmControl) =
-        commit(controls.map { if (it.id == id) change(it) else it })
-
-    fun moveControl(id: String, x: Float, y: Float) = edit(id) { it.copy(x = x, y = y).clamped() }
-    fun setScale(id: String, scale: Float, widthDp: Float = 0f, heightDp: Float = 0f) = edit(id) {
-        val resized = it.copy(scale = scale).clamped()
-        if (widthDp <= 0f || heightDp <= 0f) return@edit resized
-        val radius = resized.baseDiameterDp() * resized.scale / 2f
-        val (x, y) = clampControlPercent(resized.x, resized.y, radius, widthDp, heightDp)
-        resized.copy(x = x, y = y).clamped()
-    }
-    fun setTurboRate(id: String, rateHz: Int) = edit(id) {
-        it.copy(turboRateHz = rateHz.coerceIn(KBM_MIN_TURBO_RATE_HZ, KBM_MAX_TURBO_RATE_HZ))
-    }
-    fun setHaptic(id: String, haptic: KbmControlHaptic) = edit(id) { it.copy(haptic = haptic) }
-    fun cycleMode(id: String) = edit(id) {
-        when (it.type) {
-            KbmControlType.STICK -> it.copy(stickMode = if (it.stickMode == KbmStickMode.FIXED) KbmStickMode.FREE else KbmStickMode.FIXED)
-            KbmControlType.KEY, KbmControlType.FIRE_AIM -> {
-                val modes = KbmTriggerMode.entries
-                val next = modes[(it.triggerMode.ordinal + 1) % modes.size]
-                val skipToggle = next == KbmTriggerMode.TOGGLE && it.binding?.mouseAction?.wheelDelta != null
-                it.copy(triggerMode = if (skipToggle) KbmTriggerMode.TURBO else next)
-            }
-            else -> it
-        }
-    }
-
-    fun updateBinding(id: String, binding: KbmBinding?) = edit(id) { it.copy(binding = binding).withSupportedTrigger() }
-    fun updateWheelSector(id: String, sectorIdx: Int, binding: KbmBinding?) = edit(id) { c ->
-        c.copy(sectors = c.normalizedSectors().map { if (it.index == sectorIdx) it.copy(binding = binding) else it })
-    }
-    fun updateWheelSectors(id: String, bindings: List<KbmBinding?>) = edit(id) { c ->
-        c.copy(sectors = c.normalizedSectors().mapIndexed { idx, s -> s.copy(binding = bindings.getOrNull(idx)) })
-    }
-
-    // Positions are percentages. The same magnetic radius applies to both axes in physical dp.
-    fun snap(
-        id: String,
-        x: Float,
-        y: Float,
-        widthDp: Float,
-        heightDp: Float,
-        radiusDp: Float = 0f,
-    ): KbmSnap {
-        var gx = 50f
-        var gy = 50f
-        for (c in controls) if (c.id != id) {
-            if (abs(c.x - x) < abs(gx - x)) gx = c.x
-            if (abs(c.y - y) < abs(gy - y)) gy = c.y
-        }
-        val rawGuideX = gx.takeIf { abs(it - x) * widthDp <= 600f }
-        val rawGuideY = gy.takeIf { abs(it - y) * heightDp <= 600f }
-        val targetX = rawGuideX ?: x
-        val targetY = rawGuideY ?: y
-        val (clampedX, clampedY) = if (radiusDp > 0f && widthDp > 0f && heightDp > 0f) {
-            val (rx, ry) = clampControlPercent(targetX, targetY, radiusDp, widthDp, heightDp)
-            rx.coerceIn(KBM_MIN_X, KBM_MAX_X) to ry.coerceIn(KBM_MIN_Y, KBM_MAX_Y)
-        } else {
-            targetX.coerceIn(KBM_MIN_X, KBM_MAX_X) to targetY.coerceIn(KBM_MIN_Y, KBM_MAX_Y)
-        }
-        val guideX = rawGuideX?.takeIf { abs(it - clampedX) <= 1e-3f }
-        val guideY = rawGuideY?.takeIf { abs(it - clampedY) <= 1e-3f }
-        return KbmSnap(clampedX, clampedY, guideX, guideY)
-    }
-}
 
 private val KbmGlass = Color(0xED1A1D26)
 private val KbmGuide = Color(0xFFA1F4FF)
@@ -246,30 +56,30 @@ private val AddControlOrder = listOf(
     KbmControlType.WHEEL,
 )
 
-private fun KbmStrings.typeName(type: KbmControlType) = when (type) {
-    KbmControlType.KEY -> typeKey
-    KbmControlType.FIRE_AIM -> typeFireAim
-    KbmControlType.LOOK_ORB -> typeLookOrb
-    KbmControlType.STICK -> typeStick
-    KbmControlType.WHEEL -> typeWheel
+private fun typeName(zh: Boolean, type: KbmControlType) = when (type) {
+    KbmControlType.KEY -> MobileUiStrings.kbmTypeKey(zh)
+    KbmControlType.FIRE_AIM -> MobileUiStrings.kbmTypeFireAim(zh)
+    KbmControlType.LOOK_ORB -> MobileUiStrings.kbmTypeLookOrb(zh)
+    KbmControlType.STICK -> MobileUiStrings.kbmTypeStick(zh)
+    KbmControlType.WHEEL -> MobileUiStrings.kbmTypeWheel(zh)
 }
 
-private fun KbmStrings.modeName(c: KbmControl) = when (c.type) {
-    KbmControlType.STICK -> if (c.stickMode == KbmStickMode.FREE) stickFree else stickFixed
+private fun modeName(zh: Boolean, c: KbmControl) = when (c.type) {
+    KbmControlType.STICK -> if (c.stickMode == KbmStickMode.FREE) MobileUiStrings.kbmStickFree(zh) else MobileUiStrings.kbmStickFixed(zh)
     KbmControlType.KEY, KbmControlType.FIRE_AIM -> when (c.triggerMode) {
-        KbmTriggerMode.TAP -> triggerTap
-        KbmTriggerMode.HOLD -> triggerHold
-        KbmTriggerMode.TOGGLE -> triggerToggle
-        KbmTriggerMode.TURBO -> triggerTurbo
+        KbmTriggerMode.TAP -> MobileUiStrings.kbmTriggerTap(zh)
+        KbmTriggerMode.HOLD -> MobileUiStrings.kbmTriggerHold(zh)
+        KbmTriggerMode.TOGGLE -> MobileUiStrings.kbmTriggerToggle(zh)
+        KbmTriggerMode.TURBO -> MobileUiStrings.kbmTriggerTurbo(zh)
     }
-    else -> propFixed
+    else -> MobileUiStrings.kbmPropFixed(zh)
 }
 
-private fun KbmStrings.hapticName(haptic: KbmControlHaptic) = when (haptic) {
-    KbmControlHaptic.OFF -> hapticOff
-    KbmControlHaptic.LIGHT -> hapticLight
-    KbmControlHaptic.MEDIUM -> hapticMedium
-    KbmControlHaptic.STRONG -> hapticStrong
+private fun hapticName(zh: Boolean, haptic: KbmControlHaptic) = when (haptic) {
+    KbmControlHaptic.OFF -> MobileUiStrings.feedbackFbToggleOff(zh)
+    KbmControlHaptic.LIGHT -> MobileUiStrings.feedbackFbHapticLight(zh)
+    KbmControlHaptic.MEDIUM -> MobileUiStrings.feedbackFbHapticMedium(zh)
+    KbmControlHaptic.STRONG -> MobileUiStrings.feedbackFbHapticStrong(zh)
 }
 
 @Composable
@@ -318,10 +128,13 @@ private fun EditorButton(
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun VirtualKbmEditor(
+    ownerToken: Long,
+    deviceId: String?,
+    touchMode: com.rc.android.model.TouchMode,
     profile: KbmProfile,
     isPortrait: Boolean,
     isTesting: Boolean,
-    strings: KbmStrings,
+    zh: Boolean,
     onToggleTest: () -> Unit,
     onDone: (List<KbmControl>) -> Unit,
     onCancel: () -> Unit,
@@ -331,16 +144,14 @@ internal fun VirtualKbmEditor(
     capsuleBottomOffsetDp: Dp = 52.dp,
     modifier: Modifier = Modifier,
 ) {
-    // The host handles rotations in place and onDone writes only the current orientation.
-    val saver = remember(profile.id) { KbmEditorState.saver(profile.id) }
-    val portrait = rememberSaveable(profile.id, stateSaver = saver) {
-        mutableStateOf(KbmEditorState(profile.layouts.portrait))
+    val portrait = rememberKbmDraft(ownerToken, true, profile, deviceId)
+    val landscape = rememberKbmDraft(ownerToken, false, profile, deviceId)
+    val state = if (isPortrait) portrait else landscape
+    val other = if (isPortrait) landscape else portrait
+    if (!state.ready || !other.ready) {
+        BackHandler(onBack = onCancel)
+        return
     }
-    val landscape = rememberSaveable(profile.id, stateSaver = saver) {
-        mutableStateOf(KbmEditorState(profile.layouts.landscape))
-    }
-    var state by (if (isPortrait) portrait else landscape)
-    val other = if (isPortrait) landscape.value else portrait.value
     var picker by remember(profile.id, isPortrait) { mutableStateOf(false) }
     var addBarOpen by remember(profile.id, isPortrait) { mutableStateOf(false) }
     var sizing by remember(state.selectedId, isPortrait) { mutableStateOf(false) }
@@ -355,8 +166,10 @@ internal fun VirtualKbmEditor(
 
     val selected = state.selected
     val full = state.controls.size >= KBM_MAX_CONTROLS
-    val isDirty = state.controls != profile.layouts.forOrientation(isPortrait)
-    val otherDirty = other.controls != profile.layouts.forOrientation(!isPortrait)
+    fun dirty(draft: KbmDraft, orientation: Boolean) = draft.controls.map(VirtualKbmCoreCodec::controlFields) !=
+        profile.layouts.forOrientation(orientation).map(VirtualKbmCoreCodec::controlFields)
+    val isDirty = remember(state.controls, profile, isPortrait) { dirty(state, isPortrait) }
+    val otherDirty = remember(other.controls, profile, isPortrait) { dirty(other, !isPortrait) }
     val isDragging = guides.isNotEmpty() || draggingPill
     val dockHeight = if (isPortrait) 42.dp else 38.dp
 
@@ -376,7 +189,7 @@ internal fun VirtualKbmEditor(
                 draftScale = null
             }
             addBarOpen -> addBarOpen = false
-            state.selectedId != null -> state = state.select(null)
+            state.selectedId != null -> state.select(null)
             isTesting -> onToggleTest()
             else -> requestCancel()
         }
@@ -389,15 +202,15 @@ internal fun VirtualKbmEditor(
         }
         AlertDialog(
             onDismissRequest = { dismiss() },
-            title = { Text(if (discardOtherLayout) strings.discardOtherLayout else strings.editorDiscardTitle) },
+            title = { Text(if (discardOtherLayout) MobileUiStrings.kbmDiscardOtherLayout(zh) else MobileUiStrings.kbmEditorDiscardTitle(zh)) },
             confirmButton = {
                 TextButton(onClick = {
                     if (discardOtherLayout) finish() else onCancel()
                     dismiss()
-                }) { Text(strings.editorDiscardAction) }
+                }) { Text(MobileUiStrings.kbmEditorDiscardAction(zh)) }
             },
             dismissButton = {
-                TextButton(onClick = { dismiss() }) { Text(strings.editorKeepEditing) }
+                TextButton(onClick = { dismiss() }) { Text(MobileUiStrings.kbmEditorKeepEditing(zh)) }
             },
         )
     }
@@ -408,26 +221,10 @@ internal fun VirtualKbmEditor(
         val density = LocalDensity.current.density
 
         if (isTesting) {
-            val scope = rememberCoroutineScope()
-            val engine = remember(scope, hapticsPlayer) {
-                DefaultKbmGestureEngine(
-                    sink = PreviewSink,
-                    scheduler = PreviewTimers(scope),
-                    onHaptic = { cue, level -> hapticsPlayer.play(level, cue) },
-                    onBlankHaptic = { hapticsPlayer.play(currentFeedbackPrefs.keyboardWheelHaptic) },
-                )
-            }
-            VirtualKbmOverlay(
-                profile = profile.copy(layouts = profile.layouts.withOrientation(isPortrait, state.controls)),
-                engine = engine,
-                strings = strings,
-                isEditing = true,
-                isTesting = true,
-                isPortrait = isPortrait,
-                pillPos = pillPos,
-                onSavePillPos = onSavePillPos,
-                capsuleAtTopCenter = capsuleAtTopCenter,
-                capsuleBottomOffsetDp = capsuleBottomOffsetDp,
+            KbmTestPreview(
+                ownerToken, profile.copy(layouts = profile.layouts.withOrientation(isPortrait, state.controls)),
+                isPortrait, IntSize(width, height), density,
+                onCue = { hapticsPlayer.playCoreCue(it, currentFeedbackPrefs, touchMode) },
             )
             Box(
                 modifier = Modifier
@@ -442,7 +239,7 @@ internal fun VirtualKbmEditor(
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
-                    text = strings.editorTestingBadge,
+                    text = MobileUiStrings.kbmEditorTestingBadge(zh),
                     color = Color(0xFF16181E),
                     fontSize = 12.sp,
                     fontWeight = FontWeight.SemiBold,
@@ -456,7 +253,7 @@ internal fun VirtualKbmEditor(
         Canvas(
             Modifier.fillMaxSize().pointerInput(profile.id, isPortrait) {
                 detectTapGestures {
-                    state = state.select(null)
+                    state.select(null)
                     sizing = false
                     draftScale = null
                     addBarOpen = false
@@ -507,7 +304,7 @@ internal fun VirtualKbmEditor(
                     }
                     .size(diameter)
                     .clickable {
-                        state = state.select(c.id)
+                        state.select(c.id)
                         sizing = false
                         draftScale = null
                         addBarOpen = false
@@ -520,13 +317,13 @@ internal fun VirtualKbmEditor(
                                 onDragStart = {
                                     motion = Offset.Zero
                                     pointerId = null
-                                    state = state.select(c.id)
+                                    state.select(c.id)
                                     sizing = false
                                     draftScale = null
                                     addBarOpen = false
                                 },
                                 onDragEnd = {
-                                    guides.remove(c.id)?.let { state = state.moveControl(c.id, it.x, it.y) }
+                                    guides.remove(c.id)?.let { state.moveControl(c.id, it.x, it.y, width / density, height / density) }
                                 },
                                 onDragCancel = { guides.remove(c.id) },
                             ) { change, delta ->
@@ -535,14 +332,13 @@ internal fun VirtualKbmEditor(
                                 if (pointerId == null) pointerId = change.id.value
                                 if (pointerId != change.id.value) return@detectDragGestures
                                 motion += delta
-                                guides[c.id] = state.snap(
+                                state.snap(
                                     id = c.id,
                                     x = renderX + motion.x * 100f / width,
                                     y = renderY + motion.y * 100f / height,
                                     widthDp = width / density,
                                     heightDp = height / density,
-                                    radiusDp = radiusDp,
-                                )
+                                )?.let { guides[c.id] = it }
                             }
                         } finally {
                             guides.remove(c.id)
@@ -584,7 +380,7 @@ internal fun VirtualKbmEditor(
         // Draggable dashed-outline Cursor Unlock Pill (repositionable only, cannot be deleted or open property dock).
         if (profile.cameraMode != KbmCameraMode.PASSTHROUGH && width > 0 && height > 0) {
             EditorUnlockPill(
-                label = strings.unlockCursor,
+                label = MobileUiStrings.kbmUnlockCursor(zh),
                 viewportWidth = width.toFloat(),
                 viewportHeight = height.toFloat(),
                 density = density,
@@ -616,28 +412,28 @@ internal fun VirtualKbmEditor(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 EditorButton(
-                    label = "+ " + strings.addControl,
+                    label = "+ " + MobileUiStrings.kbmAddControl(zh),
                     selected = addBarOpen,
                     enabled = !full,
                     interactive = dockInteractive,
                 ) { addBarOpen = !addBarOpen }
-                EditorButton(strings.testMode, interactive = dockInteractive) {
+                EditorButton(MobileUiStrings.kbmTestMode(zh), interactive = dockInteractive) {
                     addBarOpen = false
                     onToggleTest()
                 }
-                EditorButton(strings.undo, enabled = state.canUndo, interactive = dockInteractive) {
+                EditorButton(MobileUiStrings.kbmUndo(zh), enabled = state.canUndo, interactive = dockInteractive) {
                     addBarOpen = false
-                    state = state.undo()
+                    state.undo()
                 }
-                if (state.canRedo) EditorButton(strings.redo, interactive = dockInteractive) {
+                if (state.canRedo) EditorButton(MobileUiStrings.kbmRedo(zh), interactive = dockInteractive) {
                     addBarOpen = false
-                    state = state.redo()
+                    state.redo()
                 }
-                EditorButton(strings.cancel, interactive = dockInteractive) {
+                EditorButton(MobileUiStrings.commonCancel(zh), interactive = dockInteractive) {
                     addBarOpen = false
                     requestCancel()
                 }
-                EditorButton(strings.done, selected = true, interactive = dockInteractive) {
+                EditorButton(MobileUiStrings.kbmDone(zh), selected = true, interactive = dockInteractive) {
                     addBarOpen = false
                     if (otherDirty) discardOtherLayout = true else finish()
                 }
@@ -655,8 +451,8 @@ internal fun VirtualKbmEditor(
                     verticalArrangement = Arrangement.spacedBy(5.dp),
                 ) {
                     for (type in AddControlOrder) {
-                        EditorButton(strings.typeName(type), enabled = !full) {
-                            state = state.addControl(type)
+                        EditorButton(typeName(zh, type), enabled = !full) {
+                            state.addControl(type)
                             addBarOpen = false
                             sizing = false
                             draftScale = null
@@ -701,28 +497,28 @@ internal fun VirtualKbmEditor(
                             enabled = dockInteractive,
                             onValueChange = { draftScale = it },
                             onValueChangeFinished = {
-                                draftScale?.let { state = state.setScale(selected.id, it, width / density, height / density) }
+                                draftScale?.let { state.setScale(selected.id, it, width / density, height / density) }
                                 draftScale = null
                             },
                             modifier = Modifier.width(172.dp),
                         )
                         EditorButton(
-                            label = strings.editorResetLabel,
+                            label = MobileUiStrings.kbmEditorResetLabel(zh),
                             enabled = (draftScale ?: selected.scale) != 1f,
                             interactive = dockInteractive,
                         ) {
                             draftScale = null
-                            state = state.setScale(selected.id, 1f, width / density, height / density)
+                            state.setScale(selected.id, 1f, width / density, height / density)
                         }
                     } else {
                         EditorButton("←", interactive = dockInteractive) {
                             sizing = false
                             draftScale = null
-                            state = state.select(null)
+                            state.select(null)
                         }
                         if (selected.type != KbmControlType.LOOK_ORB && selected.type != KbmControlType.STICK) {
                             EditorButton(
-                                label = if (selected.type == KbmControlType.WHEEL) strings.propSectors else strings.propBind,
+                                label = if (selected.type == KbmControlType.WHEEL) MobileUiStrings.kbmPropSectors(zh) else MobileUiStrings.kbmPropBind(zh),
                                 interactive = dockInteractive,
                             ) {
                                 sizing = false
@@ -731,36 +527,29 @@ internal fun VirtualKbmEditor(
                         }
                         if (selected.type == KbmControlType.KEY || selected.type == KbmControlType.FIRE_AIM || selected.type == KbmControlType.STICK) {
                             EditorButton(
-                                label = strings.modeName(selected),
+                                label = modeName(zh, selected),
                                 selected = isTurboSelected,
                                 interactive = dockInteractive,
                             ) {
-                                state = state.cycleMode(selected.id)
+                                state.cycleMode(selected.id)
                             }
                         }
                         EditorButton(
-                            label = strings.editorSizeLabel + " " + ((draftScale ?: selected.scale) * 100).roundToInt() + "%",
+                            label = MobileUiStrings.kbmPropSize(zh) + " " + ((draftScale ?: selected.scale) * 100).roundToInt() + "%",
                             interactive = dockInteractive,
                         ) { sizing = true }
-                        EditorButton(strings.propClone, enabled = !full, interactive = dockInteractive) {
+                        EditorButton(MobileUiStrings.kbmPropClone(zh), enabled = !full, interactive = dockInteractive) {
                             sizing = false
-                            state = state.cloneSelected()
+                            state.cloneSelected()
                         }
-                        EditorButton(strings.delete, interactive = dockInteractive) {
+                        EditorButton(MobileUiStrings.kbmDelete(zh), interactive = dockInteractive) {
                             sizing = false
                             draftScale = null
-                            state = state.deleteSelected()
+                            state.deleteSelected()
                         }
                     }
                 }
                 if (!sizing) {
-                    val previewCue = when (selected.type) {
-                        KbmControlType.FIRE_AIM -> KbmHapticCue.TRIGGER_HEAVY
-                        KbmControlType.STICK -> KbmHapticCue.STICK_EDGE
-                        KbmControlType.LOOK_ORB -> KbmHapticCue.LOOK_TOUCH
-                        KbmControlType.WHEEL -> KbmHapticCue.WHEEL_OPEN
-                        KbmControlType.KEY -> KbmHapticCue.KEY_CLICK
-                    }
                     Row(
                         Modifier
                             .height(32.dp)
@@ -769,21 +558,21 @@ internal fun VirtualKbmEditor(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(
-                            text = strings.editorHapticLabel,
+                            text = MobileUiStrings.feedbackFbColHaptic(zh),
                             color = Color.White.copy(alpha = 0.72f),
                             fontSize = 11.sp,
                             maxLines = 1,
                         )
                         for (option in KbmControlHaptic.entries) {
                             EditorButton(
-                                label = strings.hapticName(option),
+                                label = hapticName(zh, option),
                                 selected = selected.haptic == option,
                                 interactive = dockInteractive,
                                 haptic = false,
                             ) {
-                                state = state.setHaptic(selected.id, option)
+                                state.update(selected.copy(haptic = option))
                                 if (option != KbmControlHaptic.OFF) {
-                                    hapticsPlayer.playPreview(option, previewCue)
+                                    hapticsPlayer.playPreview(option)
                                 }
                             }
                         }
@@ -798,7 +587,7 @@ internal fun VirtualKbmEditor(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(
-                            text = strings.turboRateLabel,
+                            text = MobileUiStrings.kbmTurboRateLabel(zh),
                             color = Color.White.copy(alpha = 0.72f),
                             fontSize = 11.sp,
                             maxLines = 1,
@@ -809,7 +598,7 @@ internal fun VirtualKbmEditor(
                             interactive = dockInteractive,
                         ) {
                             draftTurboRate = null
-                            state = state.setTurboRate(selected.id, displayTurboRate - 1)
+                            state.update(selected.copy(turboRateHz = displayTurboRate - 1))
                         }
                         Slider(
                             value = displayTurboRate.toFloat(),
@@ -820,7 +609,7 @@ internal fun VirtualKbmEditor(
                                 draftTurboRate = it.roundToInt().coerceIn(KBM_MIN_TURBO_RATE_HZ, KBM_MAX_TURBO_RATE_HZ)
                             },
                             onValueChangeFinished = {
-                                draftTurboRate?.let { state = state.setTurboRate(selected.id, it) }
+                                draftTurboRate?.let { state.update(selected.copy(turboRateHz = it)) }
                                 draftTurboRate = null
                             },
                             modifier = Modifier.width(120.dp),
@@ -831,10 +620,10 @@ internal fun VirtualKbmEditor(
                             interactive = dockInteractive,
                         ) {
                             draftTurboRate = null
-                            state = state.setTurboRate(selected.id, displayTurboRate + 1)
+                            state.update(selected.copy(turboRateHz = displayTurboRate + 1))
                         }
                         Text(
-                            text = "$displayTurboRate ${strings.turboRateUnit}",
+                            text = "$displayTurboRate ${MobileUiStrings.kbmTurboRateUnit(zh)}",
                             color = Color.White,
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Medium,
@@ -842,7 +631,7 @@ internal fun VirtualKbmEditor(
                         )
                     }
                     Text(
-                        text = strings.turboAntiCheatHint,
+                        text = MobileUiStrings.kbmTurboAntiCheatHint(zh),
                         color = KbmTurboAmber,
                         fontSize = 11.sp,
                         lineHeight = 14.sp,
@@ -882,11 +671,11 @@ internal fun VirtualKbmEditor(
                         .heightIn(max = maxHeight * 0.55f)
                     sheetShape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp)
                 }
-                BindingSheet(selected, strings, sheetShape, sheetModifier) { bindings ->
+                BindingSheet(selected, zh, sheetShape, sheetModifier) { bindings ->
                     if (selected.type == KbmControlType.WHEEL) {
-                        state = state.updateWheelSectors(selected.id, bindings)
+                        state.update(selected.copy(sectors = bindings.mapIndexed { i, binding -> KbmWheelSector(i, binding) }))
                     } else {
-                        state = state.updateBinding(selected.id, bindings.single())
+                        state.update(selected.copy(binding = bindings.single()))
                     }
                     picker = false
                 }
@@ -1054,7 +843,7 @@ internal fun buildMouseComboBinding(
 @Composable
 private fun BindingSheet(
     control: KbmControl,
-    s: KbmStrings,
+    zh: Boolean,
     shape: Shape,
     modifier: Modifier,
     onConfirm: (List<KbmBinding?>) -> Unit,
@@ -1109,14 +898,14 @@ private fun BindingSheet(
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            Text(binding.copy(label = "").displayText().ifBlank { s.pickerNoKey }, Modifier.weight(1f),
+            Text(binding.copy(label = "").displayText().ifBlank { MobileUiStrings.kbmPickerNoKey(zh) }, Modifier.weight(1f),
                 color = KbmGuide, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            EditorButton(s.pickerClear) {
+            EditorButton(MobileUiStrings.kbmPickerClear(zh)) {
                 draft[sector] = KbmBinding()
                 armedModifiers = emptySet()
                 labeling = false
             }
-            EditorButton(s.confirm, selected = true) {
+            EditorButton(MobileUiStrings.commonConfirm(zh), selected = true) {
                 onConfirm(draft.map { it.takeUnless(KbmBinding::isEmpty) })
             }
         }
@@ -1137,22 +926,22 @@ private fun BindingSheet(
             horizontalArrangement = Arrangement.spacedBy(5.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text(s.pickerModifiersHint, color = Color.White.copy(alpha = 0.6f), fontSize = 11.sp, maxLines = 1)
+            Text(MobileUiStrings.kbmPickerModifiersHint(zh), color = Color.White.copy(alpha = 0.6f), fontSize = 11.sp, maxLines = 1)
             KbmKeyCatalog.modifierIds.forEach { id ->
                 EditorButton(id, selected = id in armedModifiers, enabled = !labeling) { toggleModifier(id) }
             }
-            EditorButton(binding.label.ifBlank { s.pickerLabelPlaceholder }, selected = labeling) {
+            EditorButton(binding.label.ifBlank { MobileUiStrings.kbmPickerLabelPlaceholder(zh) }, selected = labeling) {
                 labeling = !labeling
                 if (labeling) full = true
             }
             if (labeling) EditorButton("⌫") { draft[sector] = binding.copy(label = binding.label.dropLast(1)) }
         }
-        P2SegmentedBar(listOf(0 to s.pickerTabCommon, 1 to s.pickerTabFull), if (full) 1 else 0, {
+        P2SegmentedBar(listOf(0 to MobileUiStrings.kbmPickerTabCommon(zh), 1 to MobileUiStrings.kbmPickerTabFull(zh)), if (full) 1 else 0, {
             full = it == 1
             if (!full) labeling = false
         }, compactText = true)
         if (!full) {
-            P2SectionLabel(s.pickerMouseSection)
+            P2SectionLabel(MobileUiStrings.kbmPickerMouseSection(zh))
             Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                 KbmMouseAction.entries.forEach { mouse ->
                     EditorButton(mouse.shortLabel, selected = binding.mouseAction == mouse) {
@@ -1160,7 +949,7 @@ private fun BindingSheet(
                     }
                 }
             }
-            P2SectionLabel(s.pickerGameKeysSection)
+            P2SectionLabel(MobileUiStrings.kbmPickerGameKeysSection(zh))
         }
         val rows = if (full) KbmKeyCatalog.fullKeyboardRows else KbmKeyCatalog.commonGameKeyIds.chunked(8)
         Column(Modifier.horizontalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -1178,7 +967,7 @@ private fun BindingSheet(
             }
         }
         if (!full) {
-            P2SectionLabel(s.pickerCombosSection)
+            P2SectionLabel(MobileUiStrings.kbmPickerCombosSection(zh))
             Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                 KbmKeyCatalog.commonCombos.forEach { combo ->
                     val normalized = KbmKeyCatalog.normalizeComboKeyIds(combo.keyIds, hasMouseAction = false)
@@ -1189,37 +978,4 @@ private fun BindingSheet(
             }
         }
     }
-}
-
-// Preview uses the same gesture and rendering paths with no connection to the remote device.
-private object PreviewSink : KbmInputSink {
-    override fun sendKey(scan: Int, down: Boolean) = Unit
-    override fun sendMouseButton(button: Int, down: Boolean) = Unit
-    override fun sendMouseDelta(dx: Int, dy: Int) = Unit
-    override fun sendWheel(delta: Int, horizontal: Boolean) = Unit
-    override fun releaseAll() = Unit
-}
-
-private class PreviewTimers(private val scope: CoroutineScope) : KbmTimerScheduler {
-    private val jobs = mutableMapOf<String, Job>()
-    override fun scheduleOnce(key: String, delayMs: Long, action: () -> Unit) {
-        cancel(key)
-        jobs[key] = scope.launch {
-            delay(delayMs)
-            jobs.remove(key)
-            action()
-        }
-    }
-    override fun scheduleRepeat(key: String, initialDelayMs: Long, periodMs: Long, action: () -> Unit) {
-        cancel(key)
-        jobs[key] = scope.launch {
-            delay(initialDelayMs)
-            while (true) {
-                action()
-                delay(periodMs)
-            }
-        }
-    }
-    override fun cancel(key: String) { jobs.remove(key)?.cancel() }
-    override fun cancelAll() { jobs.values.forEach { it.cancel() }; jobs.clear() }
 }

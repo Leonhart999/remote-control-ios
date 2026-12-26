@@ -2,25 +2,17 @@ package com.rc.android.ui
 
 import android.view.Surface
 import android.view.SurfaceView
-import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.unit.Dp
-import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.rc.android.video.GlVideoSurfaceView
+import com.rc.android.video.VideoParams
 import com.rc.android.video.GlVideoTextureView
 import kotlin.math.roundToInt
 
@@ -36,11 +28,7 @@ internal class ViewportTransformState {
     }
 }
 
-/**
- * Tear-free GPU video canvas powered by MediaCodec -> SurfaceTexture -> GLES 2.0 -> SurfaceView.
- * Preserves strict 1:1 aspect ratio, supports smooth matrix zoom/pan, GPU rounded corners,
- * and adaptive zoom sharpening without SurfaceView/Compose punch-through artifacts.
- */
+/** Zero-copy fullscreen canvas. Viewport reads invalidate only AndroidView, not the screen. */
 @Composable
 internal fun ViewportVideoSurface(
     streamWidth: Int,
@@ -48,76 +36,34 @@ internal fun ViewportVideoSurface(
     onSurfaceReady: (Surface) -> Unit,
     onSurfaceDestroyed: (Surface) -> Unit,
     modifier: Modifier = Modifier,
-    cornerRadius: Dp = 0.dp,
-    outsideColor: Color = Color.Black,
-    sampleColor: Boolean = false,
-    onDominantColor: ((Float, Float, Float) -> Unit)? = null,
-    windowFocused: Boolean = LocalWindowInfo.current.isWindowFocused,
-    occluded: Boolean = false,
     onVideoViewChanged: ((GlVideoSurfaceView?) -> Unit)? = null,
     onSurfaceViewReady: ((SurfaceView?) -> Unit)? = null,
     onFirstRealFrameRendered: (() -> Unit)? = null,
     readViewport: () -> AutoFocusViewport,
 ) {
-    val density = LocalDensity.current
-    val cornerRadiusPx = with(density) { cornerRadius.toPx() }
-    var glViewRef by remember { mutableStateOf<GlVideoSurfaceView?>(null) }
-
-    DisposableEffect(Unit) {
-        onDispose {
-            glViewRef?.setOnFirstRealFrameRendered(null)
+    val focused = LocalWindowInfo.current.isWindowFocused
+    AndroidView(
+        modifier = modifier,
+        factory = { ctx -> GlVideoSurfaceView(ctx, onSurfaceReady, onSurfaceDestroyed).also {
+            onVideoViewChanged?.invoke(it)
+            onSurfaceViewReady?.invoke(it)
+        } },
+        onRelease = {
+            it.renderer.firstFrame = null
             onVideoViewChanged?.invoke(null)
             onSurfaceViewReady?.invoke(null)
-            glViewRef?.release()
-            glViewRef = null
-        }
-    }
-
-    Box(modifier = if (cornerRadius > 0.dp) modifier.background(outsideColor) else modifier) {
-        AndroidView(
-            modifier = Modifier.fillMaxSize(),
-            factory = { ctx ->
-                GlVideoSurfaceView(
-                    context = ctx,
-                    onDecoderSurfaceReady = onSurfaceReady,
-                    onDecoderSurfaceDestroyed = onSurfaceDestroyed,
-                ).also { view ->
-                    glViewRef = view
-                    view.setOnFirstRealFrameRendered(onFirstRealFrameRendered)
-                    onVideoViewChanged?.invoke(view)
-                    onSurfaceViewReady?.invoke(view)
-                }
-            },
-            update = { view ->
-                view.setOnFirstRealFrameRendered(onFirstRealFrameRendered)
-                view.setWindowFocused(windowFocused)
-                view.setOccluded(occluded)
-                // AndroidView observes these snapshot reads independently of the screen composition.
-                val (zoomScale, panX, panY) = readViewport()
-                view.updateRenderParams(
-                    streamW = streamWidth,
-                    streamH = streamHeight,
-                    zoom = zoomScale,
-                    px = panX,
-                    py = panY,
-                    cornerRadius = cornerRadiusPx,
-                    outsideR = outsideColor.red,
-                    outsideG = outsideColor.green,
-                    outsideB = outsideColor.blue,
-                    sampleColor = sampleColor,
-                    dominantColorCallback = onDominantColor,
-                )
-            },
-        )
-    }
+            it.renderer.stop()
+        },
+        update = { view ->
+            view.renderer.firstFrame = onFirstRealFrameRendered
+            view.focus(focused)
+            val (zoom, px, py) = readViewport()
+            view.renderer.configure(VideoParams(streamWidth.coerceAtLeast(1), streamHeight.coerceAtLeast(1), zoom, px, py))
+        },
+    )
 }
 
-/**
- * Transparent RGBA [TextureView] video stage for the Hub preview card.
- * Stays fixed at `fillMaxSize()` of the outer TV box while the GPU shader smoothly morphs
- * the floating rounded video card, drop shadow, glass rim, and cross-dissolves across monitor
- * switches without SurfaceFlinger layer wobble or hiding the Liquid Glass backdrop behind it.
- */
+/** A fixed-size transparent output above the native frosted Hub stage. */
 @Composable
 fun HubStageVideoSurface(
     streamWidth: Int,
@@ -129,81 +75,28 @@ fun HubStageVideoSurface(
     onSurfaceDestroyed: (Surface) -> Unit,
     modifier: Modifier = Modifier,
     sampleColor: Boolean = false,
-    onDominantColor: ((Float, Float, Float) -> Unit)? = null,
-    onTextureViewChanged: ((GlVideoTextureView?) -> Unit)? = null,
-    onFirstRealFrameRendered: (() -> Unit)? = null,
-) = HubStageVideoSurface(
-    streamWidth, streamHeight, outerCornerRadius, darkTheme, switchToken,
-    onSurfaceReady, onSurfaceDestroyed, modifier, sampleColor, false, onDominantColor,
-    onTextureViewChanged, onFirstRealFrameRendered,
-)
-
-@Composable
-fun HubStageVideoSurface(
-    streamWidth: Int,
-    streamHeight: Int,
-    outerCornerRadius: Dp,
-    darkTheme: Boolean,
-    switchToken: Int,
-    onSurfaceReady: (Surface) -> Unit,
-    onSurfaceDestroyed: (Surface) -> Unit,
-    modifier: Modifier = Modifier,
-    sampleColor: Boolean = false,
-    occluded: Boolean,
     onDominantColor: ((Float, Float, Float) -> Unit)? = null,
     onTextureViewChanged: ((GlVideoTextureView?) -> Unit)? = null,
     onFirstRealFrameRendered: (() -> Unit)? = null,
 ) {
-    val windowFocused = LocalWindowInfo.current.isWindowFocused
+    val focused = LocalWindowInfo.current.isWindowFocused
     val density = LocalDensity.current.density
-    var glViewRef by remember { mutableStateOf<GlVideoTextureView?>(null) }
-
-    DisposableEffect(Unit) {
-        onDispose {
-            glViewRef?.setOnFirstRealFrameRendered(null)
-            onTextureViewChanged?.invoke(null)
-            glViewRef?.release()
-            glViewRef = null
-        }
-    }
-
     AndroidView(
         modifier = modifier,
-        factory = { ctx ->
-            GlVideoTextureView(
-                context = ctx,
-                onDecoderSurfaceReady = onSurfaceReady,
-                onDecoderSurfaceDestroyed = onSurfaceDestroyed,
-            ).also { view ->
-                glViewRef = view
-                view.setOnFirstRealFrameRendered(onFirstRealFrameRendered)
-                onTextureViewChanged?.invoke(view)
-                view.updateRenderParams(
-                    streamW = streamWidth,
-                    streamH = streamHeight,
-                    outerRadiusDp = outerCornerRadius.value,
-                    screenDensity = density,
-                    isDarkTheme = darkTheme,
-                    switchToken = switchToken,
-                    sampleColor = sampleColor,
-                    dominantColorCallback = onDominantColor,
-                )
-            }
+        factory = { ctx -> GlVideoTextureView(ctx, onSurfaceReady, onSurfaceDestroyed).also {
+            onTextureViewChanged?.invoke(it)
+        } },
+        onRelease = {
+            it.renderer.firstFrame = null
+            onTextureViewChanged?.invoke(null)
+            it.renderer.stop()
         },
         update = { view ->
-            view.setOnFirstRealFrameRendered(onFirstRealFrameRendered)
-            view.setWindowFocused(windowFocused)
-            view.setOccluded(occluded)
-            view.updateRenderParams(
-                streamW = streamWidth,
-                streamH = streamHeight,
-                outerRadiusDp = outerCornerRadius.value,
-                screenDensity = density,
-                isDarkTheme = darkTheme,
-                switchToken = switchToken,
-                sampleColor = sampleColor,
-                dominantColorCallback = onDominantColor,
-            )
+            view.renderer.firstFrame = onFirstRealFrameRendered
+            view.focus(focused)
+            view.renderer.configure(VideoParams(streamWidth.coerceAtLeast(1), streamHeight.coerceAtLeast(1),
+                density = density, outerRadius = outerCornerRadius.value, dark = darkTheme,
+                token = switchToken, sample = sampleColor), onDominantColor)
         },
     )
 }
