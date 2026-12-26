@@ -9,6 +9,7 @@ import android.util.Log
 import java.nio.ByteBuffer
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicLong
+import com.rc.android.nativebridge.RcNative
 
 /**
  * Low-latency streaming PCM16 audio playback backed by Android [AudioTrack].
@@ -27,13 +28,14 @@ class AudioPlayer {
     private var currentChannels: Int = 0
     /** Frames written into [track]; wraps like its playback head. */
     private var framesWritten: Int = 0
-    /** Dropping packets until the queue is down to [LOW_QUEUED_MS]; how many so far. */
-    private var draining = false
-    private var dropped = 0
+    private var sink = 0L
+    private var sinkToken = 0L
+    private var accountedHead = 0
+    private var reportsPlayback = false
 
     fun currentGeneration(): Long = generation.get()
 
-    fun writePcm(sampleRate: Int, channels: Int, pcm16: ByteBuffer, expectedGeneration: Long) {
+    fun writePcm(token: Long, sampleRate: Int, channels: Int, pcm16: ByteBuffer, expectedGeneration: Long, audible: Boolean) {
         if (sampleRate <= 0 || channels !in 1..2) return
         val bytes = pcm16.remaining()
         val frameBytes = channels * 2
@@ -42,38 +44,38 @@ class AudioPlayer {
 
         synchronized(lock) {
             if (expectedGeneration != generation.get()) return
-            if (trackGeneration != expectedGeneration) {
+            if (trackGeneration != expectedGeneration || (sinkToken != 0L && sinkToken != token)) {
                 retireTrackLocked()
                 trackGeneration = expectedGeneration
+            }
+            if (!audible) {
+                retireTrackLocked()
+                return
             }
             val activeTrack = ensureTrackLocked(sampleRate, channels, validBytes) ?: return
             try {
                 if (activeTrack.playState != AudioTrack.PLAYSTATE_PLAYING) {
                     activeTrack.play()
                 }
-                // The native side keeps at most 80 ms queued, but it counts from the first write:
-                // an output that starts late (a speaker wakes up in 70-160 ms) leaves what came
-                // meanwhile in the track as lasting delay. Over MAX_QUEUED_MS, drop packets down to
-                // LOW_QUEUED_MS: cut only to the limit, the queue stays on it and every burst drops again.
-                val head = activeTrack.playbackHeadPosition
-                if (head != 0) {
-                    val queuedMs = (framesWritten - head).toLong() * 1000 / sampleRate
-                    if (queuedMs > MAX_QUEUED_MS) draining = true
-                    if (draining) {
-                        if (queuedMs > LOW_QUEUED_MS) {
-                            dropped++
-                            return
-                        }
-                        Log.i(TAG, "dropped $dropped packet(s) to bring the queue down to $queuedMs ms")
-                        draining = false
-                        dropped = 0
-                    }
-                }
                 // Stop may have overtaken a slow build/play. Only an already in-flight
                 // nonblocking write can still finish on the retired track.
                 if (expectedGeneration != generation.get()) return
                 val written = activeTrack.write(pcm16, validBytes, AudioTrack.WRITE_NON_BLOCKING)
-                if (written > 0) framesWritten += written / frameBytes
+                val accepted = written.coerceAtLeast(0) / frameBytes
+                framesWritten += accepted
+                if (sinkToken == 0L) {
+                    // The first callback (also after a format change) was not charged by Rust.
+                    accountedHead = framesWritten
+                    if (reportsPlayback && written >= 0 &&
+                        RcNative.nativeReportMedia(token, RcNative.MEDIA_AUDIO_OPEN, ++sink, sampleRate, channels) == RcNative.RC_OK) sinkToken = token
+                } else {
+                    val discarded = validBytes / frameBytes - accepted
+                    if (discarded != 0) RcNative.nativeReportMedia(token, RcNative.MEDIA_AUDIO_DISCARDED, sink, discarded, 0)
+                    if (accepted != 0) {
+                        activeTrack.notificationMarkerPosition = framesWritten
+                        reportPlayback(activeTrack)
+                    }
+                }
                 if (written < 0) {
                     Log.w(TAG, "AudioTrack.write failed with code $written; resetting track")
                     retireTrackLocked()
@@ -147,6 +149,9 @@ class AudioPlayer {
         }
 
         try {
+            built.setPlaybackPositionUpdateListener(playback)
+            // Power-of-two frame interval also reaches the exact 32-bit playback-head wrap.
+            reportsPlayback = built.setPositionNotificationPeriod(Integer.highestOneBit((sampleRate / 100).coerceAtLeast(1))) == AudioTrack.SUCCESS
             built.play()
         } catch (e: Throwable) {
             warnBuild { "AudioTrack.play failed: ${e.message}" }
@@ -156,8 +161,7 @@ class AudioPlayer {
 
         track = built
         framesWritten = 0
-        draining = false
-        dropped = 0
+        accountedHead = 0
         currentSampleRate = sampleRate
         currentChannels = channels
         return built
@@ -215,7 +219,30 @@ class AudioPlayer {
         }
     }
 
-    private fun detachTrackLocked(): AudioTrack? = track.also { track = null }
+    private fun detachTrackLocked(): AudioTrack? = track.also {
+        track = null
+        if (sinkToken != 0L) {
+            RcNative.nativeReportMedia(sinkToken, RcNative.MEDIA_AUDIO_CLOSE, sink, 0, 0)
+            sinkToken = 0L
+        }
+        it?.setPlaybackPositionUpdateListener(null)
+    }
+
+    // Native playback notifications keep draining the budget even when no new PCM is admitted.
+    private fun reportPlayback(source: AudioTrack) = synchronized(lock) {
+        if (track !== source || sinkToken == 0L) return@synchronized
+        val head = source.playbackHeadPosition
+        val played = head - accountedHead // both wrap as unsigned 32-bit frame counts
+        if (played > 0) {
+            RcNative.nativeReportMedia(sinkToken, RcNative.MEDIA_AUDIO_CONSUMED, sink, played, 0)
+            accountedHead = head
+        }
+    }
+
+    private val playback = object : AudioTrack.OnPlaybackPositionUpdateListener {
+        override fun onPeriodicNotification(track: AudioTrack) = reportPlayback(track)
+        override fun onMarkerReached(track: AudioTrack) = reportPlayback(track)
+    }
 
     private fun retireTrackLocked() {
         val old = detachTrackLocked() ?: return
@@ -245,7 +272,5 @@ class AudioPlayer {
         }
 
         private const val TAG = "AudioPlayer"
-        private const val MAX_QUEUED_MS = 100
-        private const val LOW_QUEUED_MS = 60
     }
 }

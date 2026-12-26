@@ -142,6 +142,14 @@ androidComponents {
     }
 }
 
+// JVM tests dispatch to the actual, wire-free Rust editor/preview reducer.
+tasks.withType<Test>().configureEach {
+    inputs.files(fileTree("src/test/core"), fileTree("../../../crates/rc-mobile/src/input/gesture"),
+        fileTree("../../../crates/rc-mobile/src/input/virtual_kbm"),
+        fileTree("../../../crates/rc-mobile/src/input/keyboard"), fileTree("../../../crates/rc-mobile/src/input/gamepad"),
+        file("../../../crates/rc-mobile-ffi/src/input.rs"), file("../../../crates/rc-mobile-ffi/src/editor.rs"), file("../../../crates/rc-mobile-ffi/src/vkbm.rs"))
+}
+
 dependencies {
     val composeBom = platform("androidx.compose:compose-bom:2025.02.00")
     implementation(composeBom)

@@ -103,7 +103,7 @@ object DecodedFrameSizeLedger {
  */
 class VideoDecoder(
     private val sessionGen: AtomicLong,
-    private val onRequestKeyframe: () -> Unit,
+    private val onRequestKeyframe: (Long) -> Unit,
     private val onOutputSizeChanged: (Long, Int, Int) -> Unit,
     private val onDecodeError: (Long, String) -> Unit,
     private val onHevcInitFailed: (Long) -> Unit = {},
@@ -195,7 +195,7 @@ class VideoDecoder(
     private fun requestKeyframe() {
         if (decoderToken == sessionGen.get()) {
             lastKeyframeRequestMs = SystemClock.uptimeMillis()
-            onRequestKeyframe()
+            onRequestKeyframe(decoderToken)
         }
     }
 
@@ -263,7 +263,7 @@ class VideoDecoder(
         }
     }
 
-    private fun prepareFrameQueuedLocked(key: Boolean, framePtsUs: Long, epoch: Int = 0, frame: Int = 0) {
+    private fun prepareFrameQueuedLocked(key: Boolean, framePtsUs: Long) {
         if (key && waitingForKeyframe && retry != null) {
             recoveryPtsUs.set(framePtsUs)
         }
@@ -494,8 +494,6 @@ class VideoDecoder(
         height: Int,
         data: ByteBuffer,
         hostUs: Long,
-        epoch: Int = 0,
-        frame: Int = 0,
     ) {
         val size = data.remaining()
         synchronized(inputQueueLock) {
@@ -507,7 +505,7 @@ class VideoDecoder(
                 return
             }
             val bytes = takeFrame(size).also { data.get(it, 0, size) }
-            val input = InputFrame(token, codecType, key, width, height, bytes, size, hostUs, epoch, frame)
+            val input = InputFrame(token, codecType, key, width, height, bytes, size, hostUs)
             try {
                 executor.execute(input)
                 queuedFrames++
@@ -521,14 +519,14 @@ class VideoDecoder(
 
     private inner class InputFrame(
         val token: Long, val codecType: Int, val key: Boolean, val width: Int, val height: Int,
-        val data: ByteArray, val size: Int, val hostUs: Long, val epoch: Int, val frame: Int,
+        val data: ByteArray, val size: Int, val hostUs: Long,
     ) : Runnable {
         var recoverAfter = Long.MIN_VALUE
 
         override fun run() {
             try {
                 if (token == sessionGen.get()) {
-                    submitFrameLocked(codecType, key, width, height, data, size, hostUs, epoch, frame)
+                    submitFrameLocked(codecType, key, width, height, data, size, hostUs)
                 }
             } finally {
                 val recovery = synchronized(inputQueueLock) {
@@ -550,8 +548,6 @@ class VideoDecoder(
         data: ByteArray,
         size: Int,
         hostUs: Long,
-        epoch: Int = 0,
-        frame: Int = 0,
     ) {
         if (codecType == 1 && hevcFallbackRequested) return
         if (codecType == 0) awaitingH264 = false
@@ -631,7 +627,7 @@ class VideoDecoder(
                             }
                             lastKeySubmittedMs = SystemClock.uptimeMillis()
                             DecodedFrameSizeLedger.record(ptsUs * 1000L, width, height, activeStreamGen)
-                            prepareFrameQueuedLocked(true, ptsUs, epoch, frame)
+                            prepareFrameQueuedLocked(true, ptsUs)
                             c2.queueInputBuffer(inIdx2, 0, size, ptsUs, MediaCodec.BUFFER_FLAG_KEY_FRAME)
                             finishFrameQueuedLocked()
                             return
@@ -653,7 +649,7 @@ class VideoDecoder(
             }
             DecodedFrameSizeLedger.record(ptsUs * 1000L, width, height, activeStreamGen)
             val flags = if (key) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
-            prepareFrameQueuedLocked(key, ptsUs, epoch, frame)
+            prepareFrameQueuedLocked(key, ptsUs)
             c.queueInputBuffer(inIdx, 0, size, ptsUs, flags)
             finishFrameQueuedLocked()
 
@@ -719,26 +715,13 @@ class VideoDecoder(
                     // Huawei Kirin / MediaTek decoders often reject height > 2160 at width 2560.
                     val candSquareW = maxOf(w, 2560)
                     val candSquareH = maxOf(h, 2560)
-                    val candMax = maxOf(w, h)
-                    val candMin = minOf(w, h)
-                    val candOrientW = if (h > w) candMin else candMax
-                    val candOrientH = if (h > w) candMax else candMin
                     when {
                         vc?.isSizeSupported(candSquareW, candSquareH) == true -> {
                             maxW = candSquareW
                             maxH = candSquareH
                             usedAdaptive = true
                         }
-                        vc?.isSizeSupported(candOrientW, candOrientH) == true -> {
-                            maxW = candOrientW
-                            maxH = candOrientH
-                            usedAdaptive = true
-                        }
-                        vc?.isSizeSupported(w, h) == true -> {
-                            maxW = w
-                            maxH = h
-                            usedAdaptive = true
-                        }
+                        vc?.isSizeSupported(w, h) == true -> usedAdaptive = true
                     }
                     if (usedAdaptive) {
                         format.setInteger(MediaFormat.KEY_MAX_WIDTH, maxW)

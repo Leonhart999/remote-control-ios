@@ -1,58 +1,34 @@
 package com.rc.android.nativebridge
 
 import android.util.Log
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import org.json.JSONObject
 
 interface NativeCallback {
-    fun onDevicesUpdated(devicesJson: String)
-    fun onClipboard(sessionToken: Long, format: Int, data: ByteArray) {}
-    fun onFilePending(json: String) {}
-    fun onFileTransfersUpdated(json: String) {}
-    fun onSessionState(sessionToken: Long, state: String, message: String)
-    fun onStreamInfo(sessionToken: Long, width: Int, height: Int, encoder: String, fps: Int, maxKbps: Int)
-    fun onMonitors(sessionToken: Long, monitorsJson: String, currentIndex: Int)
-    fun onWindows(sessionToken: Long, windowsJson: String)
-    fun onAppIcon(sessionToken: Long, appKey: String, pngBytes: ByteArray)
-    fun onWindowThumb(sessionToken: Long, hwnd: Long, pngBytes: ByteArray)
-    fun onStats(sessionToken: Long, fps: Int, kbps: Int, rttMs: Int, pathKind: String)
-    fun onHint(sessionToken: Long, code: Int, message: String)
-    fun onNotice(sessionToken: Long, message: String)
-    fun onCursorShape(
+    fun onStatePatch(domainId: Int, json: String)
+    fun onBinary(sessionToken: Long, kind: Int, metaJson: String, data: ByteArray)
+    fun onCursorPos(sessionToken: Long, xNorm: Float, yNorm: Float, visible: Boolean)
+    /** Borrowed native memory: read only, never retain after returning. */
+    fun onVideoFrame(
         sessionToken: Long,
-        id: Int,
+        codec: Int,
+        key: Boolean,
         width: Int,
         height: Int,
-        dispWidth: Int,
-        dispHeight: Int,
-        hotX: Int,
-        hotY: Int,
-        rgba: ByteArray,
+        hostUs: Long,
+        epoch: Int,
+        frame: Int,
+        data: ByteBuffer,
     )
-    fun onCursorUse(sessionToken: Long, id: Int)
-    fun onCursorHidden(sessionToken: Long)
-    fun onCursorMeta(sessionToken: Long, kind: Int)
-    fun onCursorPos(sessionToken: Long, visible: Boolean, x: Int, y: Int)
-    fun onImeTarget(sessionToken: Long, seq: Long, field: Long)
-    fun onRelativeMouse(sessionToken: Long, active: Boolean)
-    fun onTouchCapability(sessionToken: Long, supported: Boolean)
-    /** The host is a Mac: the session shows the Mac keyboard, shortcuts and controls. */
-    fun onHostMac(sessionToken: Long, mac: Boolean)
-    /** The host is Linux: e.g. physical screen off is unavailable. */
-    fun onHostLinux(sessionToken: Long, linux: Boolean) {}
-    fun onVdriverStatus(sessionToken: Long, status: Int, error: String)
-    fun onVdisplayError(sessionToken: Long, message: String)
-    fun onGamepadRumble(sessionToken: Long, slot: Int, largeMotor: Int, smallMotor: Int)
-    fun onGamepadDriverStatus(sessionToken: Long, status: Int, error: String)
-    fun onPrivacyScreenState(sessionToken: Long, on: Boolean, error: String, allowed: Boolean, physical: Boolean)
-    fun onLockState(sessionToken: Long, locked: Boolean, canUnlock: Boolean) {}
-    fun onUnlockResult(sessionToken: Long, ok: Boolean, reason: Int) {}
-    fun onVdisplayPref(sessionToken: Long, prefJson: String)
-    fun onRouteChanged(sessionToken: Long, relayOnly: Boolean)
     /** Borrowed native memory: read only, never retain after returning. */
-    fun onVideoFrame(sessionToken: Long, codec: Int, key: Boolean, width: Int, height: Int, hostUs: Long, epoch: Int, frame: Int, data: java.nio.ByteBuffer)
-    fun onAudioState(sessionToken: Long, audioJson: String)
-    /** Borrowed native memory: read only, never retain after returning. */
-    fun onAudioPcm(sessionToken: Long, sampleRate: Int, channels: Int, pcm16: java.nio.ByteBuffer)
+    fun onAudioPcm(sessionToken: Long, sampleRate: Int, channels: Int, pcm16: ByteBuffer)
+}
+
+/** Android's JSONObject turns unsigned values above Long.MAX_VALUE into lossy doubles. */
+internal fun extractJsonU64(json: String, key: String): ULong? {
+    val pattern = "\"$key\"\\s*:\\s*(\\d+)"
+    return Regex(pattern).find(json)?.groupValues?.get(1)?.toULongOrNull()
 }
 
 object RcNative {
@@ -60,103 +36,67 @@ object RcNative {
         System.loadLibrary("rc_android")
     }
 
-    /** [appContext]: the application context; iroh reads the system DNS servers through it. */
-    external fun nativeInit(appContext: android.content.Context, filesDir: String, deviceName: String, callback: NativeCallback): String
-    external fun nativeSetBroadcasts(csv: String)
-    /** [csv]: the current network's IPv4 addresses as "a.b.c.d/prefix" (which LAN addresses are reachable). */
-    external fun nativeSetLocalSubnets(csv: String)
-    fun nativeSetDeviceName(name: String) = command("set_device_name") { put("name", name) }
-    external fun nativeSetLanguage(lang: String)
-    external fun nativeSendFiles(json: String): Boolean
-    external fun nativeSendFileText(json: String): Boolean
-    external fun nativeCancelFileTransfer(json: String): Boolean
-    external fun nativeRetryFileTransfer(json: String): Boolean
-    external fun nativeOpenFileTransferDir()
-    /** Hardware form factor: 3 = phone, 4 = tablet. */
-    external fun nativeSetSelfForm(form: Int)
-    /** Sets or clears a local display alias for peer [idHex]. Blank restores the peer's own name. */
-    fun nativeRenameDevice(idHex: String, alias: String) =
-        deviceCommand("rename_device", idHex) { put("alias", alias) }
-    external fun nativeTriggerScan()
-    external fun nativeNetworkChanged()
-    /** Sets the primary relay by URL; "" clears it (each connection picks the best relay). */
-    external fun nativeDecodeRoom(code: String): String
-    external fun nativeSetEasyTier(code: String): Boolean
-    fun nativeSetPrimaryRelay(url: String) = command("set_primary_relay") { put("url", url) }
-    external fun nativeOnForeground()
-    external fun nativeOnBackground()
-    external fun nativePasteCode(text: String): String
-    external fun nativeSetHevcSupported(supported: Boolean)
-    external fun nativeFallbackToH264(sessionToken: Long): Boolean
-    external fun nativeConnect(
-        idHex: String,
-        fitW: Int,
-        fitH: Int,
-        fps: Int,
-        relayOnly: Boolean,
-        screenW: Int,
-        screenH: Int,
-        screenHz: Int,
-        sessionToken: Long,
-    ): String
-    external fun nativeSetRelayOnly(relayOnly: Boolean)
-    external fun nativeDisconnect()
-    external fun nativeSelectMonitor(index: Int)
-    external fun nativeSetMonitorDpi(monitorId: String, dpiPercent: Int)
-    fun nativeSetRememberMonitorDpi(idHex: String, sessionToken: Long, enabled: Boolean) =
-        deviceCommand("set_remember_monitor_dpi", idHex) {
-            put("token", sessionToken.toRpcU64())
-            put("enabled", enabled)
-        }
-    external fun nativeFocusWindow(hwnd: Long)
-    external fun nativeMoveWindowToMonitor(hwnd: Long, monitor: Int)
-    external fun nativeCreateVirtualDisplay(
-        idHex: String,
-        followController: Boolean,
-        width: Int,
-        height: Int,
-        hz: Int,
-        markHasAuto: Boolean,
-        isAutoKind: Boolean,
-    )
-    external fun nativeCloseVirtualDisplay(id: String)
-    external fun nativeInstallVirtualDisplayDriver()
-    external fun nativeInstallGamepadDriver()
-    external fun nativeSetPrivacyScreen(on: Boolean)
-    fun nativeSetAutoPrivacy(idHex: String, sessionToken: Long, on: Boolean) =
-        deviceCommand("set_auto_privacy", idHex) {
-            put("token", sessionToken.toRpcU64())
-            put("on", on)
-        }
-    external fun nativeSetPrivacyOverlay(idHex: String, sessionToken: Long, overlay: Boolean)
-    fun nativeSetLockOnDisconnect(idHex: String, sessionToken: Long, on: Boolean) =
-        deviceCommand("set_lock_on_disconnect", idHex) {
-            put("token", sessionToken.toRpcU64())
-            put("on", on)
-        }
-    external fun nativeSendLockOnDisconnect(idHex: String, sessionToken: Long, on: Boolean)
+    const val RC_OK = 0
+
+    const val DOMAIN_DEVICES = 1
+    const val DOMAIN_SESSION = 2
+    const val DOMAIN_STREAM_INFO = 3
+    const val DOMAIN_MONITORS = 4
+    const val DOMAIN_WINDOWS = 5
+    const val DOMAIN_STATS = 6
+    const val DOMAIN_HINT = 7
+    const val DOMAIN_NOTICE = 8
+    const val DOMAIN_CURSOR = 9
+    const val DOMAIN_AUDIO = 10
+    const val DOMAIN_VDISPLAY = 11
+    const val DOMAIN_SECURITY = 12
+    const val DOMAIN_FILES = 13
+    const val DOMAIN_INPUT = 14
+
+    const val BIN_APP_ICON = 1
+    const val BIN_WINDOW_THUMB = 2
+    const val BIN_CURSOR_SHAPE = 3
+    const val BIN_CLIPBOARD = 4
+
+    const val MOUSE_MOVE = 0
+    const val MOUSE_BUTTON_DOWN = 1
+    const val MOUSE_BUTTON_UP = 2
+    const val MOUSE_WHEEL_V = 3
+    const val MOUSE_WHEEL_H = 4
+    const val MOUSE_DELTA = 5
+
+    const val IME_PROBE = 1
+    const val IME_FINALIZE = 5
+    const val IME_SEND_DRAFT = 8
+    const val IME_SEND_DRAFT_ENTER = 9
+
+    const val MEDIA_KEYFRAME_REQUEST = 0
+    const val MEDIA_FALLBACK_H264 = 1
+    const val MEDIA_HEVC_SUPPORT = 2
+    const val MEDIA_AUDIO_OPEN = 8
+    const val MEDIA_AUDIO_CONSUMED = 9
+    const val MEDIA_AUDIO_CLOSE = 10
+    const val MEDIA_AUDIO_DISCARDED = 11
+
     const val WIN_WATCH_OFF = 0
-    const val WIN_WATCH_LIST = 1
     const val WIN_WATCH_FULL = 2
 
-    external fun nativeRequestKeyframe()
-    external fun nativeSetWatchWindows(mode: Int)
-    external fun nativeSetQuality(
-        fitW: Int,
-        fitH: Int,
-        shortSide: Int,
-        fps: Int,
-        kbps: Int,
-        yuv444: Boolean,
-        autoFps: Boolean,
-    )
-    external fun nativeSendMouseMove(x: Int, y: Int)
-    external fun nativeSendMouseDelta(dx: Int, dy: Int)
-    external fun nativeImeTapUp(token: Long, seq: Long)
-    external fun nativeImeProbe(sessionId: Long, seq: Int, x: Float, y: Float)
-    external fun nativeSendMouseButton(button: Int, down: Boolean)
-    external fun nativeSendTouchFrame(words: IntArray)
-    external fun nativeSendPen(
+    // ---- JNI entry points ----
+
+    /** [appContext]: the application context; iroh reads the system DNS servers through it. */
+    external fun nativeInit(
+        appContext: android.content.Context,
+        filesDir: String,
+        deviceName: String,
+        lang: String,
+        callback: NativeCallback,
+    ): String
+
+    external fun dispatchJson(reqJson: String): String
+
+    external fun nativeFeedTouch(token: Long, words: IntArray, nowMs: Long): Int
+    external fun nativeFeedStylus(
+        token: Long,
         phase: Int,
         x: Int,
         y: Int,
@@ -164,8 +104,30 @@ object RcNative {
         tiltX: Int,
         tiltY: Int,
         flags: Int,
-    )
-    external fun nativeSendGamepadState(
+        nowMs: Long,
+    ): Int
+    external fun nativeFeedMouse(
+        token: Long,
+        kind: Int,
+        x: Int,
+        y: Int,
+        buttons: Int,
+        dx: Int,
+        dy: Int,
+        nowMs: Long,
+    ): Int
+    external fun nativeFeedKey(token: Long, scan: Int, down: Boolean): Int
+    external fun nativeFeedText(token: Long, text: String): Int
+    external fun nativeFeedGyro(token: Long, gx: Float, gy: Float, gz: Float, dt: Float, rotation: Int): Int
+    external fun dockIconLayout(argb: IntArray, width: Int, height: Int, canvas: Int, rects: FloatArray): Boolean
+
+    fun setMouseGyro(token: Long, enabled: Boolean, sensitivity: Float) = commandOk("set_gyro") {
+        put("token", token.toRpcU64())
+        put("mode", if (enabled) "mouse" else "off")
+        put("sensitivity", sensitivity.toDouble())
+    }
+    external fun nativeFeedGamepad(
+        token: Long,
         slot: Int,
         activeMask: Int,
         buttons: Int,
@@ -175,30 +137,220 @@ object RcNative {
         ly: Int,
         rx: Int,
         ry: Int,
-    )
-    external fun nativeSendWheel(delta: Int, horizontal: Boolean)
-    external fun nativeSendKey(scan: Int, down: Boolean)
-    external fun nativeSendUnlock(secret: String, isPin: Boolean, auto: Boolean)
-    external fun nativeSendClipboard(format: Int, data: ByteArray)
-    external fun nativeSendText(text: String)
-    external fun nativeReleaseAll()
-    fun nativeRememberDevice(idHex: String) = deviceCommand("remember_device", idHex)
-    fun nativeForgetDevice(idHex: String) = deviceCommand("forget_device", idHex)
-    fun nativeAgreeRemember(idHex: String) = deviceCommand("respond_remember", idHex) { put("accept", true) }
-    fun nativeRefuseRemember(idHex: String) = deviceCommand("respond_remember", idHex) { put("accept", false) }
-    fun nativeCancelRemember(idHex: String) = deviceCommand("cancel_remember", idHex)
-    fun nativeRetryDevice(idHex: String) = deviceCommand("retry_device", idHex)
-    external fun nativeDiagnoseNetwork(netInfoJson: String): String
-    external fun nativeSetAudioDeviceRate(rateHz: Int)
-    external fun nativeToggleAudioEnabled()
-    external fun nativeSetAudioVolume(volume: Int, commit: Boolean)
-    external fun nativeSetAudioOptions(lossless: Boolean, channels: Int)
-    external fun nativeSetHostAudioVolume(volume: Int, commit: Boolean)
-    external fun nativeToggleHostAudioMute()
-    external fun dispatchJson(reqJson: String): String
+    ): Int
+    /** On success: scale/panX/panY in outFloats; haptics/vsync/deadlineMs in outLongs. */
+    external fun nativeTickFrame(token: Long, nowMs: Long, outFloats: FloatArray, outLongs: LongArray): Int
+    external fun nativeImeEvent(token: Long, kind: Int, payload: ByteArray): Int
+    external fun nativeSendClipboard(token: Long, mimeKind: Int, data: ByteArray, manual: Boolean): Int
+    external fun nativeReportMedia(token: Long, kind: Int, ptsOrRate: Long, w: Int, h: Int): Int
+
+    // ---- Low-frequency RPC commands (routed via dispatchJson) ----
+
+    fun setBroadcasts(csv: String) = command("set_broadcasts") { put("csv", csv) }
+    fun setLocalSubnets(csv: String) = command("set_local_subnets") { put("csv", csv) }
+    fun setDeviceName(name: String) = command("set_device_name") { put("name", name) }
+    fun setLanguage(lang: String) = command("set_language") { put("lang", lang) }
+    fun sendFiles(payload: String): Boolean = commandOk("send_files") { put("payload", payload) }
+    fun sendFileText(payload: String): Boolean = commandOk("send_file_text") { put("payload", payload) }
+    fun cancelFileTransfer(payload: String): Boolean = commandOk("cancel_file_transfer") { put("payload", payload) }
+    fun retryFileTransfer(payload: String): Boolean = commandOk("retry_file_transfer") { put("payload", payload) }
+    fun openFileTransferDir() = command("open_file_transfer_dir")
+    /** Hardware form factor: 3 = phone, 4 = tablet. */
+    fun setSelfForm(form: Int) = command("set_self_form") { put("form", form.coerceIn(0, 255)) }
+    fun renameDevice(idHex: String, alias: String) = deviceCommand("rename_device", idHex) { put("alias", alias) }
+    fun triggerScan() = command("trigger_scan")
+    fun networkChanged() = command("network_changed")
+    fun decodeRoom(code: String): String {
+        val reply = dispatch("decode_room") { put("code", code) }
+        return if (reply.optBoolean("ok", false)) reply.optJSONObject("room")?.toString().orEmpty() else ""
+    }
+    fun setEasyTier(code: String): Boolean = commandOk("set_easytier") { put("code", code) }
+    fun setPrimaryRelay(url: String) = command("set_primary_relay") { put("url", url) }
+    fun onForeground() = command("on_foreground")
+    fun onBackground() = command("on_background")
+    fun pasteCode(text: String): String =
+        dispatchJson(JSONObject().put("op", "paste_code").put("text", text).toString())
+    fun connect(
+        idHex: String,
+        fitW: Int,
+        fitH: Int,
+        fps: Int,
+        relayOnly: Boolean,
+        screenW: Int,
+        screenH: Int,
+        screenHz: Int,
+        sessionToken: Long,
+    ): String {
+        val reply = dispatch("connect") {
+            put("id", idHex)
+            put("fit_w", fitW.coerceIn(0, 65535))
+            put("fit_h", fitH.coerceIn(0, 65535))
+            put("fps", fps.coerceIn(0, 120))
+            put("relay_only", relayOnly)
+            put("screen_w", screenW.coerceIn(0, 65535))
+            put("screen_h", screenH.coerceIn(0, 65535))
+            put("screen_hz", screenHz.coerceIn(0, 65535))
+            put("watch_windows", WIN_WATCH_FULL)
+            put("token", sessionToken.toRpcU64())
+        }
+        return if (reply.optBoolean("ok", false)) "" else reply.optString("error", "connect failed")
+    }
+    fun setRelayOnly(relayOnly: Boolean) = command("set_relay_only") { put("relay_only", relayOnly) }
+    fun disconnect() = command("disconnect")
+    fun selectMonitor(index: Int) = command("select_monitor") { put("index", index.coerceIn(0, 255)) }
+    fun setMonitorDpi(monitorId: String, dpiPercent: Int) = command("set_monitor_dpi") {
+        put("id", monitorId)
+        put("dpi", dpiPercent.coerceIn(0, 65535))
+    }
+    fun setRememberMonitorDpi(idHex: String, sessionToken: Long, enabled: Boolean) =
+        deviceCommand("set_remember_monitor_dpi", idHex) {
+            put("token", sessionToken.toRpcU64())
+            put("enabled", enabled)
+        }
+    fun focusWindow(hwnd: Long) = command("focus_window") { put("hwnd", hwnd.toRpcU64()) }
+    fun moveWindowToMonitor(hwnd: Long, monitor: Int) = command("move_window_to_monitor") {
+        put("hwnd", hwnd.toRpcU64())
+        put("monitor", monitor.coerceIn(0, 255))
+    }
+    fun createVirtualDisplay(
+        idHex: String,
+        followController: Boolean,
+        width: Int,
+        height: Int,
+        hz: Int,
+        markHasAuto: Boolean,
+        isAutoKind: Boolean,
+    ) = deviceCommand("create_virtual_display", idHex) {
+        put("follow_controller", followController)
+        put("width", width.coerceIn(0, 65535))
+        put("height", height.coerceIn(0, 65535))
+        put("hz", hz.coerceIn(0, 65535))
+        put("mark_has_auto", markHasAuto)
+        put("is_auto_kind", isAutoKind)
+    }
+    fun closeVirtualDisplay(id: String) = command("close_virtual_display") { put("id", id) }
+    fun installVirtualDisplayDriver() = command("install_virtual_display_driver")
+    fun installGamepadDriver() = command("install_gamepad_driver")
+    fun setPrivacyScreen(on: Boolean) = command("set_privacy_screen") { put("on", on) }
+    fun setAutoPrivacy(idHex: String, sessionToken: Long, on: Boolean) =
+        deviceCommand("set_auto_privacy", idHex) {
+            put("token", sessionToken.toRpcU64())
+            put("on", on)
+        }
+    fun setPrivacyOverlay(idHex: String, sessionToken: Long, overlay: Boolean) =
+        deviceCommand("set_privacy_overlay", idHex) {
+            put("token", sessionToken.toRpcU64())
+            put("overlay", overlay)
+        }
+    fun setLockOnDisconnect(idHex: String, sessionToken: Long, on: Boolean) =
+        deviceCommand("set_lock_on_disconnect", idHex) {
+            put("token", sessionToken.toRpcU64())
+            put("on", on)
+        }
+    fun sendLockOnDisconnect(idHex: String, sessionToken: Long, on: Boolean) =
+        deviceCommand("send_lock_on_disconnect", idHex) {
+            put("token", sessionToken.toRpcU64())
+            put("on", on)
+        }
+    fun setWatchWindows(mode: Int) = command("set_watch_windows") { put("mode", mode.coerceIn(0, 2)) }
+    fun setQuality(
+        fitW: Int,
+        fitH: Int,
+        shortSide: Int,
+        fps: Int,
+        kbps: Int,
+        yuv444: Boolean,
+        autoFps: Boolean,
+    ) = command("set_quality") {
+        put("fit_w", fitW.coerceIn(0, 65535))
+        put("fit_h", fitH.coerceIn(0, 65535))
+        put("short_side", shortSide.coerceIn(0, 65535))
+        put("fps", fps.coerceIn(0, 255))
+        put("kbps", kbps.coerceAtLeast(0))
+        put("yuv444", yuv444)
+        put("auto_fps", autoFps)
+    }
+    fun sendUnlock(secret: String, isPin: Boolean, auto: Boolean) = command("send_unlock") {
+        put("secret", secret)
+        put("is_pin", isPin)
+        put("auto", auto)
+    }
+    fun releaseAll() = command("release_all")
+    fun clipboardApplied(sessionToken: Long, fingerprint: ULong) = command("clipboard_applied") {
+        put("token", sessionToken.toRpcU64())
+        put("fingerprint", fingerprint.toString().toBigInteger())
+    }
+    fun rememberDevice(idHex: String) = deviceCommand("remember_device", idHex)
+    fun forgetDevice(idHex: String) = deviceCommand("forget_device", idHex)
+    fun agreeRemember(idHex: String) = deviceCommand("respond_remember", idHex) { put("accept", true) }
+    fun refuseRemember(idHex: String) = deviceCommand("respond_remember", idHex) { put("accept", false) }
+    fun cancelRemember(idHex: String) = deviceCommand("cancel_remember", idHex)
+    fun retryDevice(idHex: String) = deviceCommand("retry_device", idHex)
+    fun diagnoseNetwork(netInfoJson: String): String {
+        val reply = dispatch("diagnose_network") {
+            put("net_info_json", netInfoJson)
+            put("platform", "android")
+        }
+        check(reply.optBoolean("ok", false)) { reply.optString("error", "diagnose_network failed") }
+        return reply.getJSONObject("report").toString()
+    }
+    fun setAudioDeviceRate(rateHz: Int) = command("set_audio_device_rate") { put("rate_hz", rateHz) }
+    fun toggleAudioEnabled() = command("toggle_audio_enabled")
+    fun setAudioVolume(volume: Int, commit: Boolean) = command("set_audio_volume") {
+        put("volume", volume)
+        put("commit", commit)
+    }
+    fun setAudioOptions(lossless: Boolean, channels: Int) = command("set_audio_options") {
+        put("lossless", lossless)
+        put("channels", channels)
+    }
+    fun setHostAudioVolume(volume: Int, commit: Boolean) = command("set_host_audio_volume") {
+        put("volume", volume)
+        put("commit", commit)
+    }
+    fun toggleHostAudioMute() = command("toggle_host_audio_mute")
+
+    // ---- Zero-JSON hot-path helpers ----
+
+    fun setHevcSupported(supported: Boolean) {
+        nativeReportMedia(0L, MEDIA_HEVC_SUPPORT, if (supported) 1L else 0L, 0, 0)
+    }
+    fun fallbackToH264(sessionToken: Long): Boolean =
+        nativeReportMedia(sessionToken, MEDIA_FALLBACK_H264, 0L, 0, 0) == RC_OK
+    fun requestKeyframe(sessionToken: Long) {
+        nativeReportMedia(sessionToken, MEDIA_KEYFRAME_REQUEST, 0L, 0, 0)
+    }
+    fun imeTap(token: Long, kind: Int, seq: Long, x: Float, y: Float): Boolean {
+        val buf = ByteBuffer.allocate(12).order(ByteOrder.LITTLE_ENDIAN)
+            .putInt(seq.toInt()).putFloat(x).putFloat(y).array()
+        return nativeImeEvent(token, kind, buf) == RC_OK
+    }
+
+
+
+    fun imeEdit(token: Long, generation: Long, kind: Int, text: String = ""): Boolean {
+        val bytes = text.toByteArray(Charsets.UTF_8)
+        return nativeImeEvent(token, kind, ByteBuffer.allocate(8 + bytes.size).order(ByteOrder.LITTLE_ENDIAN)
+            .putLong(generation).put(bytes).array()) == RC_OK
+    }
+
+    external fun imeLift(x: Float, y: Float, height: Float, bottom: Int, margin: Float, hasBar: Boolean,
+                         left: Float, top: Float, right: Float, barBottom: Float): Float
 
     // Preserve the old JNI jlong -> u64 bit pattern as an unquoted JSON integer.
     private fun Long.toRpcU64() = toULong().toString().toBigInteger()
+
+    internal fun dispatch(op: String, fields: JSONObject.() -> Unit = {}): JSONObject {
+        val request = JSONObject().put("op", op).apply(fields)
+        return JSONObject(dispatchJson(request.toString()))
+    }
+
+    private fun commandOk(op: String, fields: JSONObject.() -> Unit = {}): Boolean {
+        val reply = dispatch(op, fields)
+        val ok = reply.optBoolean("ok", false)
+        if (!ok) Log.w("RcNative", "$op: ${reply.optString("error")}")
+        return ok
+    }
 
     private fun deviceCommand(op: String, id: String, fields: JSONObject.() -> Unit = {}) =
         command(op) {
@@ -206,9 +358,7 @@ object RcNative {
             fields()
         }
 
-    private fun command(op: String, fields: JSONObject.() -> Unit) {
-        val request = JSONObject().put("op", op).apply(fields)
-        val reply = JSONObject(dispatchJson(request.toString()))
-        if (!reply.getBoolean("ok")) Log.w("RcNative", "$op: ${reply.getString("error")}")
+    private fun command(op: String, fields: JSONObject.() -> Unit = {}) {
+        commandOk(op, fields)
     }
 }

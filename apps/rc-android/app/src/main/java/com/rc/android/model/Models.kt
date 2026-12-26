@@ -223,13 +223,6 @@ data class DeviceItem(
     val error: String,
 ) {
     val isOnline: Boolean get() = status == "online"
-    val pathLabel: String
-        get() = when (path) {
-            "direct" -> if (onLan) "局域网直连" else "直连"
-            "relay" -> "自建中转"
-            "public" -> "正在尝试直连"
-            else -> if (onLan) "局域网" else ""
-        }
 }
 
 const val VDISP_KIND_NONE = 0
@@ -309,14 +302,6 @@ data class MonitorInfo(
     val dpiSteps: List<Int> = emptyList(),
 ) {
     val scaleLabel: String get() = if (dpiPercent > 0) " · $dpiPercent%" else ""
-
-    val kindLabel: String
-        get() = when (kind) {
-            VDISP_KIND_PERSISTENT -> "常驻"
-            VDISP_KIND_TEMP -> "临时"
-            VDISP_KIND_AUTO -> "自动"
-            else -> ""
-        }
 
     val shortRes: String
         get() {
@@ -574,6 +559,9 @@ data class EasyTierState(
 data class RcUiState(
     val easyTier: EasyTierState = EasyTierState(),
     val layer: AppLayer = AppLayer.Devices,
+    val sessionToken: Long = 0,
+    val controlPage: String? = null,
+    val pageGeneration: Long = 0,
     val localDeviceId: String = "",
     val ownRelayCount: Int = 0,
     val ownRelays: List<OwnRelay> = emptyList(),
@@ -604,6 +592,9 @@ data class RcUiState(
     val privacyNotice: String = "",
     val pendingPrivacy: Boolean? = null,
     val remoteLocked: Boolean = false,
+    val unlockedInputToken: Long? = null,
+    val keyboardEpoch: Long = 0,
+    val nativeInputForeground: Boolean = true,
     val remoteCanUnlock: Boolean = false,
     val unlockBusy: Boolean = false,
     val unlockError: String? = null,
@@ -643,6 +634,15 @@ data class RcUiState(
     /** Active default-route VPN detected (excludes subnet-only virtual LANs like EasyTier/Tailscale). */
     val proxyVpnActive: Boolean = false,
 ) {
+    internal val interactiveVideo: Boolean
+        get() = hasFirstFrame && controlPage == null && !createDisplayOpen &&
+            hintCode != HINT_NO_DISPLAY && hintCode != HINT_RDP && hintCode != HINT_MAC_PERMISSION &&
+            (!virtualKbmOpen || virtualKbmRiskNoticeAcknowledged)
+
+    internal fun allowsKeyboard(token: Long, activeToken: Long, foreground: Boolean) =
+        foreground && nativeInputForeground && layer == AppLayer.Fullscreen && sessionPhase == SessionPhase.Connected &&
+            sessionToken == token && activeToken == token && unlockedInputToken == token && !remoteLocked
+
     val dpiMonitor: MonitorInfo?
         get() = monitors.getOrNull(currentMonitorIndex)?.takeIf {
             sessionPhase == SessionPhase.Connected && it.id.isNotEmpty() && it.dpiSteps.isNotEmpty()
@@ -651,6 +651,7 @@ data class RcUiState(
     /** Back on the computer list with nothing left of the last session (connect and disconnect start here). */
     fun withoutSession(): RcUiState = copy(
         layer = AppLayer.Devices,
+        sessionToken = 0, controlPage = null,
         activeDevice = null,
         sessionPhase = SessionPhase.Idle,
         sessionMessage = "",
@@ -673,6 +674,7 @@ data class RcUiState(
         privacyNotice = "",
         pendingPrivacy = null,
         remoteLocked = false,
+        unlockedInputToken = null,
         remoteCanUnlock = false,
         unlockBusy = false,
         unlockError = null,

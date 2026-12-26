@@ -1,5 +1,7 @@
 package com.rc.android.state
 
+import com.rc.android.ui.MobileUiStrings
+import com.rc.android.ui.usesChinese
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -19,8 +21,6 @@ import com.rc.android.MainActivity
 import com.rc.android.R
 import com.rc.android.model.AppLanguage
 import com.rc.android.nativebridge.RcNative
-import com.rc.android.ui.RcStrings
-import com.rc.android.ui.resolveRcStrings
 import kotlin.concurrent.thread
 
 /**
@@ -58,7 +58,7 @@ class SessionService : Service() {
             } else {
                 // The app was swiped away and the session went on without a screen: end it
                 // here, and stop a moment later for the same reason.
-                thread(name = "rc-disconnect") { RcNative.nativeDisconnect() }
+                thread(name = "rc-disconnect") { RcNative.disconnect() }
                 stopOrphaned(this)
             }
             return START_NOT_STICKY
@@ -107,7 +107,7 @@ class SessionService : Service() {
         if (cb != null) {
             cb()
         } else {
-            thread(name = "rc-disconnect") { RcNative.nativeDisconnect() }
+            thread(name = "rc-disconnect") { RcNative.disconnect() }
             stopOrphaned(this)
         }
         super.onTaskRemoved(rootIntent)
@@ -123,13 +123,13 @@ class SessionService : Service() {
         transferIndeterminate: Boolean = false,
     ): Notification {
         val prefs = getSharedPreferences(RcViewModel.SETTINGS_PREFS, Context.MODE_PRIVATE)
-        val s = resolveRcStrings(AppLanguage.fromPref(prefs.getString("app_language", null)))
+        val zh = AppLanguage.fromPref(prefs.getString("app_language", null)).usesChinese()
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         if (nm.getNotificationChannel(CHANNEL_ID) == null) {
             nm.createNotificationChannel(
                 NotificationChannel(
                     CHANNEL_ID,
-                    if (s.isEn) "Active remote session" else "正在控制的电脑",
+                    if (!zh) "Active remote session" else "正在控制的电脑",
                     NotificationManager.IMPORTANCE_LOW,
                 ),
             )
@@ -147,15 +147,15 @@ class SessionService : Service() {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
         val contentTitle = when {
-            name == null -> transferTitle?.takeIf { it.isNotBlank() } ?: s.fileSending
-            name.isEmpty() -> if (s.isEn) "Controlling computer" else "正在控制电脑"
-            else -> if (s.isEn) "Controlling $name" else "正在控制 $name"
+            name == null -> transferTitle?.takeIf { it.isNotBlank() } ?: MobileUiStrings.filesFileSending(zh)
+            name.isEmpty() -> if (!zh) "Controlling computer" else "正在控制电脑"
+            else -> if (!zh) "Controlling $name" else "正在控制 $name"
         }
         val contentText = when {
             transferring && !transferText.isNullOrBlank() ->
                 if (name != null && !transferTitle.isNullOrBlank()) "$transferTitle · $transferText" else transferText
-            transferring -> s.fileNotification
-            s.isEn -> "Disconnects automatically after 3 min in background"
+            transferring -> MobileUiStrings.filesFileNotification(zh)
+            !zh -> "Disconnects automatically after 3 min in background"
             else -> "在后台超过 3 分钟会自动断开"
         }
         return NotificationCompat.Builder(this, CHANNEL_ID)
@@ -171,7 +171,7 @@ class SessionService : Service() {
                 if (transferring && (transferMax > 0 || transferIndeterminate)) {
                     setProgress(transferMax, transferProgress, transferIndeterminate)
                 }
-                if (name != null) addAction(0, s.fsDisconnect, disconnect)
+                if (name != null) addAction(0, MobileUiStrings.devicesActionDisconnect(zh), disconnect)
             }
             .build()
     }
@@ -197,12 +197,12 @@ class SessionService : Service() {
         internal val COPY_TEXT = "${BuildConfig.APPLICATION_ID}.COPY_TEXT"
         internal val OPEN_TEXT = "${BuildConfig.APPLICATION_ID}.OPEN_TEXT"
 
-        internal fun notifyText(context: Context, s: RcStrings, name: String, tag: String, item: ReceivedText?) {
+        internal fun notifyText(context: Context, zh: Boolean, name: String, tag: String, item: ReceivedText?) {
             val manager = context.getSystemService(NotificationManager::class.java) ?: return
             if (!manager.areNotificationsEnabled()) return
             if (manager.getNotificationChannel(TEXT_CHANNEL) == null) {
                 manager.createNotificationChannel(
-                    NotificationChannel(TEXT_CHANNEL, s.textReceived, NotificationManager.IMPORTANCE_DEFAULT),
+                    NotificationChannel(TEXT_CHANNEL, MobileUiStrings.filesTextReceived(zh), NotificationManager.IMPORTANCE_DEFAULT),
                 )
             }
             // Actions route through the private alias. Neither the payload nor its URL leaves the app.
@@ -216,9 +216,9 @@ class SessionService : Service() {
                 PendingIntent.FLAG_IMMUTABLE or (if (kind == VIEW_TEXT) 0 else PendingIntent.FLAG_ONE_SHOT),
             )
             val subtitle = when {
-                item == null -> if (s.isEn) "Tap to confirm" else "点按确认接收"
-                item.isLink -> if (s.isEn) "Tap to view, copy, or open link" else "点按查看、复制或打开链接"
-                else -> if (s.isEn) "Tap to view or copy" else "点按查看或复制"
+                item == null -> if (!zh) "Tap to confirm" else "点按确认接收"
+                item.isLink -> if (!zh) "Tap to view, copy, or open link" else "点按查看、复制或打开链接"
+                else -> if (!zh) "Tap to view or copy" else "点按查看或复制"
             }
             val notice = NotificationCompat.Builder(context, TEXT_CHANNEL)
                 .setSmallIcon(R.drawable.ic_stat_rc)
@@ -226,14 +226,14 @@ class SessionService : Service() {
                 .setCategory(NotificationCompat.CATEGORY_MESSAGE)
                 .setShowWhen(true)
                 .setGroup(TEXT_CHANNEL)
-                .setContentTitle(s.textFrom(name))
+                .setContentTitle(MobileUiStrings.filesTextFrom(zh, name))
                 .setContentText(subtitle)
                 .setVisibility(NotificationCompat.VISIBILITY_SECRET)
                 .setAutoCancel(item == null)
                 .setContentIntent(action(0, if (item == null) null else VIEW_TEXT))
             if (item != null) {
-                notice.addAction(0, s.copyBtn, action(1, COPY_TEXT))
-                if (item.isLink) notice.addAction(0, s.textOpenLink, action(2, OPEN_TEXT))
+                notice.addAction(0, MobileUiStrings.settingsCopyBtn(zh), action(1, COPY_TEXT))
+                if (item.isLink) notice.addAction(0, MobileUiStrings.filesTextOpenLink(zh), action(2, OPEN_TEXT))
             } else {
                 notice.setTimeoutAfter(30_000)
             }
@@ -255,12 +255,12 @@ class SessionService : Service() {
         @Volatile
         private var startedHere = false
 
-        internal fun notifyTransferComplete(context: Context, s: RcStrings, title: String, detail: String?) {
+        internal fun notifyTransferComplete(context: Context, zh: Boolean, title: String, detail: String?) {
             val manager = context.getSystemService(NotificationManager::class.java) ?: return
             if (!manager.areNotificationsEnabled()) return
             if (manager.getNotificationChannel(TRANSFER_DONE_CHANNEL) == null) {
                 manager.createNotificationChannel(
-                    NotificationChannel(TRANSFER_DONE_CHANNEL, s.fileCompletedNotification, NotificationManager.IMPORTANCE_DEFAULT),
+                    NotificationChannel(TRANSFER_DONE_CHANNEL, MobileUiStrings.filesFileCompletedNotification(zh), NotificationManager.IMPORTANCE_DEFAULT),
                 )
             }
             val open = PendingIntent.getActivity(
@@ -272,8 +272,8 @@ class SessionService : Service() {
             val notice = NotificationCompat.Builder(context, TRANSFER_DONE_CHANNEL)
                 .setSmallIcon(R.drawable.ic_stat_rc)
                 .setColor(NOTIFICATION_COLOR)
-                .setContentTitle(title.ifBlank { s.fileCompletedNotification })
-                .setContentText(detail?.takeIf { it.isNotBlank() } ?: s.fileCompletedNotification)
+                .setContentTitle(title.ifBlank { MobileUiStrings.filesFileCompletedNotification(zh) })
+                .setContentText(detail?.takeIf { it.isNotBlank() } ?: MobileUiStrings.filesFileCompletedNotification(zh))
                 .setAutoCancel(true)
                 .setContentIntent(open)
                 .build()
