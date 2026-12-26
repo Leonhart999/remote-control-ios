@@ -20,10 +20,8 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.systemGestureExclusion
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -43,6 +41,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.PointerType
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
@@ -57,14 +56,11 @@ import androidx.compose.ui.unit.sp
 import com.rc.android.input.KbmCameraMode
 import com.rc.android.input.KbmControl
 import com.rc.android.input.KbmControlType
-import com.rc.android.input.KbmGestureEngine
 import com.rc.android.input.KbmOverlaySnapshot
 import com.rc.android.input.KbmPillPos
 import com.rc.android.input.KbmProfile
 import com.rc.android.input.KbmStickMode
-import com.rc.android.input.KbmStrings
 import com.rc.android.input.KbmTriggerMode
-import com.rc.android.input.KbmViewport
 import com.rc.android.input.baseDiameterDp
 import com.rc.android.input.clampControlPercent
 import kotlinx.coroutines.delay
@@ -151,94 +147,28 @@ internal fun snapAndNormalizeKbmPillPos(
 @Composable
 internal fun VirtualKbmOverlay(
     profile: KbmProfile,
-    engine: KbmGestureEngine,
-    strings: KbmStrings,
-    isEditing: Boolean,
-    isTesting: Boolean,
+    snapshot: State<KbmOverlaySnapshot>,
+    onToggleCursor: () -> Unit,
+    onBounds: (androidx.compose.ui.layout.LayoutCoordinates) -> Unit,
+    zh: Boolean,
     isPortrait: Boolean,
-    onReleaseTimers: () -> Unit = {},
     pillPos: KbmPillPos? = null,
     onSavePillPos: (KbmPillPos) -> Unit = {},
     capsuleAtTopCenter: Boolean = true,
     capsuleBottomOffsetDp: Dp = 52.dp,
     modifier: Modifier = Modifier,
 ) {
-    val currentEngine by rememberUpdatedState(engine)
-    val releaseTimers by rememberUpdatedState(onReleaseTimers)
-    val snapshot = engine.snapshot.collectAsState()
     val unlocked by remember(snapshot) { derivedStateOf { snapshot.value.effectiveCursorUnlocked } }
     val opacity by animateFloatAsState(if (unlocked) 0f else profile.opacity, tween(140), label = "KBM")
-    val controls = profile.layouts.forOrientation(isPortrait)
     val density = LocalDensity.current.density
     var viewport by remember { mutableStateOf(IntSize.Zero) }
-
-    LaunchedEffect(engine, profile, viewport, density, isPortrait, isTesting) {
-        if (viewport.width > 0 && viewport.height > 0) {
-            engine.updateConfig(
-                profile,
-                KbmViewport(viewport.width.toFloat(), viewport.height.toFloat(), density, isPortrait),
-                isTesting,
-            )
-        }
-    }
-    DisposableEffect(Unit) {
-        onDispose {
-            releaseTimers()
-            currentEngine.releaseAll(true)
-        }
-    }
-    DisposableEffect(engine) {
-        onDispose { if (engine !== currentEngine) engine.releaseAll(true) }
-    }
+    val controls = profile.layouts.forOrientation(viewport.height >= viewport.width)
 
     Box(
         modifier.fillMaxSize().statusBarsPadding().displayCutoutPadding().navigationBarsPadding()
-            .onSizeChanged { viewport = it },
+            .onSizeChanged { viewport = it }.onGloballyPositioned(onBounds),
     ) {
-        // Remove the hit target altogether on unlock. While active, the host's external
-        // mouse handler must be on a common ancestor, not behind this surface as a sibling.
-        if ((!isEditing || isTesting) && !unlocked && viewport != IntSize.Zero) {
-            Box(
-                Modifier.fillMaxSize().pointerInput("virtual_kbm_input_surface") {
-                    try {
-                        awaitPointerEventScope {
-                            val pressedIds = mutableSetOf<Long>()
-                            while (true) {
-                                val event = awaitPointerEvent()
-                                if (event.changes.all { it.type == PointerType.Mouse }) continue
-                                pressedIds.clear()
-                                for (change in event.changes) {
-                                    if (change.type == PointerType.Mouse) continue
-                                    val id = change.id.value
-                                    if (change.pressed) pressedIds.add(id)
-                                    if (change.isConsumed) {
-                                        currentEngine.onPointerCancel(id)
-                                        continue
-                                    }
-                                    val (x, y) = change.position
-                                    val time = change.uptimeMillis
-                                    val handled = when {
-                                        change.pressed && !change.previousPressed ->
-                                            currentEngine.onPointerDown(id, x, y, time)
-                                        !change.pressed && change.previousPressed ->
-                                            currentEngine.onPointerUp(id, x, y, time)
-                                        change.pressed && change.position != change.previousPosition ->
-                                            currentEngine.onPointerMove(id, x, y, time)
-                                        else -> false
-                                    }
-                                    if (handled) change.consume()
-                                }
-                                // Process real UPs before cancelling pointers missing from the frame.
-                                currentEngine.onSyncActivePointers(pressedIds)
-                            }
-                        }
-                    } finally {
-                        currentEngine.releaseAll(true)
-                    }
-                },
-            )
-        }
-        if (!isEditing && !unlocked && viewport != IntSize.Zero) {
+        if (!unlocked && viewport != IntSize.Zero) {
             val width = viewport.width.toFloat()
             val height = viewport.height.toFloat()
             val strip = minOf(width, 32f * density)
@@ -278,28 +208,33 @@ internal fun VirtualKbmOverlay(
                 })
             }
         }
-        Box(Modifier.fillMaxSize().graphicsLayer { alpha = opacity }) {
-            val wheelId by remember(snapshot) { derivedStateOf { snapshot.value.expandedWheelControlId } }
-            for (control in controls) {
-                if (control.id != wheelId) KbmButton(control, viewport, snapshot)
-            }
-            controls.firstOrNull { it.id == wheelId }?.let { wheel ->
-                KbmWheel(wheel, snapshot)
-            }
-        }
-        if (!isEditing && profile.cameraMode != KbmCameraMode.PASSTHROUGH && viewport != IntSize.Zero) {
+        KbmControls(controls, viewport, snapshot, opacity)
+        if (profile.cameraMode != KbmCameraMode.PASSTHROUGH && viewport != IntSize.Zero) {
             CursorUnlockPill(
                 unlocked = unlocked,
-                label = if (unlocked) strings.restoreKbm else strings.unlockCursor,
+                label = if (unlocked) MobileUiStrings.kbmRestoreKbm(zh) else MobileUiStrings.kbmUnlockCursor(zh),
                 viewport = viewport,
                 density = density,
                 isPortrait = isPortrait,
                 pillPos = pillPos,
                 capsuleAtTopCenter = capsuleAtTopCenter,
                 capsuleBottomOffsetDp = capsuleBottomOffsetDp,
-                onToggleUnlock = { currentEngine.toggleManualCursorUnlock() },
+                onToggleUnlock = onToggleCursor,
                 onSavePillPos = onSavePillPos,
             )
+        }
+    }
+}
+
+@Composable
+internal fun KbmControls(controls: List<KbmControl>, viewport: IntSize, snapshot: State<KbmOverlaySnapshot>, opacity: Float) {
+    Box(Modifier.fillMaxSize().graphicsLayer { alpha = opacity }) {
+        val wheelId by remember(snapshot) { derivedStateOf { snapshot.value.expandedWheelControlId } }
+        for (control in controls) {
+            if (control.id != wheelId) KbmButton(control, viewport, snapshot)
+        }
+        controls.firstOrNull { it.id == wheelId }?.let { wheel ->
+            KbmWheel(wheel, snapshot)
         }
     }
 }
@@ -354,7 +289,6 @@ private fun CursorUnlockPill(
             idleFaded = true
         }
     }
-
     val pillAlpha by animateFloatAsState(
         targetValue = if (pillSize == IntSize.Zero) 0f
         else if (unlocked || dragging || !idleFaded) 1f else 0.45f,

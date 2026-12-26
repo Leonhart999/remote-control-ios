@@ -129,16 +129,6 @@ final class MacHostKeysTests: XCTestCase {
         XCTAssertEqual(rows[1][1].label(shifted: true), "!")
     }
 
-    func testEitherShiftShowsShiftedLabels() {
-        var latch = ModifierLatch()
-        _ = latch.toggle(MacKeys.rightShift, nowMs: 0)
-        XCTAssertTrue(latch.shiftActive)
-        _ = latch.toggle(MacKeys.rightShift, nowMs: 1_000)
-        XCTAssertFalse(latch.shiftActive)
-        _ = latch.toggle(Scan.shift, nowMs: 2_000)
-        XCTAssertTrue(latch.shiftActive)
-    }
-
     func testClipboardTextNamesTheMacInEnglish() {
         let status = ClipboardSyncStatus(direction: .fromHost, summary: "x", timestamp: Date())
         XCTAssertEqual(status.label(isEnglish: true), "From PC · x")

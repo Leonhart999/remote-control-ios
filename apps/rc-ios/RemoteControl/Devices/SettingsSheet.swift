@@ -667,12 +667,13 @@ struct AutoUnlockSettingsSection: View {
     @State private var autoUnlock = true
 
     var body: some View {
+        let pairedWindows = model.devices.filter(\.unlockSettings)
         Section {
-            if model.devices.isEmpty {
+            if pairedWindows.isEmpty {
                 Text(model.tr("暂无已配对电脑", "No paired computers yet"))
                     .foregroundStyle(.secondary)
             } else {
-                ForEach(model.devices) { device in
+                ForEach(pairedWindows) { device in
                     let meta = model.unlockCredentials[device.id]
                     HStack(spacing: Theme.Spacing.s) {
                         VStack(alignment: .leading, spacing: 2) {

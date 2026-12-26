@@ -1,3 +1,4 @@
+import { MobileUiStrings as Texts } from './MobileUiSpec';
 import { window } from '@kit.ArkUI';
 import { getActiveWindow } from '../../entryability/EntryAbility';
 import { DeviceItem } from '../model/Models';
@@ -5,9 +6,8 @@ import {
   isTransferActive,
   transferProgressPercent,
 } from '../state/FileTransfers';
-import type { TransferJobSnapshot } from '../state/NativeEventMap';
+import type { TransferJobSnapshot } from '../state/FileTransfers';
 import { windowEnv, WindowEnvStore } from '../state/WindowEnvStore';
-import { RcStrings, stringsFor } from './AppStrings';
 import {
   DeviceFormIcon,
   HairlineDivider,
@@ -54,7 +54,14 @@ export interface ReceivedTextItem {
   readonly isLink: boolean;
 }
 
+export interface FileViewRow {
+  readonly key: string;
+  readonly job?: TransferJobSnapshot;
+  readonly text?: ReceivedTextItem;
+}
+
 export interface ReceivedFileItem {
+  readonly jobId: string;
   readonly name: string;
   readonly uri: string;
   readonly size?: number;
@@ -287,11 +294,6 @@ export struct SendTextDialog {
   }
 
   @Computed
-  get strings(): RcStrings {
-    return stringsFor(this.env.effectiveLang);
-  }
-
-  @Computed
   get isValid(): boolean {
     return validTransferText(this.draft);
   }
@@ -314,16 +316,16 @@ export struct SendTextDialog {
 
         Column() {
           LiquidGlassSheetContent({
-            title: this.strings.textSendTo(this.targetName),
+            title: Texts.filesTextSendTo(this.env.isChinese, this.targetName),
             darkOverlay: this.darkOverlay,
             backdrop: this.backdrop,
-            closeAccessibilityText: this.strings.close,
+            closeAccessibilityText: Texts.commonClose(this.env.isChinese),
             onDismiss: () => this.dismissWithImeHide(),
             onHaptic: () => this.onHaptic(),
           }) {
             TextArea({
               text: this.draft,
-              placeholder: this.strings.textInputPlaceholder,
+              placeholder: Texts.filesTextInputPlaceholder(this.env.isChinese),
               controller: this.textAreaController,
             })
               .id(SEND_TEXT_AREA_ID)
@@ -353,7 +355,7 @@ export struct SendTextDialog {
               })
 
             if (this.isInvalid) {
-              Text(this.strings.textInvalid)
+              Text(Texts.filesTextInvalid(this.env.isChinese))
                 .fontSize(12.5)
                 .fontColor(this.palette.redText)
                 .width('100%')
@@ -363,7 +365,7 @@ export struct SendTextDialog {
             Row({ space: 10 }) {
               Column() {
                 LiquidSheetButton({
-                  text: this.strings.cancel,
+                  text: Texts.commonCancel(this.env.isChinese),
                   primary: false,
                   darkOverlay: this.darkOverlay,
                   onAction: () => this.dismissWithImeHide(),
@@ -374,7 +376,7 @@ export struct SendTextDialog {
 
               Column() {
                 LiquidSheetButton({
-                  text: this.strings.textSend,
+                  text: Texts.filesTextSend(this.env.isChinese),
                   primary: true,
                   isEnabled: this.isValid,
                   darkOverlay: this.darkOverlay,
@@ -431,11 +433,6 @@ export struct TextPreviewSheet {
     return this.darkOverlay ? DarkRcPalette : getRcPalette(this.env.isDark);
   }
 
-  @Computed
-  get strings(): RcStrings {
-    return stringsFor(this.env.effectiveLang);
-  }
-
   build() {
     if (this.item !== null) {
       Stack({ alignContent: Alignment.Center }) {
@@ -459,13 +456,13 @@ export struct TextPreviewSheet {
               })
 
               Column({ space: 2 }) {
-                Text(this.strings.textFrom(resolvePeerName(this.devices, this.item.peer)))
+                Text(Texts.filesTextFrom(this.env.isChinese, resolvePeerName(this.devices, this.item.peer)))
                   .fontSize(16.5)
                   .fontWeight(FontWeight.Bold)
                   .fontColor(this.palette.label)
                   .maxLines(1)
                   .textOverflow({ overflow: TextOverflow.Ellipsis })
-                Text(this.strings.textPreviewTitle)
+                Text(Texts.filesTextPreviewTitle(this.env.isChinese))
                   .fontSize(12)
                   .fontColor(this.palette.label2)
                   .maxLines(1)
@@ -474,7 +471,7 @@ export struct TextPreviewSheet {
               .layoutWeight(1)
 
               SmallDismissButton({
-                accessibilityLabel: this.strings.close,
+                accessibilityLabel: Texts.commonClose(this.env.isChinese),
                 darkOverlay: this.darkOverlay,
                 buttonSize: 30,
                 iconSize: 15,
@@ -504,7 +501,7 @@ export struct TextPreviewSheet {
               if (this.item.isLink) {
                 Column() {
                   LiquidSheetButton({
-                    text: this.strings.copyBtn,
+                    text: Texts.settingsCopyBtn(this.env.isChinese),
                     primary: false,
                     darkOverlay: this.darkOverlay,
                     onAction: () => {
@@ -519,7 +516,7 @@ export struct TextPreviewSheet {
 
                 Column() {
                   LiquidSheetButton({
-                    text: this.strings.textOpenLink,
+                    text: Texts.filesTextOpenLink(this.env.isChinese),
                     primary: true,
                     darkOverlay: this.darkOverlay,
                     onAction: () => {
@@ -534,7 +531,7 @@ export struct TextPreviewSheet {
               } else {
                 Column() {
                   LiquidSheetButton({
-                    text: this.strings.close,
+                    text: Texts.commonClose(this.env.isChinese),
                     primary: false,
                     darkOverlay: this.darkOverlay,
                     onAction: () => this.onDismiss(),
@@ -545,7 +542,7 @@ export struct TextPreviewSheet {
 
                 Column() {
                   LiquidSheetButton({
-                    text: this.strings.copyBtn,
+                    text: Texts.settingsCopyBtn(this.env.isChinese),
                     primary: true,
                     darkOverlay: this.darkOverlay,
                     onAction: () => {
@@ -615,11 +612,6 @@ export struct FileShareTarget {
   @Computed
   get palette(): RcPalette {
     return this.darkOverlay ? DarkRcPalette : getRcPalette(this.env.isDark);
-  }
-
-  @Computed
-  get strings(): RcStrings {
-    return stringsFor(this.env.effectiveLang);
   }
 
   @Computed
@@ -706,7 +698,7 @@ export struct FileShareTarget {
       }
 
       if (this.computers.length > 0) {
-        Text(this.strings.fileChooseDeviceHint)
+        Text(Texts.filesFileChooseDeviceHint(this.env.isChinese))
           .fontSize(12)
           .fontWeight(FontWeight.Medium)
           .fontColor(this.palette.label2)
@@ -718,19 +710,19 @@ export struct FileShareTarget {
         if (this.computers.length === 0) {
           Stack({ alignContent: Alignment.Center }) {
             if (this.initError !== null) {
-              Text(this.strings.initFailedPrefix + this.initError)
+              Text(Texts.devicesInitFailedPrefix(this.env.isChinese) + this.initError)
                 .fontSize(13)
                 .fontColor(this.palette.redText)
             } else if (this.scanning) {
               Row({ space: 10 }) {
                 StatusDot({ color: this.palette.label2, breathing: true, dotSize: 7 })
-                Text(this.strings.scanningLanEmpty)
+                Text(Texts.devicesScanningLanEmpty(this.env.isChinese))
                   .fontSize(13.5)
                   .fontColor(this.palette.label2)
               }
               .alignItems(VerticalAlign.Center)
             } else {
-              Text(this.strings.fileOffline)
+              Text(Texts.filesFileOffline(this.env.isChinese))
                 .fontSize(13.5)
                 .fontColor(this.palette.label2)
             }
@@ -800,7 +792,7 @@ export struct FileShareTarget {
       Row({ space: 10 }) {
         Column() {
           LiquidSheetButton({
-            text: this.strings.cancel,
+            text: Texts.commonCancel(this.env.isChinese),
             primary: false,
             darkOverlay: this.darkOverlay,
             onAction: () => this.onDismiss(),
@@ -811,7 +803,7 @@ export struct FileShareTarget {
 
         Column() {
           LiquidSheetButton({
-            text: this.strings.fileRefresh,
+            text: Texts.filesFileRefresh(this.env.isChinese),
             primary: true,
             isEnabled: this.ready && !this.scanning,
             busy: this.ready && this.scanning && this.computers.length === 0,
@@ -848,8 +840,8 @@ export struct FileShareTarget {
               Row({ space: 12 }) {
                 Text(
                   this.shared.text !== null
-                    ? this.strings.textChooseTarget
-                    : this.strings.fileSendTo(this.shared.files.length),
+                    ? Texts.filesTextChooseTarget(this.env.isChinese)
+                    : Texts.filesFileSendTo(this.env.isChinese, String(this.shared.files.length)),
                 )
                   .fontSize(18)
                   .fontWeight(FontWeight.Bold)
@@ -859,7 +851,7 @@ export struct FileShareTarget {
                   .layoutWeight(1)
 
                 SmallDismissButton({
-                  accessibilityLabel: this.strings.close,
+                  accessibilityLabel: Texts.commonClose(this.env.isChinese),
                   darkOverlay: this.darkOverlay,
                   buttonSize: 30,
                   iconSize: 15,
@@ -902,11 +894,11 @@ export struct FileShareTarget {
           Column() {
             LiquidGlassSheetContent({
               title: this.shared.text !== null
-                ? this.strings.textChooseTarget
-                : this.strings.fileSendTo(this.shared.files.length),
+                ? Texts.filesTextChooseTarget(this.env.isChinese)
+                : Texts.filesFileSendTo(this.env.isChinese, String(this.shared.files.length)),
               darkOverlay: false,
               backdrop: this.backdrop,
-              closeAccessibilityText: this.strings.close,
+              closeAccessibilityText: Texts.commonClose(this.env.isChinese),
               onDismiss: () => this.onDismiss(),
               onHaptic: () => this.onHaptic(),
             }) {
@@ -926,6 +918,8 @@ export struct FileShareTarget {
 @ComponentV2
 struct CompactFileTransferRow {
   @Param job: TransferJobSnapshot = EMPTY_TRANSFER_JOB;
+  @Param receivedFile: ReceivedFileItem | null = null;
+  @Event onOpenFile: (file: ReceivedFileItem) => void = () => {};
   @Param isDark: boolean = false;
   @Param primaryInk: string = '#CC1D1D1F';
   @Param secondaryInk: string = '#883C3C43';
@@ -939,11 +933,6 @@ struct CompactFileTransferRow {
 
   @Local private indeterminateShift: boolean = false;
   private env: WindowEnvStore = windowEnv;
-
-  @Computed
-  get strings(): RcStrings {
-    return stringsFor(this.env.effectiveLang);
-  }
 
   @Computed
   get isActive(): boolean {
@@ -998,25 +987,25 @@ struct CompactFileTransferRow {
   @Computed
   get statusText(): string {
     if (this.job.phase === 'Preparing') {
-      return this.strings.filePreparing;
+      return Texts.filesFilePreparing(this.env.isChinese);
     }
     if (this.job.phase === 'Transferring') {
-      return this.job.bytesTotal > 0 ? `${transferProgressPercent(this.job)}%` : this.strings.fileRunning;
+      return this.job.bytesTotal > 0 ? `${transferProgressPercent(this.job)}%` : Texts.filesFileRunning(this.env.isChinese);
     }
     if (this.job.phase === 'Reconnecting') {
-      return this.strings.fileReconnecting;
+      return Texts.filesFileReconnecting(this.env.isChinese);
     }
     if (this.job.phase === 'Completed') {
       if (this.job.direction === 'Receive') {
-        return this.strings.isEn ? 'Received' : '已接收';
+        return !this.env.isChinese ? 'Received' : '已接收';
       }
-      return this.strings.isEn ? 'Sent' : '已发送';
+      return !this.env.isChinese ? 'Sent' : '已发送';
     }
     if (this.job.phase === 'Cancelled') {
-      return this.strings.fileCancelled;
+      return Texts.filesFileCancelled(this.env.isChinese);
     }
     if (this.job.phase === 'Failed') {
-      return this.strings.isEn ? 'Failed' : '失败';
+      return !this.env.isChinese ? 'Failed' : '失败';
     }
     return this.job.phase;
   }
@@ -1032,6 +1021,21 @@ struct CompactFileTransferRow {
       return this.warnTint;
     }
     return this.isDark ? '#99FFFFFF' : '#881D1D1F';
+  }
+
+  @Builder
+  private openAction(label: string, action: () => void): void {
+    Text(label)
+      .fontSize(11)
+      .fontWeight(FontWeight.Medium)
+      .fontColor(this.primaryInk)
+      .maxLines(1)
+      .padding({ left: 4, right: 4, top: 2, bottom: 2 })
+      .borderRadius(6)
+      .onClick(() => {
+        this.onHaptic();
+        action();
+      })
   }
 
   build() {
@@ -1058,7 +1062,7 @@ struct CompactFileTransferRow {
             .backgroundColor(this.dotColor)
             .hitTestBehavior(HitTestMode.None)
 
-          Text(this.job.title.length > 0 ? this.job.title : this.strings.fileSend)
+          Text(this.job.title.length > 0 ? this.job.title : Texts.sessionCcFiles(this.env.isChinese))
             .fontSize(12)
             .fontWeight(FontWeight.Medium)
             .fontColor(this.primaryInk)
@@ -1073,21 +1077,16 @@ struct CompactFileTransferRow {
             .maxLines(1)
 
           if (this.job.direction === 'Receive' && this.job.phase === 'Completed') {
-            Text(this.strings.fileOpenFolder)
-              .fontSize(11)
-              .fontWeight(FontWeight.Medium)
-              .fontColor(this.primaryInk)
-              .maxLines(1)
-              .padding({ left: 4, right: 4, top: 2, bottom: 2 })
-              .borderRadius(6)
-              .onClick(() => {
-                this.onHaptic();
-                this.onOpenDir();
-              })
+            if (this.receivedFile) {
+              this.openAction(this.receivedFile.name.toLowerCase().endsWith('.hap')
+                ? Texts.settingsUpdInstallBtn(this.env.isChinese) : Texts.filesFileOpen(this.env.isChinese),
+                () => this.onOpenFile(this.receivedFile!))
+            }
+            this.openAction(Texts.filesFileOpenDir(this.env.isChinese), () => this.onOpenDir())
           }
 
           if (this.job.canRetry) {
-            Text(this.strings.retry)
+            Text(Texts.commonRetry(this.env.isChinese))
               .fontSize(11)
               .fontWeight(FontWeight.Medium)
               .fontColor(this.primaryInk)
@@ -1112,7 +1111,7 @@ struct CompactFileTransferRow {
             .height(24)
             .borderRadius(12)
             .responseRegion({ x: -6, y: -6, width: 36, height: 36 })
-            .accessibilityText(this.isTerminal ? this.strings.close : this.strings.cancel)
+            .accessibilityText(this.isTerminal ? Texts.commonClose(this.env.isChinese) : Texts.commonCancel(this.env.isChinese))
             .onClick(() => {
               this.onHaptic();
               if (this.isTerminal) {
@@ -1188,8 +1187,7 @@ struct CompactFileTransferRow {
 @ComponentV2
 export struct FilePendingRows {
   @Param devices: DeviceItem[] = [];
-  @Param fileTransfers: TransferJobSnapshot[] = [];
-  @Param receivedTexts: ReceivedTextItem[] = [];
+  @Param rows: FileViewRow[] = [];
   @Param lastReceivedFile: ReceivedFileItem | null = null;
   @Param darkOverlay: boolean = false;
   @Event onPreviewText: (item: ReceivedTextItem) => void = () => {};
@@ -1212,43 +1210,25 @@ export struct FilePendingRows {
   }
 
   @Computed
-  get strings(): RcStrings {
-    return stringsFor(this.env.effectiveLang);
+  get homeRows(): FileViewRow[] {
+    return this.rows.slice(0, 3);
   }
 
   @Computed
   get visibleLastReceivedFile(): ReceivedFileItem | null {
-    if (this.lastReceivedFile === null) {
-      return null;
-    }
-    for (let i = 0; i < this.fileTransfers.length; i++) {
-      const job: TransferJobSnapshot = this.fileTransfers[i];
-      if (job.primarySavedPath !== null && job.primarySavedPath === this.lastReceivedFile.uri) {
-        return null;
-      }
-    }
-    return this.lastReceivedFile;
+    const file = this.lastReceivedFile;
+    return file && this.homeRows.length < 3 && !this.homeRows.some((r: FileViewRow): boolean => r.job?.jobId === file.jobId)
+      ? file : null;
   }
 
   @Computed
-  get hasIncomingRows(): boolean {
-    return this.receivedTexts.length > 0 || this.visibleLastReceivedFile !== null;
-  }
-
-  @Computed
-  get hasAnyRow(): boolean {
-    return this.fileTransfers.length > 0 || this.hasIncomingRows;
+  get transferCount(): number {
+    return this.rows.filter((r: FileViewRow): boolean => !!r.job).length;
   }
 
   @Computed
   get finishedTransferCount(): number {
-    let count: number = 0;
-    for (let i = 0; i < this.fileTransfers.length; i++) {
-      if (!isTransferActive(this.fileTransfers[i].phase)) {
-        count += 1;
-      }
-    }
-    return count;
+    return this.rows.filter((r: FileViewRow): boolean => !!r.job && !isTransferActive(r.job.phase)).length;
   }
 
   @Computed
@@ -1276,254 +1256,241 @@ export struct FilePendingRows {
     return this.palette.isDark ? '#88FFFFFF' : '#883C3C43';
   }
 
-  build() {
-    if (this.hasAnyRow) {
-      Column({ space: 10 }) {
-        if (this.fileTransfers.length > 0) {
-          Column() {
-            if (this.finishedTransferCount >= 2) {
-              Row() {
-                Text(
-                  this.strings.isEn
-                    ? `${this.fileTransfers.length} transfers`
-                    : `${this.fileTransfers.length} 项传输`,
-                )
-                  .fontSize(11)
-                  .fontWeight(FontWeight.Medium)
-                  .fontColor(this.secondaryInk)
-                  .maxLines(1)
-                  .layoutWeight(1)
-
-                Text(this.strings.fileClearFinished)
-                  .fontSize(11)
-                  .fontWeight(FontWeight.Medium)
-                  .fontColor(this.primaryInk)
-                  .maxLines(1)
-                  .borderRadius(6)
-                  .padding({ left: 6, right: 6, top: 2, bottom: 2 })
-                  .onClick(() => {
-                    this.onHaptic();
-                    this.onClearFinishedTransfers();
-                  })
-              }
-              .width('100%')
-              .padding({ left: 12, right: 12, top: 5, bottom: 5 })
-              .alignItems(VerticalAlign.Center)
-
-              Column()
-                .width('100%')
-                .height(0.5)
-                .backgroundColor(this.stripDivider)
-                .hitTestBehavior(HitTestMode.None)
-            }
-
-            Repeat<TransferJobSnapshot>(this.fileTransfers)
-              .each((ri: RepeatItem<TransferJobSnapshot>) => {
-                CompactFileTransferRow({
-                  job: ri.item,
-                  isDark: this.palette.isDark,
-                  primaryInk: this.primaryInk,
-                  secondaryInk: this.secondaryInk,
-                  dividerColor: this.stripDivider,
-                  showDivider: ri.index > 0,
-                  onCancel: () => this.onCancelTransfer(ri.item.jobId),
-                  onRetry: () => this.onRetryTransfer(ri.item.jobId),
-                  onDismiss: () => this.onDismissTransfer(ri.item.jobId),
-                  onOpenDir: () => this.onOpenDir(),
-                  onHaptic: () => this.onHaptic(),
-                })
-              })
-              .key((job: TransferJobSnapshot) => job.jobId)
-          }
-          .width('100%')
-          .borderRadius(13)
-          .clip(true)
-          .backgroundColor(this.stripFill)
-          .border({ width: 0.5, color: this.stripBorder, radius: 13 })
+  @Builder
+  private textRow(item: ReceivedTextItem): void {
+    Column({ space: 10 }) {
+      Row({ space: 12 }) {
+        Column() {
+          LiquidIconTile({
+            darkOverlay: this.darkOverlay,
+            symbol: item.isLink ? LINK_SYMBOL : RcSymbols.CLIPBOARD,
+            tint: this.palette.label,
+            tileSize: 40,
+            cornerRadius: 11,
+          })
         }
+        .onClick(() => {
+          this.onHaptic();
+          this.onPreviewText(item);
+        })
 
-        if (this.hasIncomingRows) {
-          Column({ space: 7 }) {
-            Text(this.strings.fileIncomingSection)
-              .fontSize(12.5)
-              .fontWeight(FontWeight.Medium)
-              .fontColor(this.palette.label2)
-              .letterSpacing(0.1)
-              .width('100%')
-              .padding({ left: 14, right: 14 })
+        Column({ space: 2 }) {
+          Text(Texts.filesTextFrom(this.env.isChinese, resolvePeerName(this.devices, item.peer)))
+            .fontSize(14.5)
+            .fontWeight(600)
+            .fontColor(this.palette.label)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+          Text(item.text)
+            .fontSize(13.5)
+            .fontColor(this.palette.label2)
+            .lineHeight(18.5)
+            .maxLines(2)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+          Text(Texts.filesTextTapToPreview(this.env.isChinese))
+            .fontSize(11.5)
+            .fontColor(this.palette.label3)
+        }
+        .alignItems(HorizontalAlign.Start)
+        .layoutWeight(1)
+        .onClick(() => {
+          this.onHaptic();
+          this.onPreviewText(item);
+        })
 
-            LiquidGlassGroup({ cornerRadius: 22, darkOverlay: this.darkOverlay }) {
-              Column() {
-                ForEach(this.receivedTexts, (item: ReceivedTextItem, idx: number) => {
-                  Column() {
-                    if (idx > 0) {
-                      HairlineDivider({ insetStart: 66, darkOverlay: this.darkOverlay })
-                    }
-                    Column({ space: 10 }) {
-                      Row({ space: 12 }) {
-                        Column() {
-                          LiquidIconTile({
-                            darkOverlay: this.darkOverlay,
-                            symbol: item.isLink ? LINK_SYMBOL : RcSymbols.CLIPBOARD,
-                            tint: this.palette.label,
-                            tileSize: 40,
-                            cornerRadius: 11,
-                          })
-                        }
-                        .onClick(() => {
-                          this.onHaptic();
-                          this.onPreviewText(item);
-                        })
+        SmallDismissButton({
+          accessibilityLabel: Texts.commonClose(this.env.isChinese),
+          darkOverlay: this.darkOverlay,
+          onDismiss: () => this.onDismissText(item),
+          onHaptic: () => this.onHaptic(),
+        })
+      }
+      .width('100%')
+      .alignItems(VerticalAlign.Top)
 
-                        Column({ space: 2 }) {
-                          Text(this.strings.textFrom(resolvePeerName(this.devices, item.peer)))
-                            .fontSize(14.5)
-                            .fontWeight(600)
-                            .fontColor(this.palette.label)
-                            .maxLines(1)
-                            .textOverflow({ overflow: TextOverflow.Ellipsis })
-                          Text(item.text)
-                            .fontSize(13.5)
-                            .fontColor(this.palette.label2)
-                            .lineHeight(18.5)
-                            .maxLines(2)
-                            .textOverflow({ overflow: TextOverflow.Ellipsis })
-                          Text(this.strings.textTapToPreview)
-                            .fontSize(11.5)
-                            .fontColor(this.palette.label3)
-                        }
-                        .alignItems(HorizontalAlign.Start)
-                        .layoutWeight(1)
-                        .onClick(() => {
-                          this.onHaptic();
-                          this.onPreviewText(item);
-                        })
-
-                        SmallDismissButton({
-                          accessibilityLabel: this.strings.close,
-                          darkOverlay: this.darkOverlay,
-                          onDismiss: () => this.onDismissText(item),
-                          onHaptic: () => this.onHaptic(),
-                        })
-                      }
-                      .width('100%')
-                      .alignItems(VerticalAlign.Top)
-
-                      Row({ space: 8 }) {
-                        if (item.isLink) {
-                          LiquidRowPillButton({
-                            text: this.strings.textOpenLink,
-                            primary: true,
-                            darkOverlay: this.darkOverlay,
-                            onAction: () => this.onUseText(item, true),
-                            onHaptic: () => this.onHaptic(),
-                          })
-                          LiquidRowPillButton({
-                            text: this.strings.copyBtn,
-                            primary: false,
-                            darkOverlay: this.darkOverlay,
-                            onAction: () => this.onUseText(item, false),
-                            onHaptic: () => this.onHaptic(),
-                          })
-                        } else {
-                          LiquidRowPillButton({
-                            text: this.strings.copyBtn,
-                            primary: true,
-                            darkOverlay: this.darkOverlay,
-                            onAction: () => this.onUseText(item, false),
-                            onHaptic: () => this.onHaptic(),
-                          })
-                        }
-                      }
-                      .width('100%')
-                      .padding({ left: 52 })
-                    }
-                    .width('100%')
-                    .padding({ left: 14, right: 12, top: 12, bottom: 12 })
-                  }
-                  .width('100%')
-                }, (item: ReceivedTextItem) => item.id)
-
-                if (this.visibleLastReceivedFile !== null) {
-                  Column() {
-                    if (this.receivedTexts.length > 0) {
-                      HairlineDivider({ insetStart: 66, darkOverlay: this.darkOverlay })
-                    }
-                    Column({ space: 10 }) {
-                      Row({ space: 12 }) {
-                        LiquidIconTile({
-                          darkOverlay: this.darkOverlay,
-                          symbol: RcSymbols.FILE,
-                          tint: this.palette.label,
-                          tileSize: 40,
-                          cornerRadius: 11,
-                        })
-
-                        Column({ space: 2 }) {
-                          Text(this.strings.fileComplete)
-                            .fontSize(12)
-                            .fontColor(this.palette.label2)
-                            .maxLines(1)
-                            .textOverflow({ overflow: TextOverflow.Ellipsis })
-                          Text(this.strings.fileReceived(this.visibleLastReceivedFile.name))
-                            .fontSize(14.5)
-                            .fontWeight(600)
-                            .fontColor(this.palette.label)
-                            .maxLines(2)
-                            .textOverflow({ overflow: TextOverflow.Ellipsis })
-                        }
-                        .alignItems(HorizontalAlign.Start)
-                        .layoutWeight(1)
-
-                        SmallDismissButton({
-                          accessibilityLabel: this.strings.close,
-                          darkOverlay: this.darkOverlay,
-                          onDismiss: () => this.onDismissLastFile(),
-                          onHaptic: () => this.onHaptic(),
-                        })
-                      }
-                      .width('100%')
-                      .alignItems(VerticalAlign.Top)
-
-                      Row({ space: 8 }) {
-                        LiquidRowPillButton({
-                          text: this.visibleLastReceivedFile.name.toLowerCase().endsWith('.hap')
-                            ? this.strings.fileInstall
-                            : this.strings.fileOpen,
-                          primary: true,
-                          darkOverlay: this.darkOverlay,
-                          onAction: () => {
-                            if (this.visibleLastReceivedFile !== null) {
-                              this.onOpenFile(this.visibleLastReceivedFile);
-                            }
-                          },
-                          onHaptic: () => this.onHaptic(),
-                        })
-                        LiquidRowPillButton({
-                          text: this.strings.fileOpenFolder,
-                          primary: false,
-                          darkOverlay: this.darkOverlay,
-                          onAction: () => this.onOpenDir(),
-                          onHaptic: () => this.onHaptic(),
-                        })
-                      }
-                      .width('100%')
-                      .padding({ left: 52 })
-                    }
-                    .width('100%')
-                    .padding({ left: 14, right: 12, top: 12, bottom: 12 })
-                  }
-                  .width('100%')
-                }
-              }
-              .width('100%')
-            }
-          }
-          .width('100%')
+      Row({ space: 8 }) {
+        if (item.isLink) {
+          LiquidRowPillButton({
+            text: Texts.filesTextOpenLink(this.env.isChinese),
+            primary: true,
+            darkOverlay: this.darkOverlay,
+            onAction: () => this.onUseText(item, true),
+            onHaptic: () => this.onHaptic(),
+          })
+          LiquidRowPillButton({
+            text: Texts.settingsCopyBtn(this.env.isChinese),
+            primary: false,
+            darkOverlay: this.darkOverlay,
+            onAction: () => this.onUseText(item, false),
+            onHaptic: () => this.onHaptic(),
+          })
+        } else {
+          LiquidRowPillButton({
+            text: Texts.settingsCopyBtn(this.env.isChinese),
+            primary: true,
+            darkOverlay: this.darkOverlay,
+            onAction: () => this.onUseText(item, false),
+            onHaptic: () => this.onHaptic(),
+          })
         }
       }
       .width('100%')
+      .padding({ left: 52 })
     }
+    .width('100%')
+    .padding({ left: 14, right: 12, top: 12, bottom: 12 })
+  }
+
+  @Builder
+  private receiptRow(file: ReceivedFileItem): void {
+    Column({ space: 10 }) {
+      Row({ space: 12 }) {
+        LiquidIconTile({
+          darkOverlay: this.darkOverlay,
+          symbol: RcSymbols.FILE,
+          tint: this.palette.label,
+          tileSize: 40,
+          cornerRadius: 11,
+        })
+
+        Column({ space: 2 }) {
+          Text(Texts.filesFileComplete(this.env.isChinese))
+            .fontSize(12)
+            .fontColor(this.palette.label2)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+          Text(Texts.filesFileReceived(this.env.isChinese, file.name))
+            .fontSize(14.5)
+            .fontWeight(600)
+            .fontColor(this.palette.label)
+            .maxLines(2)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+        }
+        .alignItems(HorizontalAlign.Start)
+        .layoutWeight(1)
+
+        SmallDismissButton({
+          accessibilityLabel: Texts.commonClose(this.env.isChinese),
+          darkOverlay: this.darkOverlay,
+          onDismiss: () => this.onDismissLastFile(),
+          onHaptic: () => this.onHaptic(),
+        })
+      }
+      .width('100%')
+      .alignItems(VerticalAlign.Top)
+
+      Row({ space: 8 }) {
+        LiquidRowPillButton({
+          text: file.name.toLowerCase().endsWith('.hap')
+            ? Texts.settingsUpdInstallBtn(this.env.isChinese)
+            : Texts.filesFileOpen(this.env.isChinese),
+          primary: true,
+          darkOverlay: this.darkOverlay,
+          onAction: () => this.onOpenFile(file),
+          onHaptic: () => this.onHaptic(),
+        })
+        LiquidRowPillButton({
+          text: Texts.filesFileOpenDir(this.env.isChinese),
+          primary: false,
+          darkOverlay: this.darkOverlay,
+          onAction: () => this.onOpenDir(),
+          onHaptic: () => this.onHaptic(),
+        })
+      }
+      .width('100%')
+      .padding({ left: 52 })
+    }
+    .width('100%')
+    .padding({ left: 14, right: 12, top: 12, bottom: 12 })
+  }
+
+  build() {
+    Column({ space: 7 }) {
+      if (!this.homeRows.some((r: FileViewRow): boolean => !!r.job)) {
+        Text(Texts.filesFileIncomingSection(this.env.isChinese))
+          .fontSize(12.5)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(this.palette.label2)
+          .letterSpacing(0.1)
+          .width('100%')
+          .padding({ left: 14, right: 14 })
+      }
+      Column() {
+        if (this.finishedTransferCount >= 2) {
+          Row() {
+            Text(
+              !this.env.isChinese
+                ? `${this.transferCount} transfers`
+                : `${this.transferCount} 项传输`,
+            )
+              .fontSize(11)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(this.secondaryInk)
+              .maxLines(1)
+              .layoutWeight(1)
+
+            Text(Texts.kbmPickerClear(this.env.isChinese))
+              .fontSize(11)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(this.primaryInk)
+              .maxLines(1)
+              .borderRadius(6)
+              .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+              .onClick(() => {
+                this.onHaptic();
+                this.onClearFinishedTransfers();
+              })
+          }
+          .width('100%')
+          .padding({ left: 12, right: 12, top: 5, bottom: 5 })
+          .alignItems(VerticalAlign.Center)
+
+          Column()
+            .width('100%')
+            .height(0.5)
+            .backgroundColor(this.stripDivider)
+            .hitTestBehavior(HitTestMode.None)
+        }
+        Repeat<FileViewRow>(this.homeRows)
+          .each((ri: RepeatItem<FileViewRow>) => {
+            if (ri.item.job) {
+              CompactFileTransferRow({
+                job: ri.item.job,
+                receivedFile: this.lastReceivedFile?.jobId === ri.item.job.jobId ? this.lastReceivedFile : null,
+                onOpenFile: (file: ReceivedFileItem) => this.onOpenFile(file),
+                isDark: this.palette.isDark,
+                primaryInk: this.primaryInk,
+                secondaryInk: this.secondaryInk,
+                dividerColor: this.stripDivider,
+                showDivider: ri.index > 0,
+                onCancel: () => this.onCancelTransfer(ri.item.job!.jobId),
+                onRetry: () => this.onRetryTransfer(ri.item.job!.jobId),
+                onDismiss: () => this.onDismissTransfer(ri.item.job!.jobId),
+                onOpenDir: () => this.onOpenDir(),
+                onHaptic: () => this.onHaptic(),
+              })
+            } else if (ri.item.text) {
+              if (ri.index > 0) {
+                HairlineDivider({ insetStart: 66, darkOverlay: this.darkOverlay })
+              }
+              this.textRow(ri.item.text)
+            }
+          })
+          .key((r: FileViewRow) => r.key)
+        if (this.visibleLastReceivedFile !== null) {
+          if (this.homeRows.length > 0) {
+            HairlineDivider({ insetStart: 66, darkOverlay: this.darkOverlay })
+          }
+          this.receiptRow(this.visibleLastReceivedFile)
+        }
+      }
+      .width('100%')
+      .borderRadius(13)
+      .clip(true)
+      .backgroundColor(this.stripFill)
+      .border({ width: 0.5, color: this.stripBorder, radius: 13 })
+    }
+    .width('100%')
   }
 }
 
@@ -1544,11 +1511,6 @@ export struct IncomingTextBanner {
     return this.darkOverlay ? DarkRcPalette : getRcPalette(this.env.isDark);
   }
 
-  @Computed
-  get strings(): RcStrings {
-    return stringsFor(this.env.effectiveLang);
-  }
-
   build() {
     if (this.item !== null) {
       Row({ space: 10 }) {
@@ -1561,7 +1523,7 @@ export struct IncomingTextBanner {
         })
 
         Column({ space: 1 }) {
-          Text(this.strings.textFrom(resolvePeerName(this.devices, this.item.peer)))
+          Text(Texts.filesTextFrom(this.env.isChinese, resolvePeerName(this.devices, this.item.peer)))
             .fontSize(13)
             .fontWeight(600)
             .fontColor(this.palette.label)
@@ -1578,7 +1540,7 @@ export struct IncomingTextBanner {
         .layoutWeight(1)
 
         LiquidRowPillButton({
-          text: this.item.isLink ? this.strings.textOpenLink : this.strings.copyBtn,
+          text: this.item.isLink ? Texts.filesTextOpenLink(this.env.isChinese) : Texts.settingsCopyBtn(this.env.isChinese),
           primary: true,
           darkOverlay: this.darkOverlay,
           onAction: () => {
@@ -1590,7 +1552,7 @@ export struct IncomingTextBanner {
         })
 
         SmallDismissButton({
-          accessibilityLabel: this.strings.close,
+          accessibilityLabel: Texts.commonClose(this.env.isChinese),
           darkOverlay: this.darkOverlay,
           onDismiss: () => {
             if (this.item !== null) {

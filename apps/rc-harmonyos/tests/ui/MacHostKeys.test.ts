@@ -18,13 +18,10 @@ import {
 import {
   ALL_MORPH_KEYS,
   DEFAULT_MORPH_KEY_IDS,
-  KeyBarModState,
-  MODIFIER_LOCK_WINDOW_MS,
-  ModifierStateMachine,
   Scan,
   makeMorphShortcut,
-} from '../../entry/src/main/ets/v2/ui/RemoteKeyboardLogic';
-import type { MorphShortcutDef, PcKeyDef } from '../../entry/src/main/ets/v2/ui/RemoteKeyboardLogic';
+} from '../../entry/src/main/ets/v2/ui/KeyboardCatalog';
+import type { MorphShortcutDef, PcKeyDef } from '../../entry/src/main/ets/v2/ui/KeyboardCatalog';
 import type { MacModifierSymbol } from '../../entry/src/main/ets/v2/ui/MacHostKeys';
 
 function mac(id: string): MorphShortcutDef {
@@ -188,96 +185,4 @@ test('ui/MacHostKeysTest.macOrderKeepsOnlyMacIds', () => {
   assert.deepEqual(parseMacMorphOrder('copy, mac_paste,mac_mission,mac_paste'), ['mac_paste', 'mac_mission']);
   const custom = makeMorphShortcut('custom_7', '⌘K', '⌘K', { mods: [Scan.CTRL], scan: 0x25, isCustom: true });
   assert.deepEqual(parseMacMorphOrder('custom_7,mac_copy', [custom]), ['custom_7', 'mac_copy']);
-});
-
-test('ui/MacHostKeysTest.macControlIsAPlainStickyModifier', () => {
-  let nowMs = 1_000;
-  const states: Map<number, KeyBarModState> = new Map<number, KeyBarModState>();
-  const events: string[] = [];
-  const sm = new ModifierStateMachine({
-    states,
-    onSendKey: (scan: number, down: boolean): void => {
-      events.push(`key(${scan},${down ? 'D' : 'U'})`);
-    },
-    onTapKey: (scan: number): void => {
-      events.push(`tap(${scan})`);
-    },
-    macHost: (): boolean => true,
-    clockMs: (): number => nowMs,
-  });
-
-  // Tap ⌃ (Win scan): armed, no Start-menu tap, then ⌃↑ goes out as one chord.
-  sm.onModifierDown(Scan.WIN);
-  nowMs += 40;
-  sm.onModifierUp(Scan.WIN);
-  assert.equal(states.get(Scan.WIN), KeyBarModState.Armed);
-  assert.equal(events.length, 0);
-  sm.fireKey(Scan.UP);
-  assert.deepEqual(events, [`key(${Scan.WIN},D)`, `tap(${Scan.UP})`, `key(${Scan.WIN},U)`]);
-  assert.equal(states.get(Scan.WIN), KeyBarModState.Off);
-
-  // Tap twice after > 380ms: cancels with zero packets.
-  events.length = 0;
-  sm.onModifierDown(Scan.WIN);
-  nowMs += 40;
-  sm.onModifierUp(Scan.WIN);
-  nowMs += MODIFIER_LOCK_WINDOW_MS + 50;
-  sm.onModifierDown(Scan.WIN);
-  nowMs += 40;
-  sm.onModifierUp(Scan.WIN);
-  assert.equal(states.get(Scan.WIN), KeyBarModState.Off);
-  assert.equal(events.length, 0);
-
-  // Double-tap within 380ms locks and holds it down until the next tap.
-  sm.onModifierDown(Scan.WIN);
-  nowMs += 40;
-  sm.onModifierUp(Scan.WIN);
-  nowMs += 120;
-  sm.onModifierDown(Scan.WIN);
-  nowMs += 40;
-  sm.onModifierUp(Scan.WIN);
-  assert.equal(states.get(Scan.WIN), KeyBarModState.Locked);
-  assert.deepEqual(events, [`key(${Scan.WIN},D)`]);
-  nowMs += 100;
-  sm.onModifierDown(Scan.WIN);
-  nowMs += 40;
-  sm.onModifierUp(Scan.WIN);
-  assert.equal(states.get(Scan.WIN), KeyBarModState.Off);
-  assert.deepEqual(events, [`key(${Scan.WIN},D)`, `key(${Scan.WIN},U)`]);
-
-  // Right ⌘ (0xE01D) is its own sticky modifier.
-  events.length = 0;
-  sm.onModifierDown(MacScan.RIGHT_COMMAND);
-  nowMs += 40;
-  sm.onModifierUp(MacScan.RIGHT_COMMAND);
-  sm.fireKey(0x2E);
-  assert.deepEqual(events, [`key(${0xE01D},D)`, `tap(${0x2E})`, `key(${0xE01D},U)`]);
-});
-
-test('ui/MacHostKeysTest.pcHostKeepsTheWindowsStartKeyRules', () => {
-  let macHost = false;
-  const states: Map<number, KeyBarModState> = new Map<number, KeyBarModState>();
-  const events: string[] = [];
-  const sm = new ModifierStateMachine({
-    states,
-    onSendKey: (scan: number, down: boolean): void => {
-      events.push(`key(${scan},${down ? 'D' : 'U'})`);
-    },
-    onTapKey: (scan: number): void => {
-      events.push(`tap(${scan})`);
-    },
-    macHost: (): boolean => macHost,
-  });
-  sm.onModifierDown(Scan.WIN);
-  sm.onModifierUp(Scan.WIN);
-  assert.deepEqual(events, [`tap(${Scan.WIN})`]);
-  assert.equal(sm.hasActiveModifier(), false);
-
-  // The flag is read live: the same machine follows the host once it says it is a Mac.
-  macHost = true;
-  events.length = 0;
-  sm.onModifierDown(Scan.WIN);
-  sm.onModifierUp(Scan.WIN);
-  assert.equal(states.get(Scan.WIN), KeyBarModState.Armed);
-  assert.equal(events.length, 0);
 });

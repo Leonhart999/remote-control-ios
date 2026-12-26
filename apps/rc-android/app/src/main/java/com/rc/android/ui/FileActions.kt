@@ -111,7 +111,7 @@ internal fun BoxScope.SendTextDialog(
     onDismiss: () -> Unit,
 ) {
     val c = RcThemeColors.current
-    val s = RcL10n.current
+    val zh = LocalUiChinese.current
     val open = targetName != null
     var displayName by remember { mutableStateOf("") }
     if (targetName != null) {
@@ -185,7 +185,7 @@ internal fun BoxScope.SendTextDialog(
             .padding(horizontal = 12.dp, vertical = 14.dp),
     ) {
         LiquidGlassSheetContent(
-            title = s.textSendTo(displayName),
+            title = MobileUiStrings.filesTextSendTo(zh, displayName),
             onDismiss = closeSheet,
             backdrop = backdrop,
         ) {
@@ -213,7 +213,7 @@ internal fun BoxScope.SendTextDialog(
             ) {
                 if (draft.isEmpty()) {
                     Text(
-                        text = s.textInputPlaceholder,
+                        text = MobileUiStrings.filesTextInputPlaceholder(zh),
                         color = c.label3,
                         fontSize = 15.sp,
                         lineHeight = 21.sp,
@@ -239,7 +239,7 @@ internal fun BoxScope.SendTextDialog(
 
             if (invalid) {
                 Text(
-                    text = s.textInvalid,
+                    text = MobileUiStrings.filesTextInvalid(zh),
                     color = c.redText,
                     fontSize = 12.5.sp,
                     modifier = Modifier.padding(horizontal = 4.dp),
@@ -251,13 +251,13 @@ internal fun BoxScope.SendTextDialog(
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 LiquidSheetButton(
-                    text = s.cancel,
+                    text = MobileUiStrings.commonCancel(zh),
                     onClick = closeSheet,
                     primary = false,
                     modifier = Modifier.weight(1f),
                 )
                 LiquidSheetButton(
-                    text = s.textSend,
+                    text = MobileUiStrings.filesTextSend(zh),
                     onClick = {
                         if (onSend(draft)) {
                             keyboard?.hide()
@@ -283,7 +283,7 @@ internal fun BoxScope.TextPreviewSheet(
     onDismiss: () -> Unit,
 ) {
     val c = RcThemeColors.current
-    val s = RcL10n.current
+    val zh = LocalUiChinese.current
     val palette = if (darkOverlay) DarkRcPalette else c
     val open = item != null
     var lastItem by remember { mutableStateOf<ReceivedText?>(null) }
@@ -361,7 +361,7 @@ internal fun BoxScope.TextPreviewSheet(
                         )
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = s.textFrom(name),
+                                text = MobileUiStrings.filesTextFrom(zh, name),
                                 color = palette.label,
                                 fontSize = 16.5.sp,
                                 fontWeight = FontWeight.Bold,
@@ -370,7 +370,7 @@ internal fun BoxScope.TextPreviewSheet(
                                 overflow = TextOverflow.Ellipsis,
                             )
                             Text(
-                                text = s.textPreviewTitle,
+                                text = MobileUiStrings.filesTextPreviewTitle(zh),
                                 color = palette.label2,
                                 fontSize = 12.sp,
                                 maxLines = 1,
@@ -387,7 +387,7 @@ internal fun BoxScope.TextPreviewSheet(
                         ) {
                             Icon(
                                 imageVector = Icons.Rounded.Close,
-                                contentDescription = s.close,
+                                contentDescription = MobileUiStrings.commonClose(zh),
                                 tint = palette.label2,
                                 modifier = Modifier.size(15.dp),
                             )
@@ -422,14 +422,14 @@ internal fun BoxScope.TextPreviewSheet(
                     ) {
                         if (current.isLink) {
                             LiquidSheetButton(
-                                text = s.copyBtn,
+                                text = MobileUiStrings.settingsCopyBtn(zh),
                                 onClick = { onCopy(current) },
                                 primary = false,
                                 darkOverlay = darkOverlay,
                                 modifier = Modifier.weight(1f),
                             )
                             LiquidSheetButton(
-                                text = s.textOpenLink,
+                                text = MobileUiStrings.filesTextOpenLink(zh),
                                 onClick = { onOpenLink(current) },
                                 primary = true,
                                 darkOverlay = darkOverlay,
@@ -437,14 +437,14 @@ internal fun BoxScope.TextPreviewSheet(
                             )
                         } else {
                             LiquidSheetButton(
-                                text = s.close,
+                                text = MobileUiStrings.commonClose(zh),
                                 onClick = onDismiss,
                                 primary = false,
                                 darkOverlay = darkOverlay,
                                 modifier = Modifier.weight(1f),
                             )
                             LiquidSheetButton(
-                                text = s.copyBtn,
+                                text = MobileUiStrings.settingsCopyBtn(zh),
                                 onClick = { onCopy(current) },
                                 primary = true,
                                 darkOverlay = darkOverlay,
@@ -460,7 +460,7 @@ internal fun BoxScope.TextPreviewSheet(
 
 internal fun openTransferDirectory(
     ctx: Context,
-    s: RcStrings,
+    zh: Boolean,
     onError: (String) -> Unit,
 ) {
     runCatching {
@@ -501,7 +501,7 @@ internal fun openTransferDirectory(
             // Try next fallback.
         }
     }
-    onError(s.fileOpenDirFailed)
+    onError(MobileUiStrings.filesFileOpenDirFailed(zh))
 }
 
 @Composable
@@ -516,7 +516,7 @@ internal fun HubFileTransferStrip(
 ) {
     if (transfers.isEmpty()) return
     val c = RcThemeColors.current
-    val s = RcL10n.current
+    val zh = LocalUiChinese.current
     val shape = RoundedCornerShape(13.dp)
     val bgColor = if (c.isDark) Color(0x0DFFFFFF) else Color(0x6BFFFFFF)
     val borderColor = if (c.isDark) Color(0x1AFFFFFF) else Color(0x14000000)
@@ -541,14 +541,14 @@ internal fun HubFileTransferStrip(
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
                 Text(
-                    text = if (s.isEn) "${transfers.size} transfers" else "${transfers.size} 项传输",
+                    text = if (!zh) "${transfers.size} transfers" else "${transfers.size} 项传输",
                     color = secondaryInk,
                     fontSize = 11.sp,
                     fontWeight = FontWeight.Medium,
                     maxLines = 1,
                 )
                 Text(
-                    text = if (s.isEn) "Clear" else "清空",
+                    text = MobileUiStrings.kbmPickerClear(zh),
                     color = primaryInk,
                     fontSize = 11.sp,
                     fontWeight = FontWeight.Medium,
@@ -602,20 +602,21 @@ private fun CompactFileTransferRow(
     onDismiss: () -> Unit,
     onOpenDir: (() -> Unit)? = null,
 ) {
-    val s = RcL10n.current
+    val zh = LocalUiChinese.current
     val pct = (job.progressFraction * 100f).toInt().coerceIn(0, 100)
     val statusText = when (job.phase) {
-        "Preparing" -> s.filePreparing
-        "Transferring" -> if (job.bytesTotal > 0L) "$pct%" else s.fileRunning
-        "Reconnecting" -> s.fileReconnecting
+        "Preparing" -> MobileUiStrings.filesFilePreparing(zh)
+        "Transferring" -> if (job.bytesTotal > 0L) "$pct%" else MobileUiStrings.filesFileRunning(zh)
+        "Reconnecting" -> MobileUiStrings.filesFileReconnecting(zh)
+        "Received" -> if (zh) "已接收" else "Received"
         "Completed" -> when {
-            job.isReceive && s.isEn -> "Received"
+            job.isReceive && !zh -> "Received"
             job.isReceive -> "已接收"
-            s.isEn -> "Sent"
+            !zh -> "Sent"
             else -> "已发送"
         }
-        "Cancelled" -> s.fileCancelled
-        "Failed" -> if (s.isEn) "Failed" else "失败"
+        "Cancelled" -> MobileUiStrings.filesFileCancelled(zh)
+        "Failed" -> MobileUiStrings.filesFailed(zh)
         else -> job.phase
     }
     val greenDot = if (isDark) Color(0xBF30D158) else Color(0xBF248A3D)
@@ -650,7 +651,7 @@ private fun CompactFileTransferRow(
                     .background(dotColor),
             )
             Text(
-                text = job.title.ifBlank { s.fileSend },
+                text = job.title.ifBlank { MobileUiStrings.sessionCcFiles(zh) },
                 color = primaryInk,
                 fontSize = 12.sp,
                 fontWeight = FontWeight.Medium,
@@ -670,7 +671,7 @@ private fun CompactFileTransferRow(
             )
             if (job.isReceive && job.phase == "Completed" && onOpenDir != null) {
                 Text(
-                    text = s.fileOpenDir,
+                    text = MobileUiStrings.filesFileOpenDir(zh),
                     color = primaryInk,
                     fontSize = 11.sp,
                     fontWeight = FontWeight.Medium,
@@ -683,7 +684,7 @@ private fun CompactFileTransferRow(
             }
             if (job.canRetry) {
                 Text(
-                    text = s.fileRetry,
+                    text = MobileUiStrings.commonRetry(zh),
                     color = primaryInk,
                     fontSize = 11.sp,
                     fontWeight = FontWeight.Medium,
@@ -707,7 +708,7 @@ private fun CompactFileTransferRow(
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.Close,
-                        contentDescription = if (job.isTerminal) s.close else s.cancel,
+                        contentDescription = if (job.isTerminal) MobileUiStrings.commonClose(zh) else MobileUiStrings.commonCancel(zh),
                         tint = secondaryInk,
                         modifier = Modifier.size(13.dp),
                     )
@@ -755,7 +756,7 @@ internal fun BoxScope.FileShareTarget(
     backdrop: GlassBackdrop? = null,
 ) {
     val c = RcThemeColors.current
-    val s = RcL10n.current
+    val zh = LocalUiChinese.current
     val ctx = LocalContext.current
     val palette = if (darkOverlay) DarkRcPalette else c
     val shared = vm.sharedItems.collectAsState().value
@@ -831,7 +832,7 @@ internal fun BoxScope.FileShareTarget(
 
                     if (computers.isNotEmpty()) {
                         Text(
-                            text = s.fileChooseDeviceHint,
+                            text = MobileUiStrings.filesFileChooseDeviceHint(zh),
                             color = palette.label2,
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Medium,
@@ -849,7 +850,7 @@ internal fun BoxScope.FileShareTarget(
                             ) {
                                 when {
                                     ui.initError != null -> Text(
-                                        text = s.initFailedPrefix + ui.initError,
+                                        text = MobileUiStrings.devicesInitFailedPrefix(zh) + ui.initError,
                                         color = palette.redText,
                                         fontSize = 13.sp,
                                     )
@@ -860,13 +861,13 @@ internal fun BoxScope.FileShareTarget(
                                         StatusDot(color = palette.label2, breathing = true, size = 7.dp)
                                         Spacer(Modifier.width(10.dp))
                                         Text(
-                                            text = s.scanningLanEmpty,
+                                            text = MobileUiStrings.devicesScanningLanEmpty(zh),
                                             color = palette.label2,
                                             fontSize = 13.5.sp,
                                         )
                                     }
                                     else -> Text(
-                                        text = s.fileOffline,
+                                        text = MobileUiStrings.filesFileOffline(zh),
                                         color = palette.label2,
                                         fontSize = 13.5.sp,
                                     )
@@ -939,14 +940,14 @@ internal fun BoxScope.FileShareTarget(
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         LiquidSheetButton(
-                            text = s.cancel,
+                            text = MobileUiStrings.commonCancel(zh),
                             onClick = dismiss,
                             primary = false,
                             darkOverlay = darkOverlay,
                             modifier = Modifier.weight(1f),
                         )
                         LiquidSheetButton(
-                            text = s.fileRefresh,
+                            text = MobileUiStrings.filesFileRefresh(zh),
                             onClick = {
                                 scanning = true
                                 vm.triggerScan(ctx)
@@ -981,7 +982,7 @@ internal fun BoxScope.FileShareTarget(
                 .padding(horizontal = 18.dp, vertical = 14.dp),
         ) {
             val current = shared ?: return@AnimatedVisibility
-            val title = if (current.text != null) s.textChooseTarget else s.fileSendTo(current.files.size)
+            val title = if (current.text != null) MobileUiStrings.filesTextChooseTarget(zh) else MobileUiStrings.filesFileSendTo(zh, current.files.size.toString())
             GlassModalSurface(
                 cornerRadius = 24.dp,
                 darkOverlay = darkOverlay,
@@ -1025,7 +1026,7 @@ internal fun BoxScope.FileShareTarget(
                         ) {
                             Icon(
                                 imageVector = Icons.Rounded.Close,
-                                contentDescription = s.close,
+                                contentDescription = MobileUiStrings.commonClose(zh),
                                 tint = palette.label2,
                                 modifier = Modifier.size(15.dp),
                             )
@@ -1056,7 +1057,7 @@ internal fun BoxScope.FileShareTarget(
                 .padding(horizontal = 12.dp, vertical = 14.dp),
         ) {
             val current = shared ?: return@AnimatedVisibility
-            val title = if (current.text != null) s.textChooseTarget else s.fileSendTo(current.files.size)
+            val title = if (current.text != null) MobileUiStrings.filesTextChooseTarget(zh) else MobileUiStrings.filesFileSendTo(zh, current.files.size.toString())
             LiquidGlassSheetContent(
                 title = title,
                 onDismiss = dismiss,
@@ -1072,16 +1073,12 @@ internal fun BoxScope.FileShareTarget(
 @Composable
 internal fun FilePendingRows(devices: List<DeviceItem>) {
     val vm = viewModel<RcViewModel>()
-    val transfers by RcViewModel.fileTransfers.collectAsState()
-    val dismissedIds by RcViewModel.dismissedFileTransferIds.collectAsState()
-    val visibleTransfers = remember(transfers, dismissedIds) {
-        transfers.filter { it.isActive || it.jobId !in dismissedIds }
-    }
+    val visibleTransfers by RcViewModel.visibleFileTransfers.collectAsState()
     val recent by vm.lastReceivedFile.collectAsState()
-    val texts by RcViewModel.receivedTexts.collectAsState()
+    val texts by RcViewModel.visibleFileTexts.collectAsState()
     val ctx = LocalContext.current
     val c = RcThemeColors.current
-    val s = RcL10n.current
+    val zh = LocalUiChinese.current
 
     val hasTextsOrRecent = texts.isNotEmpty() || recent != null
     if (!hasTextsOrRecent && visibleTransfers.isEmpty()) return
@@ -1097,7 +1094,7 @@ internal fun FilePendingRows(devices: List<DeviceItem>) {
                 onRetry = { vm.retryFileTransfer(it) },
                 onDismiss = { vm.dismissFileTransfer(it) },
                 onClearFinished = { vm.clearFinishedFileTransfers() },
-                onOpenDir = { openTransferDirectory(ctx, s) { vm.showToast(it) } },
+                onOpenDir = { openTransferDirectory(ctx, zh) { vm.showToast(it) } },
             )
         }
 
@@ -1108,7 +1105,7 @@ internal fun FilePendingRows(devices: List<DeviceItem>) {
                 verticalArrangement = Arrangement.spacedBy(7.dp),
             ) {
                 Text(
-                    text = s.fileIncomingSection,
+                    text = MobileUiStrings.filesFileIncomingSection(zh),
                     color = c.label2,
                     fontSize = 12.5.sp,
                     fontWeight = FontWeight.Medium,
@@ -1153,7 +1150,7 @@ internal fun FilePendingRows(devices: List<DeviceItem>) {
                                     verticalArrangement = Arrangement.spacedBy(2.dp),
                                 ) {
                                     Text(
-                                        text = s.textFrom(name),
+                                        text = MobileUiStrings.filesTextFrom(zh, name),
                                         color = c.label,
                                         fontSize = 14.5.sp,
                                         fontWeight = FontWeight.SemiBold,
@@ -1169,13 +1166,13 @@ internal fun FilePendingRows(devices: List<DeviceItem>) {
                                         overflow = TextOverflow.Ellipsis,
                                     )
                                     Text(
-                                        text = s.textTapToPreview,
+                                        text = MobileUiStrings.filesTextTapToPreview(zh),
                                         color = c.label3,
                                         fontSize = 11.5.sp,
                                     )
                                 }
                                 SmallDismissButton(
-                                    contentDescription = s.close,
+                                    contentDescription = MobileUiStrings.commonClose(zh),
                                     onClick = { vm.dismissText(ctx, item) },
                                 )
                             }
@@ -1187,18 +1184,18 @@ internal fun FilePendingRows(devices: List<DeviceItem>) {
                             ) {
                                 if (item.isLink) {
                                     LiquidRowPillButton(
-                                        text = s.textOpenLink,
+                                        text = MobileUiStrings.filesTextOpenLink(zh),
                                         onClick = { vm.useText(ctx, item, open = true) },
                                         primary = true,
                                     )
                                     LiquidRowPillButton(
-                                        text = s.copyBtn,
+                                        text = MobileUiStrings.settingsCopyBtn(zh),
                                         onClick = { vm.useText(ctx, item, open = false) },
                                         primary = false,
                                     )
                                 } else {
                                     LiquidRowPillButton(
-                                        text = s.copyBtn,
+                                        text = MobileUiStrings.settingsCopyBtn(zh),
                                         onClick = { vm.useText(ctx, item, open = false) },
                                         primary = true,
                                     )
@@ -1234,14 +1231,14 @@ internal fun FilePendingRows(devices: List<DeviceItem>) {
                                     verticalArrangement = Arrangement.spacedBy(2.dp),
                                 ) {
                                     Text(
-                                        text = s.fileComplete,
+                                        text = MobileUiStrings.filesFileComplete(zh),
                                         color = c.label2,
                                         fontSize = 12.sp,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                     )
                                     Text(
-                                        text = s.fileReceived(file.name),
+                                        text = MobileUiStrings.filesFileReceived(zh, file.name),
                                         color = c.label,
                                         fontSize = 14.5.sp,
                                         fontWeight = FontWeight.SemiBold,
@@ -1250,7 +1247,7 @@ internal fun FilePendingRows(devices: List<DeviceItem>) {
                                     )
                                 }
                                 SmallDismissButton(
-                                    contentDescription = s.close,
+                                    contentDescription = MobileUiStrings.commonClose(zh),
                                     onClick = { vm.lastReceivedFile.value = null },
                                 )
                             }
@@ -1261,7 +1258,7 @@ internal fun FilePendingRows(devices: List<DeviceItem>) {
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
                                 LiquidRowPillButton(
-                                    text = if (isApk) s.fileInstall else s.fileOpen,
+                                    text = if (isApk) MobileUiStrings.settingsUpdInstallBtn(zh) else MobileUiStrings.filesFileOpen(zh),
                                     onClick = {
                                         try {
                                             if (isApk && !ctx.packageManager.canRequestPackageInstalls()) {
@@ -1284,16 +1281,16 @@ internal fun FilePendingRows(devices: List<DeviceItem>) {
                                                 )
                                             }
                                         } catch (_: ActivityNotFoundException) {
-                                            vm.showToast(s.fileNoViewer)
+                                            vm.showToast(MobileUiStrings.filesFileNoViewer(zh))
                                         } catch (e: SecurityException) {
-                                            vm.showToast(s.fileOpenFailed(e.message))
+                                            vm.showToast(MobileUiStrings.filesFileOpenFailed(zh, e.message.toString()))
                                         }
                                     },
                                     primary = true,
                                 )
                                 LiquidRowPillButton(
-                                    text = s.fileOpenDir,
-                                    onClick = { openTransferDirectory(ctx, s) { vm.showToast(it) } },
+                                    text = MobileUiStrings.filesFileOpenDir(zh),
+                                    onClick = { openTransferDirectory(ctx, zh) { vm.showToast(it) } },
                                     primary = false,
                                 )
                             }
@@ -1316,7 +1313,7 @@ internal fun IncomingTextBanner(
     modifier: Modifier = Modifier,
 ) {
     val c = RcThemeColors.current
-    val s = RcL10n.current
+    val zh = LocalUiChinese.current
     val palette = if (darkOverlay) DarkRcPalette else c
     var lastItem by remember { mutableStateOf<ReceivedText?>(null) }
     if (item != null) {
@@ -1360,7 +1357,7 @@ internal fun IncomingTextBanner(
                         verticalArrangement = Arrangement.spacedBy(1.dp),
                     ) {
                         Text(
-                            text = s.textFrom(name),
+                            text = MobileUiStrings.filesTextFrom(zh, name),
                             color = palette.label,
                             fontSize = 13.sp,
                             fontWeight = FontWeight.SemiBold,
@@ -1377,13 +1374,13 @@ internal fun IncomingTextBanner(
                         )
                     }
                     LiquidRowPillButton(
-                        text = if (current.isLink) s.textOpenLink else s.copyBtn,
+                        text = if (current.isLink) MobileUiStrings.filesTextOpenLink(zh) else MobileUiStrings.settingsCopyBtn(zh),
                         onClick = { onAction(current) },
                         primary = true,
                         darkOverlay = darkOverlay,
                     )
                     SmallDismissButton(
-                        contentDescription = s.close,
+                        contentDescription = MobileUiStrings.commonClose(zh),
                         onClick = { onDismiss(current) },
                     )
                 }

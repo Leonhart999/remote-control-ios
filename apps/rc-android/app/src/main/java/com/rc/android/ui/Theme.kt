@@ -345,7 +345,7 @@ fun RcTheme(
     darkTheme: Boolean = isSystemInDarkTheme(),
     glassTranslucency: Int = DEFAULT_GLASS_TRANSLUCENCY,
     glassBlur: Int = DEFAULT_GLASS_BLUR,
-    strings: RcStrings = ZhRcStrings,
+    zh: Boolean = true,
     content: @Composable () -> Unit,
 ) {
     val clampedTranslucency = glassTranslucency.coerceIn(0, 100)
@@ -388,7 +388,7 @@ fun RcTheme(
         LocalRcColors provides palette,
         LocalGlassTranslucency provides clampedTranslucency,
         LocalGlassBlur provides clampedBlur,
-        LocalRcStrings provides strings,
+        LocalUiChinese provides zh,
     ) {
         MaterialTheme(
             colorScheme = colorScheme,

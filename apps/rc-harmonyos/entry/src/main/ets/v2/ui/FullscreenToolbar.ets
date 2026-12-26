@@ -1,10 +1,10 @@
+import { MobileUiStrings as Texts, MobileUiTokens } from './MobileUiSpec';
 import { common } from '@kit.AbilityKit';
 import { preferences } from '@kit.ArkData';
 import { curves } from '@kit.ArkUI';
 import { TouchMode } from '../model/Models';
 import { getPrefsStoreSync } from '../state/AppPrefs';
 import { windowEnv, WindowEnvStore } from '../state/WindowEnvStore';
-import { RcStrings, stringsFor } from './AppStrings';
 import { BackArrowIcon, RcMediaIcons, RcSymbols } from './DesignSystem';
 import { GlassBackdrop, GlassRimStroke } from './GlassBackdrop';
 import { MotionParams, SCALE_PRESS_BUTTON } from './Motion';
@@ -97,18 +97,9 @@ const CAPSULE_INNER_MENISCUS_STOPS: Array<[number, string]> = [
   [0.78, '#00FFFFFF'],
   [1.0, '#14FFFFFF'],
 ];
-const CAPSULE_LENS_FILL: Array<[string, number]> = [
-  ['#47FFFFFF', 0.0],
-  ['#26FFFFFF', 0.55],
-  ['#1CFFFFFF', 1.0],
-];
-const CAPSULE_LENS_ACCENT_GLOW: Array<[string, number]> = [
-  ['#384DA3FF', 0.0],
-  ['#2B0A84FF', 1.0],
-];
 const CAPSULE_LENS_RIM_STOPS: Array<[number, string]> = [
   [0.0, '#C2FFFFFF'],
-  [0.42, '#5278BCFF'],
+  [0.42, '#52FFFFFF'],
   [1.0, '#3BFFFFFF'],
 ];
 const DOCK_PREVIEW_GRADIENT: Array<[string, number]> = [
@@ -119,8 +110,6 @@ const DOCK_PREVIEW_GRADIENT: Array<[string, number]> = [
 const DOCK_PREVIEW_BACKING: string = '#3D1C1C1E';
 const DOCK_PREVIEW_RIM: string = '#80FFFFFF';
 const CAPSULE_IDLE_INK: string = '#E8FFFFFF';
-const CAPSULE_ACTIVE_INK: string = '#FF66B5FF';
-const CAPSULE_ZOOM_TEXT_INK: string = '#FFFFFFFF';
 const CAPSULE_SEP_COLOR: string = '#3DFFFFFF';
 const CAPSULE_DIMMED_RIM: string = '#22FFFFFF';
 const CAPSULE_DIMMED_ALPHA: number = 0.78;
@@ -405,23 +394,10 @@ struct CapsuleZoomResetPill {
 
   build() {
     Stack({ alignContent: Alignment.Center }) {
-      if (this.pillW > 0 && this.pillH > 0) {
-        Column()
-          .width(this.pillW)
-          .height(this.pillH)
-          .borderRadius(RcRadii.pill)
-          .linearGradient({
-            angle: 180,
-            colors: CAPSULE_LENS_ACCENT_GLOW,
-          })
-          .hitTestBehavior(HitTestMode.None)
-          .focusable(false)
-      }
-
       Text(this.label)
         .fontSize(this.fontSize)
         .fontWeight(FontWeight.Bold)
-        .fontColor(CAPSULE_ZOOM_TEXT_INK)
+        .fontColor(MobileUiTokens.capsuleToggleActiveInk)
         .maxLines(1)
         .padding({ left: this.hPad, right: this.hPad })
 
@@ -438,10 +414,7 @@ struct CapsuleZoomResetPill {
     .height(this.pillHeight)
     .borderRadius(RcRadii.pill)
     .clip(true)
-    .linearGradient({
-      angle: 180,
-      colors: CAPSULE_LENS_FILL,
-    })
+    .backgroundColor(MobileUiTokens.capsuleToggleActiveFill)
     .scale({
       x: this.pressed ? SCALE_PRESS_BUTTON : 1.0,
       y: this.pressed ? SCALE_PRESS_BUTTON : 1.0,
@@ -492,27 +465,13 @@ struct CapsuleIconButton {
 
   build() {
     Stack({ alignContent: Alignment.Center }) {
-      // Dual-layer circular Liquid Lens highlight + 0.9vp gradient rim (no dark drop shadow)
+      // Neutral active toggle fill + 0.9vp gradient rim (no dark drop shadow)
       Stack({ alignContent: Alignment.Center }) {
         Column()
           .width(this.buttonSize)
           .height(this.buttonSize)
           .borderRadius(RcRadii.pill)
-          .linearGradient({
-            angle: 180,
-            colors: CAPSULE_LENS_FILL,
-          })
-          .hitTestBehavior(HitTestMode.None)
-          .focusable(false)
-
-        Column()
-          .width(this.buttonSize)
-          .height(this.buttonSize)
-          .borderRadius(RcRadii.pill)
-          .linearGradient({
-            angle: 180,
-            colors: CAPSULE_LENS_ACCENT_GLOW,
-          })
+          .backgroundColor(MobileUiTokens.capsuleToggleActiveFill)
           .hitTestBehavior(HitTestMode.None)
           .focusable(false)
 
@@ -540,7 +499,7 @@ struct CapsuleIconButton {
       if (this.useVirtualKbmIcon) {
         VirtualKbmIconGlyph({
           iconSize: this.iconSize,
-          color: this.active ? CAPSULE_ACTIVE_INK : CAPSULE_IDLE_INK,
+          color: this.active ? MobileUiTokens.capsuleToggleActiveInk : CAPSULE_IDLE_INK,
         })
       } else if (this.useBackArrow) {
         BackArrowIcon({ iconSize: this.iconSize, tint: CAPSULE_IDLE_INK })
@@ -549,13 +508,13 @@ struct CapsuleIconButton {
           .width(this.iconSize)
           .height(this.iconSize)
           .objectFit(ImageFit.Contain)
-          .fillColor(this.active ? CAPSULE_ACTIVE_INK : CAPSULE_IDLE_INK)
+          .fillColor(this.active ? MobileUiTokens.capsuleToggleActiveInk : CAPSULE_IDLE_INK)
           .draggable(false)
       } else {
         SymbolGlyph(this.symbol)
           .fontSize(this.iconSize)
           .fontWeight(this.active ? FontWeight.Medium : FontWeight.Regular)
-          .fontColor([this.active ? CAPSULE_ACTIVE_INK : CAPSULE_IDLE_INK])
+          .fontColor([this.active ? MobileUiTokens.capsuleToggleActiveInk : CAPSULE_IDLE_INK])
           .renderingStrategy(SymbolRenderingStrategy.SINGLE)
       }
 
@@ -671,11 +630,6 @@ export struct FullscreenToolbar {
   private longPressTimerId: number = -1;
   private dimTimerId: number = -1;
   private edgeTabDimTimerId: number = -1;
-
-  @Computed
-  get strings(): RcStrings {
-    return stringsFor(this.env.effectiveLang);
-  }
 
   @Computed
   get showZoomPill(): boolean {
@@ -1351,7 +1305,7 @@ export struct FullscreenToolbar {
       buttonSize: this.scaled(26),
       iconSize: this.scaled(15),
       active: this.gamepadPageActive,
-      accessibilityLabel: this.strings.fsGamepad,
+      accessibilityLabel: Texts.gamepadFsGamepad(this.env.isChinese),
       suppressClick: this.isClickSuppressed,
       onAction: () => this.onToggleGamepad(),
       onHaptic: () => this.onHaptic(),
@@ -1365,7 +1319,7 @@ export struct FullscreenToolbar {
       buttonSize: this.scaled(26),
       iconSize: this.scaled(15),
       active: this.kbmPageActive,
-      accessibilityLabel: this.strings.kbmStrings.capsuleKbmDesc,
+      accessibilityLabel: Texts.kbmCapsuleKbmDesc(this.env.isChinese),
       suppressClick: this.isClickSuppressed,
       onAction: () => this.onToggleKbm(),
       onHaptic: () => this.onHaptic(),
@@ -1380,7 +1334,7 @@ export struct FullscreenToolbar {
       buttonSize: this.scaled(26),
       iconSize: this.scaled(15),
       active: false,
-      accessibilityLabel: this.strings.fsReturnHub,
+      accessibilityLabel: Texts.sessionFsReturnHub(this.env.isChinese),
       suppressClick: this.isClickSuppressed,
       onAction: () => this.onBack(),
       onHaptic: () => this.onHaptic(),
@@ -1395,7 +1349,7 @@ export struct FullscreenToolbar {
       buttonSize: this.scaled(26),
       iconSize: this.scaled(16),
       active: false,
-      accessibilityLabel: this.touchMode === TouchMode.Direct ? this.strings.fsDirectTouch : this.strings.fsTrackpad,
+      accessibilityLabel: this.touchMode === TouchMode.Direct ? Texts.sessionFsDirectTouch(this.env.isChinese) : Texts.sessionFsTrackpad(this.env.isChinese),
       suppressClick: this.isClickSuppressed,
       onAction: () => this.onToggleTouchMode(),
       onHaptic: () => this.onHaptic(),
@@ -1408,7 +1362,7 @@ export struct FullscreenToolbar {
         pillHeight: this.scaled(24),
         hPad: this.scaled(this.isVertical ? 4 : 7),
         fontSize: Math.max(8.5, Math.round(10.5 * this.animScale * 2) / 2),
-        accessibilityLabel: this.strings.isEn ? 'Reset zoom' : '恢复全屏',
+        accessibilityLabel: !this.env.isChinese ? 'Reset zoom' : '恢复全屏',
         suppressClick: this.isClickSuppressed,
         onAction: () => this.onResetZoom(),
         onHaptic: () => this.onHaptic(),
@@ -1424,7 +1378,7 @@ export struct FullscreenToolbar {
       iconSize: this.scaled(15),
       active: this.inputBarOpen,
       showDotBadge: this.hasUnsentDraft && !this.inputBarOpen,
-      accessibilityLabel: this.strings.fsKeyboard,
+      accessibilityLabel: Texts.sessionFsKeyboard(this.env.isChinese),
       suppressClick: this.isClickSuppressed,
       onAction: () => this.onToggleKeyboard(),
       onHaptic: () => this.onHaptic(),
@@ -1436,7 +1390,7 @@ export struct FullscreenToolbar {
       buttonSize: this.scaled(26),
       iconSize: this.scaled(15),
       active: false,
-      accessibilityLabel: this.strings.rotateScreen,
+      accessibilityLabel: Texts.commonRotateScreen(this.env.isChinese),
       suppressClick: this.isClickSuppressed,
       onAction: () => this.onRotateScreen(),
       onHaptic: () => this.onHaptic(),
@@ -1448,7 +1402,7 @@ export struct FullscreenToolbar {
       buttonSize: this.scaled(26),
       iconSize: this.scaled(16),
       active: this.menuExpanded && !this.gamepadPageActive && !this.kbmPageActive,
-      accessibilityLabel: this.strings.fsMenu,
+      accessibilityLabel: Texts.sessionFsMenu(this.env.isChinese),
       suppressClick: this.isClickSuppressed,
       onAction: () => this.onToggleMenu(),
       onHaptic: () => this.onHaptic(),
@@ -1573,7 +1527,7 @@ export struct FullscreenToolbar {
       y: this.computeEdgeTabRect().y,
     })
     .transition(this.edgeTabTransition())
-    .accessibilityText(this.strings.isEn ? 'Expand toolbar' : '展开工具栏')
+    .accessibilityText(!this.env.isChinese ? 'Expand toolbar' : '展开工具栏')
     .hitTestBehavior(HitTestMode.Block)
     .onTouch((event: TouchEvent) => {
       event.stopPropagation();

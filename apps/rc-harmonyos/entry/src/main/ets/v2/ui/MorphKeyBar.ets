@@ -1,7 +1,6 @@
 import { LengthMetrics } from '@kit.ArkUI';
 import { KeyCode } from '@kit.InputKit';
 import { windowEnv, WindowEnvStore } from '../state/WindowEnvStore';
-import { stringsFor } from './AppStrings';
 import { RcSymbols } from './DesignSystem';
 import { GlassRimStroke } from './GlassBackdrop';
 import {
@@ -35,7 +34,7 @@ import {
   MorphShortcutDef,
   REPEAT_MORPH_KEY_IDS,
   Scan,
-} from './RemoteKeyboardLogic';
+} from './KeyboardCatalog';
 
 export interface MorphRect {
   readonly left: number;
@@ -460,7 +459,7 @@ export struct MorphKeyboardBar {
 
   @Computed
   get isEn(): boolean {
-    return stringsFor(this.env.effectiveLang).isEn;
+    return this.env.effectiveLang === 'en';
   }
 
   @Computed
@@ -807,9 +806,7 @@ export struct MorphKeyboardBar {
       .onClick(() => {
         if (this.hasDraft) {
           this.onHaptic();
-          const txt: string = this.cleanDraft;
-          this.onSendDraft(txt, false);
-          this.onDraftTextChange(MORPH_DRAFT_SENTINEL);
+          this.onSendDraft(this.cleanDraft, false);
         }
       })
     }
@@ -1156,7 +1153,7 @@ export struct MorphShortcutCustomizerContent {
 
   @Computed
   get isEn(): boolean {
-    return stringsFor(this.env.effectiveLang).isEn;
+    return this.env.effectiveLang === 'en';
   }
 
   @Computed

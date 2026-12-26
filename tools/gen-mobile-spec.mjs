@@ -16,14 +16,21 @@ const PLACEHOLDER = /\{([a-zA-Z][a-zA-Z0-9_]*)\}/g;
 
 function readJsonNoDupTopKeys(filePath) {
   const raw = fs.readFileSync(filePath, "utf8");
+  const value = JSON.parse(raw);
+  // Track depth in valid JSON, not indentation: a compact or escaped key can duplicate one too.
   const seen = new Set();
-  const topKeyRe = /^  "([^"]+)"\s*:/gm;
-  let m;
-  while ((m = topKeyRe.exec(raw)) !== null) {
-    if (seen.has(m[1])) throw new Error(`${filePath}: duplicate key "${m[1]}"`);
-    seen.add(m[1]);
+  let depth = 0;
+  for (const match of raw.matchAll(/"(?:\\.|[^"\\])*"\s*:?|[{}\[\]]/g)) {
+    const token = match[0];
+    if (token === "{" || token === "[") depth++;
+    else if (token === "}" || token === "]") depth--;
+    else if (depth === 1 && token.endsWith(":")) {
+      const key = JSON.parse(token.slice(0, -1));
+      if (seen.has(key)) throw new Error(`${filePath}: duplicate key "${key}"`);
+      seen.add(key);
+    }
   }
-  return JSON.parse(raw);
+  return value;
 }
 
 function assertFiniteNumbers(obj, section) {
@@ -42,6 +49,17 @@ function validateTokens(tokens) {
   assertFiniteNumbers(tokens.displaySpec, "displaySpec");
   assertFiniteNumbers(tokens.radii, "radii");
   assertFiniteNumbers(tokens.controlCenter, "controlCenter");
+  const { standaloneRotate, toggleActiveFill, toggleActiveInk } = tokens.capsule;
+  if (typeof standaloneRotate !== "boolean" || ![toggleActiveFill, toggleActiveInk].every((v) => HEX_RGBA.test(v))) {
+    throw new Error("tokens.json: capsule needs a boolean rotate flag and two #RRGGBBAA colors");
+  }
+  const { controlCenterMenuOrder, ...iosMetrics } = tokens.platformOverrides.ios;
+  assertFiniteNumbers(iosMetrics, "platformOverrides.ios");
+  assertFiniteNumbers(tokens.platformOverrides.harmonyos, "platformOverrides.harmonyos");
+  for (const order of [tokens.controlCenterMenuOrder, controlCenterMenuOrder]) {
+    if (!Array.isArray(order) || !order.length || order.some((id) => !/^[a-z][A-Za-z0-9]*$/.test(id)) ||
+        new Set(order).size !== order.length) throw new Error("tokens.json: invalid control center menu order");
+  }
   for (const mode of ["dark", "light"]) {
     const palette = tokens.colors?.[mode];
     if (!palette || typeof palette !== "object") throw new Error(`tokens.json: missing colors.${mode}`);
@@ -61,13 +79,19 @@ function placeholdersOf(str) {
 }
 
 function validateStrings(strings) {
+  const helpers = new Set(["prefersChinese", "resolve"]);
   for (const [key, entry] of Object.entries(strings)) {
+    const fn = toCamel(key);
+    if (!/^[a-z][a-zA-Z0-9]*(\.[a-z][a-zA-Z0-9]*)*$/.test(key) || helpers.has(fn)) {
+      throw new Error(`strings.json: invalid or colliding helper ${key} -> ${fn}`);
+    }
+    helpers.add(fn);
     for (const lang of ["zh", "en"]) {
       if (typeof entry?.[lang] !== "string" || entry[lang].length === 0) {
         throw new Error(`strings.json: ${key}.${lang} must be a non-empty string`);
       }
     }
-    const declared = [...new Set(entry.args ?? [])].sort();
+    const declared = [...(entry.args ?? [])].sort();
     const zhArgs = placeholdersOf(entry.zh);
     const enArgs = placeholdersOf(entry.en);
     if (zhArgs.join(",") !== enArgs.join(",")) {
@@ -86,7 +110,6 @@ const escKt = (s) => JSON.stringify(s).replace(/\$/g, "\\$");
 const fmtNum = (n) => String(n);
 const fmtKtDp = (n) => `${fmtNum(n)}.dp`;
 const fmtKtFloat = (n) => `${fmtNum(n)}f`;
-const fmtSwiftFloat = (n) => (Number.isInteger(n) ? `${n}.0` : String(n));
 const fmtSwiftColor = (hex) => {
   const r = parseInt(hex.slice(1, 3), 16) / 255;
   const g = parseInt(hex.slice(3, 5), 16) / 255;
@@ -96,72 +119,119 @@ const fmtSwiftColor = (hex) => {
   return `Color(.sRGB, red: ${f(r)}, green: ${f(g)}, blue: ${f(b)}, opacity: ${f(a)})`;
 };
 
+const upper = (key) => key[0].toUpperCase() + key.slice(1);
+const tokenGroups = ["dock", "gesture", "hubLayout", "displaySpec", "radii", "controlCenter"];
+
+// Only the existing grouped surface forwards; the flat API is generated from literals.
+function groupedAliases(tokens, target) {
+  const ts = target === "harmony", kt = target === "android";
+  const wrapper = kt ? "object" : "enum";
+  function group(parts, values, indent) {
+    const name = parts[parts.length - 1];
+    const head = ts ? `${indent}${name}: {` : `${indent}${wrapper} ${upper(name)} {`;
+    const body = Object.entries(values).flatMap(([key, value]) => {
+      const path = [...parts, key];
+      if (typeof value === "object") return group(path, value, indent + "    ");
+      let flat = toCamel(path.join("."));
+      // Swift's Theme.Radius.inner still consumes Radii.card at the original 16pt.
+      if (target === "ios" && flat === "radiiCard") flat = "panelInnerRadius";
+      const constant = ["gesture", "displaySpec", "hubLayout"].includes(name);
+      const line = ts ? `${key}: flatTokens.${flat},` : kt
+        ? `${constant ? "const " : ""}val ${key} = MobileUiTokens.${flat}`
+        : `static let ${key} = MobileUiTokens.${flat}`;
+      return indent + "    " + line;
+    });
+    return [head, ...body, indent + (ts ? "}," : "}")];
+  }
+  return [...tokenGroups, "colors"].flatMap((key) => group([key], tokens[key], ts ? "  " : "    "));
+}
+
+function groupedTokenPaths(tokens) {
+  return [
+    ...tokenGroups.flatMap((g) => Object.keys(tokens[g]).map((k) => [g, k])),
+    ...["dark", "light"].flatMap((mode) => Object.keys(tokens.colors[mode]).map((k) => ["colors", mode, k])),
+  ];
+}
+
+function menuIds(tokens) {
+  return [...new Set([...tokens.controlCenterMenuOrder, ...tokens.platformOverrides.ios.controlCenterMenuOrder])];
+}
+
+// Direct flat API for the new shells; the current native pages still consume grouped names.
+function flatTokens(tokens, target) {
+  const ts = target === "harmony", kt = target === "android";
+  const decl = (key, expression, constant = false) => ts ? `  ${key}: ${expression},`
+    : kt ? `    ${constant ? "const " : ""}val ${key} = ${expression}`
+    : `    static let ${key} = ${expression}`;
+  const color = (value) => ts ? esc("#" + rgbaToArgb(value)) : kt ? `Color(0x${rgbaToArgb(value)})` : fmtSwiftColor(value);
+  const metrics = target === "ios" ? tokens.platformOverrides.ios : ts ? tokens.platformOverrides.harmonyos : {};
+  const { controlCenterMenuOrder = tokens.controlCenterMenuOrder, ...platformMetrics } = metrics;
+  const order = controlCenterMenuOrder.map((key) => ts ? esc(key) : kt ? "MobileControlCenterMenuItem." + upper(key) : "." + key);
+  return [
+    ...groupedTokenPaths(tokens).map((parts) => {
+      const key = toCamel(parts.join("."));
+      const value = parts.reduce((obj, key) => obj[key], tokens);
+      const [group, field] = parts;
+      if (group === "colors") return decl(key, color(value));
+      const dp = ["dock", "radii", "controlCenter"].includes(group);
+      const float = group === "hubLayout" || (group === "gesture" && field.endsWith("Dp"));
+      const literal = ts ? value : kt
+        ? (dp ? fmtKtDp(value) : float ? fmtKtFloat(value) : group === "gesture" ? value + "L" : value)
+        : (dp || float ? `CGFloat(${value})` : value);
+      return decl(key, literal, !dp);
+    }),
+    decl("capsuleStandaloneRotate", tokens.capsule.standaloneRotate, true),
+    decl("capsuleToggleActiveFill", color(tokens.capsule.toggleActiveFill)),
+    decl("capsuleToggleActiveInk", color(tokens.capsule.toggleActiveInk)),
+    ...Object.entries(platformMetrics).map(([key, value]) => decl(key, ts ? value : `CGFloat(${value})`)),
+    decl("controlCenterMenuOrder", ts ? `[${order.join(", ")}] as const` : kt ? `listOf(${order.join(", ")})` : `[${order.join(", ")}] as [MobileControlCenterMenuItem]`),
+  ];
+}
+
+function genNativeStringBody(strings, kt) {
+  const indent = "    ";
+  const quote = kt ? escKt : esc;
+  const template = (s) => quote(s).replace(PLACEHOLDER, (_, name) => kt ? "${" + name + "}" : "\\(" + name + ")");
+  const lines = [kt
+    ? "    fun resolve(zh: Boolean, key: String, args: Map<String, String> = emptyMap()): String = when (key) {"
+    : "    static func resolve(isChinese: Bool, key: String, args: [String: String] = [:]) -> String { switch key {"];
+  for (const [key, {args = []}] of Object.entries(strings)) {
+    const params = [kt ? "zh" : "isChinese: isChinese", ...args.map((name) =>
+      (kt ? "" : name + ": ") + `args[${quote(name)}] ${kt ? "?:" : "??"} "{${name}}"`)];
+    const call = `${toCamel(key)}(${params.join(", ")})`;
+    lines.push(kt ? `        ${quote(key)} -> ${call}` : `        case ${quote(key)}: return ${call}`);
+  }
+  lines.push(kt ? "        else -> key" : "        default: return key", kt ? "    }" : "    } }", "");
+  for (const [key, { zh, en, args = [] }] of Object.entries(strings)) {
+    const params = [kt ? "zh: Boolean" : "isChinese: Bool", ...args.map((name) => name + ": String")].join(", ");
+    const signature = `${toCamel(key)}(${params})`;
+    lines.push(indent + (kt ? `fun ${signature}: String = if (zh) ${template(zh)} else ${template(en)}`
+      : `static func ${signature} -> String { isChinese ? ${template(zh)} : ${template(en)} }`));
+  }
+  return lines;
+}
+
 function genKotlin(tokens, strings) {
   const lines = [
     "// GENERATED BY tools/gen-mobile-spec.mjs — DO NOT EDIT.",
     "package com.rc.android.ui",
     "",
     "import androidx.compose.ui.graphics.Color",
-    "import androidx.compose.ui.unit.Dp",
     "import androidx.compose.ui.unit.dp",
     "",
+    `enum class MobileControlCenterMenuItem { ${menuIds(tokens).map(upper).join(", ")} }`,
+    "",
     "object MobileUiTokens {",
-    "    object Dock {",
-    ...Object.entries(tokens.dock).map(([k, v]) => `        val ${k}: Dp = ${fmtKtDp(v)}`),
-    "    }",
-    "    object Gesture {",
-    ...Object.entries(tokens.gesture).map(([k, v]) =>
-      k.endsWith("Dp")
-        ? `        const val ${k}: Float = ${fmtKtFloat(v)}`
-        : `        const val ${k}: Long = ${v}L`
-    ),
-    "    }",
-    "    object HubLayout {",
-    ...Object.entries(tokens.hubLayout).map(([k, v]) => `        const val ${k}: Float = ${fmtKtFloat(v)}`),
-    "    }",
-    "    object DisplaySpec {",
-    ...Object.entries(tokens.displaySpec).map(([k, v]) => `        const val ${k}: Int = ${v}`),
-    "    }",
-    "    object Radii {",
-    ...Object.entries(tokens.radii).map(([k, v]) => `        val ${k}: Dp = ${fmtKtDp(v)}`),
-    "    }",
-    "    object ControlCenter {",
-    ...Object.entries(tokens.controlCenter).map(([k, v]) => `        val ${k}: Dp = ${fmtKtDp(v)}`),
-    "    }",
-    "    object Colors {",
-    ...["dark", "light"].flatMap((mode) => [
-      `        object ${mode === "dark" ? "Dark" : "Light"} {`,
-      ...Object.entries(tokens.colors[mode]).map(([k, v]) => `            val ${k}: Color = Color(0x${rgbaToArgb(v)})`),
-      "        }",
-    ]),
-    "    }",
+    ...flatTokens(tokens, "android"),
+    "",
+    ...groupedAliases(tokens, "android"),
     "}",
     "",
     "object MobileUiStrings {",
     "    fun prefersChinese(languageCode: String?): Boolean =",
     '        languageCode?.startsWith("zh", ignoreCase = true) == true',
     "",
-    "    fun resolve(zh: Boolean, key: String, args: Map<String, String> = emptyMap()): String {",
-    "        var raw = when (key) {",
-    ...Object.entries(strings).map(([k, v]) => `            ${escKt(k)} -> if (zh) ${escKt(v.zh)} else ${escKt(v.en)}`),
-    "            else -> key",
-    "        }",
-    "        for ((name, value) in args) {",
-    '            raw = raw.replace("{$name}", value)',
-    "        }",
-    "        return raw",
-    "    }",
-    "",
-    ...Object.entries(strings).map(([k, v]) => {
-      const fn = toCamel(k);
-      const args = v.args ?? [];
-      if (args.length === 0) {
-        return `    fun ${fn}(zh: Boolean): String = resolve(zh, ${esc(k)})`;
-      }
-      const params = args.map((a) => `${a}: String`).join(", ");
-      const map = args.map((a) => `${esc(a)} to ${a}`).join(", ");
-      return `    fun ${fn}(zh: Boolean, ${params}): String = resolve(zh, ${esc(k)}, mapOf(${map}))`;
-    }),
+    ...genNativeStringBody(strings, true),
     "}",
     "",
   ];
@@ -173,36 +243,12 @@ function genSwift(tokens, strings) {
     "// GENERATED BY tools/gen-mobile-spec.mjs — DO NOT EDIT.",
     "import SwiftUI",
     "",
+    `enum MobileControlCenterMenuItem: String { case ${menuIds(tokens).join(", ")} }`,
+    "",
     "enum MobileUiTokens {",
-    "    enum Dock {",
-    ...Object.entries(tokens.dock).map(([k, v]) => `        static let ${k}: CGFloat = ${fmtSwiftFloat(v)}`),
-    "    }",
-    "    enum Gesture {",
-    ...Object.entries(tokens.gesture).map(([k, v]) =>
-      k.endsWith("Dp")
-        ? `        static let ${k}: CGFloat = ${fmtSwiftFloat(v)}`
-        : `        static let ${k}: Int = ${v}`
-    ),
-    "    }",
-    "    enum HubLayout {",
-    ...Object.entries(tokens.hubLayout).map(([k, v]) => `        static let ${k}: CGFloat = ${fmtSwiftFloat(v)}`),
-    "    }",
-    "    enum DisplaySpec {",
-    ...Object.entries(tokens.displaySpec).map(([k, v]) => `        static let ${k}: Int = ${v}`),
-    "    }",
-    "    enum Radii {",
-    ...Object.entries(tokens.radii).map(([k, v]) => `        static let ${k}: CGFloat = ${fmtSwiftFloat(v)}`),
-    "    }",
-    "    enum ControlCenter {",
-    ...Object.entries(tokens.controlCenter).map(([k, v]) => `        static let ${k}: CGFloat = ${fmtSwiftFloat(v)}`),
-    "    }",
-    "    enum Colors {",
-    ...["dark", "light"].flatMap((mode) => [
-      `        enum ${mode === "dark" ? "Dark" : "Light"} {`,
-      ...Object.entries(tokens.colors[mode]).map(([k, v]) => `            static let ${k} = ${fmtSwiftColor(v)}`),
-      "        }",
-    ]),
-    "    }",
+    ...flatTokens(tokens, "ios"),
+    "",
+    ...groupedAliases(tokens, "ios"),
     "}",
     "",
     "enum MobileUiStrings {",
@@ -211,28 +257,7 @@ function genSwift(tokens, strings) {
     '        return code.hasPrefix("zh")',
     "    }",
     "",
-    "    static func resolve(isChinese: Bool, key: String, args: [String: String] = [:]) -> String {",
-    "        var raw: String",
-    "        switch key {",
-    ...Object.entries(strings).map(([k, v]) => `        case ${esc(k)}: raw = isChinese ? ${esc(v.zh)} : ${esc(v.en)}`),
-    "        default: raw = key",
-    "        }",
-    "        for (name, value) in args {",
-    '            raw = raw.replacingOccurrences(of: "{\\(name)}", with: value)',
-    "        }",
-    "        return raw",
-    "    }",
-    "",
-    ...Object.entries(strings).map(([k, v]) => {
-      const fn = toCamel(k);
-      const args = v.args ?? [];
-      if (args.length === 0) {
-        return `    static func ${fn}(isChinese: Bool) -> String { resolve(isChinese: isChinese, key: ${esc(k)}) }`;
-      }
-      const params = args.map((a) => `${a}: String`).join(", ");
-      const dict = args.map((a) => `${esc(a)}: ${a}`).join(", ");
-      return `    static func ${fn}(isChinese: Bool, ${params}) -> String { resolve(isChinese: isChinese, key: ${esc(k)}, args: [${dict}]) }`;
-    }),
+    ...genNativeStringBody(strings, false),
     "}",
     "",
   ];
@@ -240,47 +265,43 @@ function genSwift(tokens, strings) {
 }
 
 function genTs(tokens, strings) {
-  const fmtColorObj = (palette) =>
-    Object.entries(palette).map(([k, v]) => `      ${k}: ${esc("#" + rgbaToArgb(v))},`);
   const lines = [
     "// GENERATED BY tools/gen-mobile-spec.mjs — DO NOT EDIT.",
     "",
-    "export const MobileUiTokens = {",
-    "  dock: {",
-    ...Object.entries(tokens.dock).map(([k, v]) => `    ${k}: ${fmtNum(v)},`),
-    "  },",
-    "  gesture: {",
-    ...Object.entries(tokens.gesture).map(([k, v]) => `    ${k}: ${v},`),
-    "  },",
-    "  hubLayout: {",
-    ...Object.entries(tokens.hubLayout).map(([k, v]) => `    ${k}: ${fmtNum(v)},`),
-    "  },",
-    "  displaySpec: {",
-    ...Object.entries(tokens.displaySpec).map(([k, v]) => `    ${k}: ${v},`),
-    "  },",
-    "  radii: {",
-    ...Object.entries(tokens.radii).map(([k, v]) => `    ${k}: ${fmtNum(v)},`),
-    "  },",
-    "  controlCenter: {",
-    ...Object.entries(tokens.controlCenter).map(([k, v]) => `    ${k}: ${fmtNum(v)},`),
-    "  },",
-    "  colors: {",
-    "    dark: {",
-    ...fmtColorObj(tokens.colors.dark),
-    "    },",
-    "    light: {",
-    ...fmtColorObj(tokens.colors.light),
-    "    },",
-    "  },",
+    "const flatTokens = {",
+    ...flatTokens(tokens, "harmony"),
     "} as const;",
     "",
-    "export interface MobileUiStringEntry {",
+    "export const MobileUiTokens = {",
+    "  ...flatTokens,",
+    ...groupedAliases(tokens, "harmony"),
+    "} as const;",
+    "",
+    "interface MobileUiStringEntry {",
     "  readonly zh: string;",
     "  readonly en: string;",
     "}",
     "",
-    "export const MobileUiStrings: Record<string, MobileUiStringEntry> = {",
+    "const entries: Record<string, MobileUiStringEntry> = {",
     ...Object.entries(strings).map(([k, v]) => `  ${esc(k)}: { zh: ${esc(v.zh)}, en: ${esc(v.en)} },`),
+    "};",
+    "",
+    "function resolve(zh: boolean, key: string, args?: Record<string, string>): string {",
+    "  if (!Object.prototype.hasOwnProperty.call(entries, key)) return key;",
+    "  const raw = zh ? entries[key].zh : entries[key].en;",
+    "  if (!args) return raw;",
+    "  return raw.replace(/\\{([a-zA-Z][a-zA-Z0-9_]*)\\}/g, (token, name: string) =>",
+    "    Object.prototype.hasOwnProperty.call(args, name) ? args[name] : token);",
+    "}",
+    "",
+    "export const MobileUiStrings = {",
+    '  prefersChinese(languageCode?: string | null): boolean { return languageCode?.toLowerCase().startsWith("zh") === true; },',
+    "  resolve,",
+    ...Object.entries(strings).map(([key, entry]) => {
+      const args = entry.args ?? [];
+      const params = ["zh: boolean", ...args.map((name) => name + ": string")].join(", ");
+      return `  ${toCamel(key)}(${params}): string { return resolve(zh, ${esc(key)}${args.length ? ", { " + args.join(", ") + " }" : ""}); },`;
+    }),
     "};",
     "",
   ];

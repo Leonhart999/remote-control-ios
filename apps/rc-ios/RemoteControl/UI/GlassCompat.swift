@@ -95,16 +95,6 @@ extension View {
         modifier(FloatingGlassModifier(shape: shape, tint: tint))
     }
 
-    /// `glassEffectID` on iOS 26 and later; no-op before.
-    @ViewBuilder
-    func glassID(_ id: String, in namespace: Namespace.ID) -> some View {
-        if #available(iOS 26.0, *) {
-            glassEffectID(id, in: namespace)
-        } else {
-            self
-        }
-    }
-
     /// Glass materializes in and out on iOS 26 and later; earlier systems use `fallback`.
     @ViewBuilder
     func glassMaterializeTransition(fallback: AnyTransition = .opacity) -> some View {

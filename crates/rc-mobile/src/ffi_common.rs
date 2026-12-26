@@ -4,8 +4,6 @@ use std::ffi::{CStr, CString, c_char};
 
 use rc_proto::proto::{MAX_TOUCH_CONTACTS, TouchContact, TouchFrame};
 
-use crate::doctor::DoctorReport;
-
 /// Runs an exported FFI call inside an unwind boundary so Rust panics never cross the C ABI.
 #[track_caller]
 pub fn ffi_guard<T>(fallback: impl FnOnce() -> T, call: impl FnOnce() -> T) -> T {
@@ -91,36 +89,9 @@ pub fn unpack_touch_words(words: &[i32]) -> Option<TouchFrame> {
     TouchFrame::new(contacts).ok()
 }
 
-/// Replaces Android-default platform labels in the doctor report header lines with `platform`.
-pub fn retitle_doctor_report(mut report: DoctorReport, platform: &str) -> DoctorReport {
-    let mut text = String::with_capacity(report.plain_text.len());
-    for (index, line) in report.plain_text.split_inclusive('\n').enumerate() {
-        if index == 0 {
-            if let Some(title) = line.strip_prefix("Remote Control Android ") {
-                text.push_str(&format!("Remote Control {platform} {title}"));
-                continue;
-            }
-        }
-        if index == 1 && (line.starts_with("设备: ") || line.starts_with("Device: ")) {
-            if let Some((device, version)) = line.rsplit_once(" · Android ") {
-                text.push_str(&format!("{device} · {platform} {version}"));
-                continue;
-            }
-        }
-        if let Some(rest) = line.strip_prefix("app=Remote Control Android ") {
-            text.push_str(&format!("app=Remote Control {platform} {rest}"));
-            continue;
-        }
-        text.push_str(line);
-    }
-    report.plain_text = text;
-    report
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::doctor::Level;
 
     #[test]
     fn ffi_guard_returns_value_or_fallback_on_panic() {
@@ -167,19 +138,4 @@ mod tests {
         assert!(unpack_touch_words(&[0, 99, 0, 0]).is_none());
     }
 
-    #[test]
-    fn retitle_doctor_report_updates_header_only() {
-        let report = DoctorReport {
-            ok: true,
-            level: Level::Ok,
-            summary: String::new(),
-            elapsed_ms: 1,
-            checks: Vec::new(),
-            plain_text: "Remote Control Android 网络检测报告 (v0.3.0)\n设备: iPad13,4 · Android 26.1\napp=Remote Control Android 0.3.0\n正文提到 Android 不改\n".into(),
-        };
-        assert_eq!(
-            retitle_doctor_report(report, "iPadOS").plain_text,
-            "Remote Control iPadOS 网络检测报告 (v0.3.0)\n设备: iPad13,4 · iPadOS 26.1\napp=Remote Control iPadOS 0.3.0\n正文提到 Android 不改\n"
-        );
-    }
 }

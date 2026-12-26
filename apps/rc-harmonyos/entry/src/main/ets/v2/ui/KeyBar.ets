@@ -1,18 +1,15 @@
-import { window } from '@kit.ArkUI';
+import { MobileUiStrings as Texts } from './MobileUiSpec';
 import { windowEnv, WindowEnvStore } from '../state/WindowEnvStore';
-import { stringsFor } from './AppStrings';
 import { MacPcRows } from './MacHostKeys';
 import { MotionParams } from './Motion';
-import { RemoteDirectImeSink } from './RemoteKeyboard';
 import {
-  KbTab,
   KEY_REPEAT_INITIAL_DELAY_MS,
   KeyBarModState,
   keyRepeatIntervalMs,
   PC_ROWS,
   PcKeyDef,
   Scan,
-} from './RemoteKeyboardLogic';
+} from './KeyboardCatalog';
 
 function resolveKeyFontSize(heightVp: number, label: string): number {
   if (heightVp < 30) {
@@ -367,19 +364,13 @@ struct PcKeyCap {
 }
 
 /**
- * Remote PC / Mac full keyboard and direct IME sink (V2 1:1 port of Android `RemoteKeyBar`).
+ * Docked PC / Mac keyboard.
  */
 @ComponentV2
 export struct RemoteKeyBar {
   @Param compact: boolean = false;
-  @Param phoneKeyboardOn: boolean = false;
-  @Param pcKeyboardOpen: boolean = false;
-  @Param hasHardwareKeyboard: boolean = false;
   @Param modStates: Map<number, KeyBarModState> = new Map<number, KeyBarModState>();
-  @Param activeTab: KbTab | undefined = undefined;
-  @Param suspendDirectIme: boolean = false;
   @Param macHost: boolean = false;
-  @Param hostWindow: window.Window | undefined = undefined;
 
   @Param onModifierDown: ((scan: number) => number) | undefined = undefined;
   @Param onModifierUp: ((scan: number, canceled: boolean, gesture: number) => void) | undefined = undefined;
@@ -387,30 +378,13 @@ export struct RemoteKeyBar {
   @Param onKeyRepeat: ((scan: number, gesture: number) => void) | undefined = undefined;
   @Param onKeyUp: ((scan: number, gesture: number) => void) | undefined = undefined;
   @Param onCapsKey: ((down: boolean) => void) | undefined = undefined;
-  @Param onCollapse: (() => void) | undefined = undefined;
+  @Event onCollapse: () => void = () => {};
 
   @Event onKey: (scan: number) => void = () => {};
-  @Event onSendDraft: (text: string, withEnter: boolean) => void = () => {};
-  @Event onModifierChordText: (text: string) => void = () => {};
-  @Event onDraftFocused: () => void = () => {};
-  @Event onDraftBlurred: () => void = () => {};
-  @Event onTogglePhoneKeyboard: () => void = () => {};
-  @Event onTogglePcKeyboard: () => void = () => {};
-  @Event onImeHeightChange: (heightVp: number) => void = () => {};
-  @Event onImeHiddenByUser: () => void = () => {};
-  @Event onBackPressedPreIme: () => void = () => {};
   @Event onHaptic: () => void = () => {};
 
   @Local private capsOn: boolean = false;
   private env: WindowEnvStore = windowEnv;
-
-  @Computed
-  get resolvedTab(): KbTab {
-    if (this.activeTab !== undefined) {
-      return this.activeTab;
-    }
-    return this.pcKeyboardOpen ? KbTab.Pc : KbTab.Ime;
-  }
 
   @Computed
   get pcH(): number {
@@ -428,17 +402,6 @@ export struct RemoteKeyBar {
     const right = this.modStates.get(0x36);
     return (left !== undefined && left !== KeyBarModState.Off) ||
       (right !== undefined && right !== KeyBarModState.Off);
-  }
-
-  @Computed
-  get anyModifierActive(): boolean {
-    let active: boolean = false;
-    this.modStates.forEach((st: KeyBarModState): void => {
-      if (st !== KeyBarModState.Off) {
-        active = true;
-      }
-    });
-    return active;
   }
 
   @Computed
@@ -467,58 +430,8 @@ export struct RemoteKeyBar {
     return useShift && k.shiftLabel !== null ? k.shiftLabel : k.label;
   }
 
-  private collapseKeyboard(): void {
-    if (this.onCollapse !== undefined) {
-      this.onCollapse();
-      return;
-    }
-    if (this.pcKeyboardOpen) {
-      this.onTogglePcKeyboard();
-    }
-    if (this.phoneKeyboardOn) {
-      this.onTogglePhoneKeyboard();
-    }
-  }
-
   build() {
     Stack({ alignContent: Alignment.Bottom }) {
-      // Hidden 1vp native IME sink: ONLY mounted in System IME mode when not suspended for Draft Box.
-      if (this.resolvedTab === KbTab.Ime && !this.suspendDirectIme) {
-        RemoteDirectImeSink({
-          active: this.phoneKeyboardOn && !this.pcKeyboardOpen,
-          suspendDirectIme: this.suspendDirectIme,
-          hasHardwareKeyboard: this.hasHardwareKeyboard,
-          modifierActive: this.anyModifierActive,
-          hostWindow: this.hostWindow,
-          onCommitText: (text: string, withEnter: boolean) => {
-            this.onSendDraft(text, withEnter);
-          },
-          onKey: (scan: number) => {
-            this.onKey(scan);
-          },
-          onModifierChordText: (text: string) => {
-            this.onModifierChordText(text);
-          },
-          onFocused: () => {
-            this.onDraftFocused();
-          },
-          onBlurred: () => {
-            this.onDraftBlurred();
-          },
-          onImeHeightChange: (heightVp: number) => {
-            this.onImeHeightChange(heightVp);
-          },
-          onImeHiddenByUser: () => {
-            this.onImeHiddenByUser();
-          },
-          onBackPressedPreIme: () => {
-            this.onBackPressedPreIme();
-          },
-        })
-      }
-
-      // Full PC / Mac Keyboard (bottom-docked, red-tinted × close separated from Del at end of Row 0)
-      if (this.resolvedTab === KbTab.Pc) {
         Column({ space: this.rowGap }) {
           ForEach(this.keyboardRows, (row: PcKeyDef[], ri: number) => {
             Row({ space: ri === 0 ? 2.5 : 3.5 }) {
@@ -608,10 +521,10 @@ export struct RemoteKeyBar {
                 .clip(true)
                 .backgroundColor('#2EFF453A')
                 .border({ width: 0.5, color: '#4DFF453A', radius: 7 })
-                .accessibilityText(stringsFor(this.env.effectiveLang).close)
+                .accessibilityText(Texts.commonClose(this.env.isChinese))
                 .onClick(() => {
                   this.onHaptic();
-                  this.collapseKeyboard();
+                  this.onCollapse();
                 })
               }
             }
@@ -634,7 +547,6 @@ export struct RemoteKeyBar {
         .onTouch((event: TouchEvent) => {
           event.stopPropagation();
         })
-      }
     }
     .width('100%')
   }

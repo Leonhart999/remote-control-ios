@@ -434,14 +434,6 @@ fun DrawScope.drawHalo(
     canvas.restore()
 }
 
-fun Modifier.ambientHalo(
-    halo: HaloState,
-    frame: () -> Rect,
-    cornerRadius: Dp,
-    isDark: Boolean = true,
-    alpha: Float = 1f,
-): Modifier = drawBehind { drawHalo(halo, frame(), cornerRadius, isDark, alpha) }
-
 /**
  * Minimalist WeChat / iOS navigation left chevron (`<`).
  * Slim rounded 90° stroke, optically centered, frameless.
@@ -625,7 +617,7 @@ fun LiquidGlassSheetContent(
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val c = RcThemeColors.current
-    val s = RcL10n.current
+    val zh = LocalUiChinese.current
     val palette = if (darkOverlay) DarkRcPalette else c
     val sheetShape = RoundedCornerShape(30.dp)
     val sheetRim = Brush.linearGradient(
@@ -706,7 +698,7 @@ fun LiquidGlassSheetContent(
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.Close,
-                        contentDescription = s.close,
+                        contentDescription = MobileUiStrings.commonClose(zh),
                         tint = palette.label2,
                         modifier = Modifier.size(15.dp),
                     )
@@ -1120,10 +1112,10 @@ fun NavBackButton(
     modifier: Modifier = Modifier,
 ) {
     val c = RcThemeColors.current
-    val s = RcL10n.current
+    val zh = LocalUiChinese.current
     LiquidNavCircleButton(
         onClick = onClick,
-        contentDescription = s.back,
+        contentDescription = MobileUiStrings.commonBack(zh),
         size = if (compact) 34.dp else 36.dp,
         modifier = modifier,
     ) {

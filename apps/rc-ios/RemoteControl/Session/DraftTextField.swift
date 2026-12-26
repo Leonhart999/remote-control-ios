@@ -18,9 +18,11 @@ final class DraftFieldHandle {
 /// while keeping Chinese IME marked text composition intact, wrapping up to `maxLines` before scrolling.
 struct DraftTextField: UIViewRepresentable {
     let placeholder: String
-    let direct: DirectIme?
-    let currentDirect: () -> DirectIme?
-    let onDirectCommit: (DirectIme.Action) -> Void
+    let directGeneration: UInt64?
+    let currentDirectGeneration: () -> UInt64?
+    let onDirectPreedit: (UInt64, String) -> Void
+    let onDirectCancelComposition: (UInt64) -> Void
+    let onDirectFinalize: (UInt64, String) -> Void
     @Binding var text: String
     @Binding var isFocused: Bool
     @Binding var isComposing: Bool
@@ -65,7 +67,7 @@ struct DraftTextField: UIViewRepresentable {
         handle?.deleteBackward = Self.deleteAction(view: view)
         handle?.clear = Self.clearAction(view: view, coordinator: context.coordinator)
         handle?.flushComposing = Self.flushAction(view: view, coordinator: context.coordinator)
-        view.direct = direct != nil
+        view.direct = directGeneration != nil
         view.placeholderText = placeholder
         view.textColor = .label
         view.tintColor = .tintColor
@@ -95,7 +97,7 @@ struct DraftTextField: UIViewRepresentable {
     func updateUIView(_ view: BackspaceTextView, context: Context) {
         let coordinator = context.coordinator
         coordinator.parent = self
-        view.direct = direct != nil
+        view.direct = directGeneration != nil
         if view.placeholderText != placeholder {
             view.placeholderText = placeholder
         }
@@ -120,7 +122,7 @@ struct DraftTextField: UIViewRepresentable {
         let width = proposedWidth ?? (uiView.bounds.width > 0 ? uiView.bounds.width : 200)
         let lineHeight = uiView.font?.lineHeight ?? 20
         let verticalInsets = uiView.textContainerInset.top + uiView.textContainerInset.bottom
-        let effectiveMaxLines = direct != nil ? 1 : max(1, maxLines)
+        let effectiveMaxLines = directGeneration != nil ? 1 : max(1, maxLines)
         let minHeight = ceil(lineHeight + verticalInsets)
         let maxHeight = ceil(lineHeight * CGFloat(effectiveMaxLines) + verticalInsets)
         let fitting = uiView.sizeThatFits(CGSize(width: max(width, 1), height: .greatestFiniteMagnitude))
@@ -283,10 +285,21 @@ struct DraftTextField: UIViewRepresentable {
 
         func deleteDraftLocally(forward: Bool) {
             let current = text ?? ""
+            let utf16 = current as NSString
+            let length = utf16.length
+            guard length > 0 else { return }
             let start = selectedTextRange.map { offset(from: beginningOfDocument, to: $0.start) } ?? -1
             let end = selectedTextRange.map { offset(from: beginningOfDocument, to: $0.end) } ?? -1
-            guard let span = DraftDeletion.range(in: current, start: start, end: end, forward: forward),
-                  let from = position(from: beginningOfDocument, offset: span.location),
+            let span: NSRange
+            if (0...length).contains(start), (0...length).contains(end), start != end {
+                span = utf16.rangeOfComposedCharacterSequences(for: NSRange(location: min(start, end), length: abs(end - start)))
+            } else {
+                let caret = (0...length).contains(start) && start == end ? start : (forward ? 0 : length)
+                let index = forward ? caret : caret - 1
+                guard (0..<length).contains(index) else { return }
+                span = utf16.rangeOfComposedCharacterSequence(at: index)
+            }
+            guard let from = position(from: beginningOfDocument, offset: span.location),
                   let to = position(from: from, offset: span.length),
                   let range = textRange(from: from, to: to) else { return }
             replace(range, withText: "")
@@ -360,7 +373,7 @@ struct DraftTextField: UIViewRepresentable {
     }
 
     @MainActor
-    final class Coordinator: NSObject, UITextViewDelegate, UITextFieldDelegate {
+    final class Coordinator: NSObject, UITextViewDelegate {
         var parent: DraftTextField
         /// True while the coordinator rewrites the editor itself; those changes are not typing.
         private var rewriting = false
@@ -369,12 +382,17 @@ struct DraftTextField: UIViewRepresentable {
             self.parent = parent
         }
 
-        var current: Bool { parent.direct == nil || parent.direct == parent.currentDirect() }
+        var current: Bool { parent.directGeneration == nil || parent.directGeneration == parent.currentDirectGeneration() }
+
+        private static func appended(old: String, new: String) -> String? {
+            guard new.count > old.count, new.hasPrefix(old) else { return nil }
+            return String(new.dropFirst(old.count))
+        }
 
         // MARK: - UITextView support
 
         func syncText(to textView: UITextView) {
-            guard parent.direct == nil else { return }
+            guard parent.directGeneration == nil else { return }
             guard !parent.isComposing, textView.markedTextRange == nil, textView.text != parent.text else { return }
             rewriting = true
             textView.text = parent.text
@@ -383,7 +401,7 @@ struct DraftTextField: UIViewRepresentable {
         }
 
         func clearDraft(in textView: BackspaceTextView) {
-            guard parent.direct == nil else { return }
+            guard parent.directGeneration == nil else { return }
             rewriting = true
             if textView.markedTextRange != nil {
                 textView.unmarkText()
@@ -396,7 +414,7 @@ struct DraftTextField: UIViewRepresentable {
         }
 
         func flushDraftText(from textView: UITextView) {
-            guard parent.direct == nil else { return }
+            guard parent.directGeneration == nil else { return }
             let committed = textView.text ?? ""
             if parent.isComposing { parent.isComposing = false }
             if parent.text != committed { parent.text = committed }
@@ -415,30 +433,25 @@ struct DraftTextField: UIViewRepresentable {
         func textViewDidChange(_ textView: UITextView) {
             (textView as? BackspaceTextView)?.updatePlaceholderVisibility()
             guard !rewriting, current else { return }
-            if parent.direct != nil {
+            if parent.directGeneration != nil {
                 guard textView.isFirstResponder, (textView as? BackspaceTextView)?.retiring != true else { return }
             }
             let next = textView.text ?? ""
             if let marked = textView.markedTextRange {
-                if parent.modifierActive(), parent.text.isEmpty,
-                   let typed = textView.text(in: marked), typed.count == 1,
-                   typed.unicodeScalars.allSatisfy({ $0.isASCII }) {
-                    rewriting = true
-                    textView.unmarkText()
-                    textView.text = parent.text
-                    rewriting = false
-                    (textView as? BackspaceTextView)?.updatePlaceholderVisibility()
-                    if parent.isComposing { parent.isComposing = false }
-                    parent.onModifierText(typed)
-                    return
-                }
                 if !parent.isComposing { parent.isComposing = true }
+                if let gen = parent.directGeneration {
+                    parent.onDirectPreedit(gen, textView.text(in: marked) ?? next)
+                }
                 return
             }
             if parent.isComposing {
                 parent.isComposing = false
+                if let gen = parent.directGeneration, next.isEmpty {
+                    parent.onDirectCancelComposition(gen)
+                    return
+                }
             } else if parent.modifierActive(),
-                      let typed = ModifierLatch.appended(old: parent.text, new: next),
+                      let typed = Self.appended(old: parent.text, new: next),
                       typed.utf8.allSatisfy({ $0 < 128 }) {
                 rewriting = true
                 textView.text = parent.text
@@ -447,14 +460,13 @@ struct DraftTextField: UIViewRepresentable {
                 parent.onModifierText(typed)
                 return
             }
-            if let direct = parent.direct {
-                let action = direct.action(text: next, marked: textView.markedTextRange != nil, current: parent.currentDirect())
-                guard action != .wait else { return }
+            if let gen = parent.directGeneration {
+                guard !next.isEmpty else { return }
                 rewriting = true
                 textView.text = ""
                 rewriting = false
                 (textView as? BackspaceTextView)?.updatePlaceholderVisibility()
-                parent.onDirectCommit(action)
+                parent.onDirectFinalize(gen, next)
             } else if parent.text != next {
                 parent.text = next
             }
@@ -469,7 +481,8 @@ struct DraftTextField: UIViewRepresentable {
 
         func textViewDidEndEditing(_ textView: UITextView) {
             guard current else { return }
-            if parent.direct != nil {
+            if let gen = parent.directGeneration {
+                if parent.isComposing { parent.onDirectCancelComposition(gen) }
                 rewriting = true
                 textView.text = ""
                 rewriting = false
@@ -491,7 +504,7 @@ struct DraftTextField: UIViewRepresentable {
         func textView(_ textView: UITextView, shouldChangeTextIn range: NSRange, replacementText text: String) -> Bool {
             guard current else { return false }
             if text == "\n", textView.markedTextRange == nil {
-                if parent.direct != nil {
+                if parent.directGeneration != nil {
                     if parent.isComposing { textViewDidChange(textView) }
                     parent.onSubmit()
                     return false
@@ -503,94 +516,6 @@ struct DraftTextField: UIViewRepresentable {
                 }
             }
             return true
-        }
-
-        // MARK: - UITextFieldDelegate compatibility (used by DirectImeCoordinatorTests)
-
-        func syncText(to field: UITextField) {
-            guard parent.direct == nil else { return }
-            guard !parent.isComposing, field.markedTextRange == nil, field.text != parent.text else { return }
-            field.text = parent.text
-        }
-
-        @objc func editingChanged(_ field: UITextField) {
-            guard !rewriting, current else { return }
-            if parent.direct != nil {
-                guard field.isFirstResponder else { return }
-            }
-            let next = field.text ?? ""
-            if let marked = field.markedTextRange {
-                if parent.modifierActive(), parent.text.isEmpty,
-                   let typed = field.text(in: marked), typed.count == 1,
-                   typed.unicodeScalars.allSatisfy({ $0.isASCII }) {
-                    rewriting = true
-                    field.unmarkText()
-                    field.text = parent.text
-                    rewriting = false
-                    if parent.isComposing { parent.isComposing = false }
-                    parent.onModifierText(typed)
-                    return
-                }
-                if !parent.isComposing { parent.isComposing = true }
-                return
-            }
-            if parent.isComposing {
-                parent.isComposing = false
-            } else if parent.modifierActive(),
-                      let typed = ModifierLatch.appended(old: parent.text, new: next),
-                      typed.utf8.allSatisfy({ $0 < 128 }) {
-                field.text = parent.text
-                parent.onModifierText(typed)
-                return
-            }
-            if let direct = parent.direct {
-                let action = direct.action(text: next, marked: field.markedTextRange != nil, current: parent.currentDirect())
-                guard action != .wait else { return }
-                rewriting = true
-                field.text = ""
-                rewriting = false
-                parent.onDirectCommit(action)
-            } else if parent.text != next { parent.text = next }
-        }
-
-        func textFieldDidBeginEditing(_ textField: UITextField) {
-            if !parent.isFocused { parent.isFocused = true }
-        }
-
-        func textFieldDidChangeSelection(_ textField: UITextField) {
-            if parent.isComposing && textField.markedTextRange == nil {
-                editingChanged(textField)
-            }
-        }
-
-        func textFieldDidEndEditing(_ textField: UITextField) {
-            guard current else { return }
-            if parent.direct != nil {
-                rewriting = true
-                textField.text = ""
-                rewriting = false
-                parent.isComposing = false
-            } else {
-                if textField.markedTextRange != nil {
-                    textField.unmarkText()
-                }
-                let committed = textField.text ?? ""
-                if parent.isComposing { parent.isComposing = false }
-                if parent.text != committed { parent.text = committed }
-            }
-            if parent.isFocused { parent.isFocused = false }
-            DispatchQueue.main.async { [weak self] in
-                guard let self, self.current, !self.parent.isFocused else { return }
-                self.parent.onFocusReleased()
-            }
-        }
-
-        func textFieldShouldReturn(_ textField: UITextField) -> Bool {
-            guard current, textField.markedTextRange == nil else { return false }
-            if parent.isComposing { editingChanged(textField) }
-            parent.onSubmit()
-            syncText(to: textField)
-            return false
         }
     }
 }

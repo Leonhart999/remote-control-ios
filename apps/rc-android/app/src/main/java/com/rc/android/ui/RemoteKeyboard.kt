@@ -22,6 +22,26 @@ import android.widget.EditText
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsAnimationCompat
 import androidx.core.view.WindowInsetsCompat
+import com.rc.android.input.KbmKeyCatalog
+
+/** A Compose gesture or a queued main-thread delivery cannot outlive the editor that requested it. */
+internal class ImeTapHandoff {
+    var generation = 0L
+        private set
+    private var pending: Long? = null
+
+    fun invalidate() { generation++; pending = null }
+    fun send(gesture: Long?, submit: () -> Long?): Boolean {
+        if (gesture != generation) return false
+        pending = submit()
+        return pending != null
+    }
+    fun take(seq: Long): Boolean {
+        if (pending != seq) return false
+        pending = null
+        return true
+    }
+}
 
 /** Windows set-1 scan codes used by the key bar and the keyboard sink. */
 internal object Scan {
@@ -52,38 +72,16 @@ internal object Scan {
     }
 }
 
-private val LetterRows = listOf("qwertyuiop" to 0x10, "asdfghjkl" to 0x1E, "zxcvbnm" to 0x2C)
+private val printableScans = KbmKeyCatalog.allKeys.mapNotNull { key ->
+    key.shortLabel.singleOrNull()?.takeIf { it in '!'..'~' }?.let { it.lowercaseChar() to key.scan }
+}.toMap()
 
-/**
- * US-layout scan code for a character typed while a sticky modifier is active,
- * so Ctrl + "c" from the phone keyboard becomes the real Ctrl+C key, not the text "c".
- * Returns 0 for characters without a key.
- */
-internal fun charToScan(ch: Char): Int {
-    val c = ch.lowercaseChar()
-    for ((row, base) in LetterRows) {
-        val i = row.indexOf(c)
-        if (i >= 0) return base + i
-    }
-    if (c in '1'..'9') return 0x02 + (c - '1')
-    return when (c) {
-        '0' -> 0x0B
-        '-' -> 0x0C
-        '=' -> 0x0D
-        '[' -> 0x1A
-        ']' -> 0x1B
-        ';' -> 0x27
-        '\'' -> 0x28
-        '`' -> 0x29
-        '\\' -> 0x2B
-        ',' -> 0x33
-        '.' -> 0x34
-        '/' -> 0x35
-        ' ' -> Scan.SPACE
-        '\n' -> Scan.ENTER
-        '\t' -> Scan.TAB
-        else -> 0
-    }
+/** US-layout key for a typed shortcut; other text stays text. */
+internal fun charToScan(ch: Char): Int = when (ch) {
+    ' ' -> Scan.SPACE
+    '\n' -> Scan.ENTER
+    '\t' -> Scan.TAB
+    else -> printableScans[ch.lowercaseChar()] ?: 0
 }
 
 internal const val MODIFIER_LOCK_WINDOW_MS = MobileUiTokens.Gesture.modifierLockWindowMs
@@ -91,280 +89,6 @@ internal const val KEY_REPEAT_INITIAL_DELAY_MS = 320L
 
 internal fun keyRepeatIntervalMs(step: Int): Long = (110L - step * 11L).coerceAtLeast(55L)
 
-/**
- * Unified modifier state machine for Ctrl / Alt / Shift / Win:
- * - Short tap (< 380ms, no companion input):
- *     - Ctrl / Alt / Shift (and Mac ⌃):
- *         - Off -> Armed (zero wire packets; one-shot wraps next key or click).
- *         - Armed -> Locked when tapped again within [MODIFIER_LOCK_WINDOW_MS] (sends KeyDown;
- *           stays held until next tap or [releaseAll]).
- *         - Armed -> Off when tapped again after [MODIFIER_LOCK_WINDOW_MS] (zero wire packets).
- *         - Locked -> Off (sends KeyUp).
- *     - Win on Windows: Off -> atomic Win tap (opens Start Menu); Armed/Locked -> Off cleanly.
- * - Holding a modifier finger down never auto-locks:
- *     - With a companion key or pointer action: [promoteHeldModifiersForChord] sends KeyDown
- *       right before the companion input, stays held for repeated chords (e.g. Alt+Tabx3 or
- *       Ctrl+multi-click), and sends KeyUp + returns to Off on finger lift.
- *     - Held >= [MODIFIER_LOCK_WINDOW_MS] and lifted alone without companion input: cancels cleanly
- *       without locking (or opening Start Menu on Win).
- * - Mac host ([macHost]): Win is ⌃ Control there, so it behaves like Ctrl / Alt / Shift.
- */
-internal class ModifierStateMachine(
-    private val states: MutableMap<Int, KeyBarModState>,
-    private val onSendKey: (scan: Int, down: Boolean) -> Unit,
-    private val onTapKey: (scan: Int) -> Unit,
-    private val onSendText: (text: String) -> Unit = {},
-    private val macHost: () -> Boolean = { false },
-    private val clockMs: () -> Long = { System.nanoTime() / 1_000_000L },
-) {
-    /** The Windows-only Win rules: a lone short tap opens Start; holding with a key fires a chord. */
-    private fun isStartKey(scan: Int): Boolean = scan == Scan.WIN && !macHost()
-
-    private val pressedModifiers = LinkedHashSet<Int>()
-    private val chordActiveModifiers = LinkedHashSet<Int>()
-    private val wireDownModifiers = LinkedHashSet<Int>()
-    private val wireDownKeys = LinkedHashSet<Int>()
-    private val latchedArmedModifiers = LinkedHashSet<Int>()
-    private val downAtMs = mutableMapOf<Int, Long>()
-    private val armedAtMs = mutableMapOf<Int, Long>()
-    private var gestureGeneration = 0L
-
-    private fun ensureWireDown(scan: Int) {
-        if (wireDownModifiers.add(scan)) {
-            onSendKey(scan, true)
-        }
-    }
-
-    private fun ensureWireUp(scan: Int) {
-        if (wireDownModifiers.remove(scan)) {
-            onSendKey(scan, false)
-        }
-    }
-
-    fun hasActiveModifier(): Boolean =
-        pressedModifiers.isNotEmpty() || states.values.any { it != KeyBarModState.Off }
-
-    fun onModifierDown(scan: Int): Long {
-        pressedModifiers.add(scan)
-        chordActiveModifiers.remove(scan)
-        downAtMs[scan] = clockMs()
-        return gestureGeneration
-    }
-
-    /** Retained for call-site compatibility; holding a modifier no longer auto-locks. */
-    fun onModifierLongPress(scan: Int, gesture: Long = gestureGeneration): Boolean = false
-
-    fun onModifierUp(scan: Int, canceled: Boolean = false, gesture: Long = gestureGeneration) {
-        if (gesture != gestureGeneration) return
-        val wasPressed = pressedModifiers.remove(scan)
-        val downAt = downAtMs.remove(scan)
-        if (chordActiveModifiers.remove(scan)) {
-            ensureWireUp(scan)
-            armedAtMs.remove(scan)
-            states[scan] = KeyBarModState.Off
-            return
-        }
-        if (!wasPressed || canceled) return
-
-        val now = clockMs()
-        val heldMs = if (downAt != null) (now - downAt).coerceAtLeast(0L) else 0L
-        val isLongHold = heldMs >= MODIFIER_LOCK_WINDOW_MS
-
-        val prev = states[scan] ?: KeyBarModState.Off
-        if (isStartKey(scan)) {
-            when (prev) {
-                KeyBarModState.Off -> {
-                    if (!isLongHold) onTapKey(Scan.WIN)
-                }
-                KeyBarModState.Armed -> {
-                    armedAtMs.remove(scan)
-                    states[scan] = KeyBarModState.Off
-                }
-                KeyBarModState.Locked -> {
-                    ensureWireUp(scan)
-                    armedAtMs.remove(scan)
-                    states[scan] = KeyBarModState.Off
-                }
-            }
-        } else {
-            when (prev) {
-                KeyBarModState.Off -> {
-                    if (!isLongHold) {
-                        states[scan] = KeyBarModState.Armed
-                        armedAtMs[scan] = now
-                    }
-                }
-                KeyBarModState.Armed -> {
-                    val lastArmed = armedAtMs.remove(scan)
-                    val withinWindow = !isLongHold && lastArmed != null && (now - lastArmed) <= MODIFIER_LOCK_WINDOW_MS
-                    if (withinWindow) {
-                        states[scan] = KeyBarModState.Locked
-                        ensureWireDown(scan)
-                    } else {
-                        states[scan] = KeyBarModState.Off
-                    }
-                }
-                KeyBarModState.Locked -> {
-                    ensureWireUp(scan)
-                    armedAtMs.remove(scan)
-                    states[scan] = KeyBarModState.Off
-                }
-            }
-        }
-    }
-
-    /**
-     * Promotes any currently held modifier fingers into active Hold-Chord state and sends their
-     * KeyDown immediately before a companion key or mouse event.
-     */
-    fun promoteHeldModifiersForChord() {
-        for (scan in pressedModifiers.toList()) {
-            chordActiveModifiers.add(scan)
-            if (states[scan] != KeyBarModState.Locked) {
-                states[scan] = KeyBarModState.Armed
-            }
-            ensureWireDown(scan)
-        }
-    }
-
-    /** Atomically fires a single key wrapped in any Armed modifiers, preserving Locked/HoldChord mods. */
-    fun fireKey(scan: Int) {
-        promoteHeldModifiersForChord()
-        val armedToWrap = states.entries
-            .filter { it.value == KeyBarModState.Armed && it.key !in wireDownModifiers }
-            .map { it.key }
-        for (m in armedToWrap) onSendKey(m, true)
-        onTapKey(scan)
-        for (m in armedToWrap.asReversed()) onSendKey(m, false)
-        clearUnheldArmed()
-    }
-
-    /** Atomically fires a shortcut chord (e.g. Ctrl+C, Ctrl+Shift+Esc) while respecting active mods. */
-    fun fireChord(mods: List<Int>, scan: Int) {
-        promoteHeldModifiersForChord()
-        val armedToWrap = states.entries
-            .filter { it.value == KeyBarModState.Armed && it.key !in wireDownModifiers && it.key !in mods }
-            .map { it.key }
-        val chordModsToWrap = mods.filter { it !in wireDownModifiers }
-        val allToWrap = armedToWrap + chordModsToWrap
-        for (m in allToWrap) onSendKey(m, true)
-        onTapKey(scan)
-        for (m in allToWrap.asReversed()) onSendKey(m, false)
-        clearUnheldArmed()
-    }
-
-    /** Fires ASCII text as chord keys while modifiers are active, then clears Armed modifiers. */
-    fun fireModifierChordText(text: String) {
-        promoteHeldModifiersForChord()
-        val armedToWrap = states.entries
-            .filter { it.value == KeyBarModState.Armed && it.key !in wireDownModifiers }
-            .map { it.key }
-        for (m in armedToWrap) onSendKey(m, true)
-        for (ch in text) {
-            val scan = charToScan(ch)
-            if (scan != 0) onTapKey(scan) else onSendText(ch.toString())
-        }
-        for (m in armedToWrap.asReversed()) onSendKey(m, false)
-        clearUnheldArmed()
-    }
-
-    /** Clears one-shot Armed modifiers (zero wire packets since Armed never sent KeyDown). */
-    fun releaseArmed() {
-        clearUnheldArmed()
-    }
-
-    private fun clearUnheldArmed() {
-        val toClear = states.entries
-            .filter { it.value == KeyBarModState.Armed && it.key !in chordActiveModifiers && it.key !in wireDownModifiers }
-            .map { it.key }
-        for (m in toClear) {
-            armedAtMs.remove(m)
-            states[m] = KeyBarModState.Off
-        }
-    }
-
-    /** Presses a physical key down, latching any Armed modifiers on the wire until all held keys release. */
-    fun onKeyDown(scan: Int): Long {
-        promoteHeldModifiersForChord()
-        for ((m, st) in states) {
-            if (st == KeyBarModState.Armed && m !in wireDownModifiers) {
-                latchedArmedModifiers.add(m)
-                ensureWireDown(m)
-            }
-        }
-        wireDownKeys.add(scan)
-        onSendKey(scan, true)
-        return gestureGeneration
-    }
-
-    /** Emits a physical key-repeat KeyDown without KeyUp while the same press gesture is still held. */
-    fun onKeyRepeat(scan: Int, gesture: Long) {
-        if (gesture == gestureGeneration && scan in wireDownKeys) {
-            onSendKey(scan, true)
-        }
-    }
-
-    private fun releaseLatchedArmedModifiers() {
-        if (latchedArmedModifiers.isEmpty()) return
-        val toRelease = latchedArmedModifiers.toList().asReversed()
-        latchedArmedModifiers.clear()
-        for (m in toRelease) {
-            if (states[m] != KeyBarModState.Locked && m !in chordActiveModifiers) {
-                ensureWireUp(m)
-                armedAtMs.remove(m)
-                states[m] = KeyBarModState.Off
-            }
-        }
-    }
-
-    /** Releases a physical key; once all held keys are up, releases any one-shot latched Armed modifiers. */
-    fun onKeyUp(scan: Int, gesture: Long) {
-        if (gesture != gestureGeneration) return
-        if (wireDownKeys.remove(scan)) {
-            onSendKey(scan, false)
-        }
-        if (wireDownKeys.isEmpty()) {
-            releaseLatchedArmedModifiers()
-        }
-    }
-
-    /** Releases held physical keys and any one-shot latched Armed modifiers, preserving Locked and unlatched Armed modifiers. */
-    fun releaseHeldKeys() {
-        val held = wireDownKeys.toList()
-        wireDownKeys.clear()
-        for (scan in held) {
-            onSendKey(scan, false)
-        }
-        releaseLatchedArmedModifiers()
-    }
-
-    /** Releases every key and modifier currently held on the wire and resets all UI states to Off. */
-    fun releaseAll() {
-        for (scan in wireDownKeys.toList()) {
-            onSendKey(scan, false)
-        }
-        for (scan in wireDownModifiers.toList()) {
-            onSendKey(scan, false)
-        }
-        resetAfterGlobalRelease()
-    }
-
-    /** The global ReleaseAll handles the wire state. Forget old fingers and locks without sending KeyUp. */
-    fun resetAfterGlobalRelease() {
-        // A delayed callback from either keyboard bar must not act on a new press of the same key.
-        gestureGeneration++
-        wireDownKeys.clear()
-        latchedArmedModifiers.clear()
-        wireDownModifiers.clear()
-        pressedModifiers.clear()
-        chordActiveModifiers.clear()
-        downAtMs.clear()
-        armedAtMs.clear()
-        for (scan in states.keys.toList()) {
-            states[scan] = KeyBarModState.Off
-        }
-    }
-}
 
 /** Half-open UTF-16 deletion span `[start, end)` inside the local composing buffer. */
 internal data class DraftDeleteSpan(val start: Int, val end: Int)
@@ -492,22 +216,15 @@ internal fun shouldForwardDraftEmptyBackspace(
  *   directly to the remote PC and the hidden buffer is cleared.
  * - Backspace, Delete, Enter, Escape, and Tab go straight to the remote PC whenever no active
  *   IME composition is in progress.
- * - When a sticky modifier (Ctrl / Alt / Shift / Win) is armed or locked, single ASCII keys
- *   are routed through `onModifierChordText` so shortcuts like Ctrl+C work from the phone IME.
+ * - Rust routes finalized text through the active layout when a shortcut is armed.
  */
 internal class RemoteDirectImeView(context: Context) : EditText(context) {
     interface Listener {
-        /** Sends committed text straight to the remote PC, optionally followed by Enter. */
-        fun onCommitText(text: String, withEnter: Boolean = false)
+        /** Returns true when Rust consumed the finalized text as a shortcut. */
+        fun onCommitText(text: String): Boolean
 
         /** Sends a single hardware key scan code to the remote PC. */
         fun onKey(scan: Int)
-
-        /** Sends typed text as modifier chord keys while Ctrl/Alt/Win/Shift is armed. */
-        fun onModifierChordText(text: String)
-
-        /** True while a sticky modifier (Ctrl / Alt / Win / Shift) is active. */
-        fun modifierActive(): Boolean
 
         /** Called on frame 0 when the system IME hide animation starts. */
         fun onImeHideAnimationStart() {}
@@ -562,7 +279,7 @@ internal class RemoteDirectImeView(context: Context) : EditText(context) {
                 actionId == EditorInfo.IME_ACTION_SEARCH ||
                 (actionId == EditorInfo.IME_NULL && (event == null || event.action == KeyEvent.ACTION_DOWN))
             if (isAction) {
-                flushPendingAndEnter(fromIme = true)
+                sendImeEnter()
                 true
             } else {
                 false
@@ -605,21 +322,13 @@ internal class RemoteDirectImeView(context: Context) : EditText(context) {
         return true
     }
 
-    private fun flushPendingAndEnter(fromIme: Boolean) {
-        if (!acceptsInput()) return
-        if (fromIme) {
-            val now = SystemClock.uptimeMillis()
-            if (now - lastImeEnterMs < 70L) return
-            lastImeEnterMs = now
-        }
-        val pending = editableText?.toString().orEmpty()
-        if (pending.isNotEmpty()) {
-            editableText?.clear()
-            imm.restartInput(this)
-            listener?.onCommitText(pending, withEnter = true)
-        } else {
-            listener?.onKey(Scan.ENTER)
-        }
+    private fun sendImeEnter() {
+        // An editor action is not a commit. Let the IME finish its composing span first.
+        if (!acceptsInput() || !editableText.isNullOrEmpty()) return
+        val now = SystemClock.uptimeMillis()
+        if (now - lastImeEnterMs < 70L) return
+        lastImeEnterMs = now
+        listener?.onKey(Scan.ENTER)
     }
 
     private fun clearComposition() {
@@ -695,7 +404,7 @@ internal class RemoteDirectImeView(context: Context) : EditText(context) {
         if (!acceptsInput()) return false
         when (keyCode) {
             KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> {
-                flushPendingAndEnter(fromIme = true)
+                sendImeEnter()
                 return true
             }
             KeyEvent.KEYCODE_DEL -> {
@@ -731,7 +440,7 @@ internal class RemoteDirectImeView(context: Context) : EditText(context) {
         if (!acceptsInput()) return null
         val base = super.onCreateInputConnection(outAttrs) ?: return null
         var active = true
-        val restartIfActive = Runnable { if (active) imm.restartInput(this) }
+
         outAttrs.imeOptions = (outAttrs.imeOptions and EditorInfo.IME_MASK_ACTION.inv()) or
             EditorInfo.IME_ACTION_NONE or
             EditorInfo.IME_FLAG_NO_EXTRACT_UI or
@@ -812,13 +521,8 @@ internal class RemoteDirectImeView(context: Context) : EditText(context) {
                     endBatchEdit()
                 }
                 imm.updateSelection(this@RemoteDirectImeView, 0, 0, -1, -1)
-                if (committed.isNotEmpty()) {
-                    if (l.modifierActive()) {
-                        l.onModifierChordText(committed)
-                        post(restartIfActive)
-                    } else {
-                        l.onCommitText(committed, withEnter = false)
-                    }
+                if (committed.isNotEmpty() && l.onCommitText(committed)) {
+                    post { if (active) imm.restartInput(this@RemoteDirectImeView) }
                 }
                 return true
             }
@@ -835,24 +539,11 @@ internal class RemoteDirectImeView(context: Context) : EditText(context) {
                         endBatchEdit()
                     }
                     imm.updateSelection(this@RemoteDirectImeView, 0, 0, -1, -1)
-                    if (l.modifierActive()) {
-                        l.onModifierChordText(pending)
-                    } else {
-                        l.onCommitText(pending, withEnter = false)
-                    }
+                    l.onCommitText(pending)
                 }
                 return res
             }
 
-            override fun setComposingText(txt: CharSequence?, newCursorPosition: Int): Boolean {
-                val l = listener
-                if (l != null && l.modifierActive() && editableText.isNullOrEmpty() && txt != null && txt.length == 1 && txt[0].code < 128) {
-                    l.onModifierChordText(txt.toString())
-                    post(restartIfActive)
-                    return true
-                }
-                return super.setComposingText(txt, newCursorPosition)
-            }
 
             override fun sendKeyEvent(event: KeyEvent): Boolean {
                 when (event.keyCode) {
@@ -886,7 +577,7 @@ internal class RemoteDirectImeView(context: Context) : EditText(context) {
                     }
                     KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> {
                         if (event.action == KeyEvent.ACTION_DOWN) {
-                            flushPendingAndEnter(fromIme = true)
+                            sendImeEnter()
                         }
                         return true
                     }
@@ -977,6 +668,8 @@ internal class MorphDraftEditText(context: Context) : EditText(context) {
             onLineCountChangedCallback(count)
         }
     }
+
+    val hasPreedit: Boolean get() = BaseInputConnection.getComposingSpanStart(editableText) >= 0
 
     private fun isBufferEmptyWithoutComposing(): Boolean {
         val e = editableText ?: return true

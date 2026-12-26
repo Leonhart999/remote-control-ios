@@ -154,8 +154,7 @@ class GameMouseCapture(private val vm: RcViewModel) {
 
     private fun captured(e: MotionEvent): Boolean {
         if (!armed) return false
-        val state = vm.ui.value
-        if (state.layer != AppLayer.Fullscreen || state.sessionPhase != SessionPhase.Connected) {
+        if (vm.activeKeyboard?.available != true) {
             releaseTransient()
             return true
         }

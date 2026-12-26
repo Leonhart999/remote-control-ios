@@ -1,156 +1,115 @@
-// Locked N-API contract for `libentry.so` (HarmonyOS NEXT native bridge).
-// Event-driven push via napi_threadsafe_function (zero 40ms polling).
+// Unified N-API contract for `libentry.so` (HarmonyOS NEXT native bridge over `rc-mobile-ffi`).
+// Event-driven push via napi_threadsafe_function (zero polling, zero C++ JSON building).
 
-export type EventCallback = (eventJson: string) => void;
+export type StatePatchCallback = (domainId: number, json: string) => void;
 export type BinaryEventCallback = (
-  kind: string,
+  kind: number,
   sessionToken: number,
   metaJson: string,
   data: ArrayBuffer
 ) => void;
+export type CursorPosCallback = (
+  sessionToken: number,
+  xNorm: number,
+  yNorm: number,
+  visible: boolean
+) => void;
+export type SystemKeyCallback = (keyCode: number, down: boolean) => void;
 
-export interface MediaStats {
-  decodedFrames: number;
-  droppedFrames: number;
-  decodeErrors: number;
-  audioUnderruns: number;
-  codec: string;
-  hardware: boolean;
-}
-
-// Engine lifecycle & event push registration
-export function init(filesDir: string, deviceName: string): string;
+// Control plane
+export function init(configJson: string): number;
 export function dispatchJson(reqJson: string): string;
-export function setEventHandler(cb: EventCallback): void;
+export function dispatchJsonAsync(reqJson: string): Promise<string>;
+export function disconnect(): void;
+export function onForeground(): void;
+export function onBackground(): void;
+
+// Event handlers
+export function setStatePatchHandler(cb: StatePatchCallback): void;
 export function setBinaryHandler(cb: BinaryEventCallback): void;
+export function setCursorPosHandler(cb: CursorPosCallback): void;
+export function setSystemKeyHandler(cb: SystemKeyCallback): void;
+export function onFirstFrame(cb: (sessionToken: number) => void): void;
 export function clearEventHandlers(): void;
 
-// Surface binding (XComponent surfaceId)
+// Surface binding & media lifecycle
 export function attachSurface(surfaceId: string): boolean;
 export function detachSurface(surfaceId: string): void;
 export function setSurfaceSize(surfaceId: string, width: number, height: number): void;
-export function getMediaStats(): MediaStats;
+export function mediaBegin(sessionToken: number): void;
+export function mediaEnd(sessionToken: number): void;
+export function mediaMarkStreamSwitch(sessionToken: number): void;
+export function mediaInvalidatePicture(sessionToken: number): void;
 
-// Network & lifecycle plumbing
-export function setDnsServers(csv: string): void;
-export function setBroadcasts(csv: string): void;
-export function setLocalSubnets(csv: string): void;
-export function networkChanged(): void;
-export function onForeground(): void;
-export function onBackground(): void;
-export function diagnoseNetwork(netInfoJson: string, platform: string): Promise<string>;
-
-// Identity, discovery, relay, EasyTier
-export function setLanguage(lang: string): void;
-export function setSelfForm(form: number): void;
-export function triggerScan(): void;
-export function pasteCode(text: string): Promise<string>;
-export function decodeRoom(code: string): string;
-export function setEasyTier(code: string): boolean;
-export function removeOwnRelay(url: string): void;
-
-// Session & display
-export function hasHevcHwDecoder(): boolean;
-export function setHevcSupported(supported: boolean): void;
-export function fallbackToH264(sessionToken: number): boolean;
-export function connect(
-  idHex: string,
-  fitW: number,
-  fitH: number,
-  fps: number,
-  relayOnly: boolean,
-  screenW: number,
-  screenH: number,
-  screenHz: number,
-  watchWindows: number,
+// Zero-JSON hot paths
+export function feedTouch(sessionToken: number, words: number[], nowMs: number): number;
+export function feedStylus(
   sessionToken: number,
-  displayOverride: string
-): string;
-export function confirmInitialDisplay(sessionToken: number): boolean;
-export function setRelayOnly(relayOnly: boolean): void;
-export function disconnect(): void;
-export function selectMonitor(index: number): void;
-export function setMonitorDpi(monitorId: string, dpiPercent: number): void;
-export function setWatchWindows(mode: number): void;
-export function focusWindow(hwnd: string): void;
-export function focusWindowForPreview(sessionToken: number, hwnd: string): void;
-export function moveWindowToMonitor(hwnd: string, monitor: number): void;
-export function createVirtualDisplay(
-  idHex: string,
-  followController: boolean,
-  width: number,
-  height: number,
-  hz: number,
-  markHasAuto: boolean,
-  isAutoKind: boolean
-): void;
-export function closeVirtualDisplay(id: string): void;
-export function installVirtualDisplayDriver(): void;
-export function installGamepadDriver(): void;
-export function setPrivacyScreen(on: boolean): void;
-export function setPrivacyOverlay(idHex: string, sessionToken: number, overlay: boolean): void;
-export function sendLockOnDisconnect(idHex: string, sessionToken: number, on: boolean): void;
-export function requestKeyframe(): void;
-export function setQuality(
-  fitW: number,
-  fitH: number,
-  shortSide: number,
-  fps: number,
-  kbps: number,
-  yuv444: boolean,
-  autoFps: boolean
-): void;
-
-// Audio
-export function setAudioEnabled(enabled: boolean): void;
-export function setAudioDeviceRate(rateHz: number): void;
-export function toggleAudioEnabled(): void;
-export function setAudioVolume(volume: number, commit: boolean): void;
-export function setHostAudioVolume(volume: number, commit: boolean): void;
-export function toggleHostAudioMute(): void;
-export function setAudioOptions(lossless: boolean, channels: number): void;
-
-// Input, IME, unlock, clipboard, files
-export function sendMouseMove(x: number, y: number): void;
-export function sendMouseDelta(dx: number, dy: number): void;
-export function sendMouseButton(button: number, down: boolean): void;
-export function sendTouchFrame(words: number[]): void;
-export function sendPen(
   phase: number,
   x: number,
   y: number,
   pressure: number,
   tiltX: number,
   tiltY: number,
-  flags: number
-): void;
-export function sendGamepadState(
+  flags: number,
+  nowMs: number
+): number;
+export function feedMouse(
+  sessionToken: number,
+  kind: number,
+  x: number,
+  y: number,
+  buttons: number,
+  dx: number,
+  dy: number,
+  nowMs: number
+): number;
+export function feedKey(sessionToken: number, scan: number, down: boolean): number;
+export function feedText(sessionToken: number, text: string): number;
+export function feedGamepad(
+  sessionToken: number,
   slot: number,
   activeMask: number,
-  buttons: number,
+  xinputMask: number,
   lt: number,
   rt: number,
   lx: number,
   ly: number,
   rx: number,
   ry: number
-): void;
-export function sendWheel(delta: number, horizontal: boolean): void;
-export function sendKey(scan: number, down: boolean): void;
-// Diverted keys arrive as `systemKey` events; needs ohos.permission.INTERCEPT_INPUT_EVENT.
+): number;
+
+export function feedGyro(
+  sessionToken: number,
+  gx: number,
+  gy: number,
+  gz: number,
+  dtSec: number,
+  rot: number
+): number;
+export interface FrameEffects {
+  status: number;
+  viewportScale: number;
+  viewportPanX: number;
+  viewportPanY: number;
+  hapticsCue: number;
+  wantsVsync: boolean;
+  nextDeadlineMs: number;
+}
+
+export function tickFrame(sessionToken: number, nowMs: number): FrameEffects;
+export function imeProbe(sessionToken: number, seq: number, x: number, y: number): number;
+export function imeEdit(sessionToken: number, kind: number, generation: number, text: string): number;
+export function sendClipboardText(sessionToken: number, text: string, manual: boolean): number;
+export function sendClipboardImage(sessionToken: number, png: ArrayBuffer, manual: boolean): number;
+export function reportMedia(
+  sessionToken: number,
+  kind: number,
+  ptsOrRate: number,
+  w: number,
+  h: number
+): number;
+
+// HarmonyOS key interception (needs ohos.permission.INTERCEPT_INPUT_EVENT)
 export function canInterceptKeys(): boolean;
 export function setKeyIntercept(on: boolean): boolean;
-export function sendText(text: string): void;
-export function imeTapUp(token: number, seq: number): void;
-export function imeProbe(sessionId: number, seq: number, x: number, y: number): void;
-export function sendUnlock(secret: string, isPin: boolean, autoUnlock: boolean): void;
-export function releaseAll(): void;
-export function openFileTransferDir(): void;
-export function sendClipboardText(text: string): void;
-export function sendClipboardImage(png: ArrayBuffer): void;
-
-// Files
-export function sendFiles(json: string): boolean;
-export function sendFileText(json: string): boolean;
-export function cancelFileTransfer(json: string): boolean;
-export function retryFileTransfer(json: string): boolean;

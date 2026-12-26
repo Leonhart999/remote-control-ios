@@ -11,22 +11,22 @@ struct HubLayoutResult: Equatable {
 }
 
 enum HubLayout {
-    static let gap: CGFloat = MobileUiTokens.HubLayout.gap
-    static let cardGap: CGFloat = MobileUiTokens.HubLayout.cardGap
-    static let cardMinW: CGFloat = MobileUiTokens.HubLayout.cardMinW
-    static let cardMaxW: CGFloat = MobileUiTokens.HubLayout.cardMaxW
-    static let sideListMinW: CGFloat = MobileUiTokens.HubLayout.sideListMinW
-    static let tvMaxFraction: CGFloat = MobileUiTokens.HubLayout.tvMaxFraction
+    static let gap: CGFloat = MobileUiTokens.hubLayoutGap
+    static let cardGap: CGFloat = MobileUiTokens.hubLayoutCardGap
+    static let cardMinW: CGFloat = MobileUiTokens.hubLayoutCardMinW
+    static let cardMaxW: CGFloat = MobileUiTokens.hubLayoutCardMaxW
+    static let sideListMinW: CGFloat = MobileUiTokens.hubLayoutSideListMinW
+    static let tvMaxFraction: CGFloat = MobileUiTokens.hubLayoutTvMaxFraction
     /// Outer corner radius of the hub desktop preview ("TV"), matching Android `HUB_TV_RADIUS`.
     static let tvRadius: CGFloat = 14
     /// Side by side wins when its picture is at least this share of the stacked one's.
-    static let sideBias: CGFloat = MobileUiTokens.HubLayout.sideBias
+    static let sideBias: CGFloat = MobileUiTokens.hubLayoutSideBias
     /// Room the floating dock needs below the TV (side-by-side) or cards (stacked).
-    static let dockRoom: CGFloat = MobileUiTokens.HubLayout.dockRoom
+    static let dockRoom: CGFloat = MobileUiTokens.hubLayoutDockRoom
 
     /// Height of a window card: a full-bleed 16:10.8 thumbnail.
     static func cardHeight(_ cardW: CGFloat) -> CGFloat {
-        cardW * MobileUiTokens.HubLayout.cardAspectHeight / MobileUiTokens.HubLayout.cardAspectWidth
+        cardW * MobileUiTokens.hubLayoutCardAspectHeight / MobileUiTokens.hubLayoutCardAspectWidth
     }
 
     /// Cards stay between `cardMinW` and `cardMaxW` wide; up to 4 columns, 5 on very wide screens.
@@ -135,9 +135,9 @@ struct HubStageFit: Equatable {
         }
         let pRatio: CGFloat = (pw > 0 && ph > 0) ? (CGFloat(pw) / CGFloat(ph)) : (fw / fh)
         let fRatio = fw / fh
-        let mismatch = max(fRatio / pRatio, pRatio / fRatio) - 1 > MobileUiTokens.HubLayout.stageMismatchThreshold
+        let mismatch = max(fRatio / pRatio, pRatio / fRatio) - 1 > MobileUiTokens.hubLayoutStageMismatchThreshold
         let pad: CGFloat = mismatch
-            ? min(max((min(fw, fh) * MobileUiTokens.HubLayout.stagePadRatio).rounded(), MobileUiTokens.HubLayout.stagePadMin), MobileUiTokens.HubLayout.stagePadMax)
+            ? min(max((min(fw, fh) * MobileUiTokens.hubLayoutStagePadRatio).rounded(), MobileUiTokens.hubLayoutStagePadMin), MobileUiTokens.hubLayoutStagePadMax)
             : 0
         let availW = max(fw - 2 * pad, 1)
         let availH = max(fh - 2 * pad, 1)
@@ -156,7 +156,7 @@ struct HubStageFit: Equatable {
         let ox = (fw - vw) * 0.5
         let oy = (fh - vh) * 0.5
         let innerR: CGFloat = mismatch
-            ? min(max(min(outerR - pad * 0.38, min(vw, vh) * 0.12).rounded(), MobileUiTokens.HubLayout.stageInnerRadiusMin), MobileUiTokens.HubLayout.stageInnerRadiusMax)
+            ? min(max(min(outerR - pad * 0.38, min(vw, vh) * 0.12).rounded(), MobileUiTokens.hubLayoutStageInnerRadiusMin), MobileUiTokens.hubLayoutStageInnerRadiusMax)
             : outerR
         return HubStageFit(
             rect: CGRect(x: ox, y: oy, width: vw, height: vh),

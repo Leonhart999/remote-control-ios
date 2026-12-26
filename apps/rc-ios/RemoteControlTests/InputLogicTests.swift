@@ -84,39 +84,4 @@ final class InputLogicTests: XCTestCase {
             window: CGRect(x: 0.2, y: 0.2, width: 0.5, height: 0.5), container: .zero, stream: stream
         ))
     }
-
-    // MARK: ModifierLatch.lock (accessibility action 锁定)
-
-    func testLockPressesAnIdleModifierAndKeepsIt() {
-        var latch = ModifierLatch()
-        XCTAssertEqual(latch.lock(Scan.ctrl), [ModifierLatch.KeyEvent(scan: Scan.ctrl, down: true)])
-        XCTAssertEqual(latch.state(Scan.ctrl), .locked)
-        // The next key does not lift a locked modifier.
-        XCTAssertEqual(latch.releaseArmed(), [])
-        XCTAssertEqual(latch.state(Scan.ctrl), .locked)
-        // A tap lifts it.
-        XCTAssertEqual(latch.toggle(Scan.ctrl, nowMs: 100), [ModifierLatch.KeyEvent(scan: Scan.ctrl, down: false)])
-        XCTAssertEqual(latch.state(Scan.ctrl), .off)
-    }
-
-    func testLockOnArmedModifierSendsNothingMore() {
-        var latch = ModifierLatch()
-        XCTAssertEqual(latch.toggle(Scan.shift, nowMs: 1000), [ModifierLatch.KeyEvent(scan: Scan.shift, down: true)])
-        XCTAssertEqual(latch.state(Scan.shift), .armed)
-        // Already down on the computer: locking only changes the state.
-        XCTAssertEqual(latch.lock(Scan.shift), [])
-        XCTAssertEqual(latch.state(Scan.shift), .locked)
-        XCTAssertEqual(latch.lock(Scan.shift), [], "locking twice is a no-op")
-        XCTAssertEqual(latch.releaseAll(), [ModifierLatch.KeyEvent(scan: Scan.shift, down: false)])
-        XCTAssertFalse(latch.anyActive)
-    }
-
-    func testLockDoesNotTurnTheNextTapIntoALock() {
-        var latch = ModifierLatch()
-        _ = latch.lock(Scan.alt)
-        XCTAssertEqual(latch.toggle(Scan.alt, nowMs: 5000), [ModifierLatch.KeyEvent(scan: Scan.alt, down: false)])
-        // A fresh tap soon after arms again, as usual.
-        XCTAssertEqual(latch.toggle(Scan.alt, nowMs: 5100), [ModifierLatch.KeyEvent(scan: Scan.alt, down: true)])
-        XCTAssertEqual(latch.state(Scan.alt), .armed)
-    }
 }

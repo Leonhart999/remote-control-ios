@@ -84,21 +84,6 @@ final class SessionIsolationRegressionTests: XCTestCase {
         XCTAssertTrue(LocalAudioVolume().merge(snapshot, with: merged).isAudible)
     }
 
-    func testHardwareCtrlStaysDownWhenOneShotCtrlIsConsumed() {
-        var keys = ModifierOwnership()
-        XCTAssertEqual(keys.setHardwareModifier(Scan.ctrl, down: true), [.init(scan: Scan.ctrl, down: true)])
-        XCTAssertTrue(keys.toggle(Scan.ctrl, nowMs: 1).isEmpty)
-        XCTAssertTrue(keys.releaseArmed().isEmpty)
-        XCTAssertTrue(keys.isHeld(Scan.ctrl))
-        XCTAssertEqual(keys.setHardwareModifier(Scan.ctrl, down: false), [.init(scan: Scan.ctrl, down: false)])
-    }
-
-    func testDraftChunksPreserveUnicodeAtWireLimit() throws {
-        let prefix = String(repeating: "中", count: Int(UInt16.max) / 3)
-        XCTAssertEqual(try XCTUnwrap(DraftWireChunks.splitRun(prefix + "🙂")), [prefix, "🙂"])
-        XCTAssertEqual(DraftWireChunks.segments("a\r\nb\tc"), [.text("a"), .key(Scan.enter), .text("b"), .key(Scan.tab), .text("c")])
-    }
-
     func testMovingPinchCentroidMaintainsAnchor() {
         let size = CGSize(width: 1000, height: 800)
         let pan = ViewMapping.pinchPan(currentPan: .zero, scale: 2, newScale: 2.5,

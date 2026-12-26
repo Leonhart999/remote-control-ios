@@ -47,7 +47,7 @@ struct KeyCap: View {
         private static let danger = Color(red: 1, green: 69 / 255, blue: 58 / 255)
         private var fill: Color {
             switch state {
-            case .locked: return KeyCap.activeFill
+            case .locked: return MobileUiTokens.capsuleToggleActiveFill
             case .armed: return .white.opacity(0x47 / 255)
             case .off: return key.danger ? Self.danger.opacity(0x29 / 255) : .white.opacity(0x1A / 255)
             }
@@ -60,7 +60,7 @@ struct KeyCap: View {
             }
         }
         private var ink: Color {
-            if state == .locked { return Theme.ControlCenter.inkDark }
+            if state == .locked { return MobileUiTokens.capsuleToggleActiveInk }
             return key.danger ? Color(red: 1, green: 105 / 255, blue: 97 / 255) : .white
         }
 
@@ -78,22 +78,20 @@ struct KeyCap: View {
             .background(fill, in: Capsule())
             .overlay { Capsule().strokeBorder(border, lineWidth: 0.5) }
             .overlay(alignment: .bottom) {
-                KeyCap.lockMark(state).colorMultiply(ink)
+                KeyCap.lockMark(state)
             }
             .contentShape(Capsule())
         }
     }
 
-    static let activeFill = Color(red: 245 / 255, green: 245 / 255, blue: 247 / 255)
-
     private func handlePressChange(_ pressing: Bool) {
         guard key.repeats else { return }
         if pressing {
             didRepeat = false
-            let r = KeyRepeater {
+            let r = KeyRepeater(action: {
                 didRepeat = true
                 action()
-            }
+            })
             repeater = r
             r.start()
         } else {
@@ -106,20 +104,12 @@ struct KeyCap: View {
         repeater = nil
     }
 
-    static func fill(_ state: ModifierState) -> Color {
-        switch state {
-        case .off: return Theme.Colors.onGlassFill
-        case .armed: return Theme.Colors.onGlassActive
-        case .locked: return Color.accentColor.opacity(0.9)
-        }
-    }
-
     /// A short bar under a locked modifier, so locked and armed differ by more than colour.
     @ViewBuilder
     static func lockMark(_ state: ModifierState) -> some View {
         if state == .locked {
             Capsule()
-                .fill(Color.white)
+                .fill(MobileUiTokens.capsuleToggleActiveInk)
                 .frame(width: 14, height: 3)
                 .padding(.bottom, 4)
                 .accessibilityHidden(true)

@@ -61,14 +61,13 @@ import com.rc.android.input.KbmGyroMode
 import com.rc.android.input.KbmImportErrorCode
 import com.rc.android.input.KbmImportResult
 import com.rc.android.input.KbmProfile
-import com.rc.android.input.KbmStrings
 import kotlinx.coroutines.delay
 import java.util.Locale
 import kotlin.math.roundToInt
 
-private fun KbmProfile.displayName(s: KbmStrings) = when (id) {
-    KBM_BUILTIN_FPS_ID -> s.templateFpsName
-    KBM_BUILTIN_MMO_ID -> s.templateMmoName
+private fun KbmProfile.displayName(zh: Boolean) = when (id) {
+    KBM_BUILTIN_FPS_ID -> MobileUiStrings.kbmTemplateFpsName(zh)
+    KBM_BUILTIN_MMO_ID -> MobileUiStrings.kbmTemplateMmoName(zh)
     else -> name
 }
 
@@ -82,7 +81,7 @@ internal fun ControlCenterKbmPage(
     enabled: Boolean,
     activeProfile: KbmProfile,
     profiles: List<KbmProfile>,
-    strings: KbmStrings,
+    zh: Boolean,
     onBack: () -> Unit,
     onToggleEnabled: (Boolean) -> Unit,
     onSelectProfile: (String) -> Unit,
@@ -129,7 +128,7 @@ internal fun ControlCenterKbmPage(
                     verticalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
                     Text(
-                        text = strings.showToggleTitle,
+                        text = MobileUiStrings.kbmShowToggleTitle(zh),
                         color = L2Text1,
                         fontSize = 13.sp,
                         fontWeight = FontWeight.SemiBold,
@@ -138,7 +137,7 @@ internal fun ControlCenterKbmPage(
                         style = L2TightTextStyle,
                     )
                     Text(
-                        text = strings.showToggleSub,
+                        text = MobileUiStrings.kbmShowToggleSub(zh),
                         color = L2Text3,
                         fontSize = 10.sp,
                         lineHeight = 13.sp,
@@ -165,14 +164,14 @@ internal fun ControlCenterKbmPage(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    text = strings.currentProfile,
+                    text = MobileUiStrings.kbmCurrentProfile(zh),
                     color = L2Text2,
                     fontSize = 11.5.sp,
                     fontWeight = FontWeight.Medium,
                     style = L2TightTextStyle,
                 )
                 Text(
-                    text = "${strings.manageProfiles} ›",
+                    text = "${MobileUiStrings.kbmManageProfiles(zh)} ›",
                     color = L2Text2,
                     fontSize = 11.sp,
                     fontWeight = FontWeight.Medium,
@@ -197,7 +196,7 @@ internal fun ControlCenterKbmPage(
             ) {
                 for (p in sortedProfiles) {
                     L2GlassChip(
-                        label = p.displayName(strings),
+                        label = p.displayName(zh),
                         selected = p.id == activeProfile.id,
                         onClick = {
                             if (p.id != activeProfile.id) {
@@ -213,7 +212,7 @@ internal fun ControlCenterKbmPage(
 
             val opacityRange = KBM_MAX_OPACITY - KBM_MIN_OPACITY
             L2SlimSlider(
-                label = strings.opacityLabel,
+                label = MobileUiStrings.kbmOpacityLabel(zh),
                 valueText = "${(opacity * 100).roundToInt()}%",
                 fraction = ((opacity - KBM_MIN_OPACITY) / opacityRange).coerceIn(0f, 1f),
                 onFractionChange = {
@@ -225,8 +224,8 @@ internal fun ControlCenterKbmPage(
             )
 
             L2ActionRow(
-                title = strings.editLayoutTitle,
-                trailingText = strings.editLayoutHint,
+                title = MobileUiStrings.kbmEditLayoutTitle(zh),
+                trailingText = MobileUiStrings.kbmEditLayoutHint(zh),
                 onClick = {
                     finishEdits()
                     onOpenEditLayout()
@@ -253,7 +252,7 @@ internal fun ControlCenterKbmPage(
             ) {
                 Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
                     Text(
-                        text = strings.cameraModeLabel,
+                        text = MobileUiStrings.kbmCameraModeLabel(zh),
                         color = L2Text2,
                         fontSize = 11.5.sp,
                         fontWeight = FontWeight.Medium,
@@ -261,9 +260,9 @@ internal fun ControlCenterKbmPage(
                     )
                     L2SegBar(
                         options = listOf(
-                            KbmCameraMode.FPS_LOOK.ordinal to strings.cameraFps,
-                            KbmCameraMode.MMO_BLANK_RMB.ordinal to strings.cameraMmoRmb,
-                            KbmCameraMode.PASSTHROUGH.ordinal to strings.cameraPassthrough,
+                            KbmCameraMode.FPS_LOOK.ordinal to MobileUiStrings.kbmCameraFps(zh),
+                            KbmCameraMode.MMO_BLANK_RMB.ordinal to MobileUiStrings.kbmCameraMmoRmb(zh),
+                            KbmCameraMode.PASSTHROUGH.ordinal to MobileUiStrings.kbmCameraPassthrough(zh),
                         ),
                         selectedValue = activeProfile.cameraMode.ordinal,
                         onSelect = { onSetCameraMode(KbmCameraMode.entries[it]) },
@@ -281,7 +280,7 @@ internal fun ControlCenterKbmPage(
                             verticalArrangement = Arrangement.spacedBy(1.5.dp),
                         ) {
                             Text(
-                                text = strings.blankTapTitle,
+                                text = MobileUiStrings.kbmBlankTapTitle(zh),
                                 color = L2Text1,
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.Medium,
@@ -290,7 +289,7 @@ internal fun ControlCenterKbmPage(
                                 style = L2TightTextStyle,
                             )
                             Text(
-                                text = strings.blankTapSubtitle,
+                                text = MobileUiStrings.kbmBlankTapSubtitle(zh),
                                 color = L2Text3,
                                 fontSize = 10.sp,
                                 lineHeight = 13.sp,
@@ -310,7 +309,7 @@ internal fun ControlCenterKbmPage(
                 val canLook = activeProfile.canAdjustLookSensitivity()
                 val sensitivityRange = KBM_MAX_SENSITIVITY - KBM_MIN_SENSITIVITY
                 L2SlimSlider(
-                    label = strings.sensitivityLabel,
+                    label = MobileUiStrings.kbmSensitivityLabel(zh),
                     valueText = String.format(Locale.ROOT, "%.1f×", look),
                     fraction = ((look - KBM_MIN_SENSITIVITY) / sensitivityRange).coerceIn(0f, 1f),
                     enabled = canLook,
@@ -327,7 +326,7 @@ internal fun ControlCenterKbmPage(
 
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text(
-                        text = strings.gyroModeLabel,
+                        text = MobileUiStrings.kbmGyroModeLabel(zh),
                         color = L2Text2,
                         fontSize = 11.5.sp,
                         fontWeight = FontWeight.Medium,
@@ -336,9 +335,9 @@ internal fun ControlCenterKbmPage(
                     if (hasGyroscope) {
                         L2SegBar(
                             options = listOf(
-                                KbmGyroMode.OFF.ordinal to strings.gyroOff,
-                                KbmGyroMode.AIM_OR_FIRE.ordinal to strings.gyroAimOrFire,
-                                KbmGyroMode.ALWAYS.ordinal to strings.gyroAlways,
+                                KbmGyroMode.OFF.ordinal to MobileUiStrings.kbmGyroOff(zh),
+                                KbmGyroMode.AIM_OR_FIRE.ordinal to MobileUiStrings.kbmGyroAimOrFire(zh),
+                                KbmGyroMode.ALWAYS.ordinal to MobileUiStrings.kbmGyroAlways(zh),
                             ),
                             selectedValue = activeProfile.gyroMode.ordinal,
                             onSelect = { onSetGyroMode(KbmGyroMode.entries[it]) },
@@ -346,7 +345,7 @@ internal fun ControlCenterKbmPage(
                         if (activeProfile.gyroMode != KbmGyroMode.OFF) {
                             val gyroRange = KBM_MAX_GYRO_SENSITIVITY - KBM_MIN_GYRO_SENSITIVITY
                             L2SlimSlider(
-                                label = strings.gyroSensitivityLabel,
+                                label = MobileUiStrings.kbmGyroSensitivityLabel(zh),
                                 valueText = String.format(Locale.ROOT, "%.1f×", gyro),
                                 fraction = ((gyro - KBM_MIN_GYRO_SENSITIVITY) / gyroRange).coerceIn(0f, 1f),
                                 onFractionChange = { gyroEdit.preview(KBM_MIN_GYRO_SENSITIVITY + it * gyroRange) },
@@ -355,7 +354,7 @@ internal fun ControlCenterKbmPage(
                         }
                     } else {
                         Text(
-                            text = strings.gyroUnavailableHint,
+                            text = MobileUiStrings.kbmGyroUnavailableHint(zh),
                             color = L2Text3,
                             fontSize = 11.sp,
                             lineHeight = 14.sp,
@@ -371,8 +370,8 @@ internal fun ControlCenterKbmPage(
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         L2SubHeader(
-            title = strings.title,
-            backLabel = strings.back,
+            title = MobileUiStrings.kbmTitle(zh),
+            backLabel = MobileUiStrings.commonBack(zh),
             onBack = { finishEdits(); onBack() },
         )
         BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
@@ -404,7 +403,7 @@ internal fun ControlCenterKbmProfilesPage(
     activeProfileId: String,
     profiles: List<KbmProfile>,
     isPortrait: Boolean,
-    strings: KbmStrings,
+    zh: Boolean,
     onBack: () -> Unit,
     onSelectProfile: (String) -> Unit,
     onCreateProfile: () -> Unit,
@@ -454,7 +453,7 @@ internal fun ControlCenterKbmProfilesPage(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Text(
-                        text = "${strings.deletedToast} · $deletedProfileName",
+                        text = "${MobileUiStrings.kbmDeletedToast(zh)} · $deletedProfileName",
                         color = L2Text2,
                         fontSize = 11.sp,
                         maxLines = 1,
@@ -463,7 +462,7 @@ internal fun ControlCenterKbmProfilesPage(
                         modifier = Modifier.weight(1f),
                     )
                     KbmSmallPill(
-                        label = strings.undo,
+                        label = MobileUiStrings.kbmUndo(zh),
                         white = true,
                         onClick = {
                             undoVisible = false
@@ -488,7 +487,7 @@ internal fun ControlCenterKbmProfilesPage(
                 verticalArrangement = Arrangement.spacedBy(7.dp),
             ) {
                 Text(
-                    text = strings.customSection,
+                    text = MobileUiStrings.kbmCustomSection(zh),
                     color = L2Text3,
                     fontSize = 11.sp,
                     fontWeight = FontWeight.SemiBold,
@@ -497,7 +496,7 @@ internal fun ControlCenterKbmProfilesPage(
 
                 if (customProfiles.isEmpty()) {
                     Text(
-                        text = strings.emptyCustomHint,
+                        text = MobileUiStrings.kbmEmptyCustomHint(zh),
                         color = L2Text3,
                         fontSize = 11.sp,
                         lineHeight = 14.sp,
@@ -544,10 +543,10 @@ internal fun ControlCenterKbmProfilesPage(
                                 horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.End),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                KbmSmallPill(label = strings.cancel, onClick = { renaming = null })
+                                KbmSmallPill(label = MobileUiStrings.commonCancel(zh), onClick = { renaming = null })
                                 if (name.isNotBlank()) {
                                     KbmSmallPill(
-                                        label = strings.confirm,
+                                        label = MobileUiStrings.commonConfirm(zh),
                                         white = true,
                                         onClick = {
                                             onRenameProfile(p.id, name.trim())
@@ -607,10 +606,10 @@ internal fun ControlCenterKbmProfilesPage(
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                KbmSmallPill(label = strings.rename, onClick = { renaming = p.id })
-                                KbmSmallPill(label = strings.duplicate, onClick = { onDuplicateProfile(p.id) })
+                                KbmSmallPill(label = MobileUiStrings.devicesActionRename(zh), onClick = { renaming = p.id })
+                                KbmSmallPill(label = MobileUiStrings.kbmDuplicate(zh), onClick = { onDuplicateProfile(p.id) })
                                 KbmSmallPill(
-                                    label = strings.delete,
+                                    label = MobileUiStrings.kbmDelete(zh),
                                     danger = true,
                                     onClick = {
                                         onDeleteProfile(p.id)
@@ -631,7 +630,7 @@ internal fun ControlCenterKbmProfilesPage(
                 )
 
                 Text(
-                    text = strings.templatesSection,
+                    text = MobileUiStrings.kbmTemplatesSection(zh),
                     color = L2Text3,
                     fontSize = 11.sp,
                     fontWeight = FontWeight.SemiBold,
@@ -654,7 +653,7 @@ internal fun ControlCenterKbmProfilesPage(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         Text(
-                            text = (if (isActive) "✓ " else "") + p.displayName(strings),
+                            text = (if (isActive) "✓ " else "") + p.displayName(zh),
                             color = L2Text1,
                             fontSize = 12.sp,
                             fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Medium,
@@ -664,7 +663,7 @@ internal fun ControlCenterKbmProfilesPage(
                             modifier = Modifier.weight(1f),
                         )
                         KbmSmallPill(
-                            label = strings.duplicate,
+                            label = MobileUiStrings.kbmDuplicate(zh),
                             onClick = { onDuplicateProfile(p.id) },
                         )
                     }
@@ -676,7 +675,7 @@ internal fun ControlCenterKbmProfilesPage(
     val rightCard: @Composable (Modifier) -> Unit = { cardMod ->
         L2GlassCard(modifier = cardMod, contentSpacing = 9.dp) {
             Text(
-                text = if (strings.isEn) "Share Code" else "方案分享码",
+                text = if (!zh) "Share Code" else "方案分享码",
                 color = L2Text1,
                 fontSize = 12.sp,
                 fontWeight = FontWeight.SemiBold,
@@ -685,16 +684,16 @@ internal fun ControlCenterKbmProfilesPage(
 
             if (active != null) {
                 L2ActionRow(
-                    title = strings.copyShareCode,
+                    title = MobileUiStrings.kbmCopyShareCode(zh),
                     onClick = {
                         notice = runCatching {
                             val code = onExportShareCode(active)
                             val clipboard = checkNotNull(context.getSystemService(ClipboardManager::class.java))
-                            clipboard.setPrimaryClip(ClipData.newPlainText(strings.title, code))
-                            strings.shareCopied
+                            clipboard.setPrimaryClip(ClipData.newPlainText(MobileUiStrings.kbmTitle(zh), code))
+                            MobileUiStrings.kbmShareCopied(zh)
                         }.getOrElse { error ->
                             if (error !is Exception || error is kotlinx.coroutines.CancellationException) throw error
-                            strings.shareError(KbmImportErrorCode.entries.firstOrNull { it.name == error.message })
+                            shareError(zh, KbmImportErrorCode.entries.firstOrNull { it.name == error.message })
                         }
                     },
                 )
@@ -708,7 +707,7 @@ internal fun ControlCenterKbmProfilesPage(
             )
 
             Text(
-                text = strings.importShareCode,
+                text = MobileUiStrings.kbmImportShareCode(zh),
                 color = L2Text2,
                 fontSize = 11.sp,
                 fontWeight = FontWeight.Medium,
@@ -731,7 +730,7 @@ internal fun ControlCenterKbmProfilesPage(
             ) {
                 if (importCode.isEmpty()) {
                     Text(
-                        text = strings.importDialogPlaceholder,
+                        text = MobileUiStrings.kbmImportDialogPlaceholder(zh),
                         color = L2Text3,
                         fontSize = 11.sp,
                         lineHeight = 15.sp,
@@ -757,7 +756,7 @@ internal fun ControlCenterKbmProfilesPage(
 
             importError?.let { err ->
                 Text(
-                    text = "${strings.importFailed} · ${strings.shareError(err)}",
+                    text = "${MobileUiStrings.kbmImportFailed(zh)} · ${shareError(zh, err)}",
                     color = L2DangerText,
                     fontSize = 10.5.sp,
                     lineHeight = 14.sp,
@@ -781,7 +780,7 @@ internal fun ControlCenterKbmProfilesPage(
                             is KbmImportResult.Success -> {
                                 importCode = ""
                                 importError = null
-                                notice = strings.importSuccess
+                                notice = MobileUiStrings.kbmImportSuccess(zh)
                             }
                             is KbmImportResult.Error -> importError = result.code
                         }
@@ -789,7 +788,7 @@ internal fun ControlCenterKbmProfilesPage(
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
-                    text = strings.importShareCode,
+                    text = MobileUiStrings.kbmImportShareCode(zh),
                     color = L2InkDark,
                     fontSize = 11.5.sp,
                     fontWeight = FontWeight.SemiBold,
@@ -814,12 +813,12 @@ internal fun ControlCenterKbmProfilesPage(
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         L2SubHeader(
-            title = strings.profilesTitle,
-            backLabel = strings.back,
+            title = MobileUiStrings.kbmProfilesTitle(zh),
+            backLabel = MobileUiStrings.commonBack(zh),
             onBack = onBack,
             trailing = {
                 L2HeaderPill(
-                    label = "＋ ${strings.newProfile}",
+                    label = "＋ ${MobileUiStrings.kbmNewProfile(zh)}",
                     white = true,
                     onClick = onCreateProfile,
                 )

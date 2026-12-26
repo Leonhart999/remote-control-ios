@@ -3,7 +3,12 @@ package com.rc.android.state
 import java.nio.ByteBuffer
 import java.security.MessageDigest
 
-internal class ClipboardPayload private constructor(val format: Int, val bytes: ByteArray, val text: String?) {
+internal class ClipboardPayload private constructor(
+    val format: Int,
+    val bytes: ByteArray,
+    val text: String?,
+    val fingerprint: ULong = 0uL,
+) {
     val digest: ByteArray = MessageDigest.getInstance("SHA-256").run {
         update(format.toByte())
         digest(bytes)
@@ -17,14 +22,14 @@ internal class ClipboardPayload private constructor(val format: Int, val bytes: 
         const val MAX_PIXELS = 9_000_000L
         private val pngHeader = byteArrayOf(-119, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82)
 
-        fun decode(format: Int, bytes: ByteArray): ClipboardPayload? {
+        fun decode(format: Int, bytes: ByteArray, fingerprint: ULong = 0uL): ClipboardPayload? {
             return when (format) {
                 TEXT -> {
                     if (bytes.size !in 1..MAX_TEXT) return null
                     val text = try {
                         Charsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes)).toString()
                     } catch (_: java.nio.charset.CharacterCodingException) { return null }
-                    ClipboardPayload(TEXT, bytes, text)
+                    ClipboardPayload(TEXT, bytes, text, fingerprint)
                 }
                 PNG -> {
                     if (bytes.size !in 33..MAX_PNG || pngHeader.indices.any { bytes[it] != pngHeader[it] }) return null
@@ -32,7 +37,7 @@ internal class ClipboardPayload private constructor(val format: Int, val bytes: 
                     val w = header.getInt(16)
                     val h = header.getInt(20)
                     if (w <= 0 || h <= 0 || w.toLong() * h > MAX_PIXELS) return null
-                    ClipboardPayload(PNG, bytes, null)
+                    ClipboardPayload(PNG, bytes, null, fingerprint)
                 }
                 else -> null
             }
@@ -41,8 +46,7 @@ internal class ClipboardPayload private constructor(val format: Int, val bytes: 
 }
 
 internal class ClipboardSyncLogic {
-    private var lastLocal: ByteArray? = null
-    private var lastRemote: ByteArray? = null
+    private var lastSynced: ByteArray? = null
     var pendingRemote: ClipboardPayload? = null
         private set
     var enabled: Boolean = true
@@ -52,23 +56,22 @@ internal class ClipboardSyncLogic {
         }
 
     fun reset() {
-        lastLocal = null
-        lastRemote = null
+        lastSynced = null
         pendingRemote = null
     }
 
     fun outgoing(payload: ClipboardPayload, manual: Boolean): Boolean {
-        if (!manual && (!enabled || payload.digest.contentEquals(lastRemote) || payload.digest.contentEquals(lastLocal))) return false
-        lastLocal = payload.digest
+        if (!manual && (!enabled || payload.digest.contentEquals(lastSynced))) return false
+        lastSynced = payload.digest
         return true
     }
 
     fun receive(payload: ClipboardPayload) {
-        if (enabled) pendingRemote = payload.takeUnless { it.digest.contentEquals(lastRemote) }
+        if (enabled) pendingRemote = payload.takeUnless { it.digest.contentEquals(lastSynced) }
     }
 
     fun applied(payload: ClipboardPayload) {
-        lastRemote = payload.digest
+        lastSynced = payload.digest
         discard(payload)
     }
 

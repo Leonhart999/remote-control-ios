@@ -29,8 +29,6 @@ export class ClipboardSyncManager {
   private readonly logic: ClipboardSyncLogic = new ClipboardSyncLogic();
 
   private token: number | null = null;
-  private remoteSequence: number = 0;
-  private acceptedSequence: number = 0;
   private focused: boolean = false;
   private applying: boolean = false;
   private baseline: number | null = null;
@@ -66,7 +64,6 @@ export class ClipboardSyncManager {
       this.detachListener();
     }
     this.token = value;
-    this.acceptedSequence = ++this.remoteSequence;
     this.logic.reset();
     this.baselined = false;
     this.baseline = null;
@@ -78,9 +75,6 @@ export class ClipboardSyncManager {
   }
 
   enabled(value: boolean): void {
-    if (this.logic.enabled !== value) {
-      this.acceptedSequence = ++this.remoteSequence;
-    }
     this.logic.enabled = value;
     if (this.focused) {
       this.captureBaseline();
@@ -94,20 +88,17 @@ export class ClipboardSyncManager {
     }
   }
 
-  remote(session: number, format: number, bytes: Uint8Array): void {
+  remote(session: number, format: number, bytes: Uint8Array, onApplied: () => void): void {
     if (this.token !== session || !this.logic.enabled) {
       return;
     }
-    const sequence: number = ++this.remoteSequence;
     const payload: ClipboardPayload | null = ClipboardPayload.decode(format, bytes);
-    if (sequence <= this.acceptedSequence || this.token !== session || !this.logic.enabled) {
+    if (payload === null) {
       return;
     }
-    if (payload !== null) {
-      this.acceptedSequence = sequence;
-      this.logic.receive(payload);
-    }
-    if (sequence === this.remoteSequence && this.focused) {
+    payload.onApplied = onApplied;
+    this.logic.receive(payload);
+    if (this.focused) {
       this.refresh();
     }
   }
@@ -280,8 +271,12 @@ export class ClipboardSyncManager {
     this.applying = true;
     try {
       await sysBoard.setData(pasteData);
+      if (this.token !== id || !this.logic.enabled) {
+        return false;
+      }
       this.captureBaseline();
       this.logic.applied(remote);
+      remote.onApplied?.();
       return true;
     } finally {
       this.applying = false;

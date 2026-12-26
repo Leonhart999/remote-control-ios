@@ -40,7 +40,18 @@ function checkExactCaseFile(targetPath) {
   }
 }
 
+const modelsUrl = new URL('../entry/src/main/ets/v2/model/Models.ts', import.meta.url).href;
+
 registerHooks({
+  load(url, context, nextLoad) {
+    // These tests run model logic, not ArkUI subscriptions. Keep the model itself intact.
+    if (url === modelsUrl) {
+      const source = fs.readFileSync(fileURLToPath(url), 'utf8')
+        .replace(/^@ObservedV2\r?\n/gm, '').replace(/^(\s*)@Trace /gm, '$1');
+      return { format: 'module-typescript', source, shortCircuit: true };
+    }
+    return nextLoad(url, context);
+  },
   resolve(specifier, context, nextResolve) {
     if (
       !context.parentURL ||

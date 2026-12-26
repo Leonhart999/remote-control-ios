@@ -60,7 +60,7 @@ fun ReleaseNotesOverlay(
     onDismiss: () -> Unit,
 ) {
     val c = RcThemeColors.current
-    val s = RcL10n.current
+    val zh = LocalUiChinese.current
 
     var renderedPayload by remember { mutableStateOf(payload) }
     if (payload != null) renderedPayload = payload
@@ -75,9 +75,9 @@ fun ReleaseNotesOverlay(
         val cardBg = if (c.isDark) Color(0xEB15161C) else Color(0xF7FFFFFF)
         val cardBorder = if (c.isDark) Color(0x24FFFFFF) else Color(0x18000000)
         val title = when {
-            current.isPostUpdate && s.isEn -> "Updated to v${current.version}"
+            current.isPostUpdate && !zh -> "Updated to v${current.version}"
             current.isPostUpdate -> "已更新至 v${current.version}"
-            s.isEn -> "What’s in v${current.version}"
+            !zh -> "What’s in v${current.version}"
             else -> "v${current.version} 更新内容"
         }
 
@@ -143,7 +143,7 @@ fun ReleaseNotesOverlay(
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.Close,
-                            contentDescription = if (s.isEn) "Close" else "关闭",
+                            contentDescription = MobileUiStrings.commonClose(zh),
                             tint = c.label2,
                             modifier = Modifier.size(16.dp),
                         )

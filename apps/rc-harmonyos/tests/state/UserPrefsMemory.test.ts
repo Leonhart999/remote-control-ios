@@ -4,13 +4,32 @@ import {
   FullscreenOrientation,
   fullscreenOrientationFromPref,
   QualityPrefs,
-  RcUiState,
   TouchMode,
   touchModeFromPref,
   VdisplayPref,
 } from '../../entry/src/main/ets/v2/model/Models.ts';
 import { deviceQualityPrefix, parsePrefsJson, sanitizeQualityPrefs, serializePrefsJson } from '../../entry/src/main/ets/v2/state/PrefsModel.ts';
 
+import { readFileSync } from 'node:fs';
+import { stripTypeScriptTypes } from 'node:module';
+import { runInNewContext } from 'node:vm';
+import * as models from '../../entry/src/main/ets/v2/model/Models.ts';
+import { KBM_DEFAULT_PROFILE_ID, KbmPillPositions } from '../../entry/src/main/ets/v2/input/VirtualKbmModels.ts';
+import { activeTransferNotification } from '../../entry/src/main/ets/v2/state/FileTransfers.ts';
+
+// Execute the production store's initializers and full disconnect path without an ArkUI device.
+// Native disconnect, platform service timing, and the separate cursor/stats sinks stay outside this test.
+const source = readFileSync(new URL('../../entry/src/main/ets/v2/state/RcAppStore.ets', import.meta.url), 'utf8');
+const storeClass = source.match(/^export (class RcAppStore\s*\{[\s\S]*?^\})/m);
+assert.ok(storeClass, 'production RcAppStore');
+const HeadlessRcAppStore = runInNewContext(stripTypeScriptTypes(
+  storeClass[1].replace(/^(\s*)@Trace /gm, '$1') + '\nRcAppStore', { mode: 'transform' },
+), {
+  ...models, KBM_DEFAULT_PROFILE_ID, KbmPillPositions, activeTransferNotification,
+  defaultModelName: () => 'test', RcNative: { disconnect() {} },
+  hostCursorStore: { reset() {} }, liveStatsStore: { reset() {} },
+  SessionService: { STOP_DELAY_MS: 0 }, setTimeout: () => 0,
+});
 describe('state/UserPrefsMemoryTest', () => {
   it('migrates legacy code without stale fields resurrecting it on an ordinary save', () => {
     const code = 'rcet1:' + Buffer.from(JSON.stringify({
@@ -56,8 +75,9 @@ describe('state/UserPrefsMemoryTest', () => {
     assert.equal(fullscreenOrientationFromPref('bogus'), FullscreenOrientation.Auto);
   });
 
-  it('withoutSessionPreservesGlobalUserPreferencesAndClearsPerHostQuality', () => {
-    const state = new RcUiState({
+  it('disconnectPreservesGlobalUserPreferencesAndClearsPerHostQuality', () => {
+    const cleared = new HeadlessRcAppStore();
+    Object.assign(cleared, {
       touchMode: TouchMode.Direct,
       fullscreenOrientation: FullscreenOrientation.Landscape,
       quality: new QualityPrefs({
@@ -69,7 +89,7 @@ describe('state/UserPrefsMemoryTest', () => {
       }),
     });
 
-    const cleared = state.withoutSession();
+    cleared.disconnectSession();
 
     // Global preferences survive disconnect / reconnect
     assert.equal(cleared.touchMode, TouchMode.Direct);
@@ -84,16 +104,18 @@ describe('state/UserPrefsMemoryTest', () => {
   });
 
   it('privacyPermissionAndNoticeNeverCarryOverToAnotherHost', () => {
-    assert.equal(new RcUiState().privacyAllowed, false);
-    assert.equal(new RcUiState().vdisplayPref.privacyOverlay, true);
-    const next = new RcUiState({
+    const next = new HeadlessRcAppStore();
+    assert.equal(next.privacyAllowed, false);
+    assert.equal(next.vdisplayPref.privacyOverlay, true);
+    Object.assign(next, {
       privacyAllowed: true,
       privacyScreen: true,
       privacyPhysical: true,
       pendingPrivacy: false,
       privacyNotice: 'host notice',
       vdisplayPref: new VdisplayPref({ privacyOverlay: false }),
-    }).withoutSession();
+    });
+    next.disconnectSession();
 
     assert.equal(next.privacyAllowed, false);
     assert.equal(next.privacyScreen, false);

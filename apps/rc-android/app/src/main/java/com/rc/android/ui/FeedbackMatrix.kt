@@ -534,7 +534,7 @@ internal fun FeedbackMatrix(
     rightSecondaryCard: (@Composable () -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
-    val s = RcL10n.current
+    val zh = LocalUiChinese.current
     if (!darkOverlay) {
         val c = RcThemeColors.current
         Column(modifier = modifier.fillMaxWidth()) {
@@ -570,7 +570,7 @@ internal fun FeedbackMatrix(
                             .padding(horizontal = 10.dp, vertical = 7.dp),
                     ) {
                         Text(
-                            text = s.fbHoldCueWarning,
+                            text = MobileUiStrings.feedbackFbHoldCueWarning(zh),
                             color = Color(0xFFFFE08A),
                             fontSize = 10.5.sp,
                             lineHeight = 14.sp,
@@ -587,7 +587,7 @@ internal fun FeedbackMatrix(
             ) {
                 L2GlassCard(modifier = Modifier.fillMaxWidth(), contentSpacing = 4.dp) {
                     Text(
-                        text = if (s.isEn) "Helpers & Auto Keyboard" else "辅助控件与自动键盘",
+                        text = if (!zh) "Helpers & Auto Keyboard" else "辅助控件与自动键盘",
                         color = L2Text2,
                         fontSize = 11.sp,
                         fontWeight = FontWeight.SemiBold,
@@ -632,15 +632,15 @@ internal fun FeedbackWheelToggles(
     darkOverlay: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
-    val s = RcL10n.current
+    val zh = LocalUiChinese.current
     val c = RcThemeColors.current
     val sepColor = if (darkOverlay) Color(0x17FFFFFF) else c.separator
     val hPad = if (darkOverlay) 0.dp else 14.dp
 
     Column(modifier = modifier.fillMaxWidth()) {
         FeedbackWheelToggleRow(
-            title = s.fbScrollWheelTitle,
-            subtitle = s.fbScrollWheelSubtitle,
+            title = MobileUiStrings.feedbackFbScrollWheelTitle(zh),
+            subtitle = MobileUiStrings.feedbackFbScrollWheelSubtitle(zh),
             enabled = prefs.showScrollWheel,
             onToggle = { onUpdate { it.copy(showScrollWheel = !it.showScrollWheel) } },
             darkOverlay = darkOverlay,
@@ -648,8 +648,8 @@ internal fun FeedbackWheelToggles(
         )
         MatrixDivider(sepColor, hPad)
         FeedbackWheelToggleRow(
-            title = s.fbPanWheelTitle,
-            subtitle = s.fbPanWheelSubtitle,
+            title = MobileUiStrings.feedbackFbPanWheelTitle(zh),
+            subtitle = MobileUiStrings.feedbackFbPanWheelSubtitle(zh),
             enabled = prefs.showPanWheel,
             onToggle = { onUpdate { it.copy(showPanWheel = !it.showPanWheel) } },
             darkOverlay = darkOverlay,
@@ -657,8 +657,8 @@ internal fun FeedbackWheelToggles(
         )
         MatrixDivider(sepColor, hPad)
         FeedbackWheelToggleRow(
-            title = s.fbThreeFingerAutoImeTitle,
-            subtitle = s.fbThreeFingerAutoImeSubtitle,
+            title = MobileUiStrings.feedbackFbThreeFingerAutoImeTitle(zh),
+            subtitle = MobileUiStrings.feedbackFbThreeFingerAutoImeSubtitle(zh),
             enabled = prefs.threeFingerAutoIme,
             onToggle = { onUpdate { it.copy(threeFingerAutoIme = !it.threeFingerAutoIme) } },
             darkOverlay = darkOverlay,
@@ -666,8 +666,8 @@ internal fun FeedbackWheelToggles(
         )
         MatrixDivider(sepColor, hPad)
         FeedbackWheelToggleRow(
-            title = s.fbTapTextAutoImeTitle,
-            subtitle = s.fbTapTextAutoImeSubtitle,
+            title = MobileUiStrings.feedbackFbTapTextAutoImeTitle(zh),
+            subtitle = MobileUiStrings.feedbackFbTapTextAutoImeSubtitle(zh),
             enabled = prefs.tapTextAutoIme,
             onToggle = { onUpdate { it.copy(tapTextAutoIme = !it.tapTextAutoIme) } },
             darkOverlay = darkOverlay,
@@ -744,7 +744,7 @@ internal fun FeedbackMatrixTable(
     darkOverlay: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
-    val s = RcL10n.current
+    val zh = LocalUiChinese.current
     val c = RcThemeColors.current
     val headerColor = if (darkOverlay) L2Text3 else c.label3
     val headSepColor = if (darkOverlay) Color(0x1FFFFFFF) else c.separator
@@ -760,7 +760,7 @@ internal fun FeedbackMatrixTable(
             horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             Text(
-                text = s.fbColMode,
+                text = MobileUiStrings.feedbackFbColMode(zh),
                 color = headerColor,
                 fontSize = if (darkOverlay) 10.sp else 11.5.sp,
                 fontWeight = FontWeight.SemiBold,
@@ -768,14 +768,14 @@ internal fun FeedbackMatrixTable(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
-            HeaderCell(s.fbColRipple, headerColor, darkOverlay, Modifier.width(COL_RIPPLE_W))
-            HeaderCell(s.fbColHoldRing, headerColor, darkOverlay, Modifier.width(COL_HOLD_W))
-            HeaderCell(s.fbColHaptic, headerColor, darkOverlay, Modifier.width(COL_HAPTIC_W))
+            HeaderCell(MobileUiStrings.feedbackFbColRipple(zh), headerColor, darkOverlay, Modifier.width(COL_RIPPLE_W))
+            HeaderCell(MobileUiStrings.feedbackFbColHoldRing(zh), headerColor, darkOverlay, Modifier.width(COL_HOLD_W))
+            HeaderCell(MobileUiStrings.feedbackFbColHaptic(zh), headerColor, darkOverlay, Modifier.width(COL_HAPTIC_W))
         }
 
         MatrixDivider(headSepColor, hPad)
         FeedbackMatrixRow(
-            label = s.fbRowTrackpad,
+            label = MobileUiStrings.sessionFsTrackpad(zh),
             ripple = prefs.trackpadRipple,
             onToggleRipple = { onUpdate { it.copy(trackpadRipple = !it.trackpadRipple) } },
             holdRing = prefs.trackpadHoldRing,
@@ -788,7 +788,7 @@ internal fun FeedbackMatrixTable(
 
         MatrixDivider(rowSepColor, hPad)
         FeedbackMatrixRow(
-            label = s.fbRowDirect,
+            label = MobileUiStrings.feedbackFbRowDirect(zh),
             ripple = prefs.directRipple,
             onToggleRipple = { onUpdate { it.copy(directRipple = !it.directRipple) } },
             holdRing = prefs.directHoldRing,
@@ -801,7 +801,7 @@ internal fun FeedbackMatrixTable(
 
         MatrixDivider(rowSepColor, hPad)
         FeedbackMatrixRow(
-            label = s.fbRowNative,
+            label = MobileUiStrings.feedbackFbRowNative(zh),
             ripple = null,
             onToggleRipple = null,
             holdRing = null,
@@ -814,7 +814,7 @@ internal fun FeedbackMatrixTable(
 
         MatrixDivider(rowSepColor, hPad)
         FeedbackMatrixRow(
-            label = s.fbRowKeysWheel,
+            label = MobileUiStrings.feedbackFbRowKeysWheel(zh),
             ripple = null,
             onToggleRipple = null,
             holdRing = null,
@@ -827,7 +827,7 @@ internal fun FeedbackMatrixTable(
 
         MatrixDivider(rowSepColor, hPad)
         FeedbackMatrixRow(
-            label = s.fbRowUi,
+            label = MobileUiStrings.feedbackFbRowUi(zh),
             ripple = null,
             onToggleRipple = null,
             holdRing = null,
@@ -847,7 +847,7 @@ internal fun FeedbackMatrixFooter(
     darkOverlay: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
-    val s = RcL10n.current
+    val zh = LocalUiChinese.current
     val c = RcThemeColors.current
     val noteColor = if (darkOverlay) L2Text3 else c.label3
     val warnBg = if (darkOverlay) Color(0x24FFD166) else c.warn.copy(alpha = 0.14f)
@@ -875,7 +875,7 @@ internal fun FeedbackMatrixFooter(
                     .padding(horizontal = 10.dp, vertical = 7.dp),
             ) {
                 Text(
-                    text = s.fbHoldCueWarning,
+                    text = MobileUiStrings.feedbackFbHoldCueWarning(zh),
                     color = warnText,
                     fontSize = 10.5.sp,
                     lineHeight = 14.sp,
@@ -891,7 +891,7 @@ internal fun FeedbackMatrixFooter(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Text(
-                    text = s.fbNativeNote,
+                    text = MobileUiStrings.feedbackFbNativeNote(zh),
                     color = noteColor,
                     fontSize = 11.5.sp,
                     lineHeight = 16.sp,
@@ -908,7 +908,7 @@ internal fun FeedbackMatrixFooter(
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(
-                            text = s.fbResetDefault,
+                            text = MobileUiStrings.feedbackFbResetDefault(zh),
                             color = resetText,
                             fontSize = 11.5.sp,
                             fontWeight = FontWeight.Medium,
@@ -1022,7 +1022,7 @@ private fun VisualTogglePill(
     darkOverlay: Boolean,
     onClick: () -> Unit,
 ) {
-    val s = RcL10n.current
+    val zh = LocalUiChinese.current
     val c = RcThemeColors.current
     val targetBg = when {
         enabled && darkOverlay -> Color.White
@@ -1059,7 +1059,7 @@ private fun VisualTogglePill(
         contentAlignment = Alignment.Center,
     ) {
         Text(
-            text = if (enabled) s.fbToggleOn else s.fbToggleOff,
+            text = if (enabled) MobileUiStrings.feedbackFbToggleOn(zh) else MobileUiStrings.feedbackFbToggleOff(zh),
             color = fg,
             fontSize = if (darkOverlay) 10.sp else 11.5.sp,
             fontWeight = FontWeight.SemiBold,
@@ -1075,14 +1075,14 @@ private fun HapticLevelPill(
     darkOverlay: Boolean,
     onChange: ((HapticLevel) -> HapticLevel) -> Unit,
 ) {
-    val s = RcL10n.current
+    val zh = LocalUiChinese.current
     val c = RcThemeColors.current
     val context = LocalContext.current
     val label = when (level) {
-        HapticLevel.OFF -> s.fbHapticOff
-        HapticLevel.LIGHT -> s.fbHapticLight
-        HapticLevel.MEDIUM -> s.fbHapticMedium
-        HapticLevel.STRONG -> s.fbHapticStrong
+        HapticLevel.OFF -> MobileUiStrings.feedbackFbHapticOff(zh)
+        HapticLevel.LIGHT -> MobileUiStrings.feedbackFbHapticLight(zh)
+        HapticLevel.MEDIUM -> MobileUiStrings.feedbackFbHapticMedium(zh)
+        HapticLevel.STRONG -> MobileUiStrings.feedbackFbHapticStrong(zh)
     }
     val isOn = level != HapticLevel.OFF
     val targetBg = if (darkOverlay) {

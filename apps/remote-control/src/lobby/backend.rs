@@ -3327,6 +3327,7 @@ mod tests {
             speed_bps: 10.0,
             eta_secs: Some(1),
             primary_saved_path: None,
+            saved_file_paths: None,
             saved_dir: None,
             error_message: None,
             can_retry: false,

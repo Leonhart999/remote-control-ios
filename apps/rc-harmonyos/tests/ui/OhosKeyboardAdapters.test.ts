@@ -3,8 +3,10 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { stripTypeScriptTypes } from 'node:module';
 import { runInNewContext } from 'node:vm';
-import { AutoIme } from '../../entry/src/main/ets/v2/ui/AutoIme';
-import { charToScan, desktopKeyRoute, DesktopKeyRoute, macPhysicalScan, MetaKeyCapture, OhosKeyboardType, MORPH_DRAFT_SENTINEL, MorphImeMode, Scan } from '../../entry/src/main/ets/v2/ui/RemoteKeyboardLogic';
+import { computePinchPanStep, computeVideoRect, mapScreenToStream, NativeTapTracker, Offset } from '../../entry/src/main/ets/v2/ui/CoordinateMapping';
+import { HINT_LOCKED } from '../../entry/src/main/ets/v2/model/Models';
+import { charToScan, desktopKeyRoute, DesktopKeyRoute, macPhysicalScan, MetaKeyCapture, OhosKeyboardType, MORPH_DRAFT_SENTINEL, MorphImeMode, Scan } from '../../entry/src/main/ets/v2/ui/KeyboardCatalog';
+import { encodeTouchContact } from '../../entry/src/main/ets/v2/input/TouchWire';
 
 // Run the production adapters without loading ArkUI components/decorated models in Node.
 // Only SDK event values and the outgoing endpoints are supplied by this boundary test.
@@ -88,15 +90,22 @@ function componentMethods(file: string, signatures: string[], bindings: object) 
 }
 
 test('local owners never dispatch; hotplug resets pending/automatic IME but preserves manual Direct', () => {
-  const screen = componentMethods('FullscreenScreen', ['get desktopOwnsKeys(', 'get isImeActive(',
-    'get isSheetCoveringDesktop(', 'private handleDesktopKey(', 'private sendHardwareKey(',
+  const screen = componentMethods('FullscreenScreen', ['get desktopOwnsKeys(', 'get desktopInteractive(', 'get isImeActive(',
+    'get isSheetCoveringDesktop(', 'get lockOverlayVisible(', 'private handleDesktopKey(', 'private sendHardwareKey(',
     'onTypingKeyboardChanged(', 'private resetAutoIme(', 'private closeAutoIme('], {
-    MorphImeMode, AppLayer: { Fullscreen: 2 }, dispatchDesktopKey: dispatch, KeyType, macPhysicalScan,
+    HINT_LOCKED, MorphImeMode, AppLayer: { Fullscreen: 2 }, dispatchDesktopKey: dispatch, KeyType, macPhysicalScan,
   });
   const sent: unknown[][] = [];
-  Object.assign(screen, { sentScans: new Map(), store: { layer: 2, sendKey: (...args: unknown[]) => sent.push(args) },
-    env: { pageVisible: true }, isConnected: true, imeHeightVp: 0, autoIme: new AutoIme(),
-    hasHardwareKeyboard: true, inputDevices: devices, recomputeImeLift() {} });
+  const syncCalls: Array<boolean | undefined> = [];
+  const transitions: string[] = [];
+  Object.assign(screen, { sentScans: new Map(), store: {
+    get canSendSessionInput() { return screen.env.pageVisible && screen.isConnected; },
+    layer: 2, remoteLocked: true, remoteCanUnlock: true, sendKey: (...args: unknown[]) => sent.push(args) },
+    env: { pageVisible: true }, isConnected: true, imeHeightVp: 0, autoImeAnchor: null, autoImeOpenedBar: false,
+    hasHardwareKeyboard: true, inputDevices: devices, recomputeImeLift() {},
+    syncAutoImeSetup(clearDismissed?: boolean) { syncCalls.push(clearDismissed); },
+    transitionIme(intent: string) { transitions.push(intent); },
+    closeInputBar() { screen.morphImeMode = MorphImeMode.None; } });
   const event = { deviceId: 0, keyCode: 2017, keySource: KeySource.Keyboard, type: KeyType.Up };
   for (const mode of [MorphImeMode.Direct, MorphImeMode.Draft]) {
     screen.morphImeMode = mode;
@@ -120,16 +129,16 @@ test('local owners never dispatch; hotplug resets pending/automatic IME but pres
   assert.equal(screen.handleDesktopKey(event), true);
   assert.deepEqual(sent, [[0x1e, false]]);
 
-  const ime: AutoIme = screen.autoIme;
-  const tap = () => ime.confirm(ime.interaction, { x: 0.1, y: 0.2 }, 10, () => 42);
-  assert.equal(tap(), true);
-  screen.onTypingKeyboardChanged();
-  assert.equal(ime.receive(42, 5, 20, true), false);
-  assert.equal(tap(), true);
-  assert.equal(ime.receive(42, 5, 20, true), true);
+  syncCalls.length = 0;
+  transitions.length = 0;
+  screen.autoImeAnchor = { x: 0.1, y: 0.2 };
+  screen.autoImeOpenedBar = false;
   screen.morphImeMode = MorphImeMode.Direct;
   screen.onTypingKeyboardChanged();
+  assert.equal(screen.autoImeAnchor, null);
   assert.equal(screen.morphImeMode, MorphImeMode.None);
+  assert.deepEqual(syncCalls, [true]);
+  assert.deepEqual(transitions, ['hide']);
 });
 
 const KEYBOARD = 5;
@@ -214,28 +223,36 @@ test('unplugging the keyboard mid-chord releases exactly the keys it held, once;
 });
 
 test('Direct pre-IME handles only system Back; preview edits, accepted text and explicit submit use distinct paths', () => {
+  const source = readFileSync(new URL('ui/RemoteKeyboard.ets', root), 'utf8');
+  const debounce = Number(/const IME_ENTER_DEBOUNCE_MS: number = (\d+);/.exec(source)![1]);
+  let now = 1000;
   const sink = componentMethods('RemoteKeyboard', ['private handleSystemBack(', 'private handleTextChange(',
-    'private stripSentinel(', 'private commitDelta(', 'private resetToSentinel(', 'private submitEnter('],
-    { KeyCode, KeyType, Scan, MORPH_DRAFT_SENTINEL });
+    'private stripSentinel(', 'private resetToSentinel(', 'private submitEnter('],
+    { KeyCode, KeyType, Scan, MORPH_DRAFT_SENTINEL, IME_ENTER_DEBOUNCE_MS: debounce, Date: { now: () => now } });
   const sent: unknown[][] = [];
-  Object.assign(sink, { effectivelyActive: true, buffer: MORPH_DRAFT_SENTINEL, placeCaretAtEnd() {},
+  Object.assign(sink, { effectivelyActive: true, lastImeEnterMs: 0, buffer: MORPH_DRAFT_SENTINEL, placeCaretAtEnd() {},
     onCommitText: (...args: unknown[]) => sent.push(['text', ...args]),
     onKey: (scan: number) => sent.push(['key', scan]), onBackPressedPreIme: () => sent.push(['back']) });
   for (const code of [2050, 2054, 2055, 2070, 2012, 2013, 2014, 2015]) {
     for (const type of [KeyType.Down, KeyType.Up]) assert.equal(sink.handleSystemBack({ keyCode: code, type }), false);
   }
+  sink.modifierActive = true;
   for (const preview of ['n', 'ni', 'n']) {
     sink.handleTextChange(MORPH_DRAFT_SENTINEL + preview, { value: preview });
-    sink.submitEnter(); // preview must never be flushed by Submit
   }
   assert.deepEqual(sent, []);
+  sink.submitEnter(); // Explicit Submit commits the pending preview and Enter together.
+  now += debounce - 1;
+  sink.submitEnter();
+  assert.deepEqual(sent, [['text', 'n', true]]);
+  now += 1;
   sink.handleTextChange(MORPH_DRAFT_SENTINEL + '你', { value: '' });
   sink.handleTextChange(MORPH_DRAFT_SENTINEL);
   sink.submitEnter();
   sink.handleTextChange('');
   assert.equal(sink.handleSystemBack({ keyCode: 2, type: KeyType.Down }), true);
   assert.equal(sink.handleSystemBack({ keyCode: 2, type: KeyType.Up }), true);
-  assert.deepEqual(sent, [['text', '你', false], ['key', Scan.ENTER], ['key', Scan.BACKSPACE], ['back']]);
+  assert.deepEqual(sent, [['text', 'n', true], ['text', '你', false], ['key', Scan.ENTER], ['key', Scan.BACKSPACE], ['back']]);
 });
 
 test('desktop recovery waits a frame, coalesces requests and rechecks the owner after mounting', () => {
@@ -278,4 +295,164 @@ test('height zero updates layout without dismissing the hardware-backed manual e
   sink.lastKeyboardHeightVp = 200;
   sink.keyboardHeightListener(0);
   assert.equal(dismissals, 1);
+});
+
+test('IME chord text belongs to the generation returned by the current native transition', () => {
+  const screen = componentMethods('FullscreenScreen', ['private transitionIme(', 'private registerInputDomainListeners('], {});
+  const calls: string[] = [];
+  let listener!: (generation: number, text: string) => void;
+  let generation = 20;
+  Object.assign(screen, { desktopInteractive: true, imeGeneration: 0, fireModifierChordText: (s: string) => calls.push(s), store: {
+    getActiveSessionToken: () => 7,
+    dispatchJson: (payload: string) => {
+      assert.deepEqual(JSON.parse(payload), { op: 'ime_transition', token: 7, intent: 'open_direct' });
+      return { ok: true, generation: ++generation };
+    },
+    setImeChordTextListener: (fn: typeof listener) => { listener = fn; },
+    setAutoImeListener() {}, setConfirmedTapListener() {}, setToggleKeyboardListener() {},
+  } });
+  screen.registerInputDomainListeners();
+  screen.transitionIme('open_direct');
+  listener(20, 'old'); listener(21, 'first');
+  screen.transitionIme('open_direct');
+  listener(21, 'late'); listener(22, 'second');
+  screen.desktopInteractive = false;
+  listener(22, 'covered');
+  assert.deepEqual(calls, ['first', 'second']);
+});
+
+test('drafts clear only after the active Rust editor accepts them and Direct uses the new generation', () => {
+  const view = componentMethods('FullscreenScreen', ['private transitionIme(', 'private sendDraftToRemote(', 'private commitDirect('],
+    { MORPH_DRAFT_SENTINEL, MorphImeMode, RC_IME_SEND_DRAFT: 8, RC_IME_SEND_DRAFT_ENTER: 9, RC_IME_FINALIZE: 5, RC_IME_ENTER: 7 });
+  const edits: unknown[][] = [];
+  let gen = 20;
+  let ok = false;
+  let status = -1;
+  const draft = '你\t好\n🌞';
+  Object.assign(view, { desktopInteractive: true, draftText: draft, morphImeMode: MorphImeMode.Direct, store: {
+    getActiveSessionToken: () => 7,
+    dispatchJson: () => ({ ok, generation: ++gen }),
+    imeEdit: (...args: unknown[]) => { edits.push(args); return status; },
+  } });
+  view.sendDraftToRemote(draft, false);
+  assert.equal(view.draftText, draft);
+  assert.deepEqual(edits, []);
+  ok = true;
+  view.sendDraftToRemote(draft, false);
+  assert.equal(view.draftText, draft);
+  status = 0;
+  view.sendDraftToRemote(draft, true);
+  assert.equal(view.draftText, MORPH_DRAFT_SENTINEL);
+  view.commitDirect('x', true);
+  view.desktopInteractive = false;
+  view.commitDirect('ignored', false);
+  assert.deepEqual(edits, [[8, 22, draft], [9, 24, draft], [5, 25, 'x'], [7, 25, '']]);
+});
+
+test('blocked and letterbox touches never send orphan frames, accepted taps probe once after UP', () => {
+  const TouchType = { Down: 1, Move: 2, Up: 3, Cancel: 4 };
+  const g = componentMethods('FullscreenGestures', ['private handleNativeMultiTouch('], {
+    Offset, TouchType, SourceTool: { Finger: 1 }, nsToMs: (t: number) => t,
+    touchPhaseCode: (phase: number) => phase, clampNumber: (n: number) => n,
+    encodeTouchContact, TOUCH_WIRE_MAX_WORDS: 40,
+  });
+  const events: string[] = [];
+  Object.assign(g, { suppressedNativeTouchIds: new Set(), nativeTapTracker: new NativeTapTracker(8),
+    liveMapToStream: (p: Offset) => p.x < 0 ? null : [0.5, 0.5], isTouchBlocked: (id: number) => id === 1,
+    onCapsuleDimmed() {}, onUserAdjustedViewport() {}, requestFocusIfAllowed() {}, hasHardwareModifiers: () => false,
+    onSendTouchFrame: (words: Int32Array) => {
+      assert.equal(words.length % 4, 0);
+      events.push('phase ' + words[1]);
+    },
+    onNativeTapConfirmed: () => events.push('probe'), onLastTapNormChange() {} });
+  for (const [id, x] of [[1, 10], [2, -1], [2, 42]]) {
+    for (const type of [1, 2, 3]) {
+      const touch = { id, x, y: 10, type };
+      g.handleNativeMultiTouch({ type, timestamp: type, sourceTool: 1, changedTouches: [touch], touches: [touch] });
+    }
+  }
+  assert.deepEqual(events, ['phase 1', 'phase 2', 'phase 3', 'probe']);
+});
+
+test('local multi-touch frames use the four-field RcTouchContact ABI', () => {
+  const TouchType = { Down: 1, Move: 2, Up: 3, Cancel: 4 };
+  const g = componentMethods('FullscreenGestures', ['private handleTouchEvent('], {
+    SourceType: { Mouse: 6 }, TouchType, SourceTool: { Finger: 1 },
+    RC_LOCAL_SURFACE_PHASE: 0x80, touchPhaseCode: (type: number) => type,
+    clampNumber: (value: number) => value,
+    encodeTouchContact, TOUCH_WIRE_MAX_WORDS: 40,
+  });
+  const frames: number[][] = [];
+  Object.assign(g, {
+    gesturesEnabled: true, externalMouseActive: false, nativeInteractive: false,
+    suppressedTouchIds: new Set(), swallowUntilUp: false, menuExpanded: false,
+    surfaceBound: true, containerW: 800, containerH: 600,
+    store: { getActiveSessionToken: () => 7, feedLocalTouch: (words: number[]) => frames.push(Array.from(words)) },
+    handleStylusTouch: () => false, isTouchBlocked: () => false, onExternalMouseActiveChange() {},
+    onCapsuleDimmed() {}, onUserAdjustedViewport() {}, onMenuExpandedChange() {},
+    requestFocusIfAllowed() {}, nextClockMs: (now: number) => now, tickSurface() {},
+  });
+  const touches = [
+    { id: 3, x: 200, y: 240, type: TouchType.Down },
+    { id: 7, x: 600, y: 360, type: TouchType.Down },
+  ];
+  g.handleTouchEvent({ source: 1, type: TouchType.Down, changedTouches: touches, touches });
+  assert.deepEqual(frames, [[3, 0x81, 16384, 26214, 7, 0x81, 49151, 39321]]);
+});
+
+test('touch wire encoder normalizes the shared ABI tuple', () => {
+  assert.deepEqual(encodeTouchContact(-1, 0x81, 49151.4, 65536), [15, 0x81, 49151, 65535]);
+});
+
+test('surface binding uses aspect-fitted coordinates and the required Rust precision_hover field', () => {
+  const g = componentMethods('FullscreenGestures', ['private surfaceView(', 'private syncInputSurface(', 'onViewportParamsChanged('],
+    { computeVideoRect, clampNumber: (n: number) => n, TOUCH_SLOP_VP: 8 });
+  let initial, update;
+  Object.assign(g, { containerW: 800, containerH: 600, streamMeta: { width: 1920, height: 1080 },
+    cursorMetaKind: 1, connected: true, gesturesEnabled: true, localZoom: 1, stopTickLoop() {},
+    store: { getActiveSessionToken: () => 7, bindInputSurface: (config: object) => { initial = config; return true; },
+      dispatchJson: (payload: string) => { update = JSON.parse(payload); } } });
+  g.syncInputSurface();
+  assert.equal(initial.view.video.x, 800);
+  assert.equal(initial.view.video.y, 450);
+  assert.equal(initial.view.precision_hover, true);
+  Object.assign(g, { imeLiftY: -30, zoomScale: 1.5, cursorMetaKind: 0 });
+  g.onViewportParamsChanged();
+  assert.equal(update.op, 'input_surface_view');
+  assert.equal(update.view.precision_hover, false);
+  assert.equal(update.view.ime_lift_y, -30);
+  assert.equal(update.view.zoom, 1.5);
+});
+
+test('trackpad ticks update the Rust cursor and rejected ticks never zero the viewport', () => {
+  const g = componentMethods('FullscreenGestures', ['private tickSurface(', 'private pollSnapshot(', 'private setLocalCursorNorm('],
+    { clampNumber: (n: number) => n });
+  let cursor: number[] = [];
+  let status = 0;
+  Object.assign(g, { surfaceBound: true, localZoom: 2, localPanX: 10, localPanY: 5, stopTickLoop() {}, stopVsync() {},
+    clearTickTimer() {}, onDirectHoldArmedPos() {}, onCursorNormChange: (x: number, y: number) => { cursor = [x, y]; },
+    store: { getActiveSessionToken: () => 7,
+      tickFrame: () => ({ status, viewportScale: status ? 0 : 2, viewportPanX: 10, viewportPanY: 5 }),
+      inputSurfaceSnapshot: () => ({ cursor: { x: 0.2, y: 0.8 } }) } });
+  g.tickSurface(100);
+  assert.deepEqual(cursor, [0.2, 0.8]);
+  status = -1;
+  g.tickSurface(110);
+  assert.equal(g.localZoom, 2);
+  assert.equal(g.surfaceBound, false);
+});
+
+test('the gesture adapter maps native taps through the lifted video and anchors a touchpad pinch', () => {
+  const g = componentMethods('FullscreenGestures', ['private liveMapToStream(', 'private applyLocalPinchPan('],
+    { computePinchPanStep, mapScreenToStream });
+  Object.assign(g, { containerW: 800, containerH: 600, streamMeta: { width: 800, height: 600 },
+    localZoom: 1, localPanX: 0, localPanY: 0, imeLiftY: -50, onViewportChange() {} });
+  const from = new Offset(440, 250);
+  const to = new Offset(460, 270);
+  const before = g.liveMapToStream(from, false);
+  assert.deepEqual(before, [0.55, 0.5]);
+  assert.equal(g.liveMapToStream(new Offset(400, 560), false), null);
+  g.applyLocalPinchPan(to, from, 200, 100);
+  assert.equal(g.localZoom, 2);
+  assert.deepEqual(g.liveMapToStream(to, false), before);
 });

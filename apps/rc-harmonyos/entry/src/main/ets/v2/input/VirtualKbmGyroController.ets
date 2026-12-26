@@ -1,20 +1,25 @@
 import { sensor } from '@kit.SensorServiceKit';
-import { VirtualKbmGyroMath, GyroRotation } from './VirtualKbmGyroMath';
-import { KBM_DEFAULT_GYRO_SENSITIVITY, KBM_MAX_GYRO_SENSITIVITY, KBM_MIN_GYRO_SENSITIVITY } from './VirtualKbmModels';
+import { RcNative } from '../nativebridge/RcNative';
+
+interface GyroCommand {
+  op: string;
+  token: number;
+  mode: string;
+  sensitivity: number;
+}
+
 export class VirtualKbmGyroController {
   readonly hasGyroscope: boolean;
-  private started: boolean = false;
-  private active: boolean = false;
-  private registered: boolean = false;
-  private sensitivity: number = KBM_DEFAULT_GYRO_SENSITIVITY;
-  private rotation: number = GyroRotation.R0;
+  private token: number = 0;
+  private rotation: number = 0;
+  private sensitivity: number = 0;
   private lastTimestampNs: number = 0;
-  private remX: number = 0;
-  private remY: number = 0;
-  private readonly onMouseDelta: (dx: number, dy: number) => void;
-  private readonly shouldEmit?: () => boolean;
-  constructor(onMouseDelta: (dx: number, dy: number) => void, shouldEmit?: () => boolean) {
-    this.onMouseDelta = onMouseDelta;
+  private emitting: boolean = false;
+  private listener?: (sample: sensor.GyroscopeResponse) => void;
+
+  private readonly shouldEmit: () => boolean;
+
+  constructor(shouldEmit: () => boolean) {
     this.shouldEmit = shouldEmit;
     try {
       this.hasGyroscope = sensor.getSensorListSync().some((s: sensor.Sensor): boolean => s.sensorId === sensor.SensorId.GYROSCOPE);
@@ -23,67 +28,60 @@ export class VirtualKbmGyroController {
       console.warn('Virtual KBM gyroscope discovery: ' + (e as Error).message);
     }
   }
-  private listener = (sample: sensor.GyroscopeResponse): void => {
-    if (!this.started || !this.active)
-      return;
+
+  private setMode(aim: boolean): void {
+    const command: GyroCommand = {
+      op: 'set_gyro', token: this.token, mode: aim ? 'mouse' : 'off', sensitivity: this.sensitivity,
+    };
+    RcNative.dispatchJson(JSON.stringify(command));
+    this.emitting = aim;
+    this.lastTimestampNs = 0;
+  }
+
+  private sample(sample: sensor.GyroscopeResponse): void {
+    const aim: boolean = this.shouldEmit();
+    if (this.emitting !== aim) this.setMode(aim);
+    if (!aim) return;
     const prev: number = this.lastTimestampNs;
     this.lastTimestampNs = sample.timestamp;
-    if (prev === 0 || sample.timestamp <= prev)
-      return;
-    if (this.shouldEmit !== undefined && !this.shouldEmit()) {
-      this.remX = 0;
-      this.remY = 0;
+    if (prev > 0 && sample.timestamp > prev) {
+      RcNative.feedGyro(this.token, sample.x, sample.y, sample.z, (sample.timestamp - prev) * 1e-9, this.rotation);
+    }
+  }
+
+  start(token: number, sensitivity: number, rotation: number): void {
+    this.rotation = rotation;
+    if (this.token === token) {
+      if (this.sensitivity !== sensitivity) {
+        this.sensitivity = sensitivity;
+        if (this.emitting) this.setMode(true);
+      }
       return;
     }
-    const r = VirtualKbmGyroMath.mapAngularVelocityToMouseDelta(sample.x, sample.y, sample.z, (sample.timestamp - prev) * 1e-9, this.rotation, this.sensitivity, VirtualKbmGyroMath.DEFAULT_DEADZONE_RAD_PER_SEC, this.remX, this.remY);
-    this.remX = r.newRemX;
-    this.remY = r.newRemY;
-    if (r.dx !== 0 || r.dy !== 0)
-      this.onMouseDelta(r.dx, r.dy);
-  };
-  start(): void {
-    if (this.started)
-      return;
-    this.started = true;
-    this.reset();
-    this.syncRegistration();
-  }
-  stop(): void {
-    if (!this.started && !this.registered)
-      return;
-    this.started = false;
-    this.reset();
-    this.syncRegistration();
-  }
-  updateConfig(active: boolean, sensitivity: number, displayRotation: number): void {
-    const changed: boolean = this.active !== active;
-    if (changed || displayRotation !== this.rotation)
-      this.reset();
-    this.active = active;
-    this.rotation = displayRotation;
-    this.sensitivity = Number.isFinite(sensitivity)
-      ? Math.min(KBM_MAX_GYRO_SENSITIVITY, Math.max(KBM_MIN_GYRO_SENSITIVITY, sensitivity)) : KBM_DEFAULT_GYRO_SENSITIVITY;
-    if (changed)
-      this.syncRegistration();
-  }
-  private reset(): void {
-    this.lastTimestampNs = 0;
-    this.remX = 0;
-    this.remY = 0;
-  }
-  private syncRegistration(): void {
-    const enable: boolean = this.hasGyroscope && this.started && this.active;
-    if (enable === this.registered)
-      return;
+    this.stop();
+    this.sensitivity = sensitivity;
     try {
-      if (enable)
-        sensor.on(sensor.SensorId.GYROSCOPE, this.listener, { interval: 'game' });
-      else
-        sensor.off(sensor.SensorId.GYROSCOPE, this.listener);
-      this.registered = enable;
-    }
-    catch (e) {
+      const callback = (sample: sensor.GyroscopeResponse): void => {
+        if (this.listener === callback) this.sample(sample);
+      };
+      sensor.on(sensor.SensorId.GYROSCOPE, callback, { interval: 'game' });
+      this.listener = callback;
+      this.token = token;
+    } catch (e) {
       console.warn('Virtual KBM gyroscope subscription: ' + (e as Error).message);
+    }
+  }
+
+  stop(): void {
+    const callback = this.listener;
+    if (callback === undefined) return;
+    this.listener = undefined;
+    if (this.emitting) this.setMode(false);
+    this.token = 0;
+    try {
+      sensor.off(sensor.SensorId.GYROSCOPE, callback);
+    } catch (e) {
+      console.warn('Virtual KBM gyroscope unsubscribe: ' + (e as Error).message);
     }
   }
 }

@@ -40,6 +40,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.movableContentOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
@@ -408,13 +409,14 @@ internal fun MorphKeyboardBar(
     onFocusDraftInput: () -> Unit,
     onDraftFocusChanged: (Boolean) -> Unit,
     onToggleDirectIme: () -> Unit,
-    onSendDraft: (text: String, withEnter: Boolean) -> Unit,
+    onSendDraft: (text: String, withEnter: Boolean) -> Boolean,
     onClearDraft: () -> Unit,
     onEmptyBackspace: () -> Unit,
     onHitShortcut: (MorphShortcutDef) -> Unit,
     onTogglePcKeyboard: () -> Unit,
-    onModifierDown: ((Int) -> Long)? = null,
-    onModifierUp: ((Int, Boolean, Long) -> Unit)? = null,
+    inputBinding: KeyboardBinding? = null,
+    onModifierDown: ((Int) -> KeyPress?)? = null,
+    onModifierUp: ((Int, Boolean, KeyPress) -> Boolean)? = null,
     onGrabBoundsChanged: (Rect) -> Unit = {},
     onDraftBoxBoundsChanged: (Rect) -> Unit = {},
     onKeysStripBoundsChanged: (Rect) -> Unit = {},
@@ -445,7 +447,6 @@ internal fun MorphKeyboardBar(
     val latestOnHitShortcut by rememberUpdatedState(onHitShortcut)
     val latestOnModifierDown by rememberUpdatedState(onModifierDown)
     val latestOnModifierUp by rememberUpdatedState(onModifierUp)
-    val latestModStates by rememberUpdatedState(modStates)
     val hapticContext = LocalContext.current
     val currentFeedbackPrefs by rememberUpdatedState(LocalFeedbackPrefs.current)
     val slim = isPhoneLandscape
@@ -482,9 +483,9 @@ internal fun MorphKeyboardBar(
                     .background(Color(0x1FFFFFFF))
                     .semantics {
                         contentDescription = if (wideTakeover) {
-                            if (isEn) "Back to shortcuts" else "切回快捷键栏"
+                            MobileUiStrings.keyboardBackToShortcuts(!isEn)
                         } else {
-                            if (isEn) "Back to capsule" else "变回主胶囊"
+                            MobileUiStrings.keyboardBackToCapsule(!isEn)
                         }
                     }
                     .liquidPress(
@@ -536,8 +537,8 @@ internal fun MorphKeyboardBar(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(if (slim) 4.dp else 5.dp),
             ) {
-                shortcutOrder.forEach { id ->
-                    val def = keyMap[id] ?: return@forEach
+                val keycap: @Composable (String) -> Unit = cap@{ id ->
+                    val def = keyMap[id] ?: return@cap
                     val isRepeatKey = id in REPEAT_MORPH_KEY_IDS || id in MAC_REPEAT_MORPH_KEY_IDS
                     var holding by remember(id) { mutableStateOf(false) }
                     val modSt = def.modifierScan?.let { modStates[it] ?: KeyBarModState.Off } ?: KeyBarModState.Off
@@ -607,12 +608,7 @@ internal fun MorphKeyboardBar(
                                                     }
                                                 } finally {
                                                     holding = false
-                                                    val wasLocked =
-                                                        (latestModStates[modScan] ?: KeyBarModState.Off) == KeyBarModState.Locked
-                                                    latestOnModifierUp?.invoke(modScan, canceled, gesture)
-                                                    val nowLocked =
-                                                        (latestModStates[modScan] ?: KeyBarModState.Off) == KeyBarModState.Locked
-                                                    if (!wasLocked && nowLocked) {
+                                                    if (latestOnModifierUp?.invoke(modScan, canceled, gesture) == true) {
                                                         playTouchHaptic(hapticContext, currentFeedbackPrefs.keyboardWheelHaptic)
                                                     }
                                                 }
@@ -627,6 +623,7 @@ internal fun MorphKeyboardBar(
                                                 val downPos = down.position
                                                 var canceled = false
                                                 var repeated = false
+                                                val hit = latestOnHitShortcut
                                                 val job = repeatScope.launch {
                                                     delay(KEY_REPEAT_INITIAL_DELAY_MS)
                                                     if (canceled) return@launch
@@ -635,7 +632,7 @@ internal fun MorphKeyboardBar(
                                                     playTouchHaptic(hapticContext, currentFeedbackPrefs.keyboardWheelHaptic)
                                                     var step = 0
                                                     while (!canceled) {
-                                                        latestOnHitShortcut(def)
+                                                        hit(def)
                                                         delay(keyRepeatIntervalMs(step))
                                                         step++
                                                     }
@@ -653,7 +650,7 @@ internal fun MorphKeyboardBar(
                                                             if (!canceled && !repeated) {
                                                                 ch.consume()
                                                                 playTouchHaptic(hapticContext, currentFeedbackPrefs.keyboardWheelHaptic)
-                                                                latestOnHitShortcut(def)
+                                                                hit(def)
                                                             }
                                                             break
                                                         }
@@ -709,6 +706,7 @@ internal fun MorphKeyboardBar(
                         }
                     }
                 }
+                shortcutOrder.forEach { id -> key(id, inputBinding) { keycap(id) } }
             }
         }
 
@@ -801,7 +799,7 @@ internal fun MorphKeyboardBar(
                         Text(
                             text = when {
                                 curWideTakeover -> if (curEn) "Draft text, wraps & scrolls…" else "草稿箱，超长自动换行可上下滑改…"
-                                curWideIdle -> if (curEn) "Draft" else "草稿箱"
+                                curWideIdle -> MobileUiStrings.keyboardDraft(!curEn)
                                 else -> if (curEn) "Draft box (multi-line)…" else "草稿箱（支持多行编辑）…"
                             },
                             color = Color(0x70EBEBF5),
@@ -844,7 +842,7 @@ internal fun MorphKeyboardBar(
                         modifier = Modifier
                             .padding(bottom = if (isMultiLineDraft) (if (curPhoneLand) 1.dp else 2.dp) else 0.dp)
                             .size(if (curPhoneLand) 32.dp else 28.dp)
-                            .semantics { contentDescription = if (curEn) "Clear draft" else "清空草稿" }
+                            .semantics { contentDescription = MobileUiStrings.keyboardClearDraft(!curEn) }
                             .clickable(
                                 interactionSource = remember { MutableInteractionSource() },
                                 indication = null,
@@ -881,8 +879,7 @@ internal fun MorphKeyboardBar(
                             indication = null,
                         ) {
                             val txt = latestDraftText
-                            if (txt.isNotEmpty()) {
-                                latestOnSendDraft(txt, false)
+                            if (txt.isNotEmpty() && latestOnSendDraft(txt, false)) {
                                 latestOnDraftTextChange("")
                             }
                         },
@@ -897,7 +894,7 @@ internal fun MorphKeyboardBar(
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(
-                            text = if (curEn) "Send" else "发送",
+                            text = MobileUiStrings.filesTextSend(!curEn),
                             color = if (curHasDraft) Color(0xFF141519) else Color(0x73FFFFFF),
                             fontSize = if (curPhoneLand) 10.5.sp else 11.5.sp,
                             fontWeight = FontWeight.Bold,
@@ -940,7 +937,7 @@ internal fun MorphKeyboardBar(
                 )
                 if (isWide) {
                     Text(
-                        text = if (isEn) "IME" else "输入法",
+                        text = MobileUiStrings.keyboardIme(!isEn),
                         color = fg,
                         fontSize = if (slim) 10.5.sp else 11.5.sp,
                         fontWeight = FontWeight.SemiBold,
@@ -959,7 +956,7 @@ internal fun MorphKeyboardBar(
                     .widthIn(min = pillH)
                     .clip(RoundedCornerShape(999.dp))
                     .background(if (pcKeyboardOpen) Color(0xFFF5F5F7) else Color(0x1CFFFFFF))
-                    .semantics { contentDescription = if (isEn) "Full PC keyboard" else "电脑全键盘" }
+                    .semantics { contentDescription = MobileUiStrings.keyboardFullPc(!isEn) }
                     .liquidPress(pressedScale = 0.92f, onClick = onTogglePcKeyboard)
                     .padding(horizontal = if (withLabel) (if (slim) 7.5.dp else 9.5.dp) else 7.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -973,7 +970,7 @@ internal fun MorphKeyboardBar(
                 )
                 if (withLabel) {
                     Text(
-                        text = if (isEn) "PC" else "全键盘",
+                        text = MobileUiStrings.keyboardPc(!isEn),
                         color = fg,
                         fontSize = if (slim) 10.5.sp else 11.5.sp,
                         fontWeight = FontWeight.SemiBold,
@@ -995,7 +992,7 @@ internal fun MorphKeyboardBar(
                     .width(if (slim) 32.dp else 26.dp)
                     .clip(RoundedCornerShape(999.dp))
                     .background(if (dragging) Color(0x28FFFFFF) else Color.Transparent)
-                    .semantics { contentDescription = if (isEn) "Drag keyboard bar" else "拖动键盘栏" }
+                    .semantics { contentDescription = MobileUiStrings.keyboardDragBar(!isEn) }
                     .onGloballyPositioned { coords ->
                         if (coords.isAttached) onGrabBoundsChanged(coords.boundsInRoot())
                     },
@@ -1625,7 +1622,7 @@ internal fun MorphShortcutCustomizerContent(
                             contentAlignment = Alignment.Center,
                         ) {
                             Text(
-                                text = if (isEn) "Add" else "添加",
+                                text = MobileUiStrings.devicesBtnAdd(!isEn),
                                 color = L2InkDark,
                                 fontSize = 11.5.sp,
                                 fontWeight = FontWeight.SemiBold,
@@ -1707,8 +1704,8 @@ internal fun MorphShortcutCustomizerContent(
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         L2SubHeader(
-            title = if (isEn) "Keyboard Shortcuts" else "自定义键盘快捷键",
-            backLabel = if (isEn) "Back" else "返回",
+            title = MobileUiStrings.sessionKeyboardShortcutsTitle(!isEn),
+            backLabel = MobileUiStrings.commonBack(!isEn),
             onBack = onBack,
             trailing = {
                 L2HeaderPill(

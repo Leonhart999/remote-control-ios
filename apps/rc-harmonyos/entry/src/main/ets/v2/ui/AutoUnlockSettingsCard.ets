@@ -1,8 +1,8 @@
+import { MobileUiStrings as Texts } from './MobileUiSpec';
 import { window } from '@kit.ArkUI';
 import { getActiveWindow } from '../../entryability/EntryAbility';
 import { DeviceItem, UnlockVaultMeta } from '../model/Models';
 import { windowEnv, WindowEnvStore } from '../state/WindowEnvStore';
-import { RcStrings, stringsFor } from './AppStrings';
 import {
   HairlineDivider,
   LiquidGlassSheetContent,
@@ -31,24 +31,12 @@ export struct AutoUnlockExpandedContent {
   }
 
   @Computed
-  get strings(): RcStrings {
-    return stringsFor(this.env.effectiveLang);
-  }
-
-  @Computed
   get eligibleComputers(): DeviceItem[] {
-    const out: DeviceItem[] = [];
-    for (let i = 0; i < this.devices.length; i++) {
-      const d = this.devices[i];
-      if (d.remembered && d.form !== 'phone' && d.form !== 'tablet') {
-        out.push(d);
-      }
-    }
-    return out;
+    return this.devices.filter((device: DeviceItem): boolean => device.unlockSettings);
   }
 
   private subtitleFor(meta: UnlockVaultMeta | undefined): string {
-    const isEn = this.strings.isEn;
+    const isEn = !this.env.isChinese;
     if (meta === undefined) {
       return isEn ? 'Not configured' : '未配置';
     }
@@ -63,7 +51,7 @@ export struct AutoUnlockExpandedContent {
     Column() {
       if (this.eligibleComputers.length === 0) {
         Text(
-          this.strings.isEn
+          !this.env.isChinese
             ? 'No paired computers'
             : '暂无已配对电脑',
         )
@@ -216,11 +204,6 @@ export struct AutoUnlockCredentialSheet {
     return this.darkOverlay ? DarkRcPalette : getRcPalette(this.env.isDark);
   }
 
-  @Computed
-  get strings(): RcStrings {
-    return stringsFor(this.env.effectiveLang);
-  }
-
   private async handleSave(): Promise<void> {
     if (this.device === null || this.secretInput.length === 0 || this.saving) {
       return;
@@ -235,10 +218,10 @@ export struct AutoUnlockCredentialSheet {
         this.secretInput = '';
         this.onDismiss();
       } else {
-        this.saveError = this.strings.unlockCredSaveFailed;
+        this.saveError = Texts.securityUnlockCredSaveFailed(this.env.isChinese);
       }
     } catch {
-      this.saveError = this.strings.unlockCredSaveFailed;
+      this.saveError = Texts.securityUnlockCredSaveFailed(this.env.isChinese);
     } finally {
       this.saving = false;
     }
@@ -287,7 +270,7 @@ export struct AutoUnlockCredentialSheet {
             title: this.device.name,
             darkOverlay: this.darkOverlay,
             backdrop: this.backdrop,
-            closeAccessibilityText: this.strings.close,
+            closeAccessibilityText: Texts.commonClose(this.env.isChinese),
             onDismiss: () => this.onDismiss(),
             onHaptic: () => this.onHaptic(),
           }) {
@@ -296,7 +279,7 @@ export struct AutoUnlockCredentialSheet {
               this.buildSegment('PIN', this.isPin, () => {
                 this.isPin = true;
               })
-              this.buildSegment(this.strings.isEn ? 'Password' : '密码', !this.isPin, () => {
+              this.buildSegment(!this.env.isChinese ? 'Password' : '密码', !this.isPin, () => {
                 this.isPin = false;
               })
             }
@@ -309,8 +292,8 @@ export struct AutoUnlockCredentialSheet {
             TextInput({
               text: this.secretInput,
               placeholder: this.isPin
-                ? (this.strings.isEn ? 'Enter Windows Hello PIN' : '输入 Windows Hello PIN')
-                : (this.strings.isEn ? 'Enter Windows password' : '输入 Windows 登录密码'),
+                ? (!this.env.isChinese ? 'Enter Windows Hello PIN' : '输入 Windows Hello PIN')
+                : (!this.env.isChinese ? 'Enter Windows password' : '输入 Windows 登录密码'),
             })
               .type(this.isPin ? InputType.NUMBER_PASSWORD : InputType.Password)
               .showPasswordIcon(true)
@@ -353,7 +336,7 @@ export struct AutoUnlockCredentialSheet {
 
             // Auto-unlock switch row
             Row({ space: 12 }) {
-              Text(this.strings.isEn ? 'Auto-unlock on connect' : '连入时自动解锁')
+              Text(!this.env.isChinese ? 'Auto-unlock on connect' : '连入时自动解锁')
                 .fontSize(14.5)
                 .fontWeight(FontWeight.Medium)
                 .fontColor(this.palette.label)
@@ -377,7 +360,7 @@ export struct AutoUnlockCredentialSheet {
             Row({ space: 10 }) {
               if (this.existingMeta !== null) {
                 LiquidRowPillButton({
-                  text: this.strings.isEn ? 'Clear' : '清除',
+                  text: !this.env.isChinese ? 'Clear' : '清除',
                   pillStyle: PillButtonStyle.Danger,
                   darkOverlay: this.darkOverlay,
                   onAction: () => {
@@ -392,8 +375,8 @@ export struct AutoUnlockCredentialSheet {
               Blank()
               LiquidRowPillButton({
                 text: this.saving
-                  ? (this.strings.isEn ? 'Saving…' : '保存中…')
-                  : (this.strings.isEn ? 'Save' : '保存'),
+                  ? (!this.env.isChinese ? 'Saving…' : '保存中…')
+                  : (!this.env.isChinese ? 'Save' : '保存'),
                 pillStyle: PillButtonStyle.Primary,
                 isEnabled: this.secretInput.length > 0 && !this.saving,
                 darkOverlay: this.darkOverlay,
@@ -408,7 +391,7 @@ export struct AutoUnlockCredentialSheet {
 
             // HUKS security footnote (below buttons)
             Text(
-              this.strings.isEn
+              !this.env.isChinese
                 ? 'Encrypted locally in HUKS. Never uploaded.'
                 : '仅经 HUKS 本地加密存储，绝不上传。',
             )

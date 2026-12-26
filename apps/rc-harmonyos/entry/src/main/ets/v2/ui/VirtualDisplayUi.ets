@@ -1,3 +1,4 @@
+import { MobileUiStrings as Texts } from './MobileUiSpec';
 import { LengthMetrics, window } from '@kit.ArkUI';
 import { getActiveWindow } from '../../entryability/EntryAbility';
 import {
@@ -11,7 +12,6 @@ import {
   vdisplaySpecValid,
 } from '../model/Models';
 import { windowEnv, WindowEnvStore } from '../state/WindowEnvStore';
-import { RcStrings, stringsFor } from './AppStrings';
 import {
   FloatingGlass,
   HairlineDivider,
@@ -59,11 +59,6 @@ export struct NoDisplayHintContent {
 
   private env: WindowEnvStore = windowEnv;
 
-  @Computed
-  get strings(): RcStrings {
-    return stringsFor(this.env.effectiveLang);
-  }
-
   build() {
     if (this.hostMac) {
       MacNoDisplayHintContent({ compact: this.compact })
@@ -75,13 +70,13 @@ export struct NoDisplayHintContent {
           .accessibilityLevel('no')
 
         if (this.vdriverStatus === VDRIVER_INSTALLED) {
-          Text(this.strings.vdNoDisplayTitle)
+          Text(Texts.displayVdNoDisplayTitle(this.env.isChinese))
             .fontColor(Color.White)
             .fontSize(this.compact ? 13 : 15)
             .fontWeight(FontWeight.Medium)
             .textAlign(TextAlign.Center)
           LiquidRowPillButton({
-            text: this.strings.createVirtualDisplay,
+            text: Texts.displayCreateVirtualDisplay(this.env.isChinese),
             primary: true,
             darkOverlay: true,
             onAction: () => this.onCreateDisplay(),
@@ -92,12 +87,12 @@ export struct NoDisplayHintContent {
             .width(22)
             .height(22)
             .color(Color.White)
-          Text(this.strings.vdInstallingDriver)
+          Text(Texts.displayVdInstallingDriver(this.env.isChinese))
             .fontColor('#CCFFFFFF')
             .fontSize(this.compact ? 12.5 : 14)
             .textAlign(TextAlign.Center)
         } else if (this.vdriverStatus === VDRIVER_FAILED) {
-          Text(this.strings.vdDriverFailed)
+          Text(Texts.displayVdDriverFailed(this.env.isChinese))
             .fontColor('#FFFF8A80')
             .fontSize(this.compact ? 13 : 14.5)
             .fontWeight(FontWeight.Medium)
@@ -111,20 +106,20 @@ export struct NoDisplayHintContent {
               .textOverflow({ overflow: TextOverflow.Ellipsis })
           }
           LiquidRowPillButton({
-            text: this.strings.retry,
+            text: Texts.commonRetry(this.env.isChinese),
             primary: true,
             darkOverlay: true,
             onAction: () => this.onInstallDriver(),
             onHaptic: () => this.onHaptic(),
           })
         } else {
-          Text(this.strings.vdNoDriverTitle)
+          Text(Texts.displayVdNoDriverTitle(this.env.isChinese))
             .fontColor(Color.White)
             .fontSize(this.compact ? 13 : 15)
             .fontWeight(FontWeight.Medium)
             .textAlign(TextAlign.Center)
           LiquidRowPillButton({
-            text: this.strings.vdInstallDriverBtn,
+            text: Texts.displayVdInstallDriverBtn(this.env.isChinese),
             primary: true,
             darkOverlay: true,
             onAction: () => this.onInstallDriver(),
@@ -372,18 +367,13 @@ export struct CreateVirtualDisplayOverlay {
   }
 
   @Computed
-  get strings(): RcStrings {
-    return stringsFor(this.env.effectiveLang);
-  }
-
-  @Computed
   get modalTitle(): string {
-    return this.forNoDisplay ? this.strings.vdNoDisplayTitle : this.strings.vdModalTitle;
+    return this.forNoDisplay ? Texts.displayVdNoDisplayTitle(this.env.isChinese) : Texts.displayVdModalTitle(this.env.isChinese);
   }
 
   @Computed
   get modeLabels(): Array<string> {
-    return this.strings.isEn
+    return !this.env.isChinese
       ? ['Auto (Match Device)', 'Custom']
       : ['自动（按本机）', '自定义'];
   }
@@ -392,7 +382,7 @@ export struct CreateVirtualDisplayOverlay {
   get resPresetLabels(): Array<string> {
     const out: Array<string> = [];
     for (let i = 0; i < P2ResPresets.length; i++) {
-      out.push(this.strings.isEn ? P2ResPresets[i].labelEn : P2ResPresets[i].label);
+      out.push(!this.env.isChinese ? P2ResPresets[i].labelEn : P2ResPresets[i].label);
     }
     return out;
   }
@@ -403,7 +393,7 @@ export struct CreateVirtualDisplayOverlay {
     for (let i = 0; i < P2HzPresets.length; i++) {
       out.push(String(P2HzPresets[i]));
     }
-    out.push(this.strings.isEn ? 'Custom' : '自定义');
+    out.push(!this.env.isChinese ? 'Custom' : '自定义');
     return out;
   }
 
@@ -466,7 +456,7 @@ export struct CreateVirtualDisplayOverlay {
       return this.validationError;
     }
     if (!this.autoMode && !this.customValid) {
-      return this.strings.isEn
+      return !this.env.isChinese
         ? 'Long side must be 1280–3840, short side 720–2160, refresh rate 60–240 Hz'
         : '长边需 1280–3840，短边需 720–2160，刷新率需 60–240 Hz';
     }
@@ -501,7 +491,7 @@ export struct CreateVirtualDisplayOverlay {
                   Column({ space: 10 }) {
                     Row({ space: 8 }) {
                       Stack({ alignContent: Alignment.Center }) {
-                        Text(this.strings.isEn ? '‹ Back' : '‹ 返回')
+                        Text(!this.env.isChinese ? '‹ Back' : '‹ 返回')
                           .fontColor(Color.White)
                           .fontSize(12)
                           .fontWeight(FontWeight.Medium)
@@ -547,12 +537,12 @@ export struct CreateVirtualDisplayOverlay {
                             .color(Color.White)
 
                           Column({ space: 2 }) {
-                            Text(this.strings.vdInstallingDriver)
+                            Text(Texts.displayVdInstallingDriver(this.env.isChinese))
                               .fontColor('#FFF5F5F7')
                               .fontSize(13.5)
                               .fontWeight(FontWeight.Medium)
                             Text(
-                              this.strings.isEn
+                              !this.env.isChinese
                                 ? 'Administrator permission is required, please wait'
                                 : '安装需要管理员权限，请稍候',
                             )
@@ -567,22 +557,22 @@ export struct CreateVirtualDisplayOverlay {
                       } else if (this.vdriverStatus === VDRIVER_FAILED) {
                         Text(
                           this.vdriverError.length > 0
-                            ? `${this.strings.vdDriverFailed}${this.strings.isEn ? ': ' : '：'}${this.vdriverError}`
-                            : this.strings.vdDriverFailed,
+                            ? `${Texts.displayVdDriverFailed(this.env.isChinese)}${!this.env.isChinese ? ': ' : '：'}${this.vdriverError}`
+                            : Texts.displayVdDriverFailed(this.env.isChinese),
                         )
                           .fontColor('#FFFF6961')
                           .fontSize(12.5)
                           .lineHeight(18)
 
                         P2ModalPillButton({
-                          label: this.strings.isEn ? 'Retry Install' : '重试安装',
+                          label: !this.env.isChinese ? 'Retry Install' : '重试安装',
                           primary: true,
                           onAction: () => this.onInstallDriver(),
                           onHaptic: () => this.onHaptic(),
                         })
                       } else {
                         Text(
-                          this.strings.isEn
+                          !this.env.isChinese
                             ? 'Virtual display driver is not installed on host. Install remotely?'
                             : '对方尚未安装虚拟屏驱动，是否远程安装？',
                         )
@@ -591,7 +581,7 @@ export struct CreateVirtualDisplayOverlay {
                           .lineHeight(19)
 
                         P2ModalPillButton({
-                          label: this.strings.vdInstallDriverBtn,
+                          label: Texts.displayVdInstallDriverBtn(this.env.isChinese),
                           primary: true,
                           onAction: () => this.onInstallDriver(),
                           onHaptic: () => this.onHaptic(),
@@ -607,7 +597,7 @@ export struct CreateVirtualDisplayOverlay {
                   } else {
                     // Spec segmented bar: 自动（按本机） | 自定义
                     P2ModalSectionLabel({
-                      text: this.strings.isEn ? 'Specification' : '规格',
+                      text: !this.env.isChinese ? 'Specification' : '规格',
                     })
                     P2LiquidSegmentedBar({
                       labels: this.modeLabels,
@@ -621,7 +611,7 @@ export struct CreateVirtualDisplayOverlay {
 
                     if (this.autoMode) {
                       Text(
-                        this.strings.isEn
+                        !this.env.isChinese
                           ? `Automatically creates a virtual display matching this device's aspect ratio and refresh rate (${this.phoneSpec.width}×${this.phoneSpec.height} · ${this.phoneSpec.hz} Hz).`
                           : `自动按当前设备屏幕比例与刷新率创建虚拟显示器（${this.phoneSpec.width}×${this.phoneSpec.height} · ${this.phoneSpec.hz} Hz）。`,
                       )
@@ -632,7 +622,7 @@ export struct CreateVirtualDisplayOverlay {
                     } else {
                       // 5 Resolution presets segmented bar
                       P2ModalSectionLabel({
-                        text: this.strings.isEn ? 'Resolution' : '分辨率',
+                        text: !this.env.isChinese ? 'Resolution' : '分辨率',
                       })
                       P2LiquidSegmentedBar({
                         labels: this.resPresetLabels,
@@ -651,7 +641,7 @@ export struct CreateVirtualDisplayOverlay {
                       Row({ space: 8 }) {
                         Column() {
                           P2PillNumericField({
-                            label: this.strings.isEn ? 'W' : '宽',
+                            label: !this.env.isChinese ? 'W' : '宽',
                             value: this.widthText,
                             maxLength: 4,
                             onValueChange: (val: string) => {
@@ -668,7 +658,7 @@ export struct CreateVirtualDisplayOverlay {
 
                         Column() {
                           P2PillNumericField({
-                            label: this.strings.isEn ? 'H' : '高',
+                            label: !this.env.isChinese ? 'H' : '高',
                             value: this.heightText,
                             maxLength: 4,
                             onValueChange: (val: string) => {
@@ -684,7 +674,7 @@ export struct CreateVirtualDisplayOverlay {
 
                       // Refresh rate segmented bar: 60 | 90 | 120 | 144 | 自定义
                       P2ModalSectionLabel({
-                        text: this.strings.isEn ? 'Refresh Rate (Hz)' : '刷新率 (Hz)',
+                        text: !this.env.isChinese ? 'Refresh Rate (Hz)' : '刷新率 (Hz)',
                       })
                       P2LiquidSegmentedBar({
                         labels: this.hzBarLabels,
@@ -703,7 +693,7 @@ export struct CreateVirtualDisplayOverlay {
 
                       if (!this.isHzPreset) {
                         P2PillNumericField({
-                          label: this.strings.isEn ? 'Custom Hz (60–240)' : '自定义刷新率 (60–240)',
+                          label: !this.env.isChinese ? 'Custom Hz (60–240)' : '自定义刷新率 (60–240)',
                           value: this.hzText,
                           trailingUnit: 'Hz',
                           maxLength: 3,
@@ -715,7 +705,7 @@ export struct CreateVirtualDisplayOverlay {
                       }
 
                       Text(
-                        this.strings.isEn
+                        !this.env.isChinese
                           ? 'Long side 1280–3840 · Short side 720–2160 (landscape or portrait) · 60–240 Hz'
                           : '长边 1280–3840 · 短边 720–2160（横竖皆可）· 60–240 Hz',
                       )
@@ -735,7 +725,7 @@ export struct CreateVirtualDisplayOverlay {
 
                     if (this.atLimit) {
                       Text(
-                        this.strings.isEn
+                        !this.env.isChinese
                           ? `Virtual display limit reached (max ${MAX_VIRTUAL_DISPLAYS})`
                           : `虚拟屏已达上限（最多 ${MAX_VIRTUAL_DISPLAYS} 块）`,
                       )
@@ -746,7 +736,7 @@ export struct CreateVirtualDisplayOverlay {
 
                     // Full-width primary white pill CTA: 创建虚拟屏
                     Stack({ alignContent: Alignment.Center }) {
-                      Text(this.strings.isEn ? this.strings.vdCreateBtn : '创建虚拟屏')
+                      Text(!this.env.isChinese ? Texts.displayVdCreateBtn(this.env.isChinese) : '创建虚拟屏')
                         .fontColor('#FF111111')
                         .fontSize(13.5)
                         .fontWeight(600)
@@ -769,7 +759,7 @@ export struct CreateVirtualDisplayOverlay {
                         const hz = clampInt(this.parsedHz, 60, 240);
                         this.onCreate(false, evenW, evenH, hz);
                       } else {
-                        this.validationError = this.strings.isEn
+                        this.validationError = !this.env.isChinese
                           ? 'Long side must be 1280–3840, short side 720–2160, refresh rate 60–240 Hz'
                           : '长边需 1280–3840，短边需 720–2160，刷新率需 60–240 Hz';
                       }
@@ -786,12 +776,12 @@ export struct CreateVirtualDisplayOverlay {
 
                       Row() {
                         Column({ space: 2 }) {
-                          Text(this.strings.isEn ? 'Virtual Display Driver' : '虚拟屏驱动')
+                          Text(!this.env.isChinese ? 'Virtual Display Driver' : '虚拟屏驱动')
                             .fontColor('#FFF5F5F7')
                             .fontSize(12.5)
                             .fontWeight(FontWeight.Medium)
                           Text(
-                            this.strings.isEn
+                            !this.env.isChinese
                               ? `Ready to create anytime (max ${MAX_VIRTUAL_DISPLAYS})`
                               : `已就绪，可随时新建（最多 ${MAX_VIRTUAL_DISPLAYS} 块）`,
                           )
@@ -802,7 +792,7 @@ export struct CreateVirtualDisplayOverlay {
                         .layoutWeight(1)
 
                         Stack({ alignContent: Alignment.Center }) {
-                          Text(this.strings.isEn ? 'Ready' : '已就绪')
+                          Text(!this.env.isChinese ? 'Ready' : '已就绪')
                             .fontColor('#FF30D158')
                             .fontSize(11.5)
                             .fontWeight(600)
@@ -889,11 +879,6 @@ export struct MonitorDpiRow {
   }
 
   @Computed
-  get strings(): RcStrings {
-    return stringsFor(this.env.effectiveLang);
-  }
-
-  @Computed
   get dpiOptions(): Array<number> {
     if (this.monitor === null || this.monitor.dpiSteps.length === 0) {
       return [];
@@ -915,7 +900,7 @@ export struct MonitorDpiRow {
     if (this.activeDpi !== 0) {
       return `${this.activeDpi}%`;
     }
-    return this.strings.isEn ? 'Default' : '默认';
+    return !this.env.isChinese ? 'Default' : '默认';
   }
 
   build() {
@@ -923,7 +908,7 @@ export struct MonitorDpiRow {
       if (this.darkOverlay) {
         Column({ space: 8 }) {
           Row() {
-            Text(this.strings.isEn ? 'Display Scaling' : '当前屏缩放')
+            Text(!this.env.isChinese ? 'Display Scaling' : '当前屏缩放')
               .fontSize(11)
               .fontWeight(600)
               .fontColor('#C2FFFFFF')
@@ -941,7 +926,7 @@ export struct MonitorDpiRow {
             Row({ space: 2 }) {
               ForEach(this.dpiOptions, (dpi: number) => {
                 Stack({ alignContent: Alignment.Center }) {
-                  Text(dpi === 0 ? (this.strings.isEn ? 'Reset' : '还原') : `${dpi}%`)
+                  Text(dpi === 0 ? (!this.env.isChinese ? 'Reset' : '还原') : `${dpi}%`)
                     .fontSize(10)
                     .fontWeight(this.activeDpi === dpi ? 600 : FontWeight.Medium)
                     .fontColor(this.activeDpi === dpi ? '#FF141519' : '#D6FFFFFF')
@@ -972,7 +957,7 @@ export struct MonitorDpiRow {
               Row({ space: 2 }) {
                 ForEach(this.dpiOptions, (dpi: number) => {
                   Stack({ alignContent: Alignment.Center }) {
-                    Text(dpi === 0 ? (this.strings.isEn ? 'Reset' : '还原') : `${dpi}%`)
+                    Text(dpi === 0 ? (!this.env.isChinese ? 'Reset' : '还原') : `${dpi}%`)
                       .fontSize(10)
                       .fontWeight(this.activeDpi === dpi ? 600 : FontWeight.Medium)
                       .fontColor(this.activeDpi === dpi ? '#FF141519' : '#D6FFFFFF')
@@ -1005,7 +990,7 @@ export struct MonitorDpiRow {
           HairlineDivider({ darkOverlay: true })
 
           Row() {
-            Text(this.strings.isEn ? 'Remember scaling' : '记住缩放')
+            Text(!this.env.isChinese ? 'Remember scaling' : '记住缩放')
               .fontSize(11.5)
               .fontWeight(FontWeight.Medium)
               .fontColor('#FAFFFFFF')
@@ -1027,13 +1012,13 @@ export struct MonitorDpiRow {
       } else {
         Column({ space: 8 }) {
           Row() {
-            Text(this.strings.isEn ? 'Display scale' : '当前屏缩放')
+            Text(!this.env.isChinese ? 'Display scale' : '当前屏缩放')
               .fontSize(11)
               .fontWeight(600)
               .fontColor(this.palette.label2)
 
             Row({ space: 8 }) {
-              Text(this.strings.isEn ? 'Remember' : '记住缩放')
+              Text(!this.env.isChinese ? 'Remember' : '记住缩放')
                 .fontSize(11.5)
                 .fontWeight(FontWeight.Medium)
                 .fontColor(this.palette.label2)
@@ -1059,7 +1044,7 @@ export struct MonitorDpiRow {
           }) {
             ForEach(this.dpiOptions, (dpi: number) => {
               Stack({ alignContent: Alignment.Center }) {
-                Text(dpi === 0 ? (this.strings.isEn ? 'Restore' : '还原') : `${dpi}%`)
+                Text(dpi === 0 ? (!this.env.isChinese ? 'Restore' : '还原') : `${dpi}%`)
                   .fontSize(10.5)
                   .fontWeight(this.activeDpi === dpi ? 600 : FontWeight.Medium)
                   .fontColor(this.activeDpi === dpi ? this.palette.onPrimary : this.palette.label)

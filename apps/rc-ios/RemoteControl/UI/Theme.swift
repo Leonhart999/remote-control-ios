@@ -14,13 +14,13 @@ enum Theme {
 
     enum Radius {
         /// Device cards in the content layer.
-        static let card: CGFloat = 22
+        static let card = MobileUiTokens.radiiCard
         /// Icon tiles and small content surfaces inside a card.
-        static let tile: CGFloat = 13
+        static let tile = MobileUiTokens.tileRadius
         /// Floating panels over the remote screen (key bar, status card).
-        static let panel: CGFloat = 26
+        static let panel = MobileUiTokens.panelRadius
         /// Keys and the draft field inside a panel: panel radius minus the panel padding.
-        static let inner: CGFloat = MobileUiTokens.Radii.card
+        static let inner = MobileUiTokens.panelInnerRadius
     }
 
     enum Size {
@@ -41,8 +41,6 @@ enum Theme {
         static let surface = Color("Surface")
         /// Fill for keys and fields placed on a glass or material panel.
         static let onGlassFill = Color.primary.opacity(0.14)
-        /// Fill for an armed modifier key or the active scroll-wheel direction.
-        static let onGlassActive = Color.accentColor.opacity(0.55)
     }
 
     enum Motion {
@@ -94,8 +92,8 @@ enum Theme {
     /// Apple iOS 26 Dark Liquid Glass tokens for the SLIM-G6-A session control center & capsule.
     /// Pure-white active fills with `#141519` dark ink — zero blue accent.
     enum ControlCenter {
-        static let inkDark = Color(red: 20.0 / 255.0, green: 21.0 / 255.0, blue: 25.0 / 255.0)
-        static let activeFill = Color.white
+        static let inkDark = MobileUiTokens.capsuleToggleActiveInk
+        static let activeFill = MobileUiTokens.capsuleToggleActiveFill
         static let sheetTop = Color(red: 24.0 / 255.0, green: 28.0 / 255.0, blue: 38.0 / 255.0).opacity(0.56)
         static let sheetBottom = Color(red: 13.0 / 255.0, green: 17.0 / 255.0, blue: 25.0 / 255.0).opacity(0.64)
         static let sheetGlassTint = Color(red: 18.0 / 255.0, green: 22.0 / 255.0, blue: 31.0 / 255.0).opacity(0.36)
@@ -319,41 +317,6 @@ enum Theme {
         static let activeAccentLight = Color(red: 0.0 / 255.0, green: 122.0 / 255.0, blue: 255.0 / 255.0)
         static let inactiveInkDark = Color.white.opacity(0.56)
         static let inactiveInkLight = Color(red: 15.0 / 255.0, green: 23.0 / 255.0, blue: 42.0 / 255.0).opacity(0.54)
-    }
-}
-
-extension View {
-    /// Tahoe Air Liquid Glass container: ultra-thin low-haze glass + diagonal optical specular rim + airy shadow.
-    @ViewBuilder
-    func airLiquidGlass<S: InsettableShape>(in shape: S, dark: Bool, interactive: Bool = false) -> some View {
-        let shadowColor = dark
-            ? Color.black.opacity(0.36)
-            : Color(red: 15.0 / 255.0, green: 23.0 / 255.0, blue: 42.0 / 255.0).opacity(0.14)
-        if supportsLiquidGlass {
-            self
-                .overlay {
-                    shape
-                        .strokeBorder(dark ? Theme.AirGlass.darkRim : Theme.AirGlass.lightRim, lineWidth: 1.0)
-                        .allowsHitTesting(false)
-                }
-                .floatingGlass(in: shape, interactive: interactive)
-                .shadow(color: shadowColor, radius: 18, y: 8)
-        } else {
-            self
-                .background(.ultraThinMaterial, in: shape)
-                .background(dark ? Theme.AirGlass.darkFill : Theme.AirGlass.lightFill, in: shape)
-                .overlay {
-                    shape
-                        .fill(dark ? Theme.AirGlass.darkSheen : Theme.AirGlass.lightSheen)
-                        .allowsHitTesting(false)
-                }
-                .overlay {
-                    shape
-                        .strokeBorder(dark ? Theme.AirGlass.darkRim : Theme.AirGlass.lightRim, lineWidth: 1.1)
-                        .allowsHitTesting(false)
-                }
-                .shadow(color: shadowColor, radius: 18, y: 8)
-        }
     }
 }
 

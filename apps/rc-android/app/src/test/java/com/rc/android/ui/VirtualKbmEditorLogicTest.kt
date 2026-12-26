@@ -2,202 +2,235 @@ package com.rc.android.ui
 
 import androidx.compose.runtime.saveable.SaverScope
 import com.rc.android.input.*
+import org.junit.AfterClass
 import org.junit.Assert.*
+import org.junit.BeforeClass
 import org.junit.Test
 import kotlin.math.hypot
 
 class VirtualKbmEditorLogicTest {
+    companion object {
+        private lateinit var host: RustInputHost
+        @JvmStatic @BeforeClass fun startRust() { host = RustInputHost() }
+        @JvmStatic @AfterClass fun stopRust() { host.close() }
+        private fun dispatch(request: String) = host.dispatch(request)
+    }
+
     private val key = KbmControl("key1", KbmControlType.KEY, 92f, 75f)
+    private fun draft(vararg controls: KbmControl, portrait: Boolean = false) =
+        KbmDraft(77, portrait, ::dispatch).apply { open(controls.toList()); assertTrue(ready) }
 
     @Test fun cloneUsesSmartOffsetAndAddRespectsCapacityAndUniqueIds() {
-        // Near right edge (x > 85f) offsets -8% left instead of clipping right.
-        var editor = KbmEditorState(listOf(key)).select(key.id).cloneSelected()
-        assertEquals(key.copy(id = "key2", x = 84f), editor.selected)
-
-        // Away from right edge (x <= 85f) offsets +8% right.
-        val leftKey = key.copy(id = "left1", x = 50f)
-        val clonedRight = KbmEditorState(listOf(leftKey)).select(leftKey.id).cloneSelected()
-        assertEquals(leftKey.copy(id = "key1", x = 58f), clonedRight.selected)
-
-        // Boundary at x == 85f still offsets +8% right (93f).
-        val edgeKey = key.copy(id = "edge1", x = 85f)
-        val clonedEdge = KbmEditorState(listOf(edgeKey)).select(edgeKey.id).cloneSelected()
-        assertEquals(edgeKey.copy(id = "key1", x = 93f), clonedEdge.selected)
-
-        editor = editor.deleteSelected()
-        assertNull(editor.selected)
-        assertEquals(listOf(key), editor.controls)
-        repeat(KBM_MAX_CONTROLS - 1) { editor = editor.addControl(KbmControlType.FIRE_AIM) }
-        assertEquals(KBM_MAX_CONTROLS, editor.controls.map { it.id }.distinct().size)
-        assertSame(editor, editor.addControl(KbmControlType.KEY))
-        assertSame(editor, editor.cloneSelected())
+        for ((original, expected) in listOf(key to key.copy(id = "key2", x = 84f),
+            key.copy(id = "left1", x = 50f) to key.copy(x = 58f),
+            key.copy(id = "edge1", x = 85f) to key.copy(x = 93f))) {
+            val d = draft(original)
+            d.select(original.id); d.cloneSelected()
+            assertEquals(expected, d.selected)
+            d.deleteSelected()
+            assertNull(d.selected)
+            assertEquals(listOf(original), d.controls)
+        }
+        val d = draft(key)
+        repeat(KBM_MAX_CONTROLS - 1) { d.addControl(KbmControlType.FIRE_AIM) }
+        val full = d.controls
+        assertEquals(KBM_MAX_CONTROLS, full.map { it.id }.distinct().size)
+        d.addControl(KbmControlType.KEY); assertEquals(full, d.controls)
+        d.cloneSelected(); assertEquals(full, d.controls)
     }
 
     @Test fun addControlUsesSpiralEmptySlotPlacement() {
-        var editor = KbmEditorState(emptyList())
-        editor = editor.addControl(KbmControlType.KEY)
-        val first = editor.selected!!
-        assertEquals(50f, first.x, 1e-3f)
-        assertEquals(50f, first.y, 1e-3f)
-
-        // Adding more controls spirals away from occupied slots without overlap.
+        val d = draft()
+        d.addControl(KbmControlType.KEY)
+        assertEquals(50f, d.selected!!.x, .001f); assertEquals(50f, d.selected!!.y, .001f)
         repeat(6) {
-            val prev = editor.controls
-            editor = editor.addControl(KbmControlType.KEY)
-            val added = editor.selected!!
-            assertTrue(added.x in KBM_MIN_X..KBM_MAX_X)
-            assertTrue(added.y in KBM_MIN_Y..KBM_MAX_Y)
-            for (existing in prev) {
-                val dist = hypot(added.x - existing.x, added.y - existing.y)
-                assertTrue("Expected non-overlapping slot, got dist=$dist", dist >= 10.9f)
-            }
+            val old = d.controls
+            d.addControl(KbmControlType.KEY)
+            val c = d.selected!!
+            assertTrue(c.x in KBM_MIN_X..KBM_MAX_X && c.y in KBM_MIN_Y..KBM_MAX_Y)
+            assertTrue(old.all { hypot(c.x - it.x, c.y - it.y) >= 10.9f })
         }
     }
 
     @Test fun undoKeepsTenCommittedChangesNotSelectionsOrNoOps() {
-        var editor = KbmEditorState(listOf(key)).select(key.id)
-        for (i in 1..11) editor = editor.moveControl(key.id, i + 10f, 50f)
-        editor = editor.moveControl(key.id, 21f, 50f).select(null)
-        repeat(10) { editor = editor.undo() }
-        assertEquals(key.copy(x = 11f, y = 50f), editor.selected)
-        assertFalse(editor.canUndo)
-        assertSame(editor, editor.undo())
+        val d = draft(key)
+        d.select(key.id)
+        for (i in 1..11) d.moveControl(key.id, i + 10f, 50f, 1000f, 1000f)
+        d.moveControl(key.id, 21f, 50f, 1000f, 1000f); d.select(null)
+        repeat(10) { d.undo() }
+        assertEquals(key.copy(x = 11f, y = 50f), d.selected)
+        assertFalse(d.canUndo)
+        val first = d.controls; d.undo(); assertEquals(first, d.controls)
     }
 
     @Test fun snapRespectsSixDpPerAxisClosestCenterAndExcludesSelf() {
-        val second = key.copy(id = "b", x = 51f, y = 15f)
-        val editor = KbmEditorState(listOf(key, second))
-        assertEquals(KbmSnap(51f, 50f, 51f, 50f), editor.snap(key.id, 52f, 52f, 600f, 300f))
-        assertEquals(KbmSnap(53f, 53f, null, null), editor.snap(key.id, 53f, 53f, 600f, 300f))
-        assertEquals(KbmSnap(92f, 75f, null, null), editor.snap(key.id, 92f, 75f, 600f, 300f))
-        assertEquals(KbmSnap(4f, 94f, null, null), editor.snap(key.id, -1f, 110f, 600f, 300f))
+        val d = draft(key, key.copy(id = "b", x = 51f, y = 15f))
+        assertEquals(KbmSnap(51f, 50f, 51f, 50f), d.snap(key.id, 52f, 52f, 600f, 300f))
+        assertEquals(KbmSnap(53f, 53f, null, null), d.snap(key.id, 53f, 53f, 600f, 300f))
+        assertEquals(KbmSnap(92f, 75f, null, null), d.snap(key.id, 92f, 75f, 600f, 300f))
+        assertEquals(KbmSnap(4f, 94f, null, null), d.snap(key.id, -1f, 110f, 600f, 600f))
+        assertEquals(92f, d.snap(key.id, -1f, 110f, 600f, 300f)!!.y, 0f)
+        assertFalse(d.canUndo)
     }
 
     @Test fun radiusAwareClampingKeepsLargeControlsInsideSafeViewport() {
-        // 1.5x stick has diameter 177dp (radius 88.5dp). On 800x360dp landscape:
-        // minX = 88.5 / 800 * 100 = 11.0625%, maxX = 88.9375%
-        // minY = 88.5 / 360 * 100 = 24.5833%, maxY = 75.4167%
-        val stick = KbmControl("s1", KbmControlType.STICK, 50f, 50f, scale = 1.5f)
-        val radiusDp = stick.baseDiameterDp() * stick.scale / 2f
-        val editor = KbmEditorState(listOf(stick))
-
-        val topLeft = editor.snap(stick.id, 0f, 0f, 800f, 360f, radiusDp = radiusDp)
-        assertEquals(11.0625f, topLeft.x, 1e-2f)
-        assertEquals(24.5833f, topLeft.y, 1e-2f)
-        assertNull(topLeft.guideX)
-        assertNull(topLeft.guideY)
-
-        val bottomRight = editor.snap(stick.id, 100f, 100f, 800f, 360f, radiusDp = radiusDp)
-        assertEquals(88.9375f, bottomRight.x, 1e-2f)
-        assertEquals(75.4167f, bottomRight.y, 1e-2f)
-
-        // Direct clampControlPercent centers at 50% when viewport <= 2 * radius.
-        val centered = clampControlPercent(0f, 100f, radiusPx = 200f, widthPx = 300f, heightPx = 300f)
-        assertEquals(50f, centered.first, 1e-3f)
-        assertEquals(50f, centered.second, 1e-3f)
+        val stick = key.copy(type = KbmControlType.STICK, scale = 1.5f)
+        val d = draft(stick)
+        val a = d.snap(stick.id, 0f, 0f, 800f, 360f)!!
+        val b = d.snap(stick.id, 100f, 100f, 800f, 360f)!!
+        assertEquals(11.0625f, a.x, .01f); assertEquals(24.5833f, a.y, .01f)
+        assertNull(a.guideX); assertNull(a.guideY)
+        assertEquals(88.9375f, b.x, .01f); assertEquals(75.4167f, b.y, .01f)
+        assertEquals(50f to 50f, clampControlPercent(0f, 100f, 200f, 300f, 300f))
     }
 
     @Test fun scaleCommitsRadiusClampedCoordinatesInOneUndoStep() {
         val stick = key.copy(type = KbmControlType.STICK, x = 8f, y = 83f)
-        val scaled = KbmEditorState(listOf(stick)).select(stick.id).setScale(stick.id, 3f, 800f, 360f)
-        val result = scaled.selected!!
-        assertEquals(1.5f, result.scale, 0f)
-        assertEquals(88.5f / 800f * 100f, result.x, 1e-3f)
-        assertEquals(100f - 88.5f / 360f * 100f, result.y, 1e-3f)
-        assertEquals(stick, scaled.undo().selected)
-        assertFalse(scaled.undo().canUndo)
-        val reset = KbmEditorState(listOf(stick.copy(scale = 0.65f, x = 6f, y = 10f)))
-            .setScale(stick.id, 1f, 360f, 800f).controls.single()
-        assertEquals(59f / 360f * 100f, reset.x, 1e-3f)
-        assertEquals(10f, reset.y, 1e-3f)
+        val d = draft(stick)
+        d.select(stick.id); d.setScale(stick.id, 3f, 800f, 360f)
+        val actual = d.selected!!
+        assertEquals(1.5f, actual.scale, 0f)
+        assertEquals(88.5f / 800f * 100f, actual.x, .001f)
+        assertEquals(100 - 88.5f / 360f * 100f, actual.y, .001f)
+        d.undo(); assertEquals(stick, d.selected); assertFalse(d.canUndo)
+        val reset = draft(stick.copy(scale = .65f, x = 6f, y = 10f))
+        reset.setScale(stick.id, 1f, 360f, 800f)
+        assertEquals(59f / 360f * 100f, reset.controls.single().x, .001f)
+        assertEquals(10f, reset.controls.single().y, .001f)
     }
 
     @Test fun snapSuppressesOnlyGuidesPushedOutByRadius() {
-        val anchor = key.copy(id = "edge", x = 4f, y = 75f)
-        val editor = KbmEditorState(listOf(key, anchor))
-        val snap = editor.snap(key.id, 4.5f, 74f, 800f, 360f, radiusDp = 60f)
-        assertEquals(7.5f, snap.x, 1e-3f)
-        assertNull(snap.guideX)
-        assertEquals(75f, snap.guideY!!, 1e-3f)
-        val bottom = editor.snap(key.id, 4.5f, 74f, 800f, 360f, radiusDp = 108f)
-        assertEquals(70f, bottom.y, 1e-3f)
-        assertNull(bottom.guideX)
-        assertNull(bottom.guideY)
+        val stick = key.copy(type = KbmControlType.STICK, scale = 60f / 59f)
+        val d = draft(stick, key.copy(id = "edge", x = 4f, y = 75f))
+        val a = d.snap(stick.id, 4.5f, 74f, 800f, 360f)!!
+        assertEquals(7.5f, a.x, .001f); assertNull(a.guideX); assertEquals(75f, a.guideY!!, .001f)
+        val b = d.snap(stick.id, 4.5f, 74f, 800f, 200f)!!
+        assertEquals(70f, b.y, .001f); assertNull(b.guideX); assertNull(b.guideY)
     }
 
     @Test fun triggerStickAndScaleEditsDoNotMutateOriginal() {
         val stick = key.copy(id = "s", type = KbmControlType.STICK)
-        var editor = KbmEditorState(listOf(key, stick)).cycleMode(key.id).cycleMode(stick.id)
-        assertEquals(KbmTriggerMode.TOGGLE, editor.controls.first().triggerMode)
-        assertEquals(KbmStickMode.FREE, editor.controls.last().stickMode)
-        editor = editor.setScale(key.id, 5f).moveControl(key.id, -4f, 110f)
-        assertEquals(1.5f, editor.controls.first().scale)
-        assertEquals(4f, editor.controls.first().x)
-        assertEquals(94f, editor.controls.first().y)
-        assertEquals(KbmTriggerMode.HOLD, key.triggerMode)
-        assertEquals(KbmStickMode.FIXED, stick.stickMode)
+        val d = draft(key, stick)
+        d.cycleMode(key.id); d.cycleMode(stick.id)
+        assertEquals(KbmTriggerMode.TOGGLE, d.controls.first().triggerMode)
+        assertEquals(KbmStickMode.FREE, d.controls.last().stickMode)
+        d.setScale(key.id, 5f, 1000f, 1000f); d.moveControl(key.id, -4f, 110f, 1000f, 1000f)
+        assertEquals(1.5f, d.controls.first().scale, 0f)
+        assertEquals(4f, d.controls.first().x, 0f); assertEquals(94f, d.controls.first().y, 0f)
+        assertEquals(KbmTriggerMode.HOLD, key.triggerMode); assertEquals(KbmStickMode.FIXED, stick.stickMode)
     }
 
     @Test fun wheelEditNormalizesSparseSlotsWithoutChangingAdjacentBindings() {
-        val jump = KbmBinding(listOf("Space"))
-        val fire = KbmBinding(mouseAction = KbmMouseAction.LMB)
+        val jump = KbmBinding(listOf("Space")); val fire = KbmBinding(mouseAction = KbmMouseAction.LMB)
         val wheel = key.copy(id = "w", type = KbmControlType.WHEEL, sectors = listOf(KbmWheelSector(4, jump)))
-        val editor = KbmEditorState(listOf(key, wheel)).updateBinding(key.id, jump).updateWheelSector("w", 5, fire)
-        assertEquals(jump, editor.controls.first().binding)
-        val sectors = editor.controls.last().sectors
-        assertEquals((0..5).toList(), sectors.map { it.index })
-        assertEquals(jump, sectors[4].binding)
-        assertEquals(fire, sectors[5].binding)
-        assertNull(editor.updateWheelSector("w", 5, null).controls.last().sectors[5].binding)
-        assertEquals(wheel, editor.undo().controls.last())
+        val d = draft(key, wheel)
+        d.update(key.copy(binding = jump))
+        val initial = d.controls.last()
+        assertEquals(wheel.normalizedSectors(), initial.sectors)
+        val sectors = initial.sectors.map { if (it.index == 5) it.copy(binding = fire) else it }
+        d.update(initial.copy(sectors = sectors))
+        assertEquals(jump, d.controls.first().binding)
+        assertEquals((0..5).toList(), d.controls.last().sectors.map { it.index })
+        assertEquals(jump, d.controls.last().sectors[4].binding); assertEquals(fire, d.controls.last().sectors[5].binding)
+        d.update(initial); assertNull(d.controls.last().sectors[5].binding)
+        d.undo(); assertEquals(sectors, d.controls.last().sectors)
+        d.undo(); assertEquals(initial, d.controls.last())
     }
 
     @Test fun allSixWheelSectorsAreOneUndoableAndRedoableEdit() {
         val old = KbmBinding(listOf("Q"))
         val wheel = key.copy(id = "w", type = KbmControlType.WHEEL, sectors = listOf(KbmWheelSector(2, old)))
+        val d = draft(key, wheel)
+        d.select(wheel.id)
+        val original = d.selected!!
         val bindings = listOf(KbmBinding(listOf("1")), null, null, old, null, KbmBinding(mouseAction = KbmMouseAction.LMB))
-        val before = KbmEditorState(listOf(key, wheel)).select(wheel.id)
-        val after = before.updateWheelSectors(wheel.id, bindings)
-        assertEquals(bindings, after.selected!!.sectors.map { it.binding })
-        assertEquals(key, after.controls.first())
-        val undone = after.undo()
-        assertEquals(wheel, undone.selected)
-        assertFalse(undone.canUndo)
-        assertEquals(after.selected, undone.redo().selected)
-        assertFalse(undone.redo().canRedo)
-        assertFalse(undone.deleteSelected().canRedo)
+        d.update(original.copy(sectors = bindings.mapIndexed { i, b -> KbmWheelSector(i, b) }))
+        val edited = d.selected!!
+        assertEquals(bindings, edited.sectors.map { it.binding }); assertEquals(key, d.controls.first())
+        d.undo(); assertEquals(original, d.selected); assertFalse(d.canUndo)
+        d.redo(); assertEquals(edited, d.selected); assertFalse(d.canRedo)
+        d.undo(); d.deleteSelected(); assertFalse(d.canRedo)
     }
 
     @Test fun savedDraftKeepsSelectionUndoAndRedoWithoutCrossingProfiles() {
         val profile = VirtualKbmTemplates.defaultProfile()
-        val initial = KbmEditorState(profile.layouts.landscape).select("wheel")
-        val draft = initial.updateWheelSectors("wheel", List(6) { KbmBinding(listOf("F")) })
-            .moveControl("wheel", 50f, 50f)
-        val saver = KbmEditorState.saver(profile.id)
-        val scope = object : SaverScope {
-            override fun canBeSaved(value: Any) = value is String || value is Int || value is ByteArray
-        }
-        val saved = with(saver) { scope.save(draft.undo()) }!!
+        val d = draft(*profile.layouts.landscape.toTypedArray())
+        val original = d.controls
+        d.select("wheel")
+        d.update(d.selected!!.copy(sectors = List(6) { KbmWheelSector(it, KbmBinding(listOf("F"))) }))
+        val selected = d.selected
+        d.moveControl("wheel", 50f, 50f, 800f, 360f)
+        val end = d.controls
+        d.undo()
+        val saver = KbmDraft.saver(77, false, profile.id, "desktop", ::dispatch)
+        val scope = object : SaverScope { override fun canBeSaved(value: Any) =
+            value is Long || value is Boolean || value is String || value is ByteArray }
+        val saved = with(saver) { scope.save(d) }!!
+        d.close()
         val restored = saver.restore(saved)!!
-        assertEquals(draft.undo().selected, restored.selected)
-        assertEquals(initial.controls, restored.undo().controls)
-        assertEquals(draft.controls, restored.redo().controls)
-        assertNull(KbmEditorState.saver(KBM_BUILTIN_MMO_ID).restore(saved))
+        restored.open(emptyList())
+        assertEquals(selected, restored.selected); restored.undo(); assertEquals(original, restored.controls)
+        restored.redo(); restored.redo(); assertEquals(end, restored.controls)
+        assertNull(KbmDraft.saver(77, false, KBM_BUILTIN_MMO_ID, "desktop", ::dispatch).restore(saved))
+        assertNull(KbmDraft.saver(77, true, profile.id, "desktop", ::dispatch).restore(saved))
+        assertNull(KbmDraft.saver(0, false, profile.id, "desktop", ::dispatch).restore(saved))
+        assertNull(KbmDraft.saver(77, false, profile.id, "other", ::dispatch).restore(saved))
+    }
+
+    @Test fun offlineAndSessionOwnersKeepSeparateOrientationSlotsAndRejectStaleOwners() {
+        val offline = KbmDraft(0, false, ::dispatch)
+        val session = draft(key)
+        val portrait = draft(key.copy(x = 12f), portrait = true)
+        offline.open(emptyList())
+        offline.addControl(KbmControlType.FIRE_AIM)
+        session.select(key.id); session.cycleMode(key.id)
+        portrait.select(key.id); portrait.moveControl(key.id, 15f, 70f, 600f, 800f)
+        assertEquals(KbmControlType.FIRE_AIM, offline.controls.single().type)
+        assertEquals(KbmTriggerMode.TOGGLE, session.selected!!.triggerMode)
+        assertEquals(15f, portrait.selected!!.x, 0f)
+        assertFalse(KbmDraft(78, false, ::dispatch).apply { open(emptyList()) }.ready)
+        portrait.close(); session.undo()
+        assertEquals(listOf(key), session.controls)
+        assertEquals(KbmControlType.FIRE_AIM, offline.controls.single().type)
+    }
+
+    @Test fun testKeyPortConsumesNativeCuesAndDeadlinesWithoutAnyRemoteTransport() {
+        val control = key.copy(x = 50f, y = 50f, binding = KbmBinding(listOf("Space")), triggerMode = KbmTriggerMode.TURBO)
+        val profile = KbmProfile("test", "Test", false, KbmCameraMode.PASSTHROUGH, layouts = KbmLayouts(listOf(control)))
+        val viewport = mapOf("width_px" to 800, "height_px" to 600, "density" to 1, "portrait" to false)
+        for (token in listOf(0L, 77L)) {
+            val port = KbmTestKeyPort(token, ::dispatch)
+            assertTrue(port.call("open", "profile" to VirtualKbmCoreCodec.profileFields(profile), "viewport" to viewport).ok)
+            fun touch(phase: String, t: Int) = port.call("touch", "now_ms" to t, "contacts" to listOf(mapOf(
+                "id" to 17, "phase" to phase, "x_px" to 400, "y_px" to 300)))
+            assertTrue(touch("down", 1).ok)
+            val tick = port.call("tick", "now_ms" to 1)
+            assertEquals(setOf(key.id), tick.snapshot!!.pressedControlIds)
+            assertEquals(2, tick.hapticsCue); assertTrue(tick.nextDeadlineMs!! > 1)
+            assertEquals(0, port.call("tick", "now_ms" to 1).hapticsCue)
+            assertTrue(touch("cancel", 2).ok)
+            val cancelled = port.call("tick", "now_ms" to 5000)
+            assertTrue(cancelled.snapshot!!.pressedControlIds.isEmpty()); assertEquals(0L, cancelled.nextDeadlineMs)
+            assertTrue(port.call("cursor_toggle", "now_ms" to 5000).ok)
+            assertTrue(port.call("snapshot").snapshot!!.effectiveCursorUnlocked)
+            assertTrue(port.call("close").ok); assertFalse(port.call("tick", "now_ms" to 5000).ok)
+        }
+        assertFalse(KbmTestKeyPort(78, ::dispatch).call("open",
+            "profile" to VirtualKbmCoreCodec.profileFields(profile), "viewport" to viewport).ok)
     }
 
     @Test fun wheelBindingsSkipToggleOnLoadRebindAndCycling() {
         for (action in listOf(KbmMouseAction.WHEEL_UP, KbmMouseAction.WHEEL_DOWN)) {
             val binding = KbmBinding(mouseAction = action)
             val toggle = key.copy(triggerMode = KbmTriggerMode.TOGGLE)
-            val loaded = KbmEditorState(listOf(toggle.copy(binding = binding)))
-            assertEquals(KbmTriggerMode.TAP, loaded.controls.single().triggerMode)
-            var edited = KbmEditorState(listOf(toggle)).select(key.id).updateBinding(key.id, binding)
-            assertEquals(KbmTriggerMode.TAP, edited.selected!!.triggerMode)
+            assertEquals(KbmTriggerMode.TAP, draft(toggle.copy(binding = binding)).controls.single().triggerMode)
+            val d = draft(toggle)
+            d.select(key.id); d.update(toggle.copy(binding = binding))
+            assertEquals(KbmTriggerMode.TAP, d.selected!!.triggerMode)
             for (expected in listOf(KbmTriggerMode.HOLD, KbmTriggerMode.TURBO, KbmTriggerMode.TAP)) {
-                edited = edited.cycleMode(key.id)
-                assertEquals(expected, edited.selected!!.triggerMode)
+                d.cycleMode(key.id); assertEquals(expected, d.selected!!.triggerMode)
             }
-            assertNull(edited.updateBinding(key.id, null).selected!!.binding)
+            d.update(d.selected!!.copy(binding = null)); assertNull(d.selected!!.binding)
         }
     }
 
@@ -208,8 +241,8 @@ class VirtualKbmEditorLogicTest {
         assertTrue(mmo.copy(layouts = mmo.layouts.copy(portrait = emptyList())).canAdjustLookSensitivity())
         assertFalse(mmo.copy(layouts = KbmLayouts()).canAdjustLookSensitivity())
         for (code in KbmImportErrorCode.entries) {
-            val zh = ZhKbmStrings.shareError(code)
-            val en = EnKbmStrings.shareError(code)
+            val zh = shareError(true, code)
+            val en = shareError(false, code)
             assertFalse(zh.contains(code.name))
             assertFalse(en.contains(code.name))
             assertNotEquals(zh, en)
@@ -289,99 +322,49 @@ class VirtualKbmEditorLogicTest {
     }
 
     @Test fun turboTriggerModeCyclesClampsRateSupportsUndoAndClones() {
-        var editor = KbmEditorState(listOf(key)).select(key.id)
-        // HOLD -> TOGGLE -> TURBO -> TAP -> HOLD
-        editor = editor.cycleMode(key.id)
-        assertEquals(KbmTriggerMode.TOGGLE, editor.selected?.triggerMode)
-        editor = editor.cycleMode(key.id)
-        assertEquals(KbmTriggerMode.TURBO, editor.selected?.triggerMode)
-        assertEquals(KBM_DEFAULT_TURBO_RATE_HZ, editor.selected?.turboRateHz)
-
-        // setTurboRate clamps to [KBM_MIN_TURBO_RATE_HZ, KBM_MAX_TURBO_RATE_HZ] and ignores no-ops.
-        val beforeRate = editor
-        editor = editor.setTurboRate(key.id, KBM_DEFAULT_TURBO_RATE_HZ)
-        assertSame(beforeRate, editor)
-
-        editor = editor.setTurboRate(key.id, 1)
-        assertEquals(KBM_MIN_TURBO_RATE_HZ, editor.selected?.turboRateHz)
-        editor = editor.setTurboRate(key.id, 99)
-        assertEquals(KBM_MAX_TURBO_RATE_HZ, editor.selected?.turboRateHz)
-        editor = editor.setTurboRate(key.id, 10)
-        assertEquals(10, editor.selected?.turboRateHz)
-
-        // Cloning preserves TURBO mode and rate.
-        val cloned = editor.cloneSelected()
-        assertEquals(KbmTriggerMode.TURBO, cloned.selected?.triggerMode)
-        assertEquals(10, cloned.selected?.turboRateHz)
-
-        // Undo reverts the last rate edit.
-        val undone = editor.undo()
-        assertEquals(KBM_MAX_TURBO_RATE_HZ, undone.selected?.turboRateHz)
-
-        // Remaining cycle: TURBO -> TAP -> HOLD
-        editor = editor.cycleMode(key.id)
-        assertEquals(KbmTriggerMode.TAP, editor.selected?.triggerMode)
-        editor = editor.cycleMode(key.id)
-        assertEquals(KbmTriggerMode.HOLD, editor.selected?.triggerMode)
+        val d = draft(key); d.select(key.id)
+        d.update(key.copy(turboRateHz = KBM_DEFAULT_TURBO_RATE_HZ)); assertFalse(d.canUndo)
+        d.cycleMode(key.id); assertEquals(KbmTriggerMode.TOGGLE, d.selected!!.triggerMode)
+        d.cycleMode(key.id); assertEquals(KbmTriggerMode.TURBO, d.selected!!.triggerMode)
+        assertEquals(KBM_DEFAULT_TURBO_RATE_HZ, d.selected!!.turboRateHz)
+        d.update(d.selected!!.copy(turboRateHz = KBM_DEFAULT_TURBO_RATE_HZ))
+        for ((input, expected) in listOf(1 to KBM_MIN_TURBO_RATE_HZ, 99 to KBM_MAX_TURBO_RATE_HZ, 10 to 10)) {
+            d.update(d.selected!!.copy(turboRateHz = input)); assertEquals(expected, d.selected!!.turboRateHz)
+        }
+        d.cloneSelected(); assertEquals(KbmTriggerMode.TURBO, d.selected!!.triggerMode); assertEquals(10, d.selected!!.turboRateHz)
+        d.undo(); d.undo(); assertEquals(KBM_MAX_TURBO_RATE_HZ, d.selected!!.turboRateHz)
+        d.cycleMode(key.id); assertEquals(KbmTriggerMode.TAP, d.selected!!.triggerMode)
+        d.cycleMode(key.id); assertEquals(KbmTriggerMode.HOLD, d.selected!!.triggerMode)
     }
 
     @Test fun setHapticUpdatesPerControlLevelSupportsUndoAndClones() {
-        var editor = KbmEditorState(listOf(key)).select(key.id)
-        assertEquals(KbmControlHaptic.MEDIUM, editor.selected?.haptic)
-
-        // Setting the same haptic level is a no-op.
-        assertSame(editor, editor.setHaptic(key.id, KbmControlHaptic.MEDIUM))
-
-        editor = editor.setHaptic(key.id, KbmControlHaptic.STRONG)
-        assertEquals(KbmControlHaptic.STRONG, editor.selected?.haptic)
-
-        // Cloning preserves the per-control haptic level.
-        val cloned = editor.cloneSelected()
-        assertEquals(KbmControlHaptic.STRONG, cloned.selected?.haptic)
-
-        // Updating again and undoing restores previous level.
-        editor = editor.setHaptic(key.id, KbmControlHaptic.OFF)
-        assertEquals(KbmControlHaptic.OFF, editor.selected?.haptic)
-        assertEquals(KbmControlHaptic.STRONG, editor.undo().selected?.haptic)
-        assertEquals(KbmControlHaptic.MEDIUM, editor.undo().undo().selected?.haptic)
+        val d = draft(key); d.select(key.id)
+        assertEquals(KbmControlHaptic.MEDIUM, d.selected!!.haptic)
+        d.update(key.copy(haptic = KbmControlHaptic.MEDIUM)); assertFalse(d.canUndo)
+        d.update(key.copy(haptic = KbmControlHaptic.STRONG)); assertEquals(KbmControlHaptic.STRONG, d.selected!!.haptic)
+        d.cloneSelected(); assertEquals(KbmControlHaptic.STRONG, d.selected!!.haptic)
+        d.undo(); d.update(key.copy(haptic = KbmControlHaptic.OFF)); assertEquals(KbmControlHaptic.OFF, d.selected!!.haptic)
+        d.undo(); assertEquals(KbmControlHaptic.STRONG, d.selected!!.haptic)
+        d.undo(); assertEquals(KbmControlHaptic.MEDIUM, d.selected!!.haptic)
     }
 
     @Test fun addControlAssignsSensibleDefaultHapticsPerType() {
-        var editor = KbmEditorState(emptyList())
-        editor = editor.addControl(KbmControlType.FIRE_AIM)
-        assertEquals(KbmControlHaptic.STRONG, editor.selected?.haptic)
-
-        editor = editor.addControl(KbmControlType.STICK)
-        assertEquals(KbmControlHaptic.LIGHT, editor.selected?.haptic)
-
-        editor = editor.addControl(KbmControlType.LOOK_ORB)
-        assertEquals(KbmControlHaptic.LIGHT, editor.selected?.haptic)
-
-        editor = editor.addControl(KbmControlType.KEY)
-        assertEquals(KbmControlHaptic.MEDIUM, editor.selected?.haptic)
-
-        editor = editor.addControl(KbmControlType.WHEEL)
-        assertEquals(KbmControlHaptic.MEDIUM, editor.selected?.haptic)
+        val d = draft()
+        for ((type, level) in listOf(KbmControlType.FIRE_AIM to KbmControlHaptic.STRONG,
+            KbmControlType.STICK to KbmControlHaptic.LIGHT, KbmControlType.LOOK_ORB to KbmControlHaptic.LIGHT,
+            KbmControlType.KEY to KbmControlHaptic.MEDIUM, KbmControlType.WHEEL to KbmControlHaptic.MEDIUM)) {
+            d.addControl(type); assertEquals(level, d.selected!!.haptic)
+        }
     }
 
     @Test fun fireAimSupportsAllFourTriggerModesAndTurboRate() {
-        val fire = KbmControl("fire1", KbmControlType.FIRE_AIM, 85f, 70f, binding = KbmBinding(mouseAction = KbmMouseAction.LMB))
-        var editor = KbmEditorState(listOf(fire)).select(fire.id)
-        assertEquals(KbmTriggerMode.HOLD, editor.selected?.triggerMode)
-
-        editor = editor.cycleMode(fire.id)
-        assertEquals(KbmTriggerMode.TOGGLE, editor.selected?.triggerMode)
-
-        editor = editor.cycleMode(fire.id)
-        assertEquals(KbmTriggerMode.TURBO, editor.selected?.triggerMode)
-
-        editor = editor.setTurboRate(fire.id, 11)
-        assertEquals(11, editor.selected?.turboRateHz)
-
-        editor = editor.cycleMode(fire.id)
-        assertEquals(KbmTriggerMode.TAP, editor.selected?.triggerMode)
-
-        editor = editor.cycleMode(fire.id)
-        assertEquals(KbmTriggerMode.HOLD, editor.selected?.triggerMode)
+        val fire = key.copy(type = KbmControlType.FIRE_AIM, binding = KbmBinding(mouseAction = KbmMouseAction.LMB))
+        val d = draft(fire); d.select(fire.id); assertEquals(KbmTriggerMode.HOLD, d.selected!!.triggerMode)
+        for (next in listOf(KbmTriggerMode.TOGGLE, KbmTriggerMode.TURBO, KbmTriggerMode.TAP, KbmTriggerMode.HOLD)) {
+            d.cycleMode(fire.id); assertEquals(next, d.selected!!.triggerMode)
+            if (next == KbmTriggerMode.TURBO) {
+                d.update(d.selected!!.copy(turboRateHz = 11)); assertEquals(11, d.selected!!.turboRateHz)
+            }
+        }
     }
 }

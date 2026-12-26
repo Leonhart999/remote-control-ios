@@ -1,6 +1,6 @@
+import { MobileUiStrings as Texts } from './MobileUiSpec';
 import { ReleaseNotesPayload } from '../update/ReleaseNotesStore';
 import { windowEnv, WindowEnvStore } from '../state/WindowEnvStore';
-import { RcStrings, stringsFor } from './AppStrings';
 import { scaleGlassBlurRadius } from './GlassBackdrop';
 import { HairlineDivider, RcSymbols } from './DesignSystem';
 import { MotionParams, MotionTransitions, SCALE_PRESS_BUTTON } from './Motion';
@@ -21,13 +21,8 @@ export struct ReleaseNotesOverlay {
     return this.darkOverlay ? DarkRcPalette : getRcPalette(this.env.isDark);
   }
 
-  @Computed
-  get strings(): RcStrings {
-    return stringsFor(this.env.effectiveLang);
-  }
-
   private headerTitle(p: ReleaseNotesPayload): string {
-    if (this.strings.isEn) {
+    if (!this.env.isChinese) {
       return p.isPostUpdate ? `Updated to v${p.version}` : `What's in v${p.version}`;
     }
     return p.isPostUpdate ? `已更新至 v${p.version}` : `v${p.version} 更新内容`;
@@ -59,7 +54,7 @@ export struct ReleaseNotesOverlay {
             .height(30)
             .borderRadius(RcRadii.pill)
             .backgroundColor(this.palette.bgField)
-            .accessibilityText(this.strings.close)
+            .accessibilityText(Texts.commonClose(this.env.isChinese))
             .scale({
               x: this.closePressed ? SCALE_PRESS_BUTTON : 1.0,
               y: this.closePressed ? SCALE_PRESS_BUTTON : 1.0,

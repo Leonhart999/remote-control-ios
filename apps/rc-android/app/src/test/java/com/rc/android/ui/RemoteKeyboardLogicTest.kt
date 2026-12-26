@@ -2,9 +2,16 @@ package com.rc.android.ui
 
 import android.view.InputDevice
 import android.view.KeyEvent
+import com.rc.android.model.AppLayer
+import com.rc.android.model.HINT_MAC_PERMISSION
+import com.rc.android.model.HINT_NO_DISPLAY
+import com.rc.android.model.HINT_RDP
+import com.rc.android.model.RcUiState
+import com.rc.android.model.SessionPhase
 import com.rc.android.shouldHandleMouseBackKey
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -237,234 +244,110 @@ class RemoteKeyboardLogicTest {
         )
     }
 
-    @Test
-    fun globalReleaseForgetsLockedArmedAndInFlightFingersWithoutExtraPackets() {
-        var nowMs = 1_000L
-        val states = mutableMapOf<Int, KeyBarModState>()
-        val keys = mutableListOf<Pair<Int, Boolean>>()
-        val taps = mutableListOf<Int>()
-        val sm = ModifierStateMachine(
-            states = states,
-            onSendKey = { scan, down -> keys += scan to down },
-            onTapKey = { taps += it },
-            clockMs = { nowMs },
-        )
+    @Test fun cancelledLateAndLongTapsNeverLockOrOpenStart() = withKeyboard {
+        val b = binding(mac = false)
+        val cancelled = b.press(Scan.ALT)!!
+        b.release(Scan.ALT, true, cancelled)
+        assertFalse(b.anyActive)
+        tap(b, Scan.CTRL)
+        val longWin = b.press(Scan.WIN)!!
+        Thread.sleep(MODIFIER_LOCK_WINDOW_MS + 20L)
+        b.release(Scan.WIN, false, longWin)
+        tap(b, Scan.CTRL)
+        assertFalse(b.anyActive)
+        assertTrue(edges.isEmpty())
+    }
 
-        // Double-tap Ctrl within 380ms -> Locked (wire-down).
-        sm.onModifierDown(Scan.CTRL)
-        nowMs += 40L
-        sm.onModifierUp(Scan.CTRL)
-        nowMs += 120L
-        sm.onModifierDown(Scan.CTRL)
-        nowMs += 40L
-        sm.onModifierUp(Scan.CTRL)
-        assertEquals(KeyBarModState.Locked, states[Scan.CTRL])
+    @Test fun heldButOffAndPresetsUseDifferentRustProjections() = withKeyboard {
+        val b = binding()
+        val finger = b.press(Scan.CTRL)!!
+        assertTrue(b.anyActive)
+        assertEquals(KeyBarModState.Off, b.states[Scan.CTRL])
+        b.shortcut(46, listOf(Scan.CTRL, Scan.SHIFT))
+        b.release(Scan.CTRL, false, finger)
+        assertEquals(listOf(29 to true, 42 to true, 46 to true, 46 to false, 42 to false, 29 to false), edges)
+        edges.clear()
+        tap(b, Scan.CTRL); assertTrue(tap(b, Scan.CTRL))
+        b.shortcut(46, listOf(Scan.CTRL))
+        assertEquals(listOf(29 to true, 46 to true, 46 to false), edges)
+        assertEquals(KeyBarModState.Locked, b.states[Scan.CTRL])
+        tap(b, Scan.CTRL)
+        assertEquals(29 to false, edges.last())
+    }
 
-        sm.onModifierDown(Scan.SHIFT)
-        nowMs += 40L
-        sm.onModifierUp(Scan.SHIFT) // Armed.
-        sm.onModifierDown(Scan.ALT)
-        sm.promoteHeldModifiersForChord() // HoldChord on the wire.
-        sm.onModifierDown(Scan.WIN) // Held finger.
-        assertEquals(listOf(Scan.CTRL to true, Scan.ALT to true), keys)
+    @Test fun globalReleaseDoesNotReplayUpsOrRetargetOldFingers() = withKeyboard {
+        val b = binding()
+        tap(b, Scan.CTRL); tap(b, Scan.CTRL)
+        val w = b.keyDown(17)!!
+        val finger = b.press(Scan.ALT)!!
+        edges.clear()
+        b.forgetReleased()
+        b.repeat(17, w); b.keyUp(17, w); b.release(Scan.ALT, false, finger)
+        assertFalse(b.anyActive)
+        b.retire()
+        val next = binding()
+        val newPress = next.press(Scan.ALT)!!
+        next.release(Scan.ALT, false, finger)
+        assertEquals(KeyBarModState.Off, next.states[Scan.ALT])
+        next.release(Scan.ALT, false, newPress)
+        assertEquals(KeyBarModState.Armed, next.states[Scan.ALT])
+        assertTrue(edges.isEmpty())
+    }
 
-        sm.resetAfterGlobalRelease()
-        sm.resetAfterGlobalRelease() // Repeated focus-loss notification.
-        assertFalse(sm.hasActiveModifier())
-        assertFalse(sm.onModifierLongPress(Scan.WIN))
-        for (scan in listOf(Scan.WIN, Scan.ALT, Scan.CTRL)) sm.onModifierUp(scan)
-        sm.fireKey(Scan.TAB)
-        sm.releaseAll() // Disposal must not queue stale KeyUps.
-        assertEquals(listOf(Scan.TAB), taps)
-        assertEquals(listOf(Scan.CTRL to true, Scan.ALT to true), keys)
-        assertFalse(sm.hasActiveModifier())
+    @Test fun keyboardRequiresActiveForegroundConnectedExplicitlyUnlockedFullscreen() {
+        val live = RcUiState(layer = AppLayer.Fullscreen, sessionPhase = SessionPhase.Connected,
+            sessionToken = 77, unlockedInputToken = 77)
+        assertTrue(live.allowsKeyboard(77, 77, true))
+        assertFalse(live.allowsKeyboard(77, 77, false))
+        assertFalse(live.allowsKeyboard(77, 76, true))
+        assertFalse(live.allowsKeyboard(76, 77, true))
+        for (blocked in listOf(live.copy(layer = AppLayer.Hub), live.copy(sessionPhase = SessionPhase.WaitingConsent),
+            live.copy(sessionPhase = SessionPhase.Paused), live.copy(sessionPhase = SessionPhase.Disconnected),
+            live.copy(remoteLocked = true), live.copy(unlockedInputToken = null),
+            live.copy(unlockedInputToken = 76), live.copy(nativeInputForeground = false)))
+            assertFalse(blocked.allowsKeyboard(77, 77, true))
+    }
 
-        // A real new double-tap after focus returns must send a fresh wire-down.
-        sm.onModifierDown(Scan.CTRL)
-        nowMs += 30L
-        sm.onModifierUp(Scan.CTRL)
-        nowMs += 100L
-        sm.onModifierDown(Scan.CTRL)
-        nowMs += 30L
-        sm.onModifierUp(Scan.CTRL)
-        assertEquals(KeyBarModState.Locked, states[Scan.CTRL])
-        assertEquals(listOf(Scan.CTRL to true, Scan.ALT to true, Scan.CTRL to true), keys)
+    @Test fun controllerInputRequiresAnInteractiveVideoEvenWhenWindowFocusIsRetained() {
+        val live = RcUiState(layer = AppLayer.Fullscreen, sessionPhase = SessionPhase.Connected,
+            sessionToken = 77, unlockedInputToken = 77, hasFirstFrame = true)
+        assertTrue(live.interactiveVideo)
+        for (blocked in listOf(live.copy(controlPage = "root"), live.copy(createDisplayOpen = true),
+            live.copy(hasFirstFrame = false), live.copy(hintCode = HINT_RDP), live.copy(hintCode = HINT_NO_DISPLAY),
+            live.copy(hintCode = HINT_MAC_PERMISSION), live.copy(virtualKbmOpen = true))) {
+            assertFalse(blocked.interactiveVideo)
+        }
+        assertTrue(live.copy(virtualKbmOpen = true, virtualKbmRiskNoticeAcknowledged = true).interactiveVideo)
+    }
+
+    @Test fun revokedBindingCannotSendCompanionRepeatUpOrText() = withKeyboard {
+        val b = binding()
+        val w = b.keyDown(17)!!
+        allowed = false
+        edges.clear()
+        b.repeat(17, w); b.keyUp(17, w); b.shortcut(46)
+        assertNull(b.commit(7) { error("revoked editor submitted text") })
+        assertNull(b.press(Scan.SHIFT))
+        assertTrue(edges.isEmpty())
+        allowed = true
+        rust.request("test_lock_state", "locked" to true)
+        assertNull(b.keyDown(17))
+        b.shortcut(46)
+        assertTrue(edges.isEmpty())
     }
 
     @Test
-    fun oldGestureCannotAlterNewPressOfSameModifierAfterGlobalRelease() {
-        var nowMs = 1_000L
-        val states = mutableMapOf<Int, KeyBarModState>()
-        val keys = mutableListOf<Pair<Int, Boolean>>()
-        val sm = ModifierStateMachine(
-            states = states,
-            onSendKey = { scan, down -> keys += scan to down },
-            onTapKey = {},
-            clockMs = { nowMs },
-        )
-
-        val oldGesture = sm.onModifierDown(Scan.CTRL)
-        sm.resetAfterGlobalRelease()
-        val newGesture = sm.onModifierDown(Scan.CTRL)
-        sm.onModifierUp(Scan.CTRL, gesture = oldGesture)
-        assertTrue(keys.isEmpty())
-        assertEquals(KeyBarModState.Off, states[Scan.CTRL] ?: KeyBarModState.Off)
-
-        nowMs += 40L
-        sm.onModifierUp(Scan.CTRL, gesture = newGesture)
-        assertEquals(KeyBarModState.Armed, states[Scan.CTRL])
-        nowMs += 100L
-        val lockGesture = sm.onModifierDown(Scan.CTRL)
-        nowMs += 40L
-        sm.onModifierUp(Scan.CTRL, gesture = lockGesture)
-        assertEquals(KeyBarModState.Locked, states[Scan.CTRL])
-        assertEquals(listOf(Scan.CTRL to true), keys)
-    }
-
-    @Test
-    fun modifierShortTapArmsWithoutPrematureKeyDownAndCancelsAfterWindow() {
-        var nowMs = 1_000L
-        val states = mutableMapOf<Int, KeyBarModState>()
-        val events = mutableListOf<String>()
-        val sm = ModifierStateMachine(
-            states = states,
-            onSendKey = { scan, down -> events += "key($scan,${if (down) "D" else "U"})" },
-            onTapKey = { scan -> events += "tap($scan)" },
-            clockMs = { nowMs },
-        )
-
-        // Tap Alt once -> Armed locally, zero wire packets (no Alt menu focus hijack).
-        sm.onModifierDown(Scan.ALT)
-        nowMs += 50L
-        sm.onModifierUp(Scan.ALT)
-        assertEquals(KeyBarModState.Armed, states[Scan.ALT])
-        assertTrue(events.isEmpty())
-
-        // Tap Alt again after > 380ms -> cancels cleanly back to Off, still zero wire packets.
-        nowMs += MODIFIER_LOCK_WINDOW_MS + 50L
-        sm.onModifierDown(Scan.ALT)
-        nowMs += 50L
-        sm.onModifierUp(Scan.ALT)
-        assertEquals(KeyBarModState.Off, states[Scan.ALT])
-        assertTrue(events.isEmpty())
-
-        // Tap Ctrl once -> Armed -> tap C -> atomic Ctrl Down, tap C, Ctrl Up -> Off.
-        sm.onModifierDown(Scan.CTRL)
-        nowMs += 50L
-        sm.onModifierUp(Scan.CTRL)
-        sm.fireKey(0x2E) // C
-        assertEquals(
-            listOf("key(${Scan.CTRL},D)", "tap(${0x2E})", "key(${Scan.CTRL},U)"),
-            events,
-        )
-        assertEquals(KeyBarModState.Off, states[Scan.CTRL])
-    }
-
-    @Test
-    fun modifierDoubleTapLocksWithin380msAndHoldNeverAutoLocks() {
-        var nowMs = 1_000L
-        val states = mutableMapOf<Int, KeyBarModState>()
-        val events = mutableListOf<String>()
-        val sm = ModifierStateMachine(
-            states = states,
-            onSendKey = { scan, down -> events += "key($scan,${if (down) "D" else "U"})" },
-            onTapKey = { scan -> events += "tap($scan)" },
-            clockMs = { nowMs },
-        )
-
-        // Double-tap Ctrl within 380ms -> Locked + immediate KeyDown; stays held across C and V until unlocked.
-        sm.onModifierDown(Scan.CTRL)
-        nowMs += 40L
-        sm.onModifierUp(Scan.CTRL)
-        assertEquals(KeyBarModState.Armed, states[Scan.CTRL])
-        nowMs += 150L
-        sm.onModifierDown(Scan.CTRL)
-        nowMs += 40L
-        sm.onModifierUp(Scan.CTRL)
-        assertEquals(KeyBarModState.Locked, states[Scan.CTRL])
-        sm.fireKey(0x2E) // C
-        sm.fireKey(0x2F) // V
-        assertEquals(KeyBarModState.Locked, states[Scan.CTRL])
-        // Unlock with a single tap
-        nowMs += 100L
-        sm.onModifierDown(Scan.CTRL)
-        nowMs += 40L
-        sm.onModifierUp(Scan.CTRL)
-        assertEquals(KeyBarModState.Off, states[Scan.CTRL])
-        assertEquals(
-            listOf("key(${Scan.CTRL},D)", "tap(${0x2E})", "tap(${0x2F})", "key(${Scan.CTRL},U)"),
-            events,
-        )
-
-        // Holding Ctrl alone for 1000ms without companion input does NOT lock or arm.
-        events.clear()
-        sm.onModifierDown(Scan.CTRL)
-        nowMs += 1_000L
-        assertFalse(sm.onModifierLongPress(Scan.CTRL))
-        sm.onModifierUp(Scan.CTRL)
-        assertEquals(KeyBarModState.Off, states[Scan.CTRL])
-        assertTrue(events.isEmpty())
-
-        // Two-handed hold Alt for > 500ms + tap Tab x3 + lift Alt -> HoldChord, never locks!
-        events.clear()
-        sm.onModifierDown(Scan.ALT)
-        nowMs += 600L
-        sm.fireKey(Scan.TAB)
-        sm.fireKey(Scan.TAB)
-        sm.fireKey(Scan.TAB)
-        sm.onModifierUp(Scan.ALT)
-        assertEquals(KeyBarModState.Off, states[Scan.ALT])
-        assertEquals(
-            listOf(
-                "key(${Scan.ALT},D)",
-                "tap(${Scan.TAB})",
-                "tap(${Scan.TAB})",
-                "tap(${Scan.TAB})",
-                "key(${Scan.ALT},U)",
-            ),
-            events,
-        )
-    }
-
-    @Test
-    fun winKeyShortTapOpensStartMenuAndHoldChordsWorkWithoutAutoLock() {
-        var nowMs = 1_000L
-        val states = mutableMapOf<Int, KeyBarModState>()
-        val events = mutableListOf<String>()
-        val sm = ModifierStateMachine(
-            states = states,
-            onSendKey = { scan, down -> events += "key($scan,${if (down) "D" else "U"})" },
-            onTapKey = { scan -> events += "tap($scan)" },
-            clockMs = { nowMs },
-        )
-
-        // Short tap Win -> atomic Start Menu tap, stays Off.
-        sm.onModifierDown(Scan.WIN)
-        nowMs += 50L
-        sm.onModifierUp(Scan.WIN)
-        assertEquals(listOf("tap(${Scan.WIN})"), events)
-        assertEquals(KeyBarModState.Off, states[Scan.WIN] ?: KeyBarModState.Off)
-
-        // Long hold Win alone (>= 380ms) -> cancels cleanly, no Start Menu, no lock.
-        events.clear()
-        sm.onModifierDown(Scan.WIN)
-        nowMs += 500L
-        assertFalse(sm.onModifierLongPress(Scan.WIN))
-        sm.onModifierUp(Scan.WIN)
-        assertTrue(events.isEmpty())
-        assertEquals(KeyBarModState.Off, states[Scan.WIN] ?: KeyBarModState.Off)
-
-        // Two-handed hold Win + tap E -> live chord, no Start Menu on lift.
-        events.clear()
-        sm.onModifierDown(Scan.WIN)
-        nowMs += 400L
-        sm.fireKey(0x12) // E
-        sm.onModifierUp(Scan.WIN)
-        assertEquals(
-            listOf("key(${Scan.WIN},D)", "tap(${0x12})", "key(${Scan.WIN},U)"),
-            events,
-        )
-        assertEquals(KeyBarModState.Off, states[Scan.WIN])
+    fun shortcutCharactersUsePcScansWithoutTurningDisplayGlyphsIntoKeys() {
+        val rows = listOf("qwertyuiop[]" to 0x10, "asdfghjkl;'`" to 0x1E, "zxcvbnm,./" to 0x2C, "1234567890-=" to 0x02)
+        for ((row, start) in rows) row.forEachIndexed { i, c ->
+            assertEquals(start + i, charToScan(c))
+            assertEquals(start + i, charToScan(c.uppercaseChar()))
+        }
+        assertEquals(0x2B, charToScan('\\'))
+        assertEquals(Scan.SPACE, charToScan(' '))
+        assertEquals(Scan.ENTER, charToScan('\n'))
+        assertEquals(Scan.TAB, charToScan('\t'))
+        for (c in "←→↑↓⌘中文!\r") assertEquals(0, charToScan(c))
     }
 
     @Test
@@ -497,170 +380,63 @@ class RemoteKeyboardLogicTest {
         assertEquals(55L, keyRepeatIntervalMs(20))
     }
 
-    @Test
-    fun physicalKeyHoldRepeatAndMultiTouchLifecycle() {
-        val states = mutableMapOf<Int, KeyBarModState>()
-        val events = mutableListOf<Pair<Int, Boolean>>()
-        val sm = ModifierStateMachine(
-            states = states,
-            onSendKey = { scan, down -> events += scan to down },
-            onTapKey = {},
-        )
-
-        val scanW = 0x11
-        val scanD = 0x20
-
-        // Single key hold + repeat emits only KeyDowns during repeat and KeyUp on release.
-        val gW = sm.onKeyDown(scanW)
-        sm.onKeyRepeat(scanW, gW)
-        sm.onKeyRepeat(scanW, gW)
-        sm.onKeyUp(scanW, gW)
-        assertEquals(
-            listOf(scanW to true, scanW to true, scanW to true, scanW to false),
-            events,
-        )
-
-        // Simultaneous multi-key hold (W + D) keeps both keys down independently.
-        events.clear()
-        val g1 = sm.onKeyDown(scanW)
-        val g2 = sm.onKeyDown(scanD)
-        sm.onKeyRepeat(scanW, g1)
-        sm.onKeyUp(scanW, g1)
-        sm.onKeyRepeat(scanD, g2)
-        sm.onKeyUp(scanD, g2)
-        assertEquals(
-            listOf(scanW to true, scanD to true, scanW to true, scanW to false, scanD to true, scanD to false),
-            events,
-        )
+    @Test fun repeatOverlappingKeysAndAtomicTapEndOnlyAtLastRelease() = withKeyboard {
+        val b = binding()
+        tap(b, Scan.SHIFT)
+        val w = b.keyDown(17)!!
+        val d = b.keyDown(32)!!
+        b.repeat(17, w)
+        b.shortcut(46)
+        b.keyUp(17, w)
+        assertEquals(KeyBarModState.Armed, b.states[Scan.SHIFT])
+        b.repeat(17, w)
+        b.keyUp(32, d)
+        assertEquals(listOf(42 to true, 17 to true, 32 to true, 17 to true, 46 to true, 46 to false,
+            17 to false, 32 to false, 42 to false), edges)
+        assertFalse(b.anyActive)
     }
 
-    @Test
-    fun armedModifierStaysDownAcrossHoldRepeatUntilAllHeldKeysRelease() {
-        var nowMs = 1_000L
-        val states = mutableMapOf<Int, KeyBarModState>()
-        val events = mutableListOf<Pair<Int, Boolean>>()
-        val sm = ModifierStateMachine(
-            states = states,
-            onSendKey = { scan, down -> events += scan to down },
-            onTapKey = {},
-            clockMs = { nowMs },
-        )
-
-        val scanW = 0x11
-        val scanD = 0x20
-
-        // Arm Shift with a short tap.
-        sm.onModifierDown(Scan.SHIFT)
-        nowMs += 40L
-        sm.onModifierUp(Scan.SHIFT)
-        assertEquals(KeyBarModState.Armed, states[Scan.SHIFT])
-        assertTrue(events.isEmpty())
-
-        // Hold W + repeat + hold D -> Shift latches down once and stays down until both keys release.
-        val gW = sm.onKeyDown(scanW)
-        sm.onKeyRepeat(scanW, gW)
-        val gD = sm.onKeyDown(scanD)
-        sm.onKeyUp(scanW, gW)
-        assertEquals(KeyBarModState.Armed, states[Scan.SHIFT])
-        sm.onKeyUp(scanD, gD)
-        assertEquals(KeyBarModState.Off, states[Scan.SHIFT])
-        assertEquals(
-            listOf(
-                Scan.SHIFT to true,
-                scanW to true,
-                scanW to true,
-                scanD to true,
-                scanW to false,
-                scanD to false,
-                Scan.SHIFT to false,
-            ),
-            events,
-        )
+    @Test fun collapseOnlyReleasesHeldKeysAndConsumedOneShots() = withKeyboard {
+        val b = binding()
+        tap(b, Scan.CTRL); tap(b, Scan.CTRL)
+        tap(b, Scan.SHIFT)
+        val w = b.keyDown(17)!!
+        tap(b, Scan.ALT)
+        edges.clear()
+        b.collapse()
+        b.repeat(17, w); b.keyUp(17, w)
+        assertEquals(listOf(17 to false, 42 to false), edges)
+        assertEquals(KeyBarModState.Locked, b.states[Scan.CTRL])
+        assertEquals(KeyBarModState.Armed, b.states[Scan.ALT])
+        b.releaseAll()
+        assertEquals(29 to false, edges.last())
+        assertFalse(b.anyActive)
     }
 
-    @Test
-    fun releaseAllAndGlobalResetBlockStaleRepeatsAndUps() {
-        var nowMs = 1_000L
-        val states = mutableMapOf<Int, KeyBarModState>()
-        val events = mutableListOf<Pair<Int, Boolean>>()
-        val sm = ModifierStateMachine(
-            states = states,
-            onSendKey = { scan, down -> events += scan to down },
-            onTapKey = {},
-            clockMs = { nowMs },
-        )
-
-        val scanW = 0x11
-        sm.onModifierDown(Scan.CTRL)
-        val gW = sm.onKeyDown(scanW)
-        assertEquals(listOf(Scan.CTRL to true, scanW to true), events)
-
-        // releaseAll emits KeyUp for held keys first, then modifiers; stale repeat/up are ignored.
-        sm.releaseAll()
-        sm.onKeyRepeat(scanW, gW)
-        sm.onKeyUp(scanW, gW)
-        assertEquals(
-            listOf(Scan.CTRL to true, scanW to true, scanW to false, Scan.CTRL to false),
-            events,
-        )
-        assertEquals(KeyBarModState.Off, states[Scan.CTRL])
-
-        // resetAfterGlobalRelease sends no extra KeyUp and blocks stale callbacks from old gestures.
-        events.clear()
-        val g2 = sm.onKeyDown(scanW)
-        sm.resetAfterGlobalRelease()
-        sm.onKeyRepeat(scanW, g2)
-        sm.onKeyUp(scanW, g2)
-        assertEquals(listOf(scanW to true), events)
-    }
-
-    @Test
-    fun releaseHeldKeysReleasesHeldKeysAndLatchedArmedWhilePreservingLockedAndUnlatchedArmed() {
-        var nowMs = 1_000L
-        val states = mutableMapOf<Int, KeyBarModState>()
-        val events = mutableListOf<Pair<Int, Boolean>>()
-        val sm = ModifierStateMachine(
-            states = states,
-            onSendKey = { scan, down -> events += scan to down },
-            onTapKey = {},
-            clockMs = { nowMs },
-        )
-
-        // Lock Ctrl via double-tap.
-        sm.onModifierDown(Scan.CTRL)
-        nowMs += 40L
-        sm.onModifierUp(Scan.CTRL)
-        nowMs += 100L
-        sm.onModifierDown(Scan.CTRL)
-        nowMs += 40L
-        sm.onModifierUp(Scan.CTRL)
-        assertEquals(KeyBarModState.Locked, states[Scan.CTRL])
-
-        // Arm Shift and latch it via a held physical key W.
-        sm.onModifierDown(Scan.SHIFT)
-        nowMs += 40L
-        sm.onModifierUp(Scan.SHIFT)
-        val scanW = 0x11
-        val gW = sm.onKeyDown(scanW)
-
-        // Arm Alt without latching it to any key press.
-        sm.onModifierDown(Scan.ALT)
-        nowMs += 40L
-        sm.onModifierUp(Scan.ALT)
-        assertEquals(KeyBarModState.Armed, states[Scan.ALT])
-
-        events.clear()
-        sm.releaseHeldKeys()
-
-        // Held key W and latched Armed Shift are released; Locked Ctrl and unlatched Armed Alt stay intact.
-        assertEquals(listOf(scanW to false, Scan.SHIFT to false), events)
-        assertEquals(KeyBarModState.Off, states[Scan.SHIFT])
-        assertEquals(KeyBarModState.Locked, states[Scan.CTRL])
-        assertEquals(KeyBarModState.Armed, states[Scan.ALT])
-
-        // Stale repeat/up for W are ignored after releaseHeldKeys.
-        sm.onKeyRepeat(scanW, gW)
-        sm.onKeyUp(scanW, gW)
-        assertEquals(listOf(scanW to false, Scan.SHIFT to false), events)
+    @Test fun imeChordUsesOnlyTheSubmittingEditorAndKeepsUnmappedUnicodeWhole() = withKeyboard {
+        val b = binding()
+        val old = b.editor("open_direct")!!
+        tap(b, 0xE01D)
+        val late = nativeCommit(old, "x")!!
+        b.editor("hide")
+        val current = b.editor("open_direct")!!
+        assertNotEquals(old, current)
+        assertNull(nativeCommit(old, "x"))
+        assertNull(b.commit(old) { error("retired generation reached the core") })
+        assertTrue(b.anyActive)
+        val patch = nativeCommit(current, "c😀中")!!
+        assertEquals(KeyboardCommit.Chord, b.commit(current) {
+            deliver(b, late)
+            b.acceptChord(token + 1, current, "z")
+            deliver(b, patch)
+            true
+        })
+        assertEquals(listOf(0xE01D to true, 46 to true, 46 to false, 0xE01D to false), edges)
+        assertEquals(listOf("😀中"), text)
+        edges.clear(); text.clear()
+        b.commit(current) { deliver(b, late); b.acceptChord(token + 1, current, "z"); true }
+        deliver(b, patch)
+        assertTrue(edges.isEmpty()); assertTrue(text.isEmpty())
+        assertEquals("plain", nativeCommit(current, "plain")!!["text"])
     }
 }

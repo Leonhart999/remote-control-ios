@@ -167,8 +167,8 @@ struct ClipboardSyncEngine: Equatable, Sendable {
     var enabled: Bool {
         didSet {
             if oldValue != enabled {
-                lastRemoteDigest = nil
-                lastPushedDigest = nil
+                lastSyncedDigest = nil
+                remoteWriteCount = nil
                 pendingRemote = nil
             }
         }
@@ -176,8 +176,8 @@ struct ClipboardSyncEngine: Equatable, Sendable {
     var autoPushOnForeground: Bool
 
     private(set) var lastObservedChangeCount: Int?
-    private(set) var lastRemoteDigest: UInt64?
-    private(set) var lastPushedDigest: UInt64?
+    private var lastSyncedDigest: UInt64?
+    private var remoteWriteCount: Int?
     private(set) var pendingRemote: ClipboardPayload?
 
     init(enabled: Bool = true, autoPushOnForeground: Bool = true) {
@@ -193,8 +193,8 @@ struct ClipboardSyncEngine: Equatable, Sendable {
     /// Resets per-session dedup and deferred state when a session starts or ends.
     mutating func resetSession(currentChangeCount: Int?) {
         pendingRemote = nil
-        lastRemoteDigest = nil
-        lastPushedDigest = nil
+        lastSyncedDigest = nil
+        remoteWriteCount = nil
         if let currentChangeCount {
             lastObservedChangeCount = currentChangeCount
         }
@@ -226,20 +226,21 @@ struct ClipboardSyncEngine: Equatable, Sendable {
         let digest = payload.digest
         if !manual {
             guard enabled else { return nil }
-            if digest == lastRemoteDigest || digest == lastPushedDigest {
+            if digest == lastSyncedDigest {
                 return nil
             }
         }
-        lastPushedDigest = digest
+        lastSyncedDigest = digest
+        remoteWriteCount = nil
         return payload
     }
 
     /// Handles a clipboard payload received from the connected Windows host.
-    mutating func receiveRemote(format: UInt8, data: Data, isForeground: Bool) -> ClipboardRemoteAction {
+    mutating func receiveRemote(format: UInt8, data: Data, isForeground: Bool, changeCount: Int) -> ClipboardRemoteAction {
         guard enabled else { return .ignore }
         guard let payload = ClipboardPayload.decode(format: format, data: data) else { return .ignore }
-        let digest = payload.digest
-        if digest == lastRemoteDigest {
+        // Skip a duplicate only if our last remote write is still on the local pasteboard.
+        if remoteWriteCount == changeCount && payload.digest == lastSyncedDigest {
             pendingRemote = nil
             return .ignore
         }
@@ -251,17 +252,11 @@ struct ClipboardSyncEngine: Equatable, Sendable {
         return .applyNow(payload)
     }
 
-    /// Discards a previously deferred remote payload if it still matches `pendingRemote`.
-    mutating func discardRemote(_ payload: ClipboardPayload) {
-        if pendingRemote == payload {
-            pendingRemote = nil
-        }
-    }
-
     /// Must be called immediately after writing a remote payload into `UIPasteboard.general`.
     mutating func recordRemoteApplied(_ payload: ClipboardPayload, newChangeCount: Int) {
         lastObservedChangeCount = newChangeCount
-        lastRemoteDigest = payload.digest
+        lastSyncedDigest = payload.digest
+        remoteWriteCount = newChangeCount
         pendingRemote = nil
     }
 
@@ -272,9 +267,6 @@ struct ClipboardSyncEngine: Equatable, Sendable {
             return nil
         }
         pendingRemote = nil
-        if pending.digest == lastRemoteDigest {
-            return nil
-        }
         return pending
     }
 }

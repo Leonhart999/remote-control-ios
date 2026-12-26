@@ -4,6 +4,7 @@ import androidx.compose.ui.unit.dp
 import com.rc.android.model.AppLanguage
 import com.rc.android.model.MonitorInfo
 import com.rc.android.model.ThemeMode
+import java.util.Locale
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -19,13 +20,26 @@ class AppPrefsL10nTest {
     }
 
     @Test
+    fun systemLanguageUsesTheSameLocaleForUnlockAsTheRestOfTheApp() {
+        val saved = Locale.getDefault()
+        try {
+            Locale.setDefault(Locale.US)
+            assertEquals(MobileUiStrings.securityUnlock(false), MobileUiStrings.securityUnlock(AppLanguage.System.usesChinese()))
+            Locale.setDefault(Locale.SIMPLIFIED_CHINESE)
+            assertEquals(MobileUiStrings.securityUnlock(true), MobileUiStrings.securityUnlock(AppLanguage.System.usesChinese()))
+        } finally {
+            Locale.setDefault(saved)
+        }
+    }
+
+    @Test
     fun appLanguageRoundTripsPrefsAndResolves() {
         assertEquals(AppLanguage.System, AppLanguage.fromPref(null))
         assertEquals(AppLanguage.Zh, AppLanguage.fromPref(AppLanguage.Zh.prefValue))
         assertEquals(AppLanguage.En, AppLanguage.fromPref(AppLanguage.En.prefValue))
 
-        assertFalse(resolveRcStrings(AppLanguage.Zh).isEn)
-        assertTrue(resolveRcStrings(AppLanguage.En).isEn)
+        assertTrue(AppLanguage.Zh.usesChinese())
+        assertFalse(AppLanguage.En.usesChinese())
     }
 
     private fun mon(
@@ -53,15 +67,15 @@ class AppPrefsL10nTest {
             mon(1, primary = false),
             mon(2, isVirtual = true, slot = 1),
         )
-        assertEquals("主屏 1", ZhRcStrings.monitorTitle(mixed, 0))
-        assertEquals("屏幕 2", ZhRcStrings.monitorTitle(mixed, 1))
-        assertEquals("虚拟屏 1", ZhRcStrings.monitorTitle(mixed, 2))
-        assertEquals("Main 1", EnRcStrings.monitorTitle(mixed, 0))
-        assertEquals("Display 2", EnRcStrings.monitorTitle(mixed, 1))
-        assertEquals("Virtual 1", EnRcStrings.monitorTitle(mixed, 2))
+        assertEquals("主屏 1", monitorTitle(true, mixed, 0))
+        assertEquals("屏幕 2", monitorTitle(true, mixed, 1))
+        assertEquals("虚拟屏 1", monitorTitle(true, mixed, 2))
+        assertEquals("Main 1", monitorTitle(false, mixed, 0))
+        assertEquals("Display 2", monitorTitle(false, mixed, 1))
+        assertEquals("Virtual 1", monitorTitle(false, mixed, 2))
 
-        assertEquals("2 台", ZhRcStrings.countDevices(2))
-        assertEquals("2", EnRcStrings.countDevices(2))
+        assertEquals("2 台", MobileUiStrings.devicesDeviceCount(true, "2"))
+        assertEquals("2", MobileUiStrings.devicesDeviceCount(false, "2"))
     }
 
     @Test
@@ -77,8 +91,8 @@ class AppPrefsL10nTest {
         assertEquals(opaque, scaleGlassOverlayAlpha(base, -25), 0.0001f)
         assertEquals(clear, scaleGlassOverlayAlpha(base, 150), 0.0001f)
 
-        assertEquals("背景通透度", ZhRcStrings.glassTranslucencyTitle)
-        assertEquals("Background Translucency", EnRcStrings.glassTranslucencyTitle)
+        assertEquals("背景通透度", MobileUiStrings.settingsGlassTranslucencyTitle(true))
+        assertEquals("Background Translucency", MobileUiStrings.settingsGlassTranslucencyTitle(false))
     }
 
     @Test
@@ -90,8 +104,8 @@ class AppPrefsL10nTest {
         assertEquals(0.dp, scaleGlassBlurRadius(base, -25))
         assertEquals(32.dp, scaleGlassBlurRadius(base, 150))
 
-        assertEquals("背景磨砂", ZhRcStrings.glassBlurTitle)
-        assertEquals("Glass Blur", EnRcStrings.glassBlurTitle)
+        assertEquals("背景磨砂", MobileUiStrings.settingsGlassBlurTitle(true))
+        assertEquals("Glass Blur", MobileUiStrings.settingsGlassBlurTitle(false))
     }
 
     @Test
@@ -100,20 +114,20 @@ class AppPrefsL10nTest {
             mon(0, isVirtual = true, slot = 2),
             mon(1, isVirtual = true, slot = 3),
         )
-        assertEquals("虚拟屏 1", ZhRcStrings.monitorTitle(afterDelete, 0))
-        assertEquals("虚拟屏 2", ZhRcStrings.monitorTitle(afterDelete, 1))
-        assertEquals("Virtual 1", EnRcStrings.monitorTitle(afterDelete, 0))
-        assertEquals("Virtual 2", EnRcStrings.monitorTitle(afterDelete, 1))
+        assertEquals("虚拟屏 1", monitorTitle(true, afterDelete, 0))
+        assertEquals("虚拟屏 2", monitorTitle(true, afterDelete, 1))
+        assertEquals("Virtual 1", monitorTitle(false, afterDelete, 0))
+        assertEquals("Virtual 2", monitorTitle(false, afterDelete, 1))
 
         val privacyAuto = listOf(
             mon(0, primary = true),
             mon(1, isVirtual = true, slot = 0),
         )
-        assertEquals("主屏 1", ZhRcStrings.monitorTitle(privacyAuto, 0))
-        assertEquals("虚拟屏 1", ZhRcStrings.monitorTitle(privacyAuto, 1))
-        assertEquals("Virtual 1", EnRcStrings.monitorTitle(privacyAuto, 1))
+        assertEquals("主屏 1", monitorTitle(true, privacyAuto, 0))
+        assertEquals("虚拟屏 1", monitorTitle(true, privacyAuto, 1))
+        assertEquals("Virtual 1", monitorTitle(false, privacyAuto, 1))
 
         val singleVirtual = listOf(mon(0, isVirtual = true, slot = 3))
-        assertEquals("虚拟屏 1", ZhRcStrings.monitorTitle(singleVirtual, 0))
+        assertEquals("虚拟屏 1", monitorTitle(true, singleVirtual, 0))
     }
 }

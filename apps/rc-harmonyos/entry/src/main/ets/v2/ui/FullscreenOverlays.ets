@@ -1,8 +1,9 @@
+import { MobileUiStrings as Texts } from './MobileUiSpec';
+import { localizeNativeMessage } from './UiTextFormat';
 import { HINT_MAC_PERMISSION, HINT_RDP, SessionPhase, TouchMode } from '../model/Models';
 import { LiveStatsStore, liveStatsStore } from '../state/LiveStatsStore';
 import { rcAppStore, RcAppStore } from '../state/RcAppStore';
 import { windowEnv, WindowEnvStore } from '../state/WindowEnvStore';
-import { RcStrings, stringsFor } from './AppStrings';
 import { Offset } from './CoordinateMapping';
 import {
   FloatingGlass,
@@ -13,7 +14,6 @@ import {
 import { GlassBackdrop } from './GlassBackdrop';
 import { MotionParams } from './Motion';
 import { argbToCssRgba, DarkRcPalette, RcRadii } from './Theme';
-import { GESTURE_LONG_PRESS_RING_DELAY_MS } from './TouchGestureLogic';
 import { holdRingRadiusDp } from './TouchHaptics';
 import { NoDisplayHintContent } from './VirtualDisplayUi';
 
@@ -26,6 +26,7 @@ export interface TapRippleEvent {
 
 const RIPPLE_DURATION_MS: number = 320;
 const RIPPLE_FRAME_MS: number = 16;
+const GESTURE_LONG_PRESS_RING_DELAY_MS: number = 110;
 
 function clampNumber(value: number, min: number, max: number): number {
   if (value < min) {
@@ -327,11 +328,6 @@ export struct FullscreenStatusOverlay {
   private readonly store: RcAppStore = rcAppStore;
 
   @Computed
-  get strings(): RcStrings {
-    return stringsFor(this.env.effectiveLang);
-  }
-
-  @Computed
   get activeHintCode(): number {
     return this.hintCode !== 0 ? this.hintCode : this.store.hintCode;
   }
@@ -345,7 +341,7 @@ export struct FullscreenStatusOverlay {
       if (raw.trim().length > 0) {
         return raw;
       }
-      return this.strings.isEn
+      return !this.env.isChinese
         ? 'The remote computer is in a Windows Remote Desktop (RDP) session. Video will resume automatically once RDP disconnects.'
         : '对方正处于 Windows 远程桌面 (RDP) 会话中，断开 RDP 后画面会自动恢复';
     }
@@ -382,7 +378,7 @@ export struct FullscreenStatusOverlay {
                 .fontColor([DarkRcPalette.warnText])
                 .renderingStrategy(SymbolRenderingStrategy.SINGLE)
 
-              Text(this.strings.isEn ? 'Remote screen is locked' : '远端电脑已锁屏或屏保')
+              Text(!this.env.isChinese ? 'Remote screen is locked' : '远端电脑已锁屏或屏保')
                 .fontSize(13)
                 .fontWeight(FontWeight.Medium)
                 .fontColor(DarkRcPalette.label)
@@ -392,8 +388,8 @@ export struct FullscreenStatusOverlay {
 
               LiquidRowPillButton({
                 text: this.canVaultUnlock
-                  ? (this.strings.isEn ? 'Unlock' : '一键解锁')
-                  : (this.strings.isEn ? 'Unlock' : '输入密码'),
+                  ? (!this.env.isChinese ? 'Unlock' : '一键解锁')
+                  : (!this.env.isChinese ? 'Unlock' : '输入密码'),
                 pillStyle: PillButtonStyle.Primary,
                 darkOverlay: true,
                 onAction: () => {
@@ -415,7 +411,7 @@ export struct FullscreenStatusOverlay {
                 .fontSize(14)
                 .fontColor(DarkRcPalette.label2)
                 .backgroundColor(DarkRcPalette.bgField)
-                .accessibilityText(this.strings.close)
+                .accessibilityText(Texts.commonClose(this.env.isChinese))
                 .onClick((): void => this.onDismissLockBanner())
             }
             .constraintSize({ maxWidth: '100%' })
@@ -481,8 +477,8 @@ export struct FullscreenStatusOverlay {
 
               Text(
                 this.phase === SessionPhase.WaitingConsent
-                  ? this.strings.hubWaitingConsent
-                  : this.strings.hubConnecting,
+                  ? Texts.hubHubWaitingConsent(this.env.isChinese)
+                  : Texts.hubHubConnecting(this.env.isChinese),
               )
                 .fontSize(14)
                 .fontWeight(FontWeight.Medium)
@@ -490,7 +486,7 @@ export struct FullscreenStatusOverlay {
                 .textAlign(TextAlign.Center)
 
               LiquidRowPillButton({
-                text: this.strings.fsReturnHub,
+                text: Texts.sessionFsReturnHub(this.env.isChinese),
                 pillStyle: PillButtonStyle.Secondary,
                 darkOverlay: true,
                 onAction: () => this.onReturnHub(),
@@ -523,8 +519,8 @@ export struct FullscreenStatusOverlay {
 
               Text(
                 this.phase === SessionPhase.Error
-                  ? this.strings.hubConnFailed
-                  : this.strings.hubDisconnected,
+                  ? Texts.hubHubConnFailed(this.env.isChinese)
+                  : Texts.hubHubDisconnected(this.env.isChinese),
               )
                 .fontSize(16)
                 .fontWeight(FontWeight.Medium)
@@ -532,7 +528,7 @@ export struct FullscreenStatusOverlay {
                 .textAlign(TextAlign.Center)
 
               if (this.errorMessage.length > 0) {
-                Text(this.strings.localizeNativeMessage(this.errorMessage))
+                Text(localizeNativeMessage(this.env.isChinese, this.errorMessage))
                   .fontSize(12.5)
                   .fontColor(DarkRcPalette.label2)
                   .textAlign(TextAlign.Center)
@@ -543,7 +539,7 @@ export struct FullscreenStatusOverlay {
 
               Row({ space: 10 }) {
                 LiquidRowPillButton({
-                  text: this.strings.fsReturnHub,
+                  text: Texts.sessionFsReturnHub(this.env.isChinese),
                   pillStyle: PillButtonStyle.Secondary,
                   darkOverlay: true,
                   onAction: () => this.onReturnHub(),
@@ -551,7 +547,7 @@ export struct FullscreenStatusOverlay {
                 })
 
                 LiquidRowPillButton({
-                  text: this.strings.hubReconnect,
+                  text: Texts.hubHubReconnect(this.env.isChinese),
                   pillStyle: PillButtonStyle.Primary,
                   darkOverlay: true,
                   onAction: () => this.onReconnect(),

@@ -178,7 +178,7 @@ fun SettingsScreen(
     onBack: () -> Unit,
 ) {
     val c = RcThemeColors.current
-    val s = RcL10n.current
+    val zh = LocalUiChinese.current
     val listState = rememberLazyListState()
     val topBarStuck by remember {
         derivedStateOf {
@@ -209,7 +209,7 @@ fun SettingsScreen(
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
             SettingsTopBar(
-                title = s.settings,
+                title = MobileUiStrings.commonSettings(zh),
                 stuck = topBarStuck,
                 onBack = onBack,
             )
@@ -223,7 +223,7 @@ fun SettingsScreen(
                 verticalArrangement = Arrangement.spacedBy(18.dp),
             ) {
                 item(key = "device") {
-                    SettingsSection(s.secThisDevice) {
+                    SettingsSection(MobileUiStrings.settingsSecThisDevice(zh)) {
                         DeviceNameRow(
                             displayName = customName.ifBlank { modelName },
                             onClick = { editingDeviceName = true },
@@ -236,13 +236,13 @@ fun SettingsScreen(
                 }
 
                 item(key = "appearance") {
-                    SettingsSection(s.secAppearance) {
+                    SettingsSection(MobileUiStrings.settingsSecAppearance(zh)) {
                         SegmentedSettingRow(
-                            title = s.themeTitle,
+                            title = MobileUiStrings.settingsThemeTitle(zh),
                             options = listOf(
-                                ThemeMode.System to s.themeSystem,
-                                ThemeMode.Light to s.themeLight,
-                                ThemeMode.Dark to s.themeDark,
+                                ThemeMode.System to MobileUiStrings.settingsThemeSystem(zh),
+                                ThemeMode.Light to MobileUiStrings.settingsThemeLight(zh),
+                                ThemeMode.Dark to MobileUiStrings.settingsThemeDark(zh),
                             ),
                             selected = themeMode,
                             compact = isCompact,
@@ -250,11 +250,11 @@ fun SettingsScreen(
                         )
                         HairlineDivider(modifier = Modifier.padding(start = 16.dp))
                         SegmentedSettingRow(
-                            title = s.langTitle,
+                            title = MobileUiStrings.settingsLangTitle(zh),
                             options = listOf(
-                                AppLanguage.System to s.langSystem,
-                                AppLanguage.Zh to s.langZh,
-                                AppLanguage.En to s.langEn,
+                                AppLanguage.System to MobileUiStrings.settingsLangSystem(zh),
+                                AppLanguage.Zh to MobileUiStrings.settingsLangZh(zh),
+                                AppLanguage.En to MobileUiStrings.settingsLangEn(zh),
                             ),
                             selected = appLanguage,
                             compact = isCompact,
@@ -265,9 +265,9 @@ fun SettingsScreen(
 
                 if (ownRelays.isNotEmpty()) {
                     item(key = "relays") {
-                        SettingsSection(s.secPrimaryRelay) {
+                        SettingsSection(MobileUiStrings.settingsSecPrimaryRelay(zh)) {
                             val none = ownRelays.none { it.primary }
-                            ChoiceRow(s.relayAuto, selected = none) { if (!none) onSetPrimaryRelay("") }
+                            ChoiceRow(MobileUiStrings.settingsRelayAuto(zh), selected = none) { if (!none) onSetPrimaryRelay("") }
                             ownRelays.forEach { r ->
                                 HairlineDivider(modifier = Modifier.padding(start = 16.dp))
                                 ChoiceRow(r.host, selected = r.primary) { if (!r.primary) onSetPrimaryRelay(r.url) }
@@ -277,7 +277,7 @@ fun SettingsScreen(
                 }
 
                 item(key = "network") {
-                    SettingsSection(s.secNetwork) {
+                    SettingsSection(MobileUiStrings.settingsSecNetwork(zh)) {
                         NetworkCheckGroup(
                             phase = networkCheck,
                             onRun = onRunNetworkCheck,
@@ -287,7 +287,7 @@ fun SettingsScreen(
                 }
 
                 item(key = "plugins") {
-                    SettingsSection(if (s.isEn) "Plugins" else "插件") {
+                    SettingsSection(if (!zh) "Plugins" else "插件") {
                         EasyTierPluginItem(
                             state = easyTier,
                             draft = easyTierDraft,
@@ -307,7 +307,7 @@ fun SettingsScreen(
                 }
 
                 item(key = "about") {
-                    SettingsSection(s.secAbout) {
+                    SettingsSection(MobileUiStrings.settingsSecAbout(zh)) {
                         AboutRow(
                             version = version,
                             phase = update,
@@ -584,9 +584,9 @@ private fun DeviceNameRow(
     onClick: () -> Unit,
 ) {
     val c = RcThemeColors.current
-    val s = RcL10n.current
+    val zh = LocalUiChinese.current
     SettingsRow(
-        title = s.deviceNameLabel,
+        title = MobileUiStrings.settingsDeviceNameLabel(zh),
         onClick = onClick,
     ) {
         Text(
@@ -615,7 +615,7 @@ private fun DeviceNameEditDialog(
     onDismiss: () -> Unit,
 ) {
     val c = RcThemeColors.current
-    val s = RcL10n.current
+    val zh = LocalUiChinese.current
     var draft by remember(initialName) { mutableStateOf(initialName) }
     var focused by remember { mutableStateOf(false) }
     val requester = remember { FocusRequester() }
@@ -647,7 +647,7 @@ private fun DeviceNameEditDialog(
                 verticalArrangement = Arrangement.spacedBy(14.dp),
             ) {
                 Text(
-                    text = s.deviceNameLabel,
+                    text = MobileUiStrings.settingsDeviceNameLabel(zh),
                     color = c.label,
                     style = settingsTextStyle(
                         fontSize = 17.sp,
@@ -704,13 +704,13 @@ private fun DeviceNameEditDialog(
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     LiquidSheetButton(
-                        text = s.cancel,
+                        text = MobileUiStrings.commonCancel(zh),
                         onClick = onDismiss,
                         primary = false,
                         modifier = Modifier.weight(1f),
                     )
                     LiquidSheetButton(
-                        text = if (s.isEn) "Save" else "保存",
+                        text = MobileUiStrings.commonSave(zh),
                         onClick = { onSave(draft.trim()) },
                         primary = true,
                         modifier = Modifier.weight(1f),
@@ -724,7 +724,7 @@ private fun DeviceNameEditDialog(
 @Composable
 private fun DeviceIdRow(localDeviceId: String) {
     val c = RcThemeColors.current
-    val s = RcL10n.current
+    val zh = LocalUiChinese.current
     val ctx = LocalContext.current
     var copiedTick by remember { mutableIntStateOf(0) }
     var showCopied by remember { mutableStateOf(false) }
@@ -745,7 +745,7 @@ private fun DeviceIdRow(localDeviceId: String) {
     }
 
     SettingsRow(
-        title = s.deviceIdLabel,
+        title = MobileUiStrings.settingsDeviceIdLabel(zh),
         onClick = {
             val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
             cm?.setPrimaryClip(ClipData.newPlainText("device_id", localDeviceId))
@@ -769,7 +769,7 @@ private fun DeviceIdRow(localDeviceId: String) {
                         modifier = Modifier.size(15.dp),
                     )
                     Text(
-                        text = if (s.isEn) "Copied" else "已复制",
+                        text = MobileUiStrings.commonCopied(zh),
                         color = c.greenText,
                         style = settingsTextStyle(
                             fontSize = 13.5.sp,
@@ -951,7 +951,7 @@ private fun NetworkCheckGroup(
     onCopy: () -> Unit,
 ) {
     val c = RcThemeColors.current
-    val s = RcL10n.current
+    val zh = LocalUiChinese.current
     var collapsed by remember { mutableStateOf(false) }
 
     LaunchedEffect(phase) {
@@ -963,12 +963,12 @@ private fun NetworkCheckGroup(
     val hasItems = phase is NetworkCheckPhase.Done && phase.report.checks.isNotEmpty()
     val subtitle: String? = when (phase) {
         NetworkCheckPhase.Idle -> null
-        NetworkCheckPhase.Running -> s.netCheckRunning
+        NetworkCheckPhase.Running -> MobileUiStrings.settingsNetCheckRunning(zh)
         is NetworkCheckPhase.Done -> {
             val sec = "%.1f".format(phase.report.elapsedMs / 1000.0)
             "${phase.report.summary} · ${sec}s"
         }
-        is NetworkCheckPhase.Failed -> "${s.netCheckFailedPrefix}${phase.message}"
+        is NetworkCheckPhase.Failed -> "${MobileUiStrings.settingsNetCheckFailedPrefix(zh)}${phase.message}"
     }
     val subtitleColor = when (phase) {
         is NetworkCheckPhase.Failed -> c.redText
@@ -982,7 +982,7 @@ private fun NetworkCheckGroup(
     )
 
     SettingsRow(
-        title = s.netCheckTitle,
+        title = MobileUiStrings.settingsNetCheckTitle(zh),
         subtitle = subtitle,
         subtitleColor = subtitleColor,
         subtitleMaxLines = 1,
@@ -990,17 +990,17 @@ private fun NetworkCheckGroup(
     ) {
         when (phase) {
             NetworkCheckPhase.Idle -> LiquidRowPillButton(
-                text = s.netCheckStart,
+                text = MobileUiStrings.settingsNetCheckStart(zh),
                 onClick = onRun,
             )
             NetworkCheckPhase.Running -> LiquidRowPillButton(
-                text = s.netCheckBusy,
+                text = MobileUiStrings.settingsNetCheckBusy(zh),
                 enabled = false,
                 onClick = {},
             )
             is NetworkCheckPhase.Done -> {
                 LiquidRowPillButton(
-                    text = s.netCheckRetest,
+                    text = MobileUiStrings.settingsNetCheckRetest(zh),
                     onClick = onRun,
                 )
                 if (hasItems) {
@@ -1015,7 +1015,7 @@ private fun NetworkCheckGroup(
                 }
             }
             is NetworkCheckPhase.Failed -> LiquidRowPillButton(
-                text = s.retry,
+                text = MobileUiStrings.commonRetry(zh),
                 onClick = onRun,
             )
         }
@@ -1048,7 +1048,7 @@ private fun NetworkCheckGroup(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 LiquidRowPillButton(
-                    text = s.netCheckCopyReport,
+                    text = MobileUiStrings.settingsNetCheckCopyReport(zh),
                     onClick = onCopy,
                 )
             }
@@ -1157,7 +1157,7 @@ private fun EasyTierPluginItem(
     onScan: () -> Unit,
 ) {
     val c = RcThemeColors.current
-    val en = RcL10n.current.isEn
+    val en = !LocalUiChinese.current
     val ctx = LocalContext.current
     val focus = LocalFocusManager.current
 
@@ -1230,7 +1230,7 @@ private fun EasyTierPluginItem(
         !state.installed && state.error != null -> state.error
         !state.installed -> if (en) "Mesh relay" else "跨网直连"
         state.enabled && !state.room?.name.isNullOrBlank() -> state.room?.name.orEmpty()
-        state.enabled -> if (en) "On" else "已开启"
+        state.enabled -> MobileUiStrings.sessionFsStateOn(!en)
         else -> if (en) "Off" else "未启用"
     }
     val subtitleColor = when {
@@ -1259,7 +1259,7 @@ private fun EasyTierPluginItem(
                     onClick = {},
                 )
                 !state.installed -> LiquidRowPillButton(
-                    text = if (state.error != null) (if (en) "Retry" else "重试") else (if (en) "Install" else "安装"),
+                    text = if (state.error != null) (MobileUiStrings.commonRetry(!en)) else (MobileUiStrings.settingsUpdInstallBtn(!en)),
                     style = PillButtonStyle.Primary,
                     onClick = { onInstall(true) },
                 )
@@ -1329,7 +1329,7 @@ private fun EasyTierPluginItem(
         )
         HairlineDivider(modifier = Modifier.padding(start = 16.dp))
         PluginInputRow(
-            label = if (en) "Password" else "房间密码",
+            label = MobileUiStrings.easytierRoomPassword(!en),
             value = draft.secret,
             placeholder = if (en) "Enter password" else "输入房间密码",
             onValueChange = { draft.secret = it; draft.formError = null },
@@ -1599,7 +1599,7 @@ private fun EasyTierAdvancedNodesSheet(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
-                        text = if (en) "Reset" else "恢复默认",
+                        text = MobileUiStrings.feedbackFbResetDefault(!en),
                         color = c.accent,
                         style = settingsTextStyle(
                             fontSize = 13.sp,
@@ -1617,7 +1617,7 @@ private fun EasyTierAdvancedNodesSheet(
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.Close,
-                            contentDescription = if (en) "Close" else "关闭",
+                            contentDescription = MobileUiStrings.commonClose(!en),
                             tint = c.label2,
                             modifier = Modifier.size(15.dp),
                         )
@@ -1745,7 +1745,7 @@ private fun EasyTierAdvancedNodesSheet(
             }
 
             LiquidSheetButton(
-                text = if (en) "Done" else "完成",
+                text = MobileUiStrings.kbmDone(!en),
                 onClick = { if (onDone()) dismissAnimated() },
                 primary = true,
                 modifier = Modifier.fillMaxWidth(),
@@ -1763,7 +1763,7 @@ private fun AutoUnlockPluginItem(
     onClear: (hostId: String) -> Unit,
 ) {
     val c = RcThemeColors.current
-    val en = RcL10n.current.isEn
+    val en = !LocalUiChinese.current
     var expanded by remember { mutableStateOf(false) }
 
     val savedCount = vaultMeta.size
@@ -1774,7 +1774,7 @@ private fun AutoUnlockPluginItem(
     }
 
     PluginExpandableRow(
-        title = if (en) "Auto-Unlock" else "自动解锁",
+        title = MobileUiStrings.securityAutoUnlock(!en),
         subtitle = subtitle,
         subtitleColor = if (savedCount > 0) c.greenText else c.label2,
         expanded = expanded,
@@ -1887,34 +1887,34 @@ private fun AboutRow(
     onOpenReleaseNotes: () -> Unit = {},
 ) {
     val c = RcThemeColors.current
-    val s = RcL10n.current
+    val zh = LocalUiChinese.current
     val subtitle = when (phase) {
         UpdatePhase.Idle -> "v$version"
-        UpdatePhase.Checking -> s.updChecking
-        UpdatePhase.UpToDate -> s.updUpToDate
+        UpdatePhase.Checking -> MobileUiStrings.settingsUpdChecking(zh)
+        UpdatePhase.UpToDate -> MobileUiStrings.settingsUpdUpToDate(zh)
         is UpdatePhase.Available -> {
             val note = phase.m.notes.lineSequence().firstOrNull()?.trim().orEmpty()
-            if (note.isEmpty()) "${s.updFoundPrefix}${phase.m.version}" else "${s.updFoundPrefix}${phase.m.version} · $note"
+            if (note.isEmpty()) "${MobileUiStrings.settingsUpdFoundPrefix(zh)}${phase.m.version}" else "${MobileUiStrings.settingsUpdFoundPrefix(zh)}${phase.m.version} · $note"
         }
         is UpdatePhase.Downloading -> {
             val mb = { b: Long -> "%.1f".format(b / 1e6) }
             if (phase.total > 0) {
                 val pct = (phase.done * 100 / phase.total).coerceIn(0, 100)
-                if (s.isEn) {
-                    "${s.updDownloadingPrefix}${phase.m.version} · $pct% (${mb(phase.done)} / ${mb(phase.total)} MB)"
+                if (!zh) {
+                    "${MobileUiStrings.settingsUpdDownloadingPrefix(zh)}${phase.m.version} · $pct% (${mb(phase.done)} / ${mb(phase.total)} MB)"
                 } else {
-                    "${s.updDownloadingPrefix}${phase.m.version} · $pct%（${mb(phase.done)} / ${mb(phase.total)} MB）"
+                    "${MobileUiStrings.settingsUpdDownloadingPrefix(zh)}${phase.m.version} · $pct%（${mb(phase.done)} / ${mb(phase.total)} MB）"
                 }
             } else {
-                if (s.isEn) {
-                    "${s.updDownloadingPrefix}${phase.m.version} (${mb(phase.done)} MB)…"
+                if (!zh) {
+                    "${MobileUiStrings.settingsUpdDownloadingPrefix(zh)}${phase.m.version} (${mb(phase.done)} MB)…"
                 } else {
-                    "${s.updDownloadingPrefix}${phase.m.version}（${mb(phase.done)} MB）…"
+                    "${MobileUiStrings.settingsUpdDownloadingPrefix(zh)}${phase.m.version}（${mb(phase.done)} MB）…"
                 }
             }
         }
-        is UpdatePhase.Ready -> "v${phase.m.version}${s.updReadySuffix}"
-        is UpdatePhase.Failed -> "${s.updFailedPrefix}${phase.message}"
+        is UpdatePhase.Ready -> "v${phase.m.version}${MobileUiStrings.settingsUpdReadySuffix(zh)}"
+        is UpdatePhase.Failed -> "${MobileUiStrings.settingsUpdFailedPrefix(zh)}${phase.message}"
     }
 
     SettingsRow(
@@ -1925,42 +1925,42 @@ private fun AboutRow(
     ) {
         when (phase) {
             UpdatePhase.Idle -> LiquidRowPillButton(
-                text = s.updCheckBtn,
+                text = MobileUiStrings.settingsUpdCheckBtn(zh),
                 onClick = onCheck,
             )
             UpdatePhase.Checking -> LiquidRowPillButton(
-                text = s.updCheckingBtn,
+                text = MobileUiStrings.settingsUpdCheckingBtn(zh),
                 enabled = false,
                 onClick = {},
             )
             UpdatePhase.UpToDate -> LiquidRowPillButton(
-                text = s.updRecheckBtn,
+                text = MobileUiStrings.settingsUpdRecheckBtn(zh),
                 onClick = onCheck,
             )
             is UpdatePhase.Available -> LiquidRowPillButton(
-                text = s.updNowBtn,
+                text = MobileUiStrings.settingsUpdNowBtn(zh),
                 style = PillButtonStyle.Primary,
                 onClick = onUpdateNow,
             )
             is UpdatePhase.Downloading -> if (phase.cancelling) {
                 LiquidRowPillButton(
-                    text = if (s.isEn) "Cancelling…" else "取消中…",
+                    text = if (!zh) "Cancelling…" else "取消中…",
                     enabled = false,
                     onClick = {},
                 )
             } else {
                 LiquidRowPillButton(
-                    text = s.cancel,
+                    text = MobileUiStrings.commonCancel(zh),
                     onClick = onCancel,
                 )
             }
             is UpdatePhase.Ready -> LiquidRowPillButton(
-                text = s.updInstallBtn,
+                text = MobileUiStrings.settingsUpdInstallBtn(zh),
                 style = PillButtonStyle.Primary,
                 onClick = onInstall,
             )
             is UpdatePhase.Failed -> LiquidRowPillButton(
-                text = s.retry,
+                text = MobileUiStrings.commonRetry(zh),
                 onClick = onRetry,
             )
         }

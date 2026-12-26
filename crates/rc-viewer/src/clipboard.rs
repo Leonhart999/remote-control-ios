@@ -70,17 +70,18 @@ impl ClipSession {
     }
 
     /// Announces and streams a local clipboard copy to the host.
-    pub fn send_local(&self, format: u8, data: Vec<u8>) {
+    /// Returns `true` only when `Msg::ClipOffer` is accepted by the local control queue.
+    pub fn send_local(&self, format: u8, data: Vec<u8>) -> bool {
         if !validate_payload(format, data.len()) {
-            return;
+            return false;
         }
         let Ok(bytes_len) = u32::try_from(data.len()) else {
-            return;
+            return false;
         };
         let (seq, seen) = self.order.lock().unwrap_or_else(|e| e.into_inner()).local_copy();
         if self.ctrl_tx.send(Msg::ClipOffer { seq, seen, format, bytes: bytes_len }).is_err() {
             self.order.lock().unwrap_or_else(|e| e.into_inner()).unsent();
-            return;
+            return false;
         }
         let conn = self.conn.clone();
         let handle = tokio::spawn(async move {
@@ -92,6 +93,7 @@ impl ClipSession {
         if let Some(prev) = slot.replace(handle) {
             prev.abort();
         }
+        true
     }
 
     /// Receives one `STREAM_CLIPBOARD` unidirectional stream from the host and

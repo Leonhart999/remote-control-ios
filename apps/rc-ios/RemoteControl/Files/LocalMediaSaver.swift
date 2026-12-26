@@ -50,10 +50,12 @@ enum LocalMediaSaver {
         return nil
     }
 
-    static func save(_ files: [URL]) async throws {
+    static func save(_ files: [URL], authorization: () async -> PHAuthorizationStatus = {
+        await PHPhotoLibrary.requestAuthorization(for: .addOnly)
+    }) async throws {
         let resources = files.compactMap { url in mediaType(url.lastPathComponent).map { (url, $0) } }
         guard !resources.isEmpty else { return }
-        let access = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
+        let access = await authorization()
         guard access == .authorized || access == .limited else { throw CocoaError(.fileWriteNoPermission) }
         try await PHPhotoLibrary.shared().performChanges {
             for (url, type) in resources {

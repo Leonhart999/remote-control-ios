@@ -2,13 +2,9 @@ import {
   AppLanguage,
   appLanguageFromPref,
   FeedbackPrefs,
-  FullscreenOrientation,
-  fullscreenOrientationFromPref,
   QualityPrefs,
   ThemeMode,
   themeModeFromPref,
-  TouchMode,
-  touchModeFromPref,
 } from '../model/Models';
 import { preservedPrefsFields } from './EasyTierPrefs';
 import { KBM_DEFAULT_PROFILE_ID } from '../input/VirtualKbmModels';
@@ -54,17 +50,6 @@ export interface AppPrefsSnapshotInit {
   themeMode?: ThemeMode;
   language?: AppLanguage;
   deviceName?: string;
-  touchMode?: TouchMode;
-  fullscreenOrientation?: FullscreenOrientation;
-  trackpadSensitivity?: number;
-  naturalScroll?: boolean;
-  showStatsHud?: boolean;
-  defaultQuality?: string;
-  defaultFps?: number;
-  primaryRelayUrl?: string;
-  hapticsEnabled?: boolean;
-  clipboardSyncEnabled?: boolean;
-  nativeMultiTouch?: boolean;
   virtualKbmActiveProfileId?: string;
   virtualKbmRiskNoticeAcknowledged?: boolean;
 }
@@ -73,79 +58,24 @@ export class AppPrefsSnapshot {
   readonly themeMode: ThemeMode;
   readonly language: AppLanguage;
   readonly deviceName: string;
-  readonly touchMode: TouchMode;
-  readonly fullscreenOrientation: FullscreenOrientation;
-  readonly trackpadSensitivity: number;
-  readonly naturalScroll: boolean;
-  readonly showStatsHud: boolean;
-  readonly defaultQuality: string;
-  readonly defaultFps: number;
-  readonly primaryRelayUrl: string;
-  readonly hapticsEnabled: boolean;
-  readonly clipboardSyncEnabled: boolean;
-  readonly nativeMultiTouch: boolean;
   readonly virtualKbmActiveProfileId: string;
   readonly virtualKbmRiskNoticeAcknowledged: boolean;
 
   constructor(init?: AppPrefsSnapshotInit) {
-    this.themeMode = init !== undefined && init.themeMode !== undefined ? init.themeMode : ThemeMode.System;
-    this.language = init !== undefined && init.language !== undefined ? init.language : AppLanguage.System;
-    this.deviceName = init !== undefined && init.deviceName !== undefined ? init.deviceName : '';
-    this.touchMode = init !== undefined && init.touchMode !== undefined ? init.touchMode : TouchMode.Trackpad;
-    this.fullscreenOrientation = init !== undefined && init.fullscreenOrientation !== undefined
-      ? init.fullscreenOrientation
-      : FullscreenOrientation.Auto;
-    this.trackpadSensitivity = init !== undefined && init.trackpadSensitivity !== undefined
-      ? init.trackpadSensitivity
-      : 1.0;
-    this.naturalScroll = init !== undefined && init.naturalScroll !== undefined ? init.naturalScroll : false;
-    this.showStatsHud = init !== undefined && init.showStatsHud !== undefined ? init.showStatsHud : false;
-    this.defaultQuality = init !== undefined && init.defaultQuality !== undefined ? init.defaultQuality : 'auto';
-    this.defaultFps = init !== undefined && init.defaultFps !== undefined ? init.defaultFps : 60;
-    this.primaryRelayUrl = init !== undefined && init.primaryRelayUrl !== undefined ? init.primaryRelayUrl : '';
-    this.hapticsEnabled = init !== undefined && init.hapticsEnabled !== undefined ? init.hapticsEnabled : true;
-    this.clipboardSyncEnabled = init !== undefined && init.clipboardSyncEnabled !== undefined
-      ? init.clipboardSyncEnabled
-      : true;
-    this.nativeMultiTouch = init !== undefined && init.nativeMultiTouch !== undefined ? init.nativeMultiTouch : false;
-    this.virtualKbmActiveProfileId = init !== undefined && init.virtualKbmActiveProfileId !== undefined
-      ? init.virtualKbmActiveProfileId
-      : KBM_DEFAULT_PROFILE_ID;
-    this.virtualKbmRiskNoticeAcknowledged = init !== undefined && init.virtualKbmRiskNoticeAcknowledged !== undefined
-      ? init.virtualKbmRiskNoticeAcknowledged
-      : false;
+    this.themeMode = init?.themeMode ?? ThemeMode.System;
+    this.language = init?.language ?? AppLanguage.System;
+    this.deviceName = init?.deviceName ?? '';
+    this.virtualKbmActiveProfileId = init?.virtualKbmActiveProfileId ?? KBM_DEFAULT_PROFILE_ID;
+    this.virtualKbmRiskNoticeAcknowledged = init?.virtualKbmRiskNoticeAcknowledged ?? false;
   }
 
-  copy(patch?: AppPrefsSnapshotInit): AppPrefsSnapshot {
+  copy(patch: AppPrefsSnapshotInit): AppPrefsSnapshot {
     return new AppPrefsSnapshot({
-      themeMode: patch !== undefined && patch.themeMode !== undefined ? patch.themeMode : this.themeMode,
-      language: patch !== undefined && patch.language !== undefined ? patch.language : this.language,
-      deviceName: patch !== undefined && patch.deviceName !== undefined ? patch.deviceName : this.deviceName,
-      touchMode: patch !== undefined && patch.touchMode !== undefined ? patch.touchMode : this.touchMode,
-      fullscreenOrientation: patch !== undefined && patch.fullscreenOrientation !== undefined
-        ? patch.fullscreenOrientation
-        : this.fullscreenOrientation,
-      trackpadSensitivity: patch !== undefined && patch.trackpadSensitivity !== undefined
-        ? patch.trackpadSensitivity
-        : this.trackpadSensitivity,
-      naturalScroll: patch !== undefined && patch.naturalScroll !== undefined ? patch.naturalScroll : this.naturalScroll,
-      showStatsHud: patch !== undefined && patch.showStatsHud !== undefined ? patch.showStatsHud : this.showStatsHud,
-      defaultQuality: patch !== undefined && patch.defaultQuality !== undefined ? patch.defaultQuality : this.defaultQuality,
-      defaultFps: patch !== undefined && patch.defaultFps !== undefined ? patch.defaultFps : this.defaultFps,
-      primaryRelayUrl: patch !== undefined && patch.primaryRelayUrl !== undefined ? patch.primaryRelayUrl : this.primaryRelayUrl,
-      hapticsEnabled: patch !== undefined && patch.hapticsEnabled !== undefined ? patch.hapticsEnabled : this.hapticsEnabled,
-      clipboardSyncEnabled: patch !== undefined && patch.clipboardSyncEnabled !== undefined
-        ? patch.clipboardSyncEnabled
-        : this.clipboardSyncEnabled,
-      nativeMultiTouch: patch !== undefined && patch.nativeMultiTouch !== undefined
-        ? patch.nativeMultiTouch
-        : this.nativeMultiTouch,
-      virtualKbmActiveProfileId: patch !== undefined && patch.virtualKbmActiveProfileId !== undefined
-        ? patch.virtualKbmActiveProfileId
-        : this.virtualKbmActiveProfileId,
-      virtualKbmRiskNoticeAcknowledged: patch !== undefined && patch.virtualKbmRiskNoticeAcknowledged !== undefined
-        ? patch.virtualKbmRiskNoticeAcknowledged
-        : this.virtualKbmRiskNoticeAcknowledged,
+      themeMode: patch.themeMode ?? this.themeMode,
+      language: patch.language ?? this.language,
+      deviceName: patch.deviceName ?? this.deviceName,
+      virtualKbmActiveProfileId: patch.virtualKbmActiveProfileId ?? this.virtualKbmActiveProfileId,
+      virtualKbmRiskNoticeAcknowledged: patch.virtualKbmRiskNoticeAcknowledged ?? this.virtualKbmRiskNoticeAcknowledged,
     });
   }
 }
@@ -159,11 +89,6 @@ export interface ParsedPrefsPayload {
 function readStringField(obj: Record<string, Object>, key: string, fallback: string): string {
   const val: Object | undefined = obj[key];
   return typeof val === 'string' ? val as string : fallback;
-}
-
-function readNumberField(obj: Record<string, Object>, key: string, fallback: number): number {
-  const val: Object | undefined = obj[key];
-  return typeof val === 'number' && !Number.isNaN(val) ? val as number : fallback;
 }
 
 function readBoolField(obj: Record<string, Object>, key: string, fallback: boolean): boolean {
@@ -198,19 +123,6 @@ export function parsePrefsJson(raw: string): ParsedPrefsPayload {
       themeMode: themeModeFromPref(typeof obj['themeMode'] === 'string' ? obj['themeMode'] as string : null),
       language: appLanguageFromPref(typeof obj['language'] === 'string' ? obj['language'] as string : null),
       deviceName: readStringField(obj, 'deviceName', defaults.deviceName),
-      touchMode: touchModeFromPref(typeof obj['touchMode'] === 'string' ? obj['touchMode'] as string : null),
-      fullscreenOrientation: fullscreenOrientationFromPref(
-        typeof obj['fullscreenOrientation'] === 'string' ? obj['fullscreenOrientation'] as string : null,
-      ),
-      trackpadSensitivity: readNumberField(obj, 'trackpadSensitivity', defaults.trackpadSensitivity),
-      naturalScroll: readBoolField(obj, 'naturalScroll', defaults.naturalScroll),
-      showStatsHud: readBoolField(obj, 'showStatsHud', defaults.showStatsHud),
-      defaultQuality: readStringField(obj, 'defaultQuality', defaults.defaultQuality),
-      defaultFps: readNumberField(obj, 'defaultFps', defaults.defaultFps),
-      primaryRelayUrl: readStringField(obj, 'primaryRelayUrl', defaults.primaryRelayUrl),
-      hapticsEnabled: readBoolField(obj, 'hapticsEnabled', defaults.hapticsEnabled),
-      clipboardSyncEnabled: readBoolField(obj, 'clipboardSyncEnabled', defaults.clipboardSyncEnabled),
-      nativeMultiTouch: readBoolField(obj, 'nativeMultiTouch', defaults.nativeMultiTouch),
       virtualKbmActiveProfileId: readStringField(
         obj,
         'virtualKbmActiveProfileId',
@@ -242,17 +154,6 @@ export function serializePrefsJson(
   out['themeMode'] = snapshot.themeMode;
   out['language'] = snapshot.language;
   out['deviceName'] = snapshot.deviceName;
-  out['touchMode'] = snapshot.touchMode;
-  out['fullscreenOrientation'] = snapshot.fullscreenOrientation;
-  out['trackpadSensitivity'] = snapshot.trackpadSensitivity;
-  out['naturalScroll'] = snapshot.naturalScroll;
-  out['showStatsHud'] = snapshot.showStatsHud;
-  out['defaultQuality'] = snapshot.defaultQuality;
-  out['defaultFps'] = snapshot.defaultFps;
-  out['primaryRelayUrl'] = snapshot.primaryRelayUrl;
-  out['hapticsEnabled'] = snapshot.hapticsEnabled;
-  out['clipboardSyncEnabled'] = snapshot.clipboardSyncEnabled;
-  out['nativeMultiTouch'] = snapshot.nativeMultiTouch;
   out['virtualKbmActiveProfileId'] = snapshot.virtualKbmActiveProfileId;
   out['virtualKbmRiskNoticeAcknowledged'] = snapshot.virtualKbmRiskNoticeAcknowledged;
   return JSON.stringify(out);

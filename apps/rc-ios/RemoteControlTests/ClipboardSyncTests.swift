@@ -58,7 +58,7 @@ final class ClipboardSyncTests: XCTestCase {
         let action = engine.receiveRemote(
             format: ClipboardFormat.text.rawValue,
             data: Data("from-windows".utf8),
-            isForeground: true
+            isForeground: true, changeCount: 5
         )
         guard case .applyNow(let payload) = action else {
             return XCTFail("Expected .applyNow, got \(action)")
@@ -83,16 +83,44 @@ final class ClipboardSyncTests: XCTestCase {
         )
     }
 
+    func testLocalACanBeSentAgainAfterRemoteB() {
+        var engine = ClipboardSyncEngine()
+        XCTAssertEqual(engine.prepareOutgoing(.text("A"), changeCount: 1, manual: false), .text("A"))
+        XCTAssertEqual(engine.receiveRemote(format: 1, data: Data("B".utf8), isForeground: true, changeCount: 1), .applyNow(.text("B")))
+        engine.recordRemoteApplied(.text("B"), newChangeCount: 2)
+        XCTAssertEqual(engine.prepareOutgoing(.text("A"), changeCount: 3, manual: false), .text("A"))
+        XCTAssertNil(engine.prepareOutgoing(.text("A"), changeCount: 4, manual: false))
+    }
+
+    func testRemoteACanBeAppliedAgainAfterLocalB() {
+        var engine = ClipboardSyncEngine()
+        let a = Data("A".utf8)
+        XCTAssertEqual(engine.receiveRemote(format: 1, data: a, isForeground: true, changeCount: 0), .applyNow(.text("A")))
+        engine.recordRemoteApplied(.text("A"), newChangeCount: 1)
+        XCTAssertEqual(engine.receiveRemote(format: 1, data: a, isForeground: true, changeCount: 1), .ignore)
+        XCTAssertEqual(engine.prepareOutgoing(.text("B"), changeCount: 2, manual: false), .text("B"))
+        XCTAssertEqual(engine.receiveRemote(format: 1, data: a, isForeground: true, changeCount: 2), .applyNow(.text("A")))
+    }
+
+    func testRemoteAIsDeferredAfterUnsentLocalPasteboardChange() {
+        var engine = ClipboardSyncEngine(enabled: true, autoPushOnForeground: false)
+        engine.recordRemoteApplied(.text("A"), newChangeCount: 1)
+        // The user copied B with auto-push off. The prior A no longer describes our board.
+        XCTAssertEqual(engine.receiveRemote(format: 1, data: Data("A".utf8), isForeground: false, changeCount: 2), .deferUntilForeground)
+        XCTAssertEqual(engine.takePendingRemoteForForeground(), .text("A"))
+        XCTAssertNil(engine.takePendingRemoteForForeground())
+    }
+
     func testBackgroundRemoteIsDeferredAndFlushedOnForeground() {
         var engine = ClipboardSyncEngine(enabled: true, autoPushOnForeground: true)
 
         // Two remote updates arrive while backgrounded; only the newest should be kept.
         XCTAssertEqual(
-            engine.receiveRemote(format: ClipboardFormat.text.rawValue, data: Data("first".utf8), isForeground: false),
+            engine.receiveRemote(format: ClipboardFormat.text.rawValue, data: Data("first".utf8), isForeground: false, changeCount: 0),
             .deferUntilForeground
         )
         XCTAssertEqual(
-            engine.receiveRemote(format: ClipboardFormat.png.rawValue, data: samplePng, isForeground: false),
+            engine.receiveRemote(format: ClipboardFormat.png.rawValue, data: samplePng, isForeground: false, changeCount: 0),
             .deferUntilForeground
         )
         XCTAssertEqual(engine.pendingRemote, .png(samplePng))
@@ -106,13 +134,13 @@ final class ClipboardSyncTests: XCTestCase {
     func testDisabledEngineIgnoresRemoteAndResetClearsPending() {
         var engine = ClipboardSyncEngine(enabled: false, autoPushOnForeground: true)
         XCTAssertEqual(
-            engine.receiveRemote(format: ClipboardFormat.text.rawValue, data: Data("ignored".utf8), isForeground: true),
+            engine.receiveRemote(format: ClipboardFormat.text.rawValue, data: Data("ignored".utf8), isForeground: true, changeCount: 0),
             .ignore
         )
 
         engine.enabled = true
         XCTAssertEqual(
-            engine.receiveRemote(format: ClipboardFormat.text.rawValue, data: Data("queued".utf8), isForeground: false),
+            engine.receiveRemote(format: ClipboardFormat.text.rawValue, data: Data("queued".utf8), isForeground: false, changeCount: 0),
             .deferUntilForeground
         )
         engine.resetSession(currentChangeCount: 20)

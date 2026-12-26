@@ -1,3 +1,4 @@
+import { monitorTitleAt, monitorKind, virtualMonitorOrdinal } from './UiTextFormat';
 import { VirtualGamepadLayoutConfig } from '../input/VirtualGamepadLayout';
 import {
   KBM_DEFAULT_PROFILE_ID,
@@ -34,7 +35,6 @@ import {
 } from '../state/FileTransfers';
 import { liveStatsStore, LiveStatsStore } from '../state/LiveStatsStore';
 import { windowEnv, WindowEnvStore } from '../state/WindowEnvStore';
-import { RcStrings, stringsFor, virtualMonitorOrdinal } from './AppStrings';
 import {
   BackArrowIcon,
   FloatingGlass,
@@ -49,28 +49,28 @@ import {
 import { FeedbackMatrix } from './FeedbackMatrix';
 import { formatFileSize } from './FileActions';
 import { GlassBackdrop, GlassRimStroke } from './GlassBackdrop';
-import { MobileUiTokens } from './MobileUiSpec';
+import { MobileUiTokens, MobileUiStrings as Texts } from './MobileUiSpec';
 import { MorphShortcutCustomizerContent } from './MorphKeyBar';
 import { ControlCenterGuidePage } from './OnboardingGuide';
-import { DEFAULT_MORPH_WIDTH_PCT, MorphShortcutDef } from './RemoteKeyboardLogic';
+import { DEFAULT_MORPH_WIDTH_PCT, MorphShortcutDef } from './KeyboardCatalog';
 import { argbToCssRgba, DarkRcPalette, RcRadii } from './Theme';
 import { VirtualGamepadHaptics } from './TouchHaptics';
 import { MonitorDpiRow } from './VirtualDisplayUi';
 import { ControlCenterKbmPage, ControlCenterKbmProfilesPage } from './VirtualKbmControlCenter';
 
 export enum ControlCenterPage {
-  Root = 'Root',
-  Display = 'Display',
-  Quality = 'Quality',
-  Audio = 'Audio',
-  FileTransfer = 'FileTransfer',
-  Gamepad = 'Gamepad',
-  KeyboardMouse = 'KeyboardMouse',
-  KeyboardMouseProfiles = 'KeyboardMouseProfiles',
-  Security = 'Security',
-  KeyboardShortcuts = 'KeyboardShortcuts',
-  TouchFeedback = 'TouchFeedback',
-  Guide = 'Guide',
+  Root = 'root',
+  Display = 'display',
+  Quality = 'quality',
+  Audio = 'audio',
+  FileTransfer = 'files',
+  Gamepad = 'gamepad',
+  KeyboardMouse = 'keyboard_mouse',
+  KeyboardMouseProfiles = 'keyboard_mouse_profiles',
+  Security = 'security',
+  KeyboardShortcuts = 'keyboard_shortcuts',
+  TouchFeedback = 'touch_feedback',
+  Guide = 'guide',
 }
 
 interface SegOption {
@@ -83,9 +83,6 @@ const CC = MobileUiTokens.controlCenter;
 const CC_FROSTED_FILL: Array<[string, number]> = [['#87121622', 0], ['#970B0E17', 1]];
 const CARD_BG: string = '#14FFFFFF';
 const CARD_GRADIENT: Array<[string, number]> = [['#1BFFFFFF', 0.0], ['#13FFFFFF', 1.0]];
-const CARD_BORDER: string = '#1AFFFFFF';
-const PILL_ACTIVE_BG: string = '#F2FFFFFF';
-const PILL_ACTIVE_INK: string = '#FF141519';
 const PING_GREEN: string = '#FF6AF292';
 const CC_MUTED_CORAL: string = '#FFFFA69E';
 const CC_DANGER: string = '#FFFF6961';
@@ -493,13 +490,13 @@ struct CcSubHeader {
             Text(this.actionText)
               .fontSize(11)
               .fontWeight(FontWeight.Medium)
-              .fontColor(PILL_ACTIVE_INK)
+              .fontColor(MobileUiTokens.capsuleToggleActiveInk)
               .maxLines(1)
           }
           .height(26)
           .padding({ left: 10, right: 10 })
           .borderRadius(RcRadii.pill)
-          .backgroundColor(PILL_ACTIVE_BG)
+          .backgroundColor(MobileUiTokens.capsuleToggleActiveFill)
           .opacity(this.actionEnabled ? 1 : 0.42)
           .enabled(this.actionEnabled)
           .alignItems(VerticalAlign.Center)
@@ -619,12 +616,12 @@ struct CcOrbButton {
             .width(this.iconSize)
             .height(this.iconSize)
             .objectFit(ImageFit.Contain)
-            .fillColor(this.active ? PILL_ACTIVE_INK : '#E6FFFFFF')
+            .fillColor(this.active ? MobileUiTokens.capsuleToggleActiveInk : '#E6FFFFFF')
             .draggable(false)
         } else {
           SymbolGlyph(this.symbol)
             .fontSize(this.iconSize)
-            .fontColor([this.active ? PILL_ACTIVE_INK : '#E6FFFFFF'])
+            .fontColor([this.active ? MobileUiTokens.capsuleToggleActiveInk : '#E6FFFFFF'])
             .renderingStrategy(SymbolRenderingStrategy.SINGLE)
         }
 
@@ -639,7 +636,7 @@ struct CcOrbButton {
       .width(this.orbSize)
       .height(this.orbSize)
       .borderRadius(RcRadii.pill)
-      .backgroundColor(this.active ? PILL_ACTIVE_BG : '#1BFFFFFF')
+      .backgroundColor(this.active ? MobileUiTokens.capsuleToggleActiveFill : '#1BFFFFFF')
 
       Column({ space: 1 }) {
         Text(this.label)
@@ -696,7 +693,7 @@ struct CcSplitPill {
           Stack({ alignContent: Alignment.Center }) {
             SymbolGlyph(this.icon)
               .fontSize(15)
-              .fontColor([this.active ? PILL_ACTIVE_INK : '#E6FFFFFF'])
+              .fontColor([this.active ? MobileUiTokens.capsuleToggleActiveInk : '#E6FFFFFF'])
               .renderingStrategy(SymbolRenderingStrategy.SINGLE)
           }
           .width(this.compact ? 24 : 26)
@@ -708,7 +705,7 @@ struct CcSplitPill {
             Text(this.title)
               .fontSize(this.compact ? 11 : 11.5)
               .fontWeight(FontWeight.Medium)
-              .fontColor(this.active ? PILL_ACTIVE_INK : '#F2FFFFFF')
+              .fontColor(this.active ? MobileUiTokens.capsuleToggleActiveInk : '#F2FFFFFF')
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
 
@@ -766,7 +763,7 @@ struct CcSplitPill {
     .height(this.pillHeight)
     .borderRadius(RcRadii.pill)
     .clip(true)
-    .backgroundColor(this.active ? PILL_ACTIVE_BG : '#1BFFFFFF')
+    .backgroundColor(this.active ? MobileUiTokens.capsuleToggleActiveFill : '#1BFFFFFF')
     .onAreaChange((_oldArea: Area, newArea: Area) => {
       const w: number = typeof newArea.width === 'number' ? newArea.width : 0;
       const h: number = typeof newArea.height === 'number' ? newArea.height : 0;
@@ -796,7 +793,19 @@ struct CcCapsuleVolumeSlider {
   @Param mutedIcon: Resource = RcSymbols.SPEAKER_MUTE;
   @Param isPhoneStream: boolean = false;
   @Event onToggleMute: () => void = () => {};
-  @Event onSetVolume: (vol: number, commit: boolean) => void = () => {};
+  @Param sessionToken: number = 0;
+  @Event onEdit: (token: number, stage: string, value?: number) => void = () => {};
+  private ownerToken: number = 0;
+  aboutToAppear(): void {
+    this.ownerToken = this.sessionToken;
+    this.onEdit(this.ownerToken, 'begin');
+  }
+  aboutToDisappear(): void { this.onEdit(this.ownerToken, 'dispose'); }
+
+  private setVolume(value: number, finish: boolean): void {
+    this.onEdit(this.ownerToken, 'preview', value);
+    if (finish) { this.onEdit(this.ownerToken, 'finish'); }
+  }
   @Event onHaptic: () => void = () => {};
 
   @Local private trackWidth: number = 280;
@@ -887,7 +896,7 @@ struct CcCapsuleVolumeSlider {
       // Fill layer: pure white pill clipped to effectivePct% with inverted dark ink
       if (this.effectivePct > 0) {
         Row() {
-          this.buildLabelLayer(PILL_ACTIVE_INK, PILL_ACTIVE_INK, '#B3141519')
+          this.buildLabelLayer(MobileUiTokens.capsuleToggleActiveInk, MobileUiTokens.capsuleToggleActiveInk, '#B3141519')
         }
         .width(`${this.effectivePct}%`)
         .height(this.barHeight)
@@ -940,7 +949,7 @@ struct CcCapsuleVolumeSlider {
               this.dragPct = pct;
               this.lastEmittedVol = pct;
               this.onHaptic();
-              this.onSetVolume(pct, false);
+              this.setVolume(pct, false);
             } else {
               this.gestureRejected = true;
             }
@@ -951,7 +960,7 @@ struct CcCapsuleVolumeSlider {
           this.dragPct = pct;
           if (pct !== this.lastEmittedVol) {
             this.lastEmittedVol = pct;
-            this.onSetVolume(pct, false);
+            this.setVolume(pct, false);
           }
         }
       } else if (event.type === TouchType.Up) {
@@ -963,7 +972,7 @@ struct CcCapsuleVolumeSlider {
           this.claimed = false;
           this.gestureRejected = false;
           this.lastEmittedVol = -1;
-          this.onSetVolume(pct, true);
+          this.setVolume(pct, true);
         } else if (!this.gestureRejected) {
           event.stopPropagation();
           if (this.startedInMuteZone) {
@@ -972,7 +981,7 @@ struct CcCapsuleVolumeSlider {
           } else {
             const pct: number = this.pctFromX(pt.x);
             this.onHaptic();
-            this.onSetVolume(pct, true);
+            this.setVolume(pct, true);
           }
           this.lastEmittedVol = -1;
         } else {
@@ -984,7 +993,7 @@ struct CcCapsuleVolumeSlider {
           const finalPct: number = this.dragPct;
           this.dragging = false;
           this.claimed = false;
-          this.onSetVolume(finalPct, true);
+          this.setVolume(finalPct, true);
         }
         this.gestureRejected = false;
         this.lastEmittedVol = -1;
@@ -1002,6 +1011,7 @@ struct CcNavRow {
   @Param valueAccent: boolean = false;
   @Param compact: boolean = false;
   @Param fillHeight: boolean = false;
+  @Param minRowHeight: number = CC.navRowMinHeight;
   @Event onTap: () => void = () => {};
   @Event onHaptic: () => void = () => {};
 
@@ -1054,7 +1064,7 @@ struct CcNavRow {
     }
     .width('100%')
     .height(this.fillHeight ? '100%' : 'auto')
-    .constraintSize(this.fillHeight ? undefined : { minHeight: CC.navRowMinHeight })
+    .constraintSize(this.fillHeight ? undefined : { minHeight: this.minRowHeight })
     .padding({ left: this.compact ? CC.navRowPadHNarrow : CC.navRowPadH, right: this.compact ? CC.navRowPadHNarrow : CC.navRowPadH })
     .alignItems(VerticalAlign.Center)
     .borderRadius(12)
@@ -1171,7 +1181,7 @@ struct CcSegmentedBar {
           .width(this.segWidth)
           .height(24)
           .borderRadius(RcRadii.pill)
-          .backgroundColor(PILL_ACTIVE_BG)
+          .backgroundColor(MobileUiTokens.capsuleToggleActiveFill)
           .translate({ x: this.selectedIndex * this.segWidth, y: 0 })
           .animation({ duration: 220, curve: Curve.FastOutSlowIn })
           .hitTestBehavior(HitTestMode.None)
@@ -1184,14 +1194,14 @@ struct CcSegmentedBar {
             Text(opt.label)
               .fontSize(11.5)
               .fontWeight(this.selectedKey === opt.key ? FontWeight.Medium : FontWeight.Normal)
-              .fontColor(this.selectedKey === opt.key ? PILL_ACTIVE_INK : '#C7FFFFFF')
+              .fontColor(this.selectedKey === opt.key ? MobileUiTokens.capsuleToggleActiveInk : '#C7FFFFFF')
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
           }
           .layoutWeight(1)
           .height(24)
           .borderRadius(RcRadii.pill)
-          .backgroundColor(this.segWidth <= 0 && this.selectedKey === opt.key ? PILL_ACTIVE_BG : Color.Transparent)
+          .backgroundColor(this.segWidth <= 0 && this.selectedKey === opt.key ? MobileUiTokens.capsuleToggleActiveFill : Color.Transparent)
           .opacity(opt.disabled === true ? 0.38 : 1)
           .onClick(() => {
             if (!this.isEnabled) {
@@ -1464,9 +1474,9 @@ export struct FullscreenControlCenter {
   @Event onSetRelayOnly: (relayOnly: boolean) => void = () => {};
   @Event onSetShowStatsHud: (show: boolean) => void = () => {};
   @Event onToggleAudioEnabled: () => void = () => {};
-  @Event onSetAudioVolume: (vol: number, commit?: boolean) => void = () => {};
+  @Param sessionToken: number = 0;
+  @Event onVolumeEdit: (token: number, control: string, stage: string, value?: number) => void = () => {};
   @Event onToggleHostAudioMute: () => void = () => {};
-  @Event onSetHostAudioVolume: (vol: number, commit?: boolean) => void = () => {};
   @Event onSetAudioOptions: (channels: number, lossless: boolean) => void = () => {};
   @Event onSetPrivacyScreen: (enabled: boolean) => void = () => {};
   @Event onSetAutoPrivacy: (enabled: boolean) => void = () => {};
@@ -1502,9 +1512,11 @@ export struct FullscreenControlCenter {
   @Event onKbmGyroModeChange: (mode: KbmGyroMode) => void = () => {};
   @Event onKbmGyroSensitivityChange: (value: number) => void = () => {};
   @Event onSelectKbmProfile: (id: string) => void = () => {};
+  @Event onCreateKbmProfile: (name: string) => void = () => {};
   @Event onDuplicateKbmProfile: (id: string) => void = () => {};
   @Event onRenameKbmProfile: (id: string, name: string) => void = () => {};
-  @Event onDeleteKbmProfile: (id: string) => void = () => {};
+  @Event onDeleteKbmProfile: (id: string) => boolean = () => false;
+  @Event onUndoDeleteKbmProfile: () => boolean = () => false;
   @Event onResetKbmBuiltin: (id: string) => void = () => {};
   @Event onExportKbmShareCode: (profile: KbmProfile) => void = () => {};
   @Event onImportKbmShareCode: (code: string) => KbmImportResult = (): KbmImportResult => ({
@@ -1523,6 +1535,7 @@ export struct FullscreenControlCenter {
   @Local private localYuv444: boolean = false;
   @Local private sheetBoxW: number = 0;
   @Local private sheetBoxH: number = 0;
+  @Local private dualLeftHeight: number = 0;
   private lastRumblePreviewMs: number = 0;
   private readonly env: WindowEnvStore = windowEnv;
   private readonly stats: LiveStatsStore = liveStatsStore;
@@ -1534,11 +1547,6 @@ export struct FullscreenControlCenter {
 
   aboutToAppear(): void {
     this.localYuv444 = this.yuv444;
-  }
-
-  @Computed
-  get strings(): RcStrings {
-    return stringsFor(this.env.effectiveLang);
   }
 
   @Computed
@@ -1642,29 +1650,16 @@ export struct FullscreenControlCenter {
     if (trimmed.length > 0) {
       return trimmed;
     }
-    return this.strings.isEn ? 'Computer' : '电脑';
+    return !this.env.isChinese ? 'Computer' : '电脑';
   }
 
   @Computed
   get activeMonitor(): MonitorInfo | null {
-    for (let i = 0; i < this.monitors.length; i++) {
-      if (this.monitors[i].index === this.currentMonitorIndex) {
-        return this.monitors[i];
-      }
-    }
-    return this.monitors.length > 0 ? this.monitors[0] : null;
+    return this.monitors.find((m: MonitorInfo): boolean => m.index === this.currentMonitorIndex) ?? this.monitors[0] ?? null;
   }
 
   @Computed
-  get virtualDisplayCount(): number {
-    let count: number = 0;
-    for (let i = 0; i < this.monitors.length; i++) {
-      if (this.monitors[i].isVirtual) {
-        count++;
-      }
-    }
-    return count;
-  }
+  get virtualDisplayCount(): number { return this.monitors.filter((m: MonitorInfo): boolean => m.isVirtual).length; }
 
   @Computed
   get canCreateVirtualDisplay(): boolean {
@@ -1690,27 +1685,27 @@ export struct FullscreenControlCenter {
   }
 
   private liveRouteLabel(): string {
-    const s: RcStrings = this.strings;
+    const zh: boolean = this.env.isChinese;
     const pk: string = this.stats.pathKind;
     if (pk === 'direct') {
-      return s.statusDirect;
+      return Texts.devicesStatusDirect(zh);
     }
     if (pk === 'relay') {
-      return s.statusRelay;
+      return Texts.devicesStatusRelay(zh);
     }
     if (pk === 'public') {
-      return s.isEn ? 'Trying direct' : '等待直连';
+      return !zh ? 'Trying direct' : '等待直连';
     }
-    return this.quality.relayOnly ? s.statusRelay : s.statusDirect;
+    return this.quality.relayOnly ? Texts.devicesStatusRelay(zh) : Texts.devicesStatusDirect(zh);
   }
 
   private qualitySummary(): string {
-    const s: RcStrings = this.strings;
+    const zh: boolean = this.env.isChinese;
     const resText: string =
       this.quality.resPreset === 0
-        ? s.fsAuto
-        : (this.quality.resPreset === 1 ? s.fsNative : `${this.quality.resPreset}p`);
-    const fpsText: string = this.quality.fpsPreset === 0 ? s.fsAuto : `${this.quality.fpsPreset}fps`;
+        ? Texts.sessionFsAuto(zh)
+        : (this.quality.resPreset === 1 ? Texts.sessionFsNative(zh) : `${this.quality.resPreset}p`);
+    const fpsText: string = this.quality.fpsPreset === 0 ? Texts.sessionFsAuto(zh) : `${this.quality.fpsPreset}fps`;
     const routeText: string = this.liveRouteLabel();
     return `${routeText} · ${resText} · ${fpsText}`;
   }
@@ -1736,28 +1731,19 @@ export struct FullscreenControlCenter {
   }
 
   private fileTransferSummary(): string {
-    let activeCount: number = 0;
-    let firstActivePct: number = 0;
-    for (let i = 0; i < this.fileTransfers.length; i++) {
-      const job: TransferJobSnapshot = this.fileTransfers[i];
-      if (isTransferActive(job.phase)) {
-        if (activeCount === 0) {
-          firstActivePct = transferProgressPercent(job);
-        }
-        activeCount++;
-      }
-    }
+    const activeCount = this.fileTransfers.filter((job: TransferJobSnapshot): boolean => isTransferActive(job.phase)).length;
+    const firstActivePct = activeCount > 0 ? transferProgressPercent(this.fileTransfers[0]) : 0;
     if (activeCount > 0) {
-      return this.strings.isEn
+      return !this.env.isChinese
         ? `${activeCount} transferring · ${firstActivePct}%`
         : `${activeCount} 项传输中 · ${firstActivePct}%`;
     }
     if (this.fileTransfers.length > 0) {
-      return this.strings.isEn
+      return !this.env.isChinese
         ? `${this.fileTransfers.length} transfer records`
         : `共 ${this.fileTransfers.length} 条传输记录`;
     }
-    return this.strings.isEn ? 'Send files & view progress' : '传输文件与查看进度';
+    return !this.env.isChinese ? 'Send files & view progress' : '传输文件与查看进度';
   }
 
   private updateQualityPatch(
@@ -1804,16 +1790,16 @@ export struct FullscreenControlCenter {
     if (job.phase === 'Failed') {
       return job.errorMessage !== null && job.errorMessage.length > 0
         ? job.errorMessage
-        : (this.strings.isEn ? 'Transfer failed' : '传输失败');
+        : (!this.env.isChinese ? 'Transfer failed' : '传输失败');
     }
     if (job.phase === 'Cancelled') {
-      return this.strings.isEn ? 'Transfer canceled' : '传输已取消';
+      return !this.env.isChinese ? 'Transfer canceled' : '传输已取消';
     }
     if (job.phase === 'Completed') {
       const sizeStr: string = job.bytesTotal > 0 ? formatFileSize(job.bytesTotal) : '';
       const dirInfo: string = job.direction === 'Receive' && job.savedDir !== null && job.savedDir.length > 0
         ? job.savedDir
-        : (this.strings.isEn ? `Sent to ${this.resolvedDeviceTitle}` : `已送达 ${this.resolvedDeviceTitle}`);
+        : (!this.env.isChinese ? `Sent to ${this.resolvedDeviceTitle}` : `已送达 ${this.resolvedDeviceTitle}`);
       return sizeStr.length > 0
         ? `${job.filesDone}/${job.filesTotal} · ${sizeStr} · ${dirInfo}`
         : `${job.filesDone}/${job.filesTotal} · ${dirInfo}`;
@@ -1836,7 +1822,7 @@ export struct FullscreenControlCenter {
         Scroll() {
           Row({ space: 4 }) {
             if (this.monitors.length === 0) {
-              Text(this.strings.vdNoDisplayTitle)
+              Text(Texts.displayVdNoDisplayTitle(this.env.isChinese))
                 .fontSize(11)
                 .fontColor(DarkRcPalette.label3)
                 .maxLines(1)
@@ -1844,16 +1830,16 @@ export struct FullscreenControlCenter {
             } else {
               ForEach(this.monitors.slice(), (mon: MonitorInfo, idx: number) => {
                 Row() {
-                  Text(this.strings.monitorTitleAt(this.monitors, idx))
+                  Text(monitorTitleAt(this.env.isChinese, this.monitors, idx))
                     .fontSize(11)
                     .fontWeight(mon.index === this.currentMonitorIndex ? FontWeight.Medium : FontWeight.Normal)
-                    .fontColor(mon.index === this.currentMonitorIndex ? PILL_ACTIVE_INK : '#E0FFFFFF')
+                    .fontColor(mon.index === this.currentMonitorIndex ? MobileUiTokens.capsuleToggleActiveInk : '#E0FFFFFF')
                     .maxLines(1)
                 }
                 .height(24)
                 .padding({ left: 10, right: 10 })
                 .borderRadius(RcRadii.pill)
-                .backgroundColor(mon.index === this.currentMonitorIndex ? PILL_ACTIVE_BG : Color.Transparent)
+                .backgroundColor(mon.index === this.currentMonitorIndex ? MobileUiTokens.capsuleToggleActiveFill : Color.Transparent)
                 .alignItems(VerticalAlign.Center)
                 .onClick(() => {
                   if (mon.index !== this.currentMonitorIndex) {
@@ -1877,7 +1863,7 @@ export struct FullscreenControlCenter {
               .backgroundColor('#1AFFFFFF')
               .opacity(this.canCreateVirtualDisplay ? 1 : 0.42)
               .enabled(this.canCreateVirtualDisplay)
-              .accessibilityText(this.strings.createVirtualDisplay)
+              .accessibilityText(Texts.displayCreateVirtualDisplay(this.env.isChinese))
               .onClick(() => {
                 if (this.canCreateVirtualDisplay) {
                   this.onHaptic();
@@ -1897,7 +1883,7 @@ export struct FullscreenControlCenter {
 
         // Pinned Manage button outside horizontal Scroll
         Row({ space: 2 }) {
-          Text(this.strings.fsManage)
+          Text(Texts.sessionFsManage(this.env.isChinese))
             .fontSize(11)
             .fontWeight(FontWeight.Medium)
             .fontColor('#D1FFFFFF')
@@ -1989,7 +1975,7 @@ export struct FullscreenControlCenter {
         CcCircleCloseButton({
           btnSize: 28,
           iconSize: 12,
-          accessibilityLabel: this.strings.close,
+          accessibilityLabel: Texts.commonClose(this.env.isChinese),
           onTap: () => this.onDismiss(),
           onHaptic: () => this.onHaptic(),
         })
@@ -2013,7 +1999,7 @@ export struct FullscreenControlCenter {
   private buildVpnDegradeHint(): void {
     if (this.showVpnDegradeHint) {
       Row() {
-        Text(this.strings.fsVpnDegradeHint)
+        Text(Texts.sessionFsVpnDegradeHint(this.env.isChinese))
           .fontSize(10.5)
           .lineHeight(14)
           .fontColor(CC_WARN)
@@ -2034,10 +2020,10 @@ export struct FullscreenControlCenter {
       Row({ space: CC.orbGap }) {
         CcOrbButton({
           symbol: RcSymbols.EYE_SLASH,
-          label: this.strings.isEn ? 'Privacy' : '隐私屏',
+          label: !this.env.isChinese ? 'Privacy' : '隐私屏',
           sublabel: (this.pendingPrivacy !== null ? this.pendingPrivacy : this.privacyScreen)
-            ? this.strings.fsStateOn
-            : this.strings.fsStateOff,
+            ? Texts.sessionFsStateOn(this.env.isChinese)
+            : Texts.sessionFsStateOff(this.env.isChinese),
           active: this.pendingPrivacy !== null ? this.pendingPrivacy : this.privacyScreen,
           isEnabled: this.privacyAllowed && this.pendingPrivacy === null,
           compact: this.isNarrow,
@@ -2046,7 +2032,7 @@ export struct FullscreenControlCenter {
             if (this.privacyAllowed && this.pendingPrivacy === null) {
               this.onSetPrivacyScreen(!this.privacyScreen);
             } else if (!this.privacyAllowed) {
-              this.onShowToast(this.strings.privacyNoPerm);
+              this.onShowToast(Texts.securityPrivacyNoPerm(this.env.isChinese));
             }
           },
           onHaptic: () => this.onHaptic(),
@@ -2054,8 +2040,8 @@ export struct FullscreenControlCenter {
 
         CcOrbButton({
           mediaIcon: RcMediaIcons.MOUSE,
-          label: this.strings.isEn ? 'Game Mouse' : '游戏鼠标',
-          sublabel: this.gameMouseActive ? this.strings.fsStateOn : this.strings.fsStateOff,
+          label: !this.env.isChinese ? 'Game Mouse' : '游戏鼠标',
+          sublabel: this.gameMouseActive ? Texts.sessionFsStateOn(this.env.isChinese) : Texts.sessionFsStateOff(this.env.isChinese),
           active: this.gameMouseActive,
           isEnabled: this.canCaptureMouse || this.gameMouseActive || this.onToggleGameMouse !== undefined,
           compact: this.isNarrow,
@@ -2068,7 +2054,7 @@ export struct FullscreenControlCenter {
               this.onCaptureMouse();
             } else {
               this.onShowToast(
-                this.strings.isEn
+                !this.env.isChinese
                   ? 'Game mouse capture is unavailable on this device'
                   : '当前设备暂不支持游戏鼠标独占捕获',
               );
@@ -2079,8 +2065,8 @@ export struct FullscreenControlCenter {
 
         CcOrbButton({
           symbol: RcSymbols.TEXT_CLIPBOARD,
-          label: this.strings.ccClipboard,
-          sublabel: this.clipboardSyncEnabled ? this.strings.fsStateOn : this.strings.fsStateOff,
+          label: Texts.sessionCcClipboard(this.env.isChinese),
+          sublabel: this.clipboardSyncEnabled ? Texts.sessionFsStateOn(this.env.isChinese) : Texts.sessionFsStateOff(this.env.isChinese),
           active: this.clipboardSyncEnabled,
           isEnabled: true,
           compact: this.isNarrow,
@@ -2091,10 +2077,10 @@ export struct FullscreenControlCenter {
 
         CcOrbButton({
           symbol: RcSymbols.TOUCHPAD,
-          label: this.strings.ccNativeTouch,
+          label: Texts.sessionCcNativeTouch(this.env.isChinese),
           sublabel: (this.canUseNativeMultiTouch && this.nativeMultiTouch)
-            ? this.strings.fsStateOn
-            : this.strings.fsStateOff,
+            ? Texts.sessionFsStateOn(this.env.isChinese)
+            : Texts.sessionFsStateOff(this.env.isChinese),
           active: this.canUseNativeMultiTouch && this.nativeMultiTouch,
           isEnabled: this.canUseNativeMultiTouch,
           compact: this.isNarrow,
@@ -2104,10 +2090,10 @@ export struct FullscreenControlCenter {
               this.onSetNativeMultiTouch(!this.nativeMultiTouch);
             } else {
               const hint: string = this.hostMac
-                ? (this.strings.isEn ? 'Unavailable on Mac host' : 'Mac 被控端暂不支持原生多点触控')
+                ? (!this.env.isChinese ? 'Unavailable on Mac host' : 'Mac 被控端暂不支持原生多点触控')
                 : (this.touchMode !== TouchMode.Direct
-                  ? (this.strings.isEn ? 'Switch to Direct mode first' : '请先切换到直触模式')
-                  : (this.strings.isEn ? 'Host does not support native multi-touch' : '需要支持此功能的 Windows 被控端'));
+                  ? (!this.env.isChinese ? 'Switch to Direct mode first' : '请先切换到直触模式')
+                  : (!this.env.isChinese ? 'Host does not support native multi-touch' : '需要支持此功能的 Windows 被控端'));
               this.onShowToast(hint);
             }
           },
@@ -2116,8 +2102,8 @@ export struct FullscreenControlCenter {
 
         CcOrbButton({
           symbol: RcSymbols.CLOSE_SIDEBAR,
-          label: this.strings.isEn ? 'Edge Hide' : '胶囊缩光条',
-          sublabel: this.edgeAutoHide ? this.strings.fsStateOn : this.strings.fsStateOff,
+          label: !this.env.isChinese ? 'Edge Hide' : '胶囊缩光条',
+          sublabel: this.edgeAutoHide ? Texts.sessionFsStateOn(this.env.isChinese) : Texts.sessionFsStateOff(this.env.isChinese),
           active: this.edgeAutoHide,
           isEnabled: true,
           compact: this.isNarrow,
@@ -2134,8 +2120,8 @@ export struct FullscreenControlCenter {
         if (!this.hostMac) {
           CcSplitPill({
             icon: RcSymbols.GAMEPAD,
-            title: this.strings.isEn ? 'Gamepad' : '虚拟手柄',
-            statusText: this.virtualGamepadOpen ? this.strings.fsStateOn : this.strings.fsStateOff,
+            title: !this.env.isChinese ? 'Gamepad' : '虚拟手柄',
+            statusText: this.virtualGamepadOpen ? Texts.sessionFsStateOn(this.env.isChinese) : Texts.sessionFsStateOff(this.env.isChinese),
             active: this.virtualGamepadOpen,
             compact: this.isNarrow,
             tablet: this.isTabletTier,
@@ -2149,8 +2135,8 @@ export struct FullscreenControlCenter {
 
         CcSplitPill({
           icon: RcSymbols.KEYBOARD,
-          title: this.strings.kbmStrings.title,
-          statusText: this.virtualKbmOpen ? this.strings.kbmStrings.stateOn : this.strings.kbmStrings.stateOff,
+          title: Texts.kbmTitle(this.env.isChinese),
+          statusText: this.virtualKbmOpen ? Texts.sessionFsStateOn(this.env.isChinese) : Texts.sessionFsStateOff(this.env.isChinese),
           active: this.virtualKbmOpen,
           compact: this.isNarrow,
           tablet: this.isTabletTier,
@@ -2180,7 +2166,7 @@ export struct FullscreenControlCenter {
         }) {
           Column({ space: CC.audioCardGap }) {
             CcSubHeaderLinkRow({
-              leftText: this.strings.fsAudio,
+              leftText: Texts.audioFsAudio(this.env.isChinese),
               rightText: this.audio.statusSummary,
               onRightClick: () => {
                 this.onPageChange(ControlCenterPage.Audio);
@@ -2189,27 +2175,29 @@ export struct FullscreenControlCenter {
             })
 
             CcCapsuleVolumeSlider({
-              label: this.strings.fsHostSpeaker,
+              label: Texts.audioFsHostSpeaker(this.env.isChinese),
               volume: this.audio.displayHostVolume,
               active: this.audio.displayHostVolume > 0,
               barHeight: this.isTabletTier ? CC.sliderHeightTablet : CC.sliderHeight,
-              mutedText: this.strings.isEn ? 'Muted' : '静音',
+              mutedText: !this.env.isChinese ? 'Muted' : '静音',
               activeIcon: RcSymbols.SPEAKER,
               mutedIcon: RcSymbols.SPEAKER_MUTE,
               onToggleMute: () => this.onToggleHostAudioMute(),
-              onSetVolume: (v: number, commit: boolean) => this.onSetHostAudioVolume(v, commit),
+              sessionToken: this.sessionToken,
+              onEdit: (token: number, stage: string, value?: number) => this.onVolumeEdit(token, 'host_volume', stage, value),
               onHaptic: () => this.onHaptic(),
             })
 
             CcCapsuleVolumeSlider({
-              label: this.strings.fsStreamToPhone,
+              label: Texts.audioFsStreamToPhone(this.env.isChinese),
               volume: this.audio.displayVolume,
               active: this.audio.enabled && this.audio.volume > 0,
               barHeight: this.isTabletTier ? CC.sliderHeightTablet : CC.sliderHeight,
-              mutedText: this.strings.isEn ? 'Muted' : '静音',
+              mutedText: !this.env.isChinese ? 'Muted' : '静音',
               isPhoneStream: true,
               onToggleMute: () => this.onToggleAudioEnabled(),
-              onSetVolume: (v: number, commit: boolean) => this.onSetAudioVolume(v, commit),
+              sessionToken: this.sessionToken,
+              onEdit: (token: number, stage: string, value?: number) => this.onVolumeEdit(token, 'volume', stage, value),
               onHaptic: () => this.onHaptic(),
             })
           }
@@ -2233,6 +2221,30 @@ export struct FullscreenControlCenter {
     })
   }
 
+  @Computed
+  get dualSettingsRowHeight(): number {
+    if (!this.isDualColumn || this.dualLeftHeight <= 0) {
+      return CC.navRowMinHeight;
+    }
+    const rowCount: number = MobileUiTokens.controlCenterMenuOrder.length;
+    if (rowCount <= 0) {
+      return CC.navRowMinHeight;
+    }
+    const cardGap: number = this.isTabletTier ? CC.cardGapTablet : CC.cardGap;
+    const fileCardH: number = this.isTabletTier ? 58 : 56;
+    const dividersH: number = Math.max(0, rowCount - 1) * 0.5;
+    return Math.max(CC.navRowMinHeight, (this.dualLeftHeight - cardGap - fileCardH - dividersH) / rowCount);
+  }
+
+  @Builder
+  private settingsRow(page: ControlCenterPage, icon: Resource, title: string, value: string, accent: boolean = false): void {
+    Column() {
+      CcNavRow({ compact: this.isNarrow, icon, title, valueText: value, valueAccent: accent, fillHeight: false,
+        minRowHeight: this.dualSettingsRowHeight,
+        onTap: () => this.onPageChange(page), onHaptic: () => this.onHaptic() })
+    }.width('100%')
+  }
+
   @Builder
   private buildRightColumnContent(): void {
     Column({ space: this.isTabletTier ? CC.cardGapTablet : CC.cardGap }) {
@@ -2244,93 +2256,25 @@ export struct FullscreenControlCenter {
           fillHeight: false,
         }) {
           Column() {
-            Column() {
-              CcNavRow({
-                compact: this.isNarrow,
-                icon: RcSymbols.TUNE,
-                title: this.strings.fsNavQualityTitle,
-                valueText: this.qualitySummary(),
-                fillHeight: false,
-                onTap: () => {
-                  this.onPageChange(ControlCenterPage.Quality);
-                },
-                onHaptic: () => this.onHaptic(),
-              })
-            }
-            .width('100%')
-
-            this.buildNavDivider()
-
-            Column() {
-              CcNavRow({
-                compact: this.isNarrow,
-                icon: RcSymbols.SHIELD,
-                title: this.strings.fsNavSecurityTitle,
-                valueText: this.privacyScreen ? this.strings.fsPrivacyOnShort : this.strings.fsSystemControlShort,
-                valueAccent: this.privacyScreen,
-                fillHeight: false,
-                onTap: () => {
-                  this.onPageChange(ControlCenterPage.Security);
-                },
-                onHaptic: () => this.onHaptic(),
-              })
-            }
-            .width('100%')
-
-            this.buildNavDivider()
-
-            Column() {
-              CcNavRow({
-                compact: this.isNarrow,
-                icon: RcSymbols.KEYBOARD,
-                title: this.strings.isEn ? 'Keyboard Shortcuts' : '自定义键盘快捷键',
-                valueText: this.strings.isEn ? `${this.morphOrder.length} keys` : `${this.morphOrder.length} 键`,
-                fillHeight: false,
-                onTap: () => {
-                  this.onPageChange(ControlCenterPage.KeyboardShortcuts);
-                },
-                onHaptic: () => this.onHaptic(),
-              })
-            }
-            .width('100%')
-
-            this.buildNavDivider()
-
-            Column() {
-              CcNavRow({
-                compact: this.isNarrow,
-                icon: RcSymbols.TOUCHPAD,
-                title: this.strings.secTouchFeedback,
-                valueText: this.isFeedbackPrefsDefault()
-                  ? (this.strings.isEn ? 'Default' : '默认')
-                  : (this.strings.isEn ? 'Custom' : '已自定义'),
-                fillHeight: false,
-                onTap: () => {
-                  this.onPageChange(ControlCenterPage.TouchFeedback);
-                },
-                onHaptic: () => this.onHaptic(),
-              })
-            }
-            .width('100%')
-
-            this.buildNavDivider()
-
-            Column() {
-              CcNavRow({
-                compact: this.isNarrow,
-                icon: RcSymbols.HELP_CIRCLE,
-                title: this.strings.isEn ? 'Gesture & UI Guide' : '操作指南',
-                valueText: this.touchMode === TouchMode.Direct
-                  ? (this.strings.isEn ? 'Direct' : '直触')
-                  : (this.strings.isEn ? 'Trackpad' : '触控板'),
-                fillHeight: false,
-                onTap: () => {
-                  this.onPageChange(ControlCenterPage.Guide);
-                },
-                onHaptic: () => this.onHaptic(),
-              })
-            }
-            .width('100%')
+            ForEach(MobileUiTokens.controlCenterMenuOrder.slice(), (key: string, index: number) => {
+              if (index > 0) { this.buildNavDivider() }
+              if (key === 'quality') {
+                this.settingsRow(ControlCenterPage.Quality, RcSymbols.TUNE, Texts.sessionFsNavQualityTitle(this.env.isChinese), this.qualitySummary())
+              } else if (key === 'security') {
+                this.settingsRow(ControlCenterPage.Security, RcSymbols.SHIELD, Texts.securityFsNavSecurityTitle(this.env.isChinese),
+                  this.privacyScreen ? Texts.securityFsPrivacyOnShort(this.env.isChinese) : Texts.securityFsSystemControlShort(this.env.isChinese), this.privacyScreen)
+              } else if (key === 'keyboardShortcuts') {
+                this.settingsRow(ControlCenterPage.KeyboardShortcuts, RcSymbols.KEYBOARD,
+                  this.env.isChinese ? '自定义键盘快捷键' : 'Keyboard Shortcuts',
+                  this.morphOrder.length + (this.env.isChinese ? ' 键' : ' keys'))
+              } else if (key === 'touchFeedback') {
+                this.settingsRow(ControlCenterPage.TouchFeedback, RcSymbols.TOUCHPAD, Texts.feedbackSecTouchFeedback(this.env.isChinese),
+                  this.isFeedbackPrefsDefault() ? (this.env.isChinese ? '默认' : 'Default') : (this.env.isChinese ? '已自定义' : 'Custom'))
+              } else if (key === 'guide') {
+                this.settingsRow(ControlCenterPage.Guide, RcSymbols.HELP_CIRCLE, this.env.isChinese ? '操作指南' : 'Gesture & UI Guide',
+                  this.touchMode === TouchMode.Direct ? (this.env.isChinese ? '直触' : 'Direct') : (this.env.isChinese ? '触控板' : 'Trackpad'))
+              }
+            }, (key: string): string => key)
           }
           .width('100%')
         }
@@ -2363,7 +2307,7 @@ export struct FullscreenControlCenter {
           .backgroundColor('#17FFFFFF')
 
           Column({ space: 1 }) {
-            Text(this.strings.ccFiles)
+            Text(Texts.sessionCcFiles(this.env.isChinese))
               .fontSize(13)
               .fontWeight(FontWeight.Medium)
               .fontColor(DarkRcPalette.label)
@@ -2392,7 +2336,7 @@ export struct FullscreenControlCenter {
           .border({ width: 0.5, color: '#1FFFFFFF' })
           .justifyContent(FlexAlign.Center)
           .alignItems(VerticalAlign.Center)
-          .accessibilityText(this.strings.fileOpenFolder)
+          .accessibilityText(Texts.filesFileOpenDir(this.env.isChinese))
           .onClick(() => {
             this.onHaptic();
             this.onOpenRemoteFileFolder();
@@ -2404,17 +2348,17 @@ export struct FullscreenControlCenter {
             Text('↑')
               .fontSize(11.5)
               .fontWeight(FontWeight.Bold)
-              .fontColor(PILL_ACTIVE_INK)
-            Text(this.strings.isEn ? 'Send' : '发文件')
+              .fontColor(MobileUiTokens.capsuleToggleActiveInk)
+            Text(!this.env.isChinese ? 'Send' : '发文件')
               .fontSize(11.5)
               .fontWeight(FontWeight.Medium)
-              .fontColor(PILL_ACTIVE_INK)
+              .fontColor(MobileUiTokens.capsuleToggleActiveInk)
               .maxLines(1)
           }
           .height(30)
           .padding({ left: 11, right: 11 })
           .borderRadius(RcRadii.pill)
-          .backgroundColor(PILL_ACTIVE_BG)
+          .backgroundColor(MobileUiTokens.capsuleToggleActiveFill)
           .alignItems(VerticalAlign.Center)
           .onClick(() => {
             this.onHaptic();
@@ -2459,6 +2403,12 @@ export struct FullscreenControlCenter {
               }
               .layoutWeight(48)
               .alignItems(HorizontalAlign.Start)
+              .onAreaChange((_oldArea: Area, newArea: Area) => {
+                const h: number = typeof newArea.height === 'number' ? newArea.height : 0;
+                if (h > 0 && Math.abs(h - this.dualLeftHeight) > 0.5) {
+                  this.dualLeftHeight = h;
+                }
+              })
 
               Column() {
                 this.buildRightColumnContent()
@@ -2496,10 +2446,10 @@ export struct FullscreenControlCenter {
   private buildFileTransferPage(): void {
     Column({ space: 10 }) {
       CcSubHeader({
-        title: this.strings.ccFiles,
-        backLabel: this.strings.back,
-        secondaryActionText: this.strings.fileOpenFolder,
-        actionText: this.strings.isEn ? '↑ Send File' : '↑ 发送文件',
+        title: Texts.sessionCcFiles(this.env.isChinese),
+        backLabel: Texts.commonBack(this.env.isChinese),
+        secondaryActionText: Texts.filesFileOpenDir(this.env.isChinese),
+        actionText: !this.env.isChinese ? '↑ Send File' : '↑ 发送文件',
         onBack: () => {
           this.onPageChange(ControlCenterPage.Root);
         },
@@ -2520,13 +2470,13 @@ export struct FullscreenControlCenter {
         }) {
           Column({ space: 8 }) {
             Row({ space: 6 }) {
-              Text(this.strings.isEn ? 'Transfer Queue' : '传输任务')
+              Text(!this.env.isChinese ? 'Transfer Queue' : '传输任务')
                 .fontSize(12)
                 .fontWeight(FontWeight.Medium)
                 .fontColor('#CCFFFFFF')
                 .maxLines(1)
               Blank()
-              Text(this.strings.isEn ? 'Saved to Download/RemoteControl/' : '接收目录：Download/RemoteControl/')
+              Text(!this.env.isChinese ? 'Saved to Download/RemoteControl/' : '接收目录：Download/RemoteControl/')
                 .fontSize(10.5)
                 .fontColor(DarkRcPalette.label3)
                 .maxLines(1)
@@ -2538,10 +2488,10 @@ export struct FullscreenControlCenter {
               Column({ space: 8 }) {
                 if (this.fileTransfers.length === 0) {
                   Column({ space: 6 }) {
-                    Text(this.strings.isEn ? 'No active transfers' : '当前没有传输任务')
+                    Text(!this.env.isChinese ? 'No active transfers' : '当前没有传输任务')
                       .fontSize(12.5)
                       .fontColor(DarkRcPalette.label2)
-                    Text(this.strings.isEn ? 'Tap "Send File" to pick files from this device' : '点击右上角「发送文件」从本机选择文件发送')
+                    Text(!this.env.isChinese ? 'Tap "Send File" to pick files from this device' : '点击右上角「发送文件」从本机选择文件发送')
                       .fontSize(11)
                       .fontColor(DarkRcPalette.label3)
                   }
@@ -2584,10 +2534,10 @@ export struct FullscreenControlCenter {
                           text: isTransferActive(this.liveTransferJob(job.jobId, job).phase)
                             ? `${transferProgressPercent(this.liveTransferJob(job.jobId, job))}%`
                             : (this.liveTransferJob(job.jobId, job).phase === 'Completed'
-                              ? (this.strings.isEn ? 'Done' : '已完成')
+                              ? (!this.env.isChinese ? 'Done' : '已完成')
                               : (this.liveTransferJob(job.jobId, job).phase === 'Failed'
-                                ? (this.strings.isEn ? 'Failed' : '失败')
-                                : (this.strings.isEn ? 'Canceled' : '已取消'))),
+                                ? (!this.env.isChinese ? 'Failed' : '失败')
+                                : (!this.env.isChinese ? 'Canceled' : '已取消'))),
                           tone: this.liveTransferJob(job.jobId, job).phase === 'Completed'
                             ? 'online'
                             : (this.liveTransferJob(job.jobId, job).phase === 'Failed' ? 'danger' : 'neutral'),
@@ -2598,7 +2548,7 @@ export struct FullscreenControlCenter {
 
                         if (this.liveTransferJob(job.jobId, job).canCancel) {
                           LiquidRowPillButton({
-                            text: this.strings.cancel,
+                            text: Texts.commonCancel(this.env.isChinese),
                             pillStyle: PillButtonStyle.Danger,
                             darkOverlay: true,
                             onAction: () => this.onCancelFileTransfer(job.jobId),
@@ -2608,7 +2558,7 @@ export struct FullscreenControlCenter {
 
                         if (this.liveTransferJob(job.jobId, job).canRetry) {
                           LiquidRowPillButton({
-                            text: this.strings.retry,
+                            text: Texts.commonRetry(this.env.isChinese),
                             pillStyle: PillButtonStyle.Secondary,
                             darkOverlay: true,
                             onAction: () => this.onRetryFileTransfer(job.jobId),
@@ -2618,7 +2568,7 @@ export struct FullscreenControlCenter {
 
                         if (this.liveTransferJob(job.jobId, job).phase === 'Completed') {
                           LiquidRowPillButton({
-                            text: this.strings.fileOpenFolder,
+                            text: Texts.filesFileOpenDir(this.env.isChinese),
                             pillStyle: PillButtonStyle.Secondary,
                             darkOverlay: true,
                             onAction: () => {
@@ -2637,7 +2587,7 @@ export struct FullscreenControlCenter {
                           CcCircleCloseButton({
                             btnSize: 24,
                             iconSize: 10,
-                            accessibilityLabel: this.strings.isEn ? 'Dismiss transfer' : '清除此条记录',
+                            accessibilityLabel: !this.env.isChinese ? 'Dismiss transfer' : '清除此条记录',
                             onTap: () => this.onDismissFileTransfer(job.jobId),
                             onHaptic: () => this.onHaptic(),
                           })
@@ -2698,13 +2648,13 @@ export struct FullscreenControlCenter {
       strokeWidth: 0.75,
     }) {
       Column({ space: 8 }) {
-        CcSectionLabel({ text: this.strings.fsAllDisplays })
+        CcSectionLabel({ text: Texts.displayFsAllDisplays(this.env.isChinese) })
 
         ForEach(this.monitors.slice(), (mon: MonitorInfo, idx: number) => {
           Row({ space: 8 }) {
             Column({ space: 2 }) {
               Row({ space: 6 }) {
-                Text(this.strings.monitorTitleAt(this.monitors, idx))
+                Text(monitorTitleAt(this.env.isChinese, this.monitors, idx))
                   .fontSize(13)
                   .fontWeight(FontWeight.Medium)
                   .fontColor(DarkRcPalette.label)
@@ -2713,7 +2663,7 @@ export struct FullscreenControlCenter {
 
                 if (mon.index === this.currentMonitorIndex) {
                   StatusBadge({
-                    text: this.strings.fsCurrentBadge,
+                    text: Texts.displayFsCurrentBadge(this.env.isChinese),
                     tone: 'online',
                     compact: true,
                     showDot: false,
@@ -2721,9 +2671,9 @@ export struct FullscreenControlCenter {
                   })
                 }
 
-                if (this.strings.monitorKind(mon.kind).length > 0) {
+                if (monitorKind(this.env.isChinese, mon.kind).length > 0) {
                   StatusBadge({
-                    text: this.strings.monitorKind(mon.kind),
+                    text: monitorKind(this.env.isChinese, mon.kind),
                     tone: 'neutral',
                     compact: true,
                     showDot: false,
@@ -2743,7 +2693,7 @@ export struct FullscreenControlCenter {
 
             if (mon.index !== this.currentMonitorIndex) {
               LiquidRowPillButton({
-                text: this.strings.fsSwitch,
+                text: Texts.displayFsSwitch(this.env.isChinese),
                 pillStyle: PillButtonStyle.Primary,
                 darkOverlay: true,
                 onAction: () => this.onSelectMonitor(mon.index),
@@ -2753,7 +2703,7 @@ export struct FullscreenControlCenter {
 
             if (mon.isVirtual && mon.kind !== VDISP_KIND_PERSISTENT) {
               LiquidRowPillButton({
-                text: this.strings.fsRemove,
+                text: Texts.displayFsRemove(this.env.isChinese),
                 pillStyle: PillButtonStyle.Danger,
                 darkOverlay: true,
                 onAction: () => this.onCloseVirtualDisplay(mon.slot),
@@ -2800,9 +2750,9 @@ export struct FullscreenControlCenter {
             onHaptic: () => this.onHaptic(),
           })
         } else {
-          CcSectionLabel({ text: this.strings.isEn ? 'Display Scaling' : '当前屏缩放' })
+          CcSectionLabel({ text: !this.env.isChinese ? 'Display Scaling' : '当前屏缩放' })
           Text(
-            this.strings.isEn
+            !this.env.isChinese
               ? 'DPI scaling controls appear when the host reports supported scale steps.'
               : '主机上报缩放档位后可在此实时调节显示器 DPI。',
           )
@@ -2818,10 +2768,10 @@ export struct FullscreenControlCenter {
           Row({ space: 8 }) {
             Text(
               this.vdriverStatus === VDRIVER_INSTALLING
-                ? this.strings.vdInstallingDriver
+                ? Texts.displayVdInstallingDriver(this.env.isChinese)
                 : (this.vdriverStatus === VDRIVER_FAILED
-                  ? this.strings.vdDriverFailed
-                  : this.strings.vdNoDriverTitle),
+                  ? Texts.displayVdDriverFailed(this.env.isChinese)
+                  : Texts.displayVdNoDriverTitle(this.env.isChinese)),
             )
               .fontSize(12)
               .fontColor(DarkRcPalette.label2)
@@ -2829,7 +2779,7 @@ export struct FullscreenControlCenter {
 
             if (this.vdriverStatus !== VDRIVER_INSTALLING) {
               LiquidRowPillButton({
-                text: this.strings.vdInstallDriverBtn,
+                text: Texts.displayVdInstallDriverBtn(this.env.isChinese),
                 pillStyle: PillButtonStyle.Primary,
                 darkOverlay: true,
                 onAction: () => this.onInstallVirtualDriver(),
@@ -2848,67 +2798,28 @@ export struct FullscreenControlCenter {
   }
 
   @Builder
-  private buildDisplayPage(): void {
-    Column({ space: 10 }) {
-      CcSubHeader({
-        title: this.hostMac ? this.strings.fsNavDisplayTitleMac : this.strings.fsNavDisplayTitle,
-        backLabel: this.strings.back,
-        actionText: (!this.hostMac || this.vdriverStatus === VDRIVER_INSTALLED)
-          ? (this.strings.isEn
-            ? `+ Virtual (${this.virtualDisplayCount}/${MAX_VIRTUAL_DISPLAYS})`
-            : `＋ 新建虚拟屏 (${this.virtualDisplayCount}/${MAX_VIRTUAL_DISPLAYS})`)
-          : '',
-        actionEnabled: this.canCreateVirtualDisplay,
-        onBack: () => {
-          this.onPageChange(ControlCenterPage.Root);
-        },
-        onClose: () => this.onDismiss(),
-        onAction: () => {
-          if (this.canCreateVirtualDisplay) {
-            this.onDismiss();
-            this.onOpenCreateDisplay();
-          }
-        },
-        onHaptic: () => this.onHaptic(),
-      })
-
-      Scroll() {
-        if (this.isDualColumn) {
-          Row({ space: 12 }) {
-            Column() {
-              this.buildDisplayLeftCard()
-            }
-            .layoutWeight(54)
-            .alignItems(HorizontalAlign.Start)
-
-            Column() {
-              this.buildDisplayRightCard()
-            }
-            .layoutWeight(46)
-            .alignItems(HorizontalAlign.Start)
-          }
-          .width('100%')
-          .alignItems(VerticalAlign.Top)
-          .padding({ bottom: 4 })
-        } else {
-          Column({ space: 10 }) {
-            this.buildDisplayLeftCard()
-            if ((this.activeMonitor !== null && this.activeMonitor.dpiSteps.length > 0) ||
-              (!this.hostMac && this.vdriverStatus !== VDRIVER_INSTALLED)) {
-              this.buildDisplayRightCard()
-            }
-          }
-          .width('100%')
-          .padding({ bottom: 8 })
+  private displayHeader(): void {
+    CcSubHeader({
+      title: this.hostMac ? Texts.displayFsNavDisplayTitleMac(this.env.isChinese) : Texts.displayFsNavDisplayTitle(this.env.isChinese),
+      backLabel: Texts.commonBack(this.env.isChinese),
+      actionText: (!this.hostMac || this.vdriverStatus === VDRIVER_INSTALLED)
+        ? (!this.env.isChinese
+          ? `+ Virtual (${this.virtualDisplayCount}/${MAX_VIRTUAL_DISPLAYS})`
+          : `＋ 新建虚拟屏 (${this.virtualDisplayCount}/${MAX_VIRTUAL_DISPLAYS})`)
+        : '',
+      actionEnabled: this.canCreateVirtualDisplay,
+      onBack: () => {
+        this.onPageChange(ControlCenterPage.Root);
+      },
+      onClose: () => this.onDismiss(),
+      onAction: () => {
+        if (this.canCreateVirtualDisplay) {
+          this.onDismiss();
+          this.onOpenCreateDisplay();
         }
-      }
-      .scrollBar(BarState.Off)
-      .align(Alignment.Top)
-      .layoutWeight(this.isDualColumn ? 1 : 0)
-      .constraintSize(this.isDualColumn ? undefined : { maxHeight: Math.max(120, this.sheetMaxHeight - 76) })
-    }
-    .width('100%')
-    .height(this.isDualColumn ? '100%' : 'auto')
+      },
+      onHaptic: () => this.onHaptic(),
+    })
   }
 
   @Builder
@@ -2918,11 +2829,11 @@ export struct FullscreenControlCenter {
       strokeWidth: 0.75,
     }) {
       Column({ space: 8 }) {
-        CcSectionLabel({ text: this.strings.fsResolution })
+        CcSectionLabel({ text: Texts.sessionFsResolution(this.env.isChinese) })
         CcSegmentedBar({
           options: [
-            { key: '0', label: this.strings.fsAuto },
-            { key: '1', label: this.strings.fsNative },
+            { key: '0', label: Texts.sessionFsAuto(this.env.isChinese) },
+            { key: '1', label: Texts.sessionFsNative(this.env.isChinese) },
             { key: '1440', label: '1440p' },
             { key: '1080', label: '1080p' },
             { key: '720', label: '720p' },
@@ -2932,10 +2843,10 @@ export struct FullscreenControlCenter {
           onHaptic: () => this.onHaptic(),
         })
 
-        CcSectionLabel({ text: this.strings.fsFps })
+        CcSectionLabel({ text: Texts.sessionFsFps(this.env.isChinese) })
         CcSegmentedBar({
           options: [
-            { key: '0', label: this.strings.fsAuto },
+            { key: '0', label: Texts.sessionFsAuto(this.env.isChinese) },
             { key: '30', label: '30' },
             { key: '60', label: '60' },
             { key: '90', label: '90' },
@@ -2947,10 +2858,10 @@ export struct FullscreenControlCenter {
           onHaptic: () => this.onHaptic(),
         })
 
-        CcSectionLabel({ text: this.strings.fsBitrateLimit })
+        CcSectionLabel({ text: Texts.sessionFsBitrateLimit(this.env.isChinese) })
         CcSegmentedBar({
           options: [
-            { key: '0', label: this.strings.fsAuto },
+            { key: '0', label: Texts.sessionFsAuto(this.env.isChinese) },
             { key: '2', label: '2M' },
             { key: '5', label: '5M' },
             { key: '10', label: '10M' },
@@ -2963,11 +2874,11 @@ export struct FullscreenControlCenter {
           onHaptic: () => this.onHaptic(),
         })
 
-        CcSectionLabel({ text: this.strings.isEn ? 'Chroma (YUV)' : '色度采样' })
+        CcSectionLabel({ text: !this.env.isChinese ? 'Chroma (YUV)' : '色度采样' })
         CcSegmentedBar({
           options: [
-            { key: '0', label: this.strings.isEn ? '4:2:0 · Save Bandwidth' : '4:2:0 · 省流量' },
-            { key: '1', label: this.strings.isEn ? '4:4:4 · Sharp Text' : '4:4:4 · 锐利文字' },
+            { key: '0', label: !this.env.isChinese ? '4:2:0 · Save Bandwidth' : '4:2:0 · 省流量' },
+            { key: '1', label: !this.env.isChinese ? '4:4:4 · Sharp Text' : '4:4:4 · 锐利文字' },
           ],
           selectedKey: this.localYuv444 ? '1' : '0',
           onSelect: (k: string) => {
@@ -2991,7 +2902,7 @@ export struct FullscreenControlCenter {
     }) {
       Column({ space: 8 }) {
         Row({ space: 6 }) {
-          Text(this.strings.isEn ? 'Connection & HUD' : '连接与状态浮层')
+          Text(!this.env.isChinese ? 'Connection & HUD' : '连接与状态浮层')
             .fontSize(11.5)
             .fontWeight(FontWeight.Medium)
             .fontColor(DarkRcPalette.label2)
@@ -3010,8 +2921,8 @@ export struct FullscreenControlCenter {
 
         if (this.hasOwnRelay) {
           CcToggleRow({
-            title: this.strings.fsRelayOnlyTitle,
-            subtitle: `${this.strings.fsRelayOnlySub} · ${this.strings.isEn ? `Now: ${this.liveRouteLabel()}` : `当前：${this.liveRouteLabel()}`}`,
+            title: Texts.sessionFsRelayOnlyTitle(this.env.isChinese),
+            subtitle: `${Texts.sessionFsRelayOnlySub(this.env.isChinese)} · ${!this.env.isChinese ? `Now: ${this.liveRouteLabel()}` : `当前：${this.liveRouteLabel()}`}`,
             checked: this.quality.relayOnly,
             onCheckedChange: (next: boolean) => this.onSetRelayOnly(next),
             onHaptic: () => this.onHaptic(),
@@ -3020,8 +2931,8 @@ export struct FullscreenControlCenter {
         }
 
         CcToggleRow({
-          title: this.strings.fsShowStatsHudTitle,
-          subtitle: this.strings.isEn
+          title: Texts.sessionFsShowStatsHudTitle(this.env.isChinese),
+          subtitle: !this.env.isChinese
             ? 'Live fps, latency, bitrate & route overlay'
             : '实时显示 fps、延迟、码率与传输路径',
           checked: this.quality.showStatsHud,
@@ -3031,7 +2942,7 @@ export struct FullscreenControlCenter {
 
         Column({ space: 3 }) {
           Text(
-            this.strings.isEn
+            !this.env.isChinese
               ? `Stream: ${this.activeMonitor !== null ? `${this.activeMonitor.width}×${this.activeMonitor.height}` : '—'} · ${this.stats.fps} fps · ${this.streamBitrateLabel}\nDecode: Auto hardware fallback`
               : `当前流：${this.activeMonitor !== null ? `${this.activeMonitor.width}×${this.activeMonitor.height}` : '—'} · ${this.stats.fps} fps · ${this.streamBitrateLabel}\n解码：硬件自动降级（不支持手动切换）`,
           )
@@ -3053,7 +2964,9 @@ export struct FullscreenControlCenter {
 
   @Builder
   private buildSubpageLeftCard(): void {
-    if (this.page === ControlCenterPage.Quality) {
+    if (this.page === ControlCenterPage.Display) {
+      this.buildDisplayLeftCard()
+    } else if (this.page === ControlCenterPage.Quality) {
       this.buildQualityLeftCard()
     } else if (this.page === ControlCenterPage.Audio) {
       this.buildAudioLeftCard()
@@ -3066,7 +2979,9 @@ export struct FullscreenControlCenter {
 
   @Builder
   private buildSubpageRightCard(): void {
-    if (this.page === ControlCenterPage.Quality) {
+    if (this.page === ControlCenterPage.Display) {
+      this.buildDisplayRightCard()
+    } else if (this.page === ControlCenterPage.Quality) {
       this.buildQualityRightCard()
     } else if (this.page === ControlCenterPage.Audio) {
       this.buildAudioRightCard()
@@ -3080,9 +2995,12 @@ export struct FullscreenControlCenter {
   @Builder
   private buildSubpage(title: string, leftWeight: number): void {
     Column({ space: 10 }) {
-      CcSubHeader({
+      if (this.page === ControlCenterPage.Display) {
+        this.displayHeader()
+      } else {
+        CcSubHeader({
         title: title,
-        backLabel: this.strings.back,
+        backLabel: Texts.commonBack(this.env.isChinese),
         onBack: () => {
           this.onPageChange(ControlCenterPage.Root);
         },
@@ -3090,6 +3008,7 @@ export struct FullscreenControlCenter {
         onHaptic: () => this.onHaptic(),
       })
 
+      }
       Scroll() {
         if (this.isDualColumn) {
           Row({ space: 12 }) {
@@ -3111,7 +3030,8 @@ export struct FullscreenControlCenter {
         } else {
           Column({ space: 10 }) {
             this.buildSubpageLeftCard()
-            this.buildSubpageRightCard()
+            if (this.page !== ControlCenterPage.Display || (this.activeMonitor !== null && this.activeMonitor.dpiSteps.length > 0) ||
+              (!this.hostMac && this.vdriverStatus !== VDRIVER_INSTALLED)) { this.buildSubpageRightCard() }
           }
           .width('100%')
           .padding({ bottom: 8 })
@@ -3134,13 +3054,13 @@ export struct FullscreenControlCenter {
     }) {
       Column({ space: 8 }) {
         Row({ space: 6 }) {
-          Text(this.strings.fsAudioCodec)
+          Text(Texts.audioFsAudioCodec(this.env.isChinese))
             .fontSize(12)
             .fontWeight(FontWeight.Medium)
             .fontColor('#CCFFFFFF')
             .maxLines(1)
           Blank()
-          Text(this.audio.lossless ? this.strings.fsAudioLosslessShort : 'Opus')
+          Text(this.audio.lossless ? Texts.audioFsAudioLosslessShort(this.env.isChinese) : 'Opus')
             .fontSize(11)
             .fontWeight(FontWeight.Medium)
             .fontColor(DarkRcPalette.label2)
@@ -3152,8 +3072,8 @@ export struct FullscreenControlCenter {
 
         CcSegmentedBar({
           options: [
-            { key: 'opus', label: this.strings.fsAudioStd },
-            { key: 'pcm', label: this.strings.fsAudioLosslessShort },
+            { key: 'opus', label: Texts.audioFsAudioStd(this.env.isChinese) },
+            { key: 'pcm', label: Texts.audioFsAudioLosslessShort(this.env.isChinese) },
           ],
           selectedKey: this.audio.lossless ? 'pcm' : 'opus',
           onSelect: (k: string) => this.onSetAudioOptions(this.audio.channels, k === 'pcm'),
@@ -3162,10 +3082,10 @@ export struct FullscreenControlCenter {
 
         Text(
           this.audio.lossless
-            ? (this.strings.isEn
+            ? (!this.env.isChinese
               ? 'Lossless PCM: zero compression loss for LAN listening and media; higher bandwidth.'
               : '无损 24-bit PCM：零压缩损耗，适合局域网监听与影音，带宽占用较高。')
-            : (this.strings.isEn
+            : (!this.env.isChinese
               ? 'Standard Opus 48 kHz: ultra-low latency and bandwidth, stays stable on weak networks.'
               : '标准 Opus 48 kHz：极低延迟与低带宽占用，弱网下依然稳定清晰。'),
         )
@@ -3188,13 +3108,13 @@ export struct FullscreenControlCenter {
     }) {
       Column({ space: 8 }) {
         Row({ space: 6 }) {
-          Text(this.strings.fsAudioChannel)
+          Text(Texts.audioFsAudioChannel(this.env.isChinese))
             .fontSize(12)
             .fontWeight(FontWeight.Medium)
             .fontColor('#CCFFFFFF')
             .maxLines(1)
           Blank()
-          Text(this.audio.channels === 1 ? this.strings.fsMono : this.strings.fsStereo)
+          Text(this.audio.channels === 1 ? Texts.audioFsMono(this.env.isChinese) : Texts.audioFsStereo(this.env.isChinese))
             .fontSize(11)
             .fontWeight(FontWeight.Medium)
             .fontColor(DarkRcPalette.label2)
@@ -3206,8 +3126,8 @@ export struct FullscreenControlCenter {
 
         CcSegmentedBar({
           options: [
-            { key: '2', label: this.strings.fsStereo },
-            { key: '1', label: this.strings.fsMono },
+            { key: '2', label: Texts.audioFsStereo(this.env.isChinese) },
+            { key: '1', label: Texts.audioFsMono(this.env.isChinese) },
           ],
           selectedKey: `${this.audio.channels === 1 ? 1 : 2}`,
           onSelect: (k: string) => this.onSetAudioOptions(Number(k), this.audio.lossless),
@@ -3216,7 +3136,7 @@ export struct FullscreenControlCenter {
 
         Row({ space: 10 }) {
           Column({ space: 2 }) {
-            Text(this.strings.isEn ? 'Sample Rate (Auto)' : '当前采样率（系统自动协商）')
+            Text(!this.env.isChinese ? 'Sample Rate (Auto)' : '当前采样率（系统自动协商）')
               .fontSize(12)
               .fontWeight(FontWeight.Medium)
               .fontColor(DarkRcPalette.label)
@@ -3224,7 +3144,7 @@ export struct FullscreenControlCenter {
               .textOverflow({ overflow: TextOverflow.Ellipsis })
 
             Text(
-              this.strings.isEn
+              !this.env.isChinese
                 ? 'Matched to native audio output'
                 : '由本机原生音频输出采样率决定',
             )
@@ -3261,8 +3181,8 @@ export struct FullscreenControlCenter {
     }) {
       Column({ space: 8 }) {
         CcToggleRow({
-          title: this.strings.fsShowGamepad,
-          subtitle: this.strings.fsShowGamepadSub,
+          title: Texts.gamepadFsShowGamepad(this.env.isChinese),
+          subtitle: Texts.gamepadFsShowGamepadSub(this.env.isChinese),
           checked: this.virtualGamepadOpen,
           onCheckedChange: (next: boolean) => this.onSetVirtualGamepadOpen(next),
           onHaptic: () => this.onHaptic(),
@@ -3271,10 +3191,10 @@ export struct FullscreenControlCenter {
         HairlineDivider({ darkOverlay: true })
 
         CcToggleRow({
-          title: this.strings.isEn ? 'Lock Touch (No Mouse)' : '防误触锁定（屏蔽鼠标）',
+          title: !this.env.isChinese ? 'Lock Touch (No Mouse)' : '防误触锁定（屏蔽鼠标）',
           subtitle: this.gamepadLayout.pureGamepadMode
-            ? (this.strings.isEn ? 'Locked on in Pure Gamepad mode' : '纯手柄模式下强制开启')
-            : (this.strings.isEn ? 'Block stray touches outside buttons' : '开启后空白区域不再触发鼠标点击'),
+            ? (!this.env.isChinese ? 'Locked on in Pure Gamepad mode' : '纯手柄模式下强制开启')
+            : (!this.env.isChinese ? 'Block stray touches outside buttons' : '开启后空白区域不再触发鼠标点击'),
           checked: this.gamepadLayout.effectiveLockTouch,
           isEnabled: !this.gamepadLayout.pureGamepadMode,
           onCheckedChange: (next: boolean) => {
@@ -3286,8 +3206,8 @@ export struct FullscreenControlCenter {
         HairlineDivider({ darkOverlay: true })
 
         CcToggleRow({
-          title: this.strings.isEn ? 'Pure Gamepad (Black Screen)' : '纯手柄模式（黑屏省电）',
-          subtitle: this.strings.isEn
+          title: !this.env.isChinese ? 'Pure Gamepad (Black Screen)' : '纯手柄模式（黑屏省电）',
+          subtitle: !this.env.isChinese
             ? 'OLED black background, controls only'
             : '隐藏视频画面，仅将手机作为纯无线手柄',
           checked: this.gamepadLayout.pureGamepadMode,
@@ -3304,11 +3224,11 @@ export struct FullscreenControlCenter {
 
         Row({ space: 8 }) {
           Column({ space: 2 }) {
-            Text(this.strings.fsEditGamepadLayout)
+            Text(Texts.gamepadFsEditGamepadLayout(this.env.isChinese))
               .fontSize(13)
               .fontWeight(FontWeight.Medium)
               .fontColor(DarkRcPalette.label)
-            Text(this.strings.fsEditGamepadLayoutHint)
+            Text(Texts.gamepadFsEditGamepadLayoutHint(this.env.isChinese))
               .fontSize(11)
               .fontColor(DarkRcPalette.label2)
               .maxLines(2)
@@ -3317,7 +3237,7 @@ export struct FullscreenControlCenter {
           .alignItems(HorizontalAlign.Start)
 
           LiquidRowPillButton({
-            text: this.strings.isEn ? 'Edit' : '调整',
+            text: !this.env.isChinese ? 'Edit' : '调整',
             pillStyle: PillButtonStyle.Primary,
             darkOverlay: true,
             onAction: () => {
@@ -3344,7 +3264,7 @@ export struct FullscreenControlCenter {
     }) {
       Column({ space: 8 }) {
         CcSliderRow({
-          label: this.strings.fsGpOpacity,
+          label: Texts.gamepadFsGpOpacity(this.env.isChinese),
           valueText: `${Math.round(clampVal(1 - this.gamepadLayout.alpha, 0, 1) * 100)}%`,
           value: Math.round(clampVal(1 - this.gamepadLayout.alpha, 0, 1) * 100),
           minVal: 0,
@@ -3354,9 +3274,9 @@ export struct FullscreenControlCenter {
         })
 
         CcSliderRow({
-          label: this.strings.fsGpGameRumble,
+          label: Texts.gamepadFsGpGameRumble(this.env.isChinese),
           valueText: Math.round(clampVal(this.gamepadLayout.rumbleStrength, 0, 1) * 100) === 0
-            ? (this.strings.isEn ? 'Off' : '关')
+            ? (!this.env.isChinese ? 'Off' : '关')
             : `${Math.round(clampVal(this.gamepadLayout.rumbleStrength, 0, 1) * 100)}%`,
           value: Math.round(clampVal(this.gamepadLayout.rumbleStrength, 0, 1) * 100),
           minVal: 0,
@@ -3381,13 +3301,13 @@ export struct FullscreenControlCenter {
           },
         })
 
-        CcSectionLabel({ text: this.strings.fsGpButtonHaptic })
+        CcSectionLabel({ text: Texts.gamepadFsGpButtonHaptic(this.env.isChinese) })
         CcSegmentedBar({
           options: [
-            { key: HapticLevel.OFF, label: this.strings.isEn ? 'Off' : '关' },
-            { key: HapticLevel.LIGHT, label: this.strings.isEn ? 'Light' : '轻' },
-            { key: HapticLevel.MEDIUM, label: this.strings.isEn ? 'Med' : '中' },
-            { key: HapticLevel.STRONG, label: this.strings.isEn ? 'Strong' : '强' },
+            { key: HapticLevel.OFF, label: !this.env.isChinese ? 'Off' : '关' },
+            { key: HapticLevel.LIGHT, label: !this.env.isChinese ? 'Light' : '轻' },
+            { key: HapticLevel.MEDIUM, label: !this.env.isChinese ? 'Med' : '中' },
+            { key: HapticLevel.STRONG, label: !this.env.isChinese ? 'Strong' : '强' },
           ],
           selectedKey: this.gamepadLayout.controls.values().next().value?.hapticLevel ?? HapticLevel.MEDIUM,
           onSelect: (k: string) => {
@@ -3406,20 +3326,20 @@ export struct FullscreenControlCenter {
           HairlineDivider({ darkOverlay: true })
           Row({ space: 8 }) {
             Column({ space: 2 }) {
-              Text(this.strings.fsGpDriverTitle)
+              Text(Texts.gamepadFsGpDriverTitle(this.env.isChinese))
                 .fontSize(13)
                 .fontWeight(FontWeight.Medium)
                 .fontColor(DarkRcPalette.label)
               Text(
                 this.gamepadDriverStatus === GDRIVER_INSTALLED
-                  ? this.strings.fsGpDriverReadySub
+                  ? Texts.gamepadFsGpDriverReadySub(this.env.isChinese)
                   : (this.gamepadDriverStatus === GDRIVER_INSTALLING
-                    ? this.strings.fsGpDriverInstallingSub
+                    ? Texts.gamepadFsGpDriverInstallingSub(this.env.isChinese)
                     : (this.gamepadDriverStatus === GDRIVER_FAILED
-                      ? (this.gamepadDriverError.length > 0 ? this.gamepadDriverError : this.strings.fsGpDriverFailedSub)
+                      ? (this.gamepadDriverError.length > 0 ? this.gamepadDriverError : Texts.gamepadFsGpDriverFailedSub(this.env.isChinese))
                       : (this.gamepadDriverStatus === GDRIVER_NOT_INSTALLED
-                        ? this.strings.fsGpDriverMissingSub
-                        : this.strings.fsGpDriverUnknownSub))),
+                        ? Texts.gamepadFsGpDriverMissingSub(this.env.isChinese)
+                        : Texts.gamepadFsGpDriverUnknownSub(this.env.isChinese)))),
               )
                 .fontSize(11)
                 .fontColor(this.gamepadDriverStatus === GDRIVER_FAILED ? CC_DANGER : DarkRcPalette.label2)
@@ -3430,7 +3350,7 @@ export struct FullscreenControlCenter {
 
             if (this.gamepadDriverStatus === GDRIVER_INSTALLED) {
               StatusBadge({
-                text: this.strings.fsGpDriverReadyBadge,
+                text: Texts.gamepadFsGpDriverReadyBadge(this.env.isChinese),
                 tone: 'online',
                 compact: true,
                 showDot: false,
@@ -3438,7 +3358,7 @@ export struct FullscreenControlCenter {
               })
             } else if (this.gamepadDriverStatus === GDRIVER_NOT_INSTALLED) {
               LiquidRowPillButton({
-                text: this.strings.btnInstallGamepadDriver,
+                text: Texts.gamepadBtnInstallGamepadDriver(this.env.isChinese),
                 pillStyle: PillButtonStyle.Primary,
                 darkOverlay: true,
                 onAction: () => this.onInstallGamepadDriver(),
@@ -3459,7 +3379,7 @@ export struct FullscreenControlCenter {
               .alignItems(VerticalAlign.Center)
             } else if (this.gamepadDriverStatus === GDRIVER_FAILED) {
               LiquidRowPillButton({
-                text: this.strings.retry,
+                text: Texts.commonRetry(this.env.isChinese),
                 pillStyle: PillButtonStyle.Danger,
                 darkOverlay: true,
                 onAction: () => this.onInstallGamepadDriver(),
@@ -3467,7 +3387,7 @@ export struct FullscreenControlCenter {
               })
             } else {
               StatusBadge({
-                text: this.strings.fsGpDriverOldBadge,
+                text: Texts.gamepadFsGpDriverOldBadge(this.env.isChinese),
                 tone: 'neutral',
                 compact: true,
                 showDot: false,
@@ -3493,12 +3413,12 @@ export struct FullscreenControlCenter {
     }) {
       Column({ space: 8 }) {
         CcToggleRow({
-          title: this.strings.privacyScreen,
+          title: Texts.securityPrivacyScreen(this.env.isChinese),
           subtitle: !this.privacyAllowed
-            ? this.strings.privacyNoPerm
+            ? Texts.securityPrivacyNoPerm(this.env.isChinese)
             : (this.pendingPrivacy !== null
-              ? (this.pendingPrivacy ? this.strings.privacyStarting : this.strings.privacyStopping)
-              : (this.privacyScreen ? this.strings.privacyOnDesc : this.strings.privacyOffDesc)),
+              ? (this.pendingPrivacy ? Texts.securityPrivacyStarting(this.env.isChinese) : Texts.securityPrivacyStopping(this.env.isChinese))
+              : (this.privacyScreen ? Texts.securityPrivacyOnDesc(this.env.isChinese) : Texts.securityPrivacyOffDesc(this.env.isChinese))),
           checked: this.pendingPrivacy !== null ? this.pendingPrivacy : this.privacyScreen,
           isEnabled: this.privacyAllowed && this.pendingPrivacy === null,
           onCheckedChange: (next: boolean) => this.onSetPrivacyScreen(next),
@@ -3522,7 +3442,7 @@ export struct FullscreenControlCenter {
         HairlineDivider({ darkOverlay: true })
 
         CcToggleRow({
-          title: this.strings.privacyAutoEnable,
+          title: Texts.securityPrivacyAutoEnable(this.env.isChinese),
           checked: this.vdisplayPref.autoPrivacy,
           isEnabled: this.privacyAllowed,
           onCheckedChange: (next: boolean) => this.onSetAutoPrivacy(next),
@@ -3532,17 +3452,17 @@ export struct FullscreenControlCenter {
         HairlineDivider({ darkOverlay: true })
 
         CcToggleRow({
-          title: this.strings.lockOnDisconnect,
+          title: Texts.securityLockOnDisconnect(this.env.isChinese),
           subtitle: this.privacyScreen
-            ? this.strings.fsPrivacyForcedLockSub
-            : (this.hostMac ? this.strings.fsLockOnDiscMacSub : this.strings.fsLockOnDiscNormalSub),
+            ? Texts.securityFsPrivacyForcedLockSub(this.env.isChinese)
+            : (this.hostMac ? Texts.securityFsLockOnDiscMacSub(this.env.isChinese) : Texts.securityFsLockOnDiscNormalSub(this.env.isChinese)),
           checked: this.privacyScreen || this.vdisplayPref.lockOnDisconnect,
           isEnabled: this.privacyAllowed && !this.privacyScreen,
-          lockedBadge: this.privacyScreen ? this.strings.fsPrivacyLockedBadge : '',
+          lockedBadge: this.privacyScreen ? Texts.securityFsPrivacyLockedBadge(this.env.isChinese) : '',
           onCheckedChange: (next: boolean) => this.onSetLockOnDisconnect(next),
           onDisabledTap: () => {
             if (this.privacyScreen) {
-              this.onShowToast(this.strings.fsPrivacyForcedLockSub);
+              this.onShowToast(Texts.securityFsPrivacyForcedLockSub(this.env.isChinese));
             }
           },
           onHaptic: () => this.onHaptic(),
@@ -3551,14 +3471,14 @@ export struct FullscreenControlCenter {
         if (!this.hostMac) {
           HairlineDivider({ darkOverlay: true })
           Row({ space: 6 }) {
-            Text(this.strings.privacyModeLabel)
+            Text(Texts.securityPrivacyModeLabel(this.env.isChinese))
               .fontSize(11.5)
               .fontWeight(FontWeight.Medium)
               .fontColor(DarkRcPalette.label2)
               .maxLines(1)
             Blank()
             if (this.privacyScreen) {
-              Text(this.strings.privacyModeSwitchHint)
+              Text(Texts.securityPrivacyModeSwitchHint(this.env.isChinese))
                 .fontSize(10)
                 .fontColor(DarkRcPalette.label3)
                 .maxLines(1)
@@ -3570,8 +3490,8 @@ export struct FullscreenControlCenter {
 
           CcSegmentedBar({
             options: [
-              { key: 'blackout', label: this.strings.privacyModePhysical, disabled: this.hostLinux },
-              { key: 'overlay', label: this.strings.privacyModeOverlay },
+              { key: 'blackout', label: Texts.securityPrivacyModePhysical(this.env.isChinese), disabled: this.hostLinux },
+              { key: 'overlay', label: Texts.securityPrivacyModeOverlay(this.env.isChinese) },
             ],
             selectedKey: (this.hostLinux || (this.privacyScreen ? !this.privacyPhysical : this.vdisplayPref.privacyOverlay)) ? 'overlay' : 'blackout',
             isEnabled: this.privacyAllowed && !this.privacyScreen && this.pendingPrivacy === null,
@@ -3583,7 +3503,7 @@ export struct FullscreenControlCenter {
             },
             onDisabledTap: () => {
               if (this.privacyScreen) {
-                this.onShowToast(this.strings.privacyModeSwitchHint);
+                this.onShowToast(Texts.securityPrivacyModeSwitchHint(this.env.isChinese));
               }
             },
             onHaptic: () => this.onHaptic(),
@@ -3602,19 +3522,19 @@ export struct FullscreenControlCenter {
       strokeWidth: 0.75,
     }) {
       Column({ space: 8 }) {
-        CcSectionLabel({ text: this.strings.isEn ? 'System Control' : '系统控制' })
+        CcSectionLabel({ text: !this.env.isChinese ? 'System Control' : '系统控制' })
 
         if (this.remoteLocked && this.remoteCanUnlock) {
           Row({ space: 8 }) {
-            Text(this.strings.isEn ? 'Remote host is locked' : '远端电脑已锁屏或屏保')
+            Text(!this.env.isChinese ? 'Remote host is locked' : '远端电脑已锁屏或屏保')
               .fontSize(12.5)
               .fontColor(DarkRcPalette.warnText)
               .layoutWeight(1)
 
             LiquidRowPillButton({
               text: this.canVaultUnlock
-                ? (this.strings.isEn ? 'Unlock' : '一键解锁')
-                : (this.strings.isEn ? 'Unlock' : '输入密码'),
+                ? (!this.env.isChinese ? 'Unlock' : '一键解锁')
+                : (!this.env.isChinese ? 'Unlock' : '输入密码'),
               pillStyle: PillButtonStyle.Primary,
               darkOverlay: true,
               onAction: () => {
@@ -3636,12 +3556,12 @@ export struct FullscreenControlCenter {
 
         Row({ space: 8 }) {
           Column({ space: 2 }) {
-            Text(this.hostMac ? this.strings.fsForceQuitMac : this.strings.fsSendCtrlAltDel)
+            Text(this.hostMac ? Texts.securityFsForceQuitMac(this.env.isChinese) : Texts.securityFsSendCtrlAltDel(this.env.isChinese))
               .fontSize(13)
               .fontWeight(FontWeight.Medium)
               .fontColor(DarkRcPalette.label)
             if (!this.hostMac) {
-              Text(this.strings.fsSecurityScreenHint)
+              Text(Texts.securityFsSecurityScreenHint(this.env.isChinese))
                 .fontSize(11)
                 .fontColor(DarkRcPalette.label2)
                 .maxLines(2)
@@ -3651,7 +3571,7 @@ export struct FullscreenControlCenter {
           .alignItems(HorizontalAlign.Start)
 
           LiquidRowPillButton({
-            text: this.strings.isEn ? 'Send' : '发送',
+            text: !this.env.isChinese ? 'Send' : '发送',
             pillStyle: PillButtonStyle.Secondary,
             darkOverlay: true,
             onAction: () => {
@@ -3710,15 +3630,15 @@ export struct FullscreenControlCenter {
             if (this.page === ControlCenterPage.Root) {
               this.buildRootPage()
             } else if (this.page === ControlCenterPage.Display) {
-              this.buildDisplayPage()
+              this.buildSubpage('', 54)
             } else if (this.page === ControlCenterPage.Quality) {
-              this.buildSubpage(this.strings.fsNavQualityTitle, 56)
+              this.buildSubpage(Texts.sessionFsNavQualityTitle(this.env.isChinese), 56)
             } else if (this.page === ControlCenterPage.Audio) {
-              this.buildSubpage(this.strings.fsAudioSubTitle, 50)
+              this.buildSubpage(Texts.audioFsAudioSubTitle(this.env.isChinese), 50)
             } else if (this.page === ControlCenterPage.FileTransfer) {
               this.buildFileTransferPage()
             } else if (this.page === ControlCenterPage.Gamepad) {
-              this.buildSubpage(this.strings.fsNavGamepadTitle, 52)
+              this.buildSubpage(Texts.gamepadFsNavGamepadTitle(this.env.isChinese), 52)
             } else if (this.page === ControlCenterPage.KeyboardMouse) {
               ControlCenterKbmPage({
                 isEnabled: this.virtualKbmOpen,
@@ -3755,16 +3675,18 @@ export struct FullscreenControlCenter {
                   this.onPageChange(ControlCenterPage.KeyboardMouse);
                 },
                 onSelectProfile: (id: string) => this.onSelectKbmProfile(id),
+                onCreateProfile: (name: string) => this.onCreateKbmProfile(name),
                 onDuplicateProfile: (id: string) => this.onDuplicateKbmProfile(id),
                 onRenameProfile: (id: string, name: string) => this.onRenameKbmProfile(id, name),
-                onDeleteProfile: (id: string) => this.onDeleteKbmProfile(id),
+                onDeleteProfile: (id: string): boolean => this.onDeleteKbmProfile(id),
+                onUndoDelete: (): boolean => this.onUndoDeleteKbmProfile(),
                 onResetBuiltin: (id: string) => this.onResetKbmBuiltin(id),
                 onExportShareCode: (profile: KbmProfile) => this.onExportKbmShareCode(profile),
                 onImportShareCode: (code: string): KbmImportResult => this.onImportKbmShareCode(code),
                 onHaptic: () => this.onHaptic(),
               })
             } else if (this.page === ControlCenterPage.Security) {
-              this.buildSubpage(this.strings.fsNavSecurityTitle, 54)
+              this.buildSubpage(Texts.securityFsNavSecurityTitle(this.env.isChinese), 54)
             } else if (this.page === ControlCenterPage.KeyboardShortcuts) {
               MorphShortcutCustomizerContent({
                 order: this.morphOrder,
@@ -3786,9 +3708,9 @@ export struct FullscreenControlCenter {
             } else if (this.page === ControlCenterPage.TouchFeedback) {
               Column({ space: 10 }) {
                 CcSubHeader({
-                  title: this.strings.secTouchFeedback,
-                  backLabel: this.strings.back,
-                  titleAccessoryText: this.isFeedbackPrefsDefault() ? '' : this.strings.fbResetDefault,
+                  title: Texts.feedbackSecTouchFeedback(this.env.isChinese),
+                  backLabel: Texts.commonBack(this.env.isChinese),
+                  titleAccessoryText: this.isFeedbackPrefsDefault() ? '' : Texts.feedbackFbResetDefault(this.env.isChinese),
                   onTitleAccessory: () => {
                     this.onUpdateFeedbackPrefs(new FeedbackPrefs());
                   },
@@ -3818,8 +3740,8 @@ export struct FullscreenControlCenter {
             } else if (this.page === ControlCenterPage.Guide) {
               Column({ space: 10 }) {
                 CcSubHeader({
-                  title: this.strings.isEn ? 'Gesture Guide' : '手势说明',
-                  backLabel: this.strings.back,
+                  title: !this.env.isChinese ? 'Gesture Guide' : '手势说明',
+                  backLabel: Texts.commonBack(this.env.isChinese),
                   onBack: () => {
                     this.onPageChange(ControlCenterPage.Root);
                   },

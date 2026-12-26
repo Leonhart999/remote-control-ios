@@ -1,4 +1,27 @@
+import CoreGraphics
 import Foundation
+
+enum GamepadDriver: Int {
+    case unknown = -1, missing, installing, installed, failed
+    var canInstall: Bool { self == .missing || self == .failed }
+}
+
+enum AutoImeDirective: Equatable {
+    case open(field: UInt32, x: CGFloat, y: CGFloat, openedBar: Bool)
+    case close(closeBar: Bool)
+}
+
+/// Rust generations are local to the session that created the editor.
+struct ImeEditor: Hashable {
+    let token: UInt64
+    let generation: UInt64
+
+    init?(token: UInt64, direct: Bool, transition: (UInt64, String) -> UInt64?) {
+        guard token != 0, let generation = transition(token, direct ? "open_direct" : "focus_draft") else { return nil }
+        self.token = token
+        self.generation = generation
+    }
+}
 
 /// Computer entry from the engine's `on_devices_updated` JSON.
 struct DeviceItem: Identifiable, Equatable, Decodable {
@@ -14,6 +37,7 @@ struct DeviceItem: Identifiable, Equatable, Decodable {
     var path: String
     var onLan: Bool
     var remembered: Bool
+    var unlockSettings: Bool
     var hasSelfHostedRelay: Bool
     /// "none", "in" (the computer asks to remember this device), "out" (we asked)
     var ask: String
@@ -43,7 +67,7 @@ struct DeviceItem: Identifiable, Equatable, Decodable {
 
     enum CodingKeys: String, CodingKey {
         case id, shortId = "short_id", name, form, status, rttMs = "rtt_ms", path, onLan = "on_lan"
-        case remembered, hasSelfHostedRelay = "has_self_hosted_relay", ask, error
+        case remembered, unlockSettings = "unlock_settings", hasSelfHostedRelay = "has_self_hosted_relay", ask, error
     }
 
     init(from decoder: Decoder) throws {
@@ -57,6 +81,7 @@ struct DeviceItem: Identifiable, Equatable, Decodable {
         path = try c.decodeIfPresent(String.self, forKey: .path) ?? "none"
         onLan = try c.decodeIfPresent(Bool.self, forKey: .onLan) ?? false
         remembered = try c.decodeIfPresent(Bool.self, forKey: .remembered) ?? false
+        unlockSettings = try c.decodeIfPresent(Bool.self, forKey: .unlockSettings) ?? false
         hasSelfHostedRelay = try c.decodeIfPresent(Bool.self, forKey: .hasSelfHostedRelay) ?? false
         ask = try c.decodeIfPresent(String.self, forKey: .ask) ?? "none"
         error = try c.decodeIfPresent(String.self, forKey: .error) ?? ""
@@ -303,36 +328,23 @@ struct QualityPrefs: Equatable {
     }
 }
 
-/// Global settings retain the upgrade defaults. Session edits belong only to the selected computer.
-struct StreamPreferences {
-    let defaults: UserDefaults
-    let deviceID: String?
-
-    private func key(_ name: String) -> String {
-        deviceID.map { "device.\($0).\(name)" } ?? name
+/// Only migrated scalar keys may cross the bridge. Keychain and unrelated defaults stay native.
+enum LegacyMobilePrefs {
+    static func request(_ defaults: UserDefaults) -> [String: Any] {
+        let streamKeys = ["quality_res", "quality_fps", "quality_mbps", "quality_yuv444", "relay_only"]
+        let globals = Set(streamKeys + ["touch_mode", "native_multi_touch", "fullscreen_orientation", "show_stats_hud", "clipboard_sync_enabled"])
+        var peers = Set<String>(), values: [String: Any] = [:]
+        for key in defaults.dictionaryRepresentation().keys {
+            if !globals.contains(key) {
+                let parts = key.components(separatedBy: ".")
+                guard parts.count == 3, parts[0] == "device", streamKeys.contains(parts[2]),
+                      parts[1].utf8.count == 64, parts[1].allSatisfy({ $0.isHexDigit }) else { continue }
+                peers.insert(parts[1])
+            }
+            if let value = defaults.object(forKey: key), value is NSNumber || value is String { values[key] = value }
+        }
+        return ["op": "migrate_mobile_prefs", "source": "ios", "peers": peers.sorted(), "values": ["UserDefaults": values]]
     }
-
-    private func value(_ name: String) -> NSNumber? {
-        (defaults.object(forKey: key(name)) ?? defaults.object(forKey: name)) as? NSNumber
-    }
-
-    var quality: QualityPrefs {
-        QualityPrefs(resPreset: value("quality_res")?.intValue ?? 0,
-                     fpsPreset: value("quality_fps")?.intValue ?? 0,
-                     mbpsPreset: value("quality_mbps")?.intValue ?? 0,
-                     yuv444: value("quality_yuv444")?.boolValue ?? false).sanitized()
-    }
-
-    var relayOnly: Bool { value("relay_only")?.boolValue ?? false }
-
-    func save(_ q: QualityPrefs) {
-        defaults.set(q.resPreset, forKey: key("quality_res"))
-        defaults.set(q.fpsPreset, forKey: key("quality_fps"))
-        defaults.set(q.mbpsPreset, forKey: key("quality_mbps"))
-        defaults.set(q.yuv444, forKey: key("quality_yuv444"))
-    }
-
-    func saveRelayOnly(_ on: Bool) { defaults.set(on, forKey: key("relay_only")) }
 }
 
 enum FullscreenOrientation: String, CaseIterable {

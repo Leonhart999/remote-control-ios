@@ -1,6 +1,5 @@
 package com.rc.android.input
 
-import kotlinx.coroutines.flow.StateFlow
 
 const val KBM_SCHEMA_VERSION = 2
 const val KBM_MAX_CONTROLS = 24
@@ -435,28 +434,6 @@ object KbmKeyCatalog {
     }
 }
 
-interface KbmInputSink {
-    fun sendKey(scan: Int, down: Boolean)
-    fun sendMouseButton(button: Int, down: Boolean)
-    fun sendMouseDelta(dx: Int, dy: Int)
-    fun sendWheel(delta: Int, horizontal: Boolean)
-    fun releaseAll()
-}
-
-interface KbmTimerScheduler {
-    fun scheduleOnce(key: String, delayMs: Long, action: () -> Unit)
-    fun scheduleRepeat(key: String, initialDelayMs: Long, periodMs: Long, action: () -> Unit)
-    fun cancel(key: String)
-    fun cancelAll()
-}
-
-data class KbmViewport(
-    val widthPx: Float,
-    val heightPx: Float,
-    val density: Float,
-    val isPortrait: Boolean,
-)
-
 data class KbmOverlaySnapshot(
     val pressedControlIds: Set<String> = emptySet(),
     val activeToggleIds: Set<String> = emptySet(),
@@ -470,20 +447,9 @@ data class KbmOverlaySnapshot(
     val effectiveCursorUnlocked: Boolean = false,
     val autoUnlocked: Boolean = false,
     val isAimingOrFiring: Boolean = false,
+    val holdDp: Pair<Float, Float>? = null,
+    val directDragDp: Pair<Float, Float>? = null,
 )
-
-interface KbmGestureEngine {
-    val snapshot: StateFlow<KbmOverlaySnapshot>
-    fun updateConfig(profile: KbmProfile, viewport: KbmViewport, isTesting: Boolean)
-    fun onRemoteRelativeMouse(relative: Boolean)
-    fun toggleManualCursorUnlock()
-    fun onPointerDown(pointerId: Long, xPx: Float, yPx: Float, nowMs: Long): Boolean
-    fun onPointerMove(pointerId: Long, xPx: Float, yPx: Float, nowMs: Long): Boolean
-    fun onPointerUp(pointerId: Long, xPx: Float, yPx: Float, nowMs: Long): Boolean
-    fun onPointerCancel(pointerId: Long)
-    fun onSyncActivePointers(pressedPointerIds: Set<Long>)
-    fun releaseAll(sendWireReleaseAll: Boolean = true)
-}
 
 enum class KbmImportErrorCode {
     TOO_LARGE,
@@ -499,105 +465,3 @@ sealed interface KbmImportResult {
     data class Success(val profile: KbmProfile) : KbmImportResult
     data class Error(val code: KbmImportErrorCode) : KbmImportResult
 }
-
-data class KbmStrings(
-    val isEn: Boolean,
-    val title: String,
-    val subtitle: String,
-    val back: String,
-    val showToggleTitle: String,
-    val showToggleSub: String,
-    val stateOn: String,
-    val stateOff: String,
-    val currentProfile: String,
-    val manageProfiles: String,
-    val cameraModeLabel: String,
-    val cameraFps: String,
-    val cameraMmoRmb: String,
-    val cameraPassthrough: String,
-    val sensitivityLabel: String,
-    val opacityLabel: String,
-    val editLayoutTitle: String,
-    val editLayoutHint: String,
-    val profilesTitle: String,
-    val newProfile: String,
-    val customSection: String,
-    val templatesSection: String,
-    val emptyCustomHint: String,
-    val rename: String,
-    val duplicate: String,
-    val delete: String,
-    val undo: String,
-    val deletedToast: String,
-    val copyShareCode: String,
-    val importShareCode: String,
-    val importDialogTitle: String,
-    val importDialogPlaceholder: String,
-    val confirm: String,
-    val cancel: String,
-    val shareCopied: String,
-    val importSuccess: String,
-    val importFailed: String,
-    val unlockCursor: String,
-    val restoreKbm: String,
-    val addControl: String,
-    val testMode: String,
-    val backToEdit: String,
-    val done: String,
-    val typeKey: String,
-    val typeFireAim: String,
-    val typeLookOrb: String,
-    val typeStick: String,
-    val typeWheel: String,
-    val propBind: String,
-    val propSectors: String,
-    val propMode: String,
-    val propSize: String,
-    val propClone: String,
-    val propFixed: String,
-    val triggerTap: String,
-    val triggerHold: String,
-    val triggerToggle: String,
-    val stickFixed: String,
-    val stickFree: String,
-    val pickerTabCommon: String,
-    val pickerTabFull: String,
-    val pickerMouseSection: String,
-    val pickerGameKeysSection: String,
-    val pickerCombosSection: String,
-    val pickerLabelPlaceholder: String,
-    val pickerClear: String,
-    val pickerNoKey: String,
-    val templateFpsName: String,
-    val templateMmoName: String,
-    val customSuffix: String,
-    val blankTapTitle: String = "Blank-area left click",
-    val blankTapSubtitle: String = "Tap left click · Hold for continuous left click",
-    val editorTestingBadge: String = "Testing · Back to Edit",
-    val editorSizeLabel: String = "Size",
-    val editorResetLabel: String = "Reset",
-    val editorDiscardTitle: String = "Discard unsaved layout changes?",
-    val editorKeepEditing: String = "Keep editing",
-    val editorDiscardAction: String = "Discard",
-    val capsuleKbmDesc: String = "Virtual KBM settings",
-    val gyroModeLabel: String = "Gyro Aiming",
-    val gyroOff: String = "Off",
-    val gyroAlways: String = "Always",
-    val gyroAimOrFire: String = "Aim / Fire",
-    val gyroSensitivityLabel: String = "Gyro Sensitivity",
-    val gyroUnavailableHint: String = "Gyroscope not available on this device",
-    val pickerModifiersHint: String = "Modifiers",
-    val triggerTurbo: String = "连发",
-    val turboRateLabel: String = "频率",
-    val turboRateUnit: String = "Hz",
-    val turboAntiCheatHint: String = "连发为模拟输入，请勿在强反作弊联机游戏中使用，以免触发封号风险",
-    val riskNoticeTitle: String = "虚拟键鼠使用风险提示",
-    val riskNoticeBody: String = "虚拟键鼠通过模拟键盘和鼠标输入工作，适合单机、PVE 与日常桌面操作。\n\n请勿在启用强反作弊系统（如 ACE、Vanguard、EAC、BattlEye 等）的联机竞技游戏中使用。模拟输入、组合键或连发功能可能触发反作弊检测，导致账号被封禁。",
-    val riskNoticeConfirm: String = "我知道了，继续使用",
-    val riskNoticeCancel: String = "取消",
-    val hapticOff: String = "Off",
-    val hapticLight: String = "Light",
-    val hapticMedium: String = "Med",
-    val hapticStrong: String = "Strong",
-    val editorHapticLabel: String = "Haptic",
-)

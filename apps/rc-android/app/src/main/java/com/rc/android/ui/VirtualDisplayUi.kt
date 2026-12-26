@@ -14,8 +14,6 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -92,7 +90,7 @@ fun NoDisplayHintContent(
     onOpenCreate: () -> Unit,
 ) {
     val c = RcThemeColors.current
-    val s = RcL10n.current
+    val zh = LocalUiChinese.current
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(if (compact) 8.dp else 12.dp),
@@ -107,13 +105,13 @@ fun NoDisplayHintContent(
         when (vdriverStatus) {
             VDRIVER_INSTALLING -> {
                 Text(
-                    text = s.vdInstallingDriver,
+                    text = MobileUiStrings.displayVdInstallingDriver(zh),
                     color = Color.White,
                     fontSize = if (compact) 13.sp else 14.5.sp,
                     fontWeight = FontWeight.Medium,
                 )
                 Text(
-                    text = if (s.isEn) "You can create a virtual display once installed" else "安装完成后可立即新建虚拟屏",
+                    text = if (!zh) "You can create a virtual display once installed" else "安装完成后可立即新建虚拟屏",
                     color = Color(0x99FFFFFF),
                     fontSize = 12.sp,
                 )
@@ -121,42 +119,42 @@ fun NoDisplayHintContent(
             VDRIVER_FAILED -> {
                 Text(
                     text = if (vdriverError.isNotEmpty()) {
-                        if (s.isEn) "${s.vdDriverFailed}: $vdriverError" else "${s.vdDriverFailed}：$vdriverError"
+                        if (!zh) "${MobileUiStrings.displayVdDriverFailed(zh)}: $vdriverError" else "${MobileUiStrings.displayVdDriverFailed(zh)}：$vdriverError"
                     } else {
-                        s.vdDriverFailed
+                        MobileUiStrings.displayVdDriverFailed(zh)
                     },
                     color = c.red,
                     fontSize = if (compact) 12.5.sp else 14.sp,
                     fontWeight = FontWeight.Medium,
                 )
                 GlassPillActionButton(
-                    label = if (s.isEn) "Retry Install" else "重试安装",
+                    label = MobileUiStrings.displayRetryInstall(zh),
                     accent = true,
                     onClick = onInstallDriver,
                 )
             }
             VDRIVER_INSTALLED -> {
                 Text(
-                    text = s.vdNoDisplayTitle,
+                    text = MobileUiStrings.displayVdNoDisplayTitle(zh),
                     color = Color.White,
                     fontSize = if (compact) 13.sp else 15.sp,
                     fontWeight = FontWeight.Medium,
                 )
                 GlassPillActionButton(
-                    label = s.createVirtualDisplay,
+                    label = MobileUiStrings.displayCreateVirtualDisplay(zh),
                     accent = true,
                     onClick = onOpenCreate,
                 )
             }
             else -> {
                 Text(
-                    text = s.vdNoDriverTitle,
+                    text = MobileUiStrings.displayVdNoDriverTitle(zh),
                     color = Color.White,
                     fontSize = if (compact) 12.5.sp else 14.5.sp,
                     fontWeight = FontWeight.Medium,
                 )
                 GlassPillActionButton(
-                    label = s.vdInstallDriverBtn,
+                    label = MobileUiStrings.displayVdInstallDriverBtn(zh),
                     accent = true,
                     onClick = onInstallDriver,
                 )
@@ -215,7 +213,7 @@ fun CreateVirtualDisplayOverlay(
         exit = fadeOut(tween(120)) + scaleOut(targetScale = 0.95f),
     ) {
         val c = RcThemeColors.current
-        val s = RcL10n.current
+        val zh = LocalUiChinese.current
         var autoMode by remember { mutableStateOf(pref.autoMode) }
         var widthText by remember {
             mutableStateOf(pref.customW.coerceIn(720, 3840).toString())
@@ -229,7 +227,6 @@ fun CreateVirtualDisplayOverlay(
         var hzCustomMode by remember {
             mutableStateOf(pref.customHz !in P2HzPresets)
         }
-        var validationError by remember { mutableStateOf<String?>(null) }
 
         LaunchedEffect(visible) {
             if (visible) {
@@ -238,7 +235,6 @@ fun CreateVirtualDisplayOverlay(
                 heightText = pref.customH.coerceIn(720, 3840).toString()
                 hzText = pref.customHz.coerceIn(60, 240).toString()
                 hzCustomMode = pref.customHz !in P2HzPresets
-                validationError = null
             }
         }
 
@@ -310,7 +306,7 @@ fun CreateVirtualDisplayOverlay(
                                 contentAlignment = Alignment.Center,
                             ) {
                                 Text(
-                                    text = if (s.isEn) "‹ Back" else "‹ 返回",
+                                    text = if (!zh) "‹ Back" else "‹ 返回",
                                     color = Color.White,
                                     fontSize = 12.sp,
                                     fontWeight = FontWeight.Medium,
@@ -319,8 +315,8 @@ fun CreateVirtualDisplayOverlay(
                             }
                             Text(
                                 text = if (forNoDisplay) {
-                                    s.vdNoDisplayTitle
-                                } else if (s.isEn) {
+                                    MobileUiStrings.displayVdNoDisplayTitle(zh)
+                                } else if (!zh) {
                                     "New Virtual Display"
                                 } else {
                                     "新建虚拟屏"
@@ -365,13 +361,13 @@ fun CreateVirtualDisplayOverlay(
                                         )
                                         Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                             Text(
-                                                text = s.vdInstallingDriver,
+                                                text = MobileUiStrings.displayVdInstallingDriver(zh),
                                                 color = Color(0xFFF5F5F7),
                                                 fontSize = 13.5.sp,
                                                 fontWeight = FontWeight.Medium,
                                             )
                                             Text(
-                                                text = if (s.isEn) {
+                                                text = if (!zh) {
                                                     "Administrator permission is required, please wait"
                                                 } else {
                                                     "安装需要管理员权限，请稍候"
@@ -385,23 +381,23 @@ fun CreateVirtualDisplayOverlay(
                                 VDRIVER_FAILED -> {
                                     Text(
                                         text = if (vdriverError.isNotEmpty()) {
-                                            if (s.isEn) "${s.vdDriverFailed}: $vdriverError" else "${s.vdDriverFailed}：$vdriverError"
+                                            if (!zh) "${MobileUiStrings.displayVdDriverFailed(zh)}: $vdriverError" else "${MobileUiStrings.displayVdDriverFailed(zh)}：$vdriverError"
                                         } else {
-                                            s.vdDriverFailed
+                                            MobileUiStrings.displayVdDriverFailed(zh)
                                         },
                                         color = Color(0xFFFF6961),
                                         fontSize = 12.5.sp,
                                         lineHeight = 18.sp,
                                     )
                                     P2ModalPillButton(
-                                        label = if (s.isEn) "Retry Install" else "重试安装",
+                                        label = MobileUiStrings.displayRetryInstall(zh),
                                         primary = true,
                                         onClick = onInstallDriver,
                                     )
                                 }
                                 else -> {
                                     Text(
-                                        text = if (s.isEn) {
+                                        text = if (!zh) {
                                             "Virtual display driver is not installed on host. Install remotely?"
                                         } else {
                                             "对方尚未安装虚拟屏驱动，是否远程安装？"
@@ -411,7 +407,7 @@ fun CreateVirtualDisplayOverlay(
                                         lineHeight = 19.sp,
                                     )
                                     P2ModalPillButton(
-                                        label = s.vdInstallDriverBtn,
+                                        label = MobileUiStrings.displayVdInstallDriverBtn(zh),
                                         primary = true,
                                         onClick = onInstallDriver,
                                     )
@@ -420,9 +416,9 @@ fun CreateVirtualDisplayOverlay(
                         }
                     } else {
                         // Spec segmented bar: 自动（按本机） | 自定义
-                        P2ModalSectionLabel(if (s.isEn) "Specification" else "规格")
+                        P2ModalSectionLabel(if (!zh) "Specification" else "规格")
                         P2LiquidSegmentedBar(
-                            labels = if (s.isEn) {
+                            labels = if (!zh) {
                                 listOf("Auto (Match Device)", "Custom")
                             } else {
                                 listOf("自动（按本机）", "自定义")
@@ -430,13 +426,12 @@ fun CreateVirtualDisplayOverlay(
                             selectedIndex = if (autoMode) 0 else 1,
                             onSelect = { idx ->
                                 autoMode = idx == 0
-                                validationError = null
                             },
                         )
 
                         if (autoMode) {
                             Text(
-                                text = if (s.isEn) {
+                                text = if (!zh) {
                                     "Automatically creates a virtual display matching this device's aspect ratio and refresh rate (${phoneSpec.width}×${phoneSpec.height} · ${phoneSpec.hz} Hz)."
                                 } else {
                                     "自动按当前设备屏幕比例与刷新率创建虚拟显示器（${phoneSpec.width}×${phoneSpec.height} · ${phoneSpec.hz} Hz）。"
@@ -449,15 +444,14 @@ fun CreateVirtualDisplayOverlay(
                             )
                         } else {
                             // 5 Resolution presets segmented bar
-                            P2ModalSectionLabel(if (s.isEn) "Resolution" else "分辨率")
+                            P2ModalSectionLabel(MobileUiStrings.sessionFsResolution(zh))
                             P2LiquidSegmentedBar(
-                                labels = P2ResPresets.map { if (s.isEn) it.labelEn else it.labelZh },
+                                labels = P2ResPresets.map { if (!zh) it.labelEn else it.labelZh },
                                 selectedIndex = resSelectedIndex,
                                 onSelect = { idx ->
                                     val preset = P2ResPresets[idx]
                                     widthText = preset.width.toString()
                                     heightText = preset.height.toString()
-                                    validationError = null
                                 },
                             )
 
@@ -468,11 +462,10 @@ fun CreateVirtualDisplayOverlay(
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 P2PillNumericField(
-                                    label = if (s.isEn) "W" else "宽",
+                                    label = if (!zh) "W" else "宽",
                                     value = widthText,
                                     onValueChange = {
                                         widthText = it.filter(Char::isDigit).take(4)
-                                        validationError = null
                                     },
                                     modifier = Modifier.weight(1f),
                                 )
@@ -482,20 +475,19 @@ fun CreateVirtualDisplayOverlay(
                                     fontSize = 12.sp,
                                 )
                                 P2PillNumericField(
-                                    label = if (s.isEn) "H" else "高",
+                                    label = if (!zh) "H" else "高",
                                     value = heightText,
                                     onValueChange = {
                                         heightText = it.filter(Char::isDigit).take(4)
-                                        validationError = null
                                     },
                                     modifier = Modifier.weight(1f),
                                 )
                             }
 
                             // Refresh rate segmented bar: 60 | 90 | 120 | 144 | 自定义
-                            P2ModalSectionLabel(if (s.isEn) "Refresh Rate (Hz)" else "刷新率 (Hz)")
+                            P2ModalSectionLabel(if (!zh) "Refresh Rate (Hz)" else "刷新率 (Hz)")
                             P2LiquidSegmentedBar(
-                                labels = P2HzPresets.map { it.toString() } + (if (s.isEn) "Custom" else "自定义"),
+                                labels = P2HzPresets.map { it.toString() } + (MobileUiStrings.displayVdModeCustom(zh)),
                                 selectedIndex = hzSelectedIndex,
                                 onSelect = { idx ->
                                     if (idx < P2HzPresets.size) {
@@ -504,25 +496,23 @@ fun CreateVirtualDisplayOverlay(
                                     } else {
                                         hzCustomMode = true
                                     }
-                                    validationError = null
                                 },
                             )
 
                             if (!isHzPreset) {
                                 P2PillNumericField(
-                                    label = if (s.isEn) "Custom Hz (60–240)" else "自定义刷新率 (60–240)",
+                                    label = if (!zh) "Custom Hz (60–240)" else "自定义刷新率 (60–240)",
                                     value = hzText,
                                     trailingUnit = "Hz",
                                     onValueChange = {
                                         hzText = it.filter(Char::isDigit).take(3)
-                                        validationError = null
                                     },
                                     modifier = Modifier.fillMaxWidth(),
                                 )
                             }
 
                             Text(
-                                text = if (s.isEn) {
+                                text = if (!zh) {
                                     "Long side 1280–3840 · Short side 720–2160 (landscape or portrait) · 60–240 Hz"
                                 } else {
                                     "长边 1280–3840 · 短边 720–2160（横竖皆可）· 60–240 Hz"
@@ -534,8 +524,8 @@ fun CreateVirtualDisplayOverlay(
                             )
                         }
 
-                        val errText = validationError ?: if (!autoMode && !customValid) {
-                            if (s.isEn) {
+                        val errText = if (!autoMode && !customValid) {
+                            if (!zh) {
                                 "Long side must be 1280–3840, short side 720–2160, refresh rate 60–240 Hz"
                             } else {
                                 "长边需 1280–3840，短边需 720–2160，刷新率需 60–240 Hz"
@@ -555,7 +545,7 @@ fun CreateVirtualDisplayOverlay(
 
                         if (atLimit) {
                             Text(
-                                text = if (s.isEn) {
+                                text = if (!zh) {
                                     "Virtual display limit reached (max $MAX_VIRTUAL_DISPLAYS)"
                                 } else {
                                     "虚拟屏已达上限（最多 $MAX_VIRTUAL_DISPLAYS 块）"
@@ -576,26 +566,17 @@ fun CreateVirtualDisplayOverlay(
                                 .alpha(if (canCreate) 1f else 0.45f)
                                 .clip(CircleShape)
                                 .background(Color(0xFFF5F5F7))
-                                .liquidPress(enabled = !atLimit, pressedScale = 0.97f) {
+                                .liquidPress(enabled = canCreate, pressedScale = 0.97f) {
                                     if (autoMode) {
                                         onCreate(true, phoneSpec.width, phoneSpec.height, phoneSpec.hz)
-                                    } else if (customValid && parsedW != null && parsedH != null && parsedHz != null) {
-                                        val w = (parsedW.coerceIn(720, 3840)) and 1.inv()
-                                        val h = (parsedH.coerceIn(720, 3840)) and 1.inv()
-                                        val hz = parsedHz.coerceIn(60, 240)
-                                        onCreate(false, w, h, hz)
-                                    } else {
-                                        validationError = if (s.isEn) {
-                                            "Long side must be 1280–3840, short side 720–2160, refresh rate 60–240 Hz"
-                                        } else {
-                                            "长边需 1280–3840，短边需 720–2160，刷新率需 60–240 Hz"
-                                        }
+                                    } else if (customValid) {
+                                        onCreate(false, parsedW and 1.inv(), parsedH and 1.inv(), parsedHz)
                                     }
                                 },
                             contentAlignment = Alignment.Center,
                         ) {
                             Text(
-                                text = if (s.isEn) s.vdCreateBtn else "创建虚拟屏",
+                                text = if (!zh) MobileUiStrings.displayVdCreateBtn(zh) else "创建虚拟屏",
                                 color = Color(0xFF111111),
                                 fontSize = 13.5.sp,
                                 fontWeight = FontWeight.SemiBold,
@@ -621,13 +602,13 @@ fun CreateVirtualDisplayOverlay(
                                     verticalArrangement = Arrangement.spacedBy(2.dp),
                                 ) {
                                     Text(
-                                        text = if (s.isEn) "Virtual Display Driver" else "虚拟屏驱动",
+                                        text = MobileUiStrings.displayVirtualDriver(zh),
                                         color = Color(0xFFF5F5F7),
                                         fontSize = 12.5.sp,
                                         fontWeight = FontWeight.Medium,
                                     )
                                     Text(
-                                        text = if (s.isEn) {
+                                        text = if (!zh) {
                                             "Ready to create anytime (max $MAX_VIRTUAL_DISPLAYS)"
                                         } else {
                                             "已就绪，可随时新建（最多 $MAX_VIRTUAL_DISPLAYS 块）"
@@ -646,7 +627,7 @@ fun CreateVirtualDisplayOverlay(
                                     contentAlignment = Alignment.Center,
                                 ) {
                                     Text(
-                                        text = if (s.isEn) "Ready" else "已就绪",
+                                        text = MobileUiStrings.gamepadFsGpDriverReadyBadge(zh),
                                         color = Color(0xFF30D158),
                                         fontSize = 11.5.sp,
                                         fontWeight = FontWeight.SemiBold,
@@ -815,116 +796,20 @@ private fun P2PillNumericField(
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun MonitorDpiRow(
     state: RcUiState,
     onSet: (String, Int) -> Unit,
     onToggleRememberMonitorDpi: () -> Unit = {},
     modifier: Modifier = Modifier,
-    darkSurface: Boolean = false,
 ) {
     val monitor = state.dpiMonitor ?: return
     val activeDpi = state.sessionMonitorDpi[monitor.id]
         ?: if (state.vdisplayPref.rememberMonitorDpi) (state.vdisplayPref.monitorDpi[monitor.id] ?: 0) else 0
     val rememberOn = state.vdisplayPref.rememberMonitorDpi
-    val c = RcThemeColors.current
-    val s = RcL10n.current
-    val titleColor = if (darkSurface) L2Text2 else c.label2
-    val chipBg = if (darkSurface) Color(0x18FFFFFF) else c.segTrack
-    val chipText = if (darkSurface) Color(0xE0FFFFFF) else c.label
-    val activeBg = if (darkSurface) Color.White else c.accent
-    val activeText = if (darkSurface) L2InkDark else c.onPrimary
+    val zh = LocalUiChinese.current
     val steps = listOf(0) + monitor.dpiSteps
-    if (darkSurface) {
-        val metaLabel = if (activeDpi != 0) "$activeDpi%" else if (s.isEn) "Default" else "默认"
-        Column(
-            modifier = modifier.fillMaxWidth(),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    text = if (s.isEn) "Display Scaling" else "当前屏缩放",
-                    color = L2Text2,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    style = L2TightTextStyle,
-                )
-                Text(
-                    text = metaLabel,
-                    color = L2Text3,
-                    fontSize = 10.5.sp,
-                    fontWeight = FontWeight.Medium,
-                    style = L2TnumTextStyle,
-                )
-            }
-            val equalWeight = steps.size <= 6
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(Color(0x4D000000))
-                    .border(0.5.dp, Color(0x1FFFFFFF), RoundedCornerShape(12.dp))
-                    .padding(2.dp)
-                    .then(if (equalWeight) Modifier else Modifier.horizontalScroll(rememberScrollState())),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(2.dp),
-            ) {
-                for (dpi in steps) {
-                    val selected = dpi == activeDpi
-                    val label = if (dpi != 0) "$dpi%" else if (s.isEn) "Reset" else "还原"
-                    Box(
-                        modifier = Modifier
-                            .then(if (equalWeight) Modifier.weight(1f) else Modifier)
-                            .height(26.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(if (selected) Color.White else Color.Transparent)
-                            .liquidPress(pressedScale = 0.96f) { onSet(monitor.id, dpi) }
-                            .padding(horizontal = if (equalWeight) 2.dp else 9.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            text = label,
-                            fontSize = 10.sp,
-                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                            color = if (selected) L2InkDark else Color(0xD6FFFFFF),
-                            maxLines = 1,
-                            softWrap = false,
-                            style = L2TnumTextStyle,
-                        )
-                    }
-                }
-            }
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(0.5.dp)
-                    .background(L2Hairline),
-            )
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    text = if (s.isEn) "Remember scaling" else "记住缩放",
-                    color = L2Text1,
-                    fontSize = 11.5.sp,
-                    fontWeight = FontWeight.Medium,
-                    style = L2TightTextStyle,
-                )
-                L2GlassSwitch(
-                    checked = rememberOn,
-                    onCheckedChange = { onToggleRememberMonitorDpi() },
-                )
-            }
-        }
-        return
-    }
+    val metaLabel = if (activeDpi != 0) "$activeDpi%" else MobileUiStrings.commonDefault(zh)
     Column(
         modifier = modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -935,90 +820,79 @@ internal fun MonitorDpiRow(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
-                text = if (s.isEn) "Display scale" else "当前屏缩放",
-                color = titleColor,
+                text = if (!zh) "Display Scaling" else "当前屏缩放",
+                color = L2Text2,
                 fontSize = 11.sp,
                 fontWeight = FontWeight.SemiBold,
                 style = L2TightTextStyle,
             )
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    text = if (s.isEn) "Remember" else "记住缩放",
-                    color = if (darkSurface) L2Text1 else c.label2,
-                    fontSize = 11.5.sp,
-                    fontWeight = FontWeight.Medium,
-                    style = L2TightTextStyle,
-                )
-                if (darkSurface) {
-                    L2GlassSwitch(
-                        checked = rememberOn,
-                        onCheckedChange = { onToggleRememberMonitorDpi() },
-                    )
-                } else {
-                    val switchTrack = if (rememberOn) c.accent else c.segTrack
-                    val switchRim = if (rememberOn) Color.Transparent else c.label2.copy(alpha = 0.25f)
-                    val switchKnob = if (rememberOn) c.onPrimary else c.label2
-                    Box(
-                        modifier = Modifier
-                            .size(width = 38.dp, height = 22.dp)
-                            .clip(CircleShape)
-                            .background(switchTrack)
-                            .border(0.5.dp, switchRim, CircleShape)
-                            .clickable(
-                                interactionSource = remember { MutableInteractionSource() },
-                                indication = null,
-                                onClick = onToggleRememberMonitorDpi,
-                            )
-                            .padding(2.dp),
-                        contentAlignment = if (rememberOn) Alignment.CenterEnd else Alignment.CenterStart,
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(18.dp)
-                                .clip(CircleShape)
-                                .background(switchKnob),
-                        )
-                    }
-                }
-            }
+            Text(
+                text = metaLabel,
+                color = L2Text3,
+                fontSize = 10.5.sp,
+                fontWeight = FontWeight.Medium,
+                style = L2TnumTextStyle,
+            )
         }
-        FlowRow(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
+        val equalWeight = steps.size <= 6
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(12.dp))
+                .background(Color(0x4D000000))
+                .border(0.5.dp, Color(0x1FFFFFFF), RoundedCornerShape(12.dp))
+                .padding(2.dp)
+                .then(if (equalWeight) Modifier else Modifier.horizontalScroll(rememberScrollState())),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
         ) {
-            for (dpi in listOf(0) + monitor.dpiSteps) {
+            for (dpi in steps) {
                 val selected = dpi == activeDpi
-                val label = if (dpi != 0) "$dpi%" else if (s.isEn) "Restore" else "还原"
+                val label = if (dpi != 0) "$dpi%" else MobileUiStrings.commonRestore(zh)
                 Box(
                     modifier = Modifier
-                        .height(25.dp)
-                        .clip(CircleShape)
-                        .background(if (selected) activeBg else chipBg)
-                        .then(
-                            if (!selected && darkSurface) {
-                                Modifier.border(0.5.dp, Color(0x26FFFFFF), CircleShape)
-                            } else {
-                                Modifier
-                            },
-                        )
-                        .liquidPress(pressedScale = 0.95f) { onSet(monitor.id, dpi) }
-                        .padding(horizontal = 10.dp),
+                        .then(if (equalWeight) Modifier.weight(1f) else Modifier)
+                        .height(26.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(if (selected) Color.White else Color.Transparent)
+                        .liquidPress(pressedScale = 0.96f) { onSet(monitor.id, dpi) }
+                        .padding(horizontal = if (equalWeight) 2.dp else 9.dp),
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(
                         text = label,
-                        fontSize = 10.5.sp,
+                        fontSize = 10.sp,
                         fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                        color = if (selected) activeText else chipText,
+                        color = if (selected) L2InkDark else Color(0xD6FFFFFF),
                         maxLines = 1,
+                        softWrap = false,
                         style = L2TnumTextStyle,
                     )
                 }
             }
+        }
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(0.5.dp)
+                .background(L2Hairline),
+        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = if (!zh) "Remember scaling" else "记住缩放",
+                color = L2Text1,
+                fontSize = 11.5.sp,
+                fontWeight = FontWeight.Medium,
+                style = L2TightTextStyle,
+            )
+            L2GlassSwitch(
+                checked = rememberOn,
+                onCheckedChange = { onToggleRememberMonitorDpi() },
+            )
         }
     }
 }

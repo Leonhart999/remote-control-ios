@@ -137,7 +137,7 @@ fn spawn_send(
                 hub.upsert(TransferJobSnapshot {
                     job_id, peer_id: peer.to_string(), direction: Direction::Send, phase: Phase::Failed,
                     title, files_done: 0, files_total: 0, bytes_done: 0, bytes_total: 0,
-                    speed_bps: 0.0, eta_secs: None, primary_saved_path: None, saved_dir: None,
+                    speed_bps: 0.0, eta_secs: None, primary_saved_path: None, saved_dir: None, saved_file_paths: None,
                     error_message: Some(message.clone()), can_retry: false, can_cancel: false,
                     updated_at_ms: TransferJobSnapshot::now_ms(),
                 });

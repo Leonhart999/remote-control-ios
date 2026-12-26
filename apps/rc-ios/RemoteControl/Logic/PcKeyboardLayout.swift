@@ -10,7 +10,7 @@ enum PcKeyboardLayout {
         var width: Double = 1
         /// Repeats while held, like a real keyboard (false for modifiers and CapsLock).
         var repeats = true
-        /// Ctrl / Alt / Shift / Win: sticky, see `ModifierLatch`.
+        /// Ctrl / Alt / Shift / Win: sticky modifiers.
         var modifier = false
         /// Shown while Shift is on.
         var shiftLabel: String?

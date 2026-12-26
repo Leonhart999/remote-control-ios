@@ -154,20 +154,15 @@ private val CapsuleFallbackTop = Color(0xB81A1E2A)
 private val CapsuleFallbackMid = Color(0xC4121620)
 private val CapsuleFallbackBot = Color(0xCC0C1018)
 private val CapsuleIdleInk = Color(0xE8FFFFFF)
-private val CapsuleActiveInk = Color(0xFF66B5FF)
 private val CapsuleZoomTextInk = Color(0xFFFFFFFF)
 private val CapsuleLensFill = Brush.verticalGradient(
     0.00f to Color(0x47FFFFFF),
     0.55f to Color(0x26FFFFFF),
     1.00f to Color(0x1CFFFFFF),
 )
-private val CapsuleLensAccentGlow = Brush.verticalGradient(
-    0.00f to Color(0x384DA3FF),
-    1.00f to Color(0x2B0A84FF),
-)
 private val CapsuleLensRim = Brush.linearGradient(
     0.00f to Color(0xC2FFFFFF),
-    0.42f to Color(0x5278BCFF),
+    0.42f to Color(0x52FFFFFF),
     1.00f to Color(0x3BFFFFFF),
 )
 private val CapsuleSepColor = Color(0x3DFFFFFF)
@@ -279,7 +274,6 @@ internal fun FullscreenCapsuleOverlay(
     topSafePx: Float,
     bottomSafePx: Float,
     capsuleAlphaState: State<Float>,
-    capsuleGrow: Float,
     capsuleDimmed: Boolean,
     edgeAutoHide: Boolean,
     capsuleSize: CapsuleSize = CapsuleSize.Medium,
@@ -288,7 +282,6 @@ internal fun FullscreenCapsuleOverlay(
     inputBarOpen: Boolean,
     previewMorphBar: Boolean,
     zoomScale: Float,
-    hasUnsentDraft: Boolean,
     popoverTopPadDpState: MutableState<Dp>,
     capsuleAtTopCenterState: MutableState<Boolean>? = null,
     onTouchCapsule: () -> Unit,
@@ -302,7 +295,7 @@ internal fun FullscreenCapsuleOverlay(
     onMenuExpandedChange: (Boolean) -> Unit,
     onOpenControlCenter: (ControlCenterPage) -> Unit,
 ) {
-    val s = RcL10n.current
+    val zh = LocalUiChinese.current
     val context = LocalContext.current
     val density = LocalDensity.current
     val capCfg = LocalConfiguration.current
@@ -728,7 +721,7 @@ internal fun FullscreenCapsuleOverlay(
             modifier = Modifier
                 .size(width = hitW, height = hitH)
                 .systemGestureExclusion()
-                .semantics { contentDescription = if (s.isEn) "Expand toolbar" else "展开工具栏" }
+                .semantics { contentDescription = MobileUiStrings.sessionExpandToolbar(zh) }
                 .pointerInput(Unit) {
                     awaitEachGesture {
                         val down = awaitFirstDown(requireUnconsumed = false)
@@ -910,11 +903,8 @@ internal fun FullscreenCapsuleOverlay(
 
                 val capsuleButtons: @Composable () -> Unit = {
                     CapsuleItem(
-                        g = capsuleGrow,
                         slotSize = slotSizeDp,
-                        compact = isLandCap,
-                        vertical = isVertCap,
-                        contentDescription = s.back,
+                        contentDescription = MobileUiStrings.commonBack(zh),
                         onClick = {
                             onTouchCapsule()
                             onReturnToHub()
@@ -927,11 +917,8 @@ internal fun FullscreenCapsuleOverlay(
 
                     val isTrackpad = state.touchMode == TouchMode.Trackpad
                     CapsuleItem(
-                        g = capsuleGrow,
                         slotSize = slotSizeDp,
-                        compact = isLandCap,
-                        vertical = isVertCap,
-                        contentDescription = if (s.isEn) "Switch touch mode" else "切换触控模式",
+                        contentDescription = if (!zh) "Switch touch mode" else "切换触控模式",
                         active = false,
                         onClick = {
                             onTouchCapsule()
@@ -939,15 +926,15 @@ internal fun FullscreenCapsuleOverlay(
                             onSetTouchMode(next)
                             onShowToast(
                                 if (next == TouchMode.Trackpad) {
-                                    if (s.isEn) {
+                                    if (!zh) {
                                         "Trackpad: 1-finger cursor, 2-finger zoom/scroll, or bottom-right wheel"
                                     } else {
                                         "触控板：单指移光标，双指缩放/滚动，也可按右下轮盘滚动"
                                     }
                                 } else if (state.nativeMultiTouch && state.hostSupportsMultiTouch) {
-                                    if (s.isEn) "Native touch: fingers control Windows directly" else "原生触控：多指直接操作 Windows"
+                                    if (!zh) "Native touch: fingers control Windows directly" else "原生触控：多指直接操作 Windows"
                                 } else {
-                                    if (s.isEn) {
+                                    if (!zh) {
                                         "Touch: tap directly, 2-finger zoom/scroll, or bottom-right wheel"
                                     } else {
                                         "直触：点哪按哪，双指缩放/滚动，也可按右下轮盘滚动"
@@ -970,9 +957,8 @@ internal fun FullscreenCapsuleOverlay(
                                 .height(zoomHeightDp)
                                 .clip(capsuleRound)
                                 .background(CapsuleLensFill)
-                                .background(CapsuleLensAccentGlow)
                                 .border(0.9.dp, CapsuleLensRim, capsuleRound)
-                                .semantics { contentDescription = if (s.isEn) "Reset zoom" else "恢复全屏" }
+                                .semantics { contentDescription = if (!zh) "Reset zoom" else "恢复全屏" }
                                 .liquidPress(pressedScale = 0.9f) {
                                     onTouchCapsule()
                                     onResetZoom()
@@ -1002,11 +988,8 @@ internal fun FullscreenCapsuleOverlay(
                     sep()
 
                     CapsuleItem(
-                        g = capsuleGrow,
                         slotSize = slotSizeDp,
-                        compact = isLandCap,
-                        vertical = isVertCap,
-                        contentDescription = s.fsKeyboard,
+                        contentDescription = MobileUiStrings.sessionFsKeyboard(zh),
                         active = inputBarOpen,
                         onClick = {
                             onTouchCapsule()
@@ -1016,17 +999,14 @@ internal fun FullscreenCapsuleOverlay(
                         Icon(
                             imageVector = Icons.Rounded.Keyboard,
                             contentDescription = null,
-                            tint = if (inputBarOpen) CapsuleActiveInk else CapsuleIdleInk,
+                            tint = if (inputBarOpen) MobileUiTokens.capsuleToggleActiveInk else CapsuleIdleInk,
                             modifier = Modifier.size(icon15Dp),
                         )
                     }
 
                     CapsuleItem(
-                        g = capsuleGrow,
                         slotSize = slotSizeDp,
-                        compact = isLandCap,
-                        vertical = isVertCap,
-                        contentDescription = s.rotateScreen,
+                        contentDescription = MobileUiStrings.commonRotateScreen(zh),
                         onClick = {
                             onTouchCapsule()
                             onToggleOrientation()
@@ -1045,11 +1025,8 @@ internal fun FullscreenCapsuleOverlay(
                         menuPage != ControlCenterPage.KeyboardMouse &&
                         menuPage != ControlCenterPage.KeyboardMouseProfiles
                     CapsuleItem(
-                        g = capsuleGrow,
                         slotSize = slotSizeDp,
-                        compact = isLandCap,
-                        vertical = isVertCap,
-                        contentDescription = s.fsMenu,
+                        contentDescription = MobileUiStrings.sessionFsMenu(zh),
                         active = menuBtnActive,
                         onClick = {
                             onTouchCapsule()
@@ -1063,7 +1040,7 @@ internal fun FullscreenCapsuleOverlay(
                         Icon(
                             imageVector = Icons.Rounded.MoreHoriz,
                             contentDescription = null,
-                            tint = if (menuBtnActive) CapsuleActiveInk else CapsuleIdleInk,
+                            tint = if (menuBtnActive) MobileUiTokens.capsuleToggleActiveInk else CapsuleIdleInk,
                             modifier = Modifier.size(icon16Dp),
                         )
                     }
@@ -1072,11 +1049,8 @@ internal fun FullscreenCapsuleOverlay(
                 val gamepadQuickButton: @Composable () -> Unit = {
                     val gpPageActive = menuExpanded && menuPage == ControlCenterPage.Gamepad
                     CapsuleItem(
-                        g = capsuleGrow,
                         slotSize = slotSizeDp,
-                        compact = isLandCap,
-                        vertical = isVertCap,
-                        contentDescription = if (s.isEn) "Virtual Gamepad" else "虚拟手柄",
+                        contentDescription = if (!zh) "Virtual Gamepad" else "虚拟手柄",
                         active = gpPageActive,
                         onClick = {
                             onTouchCapsule()
@@ -1090,7 +1064,7 @@ internal fun FullscreenCapsuleOverlay(
                         Icon(
                             imageVector = Icons.Rounded.SportsEsports,
                             contentDescription = null,
-                            tint = if (gpPageActive) CapsuleActiveInk else CapsuleIdleInk,
+                            tint = if (gpPageActive) MobileUiTokens.capsuleToggleActiveInk else CapsuleIdleInk,
                             modifier = Modifier.size(icon15Dp),
                         )
                     }
@@ -1100,11 +1074,8 @@ internal fun FullscreenCapsuleOverlay(
                     val kbmPageActive = menuExpanded &&
                         (menuPage == ControlCenterPage.KeyboardMouse || menuPage == ControlCenterPage.KeyboardMouseProfiles)
                     CapsuleItem(
-                        g = capsuleGrow,
                         slotSize = slotSizeDp,
-                        compact = isLandCap,
-                        vertical = isVertCap,
-                        contentDescription = s.kbmStrings.capsuleKbmDesc,
+                        contentDescription = MobileUiStrings.kbmCapsuleKbmDesc(zh),
                         active = kbmPageActive,
                         onClick = {
                             onTouchCapsule()
@@ -1118,7 +1089,7 @@ internal fun FullscreenCapsuleOverlay(
                         Icon(
                             imageVector = VirtualKbmIcon,
                             contentDescription = null,
-                            tint = if (kbmPageActive) CapsuleActiveInk else CapsuleIdleInk,
+                            tint = if (kbmPageActive) MobileUiTokens.capsuleToggleActiveInk else CapsuleIdleInk,
                             modifier = Modifier.size(icon15Dp),
                         )
                     }
@@ -1166,15 +1137,12 @@ internal fun FullscreenCapsuleOverlay(
 
 /**
  * One tappable circular slot on the fullscreen capsule.
- * Active state uses a crisp cool-white / ice-blue Liquid Lens highlight strictly centered on the icon.
+ * Active state uses a neutral frosted-white pill fill strictly centered on the icon.
  */
 @Composable
 private fun CapsuleItem(
-    g: Float,
     slotSize: Dp = 26.dp,
     contentDescription: String,
-    compact: Boolean = false,
-    vertical: Boolean = false,
     active: Boolean = false,
     neutralActive: Boolean = false,
     horizontalPadding: Dp = 0.dp,
@@ -1193,10 +1161,7 @@ private fun CapsuleItem(
             .drawBehind {
                 if (lensAlpha <= 0.005f) return@drawBehind
                 val a = if (neutralActive) lensAlpha * 0.55f else lensAlpha
-                drawCircle(brush = CapsuleLensFill, alpha = a)
-                if (!neutralActive) {
-                    drawCircle(brush = CapsuleLensAccentGlow, alpha = a)
-                }
+                drawCircle(color = MobileUiTokens.capsuleToggleActiveFill, alpha = a)
                 val strokePx = 0.9.dp.toPx()
                 drawCircle(
                     brush = CapsuleLensRim,

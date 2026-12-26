@@ -1,5 +1,4 @@
 import { AppLayer } from '../model/Models';
-import { rcAppStore, RcAppStore } from '../state/RcAppStore';
 import { windowEnv, WindowEnvStore } from '../state/WindowEnvStore';
 import { computeVideoRect } from './CoordinateMapping';
 import type { HubStageFitResult } from './HubLayout';
@@ -60,10 +59,6 @@ export class VideoXComponentController extends XComponentController {
     this.detachHandler = onDetachSurface;
   }
 
-  getOwnedSurfaceId(): string {
-    return this.ownedSurfaceId;
-  }
-
   onSurfaceCreated(surfaceId: string): void {
     if (surfaceId.length === 0 || surfaceId === this.ownedSurfaceId) {
       return;
@@ -119,54 +114,19 @@ export struct VideoSurface {
   @Param outsideColor: ResourceColor = '#FF000000';
   @Param occluded: boolean = false;
   @Param windowFocused: boolean = true;
-  @Param sampleColor: boolean = false;
-  @Param onDominantColor: ((r: number, g: number, b: number) => void) | undefined = undefined;
-  @Param onFirstRealFrameRendered: (() => void) | undefined = undefined;
 
   @Local private containerW: number = 0;
   @Local private containerH: number = 0;
-  @Local private store: RcAppStore = rcAppStore;
 
   private readonly env: WindowEnvStore = windowEnv;
-  private firstFrameReported: boolean = false;
 
   private readonly controller: VideoXComponentController = new VideoXComponentController(
     (): AppLayer => this.layer,
-    (layer: AppLayer, surfaceId: string): boolean => {
-      const ok: boolean = this.onAttachSurface(layer, surfaceId);
-      if (ok) {
-        this.maybeReportFirstFrame();
-      }
-      return ok;
-    },
-    (layer: AppLayer, surfaceId: string): void => {
-      this.firstFrameReported = false;
-      this.onDetachSurface(layer, surfaceId);
-    },
+    (layer: AppLayer, surfaceId: string): boolean => this.onAttachSurface(layer, surfaceId),
+    (layer: AppLayer, surfaceId: string): void => this.onDetachSurface(layer, surfaceId),
   );
 
-  @Monitor('store.hasFirstFrame')
-  onHasFirstFrameChanged(): void {
-    if (!this.store.hasFirstFrame) {
-      this.firstFrameReported = false;
-      return;
-    }
-    this.maybeReportFirstFrame();
-  }
-
-  private maybeReportFirstFrame(): void {
-    if (
-      !this.firstFrameReported &&
-      this.store.hasFirstFrame &&
-      this.controller.getOwnedSurfaceId().length > 0
-    ) {
-      this.firstFrameReported = true;
-      this.onFirstRealFrameRendered?.();
-    }
-  }
-
   aboutToDisappear(): void {
-    this.firstFrameReported = false;
     this.controller.detachOwned();
   }
 
@@ -260,33 +220,17 @@ export struct HubStageVideoSurface {
   @Param onDetachSurface: DetachSurfaceCallback = EMPTY_DETACH;
   @Param occluded: boolean = false;
   @Param windowFocused: boolean = true;
-  @Param sampleColor: boolean = false;
-  @Param onDominantColor: ((r: number, g: number, b: number) => void) | undefined = undefined;
-  @Param onFirstRealFrameRendered: (() => void) | undefined = undefined;
 
   @Local private measuredW: number = 0;
   @Local private measuredH: number = 0;
   @Local private switchOpacity: number = 1;
-  @Local private store: RcAppStore = rcAppStore;
 
   private readonly env: WindowEnvStore = windowEnv;
-  private firstFrameReported: boolean = false;
-  private lastSampledKey: string = '';
 
   private readonly controller: VideoXComponentController = new VideoXComponentController(
     (): AppLayer => this.layer,
-    (layer: AppLayer, surfaceId: string): boolean => {
-      const ok: boolean = this.onAttachSurface(layer, surfaceId);
-      if (ok) {
-        this.maybeReportFirstFrame();
-        this.maybeEmitDominantColor();
-      }
-      return ok;
-    },
-    (layer: AppLayer, surfaceId: string): void => {
-      this.firstFrameReported = false;
-      this.onDetachSurface(layer, surfaceId);
-    },
+    (layer: AppLayer, surfaceId: string): boolean => this.onAttachSurface(layer, surfaceId),
+    (layer: AppLayer, surfaceId: string): void => this.onDetachSurface(layer, surfaceId),
   );
 
   @Monitor('switchToken')
@@ -299,53 +243,9 @@ export struct HubStageVideoSurface {
     } catch {
       this.switchOpacity = 1;
     }
-    this.maybeEmitDominantColor();
-  }
-
-  @Monitor('store.hasFirstFrame')
-  onHasFirstFrameChanged(): void {
-    if (!this.store.hasFirstFrame) {
-      this.firstFrameReported = false;
-      return;
-    }
-    this.maybeReportFirstFrame();
-    this.maybeEmitDominantColor();
-  }
-
-  @Monitor('sampleColor', 'darkTheme', 'streamWidth', 'streamHeight')
-  onAmbientStateChanged(): void {
-    this.maybeEmitDominantColor();
-  }
-
-  private maybeReportFirstFrame(): void {
-    if (
-      !this.firstFrameReported &&
-      this.store.hasFirstFrame &&
-      this.controller.getOwnedSurfaceId().length > 0
-    ) {
-      this.firstFrameReported = true;
-      this.onFirstRealFrameRendered?.();
-    }
-  }
-
-  private maybeEmitDominantColor(): void {
-    if (!this.sampleColor || this.onDominantColor === undefined || !this.store.hasFirstFrame) {
-      return;
-    }
-    const key: string = `${this.darkTheme ? 1 : 0}:${this.streamWidth}x${this.streamHeight}:${this.switchToken}`;
-    if (key === this.lastSampledKey) {
-      return;
-    }
-    this.lastSampledKey = key;
-    if (this.darkTheme) {
-      this.onDominantColor(0.11, 0.12, 0.16);
-    } else {
-      this.onDominantColor(0.89, 0.91, 0.96);
-    }
   }
 
   aboutToDisappear(): void {
-    this.firstFrameReported = false;
     this.controller.detachOwned();
   }
 

@@ -214,6 +214,28 @@ fn fail_pending_display(selection: &DisplaySelection) -> bool {
     true
 }
 
+struct ClipRequest {
+    format: u8,
+    data: Vec<u8>,
+    on_result: Option<Box<dyn FnOnce(bool) + Send>>,
+}
+
+impl ClipRequest {
+    fn finish(mut self, accepted: bool) {
+        if let Some(cb) = self.on_result.take() {
+            cb(accepted);
+        }
+    }
+}
+
+impl Drop for ClipRequest {
+    fn drop(&mut self) {
+        if let Some(cb) = self.on_result.take() {
+            cb(false);
+        }
+    }
+}
+
 pub struct ActiveSession {
     pub token: u64,
     pub target: EndpointId,
@@ -221,7 +243,7 @@ pub struct ActiveSession {
     pub generation: u64,
     ctrl_tx: mpsc::UnboundedSender<Msg>,
     input_tx: mpsc::UnboundedSender<StampedMsg>,
-    clip_tx: mpsc::UnboundedSender<(u8, Vec<u8>)>,
+    clip_tx: mpsc::UnboundedSender<ClipRequest>,
     route_tx: mpsc::UnboundedSender<bool>,
     can_hevc: watch::Sender<bool>,
     view_state: Arc<Mutex<SessionViewState>>,
@@ -270,7 +292,7 @@ impl ActiveSession {
     ) -> Self {
         let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel::<Msg>();
         let (input_tx, input_rx) = mpsc::unbounded_channel::<StampedMsg>();
-        let (clip_tx, clip_rx) = mpsc::unbounded_channel::<(u8, Vec<u8>)>();
+        let (clip_tx, clip_rx) = mpsc::unbounded_channel::<ClipRequest>();
         let (route_tx, route_rx) = mpsc::unbounded_channel::<bool>();
         let (can_hevc, hevc_rx) = watch::channel(can_hevc);
         let target_fps = if fps == 0 { 60 } else { fps };
@@ -418,7 +440,28 @@ impl ActiveSession {
     }
 
     pub fn send_clipboard(&self, format: u8, data: Vec<u8>) {
-        let _ = self.clip_tx.send((format, data));
+        let _ = self.clip_tx.send(ClipRequest {
+            format,
+            data,
+            on_result: None,
+        });
+    }
+
+    /// Enqueues a local clipboard offer and invokes `on_result(true)` only if the live
+    /// session accepts `Msg::ClipOffer` into its local control queue (`false` otherwise).
+    pub fn send_clipboard_with_ack(
+        &self,
+        format: u8,
+        data: Vec<u8>,
+        on_result: impl FnOnce(bool) + Send + 'static,
+    ) -> bool {
+        self.clip_tx
+            .send(ClipRequest {
+                format,
+                data,
+                on_result: Some(Box::new(on_result)),
+            })
+            .is_ok()
     }
 
     /// Monitor reports caused by a preliminary focus command are not preferences.
@@ -1519,7 +1562,7 @@ async fn run_session(
     _ctrl_tx: mpsc::UnboundedSender<Msg>,
     mut ctrl_rx: mpsc::UnboundedReceiver<Msg>,
     input_rx: mpsc::UnboundedReceiver<StampedMsg>,
-    mut clip_rx: mpsc::UnboundedReceiver<(u8, Vec<u8>)>,
+    mut clip_rx: mpsc::UnboundedReceiver<ClipRequest>,
     mut route_rx: mpsc::UnboundedReceiver<bool>,
     cancel: Arc<AtomicBool>,
     conn_slot: Arc<Mutex<Option<Connection>>>,
@@ -1666,7 +1709,7 @@ async fn run_session(
             Inbound(Option<Msg>),
             Aux(Msg),
             Outbound(Option<Msg>),
-            Clipboard(Option<(u8, Vec<u8>)>),
+            Clipboard(Option<ClipRequest>),
             SwitchRoute(Option<bool>),
             CodecFallback,
             Watch,
@@ -1721,10 +1764,10 @@ async fn run_session(
                 let _ = tasks.out_tx.send(msg);
             }
             LoopEvent::Outbound(None) => break,
-            LoopEvent::Clipboard(Some((format, data))) => {
-                if live {
-                    tasks.clip.send_local(format, data);
-                }
+            LoopEvent::Clipboard(Some(mut req)) => {
+                let data = std::mem::take(&mut req.data);
+                let accepted = live && tasks.clip.send_local(req.format, data);
+                req.finish(accepted);
             }
             LoopEvent::Clipboard(None) => break,
             LoopEvent::SwitchRoute(None) => break,
@@ -2163,7 +2206,9 @@ async fn run_session(
         last_kbps = 0;
         last_path_kind = selected_path(&conn).0.as_str().to_string();
         peer.audio.runtime.request_reset();
-        while clip_rx.try_recv().is_ok() {}
+        while let Ok(req) = clip_rx.try_recv() {
+            req.finish(false);
+        }
         touch_supported.store(false, Ordering::Relaxed);
         tasks = spawn_conn_tasks(&conn, new_send, new_recv, &writer_tx, &frame_q, &audio_tx, &peer.audio.runtime, &peer.away, &cb, token);
         flush_takeover_ctrl(&mut ctrl_rx, &peer, &tasks.out_tx, &cb, token);

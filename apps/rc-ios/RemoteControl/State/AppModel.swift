@@ -5,11 +5,11 @@ import UIKit
 
 /// Devices list, the hub (desktop preview and window cards) and the fullscreen desktop, as on
 /// Android (AppLayer in Models.kt).
-enum AppLayer { case devices, hub, fullscreen }
+enum AppLayer: String { case devices, hub, fullscreen }
 
 enum TouchMode { case trackpad, direct, native }
 
-enum SessionPhase { case idle, connecting, waitingConsent, connected, paused, disconnected, error }
+enum SessionPhase: String { case idle, connecting, waitingConsent = "waiting_consent", connected, paused, disconnected, error }
 
 struct LiveStats: Equatable {
     var fps = 0
@@ -53,7 +53,6 @@ final class AppModel: ObservableObject {
         didSet {
             guard layer != oldValue else { return }
             if oldValue == .fullscreen {
-                virtualGamepadOpen = false
                 if fullscreenOrientation != .auto { unlockOrientation() }
             }
             if layer == .fullscreen && fullscreenOrientation != .auto {
@@ -75,7 +74,7 @@ final class AppModel: ObservableObject {
     @Published var encoder = ""
     let telemetry = SessionTelemetry()
     @Published var monitors: [MonitorInfo] = []
-    @Published private(set) var currentMonitor = 0
+    @Published private(set) var currentMonitor = -1
     private var streamWindowList: [RunningWindowItem] = []
     @Published private(set) var hubWindows: [RunningWindowItem] = []
     @Published var appIcons: [String: UIImage] = [:]
@@ -97,9 +96,13 @@ final class AppModel: ObservableObject {
     @Published private(set) var canRetryPrivacyWithOverlay = false
     private var privacyReported = false
     @Published private(set) var remoteLocked = false
+    @Published private(set) var inputUnlocked = false
     @Published private(set) var remoteCanUnlock = false
     @Published private(set) var remoteRelativeMouse = false
-    @Published private(set) var unlockCredentials: [String: UnlockCredentialMeta] = [:]
+    @Published private(set) var unlockCredentials: [String: UnlockCredentialMeta] = [:] {
+        didSet { refreshCredentialRow() }
+    }
+    @Published private(set) var hasActiveUnlockCredential = false
     /// The host is a Mac (`Streaming::host_mac`, sent with every stream info): the session shows
     /// the Mac keys, shortcuts and display controls instead of the Windows ones. Remembered per
     /// computer, so a reconnect does not flash the Windows controls first.
@@ -124,12 +127,11 @@ final class AppModel: ObservableObject {
     @Published private(set) var nativeMultiTouch = false
     @Published private(set) var gamepadDriver = GamepadDriver.unknown
     @Published private(set) var gamepadDriverError = ""
-    @Published private(set) var virtualGamepadOpen = false
     @Published private(set) var physicalGamepadCount = 0
     @Published var gamepadEnabled = true
     @Published var gamepadRumbleEnabled = true
-    @Published private(set) var directIme = false
-    @Published private(set) var imeEpoch: UInt64 = 0
+    @Published private(set) var directEditor: ImeEditor?
+    var directIme: Bool { directEditor != nil }
     private var driverInstallTimeout: DispatchWorkItem?
     var onGamepadRumble: (UInt64, Int, UInt8, UInt8) -> Void = { _, _, _, _ in }
     @Published var cursor: CursorGlyph?
@@ -147,7 +149,7 @@ final class AppModel: ObservableObject {
     @Published private(set) var audioEnabled = false
     @Published private(set) var audio = SessionAudioState()
     /// Bidirectional clipboard sync with the connected computer.
-    @Published private(set) var clipboardSyncEnabled = true
+    @Published private(set) var clipboardSyncEnabled = false
     /// Automatically push newly copied iOS clipboard content when returning to foreground.
     @Published private(set) var clipboardAutoPush = true
     @Published private(set) var lastClipboardStatus: ClipboardSyncStatus?
@@ -178,13 +180,15 @@ final class AppModel: ObservableObject {
     private var pictureInPictureBackgroundPolicy = PictureInPictureBackgroundPolicy() {
         didSet { updateFirstFrameTimeout() }
     }
-    private let volumeCommands = AudioVolumeCommands()
+    @Published private(set) var controlPage: String?
+    @Published private(set) var privacyMode: String?
     private var localAudioVolume = LocalAudioVolume()
     private let clipboardBridge = ClipboardBridge()
     private var clipboardSync = ClipboardSyncEngine()
     private let unlockVault = UnlockVault()
     private var unlockPolicy = AutoUnlockPolicy()
-    private var autoImePolicy = AutoImePolicy()
+    private var autoImeSeq: UInt32 = 0
+    private var autoImeActiveField: UInt32 = 0
     private var lockOnDisconnectSynced = false
     @Published private var monitorSwitch = MonitorSwitchGate() {
         didSet { updateFirstFrameTimeout() }
@@ -207,7 +211,8 @@ final class AppModel: ObservableObject {
     private var controllerSpec = VirtualDisplaySpec()
     private var hasVdisplayPreferences = false
     private var autoDisplayPromptHandled = false
-    @Published private(set) var sessionSheetPresented = false
+    @Published private var hubSheetPresented = false
+    var sessionSheetPresented: Bool { hubSheetPresented || controlPage != nil }
     private var cursorGlyphs: [Int: CursorGlyph] = [:]
     /// Cursor ids, least recently used first. The host keeps 256 shapes by recent use and
     /// only sends an id for a shape it sent before, so the client must keep at least as many.
@@ -274,23 +279,14 @@ final class AppModel: ObservableObject {
             maxLength: Self.maxNameLength
         )
         customName = defaults.string(forKey: "device_name") ?? ""
-        fullscreenOrientation = defaults.string(forKey: "fullscreen_orientation").flatMap(FullscreenOrientation.init(rawValue:)) ?? .auto
-        nativeMultiTouch = defaults.bool(forKey: "native_multi_touch")
         audioEnabled = defaults.bool(forKey: "audio_enabled")
-        clipboardSyncEnabled = (defaults.object(forKey: "clipboard_sync_enabled") as? Bool) ?? true
         clipboardAutoPush = (defaults.object(forKey: "clipboard_auto_push") as? Bool) ?? true
         clipboardSync = ClipboardSyncEngine(
             enabled: clipboardSyncEnabled,
             autoPushOnForeground: clipboardAutoPush
         )
         clipboardSync.syncBaseline(changeCount: clipboardBridge.changeCount)
-        showStatsHud = defaults.bool(forKey: "show_stats_hud")
         appLanguage = AppLanguage.from(defaults.string(forKey: AppLanguage.defaultsKey))
-        if let raw = defaults.string(forKey: "touch_mode") {
-            preferredTouchMode = raw == "direct" ? .direct : .trackpad
-        }
-        touchMode = preferredTouchMode
-        loadStreamPreferences(for: nil)
         gamepads.$names.combineLatest($layer)
             .map { names, layer in layer == .fullscreen ? names.count : 0 }
             .removeDuplicates().assign(to: &$physicalGamepadCount)
@@ -558,9 +554,8 @@ final class AppModel: ObservableObject {
     var inSession: Bool { layer != .devices }
 
     var isPictureInPictureSupported: Bool { pictureInPicture.isSupported }
-    var isPictureInPictureActive: Bool { pictureInPicture.isActive || pictureInPicture.isStarting }
     var canStartPictureInPicture: Bool {
-        isPictureInPictureSupported && canSendSessionInput && UIApplication.shared.applicationState == .active
+        isPictureInPictureSupported && hasLivePicture && UIApplication.shared.applicationState == .active
     }
 
     func togglePictureInPicture() {
@@ -575,7 +570,6 @@ final class AppModel: ObservableObject {
     /// The default touch mode for new sessions (Settings).
     var defaultTouchMode: TouchMode { preferredTouchMode }
     var canCancelDisplaySwitch: Bool { monitorSwitch.isPending && monitorSwitch.step != .waitingForFocus }
-    var currentDisplayIsVirtual: Bool { monitors.contains { $0.index == currentMonitor && $0.isVirtual } }
     var virtualDisplayCount: Int { monitors.filter(\.isVirtual).count }
     /// A Mac host uses macOS virtual displays when available (never Windows driver installation).
     var canOpenVirtualDisplay: Bool {
@@ -618,14 +612,27 @@ final class AppModel: ObservableObject {
         let dir = Self.filesDir()
         let name = deviceName
         let lang = isEnglish ? "en" : "zh"
+        let platform = UIDevice.current.userInterfaceIdiom == .pad ? "ipados" : "ios"
         let selfForm = UIDevice.current.userInterfaceIdiom == .pad ? 4 : 3
         let hevcSupported = VideoPipeline.supportsHevcDecoding()
         let audioOptIn = audioEnabled
         let etCode = activeEasyTierCode
         let lan = refreshLanSnapshot()
         io.async {
-            self.bridge.setLanguage(lang)
-            let error = self.bridge.start(filesDir: dir, deviceName: name)
+            var error = self.bridge.start(
+                filesDir: dir,
+                deviceName: name,
+                platform: platform,
+                lang: lang,
+                audioAllowed: audioOptIn
+            )
+            if error == nil {
+                let state = self.bridge.dispatchResponse(["op": "get_mobile_prefs"])
+                if state?["migrated"] as? Bool != true {
+                    let migrated = self.bridge.dispatchResponse(LegacyMobilePrefs.request(self.defaults))
+                    if migrated?["ok"] as? Bool != true { error = migrated?["error"] as? String ?? "Could not migrate device preferences." }
+                }
+            }
             if error == nil {
                 self.bridge.setHevcSupported(hevcSupported)
                 self.bridge.setSelfForm(selfForm)
@@ -640,6 +647,7 @@ final class AppModel: ObservableObject {
             DispatchQueue.main.async {
                 self.initState = error == nil ? .ready : .failed
                 self.initError = error
+                if error == nil { self.refreshPrefs() }
                 self.advanceShortcut()
             }
         }
@@ -706,7 +714,7 @@ final class AppModel: ObservableObject {
         retireDirectIme()
         if inSession { bridge.releaseAll() }
         onReleasedAll()
-        volumeCommands.flushAll()
+        finishVolumeEdits()
         if pictureInPicturePhase == .starting { pictureInPicture.cancel() }
         if pictureInPictureBackgroundPolicy.background(at: Date(), phase: pictureInPicturePhase) {
             pauseForBackground()
@@ -792,7 +800,7 @@ final class AppModel: ObservableObject {
     }
 
     private func endSessionAfterBackground() {
-        io.async { self.bridge.disconnect() }
+        stopEngineSession()
         onSessionState("disconnected", "切到后台超过 3 分钟，已自动断开连接")
     }
 
@@ -979,19 +987,6 @@ final class AppModel: ObservableObject {
         )
     }
 
-    func clearEasyTierRoom() -> Feedback {
-        do {
-            try easyTierPreferences.clear()
-        } catch {
-            return Feedback(ok: false, message: tr("无法清除房间码，请解锁设备后重试", "Could not clear the room code. Unlock the device and try again."))
-        }
-        easyTierEnabled = false
-        easyTierRoom = EasyTierRoom(name: "", secret: "", peers: EasyTierPublicPeer.defaultURLs)
-        easyTierRoomUnavailable = false
-        io.async { self.bridge.setEasyTier("") }
-        return Feedback(ok: true, message: tr("已清除房间码", "Room code cleared"))
-    }
-
     // MARK: - Network check
 
     @MainActor
@@ -1018,12 +1013,6 @@ final class AppModel: ObservableObject {
 
     /// The check is shared with Android: say 设备 instead of 手机, and replace the per-app
     /// VPN bypass advice, which iOS proxy apps cannot do, with rules they do support.
-    static func adaptDoctorText(_ text: String) -> String {
-        let isPad = UIDevice.current.userInterfaceIdiom == .pad
-        let platform = isPad ? "iPadOS" : "iOS"
-        return DoctorReportAdapter.adaptText(text, platform: platform, isPad: isPad)
-    }
-
     func copyNetworkReport() {
         guard case .done(let report) = networkCheck, !report.plainText.isEmpty else { return }
         UIPasteboard.general.string = DoctorReportAdapter.copyableReport(
@@ -1089,15 +1078,18 @@ final class AppModel: ObservableObject {
 
     private func connect(_ device: DeviceItem, initialDisplay: MonitorInfo?, window: RunningWindowItem? = nil,
                          retryingFirstFrame: Bool = false) {
+        guard initState == .ready else { return }
         if !retryingFirstFrame { firstFrameDeadline = FirstFrameDeadline() }
         canRetryPrivacyWithOverlay = false
         pictureInPicture.cancel()
         let targetLayer: AppLayer = initialDisplay == nil ? .hub : layer
+        let returnToHub = targetLayer == .hub && layer == .fullscreen && activeDevice?.id == device.id
         let watchMode: WindowWatchMode = targetLayer == .hub ? .full : (window == nil ? .off : .list)
         loadStreamPreferences(for: device.id)
         let request = targetLayer == .fullscreen ? quality.hostRequest : QualityPrefs.hubPreview
         sessionGeneration += 1
         let generation = sessionGeneration
+        bridge.setActiveSessionToken(generation)
         if device.id != activeDevice?.id {
             sessionDrafts.removeAll()
             setDirectIme(false)
@@ -1112,7 +1104,7 @@ final class AppModel: ObservableObject {
         shortcutHasWindows = false
         shortcutLiveDisplayID = nil
         localAudioVolume = LocalAudioVolume()
-        volumeCommands.cancelAll()
+        controlPage = nil
         // For an explicit switch, discard video until this connection confirms the target.
         bridge.video.reset(sessionToken: initialDisplay == nil ? generation : 0, replaceRenderer: initialDisplay == nil)
         audioPlayer.reset(sessionToken: generation)
@@ -1125,18 +1117,12 @@ final class AppModel: ObservableObject {
         sessionMessage = initialDisplay == nil ? "正在连接 \(device.displayName)…" : "正在连接所选显示器…"
         syncAudioPlayback()
         audio = SessionAudioState()
-        monitors = []
-        currentMonitor = 0
-        streamWindowList = []
-        hubWindows = []
+        clearCaptureViews()
         // v0.5.7 raises the HWND and streams the whole monitor. Keep the HWND and
         // bounds in Swift for local framing; replaying FocusWindow after Hello could
         // change the capture again if the window moved while dialing.
         activeWindow = window
         resetVirtualDisplayControls()
-        appIcons = [:]
-        dockIcons = [:]
-        windowThumbs = [:]
         telemetry.stats = LiveStats()
         hintCode = 0
         hintMessage = ""
@@ -1166,6 +1152,7 @@ final class AppModel: ObservableObject {
                     self.onSessionState("error", err)
                 }
             } else {
+                if returnToHub { _ = self.bridge.ui(generation, ["action": "hub"]) }
                 self.sendHostQuality(request)
             }
         }
@@ -1211,17 +1198,20 @@ final class AppModel: ObservableObject {
         pictureInPicture.cancel()
         cancelShortcut()
         canRetryPrivacyWithOverlay = false
+        let leaving = sessionGeneration
         sessionGeneration += 1
+        bridge.setActiveSessionToken(0)
+        pendingRemoteClipboardFingerprint = 0
         setDirectIme(false)
         sessionDrafts.removeAll()
         localAudioVolume = LocalAudioVolume()
         resetMonitorSwitch()
-        volumeCommands.cancelAll()
+        controlPage = nil
         audioPlayer.reset(sessionToken: 0)
         bridge.video.reset(sessionToken: 0)
         io.async {
             self.bridge.releaseAll()
-            self.bridge.disconnect()
+            self.bridge.disconnect(leaving)
         }
         layer = .devices
         activeDevice = nil
@@ -1231,14 +1221,9 @@ final class AppModel: ObservableObject {
         phase = .idle
         syncAudioPlayback()
         sessionMessage = ""
-        monitors = []
-        streamWindowList = []
-        hubWindows = []
+        clearCaptureViews()
         activeWindow = nil
         resetVirtualDisplayControls()
-        appIcons = [:]
-        dockIcons = [:]
-        windowThumbs = [:]
         hasFirstFrame = false
         touchMode = preferredTouchMode
         cursor = nil
@@ -1257,13 +1242,13 @@ final class AppModel: ObservableObject {
                 showToast("The host did not provide a display ID. Reconnect to control the desktop.")
                 return
             }
-            layer = .fullscreen
+            guard navigate(["action": "fullscreen", "hwnd": "0"]) else { return }
             reconnectForDisplay(target)
             return
         }
         let clearWindow = activeWindow != nil
+        guard navigate(["action": "fullscreen", "hwnd": "0"]) else { return }
         activeWindow = nil
-        layer = .fullscreen
         io.async {
             if clearWindow { self.bridge.focusWindow(0) }
             self.bridge.setWatchWindows(WindowWatchMode.off.rawValue)
@@ -1282,12 +1267,12 @@ final class AppModel: ObservableObject {
             return
         }
         let restore = activeWindow != nil
+        guard navigate(["action": "hub"]) else { return }
         retireDirectIme()
         bridge.releaseAll()
         onReleasedAll()
         hubWindows = WindowCardOrder.reconcile(shown: [], incoming: streamWindowList)
-        sessionSheetPresented = false
-        layer = .hub
+        hubSheetPresented = false
         activeWindow = nil
         io.async {
             if restore { self.bridge.focusWindow(0) }
@@ -1311,7 +1296,7 @@ final class AppModel: ObservableObject {
         let alreadyPreviewing = activeWindow?.hwnd == window.hwnd
         guard !monitorSwitch.isPending else { return }
         if alreadyPreviewing, !previewNeedsFreshCapture, hasFirstFrame, !hasBlockingHint, window.monitor == currentMonitor {
-            layer = .fullscreen
+            guard navigate(["action": "fullscreen", "hwnd": String(window.hwnd)]) else { return }
             io.async { self.bridge.setWatchWindows(WindowWatchMode.list.rawValue) }
             syncHostQuality()
             return
@@ -1322,6 +1307,7 @@ final class AppModel: ObservableObject {
         }
         // Raising a window on the live display does not change what the host captures.
         // Keep that picture playing, but block fullscreen until the host reports the target.
+        guard navigate(["action": "focus", "hwnd": String(window.hwnd)]) else { return }
         activeWindow = window
         releaseAllInput()
         onPictureChange()
@@ -1343,7 +1329,7 @@ final class AppModel: ObservableObject {
         defer { rememberWorkspace() }
         guard phase == .connected, !monitorSwitch.isPending, let target = monitors.first(where: { $0.index == index }) else { return }
         if index != currentMonitor {
-            guard !target.displayID.isEmpty else {
+            guard bridge.ui(sessionGeneration, ["action": "resolve_display", "id": target.displayID])?["index"] as? Int == index else {
                 showToast("电脑未提供显示器标识，无法安全切换")
                 return
             }
@@ -1351,6 +1337,7 @@ final class AppModel: ObservableObject {
             return
         }
         let stopWatching = layer == .fullscreen && activeWindow != nil
+        guard navigate(["action": "focus", "hwnd": "0"]) else { return }
         activeWindow = nil
         io.async {
             if stopWatching { self.bridge.setWatchWindows(WindowWatchMode.off.rawValue) }
@@ -1399,7 +1386,7 @@ final class AppModel: ObservableObject {
 
     private func failMonitorSwitch(_ message: String) {
         guard monitorSwitch.isPending else { return }
-        io.async { self.bridge.disconnect() }
+        stopEngineSession()
         onSessionState("disconnected", message)
     }
 
@@ -1432,9 +1419,7 @@ final class AppModel: ObservableObject {
     }
 
     func setNativeMultiTouch(_ enabled: Bool) {
-        nativeMultiTouch = enabled
-        defaults.set(enabled, forKey: "native_multi_touch")
-        touchMode = enabled && touchCapable ? .native : preferredTouchMode
+        savePref("native_multi_touch", enabled)
     }
 
     func onTouchCapability(_ supported: Bool) {
@@ -1445,13 +1430,8 @@ final class AppModel: ObservableObject {
 
     var gamepadSessionToken: UInt64? {
         guard gamepadEnabled, gamepadDriver == .installed, !hostMac, canSendSessionInput,
-              !sessionSheetPresented, !createVirtualDisplayOpen, !remoteLocked else { return nil }
+              !sessionSheetPresented else { return nil }
         return sessionGeneration
-    }
-
-    func setVirtualGamepadOpen(_ open: Bool) {
-        guard !open || (layer == .fullscreen && phase == .connected && !remoteLocked && !hostMac && !hostLinux && gamepadDriver != .unknown) else { return }
-        virtualGamepadOpen = open
     }
 
     func installGamepadDriver(for token: UInt64) {
@@ -1480,9 +1460,9 @@ final class AppModel: ObservableObject {
     }
 
     private func resetHostInputCapabilities() {
+        inputUnlocked = false
         driverInstallTimeout?.cancel()
         driverInstallTimeout = nil
-        virtualGamepadOpen = false
         gamepadDriver = .unknown
         gamepadDriverError = ""
         touchCapable = false
@@ -1491,32 +1471,35 @@ final class AppModel: ObservableObject {
     }
 
     func setDirectIme(_ on: Bool) {
-        guard on != directIme else { return }
-        imeEpoch &+= 1
-        directIme = on
+        guard on else { retireDirectIme(); return }
+        guard canSendSessionInput, !sessionSheetPresented else { return }
+        directEditor = ImeEditor(token: sessionGeneration, direct: true, transition: bridge.imeTransition)
     }
 
     func retireDirectIme() {
-        if directIme { imeEpoch &+= 1 }
+        guard let editor = directEditor else { return }
+        directEditor = nil
+        _ = bridge.imeTransition(sessionToken: editor.token, intent: "hide")
     }
 
     func acceptsDirectIme(token: UInt64, epoch: UInt64) -> Bool {
-        directIme && imeEpoch == epoch && matchesSessionToken(token) && canSendSessionInput && !sessionSheetPresented
+        directEditor?.token == token && directEditor?.generation == epoch && matchesSessionToken(token)
+            && canSendSessionInput && !sessionSheetPresented
     }
 
     /// Default for new sessions, from Settings or the fullscreen toolbar.
     func setDefaultTouchMode(_ mode: TouchMode) {
         guard mode != .native else { return }
-        preferredTouchMode = mode
-        if !nativeMultiTouch || !touchCapable { touchMode = mode }
-        defaults.set(mode == .direct ? "direct" : "trackpad", forKey: "touch_mode")
+        savePref("touch_mode", mode == .direct ? "direct" : "trackpad")
     }
 
     func setRelayOnly(_ on: Bool) {
         guard !monitorSwitch.isPending, on != relayOnly else { return }
-        relayOnly = on
-        streamPreferences.saveRelayOnly(on)
-        if sessionIsAlive { io.async { self.bridge.setRelayOnly(on) } }
+        let peer = activeDevice?.id, token = sessionGeneration
+        io.async {
+            guard self.bridge.saveStream(peer: peer, changes: ["relay_only": on]) else { return }
+            if self.bridge.currentSessionToken() == token && peer != nil { self.bridge.setRelayOnly(on) }
+        }
     }
 
     func setAudioEnabled(_ on: Bool) {
@@ -1527,15 +1510,25 @@ final class AppModel: ObservableObject {
         io.async { self.bridge.setAudioEnabled(on) }
     }
 
+    private var pendingRemoteClipboardFingerprint: UInt64 = 0
+
+    private var awaitingClipboardOff = false
+
     func setClipboardSyncEnabled(_ on: Bool) {
+        awaitingClipboardOff = !on
+        if !on { applyClipboardPreference(false) }
+        savePref("clipboard_sync_enabled", on)
+    }
+
+    private func applyClipboardPreference(_ on: Bool) {
         guard on != clipboardSyncEnabled else { return }
         clipboardSyncEnabled = on
         clipboardSync.enabled = on
-        defaults.set(on, forKey: "clipboard_sync_enabled")
         if on {
             clipboardSync.syncBaseline(changeCount: clipboardBridge.changeCount)
             flushPendingRemoteClipboard()
         } else {
+            pendingRemoteClipboardFingerprint = 0
             clipboardSync.resetSession(currentChangeCount: clipboardBridge.changeCount)
         }
     }
@@ -1550,26 +1543,19 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func onRemoteClipboard(format: UInt8, data: Data) {
+    func onRemoteClipboard(format: UInt8, data: Data, fingerprint: UInt64 = 0) {
         guard phase == .connected || phase == .paused else { return }
         let isForeground = backgroundSince == nil && UIApplication.shared.applicationState == .active
-        switch clipboardSync.receiveRemote(format: format, data: data, isForeground: isForeground) {
-        case .ignore, .deferUntilForeground:
+        switch clipboardSync.receiveRemote(format: format, data: data, isForeground: isForeground, changeCount: clipboardBridge.changeCount) {
+        case .ignore:
+            return
+        case .deferUntilForeground:
+            pendingRemoteClipboardFingerprint = fingerprint
             return
         case .applyNow(let payload):
-            applyRemoteClipboardPayload(payload)
+            pendingRemoteClipboardFingerprint = 0
+            applyRemoteClipboardPayload(payload, fingerprint: fingerprint)
         }
-    }
-
-    /// Manually reads and sends the local pasteboard to the connected PC.
-    func pushLocalClipboardNow() {
-        guard phase == .connected else { return }
-        let count = clipboardBridge.changeCount
-        guard let payload = clipboardBridge.readPayload() else {
-            showToast(tr("本机剪贴板没有可发送的文字或图片", "No text or image in clipboard to send"))
-            return
-        }
-        sendClipboardPayload(payload, changeCount: count, manual: true)
     }
 
     /// Sends a payload supplied by iOS 16+ `PasteButton` without triggering a system paste prompt.
@@ -1582,12 +1568,18 @@ final class AppModel: ObservableObject {
         guard backgroundSince == nil,
               UIApplication.shared.applicationState == .active,
               let payload = clipboardSync.takePendingRemoteForForeground() else { return }
-        applyRemoteClipboardPayload(payload)
+        let fingerprint = pendingRemoteClipboardFingerprint
+        pendingRemoteClipboardFingerprint = 0
+        applyRemoteClipboardPayload(payload, fingerprint: fingerprint)
     }
 
-    private func applyRemoteClipboardPayload(_ payload: ClipboardPayload) {
+    private func applyRemoteClipboardPayload(_ payload: ClipboardPayload, fingerprint: UInt64) {
         let newCount = clipboardBridge.writePayload(payload)
         clipboardSync.recordRemoteApplied(payload, newChangeCount: newCount)
+        if fingerprint != 0 {
+            let token = sessionGeneration
+            io.async { self.bridge.clipboardApplied(sessionToken: token, fingerprint: fingerprint) }
+        }
         lastClipboardStatus = ClipboardSyncStatus(
             direction: .fromHost,
             summary: payload.summary(isEnglish: isEnglish),
@@ -1617,10 +1609,11 @@ final class AppModel: ObservableObject {
         guard let validated = clipboardSync.prepareOutgoing(payload, changeCount: changeCount, manual: manual) else {
             return
         }
+        let token = sessionGeneration
         let format = validated.format.rawValue
         let wireData = validated.wireData
         io.async {
-            self.bridge.sendClipboard(format: format, data: wireData)
+            self.bridge.sendClipboard(sessionToken: token, format: format, data: wireData, manual: manual)
         }
         lastClipboardStatus = ClipboardSyncStatus(
             direction: .toHost,
@@ -1634,37 +1627,46 @@ final class AppModel: ObservableObject {
 
     func toggleStreamAudio() {
         guard phase == .connected, audioEnabled else { return }
-        setAudioVolume(audio.isAudible ? 0 : audio.lastNonzeroVol, commit: true)
+        commitVolume("volume", audio.isAudible ? 0 : audio.lastNonzeroVol)
     }
 
-    func setAudioVolume(_ volume: Int, commit: Bool) {
-        guard phase == .connected, audioEnabled else { return }
-        let change = localAudioVolume.set(volume, commit: commit, in: audio)
-        updateAudio(change.state)
-        volumeCommands.update(change.commandVolume, for: .local, commit: commit) { [weak self] value, commit in
-            guard let self else { return }
-            self.io.async { self.bridge.setAudioVolume(value, commit: commit) }
+    func editVolume(_ control: String, stage: String, value: Int? = nil, page: String, token: UInt64) {
+        guard token == sessionGeneration, controlPage == page else { return }
+        var event: [String: Any] = ["action": "edit", "control": control, "stage": stage]
+        if let value { event["value"] = value }
+        if let value = bridge.ui(token, event)?["commit"] as? Int { commitVolume(control, value) }
+    }
+
+    private func finishVolumeEdits() {
+        guard let page = controlPage else { return }
+        for control in ["volume", "host_volume"] { editVolume(control, stage: "finish", page: page, token: sessionGeneration) }
+    }
+
+    private func commitVolume(_ control: String, _ value: Int) {
+        guard phase == .connected else { return }
+        let host = control == "host_volume", token = sessionGeneration
+        if host {
+            var next = audio
+            next.applyHostVolume(value)
+            updateAudio(next)
+        } else {
+            if !audioEnabled && value > 0 { setAudioEnabled(true) }
+            guard audioEnabled else { return }
+            updateAudio(localAudioVolume.set(value, commit: true, in: audio).state)
+        }
+        io.async {
+            guard self.bridge.currentSessionToken() == token else { return }
+            if host { self.bridge.setHostAudioVolume(value, commit: true) }
+            else { self.bridge.setAudioVolume(value, commit: true) }
         }
     }
 
     func toggleHostAudioMute() {
         guard phase == .connected else { return }
-        volumeCommands.cancel(.host)
         var next = audio
         next.applyHostVolume(next.hostVolume > 0 ? 0 : next.hostLastNonzeroVol)
         updateAudio(next)
         io.async { self.bridge.toggleHostAudioMute() }
-    }
-
-    func setHostAudioVolume(_ volume: Int, commit: Bool) {
-        guard phase == .connected else { return }
-        var next = audio
-        next.applyHostVolume(volume)
-        updateAudio(next)
-        volumeCommands.update(next.hostVolume, for: .host, commit: commit) { [weak self] value, commit in
-            guard let self else { return }
-            self.io.async { self.bridge.setHostAudioVolume(value, commit: commit) }
-        }
     }
 
     func setAudioOptions(lossless: Bool, channels: Int) {
@@ -1691,8 +1693,7 @@ final class AppModel: ObservableObject {
     }
 
     func setShowStatsHud(_ on: Bool) {
-        showStatsHud = on
-        defaults.set(on, forKey: "show_stats_hud")
+        savePref("show_stats_hud", on)
     }
 
     private static let feedbackPrefsKey = "feedback_prefs"
@@ -1709,29 +1710,56 @@ final class AppModel: ObservableObject {
         updateFeedbackPrefs(.defaults)
     }
 
-    private var streamPreferences: StreamPreferences {
-        StreamPreferences(defaults: defaults, deviceID: activeDevice?.id)
+    private func savePref(_ key: String, _ value: Any) {
+        io.async {
+            let r = self.bridge.dispatchResponse(["op": "set_mobile_pref", "setting": [key: value]])
+            if let error = r?["error"] as? String { DispatchQueue.main.async { self.showToast(error) } }
+        }
     }
 
-    private func loadStreamPreferences(for deviceID: String?) {
-        let prefs = StreamPreferences(defaults: defaults, deviceID: deviceID)
-        quality = prefs.quality
-        relayOnly = prefs.relayOnly
+    func refreshPrefs() {
+        guard let r = bridge.dispatchResponse(["op": "get_mobile_prefs"]), r["migrated"] as? Bool == true,
+              let p = r["prefs"] as? [String: Any], let mode = p["touch_mode"] as? String,
+              let orientation = (p["fullscreen_orientation"] as? String).flatMap(FullscreenOrientation.init(rawValue:)),
+              let multi = p["native_multi_touch"] as? Bool, let clip = p["clipboard_sync_enabled"] as? Bool,
+              let hud = p["show_stats_hud"] as? Bool else { return }
+        preferredTouchMode = mode == "direct" ? .direct : .trackpad
+        nativeMultiTouch = multi
+        touchMode = multi && touchCapable ? .native : preferredTouchMode
+        showStatsHud = hud
+        if fullscreenOrientation != orientation {
+            fullscreenOrientation = orientation
+            if layer == .fullscreen { applyFullscreenOrientation() }
+        }
+        if !clip { awaitingClipboardOff = false }
+        applyClipboardPreference(clip && !awaitingClipboardOff)
+        loadStreamPreferences(for: activeDevice?.id)
     }
 
-    func setQuality(_ next: QualityPrefs) {
-        let q = next.sanitized()
-        guard q != quality else { return }
-        quality = q
-        streamPreferences.save(q)
-        syncHostQuality()
+    private func loadStreamPreferences(for peer: String?) {
+        guard let stream = bridge.effectiveStream(peer) else { return }
+        if quality != stream.quality { quality = stream.quality }
+        if relayOnly != stream.relayOnly { relayOnly = stream.relayOnly }
+    }
+
+    func setQuality(_ key: String, _ value: Any) {
+        let peer = activeDevice?.id, token = sessionGeneration, fullscreen = layer == .fullscreen
+        io.async {
+            guard self.bridge.saveStream(peer: peer, changes: [key: value]), peer != nil,
+                  self.bridge.currentSessionToken() == token, let s = self.bridge.effectiveStream(peer) else { return }
+            self.sendHostQuality(fullscreen ? s.quality.hostRequest : QualityPrefs.hubPreview)
+        }
     }
 
     /// The hub's small preview gets a fixed low preset, fullscreen the user's choice. Read on
     /// the main queue and sent in order on `io`, so quick hub / fullscreen toggles end on the latest.
     private func syncHostQuality() {
-        let req = layer == .fullscreen ? quality.hostRequest : QualityPrefs.hubPreview
-        io.async { self.sendHostQuality(req) }
+        guard let peer = activeDevice?.id else { return }
+        let token = sessionGeneration, fullscreen = layer == .fullscreen
+        io.async {
+            guard self.bridge.currentSessionToken() == token, let s = self.bridge.effectiveStream(peer) else { return }
+            self.sendHostQuality(fullscreen ? s.quality.hostRequest : QualityPrefs.hubPreview)
+        }
     }
 
     private func sendHostQuality(_ req: QualityPrefs.HostRequest) {
@@ -1882,9 +1910,14 @@ final class AppModel: ObservableObject {
         }
     }
 
-    var hasActiveUnlockCredential: Bool {
-        guard let id = activeDevice?.id, !id.isEmpty else { return false }
-        return unlockCredentials[id] != nil
+    private func refreshCredentialRow() {
+        guard remoteLocked, remoteCanUnlock, let id = activeDevice?.id else {
+            hasActiveUnlockCredential = false
+            return
+        }
+        let saved = unlockCredentials[id].map { ["kind": $0.isPin ? "pin" : "password", "automatic": $0.auto] as [String: Any] }
+        let reply = bridge.ui(sessionGeneration, ["action": "unlock_view", "saved": (saved as Any?) ?? NSNull()])
+        hasActiveUnlockCredential = reply?["saved"] is [String: Any]
     }
 
     func triggerManualUnlock() {
@@ -1912,15 +1945,55 @@ final class AppModel: ObservableObject {
         }
     }
 
+    private func clearCaptureViews() {
+        monitors = []; currentMonitor = -1
+        streamWindowList = []; hubWindows = []
+        appIcons = [:]; dockIcons = [:]; windowThumbs = [:]
+    }
+
+    private func stopEngineSession() {
+        let token = sessionGeneration
+        io.async { self.bridge.disconnect(token) }
+    }
+
+    private func applyPresentation(_ view: [String: Any]) {
+        guard let s = view["session"] as? [String: Any], let token = s["token"] as? NSNumber,
+              matchesSessionToken(token.uint64Value), s["peer_id"] as? String == activeDevice?.id,
+              let name = view["layer"] as? String, let shell = AppLayer(rawValue: name) else { return }
+        if layer != shell { layer = shell }
+        let page = s["page"] as? String
+        if page != controlPage { controlPage = page }
+        let privacy = (s["privacy"] as? [String: Any])?["mode"] as? String
+        if privacyMode != privacy { privacyMode = privacy }
+    }
+
+    func refreshPresentation() {
+        // Queued native callbacks may follow a synchronous navigation. Read the current owner, not the old page.
+        if let view = bridge.dispatchResponse(["op": "ui_snapshot"])?["view"] as? [String: Any] { applyPresentation(view) }
+    }
+
+    @discardableResult func navigate(_ event: [String: Any]) -> Bool {
+        guard let reply = bridge.ui(sessionGeneration, event), let view = reply["view"] as? [String: Any] else { return false }
+        if let commits = reply["commits"] as? [String: Int] { for (c, v) in commits { commitVolume(c, v) } }
+        applyPresentation(view)
+        return true
+    }
+
     func setSessionSheetPresented(_ presented: Bool) {
-        sessionSheetPresented = presented
-        if presented { cancelShortcut(); retireDirectIme() }
-        if !presented { maybeOpenNoDisplayPrompt() }
+        if layer == .fullscreen {
+            if presented {
+                guard navigate(["action": "open_page", "page": "root"]) else { return }
+            } else if controlPage != nil {
+                if controlPage != "root" { navigate(["action": "back"]) }
+                navigate(["action": "back"])
+            }
+        } else { hubSheetPresented = presented }
+        if presented { cancelShortcut(); retireDirectIme() } else { maybeOpenNoDisplayPrompt() }
     }
 
     private func resetVirtualDisplayControls() {
         resetHostInputCapabilities()
-        sessionSheetPresented = false
+        hubSheetPresented = false
         createVirtualDisplayOpen = false
         creatingDisplayForNoDisplay = false
         vdriverStatus = .notInstalled
@@ -1932,6 +2005,8 @@ final class AppModel: ObservableObject {
         privacyTimeoutWork?.cancel()
         privacyTimeoutWork = nil
         privacyReported = false
+        privacyMode = nil
+        controlPage = nil
         privacyScreen = false
         privacyAllowed = false
         privacyPhysical = false
@@ -1942,8 +2017,9 @@ final class AppModel: ObservableObject {
         unlockPolicy.reset()
         remoteLocked = false
         remoteCanUnlock = false
+        hasActiveUnlockCredential = false
         remoteRelativeMouse = false
-        autoImePolicy.reset()
+        autoImeActiveField = 0
     }
 
     private func maybeOpenNoDisplayPrompt() {
@@ -1951,12 +2027,6 @@ final class AppModel: ObservableObject {
               !vdisplayPreferences.hasAuto, !autoDisplayPromptHandled, !createVirtualDisplayOpen,
               !sessionSheetPresented else { return }
         openCreateVirtualDisplay()
-    }
-
-    func setFullscreenOrientation(_ value: FullscreenOrientation) {
-        fullscreenOrientation = value
-        defaults.set(value.rawValue, forKey: "fullscreen_orientation")
-        if layer == .fullscreen { applyFullscreenOrientation() }
     }
 
     private func applyFullscreenOrientation() {
@@ -1978,7 +2048,7 @@ final class AppModel: ObservableObject {
         let target: FullscreenOrientation = scene.interfaceOrientation.isLandscape ? .portrait : .landscape
         if layer == .fullscreen {
             fullscreenOrientation = target
-            defaults.set(target.rawValue, forKey: "fullscreen_orientation")
+            savePref("fullscreen_orientation", target.rawValue)
         }
         requestOrientation(target, in: scene)
     }
@@ -2027,8 +2097,11 @@ final class AppModel: ObservableObject {
     // the same as the screen view's mouse and touch input. Keys and clicks therefore reach the
     // computer in the order they were made: a modifier release cannot land after the next click.
 
-    /// Keyboard and pointer actions can only target a decoded frame for a live display.
-    var canSendSessionInput: Bool { backgroundSince == nil && layer == .fullscreen && phase == .connected && !previewNeedsFreshCapture && !monitorSwitch.isPending && hasFirstFrame && !hasBlockingHint && !(hasReportedMonitors && monitors.isEmpty) }
+    var hasLivePicture: Bool { backgroundSince == nil && layer == .fullscreen && phase == .connected && !previewNeedsFreshCapture && !monitorSwitch.isPending && hasFirstFrame && !hasBlockingHint && !(hasReportedMonitors && monitors.isEmpty) }
+
+    var canSendSessionInput: Bool {
+        hasLivePicture && sessionGeneration != 0 && inputUnlocked && UIApplication.shared.applicationState == .active && !createVirtualDisplayOpen
+    }
 
     func tapKey(_ scan: Int) {
         guard canSendSessionInput else { return }
@@ -2065,16 +2138,24 @@ final class AppModel: ObservableObject {
         bridge.text(s)
     }
 
-    func sendImeTapUp() {
-        guard canSendSessionInput, feedbackPrefs.tapTextAutoIme else { return }
-        let seq = autoImePolicy.nextSequence()
-        bridge.imeTapUp(sessionToken: sessionGeneration, seq: seq)
+    func syncAutoIme(barOpen: Bool) {
+        guard sessionIsAlive else { return }
+        bridge.autoImeSetup(sessionToken: sessionGeneration, enabled: feedbackPrefs.tapTextAutoIme, barOpen: barOpen)
+    }
+
+    func dismissAutoIme() {
+        autoImeActiveField = 0
+        bridge.autoImeDismiss(sessionToken: sessionGeneration)
+    }
+
+    private func nextAutoImeSeq() -> UInt32 {
+        autoImeSeq = autoImeSeq == UInt32.max ? 1 : autoImeSeq + 1
+        return autoImeSeq
     }
 
     func sendImeProbe(nx: CGFloat, ny: CGFloat) {
         guard canSendSessionInput, feedbackPrefs.tapTextAutoIme else { return }
-        let seq = autoImePolicy.nextSequence()
-        bridge.imeProbe(sessionToken: sessionGeneration, seq: seq, nx: Float(nx), ny: Float(ny))
+        bridge.imeProbe(sessionToken: sessionGeneration, seq: nextAutoImeSeq(), nx: Float(nx), ny: Float(ny))
     }
 
     func releaseAllInput() {
@@ -2094,7 +2175,16 @@ final class AppModel: ObservableObject {
     var onPictureChange: () -> Void = {}
 
     /// Main queue: host Auto-IME probe requested opening or closing the system keyboard.
-    var onAutoImeAction: (AutoImePolicy.Action) -> Void = { _ in }
+    var onAutoImeDirective: (AutoImeDirective) -> Void = { _ in }
+
+    /// Main queue: Rust input_surface confirmed a tap at normalized stream coordinates.
+    var onConfirmedTapHook: (CGFloat, CGFloat) -> Void = { _, _ in }
+
+    /// Main queue: Rust input_surface requested toggling the keyboard bar (3-finger tap).
+    var onToggleKeyboardHook: () -> Void = {}
+
+    /// Main queue: Rust IME reducer emitted chord text while modifiers are active.
+    var onImeChordTextHook: (UInt64, String) -> Void = { _, _ in }
 
     /// The session view that installed `onReleasedAll` / `onPictureChange`. A view fading out
     /// after a quick fullscreen → hub → fullscreen must not clear the new view's hooks.
@@ -2105,13 +2195,19 @@ final class AppModel: ObservableObject {
         releasedAll: @escaping () -> Void,
         pictureChange: @escaping () -> Void,
         gamepadRumble: @escaping (UInt64, Int, UInt8, UInt8) -> Void,
-        autoImeAction: @escaping (AutoImePolicy.Action) -> Void = { _ in }
+        autoImeDirective: @escaping (AutoImeDirective) -> Void = { _ in },
+        confirmedTap: @escaping (CGFloat, CGFloat) -> Void = { _, _ in },
+        toggleKeyboard: @escaping () -> Void = {},
+        imeChordText: @escaping (UInt64, String) -> Void = { _, _ in }
     ) {
         inputHooksOwner = owner
         onReleasedAll = releasedAll
         onPictureChange = pictureChange
         onGamepadRumble = gamepadRumble
-        onAutoImeAction = autoImeAction
+        onAutoImeDirective = autoImeDirective
+        onConfirmedTapHook = confirmedTap
+        onToggleKeyboardHook = toggleKeyboard
+        onImeChordTextHook = imeChordText
     }
 
     func removeInputHooks(owner: UUID) {
@@ -2120,7 +2216,10 @@ final class AppModel: ObservableObject {
         onReleasedAll = {}
         onPictureChange = {}
         onGamepadRumble = { _, _, _, _ in }
-        onAutoImeAction = { _ in }
+        onAutoImeDirective = { _ in }
+        onConfirmedTapHook = { _, _ in }
+        onToggleKeyboardHook = {}
+        onImeChordTextHook = { _, _ in }
     }
 
     /// Until the new monitor's first frame shows, the old picture is not what input lands on:
@@ -2174,7 +2273,7 @@ final class AppModel: ObservableObject {
                 let targetWindow: RunningWindowItem? = targetDisplay != nil ? self.activeWindow : nil
                 self.connect(device, initialDisplay: targetDisplay, window: targetWindow, retryingFirstFrame: true)
             } else {
-                self.io.async { self.bridge.disconnect() }
+                self.stopEngineSession()
                 self.onSessionState("error", self.tr("等待画面超时，请重新连接。", "Timed out waiting for video. Please reconnect."))
             }
         }
@@ -2212,16 +2311,7 @@ final class AppModel: ObservableObject {
 
     func onSessionState(_ state: String, _ message: String) {
         guard inSession else { return }
-        let p: SessionPhase
-        switch state {
-        case "connecting": p = .connecting
-        case "waiting_consent": p = .waitingConsent
-        case "connected": p = .connected
-        case "paused": p = .paused
-        case "disconnected": p = .disconnected
-        case "error": p = .error
-        default: return
-        }
+        guard let p = SessionPhase(rawValue: state), p != .idle else { return }
         let previous = phase
         if p != .connected { pictureInPicture.cancel() }
         let redialing = p == .connecting && (previous == .connected || previous == .paused || hasNoDisplay)
@@ -2236,7 +2326,7 @@ final class AppModel: ObservableObject {
         if previous == .connected && p != .connected {
             retireDirectIme()
             if !redialing { releaseAllInput() }
-            if p == .paused || redialing { volumeCommands.flushAll() }
+            if p == .paused || redialing { finishVolumeEdits() }
             hostCursor.update(nil)
         }
         if redialing {
@@ -2275,9 +2365,9 @@ final class AppModel: ObservableObject {
             }
             cancelShortcut()
             resetMonitorSwitch()
+            bridge.setActiveSessionToken(0)
             audioPlayer.reset(sessionToken: 0)
             bridge.video.reset(sessionToken: 0)
-            volumeCommands.cancelAll()
             if layer == .fullscreen {
                 hubWindows = WindowCardOrder.reconcile(shown: [], incoming: streamWindowList)
                 layer = .hub
@@ -2286,6 +2376,7 @@ final class AppModel: ObservableObject {
             hasFirstFrame = false
             resetVirtualDisplayControls()
             clipboardSync.resetSession(currentChangeCount: clipboardBridge.changeCount)
+            pendingRemoteClipboardFingerprint = 0
             lastClipboardStatus = nil
             telemetry.stats = LiveStats()
             UIApplication.shared.isIdleTimerDisabled = false
@@ -2328,7 +2419,7 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func onMonitors(_ json: String, current: Int) {
+    func onMonitors(_ json: String, current: Int?) {
         guard sessionIsAlive, let list = try? JSONDecoder().decode([MonitorInfo].self, from: Data(json.utf8)) else { return }
         defer {
             rememberWorkspace()
@@ -2342,7 +2433,7 @@ final class AppModel: ObservableObject {
         hasReportedMonitors = true
         if monitors != list { monitors = list }
         updateFirstFrameTimeout()
-        let nextIndex = selected?.index ?? 0
+        let nextIndex = selected?.index ?? -1
         if currentMonitor != nextIndex { currentMonitor = nextIndex }
 
         switch monitorSwitch.step {
@@ -2596,11 +2687,11 @@ final class AppModel: ObservableObject {
         cursorOrder.append(id)
     }
 
-    func onCursorPos(visible: Bool, x: Int, y: Int) {
+    func onCursorPos(visible: Bool, xNorm: CGFloat, yNorm: CGFloat) {
         guard phase == .connected, backgroundSince == nil else { return }
         guard visible else { hostCursor.update(nil); return }
-        func normalized(_ value: Int) -> CGFloat { CGFloat(min(max(value, 0), 65535)) / 65535 }
-        hostCursor.update(CGPoint(x: normalized(x), y: normalized(y)))
+        func clamped(_ value: CGFloat) -> CGFloat { value.isFinite ? min(max(value, 0), 1) : 0 }
+        hostCursor.update(CGPoint(x: clamped(xNorm), y: clamped(yNorm)))
     }
 
     func onCursorHidden() {
@@ -2612,7 +2703,8 @@ final class AppModel: ObservableObject {
     func onRouteChanged(_ relayOnly: Bool) {
         if self.relayOnly != relayOnly {
             self.relayOnly = relayOnly
-            streamPreferences.saveRelayOnly(relayOnly)
+            let peer = activeDevice?.id
+            io.async { _ = self.bridge.saveStream(peer: peer, changes: ["relay_only": relayOnly]) }
         }
     }
 
@@ -2623,20 +2715,44 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func onImeTarget(seq: UInt32, field: UInt32) {
+    func onImeTarget(seq: UInt32, field: UInt32, autoIme: AutoImeDirective? = nil) {
         guard sessionIsAlive else { return }
-        let previous = autoImePolicy.activeField
-        let action = autoImePolicy.onTarget(seq: seq, field: field, enabled: feedbackPrefs.tapTextAutoIme)
+        let previous = autoImeActiveField
         if seq == 0 && field == 0 {
             // A manual route takeover keeps the same session token and may skip connecting.
             // The new stream must advertise touch and driver status again.
             resetHostInputCapabilities()
-        } else if previous != 0 && previous != autoImePolicy.activeField {
+            return
+        }
+        if let directive = autoIme {
+            switch directive {
+            case .open(let nextField, _, _, _):
+                if previous != 0 && previous != nextField { retireDirectIme() }
+                autoImeActiveField = nextField
+            case .close:
+                if previous != 0 { retireDirectIme() }
+                autoImeActiveField = 0
+            }
+            onAutoImeDirective(directive)
+        } else if previous != 0 && previous != field {
             retireDirectIme()
+            autoImeActiveField = field
         }
-        if action != .none {
-            onAutoImeAction(action)
-        }
+    }
+
+    func onConfirmedTap(nx: CGFloat, ny: CGFloat) {
+        guard sessionIsAlive else { return }
+        onConfirmedTapHook(nx, ny)
+    }
+
+    func onToggleKeyboard() {
+        guard sessionIsAlive else { return }
+        onToggleKeyboardHook()
+    }
+
+    func onImeChordText(generation: UInt64, text: String) {
+        guard acceptsDirectIme(token: sessionGeneration, epoch: generation), !text.isEmpty else { return }
+        onImeChordTextHook(generation, text)
     }
 
     func onLockState(locked: Bool, canUnlock: Bool) {
@@ -2644,9 +2760,14 @@ final class AppModel: ObservableObject {
         let hostId = activeDevice?.id ?? ""
         let hasAuto = !hostId.isEmpty && unlockCredentials[hostId]?.auto == true
         let shouldAuto = unlockPolicy.onLockState(locked: locked, canUnlock: canUnlock, hasAutoCredential: hasAuto)
+        if locked && inputUnlocked {
+            onReleasedAll()
+            onPictureChange()
+        }
+        if inputUnlocked == locked { inputUnlocked = !locked }
         if remoteLocked != unlockPolicy.remoteLocked { retireDirectIme(); remoteLocked = unlockPolicy.remoteLocked }
-        if remoteLocked { virtualGamepadOpen = false }
         if remoteCanUnlock != unlockPolicy.remoteCanUnlock { remoteCanUnlock = unlockPolicy.remoteCanUnlock }
+        refreshCredentialRow()
         if shouldAuto, let cred = unlockVault.read(hostId: hostId) {
             let secret = cred.secret
             let isPin = cred.meta.isPin

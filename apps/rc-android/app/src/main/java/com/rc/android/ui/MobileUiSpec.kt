@@ -2,168 +2,324 @@
 package com.rc.android.ui
 
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 
+enum class MobileControlCenterMenuItem { Quality, Security, KeyboardShortcuts, TouchFeedback, Guide, Input }
+
 object MobileUiTokens {
+    val dockTrayHeight = 65.dp
+    val dockTileSize = 37.7.dp
+    val dockPadV = 13.65.dp
+    val dockPadH = 14.95.dp
+    val dockGap = 10.9.dp
+    val dockRadius = 20.8.dp
+    val dockDividerHeight = 49.4.dp
+    val dockDividerMargin = 13.dp
+    val dockDotSize = 3.9.dp
+    val dockIconRadius = 10.6.dp
+    val dockGlyphSize = 22.6.dp
+    const val gestureTouchpadLongPressMs = 380L
+    const val gestureDirectLongPressMs = 300L
+    const val gestureDirectDoubleTapWindowMs = 400L
+    const val gestureDirectDoubleTapMaxDistDp = 44f
+    const val gestureTrackpadDoubleTapWindowMs = 180L
+    const val gestureTrackpadDoubleTapLiftMaxMs = 260L
+    const val gestureTwoFingerTapMaxMs = 270L
+    const val gestureThreeFingerTapMaxMs = 280L
+    const val gestureModifierLockWindowMs = 380L
+    const val hubLayoutGap = 12f
+    const val hubLayoutCardGap = 12f
+    const val hubLayoutCardMinW = 150f
+    const val hubLayoutCardMaxW = 240f
+    const val hubLayoutSideListMinW = 314f
+    const val hubLayoutTvMaxFraction = 0.66f
+    const val hubLayoutSideBias = 0.9f
+    const val hubLayoutDockRoom = 72f
+    const val hubLayoutCardAspectHeight = 10.8f
+    const val hubLayoutCardAspectWidth = 16f
+    const val hubLayoutStageMismatchThreshold = 0.04f
+    const val hubLayoutStagePadRatio = 0.055f
+    const val hubLayoutStagePadMin = 6f
+    const val hubLayoutStagePadMax = 14f
+    const val hubLayoutStageInnerRadiusMin = 5f
+    const val hubLayoutStageInnerRadiusMax = 10f
+    const val displaySpecLongMin = 1280
+    const val displaySpecLongMax = 3840
+    const val displaySpecShortMin = 720
+    const val displaySpecShortMax = 2160
+    const val displaySpecHzMin = 60
+    const val displaySpecHzMax = 240
+    const val displaySpecFollowFallbackW = 1920
+    const val displaySpecFollowFallbackH = 1080
+    const val displaySpecFollowMinLong = 640
+    const val displaySpecFollowMinShort = 480
+    val radiiCard = 22.dp
+    val radiiSheet = 30.dp
+    val radiiButton = 15.dp
+    val radiiPill = 999.dp
+    val controlCenterPageGap = 11.dp
+    val controlCenterPageGapNarrow = 9.dp
+    val controlCenterPageGapTablet = 13.dp
+    val controlCenterColumnGap = 16.dp
+    val controlCenterColumnGapTablet = 18.dp
+    val controlCenterCardGap = 10.dp
+    val controlCenterCardGapTablet = 11.dp
+    val controlCenterOrbToPillsGap = 10.dp
+    val controlCenterOrbToPillsGapDual = 13.dp
+    val controlCenterOrbToPillsGapTablet = 14.dp
+    val controlCenterPillsToAudioGap = 10.dp
+    val controlCenterPillsToAudioGapDual = 11.dp
+    val controlCenterPillsToAudioGapTablet = 12.dp
+    val controlCenterOrbGap = 2.dp
+    val controlCenterOrbSize = 44.dp
+    val controlCenterOrbSizeNarrow = 40.dp
+    val controlCenterOrbSizeTablet = 46.dp
+    val controlCenterOrbIconSize = 18.dp
+    val controlCenterOrbIconSizeNarrow = 16.dp
+    val controlCenterSplitPillGap = 8.dp
+    val controlCenterSplitPillHeight = 50.dp
+    val controlCenterSplitPillHeightNarrow = 46.dp
+    val controlCenterSplitPillHeightTablet = 52.dp
+    val controlCenterNavRowMinHeight = 40.dp
+    val controlCenterNavRowPadH = 14.dp
+    val controlCenterNavRowPadHNarrow = 11.dp
+    val controlCenterNavItemGap = 10.dp
+    val controlCenterNavItemGapNarrow = 8.dp
+    val controlCenterNavIconBgSize = 28.dp
+    val controlCenterNavIconBgSizeNarrow = 26.dp
+    val controlCenterNavIconSize = 15.dp
+    val controlCenterNavHairlineStart = 50.dp
+    val controlCenterNavHairlineStartNarrow = 44.dp
+    val controlCenterNavHairlineEnd = 16.dp
+    val controlCenterNavHairlineEndNarrow = 11.dp
+    val controlCenterDualMaxHeight = 408.dp
+    val controlCenterSingleMaxHeight = 680.dp
+    val controlCenterAudioCardGap = 10.dp
+    val controlCenterSliderHeight = 34.dp
+    val controlCenterSliderHeightTablet = 36.dp
+    val controlCenterNarrowWidth = 390.dp
+    val controlCenterDualMinWidth = 580.dp
+    val controlCenterTabletMinWidth = 960.dp
+    val controlCenterTabletMinHeight = 560.dp
+    val colorsDarkBg = Color(0xFF05060A)
+    val colorsDarkSurface = Color(0x14FFFFFF)
+    val colorsDarkCard = Color(0xFF15161B)
+    val colorsDarkField = Color(0x1AFFFFFF)
+    val colorsDarkBorder = Color(0x16FFFFFF)
+    val colorsDarkTextPrimary = Color(0xFFF5F5F7)
+    val colorsDarkTextSecondary = Color(0x99EBEBF5)
+    val colorsDarkTextTertiary = Color(0x57EBEBF5)
+    val colorsDarkAccent = Color(0xFFF5F5F7)
+    val colorsDarkOnPrimary = Color(0xFF141519)
+    val colorsDarkSuccess = Color(0xFF30D158)
+    val colorsDarkSuccessText = Color(0xFF30D158)
+    val colorsDarkWarning = Color(0xFFFFD60A)
+    val colorsDarkWarningText = Color(0xFFFFD60A)
+    val colorsDarkDanger = Color(0xFFFF453A)
+    val colorsDarkDangerText = Color(0xFFFF6961)
+    val colorsDarkDangerTint = Color(0x29FF453A)
+    val colorsDarkDockBg = Color(0x781A1C26)
+    val colorsDarkDockBorder = Color(0x33FFFFFF)
+    val colorsDarkDockSep = Color(0x29FFFFFF)
+    val colorsDarkDockDot = Color(0xE6FFFFFF)
+    val colorsDarkSheetBg = Color(0xB8161822)
+    val colorsDarkSheetBorder = Color(0x2EFFFFFF)
+    val colorsDarkSheetBackdrop = Color(0x8F000000)
+    val colorsDarkPopBg = Color(0xC21A1C26)
+    val colorsDarkPopBorder = Color(0x33FFFFFF)
+    val colorsLightBg = Color(0xFFEEF1F6)
+    val colorsLightSurface = Color(0xC7FFFFFF)
+    val colorsLightCard = Color(0xCCFFFFFF)
+    val colorsLightField = Color(0x1C767680)
+    val colorsLightBorder = Color(0x1C3C3C43)
+    val colorsLightTextPrimary = Color(0xFF1D1D1F)
+    val colorsLightTextSecondary = Color(0x9E3C3C43)
+    val colorsLightTextTertiary = Color(0x613C3C43)
+    val colorsLightAccent = Color(0xFF1D1D1F)
+    val colorsLightOnPrimary = Color(0xFFFFFFFF)
+    val colorsLightSuccess = Color(0xFF34C759)
+    val colorsLightSuccessText = Color(0xFF248A3D)
+    val colorsLightWarning = Color(0xFFFF9F0A)
+    val colorsLightWarningText = Color(0xFFB86800)
+    val colorsLightDanger = Color(0xFFFF3B30)
+    val colorsLightDangerText = Color(0xFFD70015)
+    val colorsLightDangerTint = Color(0x1CFF3B30)
+    val colorsLightDockBg = Color(0xA6FFFFFF)
+    val colorsLightDockBorder = Color(0x20000000)
+    val colorsLightDockSep = Color(0x1A000000)
+    val colorsLightDockDot = Color(0xB8000000)
+    val colorsLightSheetBg = Color(0xCCFAFBFE)
+    val colorsLightSheetBorder = Color(0xA6FFFFFF)
+    val colorsLightSheetBackdrop = Color(0x42121622)
+    val colorsLightPopBg = Color(0xD4FFFFFF)
+    val colorsLightPopBorder = Color(0xB8FFFFFF)
+    const val capsuleStandaloneRotate = true
+    val capsuleToggleActiveFill = Color(0xF2FFFFFF)
+    val capsuleToggleActiveInk = Color(0xFF141519)
+    val controlCenterMenuOrder = listOf(MobileControlCenterMenuItem.Quality, MobileControlCenterMenuItem.Security, MobileControlCenterMenuItem.KeyboardShortcuts, MobileControlCenterMenuItem.TouchFeedback, MobileControlCenterMenuItem.Guide)
+
     object Dock {
-        val trayHeight: Dp = 65.dp
-        val tileSize: Dp = 37.7.dp
-        val padV: Dp = 13.65.dp
-        val padH: Dp = 14.95.dp
-        val gap: Dp = 10.9.dp
-        val radius: Dp = 20.8.dp
-        val dividerHeight: Dp = 49.4.dp
-        val dividerMargin: Dp = 13.dp
-        val dotSize: Dp = 3.9.dp
-        val iconRadius: Dp = 10.6.dp
-        val glyphSize: Dp = 22.6.dp
+        val trayHeight = MobileUiTokens.dockTrayHeight
+        val tileSize = MobileUiTokens.dockTileSize
+        val padV = MobileUiTokens.dockPadV
+        val padH = MobileUiTokens.dockPadH
+        val gap = MobileUiTokens.dockGap
+        val radius = MobileUiTokens.dockRadius
+        val dividerHeight = MobileUiTokens.dockDividerHeight
+        val dividerMargin = MobileUiTokens.dockDividerMargin
+        val dotSize = MobileUiTokens.dockDotSize
+        val iconRadius = MobileUiTokens.dockIconRadius
+        val glyphSize = MobileUiTokens.dockGlyphSize
     }
     object Gesture {
-        const val touchpadLongPressMs: Long = 380L
-        const val directLongPressMs: Long = 300L
-        const val directDoubleTapWindowMs: Long = 400L
-        const val directDoubleTapMaxDistDp: Float = 44f
-        const val trackpadDoubleTapWindowMs: Long = 180L
-        const val trackpadDoubleTapLiftMaxMs: Long = 260L
-        const val twoFingerTapMaxMs: Long = 270L
-        const val threeFingerTapMaxMs: Long = 280L
-        const val modifierLockWindowMs: Long = 380L
+        const val touchpadLongPressMs = MobileUiTokens.gestureTouchpadLongPressMs
+        const val directLongPressMs = MobileUiTokens.gestureDirectLongPressMs
+        const val directDoubleTapWindowMs = MobileUiTokens.gestureDirectDoubleTapWindowMs
+        const val directDoubleTapMaxDistDp = MobileUiTokens.gestureDirectDoubleTapMaxDistDp
+        const val trackpadDoubleTapWindowMs = MobileUiTokens.gestureTrackpadDoubleTapWindowMs
+        const val trackpadDoubleTapLiftMaxMs = MobileUiTokens.gestureTrackpadDoubleTapLiftMaxMs
+        const val twoFingerTapMaxMs = MobileUiTokens.gestureTwoFingerTapMaxMs
+        const val threeFingerTapMaxMs = MobileUiTokens.gestureThreeFingerTapMaxMs
+        const val modifierLockWindowMs = MobileUiTokens.gestureModifierLockWindowMs
     }
     object HubLayout {
-        const val gap: Float = 12f
-        const val cardGap: Float = 12f
-        const val cardMinW: Float = 150f
-        const val cardMaxW: Float = 240f
-        const val sideListMinW: Float = 314f
-        const val tvMaxFraction: Float = 0.66f
-        const val sideBias: Float = 0.9f
-        const val dockRoom: Float = 72f
-        const val cardAspectHeight: Float = 10.8f
-        const val cardAspectWidth: Float = 16f
-        const val stageMismatchThreshold: Float = 0.04f
-        const val stagePadRatio: Float = 0.055f
-        const val stagePadMin: Float = 6f
-        const val stagePadMax: Float = 14f
-        const val stageInnerRadiusMin: Float = 5f
-        const val stageInnerRadiusMax: Float = 10f
+        const val gap = MobileUiTokens.hubLayoutGap
+        const val cardGap = MobileUiTokens.hubLayoutCardGap
+        const val cardMinW = MobileUiTokens.hubLayoutCardMinW
+        const val cardMaxW = MobileUiTokens.hubLayoutCardMaxW
+        const val sideListMinW = MobileUiTokens.hubLayoutSideListMinW
+        const val tvMaxFraction = MobileUiTokens.hubLayoutTvMaxFraction
+        const val sideBias = MobileUiTokens.hubLayoutSideBias
+        const val dockRoom = MobileUiTokens.hubLayoutDockRoom
+        const val cardAspectHeight = MobileUiTokens.hubLayoutCardAspectHeight
+        const val cardAspectWidth = MobileUiTokens.hubLayoutCardAspectWidth
+        const val stageMismatchThreshold = MobileUiTokens.hubLayoutStageMismatchThreshold
+        const val stagePadRatio = MobileUiTokens.hubLayoutStagePadRatio
+        const val stagePadMin = MobileUiTokens.hubLayoutStagePadMin
+        const val stagePadMax = MobileUiTokens.hubLayoutStagePadMax
+        const val stageInnerRadiusMin = MobileUiTokens.hubLayoutStageInnerRadiusMin
+        const val stageInnerRadiusMax = MobileUiTokens.hubLayoutStageInnerRadiusMax
     }
     object DisplaySpec {
-        const val longMin: Int = 1280
-        const val longMax: Int = 3840
-        const val shortMin: Int = 720
-        const val shortMax: Int = 2160
-        const val hzMin: Int = 60
-        const val hzMax: Int = 240
-        const val followFallbackW: Int = 1920
-        const val followFallbackH: Int = 1080
-        const val followMinLong: Int = 640
-        const val followMinShort: Int = 480
+        const val longMin = MobileUiTokens.displaySpecLongMin
+        const val longMax = MobileUiTokens.displaySpecLongMax
+        const val shortMin = MobileUiTokens.displaySpecShortMin
+        const val shortMax = MobileUiTokens.displaySpecShortMax
+        const val hzMin = MobileUiTokens.displaySpecHzMin
+        const val hzMax = MobileUiTokens.displaySpecHzMax
+        const val followFallbackW = MobileUiTokens.displaySpecFollowFallbackW
+        const val followFallbackH = MobileUiTokens.displaySpecFollowFallbackH
+        const val followMinLong = MobileUiTokens.displaySpecFollowMinLong
+        const val followMinShort = MobileUiTokens.displaySpecFollowMinShort
     }
     object Radii {
-        val card: Dp = 16.dp
-        val sheet: Dp = 24.dp
-        val button: Dp = 12.dp
-        val pill: Dp = 999.dp
+        val card = MobileUiTokens.radiiCard
+        val sheet = MobileUiTokens.radiiSheet
+        val button = MobileUiTokens.radiiButton
+        val pill = MobileUiTokens.radiiPill
     }
     object ControlCenter {
-        val pageGap: Dp = 11.dp
-        val pageGapNarrow: Dp = 9.dp
-        val pageGapTablet: Dp = 13.dp
-        val columnGap: Dp = 16.dp
-        val columnGapTablet: Dp = 18.dp
-        val cardGap: Dp = 10.dp
-        val cardGapTablet: Dp = 11.dp
-        val orbToPillsGap: Dp = 10.dp
-        val orbToPillsGapDual: Dp = 13.dp
-        val orbToPillsGapTablet: Dp = 14.dp
-        val pillsToAudioGap: Dp = 10.dp
-        val pillsToAudioGapDual: Dp = 11.dp
-        val pillsToAudioGapTablet: Dp = 12.dp
-        val orbGap: Dp = 2.dp
-        val orbSize: Dp = 44.dp
-        val orbSizeNarrow: Dp = 40.dp
-        val orbSizeTablet: Dp = 46.dp
-        val orbIconSize: Dp = 18.dp
-        val orbIconSizeNarrow: Dp = 16.dp
-        val splitPillGap: Dp = 8.dp
-        val splitPillHeight: Dp = 50.dp
-        val splitPillHeightNarrow: Dp = 46.dp
-        val splitPillHeightTablet: Dp = 52.dp
-        val navRowMinHeight: Dp = 40.dp
-        val navRowPadH: Dp = 14.dp
-        val navRowPadHNarrow: Dp = 11.dp
-        val navItemGap: Dp = 10.dp
-        val navItemGapNarrow: Dp = 8.dp
-        val navIconBgSize: Dp = 28.dp
-        val navIconBgSizeNarrow: Dp = 26.dp
-        val navIconSize: Dp = 15.dp
-        val navHairlineStart: Dp = 50.dp
-        val navHairlineStartNarrow: Dp = 44.dp
-        val navHairlineEnd: Dp = 16.dp
-        val navHairlineEndNarrow: Dp = 11.dp
-        val dualMaxHeight: Dp = 408.dp
-        val singleMaxHeight: Dp = 680.dp
-        val audioCardGap: Dp = 10.dp
-        val sliderHeight: Dp = 34.dp
-        val sliderHeightTablet: Dp = 36.dp
+        val pageGap = MobileUiTokens.controlCenterPageGap
+        val pageGapNarrow = MobileUiTokens.controlCenterPageGapNarrow
+        val pageGapTablet = MobileUiTokens.controlCenterPageGapTablet
+        val columnGap = MobileUiTokens.controlCenterColumnGap
+        val columnGapTablet = MobileUiTokens.controlCenterColumnGapTablet
+        val cardGap = MobileUiTokens.controlCenterCardGap
+        val cardGapTablet = MobileUiTokens.controlCenterCardGapTablet
+        val orbToPillsGap = MobileUiTokens.controlCenterOrbToPillsGap
+        val orbToPillsGapDual = MobileUiTokens.controlCenterOrbToPillsGapDual
+        val orbToPillsGapTablet = MobileUiTokens.controlCenterOrbToPillsGapTablet
+        val pillsToAudioGap = MobileUiTokens.controlCenterPillsToAudioGap
+        val pillsToAudioGapDual = MobileUiTokens.controlCenterPillsToAudioGapDual
+        val pillsToAudioGapTablet = MobileUiTokens.controlCenterPillsToAudioGapTablet
+        val orbGap = MobileUiTokens.controlCenterOrbGap
+        val orbSize = MobileUiTokens.controlCenterOrbSize
+        val orbSizeNarrow = MobileUiTokens.controlCenterOrbSizeNarrow
+        val orbSizeTablet = MobileUiTokens.controlCenterOrbSizeTablet
+        val orbIconSize = MobileUiTokens.controlCenterOrbIconSize
+        val orbIconSizeNarrow = MobileUiTokens.controlCenterOrbIconSizeNarrow
+        val splitPillGap = MobileUiTokens.controlCenterSplitPillGap
+        val splitPillHeight = MobileUiTokens.controlCenterSplitPillHeight
+        val splitPillHeightNarrow = MobileUiTokens.controlCenterSplitPillHeightNarrow
+        val splitPillHeightTablet = MobileUiTokens.controlCenterSplitPillHeightTablet
+        val navRowMinHeight = MobileUiTokens.controlCenterNavRowMinHeight
+        val navRowPadH = MobileUiTokens.controlCenterNavRowPadH
+        val navRowPadHNarrow = MobileUiTokens.controlCenterNavRowPadHNarrow
+        val navItemGap = MobileUiTokens.controlCenterNavItemGap
+        val navItemGapNarrow = MobileUiTokens.controlCenterNavItemGapNarrow
+        val navIconBgSize = MobileUiTokens.controlCenterNavIconBgSize
+        val navIconBgSizeNarrow = MobileUiTokens.controlCenterNavIconBgSizeNarrow
+        val navIconSize = MobileUiTokens.controlCenterNavIconSize
+        val navHairlineStart = MobileUiTokens.controlCenterNavHairlineStart
+        val navHairlineStartNarrow = MobileUiTokens.controlCenterNavHairlineStartNarrow
+        val navHairlineEnd = MobileUiTokens.controlCenterNavHairlineEnd
+        val navHairlineEndNarrow = MobileUiTokens.controlCenterNavHairlineEndNarrow
+        val dualMaxHeight = MobileUiTokens.controlCenterDualMaxHeight
+        val singleMaxHeight = MobileUiTokens.controlCenterSingleMaxHeight
+        val audioCardGap = MobileUiTokens.controlCenterAudioCardGap
+        val sliderHeight = MobileUiTokens.controlCenterSliderHeight
+        val sliderHeightTablet = MobileUiTokens.controlCenterSliderHeightTablet
+        val narrowWidth = MobileUiTokens.controlCenterNarrowWidth
+        val dualMinWidth = MobileUiTokens.controlCenterDualMinWidth
+        val tabletMinWidth = MobileUiTokens.controlCenterTabletMinWidth
+        val tabletMinHeight = MobileUiTokens.controlCenterTabletMinHeight
     }
     object Colors {
         object Dark {
-            val bg: Color = Color(0xFF05060A)
-            val surface: Color = Color(0x14FFFFFF)
-            val card: Color = Color(0xFF15161B)
-            val field: Color = Color(0x1AFFFFFF)
-            val border: Color = Color(0x16FFFFFF)
-            val textPrimary: Color = Color(0xFFF5F5F7)
-            val textSecondary: Color = Color(0x99EBEBF5)
-            val textTertiary: Color = Color(0x57EBEBF5)
-            val accent: Color = Color(0xFFF5F5F7)
-            val onPrimary: Color = Color(0xFF141519)
-            val success: Color = Color(0xFF30D158)
-            val successText: Color = Color(0xFF30D158)
-            val warning: Color = Color(0xFFFFD60A)
-            val warningText: Color = Color(0xFFFFD60A)
-            val danger: Color = Color(0xFFFF453A)
-            val dangerText: Color = Color(0xFFFF6961)
-            val dangerTint: Color = Color(0x29FF453A)
-            val dockBg: Color = Color(0x781A1C26)
-            val dockBorder: Color = Color(0x33FFFFFF)
-            val dockSep: Color = Color(0x29FFFFFF)
-            val dockDot: Color = Color(0xE6FFFFFF)
-            val sheetBg: Color = Color(0xB8161822)
-            val sheetBorder: Color = Color(0x2EFFFFFF)
-            val sheetBackdrop: Color = Color(0x8F000000)
-            val popBg: Color = Color(0xC21A1C26)
-            val popBorder: Color = Color(0x33FFFFFF)
+            val bg = MobileUiTokens.colorsDarkBg
+            val surface = MobileUiTokens.colorsDarkSurface
+            val card = MobileUiTokens.colorsDarkCard
+            val field = MobileUiTokens.colorsDarkField
+            val border = MobileUiTokens.colorsDarkBorder
+            val textPrimary = MobileUiTokens.colorsDarkTextPrimary
+            val textSecondary = MobileUiTokens.colorsDarkTextSecondary
+            val textTertiary = MobileUiTokens.colorsDarkTextTertiary
+            val accent = MobileUiTokens.colorsDarkAccent
+            val onPrimary = MobileUiTokens.colorsDarkOnPrimary
+            val success = MobileUiTokens.colorsDarkSuccess
+            val successText = MobileUiTokens.colorsDarkSuccessText
+            val warning = MobileUiTokens.colorsDarkWarning
+            val warningText = MobileUiTokens.colorsDarkWarningText
+            val danger = MobileUiTokens.colorsDarkDanger
+            val dangerText = MobileUiTokens.colorsDarkDangerText
+            val dangerTint = MobileUiTokens.colorsDarkDangerTint
+            val dockBg = MobileUiTokens.colorsDarkDockBg
+            val dockBorder = MobileUiTokens.colorsDarkDockBorder
+            val dockSep = MobileUiTokens.colorsDarkDockSep
+            val dockDot = MobileUiTokens.colorsDarkDockDot
+            val sheetBg = MobileUiTokens.colorsDarkSheetBg
+            val sheetBorder = MobileUiTokens.colorsDarkSheetBorder
+            val sheetBackdrop = MobileUiTokens.colorsDarkSheetBackdrop
+            val popBg = MobileUiTokens.colorsDarkPopBg
+            val popBorder = MobileUiTokens.colorsDarkPopBorder
         }
         object Light {
-            val bg: Color = Color(0xFFEEF1F6)
-            val surface: Color = Color(0xC7FFFFFF)
-            val card: Color = Color(0xCCFFFFFF)
-            val field: Color = Color(0x1C767680)
-            val border: Color = Color(0x1C3C3C43)
-            val textPrimary: Color = Color(0xFF1D1D1F)
-            val textSecondary: Color = Color(0x9E3C3C43)
-            val textTertiary: Color = Color(0x613C3C43)
-            val accent: Color = Color(0xFF1D1D1F)
-            val onPrimary: Color = Color(0xFFFFFFFF)
-            val success: Color = Color(0xFF34C759)
-            val successText: Color = Color(0xFF248A3D)
-            val warning: Color = Color(0xFFFF9F0A)
-            val warningText: Color = Color(0xFFB86800)
-            val danger: Color = Color(0xFFFF3B30)
-            val dangerText: Color = Color(0xFFD70015)
-            val dangerTint: Color = Color(0x1CFF3B30)
-            val dockBg: Color = Color(0xA6FFFFFF)
-            val dockBorder: Color = Color(0x20000000)
-            val dockSep: Color = Color(0x1A000000)
-            val dockDot: Color = Color(0xB8000000)
-            val sheetBg: Color = Color(0xCCFAFBFE)
-            val sheetBorder: Color = Color(0xA6FFFFFF)
-            val sheetBackdrop: Color = Color(0x42121622)
-            val popBg: Color = Color(0xD4FFFFFF)
-            val popBorder: Color = Color(0xB8FFFFFF)
+            val bg = MobileUiTokens.colorsLightBg
+            val surface = MobileUiTokens.colorsLightSurface
+            val card = MobileUiTokens.colorsLightCard
+            val field = MobileUiTokens.colorsLightField
+            val border = MobileUiTokens.colorsLightBorder
+            val textPrimary = MobileUiTokens.colorsLightTextPrimary
+            val textSecondary = MobileUiTokens.colorsLightTextSecondary
+            val textTertiary = MobileUiTokens.colorsLightTextTertiary
+            val accent = MobileUiTokens.colorsLightAccent
+            val onPrimary = MobileUiTokens.colorsLightOnPrimary
+            val success = MobileUiTokens.colorsLightSuccess
+            val successText = MobileUiTokens.colorsLightSuccessText
+            val warning = MobileUiTokens.colorsLightWarning
+            val warningText = MobileUiTokens.colorsLightWarningText
+            val danger = MobileUiTokens.colorsLightDanger
+            val dangerText = MobileUiTokens.colorsLightDangerText
+            val dangerTint = MobileUiTokens.colorsLightDangerTint
+            val dockBg = MobileUiTokens.colorsLightDockBg
+            val dockBorder = MobileUiTokens.colorsLightDockBorder
+            val dockSep = MobileUiTokens.colorsLightDockSep
+            val dockDot = MobileUiTokens.colorsLightDockDot
+            val sheetBg = MobileUiTokens.colorsLightSheetBg
+            val sheetBorder = MobileUiTokens.colorsLightSheetBorder
+            val sheetBackdrop = MobileUiTokens.colorsLightSheetBackdrop
+            val popBg = MobileUiTokens.colorsLightPopBg
+            val popBorder = MobileUiTokens.colorsLightPopBorder
         }
     }
 }
@@ -172,496 +328,976 @@ object MobileUiStrings {
     fun prefersChinese(languageCode: String?): Boolean =
         languageCode?.startsWith("zh", ignoreCase = true) == true
 
-    fun resolve(zh: Boolean, key: String, args: Map<String, String> = emptyMap()): String {
-        var raw = when (key) {
-            "devices.discoveredSection" -> if (zh) "发现设备" else "Discovered Devices"
-            "devices.offlineSection" -> if (zh) "离线" else "Offline"
-            "devices.remember.decline" -> if (zh) "拒绝" else "Decline"
-            "devices.remember.accept" -> if (zh) "同意" else "Accept"
-            "devices.remember.trust" -> if (zh) "记住" else "Trust"
-            "devices.remember.asking" -> if (zh) "请求互相记住" else "Wants to remember each other"
-            "devices.remember.sent" -> if (zh) "已发送记住请求 · 等待电脑端同意" else "Request sent · waiting for approval"
-            "devices.status.online" -> if (zh) "在线" else "Online"
-            "devices.status.offline" -> if (zh) "离线" else "Offline"
-            "devices.status.checking" -> if (zh) "检测连接中…" else "Checking connection…"
-            "devices.status.unreachable" -> if (zh) "无法连接" else "Unreachable"
-            "devices.status.refused" -> if (zh) "对方拒绝连接" else "Connection refused"
-            "devices.status.direct" -> if (zh) "直连" else "Direct"
-            "devices.status.lanDirect" -> if (zh) "局域网直连" else "LAN Direct"
-            "devices.status.relay" -> if (zh) "中转" else "Relay"
-            "devices.status.lan" -> if (zh) "局域网" else "LAN"
-            "devices.action.disconnect" -> if (zh) "断开连接" else "Disconnect"
-            "devices.action.rename" -> if (zh) "重命名" else "Rename"
-            "devices.action.forget" -> if (zh) "忘记此电脑" else "Forget Computer"
-            "devices.action.remove" -> if (zh) "从列表移除" else "Remove"
-            "devices.action.recheck" -> if (zh) "重新检测连接" else "Retry Connection"
-            "devices.incomingAskTitle" -> if (zh) "「{name}」想记住这台手机" else "\"{name}\" wants to remember this device"
-            "common.cancel" -> if (zh) "取消" else "Cancel"
-            "common.confirm" -> if (zh) "确定" else "Confirm"
-            "common.settings" -> if (zh) "设置" else "Settings"
-            "common.back" -> if (zh) "返回" else "Back"
-            "common.close" -> if (zh) "关闭" else "Close"
-            "common.retry" -> if (zh) "重试" else "Retry"
-            "common.rotateScreen" -> if (zh) "切换横竖屏" else "Rotate"
-            "common.savedTick" -> if (zh) "✓ 已保存" else "✓ Saved"
-            "settings.secAppearance" -> if (zh) "外观与语言" else "Appearance & Language"
-            "settings.themeTitle" -> if (zh) "外观主题" else "Theme"
-            "settings.themeSystem" -> if (zh) "跟随系统" else "Auto"
-            "settings.themeLight" -> if (zh) "浅色" else "Light"
-            "settings.themeDark" -> if (zh) "深色" else "Dark"
-            "settings.langTitle" -> if (zh) "语言" else "Language"
-            "settings.langSystem" -> if (zh) "跟随系统" else "Auto"
-            "settings.langZh" -> if (zh) "中文" else "中文"
-            "settings.langEn" -> if (zh) "English" else "English"
-            "settings.secThisDevice" -> if (zh) "本机" else "This Device"
-            "settings.deviceNameLabel" -> if (zh) "设备名称" else "Device Name"
-            "settings.deviceIdLabel" -> if (zh) "设备 ID" else "Device ID"
-            "settings.copyBtn" -> if (zh) "复制" else "Copy"
-            "settings.copiedTick" -> if (zh) "✓ 已复制" else "✓ Copied"
-            "settings.deviceNameFootnote" -> if (zh) "电脑上看到的这台手机的名称，留空则使用手机型号；设备 ID 可用于批量部署免确认授权" else "Name shown on computers (blank uses phone model); Device ID can be used with `set allow`"
-            "settings.secPrimaryRelay" -> if (zh) "首选中转" else "Primary Relay"
-            "settings.relayAuto" -> if (zh) "不设首选（自动）" else "Auto (Fastest)"
-            "settings.relayPrimaryFootnote" -> if (zh) "走中转时固定走首选；它不可用时自动换到别的中转，恢复后再换回" else "Uses this relay first; fails over if unreachable and switches back once recovered"
-            "settings.relayAutoFootnote" -> if (zh) "每次连接自动选最快的自建中转，变慢时中途换" else "Automatically picks the best self-hosted relay and switches if it slows down"
-            "settings.secNetwork" -> if (zh) "网络" else "Network"
-            "settings.netCheckTitle" -> if (zh) "网络检测" else "Network Diagnostics"
-            "settings.netCheckIdle" -> if (zh) "检测当前网络、IPv6、NAT 与中转连通性" else "Check network, IPv6, NAT, and relay reachability"
-            "settings.netCheckRunning" -> if (zh) "正在检测，约 3~5 秒…" else "Running diagnostics (~3–5s)…"
-            "settings.netCheckFailedPrefix" -> if (zh) "检测失败：" else "Failed: "
-            "settings.netCheckStart" -> if (zh) "开始检测" else "Run Check"
-            "settings.netCheckBusy" -> if (zh) "检测中…" else "Checking…"
-            "settings.netCheckExpand" -> if (zh) "展开 ▾" else "Show ▾"
-            "settings.netCheckCollapse" -> if (zh) "收起 ▴" else "Hide ▴"
-            "settings.netCheckRetest" -> if (zh) "重测" else "Retest"
-            "settings.netCheckCopyReport" -> if (zh) "复制诊断报告" else "Copy Report"
-            "settings.netCheckFootnote" -> if (zh) "仅作只读检测，不会修改手机网络设置" else "Read-only diagnostics; never changes device network settings"
-            "settings.secAbout" -> if (zh) "关于" else "About"
-            "settings.updIdle" -> if (zh) "手动检查，不会主动打扰" else "Manual check only"
-            "settings.updChecking" -> if (zh) "正在检查更新…" else "Checking for updates…"
-            "settings.updUpToDate" -> if (zh) "已是最新版本" else "Up to date"
-            "settings.updFoundPrefix" -> if (zh) "发现新版本 v" else "Update available v"
-            "settings.updDownloadingPrefix" -> if (zh) "正在下载 v" else "Downloading v"
-            "settings.updReadySuffix" -> if (zh) " 已下载" else " ready"
-            "settings.updFailedPrefix" -> if (zh) "更新失败：" else "Update failed: "
-            "settings.updCheckBtn" -> if (zh) "检查更新" else "Check Update"
-            "settings.updCheckingBtn" -> if (zh) "检查中…" else "Checking…"
-            "settings.updRecheckBtn" -> if (zh) "再次检查" else "Check Again"
-            "settings.updNowBtn" -> if (zh) "立即更新" else "Update Now"
-            "settings.updUpdatingBtn" -> if (zh) "更新中…" else "Updating…"
-            "settings.updInstallBtn" -> if (zh) "安装" else "Install"
-            "devices.addComputerDesc" -> if (zh) "添加电脑（长按直接扫码）" else "Add computer (long-press to scan QR)"
-            "devices.pullToRefresh" -> if (zh) "下拉刷新" else "Pull to refresh"
-            "devices.releaseToRefresh" -> if (zh) "松手刷新" else "Release to refresh"
-            "devices.scanningLan" -> if (zh) "正在扫描局域网…" else "Scanning local network…"
-            "devices.scanningLanEmpty" -> if (zh) "正在扫描局域网内的电脑…" else "Scanning for computers on LAN…"
-            "devices.homeFootnote" -> if (zh) "下拉刷新局域网电脑 · 远程连接点右上角 +（长按直接扫码）" else "Pull to refresh LAN · Tap + to connect remotely (long-press to scan)"
-            "devices.initFailedPrefix" -> if (zh) "初始化失败：" else "Init failed: "
-            "devices.statusTryingDirect" -> if (zh) "正在尝试直连" else "Trying direct…"
-            "devices.addSheetTitle" -> if (zh) "添加电脑或中转" else "Add Computer or Relay"
-            "devices.scanHeroTitle" -> if (zh) "扫一扫连接" else "Scan QR Code"
-            "devices.scanHeroSubtitle" -> if (zh) "对准电脑屏幕二维码，或从相册选择图片" else "Point at a desktop QR code or pick an image from Photos"
-            "devices.addSheetOr" -> if (zh) "或粘贴文字连接码 / 中转码" else "Or paste a connection / relay code"
-            "devices.pastePlaceholder" -> if (zh) "粘贴 rc1… 连接码或 rcr1… 中转码" else "Paste rc1… or rcr1… code"
-            "devices.pasteFromClipboard" -> if (zh) "从剪贴板粘贴" else "Paste"
-            "devices.btnAdd" -> if (zh) "添加" else "Add"
-            "scanner.scannerTitle" -> if (zh) "扫一扫" else "Scan QR"
-            "scanner.scannerTorch" -> if (zh) "手电筒" else "Flashlight"
-            "scanner.scannerAlignHint" -> if (zh) "对准电脑上的连接二维码（也支持中转码）" else "Align desktop connection or relay QR code in frame"
-            "scanner.scannerInvalidCode" -> if (zh) "这不是 Remote Control 连接码" else "Not a Remote Control QR code"
-            "scanner.scannerRecognized" -> if (zh) "识别成功 · 正在添加…" else "Recognized · adding…"
-            "scanner.scannerPhotoPicker" -> if (zh) "相册选图" else "Photos"
-            "scanner.scannerSwitchPaste" -> if (zh) "手动粘贴码" else "Paste Code"
-            "scanner.scannerPermTitle" -> if (zh) "需要相机权限以扫描二维码" else "Camera permission required"
-            "scanner.scannerPermSubtitle" -> if (zh) "你也可以直接从相册选图，无需相机权限" else "Or pick an image directly from Photos without camera access"
-            "scanner.scannerPermGrant" -> if (zh) "授权相机" else "Allow Camera"
-            "scanner.scannerNoQrInPhoto" -> if (zh) "图片中未识别到有效的连接二维码" else "No valid Remote Control QR code found in image"
-            "hub.hubAllApps" -> if (zh) "全部" else "All"
-            "hub.hubEnterFullscreen" -> if (zh) "进入全屏" else "Fullscreen"
-            "hub.hubTapFullscreen" -> if (zh) "轻点进入全屏" else "Tap for Fullscreen"
-            "hub.hubMinimized" -> if (zh) "已最小化" else "Minimized"
-            "hub.hubWaitingWindows" -> if (zh) "等待同步运行中窗口（点上方画面直接进入桌面）" else "Waiting for windows (tap preview above for desktop)"
-            "hub.hubConnecting" -> if (zh) "连接中…" else "Connecting…"
-            "hub.hubWaitingConsent" -> if (zh) "等待电脑允许…" else "Waiting for desktop approval…"
-            "hub.hubLoadingFrame" -> if (zh) "正在加载画面…" else "Loading video…"
-            "hub.hubDisconnected" -> if (zh) "连接已断开" else "Disconnected"
-            "hub.hubReconnect" -> if (zh) "重新连接" else "Reconnect"
-            "hub.hubWaitingDirect" -> if (zh) "等待直连恢复…" else "Reconnecting direct…"
-            "hub.hubConnected" -> if (zh) "已连接" else "Connected"
-            "hub.hubConnFailed" -> if (zh) "连接失败" else "Connection failed"
-            "display.monPrimary" -> if (zh) "主屏" else "Main"
-            "display.monScreen" -> if (zh) "屏幕" else "Display"
-            "display.monVirtual" -> if (zh) "虚拟屏" else "Virtual"
-            "display.monKindPersistent" -> if (zh) "常驻" else "Pinned"
-            "display.monKindTemp" -> if (zh) "临时" else "Temp"
-            "display.monKindAuto" -> if (zh) "自动" else "Auto"
-            "display.closeVirtualDisplay" -> if (zh) "关闭虚拟屏" else "Close virtual display"
-            "security.privacyScreen" -> if (zh) "隐私屏" else "Privacy Screen"
-            "security.privacyActive" -> if (zh) "隐私屏已开启" else "Privacy screen on"
-            "security.privacyStarting" -> if (zh) "正在开启…" else "Turning on…"
-            "security.privacyStopping" -> if (zh) "正在关闭…" else "Turning off…"
-            "security.privacyTimeout" -> if (zh) "主机尚未确认，请重试" else "No confirmation from host. Try again."
-            "security.privacyOnDesc" -> if (zh) "断开后将自动锁定对方电脑" else "Locks the remote PC on disconnect"
-            "security.privacyOffDesc" -> if (zh) "开启后，对方屏幕不再显示桌面" else "Hides the desktop on the remote screen"
-            "security.privacyTurnOnBtn" -> if (zh) "开启" else "Turn On"
-            "security.privacyNoPerm" -> if (zh) "仅免确认设备（我的设备）可用" else "Available only for auto-accept devices"
-            "security.privacyAutoEnable" -> if (zh) "连接此电脑时自动开启" else "Auto-enable on connect"
-            "security.lockOnDisconnect" -> if (zh) "断开后自动锁屏" else "Lock PC on disconnect"
-            "security.lockOnDisconnectForcedDesc" -> if (zh) "隐私屏开启期间自动生效" else "Always on while privacy screen is active"
-            "display.createVirtualDisplay" -> if (zh) "新建虚拟屏" else "New virtual display"
-            "session.fsTrackpad" -> if (zh) "触控板" else "Trackpad"
-            "session.fsDirectTouch" -> if (zh) "直触" else "Touch"
-            "session.fsKeyboard" -> if (zh) "键盘" else "Keyboard"
-            "gamepad.fsGamepad" -> if (zh) "手柄" else "Gamepad"
-            "session.fsMenu" -> if (zh) "更多" else "More"
-            "gamepad.gamepadDriverMissing" -> if (zh) "电脑未安装虚拟手柄驱动，手柄输入暂不可用" else "Virtual gamepad driver not installed on PC"
-            "gamepad.gamepadDriverInstalling" -> if (zh) "正在电脑端安装虚拟手柄驱动…" else "Installing gamepad driver on PC…"
-            "gamepad.gamepadDriverInstalled" -> if (zh) "手柄驱动已安装" else "Gamepad driver installed"
-            "gamepad.gamepadDriverFailed" -> if (zh) "手柄驱动安装失败" else "Gamepad driver install failed"
-            "gamepad.btnInstallGamepadDriver" -> if (zh) "安装手柄驱动" else "Install Driver"
-            "display.fsDisplay" -> if (zh) "显示器" else "Display"
-            "session.fsQuality" -> if (zh) "画质" else "Quality"
-            "session.fsResolution" -> if (zh) "分辨率" else "Resolution"
-            "session.fsFps" -> if (zh) "帧率" else "Frame Rate"
-            "session.fsBitrate" -> if (zh) "码率" else "Bitrate"
-            "session.fsAuto" -> if (zh) "自动" else "Auto"
-            "session.fsNative" -> if (zh) "原生" else "Native"
-            "audio.fsAudio" -> if (zh) "声音" else "Audio"
-            "audio.fsPhoneSpeaker" -> if (zh) "手机播放" else "Device Audio"
-            "audio.fsPcVolume" -> if (zh) "电脑音量" else "Host Volume"
-            "audio.fsLossless" -> if (zh) "无损 PCM" else "Lossless PCM"
-            "audio.fsStereo" -> if (zh) "立体声" else "Stereo"
-            "audio.fsMono" -> if (zh) "单声道" else "Mono"
-            "session.fsRelayOnly" -> if (zh) "仅走中转" else "Relay Only"
-            "session.fsStatsHud" -> if (zh) "状态浮窗" else "Stats Overlay"
-            "session.fsVpnDegradeHint" -> if (zh) "检测到系统 VPN，可在代理 App「分应用代理」中排除 Remote Control" else "System VPN active — exclude Remote Control in your proxy app's split-tunneling"
-            "session.fsReturnHub" -> if (zh) "返回导播台" else "Stage"
-            "display.fsCurrentDisplay" -> if (zh) "当前显示器" else "Current Display"
-            "session.fsManage" -> if (zh) "管理" else "Manage"
-            "audio.fsHostSpeaker" -> if (zh) "电脑扬声器" else "Host Speaker"
-            "audio.fsStreamToPhone" -> if (zh) "传回本机" else "Stream to Device"
-            "clipboard.fsClipboardAuto" -> if (zh) "自动同步剪贴板" else "Sync Clipboard Automatically"
-            "clipboard.fsClipboardSend" -> if (zh) "发送本机剪贴板" else "Send Local Clipboard"
-            "clipboard.fsClipboardUnavailable" -> if (zh) "没有可发送的剪贴板内容" else "No supported clipboard content to send"
-            "display.fsNavDisplayTitle" -> if (zh) "显示器与虚拟屏" else "Displays & Virtual"
-            "display.fsNavDisplaySub" -> if (zh) "切屏 · 新建或移除虚拟屏" else "Switch · Create or remove virtual"
-            "display.fsNavDisplaySubMac" -> if (zh) "切换 Mac 的显示器" else "Switch the Mac's displays"
-            "display.fsNavDisplayTitleMac" -> if (zh) "显示器" else "Displays"
-            "session.fsNavQualityTitle" -> if (zh) "画面与连接方式" else "Picture & Connection"
-            "gamepad.fsNavGamepadTitle" -> if (zh) "虚拟手柄与键位" else "Virtual Gamepad"
-            "gamepad.fsNavGamepadSub" -> if (zh) "Xbox 叠加层 · 自定义按键布局" else "Xbox overlay · Custom layout"
-            "security.fsNavSecurityTitle" -> if (zh) "安全与隐私" else "Security & Privacy"
-            "security.fsNavSecuritySub" -> if (zh) "隐私屏 · 自动锁屏 · 系统控制" else "Privacy screen · Auto-lock · Controls"
-            "session.fsStateOn" -> if (zh) "已开启" else "On"
-            "session.fsStateOff" -> if (zh) "已关闭" else "Off"
-            "security.fsPrivacyOnShort" -> if (zh) "隐私屏开" else "Privacy On"
-            "security.fsSystemControlShort" -> if (zh) "系统控制" else "Controls"
-            "display.fsAllDisplays" -> if (zh) "所有显示器" else "All Displays"
-            "display.fsCurrentBadge" -> if (zh) "当前" else "Active"
-            "display.fsInUse" -> if (zh) "使用中" else "Active"
-            "display.fsSwitch" -> if (zh) "切换" else "Switch"
-            "display.fsRemove" -> if (zh) "移除" else "Remove"
-            "session.fsBitrateLimit" -> if (zh) "码率上限" else "Max Bitrate"
-            "session.fsRelayOnlyTitle" -> if (zh) "只走中转节点" else "Relay Only"
-            "session.fsRelayOnlySub" -> if (zh) "弱网或直连失败时开启（未设首选且中转失败时自动切回）" else "Prefer private relays (falls back to Auto unless a primary relay is set)"
-            "session.fsShowStatsHudTitle" -> if (zh) "左上角显示帧率与延迟" else "Show FPS & latency in top-left"
-            "audio.fsAudioSubTitle" -> if (zh) "音频编码与声道" else "Audio Codec & Channels"
-            "audio.fsAudioCodec" -> if (zh) "编码格式" else "Codec"
-            "audio.fsAudioChannel" -> if (zh) "声道" else "Channels"
-            "audio.fsAudioStd" -> if (zh) "标准" else "Standard"
-            "audio.fsAudioLosslessShort" -> if (zh) "无损" else "Lossless"
-            "gamepad.fsShowGamepad" -> if (zh) "显示虚拟手柄" else "Show Virtual Gamepad"
-            "gamepad.fsShowGamepadSub" -> if (zh) "Xbox 360 映射（9 组可调键位 · 横竖屏独立）" else "Xbox 360 layout (9 groups · per orientation)"
-            "gamepad.fsEditGamepadLayout" -> if (zh) "编辑按键布局" else "Edit Button Layout"
-            "gamepad.fsEditGamepadLayoutHint" -> if (zh) "拖动 · 大小 · 显隐 · 重置" else "Drag · Size · Visibility · Reset"
-            "gamepad.fsGpOpacity" -> if (zh) "整体透明度" else "Overall Transparency"
-            "gamepad.fsGpButtonHaptic" -> if (zh) "按键触感强度" else "Button Haptics"
-            "gamepad.fsGpGameRumble" -> if (zh) "游戏震动反馈" else "Game Rumble"
-            "gamepad.fsGpHapticStyle" -> if (zh) "按键触感手感" else "Haptic Feel"
-            "gamepad.fsGpStickEdge" -> if (zh) "摇杆边缘轻触反馈" else "Stick Edge Tick"
-            "gamepad.fsGpStickEdgeSub" -> if (zh) "推至满偏时轻微震动提示" else "Subtle tick when reaching stick edge"
-            "gamepad.fsGpDriverTitle" -> if (zh) "ViGEm 虚拟手柄驱动" else "ViGEm Gamepad Driver"
-            "gamepad.fsGpDriverReadySub" -> if (zh) "主机已就绪，支持游戏直连" else "Host ready for direct game input"
-            "gamepad.fsGpDriverReadyBadge" -> if (zh) "已就绪" else "Ready"
-            "gamepad.fsGpDriverMissingSub" -> if (zh) "主机尚未安装驱动，点击一键安装" else "Not installed on host; tap to install"
-            "gamepad.fsGpDriverInstallingSub" -> if (zh) "正在电脑端安装虚拟手柄驱动…" else "Installing driver on remote PC…"
-            "gamepad.fsGpDriverFailedSub" -> if (zh) "驱动安装失败，请点击重试" else "Installation failed, tap to retry"
-            "gamepad.fsGpDriverUnknownSub" -> if (zh) "对方电脑版本较旧，请先更新电脑端" else "Remote PC is on an older version"
-            "gamepad.fsGpDriverOldBadge" -> if (zh) "版本较旧" else "Outdated"
-            "security.fsPrivacyLockedBadge" -> if (zh) "已锁定" else "Locked"
-            "security.fsPrivacyForcedLockSub" -> if (zh) "隐私屏开启时强制锁定，防止断开泄露" else "Forced on while privacy screen is active"
-            "security.fsLockOnDiscNormalSub" -> if (zh) "断开远程会话时自动锁定 Windows" else "Automatically lock Windows on disconnect"
-            "security.fsLockOnDiscMacSub" -> if (zh) "断开远程会话时自动锁定 Mac" else "Automatically lock the Mac on disconnect"
-            "security.fsSendCtrlAltDel" -> if (zh) "发送 Ctrl + Alt + Del" else "Send Ctrl + Alt + Del"
-            "security.fsSecurityScreenHint" -> if (zh) "安全界面" else "Security"
-            "security.fsSentCtrlAltDel" -> if (zh) "已发送 Ctrl + Alt + Del" else "Sent Ctrl + Alt + Del"
-            "security.fsForceQuitMac" -> if (zh) "强制退出应用" else "Force Quit Apps"
-            "security.fsSentForceQuitMac" -> if (zh) "已发送 ⌥⌘Esc（强制退出应用）" else "Sent ⌥⌘Esc (Force Quit)"
-            "session.fsDisconnectRemote" -> if (zh) "断开远程连接" else "Disconnect Session"
-            "display.vdModalTitle" -> if (zh) "新建虚拟屏" else "New Virtual Display"
-            "display.vdModeAuto" -> if (zh) "自动适配手机" else "Match Phone"
-            "display.vdModeCustom" -> if (zh) "自定义" else "Custom"
-            "display.vdCreateBtn" -> if (zh) "创建" else "Create"
-            "display.vdNoDisplayTitle" -> if (zh) "对方没有可用显示器" else "No display available on host"
-            "display.vdNoDisplayMacHint" -> if (zh) "Mac 没有可用的屏幕：请唤醒 Mac 或连接显示器，画面会自动恢复" else "Wake the Mac or connect a display; the picture comes back on its own"
-            "display.vdNoDriverTitle" -> if (zh) "对方没有显示器，且未安装虚拟屏驱动" else "No display and virtual driver not installed"
-            "display.vdInstallingDriver" -> if (zh) "正在远程安装虚拟屏驱动…" else "Installing virtual display driver…"
-            "display.vdInstallDriverBtn" -> if (zh) "远程安装" else "Install Driver"
-            "display.vdDriverFailed" -> if (zh) "虚拟屏驱动安装失败" else "Driver installation failed"
-            "toast.toastBackAgain" -> if (zh) "再滑一次断开并返回电脑列表" else "Swipe again to disconnect"
-            "toast.toastRechecking" -> if (zh) "正在重新检测连接…" else "Rechecking connection…"
-            "devices.incomingAskSubtitle" -> if (zh) "同意后双方会保存设备信息，以后可从本设备发起连接（是否免确认由电脑端设置决定）" else "Once accepted, both devices remember each other so you can connect from here (auto-accept is controlled on the computer)."
-            "session.ccNativeTouch" -> if (zh) "原生多点触控" else "Multi-Touch"
-            "session.ccFiles" -> if (zh) "文件" else "Files"
-            "session.ccClipboard" -> if (zh) "剪贴板同步" else "Clipboard"
-            "devices.action.requestRemember" -> if (zh) "发起记住请求" else "Remember Device"
-            "devices.action.cancelRemember" -> if (zh) "撤回请求" else "Cancel Request"
-            else -> key
-        }
-        for ((name, value) in args) {
-            raw = raw.replace("{$name}", value)
-        }
-        return raw
+    fun resolve(zh: Boolean, key: String, args: Map<String, String> = emptyMap()): String = when (key) {
+        "devices.discoveredSection" -> devicesDiscoveredSection(zh)
+        "devices.offlineSection" -> devicesOfflineSection(zh)
+        "devices.remember.decline" -> devicesRememberDecline(zh)
+        "devices.remember.accept" -> devicesRememberAccept(zh)
+        "devices.remember.trust" -> devicesRememberTrust(zh)
+        "devices.remember.asking" -> devicesRememberAsking(zh)
+        "devices.remember.sent" -> devicesRememberSent(zh)
+        "devices.status.online" -> devicesStatusOnline(zh)
+        "devices.status.offline" -> devicesStatusOffline(zh)
+        "devices.status.checking" -> devicesStatusChecking(zh)
+        "devices.status.unreachable" -> devicesStatusUnreachable(zh)
+        "devices.status.refused" -> devicesStatusRefused(zh)
+        "devices.status.direct" -> devicesStatusDirect(zh)
+        "devices.status.lanDirect" -> devicesStatusLanDirect(zh)
+        "devices.status.relay" -> devicesStatusRelay(zh)
+        "devices.status.lan" -> devicesStatusLan(zh)
+        "devices.action.disconnect" -> devicesActionDisconnect(zh)
+        "devices.action.rename" -> devicesActionRename(zh)
+        "devices.action.forget" -> devicesActionForget(zh)
+        "devices.action.remove" -> devicesActionRemove(zh)
+        "devices.action.recheck" -> devicesActionRecheck(zh)
+        "devices.incomingAskTitle" -> devicesIncomingAskTitle(zh, args["name"] ?: "{name}")
+        "common.cancel" -> commonCancel(zh)
+        "common.confirm" -> commonConfirm(zh)
+        "common.settings" -> commonSettings(zh)
+        "common.back" -> commonBack(zh)
+        "common.close" -> commonClose(zh)
+        "common.retry" -> commonRetry(zh)
+        "common.rotateScreen" -> commonRotateScreen(zh)
+        "common.savedTick" -> commonSavedTick(zh)
+        "settings.secAppearance" -> settingsSecAppearance(zh)
+        "settings.themeTitle" -> settingsThemeTitle(zh)
+        "settings.themeSystem" -> settingsThemeSystem(zh)
+        "settings.themeLight" -> settingsThemeLight(zh)
+        "settings.themeDark" -> settingsThemeDark(zh)
+        "settings.langTitle" -> settingsLangTitle(zh)
+        "settings.langSystem" -> settingsLangSystem(zh)
+        "settings.langZh" -> settingsLangZh(zh)
+        "settings.langEn" -> settingsLangEn(zh)
+        "settings.secThisDevice" -> settingsSecThisDevice(zh)
+        "settings.deviceNameLabel" -> settingsDeviceNameLabel(zh)
+        "settings.deviceIdLabel" -> settingsDeviceIdLabel(zh)
+        "settings.copyBtn" -> settingsCopyBtn(zh)
+        "settings.copiedTick" -> settingsCopiedTick(zh)
+        "settings.deviceNameFootnote" -> settingsDeviceNameFootnote(zh)
+        "settings.secPrimaryRelay" -> settingsSecPrimaryRelay(zh)
+        "settings.relayAuto" -> settingsRelayAuto(zh)
+        "settings.relayPrimaryFootnote" -> settingsRelayPrimaryFootnote(zh)
+        "settings.relayAutoFootnote" -> settingsRelayAutoFootnote(zh)
+        "settings.secNetwork" -> settingsSecNetwork(zh)
+        "settings.netCheckTitle" -> settingsNetCheckTitle(zh)
+        "settings.netCheckIdle" -> settingsNetCheckIdle(zh)
+        "settings.netCheckRunning" -> settingsNetCheckRunning(zh)
+        "settings.netCheckFailedPrefix" -> settingsNetCheckFailedPrefix(zh)
+        "settings.netCheckStart" -> settingsNetCheckStart(zh)
+        "settings.netCheckBusy" -> settingsNetCheckBusy(zh)
+        "settings.netCheckExpand" -> settingsNetCheckExpand(zh)
+        "settings.netCheckCollapse" -> settingsNetCheckCollapse(zh)
+        "settings.netCheckRetest" -> settingsNetCheckRetest(zh)
+        "settings.netCheckCopyReport" -> settingsNetCheckCopyReport(zh)
+        "settings.netCheckFootnote" -> settingsNetCheckFootnote(zh)
+        "settings.secAbout" -> settingsSecAbout(zh)
+        "settings.updIdle" -> settingsUpdIdle(zh)
+        "settings.updChecking" -> settingsUpdChecking(zh)
+        "settings.updUpToDate" -> settingsUpdUpToDate(zh)
+        "settings.updFoundPrefix" -> settingsUpdFoundPrefix(zh)
+        "settings.updDownloadingPrefix" -> settingsUpdDownloadingPrefix(zh)
+        "settings.updReadySuffix" -> settingsUpdReadySuffix(zh)
+        "settings.updFailedPrefix" -> settingsUpdFailedPrefix(zh)
+        "settings.updCheckBtn" -> settingsUpdCheckBtn(zh)
+        "settings.updCheckingBtn" -> settingsUpdCheckingBtn(zh)
+        "settings.updRecheckBtn" -> settingsUpdRecheckBtn(zh)
+        "settings.updNowBtn" -> settingsUpdNowBtn(zh)
+        "settings.updUpdatingBtn" -> settingsUpdUpdatingBtn(zh)
+        "settings.updInstallBtn" -> settingsUpdInstallBtn(zh)
+        "devices.addComputerDesc" -> devicesAddComputerDesc(zh)
+        "devices.pullToRefresh" -> devicesPullToRefresh(zh)
+        "devices.releaseToRefresh" -> devicesReleaseToRefresh(zh)
+        "devices.scanningLan" -> devicesScanningLan(zh)
+        "devices.scanningLanEmpty" -> devicesScanningLanEmpty(zh)
+        "devices.homeFootnote" -> devicesHomeFootnote(zh)
+        "devices.initFailedPrefix" -> devicesInitFailedPrefix(zh)
+        "devices.statusTryingDirect" -> devicesStatusTryingDirect(zh)
+        "devices.addSheetTitle" -> devicesAddSheetTitle(zh)
+        "devices.scanHeroTitle" -> devicesScanHeroTitle(zh)
+        "devices.scanHeroSubtitle" -> devicesScanHeroSubtitle(zh)
+        "devices.addSheetOr" -> devicesAddSheetOr(zh)
+        "devices.pastePlaceholder" -> devicesPastePlaceholder(zh)
+        "devices.pasteFromClipboard" -> devicesPasteFromClipboard(zh)
+        "devices.btnAdd" -> devicesBtnAdd(zh)
+        "scanner.scannerTitle" -> scannerScannerTitle(zh)
+        "scanner.scannerTorch" -> scannerScannerTorch(zh)
+        "scanner.scannerAlignHint" -> scannerScannerAlignHint(zh)
+        "scanner.scannerInvalidCode" -> scannerScannerInvalidCode(zh)
+        "scanner.scannerRecognized" -> scannerScannerRecognized(zh)
+        "scanner.scannerPhotoPicker" -> scannerScannerPhotoPicker(zh)
+        "scanner.scannerSwitchPaste" -> scannerScannerSwitchPaste(zh)
+        "scanner.scannerPermTitle" -> scannerScannerPermTitle(zh)
+        "scanner.scannerPermSubtitle" -> scannerScannerPermSubtitle(zh)
+        "scanner.scannerPermGrant" -> scannerScannerPermGrant(zh)
+        "scanner.scannerNoQrInPhoto" -> scannerScannerNoQrInPhoto(zh)
+        "hub.hubAllApps" -> hubHubAllApps(zh)
+        "hub.hubEnterFullscreen" -> hubHubEnterFullscreen(zh)
+        "hub.hubTapFullscreen" -> hubHubTapFullscreen(zh)
+        "hub.hubMinimized" -> hubHubMinimized(zh)
+        "hub.hubWaitingWindows" -> hubHubWaitingWindows(zh)
+        "hub.hubConnecting" -> hubHubConnecting(zh)
+        "hub.hubWaitingConsent" -> hubHubWaitingConsent(zh)
+        "hub.hubLoadingFrame" -> hubHubLoadingFrame(zh)
+        "hub.hubDisconnected" -> hubHubDisconnected(zh)
+        "hub.hubReconnect" -> hubHubReconnect(zh)
+        "hub.hubWaitingDirect" -> hubHubWaitingDirect(zh)
+        "hub.hubConnected" -> hubHubConnected(zh)
+        "hub.hubConnFailed" -> hubHubConnFailed(zh)
+        "display.monPrimary" -> displayMonPrimary(zh)
+        "display.monScreen" -> displayMonScreen(zh)
+        "display.monVirtual" -> displayMonVirtual(zh)
+        "display.monKindPersistent" -> displayMonKindPersistent(zh)
+        "display.monKindTemp" -> displayMonKindTemp(zh)
+        "display.monKindAuto" -> displayMonKindAuto(zh)
+        "display.closeVirtualDisplay" -> displayCloseVirtualDisplay(zh)
+        "security.privacyScreen" -> securityPrivacyScreen(zh)
+        "security.privacyActive" -> securityPrivacyActive(zh)
+        "security.privacyStarting" -> securityPrivacyStarting(zh)
+        "security.privacyStopping" -> securityPrivacyStopping(zh)
+        "security.privacyTimeout" -> securityPrivacyTimeout(zh)
+        "security.privacyOnDesc" -> securityPrivacyOnDesc(zh)
+        "security.privacyOffDesc" -> securityPrivacyOffDesc(zh)
+        "security.privacyTurnOnBtn" -> securityPrivacyTurnOnBtn(zh)
+        "security.privacyNoPerm" -> securityPrivacyNoPerm(zh)
+        "security.privacyAutoEnable" -> securityPrivacyAutoEnable(zh)
+        "security.lockOnDisconnect" -> securityLockOnDisconnect(zh)
+        "security.lockOnDisconnectForcedDesc" -> securityLockOnDisconnectForcedDesc(zh)
+        "display.createVirtualDisplay" -> displayCreateVirtualDisplay(zh)
+        "session.fsTrackpad" -> sessionFsTrackpad(zh)
+        "session.fsDirectTouch" -> sessionFsDirectTouch(zh)
+        "session.fsKeyboard" -> sessionFsKeyboard(zh)
+        "gamepad.fsGamepad" -> gamepadFsGamepad(zh)
+        "session.fsMenu" -> sessionFsMenu(zh)
+        "gamepad.gamepadDriverMissing" -> gamepadGamepadDriverMissing(zh)
+        "gamepad.gamepadDriverInstalling" -> gamepadGamepadDriverInstalling(zh)
+        "gamepad.gamepadDriverInstalled" -> gamepadGamepadDriverInstalled(zh)
+        "gamepad.gamepadDriverFailed" -> gamepadGamepadDriverFailed(zh)
+        "gamepad.btnInstallGamepadDriver" -> gamepadBtnInstallGamepadDriver(zh)
+        "display.fsDisplay" -> displayFsDisplay(zh)
+        "session.fsQuality" -> sessionFsQuality(zh)
+        "session.fsResolution" -> sessionFsResolution(zh)
+        "session.fsFps" -> sessionFsFps(zh)
+        "session.fsBitrate" -> sessionFsBitrate(zh)
+        "session.fsAuto" -> sessionFsAuto(zh)
+        "session.fsNative" -> sessionFsNative(zh)
+        "audio.fsAudio" -> audioFsAudio(zh)
+        "audio.fsPhoneSpeaker" -> audioFsPhoneSpeaker(zh)
+        "audio.fsPcVolume" -> audioFsPcVolume(zh)
+        "audio.fsLossless" -> audioFsLossless(zh)
+        "audio.fsStereo" -> audioFsStereo(zh)
+        "audio.fsMono" -> audioFsMono(zh)
+        "session.fsRelayOnly" -> sessionFsRelayOnly(zh)
+        "session.fsStatsHud" -> sessionFsStatsHud(zh)
+        "session.fsVpnDegradeHint" -> sessionFsVpnDegradeHint(zh)
+        "session.fsReturnHub" -> sessionFsReturnHub(zh)
+        "display.fsCurrentDisplay" -> displayFsCurrentDisplay(zh)
+        "session.fsManage" -> sessionFsManage(zh)
+        "audio.fsHostSpeaker" -> audioFsHostSpeaker(zh)
+        "audio.fsStreamToPhone" -> audioFsStreamToPhone(zh)
+        "clipboard.fsClipboardAuto" -> clipboardFsClipboardAuto(zh)
+        "clipboard.fsClipboardSend" -> clipboardFsClipboardSend(zh)
+        "clipboard.fsClipboardUnavailable" -> clipboardFsClipboardUnavailable(zh)
+        "display.fsNavDisplayTitle" -> displayFsNavDisplayTitle(zh)
+        "display.fsNavDisplaySub" -> displayFsNavDisplaySub(zh)
+        "display.fsNavDisplaySubMac" -> displayFsNavDisplaySubMac(zh)
+        "display.fsNavDisplayTitleMac" -> displayFsNavDisplayTitleMac(zh)
+        "session.fsNavQualityTitle" -> sessionFsNavQualityTitle(zh)
+        "gamepad.fsNavGamepadTitle" -> gamepadFsNavGamepadTitle(zh)
+        "gamepad.fsNavGamepadSub" -> gamepadFsNavGamepadSub(zh)
+        "security.fsNavSecurityTitle" -> securityFsNavSecurityTitle(zh)
+        "security.fsNavSecuritySub" -> securityFsNavSecuritySub(zh)
+        "session.fsStateOn" -> sessionFsStateOn(zh)
+        "session.fsStateOff" -> sessionFsStateOff(zh)
+        "security.fsPrivacyOnShort" -> securityFsPrivacyOnShort(zh)
+        "security.fsSystemControlShort" -> securityFsSystemControlShort(zh)
+        "display.fsAllDisplays" -> displayFsAllDisplays(zh)
+        "display.fsCurrentBadge" -> displayFsCurrentBadge(zh)
+        "display.fsInUse" -> displayFsInUse(zh)
+        "display.fsSwitch" -> displayFsSwitch(zh)
+        "display.fsRemove" -> displayFsRemove(zh)
+        "session.fsBitrateLimit" -> sessionFsBitrateLimit(zh)
+        "session.fsRelayOnlyTitle" -> sessionFsRelayOnlyTitle(zh)
+        "session.fsRelayOnlySub" -> sessionFsRelayOnlySub(zh)
+        "session.fsShowStatsHudTitle" -> sessionFsShowStatsHudTitle(zh)
+        "audio.fsAudioSubTitle" -> audioFsAudioSubTitle(zh)
+        "audio.fsAudioCodec" -> audioFsAudioCodec(zh)
+        "audio.fsAudioChannel" -> audioFsAudioChannel(zh)
+        "audio.fsAudioStd" -> audioFsAudioStd(zh)
+        "audio.fsAudioLosslessShort" -> audioFsAudioLosslessShort(zh)
+        "gamepad.fsShowGamepad" -> gamepadFsShowGamepad(zh)
+        "gamepad.fsShowGamepadSub" -> gamepadFsShowGamepadSub(zh)
+        "gamepad.fsEditGamepadLayout" -> gamepadFsEditGamepadLayout(zh)
+        "gamepad.fsEditGamepadLayoutHint" -> gamepadFsEditGamepadLayoutHint(zh)
+        "gamepad.fsGpOpacity" -> gamepadFsGpOpacity(zh)
+        "gamepad.fsGpButtonHaptic" -> gamepadFsGpButtonHaptic(zh)
+        "gamepad.fsGpGameRumble" -> gamepadFsGpGameRumble(zh)
+        "gamepad.fsGpHapticStyle" -> gamepadFsGpHapticStyle(zh)
+        "gamepad.fsGpStickEdge" -> gamepadFsGpStickEdge(zh)
+        "gamepad.fsGpStickEdgeSub" -> gamepadFsGpStickEdgeSub(zh)
+        "gamepad.fsGpDriverTitle" -> gamepadFsGpDriverTitle(zh)
+        "gamepad.fsGpDriverReadySub" -> gamepadFsGpDriverReadySub(zh)
+        "gamepad.fsGpDriverReadyBadge" -> gamepadFsGpDriverReadyBadge(zh)
+        "gamepad.fsGpDriverMissingSub" -> gamepadFsGpDriverMissingSub(zh)
+        "gamepad.fsGpDriverInstallingSub" -> gamepadFsGpDriverInstallingSub(zh)
+        "gamepad.fsGpDriverFailedSub" -> gamepadFsGpDriverFailedSub(zh)
+        "gamepad.fsGpDriverUnknownSub" -> gamepadFsGpDriverUnknownSub(zh)
+        "gamepad.fsGpDriverOldBadge" -> gamepadFsGpDriverOldBadge(zh)
+        "security.fsPrivacyLockedBadge" -> securityFsPrivacyLockedBadge(zh)
+        "security.fsPrivacyForcedLockSub" -> securityFsPrivacyForcedLockSub(zh)
+        "security.fsLockOnDiscNormalSub" -> securityFsLockOnDiscNormalSub(zh)
+        "security.fsLockOnDiscMacSub" -> securityFsLockOnDiscMacSub(zh)
+        "security.fsSendCtrlAltDel" -> securityFsSendCtrlAltDel(zh)
+        "security.fsSecurityScreenHint" -> securityFsSecurityScreenHint(zh)
+        "security.fsSentCtrlAltDel" -> securityFsSentCtrlAltDel(zh)
+        "security.fsForceQuitMac" -> securityFsForceQuitMac(zh)
+        "security.fsSentForceQuitMac" -> securityFsSentForceQuitMac(zh)
+        "session.fsDisconnectRemote" -> sessionFsDisconnectRemote(zh)
+        "display.vdModalTitle" -> displayVdModalTitle(zh)
+        "display.vdModeAuto" -> displayVdModeAuto(zh)
+        "display.vdModeCustom" -> displayVdModeCustom(zh)
+        "display.vdCreateBtn" -> displayVdCreateBtn(zh)
+        "display.vdNoDisplayTitle" -> displayVdNoDisplayTitle(zh)
+        "display.vdNoDisplayMacHint" -> displayVdNoDisplayMacHint(zh)
+        "display.vdNoDriverTitle" -> displayVdNoDriverTitle(zh)
+        "display.vdInstallingDriver" -> displayVdInstallingDriver(zh)
+        "display.vdInstallDriverBtn" -> displayVdInstallDriverBtn(zh)
+        "display.vdDriverFailed" -> displayVdDriverFailed(zh)
+        "toast.toastBackAgain" -> toastToastBackAgain(zh)
+        "toast.toastRechecking" -> toastToastRechecking(zh)
+        "devices.incomingAskSubtitle" -> devicesIncomingAskSubtitle(zh)
+        "session.ccNativeTouch" -> sessionCcNativeTouch(zh)
+        "session.ccFiles" -> sessionCcFiles(zh)
+        "session.ccClipboard" -> sessionCcClipboard(zh)
+        "devices.action.requestRemember" -> devicesActionRequestRemember(zh)
+        "devices.action.cancelRemember" -> devicesActionCancelRemember(zh)
+        "session.hevcRetryConnection" -> sessionHevcRetryConnection(zh)
+        "security.privacyModeLabel" -> securityPrivacyModeLabel(zh)
+        "security.privacyModeSwitchHint" -> securityPrivacyModeSwitchHint(zh)
+        "security.privacyModeOverlay" -> securityPrivacyModeOverlay(zh)
+        "security.privacyModePhysical" -> securityPrivacyModePhysical(zh)
+        "feedback.secTouchFeedback" -> feedbackSecTouchFeedback(zh)
+        "feedback.fbAppearanceCardTitle" -> feedbackFbAppearanceCardTitle(zh)
+        "feedback.fbColMode" -> feedbackFbColMode(zh)
+        "feedback.fbColRipple" -> feedbackFbColRipple(zh)
+        "feedback.fbColHoldRing" -> feedbackFbColHoldRing(zh)
+        "feedback.fbColHaptic" -> feedbackFbColHaptic(zh)
+        "feedback.fbRowDirect" -> feedbackFbRowDirect(zh)
+        "feedback.fbRowNative" -> feedbackFbRowNative(zh)
+        "feedback.fbRowKeysWheel" -> feedbackFbRowKeysWheel(zh)
+        "feedback.fbRowUi" -> feedbackFbRowUi(zh)
+        "feedback.fbToggleOn" -> feedbackFbToggleOn(zh)
+        "feedback.fbToggleOff" -> feedbackFbToggleOff(zh)
+        "feedback.fbHapticOff" -> feedbackFbHapticOff(zh)
+        "feedback.fbHapticLight" -> feedbackFbHapticLight(zh)
+        "feedback.fbHapticMedium" -> feedbackFbHapticMedium(zh)
+        "feedback.fbHapticStrong" -> feedbackFbHapticStrong(zh)
+        "feedback.fbNativeNote" -> feedbackFbNativeNote(zh)
+        "feedback.fbHoldCueWarning" -> feedbackFbHoldCueWarning(zh)
+        "feedback.fbResetDefault" -> feedbackFbResetDefault(zh)
+        "feedback.fbScrollWheelTitle" -> feedbackFbScrollWheelTitle(zh)
+        "feedback.fbScrollWheelSubtitle" -> feedbackFbScrollWheelSubtitle(zh)
+        "feedback.fbPanWheelTitle" -> feedbackFbPanWheelTitle(zh)
+        "feedback.fbPanWheelSubtitle" -> feedbackFbPanWheelSubtitle(zh)
+        "feedback.fbThreeFingerAutoImeTitle" -> feedbackFbThreeFingerAutoImeTitle(zh)
+        "feedback.fbThreeFingerAutoImeSubtitle" -> feedbackFbThreeFingerAutoImeSubtitle(zh)
+        "feedback.fbTapTextAutoImeTitle" -> feedbackFbTapTextAutoImeTitle(zh)
+        "feedback.fbTapTextAutoImeSubtitle" -> feedbackFbTapTextAutoImeSubtitle(zh)
+        "feedback.fbCapsuleSizeShort" -> feedbackFbCapsuleSizeShort(zh)
+        "feedback.fbCapsuleSizeSmall" -> feedbackFbCapsuleSizeSmall(zh)
+        "feedback.fbCapsuleSizeMedium" -> feedbackFbCapsuleSizeMedium(zh)
+        "feedback.fbCapsuleSizeLarge" -> feedbackFbCapsuleSizeLarge(zh)
+        "files.fileSendTo" -> filesFileSendTo(zh, args["count"] ?: "{count}")
+        "files.fileOffline" -> filesFileOffline(zh)
+        "files.fileRefresh" -> filesFileRefresh(zh)
+        "files.textTile" -> filesTextTile(zh)
+        "files.textSend" -> filesTextSend(zh)
+        "files.textSendTo" -> filesTextSendTo(zh, args["name"] ?: "{name}")
+        "files.textChooseTarget" -> filesTextChooseTarget(zh)
+        "files.textInvalid" -> filesTextInvalid(zh)
+        "files.textOpenLink" -> filesTextOpenLink(zh)
+        "files.textReceived" -> filesTextReceived(zh)
+        "files.textFrom" -> filesTextFrom(zh, args["name"] ?: "{name}")
+        "files.textInputPlaceholder" -> filesTextInputPlaceholder(zh)
+        "files.textTapToPreview" -> filesTextTapToPreview(zh)
+        "files.textPreviewTitle" -> filesTextPreviewTitle(zh)
+        "files.textActionFailed" -> filesTextActionFailed(zh)
+        "files.fileIncomingSection" -> filesFileIncomingSection(zh)
+        "files.fileChooseDeviceHint" -> filesFileChooseDeviceHint(zh)
+        "files.filePreparing" -> filesFilePreparing(zh)
+        "files.fileRunning" -> filesFileRunning(zh)
+        "files.fileReconnecting" -> filesFileReconnecting(zh)
+        "files.fileComplete" -> filesFileComplete(zh)
+        "files.fileCancelled" -> filesFileCancelled(zh)
+        "files.fileEmpty" -> filesFileEmpty(zh)
+        "files.fileCompletedNotification" -> filesFileCompletedNotification(zh)
+        "files.fileOpenFailed" -> filesFileOpenFailed(zh, args["reason"] ?: "{reason}")
+        "files.fileNoViewer" -> filesFileNoViewer(zh)
+        "files.fileOpen" -> filesFileOpen(zh)
+        "files.fileOpenDir" -> filesFileOpenDir(zh)
+        "files.fileOpenDirFailed" -> filesFileOpenDirFailed(zh)
+        "files.fileNoItems" -> filesFileNoItems(zh)
+        "files.fileUnreadable" -> filesFileUnreadable(zh)
+        "files.fileSkipped" -> filesFileSkipped(zh, args["count"] ?: "{count}")
+        "files.fileCacheError" -> filesFileCacheError(zh)
+        "files.fileStartError" -> filesFileStartError(zh)
+        "files.fileFailed" -> filesFileFailed(zh)
+        "files.fileSending" -> filesFileSending(zh)
+        "files.fileNotification" -> filesFileNotification(zh)
+        "files.fileTargetOffline" -> filesFileTargetOffline(zh)
+        "files.fileTargetNotConnected" -> filesFileTargetNotConnected(zh)
+        "devices.pasteEmptyError" -> devicesPasteEmptyError(zh)
+        "devices.pasteParseError" -> devicesPasteParseError(zh)
+        "files.fileReceived" -> filesFileReceived(zh, args["name"] ?: "{name}")
+        "kbm.title" -> kbmTitle(zh)
+        "kbm.subtitle" -> kbmSubtitle(zh)
+        "kbm.showToggleTitle" -> kbmShowToggleTitle(zh)
+        "kbm.showToggleSub" -> kbmShowToggleSub(zh)
+        "kbm.currentProfile" -> kbmCurrentProfile(zh)
+        "kbm.manageProfiles" -> kbmManageProfiles(zh)
+        "kbm.cameraModeLabel" -> kbmCameraModeLabel(zh)
+        "kbm.cameraFps" -> kbmCameraFps(zh)
+        "kbm.cameraMmoRmb" -> kbmCameraMmoRmb(zh)
+        "kbm.cameraPassthrough" -> kbmCameraPassthrough(zh)
+        "kbm.sensitivityLabel" -> kbmSensitivityLabel(zh)
+        "kbm.opacityLabel" -> kbmOpacityLabel(zh)
+        "kbm.editLayoutTitle" -> kbmEditLayoutTitle(zh)
+        "kbm.editLayoutHint" -> kbmEditLayoutHint(zh)
+        "kbm.profilesTitle" -> kbmProfilesTitle(zh)
+        "kbm.newProfile" -> kbmNewProfile(zh)
+        "kbm.customSection" -> kbmCustomSection(zh)
+        "kbm.templatesSection" -> kbmTemplatesSection(zh)
+        "kbm.emptyCustomHint" -> kbmEmptyCustomHint(zh)
+        "kbm.duplicate" -> kbmDuplicate(zh)
+        "kbm.delete" -> kbmDelete(zh)
+        "kbm.undo" -> kbmUndo(zh)
+        "kbm.deletedToast" -> kbmDeletedToast(zh)
+        "kbm.copyShareCode" -> kbmCopyShareCode(zh)
+        "kbm.importShareCode" -> kbmImportShareCode(zh)
+        "kbm.importDialogTitle" -> kbmImportDialogTitle(zh)
+        "kbm.importDialogPlaceholder" -> kbmImportDialogPlaceholder(zh)
+        "kbm.shareCopied" -> kbmShareCopied(zh)
+        "kbm.importSuccess" -> kbmImportSuccess(zh)
+        "kbm.importFailed" -> kbmImportFailed(zh)
+        "kbm.unlockCursor" -> kbmUnlockCursor(zh)
+        "kbm.restoreKbm" -> kbmRestoreKbm(zh)
+        "kbm.addControl" -> kbmAddControl(zh)
+        "kbm.testMode" -> kbmTestMode(zh)
+        "kbm.backToEdit" -> kbmBackToEdit(zh)
+        "kbm.done" -> kbmDone(zh)
+        "kbm.typeKey" -> kbmTypeKey(zh)
+        "kbm.typeFireAim" -> kbmTypeFireAim(zh)
+        "kbm.typeLookOrb" -> kbmTypeLookOrb(zh)
+        "kbm.typeStick" -> kbmTypeStick(zh)
+        "kbm.typeWheel" -> kbmTypeWheel(zh)
+        "kbm.propBind" -> kbmPropBind(zh)
+        "kbm.propSectors" -> kbmPropSectors(zh)
+        "kbm.propMode" -> kbmPropMode(zh)
+        "kbm.propSize" -> kbmPropSize(zh)
+        "kbm.propClone" -> kbmPropClone(zh)
+        "kbm.propFixed" -> kbmPropFixed(zh)
+        "kbm.triggerTap" -> kbmTriggerTap(zh)
+        "kbm.triggerHold" -> kbmTriggerHold(zh)
+        "kbm.triggerToggle" -> kbmTriggerToggle(zh)
+        "kbm.stickFixed" -> kbmStickFixed(zh)
+        "kbm.stickFree" -> kbmStickFree(zh)
+        "kbm.pickerTabCommon" -> kbmPickerTabCommon(zh)
+        "kbm.pickerTabFull" -> kbmPickerTabFull(zh)
+        "kbm.pickerMouseSection" -> kbmPickerMouseSection(zh)
+        "kbm.pickerGameKeysSection" -> kbmPickerGameKeysSection(zh)
+        "kbm.pickerCombosSection" -> kbmPickerCombosSection(zh)
+        "kbm.pickerLabelPlaceholder" -> kbmPickerLabelPlaceholder(zh)
+        "kbm.pickerClear" -> kbmPickerClear(zh)
+        "kbm.pickerNoKey" -> kbmPickerNoKey(zh)
+        "kbm.templateFpsName" -> kbmTemplateFpsName(zh)
+        "kbm.templateMmoName" -> kbmTemplateMmoName(zh)
+        "kbm.blankTapTitle" -> kbmBlankTapTitle(zh)
+        "kbm.blankTapSubtitle" -> kbmBlankTapSubtitle(zh)
+        "kbm.editorTestingBadge" -> kbmEditorTestingBadge(zh)
+        "kbm.editorResetLabel" -> kbmEditorResetLabel(zh)
+        "kbm.editorDiscardTitle" -> kbmEditorDiscardTitle(zh)
+        "kbm.editorKeepEditing" -> kbmEditorKeepEditing(zh)
+        "kbm.editorDiscardAction" -> kbmEditorDiscardAction(zh)
+        "kbm.capsuleKbmDesc" -> kbmCapsuleKbmDesc(zh)
+        "kbm.gyroModeLabel" -> kbmGyroModeLabel(zh)
+        "kbm.gyroOff" -> kbmGyroOff(zh)
+        "kbm.gyroAlways" -> kbmGyroAlways(zh)
+        "kbm.gyroAimOrFire" -> kbmGyroAimOrFire(zh)
+        "kbm.gyroSensitivityLabel" -> kbmGyroSensitivityLabel(zh)
+        "kbm.gyroUnavailableHint" -> kbmGyroUnavailableHint(zh)
+        "kbm.pickerModifiersHint" -> kbmPickerModifiersHint(zh)
+        "kbm.triggerTurbo" -> kbmTriggerTurbo(zh)
+        "kbm.turboRateLabel" -> kbmTurboRateLabel(zh)
+        "kbm.turboRateUnit" -> kbmTurboRateUnit(zh)
+        "kbm.turboAntiCheatHint" -> kbmTurboAntiCheatHint(zh)
+        "kbm.riskNoticeTitle" -> kbmRiskNoticeTitle(zh)
+        "kbm.riskNoticeBody" -> kbmRiskNoticeBody(zh)
+        "kbm.riskNoticeConfirm" -> kbmRiskNoticeConfirm(zh)
+        "settings.glassTranslucencyTitle" -> settingsGlassTranslucencyTitle(zh)
+        "settings.glassBlurTitle" -> settingsGlassBlurTitle(zh)
+        "security.privacyActiveBtn" -> securityPrivacyActiveBtn(zh)
+        "session.fsNavQualitySub" -> sessionFsNavQualitySub(zh)
+        "session.fsChromaTitle" -> sessionFsChromaTitle(zh)
+        "session.fsChromaSave" -> sessionFsChromaSave(zh)
+        "session.fsChromaSharp" -> sessionFsChromaSharp(zh)
+        "security.unlockCredSaved" -> securityUnlockCredSaved(zh)
+        "security.unlockCredSaveFailed" -> securityUnlockCredSaveFailed(zh)
+        "security.unlockCredCleared" -> securityUnlockCredCleared(zh)
+        "security.unlockCredMissing" -> securityUnlockCredMissing(zh)
+        "security.privacyModeOverlayDesc" -> securityPrivacyModeOverlayDesc(zh)
+        "security.privacyModePhysicalDesc" -> securityPrivacyModePhysicalDesc(zh)
+        "feedback.fbNavSubtitle" -> feedbackFbNavSubtitle(zh)
+        "files.textReceiptFailed" -> filesTextReceiptFailed(zh)
+        "files.fileConfirmCountdown" -> filesFileConfirmCountdown(zh)
+        "files.fileSaveError" -> filesFileSaveError(zh, args["reason"] ?: "{reason}")
+        "files.fileOpenFolderFailed" -> filesFileOpenFolderFailed(zh, args["dirPath"] ?: "{dirPath}")
+        "files.fileReceiveTitle" -> filesFileReceiveTitle(zh)
+        "files.fileReceive" -> filesFileReceive(zh)
+        "files.filePendingSummary" -> filesFilePendingSummary(zh, args["name"] ?: "{name}", args["count"] ?: "{count}", args["size"] ?: "{size}")
+        "kbm.shareError.tooLarge" -> kbmShareErrorTooLarge(zh, args["maxKiB"] ?: "{maxKiB}")
+        "kbm.shareError.invalidJson" -> kbmShareErrorInvalidJson(zh)
+        "kbm.shareError.unsupportedVersion" -> kbmShareErrorUnsupportedVersion(zh)
+        "kbm.shareError.invalidSchema" -> kbmShareErrorInvalidSchema(zh)
+        "kbm.shareError.tooManyControls" -> kbmShareErrorTooManyControls(zh, args["maxControls"] ?: "{maxControls}")
+        "kbm.shareError.invalidKeyBinding" -> kbmShareErrorInvalidKeyBinding(zh)
+        "kbm.shareError.invalidNumber" -> kbmShareErrorInvalidNumber(zh)
+        "kbm.shareError.copyFailed" -> kbmShareErrorCopyFailed(zh)
+        "kbm.redo" -> kbmRedo(zh)
+        "kbm.discardOtherLayout" -> kbmDiscardOtherLayout(zh)
+        "files.transferError" -> filesTransferError(zh, args["message"] ?: "{message}", args["reason"] ?: "{reason}")
+        "devices.deviceCount" -> devicesDeviceCount(zh, args["count"] ?: "{count}")
+        "devices.actions" -> devicesActions(zh)
+        "common.save" -> commonSave(zh)
+        "files.sendFiles" -> filesSendFiles(zh)
+        "easytier.roomPassword" -> easytierRoomPassword(zh)
+        "common.copied" -> commonCopied(zh)
+        "session.directModeShort" -> sessionDirectModeShort(zh)
+        "common.hide" -> commonHide(zh)
+        "security.autoUnlock" -> securityAutoUnlock(zh)
+        "common.password" -> commonPassword(zh)
+        "files.failed" -> filesFailed(zh)
+        "files.dismissTransfer" -> filesDismissTransfer(zh)
+        "security.lockedOrScreensaver" -> securityLockedOrScreensaver(zh)
+        "security.unlockComputer" -> securityUnlockComputer(zh)
+        "display.autoMatchDevice" -> displayAutoMatchDevice(zh)
+        "display.virtualDriver" -> displayVirtualDriver(zh)
+        "display.retryInstall" -> displayRetryInstall(zh)
+        "keyboard.draft" -> keyboardDraft(zh)
+        "keyboard.clearDraft" -> keyboardClearDraft(zh)
+        "keyboard.backToShortcuts" -> keyboardBackToShortcuts(zh)
+        "keyboard.backToCapsule" -> keyboardBackToCapsule(zh)
+        "keyboard.dragBar" -> keyboardDragBar(zh)
+        "keyboard.ime" -> keyboardIme(zh)
+        "keyboard.pc" -> keyboardPc(zh)
+        "keyboard.fullPc" -> keyboardFullPc(zh)
+        "common.computer" -> commonComputer(zh)
+        "security.privacyShort" -> securityPrivacyShort(zh)
+        "session.gameMouse" -> sessionGameMouse(zh)
+        "session.edgeHide" -> sessionEdgeHide(zh)
+        "common.default" -> commonDefault(zh)
+        "files.sendFilesShort" -> filesSendFilesShort(zh)
+        "common.restore" -> commonRestore(zh)
+        "session.expandToolbar" -> sessionExpandToolbar(zh)
+        "session.trackpadHint" -> sessionTrackpadHint(zh)
+        "session.directHint" -> sessionDirectHint(zh)
+        "security.enterUnlockPassword" -> securityEnterUnlockPassword(zh)
+        "security.rememberPassword" -> securityRememberPassword(zh)
+        "security.unlockWithSavedPassword" -> securityUnlockWithSavedPassword(zh)
+        "security.unlockWithEnteredPassword" -> securityUnlockWithEnteredPassword(zh)
+        "security.unlock" -> securityUnlock(zh)
+        "security.unlockAction" -> securityUnlockAction(zh)
+        "security.passwordPrompt" -> securityPasswordPrompt(zh)
+        "security.unlockError.unsupported" -> securityUnlockErrorUnsupported(zh)
+        "security.unlockError.rateLimited" -> securityUnlockErrorRateLimited(zh)
+        "security.unlockError.timedOut" -> securityUnlockErrorTimedOut(zh)
+        "security.unlockError.checkCredential" -> securityUnlockErrorCheckCredential(zh)
+        "security.unlockError.failed" -> securityUnlockErrorFailed(zh)
+        "session.keyboardShortcutsTitle" -> sessionKeyboardShortcutsTitle(zh)
+        "session.guideTitle" -> sessionGuideTitle(zh)
+        else -> key
     }
 
-    fun devicesDiscoveredSection(zh: Boolean): String = resolve(zh, "devices.discoveredSection")
-    fun devicesOfflineSection(zh: Boolean): String = resolve(zh, "devices.offlineSection")
-    fun devicesRememberDecline(zh: Boolean): String = resolve(zh, "devices.remember.decline")
-    fun devicesRememberAccept(zh: Boolean): String = resolve(zh, "devices.remember.accept")
-    fun devicesRememberTrust(zh: Boolean): String = resolve(zh, "devices.remember.trust")
-    fun devicesRememberAsking(zh: Boolean): String = resolve(zh, "devices.remember.asking")
-    fun devicesRememberSent(zh: Boolean): String = resolve(zh, "devices.remember.sent")
-    fun devicesStatusOnline(zh: Boolean): String = resolve(zh, "devices.status.online")
-    fun devicesStatusOffline(zh: Boolean): String = resolve(zh, "devices.status.offline")
-    fun devicesStatusChecking(zh: Boolean): String = resolve(zh, "devices.status.checking")
-    fun devicesStatusUnreachable(zh: Boolean): String = resolve(zh, "devices.status.unreachable")
-    fun devicesStatusRefused(zh: Boolean): String = resolve(zh, "devices.status.refused")
-    fun devicesStatusDirect(zh: Boolean): String = resolve(zh, "devices.status.direct")
-    fun devicesStatusLanDirect(zh: Boolean): String = resolve(zh, "devices.status.lanDirect")
-    fun devicesStatusRelay(zh: Boolean): String = resolve(zh, "devices.status.relay")
-    fun devicesStatusLan(zh: Boolean): String = resolve(zh, "devices.status.lan")
-    fun devicesActionDisconnect(zh: Boolean): String = resolve(zh, "devices.action.disconnect")
-    fun devicesActionRename(zh: Boolean): String = resolve(zh, "devices.action.rename")
-    fun devicesActionForget(zh: Boolean): String = resolve(zh, "devices.action.forget")
-    fun devicesActionRemove(zh: Boolean): String = resolve(zh, "devices.action.remove")
-    fun devicesActionRecheck(zh: Boolean): String = resolve(zh, "devices.action.recheck")
-    fun devicesIncomingAskTitle(zh: Boolean, name: String): String = resolve(zh, "devices.incomingAskTitle", mapOf("name" to name))
-    fun commonCancel(zh: Boolean): String = resolve(zh, "common.cancel")
-    fun commonConfirm(zh: Boolean): String = resolve(zh, "common.confirm")
-    fun commonSettings(zh: Boolean): String = resolve(zh, "common.settings")
-    fun commonBack(zh: Boolean): String = resolve(zh, "common.back")
-    fun commonClose(zh: Boolean): String = resolve(zh, "common.close")
-    fun commonRetry(zh: Boolean): String = resolve(zh, "common.retry")
-    fun commonRotateScreen(zh: Boolean): String = resolve(zh, "common.rotateScreen")
-    fun commonSavedTick(zh: Boolean): String = resolve(zh, "common.savedTick")
-    fun settingsSecAppearance(zh: Boolean): String = resolve(zh, "settings.secAppearance")
-    fun settingsThemeTitle(zh: Boolean): String = resolve(zh, "settings.themeTitle")
-    fun settingsThemeSystem(zh: Boolean): String = resolve(zh, "settings.themeSystem")
-    fun settingsThemeLight(zh: Boolean): String = resolve(zh, "settings.themeLight")
-    fun settingsThemeDark(zh: Boolean): String = resolve(zh, "settings.themeDark")
-    fun settingsLangTitle(zh: Boolean): String = resolve(zh, "settings.langTitle")
-    fun settingsLangSystem(zh: Boolean): String = resolve(zh, "settings.langSystem")
-    fun settingsLangZh(zh: Boolean): String = resolve(zh, "settings.langZh")
-    fun settingsLangEn(zh: Boolean): String = resolve(zh, "settings.langEn")
-    fun settingsSecThisDevice(zh: Boolean): String = resolve(zh, "settings.secThisDevice")
-    fun settingsDeviceNameLabel(zh: Boolean): String = resolve(zh, "settings.deviceNameLabel")
-    fun settingsDeviceIdLabel(zh: Boolean): String = resolve(zh, "settings.deviceIdLabel")
-    fun settingsCopyBtn(zh: Boolean): String = resolve(zh, "settings.copyBtn")
-    fun settingsCopiedTick(zh: Boolean): String = resolve(zh, "settings.copiedTick")
-    fun settingsDeviceNameFootnote(zh: Boolean): String = resolve(zh, "settings.deviceNameFootnote")
-    fun settingsSecPrimaryRelay(zh: Boolean): String = resolve(zh, "settings.secPrimaryRelay")
-    fun settingsRelayAuto(zh: Boolean): String = resolve(zh, "settings.relayAuto")
-    fun settingsRelayPrimaryFootnote(zh: Boolean): String = resolve(zh, "settings.relayPrimaryFootnote")
-    fun settingsRelayAutoFootnote(zh: Boolean): String = resolve(zh, "settings.relayAutoFootnote")
-    fun settingsSecNetwork(zh: Boolean): String = resolve(zh, "settings.secNetwork")
-    fun settingsNetCheckTitle(zh: Boolean): String = resolve(zh, "settings.netCheckTitle")
-    fun settingsNetCheckIdle(zh: Boolean): String = resolve(zh, "settings.netCheckIdle")
-    fun settingsNetCheckRunning(zh: Boolean): String = resolve(zh, "settings.netCheckRunning")
-    fun settingsNetCheckFailedPrefix(zh: Boolean): String = resolve(zh, "settings.netCheckFailedPrefix")
-    fun settingsNetCheckStart(zh: Boolean): String = resolve(zh, "settings.netCheckStart")
-    fun settingsNetCheckBusy(zh: Boolean): String = resolve(zh, "settings.netCheckBusy")
-    fun settingsNetCheckExpand(zh: Boolean): String = resolve(zh, "settings.netCheckExpand")
-    fun settingsNetCheckCollapse(zh: Boolean): String = resolve(zh, "settings.netCheckCollapse")
-    fun settingsNetCheckRetest(zh: Boolean): String = resolve(zh, "settings.netCheckRetest")
-    fun settingsNetCheckCopyReport(zh: Boolean): String = resolve(zh, "settings.netCheckCopyReport")
-    fun settingsNetCheckFootnote(zh: Boolean): String = resolve(zh, "settings.netCheckFootnote")
-    fun settingsSecAbout(zh: Boolean): String = resolve(zh, "settings.secAbout")
-    fun settingsUpdIdle(zh: Boolean): String = resolve(zh, "settings.updIdle")
-    fun settingsUpdChecking(zh: Boolean): String = resolve(zh, "settings.updChecking")
-    fun settingsUpdUpToDate(zh: Boolean): String = resolve(zh, "settings.updUpToDate")
-    fun settingsUpdFoundPrefix(zh: Boolean): String = resolve(zh, "settings.updFoundPrefix")
-    fun settingsUpdDownloadingPrefix(zh: Boolean): String = resolve(zh, "settings.updDownloadingPrefix")
-    fun settingsUpdReadySuffix(zh: Boolean): String = resolve(zh, "settings.updReadySuffix")
-    fun settingsUpdFailedPrefix(zh: Boolean): String = resolve(zh, "settings.updFailedPrefix")
-    fun settingsUpdCheckBtn(zh: Boolean): String = resolve(zh, "settings.updCheckBtn")
-    fun settingsUpdCheckingBtn(zh: Boolean): String = resolve(zh, "settings.updCheckingBtn")
-    fun settingsUpdRecheckBtn(zh: Boolean): String = resolve(zh, "settings.updRecheckBtn")
-    fun settingsUpdNowBtn(zh: Boolean): String = resolve(zh, "settings.updNowBtn")
-    fun settingsUpdUpdatingBtn(zh: Boolean): String = resolve(zh, "settings.updUpdatingBtn")
-    fun settingsUpdInstallBtn(zh: Boolean): String = resolve(zh, "settings.updInstallBtn")
-    fun devicesAddComputerDesc(zh: Boolean): String = resolve(zh, "devices.addComputerDesc")
-    fun devicesPullToRefresh(zh: Boolean): String = resolve(zh, "devices.pullToRefresh")
-    fun devicesReleaseToRefresh(zh: Boolean): String = resolve(zh, "devices.releaseToRefresh")
-    fun devicesScanningLan(zh: Boolean): String = resolve(zh, "devices.scanningLan")
-    fun devicesScanningLanEmpty(zh: Boolean): String = resolve(zh, "devices.scanningLanEmpty")
-    fun devicesHomeFootnote(zh: Boolean): String = resolve(zh, "devices.homeFootnote")
-    fun devicesInitFailedPrefix(zh: Boolean): String = resolve(zh, "devices.initFailedPrefix")
-    fun devicesStatusTryingDirect(zh: Boolean): String = resolve(zh, "devices.statusTryingDirect")
-    fun devicesAddSheetTitle(zh: Boolean): String = resolve(zh, "devices.addSheetTitle")
-    fun devicesScanHeroTitle(zh: Boolean): String = resolve(zh, "devices.scanHeroTitle")
-    fun devicesScanHeroSubtitle(zh: Boolean): String = resolve(zh, "devices.scanHeroSubtitle")
-    fun devicesAddSheetOr(zh: Boolean): String = resolve(zh, "devices.addSheetOr")
-    fun devicesPastePlaceholder(zh: Boolean): String = resolve(zh, "devices.pastePlaceholder")
-    fun devicesPasteFromClipboard(zh: Boolean): String = resolve(zh, "devices.pasteFromClipboard")
-    fun devicesBtnAdd(zh: Boolean): String = resolve(zh, "devices.btnAdd")
-    fun scannerScannerTitle(zh: Boolean): String = resolve(zh, "scanner.scannerTitle")
-    fun scannerScannerTorch(zh: Boolean): String = resolve(zh, "scanner.scannerTorch")
-    fun scannerScannerAlignHint(zh: Boolean): String = resolve(zh, "scanner.scannerAlignHint")
-    fun scannerScannerInvalidCode(zh: Boolean): String = resolve(zh, "scanner.scannerInvalidCode")
-    fun scannerScannerRecognized(zh: Boolean): String = resolve(zh, "scanner.scannerRecognized")
-    fun scannerScannerPhotoPicker(zh: Boolean): String = resolve(zh, "scanner.scannerPhotoPicker")
-    fun scannerScannerSwitchPaste(zh: Boolean): String = resolve(zh, "scanner.scannerSwitchPaste")
-    fun scannerScannerPermTitle(zh: Boolean): String = resolve(zh, "scanner.scannerPermTitle")
-    fun scannerScannerPermSubtitle(zh: Boolean): String = resolve(zh, "scanner.scannerPermSubtitle")
-    fun scannerScannerPermGrant(zh: Boolean): String = resolve(zh, "scanner.scannerPermGrant")
-    fun scannerScannerNoQrInPhoto(zh: Boolean): String = resolve(zh, "scanner.scannerNoQrInPhoto")
-    fun hubHubAllApps(zh: Boolean): String = resolve(zh, "hub.hubAllApps")
-    fun hubHubEnterFullscreen(zh: Boolean): String = resolve(zh, "hub.hubEnterFullscreen")
-    fun hubHubTapFullscreen(zh: Boolean): String = resolve(zh, "hub.hubTapFullscreen")
-    fun hubHubMinimized(zh: Boolean): String = resolve(zh, "hub.hubMinimized")
-    fun hubHubWaitingWindows(zh: Boolean): String = resolve(zh, "hub.hubWaitingWindows")
-    fun hubHubConnecting(zh: Boolean): String = resolve(zh, "hub.hubConnecting")
-    fun hubHubWaitingConsent(zh: Boolean): String = resolve(zh, "hub.hubWaitingConsent")
-    fun hubHubLoadingFrame(zh: Boolean): String = resolve(zh, "hub.hubLoadingFrame")
-    fun hubHubDisconnected(zh: Boolean): String = resolve(zh, "hub.hubDisconnected")
-    fun hubHubReconnect(zh: Boolean): String = resolve(zh, "hub.hubReconnect")
-    fun hubHubWaitingDirect(zh: Boolean): String = resolve(zh, "hub.hubWaitingDirect")
-    fun hubHubConnected(zh: Boolean): String = resolve(zh, "hub.hubConnected")
-    fun hubHubConnFailed(zh: Boolean): String = resolve(zh, "hub.hubConnFailed")
-    fun displayMonPrimary(zh: Boolean): String = resolve(zh, "display.monPrimary")
-    fun displayMonScreen(zh: Boolean): String = resolve(zh, "display.monScreen")
-    fun displayMonVirtual(zh: Boolean): String = resolve(zh, "display.monVirtual")
-    fun displayMonKindPersistent(zh: Boolean): String = resolve(zh, "display.monKindPersistent")
-    fun displayMonKindTemp(zh: Boolean): String = resolve(zh, "display.monKindTemp")
-    fun displayMonKindAuto(zh: Boolean): String = resolve(zh, "display.monKindAuto")
-    fun displayCloseVirtualDisplay(zh: Boolean): String = resolve(zh, "display.closeVirtualDisplay")
-    fun securityPrivacyScreen(zh: Boolean): String = resolve(zh, "security.privacyScreen")
-    fun securityPrivacyActive(zh: Boolean): String = resolve(zh, "security.privacyActive")
-    fun securityPrivacyStarting(zh: Boolean): String = resolve(zh, "security.privacyStarting")
-    fun securityPrivacyStopping(zh: Boolean): String = resolve(zh, "security.privacyStopping")
-    fun securityPrivacyTimeout(zh: Boolean): String = resolve(zh, "security.privacyTimeout")
-    fun securityPrivacyOnDesc(zh: Boolean): String = resolve(zh, "security.privacyOnDesc")
-    fun securityPrivacyOffDesc(zh: Boolean): String = resolve(zh, "security.privacyOffDesc")
-    fun securityPrivacyTurnOnBtn(zh: Boolean): String = resolve(zh, "security.privacyTurnOnBtn")
-    fun securityPrivacyNoPerm(zh: Boolean): String = resolve(zh, "security.privacyNoPerm")
-    fun securityPrivacyAutoEnable(zh: Boolean): String = resolve(zh, "security.privacyAutoEnable")
-    fun securityLockOnDisconnect(zh: Boolean): String = resolve(zh, "security.lockOnDisconnect")
-    fun securityLockOnDisconnectForcedDesc(zh: Boolean): String = resolve(zh, "security.lockOnDisconnectForcedDesc")
-    fun displayCreateVirtualDisplay(zh: Boolean): String = resolve(zh, "display.createVirtualDisplay")
-    fun sessionFsTrackpad(zh: Boolean): String = resolve(zh, "session.fsTrackpad")
-    fun sessionFsDirectTouch(zh: Boolean): String = resolve(zh, "session.fsDirectTouch")
-    fun sessionFsKeyboard(zh: Boolean): String = resolve(zh, "session.fsKeyboard")
-    fun gamepadFsGamepad(zh: Boolean): String = resolve(zh, "gamepad.fsGamepad")
-    fun sessionFsMenu(zh: Boolean): String = resolve(zh, "session.fsMenu")
-    fun gamepadGamepadDriverMissing(zh: Boolean): String = resolve(zh, "gamepad.gamepadDriverMissing")
-    fun gamepadGamepadDriverInstalling(zh: Boolean): String = resolve(zh, "gamepad.gamepadDriverInstalling")
-    fun gamepadGamepadDriverInstalled(zh: Boolean): String = resolve(zh, "gamepad.gamepadDriverInstalled")
-    fun gamepadGamepadDriverFailed(zh: Boolean): String = resolve(zh, "gamepad.gamepadDriverFailed")
-    fun gamepadBtnInstallGamepadDriver(zh: Boolean): String = resolve(zh, "gamepad.btnInstallGamepadDriver")
-    fun displayFsDisplay(zh: Boolean): String = resolve(zh, "display.fsDisplay")
-    fun sessionFsQuality(zh: Boolean): String = resolve(zh, "session.fsQuality")
-    fun sessionFsResolution(zh: Boolean): String = resolve(zh, "session.fsResolution")
-    fun sessionFsFps(zh: Boolean): String = resolve(zh, "session.fsFps")
-    fun sessionFsBitrate(zh: Boolean): String = resolve(zh, "session.fsBitrate")
-    fun sessionFsAuto(zh: Boolean): String = resolve(zh, "session.fsAuto")
-    fun sessionFsNative(zh: Boolean): String = resolve(zh, "session.fsNative")
-    fun audioFsAudio(zh: Boolean): String = resolve(zh, "audio.fsAudio")
-    fun audioFsPhoneSpeaker(zh: Boolean): String = resolve(zh, "audio.fsPhoneSpeaker")
-    fun audioFsPcVolume(zh: Boolean): String = resolve(zh, "audio.fsPcVolume")
-    fun audioFsLossless(zh: Boolean): String = resolve(zh, "audio.fsLossless")
-    fun audioFsStereo(zh: Boolean): String = resolve(zh, "audio.fsStereo")
-    fun audioFsMono(zh: Boolean): String = resolve(zh, "audio.fsMono")
-    fun sessionFsRelayOnly(zh: Boolean): String = resolve(zh, "session.fsRelayOnly")
-    fun sessionFsStatsHud(zh: Boolean): String = resolve(zh, "session.fsStatsHud")
-    fun sessionFsVpnDegradeHint(zh: Boolean): String = resolve(zh, "session.fsVpnDegradeHint")
-    fun sessionFsReturnHub(zh: Boolean): String = resolve(zh, "session.fsReturnHub")
-    fun displayFsCurrentDisplay(zh: Boolean): String = resolve(zh, "display.fsCurrentDisplay")
-    fun sessionFsManage(zh: Boolean): String = resolve(zh, "session.fsManage")
-    fun audioFsHostSpeaker(zh: Boolean): String = resolve(zh, "audio.fsHostSpeaker")
-    fun audioFsStreamToPhone(zh: Boolean): String = resolve(zh, "audio.fsStreamToPhone")
-    fun clipboardFsClipboardAuto(zh: Boolean): String = resolve(zh, "clipboard.fsClipboardAuto")
-    fun clipboardFsClipboardSend(zh: Boolean): String = resolve(zh, "clipboard.fsClipboardSend")
-    fun clipboardFsClipboardUnavailable(zh: Boolean): String = resolve(zh, "clipboard.fsClipboardUnavailable")
-    fun displayFsNavDisplayTitle(zh: Boolean): String = resolve(zh, "display.fsNavDisplayTitle")
-    fun displayFsNavDisplaySub(zh: Boolean): String = resolve(zh, "display.fsNavDisplaySub")
-    fun displayFsNavDisplaySubMac(zh: Boolean): String = resolve(zh, "display.fsNavDisplaySubMac")
-    fun displayFsNavDisplayTitleMac(zh: Boolean): String = resolve(zh, "display.fsNavDisplayTitleMac")
-    fun sessionFsNavQualityTitle(zh: Boolean): String = resolve(zh, "session.fsNavQualityTitle")
-    fun gamepadFsNavGamepadTitle(zh: Boolean): String = resolve(zh, "gamepad.fsNavGamepadTitle")
-    fun gamepadFsNavGamepadSub(zh: Boolean): String = resolve(zh, "gamepad.fsNavGamepadSub")
-    fun securityFsNavSecurityTitle(zh: Boolean): String = resolve(zh, "security.fsNavSecurityTitle")
-    fun securityFsNavSecuritySub(zh: Boolean): String = resolve(zh, "security.fsNavSecuritySub")
-    fun sessionFsStateOn(zh: Boolean): String = resolve(zh, "session.fsStateOn")
-    fun sessionFsStateOff(zh: Boolean): String = resolve(zh, "session.fsStateOff")
-    fun securityFsPrivacyOnShort(zh: Boolean): String = resolve(zh, "security.fsPrivacyOnShort")
-    fun securityFsSystemControlShort(zh: Boolean): String = resolve(zh, "security.fsSystemControlShort")
-    fun displayFsAllDisplays(zh: Boolean): String = resolve(zh, "display.fsAllDisplays")
-    fun displayFsCurrentBadge(zh: Boolean): String = resolve(zh, "display.fsCurrentBadge")
-    fun displayFsInUse(zh: Boolean): String = resolve(zh, "display.fsInUse")
-    fun displayFsSwitch(zh: Boolean): String = resolve(zh, "display.fsSwitch")
-    fun displayFsRemove(zh: Boolean): String = resolve(zh, "display.fsRemove")
-    fun sessionFsBitrateLimit(zh: Boolean): String = resolve(zh, "session.fsBitrateLimit")
-    fun sessionFsRelayOnlyTitle(zh: Boolean): String = resolve(zh, "session.fsRelayOnlyTitle")
-    fun sessionFsRelayOnlySub(zh: Boolean): String = resolve(zh, "session.fsRelayOnlySub")
-    fun sessionFsShowStatsHudTitle(zh: Boolean): String = resolve(zh, "session.fsShowStatsHudTitle")
-    fun audioFsAudioSubTitle(zh: Boolean): String = resolve(zh, "audio.fsAudioSubTitle")
-    fun audioFsAudioCodec(zh: Boolean): String = resolve(zh, "audio.fsAudioCodec")
-    fun audioFsAudioChannel(zh: Boolean): String = resolve(zh, "audio.fsAudioChannel")
-    fun audioFsAudioStd(zh: Boolean): String = resolve(zh, "audio.fsAudioStd")
-    fun audioFsAudioLosslessShort(zh: Boolean): String = resolve(zh, "audio.fsAudioLosslessShort")
-    fun gamepadFsShowGamepad(zh: Boolean): String = resolve(zh, "gamepad.fsShowGamepad")
-    fun gamepadFsShowGamepadSub(zh: Boolean): String = resolve(zh, "gamepad.fsShowGamepadSub")
-    fun gamepadFsEditGamepadLayout(zh: Boolean): String = resolve(zh, "gamepad.fsEditGamepadLayout")
-    fun gamepadFsEditGamepadLayoutHint(zh: Boolean): String = resolve(zh, "gamepad.fsEditGamepadLayoutHint")
-    fun gamepadFsGpOpacity(zh: Boolean): String = resolve(zh, "gamepad.fsGpOpacity")
-    fun gamepadFsGpButtonHaptic(zh: Boolean): String = resolve(zh, "gamepad.fsGpButtonHaptic")
-    fun gamepadFsGpGameRumble(zh: Boolean): String = resolve(zh, "gamepad.fsGpGameRumble")
-    fun gamepadFsGpHapticStyle(zh: Boolean): String = resolve(zh, "gamepad.fsGpHapticStyle")
-    fun gamepadFsGpStickEdge(zh: Boolean): String = resolve(zh, "gamepad.fsGpStickEdge")
-    fun gamepadFsGpStickEdgeSub(zh: Boolean): String = resolve(zh, "gamepad.fsGpStickEdgeSub")
-    fun gamepadFsGpDriverTitle(zh: Boolean): String = resolve(zh, "gamepad.fsGpDriverTitle")
-    fun gamepadFsGpDriverReadySub(zh: Boolean): String = resolve(zh, "gamepad.fsGpDriverReadySub")
-    fun gamepadFsGpDriverReadyBadge(zh: Boolean): String = resolve(zh, "gamepad.fsGpDriverReadyBadge")
-    fun gamepadFsGpDriverMissingSub(zh: Boolean): String = resolve(zh, "gamepad.fsGpDriverMissingSub")
-    fun gamepadFsGpDriverInstallingSub(zh: Boolean): String = resolve(zh, "gamepad.fsGpDriverInstallingSub")
-    fun gamepadFsGpDriverFailedSub(zh: Boolean): String = resolve(zh, "gamepad.fsGpDriverFailedSub")
-    fun gamepadFsGpDriverUnknownSub(zh: Boolean): String = resolve(zh, "gamepad.fsGpDriverUnknownSub")
-    fun gamepadFsGpDriverOldBadge(zh: Boolean): String = resolve(zh, "gamepad.fsGpDriverOldBadge")
-    fun securityFsPrivacyLockedBadge(zh: Boolean): String = resolve(zh, "security.fsPrivacyLockedBadge")
-    fun securityFsPrivacyForcedLockSub(zh: Boolean): String = resolve(zh, "security.fsPrivacyForcedLockSub")
-    fun securityFsLockOnDiscNormalSub(zh: Boolean): String = resolve(zh, "security.fsLockOnDiscNormalSub")
-    fun securityFsLockOnDiscMacSub(zh: Boolean): String = resolve(zh, "security.fsLockOnDiscMacSub")
-    fun securityFsSendCtrlAltDel(zh: Boolean): String = resolve(zh, "security.fsSendCtrlAltDel")
-    fun securityFsSecurityScreenHint(zh: Boolean): String = resolve(zh, "security.fsSecurityScreenHint")
-    fun securityFsSentCtrlAltDel(zh: Boolean): String = resolve(zh, "security.fsSentCtrlAltDel")
-    fun securityFsForceQuitMac(zh: Boolean): String = resolve(zh, "security.fsForceQuitMac")
-    fun securityFsSentForceQuitMac(zh: Boolean): String = resolve(zh, "security.fsSentForceQuitMac")
-    fun sessionFsDisconnectRemote(zh: Boolean): String = resolve(zh, "session.fsDisconnectRemote")
-    fun displayVdModalTitle(zh: Boolean): String = resolve(zh, "display.vdModalTitle")
-    fun displayVdModeAuto(zh: Boolean): String = resolve(zh, "display.vdModeAuto")
-    fun displayVdModeCustom(zh: Boolean): String = resolve(zh, "display.vdModeCustom")
-    fun displayVdCreateBtn(zh: Boolean): String = resolve(zh, "display.vdCreateBtn")
-    fun displayVdNoDisplayTitle(zh: Boolean): String = resolve(zh, "display.vdNoDisplayTitle")
-    fun displayVdNoDisplayMacHint(zh: Boolean): String = resolve(zh, "display.vdNoDisplayMacHint")
-    fun displayVdNoDriverTitle(zh: Boolean): String = resolve(zh, "display.vdNoDriverTitle")
-    fun displayVdInstallingDriver(zh: Boolean): String = resolve(zh, "display.vdInstallingDriver")
-    fun displayVdInstallDriverBtn(zh: Boolean): String = resolve(zh, "display.vdInstallDriverBtn")
-    fun displayVdDriverFailed(zh: Boolean): String = resolve(zh, "display.vdDriverFailed")
-    fun toastToastBackAgain(zh: Boolean): String = resolve(zh, "toast.toastBackAgain")
-    fun toastToastRechecking(zh: Boolean): String = resolve(zh, "toast.toastRechecking")
-    fun devicesIncomingAskSubtitle(zh: Boolean): String = resolve(zh, "devices.incomingAskSubtitle")
-    fun sessionCcNativeTouch(zh: Boolean): String = resolve(zh, "session.ccNativeTouch")
-    fun sessionCcFiles(zh: Boolean): String = resolve(zh, "session.ccFiles")
-    fun sessionCcClipboard(zh: Boolean): String = resolve(zh, "session.ccClipboard")
-    fun devicesActionRequestRemember(zh: Boolean): String = resolve(zh, "devices.action.requestRemember")
-    fun devicesActionCancelRemember(zh: Boolean): String = resolve(zh, "devices.action.cancelRemember")
+    fun devicesDiscoveredSection(zh: Boolean): String = if (zh) "发现设备" else "Discovered Devices"
+    fun devicesOfflineSection(zh: Boolean): String = if (zh) "离线" else "Offline"
+    fun devicesRememberDecline(zh: Boolean): String = if (zh) "拒绝" else "Decline"
+    fun devicesRememberAccept(zh: Boolean): String = if (zh) "同意" else "Accept"
+    fun devicesRememberTrust(zh: Boolean): String = if (zh) "记住" else "Trust"
+    fun devicesRememberAsking(zh: Boolean): String = if (zh) "请求互相记住" else "Wants to remember each other"
+    fun devicesRememberSent(zh: Boolean): String = if (zh) "已发送记住请求 · 等待电脑端同意" else "Request sent · waiting for approval"
+    fun devicesStatusOnline(zh: Boolean): String = if (zh) "在线" else "Online"
+    fun devicesStatusOffline(zh: Boolean): String = if (zh) "离线" else "Offline"
+    fun devicesStatusChecking(zh: Boolean): String = if (zh) "检测连接中…" else "Checking connection…"
+    fun devicesStatusUnreachable(zh: Boolean): String = if (zh) "无法连接" else "Unreachable"
+    fun devicesStatusRefused(zh: Boolean): String = if (zh) "对方拒绝连接" else "Connection refused"
+    fun devicesStatusDirect(zh: Boolean): String = if (zh) "直连" else "Direct"
+    fun devicesStatusLanDirect(zh: Boolean): String = if (zh) "局域网直连" else "LAN Direct"
+    fun devicesStatusRelay(zh: Boolean): String = if (zh) "中转" else "Relay"
+    fun devicesStatusLan(zh: Boolean): String = if (zh) "局域网" else "LAN"
+    fun devicesActionDisconnect(zh: Boolean): String = if (zh) "断开连接" else "Disconnect"
+    fun devicesActionRename(zh: Boolean): String = if (zh) "重命名" else "Rename"
+    fun devicesActionForget(zh: Boolean): String = if (zh) "忘记此电脑" else "Forget Computer"
+    fun devicesActionRemove(zh: Boolean): String = if (zh) "从列表移除" else "Remove"
+    fun devicesActionRecheck(zh: Boolean): String = if (zh) "重新检测连接" else "Retry Connection"
+    fun devicesIncomingAskTitle(zh: Boolean, name: String): String = if (zh) "「${name}」想记住这台手机" else "\"${name}\" wants to remember this device"
+    fun commonCancel(zh: Boolean): String = if (zh) "取消" else "Cancel"
+    fun commonConfirm(zh: Boolean): String = if (zh) "确定" else "Confirm"
+    fun commonSettings(zh: Boolean): String = if (zh) "设置" else "Settings"
+    fun commonBack(zh: Boolean): String = if (zh) "返回" else "Back"
+    fun commonClose(zh: Boolean): String = if (zh) "关闭" else "Close"
+    fun commonRetry(zh: Boolean): String = if (zh) "重试" else "Retry"
+    fun commonRotateScreen(zh: Boolean): String = if (zh) "切换横竖屏" else "Rotate"
+    fun commonSavedTick(zh: Boolean): String = if (zh) "✓ 已保存" else "✓ Saved"
+    fun settingsSecAppearance(zh: Boolean): String = if (zh) "外观与语言" else "Appearance & Language"
+    fun settingsThemeTitle(zh: Boolean): String = if (zh) "外观主题" else "Theme"
+    fun settingsThemeSystem(zh: Boolean): String = if (zh) "跟随系统" else "Auto"
+    fun settingsThemeLight(zh: Boolean): String = if (zh) "浅色" else "Light"
+    fun settingsThemeDark(zh: Boolean): String = if (zh) "深色" else "Dark"
+    fun settingsLangTitle(zh: Boolean): String = if (zh) "语言" else "Language"
+    fun settingsLangSystem(zh: Boolean): String = if (zh) "跟随系统" else "Auto"
+    fun settingsLangZh(zh: Boolean): String = if (zh) "中文" else "中文"
+    fun settingsLangEn(zh: Boolean): String = if (zh) "English" else "English"
+    fun settingsSecThisDevice(zh: Boolean): String = if (zh) "本机" else "This Device"
+    fun settingsDeviceNameLabel(zh: Boolean): String = if (zh) "设备名称" else "Device Name"
+    fun settingsDeviceIdLabel(zh: Boolean): String = if (zh) "设备 ID" else "Device ID"
+    fun settingsCopyBtn(zh: Boolean): String = if (zh) "复制" else "Copy"
+    fun settingsCopiedTick(zh: Boolean): String = if (zh) "✓ 已复制" else "✓ Copied"
+    fun settingsDeviceNameFootnote(zh: Boolean): String = if (zh) "电脑上看到的这台手机的名称，留空则使用手机型号；设备 ID 可用于批量部署免确认授权" else "Name shown on computers (blank uses phone model); Device ID can be used with `set allow`"
+    fun settingsSecPrimaryRelay(zh: Boolean): String = if (zh) "首选中转" else "Primary Relay"
+    fun settingsRelayAuto(zh: Boolean): String = if (zh) "不设首选（自动）" else "Auto (Fastest)"
+    fun settingsRelayPrimaryFootnote(zh: Boolean): String = if (zh) "走中转时固定走首选；它不可用时自动换到别的中转，恢复后再换回" else "Uses this relay first; fails over if unreachable and switches back once recovered"
+    fun settingsRelayAutoFootnote(zh: Boolean): String = if (zh) "每次连接自动选最快的自建中转，变慢时中途换" else "Automatically picks the best self-hosted relay and switches if it slows down"
+    fun settingsSecNetwork(zh: Boolean): String = if (zh) "网络" else "Network"
+    fun settingsNetCheckTitle(zh: Boolean): String = if (zh) "网络检测" else "Network Diagnostics"
+    fun settingsNetCheckIdle(zh: Boolean): String = if (zh) "检测当前网络、IPv6、NAT 与中转连通性" else "Check network, IPv6, NAT, and relay reachability"
+    fun settingsNetCheckRunning(zh: Boolean): String = if (zh) "正在检测，约 3~5 秒…" else "Running diagnostics (~3–5s)…"
+    fun settingsNetCheckFailedPrefix(zh: Boolean): String = if (zh) "检测失败：" else "Failed: "
+    fun settingsNetCheckStart(zh: Boolean): String = if (zh) "开始检测" else "Run Check"
+    fun settingsNetCheckBusy(zh: Boolean): String = if (zh) "检测中…" else "Checking…"
+    fun settingsNetCheckExpand(zh: Boolean): String = if (zh) "展开 ▾" else "Show ▾"
+    fun settingsNetCheckCollapse(zh: Boolean): String = if (zh) "收起 ▴" else "Hide ▴"
+    fun settingsNetCheckRetest(zh: Boolean): String = if (zh) "重测" else "Retest"
+    fun settingsNetCheckCopyReport(zh: Boolean): String = if (zh) "复制诊断报告" else "Copy Report"
+    fun settingsNetCheckFootnote(zh: Boolean): String = if (zh) "仅作只读检测，不会修改手机网络设置" else "Read-only diagnostics; never changes device network settings"
+    fun settingsSecAbout(zh: Boolean): String = if (zh) "关于" else "About"
+    fun settingsUpdIdle(zh: Boolean): String = if (zh) "手动检查，不会主动打扰" else "Manual check only"
+    fun settingsUpdChecking(zh: Boolean): String = if (zh) "正在检查更新…" else "Checking for updates…"
+    fun settingsUpdUpToDate(zh: Boolean): String = if (zh) "已是最新版本" else "Up to date"
+    fun settingsUpdFoundPrefix(zh: Boolean): String = if (zh) "发现新版本 v" else "Update available v"
+    fun settingsUpdDownloadingPrefix(zh: Boolean): String = if (zh) "正在下载 v" else "Downloading v"
+    fun settingsUpdReadySuffix(zh: Boolean): String = if (zh) " 已下载" else " ready"
+    fun settingsUpdFailedPrefix(zh: Boolean): String = if (zh) "更新失败：" else "Update failed: "
+    fun settingsUpdCheckBtn(zh: Boolean): String = if (zh) "检查更新" else "Check Update"
+    fun settingsUpdCheckingBtn(zh: Boolean): String = if (zh) "检查中…" else "Checking…"
+    fun settingsUpdRecheckBtn(zh: Boolean): String = if (zh) "再次检查" else "Check Again"
+    fun settingsUpdNowBtn(zh: Boolean): String = if (zh) "立即更新" else "Update Now"
+    fun settingsUpdUpdatingBtn(zh: Boolean): String = if (zh) "更新中…" else "Updating…"
+    fun settingsUpdInstallBtn(zh: Boolean): String = if (zh) "安装" else "Install"
+    fun devicesAddComputerDesc(zh: Boolean): String = if (zh) "添加电脑（长按直接扫码）" else "Add computer (long-press to scan QR)"
+    fun devicesPullToRefresh(zh: Boolean): String = if (zh) "下拉刷新" else "Pull to refresh"
+    fun devicesReleaseToRefresh(zh: Boolean): String = if (zh) "松手刷新" else "Release to refresh"
+    fun devicesScanningLan(zh: Boolean): String = if (zh) "正在扫描局域网…" else "Scanning local network…"
+    fun devicesScanningLanEmpty(zh: Boolean): String = if (zh) "正在扫描局域网内的电脑…" else "Scanning for computers on LAN…"
+    fun devicesHomeFootnote(zh: Boolean): String = if (zh) "下拉刷新局域网电脑 · 远程连接点右上角 +（长按直接扫码）" else "Pull to refresh LAN · Tap + to connect remotely (long-press to scan)"
+    fun devicesInitFailedPrefix(zh: Boolean): String = if (zh) "初始化失败：" else "Init failed: "
+    fun devicesStatusTryingDirect(zh: Boolean): String = if (zh) "正在尝试直连" else "Trying direct…"
+    fun devicesAddSheetTitle(zh: Boolean): String = if (zh) "添加电脑或中转" else "Add Computer or Relay"
+    fun devicesScanHeroTitle(zh: Boolean): String = if (zh) "扫一扫连接" else "Scan QR Code"
+    fun devicesScanHeroSubtitle(zh: Boolean): String = if (zh) "对准电脑屏幕二维码，或从相册选择图片" else "Point at a desktop QR code or pick an image from Photos"
+    fun devicesAddSheetOr(zh: Boolean): String = if (zh) "或粘贴文字连接码 / 中转码" else "Or paste a connection / relay code"
+    fun devicesPastePlaceholder(zh: Boolean): String = if (zh) "粘贴 rc1… 连接码或 rcr1… 中转码" else "Paste rc1… or rcr1… code"
+    fun devicesPasteFromClipboard(zh: Boolean): String = if (zh) "从剪贴板粘贴" else "Paste"
+    fun devicesBtnAdd(zh: Boolean): String = if (zh) "添加" else "Add"
+    fun scannerScannerTitle(zh: Boolean): String = if (zh) "扫一扫" else "Scan QR"
+    fun scannerScannerTorch(zh: Boolean): String = if (zh) "手电筒" else "Flashlight"
+    fun scannerScannerAlignHint(zh: Boolean): String = if (zh) "对准电脑上的连接二维码（也支持中转码）" else "Align desktop connection or relay QR code in frame"
+    fun scannerScannerInvalidCode(zh: Boolean): String = if (zh) "这不是 Remote Control 连接码" else "Not a Remote Control QR code"
+    fun scannerScannerRecognized(zh: Boolean): String = if (zh) "识别成功 · 正在添加…" else "Recognized · adding…"
+    fun scannerScannerPhotoPicker(zh: Boolean): String = if (zh) "相册选图" else "Photos"
+    fun scannerScannerSwitchPaste(zh: Boolean): String = if (zh) "手动粘贴码" else "Paste Code"
+    fun scannerScannerPermTitle(zh: Boolean): String = if (zh) "需要相机权限以扫描二维码" else "Camera permission required"
+    fun scannerScannerPermSubtitle(zh: Boolean): String = if (zh) "你也可以直接从相册选图，无需相机权限" else "Or pick an image directly from Photos without camera access"
+    fun scannerScannerPermGrant(zh: Boolean): String = if (zh) "授权相机" else "Allow Camera"
+    fun scannerScannerNoQrInPhoto(zh: Boolean): String = if (zh) "图片中未识别到有效的连接二维码" else "No valid Remote Control QR code found in image"
+    fun hubHubAllApps(zh: Boolean): String = if (zh) "全部" else "All"
+    fun hubHubEnterFullscreen(zh: Boolean): String = if (zh) "进入全屏" else "Fullscreen"
+    fun hubHubTapFullscreen(zh: Boolean): String = if (zh) "轻点进入全屏" else "Tap for Fullscreen"
+    fun hubHubMinimized(zh: Boolean): String = if (zh) "已最小化" else "Minimized"
+    fun hubHubWaitingWindows(zh: Boolean): String = if (zh) "等待同步运行中窗口（点上方画面直接进入桌面）" else "Waiting for windows (tap preview above for desktop)"
+    fun hubHubConnecting(zh: Boolean): String = if (zh) "连接中…" else "Connecting…"
+    fun hubHubWaitingConsent(zh: Boolean): String = if (zh) "等待电脑允许…" else "Waiting for desktop approval…"
+    fun hubHubLoadingFrame(zh: Boolean): String = if (zh) "正在加载画面…" else "Loading video…"
+    fun hubHubDisconnected(zh: Boolean): String = if (zh) "连接已断开" else "Disconnected"
+    fun hubHubReconnect(zh: Boolean): String = if (zh) "重新连接" else "Reconnect"
+    fun hubHubWaitingDirect(zh: Boolean): String = if (zh) "等待直连恢复…" else "Reconnecting direct…"
+    fun hubHubConnected(zh: Boolean): String = if (zh) "已连接" else "Connected"
+    fun hubHubConnFailed(zh: Boolean): String = if (zh) "连接失败" else "Connection failed"
+    fun displayMonPrimary(zh: Boolean): String = if (zh) "主屏" else "Main"
+    fun displayMonScreen(zh: Boolean): String = if (zh) "屏幕" else "Display"
+    fun displayMonVirtual(zh: Boolean): String = if (zh) "虚拟屏" else "Virtual"
+    fun displayMonKindPersistent(zh: Boolean): String = if (zh) "常驻" else "Pinned"
+    fun displayMonKindTemp(zh: Boolean): String = if (zh) "临时" else "Temp"
+    fun displayMonKindAuto(zh: Boolean): String = if (zh) "自动" else "Auto"
+    fun displayCloseVirtualDisplay(zh: Boolean): String = if (zh) "关闭虚拟屏" else "Close virtual display"
+    fun securityPrivacyScreen(zh: Boolean): String = if (zh) "隐私屏" else "Privacy Screen"
+    fun securityPrivacyActive(zh: Boolean): String = if (zh) "隐私屏已开启" else "Privacy screen on"
+    fun securityPrivacyStarting(zh: Boolean): String = if (zh) "正在开启…" else "Turning on…"
+    fun securityPrivacyStopping(zh: Boolean): String = if (zh) "正在关闭…" else "Turning off…"
+    fun securityPrivacyTimeout(zh: Boolean): String = if (zh) "主机尚未确认，请重试" else "No confirmation from host. Try again."
+    fun securityPrivacyOnDesc(zh: Boolean): String = if (zh) "断开后将自动锁定对方电脑" else "Locks the remote PC on disconnect"
+    fun securityPrivacyOffDesc(zh: Boolean): String = if (zh) "开启后，对方屏幕不再显示桌面" else "Hides the desktop on the remote screen"
+    fun securityPrivacyTurnOnBtn(zh: Boolean): String = if (zh) "开启" else "Turn On"
+    fun securityPrivacyNoPerm(zh: Boolean): String = if (zh) "仅免确认设备（我的设备）可用" else "Available only for auto-accept devices"
+    fun securityPrivacyAutoEnable(zh: Boolean): String = if (zh) "连接此电脑时自动开启" else "Auto-enable on connect"
+    fun securityLockOnDisconnect(zh: Boolean): String = if (zh) "断开后自动锁屏" else "Lock PC on disconnect"
+    fun securityLockOnDisconnectForcedDesc(zh: Boolean): String = if (zh) "隐私屏开启期间自动生效" else "Always on while privacy screen is active"
+    fun displayCreateVirtualDisplay(zh: Boolean): String = if (zh) "新建虚拟屏" else "New virtual display"
+    fun sessionFsTrackpad(zh: Boolean): String = if (zh) "触控板" else "Trackpad"
+    fun sessionFsDirectTouch(zh: Boolean): String = if (zh) "直触" else "Touch"
+    fun sessionFsKeyboard(zh: Boolean): String = if (zh) "键盘" else "Keyboard"
+    fun gamepadFsGamepad(zh: Boolean): String = if (zh) "手柄" else "Gamepad"
+    fun sessionFsMenu(zh: Boolean): String = if (zh) "更多" else "More"
+    fun gamepadGamepadDriverMissing(zh: Boolean): String = if (zh) "电脑未安装虚拟手柄驱动，手柄输入暂不可用" else "Virtual gamepad driver not installed on PC"
+    fun gamepadGamepadDriverInstalling(zh: Boolean): String = if (zh) "正在电脑端安装虚拟手柄驱动…" else "Installing gamepad driver on PC…"
+    fun gamepadGamepadDriverInstalled(zh: Boolean): String = if (zh) "手柄驱动已安装" else "Gamepad driver installed"
+    fun gamepadGamepadDriverFailed(zh: Boolean): String = if (zh) "手柄驱动安装失败" else "Gamepad driver install failed"
+    fun gamepadBtnInstallGamepadDriver(zh: Boolean): String = if (zh) "安装手柄驱动" else "Install Driver"
+    fun displayFsDisplay(zh: Boolean): String = if (zh) "显示器" else "Display"
+    fun sessionFsQuality(zh: Boolean): String = if (zh) "画质" else "Quality"
+    fun sessionFsResolution(zh: Boolean): String = if (zh) "分辨率" else "Resolution"
+    fun sessionFsFps(zh: Boolean): String = if (zh) "帧率" else "Frame Rate"
+    fun sessionFsBitrate(zh: Boolean): String = if (zh) "码率" else "Bitrate"
+    fun sessionFsAuto(zh: Boolean): String = if (zh) "自动" else "Auto"
+    fun sessionFsNative(zh: Boolean): String = if (zh) "原生" else "Native"
+    fun audioFsAudio(zh: Boolean): String = if (zh) "声音" else "Audio"
+    fun audioFsPhoneSpeaker(zh: Boolean): String = if (zh) "手机播放" else "Device Audio"
+    fun audioFsPcVolume(zh: Boolean): String = if (zh) "电脑音量" else "Host Volume"
+    fun audioFsLossless(zh: Boolean): String = if (zh) "无损 PCM" else "Lossless PCM"
+    fun audioFsStereo(zh: Boolean): String = if (zh) "立体声" else "Stereo"
+    fun audioFsMono(zh: Boolean): String = if (zh) "单声道" else "Mono"
+    fun sessionFsRelayOnly(zh: Boolean): String = if (zh) "仅走中转" else "Relay Only"
+    fun sessionFsStatsHud(zh: Boolean): String = if (zh) "状态浮窗" else "Stats Overlay"
+    fun sessionFsVpnDegradeHint(zh: Boolean): String = if (zh) "检测到系统 VPN，可在代理 App「分应用代理」中排除 Remote Control" else "System VPN active — exclude Remote Control in your proxy app's split-tunneling"
+    fun sessionFsReturnHub(zh: Boolean): String = if (zh) "返回导播台" else "Stage"
+    fun displayFsCurrentDisplay(zh: Boolean): String = if (zh) "当前显示器" else "Current Display"
+    fun sessionFsManage(zh: Boolean): String = if (zh) "管理" else "Manage"
+    fun audioFsHostSpeaker(zh: Boolean): String = if (zh) "电脑扬声器" else "Host Speaker"
+    fun audioFsStreamToPhone(zh: Boolean): String = if (zh) "传回本机" else "Stream to Device"
+    fun clipboardFsClipboardAuto(zh: Boolean): String = if (zh) "自动同步剪贴板" else "Sync Clipboard Automatically"
+    fun clipboardFsClipboardSend(zh: Boolean): String = if (zh) "发送本机剪贴板" else "Send Local Clipboard"
+    fun clipboardFsClipboardUnavailable(zh: Boolean): String = if (zh) "没有可发送的剪贴板内容" else "No supported clipboard content to send"
+    fun displayFsNavDisplayTitle(zh: Boolean): String = if (zh) "显示器与虚拟屏" else "Displays & Virtual"
+    fun displayFsNavDisplaySub(zh: Boolean): String = if (zh) "切屏 · 新建或移除虚拟屏" else "Switch · Create or remove virtual"
+    fun displayFsNavDisplaySubMac(zh: Boolean): String = if (zh) "切换 Mac 的显示器" else "Switch the Mac's displays"
+    fun displayFsNavDisplayTitleMac(zh: Boolean): String = if (zh) "显示器" else "Displays"
+    fun sessionFsNavQualityTitle(zh: Boolean): String = if (zh) "画面与连接方式" else "Picture & Connection"
+    fun gamepadFsNavGamepadTitle(zh: Boolean): String = if (zh) "虚拟手柄与键位" else "Virtual Gamepad"
+    fun gamepadFsNavGamepadSub(zh: Boolean): String = if (zh) "Xbox 叠加层 · 自定义按键布局" else "Xbox overlay · Custom layout"
+    fun securityFsNavSecurityTitle(zh: Boolean): String = if (zh) "安全与隐私" else "Security & Privacy"
+    fun securityFsNavSecuritySub(zh: Boolean): String = if (zh) "隐私屏 · 自动锁屏 · 系统控制" else "Privacy screen · Auto-lock · Controls"
+    fun sessionFsStateOn(zh: Boolean): String = if (zh) "已开启" else "On"
+    fun sessionFsStateOff(zh: Boolean): String = if (zh) "已关闭" else "Off"
+    fun securityFsPrivacyOnShort(zh: Boolean): String = if (zh) "隐私屏开" else "Privacy On"
+    fun securityFsSystemControlShort(zh: Boolean): String = if (zh) "系统控制" else "Controls"
+    fun displayFsAllDisplays(zh: Boolean): String = if (zh) "所有显示器" else "All Displays"
+    fun displayFsCurrentBadge(zh: Boolean): String = if (zh) "当前" else "Active"
+    fun displayFsInUse(zh: Boolean): String = if (zh) "使用中" else "Active"
+    fun displayFsSwitch(zh: Boolean): String = if (zh) "切换" else "Switch"
+    fun displayFsRemove(zh: Boolean): String = if (zh) "移除" else "Remove"
+    fun sessionFsBitrateLimit(zh: Boolean): String = if (zh) "码率上限" else "Max Bitrate"
+    fun sessionFsRelayOnlyTitle(zh: Boolean): String = if (zh) "只走中转节点" else "Relay Only"
+    fun sessionFsRelayOnlySub(zh: Boolean): String = if (zh) "弱网或直连失败时开启（未设首选且中转失败时自动切回）" else "Prefer private relays (falls back to Auto unless a primary relay is set)"
+    fun sessionFsShowStatsHudTitle(zh: Boolean): String = if (zh) "左上角显示帧率与延迟" else "Show FPS & latency in top-left"
+    fun audioFsAudioSubTitle(zh: Boolean): String = if (zh) "音频编码与声道" else "Audio Codec & Channels"
+    fun audioFsAudioCodec(zh: Boolean): String = if (zh) "编码格式" else "Codec"
+    fun audioFsAudioChannel(zh: Boolean): String = if (zh) "声道" else "Channels"
+    fun audioFsAudioStd(zh: Boolean): String = if (zh) "标准" else "Standard"
+    fun audioFsAudioLosslessShort(zh: Boolean): String = if (zh) "无损" else "Lossless"
+    fun gamepadFsShowGamepad(zh: Boolean): String = if (zh) "显示虚拟手柄" else "Show Virtual Gamepad"
+    fun gamepadFsShowGamepadSub(zh: Boolean): String = if (zh) "Xbox 360 映射（9 组可调键位 · 横竖屏独立）" else "Xbox 360 layout (9 groups · per orientation)"
+    fun gamepadFsEditGamepadLayout(zh: Boolean): String = if (zh) "编辑按键布局" else "Edit Button Layout"
+    fun gamepadFsEditGamepadLayoutHint(zh: Boolean): String = if (zh) "拖动 · 大小 · 显隐 · 重置" else "Drag · Size · Visibility · Reset"
+    fun gamepadFsGpOpacity(zh: Boolean): String = if (zh) "整体透明度" else "Overall Transparency"
+    fun gamepadFsGpButtonHaptic(zh: Boolean): String = if (zh) "按键触感强度" else "Button Haptics"
+    fun gamepadFsGpGameRumble(zh: Boolean): String = if (zh) "游戏震动反馈" else "Game Rumble"
+    fun gamepadFsGpHapticStyle(zh: Boolean): String = if (zh) "按键触感手感" else "Haptic Feel"
+    fun gamepadFsGpStickEdge(zh: Boolean): String = if (zh) "摇杆边缘轻触反馈" else "Stick Edge Tick"
+    fun gamepadFsGpStickEdgeSub(zh: Boolean): String = if (zh) "推至满偏时轻微震动提示" else "Subtle tick when reaching stick edge"
+    fun gamepadFsGpDriverTitle(zh: Boolean): String = if (zh) "ViGEm 虚拟手柄驱动" else "ViGEm Gamepad Driver"
+    fun gamepadFsGpDriverReadySub(zh: Boolean): String = if (zh) "主机已就绪，支持游戏直连" else "Host ready for direct game input"
+    fun gamepadFsGpDriverReadyBadge(zh: Boolean): String = if (zh) "已就绪" else "Ready"
+    fun gamepadFsGpDriverMissingSub(zh: Boolean): String = if (zh) "主机尚未安装驱动，点击一键安装" else "Not installed on host; tap to install"
+    fun gamepadFsGpDriverInstallingSub(zh: Boolean): String = if (zh) "正在电脑端安装虚拟手柄驱动…" else "Installing driver on remote PC…"
+    fun gamepadFsGpDriverFailedSub(zh: Boolean): String = if (zh) "驱动安装失败，请点击重试" else "Installation failed, tap to retry"
+    fun gamepadFsGpDriverUnknownSub(zh: Boolean): String = if (zh) "对方电脑版本较旧，请先更新电脑端" else "Remote PC is on an older version"
+    fun gamepadFsGpDriverOldBadge(zh: Boolean): String = if (zh) "版本较旧" else "Outdated"
+    fun securityFsPrivacyLockedBadge(zh: Boolean): String = if (zh) "已锁定" else "Locked"
+    fun securityFsPrivacyForcedLockSub(zh: Boolean): String = if (zh) "隐私屏开启时强制锁定，防止断开泄露" else "Forced on while privacy screen is active"
+    fun securityFsLockOnDiscNormalSub(zh: Boolean): String = if (zh) "断开远程会话时自动锁定 Windows" else "Automatically lock Windows on disconnect"
+    fun securityFsLockOnDiscMacSub(zh: Boolean): String = if (zh) "断开远程会话时自动锁定 Mac" else "Automatically lock the Mac on disconnect"
+    fun securityFsSendCtrlAltDel(zh: Boolean): String = if (zh) "发送 Ctrl + Alt + Del" else "Send Ctrl + Alt + Del"
+    fun securityFsSecurityScreenHint(zh: Boolean): String = if (zh) "安全界面" else "Security"
+    fun securityFsSentCtrlAltDel(zh: Boolean): String = if (zh) "已发送 Ctrl + Alt + Del" else "Sent Ctrl + Alt + Del"
+    fun securityFsForceQuitMac(zh: Boolean): String = if (zh) "强制退出应用" else "Force Quit Apps"
+    fun securityFsSentForceQuitMac(zh: Boolean): String = if (zh) "已发送 ⌥⌘Esc（强制退出应用）" else "Sent ⌥⌘Esc (Force Quit)"
+    fun sessionFsDisconnectRemote(zh: Boolean): String = if (zh) "断开远程连接" else "Disconnect Session"
+    fun displayVdModalTitle(zh: Boolean): String = if (zh) "新建虚拟屏" else "New Virtual Display"
+    fun displayVdModeAuto(zh: Boolean): String = if (zh) "自动适配手机" else "Match Phone"
+    fun displayVdModeCustom(zh: Boolean): String = if (zh) "自定义" else "Custom"
+    fun displayVdCreateBtn(zh: Boolean): String = if (zh) "创建" else "Create"
+    fun displayVdNoDisplayTitle(zh: Boolean): String = if (zh) "对方没有可用显示器" else "No display available on host"
+    fun displayVdNoDisplayMacHint(zh: Boolean): String = if (zh) "Mac 没有可用的屏幕：请唤醒 Mac 或连接显示器，画面会自动恢复" else "Wake the Mac or connect a display; the picture comes back on its own"
+    fun displayVdNoDriverTitle(zh: Boolean): String = if (zh) "对方没有显示器，且未安装虚拟屏驱动" else "No display and virtual driver not installed"
+    fun displayVdInstallingDriver(zh: Boolean): String = if (zh) "正在远程安装虚拟屏驱动…" else "Installing virtual display driver…"
+    fun displayVdInstallDriverBtn(zh: Boolean): String = if (zh) "远程安装" else "Install Driver"
+    fun displayVdDriverFailed(zh: Boolean): String = if (zh) "虚拟屏驱动安装失败" else "Driver installation failed"
+    fun toastToastBackAgain(zh: Boolean): String = if (zh) "再滑一次断开并返回电脑列表" else "Swipe again to disconnect"
+    fun toastToastRechecking(zh: Boolean): String = if (zh) "正在重新检测连接…" else "Rechecking connection…"
+    fun devicesIncomingAskSubtitle(zh: Boolean): String = if (zh) "同意后双方会保存设备信息，以后可从本设备发起连接（是否免确认由电脑端设置决定）" else "Once accepted, both devices remember each other so you can connect from here (auto-accept is controlled on the computer)."
+    fun sessionCcNativeTouch(zh: Boolean): String = if (zh) "原生多点触控" else "Multi-Touch"
+    fun sessionCcFiles(zh: Boolean): String = if (zh) "文件" else "Files"
+    fun sessionCcClipboard(zh: Boolean): String = if (zh) "剪贴板同步" else "Clipboard"
+    fun devicesActionRequestRemember(zh: Boolean): String = if (zh) "发起记住请求" else "Remember Device"
+    fun devicesActionCancelRemember(zh: Boolean): String = if (zh) "撤回请求" else "Cancel Request"
+    fun sessionHevcRetryConnection(zh: Boolean): String = if (zh) "HEVC 解码不可用，请重试连接" else "HEVC decoding is unavailable. Try reconnecting."
+    fun securityPrivacyModeLabel(zh: Boolean): String = if (zh) "隐私方式" else "Privacy Mode"
+    fun securityPrivacyModeSwitchHint(zh: Boolean): String = if (zh) "关闭隐私屏后可切换" else "Turn off to switch"
+    fun securityPrivacyModeOverlay(zh: Boolean): String = if (zh) "黑屏遮罩" else "Black Overlay"
+    fun securityPrivacyModePhysical(zh: Boolean): String = if (zh) "物理熄屏" else "Physical Off"
+    fun feedbackSecTouchFeedback(zh: Boolean): String = if (zh) "触控与反馈" else "Touch & Feedback"
+    fun feedbackFbAppearanceCardTitle(zh: Boolean): String = if (zh) "界面外观" else "Appearance"
+    fun feedbackFbColMode(zh: Boolean): String = if (zh) "操作方式" else "Mode"
+    fun feedbackFbColRipple(zh: Boolean): String = if (zh) "波纹" else "Ripple"
+    fun feedbackFbColHoldRing(zh: Boolean): String = if (zh) "长按圈" else "Hold Ring"
+    fun feedbackFbColHaptic(zh: Boolean): String = if (zh) "震动" else "Haptic"
+    fun feedbackFbRowDirect(zh: Boolean): String = if (zh) "模拟直触" else "Direct Touch"
+    fun feedbackFbRowNative(zh: Boolean): String = if (zh) "原生多点" else "Native Touch"
+    fun feedbackFbRowKeysWheel(zh: Boolean): String = if (zh) "键盘与滚轮" else "Keys & Wheel"
+    fun feedbackFbRowUi(zh: Boolean): String = if (zh) "界面按钮" else "UI Controls"
+    fun feedbackFbToggleOn(zh: Boolean): String = if (zh) "开" else "On"
+    fun feedbackFbToggleOff(zh: Boolean): String = if (zh) "关" else "Off"
+    fun feedbackFbHapticOff(zh: Boolean): String = if (zh) "无" else "Off"
+    fun feedbackFbHapticLight(zh: Boolean): String = if (zh) "轻" else "Light"
+    fun feedbackFbHapticMedium(zh: Boolean): String = if (zh) "中" else "Med"
+    fun feedbackFbHapticStrong(zh: Boolean): String = if (zh) "强" else "Strong"
+    fun feedbackFbNativeNote(zh: Boolean): String = if (zh) "原生多点触控的画面圆圈由 Windows 系统绘制，不受此处控制" else "Native multi-touch circles are drawn by Windows and are not controlled here."
+    fun feedbackFbHoldCueWarning(zh: Boolean): String = if (zh) "长按右键当前无视觉和震动提示" else "Long-press right-click currently has no visual or haptic cue."
+    fun feedbackFbResetDefault(zh: Boolean): String = if (zh) "恢复默认" else "Reset"
+    fun feedbackFbScrollWheelTitle(zh: Boolean): String = if (zh) "悬浮滚轮" else "Floating Scroll Wheel"
+    fun feedbackFbScrollWheelSubtitle(zh: Boolean): String = if (zh) "右下角单手滚动轮盘" else "Bottom-right one-handed scroll wheel"
+    fun feedbackFbPanWheelTitle(zh: Boolean): String = if (zh) "缩放平移轮盘" else "Zoom Pan Wheel"
+    fun feedbackFbPanWheelSubtitle(zh: Boolean): String = if (zh) "触控板放大时显示左下角平移摇杆" else "Bottom-left pan joystick when zoomed in Trackpad mode"
+    fun feedbackFbThreeFingerAutoImeTitle(zh: Boolean): String = if (zh) "三指 / 四指轻点弹出系统键盘" else "3/4-Finger Tap System Keyboard"
+    fun feedbackFbThreeFingerAutoImeSubtitle(zh: Boolean): String = if (zh) "直触与触控板模式下同步弹出系统键盘，支持四指避开系统截屏（关闭仅展开工具栏）" else "Also open system keyboard in Direct & Trackpad modes (4-finger avoids system screenshot; off: toolbar only)"
+    fun feedbackFbTapTextAutoImeTitle(zh: Boolean): String = if (zh) "点击输入框自动弹出系统键盘" else "Auto-Open Keyboard on Text Tap"
+    fun feedbackFbTapTextAutoImeSubtitle(zh: Boolean): String = if (zh) "点击远程文本输入区域时自动弹出系统键盘（默认关闭）" else "Open the system keyboard automatically when tapping a remote text field (off by default)"
+    fun feedbackFbCapsuleSizeShort(zh: Boolean): String = if (zh) "胶囊大小" else "Capsule Size"
+    fun feedbackFbCapsuleSizeSmall(zh: Boolean): String = if (zh) "小" else "Small"
+    fun feedbackFbCapsuleSizeMedium(zh: Boolean): String = if (zh) "中" else "Medium"
+    fun feedbackFbCapsuleSizeLarge(zh: Boolean): String = if (zh) "大" else "Large"
+    fun filesFileSendTo(zh: Boolean, count: String): String = if (zh) "发送 ${count} 项到电脑" else "Send to a computer (${count})"
+    fun filesFileOffline(zh: Boolean): String = if (zh) "暂未发现在线电脑" else "No online computers found yet"
+    fun filesFileRefresh(zh: Boolean): String = if (zh) "刷新" else "Refresh"
+    fun filesTextTile(zh: Boolean): String = if (zh) "文字" else "Text"
+    fun filesTextSend(zh: Boolean): String = if (zh) "发送" else "Send"
+    fun filesTextSendTo(zh: Boolean, name: String): String = if (zh) "发文字给 ${name}" else "Send text to ${name}"
+    fun filesTextChooseTarget(zh: Boolean): String = if (zh) "发送文字到电脑" else "Send text to a computer"
+    fun filesTextInvalid(zh: Boolean): String = if (zh) "请输入有效文字，最多 64 KiB" else "Enter valid text up to 64 KiB"
+    fun filesTextOpenLink(zh: Boolean): String = if (zh) "打开链接" else "Open link"
+    fun filesTextReceived(zh: Boolean): String = if (zh) "收到文字" else "Incoming text"
+    fun filesTextFrom(zh: Boolean, name: String): String = if (zh) "${name} 发来文字" else "Text from ${name}"
+    fun filesTextInputPlaceholder(zh: Boolean): String = if (zh) "输入要发送的文字或链接" else "Enter text or link to send"
+    fun filesTextTapToPreview(zh: Boolean): String = if (zh) "点按查看全文" else "Tap to preview"
+    fun filesTextPreviewTitle(zh: Boolean): String = if (zh) "收到的文字" else "Received text"
+    fun filesTextActionFailed(zh: Boolean): String = if (zh) "操作失败，请重试" else "Action failed. Try again."
+    fun filesFileIncomingSection(zh: Boolean): String = if (zh) "收发记录" else "Transfers"
+    fun filesFileChooseDeviceHint(zh: Boolean): String = if (zh) "选择一台在线电脑" else "Choose an online computer"
+    fun filesFilePreparing(zh: Boolean): String = if (zh) "准备中" else "Preparing"
+    fun filesFileRunning(zh: Boolean): String = if (zh) "传输中" else "Transferring"
+    fun filesFileReconnecting(zh: Boolean): String = if (zh) "正在重连" else "Reconnecting"
+    fun filesFileComplete(zh: Boolean): String = if (zh) "已完成" else "Completed"
+    fun filesFileCancelled(zh: Boolean): String = if (zh) "已取消" else "Cancelled"
+    fun filesFileEmpty(zh: Boolean): String = if (zh) "暂无传输记录" else "No transfers yet"
+    fun filesFileCompletedNotification(zh: Boolean): String = if (zh) "传输已完成" else "Transfer completed"
+    fun filesFileOpenFailed(zh: Boolean, reason: String): String = if (zh) "无法打开：${reason}" else "Cannot open: ${reason}"
+    fun filesFileNoViewer(zh: Boolean): String = if (zh) "没有应用可打开此项，请在系统文件管理器中查看" else "No app can open this item. Find it in Files."
+    fun filesFileOpen(zh: Boolean): String = if (zh) "打开" else "Open"
+    fun filesFileOpenDir(zh: Boolean): String = if (zh) "打开目录" else "Folder"
+    fun filesFileOpenDirFailed(zh: Boolean): String = if (zh) "未找到可打开目录的文件管理器，请查看 Download/RemoteControl" else "No file manager found. Check Download/RemoteControl."
+    fun filesFileNoItems(zh: Boolean): String = if (zh) "没有可发送的内容" else "Nothing to send"
+    fun filesFileUnreadable(zh: Boolean): String = if (zh) "无法读取所选文件" else "Cannot read selected files"
+    fun filesFileSkipped(zh: Boolean, count: String): String = if (zh) "跳过 ${count} 个无法读取的文件" else "Skipped: ${count} unreadable"
+    fun filesFileCacheError(zh: Boolean): String = if (zh) "无法创建缓存目录" else "Cannot create a temporary folder"
+    fun filesFileStartError(zh: Boolean): String = if (zh) "未能启动文件传输" else "Could not start the transfer"
+    fun filesFileFailed(zh: Boolean): String = if (zh) "传输失败" else "Transfer failed"
+    fun filesFileSending(zh: Boolean): String = if (zh) "正在传输" else "Transferring"
+    fun filesFileNotification(zh: Boolean): String = if (zh) "传输中" else "Transfer in progress"
+    fun filesFileTargetOffline(zh: Boolean): String = if (zh) "目标电脑未在线，请开机后再发" else "This computer is offline. Turn it on before sending."
+    fun filesFileTargetNotConnected(zh: Boolean): String = if (zh) "当前未连上目标电脑，请稍后重试" else "Not connected to this computer yet. Try again."
+    fun devicesPasteEmptyError(zh: Boolean): String = if (zh) "请先粘贴连接码或自建中转码" else "Please paste a connection code or relay code first"
+    fun devicesPasteParseError(zh: Boolean): String = if (zh) "解析失败" else "Failed to parse code"
+    fun filesFileReceived(zh: Boolean, name: String): String = if (zh) "已接收：${name}" else "Received: ${name}"
+    fun kbmTitle(zh: Boolean): String = if (zh) "虚拟键鼠" else "Virtual KBM"
+    fun kbmSubtitle(zh: Boolean): String = if (zh) "WASD · 镜头 · 轮盘 · 自定义方案" else "WASD · Look · Wheel · Custom Profiles"
+    fun kbmShowToggleTitle(zh: Boolean): String = if (zh) "显示虚拟键鼠" else "Show Virtual KBM"
+    fun kbmShowToggleSub(zh: Boolean): String = if (zh) "支持横竖屏独立布局，与虚拟手柄互斥" else "Per-orientation layouts; mutually exclusive with Gamepad"
+    fun kbmCurrentProfile(zh: Boolean): String = if (zh) "当前方案" else "Active Profile"
+    fun kbmManageProfiles(zh: Boolean): String = if (zh) "管理方案" else "Manage"
+    fun kbmCameraModeLabel(zh: Boolean): String = if (zh) "空白区视角模式" else "Blank-Area Camera"
+    fun kbmCameraFps(zh: Boolean): String = if (zh) "FPS 镜头" else "FPS Look"
+    fun kbmCameraMmoRmb(zh: Boolean): String = if (zh) "MMO 右键拖" else "MMO RMB Drag"
+    fun kbmCameraPassthrough(zh: Boolean): String = if (zh) "透传触控" else "Passthrough"
+    fun kbmSensitivityLabel(zh: Boolean): String = if (zh) "镜头灵敏度" else "Look Sensitivity"
+    fun kbmOpacityLabel(zh: Boolean): String = if (zh) "按键不透明度" else "Control Opacity"
+    fun kbmEditLayoutTitle(zh: Boolean): String = if (zh) "编辑按键布局" else "Edit Layout"
+    fun kbmEditLayoutHint(zh: Boolean): String = if (zh) "拖动 · 改键 · 缩放 · 测试" else "Drag · Rebind · Scale · Test"
+    fun kbmProfilesTitle(zh: Boolean): String = if (zh) "方案管理" else "Manage Profiles"
+    fun kbmNewProfile(zh: Boolean): String = if (zh) "新建方案" else "New Profile"
+    fun kbmCustomSection(zh: Boolean): String = if (zh) "自定义方案" else "Custom Profiles"
+    fun kbmTemplatesSection(zh: Boolean): String = if (zh) "内置模板" else "Built-in Templates"
+    fun kbmEmptyCustomHint(zh: Boolean): String = if (zh) "暂无自定义方案，点击右上角新建或直接编辑内置模板" else "No custom profiles yet. Create one or edit any template."
+    fun kbmDuplicate(zh: Boolean): String = if (zh) "复制" else "Duplicate"
+    fun kbmDelete(zh: Boolean): String = if (zh) "删除" else "Delete"
+    fun kbmUndo(zh: Boolean): String = if (zh) "撤销" else "Undo"
+    fun kbmDeletedToast(zh: Boolean): String = if (zh) "已删除" else "Deleted"
+    fun kbmCopyShareCode(zh: Boolean): String = if (zh) "复制当前方案分享码" else "Copy Share Code"
+    fun kbmImportShareCode(zh: Boolean): String = if (zh) "导入方案分享码" else "Import Share Code"
+    fun kbmImportDialogTitle(zh: Boolean): String = if (zh) "导入虚拟键鼠方案" else "Import Virtual KBM Profile"
+    fun kbmImportDialogPlaceholder(zh: Boolean): String = if (zh) "粘贴 JSON 分享码" else "Paste JSON share code"
+    fun kbmShareCopied(zh: Boolean): String = if (zh) "已复制方案分享码" else "Share code copied"
+    fun kbmImportSuccess(zh: Boolean): String = if (zh) "已导入为新方案" else "Imported as new profile"
+    fun kbmImportFailed(zh: Boolean): String = if (zh) "导入失败" else "Import failed"
+    fun kbmUnlockCursor(zh: Boolean): String = if (zh) "解锁指针" else "Unlock Cursor"
+    fun kbmRestoreKbm(zh: Boolean): String = if (zh) "恢复键鼠" else "Restore KBM"
+    fun kbmAddControl(zh: Boolean): String = if (zh) "添加控件" else "Add"
+    fun kbmTestMode(zh: Boolean): String = if (zh) "测试" else "Test"
+    fun kbmBackToEdit(zh: Boolean): String = if (zh) "返回编辑" else "Back to Edit"
+    fun kbmDone(zh: Boolean): String = if (zh) "完成" else "Done"
+    fun kbmTypeKey(zh: Boolean): String = if (zh) "按键 / 鼠标键" else "Key / Mouse"
+    fun kbmTypeFireAim(zh: Boolean): String = if (zh) "开火瞄准" else "Fire + Aim"
+    fun kbmTypeLookOrb(zh: Boolean): String = if (zh) "右键视角球" else "RMB Look Orb"
+    fun kbmTypeStick(zh: Boolean): String = if (zh) "WASD 摇杆" else "WASD Stick"
+    fun kbmTypeWheel(zh: Boolean): String = if (zh) "6 格快捷轮盘" else "6-Sector Wheel"
+    fun kbmPropBind(zh: Boolean): String = if (zh) "改键" else "Bind"
+    fun kbmPropSectors(zh: Boolean): String = if (zh) "轮盘改键" else "Sectors"
+    fun kbmPropMode(zh: Boolean): String = if (zh) "模式" else "Mode"
+    fun kbmPropSize(zh: Boolean): String = if (zh) "大小" else "Size"
+    fun kbmPropClone(zh: Boolean): String = if (zh) "复制" else "Clone"
+    fun kbmPropFixed(zh: Boolean): String = if (zh) "固定" else "Fixed"
+    fun kbmTriggerTap(zh: Boolean): String = if (zh) "点按" else "Tap"
+    fun kbmTriggerHold(zh: Boolean): String = if (zh) "按住" else "Hold"
+    fun kbmTriggerToggle(zh: Boolean): String = if (zh) "切换" else "Toggle"
+    fun kbmStickFixed(zh: Boolean): String = if (zh) "固定摇杆" else "Fixed Stick"
+    fun kbmStickFree(zh: Boolean): String = if (zh) "自由摇杆" else "Free Stick"
+    fun kbmPickerTabCommon(zh: Boolean): String = if (zh) "常用" else "Common"
+    fun kbmPickerTabFull(zh: Boolean): String = if (zh) "全键盘" else "Full Keys"
+    fun kbmPickerMouseSection(zh: Boolean): String = if (zh) "鼠标操作" else "Mouse Actions"
+    fun kbmPickerGameKeysSection(zh: Boolean): String = if (zh) "常用游戏键" else "Common Game Keys"
+    fun kbmPickerCombosSection(zh: Boolean): String = if (zh) "常用组合键" else "Common Combos"
+    fun kbmPickerLabelPlaceholder(zh: Boolean): String = if (zh) "自定义简称" else "Custom Label"
+    fun kbmPickerClear(zh: Boolean): String = if (zh) "清空" else "Clear"
+    fun kbmPickerNoKey(zh: Boolean): String = if (zh) "未绑定" else "Unbound"
+    fun kbmTemplateFpsName(zh: Boolean): String = if (zh) "FPS 射击" else "FPS Shooter"
+    fun kbmTemplateMmoName(zh: Boolean): String = if (zh) "MMO / ARPG" else "MMO / ARPG"
+    fun kbmBlankTapTitle(zh: Boolean): String = if (zh) "空白区点击左键" else "Blank-area left click"
+    fun kbmBlankTapSubtitle(zh: Boolean): String = if (zh) "轻点发左键 · 长按持续按住左键" else "Tap left click · Hold for continuous left click"
+    fun kbmEditorTestingBadge(zh: Boolean): String = if (zh) "试玩中 · 返回编辑" else "Testing · Back to Edit"
+    fun kbmEditorResetLabel(zh: Boolean): String = if (zh) "重置" else "Reset"
+    fun kbmEditorDiscardTitle(zh: Boolean): String = if (zh) "放弃未保存的布局改动？" else "Discard unsaved layout changes?"
+    fun kbmEditorKeepEditing(zh: Boolean): String = if (zh) "继续编辑" else "Keep editing"
+    fun kbmEditorDiscardAction(zh: Boolean): String = if (zh) "放弃修改" else "Discard"
+    fun kbmCapsuleKbmDesc(zh: Boolean): String = if (zh) "虚拟键鼠设置" else "Virtual KBM settings"
+    fun kbmGyroModeLabel(zh: Boolean): String = if (zh) "陀螺仪辅助瞄准" else "Gyro Aiming"
+    fun kbmGyroOff(zh: Boolean): String = if (zh) "关闭" else "Off"
+    fun kbmGyroAlways(zh: Boolean): String = if (zh) "始终开启" else "Always"
+    fun kbmGyroAimOrFire(zh: Boolean): String = if (zh) "开镜 / 开火时" else "Aim / Fire"
+    fun kbmGyroSensitivityLabel(zh: Boolean): String = if (zh) "陀螺仪灵敏度" else "Gyro Sensitivity"
+    fun kbmGyroUnavailableHint(zh: Boolean): String = if (zh) "当前设备无陀螺仪传感器" else "Gyroscope not available on this device"
+    fun kbmPickerModifiersHint(zh: Boolean): String = if (zh) "组合修饰键" else "Modifiers"
+    fun kbmTriggerTurbo(zh: Boolean): String = if (zh) "连发" else "Turbo"
+    fun kbmTurboRateLabel(zh: Boolean): String = if (zh) "频率" else "Rate"
+    fun kbmTurboRateUnit(zh: Boolean): String = if (zh) "Hz" else "Hz"
+    fun kbmTurboAntiCheatHint(zh: Boolean): String = if (zh) "连发为模拟输入，请勿在强反作弊联机游戏中使用，以免触发封号风险" else "Turbo uses simulated input. Do not use in competitive games with strict anti-cheat to avoid bans."
+    fun kbmRiskNoticeTitle(zh: Boolean): String = if (zh) "虚拟键鼠使用风险提示" else "Virtual KBM Anti-Cheat Notice"
+    fun kbmRiskNoticeBody(zh: Boolean): String = if (zh) "虚拟键鼠通过模拟键盘和鼠标输入工作，适合单机、PVE 与日常桌面操作。\n\n请勿在启用强反作弊系统（如 ACE、Vanguard、EAC、BattlEye 等）的联机竞技游戏中使用。模拟输入、组合键或连发功能可能触发反作弊检测，导致账号被封禁。" else "Virtual KBM works via simulated keyboard and mouse input and is intended for single-player, PVE, and desktop use.\n\nDo not use it in online competitive games with strict anti-cheat (such as ACE, Vanguard, EAC, or BattlEye). Simulated input, key combos, or Turbo may trigger anti-cheat and result in account bans."
+    fun kbmRiskNoticeConfirm(zh: Boolean): String = if (zh) "我知道了，继续使用" else "I Understand, Continue"
+    fun settingsGlassTranslucencyTitle(zh: Boolean): String = if (zh) "背景通透度" else "Background Translucency"
+    fun settingsGlassBlurTitle(zh: Boolean): String = if (zh) "背景磨砂" else "Glass Blur"
+    fun securityPrivacyActiveBtn(zh: Boolean): String = if (zh) "关闭" else "Turn off"
+    fun sessionFsNavQualitySub(zh: Boolean): String = if (zh) "分辨率 · 帧率 · 码率 · 文字清晰" else "Resolution · FPS · Bitrate · Sharp text"
+    fun sessionFsChromaTitle(zh: Boolean): String = if (zh) "色彩与流量" else "Color & Data"
+    fun sessionFsChromaSave(zh: Boolean): String = if (zh) "省流模式" else "Data Saver"
+    fun sessionFsChromaSharp(zh: Boolean): String = if (zh) "文字清晰 (4:4:4)" else "Sharp Text (4:4:4)"
+    fun securityUnlockCredSaved(zh: Boolean): String = if (zh) "已加密保存解锁凭据" else "Unlock credential saved securely"
+    fun securityUnlockCredSaveFailed(zh: Boolean): String = if (zh) "保存解锁凭据失败" else "Failed to save unlock credential"
+    fun securityUnlockCredCleared(zh: Boolean): String = if (zh) "已清除解锁凭据" else "Unlock credential cleared"
+    fun securityUnlockCredMissing(zh: Boolean): String = if (zh) "尚未为该设备保存解锁凭据" else "No unlock credential saved for this device"
+    fun securityPrivacyModeOverlayDesc(zh: Boolean): String = if (zh) "叠加黑幕并隐藏光标，不改显示器布局，兼容性最好" else "Covers screen in black & hides cursor; keeps display layout, best compatibility"
+    fun securityPrivacyModePhysicalDesc(zh: Boolean): String = if (zh) "切到虚拟屏并断开本地物理屏，不可用时自动回退遮罩" else "Switches to virtual display & disconnects physical monitors; falls back to overlay if unavailable"
+    fun feedbackFbNavSubtitle(zh: Boolean): String = if (zh) "波纹 · 长按圈 · 震动强度" else "Ripple · hold ring · haptic strength"
+    fun filesTextReceiptFailed(zh: Boolean): String = if (zh) "未能确认收件" else "Could not send receipt"
+    fun filesFileConfirmCountdown(zh: Boolean): String = if (zh) "30 秒后自动取消" else "Expires in 30s"
+    fun filesFileSaveError(zh: Boolean, reason: String): String = if (zh) "保存失败：${reason}" else "Save failed: ${reason}"
+    fun filesFileOpenFolderFailed(zh: Boolean, dirPath: String): String = if (zh) "接收目录：${dirPath}" else "Saved to: ${dirPath}"
+    fun filesFileReceiveTitle(zh: Boolean): String = if (zh) "接收这些文件？" else "Accept these files?"
+    fun filesFileReceive(zh: Boolean): String = if (zh) "接收" else "Receive"
+    fun filesFilePendingSummary(zh: Boolean, name: String, count: String, size: String): String = if (zh) "${name} · 待收 ${count} 项 · ${size}" else "${name} · ${count} to receive · ${size}"
+    fun kbmShareErrorTooLarge(zh: Boolean, maxKiB: String): String = if (zh) "分享码超过 ${maxKiB} KiB" else "Share code exceeds ${maxKiB} KiB"
+    fun kbmShareErrorInvalidJson(zh: Boolean): String = if (zh) "分享码不完整或 JSON 格式有误" else "Invalid or incomplete JSON"
+    fun kbmShareErrorUnsupportedVersion(zh: Boolean): String = if (zh) "不支持此版本的分享码" else "Unsupported share code version"
+    fun kbmShareErrorInvalidSchema(zh: Boolean): String = if (zh) "方案格式有误" else "Invalid profile format"
+    fun kbmShareErrorTooManyControls(zh: Boolean, maxControls: String): String = if (zh) "每个布局最多允许 ${maxControls} 个控件" else "Limit: ${maxControls} controls per layout"
+    fun kbmShareErrorInvalidKeyBinding(zh: Boolean): String = if (zh) "按键绑定无效" else "Invalid key binding"
+    fun kbmShareErrorInvalidNumber(zh: Boolean): String = if (zh) "方案中包含无效数值" else "Invalid numeric value"
+    fun kbmShareErrorCopyFailed(zh: Boolean): String = if (zh) "无法复制分享码，请重试" else "Could not copy the share code. Try again."
+    fun kbmRedo(zh: Boolean): String = if (zh) "重做" else "Redo"
+    fun kbmDiscardOtherLayout(zh: Boolean): String = if (zh) "放弃另一屏幕方向的布局改动？旋转回去可继续编辑。" else "Discard unsaved changes to the other orientation? Rotate back to keep editing it."
+    fun filesTransferError(zh: Boolean, message: String, reason: String): String = if (zh) "${message}：${reason}" else "${message}: ${reason}"
+    fun devicesDeviceCount(zh: Boolean, count: String): String = if (zh) "${count} 台" else "${count}"
+    fun devicesActions(zh: Boolean): String = if (zh) "设备操作" else "Device actions"
+    fun commonSave(zh: Boolean): String = if (zh) "保存" else "Save"
+    fun filesSendFiles(zh: Boolean): String = if (zh) "发文件" else "Send Files"
+    fun easytierRoomPassword(zh: Boolean): String = if (zh) "房间密码" else "Password"
+    fun commonCopied(zh: Boolean): String = if (zh) "已复制" else "Copied"
+    fun sessionDirectModeShort(zh: Boolean): String = if (zh) "直触" else "Direct"
+    fun commonHide(zh: Boolean): String = if (zh) "收起" else "Hide"
+    fun securityAutoUnlock(zh: Boolean): String = if (zh) "自动解锁" else "Auto-Unlock"
+    fun commonPassword(zh: Boolean): String = if (zh) "密码" else "Password"
+    fun filesFailed(zh: Boolean): String = if (zh) "失败" else "Failed"
+    fun filesDismissTransfer(zh: Boolean): String = if (zh) "清除此条记录" else "Dismiss transfer"
+    fun securityLockedOrScreensaver(zh: Boolean): String = if (zh) "已锁屏或正在屏保" else "Locked or screensaver"
+    fun securityUnlockComputer(zh: Boolean): String = if (zh) "解锁电脑" else "Unlock Computer"
+    fun displayAutoMatchDevice(zh: Boolean): String = if (zh) "自动（按本机）" else "Auto (Match Device)"
+    fun displayVirtualDriver(zh: Boolean): String = if (zh) "虚拟屏驱动" else "Virtual Display Driver"
+    fun displayRetryInstall(zh: Boolean): String = if (zh) "重试安装" else "Retry Install"
+    fun keyboardDraft(zh: Boolean): String = if (zh) "草稿箱" else "Draft"
+    fun keyboardClearDraft(zh: Boolean): String = if (zh) "清空草稿" else "Clear draft"
+    fun keyboardBackToShortcuts(zh: Boolean): String = if (zh) "切回快捷键栏" else "Back to shortcuts"
+    fun keyboardBackToCapsule(zh: Boolean): String = if (zh) "变回主胶囊" else "Back to capsule"
+    fun keyboardDragBar(zh: Boolean): String = if (zh) "拖动键盘栏" else "Drag keyboard bar"
+    fun keyboardIme(zh: Boolean): String = if (zh) "输入法" else "IME"
+    fun keyboardPc(zh: Boolean): String = if (zh) "全键盘" else "PC"
+    fun keyboardFullPc(zh: Boolean): String = if (zh) "电脑全键盘" else "Full PC keyboard"
+    fun commonComputer(zh: Boolean): String = if (zh) "电脑" else "Computer"
+    fun securityPrivacyShort(zh: Boolean): String = if (zh) "隐私屏" else "Privacy"
+    fun sessionGameMouse(zh: Boolean): String = if (zh) "游戏鼠标" else "Game Mouse"
+    fun sessionEdgeHide(zh: Boolean): String = if (zh) "胶囊缩光条" else "Edge Hide"
+    fun commonDefault(zh: Boolean): String = if (zh) "默认" else "Default"
+    fun filesSendFilesShort(zh: Boolean): String = if (zh) "发文件" else "Send"
+    fun commonRestore(zh: Boolean): String = if (zh) "还原" else "Reset"
+    fun sessionExpandToolbar(zh: Boolean): String = if (zh) "展开工具栏" else "Expand toolbar"
+    fun sessionTrackpadHint(zh: Boolean): String = if (zh) "触控板：单指移光标，双指缩放/滚动，也可按右下轮盘滚动" else "Trackpad: 1-finger cursor, 2-finger zoom/scroll, or bottom-right wheel"
+    fun sessionDirectHint(zh: Boolean): String = if (zh) "直触：点哪按哪，双指缩放/滚动，也可按右下轮盘滚动" else "Touch: tap directly, 2-finger zoom/scroll, or bottom-right wheel"
+    fun securityEnterUnlockPassword(zh: Boolean): String = if (zh) "输入解锁密码" else "Enter password"
+    fun securityRememberPassword(zh: Boolean): String = if (zh) "记住密码" else "Remember password"
+    fun securityUnlockWithSavedPassword(zh: Boolean): String = if (zh) "一键解锁（已存密码）" else "One-click unlock (saved)"
+    fun securityUnlockWithEnteredPassword(zh: Boolean): String = if (zh) "用输入的密码解锁" else "Unlock with entered password"
+    fun securityUnlock(zh: Boolean): String = if (zh) "解锁" else "Unlock"
+    fun securityUnlockAction(zh: Boolean): String = if (zh) "解锁电脑" else "Unlock"
+    fun securityPasswordPrompt(zh: Boolean): String = if (zh) "输入密码" else "Password"
+    fun securityUnlockErrorUnsupported(zh: Boolean): String = if (zh) "被控端不支持远程自动解锁（需安装后台服务）" else "Host does not support remote auto-unlock (requires background service)"
+    fun securityUnlockErrorRateLimited(zh: Boolean): String = if (zh) "解锁尝试过于频繁，请稍后重试" else "Unlock rate-limited, try again shortly"
+    fun securityUnlockErrorTimedOut(zh: Boolean): String = if (zh) "等待锁屏输入框超时" else "Lock screen did not respond in time"
+    fun securityUnlockErrorCheckCredential(zh: Boolean): String = if (zh) "自动解锁未成功，请核对 PIN 或密码" else "Unlock failed — check your PIN or password"
+    fun securityUnlockErrorFailed(zh: Boolean): String = if (zh) "远程解锁失败" else "Unlock failed"
+    fun sessionKeyboardShortcutsTitle(zh: Boolean): String = if (zh) "自定义键盘快捷键" else "Keyboard Shortcuts"
+    fun sessionGuideTitle(zh: Boolean): String = if (zh) "操作指南" else "Gesture & UI Guide"
 }

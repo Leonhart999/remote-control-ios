@@ -1,9 +1,16 @@
 package com.rc.android.model
 
+import com.rc.android.nativebridge.extractJsonU64
 import org.junit.Assert.assertEquals
 import org.junit.Test
 
 class WindowCardOrderTest {
+    @Test fun thumbnailMatchesUnsignedWindowHandleWithoutRounding() {
+        val source = """{"hwnd":9223372036854775809}"""
+        assertEquals(Long.MIN_VALUE + 1L, extractJsonU64(source, "hwnd")?.toLong())
+        assertEquals(ULong.MAX_VALUE, extractJsonU64("""{"format":1,"fingerprint":18446744073709551615}""", "fingerprint"))
+    }
+
     private fun win(hwnd: Long) = RunningWindowItem(hwnd = hwnd, id = hwnd.toString(), appKey = "a$hwnd", appName = "", title = "")
 
     private fun order(shown: List<Long>, pc: List<Long>) = keepCardOrder(shown, pc.map(::win)).map { it.hwnd }

@@ -1,10 +1,8 @@
 import { common } from '@kit.AbilityKit';
-import { preferences } from '@kit.ArkData';
 import { TouchMode } from '../model/Models';
-import { getPrefsStoreSync } from '../state/AppPrefs';
+import { getPrefsStoreSync, mobileRpc } from '../state/AppPrefs';
 import { windowEnv, WindowEnvStore } from '../state/WindowEnvStore';
-import { RcStrings, stringsFor } from './AppStrings';
-import { scaleGlassBlurRadius, traceRoundedRect } from './GlassBackdrop';
+import { scaleGlassBlurRadius } from './GlassBackdrop';
 import {
   HairlineDivider,
   LiquidGlassGroup,
@@ -15,15 +13,12 @@ import { GuideRowItem, GuideSection, macGuideSections } from './MacHostUi';
 import { DarkRcPalette, getRcPalette, RcPalette } from './Theme';
 
 export enum OnboardingModule {
-  HubFling = 'hub_fling_v2',
-  FullscreenTouch = 'fs_touch_v2',
-  MorphKeyboard = 'morph_kb_v2',
-  VirtualGamepad = 'gamepad_v2',
+  HubFling = 'hub_fling',
+  FullscreenTouch = 'fullscreen_touch',
+  MorphKeyboard = 'morph_keyboard',
+  VirtualGamepad = 'virtual_gamepad',
 }
 
-const ONBOARDING_PREF_NAME: string = 'rc_onboarding_v2';
-const KEY_SEEN_PREFIX: string = 'seen_';
-const KEY_FORCE_REPLAY: string = 'force_replay';
 const LEGACY_PREF_FILES: ReadonlyArray<string> = [
   'rc_settings',
   'rc_quality_prefs',
@@ -33,119 +28,22 @@ const LEGACY_PREF_FILES: ReadonlyArray<string> = [
 
 const NOOP_CALLBACK: () => void = () => {};
 
-function clamp01(v: number): number {
-  if (v <= 0) {
-    return 0;
-  }
-  if (v >= 1) {
-    return 1;
-  }
-  return v;
-}
-
-function fastOutSlowIn(t: number): number {
-  const x: number = clamp01(t);
-  return x < 0.5 ? 2 * x * x : 1 - Math.pow(-2 * x + 2, 2) / 2;
-}
-
 export class OnboardingStore {
-  private static seenCache: Set<string> = new Set<string>();
-
-  private static getPrefs(context: common.Context | undefined): preferences.Preferences | null {
-    if (context === undefined) {
-      return null;
-    }
-    try {
-      return getPrefsStoreSync(context, ONBOARDING_PREF_NAME);
-    } catch {
-      return null;
-    }
+  private static legacySettings(context: common.Context): boolean {
+    return LEGACY_PREF_FILES.some((key: string): boolean =>
+      Object.keys(getPrefsStoreSync(context, key).getAllSync()).length > 0);
   }
 
-  private static isExistingUser(context: common.Context | undefined, savedDeviceCount: number): boolean {
-    if (savedDeviceCount > 1) {
-      return true;
-    }
-    if (context === undefined) {
-      return false;
-    }
-    for (let i = 0; i < LEGACY_PREF_FILES.length; i++) {
-      try {
-        const sp: preferences.Preferences = getPrefsStoreSync(context, LEGACY_PREF_FILES[i]);
-        const allObj: Object = sp.getAllSync();
-        if (Object.keys(allObj).length > 0) {
-          return true;
-        }
-      } catch {
-        // Ignore unavailable legacy store.
-      }
-    }
-    return false;
+  static shouldShow(context: common.Context | undefined, mod: OnboardingModule): boolean {
+    const legacy = mod === OnboardingModule.FullscreenTouch && context !== undefined && OnboardingStore.legacySettings(context);
+    return mobileRpc({ 'op': 'guide_decision', 'guide': mod, 'legacy_settings': legacy })['decision'] === 'show';
   }
 
-  static shouldShow(
-    context: common.Context | undefined,
-    mod: OnboardingModule,
-    savedDeviceCount: number = 0,
-  ): boolean {
-    if (OnboardingStore.seenCache.has(mod)) {
-      return false;
-    }
-    const prefs = OnboardingStore.getPrefs(context);
-    if (prefs === null) {
-      return true;
-    }
-    try {
-      const seenPrefixed: boolean = prefs.getSync(KEY_SEEN_PREFIX + mod, false) as boolean;
-      const seenLegacy: boolean = prefs.getSync(mod, false) as boolean;
-      if (seenPrefixed || seenLegacy) {
-        OnboardingStore.seenCache.add(mod);
-        return false;
-      }
-      const forceReplay: boolean = prefs.getSync(KEY_FORCE_REPLAY, false) as boolean;
-      if (forceReplay) {
-        return true;
-      }
-      if (mod === OnboardingModule.FullscreenTouch && OnboardingStore.isExistingUser(context, savedDeviceCount)) {
-        OnboardingStore.seenCache.add(mod);
-        prefs.putSync(KEY_SEEN_PREFIX + mod, true);
-        prefs.flush();
-        return false;
-      }
-      return true;
-    } catch {
-      return true;
-    }
+  static markSeen(_context: common.Context | undefined, mod: OnboardingModule): void {
+    mobileRpc({ 'op': 'guide_seen', 'guide': mod });
   }
 
-  static markSeen(context: common.Context | undefined, mod: OnboardingModule): void {
-    OnboardingStore.seenCache.add(mod);
-    const prefs = OnboardingStore.getPrefs(context);
-    if (prefs === null) {
-      return;
-    }
-    try {
-      prefs.putSync(KEY_SEEN_PREFIX + mod, true);
-      prefs.flush();
-    } catch {
-      // Ignore persistence errors; in-memory cache still suppresses repeats.
-    }
-  }
-
-  static resetAll(context: common.Context | undefined): void {
-    OnboardingStore.seenCache.clear();
-    const prefs = OnboardingStore.getPrefs(context);
-    if (prefs === null) {
-      return;
-    }
-    try {
-      prefs.clearSync();
-      prefs.putSync(KEY_FORCE_REPLAY, true);
-      prefs.flush();
-    } catch {
-      // Ignore persistence errors.
-    }
-  }
+  static resetAll(_context: common.Context | undefined): void { mobileRpc({ 'op': 'guide_replay' }); }
 }
 
 function guideRow(action: string, detail: string): GuideRowItem {
@@ -288,12 +186,89 @@ enum GestureAnimKind {
   TrackpadMoveTap = 4,
   DoubleTapDrag = 5,
   TwoFingerRight = 6,
+  Fling = 7,
 }
 
 interface GestureDemoTile {
   title: string;
   desc: string;
   anim: GestureAnimKind;
+}
+
+// The render service interpolates these keyframes. Removing the visible child
+// stops its timeline; no Canvas timer or per-frame ArkTS callback survives it.
+@ComponentV2
+struct GuideMotion {
+  @Param kind: GestureAnimKind = GestureAnimKind.Tap;
+  @Local x: number = 0;
+  @Local y: number = 0;
+  @Local spread: number = 8;
+  @Local pulse: number = 1;
+  @Local selected: boolean = false;
+
+  private pose(step: number): void {
+    const fling = this.kind === GestureAnimKind.Fling;
+    const hold = this.kind === GestureAnimKind.HoldRightOrSelect;
+    const double = this.kind === GestureAnimKind.DoubleTapDrag;
+    const moving = fling || hold || double || this.kind === GestureAnimKind.Pan || this.kind === GestureAnimKind.TrackpadMoveTap;
+    this.selected = (hold || double || fling) && step >= 2 && step < 5;
+    this.x = moving ? (step < 3 ? -24 : 24) : 0;
+    this.y = fling ? (step < 3 ? 27 : -24) : 0;
+    this.spread = this.kind === GestureAnimKind.TwoFinger && step >= 2 && step < 5 ? 23 : 9;
+    this.pulse = step === 1 || step === 3 ? 1.8 : 1;
+  }
+
+  private start(): void {
+    this.pose(0);
+    this.getUIContext().keyframeAnimateTo({ iterations: -1 }, [
+      { duration: 190, event: (): void => this.pose(1) },
+      { duration: 220, event: (): void => this.pose(2) },
+      { duration: 560, curve: Curve.EaseInOut, event: (): void => this.pose(3) },
+      { duration: 280, event: (): void => this.pose(4) },
+      { duration: 260, event: (): void => this.pose(0) },
+    ]);
+  }
+
+  @Builder
+  finger(offset: number) {
+    Stack() {
+      Circle().width(13).height(13).fill(Color.Transparent).stroke('#9AFFFFFF').strokeWidth(1.5)
+        .scale({ x: this.pulse, y: this.pulse })
+      Circle().width(8).height(8).fill(this.selected ? '#FF3B82F6' : '#FFFFFFFF')
+    }.translate({ x: this.x + offset, y: this.y })
+  }
+
+  build() {
+    Stack() {
+      if (this.kind === GestureAnimKind.Fling) {
+        Row({ space: 10 }) {
+          ForEach([0, 1], (n: number) => {
+            SymbolGlyph(RcSymbols.DISPLAY).fontSize(33).fontColor([n === 1 && this.selected ? '#FF7CA9FF' : '#99FFFFFF'])
+          })
+        }.translate({ y: -24 })
+        Rect().width(42).height(23).radius(5).fill('#CC6685B8').translate({ x: this.x, y: this.y })
+      }
+      if (this.kind === GestureAnimKind.TwoFinger || this.kind === GestureAnimKind.TwoFingerRight) {
+        this.finger(-this.spread)
+        this.finger(this.spread)
+      } else {
+        this.finger(0)
+      }
+    }.width('100%').height('100%').onAppear(() => this.start())
+  }
+}
+
+@ComponentV2
+struct GuideDemo {
+  @Param kind: GestureAnimKind = GestureAnimKind.Tap;
+  @Local inView: boolean = false;
+  private env: WindowEnvStore = windowEnv;
+  build() {
+    Stack() {
+      if (this.inView && this.env.pageVisible) { GuideMotion({ kind: this.kind }) }
+    }.width('100%').height('100%').hitTestBehavior(HitTestMode.None)
+    .onVisibleAreaChange([0], (visible: boolean): void => { this.inView = visible; })
+  }
 }
 
 @ComponentV2
@@ -303,214 +278,10 @@ struct GestureMiniCard {
   @Param detail: string = '';
   @Param compact: boolean = false;
 
-  private env: WindowEnvStore = windowEnv;
-  private settings: RenderingContextSettings = new RenderingContextSettings(true);
-  private ctx: CanvasRenderingContext2D = new CanvasRenderingContext2D(this.settings);
-  private ready: boolean = false;
-  private timerId: number = -1;
-  private startMs: number = 0;
-
-  aboutToAppear(): void {
-    this.startMs = Date.now();
-  }
-
-  aboutToDisappear(): void {
-    this.stopAnim();
-  }
-
-  @Monitor('kind', 'compact')
-  onVisualChange(): void {
-    this.drawFrame();
-  }
-
-  private startAnim(): void {
-    if (this.timerId >= 0 || !this.ready) {
-      return;
-    }
-    this.timerId = setInterval(() => {
-      if (!this.env.pageVisible) {
-        return;
-      }
-      this.drawFrame();
-    }, 33);
-  }
-
-  private stopAnim(): void {
-    if (this.timerId >= 0) {
-      clearInterval(this.timerId);
-      this.timerId = -1;
-    }
-  }
-
-  private drawFrame(): void {
-    if (!this.ready) {
-      return;
-    }
-    const w: number = this.ctx.width;
-    const h: number = this.ctx.height;
-    if (w <= 0 || h <= 0) {
-      return;
-    }
-    const ctx: CanvasRenderingContext2D = this.ctx;
-    ctx.clearRect(0, 0, w, h);
-    const tick: number = ((Date.now() - this.startMs) % 2400) / 2400;
-    const cx: number = w * 0.5;
-    const cy: number = h * 0.52;
-
-    if (this.kind === GestureAnimKind.Tap) {
-      const pulse: number = (tick * 2) % 1;
-      const r: number = 6 + 14 * pulse;
-      ctx.beginPath();
-      ctx.arc(cx, cy, r, 0, Math.PI * 2);
-      ctx.strokeStyle = `rgba(255, 255, 255, ${((1 - pulse) * 0.6).toFixed(3)})`;
-      ctx.lineWidth = 1.5;
-      ctx.stroke();
-
-      ctx.beginPath();
-      ctx.arc(cx, cy, 5, 0, Math.PI * 2);
-      ctx.fillStyle = '#FFFFFF';
-      ctx.fill();
-    } else if (this.kind === GestureAnimKind.Pan) {
-      const p: number = clamp01((tick * 1.2) % 1);
-      const sx: number = w * 0.25;
-      const ex: number = w * 0.75;
-      const x: number = sx + (ex - sx) * p;
-      ctx.beginPath();
-      ctx.moveTo(sx, cy);
-      ctx.lineTo(x, cy);
-      ctx.strokeStyle = 'rgba(255, 255, 255, 0.30)';
-      ctx.lineWidth = 3;
-      ctx.lineCap = 'round';
-      ctx.stroke();
-
-      ctx.beginPath();
-      ctx.arc(x, cy, 10, 0, Math.PI * 2);
-      ctx.fillStyle = 'rgba(255, 255, 255, 0.25)';
-      ctx.fill();
-
-      ctx.beginPath();
-      ctx.arc(x, cy, 5, 0, Math.PI * 2);
-      ctx.fillStyle = '#FFFFFF';
-      ctx.fill();
-    } else if (this.kind === GestureAnimKind.HoldRightOrSelect) {
-      // Phase 1 (0..0.42): white hold hollow ring; Phase 2 (0.42..1.0): blue drag ring + selection bar
-      const startX: number = w * 0.30;
-      const endX: number = w * 0.74;
-      const holdDone: boolean = tick >= 0.42;
-      const dragT: number = clamp01((tick - 0.42) / 0.48);
-      const x: number = startX + (endX - startX) * dragT;
-
-      if (holdDone && dragT > 0.05) {
-        traceRoundedRect(ctx, startX, cy - 16, Math.max(4, x - startX), 8, 4);
-        ctx.fillStyle = 'rgba(59, 130, 246, 0.30)';
-        ctx.fill();
-      }
-      if (!holdDone) {
-        const ringP: number = clamp01(tick / 0.42);
-        ctx.beginPath();
-        ctx.arc(startX, cy + 4, 8 + 6 * ringP, 0, Math.PI * 2);
-        ctx.strokeStyle = 'rgba(255, 255, 255, 0.85)';
-        ctx.lineWidth = 2;
-        ctx.stroke();
-
-        ctx.beginPath();
-        ctx.arc(startX, cy + 4, 4.5, 0, Math.PI * 2);
-        ctx.fillStyle = '#FFFFFF';
-        ctx.fill();
-      } else {
-        ctx.beginPath();
-        ctx.arc(x, cy + 4, 8, 0, Math.PI * 2);
-        ctx.fillStyle = '#3B82F6';
-        ctx.fill();
-      }
-    } else if (this.kind === GestureAnimKind.TwoFinger) {
-      const spread: number = 8 + 14 * Math.abs(Math.sin(tick * Math.PI));
-      const positions: number[] = [cx - spread, cx + spread];
-      for (let i = 0; i < positions.length; i++) {
-        const fx: number = positions[i];
-        ctx.beginPath();
-        ctx.arc(fx, cy, 8, 0, Math.PI * 2);
-        ctx.fillStyle = 'rgba(255, 255, 255, 0.23)';
-        ctx.fill();
-
-        ctx.beginPath();
-        ctx.arc(fx, cy, 4.5, 0, Math.PI * 2);
-        ctx.fillStyle = '#FFFFFF';
-        ctx.fill();
-      }
-    } else if (this.kind === GestureAnimKind.TrackpadMoveTap) {
-      const p: number = Math.sin(tick * Math.PI);
-      const x: number = w * (0.28 + 0.44 * p);
-      ctx.beginPath();
-      ctx.arc(x, cy, 9, 0, Math.PI * 2);
-      ctx.fillStyle = 'rgba(255, 255, 255, 0.23)';
-      ctx.fill();
-
-      ctx.beginPath();
-      ctx.arc(x, cy, 4.5, 0, Math.PI * 2);
-      ctx.fillStyle = '#FFFFFF';
-      ctx.fill();
-    } else if (this.kind === GestureAnimKind.DoubleTapDrag) {
-      const dragT: number = clamp01((tick - 0.35) / 0.55);
-      const sx: number = w * 0.28;
-      const ex: number = w * 0.74;
-      const x: number = sx + (ex - sx) * dragT;
-      if (tick < 0.35) {
-        const r: number = 6 + 10 * ((tick / 0.175) % 1);
-        ctx.beginPath();
-        ctx.arc(sx, cy, r, 0, Math.PI * 2);
-        ctx.strokeStyle = 'rgba(255, 255, 255, 0.70)';
-        ctx.lineWidth = 1.5;
-        ctx.stroke();
-      } else {
-        ctx.beginPath();
-        ctx.moveTo(sx, cy);
-        ctx.lineTo(x, cy);
-        ctx.strokeStyle = 'rgba(255, 255, 255, 0.40)';
-        ctx.lineWidth = 3;
-        ctx.lineCap = 'round';
-        ctx.stroke();
-      }
-      ctx.beginPath();
-      ctx.arc(x, cy, 5, 0, Math.PI * 2);
-      ctx.fillStyle = '#FFFFFF';
-      ctx.fill();
-    } else {
-      // TwoFingerRight
-      const pulse: number = (tick * 2) % 1;
-      const gap: number = 10;
-      const positions: number[] = [cx - gap, cx + gap];
-      for (let i = 0; i < positions.length; i++) {
-        const fx: number = positions[i];
-        ctx.beginPath();
-        ctx.arc(fx, cy, 5 + 9 * pulse, 0, Math.PI * 2);
-        ctx.strokeStyle = `rgba(255, 255, 255, ${((1 - pulse) * 0.55).toFixed(3)})`;
-        ctx.lineWidth = 1.3;
-        ctx.stroke();
-
-        ctx.beginPath();
-        ctx.arc(fx, cy, 4.2, 0, Math.PI * 2);
-        ctx.fillStyle = '#FFFFFF';
-        ctx.fill();
-      }
-    }
-  }
-
   build() {
     Column({ space: this.compact ? 4 : 6 }) {
       Stack() {
-        Canvas(this.ctx)
-          .width('100%')
-          .height('100%')
-          .hitTestBehavior(HitTestMode.None)
-          .onReady(() => {
-            this.ready = true;
-            this.drawFrame();
-            this.startAnim();
-          })
-          .onAreaChange(() => {
-            this.drawFrame();
-          })
+        GuideDemo({ kind: this.kind })
       }
       .width('100%')
       .height(this.compact ? 44 : 54)
@@ -573,142 +344,6 @@ export struct HubFlingTutorialOverlay {
   @Event onHaptic: () => void = () => {};
 
   private env: WindowEnvStore = windowEnv;
-  private settings: RenderingContextSettings = new RenderingContextSettings(true);
-  private ctx: CanvasRenderingContext2D = new CanvasRenderingContext2D(this.settings);
-  private ready: boolean = false;
-  private timerId: number = -1;
-  private startMs: number = 0;
-
-  aboutToAppear(): void {
-    this.startMs = Date.now();
-  }
-
-  aboutToDisappear(): void {
-    this.stopAnim();
-  }
-
-  @Monitor('visible')
-  onVisibleChanged(): void {
-    if (this.visible) {
-      this.startMs = Date.now();
-      if (this.ready) {
-        this.drawFrame();
-        this.startAnim();
-      }
-    } else {
-      this.stopAnim();
-    }
-  }
-
-  private startAnim(): void {
-    if (this.timerId >= 0 || !this.ready || !this.visible) {
-      return;
-    }
-    this.timerId = setInterval(() => {
-      if (!this.env.pageVisible || !this.visible) {
-        return;
-      }
-      this.drawFrame();
-    }, 33);
-  }
-
-  private stopAnim(): void {
-    if (this.timerId >= 0) {
-      clearInterval(this.timerId);
-      this.timerId = -1;
-    }
-  }
-
-  private drawFrame(): void {
-    if (!this.ready) {
-      return;
-    }
-    const w: number = this.ctx.width;
-    const h: number = this.ctx.height;
-    if (w <= 0 || h <= 0) {
-      return;
-    }
-    const ctx: CanvasRenderingContext2D = this.ctx;
-    ctx.clearRect(0, 0, w, h);
-
-    const rawPhase: number = ((Date.now() - this.startMs) % 2200) / 2200;
-    const phase: number = fastOutSlowIn(rawPhase);
-
-    const monW: number = w * 0.34;
-    const monH: number = h * 0.25;
-    const monY: number = h * 0.12;
-    const mon1X: number = w * 0.12;
-    const mon2X: number = w * 0.54;
-
-    const dragT: number = clamp01((phase - 0.18) / 0.56);
-    const landed: boolean = phase >= 0.72;
-
-    // Monitor 1 pill
-    traceRoundedRect(ctx, mon1X, monY, monW, monH, 10);
-    ctx.fillStyle = 'rgba(255, 255, 255, 0.14)';
-    ctx.fill();
-    ctx.strokeStyle = 'rgba(255, 255, 255, 0.25)';
-    ctx.lineWidth = 1;
-    ctx.stroke();
-
-    // Monitor 2 pill (target highlights when landed)
-    traceRoundedRect(ctx, mon2X, monY, monW, monH, 10);
-    ctx.fillStyle = landed ? 'rgba(255, 255, 255, 0.30)' : 'rgba(255, 255, 255, 0.14)';
-    ctx.fill();
-    ctx.strokeStyle = landed ? 'rgba(255, 255, 255, 1.0)' : 'rgba(255, 255, 255, 0.30)';
-    ctx.lineWidth = landed ? 1.8 : 1;
-    ctx.stroke();
-
-    // Dashed flight path from bottom-left card to Monitor 2
-    const startX: number = w * 0.30;
-    const startY: number = h * 0.76;
-    const endX: number = mon2X + monW / 2;
-    const endY: number = monY + monH / 2;
-
-    ctx.save();
-    ctx.beginPath();
-    ctx.setLineDash([6, 6]);
-    ctx.moveTo(startX, startY);
-    ctx.lineTo(endX, endY);
-    ctx.strokeStyle = 'rgba(255, 255, 255, 0.27)';
-    ctx.lineWidth = 1.5;
-    ctx.lineCap = 'round';
-    ctx.stroke();
-    ctx.restore();
-
-    // Moving window card along arc
-    const curX: number = startX + (endX - startX) * dragT;
-    const curY: number = startY + (endY - startY) * dragT - Math.sin(dragT * Math.PI) * h * 0.10;
-    const cardScale: number = 1 - 0.36 * dragT;
-    const cardW: number = w * 0.26 * cardScale;
-    const cardH: number = h * 0.26 * cardScale;
-    const cardAlpha: number = phase > 0.86 ? clamp01((1 - phase) / 0.14) : 1;
-
-    traceRoundedRect(ctx, curX - cardW / 2, curY - cardH / 2, cardW, cardH, 8);
-    ctx.fillStyle = `rgba(42, 45, 54, ${(0.90 * cardAlpha).toFixed(3)})`;
-    ctx.fill();
-    ctx.strokeStyle = `rgba(255, 255, 255, ${(0.75 * cardAlpha).toFixed(3)})`;
-    ctx.lineWidth = 1.2;
-    ctx.stroke();
-
-    // Glowing finger dot
-    const fingerAlpha: number = phase > 0.80 ? clamp01((1 - phase) / 0.20) : 0.95;
-    ctx.beginPath();
-    ctx.arc(curX, curY, 12, 0, Math.PI * 2);
-    ctx.fillStyle = `rgba(255, 255, 255, ${(0.45 * fingerAlpha).toFixed(3)})`;
-    ctx.fill();
-
-    ctx.beginPath();
-    ctx.arc(curX, curY, 5, 0, Math.PI * 2);
-    ctx.fillStyle = `rgba(255, 255, 255, ${fingerAlpha.toFixed(3)})`;
-    ctx.fill();
-  }
-
-  @Computed
-  get strings(): RcStrings {
-    return stringsFor(this.env.effectiveLang);
-  }
-
   build() {
     if (this.visible) {
       Stack({ alignContent: Alignment.Center }) {
@@ -720,7 +355,7 @@ export struct HubFlingTutorialOverlay {
               .renderingStrategy(SymbolRenderingStrategy.SINGLE)
               .hitTestBehavior(HitTestMode.None)
 
-            Text(this.strings.isEn ? 'Fling Window to Any Display' : '甩卡片，秒分屏')
+            Text(!this.env.isChinese ? 'Fling Window to Any Display' : '甩卡片，秒分屏')
               .fontSize(15.5)
               .fontWeight(600)
               .fontColor('#FFFFFFFF')
@@ -729,18 +364,7 @@ export struct HubFlingTutorialOverlay {
 
           // 126vp animated fling-to-monitor demonstration
           Stack() {
-            Canvas(this.ctx)
-              .width('100%')
-              .height('100%')
-              .hitTestBehavior(HitTestMode.None)
-              .onReady(() => {
-                this.ready = true;
-                this.drawFrame();
-                this.startAnim();
-              })
-              .onAreaChange(() => {
-                this.drawFrame();
-              })
+            GuideDemo({ kind: GestureAnimKind.Fling })
           }
           .width('100%')
           .height(126)
@@ -750,7 +374,7 @@ export struct HubFlingTutorialOverlay {
           .border({ width: 0.5, color: '#26FFFFFF', radius: 16 })
 
           Text(
-            this.strings.isEn
+            !this.env.isChinese
               ? 'Long-press any running window card below and drag it onto a top display pill or preview to move it there instantly.'
               : '长按下方任意运行中的窗口卡片，直接拖进顶部显示器或画面预览框，就能把窗口秒移过去。',
           )
@@ -760,7 +384,7 @@ export struct HubFlingTutorialOverlay {
             .width('100%')
 
           Stack({ alignContent: Alignment.Center }) {
-            Text(this.strings.isEn ? 'Got it' : '知道了')
+            Text(!this.env.isChinese ? 'Got it' : '知道了')
               .fontSize(13)
               .fontWeight(600)
               .fontColor('#FF141519')
@@ -824,18 +448,13 @@ export struct FullscreenGestureTutorialOverlay {
   }
 
   @Computed
-  get strings(): RcStrings {
-    return stringsFor(this.env.effectiveLang);
-  }
-
-  @Computed
   get isLandscape(): boolean {
     return this.env.windowWidthVp > this.env.windowHeightVp;
   }
 
   @Computed
   get tiles(): GestureDemoTile[] {
-    const isEn: boolean = this.strings.isEn;
+    const isEn: boolean = !this.env.isChinese;
     const twoFinger: GestureDemoTile = {
       title: isEn ? 'Two Fingers' : '双指手势',
       desc: isEn
@@ -843,84 +462,17 @@ export struct FullscreenGestureTutorialOverlay {
         : '同向滑或用右下轮盘滚动远端页面。张合缩放本地画面，捏住可平移。',
       anim: GestureAnimKind.TwoFinger,
     };
-    if (this.previewMode === TouchMode.Direct) {
-      if (isEn) {
-        return [
-          {
-            title: 'Tap',
-            desc: 'Tap to click, double-tap to double-click. Two-finger tap: right-click.',
-            anim: GestureAnimKind.Tap,
-          },
-          {
-            title: '1-Finger Swipe',
-            desc: 'Zoom in, then drag to pan the view',
-            anim: GestureAnimKind.Pan,
-          },
-          {
-            title: 'Hold 0.3s',
-            desc: 'Release for right-click; drag out for left-drag',
-            anim: GestureAnimKind.HoldRightOrSelect,
-          },
-          twoFinger,
-        ];
-      }
-      return [
-        {
-          title: '轻点',
-          desc: '单指轻点左键，连点双击；双指轻点右键',
-          anim: GestureAnimKind.Tap,
-        },
-        {
-          title: '单指滑动',
-          desc: '放大后可拖动画布',
-          anim: GestureAnimKind.Pan,
-        },
-        {
-          title: '按住 0.3 秒',
-          desc: '松手右键；拖走切蓝环划选或拖拽',
-          anim: GestureAnimKind.HoldRightOrSelect,
-        },
-        twoFinger,
-      ];
-    }
-    if (isEn) {
-      return [
-        {
-          title: 'Move & Tap',
-          desc: 'Slide to move cursor; tap for left-click',
-          anim: GestureAnimKind.TrackpadMoveTap,
-        },
-        {
-          title: 'Double-Tap Drag',
-          desc: 'Double-tap & hold to lock left button & drag',
-          anim: GestureAnimKind.DoubleTapDrag,
-        },
-        {
-          title: 'Right-Click',
-          desc: '2-finger tap or hold-and-release',
-          anim: GestureAnimKind.TwoFingerRight,
-        },
-        twoFinger,
-      ];
-    }
-    return [
-      {
-        title: '单指移光标',
-        desc: '滑动控指针，轻点左键单击',
-        anim: GestureAnimKind.TrackpadMoveTap,
-      },
-      {
-        title: '双击并拖拽',
-        desc: '双击按住锁定左键，拖拽或框选',
-        anim: GestureAnimKind.DoubleTapDrag,
-      },
-      {
-        title: '呼出右键',
-        desc: '双指轻点或长按后松手',
-        anim: GestureAnimKind.TwoFingerRight,
-      },
-      twoFinger,
+    const tiles: GestureDemoTile[] = this.previewMode === TouchMode.Direct ? [
+      { title: isEn ? 'Tap' : '轻点', desc: isEn ? 'Tap to click, double-tap to double-click. Two-finger tap: right-click.' : '单指轻点左键，连点双击；双指轻点右键', anim: GestureAnimKind.Tap },
+      { title: isEn ? '1-Finger Swipe' : '单指滑动', desc: isEn ? 'Zoom in, then drag to pan the view' : '放大后可拖动画布', anim: GestureAnimKind.Pan },
+      { title: isEn ? 'Hold 0.3s' : '按住 0.3 秒', desc: isEn ? 'Release for right-click; drag out for left-drag' : '松手右键；拖走切蓝环划选或拖拽', anim: GestureAnimKind.HoldRightOrSelect }
+    ] : [
+      { title: isEn ? 'Move & Tap' : '单指移光标', desc: isEn ? 'Slide to move cursor; tap for left-click' : '滑动控指针，轻点左键单击', anim: GestureAnimKind.TrackpadMoveTap },
+      { title: isEn ? 'Double-Tap Drag' : '双击并拖拽', desc: isEn ? 'Double-tap & hold to lock left button & drag' : '双击按住锁定左键，拖拽或框选', anim: GestureAnimKind.DoubleTapDrag },
+      { title: isEn ? 'Right-Click' : '呼出右键', desc: isEn ? '2-finger tap or hold-and-release' : '双指轻点或长按后松手', anim: GestureAnimKind.TwoFingerRight }
     ];
+    tiles.push(twoFinger);
+    return tiles;
   }
 
   @Builder
@@ -947,7 +499,7 @@ export struct FullscreenGestureTutorialOverlay {
           Column({ space: 10 }) {
             // Header row: title + Direct/Trackpad segmented pill + Skip
             Row({ space: 8 }) {
-              Text(this.strings.isEn ? 'Touch Guide' : '触控手势教学')
+              Text(!this.env.isChinese ? 'Touch Guide' : '触控手势教学')
                 .fontSize(15.5)
                 .fontWeight(600)
                 .fontColor('#FFFFFFFF')
@@ -957,14 +509,14 @@ export struct FullscreenGestureTutorialOverlay {
 
               Row({ space: 8 }) {
                 Row() {
-                  this.buildModePill(this.strings.isEn ? 'Direct' : '直触', TouchMode.Direct)
-                  this.buildModePill(this.strings.isEn ? 'Trackpad' : '触控板', TouchMode.Trackpad)
+                  this.buildModePill(!this.env.isChinese ? 'Direct' : '直触', TouchMode.Direct)
+                  this.buildModePill(!this.env.isChinese ? 'Trackpad' : '触控板', TouchMode.Trackpad)
                 }
                 .padding(2)
                 .borderRadius(999)
                 .backgroundColor('#1CFFFFFF')
 
-                Text(this.strings.isEn ? 'Skip' : '跳过')
+                Text(!this.env.isChinese ? 'Skip' : '跳过')
                   .fontSize(12)
                   .fontWeight(FontWeight.Medium)
                   .fontColor('#99EBEBF5')
@@ -1031,7 +583,7 @@ export struct FullscreenGestureTutorialOverlay {
                 .hitTestBehavior(HitTestMode.None)
 
               Text(
-                this.strings.isEn
+                !this.env.isChinese
                   ? 'Top floating capsule switches Touch / Keyboard / Rotate & Control Center (⋯); drag to snap edges.'
                   : '顶部悬浮胶囊可随时切触控模式、开键盘、旋转与进控制中心（⋯）（长按拖动可贴边）。',
               )
@@ -1041,7 +593,7 @@ export struct FullscreenGestureTutorialOverlay {
                 .layoutWeight(1)
 
               Stack({ alignContent: Alignment.Center }) {
-                Text(this.strings.isEn ? 'Start' : '开始使用')
+                Text(!this.env.isChinese ? 'Start' : '开始使用')
                   .fontSize(12)
                   .fontWeight(600)
                   .fontColor('#FF141519')
@@ -1096,211 +648,88 @@ export struct FullscreenGestureTutorialOverlay {
 }
 
 @ComponentV2
-export struct MorphKeyboardTutorialOverlay {
+export struct TipsTutorialOverlay {
   @Param visible: boolean = false;
+  @Param keyboard: boolean = false;
   @Param barBottomVp: number = 88;
   @Event onDismiss: () => void = () => {};
   @Event onHaptic: () => void = () => {};
-
   private env: WindowEnvStore = windowEnv;
-
-  @Computed
-  get strings(): RcStrings {
-    return stringsFor(this.env.effectiveLang);
-  }
-
-  @Computed
-  get clampedTopPadding(): number {
-    return Math.max(56, Math.min(130, this.barBottomVp));
-  }
 
   build() {
     if (this.visible) {
-      Stack({ alignContent: Alignment.Top }) {
+      Stack({ alignContent: this.keyboard ? Alignment.Top : Alignment.Center }) {
         Scroll() {
-          Column({ space: 9 }) {
+          Column({ space: this.keyboard ? 9 : 10 }) {
             Row({ space: 8 }) {
-              SymbolGlyph(RcSymbols.KEYBOARD)
-                .fontSize(17)
-                .fontColor(['#FFF5F5F7'])
-                .renderingStrategy(SymbolRenderingStrategy.SINGLE)
-                .hitTestBehavior(HitTestMode.None)
-
-              Text(this.strings.isEn ? 'Floating Keyboard Bar' : '变形键盘条玩法')
-                .fontSize(14.5)
-                .fontWeight(600)
-                .fontColor('#FFFFFFFF')
+              SymbolGlyph(this.keyboard ? RcSymbols.KEYBOARD : RcSymbols.GAMEPAD)
+                .fontSize(this.keyboard ? 17 : 18).fontColor(['#FFF5F5F7'])
+                .renderingStrategy(SymbolRenderingStrategy.SINGLE).hitTestBehavior(HitTestMode.None)
+              Text(this.keyboard ? (this.env.isChinese ? '变形键盘条玩法' : 'Floating Keyboard Bar')
+                : (this.env.isChinese ? '虚拟手柄上手' : 'Virtual Gamepad Tips'))
+                .fontSize(this.keyboard ? 14.5 : 15).fontWeight(600).fontColor('#FFFFFFFF')
+            }.width('100%').alignItems(VerticalAlign.Center)
+            if (this.keyboard) {
+              TutorialBullet({
+                title: !this.env.isChinese ? 'Draft · Aa · Full PC Keyboard' : '草稿框 · Aa 直输 · PC 全键盘',
+                body: !this.env.isChinese
+                  ? 'Tap the input box for multiline drafts; Aa streams keystrokes live; keyboard icon opens the full PC layout.'
+                  : '点输入框可写多行草稿再发；点 Aa 实时直输上屏；右侧键盘图标呼出完整 PC 键盘。',
+              })
+              TutorialBullet({
+                title: !this.env.isChinese ? 'Right 6-Dot Grip' : '最右侧 6 点把手',
+                body: !this.env.isChinese
+                  ? 'Hold & drag the 6-dot handle on the right edge to place the bar anywhere.'
+                  : '按住最右侧 6 个点可直接拖到屏幕任意位置。',
+              })
+              TutorialBullet({
+                title: !this.env.isChinese ? 'Modifier Keys' : '修饰键用法',
+                body: !this.env.isChinese
+                  ? 'Tap once to arm for the next key, double-tap to lock, or hold with another key for a live combo.'
+                  : '单击待命一次，双击锁定连发，或按住搭配其他键实时组合。',
+              })
+              TutorialBullet({
+                title: !this.env.isChinese ? 'Custom Shortcuts & Width' : '自定义键位与横屏宽度',
+                body: !this.env.isChinese
+                  ? 'Landscape width defaults to 80%. Reorder shortcuts or live-preview width in Control Center → Keyboard Shortcuts.'
+                  : '横屏默认已加宽至 80%；想增删排序或微调宽度，进控制中心 → 自定义键盘快捷键即可 1:1 实时预览。',
+              })
+            } else {
+              TutorialBullet({
+                title: !this.env.isChinese ? 'Exit Anytime' : '随时退出不卡死',
+                body: !this.env.isChinese
+                  ? 'Tap the top floating capsule or press system Back anytime to leave pure gamepad mode.'
+                  : '点顶部悬浮胶囊或按系统返回键，随时可以退出纯手柄模式。',
+              })
+              TutorialBullet({
+                title: !this.env.isChinese ? 'Customize Layout & Haptics' : '自定义键位与震动',
+                body: !this.env.isChinese
+                  ? 'Open Control Center → Gamepad to adjust every button\'s position, size, opacity and vibration.'
+                  : '进控制中心 → 虚拟手柄，可以逐个拖动按键位置、调大小、透明度和震动强度。',
+              })
+              TutorialBullet({
+                title: !this.env.isChinese ? 'Try Before Saving' : '先「试用」再保存',
+                body: !this.env.isChinese
+                  ? 'Inside the layout editor, tap Test to try sticks & buttons locally before saving.'
+                  : '编辑布局时点「试用」，可以先在本地直接测摇杆和按键手感，满意再保存。',
+              })
             }
-            .width('100%')
-            .alignItems(VerticalAlign.Center)
-
-            TutorialBullet({
-              title: this.strings.isEn ? 'Draft · Aa · Full PC Keyboard' : '草稿框 · Aa 直输 · PC 全键盘',
-              body: this.strings.isEn
-                ? 'Tap the input box for multiline drafts; Aa streams keystrokes live; keyboard icon opens the full PC layout.'
-                : '点输入框可写多行草稿再发；点 Aa 实时直输上屏；右侧键盘图标呼出完整 PC 键盘。',
-            })
-
-            TutorialBullet({
-              title: this.strings.isEn ? 'Right 6-Dot Grip' : '最右侧 6 点把手',
-              body: this.strings.isEn
-                ? 'Hold & drag the 6-dot handle on the right edge to place the bar anywhere.'
-                : '按住最右侧 6 个点可直接拖到屏幕任意位置。',
-            })
-
-            TutorialBullet({
-              title: this.strings.isEn ? 'Modifier Keys' : '修饰键用法',
-              body: this.strings.isEn
-                ? 'Tap once to arm for the next key, double-tap to lock, or hold with another key for a live combo.'
-                : '单击待命一次，双击锁定连发，或按住搭配其他键实时组合。',
-            })
-
-            TutorialBullet({
-              title: this.strings.isEn ? 'Custom Shortcuts & Width' : '自定义键位与横屏宽度',
-              body: this.strings.isEn
-                ? 'Landscape width defaults to 80%. Reorder shortcuts or live-preview width in Control Center → Keyboard Shortcuts.'
-                : '横屏默认已加宽至 80%；想增删排序或微调宽度，进控制中心 → 自定义键盘快捷键即可 1:1 实时预览。',
-            })
-
             Stack({ alignContent: Alignment.Center }) {
-              Text(this.strings.isEn ? 'Got it' : '知道了')
-                .fontSize(12.5)
-                .fontWeight(600)
-                .fontColor('#FF141519')
-            }
-            .width('100%')
-            .height(36)
-            .borderRadius(999)
-            .backgroundColor('#FFF5F5F7')
-            .onClick(() => {
-              this.onHaptic();
-              this.onDismiss();
-            })
-          }
-          .width('100%')
-          .padding(15)
-        }
-        .scrollable(ScrollDirection.Vertical)
-        .scrollBar(BarState.Off)
-        .width('100%')
-        .constraintSize({ maxWidth: 420, maxHeight: '100%' })
-        .borderRadius(20)
-        .clip(true)
+              Text(this.keyboard ? (this.env.isChinese ? '知道了' : 'Got it') : (this.env.isChinese ? '开始使用' : 'Start Playing'))
+                .fontSize(12.5).fontWeight(600).fontColor('#FF141519')
+            }.width('100%').height(this.keyboard ? 36 : 38).borderRadius(999).backgroundColor('#FFF5F5F7')
+            .onClick(() => { this.onHaptic(); this.onDismiss(); })
+          }.width('100%').padding(this.keyboard ? 15 : 16)
+        }.scrollable(ScrollDirection.Vertical).scrollBar(BarState.Off).width('100%')
+        .constraintSize({ maxWidth: this.keyboard ? 420 : 380, maxHeight: '100%' })
+        .borderRadius(this.keyboard ? 20 : 22).clip(true)
         .backdropBlur(Math.max(0, Math.round(scaleGlassBlurRadius(28, this.env.glassBlur))))
-        .backgroundColor('#F217181E')
-        .border({ width: 0.75, color: '#3DFFFFFF', radius: 20 })
-        .onClick(() => {
-          // Absorb taps inside card.
-        })
-      }
-      .width('100%')
-      .height('100%')
-      .backgroundColor('#9E000000')
-      .padding({
-        top: this.clampedTopPadding,
-        left: 16 + this.env.safeLeft,
-        right: 16 + this.env.safeRight,
-        bottom: 16 + this.env.safeBottom,
-      })
-      .onClick(() => this.onDismiss())
-    }
-  }
-}
-
-@ComponentV2
-export struct VirtualGamepadTutorialOverlay {
-  @Param visible: boolean = false;
-  @Event onDismiss: () => void = () => {};
-  @Event onHaptic: () => void = () => {};
-
-  private env: WindowEnvStore = windowEnv;
-
-  @Computed
-  get strings(): RcStrings {
-    return stringsFor(this.env.effectiveLang);
-  }
-
-  build() {
-    if (this.visible) {
-      Stack({ alignContent: Alignment.Center }) {
-        Scroll() {
-          Column({ space: 10 }) {
-            Row({ space: 8 }) {
-              SymbolGlyph(RcSymbols.GAMEPAD)
-                .fontSize(18)
-                .fontColor(['#FFF5F5F7'])
-                .renderingStrategy(SymbolRenderingStrategy.SINGLE)
-                .hitTestBehavior(HitTestMode.None)
-
-              Text(this.strings.isEn ? 'Virtual Gamepad Tips' : '虚拟手柄上手')
-                .fontSize(15)
-                .fontWeight(600)
-                .fontColor('#FFFFFFFF')
-            }
-            .width('100%')
-            .alignItems(VerticalAlign.Center)
-
-            TutorialBullet({
-              title: this.strings.isEn ? 'Exit Anytime' : '随时退出不卡死',
-              body: this.strings.isEn
-                ? 'Tap the top floating capsule or press system Back anytime to leave pure gamepad mode.'
-                : '点顶部悬浮胶囊或按系统返回键，随时可以退出纯手柄模式。',
-            })
-
-            TutorialBullet({
-              title: this.strings.isEn ? 'Customize Layout & Haptics' : '自定义键位与震动',
-              body: this.strings.isEn
-                ? 'Open Control Center → Gamepad to adjust every button\'s position, size, opacity and vibration.'
-                : '进控制中心 → 虚拟手柄，可以逐个拖动按键位置、调大小、透明度和震动强度。',
-            })
-
-            TutorialBullet({
-              title: this.strings.isEn ? 'Try Before Saving' : '先「试用」再保存',
-              body: this.strings.isEn
-                ? 'Inside the layout editor, tap Test to try sticks & buttons locally before saving.'
-                : '编辑布局时点「试用」，可以先在本地直接测摇杆和按键手感，满意再保存。',
-            })
-
-            Stack({ alignContent: Alignment.Center }) {
-              Text(this.strings.isEn ? 'Start Playing' : '开始使用')
-                .fontSize(12.5)
-                .fontWeight(600)
-                .fontColor('#FF141519')
-            }
-            .width('100%')
-            .height(38)
-            .borderRadius(999)
-            .backgroundColor('#FFF5F5F7')
-            .onClick(() => {
-              this.onHaptic();
-              this.onDismiss();
-            })
-          }
-          .width('100%')
-          .padding(16)
-        }
-        .scrollable(ScrollDirection.Vertical)
-        .scrollBar(BarState.Off)
-        .width('100%')
-        .constraintSize({ maxWidth: 380, maxHeight: '100%' })
-        .borderRadius(22)
-        .clip(true)
-        .backdropBlur(Math.max(0, Math.round(scaleGlassBlurRadius(28, this.env.glassBlur))))
-        .backgroundColor('#F217181E')
-        .border({ width: 0.75, color: '#3DFFFFFF', radius: 22 })
-        .onClick(() => {
-          // Absorb taps inside card.
-        })
-      }
-      .width('100%')
-      .height('100%')
-      .backgroundColor('#A6000000')
-      .padding({
-        top: 20 + this.env.safeTop,
-        bottom: 20 + this.env.safeBottom,
-        left: 20 + this.env.safeLeft,
-        right: 20 + this.env.safeRight,
-      })
+        .backgroundColor('#F217181E').border({ width: 0.75, color: '#3DFFFFFF', radius: this.keyboard ? 20 : 22 })
+        .onClick(() => {})
+      }.width('100%').height('100%').backgroundColor(this.keyboard ? '#9E000000' : '#A6000000')
+      .padding({ top: this.keyboard ? Math.max(56, Math.min(130, this.barBottomVp)) : 20 + this.env.safeTop,
+        bottom: (this.keyboard ? 16 : 20) + this.env.safeBottom, left: (this.keyboard ? 16 : 20) + this.env.safeLeft,
+        right: (this.keyboard ? 16 : 20) + this.env.safeRight })
       .onClick(() => this.onDismiss())
     }
   }
@@ -1325,21 +754,16 @@ export struct ControlCenterGuidePage {
   }
 
   @Computed
-  get strings(): RcStrings {
-    return stringsFor(this.env.effectiveLang);
-  }
-
-  @Computed
   get sections(): GuideSection[] {
-    return GuideCatalog.sections(this.activeMode, this.strings.isEn, this.hostMac);
+    return GuideCatalog.sections(this.activeMode, !this.env.isChinese, this.hostMac);
   }
 
   @Computed
   get activeModeLabel(): string {
     if (this.activeMode === TouchMode.Direct) {
-      return this.strings.isEn ? 'Direct' : '直触模式';
+      return !this.env.isChinese ? 'Direct' : '直触模式';
     }
-    return this.strings.isEn ? 'Trackpad' : '触控板模式';
+    return !this.env.isChinese ? 'Trackpad' : '触控板模式';
   }
 
   private triggerReplayTouchDemo(): void {
@@ -1367,7 +791,7 @@ export struct ControlCenterGuidePage {
     LiquidGlassGroup({ cornerRadius: 18, darkOverlay: this.darkOverlay }) {
       Column({ space: 10 }) {
         Row({ space: 8 }) {
-          Text(this.strings.isEn ? 'Tutorials & Tips' : '教学与提示')
+          Text(!this.env.isChinese ? 'Tutorials & Tips' : '教学与提示')
             .fontSize(13.5)
             .fontWeight(600)
             .fontColor(this.palette.label)
@@ -1389,7 +813,7 @@ export struct ControlCenterGuidePage {
         .alignItems(VerticalAlign.Center)
 
         Text(
-          this.strings.isEn
+          !this.env.isChinese
             ? 'Replay the interactive touch animation anytime, or reset onboarding tips to show first-use guides again.'
             : '随时重看触控手势动画演示，或重置全部引导提示以便下次进入各模块时重新显示。',
         )
@@ -1405,7 +829,7 @@ export struct ControlCenterGuidePage {
             .renderingStrategy(SymbolRenderingStrategy.SINGLE)
             .hitTestBehavior(HitTestMode.None)
 
-          Text(this.strings.isEn ? 'Play Animated Touch Tutorial' : '观看触控动画教学')
+          Text(!this.env.isChinese ? 'Play Animated Touch Tutorial' : '观看触控动画教学')
             .fontSize(12)
             .fontWeight(600)
             .fontColor(this.darkOverlay ? '#FF141519' : '#FFFFFFFF')
@@ -1425,7 +849,7 @@ export struct ControlCenterGuidePage {
         })
 
         Stack({ alignContent: Alignment.Center }) {
-          Text(this.strings.isEn ? 'Reset All Tutorials' : '重置全部教学提示')
+          Text(!this.env.isChinese ? 'Reset All Tutorials' : '重置全部教学提示')
             .fontSize(12)
             .fontWeight(FontWeight.Medium)
             .fontColor(this.palette.label)

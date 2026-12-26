@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::VecDeque,
     path::PathBuf,
+    sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -35,6 +36,9 @@ pub struct TransferJobSnapshot {
     pub speed_bps: f64,
     pub eta_secs: Option<u64>,
     pub primary_saved_path: Option<PathBuf>,
+    /// Committed files in manifest order, only on successful receive. Not a desktop or wire field.
+    #[serde(skip)]
+    pub saved_file_paths: Option<Arc<[PathBuf]>>,
     pub saved_dir: Option<PathBuf>,
     pub error_message: Option<String>,
     pub can_retry: bool,

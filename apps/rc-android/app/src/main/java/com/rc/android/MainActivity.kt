@@ -110,6 +110,8 @@ import com.rc.android.model.SessionPhase
 import com.rc.android.model.ThemeMode
 import com.rc.android.model.backLeavesAtOnce
 import com.rc.android.state.RcViewModel
+import com.rc.android.ui.MobileUiStrings
+import com.rc.android.ui.usesChinese
 import com.rc.android.ui.AmbientWallpaperBackground
 import com.rc.android.ui.CreateVirtualDisplayOverlay
 import com.rc.android.ui.DevicesScreen
@@ -129,7 +131,6 @@ import com.rc.android.ui.RcThemeColors
 import com.rc.android.ui.LocalFeedbackPrefs
 import com.rc.android.ui.SettingsScreen
 import com.rc.android.ui.liquidPress
-import com.rc.android.ui.resolveRcStrings
 
 internal fun shouldHandleMouseBackKey(scanCode: Int, keyboardType: Int): Boolean =
     scanCode != 1 && keyboardType != InputDevice.KEYBOARD_TYPE_ALPHABETIC
@@ -349,18 +350,18 @@ class MainActivity : ComponentActivity() {
                 ThemeMode.Dark -> true
                 ThemeMode.System -> systemDark
             }
-            val strings = remember(state.appLanguage, config) { resolveRcStrings(state.appLanguage) }
+            val zh = remember(state.appLanguage, config) { state.appLanguage.usesChinese() }
             pendingRoom?.let { scanned ->
                 val room = scanned.second
                 androidx.compose.material3.AlertDialog(
                     onDismissRequest = { pendingRoom = null },
-                    title = { Text(if (strings.isEn) "Import EasyTier room?" else "导入 EasyTier 房间？") },
+                    title = { Text(if (!zh) "Import EasyTier room?" else "导入 EasyTier 房间？") },
                     text = { Text(room.name + "\n" + room.peers.joinToString("\n")) },
                     confirmButton = { androidx.compose.material3.TextButton(onClick = {
-                        if (!vm.importRoom(scanned)) vm.showToast(if (strings.isEn) "Could not save the EasyTier room." else "无法保存 EasyTier 房间。")
+                        if (!vm.importRoom(scanned)) vm.showToast(if (!zh) "Could not save the EasyTier room." else "无法保存 EasyTier 房间。")
                         pendingRoom = null
-                    }) { Text(if (strings.isEn) "Import" else "导入") } },
-                    dismissButton = { androidx.compose.material3.TextButton(onClick = { pendingRoom = null }) { Text(if (strings.isEn) "Cancel" else "取消") } },
+                    }) { Text(if (!zh) "Import" else "导入") } },
+                    dismissButton = { androidx.compose.material3.TextButton(onClick = { pendingRoom = null }) { Text(MobileUiStrings.commonCancel(zh)) } },
                 )
             }
             LaunchedEffect(Unit) {
@@ -369,11 +370,11 @@ class MainActivity : ComponentActivity() {
                         context = this@MainActivity,
                         currentVersion = updater.currentVersion,
                         currentCode = updater.currentCode,
-                        isEn = strings.isEn,
+                        isEn = !zh,
                     )
                 }
             }
-            var fullscreenMenuOpen by remember { mutableStateOf(false) }
+            val fullscreenMenuOpen = state.controlPage != null
             var lastHubBackMs by remember { mutableLongStateOf(0L) }
             var prevLayer by remember { mutableStateOf(state.layer) }
             var hubInheritedLandscape by remember { mutableStateOf(false) }
@@ -579,12 +580,6 @@ class MainActivity : ComponentActivity() {
                 applySystemBars(state.layer, isDark || qrScannerOpen)
             }
 
-            LaunchedEffect(state.layer) {
-                if (state.layer != AppLayer.Fullscreen) {
-                    fullscreenMenuOpen = false
-                }
-            }
-
             LaunchedEffect(state.layer, state.sessionPhase) {
                 val liveSession = state.sessionPhase == SessionPhase.Connecting ||
                     state.sessionPhase == SessionPhase.WaitingConsent ||
@@ -601,7 +596,7 @@ class MainActivity : ComponentActivity() {
                 when (state.layer) {
                     AppLayer.Fullscreen -> {
                         if (fullscreenMenuOpen) {
-                            fullscreenMenuOpen = false
+                            vm.backPage(state.sessionToken)
                         } else {
                             requestReturnToHub()
                         }
@@ -616,7 +611,7 @@ class MainActivity : ComponentActivity() {
                             vm.disconnectAndReturnToDevices()
                         } else {
                             lastHubBackMs = now
-                            vm.showToast(strings.toastBackAgain)
+                            vm.showToast(MobileUiStrings.toastToastBackAgain(zh))
                         }
                     }
                     AppLayer.Devices -> {}
@@ -648,7 +643,7 @@ class MainActivity : ComponentActivity() {
                 darkTheme = isDark,
                 glassTranslucency = state.glassTranslucency,
                 glassBlur = state.glassBlur,
-                strings = strings,
+                zh = zh,
             ) {
                 val receivedTexts by RcViewModel.receivedTexts.collectAsState()
                 val textPreview by vm.textPreview.collectAsState()
@@ -726,7 +721,7 @@ class MainActivity : ComponentActivity() {
                                     onRenameDevice = { dev, alias -> vm.renameDevice(dev.id, alias) },
                                     onRetryDevice = {
                                         vm.retryDevice(it.id)
-                                        vm.showToast(strings.toastRechecking)
+                                        vm.showToast(MobileUiStrings.toastToastRechecking(zh))
                                     },
                                 )
                                 settingsTransition.AnimatedVisibility(
@@ -776,7 +771,7 @@ class MainActivity : ComponentActivity() {
                                                 context = this@MainActivity,
                                                 currentVersion = updater.currentVersion,
                                                 currentCode = updater.currentCode,
-                                                isEn = strings.isEn,
+                                                isEn = !zh,
                                             )
                                         },
                                         onBack = { settingsOpen = false },
@@ -792,7 +787,7 @@ class MainActivity : ComponentActivity() {
                                             qrScannerOpen = false
                                             if (code.startsWith("rcet1:")) {
                                                 pendingRoom = vm.decodeRoom(code)?.let { code to it }
-                                                if (pendingRoom == null) vm.showToast(if (strings.isEn) "Invalid room code" else "房间码无效")
+                                                if (pendingRoom == null) vm.showToast(if (!zh) "Invalid room code" else "房间码无效")
                                             } else vm.pasteCode(code, showToastResult = true)
                                         },
                                         onSwitchToPaste = {
@@ -812,7 +807,7 @@ class MainActivity : ComponentActivity() {
                                     onEnterFullscreen = { requestEnterFullscreen() },
                                     onFocusWindow = { vm.focusWindow(it) },
                                     onMoveWindowToMonitor = { win, mon -> vm.moveWindowToMonitor(win, mon) },
-                                    onSelectMonitor = { vm.selectMonitor(it) },
+                                    onSelectMonitor = { i -> state.monitors.getOrNull(i)?.let { vm.selectMonitor(state.sessionToken, it.id) } },
                                     onOpenCreateVirtualDisplay = { vm.openCreateVirtualDisplay(forNoDisplay = false) },
                                     onCloseVirtualDisplay = { vm.closeVirtualDisplay(it) },
                                     onInstallVirtualDisplayDriver = { vm.installVirtualDisplayDriver() },
@@ -845,7 +840,7 @@ class MainActivity : ComponentActivity() {
                                     liveStats = liveStats,
                                     hostCursor = hostCursor,
                                     menuExpanded = fullscreenMenuOpen,
-                                    onMenuExpandedChange = { fullscreenMenuOpen = it },
+                                    onMenuExpandedChange = { open -> if (open) vm.openPage(state.sessionToken, "root") else vm.closePage(state.sessionToken) },
                                     onReturnToHub = { requestReturnToHub() },
                                     onDisconnect = { vm.disconnectAndReturnToDevices() },
                                     onToggleOrientation = { toggleOrientation() },
@@ -859,12 +854,10 @@ class MainActivity : ComponentActivity() {
                                     onTouchFrame = vm::sendTouchFrame,
                                     onUpdateQuality = { vm.setQuality(it) },
                                     onToggleAudioEnabled = { vm.toggleAudioEnabled() },
-                                    onSetAudioVolume = { vol, commit -> vm.setAudioVolume(vol, commit) },
                                     onToggleHostAudioMute = { vm.toggleHostAudioMute() },
-                                    onSetHostAudioVolume = { vol, commit -> vm.setHostAudioVolume(vol, commit) },
                                     onSetAudioLossless = { vm.setAudioLossless(it) },
                                     onSetAudioChannels = { vm.setAudioChannels(it) },
-                                    onSelectMonitor = { vm.selectMonitor(it) },
+                                    onSelectMonitor = { i -> state.monitors.getOrNull(i)?.let { vm.selectMonitor(state.sessionToken, it.id) } },
                                     onOpenCreateVirtualDisplay = { vm.openCreateVirtualDisplay(forNoDisplay = false) },
                                     onCloseVirtualDisplay = { vm.closeVirtualDisplay(it) },
                                     onSetMonitorDpi = vm::setMonitorDpi,
@@ -878,21 +871,14 @@ class MainActivity : ComponentActivity() {
                                     onSubmitUnlockPassword = { secret, save -> vm.submitUnlockPassword(secret, save) },
                                     onMouseMove = { x, y -> vm.sendMouseMove(x, y) },
                                     onMouseButton = { b, d -> vm.sendMouseButton(b, d) },
-                                    onImeTapUp = vm::sendImeTapUp,
                                     onImeProbe = vm::sendImeProbe,
                                     imeTargets = vm.imeTargets,
                                     onRegisterImeInvalidation = { invalidateImeInteraction = it },
                                     onRegisterHardwareKeyGate = { canForwardHardwareKey = it },
-                                    onMouseDelta = { dx, dy -> vm.sendMouseDelta(dx, dy) },
-                                    onReleaseAllInput = { vm.releaseAllInput() },
                                     externalMouseState = vm.externalMouseState,
                                     gameMouse = gameMouse,
-                                    onPen = { phase, x, y, p, tx, ty, fl -> vm.sendPen(phase, x, y, p, tx, ty, fl) },
                                     onWheel = { d, h -> vm.sendWheel(d, h) },
-                                    onSendText = { vm.sendText(it) },
                                     onSendKey = { scan, down -> vm.sendKey(scan, down) },
-                                    onTapKey = { vm.tapKey(it) },
-                                    onTapChord = { m, k -> vm.tapChord(m, k) },
                                     onShowToast = { vm.showToast(it) },
                                     onToggleVirtualGamepad = { vm.setVirtualGamepadOpen(it) },
                                     onVirtualGamepadState = { b, lt, rt, lx, ly, rx, ry ->
@@ -921,7 +907,6 @@ class MainActivity : ComponentActivity() {
                                     onUndoDeleteKbmProfile = { vm.undoDeleteKbmProfile() },
                                     onExportKbmShareCode = { vm.exportKbmShareCode(it) },
                                     onImportKbmShareCode = { vm.importKbmShareCode(it) },
-                                    onRegisterKbmReleaseHook = { vm.registerKbmReleaseHook(it) },
                                     onSurfaceReady = { vm.attachSurface(AppLayer.Fullscreen, it) },
                                     onSurfaceDestroyed = { vm.detachSurface(AppLayer.Fullscreen, it) },
                                     onFirstRealFrameRendered = { fullscreenFirstFrameSignal += 1 },
@@ -984,7 +969,7 @@ class MainActivity : ComponentActivity() {
                                 ) {
                                     androidx.compose.foundation.layout.Column(modifier = Modifier.weight(1f)) {
                                         Text(
-                                            text = strings.incomingAskTitle(req.name),
+                                            text = MobileUiStrings.devicesIncomingAskTitle(zh, req.name),
                                             color = if (isFull) Color.White else c.label,
                                             fontSize = 13.sp,
                                             fontWeight = FontWeight.SemiBold,
@@ -992,7 +977,7 @@ class MainActivity : ComponentActivity() {
                                             overflow = TextOverflow.Ellipsis,
                                         )
                                         Text(
-                                            text = strings.incomingAskSubtitle,
+                                            text = MobileUiStrings.devicesIncomingAskSubtitle(zh),
                                             color = if (isFull) Color(0xA8EBEBF5) else c.label2,
                                             fontSize = 11.5.sp,
                                             maxLines = 1,
@@ -1007,7 +992,7 @@ class MainActivity : ComponentActivity() {
                                             .padding(horizontal = 11.dp, vertical = 6.dp),
                                     ) {
                                         Text(
-                                            text = strings.btnRefuse,
+                                            text = MobileUiStrings.devicesRememberDecline(zh),
                                             color = if (isFull) Color.White else c.label,
                                             fontSize = 12.sp,
                                             fontWeight = FontWeight.SemiBold,
@@ -1021,7 +1006,7 @@ class MainActivity : ComponentActivity() {
                                             .padding(horizontal = 11.dp, vertical = 6.dp),
                                     ) {
                                         Text(
-                                            text = strings.btnAgree,
+                                            text = MobileUiStrings.devicesRememberAccept(zh),
                                             color = if (isFull) Color(0xFF141519) else c.onPrimary,
                                             fontSize = 12.sp,
                                             fontWeight = FontWeight.SemiBold,
@@ -1166,7 +1151,6 @@ class MainActivity : ComponentActivity() {
         super.onPause()
         if (!isChangingConfigurations) {
             vm.onGamepadPause()
-            vm.releaseVirtualKbm()
         }
     }
 
@@ -1175,7 +1159,7 @@ class MainActivity : ComponentActivity() {
         newConfig: Configuration,
     ) {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
-        if (isInPictureInPictureMode) vm.releaseVirtualKbm()
+        vm.viewerInPip.value = isInPictureInPictureMode
     }
 
     override fun onStop() {
@@ -1218,7 +1202,7 @@ class MainActivity : ComponentActivity() {
         if (vm.handleGamepadMotionEvent(ev)) {
             return true
         }
-        if (vm.ui.value.layer == AppLayer.Fullscreen && ev.isFromSource(InputDevice.SOURCE_MOUSE) && !gameMouse.granted) {
+        if (vm.activeKeyboard?.available == true && ev.isFromSource(InputDevice.SOURCE_MOUSE) && !gameMouse.granted) {
             when (ev.actionMasked) {
                 MotionEvent.ACTION_SCROLL -> {
                     val v = (ev.getAxisValue(MotionEvent.AXIS_VSCROLL) * 120f).toInt()
@@ -1258,16 +1242,16 @@ class MainActivity : ComponentActivity() {
         val isGameMouseHotkey = event.keyCode == KeyEvent.KEYCODE_G &&
             ((event.isCtrlPressed && event.isAltPressed && event.isShiftPressed && event.action == KeyEvent.ACTION_DOWN) ||
                 event.downTime == gameMouseHotkeyDownTime)
-        if (vm.ui.value.layer == AppLayer.Fullscreen && isGameMouseHotkey) {
+        if (vm.activeKeyboard?.available == true && isGameMouseHotkey) {
             if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
                 gameMouseHotkeyDownTime = event.downTime
                 if (gameMouse.armed) {
                     gameMouse.releaseByUser()
                 } else {
-                    val strings = resolveRcStrings(vm.ui.value.appLanguage)
+                    val zh = vm.ui.value.appLanguage.usesChinese()
                     gameMouse.start {
                         vm.showToast(
-                            if (strings.isEn) "Mouse capture unavailable in this window; switch to fullscreen and retry"
+                            if (!zh) "Mouse capture unavailable in this window; switch to fullscreen and retry"
                             else "当前窗口未获鼠标捕获，请切回全屏重试",
                         )
                     }
@@ -1281,7 +1265,7 @@ class MainActivity : ComponentActivity() {
             return true
         }
         if (
-            vm.ui.value.layer == AppLayer.Fullscreen &&
+            vm.activeKeyboard?.available == true &&
             (event.isFromSource(InputDevice.SOURCE_MOUSE) || event.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE)) &&
             (event.action == KeyEvent.ACTION_DOWN || event.action == KeyEvent.ACTION_UP)
         ) {
@@ -1300,7 +1284,7 @@ class MainActivity : ComponentActivity() {
             }
         }
         val device = event.device
-        val remoteKeyboardActive = vm.ui.value.layer == AppLayer.Fullscreen && (canForwardHardwareKey?.invoke() ?: true)
+        val remoteKeyboardActive = canForwardHardwareKey?.invoke() == true
         val localEditTextFocused = currentFocus is EditText && currentFocus !is com.rc.android.ui.RemoteDirectImeView
         val isAlphabeticOrExternal = device != null &&
             (device.keyboardType == InputDevice.KEYBOARD_TYPE_ALPHABETIC || device.isExternal)

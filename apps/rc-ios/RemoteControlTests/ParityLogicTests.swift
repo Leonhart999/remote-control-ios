@@ -95,51 +95,6 @@ final class ParityLogicTests: XCTestCase {
          "html_url": url ?? "https://github.com/example/releases/tag/\(tag)"]
     }
 
-    // MARK: Keyboard occlusion and lift
-
-    func testImeLiftKeepsFocusInSafeBandAndCapsBothDirections() {
-        XCTAssertEqual(lift(0.5), 0)
-        XCTAssertEqual(lift(0.75), -30)
-        XCTAssertEqual(lift(1), -60)
-        XCTAssertEqual(lift(0.25), 10)
-        XCTAssertEqual(lift(0), 40)
-        XCTAssertEqual(lift(1, top: 0, bottom: 0), 0)
-        XCTAssertEqual(lift(0, top: 0, bottom: 0), 0)
-    }
-
-    func testImeLiftUsesZoomAndPan() {
-        let pan = CGPoint(x: 15, y: 10)
-        XCTAssertEqual(lift(0.625, scale: 2, pan: pan), -40)
-        XCTAssertEqual(lift(0.625, scale: 2, pan: CGPoint(x: 15, y: -30)), 0)
-        XCTAssertEqual(lift(0.5, scale: 2, pan: pan), 0)
-    }
-
-    func testImeLiftCollapsesNarrowBandToItsTopEdge() {
-        // The top safe edge is y=100, and the bottom edge clamps to the same point.
-        XCTAssertEqual(lift(0.5, top: 80, bottom: 100), 0)
-        XCTAssertEqual(lift(0.25, top: 80, bottom: 100), 50)
-        XCTAssertEqual(lift(0.75, top: 80, bottom: 100), -50)
-    }
-
-    func testKeyboardOcclusionUsesIntersectionWithDesktopBounds() {
-        let bounds = CGRect(x: 0, y: 0, width: 300, height: 200)
-        XCTAssertEqual(ImeLift.bottomOcclusion(keyboard: CGRect(x: -20, y: 140, width: 340, height: 100),
-                                              bounds: bounds), 60)
-        XCTAssertEqual(ImeLift.bottomOcclusion(keyboard: CGRect(x: 50, y: 80, width: 130, height: 90),
-                                              bounds: bounds), 0)
-        XCTAssertEqual(ImeLift.bottomOcclusion(keyboard: CGRect(x: 50, y: 140, width: 130, height: 60),
-                                              bounds: bounds), 0)
-        XCTAssertEqual(ImeLift.bottomOcclusion(keyboard: CGRect(x: 0, y: 200, width: 300, height: 90),
-                                              bounds: bounds), 0)
-    }
-
-    private func lift(_ y: CGFloat, top: CGFloat = 40, bottom: CGFloat = 60,
-                      scale: CGFloat = 1, pan: CGPoint = .zero) -> CGFloat {
-        let size = CGSize(width: 200, height: 200)
-        return ImeLift.compute(focusNorm: CGPoint(x: 0.5, y: y), container: size, stream: size,
-                               scale: scale, pan: pan, topCovered: top, bottomCovered: bottom)
-    }
-
     // MARK: Pencil tilt
 
     func testPencilTiltInViewCoordinates() {
@@ -169,8 +124,8 @@ final class ParityLogicTests: XCTestCase {
     // MARK: HubLayout
 
     func testHubLayoutPicksSideBySideOnWideTablet() {
-        // iPad landscape content area, 16:9 desktop.
-        let r = HubLayout.compute(w: 1180, h: 760, pcRatio: 16.0 / 9.0)
+        // Wide tablet landscape content area (matches Android/HarmonyOS HubLayoutTest), 16:9 desktop.
+        let r = HubLayout.compute(w: 1252, h: 690, pcRatio: 16.0 / 9.0)
         XCTAssertTrue(r.sideBySide)
         XCTAssertEqual(r.tv.minX, 0)
         XCTAssertLessThanOrEqual(r.tv.maxX + HubLayout.gap, r.list.minX + 0.001)
@@ -211,66 +166,6 @@ final class ParityLogicTests: XCTestCase {
         let r = HubLayout.compute(w: 800, h: 600, pcRatio: .nan)
         XCTAssertTrue(r.tv.width.isFinite)
         XCTAssertTrue(r.tv.height.isFinite)
-    }
-
-    // MARK: ModifierLatch
-
-    func testModifierTapArmsAndNextKeyReleases() {
-        var latch = ModifierLatch()
-        XCTAssertEqual(latch.toggle(Scan.ctrl, nowMs: 1000), [ModifierLatch.KeyEvent(scan: Scan.ctrl, down: true)])
-        XCTAssertEqual(latch.state(Scan.ctrl), .armed)
-        XCTAssertEqual(latch.releaseArmed(), [ModifierLatch.KeyEvent(scan: Scan.ctrl, down: false)])
-        XCTAssertEqual(latch.state(Scan.ctrl), .off)
-        XCTAssertTrue(latch.releaseArmed().isEmpty)
-    }
-
-    func testModifierDoubleTapLocksUntilTappedAgain() {
-        var latch = ModifierLatch()
-        _ = latch.toggle(Scan.shift, nowMs: 1000)
-        XCTAssertTrue(latch.toggle(Scan.shift, nowMs: 1200).isEmpty)
-        XCTAssertEqual(latch.state(Scan.shift), .locked)
-        XCTAssertTrue(latch.releaseArmed().isEmpty, "a locked modifier survives a key")
-        XCTAssertTrue(latch.shiftActive)
-        XCTAssertEqual(latch.toggle(Scan.shift, nowMs: 5000), [ModifierLatch.KeyEvent(scan: Scan.shift, down: false)])
-        XCTAssertEqual(latch.state(Scan.shift), .off)
-    }
-
-    func testModifierSlowSecondTapReleases() {
-        var latch = ModifierLatch()
-        _ = latch.toggle(Scan.alt, nowMs: 1000)
-        XCTAssertEqual(latch.toggle(Scan.alt, nowMs: 1500), [ModifierLatch.KeyEvent(scan: Scan.alt, down: false)])
-        XCTAssertEqual(latch.state(Scan.alt), .off)
-    }
-
-    func testModifierReleaseAllLiftsLockedToo() {
-        var latch = ModifierLatch()
-        _ = latch.toggle(Scan.ctrl, nowMs: 0)
-        _ = latch.toggle(Scan.ctrl, nowMs: 100)
-        _ = latch.toggle(Scan.alt, nowMs: 200)
-        let up = latch.releaseAll()
-        XCTAssertEqual(up.count, 2)
-        XCTAssertTrue(up.allSatisfy { !$0.down })
-        XCTAssertFalse(latch.anyActive)
-    }
-
-    func testShortcutKeepsHeldModifier() {
-        var latch = ModifierLatch()
-        XCTAssertTrue(latch.shortcutNeedsModifier(Scan.ctrl))
-        _ = latch.toggle(Scan.ctrl, nowMs: 0)
-        _ = latch.toggle(Scan.ctrl, nowMs: 100)
-        XCTAssertEqual(latch.state(Scan.ctrl), .locked)
-        XCTAssertFalse(latch.shortcutNeedsModifier(Scan.ctrl), "a locked Ctrl must not be pressed and lifted again")
-        XCTAssertTrue(latch.releaseArmed().isEmpty)
-        XCTAssertEqual(latch.state(Scan.ctrl), .locked)
-    }
-
-    func testOnlyNewlyTypedCharactersBecomeKeys() {
-        // "a" sat in the draft, Ctrl was armed, then "x" was typed: only Ctrl+X goes out.
-        XCTAssertEqual(ModifierLatch.appended(old: "a", new: "ax"), "x")
-        XCTAssertEqual(ModifierLatch.appended(old: "", new: "c"), "c")
-        XCTAssertNil(ModifierLatch.appended(old: "ab", new: "a"), "a deletion sends nothing")
-        XCTAssertNil(ModifierLatch.appended(old: "ab", new: "xab"), "an edit before the end sends nothing")
-        XCTAssertNil(ModifierLatch.appended(old: "ab", new: "ab"))
     }
 
     // MARK: QualityPrefs
@@ -393,7 +288,7 @@ final class ParityLogicTests: XCTestCase {
     func testAllOrdinaryKeysRepeatAndTimingMatchesCrossPlatform() {
         for layout in [PcKeyboardLayout.rows, MacKeyboardLayout.rows] {
             for key in layout.joined() {
-                if key.modifier || key.scan == PcKeyboardHold.capsLockScan {
+                if key.modifier || key.scan == 0x3A {
                     XCTAssertFalse(key.repeats, "\(key.label) must not repeat")
                 } else {
                     XCTAssertTrue(key.repeats, "\(key.label) must repeat by default")
@@ -405,155 +300,6 @@ final class ParityLogicTests: XCTestCase {
         XCTAssertEqual(PcKeyboardLayout.repeatInterval(step: 1), 0.099, accuracy: 1e-9)
         XCTAssertEqual(PcKeyboardLayout.repeatInterval(step: 5), 0.055, accuracy: 1e-9)
         XCTAssertEqual(PcKeyboardLayout.repeatInterval(step: 20), 0.055, accuracy: 1e-9)
-    }
-
-    func testPcKeyboardHoldRefCountsAndRepeatsKeyDownOnly() {
-        var hold = PcKeyboardHold()
-        let keyA = 0x1E
-        let d1 = hold.keyDown(keyA)
-        XCTAssertEqual(d1.events, [.init(scan: keyA, down: true)])
-        XCTAssertTrue(d1.startedHold)
-        XCTAssertTrue(d1.marksModifierChord)
-
-        // Second touch on the same key must not double-down.
-        let d2 = hold.keyDown(keyA)
-        XCTAssertTrue(d2.events.isEmpty)
-        XCTAssertFalse(d2.startedHold)
-
-        // Repeat tick emits KeyDown without KeyUp.
-        XCTAssertEqual(hold.repeatTick(keyA), [.init(scan: keyA, down: true)])
-
-        // First touch lifts: still held, no early KeyUp.
-        let u1 = hold.keyUp(keyA)
-        XCTAssertTrue(u1.events.isEmpty)
-        XCTAssertFalse(u1.endedHold)
-        XCTAssertFalse(u1.releaseArmedModifiers)
-
-        // Last touch lifts: emits KeyUp and triggers armed modifier release.
-        let u2 = hold.keyUp(keyA)
-        XCTAssertEqual(u2.events, [.init(scan: keyA, down: false)])
-        XCTAssertTrue(u2.endedHold)
-        XCTAssertTrue(u2.releaseArmedModifiers)
-        XCTAssertTrue(hold.repeatTick(keyA).isEmpty)
-    }
-
-    func testPcKeyboardMultiKeyHoldAndArmedModifierSpanningHoldRepeat() {
-        var hold = PcKeyboardHold()
-        var mods = ModifierOwnership()
-        let keyW = 0x11
-        let keyA = 0x1E
-
-        // Arm Shift via tap.
-        XCTAssertEqual(mods.toggle(Scan.shift, nowMs: 1000), [.init(scan: Scan.shift, down: true)])
-        XCTAssertEqual(mods.latch.state(Scan.shift), .armed)
-
-        // Hold W and repeat: Shift must remain armed and down.
-        let wDown = hold.keyDown(keyW)
-        XCTAssertEqual(wDown.events, [.init(scan: keyW, down: true)])
-        XCTAssertEqual(hold.repeatTick(keyW), [.init(scan: keyW, down: true)])
-        XCTAssertEqual(mods.latch.state(Scan.shift), .armed)
-
-        // Hold A while W is still down.
-        let aDown = hold.keyDown(keyA)
-        XCTAssertEqual(aDown.events, [.init(scan: keyA, down: true)])
-        XCTAssertEqual(hold.heldScans, Set([keyW, keyA]))
-
-        // Release W while A is still held: armed Shift must NOT release yet.
-        let wUp = hold.keyUp(keyW)
-        XCTAssertEqual(wUp.events, [.init(scan: keyW, down: false)])
-        XCTAssertFalse(wUp.releaseArmedModifiers)
-        XCTAssertEqual(mods.latch.state(Scan.shift), .armed)
-
-        // Release last ordinary key A: now release armed Shift.
-        let aUp = hold.keyUp(keyA)
-        XCTAssertEqual(aUp.events, [.init(scan: keyA, down: false)])
-        XCTAssertTrue(aUp.releaseArmedModifiers)
-        XCTAssertEqual(mods.releaseArmed(), [.init(scan: Scan.shift, down: false)])
-        XCTAssertEqual(mods.latch.state(Scan.shift), .off)
-    }
-
-    func testCapsLockHoldDoesNotConsumeArmedModifiers() {
-        var hold = PcKeyboardHold()
-        var mods = ModifierOwnership()
-        _ = mods.toggle(Scan.ctrl, nowMs: 100)
-
-        let down = hold.keyDown(PcKeyboardHold.capsLockScan)
-        XCTAssertEqual(down.events, [.init(scan: PcKeyboardHold.capsLockScan, down: true)])
-        XCTAssertFalse(down.marksModifierChord)
-
-        let up = hold.keyUp(PcKeyboardHold.capsLockScan)
-        XCTAssertEqual(up.events, [.init(scan: PcKeyboardHold.capsLockScan, down: false)])
-        XCTAssertFalse(up.releaseArmedModifiers)
-        XCTAssertEqual(mods.latch.state(Scan.ctrl), .armed)
-    }
-
-    func testTwoFingerModifierHoldChordAndLoneTapLatch() {
-        var mods = ModifierOwnership()
-
-        // Lone tap arms Shift, fast second tap locks, third tap unlocks.
-        XCTAssertEqual(mods.beginTouchModifier(Scan.shift), [.init(scan: Scan.shift, down: true)])
-        XCTAssertTrue(mods.shiftActive)
-        XCTAssertTrue(mods.endTouchModifier(Scan.shift, cancelled: false, nowMs: 1000).isEmpty)
-        XCTAssertEqual(mods.latch.state(Scan.shift), .armed)
-
-        XCTAssertTrue(mods.beginTouchModifier(Scan.shift).isEmpty)
-        XCTAssertTrue(mods.endTouchModifier(Scan.shift, cancelled: false, nowMs: 1200).isEmpty)
-        XCTAssertEqual(mods.latch.state(Scan.shift), .locked)
-
-        XCTAssertTrue(mods.beginTouchModifier(Scan.shift).isEmpty)
-        XCTAssertEqual(mods.endTouchModifier(Scan.shift, cancelled: false, nowMs: 2000), [.init(scan: Scan.shift, down: false)])
-        XCTAssertEqual(mods.latch.state(Scan.shift), .off)
-
-        // Two-finger chord: hold Shift, press two companion keys, then lift Shift -> releases without arming.
-        XCTAssertEqual(mods.beginTouchModifier(Scan.shift), [.init(scan: Scan.shift, down: true)])
-        XCTAssertTrue(mods.isTouchHeld(Scan.shift))
-        mods.markTouchModifiersUsed()
-        XCTAssertTrue(mods.releaseArmed().isEmpty)
-        XCTAssertTrue(mods.isHeld(Scan.shift))
-        mods.markTouchModifiersUsed()
-        XCTAssertTrue(mods.releaseArmed().isEmpty)
-        XCTAssertEqual(mods.endTouchModifier(Scan.shift, cancelled: false, nowMs: 3000), [.init(scan: Scan.shift, down: false)])
-        XCTAssertEqual(mods.latch.state(Scan.shift), .off)
-        XCTAssertFalse(mods.isHeld(Scan.shift))
-
-        // Holding an already-armed Ctrl keeps it down across companion key release until finger lifts.
-        XCTAssertEqual(mods.toggle(Scan.ctrl, nowMs: 4000), [.init(scan: Scan.ctrl, down: true)])
-        XCTAssertTrue(mods.beginTouchModifier(Scan.ctrl).isEmpty)
-        mods.markTouchModifiersUsed()
-        XCTAssertTrue(mods.releaseArmed().isEmpty)
-        XCTAssertTrue(mods.isHeld(Scan.ctrl))
-        XCTAssertEqual(mods.endTouchModifier(Scan.ctrl, cancelled: false, nowMs: 4500), [.init(scan: Scan.ctrl, down: false)])
-        XCTAssertFalse(mods.isHeld(Scan.ctrl))
-
-        // Cancelled touch releases without arming.
-        XCTAssertEqual(mods.beginTouchModifier(Scan.alt), [.init(scan: Scan.alt, down: true)])
-        XCTAssertEqual(mods.endTouchModifier(Scan.alt, cancelled: true, nowMs: 5000), [.init(scan: Scan.alt, down: false)])
-        XCTAssertEqual(mods.latch.state(Scan.alt), .off)
-    }
-
-    func testReleaseArmedMarksTouchHeldModifierAsChordUsed() {
-        var mods = ModifierOwnership()
-        XCTAssertEqual(mods.beginTouchModifier(Scan.shift), [.init(scan: Scan.shift, down: true)])
-        XCTAssertTrue(mods.releaseArmed().isEmpty)
-        XCTAssertEqual(mods.endTouchModifier(Scan.shift, cancelled: false, nowMs: 1000), [.init(scan: Scan.shift, down: false)])
-        XCTAssertEqual(mods.latch.state(Scan.shift), .off)
-        XCTAssertFalse(mods.isHeld(Scan.shift))
-    }
-
-    func testPcKeyboardHoldReleaseAllAndForget() {
-        var hold = PcKeyboardHold()
-        _ = hold.keyDown(0x1E)
-        _ = hold.keyDown(0x2E)
-        let released = hold.releaseAll()
-        XCTAssertEqual(released.events, [.init(scan: 0x1E, down: false), .init(scan: 0x2E, down: false)])
-        XCTAssertTrue(released.endedHold)
-        XCTAssertTrue(released.releaseArmedModifiers)
-        XCTAssertTrue(hold.heldScans.isEmpty)
-
-        _ = hold.keyDown(0x1E)
-        hold.forget()
-        XCTAssertTrue(hold.heldScans.isEmpty)
-        XCTAssertTrue(hold.keyUp(0x1E).events.isEmpty)
     }
 
     func testPcKeyboardHitTestMapsBoundsToKeys() {

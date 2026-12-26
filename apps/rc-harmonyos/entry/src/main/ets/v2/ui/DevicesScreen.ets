@@ -1,10 +1,11 @@
+import { MobileUiStrings as Texts } from './MobileUiSpec';
+import { localizeNativeMessage, fileTargetUnavailable } from './UiTextFormat';
 import { common, Want } from '@kit.AbilityKit';
 import { pasteboard } from '@kit.BasicServicesKit';
 import { DeviceItem } from '../model/Models';
 import { rcAppStore, RcAppStore } from '../state/RcAppStore';
 import { windowEnv, WindowEnvStore } from '../state/WindowEnvStore';
 import { ReleaseNotesPayload } from '../update/ReleaseNotesStore';
-import { RcStrings, stringsFor } from './AppStrings';
 import {
   AmbientWallpaperBackground,
   DeviceFormIcon,
@@ -98,41 +99,41 @@ function resolveStatusTextColor(device: DeviceItem, p: RcPalette): string {
   return p.label2;
 }
 
-function resolveStatusText(device: DeviceItem, s: RcStrings): string {
+function resolveStatusText(device: DeviceItem, zh: boolean): string {
   if (device.ask === 'in') {
-    return s.statusAsking;
+    return Texts.devicesRememberAsking(zh);
   }
   if (device.ask === 'out') {
-    return s.statusSentRemember;
+    return Texts.devicesRememberSent(zh);
   }
   if (device.status === 'checking') {
-    return s.statusChecking;
+    return Texts.devicesStatusChecking(zh);
   }
   if (device.status === 'unreachable') {
-    return s.statusUnreachable;
+    return Texts.devicesStatusUnreachable(zh);
   }
   if (device.status === 'refused') {
-    return device.error.length > 0 ? s.localizeNativeMessage(device.error) : s.statusRefused;
+    return device.error.length > 0 ? localizeNativeMessage(zh, device.error) : Texts.devicesStatusRefused(zh);
   }
   if (device.status === 'offline') {
-    return s.statusOffline;
+    return Texts.devicesStatusOffline(zh);
   }
   if (device.isOnline && device.path === 'public') {
-    return s.statusTryingDirect;
+    return Texts.devicesStatusTryingDirect(zh);
   }
   if (device.isOnline) {
-    let kind: string = s.isEn ? 'Online' : '在线';
+    let kind: string = !zh ? 'Online' : '在线';
     if (device.path === 'direct') {
-      kind = s.statusDirect;
+      kind = Texts.devicesStatusDirect(zh);
     } else if (device.path === 'relay') {
-      kind = s.statusRelay;
+      kind = Texts.devicesStatusRelay(zh);
     }
     if (device.rttMs > 0) {
       return `${kind} · ${device.rttMs} ms`;
     }
     return kind;
   }
-  return s.statusOffline;
+  return Texts.devicesStatusOffline(zh);
 }
 
 const EMPTY_DEVICE: DeviceItem = new DeviceItem({
@@ -145,6 +146,7 @@ const EMPTY_DEVICE: DeviceItem = new DeviceItem({
   path: 'direct',
   onLan: false,
   remembered: false,
+  unlockSettings: false,
   hasSelfHostedRelay: false,
   ask: 'none',
   error: '',
@@ -244,11 +246,6 @@ struct InlineRenameField {
     return getRcPalette(this.env.isDark);
   }
 
-  @Computed
-  get strings(): RcStrings {
-    return stringsFor(this.env.effectiveLang);
-  }
-
   aboutToAppear(): void {
     this.hadFocus = false;
     this.committed = false;
@@ -339,7 +336,7 @@ struct InlineRenameField {
       .height(26)
       .borderRadius(13)
       .backgroundColor(this.palette.bgField)
-      .accessibilityText(this.strings.isEn ? 'Cancel rename' : '取消重命名')
+      .accessibilityText(!this.env.isChinese ? 'Cancel rename' : '取消重命名')
       .scale({
         x: this.cancelPressed ? 0.88 : 1.0,
         y: this.cancelPressed ? 0.88 : 1.0,
@@ -495,11 +492,6 @@ struct DeviceRow {
   }
 
   @Computed
-  get strings(): RcStrings {
-    return stringsFor(this.env.effectiveLang);
-  }
-
-  @Computed
   get isAskIn(): boolean {
     return this.device.ask === 'in';
   }
@@ -627,7 +619,7 @@ struct DeviceRow {
                   dotSize: 7,
                 })
               }
-              Text(resolveStatusText(this.device, this.strings))
+              Text(resolveStatusText(this.device, this.env.isChinese))
                 .fontSize(12.5)
                 .fontColor(resolveStatusTextColor(this.device, this.palette))
                 .maxLines(this.device.status === 'refused' && this.device.error.length > 0 ? 2 : 1)
@@ -644,27 +636,27 @@ struct DeviceRow {
             Row({ space: 6 }) {
               if (this.isAskIn) {
                 LiquidRowPillButton({
-                  text: this.strings.btnRefuse,
+                  text: Texts.devicesRememberDecline(this.env.isChinese),
                   primary: false,
                   onAction: () => this.onRefuse(this.device.id),
                   onHaptic: () => this.onHaptic(),
                 })
                 LiquidRowPillButton({
-                  text: this.strings.btnAgree,
+                  text: Texts.devicesRememberAccept(this.env.isChinese),
                   primary: true,
                   onAction: () => this.onAgree(this.device.id),
                   onHaptic: () => this.onHaptic(),
                 })
               } else if (this.device.ask === 'out') {
                 LiquidRowPillButton({
-                  text: this.strings.cancel,
+                  text: Texts.commonCancel(this.env.isChinese),
                   primary: false,
                   onAction: () => this.onCancelAsk(this.device.id),
                   onHaptic: () => this.onHaptic(),
                 })
               } else if (this.isUnreachOrRefused) {
                 IconRowPillButton({
-                  text: this.strings.retry,
+                  text: Texts.commonRetry(this.env.isChinese),
                   symbol: RcSymbols.REFRESH,
                   onAction: () => this.onRetry(this.device.id),
                   onHaptic: () => this.onHaptic(),
@@ -673,7 +665,7 @@ struct DeviceRow {
               } else {
                 if (!this.device.remembered && this.device.isOnline) {
                   LiquidRowPillButton({
-                    text: this.strings.btnRemember,
+                    text: Texts.devicesRememberTrust(this.env.isChinese),
                     primary: false,
                     onAction: () => this.onRemember(this.device.id),
                     onHaptic: () => this.onHaptic(),
@@ -828,10 +820,10 @@ struct DeviceRow {
       Column() {
         if (this.canSendContent) {
           Row({ space: 6 }) {
-            this.buildSendTile('send_file', RcSymbols.FILE, this.strings.fileSend, () => {
+            this.buildSendTile('send_file', RcSymbols.FILE, Texts.sessionCcFiles(this.env.isChinese), () => {
               this.onSendFiles(this.device);
             })
-            this.buildSendTile('send_text', RcSymbols.CLIPBOARD, this.strings.textTile, () => {
+            this.buildSendTile('send_text', RcSymbols.CLIPBOARD, Texts.filesTextTile(this.env.isChinese), () => {
               this.onSendText(this.device);
             })
           }
@@ -844,7 +836,7 @@ struct DeviceRow {
           .padding({ top: 4, bottom: 4 })
         }
 
-        this.buildPopoverMenuItem('rename', SYMBOL_EDIT, this.strings.menuRename, false, () => {
+        this.buildPopoverMenuItem('rename', SYMBOL_EDIT, Texts.devicesActionRename(this.env.isChinese), false, () => {
           this.onStartRename(this.device);
         })
 
@@ -852,7 +844,7 @@ struct DeviceRow {
           this.buildPopoverMenuItem(
             'remember',
             RcSymbols.CHECK,
-            this.strings.isEn ? 'Remember Computer' : '记住这台电脑',
+            !this.env.isChinese ? 'Remember Computer' : '记住这台电脑',
             false,
             () => {
               this.onRemember(this.device.id);
@@ -864,7 +856,7 @@ struct DeviceRow {
           this.buildPopoverMenuItem(
             'cancel_ask',
             RcSymbols.CLOSE,
-            this.strings.isEn ? 'Cancel Request' : '取消记住请求',
+            !this.env.isChinese ? 'Cancel Request' : '取消记住请求',
             false,
             () => {
               this.onCancelAsk(this.device.id);
@@ -873,7 +865,7 @@ struct DeviceRow {
         }
 
         if (this.canRecheck) {
-          this.buildPopoverMenuItem('recheck', RcSymbols.REFRESH, this.strings.menuRecheck, false, () => {
+          this.buildPopoverMenuItem('recheck', RcSymbols.REFRESH, Texts.devicesActionRecheck(this.env.isChinese), false, () => {
             this.onRetry(this.device.id);
           })
         }
@@ -888,7 +880,7 @@ struct DeviceRow {
           this.buildPopoverMenuItem(
             'forget',
             SYMBOL_TRASH,
-            this.device.remembered ? this.strings.menuForget : this.strings.menuRemove,
+            this.device.remembered ? Texts.devicesActionForget(this.env.isChinese) : Texts.devicesActionRemove(this.env.isChinese),
             true,
             () => {
               this.onForget(this.device.id);
@@ -949,7 +941,7 @@ struct DeviceRow {
     .borderRadius(RcRadii.pill)
     .backgroundColor(this.morePressed || this.menuOpen ? this.palette.bgField : '#00000000')
     .responseRegion({ x: -6, y: -6, width: 44, height: 44 })
-    .accessibilityText(this.strings.isEn ? 'Device actions' : '设备操作')
+    .accessibilityText(!this.env.isChinese ? 'Device actions' : '设备操作')
     .scale({
       x: this.morePressed ? SCALE_PRESS_BUTTON : 1.0,
       y: this.morePressed ? SCALE_PRESS_BUTTON : 1.0,
@@ -1090,11 +1082,6 @@ export struct DevicesScreen {
   }
 
   @Computed
-  get strings(): RcStrings {
-    return stringsFor(this.env.effectiveLang);
-  }
-
-  @Computed
   get isWide(): boolean {
     return this.env.windowWidthVp >= 600;
   }
@@ -1145,8 +1132,7 @@ export struct DevicesScreen {
 
   @Computed
   get hasFileDelivery(): boolean {
-    return this.store.receivedTexts.length > 0 ||
-      this.store.fileTransfers.length > 0 ||
+    return this.store.fileRows.length > 0 ||
       this.store.lastReceivedFile !== null;
   }
 
@@ -1182,20 +1168,20 @@ export struct DevicesScreen {
         if (text !== undefined && text !== null && text.trim().length > 0) {
           this.pasteInput = text.trim();
         } else {
-          this.store.showToast(this.strings.pasteEmptyError);
+          this.store.showToast(Texts.devicesPasteEmptyError(this.env.isChinese));
         }
       }).catch(() => {
-        this.store.showToast(this.strings.pasteEmptyError);
+        this.store.showToast(Texts.devicesPasteEmptyError(this.env.isChinese));
       });
     } catch {
-      this.store.showToast(this.strings.pasteEmptyError);
+      this.store.showToast(Texts.devicesPasteEmptyError(this.env.isChinese));
     }
   }
 
   private submitPasteCode(): void {
     const trimmed = this.pasteInput.trim();
     if (trimmed.length === 0) {
-      this.store.showToast(this.strings.pasteEmptyError);
+      this.store.showToast(Texts.devicesPasteEmptyError(this.env.isChinese));
       return;
     }
     this.store.pasteCode(trimmed);
@@ -1241,7 +1227,7 @@ export struct DevicesScreen {
 
   private handleSendFiles(device: DeviceItem): void {
     if (!device.isOnline) {
-      this.store.showToast(this.strings.fileTargetUnavailable(device.status));
+      this.store.showToast(fileTargetUnavailable(this.env.isChinese, device.status));
       return;
     }
     this.store.pickAndSendFiles(device.id);
@@ -1249,7 +1235,7 @@ export struct DevicesScreen {
 
   private handleSendText(device: DeviceItem): void {
     if (!device.isOnline) {
-      this.store.showToast(this.strings.fileTargetUnavailable(device.status));
+      this.store.showToast(fileTargetUnavailable(this.env.isChinese, device.status));
       return;
     }
     this.store.openSendTextDialog(device);
@@ -1285,7 +1271,7 @@ export struct DevicesScreen {
       onRemember: (id: string) => this.store.rememberDevice(id),
       onRetry: (id: string) => {
         this.store.retryDevice(id);
-        this.store.showToast(this.strings.toastRechecking);
+        this.store.showToast(Texts.toastToastRechecking(this.env.isChinese));
       },
       onForget: (id: string) => this.store.forgetDevice(id),
       onStartRename: (d: DeviceItem) => this.startRename(d),
@@ -1320,7 +1306,7 @@ export struct DevicesScreen {
 
         Row({ space: 8 }) {
           DevicesAddButton({
-            accessibilityLabel: this.strings.addComputerDesc,
+            accessibilityLabel: Texts.devicesAddComputerDesc(this.env.isChinese),
             onAction: () => {
               this.openAddSheet();
             },
@@ -1332,7 +1318,7 @@ export struct DevicesScreen {
 
           LiquidNavCircleButton({
             btnSize: 36,
-            accessibilityLabel: this.strings.settings,
+            accessibilityLabel: Texts.commonSettings(this.env.isChinese),
             onAction: () => {
               this.onOpenSettings();
             },
@@ -1383,10 +1369,10 @@ export struct DevicesScreen {
       Stack({ alignContent: Alignment.Bottom }) {
         Column() {
           LiquidGlassSheetContent({
-            title: this.strings.addSheetTitle,
+            title: Texts.devicesAddSheetTitle(this.env.isChinese),
             darkOverlay: false,
             backdrop: this.sheetBackdrop,
-            closeAccessibilityText: this.strings.close,
+            closeAccessibilityText: Texts.commonClose(this.env.isChinese),
             onDismiss: () => {
               this.closeAddSheet();
             },
@@ -1420,13 +1406,13 @@ export struct DevicesScreen {
               })
 
               Column({ space: 2 }) {
-                Text(this.strings.scanHeroTitle)
+                Text(Texts.devicesScanHeroTitle(this.env.isChinese))
                   .fontSize(15.5)
                   .fontWeight(FontWeight.Bold)
                   .fontColor(this.palette.label)
                   .letterSpacing(-0.15)
                   .maxLines(1)
-                Text(this.strings.scanHeroSubtitle)
+                Text(Texts.devicesScanHeroSubtitle(this.env.isChinese))
                   .fontSize(12)
                   .fontColor(this.palette.label2)
                   .lineHeight(16)
@@ -1483,7 +1469,7 @@ export struct DevicesScreen {
             // Or paste divider
             Row({ space: 10 }) {
               Column().height(0.5).backgroundColor(this.palette.separator).layoutWeight(1)
-              Text(this.strings.addSheetOr)
+              Text(Texts.devicesAddSheetOr(this.env.isChinese))
                 .fontSize(12)
                 .fontColor(this.palette.label3)
                 .maxLines(1)
@@ -1495,7 +1481,7 @@ export struct DevicesScreen {
 
             TextInput({
               text: this.pasteInput,
-              placeholder: this.strings.pastePlaceholder,
+              placeholder: Texts.devicesPastePlaceholder(this.env.isChinese),
             })
               .fontSize(13.5)
               .fontFamily('monospace')
@@ -1532,7 +1518,7 @@ export struct DevicesScreen {
                   breathing: false,
                   dotSize: 7,
                 })
-                Text(this.strings.localizeNativeMessage(this.store.pasteFeedback.message))
+                Text(localizeNativeMessage(this.env.isChinese, this.store.pasteFeedback.message))
                   .fontSize(13)
                   .fontColor(this.store.pasteFeedback.ok ? this.palette.greenText : this.palette.redText)
                   .lineHeight(18)
@@ -1568,7 +1554,7 @@ export struct DevicesScreen {
                       this.onHaptic();
                       this.readClipboardToPasteInput();
                     } else {
-                      this.store.showToast(this.strings.pasteEmptyError);
+                      this.store.showToast(Texts.devicesPasteEmptyError(this.env.isChinese));
                     }
                   })
               }
@@ -1576,7 +1562,7 @@ export struct DevicesScreen {
 
               Column() {
                 LiquidSheetButton({
-                  text: this.strings.btnAdd,
+                  text: Texts.devicesBtnAdd(this.env.isChinese),
                   primary: true,
                   isEnabled: this.pasteInput.trim().length > 0,
                   busy: this.store.pasteBusy,
@@ -1620,10 +1606,10 @@ export struct DevicesScreen {
       Stack({ alignContent: Alignment.Bottom }) {
         Column() {
           LiquidGlassSheetContent({
-            title: this.strings.isEn ? 'Touch & Control Guide' : '触控与操作指南',
+            title: !this.env.isChinese ? 'Touch & Control Guide' : '触控与操作指南',
             darkOverlay: false,
             backdrop: this.sheetBackdrop,
-            closeAccessibilityText: this.strings.close,
+            closeAccessibilityText: Texts.commonClose(this.env.isChinese),
             onDismiss: () => {
               this.onDismissOnboarding();
             },
@@ -1636,7 +1622,7 @@ export struct DevicesScreen {
               onReplayTutorials: () => {
                 const ctx = this.getUIContext().getHostContext() as common.Context | undefined;
                 OnboardingStore.resetAll(ctx);
-                this.store.showToast(this.strings.isEn ? 'Tutorials reset' : '已重置新手引导');
+                this.store.showToast(!this.env.isChinese ? 'Tutorials reset' : '已重置新手引导');
               },
               onHaptic: () => this.onHaptic(),
             })
@@ -1667,8 +1653,7 @@ export struct DevicesScreen {
             if (this.hasFileDelivery) {
               FilePendingRows({
                 devices: this.store.devices,
-                fileTransfers: this.store.fileTransfers,
-                receivedTexts: this.store.receivedTexts,
+                rows: this.store.fileRows,
                 lastReceivedFile: this.store.lastReceivedFile,
                 darkOverlay: false,
                 onPreviewText: (item: ReceivedTextItem) => {
@@ -1679,7 +1664,7 @@ export struct DevicesScreen {
                     this.openExternalLink(item);
                   } else {
                     if (this.store.copyReceivedText(item)) {
-                      this.store.showToast(this.strings.copiedTick);
+                      this.store.showToast(Texts.settingsCopiedTick(this.env.isChinese));
                     }
                   }
                 },
@@ -1701,6 +1686,7 @@ export struct DevicesScreen {
                 onOpenFile: (file: ReceivedFileItem) => {
                   this.onOpenFile(file);
                 },
+                onOpenDir: () => this.store.openReceiveFolder(),
                 onDismissLastFile: () => {
                   this.store.dismissLastReceivedFile();
                 },
@@ -1712,7 +1698,7 @@ export struct DevicesScreen {
               LiquidGlassGroup({ cornerRadius: RcRadii.card }) {
                 Row({ space: 10 }) {
                   StatusDot({ color: this.palette.red, breathing: false, dotSize: 8 })
-                  Text(this.strings.initFailedPrefix + this.store.initError)
+                  Text(Texts.devicesInitFailedPrefix(this.env.isChinese) + this.store.initError)
                     .fontSize(13.5)
                     .fontColor(this.palette.redText)
                     .lineHeight(19)
@@ -1728,8 +1714,8 @@ export struct DevicesScreen {
             if (this.activeDevices.length > 0) {
               Column({ space: 7 }) {
                 SectionHeader({
-                  title: this.strings.availableComputers,
-                  trailingText: this.strings.countDevices(this.activeDevices.length),
+                  title: Texts.devicesDiscoveredSection(this.env.isChinese),
+                  trailingText: Texts.devicesDeviceCount(this.env.isChinese, String(this.activeDevices.length)),
                   darkOverlay: false,
                 })
 
@@ -1781,15 +1767,15 @@ export struct DevicesScreen {
             } else if (this.store.devices.length === 0 && this.store.initError === null) {
               Column({ space: 7 }) {
                 SectionHeader({
-                  title: this.strings.availableComputers,
-                  trailingText: this.strings.countDevices(0),
+                  title: Texts.devicesDiscoveredSection(this.env.isChinese),
+                  trailingText: Texts.devicesDeviceCount(this.env.isChinese, String(0)),
                   darkOverlay: false,
                 })
 
                 LiquidGlassGroup({ cornerRadius: RcRadii.card }) {
                   Row({ space: 10 }) {
                     StatusDot({ color: this.palette.label2, breathing: true, dotSize: 7 })
-                    Text(this.strings.scanningLanEmpty)
+                    Text(Texts.devicesScanningLanEmpty(this.env.isChinese))
                       .fontSize(13.5)
                       .fontColor(this.palette.label2)
                   }
@@ -1806,8 +1792,8 @@ export struct DevicesScreen {
             if (this.offlineDevices.length > 0) {
               Column({ space: 7 }) {
                 SectionHeader({
-                  title: this.strings.offlineComputers,
-                  trailingText: this.strings.countDevices(this.offlineDevices.length),
+                  title: Texts.devicesOfflineSection(this.env.isChinese),
+                  trailingText: Texts.devicesDeviceCount(this.env.isChinese, String(this.offlineDevices.length)),
                   darkOverlay: false,
                 })
 
@@ -1859,7 +1845,7 @@ export struct DevicesScreen {
             }
 
             // Footnote
-            Text(this.strings.homeFootnote)
+            Text(Texts.devicesHomeFootnote(this.env.isChinese))
               .fontSize(12)
               .fontColor(this.palette.label3)
               .lineHeight(17)
@@ -1925,7 +1911,7 @@ export struct DevicesScreen {
         darkOverlay: false,
         onCopy: (item: ReceivedTextItem) => {
           if (this.store.copyReceivedText(item)) {
-            this.store.showToast(this.strings.copiedTick);
+            this.store.showToast(Texts.settingsCopiedTick(this.env.isChinese));
           }
         },
         onOpenLink: (item: ReceivedTextItem) => {
