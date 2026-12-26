@@ -101,19 +101,12 @@ impl Selection {
     }
 
     pub(crate) fn is_selected(&self, id: &str) -> bool {
-        let s = self.0.lock().unwrap();
-        s.wanted_id.as_deref() == Some(id)
-            || s.list.get(s.current).is_some_and(|m| m.id == id)
+        self.0.lock().unwrap().is_selected_id(id)
     }
 
     pub fn clear_selected_if_unpinned(&self, id: &str) -> bool {
         let mut s = self.0.lock().unwrap();
-        if s.pinned || s.detached {
-            return false;
-        }
-        let selected = s.wanted_id.as_deref() == Some(id)
-            || s.list.get(s.current).is_some_and(|m| m.id == id);
-        if !selected {
+        if s.pinned || s.detached || !s.is_selected_id(id) {
             return false;
         }
         s.cancel_submission();
@@ -386,20 +379,21 @@ fn enumerate() -> Result<Vec<MonitorDesc>> {
 }
 
 fn enumerate_with(vdisp: Option<&VirtualDisplayManager>) -> Result<Vec<MonitorDesc>> {
-    let vdisplays = vdisp.map(|m| m.list()).unwrap_or_default();
+    let (vdisplays, closing_ids) = vdisp.map(|m| m.snapshot_for_enumeration()).unwrap_or_default();
     enumerate_snapshot_with(
         macsys::try_active_displays(),
-        || online_displays().map(|ids| !ids.is_empty()),
+        || online_displays().map(|ids| ids.into_iter().any(|id| !closing_ids.contains(&id))),
         asleep,
         describe,
         &vdisplays,
+        &closing_ids,
     )
 }
 
 fn enumerate_snapshot(ids: Result<Vec<CGDirectDisplayID>>, online: impl FnOnce() -> Result<bool>,
     sleeping: impl FnMut(CGDirectDisplayID) -> bool, mut describe: impl FnMut(CGDirectDisplayID) -> MonitorDesc,
 ) -> Result<Vec<MonitorDesc>> {
-    enumerate_snapshot_with(ids, online, sleeping, |d, _| describe(d), &[])
+    enumerate_snapshot_with(ids, online, sleeping, |d, _| describe(d), &[], &[])
 }
 
 fn enumerate_snapshot_with(
@@ -408,8 +402,10 @@ fn enumerate_snapshot_with(
     mut sleeping: impl FnMut(CGDirectDisplayID) -> bool,
     mut describe: impl FnMut(CGDirectDisplayID, bool) -> MonitorDesc,
     vdisplays: &[crate::vdisplay::VirtualDisplayInfo],
+    closing_ids: &[CGDirectDisplayID],
 ) -> Result<Vec<MonitorDesc>> {
-    let ids = ids.context(DisplayQueryFailed)?;
+    let mut ids = ids.context(DisplayQueryFailed)?;
+    ids.retain(|id| !closing_ids.contains(id));
     if ids.is_empty() {
         return if online().context(DisplayQueryFailed)? { Err(DisplayPending.into()) } else { Ok(Vec::new()) };
     }
@@ -465,7 +461,7 @@ fn disambiguate(list: &mut [MonitorDesc]) {
 
 fn choose(list: &[MonitorDesc], wanted: Option<&str>, source: Option<&str>) -> Option<usize> {
     let Some(wanted) = wanted else {
-        return list.iter().position(|m| m.primary).or_else(|| (!list.is_empty()).then_some(0));
+        return list.iter().enumerate().min_by_key(|(_, m)| (m.is_virtual, !m.primary)).map(|(i, _)| i);
     };
     // A twin arriving/leaving changes only the suffix. Require BOTH the
     // stable identity and its witnessed CG source, never just the base id.
@@ -475,7 +471,9 @@ fn choose(list: &[MonitorDesc], wanted: Option<&str>, source: Option<&str>) -> O
             return false;
         }
         let id = m.id.rsplit_once("-cg-").map_or(m.id.as_str(), |(id, _)| id);
-        m.id == wanted || m.name == wanted || ((source.is_some() || tag.is_some()) && id == base)
+        m.id.eq_ignore_ascii_case(wanted)
+            || m.name == wanted
+            || ((source.is_some() || tag.is_some()) && id.eq_ignore_ascii_case(base))
     });
     let (i, _) = matches.next()?;
     matches.next().is_none().then_some(i)
@@ -522,6 +520,11 @@ pub(crate) struct Source {
 }
 
 impl State {
+    fn is_selected_id(&self, id: &str) -> bool {
+        self.wanted_id.as_deref().is_some_and(|w| w.eq_ignore_ascii_case(id))
+            || self.list.get(self.current).is_some_and(|m| m.id.eq_ignore_ascii_case(id))
+    }
+
     // Some selection writers do not receive the output fence. Retire precisely the
     // in-flight generation so the pacer also rejects it, not just the ready state.
     fn cancel_submission(&mut self) {
@@ -1085,6 +1088,7 @@ mod tests {
                 }
             },
             &vdisplays,
+            &[],
         )
         .unwrap();
 
@@ -1165,8 +1169,9 @@ mod tests {
         let sel = Selection::default();
         assert!(!sel.is_pinned());
         assert!(!sel.is_detached());
-        set_wanted_id(&sel, Some("vd-1".into()), false);
+        set_wanted_id(&sel, Some("VD-1".into()), false);
         let rev_before = sel.0.lock().unwrap().revision;
+        assert!(sel.is_selected("vd-1"));
         assert!(!sel.clear_selected_if_unpinned("vd-other"));
         assert!(sel.clear_selected_if_unpinned("vd-1"));
         {
@@ -1200,6 +1205,48 @@ mod tests {
         assert!(!sh.monitors.is_pinned());
         assert!(sh.monitors.clear_selected_if_unpinned("vd-1"));
         assert_eq!(sh.monitors.0.lock().unwrap().wanted_id, None);
+    }
+
+    #[test]
+    fn closing_virtual_display_is_excluded_from_enumeration() {
+        let list = enumerate_snapshot_with(
+            Ok(vec![100, 200]),
+            || unreachable!(),
+            |_| false,
+            |d, _| {
+                assert_eq!(d, 100, "closing virtual display must not be described as a phantom physical monitor");
+                monitor("mac-builtin-1", "100")
+            },
+            &[],
+            &[200],
+        )
+        .unwrap();
+        assert_eq!(list.len(), 1);
+
+        // When the sole active display is a closing virtual display and no other
+        // display is online, enumeration resolves to an empty list rather than DisplayPending.
+        let empty = enumerate_snapshot_with(
+            Ok(vec![200]),
+            || Ok(false),
+            |_| false,
+            |_, _| unreachable!(),
+            &[],
+            &[200],
+        )
+        .unwrap();
+        assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn choose_prefers_physical_display_over_primary_virtual_display() {
+        let mut virt = monitor("vd-1", "200");
+        virt.is_virtual = true;
+        virt.primary = true;
+        let phys = monitor("mac-builtin-1", "100");
+        assert_eq!(choose(std::slice::from_ref(&virt), None, None), Some(0));
+        let both = [virt, phys];
+        assert_eq!(choose(&both, None, None), Some(1));
+        assert_eq!(choose(&both, Some("VD-1"), None), Some(0));
     }
 }
 
