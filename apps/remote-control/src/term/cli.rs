@@ -192,21 +192,16 @@ pub fn exec_with_opts(device: &str, command: &str, opts: ExecCliOpts) -> Result<
             tr_conn.write_frame(SCRIPT_END, &[]).await?;
         }
 
-        // Forward piped stdin only when stdin wasn't already consumed as the script body.
-        let forward_stdin = !opts.stdin_script && !opts.detach && !std::io::stdin().is_terminal();
-        if !forward_stdin {
-            tr_conn.write_frame(INPUT_END, &[]).await?;
-            tr_conn.finish_send().await;
-        } else {
-            // Read piped stdin up front in bounded chunks on a helper thread and send before/during execution.
+        // INPUT_END closes the child's stdin. Keep the transport open until EXIT so
+        // a later TCP disconnect can still cancel this command through the local proxy.
+        if !opts.stdin_script && !opts.detach && !std::io::stdin().is_terminal() {
             let mut stdin_buf = Vec::new();
             let _ = std::io::stdin().lock().read_to_end(&mut stdin_buf);
             for chunk in stdin_buf.chunks(CHUNK) {
                 tr_conn.write_frame(INPUT, chunk).await?;
             }
-            tr_conn.write_frame(INPUT_END, &[]).await?;
-            tr_conn.finish_send().await;
         }
+        tr_conn.write_frame(INPUT_END, &[]).await?;
 
         let buffered = opts.json || opts.max_output > 0;
         let mut out_buf: Vec<u8> = Vec::new();
