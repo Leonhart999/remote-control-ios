@@ -261,6 +261,44 @@ impl Drop for AudioHost {
 /// Bounded queue depth for lossless PCM24 frames (~160 ms at 10 ms/frame).
 const LOSSLESS_QUEUE_CAP: usize = 16;
 
+#[derive(Default)]
+struct LosslessWriter {
+    tx: Option<tokio::sync::mpsc::Sender<Vec<u8>>>,
+    task: Option<tokio::task::AbortHandle>,
+}
+
+impl LosslessWriter {
+    fn is_live(&self) -> bool {
+        self.tx.as_ref().is_some_and(|tx| !tx.is_closed())
+            && self.task.as_ref().is_some_and(|task| !task.is_finished())
+    }
+
+    fn install(&mut self, tx: tokio::sync::mpsc::Sender<Vec<u8>>, task: tokio::task::AbortHandle) {
+        self.close();
+        self.tx = Some(tx);
+        self.task = Some(task);
+    }
+
+    fn try_send(&self, wire: Vec<u8>) {
+        if let Some(tx) = &self.tx {
+            let _ = tx.try_send(wire);
+        }
+    }
+
+    fn close(&mut self) {
+        self.tx = None;
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}
+
+impl Drop for LosslessWriter {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
 struct AudioSender {
     conn: Connection,
     rt: tokio::runtime::Handle,
@@ -268,7 +306,7 @@ struct AudioSender {
     red_level: Arc<AtomicU8>,
     red_enc: RedEncoder,
     started_at: Instant,
-    lossless_tx: Option<tokio::sync::mpsc::Sender<Vec<u8>>>,
+    lossless: LosslessWriter,
     /// Monotonic connection-wide sequence number, surviving `audio-agent` restarts.
     tx_seq: u16,
 }
@@ -286,14 +324,13 @@ impl AudioSender {
             red_level,
             red_enc: RedEncoder::new(),
             started_at: Instant::now(),
-            lossless_tx: None,
+            lossless: LosslessWriter::default(),
             tx_seq: 0,
         }
     }
 
     fn close_stream(&mut self) {
-        // Dropping the sender causes the async writer task to finish the QUIC stream and exit.
-        self.lossless_tx = None;
+        self.lossless.close();
     }
 
     fn send(&mut self, codec: u8, _seq: u16, ch: u8, rate: u32, payload: &[u8]) {
@@ -327,10 +364,10 @@ impl AudioSender {
             wire.extend_from_slice(&rate.to_be_bytes());
             wire.extend_from_slice(payload);
 
-            if self.lossless_tx.as_ref().is_none_or(|tx| tx.is_closed()) {
+            if !self.lossless.is_live() {
                 let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(LOSSLESS_QUEUE_CAP);
                 let conn = self.conn.clone();
-                self.rt.spawn(async move {
+                let handle = self.rt.spawn(async move {
                     let mut stream: Option<SendStream> = None;
                     while let Some(buf) = rx.recv().await {
                         let res: Result<SendStream> = async {
@@ -356,11 +393,9 @@ impl AudioSender {
                         let _ = s.finish();
                     }
                 });
-                self.lossless_tx = Some(tx);
+                self.lossless.install(tx, handle.abort_handle());
             }
-            if let Some(tx) = &self.lossless_tx {
-                let _ = tx.try_send(wire);
-            }
+            self.lossless.try_send(wire);
         }
     }
 }
@@ -600,5 +635,29 @@ mod tests {
         assert_eq!(red.len(), 9);
         assert_eq!(red[0], CMD_RED_LEVEL);
         assert_eq!(red[1], 2);
+    }
+
+    #[tokio::test]
+    async fn lossless_writer_close_and_drop_abort_stalled_task() {
+        let mut writer = LosslessWriter::default();
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(LOSSLESS_QUEUE_CAP);
+        let handle = tokio::spawn(async move {
+            let _first = rx.recv().await;
+            std::future::pending::<()>().await;
+        });
+        writer.install(tx, handle.abort_handle());
+        assert!(writer.is_live());
+        writer.try_send(vec![1, 2, 3]);
+        tokio::task::yield_now().await;
+
+        writer.close();
+        assert!(!writer.is_live());
+        assert!(handle.await.unwrap_err().is_cancelled());
+
+        let (tx2, _rx2) = tokio::sync::mpsc::channel::<Vec<u8>>(LOSSLESS_QUEUE_CAP);
+        let handle2 = tokio::spawn(std::future::pending::<()>());
+        writer.install(tx2, handle2.abort_handle());
+        drop(writer);
+        assert!(handle2.await.unwrap_err().is_cancelled());
     }
 }
