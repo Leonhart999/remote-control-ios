@@ -1,0 +1,16 @@
+[package]
+name = "rc-mobile-ffi"
+description = "Unified 14-entry / 5-callback C ABI shell over rc-mobile for Android, iOS, and HarmonyOS"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+rc-mobile = { path = "../rc-mobile" }
+rc-proto = { path = "../rc-proto" }
+rc-viewer = { path = "../rc-viewer" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

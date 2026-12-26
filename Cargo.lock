@@ -4805,14 +4805,13 @@ name = "rc-android"
 version = "1.5.0"
 dependencies = [
  "android_logger",
- "anyhow",
  "iroh",
  "jni 0.21.1",
  "libc",
  "log",
  "rc-mobile",
+ "rc-mobile-ffi",
  "rc-proto",
- "rc-viewer",
  "serde_json",
  "tracing",
 ]
@@ -4854,12 +4853,8 @@ dependencies = [
 name = "rc-ios"
 version = "1.5.0"
 dependencies = [
- "anyhow",
  "libc",
- "rc-mobile",
- "rc-proto",
- "rc-viewer",
- "serde_json",
+ "rc-mobile-ffi",
  "tracing",
 ]
 
@@ -4887,6 +4882,17 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+]
+
+[[package]]
+name = "rc-mobile-ffi"
+version = "1.5.0"
+dependencies = [
+ "rc-mobile",
+ "rc-proto",
+ "rc-viewer",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -4924,12 +4930,7 @@ dependencies = [
 name = "rc-ohos"
 version = "1.5.0"
 dependencies = [
- "anyhow",
- "libc",
- "rc-mobile",
- "rc-proto",
- "rc-viewer",
- "serde_json",
+ "rc-mobile-ffi",
  "tracing",
 ]
 
