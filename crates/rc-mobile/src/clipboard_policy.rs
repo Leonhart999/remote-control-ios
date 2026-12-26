@@ -84,6 +84,23 @@ impl ClipboardHistory {
     pub fn should_stage_remote(&self, fingerprint: u64, sync_enabled: bool) -> bool {
         sync_enabled && self.last_applied != Some(fingerprint)
     }
+
+    /// Commits a locally accepted offer and clears stale remote history so A→B→A is not suppressed.
+    pub fn record_sent(&mut self, fingerprint: u64) {
+        self.last_sent = Some(fingerprint);
+        self.last_applied = None;
+    }
+
+    /// Commits a platform-applied remote item and clears stale local history so A→B→A is not suppressed.
+    pub fn record_applied(&mut self, fingerprint: u64) {
+        self.last_applied = Some(fingerprint);
+        self.last_sent = None;
+    }
+
+    pub fn reset(&mut self) {
+        self.last_sent = None;
+        self.last_applied = None;
+    }
 }
 
 #[cfg(test)]
@@ -163,5 +180,36 @@ mod tests {
         assert!(!history.should_stage_remote(b, false));
         assert!(!ClipboardHistory::default().should_offer(a, false, false));
         assert!(history.should_offer(b, false, true));
+    }
+
+    #[test]
+    fn round_trip_a_b_a_and_rejected_send_do_not_suppress_valid_updates() {
+        let limits = ClipboardLimits::ANDROID_HARMONY;
+        let a = limits.fingerprint(FORMAT_TEXT, b"alpha").unwrap();
+        let b = limits.fingerprint(FORMAT_TEXT, b"beta").unwrap();
+
+        // Local A -> Remote B -> Local A must not be suppressed.
+        let mut h = ClipboardHistory::default();
+        assert!(h.should_offer(a, true, false));
+        h.record_sent(a);
+        assert!(!h.should_offer(a, true, false));
+        assert!(h.should_stage_remote(b, true));
+        h.record_applied(b);
+        assert!(h.should_offer(a, true, false));
+        h.record_sent(a);
+
+        // Remote A -> Local B -> Remote A must not be suppressed.
+        h.reset();
+        h.record_applied(a);
+        assert!(!h.should_stage_remote(a, true));
+        assert!(h.should_offer(b, true, false));
+        h.record_sent(b);
+        assert!(h.should_stage_remote(a, true));
+
+        // Locally rejected send does not call record_sent, so retry auto-offer still passes.
+        h.reset();
+        assert!(h.should_offer(a, true, false));
+        // Simulate queue rejection: no record_sent(a).
+        assert!(h.should_offer(a, true, false));
     }
 }

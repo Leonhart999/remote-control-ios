@@ -1,6 +1,6 @@
-//! Lightweight read-only network diagnostics for the Android controller.
+//! Lightweight read-only network diagnostics for mobile controllers.
 //!
-//! Combines Android's `ConnectivityManager` snapshot (passed as JSON from Kotlin)
+//! Combines the platform's local network snapshot
 //! with iroh's `net_report` (UDP / IPv6 / NAT / captive-portal / relay QAD probes)
 //! and per-relay HTTPS `/ping` fallback probes.
 
@@ -14,9 +14,9 @@ use rc_node::doctor::{
 use rc_proto::i18n::tr_for as tr;
 use serde::{Deserialize, Serialize};
 
-use crate::net_util;
+use crate::{net_util, tunables::{DOCTOR_HIGH_QAD_MS, DOCTOR_SLOW_PUBLIC_HTTPS_MS, DOCTOR_SLOW_UDP_MS, DOCTOR_UDP_HTTPS_RATIO}};
 
-/// Local network snapshot collected by Android's `ConnectivityManager` in Kotlin.
+/// Local network snapshot from the platform bridge (legacy JSON field names).
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct AndroidNetInfo {
     /// `"wifi"`, `"cellular"`, `"ethernet"`, `"other"`, or `"none"`.
@@ -48,8 +48,29 @@ pub struct AndroidNetInfo {
     pub platform: String,
 }
 
-fn is_ios(env: &AndroidNetInfo) -> bool {
-    matches!(env.platform.trim().to_ascii_lowercase().as_str(), "ios" | "ipados")
+/// Native caller and its display label; iPadOS and caller-supplied labels stay intact.
+#[derive(Clone, Copy)]
+pub enum MobilePlatform<'a> {
+    Android,
+    Ios(&'a str),
+    HarmonyOs(&'a str),
+}
+
+impl<'a> MobilePlatform<'a> {
+    pub fn label(self) -> &'a str {
+        match self {
+            Self::Android => "Android",
+            Self::Ios("") => "iOS",
+            Self::HarmonyOs("") => "HarmonyOS",
+            Self::Ios(label) | Self::HarmonyOs(label) => label,
+        }
+    }
+
+    fn ios_advice(self, snapshot: &str) -> bool {
+        // OS hints come from the snapshot when present, independently of the report title.
+        let os = if snapshot.is_empty() { self.label() } else { snapshot }.trim();
+        os.eq_ignore_ascii_case("iOS") || os.eq_ignore_ascii_case("iPadOS")
+    }
 }
 
 fn is_en(env: &AndroidNetInfo) -> bool {
@@ -99,8 +120,8 @@ pub struct DoctorReport {
     pub plain_text: String,
 }
 
-/// Runs network diagnostics for the Android controller.
-pub async fn diagnose(env: AndroidNetInfo, own_relays: Vec<Vec<RelayUrl>>) -> DoctorReport {
+/// Runs network diagnostics for the mobile controller.
+pub async fn diagnose(env: AndroidNetInfo, platform: MobilePlatform<'_>, own_relays: Vec<Vec<RelayUrl>>) -> DoctorReport {
     let started = Instant::now();
     let en = is_en(&env);
 
@@ -109,7 +130,7 @@ pub async fn diagnose(env: AndroidNetInfo, own_relays: Vec<Vec<RelayUrl>>) -> Do
     if !env.has_internet || env.transport == "none" {
         let elapsed_ms = started.elapsed().as_millis().max(1) as u64;
         return build_report(
-            &env,
+            &env, platform,
             None,
             None,
             &[],
@@ -146,7 +167,7 @@ pub async fn diagnose(env: AndroidNetInfo, own_relays: Vec<Vec<RelayUrl>>) -> Do
 
     let elapsed_ms = started.elapsed().as_millis().max(1) as u64;
     build_report(
-        &env,
+        &env, platform,
         relay_diag.dns_anomaly.as_ref(),
         relay_diag.net_report.as_ref(),
         &relay_diag.own_probes,
@@ -159,6 +180,7 @@ pub async fn diagnose(env: AndroidNetInfo, own_relays: Vec<Vec<RelayUrl>>) -> Do
 #[allow(clippy::too_many_arguments)]
 fn build_report(
     env: &AndroidNetInfo,
+    platform: MobilePlatform<'_>,
     dns_anomaly: Option<&DnsAnomaly>,
     net_report: Option<&IrohNetReport>,
     own_probes: &[OwnRelayProbe],
@@ -227,7 +249,7 @@ fn build_report(
             } else {
                 format!("{transport_label} · 代理/VPN")
             },
-            detail: if is_ios(env) {
+            detail: if platform.ios_advice(&env.platform) {
                 if en {
                     format!(
                         "Proxy Fake-IP detected ({host} -> {ip}); VPN may intercept UDP and break hole-punching. Add relay.n0.iroh.link, easytier.cn (and any self-hosted relay host) to DIRECT / Fake-IP skip rules in your proxy app."
@@ -274,7 +296,7 @@ fn build_report(
             } else {
                 format!("{transport_label} · VPN 已开启")
             },
-            detail: if is_ios(env) {
+            detail: if platform.ios_advice(&env.platform) {
                 tr(
                     en,
                     "检测到系统 VPN 正在运行，可能接管 UDP 流量或增加延迟；请在代理 App 中切换为规则模式，并将 relay.n0.iroh.link（及自建中转域名）设为 DIRECT，或临时关闭 VPN",
@@ -316,7 +338,7 @@ fn build_report(
 
     // Short-circuit remaining checks when offline or mid-switch.
     if !env.has_internet || env.transport == "none" {
-        return finalize_report(env, dns_anomaly, net_report, own_probes, pub_summary, checks, elapsed_ms);
+        return finalize_report(env, platform, dns_anomaly, net_report, own_probes, pub_summary, checks, elapsed_ms);
     }
 
     let any_own_ok = own_probes.iter().any(OwnRelayProbe::is_working);
@@ -587,19 +609,19 @@ fn build_report(
                 });
             }
             None => {
-                let high_latency = pub_summary.max_qad_ms.is_some_and(|ms| ms >= 400);
+                let high_latency = pub_summary.max_qad_ms.is_some_and(|ms| ms >= DOCTOR_HIGH_QAD_MS);
                 let detail = if high_latency {
-                    tr(
-                        en,
-                        "IPv4 UDP 可通，但探测节点延迟较高（≥400 ms），未能判定 NAT 类型",
-                        "IPv4 UDP works, but high probe latency (>=400 ms) prevented NAT type detection.",
-                    )
+                    if en {
+                        format!("IPv4 UDP works, but high probe latency (>={DOCTOR_HIGH_QAD_MS} ms) prevented NAT type detection.")
+                    } else {
+                        format!("IPv4 UDP 可通，但探测节点延迟较高（≥{DOCTOR_HIGH_QAD_MS} ms），未能判定 NAT 类型")
+                    }
                 } else {
                     tr(
                         en,
                         "IPv4 UDP 可通，但响应节点数不足，未能判定 NAT 类型",
                         "IPv4 UDP works, but too few probe nodes replied to determine NAT type.",
-                    )
+                    ).into()
                 };
                 checks.push(CheckItem {
                     id: "nat".into(),
@@ -644,7 +666,7 @@ fn build_report(
             continue;
         }
         match (p.https_ms, best_udp) {
-            (Some(h), Some(u)) if !p.is_lan_relay && u >= 200 && u >= h.saturating_mul(3) => {
+            (Some(h), Some(u)) if !p.is_lan_relay && u >= DOCTOR_SLOW_UDP_MS && u >= h.saturating_mul(DOCTOR_UDP_HTTPS_RATIO) => {
                 checks.push(CheckItem {
                     id: format!("relay-own-{idx}"),
                     level: Level::Warn,
@@ -771,7 +793,7 @@ fn build_report(
                     }
                 })
                 .unwrap_or_default();
-            if *h >= 500 {
+            if *h >= DOCTOR_SLOW_PUBLIC_HTTPS_MS {
                 let detail = if vpn_active {
                     if en {
                         format!("Nearest {node}{udp_part}; high latency with VPN active—try bypassing this app in split-tunneling.")
@@ -851,11 +873,12 @@ fn build_report(
         }
     }
 
-    finalize_report(env, dns_anomaly, net_report, own_probes, pub_summary, checks, elapsed_ms)
+    finalize_report(env, platform, dns_anomaly, net_report, own_probes, pub_summary, checks, elapsed_ms)
 }
 
 fn finalize_report(
     env: &AndroidNetInfo,
+    platform: MobilePlatform<'_>,
     dns_anomaly: Option<&DnsAnomaly>,
     net_report: Option<&IrohNetReport>,
     own_probes: &[OwnRelayProbe],
@@ -896,6 +919,7 @@ fn finalize_report(
 
     let plain_text = format_plain_text(
         env,
+        platform,
         dns_anomaly,
         net_report,
         own_probes,
@@ -918,6 +942,7 @@ fn finalize_report(
 #[allow(clippy::too_many_arguments)]
 fn format_plain_text(
     env: &AndroidNetInfo,
+    platform: MobilePlatform<'_>,
     dns_anomaly: Option<&DnsAnomaly>,
     net_report: Option<&IrohNetReport>,
     own_probes: &[OwnRelayProbe],
@@ -927,6 +952,7 @@ fn format_plain_text(
     checks: &[CheckItem],
 ) -> String {
     let en = is_en(env);
+    let platform = platform.label();
     let mut out = String::new();
     let ver = if env.app_version.is_empty() {
         env!("CARGO_PKG_VERSION")
@@ -934,13 +960,13 @@ fn format_plain_text(
         env.app_version.as_str()
     };
     if en {
-        out.push_str(&format!("Remote Control Android Network Report (v{ver})\n"));
+        out.push_str(&format!("Remote Control {platform} Network Report (v{ver})\n"));
     } else {
-        out.push_str(&format!("Remote Control Android 网络检测报告 (v{ver})\n"));
+        out.push_str(&format!("Remote Control {platform} 网络检测报告 (v{ver})\n"));
     }
     if !env.device_model.is_empty() || !env.android_version.is_empty() {
         out.push_str(&format!(
-            "{}: {} · Android {}\n",
+            "{}: {} · {platform} {}\n",
             tr(en, "设备", "Device"),
             env.device_model.trim(),
             env.android_version.trim()
@@ -967,7 +993,7 @@ fn format_plain_text(
         "\n--- Diagnostic Context (contains device, IP & relay info; redact before sharing if needed) ---\n",
     ));
     out.push_str(&format!(
-        "app=Remote Control Android v{ver} (controller; iroh QUIC P2P + optional rc-relay TCP/7843 WebSocket & UDP/7842 QAD)\n"
+        "app=Remote Control {platform} v{ver} (controller; iroh QUIC P2P + optional rc-relay TCP/7843 WebSocket & UDP/7842 QAD)\n"
     ));
     out.push_str(&format!(
         "network=transport:{} has_internet:{} vpn:{} vpn_default_route:{:?} local_v4:[{}] local_v6:[{}]\n",
@@ -1051,6 +1077,45 @@ mod tests {
     }
 
     #[test]
+    fn native_platform_labels_only_the_report_headers() {
+        let mut env = sample_env("none");
+        env.device_model = "Android tablet".into();
+        env.android_version = "26.1".into();
+        for lang in ["zh", "en"] {
+            env.lang = lang.into();
+            for (platform, name) in [
+                (MobilePlatform::Android, "Android"),
+                (MobilePlatform::Ios(""), "iOS"),
+                (MobilePlatform::Ios("iPadOS"), "iPadOS"),
+                (MobilePlatform::HarmonyOs(""), "HarmonyOS"),
+                (MobilePlatform::HarmonyOs("OpenHarmony"), "OpenHarmony"),
+            ] {
+                let report = build_report(&env, platform, None, None, &[], &Default::default(), false, 5);
+                let (title, device) = if lang == "en" { ("Network Report", "Device") } else { ("网络检测报告", "设备") };
+                assert!(report.plain_text.starts_with(&format!("Remote Control {name} {title} (v0.9.5)\n{device}: Android tablet · {name} 26.1\n")));
+                assert!(report.plain_text.contains(&format!("\napp=Remote Control {name} v0.9.5 ")));
+            }
+        }
+    }
+
+    #[test]
+    fn missing_device_line_keeps_the_summary_and_diagnostic_text() {
+        let mut env = sample_env("none");
+        env.lang = "zh".into();
+        env.device_model.clear();
+        env.android_version.clear();
+        let checks = [CheckItem { id: "network".into(), level: Level::Warn, title: "当前网络".into(),
+            value: "正在切换".into(), detail: "Wi-Fi · Android 中继\napp=Remote Control Android 原文".into() }];
+        let text = format_plain_text(&env, MobilePlatform::Ios(""), None, None, &[], &Default::default(),
+            "网络正在切换", 1, &checks);
+        assert!(text.starts_with("Remote Control iOS 网络检测报告 (v0.9.5)\n结论: 网络正在切换"));
+        assert!(!text.contains("\n设备:"));
+        assert!(text.contains("Wi-Fi · Android 中继\napp=Remote Control Android 原文"));
+        assert!(MobilePlatform::HarmonyOs("custom").ios_advice("iPadOS"));
+        assert!(!MobilePlatform::Ios("").ios_advice("Android"));
+    }
+
+    #[test]
     fn wifi_dual_stack_cone_nat_all_ok() {
         let env = sample_env("wifi");
         let mut nr = IrohNetReport::default();
@@ -1069,7 +1134,7 @@ mod tests {
             best_qad: Some(("aps1-1".into(), 175)),
             max_qad_ms: Some(175),
         };
-        let rep = build_report(&env, None, Some(&nr), &own, &pub_sum, false, 1420);
+        let rep = build_report(&env, MobilePlatform::Android, None, Some(&nr), &own, &pub_sum, false, 1420);
         assert!(rep.ok);
         assert_eq!(rep.level, Level::Ok);
         assert_eq!(rep.checks.len(), 5);
@@ -1090,7 +1155,7 @@ mod tests {
             best_qad: Some(("aps1-1".into(), 200)),
             max_qad_ms: Some(200),
         };
-        let rep = build_report(&env, None, Some(&nr), &[], &pub_sum, false, 1600);
+        let rep = build_report(&env, MobilePlatform::Android, None, Some(&nr), &[], &pub_sum, false, 1600);
         assert!(rep.ok);
         assert_eq!(rep.level, Level::Warn);
         let nat = rep.checks.iter().find(|c| c.id == "nat").unwrap();
@@ -1114,7 +1179,7 @@ mod tests {
             best_qad: Some(("aps1-1".into(), 145)),
             max_qad_ms: Some(145),
         };
-        let rep = build_report(&env, Some(&fake), Some(&nr), &[], &pub_sum, false, 1500);
+        let rep = build_report(&env, MobilePlatform::Android, Some(&fake), Some(&nr), &[], &pub_sum, false, 1500);
         let net = rep.checks.iter().find(|c| c.id == "network").unwrap();
         assert_eq!(net.level, Level::Warn);
         assert!(net.detail.contains("198.18.0.12"));
@@ -1125,7 +1190,7 @@ mod tests {
         let env = sample_env("wifi");
         let mut nr = IrohNetReport::default();
         nr.captive_portal = Some(true);
-        let rep = build_report(&env, None, Some(&nr), &[], &PublicRelaySummary::default(), false, 2000);
+        let rep = build_report(&env, MobilePlatform::Android, None, Some(&nr), &[], &PublicRelaySummary::default(), false, 2000);
         assert!(!rep.ok);
         assert_eq!(rep.level, Level::Error);
         let nat = rep.checks.iter().find(|c| c.id == "nat").unwrap();
@@ -1145,7 +1210,7 @@ mod tests {
             best_qad: Some(("aps1-1".into(), 210)),
             max_qad_ms: Some(210),
         };
-        let rep = build_report(&env, None, Some(&nr), &[], &pub_sum, false, 1800);
+        let rep = build_report(&env, MobilePlatform::Android, None, Some(&nr), &[], &pub_sum, false, 1800);
         assert!(rep.ok);
         assert_eq!(rep.level, Level::Warn);
         let nat = rep.checks.iter().find(|c| c.id == "nat").unwrap();
@@ -1160,7 +1225,7 @@ mod tests {
     #[test]
     fn offline_fast_path_reports_error() {
         let env = sample_env("none");
-        let rep = build_report(&env, None, None, &[], &PublicRelaySummary::default(), false, 5);
+        let rep = build_report(&env, MobilePlatform::Android, None, None, &[], &PublicRelaySummary::default(), false, 5);
         assert!(!rep.ok);
         assert_eq!(rep.level, Level::Error);
         assert_eq!(rep.checks.len(), 1);
@@ -1174,7 +1239,7 @@ mod tests {
         env.has_internet = false;
         env.local_v4.clear();
         env.local_v6.clear();
-        let rep = build_report(&env, None, None, &[], &PublicRelaySummary::default(), false, 5);
+        let rep = build_report(&env, MobilePlatform::Android, None, None, &[], &PublicRelaySummary::default(), false, 5);
         assert!(!rep.ok);
         assert_eq!(rep.level, Level::Error);
         assert_eq!(rep.checks.len(), 1);
@@ -1220,7 +1285,7 @@ mod tests {
             ws_upgrade_err: Some("/relay 返回 HTTP 502（期望 101 WebSocket 升级）".into()),
             ..OwnRelayProbe::default()
         }];
-        let rep = build_report(&env, None, Some(&nr), &own, &PublicRelaySummary::default(), false, 300);
+        let rep = build_report(&env, MobilePlatform::Android, None, Some(&nr), &own, &PublicRelaySummary::default(), false, 300);
         let net = rep.checks.iter().find(|c| c.id == "network").unwrap();
         assert_eq!(net.level, Level::Ok);
         assert!(net.value.contains("虚拟局域网"));
@@ -1232,9 +1297,9 @@ mod tests {
     #[test]
     fn ios_vpn_and_fake_ip_use_domain_rules_instead_of_android_split_tunnel() {
         let mut env = sample_env("wifi");
-        env.platform = "iOS".into();
+        env.platform.clear();
         env.has_vpn = true;
-        let rep = build_report(&env, None, None, &[], &PublicRelaySummary::default(), false, 100);
+        let rep = build_report(&env, MobilePlatform::Ios(""), None, None, &[], &PublicRelaySummary::default(), false, 100);
         let net = rep.checks.iter().find(|c| c.id == "network").unwrap();
         assert_eq!(net.level, Level::Warn);
         assert!(net.detail.contains("DIRECT"));
@@ -1245,7 +1310,7 @@ mod tests {
             ip: Ipv4Addr::new(198, 18, 0, 10),
         };
         let rep_fake =
-            build_report(&env, Some(&fake), None, &[], &PublicRelaySummary::default(), false, 100);
+            build_report(&env, MobilePlatform::Ios(""), Some(&fake), None, &[], &PublicRelaySummary::default(), false, 100);
         let net_fake = rep_fake.checks.iter().find(|c| c.id == "network").unwrap();
         assert_eq!(net_fake.level, Level::Warn);
         assert!(net_fake.detail.contains("relay.n0.iroh.link"));
@@ -1269,7 +1334,7 @@ mod tests {
             host: "sg.example.com".into(),
             ip: IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0)),
         };
-        let rep = build_report(&env, Some(&sink), Some(&nr), &own, &PublicRelaySummary::default(), false, 400);
+        let rep = build_report(&env, MobilePlatform::Android, Some(&sink), Some(&nr), &own, &PublicRelaySummary::default(), false, 400);
         let dns = rep.checks.iter().find(|c| c.id == "dns-sinkhole").expect("sinkhole check");
         assert_eq!(dns.level, Level::Error);
         assert!(dns.detail.contains("0.0.0.0"));

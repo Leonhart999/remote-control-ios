@@ -13,6 +13,8 @@ use anyhow::{Context, Result};
 use iroh::{EndpointId, RelayUrl, SecretKey};
 use serde::{Deserialize, Serialize};
 
+mod mobile_prefs;
+pub use mobile_prefs::*;
 pub use rc_viewer::audio::AudioPref;
 
 fn default_true() -> bool {
@@ -87,6 +89,9 @@ pub struct SavedDevice {
     /// `rc_proto::proto::FORM_*` (0 = unknown, 1 = desktop, 2 = laptop, 3 = phone, 4 = tablet).
     #[serde(default)]
     pub form: u8,
+    /// Last platform reported by a meet handshake. Older records are generic PC (0).
+    #[serde(default)]
+    pub platform: u8,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -109,6 +114,8 @@ pub struct StoreData {
     pub vdisplay_prefs: BTreeMap<String, VdisplayPref>,
     #[serde(default)]
     pub audio_prefs: BTreeMap<String, AudioPref>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mobile_prefs: Option<MobilePrefs>,
 }
 
 pub struct Store {
@@ -371,14 +378,14 @@ impl Store {
         remembered: Option<bool>,
         form: u8,
     ) {
-        self.update_device(id, name, direct, home, remembered, form, false);
+        self.update_device(id, name, direct, home, remembered, form, None, false);
     }
 
-    pub(crate) fn refresh_metadata(&mut self, id: &EndpointId, name: Option<&str>, direct: Option<SocketAddr>, home: &[RelayUrl], form: u8) {
-        self.update_device(id, name, direct, home, None, form, true);
+    pub(crate) fn refresh_metadata(&mut self, id: &EndpointId, name: Option<&str>, direct: Option<SocketAddr>, home: &[RelayUrl], form: u8, platform: Option<u8>) {
+        self.update_device(id, name, direct, home, None, form, platform, true);
     }
 
-    fn update_device(&mut self, id: &EndpointId, name: Option<&str>, direct: Option<SocketAddr>, home: &[RelayUrl], remembered: Option<bool>, form: u8, metadata: bool) {
+    pub(crate) fn update_device(&mut self, id: &EndpointId, name: Option<&str>, direct: Option<SocketAddr>, home: &[RelayUrl], remembered: Option<bool>, form: u8, platform: Option<u8>, metadata: bool) {
         let id_str = id.to_string();
         // A new entry counts as changed.
         let (entry, before) = match self.data.devices.iter_mut().find(|d| d.id == id_str) {
@@ -389,12 +396,7 @@ impl Store {
             None => {
                 self.data.devices.push(SavedDevice {
                     id: id_str,
-                    name: String::new(),
-                    addrs: Vec::new(),
-                    home_relays: Vec::new(),
-                    remembered: false,
-                    tell_remember: false,
-                    form: 0,
+                    ..Default::default()
                 });
                 (self.data.devices.last_mut().unwrap(), None)
             }
@@ -421,6 +423,9 @@ impl Store {
         }
         if form != 0 {
             entry.form = form;
+        }
+        if let Some(platform) = platform {
+            entry.platform = platform;
         }
         let changed = before.as_ref() != Some(&*entry);
         let id_check = id.to_string();
@@ -462,11 +467,7 @@ impl Store {
     /// Sets or clears a local display alias for peer `id`. Blank clears the alias
     /// so the peer's own reported hostname shows again. Returns whether anything changed.
     pub fn set_alias(&mut self, id: &str, alias: &str) -> bool {
-        let cleaned: String = alias
-            .chars()
-            .map(|ch| if matches!(ch, '\t' | '\r' | '\n') { ' ' } else { ch })
-            .collect();
-        let trimmed: String = cleaned.trim().chars().take(64).collect();
+        let trimmed = crate::qr_pairing::normalize_alias(alias);
         let changed = if trimmed.is_empty() {
             self.data.aliases.remove(id).is_some()
         } else if self.data.aliases.get(id).map(String::as_str) == Some(trimmed.as_str()) {

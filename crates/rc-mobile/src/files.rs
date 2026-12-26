@@ -66,7 +66,6 @@ fn unavailable_msg(offline: bool, en: bool) -> &'static str {
 fn parse_job_id(value: &Value) -> Result<String> {
     value
         .get("job_id")
-        .or_else(|| value.get("id"))
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -83,6 +82,9 @@ struct SnapshotJson<'a> {
     #[serde(flatten)]
     snap: &'a TransferJobSnapshot,
     progress_line: String,
+    // A completion receipt, not part of every later job-list progress update.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    saved_file_paths: Option<&'a [PathBuf]>,
 }
 
 struct RetrySpec {
@@ -144,7 +146,13 @@ impl FileManager {
     }
 
     pub(super) fn emit_now(&self, inner: &Inner) {
-        let payload = serialize_and_mark(&mut self.state.lock().unwrap());
+        let payload = {
+            let mut st = self.state.lock().unwrap();
+            for rec in &mut st.jobs {
+                rec.last_emitted_phase = None;
+            }
+            serialize_and_mark(&mut st)
+        };
         inner.cb.on_file_transfers_updated(&payload);
     }
 
@@ -201,6 +209,7 @@ impl FileManager {
             speed_bps: 0.0,
             eta_secs: None,
             primary_saved_path: None,
+            saved_file_paths: None,
             saved_dir: None,
             error_message: None,
             can_retry: false,
@@ -281,15 +290,16 @@ impl FileManager {
 
 fn serialize_and_mark(st: &mut ManagerState) -> String {
     st.last_emit = Some(Instant::now());
-    for rec in &mut st.jobs {
-        rec.last_emitted_phase = Some(rec.snap.phase);
-    }
     let items: Vec<SnapshotJson<'_>> = st
         .jobs
-        .iter()
-        .map(|rec| SnapshotJson {
-            snap: &rec.snap,
-            progress_line: format_progress_line(rec.snap.bytes_done, rec.snap.bytes_total, rec.snap.speed_bps),
+        .iter_mut()
+        .map(|rec| {
+            let previous = rec.last_emitted_phase.replace(rec.snap.phase);
+            SnapshotJson {
+                snap: &rec.snap,
+                progress_line: format_progress_line(rec.snap.bytes_done, rec.snap.bytes_total, rec.snap.speed_bps),
+                saved_file_paths: if previous != Some(Phase::Completed) { rec.snap.saved_file_paths.as_deref() } else { None },
+            }
         })
         .collect();
     serde_json::to_string(&items).unwrap_or_else(|_| "[]".into())
@@ -315,6 +325,14 @@ fn ensure_peer_online(inner: &Inner, peer: EndpointId) -> Result<()> {
 }
 
 impl Engine {
+    /// Native picker copies can be released only after the queue no longer needs them.
+    pub(crate) fn retained_file_uploads(&self) -> Vec<String> {
+        self.inner.file_manager.state.lock().unwrap().jobs.iter()
+            .filter(|r| r.snap.direction == Direction::Send && (is_active(r.snap.phase) || r.snap.can_retry))
+            .map(|r| r.snap.job_id.clone())
+            .collect()
+    }
+
     pub fn file_operation(&self, operation: Operation, json: &str) -> Result<()> {
         let mut value: Value = serde_json::from_str(json)?;
         match operation {
@@ -563,10 +581,50 @@ mod tests {
         let send_json = json!({ "peer": peer.to_string(), "sources": [dir.join("a.txt")] }).to_string();
         assert!(eng.file_operation(Operation::SendFiles, &send_json).is_err());
 
+        for op in [Operation::CancelTransfer, Operation::RetryTransfer] {
+            assert_eq!(eng.file_operation(op, r#"{"id":"x"}"#).unwrap_err().to_string(), "missing job_id");
+            assert_eq!(eng.file_operation(op, r#"{"job_id":"x"}"#).unwrap_err().to_string(), "unknown transfer job");
+        }
+
         let too_long = "a".repeat(rc_proto::files::MAX_TEXT + 1);
         let text_json = json!({ "peer": peer.to_string(), "text": too_long }).to_string();
         assert!(eng.file_operation(Operation::SendText, &text_json).unwrap_err().to_string().contains("64 KiB"));
         let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn upload_retention_queries_the_queue_after_a_stale_notification() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("rc-upload-retain-{}", new_job_id()));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let eng = Engine {
+            rt: tokio::runtime::Builder::new_current_thread().enable_all().build()?,
+            inner: super::super::keep_tests::offline_inner_with_events(&dir, Some(tx)),
+        };
+        // Workers stay queued until this runtime is driven; callback publication itself is synchronous.
+        let manager = &eng.inner.file_manager;
+        let peer = eng.inner.me;
+        let add = |id: &str| manager.enqueue_send(&eng.inner, eng.rt.handle(), peer, id.into(), new_bytes16(), vec![dir.join(id)]);
+        let retained = || -> Result<Value> {
+            Ok(serde_json::from_str(&crate::rpc::dispatch_json(&eng, r#"{"op":"retained_file_uploads"}"#))?)
+        };
+        add("a");
+        let (_, stale) = rx.try_recv()?;
+        add("b");
+        assert_eq!(serde_json::from_str::<Vec<Value>>(&stale)?.iter().map(|j| &j["job_id"]).collect::<Vec<_>>(), [&json!("a")]);
+        assert_eq!(retained()?, json!({"ok":true,"ids":["a","b"]}));
+        manager.cancel_job(&eng.inner, "b")?;
+        let mut done = manager.state.lock().unwrap().jobs[0].snap.clone();
+        done.phase = Phase::Completed;
+        done.can_retry = false;
+        manager.update_snapshot(&eng.inner, done.clone());
+        assert_eq!(retained()?, json!({"ok":true,"ids":["b"]})); // terminal A released, retryable B retained
+        for i in 0..MAX_HISTORY_JOBS {
+            done.job_id = format!("later-{i}");
+            manager.update_snapshot(&eng.inner, done.clone());
+        }
+        assert_eq!(retained()?, json!({"ok":true,"ids":[]})); // actually evicted B
+        std::fs::remove_dir_all(dir)?;
         Ok(())
     }
 
@@ -578,7 +636,7 @@ mod tests {
         let (events, mut inbox) = mpsc::unbounded_channel();
         let eng = Engine {
             rt: tokio::runtime::Builder::new_current_thread().enable_all().build()?,
-            inner: super::super::keep_tests::offline_inner_with_file_events(&dir, Some(events)),
+            inner: super::super::keep_tests::offline_inner_with_events(&dir, Some(events)),
         };
         eng.rt.block_on(async {
             let bind = || Endpoint::builder(Minimal).relay_mode(RelayMode::Disabled)
@@ -636,8 +694,8 @@ mod tests {
         std::fs::write(&src_file, b"hello mobile v2")?;
 
         let (tx_ev, mut rx_ev) = mpsc::unbounded_channel();
-        let inner = super::super::keep_tests::offline_inner_with_file_events(&dir, Some(tx_ev));
-        inner.file_manager.set_dest_dir(recv_dir);
+        let inner = super::super::keep_tests::offline_inner_with_events(&dir, Some(tx_ev));
+        inner.file_manager.set_dest_dir(recv_dir.clone());
 
         let mk = || {
             Endpoint::builder(Minimal).relay_mode(RelayMode::Disabled).clear_ip_transports().bind_addr("127.0.0.1:0").unwrap()
@@ -694,6 +752,43 @@ mod tests {
         mobile_srv.await?;
         let text_ev = until(&mut rx_ev, "pending", |v| v["type"] == "text").await;
         assert_eq!(text_ev["text"], "hello from desktop");
+
+        // A file push exposes the actual mixed-batch receipt once, never history or guessed names.
+        std::fs::create_dir_all(&recv_dir)?;
+        std::fs::write(recv_dir.join("a.jpg"), b"old")?;
+        std::fs::write(recv_dir.join("unrelated.jpg"), b"older")?;
+        let paths = ["a.jpg", "b.png", "note.txt"].map(|name| dir.join(name));
+        for p in &paths { std::fs::write(p, b"new")?; }
+        let mobile = ep_mobile.clone();
+        let server = inner.clone();
+        let receiving = tokio::spawn(async move {
+            serve_incoming(server, mobile.accept().await.unwrap().await.unwrap()).await;
+        });
+        let addr = EndpointAddr::new(ep_mobile.id()).with_ip_addr(ep_mobile.bound_sockets()[0]);
+        let incoming = ep_peer.connect(addr, FILES_ALPN).await?;
+        rc_net::net::send_file_identity(&incoming, "").await?;
+        send_batch(|| std::future::ready(Ok(incoming.clone())), "mobile".into(), "mixed".into(), new_bytes16(),
+            collect_sources(&paths)?, CancellationToken::new(), |_| {}).await?;
+        let expected = json!(["a (1).jpg", "b.png", "note.txt"].map(|name| recv_dir.join(name)));
+        let done = until(&mut rx_ev, "jobs", |v| {
+            v.as_array().unwrap().iter().any(|j| j["direction"] == "Receive" && j["phase"] == "Completed")
+        }).await;
+        let job = done.as_array().unwrap().iter().find(|j| j["direction"] == "Receive").unwrap();
+        assert_eq!(job["saved_file_paths"], expected);
+        assert_eq!(job["primary_saved_path"], expected[0]);
+        assert_eq!(job["saved_dir"], json!(recv_dir));
+        assert_eq!(std::fs::read(recv_dir.join("a.jpg"))?, b"old");
+        for path in expected.as_array().unwrap() { assert_eq!(std::fs::read(path.as_str().unwrap())?, b"new"); }
+        let snap = inner.file_manager.state.lock().unwrap().jobs.iter()
+            .find(|r| r.snap.direction == Direction::Receive).unwrap().snap.clone();
+        inner.file_manager.update_snapshot(&inner, snap);
+        let replay = until(&mut rx_ev, "jobs", |_| true).await;
+        assert!(replay.as_array().unwrap().iter().all(|j| j.get("saved_file_paths").is_none()));
+        inner.file_manager.emit_now(&inner); // New observer can still recover the same receipt.
+        let refresh = until(&mut rx_ev, "jobs", |_| true).await;
+        assert_eq!(refresh, done);
+        incoming.close(0u32.into(), b"done");
+        receiving.await?;
 
         // 3. CancelTransfer on queued/active job transitions to Cancelled with can_retry = true.
         let missing = dir.join("retry.txt");
