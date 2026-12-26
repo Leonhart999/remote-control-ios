@@ -107,38 +107,41 @@ struct SessionVolumeSlider: View {
                     Spacer(minLength: 0)
                 }
             }
-            .clipShape(Capsule())
-            track(for: bar)
-            .scaleEffect(x: stretch ? 1.01 : 1.0, y: stretch ? 1.07 : 1.0)
-            .animation(reduceEffects ? nil : Theme.Motion.quick, value: isDragging)
-            .contentShape(Capsule())
-            .simultaneousGesture(
-                DragGesture(minimumDistance: 4)
-                    .updating($gestureActive) { _, active, _ in active = true }
-                    .onChanged { value in
-                        // Keep a scroll vertical even if the finger later drifts sideways.
-                        if dragAxis == nil {
-                            let delta = value.translation
-                            dragAxis = standalone && abs(delta.height) >= abs(delta.width) ? .vertical : .horizontal
+            track(for: bar.clipShape(Capsule()))
+                .scaleEffect(x: stretch ? 1.01 : 1.0, y: stretch ? 1.07 : 1.0)
+                .animation(reduceEffects ? nil : Theme.Motion.quick, value: isDragging)
+                .contentShape(Capsule())
+                .simultaneousGesture(
+                    // Let the parent ScrollView recognize vertical movement first.
+                    DragGesture(minimumDistance: standalone ? 16 : 4)
+                        .updating($gestureActive) { _, active, _ in active = true }
+                        .onChanged { value in
+                            // Keep a scroll vertical even if the finger later drifts sideways.
+                            if dragAxis == nil {
+                                let delta = value.translation
+                                dragAxis = standalone && abs(delta.height) >= abs(delta.width) ? .vertical : .horizontal
+                            }
+                            guard isDragging else { return }
+                            let pct = min(max(value.location.x / width, 0), 1) * 100.0
+                            dragValue = pct
+                            onEdit("preview", Int(pct.rounded()))
                         }
-                        guard isDragging else { return }
-                        let pct = min(max(value.location.x / width, 0), 1) * 100.0
-                        dragValue = pct
-                        onEdit("preview", Int(pct.rounded()))
-                    }
-                    .onEnded { value in
-                        defer { dragAxis = nil }
-                        guard isDragging else { return }
-                        let pct = min(max(value.location.x / width, 0), 1) * 100.0
-                        let finalVol = Int(pct.rounded())
+                        .onEnded { value in
+                            defer { dragAxis = nil }
+                            guard isDragging else { return }
+                            let pct = min(max(value.location.x / width, 0), 1) * 100.0
+                            let finalVol = Int(pct.rounded())
+                            dragValue = nil
+                            onEdit("preview", finalVol)
+                            onEdit("finish", nil)
+                        }
+                )
+                .onChange(of: gestureActive) { active in
+                    if !active {
+                        dragAxis = nil
                         dragValue = nil
-                        onEdit("preview", finalVol)
-                        onEdit("finish", nil)
                     }
-            )
-            .onChange(of: gestureActive) { active in
-                if !active { dragAxis = nil; dragValue = nil }
-            }
+                }
         }
         .frame(height: height)
         .accessibilityElement(children: .ignore)
