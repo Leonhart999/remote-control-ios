@@ -1,3 +1,5 @@
+import { MobileUiStrings as Texts } from '../ui/MobileUiSpec';
+import { localizeNativeMessage, fileTargetUnavailable, fileTransferError, unlockResultError } from '../ui/UiTextFormat';
 import { common, Want } from '@kit.AbilityKit';
 import { preferences } from '@kit.ArkData';
 import { util } from '@kit.ArkTS';
@@ -13,7 +15,6 @@ import {
   setSystemBarVisible,
 } from '../../entryability/EntryAbility';
 import { RcNative } from '../nativebridge/RcNative';
-import type { MediaStats } from 'libentry.so';
 import {
   AppLanguage,
   AppLayer,
@@ -29,9 +30,13 @@ import {
   GDRIVER_UNKNOWN,
   GamepadState,
   HINT_NO_DISPLAY,
+  isBlockingHint,
+  keepCardOrder,
+  LiveStats,
   MonitorInfo,
   NETWORK_CHECK_IDLE,
   NETWORK_CHECK_RUNNING,
+  NetworkCheckLevel,
   normalizePhoneDisplaySpec,
   PhoneDisplaySpec,
   QualityPrefs,
@@ -46,6 +51,7 @@ import {
 } from '../model/Models';
 import type {
   CursorGlyph,
+  NetworkCheckItem,
   NetworkCheckPhase,
   NetworkCheckReport,
   OwnRelay,
@@ -61,19 +67,19 @@ import {
   KbmPillPositions,
   KbmProfile,
 } from '../input/VirtualKbmModels';
-import type { KbmImportResult, KbmPillPos } from '../input/VirtualKbmModels';
+import type { KbmImportResult, KbmPillPos, RustSurfaceConfig, RustSurfaceSnapshot, SurfaceSnapshotResponse } from '../input/VirtualKbmModels';
 import { VirtualKbmCodec, VirtualKbmStore } from '../input/VirtualKbmStore';
 import type { KeyValueStore, PreferenceValue } from '../input/VirtualKbmStore';
 import { GamepadController } from '../input/GamepadController';
 import { DockIconNormalizer } from '../ui/DockIconNormalizer';
 import type { DockIconAsset } from '../ui/DockIconNormalizer';
 import type {
+  FileViewRow,
   ReceivedFileItem,
   ReceivedTextItem,
   SharedTransferItems,
 } from '../ui/FileActions';
-import { stringsFor } from '../ui/AppStrings';
-import { appPrefsStore, getPrefsStoreSync } from './AppPrefs';
+import { appPrefsStore, getPrefsStoreSync, mobileRpc, RpcObject } from './AppPrefs';
 import { restoreRoomCode } from './EasyTierPrefs';
 import { openRoomCode, sealRoomCode } from './EasyTierVault';
 import type { AppPrefsSnapshot } from './PrefsModel';
@@ -86,26 +92,18 @@ import {
   clearTransferCache,
   isTransferActive,
   isWebLink,
+  parseFilePendingPayload,
+  parseFileTransfersPayload,
   transferFileName,
   validTransferText,
 } from './FileTransfers';
-import type { TransferCacheFs, TransferNotificationContent } from './FileTransfers';
+import type {
+  TransferCacheFs,
+  TransferJobSnapshot,
+  TransferNotificationContent,
+} from './FileTransfers';
 import { hostCursorStore } from './HostCursorStore';
 import { liveStatsStore } from './LiveStatsStore';
-import {
-  parseAppIconMeta,
-  parseClipboardMeta,
-  parseCursorShapeMeta,
-  parseNativeEvent,
-  parseNetworkCheckReport,
-  parseWindowThumbMeta,
-  reduceWindows,
-} from './NativeEventMap';
-import type {
-  ParsedCursorShapeMeta,
-  ParsedNativeEvent,
-  TransferJobSnapshot,
-} from './NativeEventMap';
 import { NetworkWatcher } from './NetworkWatcher';
 import { SessionService } from './SessionService';
 import { UnlockVault } from './UnlockVault';
@@ -148,8 +146,377 @@ export const EASYTIER_PUBLIC_PEERS: ReadonlyArray<EasyTierPublicPeer> = [
   { labelZh: '海波', labelEn: 'Haibo', url: 'tcp://225284.xyz:11010' },
 ];
 
+const RC_DOMAIN_DEVICES: number = 1;
+const RC_DOMAIN_SESSION: number = 2;
+const RC_DOMAIN_STREAM_INFO: number = 3;
+const RC_DOMAIN_MONITORS: number = 4;
+const RC_DOMAIN_WINDOWS: number = 5;
+const RC_DOMAIN_STATS: number = 6;
+const RC_DOMAIN_HINT: number = 7;
+const RC_DOMAIN_NOTICE: number = 8;
+const RC_DOMAIN_CURSOR: number = 9;
+const RC_DOMAIN_AUDIO: number = 10;
+const RC_DOMAIN_VDISPLAY: number = 11;
+const RC_DOMAIN_SECURITY: number = 12;
+const RC_DOMAIN_FILES: number = 13;
+const RC_DOMAIN_INPUT: number = 14;
+
+export const RC_LOCAL_SURFACE_PHASE: number = 0x80;
+export const RC_IME_FINALIZE: number = 5;
+export const RC_IME_BACKSPACE: number = 6;
+export const RC_IME_ENTER: number = 7;
+export const RC_IME_SEND_DRAFT: number = 8;
+export const RC_IME_SEND_DRAFT_ENTER: number = 9;
+
+export interface AutoImeEvent {
+  readonly open: boolean;
+  readonly field: number;
+  readonly x: number;
+  readonly y: number;
+  readonly openedBar: boolean;
+  readonly closeBar: boolean;
+}
+
+const RC_BIN_APP_ICON: number = 1;
+const RC_BIN_WINDOW_THUMB: number = 2;
+const RC_BIN_CURSOR_SHAPE: number = 3;
+const RC_BIN_CLIPBOARD: number = 4;
+
+const RC_MOUSE_MOVE: number = 0;
+const RC_MOUSE_BUTTON_DOWN: number = 1;
+const RC_MOUSE_BUTTON_UP: number = 2;
+const RC_MOUSE_WHEEL_V: number = 3;
+const RC_MOUSE_WHEEL_H: number = 4;
+const RC_MOUSE_DELTA: number = 5;
+
+const RC_MEDIA_KEYFRAME_REQUEST: number = 0;
+
+interface IndexedReceivedText extends ReceivedTextItem { readonly updatedAtMs: number; }
+
+type JsonRecord = Record<string, Object | null | undefined>;
+
+function asRecord(val: Object | null | undefined): JsonRecord | null {
+  if (val === null || val === undefined || typeof val !== 'object' || Array.isArray(val)) {
+    return null;
+  }
+  return val as JsonRecord;
+}
+
+function asArray(val: Object | null | undefined): Array<Object | null | undefined> {
+  return Array.isArray(val) ? (val as Array<Object | null | undefined>) : [];
+}
+
+function readString(obj: JsonRecord, key: string, fallback: string = ''): string {
+  const v: Object | null | undefined = obj[key];
+  return typeof v === 'string' ? v : fallback;
+}
+
+function readNumber(obj: JsonRecord, key: string, fallback: number = 0): number {
+  const v: Object | null | undefined = obj[key];
+  if (typeof v === 'number' && Number.isFinite(v)) {
+    return v;
+  }
+  if (typeof v === 'string' && v.trim().length > 0) {
+    const parsed: number = Number(v);
+    if (Number.isFinite(parsed)) {
+      return parsed;
+    }
+  }
+  return fallback;
+}
+
+function readBool(obj: JsonRecord, key: string, fallback: boolean = false): boolean {
+  const v: Object | null | undefined = obj[key];
+  return typeof v === 'boolean' ? v : fallback;
+}
+
+function parseJsonObject(raw: string): JsonRecord | null {
+  if (raw.length === 0) {
+    return null;
+  }
+  try {
+    return asRecord(JSON.parse(raw) as Object | null);
+  } catch {
+    return null;
+  }
+}
+
+function parseJsonArray(raw: string): Array<Object | null | undefined> {
+  if (raw.length === 0) {
+    return [];
+  }
+  try {
+    return asArray(JSON.parse(raw) as Object | null);
+  } catch {
+    return [];
+  }
+}
+
+// ArkTS numbers lose integer bits above 2^53. Quote just the JSON member's
+// decimal token before parsing; titles containing escaped JSON remain untouched.
+function quoteU64Fields(json: string): string {
+  return json.replace(/"(?:\\.|[^"\\])*"(?:\s*:\s*\d+)?/g, (field: string): string =>
+    field.replace(/^("(?:hwnd|fingerprint)"\s*:\s*)(\d+)$/, '$1"$2"'));
+}
+
+function dispatchU64Command(command: JsonRecord): void {
+  RcNative.dispatchJson(JSON.stringify(command).replace(/"(hwnd|fingerprint)":"(0|[1-9]\d*)"/, '"$1":$2'));
+}
+
+function parseSessionPhase(state: string): SessionPhase {
+  switch (state) {
+    case 'connecting':
+      return SessionPhase.Connecting;
+    case 'waiting_consent':
+      return SessionPhase.WaitingConsent;
+    case 'connected':
+      return SessionPhase.Connected;
+    case 'paused':
+      return SessionPhase.Paused;
+    case 'disconnected':
+      return SessionPhase.Disconnected;
+    case 'error':
+      return SessionPhase.Error;
+    default:
+      return SessionPhase.Idle;
+  }
+}
+
+interface ParsedDevicesPayload {
+  readonly localDeviceId: string;
+  readonly ownRelayCount: number;
+  readonly ownRelays: OwnRelay[];
+  readonly devices: DeviceItem[];
+}
+
+function parseDevicesPayload(rawJson: string): ParsedDevicesPayload | null {
+  const root: JsonRecord | null = parseJsonObject(rawJson);
+  if (root === null) {
+    return null;
+  }
+  const localDeviceId: string = readString(root, 'device_id', '');
+  const ownRelayCount: number = readNumber(root, 'own_relay_count', 0);
+
+  const ownRelays: OwnRelay[] = [];
+  const rawRelays: Array<Object | null | undefined> = asArray(root['own_relays']);
+  for (let i = 0; i < rawRelays.length; i++) {
+    const entry: Object | null | undefined = rawRelays[i];
+    if (typeof entry === 'string') {
+      ownRelays.push({ url: entry, host: entry, primary: i === 0 });
+    } else {
+      const rec: JsonRecord | null = asRecord(entry);
+      if (rec !== null) {
+        const url: string = readString(rec, 'url', '');
+        const host: string = readString(rec, 'host', url);
+        if (url.length > 0 || host.length > 0) {
+          ownRelays.push({
+            url,
+            host,
+            primary: readBool(rec, 'primary', false),
+          });
+        }
+      }
+    }
+  }
+
+  const devices: DeviceItem[] = [];
+  const rawDevices: Array<Object | null | undefined> = asArray(root['devices']);
+  for (let i = 0; i < rawDevices.length; i++) {
+    const d: JsonRecord | null = asRecord(rawDevices[i]);
+    if (d === null) {
+      continue;
+    }
+    const id: string = readString(d, 'id', '');
+    if (id.length === 0) {
+      continue;
+    }
+    devices.push(new DeviceItem({
+      id,
+      shortId: readString(d, 'short_id', id.slice(0, 8)),
+      name: readString(d, 'name', id.slice(0, 8)),
+      form: readString(d, 'form', ''),
+      status: readString(d, 'status', 'offline'),
+      rttMs: readNumber(d, 'rtt_ms', 0),
+      path: readString(d, 'path', ''),
+      onLan: readBool(d, 'on_lan', false),
+      remembered: readBool(d, 'remembered', false),
+      unlockSettings: d['unlock_settings'] === true,
+      hasSelfHostedRelay: readBool(d, 'has_self_hosted_relay', false),
+      ask: readString(d, 'ask', 'none'),
+      error: readString(d, 'error', ''),
+    }));
+  }
+
+  return {
+    localDeviceId,
+    ownRelayCount: ownRelayCount > 0 ? ownRelayCount : ownRelays.length,
+    ownRelays,
+    devices,
+  };
+}
+
+function parseMonitorsPayload(rawJson: string): MonitorInfo[] {
+  const arr: Array<Object | null | undefined> = parseJsonArray(rawJson);
+  const monitors: MonitorInfo[] = [];
+  for (let i = 0; i < arr.length; i++) {
+    const m: JsonRecord | null = asRecord(arr[i]);
+    if (m === null) {
+      continue;
+    }
+    const dpiSteps: number[] = [];
+    const rawSteps: Array<Object | null | undefined> = asArray(m['dpi_steps']);
+    for (let j = 0; j < rawSteps.length; j++) {
+      const stepVal: Object | null | undefined = rawSteps[j];
+      if (typeof stepVal === 'number' && Number.isFinite(stepVal) && stepVal > 0) {
+        dpiSteps.push(Math.round(stepVal));
+      }
+    }
+    monitors.push(new MonitorInfo({
+      index: Math.trunc(readNumber(m, 'index', i)),
+      name: readString(m, 'name', ''),
+      id: readString(m, 'id', ''),
+      x: Math.trunc(readNumber(m, 'x', 0)),
+      y: Math.trunc(readNumber(m, 'y', 0)),
+      width: Math.trunc(readNumber(m, 'width', 0)),
+      height: Math.trunc(readNumber(m, 'height', 0)),
+      primary: readBool(m, 'primary', false),
+      rotation: Math.trunc(readNumber(m, 'rotation', 0)),
+      hz: Math.trunc(readNumber(m, 'hz', 60)),
+      isVirtual: readBool(m, 'is_virtual', false),
+      kind: Math.trunc(readNumber(m, 'kind', 0)),
+      slot: Math.trunc(readNumber(m, 'slot', 0)),
+      dpiPercent: Math.trunc(readNumber(m, 'dpi_percent', 0)),
+      dpiSteps,
+    }));
+  }
+  return monitors;
+}
+
+function parseWindowsPayload(rawJson: string): RunningWindowItem[] {
+  const arr: Array<Object | null | undefined> = parseJsonArray(quoteU64Fields(rawJson));
+  const windows: RunningWindowItem[] = [];
+  for (let i = 0; i < arr.length; i++) {
+    const w: JsonRecord | null = asRecord(arr[i]);
+    if (w === null) {
+      continue;
+    }
+    const id = w['hwnd'];
+    if (typeof id !== 'string' || !/^(0|[1-9]\d*)$/.test(id)) { continue; }
+    windows.push(new RunningWindowItem({
+      id,
+      appKey: readString(w, 'app_key', ''),
+      appName: readString(w, 'app_name', ''),
+      title: readString(w, 'title', ''),
+      monitor: Math.trunc(readNumber(w, 'monitor', 0)),
+      minimized: readBool(w, 'minimized', false),
+      rx: readNumber(w, 'rx', 0),
+      ry: readNumber(w, 'ry', 0),
+      rw: readNumber(w, 'rw', 0),
+      rh: readNumber(w, 'rh', 0),
+    }));
+  }
+  return windows;
+}
+
+function parseVdisplayPrefPayload(rawJson: string): VdisplayPref | null {
+  const obj: JsonRecord | null = parseJsonObject(rawJson);
+  if (obj === null) {
+    return null;
+  }
+  const dpiMap: Map<string, number> = new Map<string, number>();
+  const rawDpi: JsonRecord | null = asRecord(obj['monitor_dpi']);
+  if (rawDpi !== null) {
+    const keys: string[] = Object.keys(rawDpi);
+    for (let i = 0; i < keys.length; i++) {
+      const k: string = keys[i];
+      const v: number = readNumber(rawDpi, k, 0);
+      if (v > 0) {
+        dpiMap.set(k, Math.round(v));
+      }
+    }
+  }
+  return new VdisplayPref({
+    lastDisplayId: readString(obj, 'last_display_id', ''),
+    hasAuto: readBool(obj, 'has_auto', false),
+    autoMode: readBool(obj, 'auto_mode', true),
+    customW: Math.trunc(readNumber(obj, 'custom_w', 1920)),
+    customH: Math.trunc(readNumber(obj, 'custom_h', 1080)),
+    customHz: Math.trunc(readNumber(obj, 'custom_hz', 60)),
+    autoPrivacy: readBool(obj, 'auto_privacy', false),
+    privacyOverlay: readBool(obj, 'privacy_overlay', true),
+    lockOnDisconnect: readBool(obj, 'lock_on_disconnect', false),
+    rememberMonitorDpi: readBool(obj, 'remember_monitor_dpi', false),
+    monitorDpi: dpiMap,
+  });
+}
+
+function parseAudioStatePayload(rawJson: string): AudioState | null {
+  const obj: JsonRecord | null = parseJsonObject(rawJson);
+  if (obj === null) {
+    return null;
+  }
+  return new AudioState({
+    enabled: readBool(obj, 'enabled', true),
+    volume: Math.trunc(readNumber(obj, 'volume', 100)),
+    lastNonzeroVol: Math.trunc(readNumber(obj, 'last_nonzero_vol', readNumber(obj, 'lastNonzeroVol', 100))),
+    channels: Math.trunc(readNumber(obj, 'channels', 2)),
+    lossless: readBool(obj, 'lossless', false),
+    activeRateHz: Math.trunc(readNumber(obj, 'active_rate_hz', readNumber(obj, 'activeRateHz', 48_000))),
+    hostVolume: Math.trunc(readNumber(obj, 'host_volume', readNumber(obj, 'hostVolume', 100))),
+    hostLastNonzeroVol: Math.trunc(readNumber(obj, 'host_last_nonzero_vol', readNumber(obj, 'hostLastNonzeroVol', 100))),
+  });
+}
+
+function parseNetworkCheckLevel(raw: string): NetworkCheckLevel {
+  switch (raw.toLowerCase()) {
+    case 'ok':
+      return NetworkCheckLevel.Ok;
+    case 'warn':
+    case 'warning':
+      return NetworkCheckLevel.Warn;
+    case 'error':
+    case 'fail':
+      return NetworkCheckLevel.Error;
+    default:
+      return NetworkCheckLevel.Info;
+  }
+}
+
+function parseNetworkCheckReport(obj: JsonRecord | null): NetworkCheckReport | null {
+  if (obj === null) {
+    return null;
+  }
+  const checks: NetworkCheckItem[] = [];
+  const rawChecks: Array<Object | null | undefined> = asArray(obj['checks']);
+  for (let i = 0; i < rawChecks.length; i++) {
+    const c: JsonRecord | null = asRecord(rawChecks[i]);
+    if (c === null) {
+      continue;
+    }
+    checks.push({
+      id: readString(c, 'id', String(i)),
+      level: parseNetworkCheckLevel(readString(c, 'level', 'info')),
+      title: readString(c, 'title', ''),
+      value: readString(c, 'value', ''),
+      detail: readString(c, 'detail', ''),
+    });
+  }
+  return {
+    ok: readBool(obj, 'ok', false),
+    level: parseNetworkCheckLevel(readString(obj, 'level', 'info')),
+    summary: readString(obj, 'summary', ''),
+    elapsedMs: Math.trunc(readNumber(obj, 'elapsed_ms', readNumber(obj, 'elapsedMs', 0))),
+    checks,
+    plainText: readString(obj, 'plain_text', readString(obj, 'plainText', '')),
+  };
+}
+
 function dispatchControl(command: Record<string, string | number | boolean>): void {
   RcNative.dispatchJson(JSON.stringify(command));
+}
+
+function dispatchControlResp(command: Record<string, string | number | boolean>): JsonRecord | null {
+  return parseJsonObject(RcNative.dispatchJson(JSON.stringify(command)));
 }
 
 interface EasyTierWirePayload {
@@ -447,7 +814,7 @@ function defaultModelName(): string {
  * Sole owner of RcNative event/binary registration, surface ownership, session lifecycle,
  * coalesced PixelMap decoding, clipboard sync, gamepad/KBM state, and file transfers.
  *
- * All low-frequency RcUiState fields are exposed directly as top-level `@Trace` properties
+ * Low-frequency state is exposed directly as top-level `@Trace` properties
  * so ArkUI V2 components subscribe with fine-grained property tracking.
  */
 @ObservedV2
@@ -519,6 +886,7 @@ export class RcAppStore {
   @Trace privacyNotice: string = '';
   @Trace pendingPrivacy: boolean | null = null;
   @Trace remoteLocked: boolean = false;
+  @Trace inputUnlocked: boolean = false;
   @Trace remoteCanUnlock: boolean = false;
   @Trace unlockBusy: boolean = false;
   @Trace unlockError: string | null = null;
@@ -540,27 +908,28 @@ export class RcAppStore {
   readonly windowThumbs: Map<string, image.PixelMap> = new Map<string, image.PixelMap>();
 
   // ---- File & text transfers ----
-  @Trace fileTransfers: TransferJobSnapshot[] = [];
-  @Trace receivedTexts: ReceivedTextItem[] = [];
+  @Trace fileRows: FileViewRow[] = [];
   @Trace lastReceivedFile: ReceivedFileItem | null = null;
   @Trace sharedItems: SharedTransferItems | null = null;
   @Trace incomingTextBanner: ReceivedTextItem | null = null;
   @Trace previewTextItem: ReceivedTextItem | null = null;
   @Trace sendTextTarget: DeviceItem | null = null;
   private readonly seenTerminalTransfers: Map<string, string> = new Map<string, string>();
-  private readonly lastTransferPhases: Map<string, string> = new Map<string, string>();
-  private readonly dismissedTransferIds: Set<string> = new Set<string>();
+  private allJobs: Map<string, TransferJobSnapshot> = new Map<string, TransferJobSnapshot>();
+  private allTexts: Map<string, IndexedReceivedText> = new Map<string, IndexedReceivedText>();
 
   // ---- Internal runtime state ----
   private initialized: boolean = false;
   private savedRoomCode: string = '';
   private easyTierWork: Promise<boolean> = Promise.resolve(true);
   private activeSessionToken: number = 0;
+  @Trace controlPage: string | null = null;
   private nextSessionToken: number = 1;
   private sessionGeneration: number = 0;
   private surfaceOwnerLayer: AppLayer | null = null;
   private surfaceOwnerId: string = '';
-  private inForeground: boolean = true;
+  @Trace windowFocused: boolean = false;
+  private desktopInputToken: number = 0;
   private toastTimer: number = -1;
   private kbmUndoTimer: number = -1;
   private decodeTimer: number = -1;
@@ -586,21 +955,20 @@ export class RcAppStore {
   private kbmPrefs: preferences.Preferences | null = null;
   private kbmStore: VirtualKbmStore | null = null;
   private gamepadController: GamepadController | null = null;
-  private imeTargetListener: ((seq: number, field: number) => void) | null = null;
+  private autoImeListener: ((ev: AutoImeEvent) => void) | null = null;
+  private imeChordTextListener: ((generation: number, text: string) => void) | null = null;
+  private confirmedTapListener: ((x: number, y: number) => void) | null = null;
+  private toggleKeyboardListener: (() => void) | null = null;
   private systemKeyListener: ((keyCode: number, down: boolean) => void) | null = null;
   private virtualRumbleListener: ((largeMotor: number, smallMotor: number) => void) | null = null;
   private stopVirtualRumbleListener: (() => void) | null = null;
-  private virtualKbmReleaseListener: (() => void) | null = null;
 
   get dpiMonitor(): MonitorInfo | null {
     if (this.sessionPhase !== SessionPhase.Connected) {
       return null;
     }
-    if (this.currentMonitorIndex < 0 || this.currentMonitorIndex >= this.monitors.length) {
-      return null;
-    }
-    const mon: MonitorInfo = this.monitors[this.currentMonitorIndex];
-    return mon.id.length > 0 && mon.dpiSteps.length > 0 ? mon : null;
+    const mon = this.monitors.find((m: MonitorInfo): boolean => m.index === this.currentMonitorIndex);
+    return mon && mon.id && mon.dpiSteps.length > 0 ? mon : null;
   }
 
   getActiveSessionToken(): number {
@@ -611,8 +979,20 @@ export class RcAppStore {
     return this.gamepadController;
   }
 
-  setImeTargetListener(listener: ((seq: number, field: number) => void) | null): void {
-    this.imeTargetListener = listener;
+  setAutoImeListener(listener: ((ev: AutoImeEvent) => void) | null): void {
+    this.autoImeListener = listener;
+  }
+
+  setImeChordTextListener(listener: ((generation: number, text: string) => void) | null): void {
+    this.imeChordTextListener = listener;
+  }
+
+  setConfirmedTapListener(listener: ((x: number, y: number) => void) | null): void {
+    this.confirmedTapListener = listener;
+  }
+
+  setToggleKeyboardListener(listener: (() => void) | null): void {
+    this.toggleKeyboardListener = listener;
   }
 
   setSystemKeyListener(listener: ((keyCode: number, down: boolean) => void) | null): void {
@@ -625,10 +1005,6 @@ export class RcAppStore {
   ): void {
     this.virtualRumbleListener = onRumble;
     this.stopVirtualRumbleListener = onStop;
-  }
-
-  setVirtualKbmReleaseListener(listener: (() => void) | null): void {
-    this.virtualKbmReleaseListener = listener;
   }
 
   /**
@@ -650,11 +1026,6 @@ export class RcAppStore {
     this.themeMode = snap.themeMode;
     this.appLanguage = snap.language;
     this.customName = snap.deviceName;
-    this.touchMode = snap.touchMode;
-    this.fullscreenOrientation = snap.fullscreenOrientation;
-    this.nativeMultiTouch = snap.nativeMultiTouch;
-    this.clipboardSyncEnabled = snap.clipboardSyncEnabled;
-    this.quality = new QualityPrefs({ showStatsHud: snap.showStatsHud });
     this.feedbackPrefs = appPrefsStore.loadFeedbackPrefs();
     windowEnv.glassTranslucency = this.feedbackPrefs.glassTranslucency;
     windowEnv.glassBlur = this.feedbackPrefs.glassBlur;
@@ -669,26 +1040,48 @@ export class RcAppStore {
       filePicker.cleanupStagedFiles(undefined, ctx);
     }
 
-    RcNative.setEventHandler((eventJson: string): void => {
-      this.handleNativeEventJson(eventJson);
+    RcNative.setStatePatchHandler((domainId: number, patchJson: string): void => {
+      this.handleStatePatch(domainId, patchJson);
     });
-    RcNative.setBinaryHandler((kind: string, sessionToken: number, metaJson: string, data: ArrayBuffer): void => {
+    RcNative.setBinaryHandler((kind: number, sessionToken: number, metaJson: string, data: ArrayBuffer): void => {
       this.handleNativeBinary(kind, sessionToken, metaJson, data);
+    });
+    RcNative.setCursorPosHandler((sessionToken: number, xNorm: number, yNorm: number, visible: boolean): void => {
+      this.handleCursorPos(sessionToken, xNorm, yNorm, visible);
+    });
+    RcNative.onFirstFrame((sessionToken: number): void => {
+      if (sessionToken !== 0 && sessionToken === this.activeSessionToken) {
+        this.hasFirstFrame = true;
+      }
+    });
+    RcNative.setSystemKeyHandler((keyCode: number, down: boolean): void => {
+      this.handleSystemKey(keyCode, down);
     });
 
     const filesDir: string = ctx ? ctx.filesDir : '';
     const effectiveName: string = this.customName.length > 0 ? this.customName : this.modelName;
     try {
-      const err: string = RcNative.init(filesDir, effectiveName);
-      if (err && err.length > 0) {
-        this.initError = err;
-        hilog.error(LOG_DOMAIN, LOG_TAG, 'RcNative.init failed: %{public}s', err);
+      const initConfig: string = JSON.stringify({
+        platform: 'harmonyos',
+        files_dir: filesDir,
+        device_name: effectiveName,
+        lang: windowEnv.effectiveLang,
+        audio_allowed: true,
+      });
+      const rc: number = RcNative.init(initConfig);
+      if (rc !== 0) {
+        this.initError = `Native init failed (${rc})`;
+        hilog.error(LOG_DOMAIN, LOG_TAG, 'RcNative.init failed: %{public}d', rc);
       } else {
         this.initError = null;
-        RcNative.setSelfForm((deviceInfo.deviceType === 'tablet' || deviceInfo.deviceType === '2in1') ? 4 : 3);
-        dispatchControl({ 'op': 'set_language', 'lang': windowEnv.effectiveLang });
-        RcNative.setHevcSupported(RcNative.hasHevcHwDecoder());
-        RcNative.setAudioEnabled(true);
+        dispatchControl({
+          'op': 'set_self_form',
+          'form': (deviceInfo.deviceType === 'tablet' || deviceInfo.deviceType === '2in1') ? 4 : 3,
+        });
+        dispatchControl({ 'op': 'set_audio_enabled', 'enabled': true });
+        if (!ctx) { throw new Error('Preferences context unavailable'); }
+        appPrefsStore.migrateMobilePrefs(ctx);
+        this.applyMobilePrefs(mobileRpc({ 'op': 'get_mobile_prefs' }));
       }
     } catch (e) {
       this.initError = String(e);
@@ -752,15 +1145,6 @@ export class RcAppStore {
     }
   }
 
-  private releaseVirtualKbm(releaseKeys: boolean): void {
-    if (this.virtualKbmReleaseListener !== null) {
-      this.virtualKbmReleaseListener();
-    }
-    if (releaseKeys && this.virtualKbmOpen) {
-      RcNative.releaseAll();
-    }
-  }
-
   private initControllers(ctx: common.UIAbilityContext | undefined): void {
     if (ctx) {
       this.sessionService = new SessionService(ctx);
@@ -773,26 +1157,27 @@ export class RcAppStore {
 
     this.clipboardSync = new ClipboardSyncManager(
       (token: number): boolean => token === this.activeSessionToken && this.sessionPhase === SessionPhase.Connected,
-      (token: number, payload: ClipboardPayload, _manual: boolean): void => {
+      (token: number, payload: ClipboardPayload, manual: boolean): void => {
         if (token !== this.activeSessionToken || this.sessionPhase !== SessionPhase.Connected) {
           return;
         }
         if (payload.text !== null) {
-          RcNative.sendClipboardText(payload.text);
+          RcNative.sendClipboardText(token, payload.text, manual);
         } else if (payload.format === ClipboardPayload.PNG) {
-          RcNative.sendClipboardImage(payload.bytes.slice().buffer);
+          RcNative.sendClipboardImage(token, payload.bytes.slice().buffer, manual);
         }
       },
       (): void => {
-        this.showToast(stringsFor(windowEnv.effectiveLang).fsClipboardUnavailable);
+        this.showToast(Texts.clipboardFsClipboardUnavailable(windowEnv.isChinese));
       },
     );
     this.clipboardSync.enabled(this.clipboardSyncEnabled);
 
     this.gamepadController = new GamepadController({
       onSendState: (state: GamepadState): void => {
-        if (this.sessionPhase === SessionPhase.Connected && this.gamepadDriverStatus !== GDRIVER_UNKNOWN) {
-          RcNative.sendGamepadState(
+        if (this.desktopInputActive && this.gamepadDriverStatus !== GDRIVER_UNKNOWN) {
+          RcNative.feedGamepad(
+            this.activeSessionToken,
             state.slot,
             state.activeMask,
             state.buttons,
@@ -826,32 +1211,26 @@ export class RcAppStore {
 
   // ---- Lifecycle hooks ----
 
-  onForeground(): void {
-    this.inForeground = true;
-    windowEnv.syncFromStorage({ pageVisible: true });
-    if (this.initialized) {
-      RcNative.onForeground();
-      RcNative.setAudioEnabled(true);
-      this.clipboardSync?.resume();
-    }
+  get canSendSessionInput(): boolean {
+    return this.windowFocused && windowEnv.pageVisible && this.layer === AppLayer.Fullscreen &&
+      this.activeSessionToken !== 0 && this.sessionPhase === SessionPhase.Connected && this.inputUnlocked &&
+      this.hasFirstFrame && !this.createDisplayOpen && !isBlockingHint(this.hintCode, this.hasFirstFrame);
   }
 
-  onBackground(): void {
-    this.inForeground = false;
-    windowEnv.syncFromStorage({ pageVisible: false });
-    if (this.initialized) {
-      if (this.hostSupportsMultiTouch) {
-        this.sendTouchFrame([]);
-      }
-      this.virtualGamepadOpen = false;
-      this.gamepadController?.setVirtualActive(false);
+  get desktopInputActive(): boolean {
+    return this.desktopInputToken === this.activeSessionToken && this.canSendSessionInput;
+  }
+
+  setDesktopInteractive(active: boolean): void {
+    this.desktopInputToken = active ? this.activeSessionToken : 0;
+    if (!active) {
       this.gamepadController?.disconnectAll();
-      this.releaseVirtualKbm(true);
-      RcNative.onBackground();
     }
+    this.gamepadController?.setVirtualActive(active && this.virtualGamepadOpen);
   }
 
   onWindowFocusChanged(focused: boolean): void {
+    this.windowFocused = focused;
     this.clipboardSync?.focus(focused);
   }
 
@@ -900,93 +1279,124 @@ export class RcAppStore {
     RcNative.detachSurface(surfaceId);
   }
 
-  setSurfaceSize(surfaceId: string, width: number, height: number): void {
-    if (this.surfaceOwnerId !== surfaceId || width <= 0 || height <= 0) {
-      return;
-    }
-    RcNative.setSurfaceSize(surfaceId, Math.round(width), Math.round(height));
-  }
-
   // ---- Native Event Dispatch ----
 
-  private handleNativeEventJson(rawJson: string): void {
-    const ev: ParsedNativeEvent | null = parseNativeEvent(rawJson);
-    if (ev === null) {
+  private handleCursorPos(sessionToken: number, xNorm: number, yNorm: number, visible: boolean): void {
+    if (sessionToken === 0 || sessionToken !== this.activeSessionToken) {
       return;
     }
-    switch (ev.kind) {
-      case 'devicesUpdated': {
-        this.localDeviceId = ev.payload.localDeviceId;
-        this.ownRelayCount = ev.payload.ownRelayCount;
-        this.ownRelays = ev.payload.ownRelays;
-        const existingById: Map<string, DeviceItem> = new Map<string, DeviceItem>();
-        for (let i = 0; i < this.devices.length; i++) {
-          existingById.set(this.devices[i].id, this.devices[i]);
-        }
-        const merged: DeviceItem[] = [];
-        for (let i = 0; i < ev.payload.devices.length; i++) {
-          const incoming: DeviceItem = ev.payload.devices[i];
-          const existing: DeviceItem | undefined = existingById.get(incoming.id);
-          if (existing !== undefined) {
-            existing.updateFrom(incoming);
-            merged.push(existing);
-          } else {
-            merged.push(incoming);
-          }
-        }
-        this.devices = merged;
-        if (this.activeDevice !== null) {
-          const activeId: string = this.activeDevice.id;
-          for (let i = 0; i < merged.length; i++) {
-            if (merged[i].id === activeId) {
-              this.activeDevice = merged[i];
-              break;
-            }
-          }
-        }
+    hostCursorStore.updatePositionNorm(visible, xNorm, yNorm);
+  }
+
+  private handleSystemKey(keyCode: number, down: boolean): void {
+    if (this.systemKeyListener !== null) {
+      this.systemKeyListener(keyCode, down);
+    }
+  }
+
+  private handleStatePatch(domainId: number, patchJson: string): void {
+    if (domainId === RC_DOMAIN_DEVICES) {
+      const payload: ParsedDevicesPayload | null = parseDevicesPayload(patchJson);
+      if (payload === null) {
         return;
       }
-      case 'filePending': {
-        this.handleIncomingText(ev.payload.peer, ev.payload.text);
-        return;
+      this.localDeviceId = payload.localDeviceId;
+      this.ownRelayCount = payload.ownRelayCount;
+      this.ownRelays = payload.ownRelays;
+      const byId = new Map<string, DeviceItem>();
+      for (const device of this.devices) { byId.set(device.id, device); }
+      this.devices = payload.devices.map((incoming: DeviceItem): DeviceItem => {
+        const current = byId.get(incoming.id);
+        if (!current) { return incoming; }
+        current.updateFrom(incoming);
+        return current;
+      });
+      if (this.activeDevice) { this.activeDevice = this.devices.find((d: DeviceItem): boolean => d.id === this.activeDevice?.id) ?? this.activeDevice; }
+      return;
+    }
+
+    const obj: JsonRecord | null = parseJsonObject(patchJson);
+    if (obj === null) {
+      return;
+    }
+
+    if (domainId === 15) {
+      if (obj['op'] === 'mobile_prefs' && obj['migrated'] === true) {
+        // Queued native callbacks can be older than a synchronous UI write.
+        this.applyMobilePrefs(mobileRpc({ 'op': 'get_mobile_prefs' }));
+      } else if (obj['op'] === 'ui') {
+        this.applyView(mobileRpc({ 'op': 'ui_snapshot' })['view'] as RpcObject);
       }
-      case 'fileTransfersUpdated': {
-        this.handleFileTransfersUpdated(ev.jobs);
-        return;
+      return;
+    }
+    if (domainId === RC_DOMAIN_FILES) {
+      const op: string = readString(obj, 'op', '');
+      const data: string = readString(obj, 'data', '');
+      if (op === 'pending') {
+        const pending = parseFilePendingPayload(data);
+        if (pending !== null) {
+          this.handleIncomingText(pending.peer, pending.text, pending.updatedAtMs || Date.now());
+        }
+      } else if (op === 'transfers') {
+        const jobs = parseFileTransfersPayload(data);
+        if (jobs !== null) {
+          this.handleFileTransfersUpdated(jobs, obj['rows'] as string[][]);
+        }
+      } else if (op === 'file_view') {
+        // An earlier hide/text reply may already have been superseded.
+        this.applyFileRows(mobileRpc({ 'op': 'ui_snapshot' })['rows'] as string[][]);
       }
-      default:
-        break;
+      return;
     }
 
     // Session-scoped events must match activeSessionToken (except 0/global notices).
-    if (ev.sessionToken !== 0 && ev.sessionToken !== this.activeSessionToken) {
+    const sessionToken: number = Math.trunc(readNumber(obj, 'token', 0));
+    if (sessionToken === 0 ? domainId !== RC_DOMAIN_NOTICE : sessionToken !== this.activeSessionToken) {
       return;
     }
 
-    switch (ev.kind) {
-      case 'sessionState': {
+    const view = obj['view'] as RpcObject | undefined;
+    const session = view?.['session'] as RpcObject | undefined;
+    switch (domainId) {
+      case RC_DOMAIN_SESSION: {
+        const op: string = readString(obj, 'op', '');
+        if (op === 'route_changed') {
+          if (this.activeDevice && this.quality.relayOnly !== obj['relay_only']) {
+            this.saveStream({ 'relay_only': obj['relay_only'] as boolean });
+          }
+          break;
+        }
+        if (op === 'host_mac') {
+          const mac: boolean = readBool(obj, 'mac', false);
+          this.hostMac = mac;
+          if (this.activeDevice !== null) {
+            appPrefsStore.saveHostMac(this.activeDevice.id, mac);
+          }
+          break;
+        }
+        if (op === 'host_linux') {
+          this.hostLinux = readBool(obj, 'linux', false);
+          break;
+        }
+        const phase: SessionPhase = parseSessionPhase(session?.['phase'] as string);
+        const message: string = readString(obj, 'message', '');
         const prevPhase: SessionPhase = this.sessionPhase;
-        this.sessionPhase = ev.phase;
-        this.sessionMessage = stringsFor(windowEnv.effectiveLang).localizeNativeMessage(ev.message);
-        if (ev.phase !== SessionPhase.Connected) {
+        this.sessionPhase = phase;
+        this.sessionMessage = localizeNativeMessage(windowEnv.isChinese, message);
+        if (phase !== SessionPhase.Connected) {
           this.hintCode = 0;
           this.hintMessage = '';
         }
-        if (ev.phase === SessionPhase.Connecting) {
-          this.hasFirstFrame = false;
-        }
 
-        if (
-          (ev.phase === SessionPhase.Disconnected || ev.phase === SessionPhase.Error) &&
-          this.layer === AppLayer.Fullscreen
-        ) {
-          this.layer = AppLayer.Hub;
+        if (phase === SessionPhase.Disconnected || phase === SessionPhase.Error) {
+          this.applyView(view as RpcObject);
           this.activeWindow = null;
           this.clearDeferredQualityTimer();
         }
 
-        const resetGamepad: boolean = ev.phase !== SessionPhase.Connected && ev.phase !== SessionPhase.Paused;
+        const resetGamepad: boolean = phase !== SessionPhase.Connected && phase !== SessionPhase.Paused;
         if (resetGamepad) {
+          this.inputUnlocked = false;
           this.confirmedTouchMonitor = -1;
           this.hostSupportsMultiTouch = false;
           this.virtualGamepadOpen = false;
@@ -995,35 +1405,37 @@ export class RcAppStore {
           this.gamepadController?.setVirtualActive(false);
         }
 
-        if (ev.phase === SessionPhase.Paused && this.hostSupportsMultiTouch) {
+        if (phase === SessionPhase.Paused && this.hostSupportsMultiTouch) {
           this.sendTouchFrame([]);
         }
 
-        if (ev.phase !== SessionPhase.Connected) {
+        if (phase !== SessionPhase.Connected) {
           this.pendingPrivacy = null;
           this.clearPrivacyTimeoutTimer();
           this.remoteRelativeMouse = false;
-          this.releaseVirtualKbm(false);
         }
 
         const devId: string = this.activeDevice !== null ? this.activeDevice.id : '';
         const rememberedKbm: boolean = devId.length > 0 ? this.loadDeviceKbmOpen(devId) : false;
         this.virtualKbmOpen = resolveSessionVirtualKbmOpen(
           prevPhase,
-          ev.phase,
+          phase,
           this.virtualKbmOpen,
           this.virtualGamepadOpen,
           rememberedKbm,
         );
 
-        if (ev.phase === SessionPhase.Connected) {
+        if (phase === SessionPhase.Connected) {
           this.clipboardSync?.session(this.activeSessionToken);
           this.clipboardSync?.resume();
           this.applyQualityToNative();
-          RcNative.setWatchWindows(this.layer === AppLayer.Hub ? WATCH_WINDOWS_HUB : WATCH_WINDOWS_OFF);
-        } else if (ev.phase === SessionPhase.Paused) {
+          dispatchControl({ 'op': 'set_watch_windows', 'mode': this.layer === AppLayer.Hub ? WATCH_WINDOWS_HUB : WATCH_WINDOWS_OFF });
+        } else if (phase === SessionPhase.Paused) {
           this.clipboardSync?.session(this.activeSessionToken);
-        } else if (ev.phase === SessionPhase.Disconnected || ev.phase === SessionPhase.Error || ev.phase === SessionPhase.Idle) {
+        } else if (phase === SessionPhase.Disconnected || phase === SessionPhase.Error || phase === SessionPhase.Idle) {
+          if (sessionToken !== 0) {
+            RcNative.mediaEnd(sessionToken);
+          }
           this.clipboardSync?.session(null);
           this.gamepadController?.disconnectAll();
           liveStatsStore.reset();
@@ -1033,38 +1445,33 @@ export class RcAppStore {
         this.syncSessionService();
         break;
       }
-      case 'streamInfo': {
+      case RC_DOMAIN_STREAM_INFO: {
         this.streamMeta = new StreamMeta({
-          width: Math.max(1, ev.meta.width),
-          height: Math.max(1, ev.meta.height),
-          encoder: ev.meta.encoder,
-          fps: ev.meta.fps,
-          maxKbps: ev.meta.maxKbps,
+          width: Math.max(1, Math.trunc(readNumber(obj, 'width', 1))),
+          height: Math.max(1, Math.trunc(readNumber(obj, 'height', 1))),
+          encoder: readString(obj, 'encoder', ''),
+          fps: Math.trunc(readNumber(obj, 'fps', 0)),
+          maxKbps: Math.trunc(readNumber(obj, 'max_kbps', 0)),
         });
-        if (!this.hasFirstFrame && this.activeSessionToken !== 0) {
-          const ms: MediaStats = RcNative.getMediaStats();
-          if (ms.decodedFrames > 0) {
-            this.hasFirstFrame = true;
-          }
-        }
         break;
       }
-      case 'monitors': {
-        const count: number = ev.monitors.length;
-        this.monitors = ev.monitors.slice();
-        this.currentMonitorIndex = count === 0 ? 0 : Math.max(0, Math.min(ev.currentIndex, count - 1));
-        this.confirmedTouchMonitor = count === 0 ? -1 : this.currentMonitorIndex;
+      case RC_DOMAIN_MONITORS: {
+        const monitors: MonitorInfo[] = parseMonitorsPayload(readString(obj, 'monitors_json', ''));
+        this.monitors = monitors;
+        const display = session?.['display'] as RpcObject | null;
+        this.confirmedTouchMonitor = display ? display['index'] as number : -1;
+        this.currentMonitorIndex = Math.max(0, this.confirmedTouchMonitor);
         break;
       }
-      case 'windows': {
-        const preserveOrder: boolean = this.layer === AppLayer.Hub;
-        const updated = reduceWindows(this.windows, this.activeWindow, ev.windows, preserveOrder);
-        this.windows = updated.windows;
-        this.activeWindow = updated.activeWindow;
-        const liveKeys: Set<string> = new Set<string>();
-        for (let i = 0; i < updated.windows.length; i++) {
-          liveKeys.add(updated.windows[i].id);
-        }
+      case RC_DOMAIN_WINDOWS: {
+        const incomingWindows: RunningWindowItem[] = parseWindowsPayload(readString(obj, 'windows_json', ''));
+        this.windows = this.layer === AppLayer.Hub
+          ? keepCardOrder(this.windows.map((w: RunningWindowItem): string => w.id), incomingWindows)
+          : incomingWindows;
+        // A window report refreshes the selected card, not a selection made after it was queued.
+        const selected = this.activeWindow?.id;
+        this.activeWindow = this.windows.find((w: RunningWindowItem): boolean => w.id === selected) ?? null;
+        const liveKeys = new Set<string>(this.windows.map((w: RunningWindowItem): string => w.id));
         const pendingKeys: string[] = Array.from(this.pendingWindowThumbs.keys());
         for (let i = 0; i < pendingKeys.length; i++) {
           if (!liveKeys.has(pendingKeys[i])) {
@@ -1089,19 +1496,20 @@ export class RcAppStore {
         }
         break;
       }
-      case 'stats': {
-        liveStatsStore.apply(ev.stats);
-        if (!this.hasFirstFrame && this.activeSessionToken !== 0) {
-          if (RcNative.getMediaStats().decodedFrames > 0) {
-            this.hasFirstFrame = true;
-          }
-        }
+      case RC_DOMAIN_STATS: {
+        liveStatsStore.apply(new LiveStats({
+          fps: readNumber(obj, 'fps', 0),
+          kbps: readNumber(obj, 'kbps', 0),
+          rttMs: readNumber(obj, 'rtt_ms', 0),
+          pathKind: readString(obj, 'path_kind', ''),
+        }));
         break;
       }
-      case 'hint': {
-        this.hintCode = ev.code;
-        this.hintMessage = stringsFor(windowEnv.effectiveLang).localizeNativeMessage(ev.message);
-        if (ev.code !== HINT_NO_DISPLAY) {
+      case RC_DOMAIN_HINT: {
+        const code: number = Math.trunc(readNumber(obj, 'code', 0));
+        this.hintCode = code;
+        this.hintMessage = localizeNativeMessage(windowEnv.isChinese, readString(obj, 'message', ''));
+        if (code !== HINT_NO_DISPLAY) {
           this.noDisplayDismissed = false;
           if (this.createDisplayForNoDisplay) {
             this.createDisplayOpen = false;
@@ -1112,168 +1520,185 @@ export class RcAppStore {
         }
         break;
       }
-      case 'notice': {
-        if (ev.message.length > 0) {
-          this.showToast(stringsFor(windowEnv.effectiveLang).localizeNativeMessage(ev.message));
+      case RC_DOMAIN_NOTICE: {
+        const msg: string = readString(obj, 'message', '');
+        if (msg.length > 0) {
+          this.showToast(localizeNativeMessage(windowEnv.isChinese, msg));
         }
         break;
       }
-      case 'cursorUse': {
-        hostCursorStore.useCursor(ev.id);
-        break;
-      }
-      case 'cursorHidden': {
-        hostCursorStore.setCursorHidden();
-        break;
-      }
-      case 'cursorMeta': {
-        hostCursorStore.setCursorMeta(ev.cursorKind);
-        break;
-      }
-      case 'cursorPos': {
-        hostCursorStore.updatePosition(ev.visible, ev.x, ev.y);
-        break;
-      }
-      case 'imeTarget': {
-        if (this.imeTargetListener !== null) {
-          this.imeTargetListener(ev.seq, ev.field);
+      case RC_DOMAIN_CURSOR: {
+        const op: string = readString(obj, 'op', '');
+        if (op === 'use') {
+          hostCursorStore.useCursor(Math.trunc(readNumber(obj, 'id', 0)));
+        } else if (op === 'hidden') {
+          hostCursorStore.setCursorHidden();
+        } else if (op === 'meta') {
+          hostCursorStore.setCursorMeta(Math.trunc(readNumber(obj, 'kind', 0)));
         }
         break;
       }
-      case 'systemKey': {
-        if (this.systemKeyListener !== null) {
-          this.systemKeyListener(ev.keyCode, ev.down);
+      case RC_DOMAIN_AUDIO: {
+        const audio: AudioState | null = parseAudioStatePayload(readString(obj, 'audio_json', ''));
+        if (audio !== null) {
+          this.audio = audio;
         }
         break;
       }
-      case 'relativeMouse': {
-        this.remoteRelativeMouse = ev.active;
-        if (ev.active) {
-          hostCursorStore.hideHostCursor();
-        }
-        break;
-      }
-      case 'touchCapability': {
-        this.hostSupportsMultiTouch = ev.supported;
-        if (!ev.supported) {
-          this.confirmedTouchMonitor = -1;
-        }
-        break;
-      }
-      case 'hostMac': {
-        this.hostMac = ev.mac;
-        if (this.activeDevice !== null) {
-          appPrefsStore.saveHostMac(this.activeDevice.id, ev.mac);
-        }
-        break;
-      }
-      case 'hostLinux': {
-        this.hostLinux = ev.linux;
-        break;
-      }
-      case 'vdisplayError': {
-        this.vdisplayError = ev.message.length > 0 ? ev.message : null;
-        if (this.vdisplayError !== null && !this.createDisplayOpen) {
-          this.showToast(stringsFor(windowEnv.effectiveLang).localizeNativeMessage(this.vdisplayError));
-        }
-        break;
-      }
-      case 'vdriverStatus': {
-        this.vdriverStatus = ev.status;
-        this.vdriverError = ev.error;
-        this.maybeAutoOpenNoDisplay();
-        break;
-      }
-      case 'vdisplayPref': {
-        this.vdisplayPref = ev.pref;
-        this.maybeAutoOpenNoDisplay();
-        break;
-      }
-      case 'gamepadDriverStatus': {
-        const prevStatus: number = this.gamepadDriverStatus;
-        this.gamepadDriverStatus = ev.status;
-        this.gamepadDriverError = ev.error;
-        if (ev.status === GDRIVER_NOT_INSTALLED || ev.status === GDRIVER_FAILED) {
-          this.gamepadDriverBannerDismissed = false;
-        }
-        const strings = stringsFor(windowEnv.effectiveLang);
-        if (ev.status === GDRIVER_INSTALLED && prevStatus !== GDRIVER_UNKNOWN && prevStatus !== GDRIVER_INSTALLED) {
-          this.showToast(strings.gamepadDriverInstalled);
-        } else if (ev.status === GDRIVER_FAILED) {
-          const msg: string = ev.error.length > 0
-            ? `${strings.gamepadDriverFailed}: ${strings.localizeNativeMessage(ev.error)}`
-            : strings.gamepadDriverFailed;
-          this.showToast(msg);
-        }
-        break;
-      }
-      case 'gamepadRumble': {
-        this.gamepadController?.onRumble(ev.slot, ev.largeMotor, ev.smallMotor);
-        break;
-      }
-      case 'privacyScreenState': {
-        this.clearPrivacyTimeoutTimer();
-        this.privacyScreen = ev.on;
-        this.privacyAllowed = ev.allowed;
-        this.privacyPhysical = ev.on && ev.physical;
-        this.privacyNotice = ev.error;
-        this.pendingPrivacy = null;
-        if (ev.allowed && this.activeDevice !== null) {
-          RcNative.sendLockOnDisconnect(this.activeDevice.id, this.activeSessionToken, this.vdisplayPref.lockOnDisconnect);
-        }
-        break;
-      }
-      case 'lockState': {
-        this.remoteLocked = ev.locked;
-        this.remoteCanUnlock = ev.canUnlock;
-        if (!ev.locked) {
-          this.autoUnlockAttemptedToken = 0;
-          this.unlockBusy = false;
-          this.unlockError = null;
-          this.pendingUnlockSave = null;
-        } else if (ev.canUnlock) {
-          this.maybeAutoUnlock();
-        }
-        break;
-      }
-      case 'unlockResult': {
-        const strings = stringsFor(windowEnv.effectiveLang);
-        this.unlockBusy = false;
-        this.unlockError = ev.ok ? null : strings.unlockResultError(ev.reasonCode);
-        const pending: PendingUnlockSave | null = this.pendingUnlockSave;
-        this.pendingUnlockSave = null;
-        if (ev.ok && pending !== null) {
-          const existingAuto: boolean = this.unlockVaultMeta.get(pending.hostId)?.auto ?? false;
-          UnlockVault.save(pending.hostId, pending.secret, pending.isPin, existingAuto)
-            .then((saved: boolean): void => {
-              if (saved) {
-                this.unlockVaultMeta = UnlockVault.listMeta();
-              }
-            })
-            .catch(() => {});
-        } else if (!ev.ok && this.unlockError !== null) {
-          this.showToast(this.unlockError);
-        }
-        break;
-      }
-      case 'routeChanged': {
-        if (this.quality.relayOnly !== ev.relayOnly) {
-          const next: QualityPrefs = new QualityPrefs({
-            resPreset: this.quality.resPreset,
-            fpsPreset: this.quality.fpsPreset,
-            mbpsPreset: this.quality.mbpsPreset,
-            relayOnly: ev.relayOnly,
-            showStatsHud: this.quality.showStatsHud,
-          });
-          this.quality = next;
-          if (this.activeDevice !== null) {
-            appPrefsStore.saveDeviceQualityPrefs(this.activeDevice.id, next);
+      case RC_DOMAIN_VDISPLAY: {
+        const op: string = readString(obj, 'op', '');
+        if (op === 'driver_status') {
+          this.vdriverStatus = Math.trunc(readNumber(obj, 'status', 0));
+          this.vdriverError = readString(obj, 'error', '');
+          this.maybeAutoOpenNoDisplay();
+        } else if (op === 'error') {
+          const msg: string = readString(obj, 'message', '');
+          this.vdisplayError = msg.length > 0 ? msg : null;
+          if (this.vdisplayError !== null && !this.createDisplayOpen) {
+            this.showToast(localizeNativeMessage(windowEnv.isChinese, this.vdisplayError));
+          }
+        } else if (op === 'pref') {
+          const pref: VdisplayPref | null = parseVdisplayPrefPayload(readString(obj, 'pref_json', ''));
+          if (pref !== null) {
+            this.vdisplayPref = pref;
+            this.maybeAutoOpenNoDisplay();
           }
         }
         break;
       }
-      case 'audioState': {
-        this.audio = ev.audio;
+      case RC_DOMAIN_SECURITY: {
+        const op: string = readString(obj, 'op', '');
+        if (op === 'privacy') {
+          this.clearPrivacyTimeoutTimer();
+          const privacy = session?.['privacy'] as RpcObject;
+          const allowed = privacy['allowed'] === true;
+          this.privacyScreen = privacy['mode'] !== 'off';
+          this.privacyAllowed = allowed;
+          this.privacyPhysical = privacy['mode'] === 'physical';
+          this.privacyNotice = readString(obj, 'error', '');
+          this.pendingPrivacy = null;
+          if (allowed && this.activeDevice !== null) {
+            dispatchControl({
+              'op': 'send_lock_on_disconnect',
+              'id': this.activeDevice.id,
+              'token': this.activeSessionToken,
+              'on': this.vdisplayPref.lockOnDisconnect,
+            });
+          }
+        } else if (op === 'lock_state') {
+          const locked: boolean = readBool(obj, 'locked', false);
+          const canUnlock: boolean = readBool(obj, 'can_unlock', false);
+          this.inputUnlocked = obj['locked'] === false;
+          this.remoteLocked = locked;
+          this.remoteCanUnlock = canUnlock;
+          if (!locked) {
+            this.autoUnlockAttemptedToken = 0;
+            this.unlockBusy = false;
+            this.unlockError = null;
+            this.pendingUnlockSave = null;
+          } else if (canUnlock) {
+            this.maybeAutoUnlock();
+          }
+        } else if (op === 'unlock_result') {
+          const zh = windowEnv.isChinese;
+          const ok: boolean = readBool(obj, 'ok', false);
+          const reasonCode: number = Math.trunc(readNumber(obj, 'reason', 0));
+          this.unlockBusy = false;
+          this.unlockError = ok ? null : unlockResultError(zh, reasonCode);
+          const pending: PendingUnlockSave | null = this.pendingUnlockSave;
+          this.pendingUnlockSave = null;
+          if (ok && pending !== null) {
+            const existingAuto: boolean = this.unlockVaultMeta.get(pending.hostId)?.auto ?? false;
+            UnlockVault.save(pending.hostId, pending.secret, pending.isPin, existingAuto)
+              .then((saved: boolean): void => {
+                if (saved) {
+                  this.unlockVaultMeta = UnlockVault.listMeta();
+                }
+              })
+              .catch(() => {});
+          } else if (!ok && this.unlockError !== null) {
+            this.showToast(this.unlockError);
+          }
+        }
+        break;
+      }
+      case RC_DOMAIN_INPUT: {
+        const op: string = readString(obj, 'op', '');
+        if (op === 'relative_mouse') {
+          const active: boolean = readBool(obj, 'active', false);
+          this.remoteRelativeMouse = active;
+          if (active) {
+            hostCursorStore.hideHostCursor();
+          }
+        } else if (op === 'touch_capability') {
+          const supported: boolean = readBool(obj, 'supported', false);
+          this.hostSupportsMultiTouch = supported;
+          if (!supported) {
+            this.confirmedTouchMonitor = -1;
+          }
+        } else if (op === 'ime_target') {
+          if (obj['seq'] === 0 && obj['field'] === 0) {
+            this.inputUnlocked = false;
+            this.hostSupportsMultiTouch = false;
+            this.gamepadDriverStatus = GDRIVER_UNKNOWN;
+          }
+          const rawAuto = obj['auto_ime'];
+          if (
+            this.autoImeListener !== null &&
+            rawAuto !== undefined &&
+            rawAuto !== null &&
+            typeof rawAuto === 'object'
+          ) {
+            const autoObj: JsonRecord = rawAuto as JsonRecord;
+            this.autoImeListener({
+              open: readBool(autoObj, 'open', false),
+              field: Math.trunc(readNumber(autoObj, 'field', 0)),
+              x: readNumber(autoObj, 'x', 0),
+              y: readNumber(autoObj, 'y', 0),
+              openedBar: readBool(autoObj, 'opened_bar', false),
+              closeBar: readBool(autoObj, 'close_bar', false),
+            });
+          }
+        } else if (op === 'ime_chord_text') {
+          if (this.imeChordTextListener !== null) {
+            this.imeChordTextListener(
+              Math.trunc(readNumber(obj, 'generation', 0)),
+              readString(obj, 'text', ''),
+            );
+          }
+        } else if (op === 'confirmed_tap') {
+          if (this.confirmedTapListener !== null) {
+            this.confirmedTapListener(readNumber(obj, 'x', 0), readNumber(obj, 'y', 0));
+          }
+        } else if (op === 'toggle_keyboard') {
+          if (this.toggleKeyboardListener !== null) {
+            this.toggleKeyboardListener();
+          }
+        } else if (op === 'gamepad_rumble') {
+          this.gamepadController?.onRumble(
+            Math.trunc(readNumber(obj, 'slot', 0)),
+            Math.trunc(readNumber(obj, 'large_motor', 0)),
+            Math.trunc(readNumber(obj, 'small_motor', 0)),
+          );
+        } else if (op === 'gamepad_driver') {
+          const status: number = Math.trunc(readNumber(obj, 'status', 0));
+          const errMsg: string = readString(obj, 'error', '');
+          const prevStatus: number = this.gamepadDriverStatus;
+          this.gamepadDriverStatus = status;
+          this.gamepadDriverError = errMsg;
+          if (status === GDRIVER_NOT_INSTALLED || status === GDRIVER_FAILED) {
+            this.gamepadDriverBannerDismissed = false;
+          }
+          const zh = windowEnv.isChinese;
+          if (status === GDRIVER_INSTALLED && prevStatus !== GDRIVER_UNKNOWN && prevStatus !== GDRIVER_INSTALLED) {
+            this.showToast(Texts.gamepadGamepadDriverInstalled(zh));
+          } else if (status === GDRIVER_FAILED) {
+            const msg: string = errMsg.length > 0
+              ? `${Texts.gamepadGamepadDriverFailed(zh)}: ${localizeNativeMessage(zh, errMsg)}`
+              : Texts.gamepadGamepadDriverFailed(zh);
+            this.showToast(msg);
+          }
+        }
         break;
       }
       default:
@@ -1281,32 +1706,37 @@ export class RcAppStore {
     }
   }
 
-  private handleNativeBinary(kind: string, sessionToken: number, metaJson: string, data: ArrayBuffer): void {
-    if (sessionToken !== 0 && sessionToken !== this.activeSessionToken) {
+  private handleNativeBinary(kind: number, sessionToken: number, metaJson: string, data: ArrayBuffer): void {
+    if (sessionToken === 0 || sessionToken !== this.activeSessionToken) {
       return;
     }
-    if (kind === 'clipboard') {
-      const meta = parseClipboardMeta(metaJson);
-      if (meta !== null) {
-        this.clipboardSync?.remote(sessionToken, meta.format, new Uint8Array(data));
-      }
+    const meta = parseJsonObject(quoteU64Fields(metaJson));
+    if (meta === null) {
       return;
     }
-    if (kind === 'appIcon') {
-      const meta = parseAppIconMeta(metaJson);
-      if (meta !== null && data.byteLength > 0) {
-        this.pendingAppIcons.set(meta.appKey, data.slice(0));
+    if (kind === RC_BIN_CLIPBOARD) {
+      const format: number = Math.trunc(readNumber(meta, 'format', 0));
+      const fingerprint = readString(meta, 'fingerprint');
+      this.clipboardSync?.remote(sessionToken, format, new Uint8Array(data), (): void => {
+        dispatchU64Command({ 'op': 'clipboard_applied', 'token': sessionToken, 'fingerprint': fingerprint });
+      });
+      return;
+    }
+    if (kind === RC_BIN_APP_ICON) {
+      const appKey: string = readString(meta, 'app_key', '');
+      if (appKey.length > 0 && data.byteLength > 0) {
+        this.pendingAppIcons.set(appKey, data.slice(0));
         this.scheduleCoalescedDecode();
       }
       return;
     }
-    if (kind === 'windowThumb') {
-      const meta = parseWindowThumbMeta(metaJson);
-      if (meta !== null && data.byteLength > 0) {
-        if (this.pendingWindowThumbs.has(meta.hwndKey)) {
-          this.pendingWindowThumbs.delete(meta.hwndKey);
+    if (kind === RC_BIN_WINDOW_THUMB) {
+      const hwndKey = readString(meta, 'hwnd');
+      if (hwndKey.length > 0 && data.byteLength > 0) {
+        if (this.pendingWindowThumbs.has(hwndKey)) {
+          this.pendingWindowThumbs.delete(hwndKey);
         }
-        this.pendingWindowThumbs.set(meta.hwndKey, data.slice(0));
+        this.pendingWindowThumbs.set(hwndKey, data.slice(0));
         while (this.pendingWindowThumbs.size > MAX_WINDOW_THUMBS) {
           const oldestKey: string | undefined = this.pendingWindowThumbs.keys().next().value;
           if (oldestKey === undefined) {
@@ -1318,12 +1748,22 @@ export class RcAppStore {
       }
       return;
     }
-    if (kind === 'cursorShape') {
-      const meta: ParsedCursorShapeMeta | null = parseCursorShapeMeta(metaJson);
-      if (meta !== null && data.byteLength >= meta.glyph.width * meta.glyph.height * 4) {
-        this.pendingCursorShapes.set(meta.id, {
-          id: meta.id,
-          glyph: meta.glyph,
+    if (kind === RC_BIN_CURSOR_SHAPE) {
+      const id: number = Math.trunc(readNumber(meta, 'id', 0));
+      const width: number = Math.trunc(readNumber(meta, 'width', 0));
+      const height: number = Math.trunc(readNumber(meta, 'height', 0));
+      if (width > 0 && height > 0 && data.byteLength >= width * height * 4) {
+        const glyph: CursorGlyph = {
+          width,
+          height,
+          displayWidth: Math.max(1, Math.trunc(readNumber(meta, 'disp_w', width))),
+          displayHeight: Math.max(1, Math.trunc(readNumber(meta, 'disp_h', height))),
+          hotX: Math.trunc(readNumber(meta, 'hot_x', 0)),
+          hotY: Math.trunc(readNumber(meta, 'hot_y', 0)),
+        };
+        this.pendingCursorShapes.set(id, {
+          id,
+          glyph,
           data: data.slice(0),
           cursorGen: hostCursorStore.getSessionGeneration(),
         });
@@ -1532,6 +1972,7 @@ export class RcAppStore {
 
   connectDevice(device: DeviceItem, displayOverride: string = ''): void {
     this.ensureInitialized();
+    if (this.initError !== null) { this.showToast(this.initError); return; }
     this.resetSessionStateInternal();
 
     const token: number = this.nextSessionToken++;
@@ -1550,63 +1991,101 @@ export class RcAppStore {
     this.sessionMessage = '';
 
     const spec: PhoneDisplaySpec = this.phoneSpec;
-    const err: string = RcNative.connect(
-      device.id,
-      3840,
-      2160,
-      60,
-      quality.relayOnly,
-      spec.width,
-      spec.height,
-      spec.hz,
-      WATCH_WINDOWS_HUB,
-      token,
-      displayOverride,
-    );
-    if (err && err.length > 0) {
+    RcNative.mediaBegin(token);
+    const connectCmd: Record<string, string | number | boolean> = {
+      'op': 'connect',
+      'id': device.id,
+      'fit_w': 3840,
+      'fit_h': 2160,
+      'fps': 60,
+      'relay_only': quality.relayOnly,
+      'screen_w': spec.width,
+      'screen_h': spec.height,
+      'screen_hz': spec.hz,
+      'watch_windows': WATCH_WINDOWS_HUB,
+      'token': token,
+    };
+    if (displayOverride.length > 0) {
+      connectCmd['display_override'] = displayOverride;
+    }
+    const resp: JsonRecord | null = dispatchControlResp(connectCmd);
+    const ok: boolean = resp !== null && readBool(resp, 'ok', false);
+    if (!ok) {
+      RcNative.mediaEnd(token);
+      const err: string = resp !== null ? readString(resp, 'error', 'connect failed') : 'connect failed';
       this.sessionPhase = SessionPhase.Error;
-      this.sessionMessage = stringsFor(windowEnv.effectiveLang).localizeNativeMessage(err);
+      this.sessionMessage = localizeNativeMessage(windowEnv.isChinese, err);
     } else {
-      RcNative.setQuality(0, 0, HUB_PREVIEW_SHORT, HUB_PREVIEW_FPS, HUB_PREVIEW_KBPS, false, false);
+      dispatchControl({
+        'op': 'set_quality',
+        'fit_w': 0,
+        'fit_h': 0,
+        'short_side': HUB_PREVIEW_SHORT,
+        'fps': HUB_PREVIEW_FPS,
+        'kbps': HUB_PREVIEW_KBPS,
+        'yuv444': false,
+        'auto_fps': false,
+      });
     }
     this.syncSessionService();
   }
 
+  private applyView(view: RpcObject): void {
+    const session = view['session'] as RpcObject | null;
+    if (session === null || session['token'] !== this.activeSessionToken) { return; }
+    this.layer = view['layer'] === 'fullscreen' ? AppLayer.Fullscreen : AppLayer.Hub;
+    this.controlPage = session['page'] as string | null;
+  }
+
+  sessionUi(event: RpcObject): RpcObject {
+    const result = mobileRpc({ 'op': 'ui_session', 'token': this.activeSessionToken, 'event': event });
+    if (result['view']) { this.applyView(result['view'] as RpcObject); }
+    const commits = result['commits'] as RpcObject | undefined;
+    if (commits) {
+      for (const ctl of Object.keys(commits)) { this.commitVolume(ctl, commits[ctl] as number); }
+    }
+    return result;
+  }
+
   disconnectSession(): void {
-    RcNative.disconnect();
+    const token = this.activeSessionToken;
+    if (token !== 0) {
+      const result = mobileRpc({ 'op': 'ui_disconnect', 'token': token });
+      if (result['ok'] !== true && this.sessionPhase !== SessionPhase.Error) { return; }
+      RcNative.mediaEnd(token);
+    }
     this.resetSessionStateInternal();
     this.layer = AppLayer.Devices;
   }
 
   enterFullscreen(windowItem?: RunningWindowItem | null): void {
+    if (this.sessionUi({ 'action': 'fullscreen', 'hwnd': windowItem?.id ?? '0' })['ok'] !== true) { return; }
     const prevActiveWindow: RunningWindowItem | null = this.activeWindow;
     if (windowItem !== undefined && windowItem !== null) {
       this.activeWindow = windowItem;
-      RcNative.focusWindow(windowItem.id);
+      dispatchU64Command({ 'op': 'focus_window', 'hwnd': windowItem.id });
     } else {
       this.activeWindow = null;
       if (prevActiveWindow !== null) {
-        RcNative.focusWindow('0');
+        dispatchControl({ 'op': 'focus_window', 'hwnd': 0 });
       }
     }
-    this.layer = AppLayer.Fullscreen;
-    RcNative.setWatchWindows(WATCH_WINDOWS_OFF);
+    dispatchControl({ 'op': 'set_watch_windows', 'mode': WATCH_WINDOWS_OFF });
     this.deferLayerQuality(ENTER_FULLSCREEN_QUALITY_DELAY_MS);
   }
 
   exitFullscreen(): void {
+    if (this.sessionUi({ 'action': 'hub' })['ok'] !== true) { return; }
     const prevActiveWindow: RunningWindowItem | null = this.activeWindow;
-    this.releaseVirtualKbm(false);
     this.virtualGamepadOpen = false;
     this.virtualKbmOpen = false;
     this.gamepadController?.setVirtualActive(false);
     this.activeWindow = null;
-    this.layer = AppLayer.Hub;
-    RcNative.releaseAll();
+    dispatchControl({ 'op': 'release_all' });
     if (prevActiveWindow !== null) {
-      RcNative.focusWindow('0');
+      dispatchControl({ 'op': 'focus_window', 'hwnd': 0 });
     }
-    RcNative.setWatchWindows(WATCH_WINDOWS_HUB);
+    dispatchControl({ 'op': 'set_watch_windows', 'mode': WATCH_WINDOWS_HUB });
     this.deferLayerQuality(EXIT_FULLSCREEN_QUALITY_DELAY_MS);
   }
 
@@ -1614,26 +2093,9 @@ export class RcAppStore {
     this.disconnectSession();
   }
 
-  confirmInitialDisplay(): boolean {
-    if (this.activeSessionToken <= 0) {
-      return false;
-    }
-    return RcNative.confirmInitialDisplay(this.activeSessionToken);
-  }
-
-  requestKeyframe(): void {
-    RcNative.requestKeyframe();
-  }
-
-  fallbackToH264(): boolean {
-    if (this.activeSessionToken <= 0) {
-      return false;
-    }
-    return RcNative.fallbackToH264(this.activeSessionToken);
-  }
-
   private resetSessionStateInternal(): void {
     this.activeSessionToken = 0;
+    this.controlPage = null;
     this.sessionGeneration += 1;
     this.clearDecodeTimer();
     this.clearHubAssetsBumpTimer();
@@ -1669,6 +2131,7 @@ export class RcAppStore {
     this.privacyAllowed = false;
     this.privacyNotice = '';
     this.pendingPrivacy = null;
+    this.inputUnlocked = false;
     this.remoteLocked = false;
     this.remoteCanUnlock = false;
     this.unlockBusy = false;
@@ -1693,30 +2156,33 @@ export class RcAppStore {
   // ---- Devices, Relay, Trust, Paste & Diagnostics ----
 
   triggerScan(): void {
-    RcNative.triggerScan();
+    dispatchControl({ 'op': 'trigger_scan' });
   }
 
   async pasteCode(rawCode: string): Promise<void> {
     const trimmed: string = rawCode.trim();
-    const strings = stringsFor(windowEnv.effectiveLang);
+    const zh = windowEnv.isChinese;
     if (trimmed.length === 0) {
-      this.pasteFeedback = { ok: false, message: strings.pasteEmptyError };
+      this.pasteFeedback = { ok: false, message: Texts.devicesPasteEmptyError(zh) };
       return;
     }
     this.pasteBusy = true;
     try {
-      const resultJson: string = await RcNative.pasteCode(trimmed);
+      const resultJson: string = await RcNative.dispatchJsonAsync(JSON.stringify({
+        'op': 'paste_code',
+        'text': trimmed,
+      }));
       let ok: boolean = false;
-      let message: string = strings.pasteParseError;
+      let message: string = Texts.devicesPasteParseError(zh);
       if (resultJson && resultJson.length > 0) {
         try {
           const parsed: Record<string, Object> = JSON.parse(resultJson) as Record<string, Object>;
           ok = parsed['ok'] === true;
           if (typeof parsed['message'] === 'string' && (parsed['message'] as string).length > 0) {
-            message = strings.localizeNativeMessage(parsed['message'] as string);
+            message = localizeNativeMessage(zh, parsed['message'] as string);
           }
         } catch {
-          message = strings.localizeNativeMessage(resultJson);
+          message = localizeNativeMessage(zh, resultJson);
         }
       }
       this.pasteFeedback = { ok, message };
@@ -1764,10 +2230,6 @@ export class RcAppStore {
     dispatchControl({ 'op': 'set_primary_relay', 'url': url });
   }
 
-  removeOwnRelay(url: string): void {
-    RcNative.removeOwnRelay(url);
-  }
-
   private async restoreEasyTier(): Promise<boolean> {
     try {
       const code = await restoreRoomCode(appPrefsStore, sealRoomCode, openRoomCode,
@@ -1787,14 +2249,15 @@ export class RcAppStore {
 
   private applyNativeRoom(code: string): boolean {
     try {
-      return RcNative.setEasyTier(code);
+      const resp: JsonRecord | null = dispatchControlResp({ 'op': 'set_easytier', 'code': code });
+      return resp !== null && readBool(resp, 'ok', false);
     } catch {
       return false;
     }
   }
 
   private easyTierFailure(storage: boolean): boolean {
-    const en = stringsFor(windowEnv.effectiveLang).isEn;
+    const en = windowEnv.effectiveLang === 'en';
     const message = storage
       ? (en ? 'EasyTier secure storage is unavailable.' : 'EasyTier 安全存储不可用')
       : (en ? 'EasyTier settings were saved but could not be applied.' : 'EasyTier 配置已保存，但未能生效');
@@ -1846,35 +2309,44 @@ export class RcAppStore {
       const payload: string = (netInfoJson !== undefined && netInfoJson.length > 0 && netInfoJson !== '{}')
         ? netInfoJson
         : (this.networkWatcher !== null ? await this.networkWatcher.getDoctorNetInfoJson() : '{}');
-      const raw: string = await RcNative.diagnoseNetwork(payload, 'harmonyos');
-      const report: NetworkCheckReport | null = parseNetworkCheckReport(raw);
+      const raw: string = await RcNative.dispatchJsonAsync(JSON.stringify({
+        'op': 'diagnose_network',
+        'net_info_json': payload,
+        'platform': 'harmonyos',
+      }));
+      const envelope: JsonRecord | null = parseJsonObject(raw);
+      const reportObj: JsonRecord | null = envelope !== null ? asRecord(envelope['report']) : null;
+      const report: NetworkCheckReport | null = envelope !== null && readBool(envelope, 'ok', false) && reportObj !== null
+        ? parseNetworkCheckReport(reportObj)
+        : null;
       if (report !== null) {
         this.networkCheck = { kind: 'done', report };
       } else {
-        this.networkCheck = { kind: 'failed', message: raw || 'Network check failed' };
+        const errMsg: string = envelope !== null ? readString(envelope, 'error', raw || 'Network check failed') : (raw || 'Network check failed');
+        this.networkCheck = { kind: 'failed', message: errMsg };
       }
     } catch (e) {
       this.networkCheck = { kind: 'failed', message: String(e) };
     }
   }
 
-  clearNetworkCheck(): void {
-    this.networkCheck = NETWORK_CHECK_IDLE;
-  }
-
   // ---- Monitors, Windows & Virtual Displays ----
 
   selectMonitor(index: number): void {
-    if (index < 0 || index >= this.monitors.length) {
-      return;
-    }
+    const monitor = this.monitors.find((m: MonitorInfo): boolean => m.index === index);
+    if (!monitor) { return; }
+    const resolved = this.sessionUi({ 'action': 'resolve_display', 'id': monitor.id })['index'];
+    if (resolved !== index || this.sessionUi({ 'action': 'focus', 'hwnd': '0' })['ok'] !== true) { return; }
     const changed: boolean = index !== this.currentMonitorIndex;
     this.activeWindow = null;
     this.currentMonitorIndex = index;
-    if (changed && this.hostSupportsMultiTouch) {
-      this.sendTouchFrame([]);
+    if (changed) {
+      if (this.hostSupportsMultiTouch) {
+        this.sendTouchFrame([]);
+      }
+      RcNative.mediaMarkStreamSwitch(this.activeSessionToken);
     }
-    RcNative.selectMonitor(index);
+    dispatchControl({ 'op': 'select_monitor', 'index': index });
   }
 
   setMonitorDpi(monitorId: string, dpiPercent: number): void {
@@ -1885,7 +2357,7 @@ export class RcAppStore {
       nextMap.set(monitorId, dpiPercent);
     }
     this.sessionMonitorDpi = nextMap;
-    RcNative.setMonitorDpi(monitorId, dpiPercent);
+    dispatchControl({ 'op': 'set_monitor_dpi', 'id': monitorId, 'dpi': dpiPercent });
   }
 
   setRememberMonitorDpi(enabled: boolean): void {
@@ -1899,56 +2371,14 @@ export class RcAppStore {
     dispatchControl({ 'op': 'set_remember_monitor_dpi', 'id': this.activeDevice.id, 'token': this.activeSessionToken, 'enabled': enabled });
   }
 
-  focusWindow(target: RunningWindowItem | string): void {
-    const hwnd: string = typeof target === 'string' ? target : target.id;
-    let win: RunningWindowItem | null = typeof target === 'string' ? null : target;
-    if (win === null) {
-      for (let i = 0; i < this.windows.length; i++) {
-        if (this.windows[i].id === hwnd) {
-          win = this.windows[i];
-          break;
-        }
-      }
-    }
-    const alreadySelected: boolean = this.activeWindow !== null && this.activeWindow.id === hwnd;
-    if (win !== null) {
-      const monitorChanged: boolean = win.monitor >= 0 &&
-        win.monitor < this.monitors.length &&
-        win.monitor !== this.currentMonitorIndex;
-      this.activeWindow = win;
-      if (win.monitor >= 0 && win.monitor < this.monitors.length) {
-        this.currentMonitorIndex = win.monitor;
-      }
-      if (monitorChanged && this.hostSupportsMultiTouch) {
-        this.sendTouchFrame([]);
-      }
-    }
-    RcNative.focusWindow(hwnd);
-    if (alreadySelected && this.layer === AppLayer.Hub && this.sessionPhase === SessionPhase.Connected) {
-      this.layer = AppLayer.Fullscreen;
-      RcNative.setWatchWindows(WATCH_WINDOWS_OFF);
-      this.deferLayerQuality(ENTER_FULLSCREEN_QUALITY_DELAY_MS);
-    } else {
-      this.applyQualityToNative();
-    }
-  }
-
   focusWindowForPreview(hwnd: string): void {
-    for (let i = 0; i < this.windows.length; i++) {
-      if (this.windows[i].id === hwnd) {
-        const win: RunningWindowItem = this.windows[i];
-        this.activeWindow = win;
-        if (win.monitor >= 0 && win.monitor < this.monitors.length) {
-          this.currentMonitorIndex = win.monitor;
-        }
-        break;
-      }
+    if (this.sessionUi({ 'action': 'focus', 'hwnd': hwnd })['ok'] !== true) { return; }
+    const win = this.windows.find((w: RunningWindowItem): boolean => w.id === hwnd) ?? null;
+    this.activeWindow = win;
+    if (win && this.monitors.some((m: MonitorInfo): boolean => m.index === win.monitor)) {
+      this.currentMonitorIndex = win.monitor;
     }
-    RcNative.focusWindowForPreview(this.activeSessionToken, hwnd);
-  }
-
-  finishLivePreviewFocus(): void {
-    dispatchControl({ 'op': 'finish_live_preview_focus', 'token': this.activeSessionToken });
+    dispatchU64Command({ 'op': 'focus_window_for_preview', 'token': this.activeSessionToken, 'hwnd': hwnd });
   }
 
   moveWindowToMonitor(hwnd: string, monitorIndex: number): void {
@@ -1971,7 +2401,11 @@ export class RcAppStore {
     if (updated) {
       this.windows = nextWindows;
     }
-    RcNative.moveWindowToMonitor(hwnd, targetIdx);
+    dispatchU64Command({
+      'op': 'move_window_to_monitor',
+      'hwnd': hwnd,
+      'monitor': targetIdx,
+    });
   }
 
   openCreateDisplay(forNoDisplay: boolean = false): void {
@@ -2020,65 +2454,78 @@ export class RcAppStore {
       return;
     }
     this.vdisplayError = null;
-    RcNative.createVirtualDisplay(
-      this.activeDevice.id,
-      followController,
-      width,
-      height,
-      hz,
-      markHasAuto,
-      isAutoKind,
-    );
+    dispatchControl({
+      'op': 'create_virtual_display',
+      'id': this.activeDevice.id,
+      'follow_controller': followController,
+      'width': width,
+      'height': height,
+      'hz': hz,
+      'mark_has_auto': markHasAuto,
+      'is_auto_kind': isAutoKind,
+    });
   }
 
   closeVirtualDisplay(id: string): void {
-    RcNative.closeVirtualDisplay(id);
+    dispatchControl({ 'op': 'close_virtual_display', 'id': id });
   }
 
   installVirtualDisplayDriver(): void {
-    RcNative.installVirtualDisplayDriver();
-  }
-
-  clearVdisplayError(): void {
-    this.vdisplayError = null;
+    dispatchControl({ 'op': 'install_virtual_display_driver' });
   }
 
   // ---- Quality, Audio, Privacy & Unlock ----
 
+  private applyMobilePrefs(result: RpcObject): void {
+    if (result['migrated'] !== true) { return; }
+    const p = result['prefs'] as RpcObject;
+    this.touchMode = p['touch_mode'] as TouchMode;
+    const orient = p['fullscreen_orientation'] as FullscreenOrientation;
+    if (orient !== this.fullscreenOrientation && this.layer === AppLayer.Fullscreen) { setPreferredOrientation(orient); }
+    this.fullscreenOrientation = orient;
+    this.nativeMultiTouch = p['native_multi_touch'] === true;
+    const clipboard = p['clipboard_sync_enabled'] === true;
+    if (clipboard !== this.clipboardSyncEnabled) { this.clipboardSync?.enabled(clipboard); }
+    this.clipboardSyncEnabled = clipboard;
+    this.quality = appPrefsStore.loadDeviceQualityPrefs(this.activeDevice?.id ?? null, p['show_stats_hud'] === true);
+  }
+
+  private setMobilePref(key: string, value: string | boolean): void {
+    const setting: RpcObject = {};
+    setting[key] = value;
+    const result = mobileRpc({ 'op': 'set_mobile_pref', 'setting': setting });
+    if (result['ok'] === true) { this.applyMobilePrefs(mobileRpc({ 'op': 'get_mobile_prefs' })); }
+    else { this.showToast(String(result['error'])); }
+  }
+
+  private saveStream(patch: RpcObject): void {
+    const result = mobileRpc({ 'op': 'get_mobile_prefs' });
+    if (result['migrated'] !== true) { this.showToast(String(result['error'] ?? 'Preferences unavailable')); return; }
+    const p = result['prefs'] as RpcObject;
+    const id = this.activeDevice?.id ?? null;
+    const devices = p['device_streams'] as RpcObject;
+    const overrides: RpcObject = id === null ? p['stream_defaults'] as RpcObject : (devices[id] as RpcObject ?? {});
+    for (const k of Object.keys(patch)) { overrides[k] = patch[k]; }
+    const saved = mobileRpc({ 'op': 'set_mobile_stream', 'peer': id, 'overrides': overrides });
+    if (saved['ok'] === true) { this.quality = appPrefsStore.loadDeviceQualityPrefs(id, this.quality.showStatsHud); }
+    else { this.showToast(String(saved['error'])); }
+  }
+
   updateQuality(next: QualityPrefs): void {
-    this.quality = next;
-    appPrefsStore.setShowStatsHud(next.showStatsHud);
-    if (this.activeDevice !== null) {
-      appPrefsStore.saveDeviceQualityPrefs(this.activeDevice.id, next);
-    }
+    const changed: RpcObject = {};
+    if (next.resPreset !== this.quality.resPreset) { changed['res'] = next.resPreset; }
+    if (next.fpsPreset !== this.quality.fpsPreset) { changed['fps'] = next.fpsPreset; }
+    if (next.mbpsPreset !== this.quality.mbpsPreset) { changed['mbps'] = next.mbpsPreset; }
+    if (Object.keys(changed).length > 0) { this.saveStream(changed); }
     this.applyQualityToNative();
   }
 
   setRelayOnly(relayOnly: boolean): void {
-    const next: QualityPrefs = new QualityPrefs({
-      resPreset: this.quality.resPreset,
-      fpsPreset: this.quality.fpsPreset,
-      mbpsPreset: this.quality.mbpsPreset,
-      relayOnly,
-      showStatsHud: this.quality.showStatsHud,
-    });
-    this.quality = next;
-    if (this.activeDevice !== null) {
-      appPrefsStore.saveDeviceQualityPrefs(this.activeDevice.id, next);
-    }
-    RcNative.setRelayOnly(relayOnly);
+    this.saveStream({ 'relay_only': relayOnly });
+    if (this.quality.relayOnly === relayOnly) { dispatchControl({ 'op': 'set_relay_only', 'relay_only': relayOnly }); }
   }
 
-  setShowStatsHud(show: boolean): void {
-    this.quality = new QualityPrefs({
-      resPreset: this.quality.resPreset,
-      fpsPreset: this.quality.fpsPreset,
-      mbpsPreset: this.quality.mbpsPreset,
-      relayOnly: this.quality.relayOnly,
-      showStatsHud: show,
-    });
-    appPrefsStore.setShowStatsHud(show);
-  }
+  setShowStatsHud(show: boolean): void { this.setMobilePref('show_stats_hud', show); }
 
   private deferLayerQuality(delayMs: number): void {
     this.clearDeferredQualityTimer();
@@ -2103,7 +2550,16 @@ export class RcAppStore {
       return;
     }
     if (this.layer === AppLayer.Hub) {
-      RcNative.setQuality(0, 0, HUB_PREVIEW_SHORT, HUB_PREVIEW_FPS, HUB_PREVIEW_KBPS, false, false);
+      dispatchControl({
+        'op': 'set_quality',
+        'fit_w': 0,
+        'fit_h': 0,
+        'short_side': HUB_PREVIEW_SHORT,
+        'fps': HUB_PREVIEW_FPS,
+        'kbps': HUB_PREVIEW_KBPS,
+        'yuv444': false,
+        'auto_fps': false,
+      });
       return;
     }
     const q: QualityPrefs = this.quality;
@@ -2127,11 +2583,16 @@ export class RcAppStore {
     const fps: number = autoFps ? 60 : Math.max(15, Math.min(240, q.fpsPreset));
     const kbps: number = q.mbpsPreset > 0 ? q.mbpsPreset * 1000 : 0;
     // Never ask for 4:4:4: this client does not advertise CAN_HEVC444, so the host would ignore it.
-    RcNative.setQuality(fitW, fitH, shortSide, fps, kbps, false, autoFps);
-  }
-
-  setAudioEnabled(enabled: boolean): void {
-    RcNative.setAudioEnabled(enabled);
+    dispatchControl({
+      'op': 'set_quality',
+      'fit_w': fitW,
+      'fit_h': fitH,
+      'short_side': shortSide,
+      'fps': fps,
+      'kbps': kbps,
+      'yuv444': false,
+      'auto_fps': autoFps,
+    });
   }
 
   toggleAudioEnabled(): void {
@@ -2142,29 +2603,26 @@ export class RcAppStore {
       enabled: nextEnabled,
       volume: nextEnabled ? (cur.volume > 0 ? cur.volume : restoredVol) : cur.volume,
     });
-    RcNative.setAudioEnabled(true);
-    RcNative.toggleAudioEnabled();
+    dispatchControl({ 'op': 'set_audio_enabled', 'enabled': true });
+    dispatchControl({ 'op': 'toggle_audio_enabled' });
   }
 
-  setAudioVolume(volume: number, commit: boolean): void {
-    const v: number = Math.max(0, Math.min(100, Math.round(volume)));
-    const cur: AudioState = this.audio;
-    this.audio = cur.copy({
-      enabled: v > 0,
-      volume: v,
-      lastNonzeroVol: v > 0 ? v : cur.lastNonzeroVol,
-    });
-    RcNative.setAudioVolume(v, commit);
+  editVolume(control: string, stage: string, volume?: number): void {
+    const ev: RpcObject = { 'action': 'edit', 'control': control, 'stage': stage };
+    if (volume !== undefined) { ev['value'] = volume; }
+    const result = this.sessionUi(ev);
+    if (typeof result['commit'] === 'number') { this.commitVolume(control, result['commit'] as number); }
   }
 
-  setHostAudioVolume(volume: number, commit: boolean): void {
-    const v: number = Math.max(0, Math.min(100, Math.round(volume)));
-    const cur: AudioState = this.audio;
-    this.audio = cur.copy({
-      hostVolume: v,
-      hostLastNonzeroVol: v > 0 ? v : cur.hostLastNonzeroVol,
-    });
-    RcNative.setHostAudioVolume(v, commit);
+  private commitVolume(control: string, v: number): void {
+    const cur = this.audio;
+    if (control === 'volume') {
+      this.audio = cur.copy({ enabled: v > 0, volume: v, lastNonzeroVol: v > 0 ? v : cur.lastNonzeroVol });
+      dispatchControl({ 'op': 'set_audio_volume', 'volume': v, 'commit': true });
+    } else {
+      this.audio = cur.copy({ hostVolume: v, hostLastNonzeroVol: v > 0 ? v : cur.hostLastNonzeroVol });
+      dispatchControl({ 'op': 'set_host_audio_volume', 'volume': v, 'commit': true });
+    }
   }
 
   toggleHostAudioMute(): void {
@@ -2181,13 +2639,13 @@ export class RcAppStore {
         hostVolume: restored,
       });
     }
-    RcNative.toggleHostAudioMute();
+    dispatchControl({ 'op': 'toggle_host_audio_mute' });
   }
 
   setAudioOptions(lossless: boolean, channels: number): void {
     const ch: number = channels === 1 ? 1 : 2;
     this.audio = this.audio.copy({ lossless, channels: ch });
-    RcNative.setAudioOptions(lossless, ch);
+    dispatchControl({ 'op': 'set_audio_options', 'lossless': lossless, 'channels': ch });
   }
 
   setPrivacyScreen(on: boolean): void {
@@ -2201,10 +2659,10 @@ export class RcAppStore {
       this.privacyTimeoutTimer = -1;
       if (this.pendingPrivacy !== null) {
         this.pendingPrivacy = null;
-        this.privacyNotice = stringsFor(windowEnv.effectiveLang).privacyTimeout;
+        this.privacyNotice = Texts.securityPrivacyTimeout(windowEnv.isChinese);
       }
     }, PRIVACY_TIMEOUT_MS);
-    RcNative.setPrivacyScreen(on);
+    dispatchControl({ 'op': 'set_privacy_screen', 'on': on });
   }
 
   private clearPrivacyTimeoutTimer(): void {
@@ -2235,7 +2693,12 @@ export class RcAppStore {
       return;
     }
     this.vdisplayPref = this.vdisplayPref.copy({ privacyOverlay: overlay });
-    RcNative.setPrivacyOverlay(this.activeDevice.id, this.activeSessionToken, overlay);
+    dispatchControl({
+      'op': 'set_privacy_overlay',
+      'id': this.activeDevice.id,
+      'token': this.activeSessionToken,
+      'overlay': overlay,
+    });
   }
 
   setLockOnDisconnect(on: boolean): void {
@@ -2255,13 +2718,13 @@ export class RcAppStore {
     this.pendingUnlockSave = saveToVault
       ? { hostId: this.activeDevice.id, secret, isPin }
       : null;
-    RcNative.sendUnlock(secret, isPin, false);
+    dispatchControl({ 'op': 'send_unlock', 'secret': secret, 'is_pin': isPin, 'auto': false });
   }
 
   unlockWithSecret(secret: string, isPin: boolean, autoUnlock: boolean = false): void {
     this.unlockBusy = true;
     this.unlockError = null;
-    RcNative.sendUnlock(secret, isPin, autoUnlock);
+    dispatchControl({ 'op': 'send_unlock', 'secret': secret, 'is_pin': isPin, 'auto': autoUnlock });
   }
 
   async unlockWithVault(hostId: string, autoUnlock: boolean = false): Promise<boolean> {
@@ -2269,7 +2732,7 @@ export class RcAppStore {
     const entry = await UnlockVault.decrypt(hostId);
     if (entry === null) {
       if (!autoUnlock && this.activeSessionToken === sessionToken && this.activeDevice?.id === hostId) {
-        this.showToast(stringsFor(windowEnv.effectiveLang).unlockCredMissing);
+        this.showToast(Texts.securityUnlockCredMissing(windowEnv.isChinese));
       }
       return false;
     }
@@ -2278,18 +2741,18 @@ export class RcAppStore {
     }
     this.unlockBusy = true;
     this.unlockError = null;
-    RcNative.sendUnlock(entry.secret, entry.meta.isPin, autoUnlock);
+    dispatchControl({ 'op': 'send_unlock', 'secret': entry.secret, 'is_pin': entry.meta.isPin, 'auto': autoUnlock });
     return true;
   }
 
   async saveUnlockCredential(hostId: string, secret: string, isPin: boolean, auto: boolean): Promise<boolean> {
-    const strings = stringsFor(windowEnv.effectiveLang);
+    const zh = windowEnv.isChinese;
     const ok: boolean = await UnlockVault.save(hostId, secret, isPin, auto);
     if (ok) {
       this.unlockVaultMeta = UnlockVault.listMeta();
-      this.showToast(strings.unlockCredSaved);
+      this.showToast(Texts.securityUnlockCredSaved(zh));
     } else {
-      this.showToast(strings.unlockCredSaveFailed);
+      this.showToast(Texts.securityUnlockCredSaveFailed(zh));
     }
     return ok;
   }
@@ -2305,7 +2768,7 @@ export class RcAppStore {
     if (UnlockVault.remove(hostId)) {
       this.unlockVaultMeta = UnlockVault.listMeta();
       if (!silent && hadMeta) {
-        this.showToast(stringsFor(windowEnv.effectiveLang).unlockCredCleared);
+        this.showToast(Texts.securityUnlockCredCleared(windowEnv.isChinese));
       }
     }
   }
@@ -2325,17 +2788,29 @@ export class RcAppStore {
   // ---- Input, Preferences, Gamepad & KBM ----
 
   sendMouseMove(x: number, y: number): void {
+    if (!this.desktopInputActive) return;
     hostCursorStore.hideHostCursor();
-    RcNative.sendMouseMove(Math.round(x), Math.round(y));
+    RcNative.feedMouse(this.activeSessionToken, RC_MOUSE_MOVE, Math.round(x), Math.round(y), 0, 0, 0, Date.now());
   }
 
   sendMouseDelta(dx: number, dy: number): void {
+    if (!this.desktopInputActive) return;
     hostCursorStore.hideHostCursor();
-    RcNative.sendMouseDelta(Math.round(dx), Math.round(dy));
+    RcNative.feedMouse(this.activeSessionToken, RC_MOUSE_DELTA, 0, 0, 0, Math.round(dx), Math.round(dy), Date.now());
   }
 
   sendMouseButton(button: number, down: boolean): void {
-    RcNative.sendMouseButton(Math.trunc(button), down);
+    if (!this.desktopInputActive) return;
+    RcNative.feedMouse(
+      this.activeSessionToken,
+      down ? RC_MOUSE_BUTTON_DOWN : RC_MOUSE_BUTTON_UP,
+      0,
+      0,
+      Math.trunc(button),
+      0,
+      0,
+      Date.now(),
+    );
   }
 
   nativeTouchAllowed(): boolean {
@@ -2348,14 +2823,43 @@ export class RcAppStore {
   }
 
   sendTouchFrame(words: number[]): void {
-    if (words.length > 0 && !this.nativeTouchAllowed()) {
+    if (words.length > 0 && (!this.desktopInputActive || !this.nativeTouchAllowed())) {
       return;
     }
-    RcNative.sendTouchFrame(words);
+    RcNative.feedTouch(this.activeSessionToken, words, Date.now());
+  }
+
+  feedLocalTouch(words: number[], nowMs: number): void {
+    RcNative.feedTouch(this.activeSessionToken, words, Math.trunc(nowMs));
+  }
+
+  tickFrame(nowMs: number): RcNative.FrameEffects {
+    return RcNative.tickFrame(this.activeSessionToken, Math.trunc(nowMs));
+  }
+
+  imeEdit(kind: number, generation: number, text: string): number {
+    return RcNative.imeEdit(this.activeSessionToken, Math.trunc(kind), Math.trunc(generation), text);
+  }
+
+  bindInputSurface(config: RustSurfaceConfig | null): boolean {
+    return this.dispatchJson(JSON.stringify({ op: 'input_surface', token: this.activeSessionToken, config }))?.['ok'] === true;
+  }
+
+  inputSurfaceSnapshot(): RustSurfaceSnapshot | null {
+    const resp = this.dispatchJson<SurfaceSnapshotResponse>(JSON.stringify({
+      op: 'input_surface_snapshot', token: this.activeSessionToken,
+    }));
+    return resp?.snapshot ?? null;
+  }
+
+  dispatchJson<T = JsonRecord>(payload: string): T | null {
+    return parseJsonObject(RcNative.dispatchJson(payload)) as T | null;
   }
 
   sendPen(phase: number, x: number, y: number, pressure: number, tiltX: number, tiltY: number, flags: number): void {
-    RcNative.sendPen(
+    if (!this.desktopInputActive) return;
+    RcNative.feedStylus(
+      this.activeSessionToken,
       Math.trunc(phase),
       Math.round(x),
       Math.round(y),
@@ -2363,15 +2867,28 @@ export class RcAppStore {
       Math.round(tiltX),
       Math.round(tiltY),
       Math.trunc(flags),
+      Date.now(),
     );
   }
 
   sendWheel(delta: number, horizontal: boolean): void {
-    RcNative.sendWheel(Math.round(delta), horizontal);
+    if (!this.desktopInputActive) return;
+    const rounded: number = Math.round(delta);
+    RcNative.feedMouse(
+      this.activeSessionToken,
+      horizontal ? RC_MOUSE_WHEEL_H : RC_MOUSE_WHEEL_V,
+      0,
+      0,
+      0,
+      horizontal ? rounded : 0,
+      horizontal ? 0 : rounded,
+      Date.now(),
+    );
   }
 
   sendKey(scan: number, down: boolean): void {
-    RcNative.sendKey(Math.trunc(scan), down);
+    if (!this.canSendSessionInput) return;
+    RcNative.feedKey(this.activeSessionToken, Math.trunc(scan), down);
   }
 
   canInterceptKeys(): boolean {
@@ -2383,38 +2900,23 @@ export class RcAppStore {
   }
 
   sendText(text: string): void {
-    RcNative.sendText(text);
+    if (!this.desktopInputActive) return;
+    RcNative.feedText(this.activeSessionToken, text);
   }
 
   releaseAll(): void {
-    RcNative.releaseAll();
-  }
-
-  imeTapUp(seq: number): void {
-    RcNative.imeTapUp(this.activeSessionToken, seq);
+    dispatchControl({ 'op': 'release_all' });
   }
 
   imeProbe(seq: number, x: number, y: number): void {
     RcNative.imeProbe(this.activeSessionToken, seq, x, y);
   }
 
-  setTouchMode(mode: TouchMode): void {
-    this.touchMode = mode;
-    appPrefsStore.setTouchMode(mode);
-  }
+  setTouchMode(mode: TouchMode): void { this.setMobilePref('touch_mode', mode); }
 
-  setNativeMultiTouch(enabled: boolean): void {
-    this.nativeMultiTouch = enabled;
-    appPrefsStore.setNativeMultiTouch(enabled);
-  }
+  setNativeMultiTouch(enabled: boolean): void { this.setMobilePref('native_multi_touch', enabled); }
 
-  setFullscreenOrientation(orientation: FullscreenOrientation): void {
-    this.fullscreenOrientation = orientation;
-    appPrefsStore.setFullscreenOrientation(orientation);
-    if (this.layer === AppLayer.Fullscreen) {
-      setPreferredOrientation(orientation);
-    }
-  }
+  setFullscreenOrientation(orientation: FullscreenOrientation): void { this.setMobilePref('fullscreen_orientation', orientation); }
 
   setThemeMode(mode: ThemeMode): void {
     this.themeMode = mode;
@@ -2437,7 +2939,7 @@ export class RcAppStore {
     AppStorage.setOrCreate<number>('rcLangVersion', windowEnv.langVersion + 1);
     windowEnv.syncFromStorage({ effectiveLang: effective, langVersion: windowEnv.langVersion + 1 });
     // Native diagnostics still need the chosen language when engine initialization failed.
-    RcNative.setLanguage(effective);
+    dispatchControl({ 'op': 'set_language', 'lang': effective });
   }
 
   setCustomName(name: string): void {
@@ -2458,19 +2960,11 @@ export class RcAppStore {
     appPrefsStore.saveFeedbackPrefs(prefs);
   }
 
-  setClipboardSyncEnabled(enabled: boolean): void {
-    this.clipboardSyncEnabled = enabled;
-    appPrefsStore.setClipboardSyncEnabled(enabled);
-    this.clipboardSync?.enabled(enabled);
-  }
-
-  sendClipboardNow(): void {
-    this.clipboardSync?.sendNow();
-  }
+  setClipboardSyncEnabled(enabled: boolean): void { this.setMobilePref('clipboard_sync_enabled', enabled); }
 
   setVirtualGamepadOpen(open: boolean): void {
     if (open && this.gamepadDriverStatus === GDRIVER_UNKNOWN) {
-      const en: boolean = stringsFor(windowEnv.effectiveLang).isEn;
+      const en: boolean = windowEnv.effectiveLang === 'en';
       this.showToast(
         en
           ? 'Remote PC is on an older version; update it to use gamepad'
@@ -2481,14 +2975,14 @@ export class RcAppStore {
     this.virtualGamepadOpen = open;
     if (open) {
       if (this.virtualKbmOpen) {
-        this.releaseVirtualKbm(true);
+        this.releaseAll();
       }
       this.virtualKbmOpen = false;
       if (this.activeDevice !== null) {
         this.saveDeviceKbmOpen(this.activeDevice.id, false);
       }
     }
-    this.gamepadController?.setVirtualActive(open);
+    this.gamepadController?.setVirtualActive(open && this.desktopInputActive);
   }
 
   updateVirtualGamepadState(
@@ -2505,7 +2999,7 @@ export class RcAppStore {
 
   installGamepadDriver(): void {
     this.gamepadDriverBannerDismissed = false;
-    RcNative.installGamepadDriver();
+    dispatchControl({ 'op': 'install_gamepad_driver', 'token': this.activeSessionToken });
   }
 
   dismissGamepadDriverBanner(): void {
@@ -2514,7 +3008,7 @@ export class RcAppStore {
 
   setVirtualKbmOpen(open: boolean): void {
     if (!open && this.virtualKbmOpen) {
-      this.releaseVirtualKbm(true);
+      this.releaseAll();
     }
     this.virtualKbmOpen = open;
     if (this.activeDevice !== null) {
@@ -2712,44 +3206,52 @@ export class RcAppStore {
   }
 
   sendFilesToPeer(peerId: string, paths: ReadonlyArray<string>): boolean {
-    const strings = stringsFor(windowEnv.effectiveLang);
+    const zh = windowEnv.isChinese;
     const dev: DeviceItem | null = this.findDeviceById(peerId);
     if (dev === null || !dev.isOnline) {
-      this.showToast(strings.fileTargetUnavailable(dev !== null ? dev.status : 'offline'));
+      this.showToast(fileTargetUnavailable(zh, dev !== null ? dev.status : 'offline'));
       return false;
     }
     if (paths.length === 0) {
-      this.showToast(strings.fileNoItems);
+      this.showToast(Texts.filesFileNoItems(zh));
       return false;
     }
-    const ok: boolean = RcNative.sendFiles(JSON.stringify({
-      peer: peerId,
-      job_id: newTransferIdHex(),
-      sources: paths,
-    }));
+    const resp: JsonRecord | null = dispatchControlResp({
+      'op': 'send_files',
+      'payload': JSON.stringify({
+        peer: peerId,
+        job_id: newTransferIdHex(),
+        sources: paths,
+      }),
+    });
+    const ok: boolean = resp !== null && readBool(resp, 'ok', false);
     if (!ok) {
-      this.showToast(strings.fileStartError);
+      this.showToast(Texts.filesFileStartError(zh));
     }
     return ok;
   }
 
   sendTextToPeer(peerId: string, text: string): boolean {
-    const strings = stringsFor(windowEnv.effectiveLang);
+    const zh = windowEnv.isChinese;
     const dev: DeviceItem | null = this.findDeviceById(peerId);
     if (dev === null || !dev.isOnline) {
-      this.showToast(strings.fileTargetUnavailable(dev !== null ? dev.status : 'offline'));
+      this.showToast(fileTargetUnavailable(zh, dev !== null ? dev.status : 'offline'));
       return false;
     }
     if (!validTransferText(text)) {
-      this.showToast(strings.textInvalid);
+      this.showToast(Texts.filesTextInvalid(zh));
       return false;
     }
-    const ok: boolean = RcNative.sendFileText(JSON.stringify({
-      peer: peerId,
-      text,
-    }));
+    const resp: JsonRecord | null = dispatchControlResp({
+      'op': 'send_file_text',
+      'payload': JSON.stringify({
+        peer: peerId,
+        text,
+      }),
+    });
+    const ok: boolean = resp !== null && readBool(resp, 'ok', false);
     if (!ok) {
-      this.showToast(strings.fileStartError);
+      this.showToast(Texts.filesFileStartError(zh));
     }
     return ok;
   }
@@ -2758,50 +3260,62 @@ export class RcAppStore {
     if (jobId.length === 0) {
       return false;
     }
-    return RcNative.cancelFileTransfer(JSON.stringify({ job_id: jobId }));
+    const resp: JsonRecord | null = dispatchControlResp({
+      'op': 'cancel_file_transfer',
+      'payload': JSON.stringify({ job_id: jobId }),
+    });
+    return resp !== null && readBool(resp, 'ok', false);
   }
 
   retryFileTransfer(jobId: string): boolean {
     if (jobId.length === 0) {
       return false;
     }
-    this.dismissedTransferIds.delete(jobId);
-    const ok: boolean = RcNative.retryFileTransfer(JSON.stringify({ job_id: jobId }));
+    const resp: JsonRecord | null = dispatchControlResp({
+      'op': 'retry_file_transfer',
+      'payload': JSON.stringify({ job_id: jobId }),
+    });
+    const ok: boolean = resp !== null && readBool(resp, 'ok', false);
     if (!ok) {
-      this.showToast(stringsFor(windowEnv.effectiveLang).fileStartError);
+      this.showToast(Texts.filesFileStartError(windowEnv.isChinese));
     }
     return ok;
   }
 
+  private applyFileRows(rows: string[][]): void {
+    this.fileRows = rows.map((row: string[]): FileViewRow => {
+      const key = row[0] + ':' + row[1];
+      return row[0] === 'job' ? { key, job: this.allJobs.get(row[1]) } : { key, text: this.allTexts.get(row[1]) };
+    });
+  }
+
+  get fileTransfers(): TransferJobSnapshot[] {
+    return this.fileRows.filter((r: FileViewRow): boolean => !!r.job).map((r: FileViewRow): TransferJobSnapshot => r.job!);
+  }
+
+  get receivedTexts(): ReceivedTextItem[] {
+    return this.fileRows.filter((r: FileViewRow): boolean => !!r.text).map((r: FileViewRow): ReceivedTextItem => r.text!);
+  }
+
+  private syncTextRows(): void {
+    const texts = Array.from(this.allTexts.values()).map((t: IndexedReceivedText): RpcObject => ({ 'id': t.id, 'updated_at_ms': t.updatedAtMs }));
+    const reply = mobileRpc({ 'op': 'ui_file_texts', 'texts': texts });
+    if (reply['ok'] === true) { this.applyFileRows(reply['rows'] as string[][]); }
+  }
+
   dismissFileTransfer(jobId: string): void {
-    if (jobId.length === 0) {
-      return;
-    }
-    let dismissedPath: string | null = null;
-    for (let i = 0; i < this.fileTransfers.length; i++) {
-      if (this.fileTransfers[i].jobId === jobId) {
-        dismissedPath = this.fileTransfers[i].primarySavedPath;
-        break;
-      }
-    }
-    this.dismissedTransferIds.add(jobId);
-    this.fileTransfers = this.fileTransfers.filter((job: TransferJobSnapshot): boolean => job.jobId !== jobId);
-    if (dismissedPath !== null && this.lastReceivedFile !== null && this.lastReceivedFile.uri === dismissedPath) {
+    const result = mobileRpc({ 'op': 'ui_hide_job', 'id': jobId });
+    if (result['ok'] !== true) { return; }
+    this.applyFileRows(result['rows'] as string[][]);
+    if (jobId === this.lastReceivedFile?.jobId) {
       this.lastReceivedFile = null;
     }
   }
 
   clearFinishedFileTransfers(): void {
-    const remaining: TransferJobSnapshot[] = [];
-    for (let i = 0; i < this.fileTransfers.length; i++) {
-      const job: TransferJobSnapshot = this.fileTransfers[i];
-      if (isTransferActive(job.phase)) {
-        remaining.push(job);
-      } else {
-        this.dismissedTransferIds.add(job.jobId);
-      }
+    for (const job of this.fileTransfers) {
+      if (!isTransferActive(job.phase)) { this.dismissFileTransfer(job.jobId); }
     }
-    this.fileTransfers = remaining;
     this.lastReceivedFile = null;
   }
 
@@ -2813,15 +3327,16 @@ export class RcAppStore {
       this.dismissReceivedText(item);
       return true;
     } catch {
-      this.showToast(stringsFor(windowEnv.effectiveLang).textActionFailed);
+      this.showToast(Texts.filesTextActionFailed(windowEnv.isChinese));
       return false;
     }
   }
 
   dismissReceivedText(item: ReceivedTextItem): void {
-    this.receivedTexts = this.receivedTexts.filter((t: ReceivedTextItem): boolean => t.id !== item.id);
+    this.allTexts.delete(item.id);
+    this.syncTextRows();
     if (this.incomingTextBanner !== null && this.incomingTextBanner.id === item.id) {
-      this.incomingTextBanner = this.receivedTexts.length > 0 ? this.receivedTexts[0] : null;
+      this.incomingTextBanner = this.receivedTexts[0] ?? null;
     }
     if (this.previewTextItem !== null && this.previewTextItem.id === item.id) {
       this.previewTextItem = null;
@@ -2833,14 +3348,14 @@ export class RcAppStore {
   }
 
   openRemoteFileTransferDir(): void {
-    RcNative.openFileTransferDir();
+    dispatchControl({ 'op': 'open_file_transfer_dir' });
   }
 
   openReceiveFolder(): void {
     const ctx: common.UIAbilityContext | undefined = getActiveAbilityContext();
-    const strings = stringsFor(windowEnv.effectiveLang);
+    const zh = windowEnv.isChinese;
     if (ctx === undefined || ctx.filesDir.length === 0) {
-      this.showToast(strings.fileOpenFolderFailed('RemoteControl'));
+      this.showToast(Texts.filesFileOpenFolderFailed(zh, 'RemoteControl'));
       return;
     }
     const dirPath: string = `${ctx.filesDir}/RemoteControl`;
@@ -2866,7 +3381,7 @@ export class RcAppStore {
         },
       };
       ctx.startAbility(fallbackWant).catch(() => {
-        this.showToast(strings.fileOpenFolderFailed(dirPath));
+        this.showToast(Texts.filesFileOpenFolderFailed(zh, dirPath));
       });
     });
   }
@@ -2895,39 +3410,37 @@ export class RcAppStore {
     this.sendTextTarget = null;
   }
 
-  private handleIncomingText(peer: string, text: string): void {
+  private handleIncomingText(peer: string, text: string, updatedAtMs: number): void {
     if (!validTransferText(text)) {
       return;
     }
     this.textSeq += 1;
-    const item: ReceivedTextItem = {
+    const item: IndexedReceivedText = {
+      updatedAtMs,
       id: `txt_${this.textSeq}`,
       peer,
       text,
       isLink: isWebLink(text),
     };
-    this.receivedTexts = [item].concat(this.receivedTexts);
+    this.allTexts.set(item.id, item);
+    this.syncTextRows();
     this.incomingTextBanner = item;
-    if (!this.inForeground) {
-      const strings = stringsFor(windowEnv.effectiveLang);
+    if (!windowEnv.pageVisible) {
+      const zh = windowEnv.isChinese;
       const preview: string = text.length > 80 ? `${text.slice(0, 80)}...` : text;
-      this.publishBackgroundNotification(INCOMING_TEXT_NOTIFICATION_ID, strings.textReceived, preview);
+      this.publishBackgroundNotification(INCOMING_TEXT_NOTIFICATION_ID, Texts.filesTextReceived(zh), preview);
     }
   }
 
-  private handleFileTransfersUpdated(jobs: ReadonlyArray<TransferJobSnapshot>): void {
-    const strings = stringsFor(windowEnv.effectiveLang);
-    const liveIds: Set<string> = new Set<string>();
+  private handleFileTransfersUpdated(jobs: ReadonlyArray<TransferJobSnapshot>, rows: string[][]): void {
+    const zh = windowEnv.isChinese;
+    this.allJobs.clear();
 
     for (let i = 0; i < jobs.length; i++) {
       const job: TransferJobSnapshot = jobs[i];
-      liveIds.add(job.jobId);
-      const prevPhase: string | undefined = this.lastTransferPhases.get(job.jobId);
-      this.lastTransferPhases.set(job.jobId, job.phase);
-
+      this.allJobs.set(job.jobId, job);
       if (isTransferActive(job.phase)) {
         this.seenTerminalTransfers.delete(job.jobId);
-        this.dismissedTransferIds.delete(job.jobId);
         continue;
       }
       const prevTerminal: string | undefined = this.seenTerminalTransfers.get(job.jobId);
@@ -2936,33 +3449,29 @@ export class RcAppStore {
       }
       this.seenTerminalTransfers.set(job.jobId, job.phase);
       if (job.phase === 'Completed') {
-        if (job.direction === 'Receive' && job.primarySavedPath !== null) {
+        const path = job.savedFilePaths?.[0];
+        if (job.direction === 'Receive' && path) {
           this.lastReceivedFile = {
-            name: transferFileName(job.primarySavedPath),
-            uri: job.primarySavedPath,
+            jobId: job.jobId,
+            name: transferFileName(path),
+            uri: path,
           };
         }
-        if (prevPhase !== 'Completed') {
-          if (!this.inForeground) {
-            const title: string = job.title.length > 0 ? job.title : strings.fileComplete;
-            this.publishBackgroundNotification(TRANSFER_DONE_NOTIFICATION_ID, title, strings.fileComplete);
-          } else if (job.direction !== 'Receive' || this.layer !== AppLayer.Devices) {
-            this.showToast(strings.fileComplete);
-          }
+        if (!windowEnv.pageVisible) {
+          const title = job.title || Texts.filesFileComplete(zh);
+          this.publishBackgroundNotification(TRANSFER_DONE_NOTIFICATION_ID, title, Texts.filesFileComplete(zh));
+        } else if (job.direction !== 'Receive' || this.layer !== AppLayer.Devices) {
+          this.showToast(Texts.filesFileComplete(zh));
         }
       } else if (job.phase === 'Failed') {
-        this.showToast(strings.fileTransferError(job.errorMessage));
+        this.showToast(fileTransferError(zh, job.errorMessage));
       }
     }
 
-    const trackedIds: string[] = Array.from(this.lastTransferPhases.keys());
-    for (let i = 0; i < trackedIds.length; i++) {
-      if (!liveIds.has(trackedIds[i])) {
-        this.lastTransferPhases.delete(trackedIds[i]);
-      }
+    for (const id of this.seenTerminalTransfers.keys()) {
+      if (!this.allJobs.has(id)) { this.seenTerminalTransfers.delete(id); }
     }
-
-    this.fileTransfers = jobs.filter((job: TransferJobSnapshot): boolean => !this.dismissedTransferIds.has(job.jobId));
+    this.applyFileRows(rows);
     this.syncSessionService();
   }
 
@@ -3033,11 +3542,6 @@ export class RcAppStore {
       this.toastTimer = -1;
       this.toastMessage = null;
     }, TOAST_AUTO_CLEAR_MS);
-  }
-
-  consumeToast(): void {
-    this.clearToastTimer();
-    this.toastMessage = null;
   }
 
   private clearToastTimer(): void {

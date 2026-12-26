@@ -240,6 +240,7 @@ export class ClipboardPayload {
   readonly bytes: Uint8Array;
   readonly text: string | null;
   readonly digest: Uint8Array;
+  onApplied?: () => void;
 
   private constructor(format: number, bytes: Uint8Array, text: string | null) {
     this.format = format;

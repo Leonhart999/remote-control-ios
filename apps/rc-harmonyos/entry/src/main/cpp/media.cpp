@@ -23,21 +23,27 @@ namespace {
 using Bytes = std::vector<uint8_t>;
 using Window = std::shared_ptr<OHNativeWindow>;
 using Clock = std::chrono::steady_clock;
-struct Counters {
-    std::atomic<uint64_t> decoded{}, dropped{}, errors{}, underruns{};
-    std::atomic<int> codec{-1};
-    std::atomic<bool> hardware{};
-};
 struct Frame {
     int codec, w, h;
     bool key;
     int64_t pts;
     Bytes bytes;
 };
-std::atomic<uint64_t> videoEpoch{}, audioEpoch{};
+std::atomic<uint64_t> videoEpoch{}, audioEpoch{}, activeToken{}, renderedEpoch{};
+
+void rendered(uint64_t epoch) {
+    // A late output from the old surface must never re-arm a newer picture.
+    auto last = renderedEpoch.load(std::memory_order_relaxed);
+    while (last < epoch) {
+        if (renderedEpoch.compare_exchange_weak(last, epoch, std::memory_order_relaxed)) {
+            onFirstFrame(epoch);
+            return;
+        }
+    }
+}
 struct Decoder {
     std::atomic<uint64_t> epoch;
-    std::shared_ptr<Counters> counts;
+    const uint64_t token;
     int kind, w, h;
     const int maxW, maxH;
     const size_t maxInputSize;
@@ -53,13 +59,13 @@ struct Decoder {
     std::deque<Frame> frames;
     std::thread feeder;
 
-    Decoder(uint64_t e, std::shared_ptr<Counters> c, const Frame &f, Window target)
-        : epoch(e), counts(std::move(c)), kind(f.codec), w(f.w), h(f.h),
+    Decoder(uint64_t e, uint64_t t, const Frame &f, Window target)
+        : epoch(e), token(t), kind(f.codec), w(f.w), h(f.h),
           maxW(f.w), maxH(f.h),
           maxInputSize(std::max<size_t>(f.bytes.size(), std::clamp<size_t>(size_t(f.w) * f.h, 512 * 1024, 2 * 1024 * 1024))),
           window(std::move(target)) {}
     void fail() {
-        if (!failed.exchange(true)) ++counts->errors;
+        failed = true;
         cv.notify_all();
     }
     bool start(bool hw) {
@@ -86,8 +92,9 @@ struct Decoder {
         };
         cb.onNewOutputBuffer = [](OH_AVCodec *codec, uint32_t i, OH_AVBuffer*, void *p) {
             auto &d = *static_cast<Decoder*>(p);
-            if (d.epoch.load() != videoEpoch.load() || d.failed) OH_VideoDecoder_FreeOutputBuffer(codec, i);
-            else if (OH_VideoDecoder_RenderOutputBuffer(codec, i) == AV_ERR_OK) ++d.counts->decoded;
+            const auto epoch = d.epoch.load();
+            if (epoch != videoEpoch.load() || d.failed) OH_VideoDecoder_FreeOutputBuffer(codec, i);
+            else if (OH_VideoDecoder_RenderOutputBuffer(codec, i) == AV_ERR_OK) rendered(epoch);
             else d.fail();
         };
         if (OH_VideoDecoder_RegisterCallback(codec, cb, this) != AV_ERR_OK) return false;
@@ -168,11 +175,10 @@ struct Decoder {
     bool push(Frame f) {
         std::lock_guard<std::mutex> lock(mutex);
         if (frames.size() == 4) {
-            counts->dropped += frames.size();
             frames.clear();
             needKey = true;
         }
-        if (needKey && !f.key) { ++counts->dropped; return false; }
+        if (needKey && !f.key) return false;
         needKey = false;
         frames.push_back(std::move(f));
         cv.notify_one();
@@ -230,7 +236,6 @@ struct KeyCache {
 
 struct Audio {
     uint64_t epoch;
-    std::shared_ptr<Counters> counts;
     uint32_t rate;
     uint8_t channels;
     // Single producer, single renderer callback. Positions count interleaved frames.
@@ -240,8 +245,8 @@ struct Audio {
     int16_t last[2]{};
     OH_AudioRenderer *renderer{};
     std::atomic<bool> broken{};
-    Audio(uint64_t e, std::shared_ptr<Counters> c, uint32_t r, uint8_t ch)
-        : epoch(e), counts(std::move(c)), rate(r), channels(ch), capacity(r/5), ring(capacity*ch) {}
+    Audio(uint64_t e, uint32_t r, uint8_t ch)
+        : epoch(e), rate(r), channels(ch), capacity(r/5), ring(capacity*ch) {}
     ~Audio() {
         if (renderer) {
             OH_AudioRenderer_Stop(renderer);
@@ -297,7 +302,6 @@ struct Audio {
         readPos.store(r+avail, std::memory_order_release);
         if (avail) std::copy_n(out+(avail-1)*channels, channels, last);
         if (avail<n) {
-            ++counts->underruns;
             memset(out+avail*channels, 0, len-avail*channels*2);
             size_t fade = std::min<size_t>(n-avail, rate/200); // at most 5 ms
             for (size_t i=0; i<fade; ++i)
@@ -319,7 +323,6 @@ public:
     bool away{}, quitting{}, brokenChain{};
     Clock::time_point lastOverflowRequest{};
     size_t queuedVideo{}, queuedPcmFrames{};
-    std::shared_ptr<Counters> counts = std::make_shared<Counters>();
 
     // Accessed exclusively on worker.
     Window window;
@@ -344,49 +347,42 @@ public:
         wake.notify_one(); worker.join();
     }
     void post(std::function<void()> fn) { jobs.push_back(std::move(fn)); wake.notify_one(); }
-    void retireVideo() {
-        if (decoder) {
-            decoder->counts->codec = -1; decoder->counts->hardware = false;
-            decoder.reset();
-        }
-    }
     void reset(bool clearAudio) {
-        retireVideo(); cache = {}; skipHardware=false; lastRequest = {};
+        decoder.reset(); cache = {}; skipHardware=false; lastRequest = {};
         if (clearAudio) { audio.reset(); retryAudio = {}; }
     }
     void request(uint64_t epoch) {
         auto now = Clock::now();
-        if (epoch == videoEpoch && now-lastRequest >= std::chrono::milliseconds(500)) {
+        uint64_t t = activeToken.load(std::memory_order_acquire);
+        if (t && epoch == videoEpoch && now-lastRequest >= std::chrono::milliseconds(500)) {
             lastRequest = now;
-            rc_ohos_request_keyframe();
+            rc_report_media(t, RC_MEDIA_KEYFRAME_REQUEST, 0, 0, 0);
         }
     }
-    void submit(Frame f, uint64_t e, uint64_t t, const std::shared_ptr<Counters> &c, bool warm = false) {
+    void submit(Frame f, uint64_t e, uint64_t t, bool warm = false) {
         if (e != videoEpoch || !window) return;
         if (decoder && (decoder->kind != f.codec || decoder->failed)) {
             skipHardware = decoder->failed && decoder->hardware && decoder->kind == f.codec;
-            retireVideo();
+            decoder.reset();
         } else if (decoder && (decoder->w != f.w || decoder->h != f.h)) {
-            if (!f.key) { ++c->dropped; request(e); return; }
+            if (!f.key) { request(e); return; }
             if (f.w > decoder->maxW || f.h > decoder->maxH || f.bytes.size() > decoder->maxInputSize ||
                 !decoder->flush(f.w, f.h)) {
                 skipHardware = false;
-                retireVideo();
+                decoder.reset();
             }
         }
         if (!decoder) {
-            if (!f.key) { ++c->dropped; request(e); return; }
+            if (!f.key) { request(e); return; }
             auto open = [&](bool hw) {
-                decoder = std::make_unique<Decoder>(e,c,f,window);
+                decoder = std::make_unique<Decoder>(e,t,f,window);
                 if (decoder->start(hw)) return true;
-                retireVideo(); return false;
+                decoder.reset(); return false;
             };
             if ((skipHardware || !open(true)) && !open(false)) {
-                ++c->errors; ++c->dropped;
-                if (f.codec && e == videoEpoch && rc_ohos_fallback_to_h264(t)) return;
+                if (f.codec && e == videoEpoch && rc_report_media(t, RC_MEDIA_FALLBACK_H264, 0, 0, 0) == RC_OK) return;
                 request(e); return;
             }
-            c->codec = f.codec; c->hardware = decoder->hardware;
         }
         if (!decoder->push(std::move(f))) request(e);
         // A cached IDR draws immediately. Live deltas may refer to frames missed
@@ -402,16 +398,16 @@ bool hasHevcHwDecoder() {
     return supported;
 }
 void begin(uint64_t token) {
-    rc_ohos_set_hevc_supported(hasHevcHwDecoder());
     auto &q = queue(); std::lock_guard<std::mutex> g(q.lock);
-    ++videoEpoch; ++audioEpoch; q.token = token; q.brokenChain = false; q.lastOverflowRequest = {};
-    q.counts = std::make_shared<Counters>();
+    ++videoEpoch; ++audioEpoch; q.token = token; activeToken.store(token, std::memory_order_release);
+    q.brokenChain = false; q.lastOverflowRequest = {};
     q.post([&q]{ q.reset(true); });
 }
 void end(uint64_t token) {
     auto &q = queue(); std::lock_guard<std::mutex> g(q.lock);
     if (token && token != q.token) return;
-    q.token=0; ++videoEpoch; ++audioEpoch; q.brokenChain = false; q.lastOverflowRequest = {};
+    q.token=0; activeToken.store(0, std::memory_order_release); ++videoEpoch; ++audioEpoch;
+    q.brokenChain = false; q.lastOverflowRequest = {};
     q.post([&q]{ q.reset(true); });
 }
 void pause(bool away) {
@@ -439,22 +435,22 @@ bool attach(uint64_t id) {
     OHNativeWindow *raw{};
     if (OH_NativeWindow_CreateNativeWindowFromSurfaceId(id,&raw) != 0) return false;
     Window target(raw, OH_NativeWindow_DestroyNativeWindow);
-    q.surfaceId=id; q.lastOverflowRequest = {}; auto e=++videoEpoch; auto t=q.token; auto c=q.counts; bool play=t && !q.away;
-    q.post([&q,target=std::move(target),e,t,c,play] {
+    q.surfaceId=id; q.lastOverflowRequest = {}; auto e=++videoEpoch; auto t=q.token; bool play=t && !q.away;
+    q.post([&q,target=std::move(target),e,t,play] {
         q.window = target;
         q.lastRequest = {};
         bool reused = false;
         if (play && e == videoEpoch && q.decoder && q.decoder->started && !q.decoder->failed &&
-            q.decoder->counts == c && (!q.cache.ready || q.decoder->kind == q.cache.codec)) {
+            q.decoder->token == t && (!q.cache.ready || q.decoder->kind == q.cache.codec)) {
             if (OH_VideoDecoder_SetSurface(q.decoder->codec, target.get()) == AV_ERR_OK) {
                 q.decoder->window = target;
                 q.decoder->epoch.store(e);
                 reused = true;
             }
         }
-        if (!reused) q.retireVideo();
+        if (!reused) q.decoder.reset();
         if (play && e == videoEpoch) {
-            if (!reused && q.cache.ready) q.submit(q.cache.key, e, t, c, true);
+            if (!reused && q.cache.ready) q.submit(q.cache.key, e, t, true);
             q.request(e);
         }
     });
@@ -464,23 +460,23 @@ void detach(uint64_t id) {
     auto &q=queue(); std::lock_guard<std::mutex> g(q.lock);
     if (id != q.surfaceId) return;
     q.surfaceId=0; ++videoEpoch;
-    q.post([&q]{ q.retireVideo(); q.window.reset(); });
+    q.post([&q]{ q.decoder.reset(); q.window.reset(); });
 }
-void size(uint64_t id, int w, int h) {
-    // OH_VideoDecoder owns producer buffer geometry on the attached OHNativeWindow.
-    (void)id; (void)w; (void)h;
+uint64_t sessionForPicture(uint64_t epoch) {
+    // Called on the ArkTS thread, which also owns lifecycle / surface changes.
+    return epoch == videoEpoch.load() ? activeToken.load() : 0;
 }
-Stats stats() {
-    auto &q=queue(); std::lock_guard<std::mutex> g(q.lock); auto &c=*q.counts;
-    return {c.decoded,c.dropped,c.errors,c.underruns,c.codec,c.hardware};
-}
-void video(void*, uint64_t t, int32_t kind, bool key, int32_t w, int32_t h,
-           int64_t pts, const uint8_t *p, size_t n) {
+void video(void*, uint64_t t, const RcVideoFrameMeta *meta, const uint8_t *p, size_t n) {
+    if (!meta || !p) return;
+    const int32_t kind = meta->codec;
+    const bool key = meta->key != 0;
+    const int32_t w = meta->width;
+    const int32_t h = meta->height;
+    const int64_t pts = meta->host_us;
     auto &q=queue(); std::lock_guard<std::mutex> g(q.lock);
     if (!t || q.token!=t || q.away || !n || w<=0 || h<=0 || w>16384 || h>16384 || kind<0 || kind>1) return;
-    auto c=q.counts; auto e=videoEpoch.load();
+    auto e=videoEpoch.load();
     if (q.queuedVideo>=6 || (q.brokenChain && !key)) {
-        ++c->dropped;
         auto now=Clock::now();
         if (!q.brokenChain || now-q.lastOverflowRequest>=std::chrono::milliseconds(500)) {
             q.lastOverflowRequest=now;
@@ -491,25 +487,29 @@ void video(void*, uint64_t t, int32_t kind, bool key, int32_t w, int32_t h,
     }
     if (key) { q.brokenChain=false; q.lastOverflowRequest={}; }
     ++q.queuedVideo;
-    q.post([&q,c,e,t,f=Frame{kind,w,h,key,pts,Bytes(p,p+n)}]() mutable {
+    q.post([&q,e,t,f=Frame{kind,w,h,key,pts,Bytes(p,p+n)}]() mutable {
         { std::lock_guard<std::mutex> g(q.lock); --q.queuedVideo; }
         q.cache.observe(f);
         if (f.key && q.cache.key.bytes.size()!=f.bytes.size()) f.bytes=q.cache.key.bytes;
-        q.submit(std::move(f),e,t,c);
+        q.submit(std::move(f),e,t);
     });
 }
-void pcm(void*, uint64_t t, uint32_t rate, uint8_t ch, const int16_t *p, size_t frames) {
+void pcm(void*, uint64_t t, uint32_t rate, uint8_t ch, const uint8_t *p, size_t len) {
     auto &q=queue(); std::lock_guard<std::mutex> g(q.lock);
-    if (!t || q.token!=t || q.away || !frames || rate<8000 || rate>192000 || (ch!=1 && ch!=2) ||
-        frames>rate/5 || q.queuedPcmFrames+frames>rate/5) return;
-    auto c=q.counts; auto e=audioEpoch.load(); q.queuedPcmFrames+=frames;
-    q.post([&q,e,c,rate,ch,frames,s=std::vector<int16_t>(p,p+frames*ch)] {
+    if (!t || q.token!=t || q.away || !p || !len || rate<8000 || rate>192000 || (ch!=1 && ch!=2)) return;
+    const size_t frameBytes = static_cast<size_t>(ch) * sizeof(int16_t);
+    const size_t frames = len / frameBytes;
+    if (!frames || frames>rate/5 || q.queuedPcmFrames+frames>rate/5) return;
+    auto e=audioEpoch.load(); q.queuedPcmFrames+=frames;
+    std::vector<int16_t> samples(frames * ch);
+    memcpy(samples.data(), p, frames * frameBytes);
+    q.post([&q,e,rate,ch,frames,s=std::move(samples)] {
         { std::lock_guard<std::mutex> g(q.lock); q.queuedPcmFrames-=frames; }
         if (e!=audioEpoch) return;
         if (q.audio && (q.audio->rate!=rate || q.audio->channels!=ch || q.audio->broken)) q.audio.reset();
         if (!q.audio) {
             if (Clock::now()<q.retryAudio) return;
-            q.audio=std::make_unique<Audio>(e,c,rate,ch);
+            q.audio=std::make_unique<Audio>(e,rate,ch);
             q.audio->put(s.data(),frames);
             if (!q.audio->start(AUDIOSTREAM_LATENCY_MODE_FAST) && !q.audio->start(AUDIOSTREAM_LATENCY_MODE_NORMAL)) {
                 q.audio.reset(); q.retryAudio=Clock::now()+std::chrono::seconds(1);

@@ -1,3 +1,4 @@
+import { resolveEffectiveLang } from '../ui/UiTextFormat';
 import {
   clampGlassBlur,
   clampGlassTranslucency,
@@ -24,19 +25,6 @@ export interface WindowEnvPatch {
   glassBlur?: number;
 }
 
-function resolveEffectiveLang(appLang: string | undefined, systemLang: string | undefined): EffectiveLang {
-  if (appLang === 'en') {
-    return 'en';
-  }
-  if (appLang === 'zh') {
-    return 'zh';
-  }
-  if (systemLang !== undefined && systemLang.length > 0) {
-    return systemLang.toLowerCase().startsWith('zh') ? 'zh' : 'en';
-  }
-  return 'zh';
-}
-
 /**
  * ArkUI State Management V2 singleton holding window insets, theme polarity,
  * language version, and page visibility for v2 UI components.
@@ -55,6 +43,10 @@ export class WindowEnvStore {
   @Trace pageVisible: boolean = true;
   @Trace glassTranslucency: number = DEFAULT_GLASS_TRANSLUCENCY;
   @Trace glassBlur: number = DEFAULT_GLASS_BLUR;
+
+  get isChinese(): boolean {
+    return this.effectiveLang === 'zh';
+  }
 
   getPalette(): RcPalette {
     return getRcPalette(this.isDark, this.glassTranslucency);

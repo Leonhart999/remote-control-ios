@@ -1,4 +1,3 @@
-import { KBM_DEFAULT_PROFILE_ID } from '../input/VirtualKbmModels';
 import { MobileUiTokens } from '../ui/MobileUiSpec';
 
 function clampInt(value: number, min: number, max: number): number {
@@ -384,6 +383,7 @@ export interface DeviceItemInit {
   path: string;
   onLan: boolean;
   remembered: boolean;
+  unlockSettings: boolean;
   hasSelfHostedRelay?: boolean;
   ask?: string;
   error: string;
@@ -400,6 +400,7 @@ export class DeviceItem {
   @Trace path: string;
   @Trace onLan: boolean;
   @Trace remembered: boolean;
+  @Trace unlockSettings: boolean;
   @Trace hasSelfHostedRelay: boolean;
   @Trace ask: string;
   @Trace error: string;
@@ -414,6 +415,7 @@ export class DeviceItem {
     this.path = init.path;
     this.onLan = init.onLan;
     this.remembered = init.remembered;
+    this.unlockSettings = init.unlockSettings;
     this.hasSelfHostedRelay = init.hasSelfHostedRelay !== undefined ? init.hasSelfHostedRelay : false;
     this.ask = init.ask !== undefined ? init.ask : 'none';
     this.error = init.error;
@@ -427,6 +429,7 @@ export class DeviceItem {
     this.path = next.path;
     this.onLan = next.onLan;
     this.remembered = next.remembered;
+    this.unlockSettings = next.unlockSettings;
     this.hasSelfHostedRelay = next.hasSelfHostedRelay;
     this.ask = next.ask;
     this.error = next.error;
@@ -619,7 +622,6 @@ export class MonitorInfo {
 }
 
 export interface RunningWindowItemInit {
-  hwnd: number;
   id: string;
   appKey: string;
   appName: string;
@@ -633,7 +635,6 @@ export interface RunningWindowItemInit {
 }
 
 export class RunningWindowItem {
-  readonly hwnd: number;
   readonly id: string;
   readonly appKey: string;
   readonly appName: string;
@@ -646,7 +647,6 @@ export class RunningWindowItem {
   readonly rh: number;
 
   constructor(init: RunningWindowItemInit) {
-    this.hwnd = init.hwnd;
     this.id = init.id;
     this.appKey = init.appKey;
     this.appName = init.appName;
@@ -665,7 +665,6 @@ export class RunningWindowItem {
 
   copy(patch?: Partial<RunningWindowItemInit>): RunningWindowItem {
     return new RunningWindowItem({
-      hwnd: patch !== undefined && patch.hwnd !== undefined ? patch.hwnd : this.hwnd,
       id: patch !== undefined && patch.id !== undefined ? patch.id : this.id,
       appKey: patch !== undefined && patch.appKey !== undefined ? patch.appKey : this.appKey,
       appName: patch !== undefined && patch.appName !== undefined ? patch.appName : this.appName,
@@ -686,8 +685,8 @@ export class RunningWindowItem {
  * away from under a slow second tap. New windows go first, closed ones drop out;
  * the PC's order comes back the next time the hub opens.
  */
-export function keepCardOrder(shown: ReadonlyArray<number>, windows: ReadonlyArray<RunningWindowItem>): RunningWindowItem[] {
-  const place: Map<number, number> = new Map<number, number>();
+export function keepCardOrder(shown: ReadonlyArray<string>, windows: ReadonlyArray<RunningWindowItem>): RunningWindowItem[] {
+  const place = new Map<string, number>();
   for (let i = 0; i < shown.length; i++) {
     place.set(shown[i], i);
   }
@@ -695,16 +694,14 @@ export function keepCardOrder(shown: ReadonlyArray<number>, windows: ReadonlyArr
   const fresh: RunningWindowItem[] = [];
   for (let i = 0; i < windows.length; i++) {
     const win = windows[i];
-    if (place.has(win.hwnd)) {
+    if (place.has(win.id)) {
       known.push(win);
     } else {
       fresh.push(win);
     }
   }
   known.sort((a: RunningWindowItem, b: RunningWindowItem): number => {
-    const pa = place.get(a.hwnd);
-    const pb = place.get(b.hwnd);
-    return (pa !== undefined ? pa : 0) - (pb !== undefined ? pb : 0);
+    return place.get(a.id)! - place.get(b.id)!;
   });
   return fresh.concat(known);
 }
@@ -760,7 +757,7 @@ export interface HostCursorInit {
   normY?: number;
 }
 
-/** Where the computer's own cursor is (stream-normalized); kept out of RcUiState since it moves at up to 60 Hz. */
+/** Normalized host cursor position, tracked independently because it moves at up to 60 Hz. */
 export class HostCursor {
   readonly visible: boolean;
   readonly normX: number;
@@ -1134,337 +1131,5 @@ export class EasyTierState {
 
   get busy(): boolean {
     return this.op !== EasyTierOp.Idle;
-  }
-}
-
-export interface RcUiStateInit {
-  easyTier?: EasyTierState;
-  layer?: AppLayer;
-  localDeviceId?: string;
-  ownRelayCount?: number;
-  ownRelays?: OwnRelay[];
-  activeDevice?: DeviceItem | null;
-  sessionPhase?: SessionPhase;
-  sessionMessage?: string;
-  streamMeta?: StreamMeta;
-  quality?: QualityPrefs;
-  audio?: AudioState;
-  monitors?: MonitorInfo[];
-  currentMonitorIndex?: number;
-  windows?: RunningWindowItem[];
-  activeWindow?: RunningWindowItem | null;
-  vdriverStatus?: number;
-  vdriverError?: string;
-  vdisplayError?: string | null;
-  gamepadDriverStatus?: number;
-  gamepadDriverError?: string;
-  gamepadDriverBannerDismissed?: boolean;
-  virtualGamepadOpen?: boolean;
-  virtualKbmOpen?: boolean;
-  virtualKbmActiveProfileId?: string;
-  virtualKbmRiskNoticeAcknowledged?: boolean;
-  physicalGamepadCount?: number;
-  privacyScreen?: boolean;
-  privacyPhysical?: boolean;
-  privacyAllowed?: boolean;
-  privacyNotice?: string;
-  pendingPrivacy?: boolean | null;
-  remoteLocked?: boolean;
-  remoteCanUnlock?: boolean;
-  unlockBusy?: boolean;
-  unlockError?: string | null;
-  unlockVaultMeta?: ReadonlyMap<string, UnlockVaultMeta>;
-  vdisplayPref?: VdisplayPref;
-  sessionMonitorDpi?: ReadonlyMap<string, number>;
-  phoneSpec?: PhoneDisplaySpec;
-  createDisplayOpen?: boolean;
-  createDisplayForNoDisplay?: boolean;
-  noDisplayDismissed?: boolean;
-  hintCode?: number;
-  hintMessage?: string;
-  pasteFeedback?: PasteFeedback | null;
-  pasteBusy?: boolean;
-  hasFirstFrame?: boolean;
-  touchMode?: TouchMode;
-  nativeMultiTouch?: boolean;
-  hostSupportsMultiTouch?: boolean;
-  hostMac?: boolean;
-  hostLinux?: boolean;
-  fullscreenOrientation?: FullscreenOrientation;
-  remoteRelativeMouse?: boolean;
-  toastMessage?: string | null;
-  initError?: string | null;
-  customName?: string;
-  modelName?: string;
-  themeMode?: ThemeMode;
-  appLanguage?: AppLanguage;
-  feedbackPrefs?: FeedbackPrefs;
-  networkCheck?: NetworkCheckPhase;
-  proxyVpnActive?: boolean;
-}
-
-export class RcUiState {
-  readonly easyTier: EasyTierState;
-  readonly layer: AppLayer;
-  readonly localDeviceId: string;
-  readonly ownRelayCount: number;
-  readonly ownRelays: OwnRelay[];
-  readonly activeDevice: DeviceItem | null;
-  readonly sessionPhase: SessionPhase;
-  readonly sessionMessage: string;
-  readonly streamMeta: StreamMeta;
-  readonly quality: QualityPrefs;
-  readonly audio: AudioState;
-  readonly monitors: MonitorInfo[];
-  readonly currentMonitorIndex: number;
-  readonly windows: RunningWindowItem[];
-  readonly activeWindow: RunningWindowItem | null;
-  readonly vdriverStatus: number;
-  readonly vdriverError: string;
-  readonly vdisplayError: string | null;
-  readonly gamepadDriverStatus: number;
-  readonly gamepadDriverError: string;
-  readonly gamepadDriverBannerDismissed: boolean;
-  readonly virtualGamepadOpen: boolean;
-  readonly virtualKbmOpen: boolean;
-  readonly virtualKbmActiveProfileId: string;
-  readonly virtualKbmRiskNoticeAcknowledged: boolean;
-  readonly physicalGamepadCount: number;
-  readonly privacyScreen: boolean;
-  readonly privacyPhysical: boolean;
-  readonly privacyAllowed: boolean;
-  readonly privacyNotice: string;
-  readonly pendingPrivacy: boolean | null;
-  readonly remoteLocked: boolean;
-  readonly remoteCanUnlock: boolean;
-  readonly unlockBusy: boolean;
-  readonly unlockError: string | null;
-  readonly unlockVaultMeta: Map<string, UnlockVaultMeta>;
-  readonly vdisplayPref: VdisplayPref;
-  readonly sessionMonitorDpi: Map<string, number>;
-  readonly phoneSpec: PhoneDisplaySpec;
-  readonly createDisplayOpen: boolean;
-  readonly createDisplayForNoDisplay: boolean;
-  readonly noDisplayDismissed: boolean;
-  readonly hintCode: number;
-  readonly hintMessage: string;
-  readonly pasteFeedback: PasteFeedback | null;
-  readonly pasteBusy: boolean;
-  readonly hasFirstFrame: boolean;
-  readonly touchMode: TouchMode;
-  readonly nativeMultiTouch: boolean;
-  readonly hostSupportsMultiTouch: boolean;
-  /** The host is a Mac (`Streaming::host_mac`): Mac keyboard, shortcuts and controls; no virtual displays. */
-  readonly hostMac: boolean;
-  /** The host is Linux (`Streaming::host_linux`): e.g. physical screen off is unavailable. */
-  readonly hostLinux: boolean;
-  readonly fullscreenOrientation: FullscreenOrientation;
-  readonly remoteRelativeMouse: boolean;
-  readonly toastMessage: string | null;
-  readonly initError: string | null;
-  /** Name computers see; empty customName means the phone model (modelName). */
-  readonly customName: string;
-  readonly modelName: string;
-  readonly themeMode: ThemeMode;
-  readonly appLanguage: AppLanguage;
-  readonly feedbackPrefs: FeedbackPrefs;
-  readonly networkCheck: NetworkCheckPhase;
-  /** Active default-route VPN detected (excludes subnet-only virtual LANs like EasyTier/Tailscale). */
-  readonly proxyVpnActive: boolean;
-
-  constructor(init?: RcUiStateInit) {
-    this.easyTier = init !== undefined && init.easyTier !== undefined ? init.easyTier : new EasyTierState();
-    this.layer = init !== undefined && init.layer !== undefined ? init.layer : AppLayer.Devices;
-    this.localDeviceId = init !== undefined && init.localDeviceId !== undefined ? init.localDeviceId : '';
-    this.ownRelayCount = init !== undefined && init.ownRelayCount !== undefined ? init.ownRelayCount : 0;
-    this.ownRelays = init !== undefined && init.ownRelays !== undefined ? init.ownRelays.slice() : [];
-    this.activeDevice = init !== undefined && init.activeDevice !== undefined ? init.activeDevice : null;
-    this.sessionPhase = init !== undefined && init.sessionPhase !== undefined ? init.sessionPhase : SessionPhase.Idle;
-    this.sessionMessage = init !== undefined && init.sessionMessage !== undefined ? init.sessionMessage : '';
-    this.streamMeta = init !== undefined && init.streamMeta !== undefined ? init.streamMeta : new StreamMeta();
-    this.quality = init !== undefined && init.quality !== undefined ? init.quality : new QualityPrefs();
-    this.audio = init !== undefined && init.audio !== undefined ? init.audio : new AudioState();
-    this.monitors = init !== undefined && init.monitors !== undefined ? init.monitors.slice() : [];
-    this.currentMonitorIndex = init !== undefined && init.currentMonitorIndex !== undefined ? init.currentMonitorIndex : 0;
-    this.windows = init !== undefined && init.windows !== undefined ? init.windows.slice() : [];
-    this.activeWindow = init !== undefined && init.activeWindow !== undefined ? init.activeWindow : null;
-    this.vdriverStatus = init !== undefined && init.vdriverStatus !== undefined ? init.vdriverStatus : VDRIVER_NOT_INSTALLED;
-    this.vdriverError = init !== undefined && init.vdriverError !== undefined ? init.vdriverError : '';
-    this.vdisplayError = init !== undefined && init.vdisplayError !== undefined ? init.vdisplayError : null;
-    this.gamepadDriverStatus = init !== undefined && init.gamepadDriverStatus !== undefined ? init.gamepadDriverStatus : GDRIVER_UNKNOWN;
-    this.gamepadDriverError = init !== undefined && init.gamepadDriverError !== undefined ? init.gamepadDriverError : '';
-    this.gamepadDriverBannerDismissed = init !== undefined && init.gamepadDriverBannerDismissed !== undefined ? init.gamepadDriverBannerDismissed : false;
-    this.virtualGamepadOpen = init !== undefined && init.virtualGamepadOpen !== undefined ? init.virtualGamepadOpen : false;
-    this.virtualKbmOpen = init !== undefined && init.virtualKbmOpen !== undefined ? init.virtualKbmOpen : false;
-    this.virtualKbmActiveProfileId = init !== undefined && init.virtualKbmActiveProfileId !== undefined ? init.virtualKbmActiveProfileId : KBM_DEFAULT_PROFILE_ID;
-    this.virtualKbmRiskNoticeAcknowledged = init !== undefined && init.virtualKbmRiskNoticeAcknowledged !== undefined ? init.virtualKbmRiskNoticeAcknowledged : false;
-    this.physicalGamepadCount = init !== undefined && init.physicalGamepadCount !== undefined ? init.physicalGamepadCount : 0;
-    this.privacyScreen = init !== undefined && init.privacyScreen !== undefined ? init.privacyScreen : false;
-    this.privacyPhysical = init !== undefined && init.privacyPhysical !== undefined ? init.privacyPhysical : false;
-    this.privacyAllowed = init !== undefined && init.privacyAllowed !== undefined ? init.privacyAllowed : false;
-    this.privacyNotice = init !== undefined && init.privacyNotice !== undefined ? init.privacyNotice : '';
-    this.pendingPrivacy = init !== undefined && init.pendingPrivacy !== undefined ? init.pendingPrivacy : null;
-    this.remoteLocked = init !== undefined && init.remoteLocked !== undefined ? init.remoteLocked : false;
-    this.remoteCanUnlock = init !== undefined && init.remoteCanUnlock !== undefined ? init.remoteCanUnlock : false;
-    this.unlockBusy = init !== undefined && init.unlockBusy !== undefined ? init.unlockBusy : false;
-    this.unlockError = init !== undefined && init.unlockError !== undefined ? init.unlockError : null;
-    this.unlockVaultMeta = init !== undefined && init.unlockVaultMeta !== undefined
-      ? new Map<string, UnlockVaultMeta>(init.unlockVaultMeta)
-      : new Map<string, UnlockVaultMeta>();
-    this.vdisplayPref = init !== undefined && init.vdisplayPref !== undefined ? init.vdisplayPref : new VdisplayPref();
-    this.sessionMonitorDpi = init !== undefined && init.sessionMonitorDpi !== undefined
-      ? new Map<string, number>(init.sessionMonitorDpi)
-      : new Map<string, number>();
-    this.phoneSpec = init !== undefined && init.phoneSpec !== undefined ? init.phoneSpec : new PhoneDisplaySpec();
-    this.createDisplayOpen = init !== undefined && init.createDisplayOpen !== undefined ? init.createDisplayOpen : false;
-    this.createDisplayForNoDisplay = init !== undefined && init.createDisplayForNoDisplay !== undefined ? init.createDisplayForNoDisplay : false;
-    this.noDisplayDismissed = init !== undefined && init.noDisplayDismissed !== undefined ? init.noDisplayDismissed : false;
-    this.hintCode = init !== undefined && init.hintCode !== undefined ? init.hintCode : 0;
-    this.hintMessage = init !== undefined && init.hintMessage !== undefined ? init.hintMessage : '';
-    this.pasteFeedback = init !== undefined && init.pasteFeedback !== undefined ? init.pasteFeedback : null;
-    this.pasteBusy = init !== undefined && init.pasteBusy !== undefined ? init.pasteBusy : false;
-    this.hasFirstFrame = init !== undefined && init.hasFirstFrame !== undefined ? init.hasFirstFrame : false;
-    this.touchMode = init !== undefined && init.touchMode !== undefined ? init.touchMode : TouchMode.Trackpad;
-    this.nativeMultiTouch = init !== undefined && init.nativeMultiTouch !== undefined ? init.nativeMultiTouch : false;
-    this.hostSupportsMultiTouch = init !== undefined && init.hostSupportsMultiTouch !== undefined ? init.hostSupportsMultiTouch : false;
-    this.hostMac = init !== undefined && init.hostMac !== undefined ? init.hostMac : false;
-    this.hostLinux = init !== undefined && init.hostLinux !== undefined ? init.hostLinux : false;
-    this.fullscreenOrientation = init !== undefined && init.fullscreenOrientation !== undefined ? init.fullscreenOrientation : FullscreenOrientation.Auto;
-    this.remoteRelativeMouse = init !== undefined && init.remoteRelativeMouse !== undefined ? init.remoteRelativeMouse : false;
-    this.toastMessage = init !== undefined && init.toastMessage !== undefined ? init.toastMessage : null;
-    this.initError = init !== undefined && init.initError !== undefined ? init.initError : null;
-    this.customName = init !== undefined && init.customName !== undefined ? init.customName : '';
-    this.modelName = init !== undefined && init.modelName !== undefined ? init.modelName : '';
-    this.themeMode = init !== undefined && init.themeMode !== undefined ? init.themeMode : ThemeMode.System;
-    this.appLanguage = init !== undefined && init.appLanguage !== undefined ? init.appLanguage : AppLanguage.System;
-    this.feedbackPrefs = init !== undefined && init.feedbackPrefs !== undefined ? init.feedbackPrefs : new FeedbackPrefs();
-    this.networkCheck = init !== undefined && init.networkCheck !== undefined ? init.networkCheck : NETWORK_CHECK_IDLE;
-    this.proxyVpnActive = init !== undefined && init.proxyVpnActive !== undefined ? init.proxyVpnActive : false;
-  }
-
-  get dpiMonitor(): MonitorInfo | null {
-    if (this.sessionPhase !== SessionPhase.Connected) {
-      return null;
-    }
-    if (this.currentMonitorIndex < 0 || this.currentMonitorIndex >= this.monitors.length) {
-      return null;
-    }
-    const mon = this.monitors[this.currentMonitorIndex];
-    return mon.id.length > 0 && mon.dpiSteps.length > 0 ? mon : null;
-  }
-
-  copy(patch?: RcUiStateInit): RcUiState {
-    return new RcUiState({
-      easyTier: patch !== undefined && patch.easyTier !== undefined ? patch.easyTier : this.easyTier,
-      layer: patch !== undefined && patch.layer !== undefined ? patch.layer : this.layer,
-      localDeviceId: patch !== undefined && patch.localDeviceId !== undefined ? patch.localDeviceId : this.localDeviceId,
-      ownRelayCount: patch !== undefined && patch.ownRelayCount !== undefined ? patch.ownRelayCount : this.ownRelayCount,
-      ownRelays: patch !== undefined && patch.ownRelays !== undefined ? patch.ownRelays : this.ownRelays,
-      activeDevice: patch !== undefined && patch.activeDevice !== undefined ? patch.activeDevice : this.activeDevice,
-      sessionPhase: patch !== undefined && patch.sessionPhase !== undefined ? patch.sessionPhase : this.sessionPhase,
-      sessionMessage: patch !== undefined && patch.sessionMessage !== undefined ? patch.sessionMessage : this.sessionMessage,
-      streamMeta: patch !== undefined && patch.streamMeta !== undefined ? patch.streamMeta : this.streamMeta,
-      quality: patch !== undefined && patch.quality !== undefined ? patch.quality : this.quality,
-      audio: patch !== undefined && patch.audio !== undefined ? patch.audio : this.audio,
-      monitors: patch !== undefined && patch.monitors !== undefined ? patch.monitors : this.monitors,
-      currentMonitorIndex: patch !== undefined && patch.currentMonitorIndex !== undefined ? patch.currentMonitorIndex : this.currentMonitorIndex,
-      windows: patch !== undefined && patch.windows !== undefined ? patch.windows : this.windows,
-      activeWindow: patch !== undefined && patch.activeWindow !== undefined ? patch.activeWindow : this.activeWindow,
-      vdriverStatus: patch !== undefined && patch.vdriverStatus !== undefined ? patch.vdriverStatus : this.vdriverStatus,
-      vdriverError: patch !== undefined && patch.vdriverError !== undefined ? patch.vdriverError : this.vdriverError,
-      vdisplayError: patch !== undefined && patch.vdisplayError !== undefined ? patch.vdisplayError : this.vdisplayError,
-      gamepadDriverStatus: patch !== undefined && patch.gamepadDriverStatus !== undefined ? patch.gamepadDriverStatus : this.gamepadDriverStatus,
-      gamepadDriverError: patch !== undefined && patch.gamepadDriverError !== undefined ? patch.gamepadDriverError : this.gamepadDriverError,
-      gamepadDriverBannerDismissed: patch !== undefined && patch.gamepadDriverBannerDismissed !== undefined ? patch.gamepadDriverBannerDismissed : this.gamepadDriverBannerDismissed,
-      virtualGamepadOpen: patch !== undefined && patch.virtualGamepadOpen !== undefined ? patch.virtualGamepadOpen : this.virtualGamepadOpen,
-      virtualKbmOpen: patch !== undefined && patch.virtualKbmOpen !== undefined ? patch.virtualKbmOpen : this.virtualKbmOpen,
-      virtualKbmActiveProfileId: patch !== undefined && patch.virtualKbmActiveProfileId !== undefined ? patch.virtualKbmActiveProfileId : this.virtualKbmActiveProfileId,
-      virtualKbmRiskNoticeAcknowledged: patch !== undefined && patch.virtualKbmRiskNoticeAcknowledged !== undefined ? patch.virtualKbmRiskNoticeAcknowledged : this.virtualKbmRiskNoticeAcknowledged,
-      physicalGamepadCount: patch !== undefined && patch.physicalGamepadCount !== undefined ? patch.physicalGamepadCount : this.physicalGamepadCount,
-      privacyScreen: patch !== undefined && patch.privacyScreen !== undefined ? patch.privacyScreen : this.privacyScreen,
-      privacyPhysical: patch !== undefined && patch.privacyPhysical !== undefined ? patch.privacyPhysical : this.privacyPhysical,
-      privacyAllowed: patch !== undefined && patch.privacyAllowed !== undefined ? patch.privacyAllowed : this.privacyAllowed,
-      privacyNotice: patch !== undefined && patch.privacyNotice !== undefined ? patch.privacyNotice : this.privacyNotice,
-      pendingPrivacy: patch !== undefined && patch.pendingPrivacy !== undefined ? patch.pendingPrivacy : this.pendingPrivacy,
-      remoteLocked: patch !== undefined && patch.remoteLocked !== undefined ? patch.remoteLocked : this.remoteLocked,
-      remoteCanUnlock: patch !== undefined && patch.remoteCanUnlock !== undefined ? patch.remoteCanUnlock : this.remoteCanUnlock,
-      unlockBusy: patch !== undefined && patch.unlockBusy !== undefined ? patch.unlockBusy : this.unlockBusy,
-      unlockError: patch !== undefined && patch.unlockError !== undefined ? patch.unlockError : this.unlockError,
-      unlockVaultMeta: patch !== undefined && patch.unlockVaultMeta !== undefined ? patch.unlockVaultMeta : this.unlockVaultMeta,
-      vdisplayPref: patch !== undefined && patch.vdisplayPref !== undefined ? patch.vdisplayPref : this.vdisplayPref,
-      sessionMonitorDpi: patch !== undefined && patch.sessionMonitorDpi !== undefined ? patch.sessionMonitorDpi : this.sessionMonitorDpi,
-      phoneSpec: patch !== undefined && patch.phoneSpec !== undefined ? patch.phoneSpec : this.phoneSpec,
-      createDisplayOpen: patch !== undefined && patch.createDisplayOpen !== undefined ? patch.createDisplayOpen : this.createDisplayOpen,
-      createDisplayForNoDisplay: patch !== undefined && patch.createDisplayForNoDisplay !== undefined ? patch.createDisplayForNoDisplay : this.createDisplayForNoDisplay,
-      noDisplayDismissed: patch !== undefined && patch.noDisplayDismissed !== undefined ? patch.noDisplayDismissed : this.noDisplayDismissed,
-      hintCode: patch !== undefined && patch.hintCode !== undefined ? patch.hintCode : this.hintCode,
-      hintMessage: patch !== undefined && patch.hintMessage !== undefined ? patch.hintMessage : this.hintMessage,
-      pasteFeedback: patch !== undefined && patch.pasteFeedback !== undefined ? patch.pasteFeedback : this.pasteFeedback,
-      pasteBusy: patch !== undefined && patch.pasteBusy !== undefined ? patch.pasteBusy : this.pasteBusy,
-      hasFirstFrame: patch !== undefined && patch.hasFirstFrame !== undefined ? patch.hasFirstFrame : this.hasFirstFrame,
-      touchMode: patch !== undefined && patch.touchMode !== undefined ? patch.touchMode : this.touchMode,
-      nativeMultiTouch: patch !== undefined && patch.nativeMultiTouch !== undefined ? patch.nativeMultiTouch : this.nativeMultiTouch,
-      hostSupportsMultiTouch: patch !== undefined && patch.hostSupportsMultiTouch !== undefined ? patch.hostSupportsMultiTouch : this.hostSupportsMultiTouch,
-      hostMac: patch !== undefined && patch.hostMac !== undefined ? patch.hostMac : this.hostMac,
-      hostLinux: patch !== undefined && patch.hostLinux !== undefined ? patch.hostLinux : this.hostLinux,
-      fullscreenOrientation: patch !== undefined && patch.fullscreenOrientation !== undefined ? patch.fullscreenOrientation : this.fullscreenOrientation,
-      remoteRelativeMouse: patch !== undefined && patch.remoteRelativeMouse !== undefined ? patch.remoteRelativeMouse : this.remoteRelativeMouse,
-      toastMessage: patch !== undefined && patch.toastMessage !== undefined ? patch.toastMessage : this.toastMessage,
-      initError: patch !== undefined && patch.initError !== undefined ? patch.initError : this.initError,
-      customName: patch !== undefined && patch.customName !== undefined ? patch.customName : this.customName,
-      modelName: patch !== undefined && patch.modelName !== undefined ? patch.modelName : this.modelName,
-      themeMode: patch !== undefined && patch.themeMode !== undefined ? patch.themeMode : this.themeMode,
-      appLanguage: patch !== undefined && patch.appLanguage !== undefined ? patch.appLanguage : this.appLanguage,
-      feedbackPrefs: patch !== undefined && patch.feedbackPrefs !== undefined ? patch.feedbackPrefs : this.feedbackPrefs,
-      networkCheck: patch !== undefined && patch.networkCheck !== undefined ? patch.networkCheck : this.networkCheck,
-      proxyVpnActive: patch !== undefined && patch.proxyVpnActive !== undefined ? patch.proxyVpnActive : this.proxyVpnActive,
-    });
-  }
-
-  /** Back on the computer list with nothing left of the last session (connect and disconnect start here). */
-  withoutSession(): RcUiState {
-    return this.copy({
-      layer: AppLayer.Devices,
-      activeDevice: null,
-      sessionPhase: SessionPhase.Idle,
-      sessionMessage: '',
-      monitors: [],
-      currentMonitorIndex: 0,
-      windows: [],
-      activeWindow: null,
-      vdriverStatus: VDRIVER_NOT_INSTALLED,
-      vdriverError: '',
-      vdisplayError: null,
-      gamepadDriverStatus: GDRIVER_UNKNOWN,
-      gamepadDriverError: '',
-      gamepadDriverBannerDismissed: false,
-      virtualGamepadOpen: false,
-      virtualKbmOpen: false,
-      physicalGamepadCount: 0,
-      privacyScreen: false,
-      privacyPhysical: false,
-      privacyAllowed: false,
-      privacyNotice: '',
-      pendingPrivacy: null,
-      remoteLocked: false,
-      remoteCanUnlock: false,
-      unlockBusy: false,
-      unlockError: null,
-      vdisplayPref: new VdisplayPref(),
-      sessionMonitorDpi: new Map<string, number>(),
-      createDisplayOpen: false,
-      createDisplayForNoDisplay: false,
-      noDisplayDismissed: false,
-      hintCode: 0,
-      hintMessage: '',
-      hasFirstFrame: false,
-      hostSupportsMultiTouch: false,
-      hostMac: false,
-      hostLinux: false,
-      // Keep user's global preferences (touchMode, fullscreenOrientation, showStatsHud),
-      // while clearing per-host quality overrides until the next device connects.
-      quality: new QualityPrefs({ showStatsHud: this.quality.showStatsHud }),
-      remoteRelativeMouse: false,
-    });
   }
 }

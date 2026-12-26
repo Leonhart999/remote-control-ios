@@ -76,14 +76,20 @@ export class HostCursorStore {
 
   updatePosition(visible: boolean, rawX: number, rawY: number): void {
     const cursor: HostCursor = HostCursor.fromRaw(visible, rawX, rawY);
-    if (this.posVisible !== cursor.visible) {
-      this.posVisible = cursor.visible;
+    this.updatePositionNorm(cursor.visible, cursor.normX, cursor.normY);
+  }
+
+  updatePositionNorm(visible: boolean, normX: number, normY: number): void {
+    const clampedX: number = normX < 0 ? 0 : (normX > 1 ? 1 : normX);
+    const clampedY: number = normY < 0 ? 0 : (normY > 1 ? 1 : normY);
+    if (this.posVisible !== visible) {
+      this.posVisible = visible;
     }
-    if (this.normX !== cursor.normX) {
-      this.normX = cursor.normX;
+    if (this.normX !== clampedX) {
+      this.normX = clampedX;
     }
-    if (this.normY !== cursor.normY) {
-      this.normY = cursor.normY;
+    if (this.normY !== clampedY) {
+      this.normY = clampedY;
     }
   }
 

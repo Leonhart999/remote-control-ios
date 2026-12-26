@@ -8,7 +8,7 @@ import {
   VirtualGamepadHaptics,
 } from '../ui/TouchHaptics';
 import type { OhosHapticProfile } from '../ui/TouchHaptics';
-import { KbmHapticCue, toHapticLevel } from './VirtualKbmEngine';
+import { KbmHapticCue, toHapticLevel } from './VirtualKbmModels';
 import type { KbmControlHaptic } from './VirtualKbmModels';
 
 const API_LEVEL_PATTERN_HAPTIC: number = 18;

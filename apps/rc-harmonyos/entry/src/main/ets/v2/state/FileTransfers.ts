@@ -24,6 +24,7 @@ export interface TransferJobSnapshot {
   readonly bytesTotal: number;
   readonly speedBps: number;
   readonly etaSecs: number | null;
+  readonly savedFilePaths?: string[];
   readonly primarySavedPath: string | null;
   readonly savedDir: string | null;
   readonly errorMessage: string | null;
@@ -156,6 +157,7 @@ export function parseFileTransfersPayload(rawJson: string): TransferJobSnapshot[
       bytesTotal: Math.max(0, readNumber(j, 'bytes_total', 0)),
       speedBps: Math.max(0, readNumber(j, 'speed_bps', 0)),
       etaSecs: readOptionalNumber(j, 'eta_secs'),
+      savedFilePaths: j['saved_file_paths'] as string[] | undefined,
       primarySavedPath: readOptionalString(j, 'primary_saved_path'),
       savedDir: readOptionalString(j, 'saved_dir'),
       errorMessage: readOptionalString(j, 'error_message'),

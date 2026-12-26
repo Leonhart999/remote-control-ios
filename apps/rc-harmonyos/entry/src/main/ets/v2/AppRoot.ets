@@ -1,5 +1,6 @@
+import { MobileUiStrings as Texts } from './ui/MobileUiSpec';
 import { bundleManager, common, Want } from '@kit.AbilityKit';
-import { display } from '@kit.ArkUI';
+import { display, window } from '@kit.ArkUI';
 import { deviceInfo } from '@kit.BasicServicesKit';
 import { inputDevice, KeyCode } from '@kit.InputKit';
 import {
@@ -27,8 +28,7 @@ import { getPrefsStoreSync } from './state/AppPrefs';
 import { liveStatsStore } from './state/LiveStatsStore';
 import { parseEasyTierCode, rcAppStore, RcAppStore } from './state/RcAppStore';
 import { windowEnv, WindowEnvStore } from './state/WindowEnvStore';
-import { RcStrings, stringsFor } from './ui/AppStrings';
-import { InputDeviceCaps, InputDevices, InputDeviceScan } from './ui/RemoteKeyboardLogic';
+import { InputDeviceCaps, InputDevices, InputDeviceScan } from './ui/KeyboardCatalog';
 import { FloatingGlass, LiquidRowPillButton } from './ui/DesignSystem';
 import { DevicesScreen } from './ui/DevicesScreen';
 import {
@@ -142,6 +142,13 @@ function writeReleaseNotesPrefs(ctx: common.UIAbilityContext | undefined, prefs:
 export struct AppRoot {
   private readonly store: RcAppStore = rcAppStore;
   private readonly env: WindowEnvStore = windowEnv;
+  private readonly onWindowEvent = (event: window.WindowEventType): void => {
+    if (event === window.WindowEventType.WINDOW_ACTIVE) {
+      this.store.onWindowFocusChanged(this.env.pageVisible);
+    } else if (event === window.WindowEventType.WINDOW_INACTIVE || event === window.WindowEventType.WINDOW_HIDDEN) {
+      this.store.onWindowFocusChanged(false);
+    }
+  };
   private readonly overlayBackdrop: GlassBackdrop = createGlassBackdrop(true, 28, 1.85);
   private readonly hapticsPlayer: VirtualKbmHapticsPlayer = new VirtualKbmHapticsPlayer();
   private readonly externalMouseState: ExternalMouseState = new ExternalMouseState(300);
@@ -184,11 +191,6 @@ export struct AppRoot {
   @Computed
   get palette(): RcPalette {
     return getRcPalette(this.env.isDark);
-  }
-
-  @Computed
-  get strings(): RcStrings {
-    return stringsFor(this.env.effectiveLang);
   }
 
   @Computed
@@ -251,6 +253,9 @@ export struct AppRoot {
     this.env.syncFromStorage({ pageVisible: true });
     const ctx = getActiveAbilityContext();
     this.store.ensureInitialized(ctx);
+    const win = getActiveWindow();
+    win?.on('windowEvent', this.onWindowEvent);
+    this.store.onWindowFocusChanged(win?.isFocused() === true);
     this.syncPhoneDisplaySpec();
     this.loadVersionAndReleaseNotes(ctx);
 
@@ -269,6 +274,8 @@ export struct AppRoot {
   }
 
   aboutToDisappear(): void {
+    getActiveWindow()?.off('windowEvent', this.onWindowEvent);
+    this.store.onWindowFocusChanged(false);
     this.keyboardScan.invalidate();
     if (this.deviceListenerRegistered) {
       this.deviceListenerRegistered = false;
@@ -393,7 +400,7 @@ export struct AppRoot {
 
   private handlePageShow(): void {
     this.refreshHardwareKeyboard();
-    this.store.onWindowFocusChanged(true);
+    this.store.onWindowFocusChanged(getActiveWindow()?.isFocused() === true);
     this.syncPhoneDisplaySpec();
     this.syncWindowChrome();
   }
@@ -592,10 +599,10 @@ export struct AppRoot {
       return;
     }
     if (await this.store.setEasyTier(code, true)) {
-      this.store.showToast(this.strings.savedTick);
+      this.store.showToast(Texts.commonSavedTick(this.env.isChinese));
     } else {
       this.store.showToast(
-        this.strings.isEn ? 'Could not save the EasyTier room.' : '无法保存 EasyTier 房间。',
+        !this.env.isChinese ? 'Could not save the EasyTier room.' : '无法保存 EasyTier 房间。',
       );
     }
   }
@@ -614,7 +621,7 @@ export struct AppRoot {
   }
 
   private handleRootKeyEvent(event: KeyEvent): void {
-    if (this.store.layer !== AppLayer.Fullscreen) {
+    if (!this.store.desktopInputActive) {
       return;
     }
     if (
@@ -624,7 +631,7 @@ export struct AppRoot {
     ) {
       if (event.type === KeyType.Down) {
         this.store.showToast(
-          this.strings.isEn
+          !this.env.isChinese
             ? 'Mouse capture unavailable in this window; switch to fullscreen and retry'
             : '当前窗口未获鼠标捕获，请切回全屏重试',
         );
@@ -667,7 +674,7 @@ export struct AppRoot {
     if (trimmed.startsWith('rcet1:')) {
       const decoded: EasyTierRoom | null = parseEasyTierCode(trimmed);
       if (decoded === null) {
-        this.store.showToast(this.strings.isEn ? 'Invalid room code' : '房间码无效');
+        this.store.showToast(!this.env.isChinese ? 'Invalid room code' : '房间码无效');
         return;
       }
       this.pendingEasyTierCode = trimmed;
@@ -680,7 +687,7 @@ export struct AppRoot {
           this.store.showToast(feedback.message);
         }
       } catch {
-        this.store.showToast(this.strings.pasteParseError);
+        this.store.showToast(Texts.devicesPasteParseError(this.env.isChinese));
       }
     }
   }
@@ -688,7 +695,7 @@ export struct AppRoot {
   private openExternalLink(item: ReceivedTextItem): void {
     const ctx = getActiveAbilityContext();
     if (ctx === undefined) {
-      this.store.showToast(this.strings.textActionFailed);
+      this.store.showToast(Texts.filesTextActionFailed(this.env.isChinese));
       return;
     }
     const want: Want = {
@@ -701,7 +708,7 @@ export struct AppRoot {
         this.store.dismissReceivedText(item);
       })
       .catch(() => {
-        this.store.showToast(this.strings.textActionFailed);
+        this.store.showToast(Texts.filesTextActionFailed(this.env.isChinese));
       });
   }
 
@@ -714,8 +721,8 @@ export struct AppRoot {
       action: 'ohos.want.action.viewData',
       uri: file.uri,
     };
-    ctx.startAbility(want).catch(() => {
-      this.store.showToast(this.strings.fileOpenFailed(null));
+    ctx.startAbility(want).catch((error: Error) => {
+      this.store.showToast(Texts.filesFileOpenFailed(this.env.isChinese, error.message));
     });
   }
 
@@ -791,7 +798,7 @@ export struct AppRoot {
         this.handleDisconnectToDevices();
       } else {
         this.lastHubBackMs = now;
-        this.store.showToast(this.strings.toastBackAgain);
+        this.store.showToast(Texts.toastToastBackAgain(this.env.isChinese));
       }
       return true;
     }
@@ -823,7 +830,7 @@ export struct AppRoot {
         }) {
           Row({ space: 8 }) {
             Column({ space: 2 }) {
-              Text(this.strings.incomingAskTitle(
+              Text(Texts.devicesIncomingAskTitle(this.env.isChinese,
                 this.incomingAskDevice.name.length > 0
                   ? this.incomingAskDevice.name
                   : this.incomingAskDevice.id,
@@ -835,7 +842,7 @@ export struct AppRoot {
                 .textOverflow({ overflow: TextOverflow.Ellipsis })
                 .width('100%')
 
-              Text(this.strings.incomingAskSubtitle)
+              Text(Texts.devicesIncomingAskSubtitle(this.env.isChinese))
                 .fontSize(11.5)
                 .fontColor(this.isFullscreenLayer ? DarkRcPalette.label2 : this.palette.label2)
                 .maxLines(1)
@@ -846,7 +853,7 @@ export struct AppRoot {
             .alignItems(HorizontalAlign.Start)
 
             LiquidRowPillButton({
-              text: this.strings.btnRefuse,
+              text: Texts.devicesRememberDecline(this.env.isChinese),
               primary: false,
               darkOverlay: this.isFullscreenLayer,
               onAction: () => {
@@ -859,7 +866,7 @@ export struct AppRoot {
             })
 
             LiquidRowPillButton({
-              text: this.strings.btnAgree,
+              text: Texts.devicesRememberAccept(this.env.isChinese),
               primary: true,
               darkOverlay: this.isFullscreenLayer,
               onAction: () => {
@@ -907,7 +914,7 @@ export struct AppRoot {
               if (item.isLink) {
                 this.openExternalLink(item);
               } else if (this.store.copyReceivedText(item)) {
-                this.store.showToast(this.strings.copiedTick);
+                this.store.showToast(Texts.settingsCopiedTick(this.env.isChinese));
               }
             },
             onDismiss: (item: ReceivedTextItem) => {
@@ -984,7 +991,7 @@ export struct AppRoot {
         darkOverlay: this.isFullscreenLayer,
         onCopy: (item: ReceivedTextItem) => {
           if (this.store.copyReceivedText(item)) {
-            this.store.showToast(this.strings.copiedTick);
+            this.store.showToast(Texts.settingsCopiedTick(this.env.isChinese));
           }
         },
         onOpenLink: (item: ReceivedTextItem) => {
@@ -1018,7 +1025,7 @@ export struct AppRoot {
             backdrop: this.overlayBackdrop,
           }) {
             Column({ space: 12 }) {
-              Text(this.strings.isEn ? 'Import EasyTier room?' : '导入 EasyTier 房间？')
+              Text(!this.env.isChinese ? 'Import EasyTier room?' : '导入 EasyTier 房间？')
                 .fontSize(17)
                 .fontWeight(FontWeight.Bold)
                 .fontColor(this.palette.label)
@@ -1033,7 +1040,7 @@ export struct AppRoot {
               Row({ space: 10 }) {
                 Blank()
                 LiquidRowPillButton({
-                  text: this.strings.cancel,
+                  text: Texts.commonCancel(this.env.isChinese),
                   primary: false,
                   darkOverlay: false,
                   onAction: () => {
@@ -1042,7 +1049,7 @@ export struct AppRoot {
                   onHaptic: () => this.triggerUiHaptic(),
                 })
                 LiquidRowPillButton({
-                  text: this.strings.isEn ? 'Import' : '导入',
+                  text: !this.env.isChinese ? 'Import' : '导入',
                   primary: true,
                   darkOverlay: false,
                   onAction: () => {

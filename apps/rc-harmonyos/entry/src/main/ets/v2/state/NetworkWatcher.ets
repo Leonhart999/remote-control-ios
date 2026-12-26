@@ -192,12 +192,12 @@ export class NetworkWatcher {
       this.onVpnChange?.(net.hasVpn);
     }
     if (last && last.key === net.key && last.dns === net.dns) return;
-    RcNative.setBroadcasts(Array.from(net.broadcasts).join(','));
-    RcNative.setLocalSubnets(Array.from(net.subnets).join(','));
-    // A DNS change already calls networkChanged inside the locked native bridge.
-    RcNative.setDnsServers(net.dns);
+    RcNative.dispatchJson(JSON.stringify({ op: 'set_broadcasts', csv: Array.from(net.broadcasts).join(',') }));
+    RcNative.dispatchJson(JSON.stringify({ op: 'set_local_subnets', csv: Array.from(net.subnets).join(',') }));
+    // A DNS change already calls network_changed inside rc-mobile-ffi.
+    RcNative.dispatchJson(JSON.stringify({ op: 'set_dns_servers', csv: net.dns }));
     if (notify && (last?.dns ?? '') === net.dns) {
-      RcNative.networkChanged();
+      RcNative.dispatchJson('{"op":"network_changed"}');
     }
     this.last = net;
   }

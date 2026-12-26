@@ -1,18 +1,16 @@
 import { common } from '@kit.AbilityKit';
 import { preferences } from '@kit.ArkData';
+import { RcNative } from '../nativebridge/RcNative';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { getActiveAbilityContext } from '../../entryability/EntryAbility';
 import {
   AppLanguage,
   FeedbackPrefs,
-  FullscreenOrientation,
   QualityPrefs,
   ThemeMode,
-  TouchMode,
 } from '../model/Models';
 import {
   AppPrefsSnapshot,
-  deviceQualityPrefix,
   FEEDBACK_PREFS_STORE,
   HOST_MAC_PREFIX,
   MAX_DEVICE_NAME_LEN,
@@ -21,7 +19,6 @@ import {
   PREFS_KEY_JSON,
   PREFS_STORE_NAME,
   QUALITY_PREFS_STORE,
-  sanitizeQualityPrefs,
   serializePrefsJson,
   SETTINGS_PREFS_STORE,
 } from './PrefsModel';
@@ -40,9 +37,14 @@ export function getPrefsStoreSync(context: common.Context, name: string): prefer
  * Preserves EntryAbility's cold-boot schema (`rc_app_prefs` / `prefs_json` with
  * `themeMode` and `language`) and merges updates without clobbering sibling fields.
  */
+export type RpcObject = Record<string, Object | null>;
+
+export function mobileRpc(command: RpcObject): RpcObject {
+  return JSON.parse(RcNative.dispatchJson(JSON.stringify(command))) as RpcObject;
+}
+
 export class AppPrefsStore implements EasyTierStorage {
   private mainStore: preferences.Preferences | undefined = undefined;
-  private qualityStore: preferences.Preferences | undefined = undefined;
   private feedbackStore: preferences.Preferences | undefined = undefined;
   private settingsStore: preferences.Preferences | undefined = undefined;
 
@@ -56,7 +58,6 @@ export class AppPrefsStore implements EasyTierStorage {
     }
     try {
       this.mainStore = getPrefsStoreSync(ctx, PREFS_STORE_NAME);
-      this.qualityStore = getPrefsStoreSync(ctx, QUALITY_PREFS_STORE);
       this.feedbackStore = getPrefsStoreSync(ctx, FEEDBACK_PREFS_STORE);
       this.settingsStore = getPrefsStoreSync(ctx, SETTINGS_PREFS_STORE);
       this.reloadMainFromStore();
@@ -190,42 +191,36 @@ export class AppPrefsStore implements EasyTierStorage {
     this.update({ language });
   }
 
-  setTouchMode(touchMode: TouchMode): void {
-    this.update({ touchMode });
-  }
-
-  setFullscreenOrientation(fullscreenOrientation: FullscreenOrientation): void {
-    this.update({ fullscreenOrientation });
-  }
-
-  setShowStatsHud(showStatsHud: boolean): void {
-    this.update({ showStatsHud });
-    const qStore: preferences.Preferences | undefined = this.ensureStore(
-      this.qualityStore,
-      QUALITY_PREFS_STORE,
-      (s: preferences.Preferences): void => { this.qualityStore = s; },
-    );
-    if (qStore) {
-      try {
-        qStore.putSync('show_stats_hud', showStatsHud);
-        qStore.flush().catch(() => {});
-      } catch {
-        // Ignore mirror failure.
-      }
+  migrateMobilePrefs(ctx: common.Context): void {
+    const status = mobileRpc({ 'op': 'get_mobile_prefs' });
+    if (status['ok'] !== true) { throw new Error(String(status['error'])); }
+    if (status['migrated'] === true) { return; }
+    const fields = parsePrefsJson(this.main().getSync(PREFS_KEY_JSON, '') as string).rawFields;
+    const main: RpcObject = {};
+    for (const key of ['touchMode', 'fullscreenOrientation', 'nativeMultiTouch', 'showStatsHud', 'clipboardSyncEnabled']) {
+      const value = fields.get(key);
+      if (typeof value === 'boolean' || typeof value === 'string') { main[key] = value; }
     }
+    const oldQuality = getPrefsStoreSync(ctx, QUALITY_PREFS_STORE).getAllSync() as RpcObject;
+    const quality: RpcObject = {};
+    const peers: Set<string> = new Set<string>();
+    for (const key of Object.keys(oldQuality)) {
+      const m = /^dev_([0-9a-f]{64})_(res|fps|mbps|relay_only)$/.exec(key);
+      if (m !== null) { peers.add(m[1]); quality[key] = oldQuality[key]; }
+    }
+    const onboarding = getPrefsStoreSync(ctx, 'rc_onboarding_v2');
+    const guides: RpcObject = { 'force_replay': onboarding.getSync('force_replay', false) as boolean };
+    for (const id of ['hub_fling_v2', 'fs_touch_v2', 'morph_kb_v2', 'gamepad_v2']) {
+      guides['seen_' + id] = onboarding.getSync('seen_' + id, false) === true || onboarding.getSync(id, false) === true;
+    }
+    const values: RpcObject = { 'rc_app_prefs/prefs_json': main, 'rc_quality_prefs': quality, 'rc_onboarding_v2': guides };
+    const result = mobileRpc({ 'op': 'migrate_mobile_prefs', 'source': 'harmonyos', 'peers': Array.from(peers), 'values': values });
+    if (result['ok'] !== true) { throw new Error(String(result['error'])); }
   }
 
   setCustomName(name: string): void {
     const trimmed: string = name.trim().slice(0, MAX_DEVICE_NAME_LEN);
     this.update({ deviceName: trimmed });
-  }
-
-  setClipboardSyncEnabled(enabled: boolean): void {
-    this.update({ clipboardSyncEnabled: enabled });
-  }
-
-  setNativeMultiTouch(enabled: boolean): void {
-    this.update({ nativeMultiTouch: enabled });
   }
 
   setVirtualKbmActiveProfileId(profileId: string): void {
@@ -299,55 +294,12 @@ export class AppPrefsStore implements EasyTierStorage {
     }
   }
 
-  loadDeviceQualityPrefs(deviceId: string, showStatsHud?: boolean): QualityPrefs {
-    const showHud: boolean = showStatsHud !== undefined ? showStatsHud : this.cached.showStatsHud;
-    const store: preferences.Preferences | undefined = this.ensureStore(
-      this.qualityStore,
-      QUALITY_PREFS_STORE,
-      (s: preferences.Preferences): void => { this.qualityStore = s; },
-    );
-    if (!store) {
-      return new QualityPrefs({ showStatsHud: showHud });
-    }
-    const prefix: string = deviceQualityPrefix(deviceId);
-    try {
-      const rawRes: preferences.ValueType = store.getSync(`${prefix}res`, 0);
-      const rawFps: preferences.ValueType = store.getSync(`${prefix}fps`, 0);
-      const rawMbps: preferences.ValueType = store.getSync(`${prefix}mbps`, 0);
-      const rawRelayOnly: preferences.ValueType = store.getSync(`${prefix}relay_only`, false);
-      return sanitizeQualityPrefs(
-        typeof rawRes === 'number' ? rawRes : 0,
-        typeof rawFps === 'number' ? rawFps : 0,
-        typeof rawMbps === 'number' ? rawMbps : 0,
-        typeof rawRelayOnly === 'boolean' ? rawRelayOnly : false,
-        showHud,
-      );
-    } catch {
-      return new QualityPrefs({ showStatsHud: showHud });
-    }
-  }
-
-  saveDeviceQualityPrefs(deviceId: string, quality: QualityPrefs): void {
-    const store: preferences.Preferences | undefined = this.ensureStore(
-      this.qualityStore,
-      QUALITY_PREFS_STORE,
-      (s: preferences.Preferences): void => { this.qualityStore = s; },
-    );
-    if (!store) {
-      return;
-    }
-    const prefix: string = deviceQualityPrefix(deviceId);
-    try {
-      store.putSync(`${prefix}res`, quality.resPreset);
-      store.putSync(`${prefix}fps`, quality.fpsPreset);
-      store.putSync(`${prefix}mbps`, quality.mbpsPreset);
-      store.putSync(`${prefix}relay_only`, quality.relayOnly);
-      store.flush().catch(() => {
-        hilog.warn(LOG_DOMAIN, LOG_TAG, '%{public}s', 'Failed to flush device quality preferences.');
-      });
-    } catch {
-      hilog.warn(LOG_DOMAIN, LOG_TAG, '%{public}s', 'Failed to save device quality preferences.');
-    }
+  loadDeviceQualityPrefs(deviceId: string | null, showStatsHud: boolean): QualityPrefs {
+    const result = mobileRpc({ 'op': 'get_mobile_stream', 'peer': deviceId });
+    if (result['ok'] !== true) { throw new Error(String(result['error'])); }
+    const s = result['stream'] as RpcObject;
+    return new QualityPrefs({ resPreset: s['res'] as number, fpsPreset: s['fps'] as number,
+      mbpsPreset: s['mbps'] as number, relayOnly: s['relay_only'] as boolean, showStatsHud });
   }
 
   loadHostMac(deviceId: string): boolean {
