@@ -2503,6 +2503,8 @@ async fn control_loop(
         vdisplay.cloned(), peer_id.to_owned(), peer_name.to_owned(),
         read_only, shared_services, allow_privacy, preferred_spec, supports_vdisplay_memory, inj_tx.clone(),
     ));
+    #[cfg(windows)]
+    let mut unlock_abort: Option<tokio::task::AbortHandle> = None;
     let reader = async {
     let mut probes = tokio::task::JoinSet::new();
     let guard_epoch = Instant::now();
@@ -2894,10 +2896,12 @@ async fn control_loop(
                         rate.last_manual_at = Some(Instant::now());
                     }
                 }
-                let inj_tx = inj_tx.clone();
+                // Unlock runs asynchronously and must not keep the injector alive on disconnect.
+                let inj_tx_weak = Arc::downgrade(&inj_tx);
+                let conn = conn.clone();
                 let wtx = wtx.clone();
                 let sh = sh.clone();
-                tokio::spawn(async move {
+                let handle = tokio::spawn(async move {
                     struct InFlightGuard;
                     impl Drop for InFlightGuard {
                         fn drop(&mut self) {
@@ -2905,6 +2909,10 @@ async fn control_loop(
                         }
                     }
                     let _guard = InFlightGuard;
+                    let disconnected = || conn.close_reason().is_some() || inj_tx_weak.strong_count() == 0;
+                    if disconnected() {
+                        return;
+                    }
                     let locked = tokio::task::spawn_blocking(crate::desktop::lock_screen_shown)
                         .await
                         .unwrap_or(false);
@@ -2913,14 +2921,23 @@ async fn control_loop(
                         let _ = wtx.send(Msg::UnlockResult { ok: true, reason: crate::proto::UNLOCK_NOT_LOCKED });
                         return;
                     }
+                    if disconnected() {
+                        return;
+                    }
                     let _ = tokio::task::spawn_blocking(crate::power::wake_screen).await;
                     for attempt in 0..2 {
+                        if disconnected() {
+                            return;
+                        }
                         // Always send SAS to dismiss the Windows 10/11 lock screen curtain and focus
                         // the PIN/password box even if the active desktop is already Winlogon.
                         let _ = tokio::task::spawn_blocking(crate::service::request_sas).await;
                         let deadline = Instant::now() + Duration::from_millis(2500);
                         let mut ready = false;
                         while Instant::now() < deadline {
+                            if disconnected() {
+                                return;
+                            }
                             let (still_locked, winlogon) = tokio::task::spawn_blocking(|| {
                                 (crate::desktop::lock_screen_shown(), crate::desktop::is_winlogon_desktop())
                             })
@@ -2942,16 +2959,25 @@ async fn control_loop(
                             let _ = wtx.send(Msg::UnlockResult { ok: false, reason: crate::proto::UNLOCK_CURTAIN_TIMEOUT });
                             return;
                         }
+                        if disconnected() {
+                            return;
+                        }
                         // Allow the lock screen curtain animation to finish, then ensure the
                         // requested PIN/password box is shown and focused (switching away from
                         // Fingerprint / Face / mismatched tiles via Winlogon UIA if needed).
                         tokio::time::sleep(Duration::from_millis(600)).await;
+                        if disconnected() {
+                            return;
+                        }
                         let prep = tokio::task::spawn_blocking(move || {
                             crate::winlogon_ui::prepare_credential_input(is_pin)
                         })
                         .await
                         .unwrap_or(crate::winlogon_ui::PrepareOutcome::Fallback);
                         if prep == crate::winlogon_ui::PrepareOutcome::NotWinlogon {
+                            if disconnected() {
+                                return;
+                            }
                             if !tokio::task::spawn_blocking(crate::desktop::lock_screen_shown)
                                 .await
                                 .unwrap_or(true)
@@ -2967,9 +2993,17 @@ async fn control_loop(
                         }
                         break;
                     }
+                    if disconnected() {
+                        return;
+                    }
                     let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
                     let cur_gen = sh.output.generation();
-                    if inj_tx.send((cur_gen, None, InjectCmd::Unlock { secret, is_pin, reply: reply_tx })).is_err() {
+                    let Some(inj_tx) = inj_tx_weak.upgrade() else {
+                        return;
+                    };
+                    let sent = inj_tx.send((cur_gen, None, InjectCmd::Unlock { secret, is_pin, reply: reply_tx }));
+                    drop(inj_tx);
+                    if sent.is_err() {
                         let _ = wtx.send(Msg::UnlockResult { ok: false, reason: crate::proto::UNLOCK_DISABLED });
                         return;
                     }
@@ -2994,7 +3028,13 @@ async fn control_loop(
                     let verify_deadline = Instant::now() + Duration::from_millis(3500);
                     let mut unlocked = false;
                     while Instant::now() < verify_deadline {
+                        if disconnected() {
+                            return;
+                        }
                         tokio::time::sleep(Duration::from_millis(150)).await;
+                        if disconnected() {
+                            return;
+                        }
                         if !tokio::task::spawn_blocking(crate::desktop::lock_screen_shown)
                             .await
                             .unwrap_or(true)
@@ -3015,7 +3055,10 @@ async fn control_loop(
                         log!("remote unlock: session still locked after attempt (auto={auto})");
                         let _ = wtx.send(Msg::UnlockResult { ok: false, reason: crate::proto::UNLOCK_STILL_LOCKED });
                     }
-                });
+                }).abort_handle();
+                if let Some(prev) = unlock_abort.replace(handle) {
+                    prev.abort();
+                }
             }
             #[cfg(target_os = "macos")]
             Msg::Unlock { secret, is_pin: _, auto } => {
@@ -3085,6 +3128,10 @@ async fn control_loop(
             display.map_err(anyhow::Error::from).and_then(|r| r)
         }
     };
+    #[cfg(windows)]
+    if let Some(handle) = unlock_abort.take() {
+        handle.abort();
+    }
     #[cfg(any(windows, target_os = "macos"))]
     ime_session.close();
     drop(inj_tx);

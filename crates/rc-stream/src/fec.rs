@@ -32,15 +32,26 @@ pub struct ShardLayout {
 }
 
 impl ShardLayout {
-    /// Data-only layout. The MTU includes the shard header; RS payloads must be even.
-    pub fn new(frame_len: usize, max_datagram: usize) -> Self {
-        assert!(max_datagram >= SHARD_HDR + 2, "datagram too small");
+    /// Fallible data-only layout. Returns `None` if `max_datagram` cannot carry at least
+    /// one 2-byte RS payload, if the frame would exceed `MAX_DATA_SHARDS`, or if
+    /// `frame_len` does not fit in the wire header's `u32`.
+    pub fn try_new(frame_len: usize, max_datagram: usize) -> Option<Self> {
+        if max_datagram < SHARD_HDR + 2 {
+            return None;
+        }
         let max_payload = (max_datagram - SHARD_HDR) & !1;
         let k = frame_len.div_ceil(max_payload).max(1);
-        assert!(k <= MAX_DATA_SHARDS, "frame too large");
-        let frame_len = u32::try_from(frame_len).expect("frame length must fit the wire header");
+        if k > MAX_DATA_SHARDS {
+            return None;
+        }
+        let frame_len = u32::try_from(frame_len).ok()?;
         let shard_size = (frame_len as usize).div_ceil(k).max(2).next_multiple_of(2);
-        Self { frame_len, k, shard_size, m: 0 }
+        Some(Self { frame_len, k, shard_size, m: 0 })
+    }
+
+    /// Data-only layout. The MTU includes the shard header; RS payloads must be even.
+    pub fn new(frame_len: usize, max_datagram: usize) -> Self {
+        Self::try_new(frame_len, max_datagram).expect("invalid shard layout parameters")
     }
 
     pub fn with_parity(mut self, count: usize) -> Self {
@@ -969,5 +980,14 @@ mod tests {
         let c3 = out3.expect("recovery after malformed shard succeeds");
         assert!(c3.recovered);
         assert_eq!(c3.data, data3);
+    }
+
+    #[test]
+    fn try_new_rejects_tiny_datagram_and_excessive_shards() {
+        for bad_mtu in [0, 1, SHARD_HDR, SHARD_HDR + 1] {
+            assert_eq!(ShardLayout::try_new(100, bad_mtu), None);
+        }
+        assert!(ShardLayout::try_new(MAX_DATA_SHARDS * 2, SHARD_HDR + 2).is_some());
+        assert_eq!(ShardLayout::try_new(MAX_DATA_SHARDS * 2 + 1, SHARD_HDR + 2), None);
     }
 }
