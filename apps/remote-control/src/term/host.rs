@@ -27,9 +27,18 @@ use crate::{
 fn writer(mut send: SendStream) -> Sender<Frame> {
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Frame>(64);
     tokio::spawn(async move {
-        while let Some((k, p)) = rx.recv().await {
-            if write_frame(&mut send, k, &p).await.is_err() {
-                return;
+        loop {
+            tokio::select! {
+                biased;
+                _ = send.stopped() => return,
+                msg = rx.recv() => match msg {
+                    Some((k, p)) => {
+                        if write_frame(&mut send, k, &p).await.is_err() {
+                            return;
+                        }
+                    }
+                    None => break,
+                },
             }
         }
         let _ = send.finish();
@@ -396,14 +405,8 @@ async fn serve_exec(
                 let _ = out.send(exit_frame(EXIT_TIMEOUT as u32)).await;
                 return Ok(ServeOutcome { exit_code: Some(EXIT_TIMEOUT as u32), timed_out: true });
             }
-            _ = conn.closed() => {
-                cancel.store(true, Ordering::Relaxed);
-                drop(out);
-                proc.kill();
-                let _ = waiter.await;
-                join_pumps(pumps, &cancel, &sent, None).await;
-                return Ok(ServeOutcome::default());
-            }
+            _ = conn.closed() => break,
+            _ = out.closed() => break, // STOP_SENDING also cancels a silent child after stdin EOF.
             f = read_frame(&mut recv), if !client_done => match f {
                 Ok(Some((INPUT, b))) => {
                     if let Some(k) = &keys {
@@ -416,17 +419,84 @@ async fn serve_exec(
                     keys = None;
                     client_done = true;
                 }
-                Err(_) => {
-                    cancel.store(true, Ordering::Relaxed);
-                    drop(out);
-                    proc.kill();
-                    let _ = waiter.await;
-                    join_pumps(pumps, &cancel, &sent, None).await;
-                    return Ok(ServeOutcome::default());
-                }
+                Err(_) => break,
             }
         }
     }
+
+    cancel.store(true, Ordering::Relaxed);
+    drop(out);
+    proc.kill();
+    let _ = waiter.await;
+    join_pumps(pumps, &cancel, &sent, None).await;
+    Ok(ServeOutcome::default())
+}
+
+#[cfg(all(test, windows, win_mac_desktop))]
+#[tokio::test]
+async fn stopped_output_cancels_silent_exec_after_send_fin() -> Result<()> {
+    use std::{
+        os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+        time::{Duration, SystemTime, UNIX_EPOCH},
+    };
+    use tokio::time::{sleep, timeout};
+    use windows::Win32::{
+        Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT},
+        System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
+    };
+
+    let (_server_ep, _client_ep, mut links) = crate::sessions::window_links(1).await;
+    let (client, server) = links.pop().unwrap();
+    let (mut input, mut output) = client.open_bi().await?;
+    write_frame(&mut input, INPUT_END, &[]).await?;
+    input.finish()?;
+    let (send, recv) = server.accept_bi().await?;
+
+    // Publish the PID out of band: not a single output frame can wake the writer.
+    let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let marker = std::env::temp_dir().join(format!("rc-exec-stop-{}-{nonce}.pid", std::process::id()));
+    let name = marker.to_string_lossy().replace('\'', "''");
+    let script = format!(
+        "[void][Console]::In.ReadToEnd(); [IO.File]::WriteAllText('{name}.tmp', [string]$PID); \
+         [IO.File]::Move('{name}.tmp', '{name}'); Start-Sleep -Seconds 30"
+    );
+    let open = Open::basic(What::Exec, script, String::new());
+    let serving = tokio::spawn(serve_exec(open, server.clone(), writer(send), recv, false, false));
+    let pid: u32 = timeout(Duration::from_secs(15), async {
+        loop {
+            match std::fs::read_to_string(&marker) {
+                Ok(s) => break s.parse::<u32>().map_err(anyhow::Error::from),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => sleep(Duration::from_millis(10)).await,
+                Err(e) => break Err(e.into()),
+            }
+        }
+    })
+    .await??;
+    std::fs::remove_file(marker)?;
+    let process = unsafe { OwnedHandle::from_raw_handle(OpenProcess(PROCESS_SYNCHRONIZE, false, pid)?.0) };
+    let handle = HANDLE(process.as_raw_handle());
+    assert_eq!(unsafe { WaitForSingleObject(handle, 0) }, WAIT_TIMEOUT);
+
+    assert_eq!(timeout(Duration::from_secs(3), input.stopped()).await??, None);
+    output.stop(0u32.into())?; // Only STOP_SENDING: no RESET_STREAM or connection close.
+    let outcome = timeout(Duration::from_secs(3), serving).await???;
+    assert!(outcome.exit_code.is_none() && !outcome.timed_out);
+    assert_eq!(unsafe { WaitForSingleObject(handle, 0) }, WAIT_OBJECT_0);
+    assert!(client.close_reason().is_none());
+
+    timeout(Duration::from_secs(3), async {
+        let (mut up, mut down) = client.open_bi().await?;
+        up.write_all(b"next").await?;
+        up.finish()?;
+        let (mut reply, mut request) = server.accept_bi().await?;
+        assert_eq!(request.read_to_end(4).await?, b"next");
+        reply.write_all(b"ok").await?;
+        reply.finish()?;
+        assert_eq!(down.read_to_end(2).await?, b"ok");
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+    Ok(())
 }
 
 /// A path on the host: absolute as given, else from the user's profile folder (`~` is that folder).
