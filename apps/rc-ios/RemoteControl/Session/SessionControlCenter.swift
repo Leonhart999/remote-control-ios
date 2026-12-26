@@ -2174,8 +2174,8 @@ struct SessionControlCenter: View {
         icon: String? = nil,
         tint: Color = .white,
         @ViewBuilder content: () -> Content
-    ) -> some View {
-        VStack(alignment: .leading, spacing: 9) {
+    ) -> AnyView {
+        let card = VStack(alignment: .leading, spacing: 9) {
             HStack {
                 HStack(spacing: 7) {
                     if let icon {
@@ -2204,6 +2204,7 @@ struct SessionControlCenter: View {
         .padding(.horizontal, 13)
         .padding(.vertical, 11)
         .controlGlass(in: RoundedRectangle(cornerRadius: 24, style: .continuous), interactive: false)
+        return AnyView(card)
     }
 
     private func glassChip(title: String, selected: Bool, action: @escaping () -> Void) -> some View {
