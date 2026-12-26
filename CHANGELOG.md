@@ -1,5 +1,9 @@
 # Changelog
 
+## 未发布
+
+- macOS 被控端关闭正在采集的虚拟屏后，普通会话会优先切回可用的物理屏并继续推流。感谢 Leonhart999 提供问题分析与修复方案。[#158](https://github.com/Peteroooooooo/remote-control/pull/158)
+
 ## v1.5.0
 - 新增 HarmonyOS NEXT 客户端（`arm64-v8a` 首发，提供未签名 Release HAP）：对齐移动端核心体验，内置 EasyTier 联机插件与自动化构建/发布 CI 流水线
 - 跨平台 Liquid Glass 视觉与通透度升级：新增玻璃通透度滑块并支持 0% 纯不透明模式，修复 Windows FlipDiscard 透明度恢复，Linux GNOME 默认启用无白层模糊管线
