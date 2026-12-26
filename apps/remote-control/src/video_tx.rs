@@ -534,7 +534,11 @@ impl VideoTx {
         }
 
         // Ordinary datagram frame with forward-loss FEC (backlog admission ran pre-encode in plan()).
-        let data_layout = ShardLayout::new(payload_len, max);
+        let Some(data_layout) = ShardLayout::try_new(payload_len, max) else {
+            self.st.lock().unwrap().sec.skipped += 1;
+            self.want_key.store(true, Ordering::Release);
+            return SubmitOutcome::Rejected;
+        };
         let rtt_ms = net::selected_path_kind_rtt(&self.conn).1;
         let queued_now = self.queued_bytes();
         let (f, layout, bw_bps, max_bps) = {
