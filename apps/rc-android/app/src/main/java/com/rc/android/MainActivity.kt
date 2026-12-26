@@ -750,6 +750,7 @@ class MainActivity : ComponentActivity() {
                                         onSetAppLanguage = { vm.setAppLanguage(it) },
                                         ownRelays = state.ownRelays,
                                         onSetPrimaryRelay = { vm.setPrimaryRelay(it) },
+                                        onRemoveOwnRelay = { vm.removeOwnRelay(it) },
                                         easyTier = state.easyTier,
                                         onRoomSave = vm::saveRoom,
                                         onRoomInstall = vm::installRoomPlugin,

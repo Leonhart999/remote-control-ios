@@ -1543,6 +1543,10 @@ class RcViewModel : ViewModel(), NativeCallback {
         ioExecutor.execute { RcNative.nativeSetPrimaryRelay(url) }
     }
 
+    fun removeOwnRelay(url: String) {
+        ioExecutor.execute { RcNative.nativeRemoveOwnRelay(url) }
+    }
+
     fun runNetworkCheck(context: Context, appVersion: String) {
         if (_ui.value.networkCheck is NetworkCheckPhase.Running) return
         val appCtx = context.applicationContext

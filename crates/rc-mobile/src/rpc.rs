@@ -56,6 +56,9 @@ enum Command {
     SetPrimaryRelay {
         url: String,
     },
+    RemoveOwnRelay {
+        url: String,
+    },
     SetLockOnDisconnect {
         id: String,
         token: u64,
@@ -97,6 +100,7 @@ pub fn dispatch_json(engine: &Engine, req_json: &str) -> String {
         Command::SetDeviceName { name } => engine.set_device_name(&name),
         Command::SetLanguage { lang } => engine.set_language(&lang),
         Command::SetPrimaryRelay { url } => engine.set_primary_relay(url.trim()),
+        Command::RemoveOwnRelay { url } => engine.remove_own_relay(url.trim()),
         Command::SetLockOnDisconnect { id, token, on } => {
             engine.set_lock_on_disconnect(&id, token, on)
         }
@@ -127,6 +131,7 @@ mod tests {
             json!({"op":"set_device_name","name":"客厅手机"}),
             json!({"op":"set_language","lang":"zh"}),
             json!({"op":"set_primary_relay","url":""}),
+            json!({"op":"remove_own_relay","url":"https://relay.example:8443"}),
             json!({"op":"set_lock_on_disconnect","id":"a","token":u64::MAX,"on":false}),
         ] {
             let command: Command = serde_json::from_str(&request.to_string()).unwrap();
@@ -157,6 +162,7 @@ mod tests {
             r#"{"op":"respond_remember","id":"a","accept":"false"}"#,
             r#"{"op":"set_lock_on_disconnect","id":"a","token":"7","on":true}"#,
             r#"{"op":"set_primary_relay","url":null}"#,
+            r#"{"op":"remove_own_relay","url":null}"#,
             r#"{"op":"list_devices","op":"forget_device","id":"a"}"#,
         ] {
             assert!(
