@@ -76,7 +76,7 @@ import com.rc.android.model.NetworkCheckItem
 import com.rc.android.model.NetworkCheckLevel
 import com.rc.android.model.NetworkCheckPhase
 import com.rc.android.model.NetworkCheckReport
-import com.rc.android.model.OwnRelay
+import com.rc.android.model.RelaySettings
 import com.rc.android.model.PasteFeedback
 import com.rc.android.model.PhoneDisplaySpec
 import com.rc.android.model.QualityPrefs
@@ -1587,9 +1587,26 @@ class RcViewModel : ViewModel(), NativeCallback {
         }
     }
 
-    /** `url` = "" clears the primary relay. */
-    fun setPrimaryRelay(url: String) {
-        ioExecutor.execute { RcNative.setPrimaryRelay(url) }
+    // Order remove/undo and watch enter/exit with the engine's background flush.
+    fun setPublicRelays(enabled: Boolean) = lifecycleExecutor.execute { RcNative.setPublicRelays(enabled) }
+    fun setOwnRelayEnabled(url: String, enabled: Boolean) =
+        lifecycleExecutor.execute { RcNative.setOwnRelayEnabled(url, enabled) }
+    fun setPrimaryRelay(url: String) = lifecycleExecutor.execute { RcNative.setPrimaryRelay(url) }
+    fun removeOwnRelay(url: String) = lifecycleExecutor.execute { RcNative.removeOwnRelay(url) }
+    fun undoRemoveOwnRelay(url: String) = lifecycleExecutor.execute { RcNative.undoRemoveOwnRelay(url) }
+    fun probeOwnRelays(watch: Boolean?) = lifecycleExecutor.execute { RcNative.probeOwnRelays(watch) }
+
+    fun claimOwnRelay(code: String, onResult: (Boolean) -> Unit) {
+        ioExecutor.execute {
+            val result = RcNative.claimOwnRelay(code.trim())
+            val ok = result.getBoolean("ok")
+            val message = if (ok) MobileUiStrings.settingsRelayAddedPrefix(fileUiChinese) + result.getString("host")
+                else localizeNativeMessage(fileUiChinese, result.getString("error"))
+            mainHandler.post {
+                showToast(message)
+                onResult(ok)
+            }
+        }
     }
 
     fun runNetworkCheck(context: Context, appVersion: String) {
@@ -2780,11 +2797,7 @@ class RcViewModel : ViewModel(), NativeCallback {
     private fun handleDevicesUpdated(devicesJson: String) {
         val parsed = runCatching { JSONObject(devicesJson) }.getOrNull() ?: return
         val localId = parsed.optString("device_id", "")
-        val ownRelayCount = parsed.optInt("own_relay_count", 0)
-        val relayArr = parsed.optJSONArray("own_relays") ?: JSONArray()
-        val ownRelays = (0 until relayArr.length()).mapNotNull { i ->
-            relayArr.optJSONObject(i)?.let { OwnRelay(it.optString("url"), it.optString("host"), it.optBoolean("primary")) }
-        }
+        val relays = RelaySettings.fromSnapshot(parsed)
         val arr = parsed.optJSONArray("devices") ?: JSONArray()
         val list = ArrayList<DeviceItem>(arr.length())
         for (i in 0 until arr.length()) {
@@ -2815,8 +2828,7 @@ class RcViewModel : ViewModel(), NativeCallback {
             }
             st.copy(
                 localDeviceId = localId,
-                ownRelayCount = ownRelayCount,
-                ownRelays = ownRelays,
+                relays = relays,
                 activeDevice = updatedActive,
             )
         }

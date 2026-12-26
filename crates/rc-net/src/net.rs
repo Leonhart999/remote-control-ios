@@ -112,13 +112,20 @@ pub fn relay_config(url: RelayUrl, keep: bool, token: Option<&str>) -> RelayConf
     }
 }
 
+/// Exclude every spelling of a locally disabled relay, including peer-advertised URLs.
+pub fn filter_disabled_relays(urls: &[RelayUrl], disabled: &[RelayUrl]) -> Vec<RelayUrl> {
+    urls.iter().filter(|u| !disabled.iter().any(|d| same_relay(u, d))).cloned().collect()
+}
+
 /// Builds a lobby/general [`RelayMap`] from own relays, optional extra peer relays, and `keep_own`.
 /// Callers with TLS certificate pinning should call `rc_relay::tls::learn_all` beforehand.
-pub fn build_relay_map_no_learn(own: &[RelayUrl], extra: &[RelayUrl], keep_own: bool) -> RelayMap {
+pub fn build_relay_map_no_learn(
+    own: &[RelayUrl], extra: &[RelayUrl], keep_own: bool, public_relays_enabled: bool,
+) -> RelayMap {
     let mut configs: Vec<RelayConfig> = Vec::new();
     if !own.is_empty() {
         configs.extend(own.iter().cloned().map(|u| relay_config(u, keep_own, None)));
-    } else {
+    } else if public_relays_enabled {
         configs.extend(public_relays().into_iter().map(RelayConfig::from));
     }
     for u in extra {
@@ -126,11 +133,7 @@ pub fn build_relay_map_no_learn(own: &[RelayUrl], extra: &[RelayUrl], keep_own: 
             configs.push(RelayConfig::from(u.clone()));
         }
     }
-    if configs.is_empty() {
-        RelayMap::empty()
-    } else {
-        RelayMap::from_iter(configs)
-    }
+    RelayMap::from_iter(configs)
 }
 
 /// Builds a session [`RelayMap`] attaching `token` to self-hosted relays, deduplicating by host+port.
@@ -139,6 +142,7 @@ pub fn build_session_relay_map_no_learn(
     own: &[RelayUrl],
     extra: &[RelayUrl],
     relay_only: bool,
+    public_relays_enabled: bool,
     token: &str,
 ) -> RelayMap {
     let add = |configs: &mut Vec<RelayConfig>, u: &RelayUrl| {
@@ -151,20 +155,15 @@ pub fn build_session_relay_map_no_learn(
         for u in self_hosted_relays(own, extra) {
             add(&mut configs, &u);
         }
-    }
-    if configs.is_empty() {
-        if own.is_empty() {
+    } else {
+        if own.is_empty() && public_relays_enabled {
             configs.extend(public_relays().into_iter().map(RelayConfig::from));
         }
         for u in own.iter().chain(extra.iter().filter(|u| public_index(u).is_none())) {
             add(&mut configs, u);
         }
     }
-    if configs.is_empty() {
-        RelayMap::empty()
-    } else {
-        RelayMap::from_iter(configs)
-    }
+    RelayMap::from_iter(configs)
 }
 
 /// Constructs an [`EndpointAddr`] from direct socket addresses and relay URLs.
@@ -983,6 +982,45 @@ mod tests {
             ("one.example", 8443), ("two.example", 443), ("three.example", 443),
             ("four.example", 443), ("five.example", 443), ("six.example", 443),
         ]);
+    }
+
+    #[test]
+    fn disabled_filter_matches_host_and_port_but_keeps_peer_only_relays() {
+        let urls = parse_relay_urls("https://a.example./?pin=new,https://b.example/,https://a.example:8443/");
+        let disabled = parse_relay_urls("https://a.example:443/?pin=old");
+        assert_eq!(filter_disabled_relays(&urls, &disabled), urls[1..]);
+        assert_eq!(filter_disabled_relays(&urls, &[]), urls);
+    }
+
+    #[test]
+    fn relay_maps_respect_public_and_relay_only_policy() {
+        let public = public_relays();
+        let peer: RelayUrl = "https://peer.example/".parse().unwrap();
+        let extra = [public[1].clone(), peer.clone()];
+        for enabled in [false, true] {
+            let lobby = build_relay_map_no_learn(&[], &extra, true, enabled);
+            let auto = build_session_relay_map_no_learn(&[], &extra, false, enabled, "test");
+            for map in [&lobby, &auto] {
+                for u in &public {
+                    assert_eq!(map.get(u).is_some(), enabled);
+                    assert!(map.get(u).is_none_or(|c| c.auth_token.is_none()));
+                }
+                assert!(map.get(&peer).is_some());
+            }
+            assert_eq!(auto.get(&peer).unwrap().auth_token.as_deref(), Some("test"));
+            let only = build_session_relay_map_no_learn(&[], &public, true, enabled, "test");
+            assert_eq!(only.len(), 0);
+            let only = build_session_relay_map_no_learn(&[], &extra, true, enabled, "test");
+            assert_eq!(only.urls::<Vec<_>>(), [peer.clone()]);
+            assert_eq!(only.get(&peer).unwrap().auth_token.as_deref(), Some("test"));
+        }
+        assert_eq!(build_relay_map_no_learn(&[], &public, true, false).len(), 0);
+        assert_eq!(build_session_relay_map_no_learn(&[], &public, false, false, "test").len(), 0);
+        let own = std::slice::from_ref(&peer);
+        let lobby = build_relay_map_no_learn(own, &public, true, true);
+        assert_eq!(lobby.len(), 1);
+        assert!(lobby.get(&peer).unwrap().keep);
+        assert_eq!(build_session_relay_map_no_learn(own, &public, false, true, "test").len(), 1);
     }
 
     #[test]

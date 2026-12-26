@@ -108,7 +108,7 @@ final class LogicTests: XCTestCase {
 
     func testDecodesDevicesPayload() throws {
         let json = """
-        {"device_id":"abc","own_relay_count":1,"devices":[
+        {"device_id":"abc","public_relays":true,"relay_probe_running":false,"own_relay_count":0,"own_relays":[],"devices":[
           {"id":"f00","short_id":"f0","name":"书房","status":"online","rtt_ms":4,"path":"direct","on_lan":true,"remembered":false,"ask":"in","error":""},
           {"id":"b4r","status":"offline"}
         ]}

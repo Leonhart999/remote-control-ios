@@ -9,6 +9,7 @@ use std::{
 
 use anyhow::{Context, Result, anyhow};
 use iroh::{EndpointId, RelayUrl};
+use rc_node::peer_book::RelayGroup;
 use rc_proto::proto;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -434,8 +435,8 @@ pub struct Settings {
     /// Shown to other devices; empty = the computer name.
     pub name: String,
     /// This computer's own (self-hosted) relays, each with its addresses
-    /// (an IPv4 and an IPv6 one, or a name).
-    pub relays: Vec<Vec<RelayUrl>>,
+    /// (an IPv4 and an IPv6 one, or a name) and whether it is currently enabled.
+    pub relays: Vec<RelayGroup>,
     /// The first of `relays` is the primary one: it carries the data whenever
     /// a relay does, while it works. Off: every connection takes the best relay.
     pub primary: bool,
@@ -505,6 +506,14 @@ impl Default for Settings {
 }
 
 impl Settings {
+    pub fn active_relays(&self) -> Vec<Vec<RelayUrl>> {
+        rc_node::peer_book::active_groups(&self.relays)
+    }
+
+    pub fn disabled_relay_urls(&self) -> Vec<RelayUrl> {
+        rc_node::peer_book::disabled_urls(&self.relays)
+    }
+
     pub fn load(path: &Path) -> Settings {
         Self::try_load(path).ok().flatten().unwrap_or_default()
     }
@@ -537,10 +546,10 @@ impl Settings {
             for line in text.lines() {
                 match line.split_once('=') {
                     Some(("name", v)) => s.name = clean(v),
-                    Some(("relay", v)) => {
+                    Some((k @ ("relay" | "relay_off"), v)) => {
                         let urls = urls_from(v);
-                        if !urls.is_empty() && !s.relays.iter().flatten().any(|u| urls.contains(u)) {
-                            s.relays.push(urls);
+                        if !urls.is_empty() && !s.relays.iter().flat_map(|g| &g.urls).any(|u| urls.contains(u)) {
+                            s.relays.push(RelayGroup { urls, enabled: k == "relay" });
                         }
                     }
                     Some(("granted", v)) => given.push(urls_from(v.split_once(' ').map_or(v, |(u, _)| u))),
@@ -597,14 +606,16 @@ impl Settings {
             Ok(keys) => s.hotkeys = keys,
             Err(err) => crate::log!("invalid hotkeys in {}: {err}; using defaults", path.display()),
         }
-        s.relays.retain(|r| !given.contains(r));
+        s.relays.retain(|r| !given.contains(&r.urls));
+        s.primary &= s.relays.first().is_some_and(|r| r.enabled);
         Ok(Some(s))
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
         let mut text = format!("name={}\n", clean(&self.name));
         for r in &self.relays {
-            text += &format!("relay={}\n", url_list(r));
+            let key = if r.enabled { "relay" } else { "relay_off" };
+            text += &format!("{key}={}\n", url_list(&r.urls));
         }
         text += &format!("relay_primary={}\n", self.primary as u8);
         text += &format!(
@@ -1085,7 +1096,7 @@ mod tests {
         assert!(!trusted());
         let profile = Settings::load_read_only(&path).unwrap();
         assert_eq!(profile.name, "viewer");
-        assert_eq!(profile.relays, vec![vec![pinned]]);
+        assert_eq!(profile.relays, vec![RelayGroup::new(vec![pinned])]);
         assert!(!trusted());
         assert_eq!(Settings::load(&path).relays, profile.relays);
         assert!(trusted());
@@ -1111,8 +1122,8 @@ mod tests {
         let s = Settings {
             name: "客厅".into(),
             relays: vec![
-                vec!["https://203.0.113.7:7843".parse().unwrap(), "https://[2001:db8::7]:7843".parse().unwrap()],
-                vec!["https://203.0.113.8:7843".parse().unwrap()],
+                RelayGroup::new(vec!["https://203.0.113.7:7843".parse().unwrap(), "https://[2001:db8::7]:7843".parse().unwrap()]),
+                RelayGroup { urls: vec!["https://203.0.113.8:7843".parse().unwrap()], enabled: false },
             ],
             primary: true,
             public_relays: false,
@@ -1149,12 +1160,25 @@ mod tests {
         assert_eq!(s.shown_name(), "客厅");
         // A relay another computer gave this one (older versions) goes.
         std::fs::write(&p, format!("relay=https://203.0.113.7:7843\nrelay=https://203.0.113.9:7843\ngranted=https://203.0.113.9:7843 {}\n", id(1))).unwrap();
-        assert_eq!(Settings::load(&p).relays, vec![vec!["https://203.0.113.7:7843".parse::<RelayUrl>().unwrap()]]);
+        assert_eq!(Settings::load(&p).relays, vec![RelayGroup::new(vec!["https://203.0.113.7:7843".parse::<RelayUrl>().unwrap()])]);
         // An old file with a single relay line or an empty relay line.
         std::fs::write(&p, "relay=\npublic_relays=1\n").unwrap();
-        assert_eq!(Settings::load(&p).relays, Vec::<Vec<RelayUrl>>::new());
+        assert_eq!(Settings::load(&p).relays, Vec::<RelayGroup>::new());
         std::fs::write(&p, "relay=https://203.0.113.7:7843\n").unwrap();
-        assert_eq!(Settings::load(&p).relays, vec![vec!["https://203.0.113.7:7843".parse().unwrap()]]);
+        assert_eq!(Settings::load(&p).relays, vec![RelayGroup::new(vec!["https://203.0.113.7:7843".parse().unwrap()])]);
+        // Disabled relay rows preserve order and clear primary when relays[0] is disabled.
+        std::fs::write(
+            &p,
+            "relay_off=https://203.0.113.7:7843\nrelay=https://203.0.113.8:7843\nrelay_primary=1\n",
+        )
+        .unwrap();
+        let loaded = Settings::load(&p);
+        assert_eq!(loaded.relays.len(), 2);
+        assert!(!loaded.relays[0].enabled);
+        assert!(loaded.relays[1].enabled);
+        assert!(!loaded.primary);
+        assert_eq!(loaded.active_relays(), vec![vec!["https://203.0.113.8:7843".parse::<RelayUrl>().unwrap()]]);
+        assert_eq!(loaded.disabled_relay_urls(), vec!["https://203.0.113.7:7843".parse::<RelayUrl>().unwrap()]);
         let _ = std::fs::remove_dir_all(dir);
     }
 

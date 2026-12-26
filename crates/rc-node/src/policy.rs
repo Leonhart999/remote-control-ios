@@ -50,27 +50,6 @@ impl RelayUpgradePolicy {
     }
 }
 
-/// Policy controlling whether network diagnostics / doctor checks include
-/// public fallback relays.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct DoctorPolicy {
-    pub include_public_relays: bool,
-}
-
-impl DoctorPolicy {
-    pub const fn desktop(public_relays_enabled: bool) -> Self {
-        Self {
-            include_public_relays: public_relays_enabled,
-        }
-    }
-
-    pub const fn mobile() -> Self {
-        Self {
-            include_public_relays: true,
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -106,12 +85,5 @@ mod tests {
         assert!(policy.should_upgrade_public_relay(false, true, s10));
 
         assert!(!policy.should_upgrade_public_relay(false, false, s10));
-    }
-
-    #[test]
-    fn doctor_policy_constructors() {
-        assert!(!DoctorPolicy::desktop(false).include_public_relays);
-        assert!(DoctorPolicy::desktop(true).include_public_relays);
-        assert!(DoctorPolicy::mobile().include_public_relays);
     }
 }

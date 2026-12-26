@@ -352,11 +352,11 @@ impl PeerState {
     /// The relays for a lobby dial, aligned with Windows `node::dial_plan`:
     /// peer's home/invite relays + this phone's own self-hosted relays (`own`),
     /// with every public relay on `net_util::public_round`.
-    fn dial_relays(&self, own: &[RelayUrl]) -> Vec<RelayUrl> {
+    fn dial_relays(&self, own: &[RelayUrl], st: &Store) -> Vec<RelayUrl> {
         if self.is_lan_only_temp() {
             return Vec::new();
         }
-        let home = self.candidate_relays();
+        let home = st.peer_relays(&self.candidate_relays());
         let mut out = Vec::new();
         let mut push = |u: &RelayUrl| {
             if !out.iter().any(|x| net_util::same_relay(x, u)) {
@@ -366,7 +366,7 @@ impl PeerState {
         for u in home.iter().chain(own) {
             push(u);
         }
-        if net_util::public_round(&home, self.fails) {
+        if st.data.public_relays && net_util::public_round(&home, self.fails) {
             for u in net_util::public_relays() {
                 push(&u);
             }
@@ -398,11 +398,18 @@ struct OwnRelayJson {
     url: String,
     host: String,
     primary: bool,
+    enabled: bool,
+    pending_remove: bool,
+    state: &'static str,
+    rtt_ms: Option<u32>,
+    via: Option<String>,
 }
 
 #[derive(Serialize)]
 struct DevicesPayloadJson {
     device_id: String,
+    public_relays: bool,
+    relay_probe_running: bool,
     own_relay_count: usize,
     own_relays: Vec<OwnRelayJson>,
     devices: Vec<DeviceItemJson>,
@@ -634,6 +641,7 @@ struct Inner {
     desktop: watch::Sender<Option<Desktop>>,
     devices_dispatch: Mutex<DevicesDispatch>,
     fallback_wake: Notify,
+    relay_changes: watch::Sender<()>,
     /// The lobby endpoint was built without IPv6 (`net_util::ipv6_detour`).
     detoured: AtomicBool,
     /// `net_util::ohos_dns_gen()` snapshot active when the lobby endpoint was bound.
@@ -738,7 +746,7 @@ fn desired_room(inner: &Inner) -> Option<(crate::easytier_plugin::Room, bool)> {
         return None;
     }
     let room = inner.et_room.borrow().clone()?;
-    let allow = inner.store.lock().unwrap().data.own_relays.is_empty();
+    let allow = inner.store.lock().unwrap().own_relay_groups().is_empty();
     Some((room, allow))
 }
 
@@ -1019,7 +1027,7 @@ impl Engine {
         for d in &store.data.devices {
             if let Ok(id) = d.id.parse::<EndpointId>() {
                 let ps = PeerState::from_saved(d);
-                rc_relay::tls::learn_all(&ps.home_relays);
+                rc_relay::tls::learn_all(&store.peer_relays(&ps.home_relays));
                 initial_peers.insert(id, ps);
             }
         }
@@ -1030,6 +1038,7 @@ impl Engine {
             secret.clone(),
             &own_relays,
             detoured,
+            store.data.public_relays,
         ))?;
 
         let inner = Arc::new(Inner {
@@ -1065,6 +1074,7 @@ impl Engine {
             desktop: watch::channel(None).0,
             devices_dispatch: Mutex::default(),
             fallback_wake: Notify::new(),
+            relay_changes: watch::channel(()).0,
             bg_tx: watch::channel(false).0,
             background_gen: AtomicU64::new(0),
             guests_wake: Arc::new(Notify::new()),
@@ -1154,6 +1164,7 @@ impl Engine {
         let inner = self.inner.clone();
         self.app_state().set_visibility(crate::state::shell_state::Visibility::Background);
         inner.bg_tx.send_replace(true);
+        commit_pending_relays(&inner, None);
         inner.audio_runtime.set_away(true);
         let generation = inner.background_gen.fetch_add(1, Ordering::SeqCst) + 1;
         if let Some(s) = inner.session.lock().unwrap().as_ref() {
@@ -1183,8 +1194,11 @@ impl Engine {
     }
 
     pub fn diagnose_network(&self, env: crate::doctor::AndroidNetInfo, platform: crate::doctor::MobilePlatform<'_>) -> crate::doctor::DoctorReport {
-        let own_relays = self.inner.store.lock().unwrap().own_relay_groups();
-        self.rt.block_on(crate::doctor::diagnose(env, platform, own_relays))
+        let (own, public) = {
+            let st = self.inner.store.lock().unwrap();
+            (st.own_relay_groups(), st.data.public_relays)
+        };
+        self.rt.block_on(crate::doctor::diagnose(env, platform, own, public))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1389,7 +1403,7 @@ impl Engine {
         let key_for_dial = dial_key.clone();
         let candidates: PeerCandidates = Arc::new(move || {
             let Some(i) = weak.upgrade() else {
-                return (Vec::new(), Vec::new(), Vec::new());
+                return (Vec::new(), Vec::new(), Vec::new(), false);
             };
             let (addrs, extra) = match i.peers.lock().unwrap().get(&target) {
                 Some(p) => {
@@ -1416,7 +1430,9 @@ impl Engine {
             if let Some(port) = room_port(*i.desktop.borrow(), &i.et_ports.lock().unwrap(), target) {
                 addrs.push((Ipv4Addr::LOCALHOST, port).into());
             }
-            (addrs, own_map_urls(&i), extra)
+            let active = i.relay_active.lock().unwrap().clone();
+            let st = i.store.lock().unwrap();
+            (addrs, st.own_relay_map_urls(&active), st.peer_relays(&extra), st.data.public_relays)
         });
         let weak_purge = Arc::downgrade(&self.inner);
         let on_poisoned_addrs: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
@@ -1438,10 +1454,30 @@ impl Engine {
                 tokio::spawn(async move { recheck_v6(&inner).await; });
             }
         };
+        let session_owner = Arc::downgrade(&self.inner);
         let net = NetHook {
-            create_session_endpoint: Arc::new(|secret, own, extra, relay_only, token| {
+            create_session_endpoint: Arc::new(move |secret, own, extra, relay_only, public, token| {
+                let owner = session_owner.clone();
                 Box::pin(async move {
-                    net_util::create_session_endpoint(secret, &own, &extra, relay_only, &token).await
+                    let mut changes = owner.upgrade().ok_or_else(|| anyhow!("engine stopped"))?.relay_changes.subscribe();
+                    let (ep, routes) = net_util::create_session_endpoint(secret, &own, &extra, relay_only, public, &token).await?;
+                    // A relay-only session has its own endpoint, independent of the lobby rebuild.
+                    let prohibited = move |_: &()| owner.upgrade().is_none_or(|inner| {
+                        inner.store.lock().unwrap().peer_relays(&routes).len() != routes.len()
+                    });
+                    if prohibited(&()) {
+                        ep.close().await;
+                        return Err(anyhow!("relay configuration changed"));
+                    }
+                    let line = ep.clone();
+                    tokio::spawn(async move {
+                        tokio::select! {
+                            _ = line.closed() => return,
+                            _ = changes.wait_for(prohibited) => {}
+                        }
+                        line.close().await;
+                    });
+                    Ok(ep)
                 })
             }),
             learn_relays: Arc::new(|relays| {
@@ -2320,6 +2356,83 @@ mod keep_tests {
         assert!(PeerState::paste_superseded(Some(&PeerState::new()), Some(before)));
     }
 
+    #[test]
+    fn relay_rpc_snapshot_undo_timer_and_background_flush() {
+        use serde_json::{Value, json};
+        let dir = std::env::temp_dir().join(format!("rc-relay-rpc-{}", SecretKey::generate().public()));
+        let inner = offline_inner(&dir);
+        let one = url("http://127.0.0.1:17991/");
+        let two = url("http://127.0.0.1:17992/");
+        {
+            let mut st = inner.store.lock().unwrap();
+            st.data.public_relays = false;
+            st.add_own_relay(std::slice::from_ref(&one));
+            st.add_own_relay(std::slice::from_ref(&two));
+        }
+        let engine = Engine { rt: tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap(), inner };
+        let run = |q: Value| -> Value { serde_json::from_str(&crate::rpc::dispatch_json(&engine, &q.to_string())).unwrap() };
+        let snap = || -> Value { serde_json::from_str(&devices_json(&engine.inner)).unwrap() };
+        let peer_code = ConnCode { device: SecretKey::generate().public(), token: [7; 8],
+            find: Find::Nowhere, addrs: vec![] }.encode();
+        assert_eq!(run(json!({"op":"claim_own_relay","code":peer_code}))["ok"], false);
+        assert!(engine.inner.peers.lock().unwrap().is_empty());
+        assert_eq!(run(json!({"op":"set_public_relays","enabled":false}))["ok"], true);
+        assert_eq!(run(json!({"op":"set_primary_relay","url":one.as_str()}))["ok"], true);
+        assert_eq!(run(json!({"op":"set_own_relay_enabled","url":two.as_str(),"enabled":false}))["ok"], true);
+        assert_eq!(run(json!({"op":"set_primary_relay","url":two.as_str()}))["ok"], false);
+        {
+            let mut st = engine.inner.store.lock().unwrap();
+            st.data.own_relays[1].rtt = Some(Some(7));
+        }
+        let v = snap();
+        assert_eq!(v["public_relays"], false);
+        assert_eq!(v["relay_probe_running"], false);
+        assert_eq!(v["own_relay_count"], 1);
+        assert_eq!(v["own_relays"][0]["state"], "off");
+        assert_eq!(v["own_relays"][1]["state"], "home");
+        assert_eq!(v["own_relays"][1]["rtt_ms"], 7);
+        assert_eq!(run(json!({"op":"probe_own_relays","watch":true}))["ok"], true);
+        assert_eq!(run(json!({"op":"remove_own_relay","url":one.as_str()}))["ok"], true);
+        assert_eq!(snap()["own_relay_count"], 0);
+        assert_eq!(snap()["own_relays"][1]["pending_remove"], true);
+        assert_eq!(run(json!({"op":"undo_remove_own_relay","url":one.as_str()}))["ok"], true);
+        assert_eq!(snap()["own_relays"][1]["primary"], true);
+        assert_eq!(run(json!({"op":"remove_own_relay","url":two.as_str()}))["ok"], true);
+        let end = Instant::now() + Duration::from_secs(10);
+        while snap()["own_relays"].as_array().unwrap().len() != 1 {
+            assert!(Instant::now() < end, "6.5 s commit did not run");
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        assert_eq!(snap()["own_relays"][0]["url"], one.as_str());
+        assert_eq!(run(json!({"op":"remove_own_relay","url":one.as_str()}))["ok"], true);
+        assert_eq!(run(json!({"op":"on_background"}))["ok"], true);
+        assert!(snap()["own_relays"].as_array().unwrap().is_empty());
+        assert!(Store::load(&dir).unwrap().1.data.own_relays.is_empty());
+
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let relay = url(&format!("http://{}/", server.local_addr().unwrap()));
+        let claim_url = relay.clone();
+        let reply = std::thread::spawn(move || {
+            use std::io::{BufRead, BufReader, Write};
+            let mut io = BufReader::new(server.accept().unwrap().0);
+            let mut line = String::new();
+            io.read_line(&mut line).unwrap();
+            assert!(line.starts_with(&format!("POST {} ", rc_relay::api::CLAIM_PATH)));
+            loop {
+                line.clear();
+                assert!(io.read_line(&mut line).unwrap() > 0);
+                if line == "\r\n" { break; }
+            }
+            io.get_mut().write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+        });
+        let code = RelayCode { urls: vec![claim_url], claim_key: [0x5a; 16] }.encode();
+        assert_eq!(run(json!({"op":"claim_own_relay","code":code})), json!({"ok":true,"url":relay.as_str(),"host":"127.0.0.1"}));
+        reply.join().unwrap();
+        assert!(engine.inner.peers.lock().unwrap().is_empty());
+        drop(engine);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[tokio::test]
     async fn fallback_without_groups_has_no_periodic_wakeup() {
         use std::task::{Context, Wake, Waker};
@@ -2339,6 +2452,58 @@ mod keep_tests {
         inner.fallback_wake.notify_one();
         assert!(flag.0.load(Ordering::SeqCst), "adding a relay must wake the parked loop");
         drop(task);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn manual_probe_wakes_now_and_discards_result_after_disable() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let dir = std::env::temp_dir().join(format!("rc-probe-change-{}", SecretKey::generate().public()));
+        let inner = offline_inner(&dir);
+        let ep = Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .relay_mode(iroh::RelayMode::Disabled).bind().await.unwrap();
+        *inner.endpoint.lock().unwrap() = Some(ep.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay = url(&format!("http://{}/", listener.local_addr().unwrap()));
+        inner.store.lock().unwrap().add_own_relay(std::slice::from_ref(&relay));
+        let (started, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let (seen, gate) = (started.clone(), release.clone());
+        let server = tokio::spawn(async move {
+            for (i, path) in ["/ping", "/ping", "/relay", "/ping", "/ping"].iter().enumerate() {
+                let mut io = BufReader::new(listener.accept().await.unwrap().0);
+                let mut head = String::new();
+                while !head.ends_with("\r\n\r\n") { assert!(io.read_line(&mut head).await.unwrap() > 0); }
+                assert!(head.starts_with(&format!("GET {path} ")));
+                if i == 3 { seen.notify_one(); gate.notified().await; }
+                let reply = if *path == "/relay" {
+                    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n"
+                } else { "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n" };
+                io.get_mut().write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+        let task = tokio::spawn(fallback_loop(inner.clone()));
+        tokio::time::timeout(FALLBACK_EVERY, async {
+            while inner.store.lock().unwrap().data.own_relays[0].rtt.flatten().is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        inner.fallback_wake.notify_one();
+        tokio::time::timeout(FALLBACK_EVERY / 2, started.notified()).await.expect("wake slept another polling interval");
+        {
+            let mut st = inner.store.lock().unwrap();
+            assert!(st.probe_running);
+            st.set_own_relay_enabled(relay.as_str(), false).unwrap();
+        }
+        release.notify_one();
+        server.await.unwrap();
+        tokio::time::timeout(FALLBACK_EVERY, async {
+            while inner.store.lock().unwrap().probe_running {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        assert_eq!(inner.store.lock().unwrap().data.own_relays[0].rtt, None);
+        task.abort();
+        ep.close().await;
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -2489,10 +2654,13 @@ mod keep_tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let relay = url(&format!("http://{}/", listener.local_addr().unwrap()));
         let server = tokio::spawn(async move {
-            for reply in [
-                "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
-                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
-                 Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n",
+            let ping = "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+            for (path, reply) in [
+                ("/ping", ping), ("/ping", ping), ("/relay", ping),
+                ("/ping", ping), ("/ping", ping),
+                ("/relay", "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+                 Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n"),
+                ("/ping", ping), ("/ping", ping),
             ] {
                 let (socket, _) = listener.accept().await.unwrap();
                 let mut reader = BufReader::new(socket);
@@ -2500,13 +2668,17 @@ mod keep_tests {
                 while !request.ends_with("\r\n\r\n") {
                     assert_ne!(reader.read_line(&mut request).await.unwrap(), 0);
                 }
-                assert!(request.starts_with("GET /relay HTTP/1.1"));
-                assert!(request.to_ascii_lowercase().contains("upgrade: websocket"));
+                assert!(request.starts_with(&format!("GET {path} HTTP/1.1")));
+                if path == "/relay" { assert!(request.to_ascii_lowercase().contains("upgrade: websocket")); }
                 reader.get_mut().write_all(reply.as_bytes()).await.unwrap();
             }
         });
-        assert_eq!(probe_relay_group(vec![relay.clone()], &relay).await, (None, true));
-        assert_eq!(probe_relay_group(vec![relay.clone()], &relay).await, (Some(relay), false));
+        let urls = std::slice::from_ref(&relay);
+        assert!(probe_relay_group(urls, None).await.is_none());
+        let (winner, ms) = probe_relay_group(urls, None).await.unwrap();
+        assert_eq!(winner, relay);
+        assert!(ms >= 1);
+        assert_eq!(probe_relay_group(urls, Some(&winner)).await.unwrap().0, relay);
         tokio::time::timeout(Duration::from_secs(2), server).await.unwrap().unwrap();
     }
 
@@ -2567,6 +2739,8 @@ mod keep_tests {
 
     #[test]
     fn dial_relays_follow_windows_dial_plan() {
+        let dir = std::env::temp_dir().join(format!("rc-dial-plan-{}", SecretKey::generate().public()));
+        let (_, mut st) = Store::load(&dir).unwrap();
         let own = vec![url("https://sg-relay.example.com:7843/")];
         let pub_u = url("https://use1-1.relay.n0.iroh.link./");
         let mut p = PeerState::new();
@@ -2576,9 +2750,9 @@ mod keep_tests {
         // Its home and the phone's own relays every round; a public-only home
         // adds every public relay every 2nd round.
         p.fails = 0;
-        assert_eq!(p.dial_relays(&own), vec![pub_u.clone(), own[0].clone()]);
+        assert_eq!(p.dial_relays(&own, &st), vec![pub_u.clone(), own[0].clone()]);
         p.fails = 1;
-        let r1 = p.dial_relays(&own);
+        let r1 = p.dial_relays(&own, &st);
         assert!(r1.starts_with(&[pub_u.clone(), own[0].clone()]));
         assert_eq!(r1.len(), net_util::PUBLIC_RELAYS.len() + 1);
 
@@ -2586,18 +2760,24 @@ mod keep_tests {
         p.home_relays = vec![own[0].clone()];
         for fails in 0..3 {
             p.fails = fails;
-            assert_eq!(p.dial_relays(&[]), own);
+            assert_eq!(p.dial_relays(&[], &st), own);
         }
         p.fails = 3;
-        assert_eq!(p.dial_relays(&[]).len(), net_util::PUBLIC_RELAYS.len() + 1);
+        assert_eq!(p.dial_relays(&[], &st).len(), net_util::PUBLIC_RELAYS.len() + 1);
 
         // Met only on the LAN: never dialed over relays, also once off the LAN.
         let mut lan_temp = PeerState { met_lan: true, ..PeerState::new() };
         lan_temp.home_relays = vec![pub_u];
-        assert!(lan_temp.dial_relays(&own).is_empty());
+        assert!(lan_temp.dial_relays(&own, &st).is_empty());
         // A code makes it an ordinary computer.
         lan_temp.token = Some([0; 8]);
-        assert!(!lan_temp.dial_relays(&own).is_empty());
+        assert!(!lan_temp.dial_relays(&own, &st).is_empty());
+        st.data.public_relays = false;
+        st.add_own_relay(&own);
+        st.set_own_relay_enabled(own[0].as_str(), false).unwrap();
+        p.home_relays.extend(net_util::public_relays());
+        assert!(p.dial_relays(&[], &st).is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
@@ -2888,6 +3068,7 @@ mod keep_tests {
             desktop: watch::channel(None).0,
             devices_dispatch: Mutex::default(),
             fallback_wake: Notify::new(),
+            relay_changes: watch::channel(()).0,
             bg_tx: watch::channel(false).0,
             background_gen: AtomicU64::new(0),
             guests_wake: Arc::new(Notify::new()),

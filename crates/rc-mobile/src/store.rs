@@ -94,13 +94,51 @@ pub struct SavedDevice {
     pub platform: u8,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct OwnRelayEntry {
+    pub urls: Vec<String>,
+    pub enabled: bool,
+    #[serde(skip)]
+    pub pending_remove: Option<std::time::Instant>,
+    #[serde(skip)]
+    pub rtt: Option<Option<u32>>,
+    #[serde(skip)]
+    pub guest_ok: Option<bool>,
+}
+
+impl OwnRelayEntry {
+    fn new(urls: Vec<String>) -> Self {
+        Self { urls, enabled: true, pending_remove: None, rtt: None, guest_ok: None }
+    }
+
+    pub fn active(&self) -> bool {
+        self.enabled && self.pending_remove.is_none()
+    }
+
+    pub fn parsed(&self) -> Vec<RelayUrl> {
+        self.urls.iter().filter_map(|u| u.parse().ok()).collect()
+    }
+}
+
+fn read_own_relays<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<OwnRelayEntry>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Row { Legacy(Vec<String>), Current(OwnRelayEntry) }
+    Ok(Vec::<Row>::deserialize(d)?.into_iter().map(|row| match row {
+        Row::Legacy(urls) => OwnRelayEntry::new(urls),
+        Row::Current(entry) => entry,
+    }).collect())
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StoreData {
     #[serde(default)]
     pub devices: Vec<SavedDevice>,
     /// Each entry is one self-hosted relay (1..=4 URLs: IPv4 / IPv6 / domain).
-    #[serde(default)]
-    pub own_relays: Vec<Vec<String>>,
+    #[serde(default, deserialize_with = "read_own_relays")]
+    pub own_relays: Vec<OwnRelayEntry>,
+    #[serde(default = "default_true")]
+    pub public_relays: bool,
     /// The primary relay (its first URL, one of `own_relays`), or none: then
     /// every connection takes the best relay.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -118,7 +156,19 @@ pub struct StoreData {
     pub mobile_prefs: Option<MobilePrefs>,
 }
 
+impl Default for StoreData {
+    fn default() -> Self {
+        Self { devices: vec![], own_relays: vec![], public_relays: true, primary_relay: None,
+            forgotten: vec![], aliases: BTreeMap::new(), vdisplay_prefs: BTreeMap::new(),
+            audio_prefs: BTreeMap::new(), mobile_prefs: None }
+    }
+}
+
 pub struct Store {
+    pub relay_revision: u64,
+    pub probe_running: bool,
+    pub probe_watch: bool,
+    pub removed_groups: Vec<Vec<RelayUrl>>,
     dir: PathBuf,
     pub data: StoreData,
     // Revisions are assigned under the engine's store lock. The disk lock also
@@ -212,6 +262,7 @@ impl Store {
             key,
             Self {
                 dir: dir.to_path_buf(),
+                relay_revision: 0, probe_running: false, probe_watch: false, removed_groups: Vec::new(),
                 disk: Arc::default(),
                 data,
             },
@@ -248,12 +299,19 @@ impl Store {
     }
 
     pub fn own_relay_urls(&self) -> Vec<RelayUrl> {
-        self.data
-            .own_relays
-            .iter()
-            .flat_map(|g| g.iter())
-            .filter_map(|s| s.parse::<RelayUrl>().ok())
-            .collect()
+        self.own_relay_groups().into_iter().flatten().collect()
+    }
+
+    pub fn disabled_relay_urls(&self) -> Vec<RelayUrl> {
+        self.data.own_relays.iter().filter(|g| !g.active()).flat_map(OwnRelayEntry::parsed).collect()
+    }
+
+    pub fn peer_relays(&self, urls: &[RelayUrl]) -> Vec<RelayUrl> {
+        let mut allowed = crate::net_util::filter_disabled_relays(urls, &self.disabled_relay_urls());
+        if !self.data.public_relays {
+            allowed.retain(|u| crate::net_util::public_index(u).is_none());
+        }
+        allowed
     }
 
     /// One URL per self-hosted relay group, matching Windows `own_map`, so
@@ -268,16 +326,8 @@ impl Store {
     }
 
     pub fn own_relay_groups(&self) -> Vec<Vec<RelayUrl>> {
-        self.data
-            .own_relays
-            .iter()
-            .map(|g| {
-                g.iter()
-                    .filter_map(|s| s.parse::<RelayUrl>().ok())
-                    .collect::<Vec<_>>()
-            })
-            .filter(|g| !g.is_empty())
-            .collect()
+        self.data.own_relays.iter().filter(|g| g.active()).map(OwnRelayEntry::parsed)
+            .filter(|g| !g.is_empty()).collect()
     }
 
     fn group_matches(group: &[String], target: &str) -> bool {
@@ -296,75 +346,88 @@ impl Store {
     /// The primary relay's addresses, if one is set and still listed.
     pub fn primary_group(&self) -> Option<Vec<RelayUrl>> {
         let p = self.data.primary_relay.as_ref()?;
-        let g = self
-            .data
-            .own_relays
-            .iter()
-            .find(|g| Self::group_matches(g, p))?;
-        Some(g.iter().filter_map(|s| s.parse::<RelayUrl>().ok()).collect())
+        self.data.own_relays.iter().find(|g| g.active() && Self::group_matches(&g.urls, p)).map(OwnRelayEntry::parsed)
     }
 
-    /// Whether `group` is the current primary relay.
     pub fn is_primary_group(&self, group: &[String]) -> bool {
-        self.data
-            .primary_relay
-            .as_deref()
-            .is_some_and(|p| Self::group_matches(group, p))
+        self.data.primary_relay.as_deref().is_some_and(|p| Self::group_matches(group, p))
     }
 
-    /// Sets the primary relay to the own relay `url` belongs to, or clears it.
-    /// Returns whether the setting changed.
-    pub fn set_primary(&mut self, url: Option<&str>) -> bool {
-        let next = url.and_then(|u| {
-            self.data
-                .own_relays
-                .iter()
-                .find(|g| Self::group_matches(g, u))
-                .and_then(|g| g.first().cloned())
-        });
-        if next == self.data.primary_relay {
-            return false;
-        }
+    fn index(&self, url: &str) -> Result<usize> {
+        self.data.own_relays.iter().position(|g| Self::group_matches(&g.urls, url))
+            .context("unknown relay")
+    }
+
+    pub fn set_primary(&mut self, url: Option<&str>) -> Result<bool> {
+        let next = match url {
+            None => None,
+            Some(u) => {
+                let g = &self.data.own_relays[self.index(u)?];
+                anyhow::ensure!(g.active(), "relay is disabled or pending removal");
+                g.urls.first().cloned()
+            }
+        };
+        if self.data.primary_relay == next { return Ok(false); }
         self.data.primary_relay = next;
         self.save();
-        true
+        Ok(true)
     }
 
     pub fn add_own_relay(&mut self, urls: &[RelayUrl]) {
-        if urls.is_empty() {
-            return;
+        if urls.is_empty() { return; }
+        let row = OwnRelayEntry::new(urls.iter().map(ToString::to_string).collect());
+        if let Some(i) = self.data.own_relays.iter().position(|g| row.urls.iter().any(|s| Self::group_matches(&g.urls, s))) {
+            if self.is_primary_group(&self.data.own_relays[i].urls) {
+                self.data.primary_relay = row.urls.first().cloned();
+            }
+            self.data.own_relays[i] = row;
+        } else {
+            self.data.own_relays.insert(0, row);
         }
-        let strings: Vec<String> = urls.iter().map(ToString::to_string).collect();
-        let was_primary = self
-            .data
-            .own_relays
-            .iter()
-            .any(|g| self.is_primary_group(g) && strings.iter().any(|s| Self::group_matches(g, s)));
-        self.data
-            .own_relays
-            .retain(|g| !strings.iter().any(|s| Self::group_matches(g, s)));
-        if was_primary {
-            self.data.primary_relay = strings.first().cloned();
-        }
-        self.data.own_relays.insert(0, strings);
+        self.relay_revision += 1;
         self.save();
     }
 
-    /// Removes a self-hosted relay group by any of its URLs and clears its primary designation.
-    pub fn remove_own_relay(&mut self, url: &str) -> bool {
-        let before = self.data.own_relays.len();
-        let removed_primary = self
-            .data
-            .own_relays
-            .iter()
-            .any(|g| Self::group_matches(g, url) && self.is_primary_group(g));
-        self.data.own_relays.retain(|g| !Self::group_matches(g, url));
-        if self.data.own_relays.len() == before {
-            return false;
-        }
-        if removed_primary {
-            self.data.primary_relay = None;
-        }
+    pub fn set_own_relay_enabled(&mut self, url: &str, enabled: bool) -> Result<bool> {
+        let i = self.index(url)?;
+        let g = &self.data.own_relays[i];
+        anyhow::ensure!(g.pending_remove.is_none(), "relay is pending removal");
+        if g.enabled == enabled { return Ok(false); }
+        if !enabled && self.is_primary_group(&g.urls) { self.data.primary_relay = None; }
+        let g = &mut self.data.own_relays[i];
+        g.enabled = enabled;
+        g.rtt = None;
+        g.guest_ok = None;
+        self.relay_revision += 1;
+        self.save();
+        Ok(true)
+    }
+
+    pub fn mark_removal(&mut self, url: &str, deadline: Option<std::time::Instant>) -> Result<bool> {
+        let i = self.index(url)?;
+        let row = &mut self.data.own_relays[i];
+        if row.pending_remove.is_some() == deadline.is_some() { return Ok(false); }
+        row.pending_remove = deadline;
+        row.rtt = None;
+        row.guest_ok = None;
+        self.relay_revision += 1;
+        Ok(true)
+    }
+
+    /// None flushes on background. A timer from an undone removal cannot expire a newer deadline.
+    pub fn commit_removals(&mut self, now: Option<std::time::Instant>) -> bool {
+        let n = self.data.own_relays.len();
+        self.data.own_relays.retain(|g| {
+            if g.pending_remove.is_some_and(|d| now.is_none_or(|t| d <= t)) {
+                if self.data.primary_relay.as_deref().is_some_and(|p| Self::group_matches(&g.urls, p)) {
+                    self.data.primary_relay = None;
+                }
+                self.removed_groups.push(g.parsed());
+                false
+            } else { true }
+        });
+        if self.data.own_relays.len() == n { return false; }
+        // Pending rows were already excluded: keep any in-flight bind of that active set.
         self.save();
         true
     }
@@ -656,6 +719,67 @@ mod tests {
     }
 
     #[test]
+    fn legacy_store_migrates_in_place_and_reclaim_keeps_order_and_primary() {
+        let dir = std::env::temp_dir().join(format!("rc-relay-migrate-{}", SecretKey::generate().public()));
+        fs::create_dir(&dir).unwrap();
+        let a: RelayUrl = "https://relay-a.example/".parse().unwrap();
+        let b: RelayUrl = "https://relay-b.example/".parse().unwrap();
+        let u = |r: &RelayUrl| r.to_string();
+        let legacy = serde_json::json!({"own_relays":[[u(&a)],[u(&b)]],"primary_relay":u(&b),"forgotten":["keep"]});
+        fs::write(dir.join("store.json"), legacy.to_string()).unwrap();
+        let (_, mut st) = Store::load(&dir).unwrap();
+        assert!(!dir.join("store.json.bad").exists());
+        assert!(StoreData::default().public_relays && st.data.public_relays);
+        assert_eq!(st.own_relay_groups(), [vec![a.clone()], vec![b.clone()]]);
+        let alias: RelayUrl = "https://relay-alt.example/".parse().unwrap();
+        st.add_own_relay(&[alias.clone(), b.clone()]);
+        assert_eq!(st.data.primary_relay.as_deref(), Some(alias.as_str()));
+        assert_eq!(st.data.own_relays[0].urls, [u(&a)]);
+        assert!(st.set_primary(Some("https://missing.example/")).is_err());
+        assert_eq!(st.primary_group(), Some(vec![alias.clone(), b.clone()]));
+        st.set_own_relay_enabled(b.as_str(), false).unwrap();
+        st.set_primary(Some(a.as_str())).unwrap();
+        assert!(st.set_primary(Some(b.as_str())).is_err());
+        assert_eq!(st.primary_group(), Some(vec![a.clone()]));
+        assert!(st.peer_relays(&[alias, b.clone()]).is_empty());
+        assert!(st.removed_groups.is_empty());
+        st.add_own_relay(std::slice::from_ref(&b));
+        assert_eq!(st.own_relay_groups(), [vec![a.clone()], vec![b]]);
+        st.data.public_relays = false;
+        st.save();
+        let (_, loaded) = Store::load(&dir).unwrap();
+        assert!(!loaded.data.public_relays);
+        assert_eq!(loaded.data.forgotten, ["keep"]);
+        assert_eq!(loaded.primary_group(), Some(vec![a]));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn undo_restores_same_position_and_stale_timer_cannot_commit_new_removal() {
+        let dir = std::env::temp_dir().join(format!("rc-relay-undo-{}", SecretKey::generate().public()));
+        let (_, mut st) = Store::load(&dir).unwrap();
+        let a: RelayUrl = "https://relay-a.example/".parse().unwrap();
+        let b: RelayUrl = "https://relay-b.example/".parse().unwrap();
+        st.add_own_relay(std::slice::from_ref(&a));
+        st.add_own_relay(std::slice::from_ref(&b));
+        st.set_primary(Some(a.as_str())).unwrap();
+        let now = std::time::Instant::now();
+        st.mark_removal(a.as_str(), Some(now)).unwrap();
+        assert_eq!(st.own_relay_urls(), [b.clone()]);
+        assert!(st.primary_group().is_none());
+        assert!(st.removed_groups.is_empty());
+        st.mark_removal(a.as_str(), None).unwrap();
+        assert_eq!(st.own_relay_urls(), [b.clone(), a.clone()]);
+        assert_eq!(st.primary_group(), Some(vec![a.clone()]));
+        st.mark_removal(a.as_str(), Some(now + std::time::Duration::from_secs(5))).unwrap();
+        assert!(!st.commit_removals(Some(now)));
+        assert!(st.commit_removals(None));
+        assert_eq!(st.removed_groups, [vec![a]]);
+        assert_eq!(Store::load(&dir).unwrap().1.own_relay_urls(), [b]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn remove_own_relay_deletes_matching_group_and_clears_primary() {
         let dir = std::env::temp_dir().join(format!("rc-store-relay-{}", SecretKey::generate().public()));
         let (_, mut store) = Store::load(&dir).unwrap();
@@ -664,13 +788,17 @@ mod tests {
         let b: RelayUrl = "https://relay-b.example.com:7843/".parse().unwrap();
         store.add_own_relay(&[a.clone(), a_alt.clone()]);
         store.add_own_relay(std::slice::from_ref(&b));
-        assert!(store.set_primary(Some(a.as_str())));
-        assert!(!store.remove_own_relay("https://missing.example.com:7843/"));
-        assert!(store.remove_own_relay(a_alt.as_str()));
+        assert!(store.set_primary(Some(a.as_str())).unwrap());
+        let deadline = std::time::Instant::now();
+        assert!(store.mark_removal("https://missing.example.com:7843/", Some(deadline)).is_err());
+        assert!(store.mark_removal(a_alt.as_str(), Some(deadline)).unwrap());
+        assert!(store.commit_removals(Some(deadline)));
         let (_, reloaded) = Store::load(&dir).unwrap();
-        assert_eq!(reloaded.data.own_relays, [vec![b.to_string()]]);
+        assert_eq!(reloaded.data.own_relays.len(), 1);
+        assert_eq!(reloaded.data.own_relays[0].urls, [b.to_string()]);
         assert!(reloaded.primary_group().is_none());
-        assert!(store.remove_own_relay(b.as_str()));
+        assert!(store.mark_removal(b.as_str(), Some(deadline)).unwrap());
+        assert!(store.commit_removals(None));
         assert!(store.data.own_relays.is_empty());
         fs::remove_dir_all(&dir).unwrap();
     }

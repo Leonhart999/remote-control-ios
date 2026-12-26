@@ -348,7 +348,7 @@ pub fn run_cli(args: DoctorArgs) -> Result<()> {
     let input = DoctorInput {
         public_relays: settings.public_relays,
         lan_visible: settings.lan_visible,
-        own_relays: settings.relays,
+        own_relays: settings.active_relays(),
     };
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(crate::runtime_worker_threads())
@@ -588,8 +588,7 @@ pub async fn diagnose(input: DoctorInput) -> DoctorReport {
 
     // Build probe URLs strictly honoring `input.public_relays`.
     rc_relay::tls::learn_all(input.own_relays.iter().flatten());
-    let policy = rc_node::policy::DoctorPolicy::desktop(input.public_relays);
-    let pub_urls: Vec<RelayUrl> = if policy.include_public_relays {
+    let pub_urls: Vec<RelayUrl> = if input.public_relays {
         net::public_relays()
     } else {
         Vec::new()

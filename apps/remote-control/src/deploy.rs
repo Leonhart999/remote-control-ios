@@ -426,11 +426,11 @@ fn persist_config(cfg: &DeployConfig, key_path: &Path, device_id: EndpointId, en
         settings.name = store::clean(name);
     }
     if !cfg.relays.is_empty() {
-        let mut next_relays: Vec<Vec<RelayUrl>> = Vec::new();
+        let mut next_relays: Vec<rc_node::peer_book::RelayGroup> = Vec::new();
         for urls in relay_groups {
             rc_relay::tls::learn_all(&urls);
-            if !next_relays.iter().flatten().any(|u| urls.contains(u)) {
-                next_relays.push(urls);
+            if !next_relays.iter().flat_map(|g| &g.urls).any(|u| urls.contains(u)) {
+                next_relays.push(rc_node::peer_book::RelayGroup::new(urls));
             }
         }
         settings.relays = next_relays;
@@ -438,6 +438,7 @@ fn persist_config(cfg: &DeployConfig, key_path: &Path, device_id: EndpointId, en
     if let Some(v) = cfg.relay_primary {
         settings.primary = v;
     }
+    settings.primary &= settings.relays.first().is_some_and(|r| r.enabled);
     if let Some(v) = cfg.public_relays {
         settings.public_relays = v;
     }
@@ -499,7 +500,7 @@ fn persist_config(cfg: &DeployConfig, key_path: &Path, device_id: EndpointId, en
     Ok(ApplySummary {
         device_id,
         allowed_ids,
-        relay_count: settings.relays.len(),
+        relay_count: settings.active_relays().len(),
     })
 }
 

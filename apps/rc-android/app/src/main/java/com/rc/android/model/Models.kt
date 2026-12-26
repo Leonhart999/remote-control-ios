@@ -5,6 +5,7 @@ import androidx.compose.runtime.Immutable
 import androidx.compose.ui.graphics.ImageBitmap
 import com.rc.android.input.KBM_DEFAULT_PROFILE_ID
 import com.rc.android.ui.MobileUiTokens
+import org.json.JSONObject
 import java.util.Locale
 
 const val GLASS_SCALE_BASELINE = 50
@@ -520,9 +521,49 @@ sealed interface NetworkCheckPhase {
     data class Failed(val message: String) : NetworkCheckPhase
 }
 
-/** One self-hosted relay; `primary` marks the one set as 首选. */
+enum class RelayState { HOME, ON, PDOWN, DOWN, FAIL, WAIT, OFF }
+
 @Immutable
-data class OwnRelay(val url: String, val host: String, val primary: Boolean)
+data class OwnRelay(
+    val url: String,
+    val host: String,
+    val enabled: Boolean,
+    val primary: Boolean,
+    val state: RelayState,
+    val rttMs: Long?,
+    val via: String?,
+    val pendingRemove: Boolean,
+)
+
+@Immutable
+data class RelaySettings(
+    val publicRelays: Boolean = true,
+    val relayProbeRunning: Boolean = false,
+    val ownRelayCount: Int = 0,
+    val ownRelays: List<OwnRelay> = emptyList(),
+) {
+    companion object {
+        fun fromSnapshot(json: JSONObject): RelaySettings {
+            val rows = json.getJSONArray("own_relays")
+            return RelaySettings(
+                publicRelays = json.getBoolean("public_relays"),
+                relayProbeRunning = json.getBoolean("relay_probe_running"),
+                ownRelayCount = json.getInt("own_relay_count"),
+                ownRelays = List(rows.length()) { i ->
+                    val row = rows.getJSONObject(i)
+                    OwnRelay(
+                        url = row.getString("url"), host = row.getString("host"),
+                        enabled = row.getBoolean("enabled"), primary = row.getBoolean("primary"),
+                        state = RelayState.valueOf(row.getString("state").uppercase(Locale.ROOT)),
+                        rttMs = if (row.isNull("rtt_ms")) null else row.getLong("rtt_ms"),
+                        via = if (row.isNull("via")) null else row.getString("via"),
+                        pendingRemove = row.getBoolean("pending_remove"),
+                    )
+                },
+            )
+        }
+    }
+}
 
 @Immutable
 data class CursorVisualState(
@@ -563,8 +604,7 @@ data class RcUiState(
     val controlPage: String? = null,
     val pageGeneration: Long = 0,
     val localDeviceId: String = "",
-    val ownRelayCount: Int = 0,
-    val ownRelays: List<OwnRelay> = emptyList(),
+    val relays: RelaySettings = RelaySettings(),
     val activeDevice: DeviceItem? = null,
     val sessionPhase: SessionPhase = SessionPhase.Idle,
     val sessionMessage: String = "",

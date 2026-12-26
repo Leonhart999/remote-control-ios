@@ -3116,7 +3116,7 @@ private fun ControlCenterQualityPage(
     val zh = LocalUiChinese.current
     val q = state.quality
     val pathKind by remember(liveStats) { derivedStateOf { liveStats.value.pathKind } }
-    val showRouteOption = state.ownRelayCount > 0 || state.activeDevice?.hasSelfHostedRelay == true
+    val showRouteOption = state.relays.ownRelayCount > 0 || state.activeDevice?.hasSelfHostedRelay == true
     val pathLabel = when (pathKind) {
         "direct" -> MobileUiStrings.devicesStatusDirect(zh)
         "relay" -> MobileUiStrings.devicesStatusRelay(zh)

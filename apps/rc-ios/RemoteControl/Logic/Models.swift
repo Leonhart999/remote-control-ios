@@ -88,47 +88,60 @@ struct DeviceItem: Identifiable, Equatable, Decodable {
     }
 }
 
-/// One self-hosted relay from the devices JSON; `primary` marks the one set as 首选.
+/// Snapshot rows are identified by their first URL, including during the undo window.
 struct OwnRelay: Identifiable, Equatable, Decodable {
-    /// The relay's first URL, used by the `set_primary_relay` command.
-    var url: String
-    var host: String
-    var primary: Bool
+    enum State: String, Decodable { case home, on, pdown, down, fail, wait, off }
 
+    let url: String
+    let host: String
+    let enabled: Bool
+    let primary: Bool
+    let state: State
+    let rttMs: Int?
+    let via: String?
+    let pendingRemove: Bool
     var id: String { url }
 
-    enum CodingKeys: String, CodingKey { case url, host, primary }
-
-    init(url: String, host: String, primary: Bool) {
-        self.url = url
-        self.host = host
-        self.primary = primary
+    enum CodingKeys: String, CodingKey {
+        case url, host, enabled, primary, state, via, rttMs = "rtt_ms", pendingRemove = "pending_remove"
     }
 
-    init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        url = try c.decodeIfPresent(String.self, forKey: .url) ?? ""
-        host = try c.decodeIfPresent(String.self, forKey: .host) ?? ""
-        primary = try c.decodeIfPresent(Bool.self, forKey: .primary) ?? false
+    func statusText(isChinese: Bool) -> String {
+        let label: String
+        switch state {
+        case .home: label = MobileUiStrings.settingsRelayStateHome(isChinese: isChinese)
+        case .on: label = MobileUiStrings.settingsRelayStateOn(isChinese: isChinese)
+        case .pdown:
+            if let via {
+                label = MobileUiStrings.settingsRelayStatePdownVia(isChinese: isChinese) + via
+            } else {
+                label = MobileUiStrings.settingsRelayStatePdown(isChinese: isChinese)
+            }
+        case .down: label = MobileUiStrings.settingsRelayStateDown(isChinese: isChinese)
+        case .fail: label = MobileUiStrings.settingsRelayStateFail(isChinese: isChinese)
+        case .wait: label = MobileUiStrings.settingsRelayStateWait(isChinese: isChinese)
+        case .off: return MobileUiStrings.settingsRelayStateOff(isChinese: isChinese)
+        }
+        if let rttMs { return label + " · \(max(1, rttMs)) ms" }
+        switch state {
+        case .wait: return label + MobileUiStrings.settingsRelayTestingSuffix(isChinese: isChinese)
+        case .down, .pdown: return label + MobileUiStrings.settingsRelayTimeoutSuffix(isChinese: isChinese)
+        default: return label
+        }
     }
 }
 
 struct DevicesPayload: Decodable {
-    var deviceId: String
-    var ownRelayCount: Int
-    var ownRelays: [OwnRelay]
-    var devices: [DeviceItem]
+    let deviceId: String
+    let publicRelays: Bool
+    let relayProbeRunning: Bool
+    let ownRelayCount: Int
+    let ownRelays: [OwnRelay]
+    let devices: [DeviceItem]
 
     enum CodingKeys: String, CodingKey {
-        case deviceId = "device_id", ownRelayCount = "own_relay_count", ownRelays = "own_relays", devices
-    }
-
-    init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        deviceId = try c.decodeIfPresent(String.self, forKey: .deviceId) ?? ""
-        ownRelayCount = try c.decodeIfPresent(Int.self, forKey: .ownRelayCount) ?? 0
-        ownRelays = (try? c.decodeIfPresent([OwnRelay].self, forKey: .ownRelays)) ?? []
-        devices = try c.decodeIfPresent([DeviceItem].self, forKey: .devices) ?? []
+        case deviceId = "device_id", publicRelays = "public_relays", relayProbeRunning = "relay_probe_running"
+        case ownRelayCount = "own_relay_count", ownRelays = "own_relays", devices
     }
 }
 

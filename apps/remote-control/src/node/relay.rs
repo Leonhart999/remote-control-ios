@@ -42,7 +42,7 @@ async fn issue111_idle_relay_consumes_pending_wake() {
 /// at all of them.
 pub(super) fn relays_of(s: &Settings, active: &BTreeMap<String, RelayUrl>) -> net::Relays {
     net::Relays {
-        own: own_map(&s.relays, active).unwrap_or_default(),
+        own: own_map(&s.active_relays(), active).unwrap_or_default(),
         public: s.public_relays,
         keep: true,
         ..Default::default()
@@ -159,7 +159,7 @@ impl Shared {
     pub(super) fn send_invites_now(self: &Arc<Self>) {
         let (groups, list) = {
             let st = self.st.lock().unwrap();
-            (st.settings.relays.clone(), self.invites(&st))
+            (st.settings.active_relays(), self.invites(&st))
         };
         for g in groups {
             let sh = self.clone();
@@ -199,10 +199,15 @@ impl Shared {
                 false
             }
         };
-        if done && let Some(p) = self.st.lock().unwrap().peers.get_mut(&owner)
-            && p.token == Some(token) && p.invite.as_deref() == Some(relay)
-        {
-            p.invite = None;
+        if done {
+            let mut st = self.st.lock().unwrap();
+            let disabled = st.settings.disabled_relay_urls();
+            if let Some(p) = st.peers.get_mut(&owner)
+                && p.token == Some(token)
+                && p.invite.as_deref().is_some_and(|inv| rc_net::net::filter_disabled_relays(inv, &disabled) == relay)
+            {
+                p.invite = None;
+            }
         }
     }
 
@@ -248,11 +253,12 @@ impl Shared {
 }
 
 fn advertised_relays(s: &Settings, active: &BTreeMap<String, RelayUrl>, home: Option<RelayUrl>) -> Vec<RelayUrl> {
+    let active_groups = s.active_relays();
     let mut urls: Vec<_> = home.into_iter().filter(|h| {
-        if net::public_index(h).is_some() { s.public_relays } else { s.relays.iter().any(|g| g.contains(h)) }
+        if net::public_index(h).is_some() { s.public_relays } else { active_groups.iter().any(|g| g.contains(h)) }
     }).collect();
     // One active candidate per group before secondary URLs: codes only fit eight.
-    for u in own_map(&s.relays, active).unwrap_or_default().iter().chain(s.relays.iter().flatten()) {
+    for u in own_map(&active_groups, active).unwrap_or_default().iter().chain(active_groups.iter().flatten()) {
         if (s.public_relays || net::public_index(u).is_none()) && !urls.contains(u) {
             urls.push(u.clone());
         }
@@ -366,11 +372,12 @@ pub(super) async fn guests_loop(sh: Arc<Shared>) {
         }
         let (relays, mut guests, invites) = {
             let st = sh.st.lock().unwrap();
-            if st.settings.relays.is_empty() {
+            let active = st.settings.active_relays();
+            if active.is_empty() {
                 // No lists to publish. Still reconcile previously tracked relays below.
                 (Vec::new(), Vec::new(), Vec::new())
             } else {
-                (st.settings.relays.clone(), sh.guests(&st), sh.invites(&st))
+                (active, sh.guests(&st), sh.invites(&st))
             }
         };
         let removed: Vec<Vec<RelayUrl>> = tracked.keys().filter(|r| !relays.contains(r)).cloned().collect();
@@ -575,7 +582,7 @@ async fn healthy_group_reuses_the_socket_and_skips_repeated_ws_upgrades() {
 #[test]
 fn advertised_home_survives_the_code_limit_and_respects_public_policy() {
     let all: Vec<RelayUrl> = (1..=9).map(|n| format!("https://127.0.0.1:77{n:02}/").parse().unwrap()).collect();
-    let mut s = Settings { relays: all.chunks(3).map(|g| g.to_vec()).collect(), public_relays: true, ..Default::default() };
+    let mut s = Settings { relays: all.chunks(3).map(|g| rc_node::peer_book::RelayGroup::new(g.to_vec())).collect(), public_relays: true, ..Default::default() };
     let active = BTreeMap::from([(all[3].to_string(), all[5].clone())]);
     let urls = advertised_relays(&s, &active, Some(all[8].clone()));
     assert_eq!(urls[0], all[8]);
@@ -613,7 +620,7 @@ pub(super) async fn fallback_loop(sh: Arc<Shared>) {
         }
         let (groups, cur_active, prev_up) = {
             let st = sh.st.lock().unwrap();
-            (st.settings.relays.clone(), st.relay_active.clone(), st.relay_up.clone())
+            (st.settings.active_relays(), st.relay_active.clone(), st.relay_up.clone())
         };
         if last_groups != groups {
             down_since = None;
@@ -663,13 +670,19 @@ pub(super) async fn fallback_loop(sh: Arc<Shared>) {
         let applied = 'apply: {
             let mut st = sh.st.lock().unwrap();
             // An old probe must not publish health, change addresses, or override policy.
-            if st.settings.relays != groups || st.relay_active != cur_active {
+            if st.settings.active_relays() != groups || st.relay_active != cur_active {
                 pending_switch.clear();
                 verified.clear();
                 break 'apply None;
             }
             let was: Vec<bool> = st.relay_up.values().map(Option::is_some).collect();
-            let primary = rc_node::peer_book::primary_of(&st.settings.relays, st.settings.primary).map(|g| g[0].to_string());
+            let primary = st
+                .settings
+                .relays
+                .first()
+                .filter(|g| st.settings.primary && g.enabled)
+                .and_then(|g| g.urls.first())
+                .map(|u| u.to_string());
             if let Some(p) = &primary
                 && st.relay_up.get(p).is_some_and(Option::is_some) != seen.get(p).is_some_and(Option::is_some)
             {
@@ -677,7 +690,7 @@ pub(super) async fn fallback_loop(sh: Arc<Shared>) {
                 log!("the primary relay {p} {}", if up { "answers again" } else { "does not answer: connections take the best other relay" });
             }
             let now = Instant::now();
-            for g in &st.settings.relays {
+            for g in &groups {
                 let key = g[0].to_string();
                 let now_up = seen.get(&key).is_some_and(Option::is_some);
                 let was_up = st.relay_up.get(&key).is_some_and(Option::is_some);
@@ -755,9 +768,12 @@ pub(super) fn wake_all(sh: &Shared) {
 }
 
 /// `p`'s self-hosted relay (its home as last heard), if it is at one.
-pub(super) fn their_relay(p: &Peer, d: Option<&store::Device>) -> Option<Vec<RelayUrl>> {
+pub(super) fn their_relay(p: &Peer, d: Option<&store::Device>, disabled: &[RelayUrl]) -> Option<Vec<RelayUrl>> {
     let home = if p.home.is_empty() { d.map(|d| d.relays.clone()).unwrap_or_default() } else { p.home.clone() };
-    let own: Vec<RelayUrl> = home.into_iter().filter(|u| net::public_index(u).is_none()).collect();
+    let own: Vec<RelayUrl> = rc_net::net::filter_disabled_relays(&home, disabled)
+        .into_iter()
+        .filter(|u| net::public_index(u).is_none())
+        .collect();
     (!own.is_empty()).then_some(own)
 }
 
@@ -788,7 +804,9 @@ pub(super) async fn keep_loop(sh: Arc<Shared>) {
         {
             let mut guard = sh.st.lock().unwrap();
             let St { settings, store, peers, .. } = &mut *guard;
-            let at_own = net::home_relay(&ep).is_some_and(|h| rc_node::peer_book::group_of(&settings.relays, &h).is_some());
+            let active_groups = settings.active_relays();
+            let disabled = settings.disabled_relay_urls();
+            let at_own = net::home_relay(&ep).is_some_and(|h| rc_node::peer_book::group_of(&active_groups, &h).is_some());
             for (id, p) in peers.iter_mut() {
                 let main = p.conn.as_ref().filter(|c| c.close_reason().is_none());
                 let want = main.filter(|_| !at_own).and_then(|c| {
@@ -796,7 +814,7 @@ pub(super) async fn keep_loop(sh: Arc<Shared>) {
                     if saved.is_none() && p.met != Some(Met::Code) {
                         return None;
                     }
-                    their_relay(p, saved).filter(|r| {
+                    their_relay(p, saved, &disabled).filter(|r| {
                         // The connection can lose its relay path without a node event.
                         active = true;
                         keep_wanted(net::through_relay(c, r), p.since.map(|t| t.elapsed()))

@@ -21,19 +21,20 @@ fn selector() -> Arc<rc_net::select::Prefer> {
     Arc::new(rc_net::select::Prefer::new(|u| public_index(u).is_some()))
 }
 
-pub fn build_relay_map(own: &[RelayUrl], extra: &[RelayUrl], keep_own: bool) -> RelayMap {
+pub fn build_relay_map(own: &[RelayUrl], extra: &[RelayUrl], keep_own: bool, public: bool) -> RelayMap {
     rc_relay::tls::learn_all(own.iter().chain(extra));
-    build_relay_map_no_learn(own, extra, keep_own)
+    build_relay_map_no_learn(own, extra, keep_own, public)
 }
 
 pub fn build_session_relay_map(
     own: &[RelayUrl],
     extra: &[RelayUrl],
     relay_only: bool,
+    public: bool,
     token: &str,
 ) -> RelayMap {
     rc_relay::tls::learn_all(own.iter().chain(extra));
-    build_session_relay_map_no_learn(own, extra, relay_only, token)
+    build_session_relay_map_no_learn(own, extra, relay_only, public, token)
 }
 
 /// The address this phone's traffic toward `probe` leaves from (no packet is sent).
@@ -270,8 +271,9 @@ pub async fn create_endpoint(
     secret: SecretKey,
     own_relays: &[RelayUrl],
     detoured: bool,
+    public: bool,
 ) -> Result<Endpoint> {
-    let map = build_relay_map(own_relays, &[], true);
+    let map = build_relay_map(own_relays, &[], true, public);
     let mut builder = Endpoint::builder(presets::Minimal)
         .secret_key(secret)
         .alpns(vec![ALPN.to_vec(), MEET_ALPN.to_vec(), rc_proto::files::FILES_ALPN.to_vec()])
@@ -296,9 +298,11 @@ pub async fn create_session_endpoint(
     own_relays: &[RelayUrl],
     extra_relays: &[RelayUrl],
     relay_only: bool,
+    public: bool,
     token: &str,
-) -> Result<Endpoint> {
-    let map = build_session_relay_map(own_relays, extra_relays, relay_only, token);
+) -> Result<(Endpoint, Vec<RelayUrl>)> {
+    let map = build_session_relay_map(own_relays, extra_relays, relay_only, public, token);
+    let routes = map.urls();
     let mut builder = Endpoint::builder(presets::Minimal)
         .secret_key(secret)
         .alpns(vec![ALPN.to_vec()])
@@ -317,6 +321,7 @@ pub async fn create_session_endpoint(
     builder
         .bind()
         .await
+        .map(|ep| (ep, routes))
         .map_err(|e| anyhow!("session endpoint bind: {e:#}"))
 }
 
@@ -344,7 +349,7 @@ mod tests {
         );
         assert_ne!(own[0], own[1]); // Distinct URL keys, but the same relay.
         for relay_only in [false, true] {
-            let map = super::build_session_relay_map(&own, &extra, relay_only, "session");
+            let map = super::build_session_relay_map(&own, &extra, relay_only, true, "session");
             assert_eq!(map.len(), 2);
             for url in [&own[0], &extra[1]] {
                 assert_eq!(map.get(url).unwrap().auth_token.as_deref(), Some("session"));

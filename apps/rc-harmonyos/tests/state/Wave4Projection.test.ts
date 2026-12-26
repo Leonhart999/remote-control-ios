@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { stripTypeScriptTypes } from 'node:module';
 import { runInNewContext } from 'node:vm';
+import { MobileUiStrings as Texts } from '../../entry/src/main/ets/v2/ui/MobileUiSpec.ts';
+import { localizeNativeMessage } from '../../entry/src/main/ets/v2/ui/UiTextFormat.ts';
 import { AppLayer, DeviceItem, isBlockingHint, keepCardOrder, RunningWindowItem, SessionPhase } from '../../entry/src/main/ets/v2/model/Models.ts';
 import { ClipboardPayload, ClipboardSyncLogic } from '../../entry/src/main/ets/v2/state/ClipboardSyncLogic.ts';
 import { parsePrefsJson } from '../../entry/src/main/ets/v2/state/PrefsModel.ts';
@@ -12,7 +14,9 @@ import { parseFileTransfersPayload } from '../../entry/src/main/ets/v2/state/Fil
 // here are recorded inputs to this consumer, not a replacement Rust reducer.
 const source = readFileSync(new URL('../../entry/src/main/ets/v2/state/RcAppStore.ets', import.meta.url), 'utf8');
 const rpcSent: string[] = [];
-const windowEnv = { pageVisible: true };
+const windowEnv = { pageVisible: true, isChinese: false };
+const relayRequests: Record<string, unknown>[] = [];
+let relayReply: Record<string, unknown> = { ok: true };
 const mediaEnded: number[] = [];
 let sessionReply: Record<string, unknown> = { ok: true };
 const storeClass = source.match(/^export (class RcAppStore\s*\{[\s\S]*?^\})/m)![1].replace(/^(\s*)@Trace /gm, '$1');
@@ -23,8 +27,61 @@ const klass = runInNewContext(stripTypeScriptTypes(domains + '\n' + functions + 
   '\n;({ Store: RcAppStore, parseWindowsPayload, dispatchU64Command })', { mode: 'transform' }), {
     AppLayer, DeviceItem, keepCardOrder, RunningWindowItem, SessionPhase, isBlockingHint, windowEnv,
     mobileRpc: (request: Record<string, unknown>) => { rpcSent.push(JSON.stringify(request)); return sessionReply; },
-    RcNative: { mediaMarkStreamSwitch() {}, dispatchJson: (raw: string) => rpcSent.push(raw), mediaEnd: (token: number) => mediaEnded.push(token) },
+    Texts, localizeNativeMessage,
+    RcNative: { mediaMarkStreamSwitch() {}, dispatchJson: (raw: string) => rpcSent.push(raw), mediaEnd: (token: number) => mediaEnded.push(token),
+      dispatchJsonAsync: async (raw: string) => { relayRequests.push(JSON.parse(raw)); return JSON.stringify(relayReply); } },
   });
+it('projects the relay snapshot including disabled, pending, null and zero without counting rows', () => {
+  const store = Object.assign(Object.create(klass.Store.prototype), { devices: [] });
+  const states = ['home', 'on', 'pdown', 'down', 'fail', 'wait', 'off'];
+  const relays = states.map((state, i) => ({
+    url: 'https://r' + i, host: 'r' + i, enabled: state !== 'off', primary: state === 'pdown', state,
+    rtt_ms: i === 0 ? 0 : (i === 1 ? 32 : null), via: state === 'pdown' ? 'r1' : null, pending_remove: i === 4,
+  }));
+  store.handleStatePatch(1, JSON.stringify({ public_relays: true, relay_probe_running: true,
+    own_relay_count: 5, own_relays: [...relays, 'old-string'] }));
+  assert.equal(store.publicRelays, true);
+  assert.equal(store.relayProbeRunning, true);
+  assert.equal(store.ownRelayCount, 5);
+  assert.deepEqual(JSON.parse(JSON.stringify(store.ownRelays)), relays.map(r => ({
+    url: r.url, host: r.host, enabled: r.enabled, primary: r.primary, state: r.state,
+    rttMs: r.rtt_ms, via: r.via, pendingRemove: r.pending_remove,
+  })));
+  store.handleStatePatch(1, JSON.stringify({ public_relays: false, relay_probe_running: false,
+    own_relay_count: 0, own_relays: [relays[6]] }));
+  assert.equal(store.ownRelayCount, 0, 'a disabled row must not unlock relay-only mode');
+  assert.equal(store.ownRelays.length, 1);
+  assert.equal(store.publicRelays, false);
+  assert.equal(store.relayProbeRunning, false);
+});
+
+it('sends the seven relay-only async RPCs, preserves watch order and displays actual claim results', async () => {
+  const notices: string[] = [];
+  const store = Object.assign(Object.create(klass.Store.prototype), {
+    showToast: (message: string) => notices.push(message), relayProbeRequest: Promise.resolve(),
+  });
+  const url = 'https://test.invalid';
+  await store.setPublicRelays(false);
+  await store.setOwnRelayEnabled(url, true);
+  await store.setPrimaryRelay(url);
+  await store.setPrimaryRelay('');
+  await store.removeOwnRelay(url);
+  await store.undoRemoveOwnRelay(url);
+  await Promise.all([store.probeOwnRelays(true), store.probeOwnRelays(), store.probeOwnRelays(false)]);
+  relayReply = { ok: false, error: 'relay codes only' };
+  assert.equal(await store.claimOwnRelay('  device-code  '), false);
+  relayReply = { ok: true, url, host: 'test.invalid' };
+  assert.equal(await store.claimOwnRelay('  relay-code  '), true);
+  assert.deepEqual(relayRequests, [
+    { op: 'set_public_relays', enabled: false }, { op: 'set_own_relay_enabled', url, enabled: true },
+    { op: 'set_primary_relay', url }, { op: 'set_primary_relay', url: '' },
+    { op: 'remove_own_relay', url }, { op: 'undo_remove_own_relay', url },
+    ...[true, null, false].map(watch => ({ op: 'probe_own_relays', watch })),
+    { op: 'claim_own_relay', code: 'device-code' }, { op: 'claim_own_relay', code: 'relay-code' },
+  ]);
+  assert.deepEqual(notices, ['relay codes only', Texts.settingsRelayAddedPrefix(false) + 'test.invalid']);
+});
+
 it('only a focused, visible and explicitly unlocked desktop may own the current session', () => {
   const store = Object.assign(Object.create(klass.Store.prototype), { activeSessionToken: 7, layer: AppLayer.Fullscreen,
     sessionPhase: SessionPhase.Connected, hintCode: 0, hasFirstFrame: true, inputUnlocked: false });

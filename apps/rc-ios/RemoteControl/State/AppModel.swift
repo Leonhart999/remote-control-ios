@@ -61,6 +61,8 @@ final class AppModel: ObservableObject {
         }
     }
     @Published var localDeviceId = ""
+    @Published var publicRelays = true
+    @Published var relayProbeRunning = false
     @Published var ownRelayCount = 0
     @Published var ownRelays: [OwnRelay] = []
     @Published var devices: [DeviceItem] = []
@@ -912,12 +914,41 @@ final class AppModel: ObservableObject {
         io.async { self.bridge.renameDevice(id: d.id, alias: capped) }
     }
 
+    func setPublicRelays(_ enabled: Bool) {
+        io.async { self.bridge.setPublicRelays(enabled) }
+    }
+
+    func setOwnRelayEnabled(_ url: String, enabled: Bool) {
+        io.async { self.bridge.setOwnRelayEnabled(url, enabled: enabled) }
+    }
+
+    func probeOwnRelays(watch: Bool? = nil) {
+        io.async { self.bridge.probeOwnRelays(watch: watch) }
+    }
+
+    func claimOwnRelay(_ code: String, completion: @escaping (Feedback) -> Void) {
+        pasteQueue.async {
+            let result = self.bridge.claimOwnRelay(code)
+            DispatchQueue.main.async {
+                if result?["ok"] as? Bool == true, let host = result?["host"] as? String {
+                    completion(Feedback(ok: true, message: MobileUiStrings.settingsRelayAddedPrefix(isChinese: !self.isEnglish) + host))
+                } else {
+                    completion(Feedback(ok: false, message: result?["error"] as? String
+                        ?? self.tr("添加中转失败", "Could not add relay")))
+                }
+            }
+        }
+    }
+
+    func undoRemoveOwnRelay(_ url: String) {
+        io.async { self.bridge.undoRemoveOwnRelay(url) }
+    }
+
     /// "" clears the primary relay: every connection takes the best one.
     func setPrimaryRelay(_ url: String) {
         io.async { self.bridge.setPrimaryRelay(url) }
     }
 
-    /// Removes a configured self-hosted relay by its URL.
     func removeOwnRelay(_ url: String) {
         io.async { self.bridge.removeOwnRelay(url) }
     }
@@ -2295,6 +2326,8 @@ final class AppModel: ObservableObject {
     func onDevicesUpdated(_ json: String) {
         guard let payload = try? JSONDecoder().decode(DevicesPayload.self, from: Data(json.utf8)) else { return }
         localDeviceId = payload.deviceId
+        publicRelays = payload.publicRelays
+        relayProbeRunning = payload.relayProbeRunning
         ownRelayCount = payload.ownRelayCount
         ownRelays = payload.ownRelays
         // A route can be supplied by the host even if this controller has no own relay.

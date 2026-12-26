@@ -774,7 +774,7 @@ impl App {
                             }
                         });
                 }
-                let sync_desc = if snap.relays.is_empty() {
+                let sync_desc = if snap.active_relays().next().is_none() {
                     tr("同步本机公网中转开关到全部在线设备", "Sync public relay setting to all online PCs")
                 } else {
                     tr("把本机自建中转列表和策略同步到全部在线设备", "Sync this PC's private relays and policy to all online PCs")
@@ -1116,6 +1116,7 @@ impl App {
             self.b.clear_job();
         }
         let relays: Vec<_> = snap.relays.iter().enumerate().filter(|(_, r)| !self.hidden_relay(&r.url)).collect();
+        let can_probe = relays.iter().any(|(_, r)| r.state != "off");
         // The node probes the relays every few seconds; 重新测速 asks it to now.
         let probing = self.relay_probe_at.is_some_and(|t| t.elapsed() < Duration::from_secs(1));
 
@@ -1123,10 +1124,7 @@ impl App {
         set_head_with(
             ui,
             tr("自建中转", "Private Relays"),
-            Some(tr(
-                "直连受阻时走中转；未设首选时每次连接自动选最快的",
-                "Used when direct P2P fails; without a primary, each connection takes the fastest",
-            )),
+            None,
             if relays.is_empty() { 0.0 } else { 26.0 },
             |ui| {
                 if relays.is_empty() {
@@ -1143,12 +1141,14 @@ impl App {
                     w_glyph(&p, rect.center(), ic::REFRESH, 13.0, pal().text2, turn);
                     ui.ctx().request_repaint();
                     r.on_hover_text(tip);
-                } else if icon_button(ui, ic::REFRESH, 26.0, 13.0, tr("重新测速", "Re-test latency"), false).clicked() {
+                } else if ui.add_enabled_ui(can_probe, |ui| {
+                    icon_button(ui, ic::REFRESH, 26.0, 13.0, tr("重新测速", "Re-test latency"), false)
+                }).inner.clicked() {
                     manual_refresh = true;
                 }
             },
         );
-        if manual_refresh && !relays.is_empty() && !probing {
+        if manual_refresh {
             self.relay_probe_at = Some(Instant::now());
             self.b.act("relay-probe");
         }
@@ -1158,6 +1158,7 @@ impl App {
                 let primary = i == 0 && snap.relay_primary;
                 let via = host_of(&r.via);
                 let (state, color): (String, _) = match r.state.as_str() {
+                    "off" => (tr("已停用", "Disabled").into(), pal().gone),
                     "home" => (tr("首选 · 已连接", "Primary · Connected").into(), pal().green),
                     "on" => (tr("已连接", "Connected").into(), pal().green),
                     "pdown" if !r.via.is_empty() => (
@@ -1170,6 +1171,7 @@ impl App {
                     _ => (tr("正在连接…", "Connecting…").into(), pal().gone),
                 };
                 let desc_suffix = match r.rtt_ms {
+                    _ if r.state == "off" => None,
                     Some(ms) => {
                         let ms = ms.max(1);
                         let sc = if ms >= 200 { pal().amber_text } else { pal().text2 };
@@ -1180,7 +1182,8 @@ impl App {
                     None => None,
                 };
                 let host = host_of(&r.url);
-                let (mut remove, mut pick, mut unpick) = (false, false, false);
+                let mut enabled = r.state != "off";
+                let (mut remove, mut pick, mut unpick, mut toggled) = (false, false, false, false);
                 let line = Item {
                     title_font: FontId::monospace(13.0),
                     desc: Some((&state, if color == pal().amber { pal().amber_text } else { pal().text2 })),
@@ -1190,6 +1193,9 @@ impl App {
                 line.show(ui, |ui| {
                     let rem_acc = if is_en() { format!("Remove {host}") } else { format!("移除 {host}") };
                     remove = icon_button(ui, ic::DEL, 32.0, 14.0, &rem_acc, true).clicked();
+                    let tog_acc = if is_en() { format!("Enable {host}") } else { format!("启用 {host}") };
+                    toggled = switch(ui, &mut enabled, true, &tog_acc).changed();
+                    if r.state == "off" { return; }
                     if primary {
                         let acc = if is_en() { format!("Clear {host} as primary") } else { format!("取消首选 {host}") };
                         unpick = Btn::new(tr("取消首选", "Clear Primary"))
@@ -1211,6 +1217,9 @@ impl App {
                             .clicked();
                     }
                 });
+                if toggled {
+                    self.b.act(&format!("relay-enable\t{}\t{}", r.url, if enabled { "1" } else { "0" }));
+                }
                 if pick {
                     self.b.act(&format!("relay-use\t{}", r.url));
                     let msg = if is_en() { format!("Set {host} as primary") } else { format!("已将 {host} 设为首选") };

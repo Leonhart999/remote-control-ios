@@ -377,10 +377,35 @@ enum MobileUiStrings {
         case "settings.copyBtn": return settingsCopyBtn(isChinese: isChinese)
         case "settings.copiedTick": return settingsCopiedTick(isChinese: isChinese)
         case "settings.deviceNameFootnote": return settingsDeviceNameFootnote(isChinese: isChinese)
-        case "settings.secPrimaryRelay": return settingsSecPrimaryRelay(isChinese: isChinese)
-        case "settings.relayAuto": return settingsRelayAuto(isChinese: isChinese)
-        case "settings.relayPrimaryFootnote": return settingsRelayPrimaryFootnote(isChinese: isChinese)
-        case "settings.relayAutoFootnote": return settingsRelayAutoFootnote(isChinese: isChinese)
+        case "settings.publicRelaysTitle": return settingsPublicRelaysTitle(isChinese: isChinese)
+        case "settings.publicRelaysDesc": return settingsPublicRelaysDesc(isChinese: isChinese)
+        case "settings.secPrivateRelays": return settingsSecPrivateRelays(isChinese: isChinese)
+        case "settings.relayReprobe": return settingsRelayReprobe(isChinese: isChinese)
+        case "settings.relayProbing": return settingsRelayProbing(isChinese: isChinese)
+        case "settings.relayStateHome": return settingsRelayStateHome(isChinese: isChinese)
+        case "settings.relayStateOn": return settingsRelayStateOn(isChinese: isChinese)
+        case "settings.relayStatePdown": return settingsRelayStatePdown(isChinese: isChinese)
+        case "settings.relayStatePdownVia": return settingsRelayStatePdownVia(isChinese: isChinese)
+        case "settings.relayStateDown": return settingsRelayStateDown(isChinese: isChinese)
+        case "settings.relayStateFail": return settingsRelayStateFail(isChinese: isChinese)
+        case "settings.relayStateWait": return settingsRelayStateWait(isChinese: isChinese)
+        case "settings.relayStateOff": return settingsRelayStateOff(isChinese: isChinese)
+        case "settings.relayTestingSuffix": return settingsRelayTestingSuffix(isChinese: isChinese)
+        case "settings.relayTimeoutSuffix": return settingsRelayTimeoutSuffix(isChinese: isChinese)
+        case "settings.relaySetPrimary": return settingsRelaySetPrimary(isChinese: isChinese)
+        case "settings.relayClearPrimary": return settingsRelayClearPrimary(isChinese: isChinese)
+        case "settings.relayRemove": return settingsRelayRemove(isChinese: isChinese)
+        case "settings.relayUndo": return settingsRelayUndo(isChinese: isChinese)
+        case "settings.relayRemovedPrefix": return settingsRelayRemovedPrefix(isChinese: isChinese)
+        case "settings.relayAddedPrefix": return settingsRelayAddedPrefix(isChinese: isChinese)
+        case "settings.relayAddRow": return settingsRelayAddRow(isChinese: isChinese)
+        case "settings.relayCodeHint": return settingsRelayCodeHint(isChinese: isChinese)
+        case "settings.relayAddBtn": return settingsRelayAddBtn(isChinese: isChinese)
+        case "settings.relayAddingBtn": return settingsRelayAddingBtn(isChinese: isChinese)
+        case "settings.relayScanBtn": return settingsRelayScanBtn(isChinese: isChinese)
+        case "settings.relayPasteBtn": return settingsRelayPasteBtn(isChinese: isChinese)
+        case "settings.relayEmptyHint": return settingsRelayEmptyHint(isChinese: isChinese)
+        case "settings.relayAllDisabledNotice": return settingsRelayAllDisabledNotice(isChinese: isChinese)
         case "settings.secNetwork": return settingsSecNetwork(isChinese: isChinese)
         case "settings.netCheckTitle": return settingsNetCheckTitle(isChinese: isChinese)
         case "settings.netCheckIdle": return settingsNetCheckIdle(isChinese: isChinese)
@@ -864,10 +889,35 @@ enum MobileUiStrings {
     static func settingsCopyBtn(isChinese: Bool) -> String { isChinese ? "复制" : "Copy" }
     static func settingsCopiedTick(isChinese: Bool) -> String { isChinese ? "✓ 已复制" : "✓ Copied" }
     static func settingsDeviceNameFootnote(isChinese: Bool) -> String { isChinese ? "电脑上看到的这台手机的名称，留空则使用手机型号；设备 ID 可用于批量部署免确认授权" : "Name shown on computers (blank uses phone model); Device ID can be used with `set allow`" }
-    static func settingsSecPrimaryRelay(isChinese: Bool) -> String { isChinese ? "首选中转" : "Primary Relay" }
-    static func settingsRelayAuto(isChinese: Bool) -> String { isChinese ? "不设首选（自动）" : "Auto (Fastest)" }
-    static func settingsRelayPrimaryFootnote(isChinese: Bool) -> String { isChinese ? "走中转时固定走首选；它不可用时自动换到别的中转，恢复后再换回" : "Uses this relay first; fails over if unreachable and switches back once recovered" }
-    static func settingsRelayAutoFootnote(isChinese: Bool) -> String { isChinese ? "每次连接自动选最快的自建中转，变慢时中途换" : "Automatically picks the best self-hosted relay and switches if it slows down" }
+    static func settingsPublicRelaysTitle(isChinese: Bool) -> String { isChinese ? "公网辅助连接" : "Public Relay Assist" }
+    static func settingsPublicRelaysDesc(isChinese: Bool) -> String { isChinese ? "仅用于设备互找和交换地址以便直连，绝不中转桌面画面或音频" : "Helps devices find each other and exchange addresses for P2P; never relays desktop video or audio" }
+    static func settingsSecPrivateRelays(isChinese: Bool) -> String { isChinese ? "自建中转" : "Private Relays" }
+    static func settingsRelayReprobe(isChinese: Bool) -> String { isChinese ? "重新测速" : "Re-test latency" }
+    static func settingsRelayProbing(isChinese: Bool) -> String { isChinese ? "测速中…" : "Probing…" }
+    static func settingsRelayStateHome(isChinese: Bool) -> String { isChinese ? "首选 · 已连接" : "Primary · Connected" }
+    static func settingsRelayStateOn(isChinese: Bool) -> String { isChinese ? "已连接" : "Connected" }
+    static func settingsRelayStatePdown(isChinese: Bool) -> String { isChinese ? "首选不可用" : "Primary unavailable" }
+    static func settingsRelayStatePdownVia(isChinese: Bool) -> String { isChinese ? "首选不可用，备选 " : "Primary unavailable · fallback " }
+    static func settingsRelayStateDown(isChinese: Bool) -> String { isChinese ? "未连接" : "Not connected" }
+    static func settingsRelayStateFail(isChinese: Bool) -> String { isChinese ? "名单同步失败" : "List sync failed" }
+    static func settingsRelayStateWait(isChinese: Bool) -> String { isChinese ? "正在连接…" : "Connecting…" }
+    static func settingsRelayStateOff(isChinese: Bool) -> String { isChinese ? "已停用" : "Disabled" }
+    static func settingsRelayTestingSuffix(isChinese: Bool) -> String { isChinese ? " · 测速中…" : " · Testing…" }
+    static func settingsRelayTimeoutSuffix(isChinese: Bool) -> String { isChinese ? " · 超时" : " · Timed out" }
+    static func settingsRelaySetPrimary(isChinese: Bool) -> String { isChinese ? "设为首选" : "Set as Primary" }
+    static func settingsRelayClearPrimary(isChinese: Bool) -> String { isChinese ? "取消首选" : "Clear Primary" }
+    static func settingsRelayRemove(isChinese: Bool) -> String { isChinese ? "移除" : "Remove" }
+    static func settingsRelayUndo(isChinese: Bool) -> String { isChinese ? "撤回" : "Undo" }
+    static func settingsRelayRemovedPrefix(isChinese: Bool) -> String { isChinese ? "已移除中转 " : "Removed relay " }
+    static func settingsRelayAddedPrefix(isChinese: Bool) -> String { isChinese ? "已添加中转 " : "Added relay " }
+    static func settingsRelayAddRow(isChinese: Bool) -> String { isChinese ? "添加中转服务器" : "Add Private Relay" }
+    static func settingsRelayCodeHint(isChinese: Bool) -> String { isChinese ? "粘贴中转码" : "Paste relay code" }
+    static func settingsRelayAddBtn(isChinese: Bool) -> String { isChinese ? "添加" : "Add" }
+    static func settingsRelayAddingBtn(isChinese: Bool) -> String { isChinese ? "添加中…" : "Adding…" }
+    static func settingsRelayScanBtn(isChinese: Bool) -> String { isChinese ? "扫一扫" : "Scan" }
+    static func settingsRelayPasteBtn(isChinese: Bool) -> String { isChinese ? "粘贴" : "Paste" }
+    static func settingsRelayEmptyHint(isChinese: Bool) -> String { isChinese ? "在自建中转服务器上运行 rc-relay ui 获取中转码" : "Run rc-relay ui on your relay server to get a relay code" }
+    static func settingsRelayAllDisabledNotice(isChinese: Bool) -> String { isChinese ? "所有中转已停用，当前仅使用局域网与直连" : "All relays are disabled; using LAN and direct connections only" }
     static func settingsSecNetwork(isChinese: Bool) -> String { isChinese ? "网络" : "Network" }
     static func settingsNetCheckTitle(isChinese: Bool) -> String { isChinese ? "网络检测" : "Network Diagnostics" }
     static func settingsNetCheckIdle(isChinese: Bool) -> String { isChinese ? "检测当前网络、IPv6、NAT 与中转连通性" : "Check network, IPv6, NAT, and relay reachability" }

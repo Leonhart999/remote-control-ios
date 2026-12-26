@@ -380,8 +380,8 @@ impl Node {
                     st.settings
                         .relays
                         .iter()
-                        .filter(|g| st.relay_ok.get(&g[0].to_string()) == Some(&false))
-                        .cloned()
+                        .filter(|g| g.enabled && st.relay_ok.get(&g.urls[0].to_string()) == Some(&false))
+                        .map(|g| g.urls.clone())
                         .collect()
                 };
                 if !failed.is_empty() {
@@ -554,6 +554,11 @@ impl Node {
             "relay-use" => self.use_relay(f.get(1).copied().unwrap_or("")),
             "relay-no-primary" => Ok(self.no_primary()),
             "relay-remove" => self.remove_relay(f.get(1).copied().unwrap_or("")),
+            "relay-enable" => match f.as_slice() {
+                ["relay-enable", url, "0"] => self.enable_relay(url, false),
+                ["relay-enable", url, "1"] => self.enable_relay(url, true),
+                _ => Err(anyhow!("relay-enable expects <url> and 0 or 1")),
+            },
             "disconnect-files" => {
                 self.disconnect_files();
                 Ok(String::new())
@@ -721,21 +726,32 @@ impl Node {
         // primary, not answering (the 4th field: the relay with the shortest
         // round trip that answers, carrying the data meanwhile); on / down:
         // another relay answering or not; wait: not probed yet; fail: the
-        // last guest list did not go through.
-        let up = |g: &Vec<RelayUrl>| st.relay_up.get(&g[0].to_string()).copied();
-        let stand_in = s.relays.iter().skip(1).filter_map(|g| up(g).flatten().map(|ms| (ms, g))).min_by_key(|(ms, _)| *ms).map(|(_, g)| g[0].to_string());
+        // last guest list did not go through; off: disabled by user.
+        let up = |g: &[RelayUrl]| st.relay_up.get(&g[0].to_string()).copied();
+        let stand_in = s
+            .relays
+            .iter()
+            .skip(1)
+            .filter(|g| g.enabled)
+            .filter_map(|g| up(&g.urls).flatten().map(|ms| (ms, g)))
+            .min_by_key(|(ms, _)| *ms)
+            .map(|(_, g)| g.urls[0].to_string());
         for (i, g) in s.relays.iter().enumerate() {
-            let ok = st.relay_ok.get(&g[0].to_string()).copied();
+            if !g.enabled {
+                out += &format!("relay\t{}\toff\t\t\n", url_list(&g.urls));
+                continue;
+            }
+            let ok = st.relay_ok.get(&g.urls[0].to_string()).copied();
             let primary = i == 0 && s.primary;
-            let (state, via) = match (ok, up(g)) {
+            let (state, via) = match (ok, up(&g.urls)) {
                 (Some(false), _) => ("fail", None),
                 (_, None) => ("wait", None),
                 (_, Some(Some(_))) => (if primary { "home" } else { "on" }, None),
                 (_, Some(None)) if primary => ("pdown", stand_in.clone()),
                 (_, Some(None)) => ("down", None),
             };
-            let ms = up(g).flatten().map_or_else(String::new, |m| m.to_string());
-            out += &format!("relay\t{}\t{state}\t{}\t{ms}\n", url_list(g), via.unwrap_or_default());
+            let ms = up(&g.urls).flatten().map_or_else(String::new, |m| m.to_string());
+            out += &format!("relay\t{}\t{state}\t{}\t{ms}\n", url_list(&g.urls), via.unwrap_or_default());
         }
         if let Some(h) = &st.hosting {
             out += &format!("hosting\t{}\t{}\n", h.id, h.name);
@@ -1000,10 +1016,11 @@ fn admin_settings_text(s: &Settings, _service: bool) -> String {
     out.push_str(&format!("service={}\n", _service as u8));
     out += &format!("name={}\n", clean(&s.name));
     out += &format!("shown_name={}\n", s.shown_name());
-    for r in &s.relays {
+    for r in &s.active_relays() {
         out += &format!("relay={}\n", url_list(r));
     }
-    out += &format!("relay_primary={}\n", s.primary as u8);
+    let primary = s.primary && s.relays.first().is_some_and(|r| r.enabled);
+    out += &format!("relay_primary={}\n", primary as u8);
     out += &format!("public_relays={}\n", s.public_relays as u8);
     out += &format!("lan_visible={}\n", s.lan_visible as u8);
     #[cfg(win_mac_desktop)]
@@ -1086,11 +1103,11 @@ impl<'a> AdminConfig<'a> {
             s.primary = false;
         }
         for urls in self.relays {
-            if !urls.is_empty() && !s.relays.iter().flatten().any(|u| urls.contains(u)) {
-                s.relays.push(urls);
+            if !urls.is_empty() && !s.relays.iter().flat_map(|g| &g.urls).any(|u| urls.contains(u)) {
+                s.relays.push(rc_node::peer_book::RelayGroup::new(urls));
             }
         }
-        s.primary = self.relay_primary.unwrap_or(s.primary) && !s.relays.is_empty();
+        s.primary = self.relay_primary.unwrap_or(s.primary) && s.relays.first().is_some_and(|r| r.enabled);
     }
 }
 
@@ -1099,7 +1116,7 @@ mod admin_tests {
     use super::*;
 
     fn configured() -> Settings {
-        Settings { relays: vec![relay_urls("https://old.test/")], primary: true, ..Settings::default() }
+        Settings { relays: vec![rc_node::peer_book::RelayGroup::new(relay_urls("https://old.test/"))], primary: true, ..Settings::default() }
     }
 
     #[test]
@@ -1110,7 +1127,7 @@ mod admin_tests {
         ] {
             let mut s = configured();
             AdminConfig::parse(payload).unwrap().apply(&mut s);
-            assert_eq!(s.relays, [relay_urls("https://new.test/")]);
+            assert_eq!(s.relays, [rc_node::peer_book::RelayGroup::new(relay_urls("https://new.test/"))]);
             assert!(s.primary);
         }
     }
@@ -1132,7 +1149,7 @@ mod admin_tests {
         let code = RelayCode { urls: urls.clone(), claim_key: [0; 16] }.encode();
         let payload = format!("clear_relays=1\nrelay_code={code}\nrelay=https://c.test/\nrelay=https://b.test/\nrelay_primary=1");
         AdminConfig::parse(&payload).unwrap().apply(&mut s);
-        assert_eq!(s.relays, [urls, relay_urls("https://c.test/")]);
+        assert_eq!(s.relays, [rc_node::peer_book::RelayGroup::new(urls), rc_node::peer_book::RelayGroup::new(relay_urls("https://c.test/"))]);
         assert!(s.primary);
         assert!(AdminConfig::parse("clear_relays=1\nrelay=https://d.test/\nrelay_code=invalid").is_err());
     }
@@ -1164,6 +1181,26 @@ mod admin_tests {
         assert_eq!((s.boot_online, s.stay_awake), (!cfg!(win_mac_desktop), !cfg!(win_mac_desktop)));
         assert_eq!((s.lock_control, s.host_only), (!cfg!(feature = "desktop"), cfg!(feature = "desktop")));
         assert!(!s.lan_visible);
+    }
+
+    #[test]
+    fn admin_settings_text_exports_only_active_relays() {
+        let mut s = Settings {
+            relays: vec![
+                rc_node::peer_book::RelayGroup { urls: relay_urls("https://off.test/"), enabled: false },
+                rc_node::peer_book::RelayGroup::new(relay_urls("https://on.test/")),
+            ],
+            primary: true,
+            ..Settings::default()
+        };
+        let text = admin_settings_text(&s, false);
+        assert!(text.lines().any(|l| l == "relay=https://on.test/"));
+        assert!(!text.contains("off.test"));
+        assert!(text.lines().any(|l| l == "relay_primary=0"));
+        s.relays[0].enabled = true;
+        let text2 = admin_settings_text(&s, false);
+        assert!(text2.lines().any(|l| l == "relay=https://off.test/"));
+        assert!(text2.lines().any(|l| l == "relay_primary=1"));
     }
 }
 
@@ -1205,7 +1242,7 @@ impl Shared {
                 self.notice(&mut st, format!("{prefix}{e:#}"));
                 bail!("{}", crate::i18n::tr("远程设置保存失败", "Failed to save remote settings"));
             }
-            rc_relay::tls::learn_all(next.relays.iter().flatten());
+            rc_relay::tls::learn_all(next.relays.iter().flat_map(|g| &g.urls));
             #[cfg(feature = "desktop")]
             self.sync_easytier(&next, false);
             st.settings = next;

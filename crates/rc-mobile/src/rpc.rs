@@ -184,6 +184,11 @@ enum Command {
     SetLanguage {
         lang: String,
     },
+    SetPublicRelays { enabled: bool },
+    SetOwnRelayEnabled { url: String, enabled: bool },
+    UndoRemoveOwnRelay { url: String },
+    ClaimOwnRelay { code: String },
+    ProbeOwnRelays { #[serde(skip_serializing_if = "Option::is_none")] watch: Option<bool> },
     SetPrimaryRelay {
         url: String,
     },
@@ -411,8 +416,16 @@ pub fn dispatch_json(engine: &Engine, req_json: &str) -> String {
         Command::RetryDevice { id } => engine.retry_device(&id),
         Command::SetDeviceName { name } => engine.set_device_name(&name),
         Command::SetLanguage { lang } => engine.set_language(&lang),
-        Command::SetPrimaryRelay { url } => engine.set_primary_relay(url.trim()),
-        Command::RemoveOwnRelay { url } => engine.remove_own_relay(&url),
+        Command::SetPublicRelays { enabled } => engine.set_public_relays(enabled),
+        Command::SetOwnRelayEnabled { url, enabled } => return ok_or_error(engine.set_own_relay_enabled(url.trim(), enabled)),
+        Command::UndoRemoveOwnRelay { url } => return ok_or_error(engine.undo_remove_own_relay(url.trim())),
+        Command::ProbeOwnRelays { watch } => engine.probe_own_relays(watch),
+        Command::ClaimOwnRelay { code } => return match engine.claim_own_relay(&code) {
+            Ok((url, host)) => json!({"ok":true, "url":url, "host":host}).to_string(),
+            Err(e) => json!({"ok":false, "error":format!("{e:#}")}).to_string(),
+        },
+        Command::SetPrimaryRelay { url } => return ok_or_error(engine.set_primary_relay(url.trim())),
+        Command::RemoveOwnRelay { url } => return ok_or_error(engine.remove_own_relay(url.trim())),
         Command::SetLockOnDisconnect { id, token, on } => {
             engine.set_lock_on_disconnect(&id, token, on)
         }
@@ -616,6 +629,12 @@ mod tests {
             (&[], json!({"op":"retry_device","id":"a"})),
             (&[], json!({"op":"set_device_name","name":"客厅手机"})),
             (&[], json!({"op":"set_language","lang":"zh"})),
+            (&[], json!({"op":"set_public_relays","enabled":false})),
+            (&[], json!({"op":"set_own_relay_enabled","url":"https://r.test/","enabled":true})),
+            (&[], json!({"op":"undo_remove_own_relay","url":"https://r.test/"})),
+            (&[], json!({"op":"claim_own_relay","code":"rcr1..."})),
+            (&["watch"], json!({"op":"probe_own_relays","watch":true})),
+            (&[], json!({"op":"probe_own_relays"})),
             (&[], json!({"op":"set_primary_relay","url":""})),
             (&[], json!({"op":"remove_own_relay","url":"https://relay.example.com/"})),
             (&[], json!({"op":"set_lock_on_disconnect","id":"a","token":u64::MAX,"on":false})),

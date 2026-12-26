@@ -1,7 +1,7 @@
 //! Minimal V2 mobile file-transfer core built on `rc-files` (`rc/files/2`).
 //! Online direct push/receive only; public relays never carry file data.
 
-use super::{Engine, Inner, PeerStatus, own_map_urls};
+use super::{Engine, Inner, PeerStatus};
 use crate::net_util;
 use anyhow::{Context, Result, bail, ensure};
 use iroh::{EndpointId, RelayUrl, SecretKey, endpoint::Connection};
@@ -389,13 +389,15 @@ fn text_send_error(error: &anyhow::Error) -> String {
 async fn dial_file_peer(inner: &Arc<Inner>, peer: EndpointId, text: bool) -> Result<Connection> {
     use rc_net::net::DialResult;
     let endpoint = inner.endpoint.lock().unwrap().clone().context(tr("网络尚未就绪", "network not ready"))?;
-    let own = filter_file_relays(own_map_urls(inner));
+    let active = inner.relay_active.lock().unwrap().clone();
     let (addrs, relays, lan) = {
+        let st = inner.store.lock().unwrap();
+        let own = st.own_relay_map_urls(&active);
         let peers = inner.peers.lock().unwrap();
         let p = peers.get(&peer).context("unknown file peer")?;
         let live = p.conn.as_ref().filter(|c| c.close_reason().is_none()).and_then(net_util::direct_addr);
         let addrs = net_util::merge_live_addrs(live, p.lan_addr(), &p.candidate_addrs());
-        let relays = filter_file_relays(p.dial_relays(&own));
+        let relays = filter_file_relays(p.dial_relays(&own, &st));
         (addrs, relays, p.lan_addr())
     };
     rc_relay::tls::learn_all(&relays);

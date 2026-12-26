@@ -811,6 +811,7 @@ impl App {
                             "pdown" => (pal().amber, true, tr("首选不可用", "Primary down")),
                             "down" => (pal().amber, true, tr("未连接", "Not connected")),
                             "fail" => (pal().amber, true, tr("名单同步失败", "List sync failed")),
+                            "off" => (pal().gone, false, tr("已停用", "Disabled")),
                             _ => (pal().gone, false, "…"),
                         };
                         (color, glow, short_host(&relay.url), state.to_string())

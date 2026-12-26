@@ -1042,11 +1042,16 @@ export type NetworkCheckPhase =
 export const NETWORK_CHECK_IDLE: NetworkCheckPhaseIdle = { kind: 'idle' };
 export const NETWORK_CHECK_RUNNING: NetworkCheckPhaseRunning = { kind: 'running' };
 
-/** One self-hosted relay; `primary` marks the one set as 首选. */
+export type OwnRelayState = 'home' | 'on' | 'pdown' | 'down' | 'fail' | 'wait' | 'off';
 export interface OwnRelay {
   readonly url: string;
   readonly host: string;
+  readonly enabled: boolean;
   readonly primary: boolean;
+  readonly state: OwnRelayState;
+  readonly rttMs: number | null;
+  readonly via: string | null;
+  readonly pendingRemove: boolean;
 }
 
 export interface UnlockVaultMeta {

@@ -374,10 +374,35 @@ object MobileUiStrings {
         "settings.copyBtn" -> settingsCopyBtn(zh)
         "settings.copiedTick" -> settingsCopiedTick(zh)
         "settings.deviceNameFootnote" -> settingsDeviceNameFootnote(zh)
-        "settings.secPrimaryRelay" -> settingsSecPrimaryRelay(zh)
-        "settings.relayAuto" -> settingsRelayAuto(zh)
-        "settings.relayPrimaryFootnote" -> settingsRelayPrimaryFootnote(zh)
-        "settings.relayAutoFootnote" -> settingsRelayAutoFootnote(zh)
+        "settings.publicRelaysTitle" -> settingsPublicRelaysTitle(zh)
+        "settings.publicRelaysDesc" -> settingsPublicRelaysDesc(zh)
+        "settings.secPrivateRelays" -> settingsSecPrivateRelays(zh)
+        "settings.relayReprobe" -> settingsRelayReprobe(zh)
+        "settings.relayProbing" -> settingsRelayProbing(zh)
+        "settings.relayStateHome" -> settingsRelayStateHome(zh)
+        "settings.relayStateOn" -> settingsRelayStateOn(zh)
+        "settings.relayStatePdown" -> settingsRelayStatePdown(zh)
+        "settings.relayStatePdownVia" -> settingsRelayStatePdownVia(zh)
+        "settings.relayStateDown" -> settingsRelayStateDown(zh)
+        "settings.relayStateFail" -> settingsRelayStateFail(zh)
+        "settings.relayStateWait" -> settingsRelayStateWait(zh)
+        "settings.relayStateOff" -> settingsRelayStateOff(zh)
+        "settings.relayTestingSuffix" -> settingsRelayTestingSuffix(zh)
+        "settings.relayTimeoutSuffix" -> settingsRelayTimeoutSuffix(zh)
+        "settings.relaySetPrimary" -> settingsRelaySetPrimary(zh)
+        "settings.relayClearPrimary" -> settingsRelayClearPrimary(zh)
+        "settings.relayRemove" -> settingsRelayRemove(zh)
+        "settings.relayUndo" -> settingsRelayUndo(zh)
+        "settings.relayRemovedPrefix" -> settingsRelayRemovedPrefix(zh)
+        "settings.relayAddedPrefix" -> settingsRelayAddedPrefix(zh)
+        "settings.relayAddRow" -> settingsRelayAddRow(zh)
+        "settings.relayCodeHint" -> settingsRelayCodeHint(zh)
+        "settings.relayAddBtn" -> settingsRelayAddBtn(zh)
+        "settings.relayAddingBtn" -> settingsRelayAddingBtn(zh)
+        "settings.relayScanBtn" -> settingsRelayScanBtn(zh)
+        "settings.relayPasteBtn" -> settingsRelayPasteBtn(zh)
+        "settings.relayEmptyHint" -> settingsRelayEmptyHint(zh)
+        "settings.relayAllDisabledNotice" -> settingsRelayAllDisabledNotice(zh)
         "settings.secNetwork" -> settingsSecNetwork(zh)
         "settings.netCheckTitle" -> settingsNetCheckTitle(zh)
         "settings.netCheckIdle" -> settingsNetCheckIdle(zh)
@@ -861,10 +886,35 @@ object MobileUiStrings {
     fun settingsCopyBtn(zh: Boolean): String = if (zh) "复制" else "Copy"
     fun settingsCopiedTick(zh: Boolean): String = if (zh) "✓ 已复制" else "✓ Copied"
     fun settingsDeviceNameFootnote(zh: Boolean): String = if (zh) "电脑上看到的这台手机的名称，留空则使用手机型号；设备 ID 可用于批量部署免确认授权" else "Name shown on computers (blank uses phone model); Device ID can be used with `set allow`"
-    fun settingsSecPrimaryRelay(zh: Boolean): String = if (zh) "首选中转" else "Primary Relay"
-    fun settingsRelayAuto(zh: Boolean): String = if (zh) "不设首选（自动）" else "Auto (Fastest)"
-    fun settingsRelayPrimaryFootnote(zh: Boolean): String = if (zh) "走中转时固定走首选；它不可用时自动换到别的中转，恢复后再换回" else "Uses this relay first; fails over if unreachable and switches back once recovered"
-    fun settingsRelayAutoFootnote(zh: Boolean): String = if (zh) "每次连接自动选最快的自建中转，变慢时中途换" else "Automatically picks the best self-hosted relay and switches if it slows down"
+    fun settingsPublicRelaysTitle(zh: Boolean): String = if (zh) "公网辅助连接" else "Public Relay Assist"
+    fun settingsPublicRelaysDesc(zh: Boolean): String = if (zh) "仅用于设备互找和交换地址以便直连，绝不中转桌面画面或音频" else "Helps devices find each other and exchange addresses for P2P; never relays desktop video or audio"
+    fun settingsSecPrivateRelays(zh: Boolean): String = if (zh) "自建中转" else "Private Relays"
+    fun settingsRelayReprobe(zh: Boolean): String = if (zh) "重新测速" else "Re-test latency"
+    fun settingsRelayProbing(zh: Boolean): String = if (zh) "测速中…" else "Probing…"
+    fun settingsRelayStateHome(zh: Boolean): String = if (zh) "首选 · 已连接" else "Primary · Connected"
+    fun settingsRelayStateOn(zh: Boolean): String = if (zh) "已连接" else "Connected"
+    fun settingsRelayStatePdown(zh: Boolean): String = if (zh) "首选不可用" else "Primary unavailable"
+    fun settingsRelayStatePdownVia(zh: Boolean): String = if (zh) "首选不可用，备选 " else "Primary unavailable · fallback "
+    fun settingsRelayStateDown(zh: Boolean): String = if (zh) "未连接" else "Not connected"
+    fun settingsRelayStateFail(zh: Boolean): String = if (zh) "名单同步失败" else "List sync failed"
+    fun settingsRelayStateWait(zh: Boolean): String = if (zh) "正在连接…" else "Connecting…"
+    fun settingsRelayStateOff(zh: Boolean): String = if (zh) "已停用" else "Disabled"
+    fun settingsRelayTestingSuffix(zh: Boolean): String = if (zh) " · 测速中…" else " · Testing…"
+    fun settingsRelayTimeoutSuffix(zh: Boolean): String = if (zh) " · 超时" else " · Timed out"
+    fun settingsRelaySetPrimary(zh: Boolean): String = if (zh) "设为首选" else "Set as Primary"
+    fun settingsRelayClearPrimary(zh: Boolean): String = if (zh) "取消首选" else "Clear Primary"
+    fun settingsRelayRemove(zh: Boolean): String = if (zh) "移除" else "Remove"
+    fun settingsRelayUndo(zh: Boolean): String = if (zh) "撤回" else "Undo"
+    fun settingsRelayRemovedPrefix(zh: Boolean): String = if (zh) "已移除中转 " else "Removed relay "
+    fun settingsRelayAddedPrefix(zh: Boolean): String = if (zh) "已添加中转 " else "Added relay "
+    fun settingsRelayAddRow(zh: Boolean): String = if (zh) "添加中转服务器" else "Add Private Relay"
+    fun settingsRelayCodeHint(zh: Boolean): String = if (zh) "粘贴中转码" else "Paste relay code"
+    fun settingsRelayAddBtn(zh: Boolean): String = if (zh) "添加" else "Add"
+    fun settingsRelayAddingBtn(zh: Boolean): String = if (zh) "添加中…" else "Adding…"
+    fun settingsRelayScanBtn(zh: Boolean): String = if (zh) "扫一扫" else "Scan"
+    fun settingsRelayPasteBtn(zh: Boolean): String = if (zh) "粘贴" else "Paste"
+    fun settingsRelayEmptyHint(zh: Boolean): String = if (zh) "在自建中转服务器上运行 rc-relay ui 获取中转码" else "Run rc-relay ui on your relay server to get a relay code"
+    fun settingsRelayAllDisabledNotice(zh: Boolean): String = if (zh) "所有中转已停用，当前仅使用局域网与直连" else "All relays are disabled; using LAN and direct connections only"
     fun settingsSecNetwork(zh: Boolean): String = if (zh) "网络" else "Network"
     fun settingsNetCheckTitle(zh: Boolean): String = if (zh) "网络检测" else "Network Diagnostics"
     fun settingsNetCheckIdle(zh: Boolean): String = if (zh) "检测当前网络、IPv6、NAT 与中转连通性" else "Check network, IPv6, NAT, and relay reachability"
