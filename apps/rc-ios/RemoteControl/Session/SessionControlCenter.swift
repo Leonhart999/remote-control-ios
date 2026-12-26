@@ -497,6 +497,12 @@ struct SessionControlCenter: View {
             && (!model.hostMac || model.vdriverStatus == .installed || !model.monitors.isEmpty)
     }
 
+    private func monitorTitle(_ monitor: MonitorInfo) -> String {
+        guard model.isEnglish else { return monitor.title }
+        if monitor.isVirtual { return "Virtual \(monitor.slot > 0 ? monitor.slot : monitor.index + 1)" }
+        return monitor.primary ? "Main \(monitor.index + 1)" : "Display \(monitor.index + 1)"
+    }
+
     private var monitorPillGroup: some View {
         HStack(spacing: 4) {
             ViewThatFits(in: .horizontal) {
@@ -514,7 +520,7 @@ struct SessionControlCenter: View {
                                 playFeedbackHaptic(level: model.feedbackPrefs.uiHaptic, style: .light)
                                 model.selectMonitor(monitor.index)
                             } label: {
-                                Text(monitor.title)
+                                Text(monitorTitle(monitor))
                                     .lineLimit(1)
                                     .truncationMode(.tail)
                                     .font(.footnote.weight(selected ? .semibold : .medium))
@@ -698,13 +704,14 @@ struct SessionControlCenter: View {
                 Image(systemName: systemImage)
                     .font(.system(size: iconSize, weight: .medium))
                     .frame(width: size, height: size)
-                    .controlGlass(in: Circle(), active: active, interactive: true)
                     .overlay(alignment: .bottom) {
                         if active {
                             Circle().fill(.white).frame(width: 5, height: 5)
                                 .padding(.bottom, size * 0.1)
                         }
                     }
+                    .controlGlass(in: Circle(), active: active, interactive: true)
+                    .opacity(disabled ? 0.55 : 1)
                 Text(title)
                     .font(.caption.weight(.medium))
                     .multilineTextAlignment(.center)
@@ -713,7 +720,7 @@ struct SessionControlCenter: View {
                 if let subtitle {
                     Text(subtitle)
                         .font(.caption2)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(Theme.ControlCenter.textSecondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
@@ -723,7 +730,6 @@ struct SessionControlCenter: View {
         .buttonStyle(.plain)
         .foregroundStyle(.white)
         .disabled(disabled)
-        .opacity(disabled ? 0.52 : 1)
         .accessibilityLabel(title)
         .accessibilityValue(subtitle ?? state)
         .accessibilityAddTraits(active ? .isSelected : [])
@@ -772,6 +778,7 @@ struct SessionControlCenter: View {
                     Image(systemName: icon)
                         .font(.title3.weight(.medium))
                         .foregroundStyle(contrast == .increased ? Color.white : tint)
+                        .frame(minHeight: 24)
                     Spacer()
                     Image(systemName: "chevron.right")
                         .font(.caption.weight(.semibold))
@@ -782,14 +789,14 @@ struct SessionControlCenter: View {
                     .fixedSize(horizontal: false, vertical: true)
                 Text(value)
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(Theme.ControlCenter.textSecondary)
                     .lineLimit(typeSize.isAccessibilitySize ? nil : 2)
                     .fixedSize(horizontal: false, vertical: true)
             }
             .multilineTextAlignment(.leading)
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
-            .frame(maxWidth: .infinity, minHeight: height, alignment: .leading)
+            .frame(maxWidth: .infinity, minHeight: height, maxHeight: .infinity, alignment: .leading)
             .contentShape(shape)
             .controlGlass(in: shape, interactive: true)
         }
@@ -810,7 +817,7 @@ struct SessionControlCenter: View {
                     Spacer(minLength: 4)
                     Text(audioHeaderSummary)
                         .font(.footnote)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(Theme.ControlCenter.textSecondary)
                         .lineLimit(2)
                     Image(systemName: "chevron.right")
                         .font(.caption.weight(.semibold))
@@ -843,7 +850,7 @@ struct SessionControlCenter: View {
                             .lineLimit(1)
                         Text(fileTransferSummary)
                             .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(Theme.ControlCenter.textSecondary)
                             .lineLimit(1)
                     }
                     Image(systemName: "chevron.right")
