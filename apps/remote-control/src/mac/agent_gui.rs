@@ -39,6 +39,7 @@ unsafe extern "C" {
     fn AXUIElementPerformAction(e: AXUIElementRef, action: CFStringRef) -> i32;
     fn AXValueGetValue(v: CFTypeRef, ty: u32, out: *mut c_void) -> bool;
     fn AXUIElementSetMessagingTimeout(e: AXUIElementRef, seconds: f32) -> i32;
+    fn AXUIElementGetTypeID() -> usize;
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]
@@ -103,7 +104,13 @@ fn maybe_isolate_window(hwnd: u64, vdisplay: bool, mons: &[MonitorDesc]) -> Resu
     let Some(vidx) = find_virtual_monitor(mons) else {
         bail!("--vdisplay requested, but no active virtual display found (create one via `remote-control vdisplay add 1920 1080`)");
     };
-    winlist::move_window_to_monitor(hwnd, vidx, mons);
+    let on_monitor = winlist::window_on_monitor(hwnd, vidx, mons).ok_or_else(|| anyhow!("window {hwnd} not found"))?;
+    if on_monitor {
+        return Ok(());
+    }
+    if !winlist::move_window_to_monitor(hwnd, vidx, mons) {
+        bail!("failed to move window {hwnd} to virtual display (monitor {vidx})");
+    }
     std::thread::sleep(Duration::from_millis(80));
     Ok(())
 }
@@ -180,6 +187,14 @@ fn paste_text_preserving_clipboard(inj: &mut Injector, text: &str) -> bool {
         let _ = crate::clipboard::set_text(old);
     }
     ok
+}
+
+fn resolve_click_coords(hwnd: u64, x: i32, y: i32, frame: Option<(i32, i32, i32, i32)>) -> Result<(i32, i32)> {
+    if hwnd == 0 {
+        return Ok((x, y));
+    }
+    let (wx, wy, _, _) = frame.ok_or_else(|| anyhow!("window {hwnd} not found"))?;
+    Ok((wx.saturating_add(x), wy.saturating_add(y)))
 }
 
 fn inject_click(abs_x: i32, abs_y: i32, button: u8, double: bool) {
@@ -359,20 +374,21 @@ pub fn execute(req: GuiReq, vdisplay: Option<VirtualDisplayManager>) -> Result<G
                 bail!("background post-message click (--bg) is not supported on macOS; omit --bg or use ui invoke");
             }
             let mons = probe_monitors(vdisplay.as_ref());
-            if hwnd != 0 {
+            let frame = if hwnd != 0 {
                 maybe_isolate_window(hwnd, use_vd, &mons)?;
-                winlist::bring_to_front(hwnd);
-                std::thread::sleep(Duration::from_millis(60));
-            }
-            let (abs_x, abs_y) = if hwnd != 0 {
-                if let Some((wx, wy, _, _)) = winlist::window_frame(hwnd) {
-                    (wx + x, wy + y)
-                } else {
-                    (x, y)
+                if !winlist::bring_to_front(hwnd) {
+                    if winlist::window_frame(hwnd).is_none() {
+                        bail!("window {hwnd} not found");
+                    }
+                    // Non-activating panels can still have a valid click target.
+                    crate::log!("ui click: window {hwnd} did not come to the front; using its frame");
                 }
+                std::thread::sleep(Duration::from_millis(60));
+                winlist::window_frame(hwnd)
             } else {
-                (x, y)
+                None
             };
+            let (abs_x, abs_y) = resolve_click_coords(hwnd, x, y, frame)?;
             inject_click(abs_x, abs_y, button, double);
             Ok(GuiResp {
                 json: serde_json::json!({ "ok": true, "x": abs_x, "y": abs_y, "mode": "inject" }),
@@ -386,7 +402,9 @@ pub fn execute(req: GuiReq, vdisplay: Option<VirtualDisplayManager>) -> Result<G
             let mons = probe_monitors(vdisplay.as_ref());
             if hwnd != 0 {
                 maybe_isolate_window(hwnd, use_vd, &mons)?;
-                winlist::bring_to_front(hwnd);
+                if !winlist::bring_to_front(hwnd) {
+                    bail!("failed to focus window {hwnd} (window not found or could not be brought to front)");
+                }
                 std::thread::sleep(Duration::from_millis(50));
             }
             let mut inj = Injector::new(virtual_screen_rect());
@@ -426,7 +444,9 @@ pub fn execute(req: GuiReq, vdisplay: Option<VirtualDisplayManager>) -> Result<G
             let mons = probe_monitors(vdisplay.as_ref());
             if hwnd != 0 {
                 maybe_isolate_window(hwnd, use_vd, &mons)?;
-                winlist::bring_to_front(hwnd);
+                if !winlist::bring_to_front(hwnd) {
+                    bail!("failed to focus window {hwnd} (window not found or could not be brought to front)");
+                }
                 std::thread::sleep(Duration::from_millis(60));
             }
             let mut inj = Injector::new(virtual_screen_rect());
@@ -474,7 +494,10 @@ fn ax_window_for_hwnd(hwnd: u64) -> Result<Cf> {
     let info = winlist::window_by_id(hwnd).ok_or_else(|| anyhow!("window {hwnd} not found"))?;
     let win = winlist::ax_window(info.pid, &info.frame, &info.title)
         .ok_or_else(|| anyhow!("could not resolve Accessibility window for hwnd {hwnd} ({})", info.owner))?;
-    unsafe { AXUIElementSetMessagingTimeout(win.ptr(), AX_TIMEOUT_S) };
+    let err = unsafe { AXUIElementSetMessagingTimeout(win.ptr(), AX_TIMEOUT_S) };
+    if err != 0 {
+        bail!("AXUIElementSetMessagingTimeout failed for window {hwnd} with AXError {err}");
+    }
     Ok(win)
 }
 
@@ -540,6 +563,10 @@ fn ax_actions(e: AXUIElementRef) -> Vec<String> {
     out
 }
 
+fn is_ax_element(item: CFTypeRef) -> bool {
+    !item.is_null() && unsafe { CFGetTypeID(item) == AXUIElementGetTypeID() }
+}
+
 fn ax_children(e: AXUIElementRef, limit: usize) -> Vec<Cf> {
     if limit == 0 {
         return Vec::new();
@@ -557,7 +584,7 @@ fn ax_children(e: AXUIElementRef, limit: usize) -> Vec<Cf> {
             break;
         }
         let item = unsafe { CFArrayGetValueAtIndex(arr.ptr(), i as isize) };
-        if !item.is_null() {
+        if is_ax_element(item) && unsafe { AXUIElementSetMessagingTimeout(item, AX_TIMEOUT_S) } == 0 {
             out.push(Cf::retain(item));
         }
     }
@@ -746,5 +773,39 @@ mod tests {
     #[test]
     fn consent_prompt_guard_allows_when_idle() {
         assert!(require_no_consent_prompt().is_ok());
+    }
+
+    #[test]
+    fn global_click_ignores_window_origin() {
+        assert_eq!(resolve_click_coords(0, 4, -5, None).unwrap(), (4, -5));
+        assert_eq!(resolve_click_coords(0, 4, -5, Some((20, 30, 100, 80))).unwrap(), (4, -5));
+    }
+
+    #[test]
+    fn targeted_click_requires_a_frame_and_adds_its_origin_without_wrapping() {
+        assert_eq!(resolve_click_coords(7, 4, 5, Some((20, 30, 100, 80))).unwrap(), (24, 35));
+        assert_eq!(resolve_click_coords(7, 4, 5, Some((-20, -30, 100, 80))).unwrap(), (-16, -25));
+        assert_eq!(
+            resolve_click_coords(7, 1, -1, Some((i32::MAX, i32::MIN, 10, 10))).unwrap(),
+            (i32::MAX, i32::MIN)
+        );
+        assert_eq!(resolve_click_coords(7, 4, 5, None).unwrap_err().to_string(), "window 7 not found");
+    }
+
+    #[test]
+    fn ax_children_rejects_non_elements_and_skips_zero_budget() {
+        assert!(!is_ax_element(std::ptr::null()));
+        let string = cf_str("not an AX element");
+        assert!(!string.is_null());
+        assert!(!is_ax_element(string.ptr()));
+        assert!(ax_children(std::ptr::null(), 0).is_empty());
+    }
+
+    #[test]
+    fn isolation_requires_a_virtual_display_only_for_targeted_windows() {
+        assert!(maybe_isolate_window(7, false, &[]).is_ok());
+        assert!(maybe_isolate_window(0, true, &[]).is_ok());
+        let err = maybe_isolate_window(7, true, &[]).unwrap_err();
+        assert!(err.to_string().contains("no active virtual display found"));
     }
 }
