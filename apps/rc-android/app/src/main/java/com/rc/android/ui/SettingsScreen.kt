@@ -164,6 +164,7 @@ fun SettingsScreen(
     onClearUnlockCredential: (hostId: String) -> Unit,
     ownRelays: List<OwnRelay>,
     onSetPrimaryRelay: (String) -> Unit,
+    onRemoveOwnRelay: (String) -> Unit = {},
     networkCheck: NetworkCheckPhase,
     onRunNetworkCheck: () -> Unit,
     onCopyNetworkReport: () -> Unit,
@@ -186,6 +187,7 @@ fun SettingsScreen(
         }
     }
     var editingDeviceName by remember { mutableStateOf(false) }
+    var pendingRemoveRelay by remember { mutableStateOf<OwnRelay?>(null) }
     val easyTierDraft = remember { EasyTierDraftState(easyTier.room) }
     LaunchedEffect(easyTier.installed, easyTier.room) {
         easyTierDraft.syncFromRoom(easyTier.room)
@@ -270,7 +272,12 @@ fun SettingsScreen(
                             ChoiceRow(s.relayAuto, selected = none) { if (!none) onSetPrimaryRelay("") }
                             ownRelays.forEach { r ->
                                 HairlineDivider(modifier = Modifier.padding(start = 16.dp))
-                                ChoiceRow(r.host, selected = r.primary) { if (!r.primary) onSetPrimaryRelay(r.url) }
+                                OwnRelayRow(
+                                    host = r.host,
+                                    selected = r.primary,
+                                    onSelect = { if (!r.primary) onSetPrimaryRelay(r.url) },
+                                    onRemove = { pendingRemoveRelay = r },
+                                )
                             }
                         }
                     }
@@ -337,6 +344,17 @@ fun SettingsScreen(
                 editingDeviceName = false
             },
             onDismiss = { editingDeviceName = false },
+        )
+    }
+
+    pendingRemoveRelay?.let { relay ->
+        RemoveOwnRelayDialog(
+            host = relay.host,
+            onConfirm = {
+                onRemoveOwnRelay(relay.url)
+                pendingRemoveRelay = null
+            },
+            onDismiss = { pendingRemoveRelay = null },
         )
     }
 }
@@ -940,6 +958,119 @@ private fun ChoiceRow(
                 tint = c.accent,
                 modifier = Modifier.size(18.dp),
             )
+        }
+    }
+}
+
+@Composable
+private fun OwnRelayRow(
+    host: String,
+    selected: Boolean,
+    onSelect: () -> Unit,
+    onRemove: () -> Unit,
+) {
+    val c = RcThemeColors.current
+    val s = RcL10n.current
+    SettingsRow(
+        title = host,
+        onClick = onSelect,
+    ) {
+        if (selected) {
+            Icon(
+                imageVector = Icons.Rounded.Check,
+                contentDescription = null,
+                tint = c.accent,
+                modifier = Modifier.size(18.dp),
+            )
+        }
+        Box(
+            modifier = Modifier
+                .size(30.dp)
+                .clip(CircleShape)
+                .background(c.bgField)
+                .liquidPress(pressedScale = 0.9f, onClick = onRemove),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Close,
+                contentDescription = if (s.isEn) "Remove relay" else "删除中转",
+                tint = c.label2,
+                modifier = Modifier.size(15.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun RemoveOwnRelayDialog(
+    host: String,
+    onConfirm: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val c = RcThemeColors.current
+    val s = RcL10n.current
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        val shape = RoundedCornerShape(24.dp)
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 24.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Column(
+                modifier = Modifier
+                    .widthIn(max = 420.dp)
+                    .fillMaxWidth()
+                    .clip(shape)
+                    .background(c.popBg)
+                    .border(1.dp, c.popBorder, shape)
+                    .padding(20.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp),
+            ) {
+                Text(
+                    text = if (s.isEn) "Remove Self-Hosted Relay?" else "删除自建中转？",
+                    color = c.label,
+                    style = settingsTextStyle(
+                        fontSize = 17.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        letterSpacing = (-0.2).sp,
+                    ),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = if (s.isEn) {
+                        "Remove $host from this device? You can add it again anytime with its relay code."
+                    } else {
+                        "确定从本机移除 $host 吗？之后仍可随时通过中转码重新添加。"
+                    },
+                    color = c.label2,
+                    style = settingsTextStyle(
+                        fontSize = 14.sp,
+                        lineHeight = 20.sp,
+                    ),
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    LiquidSheetButton(
+                        text = s.cancel,
+                        onClick = onDismiss,
+                        primary = false,
+                        modifier = Modifier.weight(1f),
+                    )
+                    LiquidSheetButton(
+                        text = if (s.isEn) "Remove" else "删除",
+                        onClick = onConfirm,
+                        primary = true,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
         }
     }
 }

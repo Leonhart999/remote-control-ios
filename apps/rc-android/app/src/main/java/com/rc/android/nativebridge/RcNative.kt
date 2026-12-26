@@ -83,6 +83,8 @@ object RcNative {
     external fun nativeDecodeRoom(code: String): String
     external fun nativeSetEasyTier(code: String): Boolean
     fun nativeSetPrimaryRelay(url: String) = command("set_primary_relay") { put("url", url) }
+    /** Removes a self-hosted relay by URL and rebuilds the lobby endpoint. */
+    fun nativeRemoveOwnRelay(url: String) = command("remove_own_relay") { put("url", url) }
     external fun nativeOnForeground()
     external fun nativeOnBackground()
     external fun nativePasteCode(text: String): String
