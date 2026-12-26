@@ -51,12 +51,16 @@ jobs:
     steps:
       - id: detect
         shell: bash
+        env:
+          TAG: ${{ inputs.tag }}
+          TARGET: ${{ inputs.target || 'auto' }}
         run: |
-          TAG=""
-          if [[ "${{ github.ref }}" == refs/tags/* ]]; then
-            TAG="${{ github.ref_name }}"
-          elif [[ -n "${{ inputs.tag }}" ]]; then
-            TAG="${{ inputs.tag }}"
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            TAG="$GITHUB_REF_NAME"
+          fi
+          if [[ -n "$TAG" && ! "$TAG" =~ ^[A-Za-z0-9._+-]+$ ]]; then
+            echo "Invalid release tag: $TAG" >&2
+            exit 1
           fi
 
           # Strip pc- / android- / macos- / linux- / ios- / ohos- / v prefix so build scripts receive pure semver
@@ -73,7 +77,6 @@ jobs:
             PRERELEASE="true"
           fi
 
-          TARGET="${{ inputs.target || 'auto' }}"
           if [[ "$TARGET" == "auto" ]]; then
             if [[ "$TAG" == pc-v* ]]; then
               TARGET="pc"
@@ -618,6 +621,7 @@ jobs:
     env:
       RUSTUP_TOOLCHAIN: 1.100.1
       XCODEGEN_VERSION: 2.42.0
+      XCODEGEN_SHA256: a760b4bf97460341316a2c00d8c87b2946c6c2729eb57e9a72abb3ef7bc0ef82
     steps:
       - uses: actions/checkout@v4
 
@@ -674,6 +678,7 @@ jobs:
         run: |
           curl --fail --location --retry 3 -o "$RUNNER_TEMP/xcodegen.zip" \
             "https://github.com/yonaskolb/XcodeGen/releases/download/$XCODEGEN_VERSION/xcodegen.zip"
+          echo "$XCODEGEN_SHA256  $RUNNER_TEMP/xcodegen.zip" | shasum -a 256 -c -
           unzip -q "$RUNNER_TEMP/xcodegen.zip" -d "$RUNNER_TEMP"
           cd apps/rc-ios
           "$RUNNER_TEMP/xcodegen/bin/xcodegen" generate
@@ -1099,6 +1104,7 @@ jobs:
         shell: bash
         env:
           MAC_STATUS: ${{ steps.macos_status.outputs.state }}
+          VERSION: ${{ needs.plan.outputs.version }}
         run: |
           {
             echo "body<<EOF"
@@ -1124,7 +1130,7 @@ jobs:
             fi
             if [[ "${{ needs.plan.outputs.build_ohos }}" == "true" ]]; then
               if [[ "$need_blank" -eq 1 ]]; then echo ""; fi
-              echo '> **HarmonyOS NEXT 测试版说明**：提供未签名 Release 安装包 `remote-control-harmonyos-v${{ needs.plan.outputs.version }}-unsigned.hap`（内置 `arm64-v8a` EasyTier 插件），需使用 DevEco Studio 或 HDC 签名工具自签后安装。'
+              printf '> **HarmonyOS NEXT 测试版说明**：提供未签名 Release 安装包 `remote-control-harmonyos-v%s-unsigned.hap`（内置 `arm64-v8a` EasyTier 插件），需使用 DevEco Studio 或 HDC 签名工具自签后安装。\n' "$VERSION"
             fi
             echo "EOF"
           } >> "$GITHUB_OUTPUT"
