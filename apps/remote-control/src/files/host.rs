@@ -134,7 +134,9 @@ impl Host {
         self.hub.finish_cancel(&job_id);
 
         if let Ok(RecvOutcome::Files(snap)) = outcome {
-            on_complete(snap);
+            if snap.phase == rc_files::Phase::Completed {
+                on_complete(snap);
+            }
             return Ok(());
         }
         outcome.map(|_| ())

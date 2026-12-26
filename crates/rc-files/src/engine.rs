@@ -29,13 +29,95 @@ pub struct RecvTracker {
     inner: Arc<Mutex<TrackerState>>,
 }
 
+struct ActiveBatch {
+    epoch: u64,
+    preempt: CancellationToken,
+    lock: Arc<tokio::sync::Mutex<()>>,
+}
+
 #[derive(Default)]
 struct TrackerState {
     order: VecDeque<[u8; 16]>,
     done: HashMap<[u8; 16], HashSet<usize>>,
+    active: HashMap<[u8; 16], ActiveBatch>,
+    next_epoch: u64,
+}
+
+struct BatchLease {
+    tracker: RecvTracker,
+    batch_id: [u8; 16],
+    epoch: u64,
+    preempt: CancellationToken,
+    guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl Drop for BatchLease {
+    fn drop(&mut self) {
+        self.guard.take();
+        let mut st = self.tracker.inner.lock().unwrap();
+        if st.active.get(&self.batch_id).is_some_and(|a| a.epoch == self.epoch) {
+            st.active.remove(&self.batch_id);
+        }
+    }
 }
 
 impl RecvTracker {
+    async fn acquire_batch(&self, batch_id: [u8; 16]) -> BatchLease {
+        let (epoch, preempt, lock) = {
+            let mut st = self.inner.lock().unwrap();
+            st.next_epoch = st.next_epoch.wrapping_add(1);
+            let epoch = st.next_epoch;
+            let preempt = CancellationToken::new();
+            let lock = match st.active.get(&batch_id) {
+                Some(prev) => {
+                    prev.preempt.cancel();
+                    prev.lock.clone()
+                }
+                None => Arc::new(tokio::sync::Mutex::new(())),
+            };
+            st.active.insert(
+                batch_id,
+                ActiveBatch {
+                    epoch,
+                    preempt: preempt.clone(),
+                    lock: lock.clone(),
+                },
+            );
+            (epoch, preempt, lock)
+        };
+        struct PendingCleanup<'a> {
+            tracker: &'a RecvTracker,
+            batch_id: [u8; 16],
+            epoch: u64,
+            armed: bool,
+        }
+        impl Drop for PendingCleanup<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    let mut st = self.tracker.inner.lock().unwrap();
+                    if st.active.get(&self.batch_id).is_some_and(|a| a.epoch == self.epoch) {
+                        st.active.remove(&self.batch_id);
+                    }
+                }
+            }
+        }
+        let mut cleanup = PendingCleanup {
+            tracker: self,
+            batch_id,
+            epoch,
+            armed: true,
+        };
+        let guard = lock.lock_owned().await;
+        cleanup.armed = false;
+        BatchLease {
+            tracker: self.clone(),
+            batch_id,
+            epoch,
+            preempt,
+            guard: Some(guard),
+        }
+    }
+
     fn is_done(&self, batch_id: &[u8; 16], idx: usize) -> bool {
         self.inner
             .lock()
@@ -215,22 +297,34 @@ async fn send_once<F>(
 where
     F: FnMut(TransferJobSnapshot),
 {
-    let (mut send, mut recv) = conn
-        .open_bi()
-        .await
-        .map_err(|e| SendErr::Network(e.to_string()))?;
+    let (mut send, mut recv) = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(SendErr::Cancelled),
+        res = conn.open_bi() => res.map_err(|e| SendErr::Network(e.to_string()))?,
+    };
 
-    write_msg(
-        &mut send,
-        &WireMsg::BatchHeader {
-            batch_id,
-            entries: entries.to_vec(),
-        },
-    )
-    .await
-    .map_err(|e| SendErr::Network(e.to_string()))?;
+    let header = WireMsg::BatchHeader {
+        batch_id,
+        entries: entries.to_vec(),
+    };
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            let _ = send.reset(CANCEL_STREAM_CODE.into());
+            return Err(SendErr::Cancelled);
+        }
+        res = write_msg(&mut send, &header) => res.map_err(|e| SendErr::Network(e.to_string()))?,
+    };
 
-    let offsets = match read_msg(&mut recv).await.map_err(|e| SendErr::Network(e.to_string()))? {
+    let reply = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            let _ = send.reset(CANCEL_STREAM_CODE.into());
+            return Err(SendErr::Cancelled);
+        }
+        res = read_msg(&mut recv) => res.map_err(|e| SendErr::Network(e.to_string()))?,
+    };
+    let offsets = match reply {
         WireMsg::ResumeReply { offsets } if offsets.len() == entries.len() => offsets,
         WireMsg::BatchCancel => return Err(SendErr::Cancelled),
         WireMsg::Error { message } => return Err(SendErr::Fatal(message)),
@@ -547,6 +641,19 @@ where
         validate_relative_path(&e.relative)?;
     }
 
+    let lease = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            let _ = write_msg(&mut send, &WireMsg::BatchCancel).await;
+            let _ = send.finish();
+            bail!("transfer cancelled");
+        }
+        lease = tracker.acquire_batch(batch_id) => lease,
+    };
+    if lease.preempt.is_cancelled() {
+        bail!("batch preempted");
+    }
+
     tokio::fs::create_dir_all(dest_root)
         .await
         .with_context(|| format!("create {}", dest_root.display()))?;
@@ -614,107 +721,165 @@ where
     };
     on_snap(snap.clone());
 
-    let mut meter = Meter::default();
-    meter.update(Instant::now(), bytes_done, bytes_total);
-    let mut buf = vec![0u8; CHUNK_SIZE];
-    let mut last_ack = Instant::now();
+    enum RecvStep {
+        Completed,
+        Cancelled,
+        Preempted,
+    }
 
-    for (idx, (entry, &off)) in entries.iter().zip(&offsets).enumerate() {
-        if entry.is_dir || off == DONE_OFFSET {
-            continue;
-        }
-        let p = part_path(dest_root, &batch_id, idx);
-        let mut file = tokio::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .open(&p)
-            .await?;
-        file.set_len(off).await?;
-        file.seek(std::io::SeekFrom::Start(off)).await?;
+    let body: Result<RecvStep> = async {
+        let mut meter = Meter::default();
+        meter.update(Instant::now(), bytes_done, bytes_total);
+        let mut buf = vec![0u8; CHUNK_SIZE];
+        let mut last_ack = Instant::now();
 
-        let mut remaining = entry.size - off;
-        while remaining > 0 {
-            let want = (remaining as usize).min(buf.len());
-            let n = tokio::select! {
-                biased;
-                _ = cancel.cancelled() => {
-                    let _ = file.flush().await;
-                    drop(file);
-                    let _ = tokio::fs::remove_file(&p).await;
-                    let _ = write_msg(&mut send, &WireMsg::BatchCancel).await;
-                    let _ = send.finish();
-                    let _ = tokio::time::timeout(Duration::from_millis(500), send.stopped()).await;
-                    tracker.clear_batch(&batch_id);
-                    return Ok(RecvOutcome::Files(finish_snap(&mut snap, Phase::Cancelled, None, &mut on_snap)?));
-                }
-                res = recv.read(&mut buf[..want]) => match res {
-                    Ok(n) => n,
-                    Err(iroh::endpoint::ReadError::Reset(code)) if code == CANCEL_STREAM_CODE.into() => {
+        for (idx, (entry, &off)) in entries.iter().zip(&offsets).enumerate() {
+            if entry.is_dir || off == DONE_OFFSET {
+                continue;
+            }
+            if lease.preempt.is_cancelled() {
+                return Ok(RecvStep::Preempted);
+            }
+            let p = part_path(dest_root, &batch_id, idx);
+            let mut file = tokio::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .open(&p)
+                .await?;
+            file.set_len(off).await?;
+            file.seek(std::io::SeekFrom::Start(off)).await?;
+
+            let mut remaining = entry.size - off;
+            while remaining > 0 {
+                let want = (remaining as usize).min(buf.len());
+                let n = tokio::select! {
+                    biased;
+                    _ = lease.preempt.cancelled() => {
+                        let _ = file.flush().await;
+                        drop(file);
+                        return Ok(RecvStep::Preempted);
+                    }
+                    _ = cancel.cancelled() => {
                         let _ = file.flush().await;
                         drop(file);
                         let _ = tokio::fs::remove_file(&p).await;
+                        let _ = write_msg(&mut send, &WireMsg::BatchCancel).await;
+                        let _ = send.finish();
+                        let _ = tokio::time::timeout(Duration::from_millis(500), send.stopped()).await;
                         tracker.clear_batch(&batch_id);
-                        return Ok(RecvOutcome::Files(finish_snap(&mut snap, Phase::Cancelled, None, &mut on_snap)?));
+                        return Ok(RecvStep::Cancelled);
                     }
-                    Err(e) => return Err(e.into()),
-                },
-            };
-            let Some(n) = n else {
-                bail!("peer closed stream mid-file");
-            };
-            file.write_all(&buf[..n]).await?;
-            remaining -= n as u64;
-            bytes_done += n as u64;
+                    res = recv.read(&mut buf[..want]) => match res {
+                        Ok(n) => n,
+                        Err(iroh::endpoint::ReadError::Reset(code)) if code == CANCEL_STREAM_CODE.into() => {
+                            let _ = file.flush().await;
+                            drop(file);
+                            let _ = tokio::fs::remove_file(&p).await;
+                            tracker.clear_batch(&batch_id);
+                            return Ok(RecvStep::Cancelled);
+                        }
+                        Err(e) => return Err(e.into()),
+                    },
+                };
+                let Some(n) = n else {
+                    bail!("peer closed stream mid-file");
+                };
+                file.write_all(&buf[..n]).await?;
+                remaining -= n as u64;
+                bytes_done += n as u64;
 
-            if last_ack.elapsed() >= ACK_INTERVAL {
-                if !rc_net::net::is_file_path_allowed(conn) {
-                    let _ = write_msg(&mut send, &WireMsg::Error { message: PATH_ERR.into() }).await;
-                    let _ = send.finish();
-                    let _ = tokio::time::timeout(Duration::from_millis(500), send.stopped()).await;
-                    bail!("{PATH_ERR}");
+                if last_ack.elapsed() >= ACK_INTERVAL {
+                    if !rc_net::net::is_file_path_allowed(conn) {
+                        let _ = write_msg(&mut send, &WireMsg::Error { message: PATH_ERR.into() }).await;
+                        let _ = send.finish();
+                        let _ = tokio::time::timeout(Duration::from_millis(500), send.stopped()).await;
+                        bail!("{PATH_ERR}");
+                    }
+                    let _ = write_msg(&mut send, &WireMsg::ProgressAck { bytes_done, files_done }).await;
+                    apply_ack(&mut meter, &mut snap, bytes_done, files_done, &mut on_snap);
+                    last_ack = Instant::now();
                 }
-                let _ = write_msg(&mut send, &WireMsg::ProgressAck { bytes_done, files_done }).await;
-                apply_ack(&mut meter, &mut snap, bytes_done, files_done, &mut on_snap);
-                last_ack = Instant::now();
             }
-        }
-        file.flush().await?;
-        drop(file);
+            file.flush().await?;
+            drop(file);
 
-        let target = unique_target_path(dest_root, &entry.relative)?;
-        if let Some(parent) = target.parent() {
-            tokio::fs::create_dir_all(parent).await?;
+            let target = unique_target_path(dest_root, &entry.relative)?;
+            if let Some(parent) = target.parent() {
+                tokio::fs::create_dir_all(parent).await?;
+            }
+            tokio::fs::rename(&p, &target).await?;
+            tracker.mark_done(batch_id, idx);
+            files_done += 1;
+            if primary_saved_path.is_none() {
+                primary_saved_path = Some(target);
+            }
+            let _ = write_msg(&mut send, &WireMsg::ProgressAck { bytes_done, files_done }).await;
+            apply_ack(&mut meter, &mut snap, bytes_done, files_done, &mut on_snap);
+            last_ack = Instant::now();
         }
-        tokio::fs::rename(&p, &target).await?;
-        tracker.mark_done(batch_id, idx);
-        files_done += 1;
-        if primary_saved_path.is_none() {
-            primary_saved_path = Some(target);
+
+        let done_msg = tokio::select! {
+            biased;
+            _ = lease.preempt.cancelled() => return Ok(RecvStep::Preempted),
+            _ = cancel.cancelled() => {
+                let _ = write_msg(&mut send, &WireMsg::BatchCancel).await;
+                let _ = send.finish();
+                let _ = tokio::time::timeout(Duration::from_millis(500), send.stopped()).await;
+                tracker.clear_batch(&batch_id);
+                return Ok(RecvStep::Cancelled);
+            }
+            res = read_msg(&mut recv) => res?,
+        };
+        match done_msg {
+            WireMsg::BatchDone => {}
+            WireMsg::BatchCancel => {
+                tracker.clear_batch(&batch_id);
+                return Ok(RecvStep::Cancelled);
+            }
+            other => bail!("expected BatchDone, got {other:?}"),
         }
-        let _ = write_msg(&mut send, &WireMsg::ProgressAck { bytes_done, files_done }).await;
-        apply_ack(&mut meter, &mut snap, bytes_done, files_done, &mut on_snap);
-        last_ack = Instant::now();
+
+        write_msg(&mut send, &WireMsg::BatchDone).await?;
+        let _ = send.finish();
+        let _ = tokio::time::timeout(Duration::from_secs(2), send.stopped()).await;
+        Ok(RecvStep::Completed)
     }
+    .await;
 
-    match read_msg(&mut recv).await? {
-        WireMsg::BatchDone => {}
-        WireMsg::BatchCancel => {
+    match body {
+        Ok(RecvStep::Completed) => {
             tracker.clear_batch(&batch_id);
-            return Ok(RecvOutcome::Files(finish_snap(&mut snap, Phase::Cancelled, None, &mut on_snap)?));
+            drop(lease);
+            snap.primary_saved_path = primary_saved_path;
+            snap.bytes_done = bytes_total;
+            snap.files_done = files_total;
+            snap.speed_bps = 0.0;
+            snap.eta_secs = Some(0);
+            Ok(RecvOutcome::Files(finish_snap(&mut snap, Phase::Completed, None, &mut on_snap)?))
         }
-        other => bail!("expected BatchDone, got {other:?}"),
+        Ok(RecvStep::Cancelled) => {
+            drop(lease);
+            Ok(RecvOutcome::Files(finish_snap(&mut snap, Phase::Cancelled, None, &mut on_snap)?))
+        }
+        Ok(RecvStep::Preempted) => {
+            drop(lease);
+            snap.speed_bps = 0.0;
+            snap.eta_secs = None;
+            Ok(RecvOutcome::Files(finish_snap(&mut snap, Phase::Cancelled, None, &mut on_snap)?))
+        }
+        Err(_) if lease.preempt.is_cancelled() => {
+            drop(lease);
+            snap.speed_bps = 0.0;
+            snap.eta_secs = None;
+            Ok(RecvOutcome::Files(finish_snap(&mut snap, Phase::Cancelled, None, &mut on_snap)?))
+        }
+        Err(e) => {
+            drop(lease);
+            snap.speed_bps = 0.0;
+            snap.eta_secs = None;
+            Err(finish_snap(&mut snap, Phase::Failed, Some(e.to_string()), &mut on_snap).unwrap_err())
+        }
     }
-
-    write_msg(&mut send, &WireMsg::BatchDone).await?;
-    let _ = send.finish();
-    let _ = tokio::time::timeout(Duration::from_secs(2), send.stopped()).await;
-    tracker.clear_batch(&batch_id);
-    snap.primary_saved_path = primary_saved_path;
-    snap.bytes_done = bytes_total;
-    snap.files_done = files_total;
-    snap.speed_bps = 0.0;
-    snap.eta_secs = Some(0);
-    Ok(RecvOutcome::Files(finish_snap(&mut snap, Phase::Completed, None, &mut on_snap)?))
 }
 
 #[cfg(test)]
@@ -970,6 +1135,222 @@ mod tests {
         assert!(!rsnap.can_retry);
         assert!(!dst.join("large.bin").exists());
         assert!(!part.exists());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn loopback_recv_preemption_preserves_part_and_completes() {
+        let tmp = std::env::temp_dir().join(format!("rc-files-preempt-{}", TransferJobSnapshot::now_ms()));
+        let src_file = tmp.join("resume.bin");
+        let dst = tmp.join("dst");
+        std::fs::create_dir_all(&dst).unwrap();
+        let payload: Vec<u8> = (0..(1024 * 1024)).map(|i| ((i * 13) % 251) as u8).collect();
+        std::fs::write(&src_file, &payload).unwrap();
+
+        let batch_id = [91u8; 16];
+        let part = part_path(&dst, &batch_id, 0);
+        let (ep_a, ep_b, addr_b) = loopback_pair().await;
+        let tracker = RecvTracker::default();
+
+        // Connection 1 starts receiving and writes 256 KiB, then stalls while staying alive.
+        let dst1 = dst.clone();
+        let tr1 = tracker.clone();
+        let ep_b1 = ep_b.clone();
+        let recv1 = tokio::spawn(async move {
+            let conn = ep_b1.accept().await.unwrap().await.unwrap();
+            recv_batch(&conn, "peer".into(), "r1".into(), &dst1, &tr1, CancellationToken::new(), |_| {}, |_| Ok(())).await
+        });
+
+        let conn1 = ep_a.connect(addr_b.clone(), rc_proto::files::FILES_ALPN).await.unwrap();
+        let (mut send1, mut recv_s1) = conn1.open_bi().await.unwrap();
+        let entries = vec![Entry { relative: "resume.bin".into(), size: payload.len() as u64, is_dir: false }];
+        write_msg(&mut send1, &WireMsg::BatchHeader { batch_id, entries }).await.unwrap();
+        let WireMsg::ResumeReply { offsets } = read_msg(&mut recv_s1).await.unwrap() else { panic!() };
+        assert_eq!(offsets, vec![0]);
+        send1.write_all(&payload[..256 * 1024]).await.unwrap();
+
+        for _ in 0..5000 {
+            if std::fs::metadata(&part).is_ok_and(|m| m.len() >= 256 * 1024) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert!(std::fs::metadata(&part).is_ok_and(|m| m.len() >= 256 * 1024));
+
+        // Connection 2 reconnects with the same batch_id while connection 1 is still open.
+        let dst2 = dst.clone();
+        let tr2 = tracker.clone();
+        let ep_b2 = ep_b.clone();
+        let recv2 = tokio::spawn(async move {
+            let conn = ep_b2.accept().await.unwrap().await.unwrap();
+            recv_batch(&conn, "peer".into(), "r2".into(), &dst2, &tr2, CancellationToken::new(), |_| {}, |_| Ok(())).await
+        });
+
+        let sources = collect_sources(&[src_file]).unwrap();
+        let ep_a2 = ep_a.clone();
+        let addr2 = addr_b.clone();
+        let ssnap = tokio::time::timeout(
+            Duration::from_secs(5),
+            send_batch(
+                move || {
+                    let ep = ep_a2.clone();
+                    let addr = addr2.clone();
+                    async move { Ok(ep.connect(addr, rc_proto::files::FILES_ALPN).await?) }
+                },
+                "peer".into(),
+                "s2".into(),
+                batch_id,
+                sources,
+                CancellationToken::new(),
+                |_| {},
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(ssnap.phase, Phase::Completed);
+
+        let RecvOutcome::Files(rsnap1) = tokio::time::timeout(Duration::from_secs(5), recv1)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+        else {
+            panic!();
+        };
+        assert_eq!(rsnap1.phase, Phase::Cancelled);
+
+        let RecvOutcome::Files(rsnap2) = tokio::time::timeout(Duration::from_secs(5), recv2)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+        else {
+            panic!();
+        };
+        assert_eq!(rsnap2.phase, Phase::Completed);
+        assert_eq!(std::fs::read(dst.join("resume.bin")).unwrap(), payload);
+        assert!(!part.exists());
+
+        drop((send1, recv_s1, conn1));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn loopback_recv_mid_transfer_error_emits_failed_snapshot() {
+        let tmp = std::env::temp_dir().join(format!("rc-files-recverr-{}", TransferJobSnapshot::now_ms()));
+        let dst = tmp.join("dst");
+        std::fs::create_dir_all(&dst).unwrap();
+
+        let (ep_a, ep_b, addr_b) = loopback_pair().await;
+        let tracker = RecvTracker::default();
+        let phases = Arc::new(Mutex::new(Vec::<Phase>::new()));
+        let phases_c = phases.clone();
+        let dst_c = dst.clone();
+        let ep_b_c = ep_b.clone();
+        let recv_task = tokio::spawn(async move {
+            let conn = ep_b_c.accept().await.unwrap().await.unwrap();
+            recv_batch(
+                &conn,
+                "peer".into(),
+                "r-err".into(),
+                &dst_c,
+                &tracker,
+                CancellationToken::new(),
+                move |s| phases_c.lock().unwrap().push(s.phase),
+                |_| Ok(()),
+            )
+            .await
+        });
+
+        let conn = ep_a.connect(addr_b, rc_proto::files::FILES_ALPN).await.unwrap();
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        let entries = vec![Entry { relative: "partial.bin".into(), size: 64 * 1024, is_dir: false }];
+        write_msg(&mut send, &WireMsg::BatchHeader { batch_id: [92u8; 16], entries }).await.unwrap();
+        let WireMsg::ResumeReply { .. } = read_msg(&mut recv).await.unwrap() else { panic!() };
+        send.write_all(&[0x55u8; 8 * 1024]).await.unwrap();
+        let _ = send.finish();
+        drop(send);
+
+        let res = tokio::time::timeout(Duration::from_secs(5), recv_task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(res.is_err());
+
+        let recorded = phases.lock().unwrap().clone();
+        assert!(recorded.contains(&Phase::Transferring));
+        assert_eq!(recorded.last(), Some(&Phase::Failed));
+        assert_eq!(recorded.iter().filter(|&&p| p == Phase::Failed).count(), 1);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn loopback_send_handshake_cancel_stops_immediately() {
+        let tmp = std::env::temp_dir().join(format!("rc-files-hscancel-{}", TransferJobSnapshot::now_ms()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let src_file = tmp.join("small.bin");
+        std::fs::write(&src_file, b"hello").unwrap();
+
+        let (ep_a, ep_b, addr_b) = loopback_pair().await;
+        let _ep_a_keep = ep_a.clone();
+        let (hdr_tx, hdr_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let conn = ep_b.accept().await.unwrap().await.unwrap();
+            let (_send, mut recv) = conn.accept_bi().await.unwrap();
+            let _ = read_msg(&mut recv).await.unwrap();
+            let _ = hdr_tx.send(());
+            // Stall handshake without sending ResumeReply; wait for sender reset.
+            let mut buf = [0u8; 16];
+            let err = recv.read(&mut buf).await;
+            (conn, err)
+        });
+
+        let cancel = CancellationToken::new();
+        let cancel_trigger = cancel.clone();
+        tokio::spawn(async move {
+            let _ = hdr_rx.await;
+            cancel_trigger.cancel();
+        });
+
+        let held_conn = Arc::new(Mutex::new(None));
+        let held_conn_c = held_conn.clone();
+        let sources = collect_sources(&[src_file]).unwrap();
+        let snap = tokio::time::timeout(
+            Duration::from_secs(2),
+            send_batch(
+                move || {
+                    let ep = ep_a.clone();
+                    let addr = addr_b.clone();
+                    let held = held_conn_c.clone();
+                    async move {
+                        let c = ep.connect(addr, rc_proto::files::FILES_ALPN).await?;
+                        *held.lock().unwrap() = Some(c.clone());
+                        Ok(c)
+                    }
+                },
+                "peer".into(),
+                "s-hs".into(),
+                [93u8; 16],
+                sources,
+                cancel,
+                |_| {},
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(snap.phase, Phase::Cancelled);
+
+        let (_conn, srv_res) = tokio::time::timeout(Duration::from_secs(2), server)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            srv_res,
+            Err(iroh::endpoint::ReadError::Reset(code)) if code == CANCEL_STREAM_CODE.into()
+        ));
+        drop(held_conn);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

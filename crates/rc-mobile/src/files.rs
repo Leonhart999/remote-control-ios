@@ -157,6 +157,9 @@ impl FileManager {
                 st.jobs.push(JobRecord { snap: snap.clone(), last_emitted_phase: None, cancel, retry: None });
                 st.jobs.len() - 1
             });
+            if st.jobs[idx].snap.phase == Phase::Cancelled && !terminal {
+                return;
+            }
             let phase_changed = st.jobs[idx].last_emitted_phase != Some(snap.phase);
             let job_id_key = snap.job_id.clone();
             let phase = snap.phase;
