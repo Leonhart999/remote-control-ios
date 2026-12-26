@@ -3,6 +3,7 @@
 ## 未发布
 
 - macOS 被控端关闭正在采集的虚拟屏后，普通会话会优先切回可用的物理屏并继续推流。感谢 Leonhart999 提供问题分析与修复方案。[#158](https://github.com/Peteroooooooo/remote-control/pull/158)
+- Android 播放远程音频时采用系统的启播缓冲策略，切换蓝牙耳机和扬声器时会重建音轨并刷新采样率。感谢 Leonhart999 提供问题分析与修复方案。[#175](https://github.com/Peteroooooooo/remote-control/pull/175)
 
 ## v1.5.0
 - 新增 HarmonyOS NEXT 客户端（`arm64-v8a` 首发，提供未签名 Release HAP）：对齐移动端核心体验，内置 EasyTier 联机插件与自动化构建/发布 CI 流水线
