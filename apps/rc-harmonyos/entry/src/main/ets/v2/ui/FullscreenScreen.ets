@@ -3672,6 +3672,8 @@ export struct FullscreenScreen {
         hostLinux: this.store.hostLinux,
         touchMode: this.store.touchMode,
         nativeMultiTouch: this.store.nativeMultiTouch,
+        scrollSpeedPct: this.store.scrollSpeedPct,
+        trackpadSensitivityPct: this.store.trackpadSensitivityPct,
         hostSupportsMultiTouch: this.store.hostSupportsMultiTouch,
         hasOwnRelay: this.store.ownRelayCount > 0,
         edgeAutoHide: this.edgeAutoHide,
@@ -3789,6 +3791,12 @@ export struct FullscreenScreen {
         },
         onSetNativeMultiTouch: (enabled: boolean): void => {
           this.store.setNativeMultiTouch(enabled);
+        },
+        onSetScrollSpeedPct: (pct: number): void => {
+          this.store.setScrollSpeedPct(pct);
+        },
+        onSetTrackpadSensitivityPct: (pct: number): void => {
+          this.store.setTrackpadSensitivityPct(pct);
         },
         onSetEdgeAutoHide: (enabled: boolean): void => {
           this.edgeAutoHide = enabled;

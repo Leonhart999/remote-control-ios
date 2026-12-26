@@ -1642,6 +1642,8 @@ class RcViewModel : ViewModel(), NativeCallback {
         if (!result.getBoolean("ok")) showToast(result.getString("error"))
     }
     fun setNativeMultiTouch(enabled: Boolean) = setMobilePref("native_multi_touch", enabled)
+    fun setScrollSpeedPct(pct: Int) = setMobilePref("scroll_speed_pct", pct)
+    fun setTrackpadSensitivityPct(pct: Int) = setMobilePref("trackpad_sensitivity_pct", pct)
     fun setClipboardSyncEnabled(enabled: Boolean) = setMobilePref("clipboard_sync_enabled", enabled)
     fun setTouchMode(mode: TouchMode) = setMobilePref("touch_mode", mode.prefValue)
     fun setFullscreenOrientation(pref: FullscreenOrientation) = setMobilePref("fullscreen_orientation", pref.prefValue)
@@ -2244,7 +2246,10 @@ class RcViewModel : ViewModel(), NativeCallback {
         val sync = p.getBoolean("clipboard_sync_enabled")
         _ui.update { it.copy(touchMode = TouchMode.fromPref(p.getString("touch_mode")),
             fullscreenOrientation = FullscreenOrientation.fromPref(p.getString("fullscreen_orientation")),
-            nativeMultiTouch = p.getBoolean("native_multi_touch"), clipboardSyncEnabled = sync,
+            nativeMultiTouch = p.getBoolean("native_multi_touch"),
+            scrollSpeedPct = p.getInt("scroll_speed_pct"),
+            trackpadSensitivityPct = p.getInt("trackpad_sensitivity_pct"),
+            clipboardSyncEnabled = sync,
             quality = it.quality.copy(showStatsHud = p.getBoolean("show_stats_hud"))) }
         mainHandler.post { clipboardSync?.enabled(_ui.value.clipboardSyncEnabled) }
     }

@@ -58,7 +58,7 @@ pub enum NativeScalar { Flag(bool), Number(i64), Touch(TouchMode), Orientation(S
 #[serde(rename_all = "snake_case")]
 pub enum GlobalPref {
     TouchMode(TouchMode), FullscreenOrientation(ScreenOrientation), NativeMultiTouch(bool),
-    ClipboardSyncEnabled(bool), ShowStatsHud(bool),
+    ClipboardSyncEnabled(bool), ShowStatsHud(bool), ScrollSpeedPct(u16), TrackpadSensitivityPct(u16),
 }
 
 #[derive(Deserialize)]
@@ -103,6 +103,8 @@ impl PrefsCommand {
                 GlobalPref::NativeMultiTouch(v) => p.native_multi_touch = v,
                 GlobalPref::ClipboardSyncEnabled(v) => p.clipboard_sync_enabled = v,
                 GlobalPref::ShowStatsHud(v) => p.show_stats_hud = v,
+                GlobalPref::ScrollSpeedPct(v) => p.scroll_speed_pct = MobilePrefs::normalize_scroll_speed_pct(v),
+                GlobalPref::TrackpadSensitivityPct(v) => p.trackpad_sensitivity_pct = MobilePrefs::normalize_trackpad_sensitivity_pct(v),
             },
             SetMobileStream { peer: Some(id), overrides } => match overrides {
                 Some(v) => { p.device_streams.insert(id, v); }

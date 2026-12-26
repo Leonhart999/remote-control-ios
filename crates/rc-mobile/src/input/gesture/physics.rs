@@ -4,6 +4,13 @@ use std::{
     ops::{Add, Mul, Sub},
 };
 
+/// Two-finger scroll baseline curve (at 100% / 1.0x) in WHEEL_DELTA units (120 = 1 notch).
+const SCROLL_GAIN_MIN: f32 = 1.6;
+const SCROLL_GAIN_SPAN: f32 = 2.6;
+const SCROLL_FLING_MAX: f32 = 1500.;
+const SCROLL_FLING_MIN: f32 = 85.;
+const SCROLL_FLING_STOP: f32 = 22.;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Point {
@@ -71,27 +78,13 @@ impl View {
     pub(super) fn norm(self, p: Point) -> Point {
         self.raw_norm(p).unit()
     }
-    pub(super) fn track(self, d: Point, ms: u64) -> Point {
-        let speed = d.len() / (ms.max(1) as f32);
-        let gain = if speed < 0.16 {
-            0.45 + speed * (0.35 / 0.16)
-        } else if speed < 0.55 {
-            0.80 + (speed - 0.16) * (0.65 / 0.39)
-        } else {
-            (1.45 + (speed - 0.55) * 1.15).min(2.45)
-        };
-        let step = 1.15
-            * gain
-            * if self.precision_hover && speed < 0.28 {
-                0.78
-            } else {
-                1.
-            };
+    pub(super) fn track(self, d: Point, cursor_scale: f32) -> Point {
+        let step = 1.15 * cursor_scale;
         (self.cursor + Point::new(d.x / self.video.x, d.y / self.video.y) * (step / self.zoom))
             .unit()
     }
-    pub(super) fn move_trackpad(self, d: Point, ms: u64, emit: &mut Emit<'_>) {
-        let at = self.track(d, ms);
+    pub(super) fn move_trackpad(self, d: Point, cursor_scale: f32, emit: &mut Emit<'_>) {
+        let at = self.track(d, cursor_scale);
         if self.zoom > 1.02 {
             let pos = self.size * 0.5
                 + self.pan
@@ -213,10 +206,10 @@ pub(super) struct Wheel {
     carry: f32,
 }
 impl Wheel {
-    fn send(&mut self, delta: f32, emit: &mut Emit<'_>) -> u32 {
+    fn send(&mut self, delta: f32, threshold: f32, emit: &mut Emit<'_>) {
         self.carry += delta;
-        if self.carry.abs() < 12. {
-            return 0;
+        if self.carry.abs() < threshold {
+            return;
         }
         let units = self.carry as i32;
         self.carry -= units as f32;
@@ -224,72 +217,114 @@ impl Wheel {
             horizontal: self.horizontal,
             units,
         });
-        units.unsigned_abs()
     }
 }
-#[derive(Debug, Default)]
-pub(super) struct Scroll {
-    wheel: Wheel,
-    cross: f32,
-    speed: f32,
-    last: Option<u64>,
-    pub emitted: u32,
+#[derive(Debug)]
+enum Axes {
+    Locked { wheel: Wheel, cross: f32, speed: f32 },
+    Both { wheels: [Wheel; 2], velocity: Point },
 }
+#[derive(Debug)]
+pub(super) struct Scroll {
+    axes: Axes,
+    last: Option<u64>,
+    pub volume: f32,
+}
+
+fn scroll_gain(speed: f32) -> f32 {
+    let t = ((speed - 120.) / 1080.).clamp(0., 1.);
+    SCROLL_GAIN_MIN + SCROLL_GAIN_SPAN * t * t * (3. - 2. * t)
+}
+
+fn send_both(wheels: &mut [Wheel; 2], delta: Point, emit: &mut Emit<'_>) {
+    wheels[0].send(delta.y, 3., emit);
+    wheels[1].send(delta.x, 3., emit);
+}
+
 impl Scroll {
+    pub fn new(dual_axis: bool) -> Self {
+        let axes = if dual_axis {
+            Axes::Both {
+                wheels: [Wheel::default(), Wheel { horizontal: true, carry: 0. }],
+                velocity: Point::default(),
+            }
+        } else {
+            Axes::Locked { wheel: Wheel::default(), cross: 0., speed: 0. }
+        };
+        Self { axes, last: None, volume: 0. }
+    }
     pub fn lock(&mut self, d: Point) {
-        self.wheel.horizontal = d.x.abs() > 1.2 * d.y.abs();
+        if let Axes::Locked { wheel, .. } = &mut self.axes {
+            wheel.horizontal = d.x.abs() > 1.2 * d.y.abs();
+        }
     }
     pub fn rebase(&mut self) {
-        let horizontal = self.wheel.horizontal;
-        let emitted = self.emitted;
-        *self = Self::default();
-        self.wheel.horizontal = horizontal;
-        self.emitted = emitted;
-    }
-    pub fn feed(&mut self, d: Point, velocity: Point, ms: u64, emit: &mut Emit<'_>) {
-        let (along, cross) = if self.wheel.horizontal {
-            (d.x, d.y)
-        } else {
-            (d.y, d.x)
-        };
-        if cross.abs() > 2. * along.abs() {
-            self.cross = if cross * self.cross < 0. {
-                cross
-            } else {
-                self.cross + cross
-            };
-            if self.cross.abs() >= 28. {
-                self.wheel.horizontal = !self.wheel.horizontal;
-                self.rebase();
+        match &mut self.axes {
+            Axes::Locked { wheel, cross, speed } => {
+                wheel.carry = 0.;
+                *cross = 0.;
+                *speed = 0.;
             }
-        } else if along != 0. {
-            self.cross = 0.;
+            Axes::Both { wheels, velocity } => {
+                for w in wheels { w.carry = 0.; }
+                *velocity = Point::default();
+            }
         }
-        let (delta, rate) = if self.wheel.horizontal {
-            (-d.x, -velocity.x)
-        } else {
-            (d.y, velocity.y)
-        };
-        if delta == 0. {
-            return;
-        }
-        let t = ((rate.abs() - 120.) / 1080.).clamp(0., 1.);
-        let gain = 3. + 6. * t * t * (3. - 2. * t);
-        self.speed = rate * gain;
-        self.last = Some(ms);
-        self.emitted = self
-            .emitted
-            .saturating_add(self.wheel.send(delta * gain, emit));
+        self.last = None;
     }
-    pub fn fling(&self, ms: u64) -> Option<Fling> {
+    pub fn feed(&mut self, d: Point, velocity: Point, ms: u64, scale: f32, emit: &mut Emit<'_>) {
+        match &mut self.axes {
+            Axes::Both { wheels, velocity: vel } => {
+                let gain = scroll_gain(velocity.len());
+                let base = Point::new(-d.x, d.y) * gain;
+                self.volume += base.len();
+                *vel = Point::new(-velocity.x, velocity.y) * gain;
+                send_both(wheels, base * scale, emit);
+            }
+            Axes::Locked { wheel, cross, speed } => {
+                let (along, across) = if wheel.horizontal { (d.x, d.y) } else { (d.y, d.x) };
+                if across.abs() > 2. * along.abs() {
+                    *cross = if across * *cross < 0. { across } else { *cross + across };
+                    if cross.abs() >= 28. {
+                        wheel.horizontal = !wheel.horizontal;
+                        wheel.carry = 0.;
+                        *cross = 0.;
+                    }
+                } else if along != 0. {
+                    *cross = 0.;
+                }
+                let (delta, rate) = if wheel.horizontal { (-d.x, -velocity.x) } else { (d.y, velocity.y) };
+                if delta == 0. { return; }
+                let gain = scroll_gain(rate.abs());
+                let base = delta * gain;
+                self.volume += base.abs();
+                *speed = rate * gain;
+                wheel.send(base * scale, 12., emit);
+            }
+        }
+        self.last = Some(ms);
+    }
+    pub fn fling(&self, ms: u64, scale: f32) -> Option<Fling> {
         let idle = ms - self.last?;
-        let speed = self.speed.clamp(-2600., 2600.) * ((120. - idle as f32) / 75.).clamp(0., 1.);
-        (speed.abs() >= 160.).then_some(Fling::Wheel(self.wheel, speed))
+        let fade = ((120. - idle as f32) / 75.).clamp(0., 1.);
+        match self.axes {
+            Axes::Locked { wheel, speed, .. } => {
+                let speed = speed.clamp(-SCROLL_FLING_MAX, SCROLL_FLING_MAX) * fade;
+                (speed.abs() >= SCROLL_FLING_MIN).then_some(Fling::Wheel(wheel, speed, scale))
+            }
+            Axes::Both { wheels, velocity } => {
+                let speed = velocity.len();
+                if speed.min(SCROLL_FLING_MAX) * fade < SCROLL_FLING_MIN { return None; }
+                let vel = velocity * (speed.min(SCROLL_FLING_MAX) / speed * fade);
+                Some(Fling::Wheel2D { wheels, vel, scale })
+            }
+        }
     }
 }
 #[derive(Debug)]
 pub(super) enum Fling {
-    Wheel(Wheel, f32),
+    Wheel(Wheel, f32, f32),
+    Wheel2D { wheels: [Wheel; 2], vel: Point, scale: f32 },
     Pan(Point),
 }
 impl Fling {
@@ -300,10 +335,15 @@ impl Fling {
         let decay = (-8. * ms.min(50) as f32 / 1000.).exp();
         let distance = (1. - decay) / 8.;
         match self {
-            Self::Wheel(w, v) => {
-                w.send(*v * distance, emit);
+            Self::Wheel(w, v, scale) => {
+                w.send(*v * distance * *scale, 12., emit);
                 *v *= decay;
-                v.abs() >= 40.
+                v.abs() >= SCROLL_FLING_STOP
+            }
+            Self::Wheel2D { wheels, vel, scale } => {
+                send_both(wheels, *vel * (distance * *scale), emit);
+                *vel = *vel * decay;
+                vel.len() >= SCROLL_FLING_STOP
             }
             Self::Pan(v) => {
                 let moved = view.pan_by(*v * distance, emit).is_some();

@@ -1105,6 +1105,11 @@ impl Engine {
 
     pub(crate) fn prefs_store(&self) -> std::sync::MutexGuard<'_, Store> { self.inner.store.lock().unwrap() }
 
+    pub fn input_scales(&self) -> (f32, f32) {
+        self.prefs_store().data.mobile_prefs.as_ref()
+            .map_or((1., 1.), |p| (p.scroll_scale(), p.trackpad_sensitivity()))
+    }
+
     pub fn app_state(&self) -> std::sync::MutexGuard<'_, crate::state::app_state::AppState> {
         self.inner.app_state.lock().unwrap()
     }
@@ -1795,6 +1800,10 @@ impl Engine {
 
     pub fn send_session_mouse_button(&self, token: u64, button: u8, down: bool) -> bool {
         self.with_input_session(token, |s| s.send_input(Msg::MouseButton { button, down }))
+    }
+
+    pub fn send_session_magnify(&self, token: u64, phase: u8, delta: i16) -> bool {
+        self.with_input_session(token, |s| s.send_input(Msg::Magnify { phase, delta }))
     }
 
     pub fn send_session_wheel(&self, token: u64, delta: i16, horizontal: bool) -> bool {

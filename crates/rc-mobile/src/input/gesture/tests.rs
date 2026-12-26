@@ -266,66 +266,57 @@ fn second_down_at_boundary_drag_and_double_click_are_mutually_exclusive() {
     assert!(h.a.is_empty());
 }
 #[test]
-fn pad_long_hold_is_right_click_but_motion_instead_moves_cursor() {
+fn trackpad_long_stationary_rest_over_260ms_does_not_click_or_right_click() {
     let a = finger(1, 100., 100.);
+    for duration in [260, 261, 380, 900] {
+        let mut h = Surface::new(Mode::Trackpad);
+        h.frame(0, &[a], &[]);
+        assert_eq!(h.g.pending_hold(), None);
+        assert_eq!(h.g.next_deadline(), None);
+        h.tick(duration);
+        assert!(h.a.is_empty());
+        h.frame(duration, &[], &[a]);
+        assert!(h.a.is_empty());
+        h.tick(duration + 180);
+        if duration == 260 { h.assert_click(Click::ConfirmedTap, h.v.cursor); }
+        else { assert!(h.a.is_empty()); }
+    }
     let mut h = Surface::new(Mode::Trackpad);
     h.frame(0, &[a], &[]);
-    h.tick(379);
-    assert!(h.a.is_empty());
-    h.tick(380);
-    assert_eq!(h.a, [Action::Hold(Some(a.pos))]);
-    h.frame(390, &[], &[a]);
-    assert_eq!(
-        h.a,
-        [
-            Action::Hold(None),
-            Action::Click {
-                kind: Click::LongPressRight,
-                at: h.v.cursor
-            }
-        ]
-    );
-    h.frame(500, &[a], &[]);
-    h.tick(880);
     h.frame(890, &[finger(1, 116., 100.)], &[]);
-    assert!(matches!(h.a[..], [Action::Hold(None), Action::Cursor(_)]));
+    assert!(matches!(h.a[..], [Action::Cursor(_)]));
     assert!(h.v.cursor.x > 0.5);
     h.frame(910, &[], &[a]);
     assert!(h.a.is_empty());
 }
 #[test]
-fn vento_knots_precision_damping_cap_and_zoom_normalization() {
+fn trackpad_movement_is_linear_across_distances_hover_and_zoom() {
     let v = view();
-    let gain = |spd: f32, hover| {
+    let gain = |dx: f32, hover, scale| {
         let view = View {
+            video: pt(2000., 1500.), // Keep travel inside the canvas at 250%.
             precision_hover: hover,
             ..v
         };
-        (view.track(pt(spd * 100., 0.), 100).x - view.cursor.x) * view.video.x / (spd * 100. * 1.15)
+        (view.track(pt(dx, 0.), scale).x - view.cursor.x) * view.video.x / (dx * 1.15)
     };
-    for (speed, expected) in [(0.08, 0.625), (0.16, 0.80), (0.55, 1.45), (2., 2.45)] {
-        // Avoid normalized cursor saturation while probing the top of the curve.
-        let view = View {
-            video: pt(2000., 1500.),
-            ..v
-        };
-        let dx = speed * 100.;
-        let measured = (view.track(pt(dx, 0.), 100).x - view.cursor.x) * 2000. / (dx * 1.15);
-        assert!((measured - expected).abs() < 0.0001);
+    for dx in [8., 16., 55., 200.] {
+        for scale in [0.25, 1., 2.5] {
+            assert_eq!(gain(dx, true, scale), gain(dx, false, scale));
+            assert!((gain(dx, false, scale) - scale).abs() < 0.0001);
+        }
     }
-    assert!((gain(0.16, true) / gain(0.16, false) - 0.78).abs() < 0.0001);
-    assert_eq!(gain(0.28, true), gain(0.28, false));
     assert_eq!(
         View {
             cursor: pt(0.99, 0.01),
             ..v
         }
-        .track(pt(200., -200.), 1),
+        .track(pt(200., -200.), 1.),
         pt(1., 0.)
     );
     let z = View { zoom: 2., ..v };
     assert!(
-        ((z.track(pt(10., 0.), 16).x - 0.5) * 2. - (v.track(pt(10., 0.), 16).x - 0.5)).abs()
+        ((z.track(pt(10., 0.), 1.).x - 0.5) * 2. - (v.track(pt(10., 0.), 1.).x - 0.5)).abs()
             < 0.00001
     );
 }
@@ -447,14 +438,18 @@ fn only_early_low_volume_scrolling_can_reconsider_without_a_zoom_jump() {
             &[],
         );
         assert_eq!(h.v.zoom, 1.);
+        assert_eq!(h.a.contains(&mag(MagnifyPhase::Began, 0)), pinch);
+        assert!(!h.a.iter().any(|a| matches!(a, Action::Magnify { phase: MagnifyPhase::Changed, .. })));
         h.frame(
             116 + window,
             &[finger(1, 60., 100.), finger(2, 210., 100.)],
             &[],
         );
-        assert_eq!(h.v.zoom > 1., pinch);
+        assert_eq!(h.a.contains(&mag(MagnifyPhase::Changed, 2500)), pinch);
+        assert_eq!(h.v.zoom, 1.);
         h.frame(126 + window, &[], &[]);
-        assert_eq!(h.a.contains(&Action::PinchEnded), pinch);
+        assert_eq!(h.a.contains(&mag(MagnifyPhase::Ended, 0)), pinch);
+        assert!(!h.a.contains(&Action::PinchEnded));
     }
 }
 #[test]
@@ -466,9 +461,13 @@ fn thumb_anchored_pinch_then_single_handoff_is_direct_only_and_consumes_dead_zon
         h.frame(16, &[p[0], finger(2, 191., 100.)], &[]);
         assert!(h.a.is_empty());
         h.frame(32, &[finger(2, 194., 100.), p[0]], &[]);
-        assert!(h.v.zoom > 1.);
+        if mode == Mode::Trackpad {
+            assert_eq!(h.a, [mag(MagnifyPhase::Began, 0), mag(MagnifyPhase::Changed, 270)]);
+            assert_eq!(h.v.zoom, 1.);
+        } else { assert!(h.v.zoom > 1.); }
         let z = h.v.zoom;
         h.frame(40, &[p[0]], &[finger(2, 194., 100.)]);
+        if mode == Mode::Trackpad { assert_eq!(h.a, [mag(MagnifyPhase::Ended, 0)]); }
         h.frame(50, &[finger(1, 92., 100.)], &[]);
         assert!(h.a.is_empty());
         h.frame(60, &[finger(1, 88., 100.)], &[]);
@@ -479,9 +478,10 @@ fn thumb_anchored_pinch_then_single_handoff_is_direct_only_and_consumes_dead_zon
         h.frame(70, &[finger(1, 88., 100.), finger(2, 200., 100.)], &[]);
         assert!(h.a.is_empty());
         h.frame(80, &[finger(1, 84., 100.), finger(2, 204., 100.)], &[]);
-        assert!(h.v.zoom > z);
+        assert_eq!(h.v.zoom > z, mode == Mode::Direct);
         h.frame(90, &[], &[]);
-        assert_eq!(h.a, [Action::PinchEnded]);
+        if mode == Mode::Direct { assert_eq!(h.a, [Action::PinchEnded]); }
+        else { assert!(h.a.is_empty()); }
     }
 }
 #[test]
@@ -577,25 +577,25 @@ fn pinch_keeps_the_same_image_point_when_the_ime_lift_changes() {
 
 #[test]
 fn fractional_wheel_carry_is_shared_with_real_time_inertia() {
-    let mut fast = physics::Scroll::default();
+    let mut fast = physics::Scroll::new(false);
     let mut units = vec![];
     fast.lock(pt(0., 10.));
     // First fractional motion does not reach 12 wheel units; fling alone would not either.
-    fast.feed(pt(0., 3.), pt(0., 160.), 10, &mut |a| units.push(a));
+    fast.feed(pt(0., 6.), pt(0., 160.), 10, 1., &mut |a| units.push(a));
     assert!(units.is_empty());
-    let velocity = |idle: u64| match fast.fling(10 + idle) {
-        Some(physics::Fling::Wheel(_, speed)) => speed,
+    let velocity = |idle: u64| match fast.fling(10 + idle, 1.) {
+        Some(physics::Fling::Wheel(_, speed, _)) => speed,
         _ => 0.,
     };
     assert_eq!(velocity(45), velocity(10));
     assert!((velocity(90) - 0.4 * velocity(10)).abs() < 1e-4);
     assert_eq!(velocity(120), 0.);
-    let mut fling = fast.fling(20).expect("recent 160dp/s scroll");
+    let mut fling = fast.fling(20, 1.).expect("recent 160dp/s scroll");
     assert!(fling.step(16, view(), &mut |a| units.push(a)));
     assert!(matches!(
         units[..],
         [Action::Wheel {
-            units: 16,
+            units: 13,
             horizontal: false
         }]
     ));
@@ -604,7 +604,60 @@ fn fractional_wheel_carry_is_shared_with_real_time_inertia() {
             return;
         }
     }
-    panic!("wheel never decayed below 40 units/s");
+    panic!("wheel never decayed below stop threshold");
+}
+
+#[test]
+fn scroll_scale_scales_wheel_and_fling_without_breaking_pinch_reconsider() {
+    let measure = |scale: f32| {
+        let mut h = Surface::new(Mode::Trackpad);
+        h.g.set_scroll_scale(scale);
+        let p = pair(100.);
+        h.frame(0, &p, &[]);
+        h.frame(20, &[finger(1, 80., 140.), finger(2, 180., 140.)], &[]);
+        let mut total: i32 = h
+            .a
+            .iter()
+            .filter_map(|a| match a {
+                Action::Wheel { units, horizontal: false } => Some(*units),
+                _ => None,
+            })
+            .sum();
+        h.frame(30, &[], &[]);
+        for t in 1..=30 {
+            h.tick(30 + t * 16);
+            total += h
+                .a
+                .iter()
+                .filter_map(|a| match a {
+                    Action::Wheel { units, horizontal: false } => Some(*units),
+                    _ => None,
+                })
+                .sum::<i32>();
+        }
+        total
+    };
+    let slow = measure(0.4);
+    let normal = measure(1.0);
+    let fast = measure(2.0);
+    assert!(slow > 0 && slow < normal && normal < fast);
+    assert!((slow as f32 / normal as f32 - 0.4).abs() < 0.15);
+    assert!((fast as f32 / normal as f32 - 2.0).abs() < 0.15);
+
+    // Pinch reconsideration stays invariant at extreme scales.
+    for scale in [0.4, 2.0] {
+        for (dx, expect_pinch) in [(8., true), (60., false)] {
+            let mut h = Surface::new(Mode::Trackpad);
+            h.g.set_scroll_scale(scale);
+            let p = pair(100.);
+            h.frame(0, &p, &[]);
+            h.frame(100, &[finger(1, 80. + dx, 100.), finger(2, 180. + dx, 100.)], &[]);
+            h.frame(130, &[finger(2, 196., 100.), finger(1, 76., 100.)], &[]);
+            h.frame(146, &[finger(1, 60., 100.), finger(2, 210., 100.)], &[]);
+            assert_eq!(h.a.contains(&mag(MagnifyPhase::Changed, 2500)), expect_pinch, "scale={scale} dx={dx}");
+            assert_eq!(h.v.zoom, 1.);
+        }
+    }
 }
 #[test]
 fn zoomed_trackpad_pans_the_viewport_to_keep_the_accelerated_cursor_visible() {
@@ -678,8 +731,12 @@ fn uneven_parallel_swipe_scrolls_but_anchored_pinch_requires_consecutive_evidenc
             assert!(h.a.is_empty());
         }
         h.frame(140, &[a, b(73.)], &[]);
-        assert!(matches!(h.a[..], [Action::Viewport { .. }]));
-        assert!((h.v.zoom - 73. / 72.).abs() < 1e-6);
+        if mode == Mode::Direct {
+            assert!(matches!(h.a[..], [Action::Viewport { .. }]));
+            assert!((h.v.zoom - 73. / 72.).abs() < 1e-6);
+        } else {
+            assert_eq!(h.a, [mag(MagnifyPhase::Began, 0), mag(MagnifyPhase::Changed, 139)]);
+        }
     }
 }
 
@@ -719,16 +776,19 @@ fn interrupted_pinch_releases_exactly_once_on_lift_or_cancel() {
             let wide = finger(2, 210., 100.);
             h.frame(0, &[a, b], &[]);
             h.frame(20, &[a, wide], &[]);
-            assert!(matches!(h.a[..], [Action::Viewport { .. }]));
+            if mode == Mode::Direct { assert!(matches!(h.a[..], [Action::Viewport { .. }])); }
+            else { assert_eq!(h.a, [mag(MagnifyPhase::Began, 0), mag(MagnifyPhase::Changed, 3000)]); }
             let chord = [a, wide, finger(3, 200., 140.)];
             h.frame(30, &chord, &[]);
-            assert!(h.a.is_empty());
+            if mode == Mode::Trackpad { assert_eq!(h.a, [mag(MagnifyPhase::Cancelled, 0)]); }
+            else { assert!(h.a.is_empty()); }
             if cancel {
                 h.cancel();
             } else {
                 h.frame(40, &[], &chord);
             }
-            assert_eq!(h.a, [Action::PinchEnded]);
+            if mode == Mode::Direct { assert_eq!(h.a, [Action::PinchEnded]); }
+            else { assert!(h.a.is_empty()); }
             h.cancel();
             assert!(h.a.is_empty());
         }
@@ -754,11 +814,174 @@ fn lifting_or_replacing_a_drag_finger_releases_left_without_clicking() {
             assert!(matches!(h.a.last(), Some(Action::Cursor(_))));
             let other = [Contact { id: 9, ..moved }];
             h.frame(330, if replacement { &other } else { &[] }, &[moved]);
-            assert_eq!(h.a, [Action::LeftUp]);
+            let deferred = mode == Mode::Trackpad && !replacement;
+            if deferred { assert!(h.a.is_empty()); } else { assert_eq!(h.a, [Action::LeftUp]); }
             h.frame(340, &[], &[]);
             assert!(h.a.is_empty());
             h.tick(800);
-            assert!(h.a.is_empty());
+            if deferred { assert_eq!(h.a, [Action::LeftUp]); } else { assert!(h.a.is_empty()); }
         }
     }
+}
+
+fn mag(phase: MagnifyPhase, delta: i16) -> Action { Action::Magnify { phase, delta } }
+
+#[test]
+fn trackpad_pinch_emits_balanced_magnify_began_changed_ended_and_cancelled() {
+    use MagnifyPhase::*;
+    let [a, b] = pair(100.);
+    let wide = finger(2, 210., 100.);
+    let other = finger(9, 220., 100.);
+    for contacts in [vec![], vec![a], vec![other], vec![a, other], vec![a, wide, other],
+                     vec![a, wide, other, finger(4, 20., 10.), finger(5, 30., 10.)]] {
+        let mut h = Surface::new(Mode::Trackpad);
+        h.frame(0, &[a, b], &[]);
+        h.frame(10, &[wide, a], &[]);
+        assert_eq!(h.a, [mag(Began, 0), mag(Changed, 3000)]);
+        h.frame(20, &[a, b], &[]);
+        assert_eq!(h.a, [mag(Changed, -2308)]);
+        h.frame(30, &contacts, &[]);
+        assert_eq!(h.a, [mag(if contacts.is_empty() || contacts == [a] { Ended } else { Cancelled }, 0)]);
+        h.cancel();
+        assert!(h.a.is_empty());
+        assert_eq!(h.v.zoom, 1.);
+    }
+    let mut h = Surface::new(Mode::Trackpad);
+    h.frame(0, &[a,b], &[]);
+    h.frame(10, &[a,wide], &[]);
+    h.cancel();
+    assert_eq!(h.a, [mag(Cancelled, 0)]);
+    h.cancel();
+    assert!(h.a.is_empty());
+}
+
+#[test]
+fn trackpad_drag_lock_resumes_within_350ms_and_releases_on_timeout_tap_brake_cancel() {
+    let a = finger(3, 60., 60.);
+    let b = finger(3, 80., 60.);
+    for end in ["timeout", "resume", "tap", "brake", "cancel", "multi", "pen", "late"] {
+        let mut h = Surface::new(Mode::Trackpad);
+        h.frame(0, &[a], &[]);
+        h.frame(5, &[], &[a]);
+        h.frame(10, &[a], &[]);
+        assert_eq!(h.a, [Action::LeftDown(h.v.cursor)]);
+        h.frame(15, &[b], &[]);
+        h.frame(20, &[], &[b]);
+        assert!(h.a.is_empty());
+        assert_eq!(h.g.next_deadline(), Some(370));
+        h.tick(369);
+        assert!(h.a.is_empty());
+        match end {
+            "timeout" => h.tick(370),
+            "brake" => h.g.brake(&mut |a| h.a.push(a)),
+            "cancel" => h.cancel(),
+            "multi" => h.frame(369, &[a, finger(4, 90., 60.)], &[]),
+            "pen" => {
+                h.pen(Pen { id: 2, phase: PenPhase::Down, at: ZERO, pressure: 1., tilt_x: 0, tilt_y: 0, flags: 0 });
+                assert!(matches!(h.a.pop(), Some(Action::Pen(_))));
+            }
+            "late" => h.frame(370, &[a], &[]),
+            _ => {
+                h.frame(369, &[a], &[]);
+                assert!(h.a.is_empty());
+                if end == "resume" {
+                    h.frame(380, &[b], &[]);
+                    assert!(matches!(h.a[..], [Action::Cursor(_)]));
+                    h.frame(385, &[], &[b]);
+                    assert!(h.a.is_empty());
+                    assert_eq!(h.g.next_deadline(), Some(735));
+                    h.tick(735);
+                } else { h.frame(382, &[], &[a]); }
+            }
+        }
+        assert_eq!(h.a, [Action::LeftUp], "{end}");
+        h.tick(900);
+        assert!(h.a.is_empty(), "{end}");
+        if end == "pen" {
+            h.pen(Pen { id: 2, phase: PenPhase::Up, at: ZERO, pressure: 0., tilt_x: 0, tilt_y: 0, flags: 0 });
+            assert!(matches!(h.a[..], [Action::Pen(_)]));
+            h.frame(910, &[a], &[]);
+            h.frame(920, &[b], &[]);
+            assert!(matches!(h.a[..], [Action::Cursor(_)]), "next touch after pen must not be ignored");
+        }
+    }
+}
+
+#[test]
+fn trackpad_non_repeat_down_flushes_pending_tap_before_cursor_move() {
+    let mut h = Surface::new(Mode::Trackpad);
+    let a = finger(1, 80., 80.);
+    h.frame(0, &[a], &[]);
+    h.frame(10, &[], &[a]);
+    h.frame(20, &[finger(2, 180., 80.)], &[]);
+    h.assert_click(Click::ConfirmedTap, h.v.cursor);
+    h.frame(30, &[finger(2, 195., 80.)], &[]);
+    assert!(matches!(h.a[..], [Action::Cursor(_)]));
+}
+
+#[test]
+fn trackpad_3f_and_4f_swipes_emit_shortcuts_while_stationary_taps_toggle_keyboard() {
+    use SwipeShortcut::*;
+    for (n, dx, dy, action) in [(3,0.,-32.,Some(TaskView)), (3,0.,32.,Some(ShowDesktop)),
+            (3,32.,0.,Some(SwitchAppNext)), (3,-32.,0.,Some(SwitchAppPrev)),
+            (4,-32.,0.,Some(DesktopNext)), (4,32.,0.,Some(DesktopPrev)), (4,0.,32.,None)] {
+        let origin: Vec<_> = (0..n).map(|id| finger(id, 60.+20.*id as f32, 100.)).collect();
+        let shifted = |x,y| origin.iter().rev().map(|q| Contact { pos: q.pos + pt(x,y), ..*q }).collect::<Vec<_>>();
+        let mut h = Surface::new(Mode::Trackpad);
+        h.frame(0, &origin, &[]);
+        h.frame(20, &shifted(dx*0.5,dy*0.5), &[]);
+        assert!(h.a.is_empty());
+        h.frame(40, &shifted(dx,dy), &[]);
+        assert_eq!(h.a, action.map(Action::Shortcut).into_iter().collect::<Vec<_>>());
+        h.frame(50, &shifted(dx*2.,dy*2.), &[]);
+        assert!(h.a.is_empty());
+        h.frame(60, &[], &origin);
+        assert!(h.a.is_empty());
+        h.frame(80, &origin, &[]);
+        h.frame(100, &[], &origin);
+        assert_eq!(h.a, [Action::ToggleKeyboard]);
+    }
+    for (dx, dy, last_dx) in [(40., 36., 40.), (80., 0., 1.)] {
+        let origin = [finger(0,60.,100.), finger(1,90.,100.), finger(2,120.,100.)];
+        let moved = origin.map(|q| Contact { pos:q.pos + pt(if q.id == 2 { last_dx } else { dx },dy), ..q });
+        let mut h = Surface::new(Mode::Trackpad);
+        h.frame(0, &origin, &[]);
+        h.frame(20, &moved, &[]);
+        assert!(h.a.is_empty());
+        h.frame(30, &[], &moved);
+        assert!(h.a.is_empty());
+    }
+}
+
+#[test]
+fn trackpad_dual_axis_scroll_and_2d_fling_emit_at_carry_3() {
+    let mut scroll = physics::Scroll::new(true);
+    let mut out = Vec::new();
+    scroll.feed(pt(1.,1.), pt(50.,50.), 20, 1., &mut |a| out.push(a));
+    assert!(out.is_empty());
+    scroll.feed(pt(1.,1.), pt(50.,50.), 40, 1., &mut |a| out.push(a));
+    assert_eq!(out, [Action::Wheel { units: 3, horizontal: false }, Action::Wheel { units: -3, horizontal: true }]);
+    out.clear();
+    let mut fling = scroll.fling(40, 1.).unwrap();
+    for _ in 0..4 { fling.step(16, view(), &mut |a| out.push(a)); }
+    assert!(matches!(&out[..], [Action::Wheel { units: 3, horizontal: false },
+                                  Action::Wheel { units: -3, horizontal: true }]));
+    assert!(scroll.fling(160, 1.).is_none());
+    // Fast diagonal flings cap the vector, not each axis; idle fade preserves direction.
+    scroll.feed(pt(1.,1.), pt(3000.,4000.), 200, 1., &mut |_| {});
+    for (idle, speed) in [(0,1500.), (90,600.)] {
+        let Some(physics::Fling::Wheel2D { vel, .. }) = scroll.fling(200 + idle, 1.) else { panic!("missing fling") };
+        assert!((vel - pt(-0.6 * speed, 0.8 * speed)).len() < 0.001);
+    }
+    let mut h = Surface::new(Mode::Trackpad);
+    let p = pair(100.);
+    let q = p.map(|c| Contact { pos: c.pos + pt(25.,20.), ..c });
+    h.frame(0, &p, &[]);
+    h.frame(16, &q, &[]);
+    let both = |a: &[Action]| matches!(a, [Action::Wheel { units: 1.., horizontal: false },
+                                           Action::Wheel { units: ..=-1, horizontal: true }]);
+    assert!(both(&h.a));
+    h.frame(24, &[], &q);
+    h.tick(40);
+    assert!(both(&h.a));
 }

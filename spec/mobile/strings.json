@@ -1170,6 +1170,14 @@
     "zh": "右下角单手滚动轮盘",
     "en": "Bottom-right one-handed scroll wheel"
   },
+  "feedback.fbScrollSpeedTitle": {
+    "zh": "双指滚动速度",
+    "en": "Two-Finger Scroll Speed"
+  },
+  "feedback.fbTrackpadSensitivityTitle": {
+    "zh": "触控板指针灵敏度",
+    "en": "Trackpad Cursor Sensitivity"
+  },
   "feedback.fbPanWheelTitle": {
     "zh": "缩放平移轮盘",
     "en": "Zoom Pan Wheel"

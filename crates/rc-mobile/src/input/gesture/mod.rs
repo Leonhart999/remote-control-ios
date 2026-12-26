@@ -47,6 +47,12 @@ pub enum Click {
     Right,
     LongPressRight,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MagnifyPhase { Began, Changed, Ended, Cancelled }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SwipeShortcut { TaskView, ShowDesktop, SwitchAppNext, SwitchAppPrev, DesktopNext, DesktopPrev }
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Action {
     /// A whole click at a normalized target. Only ConfirmedTap qualifies as an IME tap-up.
@@ -67,6 +73,8 @@ pub enum Action {
         pan: Point,
         zoom: f32,
     },
+    Magnify { phase: MagnifyPhase, delta: i16 },
+    Shortcut(SwipeShortcut),
     PinchEnded,
     ToggleKeyboard,
     Pen(Pen),
@@ -79,6 +87,7 @@ enum Stage {
     Held,
     Moving,
     DoubleDown,
+    ResumeDown,
     Drag,
 }
 #[derive(Debug)]
@@ -100,7 +109,7 @@ impl Single {
     fn unwind(&self, emit: &mut Emit<'_>) {
         match self.stage {
             Stage::Held => emit(Action::Hold(None)),
-            Stage::DoubleDown | Stage::Drag => emit(Action::LeftUp),
+            Stage::DoubleDown | Stage::ResumeDown | Stage::Drag => emit(Action::LeftUp),
             _ => {}
         }
     }
@@ -111,6 +120,7 @@ enum Active {
     Idle,
     Single(Single),
     Multi(Multi),
+    DragLock { until: u64 },
     Ignore,
 }
 #[derive(Debug, Clone, Copy)]
@@ -120,12 +130,16 @@ struct Tap {
     target: Point,
 }
 
+const DRAG_LOCK_MS: u64 = 350;
+
 /// One interpreter per input surface. Cancel it before switching mode or detaching that surface.
 #[derive(Debug)]
 pub struct Gesture {
     mode: Mode,
     slop: f32,
     pinch_slop: f32,
+    scroll_scale: f32,
+    cursor_scale: f32,
     active: Active,
     tap: Option<Tap>,
     motion: Motion,
@@ -140,6 +154,8 @@ impl Gesture {
             mode,
             slop,
             pinch_slop,
+            scroll_scale: 1.,
+            cursor_scale: 1.,
             active: Active::Idle,
             tap: None,
             motion: Motion::default(),
@@ -148,10 +164,17 @@ impl Gesture {
             pen: None,
         }
     }
+    pub fn set_scroll_scale(&mut self, scale: f32) {
+        self.scroll_scale = scale;
+    }
+    pub fn set_trackpad_sensitivity(&mut self, scale: f32) {
+        self.cursor_scale = scale;
+    }
     pub fn next_deadline(&self) -> Option<u64> {
         match &self.active {
-            Active::Single(s) if s.stage == Stage::Pending && s.remote && !s.brake =>
-                Some(s.ms.saturating_add(if self.mode == Mode::Direct { 300 } else { 380 })),
+            Active::Single(s) if self.mode == Mode::Direct && s.stage == Stage::Pending && s.remote && !s.brake =>
+                Some(s.ms.saturating_add(300)),
+            Active::DragLock { until } => Some(*until),
             _ if self.mode == Mode::Trackpad => self.tap.map(|t| t.ms.saturating_add(180)),
             _ => None,
         }
@@ -160,7 +183,7 @@ impl Gesture {
     /// Presentation anchor and absolute arm time, owned by the same pending gesture as tick().
     pub fn pending_hold(&self) -> Option<(Point, u64)> {
         match &self.active {
-            Active::Single(s) if s.stage == Stage::Pending && s.remote && !s.brake =>
+            Active::Single(s) if self.mode == Mode::Direct && s.stage == Stage::Pending && s.remote && !s.brake =>
                 Some((s.first.pos, self.next_deadline()?)),
             _ => None,
         }
@@ -174,7 +197,14 @@ impl Gesture {
         }
     }
 
-    pub fn brake(&mut self) { self.fling = None; self.tap = None; }
+    pub fn brake(&mut self, emit: &mut dyn FnMut(Action)) {
+        self.fling = None;
+        self.tap = None;
+        if matches!(self.active, Active::DragLock { .. }) {
+            self.active = Active::Idle;
+            emit(Action::LeftUp);
+        }
+    }
 
     pub fn wants_vsync(&self) -> bool {
         self.fling.is_some() || self.direct_drag().is_some()
@@ -242,8 +272,7 @@ impl Gesture {
         }
     }
     fn hold(&self, s: &mut Single, ms: u64, emit: &mut Emit<'_>) {
-        let delay = if self.mode == Mode::Direct { 300 } else { 380 };
-        if s.stage == Stage::Pending && s.remote && !s.brake && ms - s.ms >= delay {
+        if self.mode == Mode::Direct && s.stage == Stage::Pending && s.remote && !s.brake && ms - s.ms >= 300 {
             s.stage = Stage::Held;
             emit(Action::Hold(Some(s.first.pos)));
         }
@@ -253,7 +282,6 @@ impl Gesture {
         let travel = d.len();
         s.travel = s.travel.max(travel);
         let delta = p - s.prev;
-        let dt = ms - s.prev_ms;
         let direct = self.mode == Mode::Direct;
         let slop = if direct && s.repeated {
             self.slop * 1.75
@@ -266,7 +294,7 @@ impl Gesture {
             s.last_motion = ms;
         }
         match s.stage {
-            Stage::Held if direct && travel >= 10. => {
+            Stage::Held if travel >= 10. => {
                 s.stage = Stage::Drag;
                 emit(Action::Hold(None));
                 emit(Action::LeftDown(v.norm(s.first.pos)));
@@ -277,22 +305,19 @@ impl Gesture {
                 s.stage = Stage::Moving;
                 if direct {
                     v.pan_by(d, emit);
-                } else {
-                    v.move_trackpad(d, dt.clamp(4, 32), emit);
+                } else if delta != Point::default() {
+                    v.move_trackpad(delta, self.cursor_scale, emit);
                 }
             }
-            Stage::Held if !direct && travel > self.slop => {
-                emit(Action::Hold(None));
-                s.stage = Stage::Moving;
-                v.move_trackpad(d, dt.clamp(4, 32), emit);
-            }
-            Stage::DoubleDown if travel > 6. => {
+            Stage::DoubleDown | Stage::ResumeDown if travel > 6. => {
                 s.stage = Stage::Drag;
-                v.move_trackpad(d, dt.clamp(4, 32), emit);
+                if delta != Point::default() {
+                    v.move_trackpad(delta, self.cursor_scale, emit);
+                }
             }
             Stage::Moving | Stage::Drag if delta != Point::default() => {
                 if !direct {
-                    v.move_trackpad(delta, dt, emit);
+                    v.move_trackpad(delta, self.cursor_scale, emit);
                 } else if s.stage == Stage::Drag {
                     emit(Action::Cursor(v.norm(p)));
                 } else {
@@ -304,7 +329,7 @@ impl Gesture {
         s.prev = p;
         s.prev_ms = ms;
     }
-    fn finish(&mut self, s: Single, ms: u64, v: View, emit: &mut Emit<'_>) {
+    fn finish(&mut self, s: Single, ms: u64, v: View, emit: &mut Emit<'_>) -> Active {
         let direct = self.mode == Mode::Direct;
         let slop = if direct && s.repeated {
             self.slop * 1.75
@@ -312,7 +337,7 @@ impl Gesture {
             self.slop
         };
         match s.stage {
-            Stage::Pending if s.remote && !s.brake && s.travel <= slop => {
+            Stage::Pending if s.remote && !s.brake && s.travel <= slop && (direct || ms - s.ms <= 260) => {
                 let target = if direct { v.norm(s.target) } else { v.cursor };
                 self.tap = Some(Tap {
                     ms,
@@ -328,14 +353,10 @@ impl Gesture {
             }
             Stage::Held => {
                 emit(Action::Hold(None));
-                if (direct && s.travel < 10.) || (!direct && s.travel <= self.slop) {
+                if s.travel < 10. {
                     emit(Action::Click {
                         kind: Click::LongPressRight,
-                        at: if direct {
-                            v.norm(s.first.pos)
-                        } else {
-                            v.cursor
-                        },
+                        at: v.norm(s.first.pos),
                     });
                 }
             }
@@ -348,7 +369,8 @@ impl Gesture {
                     });
                 }
             }
-            Stage::Drag => emit(Action::LeftUp),
+            Stage::Drag if !direct => return Active::DragLock { until: ms.saturating_add(DRAG_LOCK_MS) },
+            Stage::Drag | Stage::ResumeDown => emit(Action::LeftUp),
             Stage::Moving
                 if direct
                     && v.zoom > 1.02
@@ -359,6 +381,7 @@ impl Gesture {
             }
             _ => {}
         }
+        Active::Idle
     }
     /// `pressed` contains all still-down contacts; `lifted` contains actual UP positions, never a
     /// fabricated last MOVE. A cancelled native stream must call `cancel`, not send an empty UP.
@@ -379,6 +402,20 @@ impl Gesture {
             return;
         }
         let mut active = std::mem::take(&mut self.active);
+        if let Active::DragLock { until } = active {
+            if ms < until && pressed.len() < 2 {
+                self.active = if let [first] = pressed {
+                    let mut s = self.begin(*first, ms, v, true, emit);
+                    s.stage = Stage::ResumeDown;
+                    Active::Single(s)
+                } else {
+                    active
+                };
+                return;
+            }
+            emit(Action::LeftUp);
+            active = Active::Idle;
+        }
         if matches!(active, Active::Idle) {
             let Some(first) = pressed.first() else { return };
             active = Active::Single(self.begin(*first, ms, v, pressed.len() == 1, emit));
@@ -419,9 +456,8 @@ impl Gesture {
                     }
                 } else {
                     self.hold(&mut s, ms, emit);
-                    self.finish(s, ms, v, emit);
                     self.clock = ms;
-                    Active::Idle
+                    self.finish(s, ms, v, emit)
                 }
             }
             Active::Multi(mut m) => {
@@ -429,11 +465,11 @@ impl Gesture {
                     m.observe(*p);
                 }
                 if pressed.is_empty() {
-                    self.fling = m.finish(ms, v, emit);
+                    self.fling = m.finish(ms, self.scroll_scale, v, emit);
                     self.clock = ms;
                     Active::Idle
                 } else {
-                    m.update(pressed, ms, self.slop, v, &mut self.motion, emit);
+                    m.update(pressed, ms, self.slop, self.scroll_scale, v, &mut self.motion, emit);
                     Active::Multi(m)
                 }
             }
@@ -445,6 +481,9 @@ impl Gesture {
     pub fn tick(&mut self, ms: u64, v: View, emit: &mut dyn FnMut(Action)) {
         if self.mode == Mode::Trackpad && self.tap.is_some_and(|t| ms - t.ms >= 180) {
             self.flush(emit);
+        }
+        if matches!(self.active, Active::DragLock { until } if ms >= until) {
+            self.brake(emit);
         }
         let mut active = std::mem::take(&mut self.active);
         if let Active::Single(s) = &mut active {
@@ -467,7 +506,7 @@ impl Gesture {
         match p.phase {
             PenPhase::Down if self.pen.is_none() => {
                 self.flush(emit);
-                let busy = !matches!(self.active, Active::Idle);
+                let busy = !matches!(self.active, Active::Idle | Active::DragLock { .. });
                 self.cancel(emit);
                 if busy {
                     self.active = Active::Ignore;
@@ -486,7 +525,8 @@ impl Gesture {
     pub fn cancel(&mut self, emit: &mut dyn FnMut(Action)) {
         match std::mem::take(&mut self.active) {
             Active::Single(s) => s.unwind(emit),
-            Active::Multi(m) => m.cancel(emit),
+            Active::Multi(mut m) => m.cancel(emit),
+            Active::DragLock { .. } => emit(Action::LeftUp),
             _ => {}
         }
         if let Some(p) = self.pen.take() {

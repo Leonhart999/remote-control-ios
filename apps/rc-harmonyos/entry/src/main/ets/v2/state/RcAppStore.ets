@@ -863,6 +863,8 @@ export class RcAppStore {
   // ---- Input, gamepad & virtual KBM ----
   @Trace touchMode: TouchMode = TouchMode.Trackpad;
   @Trace nativeMultiTouch: boolean = false;
+  @Trace scrollSpeedPct: number = 100;
+  @Trace trackpadSensitivityPct: number = 100;
   @Trace hostSupportsMultiTouch: boolean = false;
   @Trace hostMac: boolean = false;
   @Trace hostLinux: boolean = false;
@@ -2536,13 +2538,15 @@ export class RcAppStore {
     if (orient !== this.fullscreenOrientation && this.layer === AppLayer.Fullscreen) { setPreferredOrientation(orient); }
     this.fullscreenOrientation = orient;
     this.nativeMultiTouch = p['native_multi_touch'] === true;
+    this.scrollSpeedPct = p['scroll_speed_pct'] as number;
+    this.trackpadSensitivityPct = p['trackpad_sensitivity_pct'] as number;
     const clipboard = p['clipboard_sync_enabled'] === true;
     if (clipboard !== this.clipboardSyncEnabled) { this.clipboardSync?.enabled(clipboard); }
     this.clipboardSyncEnabled = clipboard;
     this.quality = appPrefsStore.loadDeviceQualityPrefs(this.activeDevice?.id ?? null, p['show_stats_hud'] === true);
   }
 
-  private setMobilePref(key: string, value: string | boolean): void {
+  private setMobilePref(key: string, value: string | boolean | number): void {
     const setting: RpcObject = {};
     setting[key] = value;
     const result = mobileRpc({ 'op': 'set_mobile_pref', 'setting': setting });
@@ -2967,6 +2971,9 @@ export class RcAppStore {
   setTouchMode(mode: TouchMode): void { this.setMobilePref('touch_mode', mode); }
 
   setNativeMultiTouch(enabled: boolean): void { this.setMobilePref('native_multi_touch', enabled); }
+
+  setScrollSpeedPct(pct: number): void { this.setMobilePref('scroll_speed_pct', pct); }
+  setTrackpadSensitivityPct(pct: number): void { this.setMobilePref('trackpad_sensitivity_pct', pct); }
 
   setFullscreenOrientation(orientation: FullscreenOrientation): void { this.setMobilePref('fullscreen_orientation', orientation); }
 

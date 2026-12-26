@@ -48,6 +48,8 @@ pub struct MobilePrefs {
     pub native_multi_touch: bool,
     pub clipboard_sync_enabled: bool,
     pub show_stats_hud: bool,
+    pub scroll_speed_pct: u16,
+    pub trackpad_sensitivity_pct: u16,
     pub onboarding: OnboardingPrefs,
     pub stream_defaults: StreamOverrides,
     pub device_streams: BTreeMap<EndpointId, StreamOverrides>,
@@ -58,6 +60,8 @@ impl Default for MobilePrefs {
         Self {
             touch_mode: TouchMode::Trackpad, fullscreen_orientation: ScreenOrientation::Auto,
             native_multi_touch: false, clipboard_sync_enabled: true, show_stats_hud: false,
+            scroll_speed_pct: Self::DEFAULT_SCROLL_SPEED_PCT,
+            trackpad_sensitivity_pct: Self::DEFAULT_TRACKPAD_SENSITIVITY_PCT,
             onboarding: Default::default(), stream_defaults: Default::default(), device_streams: BTreeMap::new(),
         }
     }
@@ -67,6 +71,29 @@ impl Default for MobilePrefs {
 pub enum NativePrefSource { Android, Ios, Harmony }
 
 impl MobilePrefs {
+    pub const DEFAULT_SCROLL_SPEED_PCT: u16 = 100;
+    pub const MIN_SCROLL_SPEED_PCT: u16 = 50;
+    pub const MAX_SCROLL_SPEED_PCT: u16 = 500;
+
+    pub const DEFAULT_TRACKPAD_SENSITIVITY_PCT: u16 = 100;
+    pub const MIN_TRACKPAD_SENSITIVITY_PCT: u16 = 50;
+    pub const MAX_TRACKPAD_SENSITIVITY_PCT: u16 = 500;
+
+    pub fn normalize_trackpad_sensitivity_pct(pct: u16) -> u16 {
+        pct.clamp(Self::MIN_TRACKPAD_SENSITIVITY_PCT, Self::MAX_TRACKPAD_SENSITIVITY_PCT)
+    }
+
+    pub fn trackpad_sensitivity(&self) -> f32 {
+        f32::from(Self::normalize_trackpad_sensitivity_pct(self.trackpad_sensitivity_pct)) / 100.0
+    }
+
+    pub fn normalize_scroll_speed_pct(pct: u16) -> u16 {
+        pct.clamp(Self::MIN_SCROLL_SPEED_PCT, Self::MAX_SCROLL_SPEED_PCT)
+    }
+
+    pub fn scroll_scale(&self) -> f32 {
+        f32::from(Self::normalize_scroll_speed_pct(self.scroll_speed_pct)) / 100.0
+    }
     pub fn stream(&self, peer: Option<&EndpointId>) -> StreamSettings {
         let local = peer.and_then(|id| self.device_streams.get(id)).copied().unwrap_or_default();
         let global = self.stream_defaults;

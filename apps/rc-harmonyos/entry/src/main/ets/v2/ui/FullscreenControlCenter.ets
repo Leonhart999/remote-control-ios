@@ -1408,6 +1408,8 @@ export struct FullscreenControlCenter {
   @Param hostLinux: boolean = false;
   @Param touchMode: TouchMode = TouchMode.Trackpad;
   @Param nativeMultiTouch: boolean = false;
+  @Param scrollSpeedPct: number = 100;
+  @Param trackpadSensitivityPct: number = 100;
   @Param hostSupportsMultiTouch: boolean = false;
   @Param hasOwnRelay: boolean = false;
   @Param edgeAutoHide: boolean = true;
@@ -1487,6 +1489,8 @@ export struct FullscreenControlCenter {
   @Event onSendCtrlAltDel: () => void = () => {};
   @Event onSendForceQuitMac: () => void = () => {};
   @Event onSetNativeMultiTouch: (enabled: boolean) => void = () => {};
+  @Event onSetScrollSpeedPct: (pct: number) => void = () => {};
+  @Event onSetTrackpadSensitivityPct: (pct: number) => void = () => {};
   @Event onSetEdgeAutoHide: (enabled: boolean) => void = () => {};
   @Event onSetClipboardSyncEnabled: (enabled: boolean) => void = () => {};
   @Event onSendFile: () => void = () => {};
@@ -1780,7 +1784,9 @@ export struct FullscreenControlCenter {
       p.tapTextAutoIme === d.tapTextAutoIme &&
       p.capsuleSize === d.capsuleSize &&
       p.glassTranslucency === d.glassTranslucency &&
-      p.glassBlur === d.glassBlur;
+      p.glassBlur === d.glassBlur &&
+      this.scrollSpeedPct === 100 &&
+      this.trackpadSensitivityPct === 100;
   }
 
   private transferMetaText(job: TransferJobSnapshot): string {
@@ -3713,6 +3719,12 @@ export struct FullscreenControlCenter {
                   titleAccessoryText: this.isFeedbackPrefsDefault() ? '' : Texts.feedbackFbResetDefault(this.env.isChinese),
                   onTitleAccessory: () => {
                     this.onUpdateFeedbackPrefs(new FeedbackPrefs());
+                    if (this.scrollSpeedPct !== 100) {
+                      this.onSetScrollSpeedPct(100);
+                    }
+                    if (this.trackpadSensitivityPct !== 100) {
+                      this.onSetTrackpadSensitivityPct(100);
+                    }
                   },
                   onBack: () => {
                     this.onPageChange(ControlCenterPage.Root);
@@ -3723,9 +3735,13 @@ export struct FullscreenControlCenter {
                 Scroll() {
                   FeedbackMatrix({
                     prefs: this.feedbackPrefs,
+                    scrollSpeedPct: this.scrollSpeedPct,
+                    trackpadSensitivityPct: this.trackpadSensitivityPct,
                     darkOverlay: true,
                     isDualColumn: this.isDualColumn,
                     onChange: (next: FeedbackPrefs) => this.onUpdateFeedbackPrefs(next),
+                    onSetScrollSpeedPct: (pct: number) => this.onSetScrollSpeedPct(pct),
+                    onSetTrackpadSensitivityPct: (pct: number) => this.onSetTrackpadSensitivityPct(pct),
                     onPreviewHaptic: (level: HapticLevel) => this.onPreviewHaptic(level),
                     onHaptic: () => this.onHaptic(),
                   })

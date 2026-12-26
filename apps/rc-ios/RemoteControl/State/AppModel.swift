@@ -127,6 +127,8 @@ final class AppModel: ObservableObject {
     @Published private(set) var touchMode: TouchMode = .trackpad
     @Published private(set) var touchCapable = false
     @Published private(set) var nativeMultiTouch = false
+    @Published private(set) var scrollSpeedPct = 100
+    @Published private(set) var trackpadSensitivityPct = 100
     @Published private(set) var gamepadDriver = GamepadDriver.unknown
     @Published private(set) var gamepadDriverError = ""
     @Published private(set) var physicalGamepadCount = 0
@@ -1453,6 +1455,14 @@ final class AppModel: ObservableObject {
         savePref("native_multi_touch", enabled)
     }
 
+    func setScrollSpeedPct(_ pct: Int) {
+        savePref("scroll_speed_pct", pct)
+    }
+
+    func setTrackpadSensitivityPct(_ pct: Int) {
+        savePref("trackpad_sensitivity_pct", pct)
+    }
+
     func onTouchCapability(_ supported: Bool) {
         guard sessionIsAlive else { return }
         if touchCapable != supported { touchCapable = supported }
@@ -1753,9 +1763,12 @@ final class AppModel: ObservableObject {
               let p = r["prefs"] as? [String: Any], let mode = p["touch_mode"] as? String,
               let orientation = (p["fullscreen_orientation"] as? String).flatMap(FullscreenOrientation.init(rawValue:)),
               let multi = p["native_multi_touch"] as? Bool, let clip = p["clipboard_sync_enabled"] as? Bool,
-              let hud = p["show_stats_hud"] as? Bool else { return }
+              let hud = p["show_stats_hud"] as? Bool, let scroll = p["scroll_speed_pct"] as? Int,
+              let sensitivity = p["trackpad_sensitivity_pct"] as? Int else { return }
         preferredTouchMode = mode == "direct" ? .direct : .trackpad
         nativeMultiTouch = multi
+        scrollSpeedPct = scroll
+        trackpadSensitivityPct = sensitivity
         touchMode = multi && touchCapable ? .native : preferredTouchMode
         showStatsHud = hud
         if fullscreenOrientation != orientation {

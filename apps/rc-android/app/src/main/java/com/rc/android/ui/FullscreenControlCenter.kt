@@ -411,6 +411,8 @@ internal fun FullscreenControlCenterPopover(
     capsuleSize: CapsuleSize = CapsuleSize.Medium,
     onCapsuleSizeChange: (CapsuleSize) -> Unit = {},
     onNativeMultiTouchChange: (Boolean) -> Unit,
+    onSetScrollSpeedPct: (Int) -> Unit = {},
+    onSetTrackpadSensitivityPct: (Int) -> Unit = {},
     onUpdateFeedbackPrefs: ((FeedbackPrefs) -> FeedbackPrefs) -> Unit = {},
     onResetFeedbackPrefs: () -> Unit = {},
     onSetGlassTranslucency: (Int, Boolean) -> Unit = { _, _ -> },
@@ -781,11 +783,15 @@ internal fun FullscreenControlCenterPopover(
 
                             ControlCenterPage.TouchFeedback -> ControlCenterTouchFeedbackPage(
                                 prefs = state.feedbackPrefs,
+                                scrollSpeedPct = state.scrollSpeedPct,
+                                trackpadSensitivityPct = state.trackpadSensitivityPct,
                                 capsuleSize = capsuleSize,
                                 glassTranslucency = state.glassTranslucency,
                                 glassBlur = state.glassBlur,
                                 isDual = isDual,
                                 onUpdate = onUpdateFeedbackPrefs,
+                                onSetScrollSpeedPct = onSetScrollSpeedPct,
+                                onSetTrackpadSensitivityPct = onSetTrackpadSensitivityPct,
                                 onCapsuleSizeChange = onCapsuleSizeChange,
                                 onSetGlassTranslucency = onSetGlassTranslucency,
                                 onSetGlassBlur = onSetGlassBlur,
@@ -2665,11 +2671,15 @@ private fun ControlCenterFileTransferRow(
 @Composable
 private fun ControlCenterTouchFeedbackPage(
     prefs: FeedbackPrefs,
+    scrollSpeedPct: Int,
+    trackpadSensitivityPct: Int,
     capsuleSize: CapsuleSize,
     glassTranslucency: Int,
     glassBlur: Int,
     isDual: Boolean,
     onUpdate: ((FeedbackPrefs) -> FeedbackPrefs) -> Unit,
+    onSetScrollSpeedPct: (Int) -> Unit,
+    onSetTrackpadSensitivityPct: (Int) -> Unit,
     onCapsuleSizeChange: (CapsuleSize) -> Unit,
     onSetGlassTranslucency: (Int, Boolean) -> Unit,
     onSetGlassBlur: (Int, Boolean) -> Unit,
@@ -2683,11 +2693,15 @@ private fun ControlCenterTouchFeedbackPage(
     val clampedBlur = glassBlur.coerceIn(0, 100)
     var latestDraggedBlur by remember(clampedBlur) { mutableStateOf(clampedBlur) }
     val isModified = prefs != FeedbackPrefs() ||
+        scrollSpeedPct != 100 ||
+        trackpadSensitivityPct != 100 ||
         capsuleSize != CapsuleSize.Medium ||
         clampedTranslucency != DEFAULT_GLASS_TRANSLUCENCY ||
         clampedBlur != DEFAULT_GLASS_BLUR
     val resetAll = {
         onReset()
+        if (scrollSpeedPct != 100) onSetScrollSpeedPct(100)
+        if (trackpadSensitivityPct != 100) onSetTrackpadSensitivityPct(100)
         onCapsuleSizeChange(CapsuleSize.Medium)
         onSetGlassTranslucency(DEFAULT_GLASS_TRANSLUCENCY, true)
         onSetGlassBlur(DEFAULT_GLASS_BLUR, true)
@@ -2814,6 +2828,10 @@ private fun ControlCenterTouchFeedbackPage(
         )
         FeedbackMatrix(
             prefs = prefs,
+            scrollSpeedPct = scrollSpeedPct,
+            trackpadSensitivityPct = trackpadSensitivityPct,
+            onSetScrollSpeedPct = onSetScrollSpeedPct,
+            onSetTrackpadSensitivityPct = onSetTrackpadSensitivityPct,
             onUpdate = onUpdate,
             onReset = resetAll,
             darkOverlay = true,

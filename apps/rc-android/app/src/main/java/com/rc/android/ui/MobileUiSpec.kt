@@ -621,6 +621,8 @@ object MobileUiStrings {
         "feedback.fbResetDefault" -> feedbackFbResetDefault(zh)
         "feedback.fbScrollWheelTitle" -> feedbackFbScrollWheelTitle(zh)
         "feedback.fbScrollWheelSubtitle" -> feedbackFbScrollWheelSubtitle(zh)
+        "feedback.fbScrollSpeedTitle" -> feedbackFbScrollSpeedTitle(zh)
+        "feedback.fbTrackpadSensitivityTitle" -> feedbackFbTrackpadSensitivityTitle(zh)
         "feedback.fbPanWheelTitle" -> feedbackFbPanWheelTitle(zh)
         "feedback.fbPanWheelSubtitle" -> feedbackFbPanWheelSubtitle(zh)
         "feedback.fbThreeFingerAutoImeTitle" -> feedbackFbThreeFingerAutoImeTitle(zh)
@@ -1133,6 +1135,8 @@ object MobileUiStrings {
     fun feedbackFbResetDefault(zh: Boolean): String = if (zh) "恢复默认" else "Reset"
     fun feedbackFbScrollWheelTitle(zh: Boolean): String = if (zh) "悬浮滚轮" else "Floating Scroll Wheel"
     fun feedbackFbScrollWheelSubtitle(zh: Boolean): String = if (zh) "右下角单手滚动轮盘" else "Bottom-right one-handed scroll wheel"
+    fun feedbackFbScrollSpeedTitle(zh: Boolean): String = if (zh) "双指滚动速度" else "Two-Finger Scroll Speed"
+    fun feedbackFbTrackpadSensitivityTitle(zh: Boolean): String = if (zh) "触控板指针灵敏度" else "Trackpad Cursor Sensitivity"
     fun feedbackFbPanWheelTitle(zh: Boolean): String = if (zh) "缩放平移轮盘" else "Zoom Pan Wheel"
     fun feedbackFbPanWheelSubtitle(zh: Boolean): String = if (zh) "触控板放大时显示左下角平移摇杆" else "Bottom-left pan joystick when zoomed in Trackpad mode"
     fun feedbackFbThreeFingerAutoImeTitle(zh: Boolean): String = if (zh) "三指 / 四指轻点弹出系统键盘" else "3/4-Finger Tap System Keyboard"

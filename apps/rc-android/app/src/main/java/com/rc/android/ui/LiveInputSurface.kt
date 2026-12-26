@@ -126,11 +126,11 @@ internal class LiveInputSurface(
             }.getBoolean("ok")) drain()
     }
 
-    private fun drain() {
+    private fun drain(nowMs: Long = time()) {
         removeWakes()
         if (!bound) return
         if (!allowed()) { close(); return }
-        if (RcNative.nativeTickFrame(token, time(), floats, longs) != 0 || !bound) return
+        if (RcNative.nativeTickFrame(token, nowMs, floats, longs) != 0 || !bound) return
         val r = rpc("input_surface_snapshot")
         if (!r.getBoolean("ok")) { close(); return }
         val raw = r.getJSONObject("snapshot")
@@ -190,11 +190,12 @@ internal class LiveInputSurface(
         }
         val words = contacts.finish()
         if (phase == 4) contacts.clear()
-        if (words.isNotEmpty()) {
-            RcNative.nativeFeedTouch(token, words, time(e.eventTime))
+        val eventTime = if (words.isNotEmpty()) time(e.eventTime) else null
+        if (eventTime != null) {
+            RcNative.nativeFeedTouch(token, words, eventTime)
             handled = true
         }
-        if (handled) drain()
+        if (handled) drain(eventTime ?: time(e.eventTime))
         return handled
     }
 }

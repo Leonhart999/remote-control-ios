@@ -19,6 +19,9 @@ import { GlassRimStroke } from './GlassBackdrop';
 import { MotionCurves, MotionParams, SCALE_PRESS_PILL } from './Motion';
 import { DarkRcPalette, getRcPalette, RcPalette, RcRadii } from './Theme';
 
+const MULTIPLIER_MIN_PCT: number = 50;
+const MULTIPLIER_MAX_PCT: number = 500;
+const MULTIPLIER_STEP_PCT: number = 10;
 const COL_RIPPLE_W: number = 48;
 const COL_HOLD_W: number = 58;
 const COL_HAPTIC_W: number = 54;
@@ -642,8 +645,12 @@ struct FeedbackSwitchRow {
 @ComponentV2
 export struct FeedbackWheelToggles {
   @Param prefs: FeedbackPrefs = new FeedbackPrefs();
+  @Param scrollSpeedPct: number = 100;
+  @Param trackpadSensitivityPct: number = 100;
   @Param darkOverlay: boolean = false;
   @Event onChange: (next: FeedbackPrefs) => void = () => {};
+  @Event onSetScrollSpeedPct: (pct: number) => void = () => {};
+  @Event onSetTrackpadSensitivityPct: (pct: number) => void = () => {};
   @Event onHaptic: () => void = () => {};
 
   private env: WindowEnvStore = windowEnv;
@@ -657,6 +664,23 @@ export struct FeedbackWheelToggles {
           .fontColor('#C2FFFFFF')
           .width('100%')
           .padding({ bottom: 2 })
+        FeedbackMultiplierRow({
+          title: Texts.feedbackFbScrollSpeedTitle(this.env.isChinese),
+          pct: this.scrollSpeedPct,
+          onSelect: (pct: number) => this.onSetScrollSpeedPct(pct),
+          onHaptic: () => this.onHaptic(),
+        })
+        FeedbackMultiplierRow({
+          title: Texts.feedbackFbTrackpadSensitivityTitle(this.env.isChinese),
+          pct: this.trackpadSensitivityPct,
+          onSelect: (pct: number) => this.onSetTrackpadSensitivityPct(pct),
+          onHaptic: () => this.onHaptic(),
+        })
+        HairlineDivider({
+          insetStart: 0,
+          insetEnd: 0,
+          darkOverlay: true,
+        })
       }
       FeedbackSwitchRow({
         title: Texts.feedbackFbScrollWheelTitle(this.env.isChinese),
@@ -793,6 +817,196 @@ export struct FeedbackAppearanceSection {
       })
     }
     .width('100%')
+  }
+}
+
+@ComponentV2
+struct FeedbackMultiplierRow {
+  @Param title: string = '';
+  @Param pct: number = 100;
+  @Event onSelect: (pct: number) => void = () => {};
+  @Event onHaptic: () => void = () => {};
+
+  @Local private trackWidth: number = 280;
+  @Local private dragging: boolean = false;
+  @Local private dragFraction: number = 0;
+  private downX: number = 0;
+  private downY: number = 0;
+  private claimed: boolean = false;
+  private gestureRejected: boolean = false;
+  private lastSnappedPct: number = 100;
+
+  private clampUnit(v: number): number {
+    return Math.max(0, Math.min(1, v));
+  }
+
+  private fractionFromX(localX: number): number {
+    const w: number = this.trackWidth > 0 ? this.trackWidth : 280;
+    return this.clampUnit(localX / w);
+  }
+
+  private pctFromFraction(frac: number): number {
+    const raw: number = MULTIPLIER_MIN_PCT + this.clampUnit(frac) * (MULTIPLIER_MAX_PCT - MULTIPLIER_MIN_PCT);
+    const snapped: number = Math.round(raw / MULTIPLIER_STEP_PCT) * MULTIPLIER_STEP_PCT;
+    return Math.max(MULTIPLIER_MIN_PCT, Math.min(MULTIPLIER_MAX_PCT, snapped));
+  }
+
+  @Computed
+  get effectiveFraction(): number {
+    if (this.dragging) {
+      return this.clampUnit(this.dragFraction);
+    }
+    return this.clampUnit((this.pct - MULTIPLIER_MIN_PCT) / (MULTIPLIER_MAX_PCT - MULTIPLIER_MIN_PCT));
+  }
+
+  @Computed
+  get shownPct(): number {
+    if (this.dragging) {
+      return this.pctFromFraction(this.dragFraction);
+    }
+    return Math.max(MULTIPLIER_MIN_PCT, Math.min(MULTIPLIER_MAX_PCT, Math.round(this.pct)));
+  }
+
+  @Computed
+  get valueDisplay(): string {
+    const p: number = this.shownPct;
+    return `${(p / 100).toFixed(p % 10 === 0 ? 1 : 2)}x`;
+  }
+
+  @Builder
+  private buildLabelLayer(labelColor: string, valueColor: string): void {
+    Row({ space: 8 }) {
+      Text(this.title)
+        .fontSize(11.5)
+        .fontWeight(FontWeight.Medium)
+        .fontColor(labelColor)
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+        .layoutWeight(1)
+
+      Text(this.valueDisplay)
+        .fontSize(11)
+        .fontWeight(FontWeight.Medium)
+        .fontColor(valueColor)
+        .fontFamily('monospace')
+        .maxLines(1)
+    }
+    .width(this.trackWidth > 0 ? this.trackWidth : '100%')
+    .height(34)
+    .padding({ left: 13, right: 13 })
+    .alignItems(VerticalAlign.Center)
+  }
+
+  build() {
+    Column() {
+      Stack({ alignContent: Alignment.Start }) {
+        this.buildLabelLayer('#E6FFFFFF', '#E6FFFFFF')
+
+        if (this.effectiveFraction > 0.001) {
+          Row() {
+            this.buildLabelLayer('#FF141519', '#FF141519')
+          }
+          .width(`${this.effectiveFraction * 100}%`)
+          .height(34)
+          .backgroundColor('#FFFFFFFF')
+          .borderRadius(RcRadii.pill)
+          .clip(true)
+          .hitTestBehavior(HitTestMode.None)
+        }
+      }
+      .width('100%')
+      .height(34)
+      .borderRadius(RcRadii.pill)
+      .clip(true)
+      .backgroundColor('#5C000000')
+      .border({ width: 0.5, color: '#21FFFFFF', radius: RcRadii.pill })
+      .scale({ x: this.dragging ? 1.01 : 1, y: this.dragging ? 1.07 : 1 })
+      .onAreaChange((_oldArea: Area, newArea: Area) => {
+        const w: number = typeof newArea.width === 'number' ? newArea.width : 0;
+        if (w > 10 && Math.abs(w - this.trackWidth) > 0.5) {
+          this.trackWidth = w;
+        }
+      })
+      .onTouch((event: TouchEvent) => {
+        const pt: TouchObject | null =
+          event.changedTouches.length > 0
+            ? event.changedTouches[0]
+            : (event.touches.length > 0 ? event.touches[0] : null);
+        if (pt === null) {
+          return;
+        }
+        if (event.type === TouchType.Down) {
+          this.downX = pt.x;
+          this.downY = pt.y;
+          this.claimed = false;
+          this.gestureRejected = false;
+          this.lastSnappedPct = this.shownPct;
+        } else if (event.type === TouchType.Move) {
+          if (this.gestureRejected) {
+            return;
+          }
+          if (!this.claimed) {
+            const dx: number = Math.abs(pt.x - this.downX);
+            const dy: number = Math.abs(pt.y - this.downY);
+            if (dx > 4 || dy > 4) {
+              if (dx > dy * 1.15) {
+                this.claimed = true;
+                this.dragging = true;
+                event.stopPropagation();
+                const frac: number = this.fractionFromX(pt.x);
+                this.dragFraction = frac;
+                this.lastSnappedPct = this.pctFromFraction(frac);
+                this.onHaptic();
+              } else {
+                this.gestureRejected = true;
+              }
+            }
+          } else {
+            event.stopPropagation();
+            const frac: number = this.fractionFromX(pt.x);
+            this.dragFraction = frac;
+            const nextPct: number = this.pctFromFraction(frac);
+            if (nextPct !== this.lastSnappedPct) {
+              this.lastSnappedPct = nextPct;
+              this.onHaptic();
+            }
+          }
+        } else if (event.type === TouchType.Up) {
+          if (this.claimed) {
+            event.stopPropagation();
+            const frac: number = this.fractionFromX(pt.x);
+            const finalPct: number = this.pctFromFraction(frac);
+            this.dragging = false;
+            this.claimed = false;
+            this.gestureRejected = false;
+            this.onSelect(finalPct);
+          } else if (!this.gestureRejected) {
+            event.stopPropagation();
+            const frac: number = this.fractionFromX(pt.x);
+            const finalPct: number = this.pctFromFraction(frac);
+            this.onHaptic();
+            this.onSelect(finalPct);
+          } else {
+            this.gestureRejected = false;
+          }
+        } else if (event.type === TouchType.Cancel) {
+          if (this.claimed) {
+            const finalPct: number = this.pctFromFraction(this.dragFraction);
+            this.dragging = false;
+            this.claimed = false;
+            this.onSelect(finalPct);
+          }
+          this.gestureRejected = false;
+        }
+      })
+    }
+    .width('100%')
+    .padding({
+      left: 0,
+      right: 0,
+      top: 4,
+      bottom: 4,
+    })
   }
 }
 
@@ -1080,9 +1294,13 @@ export struct FeedbackMatrixFooter {
 @ComponentV2
 export struct FeedbackMatrix {
   @Param prefs: FeedbackPrefs = new FeedbackPrefs();
+  @Param scrollSpeedPct: number = 100;
+  @Param trackpadSensitivityPct: number = 100;
   @Param darkOverlay: boolean = false;
   @Param isDualColumn: boolean = false;
   @Event onChange: (next: FeedbackPrefs) => void = () => {};
+  @Event onSetScrollSpeedPct: (pct: number) => void = () => {};
+  @Event onSetTrackpadSensitivityPct: (pct: number) => void = () => {};
   @Event onPreviewHaptic: (level: HapticLevel) => void = () => {};
   @Event onHaptic: () => void = () => {};
 
@@ -1123,8 +1341,12 @@ export struct FeedbackMatrix {
       L2GlassCard({ contentSpacing: 4 }) {
         FeedbackWheelToggles({
           prefs: this.prefs,
+          scrollSpeedPct: this.scrollSpeedPct,
+          trackpadSensitivityPct: this.trackpadSensitivityPct,
           darkOverlay: true,
           onChange: (next: FeedbackPrefs) => this.onChange(next),
+          onSetScrollSpeedPct: (pct: number) => this.onSetScrollSpeedPct(pct),
+          onSetTrackpadSensitivityPct: (pct: number) => this.onSetTrackpadSensitivityPct(pct),
           onHaptic: () => this.onHaptic(),
         })
       }

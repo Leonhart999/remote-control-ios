@@ -1,5 +1,5 @@
 use super::physics::{Fling, Motion, Scroll};
-use super::{Action, Click, Contact, Emit, Mode, Point, Single, Stage, View};
+use super::{Action, Click, Contact, Emit, MagnifyPhase, Mode, Point, Single, Stage, SwipeShortcut, View};
 
 /// Parallel motion scrolls immediately; an early, low-volume scroll may turn into a pinch
 /// for up to 260 ms. A stationary pair never scrolls merely because a timer expired.
@@ -78,7 +78,7 @@ impl Multi {
                 && points.iter().any(|p| p.id == one.first.id),
             remote: one.remote,
             remaining: None,
-            scroll: Scroll::default(),
+            scroll: Scroll::new(mode == Mode::Trackpad),
             pan_velocity: Point::default(),
             last_pan: ms,
         };
@@ -122,11 +122,58 @@ impl Multi {
         self.remaining = None;
         motion.reset(ms, self.previous.0);
     }
+    fn begin_pinch(&mut self, emit: &mut Emit<'_>) {
+        self.phase = Phase::Pinch;
+        self.had_pinch = true;
+        if self.mode == Mode::Trackpad {
+            emit(Action::Magnify { phase: MagnifyPhase::Began, delta: 0 });
+        }
+    }
+    fn end_magnify(&mut self, cancelled: bool, emit: &mut Emit<'_>) {
+        self.had_pinch = false;
+        let phase = if cancelled { MagnifyPhase::Cancelled } else { MagnifyPhase::Ended };
+        emit(Action::Magnify { phase, delta: 0 });
+    }
+    fn chord(&mut self, p: &[Contact], emit: &mut Emit<'_>) {
+        if self.mode == Mode::Direct || p.len() != self.count {
+            if !self.eligible { self.phase = Phase::End; }
+            return;
+        }
+        let mut offsets = [Point::default(); 4];
+        let offsets = &mut offsets[..self.count];
+        let mut sum = Point::default();
+        for (delta, origin) in offsets.iter_mut().zip(&self.origins) {
+            let Some(q) = p.iter().find(|q| q.id == origin.id) else {
+                self.phase = Phase::End;
+                return;
+            };
+            *delta = q.pos - origin.pos;
+            sum = sum + *delta;
+        }
+        let d = sum * (1. / self.count as f32);
+        let horizontal = d.x.abs() >= d.y.abs();
+        let (primary, secondary) = if horizontal { (d.x, d.y) } else { (d.y, d.x) };
+        if primary.abs() < 32. || primary.abs() < 1.5 * secondary.abs()
+            || offsets.iter().any(|d| (if horizontal { d.x } else { d.y }) * primary.signum() < self.threshold)
+        { return; }
+        self.phase = Phase::End;
+        let shortcut = match (self.count, horizontal, primary > 0.) {
+            (3, false, false) => SwipeShortcut::TaskView,
+            (3, false, true) => SwipeShortcut::ShowDesktop,
+            (3, true, true) => SwipeShortcut::SwitchAppNext,
+            (3, true, false) => SwipeShortcut::SwitchAppPrev,
+            (4, true, false) => SwipeShortcut::DesktopNext,
+            (4, true, true) => SwipeShortcut::DesktopPrev,
+            _ => return, // Four-finger vertical swipe is consumed locally.
+        };
+        emit(Action::Shortcut(shortcut));
+    }
     pub fn update(
         &mut self,
         p: &[Contact],
         ms: u64,
         slop: f32,
+        scroll_scale: f32,
         v: View,
         motion: &mut Motion,
         emit: &mut Emit<'_>,
@@ -138,6 +185,13 @@ impl Multi {
         let old_n = self.prev_count;
         self.prev_count = n;
         let old_lift = std::mem::replace(&mut self.previous_lift, v.ime_lift_y);
+        if self.mode == Mode::Trackpad && self.had_pinch
+            && (n != 2 || !self.pair.iter().all(|o| p.iter().any(|q| q.id == o.id))) {
+            let single_lift = n == 1 && self.pair.iter().any(|o| o.id == p[0].id);
+            self.end_magnify(!single_lift, emit);
+            self.phase = Phase::End;
+            return;
+        }
         if n > 4 {
             self.phase = Phase::End;
             return;
@@ -164,9 +218,7 @@ impl Multi {
             self.observe(*q);
         }
         if self.phase == Phase::Chord {
-            if !self.eligible {
-                self.phase = Phase::End;
-            }
+            self.chord(p, emit);
             return;
         }
         if n == 1 {
@@ -258,30 +310,35 @@ impl Multi {
                     || u.len().min(w.len()) >= 0.5 * self.threshold
                     || spread >= 2. * self.threshold)
             {
-                self.phase = Phase::Pinch;
-                self.had_pinch = true;
+                self.begin_pinch(emit);
             }
             self.candidate = pinch;
         } else if let Phase::Scroll(start) = self.phase
             && ms - start <= SCROLL_RECONSIDER_MS
-            && self.scroll.emitted < 120
+            && self.scroll.volume < 120.
             && u.dot(w) < 0.
             && spread >= 18f32.max(self.pinch_slop)
         {
-            self.phase = Phase::Pinch;
-            self.had_pinch = true;
+            self.begin_pinch(emit);
             return; // rebase at crossover; no jump
         }
         match self.phase {
-            Phase::Scroll(_) if self.remote => self.scroll.feed(new.0 - old.0, speed, ms, emit),
+            Phase::Scroll(_) if self.remote => {
+                self.scroll.feed(new.0 - old.0, speed, ms, scroll_scale, emit)
+            }
             Phase::Scroll(_) => {
                 v.pan_by(new.0 - old.0, emit);
             }
-            Phase::Pinch => v.pinch(old, new, old_lift, emit),
+            Phase::Pinch if self.mode == Mode::Direct => v.pinch(old, new, old_lift, emit),
+            Phase::Pinch if old.1.min(new.1) >= 24. => {
+                let delta = ((new.1 / old.1 - 1.) * 10000.).round()
+                    .clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+                if delta != 0 { emit(Action::Magnify { phase: MagnifyPhase::Changed, delta }); }
+            }
             _ => {}
         }
     }
-    pub fn finish(self, ms: u64, v: View, emit: &mut Emit<'_>) -> Option<Fling> {
+    pub fn finish(mut self, ms: u64, scroll_scale: f32, v: View, emit: &mut Emit<'_>) -> Option<Fling> {
         let tap = self.eligible && self.remote;
         match self.phase {
             Phase::Pending if tap && ms - self.start <= TWO_TAP_MS => {
@@ -296,19 +353,22 @@ impl Multi {
                 });
             }
             Phase::Chord if tap && ms - self.start <= THREE_TAP_MS => emit(Action::ToggleKeyboard),
-            Phase::Scroll(_) if self.remote => return self.scroll.fling(ms),
+            Phase::Scroll(_) if self.remote => return self.scroll.fling(ms, scroll_scale),
             Phase::Pan
                 if v.zoom > 1.04 && ms - self.last_pan <= 60 && self.pan_velocity.len() >= 100. =>
             {
                 return Some(Fling::Pan(self.pan_velocity));
             }
+            _ if self.had_pinch && self.mode == Mode::Trackpad => self.end_magnify(false, emit),
             _ if self.had_pinch => emit(Action::PinchEnded),
             _ => {}
         }
         None
     }
-    pub fn cancel(&self, emit: &mut Emit<'_>) {
-        if self.had_pinch {
+    pub fn cancel(&mut self, emit: &mut Emit<'_>) {
+        if self.had_pinch && self.mode == Mode::Trackpad {
+            self.end_magnify(true, emit);
+        } else if self.had_pinch {
             emit(Action::PinchEnded);
         }
     }
