@@ -84,6 +84,15 @@ enum AppUpdateParser {
         return lPre.count == rPre.count ? 0 : (lPre.count < rPre.count ? -1 : 1)
     }
 
+    static func nextPage(in linkHeader: String?, pagesRead: Int) -> URL? {
+        guard pagesRead < 10,
+              let link = linkHeader?.split(separator: ",").first(where: { $0.contains("rel=\"next\"") }),
+              let start = link.firstIndex(of: "<"), let end = link.firstIndex(of: ">"), start < end,
+              let url = URL(string: String(link[link.index(after: start)..<end])),
+              url.scheme?.lowercased() == "https", url.host?.lowercased() == "api.github.com" else { return nil }
+        return url
+    }
+
     static func latestIOSRelease(from releasesJSON: Data, currentVersion: String) -> Result<AppReleaseInfo?, AppUpdateParseError> {
         guard let releases = try? JSONDecoder().decode([Release].self, from: releasesJSON) else {
             return .failure(.invalidJSON)
@@ -95,7 +104,7 @@ enum AppUpdateParser {
             let version = String(release.tagName.dropFirst(5))
             guard compareVersions(version, currentVersion) > 0,
                   let rawURL = release.htmlURL, let url = URL(string: rawURL),
-                  url.scheme == "https", url.host != nil else { continue }
+                  url.scheme?.lowercased() == "https", url.host?.lowercased() == "github.com" else { continue }
             let candidate = AppReleaseInfo(tag: release.tagName, version: version,
                                            notes: release.body ?? "", htmlURL: url)
             latest = preferredRelease(latest, candidate)
