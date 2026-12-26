@@ -1,35 +1,30 @@
-//! JNI entrypoints for the Android controller app (`com.rc.android.nativebridge.RcNative`).
+//! Thin JNI adapter over `rc-mobile-ffi` for the Android controller app
+//! (`com.rc.android.nativebridge.RcNative`).
 
 use std::{
     cell::RefCell,
-    net::Ipv4Addr,
-    path::PathBuf,
-    sync::{Arc, Mutex, OnceLock, RwLock, Weak, atomic::{AtomicU64, Ordering}},
+    ffi::{CStr, CString, c_char, c_void},
+    ptr::NonNull,
+    slice,
+    sync::{
+        Arc, OnceLock, RwLock, Weak,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use jni::{
     JNIEnv, JavaVM,
-    objects::{GlobalRef, JClass, JMethodID, JObject, JString, JValue},
+    objects::{GlobalRef, JByteArray, JClass, JFloatArray, JIntArray, JLongArray, JMethodID, JObject, JString, JValue},
     signature::{Primitive, ReturnType},
     sys::{jboolean, jfloat, jint, jlong, jstring},
 };
-
-use rc_mobile::{
-    doctor,
-    engine::{self, Engine},
-    ffi_common::{i16c, u16c, unpack_touch_words},
+use rc_mobile::ffi_common::{i16c, u16c};
+use rc_mobile_ffi::{
+    RC_ERR_INVALID_ARG, RC_OK, RcCallbacksV2, RcFrameEffects, RcTouchContact, RcVideoFrameMeta, rc_dispatch_json,
+    rc_feed_gamepad, rc_feed_gyro, rc_feed_key, rc_feed_mouse, rc_feed_stylus, rc_feed_text, rc_feed_touch,
+    rc_ime_event, rc_init, rc_report_media, rc_send_clipboard, rc_string_free, rc_tick_frame,
 };
-use rc_viewer::session::Callback;
-
-static ENGINE: OnceLock<Mutex<Option<Arc<Engine>>>> = OnceLock::new();
-
-fn engine_slot() -> &'static Mutex<Option<Arc<Engine>>> {
-    ENGINE.get_or_init(|| Mutex::new(None))
-}
-
-fn get_engine() -> Option<Arc<Engine>> {
-    engine_slot().lock().unwrap().clone()
-}
+use rc_proto::proto::MAX_TOUCH_CONTACTS;
 
 /// One for the process: a recreated ViewModel only swaps the object it calls.
 static CALLBACK: OnceLock<Arc<JniCallback>> = OnceLock::new();
@@ -44,20 +39,22 @@ struct Binding {
     obj: GlobalRef,
     // IDs are valid while this class remains loaded, including across a concurrent rebind.
     _class: GlobalRef,
+    state_patch: JMethodID,
+    binary: JMethodID,
+    cursor_pos: JMethodID,
     video: JMethodID,
     pcm: JMethodID,
-    cursor: JMethodID,
-    stats: JMethodID,
 }
 
 impl Binding {
     fn new(env: &mut JNIEnv<'_>, obj: JObject<'_>) -> jni::errors::Result<Self> {
         let class = env.get_object_class(&obj)?;
         Ok(Self {
+            state_patch: env.get_method_id(&class, "onStatePatch", "(ILjava/lang/String;)V")?,
+            binary: env.get_method_id(&class, "onBinary", "(JILjava/lang/String;[B)V")?,
+            cursor_pos: env.get_method_id(&class, "onCursorPos", "(JFFZ)V")?,
             video: env.get_method_id(&class, "onVideoFrame", "(JIZIIJIILjava/nio/ByteBuffer;)V")?,
             pcm: env.get_method_id(&class, "onAudioPcm", "(JIILjava/nio/ByteBuffer;)V")?,
-            cursor: env.get_method_id(&class, "onCursorPos", "(JZII)V")?,
-            stats: env.get_method_id(&class, "onStats", "(JIIILjava/lang/String;)V")?,
             _class: env.new_global_ref(class)?,
             obj: env.new_global_ref(obj)?,
         })
@@ -69,18 +66,6 @@ thread_local! {
 }
 
 impl JniCallback {
-    fn file_event(&self, method: &str, json: &str) {
-        self.with_env(|env, obj| {
-            if let Ok(value) = env.new_string(json) {
-                let _ = env.call_method(obj, method, "(Ljava/lang/String;)V", &[JValue::Object(&value)]);
-            }
-        });
-    }
-
-    fn with_env<F: FnOnce(&mut JNIEnv<'_>, &JObject<'_>)>(&self, f: F) {
-        self.with_binding(|env, b| f(env, b.obj.as_obj()));
-    }
-
     fn with_binding<F: FnOnce(&mut JNIEnv<'_>, &Binding)>(&self, f: F) {
         // Stays attached until the thread exits: attaching and detaching on every
         // callback is a full ART thread registration, ~200 times a second while
@@ -95,7 +80,7 @@ impl JniCallback {
             {
                 return b;
             }
-            let b = self.binding.read().unwrap();
+            let b = self.binding.read().unwrap_or_else(|e| e.into_inner());
             *cache = (self.generation.load(Ordering::Relaxed), Arc::downgrade(&b));
             Arc::clone(&b)
         });
@@ -112,507 +97,167 @@ impl JniCallback {
     }
 }
 
-impl Callback for JniCallback {
-    fn on_file_pending(&self, json: &str) {
-        self.file_event(rc_mobile::files::PENDING_CALLBACK, json);
+extern "C" fn cb_state_patch(_ctx: *mut c_void, domain_id: u32, json_ptr: *const c_char, len: usize) {
+    let Some(cb) = CALLBACK.get() else { return };
+    if json_ptr.is_null() {
+        return;
     }
-
-    fn on_file_transfers_updated(&self, json: &str) {
-        self.file_event(rc_mobile::files::TRANSFERS_CALLBACK, json);
-    }
-
-    fn on_devices_updated(&self, devices_json: &str) {
-        self.with_env(|env, obj| {
-            if let Ok(js) = env.new_string(devices_json) {
-                let _ = env.call_method(
-                    obj,
-                    "onDevicesUpdated",
-                    "(Ljava/lang/String;)V",
-                    &[JValue::Object(&js)],
-                );
-            }
-        });
-    }
-
-    fn on_session_state(&self, token: u64, state: &str, message: &str) {
-        self.with_env(|env, obj| {
-            if let (Ok(s), Ok(m)) = (env.new_string(state), env.new_string(message)) {
-                let _ = env.call_method(
-                    obj,
-                    "onSessionState",
-                    "(JLjava/lang/String;Ljava/lang/String;)V",
-                    &[JValue::Long(token as jlong), JValue::Object(&s), JValue::Object(&m)],
-                );
-            }
-        });
-    }
-
-    fn on_stream_info(&self, token: u64, width: i32, height: i32, encoder: &str, fps: i32, max_kbps: i32) {
-        self.with_env(|env, obj| {
-            if let Ok(enc) = env.new_string(encoder) {
-                let _ = env.call_method(
-                    obj,
-                    "onStreamInfo",
-                    "(JIILjava/lang/String;II)V",
-                    &[
-                        JValue::Long(token as jlong),
-                        JValue::Int(width),
-                        JValue::Int(height),
-                        JValue::Object(&enc),
-                        JValue::Int(fps),
-                        JValue::Int(max_kbps),
-                    ],
-                );
-            }
-        });
-    }
-
-    fn on_monitors(&self, token: u64, monitors_json: &str, current_index: i32) {
-        self.with_env(|env, obj| {
-            if let Ok(js) = env.new_string(monitors_json) {
-                let _ = env.call_method(
-                    obj,
-                    "onMonitors",
-                    "(JLjava/lang/String;I)V",
-                    &[
-                        JValue::Long(token as jlong),
-                        JValue::Object(&js),
-                        JValue::Int(current_index),
-                    ],
-                );
-            }
-        });
-    }
-
-    fn on_windows(&self, token: u64, windows_json: &str) {
-        self.with_env(|env, obj| {
-            if let Ok(js) = env.new_string(windows_json) {
-                let _ = env.call_method(
-                    obj,
-                    "onWindows",
-                    "(JLjava/lang/String;)V",
-                    &[JValue::Long(token as jlong), JValue::Object(&js)],
-                );
-            }
-        });
-    }
-
-    fn on_app_icon(&self, token: u64, app_key: &str, png: &[u8]) {
-        self.with_env(|env, obj| {
-            if let (Ok(k), Ok(arr)) = (env.new_string(app_key), env.byte_array_from_slice(png)) {
-                let _ = env.call_method(
-                    obj,
-                    "onAppIcon",
-                    "(JLjava/lang/String;[B)V",
-                    &[JValue::Long(token as jlong), JValue::Object(&k), JValue::Object(&arr)],
-                );
-            }
-        });
-    }
-
-    fn on_window_thumb(&self, token: u64, hwnd: u64, png: &[u8]) {
-        self.with_env(|env, obj| {
-            if let Ok(arr) = env.byte_array_from_slice(png) {
-                let _ = env.call_method(
-                    obj,
-                    "onWindowThumb",
-                    "(JJ[B)V",
-                    &[
-                        JValue::Long(token as jlong),
-                        JValue::Long(hwnd as i64),
-                        JValue::Object(&arr),
-                    ],
-                );
-            }
-        });
-    }
-
-    fn on_stats(&self, token: u64, fps: i32, kbps: i32, rtt_ms: i32, path_kind: &str) {
-        self.with_binding(|env, b| {
-            if let Ok(pk) = env.new_string(path_kind) {
-                // SAFETY: Binding::new resolved this exact signature on b.obj's class.
-                let _ = unsafe { env.call_method_unchecked(
-                    b.obj.as_obj(), b.stats, ReturnType::Primitive(Primitive::Void),
-                    &[
-                        JValue::Long(token as jlong),
-                        JValue::Int(fps),
-                        JValue::Int(kbps),
-                        JValue::Int(rtt_ms),
-                        JValue::Object(&pk),
-                    ].map(|v| v.as_jni()),
-                ) };
-            }
-        });
-    }
-
-    fn on_hint(&self, token: u64, code: i32, message: &str) {
-        self.with_env(|env, obj| {
-            if let Ok(msg) = env.new_string(message) {
-                let _ = env.call_method(
-                    obj,
-                    "onHint",
-                    "(JILjava/lang/String;)V",
-                    &[
-                        JValue::Long(token as jlong),
-                        JValue::Int(code),
-                        JValue::Object(&msg),
-                    ],
-                );
-            }
-        });
-    }
-
-    fn on_notice(&self, token: u64, message: &str) {
-        self.with_env(|env, obj| {
-            if let Ok(msg) = env.new_string(message) {
-                let _ = env.call_method(
-                    obj,
-                    "onNotice",
-                    "(JLjava/lang/String;)V",
-                    &[JValue::Long(token as jlong), JValue::Object(&msg)],
-                );
-            }
-        });
-    }
-
-    fn on_cursor_shape(
-        &self,
-        token: u64,
-        id: i32,
-        width: i32,
-        height: i32,
-        disp_w: i32,
-        disp_h: i32,
-        hot_x: i32,
-        hot_y: i32,
-        rgba: &[u8],
-    ) {
-        self.with_env(|env, obj| {
-            if let Ok(arr) = env.byte_array_from_slice(rgba) {
-                let _ = env.call_method(
-                    obj,
-                    "onCursorShape",
-                    "(JIIIIIII[B)V",
-                    &[
-                        JValue::Long(token as jlong),
-                        JValue::Int(id),
-                        JValue::Int(width),
-                        JValue::Int(height),
-                        JValue::Int(disp_w),
-                        JValue::Int(disp_h),
-                        JValue::Int(hot_x),
-                        JValue::Int(hot_y),
-                        JValue::Object(&arr),
-                    ],
-                );
-            }
-        });
-    }
-
-    fn on_cursor_use(&self, token: u64, id: i32) {
-        self.with_env(|env, obj| {
-            let _ = env.call_method(
-                obj,
-                "onCursorUse",
-                "(JI)V",
-                &[JValue::Long(token as jlong), JValue::Int(id)],
-            );
-        });
-    }
-
-    fn on_cursor_hidden(&self, token: u64) {
-        self.with_env(|env, obj| {
-            let _ = env.call_method(
-                obj,
-                "onCursorHidden",
-                "(J)V",
-                &[JValue::Long(token as jlong)],
-            );
-        });
-    }
-
-    fn on_cursor_meta(&self, token: u64, kind: i32) {
-        self.with_env(|env, obj| {
-            let _ = env.call_method(
-                obj,
-                "onCursorMeta",
-                "(JI)V",
-                &[JValue::Long(token as jlong), JValue::Int(kind)],
-            );
-        });
-    }
-
-    fn on_cursor_pos(&self, token: u64, visible: bool, x: i32, y: i32) {
-        self.with_binding(|env, b| {
+    let bytes = unsafe { slice::from_raw_parts(json_ptr.cast::<u8>(), len) };
+    let Ok(json) = std::str::from_utf8(bytes) else { return };
+    cb.with_binding(|env, b| {
+        if let Ok(js) = env.new_string(json) {
             // SAFETY: Binding::new resolved this exact signature on b.obj's class.
-            let _ = unsafe { env.call_method_unchecked(
-                b.obj.as_obj(), b.cursor, ReturnType::Primitive(Primitive::Void),
-                &[
-                    JValue::Long(token as jlong),
-                    JValue::Bool(if visible { 1 } else { 0 }),
-                    JValue::Int(x),
-                    JValue::Int(y),
-                ].map(|v| v.as_jni()),
-            ) };
-        });
-    }
+            let _ = unsafe {
+                env.call_method_unchecked(
+                    b.obj.as_obj(),
+                    b.state_patch,
+                    ReturnType::Primitive(Primitive::Void),
+                    &[JValue::Int(domain_id as jint), JValue::Object(&js)].map(|v| v.as_jni()),
+                )
+            };
+        }
+    });
+}
 
-    fn on_ime_target(&self, token: u64, seq: u32, field: u32) {
-        self.with_env(|env, obj| {
-            if let Err(err) = env.call_method(obj, "onImeTarget", "(JJJ)V", &[
-                JValue::Long(token as jlong), JValue::Long(seq.into()), JValue::Long(field.into()),
-            ]) {
-                eprintln!("onImeTarget callback failed: {err}");
-            }
-        });
-    }
-
-    fn on_touch_capability(&self, token: u64, supported: bool) {
-        self.with_env(|env, obj| {
-            let _ = env.call_method(obj, "onTouchCapability", "(JZ)V",
-                &[JValue::Long(token as jlong), JValue::Bool(supported.into())]);
-        });
-    }
-
-    fn on_host_mac(&self, token: u64, mac: bool) {
-        self.with_env(|env, obj| {
-            let _ = env.call_method(obj, "onHostMac", "(JZ)V",
-                &[JValue::Long(token as jlong), JValue::Bool(mac.into())]);
-        });
-    }
-
-    fn on_host_linux(&self, token: u64, linux: bool) {
-        self.with_env(|env, obj| {
-            let _ = env.call_method(obj, "onHostLinux", "(JZ)V",
-                &[JValue::Long(token as jlong), JValue::Bool(linux.into())]);
-        });
-    }
-
-    fn on_relative_mouse(&self, token: u64, active: bool) {
-        self.with_env(|env, obj| {
-            let _ = env.call_method(
-                obj,
-                "onRelativeMouse",
-                "(JZ)V",
-                &[JValue::Long(token as jlong), JValue::Bool(if active { 1 } else { 0 })],
-            );
-        });
-    }
-
-    fn on_vdriver_status(&self, token: u64, status: i32, error: &str) {
-        self.with_env(|env, obj| {
-            if let Ok(err) = env.new_string(error) {
-                let _ = env.call_method(
-                    obj,
-                    "onVdriverStatus",
-                    "(JILjava/lang/String;)V",
+extern "C" fn cb_binary(
+    _ctx: *mut c_void,
+    token: u64,
+    kind: u32,
+    meta_json: *const c_char,
+    ptr: *const u8,
+    len: usize,
+) {
+    let Some(cb) = CALLBACK.get() else { return };
+    let meta = if meta_json.is_null() {
+        ""
+    } else {
+        unsafe { CStr::from_ptr(meta_json) }.to_str().unwrap_or("")
+    };
+    let data = if len == 0 || ptr.is_null() {
+        &[]
+    } else {
+        unsafe { slice::from_raw_parts(ptr, len) }
+    };
+    cb.with_binding(|env, b| {
+        if let (Ok(m), Ok(arr)) = (env.new_string(meta), env.byte_array_from_slice(data)) {
+            // SAFETY: Binding::new resolved this exact signature on b.obj's class.
+            let _ = unsafe {
+                env.call_method_unchecked(
+                    b.obj.as_obj(),
+                    b.binary,
+                    ReturnType::Primitive(Primitive::Void),
                     &[
                         JValue::Long(token as jlong),
-                        JValue::Int(status),
-                        JValue::Object(&err),
-                    ],
-                );
-            }
-        });
-    }
-
-    fn on_gamepad_rumble(&self, token: u64, slot: i32, large_motor: i32, small_motor: i32) {
-        self.with_env(|env, obj| {
-            let _ = env.call_method(
-                obj,
-                "onGamepadRumble",
-                "(JIII)V",
-                &[
-                    JValue::Long(token as jlong),
-                    JValue::Int(slot),
-                    JValue::Int(large_motor),
-                    JValue::Int(small_motor),
-                ],
-            );
-        });
-    }
-
-    fn on_gamepad_driver_status(&self, token: u64, status: i32, error: &str) {
-        self.with_env(|env, obj| {
-            if let Ok(err) = env.new_string(error) {
-                let _ = env.call_method(
-                    obj,
-                    "onGamepadDriverStatus",
-                    "(JILjava/lang/String;)V",
-                    &[
-                        JValue::Long(token as jlong),
-                        JValue::Int(status),
-                        JValue::Object(&err),
-                    ],
-                );
-            }
-        });
-    }
-
-    fn on_vdisplay_error(&self, token: u64, message: &str) {
-        self.with_env(|env, obj| {
-            if let Ok(msg) = env.new_string(message) {
-                let _ = env.call_method(
-                    obj,
-                    "onVdisplayError",
-                    "(JLjava/lang/String;)V",
-                    &[JValue::Long(token as jlong), JValue::Object(&msg)],
-                );
-            }
-        });
-    }
-
-    fn on_privacy_screen_state(&self, token: u64, on: bool, error: &str, allowed: bool, physical: bool) {
-        self.with_env(|env, obj| {
-            if let Ok(err) = env.new_string(error) {
-                let _ = env.call_method(
-                    obj,
-                    "onPrivacyScreenState",
-                    "(JZLjava/lang/String;ZZ)V",
-                    &[
-                        JValue::Long(token as jlong),
-                        JValue::Bool(if on { 1 } else { 0 }),
-                        JValue::Object(&err),
-                        JValue::Bool(if allowed { 1 } else { 0 }),
-                        JValue::Bool(if physical { 1 } else { 0 }),
-                    ],
-                );
-            }
-        });
-    }
-
-    fn on_lock_state(&self, token: u64, locked: bool, can_unlock: bool) {
-        self.with_env(|env, obj| {
-            let _ = env.call_method(
-                obj,
-                "onLockState",
-                "(JZZ)V",
-                &[
-                    JValue::Long(token as jlong),
-                    JValue::Bool(if locked { 1 } else { 0 }),
-                    JValue::Bool(if can_unlock { 1 } else { 0 }),
-                ],
-            );
-        });
-    }
-
-    fn on_unlock_result(&self, token: u64, ok: bool, reason: u8) {
-        self.with_env(|env, obj| {
-            let _ = env.call_method(
-                obj,
-                "onUnlockResult",
-                "(JZI)V",
-                &[
-                    JValue::Long(token as jlong),
-                    JValue::Bool(if ok { 1 } else { 0 }),
-                    JValue::Int(reason as jint),
-                ],
-            );
-        });
-    }
-
-    fn on_vdisplay_pref(&self, token: u64, pref_json: &str) {
-        self.with_env(|env, obj| {
-            if let Ok(js) = env.new_string(pref_json) {
-                let _ = env.call_method(
-                    obj,
-                    "onVdisplayPref",
-                    "(JLjava/lang/String;)V",
-                    &[JValue::Long(token as jlong), JValue::Object(&js)],
-                );
-            }
-        });
-    }
-
-    fn on_audio_state(&self, token: u64, audio_json: &str) {
-        self.with_env(|env, obj| {
-            if let Ok(js) = env.new_string(audio_json) {
-                let _ = env.call_method(
-                    obj,
-                    "onAudioState",
-                    "(JLjava/lang/String;)V",
-                    &[JValue::Long(token as jlong), JValue::Object(&js)],
-                );
-            }
-        });
-    }
-
-    fn on_clipboard(&self, token: u64, format: u8, data: &[u8]) {
-        if !android_clipboard_size(format, data.len()) { return; }
-        self.with_env(|env, obj| {
-            if let Ok(bytes) = env.byte_array_from_slice(data) {
-                let _ = env.call_method(obj, "onClipboard", "(JI[B)V", &[
-                    JValue::Long(token as jlong), JValue::Int(i32::from(format)), JValue::Object(&bytes),
-                ]);
-            }
-        });
-    }
-
-    fn on_audio_pcm(&self, token: u64, sample_rate: i32, channels: i32, pcm16: &[u8]) {
-        self.with_binding(|env, b| {
-            // SAFETY: Kotlin only reads this slice, synchronously, before the callback returns.
-            if let Ok(arr) = unsafe { env.new_direct_byte_buffer(pcm16.as_ptr() as *mut u8, pcm16.len()) } {
-                // SAFETY: Binding::new resolved this exact signature on b.obj's class.
-                let _ = unsafe { env.call_method_unchecked(
-                    b.obj.as_obj(), b.pcm, ReturnType::Primitive(Primitive::Void),
-                    &[
-                        JValue::Long(token as jlong),
-                        JValue::Int(sample_rate),
-                        JValue::Int(channels),
+                        JValue::Int(kind as jint),
+                        JValue::Object(&m),
                         JValue::Object(&arr),
-                    ].map(|v| v.as_jni()),
-                ) };
-            }
-        });
-    }
+                    ]
+                    .map(|v| v.as_jni()),
+                )
+            };
+        }
+    });
+}
 
-    fn on_route_changed(&self, token: u64, relay_only: bool) {
-        self.with_env(|env, obj| {
-            let _ = env.call_method(
-                obj,
-                "onRouteChanged",
-                "(JZ)V",
+extern "C" fn cb_cursor_pos(_ctx: *mut c_void, token: u64, x_norm: f32, y_norm: f32, visible: u8) {
+    let Some(cb) = CALLBACK.get() else { return };
+    cb.with_binding(|env, b| {
+        // SAFETY: Binding::new resolved this exact signature on b.obj's class.
+        let _ = unsafe {
+            env.call_method_unchecked(
+                b.obj.as_obj(),
+                b.cursor_pos,
+                ReturnType::Primitive(Primitive::Void),
                 &[
                     JValue::Long(token as jlong),
-                    JValue::Bool(if relay_only { 1 } else { 0 }),
-                ],
-            );
-        });
-    }
+                    JValue::Float(x_norm as jfloat),
+                    JValue::Float(y_norm as jfloat),
+                    JValue::Bool(visible),
+                ]
+                .map(|v| v.as_jni()),
+            )
+        };
+    });
+}
 
-    fn on_video_frame(
-        &self,
-        token: u64,
-        codec: i32,
-        key: bool,
-        width: i32,
-        height: i32,
-        host_us: i64,
-        epoch: u32,
-        frame: u32,
-        data: &[u8],
-    ) {
-        self.with_binding(|env, b| {
-            // SAFETY: Kotlin only reads this slice, synchronously, before the callback returns.
-            if let Ok(arr) = unsafe { env.new_direct_byte_buffer(data.as_ptr() as *mut u8, data.len()) } {
-                // SAFETY: Binding::new resolved this exact signature on b.obj's class.
-                let _ = unsafe { env.call_method_unchecked(
-                    b.obj.as_obj(), b.video, ReturnType::Primitive(Primitive::Void),
+extern "C" fn cb_video_frame(
+    _ctx: *mut c_void,
+    token: u64,
+    meta: *const RcVideoFrameMeta,
+    data: *const u8,
+    len: usize,
+) {
+    let Some(cb) = CALLBACK.get() else { return };
+    if meta.is_null() {
+        return;
+    }
+    let m = unsafe { *meta };
+    let buf_ptr = if len == 0 || data.is_null() {
+        NonNull::<u8>::dangling().as_ptr()
+    } else {
+        data as *mut u8
+    };
+    cb.with_binding(|env, b| {
+        // SAFETY: Kotlin only reads this slice, synchronously, before the callback returns.
+        if let Ok(arr) = unsafe { env.new_direct_byte_buffer(buf_ptr, len) } {
+            // SAFETY: Binding::new resolved this exact signature on b.obj's class.
+            let _ = unsafe {
+                env.call_method_unchecked(
+                    b.obj.as_obj(),
+                    b.video,
+                    ReturnType::Primitive(Primitive::Void),
                     &[
                         JValue::Long(token as jlong),
-                        JValue::Int(codec),
-                        JValue::Bool(if key { 1 } else { 0 }),
-                        JValue::Int(width),
-                        JValue::Int(height),
-                        JValue::Long(host_us),
-                        JValue::Int(epoch as jint),
-                        JValue::Int(frame as jint),
+                        JValue::Int(m.codec),
+                        JValue::Bool(m.key),
+                        JValue::Int(m.width),
+                        JValue::Int(m.height),
+                        JValue::Long(m.host_us),
+                        JValue::Int(m.epoch as jint),
+                        JValue::Int(m.frame as jint),
                         JValue::Object(&arr),
-                    ].map(|v| v.as_jni()),
-                ) };
-            }
-        });
-    }
+                    ]
+                    .map(|v| v.as_jni()),
+                )
+            };
+        }
+    });
+}
+
+extern "C" fn cb_audio_pcm(
+    _ctx: *mut c_void,
+    token: u64,
+    rate: u32,
+    channels: u8,
+    pcm_le: *const u8,
+    len: usize,
+) {
+    let Some(cb) = CALLBACK.get() else { return };
+    let buf_ptr = if len == 0 || pcm_le.is_null() {
+        NonNull::<u8>::dangling().as_ptr()
+    } else {
+        pcm_le as *mut u8
+    };
+    cb.with_binding(|env, b| {
+        // SAFETY: Kotlin only reads this slice, synchronously, before the callback returns.
+        if let Ok(arr) = unsafe { env.new_direct_byte_buffer(buf_ptr, len) } {
+            // SAFETY: Binding::new resolved this exact signature on b.obj's class.
+            let _ = unsafe {
+                env.call_method_unchecked(
+                    b.obj.as_obj(),
+                    b.pcm,
+                    ReturnType::Primitive(Primitive::Void),
+                    &[
+                        JValue::Long(token as jlong),
+                        JValue::Int(rate as jint),
+                        JValue::Int(channels as jint),
+                        JValue::Object(&arr),
+                    ]
+                    .map(|v| v.as_jni()),
+                )
+            };
+        }
+    });
 }
 
 fn jstr(env: &mut JNIEnv<'_>, s: JString<'_>) -> String {
@@ -626,10 +271,7 @@ fn to_jstring(env: &mut JNIEnv<'_>, s: &str) -> jstring {
 }
 
 /// Lets iroh read the system DNS servers (`LinkProperties.getDnsServers()`)
-/// through the application context. Without it iroh has only its fallback
-/// public resolvers, which some networks block or intercept: then no relay
-/// host name resolves and the phone is on no relay at all. Once per process;
-/// the context stays valid until the process exits (a leaked global ref).
+/// through the application context. Once per process; leaked global ref.
 fn install_dns_context(env: &mut JNIEnv<'_>, vm: &JavaVM, app_context: &JObject<'_>) {
     static ONCE: std::sync::Once = std::sync::Once::new();
     #[cfg(target_os = "android")]
@@ -638,7 +280,7 @@ fn install_dns_context(env: &mut JNIEnv<'_>, vm: &JavaVM, app_context: &JObject<
             log::warn!("no global ref for the application context: system DNS unavailable");
             return;
         };
-        let raw_ctx = ctx.as_obj().as_raw().cast::<std::ffi::c_void>();
+        let raw_ctx = ctx.as_obj().as_raw().cast::<c_void>();
         std::mem::forget(ctx);
         // SAFETY: the VM lives as long as the process, and the context is a
         // global ref that is never deleted.
@@ -655,13 +297,11 @@ pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeInit(
     app_context: JObject<'_>,
     files_dir: JString<'_>,
     device_name: JString<'_>,
+    lang: JString<'_>,
     callback: JObject<'_>,
 ) -> jstring {
     #[cfg(target_os = "android")]
     {
-        // iroh's per-packet spans (poll_send, handle_message, tx) come
-        // through at info and flood logcat: iroh keeps warnings only. The
-        // app's own info lines (dials, refusals, closes) are rare.
         let (level, filter) = if cfg!(debug_assertions) {
             (log::LevelFilter::Info, "info,iroh=warn,iroh_relay=warn,noq_proto=warn,noq=warn")
         } else {
@@ -675,8 +315,9 @@ pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeInit(
         );
     }
 
-    let dir = PathBuf::from(jstr(&mut env, files_dir));
+    let dir = jstr(&mut env, files_dir);
     let name = jstr(&mut env, device_name);
+    let lang = jstr(&mut env, lang);
     let Ok(vm) = env.get_java_vm() else {
         return to_jstring(&mut env, "failed to acquire JavaVM");
     };
@@ -686,558 +327,173 @@ pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeInit(
         Err(_) if env.exception_check().unwrap_or(true) => return std::ptr::null_mut(),
         Err(e) => return to_jstring(&mut env, &format!("failed to bind callback: {e}")),
     };
-    let cb = CALLBACK.get_or_init(|| Arc::new(JniCallback {
-        vm, binding: RwLock::new(binding.clone()), generation: AtomicU64::new(0),
-    }));
+    let cb = CALLBACK.get_or_init(|| {
+        Arc::new(JniCallback {
+            vm,
+            binding: RwLock::new(binding.clone()),
+            generation: AtomicU64::new(0),
+        })
+    });
     {
-        let mut slot = cb.binding.write().unwrap();
+        let mut slot = cb.binding.write().unwrap_or_else(|e| e.into_inner());
         *slot = binding;
         cb.generation.fetch_add(1, Ordering::Release);
     }
 
-    let mut slot = engine_slot().lock().unwrap();
-    if let Some(eng) = slot.clone() {
-        drop(slot);
-        eng.callback_replaced();
-        return to_jstring(&mut env, "");
-    }
-    match Engine::start(dir, name, cb.clone()) {
-        Ok(eng) => {
-            *slot = Some(Arc::new(eng));
-            to_jstring(&mut env, "")
-        }
-        Err(e) => to_jstring(&mut env, &format!("{e:#}")),
+    let cfg = serde_json::json!({
+        "platform": "android",
+        "files_dir": dir,
+        "device_name": name,
+        "lang": lang,
+        "audio_allowed": true,
+    })
+    .to_string();
+    let Ok(c_cfg) = CString::new(cfg) else {
+        return to_jstring(&mut env, "invalid init config");
+    };
+    let callbacks = RcCallbacksV2 {
+        ctx: std::ptr::null_mut(),
+        on_state_patch: Some(cb_state_patch),
+        on_binary: Some(cb_binary),
+        on_cursor_pos: Some(cb_cursor_pos),
+        on_video_frame: Some(cb_video_frame),
+        on_audio_pcm: Some(cb_audio_pcm),
+    };
+    let rc = unsafe { rc_init(c_cfg.as_ptr(), callbacks) };
+    if rc == RC_OK {
+        to_jstring(&mut env, "")
+    } else {
+        to_jstring(&mut env, &format!("rc_init failed ({rc})"))
     }
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSetBroadcasts(
+pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_dispatchJson(
     mut env: JNIEnv<'_>,
     _cls: JClass<'_>,
-    csv: JString<'_>,
-) {
-    let raw = jstr(&mut env, csv);
-    let addrs: Vec<Ipv4Addr> = raw
-        .split([',', ' '])
-        .map(str::trim)
-        .filter_map(|s| s.parse::<Ipv4Addr>().ok())
-        .collect();
-    if let Some(eng) = get_engine() {
-        eng.set_broadcast_addrs(addrs);
+    req_json: JString<'_>,
+) -> jstring {
+    let raw = jstr(&mut env, req_json);
+    let Ok(c_req) = CString::new(raw) else {
+        return to_jstring(&mut env, r#"{"ok":false,"error":"interior nul"}"#);
+    };
+    let ptr = unsafe { rc_dispatch_json(c_req.as_ptr()) };
+    if ptr.is_null() {
+        return to_jstring(&mut env, r#"{"ok":false,"error":"null response"}"#);
     }
+    let resp = unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned();
+    unsafe { rc_string_free(ptr) };
+    to_jstring(&mut env, &resp)
 }
 
-/// `csv`: the current network's IPv4 addresses as `a.b.c.d/prefix`.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSetLocalSubnets(
-    mut env: JNIEnv<'_>,
-    _cls: JClass<'_>,
-    csv: JString<'_>,
-) {
-    let raw = jstr(&mut env, csv);
-    if let Some(eng) = get_engine() {
-        eng.set_local_subnets(&raw);
-    }
+pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeFeedGyro(
+    _env: JNIEnv<'_>, _cls: JClass<'_>, token: jlong, gx: jfloat, gy: jfloat, gz: jfloat,
+    dt: jfloat, rotation: jint,
+) -> jint {
+    rc_feed_gyro(token as u64, gx, gy, gz, dt, rotation as u8)
 }
 
-fn file_operation(env: &mut JNIEnv<'_>, json: JString<'_>, op: rc_mobile::files::Operation) -> jboolean {
-    let json = jstr(env, json);
-    let Some(eng) = get_engine() else { return 0 };
-    if let Err(_err) = eng.file_operation(op, &json) {
-        #[cfg(target_os = "android")]
-        log::warn!("file_operation {op:?} rejected: {_err}");
+// Insets and cursor placement can change each display frame; use the same shared math
+// without allocating JSON on Android's layout thread. Android already supplies bottom insets.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_imeLift(
+    _env: *mut jni::sys::JNIEnv, _cls: jni::sys::jclass, x: jfloat, y: jfloat, height: jfloat, bottom: jint,
+    margin: jfloat, has_bar: jboolean, left: jfloat, top: jfloat, right: jfloat, bar_bottom: jfloat,
+) -> jfloat {
+    use rc_mobile::input::keyboard::{ImePoint, ImeRect, ime_lift};
+    let bar = (has_bar != 0).then_some(ImeRect { left, top, right, bottom: bar_bottom });
+    ime_lift(ImePoint { x, y }, height, 0., bottom as f32, margin, bar)
+}
+
+#[test]
+fn android_ime_insets_and_floating_bar() {
+    let shift = |x, y, bottom, bar: Option<[f32; 4]>| {
+        let [l,t,r,b] = bar.unwrap_or_default();
+        Java_com_rc_android_nativebridge_RcNative_imeLift(std::ptr::null_mut(),std::ptr::null_mut(),
+            x,y,1000.,bottom,20.,bar.is_some().into(),l,t,r,b)
+    };
+    let top = Some([0., 0., 200., 70.]);
+    let moved = Some([40., 65., 180., 110.]);
+    assert_eq!(990. + shift(100.,990.,500,top), 480.);
+    assert_eq!(shift(100.,350.,500,top), 0.);
+    assert_eq!(shift(100.,990.,0,top), 0.);
+    assert_eq!(shift(100.,990.,0,None), 0.);
+    assert_eq!(10. + shift(100.,10.,500,top), 90.);
+    assert_eq!(100. + shift(100.,100.,0,moved), 130.);
+    assert_eq!(shift(200.,100.,0,moved), 0.);
+    assert_eq!(shift(100.,12.,0,moved), 0.);
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_dockIconLayout(
+    mut env: JNIEnv<'_>, _cls: JClass<'_>, argb: JIntArray<'_>, w: jint, h: jint,
+    canvas: jint, rects: JFloatArray<'_>,
+) -> jboolean {
+    use jni::objects::ReleaseMode;
+    use rc_mobile::media::dock_icon::{Fit, layout};
+
+    // Kotlin owns this scratch array exclusively for the duration of the synchronous call.
+    let Ok(mut colors) = (unsafe { env.get_array_elements(&argb, ReleaseMode::CopyBack) }) else {
         return 0;
-    }
-    1
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSendFiles(
-    mut env: JNIEnv<'_>, _cls: JClass<'_>, json: JString<'_>,
-) -> jboolean {
-    file_operation(&mut env, json, rc_mobile::files::Operation::SendFiles)
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSendFileText(
-    mut env: JNIEnv<'_>, _cls: JClass<'_>, json: JString<'_>,
-) -> jboolean {
-    file_operation(&mut env, json, rc_mobile::files::Operation::SendText)
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeCancelFileTransfer(
-    mut env: JNIEnv<'_>, _cls: JClass<'_>, json: JString<'_>,
-) -> jboolean {
-    file_operation(&mut env, json, rc_mobile::files::Operation::CancelTransfer)
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeRetryFileTransfer(
-    mut env: JNIEnv<'_>, _cls: JClass<'_>, json: JString<'_>,
-) -> jboolean {
-    file_operation(&mut env, json, rc_mobile::files::Operation::RetryTransfer)
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeOpenFileTransferDir(
-    _env: JNIEnv<'_>,
-    _cls: JClass<'_>,
-) {
-    if let Some(eng) = get_engine() {
-        eng.open_file_transfer_dir();
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSetLanguage(
-    mut env: JNIEnv<'_>,
-    _cls: JClass<'_>,
-    lang: JString<'_>,
-) {
-    let lang = jstr(&mut env, lang);
-    rc_proto::i18n::set_lang(&lang);
-    if let Some(eng) = get_engine() {
-        eng.set_language(&lang);
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSetSelfForm(
-    _env: JNIEnv<'_>,
-    _cls: JClass<'_>,
-    form: jint,
-) {
-    if let Some(eng) = get_engine() {
-        eng.set_self_form(form.clamp(0, u8::MAX as i32) as u8);
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeTriggerScan(
-    _env: JNIEnv<'_>,
-    _cls: JClass<'_>,
-) {
-    if let Some(eng) = get_engine() {
-        eng.trigger_scan();
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeDecodeRoom(
-    mut env: JNIEnv<'_>, _cls: JClass<'_>, value: JString<'_>,
-) -> jstring {
-    let code = jstr(&mut env, value);
-    let json = rc_mobile::easytier_plugin::decode_room(&code).ok()
-        .and_then(|r| serde_json::to_string(&r).ok()).unwrap_or_default();
-    to_jstring(&mut env, &json)
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSetEasyTier(
-    mut env: JNIEnv<'_>, _cls: JClass<'_>, value: JString<'_>,
-) -> jboolean {
-    let code = jstr(&mut env, value);
-    get_engine().is_some_and(|e| e.set_easytier(&code).is_ok()) as jboolean
-}
-
-/// The default network changed (from a debounced `ConnectivityManager` callback).
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeNetworkChanged(
-    _env: JNIEnv<'_>,
-    _cls: JClass<'_>,
-) {
-    if let Some(eng) = get_engine() {
-        eng.network_changed();
-    }
-}
-
-/// The app came to the foreground: redial now, skipping any backoff.
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeOnForeground(
-    _env: JNIEnv<'_>,
-    _cls: JClass<'_>,
-) {
-    if let Some(eng) = get_engine() {
-        eng.on_foreground();
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeOnBackground(
-    _env: JNIEnv<'_>,
-    _cls: JClass<'_>,
-) {
-    if let Some(eng) = get_engine() {
-        eng.on_background();
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativePasteCode(
-    mut env: JNIEnv<'_>,
-    _cls: JClass<'_>,
-    text: JString<'_>,
-) -> jstring {
-    let code = jstr(&mut env, text);
-    let res = match get_engine() {
-        Some(eng) => eng.paste_code(&code),
-        None => engine::PasteResult {
-            ok: false,
-            kind: "none".into(),
-            message: rc_proto::i18n::tr("引擎尚未初始化", "Engine not initialized").into(),
-            device_id: None,
-        },
     };
-    let json = serde_json::to_string(&res).unwrap_or_else(|_| r#"{"ok":false}"#.into());
-    to_jstring(&mut env, &json)
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeConnect(
-    mut env: JNIEnv<'_>,
-    _cls: JClass<'_>,
-    id_hex: JString<'_>,
-    fit_w: jint,
-    fit_h: jint,
-    fps: jint,
-    relay_only: jboolean,
-    screen_w: jint,
-    screen_h: jint,
-    screen_hz: jint,
-    session_token: jlong,
-) -> jstring {
-    let id = jstr(&mut env, id_hex);
-    let res = match get_engine() {
-        Some(eng) => eng.connect_with_watch_windows_token(
-            &id,
-            u16c(fit_w),
-            u16c(fit_h),
-            fps.clamp(0, 120) as u8,
-            relay_only != 0,
-            u16c(screen_w),
-            u16c(screen_h),
-            u16c(screen_hz),
-            rc_proto::proto::WIN_WATCH_FULL,
-            session_token as u64,
-        ),
-        None => Err(anyhow::anyhow!("{}", rc_proto::i18n::tr("引擎尚未初始化", "Engine not initialized"))),
+    let mut rgba: Vec<_> = colors.iter().map(|v| {
+        let [a, r, g, b] = v.to_be_bytes();
+        [r, g, b, a]
+    }).collect();
+    let Some(icon) = layout(&mut rgba, w as usize, h as usize, canvas as u16, Fit::Tight) else {
+        return 0;
     };
-    match res {
-        Ok(()) => to_jstring(&mut env, ""),
-        Err(e) => to_jstring(&mut env, &format!("{e:#}")),
+    for (dst, [r, g, b, a]) in colors.iter_mut().zip(rgba) {
+        *dst = i32::from_be_bytes([a, r, g, b]);
     }
+    let c = icon.crop;
+    let [x, y, dw, dh] = icon.dest;
+    let rect = [c.x as f32, c.y as f32, c.w as f32, c.h as f32, x, y, x + dw, y + dh];
+    env.set_float_array_region(&rects, 0, &rect).is_ok().into()
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSetHevcSupported(
-    _env: JNIEnv<'_>,
+pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeFeedTouch(
+    env: JNIEnv<'_>,
     _cls: JClass<'_>,
-    supported: jboolean,
-) {
-    if let Some(eng) = get_engine() {
-        eng.set_hevc_supported(supported != 0);
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeFallbackToH264(
-    _env: JNIEnv<'_>,
-    _cls: JClass<'_>,
-    session_token: jlong,
-) -> jboolean {
-    get_engine().is_some_and(|eng| eng.fallback_to_h264(session_token as u64)) as jboolean
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSetRelayOnly(
-    _env: JNIEnv<'_>,
-    _cls: JClass<'_>,
-    relay_only: jboolean,
-) {
-    if let Some(eng) = get_engine() {
-        eng.set_relay_only(relay_only != 0);
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeDisconnect(
-    _env: JNIEnv<'_>,
-    _cls: JClass<'_>,
-) {
-    if let Some(eng) = get_engine() {
-        eng.disconnect();
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSetAudioDeviceRate(
-    _env: JNIEnv<'_>,
-    _cls: JClass<'_>,
-    rate_hz: jint,
-) {
-    if let Some(eng) = get_engine() {
-        eng.set_audio_device_rate(rate_hz);
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeToggleAudioEnabled(
-    _env: JNIEnv<'_>,
-    _cls: JClass<'_>,
-) {
-    if let Some(eng) = get_engine() {
-        eng.toggle_audio_enabled();
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSetAudioVolume(
-    _env: JNIEnv<'_>,
-    _cls: JClass<'_>,
-    volume: jint,
-    commit: jboolean,
-) {
-    if let Some(eng) = get_engine() {
-        eng.set_audio_volume(volume, commit != 0);
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSetAudioOptions(
-    _env: JNIEnv<'_>,
-    _cls: JClass<'_>,
-    lossless: jboolean,
-    channels: jint,
-) {
-    if let Some(eng) = get_engine() {
-        eng.set_audio_options(lossless != 0, channels);
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSetHostAudioVolume(
-    _env: JNIEnv<'_>,
-    _cls: JClass<'_>,
-    volume: jint,
-    commit: jboolean,
-) {
-    if let Some(eng) = get_engine() {
-        eng.set_host_audio_volume(volume, commit != 0);
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeToggleHostAudioMute(
-    _env: JNIEnv<'_>,
-    _cls: JClass<'_>,
-) {
-    if let Some(eng) = get_engine() {
-        eng.toggle_host_audio_mute();
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSetMonitorDpi(
-    mut env: JNIEnv<'_>,
-    _cls: JClass<'_>,
-    id: JString<'_>,
-    dpi: jint,
-) {
-    if let (Some(eng), Ok(dpi)) = (get_engine(), u16::try_from(dpi)) {
-        eng.set_monitor_dpi(jstr(&mut env, id), dpi);
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSelectMonitor(
-    _env: JNIEnv<'_>,
-    _cls: JClass<'_>,
-    index: jint,
-) {
-    if let Some(eng) = get_engine() {
-        eng.select_monitor(index.clamp(0, 255) as u8);
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeFocusWindow(
-    _env: JNIEnv<'_>,
-    _cls: JClass<'_>,
-    hwnd: jlong,
-) {
-    if let Some(eng) = get_engine() {
-        eng.focus_window(hwnd as u64);
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeMoveWindowToMonitor(
-    _env: JNIEnv<'_>,
-    _cls: JClass<'_>,
-    hwnd: jlong,
-    monitor: jint,
-) {
-    if let Some(eng) = get_engine() {
-        eng.move_window_to_monitor(hwnd as u64, monitor.clamp(0, 255) as u8);
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSendText(
-    mut env: JNIEnv<'_>,
-    _cls: JClass<'_>,
-    text: JString<'_>,
-) {
-    let s = jstr(&mut env, text);
-    if !s.is_empty()
-        && let Some(eng) = get_engine()
+    token: jlong,
+    words: JIntArray<'_>,
+    now_ms: jlong,
+) -> jint {
+    let Ok(len) = env.get_array_length(&words) else {
+        return RC_ERR_INVALID_ARG;
+    };
+    let mut buf = [0i32; MAX_TOUCH_CONTACTS * 4];
+    let Some(words_buf) = buf.get_mut(..len as usize) else {
+        return RC_ERR_INVALID_ARG;
+    };
+    if !words_buf.len().is_multiple_of(4) || env.get_int_array_region(&words, 0, words_buf).is_err()
     {
-        eng.send_text(&s);
+        return RC_ERR_INVALID_ARG;
     }
+    let mut contacts = [RcTouchContact { id: 0, phase: 0, x: 0, y: 0 }; MAX_TOUCH_CONTACTS];
+    let count = words_buf.len() / 4;
+    for (dst, v) in contacts[..count].iter_mut().zip(words_buf.chunks_exact(4)) {
+        let (Ok(id), Ok(phase), Ok(x), Ok(y)) = (
+            u8::try_from(v[0]),
+            u8::try_from(v[1]),
+            u16::try_from(v[2]),
+            u16::try_from(v[3]),
+        ) else {
+            return RC_ERR_INVALID_ARG;
+        };
+        *dst = RcTouchContact { id, phase, x, y };
+    }
+    unsafe { rc_feed_touch(token as u64, contacts.as_ptr(), count, now_ms) }
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSendUnlock(
-    mut env: JNIEnv<'_>,
-    _cls: JClass<'_>,
-    secret: JString<'_>,
-    is_pin: jboolean,
-    auto: jboolean,
-) {
-    let s = jstr(&mut env, secret);
-    if !s.is_empty()
-        && let Some(eng) = get_engine()
-    {
-        eng.send_unlock(s, is_pin != 0, auto != 0);
-    }
-}
-
-// Match ClipboardPayload's tighter Android Binder/bitmap budget before allocating JNI arrays.
-fn android_clipboard_size(format: u8, len: usize) -> bool {
-    match format {
-        rc_mobile::clipboard::FORMAT_TEXT => (1..=256 << 10).contains(&len),
-        rc_mobile::clipboard::FORMAT_PNG => (1..=16 << 20).contains(&len),
-        _ => false,
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSendClipboard(
-    env: JNIEnv<'_>, _cls: JClass<'_>, format: jint, data: jni::objects::JByteArray<'_>,
-) {
-    let (Ok(format), Ok(len)) = (u8::try_from(format), env.get_array_length(&data)) else { return };
-    if !android_clipboard_size(format, len as usize) { return; }
-    if let (Some(eng), Ok(bytes)) = (get_engine(), env.convert_byte_array(data)) {
-        eng.send_clipboard(format, bytes);
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeRequestKeyframe(
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeFeedStylus(
     _env: JNIEnv<'_>,
     _cls: JClass<'_>,
-) {
-    if let Some(eng) = get_engine() {
-        eng.request_keyframe();
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSetWatchWindows(
-    _env: JNIEnv<'_>,
-    _cls: JClass<'_>,
-    mode: jint,
-) {
-    if let Some(eng) = get_engine() {
-        eng.set_watch_windows(mode.clamp(0, 2) as u8);
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSetQuality(
-    _env: JNIEnv<'_>,
-    _cls: JClass<'_>,
-    fit_w: jint,
-    fit_h: jint,
-    short_side: jint,
-    fps: jint,
-    kbps: jint,
-    yuv444: jboolean,
-    auto_fps: jboolean,
-) {
-    if let Some(eng) = get_engine() {
-        eng.set_quality(
-            u16c(fit_w),
-            u16c(fit_h),
-            u16c(short_side),
-            fps.clamp(0, u8::MAX as i32) as u8,
-            kbps.max(0) as u32,
-            yuv444 != 0,
-            auto_fps != 0,
-        );
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSendMouseMove(
-    _env: JNIEnv<'_>,
-    _cls: JClass<'_>,
-    x: jint,
-    y: jint,
-) {
-    if let Some(eng) = get_engine() {
-        eng.send_mouse_move(u16c(x), u16c(y));
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSendMouseButton(
-    _env: JNIEnv<'_>,
-    _cls: JClass<'_>,
-    button: jint,
-    down: jboolean,
-) {
-    if let Some(eng) = get_engine() {
-        eng.send_mouse_button(button.clamp(0, 4) as u8, down != 0);
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeImeTapUp(
-    _env: JNIEnv<'_>, _cls: JClass<'_>, token: jlong, seq: jlong,
-) {
-    if let (Some(eng), Ok(seq)) = (get_engine(), u32::try_from(seq)) {
-        eng.ime_tap_up(token as u64, seq);
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeImeProbe(
-    _env: JNIEnv<'_>, _cls: JClass<'_>, session_id: jlong, seq: jint, x: jfloat, y: jfloat,
-) {
-    if let (Some(eng), Ok(seq)) = (get_engine(), u32::try_from(seq)) {
-        eng.ime_probe(session_id as u64, seq, x, y);
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSendTouchFrame(
-    env: JNIEnv<'_>, _cls: JClass<'_>, words: jni::objects::JIntArray<'_>,
-) {
-    let Ok(len) = env.get_array_length(&words) else { return };
-    let mut buf = [0i32; rc_proto::proto::MAX_TOUCH_CONTACTS * 4];
-    let Some(words_buf) = buf.get_mut(..len as usize) else { return };
-    if words_buf.len() % 4 != 0 || env.get_int_array_region(&words, 0, words_buf).is_err() { return; }
-    if let (Some(frame), Some(eng)) = (unpack_touch_words(words_buf), get_engine()) {
-        eng.send_touch_frame(frame);
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSendPen(
-    _env: JNIEnv<'_>,
-    _cls: JClass<'_>,
+    token: jlong,
     phase: jint,
     x: jint,
     y: jint,
@@ -1245,75 +501,78 @@ pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSendPen(
     tilt_x: jint,
     tilt_y: jint,
     flags: jint,
-) {
-    if let Some(eng) = get_engine() {
-        eng.send_pen(
-            phase.clamp(0, 4) as u8,
-            u16c(x),
-            u16c(y),
-            pressure.clamp(0, 1024) as u16,
-            tilt_x.clamp(-90, 90) as i8,
-            tilt_y.clamp(-90, 90) as i8,
-            flags.clamp(0, 255) as u8,
-        );
+    now_ms: jlong,
+) -> jint {
+    if !matches!(phase, 1..=4 | 0x81..=0x84) {
+        return RC_ERR_INVALID_ARG;
     }
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSendMouseDelta(
-    _env: JNIEnv<'_>,
-    _cls: JClass<'_>,
-    dx: jint,
-    dy: jint,
-) {
-    if let Some(eng) = get_engine() {
-        eng.send_mouse_delta(i16c(dx), i16c(dy));
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeCreateVirtualDisplay(
-    mut env: JNIEnv<'_>,
-    _cls: JClass<'_>,
-    id_hex: JString<'_>,
-    follow_controller: jboolean,
-    width: jint,
-    height: jint,
-    hz: jint,
-    mark_has_auto: jboolean,
-    is_auto_kind: jboolean,
-) {
-    let id = jstr(&mut env, id_hex);
-    if let Some(eng) = get_engine() {
-        eng.create_virtual_display(
-            &id,
-            follow_controller != 0,
-            u16c(width),
-            u16c(height),
-            u16c(hz),
-            mark_has_auto != 0,
-            is_auto_kind != 0,
-        );
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeCloseVirtualDisplay(
-    mut env: JNIEnv<'_>,
-    _cls: JClass<'_>,
-    id: JString<'_>,
-) {
-    let id = jstr(&mut env, id);
-    if let Some(eng) = get_engine() {
-        eng.close_virtual_display(&id);
-    }
+    rc_feed_stylus(
+        token as u64,
+        phase as u8,
+        u16c(x),
+        u16c(y),
+        pressure.clamp(0, 1024) as u16,
+        tilt_x.clamp(-90, 90) as i8,
+        tilt_y.clamp(-90, 90) as i8,
+        flags.clamp(0, 255) as u8,
+        now_ms,
+    )
 }
 
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
-pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSendGamepadState(
+pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeFeedMouse(
     _env: JNIEnv<'_>,
     _cls: JClass<'_>,
+    token: jlong,
+    kind: jint,
+    x: jint,
+    y: jint,
+    buttons: jint,
+    dx: jint,
+    dy: jint,
+    now_ms: jlong,
+) -> jint {
+    rc_feed_mouse(
+        token as u64,
+        kind.clamp(0, 255) as u8,
+        u16c(x),
+        u16c(y),
+        buttons.clamp(0, 255) as u8,
+        i16c(dx),
+        i16c(dy),
+        now_ms,
+    )
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeFeedKey(
+    _env: JNIEnv<'_>,
+    _cls: JClass<'_>,
+    token: jlong,
+    scan: jint,
+    down: jboolean,
+) -> jint {
+    rc_feed_key(token as u64, u16c(scan), u8::from(down != 0))
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeFeedText(
+    mut env: JNIEnv<'_>,
+    _cls: JClass<'_>,
+    token: jlong,
+    text: JString<'_>,
+) -> jint {
+    let s = jstr(&mut env, text);
+    unsafe { rc_feed_text(token as u64, s.as_ptr(), s.len()) }
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeFeedGamepad(
+    _env: JNIEnv<'_>,
+    _cls: JClass<'_>,
+    token: jlong,
     slot: jint,
     active_mask: jint,
     buttons: jint,
@@ -1323,155 +582,100 @@ pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSendGamep
     ly: jint,
     rx: jint,
     ry: jint,
-) {
-    if let Some(eng) = get_engine() {
-        eng.send_gamepad_state(rc_proto::proto::GamepadState {
-            slot: slot.clamp(0, 3) as u8,
-            active_mask: active_mask.clamp(0, 0x0F) as u8,
-            buttons: buttons.clamp(0, u16::MAX as i32) as u16,
-            lt: lt.clamp(0, u8::MAX as i32) as u8,
-            rt: rt.clamp(0, u8::MAX as i32) as u8,
-            lx: i16c(lx),
-            ly: i16c(ly),
-            rx: i16c(rx),
-            ry: i16c(ry),
-        });
+) -> jint {
+    // The Android producer always supplies a real four-slot bitmap, never the legacy sentinel.
+    if !(0..=0x0f).contains(&active_mask) {
+        return RC_ERR_INVALID_ARG;
     }
+    rc_feed_gamepad(
+        token as u64,
+        slot.clamp(0, 3) as u8,
+        active_mask as u8,
+        buttons.clamp(0, u16::MAX as i32) as u16,
+        lt.clamp(0, 255) as u8,
+        rt.clamp(0, 255) as u8,
+        i16c(lx),
+        i16c(ly),
+        i16c(rx),
+        i16c(ry),
+    )
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeInstallVirtualDisplayDriver(
-    _env: JNIEnv<'_>,
+pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeTickFrame(
+    env: JNIEnv<'_>,
     _cls: JClass<'_>,
-) {
-    if let Some(eng) = get_engine() {
-        eng.install_virtual_display_driver();
+    token: jlong,
+    now_ms: jlong,
+    out_floats: JFloatArray<'_>,
+    out_longs: JLongArray<'_>,
+) -> jint {
+    if env.get_array_length(&out_floats).unwrap_or(0) < 3
+        || env.get_array_length(&out_longs).unwrap_or(0) < 3
+    {
+        return RC_ERR_INVALID_ARG;
     }
+    let mut effects = RcFrameEffects::default();
+    let status = unsafe { rc_tick_frame(token as u64, now_ms, &mut effects) };
+    if status != RC_OK {
+        return status;
+    }
+    let floats = [effects.viewport_scale, effects.viewport_pan_x, effects.viewport_pan_y];
+    let longs = [i64::from(effects.haptics_cue), i64::from(effects.wants_vsync), effects.next_deadline_ms];
+    if env.set_float_array_region(&out_floats, 0, &floats).is_err()
+        || env.set_long_array_region(&out_longs, 0, &longs).is_err()
+    {
+        return RC_ERR_INVALID_ARG;
+    }
+    RC_OK
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeInstallGamepadDriver(
-    _env: JNIEnv<'_>,
+pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeImeEvent(
+    env: JNIEnv<'_>,
     _cls: JClass<'_>,
-) {
-    if let Some(eng) = get_engine() {
-        eng.install_gamepad_driver();
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSetPrivacyScreen(
-    _env: JNIEnv<'_>,
-    _cls: JClass<'_>,
-    on: jboolean,
-) {
-    if let Some(eng) = get_engine() {
-        eng.set_privacy_screen(on != 0);
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSetPrivacyOverlay(
-    mut env: JNIEnv<'_>,
-    _cls: JClass<'_>,
-    id_hex: JString<'_>,
-    session_token: jlong,
-    overlay: jboolean,
-) {
-    let id = jstr(&mut env, id_hex);
-    if let Some(eng) = get_engine() {
-        eng.set_session_privacy_overlay(&id, session_token as u64, overlay != 0);
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSendLockOnDisconnect(
-    mut env: JNIEnv<'_>,
-    _cls: JClass<'_>,
-    id_hex: JString<'_>,
-    session_token: jlong,
-    on: jboolean,
-) {
-    if let Some(eng) = get_engine() {
-        eng.send_lock_on_disconnect(&jstr(&mut env, id_hex), session_token as u64, on != 0);
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSendWheel(
-    _env: JNIEnv<'_>,
-    _cls: JClass<'_>,
-    delta: jint,
-    horizontal: jboolean,
-) {
-    if let Some(eng) = get_engine() {
-        eng.send_wheel(i16c(delta), horizontal != 0);
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSendKey(
-    _env: JNIEnv<'_>,
-    _cls: JClass<'_>,
-    scan: jint,
-    down: jboolean,
-) {
-    if let Some(eng) = get_engine() {
-        eng.send_key(u16c(scan), down != 0);
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeReleaseAll(
-    _env: JNIEnv<'_>,
-    _cls: JClass<'_>,
-) {
-    if let Some(eng) = get_engine() {
-        eng.send_release_all();
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeDiagnoseNetwork(
-    mut env: JNIEnv<'_>,
-    _cls: JClass<'_>,
-    net_info_json: JString<'_>,
-) -> jstring {
-    let raw = jstr(&mut env, net_info_json);
-    let info: doctor::AndroidNetInfo = serde_json::from_str(&raw).unwrap_or_default();
-    let report = match get_engine() {
-        Some(eng) => eng.diagnose_network(info),
-        None => doctor::DoctorReport {
-            ok: false,
-            level: doctor::Level::Error,
-            summary: rc_proto::i18n::tr("引擎尚未初始化", "Engine not initialized").into(),
-            elapsed_ms: 0,
-            checks: Vec::new(),
-            plain_text: rc_proto::i18n::tr(
-                "Remote Control Android 网络检测失败：引擎尚未初始化\n",
-                "Remote Control Android network check failed: engine not initialized\n",
-            ).into(),
-        },
+    token: jlong,
+    kind: jint,
+    payload: JByteArray<'_>,
+) -> jint {
+    let Ok(bytes) = env.convert_byte_array(payload) else {
+        return RC_ERR_INVALID_ARG;
     };
-    let json = serde_json::to_string(&report).unwrap_or_else(|_| {
-        format!(
-            r#"{{"ok":false,"level":"error","summary":"{}","elapsed_ms":0,"checks":[],"plain_text":""}}"#,
-            rc_proto::i18n::tr("序列化失败", "Serialization failed")
+    unsafe { rc_ime_event(token as u64, kind.clamp(0, 255) as u8, bytes.as_ptr(), bytes.len()) }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSendClipboard(
+    env: JNIEnv<'_>,
+    _cls: JClass<'_>,
+    token: jlong,
+    mime_kind: jint,
+    data: JByteArray<'_>,
+    manual: jboolean,
+) -> jint {
+    let Ok(bytes) = env.convert_byte_array(data) else {
+        return RC_ERR_INVALID_ARG;
+    };
+    unsafe {
+        rc_send_clipboard(
+            token as u64,
+            mime_kind.clamp(0, 255) as u8,
+            bytes.as_ptr(),
+            bytes.len(),
+            u8::from(manual != 0),
         )
-    });
-    to_jstring(&mut env, &json)
+    }
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_dispatchJson(
-    mut env: JNIEnv<'_>,
+pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeReportMedia(
+    _env: JNIEnv<'_>,
     _cls: JClass<'_>,
-    req_json: JString<'_>,
-) -> jstring {
-    let req = jstr(&mut env, req_json);
-    let resp = match get_engine() {
-        Some(eng) => rc_mobile::rpc::dispatch_json(&eng, &req),
-        None => r#"{"ok":false,"error":"Engine not initialized"}"#.into(),
-    };
-    to_jstring(&mut env, &resp)
+    token: jlong,
+    kind: jint,
+    pts_or_rate: jlong,
+    w: jint,
+    h: jint,
+) -> jint {
+    rc_report_media(token as u64, kind.clamp(0, 255) as u8, pts_or_rate, w, h)
 }

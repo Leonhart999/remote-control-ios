@@ -9,11 +9,10 @@ publish.workspace = true
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-anyhow = "1.0.104"
 jni = "0.21"
 rc-mobile = { path = "../rc-mobile" }
+rc-mobile-ffi = { path = "../rc-mobile-ffi" }
 rc-proto = { path = "../rc-proto" }
-rc-viewer = { path = "../rc-viewer" }
 serde_json = "1"
 
 [target.'cfg(target_os = "android")'.dependencies]
