@@ -143,10 +143,14 @@ impl Transport {
     }
 
     pub async fn close(self) {
+        use tokio::io::AsyncWriteExt;
         match self {
             Transport::Direct(s) => bye(&s.conn, &s.ep).await,
-            // Dropping the local TCP stream closes only this bi-stream; the node keeps the QUIC connection pooled.
-            Transport::Pooled(_) => {}
+            // Half-close write side before dropping so the local proxy sees clean FIN
+            // instead of an abrupt close; the node keeps the QUIC connection pooled.
+            Transport::Pooled(mut s) => {
+                let _ = s.send.shutdown().await;
+            }
         }
     }
 }
