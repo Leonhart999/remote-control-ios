@@ -989,7 +989,7 @@ pub(super) async fn open_pooled_term_stream(
 }
 
 async fn handle_term_proxy_conn(sh: Arc<Shared>, stream: tokio::net::TcpStream, expected_token: [u8; 32]) -> Result<()> {
-    use tokio::io::AsyncReadExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let _ = stream.set_nodelay(true);
     let (mut tcp_r, mut tcp_w) = stream.into_split();
     let mut tok = [0u8; 32];
@@ -1041,26 +1041,45 @@ async fn handle_term_proxy_conn(sh: Arc<Shared>, stream: tokio::net::TcpStream, 
         }
     }
 
-    // Pump frames bidirectionally between local CLI TCP and remote QUIC bi-stream.
-    let up = async move {
-        while let Ok(Some((k, p))) = term::read_frame_io(&mut tcp_r).await {
-            if term::write_frame(&mut q_send, k, &p).await.is_err() {
-                break;
+    let clean_remote_eof = {
+        let up = async {
+            loop {
+                match term::read_frame_io(&mut tcp_r).await {
+                    Ok(Some((k, p))) => {
+                        if term::write_frame(&mut q_send, k, &p).await.is_err() {
+                            break false; // The host may still have an error or EXIT to send.
+                        }
+                    }
+                    Ok(None) | Err(_) => break true, // Local client disconnected.
+                }
             }
+        };
+        let down = async {
+            loop {
+                match term::read_frame(&mut q_recv).await {
+                    Ok(Some((k, p))) => {
+                        if term::write_frame_io(&mut tcp_w, k, &p).await.is_err() {
+                            break false;
+                        }
+                    }
+                    Ok(None) => break true,
+                    Err(_) => break false,
+                }
+            }
+        };
+        tokio::pin!(down);
+        tokio::select! {
+            client_closed = up => !client_closed && down.await,
+            clean = &mut down => clean,
         }
+    };
+    if clean_remote_eof {
         let _ = q_send.finish();
-    };
-    let down = async move {
-        while let Ok(Some((k, p))) = term::read_frame(&mut q_recv).await {
-            if term::write_frame_io(&mut tcp_w, k, &p).await.is_err() {
-                break;
-            }
-        }
-    };
-    tokio::pin!(down);
-    tokio::select! {
-        () = up => down.await,
-        () = &mut down => {}
+        let _ = tcp_w.shutdown().await;
+    } else {
+        // Only this stream belongs to the disconnected CLI, not the pooled connection.
+        let _ = q_send.reset(0u32.into());
+        let _ = q_recv.stop(0u32.into());
     }
     Ok(())
 }

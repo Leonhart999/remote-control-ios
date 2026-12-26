@@ -142,18 +142,6 @@ impl Transport {
         }
     }
 
-    pub async fn finish_send(&mut self) {
-        match self {
-            Transport::Direct(s) => {
-                let _ = s.send.finish();
-            }
-            Transport::Pooled(s) => {
-                use tokio::io::AsyncWriteExt;
-                let _ = s.send.shutdown().await;
-            }
-        }
-    }
-
     pub async fn close(self) {
         match self {
             Transport::Direct(s) => bye(&s.conn, &s.ep).await,
