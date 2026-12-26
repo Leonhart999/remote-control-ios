@@ -17,8 +17,7 @@ use windows::{
         Graphics::{
             DirectWrite::{
                 DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-                DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_MEDIUM,
-                DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_GLYPH_RUN, DWRITE_GLYPH_RUN_DESCRIPTION,
+                DWRITE_FONT_WEIGHT, DWRITE_GLYPH_RUN, DWRITE_GLYPH_RUN_DESCRIPTION,
                 DWRITE_MATRIX, DWRITE_MEASURING_MODE, DWRITE_MEASURING_MODE_NATURAL,
                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC,
                 DWRITE_STRIKETHROUGH, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -146,20 +145,8 @@ thread_local! {
     static DWRITE_CTX: RefCell<Option<Option<DWriteCtx>>> = const { RefCell::new(None) };
 }
 
-fn dw_weight(weight: i32, glass: bool) -> i32 {
-    if glass {
-        if weight <= 400 {
-            450
-        } else if weight <= 500 {
-            DWRITE_FONT_WEIGHT_MEDIUM.0
-        } else if weight <= 600 {
-            DWRITE_FONT_WEIGHT_SEMI_BOLD.0
-        } else {
-            DWRITE_FONT_WEIGHT_BOLD.0
-        }
-    } else {
-        weight.clamp(1, 999)
-    }
+fn dw_weight(weight: i32, _glass: bool) -> i32 {
+    weight.clamp(1, 999)
 }
 
 fn gamma_lut(sc_key: &mut u16, lut: &mut [f32; 256], color: COLORREF) {
@@ -168,7 +155,7 @@ fn gamma_lut(sc_key: &mut u16, lut: &mut [f32; 256], color: COLORREF) {
         + 0.587 * ((c >> 8) & 0xff) as f32
         + 0.114 * ((c >> 16) & 0xff) as f32)
         / 255.0;
-    let gamma = 1.0 + 0.25 * (1.0 - luma);
+    let gamma = 1.25 - 0.67 * luma;
     let gamma_key = (gamma * 1000.0).round() as u16;
     if *sc_key != gamma_key {
         lut[0] = 0.0;

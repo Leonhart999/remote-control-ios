@@ -628,6 +628,13 @@ pub fn light() -> bool {
     }
 }
 
+/// Viewer windows stay dark across all platforms (matching macOS DarkAqua)
+/// so translucent glass stays legible over arbitrary remote content, even when
+/// the viewer runs in-process inside a light-themed lobby on Windows.
+pub fn viewer_light() -> bool {
+    false
+}
+
 /// Reads Windows' app theme again; true if the active light/dark state changed.
 pub fn refresh_light() -> bool {
     let before = light();
@@ -666,7 +673,7 @@ pub fn lobby_frame(hwnd: HWND) {
 /// leaving corners to the system (`system_corners`) so fullscreen flip stays direct.
 #[cfg(windows)]
 pub fn viewer_frame(hwnd: HWND, caption: u32) {
-    set(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &i32::from(!light()));
+    set(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &i32::from(!viewer_light()));
     set(hwnd, DWMWA_CAPTION_COLOR, &rgb(caption));
     set(hwnd, DWMWA_BORDER_COLOR, &DWMWA_COLOR_DEFAULT);
 }

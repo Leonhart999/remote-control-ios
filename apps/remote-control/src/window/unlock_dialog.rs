@@ -95,7 +95,7 @@ struct Look {
 }
 
 fn look() -> Look {
-    let is_light = theme::light();
+    let is_light = theme::viewer_light();
     let derived = theme::derive_theme(theme::axes(), is_light);
     let (p_base, p_hover, p_fg) = if derived.tinted {
         (

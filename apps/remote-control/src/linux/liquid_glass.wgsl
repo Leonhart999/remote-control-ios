@@ -141,6 +141,12 @@ fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
     return select(hi, lo, c <= vec3<f32>(0.04045));
 }
 
+fn linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
+    let lo = c * 12.92;
+    let hi = 1.055 * pow(max(c, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.4)) - 0.055;
+    return select(hi, lo, c <= vec3<f32>(0.0031308));
+}
+
 fn rounded_rect_sdf(p: vec2<f32>, half_size: vec2<f32>, radius: f32) -> f32 {
     let r = min(max(radius, 0.0), min(half_size.x, half_size.y));
     let q = abs(p) - (half_size - vec2<f32>(r));
@@ -213,16 +219,29 @@ fn fs_glass(i: GlassVsOut) -> @location(0) vec4<f32> {
 
     // Soft light/dark glass tint + gentle overhead sheen for crisp icon/text legibility.
     let norm_y = clamp((i.pos.y - r.y) / max(r.w, 1.0), 0.0, 1.0);
-    var tint_rgb = select(vec3<f32>(0.09, 0.10, 0.14), vec3<f32>(0.96, 0.97, 0.99), is_light);
-    if is_srgb {
-        tint_rgb = srgb_to_linear(tint_rgb);
+    if is_light {
+        var tint_rgb = vec3<f32>(0.96, 0.97, 0.99);
+        if is_srgb {
+            tint_rgb = srgb_to_linear(tint_rgb);
+        }
+        let bg_light = smoothstep(0.0, 1.0, luma);
+        let tint_a = mix(0.38, 0.26, bg_light);
+        rgb = mix(rgb, tint_rgb, tint_a);
+        let sheen = (1.0 - smoothstep(0.0, 0.45, norm_y)) * 0.055;
+        rgb = saturate(rgb + vec3<f32>(sheen));
+    } else {
+        // Match Windows multiplicative optical absorption in sRGB space so both
+        // linear (sRGB swapchain) and gamma surfaces keep crisp contrast over white.
+        let bg_srgb = select(rgb, linear_to_srgb(saturate(rgb)), is_srgb);
+        let bg_luma = dot(bg_srgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+        let bg_light = smoothstep(0.14, 0.80, bg_luma);
+        let absorb = mix(0.58, 0.38, bg_light);
+        let transmitted = bg_srgb * absorb * vec3<f32>(0.92, 0.96, 1.05);
+        var dark_srgb = mix(transmitted, vec3<f32>(0.08, 0.10, 0.13), 0.06);
+        let sheen = (1.0 - smoothstep(0.0, 0.45, norm_y)) * 0.032;
+        dark_srgb = saturate(dark_srgb + vec3<f32>(sheen));
+        rgb = select(dark_srgb, srgb_to_linear(dark_srgb), is_srgb);
     }
-    let bg_light = smoothstep(0.0, 1.0, luma);
-    let tint_a = select(mix(0.36, 0.56, bg_light), mix(0.38, 0.26, bg_light), is_light);
-    rgb = mix(rgb, tint_rgb, tint_a);
-
-    let sheen = (1.0 - smoothstep(0.0, 0.45, norm_y)) * select(0.032, 0.055, is_light);
-    rgb = saturate(rgb + vec3<f32>(sheen));
 
     // Two physical-pixel hairlines: dark contour, then the inner catchlight.
     // The final alpha mask already antialiases the outside edge.

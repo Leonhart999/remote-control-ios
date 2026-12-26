@@ -1244,12 +1244,13 @@ pub(super) fn paint_action_icon(c: &Canvas, px: &dyn Fn(i32) -> i32, cx: i32, cy
             seg((4.4, 7.0), (9.6, 7.0));
         }
         ActionIconKind::Trash => {
-            // Trash can (`trash`) with lid handle and rounded bottom.
-            seg((2.4, 3.8), (11.6, 3.8));
-            poly(&[(5.1, 3.8), (5.4, 2.1), (8.6, 2.1), (8.9, 3.8)]);
-            poly(&[(3.6, 3.8), (4.2, 11.0), (4.9, 11.8), (9.1, 11.8), (9.8, 11.0), (10.4, 3.8)]);
-            seg((5.8, 5.8), (5.8, 9.7));
-            seg((8.2, 5.8), (8.2, 9.7));
+            // Crisp SF-Symbols-style outline trash can (`trash`).
+            seg((2.0, 3.9), (12.0, 3.9));
+            poly(&[(5.2, 3.9), (5.2, 1.9), (8.8, 1.9), (8.8, 3.9)]);
+            poly(&[(3.2, 3.9), (3.6, 11.4), (4.4, 12.2), (9.6, 12.2), (10.4, 11.4), (10.8, 3.9)]);
+            let rib_w = 0.95 * s;
+            c.aa_segment(pt(5.7, 6.1), pt(5.7, 9.9), rib_w, col, 1.0);
+            c.aa_segment(pt(8.3, 6.1), pt(8.3, 9.9), rib_w, col, 1.0);
         }
     }
 }
@@ -1278,9 +1279,9 @@ pub(super) fn paint_mon_layout_with_fonts(
             MonElem::Fill { r: er, radius, fill, outline } => {
                 if glass {
                     let fa = if *fill == Some(pal.hover) {
-                        if theme::light() { (0x000000, 0.045) } else { (0xffffff, 0.075) }
+                        if theme::viewer_light() { (0x000000, 0.045) } else { (0xffffff, 0.075) }
                     } else if *fill == Some(pal.red_tint) {
-                        if theme::light() { (0xe0352b, 0.13) } else { (0xff453a, 0.20) }
+                        if theme::viewer_light() { (0xe0352b, 0.13) } else { (0xff453a, 0.20) }
                     } else {
                         (fill.unwrap_or(0), 0.72)
                     };
@@ -1311,9 +1312,9 @@ pub(super) fn paint_mon_layout_with_fonts(
             MonElem::Text { r: tr_, text, color, center, font } => {
                 let col = if glass {
                     if *color == pal.text2 {
-                        if theme::light() { 0x3b3f4a } else { 0xcad0dc }
+                        if theme::viewer_light() { 0x3b3f4a } else { 0xcad0dc }
                     } else if *color == pal.text3 {
-                        if theme::light() { 0x5c606c } else { 0x9ea5b4 }
+                        if theme::viewer_light() { 0x5c606c } else { 0x9ea5b4 }
                     } else {
                         *color
                     }

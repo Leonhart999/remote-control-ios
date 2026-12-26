@@ -451,7 +451,7 @@ pub(crate) fn open(owner: HWND) -> windows::core::Result<()> {
             bar_gpu_glass: false,
             pop_gpu_glass: false,
             tip_gpu_glass: false,
-            last_light: theme::light(),
+            last_light: theme::viewer_light(),
             last_trans: theme::transparency_enabled(),
             parts: Vec::new(),
             bar_screen: RECT::default(),

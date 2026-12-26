@@ -166,8 +166,8 @@ pub(super) const PAL_DARK: Pal = Pal {
     glass_input_focus: (0x000000, 0.38),
     glass_input_edge: (0xffffff, 0.14),
     text: 0xf5f5f7,
-    text2: 0xb4b8c4,
-    text3: 0x828694,
+    text2: 0xd0d4de,
+    text3: 0xa0a6b4,
     sep: 0x323540,
     hover: 0x2e313c,
     down: 0x252730,
@@ -273,7 +273,7 @@ pub(super) const PAL_LIGHT: Pal = Pal {
 };
 
 pub(super) fn pal_window() -> &'static Pal {
-    if theme::light() { &PAL_LIGHT } else { &PAL_DARK }
+    if theme::viewer_light() { &PAL_LIGHT } else { &PAL_DARK }
 }
 
 /// Title-bar colour for the session window's DWM frame.

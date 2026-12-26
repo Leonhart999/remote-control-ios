@@ -1898,7 +1898,7 @@ struct Palette {
 
 impl Palette {
     fn current() -> Self {
-        if theme::light() {
+        if theme::viewer_light() {
             Self {
                 light: true,
                 bar_bg: Color32::from_rgb(0xf3, 0xf4, 0xf7),

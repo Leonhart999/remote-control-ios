@@ -1021,7 +1021,9 @@ pub fn run(a: ViewArgs) -> Result<()> {
     let prefs = crate::store::Settings::load_read_only(&crate::store::settings_path(&key))?;
     crate::i18n::set_pref(prefs.language);
     crate::theme::set_axes(prefs.theme_axes);
-    crate::theme::set_pref(prefs.theme);
+    // Viewer windows stay dark across all platforms (matching macOS DarkAqua)
+    // so translucent glass stays legible over arbitrary remote content.
+    crate::theme::set_pref(crate::theme::ThemePref::Dark);
     #[cfg(target_os = "macos")]
     crate::macviewer::init_keys(&key);
     #[cfg(any(windows, target_os = "linux"))]
@@ -1041,6 +1043,9 @@ pub fn run_preview(name: &str, no_display: bool, start_full: bool) -> Result<()>
     let key = net::default_key_path();
     crate::i18n::init_from_key(&key);
     crate::theme::init_from_key(&key);
+    if std::env::var_os("RC_PREVIEW_THEME").is_none() {
+        crate::theme::set_pref(crate::theme::ThemePref::Dark);
+    }
     window::set_preview_mode();
 
     let (stamped_tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<StampedMsg>();

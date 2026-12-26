@@ -1947,7 +1947,7 @@ impl WindowFrameGpu {
             target_info: [
                 if self.srgb_target { 1.0 } else { 0.0 },
                 if self.premultiplied { 1.0 } else { 0.0 },
-                if theme::light() { 1.0 } else { 0.0 },
+                if theme::viewer_light() { 1.0 } else { 0.0 },
                 ppp,
             ],
         };
@@ -2139,7 +2139,7 @@ impl GpuState {
                 self.config.width,
                 self.config.height,
                 ppp,
-                theme::light(),
+                theme::viewer_light(),
                 glass_rects,
             );
             if let Some(backdrop_view) = self.glass.backdrop_view() {
@@ -2328,7 +2328,7 @@ impl ViewerApp {
 
         let gpu = GpuState::new(el.owned_display_handle(), window.clone(), start_full)?;
         let ctx = egui::Context::default();
-        ctx.set_visuals(if theme::light() { egui::Visuals::light() } else { egui::Visuals::dark() });
+        ctx.set_visuals(if theme::viewer_light() { egui::Visuals::light() } else { egui::Visuals::dark() });
         ctx.style_mut_of(egui::Theme::Dark, |s| s.interaction.tooltip_delay = 0.5);
         ctx.style_mut_of(egui::Theme::Light, |s| s.interaction.tooltip_delay = 0.5);
 
@@ -2913,7 +2913,7 @@ impl ApplicationHandler<WinCmd> for ViewerApp {
             WinCmd::Frame | WinCmd::Repaint => v.window.request_redraw(),
             WinCmd::RepaintAt(when) => v.schedule_repaint(when),
             WinCmd::RefreshChrome => {
-                v.ctx.set_visuals(if theme::light() {
+                v.ctx.set_visuals(if theme::viewer_light() {
                     egui::Visuals::light()
                 } else {
                     egui::Visuals::dark()
@@ -2977,16 +2977,8 @@ impl ApplicationHandler<WinCmd> for ViewerApp {
                 disconnect();
                 el.exit();
             }
-            WindowEvent::ThemeChanged(theme) => {
-                if crate::theme::set_system_light(theme == winit::window::Theme::Light) {
-                    v.ctx.set_visuals(if theme::light() {
-                        egui::Visuals::light()
-                    } else {
-                        egui::Visuals::dark()
-                    });
-                    v.window.set_theme(Some(winit_theme()));
-                }
-                v.window.request_redraw();
+            WindowEvent::ThemeChanged(_) => {
+                // Viewer chrome is locked to Dark regardless of host desktop theme.
             }
             WindowEvent::RedrawRequested => {
                 v.next_repaint = None;

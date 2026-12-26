@@ -420,7 +420,7 @@ float4 ps_glass(VsOut inp) : SV_Target {
         float tint_a = lerp(0.26, 0.16, bg_light);
         col = lerp(bg, float3(0.96, 0.98, 1.00), tint_a);
     } else {
-        float absorb = lerp(0.60, 0.44, bg_light);
+        float absorb = lerp(0.58, 0.38, bg_light);
         float3 cool_filter = float3(0.92, 0.96, 1.05);
         float3 transmitted = bg * absorb * cool_filter;
         col = lerp(transmitted, float3(0.08, 0.10, 0.13), 0.06);

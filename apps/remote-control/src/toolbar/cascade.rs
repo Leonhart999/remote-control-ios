@@ -1399,7 +1399,7 @@ pub(super) fn paint_cascade_cached(
     }
 
     let m = CardMetrics::new(px);
-    let light = theme::light();
+    let light = theme::viewer_light();
     let blue_pill = if light { 0x007AFF } else { 0x0A84FF };
     let is_gpu_glass = st.pop_gpu_glass;
     let on_glass = is_gpu_glass || st.pop_glass;

@@ -560,13 +560,7 @@ unsafe fn wndproc_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) 
             return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
         }
         WM_SETTINGCHANGE => {
-            let light_changed = theme::refresh_light();
-            let trans_changed = theme::refresh_transparency();
-            if light_changed || trans_changed {
-                if light_changed {
-                    theme::viewer_frame(hwnd, crate::toolbar::caption_bg());
-                    invalidate_caption(hwnd);
-                }
+            if theme::refresh_transparency() {
                 crate::toolbar::refresh();
             }
             return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };

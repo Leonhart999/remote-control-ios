@@ -241,7 +241,7 @@ fn paint_parts(c: &Canvas, lay: &Layout, dy: i32, h: i32, m: &Metrics, look: &Lo
                             0.16
                         } else if hot || p.stats {
                             0.28
-                        } else if theme::light() {
+                        } else if theme::viewer_light() {
                             0.14
                         } else {
                             0.22
@@ -619,7 +619,7 @@ fn mon_cache_key(dpi_px: i32, st: &State, look: &Look, kind: MonPopupKind) -> u6
         MonPopupKind::More => 4u8,
         MonPopupKind::NoDisplay => 5u8,
     };
-    (tag, dpi_px, look.full, theme::light(), is_en(), look.host_mac).hash(&mut h);
+    (tag, dpi_px, look.full, theme::viewer_light(), is_en(), look.host_mac).hash(&mut h);
     match kind {
         MonPopupKind::Monitor => {
             (
@@ -846,7 +846,7 @@ pub(super) fn paint_files_panel(
     hits: &mut Vec<(MonAction, RECT)>,
 ) {
     let glass = c.is_glass();
-    let light = theme::light();
+    let light = theme::viewer_light();
     if !glass {
         c.round(r, px(14), Some(rgb(pal.pop_bg)), None);
     }
@@ -1363,7 +1363,7 @@ fn plan_sync(st: &mut State) -> Option<SyncPlan> {
     if st.stats && look.rows.is_empty() {
         st.stats = false;
     }
-    let cur_light = theme::light();
+    let cur_light = theme::viewer_light();
     let cur_trans = theme::transparency_enabled();
     let theme_changed = cur_light != st.last_light || cur_trans != st.last_trans;
     if theme_changed {
@@ -1930,7 +1930,7 @@ pub(super) fn sync_ui(hwnd: HWND, dirty: SyncDirty) {
         let changed = if rects.is_empty() {
             crate::liquid_glass::clear_overlay(pic)
         } else {
-            crate::liquid_glass::update_overlay(pic, rects, ppp, theme::light())
+            crate::liquid_glass::update_overlay(pic, rects, ppp, theme::viewer_light())
         };
         if changed {
             window::wake_present();
