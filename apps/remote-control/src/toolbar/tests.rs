@@ -535,7 +535,7 @@ fn files_wheel_pages_mixed_jobs_and_clamps_after_removal() {
         TransferJobSnapshot {
             direction: Direction::Receive, phase, job_id: i.to_string(), peer_id: String::new(),
             title: i.to_string(), files_done: 0, files_total: 1, bytes_done: 0, bytes_total: 1,
-            speed_bps: 0.0, eta_secs: None, primary_saved_path: Some(i.to_string().into()),
+            speed_bps: 0.0, eta_secs: None, primary_saved_path: Some(i.to_string().into()), saved_file_paths: None,
             saved_dir: None, error_message: None, can_retry: i == 7, can_cancel: i == 6, updated_at_ms: 0,
         }
     }).collect();

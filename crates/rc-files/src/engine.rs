@@ -9,7 +9,7 @@ use rc_proto::files::{
     validate_relative_path, validate_text,
 };
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, VecDeque},
     future::Future,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -23,43 +23,44 @@ const ACK_INTERVAL: Duration = Duration::from_millis(250);
 const PATH_ERR: &str = "仅支持直连或自建中转，公网中转不传输文件";
 const CANCEL_STREAM_CODE: u32 = u32::from_be_bytes(*b"RCCN");
 
-/// Tracks completed entry indices per batch in memory so auto-reconnect skips already-published files.
+/// In-memory publication receipts for interrupted receives.
 #[derive(Clone, Default)]
 pub struct RecvTracker {
     inner: Arc<Mutex<TrackerState>>,
 }
 
+type BatchKey = (String, PathBuf, [u8; 16]); // peer, destination, batch ID
+
 #[derive(Default)]
 struct TrackerState {
-    order: VecDeque<[u8; 16]>,
-    done: HashMap<[u8; 16], HashSet<usize>>,
+    order: VecDeque<BatchKey>,
+    done: HashMap<BatchKey, HashMap<usize, (Entry, PathBuf)>>,
 }
 
 impl RecvTracker {
-    fn is_done(&self, batch_id: &[u8; 16], idx: usize) -> bool {
-        self.inner
-            .lock()
-            .unwrap()
-            .done
-            .get(batch_id)
-            .is_some_and(|s| s.contains(&idx))
+    fn saved_path(&self, key: &BatchKey, idx: usize, entry: &Entry) -> Option<PathBuf> {
+        let st = self.inner.lock().unwrap();
+        let (published, path) = st.done.get(key)?.get(&idx)?;
+        (published == entry).then(|| path.clone())
     }
 
-    fn mark_done(&self, batch_id: [u8; 16], idx: usize) {
+    fn mark_done(&self, key: &BatchKey, idx: usize, entry: &Entry, path: &Path) {
         let mut st = self.inner.lock().unwrap();
-        if !st.done.contains_key(&batch_id) {
+        if !st.done.contains_key(key) {
             if st.order.len() >= 64
                 && let Some(old) = st.order.pop_front()
             {
                 st.done.remove(&old);
             }
-            st.order.push_back(batch_id);
+            st.order.push_back(key.clone());
         }
-        st.done.entry(batch_id).or_default().insert(idx);
+        st.done.entry(key.clone()).or_default().insert(idx, (entry.clone(), path.to_owned()));
     }
 
-    fn clear_batch(&self, batch_id: &[u8; 16]) {
-        self.inner.lock().unwrap().done.remove(batch_id);
+    fn clear_batch(&self, key: &BatchKey) {
+        let mut st = self.inner.lock().unwrap();
+        st.done.remove(key);
+        st.order.retain(|k| k != key);
     }
 }
 
@@ -131,6 +132,7 @@ where
         speed_bps: 0.0,
         eta_secs: None,
         primary_saved_path: None,
+        saved_file_paths: None,
         saved_dir: None,
         error_message: None,
         can_retry: false,
@@ -562,6 +564,8 @@ where
         }
     }
 
+    let key = (peer_id.clone(), dest_root.to_owned(), batch_id);
+    let mut saved_files = vec![None; entries.len()];
     let mut offsets = Vec::with_capacity(entries.len());
     let mut bytes_done: u64 = 0;
     let mut files_done: u32 = 0;
@@ -570,7 +574,10 @@ where
             offsets.push(DONE_OFFSET);
             continue;
         }
-        if tracker.is_done(&batch_id, idx) {
+        if let Some(path) = tracker.saved_path(&key, idx, e)
+            && tokio::fs::symlink_metadata(&path).await.is_ok_and(|m| m.is_file() && m.len() == e.size)
+        {
+            saved_files[idx] = Some(path);
             offsets.push(DONE_OFFSET);
             bytes_done += e.size;
             files_done += 1;
@@ -606,6 +613,7 @@ where
         speed_bps: 0.0,
         eta_secs: None,
         primary_saved_path: primary_saved_path.clone(),
+        saved_file_paths: None,
         saved_dir: Some(dest_root.to_path_buf()),
         error_message: None,
         can_retry: false,
@@ -644,7 +652,7 @@ where
                     let _ = write_msg(&mut send, &WireMsg::BatchCancel).await;
                     let _ = send.finish();
                     let _ = tokio::time::timeout(Duration::from_millis(500), send.stopped()).await;
-                    tracker.clear_batch(&batch_id);
+                    tracker.clear_batch(&key);
                     return Ok(RecvOutcome::Files(finish_snap(&mut snap, Phase::Cancelled, None, &mut on_snap)?));
                 }
                 res = recv.read(&mut buf[..want]) => match res {
@@ -653,7 +661,7 @@ where
                         let _ = file.flush().await;
                         drop(file);
                         let _ = tokio::fs::remove_file(&p).await;
-                        tracker.clear_batch(&batch_id);
+                        tracker.clear_batch(&key);
                         return Ok(RecvOutcome::Files(finish_snap(&mut snap, Phase::Cancelled, None, &mut on_snap)?));
                     }
                     Err(e) => return Err(e.into()),
@@ -686,11 +694,12 @@ where
             tokio::fs::create_dir_all(parent).await?;
         }
         tokio::fs::rename(&p, &target).await?;
-        tracker.mark_done(batch_id, idx);
-        files_done += 1;
+        tracker.mark_done(&key, idx, entry, &target);
         if primary_saved_path.is_none() {
-            primary_saved_path = Some(target);
+            primary_saved_path = Some(target.clone());
         }
+        saved_files[idx] = Some(target);
+        files_done += 1;
         let _ = write_msg(&mut send, &WireMsg::ProgressAck { bytes_done, files_done }).await;
         apply_ack(&mut meter, &mut snap, bytes_done, files_done, &mut on_snap);
         last_ack = Instant::now();
@@ -699,7 +708,7 @@ where
     match read_msg(&mut recv).await? {
         WireMsg::BatchDone => {}
         WireMsg::BatchCancel => {
-            tracker.clear_batch(&batch_id);
+            tracker.clear_batch(&key);
             return Ok(RecvOutcome::Files(finish_snap(&mut snap, Phase::Cancelled, None, &mut on_snap)?));
         }
         other => bail!("expected BatchDone, got {other:?}"),
@@ -708,8 +717,9 @@ where
     write_msg(&mut send, &WireMsg::BatchDone).await?;
     let _ = send.finish();
     let _ = tokio::time::timeout(Duration::from_secs(2), send.stopped()).await;
-    tracker.clear_batch(&batch_id);
+    tracker.clear_batch(&key);
     snap.primary_saved_path = primary_saved_path;
+    snap.saved_file_paths = Some(saved_files.into_iter().flatten().collect());
     snap.bytes_done = bytes_total;
     snap.files_done = files_total;
     snap.speed_bps = 0.0;
@@ -722,6 +732,19 @@ mod tests {
     use super::*;
     use crate::paths::collect_sources;
     use iroh::{Endpoint, EndpointAddr};
+
+    #[test]
+    fn resume_receipts_match_peer_destination_and_manifest_entry() {
+        let tracker = RecvTracker::default();
+        let key = ("peer".into(), PathBuf::from("first"), [7; 16]);
+        let entry = Entry { relative: "a.jpg".into(), size: 3, is_dir: false };
+        let path = key.1.join("a (1).jpg");
+        tracker.mark_done(&key, 0, &entry, &path);
+        assert_eq!(tracker.saved_path(&key, 0, &entry), Some(path));
+        assert!(tracker.saved_path(&("other".into(), key.1.clone(), key.2), 0, &entry).is_none());
+        assert!(tracker.saved_path(&(key.0.clone(), "second".into(), key.2), 0, &entry).is_none());
+        assert!(tracker.saved_path(&key, 0, &Entry { relative: "b.jpg".into(), ..entry }).is_none());
+    }
 
     async fn loopback_pair() -> (Endpoint, Endpoint, EndpointAddr) {
         use iroh::endpoint::{RelayMode, presets};
@@ -787,6 +810,14 @@ mod tests {
             assert_eq!(snap.phase, Phase::Completed);
             let RecvOutcome::Files(rsnap) = recv_task.await.unwrap() else { panic!() };
             assert_eq!(rsnap.phase, Phase::Completed);
+            let root = dst.join("my_folder");
+            assert_eq!(rsnap.primary_saved_path.as_ref(), Some(&root));
+            assert_eq!(rsnap.saved_dir.as_ref(), Some(&dst));
+            let suffix = if run == 0 { "" } else { " (1)" };
+            let paths = rsnap.saved_file_paths.unwrap();
+            assert_eq!(paths.len(), 2);
+            assert!(paths.contains(&root.join(format!("hello{suffix}.txt"))));
+            assert!(paths.contains(&root.join(format!("sub/data{suffix}.bin"))));
         }
 
         assert_eq!(std::fs::read(dst.join("my_folder/hello.txt")).unwrap(), b"hi");
@@ -807,12 +838,35 @@ mod tests {
         std::fs::write(&src_file, &payload).unwrap();
 
         let batch_id = [42u8; 16];
-        // Pre-seed half-written .rcpart as if an earlier attempt dropped mid-transfer.
-        let part = part_path(&dst, &batch_id, 0);
-        std::fs::write(&part, &payload[..300 * 1024]).unwrap();
-
+        let first = tmp.join("first.jpg");
+        std::fs::write(&first, b"new").unwrap();
+        std::fs::write(dst.join("first.jpg"), b"old").unwrap();
+        let missing = tmp.join("missing.png");
+        std::fs::write(&missing, b"png").unwrap();
+        let sources = collect_sources(&[first, missing, src_file]).unwrap();
+        let part = part_path(&dst, &batch_id, 2);
         let (ep_a, ep_b, addr_b) = loopback_pair().await;
         let tracker = RecvTracker::default();
+
+        // First transport closes after publishing the collision-renamed photo, midway through big.bin.
+        let (_, interrupted) = tokio::join!(async {
+            let conn = ep_a.connect(addr_b.clone(), rc_proto::files::FILES_ALPN).await.unwrap();
+            let (mut tx, mut rx) = conn.open_bi().await.unwrap();
+            let entries = sources.iter().map(|s| s.entry.clone()).collect();
+            write_msg(&mut tx, &WireMsg::BatchHeader { batch_id, entries }).await.unwrap();
+            assert_eq!(read_msg(&mut rx).await.unwrap(), WireMsg::ResumeReply { offsets: vec![0, 0, 0] });
+            tx.write_all(b"newpng").await.unwrap();
+            tx.write_all(&payload[..300 * 1024]).await.unwrap();
+            tx.finish().unwrap();
+            (conn, rx)
+        }, async {
+            let conn = ep_b.accept().await.unwrap().await.unwrap();
+            recv_batch(&conn, "peer".into(), "interrupted".into(), &dst, &tracker, CancellationToken::new(),
+                |snap| assert!(snap.saved_file_paths.is_none()), |_| Ok(())).await
+        });
+        assert!(interrupted.err().unwrap().to_string().contains("mid-file"));
+        assert_eq!(std::fs::metadata(&part).unwrap().len(), 300 * 1024);
+        std::fs::remove_file(dst.join("missing.png")).unwrap(); // A lost publication must be received again.
         let dst_c = dst.clone();
         let ep_b_c = ep_b.clone();
         let recv_task = tokio::spawn(async move {
@@ -820,7 +874,6 @@ mod tests {
             recv_batch(&conn, "peer".into(), "r".into(), &dst_c, &tracker, CancellationToken::new(), |_| {}, |_| Ok(())).await.unwrap()
         });
 
-        let sources = collect_sources(&[src_file]).unwrap();
         let snap = send_batch(
             move || {
                 let ep = ep_a.clone();
@@ -837,7 +890,13 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(snap.phase, Phase::Completed);
-        recv_task.await.unwrap();
+        let RecvOutcome::Files(received) = recv_task.await.unwrap() else { panic!() };
+        let first = dst.join("first (1).jpg");
+        assert_eq!(received.primary_saved_path, Some(dst.join("missing.png")));
+        assert_eq!(&*received.saved_file_paths.unwrap(), &[first.clone(), dst.join("missing.png"), dst.join("big.bin")]);
+        assert_eq!(std::fs::read(dst.join("missing.png")).unwrap(), b"png");
+        assert_eq!(std::fs::read(first).unwrap(), b"new");
+        assert_eq!(std::fs::read(dst.join("first.jpg")).unwrap(), b"old");
         assert_eq!(std::fs::read(dst.join("big.bin")).unwrap(), payload);
         assert!(!part.exists());
         let _ = std::fs::remove_dir_all(&tmp);
@@ -899,6 +958,7 @@ mod tests {
         assert!(snap.can_retry);
         let RecvOutcome::Files(rsnap) = recv_task.await.unwrap() else { panic!() };
         assert_eq!(rsnap.phase, Phase::Cancelled);
+        assert!(rsnap.saved_file_paths.is_none());
         assert!(!rsnap.can_retry);
         assert!(!dst.join("large.bin").exists());
         assert!(!part.exists());
@@ -967,6 +1027,7 @@ mod tests {
         assert_eq!(dial_count.load(Ordering::SeqCst), 1);
         let RecvOutcome::Files(rsnap) = recv_task.await.unwrap() else { panic!() };
         assert_eq!(rsnap.phase, Phase::Cancelled);
+        assert!(rsnap.saved_file_paths.is_none());
         assert!(!rsnap.can_retry);
         assert!(!dst.join("large.bin").exists());
         assert!(!part.exists());
