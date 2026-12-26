@@ -43,11 +43,18 @@ pub enum FileUiEvent {
     Error { message: String },
 }
 
+#[derive(Debug, Clone)]
+pub struct RetryEntry {
+    pub peer: EndpointId,
+    pub sources: Vec<PathBuf>,
+    pub batch_id: [u8; 16],
+}
+
 #[derive(Default)]
 struct HubInner {
     jobs: Vec<TransferJobSnapshot>,
     cancels: HashMap<String, (Option<EndpointId>, CancellationToken)>,
-    retries: HashMap<String, (EndpointId, Vec<PathBuf>, [u8; 16])>,
+    retries: HashMap<String, RetryEntry>,
 }
 
 /// Single transfer state hub shared by file workers and UI subscribers.
@@ -90,11 +97,41 @@ impl TransferHub {
     }
 
     pub fn register_retry(&self, job_id: String, peer: EndpointId, sources: Vec<PathBuf>, batch_id: [u8; 16]) {
-        self.inner.lock().unwrap().retries.insert(job_id, (peer, sources, batch_id));
+        self.inner
+            .lock()
+            .unwrap()
+            .retries
+            .insert(job_id, RetryEntry { peer, sources, batch_id });
     }
 
-    pub fn get_retry(&self, job_id: &str) -> Option<(EndpointId, Vec<PathBuf>, [u8; 16])> {
+    pub fn get_retry(&self, job_id: &str) -> Option<RetryEntry> {
         self.inner.lock().unwrap().retries.get(job_id).cloned()
+    }
+
+    pub fn begin_retry(&self, job_id: &str) -> Option<(RetryEntry, CancellationToken)> {
+        let (entry, cancel, next) = {
+            let mut inner = self.inner.lock().unwrap();
+            if inner.cancels.contains_key(job_id) {
+                return None;
+            }
+            let entry = inner.retries.get(job_id)?.clone();
+            let job = inner.jobs.iter_mut().find(|j| j.job_id == job_id)?;
+            if !job.can_retry || matches!(job.phase, Phase::Preparing | Phase::Transferring | Phase::Reconnecting) {
+                return None;
+            }
+            job.phase = Phase::Preparing;
+            job.can_retry = false;
+            job.can_cancel = true;
+            job.speed_bps = 0.0;
+            job.eta_secs = None;
+            job.error_message = None;
+            job.updated_at_ms = TransferJobSnapshot::now_ms();
+            let cancel = CancellationToken::new();
+            inner.cancels.insert(job_id.to_owned(), (Some(entry.peer), cancel.clone()));
+            (entry, cancel, inner.jobs.clone())
+        };
+        self.tx.send_replace(next);
+        Some((entry, cancel))
     }
 
     pub fn cancel(&self, job_id: &str) -> bool {
@@ -152,5 +189,63 @@ impl TransferHub {
             inner.jobs.clone()
         };
         self.tx.send_replace(next);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_snap(job_id: &str, peer: EndpointId, phase: Phase, can_retry: bool) -> TransferJobSnapshot {
+        TransferJobSnapshot {
+            job_id: job_id.to_owned(),
+            peer_id: peer.to_string(),
+            direction: Direction::Send,
+            phase,
+            title: "file.bin".into(),
+            files_done: 0,
+            files_total: 1,
+            bytes_done: 0,
+            bytes_total: 100,
+            speed_bps: 0.0,
+            eta_secs: None,
+            primary_saved_path: None,
+            saved_dir: None,
+            error_message: None,
+            can_retry,
+            can_cancel: false,
+            updated_at_ms: TransferJobSnapshot::now_ms(),
+        }
+    }
+
+    #[test]
+    fn begin_retry_guards_against_concurrent_and_non_retryable() {
+        let hub = TransferHub::new();
+        let peer = iroh::SecretKey::from_bytes(&[9; 32]).public();
+        let job_id = "job-retry-guard".to_owned();
+        let batch_id = [5u8; 16];
+
+        hub.upsert(sample_snap(&job_id, peer, Phase::Failed, true));
+        hub.register_retry(job_id.clone(), peer, vec![PathBuf::from("a.bin")], batch_id);
+
+        let (entry, token) = hub.begin_retry(&job_id).expect("first retry must succeed");
+        assert_eq!(entry.peer, peer);
+        assert_eq!(entry.batch_id, batch_id);
+
+        // Concurrent or duplicate retry while active must be rejected.
+        assert!(hub.begin_retry(&job_id).is_none());
+
+        let jobs = hub.subscribe().borrow().clone();
+        assert_eq!(jobs[0].phase, Phase::Preparing);
+        assert!(!jobs[0].can_retry);
+        assert!(jobs[0].can_cancel);
+
+        // Cancel reaches the token registered atomically by begin_retry.
+        assert!(hub.cancel(&job_id));
+        assert!(token.is_cancelled());
+
+        // Non-retryable completed job cannot be retried.
+        hub.upsert(sample_snap(&job_id, peer, Phase::Completed, false));
+        assert!(hub.begin_retry(&job_id).is_none());
     }
 }

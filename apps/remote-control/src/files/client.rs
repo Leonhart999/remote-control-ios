@@ -70,8 +70,15 @@ pub(crate) async fn run<F>(
                 hub.cancel(&job_id);
             }
             FileCommand::Retry { job_id } => {
-                if let Some((peer, sources, batch_id)) = hub.get_retry(&job_id) {
-                    spawn_send(peer, sources, Some((job_id, batch_id)), hub.clone(), dial.clone(), emit.clone());
+                if let Some((entry, cancel)) = hub.begin_retry(&job_id) {
+                    spawn_send(
+                        entry.peer,
+                        entry.sources,
+                        Some((job_id, entry.batch_id, cancel)),
+                        hub.clone(),
+                        dial.clone(),
+                        emit.clone(),
+                    );
                 }
             }
             FileCommand::Send { peer, sources } => {
@@ -108,22 +115,22 @@ async fn connect_identified(dial: &Arc<Dial>, peer: EndpointId, text: bool) -> R
 fn spawn_send(
     peer: EndpointId,
     sources: Vec<PathBuf>,
-    reuse: Option<(String, [u8; 16])>,
+    reuse: Option<(String, [u8; 16], CancellationToken)>,
     hub: Arc<TransferHub>,
     dial: Arc<Dial>,
     emit: Arc<dyn Fn(FileUiEvent) + Send + Sync>,
 ) {
     tokio::spawn(async move {
-        let (job_id, batch_id) = match reuse {
-            Some(pair) => pair,
+        let (job_id, batch_id, cancel) = match reuse {
+            Some(triple) => triple,
             None => {
                 let Ok(job_id) = new_job_id() else { return };
                 let Ok(batch_id) = new_batch_id() else { return };
-                (job_id, batch_id)
+                let cancel = CancellationToken::new();
+                hub.register_cancel(job_id.clone(), Some(peer), cancel.clone());
+                (job_id, batch_id, cancel)
             }
         };
-        let cancel = CancellationToken::new();
-        hub.register_cancel(job_id.clone(), Some(peer), cancel.clone());
         let title = sources.first().and_then(|path| path.file_name())
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| crate::i18n::tr("文件传输", "File transfer").into());
@@ -254,6 +261,25 @@ mod tests {
             let sources = vec![missing.clone()];
             let cmd = if retry {
                 let job_id = new_job_id()?;
+                hub.upsert(TransferJobSnapshot {
+                    job_id: job_id.clone(),
+                    peer_id: peer.to_string(),
+                    direction: Direction::Send,
+                    phase: Phase::Failed,
+                    title: "missing.txt".into(),
+                    files_done: 0,
+                    files_total: 1,
+                    bytes_done: 0,
+                    bytes_total: 0,
+                    speed_bps: 0.0,
+                    eta_secs: None,
+                    primary_saved_path: None,
+                    saved_dir: None,
+                    error_message: Some("earlier failure".into()),
+                    can_retry: true,
+                    can_cancel: false,
+                    updated_at_ms: TransferJobSnapshot::now_ms(),
+                });
                 hub.register_retry(job_id.clone(), peer, sources, new_batch_id()?);
                 FileCommand::Retry { job_id }
             } else {
@@ -266,6 +292,9 @@ mod tests {
                     match inbox.recv().await.expect("file client stopped") {
                         FileUiEvent::Jobs(jobs) => {
                             let job = jobs.into_iter().next().expect("missing failed job");
+                            if job.phase == Phase::Preparing {
+                                continue;
+                            }
                             assert_eq!(job.phase, Phase::Failed);
                             assert_eq!(job.title, "missing.txt");
                             assert!(!job.can_retry && !job.can_cancel);
