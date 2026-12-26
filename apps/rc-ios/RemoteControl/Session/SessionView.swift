@@ -19,7 +19,7 @@ struct SessionView: View {
     @State private var keyBarOpen = false
     @State private var keyBarSystemKeyboard = false
     @State private var keyBarAutoOpened = false
-    @State private var controlCenterOpen = false
+    private var controlCenterOpen: Bool { model.controlPage != nil }
     @State private var lockMouseAfterDismiss = false
     @State private var rotateAfterDismiss = false
     @State private var createDisplayAfterDismiss = false
@@ -116,7 +116,7 @@ struct SessionView: View {
                         pcKeyboard: pcKeyboard,
                         draft: model.draftBinding(for: model.activeDevice?.id ?? ""),
                         focused: $keyBarSystemKeyboard,
-                        onClose: { closeKeyBar() },
+                        onClose: { dismissKeyBar() },
                         onReleaseFocus: { screen.focusScreen() },
                         beforeRemoteInput: { screen.flushPendingTap() }
                     )
@@ -262,8 +262,16 @@ struct SessionView: View {
                 gamepadRumble: { [weak pads = gamepads] token, slot, large, small in
                     pads?.rumble(token, slot: slot, large: large, small: small)
                 },
-                autoImeAction: { action in handleAutoImeAction(action) }
+                autoImeDirective: { directive in handleAutoImeDirective(directive) },
+                confirmedTap: { [weak s = screen] nx, ny in
+                    s?.handleConfirmedTap(nx: nx, ny: ny)
+                },
+                toggleKeyboard: { handleThreeFingerKeyboard() },
+                imeChordText: { [weak m = modifiers] _, text in
+                    m?.fireModifierChordText(text)
+                }
             )
+            model.syncAutoIme(barOpen: keyBarOpen)
             modifiers.beforeChange = { [weak s = screen] in s?.flushPendingTap() }
             pcKeyboard.beforeRemoteInput = { [weak s = screen] in s?.flushPendingTap() }
             wakeToolbar()
@@ -287,19 +295,21 @@ struct SessionView: View {
         }
         .onChange(of: model.gamepadSessionToken) { _ in gamepads.refresh() }
         .onChange(of: model.gamepadRumbleEnabled) { if !$0 { gamepads.stopRumble() } }
-        .onChange(of: keyBarOpen) { _ in wakeToolbar() }
-        .onChange(of: controlCenterOpen) { _ in wakeToolbar() }
-        .onChange(of: model.layer) { layer in
-            if layer != .fullscreen && controlCenterOpen {
-                controlCenterOpen = false
-                model.setSessionSheetPresented(false)
-            }
+        .onChange(of: keyBarOpen) { open in
+            wakeToolbar()
+            model.syncAutoIme(barOpen: open)
         }
+        .onChange(of: controlCenterOpen) { _ in wakeToolbar() }
         .onChange(of: isStreaming) { streaming in
-            if !streaming && keyBarOpen { closeKeyBar(restoreFocus: false) }
+            if streaming {
+                model.syncAutoIme(barOpen: keyBarOpen)
+            } else if keyBarOpen {
+                closeKeyBar(restoreFocus: false)
+            }
         }
         .onChange(of: model.feedbackPrefs.tapTextAutoIme) { enabled in
             if !enabled { keyBarAutoOpened = false }
+            model.syncAutoIme(barOpen: keyBarOpen)
         }
         .onChange(of: model.remoteLocked) { locked in
             if !locked {
@@ -309,6 +319,10 @@ struct SessionView: View {
                 unlockBusyResetWork?.cancel()
                 unlockBusyResetWork = nil
             }
+        }
+        .onChange(of: model.inputUnlocked) { unlocked in
+            if unlocked { model.syncAutoIme(barOpen: keyBarOpen) }
+            else if keyBarOpen { closeKeyBar(restoreFocus: false) }
         }
         .onChange(of: model.activeDevice?.id) { _ in
             unlockDialogOpen = false
@@ -672,7 +686,7 @@ struct SessionView: View {
 
     /// True once the session is connected and the first video frame has arrived.
     private var isStreaming: Bool {
-        model.canSendSessionInput
+        model.hasLivePicture
     }
 
     private var controlCenterScrimTransition: AnyTransition {
@@ -730,7 +744,7 @@ struct SessionView: View {
     private func toggleKeyBar() {
         guard isStreaming else { return }
         if keyBarOpen {
-            closeKeyBar()
+            dismissKeyBar()
         } else {
             keyBarAutoOpened = false
             withAnimation(keyBarEnterAnimation) {
@@ -742,39 +756,45 @@ struct SessionView: View {
     private func handleThreeFingerKeyboard() {
         guard isStreaming else { return }
         if keyBarOpen {
-            closeKeyBar()
+            dismissKeyBar()
         } else {
             keyBarAutoOpened = false
             withAnimation(keyBarEnterAnimation) {
                 keyBarOpen = true
             }
             if model.feedbackPrefs.threeFingerAutoIme {
-                keyBarSystemKeyboard = true
+                model.setDirectIme(true)
+                keyBarSystemKeyboard = model.directIme
             }
         }
     }
 
-    private func handleAutoImeAction(_ action: AutoImePolicy.Action) {
+    private func handleAutoImeDirective(_ directive: AutoImeDirective) {
         guard isStreaming, !screen.capturingMouse else { return }
-        switch action {
-        case .openKeyboard:
+        switch directive {
+        case let .open(_, _, _, openedBar):
             if !keyBarOpen {
-                keyBarAutoOpened = true
+                keyBarAutoOpened = openedBar
                 withAnimation(keyBarEnterAnimation) {
                     keyBarOpen = true
                 }
             }
-            keyBarSystemKeyboard = true
-        case .closeKeyboard:
+            model.setDirectIme(true)
+            keyBarSystemKeyboard = model.directIme
+        case let .close(closeBar):
+            model.retireDirectIme()
             keyBarSystemKeyboard = false
-            if keyBarAutoOpened && keyBarOpen {
+            if closeBar && keyBarOpen {
                 closeKeyBar()
             } else {
                 keyBarAutoOpened = false
             }
-        case .none:
-            break
         }
+    }
+
+    private func dismissKeyBar(restoreFocus: Bool = true) {
+        model.dismissAutoIme()
+        closeKeyBar(restoreFocus: restoreFocus)
     }
 
     private func closeKeyBar(restoreFocus: Bool = true) {
@@ -794,10 +814,9 @@ struct SessionView: View {
         if controlCenterOpen {
             closeControlCenter()
         } else {
-            if keyBarOpen { closeKeyBar(restoreFocus: false) }
-            model.setSessionSheetPresented(true)
+            if keyBarOpen { dismissKeyBar(restoreFocus: false) }
             withAnimation(reduceMotion ? Theme.Motion.fade : Theme.Motion.controlCenterPanelIn) {
-                controlCenterOpen = true
+                model.setSessionSheetPresented(true)
             }
         }
     }
@@ -805,7 +824,7 @@ struct SessionView: View {
     private func closeControlCenter() {
         guard controlCenterOpen else { return }
         withAnimation(reduceMotion ? Theme.Motion.fade : Theme.Motion.controlCenterPanelOut) {
-            controlCenterOpen = false
+            model.setSessionSheetPresented(false)
         }
         let rotate = rotateAfterDismiss
         let create = createDisplayAfterDismiss
@@ -813,11 +832,7 @@ struct SessionView: View {
         rotateAfterDismiss = false
         createDisplayAfterDismiss = false
         lockMouseAfterDismiss = false
-        guard model.layer == .fullscreen else {
-            model.setSessionSheetPresented(false)
-            return
-        }
-        model.setSessionSheetPresented(false)
+        guard model.layer == .fullscreen else { return }
         if create && !model.createVirtualDisplayOpen { model.openCreateVirtualDisplay() }
         if lockMouse {
             wakeToolbar()
@@ -868,7 +883,7 @@ struct SessionView: View {
     private var keyboardObstruction: CGFloat {
         guard let kb = keyboardFrame, let view = screen.view, let window = view.window else { return 0 }
         let frame = window.screen.coordinateSpace.convert(kb, to: view)
-        return max(0, ImeLift.bottomOcclusion(keyboard: frame, bounds: view.bounds) - view.safeAreaInsets.bottom)
+        return max(0, RcBridge.shared.bottomOcclusion(keyboard: frame, bounds: view.bounds) - view.safeAreaInsets.bottom)
     }
 
     private func isKeyboardNotificationForScreen(_ note: Notification) -> Bool {

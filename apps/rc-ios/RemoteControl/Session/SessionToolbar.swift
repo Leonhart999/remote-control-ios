@@ -774,7 +774,6 @@ struct SessionToolbar: View {
     private var slotSize: CGFloat { 26 * sz }
     private var icon15Size: CGFloat { 15 * sz }
     private var icon16Size: CGFloat { 16 * sz }
-    private var rotateIconFontSize: CGFloat { icon15Size }
     private var backStrokeWidth: CGFloat { 1.85 * sz }
     private var trackThickness: CGFloat { 34 * sz }
     private var trackPadding: CGFloat { 5 * sz }
@@ -791,7 +790,7 @@ struct SessionToolbar: View {
             }
             divider
             keyboardButton
-            rotateButton
+            if MobileUiTokens.capsuleStandaloneRotate { rotateButton }
             moreMenu
         }
         .foregroundStyle(Theme.AirGlass.capsuleIdleInk)
@@ -867,13 +866,7 @@ struct SessionToolbar: View {
     @ViewBuilder
     private func activeLensCircle(active: Bool) -> some View {
         Circle()
-            .fill(CapsuleSurfaceTokens.lensFill)
-            .overlay {
-                Circle().fill(CapsuleSurfaceTokens.lensAccentGlow)
-            }
-            .overlay {
-                Circle().strokeBorder(CapsuleSurfaceTokens.lensRim, lineWidth: 0.9)
-            }
+            .fill(MobileUiTokens.capsuleToggleActiveFill)
             .opacity(active ? 1 : 0)
             .animation(CapsuleMotion.lensFade, value: active)
             .allowsHitTesting(false)
@@ -934,7 +927,7 @@ struct SessionToolbar: View {
                 size: icon15Size,
                 active: keyBarOpen
             )
-            .foregroundStyle(keyBarOpen ? Theme.AirGlass.capsuleActiveInk : Theme.AirGlass.capsuleIdleInk)
+            .foregroundStyle(keyBarOpen ? MobileUiTokens.capsuleToggleActiveInk : Theme.AirGlass.capsuleIdleInk)
             .background { activeLensCircle(active: keyBarOpen) }
         }
         .buttonStyle(CapsuleLiquidPressStyle(disabled: isDragging || !isStreaming))
@@ -951,7 +944,7 @@ struct SessionToolbar: View {
             onTouch()
             onRotate()
         } label: {
-            ScreenRotationIcon(size: rotateIconFontSize)
+            ScreenRotationIcon(size: icon15Size)
                 .foregroundStyle(Theme.AirGlass.capsuleIdleInk)
                 .frame(width: slotSize, height: slotSize)
                 .contentShape(Circle())
@@ -969,7 +962,7 @@ struct SessionToolbar: View {
             onToggleControlCenter()
         } label: {
             iconLabel(MobileUiStrings.sessionFsMenu(isChinese: !model.isEnglish), systemImage: "ellipsis", size: icon16Size, active: controlCenterOpen)
-                .foregroundStyle(controlCenterOpen ? Theme.AirGlass.capsuleActiveInk : Theme.AirGlass.capsuleIdleInk)
+                .foregroundStyle(controlCenterOpen ? MobileUiTokens.capsuleToggleActiveInk : Theme.AirGlass.capsuleIdleInk)
                 .background { activeLensCircle(active: controlCenterOpen) }
         }
         .buttonStyle(CapsuleLiquidPressStyle(disabled: isDragging))

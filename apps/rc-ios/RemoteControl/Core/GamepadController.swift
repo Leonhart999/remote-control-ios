@@ -6,17 +6,31 @@ import Combine
 /// but only a live, foreground session can own the event handlers or receive rumble.
 @MainActor
 final class GamepadController: NSObject, ObservableObject {
+    private struct PadState: Equatable {
+        var buttons: UInt16 = 0
+        var lt: UInt8 = 0, rt: UInt8 = 0
+        var lx: Int16 = 0, ly: Int16 = 0, rx: Int16 = 0, ry: Int16 = 0
+
+        func needsImmediateSend(after previous: Self) -> Bool {
+            buttons != previous.buttons || (lt == 0 && previous.lt != 0) || (rt == 0 && previous.rt != 0) ||
+                (lx == 0 && previous.lx != 0) || (ly == 0 && previous.ly != 0) ||
+                (rx == 0 && previous.rx != 0) || (ry == 0 && previous.ry != 0)
+        }
+    }
+
     @Published private(set) var names: [String] = []
     private weak var model: AppModel?
     private var owner: UUID?
     private var token: UInt64?
-    private var slots = GamepadSlots<ObjectIdentifier>()
+    private var assignedSlots: [ObjectIdentifier: UInt8] = [:]
     private var devices: [UInt8: GCController] = [:]
     private var motors: [UInt8: GamepadRumble] = [:]
-    private var last: [UInt8: GamepadInput] = [:]
-    private var pending: [UInt8: GamepadInput] = [:]
+    private var last: [UInt8: PadState] = [:]
+    private var pending: [UInt8: PadState] = [:]
     private var flush: DispatchWorkItem?
     private var generation: UInt64 = 0
+
+    private var activeMask: UInt8 { assignedSlots.values.reduce(0) { $0 | (1 << $1) } }
 
     override init() {
         super.init()
@@ -44,10 +58,15 @@ final class GamepadController: NSObject, ObservableObject {
     @objc func refresh() {
         guard let model else { return }
         let connected = GCController.controllers().filter { $0.extendedGamepad != nil }
-        slots.reconcile(connected.map { ObjectIdentifier($0) })
+        let ids = connected.map { ObjectIdentifier($0) }
+        assignedSlots = assignedSlots.filter { ids.contains($0.key) }
+        for id in ids where assignedSlots[id] == nil {
+            guard let slot = (UInt8(0)..<4).first(where: { !assignedSlots.values.contains($0) }) else { break }
+            assignedSlots[id] = slot
+        }
         var next: [UInt8: GCController] = [:]
         for pad in connected {
-            if let slot = slots.assigned[ObjectIdentifier(pad)] { next[slot] = pad }
+            if let slot = assignedSlots[ObjectIdentifier(pad)] { next[slot] = pad }
         }
         let labels = next.keys.sorted().map { slot in "P\(slot + 1) · \(next[slot]?.vendorName ?? "Gamepad")" }
         if labels != names { names = labels }
@@ -85,9 +104,9 @@ final class GamepadController: NSObject, ObservableObject {
         return model?.gamepadSessionToken == token && UIApplication.shared.applicationState == .active
     }
 
-    private func changed(_ state: GamepadInput, slot: UInt8) {
+    private func changed(_ state: PadState, slot: UInt8) {
         guard accepting else { return }
-        let old = last[slot] ?? GamepadInput()
+        let old = last[slot] ?? PadState()
         if state == old { pending[slot] = nil; return }
         if state.needsImmediateSend(after: old) {
             pending[slot] = nil
@@ -109,9 +128,13 @@ final class GamepadController: NSObject, ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(8), execute: work)
     }
 
-    private func send(_ state: GamepadInput, slot: UInt8) {
+    private func send(_ state: PadState, slot: UInt8) {
         guard accepting, let token, devices[slot] != nil else { return }
-        model?.bridge.gamepad(state, slot: slot, mask: slots.mask, sessionToken: token)
+        model?.bridge.gamepad(
+            buttons: state.buttons, lt: state.lt, rt: state.rt,
+            lx: state.lx, ly: state.ly, rx: state.rx, ry: state.ry,
+            slot: slot, mask: activeMask, sessionToken: token
+        )
         last[slot] = state
     }
 
@@ -135,7 +158,7 @@ final class GamepadController: NSObject, ObservableObject {
     }
 
     private func unplug(_ token: UInt64) {
-        model?.bridge.gamepad(GamepadInput(), slot: 0, mask: 0, sessionToken: token)
+        model?.bridge.gamepad(buttons: 0, lt: 0, rt: 0, lx: 0, ly: 0, rx: 0, ry: 0, slot: 0, mask: 0, sessionToken: token)
     }
 
     @objc func suspendInput() {
@@ -148,29 +171,42 @@ final class GamepadController: NSObject, ObservableObject {
         token = nil
     }
 
-    private static func snapshot(_ pad: GCExtendedGamepad) -> GamepadInput {
-        var state = GamepadInput()
-        state.press(.up, pad.dpad.up.isPressed)
-        state.press(.down, pad.dpad.down.isPressed)
-        state.press(.left, pad.dpad.left.isPressed)
-        state.press(.right, pad.dpad.right.isPressed)
-        state.press(.a, pad.buttonA.isPressed)
-        state.press(.b, pad.buttonB.isPressed)
-        state.press(.x, pad.buttonX.isPressed)
-        state.press(.y, pad.buttonY.isPressed)
-        state.press(.start, pad.buttonMenu.isPressed)
-        state.press(.back, pad.buttonOptions?.isPressed == true)
-        state.press(.guide, pad.buttonHome?.isPressed == true)
-        state.press(.leftStick, pad.leftThumbstickButton?.isPressed == true)
-        state.press(.rightStick, pad.rightThumbstickButton?.isPressed == true)
-        state.press(.leftShoulder, pad.leftShoulder.isPressed)
-        state.press(.rightShoulder, pad.rightShoulder.isPressed)
-        state.lt = GamepadInput.trigger(pad.leftTrigger.value)
-        state.rt = GamepadInput.trigger(pad.rightTrigger.value)
-        state.lx = GamepadInput.axis(pad.leftThumbstick.xAxis.value)
-        state.ly = GamepadInput.axis(pad.leftThumbstick.yAxis.value)
-        state.rx = GamepadInput.axis(pad.rightThumbstick.xAxis.value)
-        state.ry = GamepadInput.axis(pad.rightThumbstick.yAxis.value)
-        return state
+    private static func axis(_ value: Float) -> Int16 {
+        guard value.isFinite, abs(value) > 0.05 else { return 0 }
+        let magnitude = (min(abs(value), 1) - 0.05) / 0.95
+        return Int16((magnitude * (value < 0 ? -32768 : 32767)).rounded())
+    }
+
+    private static func trigger(_ value: Float) -> UInt8 {
+        guard value.isFinite else { return 0 }
+        return UInt8((min(max(value, 0), 1) * 255).rounded())
+    }
+
+    private static func snapshot(_ pad: GCExtendedGamepad) -> PadState {
+        var b: UInt16 = 0
+        if pad.dpad.up.isPressed { b |= 1 }
+        if pad.dpad.down.isPressed { b |= 2 }
+        if pad.dpad.left.isPressed { b |= 4 }
+        if pad.dpad.right.isPressed { b |= 8 }
+        if pad.buttonMenu.isPressed { b |= 16 }
+        if pad.buttonOptions?.isPressed == true { b |= 32 }
+        if pad.leftThumbstickButton?.isPressed == true { b |= 64 }
+        if pad.rightThumbstickButton?.isPressed == true { b |= 128 }
+        if pad.leftShoulder.isPressed { b |= 256 }
+        if pad.rightShoulder.isPressed { b |= 512 }
+        if pad.buttonHome?.isPressed == true { b |= 1024 }
+        if pad.buttonA.isPressed { b |= 4096 }
+        if pad.buttonB.isPressed { b |= 8192 }
+        if pad.buttonX.isPressed { b |= 16384 }
+        if pad.buttonY.isPressed { b |= 32768 }
+        return PadState(
+            buttons: b,
+            lt: trigger(pad.leftTrigger.value),
+            rt: trigger(pad.rightTrigger.value),
+            lx: axis(pad.leftThumbstick.xAxis.value),
+            ly: axis(pad.leftThumbstick.yAxis.value),
+            rx: axis(pad.rightThumbstick.xAxis.value),
+            ry: axis(pad.rightThumbstick.yAxis.value)
+        )
     }
 }

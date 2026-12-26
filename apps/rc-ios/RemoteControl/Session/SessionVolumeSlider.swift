@@ -12,7 +12,7 @@ struct SessionVolumeSlider: View {
     var height: CGFloat = 34
     var mutedLabel: String? = nil
     let onMute: () -> Void
-    let onSetVolume: (Int, Bool) -> Void
+    let onEdit: (String, Int?) -> Void
 
     @State private var dragValue: Double?
     @State private var isDragging = false
@@ -103,14 +103,15 @@ struct SessionVolumeSlider: View {
                         }
                         let pct = min(max(value.location.x / width, 0), 1) * 100.0
                         dragValue = pct
-                        onSetVolume(Int(pct.rounded()), false)
+                        onEdit("preview", Int(pct.rounded()))
                     }
                     .onEnded { value in
                         let pct = min(max(value.location.x / width, 0), 1) * 100.0
                         let finalVol = Int(pct.rounded())
                         dragValue = nil
                         isDragging = false
-                        onSetVolume(finalVol, true)
+                        onEdit("preview", finalVol)
+                        onEdit("finish", nil)
                     }
             )
         }
@@ -122,20 +123,16 @@ struct SessionVolumeSlider: View {
             let current = isEffectivelyActive ? displayedVolume : 0
             switch direction {
             case .increment:
-                onSetVolume(min(100, current + 5), true)
+                onEdit("preview", min(100, current + 5))
             case .decrement:
-                onSetVolume(max(0, current - 5), true)
+                onEdit("preview", max(0, current - 5))
             @unknown default:
-                break
+                return
             }
+            onEdit("finish", nil)
         }
-        .onDisappear {
-            if let value = dragValue {
-                dragValue = nil
-                isDragging = false
-                onSetVolume(Int(value.rounded()), true)
-            }
-        }
+        .onAppear { onEdit("begin", nil) }
+        .onDisappear { onEdit("dispose", nil) }
     }
 
     private func sliderContent(foreground: Color, accentMuted: Bool) -> some View {

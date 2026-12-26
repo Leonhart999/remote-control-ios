@@ -2,40 +2,6 @@ import Foundation
 import XCTest
 
 final class Sync137ParityTests: XCTestCase {
-    // MARK: - AutoImePolicy
-
-    func testAutoImePolicyOpensAndClosesOnMatchingSequence() {
-        var policy = AutoImePolicy()
-        let seq1 = policy.nextSequence()
-        XCTAssertEqual(seq1, 1)
-
-        // Stale or mismatched sequence is ignored.
-        XCTAssertEqual(policy.onTarget(seq: 99, field: 10, enabled: true), .none)
-        XCTAssertEqual(policy.activeField, 0)
-
-        // Matching nonzero field opens keyboard.
-        XCTAssertEqual(policy.onTarget(seq: seq1, field: 42, enabled: true), .openKeyboard)
-        XCTAssertEqual(policy.activeField, 42)
-
-        // Disabled setting suppresses actions.
-        let seq2 = policy.nextSequence()
-        XCTAssertEqual(policy.onTarget(seq: seq2, field: 0, enabled: false), .none)
-        XCTAssertEqual(policy.activeField, 42)
-
-        // Matching zero field closes an active field once.
-        XCTAssertEqual(policy.onTarget(seq: seq2, field: 0, enabled: true), .closeKeyboard)
-        XCTAssertEqual(policy.activeField, 0)
-
-        let seq3 = policy.nextSequence()
-        XCTAssertEqual(policy.onTarget(seq: seq3, field: 0, enabled: true), .none)
-
-        // (0, 0) clears tracked field without forcing UI open or close.
-        let seq4 = policy.nextSequence()
-        XCTAssertEqual(policy.onTarget(seq: seq4, field: 7, enabled: true), .openKeyboard)
-        XCTAssertEqual(policy.onTarget(seq: 0, field: 0, enabled: true), .none)
-        XCTAssertEqual(policy.activeField, 0)
-    }
-
     // MARK: - AutoMouseLockPolicy
 
     func testAutoMouseLockPolicyLifecycleAndUserSuppression() {

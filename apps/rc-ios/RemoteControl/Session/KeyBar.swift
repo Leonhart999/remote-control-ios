@@ -1,3 +1,4 @@
+import RcCore
 import SwiftUI
 import UIKit
 
@@ -245,7 +246,7 @@ struct KeyBar: View {
             if !open { pcKeyboard.releaseAll() }
         }
         .onChange(of: model.hostMac) { _ in pcKeyboard.releaseAll() }
-        .onChange(of: model.imeEpoch) { _ in isComposing = false }
+        .onChange(of: model.directEditor) { _ in isComposing = false }
         .onDisappear {
             if !model.directIme && isComposing {
                 draftHandle.flushComposing?()
@@ -271,37 +272,52 @@ struct KeyBar: View {
     }
 
     private var draftField: some View {
-        let identity = model.directIme ? DirectIme(session: model.sessionGeneration, epoch: model.imeEpoch) : nil
+        let editor = model.directEditor
+        let token = model.sessionGeneration
         let boxShape = RoundedRectangle(cornerRadius: pillH / 2, style: .continuous)
         let hasDraft = !draft.isEmpty || (!model.directIme && isComposing)
         return HStack(alignment: .bottom, spacing: slim ? 3 : 4) {
             DraftTextField(
                 placeholder: model.tr("草稿箱", "Draft"),
-                direct: identity,
-                currentDirect: {
-                    guard let identity, model.acceptsDirectIme(token: identity.session, epoch: identity.epoch),
-                          UIApplication.shared.applicationState == .active else { return nil }
-                    return identity
+                directGeneration: editor?.generation,
+                currentDirectGeneration: {
+                    guard let gen = editor?.generation, model.acceptsDirectIme(token: token, epoch: gen) else { return nil }
+                    return gen
                 },
-                onDirectCommit: { action in
-                    switch action {
-                    case .send(let segments):
-                        guard let identity, model.acceptsDirectIme(token: identity.session, epoch: identity.epoch) else { return }
-                        beforeRemoteInput()
-                        sendSegments(segments)
-                        modifiers.releaseArmed()
-                    case .reject:
+                onDirectPreedit: { gen, text in
+                    model.bridge.imeReducerEvent(sessionToken: token, kind: RC_IME_PREEDIT, generation: gen, text: text)
+                },
+                onDirectCancelComposition: { gen in
+                    model.bridge.imeReducerEvent(sessionToken: token, kind: RC_IME_CANCEL_COMPOSITION, generation: gen)
+                },
+                onDirectFinalize: { gen, text in
+                    guard !text.utf8.contains(0) else {
                         draftSendErrorMessage = "文字含空字符或单个字符过长，未发送。"
                         showDraftSendError = true
-                    case .wait, .discard: break
+                        return
                     }
+                    beforeRemoteInput()
+                    if !model.bridge.imeReducerEvent(sessionToken: token, kind: RC_IME_FINALIZE, generation: gen, text: text) {
+                        draftSendErrorMessage = "文字含空字符或单个字符过长，未发送。"
+                        showDraftSendError = true
+                        return
+                    }
+                    // A modifier chord is consumed by ime_chord_text on the main queue.
+                    if text.contains(where: { $0.isNewline || $0 == "\t" }) { modifiers.releaseArmed() }
                 },
                 text: model.directIme ? .constant("") : $draft,
                 isFocused: $focused,
                 isComposing: $isComposing,
                 modifierActive: { modifiers.anyActive },
                 onModifierText: { sendAsKeys($0) },
-                onEmptyBackspace: { tapKey(Scan.backspace) },
+                onEmptyBackspace: {
+                    if let editor {
+                        beforeRemoteInput()
+                        model.bridge.imeReducerEvent(sessionToken: editor.token, kind: RC_IME_BACKSPACE, generation: editor.generation)
+                    } else {
+                        tapKey(Scan.backspace)
+                    }
+                },
                 onSubmit: { submitFromKeyboard() },
                 onForwardKey: { tapKey($0) },
                 onFocusReleased: { onReleaseFocus() },
@@ -315,7 +331,7 @@ struct KeyBar: View {
                     editor.overrideUserInterfaceStyle = .dark
                 }
             }
-            .id(identity)
+            .id(editor)
             .accessibilityLabel(model.tr("文字输入框", "Text input"))
             .accessibilityHint(
                 model.directIme
@@ -368,7 +384,7 @@ struct KeyBar: View {
                         .lineLimit(1)
                         .padding(.horizontal, slim ? 7 : 9)
                         .frame(height: slim ? 20 : 24)
-                        .background(draft.isEmpty ? .white.opacity(0x1F / 255) : KeyCap.activeFill, in: Capsule())
+                        .background(draft.isEmpty ? .white.opacity(0x1F / 255) : MobileUiTokens.capsuleToggleActiveFill, in: Capsule())
                         .frame(height: pillH)
                 }
                 .fixedSize()
@@ -386,21 +402,22 @@ struct KeyBar: View {
     }
 
     private var backButton: some View {
-        Button {
-            if draftTakeover {
+        let backToShortcuts = isLandscape && draftTakeover
+        return Button {
+            if backToShortcuts {
                 playFeedbackHaptic(level: model.feedbackPrefs.uiHaptic, style: .light)
                 focused = false
             } else { close() }
         } label: {
-            Image(systemName: draftTakeover ? "bolt.fill" : "chevron.left")
+            Image(systemName: backToShortcuts ? "bolt.fill" : "chevron.left")
                 .font(.system(size: slim ? 13 : 15, weight: .semibold))
                 .foregroundStyle(.white)
                 .frame(width: pillH, height: pillH)
                 .background(.white.opacity(0x1F / 255), in: Circle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(draftTakeover ? model.tr("切回快捷键栏", "Back to shortcuts")
-                                        : model.tr("变回主胶囊", "Back to capsule"))
+        .accessibilityLabel(backToShortcuts ? model.tr("切回快捷键栏", "Back to shortcuts")
+                                           : model.tr("变回主胶囊", "Back to capsule"))
     }
 
     /// Apple-style 6-dot (`2×3`) drag grip for floating/morphing bar positioning.
@@ -449,7 +466,7 @@ struct KeyBar: View {
             playFeedbackHaptic(level: model.feedbackPrefs.uiHaptic, style: .light)
             pcKeyboardOpen = false
             model.setDirectIme(!active)
-            focused = !active
+            focused = model.directIme
             if active { onReleaseFocus() }
         } label: {
             HStack(spacing: 3) {
@@ -487,7 +504,7 @@ struct KeyBar: View {
                 .foregroundStyle(active ? Theme.ControlCenter.inkDark : .white)
                 .padding(.horizontal, slim ? 7 : 9)
                 .frame(height: slim ? 26 : 32)
-                .background(active ? KeyCap.activeFill : .white.opacity(0x1C / 255), in: Capsule())
+                .background(active ? MobileUiTokens.capsuleToggleActiveFill : .white.opacity(0x1C / 255), in: Capsule())
                 .scaleEffect(configuration.isPressed ? 0.93 : 1)
         }
     }
@@ -667,7 +684,10 @@ struct KeyBar: View {
     /// Return on the system keyboard: send the draft, or a plain Enter when it is empty. The
     /// keyboard stays up for the next line.
     private func submitFromKeyboard() {
-        if model.directIme || draft.isEmpty {
+        if let editor = model.directEditor {
+            beforeRemoteInput()
+            model.bridge.imeReducerEvent(sessionToken: editor.token, kind: RC_IME_ENTER, generation: editor.generation)
+        } else if draft.isEmpty {
             tapKey(Scan.enter)
         } else {
             sendDraft()
@@ -678,30 +698,23 @@ struct KeyBar: View {
     private func sendDraft() {
         guard model.canSendSessionInput else { return }
         if isComposing { draftHandle.flushComposing?() }
-        // The C text bridge cannot represent a NUL embedded in a string.
         guard !draft.utf8.contains(0) else {
             draftSendErrorMessage = "草稿含有空字符，未发送。请删除空字符后重试。"
             showDraftSendError = true
             return
         }
-        guard let segments = DraftWireChunks.segments(draft) else {
-            draftSendErrorMessage = "草稿中有单个字符超过 65,535 字节，未发送。请修改后重试。"
+        beforeRemoteInput()
+        let restoreDirect = model.directIme
+        model.retireDirectIme()
+        defer { if restoreDirect { model.setDirectIme(true) } }
+        guard let editor = ImeEditor(token: model.sessionGeneration, direct: false, transition: model.bridge.imeTransition),
+              model.bridge.imeReducerEvent(sessionToken: editor.token, kind: RC_IME_SEND_DRAFT, generation: editor.generation, text: draft) else {
+            draftSendErrorMessage = "草稿发送失败，请重试。"
             showDraftSendError = true
             return
         }
-        beforeRemoteInput()
-        sendSegments(segments)
         modifiers.releaseArmed()
         draft = ""
-    }
-
-    private func sendSegments(_ segments: [DraftWireChunks.Segment]) {
-        for segment in segments {
-            switch segment {
-            case .text(let text): model.sendText(text)
-            case .key(let scan): model.tapKey(scan)
-            }
-        }
     }
 }
 

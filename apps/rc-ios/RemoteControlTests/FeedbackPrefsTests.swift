@@ -69,29 +69,39 @@ final class FeedbackPrefsTests: XCTestCase {
         XCTAssertEqual(prefs.nativeTouchHaptic, .light)
     }
 
-    func testDeviceOverridesFallBackToGlobalWithoutLeakingAcrossComputers() throws {
+    // Inheritance, persistence and device isolation run against the real Store in
+    // rc_mobile::store::mobile_prefs::tests::ios_upgrade_keeps_sparse_overrides_and_reset_never_reimports.
+    func testDeviceOverridesAndGlobalDefaultsReachMigrationWithoutLeakingAcrossComputers() throws {
         let suite = UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
-        let global = StreamPreferences(defaults: defaults, deviceID: nil)
-        let a = StreamPreferences(defaults: defaults, deviceID: "A")
-        let b = StreamPreferences(defaults: defaults, deviceID: "B")
-        XCTAssertFalse(global.quality.yuv444)
-        XCTAssertFalse(global.relayOnly)
+        let a = String(repeating: "a", count: 64), b = String(repeating: "b", count: 64)
         defaults.set(60, forKey: "quality_fps")
-        global.saveRelayOnly(true)
-        XCTAssertEqual(a.quality.fpsPreset, 60)
-        XCTAssertTrue(a.relayOnly)
-        let custom = QualityPrefs(fpsPreset: 90, yuv444: true)
-        a.save(custom)
-        a.saveRelayOnly(false)
-        XCTAssertEqual(a.quality, custom)
-        XCTAssertEqual(a.quality.hostRequest.fps, 90)
-        XCTAssertTrue(a.quality.hostRequest.yuv444)
-        XCTAssertFalse(a.relayOnly)
-        XCTAssertEqual(b.quality.fpsPreset, 60)
-        XCTAssertFalse(b.quality.yuv444)
-        XCTAssertTrue(b.relayOnly)
+        defaults.set(true, forKey: "relay_only")
+        defaults.set(90, forKey: "device.\(a).quality_fps")
+        defaults.set(true, forKey: "device.\(a).quality_yuv444")
+        defaults.set(false, forKey: "device.\(a).relay_only")
+        defaults.set(0, forKey: "device.\(b).quality_mbps")
+        defaults.set("private", forKey: "device.\(a).unrelated")
+        let req = LegacyMobilePrefs.request(defaults)
+        XCTAssertEqual(req["source"] as? String, "ios")
+        XCTAssertEqual(req["peers"] as? [String], [a, b])
+        let buckets = try XCTUnwrap(req["values"] as? [String: [String: Any]])
+        let v = try XCTUnwrap(buckets["UserDefaults"])
+        XCTAssertEqual(v.count, 6)
+        XCTAssertNil(v["quality_yuv444"])
+        XCTAssertEqual(v["quality_fps"] as? Int, 60)
+        XCTAssertEqual(v["relay_only"] as? Bool, true)
+        XCTAssertEqual(v["device.\(a).relay_only"] as? Bool, false)
+        XCTAssertEqual(v["device.\(b).quality_mbps"] as? Int, 0)
+        XCTAssertNil(v["device.\(b).quality_fps"])
+        XCTAssertNil(v["device.\(b).relay_only"])
+        XCTAssertNil(v["device.\(a).unrelated"])
+        let q = QualityPrefs(fpsPreset: try XCTUnwrap(v["device.\(a).quality_fps"] as? Int),
+                             yuv444: try XCTUnwrap(v["device.\(a).quality_yuv444"] as? Bool))
+        XCTAssertEqual(q, QualityPrefs(fpsPreset: 90, yuv444: true))
+        XCTAssertEqual(q.hostRequest.fps, 90)
+        XCTAssertTrue(q.hostRequest.yuv444)
         XCTAssertFalse(QualityPrefs.hubPreview.yuv444)
     }
 

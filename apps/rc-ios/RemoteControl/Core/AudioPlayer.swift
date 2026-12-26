@@ -18,7 +18,6 @@ final class AudioPlayer {
     private var acceptingPackets = false
     private var activeSessionToken: UInt64 = 0
     private var generation: UInt64 = 0
-    private var budget = AudioQueueBudget()
 
     // Audio queue only.
     private var activeSession = false
@@ -28,6 +27,11 @@ final class AudioPlayer {
     private var format: AVAudioFormat?
     private var reportedRate = 0
     private var didLogStartFailure = false
+    private var nextSinkId: Int64 = 1
+    private var openSinkId: Int64 = 0
+    private var openSinkToken: UInt64 = 0
+    private var openRate: UInt32 = 0
+    private var openChannels: UInt8 = 0
 
     init() {
         engine.attach(player)
@@ -77,9 +81,9 @@ final class AudioPlayer {
         activeSessionToken = sessionToken
         generation &+= 1
         let epoch = generation
-        budget = AudioQueueBudget()
         admissionLock.unlock()
         queue.async {
+            self.closeAudioSink()
             guard self.currentEpoch() == epoch else { return }
             self.player.stop()
         }
@@ -137,20 +141,16 @@ final class AudioPlayer {
         guard acceptingPackets else { return }
         acceptingPackets = false
         generation &+= 1
-        budget = AudioQueueBudget()
         queue.async { self.stopOnQueue() }
     }
 
-    /// Reserve before copying or posting work to the audio queue. Otherwise a blocked output
-    /// could leave an unbounded backlog of copied samples outside the player node.
+    /// Rust's `Outputs` enforces the audio queue budget before invoking `on_audio_pcm`.
     func enqueue(sampleRate: UInt32, channels: UInt8, samples: UnsafeBufferPointer<Int16>, sessionToken: UInt64 = 0) {
         let ch = Int(channels)
         guard (1...2).contains(ch), sampleRate > 0, samples.count >= ch,
               samples.count.isMultiple(of: ch) else { return }
-        let frames = samples.count / ch
-        let durationMs = Double(frames) * 1_000 / Double(sampleRate)
         admissionLock.lock()
-        guard acceptingPackets, sessionToken == activeSessionToken, budget.admit(durationMs) else {
+        guard acceptingPackets, sessionToken == activeSessionToken else {
             admissionLock.unlock()
             return
         }
@@ -159,7 +159,7 @@ final class AudioPlayer {
 
         let copy = Array(samples)
         queue.async {
-            self.schedule(sampleRate: Double(sampleRate), channels: ch, samples: copy, durationMs: durationMs, epoch: epoch)
+            self.schedule(sampleRate: sampleRate, channels: ch, samples: copy, sessionToken: sessionToken, epoch: epoch)
         }
     }
 
@@ -191,7 +191,17 @@ final class AudioPlayer {
         RcBridge.shared.setAudioDeviceRate(hz)
     }
 
+    private func closeAudioSink() {
+        guard openSinkId > 0 else { return }
+        RcBridge.shared.audioClose(sessionToken: openSinkToken, sinkId: openSinkId)
+        openSinkId = 0
+        openSinkToken = 0
+        openRate = 0
+        openChannels = 0
+    }
+
     private func stopOnQueue() {
+        closeAudioSink()
         player.stop()
         engine.stop()
         guard !pipOwnsSession else { return }
@@ -209,6 +219,7 @@ final class AudioPlayer {
         // old completion callbacks: their packets do not belong to the new graph.
         guard !engine.isRunning else { return }
         invalidatePackets()
+        closeAudioSink()
         player.stop()
         format = nil
         reportDeviceRate()
@@ -220,6 +231,7 @@ final class AudioPlayer {
             interrupted = true
             activeSession = false
             invalidatePackets()
+            closeAudioSink()
             player.stop()
             engine.stop()
         case .ended:
@@ -236,9 +248,9 @@ final class AudioPlayer {
         admissionLock.lock()
         acceptingPackets = false
         generation &+= 1
-        budget = AudioQueueBudget()
         admissionLock.unlock()
 
+        closeAudioSink()
         mediaServicesResetPending = true
         activeSession = false
         interrupted = false
@@ -273,7 +285,6 @@ final class AudioPlayer {
         admissionLock.lock()
         defer { admissionLock.unlock() }
         generation &+= 1
-        budget = AudioQueueBudget()
     }
 
     private func isCurrent(_ epoch: UInt64) -> Bool {
@@ -282,27 +293,28 @@ final class AudioPlayer {
         return acceptingPackets && generation == epoch
     }
 
-    private func finish(_ durationMs: Double, epoch: UInt64) {
-        admissionLock.lock()
-        defer { admissionLock.unlock() }
-        // stop()/configuration changes can complete old callbacks after a restart.
-        if generation == epoch { budget.release(durationMs) }
-    }
-
     private func logStartFailure(_ error: Error) {
         guard !didLogStartFailure else { return }
         didLogStartFailure = true
         log.error("Remote audio could not start: \(error.localizedDescription, privacy: .public)")
     }
 
-    private func schedule(sampleRate: Double, channels: Int, samples: [Int16], durationMs: Double, epoch: UInt64) {
+    private func schedule(sampleRate: UInt32, channels: Int, samples: [Int16], sessionToken: UInt64, epoch: UInt64) {
+        let frames = samples.count / channels
         var scheduled = false
-        defer { if !scheduled { finish(durationMs, epoch: epoch) } }
+        var activeSinkId: Int64 = 0
+        defer {
+            if !scheduled && activeSinkId > 0 {
+                RcBridge.shared.audioConsumed(sessionToken: sessionToken, sinkId: activeSinkId, frames: frames)
+            }
+        }
         guard isCurrent(epoch), !interrupted else { return }
         activateSessionIfNeeded()
         guard activeSession else { return }
-        if format?.sampleRate != sampleRate || format.map({ Int($0.channelCount) }) != channels {
-            guard let f = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: AVAudioChannelCount(channels)) else { return }
+        let rateDouble = Double(sampleRate)
+        if format?.sampleRate != rateDouble || format.map({ Int($0.channelCount) }) != channels {
+            guard let f = AVAudioFormat(standardFormatWithSampleRate: rateDouble, channels: AVAudioChannelCount(channels)) else { return }
+            closeAudioSink()
             player.stop()
             engine.stop()
             engine.disconnectNodeOutput(player)
@@ -320,7 +332,18 @@ final class AudioPlayer {
         }
         didLogStartFailure = false
 
-        let frames = samples.count / channels
+        if openSinkId == 0 || openSinkToken != sessionToken || openRate != sampleRate || openChannels != UInt8(channels) {
+            closeAudioSink()
+            let sinkId = nextSinkId
+            nextSinkId += 1
+            openSinkId = sinkId
+            openSinkToken = sessionToken
+            openRate = sampleRate
+            openChannels = UInt8(channels)
+            RcBridge.shared.audioOpen(sessionToken: sessionToken, sinkId: sinkId, sampleRate: Int(sampleRate), channels: channels)
+        }
+        activeSinkId = openSinkId
+
         guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frames)),
               let planes = buffer.floatChannelData else { return }
         buffer.frameLength = AVAudioFrameCount(frames)
@@ -335,10 +358,10 @@ final class AudioPlayer {
         }
         guard isCurrent(epoch) else { return }
         scheduled = true
-        // `dataConsumed` may be reported before audio is rendered. On a route with its own
-        // latency (e.g. Bluetooth), use rendered frames, not the hardware's speaker latency.
-        player.scheduleBuffer(buffer, at: nil, options: [], completionCallbackType: .dataRendered) { [weak self] _ in
-            self?.finish(durationMs, epoch: epoch)
+        let reportedSinkId = activeSinkId
+        // Report actual rendered frames to Rust's media budget only after playback finishes.
+        player.scheduleBuffer(buffer, at: nil, options: [], completionCallbackType: .dataRendered) { _ in
+            RcBridge.shared.audioConsumed(sessionToken: sessionToken, sinkId: reportedSinkId, frames: frames)
         }
         if !player.isPlaying { player.play() }
     }

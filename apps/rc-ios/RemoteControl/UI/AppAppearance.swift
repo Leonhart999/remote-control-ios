@@ -93,7 +93,7 @@ enum GlassBlur {
     }
 
     static func fraction(for blur: Double) -> CGFloat {
-        CGFloat(clamped(blur) / 100 * 0.85)
+        CGFloat(clamped(blur) / 100) * MobileUiTokens.maxBlurFraction
     }
 }
 

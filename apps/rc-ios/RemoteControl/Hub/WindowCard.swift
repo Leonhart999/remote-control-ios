@@ -315,15 +315,15 @@ struct HubDock: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     static func computeDockMetrics(availW: CGFloat, totalIcons: Int) -> DockMetrics {
-        let baseTile = MobileUiTokens.Dock.tileSize
-        let baseGap = MobileUiTokens.Dock.gap
-        let padH = MobileUiTokens.Dock.padH
+        let baseTile = MobileUiTokens.dockTileSize
+        let baseGap = MobileUiTokens.dockGap
+        let padH = MobileUiTokens.dockPadH
         let icons = max(totalIcons, 1)
         let appCount = max(icons - 1, 0)
         // Rendered width: 2*padH + "All" tile + (when apps exist: divider + appsRow with 4pt inner padding)
         let appsWidth: CGFloat = appCount == 0
             ? 0
-            : (1 + MobileUiTokens.Dock.dividerMargin * 2)
+            : (1 + MobileUiTokens.dockDividerMargin * 2)
                 + CGFloat(appCount) * baseTile
                 + CGFloat(max(appCount - 1, 0)) * baseGap
                 + 4
@@ -339,14 +339,14 @@ struct HubDock: View {
         let gap = metrics.gap
         let needsScroll = metrics.needsScroll
 
-        let dockRadius = MobileUiTokens.Dock.radius
-        let padH = MobileUiTokens.Dock.padH
-        let padV = MobileUiTokens.Dock.padV
-        let iconSize = MobileUiTokens.Dock.tileSize
-        let iconCornerRadius = MobileUiTokens.Dock.iconRadius
-        let iconGlyphSize = MobileUiTokens.Dock.glyphSize
-        let lensCornerRadius = MobileUiTokens.Dock.iconRadius
-        let sepHeight = MobileUiTokens.Dock.dividerHeight
+        let dockRadius = MobileUiTokens.dockRadius
+        let padH = MobileUiTokens.dockPadH
+        let padV = MobileUiTokens.dockPadV
+        let iconSize = MobileUiTokens.dockTileSize
+        let iconCornerRadius = MobileUiTokens.dockIconRadius
+        let iconGlyphSize = MobileUiTokens.dockGlyphSize
+        let lensCornerRadius = MobileUiTokens.dockIconRadius
+        let sepHeight = MobileUiTokens.dockDividerHeight
         let sepColor = isDark
             ? Color.white.opacity(56.0 / 255.0)
             : Color(red: 15.0 / 255.0, green: 23.0 / 255.0, blue: 42.0 / 255.0).opacity(41.0 / 255.0)
@@ -385,7 +385,7 @@ struct HubDock: View {
                 Rectangle()
                     .fill(sepColor)
                     .frame(width: 1, height: sepHeight)
-                    .padding(.horizontal, MobileUiTokens.Dock.dividerMargin)
+                    .padding(.horizontal, MobileUiTokens.dockDividerMargin)
                     .accessibilityHidden(true)
 
                 if needsScroll || availWidth <= 0 {
@@ -426,7 +426,7 @@ struct HubDock: View {
         }
         .padding(.horizontal, padH)
         .padding(.vertical, padV)
-        .frame(height: MobileUiTokens.Dock.trayHeight)
+        .frame(height: MobileUiTokens.dockTrayHeight)
         .background {
             TahoeAirDockTray(cornerRadius: dockRadius, isDark: isDark)
         }

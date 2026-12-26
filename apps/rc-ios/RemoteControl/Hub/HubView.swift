@@ -33,7 +33,7 @@ struct HubView: View {
                 let usableW = max(fullW - leftEdge - rightEdge, 1)
                 let availH = max(fullH - safe.top, 1)
 
-                let dockH: CGFloat = MobileUiTokens.Dock.trayHeight
+                let dockH: CGFloat = MobileUiTokens.dockTrayHeight
                 let fullDockRoom: CGFloat = dockH + 14 + safe.bottom
                 let dockRoom: CGFloat = (showDock ? (dockH + 14) : 0) + safe.bottom
                 let stackedBottomClearance: CGFloat = (showDock ? (dockH + 14 + 24) : 20) + safe.bottom

@@ -3,48 +3,6 @@ import QuickLook
 import SwiftUI
 import UniformTypeIdentifiers
 
-struct TransferJob: Decodable, Identifiable, Equatable {
-    let jobId, peerId, direction, phase, title, progressLine: String
-    let filesDone, filesTotal: UInt32
-    let bytesDone, bytesTotal, updatedAtMs: UInt64
-    let speedBps: Double
-    let etaSecs: UInt64?
-    let primarySavedPath, savedDir, errorMessage: String?
-    let canRetry, canCancel: Bool
-
-    var id: String { jobId }
-    var isReceive: Bool { direction == "Receive" }
-    var isActive: Bool { phase == "Preparing" || phase == "Transferring" || phase == "Reconnecting" }
-    var savedURL: URL? { primarySavedPath.map { URL(fileURLWithPath: $0) } }
-    var progressFraction: Double {
-        bytesTotal > 0 ? min(1, max(0, Double(bytesDone) / Double(bytesTotal))) : (phase == "Completed" ? 1 : 0)
-    }
-
-    enum CodingKeys: String, CodingKey {
-        case jobId = "job_id", peerId = "peer_id", direction, phase, title
-        case filesDone = "files_done", filesTotal = "files_total"
-        case bytesDone = "bytes_done", bytesTotal = "bytes_total"
-        case speedBps = "speed_bps", etaSecs = "eta_secs"
-        case primarySavedPath = "primary_saved_path", savedDir = "saved_dir"
-        case errorMessage = "error_message", canRetry = "can_retry", canCancel = "can_cancel"
-        case updatedAtMs = "updated_at_ms", progressLine = "progress_line"
-    }
-}
-
-struct ReceivedText: Identifiable, Equatable {
-    let id, peer, text: String
-    let updatedAtMs: UInt64
-
-    var link: URL? {
-        guard !text.contains("\\"), text.rangeOfCharacter(from: .whitespacesAndNewlines.union(.controlCharacters)) == nil else { return nil }
-        let encoded = text.addingPercentEncoding(withAllowedCharacters: CharacterSet(charactersIn: "\u{0021}"..."\u{007E}")) ?? text
-        guard let parts = URLComponents(string: encoded), let scheme = parts.scheme?.lowercased(),
-              (scheme == "http" || scheme == "https"), let host = parts.host, !host.isEmpty,
-              parts.user == nil, parts.password == nil, (1...65535).contains(parts.port ?? 1) else { return nil }
-        return parts.url
-    }
-}
-
 final class FileTransfers: ObservableObject {
     static let shared = FileTransfers()
 
@@ -54,16 +12,13 @@ final class FileTransfers: ObservableObject {
         enum CodingKeys: String, CodingKey { case type, peer, text, updatedAtMs = "updated_at_ms" }
     }
 
-    @Published private(set) var jobs: [TransferJob] = []
-    @Published private(set) var texts: [ReceivedText] = []
-    @Published private(set) var dismissedJobIds: Set<String> = []
-
-    var visibleJobs: [TransferJob] { jobs.filter { !dismissedJobIds.contains($0.jobId) } }
+    private var jobs: [String: TransferJob] = [:]
+    private(set) var texts: [ReceivedText] = []
+    @Published private(set) var entries: [TransferEntry] = []
+    var visibleJobs: [TransferJob] { entries.compactMap { if case .job(let j) = $0 { return j }; return nil } }
     var activeCount: Int { visibleJobs.filter(\.isActive).count }
-    var finishedDismissibleCount: Int {
-        visibleJobs.filter { !$0.isActive && !$0.canCancel }.count + texts.count
-    }
-    var hasActivity: Bool { !visibleJobs.isEmpty || !texts.isEmpty }
+    var finishedDismissibleCount: Int { visibleJobs.filter { !$0.isActive && !$0.canCancel }.count + texts.count }
+    var hasActivity: Bool { !entries.isEmpty }
 
     private var uploads: [String: [PickedFile]] = [:]
     private var savedReceives: Set<String> = []
@@ -86,45 +41,52 @@ final class FileTransfers: ObservableObject {
                                 peer: p.peer, text: p.text, updatedAtMs: p.updatedAtMs)
         texts.insert(item, at: 0)
         if texts.count > 20 { texts.removeLast(texts.count - 20) }
+        syncTexts()
         let name = model.devices.first { $0.id == p.peer }?.displayName ?? String(p.peer.prefix(8))
         model.showToast(model.tr("\(name) 发来文字", "Text from \(name)"))
     }
 
-    func dismissText(_ item: ReceivedText) { texts.removeAll { $0.id == item.id } }
-
-    func dismissJob(_ jobId: String) {
-        dismissedJobIds.insert(jobId)
+    private func syncTexts() {
+        _ = bridge.dispatchResponse(["op": "ui_file_texts", "texts": texts.map { ["id": $0.id, "updated_at_ms": $0.updatedAtMs] as [String: Any] }])
     }
 
+    func dismissText(_ item: ReceivedText) { texts.removeAll { $0.id == item.id }; syncTexts() }
+
+    func dismissJob(_ jobId: String) { _ = bridge.dispatchResponse(["op": "ui_hide_job", "id": jobId]) }
+
     func clearFinished() {
-        for job in visibleJobs where !job.isActive && !job.canCancel {
-            dismissedJobIds.insert(job.jobId)
-        }
+        for job in visibleJobs where !job.isActive && !job.canCancel { dismissJob(job.jobId) }
         texts.removeAll()
+        syncTexts()
+    }
+
+    func refreshRows() {
+        // A queued callback can predate a local hide. Use the current index, not the patch's rows.
+        guard let rows = bridge.dispatchResponse(["op": "ui_snapshot"])?["rows"] as? [[String]] else { return }
+        entries = TransferEntry.ordered(rows, jobs: jobs, texts: texts)
     }
 
     func update(_ json: String, model: AppModel) {
         guard let decoded = try? JSONDecoder().decode([TransferJob].self, from: Data(json.utf8)) else { return }
-        jobs = decoded
-        let byId = Dictionary(uniqueKeysWithValues: decoded.map { ($0.jobId, $0) })
-        // Keep local dismiss state clean: drop stale IDs or jobs that became active again (e.g. retried).
-        dismissedJobIds = dismissedJobIds.filter { id in
-            guard let job = byId[id] else { return false }
-            return !job.isActive
-        }
-        for jobId in Array(uploads.keys) {
-            let keepForRetry = byId[jobId].map { $0.isActive || $0.canRetry } ?? false
-            if !keepForRetry, let files = uploads.removeValue(forKey: jobId), !files.isEmpty {
-                Task.detached { files.forEach { $0.discard() } }
+        jobs = Dictionary(uniqueKeysWithValues: decoded.map { ($0.jobId, $0) })
+        refreshRows()
+        let candidates = uploads.keys.filter { jobs[$0].map { !$0.isActive && !$0.canRetry } ?? true }
+        // An old snapshot can omit a new upload; only the queue knows which sources are still needed.
+        if !candidates.isEmpty,
+           let ids = bridge.dispatchResponse(["op": "retained_file_uploads"])?["ids"] as? [String] {
+            let retained = Set(ids)
+            for id in candidates where !retained.contains(id) {
+                if let files = uploads.removeValue(forKey: id) {
+                    Task.detached { files.forEach { $0.discard() } }
+                }
             }
         }
-        for job in decoded where job.isReceive && job.phase == "Completed" && !savedReceives.contains(job.jobId) {
-            savedReceives.insert(job.jobId)
-            guard let url = job.savedURL else { continue }
+        for job in decoded {
+            guard let urls = job.takeSavedFiles(consumed: &savedReceives), !urls.isEmpty else { continue }
             let previous = albumImport
             albumImport = Task { @MainActor in
                 await previous?.value
-                do { try await LocalMediaSaver.save([url]) }
+                do { try await LocalMediaSaver.save(urls) }
                 catch {
                     model.showToast(model.tr("相册写入失败，已保存至文件 · RemoteControl",
                                              "Photos unavailable. Saved in Files · RemoteControl."))
@@ -216,26 +178,6 @@ struct FileTransfersBanner: View {
 
     private static let maxVisibleRows = 3
 
-    private enum StripEntry: Identifiable {
-        case job(TransferJob)
-        case text(ReceivedText)
-
-        var id: String {
-            switch self {
-            case .job(let job): return "job-\(job.jobId)"
-            case .text(let item): return "text-\(item.id)"
-            }
-        }
-    }
-
-    private var entries: [StripEntry] {
-        // Active jobs first, then recent finished jobs, then received texts.
-        let active = files.visibleJobs.filter(\.isActive).map(StripEntry.job)
-        let finished = files.visibleJobs.filter { !$0.isActive }.map(StripEntry.job)
-        let texts = files.texts.map(StripEntry.text)
-        return active + finished + texts
-    }
-
     private var stripFill: Color {
         colorScheme == .dark ? Color.white.opacity(0.06) : Color.primary.opacity(0.04)
     }
@@ -249,7 +191,7 @@ struct FileTransfersBanner: View {
     }
 
     var body: some View {
-        let all = entries
+        let all = files.entries
         if !all.isEmpty {
             let shown = Array(all.prefix(Self.maxVisibleRows))
             let hasOverflow = all.count > Self.maxVisibleRows
@@ -461,14 +403,16 @@ struct FileTransfersList: View {
                     Button { files.openReceiveFolder(model: model) } label: { Label(model.tr("打开目录", "Folder"), systemImage: "folder") }
                 }
             }
-            if !files.texts.isEmpty {
-                Section(model.tr("收到的文字", "Received Text")) { ForEach(files.texts) { textRow($0) } }
-            }
             Section(model.tr("传输记录", "Transfers")) {
-                if files.visibleJobs.isEmpty {
+                if files.entries.isEmpty {
                     Text(model.tr("暂无传输记录", "No transfers yet")).foregroundStyle(.secondary)
                 } else {
-                    ForEach(files.visibleJobs) { jobRow($0) }
+                    ForEach(files.entries) { entry in
+                        switch entry {
+                        case .job(let job): jobRow(job)
+                        case .text(let item): ReceivedTextRow(item: item, model: model)
+                        }
+                    }
                 }
             }
         }
@@ -492,35 +436,6 @@ struct FileTransfersList: View {
         model.devices.first { $0.id == id }?.displayName ?? String(id.prefix(8))
     }
 
-    @ViewBuilder
-    private func textRow(_ item: ReceivedText) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                Text(model.tr("\(peerName(item.peer)) 发来文字", "Text from \(peerName(item.peer))"))
-                    .font(.caption).foregroundStyle(.secondary)
-                Spacer()
-                Button { files.dismissText(item) } label: { Image(systemName: "xmark") }
-                    .buttonStyle(.borderless).accessibilityLabel(model.tr("关闭", "Dismiss"))
-            }
-            Text(verbatim: item.text).font(.subheadline).lineLimit(4)
-            HStack(spacing: 12) {
-                if let link = item.link {
-                    Button(model.tr("打开链接", "Open Link")) {
-                        UIApplication.shared.open(link) { ok in
-                            if !ok { model.showToast(model.tr("无法打开链接", "Couldn't open link")) }
-                        }
-                    }
-                    .buttonStyle(.borderedProminent).controlSize(.small)
-                }
-                Button(model.tr("复制", "Copy")) {
-                    UIPasteboard.general.string = item.text
-                    model.showToast(model.tr("已复制", "Copied"))
-                }
-                .buttonStyle(.bordered).controlSize(.small)
-            }
-        }
-        .padding(.vertical, 2)
-    }
 
     @ViewBuilder
     private func jobRow(_ job: TransferJob) -> some View {
@@ -584,5 +499,40 @@ struct FileTransfersList: View {
         case "Failed": return .red
         default: return .accentColor
         }
+    }
+}
+
+struct ReceivedTextRow: View {
+    let item: ReceivedText
+    let model: AppModel
+
+    var body: some View {
+        let name = model.devices.first { $0.id == item.peer }?.displayName ?? String(item.peer.prefix(8))
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text(model.tr("\(name) 发来文字", "Text from \(name)"))
+                    .font(.caption).foregroundStyle(.secondary)
+                Spacer()
+                Button { FileTransfers.shared.dismissText(item) } label: { Image(systemName: "xmark") }
+                    .buttonStyle(.borderless).accessibilityLabel(model.tr("关闭", "Dismiss"))
+            }
+            Text(verbatim: item.text).font(.subheadline).lineLimit(4)
+            HStack(spacing: 12) {
+                if let link = item.link {
+                    Button(model.tr("打开链接", "Open Link")) {
+                        UIApplication.shared.open(link) { ok in
+                            if !ok { model.showToast(model.tr("无法打开链接", "Couldn't open link")) }
+                        }
+                    }
+                    .buttonStyle(.borderedProminent).controlSize(.small)
+                }
+                Button(model.tr("复制", "Copy")) {
+                    UIPasteboard.general.string = item.text
+                    model.showToast(model.tr("已复制", "Copied"))
+                }
+                .buttonStyle(.bordered).controlSize(.small)
+            }
+        }
+        .padding(.vertical, 2)
     }
 }

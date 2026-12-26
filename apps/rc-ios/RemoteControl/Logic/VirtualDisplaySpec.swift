@@ -1,14 +1,14 @@
 /// Dimensions sent to the Windows virtual-display driver.
 struct VirtualDisplaySpec: Equatable {
-    var width: Int = MobileUiTokens.DisplaySpec.followFallbackW
-    var height: Int = MobileUiTokens.DisplaySpec.followFallbackH
-    var hz: Int = MobileUiTokens.DisplaySpec.hzMin
+    var width: Int = MobileUiTokens.displaySpecFollowFallbackW
+    var height: Int = MobileUiTokens.displaySpecFollowFallbackH
+    var hz: Int = MobileUiTokens.displaySpecHzMin
 
     /// Match the host's validation in either orientation.
     var isValid: Bool {
-        (MobileUiTokens.DisplaySpec.longMin...MobileUiTokens.DisplaySpec.longMax).contains(max(width, height)) &&
-            (MobileUiTokens.DisplaySpec.shortMin...MobileUiTokens.DisplaySpec.shortMax).contains(min(width, height)) &&
-            (MobileUiTokens.DisplaySpec.hzMin...MobileUiTokens.DisplaySpec.hzMax).contains(hz)
+        (MobileUiTokens.displaySpecLongMin...MobileUiTokens.displaySpecLongMax).contains(max(width, height)) &&
+            (MobileUiTokens.displaySpecShortMin...MobileUiTokens.displaySpecShortMax).contains(min(width, height)) &&
+            (MobileUiTokens.displaySpecHzMin...MobileUiTokens.displaySpecHzMax).contains(hz)
     }
 
     /// The driver uses even dimensions; do not swap or landscape-lock the user's custom size.
@@ -18,12 +18,12 @@ struct VirtualDisplaySpec: Equatable {
     static func followingController(width: Int, height: Int, hz: Int) -> Self {
         let long = max(width, height)
         let short = min(width, height)
-        let refresh = min(max(hz, MobileUiTokens.DisplaySpec.hzMin), MobileUiTokens.DisplaySpec.hzMax)
-        guard long >= MobileUiTokens.DisplaySpec.followMinLong,
-              short >= MobileUiTokens.DisplaySpec.followMinShort else { return Self(hz: refresh) }
+        let refresh = min(max(hz, MobileUiTokens.displaySpecHzMin), MobileUiTokens.displaySpecHzMax)
+        guard long >= MobileUiTokens.displaySpecFollowMinLong,
+              short >= MobileUiTokens.displaySpecFollowMinShort else { return Self(hz: refresh) }
         return Self(
-            width: min(max(long, MobileUiTokens.DisplaySpec.longMin), MobileUiTokens.DisplaySpec.longMax),
-            height: min(max(short, MobileUiTokens.DisplaySpec.shortMin), MobileUiTokens.DisplaySpec.shortMax),
+            width: min(max(long, MobileUiTokens.displaySpecLongMin), MobileUiTokens.displaySpecLongMax),
+            height: min(max(short, MobileUiTokens.displaySpecShortMin), MobileUiTokens.displaySpecShortMax),
             hz: refresh
         ).evenDimensions
     }

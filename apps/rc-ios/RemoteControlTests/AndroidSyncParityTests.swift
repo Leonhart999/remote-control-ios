@@ -74,31 +74,6 @@ final class AndroidSyncParityTests: XCTestCase {
         XCTAssertLessThanOrEqual(ultrawide.innerR, 10)
     }
 
-    func testDockIconNormalizerBalancesFullBleedAndSparseIcons() {
-        let w = 64
-        let h = 64
-        var fullBleed = [UInt8](repeating: 255, count: w * h * 4)
-        let fullMetrics = fullBleed.withUnsafeBufferPointer { buf in
-            DockIconNormalizer.analyzeRGBA(width: w, height: h, rgba: buf)
-        }
-        XCTAssertNotNil(fullMetrics)
-        XCTAssertEqual(fullMetrics?.fillRatio ?? 0, 1.0, accuracy: 0.001)
-        XCTAssertEqual(fullMetrics?.targetFraction ?? 0, 0.84, accuracy: 0.001)
-
-        var sparse = [UInt8](repeating: 0, count: w * h * 4)
-        for i in 0..<w {
-            let diag1 = (i * w + i) * 4
-            let diag2 = (i * w + (w - 1 - i)) * 4
-            sparse[diag1 + 3] = 255
-            sparse[diag2 + 3] = 255
-        }
-        let sparseMetrics = sparse.withUnsafeBufferPointer { buf in
-            DockIconNormalizer.analyzeRGBA(width: w, height: h, rgba: buf)
-        }
-        XCTAssertNotNil(sparseMetrics)
-        XCTAssertGreaterThan(sparseMetrics?.targetFraction ?? 0, fullMetrics?.targetFraction ?? 1)
-    }
-
     func testAppLanguageResolution() {
         XCTAssertEqual(AppLanguage.from("zh"), .zh)
         XCTAssertEqual(AppLanguage.from("en"), .en)

@@ -4,6 +4,8 @@ import UIKit
 
 /// Coordinates physical key holds, auto-repeat timers, and modifier chords for `PcKeyboardView`.
 final class PcKeyboardController: ObservableObject {
+    static let capsLockScan = 0x3A
+
     @Published private(set) var pressedScans: Set<Int> = []
     @Published private(set) var capsOn = false
 
@@ -11,11 +13,16 @@ final class PcKeyboardController: ObservableObject {
     weak var modifiers: KeyModifiers?
     var beforeRemoteInput: () -> Void = {}
 
-    private var hold = PcKeyboardHold()
+    private var heldCounts: [Int: Int] = [:]
+    private var pendingArmedRelease = false
     private var repeaters: [Int: KeyRepeater] = [:]
 
     func isPressed(_ scan: Int) -> Bool {
         pressedScans.contains(scan)
+    }
+
+    private var hasHeldOrdinaryKey: Bool {
+        heldCounts.keys.contains { $0 != Self.capsLockScan }
     }
 
     func keyDown(_ key: PcKeyboardLayout.Key, hapticLevel: HapticLevel) {
@@ -26,17 +33,20 @@ final class PcKeyboardController: ObservableObject {
             return
         }
         playFeedbackHaptic(level: hapticLevel, style: .selection)
-        let result = hold.keyDown(key.scan)
-        if result.marksModifierChord {
+        let count = heldCounts[key.scan, default: 0]
+        heldCounts[key.scan] = count + 1
+        let isOrdinary = key.scan != Self.capsLockScan
+        if isOrdinary {
+            pendingArmedRelease = true
             modifiers?.markTouchModifiersUsed()
             modifiers?.latchArmedForHold()
         }
-        if result.startedHold {
-            if key.scan == PcKeyboardHold.capsLockScan {
+        if count == 0 {
+            if key.scan == Self.capsLockScan {
                 capsOn.toggle()
             }
             beforeRemoteInput()
-            send(result.events)
+            model?.sendKey(key.scan, down: true)
             pressedScans.insert(key.scan)
             if key.repeats {
                 startRepeater(for: key.scan)
@@ -49,13 +59,17 @@ final class PcKeyboardController: ObservableObject {
             modifiers?.endTouchModifier(key.scan, cancelled: cancelled)
             return
         }
-        let result = hold.keyUp(key.scan)
-        if result.endedHold {
-            stopRepeater(for: key.scan)
-            pressedScans.remove(key.scan)
-            send(result.events)
+        guard let count = heldCounts[key.scan], count > 0 else { return }
+        if count > 1 {
+            heldCounts[key.scan] = count - 1
+            return
         }
-        if result.releaseArmedModifiers {
+        heldCounts.removeValue(forKey: key.scan)
+        stopRepeater(for: key.scan)
+        pressedScans.remove(key.scan)
+        model?.sendKey(key.scan, down: false)
+        if key.scan != Self.capsLockScan && pendingArmedRelease && !hasHeldOrdinaryKey {
+            pendingArmedRelease = false
             modifiers?.releaseArmed()
         }
     }
@@ -68,7 +82,7 @@ final class PcKeyboardController: ObservableObject {
         }
         guard model?.canSendSessionInput == true else { return }
         beforeRemoteInput()
-        if key.scan == PcKeyboardHold.capsLockScan {
+        if key.scan == Self.capsLockScan {
             capsOn.toggle()
             model?.sendKey(key.scan, down: true)
             model?.sendKey(key.scan, down: false)
@@ -80,10 +94,13 @@ final class PcKeyboardController: ObservableObject {
     /// Releases all held ordinary keys and touch-held modifiers, stopping all repeat timers.
     func releaseAll() {
         stopAllRepeaters()
-        let result = hold.releaseAll()
+        let scans = heldCounts.keys.sorted()
+        let shouldReleaseArmed = pendingArmedRelease
+        heldCounts.removeAll()
+        pendingArmedRelease = false
         if !pressedScans.isEmpty { pressedScans.removeAll() }
-        send(result.events)
-        if result.releaseArmedModifiers {
+        for scan in scans { model?.sendKey(scan, down: false) }
+        if shouldReleaseArmed {
             modifiers?.releaseArmed()
         }
         modifiers?.releaseTouchModifiers()
@@ -92,23 +109,19 @@ final class PcKeyboardController: ObservableObject {
     /// Host already released everything (`onReleasedAll` / `onPictureChange`): clear local state only.
     func forget() {
         stopAllRepeaters()
-        hold.forget()
+        heldCounts.removeAll()
+        pendingArmedRelease = false
         if !pressedScans.isEmpty { pressedScans.removeAll() }
     }
 
     private func startRepeater(for scan: Int) {
         stopRepeater(for: scan)
         let repeater = KeyRepeater { [weak self] in
-            guard let self, self.model?.canSendSessionInput == true else {
+            guard let self, self.model?.canSendSessionInput == true, (self.heldCounts[scan] ?? 0) > 0 else {
                 self?.stopRepeater(for: scan)
                 return false
             }
-            let events = self.hold.repeatTick(scan)
-            guard !events.isEmpty else {
-                self.stopRepeater(for: scan)
-                return false
-            }
-            self.send(events)
+            self.model?.sendKey(scan, down: true)
             return true
         }
         repeaters[scan] = repeater
@@ -122,10 +135,6 @@ final class PcKeyboardController: ObservableObject {
     private func stopAllRepeaters() {
         for r in repeaters.values { r.stop() }
         repeaters.removeAll()
-    }
-
-    private func send(_ events: [ModifierLatch.KeyEvent]) {
-        for e in events { model?.sendKey(e.scan, down: e.down) }
     }
 }
 
@@ -195,7 +204,7 @@ private struct PcKeyRow: View {
             let keysTotalWidth = max(geo.size.width - trailingReserve, 1)
             HStack(spacing: PcKeyboardView.gap) {
                 ForEach(keys) { key in
-                    let isCaps = key.scan == PcKeyboardHold.capsLockScan
+                    let isCaps = key.scan == PcKeyboardController.capsLockScan
                     let isLetter = key.label.count == 1 && key.label.first?.isLetter == true
                     let shifted = isLetter ? (modifiers.shiftActive != controller.capsOn) : modifiers.shiftActive
                     let capState: ModifierState = key.modifier
@@ -277,7 +286,7 @@ private struct PcKeyCap: View {
             .font(.system(size: 13, weight: state != .off || pressed ? .semibold : .medium))
             .lineLimit(1)
             .minimumScaleFactor(0.6)
-            .foregroundStyle(.primary)
+            .foregroundStyle(state == .off ? Color.primary : MobileUiTokens.capsuleToggleActiveInk)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(fill, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
             .overlay(alignment: .bottom) {
@@ -306,7 +315,7 @@ private struct PcKeyCap: View {
     }
 
     private var fill: Color {
-        if state != .off { return KeyCap.fill(state) }
+        if state != .off { return MobileUiTokens.capsuleToggleActiveFill }
         return pressed ? Color.primary.opacity(0.24) : Theme.Colors.onGlassFill
     }
 }

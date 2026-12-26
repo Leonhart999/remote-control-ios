@@ -8,8 +8,6 @@ import UniformTypeIdentifiers
 /// Layout is driven purely from `GeometryReader` safe-area dimensions with universal clamping
 /// so iPad Pro 13", Stage Manager, Split View, and landscape/portrait iPhones stay centered and compact.
 struct SessionControlCenter: View {
-    private typealias CC = MobileUiTokens.ControlCenter
-
     @ObservedObject var model: AppModel
     @ObservedObject var screen: ScreenController
     @ObservedObject var gamepads: GamepadController
@@ -23,18 +21,11 @@ struct SessionControlCenter: View {
     let onCreateDisplay: () -> Void
     let onLockMouse: () -> Void
 
-    enum Page: Equatable {
-        case root
-        case display
-        case audio
-        case quality
-        case security
-        case input
-        case touchFeedback
-        case fileTransfer
+    enum Page: String {
+        case root, display, audio, quality, security, input
+        case touchFeedback = "touch_feedback", fileTransfer = "files"
     }
-
-    @State private var page: Page = .root
+    private var page: Page { model.controlPage.flatMap(Page.init(rawValue:)) ?? .root }
     @State private var navigatingForward = true
     @State private var pendingRemoval: MonitorInfo?
     @State private var showPrivacyDriverHint = false
@@ -76,18 +67,18 @@ struct SessionControlCenter: View {
         GeometryReader { geo in
             let availW = geo.size.width
             let availH = geo.size.height
-            let isDualColumn = availW >= 580
-            let isLargeDual = availW >= 960 && availH >= 560
-            let isNarrow = availW < 390
+            let isDualColumn = availW >= MobileUiTokens.controlCenterDualMinWidth
+            let isLargeDual = availW >= MobileUiTokens.controlCenterTabletMinWidth && availH >= MobileUiTokens.controlCenterTabletMinHeight
+            let isNarrow = availW < MobileUiTokens.controlCenterNarrowWidth
             let horizontalMargin: CGFloat = isLargeDual ? 48 : 32
             let verticalMargin: CGFloat = isLargeDual ? 48 : 28
             let sheetWidth: CGFloat = isDualColumn
                 ? min(max(availW - horizontalMargin, 280), isLargeDual ? 820 : 760)
                 : min(max(availW - 24, 260), 420)
             let sheetMaxHeight: CGFloat = isDualColumn
-                ? min(max(availH - verticalMargin, 240), CC.dualMaxHeight)
-                : min(max(availH - verticalMargin, 280), CC.singleMaxHeight)
-            let sliderHeight: CGFloat = isLargeDual ? CC.sliderHeightTablet : CC.sliderHeight
+                ? min(max(availH - verticalMargin, 240), MobileUiTokens.controlCenterDualMaxHeight)
+                : min(max(availH - verticalMargin, 280), MobileUiTokens.controlCenterSingleMaxHeight)
+            let sliderHeight: CGFloat = isLargeDual ? MobileUiTokens.controlCenterSliderHeightTablet : MobileUiTokens.controlCenterSliderHeight
             let sheetRadius: CGFloat = isLargeDual ? 30 : (isNarrow ? 26 : 28)
             let sheetPadH: CGFloat = isLargeDual ? 18 : (isNarrow ? 11 : 16)
             let sheetPadTop: CGFloat = isLargeDual ? 15 : (isNarrow ? 11 : 12)
@@ -101,7 +92,7 @@ struct SessionControlCenter: View {
                         .onTapGesture { onClose() }
                 }
 
-                VStack(spacing: isLargeDual ? CC.pageGapTablet : (isNarrow ? CC.pageGapNarrow : CC.pageGap)) {
+                VStack(spacing: isLargeDual ? MobileUiTokens.controlCenterPageGapTablet : (isNarrow ? MobileUiTokens.controlCenterPageGapNarrow : MobileUiTokens.controlCenterPageGap)) {
                     if page == .root {
                         rootHeader(isDualColumn: isDualColumn)
                     } else {
@@ -564,10 +555,10 @@ struct SessionControlCenter: View {
 
     @ViewBuilder
     private func rootBody(isDualColumn: Bool, isLargeDual: Bool, isNarrow: Bool, sliderHeight: CGFloat) -> some View {
-        let orbSize = isLargeDual ? CC.orbSizeTablet : (isNarrow ? CC.orbSizeNarrow : CC.orbSize)
-        let iconSize = isNarrow ? CC.orbIconSizeNarrow : CC.orbIconSize
+        let orbSize = isLargeDual ? MobileUiTokens.controlCenterOrbSizeTablet : (isNarrow ? MobileUiTokens.controlCenterOrbSizeNarrow : MobileUiTokens.controlCenterOrbSize)
+        let iconSize = isNarrow ? MobileUiTokens.controlCenterOrbIconSizeNarrow : MobileUiTokens.controlCenterOrbIconSize
         if isDualColumn {
-            HStack(alignment: .top, spacing: isLargeDual ? CC.columnGapTablet : CC.columnGap) {
+            HStack(alignment: .top, spacing: isLargeDual ? MobileUiTokens.controlCenterColumnGapTablet : MobileUiTokens.controlCenterColumnGap) {
                 // Left column: Quick toggles + Audio card
                 VStack(spacing: isLargeDual ? 12 : 10) {
                     quickToggleOrbRow(orbSize: orbSize, iconSize: iconSize)
@@ -576,7 +567,7 @@ struct SessionControlCenter: View {
                 .frame(maxWidth: .infinity, alignment: .top)
 
                 // Right column: Settings nav card + standalone bottom-right File Transfer card
-                VStack(spacing: isLargeDual ? CC.cardGapTablet : CC.cardGap) {
+                VStack(spacing: isLargeDual ? MobileUiTokens.controlCenterCardGapTablet : MobileUiTokens.controlCenterCardGap) {
                     settingsUnifiedCard(isNarrow: isNarrow)
                     if model.phase == .connected {
                         fileTransferRootCard(isDualColumn: isDualColumn, isLargeDual: isLargeDual, isNarrow: isNarrow)
@@ -585,7 +576,7 @@ struct SessionControlCenter: View {
                 .frame(maxWidth: .infinity, alignment: .top)
             }
         } else {
-            VStack(spacing: CC.cardGap) {
+            VStack(spacing: MobileUiTokens.controlCenterCardGap) {
                 quickToggleOrbRow(orbSize: orbSize, iconSize: iconSize)
                 volumeGlassCard(sliderHeight: sliderHeight)
                 settingsUnifiedCard(isNarrow: isNarrow)
@@ -604,7 +595,7 @@ struct SessionControlCenter: View {
             return MobileUiStrings.sessionFsStateOff(isChinese: !model.isEnglish)
         }()
 
-        return HStack(alignment: .top, spacing: CC.orbGap) {
+        return HStack(alignment: .top, spacing: MobileUiTokens.controlCenterOrbGap) {
             quickOrb(
                 title: model.tr("隐私屏", "Privacy"),
                 subtitle: model.privacyScreen
@@ -724,39 +715,31 @@ struct SessionControlCenter: View {
     private func settingsUnifiedCard(isNarrow: Bool) -> some View {
         let cardCorner: CGFloat = isNarrow ? 22 : 24
         return VStack(spacing: 0) {
-            settingsNavRow(
-                isNarrow: isNarrow,
-                icon: "display",
-                title: MobileUiStrings.sessionFsNavQualityTitle(isChinese: !model.isEnglish),
-                value: qualitySummary
-            ) { navigate(to: .quality) }
-
-            rowDivider(isNarrow: isNarrow)
-
-            settingsNavRow(
-                isNarrow: isNarrow,
-                icon: "checkmark.shield",
-                title: MobileUiStrings.securityFsNavSecurityTitle(isChinese: !model.isEnglish),
-                value: securitySummary
-            ) { navigate(to: .security) }
-
-            rowDivider(isNarrow: isNarrow)
-
-            settingsNavRow(
-                isNarrow: isNarrow,
-                icon: "gamecontroller",
-                title: model.tr("输入与外设", "Input & Peripherals"),
-                value: inputSummary
-            ) { navigate(to: .input) }
-
-            rowDivider(isNarrow: isNarrow)
-
-            settingsNavRow(
-                isNarrow: isNarrow,
-                icon: "hand.tap",
-                title: model.tr("触控与反馈", "Touch & Feedback"),
-                value: isTouchFeedbackModified ? model.tr("自定义", "Custom") : model.tr("默认", "Default")
-            ) { navigate(to: .touchFeedback) }
+            ForEach(MobileUiTokens.controlCenterMenuOrder, id: \.rawValue) { item in
+                switch item {
+                case .quality:
+                    settingsNavRow(isNarrow: isNarrow, icon: "display",
+                                   title: MobileUiStrings.sessionFsNavQualityTitle(isChinese: !model.isEnglish),
+                                   value: qualitySummary) { navigate(to: .quality) }
+                case .security:
+                    settingsNavRow(isNarrow: isNarrow, icon: "checkmark.shield",
+                                   title: MobileUiStrings.securityFsNavSecurityTitle(isChinese: !model.isEnglish),
+                                   value: securitySummary) { navigate(to: .security) }
+                case .input:
+                    settingsNavRow(isNarrow: isNarrow, icon: "gamecontroller",
+                                   title: model.tr("输入与外设", "Input & Peripherals"),
+                                   value: inputSummary) { navigate(to: .input) }
+                case .touchFeedback:
+                    settingsNavRow(isNarrow: isNarrow, icon: "hand.tap",
+                                   title: MobileUiStrings.feedbackSecTouchFeedback(isChinese: !model.isEnglish),
+                                   value: isTouchFeedbackModified ? model.tr("自定义", "Custom") : MobileUiStrings.commonDefault(isChinese: !model.isEnglish)) { navigate(to: .touchFeedback) }
+                case .keyboardShortcuts, .guide: // Not in the iOS menu.
+                    EmptyView()
+                }
+                if item != MobileUiTokens.controlCenterMenuOrder.last {
+                    rowDivider(isNarrow: isNarrow)
+                }
+            }
         }
         .background(glassCardBackground(cornerRadius: cardCorner))
         .clipShape(RoundedRectangle(cornerRadius: cardCorner, style: .continuous))
@@ -774,14 +757,14 @@ struct SessionControlCenter: View {
         value: String,
         action: @escaping () -> Void
     ) -> some View {
-        let iconBgSize = isNarrow ? CC.navIconBgSizeNarrow : CC.navIconBgSize
+        let iconBgSize = isNarrow ? MobileUiTokens.controlCenterNavIconBgSizeNarrow : MobileUiTokens.controlCenterNavIconBgSize
         return Button {
             playFeedbackHaptic(level: model.feedbackPrefs.uiHaptic, style: .light)
             action()
         } label: {
-            HStack(spacing: isNarrow ? CC.navItemGapNarrow : CC.navItemGap) {
+            HStack(spacing: isNarrow ? MobileUiTokens.controlCenterNavItemGapNarrow : MobileUiTokens.controlCenterNavItemGap) {
                 Image(systemName: icon)
-                    .font(.system(size: CC.navIconSize, weight: .semibold))
+                    .font(.system(size: MobileUiTokens.controlCenterNavIconSize, weight: .semibold))
                     .foregroundStyle(Theme.ControlCenter.textPrimary)
                     .frame(width: iconBgSize, height: iconBgSize)
                     .background(Color.white.opacity(0.105), in: Circle())
@@ -803,8 +786,8 @@ struct SessionControlCenter: View {
                     .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(Color.white.opacity(0.54))
             }
-            .padding(.horizontal, isNarrow ? CC.navRowPadHNarrow : CC.navRowPadH)
-            .frame(minHeight: CC.navRowMinHeight)
+            .padding(.horizontal, isNarrow ? MobileUiTokens.controlCenterNavRowPadHNarrow : MobileUiTokens.controlCenterNavRowPadH)
+            .frame(minHeight: MobileUiTokens.controlCenterNavRowMinHeight)
             .contentShape(Rectangle())
         }
         .buttonStyle(LiquidPressButtonStyle(pressedScale: 0.985))
@@ -814,14 +797,14 @@ struct SessionControlCenter: View {
         Rectangle()
             .fill(Color.white.opacity(0.11))
             .frame(height: 0.5)
-            .padding(.leading, isNarrow ? CC.navHairlineStartNarrow : CC.navHairlineStart)
-            .padding(.trailing, isNarrow ? CC.navHairlineEndNarrow : CC.navHairlineEnd)
+            .padding(.leading, isNarrow ? MobileUiTokens.controlCenterNavHairlineStartNarrow : MobileUiTokens.controlCenterNavHairlineStart)
+            .padding(.trailing, isNarrow ? MobileUiTokens.controlCenterNavHairlineEndNarrow : MobileUiTokens.controlCenterNavHairlineEnd)
     }
 
     // MARK: - Expanded 24pt Volume Glass Card
 
     private func volumeGlassCard(sliderHeight: CGFloat) -> some View {
-        VStack(alignment: .leading, spacing: CC.audioCardGap) {
+        VStack(alignment: .leading, spacing: MobileUiTokens.controlCenterAudioCardGap) {
             HStack(spacing: 8) {
                 Text(MobileUiStrings.audioFsAudio(isChinese: !model.isEnglish))
                     .font(.system(size: 11.5, weight: .semibold))
@@ -845,50 +828,7 @@ struct SessionControlCenter: View {
                 .buttonStyle(LiquidPressButtonStyle(pressedScale: 0.95))
             }
 
-            SessionVolumeSlider(
-                title: MobileUiStrings.audioFsHostSpeaker(isChinese: !model.isEnglish),
-                volume: model.audio.hostVolume,
-                active: model.audio.hostVolume > 0,
-                systemImage: "speaker.wave.2.fill",
-                mutedSystemImage: "speaker.slash.fill",
-                height: sliderHeight,
-                mutedLabel: model.tr("已静音", "Muted"),
-                onMute: {
-                    playFeedbackHaptic(level: model.feedbackPrefs.uiHaptic, style: .light)
-                    model.toggleHostAudioMute()
-                },
-                onSetVolume: { vol, commit in
-                    model.setHostAudioVolume(vol, commit: commit)
-                }
-            )
-            .disabled(model.phase != .connected)
-            .opacity(model.phase == .connected ? 1 : 0.45)
-
-            SessionVolumeSlider(
-                title: model.tr("传回本机", "This Device"),
-                volume: model.audioEnabled ? model.audio.displayVolume : 0,
-                active: model.audioEnabled && model.audio.isAudible,
-                systemImage: "iphone",
-                mutedSystemImage: "iphone.slash",
-                height: sliderHeight,
-                mutedLabel: model.audioEnabled ? model.tr("已静音", "Muted") : MobileUiStrings.sessionFsStateOff(isChinese: !model.isEnglish),
-                onMute: {
-                    playFeedbackHaptic(level: model.feedbackPrefs.uiHaptic, style: .light)
-                    if !model.audioEnabled {
-                        model.setAudioEnabled(true)
-                    } else {
-                        model.toggleStreamAudio()
-                    }
-                },
-                onSetVolume: { vol, commit in
-                    if !model.audioEnabled && vol > 0 {
-                        model.setAudioEnabled(true)
-                    }
-                    model.setAudioVolume(vol, commit: commit)
-                }
-            )
-            .disabled(model.phase != .connected)
-            .opacity(model.phase == .connected ? 1 : 0.45)
+            volumeSliders(height: sliderHeight, owner: .root)
         }
         .padding(.horizontal, 15)
         .padding(.vertical, 14)
@@ -999,6 +939,32 @@ struct SessionControlCenter: View {
             RoundedRectangle(cornerRadius: cardCorner, style: .continuous)
                 .strokeBorder(Theme.ControlCenter.rimGradient, lineWidth: 0.9)
                 .allowsHitTesting(false)
+        }
+    }
+
+    @ViewBuilder
+    private func volumeSliders(height: CGFloat, owner: Page) -> some View {
+        let token = model.sessionGeneration
+        ForEach(["host_volume", "volume"], id: \.self) { control in
+            let host = control == "host_volume"
+            SessionVolumeSlider(
+                title: host ? MobileUiStrings.audioFsHostSpeaker(isChinese: !model.isEnglish) : model.tr("传回本机", "This Device"),
+                volume: host ? model.audio.hostVolume : (model.audioEnabled ? model.audio.displayVolume : 0),
+                active: host ? model.audio.hostVolume > 0 : (model.audioEnabled && model.audio.isAudible),
+                systemImage: host ? "speaker.wave.2.fill" : "iphone",
+                mutedSystemImage: host ? "speaker.slash.fill" : "iphone.slash",
+                height: height,
+                mutedLabel: host || model.audioEnabled ? model.tr("已静音", "Muted") : MobileUiStrings.sessionFsStateOff(isChinese: !model.isEnglish),
+                onMute: {
+                    if owner == .root { playFeedbackHaptic(level: model.feedbackPrefs.uiHaptic, style: .light) }
+                    if host { model.toggleHostAudioMute() }
+                    else if model.audioEnabled { model.toggleStreamAudio() }
+                    else { model.setAudioEnabled(true) }
+                },
+                onEdit: { stage, value in model.editVolume(control, stage: stage, value: value, page: owner.rawValue, token: token) }
+            )
+            .disabled(model.phase != .connected)
+            .opacity(owner == .root && model.phase != .connected ? 0.45 : 1)
         }
     }
 
@@ -1253,40 +1219,7 @@ struct SessionControlCenter: View {
                         )
                     )
 
-                    SessionVolumeSlider(
-                        title: MobileUiStrings.audioFsHostSpeaker(isChinese: !model.isEnglish),
-                        volume: model.audio.hostVolume,
-                        active: model.audio.hostVolume > 0,
-                        systemImage: "speaker.wave.2.fill",
-                        mutedSystemImage: "speaker.slash.fill",
-                        height: sliderHeight,
-                        mutedLabel: model.tr("已静音", "Muted"),
-                        onMute: model.toggleHostAudioMute,
-                        onSetVolume: model.setHostAudioVolume
-                    )
-
-                    SessionVolumeSlider(
-                        title: model.tr("传回本机", "This Device"),
-                        volume: model.audioEnabled ? model.audio.displayVolume : 0,
-                        active: model.audioEnabled && model.audio.isAudible,
-                        systemImage: "iphone",
-                        mutedSystemImage: "iphone.slash",
-                        height: sliderHeight,
-                        mutedLabel: model.audioEnabled ? model.tr("已静音", "Muted") : MobileUiStrings.sessionFsStateOff(isChinese: !model.isEnglish),
-                        onMute: {
-                            if !model.audioEnabled {
-                                model.setAudioEnabled(true)
-                            } else {
-                                model.toggleStreamAudio()
-                            }
-                        },
-                        onSetVolume: { vol, commit in
-                            if !model.audioEnabled && vol > 0 {
-                                model.setAudioEnabled(true)
-                            }
-                            model.setAudioVolume(vol, commit: commit)
-                        }
-                    )
+                    volumeSliders(height: sliderHeight, owner: .audio)
                 }
             }
         } right: {
@@ -1364,35 +1297,12 @@ struct SessionControlCenter: View {
         subpageDualColumn(isDualColumn: isDualColumn) {
             glassCard(title: model.tr("画质预设", "Video Quality")) {
                 VStack(alignment: .leading, spacing: 10) {
-                    presetRow(
-                        title: MobileUiStrings.sessionFsResolution(isChinese: !model.isEnglish),
-                        options: QualityPrefs.resOptions,
-                        selectedValue: model.quality.resPreset
-                    ) { v in
-                        var q = model.quality
-                        q.resPreset = v
-                        model.setQuality(q)
-                    }
-
-                    presetRow(
-                        title: MobileUiStrings.sessionFsFps(isChinese: !model.isEnglish),
-                        options: QualityPrefs.fpsOptions,
-                        selectedValue: model.quality.fpsPreset
-                    ) { v in
-                        var q = model.quality
-                        q.fpsPreset = v
-                        model.setQuality(q)
-                    }
-
-                    presetRow(
-                        title: MobileUiStrings.sessionFsBitrateLimit(isChinese: !model.isEnglish),
-                        options: QualityPrefs.mbpsOptions,
-                        selectedValue: model.quality.mbpsPreset
-                    ) { v in
-                        var q = model.quality
-                        q.mbpsPreset = v
-                        model.setQuality(q)
-                    }
+                    presetRow(title: MobileUiStrings.sessionFsResolution(isChinese: !model.isEnglish),
+                              options: QualityPrefs.resOptions, key: "res", selected: model.quality.resPreset)
+                    presetRow(title: MobileUiStrings.sessionFsFps(isChinese: !model.isEnglish),
+                              options: QualityPrefs.fpsOptions, key: "fps", selected: model.quality.fpsPreset)
+                    presetRow(title: MobileUiStrings.sessionFsBitrateLimit(isChinese: !model.isEnglish),
+                              options: QualityPrefs.mbpsOptions, key: "mbps", selected: model.quality.mbpsPreset)
 
                     VStack(alignment: .leading, spacing: 5) {
                         Text(model.tr("色彩与流量", "Color & Data"))
@@ -1404,11 +1314,7 @@ struct SessionControlCenter: View {
                                 (true, model.tr("文字清晰 (4:4:4)", "Sharp Text (4:4:4)")),
                             ],
                             selection: model.quality.yuv444
-                        ) { yuv444 in
-                            var q = model.quality
-                            q.yuv444 = yuv444
-                            model.setQuality(q)
-                        }
+                        ) { model.setQuality("yuv444", $0) }
                     }
                 }
             }
@@ -1503,12 +1409,7 @@ struct SessionControlCenter: View {
         }
     }
 
-    private func presetRow(
-        title: String,
-        options: [QualityPrefs.Option],
-        selectedValue: Int,
-        onSelect: @escaping (Int) -> Void
-    ) -> some View {
+    private func presetRow(title: String, options: [QualityPrefs.Option], key: String, selected: Int) -> some View {
         VStack(alignment: .leading, spacing: 5) {
             Text(title)
                 .font(.system(size: 11, weight: .semibold))
@@ -1521,8 +1422,8 @@ struct SessionControlCenter: View {
                         : (option.value == 1 ? MobileUiStrings.sessionFsNative(isChinese: !model.isEnglish) : option.label)
                     return (option.value, label)
                 },
-                selection: selectedValue,
-                onSelect: onSelect
+                selection: selected,
+                onSelect: { model.setQuality(key, $0) }
             )
         }
     }
@@ -1957,22 +1858,8 @@ struct SessionControlCenter: View {
     // MARK: - Subpage 6: Touch & Feedback
 
     private func touchFeedbackSubpage(isDualColumn: Bool) -> some View {
-        VStack(spacing: 10) {
-            if isDualColumn {
-                HStack(alignment: .top, spacing: 12) {
-                    rippleHapticCard
-                        .frame(maxWidth: .infinity, alignment: .top)
-                    VStack(spacing: 10) {
-                        wheelsKeyboardCard
-                        appearanceCard
-                    }
-                    .frame(maxWidth: .infinity, alignment: .top)
-                }
-            } else {
-                rippleHapticCard
-                wheelsKeyboardCard
-                appearanceCard
-            }
+        subpageDualColumn(isDualColumn: isDualColumn) { rippleHapticCard } right: {
+            VStack(spacing: 10) { wheelsKeyboardCard; appearanceCard }
         }
     }
 
@@ -1992,100 +1879,13 @@ struct SessionControlCenter: View {
                 .font(.system(size: 10, weight: .semibold))
                 .foregroundStyle(Theme.ControlCenter.textTertiary)
 
-                feedbackMatrixRow(
-                    title: MobileUiStrings.sessionFsTrackpad(isChinese: !model.isEnglish),
-                    ripple: model.feedbackPrefs.trackpadRipple,
-                    onToggleRipple: {
-                        playFeedbackHaptic(level: model.feedbackPrefs.uiHaptic, style: .light)
-                        var prefs = model.feedbackPrefs
-                        prefs.trackpadRipple.toggle()
-                        model.updateFeedbackPrefs(prefs)
-                    },
-                    holdRing: model.feedbackPrefs.trackpadHoldRing,
-                    onToggleHoldRing: {
-                        playFeedbackHaptic(level: model.feedbackPrefs.uiHaptic, style: .light)
-                        var prefs = model.feedbackPrefs
-                        prefs.trackpadHoldRing.toggle()
-                        model.updateFeedbackPrefs(prefs)
-                    },
-                    haptic: model.feedbackPrefs.trackpadHaptic,
-                    onCycleHaptic: {
-                        var prefs = model.feedbackPrefs
-                        prefs.trackpadHaptic = prefs.trackpadHaptic.next()
-                        model.updateFeedbackPrefs(prefs)
-                        previewFeedbackHaptic(level: prefs.trackpadHaptic)
-                    }
-                )
-
-                feedbackMatrixRow(
-                    title: model.tr("直触", "Direct"),
-                    ripple: model.feedbackPrefs.directRipple,
-                    onToggleRipple: {
-                        playFeedbackHaptic(level: model.feedbackPrefs.uiHaptic, style: .light)
-                        var prefs = model.feedbackPrefs
-                        prefs.directRipple.toggle()
-                        model.updateFeedbackPrefs(prefs)
-                    },
-                    holdRing: model.feedbackPrefs.directHoldRing,
-                    onToggleHoldRing: {
-                        playFeedbackHaptic(level: model.feedbackPrefs.uiHaptic, style: .light)
-                        var prefs = model.feedbackPrefs
-                        prefs.directHoldRing.toggle()
-                        model.updateFeedbackPrefs(prefs)
-                    },
-                    haptic: model.feedbackPrefs.directHaptic,
-                    onCycleHaptic: {
-                        var prefs = model.feedbackPrefs
-                        prefs.directHaptic = prefs.directHaptic.next()
-                        model.updateFeedbackPrefs(prefs)
-                        previewFeedbackHaptic(level: prefs.directHaptic)
-                    }
-                )
-
-                feedbackMatrixRow(
-                    title: model.tr("原生多点", "Native Touch"),
-                    ripple: nil,
-                    onToggleRipple: nil,
-                    holdRing: nil,
-                    onToggleHoldRing: nil,
-                    haptic: model.feedbackPrefs.nativeTouchHaptic,
-                    onCycleHaptic: {
-                        var prefs = model.feedbackPrefs
-                        prefs.nativeTouchHaptic = prefs.nativeTouchHaptic.next()
-                        model.updateFeedbackPrefs(prefs)
-                        previewFeedbackHaptic(level: prefs.nativeTouchHaptic)
-                    }
-                )
-
-                feedbackMatrixRow(
-                    title: model.tr("键盘与滚轮", "Keys & Wheel"),
-                    ripple: nil,
-                    onToggleRipple: nil,
-                    holdRing: nil,
-                    onToggleHoldRing: nil,
-                    haptic: model.feedbackPrefs.keyboardWheelHaptic,
-                    onCycleHaptic: {
-                        var prefs = model.feedbackPrefs
-                        prefs.keyboardWheelHaptic = prefs.keyboardWheelHaptic.next()
-                        model.updateFeedbackPrefs(prefs)
-                        previewFeedbackHaptic(level: prefs.keyboardWheelHaptic)
-                    }
-                )
-
-                feedbackMatrixRow(
-                    title: model.tr("界面按钮", "UI Controls"),
-                    ripple: nil,
-                    onToggleRipple: nil,
-                    holdRing: nil,
-                    onToggleHoldRing: nil,
-                    haptic: model.feedbackPrefs.uiHaptic,
-                    onCycleHaptic: {
-                        var prefs = model.feedbackPrefs
-                        prefs.uiHaptic = prefs.uiHaptic.next()
-                        model.updateFeedbackPrefs(prefs)
-                        previewFeedbackHaptic(level: prefs.uiHaptic)
-                    }
-                )
+                feedbackMatrixRow(MobileUiStrings.sessionFsTrackpad(isChinese: !model.isEnglish),
+                                  ripple: \.trackpadRipple, hold: \.trackpadHoldRing, haptic: \.trackpadHaptic)
+                feedbackMatrixRow(model.tr("直触", "Direct"),
+                                  ripple: \.directRipple, hold: \.directHoldRing, haptic: \.directHaptic)
+                feedbackMatrixRow(model.tr("原生多点", "Native Touch"), haptic: \.nativeTouchHaptic)
+                feedbackMatrixRow(model.tr("键盘与滚轮", "Keys & Wheel"), haptic: \.keyboardWheelHaptic)
+                feedbackMatrixRow(model.tr("界面按钮", "UI Controls"), haptic: \.uiHaptic)
 
                 if model.feedbackPrefs.hasHoldCueWarning() {
                     HStack(spacing: 6) {
@@ -2108,50 +1908,12 @@ struct SessionControlCenter: View {
     private var wheelsKeyboardCard: some View {
         glassCard(title: model.tr("辅助轮盘与键盘", "Wheels & Auto-Keyboard")) {
             VStack(spacing: 10) {
-                glassSwitchRow(
-                    title: model.tr("悬浮滚轮", "Floating Scroll Wheel"),
-                    isOn: Binding(
-                        get: { model.feedbackPrefs.showScrollWheel },
-                        set: {
-                            var prefs = model.feedbackPrefs
-                            prefs.showScrollWheel = $0
-                            model.updateFeedbackPrefs(prefs)
-                        }
-                    )
-                )
-                glassSwitchRow(
-                    title: model.tr("缩放平移轮盘", "Zoom Pan Wheel"),
-                    isOn: Binding(
-                        get: { model.feedbackPrefs.showPanWheel },
-                        set: {
-                            var prefs = model.feedbackPrefs
-                            prefs.showPanWheel = $0
-                            model.updateFeedbackPrefs(prefs)
-                        }
-                    )
-                )
-                glassSwitchRow(
-                    title: model.tr("三指轻点直接弹出系统键盘", "Three-Finger Tap Opens System Keyboard"),
-                    isOn: Binding(
-                        get: { model.feedbackPrefs.threeFingerAutoIme },
-                        set: {
-                            var prefs = model.feedbackPrefs
-                            prefs.threeFingerAutoIme = $0
-                            model.updateFeedbackPrefs(prefs)
-                        }
-                    )
-                )
-                glassSwitchRow(
-                    title: model.tr("点击输入框自动弹出键盘", "Auto-Open Keyboard on Text Fields"),
-                    isOn: Binding(
-                        get: { model.feedbackPrefs.tapTextAutoIme },
-                        set: {
-                            var prefs = model.feedbackPrefs
-                            prefs.tapTextAutoIme = $0
-                            model.updateFeedbackPrefs(prefs)
-                        }
-                    )
-                )
+                glassSwitchRow(title: model.tr("悬浮滚轮", "Floating Scroll Wheel"), isOn: feedback(\.showScrollWheel))
+                glassSwitchRow(title: model.tr("缩放平移轮盘", "Zoom Pan Wheel"), isOn: feedback(\.showPanWheel))
+                glassSwitchRow(title: model.tr("三指轻点直接弹出系统键盘", "Three-Finger Tap Opens System Keyboard"),
+                               isOn: feedback(\.threeFingerAutoIme))
+                glassSwitchRow(title: model.tr("点击输入框自动弹出键盘", "Auto-Open Keyboard on Text Fields"),
+                               isOn: feedback(\.tapTextAutoIme))
             }
         }
     }
@@ -2167,11 +1929,7 @@ struct SessionControlCenter: View {
                     glassSegmented(
                         options: CapsuleSize.allCases.map { ($0, $0.label(isEnglish: model.isEnglish)) },
                         selection: model.feedbackPrefs.capsuleSize
-                    ) { next in
-                        var prefs = model.feedbackPrefs
-                        prefs.capsuleSize = next
-                        model.updateFeedbackPrefs(prefs)
-                    }
+                    ) { feedback(\.capsuleSize).wrappedValue = $0 }
                     .frame(width: 120)
                 }
                 .frame(minHeight: 28)
@@ -2197,45 +1955,44 @@ struct SessionControlCenter: View {
         }
     }
 
-    private func feedbackMatrixRow(
-        title: String,
-        ripple: Bool?,
-        onToggleRipple: (() -> Void)?,
-        holdRing: Bool?,
-        onToggleHoldRing: (() -> Void)?,
-        haptic: HapticLevel,
-        onCycleHaptic: @escaping () -> Void
-    ) -> some View {
-        HStack(spacing: 6) {
+    private func feedback<T>(_ field: WritableKeyPath<FeedbackPrefs, T>) -> Binding<T> {
+        Binding(get: { model.feedbackPrefs[keyPath: field] }, set: { value in
+            var prefs = model.feedbackPrefs
+            prefs[keyPath: field] = value
+            model.updateFeedbackPrefs(prefs)
+        })
+    }
+
+    @ViewBuilder private func feedbackFlag(_ field: WritableKeyPath<FeedbackPrefs, Bool>?) -> some View {
+        if let field {
+            let toggle = feedback(field)
+            glassPillToggle(title: toggle.wrappedValue ? model.tr("开", "On") : model.tr("关", "Off"),
+                            active: toggle.wrappedValue) {
+                playFeedbackHaptic(level: model.feedbackPrefs.uiHaptic, style: .light)
+                toggle.wrappedValue.toggle()
+            }
+        } else {
+            Text("—").font(.system(size: 11)).foregroundStyle(Color.white.opacity(0.26))
+        }
+    }
+
+    private func feedbackMatrixRow(_ title: String, ripple: WritableKeyPath<FeedbackPrefs, Bool>? = nil,
+                                   hold: WritableKeyPath<FeedbackPrefs, Bool>? = nil,
+                                   haptic field: WritableKeyPath<FeedbackPrefs, HapticLevel>) -> some View {
+        let level = feedback(field)
+        return HStack(spacing: 6) {
             Text(title)
                 .font(.system(size: 11.5, weight: .medium))
                 .foregroundStyle(Theme.ControlCenter.textPrimary)
                 .frame(maxWidth: .infinity, alignment: .leading)
-
-            Group {
-                if let ripple, let onToggleRipple {
-                    glassPillToggle(title: ripple ? model.tr("开", "On") : model.tr("关", "Off"), active: ripple, action: onToggleRipple)
-                } else {
-                    Text("—")
-                        .font(.system(size: 11))
-                        .foregroundStyle(Color.white.opacity(0.26))
-                }
+            feedbackFlag(ripple).frame(width: 50)
+            feedbackFlag(hold).frame(width: 56)
+            glassPillToggle(title: level.wrappedValue.label(isEnglish: model.isEnglish), active: level.wrappedValue != .off) {
+                let next = level.wrappedValue.next()
+                level.wrappedValue = next
+                previewFeedbackHaptic(level: next)
             }
-            .frame(width: 50)
-
-            Group {
-                if let holdRing, let onToggleHoldRing {
-                    glassPillToggle(title: holdRing ? model.tr("开", "On") : model.tr("关", "Off"), active: holdRing, action: onToggleHoldRing)
-                } else {
-                    Text("—")
-                        .font(.system(size: 11))
-                        .foregroundStyle(Color.white.opacity(0.26))
-                }
-            }
-            .frame(width: 56)
-
-            glassPillToggle(title: haptic.label(isEnglish: model.isEnglish), active: haptic != .off, action: onCycleHaptic)
-                .frame(width: 54)
+            .frame(width: 54)
         }
         .padding(.vertical, 3)
     }
@@ -2315,8 +2072,8 @@ struct SessionControlCenter: View {
                 .disabled(model.activeDevice == nil)
             }
 
-            glassCard(title: model.tr("传输记录", "Transfers"), meta: "\(files.visibleJobs.count)") {
-                if files.visibleJobs.isEmpty {
+            glassCard(title: model.tr("传输记录", "Transfers"), meta: "\(files.entries.count)") {
+                if files.entries.isEmpty {
                     Text(model.tr("暂无传输记录", "No transfers yet"))
                         .font(.system(size: 11.5))
                         .foregroundStyle(Theme.ControlCenter.textTertiary)
@@ -2324,8 +2081,11 @@ struct SessionControlCenter: View {
                         .padding(.vertical, 12)
                 } else {
                     VStack(spacing: 7) {
-                        ForEach(files.visibleJobs) { job in
-                            transferJobRow(job)
+                        ForEach(files.entries) { entry in
+                            switch entry {
+                            case .job(let job): transferJobRow(job)
+                            case .text(let text): ReceivedTextRow(item: text, model: model)
+                            }
                         }
                     }
                 }
@@ -2406,23 +2166,13 @@ struct SessionControlCenter: View {
                         Button(MobileUiStrings.commonRetry(isChinese: !model.isEnglish)) {
                             files.retry(job.jobId, model: model)
                         }
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundStyle(Theme.ControlCenter.inkDark)
-                        .padding(.horizontal, 10)
-                        .frame(height: 24)
-                        .background(Theme.ControlCenter.activeFill, in: Capsule())
-                        .buttonStyle(.plain)
+                        .transferAction(ink: Theme.ControlCenter.inkDark, fill: Theme.ControlCenter.activeFill)
                     }
                     if job.canCancel {
                         Button(MobileUiStrings.commonCancel(isChinese: !model.isEnglish)) {
                             files.cancel(job.jobId, model: model)
                         }
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundStyle(Theme.ControlCenter.danger)
-                        .padding(.horizontal, 10)
-                        .frame(height: 24)
-                        .background(Theme.ControlCenter.dangerFill, in: Capsule())
-                        .buttonStyle(.plain)
+                        .transferAction(ink: Theme.ControlCenter.danger, fill: Theme.ControlCenter.dangerFill)
                     }
                     if !job.isReceive, job.phase == "Completed" {
                         Button(model.tr("打开目录", "Folder")) {
@@ -2430,24 +2180,14 @@ struct SessionControlCenter: View {
                             model.openFileTransferDir()
                             onClose()
                         }
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundStyle(Theme.ControlCenter.textPrimary)
-                        .padding(.horizontal, 10)
-                        .frame(height: 24)
-                        .background(Color.white.opacity(0.12), in: Capsule())
-                        .buttonStyle(.plain)
+                        .transferAction(ink: Theme.ControlCenter.textPrimary, fill: Color.white.opacity(0.12))
                     }
                     if job.isReceive, job.phase == "Completed" {
                         if let url = job.savedURL {
                             Button(model.tr("打开", "Open")) {
                                 previewURL = url
                             }
-                            .font(.system(size: 10.5, weight: .semibold))
-                            .foregroundStyle(Theme.ControlCenter.textPrimary)
-                            .padding(.horizontal, 10)
-                            .frame(height: 24)
-                            .background(Color.white.opacity(0.12), in: Capsule())
-                            .buttonStyle(.plain)
+                            .transferAction(ink: Theme.ControlCenter.textPrimary, fill: Color.white.opacity(0.12))
 
                             ShareLink(item: url) {
                                 Image(systemName: "square.and.arrow.up")
@@ -2463,12 +2203,7 @@ struct SessionControlCenter: View {
                             playFeedbackHaptic(level: model.feedbackPrefs.uiHaptic, style: .light)
                             files.openReceiveFolder(model: model)
                         }
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundStyle(Theme.ControlCenter.textPrimary)
-                        .padding(.horizontal, 10)
-                        .frame(height: 24)
-                        .background(Color.white.opacity(0.12), in: Capsule())
-                        .buttonStyle(.plain)
+                        .transferAction(ink: Theme.ControlCenter.textPrimary, fill: Color.white.opacity(0.12))
                     }
                 }
             }
@@ -2642,11 +2377,8 @@ struct SessionControlCenter: View {
 
     private func navigate(to next: Page) {
         navigatingForward = next != .root
-        if reduceMotion {
-            page = next
-        } else {
-            withAnimation(Theme.Motion.controlCenterSubpageIn) { page = next }
-        }
+        let event = next == .root ? ["action": "back"] : ["action": "open_page", "page": next.rawValue]
+        withAnimation(reduceMotion ? nil : Theme.Motion.controlCenterSubpageIn) { _ = model.navigate(event) }
     }
 
     private func formattedSampleRate(_ rateHz: Int) -> String {
@@ -2694,10 +2426,12 @@ struct SessionControlCenter: View {
     }
 
     private var securitySummary: String {
-        if model.privacyScreen {
-            return model.privacyPhysical ? model.tr("物理熄屏中", "Physical Off") : model.tr("黑屏遮罩中", "Overlay On")
+        switch model.privacyMode {
+        case "physical": return model.tr("物理熄屏中", "Physical Off")
+        case "overlay": return model.tr("黑屏遮罩中", "Overlay On")
+        case "off": return MobileUiStrings.sessionFsStateOff(isChinese: !model.isEnglish)
+        default: return model.tr("尚未报告", "Not reported")
         }
-        return MobileUiStrings.sessionFsStateOff(isChinese: !model.isEnglish)
     }
 
     private var inputSummary: String {
@@ -2709,15 +2443,14 @@ struct SessionControlCenter: View {
     }
 
     private var fileTransferSummary: String {
-        let active = files.visibleJobs.filter(\.isActive)
-        if let first = active.first {
-            let pct = Int((first.progressFraction * 100).rounded())
-            return model.tr("\(active.count) 项传输中 · \(pct)%", "\(active.count) active · \(pct)%")
+        switch files.entries.first {
+        case .job(let job) where job.isActive:
+            let pct = Int((job.progressFraction * 100).rounded())
+            return model.tr("\(files.activeCount) 项传输中 · \(pct)%", "\(files.activeCount) active · \(pct)%")
+        case .job(let job): return job.title.isEmpty ? transferPhaseLabel(job.phase) : job.title
+        case .text(let item): return item.text
+        case nil: return model.tr("暂无传输记录", "No transfers yet")
         }
-        if let latest = files.visibleJobs.first {
-            return latest.title.isEmpty ? transferPhaseLabel(latest.phase) : latest.title
-        }
-        return model.tr("暂无传输记录", "No transfers yet")
     }
 
     private var connectionMetricsLine: String {
@@ -3046,5 +2779,13 @@ struct LiquidSlimSlider: View {
                 return
             }
         }
+    }
+}
+
+private extension View {
+    func transferAction(ink: Color, fill: Color) -> some View {
+        font(.system(size: 10.5, weight: .semibold))
+            .foregroundStyle(ink).padding(.horizontal, 10).frame(height: 24)
+            .background(fill, in: Capsule()).buttonStyle(.plain)
     }
 }
