@@ -1,5 +1,8 @@
+import com.android.build.api.artifact.ArtifactTransformationRequest
+import com.android.build.api.artifact.SingleArtifact
 import java.io.FileInputStream
 import java.util.Properties
+import javax.inject.Inject
 
 plugins {
     id("com.android.application")
@@ -58,6 +61,7 @@ val updateManifestUrls = System.getenv("RC_UPDATE_URL")?.trim()?.takeIf { it.isN
 android {
     namespace = "com.rc.android"
     compileSdk = 35
+    buildToolsVersion = "35.0.0"
 
     base {
         archivesName.set("remote-control")
@@ -136,9 +140,91 @@ android {
     }
 }
 
+// Keep AGP's original APK for incremental packaging and transform only the release output.
+// zipalign rewrites the ZIP, so the final signature must be applied after compression.
+abstract class OptimizeReleaseApk @Inject constructor(
+    private val processes: ExecOperations,
+    private val files: FileSystemOperations,
+) : DefaultTask() {
+    @get:InputDirectory abstract val inputDir: DirectoryProperty
+    @get:OutputDirectory abstract val outputDir: DirectoryProperty
+    @get:Internal abstract val transformation: Property<ArtifactTransformationRequest<OptimizeReleaseApk>>
+    @get:InputFile abstract val zipalign: RegularFileProperty
+    @get:InputFile abstract val apkSigner: RegularFileProperty
+    @get:Optional @get:InputFile abstract val keyStore: RegularFileProperty
+    @get:Internal abstract val keyAlias: Property<String>
+    @get:Internal abstract val storePassword: Property<String>
+    @get:Internal abstract val keyPassword: Property<String>
+
+    @TaskAction
+    fun optimize() {
+        files.sync {
+            from(inputDir)
+            into(outputDir)
+            exclude("*.apk", "output-metadata.json")
+        }
+        transformation.get().submit(this) { artifact -> compress(File(artifact.outputFile)) }
+    }
+
+    private fun compress(apk: File): File {
+        val result = outputDir.file(apk.name).get().asFile
+        val aligned = File(temporaryDir, "aligned.apk")
+        processes.exec {
+            commandLine(zipalign.get().asFile, "-f", "-z", "-P", "16", "4", apk, aligned)
+        }
+        if (keyStore.isPresent) {
+            processes.javaexec {
+                classpath(apkSigner)
+                mainClass.set("com.android.apksigner.ApkSignerTool")
+                environment("RC_ANDROID_KEYSTORE_PASSWORD", storePassword.get())
+                environment("RC_ANDROID_KEY_PASSWORD", keyPassword.get())
+                // Match AGP's v2-only release signature for minSdk 29.
+                args(
+                    "sign", "--ks", keyStore.get().asFile, "--ks-key-alias", keyAlias.get(),
+                    "--ks-pass", "env:RC_ANDROID_KEYSTORE_PASSWORD", "--key-pass", "env:RC_ANDROID_KEY_PASSWORD",
+                    "--v1-signing-enabled", "false", "--v2-signing-enabled", "true",
+                    "--v3-signing-enabled", "false", "--v4-signing-enabled", "false",
+                    "--out", result, aligned,
+                )
+            }
+        } else {
+            aligned.copyTo(result)
+        }
+        logger.lifecycle("Release APK: ${apk.length()} -> ${result.length()} bytes")
+        return result
+    }
+}
+
 androidComponents {
     onVariants(selector().withBuildType("release")) { variant ->
         variant.packaging.dex.useLegacyPackaging.set(true)
+        // Android Studio can supply its own signing credentials to AGP.
+        if (providers.gradleProperty("android.injected.signing.store.file").isPresent) return@onVariants
+        val buildTools = sdkComponents.sdkDirectory.map { it.dir("build-tools/${android.buildToolsVersion}") }
+        val alignTool = if (System.getProperty("os.name").startsWith("Windows")) "zipalign.exe" else "zipalign"
+        val optimize = tasks.register<OptimizeReleaseApk>("optimizeReleaseApk") {
+            zipalign.set(buildTools.map { it.file(alignTool) })
+            apkSigner.set(buildTools.map { it.file("lib/apksigner.jar") })
+            if (hasReleaseSigning) {
+                keyStore.set(file(releaseStorePath!!))
+                keyAlias.set(releaseKeyAlias)
+                storePassword.set(releaseStorePass)
+                keyPassword.set(releaseKeyPass)
+            }
+        }
+        val request = variant.artifacts.use(optimize)
+            .wiredWithDirectories(OptimizeReleaseApk::inputDir, OptimizeReleaseApk::outputDir)
+            .toTransformMany(SingleArtifact.APK)
+        optimize.configure {
+            transformation.set(request)
+            // AGP's transform points profiles back into intermediates. Our APK and profile
+            // filenames are identical, so keep the original, self-contained release metadata.
+            val metadata = inputDir.file("output-metadata.json")
+            val outputMetadata = outputDir.file("output-metadata.json")
+            doLast {
+                metadata.get().asFile.copyTo(outputMetadata.get().asFile, overwrite = true)
+            }
+        }
     }
 }
 
@@ -170,8 +256,37 @@ dependencies {
     implementation("androidx.camera:camera-core:$cameraXVersion")
     implementation("androidx.camera:camera-camera2:$cameraXVersion")
     implementation("androidx.camera:camera-lifecycle:$cameraXVersion")
-    implementation("androidx.camera:camera-view:$cameraXVersion")
-    implementation("io.github.zxing-cpp:android:2.3.0")
+    implementation("androidx.camera:camera-view:$cameraXVersion") {
+        // PreviewView uses the platform theme. AppCompat brings an unused widget resource tree.
+        exclude(group = "androidx.appcompat", module = "appcompat")
+    }
+
+    val zxing = "io.github.zxing-cpp:android:2.3.0"
+    val qrLibrary = providers.environmentVariable("RC_ANDROID_ZXING_QR_SO").orNull
+    if (qrLibrary == null) {
+        implementation(zxing)
+    } else {
+        // Keep upstream's Kotlin API and consumer R8 rules. Replace only its bundled decoders.
+        val nativeLibrary = file(qrLibrary)
+        require(nativeLibrary.isFile && nativeLibrary.name == "libzxingcpp_android.so") {
+            "RC_ANDROID_ZXING_QR_SO must point to the compiled libzxingcpp_android.so"
+        }
+        val upstream = configurations.detachedConfiguration(create(zxing)).apply {
+            isTransitive = false
+            attributes.attribute(Usage.USAGE_ATTRIBUTE, objects.named(Usage.JAVA_RUNTIME))
+            attributes.attribute(Category.CATEGORY_ATTRIBUTE, objects.named(Category.LIBRARY))
+        }
+        val wrapper = zipTree(upstream.elements.map { it.single().asFile })
+        val qrAar = tasks.register<Zip>("packageZxingQr") {
+            archiveFileName.set("zxing-qr.aar")
+            destinationDirectory.set(layout.buildDirectory.dir("zxing-qr"))
+            isPreserveFileTimestamps = false
+            isReproducibleFileOrder = true
+            from(wrapper) { exclude("jni/**") }
+            from(nativeLibrary) { into("jni/arm64-v8a") }
+        }
+        implementation(files(qrAar))
+    }
 
     testImplementation("junit:junit:4.13.2")
 }

@@ -1,0 +1,7 @@
+{
+    global:
+        Java_zxingcpp_BarcodeReader_readYBuffer;
+        Java_zxingcpp_BarcodeReader_readBitmap;
+    local:
+        *;
+};

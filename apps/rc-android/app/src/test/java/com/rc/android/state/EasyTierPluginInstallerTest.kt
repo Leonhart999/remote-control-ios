@@ -1,6 +1,8 @@
 package com.rc.android.state
 
+import java.io.ByteArrayOutputStream
 import java.nio.file.Files
+import java.util.zip.GZIPOutputStream
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
@@ -9,6 +11,55 @@ import org.junit.rules.TemporaryFolder
 class EasyTierPluginInstallerTest {
     @get:Rule val tmp = TemporaryFolder()
     private val digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+
+    private fun gzip(text: String): ByteArray {
+        val bytes = ByteArrayOutputStream()
+        GZIPOutputStream(bytes).use { it.write(text.toByteArray()) }
+        return bytes.toByteArray()
+    }
+
+    @Test fun compressedMirrorsAreTriedBeforeRawAndLegacyDownloadsStillWork() {
+        val mirror = "https://cnb.cool/plugin.so.gz"
+        val github = "https://github.com/plugin.so.gz"
+        val raw = "https://github.com/plugin.so"
+        val compressed = listOf(mirror, github)
+        for (expected in listOf(listOf(mirror, github), listOf(mirror, github, raw), listOf(raw))) {
+            val files = tmp.newFolder()
+            val requests = mutableListOf<String>()
+            val gzipUrls = if (expected.first() == raw) emptyList() else compressed
+            EasyTierPluginInstaller.installFromUrls(files, 3, digest, gzipUrls, listOf(raw)) { url, read ->
+                requests.add(url.toString())
+                val bytes = when (url.toString()) {
+                    raw -> "abc".toByteArray()
+                    expected.last() -> gzip("abc")
+                    else -> gzip("bad")
+                }
+                bytes.inputStream().use(read)
+            }
+            val lib = EasyTierPluginInstaller.library(files)
+            try {
+                assertEquals(expected, requests)
+                assertArrayEquals("abc".toByteArray(), lib.readBytes())
+            } finally {
+                assertTrue(lib.setWritable(true))
+            }
+        }
+    }
+
+    @Test fun invalidGzipCannotPublishPartialOversizedOrUnverifiedBytes() {
+        val files = tmp.root
+        val compressed = gzip("abc")
+        val truncated = compressed.copyOf(compressed.size - 1)
+        for (bytes in listOf(truncated, gzip("bad"), gzip("abc".repeat(50000)), "abc".toByteArray())) {
+            assertThrows(Exception::class.java) {
+                EasyTierPluginInstaller.installFromUrls(
+                    files, 3, digest, listOf("https://cnb.cool/plugin.so.gz"), emptyList(),
+                ) { _, read -> bytes.inputStream().use(read) }
+            }
+            assertFalse(EasyTierPluginInstaller.installed(files))
+            assertTrue(EasyTierPluginInstaller.library(files).parentFile!!.list().isNullOrEmpty())
+        }
+    }
 
     @Test fun missingPluginAndUntrustedBytesAreNeverPublished() {
         val files = tmp.root

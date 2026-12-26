@@ -7,6 +7,7 @@ import java.net.URL
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
+import java.util.zip.GZIPInputStream
 import javax.net.ssl.HttpsURLConnection
 import org.json.JSONObject
 
@@ -52,15 +53,15 @@ internal object EasyTierPluginInstaller {
         return out.toList()
     }
 
-    private fun extractCandidateUrls(entry: JSONObject): List<String> {
+    private fun extractCandidateUrls(entry: JSONObject, key: String, fallback: String? = null): List<String> {
         val urls = mutableListOf<String>()
-        val arr = entry.optJSONArray("urls")
+        val arr = entry.optJSONArray(key)
         if (arr != null) {
             for (i in 0 until arr.length()) {
                 urls.add(arr.optString(i, ""))
             }
         }
-        return candidateUrls(urls, entry.optString("url", ""))
+        return candidateUrls(urls, fallback)
     }
 
     private fun fetchManifestEntry(): JSONObject {
@@ -88,20 +89,41 @@ internal object EasyTierPluginInstaller {
     @Synchronized fun install(files: File) {
         require(!installed(files))
         val entry = fetchManifestEntry()
-        val size = entry.getLong("size")
-        val digest = entry.getString("sha256")
-        val urls = extractCandidateUrls(entry)
-        require(urls.isNotEmpty()) { "Missing plugin download URL" }
+        installFromUrls(
+            files, entry.getLong("size"), entry.getString("sha256"),
+            extractCandidateUrls(entry, "gzip_urls"),
+            extractCandidateUrls(entry, "urls", entry.optString("url", "")),
+            ::download,
+        )
+    }
+
+    internal fun installFromUrls(
+        files: File,
+        size: Long,
+        digest: String,
+        gzipUrls: List<String>,
+        rawUrls: List<String>,
+        fetch: (URL, (InputStream) -> Unit) -> Unit,
+    ) {
         var lastError: Exception? = null
-        for (u in urls) {
-            try {
-                download(URL(u)) { publish(files, it, digest, size) }
-                return
-            } catch (e: Exception) {
-                lastError = e
+        for ((compressed, urls) in listOf(true to gzipUrls, false to rawUrls)) {
+            for (url in urls) {
+                try {
+                    fetch(URL(url)) { stream ->
+                        // The manifest pins the library bytes, regardless of transport encoding.
+                        if (compressed) {
+                            GZIPInputStream(stream, 32768).use { publish(files, it, digest, size) }
+                        } else {
+                            publish(files, stream, digest, size)
+                        }
+                    }
+                    return
+                } catch (e: Exception) {
+                    lastError = e
+                }
             }
         }
-        throw lastError ?: IOException("Plugin download failed")
+        throw lastError ?: IOException("Missing plugin download URL")
     }
 
     internal fun publish(files: File, src: InputStream, digest: String, size: Long) {
