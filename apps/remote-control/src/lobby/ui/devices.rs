@@ -974,7 +974,6 @@ struct GroupPills {
 }
 
 fn group_pills(ui: &egui::Ui, groups: &[String], active: Option<&str>, edit: Option<&GroupEdit>, width: f32) -> GroupPills {
-    const MAX_VISIBLE: usize = 5;
     let rename = match edit {
         Some(GroupEdit::Rename { old, .. }) => Some(old),
         _ => None,
@@ -983,12 +982,17 @@ fn group_pills(ui: &egui::Ui, groups: &[String], active: Option<&str>, edit: Opt
     let label = |name: &str, on: bool, limit| {
         one_line(ui, name, if on { bold(12.5) } else { font(12.5) }, Color32::PLACEHOLDER, limit)
     };
-    let mut visible: Vec<_> = groups.iter().take(MAX_VISIBLE).enumerate().map(|(i, g)| {
+    let mut visible = Vec::new();
+    let mut used = PILL_H + PILL_GAP;
+    for (i, g) in groups.iter().enumerate() {
         let galley = label(g, active == Some(i), 112.0);
         let w = if rename == Some(g) { PILL_EDIT_W } else { (galley.size().x + 26.0).ceil() };
-        (galley, w)
-    }).collect();
-    let mut used = PILL_H + PILL_GAP + visible.iter().map(|(_, w)| w + PILL_GAP).sum::<f32>();
+        if used + w + PILL_GAP + PILL_H > width {
+            break;
+        }
+        used += w + PILL_GAP;
+        visible.push((galley, w));
+    }
     loop {
         let end = visible.len();
         let more = (end < groups.len()).then(|| {
@@ -1033,14 +1037,15 @@ mod group_pill_tests {
     }
 
     #[test]
-    fn width_and_count_overflow_reserve_the_actual_controls() {
+    fn group_pills_only_overflow_when_the_controls_no_longer_fit() {
         let ctx = egui::Context::default();
         setup(&ctx);
         let groups: Vec<_> = (1..=6).map(|i| format!("Sample group {i}")).collect();
         let _ = ctx.run_ui(Default::default(), |ui| {
-            let wide = group_pills(ui, &groups, None, None, 1200.0);
-            assert_eq!(wide.visible.len(), 5);
-            assert!(wide.more.is_some());
+            let names = ["mac", "linux", "family", "friend", "phone", "grok build"].map(String::from);
+            let wide = group_pills(ui, &names, Some(&names[5]), None, 660.0);
+            assert_eq!(wide.visible.len(), names.len());
+            assert!(wide.more.is_none());
 
             let five = &groups[..5];
             let all = group_pills(ui, five, Some(&five[4]), None, 1200.0);
@@ -1055,7 +1060,7 @@ mod group_pill_tests {
                 + narrow.visible.iter().map(|(_, w)| w + PILL_GAP).sum::<f32>();
             assert!(used <= exact - 1.0);
 
-            for (count, idx, width, tail) in [(6, 5, 1200.0, true), (5, 4, 400.0, true), (5, 0, 1200.0, false)] {
+            for (count, idx, width, tail) in [(6, 5, 1200.0, false), (6, 5, 400.0, true), (5, 4, 400.0, true), (5, 0, 1200.0, false)] {
                 let edit = GroupEdit::Rename { old: groups[idx].clone(), text: String::new() };
                 let row = group_pills(ui, &groups[..count], None, Some(&edit), width);
                 assert_eq!(row.trailing_editor, tail);
@@ -1254,7 +1259,7 @@ impl App {
         }
     }
 
-    /// Top single-line Liquid Glass capsules for device groups: Home icon + up to 5 custom groups
+    /// Top single-line Liquid Glass capsules for device groups: Home icon + custom groups
     /// + optional `更多 ▾` overflow + `+` create button.
     fn dev_pills_bar(&mut self, ui: &mut egui::Ui, snap: &Snap) {
         const PILL_R: f32 = PILL_H * 0.5;
@@ -1264,7 +1269,7 @@ impl App {
         let light = theme::light();
         let groups = self.all_groups(snap);
         let w = ui.available_width();
-        let (row_rect, _) = ui.allocate_exact_size(vec2(w, PILL_H), Sense::hover());
+        let (row_rect, row_response) = ui.allocate_exact_size(vec2(w, PILL_H), Sense::hover());
 
         let paint_glass_pill = |p: &egui::Painter, rect: Rect, on: bool, ht: f32, drop_hot: bool| {
             if drop_hot {
@@ -1304,6 +1309,7 @@ impl App {
         let mut x = row_rect.left();
         let y = row_rect.top();
         let mut select_group: Option<Option<String>> = None;
+        let mut context_group = None;
         let mut rename_start: Option<String> = None;
         let mut dissolve_target: Option<String> = None;
         let mut drop_assign: Option<(EndpointId, String)> = None;
@@ -1353,7 +1359,7 @@ impl App {
             x += PILL_H + PILL_GAP;
         }
 
-        // 2. Visible custom group Liquid Glass capsules (up to 5).
+        // 2. Visible custom group Liquid Glass capsules.
         for (idx, (g, (lbl_g, pw))) in visible.iter().zip(pills.visible).enumerate() {
             let rect = Rect::from_min_size(pos2(x, y), vec2(pw, PILL_H));
             x += pw + PILL_GAP;
@@ -1417,18 +1423,9 @@ impl App {
                 select_group = Some(Some(g.clone()));
             }
 
-            egui::Popup::context_menu(&r).show(|ui| {
-                ui.set_width(168.0);
-                ui.spacing_mut().item_spacing.y = 0.0;
-                if menu_item(ui, Some(ic::RENAME), tr("重命名分组", "Rename Group"), None, false, false).clicked() {
-                    rename_start = Some(g.clone());
-                    ui.close();
-                }
-                if menu_item(ui, Some(ic::DEL), tr("解散分组", "Delete Group"), None, false, true).clicked() {
-                    dissolve_target = Some(g.clone());
-                    ui.close();
-                }
-            });
+            if r.secondary_clicked() {
+                context_group = Some(g.clone());
+            }
         }
 
         // 3. Overflow contains every group that did not fit.
@@ -1444,33 +1441,58 @@ impl App {
             p.galley(pos2(rect.left() + 13.0, rect.center().y - g.size().y / 2.0), g, fg);
             dev_glyph(p, pos2(rect.right() - 14.0, rect.center().y + 0.5), ic::CHEVRON_DOWN, 9.5, fg, 0.0);
 
-            egui::Popup::from_toggle_button_response(&r).show(|ui| {
-                ui.set_width(180.0);
-                ui.spacing_mut().item_spacing.y = 0.0;
-                for og in overflow {
-                    let is_cur = self.active_group.as_deref() == Some(og.as_str());
-                    let ic_ch = is_cur.then_some(ic::CHECK);
-                    let item = menu_item(ui, ic_ch, og, None, false, false);
-                    if item.clicked() {
-                        select_group = Some(Some(og.clone()));
-                        ui.close();
+            if on && r.secondary_clicked() {
+                context_group = self.active_group.clone();
+            }
+            if on && r.double_clicked() {
+                egui::Popup::close_id(&ctx, egui::Popup::default_response_id(&r));
+                rename_start = self.active_group.clone();
+            } else {
+                egui::Popup::from_toggle_button_response(&r).show(|ui| {
+                    ui.set_width(180.0);
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    for og in overflow {
+                        let is_cur = self.active_group.as_deref() == Some(og.as_str());
+                        let item = menu_item(ui, is_cur.then_some(ic::CHECK), og, None, false, false);
+                        if item.secondary_clicked() {
+                            context_group = Some(og.clone());
+                            ui.close();
+                        } else if item.clicked() {
+                            select_group = Some(Some(og.clone()));
+                            ui.close();
+                        }
                     }
-                    egui::Popup::context_menu(&item).show(|ui| {
-                        ui.set_width(156.0);
-                        ui.spacing_mut().item_spacing.y = 0.0;
-                        if menu_item(ui, Some(ic::RENAME), tr("重命名分组", "Rename Group"), None, false, false).clicked() {
-                            rename_start = Some(og.clone());
-                            ui.close();
-                        }
-                        if menu_item(ui, Some(ic::DEL), tr("解散分组", "Delete Group"), None, false, true).clicked() {
-                            dissolve_target = Some(og.clone());
-                            ui.close();
-                        }
-                    });
-                }
-            });
+                });
+            }
             x += pw + PILL_GAP;
         }
+
+        // egui tracks a single popup per viewport. Keep the group actions alive
+        // independently of the overflow list that opened them.
+        let menu_id = Id::new("dev-pill-context");
+        let open = context_group.is_some();
+        if let Some(group) = context_group {
+            ctx.data_mut(|m| m.insert_temp(menu_id, group));
+        }
+        egui::Popup::context_menu(&row_response)
+            .id(menu_id)
+            .open_memory(open.then_some(egui::SetOpenCommand::Bool(true)))
+            .show(|ui| {
+                let Some(group) = ctx.data(|m| m.get_temp::<String>(menu_id)).filter(|g| groups.contains(g)) else {
+                    ui.close();
+                    return;
+                };
+                ui.set_width(168.0);
+                ui.spacing_mut().item_spacing.y = 0.0;
+                if menu_item(ui, Some(ic::RENAME), tr("重命名分组", "Rename Group"), None, false, false).clicked() {
+                    rename_start = Some(group.clone());
+                    ui.close();
+                }
+                if menu_item(ui, Some(ic::DEL), tr("解散分组", "Delete Group"), None, false, true).clicked() {
+                    dissolve_target = Some(group);
+                    ui.close();
+                }
+            });
 
         // 4. Create and overflow rename share the trailing slot with the add button.
         if pills.trailing_editor {
