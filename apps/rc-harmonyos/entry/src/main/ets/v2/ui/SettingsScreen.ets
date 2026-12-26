@@ -652,13 +652,28 @@ export struct SettingsScreen {
     return this.store.modelName.length > 0 ? this.store.modelName : 'HarmonyOS';
   }
 
+  private shortRelayHost(host: string): string {
+    const h = host.trim().replace(/^\[+|\]+$/g, '');
+    if (/[a-zA-Z]/.test(h) && !h.includes(':')) {
+      return h.split('.')[0];
+    }
+    return h;
+  }
+
+  private relayStatusColor(relay: OwnRelay): string {
+    if (relay.state === 'pdown' || relay.state === 'down' || relay.state === 'fail') {
+      return this.palette.warnText;
+    }
+    return this.palette.label2;
+  }
+
   private relayStatus(relay: OwnRelay): string {
     const zh = this.env.isChinese;
     let label: string;
     switch (relay.state) {
       case 'home': label = Texts.settingsRelayStateHome(zh); break;
       case 'on': label = Texts.settingsRelayStateOn(zh); break;
-      case 'pdown': label = relay.via ? Texts.settingsRelayStatePdownVia(zh) + relay.via : Texts.settingsRelayStatePdown(zh); break;
+      case 'pdown': label = relay.via ? Texts.settingsRelayStatePdownVia(zh) + this.shortRelayHost(relay.via) : Texts.settingsRelayStatePdown(zh); break;
       case 'down': label = Texts.settingsRelayStateDown(zh); break;
       case 'fail': label = Texts.settingsRelayStateFail(zh); break;
       case 'off': return Texts.settingsRelayStateOff(zh);
@@ -1033,48 +1048,65 @@ export struct SettingsScreen {
       LiquidGlassGroup({ cornerRadius: RcRadii.card }) {
         Repeat<OwnRelay>(this.store.ownRelays)
           .each((ri: RepeatItem<OwnRelay>) => {
-            Column({ space: 8 }) {
+            Column() {
               if (ri.item.pendingRemove) {
                 Row({ space: 8 }) {
-                  Text(Texts.settingsRelayRemovedPrefix(this.env.isChinese) + ri.item.host)
-                    .fontSize(14).fontColor(this.palette.label2).layoutWeight(1)
+                  Text(Texts.settingsRelayRemovedPrefix(this.env.isChinese) + this.shortRelayHost(ri.item.host))
+                    .fontSize(13.5).fontColor(this.palette.label2).layoutWeight(1)
+                    .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
                   LiquidRowPillButton({
                     text: Texts.settingsRelayUndo(this.env.isChinese),
                     onAction: () => { this.store.undoRemoveOwnRelay(ri.item.url); },
                     onHaptic: () => this.onHaptic(),
                   })
-                }.width('100%')
+                }.width('100%').padding({ left: 14, right: 14, top: 8, bottom: 8 })
               } else {
-                Row({ space: 10 }) {
+                Row({ space: 8 }) {
                   StatusDot({ color: this.relayColor(ri.item), dotSize: 7, breathing: false })
-                  Column({ space: 3 }) {
-                    Text(ri.item.host).fontSize(15).fontWeight(FontWeight.Medium).fontColor(this.palette.label)
+                  Column({ space: 1 }) {
+                    Text(this.shortRelayHost(ri.item.host))
+                      .fontSize(13.5).fontWeight(FontWeight.Medium)
+                      .fontColor(ri.item.enabled ? this.palette.label : this.palette.label3)
                       .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-                    Text(this.relayStatus(ri.item)).fontSize(12.5).fontColor(this.palette.label2)
+                    Text(this.relayStatus(ri.item))
+                      .fontSize(11.5).fontColor(this.relayStatusColor(ri.item))
+                      .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
                   }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+                  if (ri.item.enabled) {
+                    Text(ri.item.primary
+                      ? (this.env.isChinese ? '首选' : 'Primary')
+                      : (this.env.isChinese ? '设首选' : 'Pin'))
+                      .fontSize(11.5).fontWeight(FontWeight.Medium)
+                      .fontColor(ri.item.primary ? this.palette.accent : this.palette.label2)
+                      .backgroundColor(ri.item.primary ? this.palette.accentTint : this.palette.bgField)
+                      .border({ width: 0.75, color: ri.item.primary ? this.palette.accent : this.palette.popBorder })
+                      .borderRadius(999)
+                      .padding({ left: 8, right: 8, top: 4, bottom: 4 })
+                      .accessibilityText(ri.item.primary
+                        ? Texts.settingsRelayClearPrimary(this.env.isChinese)
+                        : Texts.settingsRelaySetPrimary(this.env.isChinese))
+                      .onClick(() => {
+                        this.onHaptic();
+                        this.store.setPrimaryRelay(ri.item.primary ? '' : ri.item.url);
+                      })
+                  }
                   RcSwitch({
                     checked: ri.item.enabled, darkOverlay: false,
                     onCheckedChange: (enabled: boolean) => { this.store.setOwnRelayEnabled(ri.item.url, enabled); },
                     onHaptic: () => this.onHaptic(),
-                  }).accessibilityText(ri.item.host)
-                }.width('100%')
-                Row({ space: 8 }) {
-                  if (ri.item.enabled) {
-                    LiquidRowPillButton({
-                      text: ri.item.primary ? Texts.settingsRelayClearPrimary(this.env.isChinese) : Texts.settingsRelaySetPrimary(this.env.isChinese),
-                      onAction: () => { this.store.setPrimaryRelay(ri.item.primary ? '' : ri.item.url); },
-                      onHaptic: () => this.onHaptic(),
+                  }).accessibilityText(this.shortRelayHost(ri.item.host))
+                  Text('×')
+                    .fontSize(16).fontColor(this.palette.label3)
+                    .width(26).height(26).textAlign(TextAlign.Center)
+                    .accessibilityText(Texts.settingsRelayRemove(this.env.isChinese))
+                    .onClick(() => {
+                      this.onHaptic();
+                      this.store.removeOwnRelay(ri.item.url);
                     })
-                  }
-                  LiquidRowPillButton({
-                    text: Texts.settingsRelayRemove(this.env.isChinese), pillStyle: PillButtonStyle.Danger,
-                    onAction: () => { this.store.removeOwnRelay(ri.item.url); },
-                    onHaptic: () => this.onHaptic(),
-                  })
-                }.width('100%').justifyContent(FlexAlign.End)
+                }.width('100%').padding({ left: 14, right: 14, top: 8, bottom: 8 })
               }
-              HairlineDivider({ insetStart: 0, darkOverlay: false })
-            }.width('100%').padding({ left: 16, right: 16, top: 12 })
+              HairlineDivider({ insetStart: 14, darkOverlay: false })
+            }.width('100%')
           })
           .key((r: OwnRelay) => r.url)
 

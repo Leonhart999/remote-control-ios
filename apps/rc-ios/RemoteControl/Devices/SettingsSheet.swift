@@ -252,7 +252,7 @@ struct SettingsSheet: View {
             ForEach(model.ownRelays) { relay in
                 if relay.pendingRemove {
                     HStack {
-                        Text(MobileUiStrings.settingsRelayRemovedPrefix(isChinese: zh) + relay.host)
+                        Text(MobileUiStrings.settingsRelayRemovedPrefix(isChinese: zh) + relay.shortHost)
                         Spacer()
                         Button(MobileUiStrings.settingsRelayUndo(isChinese: zh)) {
                             model.undoRemoveOwnRelay(relay.url)
@@ -325,31 +325,57 @@ struct SettingsSheet: View {
         case .pdown, .down, .fail: color = .orange
         case .off, .wait: color = .secondary
         }
-        return VStack(alignment: .leading, spacing: Theme.Spacing.s) {
-            Toggle(isOn: Binding(get: { relay.enabled }, set: { model.setOwnRelayEnabled(relay.url, enabled: $0) })) {
-                HStack {
-                    Circle().fill(color).frame(width: 8, height: 8).accessibilityHidden(true)
-                    VStack(alignment: .leading) {
-                        Text(relay.host).font(.system(.subheadline, design: .monospaced))
-                            .lineLimit(1).truncationMode(.middle)
-                        Text(relay.statusText(isChinese: zh)).font(.footnote).foregroundStyle(.secondary)
-                    }
-                }
-            }
-            HStack {
-                if relay.enabled {
-                    Button(relay.primary ? MobileUiStrings.settingsRelayClearPrimary(isChinese: zh)
-                                         : MobileUiStrings.settingsRelaySetPrimary(isChinese: zh)) {
-                        model.setPrimaryRelay(relay.primary ? "" : relay.url)
-                    }
-                }
-                Button(MobileUiStrings.settingsRelayRemove(isChinese: zh), role: .destructive) {
-                    model.removeOwnRelay(relay.url)
-                }
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
+        let statusColor: Color
+        switch relay.state {
+        case .pdown, .down, .fail: statusColor = .orange
+        default: statusColor = .secondary
         }
+        return HStack(spacing: 8) {
+            Circle().fill(color).frame(width: 7, height: 7).accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(relay.shortHost)
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(relay.enabled ? .primary : .secondary)
+                    .lineLimit(1)
+                Text(relay.statusText(isChinese: zh))
+                    .font(.caption)
+                    .foregroundStyle(statusColor)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 4)
+            if relay.enabled {
+                let primaryLabel = relay.primary ? (zh ? "首选" : "Primary") : (zh ? "设首选" : "Pin")
+                Button {
+                    model.setPrimaryRelay(relay.primary ? "" : relay.url)
+                } label: {
+                    Text(primaryLabel)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(relay.primary ? Color.accentColor : Color.secondary)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(
+                            Capsule().fill(relay.primary ? Color.accentColor.opacity(0.16) : Color.secondary.opacity(0.12))
+                        )
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(relay.primary ? MobileUiStrings.settingsRelayClearPrimary(isChinese: zh)
+                                                  : MobileUiStrings.settingsRelaySetPrimary(isChinese: zh))
+            }
+            Toggle("", isOn: Binding(get: { relay.enabled }, set: { model.setOwnRelayEnabled(relay.url, enabled: $0) }))
+                .labelsHidden()
+                .accessibilityLabel(relay.shortHost)
+            Button(role: .destructive) {
+                model.removeOwnRelay(relay.url)
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.tertiary)
+                    .frame(width: 24, height: 24)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(MobileUiStrings.settingsRelayRemove(isChinese: zh))
+        }
+        .padding(.vertical, 2)
         .swipeActions(edge: .trailing) {
             Button(MobileUiStrings.settingsRelayRemove(isChinese: zh), role: .destructive) {
                 model.removeOwnRelay(relay.url)

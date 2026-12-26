@@ -106,6 +106,17 @@ struct OwnRelay: Identifiable, Equatable, Decodable {
         case url, host, enabled, primary, state, via, rttMs = "rtt_ms", pendingRemove = "pending_remove"
     }
 
+    static func shortHost(_ host: String) -> String {
+        let h = host.trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        if h.contains(where: { $0.isASCII && $0.isLetter }) && !h.contains(":") {
+            return String(h.split(separator: ".", maxSplits: 1, omittingEmptySubsequences: false).first ?? Substring(h))
+        }
+        return h
+    }
+
+    var shortHost: String { Self.shortHost(host) }
+
     func statusText(isChinese: Bool) -> String {
         let label: String
         switch state {
@@ -113,7 +124,7 @@ struct OwnRelay: Identifiable, Equatable, Decodable {
         case .on: label = MobileUiStrings.settingsRelayStateOn(isChinese: isChinese)
         case .pdown:
             if let via {
-                label = MobileUiStrings.settingsRelayStatePdownVia(isChinese: isChinese) + via
+                label = MobileUiStrings.settingsRelayStatePdownVia(isChinese: isChinese) + Self.shortHost(via)
             } else {
                 label = MobileUiStrings.settingsRelayStatePdown(isChinese: isChinese)
             }
