@@ -720,6 +720,16 @@ struct FileStream {
     st: Mutex<StreamState>,
 }
 
+#[cfg(any(windows, test))]
+fn validate_open_remaining(entry_size: u64, pos: u64, reported_left: u64) -> Result<u64> {
+    let expected = entry_size.checked_sub(pos).context("clipboard read past end of file")?;
+    anyhow::ensure!(
+        reported_left == expected,
+        "clipboard file size mismatch: expected {expected} remaining bytes at offset {pos}, got {reported_left}"
+    );
+    Ok(expected)
+}
+
 #[cfg(windows)]
 impl FileStream {
     /// Fills `buf` from the current position; fewer bytes only at the end.
@@ -732,7 +742,13 @@ impl FileStream {
         let pos = st.pos;
         let n = src.rt.block_on(async {
             if st.open.is_none() {
-                st.open = Some(tokio::time::timeout(READ_TIMEOUT, open(&src.conn, src.seq, self.index, pos)).await??);
+                let (mut recv, left) =
+                    tokio::time::timeout(READ_TIMEOUT, open(&src.conn, src.seq, self.index, pos)).await??;
+                if let Err(e) = validate_open_remaining(self.entry.size, pos, left) {
+                    let _ = recv.stop(1u32.into());
+                    return Err(e);
+                }
+                st.open = Some((recv, left));
             }
             let (recv, left) = st.open.as_mut().expect("opened");
             let want = buf.len().min(*left as usize);
@@ -1076,6 +1092,18 @@ impl IDataObject_Impl for FilesData_Impl {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn validate_open_remaining_rejects_size_mismatch() {
+        assert_eq!(validate_open_remaining(100, 0, 100).unwrap(), 100);
+        assert_eq!(validate_open_remaining(100, 40, 60).unwrap(), 60);
+        assert_eq!(validate_open_remaining(100, 100, 0).unwrap(), 0);
+        assert!(validate_open_remaining(100, 0, 99).is_err());
+        assert!(validate_open_remaining(100, 0, 101).is_err());
+        assert!(validate_open_remaining(100, 40, 59).is_err());
+        assert!(validate_open_remaining(100, 40, 61).is_err());
+        assert!(validate_open_remaining(100, 101, 0).is_err());
+    }
 
     #[test]
     fn serve_budget_scales_with_remaining_bytes() {
