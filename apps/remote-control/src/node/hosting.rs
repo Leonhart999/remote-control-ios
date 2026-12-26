@@ -404,13 +404,16 @@ impl Node {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FileAccess {
     Own,
+    #[cfg(feature = "desktop")]
     Ask,
 }
 
+#[cfg(feature = "desktop")]
 fn outbound_file_access(sh: &Shared, st: &St, peer: EndpointId) -> Result<FileAccess, u32> {
     outbound_grant(sh.me, sh.is_stopped(), &st.store, peer, sh.knows(st, &peer))
 }
 
+#[cfg(feature = "desktop")]
 fn outbound_grant(
     me: EndpointId, stopped: bool, store: &store::Store, peer: EndpointId, known: bool,
 ) -> Result<FileAccess, u32> {

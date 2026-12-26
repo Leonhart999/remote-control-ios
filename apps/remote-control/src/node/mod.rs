@@ -336,6 +336,7 @@ struct Shared {
     /// including public fallback, not the last settings request.
     applied_relays: tokio::sync::Mutex<Vec<RelayUrl>>,
     /// Expresses exclusive ownership of primary desktop capture across takeovers.
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     pub(super) primary_desktop_lock: tokio::sync::Mutex<()>,
     /// Wakes `fallback_loop` to probe the relays now (re-test, relay list changed).
     fallback_wake: Notify,

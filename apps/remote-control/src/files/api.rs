@@ -9,14 +9,18 @@ use iroh::EndpointId;
 pub use rc_files::{
     Direction, Phase, TransferJobSnapshot, format_bytes, format_progress_line, format_speed,
 };
-use tokio::sync::{mpsc, watch};
+#[cfg(any(feature = "desktop", test))]
+use tokio::sync::mpsc;
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 const MAX_RETAINED_JOBS: usize = 64;
 
+#[cfg(any(feature = "desktop", test))]
 #[derive(Clone)]
 pub struct FileTransferHandle(mpsc::UnboundedSender<FileCommand>);
 
+#[cfg(any(feature = "desktop", test))]
 impl FileTransferHandle {
     pub fn channel() -> (Self, mpsc::UnboundedReceiver<FileCommand>) {
         let (send, recv) = mpsc::unbounded_channel();
@@ -28,6 +32,7 @@ impl FileTransferHandle {
     }
 }
 
+#[cfg(any(feature = "desktop", test))]
 #[derive(Debug, Clone)]
 pub enum FileCommand {
     Send { peer: EndpointId, sources: Vec<PathBuf> },
@@ -36,6 +41,7 @@ pub enum FileCommand {
     Retry { job_id: String },
 }
 
+#[cfg(any(feature = "desktop", test))]
 #[derive(Debug, Clone)]
 pub enum FileUiEvent {
     Jobs(Vec<TransferJobSnapshot>),
@@ -73,6 +79,7 @@ impl TransferHub {
         }
     }
 
+    #[cfg(any(feature = "desktop", test))]
     pub fn subscribe(&self) -> watch::Receiver<Vec<TransferJobSnapshot>> {
         self.tx.subscribe()
     }
@@ -89,14 +96,17 @@ impl TransferHub {
         self.inner.lock().unwrap().cancels.remove(job_id);
     }
 
+    #[cfg(any(feature = "desktop", test))]
     pub fn register_retry(&self, job_id: String, peer: EndpointId, sources: Vec<PathBuf>, batch_id: [u8; 16]) {
         self.inner.lock().unwrap().retries.insert(job_id, (peer, sources, batch_id));
     }
 
+    #[cfg(any(feature = "desktop", test))]
     pub fn get_retry(&self, job_id: &str) -> Option<(EndpointId, Vec<PathBuf>, [u8; 16])> {
         self.inner.lock().unwrap().retries.get(job_id).cloned()
     }
 
+    #[cfg(any(feature = "desktop", test))]
     pub fn cancel(&self, job_id: &str) -> bool {
         if let Some((_, token)) = self.inner.lock().unwrap().cancels.get(job_id) {
             token.cancel();

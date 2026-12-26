@@ -733,9 +733,10 @@ pub fn follow_shared_for(session: std::sync::Arc<QualitySession>) {
     })) { log!("picture watcher not started: {e}"); }
 }
 
-/// When the file last changed, to notice a choice made in another window.
-fn stamp(path: &std::path::Path) -> Option<std::time::SystemTime> {
-    std::fs::metadata(path).and_then(|m| m.modified()).ok()
+/// File contents snapshot, to notice a choice made in another window even when
+/// two atomic saves land within the same coarse filesystem mtime tick.
+fn stamp(path: &std::path::Path) -> Option<Vec<u8>> {
+    std::fs::read(path).ok()
 }
 
 /// The file's picture is not this window's: one of the four settings the
