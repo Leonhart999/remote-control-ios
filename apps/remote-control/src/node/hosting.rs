@@ -1645,47 +1645,80 @@ async fn admit_inner(
             }
         };
         log!("answer for {name}: {answer:?}");
+        finish_ask_admission(
+            sh,
+            device,
+            name,
+            access,
+            answer,
+            desktop_shown(),
+            conn.close_reason().is_some(),
+            visibility.as_ref(),
+        )
+    }
+}
+
+#[cfg(win_mac_desktop)]
+#[allow(clippy::too_many_arguments)]
+fn finish_ask_admission(
+    sh: &Arc<Shared>,
+    device: EndpointId,
+    name: String,
+    access: Access,
+    answer: consent::Answer,
+    desktop_shown: bool,
+    conn_closed: bool,
+    visibility: Option<&watch::Receiver<bool>>,
+) -> Result<Option<(String, bool, HostingToken, bool)>, u32> {
+    let result = {
         let mut st = sh.st.lock().unwrap();
         st.asking = None;
-        #[cfg(win_mac_desktop)]
-        check_update_handoff(&sh.pending_update)?;
-        if !desktop_shown() { return Err(net::CLOSE_LOCKED); }
-        match answer {
-            Answer::Deny => return Err(net::CLOSE_DENIED),
-            Answer::NoAnswer | Answer::Cancelled => return Err(net::CLOSE_NO_ANSWER),
-            Answer::Allow => {}
-            Answer::AllowAlways => {
-                // As if the user had made it "my device" in the lobby.
-                if let Some(d) = st.store.get_mut(&device).filter(|d| !d.auto_accept) {
-                    d.auto_accept = true;
-                    sh.save(&mut st);
-                    log!("{name} ({}) is now allowed without asking", device.fmt_short());
-                    sh.ensure(&mut st, device);
+        (|| {
+            check_update_handoff(&sh.pending_update)?;
+            if !desktop_shown { return Err(net::CLOSE_LOCKED); }
+            match answer {
+                consent::Answer::Deny => return Err(net::CLOSE_DENIED),
+                consent::Answer::NoAnswer | consent::Answer::Cancelled => return Err(net::CLOSE_NO_ANSWER),
+                consent::Answer::Allow => {}
+                consent::Answer::AllowAlways => {
+                    // As if the user had made it "my device" in the lobby.
+                    if let Some(d) = st.store.get_mut(&device).filter(|d| !d.auto_accept) {
+                        d.auto_accept = true;
+                        sh.save(&mut st);
+                        log!("{name} ({}) is now allowed without asking", device.fmt_short());
+                        sh.ensure(&mut st, device);
+                        if !st.settings.relays.is_empty() {
+                            sh.guests_wake.notify_one();
+                        }
+                    }
                 }
             }
-        }
-        if conn.close_reason().is_some() || lan_consent_expired(st.settings.lan_visible, visibility.as_ref()) {
-            return Err(net::CLOSE_NO_ANSWER);
-        }
-        if let Some(h) = &st.hosting && h.id != device {
-            if h.uses == 0 && h.term_granted {
-                st.hosting = None;
-            } else {
-                return Err(net::CLOSE_BUSY);
+            if conn_closed || lan_consent_expired(st.settings.lan_visible, visibility) {
+                return Err(net::CLOSE_NO_ANSWER);
             }
-        }
-        let auto_accept = st.store.get(&device).is_some_and(|d| d.auto_accept);
-        let new_slot = st.hosting.is_none();
-        let token = start_hosting(sh, &mut st, device, &name, access);
-        if let Some(h) = st.hosting.as_mut() {
-            if auto_accept {
-                h.term_granted = false;
-            } else if matches!(access, Access::Shell | Access::Command) {
-                h.term_granted = true;
+            hosting_over(&mut st);
+            if let Some(h) = &st.hosting && h.id != device {
+                if h.uses == 0 && h.term_granted {
+                    st.hosting = None;
+                } else {
+                    return Err(net::CLOSE_BUSY);
+                }
             }
-        }
-        Ok(Some((name, auto_accept, token, new_slot)))
-    }
+            let auto_accept = st.store.get(&device).is_some_and(|d| d.auto_accept);
+            let new_slot = st.hosting.is_none();
+            let token = start_hosting(sh, &mut st, device, &name, access);
+            if let Some(h) = st.hosting.as_mut() {
+                if auto_accept {
+                    h.term_granted = false;
+                } else if matches!(access, Access::Shell | Access::Command) {
+                    h.term_granted = true;
+                }
+            }
+            Ok(Some((name, auto_accept, token, new_slot)))
+        })()
+    };
+    sh.changed();
+    result
 }
 
 #[cfg(win_mac_desktop)]
@@ -1734,7 +1767,9 @@ fn start_hosting(_sh: &Arc<Shared>, st: &mut St, id: EndpointId, name: &str, acc
     }
     let cut = Arc::new(std::sync::atomic::AtomicBool::new(false));
     #[cfg(win_mac_desktop)]
-    let bar = {
+    let bar = if cfg!(test) {
+        Default::default()
+    } else {
         let cut = cut.clone();
         let node = Arc::downgrade(_sh);
         let disconnect = move || {
@@ -1911,4 +1946,99 @@ async fn primary_desktop_lock_serializes_takeover_and_times_out() {
         .expect("successor should enter promptly after release")
         .expect("channel should complete");
     assert!(entered.load(Ordering::SeqCst));
+}
+
+#[cfg(all(test, win_mac_desktop))]
+#[tokio::test]
+async fn finish_ask_admission_notifies_clears_expired_slot_and_wakes_relays() -> Result<()> {
+    let dir = super::handoff_tests::temp_dir("admit-post-dialog");
+    std::fs::write(dir.join("settings.txt"), "public_relays=0\nlan_visible=0\n")?;
+    let mut opts = test_options();
+    opts.key = dir.join("device.key");
+    opts.lan = false;
+    let node = Node::start(opts).await?;
+    // Stop background loops so guests_loop cannot steal the FIFO guests_wake notification.
+    node.stop().await;
+
+    let peer_a = SecretKey::generate().public();
+    let peer_b = SecretKey::generate().public();
+
+    // 1. Early Err clears st.asking and triggers sh.changed() (generation bump).
+    {
+        let mut st = node.sh.st.lock().unwrap();
+        st.asking = Some("PeerA".into());
+    }
+    let gen_before = node.state_generation();
+    let res = finish_ask_admission(
+        &node.sh,
+        peer_a,
+        "PeerA".into(),
+        Access::Command,
+        consent::Answer::Deny,
+        true,
+        false,
+        None,
+    );
+    assert_eq!(res.unwrap_err(), net::CLOSE_DENIED);
+    assert!(node.sh.st.lock().unwrap().asking.is_none());
+    assert!(node.state_generation() > gen_before);
+
+    // 2. Expired st.hosting is reaped by hosting_over before occupancy check.
+    {
+        let mut st = node.sh.st.lock().unwrap();
+        st.hosting = Some(Hosting {
+            id: peer_a,
+            name: "PeerA".into(),
+            uses: 0,
+            idle_since: Some(Instant::now() - LINGER),
+            term_granted: false,
+            cut: Default::default(),
+            _bar: Default::default(),
+        });
+    }
+    let admitted = finish_ask_admission(
+        &node.sh,
+        peer_b,
+        "PeerB".into(),
+        Access::Command,
+        consent::Answer::Allow,
+        true,
+        false,
+        None,
+    )
+    .expect("expired slot should not cause CLOSE_BUSY")
+    .expect("peer should be admitted");
+    assert_eq!(admitted.0, "PeerB");
+    assert!(admitted.3, "should allocate a fresh slot after reaping expired hosting");
+    assert_eq!(node.sh.st.lock().unwrap().hosting.as_ref().unwrap().id, peer_b);
+
+    // 3. AllowAlways upgrades auto_accept and wakes sh.guests_wake when relays are configured.
+    {
+        let mut st = node.sh.st.lock().unwrap();
+        st.hosting = None;
+        st.store.add(peer_a).name = "PeerA".into();
+        st.settings.relays = vec![vec!["https://relay.example.invalid".parse().unwrap()]];
+    }
+    let notified = node.sh.guests_wake.notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
+    let res = finish_ask_admission(
+        &node.sh,
+        peer_a,
+        "PeerA".into(),
+        Access::Command,
+        consent::Answer::AllowAlways,
+        true,
+        false,
+        None,
+    )
+    .expect("AllowAlways should succeed");
+    assert!(res.is_some());
+    assert!(node.sh.st.lock().unwrap().store.get(&peer_a).unwrap().auto_accept);
+    tokio::time::timeout(Duration::from_millis(200), notified)
+        .await
+        .expect("AllowAlways should wake guests_wake when relays exist");
+
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
 }
