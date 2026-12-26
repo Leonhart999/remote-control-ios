@@ -965,5 +965,1019 @@
   "devices.action.cancelRemember": {
     "zh": "撤回请求",
     "en": "Cancel Request"
+  },
+  "session.hevcRetryConnection": {
+    "zh": "HEVC 解码不可用，请重试连接",
+    "en": "HEVC decoding is unavailable. Try reconnecting."
+  },
+  "security.privacyModeLabel": {
+    "zh": "隐私方式",
+    "en": "Privacy Mode"
+  },
+  "security.privacyModeSwitchHint": {
+    "zh": "关闭隐私屏后可切换",
+    "en": "Turn off to switch"
+  },
+  "security.privacyModeOverlay": {
+    "zh": "黑屏遮罩",
+    "en": "Black Overlay"
+  },
+  "security.privacyModePhysical": {
+    "zh": "物理熄屏",
+    "en": "Physical Off"
+  },
+  "feedback.secTouchFeedback": {
+    "zh": "触控与反馈",
+    "en": "Touch & Feedback"
+  },
+  "feedback.fbAppearanceCardTitle": {
+    "zh": "界面外观",
+    "en": "Appearance"
+  },
+  "feedback.fbColMode": {
+    "zh": "操作方式",
+    "en": "Mode"
+  },
+  "feedback.fbColRipple": {
+    "zh": "波纹",
+    "en": "Ripple"
+  },
+  "feedback.fbColHoldRing": {
+    "zh": "长按圈",
+    "en": "Hold Ring"
+  },
+  "feedback.fbColHaptic": {
+    "zh": "震动",
+    "en": "Haptic"
+  },
+  "feedback.fbRowDirect": {
+    "zh": "模拟直触",
+    "en": "Direct Touch"
+  },
+  "feedback.fbRowNative": {
+    "zh": "原生多点",
+    "en": "Native Touch"
+  },
+  "feedback.fbRowKeysWheel": {
+    "zh": "键盘与滚轮",
+    "en": "Keys & Wheel"
+  },
+  "feedback.fbRowUi": {
+    "zh": "界面按钮",
+    "en": "UI Controls"
+  },
+  "feedback.fbToggleOn": {
+    "zh": "开",
+    "en": "On"
+  },
+  "feedback.fbToggleOff": {
+    "zh": "关",
+    "en": "Off"
+  },
+  "feedback.fbHapticOff": {
+    "zh": "无",
+    "en": "Off"
+  },
+  "feedback.fbHapticLight": {
+    "zh": "轻",
+    "en": "Light"
+  },
+  "feedback.fbHapticMedium": {
+    "zh": "中",
+    "en": "Med"
+  },
+  "feedback.fbHapticStrong": {
+    "zh": "强",
+    "en": "Strong"
+  },
+  "feedback.fbNativeNote": {
+    "zh": "原生多点触控的画面圆圈由 Windows 系统绘制，不受此处控制",
+    "en": "Native multi-touch circles are drawn by Windows and are not controlled here."
+  },
+  "feedback.fbHoldCueWarning": {
+    "zh": "长按右键当前无视觉和震动提示",
+    "en": "Long-press right-click currently has no visual or haptic cue."
+  },
+  "feedback.fbResetDefault": {
+    "zh": "恢复默认",
+    "en": "Reset"
+  },
+  "feedback.fbScrollWheelTitle": {
+    "zh": "悬浮滚轮",
+    "en": "Floating Scroll Wheel"
+  },
+  "feedback.fbScrollWheelSubtitle": {
+    "zh": "右下角单手滚动轮盘",
+    "en": "Bottom-right one-handed scroll wheel"
+  },
+  "feedback.fbPanWheelTitle": {
+    "zh": "缩放平移轮盘",
+    "en": "Zoom Pan Wheel"
+  },
+  "feedback.fbPanWheelSubtitle": {
+    "zh": "触控板放大时显示左下角平移摇杆",
+    "en": "Bottom-left pan joystick when zoomed in Trackpad mode"
+  },
+  "feedback.fbThreeFingerAutoImeTitle": {
+    "zh": "三指 / 四指轻点弹出系统键盘",
+    "en": "3/4-Finger Tap System Keyboard"
+  },
+  "feedback.fbThreeFingerAutoImeSubtitle": {
+    "zh": "直触与触控板模式下同步弹出系统键盘，支持四指避开系统截屏（关闭仅展开工具栏）",
+    "en": "Also open system keyboard in Direct & Trackpad modes (4-finger avoids system screenshot; off: toolbar only)"
+  },
+  "feedback.fbTapTextAutoImeTitle": {
+    "zh": "点击输入框自动弹出系统键盘",
+    "en": "Auto-Open Keyboard on Text Tap"
+  },
+  "feedback.fbTapTextAutoImeSubtitle": {
+    "zh": "点击远程文本输入区域时自动弹出系统键盘（默认关闭）",
+    "en": "Open the system keyboard automatically when tapping a remote text field (off by default)"
+  },
+  "feedback.fbCapsuleSizeShort": {
+    "zh": "胶囊大小",
+    "en": "Capsule Size"
+  },
+  "feedback.fbCapsuleSizeSmall": {
+    "zh": "小",
+    "en": "Small"
+  },
+  "feedback.fbCapsuleSizeMedium": {
+    "zh": "中",
+    "en": "Medium"
+  },
+  "feedback.fbCapsuleSizeLarge": {
+    "zh": "大",
+    "en": "Large"
+  },
+  "files.fileSendTo": {
+    "zh": "发送 {count} 项到电脑",
+    "en": "Send to a computer ({count})",
+    "args": [
+      "count"
+    ]
+  },
+  "files.fileOffline": {
+    "zh": "暂未发现在线电脑",
+    "en": "No online computers found yet"
+  },
+  "files.fileRefresh": {
+    "zh": "刷新",
+    "en": "Refresh"
+  },
+  "files.textTile": {
+    "zh": "文字",
+    "en": "Text"
+  },
+  "files.textSend": {
+    "zh": "发送",
+    "en": "Send"
+  },
+  "files.textSendTo": {
+    "zh": "发文字给 {name}",
+    "en": "Send text to {name}",
+    "args": [
+      "name"
+    ]
+  },
+  "files.textChooseTarget": {
+    "zh": "发送文字到电脑",
+    "en": "Send text to a computer"
+  },
+  "files.textInvalid": {
+    "zh": "请输入有效文字，最多 64 KiB",
+    "en": "Enter valid text up to 64 KiB"
+  },
+  "files.textOpenLink": {
+    "zh": "打开链接",
+    "en": "Open link"
+  },
+  "files.textReceived": {
+    "zh": "收到文字",
+    "en": "Incoming text"
+  },
+  "files.textFrom": {
+    "zh": "{name} 发来文字",
+    "en": "Text from {name}",
+    "args": [
+      "name"
+    ]
+  },
+  "files.textInputPlaceholder": {
+    "zh": "输入要发送的文字或链接",
+    "en": "Enter text or link to send"
+  },
+  "files.textTapToPreview": {
+    "zh": "点按查看全文",
+    "en": "Tap to preview"
+  },
+  "files.textPreviewTitle": {
+    "zh": "收到的文字",
+    "en": "Received text"
+  },
+  "files.textActionFailed": {
+    "zh": "操作失败，请重试",
+    "en": "Action failed. Try again."
+  },
+  "files.fileIncomingSection": {
+    "zh": "收发记录",
+    "en": "Transfers"
+  },
+  "files.fileChooseDeviceHint": {
+    "zh": "选择一台在线电脑",
+    "en": "Choose an online computer"
+  },
+  "files.filePreparing": {
+    "zh": "准备中",
+    "en": "Preparing"
+  },
+  "files.fileRunning": {
+    "zh": "传输中",
+    "en": "Transferring"
+  },
+  "files.fileReconnecting": {
+    "zh": "正在重连",
+    "en": "Reconnecting"
+  },
+  "files.fileComplete": {
+    "zh": "已完成",
+    "en": "Completed"
+  },
+  "files.fileCancelled": {
+    "zh": "已取消",
+    "en": "Cancelled"
+  },
+  "files.fileEmpty": {
+    "zh": "暂无传输记录",
+    "en": "No transfers yet"
+  },
+  "files.fileCompletedNotification": {
+    "zh": "传输已完成",
+    "en": "Transfer completed"
+  },
+  "files.fileOpenFailed": {
+    "zh": "无法打开：{reason}",
+    "en": "Cannot open: {reason}",
+    "args": [
+      "reason"
+    ]
+  },
+  "files.fileNoViewer": {
+    "zh": "没有应用可打开此项，请在系统文件管理器中查看",
+    "en": "No app can open this item. Find it in Files."
+  },
+  "files.fileOpen": {
+    "zh": "打开",
+    "en": "Open"
+  },
+  "files.fileOpenDir": {
+    "zh": "打开目录",
+    "en": "Folder"
+  },
+  "files.fileOpenDirFailed": {
+    "zh": "未找到可打开目录的文件管理器，请查看 Download/RemoteControl",
+    "en": "No file manager found. Check Download/RemoteControl."
+  },
+  "files.fileNoItems": {
+    "zh": "没有可发送的内容",
+    "en": "Nothing to send"
+  },
+  "files.fileUnreadable": {
+    "zh": "无法读取所选文件",
+    "en": "Cannot read selected files"
+  },
+  "files.fileSkipped": {
+    "zh": "跳过 {count} 个无法读取的文件",
+    "en": "Skipped: {count} unreadable",
+    "args": [
+      "count"
+    ]
+  },
+  "files.fileCacheError": {
+    "zh": "无法创建缓存目录",
+    "en": "Cannot create a temporary folder"
+  },
+  "files.fileStartError": {
+    "zh": "未能启动文件传输",
+    "en": "Could not start the transfer"
+  },
+  "files.fileFailed": {
+    "zh": "传输失败",
+    "en": "Transfer failed"
+  },
+  "files.fileSending": {
+    "zh": "正在传输",
+    "en": "Transferring"
+  },
+  "files.fileNotification": {
+    "zh": "传输中",
+    "en": "Transfer in progress"
+  },
+  "files.fileTargetOffline": {
+    "zh": "目标电脑未在线，请开机后再发",
+    "en": "This computer is offline. Turn it on before sending."
+  },
+  "files.fileTargetNotConnected": {
+    "zh": "当前未连上目标电脑，请稍后重试",
+    "en": "Not connected to this computer yet. Try again."
+  },
+  "devices.pasteEmptyError": {
+    "zh": "请先粘贴连接码或自建中转码",
+    "en": "Please paste a connection code or relay code first"
+  },
+  "devices.pasteParseError": {
+    "zh": "解析失败",
+    "en": "Failed to parse code"
+  },
+  "files.fileReceived": {
+    "zh": "已接收：{name}",
+    "en": "Received: {name}",
+    "args": [
+      "name"
+    ]
+  },
+  "kbm.title": {
+    "zh": "虚拟键鼠",
+    "en": "Virtual KBM"
+  },
+  "kbm.subtitle": {
+    "zh": "WASD · 镜头 · 轮盘 · 自定义方案",
+    "en": "WASD · Look · Wheel · Custom Profiles"
+  },
+  "kbm.showToggleTitle": {
+    "zh": "显示虚拟键鼠",
+    "en": "Show Virtual KBM"
+  },
+  "kbm.showToggleSub": {
+    "zh": "支持横竖屏独立布局，与虚拟手柄互斥",
+    "en": "Per-orientation layouts; mutually exclusive with Gamepad"
+  },
+  "kbm.currentProfile": {
+    "zh": "当前方案",
+    "en": "Active Profile"
+  },
+  "kbm.manageProfiles": {
+    "zh": "管理方案",
+    "en": "Manage"
+  },
+  "kbm.cameraModeLabel": {
+    "zh": "空白区视角模式",
+    "en": "Blank-Area Camera"
+  },
+  "kbm.cameraFps": {
+    "zh": "FPS 镜头",
+    "en": "FPS Look"
+  },
+  "kbm.cameraMmoRmb": {
+    "zh": "MMO 右键拖",
+    "en": "MMO RMB Drag"
+  },
+  "kbm.cameraPassthrough": {
+    "zh": "透传触控",
+    "en": "Passthrough"
+  },
+  "kbm.sensitivityLabel": {
+    "zh": "镜头灵敏度",
+    "en": "Look Sensitivity"
+  },
+  "kbm.opacityLabel": {
+    "zh": "按键不透明度",
+    "en": "Control Opacity"
+  },
+  "kbm.editLayoutTitle": {
+    "zh": "编辑按键布局",
+    "en": "Edit Layout"
+  },
+  "kbm.editLayoutHint": {
+    "zh": "拖动 · 改键 · 缩放 · 测试",
+    "en": "Drag · Rebind · Scale · Test"
+  },
+  "kbm.profilesTitle": {
+    "zh": "方案管理",
+    "en": "Manage Profiles"
+  },
+  "kbm.newProfile": {
+    "zh": "新建方案",
+    "en": "New Profile"
+  },
+  "kbm.customSection": {
+    "zh": "自定义方案",
+    "en": "Custom Profiles"
+  },
+  "kbm.templatesSection": {
+    "zh": "内置模板",
+    "en": "Built-in Templates"
+  },
+  "kbm.emptyCustomHint": {
+    "zh": "暂无自定义方案，点击右上角新建或直接编辑内置模板",
+    "en": "No custom profiles yet. Create one or edit any template."
+  },
+  "kbm.duplicate": {
+    "zh": "复制",
+    "en": "Duplicate"
+  },
+  "kbm.delete": {
+    "zh": "删除",
+    "en": "Delete"
+  },
+  "kbm.undo": {
+    "zh": "撤销",
+    "en": "Undo"
+  },
+  "kbm.deletedToast": {
+    "zh": "已删除",
+    "en": "Deleted"
+  },
+  "kbm.copyShareCode": {
+    "zh": "复制当前方案分享码",
+    "en": "Copy Share Code"
+  },
+  "kbm.importShareCode": {
+    "zh": "导入方案分享码",
+    "en": "Import Share Code"
+  },
+  "kbm.importDialogTitle": {
+    "zh": "导入虚拟键鼠方案",
+    "en": "Import Virtual KBM Profile"
+  },
+  "kbm.importDialogPlaceholder": {
+    "zh": "粘贴 JSON 分享码",
+    "en": "Paste JSON share code"
+  },
+  "kbm.shareCopied": {
+    "zh": "已复制方案分享码",
+    "en": "Share code copied"
+  },
+  "kbm.importSuccess": {
+    "zh": "已导入为新方案",
+    "en": "Imported as new profile"
+  },
+  "kbm.importFailed": {
+    "zh": "导入失败",
+    "en": "Import failed"
+  },
+  "kbm.unlockCursor": {
+    "zh": "解锁指针",
+    "en": "Unlock Cursor"
+  },
+  "kbm.restoreKbm": {
+    "zh": "恢复键鼠",
+    "en": "Restore KBM"
+  },
+  "kbm.addControl": {
+    "zh": "添加控件",
+    "en": "Add"
+  },
+  "kbm.testMode": {
+    "zh": "测试",
+    "en": "Test"
+  },
+  "kbm.backToEdit": {
+    "zh": "返回编辑",
+    "en": "Back to Edit"
+  },
+  "kbm.done": {
+    "zh": "完成",
+    "en": "Done"
+  },
+  "kbm.typeKey": {
+    "zh": "按键 / 鼠标键",
+    "en": "Key / Mouse"
+  },
+  "kbm.typeFireAim": {
+    "zh": "开火瞄准",
+    "en": "Fire + Aim"
+  },
+  "kbm.typeLookOrb": {
+    "zh": "右键视角球",
+    "en": "RMB Look Orb"
+  },
+  "kbm.typeStick": {
+    "zh": "WASD 摇杆",
+    "en": "WASD Stick"
+  },
+  "kbm.typeWheel": {
+    "zh": "6 格快捷轮盘",
+    "en": "6-Sector Wheel"
+  },
+  "kbm.propBind": {
+    "zh": "改键",
+    "en": "Bind"
+  },
+  "kbm.propSectors": {
+    "zh": "轮盘改键",
+    "en": "Sectors"
+  },
+  "kbm.propMode": {
+    "zh": "模式",
+    "en": "Mode"
+  },
+  "kbm.propSize": {
+    "zh": "大小",
+    "en": "Size"
+  },
+  "kbm.propClone": {
+    "zh": "复制",
+    "en": "Clone"
+  },
+  "kbm.propFixed": {
+    "zh": "固定",
+    "en": "Fixed"
+  },
+  "kbm.triggerTap": {
+    "zh": "点按",
+    "en": "Tap"
+  },
+  "kbm.triggerHold": {
+    "zh": "按住",
+    "en": "Hold"
+  },
+  "kbm.triggerToggle": {
+    "zh": "切换",
+    "en": "Toggle"
+  },
+  "kbm.stickFixed": {
+    "zh": "固定摇杆",
+    "en": "Fixed Stick"
+  },
+  "kbm.stickFree": {
+    "zh": "自由摇杆",
+    "en": "Free Stick"
+  },
+  "kbm.pickerTabCommon": {
+    "zh": "常用",
+    "en": "Common"
+  },
+  "kbm.pickerTabFull": {
+    "zh": "全键盘",
+    "en": "Full Keys"
+  },
+  "kbm.pickerMouseSection": {
+    "zh": "鼠标操作",
+    "en": "Mouse Actions"
+  },
+  "kbm.pickerGameKeysSection": {
+    "zh": "常用游戏键",
+    "en": "Common Game Keys"
+  },
+  "kbm.pickerCombosSection": {
+    "zh": "常用组合键",
+    "en": "Common Combos"
+  },
+  "kbm.pickerLabelPlaceholder": {
+    "zh": "自定义简称",
+    "en": "Custom Label"
+  },
+  "kbm.pickerClear": {
+    "zh": "清空",
+    "en": "Clear"
+  },
+  "kbm.pickerNoKey": {
+    "zh": "未绑定",
+    "en": "Unbound"
+  },
+  "kbm.templateFpsName": {
+    "zh": "FPS 射击",
+    "en": "FPS Shooter"
+  },
+  "kbm.templateMmoName": {
+    "zh": "MMO / ARPG",
+    "en": "MMO / ARPG"
+  },
+  "kbm.blankTapTitle": {
+    "zh": "空白区点击左键",
+    "en": "Blank-area left click"
+  },
+  "kbm.blankTapSubtitle": {
+    "zh": "轻点发左键 · 长按持续按住左键",
+    "en": "Tap left click · Hold for continuous left click"
+  },
+  "kbm.editorTestingBadge": {
+    "zh": "试玩中 · 返回编辑",
+    "en": "Testing · Back to Edit"
+  },
+  "kbm.editorResetLabel": {
+    "zh": "重置",
+    "en": "Reset"
+  },
+  "kbm.editorDiscardTitle": {
+    "zh": "放弃未保存的布局改动？",
+    "en": "Discard unsaved layout changes?"
+  },
+  "kbm.editorKeepEditing": {
+    "zh": "继续编辑",
+    "en": "Keep editing"
+  },
+  "kbm.editorDiscardAction": {
+    "zh": "放弃修改",
+    "en": "Discard"
+  },
+  "kbm.capsuleKbmDesc": {
+    "zh": "虚拟键鼠设置",
+    "en": "Virtual KBM settings"
+  },
+  "kbm.gyroModeLabel": {
+    "zh": "陀螺仪辅助瞄准",
+    "en": "Gyro Aiming"
+  },
+  "kbm.gyroOff": {
+    "zh": "关闭",
+    "en": "Off"
+  },
+  "kbm.gyroAlways": {
+    "zh": "始终开启",
+    "en": "Always"
+  },
+  "kbm.gyroAimOrFire": {
+    "zh": "开镜 / 开火时",
+    "en": "Aim / Fire"
+  },
+  "kbm.gyroSensitivityLabel": {
+    "zh": "陀螺仪灵敏度",
+    "en": "Gyro Sensitivity"
+  },
+  "kbm.gyroUnavailableHint": {
+    "zh": "当前设备无陀螺仪传感器",
+    "en": "Gyroscope not available on this device"
+  },
+  "kbm.pickerModifiersHint": {
+    "zh": "组合修饰键",
+    "en": "Modifiers"
+  },
+  "kbm.triggerTurbo": {
+    "zh": "连发",
+    "en": "Turbo"
+  },
+  "kbm.turboRateLabel": {
+    "zh": "频率",
+    "en": "Rate"
+  },
+  "kbm.turboRateUnit": {
+    "zh": "Hz",
+    "en": "Hz"
+  },
+  "kbm.turboAntiCheatHint": {
+    "zh": "连发为模拟输入，请勿在强反作弊联机游戏中使用，以免触发封号风险",
+    "en": "Turbo uses simulated input. Do not use in competitive games with strict anti-cheat to avoid bans."
+  },
+  "kbm.riskNoticeTitle": {
+    "zh": "虚拟键鼠使用风险提示",
+    "en": "Virtual KBM Anti-Cheat Notice"
+  },
+  "kbm.riskNoticeBody": {
+    "zh": "虚拟键鼠通过模拟键盘和鼠标输入工作，适合单机、PVE 与日常桌面操作。\n\n请勿在启用强反作弊系统（如 ACE、Vanguard、EAC、BattlEye 等）的联机竞技游戏中使用。模拟输入、组合键或连发功能可能触发反作弊检测，导致账号被封禁。",
+    "en": "Virtual KBM works via simulated keyboard and mouse input and is intended for single-player, PVE, and desktop use.\n\nDo not use it in online competitive games with strict anti-cheat (such as ACE, Vanguard, EAC, or BattlEye). Simulated input, key combos, or Turbo may trigger anti-cheat and result in account bans."
+  },
+  "kbm.riskNoticeConfirm": {
+    "zh": "我知道了，继续使用",
+    "en": "I Understand, Continue"
+  },
+  "settings.glassTranslucencyTitle": {
+    "zh": "背景通透度",
+    "en": "Background Translucency"
+  },
+  "settings.glassBlurTitle": {
+    "zh": "背景磨砂",
+    "en": "Glass Blur"
+  },
+  "security.privacyActiveBtn": {
+    "zh": "关闭",
+    "en": "Turn off"
+  },
+  "session.fsNavQualitySub": {
+    "zh": "分辨率 · 帧率 · 码率 · 文字清晰",
+    "en": "Resolution · FPS · Bitrate · Sharp text"
+  },
+  "session.fsChromaTitle": {
+    "zh": "色彩与流量",
+    "en": "Color & Data"
+  },
+  "session.fsChromaSave": {
+    "zh": "省流模式",
+    "en": "Data Saver"
+  },
+  "session.fsChromaSharp": {
+    "zh": "文字清晰 (4:4:4)",
+    "en": "Sharp Text (4:4:4)"
+  },
+  "security.unlockCredSaved": {
+    "zh": "已加密保存解锁凭据",
+    "en": "Unlock credential saved securely"
+  },
+  "security.unlockCredSaveFailed": {
+    "zh": "保存解锁凭据失败",
+    "en": "Failed to save unlock credential"
+  },
+  "security.unlockCredCleared": {
+    "zh": "已清除解锁凭据",
+    "en": "Unlock credential cleared"
+  },
+  "security.unlockCredMissing": {
+    "zh": "尚未为该设备保存解锁凭据",
+    "en": "No unlock credential saved for this device"
+  },
+  "security.privacyModeOverlayDesc": {
+    "zh": "叠加黑幕并隐藏光标，不改显示器布局，兼容性最好",
+    "en": "Covers screen in black & hides cursor; keeps display layout, best compatibility"
+  },
+  "security.privacyModePhysicalDesc": {
+    "zh": "切到虚拟屏并断开本地物理屏，不可用时自动回退遮罩",
+    "en": "Switches to virtual display & disconnects physical monitors; falls back to overlay if unavailable"
+  },
+  "feedback.fbNavSubtitle": {
+    "zh": "波纹 · 长按圈 · 震动强度",
+    "en": "Ripple · hold ring · haptic strength"
+  },
+  "files.textReceiptFailed": {
+    "zh": "未能确认收件",
+    "en": "Could not send receipt"
+  },
+  "files.fileConfirmCountdown": {
+    "zh": "30 秒后自动取消",
+    "en": "Expires in 30s"
+  },
+  "files.fileSaveError": {
+    "zh": "保存失败：{reason}",
+    "en": "Save failed: {reason}",
+    "args": [
+      "reason"
+    ]
+  },
+  "files.fileOpenFolderFailed": {
+    "zh": "接收目录：{dirPath}",
+    "en": "Saved to: {dirPath}",
+    "args": [
+      "dirPath"
+    ]
+  },
+  "files.fileReceiveTitle": {
+    "zh": "接收这些文件？",
+    "en": "Accept these files?"
+  },
+  "files.fileReceive": {
+    "zh": "接收",
+    "en": "Receive"
+  },
+  "files.filePendingSummary": {
+    "zh": "{name} · 待收 {count} 项 · {size}",
+    "en": "{name} · {count} to receive · {size}",
+    "args": [
+      "name",
+      "count",
+      "size"
+    ]
+  },
+  "kbm.shareError.tooLarge": {
+    "zh": "分享码超过 {maxKiB} KiB",
+    "en": "Share code exceeds {maxKiB} KiB",
+    "args": [
+      "maxKiB"
+    ]
+  },
+  "kbm.shareError.invalidJson": {
+    "zh": "分享码不完整或 JSON 格式有误",
+    "en": "Invalid or incomplete JSON"
+  },
+  "kbm.shareError.unsupportedVersion": {
+    "zh": "不支持此版本的分享码",
+    "en": "Unsupported share code version"
+  },
+  "kbm.shareError.invalidSchema": {
+    "zh": "方案格式有误",
+    "en": "Invalid profile format"
+  },
+  "kbm.shareError.tooManyControls": {
+    "zh": "每个布局最多允许 {maxControls} 个控件",
+    "en": "Limit: {maxControls} controls per layout",
+    "args": [
+      "maxControls"
+    ]
+  },
+  "kbm.shareError.invalidKeyBinding": {
+    "zh": "按键绑定无效",
+    "en": "Invalid key binding"
+  },
+  "kbm.shareError.invalidNumber": {
+    "zh": "方案中包含无效数值",
+    "en": "Invalid numeric value"
+  },
+  "kbm.shareError.copyFailed": {
+    "zh": "无法复制分享码，请重试",
+    "en": "Could not copy the share code. Try again."
+  },
+  "kbm.redo": {
+    "zh": "重做",
+    "en": "Redo"
+  },
+  "kbm.discardOtherLayout": {
+    "zh": "放弃另一屏幕方向的布局改动？旋转回去可继续编辑。",
+    "en": "Discard unsaved changes to the other orientation? Rotate back to keep editing it."
+  },
+  "files.transferError": {
+    "zh": "{message}：{reason}",
+    "en": "{message}: {reason}",
+    "args": [
+      "message",
+      "reason"
+    ]
+  },
+  "devices.deviceCount": {
+    "zh": "{count} 台",
+    "en": "{count}",
+    "args": [
+      "count"
+    ]
+  },
+  "devices.actions": {
+    "zh": "设备操作",
+    "en": "Device actions"
+  },
+  "common.save": {
+    "zh": "保存",
+    "en": "Save"
+  },
+  "files.sendFiles": {
+    "zh": "发文件",
+    "en": "Send Files"
+  },
+  "easytier.roomPassword": {
+    "zh": "房间密码",
+    "en": "Password"
+  },
+  "common.copied": {
+    "zh": "已复制",
+    "en": "Copied"
+  },
+  "session.directModeShort": {
+    "zh": "直触",
+    "en": "Direct"
+  },
+  "common.hide": {
+    "zh": "收起",
+    "en": "Hide"
+  },
+  "security.autoUnlock": {
+    "zh": "自动解锁",
+    "en": "Auto-Unlock"
+  },
+  "common.password": {
+    "zh": "密码",
+    "en": "Password"
+  },
+  "files.failed": {
+    "zh": "失败",
+    "en": "Failed"
+  },
+  "files.dismissTransfer": {
+    "zh": "清除此条记录",
+    "en": "Dismiss transfer"
+  },
+  "security.lockedOrScreensaver": {
+    "zh": "已锁屏或正在屏保",
+    "en": "Locked or screensaver"
+  },
+  "security.unlockComputer": {
+    "zh": "解锁电脑",
+    "en": "Unlock Computer"
+  },
+  "display.autoMatchDevice": {
+    "zh": "自动（按本机）",
+    "en": "Auto (Match Device)"
+  },
+  "display.virtualDriver": {
+    "zh": "虚拟屏驱动",
+    "en": "Virtual Display Driver"
+  },
+  "display.retryInstall": {
+    "zh": "重试安装",
+    "en": "Retry Install"
+  },
+  "keyboard.draft": {
+    "zh": "草稿箱",
+    "en": "Draft"
+  },
+  "keyboard.clearDraft": {
+    "zh": "清空草稿",
+    "en": "Clear draft"
+  },
+  "keyboard.backToShortcuts": {
+    "zh": "切回快捷键栏",
+    "en": "Back to shortcuts"
+  },
+  "keyboard.backToCapsule": {
+    "zh": "变回主胶囊",
+    "en": "Back to capsule"
+  },
+  "keyboard.dragBar": {
+    "zh": "拖动键盘栏",
+    "en": "Drag keyboard bar"
+  },
+  "keyboard.ime": {
+    "zh": "输入法",
+    "en": "IME"
+  },
+  "keyboard.pc": {
+    "zh": "全键盘",
+    "en": "PC"
+  },
+  "keyboard.fullPc": {
+    "zh": "电脑全键盘",
+    "en": "Full PC keyboard"
+  },
+  "common.computer": {
+    "zh": "电脑",
+    "en": "Computer"
+  },
+  "security.privacyShort": {
+    "zh": "隐私屏",
+    "en": "Privacy"
+  },
+  "session.gameMouse": {
+    "zh": "游戏鼠标",
+    "en": "Game Mouse"
+  },
+  "session.edgeHide": {
+    "zh": "胶囊缩光条",
+    "en": "Edge Hide"
+  },
+  "common.default": {
+    "zh": "默认",
+    "en": "Default"
+  },
+  "files.sendFilesShort": {
+    "zh": "发文件",
+    "en": "Send"
+  },
+  "common.restore": {
+    "zh": "还原",
+    "en": "Reset"
+  },
+  "session.expandToolbar": {
+    "zh": "展开工具栏",
+    "en": "Expand toolbar"
+  },
+  "session.trackpadHint": {
+    "zh": "触控板：单指移光标，双指缩放/滚动，也可按右下轮盘滚动",
+    "en": "Trackpad: 1-finger cursor, 2-finger zoom/scroll, or bottom-right wheel"
+  },
+  "session.directHint": {
+    "zh": "直触：点哪按哪，双指缩放/滚动，也可按右下轮盘滚动",
+    "en": "Touch: tap directly, 2-finger zoom/scroll, or bottom-right wheel"
+  },
+  "security.enterUnlockPassword": {
+    "zh": "输入解锁密码",
+    "en": "Enter password"
+  },
+  "security.rememberPassword": {
+    "zh": "记住密码",
+    "en": "Remember password"
+  },
+  "security.unlockWithSavedPassword": {
+    "zh": "一键解锁（已存密码）",
+    "en": "One-click unlock (saved)"
+  },
+  "security.unlockWithEnteredPassword": {
+    "zh": "用输入的密码解锁",
+    "en": "Unlock with entered password"
+  },
+  "security.unlock": {
+    "zh": "解锁",
+    "en": "Unlock"
+  },
+  "security.unlockAction": {
+    "zh": "解锁电脑",
+    "en": "Unlock"
+  },
+  "security.passwordPrompt": {
+    "zh": "输入密码",
+    "en": "Password"
+  },
+  "security.unlockError.unsupported": {
+    "zh": "被控端不支持远程自动解锁（需安装后台服务）",
+    "en": "Host does not support remote auto-unlock (requires background service)"
+  },
+  "security.unlockError.rateLimited": {
+    "zh": "解锁尝试过于频繁，请稍后重试",
+    "en": "Unlock rate-limited, try again shortly"
+  },
+  "security.unlockError.timedOut": {
+    "zh": "等待锁屏输入框超时",
+    "en": "Lock screen did not respond in time"
+  },
+  "security.unlockError.checkCredential": {
+    "zh": "自动解锁未成功，请核对 PIN 或密码",
+    "en": "Unlock failed — check your PIN or password"
+  },
+  "security.unlockError.failed": {
+    "zh": "远程解锁失败",
+    "en": "Unlock failed"
+  },
+  "session.keyboardShortcutsTitle": {
+    "zh": "自定义键盘快捷键",
+    "en": "Keyboard Shortcuts"
+  },
+  "session.guideTitle": {
+    "zh": "操作指南",
+    "en": "Gesture & UI Guide"
   }
 }
