@@ -525,9 +525,58 @@ internal fun L2ActionRow(
 
 // ───────── Touch Feedback Matrix (SLIM-G6-A r-58-42) ─────────
 
+private val SCROLL_SPEED_TIERS = listOf(
+    40 to "0.4x",
+    70 to "0.7x",
+    100 to "1.0x",
+    140 to "1.4x",
+    200 to "2.0x",
+)
+
+private val TRACKPAD_SENSITIVITY_TIERS = listOf(
+    50 to "0.5x",
+    75 to "0.75x",
+    100 to "1.0x",
+    150 to "1.5x",
+    200 to "2.0x",
+)
+
+@Composable
+private fun FeedbackSpeedRow(
+    title: String,
+    tiers: List<Pair<Int, String>>,
+    selected: Int,
+    onSelect: (Int) -> Unit,
+) {
+    Column(
+        modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Text(
+            text = title,
+            color = L2Text1,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        P2SegmentedBar(
+            options = tiers,
+            selectedValue = selected,
+            onSelect = onSelect,
+            compactText = true,
+            modifier = Modifier.fillMaxWidth().height(28.dp),
+        )
+    }
+}
+
 @Composable
 internal fun FeedbackMatrix(
     prefs: FeedbackPrefs,
+    scrollSpeedPct: Int = 100,
+    trackpadSensitivityPct: Int = 100,
+    onSetScrollSpeedPct: (Int) -> Unit = {},
+    onSetTrackpadSensitivityPct: (Int) -> Unit = {},
     onUpdate: ((FeedbackPrefs) -> FeedbackPrefs) -> Unit,
     onReset: () -> Unit,
     darkOverlay: Boolean = false,
@@ -594,6 +643,15 @@ internal fun FeedbackMatrix(
                         style = L2TightTextStyle,
                         modifier = Modifier.padding(bottom = 2.dp),
                     )
+                    FeedbackSpeedRow(
+                        MobileUiStrings.feedbackFbScrollSpeedTitle(zh), SCROLL_SPEED_TIERS,
+                        scrollSpeedPct, onSetScrollSpeedPct,
+                    )
+                    FeedbackSpeedRow(
+                        MobileUiStrings.feedbackFbTrackpadSensitivityTitle(zh), TRACKPAD_SENSITIVITY_TIERS,
+                        trackpadSensitivityPct, onSetTrackpadSensitivityPct,
+                    )
+                    MatrixDivider(Color(0x17FFFFFF), 0.dp)
                     FeedbackWheelToggles(
                         prefs = prefs,
                         onUpdate = onUpdate,

@@ -599,6 +599,8 @@ enum MobileUiStrings {
         case "feedback.fbResetDefault": return feedbackFbResetDefault(isChinese: isChinese)
         case "feedback.fbScrollWheelTitle": return feedbackFbScrollWheelTitle(isChinese: isChinese)
         case "feedback.fbScrollWheelSubtitle": return feedbackFbScrollWheelSubtitle(isChinese: isChinese)
+        case "feedback.fbScrollSpeedTitle": return feedbackFbScrollSpeedTitle(isChinese: isChinese)
+        case "feedback.fbTrackpadSensitivityTitle": return feedbackFbTrackpadSensitivityTitle(isChinese: isChinese)
         case "feedback.fbPanWheelTitle": return feedbackFbPanWheelTitle(isChinese: isChinese)
         case "feedback.fbPanWheelSubtitle": return feedbackFbPanWheelSubtitle(isChinese: isChinese)
         case "feedback.fbThreeFingerAutoImeTitle": return feedbackFbThreeFingerAutoImeTitle(isChinese: isChinese)
@@ -1086,6 +1088,8 @@ enum MobileUiStrings {
     static func feedbackFbResetDefault(isChinese: Bool) -> String { isChinese ? "恢复默认" : "Reset" }
     static func feedbackFbScrollWheelTitle(isChinese: Bool) -> String { isChinese ? "悬浮滚轮" : "Floating Scroll Wheel" }
     static func feedbackFbScrollWheelSubtitle(isChinese: Bool) -> String { isChinese ? "右下角单手滚动轮盘" : "Bottom-right one-handed scroll wheel" }
+    static func feedbackFbScrollSpeedTitle(isChinese: Bool) -> String { isChinese ? "双指滚动速度" : "Two-Finger Scroll Speed" }
+    static func feedbackFbTrackpadSensitivityTitle(isChinese: Bool) -> String { isChinese ? "触控板指针灵敏度" : "Trackpad Cursor Sensitivity" }
     static func feedbackFbPanWheelTitle(isChinese: Bool) -> String { isChinese ? "缩放平移轮盘" : "Zoom Pan Wheel" }
     static func feedbackFbPanWheelSubtitle(isChinese: Bool) -> String { isChinese ? "触控板放大时显示左下角平移摇杆" : "Bottom-left pan joystick when zoomed in Trackpad mode" }
     static func feedbackFbThreeFingerAutoImeTitle(isChinese: Bool) -> String { isChinese ? "三指 / 四指轻点弹出系统键盘" : "3/4-Finger Tap System Keyboard" }

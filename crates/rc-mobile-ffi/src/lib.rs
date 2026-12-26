@@ -929,7 +929,13 @@ pub unsafe extern "C" fn rc_dispatch_json(req_json: *const c_char) -> *mut c_cha
             if let Ok(cmd) = serde_json::from_str::<rpc::PrefsCommand>(&raw) {
                 let reply = with_runtime(|rt| match cmd.run(&rt.engine) {
                     Ok((reply,patch)) => {
-                        if let Some(p) = patch { rt.callback.emit_patch(RC_DOMAIN_UI,&p.to_string()); }
+                        if let Some(p) = patch {
+                            let scales = rt.engine.input_scales();
+                            if let Some(surface) = rt.callback.core.lock().unwrap().surface.as_mut() {
+                                surface.set_input_scales(scales);
+                            }
+                            rt.callback.emit_patch(RC_DOMAIN_UI,&p.to_string());
+                        }
                         reply
                     }
                     Err(e) => json!({"ok":false,"error":e.to_string()}),
@@ -949,7 +955,7 @@ pub unsafe extern "C" fn rc_dispatch_json(req_json: *const c_char) -> *mut c_cha
                         return out(&json!({"ok":status == RC_OK,"status":status}).to_string());
                     }
                     surface::Bind::InputSurfaceBrake { token } => {
-                        let status = surface::route(token, None, |s, _| { s.brake(); Ok(()) }).err().unwrap_or(RC_OK);
+                        let status = surface::route(token, None, |s, send| { s.brake(send); Ok(()) }).err().unwrap_or(RC_OK);
                         return out(&json!({"ok":status == RC_OK,"status":status}).to_string());
                     }
                     surface::Bind::InputSurfaceSnapshot { token } => {
@@ -968,11 +974,13 @@ pub unsafe extern "C" fn rc_dispatch_json(req_json: *const c_char) -> *mut c_cha
                     }
                 };
                 let result = with_runtime(|rt| {
+                    let scales = rt.engine.input_scales();
                     rt.callback.session(&rt.engine, token, |c| {
                         if config.is_some() && !c.input_available(rt.engine.in_foreground()) { return RC_ERR_REJECTED; }
-                        let surface = match config.map(surface::Surface::new).transpose() {
+                        let mut surface = match config.map(surface::Surface::new).transpose() {
                             Ok(s) => s, Err(e) => return e,
                         };
+                        if let Some(s) = surface.as_mut() { s.set_input_scales(scales); }
                         c.stop_surface(&rt.engine);
                         c.surface = surface;
                         RC_OK
@@ -1515,6 +1523,56 @@ mod tests {
         assert!(view.viewport_pan_x>0.);
         assert_eq!(view.viewport_scale,2.);
         assert!(surface.tick(319,&mut |_|{}).is_err());
+    }
+
+    #[test]
+    fn set_scroll_speed_pct_updates_live_bound_surface_without_rebind() {
+        use rc_proto::proto::TouchPhase;
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = dispatch(r#"{"op":"shutdown"}"#);
+        let dir = std::env::temp_dir().join(format!("rc-ffi-scroll-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_str = CString::new(json!({
+            "platform":"android","files_dir":dir,"device_name":"test"
+        }).to_string()).unwrap();
+        assert_eq!(unsafe { rc_init(cfg_str.as_ptr(), RcCallbacksV2::default()) }, RC_OK);
+        let surf_cfg = || serde_json::from_value(json!({
+            "mode":"trackpad","density":1,"slop":8,"pinch_slop":0,
+            "view":{"size":{"x":1000,"y":1000},"video":{"x":1000,"y":1000},"pan":{"x":0,"y":0},
+                    "zoom":1,"ime_lift_y":0,"cursor":{"x":0.5,"y":0.5},"precision_hover":false}
+        })).unwrap();
+        let scroll_sum = |s: &mut surface::Surface| -> i32 {
+            let f = |phase, y| TouchFrame::new(vec![
+                TouchContact{id:0, phase, x:20000, y},
+                TouchContact{id:1, phase, x:30000, y},
+            ]).unwrap();
+            let mut sum = 0i32;
+            let mut push = |e: surface::Event| if let surface::Event::Wheel(d, false) = e { sum += d as i32; };
+            s.touch(&f(TouchPhase::Down, 32768), 0, &mut push).unwrap();
+            s.touch(&f(TouchPhase::Move, 30000), 16, &mut push).unwrap();
+            s.touch(&f(TouchPhase::Move, 26000), 32, &mut push).unwrap();
+            s.touch(&f(TouchPhase::Up, 26000), 48, &mut push).unwrap();
+            sum
+        };
+        let mut baseline = surface::Surface::new(surf_cfg()).unwrap();
+        let base_units = scroll_sum(&mut baseline);
+        assert_ne!(base_units, 0);
+        with_runtime(|rt| {
+            rt.callback.core.lock().unwrap().surface = Some(surface::Surface::new(surf_cfg()).unwrap());
+        });
+        assert_eq!(
+            dispatch(r#"{"op":"migrate_mobile_prefs","source":"android","peers":[],"values":{}}"#)["ok"],
+            true
+        );
+        let resp = dispatch(r#"{"op":"set_mobile_pref","setting":{"scroll_speed_pct":200}}"#);
+        assert_eq!(resp["ok"], true, "set_mobile_pref failed: {resp}");
+        let live_units = with_runtime(|rt| {
+            scroll_sum(rt.callback.core.lock().unwrap().surface.as_mut().unwrap())
+        }).unwrap();
+        assert!((live_units - base_units * 2).abs() <= 2, "expected ~2x ({}) got {}", base_units * 2, live_units);
+        let _ = dispatch(r#"{"op":"shutdown"}"#);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

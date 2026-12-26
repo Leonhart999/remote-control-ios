@@ -19,6 +19,8 @@ import { GlassRimStroke } from './GlassBackdrop';
 import { MotionCurves, MotionParams, SCALE_PRESS_PILL } from './Motion';
 import { DarkRcPalette, getRcPalette, RcPalette, RcRadii } from './Theme';
 
+const SCROLL_SPEED_TIERS: number[] = [40, 70, 100, 140, 200];
+const TRACKPAD_SENSITIVITY_TIERS: number[] = [50, 75, 100, 150, 200];
 const COL_RIPPLE_W: number = 48;
 const COL_HOLD_W: number = 58;
 const COL_HAPTIC_W: number = 54;
@@ -642,8 +644,12 @@ struct FeedbackSwitchRow {
 @ComponentV2
 export struct FeedbackWheelToggles {
   @Param prefs: FeedbackPrefs = new FeedbackPrefs();
+  @Param scrollSpeedPct: number = 100;
+  @Param trackpadSensitivityPct: number = 100;
   @Param darkOverlay: boolean = false;
   @Event onChange: (next: FeedbackPrefs) => void = () => {};
+  @Event onSetScrollSpeedPct: (pct: number) => void = () => {};
+  @Event onSetTrackpadSensitivityPct: (pct: number) => void = () => {};
   @Event onHaptic: () => void = () => {};
 
   private env: WindowEnvStore = windowEnv;
@@ -657,6 +663,26 @@ export struct FeedbackWheelToggles {
           .fontColor('#C2FFFFFF')
           .width('100%')
           .padding({ bottom: 2 })
+        FeedbackMultiplierRow({
+          title: Texts.feedbackFbScrollSpeedTitle(this.env.isChinese),
+          tiers: SCROLL_SPEED_TIERS,
+          selected: this.scrollSpeedPct,
+          onSelect: (pct: number) => this.onSetScrollSpeedPct(pct),
+          onHaptic: () => this.onHaptic(),
+        })
+        HairlineDivider({ insetStart: 0, insetEnd: 0, darkOverlay: true })
+        FeedbackMultiplierRow({
+          title: Texts.feedbackFbTrackpadSensitivityTitle(this.env.isChinese),
+          tiers: TRACKPAD_SENSITIVITY_TIERS,
+          selected: this.trackpadSensitivityPct,
+          onSelect: (pct: number) => this.onSetTrackpadSensitivityPct(pct),
+          onHaptic: () => this.onHaptic(),
+        })
+        HairlineDivider({
+          insetStart: 0,
+          insetEnd: 0,
+          darkOverlay: true,
+        })
       }
       FeedbackSwitchRow({
         title: Texts.feedbackFbScrollWheelTitle(this.env.isChinese),
@@ -793,6 +819,74 @@ export struct FeedbackAppearanceSection {
       })
     }
     .width('100%')
+  }
+}
+
+@ComponentV2
+struct FeedbackMultiplierRow {
+  @Param title: string = '';
+  @Param tiers: number[] = [];
+  @Param selected: number = 100;
+  @Event onSelect: (pct: number) => void = () => {};
+  @Event onHaptic: () => void = () => {};
+
+  @Builder
+  private buildSegment(pct: number): void {
+    Stack({ alignContent: Alignment.Center }) {
+      Text(`${(pct / 100).toFixed(pct % 10 === 0 ? 1 : 2)}x`)
+        .fontSize(10.5)
+        .lineHeight(14)
+        .fontWeight(this.selected === pct ? 600 : FontWeight.Medium)
+        .fontColor(this.selected === pct ? '#FF141519' : '#C2FFFFFF')
+        .textAlign(TextAlign.Center)
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+    }
+    .layoutWeight(1)
+    .height(22)
+    .padding({ left: 2, right: 2 })
+    .borderRadius(RcRadii.pill)
+    .backgroundColor(this.selected === pct ? '#FFFFFFFF' : '#00000000')
+    .onClick(() => {
+      if (this.selected === pct) {
+        return;
+      }
+      this.onHaptic();
+      this.onSelect(pct);
+    })
+  }
+
+  build() {
+    Column({ space: 6 }) {
+      Text(this.title)
+        .fontSize(12)
+        .lineHeight(15)
+        .fontWeight(FontWeight.Medium)
+        .fontColor('#FAFFFFFF')
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+        .width('100%')
+
+      Row({ space: 2 }) {
+        ForEach(this.tiers, (pct: number) => {
+          this.buildSegment(pct)
+        }, (pct: number): string => pct.toString())
+      }
+      .width('100%')
+      .height(28)
+      .padding(3)
+      .borderRadius(RcRadii.pill)
+      .backgroundColor('#4D000000')
+      .border({ width: 0.5, color: '#1FFFFFFF', radius: RcRadii.pill })
+      .alignItems(VerticalAlign.Center)
+    }
+    .width('100%')
+    .padding({
+      left: 0,
+      right: 0,
+      top: 6,
+      bottom: 8,
+    })
   }
 }
 
@@ -1080,9 +1174,13 @@ export struct FeedbackMatrixFooter {
 @ComponentV2
 export struct FeedbackMatrix {
   @Param prefs: FeedbackPrefs = new FeedbackPrefs();
+  @Param scrollSpeedPct: number = 100;
+  @Param trackpadSensitivityPct: number = 100;
   @Param darkOverlay: boolean = false;
   @Param isDualColumn: boolean = false;
   @Event onChange: (next: FeedbackPrefs) => void = () => {};
+  @Event onSetScrollSpeedPct: (pct: number) => void = () => {};
+  @Event onSetTrackpadSensitivityPct: (pct: number) => void = () => {};
   @Event onPreviewHaptic: (level: HapticLevel) => void = () => {};
   @Event onHaptic: () => void = () => {};
 
@@ -1123,8 +1221,12 @@ export struct FeedbackMatrix {
       L2GlassCard({ contentSpacing: 4 }) {
         FeedbackWheelToggles({
           prefs: this.prefs,
+          scrollSpeedPct: this.scrollSpeedPct,
+          trackpadSensitivityPct: this.trackpadSensitivityPct,
           darkOverlay: true,
           onChange: (next: FeedbackPrefs) => this.onChange(next),
+          onSetScrollSpeedPct: (pct: number) => this.onSetScrollSpeedPct(pct),
+          onSetTrackpadSensitivityPct: (pct: number) => this.onSetTrackpadSensitivityPct(pct),
           onHaptic: () => this.onHaptic(),
         })
       }

@@ -328,6 +328,8 @@ struct SessionControlCenter: View {
 
     private var isTouchFeedbackModified: Bool {
         !model.feedbackPrefs.isDefault
+            || model.scrollSpeedPct != 100
+            || model.trackpadSensitivityPct != 100
             || glassTranslucency != GlassTranslucency.defaultValue
             || glassBlur != GlassBlur.defaultValue
     }
@@ -336,6 +338,8 @@ struct SessionControlCenter: View {
         Button {
             let level = model.feedbackPrefs.uiHaptic
             model.resetFeedbackPrefs()
+            if model.scrollSpeedPct != 100 { model.setScrollSpeedPct(100) }
+            if model.trackpadSensitivityPct != 100 { model.setTrackpadSensitivityPct(100) }
             glassTranslucency = GlassTranslucency.defaultValue
             glassBlur = GlassBlur.defaultValue
             playFeedbackHaptic(level: level, style: .light)
@@ -1908,6 +1912,24 @@ struct SessionControlCenter: View {
     private var wheelsKeyboardCard: some View {
         glassCard(title: model.tr("辅助轮盘与键盘", "Wheels & Auto-Keyboard")) {
             VStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(MobileUiStrings.feedbackFbScrollSpeedTitle(isChinese: !model.isEnglish))
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(Theme.ControlCenter.textPrimary)
+                    glassSegmented(
+                        options: [(40, "0.4x"), (70, "0.7x"), (100, "1.0x"), (140, "1.4x"), (200, "2.0x")],
+                        selection: model.scrollSpeedPct
+                    ) { model.setScrollSpeedPct($0) }
+                }
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(MobileUiStrings.feedbackFbTrackpadSensitivityTitle(isChinese: !model.isEnglish))
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(Theme.ControlCenter.textPrimary)
+                    glassSegmented(
+                        options: [(50, "0.5x"), (75, "0.75x"), (100, "1.0x"), (150, "1.5x"), (200, "2.0x")],
+                        selection: model.trackpadSensitivityPct
+                    ) { model.setTrackpadSensitivityPct($0) }
+                }
                 glassSwitchRow(title: model.tr("悬浮滚轮", "Floating Scroll Wheel"), isOn: feedback(\.showScrollWheel))
                 glassSwitchRow(title: model.tr("缩放平移轮盘", "Zoom Pan Wheel"), isOn: feedback(\.showPanWheel))
                 glassSwitchRow(title: model.tr("三指轻点直接弹出系统键盘", "Three-Finger Tap Opens System Keyboard"),

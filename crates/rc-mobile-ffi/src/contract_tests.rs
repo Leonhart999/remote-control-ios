@@ -698,6 +698,7 @@ fn confirmed_tap_replaces_ordinary_up_with_single_ticketed_ime_tap_up() {
         fn ime_tap_up(&mut self, seq: u32) { self.0.push(Rec::ImeTapUp(seq)); }
         fn key(&mut self, _: u16, _: bool) {}
         fn wheel(&mut self, _: i16, _: bool) {}
+        fn magnify(&mut self, _: u8, _: i16) { panic!("unexpected magnify"); }
         fn mouse_delta(&mut self, _: i16, _: i16) {}
         fn release_input(&mut self) {}
         fn pen(&mut self, _: rc_mobile::input::gesture::Pen) {}
@@ -757,7 +758,7 @@ mod pointer_order {
     use std::cell::RefCell;
 
     #[derive(Debug, PartialEq)]
-    enum Edge { Retire, Confirmed, PinchEnded, RightClick, Key(u16, bool), Move, Button(u8, bool), Wheel(bool) }
+    enum Edge { Retire, Confirmed, PinchEnded, RightClick, Key(u16, bool), Move, Button(u8, bool), Wheel(bool), Magnify(u8, i16) }
 
     struct Log<'a>(&'a RefCell<Vec<Edge>>);
     impl surface::WireSink for Log<'_> {
@@ -768,6 +769,7 @@ mod pointer_order {
             assert_ne!(units, 0);
             self.0.borrow_mut().push(Edge::Wheel(h));
         }
+        fn magnify(&mut self, phase: u8, delta: i16) { self.0.borrow_mut().push(Edge::Magnify(phase, delta)); }
         fn ime_tap_up(&mut self, _: u32) { panic!("Auto-IME disabled"); }
         fn mouse_delta(&mut self, _: i16, _: i16) { panic!("unexpected relative motion"); }
         fn release_input(&mut self) { panic!("unexpected release"); }
@@ -924,23 +926,31 @@ mod pointer_order {
 
     #[test]
     fn long_press_pulses_only_on_arm_but_right_clicks_on_lift() {
-        for (mode, arm) in [("direct", 300), ("trackpad", 380)] {
-            let c = Case::new(mode);
-            let tick = |ms| c.route(|s, send| s.tick(ms, send), || {}).unwrap().haptics_cue;
-            c.touch(Down, &[(32768,32768)], 0);
-            let snapshot = || c.route(|s, _| Ok(s.snapshot()), || {}).unwrap();
-            assert_eq!(snapshot()["pending_hold"][1], arm);
-            assert_eq!(tick(arm - 1), 0);
-            assert_eq!(tick(arm), 2);
-            assert_eq!(snapshot()["hold_cue"], true);
-            assert!(snapshot()["pending_hold"].is_null());
-            assert!(c.trace.borrow().is_empty());
-            c.touch(Up, &[(32768,32768)], arm + 1);
-            assert_eq!(tick(arm + 1), 0);
-            assert_eq!(snapshot()["hold_cue"], false);
-            assert_eq!(*c.trace.borrow(), [Edge::Retire, Edge::Key(0x1d,true), Edge::Move,
-                Edge::Button(1,true), Edge::Button(1,false), Edge::RightClick]);
-        }
+        let c = Case::new("direct");
+        let arm = 300;
+        let tick = |ms| c.route(|s, send| s.tick(ms, send), || {}).unwrap().haptics_cue;
+        c.touch(Down, &[(32768,32768)], 0);
+        let snapshot = || c.route(|s, _| Ok(s.snapshot()), || {}).unwrap();
+        assert_eq!(snapshot()["pending_hold"][1], arm);
+        assert_eq!(tick(arm - 1), 0);
+        assert_eq!(tick(arm), 2);
+        assert_eq!(snapshot()["hold_cue"], true);
+        assert!(snapshot()["pending_hold"].is_null());
+        assert!(c.trace.borrow().is_empty());
+        c.touch(Up, &[(32768,32768)], arm + 1);
+        assert_eq!(tick(arm + 1), 0);
+        assert_eq!(snapshot()["hold_cue"], false);
+        assert_eq!(*c.trace.borrow(), [Edge::Retire, Edge::Key(0x1d,true), Edge::Move,
+            Edge::Button(1,true), Edge::Button(1,false), Edge::RightClick]);
+
+        let c = Case::new("trackpad");
+        c.touch(Down, &[(32768,32768)], 0);
+        assert!(c.route(|s, _| Ok(s.snapshot()), || {}).unwrap()["pending_hold"].is_null());
+        let rest = c.route(|s, send| s.tick(380, send), || {}).unwrap();
+        assert_eq!((rest.haptics_cue, rest.next_deadline_ms), (0, 0));
+        c.touch(Up, &[(32768,32768)], 381);
+        c.route(|s, send| s.tick(561, send), || {}).unwrap();
+        assert!(c.trace.borrow().is_empty());
     }
 
     #[test]
@@ -950,14 +960,20 @@ mod pointer_order {
                 let c = Case::new(mode);
                 c.touch(Down, &[(18000,32000),(46000,32000)], 0);
                 c.touch(Move, &[(16000,32000),(48000,32000)], 16);
-                assert!(c.trace.borrow().is_empty());
+                use rc_proto::proto::{MAGNIFY_BEGAN, MAGNIFY_CHANGED, MAGNIFY_ENDED, MAGNIFY_CANCELLED};
+                if mode == "direct" { assert!(c.trace.borrow().is_empty()); }
+                else { assert_eq!(*c.trace.borrow(), [Edge::Magnify(MAGNIFY_BEGAN, 0), Edge::Magnify(MAGNIFY_CHANGED, 1429)]); }
                 if cancel {
                     c.touch(rc_proto::proto::TouchPhase::Cancel, &[(16000,32000),(48000,32000)], 20);
                 } else {
                     c.touch(Up, &[(16000,32000),(48000,32000)], 20);
                 }
                 c.route(|s, send| s.tick(40, send), || {}).unwrap();
-                assert_eq!(*c.trace.borrow(), [Edge::PinchEnded]);
+                if mode == "direct" { assert_eq!(*c.trace.borrow(), [Edge::PinchEnded]); }
+                else {
+                    assert_eq!(*c.trace.borrow(), [Edge::Magnify(MAGNIFY_BEGAN, 0), Edge::Magnify(MAGNIFY_CHANGED, 1429),
+                        Edge::Magnify(if cancel { MAGNIFY_CANCELLED } else { MAGNIFY_ENDED }, 0)]);
+                }
             }
         }
     }
@@ -989,6 +1005,45 @@ mod pointer_order {
         c.touch(Move, &[(42000,32000)], 60);
         assert!(c.trace.borrow().contains(&Edge::Button(0,true)));
         assert!(c.route(|s, _| Ok(s.snapshot()), || {}).unwrap()["direct_drag"].is_null());
+    }
+
+    #[test]
+    fn trackpad_brake_releases_drag_lock_once() {
+        let c = Case::new("trackpad");
+        let a = [(32000,32000)];
+        let b = [(34000,32000)];
+        c.touch(Down, &a, 0);
+        c.touch(Up, &a, 10);
+        c.touch(Down, &a, 20);
+        c.touch(Move, &b, 40);
+        c.touch(Up, &b, 50);
+        assert_eq!(*c.trace.borrow(), [Edge::Retire, Edge::Key(0x1d,true), Edge::Move, Edge::Button(0,true), Edge::Move]);
+        c.trace.borrow_mut().clear();
+        for _ in 0..2 { c.route(|s, send| { s.brake(send); Ok(()) }, || {}).unwrap(); }
+        assert_eq!(c.route(|s, send| s.tick(400, send), || {}).unwrap().next_deadline_ms, 0);
+        assert_eq!(*c.trace.borrow(), [Edge::Button(0,false)]);
+    }
+
+    #[test]
+    fn trackpad_swipes_send_complete_scan_code_chords_in_reverse_release_order() {
+        let cases: &[(usize, i32, i32, &[u16])] = &[
+            (3,0,-6000,&[0xE05B, 0x0F]), (3,0,6000,&[0xE05B, 0x20]),
+            (3,5000,0,&[0x38, 0x0F]), (3,-5000,0,&[0x38, 0x2A, 0x0F]),
+            (4,-5000,0,&[0x1D, 0xE05B, 0xE04D]), (4,5000,0,&[0x1D, 0xE05B, 0xE04B]),
+        ];
+        for &(n, dx, dy, codes) in cases {
+            let c = Case::new("trackpad");
+            let points = |dx,dy| (0..n).map(|i| ((18000 + i as i32 * 3000 + dx) as u16,
+                                                   (24000 + dy) as u16)).collect::<Vec<_>>();
+            c.touch(Down, &points(0,0), 0);
+            c.touch(Move, &points(dx,dy), 16);
+            assert_eq!(c.route(|s, send| s.tick(16, send), || {}).unwrap().haptics_cue, 5);
+            c.touch(Move, &points(dx*2,dy*2), 32);
+            c.touch(Up, &points(dx*2,dy*2), 48);
+            let edges: Vec<_> = codes.iter().map(|&k| Edge::Key(k,true))
+                .chain(codes.iter().rev().map(|&k| Edge::Key(k,false))).collect();
+            assert_eq!(*c.trace.borrow(), edges);
+        }
     }
 
     #[test]
@@ -1212,6 +1267,7 @@ fn wave4_c_dispatch_and_patch_contract() {
     let migrate=json!({"op":"migrate_mobile_prefs","source":"android","peers":[],"values":{"rc_settings":{"touch_mode":"direct"}}});
     assert_eq!(call(migrate.clone()),json!({"ok":true}));
     assert_eq!(call(json!({"op":"set_mobile_pref","setting":{"show_stats_hud":true}})),json!({"ok":true}));
+    assert_eq!(call(json!({"op":"set_mobile_pref","setting":{"scroll_speed_pct":70}})),json!({"ok":true}));
     assert_eq!(call(json!({"op":"set_mobile_stream","peer":B,"overrides":{"fps":60}})),json!({"ok":true}));
     assert_eq!(call(json!({"op":"get_mobile_stream","peer":B}))["stream"]["fps"],60);
     let guide=||call(json!({"op":"guide_decision","guide":"fullscreen_touch","legacy_settings":true}));
@@ -1221,11 +1277,42 @@ fn wave4_c_dispatch_and_patch_contract() {
     assert_eq!(guide()["decision"],"show");
     assert_eq!(call(json!({"op":"guide_seen","guide":"fullscreen_touch"})),json!({"ok":true}));
     assert_eq!(guide()["decision"],"already_seen");
-    let prefs=call(json!({"op":"get_mobile_prefs"}));
+    let mut prefs=call(json!({"op":"get_mobile_prefs"}));
     assert_eq!(prefs["prefs"]["touch_mode"],"direct");
     assert_eq!(prefs["prefs"]["show_stats_hud"],true);
+    assert_eq!(prefs["prefs"]["scroll_speed_pct"],70);
+    assert_eq!(prefs["prefs"]["trackpad_sensitivity_pct"],100);
     assert_eq!(prefs["migrated"],true);
     assert!(logs().contains(&(RC_DOMAIN_UI,json!({"op":"mobile_prefs","prefs":prefs["prefs"],"migrated":true}))));
+    // An isolated surface consumes synthetic frames locally. No session or wire sink is installed.
+    let mut cfg = live_geometry::config();
+    cfg["mode"] = json!("trackpad");
+    cfg["profile"] = Value::Null;
+    with_runtime(|rt| rt.callback.core.lock().unwrap().surface =
+        Some(surface::Surface::new(serde_json::from_value(cfg).unwrap()).unwrap())).unwrap();
+    let mut shifts = Vec::new();
+    for (i, (value, expected)) in [(0,25), (100,100), (300,250)].into_iter().enumerate() {
+        assert_eq!(call(json!({"op":"set_mobile_pref","setting":{"trackpad_sensitivity_pct":value}})), json!({"ok":true}));
+        let prefs = call(json!({"op":"get_mobile_prefs"}));
+        assert_eq!(prefs["prefs"]["trackpad_sensitivity_pct"], expected);
+        assert_eq!(prefs["prefs"]["scroll_speed_pct"], 70);
+        shifts.push(with_runtime(|rt| {
+            let mut core = rt.callback.core.lock().unwrap();
+            let s = core.surface.as_mut().unwrap();
+            s.cursor(0.5, 0.5);
+            for (idx, (phase, x)) in [(rc_proto::proto::TouchPhase::Down, 12000),
+                (rc_proto::proto::TouchPhase::Move, 13000), (rc_proto::proto::TouchPhase::Up, 13000)].into_iter().enumerate() {
+                let frame = TouchFrame::new(vec![TouchContact { id: 0, phase, x, y: 32000 }]).unwrap();
+                s.touch(&frame, (i as i64 * 100) + idx as i64 * 16, &mut |e| assert!(matches!(e, surface::Event::Move(..)))).unwrap();
+            }
+            s.snapshot()["cursor"]["x"].as_f64().unwrap() - 0.5
+        }).unwrap());
+    }
+    assert!(shifts[1] > 0.);
+    assert!((shifts[0] / shifts[1] - 0.25).abs() < 1e-5);
+    assert!((shifts[2] / shifts[1] - 2.5).abs() < 1e-5);
+    with_runtime(|rt| rt.callback.core.lock().unwrap().surface = None).unwrap();
+    prefs["prefs"]["trackpad_sensitivity_pct"] = json!(250); // Expected persisted snapshot after restart.
     let offline = |action: Value| call(json!({"op":"vkbm_edit","token":0,"action":action}));
     assert_eq!(offline(json!({"kind":"open","controls":[]}))["ok"], true);
     let draft = offline(json!({"kind":"add","control":"wheel"}));

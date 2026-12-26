@@ -846,6 +846,8 @@ class MainActivity : ComponentActivity() {
                                     onToggleOrientation = { toggleOrientation() },
                                     onSetTouchMode = { vm.setTouchMode(it) },
                                     onNativeMultiTouchChange = vm::setNativeMultiTouch,
+                                    onSetScrollSpeedPct = vm::setScrollSpeedPct,
+                                    onSetTrackpadSensitivityPct = vm::setTrackpadSensitivityPct,
                                     onSetClipboardSyncEnabled = vm::setClipboardSyncEnabled,
                                     onUpdateFeedbackPrefs = vm::updateFeedbackPrefs,
                                     onResetFeedbackPrefs = vm::resetFeedbackPrefs,

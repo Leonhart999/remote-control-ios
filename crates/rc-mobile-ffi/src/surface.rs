@@ -79,6 +79,7 @@ pub(super) enum Event {
     Up(u8),
     Key(u16, bool),
     Wheel(i16, bool),
+    Magnify(u8, i16),
     Delta(i16, i16),
     Release,
     Pen(g::Pen),
@@ -156,7 +157,13 @@ impl Surface {
         self.vkbm_rect = rect;
         Ok(())
     }
-    pub fn brake(&mut self) { self.gesture.brake(); }
+    pub fn brake(&mut self, send: &mut dyn FnMut(Event)) {
+        self.gesture.brake(&mut |a| Self::apply(&mut self.view, &mut self.cue, &mut self.hold, a, send));
+    }
+    pub fn set_input_scales(&mut self, (scroll, cursor): (f32, f32)) {
+        self.gesture.set_scroll_scale(scroll);
+        self.gesture.set_trackpad_sensitivity(cursor);
+    }
     pub fn cursor(&mut self, x: f32, y: f32) {
         self.view.cursor = g::Point::new(x, y);
     }
@@ -214,6 +221,30 @@ impl Surface {
             g::Action::LeftUp => send(Event::Up(0)),
             g::Action::Wheel { units, horizontal } => {
                 send(Event::Wheel(units.clamp(-32768, 32767) as i16, horizontal))
+            }
+            g::Action::Magnify { phase, delta } => {
+                use rc_proto::proto::*;
+                let phase = match phase {
+                    g::MagnifyPhase::Began => MAGNIFY_BEGAN,
+                    g::MagnifyPhase::Changed => MAGNIFY_CHANGED,
+                    g::MagnifyPhase::Ended => MAGNIFY_ENDED,
+                    g::MagnifyPhase::Cancelled => MAGNIFY_CANCELLED,
+                };
+                send(Event::Magnify(phase, delta));
+            }
+            g::Action::Shortcut(shortcut) => {
+                use g::SwipeShortcut::*;
+                let codes: &[u16] = match shortcut {
+                    TaskView => &[0xE05B, 0x000F],
+                    ShowDesktop => &[0xE05B, 0x0020],
+                    SwitchAppNext => &[0x0038, 0x000F],
+                    SwitchAppPrev => &[0x0038, 0x002A, 0x000F],
+                    DesktopNext => &[0x001D, 0xE05B, 0xE04D],
+                    DesktopPrev => &[0x001D, 0xE05B, 0xE04B],
+                };
+                *cue = 5;
+                for &code in codes { send(Event::Key(code, true)); }
+                for &code in codes.iter().rev() { send(Event::Key(code, false)); }
             }
             g::Action::Viewport { pan, zoom } => {
                 view.pan = pan;
@@ -397,6 +428,7 @@ pub(super) trait WireSink {
     fn ime_tap_up(&mut self, seq: u32);
     fn key(&mut self, scan: u16, down: bool);
     fn wheel(&mut self, units: i16, horizontal: bool);
+    fn magnify(&mut self, phase: u8, delta: i16);
     fn mouse_delta(&mut self, dx: i16, dy: i16);
     fn release_input(&mut self);
     fn pen(&mut self, p: g::Pen);
@@ -419,6 +451,9 @@ impl WireSink for EngineSink<'_> {
     }
     fn wheel(&mut self, units: i16, horizontal: bool) {
         self.0.send_session_wheel(self.1, units, horizontal);
+    }
+    fn magnify(&mut self, phase: u8, delta: i16) {
+        self.0.send_session_magnify(self.1, phase, delta);
     }
     fn mouse_delta(&mut self, dx: i16, dy: i16) {
         self.0.send_session_mouse_delta(self.1, dx, dy);
@@ -468,6 +503,7 @@ impl Event {
                 input.promote_pointer_modifiers(|s, d| sink.key(s, d));
                 sink.wheel(w, h);
             }
+            Self::Magnify(phase, delta) => sink.magnify(phase, delta),
             Self::Delta(x, y) => sink.mouse_delta(x, y),
             Self::Release => sink.release_input(),
             Self::Pen(p) => sink.pen(p),
