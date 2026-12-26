@@ -282,7 +282,6 @@ impl Gesture {
         let travel = d.len();
         s.travel = s.travel.max(travel);
         let delta = p - s.prev;
-        let dt = ms - s.prev_ms;
         let direct = self.mode == Mode::Direct;
         let slop = if direct && s.repeated {
             self.slop * 1.75
@@ -306,17 +305,19 @@ impl Gesture {
                 s.stage = Stage::Moving;
                 if direct {
                     v.pan_by(d, emit);
-                } else {
-                    v.move_trackpad(d, dt.clamp(4, 32), self.cursor_scale, emit);
+                } else if delta != Point::default() {
+                    v.move_trackpad(delta, self.cursor_scale, emit);
                 }
             }
             Stage::DoubleDown | Stage::ResumeDown if travel > 6. => {
                 s.stage = Stage::Drag;
-                v.move_trackpad(d, dt.clamp(4, 32), self.cursor_scale, emit);
+                if delta != Point::default() {
+                    v.move_trackpad(delta, self.cursor_scale, emit);
+                }
             }
             Stage::Moving | Stage::Drag if delta != Point::default() => {
                 if !direct {
-                    v.move_trackpad(delta, dt, self.cursor_scale, emit);
+                    v.move_trackpad(delta, self.cursor_scale, emit);
                 } else if s.stage == Stage::Drag {
                     emit(Action::Cursor(v.norm(p)));
                 } else {

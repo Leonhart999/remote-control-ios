@@ -72,12 +72,12 @@ pub enum NativePrefSource { Android, Ios, Harmony }
 
 impl MobilePrefs {
     pub const DEFAULT_SCROLL_SPEED_PCT: u16 = 100;
-    pub const MIN_SCROLL_SPEED_PCT: u16 = 25;
-    pub const MAX_SCROLL_SPEED_PCT: u16 = 200;
+    pub const MIN_SCROLL_SPEED_PCT: u16 = 50;
+    pub const MAX_SCROLL_SPEED_PCT: u16 = 500;
 
     pub const DEFAULT_TRACKPAD_SENSITIVITY_PCT: u16 = 100;
-    pub const MIN_TRACKPAD_SENSITIVITY_PCT: u16 = 25;
-    pub const MAX_TRACKPAD_SENSITIVITY_PCT: u16 = 250;
+    pub const MIN_TRACKPAD_SENSITIVITY_PCT: u16 = 50;
+    pub const MAX_TRACKPAD_SENSITIVITY_PCT: u16 = 500;
 
     pub fn normalize_trackpad_sensitivity_pct(pct: u16) -> u16 {
         pct.clamp(Self::MIN_TRACKPAD_SENSITIVITY_PCT, Self::MAX_TRACKPAD_SENSITIVITY_PCT)

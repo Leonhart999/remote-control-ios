@@ -4,6 +4,7 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
@@ -23,6 +24,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -40,7 +42,9 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
@@ -49,12 +53,18 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.RoundRect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.drawscope.clipPath
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.PlatformTextStyle
@@ -68,6 +78,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.rc.android.model.FeedbackPrefs
 import com.rc.android.model.HapticLevel
+import java.util.Locale
+import kotlin.math.abs
+import kotlin.math.roundToInt
 
 private val COL_RIPPLE_W = 46.dp
 private val COL_HOLD_W = 54.dp
@@ -525,48 +538,202 @@ internal fun L2ActionRow(
 
 // ───────── Touch Feedback Matrix (SLIM-G6-A r-58-42) ─────────
 
-private val SCROLL_SPEED_TIERS = listOf(
-    40 to "0.4x",
-    70 to "0.7x",
-    100 to "1.0x",
-    140 to "1.4x",
-    200 to "2.0x",
-)
+private const val MULTIPLIER_MIN_PCT = 50
+private const val MULTIPLIER_MAX_PCT = 500
+private const val MULTIPLIER_STEP_PCT = 10
 
-private val TRACKPAD_SENSITIVITY_TIERS = listOf(
-    50 to "0.5x",
-    75 to "0.75x",
-    100 to "1.0x",
-    150 to "1.5x",
-    200 to "2.0x",
-)
+private fun formatMultiplierPct(pct: Int): String =
+    if (pct % 10 == 0) String.format(Locale.US, "%.1fx", pct / 100f)
+    else String.format(Locale.US, "%.2fx", pct / 100f)
+
+private fun fractionToMultiplierPct(fraction: Float): Int {
+    val raw = MULTIPLIER_MIN_PCT + fraction.coerceIn(0f, 1f) * (MULTIPLIER_MAX_PCT - MULTIPLIER_MIN_PCT)
+    val snapped = ((raw / MULTIPLIER_STEP_PCT).roundToInt() * MULTIPLIER_STEP_PCT)
+    return snapped.coerceIn(MULTIPLIER_MIN_PCT, MULTIPLIER_MAX_PCT)
+}
+
+private fun multiplierPctToFraction(pct: Int): Float =
+    ((pct - MULTIPLIER_MIN_PCT).toFloat() / (MULTIPLIER_MAX_PCT - MULTIPLIER_MIN_PCT).toFloat()).coerceIn(0f, 1f)
 
 @Composable
-private fun FeedbackSpeedRow(
+private fun FeedbackMultiplierBar(
     title: String,
-    tiers: List<Pair<Int, String>>,
-    selected: Int,
+    pct: Int,
     onSelect: (Int) -> Unit,
 ) {
-    Column(
-        modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
-        verticalArrangement = Arrangement.spacedBy(6.dp),
+    val context = LocalContext.current
+    val currentFeedbackPrefs by rememberUpdatedState(LocalFeedbackPrefs.current)
+    val currentOnSelect by rememberUpdatedState(onSelect)
+
+    var dragging by remember { mutableStateOf(false) }
+    var dragFraction by remember { mutableFloatStateOf(multiplierPctToFraction(pct)) }
+
+    val shownPct = if (dragging) fractionToMultiplierPct(dragFraction) else pct.coerceIn(MULTIPLIER_MIN_PCT, MULTIPLIER_MAX_PCT)
+    val targetFraction = multiplierPctToFraction(pct)
+    val animatedFraction by animateFloatAsState(
+        targetValue = targetFraction,
+        animationSpec = spring(dampingRatio = 0.85f, stiffness = 500f),
+        label = "multiplierBarFrac",
+    )
+    val effectiveFraction = if (dragging) dragFraction.coerceIn(0f, 1f) else animatedFraction.coerceIn(0f, 1f)
+    val dragScaleX by animateFloatAsState(
+        targetValue = if (dragging) 1.01f else 1f,
+        animationSpec = spring(dampingRatio = 0.8f, stiffness = 500f),
+        label = "multiplierBarScaleX",
+    )
+    val dragScaleY by animateFloatAsState(
+        targetValue = if (dragging) 1.07f else 1f,
+        animationSpec = spring(dampingRatio = 0.8f, stiffness = 500f),
+        label = "multiplierBarScaleY",
+    )
+    val valueText = formatMultiplierPct(shownPct)
+
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 4.dp)
+            .height(34.dp)
+            .graphicsLayer {
+                scaleX = dragScaleX
+                scaleY = dragScaleY
+            }
+            .clip(CircleShape)
+            .background(Color(0x5C000000))
+            .border(0.5.dp, Color(0x21FFFFFF), CircleShape)
+            .pointerInput(Unit) {
+                fun xToFraction(xPx: Float): Float {
+                    val w = size.width.toFloat().coerceAtLeast(1f)
+                    return (xPx / w).coerceIn(0f, 1f)
+                }
+
+                val touchSlop = viewConfiguration.touchSlop
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = true)
+                    var claimed = false
+                    var lastFrac = xToFraction(down.position.x)
+                    var lastPct = fractionToMultiplierPct(lastFrac)
+
+                    while (true) {
+                        val event = awaitPointerEvent()
+                        val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                        if (change.isConsumed) return@awaitEachGesture
+                        if (!change.pressed) {
+                            change.consume()
+                            lastFrac = xToFraction(change.position.x)
+                            val tappedPct = fractionToMultiplierPct(lastFrac)
+                            playTouchHaptic(context, currentFeedbackPrefs.uiHaptic)
+                            currentOnSelect(tappedPct)
+                            return@awaitEachGesture
+                        }
+                        val delta = change.position - down.position
+                        val absX = abs(delta.x)
+                        val absY = abs(delta.y)
+                        if (absX >= touchSlop || absY >= touchSlop) {
+                            if (absX > absY * 1.15f) {
+                                claimed = true
+                                change.consume()
+                                dragging = true
+                                lastFrac = xToFraction(change.position.x)
+                                dragFraction = lastFrac
+                                lastPct = fractionToMultiplierPct(lastFrac)
+                                playTouchHaptic(context, currentFeedbackPrefs.uiHaptic)
+                                break
+                            } else {
+                                return@awaitEachGesture
+                            }
+                        }
+                    }
+
+                    if (!claimed) return@awaitEachGesture
+                    try {
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val change = event.changes.firstOrNull { it.id == down.id }
+                                ?: event.changes.firstOrNull()
+                                ?: break
+                            if (!change.pressed) {
+                                change.consume()
+                                break
+                            }
+                            if (change.positionChange() != Offset.Zero) {
+                                change.consume()
+                                lastFrac = xToFraction(change.position.x)
+                                dragFraction = lastFrac
+                                val nextPct = fractionToMultiplierPct(lastFrac)
+                                if (nextPct != lastPct) {
+                                    lastPct = nextPct
+                                    playTouchHaptic(context, currentFeedbackPrefs.uiHaptic)
+                                }
+                            }
+                        }
+                    } finally {
+                        dragging = false
+                        currentOnSelect(lastPct)
+                    }
+                }
+            },
+        contentAlignment = Alignment.CenterStart,
     ) {
-        Text(
-            text = title,
-            color = L2Text1,
-            fontSize = 12.sp,
-            fontWeight = FontWeight.Medium,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
-        P2SegmentedBar(
-            options = tiers,
-            selectedValue = selected,
-            onSelect = onSelect,
-            compactText = true,
-            modifier = Modifier.fillMaxWidth().height(28.dp),
-        )
+        val contentRow: @Composable (Color, Color) -> Unit = { labelInk, valInk ->
+            Row(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(horizontal = 13.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = title,
+                    color = labelInk,
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    letterSpacing = (-0.1).sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                Text(
+                    text = valueText,
+                    color = valInk,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    style = L2TnumTextStyle,
+                    maxLines = 1,
+                )
+            }
+        }
+
+        contentRow(Color(0xE6FFFFFF), Color(0xE6FFFFFF))
+
+        if (effectiveFraction > 0.001f) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .drawWithContent {
+                        val fillW = (size.width * effectiveFraction).coerceIn(0f, size.width)
+                        if (fillW > 0.5f) {
+                            val r = (size.height / 2f).coerceAtMost(fillW / 2f)
+                            val pillPath = Path().apply {
+                                addRoundRect(
+                                    RoundRect(
+                                        left = 0f,
+                                        top = 0f,
+                                        right = fillW,
+                                        bottom = size.height,
+                                        cornerRadius = CornerRadius(r, r),
+                                    ),
+                                )
+                            }
+                            clipPath(pillPath) {
+                                this@drawWithContent.drawContent()
+                            }
+                        }
+                    }
+                    .background(Color.White),
+            ) {
+                contentRow(L2InkDark, L2InkDark)
+            }
+        }
     }
 }
 
@@ -643,13 +810,15 @@ internal fun FeedbackMatrix(
                         style = L2TightTextStyle,
                         modifier = Modifier.padding(bottom = 2.dp),
                     )
-                    FeedbackSpeedRow(
-                        MobileUiStrings.feedbackFbScrollSpeedTitle(zh), SCROLL_SPEED_TIERS,
-                        scrollSpeedPct, onSetScrollSpeedPct,
+                    FeedbackMultiplierBar(
+                        MobileUiStrings.feedbackFbScrollSpeedTitle(zh),
+                        scrollSpeedPct,
+                        onSetScrollSpeedPct,
                     )
-                    FeedbackSpeedRow(
-                        MobileUiStrings.feedbackFbTrackpadSensitivityTitle(zh), TRACKPAD_SENSITIVITY_TIERS,
-                        trackpadSensitivityPct, onSetTrackpadSensitivityPct,
+                    FeedbackMultiplierBar(
+                        MobileUiStrings.feedbackFbTrackpadSensitivityTitle(zh),
+                        trackpadSensitivityPct,
+                        onSetTrackpadSensitivityPct,
                     )
                     MatrixDivider(Color(0x17FFFFFF), 0.dp)
                     FeedbackWheelToggles(

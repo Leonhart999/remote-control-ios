@@ -160,3 +160,139 @@ struct SessionVolumeSlider: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
+
+struct MultiplierCapsuleSlider: View {
+    let title: String
+    let pct: Int
+    var minPct: Int = 50
+    var maxPct: Int = 500
+    var step: Int = 10
+    var height: CGFloat = 34
+    var hapticLevel: HapticLevel = .light
+    let onCommit: (Int) -> Void
+
+    @State private var dragFraction: CGFloat?
+    @State private var isDragging = false
+    @State private var lastSnappedPct: Int?
+
+    private var shownPct: Int {
+        if let dragFraction {
+            return snappedPct(for: dragFraction)
+        }
+        return min(max(pct, minPct), maxPct)
+    }
+
+    private var fraction: CGFloat {
+        if let dragFraction {
+            return min(max(dragFraction, 0), 1)
+        }
+        let span = CGFloat(max(maxPct - minPct, 1))
+        return min(max(CGFloat(pct - minPct) / span, 0), 1)
+    }
+
+    private var valueText: String {
+        if shownPct % 10 == 0 {
+            return String(format: "%.1fx", Double(shownPct) / 100.0)
+        }
+        return String(format: "%.2fx", Double(shownPct) / 100.0)
+    }
+
+    private func snappedPct(for frac: CGFloat) -> Int {
+        let clamped = min(max(frac, 0), 1)
+        let raw = Double(minPct) + Double(clamped) * Double(maxPct - minPct)
+        let snapped = Int((raw / Double(step)).rounded()) * step
+        return min(max(snapped, minPct), maxPct)
+    }
+
+    var body: some View {
+        GeometryReader { geo in
+            let width = max(geo.size.width, 1)
+            let fillWidth = width * fraction
+
+            ZStack(alignment: .leading) {
+                Capsule()
+                    .fill(Theme.ControlCenter.trackFill)
+                    .overlay {
+                        Capsule()
+                            .strokeBorder(
+                                Color.white.opacity(isDragging ? 0.22 : 0.13),
+                                lineWidth: 0.5
+                            )
+                    }
+
+                rowContent(foreground: Theme.ControlCenter.textPrimary.opacity(0.92))
+
+                rowContent(foreground: Theme.ControlCenter.inkDark)
+                    .background(Theme.ControlCenter.activeFill)
+                    .mask(alignment: .leading) {
+                        Capsule()
+                            .frame(width: fillWidth, height: height)
+                    }
+                    .opacity(fillWidth > 0.5 ? 1 : 0)
+                    .animation(isDragging ? nil : Theme.Motion.quick, value: fillWidth)
+                    .allowsHitTesting(false)
+            }
+            .clipShape(Capsule())
+            .scaleEffect(x: isDragging ? 1.01 : 1.0, y: isDragging ? 1.07 : 1.0)
+            .animation(Theme.Motion.quick, value: isDragging)
+            .contentShape(Capsule())
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { value in
+                        let frac = min(max(value.location.x / width, 0), 1)
+                        if !isDragging {
+                            isDragging = true
+                            playFeedbackHaptic(level: hapticLevel, style: .light)
+                        }
+                        dragFraction = frac
+                        let next = snappedPct(for: frac)
+                        if lastSnappedPct != next {
+                            lastSnappedPct = next
+                            playFeedbackHaptic(level: hapticLevel, style: .light)
+                        }
+                    }
+                    .onEnded { value in
+                        let frac = min(max(value.location.x / width, 0), 1)
+                        let finalPct = snappedPct(for: frac)
+                        dragFraction = nil
+                        isDragging = false
+                        lastSnappedPct = nil
+                        onCommit(finalPct)
+                    }
+            )
+        }
+        .frame(height: height)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Text(title))
+        .accessibilityValue(Text(valueText))
+        .accessibilityAdjustableAction { direction in
+            switch direction {
+            case .increment:
+                onCommit(min(maxPct, shownPct + step))
+            case .decrement:
+                onCommit(max(minPct, shownPct - step))
+            @unknown default:
+                return
+            }
+        }
+    }
+
+    private func rowContent(foreground: Color) -> some View {
+        HStack(spacing: 8) {
+            Text(title)
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(foreground)
+                .lineLimit(1)
+
+            Spacer(minLength: 6)
+
+            Text(valueText)
+                .font(.system(size: 11, weight: .semibold))
+                .monospacedDigit()
+                .foregroundStyle(foreground)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 13)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}

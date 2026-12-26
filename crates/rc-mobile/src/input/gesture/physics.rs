@@ -78,21 +78,13 @@ impl View {
     pub(super) fn norm(self, p: Point) -> Point {
         self.raw_norm(p).unit()
     }
-    pub(super) fn track(self, d: Point, ms: u64, cursor_scale: f32) -> Point {
-        let speed = d.len() / (ms.max(1) as f32);
-        let gain = if speed < 0.16 {
-            0.45 + speed * (0.35 / 0.16)
-        } else if speed < 0.55 {
-            0.80 + (speed - 0.16) * (0.65 / 0.39)
-        } else {
-            (1.45 + (speed - 0.55) * 1.15).min(2.45)
-        };
-        let step = 1.15 * gain * cursor_scale;
+    pub(super) fn track(self, d: Point, cursor_scale: f32) -> Point {
+        let step = 1.15 * cursor_scale;
         (self.cursor + Point::new(d.x / self.video.x, d.y / self.video.y) * (step / self.zoom))
             .unit()
     }
-    pub(super) fn move_trackpad(self, d: Point, ms: u64, cursor_scale: f32, emit: &mut Emit<'_>) {
-        let at = self.track(d, ms, cursor_scale);
+    pub(super) fn move_trackpad(self, d: Point, cursor_scale: f32, emit: &mut Emit<'_>) {
+        let at = self.track(d, cursor_scale);
         if self.zoom > 1.02 {
             let pos = self.size * 0.5
                 + self.pan

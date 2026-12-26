@@ -290,30 +290,20 @@ fn trackpad_long_stationary_rest_over_260ms_does_not_click_or_right_click() {
     assert!(h.a.is_empty());
 }
 #[test]
-fn trackpad_sensitivity_scales_post_gain_without_hover_slowdown() {
+fn trackpad_movement_is_linear_across_distances_hover_and_zoom() {
     let v = view();
-    let gain = |spd: f32, hover, scale| {
+    let gain = |dx: f32, hover, scale| {
         let view = View {
-            video: pt(2000., 1500.), // Keep post-gain travel inside the canvas at 250%.
+            video: pt(2000., 1500.), // Keep travel inside the canvas at 250%.
             precision_hover: hover,
             ..v
         };
-        (view.track(pt(spd * 100., 0.), 100, scale).x - view.cursor.x) * view.video.x / (spd * 100. * 1.15)
+        (view.track(pt(dx, 0.), scale).x - view.cursor.x) * view.video.x / (dx * 1.15)
     };
-    for (speed, expected) in [(0.08, 0.625), (0.16, 0.80), (0.55, 1.45), (2., 2.45)] {
-        // Avoid normalized cursor saturation while probing the top of the curve.
-        let view = View {
-            video: pt(2000., 1500.),
-            ..v
-        };
-        let dx = speed * 100.;
-        let measured = (view.track(pt(dx, 0.), 100, 1.).x - view.cursor.x) * 2000. / (dx * 1.15);
-        assert!((measured - expected).abs() < 0.0001);
-    }
-    for speed in [0.08, 0.16, 0.28, 0.55] {
+    for dx in [8., 16., 55., 200.] {
         for scale in [0.25, 1., 2.5] {
-            assert_eq!(gain(speed, true, scale), gain(speed, false, scale));
-            assert!((gain(speed, true, scale) / gain(speed, false, 1.) - scale).abs() < 0.0001);
+            assert_eq!(gain(dx, true, scale), gain(dx, false, scale));
+            assert!((gain(dx, false, scale) - scale).abs() < 0.0001);
         }
     }
     assert_eq!(
@@ -321,12 +311,12 @@ fn trackpad_sensitivity_scales_post_gain_without_hover_slowdown() {
             cursor: pt(0.99, 0.01),
             ..v
         }
-        .track(pt(200., -200.), 1, 1.),
+        .track(pt(200., -200.), 1.),
         pt(1., 0.)
     );
     let z = View { zoom: 2., ..v };
     assert!(
-        ((z.track(pt(10., 0.), 16, 1.).x - 0.5) * 2. - (v.track(pt(10., 0.), 16, 1.).x - 0.5)).abs()
+        ((z.track(pt(10., 0.), 1.).x - 0.5) * 2. - (v.track(pt(10., 0.), 1.).x - 0.5)).abs()
             < 0.00001
     );
 }

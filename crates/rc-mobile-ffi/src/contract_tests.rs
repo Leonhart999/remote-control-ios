@@ -1291,7 +1291,7 @@ fn wave4_c_dispatch_and_patch_contract() {
     with_runtime(|rt| rt.callback.core.lock().unwrap().surface =
         Some(surface::Surface::new(serde_json::from_value(cfg).unwrap()).unwrap())).unwrap();
     let mut shifts = Vec::new();
-    for (i, (value, expected)) in [(0,25), (100,100), (300,250)].into_iter().enumerate() {
+    for (i, (value, expected)) in [(0,50), (100,100), (600,500)].into_iter().enumerate() {
         assert_eq!(call(json!({"op":"set_mobile_pref","setting":{"trackpad_sensitivity_pct":value}})), json!({"ok":true}));
         let prefs = call(json!({"op":"get_mobile_prefs"}));
         assert_eq!(prefs["prefs"]["trackpad_sensitivity_pct"], expected);
@@ -1309,10 +1309,10 @@ fn wave4_c_dispatch_and_patch_contract() {
         }).unwrap());
     }
     assert!(shifts[1] > 0.);
-    assert!((shifts[0] / shifts[1] - 0.25).abs() < 1e-5);
-    assert!((shifts[2] / shifts[1] - 2.5).abs() < 1e-5);
+    assert!((shifts[0] / shifts[1] - 0.5).abs() < 1e-5);
+    assert!((shifts[2] / shifts[1] - 5.0).abs() < 1e-5);
     with_runtime(|rt| rt.callback.core.lock().unwrap().surface = None).unwrap();
-    prefs["prefs"]["trackpad_sensitivity_pct"] = json!(250); // Expected persisted snapshot after restart.
+    prefs["prefs"]["trackpad_sensitivity_pct"] = json!(500); // Expected persisted snapshot after restart.
     let offline = |action: Value| call(json!({"op":"vkbm_edit","token":0,"action":action}));
     assert_eq!(offline(json!({"kind":"open","controls":[]}))["ok"], true);
     let draft = offline(json!({"kind":"add","control":"wheel"}));
