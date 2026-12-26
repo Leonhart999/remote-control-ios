@@ -60,7 +60,7 @@ pub struct Sound {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Cause { Permission, Stopped, Topology, Other }
+pub(crate) enum Cause { Permission, UserStopped, StreamLost, Topology, Other }
 
 #[derive(Clone, Debug)]
 enum Failure {
@@ -78,7 +78,7 @@ impl Failure {
         use objc2_screen_capture_kit::SCStreamErrorCode as Code;
         let (domain, code) = match self {
             Self::PreflightDenied => return Cause::Permission,
-            Self::StreamStopped => return Cause::Stopped,
+            Self::StreamStopped => return Cause::StreamLost,
             Self::Sck { domain, code, .. } => (domain, *code),
         };
         if domain != &unsafe { objc2_screen_capture_kit::SCStreamErrorDomain }.to_string() {
@@ -86,7 +86,8 @@ impl Failure {
         }
         match Code(code) {
             Code::UserDeclined | Code::MissingEntitlements => Cause::Permission,
-            Code::UserStopped | Code::SystemStoppedStream => Cause::Stopped,
+            Code::UserStopped => Cause::UserStopped,
+            Code::SystemStoppedStream => Cause::StreamLost,
             Code::NoDisplayList | Code::NoCaptureSource => Cause::Topology,
             _ => Cause::Other,
         }
@@ -137,18 +138,24 @@ fn receive<T>(rx: std::sync::mpsc::Receiver<T>, pipe: Option<&PipeShared>, until
     }
 }
 
+#[cfg(test)]
+pub(crate) fn test_stream_error(code: isize) -> anyhow::Error {
+    let domain = unsafe { objc2_screen_capture_kit::SCStreamErrorDomain }.to_string();
+    Failure::Sck { stage: "test", domain, code }.into()
+}
+
 #[test]
 fn domain_and_code_not_localized_descriptions_classify_capture_errors() {
-    let domain = unsafe { objc2_screen_capture_kit::SCStreamErrorDomain }.to_string();
-    let err = |code| Failure::Sck { stage: "test", domain: domain.clone(), code };
-    for code in [-3801, -3803] { assert_eq!(err(code).cause(), Cause::Permission); }
-    for code in [-3817, -3821] { assert_eq!(err(code).cause(), Cause::Stopped); }
+    let classify = |code| cause(&test_stream_error(code));
+    for code in [-3801, -3803] { assert_eq!(classify(code), Cause::Permission); }
+    assert_eq!(classify(-3817), Cause::UserStopped);
+    assert_eq!(classify(-3821), Cause::StreamLost);
     for code in [-3814, -3815] {
-        assert_eq!(err(code).cause(), Cause::Topology);
+        assert_eq!(classify(code), Cause::Topology);
         assert_eq!(Failure::Sck { stage: "test", domain: "Other".into(), code }.cause(), Cause::Other);
     }
-    assert_eq!(err(-3811).cause(), Cause::Other);
-    assert_eq!(Failure::StreamStopped.cause(), Cause::Stopped);
+    assert_eq!(classify(-3811), Cause::Other);
+    assert_eq!(Failure::StreamStopped.cause(), Cause::StreamLost);
     assert_eq!(Failure::PreflightDenied.cause(), Cause::Permission);
     assert_eq!(time_left(None, Instant::now()), Duration::ZERO);
 }
@@ -760,10 +767,13 @@ impl Capture {
         self.shared.stopped.load(Ordering::SeqCst)
     }
 
+    pub(crate) fn stop_error(&self) -> Option<anyhow::Error> {
+        self.shared.error.lock().unwrap().clone().map(Into::into)
+    }
+
     pub(crate) fn check_running(&self) -> Result<()> {
         if self.stopped() {
-            if let Some(e) = self.shared.error.lock().unwrap().clone() { return Err(e.into()); }
-            return Err(Failure::StreamStopped.into());
+            return Err(self.stop_error().unwrap_or_else(|| Failure::StreamStopped.into()));
         }
         Ok(())
     }

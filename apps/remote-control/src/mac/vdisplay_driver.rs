@@ -39,6 +39,14 @@ use crate::{
 pub(crate) const RC_VIRTUAL_VENDOR_ID: u32 = 0x5243; // "RC"
 pub(crate) const RC_VIRTUAL_PRODUCT_ID: u32 = 0x5644; // "VD"
 
+/// Recognize an RC display even after its handle leaves the live roster.
+pub(crate) fn is_rc_display(id: CGDirectDisplayID) -> bool {
+    unsafe {
+        macsys::CGDisplayVendorNumber(id) == RC_VIRTUAL_VENDOR_ID
+            && macsys::CGDisplayModelNumber(id) == RC_VIRTUAL_PRODUCT_ID
+    }
+}
+
 const ATTACH_TIMEOUT: Duration = Duration::from_secs(2);
 const POLL_INTERVAL: Duration = Duration::from_millis(25);
 

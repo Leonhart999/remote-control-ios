@@ -689,17 +689,10 @@ impl VirtualDisplayManager {
         let Ok(active) = macsys::try_active_displays() else {
             return true;
         };
-        let virtual_ids: Vec<u32> = self
-            .inner
-            .state
-            .lock()
-            .unwrap()
-            .displays
-            .iter()
-            .filter(|d| !d.handle.is_terminated())
-            .map(|d| d.info.target_id)
-            .collect();
-        active.into_iter().any(|id| !virtual_ids.contains(&id))
+        let managed = self.list();
+        active.into_iter().any(|id| {
+            !managed.iter().any(|d| d.target_id == id) && !vdisplay_driver::is_rc_display(id)
+        })
     }
 
     /// Restores saved persistent virtual displays from `vdisplays.txt` in a background thread.
@@ -1764,6 +1757,7 @@ mod tests {
         }
         let _cleanup = Cleanup(&mgr, tmp);
 
+        assert!(vdisplay_driver::is_rc_display(display_id));
         // Verify it is present in CGGetActiveDisplayList with expected dimensions.
         let active = macsys::try_active_displays().expect("try_active_displays");
         assert!(
@@ -1788,6 +1782,17 @@ mod tests {
         assert_eq!(found.kind, crate::proto::VDISP_KIND_TEMP);
         assert_eq!(found.name, display_id.to_string());
         assert_eq!((found.width, found.height), (1920, 1080));
+        crate::monitors::set_wanted_id(&sel, Some(info.id.clone()), false);
+        let source = crate::monitors::open(&sel, |_| Ok(())).unwrap();
+        assert!(!source.display_removed());
+
+        // Hold the handle outside the roster to reproduce delayed CG removal
+        // deterministically, even when WindowServer normally removes it at once.
+        let detached = mgr.inner.state.lock().unwrap().displays.pop().unwrap();
+        assert!(source.display_removed());
+        let remaining = crate::monitors::enumerate_with(Some(&mgr)).unwrap();
+        assert!(!remaining.iter().any(|m| m.name == found.name));
+        mgr.inner.state.lock().unwrap().displays.push(detached);
 
         // Close it and verify it disappears from CGGetActiveDisplayList.
         let closed = mgr

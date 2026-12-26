@@ -100,27 +100,15 @@ impl Selection {
         s.list.get(s.current).map(|m| m.id.clone())
     }
 
-    pub(crate) fn is_selected(&self, id: &str) -> bool {
-        let s = self.0.lock().unwrap();
-        s.wanted_id.as_deref() == Some(id)
-            || s.list.get(s.current).is_some_and(|m| m.id == id)
-    }
-
-    pub fn clear_selected_if_unpinned(&self, id: &str) -> bool {
+    /// Keep the identity until select_source sees the new roster. A later
+    /// selection takes precedence over the last frame's (now stale) current.
+    pub(crate) fn virtual_display_closed(&self, id: &str) -> bool {
         let mut s = self.0.lock().unwrap();
-        if s.pinned || s.detached {
-            return false;
-        }
-        let selected = s.wanted_id.as_deref() == Some(id)
-            || s.list.get(s.current).is_some_and(|m| m.id == id);
-        if !selected {
+        if s.pinned || s.detached || !s.wanted_id.as_deref().is_some_and(|w| w.eq_ignore_ascii_case(id)) {
             return false;
         }
         s.cancel_submission();
-        s.preferred_id = None;
-        s.wanted_id = None;
-        s.wanted_name = None;
-        s.wanted_virtual = false;
+        s.wanted_virtual = true;
         s.switch = true;
         s.ready = None;
         s.revision = s.revision.wrapping_add(1);
@@ -193,7 +181,7 @@ pub(crate) fn observe_now(sel: &Selection) -> Vec<MonitorDesc> {
 /// Ok([]) means no attached display; DisplayPending and query failures remain
 /// distinct. No second sample or cached flag is needed for this decision.
 pub(crate) fn observe_preflight() -> Result<Vec<MonitorDesc>> {
-    enumerate()
+    enumerate_with(None)
 }
 
 /// Standalone live probe. Unlike the wake heuristic, an empty desktop is not pending.
@@ -351,7 +339,7 @@ fn none_awake(ids: Result<Vec<CGDirectDisplayID>>, sleeping: impl FnMut(CGDirect
 /// For preflight, no active displays alone does not mean they are asleep.
 /// Only a confirmed, nonempty set of sleeping displays warrants that hint.
 pub fn all_displays_asleep() -> bool {
-    sleeping_snapshot(macsys::try_active_displays(), online_displays, asleep)
+    sleeping_snapshot(macsys::try_active_displays(), macsys::try_online_displays, asleep)
 }
 
 fn sleeping_snapshot(active: Result<Vec<CGDirectDisplayID>>, online: impl FnOnce() -> Result<Vec<CGDirectDisplayID>>,
@@ -363,33 +351,19 @@ fn sleeping_snapshot(active: Result<Vec<CGDirectDisplayID>>, online: impl FnOnce
     ids.as_ref().is_ok_and(|ids| !ids.is_empty()) && none_awake(ids, sleeping)
 }
 
-// A sleeping output may be online but absent from the active list. Never
-// select a capture source from this second list.
-fn online_displays() -> Result<Vec<CGDirectDisplayID>> {
-    #[link(name = "CoreGraphics", kind = "framework")]
-    unsafe extern "C" {
-        fn CGGetOnlineDisplayList(max: u32, displays: *mut CGDirectDisplayID, count: *mut u32) -> i32;
-    }
-    let mut ids = [0; 64];
-    let mut count = 0;
-    let status = unsafe { CGGetOnlineDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut count) };
-    anyhow::ensure!(status == 0, "CGGetOnlineDisplayList failed ({status})");
-    anyhow::ensure!((count as usize) < ids.len(), "incomplete online display list");
-    let ids = &ids[..count as usize];
-    anyhow::ensure!(ids.iter().enumerate().all(|(i, &id)| id != 0 && !ids[..i].contains(&id)),
-        "invalid online display list");
-    Ok(ids.to_vec())
-}
-
-fn enumerate() -> Result<Vec<MonitorDesc>> {
-    enumerate_with(None)
-}
-
-fn enumerate_with(vdisp: Option<&VirtualDisplayManager>) -> Result<Vec<MonitorDesc>> {
-    let vdisplays = vdisp.map(|m| m.list()).unwrap_or_default();
+pub(crate) fn enumerate_with(vdisp: Option<&VirtualDisplayManager>) -> Result<Vec<MonitorDesc>> {
+    let mut active = macsys::try_active_displays().context(DisplayQueryFailed)?;
+    let vdisplays = vdisp.map(VirtualDisplayManager::list).unwrap_or_default();
+    // CoreGraphics can still list a released CGVirtualDisplay. Only the
+    // manager can tell which of our displays still have a live handle.
+    let visible = |id: &CGDirectDisplayID| {
+        vdisp.is_none() || vdisplays.iter().any(|vd| vd.target_id == *id)
+            || !crate::vdisplay_driver::is_rc_display(*id)
+    };
+    active.retain(visible);
     enumerate_snapshot_with(
-        macsys::try_active_displays(),
-        || online_displays().map(|ids| !ids.is_empty()),
+        Ok(active),
+        || macsys::try_online_displays().map(|ids| ids.iter().any(visible)),
         asleep,
         describe,
         &vdisplays,
@@ -475,7 +449,8 @@ fn choose(list: &[MonitorDesc], wanted: Option<&str>, source: Option<&str>) -> O
             return false;
         }
         let id = m.id.rsplit_once("-cg-").map_or(m.id.as_str(), |(id, _)| id);
-        m.id == wanted || m.name == wanted || ((source.is_some() || tag.is_some()) && id == base)
+        m.id.eq_ignore_ascii_case(wanted) || m.name == wanted
+            || ((source.is_some() || tag.is_some()) && id.eq_ignore_ascii_case(base))
     });
     let (i, _) = matches.next()?;
     matches.next().is_none().then_some(i)
@@ -548,7 +523,9 @@ impl State {
                     "virtual display {} is gone; falling back to available display",
                     self.wanted_id.as_deref().unwrap_or("")
                 );
-                choose(list, None, None).ok_or(NoDisplay)?
+                list.iter().enumerate()
+                    .min_by_key(|(_, m)| (m.is_virtual, !m.primary))
+                    .map(|(i, _)| i).ok_or(NoDisplay)?
             }
             None => return Err(DisplayUnavailable.into()),
         };
@@ -601,6 +578,16 @@ impl Source {
 
     pub fn display_config_dirty(&self) -> bool {
         macsys::display_config_gen() != self.display_gen
+    }
+
+    /// A change to an unrelated display must not restart a stopped stream.
+    pub(crate) fn display_removed(&self) -> bool {
+        if self.list[self.current].is_virtual && let Some(mgr) = &self.vdisp
+            && !mgr.list().iter().any(|d| d.target_id == self.display)
+        {
+            return true;
+        }
+        macsys::try_active_displays().is_ok_and(|ids| !ids.contains(&self.display))
     }
 
     pub fn should_reopen(&mut self, first: bool) -> Result<bool> {
@@ -1153,7 +1140,26 @@ mod tests {
     }
 
     #[test]
-    fn clear_selected_if_unpinned_respects_pinned_and_detached_state() {
+    fn only_virtual_display_loss_prefers_physical_over_the_system_primary() {
+        let mut primary = monitor("vd-main", "100");
+        primary.is_virtual = true;
+        primary.primary = true;
+        let remaining = [primary, monitor("mac-builtin", "200")];
+        assert_eq!(State::default().select_source(&remaining).unwrap(), (0, false));
+        assert_eq!(choose(&remaining, Some("VD-MAIN"), None), Some(0));
+
+        let sel = Selection::default();
+        set_wanted_id(&sel, Some("VD-GONE".into()), true);
+        assert!(sel.virtual_display_closed("vd-gone"));
+        let mut state = sel.0.lock().unwrap();
+        assert!(state.switch);
+        assert_eq!(state.select_source(&remaining).unwrap(), (1, false));
+        assert_eq!(state.wanted_id.as_deref(), Some("mac-builtin"));
+        assert!(!state.wanted_virtual);
+    }
+
+    #[test]
+    fn close_notification_respects_pins_and_newer_selections() {
         let mut phys = monitor("mac-builtin-1", "100");
         phys.primary = true;
         let mut virt = monitor("vd-1", "200");
@@ -1161,31 +1167,10 @@ mod tests {
         virt.slot = 1;
         let both = vec![phys, virt];
 
-        // Non-pinned, non-detached session selecting vd-1 clears wanted_id and allows fallback.
-        let sel = Selection::default();
-        assert!(!sel.is_pinned());
-        assert!(!sel.is_detached());
-        set_wanted_id(&sel, Some("vd-1".into()), false);
-        let rev_before = sel.0.lock().unwrap().revision;
-        assert!(!sel.clear_selected_if_unpinned("vd-other"));
-        assert!(sel.clear_selected_if_unpinned("vd-1"));
-        {
-            let s = sel.0.lock().unwrap();
-            assert_eq!(s.wanted_id, None);
-            assert_eq!(s.wanted_name, None);
-            assert!(!s.wanted_virtual);
-            assert!(s.switch);
-            assert_eq!(s.revision, rev_before.wrapping_add(1));
-        }
-
-        // Detached session refuses to clear wanted_id.
         let detached = Selection::detached("vd-1".into());
-        assert!(detached.is_detached());
-        assert!(detached.is_pinned());
-        assert!(!detached.clear_selected_if_unpinned("vd-1"));
+        assert!(!detached.virtual_display_closed("vd-1"));
         assert_eq!(detached.0.lock().unwrap().wanted_id.as_deref(), Some("vd-1"));
 
-        // Privacy-pinned session refuses to clear wanted_id until restored.
         let sh = crate::pipeline::PipeShared::default();
         let rect = Rect { right: 800, bottom: 600, ..Default::default() };
         let source = Source { display: 200, rect, list: both, current: 1, revision: 0, vdisp: None, display_gen: 0 };
@@ -1193,13 +1178,14 @@ mod tests {
         assert!(sh.monitors.pin_for_privacy(0));
         assert!(sh.monitors.is_pinned());
         assert!(!sh.monitors.is_detached());
-        assert!(!sh.monitors.clear_selected_if_unpinned("vd-1"));
+        assert!(!sh.monitors.virtual_display_closed("vd-1"));
         assert_eq!(sh.monitors.0.lock().unwrap().wanted_id.as_deref(), Some("vd-1"));
 
         sh.monitors.restore_privacy(|| Ok(())).unwrap();
         assert!(!sh.monitors.is_pinned());
-        assert!(sh.monitors.clear_selected_if_unpinned("vd-1"));
-        assert_eq!(sh.monitors.0.lock().unwrap().wanted_id, None);
+        assert!(select(&sh.monitors, 0, &sh.output).unwrap());
+        assert!(!sh.monitors.virtual_display_closed("vd-1"));
+        assert_eq!(sh.monitors.selection_ids().1.as_deref(), Some("mac-builtin-1"));
     }
 }
 

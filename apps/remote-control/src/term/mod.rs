@@ -34,12 +34,12 @@ pub use protocol::{ALPN, DONE, END, ERROR, EXIT, OPEN, Open, ShellKind, WAITING,
 pub use cli::truncate_output;
 #[cfg(test)]
 pub use protocol::{
-    FLAG_DETACH, FLAG_ELEVATED, FLAG_SCRIPT_STDIN, Frame, decode_hex_32, glob_match,
+    FLAG_DETACH, FLAG_ELEVATED, FLAG_SCRIPT_STDIN, Frame, INPUT_END, OUTPUT, READY, decode_hex_32, glob_match,
     matches_exclude, recv_tree_limited, send_tree_filtered,
 };
 #[cfg(all(test, windows))]
 pub use protocol::{
-    EXIT_TIMEOUT, Fields, INPUT_END, OUTPUT, READY, READY_V2, SCRIPT, SCRIPT_END, STDERR,
+    EXIT_TIMEOUT, Fields, READY_V2, SCRIPT, SCRIPT_END, STDERR,
     TIMEOUT,
 };
 pub use shell::shell;
