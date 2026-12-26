@@ -60,10 +60,10 @@ pub struct Sound {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Cause { Permission, Stopped, Topology, Other }
+pub(crate) enum Cause { Permission, UserStopped, StreamLost, Topology, Other }
 
 #[derive(Clone, Debug)]
-enum Failure {
+pub(crate) enum Failure {
     Sck { stage: &'static str, domain: String, code: isize },
     PreflightDenied,
     StreamStopped,
@@ -78,7 +78,7 @@ impl Failure {
         use objc2_screen_capture_kit::SCStreamErrorCode as Code;
         let (domain, code) = match self {
             Self::PreflightDenied => return Cause::Permission,
-            Self::StreamStopped => return Cause::Stopped,
+            Self::StreamStopped => return Cause::StreamLost,
             Self::Sck { domain, code, .. } => (domain, *code),
         };
         if domain != &unsafe { objc2_screen_capture_kit::SCStreamErrorDomain }.to_string() {
@@ -86,7 +86,8 @@ impl Failure {
         }
         match Code(code) {
             Code::UserDeclined | Code::MissingEntitlements => Cause::Permission,
-            Code::UserStopped | Code::SystemStoppedStream => Cause::Stopped,
+            Code::UserStopped => Cause::UserStopped,
+            Code::SystemStoppedStream => Cause::StreamLost,
             Code::NoDisplayList | Code::NoCaptureSource => Cause::Topology,
             _ => Cause::Other,
         }
@@ -106,6 +107,10 @@ impl std::error::Error for Failure {}
 
 pub(crate) fn cause(e: &anyhow::Error) -> Cause {
     e.downcast_ref::<Failure>().map_or(Cause::Other, Failure::cause)
+}
+
+pub(crate) fn is_bare_stream_stopped(e: &anyhow::Error) -> bool {
+    matches!(e.downcast_ref::<Failure>(), Some(Failure::StreamStopped))
 }
 
 pub(crate) fn ensure_permission() -> Result<()> {
@@ -142,15 +147,50 @@ fn domain_and_code_not_localized_descriptions_classify_capture_errors() {
     let domain = unsafe { objc2_screen_capture_kit::SCStreamErrorDomain }.to_string();
     let err = |code| Failure::Sck { stage: "test", domain: domain.clone(), code };
     for code in [-3801, -3803] { assert_eq!(err(code).cause(), Cause::Permission); }
-    for code in [-3817, -3821] { assert_eq!(err(code).cause(), Cause::Stopped); }
+    assert_eq!(err(-3817).cause(), Cause::UserStopped);
+    assert_eq!(err(-3821).cause(), Cause::StreamLost);
     for code in [-3814, -3815] {
         assert_eq!(err(code).cause(), Cause::Topology);
         assert_eq!(Failure::Sck { stage: "test", domain: "Other".into(), code }.cause(), Cause::Other);
     }
     assert_eq!(err(-3811).cause(), Cause::Other);
-    assert_eq!(Failure::StreamStopped.cause(), Cause::Stopped);
+    assert_eq!(Failure::StreamStopped.cause(), Cause::StreamLost);
+    assert!(is_bare_stream_stopped(&anyhow::Error::new(Failure::StreamStopped)));
+    assert!(!is_bare_stream_stopped(&anyhow::Error::new(err(-3821))));
+    assert!(!is_bare_stream_stopped(&anyhow::Error::new(err(-3817))));
     assert_eq!(Failure::PreflightDenied.cause(), Cause::Permission);
     assert_eq!(time_left(None, Instant::now()), Duration::ZERO);
+}
+
+#[test]
+fn wait_stop_error_observes_existing_late_and_timeout_delegate_errors() {
+    let domain = unsafe { objc2_screen_capture_kit::SCStreamErrorDomain }.to_string();
+
+    // Pre-populated delegate error returns immediately.
+    let pre = Shared::default();
+    *pre.error.lock().unwrap() = Some(Failure::Sck { stage: "stream stopped", domain: domain.clone(), code: -3817 });
+    let err = pre.wait_stop_error(Duration::from_millis(50)).expect("pre-populated error");
+    assert_eq!(cause(&err), Cause::UserStopped);
+
+    // Late delegate error wakes error_cv before timeout.
+    let late = Arc::new(Shared::default());
+    let late_writer = Arc::clone(&late);
+    let writer = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(15));
+        *late_writer.error.lock().unwrap() = Some(Failure::Sck {
+            stage: "stream stopped",
+            domain,
+            code: -3817,
+        });
+        late_writer.error_cv.notify_all();
+    });
+    let err = late.wait_stop_error(Duration::from_millis(300)).expect("late delegate error");
+    writer.join().unwrap();
+    assert_eq!(cause(&err), Cause::UserStopped);
+
+    // Silent stop returns None on timeout.
+    let silent = Shared::default();
+    assert!(silent.wait_stop_error(Duration::from_millis(15)).is_none());
 }
 
 type FrameSpec = (usize, usize, u32); // width, height, pixel format
@@ -181,6 +221,7 @@ struct Shared {
     frame_waker: OnceLock<Weak<PipeShared>>,
     stopped: AtomicBool,
     error: Mutex<Option<Failure>>,
+    error_cv: Condvar,
     sound: Mutex<Option<Box<dyn FnMut(Sound) + Send>>>,
 }
 
@@ -217,6 +258,15 @@ impl Shared {
     fn expect_frames(&self, config: Config) {
         *self.frames.lock().unwrap() = Frames { expected: config.spec(), latest: None };
     }
+
+    fn wait_stop_error(&self, wait: Duration) -> Option<anyhow::Error> {
+        let guard = self.error.lock().unwrap();
+        let (guard, _) = self
+            .error_cv
+            .wait_timeout_while(guard, wait, |slot| slot.is_none())
+            .unwrap();
+        guard.clone().map(Into::into)
+    }
 }
 
 struct Ivars {
@@ -249,6 +299,7 @@ define_class!(
         fn stream_did_stop(&self, _stream: &SCStream, error: &NSError) {
             let shared = &self.ivars().shared;
             *shared.error.lock().unwrap() = Some(Failure::from_error("stream stopped", error));
+            shared.error_cv.notify_all();
             shared.stop();
         }
     }
@@ -763,6 +814,10 @@ impl Capture {
             return Err(Failure::StreamStopped.into());
         }
         Ok(())
+    }
+
+    pub(crate) fn wait_stop_error(&self, wait: Duration) -> Option<anyhow::Error> {
+        self.shared.wait_stop_error(wait)
     }
 
     /// True only when a successful update invalidated the old picture cache.

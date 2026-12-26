@@ -529,7 +529,55 @@ struct LiveDisplay {
 
 struct State {
     displays: Vec<LiveDisplay>,
+    closing_display_ids: Vec<u32>,
     config: PersistentConfig,
+}
+
+impl State {
+    fn live_infos(&self) -> Vec<VirtualDisplayInfo> {
+        let mut list: Vec<VirtualDisplayInfo> = self
+            .displays
+            .iter()
+            .filter(|d| !d.handle.is_terminated())
+            .map(|d| d.info.clone())
+            .collect();
+        list.sort_by_key(|d| d.slot);
+        list
+    }
+
+    fn excluded_display_ids(&self) -> Vec<u32> {
+        let mut ids: Vec<u32> = self
+            .displays
+            .iter()
+            .filter(|d| !d.handle.is_terminated())
+            .map(|d| d.info.target_id)
+            .collect();
+        ids.extend_from_slice(&self.closing_display_ids);
+        ids
+    }
+}
+
+struct ClosingDisplayGuard<'a> {
+    state: &'a Mutex<State>,
+    ids: &'a [u32],
+}
+
+impl Drop for ClosingDisplayGuard<'_> {
+    fn drop(&mut self) {
+        if self.ids.is_empty() {
+            return;
+        }
+        let mut st = self.state.lock().unwrap();
+        for id in self.ids {
+            if let Some(pos) = st.closing_display_ids.iter().position(|x| x == id) {
+                st.closing_display_ids.remove(pos);
+            }
+        }
+    }
+}
+
+fn has_physical_output_in(active: &[u32], excluded_ids: &[u32]) -> bool {
+    active.iter().any(|id| !excluded_ids.contains(id))
 }
 
 struct ManagerInner {
@@ -565,6 +613,7 @@ impl VirtualDisplayManager {
             op_lock: Mutex::new(()),
             state: Mutex::new(State {
                 displays: Vec::new(),
+                closing_display_ids: Vec::new(),
                 config,
             }),
             on_change: Mutex::new(on_change),
@@ -686,20 +735,11 @@ impl VirtualDisplayManager {
     }
 
     pub fn has_active_physical_output(&self) -> bool {
+        let excluded_ids = self.inner.state.lock().unwrap().excluded_display_ids();
         let Ok(active) = macsys::try_active_displays() else {
             return true;
         };
-        let virtual_ids: Vec<u32> = self
-            .inner
-            .state
-            .lock()
-            .unwrap()
-            .displays
-            .iter()
-            .filter(|d| !d.handle.is_terminated())
-            .map(|d| d.info.target_id)
-            .collect();
-        active.into_iter().any(|id| !virtual_ids.contains(&id))
+        has_physical_output_in(&active, &excluded_ids)
     }
 
     /// Restores saved persistent virtual displays from `vdisplays.txt` in a background thread.
@@ -766,19 +806,13 @@ impl VirtualDisplayManager {
         }
     }
 
+    pub fn snapshot_for_enumeration(&self) -> (Vec<VirtualDisplayInfo>, Vec<u32>) {
+        let st = self.inner.state.lock().unwrap();
+        (st.live_infos(), st.closing_display_ids.clone())
+    }
+
     pub fn list(&self) -> Vec<VirtualDisplayInfo> {
-        let mut list: Vec<VirtualDisplayInfo> = self
-            .inner
-            .state
-            .lock()
-            .unwrap()
-            .displays
-            .iter()
-            .filter(|d| !d.handle.is_terminated())
-            .map(|d| d.info.clone())
-            .collect();
-        list.sort_by_key(|d| d.slot);
-        list
+        self.inner.state.lock().unwrap().live_infos()
     }
 
     pub fn list_live(&self) -> Vec<VirtualDisplayInfo> {
@@ -1233,7 +1267,7 @@ impl VirtualDisplayManager {
     }
 
     fn close_by_id_locked(&self, id: &str) -> Result<(Option<VirtualDisplayInfo>, bool)> {
-        let removed = {
+        let (removed, display_id) = {
             let mut st = self.inner.state.lock().unwrap();
             let Some(pos) = st
                 .displays
@@ -1243,6 +1277,8 @@ impl VirtualDisplayManager {
                 return Ok((None, false));
             };
             let entry = st.displays.remove(pos);
+            let display_id = entry.handle.display_id();
+            st.closing_display_ids.push(display_id);
             if entry.info.kind == DisplayKind::Persistent {
                 if let Err(e) =
                     remove_persistent_config(&mut st.config, entry.info.slot, &self.inner.config_path)
@@ -1250,14 +1286,18 @@ impl VirtualDisplayManager {
                     log!("vdisplay: failed to remove persistent slot {} from config: {e:#}", entry.info.slot);
                 }
             }
-            entry
+            (entry, display_id)
         };
-        let display_id = removed.handle.display_id();
+        let _closing_guard = ClosingDisplayGuard {
+            state: &self.inner.state,
+            ids: std::slice::from_ref(&display_id),
+        };
         // Dropping the handle releases the CGVirtualDisplay object and destroys the display.
         drop(removed.handle);
         if !vdisplay_driver::wait_display_removed(display_id, REMOVE_WAIT_TIMEOUT) {
             log!("vdisplay: display {display_id} still listed after drop timeout");
         }
+        drop(_closing_guard);
         log!(
             "vdisplay: closed slot {} ({}) {}",
             removed.info.slot,
@@ -1433,20 +1473,26 @@ impl VirtualDisplayManager {
     /// persisted persistent-display entries are also cleared.
     pub fn close_all(&self, clear_persistent_config: bool) {
         let _op = self.inner.op_lock.lock().unwrap();
-        let items = {
+        let (items, ids) = {
             let mut st = self.inner.state.lock().unwrap();
             let items = std::mem::take(&mut st.displays);
+            let ids: Vec<u32> = items.iter().map(|d| d.handle.display_id()).collect();
+            st.closing_display_ids.extend_from_slice(&ids);
             if clear_persistent_config {
                 st.config.displays.clear();
                 let _ = st.config.save(&self.inner.config_path);
             }
-            items
+            (items, ids)
         };
-        let ids: Vec<u32> = items.iter().map(|d| d.handle.display_id()).collect();
+        let _closing_guard = ClosingDisplayGuard {
+            state: &self.inner.state,
+            ids: &ids,
+        };
         drop(items);
         for id in &ids {
             let _ = vdisplay_driver::wait_display_removed(*id, Duration::from_millis(500));
         }
+        drop(_closing_guard);
         drop(_op);
         if !ids.is_empty() {
             self.notify();
@@ -1607,6 +1653,30 @@ mod tests {
         manager.transfer_owner("missing", "new", "New Mac");
         manager.shutdown(false);
         assert!(!notified.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn closing_display_guard_tracks_and_clears_ids_on_drop() {
+        let manager = VirtualDisplayManager::new("test".into(), PathBuf::new(), None);
+        {
+            manager.inner.state.lock().unwrap().closing_display_ids.extend_from_slice(&[200, 300]);
+            let _guard = ClosingDisplayGuard {
+                state: &manager.inner.state,
+                ids: &[200, 300],
+            };
+            let (_, closing) = manager.snapshot_for_enumeration();
+            assert_eq!(closing, vec![200, 300]);
+        }
+        let (_, closing) = manager.snapshot_for_enumeration();
+        assert!(closing.is_empty());
+        manager.shutdown(false);
+    }
+
+    #[test]
+    fn has_active_physical_output_excludes_closing_virtual_displays() {
+        assert!(!has_physical_output_in(&[200, 300], &[300, 200]));
+        assert!(has_physical_output_in(&[100, 200, 300], &[300, 200]));
+        assert!(!has_physical_output_in(&[200], &[200]));
     }
 
     #[test]

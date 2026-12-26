@@ -354,8 +354,9 @@ impl Recovery {
         let reason = match (self.streamed, crate::macsck::cause(&e)) {
             (false, Cause::Permission) => "Screen recording permission denied",
             (true, Cause::Permission) => "Screen recording permission revoked",
-            (false, Cause::Stopped) => "Screen capture stopped before the first frame",
-            (true, Cause::Stopped) => "Screen capture stopped by user or system",
+            (false, Cause::UserStopped | Cause::StreamLost) => "Screen capture stopped before the first frame",
+            (true, Cause::UserStopped) => "Screen capture stopped by user",
+            (true, Cause::StreamLost) => "Screen capture stopped by system",
             (false, _) => "Video capture could not start",
             (true, _) => "Video capture interrupted",
         };
@@ -651,7 +652,7 @@ pub fn run(cfg: PipeConfig, tx: Arc<VideoTx>, sh: Arc<PipeShared>, info: Notific
         if sh.stop.load(Ordering::Relaxed) { break; }
         let Err(e) = result else { continue };
         let cause = crate::macsck::cause(&e);
-        if matches!(cause, Cause::Permission | Cause::Stopped) {
+        if matches!(cause, Cause::Permission | Cause::UserStopped) {
             return Err(sh.recovery().failure(e));
         }
         if !sh.output.permits(generation) { continue; }
@@ -757,18 +758,135 @@ fn run_once(
     }
     let mut cap: Option<Capture> = None;
     while !sh.stop.load(Ordering::Relaxed) && sh.output.permits(generation) {
-        match sh.wait_paused(tx, generation, cap.as_ref(), power)? {
+        let step = match sh.wait_paused(tx, generation, cap.as_ref(), power) {
+            Ok(step) => step,
+            Err(e) => {
+                handle_stream_stop(e, sh, generation, &target, &mut source, cap.as_ref())?;
+                break;
+            }
+        };
+        match step {
             PauseStep::Active => {}
             PauseStep::Waited => continue,
             PauseStep::Release => break,
         }
         sh.recovery().check(Instant::now())?;
-        if let Next::Capture = stream(cfg, tx, sh, info, quirks, auto, &mut cap, &target,
-            (cw, ch), generation, &mut source, &mut rect, power)? {
+        let next = match stream(cfg, tx, sh, info, quirks, auto, &mut cap, &target,
+            (cw, ch), generation, &mut source, &mut rect, power)
+        {
+            Ok(next) => next,
+            Err(e) => {
+                handle_stream_stop(e, sh, generation, &target, &mut source, cap.as_ref())?;
+                break;
+            }
+        };
+        if matches!(next, Next::Capture) {
             break;
         }
     }
     Ok(())
+}
+
+const STOP_ERROR_WAIT: Duration = Duration::from_millis(50);
+const TOPOLOGY_SETTLE_WAIT: Duration = Duration::from_millis(250);
+const TOPOLOGY_SETTLE_STEP: Duration = Duration::from_millis(50);
+
+fn topology_changed_from_reopen(res: Result<bool>) -> bool {
+    match res {
+        Ok(changed) => changed,
+        Err(e) => e.is::<crate::monitors::NoDisplay>() || e.is::<crate::monitors::DisplayPending>(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_stream_stop(
+    mut e: anyhow::Error,
+    is_display_target: bool,
+    has_capture: bool,
+    settle_budget: Duration,
+    settle_step: Duration,
+    mut is_stopping: impl FnMut() -> bool,
+    mut wait_stop_error: impl FnMut(Duration) -> Option<anyhow::Error>,
+    ensure_permission: impl FnOnce() -> Result<()>,
+    mut topology_changed: impl FnMut() -> bool,
+    mut wait_step: impl FnMut(Duration),
+) -> Result<()> {
+    // Never swallow explicit non-StreamLost errors (such as UserStopped or Permission)
+    // when a concurrent display switch advances the output generation.
+    if !is_display_target || crate::macsck::cause(&e) != Cause::StreamLost {
+        return Err(e);
+    }
+    if is_stopping() {
+        return Ok(());
+    }
+    // Wait briefly for SCStreamDelegate::didStopWithError when only a bare
+    // FRAME_STOPPED arrived, so explicit user-stop (-3817), permission loss,
+    // or other delegate errors are never misclassified as display removal.
+    if crate::macsck::is_bare_stream_stopped(&e)
+        && let Some(delegate_err) = wait_stop_error(STOP_ERROR_WAIT)
+    {
+        if crate::macsck::cause(&delegate_err) != Cause::StreamLost {
+            return Err(delegate_err);
+        }
+        e = delegate_err;
+    }
+    ensure_permission()?;
+    let deadline = Instant::now() + settle_budget;
+    loop {
+        if is_stopping() {
+            return Ok(());
+        }
+        if topology_changed() {
+            break;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(e);
+        }
+        wait_step(remaining.min(settle_step));
+    }
+    // Re-check for a late delegate error that arrived while waiting for topology settle.
+    if let Some(delegate_err) = wait_stop_error(Duration::ZERO)
+        && crate::macsck::cause(&delegate_err) != Cause::StreamLost
+    {
+        return Err(delegate_err);
+    }
+    if has_capture {
+        Ok(())
+    } else {
+        Err(crate::monitors::DisplayPending.into())
+    }
+}
+
+fn handle_stream_stop(
+    e: anyhow::Error,
+    sh: &PipeShared,
+    generation: u64,
+    target: &Target,
+    source: &mut crate::monitors::Source,
+    cap: Option<&Capture>,
+) -> Result<()> {
+    let is_stopping = || sh.stop.load(Ordering::Acquire) || !sh.output.permits(generation);
+    resolve_stream_stop(
+        e,
+        matches!(target, Target::Display(_)),
+        cap.is_some(),
+        TOPOLOGY_SETTLE_WAIT,
+        TOPOLOGY_SETTLE_STEP,
+        is_stopping,
+        |wait| cap.and_then(|c| c.wait_stop_error(wait)),
+        crate::macsck::ensure_permission,
+        || {
+            crate::monitors::switch_pending(&sh.monitors)
+                || topology_changed_from_reopen(source.should_reopen(true))
+        },
+        |step| {
+            let guard = sh.pause_wake.0.lock().unwrap();
+            let _ = sh.pause_wake.1.wait_timeout_while(guard, step, |_| {
+                !is_stopping() && !crate::monitors::switch_pending(&sh.monitors)
+            });
+        },
+    )
 }
 
 fn new_encoder(w: u32, h: u32, fps: u32, cfg: &PipeConfig, quirks: &mut Quirks, bitrate: u32, yuv444: bool) -> Result<Encoder> {
@@ -1189,5 +1307,187 @@ mod tests {
         // A request already pending before the waiter starts cannot be lost.
         assert!(!wait_frame_or_control(&sh, Duration::from_secs(10), || Ok(false), || true).unwrap());
         assert!(wait_frame_or_control(&sh, Duration::ZERO, || Ok(true), || false).unwrap());
+    }
+
+    #[test]
+    fn resolve_stream_stop_reopens_only_when_display_topology_changes() {
+        use crate::macsck::Failure;
+        use crate::monitors::{DisplayPending, DisplayQueryFailed, NoDisplay};
+
+        let bare = || anyhow::Error::new(Failure::StreamStopped);
+        let sck_err = |code| anyhow::Error::new(Failure::Sck {
+            stage: "stream",
+            domain: "com.apple.ScreenCaptureKit.SCStreamErrorDomain".into(),
+            code,
+        });
+        let perm_denied = || anyhow::Error::new(Failure::PreflightDenied);
+
+        // 1. Bare StreamStopped + topology changed after one settle step -> reopen Ok(()).
+        let mut checks = 0usize;
+        resolve_stream_stop(
+            bare(),
+            true,
+            true,
+            Duration::from_millis(20),
+            Duration::from_millis(2),
+            || false,
+            |_| None,
+            || Ok(()),
+            || {
+                checks += 1;
+                checks >= 2
+            },
+            |d| std::thread::sleep(d),
+        )
+        .unwrap();
+
+        // 2. SystemStoppedStream (-3821) + topology changed -> reopen Ok(()), skipping initial wait.
+        resolve_stream_stop(
+            sck_err(-3821),
+            true,
+            true,
+            Duration::from_millis(10),
+            Duration::from_millis(2),
+            || false,
+            |wait| {
+                assert!(wait.is_zero(), "non-bare error should only perform zero-wait peek");
+                None
+            },
+            || Ok(()),
+            || true,
+            |_| {},
+        )
+        .unwrap();
+
+        // 3. Bare StreamStopped + late delegate errors (UserStopped / Topology / Other) -> propagate delegate err.
+        for (code, expected) in [(-3817, Cause::UserStopped), (-3815, Cause::Topology), (-3808, Cause::Other)] {
+            let err = resolve_stream_stop(
+                bare(),
+                true,
+                true,
+                Duration::from_millis(10),
+                Duration::from_millis(2),
+                || false,
+                |_| Some(sck_err(code)),
+                || panic!("permission check should not run after non-StreamLost delegate error"),
+                || true,
+                |_| {},
+            )
+            .unwrap_err();
+            assert_eq!(crate::macsck::cause(&err), expected);
+        }
+
+        // 4. Late UserStopped arriving during topology settle is caught by the zero-wait re-check.
+        let err = resolve_stream_stop(
+            bare(),
+            true,
+            true,
+            Duration::from_millis(10),
+            Duration::from_millis(2),
+            || false,
+            |wait| wait.is_zero().then(|| sck_err(-3817)),
+            || Ok(()),
+            || true,
+            |_| {},
+        )
+        .unwrap_err();
+        assert_eq!(crate::macsck::cause(&err), Cause::UserStopped);
+
+        // 5. Direct UserStopped (-3817) -> fatal even if generation switched (is_stopping == true).
+        let err = resolve_stream_stop(
+            sck_err(-3817),
+            true,
+            true,
+            Duration::from_millis(10),
+            Duration::from_millis(2),
+            || true,
+            |_| None,
+            || Ok(()),
+            || true,
+            |_| {},
+        )
+        .unwrap_err();
+        assert_eq!(crate::macsck::cause(&err), Cause::UserStopped);
+
+        // 6. Permission revoked -> fatal Err(Permission).
+        let err = resolve_stream_stop(
+            bare(),
+            true,
+            true,
+            Duration::from_millis(10),
+            Duration::from_millis(2),
+            || false,
+            |_| None,
+            || Err(perm_denied()),
+            || true,
+            |_| {},
+        )
+        .unwrap_err();
+        assert_eq!(crate::macsck::cause(&err), Cause::Permission);
+
+        // 7. Topology unchanged after settle budget -> fail closed preserving concrete -3821 error.
+        let err = resolve_stream_stop(
+            bare(),
+            true,
+            true,
+            Duration::from_millis(8),
+            Duration::from_millis(2),
+            || false,
+            |wait| (!wait.is_zero()).then(|| sck_err(-3821)),
+            || Ok(()),
+            || false,
+            |d| std::thread::sleep(d),
+        )
+        .unwrap_err();
+        assert_eq!(crate::macsck::cause(&err), Cause::StreamLost);
+        assert!(!crate::macsck::is_bare_stream_stopped(&err));
+
+        // 8. Window target -> never reopened.
+        let err = resolve_stream_stop(
+            bare(),
+            false,
+            true,
+            Duration::from_millis(10),
+            Duration::from_millis(2),
+            || false,
+            |_| None,
+            || Ok(()),
+            || true,
+            |_| {},
+        )
+        .unwrap_err();
+        assert_eq!(crate::macsck::cause(&err), Cause::StreamLost);
+
+        // 9. StreamLost before Capture exists (has_capture == false) + topology changed -> DisplayPending.
+        let err = resolve_stream_stop(
+            sck_err(-3821),
+            true,
+            false,
+            Duration::from_millis(10),
+            Duration::from_millis(2),
+            || false,
+            |_| None,
+            || Ok(()),
+            || true,
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(err.is::<DisplayPending>());
+
+        // 10. topology_changed_from_reopen: NoDisplay/DisplayPending => true; DisplayQueryFailed => false.
+        assert!(topology_changed_from_reopen(Ok(true)));
+        assert!(!topology_changed_from_reopen(Ok(false)));
+        assert!(topology_changed_from_reopen(Err(NoDisplay.into())));
+        assert!(topology_changed_from_reopen(Err(DisplayPending.into())));
+        assert!(!topology_changed_from_reopen(Err(anyhow!("query failed").context(DisplayQueryFailed))));
+
+        // 11. Recovery::failure distinguishes UserStopped vs StreamLost after streaming.
+        let mut r = Recovery::default();
+        assert_eq!(r.failure(sck_err(-3817)).to_string(), "Screen capture stopped before the first frame");
+        assert_eq!(r.failure(sck_err(-3821)).to_string(), "Screen capture stopped before the first frame");
+        let _ = r.submitted(SubmitOutcome::Accepted(1));
+        assert_eq!(r.failure(sck_err(-3817)).to_string(), "Screen capture stopped by user");
+        assert_eq!(r.failure(sck_err(-3821)).to_string(), "Screen capture stopped by system");
+        assert!(RetryReason::from_error(&sck_err(-3821), || false).is_none());
     }
 }
