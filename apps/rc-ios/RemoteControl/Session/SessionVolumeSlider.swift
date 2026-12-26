@@ -45,19 +45,22 @@ struct SessionVolumeSlider: View {
     }
 
     @ViewBuilder
-    private var track: some View {
+    private func track<Content: View>(for content: Content) -> some View {
         if !standalone {
-            Capsule()
-                .fill(Theme.ControlCenter.trackFill)
-                .overlay {
-                    Capsule().strokeBorder(Color.white.opacity(isDragging ? 0.22 : 0.13), lineWidth: 0.5)
-                }
+            content.background {
+                Capsule()
+                    .fill(Theme.ControlCenter.trackFill)
+                    .overlay {
+                        Capsule().strokeBorder(Color.white.opacity(isDragging ? 0.22 : 0.13), lineWidth: 0.5)
+                    }
+            }
         } else if reduceTransparency {
-            Capsule().fill(Color(white: 0.22))
+            content.background(Color(white: 0.22), in: Capsule())
         } else if #available(iOS 26.0, *) {
-            Color.clear.glassEffect(.regular, in: Capsule())
+            // Keep the fill and labels above the shared glass container's backdrop.
+            content.glassEffect(.regular, in: Capsule())
         } else {
-            Capsule().fill(.regularMaterial)
+            content.background(.regularMaterial, in: Capsule())
         }
     }
 
@@ -69,7 +72,7 @@ struct SessionVolumeSlider: View {
             let reduceEffects = standalone && reduceMotion
             let stretch = isDragging && !reduceEffects
 
-            ZStack(alignment: .leading) {
+            let bar = ZStack(alignment: .leading) {
                 sliderContent(
                     foreground: Theme.ControlCenter.textPrimary.opacity(0.92),
                     accentMuted: !standalone && !isEffectivelyActive
@@ -105,7 +108,7 @@ struct SessionVolumeSlider: View {
                 }
             }
             .clipShape(Capsule())
-            .background { track }
+            track(for: bar)
             .scaleEffect(x: stretch ? 1.01 : 1.0, y: stretch ? 1.07 : 1.0)
             .animation(reduceEffects ? nil : Theme.Motion.quick, value: isDragging)
             .contentShape(Capsule())
