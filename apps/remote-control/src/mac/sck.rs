@@ -591,7 +591,10 @@ fn stream_config(c: Config, sound: bool) -> Retained<SCStreamConfiguration> {
         cfg.setQueueDepth(3);
         let t = ObjcCMTime::new(1, c.fps.max(1) as i32);
         cfg.setMinimumFrameInterval(t);
-        cfg.setColorMatrix(&*(kCVImageBufferYCbCrMatrix_ITU_R_709_2 as *const objc2_core_foundation::CFString));
+        cfg.setColorSpaceName(objc2_core_graphics::kCGColorSpaceSRGB);
+        if !c.bgra {
+            cfg.setColorMatrix(&*(kCVImageBufferYCbCrMatrix_ITU_R_709_2 as *const objc2_core_foundation::CFString));
+        }
         if sound {
             cfg.setCapturesAudio(true);
             cfg.setExcludesCurrentProcessAudio(true);
