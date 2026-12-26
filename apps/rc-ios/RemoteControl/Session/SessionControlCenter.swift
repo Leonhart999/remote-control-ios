@@ -2206,22 +2206,6 @@ struct SessionControlCenter: View {
         .controlGlass(in: RoundedRectangle(cornerRadius: 24, style: .continuous), interactive: false)
     }
 
-    @ViewBuilder
-    private func glassCardBackground(cornerRadius: CGFloat) -> some View {
-        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-        if #available(iOS 26.0, *) {
-            Color.clear.glassEffect(.regular, in: shape)
-        } else {
-            shape.fill(
-                LinearGradient(
-                    colors: [Theme.ControlCenter.cardTop, Theme.ControlCenter.cardBottom],
-                    startPoint: .topLeading,
-                    endPoint: .bottomTrailing
-                )
-            )
-        }
-    }
-
     private func glassChip(title: String, selected: Bool, action: @escaping () -> Void) -> some View {
         Button {
             playFeedbackHaptic(level: model.feedbackPrefs.uiHaptic, style: .light)
