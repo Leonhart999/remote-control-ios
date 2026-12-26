@@ -1,280 +1,76 @@
-<p align="right"><strong>简体中文</strong> · <a href="README.en.md">English</a></p>
-
-<div align="center">
-  <img src="apps/remote-control/assets/icon.svg" width="84" alt="Remote Control" />
-  <h1>Remote Control</h1>
-  <p>
-    <img src="https://img.shields.io/badge/Windows-10%2F11-0078D4?style=flat&labelColor=1e293b&logo=data:image/svg%2Bxml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0id2hpdGUiPjxwYXRoIGQ9Ik0yIDMuNWg5LjJ2OC4ySDJWMy41em0xMC44IDBIMjJ2OC4yaC05LjJWMy41ek0yIDEyLjhoOS4yVjIxSDJ2LTguMnptMTAuOCAwSDIyVjIxaC05LjJ2LTguMnoiLz48L3N2Zz4%3D" alt="Windows 10/11" />
-    <img src="https://img.shields.io/badge/macOS-13%2B-475569?style=flat&labelColor=1e293b&logo=apple&logoColor=white" alt="macOS 13+" />
-    <img src="https://img.shields.io/badge/Linux-X11%20%2F%20Wayland-D97706?style=flat&labelColor=1e293b&logo=linux&logoColor=white" alt="Linux" />
-    <img src="https://img.shields.io/badge/Android-10%2B-16A34A?style=flat&labelColor=1e293b&logo=android&logoColor=white" alt="Android 10+" />
-    <img src="https://img.shields.io/badge/iOS-16%2B-0284C7?style=flat&labelColor=1e293b&logo=apple&logoColor=white" alt="iOS 16+" />
-    <img src="https://img.shields.io/badge/HarmonyOS-NEXT%205.0%2B-0A59F7?style=flat&labelColor=1e293b&logo=harmonyos&logoColor=white" alt="HarmonyOS NEXT 5.0+" />
-    <a href="LICENSE"><img src="https://img.shields.io/badge/License-AGPL--3.0-64748b?style=flat&labelColor=1e293b" alt="License" /></a>
-  </p>
-  <p><strong>开源、免账号的跨平台远程桌面、终端与 AI Agent 控制工具</strong></p>
-  <p>基于 Rust &amp; iroh · Windows / macOS / Linux 三端互控 · 4K / 144 fps / 4:4:4 · 双向文件传输<br />虚拟屏 / 隐私屏 / Xbox 手柄 / 虚拟键鼠 · 全端内置 EasyTier &amp; 支持自建中转</p>
-  <p>
-    <a href="https://github.com/Peteroooooooo/remote-control/releases/latest"><strong>下载最新版 (GitHub)</strong></a> ·
-    <a href="https://cnb.cool/peteroooooooo/remote-control/-/releases"><strong>国内镜像 (CNB)</strong></a>
-  </p>
-  <p>
-    <a href="https://peteroooooooo.github.io/remote-control/?lang=zh"><strong>在线预览 →</strong></a>
-  </p>
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/images/lobby-devices-dark.png" />
-    <source media="(prefers-color-scheme: light)" srcset="docs/images/lobby-devices-light.png" />
-    <img src="docs/images/lobby-devices.png" width="800" alt="Remote Control 大厅界面" />
-  </picture>
-</div>
-
-> [!IMPORTANT]
-> **更新须知**：大版本迭代**不保证向后兼容**。升级时请将**所有 Windows / macOS / Linux 电脑端、Android / iOS / HarmonyOS NEXT 端及自建中转（`rc-relay`）同时更新到最新版本**，新旧混用可能导致连不上或中途断连。
-
----
-
-## 核心特性
-
-- **高刷高清、跨平台互控**：Windows、macOS 与 Linux 三端互控，最高 4K 144 fps、4:4:4 清晰文字与无损音质（静音也能听声音）；支持虚拟屏（60–240Hz）、多屏独立副窗、跨屏拉窗、远程锁屏解锁、剪贴板共享、老板键与自定义液态玻璃主题。
-- **全端手机 / 平板导播台**：Android、iOS 与 HarmonyOS NEXT 均可控三端电脑，实时预览桌面与全部窗口；支持触控板 / 直触 / 原生多点触控、外接键鼠与游戏鼠标，以及画中画、Apple Pencil / 手写笔、虚拟手柄与自定义虚拟键鼠（详见 [Android](docs/guides/android.md) · [iOS](docs/guides/ios.md) 指南）。
-- **隐私屏**：一键遮住对方屏幕并锁住本地键鼠，防旁人偷看，支持连上自动开、断开自动锁屏（Windows 配合虚拟屏支持物理熄屏）。
-- **双向文件与文本传输**：全 6 端支持直传文件与文本，支持断点续传、离线队列、接收确认与自定义保存目录，锁屏或撤权时实时中断保护。
-- **Xbox 手柄**：支持实体手柄直通（Win / macOS / Android / iOS）与屏幕虚拟手柄（Android / 鸿蒙，最多 4 个、带震动反馈）。
-- **原生 AI Agent 与命令行**：一键装好 Skill，让 Claude Code / Codex 直接**像人一样看屏幕操控桌面软件**（Win / macOS），或**远程跑命令、传文件**（三端桌面通用）。
-- **弱网稳定，全端内置 EasyTier 组网**：基于 QUIC + BBRv3 端到端加密，热点和跨境网络也稳定流畅；直连不通时全 6 端均可直接启用内置 EasyTier 填房间号跨网连通，也支持自建 `rc-relay` 中转与一键网络诊断。
-- **轻量免账号**：Windows 约 24 MB 单文件双击即用，macOS 为原生 App（[macOS 指南](docs/guides/macos.md)），Linux 提供桌面与无头版本；免注册登录，支持扫码配对。
-
----
-
-## 与同类工具对比
-
-| 维度                  | Remote Control                                                                                | RustDesk                             | Sunshine / Apollo + Moonlight          | UU 远程                                            | ToDesk / 向日葵                             |
-| --------------------- | --------------------------------------------------------------------------------------------- | ------------------------------------ | -------------------------------------- | -------------------------------------------------- | ------------------------------------------- |
-| **平台**        | Win / macOS / Linux 互控；Android / iOS / HarmonyOS NEXT（仅主控）                            | 全平台（含网页版）                   | 全平台（Apollo 服务端仅 Win）          | 全平台                                             | 全平台                                      |
-| **账号与收费**  | 免账号 · 开源免费                                                                            | 免账号 · 开源（Pro 服务端收费）     | 免账号 · 开源免费                     | 需登录 · 闭源（高画质需 VIP）                     | 需注册 · 闭源（高画质需付费）              |
-| **连接方式**    | 直连优先 · 全 6 端内置 EasyTier · 可自建中转                                                 | 直连优先 · 有免费公共中转，也可自建 | 局域网 / 自己组网（无中转）            | 官方多线中转，开箱即用                             | 官方中转，开箱即用；向日葵有开机硬件        |
-| **画质与声音**  | 最高 4K 144 fps · 4:4:4 · 高音质系统音频（无 HDR / 麦克风）                                 | 最高 120 fps · 4:4:4 · 支持 AV1    | 120+ fps · 4:4:4 · 支持 AV1 和真 HDR | 免费 30 fps（含麦克风）；VIP 支持 4K 144 fps / HDR | 免费 1080p 30 fps；付费支持 4K 144 Hz / HDR |
-| **多屏与隐私**  | Win / macOS 均支持虚拟屏与隐私屏 + 跨屏拉窗；任意逐屏缩放仅 Win                               | 虚拟屏 + 隐私屏 + 多屏切换           | Apollo 自动建虚拟屏（支持 HDR）        | 免费有防窥屏；VIP 支持虚拟屏与副屏                 | 支持虚拟屏、隐私屏（多需付费）              |
-| **手机操控**    | 导播台 + 触控板/直触；安卓与鸿蒙支持虚拟手柄与自定义键鼠，iOS 支持画中画、Pencil 与实体手柄   | 全屏 + 触控板/直触                   | 原版偏全屏；Artemis 支持触控板/直触    | 全屏 + 游戏键位（VIP 有云键位）                    | 全屏 + 触控板 / 蓝牙键鼠（部分付费）        |
-| **手柄**        | Xbox 360 手柄与震动（仅 Win 被控；Win/macOS/Android/iOS 实体直通 + 安卓/鸿蒙虚拟手柄）        | 不支持                               | 原生多手柄（含 PS 陀螺仪）+ 虚拟手柄   | 免费支持实体与虚拟手柄                             | 支持手柄映射（多为付费）                    |
-| **AI / 命令行** | 原生 CLI（终端 / 文件 / Win & macOS 桌面操控），可接入 Claude Code / Codex                    | 无官方 CLI（社区有第三方 MCP）       | 无                                     | 内置 `uuyc-cli`（设备管理与终端）                | 无官方 CLI                                  |
-
-> 注：以上基于 2026 年 12 月公开信息整理，各产品更新较快，有出入欢迎提 PR 或 Issue 纠偏。
-
-**什么情况下更建议选别的工具？**
-
-- 需要 **手机被控 / 网页版**，或者需要**开箱即用上架商店 / 商业签名套件** → 选 **RustDesk** 或商业远控。
-- 主要用来**串流 3A 游戏**（真 HDR、AV1、PS 手柄陀螺仪）→ 选 **Sunshine / Apollo + Moonlight / Artemis**。
-- 想要**官方自带商业中转线路**、网游云键位、强反作弊网游兼容或硬件开机棒 → 选 **UU 远程、ToDesk 或向日葵**。
-
----
-
-## 目前的局限
-
-- **平台与分发**：暂不支持 Windows ARM64 和网页版；Android、iOS、HarmonyOS NEXT 均只能控电脑，不能被控。iOS（未签名 `.ipa`）与 HarmonyOS NEXT（未签名 `.hap`）需自签安装且暂不支持应用内自动更新；Linux 无头版不含 EasyTier 插件。
-- **macOS / Linux 平台差异**：macOS 不支持被控端虚拟 Xbox 手柄、FileVault 开机前/注销登录界面、物理屏远程 DPI 缩放、触摸注入与批量部署（`shot` 需 macOS 14+，独立音频采集需 macOS 14.2+）。Linux 不支持虚拟屏、隐私屏、手柄、应用内自动更新与 AI 图形操控，且需系统 FFmpeg 与图形运行库；Wayland 仅支持单屏与纯文本剪贴板，且仅 GNOME / KDE 支持输入控制。
-- **移动端差异**：iOS 暂不支持屏幕虚拟手柄与虚拟键鼠，切后台约 30 秒会被系统挂起；HarmonyOS NEXT 暂不支持游戏鼠标指针锁定、文件夹选择器、系统分享菜单接收及被动读取本机剪贴板发往电脑。
-- **没有官方免费中转服务器**：默认靠两台设备直连或打洞。如果公司、校园网环境太严直连不上，6 端均可直接启用内置 [EasyTier](https://github.com/EasyTier/EasyTier) 组网（桌面端与 Android 在插件里一键安装，iOS 与鸿蒙已直接内置），或自己搭一台 `rc-relay` 中转。
-- **画质与外设**：不支持真 HDR、AV1 编码，也没有 USB / 打印机转发；手柄只支持在 Windows 被控端模拟 Xbox 360，不含 PS 陀螺仪，无官方网游云键位（Android 与 HarmonyOS NEXT 支持本地自定义与分享码虚拟键鼠）；仅使用系统原生用户态输入，不安装内核键鼠驱动，部分强反作弊网游可能拦截输入。
-- **声音与连接**：只能听对方电脑的声音，不能传本机麦克风；同一时间只允许一台设备控制，不支持远程开机。
-
----
-
-## 网络能力与自建中转
-
-| 网络环境                                 | 连接方式                                                                   |
-| ---------------------------------------- | -------------------------------------------------------------------------- |
-| 同一局域网 / Wi-Fi                       | 局域网直连（1~5 ms）                                                       |
-| 普通家用宽带 / 有 IPv6 或公网 IP         | 直连 / 自动打洞直连                                                        |
-| 公司、校园网等连不上的复杂网络           | **先开软件内置的 EasyTier**（全 6 端支持，仅 Linux 无头版需手动组网）      |
-| 仍不通、防火墙封死 UDP，或追求最稳线路   | **自建 `rc-relay` 中转**（UDP 被封自动切 TCP）                             |
-
-> [!TIP]
-> **跨网连不上怎么办？按这个顺序来：直接连 → 开 EasyTier → 自建中转**
->
-> - **默认没有免费中转**：公共节点只帮设备“牵线搭桥”，画面、声音和键鼠数据绝不经过它。
-> - **最省事的办法（全 6 端通用）**：Windows / macOS / Linux 桌面端 / Android 打开软件里的 **「插件 → EasyTier」** 一键安装，iOS 与 HarmonyOS NEXT 已直接内置在安装包内；把要互联的设备填成**同一个房间名和密码**（或者直接扫房间二维码），就能跨网自动发现并连上——优先直连，实在不通会自动走公共或自建节点转发（支持 `tcp` / `udp` / `ws` / `wss` / `wg` / `quic` 6 种协议），不用自己去下载配置第三方软件。
-> - **追求更低延迟 / 独享带宽**：自己搭一台 `rc-relay` 中转服务器（见[第 5 节](#5-部署自建中转无法直连时必需)），独享带宽更稳，也适用于 Linux 无头服务器。
-
-桌面端常驻节点默认监听 `47820/UDP`，方便已配对的设备在固定局域网或 VPN 地址上重连。端口被占用时自动改用系统分配的端口；这不固定路由器的公网映射。
-
-- **弱网与跨境优化**：全链路基于 QUIC + BBRv3 拥塞控制，优先保障键鼠控制与音频通道，结合动态 FEC 抗丢包，手机热点和跨境网络下更稳、不攒延迟。
-- **UDP 快速通道 + 多中转切换**：`rc-relay` 优先走 `7843/UDP`（被封自动回退 TCP），支持同时连多台自建中转按延迟自动择优与故障切换。
-- **网络诊断**：在 **「设置 → 网络诊断」** 或运行 `remote-control doctor` 一键检查 IPv6、防火墙与中转连通性。
-
----
-
-## 快速上手
-
-### 1. 远程桌面（Windows / macOS / Linux）
-
-- **Windows**：从 [GitHub Releases](https://github.com/Peteroooooooo/remote-control/releases/latest) 或 [CNB 国内镜像](https://cnb.cool/peteroooooooo/remote-control/-/releases) 下载 `remote-control.exe` 直接运行。双击以普通用户权限运行；如需点击控制管理员窗口（任务管理器、安装程序等）、查看 UAC 弹窗、发送 `Ctrl+Alt+Del` 或锁屏解锁，请安装后台服务（见[第 3 节](#3-后台服务与常驻)）。
-- **macOS（macOS 13+）**：从 [GitHub Releases](https://github.com/Peteroooooooo/remote-control/releases/latest) 或 [CNB 国内镜像](https://cnb.cool/peteroooooooo/remote-control/-/releases) 下载 `arm64` 或 `x86_64` 压缩包，拖入「应用程序」运行；权限、内置虚拟屏与键位说明见 [macOS 使用指南](docs/guides/macos.md)。
-- **Linux（amd64 / arm64）**：从 [GitHub Releases](https://github.com/Peteroooooooo/remote-control/releases/latest) 或 [CNB 国内镜像](https://cnb.cool/peteroooooooo/remote-control/-/releases) 下载 `desktop`（`.deb`，Ubuntu 24.04，X11 + Wayland Portal）、`desktop-legacy`（`.deb`，glibc 2.28+，Debian 11/12 & Ubuntu 20.04+，X11）或 `headless`（`.tar.gz`，glibc 2.28+，AlmaLinux 8 / Debian 11-12 / Ubuntu 20.04+，纯终端 / `exec` / `cp` 无头服务），详见 [Linux 打包与选型说明](apps/remote-control/src/linux/PACKAGING.md)。
-
-局域网内自动发现对方，点「控制」即连；跨网络复制连接码（或扫码），主控端直接 `Ctrl+V` / `⌘V` 粘贴。常用电脑点「记住」并设为「我的设备」后可免确认直连；虚拟屏（Windows / macOS 均支持，60–240Hz）、多屏独立副窗（Windows / macOS 被控，Linux 主控可用）、按屏缩放（Windows 被控任意比例，macOS 虚拟屏 ≥2560×1440 支持 100%/200% HiDPI）、跨屏拉窗与隐私屏（Windows / macOS 被控）均在工具栏菜单一键开启，Windows / macOS 被控端静音时主控仍可正常听声音，并可在设置中自定义快捷键与一键隐藏（老板键）。
-
-### 2. 手机 / 平板控制电脑（Android / iOS / HarmonyOS NEXT）
-
-三端均支持控制 **Windows、macOS 与 Linux**（连接 Mac 自动切换 Mac 键位与快捷键），并支持与电脑直传文件与文本：
-
-- **Android**：从 [GitHub Releases](https://github.com/Peteroooooooo/remote-control/releases/latest) 或 [CNB 国内镜像](https://cnb.cool/peteroooooooo/remote-control/-/releases) 下载 `remote-control.apk`（约 7.4 MB，Android 10+，arm64），支持局域网发现、离线扫码、电脑导播台、双向剪贴板同步、虚拟屏刷新率选择、触控板 / 直触双模式、远程锁屏解锁弹窗（含关闭屏保遮罩）、外接键鼠与游戏鼠标、虚拟手柄与虚拟键鼠（内置 FPS / MMO 预设、自定义布局编辑器、轮盘快捷键、连发、陀螺仪瞄准、分享码与按设备记忆开关），详见 [Android 使用指南](docs/guides/android.md)。
-- **iOS / iPadOS（iOS 16+）**：从 [GitHub Releases](https://github.com/Peteroooooooo/remote-control/releases/latest) 或 [CNB 国内镜像](https://cnb.cool/peteroooooooo/remote-control/-/releases) 下载未签名 IPA（`remote-control-ios-unsigned.ipa`）自签安装，支持导播台、画中画（PiP）、Apple Pencil、原生多点触控（Windows 被控，最多 10 指）、实体蓝牙/USB 手柄直通与震动、iPad 全屏外接鼠标自动锁定、Direct / Auto-IME、自动解锁、双模式隐私屏、逐屏 DPI 缩放、快捷指令 / Spotlight 恢复工作区与内置 EasyTier，详见 [iOS 使用指南](docs/guides/ios.md)。
-- **HarmonyOS NEXT（5.0+ / API 12+，arm64，手机 / 平板 / 2in1）**：从 [GitHub Releases](https://github.com/Peteroooooooo/remote-control/releases/latest) 或 [CNB 国内镜像](https://cnb.cool/peteroooooooo/remote-control/-/releases) 下载未签名 HAP（`remote-control-harmonyos-v<版本>-unsigned.hap`），通过 DevEco Studio 或 HDC 自签安装；支持导播台、虚拟屏刷新率选择（60/90/120/144Hz）、隐私屏、触控板 / 直触 / 原生多点触控 / 捏合缩放 / 手写笔、外接键鼠、屏幕虚拟手柄（Xbox 360 + 震动）、虚拟键鼠（预设、自定义布局、轮盘、连发、陀螺仪、分享码）、文件与文本直传、远程锁屏解锁与内置 EasyTier（免单独下载）。
-
-> [!TIP]
-> **Android 外接键鼠 & 游戏鼠标**：插上或蓝牙配对键鼠即可像电脑一样直接操作。3D 游戏视角与游戏内菜单默认**自动切换**；若个别游戏视角转不动，在控制中心点 **「游戏鼠标」** 或按 `Ctrl+Alt+Shift+G` 手动接管；短按 `Esc` 正常传给电脑（开菜单 / 取消），**长按 `Esc` 1 秒**强制释放鼠标指针。
-
-<p align="center">
-  <img src="docs/images/android-hub.png" width="760" alt="Android 电脑导播台" />
-</p>
-
-<p align="center">
-  <img src="docs/images/android-gamepad.png" width="376" alt="Android 屏幕虚拟手柄" />
-  &nbsp;
-  <img src="docs/images/android-kbm.png" width="376" alt="Android 虚拟键鼠" />
-  <br />
-  <sub>左：屏幕虚拟手柄（Xbox 360，支持震动与自定义布局） · 右：虚拟键鼠（FPS / MMO 预设、轮盘、连发、陀螺仪与分享码）</sub>
-</p>
-
-### 3. 后台服务与常驻
-
-- **Windows**：在 **「设置 → 后台服务 → 安装」** 启用（需管理员），支持开机自启、关窗后台常驻，以及管理员窗口 / 锁屏 / 登录界面 / UAC 控制（锁屏控制仅对「我的设备」生效），配置保存在 `%APPDATA%\remote-control`。
-- **macOS**：无系统服务，在设置开启 **「登录后自动上线」**（或运行 `remote-control set boot on`）会写入用户级 LaunchAgent 并在菜单栏隐藏常驻，数据目录位于 `~/Library/Application Support/remote-control`；已登录锁屏状态支持远程解锁与自动解锁（需辅助功能权限、「我的设备」），不支持 FileVault 开机首次登录前与注销登录界面。
-- **Linux**：桌面端支持登录自启（XDG Autostart）、系统托盘与 `remote-control host` / `systemd --user` 后台常驻；运行 `remote-control install-unlock-helper` 安装系统解锁助手后，支持对已登录图形会话进行远程锁屏解锁（「我的设备」）；无头服务器可直接安装 `headless` 包提供远程终端与文件传输。
-
-### 4. AI Agent 与 CLI
-
-主控端打开 **「设置 → AI 集成 → 配置 AI Skills → 安装」**，Claude Code / Codex 就能直接跨电脑干活，主要分两块：
-
-- **直接操控桌面软件（不靠命令行，Windows / macOS 被控）**：AI 能远程看屏幕、识别窗口里的按钮和输入框，直接**点击、打字、滚轮、切窗口**——用来操作微信、浏览器、客户端这类没有命令行的图形软件（Windows 装后台服务后锁屏或无屏也能跑；macOS 需已解锁桌面，`shot` 需 macOS 14+，`ui` 需辅助功能权限且不支持 `--bg` 后台点击）。
-- **远程命令行与传文件（Win / macOS / Linux 通用）**：直接连对方终端、跑命令、双向传文件或文件夹。
-
-安全上，「我的设备」免确认执行，其他已信任或临时设备在 Windows / macOS 被控端会弹窗确认一次并在 10 分钟空闲内免重复确认（锁屏或断开即失效）；默认只用普通用户权限并记本地日志，`--admin` 提权仅限 Windows 后台服务 +「我的设备」（也可运行 `remote-control set ai-admin off` 彻底禁用）。
-
-常用命令（Windows 需写 `remote-control.exe` 完整路径）：
-
-```powershell
-# 1. 直接操控桌面界面（Windows / macOS 被控）
-remote-control shot laptop                              # 截屏看画面
-remote-control windows laptop --filter 记事本 --wait 5   # 找窗口
-remote-control ui tree laptop --hwnd 12345              # 读窗口里的按钮和控件，配合 click / type 直接操作
-
-# 2. 远程命令行与传文件（Win / macOS / Linux 通用）
-remote-control devices                                  # 看在线设备
-remote-control shell laptop                             # 开远程终端
-remote-control exec laptop "git status"                 # 远程跑命令
-remote-control cp .\src laptop:Desktop --exclude target # 传文件或文件夹（参数对调即下载）
-```
-
-<details>
-<summary>查看全部 CLI 命令</summary>
-
-| 命令                                                        | 作用                                                                                                                                      |
-| ----------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
-| `remote-control`                                            | 打开大厅窗口                                                                                                                              |
-| `devices`                                                   | 列出设备及在线状态（Windows / macOS 支持 `--json`）                                                                                       |
-| `view <设备>`                                               | 直接打开指定设备的远程桌面会话窗口                                                                                                        |
-| `code`                                                      | 生成一次性连接码 `rc1…`（Windows / macOS，`--json` 看详情）；主控加 `--batch` 生成批量装机码（`--ttl` / `--max-devices` / `--revoke`）    |
-| `shell <设备>`                                              | 进入远程交互式终端（Windows 为 PowerShell，macOS 为 zsh，Linux 为登录 shell）                                                             |
-| `exec <设备> "<命令>"`                                      | 远程执行命令（支持 `--shell`、`--stdin`、`-f`、`--timeout`、`--detach`；`--admin` 仅限 Windows）                                          |
-| `cp <源> <目标>`                                            | 传文件或文件夹（支持 `--exclude`、`--max-size`，远程侧写 `设备:路径`）                                                                    |
-| `windows <设备>`                                            | 列出远程窗口（Windows / macOS，支持 `--filter`、`--wait`、`--json`）                                                                      |
-| `shot <设备> [输出路径]`                                    | 远程截屏（Windows / macOS 14+ 被控，默认 JPEG，支持 `--hwnd`、`--monitor`、`--region`、`--vdisplay`、`--format`）                         |
-| `ui <子命令> <设备>`                                        | 远程操控界面（Windows / macOS 被控，`tree` / `invoke` / `set-value` / `click` / `type` / `key` / `scroll` / `focus`；`--bg` 仅 Windows）  |
-| `vdisplay <子命令>`                                         | 管理本机虚拟屏（Windows / macOS：`status` / `add` / `list` / `close`；驱动 `install` / `uninstall` 仅 Windows）                           |
-| `deploy --config <文件>`                                    | 按 `deploy.toml` 一键初始化配置并安装服务（仅 Windows）                                                                                   |
-| `set <设置> <值> …`                                         | 修改本机设置（Windows / macOS），见[第 6 节](#6-命令行配置与批量部署批量部署仅-windows-被控端)                                            |
-| `install-service` / `uninstall-service` / `restart-service` | 安装 / 卸载 / 重启后台服务（仅 Windows，需管理员）                                                                                        |
-| `service-status`                                            | 查看后台服务状态（仅 Windows）                                                                                                            |
-| `install-unlock-helper` / `uninstall-unlock-helper`         | 安装 / 卸载系统锁屏解锁助手（仅 Linux 桌面端，需 `pkexec` / root）                                                                        |
-| `doctor`                                                    | 网络诊断（IPv6 / 防火墙 / 中转；Linux 无头版不含）                                                                                        |
-| `update`                                                    | 检查并安装更新（`--check` / `-y`，Windows 与可写 macOS `.app` 支持自动替换；Linux 不支持）                                                |
-| `id` / `host`                                               | 显示本机 64 位设备 ID / 无窗口后台在线                                                                                                    |
-
-> 注：Linux 端仅提供 `id`、`host`、`devices`、`shell`、`exec`、`cp`（桌面端另含 `view`、`doctor`、`install-unlock-helper`、`uninstall-unlock-helper`）。
-
-</details>
-
-### 5. 部署自建中转（无法直连时必需）
-
-```yaml
-services:
-  rc-relay:
-    image: ghcr.io/peteroooooooo/rc-relay:latest
-    container_name: rc-relay
-    restart: unless-stopped
-    network_mode: host
-    volumes:
-      - rc-relay:/var/lib/rc-relay
-
-volumes:
-  rc-relay:
-```
-
-1. 防火墙与安全组放行 `7843/TCP`、`7843/UDP`（中转与 UDP 快速通道）和 `7842/UDP`（NAT 打洞）。
-2. 从 `docker logs rc-relay` 或 `docker exec -it rc-relay ui` 复制中转码 `rcr1…`，粘贴到各端 **「设置 → 自建中转」**（批量部署时直接填进 `deploy.toml` 或 `set relay`）。
-3. 家宽 / 树莓派部署见 [家宽自建中转说明](docs/guides/home-relay.md)，自定义域名与证书见 [apps/rc-relay/README.md](apps/rc-relay/README.md)。
-
-   <img src="docs/images/relay-tui.png" alt="自建中转 TUI" />
-
-### 6. 命令行配置与批量部署（批量部署仅 Windows 被控端）
-
-面向多台 Windows 被控电脑的**零确认批量装机、远程改配置/换中转与一键批量升级**，完整指南见 [批量部署与远程运维](docs/guides/remote-deploy.md)（基础 `set` 命令及 `set boot` 同样适用于 macOS）。
-
-- **图形界面（发给他人双击安装）**：主控端运行 `remote-control set fleet on` 开启设置页「远程运维与批量部署」，点击 **导出 `deploy.toml`**（或 **复制 PowerShell 命令**），发给目标电脑执行即可自动装服务并加入主控列表，双端免确认。
-- **命令行部署**：
-
-```powershell
-# 主控端：生成批量码 rcb1…（默认 24 小时 / 50 台，随时 --revoke 作废）
-remote-control code --batch
-
-# 被控端：配置并安装后台服务（纯局域网可省略 relay rcr1…）
-remote-control set relay rcr1… public off host-only on allow <主控批量码>
-remote-control install-service
-```
-
-> 批量加入为**单向授权**（主控可免确认控制、改配置和升级，被控不能反控主控）；制作系统克隆母盘时请勿打包 `%APPDATA%\remote-control\device.key`。
-
-<details>
-<summary>查看 <code>set</code> 参数速查与 <code>.bat</code> 模板</summary>
-
-| 设置                            | 值                                | 说明                                                                                                                                |
-| ------------------------------- | --------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
-| `relay`                       | `rcr1…`                        | 加入自建中转（可重复填写多个，自动择优）                                                                                            |
-| `allow`                       | `rcb1…` / `rc1…` / 64 位 ID | 推荐填批量码 `rcb1…`（自动加入主控列表，同网跨网通用）；填设备 ID 仅开启本机免确认，仅适合同局域网自动发现或主控已有该设备记录时 |
-| `revoke`                      | 64 位 ID 或 `rc1…`             | 撤销该主控权限并立即断开连接                                                                                                        |
-| `public` / `lan`            | `on` / `off`                  | 公网辅助连接 / 局域网发现                                                                                                           |
-| `name`                        | 名称（`""` 用计算机名）         | 设备名称                                                                                                                            |
-| `language`                    | `auto` / `zh` / `en`        | 界面语言                                                                                                                            |
-| `boot` / `lock` / `awake` | `on` / `off`                  | 开机自启（macOS 同步 LaunchAgent）/ 锁屏控制 / 插电防休眠（后两项需 Windows 后台服务）                                               |
-| `host-only`                   | `on` / `off`                  | 仅被控模式（隐藏主控入口）                                                                                                          |
-| `fleet`                       | `on` / `off`                  | 显示 / 隐藏设置页「远程运维与批量部署」及右键「远程配置」                                                                           |
-| `ai-admin`                    | `on` / `off`                  | 允许 AI / CLI 使用 `--admin` 提权（默认开启，需 Windows 后台服务）                                                                  |
-
-将 `部署.bat` 与 `remote-control.exe` 放在同一文件夹，右键「以管理员身份运行」：
-
-```bat
-@echo off
-"%~dp0remote-control.exe" set relay rcr1… public off host-only on allow <主控批量码>
-"%~dp0remote-control.exe" install-service
-pause
-```
-
-</details>
-
----
-
-## 更新与许可
-
-- **应用内自动更新（GitHub + CNB 双源）**：Windows、Android 与 macOS 均支持在 **「设置 → 检查更新」** 或运行 `remote-control update` 升级（macOS 在可写 `.app` 且非 App Translocation 时自动就地替换，否则下载校验包手动覆盖）。
-- **手动下载升级（均已同步 GitHub Releases + CNB 镜像）**：Linux（下载 `.deb` 覆盖安装或替换 `.tar.gz`）、iOS（重新自签 `.ipa`）与 HarmonyOS NEXT（重新自签 `.hap`）暂不支持应用内自动更新。
-- AGPL-3.0 许可证，见 [LICENSE](LICENSE)。社区交流：[GitHub Discussions](https://github.com/Peteroooooooo/remote-control/discussions) · [QQ 群](https://qm.qq.com/q/lFZXQWzKuW) · [Telegram 群](https://t.me/+ajbWIp_ct8kwNzc0) · [LINUX DO 讨论帖](https://linux.do/t/topic/3382510)。
-
-## 代码签名政策（Code signing policy）
-
-Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by [SignPath Foundation](https://signpath.org).
-
-- **Committers and reviewers**: [Peteroooooooo](https://github.com/Peteroooooooo)
-- **Approvers**: [Peteroooooooo](https://github.com/Peteroooooooo)
-- **Privacy policy**: This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it. (本程序不会向任何其他网络系统传输信息，除非由用户或安装/操作者明确发起连接、中转或检查更新。)
+# Remote Control · 2026-12-27
+
+This index preserves committed snapshots before workspace consolidation. Select a commit to browse its source. Local edits and build artifacts are excluded.
+
+To restore a snapshot after fetching this branch, run `git switch -c restore/<name> <commit>` with a new branch name and the selected commit ID.
+
+| Branch or detached snapshot | Source | Last commit |
+|---|---|---|
+| `Fix/debug` | [`2d5395a3318a`](https://github.com/Leonhart999/remote-control-ios/tree/2d5395a3318a03fc541f1499d52643c3450d9639) | Package the side-by-side Android recovery test build |
+| `Fix/release` | [`6cabcec80183`](https://github.com/Leonhart999/remote-control-ios/tree/6cabcec80183726c50d5d3e2da5a960d446069e2) | Package the signed and optimized Android release build |
+| `android-v0.3.9-qr` | [`7d3d52b20eb2`](https://github.com/Leonhart999/remote-control-ios/tree/7d3d52b20eb2b464c8a58a52bfe0787d1b3ca482) | remote_control plugin 0.3.0: the Remote Control lobby window in the console |
+| `codex/android-skydive` | [`14858a5c2af4`](https://github.com/Leonhart999/remote-control-ios/tree/14858a5c2af4f1186e8ab42fc87ff9553d26b05a) | chore(release): bump version to 1.3.6 |
+| `codex/ios-live-session-stats` | [`39369e9b6bdd`](https://github.com/Leonhart999/remote-control-ios/tree/39369e9b6bdd58f5ee8c3a51f6db699d2add5276) | Refresh iOS session option readouts live |
+| `codex/ios-live-session-stats-packaging` | [`c840ee84f21e`](https://github.com/Leonhart999/remote-control-ios/tree/c840ee84f21edf1a158f117414a301fced21f915) | Add persistent system, light and dark appearance settings in iOS 0.4.3 |
+| `codex/ios-qr-pairing` | [`d64f1d1bc8b0`](https://github.com/Leonhart999/remote-control-ios/tree/d64f1d1bc8b00a8a20491e5e732dea10fc0dff7d) | ios: prepare 0.5.4 session reliability release |
+| `codex/ios-seamless-window-focus` | [`4d0b2bd394e8`](https://github.com/Leonhart999/remote-control-ios/tree/4d0b2bd394e8e2b46859b227dfbb23ddee65d0ba) | Keep same-display iOS window previews live and stabilize pinch controls |
+| `codex/video-keyframe-recovery` | [`74d8f7cb8e74`](https://github.com/Leonhart999/remote-control-ios/tree/74d8f7cb8e74b793a91ad15a35bafae504a6a6b4) | Fix Android video recovery after a lost keyframe |
+| `console-plugin` | [`71487baff067`](https://github.com/Leonhart999/remote-control-ios/tree/71487baff067ddc5063fb77b5d3ac6d03d093243) | remote_control plugin: fixes from review round 2 (exe setting name, probes vs jobs, no-overwrite install, uninstall key path, stale QR) |
+| `detached/rc-audit-r5` | [`6c6518aef12d`](https://github.com/Leonhart999/remote-control-ios/tree/6c6518aef12dbcb25ebf12a482dc70963949ed60) | Lock desktop viewer to dark theme and refine glass text & trash icon |
+| `detached/rc-main-11df7f3d` | [`11df7f3d7540`](https://github.com/Leonhart999/remote-control-ios/tree/11df7f3d75405aee5454d02526a93bedf958285b) | Merge branch 'refactor/mobile-unified-core' into main |
+| `detached/rc-review-4461-check` | [`4461cd450309`](https://github.com/Leonhart999/remote-control-ios/tree/4461cd45030949c91e2fa143e870d50d8c52c9da) | fix(term): graceful proxy close and stream-level abort propagation |
+| `detached/rc-review-4461-select` | [`4461cd450309`](https://github.com/Leonhart999/remote-control-ios/tree/4461cd45030949c91e2fa143e870d50d8c52c9da) | fix(term): graceful proxy close and stream-level abort propagation |
+| `detached/readme-pr19` | [`5fcd0b6e5ee4`](https://github.com/Leonhart999/remote-control-ios/tree/5fcd0b6e5ee4d4df64f7d7dca290f7cf313a3c22) | Document cumulative iOS changes from 0.5.2 through 0.5.6 |
+| `feat/harmonyos-client` | [`d8d7145f7e72`](https://github.com/Leonhart999/remote-control-ios/tree/d8d7145f7e726ec2c14679e3b2ce3dc5890c9896) | fix(harmonyos): use 1024x1024 layered icon and enforce minimum UX icon sizes |
+| `feat/ios` | [`1e303baf4bd3`](https://github.com/Leonhart999/remote-control-ios/tree/1e303baf4bd3d74887386ee70415020143d6deec) | chore(ios): bump version to 0.4.1 |
+| `feat/ios-pencil-workspaces` | [`690694d51f1a`](https://github.com/Leonhart999/remote-control-ios/tree/690694d51f1ae9ce1e9fffb2f4c31f414a0207f2) | Merge remote-tracking branch 'upstream/main' into feat/ios-pencil-workspaces |
+| `feat/ios-pointer-lock-pip` | [`dd7c6f80ba9e`](https://github.com/Leonhart999/remote-control-ios/tree/dd7c6f80ba9e22c15334b5209fd7c426e0f3e4dc) | Keep PiP background policy as internal state |
+| `feat/ios-shortcuts-automouselock-devicemodel` | [`cef1286e6455`](https://github.com/Leonhart999/remote-control-ios/tree/cef1286e64553ba9ab539eb10c1fd8f0d8c0e533) | feat(ios): add Shortcuts/Spotlight workspaces, auto mouse lock policy, and friendly device model names |
+| `feat/ios-sync-1.3.7` | [`cdeab58fd564`](https://github.com/Leonhart999/remote-control-ios/tree/cdeab58fd564a20946bfac128eb3593d2914781e) | fix(toolbar): unify display trigger matching and refresh-rate label formatting |
+| `feat/ios-v0.7.0-parity` | [`1e0848d2db08`](https://github.com/Leonhart999/remote-control-ios/tree/1e0848d2db08073967a6b905126926202e469fbd) | feat(ios): add Doctor AI context, per-monitor DPI, lock-on-disconnect, and auto relative mouse |
+| `fix/android-audio-and-relay` | [`fc44fda940de`](https://github.com/Leonhart999/remote-control-ios/tree/fc44fda940de9b9fe328cc38f19b45b72d3aa862) | feat(android): add UI and RPC bridge to remove self-hosted relays |
+| `fix/android-bt-audio-routing` | [`1239a2620b10`](https://github.com/Leonhart999/remote-control-ios/tree/1239a2620b106ef24251872b124a63b97a7076e9) | fix(android): avoid BT A2DP low-latency underrun, handle route switches, and buffer short writes |
+| `fix/android-ime-direct-connection` | [`f54b5b4be88b`](https://github.com/Leonhart999/remote-control-ios/tree/f54b5b4be88b871123765d4a8c64aa7832e935ff) | fix(android): restart direct IME input after remote click retirement (#119) |
+| `fix/android-ime-show-retry` | [`263f85d10737`](https://github.com/Leonhart999/remote-control-ios/tree/263f85d10737c7633ead166c9937c954fe419864) | fix(android): retry direct IME bind and show after focus handoff |
+| `fix/android-remove-own-relay` | [`4c000fb9a27b`](https://github.com/Leonhart999/remote-control-ios/tree/4c000fb9a27b51abbc89eb93ba2554799d8f564c) | feat(android): add UI and RPC bridge to remove self-hosted relays |
+| `fix/audio-lossless-task-cancel` | [`399ed8884b6e`](https://github.com/Leonhart999/remote-control-ios/tree/399ed8884b6e21c3841b0526c7a7783f927bfb15) | fix(audio): abort stale lossless PCM24 writer task on close and drop |
+| `fix/easytier-overlay-hot-upgrade` | [`2f71aa38ab84`](https://github.com/Leonhart999/remote-control-ios/tree/2f71aa38ab84741ae4b4068ee50146d76fdd9ed4) | fix(view): support EasyTier overlay hot-upgrade probing from relay |
+| `fix/exec-async-bounded-stdin` | [`6c6518aef12d`](https://github.com/Leonhart999/remote-control-ios/tree/6c6518aef12dbcb25ebf12a482dc70963949ed60) | Lock desktop viewer to dark theme and refine glass text & trash icon |
+| `fix/file-transfer-v2-reliability` | [`9478a5e01465`](https://github.com/Leonhart999/remote-control-ios/tree/9478a5e01465e3781f71db241d6ffcef4483cf40) | fix(files): serialize per-batch recv preemption, emit Failed on mid-transfer errors, cancel handshake, and guard retry/completion |
+| `fix/files-and-clipboard` | [`7023c6100a86`](https://github.com/Leonhart999/remote-control-ios/tree/7023c6100a861a9351a195444530d3d30dee199c) | fix(clipfiles): fail Windows IStream read on remote file size mismatch |
+| `fix/host-audio-stream` | [`21a970870b5d`](https://github.com/Leonhart999/remote-control-ios/tree/21a970870b5d4bb593a296cf18d020326ba4efd6) | fix(audio): abort stale lossless PCM24 writer task on close and drop |
+| `fix/host-unlock-and-fec-layout` | [`53bcd5cf4ab2`](https://github.com/Leonhart999/remote-control-ios/tree/53bcd5cf4ab2e76bca78a40015ca149936e15c33) | fix(host,stream): avoid unlock teardown stall via weak inj_tx and make ShardLayout fallible |
+| `fix/hosting-admit-post-dialog` | [`7f5f0c52c680`](https://github.com/Leonhart999/remote-control-ios/tree/7f5f0c52c680ddf0194ada5844520e5f5f5a229f) | fix(hosting): notify UI, reap expired slots, and wake relays after ask dialog |
+| `fix/hosting-and-term` | [`02a07393fba6`](https://github.com/Leonhart999/remote-control-ios/tree/02a07393fba67a3284ab54709d17d473b1e0831d) | fix(hosting): wake serve_term idle timer when last active stream drops |
+| `fix/ios-0.5.1-keybar` | [`d2f638530967`](https://github.com/Leonhart999/remote-control-ios/tree/d2f638530967397752fcd7cef78d6f2e0cbcc530) | Keep keyboard bar controls inside the panel on wide and narrow layouts |
+| `fix/ios-hardening-1.5.0` | [`dde093463003`](https://github.com/Leonhart999/remote-control-ios/tree/dde093463003432bf12caeeaeeef8d4d551e6b42) | fix(ios): harden key permissions, update URL validation, FFI init lock, and CI workflows |
+| `fix/ios-relay-pairing-fallback` | [`52b0b34a63f3`](https://github.com/Leonhart999/remote-control-ios/tree/52b0b34a63f3e36f4e5f311f1037af8fea84ade2) | fix(ios): use PairingScanGate.Result in photo QR scanner |
+| `fix/mac-agent-gui-hwnd-ax-timeout` | [`003cec801d36`](https://github.com/Leonhart999/remote-control-ios/tree/003cec801d368ec54f64453270eb25659823515f) | fix(mac): reject missing hwnd click fallback, check activation/vdisplay bounds, and guard AX timeouts |
+| `fix/mac-cover-wake-multi-reg` | [`fda797686f1e`](https://github.com/Leonhart999/remote-control-ios/tree/fda797686f1e26e8066ff28022627f39476e6da0) | fix(mac): replace single-slot COVER_WAKE with multi-registration CoverWakeGuard |
+| `fix/mac-sck-audio-terminal-stop` | [`f2a42ecfd461`](https://github.com/Leonhart999/remote-control-ios/tree/f2a42ecfd46157a051c9d9eff25eee5a6b1a4de1) | fix(mac): pause ScreenCaptureKit audio reopen on terminal stop causes |
+| `fix/mac-vdisplay-close-fallback` | [`cfe967289cb5`](https://github.com/Leonhart999/remote-control-ios/tree/cfe967289cb543183df6d71e866f0424ef469055) | fix(mac): fall back to physical display when closing virtual display |
+| `fix/macos-stability` | [`7e0d487da3d8`](https://github.com/Leonhart999/remote-control-ios/tree/7e0d487da3d8f513eec4440202363a600cd8b0dd) | fix(mac): pause ScreenCaptureKit audio reopen on terminal stop causes |
+| `fix/mobile-files-trust-text-isolation` | [`4b2160481f9b`](https://github.com/Leonhart999/remote-control-ios/tree/4b2160481f9b2f3712cdca2bf04d622378b2512b) | fix(rc-mobile): enforce peer trust check and isolate text: vs file connections |
+| `fix/peer-loop-preserve-wake` | [`6c6518aef12d`](https://github.com/Leonhart999/remote-control-ios/tree/6c6518aef12dbcb25ebf12a482dc70963949ed60) | Lock desktop viewer to dark theme and refine glass text & trash icon |
+| `fix/rc-relay-guests-downgrade` | [`9f020ba9ea0a`](https://github.com/Leonhart999/remote-control-ios/tree/9f020ba9ea0a6aa15220e8cfb6aca8eabdf5913e) | fix(rc-relay): step down guest list versions cleanly on BadRequest |
+| `fix/rc-relay-macos-middlebox-bind` | [`bc8437a78a18`](https://github.com/Leonhart999/remote-control-ios/tree/bc8437a78a18d2592bc71931bea7fc075ad01778) | fix(rc-relay): support IPv6 literal TLS ServerName and bind test Middlebox on [::1] |
+| `fix/relay-and-rc-relay` | [`24f5f63ee607`](https://github.com/Leonhart999/remote-control-ios/tree/24f5f63ee6075cdb06de034a95aba2a2d33ad3c1) | fix(rc-relay): step down guest list versions cleanly on BadRequest |
+| `fix/relay-per-target-lock` | [`fa42e8ae84b3`](https://github.com/Leonhart999/remote-control-ios/tree/fa42e8ae84b31e89b7bff4a512c4aa01946a0cd2) | fix(relay): isolate guest and invite send locks per relay |
+| `fix/renew-redial-after-relays` | [`6c6518aef12d`](https://github.com/Leonhart999/remote-control-ios/tree/6c6518aef12dbcb25ebf12a482dc70963949ed60) | Lock desktop viewer to dark theme and refine glass text & trash icon |
+| `fix/serve-term-idle-reap` | [`847756237f6c`](https://github.com/Leonhart999/remote-control-ios/tree/847756237f6c960dcc35fd899d3980240827a51b) | fix(hosting): wake serve_term idle timer when last active stream drops |
+| `fix/term-proxy-abort-propagation` | [`15816d273d1c`](https://github.com/Leonhart999/remote-control-ios/tree/15816d273d1cba91e68bec66ed08d07adad78a7f) | fix(term): gracefully close loopback term-proxy TCP to prevent Windows Winsock RST |
+| `fix/vdisplay-install-detach` | [`6c6518aef12d`](https://github.com/Leonhart999/remote-control-ios/tree/6c6518aef12dbcb25ebf12a482dc70963949ed60) | Lock desktop viewer to dark theme and refine glass text & trash icon |
+| `fix/win-clipfiles-size-mismatch` | [`b23aa6a0bb2f`](https://github.com/Leonhart999/remote-control-ios/tree/b23aa6a0bb2f8fd4b0fea0665bb5b7ee78ce4b2e) | fix(clipfiles): fail Windows IStream read on remote file size mismatch |
+| `ios-glass-ui` | [`df65e2cce4d2`](https://github.com/Leonhart999/remote-control-ios/tree/df65e2cce4d21009965e570252cecabef6d01c7b) | ios: Liquid Glass UI redesign (0.2.0) |
+| `ios-v0.4.0` | [`051063c7cef3`](https://github.com/Leonhart999/remote-control-ios/tree/051063c7cef3cb49d6b35592441b4f3ef34aa396) | ios: serialize displayLayer access on main queue and prevent transition layer contention |
+| `ios-v0.4.1` | [`1e303baf4bd3`](https://github.com/Leonhart999/remote-control-ios/tree/1e303baf4bd3d74887386ee70415020143d6deec) | chore(ios): bump version to 0.4.1 |
+| `ios-v0.4.2` | [`03ea015478a1`](https://github.com/Leonhart999/remote-control-ios/tree/03ea015478a193cd3854afa8460c01cb4da2659d) | Fix iOS rotation layout and stabilize session options in 0.4.2 |
+| `ios-v0.4.4` | [`094a7e52c9d1`](https://github.com/Leonhart999/remote-control-ios/tree/094a7e52c9d11898fbb0af6b0b54f29008dcfc16) | Add self-hosted relay deletion in iOS settings |
+| `ios-v0.5.0` | [`f49ff048f7a1`](https://github.com/Leonhart999/remote-control-ios/tree/f49ff048f7a1f19fdc845b3bfb89e93a786ccb48) | Cover screen identity, mute, modifier ownership and Unicode input regressions |
+| `ios-v0.5.5` | [`5ee1e5ab8d06`](https://github.com/Leonhart999/remote-control-ios/tree/5ee1e5ab8d06b681742f3af618c19acb86bf6a7b) | ios: review round 2 fixes |
+| `main` | [`7215f62d668e`](https://github.com/Leonhart999/remote-control-ios/tree/7215f62d668ea0d49d2ab6a4dd55c312793e79c9) | feat(linux): enable GUI CLI commands and desktop AI agent skill |
+| `refactor/unify-plugin-toggles` | [`59b522a7af7d`](https://github.com/Leonhart999/remote-control-ios/tree/59b522a7af7d9a3f3b00cb7833105e3164f5752b) | refactor(ui): pin AI Integration expand button to the far right |
+| `release/ios-v0.6.0` | [`5213d6de68f7`](https://github.com/Leonhart999/remote-control-ios/tree/5213d6de68f75778b284dcb61380dd6f2ee275c1) | fix(ios): harden PiP audio session, clipboard sync, and mouse lock lifecycle |
+| `ui-polish` | [`54ce88a01c51`](https://github.com/Leonhart999/remote-control-ios/tree/54ce88a01c510ca3055d5860bd3d0e0cc947c33b) | remote_control plugin: review round 2 fixes (no remember while a request is pending, exe setting change, fallback role unknown, longer timeouts, clock-safe ordering, ID on request banner) |
+| `update-v0.3.8` | [`f7f231a51775`](https://github.com/Leonhart999/remote-control-ios/tree/f7f231a51775bb8cf2472265dd56a8093f1478ad) | Adapt console plugin 0.2.1 to Remote Control v0.3.8 and its Android app |
+| `update-v0.5.5` | [`aa36282624ba`](https://github.com/Leonhart999/remote-control-ios/tree/aa36282624ba31e9f675e7dc7fa5015a9330ce39) | Merge remote-tracking branch 'upstream/main' into update-v0.5.5 |
