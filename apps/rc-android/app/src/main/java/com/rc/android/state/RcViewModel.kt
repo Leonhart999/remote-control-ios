@@ -14,6 +14,8 @@ import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.media.AudioDeviceCallback
+import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.media.AudioTrack
 import android.net.ConnectivityManager
@@ -982,6 +984,7 @@ class RcViewModel : ViewModel(), NativeCallback {
             return
         }
         initialized = true
+        audioPlayer.setAudioManager(appCtx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager)
         if (cacheCleanup == null) {
             val idle = sendStageDirs.isEmpty() && Companion.fileTransfers.value.none { it.isActive }
             cacheCleanup = fileScope.launch(Dispatchers.IO) {
@@ -1063,10 +1066,7 @@ class RcViewModel : ViewModel(), NativeCallback {
             RcNative.nativeSetEasyTier(if (enabled) saved!!.first else "")
             _ui.update { it.copy(easyTier = it.easyTier.copy(installed = installed, enabled = enabled, room = saved?.second)) }
             RcNative.nativeSetSelfForm(selfForm)
-            val nativeRate = runCatching {
-                AudioTrack.getNativeOutputSampleRate(AudioManager.STREAM_MUSIC)
-            }.getOrDefault(48_000).takeIf { it > 0 } ?: 48_000
-            RcNative.nativeSetAudioDeviceRate(nativeRate)
+            refreshAudioDeviceRate(force = true)
             // Only the fingerprint predates nativeInit. Never publish a pre-init snapshot.
             lastNetworkKey = initialKey
             refreshNetwork(appCtx, force = true)
@@ -1080,6 +1080,7 @@ class RcViewModel : ViewModel(), NativeCallback {
                 .distinctUntilChanged().collect { updateMulticastLock(appCtx) }
         }
         watchNetwork(appCtx)
+        watchAudioDevices(appCtx)
         watchSessionService(appCtx)
     }
 
@@ -1137,6 +1138,9 @@ class RcViewModel : ViewModel(), NativeCallback {
 
     /** The phone tells the native engine itself when the network changes (netwatch on Android can't). */
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private var audioDeviceCallback: AudioDeviceCallback? = null
+    @Volatile
+    private var lastAudioDeviceRate = 0
     private var multicastLock: WifiManager.MulticastLock? = null
     private var lastNetworkKey: String? = null
     // onResume also scans, but must run nativeOnForeground to resume a retained engine.
@@ -1198,6 +1202,46 @@ class RcViewModel : ViewModel(), NativeCallback {
         } catch (e: Throwable) {
             Log.w(TAG, "registerDefaultNetworkCallback failed: ${e.message}")
         }
+    }
+
+    private fun watchAudioDevices(appCtx: Context) {
+        if (audioDeviceCallback != null) return
+        val am = appCtx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+        val cb = object : AudioDeviceCallback() {
+            override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>) {
+                if (addedDevices.any { it.isSink }) audioDeviceMaybeChanged()
+            }
+
+            override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>) {
+                if (removedDevices.any { it.isSink }) audioDeviceMaybeChanged()
+            }
+        }
+        try {
+            am.registerAudioDeviceCallback(cb, mainHandler)
+            audioDeviceCallback = cb
+        } catch (e: Throwable) {
+            Log.w(TAG, "registerAudioDeviceCallback failed: ${e.message}")
+        }
+    }
+
+    private fun audioDeviceMaybeChanged() {
+        if (cleared) return
+        runCatching {
+            lifecycleExecutor.execute {
+                if (!cleared && lastAudioDeviceRate > 0) {
+                    refreshAudioDeviceRate(force = false)
+                }
+            }
+        }
+    }
+
+    private fun refreshAudioDeviceRate(force: Boolean) {
+        val nativeRate = runCatching {
+            AudioTrack.getNativeOutputSampleRate(AudioManager.STREAM_MUSIC)
+        }.getOrDefault(48_000).takeIf { it > 0 } ?: 48_000
+        if (!force && nativeRate == lastAudioDeviceRate) return
+        lastAudioDeviceRate = nativeRate
+        RcNative.nativeSetAudioDeviceRate(nativeRate)
     }
 
     /** Callbacks come in bursts during a switch; act once it has settled. */
@@ -3408,6 +3452,11 @@ class RcViewModel : ViewModel(), NativeCallback {
             runCatching { cm?.unregisterNetworkCallback(cb) }
         }
         networkCallback = null
+        audioDeviceCallback?.let { cb ->
+            val am = appContext?.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+            runCatching { am?.unregisterAudioDeviceCallback(cb) }
+        }
+        audioDeviceCallback = null
         mainHandler.removeCallbacks(privacyTimeout)
         mainHandler.removeCallbacks(launchScan)
         releaseMulticastLock()
