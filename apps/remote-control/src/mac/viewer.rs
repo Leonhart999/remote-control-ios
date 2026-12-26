@@ -37,10 +37,10 @@ use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSApplicationPresentationOptions, NSAutoresizingMaskOptions,
     NSBackingStoreType, NSButton, NSCellImagePosition, NSColor, NSControlStateValueOff,
     NSControlStateValueOn, NSCursor, NSDragOperation, NSDraggingDestination, NSDraggingInfo,
-    NSEvent, NSEventMask, NSEventModifierFlags, NSEventPhase, NSEventType, NSFont,
+    NSEvent, NSEventMask, NSEventModifierFlags, NSEventPhase, NSEventType, NSFloatingWindowLevel, NSFont,
     NSFontWeightMedium, NSFontWeightSemibold, NSImage, NSImageSymbolConfiguration, NSMenu, NSMenuDelegate, NSMenuItem,
     NSMenuItemValidation, NSMenuToolbarItem, NSModalResponse, NSModalResponseCancel,
-    NSModalResponseOK, NSOpenPanel,
+    NSModalResponseOK, NSNormalWindowLevel, NSOpenPanel,
     NSPasteboard, NSPasteboardTypeFileURL, NSResponder, NSScreen, NSSecureTextField, NSSlider,
     NSTextAlignment,
     NSTextField, NSTitlebarSeparatorStyle, NSToolbar, NSToolbarDelegate, NSToolbarDisplayMode,
@@ -1544,6 +1544,7 @@ struct TargetState {
     files_item: RefCell<Option<Retained<NSToolbarItem>>>,
     files_button: RefCell<Option<Retained<NSButton>>>,
     files_popover: RefCell<Option<Retained<files_popover::FilesPopover>>>,
+    pinned: Cell<bool>,
     fullscreen_item: RefCell<Option<Retained<NSToolbarItem>>>,
     session_item: RefCell<Option<Retained<NSToolbarItem>>>,
     watching: Cell<bool>,
@@ -2189,6 +2190,7 @@ fn toolbar_ids() -> Retained<NSArray<NSToolbarItemIdentifier>> {
     let flex = || NSString::from_str(&unsafe { NSToolbarFlexibleSpaceItemIdentifier }.to_string());
     let mut ids = vec![
         NSString::from_str("rc.status"),
+        NSString::from_str("rc.pin"),
         flex(),
         NSString::from_str("rc.displays"),
         NSString::from_str("rc.picture"),
@@ -2212,6 +2214,7 @@ fn toolbar_item(target: &Target, id: &NSToolbarItemIdentifier, insert: bool) -> 
         "rc.picture" => (Panel::Picture.title(), "slider.horizontal.3", Some(Panel::Picture)),
         "rc.sound" => (Panel::Sound.title(), "speaker.wave.2", Some(Panel::Sound)),
         "rc.files" => (tr("文件", "Files"), "arrow.up.arrow.down.circle", None),
+        "rc.pin" => (tr("置顶", "Pin"), "pin", None),
         "rc.fullscreen" => (tr("全屏", "Full Screen"), "arrow.up.left.and.arrow.down.right", None),
         "rc.session" => (tr("会话", "Session"), "ellipsis.circle", None),
         _ => return None,
@@ -2243,18 +2246,24 @@ fn toolbar_item(target: &Target, id: &NSToolbarItemIdentifier, insert: bool) -> 
         }
         return Some(item);
     }
-    if key == "rc.fullscreen" {
+    if matches!(key.as_str(), "rc.pin" | "rc.fullscreen") {
         let item = NSToolbarItem::initWithItemIdentifier(NSToolbarItem::alloc(mtm), id);
         item.setBordered(false);
         item.setLabel(&NSString::from_str(title));
         item.setPaletteLabel(&NSString::from_str(title));
+        let action = if key == "rc.pin" {
+            update_pin_chrome(&item, target.ivars().pinned.get());
+            sel!(togglePin:)
+        } else {
+            update_fullscreen_chrome(&item);
+            if insert {
+                target.ivars().fullscreen_item.replace(Some(item.clone()));
+            }
+            sel!(toggleFull:)
+        };
         unsafe {
             item.setTarget(Some(target));
-            item.setAction(Some(sel!(toggleFull:)));
-        }
-        update_fullscreen_chrome(&item);
-        if insert {
-            target.ivars().fullscreen_item.replace(Some(item.clone()));
+            item.setAction(Some(action));
         }
         return Some(item);
     }
@@ -2398,6 +2407,22 @@ fn update_files_chrome(item: &NSToolbarItem, btn: &NSButton, jobs: &[crate::file
     let tip = if active { tr("文件（传输中）", "Files (Transferring)") } else { title };
     item.setToolTip(Some(&NSString::from_str(tip)));
     btn.setToolTip(Some(&NSString::from_str(tip)));
+}
+
+fn toolbar_item_index(items: &NSArray<NSToolbarItem>, id: &str) -> Option<usize> {
+    let id = NSString::from_str(id);
+    items.iter().position(|item| item.itemIdentifier() == id)
+}
+
+fn update_pin_chrome(item: &NSToolbarItem, pinned: bool) {
+    let (symbol, tip) = if pinned {
+        ("pin.fill", tr("取消置顶", "Stop keeping window on top"))
+    } else {
+        ("pin", tr("置顶窗口", "Keep window on top"))
+    };
+    let tint = pinned.then(NSColor::controlAccentColor);
+    item.setImage(sf_symbol_tinted(symbol, Some(tip), tint.as_deref()).as_deref());
+    item.setToolTip(Some(&NSString::from_str(tip)));
 }
 
 fn update_fullscreen_chrome(item: &NSToolbarItem) {
@@ -2646,8 +2671,11 @@ define_class!(
         }
 
         #[unsafe(method(windowWillEnterFullScreen:))]
-        fn window_will_enter_full_screen(&self, _n: &NSNotification) {
+        fn window_will_enter_full_screen(&self, n: &NSNotification) {
             TRANSITION.store(true, Ordering::Release);
+            if let Some(win) = n.object().and_then(|o| o.downcast::<NSWindow>().ok()) {
+                self.set_pin_windowed(&win, false);
+            }
             leave_game_mouse(false);
             release_all();
             reset_local_cursor();
@@ -2662,7 +2690,8 @@ define_class!(
         }
 
         #[unsafe(method(windowDidFailToEnterFullScreen:))]
-        fn failed_to_enter(&self, _win: &NSWindow) {
+        fn failed_to_enter(&self, win: &NSWindow) {
+            self.set_pin_windowed(win, true);
             TRANSITION.store(false, Ordering::Release);
             cursor_changed();
         }
@@ -2682,7 +2711,10 @@ define_class!(
         }
 
         #[unsafe(method(windowDidExitFullScreen:))]
-        fn window_did_exit_full_screen(&self, _n: &NSNotification) {
+        fn window_did_exit_full_screen(&self, n: &NSNotification) {
+            if let Some(win) = n.object().and_then(|o| o.downcast::<NSWindow>().ok()) {
+                self.set_pin_windowed(&win, true);
+            }
             // Finishing the transition resumes queued fullscreen and group work even without input.
             finish_fullscreen_exit(&FULLSCREEN, &TRANSITION, reset_and_mark_local_cursor, wake_ui);
             refresh_chrome();
@@ -2768,6 +2800,20 @@ define_class!(
             self.ivars().guide.set(Some(alert.window()));
             alert.beginSheetModalForWindow_completionHandler(&owner, None);
             wake_ui();
+        }
+
+        #[unsafe(method(togglePin:))]
+        fn toggle_pin(&self, _sender: Option<&AnyObject>) {
+            let win = UI.with_borrow(|ui| ui.as_ref().map(|ui| ui.window.clone()));
+            let Some(win) = win else { return };
+            let pinned = !self.ivars().pinned.get();
+            self.ivars().pinned.set(pinned);
+            win.setLevel(if pinned { NSFloatingWindowLevel } else { NSNormalWindowLevel });
+            if let Some(items) = win.toolbar().map(|bar| bar.items())
+                && let Some(i) = toolbar_item_index(&items, "rc.pin")
+            {
+                update_pin_chrome(&items.objectAtIndex(i), pinned);
+            }
         }
 
         #[unsafe(method(toggleFull:))]
@@ -2944,6 +2990,22 @@ define_class!(
 );
 
 impl Target {
+    fn set_pin_windowed(&self, win: &NSWindow, windowed: bool) {
+        if self.ivars().pinned.get() {
+            win.setLevel(if windowed { NSFloatingWindowLevel } else { NSNormalWindowLevel });
+        }
+        let Some(bar) = win.toolbar() else { return };
+        let items = bar.items();
+        match (windowed, toolbar_item_index(&items, "rc.pin")) {
+            (false, Some(i)) => bar.removeItemAtIndex(i as isize),
+            (true, None) => {
+                let i = toolbar_item_index(&items, "rc.status").map_or(0, |i| i + 1);
+                bar.insertItemWithItemIdentifier_atIndex(&NSString::from_str("rc.pin"), i as isize);
+            }
+            _ => {}
+        }
+    }
+
     fn new(mtm: MainThreadMarker) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(TargetState::default());
         unsafe { msg_send![super(this), init] }

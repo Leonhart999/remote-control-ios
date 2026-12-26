@@ -15,6 +15,7 @@ use egui::{
     Align, Align2, Color32, CornerRadius, FontId, Id, Layout, Pos2, Rect, Sense, Shadow, Shape,
     Stroke, StrokeKind, UiBuilder, Vec2, text::LayoutJob, vec2,
 };
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::Window;
 
 use crate::{
@@ -205,7 +206,22 @@ enum BarIcon {
     Audio,
     Files,
     More,
+    Pin(bool),
     Fullscreen(bool),
+}
+
+fn bar_icons(detached: bool, fullscreen: bool) -> impl Iterator<Item = BarIcon> {
+    use BarIcon::*;
+    [
+        Some(Monitor),
+        Some(Quality),
+        (!detached).then_some(Audio),
+        Some(Files),
+        Some(More),
+        Some(Fullscreen(fullscreen)),
+    ]
+    .into_iter()
+    .flatten()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -366,6 +382,7 @@ pub(crate) struct GlassRect {
 #[derive(Default, Clone, Copy, Debug)]
 pub(crate) struct ToolbarOutput {
     pub start_drag: bool,
+    pub toggle_pin: bool,
     pub toggle_fullscreen: bool,
     pub toggle_game_mouse: bool,
     pub release_input: bool,
@@ -657,6 +674,7 @@ impl ToolbarUi {
         ui: &mut egui::Ui,
         win: &Window,
         fullscreen: bool,
+        pinned: bool,
     ) -> ToolbarOutput {
         let ctx = ui.ctx().clone();
         let now = Instant::now();
@@ -715,7 +733,7 @@ impl ToolbarUi {
         if fullscreen {
             self.show_fullscreen(&ctx, &info, pal, screen, now, &mut out);
         } else {
-            self.show_windowed(ui, win, &info, pal, &mut out);
+            self.show_windowed(ui, win, &info, pal, pinned, &mut out);
         }
 
         if let Some(pop) = self.popup {
@@ -774,8 +792,13 @@ impl ToolbarUi {
         win: &Window,
         info: &Info,
         pal: Palette,
+        pinned: bool,
         out: &mut ToolbarOutput,
     ) {
+        let pin = matches!(
+            win.window_handle().map(|h| h.as_raw()),
+            Ok(RawWindowHandle::Xlib(_) | RawWindowHandle::Xcb(_))
+        ).then_some(pinned);
         let frame = egui::Frame::NONE.fill(pal.bar_bg);
 
         let resp = egui::Panel::top("rc_caption")
@@ -789,6 +812,8 @@ impl ToolbarUi {
                 let caps_w = CAP_BTN_W * 3.0;
                 let caps_left = bar.right() - caps_w;
                 let left_pad = 14.0;
+                let pin_gap = 6.0;
+                let pin_reserve = if pin.is_some() { pin_gap + ICON_W } else { 0.0 };
 
                 // Measure title & centered control group widths (matches Windows paint_caption).
                 let title = window::name();
@@ -805,7 +830,7 @@ impl ToolbarUi {
                 let disc_label = disconnect_label();
                 let disc_w = DISC_MIN_W_WIN
                     .max(ui.painter().layout_no_wrap(disc_label.to_owned(), bar_font.clone(), pal.disc_fg).size().x + 22.0);
-                let n_icons = if window::detached() { 5 } else { 6 } as f32;
+                let n_icons = bar_icons(window::detached(), false).count() as f32;
                 let icons_w = n_icons * ICON_W + (n_icons - 1.0) * 2.0;
                 let controls_w = badge_w + 14.0 + icons_w + 12.0 + disc_w;
                 let status_text = status_chip_text(false);
@@ -815,21 +840,52 @@ impl ToolbarUi {
                 let total_w = controls_w + status_w;
 
                 let dx = ((bar.width() - controls_w) * 0.5)
-                    .max(left_pad + title_w + if title_w > 0.0 { 14.0 } else { 0.0 })
+                    .max(left_pad + title_w + pin_reserve + if title_w > 0.0 || pin.is_some() { 14.0 } else { 0.0 })
                     .min(bar.width() - caps_w - 8.0 - total_w)
                     .max(left_pad);
                 let group_left = bar.left() + dx;
                 let group_right = (group_left + total_w).min(caps_left);
 
-                // Drag & double-click maximize zones (left of controls + right of controls).
-                let left_drag = Rect::from_min_max(bar.left_top(), Pos2::new(group_left, bar.bottom()));
-                if left_drag.width() > 2.0 {
-                    let drag = ui.interact(left_drag, Id::new("rc_caption_drag_l"), Sense::click_and_drag());
-                    if drag.double_clicked() {
-                        win.set_maximized(!win.is_maximized());
-                    } else if drag.drag_started_by(egui::PointerButton::Primary) {
-                        let _ = win.drag_window();
-                        out.start_drag = true;
+                // Window title on the left, truncated cleanly if narrow, followed by the pin button.
+                let mut shown_title_w = 0.0;
+                if !title.is_empty() {
+                    let title_max_w = (dx - left_pad - pin_reserve - 12.0).max(0.0);
+                    if title_max_w >= 24.0 {
+                        let g = single_line(ui.painter(), &title, title_font, pal.text, title_max_w);
+                        shown_title_w = g.size().x;
+                        let pos = Pos2::new(bar.left() + left_pad, bar.center().y - g.size().y * 0.5);
+                        ui.painter().galley(pos, g, pal.text);
+                    }
+                }
+                let pin_rect = pin.and_then(|pinned| {
+                    let x = bar.left() + left_pad + if shown_title_w > 0.0 { shown_title_w + pin_gap } else { 0.0 };
+                    let r = Rect::from_min_size(
+                        Pos2::new(x, bar.center().y - ICON_H_WIN * 0.5),
+                        Vec2::new(ICON_W, ICON_H_WIN),
+                    );
+                    (r.right() <= group_left - 4.0).then_some((pinned, r))
+                });
+
+                // Drag & double-click maximize zones (around pin on left + right of controls).
+                let left_drag_zones = match pin_rect {
+                    Some((_, r)) => [
+                        Rect::from_min_max(bar.left_top(), Pos2::new(r.left(), bar.bottom())),
+                        Rect::from_min_max(Pos2::new(r.right(), bar.top()), Pos2::new(group_left, bar.bottom())),
+                    ],
+                    None => [
+                        Rect::from_min_max(bar.left_top(), Pos2::new(group_left, bar.bottom())),
+                        Rect::NOTHING,
+                    ],
+                };
+                for (idx, zone) in left_drag_zones.into_iter().enumerate() {
+                    if zone.width() > 2.0 {
+                        let drag = ui.interact(zone, Id::new(("rc_caption_drag_l", idx)), Sense::click_and_drag());
+                        if drag.double_clicked() {
+                            win.set_maximized(!win.is_maximized());
+                        } else if drag.drag_started_by(egui::PointerButton::Primary) {
+                            let _ = win.drag_window();
+                            out.start_drag = true;
+                        }
                     }
                 }
                 let right_drag = Rect::from_min_max(Pos2::new(group_right, bar.top()), Pos2::new(caps_left, bar.bottom()));
@@ -843,14 +899,18 @@ impl ToolbarUi {
                     }
                 }
 
-                // Window title on the left, truncated cleanly if narrow.
-                if !title.is_empty() {
-                    let title_max_w = (dx - left_pad - 12.0).max(0.0);
-                    if title_max_w >= 24.0 {
-                        let g = single_line(ui.painter(), &title, title_font, pal.text, title_max_w);
-                        let pos = Pos2::new(bar.left() + left_pad, bar.center().y - g.size().y * 0.5);
-                        ui.painter().galley(pos, g, pal.text);
-                    }
+                // Pin button right after the device name (X11/XWayland only).
+                if let Some((pinned, r)) = pin_rect {
+                    ui.scope_builder(UiBuilder::new().max_rect(r), |ui| {
+                        let icon = BarIcon::Pin(pinned);
+                        let mut resp = icon_btn(ui, icon, pinned, false, false, false, pal);
+                        if self.popup.is_none() {
+                            resp = resp.on_hover_text(icon_tooltip(icon, false));
+                        }
+                        if resp.clicked() {
+                            out.toggle_pin = true;
+                        }
+                    });
                 }
 
                 // Centered control strip (clipped before caption buttons).
@@ -1049,20 +1109,7 @@ impl ToolbarUi {
         // 2. Action icon buttons
         let detached = window::detached();
         let privacy = !detached && window::privacy_screen();
-        let icons: &[BarIcon] = if detached {
-            &[BarIcon::Monitor, BarIcon::Quality, BarIcon::Files, BarIcon::More, BarIcon::Fullscreen(fullscreen)]
-        } else {
-            &[
-                BarIcon::Monitor,
-                BarIcon::Quality,
-                BarIcon::Audio,
-                BarIcon::Files,
-                BarIcon::More,
-                BarIcon::Fullscreen(fullscreen),
-            ]
-        };
-
-        for (idx, &icon) in icons.iter().enumerate() {
+        for (idx, icon) in bar_icons(detached, fullscreen).enumerate() {
             if idx > 0 {
                 ui.add_space(2.0);
             }
@@ -1072,7 +1119,7 @@ impl ToolbarUi {
                 BarIcon::Audio => self.popup == Some(Popup::Audio),
                 BarIcon::Files => self.popup == Some(Popup::Files),
                 BarIcon::More => matches!(self.popup, Some(Popup::More | Popup::Guide | Popup::Unlock)),
-                BarIcon::Fullscreen(_) => false,
+                BarIcon::Pin(_) | BarIcon::Fullscreen(_) => false,
             };
             let mut resp = icon_btn(ui, icon, active, fullscreen, on_glass, privacy, pal);
             if active {
@@ -1090,6 +1137,7 @@ impl ToolbarUi {
                     BarIcon::Audio => self.toggle_popup(Popup::Audio, resp.rect.center().x),
                     BarIcon::Files => self.toggle_popup(Popup::Files, resp.rect.center().x),
                     BarIcon::More => self.toggle_popup(Popup::More, resp.rect.center().x),
+                    BarIcon::Pin(_) => out.toggle_pin = true,
                     BarIcon::Fullscreen(_) => out.toggle_fullscreen = true,
                 }
             }
@@ -2182,6 +2230,8 @@ fn icon_tooltip(icon: BarIcon, privacy_screen: bool) -> String {
                 }
             }
         }
+        BarIcon::Pin(false) => tr("置顶窗口", "Keep window on top").into(),
+        BarIcon::Pin(true) => tr("取消置顶", "Stop keeping window on top").into(),
         BarIcon::Fullscreen(true) => tr("退出全屏", "Exit full screen").into(),
         BarIcon::Fullscreen(false) => tr("全屏", "Full screen").into(),
     }
@@ -2203,7 +2253,20 @@ fn icon_btn(
     let down = resp.is_pointer_button_down_on();
     let rad = CornerRadius::same((h * 0.5).round() as u8);
 
-    let fill = if down {
+    let pin_on = icon == BarIcon::Pin(true);
+    let fill = if pin_on {
+        let a = if down {
+            if pal.light { 62 } else { 88 }
+        } else if hot {
+            if pal.light { 48 } else { 72 }
+        } else if pal.light {
+            36
+        } else {
+            56
+        };
+        let (r, g, b) = if pal.light { (0x16, 0x7b, 0xe8) } else { (0x34, 0x84, 0xe0) };
+        Some(Color32::from_rgba_unmultiplied(r, g, b, a))
+    } else if down {
         Some(pal.down_for(on_glass))
     } else if hot {
         Some(pal.hover_for(on_glass))
@@ -2218,7 +2281,9 @@ fn icon_btn(
         p.rect_filled(rect, rad, fill);
     }
 
-    let color = if icon == BarIcon::More && privacy_screen {
+    let color = if pin_on {
+        if pal.light { Color32::from_rgb(0x16, 0x7b, 0xe8) } else { Color32::from_rgb(0x6b, 0xb0, 0xff) }
+    } else if icon == BarIcon::More && privacy_screen {
         pal.green
     } else if hot || active {
         pal.text
@@ -2280,6 +2345,37 @@ fn icon_btn(
             if privacy_screen {
                 p.circle_filled(Pos2::new(rect.right() - 5.0, rect.top() + 5.0), 3.0, pal.green);
             }
+        }
+        BarIcon::Pin(pinned) => {
+            // Geometric pushpin matching the sibling toolbar icons (`stroke = 1.5`):
+            // 45° outline when unpinned, upright 0° solid fill when pinned.
+            let (cos_a, sin_a) = if pinned {
+                (1.0_f32, 0.0_f32)
+            } else {
+                let f = std::f32::consts::FRAC_1_SQRT_2;
+                (f, f)
+            };
+            let m = |u: f32, v: f32| pt(8.0 + u * cos_a - v * sin_a, 8.0 + u * sin_a + v * cos_a);
+            if pinned {
+                // Two overlapping convex trapezoids matching the exact same silhouette.
+                let edge = Stroke::new(1.35, color);
+                let head = vec![m(-2.9, -5.2), m(2.9, -5.2), m(2.3, -0.7), m(-2.3, -0.7)];
+                let collar = vec![m(-2.3, -1.1), m(2.3, -1.1), m(4.6, 1.5), m(-4.6, 1.5)];
+                p.add(Shape::convex_polygon(head, color, edge));
+                p.add(Shape::convex_polygon(collar, color, edge));
+            } else {
+                let body = vec![
+                    m(-2.9, -5.2),
+                    m(2.9, -5.2),
+                    m(2.3, -0.9),
+                    m(4.6, 1.5),
+                    m(-4.6, 1.5),
+                    m(-2.3, -0.9),
+                    m(-2.9, -5.2),
+                ];
+                p.add(Shape::line(body, stroke));
+            }
+            p.line_segment([m(0.0, 1.5), m(0.0, 5.7)], stroke);
         }
         BarIcon::Fullscreen(true) => {
             poly(&[(6.0, 2.5), (6.0, 6.0), (2.5, 6.0)]);

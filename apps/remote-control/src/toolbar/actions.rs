@@ -1169,6 +1169,7 @@ fn act(part: Part) {
             window::release_mouse_capture();
             set_popup(|s| &mut s.more_menu, |was| !was);
         }
+        Part::Pin => window::toggle_pin(),
         Part::Full => window::toggle_fullscreen(),
         Part::Disconnect => window::disconnect(),
     }

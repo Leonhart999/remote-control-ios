@@ -176,6 +176,7 @@ pub(super) fn test_look() -> Look {
         input: true,
         released: false,
         full: false,
+        pinned: false,
         monitor_idx: 0,
         remembered_dpi: 0,
         remember_monitor_dpi: false,

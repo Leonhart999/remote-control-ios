@@ -36,7 +36,7 @@ use winit::{
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy},
     keyboard::{KeyCode, ModifiersState, PhysicalKey},
     platform::scancode::PhysicalKeyExtScancode,
-    window::{CursorGrabMode, Fullscreen, Window, WindowId},
+    window::{CursorGrabMode, Fullscreen, Window, WindowId, WindowLevel},
 };
 
 use crate::{
@@ -2279,6 +2279,7 @@ struct ActiveViewer {
     cursor_phys: Option<(f64, f64)>,
     video_rect_phys: [f32; 4],
     fullscreen: bool,
+    pinned: bool,
     minimize_requested: bool,
     game_mouse: bool,
     game_auto: game_mouse::AutoState,
@@ -2378,6 +2379,7 @@ impl ViewerApp {
             cursor_phys: None,
             video_rect_phys: [0.0; 4],
             fullscreen: start_full,
+            pinned: false,
             minimize_requested: false,
             game_mouse: false,
             game_auto: game_mouse::AutoState::default(),
@@ -2436,7 +2438,13 @@ impl ActiveViewer {
         }
         self.fullscreen = on;
         FULLSCREEN.store(on, Ordering::Release);
+        if self.pinned && on {
+            self.window.set_window_level(WindowLevel::Normal);
+        }
         self.window.set_fullscreen(on.then_some(Fullscreen::Borderless(None)));
+        if self.pinned && !on {
+            self.window.set_window_level(WindowLevel::AlwaysOnTop);
+        }
         let sz = self.window.inner_size();
         self.gpu.reconfigure(sz.width, sz.height, on);
         self.window.request_redraw();
@@ -2595,7 +2603,7 @@ impl ActiveViewer {
 
         let mut tb_out = toolbar::ToolbarOutput::default();
         let mut out = self.ctx.run_ui(raw, |ui| {
-            tb_out = self.toolbar.show(ui, &self.window, self.fullscreen);
+            tb_out = self.toolbar.show(ui, &self.window, self.fullscreen, self.pinned);
         });
         if self.toolbar.has_popup() && self.game_mouse {
             self.stop_game_mouse();
@@ -2670,6 +2678,11 @@ impl ActiveViewer {
         }
         if tb_out.minimize {
             self.minimize();
+        }
+        if tb_out.toggle_pin {
+            self.pinned = !self.pinned;
+            self.window.set_window_level(if self.pinned { WindowLevel::AlwaysOnTop } else { WindowLevel::Normal });
+            self.window.request_redraw();
         }
         if tb_out.toggle_fullscreen {
             self.set_fullscreen(!self.fullscreen);

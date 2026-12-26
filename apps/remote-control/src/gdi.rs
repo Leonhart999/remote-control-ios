@@ -1345,6 +1345,52 @@ impl Canvas {
         }
     }
 
+    /// Anti-aliased filled simple polygon with optional SDF outward `expand` (pixels).
+    pub fn aa_polygon_fill(&self, points: &[(f32, f32)], expand: f32, color: COLORREF, alpha: f32) {
+        if self.bits.is_null() || points.len() < 3 || alpha <= 0.0 {
+            return;
+        }
+        self.flush();
+        let alpha = alpha.clamp(0.0, 1.0);
+        let (h, stride) = (self.size.bottom.max(1), self.stride.max(1));
+        let pad = expand.max(0.0) + 1.0;
+        let (mut min_x, mut max_x) = (f32::MAX, f32::MIN);
+        let (mut min_y, mut max_y) = (f32::MAX, f32::MIN);
+        for &(px, py) in points {
+            min_x = min_x.min(px);
+            max_x = max_x.max(px);
+            min_y = min_y.min(py);
+            max_y = max_y.max(py);
+        }
+        let (x0, x1) = self.clip_x_bounds((min_x - pad).floor() as i32, (max_x + pad).ceil() as i32);
+        let y0 = (min_y - pad).floor().max(0.0) as i32;
+        let y1 = (max_y + pad).ceil().min(h as f32) as i32;
+        let n = points.len();
+        for y in y0..y1 {
+            let py = y as f32 + 0.5;
+            let row = unsafe { self.bits.add((y * stride) as usize) };
+            for x in x0..x1 {
+                let px = x as f32 + 0.5;
+                let mut d = f32::MAX;
+                let mut inside = false;
+                for i in 0..n {
+                    let a = points[i];
+                    let b = points[(i + 1) % n];
+                    d = d.min(segment_distance(a, b, px, py));
+                    if ((a.1 > py) != (b.1 > py)) && (px < (b.0 - a.0) * (py - a.1) / (b.1 - a.1) + a.0) {
+                        inside = !inside;
+                    }
+                }
+                let sd = if inside { -d } else { d } - expand;
+                let cov = (0.5 - sd).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    let p = unsafe { &mut *row.add(x as usize) };
+                    self.blend_px(p, color, cov * alpha);
+                }
+            }
+        }
+    }
+
     /// Anti-aliased filled disc at fractional center/radius.
     pub fn aa_disc(&self, cx: f32, cy: f32, radius: f32, color: COLORREF, alpha: f32) {
         if self.bits.is_null() || radius <= 0.0 || alpha <= 0.0 {

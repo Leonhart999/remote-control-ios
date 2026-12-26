@@ -79,6 +79,8 @@ pub(super) fn tip(part: Part, look: &Look) -> Option<String> {
                 }
             }
         }
+        Part::Pin if look.pinned => tr("取消置顶", "Stop keeping window on top").into(),
+        Part::Pin => tr("置顶窗口", "Keep window on top").into(),
         Part::Full if look.full => tr("退出全屏", "Exit full screen").into(),
         Part::Full => tr("全屏", "Full screen").into(),
     })
@@ -152,13 +154,12 @@ fn layout(px: &dyn Fn(i32) -> i32, m: &Metrics, h: i32, x0: i32, badge_w: i32, e
     }
     // A new window can freely switch displays on its own, while session-wide
     // audio stays on the main window so audio is never duplicated.
-    let icons: &[Part] = if window::detached() {
-        &[Part::Monitor, Part::Quality, Part::Files, Part::More, Part::Full]
-    } else {
-        &[Part::Monitor, Part::Quality, Part::Audio, Part::Files, Part::More, Part::Full]
-    };
+    let detached = window::detached();
     let (t, b) = span(m.icon_h);
-    for &p in icons {
+    for p in [Part::Monitor, Part::Quality, Part::Audio, Part::Files, Part::More, Part::Full] {
+        if p == Part::Audio && detached {
+            continue;
+        }
         let w = px(m.icon_w);
         parts.push((p, rect(x, t, x + w, b)));
         x += w + px(2);
@@ -179,6 +180,23 @@ fn layout(px: &dyn Fn(i32) -> i32, m: &Metrics, h: i32, x0: i32, badge_w: i32, e
         r
     });
     Layout { parts, seps, note, right: x }
+}
+
+fn caption_pin_rect(px: &dyn Fn(i32) -> i32, x: i32, h: i32) -> RECT {
+    let t = (h - px(IN_CAPTION.icon_h)) / 2;
+    rect(x, t, x + px(IN_CAPTION.icon_w), t + px(IN_CAPTION.icon_h))
+}
+
+#[test]
+fn pin_lives_next_to_title_and_not_in_center_strip() {
+    let mut look = super::tests::test_look();
+    for full in [false, true] {
+        look.full = full;
+        let controls = layout(&|x| x, &IN_CAPTION, CAPTION, 0, 30, 40, 0, &look).parts;
+        assert!(!controls.iter().any(|(p, _)| *p == Part::Pin));
+    }
+    let pin = caption_pin_rect(&|x| x, 100, CAPTION);
+    assert_eq!((pin.left, pin.top, pin.right, pin.bottom), (100, 4, 130, 30));
 }
 
 impl Layout {
@@ -321,12 +339,25 @@ fn paint_parts(c: &Canvas, lay: &Layout, dy: i32, h: i32, m: &Metrics, look: &Lo
                 c.text(&r, disconnect_label(), p.font, rgb(fg), true);
             }
             _ => {
+                let pin_on = *part == Part::Pin && look.pinned;
                 let open = (*part == Part::Quality && p.menu)
                     || (*part == Part::Audio && p.audio_menu)
                     || (*part == Part::Files && p.files_menu)
                     || (*part == Part::Monitor && p.monitor_menu)
                     || (*part == Part::More && p.more_menu);
-                if glass {
+                let light = pal.bar_bg > 0x808080;
+                if pin_on {
+                    let a = if down {
+                        if light { 0.24 } else { 0.34 }
+                    } else if hot {
+                        if light { 0.19 } else { 0.28 }
+                    } else if light {
+                        0.14
+                    } else {
+                        0.22
+                    };
+                    c.round_alpha(&r, pill_r, Some((rgb(pal.primary), a)), None);
+                } else if glass {
                     let bg = if down {
                         Some(pal.glass_down)
                     } else if hot {
@@ -353,7 +384,9 @@ fn paint_parts(c: &Canvas, lay: &Layout, dy: i32, h: i32, m: &Metrics, look: &Lo
                         c.round(&r, pill_r, Some(rgb(fill)), None);
                     }
                 }
-                let color = if *part == Part::More && look.privacy_screen {
+                let color = if pin_on {
+                    if light { pal.primary } else { mix(pal.primary_hover, 0xffffff, 0.20) }
+                } else if *part == Part::More && look.privacy_screen {
                     pal.green
                 } else if hot || open {
                     pal.text
@@ -432,17 +465,26 @@ fn draw_caption(hwnd: HWND, c: &mut Canvas) -> Vec<(Hot, RECT)> {
     let note_w = c.text_width(released_note(), f);
     let active = unsafe { GetForegroundWindow() } == hwnd;
     let left = px(14);
+    let pin_w = px(IN_CAPTION.icon_w);
+    let pin_gap = px(6);
     let w = c.size.right;
     let cw = px(CAP_W);
     let mut lay = layout(&px, &IN_CAPTION, h, 0, badge_w, end_w, note_w, &look);
     // Centred flat in the title bar; a narrow window shifts left of the caption
     // buttons, never overlapping them (device name truncates with ellipsis).
     let controls_w = lay.parts.last().map_or(0, |(_, r)| r.right);
-    let dx = ((w - controls_w) / 2).max(left + name_w + px(14)).min(w - cw * 3 - px(8) - lay.right);
+    let dx = ((w - controls_w) / 2)
+        .max(left + name_w + pin_gap + pin_w + px(14))
+        .min(w - cw * 3 - px(8) - lay.right);
     lay.shift(dx);
     let controls_left = lay.parts.first().map_or(w - cw * 3 - px(8), |(_, r)| r.left);
-    let name_max_w = (controls_left - left - px(12)).max(px(32));
-    c.text(&rect(left, 0, left + (name_w + 2).min(name_max_w), h), &name, name_f, rgb(if active { pal.text } else { pal.text2 }), false);
+    let name_max_w = (controls_left - left - pin_gap - pin_w - px(12)).max(px(32));
+    let shown_name_w = (name_w + 2).min(name_max_w);
+    c.text(&rect(left, 0, left + shown_name_w, h), &name, name_f, rgb(if active { pal.text } else { pal.text2 }), false);
+    let pin_r = caption_pin_rect(&px, left + shown_name_w + pin_gap, h);
+    if pin_r.right <= controls_left - px(4) {
+        lay.parts.push((Part::Pin, pin_r));
+    }
     let (hover, pressed, stats, menu, audio_menu, files_menu, monitor_menu, more_menu) = with(|s| {
         (
             s.hover.map(|h| h.0),
@@ -1773,6 +1815,7 @@ fn set_gpu_glass_mode(hwnd: HWND, enable: bool, cur: &mut bool, extra_ex: WINDOW
     }
     *cur = enable;
     unsafe {
+        let extra_ex = extra_ex | (WINDOW_EX_STYLE(GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32) & WS_EX_TOPMOST);
         if enable {
             theme::disable_floating_backdrop(hwnd);
             let style = WS_POPUP.0 as isize;
@@ -2306,6 +2349,33 @@ fn icon(c: &Canvas, part: Part, r: &RECT, pf: &dyn Fn(f32) -> f32, color: COLORR
                 let (dx, dy) = p(x, 8.0);
                 c.circle(dx.round() as i32, dy.round() as i32, dr, Some(color), None);
             }
+        }
+        Part::Pin => {
+            // Geometric pushpin matching the sibling toolbar icons (`w = pf(1.5)`):
+            // 45° outline when unpinned, upright 0° solid fill when pinned.
+            let (cos_a, sin_a) = if look.pinned {
+                (1.0_f32, 0.0_f32)
+            } else {
+                let f = std::f32::consts::FRAC_1_SQRT_2;
+                (f, f)
+            };
+            let pt = |u: f32, v: f32| p(8.0 + u * cos_a - v * sin_a, 8.0 + u * sin_a + v * cos_a);
+            let body = [
+                pt(-2.9, -5.2),
+                pt(2.9, -5.2),
+                pt(2.3, -0.9),
+                pt(4.6, 1.5),
+                pt(-4.6, 1.5),
+                pt(-2.3, -0.9),
+            ];
+            if look.pinned {
+                c.aa_polygon_fill(&body, w * 0.45, color, 1.0);
+            } else {
+                let mut closed = [body[0]; 7];
+                closed[..6].copy_from_slice(&body);
+                c.lines(&closed, w, color);
+            }
+            c.lines(&[pt(0.0, 1.5), pt(0.0, 5.7)], w, color);
         }
         Part::Full if look.full => {
             line(&[(6.0, 2.5), (6.0, 6.0), (2.5, 6.0)]);

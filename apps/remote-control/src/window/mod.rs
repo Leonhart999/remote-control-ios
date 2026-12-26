@@ -81,7 +81,7 @@ pub use unlock_dialog::{
     close as close_unlock_dialog, on_result as on_unlock_result, open as open_unlock_dialog,
 };
 pub use placement::{fullscreen, initial_client_size, toggle_fullscreen};
-pub(crate) use placement::{video_dest, video_top_px};
+pub(crate) use placement::{pinned, toggle_pin, video_dest, video_top_px};
 
 use cursor_state::{clear_built_cursors, handle_app_cursor, refresh_cursor, set_cursor};
 use detached::{
@@ -227,6 +227,7 @@ struct ViewerProfile {
 pub(crate) struct WindowUi {
     pub(crate) boss_show: Cell<Option<(SHOW_WINDOW_CMD, bool)>>,
     pending_reveal: Cell<Option<(bool, bool)>>,
+    pinned: Cell<bool>,
     pub(crate) start_fullscreen_after_boss: Cell<bool>,
 }
 
@@ -235,6 +236,7 @@ impl WindowUi {
         Self {
             boss_show: Cell::new(None),
             pending_reveal: Cell::new(None),
+            pinned: Cell::new(false),
             start_fullscreen_after_boss: Cell::new(false),
         }
     }

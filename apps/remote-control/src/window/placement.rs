@@ -347,6 +347,20 @@ pub fn fullscreen() -> bool {
     win.placement.full_wp.lock().unwrap_or_else(|e| e.into_inner()).is_some()
 }
 
+pub(crate) fn pinned() -> bool {
+    super::ui_ctx().local.pinned.get()
+}
+
+pub(crate) fn toggle_pin() {
+    let ctx = super::ui_ctx();
+    let next = !ctx.local.pinned.get();
+    let z = if next { HWND_TOPMOST } else { HWND_NOTOPMOST };
+    if unsafe { SetWindowPos(hwnd(), Some(z), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) }.is_ok() {
+        ctx.local.pinned.set(next);
+        crate::toolbar::refresh();
+    }
+}
+
 /// The window fills its display without a frame, or gets its frame back.
 pub fn toggle_fullscreen() {
     let hwnd = hwnd();
@@ -372,7 +386,8 @@ pub(super) fn toggle_fullscreen_on_ui(hwnd: HWND) {
             Some(wp) => {
                 SetWindowLongPtrW(hwnd, GWL_STYLE, (WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN | visible).0 as isize);
                 let _ = SetWindowPlacement(hwnd, &wp);
-                let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
+                let (z, flags) = if pinned() { (Some(HWND_TOPMOST), SWP_NOACTIVATE) } else { (None, SWP_NOZORDER) };
+                let _ = SetWindowPos(hwnd, z, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED | flags);
                 log!("full screen off");
             }
             None => {
@@ -385,7 +400,7 @@ pub(super) fn toggle_fullscreen_on_ui(hwnd: HWND) {
                 SetWindowLongPtrW(hwnd, GWL_STYLE, (WS_POPUP | WS_CLIPCHILDREN | visible).0 as isize);
                 let _ = SetWindowPos(
                     hwnd,
-                    Some(HWND_TOP),
+                    Some(if pinned() { HWND_NOTOPMOST } else { HWND_TOP }),
                     r.left,
                     r.top,
                     r.right - r.left,
@@ -414,6 +429,38 @@ mod tests {
         WindowPref, clamp_rect_to_work_area, load_window_pref_from, parse_window_pref_line, save_window_pref_to,
     };
     use windows::Win32::Foundation::RECT;
+
+    #[test]
+    fn pin_toggles_a_viewers_native_z_order_without_activating_it() {
+        use crate::window::{ViewerWindowHandle, WindowInstance};
+        use std::sync::{Arc, atomic::Ordering};
+        use windows::{Win32::UI::WindowsAndMessaging::*, core::w};
+
+        let viewer = ViewerWindowHandle(Arc::new(WindowInstance::empty()));
+        let hwnd = unsafe {
+            // Windows only assigns a z-order band once the window is shown.
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, w!("STATIC"), None, WS_POPUP | WS_VISIBLE,
+                -32000, -32000, 1, 1, None, None, None, None,
+            ).unwrap()
+        };
+        viewer.0.window.store(hwnd.0 as isize, Ordering::Relaxed);
+        viewer.with(|| {
+            let active = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow() };
+            assert!(!super::pinned());
+            for pinned in [true, false] {
+                super::toggle_pin();
+                assert_eq!(super::pinned(), pinned);
+                let style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
+                assert_eq!(style & WS_EX_TOPMOST.0 != 0, pinned);
+                assert_eq!(unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow() }, active);
+                let mut bounds = RECT::default();
+                unsafe { GetWindowRect(hwnd, &mut bounds).unwrap() };
+                assert_eq!((bounds.left, bounds.top, bounds.right, bounds.bottom), (-32000, -32000, -31999, -31999));
+            }
+        });
+        unsafe { DestroyWindow(hwnd).unwrap() };
+    }
 
     #[test]
     fn window_pref_round_trip_and_isolation() {
