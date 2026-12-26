@@ -449,6 +449,45 @@ fn mark_failed(inner: &Inner, job_id: &str, can_retry: bool, err: String) {
     }
 }
 
+async fn recv_text(conn: &Connection, inner: &Inner, peer_id: &str) -> Result<()> {
+    use rc_proto::files::{MAX_MSG, WireMsg, decode_msg, encode_msg};
+
+    ensure!(rc_net::net::is_file_path_allowed(conn), "{PATH_ERR}");
+    let (mut send, mut recv) = conn.accept_bi().await?;
+    let mut len_buf = [0u8; 4];
+    recv.read_exact(&mut len_buf).await?;
+    let len = u32::from_be_bytes(len_buf) as usize;
+    ensure!(len <= MAX_MSG, "file control message too large");
+    let mut body = vec![0u8; len];
+    recv.read_exact(&mut body).await?;
+    let text = match decode_msg(&body)? {
+        WireMsg::TextPush { text } => text,
+        other => {
+            if let Ok(buf) = encode_msg(&WireMsg::Error {
+                message: "file transfer not allowed on text connection".into(),
+            }) {
+                let _ = send.write_all(&buf).await;
+                let _ = send.finish();
+                let _ = tokio::time::timeout(Duration::from_millis(200), send.stopped()).await;
+            }
+            conn.close(rc_proto::proto::CLOSE_DENIED.into(), b"text only");
+            bail!("unexpected message on text connection: {other:?}");
+        }
+    };
+    validate_text(&text)?;
+    let payload = json!({
+        "type": "text",
+        "peer": peer_id,
+        "text": text,
+        "updated_at_ms": TransferJobSnapshot::now_ms(),
+    });
+    inner.cb.on_file_pending(&payload.to_string());
+    send.write_all(&encode_msg(&WireMsg::BatchDone)?).await?;
+    let _ = send.finish();
+    let _ = tokio::time::timeout(Duration::from_secs(2), send.stopped()).await;
+    Ok(())
+}
+
 pub(super) async fn serve_incoming(inner: Arc<Inner>, conn: Connection) {
     if !rc_net::net::is_file_path_allowed(&conn) {
         conn.close(0u32.into(), b"public-relay");
@@ -458,7 +497,10 @@ pub(super) async fn serve_incoming(inner: Arc<Inner>, conn: Connection) {
         conn.close(rc_proto::proto::CLOSE_NOT_MET.into(), b"invalid file identity");
         return;
     };
-    let identity = proof.strip_prefix("text:").unwrap_or(&proof);
+    let (is_text, identity) = match proof.strip_prefix("text:") {
+        Some(rest) => (true, rest),
+        None => (false, proof.as_str()),
+    };
     let peer = if identity.is_empty() {
         conn.remote_id()
     } else if let Ok(p) = rc_ident::proof::DeviceProof::check(identity, &conn.remote_id(), rc_ident::proof::unix_now()) {
@@ -471,13 +513,29 @@ pub(super) async fn serve_incoming(inner: Arc<Inner>, conn: Connection) {
         conn.close(0u32.into(), b"self");
         return;
     }
+    let trusted = {
+        let st = inner.store.lock().unwrap();
+        st.is_remembered(&peer) && !st.is_forgotten(&peer)
+    };
+    if !trusted {
+        conn.close(rc_proto::proto::CLOSE_DENIED.into(), b"untrusted peer");
+        return;
+    }
     let peer_id = peer.to_string();
+    if is_text {
+        while conn.close_reason().is_none() {
+            if recv_text(&conn, &inner, &peer_id).await.is_err() {
+                break;
+            }
+        }
+        return;
+    }
     while conn.close_reason().is_none() {
         let job_id = new_job_id();
         let cancel = CancellationToken::new();
         inner.file_manager.state.lock().unwrap().recv_cancels.insert(job_id.clone(), cancel.clone());
         let dest = inner.file_manager.dest_dir.lock().unwrap().clone();
-        let (snap_inner, text_inner, text_peer) = (inner.clone(), inner.clone(), peer_id.clone());
+        let (snap_inner, conn_text) = (inner.clone(), conn.clone());
         let started = Arc::new(AtomicBool::new(false));
         let started_c = started.clone();
         let res = recv_batch(
@@ -491,15 +549,9 @@ pub(super) async fn serve_incoming(inner: Arc<Inner>, conn: Connection) {
                 started_c.store(true, Ordering::Relaxed);
                 snap_inner.file_manager.update_snapshot(&snap_inner, snap);
             },
-            move |text| {
-                let payload = json!({
-                    "type": "text",
-                    "peer": text_peer,
-                    "text": text,
-                    "updated_at_ms": TransferJobSnapshot::now_ms(),
-                });
-                text_inner.cb.on_file_pending(&payload.to_string());
-                Ok(())
+            move |_text| {
+                conn_text.close(rc_proto::proto::CLOSE_DENIED.into(), b"files only");
+                bail!("text push not allowed on file connection")
             },
         )
         .await;
@@ -659,6 +711,7 @@ mod tests {
         );
         pstate.conn = Some(c_res?);
         inner.peers.lock().unwrap().insert(ep_peer.id(), pstate);
+        inner.store.lock().unwrap().upsert_device(&ep_peer.id(), Some("peer"), None, &[], Some(true), 0);
         *inner.endpoint.lock().unwrap() = Some(ep_mobile.clone());
 
         let spawn_peer_recv = |ep: Endpoint, dst: PathBuf| {
@@ -717,6 +770,132 @@ mod tests {
         }).await;
         peer_recv2.await?;
         assert_eq!(std::fs::read(dir.join("peer_recv2/retry.txt"))?, b"retried ok");
+
+        ep_peer.close().await;
+        ep_mobile.close().await;
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    async fn assert_closed_denied(conn: &Connection) {
+        let err = timeout(Duration::from_secs(5), conn.closed())
+            .await
+            .expect("timed out waiting for connection close");
+        match err {
+            iroh::endpoint::ConnectionError::ApplicationClosed(close) => {
+                assert_eq!(
+                    u32::try_from(close.error_code.into_inner()).ok(),
+                    Some(rc_proto::proto::CLOSE_DENIED),
+                    "expected CLOSE_DENIED, got {close:?}"
+                );
+            }
+            other => panic!("expected ApplicationClosed(CLOSE_DENIED), got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn untrusted_and_forgotten_peers_are_rejected() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("rc-mobile-trust-{}", new_job_id()));
+        let recv_dir = dir.join("recv");
+        std::fs::create_dir_all(&dir)?;
+
+        let (tx_ev, mut rx_ev) = mpsc::unbounded_channel();
+        let inner = super::super::keep_tests::offline_inner_with_file_events(&dir, Some(tx_ev));
+        inner.file_manager.set_dest_dir(recv_dir.clone());
+
+        let mk = || {
+            Endpoint::builder(Minimal).relay_mode(RelayMode::Disabled).clear_ip_transports().bind_addr("127.0.0.1:0").unwrap()
+        };
+        let ep_mobile = mk().alpns(vec![FILES_ALPN.to_vec()]).bind().await?;
+        let ep_peer = mk().bind().await?;
+        let mobile_addr = EndpointAddr::new(ep_mobile.id()).with_ip_addr(ep_mobile.bound_sockets()[0]);
+
+        // 1. Untrusted (never remembered) peer is rejected with CLOSE_DENIED and writes no files.
+        let (inner_srv, ep_mobile_c) = (inner.clone(), ep_mobile.clone());
+        let srv = tokio::spawn(async move {
+            let conn = ep_mobile_c.accept().await.unwrap().await.unwrap();
+            serve_incoming(inner_srv, conn).await;
+        });
+        let conn = ep_peer.connect(mobile_addr.clone(), FILES_ALPN).await?;
+        rc_net::net::send_file_identity(&conn, "").await?;
+        assert_closed_denied(&conn).await;
+        srv.await?;
+        assert!(!recv_dir.exists());
+
+        // 2. Forgotten peer is also rejected with CLOSE_DENIED and delivers nothing.
+        inner.store.lock().unwrap().upsert_device(&ep_peer.id(), Some("peer"), None, &[], Some(true), 0);
+        inner.store.lock().unwrap().mark_forgotten(&ep_peer.id());
+        let (inner_srv, ep_mobile_c) = (inner.clone(), ep_mobile.clone());
+        let srv = tokio::spawn(async move {
+            let conn = ep_mobile_c.accept().await.unwrap().await.unwrap();
+            serve_incoming(inner_srv, conn).await;
+        });
+        let conn = ep_peer.connect(mobile_addr, FILES_ALPN).await?;
+        rc_net::net::send_file_identity(&conn, "text:").await?;
+        assert_closed_denied(&conn).await;
+        srv.await?;
+        assert!(!recv_dir.exists());
+        assert!(matches!(rx_ev.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+
+        ep_peer.close().await;
+        ep_mobile.close().await;
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn text_and_file_connections_are_strictly_isolated() -> Result<()> {
+        use rc_proto::files::{Entry, WireMsg, decode_msg, encode_msg};
+
+        let dir = std::env::temp_dir().join(format!("rc-mobile-iso-{}", new_job_id()));
+        let recv_dir = dir.join("recv");
+        std::fs::create_dir_all(&dir)?;
+
+        let (tx_ev, mut rx_ev) = mpsc::unbounded_channel();
+        let inner = super::super::keep_tests::offline_inner_with_file_events(&dir, Some(tx_ev));
+        inner.file_manager.set_dest_dir(recv_dir.clone());
+
+        let mk = || {
+            Endpoint::builder(Minimal).relay_mode(RelayMode::Disabled).clear_ip_transports().bind_addr("127.0.0.1:0").unwrap()
+        };
+        let ep_mobile = mk().alpns(vec![FILES_ALPN.to_vec()]).bind().await?;
+        let ep_peer = mk().bind().await?;
+        let mobile_addr = EndpointAddr::new(ep_mobile.id()).with_ip_addr(ep_mobile.bound_sockets()[0]);
+        inner.store.lock().unwrap().upsert_device(&ep_peer.id(), Some("peer"), None, &[], Some(true), 0);
+
+        // 1. A `text:` connection cannot send files (BatchHeader is rejected, no files written).
+        let (inner_srv, ep_mobile_c) = (inner.clone(), ep_mobile.clone());
+        let srv = tokio::spawn(async move {
+            let conn = ep_mobile_c.accept().await.unwrap().await.unwrap();
+            serve_incoming(inner_srv, conn).await;
+        });
+        let conn = ep_peer.connect(mobile_addr.clone(), FILES_ALPN).await?;
+        rc_net::net::send_file_identity(&conn, "text:").await?;
+        let (mut send, mut recv) = conn.open_bi().await?;
+        let hdr = WireMsg::BatchHeader {
+            batch_id: [1u8; 16],
+            entries: vec![Entry { relative: "blocked.txt".into(), size: 4, is_dir: false }],
+        };
+        send.write_all(&encode_msg(&hdr)?).await?;
+        let reply = recv.read_to_end(1024).await?;
+        assert!(matches!(decode_msg(&reply[4..])?, WireMsg::Error { .. }));
+        drop((send, recv));
+        assert_closed_denied(&conn).await;
+        srv.await?;
+        assert!(!recv_dir.exists());
+
+        // 2. A non-`text:` file connection cannot deliver text (TextPush is rejected, no pending event).
+        let (inner_srv, ep_mobile_c) = (inner.clone(), ep_mobile.clone());
+        let srv = tokio::spawn(async move {
+            let conn = ep_mobile_c.accept().await.unwrap().await.unwrap();
+            serve_incoming(inner_srv, conn).await;
+        });
+        let conn = ep_peer.connect(mobile_addr, FILES_ALPN).await?;
+        rc_net::net::send_file_identity(&conn, "").await?;
+        assert!(send_text(&conn, "sneaky text").await.is_err());
+        assert_closed_denied(&conn).await;
+        srv.await?;
+        assert!(matches!(rx_ev.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
 
         ep_peer.close().await;
         ep_mobile.close().await;
