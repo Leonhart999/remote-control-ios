@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs,
     net::SocketAddr,
     path::{Path, PathBuf},
@@ -1162,7 +1162,9 @@ impl Session {
     }
 }
 
-type Forward = (EndpointId, Option<std::sync::mpsc::Sender<()>>);
+// A member can receive a Meet before its outbound forward is ready.
+type RoomPeers = BTreeMap<EndpointId, Option<u16>>;
+type Forward = (EndpointId, std::sync::mpsc::Sender<()>);
 struct State {
     generation: u64,
     port: Option<u16>,
@@ -1173,7 +1175,6 @@ struct State {
     done: Option<tokio::sync::oneshot::Receiver<()>>,
     tx: Option<mpsc::Sender<Forward>>,
     ports: HashMap<EndpointId, u16>,
-    peers: BTreeSet<EndpointId>,
     status: String,
 }
 pub(super) struct Plugin {
@@ -1182,7 +1183,7 @@ pub(super) struct Plugin {
     me: EndpointId,
     rt: tokio::runtime::Handle,
     state: Arc<Mutex<State>>,
-    peers_tx: watch::Sender<Vec<EndpointId>>,
+    peers_tx: watch::Sender<RoomPeers>,
 }
 impl Plugin {
     pub fn new(me: EndpointId) -> Self {
@@ -1210,10 +1211,9 @@ impl Plugin {
                 done: None,
                 tx: None,
                 ports: HashMap::new(),
-                peers: BTreeSet::new(),
                 status,
             })),
-            peers_tx: watch::channel(Vec::new()).0,
+            peers_tx: watch::channel(RoomPeers::new()).0,
         }
     }
     pub fn available(&self) -> bool {
@@ -1222,22 +1222,29 @@ impl Plugin {
     pub fn status(&self) -> String {
         self.state.lock().unwrap().status.clone()
     }
-    pub fn subscribe_peers(&self) -> watch::Receiver<Vec<EndpointId>> {
-        self.peers_tx.subscribe()
+    pub fn subscribe_peers(&self) -> watch::Receiver<RoomPeers> {
+        let mut rx = self.peers_tx.subscribe();
+        rx.mark_changed();
+        rx
     }
     pub fn has_peer(&self, id: EndpointId) -> bool {
-        self.state.lock().unwrap().peers.contains(&id)
+        self.peers_tx.borrow().contains_key(&id)
     }
-    fn retire(s: &mut State, peers_tx: &watch::Sender<Vec<EndpointId>>) {
+    #[cfg(test)]
+    pub fn set_test_peers(&self, peers: &[(EndpointId, Option<u16>)]) {
+        self.peers_tx.send_replace(peers.iter().copied().collect());
+    }
+    fn retire(s: &mut State, peers_tx: &watch::Sender<RoomPeers>) {
         s.generation += 1;
         s.tx.take();
         s.job.take();
         s.done.take();
         s.ports.clear();
-        if !s.peers.is_empty() {
-            s.peers.clear();
-            let _ = peers_tx.send(Vec::new());
-        }
+        peers_tx.send_if_modified(|peers| {
+            let changed = !peers.is_empty();
+            peers.clear();
+            changed
+        });
     }
     pub async fn stop(&self) {
         let (job, done) = {
@@ -1299,15 +1306,9 @@ impl Plugin {
             let _ = done.send(());
         });
     }
-    pub fn candidate(&self, id: EndpointId) -> Option<SocketAddr> {
-        let s = self.state.lock().unwrap();
-        if let Some(&p) = s.ports.get(&id) {
-            return Some(([127, 0, 0, 1], p).into());
-        }
-        if let Some(tx) = &s.tx {
-            let _ = tx.try_send((id, None));
-        } // bounded; normal candidates always proceed
-        None
+    /// Only current room members with a ready forward are dial candidates.
+    pub fn cached_candidate(&self, id: EndpointId) -> Option<SocketAddr> {
+        self.peers_tx.borrow().get(&id).copied().flatten().map(|p| ([127, 0, 0, 1], p).into())
     }
     // The local pipe has a 1 s deadline. Only the first uncached viewer request
     // waits briefly; never hold the node's peer-book lock during stdio.
@@ -1318,7 +1319,7 @@ impl Plugin {
             if let Some(&p) = s.ports.get(&id) {
                 return Some(([127, 0, 0, 1], p).into());
             }
-            s.tx.as_ref()?.try_send((id, Some(ready))).ok()?;
+            s.tx.as_ref()?.try_send((id, ready)).ok()?;
         }
         wait.recv_timeout(Duration::from_millis(180)).ok()?;
         self.state
@@ -1466,7 +1467,7 @@ impl Plugin {
 }
 async fn run(
     shared: &Mutex<State>,
-    peers_tx: &watch::Sender<Vec<EndpointId>>,
+    peers_tx: &watch::Sender<RoomPeers>,
     epoch: u64,
     dir: &Path,
     privileged: bool,
@@ -1550,31 +1551,32 @@ async fn run(
                     }
                 }
                 let mut s=shared.lock().unwrap(); if s.generation!=epoch {break;}
-                let mut notify = s.peers != found;
-                for (id, p) in mapped {
-                    if s.ports.insert(id, p) != Some(p) {
-                        notify = true;
-                    }
-                }
-                s.peers = found;
+                s.ports.extend(mapped);
                 s.status=format!("运行中 · {} 个节点，其中 {direct} 个直连", peers.len());
-                if notify {
-                    let _ = peers_tx.send(s.peers.iter().copied().collect());
-                }
+                let next = found.into_iter().map(|id| (id, s.ports.get(&id).copied())).collect();
+                peers_tx.send_if_modified(|current| {
+                    if *current == next { return false; }
+                    *current = next;
+                    true
+                });
             }
             req=rx.recv()=> {
                 let Some((id,reply))=req else {break;};
                 {
                     let s=shared.lock().unwrap();
                     if s.generation!=epoch {break;}
-                    if s.ports.contains_key(&id) {if let Some(done)=reply { let _=done.send(()); } continue;}
+                    if s.ports.contains_key(&id) { let _ = reply.send(()); continue; }
                 }
                 let r=session.call(json!({"cmd":"ensure_forward","target_hostname":format!("rc-{id}")})).await?;
                 if r["ok"]==false {continue;}
                 let p=r["port"].as_u64().and_then(|n|u16::try_from(n).ok()).filter(|p|*p!=0).context("插件端口无效")?;
                 let mut s=shared.lock().unwrap(); if s.generation!=epoch {break;}
-                s.ports.insert(id,p);
-                if let Some(done)=reply { let _=done.send(()); }
+                s.ports.insert(id, p);
+                peers_tx.send_if_modified(|peers| {
+                    let Some(port) = peers.get_mut(&id) else { return false };
+                    port.replace(p) != Some(p)
+                });
+                let _ = reply.send(());
             }
             _=session.child.wait()=>bail!("插件进程已退出"),
         }
