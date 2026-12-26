@@ -620,14 +620,8 @@ pub fn run(cfg: PipeConfig, tx: Arc<VideoTx>, sh: Arc<PipeShared>, info: Notific
     let _display_wake_guard =
         crate::macsys::register_display_reconfig_wake(Arc::new(move || wake_display.notify_wake()));
     let wake_cover = Arc::clone(&sh);
-    crate::privacy::set_cover_wake(Some(Arc::new(move || wake_cover.notify_wake())));
-    struct WakeGuard;
-    impl Drop for WakeGuard {
-        fn drop(&mut self) {
-            crate::privacy::set_cover_wake(None);
-        }
-    }
-    let _wake_guard = WakeGuard;
+    let _cover_wake_guard =
+        crate::privacy::register_cover_wake(Arc::new(move || wake_cover.notify_wake()));
     let mut power = CapturePower::default();
     let mut quirks = Quirks::default();
     let mut auto = AutoSize::default();

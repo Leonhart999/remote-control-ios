@@ -61,20 +61,37 @@ const PING_TIMEOUT: Duration = Duration::from_secs(15);
 
 static COVER_PID: AtomicU32 = AtomicU32::new(0);
 static COVER_GEN: AtomicU64 = AtomicU64::new(0);
-static COVER_WAKE: Mutex<Option<Arc<dyn Fn() + Send + Sync>>> = Mutex::new(None);
+static COVER_WAKE_NEXT_ID: AtomicU64 = AtomicU64::new(1);
+static COVER_WAKES: Mutex<Vec<(u64, Arc<dyn Fn() + Send + Sync>)>> = Mutex::new(Vec::new());
 
 fn bump_cover_gen() {
     COVER_GEN.fetch_add(1, Ordering::SeqCst);
-    let wake = COVER_WAKE.lock().ok().and_then(|g| g.clone());
-    if let Some(wake) = wake {
+    let wakes: Vec<_> = {
+        let wakes = COVER_WAKES.lock().unwrap();
+        wakes.iter().map(|(_, wake)| Arc::clone(wake)).collect()
+    };
+    for wake in wakes {
         wake();
     }
 }
 
-pub fn set_cover_wake(wake: Option<Arc<dyn Fn() + Send + Sync>>) {
-    if let Ok(mut slot) = COVER_WAKE.lock() {
-        *slot = wake;
+/// Keeps one capture pipeline subscribed to cover transitions. A wake already
+/// snapshotted before the guard is dropped may still run.
+#[must_use = "dropping the guard unregisters its wake callback"]
+pub struct CoverWakeGuard {
+    id: u64,
+}
+
+impl Drop for CoverWakeGuard {
+    fn drop(&mut self) {
+        COVER_WAKES.lock().unwrap().retain(|(id, _)| *id != self.id);
     }
+}
+
+pub fn register_cover_wake(wake: Arc<dyn Fn() + Send + Sync>) -> CoverWakeGuard {
+    let id = COVER_WAKE_NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    COVER_WAKES.lock().unwrap().push((id, wake));
+    CoverWakeGuard { id }
 }
 
 /// The cover process while it is up (0: none): the capture leaves its windows out.
@@ -171,6 +188,56 @@ impl std::fmt::Display for CoverNotStarted {
 // These tests observe or advance the process-wide cover generation.
 #[cfg(test)]
 static TEST_COVER_TRANSITION: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
+mod cover_wake_tests {
+    use super::*;
+    use std::sync::{Barrier, atomic::AtomicUsize};
+
+    fn counted_wake() -> (CoverWakeGuard, Arc<AtomicUsize>) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&calls);
+        let guard = register_cover_wake(Arc::new(move || {
+            counter.fetch_add(1, Ordering::Relaxed);
+        }));
+        (guard, calls)
+    }
+
+    #[test]
+    fn concurrent_registrations_both_receive_a_cover_change() {
+        let _transition = TEST_COVER_TRANSITION.lock().unwrap();
+        let start = Barrier::new(2);
+        thread::scope(|scope| {
+            let peer = scope.spawn(|| {
+                start.wait();
+                counted_wake()
+            });
+            start.wait();
+            let (_local_guard, local_calls) = counted_wake();
+            let (_peer_guard, peer_calls) = peer.join().unwrap();
+            bump_cover_gen();
+            assert_eq!(local_calls.load(Ordering::Relaxed), 1);
+            assert_eq!(peer_calls.load(Ordering::Relaxed), 1);
+        });
+    }
+
+    #[test]
+    fn dropping_the_older_guard_only_unregisters_its_own_callback() {
+        let _transition = TEST_COVER_TRANSITION.lock().unwrap();
+        let (first_guard, first) = counted_wake();
+        let (second_guard, second) = counted_wake();
+
+        drop(first_guard);
+        bump_cover_gen();
+        assert_eq!(first.load(Ordering::Relaxed), 0);
+        assert_eq!(second.load(Ordering::Relaxed), 1);
+
+        drop(second_guard);
+        bump_cover_gen();
+        assert_eq!(first.load(Ordering::Relaxed), 0);
+        assert_eq!(second.load(Ordering::Relaxed), 1);
+    }
+}
 
 #[test]
 fn only_a_confirmed_failed_cover_can_reopen_the_same_output_epoch() {
