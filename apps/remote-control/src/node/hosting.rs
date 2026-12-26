@@ -988,8 +988,24 @@ pub(super) async fn open_pooled_term_stream(
     Ok((conn, send, recv))
 }
 
-async fn handle_term_proxy_conn(sh: Arc<Shared>, stream: tokio::net::TcpStream, expected_token: [u8; 32]) -> Result<()> {
+/// Half-closes the write side and drains the read side until peer EOF (or timeout)
+/// so Windows Winsock does not emit a TCP RST when unread client bytes (e.g. `INPUT_END`)
+/// sit in the kernel receive buffer, which would discard unread `READY`/`OUTPUT`/`EXIT` frames.
+async fn graceful_close_tcp(
+    mut tcp_r: tokio::net::tcp::OwnedReadHalf,
+    mut tcp_w: tokio::net::tcp::OwnedWriteHalf,
+) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let _ = tcp_w.shutdown().await;
+    let _ = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut sink = [0u8; 256];
+        while matches!(tcp_r.read(&mut sink).await, Ok(n) if n > 0) {}
+    })
+    .await;
+}
+
+async fn handle_term_proxy_conn(sh: Arc<Shared>, stream: tokio::net::TcpStream, expected_token: [u8; 32]) -> Result<()> {
+    use tokio::io::AsyncReadExt;
     let _ = stream.set_nodelay(true);
     let (mut tcp_r, mut tcp_w) = stream.into_split();
     let mut tok = [0u8; 32];
@@ -1007,6 +1023,7 @@ async fn handle_term_proxy_conn(sh: Arc<Shared>, stream: tokio::net::TcpStream, 
         Ok(o) => o,
         Err(e) => {
             let _ = term::write_frame_io(&mut tcp_w, term::ERROR, format!("{e:#}").as_bytes()).await;
+            graceful_close_tcp(tcp_r, tcp_w).await;
             return Ok(());
         }
     };
@@ -1018,6 +1035,7 @@ async fn handle_term_proxy_conn(sh: Arc<Shared>, stream: tokio::net::TcpStream, 
         Ok(x) => x,
         Err(e) => {
             let _ = term::write_frame_io(&mut tcp_w, term::ERROR, format!("{e:#}").as_bytes()).await;
+            graceful_close_tcp(tcp_r, tcp_w).await;
             return Ok(());
         }
     };
@@ -1029,6 +1047,7 @@ async fn handle_term_proxy_conn(sh: Arc<Shared>, stream: tokio::net::TcpStream, 
                 if let Err(e2) = term::write_frame(&mut s2, term::OPEN, &open.encode()).await {
                     evict_term(&lease, &c2).await;
                     let _ = term::write_frame_io(&mut tcp_w, term::ERROR, format!("{e2:#}").as_bytes()).await;
+                    graceful_close_tcp(tcp_r, tcp_w).await;
                     return Ok(());
                 }
                 q_send = s2;
@@ -1036,6 +1055,7 @@ async fn handle_term_proxy_conn(sh: Arc<Shared>, stream: tokio::net::TcpStream, 
             }
             Err(e) => {
                 let _ = term::write_frame_io(&mut tcp_w, term::ERROR, format!("{e:#}").as_bytes()).await;
+                graceful_close_tcp(tcp_r, tcp_w).await;
                 return Ok(());
             }
         }
@@ -1075,7 +1095,7 @@ async fn handle_term_proxy_conn(sh: Arc<Shared>, stream: tokio::net::TcpStream, 
     };
     if clean_remote_eof {
         let _ = q_send.finish();
-        let _ = tcp_w.shutdown().await;
+        graceful_close_tcp(tcp_r, tcp_w).await;
     } else {
         // Only this stream belongs to the disconnected CLI, not the pooled connection.
         let _ = q_send.reset(0u32.into());
@@ -1930,4 +1950,131 @@ async fn primary_desktop_lock_serializes_takeover_and_times_out() {
         .expect("successor should enter promptly after release")
         .expect("channel should complete");
     assert!(entered.load(Ordering::SeqCst));
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn term_proxy_concurrent_fast_exec_does_not_reset_tcp() -> Result<()> {
+    use iroh::{Endpoint, RelayMode, endpoint::presets::Minimal};
+    use tokio::io::AsyncWriteExt;
+
+    let dir = super::handoff_tests::temp_dir("term-proxy-concurrency");
+    std::fs::write(dir.join("settings.txt"), "public_relays=0\nlan_visible=0\n")?;
+    let mut opts = test_options();
+    opts.key = dir.join("device.key");
+    opts.lan = false;
+    let node = Node::start(opts).await?;
+
+    // Loopback mock remote host speaking term::ALPN: immediately sends READY, OUTPUT, EXIT and finishes send + drops recv.
+    let remote = Endpoint::builder(Minimal)
+        .relay_mode(RelayMode::Disabled)
+        .alpns(vec![term::ALPN.to_vec()])
+        .bind_addr("127.0.0.1:0")?
+        .bind()
+        .await?;
+    let remote_id = remote.id();
+    let remote_addr = remote.bound_sockets()[0];
+
+    let remote_ep = remote.clone();
+    let server_task = tokio::spawn(async move {
+        while let Some(inc) = remote_ep.accept().await {
+            tokio::spawn(async move {
+                let Ok(conn) = inc.await else { return };
+                while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                    tokio::spawn(async move {
+                        let Ok(Some((term::OPEN, _))) = term::read_frame(&mut recv).await else { return };
+                        let _ = term::write_frame(&mut send, term::READY, &[]).await;
+                        let _ = term::write_frame(&mut send, term::OUTPUT, b"hi\r\n").await;
+                        let _ = term::write_frame(&mut send, term::EXIT, &0u32.to_be_bytes()).await;
+                        let _ = send.finish();
+                        drop(recv);
+                    });
+                }
+            });
+        }
+    });
+
+    // Teach local node about remote's loopback address so dial_fresh connects directly.
+    {
+        let mut st = node.sh.st.lock().unwrap();
+        let entry = st.peers.entry(remote_id).or_insert_with(Peer::new);
+        entry.code_addrs = vec![remote_addr];
+        entry.reached_at = Some(remote_addr);
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let proxy_addr = listener.local_addr()?;
+    let token = [0x42u8; 32];
+    let proxy_sh = node.sh.clone();
+    let proxy_task = tokio::spawn(async move {
+        term_proxy_loop(proxy_sh, listener, token).await;
+    });
+
+    // Run 80 requests across 16 concurrent workers (matching Issue #168 repro).
+    let sem = Arc::new(tokio::sync::Semaphore::new(16));
+    let mut handles = Vec::new();
+    for i in 0..80usize {
+        let sem = sem.clone();
+        handles.push(tokio::spawn(async move {
+            let _permit = sem.acquire().await.unwrap();
+            let stream = tokio::net::TcpStream::connect(proxy_addr).await?;
+            let _ = stream.set_nodelay(true);
+            let (mut recv, mut send) = stream.into_split();
+            send.write_all(&token).await?;
+            send.write_all(remote_id.as_bytes()).await?;
+            let open = term::Open::basic(term::What::Exec, "echo hi".into(), String::new());
+            term::write_frame_io(&mut send, term::OPEN, &open.encode()).await?;
+            // Wait for READY (same as try_connect_pooled)
+            loop {
+                match term::read_frame_io(&mut recv).await? {
+                    Some((term::READY, _)) => break,
+                    Some((term::WAITING, _)) => continue,
+                    other => anyhow::bail!("iter {i}: unexpected handshake frame {other:?}"),
+                }
+            }
+            // Write INPUT_END (same as cli.rs:204)
+            term::write_frame_io(&mut send, term::INPUT_END, &[]).await?;
+            // Read OUTPUT + EXIT (same as cli.rs:218-260)
+            let mut got_output = false;
+            let mut got_exit = false;
+            while let Some((kind, payload)) = term::read_frame_io(&mut recv).await? {
+                match kind {
+                    term::OUTPUT => {
+                        if payload == b"hi\r\n" { got_output = true; }
+                    }
+                    term::EXIT => {
+                        got_exit = true;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            if !got_output || !got_exit {
+                anyhow::bail!("iter {i}: incomplete result (output={got_output}, exit={got_exit})");
+            }
+            Ok::<(), anyhow::Error>(())
+        }));
+    }
+
+    let mut failures = Vec::new();
+    for h in handles {
+        match h.await.unwrap() {
+            Ok(()) => {}
+            Err(e) => failures.push(format!("{e:#}")),
+        }
+    }
+
+    proxy_task.abort();
+    server_task.abort();
+    remote.close().await;
+    node.stop().await;
+    let _ = std::fs::remove_dir_all(dir);
+
+    assert!(
+        failures.is_empty(),
+        "term-proxy failed {}/80 requests; sample errors:\n{}",
+        failures.len(),
+        failures.iter().take(10).cloned().collect::<Vec<_>>().join("\n")
+    );
+    Ok(())
 }
