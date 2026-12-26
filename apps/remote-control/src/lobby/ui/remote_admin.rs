@@ -254,8 +254,9 @@ impl RemoteConfigModal {
 
 fn append_relay_config(lines: &mut Vec<String>, snap: &Snap) {
     lines.push("clear_relays=1".into());
-    lines.push(format!("relay_primary={}", snap.relay_primary as u8));
-    for r in &snap.relays {
+    let primary = snap.relay_primary && snap.relays.first().is_some_and(|r| r.state != "off");
+    lines.push(format!("relay_primary={}", primary as u8));
+    for r in snap.active_relays() {
         if !r.url.is_empty() {
             lines.push(format!("relay={}", r.url));
         }
@@ -302,6 +303,24 @@ mod config_tests {
         assert_eq!(m.platform_label(), "macOS");
         assert_eq!(m.save_payload(&Snap::default()), "boot_online=1");
         assert_eq!(m.sync_local_relays, None);
+    }
+
+    #[cfg(win_mac_desktop)]
+    #[test]
+    fn disabled_relay_snapshot_never_exports_disabled_urls_or_transfers_primary() {
+        let mut snap = Snap { relay_primary: true, ..Snap::default() };
+        let export = |snap: &Snap| DeployExportOpts::default().build_deploy_config(snap, String::new());
+        let relay = |host: &str, state: &str| backend::Relay {
+            url: format!("https://{host}.test/"), state: state.into(), via: String::new(), rtt_ms: None,
+        };
+        snap.relays.push(relay("off", "off"));
+        let cfg = export(&snap);
+        assert!(cfg.relays.is_empty());
+        assert_eq!(cfg.relay_primary, None);
+        snap.relays.push(relay("on", "wait"));
+        let cfg = export(&snap);
+        assert_eq!(cfg.relays, ["https://on.test/"]);
+        assert_eq!(cfg.relay_primary, Some(false));
     }
 
     #[test]
@@ -356,17 +375,13 @@ impl Default for DeployExportOpts {
 #[cfg(win_mac_desktop)]
 impl DeployExportOpts {
     pub(super) fn build_deploy_config(&self, snap: &Snap, allow_entry: String) -> crate::deploy::DeployConfig {
-        let mut relays = Vec::new();
-        for r in &snap.relays {
-            if !r.url.is_empty() {
-                relays.push(r.url.clone());
-            }
-        }
+        let relays: Vec<_> = snap.active_relays().filter(|r| !r.url.is_empty()).map(|r| r.url.clone()).collect();
+        let primary = snap.relay_primary && snap.relays.first().is_some_and(|r| r.state != "off");
         crate::deploy::DeployConfig {
             name: None,
             allow: if allow_entry.is_empty() { Vec::new() } else { vec![allow_entry] },
+            relay_primary: (!relays.is_empty()).then_some(primary),
             relays,
-            relay_primary: (!snap.relays.is_empty()).then_some(snap.relay_primary),
             public_relays: Some(snap.public),
             lan_visible: Some(snap.lan),
             boot_online: Some(true),

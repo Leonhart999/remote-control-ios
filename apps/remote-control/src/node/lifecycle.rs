@@ -225,7 +225,9 @@ impl Node {
         }
         let handoff = load_handoff(&handoff_path(&opts.key));
         let detoured = net::ipv6_detour_async().await.is_some();
-        net::set_primary(rc_node::peer_book::primary_of(&settings.relays, settings.primary).cloned().unwrap_or_default());
+        net::set_primary(
+            settings.relays.first().filter(|g| settings.primary && g.enabled).map(|g| g.urls.clone()).unwrap_or_default(),
+        );
         let relays = relays_of(&settings, &BTreeMap::new());
         let ep = net::node_endpoint(secret.clone(), &relays).await?;
         let me = ep.id();
@@ -500,7 +502,7 @@ impl Node {
         host::close_sessions(code);
         let (relays, list, codes) = {
             let st = self.sh.st.lock().unwrap();
-            (st.settings.relays.clone(), self.sh.guests(&st), st.codes.iter().any(|c| c.by.is_none() && !c.expired()))
+            (st.settings.active_relays(), self.sh.guests(&st), st.codes.iter().any(|c| c.by.is_none() && !c.expired()))
         };
         // The own relays lose the temporary devices and unused codes; one
         // that does not answer cannot hold up the rest.
@@ -776,7 +778,7 @@ async fn resume_loop(sh: Arc<Shared>, v6_wake: Arc<Notify>) {
 impl Shared {
     pub(super) fn sync_easytier(&self, settings: &Settings, renewed: bool) {
         let port = self.ep().bound_sockets().into_iter().find(|a| a.is_ipv4()).map(|a| a.port());
-        self.easytier.sync(port, settings.relays.is_empty(), renewed);
+        self.easytier.sync(port, settings.active_relays().is_empty(), renewed);
     }
 }
 

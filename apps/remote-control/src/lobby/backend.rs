@@ -72,6 +72,12 @@ pub struct Snap {
     pub gdriver: Option<GDriverSnap>,
 }
 
+impl Snap {
+    pub fn active_relays(&self) -> impl Iterator<Item = &Relay> {
+        self.relays.iter().filter(|r| r.state != "off")
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GDriverSnap {
     /// "not_installed", "installing", "installed", or "failed".
@@ -118,7 +124,7 @@ pub struct VDispSnap {
 pub struct Relay {
     pub url: String,
     /// "home" (the primary, answering), "pdown" (the primary, not answering),
-    /// "on" / "down" (another relay answering or not), "fail" (guest list) or "wait".
+    /// "on" / "down" (another relay answering or not), "fail" (guest list), "wait", or "off".
     pub state: String,
     /// With "pdown": the relay carrying the data meanwhile.
     pub via: String,
@@ -625,7 +631,7 @@ fn prewarm_policy(snap: &Snap) -> net::Relays {
 
 fn snap_own_relays(snap: &Snap) -> Vec<iroh::RelayUrl> {
     let mut out = Vec::new();
-    for group in &snap.relays {
+    for group in snap.active_relays() {
         for raw in group.url.split(',') {
             if let Ok(url) = raw.trim().parse::<iroh::RelayUrl>()
                 && !out.contains(&url)
@@ -643,6 +649,7 @@ fn snap_primary_relays(snap: &Snap) -> Vec<iroh::RelayUrl> {
     }
     snap.relays
         .first()
+        .filter(|g| g.state != "off")
         .map(|g| g.url.split(',').filter_map(|s| s.trim().parse::<iroh::RelayUrl>().ok()).collect())
         .unwrap_or_default()
 }
@@ -996,6 +1003,23 @@ mod admin_reply_tests {
     }
 
     #[test]
+    fn disabled_relay_snapshot_does_not_prewarm_or_promote_another_primary() {
+        let relay = |url: &str, state: &str| Relay {
+            url: url.into(), state: state.into(), via: String::new(), rtt_ms: None,
+        };
+        let mut snap = Snap { relay_primary: true, relays: vec![
+            relay("https://off.test/", "off"), relay("https://on.test/", "wait"),
+        ], ..Snap::default() };
+        let allowed = vec!["https://on.test/".parse::<iroh::RelayUrl>().unwrap()];
+        let policy = prewarm_policy(&snap);
+        assert_eq!(policy.own, allowed);
+        assert_eq!(policy.theirs, allowed);
+        assert!(snap_primary_relays(&snap).is_empty());
+        snap.relays.swap(0, 1);
+        assert_eq!(snap_primary_relays(&snap), allowed);
+    }
+
+    #[test]
     fn prewarm_policy_matches_public_relay_dial_plan() {
         let snap = Snap { public: true, ..Snap::default() };
         let policy = prewarm_policy(&snap);
@@ -1216,8 +1240,8 @@ impl Sh {
         let snap = self.snap.lock().unwrap();
         if !plan.cacheable() || snap.public != plan.public || snap.me.parse::<EndpointId>().ok() != Some(device) { return false; }
         let in_group = |group: &Relay, url: &iroh::RelayUrl| group.url.split(',').any(|s| s.parse::<iroh::RelayUrl>().ok().as_ref() == Some(url));
-        snap.relays.iter().all(|group| plan.own.iter().any(|url| in_group(group, url)))
-            && plan.own.iter().all(|url| snap.relays.iter().any(|group| in_group(group, url)))
+        snap.active_relays().all(|group| plan.own.iter().any(|url| in_group(group, url)))
+            && plan.own.iter().all(|url| snap.active_relays().any(|group| in_group(group, url)))
     }
 
     // The cache owns the bind runtime. A viewer runtime is free to stop at window close.

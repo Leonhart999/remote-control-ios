@@ -826,7 +826,7 @@ fn lan_temp_peer_stays_strictly_on_lan_and_never_uses_relays() {
 
     {
         let mut st = node.sh.st.lock().unwrap();
-        st.settings.relays = vec![vec!["https://127.0.0.1:3456/".parse().unwrap()]];
+        st.settings.relays = vec![rc_node::peer_book::RelayGroup::new(vec!["https://127.0.0.1:3456/".parse().unwrap()])];
         let (addrs, via) = node.sh.session_plan(&st, &peer);
         assert!(via.is_empty());
         assert_eq!(addrs, ["192.168.1.50:5555".parse::<SocketAddr>().unwrap()]);
@@ -1013,7 +1013,7 @@ fn active_url_honors_failover_override_and_ignores_stale_entries() {
     // Override not in group falls back safely to g[0].
     active.insert(v6.to_string(), other);
     assert_eq!(rc_node::peer_book::active_url(&group, &active), Some(v6.clone()));
-    let settings = Settings { relays: vec![group], public_relays: true, ..Default::default() };
+    let settings = Settings { relays: vec![rc_node::peer_book::RelayGroup::new(group)], public_relays: true, ..Default::default() };
     let built = relays_of(&settings, &active);
     assert_eq!(built.own, vec![v6]);
     assert!(built.public);
@@ -1146,6 +1146,81 @@ fn public_relay_upgrade_triggers_after_3s_only_when_peer_has_self_hosted() {
     assert!(!should_upgrade_public_relay(PathKind::Relay, false, s3, true, true));
     assert!(!should_upgrade_public_relay(PathKind::Public, false, s3, false, true));
     assert!(!should_upgrade_public_relay(PathKind::Public, false, s3, true, false));
+}
+
+#[test]
+fn relay_enable_toggles_primary_validates_flag_and_updates_snapshot_and_stand_in() {
+    let dir = temp_dir("relay_enable_toggle");
+    std::fs::write(
+        dir.join("settings.txt"),
+        "public_relays=0\nlan_visible=0\nrelay=https://r1.test/\nrelay=https://r2.test/\nrelay=https://r3.test/\nrelay_primary=1\n",
+    )
+    .unwrap();
+    let mut o = test_options();
+    o.key = dir.join("device.key");
+    o.lan = false;
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let n = rt.block_on(Node::start(o)).unwrap();
+
+    // Strict 0/1 flag validation.
+    assert!(n.request("relay-enable\thttps://r1.test/\t2").starts_with("err\t"));
+    assert!(n.request("relay-enable\thttps://r1.test/\ttrue").starts_with("err\t"));
+
+    // Disabling non-primary r2 keeps r1 primary and emits "off" row; stand_in skips disabled r2.
+    assert!(n.request("relay-enable\thttps://r2.test/\t0").starts_with("ok\t"));
+    {
+        let mut st = n.sh.st.lock().unwrap();
+        assert!(st.settings.primary);
+        assert!(!st.settings.relays[1].enabled);
+        st.relay_up.insert("https://r1.test/".into(), None);
+        st.relay_up.insert("https://r3.test/".into(), Some(25));
+    }
+    let snap = n.request("snapshot");
+    assert!(snap.lines().any(|l| l == "relay\thttps://r2.test/\toff\t\t"), "snapshot:\n{snap}");
+    assert!(snap.lines().any(|l| l == "relay\thttps://r1.test/\tpdown\thttps://r3.test/\t"), "snapshot:\n{snap}");
+
+    // Disabling primary r1 clears primary atomically; relay-use rejects disabled relay.
+    assert!(n.request("relay-enable\thttps://r1.test/\t0").starts_with("ok\t"));
+    assert!(!n.sh.st.lock().unwrap().settings.primary);
+    assert!(n.request("relay-use\thttps://r1.test/").starts_with("err\t"));
+
+    // Re-enabling r1 does not reclaim primary; explicit relay-use succeeds after re-enabling.
+    assert!(n.request("relay-enable\thttps://r1.test/\t1").starts_with("ok\t"));
+    assert!(!n.sh.st.lock().unwrap().settings.primary);
+    assert!(n.sh.st.lock().unwrap().settings.relays[0].enabled);
+    assert!(n.request("relay-use\thttps://r1.test/").starts_with("ok\t"));
+    assert!(n.sh.st.lock().unwrap().settings.primary);
+
+    rt.block_on(n.goodbye(0));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn disabled_relays_filtered_from_their_relay_and_relays_of() {
+    let r1: RelayUrl = "https://r1.test/".parse().unwrap();
+    let r2: RelayUrl = "https://r2.test/".parse().unwrap();
+    let r3: RelayUrl = "https://r3.test/".parse().unwrap();
+    let mut settings = Settings {
+        relays: vec![
+            rc_node::peer_book::RelayGroup { urls: vec![r1.clone()], enabled: false },
+            rc_node::peer_book::RelayGroup::new(vec![r2.clone()]),
+        ],
+        public_relays: false,
+        ..Default::default()
+    };
+    let built = relays_of(&settings, &BTreeMap::new());
+    assert_eq!(built.own, vec![r2.clone()]);
+
+    let disabled = settings.disabled_relay_urls();
+    let mut p = Peer::new();
+    p.home = vec![r1.clone()];
+    assert_eq!(super::relay::their_relay(&p, None, &disabled), None);
+
+    p.home = vec![r1.clone(), r3.clone()];
+    assert_eq!(super::relay::their_relay(&p, None, &disabled), Some(vec![r3]));
+
+    settings.relays[0].enabled = true;
+    assert_eq!(super::relay::their_relay(&p, None, &settings.disabled_relay_urls()).unwrap().len(), 2);
 }
 
 #[test]

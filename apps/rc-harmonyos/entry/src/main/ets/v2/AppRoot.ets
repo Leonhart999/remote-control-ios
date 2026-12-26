@@ -1139,7 +1139,7 @@ export struct AppRoot {
             Stack() {
               SettingsScreen({
                 appVersion: this.appVersion,
-                showQrScannerForEasyTier: this.qrScannerOpen,
+                showQrScanner: this.qrScannerOpen,
                 onQrScannerChange: (open: boolean) => {
                   this.qrScannerOpen = open;
                 },

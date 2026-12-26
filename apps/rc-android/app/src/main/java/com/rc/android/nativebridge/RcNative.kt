@@ -165,7 +165,16 @@ object RcNative {
         return if (reply.optBoolean("ok", false)) reply.optJSONObject("room")?.toString().orEmpty() else ""
     }
     fun setEasyTier(code: String): Boolean = commandOk("set_easytier") { put("code", code) }
+    fun setPublicRelays(enabled: Boolean) = command("set_public_relays") { put("enabled", enabled) }
+    fun setOwnRelayEnabled(url: String, enabled: Boolean) = command("set_own_relay_enabled") {
+        put("url", url)
+        put("enabled", enabled)
+    }
     fun setPrimaryRelay(url: String) = command("set_primary_relay") { put("url", url) }
+    fun removeOwnRelay(url: String) = command("remove_own_relay") { put("url", url) }
+    fun undoRemoveOwnRelay(url: String) = command("undo_remove_own_relay") { put("url", url) }
+    fun claimOwnRelay(code: String) = dispatch("claim_own_relay") { put("code", code) }
+    fun probeOwnRelays(watch: Boolean?) = command("probe_own_relays") { if (watch != null) put("watch", watch) }
     fun onForeground() = command("on_foreground")
     fun onBackground() = command("on_background")
     fun pasteCode(text: String): String =

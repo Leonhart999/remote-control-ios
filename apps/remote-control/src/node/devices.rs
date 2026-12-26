@@ -63,7 +63,7 @@ fn code_find(mut home: Vec<RelayUrl>) -> Find {
 }
 
 fn wake_roster(wake: &Notify, settings: &Settings, changed: bool) {
-    if changed && !settings.relays.is_empty() {
+    if changed && !settings.active_relays().is_empty() {
         wake.notify_one();
     }
 }
@@ -98,7 +98,7 @@ impl Node {
             log!("issued a connection code ({} addresses, {:?})", code.addrs.len(), code.find);
             let expires = rc_ident::proof::unix_now() + CODE_LIFETIME.as_secs();
             st.codes.push(Issued { token, text: text.clone(), made: Instant::now(), expires, by: None });
-            (text, !st.settings.relays.is_empty())
+            (text, !st.settings.active_relays().is_empty())
         };
         if own {
             self.sh.guests_wake.notify_one();
@@ -170,7 +170,7 @@ impl Node {
             let mut st = self.sh.st.lock().unwrap();
             let changed = remove_invite(&mut st.codes, t);
             wake_roster(&self.sh.guests_wake, &st.settings, changed);
-            !st.settings.relays.is_empty()
+            !st.settings.active_relays().is_empty()
         };
         if own {
             self.sh.send_invites_now();
@@ -227,7 +227,7 @@ impl Node {
             st.store.remove(&code.device);
             self.sh.save(&mut st);
         }
-        let can_add_temp = !st.settings.relays.is_empty() && self.sh.lobby_open(&st) && st.store.get(&code.device).is_none();
+        let can_add_temp = !st.settings.active_relays().is_empty() && self.sh.lobby_open(&st) && st.store.get(&code.device).is_none();
         let p = st.peers.entry(code.device).or_insert_with(Peer::new);
         p.token = Some(code.token);
         p.code_addrs = code.addrs.iter().copied().filter(|a| !a.ip().to_canonical().is_loopback()).collect();
@@ -438,24 +438,59 @@ impl Node {
     fn own_relay(&self, urls: &str) -> Result<Vec<RelayUrl>> {
         let urls = relay_urls(urls);
         let st = self.sh.st.lock().unwrap();
-        urls.iter().find_map(|u| rc_node::peer_book::group_of(&st.settings.relays, u).cloned()).ok_or_else(|| {
-            anyhow!("{}", crate::i18n::tr("还没有这个自建中转", "This private relay has not been added"))
-        })
+        urls.iter()
+            .find_map(|u| st.settings.relays.iter().find(|g| g.urls.contains(u)).map(|g| g.urls.clone()))
+            .ok_or_else(|| {
+                anyhow!("{}", crate::i18n::tr("还没有这个自建中转", "This private relay has not been added"))
+            })
     }
 
     pub(super) fn remove_relay(&self, urls: &str) -> Result<String> {
         let relay = self.own_relay(urls)?;
         self.settings(|s| {
             // The next one does not become the primary by moving up.
-            s.primary &= s.relays.first() != Some(&relay);
-            s.relays.retain(|g| *g != relay);
+            s.primary &= s.relays.first().map(|g| &g.urls) != Some(&relay);
+            s.relays.retain(|g| g.urls != relay);
         });
+        Ok(String::new())
+    }
+
+    /// Enable or disable one own relay without removing it from `settings.txt`.
+    pub(super) fn enable_relay(&self, urls: &str, on: bool) -> Result<String> {
+        let relay = self.own_relay(urls)?;
+        let mut st = self.sh.st.lock().unwrap();
+        let before = relays_of(&st.settings, &st.relay_active);
+        if let Some(pos) = st.settings.relays.iter().position(|g| g.urls == relay) {
+            st.settings.relays[pos].enabled = on;
+            if !on && pos == 0 {
+                st.settings.primary = false;
+            }
+        }
+        #[cfg(feature = "desktop")]
+        self.sh.sync_easytier(&st.settings, false);
+        self.sh.settings_changed(&mut st, before);
         Ok(String::new())
     }
 
     /// 「设为首选」 on a relay of the list: the primary one from now on.
     pub(super) fn use_relay(&self, urls: &str) -> Result<String> {
-        let relay = self.own_relay(urls)?;
+        let urls = relay_urls(urls);
+        let relay = {
+            let st = self.sh.st.lock().unwrap();
+            let group = urls
+                .iter()
+                .find_map(|u| st.settings.relays.iter().find(|g| g.urls.contains(u)))
+                .ok_or_else(|| {
+                    anyhow!("{}", crate::i18n::tr("还没有这个自建中转", "This private relay has not been added"))
+                })?;
+            if !group.enabled {
+                return Err(anyhow!(
+                    "{}",
+                    crate::i18n::tr("请先启用该自建中转，再设为首选", "Enable this private relay before setting it as primary")
+                ));
+            }
+            group.urls.clone()
+        };
         log!("the relay {} is the primary one from now on", url_list(&relay));
         self.put_relay(relay, true);
         Ok(String::new())
@@ -473,14 +508,18 @@ impl Node {
     fn put_relay(&self, relay: Vec<RelayUrl>, primary: bool) {
         let mut st = self.sh.st.lock().unwrap();
         let before = relays_of(&st.settings, &st.relay_active);
-        let at = st.settings.relays.iter().position(|g| *g == relay || g.iter().any(|u| relay.contains(u) || same_relay(u, &relay)));
-        st.settings.relays.retain(|g| *g != relay && !g.iter().any(|u| relay.contains(u) || same_relay(u, &relay)));
+        let matches = |g: &rc_node::peer_book::RelayGroup| {
+            g.urls == relay || g.urls.iter().any(|u| relay.contains(u) || same_relay(u, &relay))
+        };
+        let at = st.settings.relays.iter().position(matches);
+        st.settings.relays.retain(|g| !matches(g));
+        let group = rc_node::peer_book::RelayGroup::new(relay);
         if primary {
-            st.settings.relays.insert(0, relay);
+            st.settings.relays.insert(0, group);
             st.settings.primary = true;
         } else {
             let at = at.unwrap_or(st.settings.relays.len()).min(st.settings.relays.len());
-            st.settings.relays.insert(at, relay);
+            st.settings.relays.insert(at, group);
         }
         #[cfg(feature = "desktop")]
         self.sh.sync_easytier(&st.settings, false);
@@ -622,7 +661,7 @@ impl Node {
         let own_relays = if local_only {
             Vec::new()
         } else {
-            own_map(&st.settings.relays, &st.relay_active).unwrap_or_default().iter().map(|r| r.to_string()).collect()
+            own_map(&st.settings.active_relays(), &st.relay_active).unwrap_or_default().iter().map(|r| r.to_string()).collect()
         };
         let public=!local_only && st.settings.public_relays;
         let name=self.sh.shown_name(&st,&id);
@@ -715,7 +754,7 @@ mod issue111_device_roster {
         let has_permit = || std::pin::pin!(wake.notified()).poll(&mut Context::from_waker(Waker::noop())).is_ready();
         wake_roster(&wake, &settings, true);
         assert!(!has_permit());
-        settings.relays.push(vec!["https://relay.example.invalid/".parse().unwrap()]);
+        settings.relays.push(rc_node::peer_book::RelayGroup::new(vec!["https://relay.example.invalid/".parse().unwrap()]));
         wake_roster(&wake, &settings, false);
         assert!(!has_permit());
         wake_roster(&wake, &settings, true);

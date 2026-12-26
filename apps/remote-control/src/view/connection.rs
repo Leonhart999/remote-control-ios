@@ -60,7 +60,11 @@ impl DialPlan {
 
 pub(crate) fn primary_snapshot(key: &std::path::Path) -> Result<Vec<RelayUrl>> {
     let settings = crate::store::Settings::load_read_only(&crate::store::settings_path(key))?;
-    Ok(if settings.primary { settings.relays.into_iter().next().unwrap_or_default() } else { Vec::new() })
+    Ok(if settings.primary {
+        settings.relays.into_iter().next().filter(|r| r.enabled).map(|r| r.urls).unwrap_or_default()
+    } else {
+        Vec::new()
+    })
 }
 
 pub(super) fn parse_dial_reply(reply: &str) -> Option<DialPlan> {

@@ -7,6 +7,8 @@ final class AndroidSyncParityTests: XCTestCase {
         let json = """
         {
           "device_id": "self",
+          "public_relays": true,
+          "relay_probe_running": false,
           "own_relay_count": 0,
           "own_relays": [],
           "devices": [

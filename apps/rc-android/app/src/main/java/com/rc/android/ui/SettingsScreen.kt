@@ -60,12 +60,14 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -75,6 +77,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -88,6 +91,10 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.toggleableState
+import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
@@ -112,6 +119,8 @@ import com.rc.android.model.NetworkCheckItem
 import com.rc.android.model.NetworkCheckLevel
 import com.rc.android.model.NetworkCheckPhase
 import com.rc.android.model.OwnRelay
+import com.rc.android.model.RelaySettings
+import com.rc.android.model.RelayState
 import com.rc.android.model.ThemeMode
 import com.rc.android.state.EASYTIER_PUBLIC_PEERS
 import com.rc.android.state.UnlockVaultMeta
@@ -162,8 +171,15 @@ fun SettingsScreen(
     onSaveUnlockCredential: (hostId: String, secret: String, isPin: Boolean, auto: Boolean, onResult: (Boolean) -> Unit) -> Boolean,
     onSetUnlockAuto: (hostId: String, auto: Boolean) -> Unit,
     onClearUnlockCredential: (hostId: String) -> Unit,
-    ownRelays: List<OwnRelay>,
+    relays: RelaySettings,
+    onSetPublicRelays: (Boolean) -> Unit,
+    onSetOwnRelayEnabled: (String, Boolean) -> Unit,
     onSetPrimaryRelay: (String) -> Unit,
+    onRemoveOwnRelay: (String) -> Unit,
+    onUndoRemoveOwnRelay: (String) -> Unit,
+    onClaimOwnRelay: (String, (Boolean) -> Unit) -> Unit,
+    onProbeOwnRelays: (Boolean?) -> Unit,
+    onRelayScan: ((String) -> Unit) -> Unit,
     networkCheck: NetworkCheckPhase,
     onRunNetworkCheck: () -> Unit,
     onCopyNetworkReport: () -> Unit,
@@ -186,6 +202,20 @@ fun SettingsScreen(
         }
     }
     var editingDeviceName by remember { mutableStateOf(false) }
+    var relayCode by remember { mutableStateOf<String?>(null) }
+    var claimingRelay by remember { mutableStateOf(false) }
+    fun submitRelay(code: String) {
+        relayCode = code
+        claimingRelay = true
+        onClaimOwnRelay(code) { ok ->
+            claimingRelay = false
+            if (ok) relayCode = null
+        }
+    }
+    DisposableEffect(Unit) {
+        onProbeOwnRelays(true)
+        onDispose { onProbeOwnRelays(false) }
+    }
     val easyTierDraft = remember { EasyTierDraftState(easyTier.room) }
     LaunchedEffect(easyTier.installed, easyTier.room) {
         easyTierDraft.syncFromRoom(easyTier.room)
@@ -263,15 +293,69 @@ fun SettingsScreen(
                     }
                 }
 
-                if (ownRelays.isNotEmpty()) {
-                    item(key = "relays") {
-                        SettingsSection(MobileUiStrings.settingsSecPrimaryRelay(zh)) {
-                            val none = ownRelays.none { it.primary }
-                            ChoiceRow(MobileUiStrings.settingsRelayAuto(zh), selected = none) { if (!none) onSetPrimaryRelay("") }
-                            ownRelays.forEach { r ->
-                                HairlineDivider(modifier = Modifier.padding(start = 16.dp))
-                                ChoiceRow(r.host, selected = r.primary) { if (!r.primary) onSetPrimaryRelay(r.url) }
+                item(key = "public-relays") {
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        LiquidGlassGroup(cornerRadius = 22.dp) {
+                            val title = MobileUiStrings.settingsPublicRelaysTitle(zh)
+                            SettingsRow(title, MobileUiStrings.settingsPublicRelaysDesc(zh), subtitleMaxLines = Int.MAX_VALUE) {
+                                RcSwitch(relays.publicRelays, onSetPublicRelays, Modifier.semantics {
+                                    contentDescription = title
+                                    toggleableState = ToggleableState(relays.publicRelays)
+                                }, darkOverlay = false)
                             }
+                        }
+                        if (!relays.publicRelays && relays.ownRelayCount == 0) {
+                            RelayFootnote(MobileUiStrings.settingsRelayAllDisabledNotice(zh), c.warnText)
+                        }
+                    }
+                }
+
+                item(key = "relays") {
+                    SettingsSection(
+                        title = MobileUiStrings.settingsSecPrivateRelays(zh),
+                        action = if (relays.ownRelayCount > 0 || relays.relayProbeRunning) {
+                            {
+                                if (relays.relayProbeRunning) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(16.dp),
+                                        strokeWidth = 2.dp,
+                                        color = c.accent,
+                                    )
+                                }
+                                LiquidRowPillButton(
+                                    if (relays.relayProbeRunning) MobileUiStrings.settingsRelayProbing(zh)
+                                    else MobileUiStrings.settingsRelayReprobe(zh),
+                                    onClick = { onProbeOwnRelays(null) },
+                                    enabled = relays.ownRelayCount > 0 && !relays.relayProbeRunning,
+                                )
+                            }
+                        } else {
+                            null
+                        },
+                    ) {
+                        relays.ownRelays.forEach { relay ->
+                            if (relay.pendingRemove) {
+                                SettingsRow(MobileUiStrings.settingsRelayRemovedPrefix(zh) + shortRelayHost(relay.host)) {
+                                    LiquidRowPillButton(MobileUiStrings.settingsRelayUndo(zh), { onUndoRemoveOwnRelay(relay.url) })
+                                }
+                            } else {
+                                OwnRelayRow(relay, onSetOwnRelayEnabled,
+                                    onSetPrimaryRelay, onRemoveOwnRelay)
+                            }
+                            HairlineDivider(modifier = Modifier.padding(start = 14.dp))
+                        }
+                        SettingsRow(
+                            title = MobileUiStrings.settingsRelayAddRow(zh),
+                            subtitle = if (relays.ownRelays.isEmpty()) MobileUiStrings.settingsRelayEmptyHint(zh) else null,
+                            subtitleMaxLines = Int.MAX_VALUE,
+                            onClick = { relayCode = "" },
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                                contentDescription = null,
+                                tint = c.label3,
+                                modifier = Modifier.size(18.dp),
+                            )
                         }
                     }
                 }
@@ -339,6 +423,17 @@ fun SettingsScreen(
             onDismiss = { editingDeviceName = false },
         )
     }
+
+    relayCode?.let { code ->
+        AddRelayDialog(
+            code = code,
+            busy = claimingRelay,
+            onChange = { relayCode = it },
+            onScan = { onRelayScan(::submitRelay) },
+            onAdd = { submitRelay(code) },
+            onDismiss = { relayCode = null },
+        )
+    }
 }
 
 @Composable
@@ -401,22 +496,17 @@ private fun SettingsTopBar(
 @Composable
 private fun SettingsSection(
     title: String,
+    action: (@Composable () -> Unit)? = null,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val c = RcThemeColors.current
     Column(modifier = Modifier.fillMaxWidth()) {
-        Text(
-            text = title,
-            color = c.label2,
-            style = settingsTextStyle(
-                fontSize = 12.5.sp,
-                fontWeight = FontWeight.Medium,
-                letterSpacing = 0.1.sp,
-            ),
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.padding(start = 16.dp, bottom = 8.dp),
-        )
+        Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp, bottom = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text(title, color = c.label2, style = settingsTextStyle(12.5.sp, FontWeight.Medium, letterSpacing = 0.1.sp),
+                maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+            action?.invoke()
+        }
         LiquidGlassGroup(cornerRadius = 22.dp, content = content)
     }
 }
@@ -923,23 +1013,336 @@ private fun <T> SettingsSegmentedControl(
 }
 
 @Composable
-private fun ChoiceRow(
-    text: String,
-    selected: Boolean,
-    onClick: () -> Unit,
+private fun RelayFootnote(text: String, color: Color) {
+    Text(
+        text = text,
+        color = color,
+        style = settingsTextStyle(12.sp, lineHeight = 17.sp),
+        modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 8.dp),
+    )
+}
+
+internal fun shortRelayHost(host: String): String {
+    val h = host.trim().trim('[', ']')
+    return if (h.any { it in 'a'..'z' || it in 'A'..'Z' } && !h.contains(':')) {
+        h.substringBefore('.')
+    } else {
+        h
+    }
+}
+
+internal fun OwnRelay.statusText(zh: Boolean): String {
+    val label = when (state) {
+        RelayState.HOME -> MobileUiStrings.settingsRelayStateHome(zh)
+        RelayState.ON -> MobileUiStrings.settingsRelayStateOn(zh)
+        RelayState.PDOWN -> via?.let { MobileUiStrings.settingsRelayStatePdownVia(zh) + shortRelayHost(it) }
+            ?: MobileUiStrings.settingsRelayStatePdown(zh)
+        RelayState.DOWN -> MobileUiStrings.settingsRelayStateDown(zh)
+        RelayState.FAIL -> MobileUiStrings.settingsRelayStateFail(zh)
+        RelayState.WAIT -> MobileUiStrings.settingsRelayStateWait(zh)
+        RelayState.OFF -> return MobileUiStrings.settingsRelayStateOff(zh)
+    }
+    return label + when {
+        rttMs != null -> " · ${rttMs.coerceAtLeast(1)} ms"
+        state == RelayState.WAIT -> MobileUiStrings.settingsRelayTestingSuffix(zh)
+        state == RelayState.DOWN || state == RelayState.PDOWN -> MobileUiStrings.settingsRelayTimeoutSuffix(zh)
+        else -> ""
+    }
+}
+
+@Composable
+private fun OwnRelayRow(
+    relay: OwnRelay,
+    onToggle: (String, Boolean) -> Unit,
+    onPrimary: (String) -> Unit,
+    onRemove: (String) -> Unit,
 ) {
     val c = RcThemeColors.current
-    SettingsRow(
-        title = text,
-        onClick = onClick,
+    val zh = LocalUiChinese.current
+    val name = shortRelayHost(relay.host)
+    val dot = when (relay.state) {
+        RelayState.HOME, RelayState.ON -> c.green
+        RelayState.PDOWN, RelayState.DOWN, RelayState.FAIL -> c.warn
+        RelayState.WAIT, RelayState.OFF -> c.label3
+    }
+    val statusColor = when (relay.state) {
+        RelayState.PDOWN, RelayState.DOWN, RelayState.FAIL -> c.warnText
+        else -> c.label2
+    }
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 14.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        if (selected) {
-            Icon(
-                imageVector = Icons.Rounded.Check,
-                contentDescription = null,
-                tint = c.accent,
-                modifier = Modifier.size(18.dp),
+        StatusDot(color = dot, size = 7.dp)
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(1.dp),
+        ) {
+            Text(
+                text = name,
+                color = if (relay.enabled) c.label else c.label3,
+                style = settingsTextStyle(13.5.sp, FontWeight.Medium),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
+            Text(
+                text = relay.statusText(zh),
+                color = statusColor,
+                style = settingsTextStyle(11.5.sp, lineHeight = 14.sp),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        if (relay.enabled) {
+            val primaryLabel = if (relay.primary) {
+                if (zh) "首选" else "Primary"
+            } else {
+                if (zh) "设首选" else "Pin"
+            }
+            val chipShape = RoundedCornerShape(999.dp)
+            Box(
+                modifier = Modifier
+                    .clip(chipShape)
+                    .background(if (relay.primary) c.accent.copy(alpha = 0.16f) else c.bgField)
+                    .border(
+                        width = 0.75.dp,
+                        color = if (relay.primary) c.accent.copy(alpha = 0.45f) else c.popBorder,
+                        shape = chipShape,
+                    )
+                    .clickable { onPrimary(if (relay.primary) "" else relay.url) }
+                    .semantics {
+                        contentDescription = if (relay.primary) {
+                            MobileUiStrings.settingsRelayClearPrimary(zh)
+                        } else {
+                            MobileUiStrings.settingsRelaySetPrimary(zh)
+                        }
+                    }
+                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = primaryLabel,
+                    color = if (relay.primary) c.accent else c.label2,
+                    style = settingsTextStyle(11.5.sp, FontWeight.Medium),
+                    maxLines = 1,
+                    softWrap = false,
+                )
+            }
+        }
+        RcSwitch(
+            checked = relay.enabled,
+            onCheckedChange = { onToggle(relay.url, it) },
+            modifier = Modifier.semantics {
+                contentDescription = relay.host
+                toggleableState = ToggleableState(relay.enabled)
+            },
+            darkOverlay = false,
+        )
+        Box(
+            modifier = Modifier
+                .size(26.dp)
+                .clip(CircleShape)
+                .clickable { onRemove(relay.url) }
+                .semantics { contentDescription = MobileUiStrings.settingsRelayRemove(zh) },
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Close,
+                contentDescription = null,
+                tint = c.label3,
+                modifier = Modifier.size(15.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun AddRelayDialog(
+    code: String,
+    busy: Boolean,
+    onChange: (String) -> Unit,
+    onScan: () -> Unit,
+    onAdd: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val c = RcThemeColors.current
+    val zh = LocalUiChinese.current
+    val clipboard = LocalClipboardManager.current
+    var focused by remember { mutableStateOf(false) }
+
+    Dialog(
+        onDismissRequest = { if (!busy) onDismiss() },
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        val shape = RoundedCornerShape(24.dp)
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .imePadding()
+                .padding(horizontal = 24.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Column(
+                modifier = Modifier
+                    .widthIn(max = 420.dp)
+                    .fillMaxWidth()
+                    .clip(shape)
+                    .background(c.popBg)
+                    .border(1.dp, c.popBorder, shape)
+                    .padding(20.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp),
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        text = MobileUiStrings.settingsRelayAddRow(zh),
+                        color = c.label,
+                        style = settingsTextStyle(
+                            fontSize = 17.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            letterSpacing = (-0.2).sp,
+                        ),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = MobileUiStrings.settingsRelayEmptyHint(zh),
+                        color = c.label2,
+                        style = settingsTextStyle(fontSize = 13.sp, lineHeight = 18.sp),
+                    )
+                }
+
+                val fieldShape = RoundedCornerShape(14.dp)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .clip(fieldShape)
+                        .background(c.bgField)
+                        .then(
+                            if (focused) {
+                                Modifier.border(1.25.dp, c.accent, fieldShape)
+                            } else {
+                                Modifier
+                            },
+                        )
+                        .padding(horizontal = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Box(
+                        modifier = Modifier.weight(1f),
+                        contentAlignment = Alignment.CenterStart,
+                    ) {
+                        if (code.isEmpty()) {
+                            Text(
+                                text = MobileUiStrings.settingsRelayCodeHint(zh),
+                                color = c.label3,
+                                style = settingsTextStyle(fontSize = 14.sp),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        BasicTextField(
+                            value = code,
+                            onValueChange = { v -> onChange(v.replace("\n", "")) },
+                            enabled = !busy,
+                            singleLine = true,
+                            textStyle = settingsTextStyle(14.sp, fontFamily = FontFamily.Monospace).copy(color = c.label),
+                            cursorBrush = SolidColor(c.accent),
+                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                            keyboardActions = KeyboardActions(
+                                onDone = {
+                                    if (!busy && code.isNotBlank()) onAdd()
+                                },
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .onFocusChanged { focused = it.isFocused },
+                        )
+                    }
+                    if (code.isNotEmpty() && !busy) {
+                        Box(
+                            modifier = Modifier
+                                .size(24.dp)
+                                .clip(CircleShape)
+                                .liquidPress(pressedScale = 0.88f) { onChange("") },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Close,
+                                contentDescription = null,
+                                tint = c.label3,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        }
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    val toolShape = RoundedCornerShape(12.dp)
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(40.dp)
+                            .clip(toolShape)
+                            .background(c.bgField)
+                            .liquidPress(enabled = !busy, pressedScale = 0.96f) {
+                                clipboard.getText()?.let { onChange(it.text.trim()) }
+                            },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = MobileUiStrings.settingsRelayPasteBtn(zh),
+                            color = c.label,
+                            style = settingsTextStyle(fontSize = 14.sp, fontWeight = FontWeight.Medium),
+                            maxLines = 1,
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(40.dp)
+                            .clip(toolShape)
+                            .background(c.bgField)
+                            .liquidPress(enabled = !busy, pressedScale = 0.96f, onClick = onScan),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = MobileUiStrings.settingsRelayScanBtn(zh),
+                            color = c.label,
+                            style = settingsTextStyle(fontSize = 14.sp, fontWeight = FontWeight.Medium),
+                            maxLines = 1,
+                        )
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    LiquidSheetButton(
+                        text = MobileUiStrings.commonCancel(zh),
+                        onClick = onDismiss,
+                        primary = false,
+                        enabled = !busy,
+                        modifier = Modifier.weight(1f),
+                    )
+                    LiquidSheetButton(
+                        text = MobileUiStrings.settingsRelayAddBtn(zh),
+                        onClick = onAdd,
+                        primary = true,
+                        enabled = code.isNotBlank(),
+                        busy = busy,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
         }
     }
 }

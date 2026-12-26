@@ -37,43 +37,97 @@ impl Engine {
 
     /// Sets the primary relay (one of the own relays, by any of its URLs), or
     /// clears it with an empty `url`: then every connection takes the best relay.
-    pub fn set_primary_relay(&self, url: &str) {
-        let group = {
-            let mut st = self.inner.store.lock().unwrap();
-            st.set_primary((!url.is_empty()).then_some(url));
-            let group = st.primary_group().unwrap_or_default();
-            rc_net::select::set_primary(group.clone());
-            group
-        };
-        tracing::info!("primary relay: {}", group.first().map_or_else(|| "none (best relay per connection)".to_string(), ToString::to_string));
-        redial_all(&self.inner);
-        emit_devices(&self.inner);
-    }
-
-    /// Removes a self-hosted relay by any URL in its group and rebuilds the lobby endpoint.
-    pub fn remove_own_relay(&self, url: &str) {
-        let trimmed = url.trim();
-        if trimmed.is_empty() {
-            return;
-        }
+    pub fn set_primary_relay(&self, url: &str) -> Result<()> {
         {
             let mut st = self.inner.store.lock().unwrap();
-            if !st.remove_own_relay(trimmed) {
-                return;
-            }
-            self.inner.et_room.send_modify(|_| {});
+            if !st.set_primary((!url.is_empty()).then_some(url))? { return Ok(()); }
             rc_net::select::set_primary(st.primary_group().unwrap_or_default());
         }
-        self.inner.fallback_wake.notify_one();
+        redial_all(&self.inner);
         emit_devices(&self.inner);
+        Ok(())
+    }
+
+    fn routes_changed(&self, restrictive: bool) {
         let inner = self.inner.clone();
+        {
+            let st = inner.store.lock().unwrap();
+            rc_net::select::set_primary(st.primary_group().unwrap_or_default());
+        }
+        inner.et_room.send_modify(|_| {});
+        inner.relay_changes.send_replace(());
+        inner.guests_wake.notify_one();
+        emit_devices(&inner);
         self.rt.spawn(async move {
-            if let Err(err) = rebuild_endpoint(&inner).await {
-                tracing::warn!("rebuild endpoint after removing own relay failed: {err:#}");
+            if let Err(err) = rebuild_endpoint(&inner, restrictive).await {
+                tracing::warn!("rebuild after relay change failed: {err:#}");
             }
-            inner.guests_wake.notify_one();
-            emit_devices(&inner);
+            inner.fallback_wake.notify_one();
         });
+    }
+
+    pub fn set_public_relays(&self, enabled: bool) {
+        {
+            let mut st = self.inner.store.lock().unwrap();
+            if st.data.public_relays == enabled { return; }
+            st.data.public_relays = enabled;
+            st.relay_revision += 1;
+            st.save();
+        }
+        self.routes_changed(!enabled);
+    }
+
+    pub fn set_own_relay_enabled(&self, url: &str, enabled: bool) -> Result<()> {
+        if self.inner.store.lock().unwrap().set_own_relay_enabled(url, enabled)? {
+            self.routes_changed(!enabled);
+        }
+        Ok(())
+    }
+
+    pub fn remove_own_relay(&self, url: &str) -> Result<()> {
+        let deadline = Instant::now() + Duration::from_millis(6500);
+        if self.inner.store.lock().unwrap().mark_removal(url, Some(deadline))? {
+            let inner = self.inner.clone();
+            self.routes_changed(true);
+            if inner.is_background() {
+                commit_pending_relays(&inner, None);
+            } else {
+                self.rt.spawn(async move {
+                    tokio::time::sleep_until(deadline.into()).await;
+                    commit_pending_relays(&inner, Some(Instant::now()));
+                });
+            }
+        }
+        Ok(())
+    }
+
+    pub fn undo_remove_own_relay(&self, url: &str) -> Result<()> {
+        if self.inner.store.lock().unwrap().mark_removal(url, None)? { self.routes_changed(false); }
+        Ok(())
+    }
+
+    pub fn probe_own_relays(&self, watch: Option<bool>) {
+        if let Some(watch) = watch { self.inner.store.lock().unwrap().probe_watch = watch; }
+        if watch != Some(false) { self.inner.fallback_wake.notify_one(); }
+    }
+
+    pub fn claim_own_relay(&self, text: &str) -> Result<(String, String)> {
+        let code = RelayCode::find(text.trim()).ok_or_else(|| anyhow!(tr("需要自建中转码（rcr1）", "Expected an rcr1 relay code")))?;
+        self.claim_relay(&code)
+    }
+
+    fn claim_relay(&self, code: &RelayCode) -> Result<(String, String)> {
+        let inner = &self.inner;
+        let name = inner.device_name.lock().unwrap().clone();
+        let urls = self.rt.block_on(async {
+            tokio::time::timeout(CODE_NET_TIMEOUT,
+                rc_relay::client::claim(code, &inner.secret, &name, &rc_relay::tls::ca()))
+                .await.map_err(|_| anyhow!(relay_timeout_for(is_english())))?
+        })?;
+        let u = urls.first().ok_or_else(|| anyhow!("relay returned no addresses"))?;
+        inner.store.lock().unwrap().add_own_relay(&urls);
+        self.routes_changed(false);
+        Ok((u.to_string(), relay_host(u)))
     }
 
     /// The phone's default network changed (Wi-Fi ⇄ mobile data, VPN on/off,
@@ -94,33 +148,7 @@ impl Engine {
 
         // 1. Self-hosted relay code (`rcr1...`)
         if let Some(rc) = RelayCode::find(trimmed) {
-            let inner = self.inner.clone();
-            let my_name = inner.device_name.lock().unwrap().clone();
-            let res = self.rt.block_on(async move {
-                let urls = tokio::time::timeout(
-                    CODE_NET_TIMEOUT,
-                    rc_relay::client::claim(
-                        &rc,
-                        &inner.secret,
-                        &my_name,
-                        &rc_relay::tls::ca(),
-                    ),
-                )
-                .await
-                .map_err(|_| anyhow!(relay_timeout_for(is_english())))??;
-                {
-                    let mut st = inner.store.lock().unwrap();
-                    st.add_own_relay(&urls);
-                    inner.et_room.send_modify(|_| {});
-                    rc_net::select::set_primary(st.primary_group().unwrap_or_default());
-                }
-                inner.fallback_wake.notify_one();
-                rebuild_endpoint(&inner).await?;
-                inner.guests_wake.notify_one();
-                emit_devices(&inner);
-                Ok::<usize, anyhow::Error>(urls.len())
-            });
-            return match res {
+            return match self.claim_relay(&rc) {
                 Ok(_) => PasteResult {
                     ok: true,
                     kind: "relay".into(),
@@ -156,11 +184,12 @@ impl Engine {
                 let mut meet = Ok(());
                 match &cc.find {
                     Find::Relay(urls) => {
-                        rc_relay::tls::learn_all(urls);
+                        let urls = inner.store.lock().unwrap().peer_relays(urls);
+                        rc_relay::tls::learn_all(&urls);
                         meet = tokio::time::timeout(
                             CODE_NET_TIMEOUT,
                             rc_relay::client::meet(
-                                urls,
+                                &urls,
                                 &inner.secret,
                                 &my_name,
                                 &rc_relay::tls::ca(),
@@ -174,7 +203,7 @@ impl Engine {
                         home_relays = urls.clone();
                     }
                     Find::Public(n) => {
-                        if let Some(u) = net_util::public_relay(*n) {
+                        if inner.store.lock().unwrap().data.public_relays && let Some(u) = net_util::public_relay(*n) {
                             home_relays.push(u);
                         }
                     }
@@ -481,16 +510,32 @@ impl Engine {
     }
 }
 
+fn relay_host(url: &RelayUrl) -> String {
+    url.host_str().map(|s| s.trim_end_matches('.').to_owned()).unwrap_or_else(|| url.to_string())
+}
+
+pub(super) fn commit_pending_relays(inner: &Arc<Inner>, now: Option<Instant>) {
+    if inner.store.lock().unwrap().commit_removals(now) {
+        inner.guests_wake.notify_one();
+        emit_devices(inner);
+    }
+}
+
 /// The own relays the lobby endpoint is at, each at its active address.
 pub(super) fn own_map_urls(inner: &Inner) -> Vec<RelayUrl> {
     let active = inner.relay_active.lock().unwrap().clone();
     inner.store.lock().unwrap().own_relay_map_urls(&active)
 }
 
-async fn rebuild_endpoint(inner: &Arc<Inner>) -> Result<()> {
-    let _rebuild_guard = inner.rebuild_lock.lock().await;
-    rebuild_endpoint_locked(inner, inner.detoured.load(Ordering::SeqCst), None).await?;
-    Ok(())
+async fn rebuild_endpoint(inner: &Arc<Inner>, restrictive: bool) -> Result<()> {
+    let _guard = inner.rebuild_lock.lock().await;
+    let result = rebuild_endpoint_locked(inner, inner.detoured.load(Ordering::SeqCst), None).await;
+    if restrictive && result.is_err() {
+        // A failed rebind must not leave a revoked route carrying traffic.
+        let old = inner.endpoint.lock().unwrap().take();
+        if let Some(ep) = old { ep.close().await; }
+    }
+    result.map(|_| ())
 }
 
 pub(super) async fn rebuild_endpoint_locked(
@@ -499,12 +544,17 @@ pub(super) async fn rebuild_endpoint_locked(
     sample_gen: Option<u64>,
 ) -> Result<bool> {
     // A bind error must leave the old endpoint, its peers and its fallback state intact.
-    let own = own_map_urls(inner);
+    let active = inner.relay_active.lock().unwrap().clone();
+    let (own, public, revision) = {
+        let st = inner.store.lock().unwrap();
+        (st.own_relay_map_urls(&active), st.data.public_relays, st.relay_revision)
+    };
     let dns_gen = net_util::ohos_dns_gen();
-    let new_ep = net_util::create_endpoint(inner.secret.clone(), &own, detoured).await?;
+    let new_ep = net_util::create_endpoint(inner.secret.clone(), &own, detoured, public).await?;
     let committed = {
+        let st = inner.store.lock().unwrap();
         let mut peers = inner.peers.lock().unwrap();
-        if sample_gen.is_some_and(|g| !inner.current_network(g)) {
+        if revision != st.relay_revision || sample_gen.is_some_and(|g| !inner.current_network(g)) {
             None
         } else {
             let old = inner.endpoint.lock().unwrap().replace(new_ep.clone());
@@ -703,7 +753,7 @@ pub(super) async fn keep_loop(inner: Arc<Inner>) {
                 let listed_or_code =
                     st.data.devices.iter().any(|d| d.id == id_str) || p.token.is_some();
                 let want = match &main {
-                    Some(c) if !at_own && listed_or_code => their_relay(&p.home_relays).filter(|r| {
+                    Some(c) if !at_own && listed_or_code => their_relay(&st.peer_relays(&p.home_relays)).filter(|r| {
                         keep_wanted(
                             net_util::through_relay(c, r),
                             p.main_since.map(|(_, t)| t.elapsed()),
@@ -782,7 +832,7 @@ pub(super) fn guest_roster(st: &Store) -> Option<Vec<Guest>> {
 /// Pushes the device list to all own self-hosted relays, returns `true` when
 /// every relay accepted it. Kicked guests returned by a relay are forgotten.
 async fn sync_own_relay_guests(inner: &Arc<Inner>) -> bool {
-    let (relay_groups, guests, mut sent) = {
+    let (relay_groups, revision, guests, mut sent) = {
         let st = inner.store.lock().unwrap();
         let groups = st.own_relay_groups();
         if groups.is_empty() { return true; }
@@ -794,13 +844,21 @@ async fn sync_own_relay_guests(inner: &Arc<Inner>) -> bool {
         let sent: BTreeMap<_, _> = guests.iter().filter_map(|g| {
             peers.get(&g.id).map(|p| (g.id, p.dial_key()))
         }).collect();
-        (groups, guests, sent)
+        (groups, st.relay_revision, guests, sent)
     };
     let ca = rc_relay::tls::ca();
     let mut all_ok = true;
     let mut dropped_any = Vec::new();
     for g in relay_groups {
-        match rc_relay::client::set_guests(&g, &inner.secret, &ca, &guests).await {
+        let result = rc_relay::client::set_guests(&g, &inner.secret, &ca, &guests).await;
+        {
+            let mut st = inner.store.lock().unwrap();
+            if revision != st.relay_revision { return false; }
+            if let Some(row) = st.data.own_relays.iter_mut().find(|r| r.urls.first().is_some_and(|s| s == g[0].as_str())) {
+                row.guest_ok = Some(result.is_ok());
+            }
+        }
+        match result {
             Ok(dropped) => dropped_any.extend(dropped),
             Err(e) => {
                 tracing::info!("sync guests to {} failed: {e:#}", g[0]);
@@ -835,11 +893,22 @@ async fn sync_own_relay_guests(inner: &Arc<Inner>) -> bool {
 /// while any relay failed (matching Windows `guests_loop`).
 pub(super) async fn guests_loop(inner: Arc<Inner>) {
     loop {
+        let removed = std::mem::take(&mut inner.store.lock().unwrap().removed_groups);
+        for group in removed {
+            let reclaimed = inner.store.lock().unwrap().data.own_relays.iter().any(|row|
+                row.parsed().iter().any(|u| group.iter().any(|old| net_util::same_relay(old, u))));
+            if !reclaimed && let Err(e) = rc_relay::client::set_guests(&group, &inner.secret, &rc_relay::tls::ca(), &[]).await {
+                tracing::warn!("clear deleted relay guests: {e:#}");
+                inner.store.lock().unwrap().removed_groups.push(group);
+            }
+        }
         if inner.is_background() {
             inner.guests_wake.notified().await;
             continue;
         }
-        let ok = sync_own_relay_guests(&inner).await;
+        let ok = sync_own_relay_guests(&inner).await
+            && inner.store.lock().unwrap().removed_groups.is_empty();
+        emit_devices(&inner);
         if ok {
             inner.guests_wake.notified().await;
         } else {
@@ -851,45 +920,25 @@ pub(super) async fn guests_loop(inner: Arc<Inner>) {
     }
 }
 
-/// The first working relay address and whether the current one actually failed.
-pub(super) async fn probe_relay_group(g: Vec<RelayUrl>, cur: &RelayUrl) -> (Option<RelayUrl>, bool) {
-    // A working /ping says nothing about /relay. Race upgrades per address
-    // so a fast, broken reverse proxy cannot hide a working alternative.
-    let mut attempts = tokio::task::JoinSet::new();
-    for url in g {
-        attempts.spawn(async move {
-            let probe = rc_node::doctor::probe_ws_upgrade(
-                std::slice::from_ref(&url), rc_relay::tls::ca(),
-            );
-            let result = tokio::time::timeout(RELAY_PROBE_TIMEOUT, probe).await;
-            let up = matches!(result, Ok(Ok(())));
-            if !up {
-                tracing::debug!("relay upgrade probe failed: {result:?}");
-            }
-            (url, up)
-        });
-    }
-    let mut winner = None;
-    let mut current = None;
-    while let Some(attempt) = attempts.join_next().await {
-        let (url, up) = match attempt {
-            Ok(result) => result,
-            Err(err) => {
-                tracing::warn!("relay probe task failed: {err}");
-                continue;
-            }
-        };
-        if &url == cur {
-            current = Some(up);
+/// Time /ping, but only trust an address after its actual relay upgrade succeeded.
+pub(super) async fn probe_relay_group(urls: &[RelayUrl], known: Option<&RelayUrl>) -> Option<(RelayUrl, u32)> {
+    let wait = RELAY_PROBE_TIMEOUT;
+    let ca = rc_relay::tls::ca();
+    let probe = async {
+        if let Some(known) = known {
+            let (url, rtt) = rc_relay::client::ping_rtt_url(urls, &ca, wait).await.ok()?;
+            if &url == known { return Some((url, rtt)); }
         }
-        if up && winner.is_none() {
-            winner = Some(url);
-        }
-        if winner.is_some() && current.is_some() {
-            break;
-        }
-    }
-    (winner, current == Some(false))
+        let (url, result) = rc_relay::client::race(urls, |url| async move {
+            let one = std::slice::from_ref(&url);
+            let rtt = rc_relay::client::ping_rtt(one, &rc_relay::tls::ca(), wait).await?;
+            rc_node::doctor::probe_ws_upgrade(one, rc_relay::tls::ca()).await
+                .map_err(|e| anyhow!("relay upgrade: {e:?}"))?;
+            Ok(Ok(rtt))
+        }).await.ok()?;
+        Some((url, result.ok()?))
+    };
+    tokio::time::timeout(wait, probe).await.ok()?.map(|(u, t)| (u, t.as_millis().clamp(1, u32::MAX as u128) as u32))
 }
 
 /// Temporarily adds public relays to the lobby endpoint when all own relays
@@ -902,6 +951,9 @@ pub(super) async fn fallback_loop(inner: Arc<Inner>) {
     let mut bg_rx = inner.bg_tx.subscribe();
     let mut down_since: Option<Instant> = None;
     let mut pending = BTreeMap::new();
+    let mut verified = BTreeMap::<String, RelayUrl>::new();
+    let mut last_epoch = None;
+    let mut immediate = true;
     loop {
         if wait_foreground(&mut bg_rx).await.is_none() { break; }
         if inner.store.lock().unwrap().own_relay_groups().is_empty() {
@@ -912,24 +964,31 @@ pub(super) async fn fallback_loop(inner: Arc<Inner>) {
                 _ = inner.fallback_wake.notified() => {}
                 _ = bg_rx.changed() => {}
             }
+            immediate = true;
             continue;
         }
-        match tokio::select! {
-            r = sleep_while_foreground(FALLBACK_EVERY, &mut bg_rx) => r,
-            _ = inner.fallback_wake.notified() => continue,
-        } {
-            None => break,
-            Some(false) => {
-                down_since = None;
-                pending.clear();
-                if wait_foreground(&mut bg_rx).await.is_none() {
-                    break;
-                }
-                continue;
+        let forced = if std::mem::take(&mut immediate) { true } else {
+            tokio::select! {
+                r = sleep_while_foreground(FALLBACK_EVERY, &mut bg_rx) => match r {
+                    None => break,
+                    Some(false) => { down_since = None; pending.clear(); immediate = true; continue; }
+                    Some(true) => false,
+                },
+                _ = inner.fallback_wake.notified() => true,
             }
-            Some(true) => {}
+        };
+        let (groups, revision, public, watch) = {
+            let st = inner.store.lock().unwrap();
+            (st.own_relay_groups(), st.relay_revision, st.data.public_relays, st.probe_watch)
+        };
+        let network_gen = inner.network_gen.load(Ordering::SeqCst);
+        let epoch = (revision, network_gen);
+        if last_epoch != Some(epoch) {
+            down_since = None;
+            pending.clear();
+            verified.clear();
+            last_epoch = Some(epoch);
         }
-        let groups = inner.store.lock().unwrap().own_relay_groups();
         if groups.is_empty() { continue; }
         let Some(ep) = inner.endpoint.lock().unwrap().clone() else {
             pending.clear();
@@ -941,7 +1000,7 @@ pub(super) async fn fallback_loop(inner: Arc<Inner>) {
             .addr()
             .relay_urls()
             .any(|h| own_urls.iter().any(|o| net_util::same_relay(o, h)));
-        if on_own && !fallback {
+        if on_own && !fallback && (inner.session.lock().unwrap().is_some() || (!forced && !watch)) {
             down_since = None;
             pending.clear();
             continue;
@@ -949,38 +1008,56 @@ pub(super) async fn fallback_loop(inner: Arc<Inner>) {
         let active = inner.relay_active.lock().unwrap().clone();
         let mut probes = tokio::task::JoinSet::new();
         let background_gen = inner.background_gen.load(Ordering::SeqCst);
-        let network_gen = inner.network_gen.load(Ordering::SeqCst);
+        inner.store.lock().unwrap().probe_running = true;
+        emit_devices(&inner);
         for g in groups.iter().cloned() {
             let cur = rc_node::peer_book::active_url(&g, &active).unwrap();
+            let key = g[0].to_string();
+            let known = verified.get(&key).cloned();
             probes.spawn(async move {
-                let key = g[0].to_string();
-                let (winner, dead) = probe_relay_group(g, &cur).await;
-                let up = winner.is_some();
-                let alternative = winner.filter(|url| url != &cur).map(|url| (cur, url, dead));
-                (key, up, alternative)
+                let result = probe_relay_group(&g, known.as_ref()).await;
+                let alternative = match &result {
+                    Some((url, _)) if *url != cur => {
+                        let dead = probe_relay_group(std::slice::from_ref(&cur), None).await.is_none();
+                        Some((cur, url.clone(), dead))
+                    }
+                    _ => None,
+                };
+                (key, result, alternative)
             });
         }
-        let mut any_up = false;
+        let mut seen = BTreeMap::new();
         let mut moved = Vec::new();
-        pending.retain(|key, _| groups.iter().any(|g| g[0].to_string() == *key));
         while let Some(res) = probes.join_next().await {
-            let Ok((key, up, alternative)) = res else {
-                pending.clear();
-                continue;
-            };
-            any_up |= up;
+            let Ok((key, result, alternative)) = res else { continue; };
+            let rtt = result.map(|(url, ms)| { verified.insert(key.clone(), url); ms });
+            if rtt.is_none() { verified.remove(&key); }
             if let Some((cur, at)) = relay_switch(&mut pending, &key, alternative) {
-                moved.push((key, cur, at));
+                moved.push((key.clone(), cur, at));
             }
+            seen.insert(key, rtt);
         }
         let _rebuild = inner.rebuild_lock.lock().await;
-        if !inner.current_network(network_gen) || background_gen != inner.background_gen.load(Ordering::SeqCst)
-            || ep.is_closed() || groups != inner.store.lock().unwrap().own_relay_groups()
-        {
-            down_since = None;
+        let current = {
+            let mut st = inner.store.lock().unwrap();
+            st.probe_running = false;
+            let current = st.relay_revision == revision && inner.current_network(network_gen)
+                && background_gen == inner.background_gen.load(Ordering::SeqCst) && !ep.is_closed();
+            if current {
+                for row in &mut st.data.own_relays {
+                    if let Some(rtt) = row.urls.first().and_then(|u| seen.get(u)) { row.rtt = Some(*rtt); }
+                }
+            }
+            current
+        };
+        emit_devices(&inner);
+        if !current {
+            verified.clear();
             pending.clear();
+            down_since = None;
             continue;
         }
+        let any_up = seen.values().any(Option::is_some);
         let mut changed = !moved.is_empty();
         for (key, cur, at) in moved {
             tracing::info!("relay {key}: switching endpoint address {cur} -> {at}");
@@ -998,7 +1075,7 @@ pub(super) async fn fallback_loop(inner: Arc<Inner>) {
                 inner.fallback.store(false, Ordering::SeqCst);
                 changed = true;
             }
-        } else if !fallback {
+        } else if public && !on_own && !fallback {
             let since = *down_since.get_or_insert_with(Instant::now);
             if since.elapsed() >= FALLBACK_AFTER {
                 tracing::info!(
@@ -1335,13 +1412,14 @@ async fn serve_meet(inner: Arc<Inner>, conn: Connection) {
 }
 
 fn home_str_for(inner: &Inner, ep: Option<&Endpoint>) -> String {
-    let own = inner.store.lock().unwrap().own_relay_urls();
+    let st = inner.store.lock().unwrap();
+    let own = st.own_relay_urls();
     if !own.is_empty() {
         net_util::url_list(&own)
-    } else if let Some(ep) = ep {
+    } else if st.data.public_relays && let Some(ep) = ep {
         ep.addr()
             .relay_urls()
-            .next()
+            .find(|u| net_util::public_index(u).is_some())
             .map(ToString::to_string)
             .unwrap_or_default()
     } else {
@@ -1574,7 +1652,7 @@ pub(super) fn on_hi(
         if peer_form != FORM_UNKNOWN {
             p.form = peer_form;
         }
-        rc_relay::tls::learn_all(&parsed_home);
+        rc_relay::tls::learn_all(&st.peer_relays(&parsed_home));
         if !parsed_home.is_empty() {
             p.home_relays = parsed_home.clone();
         }
@@ -1696,13 +1774,13 @@ pub(super) async fn peer_loop(inner: Arc<Inner>, id: EndpointId, wake: Arc<Notif
         let conn = match existing_conn {
             Some(c) => c,
             None => {
-                let own_relays = own_map_urls(&inner);
+                let active = inner.relay_active.lock().unwrap().clone();
                 let (addrs, relays, lan_fallback) = {
                     let st = inner.store.lock().unwrap();
                     let peers = inner.peers.lock().unwrap();
                     let Some(p) = peers.get(&id).filter(|p| Arc::ptr_eq(&p.wake, &wake)) else { return };
                     let ttl = inner.lan_ttl();
-                    let relays = p.dial_relays(&own_relays);
+                    let relays = p.dial_relays(&st.own_relay_map_urls(&active), &st);
                     let lan_fallback: Vec<SocketAddr> = if relays.is_empty() {
                         p.lan_addr_with_ttl(ttl).into_iter().collect()
                     } else {
@@ -1862,7 +1940,7 @@ pub(super) async fn peer_loop(inner: Arc<Inner>, id: EndpointId, wake: Arc<Notif
                     if peer_form != FORM_UNKNOWN {
                         p.form = peer_form;
                     }
-                    rc_relay::tls::learn_all(&parsed_home);
+                    rc_relay::tls::learn_all(&st.peer_relays(&parsed_home));
                     if !parsed_home.is_empty() {
                         p.home_relays = parsed_home.clone();
                     }
@@ -1989,7 +2067,7 @@ pub(super) async fn peer_loop(inner: Arc<Inner>, id: EndpointId, wake: Arc<Notif
                                     && !has_direct
                                     && elapsed >= UNREACHABLE_AFTER;
                                 let peer_has_self_hosted =
-                                    net_util::has_self_hosted_relay(&[], &p.candidate_relays());
+                                    net_util::has_self_hosted_relay(&[], &st.peer_relays(&p.candidate_relays()));
                                 let own_has_self_hosted =
                                     net_util::has_self_hosted_relay(&own_now, &[]);
                                 let cooldown_ok = p
@@ -2142,26 +2220,29 @@ pub(super) fn emit_devices(inner: &Arc<Inner>) {
 }
 
 pub(super) fn devices_json(inner: &Inner) -> String {
-    let (own_relay_count, own_relays, relay_list) = {
+    let (public_relays, relay_probe_running, own_relay_count, own_relays, relay_list) = {
         let st = inner.store.lock().unwrap();
-        let relay_list = st
-            .data
-            .own_relays
-            .iter()
-            .filter_map(|g| {
-                let u = g.first()?;
-                Some(OwnRelayJson {
-                    url: u.clone(),
-                    host: u
-                        .parse::<RelayUrl>()
-                        .ok()
-                        .and_then(|r| r.host_str().map(|h| h.trim_end_matches('.').to_string()))
-                        .unwrap_or_else(|| u.clone()),
-                    primary: st.is_primary_group(g),
-                })
-            })
-            .collect::<Vec<_>>();
-        (st.data.own_relays.len(), st.own_relay_urls(), relay_list)
+        let groups = &st.data.own_relays;
+        let stand_in = groups.iter().filter(|g| g.active() && g.guest_ok != Some(false))
+            .filter_map(|g| Some((g.rtt.flatten()?, g.urls.first()?))).min_by_key(|(ms, _)| *ms);
+        let rows = groups.iter().filter_map(|g| {
+            let u = g.urls.first()?;
+            let primary = g.active() && st.is_primary_group(&g.urls);
+            let state = match (g.active(), g.guest_ok, g.rtt) {
+                (false, _, _) => "off",
+                (_, Some(false), _) => "fail",
+                (_, _, None) => "wait",
+                (_, _, Some(Some(_))) => if primary { "home" } else { "on" },
+                (_, _, Some(None)) => if primary { "pdown" } else { "down" },
+            };
+            Some(OwnRelayJson { url: u.clone(), host: u.parse().map(|u| relay_host(&u)).unwrap_or_else(|_| u.clone()),
+                enabled: g.enabled, pending_remove: g.pending_remove.is_some(), primary, state,
+                rtt_ms: g.rtt.flatten(),
+                via: if state == "pdown" {
+                    stand_in.map(|(_, u)| u.parse().map(|u| relay_host(&u)).unwrap_or_else(|_| u.clone()))
+                } else { None } })
+        }).collect();
+        (st.data.public_relays, st.probe_running, groups.iter().filter(|g| g.active()).count(), st.own_relay_urls(), rows)
     };
     let mut list = Vec::new();
     {
@@ -2192,7 +2273,7 @@ pub(super) fn devices_json(inner: &Inner) -> String {
                 p.name.clone()
             };
             let has_self_hosted_relay =
-                net_util::has_self_hosted_relay(&own_relays, &p.candidate_relays());
+                net_util::has_self_hosted_relay(&own_relays, &st.peer_relays(&p.candidate_relays()));
             let vm = crate::state::device_vm::DeviceVm { id: &id_str, name: &display_name, platform: p.platform, form: p.form, remembered: p.remembered };
             let unlock_settings = vm.shows_windows_unlock_settings();
             list.push(DeviceItemJson {
@@ -2230,6 +2311,8 @@ pub(super) fn devices_json(inner: &Inner) -> String {
     });
     let payload = DevicesPayloadJson {
         device_id: inner.me.to_string(),
+        public_relays,
+        relay_probe_running,
         own_relay_count,
         own_relays: relay_list,
         devices: list,

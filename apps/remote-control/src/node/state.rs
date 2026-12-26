@@ -23,7 +23,7 @@ fn lobby_is_open(service: bool, known_window: bool, seen_age: Option<Duration>) 
 }
 
 fn has_temporary_roster(st: &St) -> bool {
-    !st.settings.relays.is_empty() && (st.codes.iter().any(|c| c.by.is_none() && !c.expired())
+    !st.settings.active_relays().is_empty() && (st.codes.iter().any(|c| c.by.is_none() && !c.expired())
         || st.peers.values().any(|p| p.met == Some(Met::Code)))
 }
 
@@ -258,11 +258,14 @@ impl Shared {
         for p in st.peers.values() {
             p.wake.notify_one();
         }
-        st.relay_active.retain(|k, u| st.settings.relays.iter().any(|g| g.first().is_some_and(|f| f.to_string() == *k) && g.contains(u)));
+        st.relay_active.retain(|k, u| st.settings.relays.iter().any(|g| g.enabled && g.urls.first().is_some_and(|f| f.to_string() == *k) && g.urls.contains(u)));
+        st.relay_up.retain(|k, _| st.settings.relays.iter().any(|g| g.enabled && g.urls.first().is_some_and(|f| f.to_string() == *k)));
         let after = relays_of(&st.settings, &st.relay_active);
-        net::set_primary(rc_node::peer_book::primary_of(&st.settings.relays, st.settings.primary).cloned().unwrap_or_default());
+        net::set_primary(
+            st.settings.relays.first().filter(|g| st.settings.primary && g.enabled).map(|g| g.urls.clone()).unwrap_or_default(),
+        );
         // The publisher uses entire relay groups, not just the active URLs in `after`.
-        if !before.own.is_empty() || !st.settings.relays.is_empty() {
+        if !before.own.is_empty() || !st.settings.active_relays().is_empty() {
             self.guests_wake.notify_one();
         }
         let (old, new) = (map_urls(&before), map_urls(&after));
@@ -414,7 +417,7 @@ pub(super) async fn discovery_loop(sh: Arc<Shared>) {
                     log!("found {} ({}) on the LAN at {}", f.name, f.id.fmt_short(), f.addr);
                 }
                 let forgotten = st.store.is_forgotten(&f.id);
-                let on_roster = !st.settings.relays.is_empty() && st.store.get(&f.id).is_none();
+                let on_roster = !st.settings.active_relays().is_empty() && st.store.get(&f.id).is_none();
                 let p = st.peers.entry(f.id).or_insert_with(Peer::new);
                 let LanSighting { was_seen, addr_changed, card_changed, temp_guest_changed } =
                     record_lan_sighting(p, f.addr, &f.name, f.form, forgotten);

@@ -55,6 +55,7 @@ import type {
   NetworkCheckPhase,
   NetworkCheckReport,
   OwnRelay,
+  OwnRelayState,
   PasteFeedback,
   UnlockVaultMeta,
 } from '../model/Models';
@@ -284,6 +285,8 @@ function parseSessionPhase(state: string): SessionPhase {
 
 interface ParsedDevicesPayload {
   readonly localDeviceId: string;
+  readonly publicRelays: boolean;
+  readonly relayProbeRunning: boolean;
   readonly ownRelayCount: number;
   readonly ownRelays: OwnRelay[];
   readonly devices: DeviceItem[];
@@ -295,28 +298,22 @@ function parseDevicesPayload(rawJson: string): ParsedDevicesPayload | null {
     return null;
   }
   const localDeviceId: string = readString(root, 'device_id', '');
-  const ownRelayCount: number = readNumber(root, 'own_relay_count', 0);
-
   const ownRelays: OwnRelay[] = [];
-  const rawRelays: Array<Object | null | undefined> = asArray(root['own_relays']);
-  for (let i = 0; i < rawRelays.length; i++) {
-    const entry: Object | null | undefined = rawRelays[i];
-    if (typeof entry === 'string') {
-      ownRelays.push({ url: entry, host: entry, primary: i === 0 });
-    } else {
-      const rec: JsonRecord | null = asRecord(entry);
-      if (rec !== null) {
-        const url: string = readString(rec, 'url', '');
-        const host: string = readString(rec, 'host', url);
-        if (url.length > 0 || host.length > 0) {
-          ownRelays.push({
-            url,
-            host,
-            primary: readBool(rec, 'primary', false),
-          });
-        }
-      }
+  for (const entry of asArray(root['own_relays'])) {
+    const rec = asRecord(entry);
+    if (rec === null) {
+      continue;
     }
+    ownRelays.push({
+      url: readString(rec, 'url'),
+      host: readString(rec, 'host'),
+      enabled: readBool(rec, 'enabled'),
+      primary: readBool(rec, 'primary'),
+      state: rec['state'] as OwnRelayState,
+      rttMs: rec['rtt_ms'] as number | null,
+      via: rec['via'] as string | null,
+      pendingRemove: readBool(rec, 'pending_remove'),
+    });
   }
 
   const devices: DeviceItem[] = [];
@@ -349,7 +346,9 @@ function parseDevicesPayload(rawJson: string): ParsedDevicesPayload | null {
 
   return {
     localDeviceId,
-    ownRelayCount: ownRelayCount > 0 ? ownRelayCount : ownRelays.length,
+    publicRelays: readBool(root, 'public_relays'),
+    relayProbeRunning: readBool(root, 'relay_probe_running'),
+    ownRelayCount: readNumber(root, 'own_relay_count'),
     ownRelays,
     devices,
   };
@@ -822,7 +821,10 @@ export class RcAppStore {
   // ---- Devices & identity ----
   @Trace devices: DeviceItem[] = [];
   @Trace localDeviceId: string = '';
+  @Trace publicRelays: boolean = true;
+  @Trace relayProbeRunning: boolean = false;
   @Trace ownRelayCount: number = 0;
+  private relayProbeRequest: Promise<void> = Promise.resolve();
   @Trace ownRelays: OwnRelay[] = [];
   @Trace easyTier: EasyTierState = new EasyTierState();
   @Trace customName: string = '';
@@ -1301,6 +1303,8 @@ export class RcAppStore {
         return;
       }
       this.localDeviceId = payload.localDeviceId;
+      this.publicRelays = payload.publicRelays;
+      this.relayProbeRunning = payload.relayProbeRunning;
       this.ownRelayCount = payload.ownRelayCount;
       this.ownRelays = payload.ownRelays;
       const byId = new Map<string, DeviceItem>();
@@ -2226,8 +2230,56 @@ export class RcAppStore {
     dispatchControl({ 'op': 'retry_device', 'id': idHex });
   }
 
-  setPrimaryRelay(url: string): void {
-    dispatchControl({ 'op': 'set_primary_relay', 'url': url });
+  private async relayCommand(command: JsonRecord): Promise<JsonRecord | null> {
+    const zh = windowEnv.isChinese;
+    try {
+      const reply = parseJsonObject(await RcNative.dispatchJsonAsync(JSON.stringify(command)));
+      if (reply !== null && reply['ok'] === true) {
+        return reply;
+      }
+      this.showToast(reply === null ? Texts.filesTextActionFailed(zh) :
+        localizeNativeMessage(zh, readString(reply, 'error', Texts.filesTextActionFailed(zh))));
+    } catch {
+      this.showToast(Texts.filesTextActionFailed(zh));
+    }
+    return null;
+  }
+
+  async setPublicRelays(enabled: boolean): Promise<void> {
+    await this.relayCommand({ 'op': 'set_public_relays', 'enabled': enabled });
+  }
+
+  async setOwnRelayEnabled(url: string, enabled: boolean): Promise<void> {
+    await this.relayCommand({ 'op': 'set_own_relay_enabled', 'url': url, 'enabled': enabled });
+  }
+
+  async setPrimaryRelay(url: string): Promise<void> {
+    await this.relayCommand({ 'op': 'set_primary_relay', 'url': url });
+  }
+
+  async removeOwnRelay(url: string): Promise<void> {
+    await this.relayCommand({ 'op': 'remove_own_relay', 'url': url });
+  }
+
+  async undoRemoveOwnRelay(url: string): Promise<void> {
+    await this.relayCommand({ 'op': 'undo_remove_own_relay', 'url': url });
+  }
+
+  async claimOwnRelay(code: string): Promise<boolean> {
+    const reply = await this.relayCommand({ 'op': 'claim_own_relay', 'code': code.trim() });
+    if (reply === null) {
+      return false;
+    }
+    this.showToast(Texts.settingsRelayAddedPrefix(windowEnv.isChinese) + readString(reply, 'host'));
+    return true;
+  }
+
+  probeOwnRelays(watch: boolean | null = null): Promise<void> {
+    // Native async work runs on a pool; rapid open/close must leave the last watch in effect.
+    this.relayProbeRequest = this.relayProbeRequest.then(async () => {
+      await this.relayCommand({ 'op': 'probe_own_relays', 'watch': watch });
+    });
+    return this.relayProbeRequest;
   }
 
   private async restoreEasyTier(): Promise<boolean> {

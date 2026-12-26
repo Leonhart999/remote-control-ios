@@ -127,11 +127,14 @@ pub struct AudioHook {
     pub on_host_audio_state: Arc<dyn Fn(u8, bool) + Send + Sync>,
 }
 
+/// Creates a session endpoint from its key, active own relays, allowed peer relays,
+/// relay-only mode, public-relay setting and session proof.
 pub type SessionEndpointFactory = Arc<
     dyn Fn(
             SecretKey,
             Vec<RelayUrl>,
             Vec<RelayUrl>,
+            bool,
             bool,
             String,
         ) -> Pin<Box<dyn Future<Output = anyhow::Result<Endpoint>> + Send>>
@@ -185,9 +188,9 @@ struct SessionViewState {
     watch_windows: u8,
 }
 
-/// The computer's direct addresses, the own relays and the computer's relays,
-/// read again at each dial (they change with the network).
-pub type PeerCandidates = Arc<dyn Fn() -> (Vec<SocketAddr>, Vec<RelayUrl>, Vec<RelayUrl>) + Send + Sync>;
+/// Direct addresses, active own relays, peer relays with locally disabled relays
+/// filtered out, and the public-relay setting. Read again on each dial.
+pub type PeerCandidates = Arc<dyn Fn() -> (Vec<SocketAddr>, Vec<RelayUrl>, Vec<RelayUrl>, bool) + Send + Sync>;
 
 /// Tracks a requested initial capture before input is permitted on this session.
 struct InitialDisplay {
@@ -712,9 +715,22 @@ fn hello_caps(hevc: bool, os: &str) -> u8 {
     }
 }
 
+/// Keep peer homes first. Public fallback is allowed only without a self-hosted route.
+fn auto_dial_relays(own: &[RelayUrl], extra: &[RelayUrl], public_relays_enabled: bool) -> Vec<RelayUrl> {
+    let allow_public = public_relays_enabled && !has_self_hosted_relay(own, extra);
+    let fallback = if allow_public { public_relays() } else { Vec::new() };
+    let mut urls = Vec::new();
+    for u in extra.iter().chain(own).chain(&fallback) {
+        if (allow_public || public_index(u).is_none()) && !urls.iter().any(|p| same_relay(p, u)) {
+            urls.push(u.clone());
+        }
+    }
+    urls
+}
+
 impl Peer {
     fn can_relay_only(&self) -> bool {
-        let (_, own, extra) = (self.candidates)();
+        let (_, own, extra, _) = (self.candidates)();
         has_self_hosted_relay(&own, &extra)
     }
 
@@ -734,7 +750,7 @@ impl Peer {
         if !relay_only && let Some(ep) = (self.lobby)() {
             return Ok(Line { ep, shared: true, proof: String::new(), proof_expires: 0, relay_only });
         }
-        let (_, own_relays, extra_relays) = (self.candidates)();
+        let (_, own_relays, extra_relays, public_relays_enabled) = (self.candidates)();
         let proof_expires = unix_now() + 86_400;
         let proof = DeviceProof::issue(&self.device_secret, self.session_key.public(), proof_expires).encode();
         let ep = (self.net.create_session_endpoint)(
@@ -742,6 +758,7 @@ impl Peer {
             own_relays,
             extra_relays,
             relay_only,
+            public_relays_enabled,
             proof.clone(),
         )
         .await
@@ -781,40 +798,11 @@ impl Peer {
 
     /// Dials the host over `line` and sends the hello; `line` stays open on failure.
     async fn dial(&mut self, line: &Line, limit: Duration, display_override: Option<&str>, rejoin: bool) -> Result<(Connection, SendStream, RecvStream), DialErr> {
-        let (addrs, own_relays, extra_relays) = (self.candidates)();
-        let (own_relays, extra_relays) = (&own_relays, &extra_relays);
-        let (dial_addrs, dial_relays): (Vec<SocketAddr>, Vec<RelayUrl>) = if line.relay_only {
-            (
-                Vec::new(),
-                self_hosted_relays(own_relays, extra_relays),
-            )
+        let (addrs, own_relays, extra_relays, public_relays_enabled) = (self.candidates)();
+        let (dial_addrs, dial_relays) = if line.relay_only {
+            (Vec::new(), self_hosted_relays(&own_relays, &extra_relays))
         } else {
-            // Match Windows `node::dial` + `view::connect`: peer's home relays first,
-            // then own relays; drop public relays when any self-hosted relay exists,
-            // and fall back to public relays if both are empty.
-            let has_own_or_peer_self = has_self_hosted_relay(own_relays, extra_relays);
-            let mut r = Vec::new();
-            for u in extra_relays.iter().chain(own_relays.iter()) {
-                if has_own_or_peer_self && public_index(u).is_some() {
-                    continue;
-                }
-                if !r.iter().any(|x| same_relay(x, u)) {
-                    r.push(u.clone());
-                }
-            }
-            if !has_own_or_peer_self {
-                // Peer has no self-hosted relay: keep its reported public home first
-                // and include remaining public relays so a session dial does not fail
-                // if the peer recently switched public home relays.
-                for u in public_relays() {
-                    if !r.iter().any(|x| same_relay(x, &u)) {
-                        r.push(u);
-                    }
-                }
-            } else if r.is_empty() {
-                r = public_relays();
-            }
-            (addrs, r)
+            (addrs, auto_dial_relays(&own_relays, &extra_relays, public_relays_enabled))
         };
 
         let ep = &line.ep;
@@ -2337,6 +2325,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn auto_dial_respects_the_public_toggle_and_keeps_peer_home_first() {
+        let public = public_relays();
+        assert!(auto_dial_relays(&[], &public, false).is_empty());
+        assert!(auto_dial_relays(&[], &[], false).is_empty());
+        assert_eq!(auto_dial_relays(&[], &[], true), public);
+        let home = auto_dial_relays(&[], &public[2..3], true);
+        assert_eq!(home, [public[2].clone(), public[0].clone(), public[1].clone(), public[3].clone()]);
+        let own: RelayUrl = "https://own.example/".parse().unwrap();
+        let peer: RelayUrl = "https://peer.example/".parse().unwrap();
+        for enabled in [false, true] {
+            let extra = [public[1].clone(), peer.clone(), "https://own.example.:443/".parse().unwrap()];
+            assert_eq!(auto_dial_relays(std::slice::from_ref(&own), &extra, enabled), extra[1..]);
+        }
+    }
+
+    #[test]
     fn mobile_hello_advertises_relative_mouse_even_after_hevc_fallback() {
         for os in ["ios", "android", "macos"] {
             for hevc in [true, false] {
@@ -2353,7 +2357,7 @@ mod tests {
 
     fn test_net_hook() -> NetHook {
         NetHook {
-            create_session_endpoint: Arc::new(|secret, _own, _extra, relay_only, _proof| {
+            create_session_endpoint: Arc::new(|secret, _own, _extra, relay_only, _public, _proof| {
                 Box::pin(async move {
                     let mut b = Endpoint::builder(iroh::endpoint::presets::Minimal)
                         .secret_key(secret)
@@ -2362,7 +2366,7 @@ mod tests {
                     if relay_only {
                         b = b
                             .clear_ip_transports()
-                            .relay_mode(iroh::RelayMode::Default);
+                            .relay_mode(iroh::RelayMode::Custom(iroh::RelayMap::empty()));
                     }
                     Ok(b.bind().await?)
                 })
@@ -2429,7 +2433,7 @@ mod tests {
             session_key: SecretKey::generate(),
             can_hevc: watch::channel(true).1,
             target: SecretKey::generate().public(),
-            candidates: Arc::new(|| (Vec::new(), Vec::new(), Vec::new())),
+            candidates: Arc::new(|| (Vec::new(), Vec::new(), Vec::new(), false)),
             on_poisoned_addrs: Arc::new(|| {}),
             view_state: Arc::new(Mutex::new(SessionViewState {
                 quality,
@@ -2495,7 +2499,7 @@ mod tests {
         let vdisplay_hello = VdisplayHello { auto_mode: 1, prefer_physical: true, ..VdisplayHello::default() };
         let mut peer = Peer {
             target: host.id(),
-            candidates: Arc::new(move || (vec![host_addr], Vec::new(), Vec::new())),
+            candidates: Arc::new(move || (vec![host_addr], Vec::new(), Vec::new(), false)),
             vdisplay: VdisplayHook {
                 build_hello: Arc::new(move || vdisplay_hello.clone()),
                 on_active_display_id: Arc::new(|_| {}),
@@ -2849,7 +2853,7 @@ mod tests {
         let flag = available.clone();
         peer.candidates = Arc::new(move || {
             let extra = if flag.load(Ordering::Relaxed) { vec!["https://own.example/".parse().unwrap()] } else { vec![] };
-            (vec![], vec![], extra)
+            (vec![], vec![], extra, false)
         });
         let cb = RecordingCb::default();
         assert!(!peer.should_switch(false, true, &cb, 1));
@@ -2876,7 +2880,7 @@ mod tests {
     async fn cancelling_an_unpublished_dial_closes_its_endpoint() {
         let mut peer = test_peer(Arc::new(|| None));
         let (tx, mut rx) = mpsc::unbounded_channel();
-        peer.net.create_session_endpoint = Arc::new(move |secret, _, _, _, _| {
+        peer.net.create_session_endpoint = Arc::new(move |secret, _, _, _, _, _| {
             let tx = tx.clone();
             Box::pin(async move {
                 let ep = Endpoint::builder(iroh::endpoint::presets::Minimal)
@@ -2915,7 +2919,7 @@ mod tests {
             .alpns(vec![ALPN.to_vec()]).bind().await.unwrap();
         let addr = host.bound_sockets()[0];
         peer.target = host.id();
-        peer.candidates = Arc::new(move || (vec![addr], vec![], vec![]));
+        peer.candidates = Arc::new(move || (vec![addr], vec![], vec![], false));
         let cb: Arc<dyn Callback> = Arc::new(RecordingCb::default());
         let mut line = peer.open(true).await.unwrap();
         let slot = Mutex::new(line.own_ep());
@@ -2970,7 +2974,7 @@ mod tests {
             let peer = test_peer(Arc::new(move || Some(lobby.clone())));
             let (ready, ready_rx) = tokio::sync::oneshot::channel();
             let session = ActiveSession::start(
-                peer.device_secret, host.id(), Arc::new(move || (vec![addr], vec![], vec![])),
+                peer.device_secret, host.id(), Arc::new(move || (vec![addr], vec![], vec![], false)),
                 peer.on_poisoned_addrs, 0, 0, 60, false, supported, peer.lobby, peer.vdisplay,
                 peer.audio, peer.net, Arc::new(RecordingCb::default()), WIN_WATCH_FULL,
                 99, 1, None, || {}, ready_rx,
@@ -3016,7 +3020,7 @@ mod tests {
         let peer = test_peer(Arc::new(move || Some(lobby.clone())));
         let (ready, ready_rx) = tokio::sync::oneshot::channel();
         let session = ActiveSession::start(
-            peer.device_secret, host.id(), Arc::new(move || (vec![addr], vec![], vec![])),
+            peer.device_secret, host.id(), Arc::new(move || (vec![addr], vec![], vec![], false)),
             peer.on_poisoned_addrs, 0, 0, 60, false, false, peer.lobby, peer.vdisplay,
             peer.audio, peer.net, Arc::new(RecordingCb::default()), WIN_WATCH_FULL,
             99, 1, None, || {}, ready_rx,
@@ -3058,7 +3062,7 @@ mod tests {
             .alpns(vec![ALPN.to_vec()]).bind().await.unwrap();
         let addr = host.bound_sockets()[0];
         peer.target = host.id();
-        peer.candidates = Arc::new(move || (vec![addr], vec![], vec![]));
+        peer.candidates = Arc::new(move || (vec![addr], vec![], vec![], false));
         let cb = Arc::new(RecordingCb::default());
         let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel();
         let (_input_tx, input_rx) = mpsc::unbounded_channel();
@@ -3093,7 +3097,7 @@ mod tests {
             session_key: SecretKey::generate(),
             can_hevc: watch::channel(true).1,
             target: SecretKey::generate().public(),
-            candidates: Arc::new(|| (Vec::new(), Vec::new(), Vec::new())),
+            candidates: Arc::new(|| (Vec::new(), Vec::new(), Vec::new(), false)),
             on_poisoned_addrs: Arc::new(|| {}),
             view_state: Arc::new(Mutex::new(SessionViewState {
                 quality: quality.clone(),

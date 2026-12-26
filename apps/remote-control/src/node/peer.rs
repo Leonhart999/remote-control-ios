@@ -149,20 +149,28 @@ impl Shared {
             return (Vec::new(), Vec::new());
         }
         let public_ok = st.settings.public_relays;
+        let disabled = st.settings.disabled_relay_urls();
         let mut relays: Vec<RelayUrl> = Vec::new();
         if let Some(c) = pending {
             match &c.find {
-                Find::Relay(urls) => relays.extend(urls.iter().filter(|u| public_ok || net::public_index(u).is_none()).cloned()),
+                Find::Relay(urls) => relays.extend(
+                    rc_net::net::filter_disabled_relays(urls, &disabled)
+                        .into_iter()
+                        .filter(|u| public_ok || net::public_index(u).is_none()),
+                ),
                 Find::Public(n) if public_ok => relays.extend(net::public_relay(*n)),
                 _ => {}
             }
         }
-        let home: Vec<RelayUrl> = match p.map(|p| &p.home).filter(|h| !h.is_empty()) {
-            Some(h) => h.clone(),
-            None => d.map(|d| d.relays.clone()).unwrap_or_default(),
-        };
+        let home: Vec<RelayUrl> = rc_net::net::filter_disabled_relays(
+            &match p.map(|p| &p.home).filter(|h| !h.is_empty()) {
+                Some(h) => h.clone(),
+                None => d.map(|d| d.relays.clone()).unwrap_or_default(),
+            },
+            &disabled,
+        );
         relays.extend(home.iter().filter(|h| public_ok || net::public_index(h).is_none()).cloned());
-        relays.extend(own_map(&st.settings.relays, &st.relay_active).unwrap_or_default());
+        relays.extend(own_map(&st.settings.active_relays(), &st.relay_active).unwrap_or_default());
         if public_ok && net::public_round(&home, round) {
             relays.extend(net::public_relays());
         }
@@ -198,9 +206,11 @@ impl Shared {
         if live.is_some() || lan.is_some() {
             addrs = net::merge_live_addrs(live, lan, &addrs);
         }
-        let home = peer.and_then(|p| p.home.first())
-            .or_else(|| st.store.get(id).and_then(|d| d.relays.first()));
-        if home.is_some_and(|u| net::public_index(u).is_none()) {
+        let disabled = st.settings.disabled_relay_urls();
+        let home = peer
+            .and_then(|p| rc_net::net::filter_disabled_relays(&p.home, &disabled).into_iter().next())
+            .or_else(|| st.store.get(id).and_then(|d| rc_net::net::filter_disabled_relays(&d.relays, &disabled).into_iter().next()));
+        if home.as_ref().is_some_and(|u| net::public_index(u).is_none()) {
             relays.retain(|u| net::public_index(u).is_none());
         } else if st.settings.public_relays {
             for u in net::public_relays() {
@@ -315,7 +325,10 @@ async fn peer_loop(sh: Arc<Shared>, id: EndpointId, wake: Arc<Notify>, delay: Du
                 addrs,
                 relays,
                 lan_fallback,
-                st.peers.get(&id).and_then(|p| Some((p.invite.clone()?, p.token?))),
+                st.peers.get(&id).and_then(|p| {
+                    let invite = rc_net::net::filter_disabled_relays(p.invite.as_deref()?, &st.settings.disabled_relay_urls());
+                    (!invite.is_empty()).then_some((invite, p.token?))
+                }),
                 st.peers.get(&id).map_or(0, |p| p.redial),
             )
         };
@@ -524,7 +537,7 @@ async fn upgrade_public_meet(sh: &Arc<Shared>, old: &Connection, redial: u64, re
     let id = old.remote_id();
     let current = |st: &St| sh.wanted(st, &id) && !sh.leaving.load(std::sync::atomic::Ordering::SeqCst) && st.peers.get(&id).is_some_and(|p|
         p.redial == redial && p.conn.as_ref().is_some_and(|c| c.stable_id() == old.stable_id())
-        && their_relay(p, st.store.get(&id)).as_deref() == Some(relays));
+        && their_relay(p, st.store.get(&id), &st.settings.disabled_relay_urls()).as_deref() == Some(relays));
     let target = net::dial_addr(id, &[], relays);
     rc_relay::tls::learn_all(relays);
     let candidate = tokio::time::timeout(CONNECT_WAIT, sh.ep().connect(target, meet::ALPN)).await.context("relay upgrade timed out")??;
@@ -689,7 +702,7 @@ async fn talk(sh: &Arc<Shared>, id: EndpointId, conn: &mut Connection, wake: &No
                         let mut st = sh.st.lock().unwrap();
                         if !sh.wanted(&st, &id) { return false; }
                         let changed = sh.path_status(&mut st, &id);
-                        let relays = st.peers.get(&id).and_then(|p| their_relay(p, st.store.get(&id)));
+                        let relays = st.peers.get(&id).and_then(|p| their_relay(p, st.store.get(&id), &st.settings.disabled_relay_urls()));
                         let upgrade = relays.filter(|_| st.peers.get_mut(&id).is_some_and(|p| {
                             let elapsed = p.public_since.map(|t| t.elapsed()).unwrap_or(Duration::ZERO);
                             let cooldown_ok = p.last_relay_upgrade.is_none_or(|t| t.elapsed() >= RELAY_UPGRADE_COOLDOWN);
@@ -941,7 +954,7 @@ async fn watch_incoming(sh: Arc<Shared>, conn: Connection) {
                     let peer_has_self_hosted = st
                         .peers
                         .get(&from)
-                        .is_some_and(|p| their_relay(p, st.store.get(&from)).is_some());
+                        .is_some_and(|p| their_relay(p, st.store.get(&from), &st.settings.disabled_relay_urls()).is_some());
                     if let Some(p) = st.peers.get_mut(&from) {
                         let elapsed = p.public_since.map(|t| t.elapsed()).unwrap_or(Duration::ZERO);
                         let cooldown_ok = p.last_relay_upgrade.is_none_or(|t| t.elapsed() >= RELAY_UPGRADE_COOLDOWN);

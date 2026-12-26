@@ -246,6 +246,26 @@ pub fn keep_wait(current: Duration) -> Duration {
     current.saturating_mul(2).min(KEEP_WAIT_MAX)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RelayGroup {
+    pub urls: Vec<RelayUrl>,
+    pub enabled: bool,
+}
+
+impl RelayGroup {
+    pub fn new(urls: Vec<RelayUrl>) -> Self {
+        Self { urls, enabled: true }
+    }
+}
+
+pub fn active_groups(groups: &[RelayGroup]) -> Vec<Vec<RelayUrl>> {
+    groups.iter().filter(|g| g.enabled).map(|g| g.urls.clone()).collect()
+}
+
+pub fn disabled_urls(groups: &[RelayGroup]) -> Vec<RelayUrl> {
+    groups.iter().filter(|g| !g.enabled).flat_map(|g| g.urls.iter().cloned()).collect()
+}
+
 /// The own relay group that `url` is an address of.
 pub fn group_of<'a>(relays: &'a [Vec<RelayUrl>], url: &RelayUrl) -> Option<&'a Vec<RelayUrl>> {
     relays.iter().find(|g| g.contains(url))
@@ -268,11 +288,6 @@ pub fn active_url(group: &[RelayUrl], active: &BTreeMap<String, RelayUrl>) -> Op
         return Some(u.clone());
     }
     group.first().cloned()
-}
-
-/// The primary relay group, if `primary` is enabled: the first group in `relays`.
-pub fn primary_of(relays: &[Vec<RelayUrl>], primary: bool) -> Option<&Vec<RelayUrl>> {
-    relays.first().filter(|_| primary)
 }
 
 /// Active reachable URL for each configured own relay group, or `None` if empty.
@@ -386,6 +401,16 @@ mod tests {
     }
 
     #[test]
+    fn relay_group_projections_keep_order_and_every_disabled_address() {
+        let a = RelayGroup::new(vec![url("https://a.example/")]);
+        let b = RelayGroup { urls: vec![url("https://b.example/"), url("https://b2.example/")], enabled: false };
+        let c = RelayGroup::new(vec![url("https://c.example/"), url("https://c2.example/")]);
+        let groups = [a.clone(), b.clone(), c.clone()];
+        assert_eq!(active_groups(&groups), [a.urls, c.urls]);
+        assert_eq!(disabled_urls(&groups), b.urls);
+    }
+
+    #[test]
     fn relay_group_helpers() {
         let a1 = url("https://relay-a1.example.com/");
         let a2 = url("https://relay-a2.example.com/");
@@ -400,9 +425,6 @@ mod tests {
         assert_eq!(active_url(&relays[0], &active), Some(a1.clone()));
         active.insert(a1.to_string(), a2.clone());
         assert_eq!(active_url(&relays[0], &active), Some(a2.clone()));
-
-        assert_eq!(primary_of(&relays, false), None);
-        assert_eq!(primary_of(&relays, true), Some(&relays[0]));
 
         assert_eq!(own_map(&relays, &active), Some(vec![a2, b1]));
     }

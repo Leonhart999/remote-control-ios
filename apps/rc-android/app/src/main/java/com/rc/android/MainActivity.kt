@@ -339,6 +339,7 @@ class MainActivity : ComponentActivity() {
             val updatePhase by updater.phase.collectAsState()
             var settingsOpen by remember { mutableStateOf(false) }
             var qrScannerOpen by remember { mutableStateOf(false) }
+            var relayScanReceiver by remember { mutableStateOf<((String) -> Unit)?>(null) }
             var pendingRoom by remember { mutableStateOf<Pair<String, com.rc.android.model.EasyTierRoom>?>(null) }
             var openAddSheetTrigger by remember { mutableIntStateOf(0) }
             var postUpdateNotes by remember { mutableStateOf<ReleaseNotesPayload?>(null) }
@@ -743,8 +744,18 @@ class MainActivity : ComponentActivity() {
                                         onSetThemeMode = { vm.setThemeMode(it) },
                                         appLanguage = state.appLanguage,
                                         onSetAppLanguage = { vm.setAppLanguage(it) },
-                                        ownRelays = state.ownRelays,
-                                        onSetPrimaryRelay = { vm.setPrimaryRelay(it) },
+                                        relays = state.relays,
+                                        onSetPublicRelays = vm::setPublicRelays,
+                                        onSetOwnRelayEnabled = vm::setOwnRelayEnabled,
+                                        onSetPrimaryRelay = vm::setPrimaryRelay,
+                                        onRemoveOwnRelay = vm::removeOwnRelay,
+                                        onUndoRemoveOwnRelay = vm::undoRemoveOwnRelay,
+                                        onClaimOwnRelay = vm::claimOwnRelay,
+                                        onProbeOwnRelays = vm::probeOwnRelays,
+                                        onRelayScan = { receive ->
+                                            relayScanReceiver = receive
+                                            qrScannerOpen = true
+                                        },
                                         easyTier = state.easyTier,
                                         onRoomSave = vm::saveRoom,
                                         onRoomInstall = vm::installRoomPlugin,
@@ -785,16 +796,23 @@ class MainActivity : ComponentActivity() {
                                     QrScannerScreen(
                                         onDecodedCode = { code ->
                                             qrScannerOpen = false
-                                            if (code.startsWith("rcet1:")) {
+                                            val receive = relayScanReceiver
+                                            relayScanReceiver = null
+                                            if (receive != null) receive(code)
+                                            else if (code.startsWith("rcet1:")) {
                                                 pendingRoom = vm.decodeRoom(code)?.let { code to it }
                                                 if (pendingRoom == null) vm.showToast(if (!zh) "Invalid room code" else "房间码无效")
                                             } else vm.pasteCode(code, showToastResult = true)
                                         },
                                         onSwitchToPaste = {
                                             qrScannerOpen = false
-                                            openAddSheetTrigger += 1
+                                            if (relayScanReceiver == null) openAddSheetTrigger += 1
+                                            relayScanReceiver = null
                                         },
-                                        onClose = { qrScannerOpen = false },
+                                        onClose = {
+                                            qrScannerOpen = false
+                                            relayScanReceiver = null
+                                        },
                                     )
                                 }
                             }

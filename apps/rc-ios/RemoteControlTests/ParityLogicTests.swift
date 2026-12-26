@@ -229,16 +229,35 @@ final class ParityLogicTests: XCTestCase {
     }
 
     func testDevicesPayloadReadsOwnRelays() throws {
-        let json = #"{"device_id":"ab","own_relay_count":2,"own_relays":[{"url":"https://a.example:7843","host":"a.example","primary":true},{"url":"https://b.example:7843","host":"b.example","primary":false}],"devices":[]}"#
+        let json = """
+        {"device_id":"ab","public_relays":false,"relay_probe_running":true,"own_relay_count":2,"own_relays":[
+          {"url":"https://a.example:7843","host":"a.example","enabled":true,"primary":true,"state":"pdown","rtt_ms":null,"via":"b.example","pending_remove":false},
+          {"url":"https://b.example:7843","host":"b.example","enabled":true,"primary":false,"state":"on","rtt_ms":12,"via":null,"pending_remove":false},
+          {"url":"https://c.example:7843","host":"c.example","enabled":false,"primary":false,"state":"off","rtt_ms":null,"via":null,"pending_remove":true}
+        ],"devices":[]}
+        """
         let p = try JSONDecoder().decode(DevicesPayload.self, from: Data(json.utf8))
-        XCTAssertEqual(p.ownRelays.count, 2)
+        XCTAssertFalse(p.publicRelays)
+        XCTAssertTrue(p.relayProbeRunning)
+        XCTAssertEqual(p.ownRelayCount, 2)
+        XCTAssertEqual(p.ownRelays.count, 3)
         XCTAssertTrue(p.ownRelays[0].primary)
+        XCTAssertEqual(p.ownRelays[0].statusText(isChinese: false), "Primary unavailable · fallback b.example · Timed out")
         XCTAssertEqual(p.ownRelays[1].host, "b.example")
+        XCTAssertEqual(p.ownRelays[1].statusText(isChinese: true), "已连接 · 12 ms")
+        XCTAssertFalse(p.ownRelays[2].enabled)
+        XCTAssertTrue(p.ownRelays[2].pendingRemove)
+        XCTAssertEqual(p.ownRelays[2].id, "https://c.example:7843")
+        XCTAssertEqual(p.ownRelays[2].statusText(isChinese: true), "已停用")
     }
 
     func testDevicesPayloadWithoutOwnRelays() throws {
-        let p = try JSONDecoder().decode(DevicesPayload.self, from: Data(#"{"device_id":"ab","devices":[]}"#.utf8))
+        let json = #"{"device_id":"ab","public_relays":true,"relay_probe_running":false,"own_relay_count":0,"own_relays":[],"devices":[]}"#
+        let p = try JSONDecoder().decode(DevicesPayload.self, from: Data(json.utf8))
         XCTAssertTrue(p.ownRelays.isEmpty)
+        XCTAssertEqual(p.ownRelayCount, 0)
+        XCTAssertTrue(p.publicRelays)
+        XCTAssertFalse(p.relayProbeRunning)
     }
 
     func testNetEnvUsesEngineFieldNames() throws {

@@ -121,7 +121,7 @@ pub struct DoctorReport {
 }
 
 /// Runs network diagnostics for the mobile controller.
-pub async fn diagnose(env: AndroidNetInfo, platform: MobilePlatform<'_>, own_relays: Vec<Vec<RelayUrl>>) -> DoctorReport {
+pub async fn diagnose(env: AndroidNetInfo, platform: MobilePlatform<'_>, own_relays: Vec<Vec<RelayUrl>>, public: bool) -> DoctorReport {
     let started = Instant::now();
     let en = is_en(&env);
 
@@ -135,14 +135,14 @@ pub async fn diagnose(env: AndroidNetInfo, platform: MobilePlatform<'_>, own_rel
             None,
             &[],
             &PublicRelaySummary::default(),
+            public,
             false,
             elapsed_ms,
         );
     }
 
     rc_relay::tls::learn_all(own_relays.iter().flatten());
-    let policy = rc_node::policy::DoctorPolicy::mobile();
-    let pub_urls = if policy.include_public_relays {
+    let pub_urls = if public {
         net_util::public_relays()
     } else {
         Vec::new()
@@ -172,6 +172,7 @@ pub async fn diagnose(env: AndroidNetInfo, platform: MobilePlatform<'_>, own_rel
         relay_diag.net_report.as_ref(),
         &relay_diag.own_probes,
         &relay_diag.public_summary,
+        public,
         v6_detoured,
         elapsed_ms,
     )
@@ -185,6 +186,7 @@ fn build_report(
     net_report: Option<&IrohNetReport>,
     own_probes: &[OwnRelayProbe],
     pub_summary: &PublicRelaySummary,
+    include_public_relays: bool,
     v6_detoured: bool,
     elapsed_ms: u64,
 ) -> DoctorReport {
@@ -776,100 +778,102 @@ fn build_report(
     }
 
     // 4b. Public assist relays
-    let pub_title = tr(en, "公共寻址节点", "Public Assist Relays");
-    match (&pub_summary.best_https, &pub_summary.best_qad) {
-        (Some((node, h)), qad) => {
-            let udp_part = qad
-                .as_ref()
-                .map(|(qad_node, u)| {
-                    if qad_node != node {
-                        if en {
-                            format!(" · UDP {} ({qad_node})", format_rtt(*u))
+    if include_public_relays {
+        let pub_title = tr(en, "公共寻址节点", "Public Assist Relays");
+        match (&pub_summary.best_https, &pub_summary.best_qad) {
+            (Some((node, h)), qad) => {
+                let udp_part = qad
+                    .as_ref()
+                    .map(|(qad_node, u)| {
+                        if qad_node != node {
+                            if en {
+                                format!(" · UDP {} ({qad_node})", format_rtt(*u))
+                            } else {
+                                format!(" · UDP {}（{qad_node}）", format_rtt(*u))
+                            }
                         } else {
-                            format!(" · UDP {}（{qad_node}）", format_rtt(*u))
+                            format!(" · UDP {}", format_rtt(*u))
                         }
+                    })
+                    .unwrap_or_default();
+                if *h >= DOCTOR_SLOW_PUBLIC_HTTPS_MS {
+                    let detail = if vpn_active {
+                        if en {
+                            format!("Nearest {node}{udp_part}; high latency with VPN active—try bypassing this app in split-tunneling.")
+                        } else {
+                            format!("最近节点 {node}{udp_part}；当前开启了 VPN，延迟偏高大概率是代理绕路导致，建议将本应用加入分应用白名单")
+                        }
+                    } else if en {
+                        format!("Nearest {node}{udp_part} (addressing only); consider a private relay if slow.")
                     } else {
-                        format!(" · UDP {}", format_rtt(*u))
-                    }
-                })
-                .unwrap_or_default();
-            if *h >= DOCTOR_SLOW_PUBLIC_HTTPS_MS {
-                let detail = if vpn_active {
-                    if en {
-                        format!("Nearest {node}{udp_part}; high latency with VPN active—try bypassing this app in split-tunneling.")
-                    } else {
-                        format!("最近节点 {node}{udp_part}；当前开启了 VPN，延迟偏高大概率是代理绕路导致，建议将本应用加入分应用白名单")
-                    }
-                } else if en {
-                    format!("Nearest {node}{udp_part} (addressing only); consider a private relay if slow.")
+                        format!("最近节点 {node}{udp_part}，仅用于跨网寻址；延迟较高时建议部署自建中转")
+                    };
+                    checks.push(CheckItem {
+                        id: "relay-pub".into(),
+                        level: Level::Warn,
+                        title: pub_title.into(),
+                        value: if en {
+                            format!("{} (slow)", format_rtt(*h))
+                        } else {
+                            format!("{}（偏慢）", format_rtt(*h))
+                        },
+                        detail,
+                    });
                 } else {
-                    format!("最近节点 {node}{udp_part}，仅用于跨网寻址；延迟较高时建议部署自建中转")
-                };
+                    checks.push(CheckItem {
+                        id: "relay-pub".into(),
+                        level: Level::Ok,
+                        title: pub_title.into(),
+                        value: format_rtt(*h),
+                        detail: if en {
+                            format!("Nearest {node}{udp_part}")
+                        } else {
+                            format!("最近节点 {node}{udp_part}")
+                        },
+                    });
+                }
+            }
+            (None, Some((node, u))) => {
                 checks.push(CheckItem {
                     id: "relay-pub".into(),
                     level: Level::Warn,
                     title: pub_title.into(),
-                    value: if en {
-                        format!("{} (slow)", format_rtt(*h))
-                    } else {
-                        format!("{}（偏慢）", format_rtt(*h))
-                    },
-                    detail,
-                });
-            } else {
-                checks.push(CheckItem {
-                    id: "relay-pub".into(),
-                    level: Level::Ok,
-                    title: pub_title.into(),
-                    value: format_rtt(*h),
+                    value: format!("UDP {}", format_rtt(*u)),
                     detail: if en {
-                        format!("Nearest {node}{udp_part}")
+                        format!("Node {node} replied over UDP but HTTPS timed out; may be affected by proxy or network jitter.")
                     } else {
-                        format!("最近节点 {node}{udp_part}")
+                        format!("节点 {node} UDP 可通但 HTTPS 未响应，可能受代理或网络波动影响")
                     },
                 });
             }
-        }
-        (None, Some((node, u))) => {
-            checks.push(CheckItem {
-                id: "relay-pub".into(),
-                level: Level::Warn,
-                title: pub_title.into(),
-                value: format!("UDP {}", format_rtt(*u)),
-                detail: if en {
-                    format!("Node {node} replied over UDP but HTTPS timed out; may be affected by proxy or network jitter.")
+            (None, None) => {
+                let (level, detail) = if any_own_ok {
+                    (
+                        Level::Warn,
+                        tr(
+                            en,
+                            "无法访问公共寻址节点，但本机可正常访问自建中转，已保存的电脑仍可尝试连接",
+                            "Public assist relays unreachable, but your private relay is reachable; saved computers can still connect.",
+                        ),
+                    )
                 } else {
-                    format!("节点 {node} UDP 可通但 HTTPS 未响应，可能受代理或网络波动影响")
-                },
-            });
-        }
-        (None, None) => {
-            let (level, detail) = if any_own_ok {
-                (
-                    Level::Warn,
-                    tr(
-                        en,
-                        "无法访问公共寻址节点，但本机可正常访问自建中转，已保存的电脑仍可尝试连接",
-                        "Public assist relays unreachable, but your private relay is reachable; saved computers can still connect.",
-                    ),
-                )
-            } else {
-                (
-                    Level::Error,
-                    tr(
-                        en,
-                        "无法访问公共寻址节点，跨网连接可能不可用，请检查网络或代理设置",
-                        "Public assist relays unreachable; remote connections may fail. Check network or proxy settings.",
-                    ),
-                )
-            };
-            checks.push(CheckItem {
-                id: "relay-pub".into(),
-                level,
-                title: pub_title.into(),
-                value: tr(en, "不可达", "Unreachable").into(),
-                detail: detail.into(),
-            });
+                    (
+                        Level::Error,
+                        tr(
+                            en,
+                            "无法访问公共寻址节点，跨网连接可能不可用，请检查网络或代理设置",
+                            "Public assist relays unreachable; remote connections may fail. Check network or proxy settings.",
+                        ),
+                    )
+                };
+                checks.push(CheckItem {
+                    id: "relay-pub".into(),
+                    level,
+                    title: pub_title.into(),
+                    value: tr(en, "不可达", "Unreachable").into(),
+                    detail: detail.into(),
+                });
+            }
         }
     }
 
@@ -1090,7 +1094,7 @@ mod tests {
                 (MobilePlatform::HarmonyOs(""), "HarmonyOS"),
                 (MobilePlatform::HarmonyOs("OpenHarmony"), "OpenHarmony"),
             ] {
-                let report = build_report(&env, platform, None, None, &[], &Default::default(), false, 5);
+                let report = build_report(&env, platform, None, None, &[], &Default::default(), true, false, 5);
                 let (title, device) = if lang == "en" { ("Network Report", "Device") } else { ("网络检测报告", "设备") };
                 assert!(report.plain_text.starts_with(&format!("Remote Control {name} {title} (v0.9.5)\n{device}: Android tablet · {name} 26.1\n")));
                 assert!(report.plain_text.contains(&format!("\napp=Remote Control {name} v0.9.5 ")));
@@ -1134,7 +1138,7 @@ mod tests {
             best_qad: Some(("aps1-1".into(), 175)),
             max_qad_ms: Some(175),
         };
-        let rep = build_report(&env, MobilePlatform::Android, None, Some(&nr), &own, &pub_sum, false, 1420);
+        let rep = build_report(&env, MobilePlatform::Android, None, Some(&nr), &own, &pub_sum, true, false, 1420);
         assert!(rep.ok);
         assert_eq!(rep.level, Level::Ok);
         assert_eq!(rep.checks.len(), 5);
@@ -1155,7 +1159,7 @@ mod tests {
             best_qad: Some(("aps1-1".into(), 200)),
             max_qad_ms: Some(200),
         };
-        let rep = build_report(&env, MobilePlatform::Android, None, Some(&nr), &[], &pub_sum, false, 1600);
+        let rep = build_report(&env, MobilePlatform::Android, None, Some(&nr), &[], &pub_sum, true, false, 1600);
         assert!(rep.ok);
         assert_eq!(rep.level, Level::Warn);
         let nat = rep.checks.iter().find(|c| c.id == "nat").unwrap();
@@ -1179,7 +1183,7 @@ mod tests {
             best_qad: Some(("aps1-1".into(), 145)),
             max_qad_ms: Some(145),
         };
-        let rep = build_report(&env, MobilePlatform::Android, Some(&fake), Some(&nr), &[], &pub_sum, false, 1500);
+        let rep = build_report(&env, MobilePlatform::Android, Some(&fake), Some(&nr), &[], &pub_sum, true, false, 1500);
         let net = rep.checks.iter().find(|c| c.id == "network").unwrap();
         assert_eq!(net.level, Level::Warn);
         assert!(net.detail.contains("198.18.0.12"));
@@ -1190,7 +1194,7 @@ mod tests {
         let env = sample_env("wifi");
         let mut nr = IrohNetReport::default();
         nr.captive_portal = Some(true);
-        let rep = build_report(&env, MobilePlatform::Android, None, Some(&nr), &[], &PublicRelaySummary::default(), false, 2000);
+        let rep = build_report(&env, MobilePlatform::Android, None, Some(&nr), &[], &PublicRelaySummary::default(), true, false, 2000);
         assert!(!rep.ok);
         assert_eq!(rep.level, Level::Error);
         let nat = rep.checks.iter().find(|c| c.id == "nat").unwrap();
@@ -1210,7 +1214,7 @@ mod tests {
             best_qad: Some(("aps1-1".into(), 210)),
             max_qad_ms: Some(210),
         };
-        let rep = build_report(&env, MobilePlatform::Android, None, Some(&nr), &[], &pub_sum, false, 1800);
+        let rep = build_report(&env, MobilePlatform::Android, None, Some(&nr), &[], &pub_sum, true, false, 1800);
         assert!(rep.ok);
         assert_eq!(rep.level, Level::Warn);
         let nat = rep.checks.iter().find(|c| c.id == "nat").unwrap();
@@ -1225,7 +1229,7 @@ mod tests {
     #[test]
     fn offline_fast_path_reports_error() {
         let env = sample_env("none");
-        let rep = build_report(&env, MobilePlatform::Android, None, None, &[], &PublicRelaySummary::default(), false, 5);
+        let rep = build_report(&env, MobilePlatform::Android, None, None, &[], &PublicRelaySummary::default(), true, false, 5);
         assert!(!rep.ok);
         assert_eq!(rep.level, Level::Error);
         assert_eq!(rep.checks.len(), 1);
@@ -1239,7 +1243,7 @@ mod tests {
         env.has_internet = false;
         env.local_v4.clear();
         env.local_v6.clear();
-        let rep = build_report(&env, MobilePlatform::Android, None, None, &[], &PublicRelaySummary::default(), false, 5);
+        let rep = build_report(&env, MobilePlatform::Android, None, None, &[], &PublicRelaySummary::default(), true, false, 5);
         assert!(!rep.ok);
         assert_eq!(rep.level, Level::Error);
         assert_eq!(rep.checks.len(), 1);
@@ -1285,7 +1289,7 @@ mod tests {
             ws_upgrade_err: Some("/relay 返回 HTTP 502（期望 101 WebSocket 升级）".into()),
             ..OwnRelayProbe::default()
         }];
-        let rep = build_report(&env, MobilePlatform::Android, None, Some(&nr), &own, &PublicRelaySummary::default(), false, 300);
+        let rep = build_report(&env, MobilePlatform::Android, None, Some(&nr), &own, &PublicRelaySummary::default(), true, false, 300);
         let net = rep.checks.iter().find(|c| c.id == "network").unwrap();
         assert_eq!(net.level, Level::Ok);
         assert!(net.value.contains("虚拟局域网"));
@@ -1299,7 +1303,7 @@ mod tests {
         let mut env = sample_env("wifi");
         env.platform.clear();
         env.has_vpn = true;
-        let rep = build_report(&env, MobilePlatform::Ios(""), None, None, &[], &PublicRelaySummary::default(), false, 100);
+        let rep = build_report(&env, MobilePlatform::Ios(""), None, None, &[], &PublicRelaySummary::default(), true, false, 100);
         let net = rep.checks.iter().find(|c| c.id == "network").unwrap();
         assert_eq!(net.level, Level::Warn);
         assert!(net.detail.contains("DIRECT"));
@@ -1310,7 +1314,7 @@ mod tests {
             ip: Ipv4Addr::new(198, 18, 0, 10),
         };
         let rep_fake =
-            build_report(&env, MobilePlatform::Ios(""), Some(&fake), None, &[], &PublicRelaySummary::default(), false, 100);
+            build_report(&env, MobilePlatform::Ios(""), Some(&fake), None, &[], &PublicRelaySummary::default(), true, false, 100);
         let net_fake = rep_fake.checks.iter().find(|c| c.id == "network").unwrap();
         assert_eq!(net_fake.level, Level::Warn);
         assert!(net_fake.detail.contains("relay.n0.iroh.link"));
@@ -1334,7 +1338,7 @@ mod tests {
             host: "sg.example.com".into(),
             ip: IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0)),
         };
-        let rep = build_report(&env, MobilePlatform::Android, Some(&sink), Some(&nr), &own, &PublicRelaySummary::default(), false, 400);
+        let rep = build_report(&env, MobilePlatform::Android, Some(&sink), Some(&nr), &own, &PublicRelaySummary::default(), true, false, 400);
         let dns = rep.checks.iter().find(|c| c.id == "dns-sinkhole").expect("sinkhole check");
         assert_eq!(dns.level, Level::Error);
         assert!(dns.detail.contains("0.0.0.0"));
@@ -1345,5 +1349,25 @@ mod tests {
         let relay = rep.checks.iter().find(|c| c.id == "relay-own-0").unwrap();
         assert_eq!(relay.level, Level::Warn);
         assert!(relay.detail.contains("QoS"));
+    }
+
+    #[test]
+    fn disabled_public_relays_omits_relay_pub_check() {
+        let env = sample_env("wifi");
+        let mut nr = IrohNetReport::default();
+        nr.udp_v4 = true;
+        nr.udp_v6 = true;
+        nr.mapping_varies_by_dest_ipv4 = Some(false);
+        nr.mapping_varies_by_dest_ipv6 = Some(false);
+        let own = vec![OwnRelayProbe {
+            label: "sg.example.com".into(),
+            https_ms: Some(40),
+            qad_v4_ms: Some(38),
+            ..OwnRelayProbe::default()
+        }];
+        let rep = build_report(&env, MobilePlatform::Android, None, Some(&nr), &own, &PublicRelaySummary::default(), false, false, 300);
+        assert!(rep.ok);
+        assert_eq!(rep.level, Level::Ok);
+        assert!(rep.checks.iter().all(|c| c.id != "relay-pub"));
     }
 }

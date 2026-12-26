@@ -8,8 +8,10 @@ struct SettingsSheet: View {
     @State private var name = ""
     @State private var saved = false
     @State private var idCopied = false
-    @State private var showAddRelay = false
-    @State private var relayToRemove: OwnRelay?
+    @State private var showRelayScanner = false
+    @State private var relayCode = ""
+    @State private var addingRelay = false
+    @State private var relayFeedback: Feedback?
     @State private var releaseNotesPayload: ReleaseNotesPayload?
     @FocusState private var nameFocused: Bool
     @AppStorage(AppAppearance.storageKey) private var appearance = AppAppearance.system
@@ -91,6 +93,13 @@ struct SettingsSheet: View {
                 }
 
                 Section {
+                    Toggle(isOn: Binding(get: { model.publicRelays }, set: model.setPublicRelays)) {
+                        VStack(alignment: .leading) {
+                            Text(MobileUiStrings.settingsPublicRelaysTitle(isChinese: zh))
+                            Text(MobileUiStrings.settingsPublicRelaysDesc(isChinese: zh))
+                                .font(.footnote).foregroundStyle(.secondary)
+                        }
+                    }
                     if model.ownRelayCount > 0 {
                         Toggle(isOn: relayOnlyBinding) {
                             Label(model.tr("只走中转", "Relay Only"), systemImage: "arrow.triangle.branch")
@@ -177,7 +186,6 @@ struct SettingsSheet: View {
                     Button(model.tr("完成", "Done"), action: saveAndClose)
                 }
             }
-            .onAppear { name = model.customName }
             // One-parameter onChange: the iOS 17 variants are unavailable on the iOS 16 target.
             .onChange(of: name) { value in
                 if value.count > AppModel.maxNameLength {
@@ -198,30 +206,12 @@ struct SettingsSheet: View {
                 try? await Task.sleep(nanoseconds: 1_500_000_000)
                 if !Task.isCancelled { idCopied = false }
             }
-            .sheet(isPresented: $showAddRelay) {
-                AddDeviceSheet(model: model).modifier(AppAppearanceModifier())
-            }
-            .confirmationDialog(
-                model.tr("移除自建中转", "Remove Private Relay"),
-                isPresented: Binding(
-                    get: { relayToRemove != nil },
-                    set: { if !$0 { relayToRemove = nil } }
-                ),
-                titleVisibility: .visible,
-                presenting: relayToRemove
-            ) { relay in
-                Button(model.tr("移除 \(relayDisplayName(relay))", "Remove \(relayDisplayName(relay))"), role: .destructive) {
-                    model.removeOwnRelay(relay.url)
-                    relayToRemove = nil
-                }
-                Button(MobileUiStrings.commonCancel(isChinese: !model.isEnglish), role: .cancel) {
-                    relayToRemove = nil
-                }
-            } message: { _ in
-                Text(model.tr(
-                    "将从本机中转列表移除（电脑端提供的邀请线路仍可能使用它），可随时重新粘贴中转码添加。",
-                    "Removes this server from your relay list (peer-provided invite routes may still use it). You can add it again anytime."
-                ))
+            .sheet(isPresented: $showRelayScanner) {
+                PairingScannerSheet(uiHapticLevel: model.feedbackPrefs.uiHaptic, onCode: { code in
+                    relayCode = code
+                    relayFeedback = nil
+                    showRelayScanner = false
+                }, openSettings: model.openAppSettings)
             }
         }
         .overlay {
@@ -232,8 +222,14 @@ struct SettingsSheet: View {
                 releaseNotesPayload = nil
             }
         }
-        // Swiping the sheet away or tapping outside it saves too, as Android commits on blur.
-        .onDisappear(perform: save)
+        .onAppear {
+            name = model.customName
+            model.probeOwnRelays(watch: true)
+        }
+        .onDisappear {
+            save()
+            model.probeOwnRelays(watch: false)
+        }
     }
 
     private var connectionFooter: String {
@@ -249,86 +245,114 @@ struct SettingsSheet: View {
             : touch
     }
 
-    /// Configured self-hosted relays: toggle primary, remove a relay, or add a new relay code.
+    private var zh: Bool { !model.isEnglish }
+
     private var ownRelaysSection: some View {
-        let hasPrimary = model.ownRelays.contains { $0.primary }
-        return Section {
+        Section {
             ForEach(model.ownRelays) { relay in
-                ownRelayRow(relay)
+                if relay.pendingRemove {
+                    HStack {
+                        Text(MobileUiStrings.settingsRelayRemovedPrefix(isChinese: zh) + relay.host)
+                        Spacer()
+                        Button(MobileUiStrings.settingsRelayUndo(isChinese: zh)) {
+                            model.undoRemoveOwnRelay(relay.url)
+                        }
+                        .buttonStyle(.borderless)
+                    }
+                } else {
+                    ownRelayRow(relay)
+                }
             }
-            Button {
-                showAddRelay = true
-            } label: {
-                Label(model.tr("添加中转服务器", "Add Relay Server"), systemImage: "plus")
+            if model.ownRelays.isEmpty {
+                Text(MobileUiStrings.settingsRelayEmptyHint(isChinese: zh))
+                    .font(.footnote).foregroundStyle(.secondary)
             }
+            DisclosureGroup(MobileUiStrings.settingsRelayAddRow(isChinese: zh)) {
+                TextField(MobileUiStrings.settingsRelayCodeHint(isChinese: zh), text: $relayCode, axis: .vertical)
+                    .lineLimit(1...3)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                HStack {
+                    PasteButton(payloadType: String.self) { strings in
+                        if let first = strings.first { relayCode = first }
+                    }
+                    .accessibilityLabel(MobileUiStrings.settingsRelayPasteBtn(isChinese: zh))
+                    Button(MobileUiStrings.settingsRelayScanBtn(isChinese: zh)) { showRelayScanner = true }
+                    Spacer()
+                    Button(addingRelay ? MobileUiStrings.settingsRelayAddingBtn(isChinese: zh)
+                                       : MobileUiStrings.settingsRelayAddBtn(isChinese: zh), action: addRelay)
+                        .disabled(relayCode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                if let relayFeedback {
+                    PasteFeedbackRow(feedback: relayFeedback).font(.footnote)
+                }
+            }
+            .disabled(addingRelay)
         } header: {
-            Text(model.tr("自建中转", "Private Relays"))
+            HStack {
+                Text(MobileUiStrings.settingsSecPrivateRelays(isChinese: zh))
+                Spacer()
+                Button(model.relayProbeRunning ? MobileUiStrings.settingsRelayProbing(isChinese: zh)
+                                               : MobileUiStrings.settingsRelayReprobe(isChinese: zh)) {
+                    model.probeOwnRelays()
+                }
+                .disabled(model.relayProbeRunning || model.ownRelayCount == 0)
+            }
         } footer: {
-            Text(ownRelaysFooter(hasPrimary: hasPrimary))
+            if !model.publicRelays && model.ownRelayCount == 0 {
+                Text(MobileUiStrings.settingsRelayAllDisabledNotice(isChinese: zh))
+            }
         }
     }
 
-    private func ownRelaysFooter(hasPrimary: Bool) -> String {
-        if model.ownRelays.isEmpty {
-            return model.tr(
-                "直连受阻时走自建中转；粘贴 rcr1… 中转码即可添加",
-                "Used when direct connection fails; paste an rcr1… relay code to add one"
-            )
+    private func addRelay() {
+        addingRelay = true
+        relayFeedback = nil
+        model.claimOwnRelay(relayCode.trimmingCharacters(in: .whitespacesAndNewlines)) { result in
+            addingRelay = false
+            relayFeedback = result
+            if result.ok { relayCode = "" }
+            UIAccessibility.post(notification: .announcement, argument: result.message)
         }
-        if hasPrimary {
-            return model.tr(
-                "走中转时固定走首选；它不可用时自动换到别的中转，恢复稳定后再换回。和「只走中转」一起用可锁定这台中转测试",
-                "Uses the primary relay first; fails over if unreachable and switches back once stable. Pair with Relay Only to lock onto it for testing."
-            )
-        }
-        return model.tr(
-            "直连受阻时走中转；未设首选时每次连接自动选最快的自建中转，线路变慢时中途切换",
-            "Used when direct connection fails; automatically picks the fastest private relay and switches if it slows down"
-        )
-    }
-
-    private func relayDisplayName(_ relay: OwnRelay) -> String {
-        relay.host.isEmpty ? relay.url : relay.host
     }
 
     private func ownRelayRow(_ relay: OwnRelay) -> some View {
-        let title = relayDisplayName(relay)
-        return HStack(spacing: Theme.Spacing.s) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title)
-                    .font(.system(.subheadline, design: .monospaced))
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                Text(relay.primary ? model.tr("首选", "Primary") : model.tr("自动择优", "Auto"))
-                    .font(.footnote)
-                    .foregroundStyle(relay.primary ? Color.accentColor : .secondary)
+        let color: Color
+        switch relay.state {
+        case .home, .on: color = .green
+        case .pdown, .down, .fail: color = .orange
+        case .off, .wait: color = .secondary
+        }
+        return VStack(alignment: .leading, spacing: Theme.Spacing.s) {
+            Toggle(isOn: Binding(get: { relay.enabled }, set: { model.setOwnRelayEnabled(relay.url, enabled: $0) })) {
+                HStack {
+                    Circle().fill(color).frame(width: 8, height: 8).accessibilityHidden(true)
+                    VStack(alignment: .leading) {
+                        Text(relay.host).font(.system(.subheadline, design: .monospaced))
+                            .lineLimit(1).truncationMode(.middle)
+                        Text(relay.statusText(isChinese: zh)).font(.footnote).foregroundStyle(.secondary)
+                    }
+                }
             }
-            Spacer(minLength: Theme.Spacing.s)
-            Button(relay.primary ? model.tr("取消首选", "Unset Primary") : model.tr("设为首选", "Set Primary")) {
-                model.setPrimaryRelay(relay.primary ? "" : relay.url)
+            HStack {
+                if relay.enabled {
+                    Button(relay.primary ? MobileUiStrings.settingsRelayClearPrimary(isChinese: zh)
+                                         : MobileUiStrings.settingsRelaySetPrimary(isChinese: zh)) {
+                        model.setPrimaryRelay(relay.primary ? "" : relay.url)
+                    }
+                }
+                Button(MobileUiStrings.settingsRelayRemove(isChinese: zh), role: .destructive) {
+                    model.removeOwnRelay(relay.url)
+                }
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
-            .accessibilityLabel(relay.primary
-                                ? model.tr("取消首选 \(title)", "Unset \(title) as primary")
-                                : model.tr("将 \(title) 设为首选", "Set \(title) as primary"))
-
-            Button(role: .destructive) {
-                relayToRemove = relay
-            } label: {
-                Image(systemName: "trash")
-                    .frame(width: 28, height: 28)
-            }
-            .buttonStyle(.borderless)
-            .foregroundStyle(.secondary)
-            .accessibilityLabel(model.tr("删除中转 \(title)", "Remove relay \(title)"))
         }
-        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-            Button(role: .destructive) {
-                relayToRemove = relay
-            } label: {
-                Label(model.tr("删除", "Remove"), systemImage: "trash")
+        .swipeActions(edge: .trailing) {
+            Button(MobileUiStrings.settingsRelayRemove(isChinese: zh), role: .destructive) {
+                model.removeOwnRelay(relay.url)
             }
         }
     }

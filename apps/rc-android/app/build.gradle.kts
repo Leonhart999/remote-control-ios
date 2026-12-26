@@ -174,4 +174,6 @@ dependencies {
     implementation("io.github.zxing-cpp:android:2.3.0")
 
     testImplementation("junit:junit:4.13.2")
+    // Run the production snapshot parser on the JVM with Android's org.json implementation.
+    testImplementation("com.vaadin.external.google:android-json:0.0.20131108.vaadin1")
 }

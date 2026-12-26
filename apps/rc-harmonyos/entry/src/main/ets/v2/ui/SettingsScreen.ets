@@ -298,7 +298,7 @@ struct CompactSegmentedControl {
 export struct SettingsScreen {
   @Param appVersion: string = '1.2.3';
   @Param appVersionCode: number = 123;
-  @Param showQrScannerForEasyTier: boolean = false;
+  @Param showQrScanner: boolean = false;
   @Event onQrScannerChange: (open: boolean) => void = () => {};
   @Event onBack: () => void = () => {};
   @Event onRegisterBackHandler: (handler: (() => boolean) | null) => void = () => {};
@@ -313,6 +313,11 @@ export struct SettingsScreen {
   @Local private nameInputFocused: boolean = false;
   @Local private autoUnlockExpanded: boolean = false;
   @Local private editingAutoUnlockDevice: DeviceItem | null = null;
+
+  @Local private relayFormOpen: boolean = false;
+  @Local private relayCode: string = '';
+  @Local private relayAdding: boolean = false;
+  private scanningRelay: boolean = false;
 
   // EasyTier form state
   @Local private easyTierExpanded: boolean = false;
@@ -354,6 +359,7 @@ export struct SettingsScreen {
   };
 
   aboutToAppear(): void {
+    this.store.probeOwnRelays(true);
     this.syncEasyTierFormFromRoom(this.store.easyTier.room);
     this.onRegisterBackHandler((): boolean => this.handleBack());
     const win = getActiveWindow();
@@ -365,6 +371,7 @@ export struct SettingsScreen {
   }
 
   aboutToDisappear(): void {
+    this.store.probeOwnRelays(false);
     this.onRegisterBackHandler(null);
     if (this.keyboardWindow !== undefined) {
       this.keyboardWindow.off('keyboardHeightChange', this.onKeyboardHeight);
@@ -645,14 +652,61 @@ export struct SettingsScreen {
     return this.store.modelName.length > 0 ? this.store.modelName : 'HarmonyOS';
   }
 
-  @Computed
-  get hasPrimaryRelay(): boolean {
-    for (let i = 0; i < this.store.ownRelays.length; i++) {
-      if (this.store.ownRelays[i].primary) {
-        return true;
-      }
+  private relayStatus(relay: OwnRelay): string {
+    const zh = this.env.isChinese;
+    let label: string;
+    switch (relay.state) {
+      case 'home': label = Texts.settingsRelayStateHome(zh); break;
+      case 'on': label = Texts.settingsRelayStateOn(zh); break;
+      case 'pdown': label = relay.via ? Texts.settingsRelayStatePdownVia(zh) + relay.via : Texts.settingsRelayStatePdown(zh); break;
+      case 'down': label = Texts.settingsRelayStateDown(zh); break;
+      case 'fail': label = Texts.settingsRelayStateFail(zh); break;
+      case 'off': return Texts.settingsRelayStateOff(zh);
+      case 'wait': label = Texts.settingsRelayStateWait(zh); break;
     }
-    return false;
+    if (relay.rttMs !== null) {
+      return label + ' · ' + Math.max(1, relay.rttMs) + ' ms';
+    }
+    if (relay.state === 'wait') {
+      return label + Texts.settingsRelayTestingSuffix(zh);
+    }
+    return relay.state === 'down' || relay.state === 'pdown' ? label + Texts.settingsRelayTimeoutSuffix(zh) : label;
+  }
+
+  private relayColor(relay: OwnRelay): string {
+    switch (relay.state) {
+      case 'home':
+      case 'on': return this.palette.greenText;
+      case 'pdown':
+      case 'down':
+      case 'fail': return this.palette.warnText;
+      default: return this.palette.label3;
+    }
+  }
+
+  private async submitRelay(code: string): Promise<void> {
+    this.relayAdding = true;
+    this.relayCode = code.trim();
+    try {
+      if (await this.store.claimOwnRelay(this.relayCode)) {
+        this.relayCode = '';
+        this.relayFormOpen = false;
+      }
+    } finally {
+      this.relayAdding = false;
+    }
+  }
+
+  private async pasteRelayCode(): Promise<void> {
+    try {
+      const data = await pasteboard.getSystemPasteboard().getData();
+      const code = data.getPrimaryText()?.trim();
+      if (code) {
+        this.relayCode = code;
+        return;
+      }
+    } catch {}
+    this.store.showToast(Texts.clipboardFsClipboardUnavailable(this.env.isChinese));
   }
 
   @Computed
@@ -948,78 +1002,120 @@ export struct SettingsScreen {
     .width('100%')
   }
 
-  // ---- Section 3: Primary Relay ----
+  // ---- Section 3: Relay management ----
 
   @Builder
-  private buildPrimaryRelaySection(): void {
-    if (this.store.ownRelays.length > 0) {
-      Column({ space: 8 }) {
-        SectionHeader({ title: Texts.settingsSecPrimaryRelay(this.env.isChinese), darkOverlay: false })
+  private buildRelaySection(): void {
+    Column({ space: 8 }) {
+      LiquidGlassGroup({ cornerRadius: RcRadii.card }) {
+        Row({ space: 12 }) {
+          Column({ space: 4 }) {
+            Text(Texts.settingsPublicRelaysTitle(this.env.isChinese)).fontSize(15).fontColor(this.palette.label)
+            Text(Texts.settingsPublicRelaysDesc(this.env.isChinese)).fontSize(12.5).fontColor(this.palette.label2)
+          }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+          RcSwitch({
+            checked: this.store.publicRelays, darkOverlay: false,
+            onCheckedChange: (enabled: boolean) => { this.store.setPublicRelays(enabled); },
+            onHaptic: () => this.onHaptic(),
+          }).accessibilityText(Texts.settingsPublicRelaysTitle(this.env.isChinese))
+        }.width('100%').padding(16)
+      }
 
-        LiquidGlassGroup({ cornerRadius: RcRadii.card }) {
-          Row({ space: 10 }) {
-            Text(Texts.settingsRelayAuto(this.env.isChinese))
-              .fontSize(15)
-              .fontWeight(FontWeight.Medium)
-              .fontColor(this.palette.label)
-              .maxLines(1)
-              .textOverflow({ overflow: TextOverflow.Ellipsis })
-              .layoutWeight(1)
-
-            if (!this.hasPrimaryRelay) {
-              SymbolGlyph(RcSymbols.CHECK)
-                .fontSize(16)
-                .fontColor([this.palette.accent])
-                .renderingStrategy(SymbolRenderingStrategy.SINGLE)
-            }
+      SectionHeader({
+        title: Texts.settingsSecPrivateRelays(this.env.isChinese),
+        trailingText: this.store.relayProbeRunning ? Texts.settingsRelayProbing(this.env.isChinese) : Texts.settingsRelayReprobe(this.env.isChinese),
+        onTrailingClick: () => {
+          if (this.store.ownRelayCount > 0 && !this.store.relayProbeRunning) {
+            this.store.probeOwnRelays();
           }
-          .width('100%')
-          .constraintSize({ minHeight: 52 })
-          .padding({ left: 16, right: 16, top: 10, bottom: 10 })
-          .alignItems(VerticalAlign.Center)
-          .onClick(() => {
-            if (this.hasPrimaryRelay) {
-              this.onHaptic();
-              this.store.setPrimaryRelay('');
-            }
-          })
-
-          ForEach(this.store.ownRelays, (relay: OwnRelay) => {
-            Column() {
-              HairlineDivider({ insetStart: 16, insetEnd: 0, darkOverlay: false })
-              Row({ space: 10 }) {
-                Text(relay.host)
-                  .fontSize(15)
-                  .fontWeight(FontWeight.Medium)
-                  .fontColor(this.palette.label)
-                  .maxLines(1)
-                  .textOverflow({ overflow: TextOverflow.Ellipsis })
-                  .layoutWeight(1)
-
-                if (relay.primary) {
-                  SymbolGlyph(RcSymbols.CHECK)
-                    .fontSize(16)
-                    .fontColor([this.palette.accent])
-                    .renderingStrategy(SymbolRenderingStrategy.SINGLE)
-                }
+        },
+      })
+      LiquidGlassGroup({ cornerRadius: RcRadii.card }) {
+        Repeat<OwnRelay>(this.store.ownRelays)
+          .each((ri: RepeatItem<OwnRelay>) => {
+            Column({ space: 8 }) {
+              if (ri.item.pendingRemove) {
+                Row({ space: 8 }) {
+                  Text(Texts.settingsRelayRemovedPrefix(this.env.isChinese) + ri.item.host)
+                    .fontSize(14).fontColor(this.palette.label2).layoutWeight(1)
+                  LiquidRowPillButton({
+                    text: Texts.settingsRelayUndo(this.env.isChinese),
+                    onAction: () => { this.store.undoRemoveOwnRelay(ri.item.url); },
+                    onHaptic: () => this.onHaptic(),
+                  })
+                }.width('100%')
+              } else {
+                Row({ space: 10 }) {
+                  StatusDot({ color: this.relayColor(ri.item), dotSize: 7, breathing: false })
+                  Column({ space: 3 }) {
+                    Text(ri.item.host).fontSize(15).fontWeight(FontWeight.Medium).fontColor(this.palette.label)
+                      .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+                    Text(this.relayStatus(ri.item)).fontSize(12.5).fontColor(this.palette.label2)
+                  }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+                  RcSwitch({
+                    checked: ri.item.enabled, darkOverlay: false,
+                    onCheckedChange: (enabled: boolean) => { this.store.setOwnRelayEnabled(ri.item.url, enabled); },
+                    onHaptic: () => this.onHaptic(),
+                  }).accessibilityText(ri.item.host)
+                }.width('100%')
+                Row({ space: 8 }) {
+                  if (ri.item.enabled) {
+                    LiquidRowPillButton({
+                      text: ri.item.primary ? Texts.settingsRelayClearPrimary(this.env.isChinese) : Texts.settingsRelaySetPrimary(this.env.isChinese),
+                      onAction: () => { this.store.setPrimaryRelay(ri.item.primary ? '' : ri.item.url); },
+                      onHaptic: () => this.onHaptic(),
+                    })
+                  }
+                  LiquidRowPillButton({
+                    text: Texts.settingsRelayRemove(this.env.isChinese), pillStyle: PillButtonStyle.Danger,
+                    onAction: () => { this.store.removeOwnRelay(ri.item.url); },
+                    onHaptic: () => this.onHaptic(),
+                  })
+                }.width('100%').justifyContent(FlexAlign.End)
               }
-              .width('100%')
-              .constraintSize({ minHeight: 52 })
-              .padding({ left: 16, right: 16, top: 10, bottom: 10 })
-              .alignItems(VerticalAlign.Center)
-              .onClick(() => {
-                if (!relay.primary) {
-                  this.onHaptic();
-                  this.store.setPrimaryRelay(relay.url);
-                }
+              HairlineDivider({ insetStart: 0, darkOverlay: false })
+            }.width('100%').padding({ left: 16, right: 16, top: 12 })
+          })
+          .key((r: OwnRelay) => r.url)
+
+        Column({ space: 8 }) {
+          if (this.store.ownRelays.length === 0) {
+            Text(Texts.settingsRelayEmptyHint(this.env.isChinese)).fontSize(12.5).fontColor(this.palette.label2)
+          }
+          if (!this.store.publicRelays && this.store.ownRelayCount === 0) {
+            Text(Texts.settingsRelayAllDisabledNotice(this.env.isChinese)).fontSize(12.5).fontColor(this.palette.warnText)
+          }
+          LiquidRowPillButton({
+            text: Texts.settingsRelayAddRow(this.env.isChinese), isEnabled: !this.relayAdding,
+            onAction: () => { this.relayFormOpen = !this.relayFormOpen; },
+            onHaptic: () => this.onHaptic(),
+          })
+          if (this.relayFormOpen) {
+            TextInput({ text: this.relayCode, placeholder: Texts.settingsRelayCodeHint(this.env.isChinese) })
+              .width('100%').enabled(!this.relayAdding)
+              .onChange((code: string) => { this.relayCode = code; })
+            Row({ space: 8 }) {
+              PasteButton({ text: PasteDescription.PASTE, buttonType: ButtonType.Capsule })
+                .height(36).fontSize(13).enabled(!this.relayAdding)
+                .onClick((_e: ClickEvent, result: PasteButtonOnClickResult) => {
+                  if (result === PasteButtonOnClickResult.SUCCESS) { this.pasteRelayCode(); }
+                })
+              LiquidRowPillButton({
+                text: Texts.settingsRelayScanBtn(this.env.isChinese), isEnabled: !this.relayAdding,
+                onAction: () => { this.scanningRelay = true; this.onQrScannerChange(true); },
+                onHaptic: () => this.onHaptic(),
+              })
+              LiquidRowPillButton({
+                text: this.relayAdding ? Texts.settingsRelayAddingBtn(this.env.isChinese) : Texts.settingsRelayAddBtn(this.env.isChinese),
+                primary: true, isEnabled: !this.relayAdding && this.relayCode.trim().length > 0,
+                onAction: () => { this.submitRelay(this.relayCode); },
+                onHaptic: () => this.onHaptic(),
               })
             }
-            .width('100%')
-          }, (relay: OwnRelay) => `${relay.url}_${relay.primary ? 1 : 0}_${relay.host}`)
-        }
+          }
+        }.width('100%').padding(16).alignItems(HorizontalAlign.Start)
       }
-      .width('100%')
-    }
+    }.width('100%')
   }
 
   // ---- Section 4: Network ----
@@ -1471,6 +1567,7 @@ export struct SettingsScreen {
                   text: !this.env.isChinese ? 'Scan QR' : '扫码同步',
                   primary: false,
                   onAction: () => {
+                    this.scanningRelay = false;
                     this.onQrScannerChange(true);
                   },
                   onHaptic: () => this.onHaptic(),
@@ -2039,7 +2136,7 @@ export struct SettingsScreen {
           Column({ space: 18 }) {
             this.buildThisDeviceSection()
             this.buildAppearanceSection()
-            this.buildPrimaryRelaySection()
+            this.buildRelaySection()
             this.buildNetworkSection()
             this.buildPluginsSection()
             this.buildAboutSection()
@@ -2092,11 +2189,15 @@ export struct SettingsScreen {
         })
       }
 
-      if (this.showQrScannerForEasyTier) {
+      if (this.showQrScanner) {
         QrScannerScreen({
           open: true,
           onDecodedCode: async (code: string) => {
             this.onQrScannerChange(false);
+            if (this.scanningRelay) {
+              await this.submitRelay(code);
+              return;
+            }
             const parsed: EasyTierRoom | null = parseEasyTierCode(code);
             if (parsed !== null) {
               if (await this.store.setEasyTier(code, true)) {

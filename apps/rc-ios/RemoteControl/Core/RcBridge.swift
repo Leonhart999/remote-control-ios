@@ -145,6 +145,19 @@ final class RcBridge {
     func renameDevice(id: String, alias: String) { dispatch(["op": "rename_device", "id": id, "alias": alias]) }
     func listDevices() { dispatch(["op": "list_devices"]) }
     func triggerScan() { dispatch(["op": "trigger_scan"]) }
+    func setPublicRelays(_ enabled: Bool) { dispatch(["op": "set_public_relays", "enabled": enabled]) }
+    func setOwnRelayEnabled(_ url: String, enabled: Bool) {
+        dispatch(["op": "set_own_relay_enabled", "url": url, "enabled": enabled])
+    }
+    func probeOwnRelays(watch: Bool?) {
+        var request: [String: Any] = ["op": "probe_own_relays"]
+        request["watch"] = watch
+        dispatch(request)
+    }
+    func claimOwnRelay(_ code: String) -> [String: Any]? {
+        dispatchResponse(["op": "claim_own_relay", "code": code])
+    }
+    func undoRemoveOwnRelay(_ url: String) { dispatch(["op": "undo_remove_own_relay", "url": url]) }
     func setPrimaryRelay(_ url: String) { dispatch(["op": "set_primary_relay", "url": url]) }
     func removeOwnRelay(_ url: String) { dispatch(["op": "remove_own_relay", "url": url]) }
     func networkChanged() { dispatch(["op": "network_changed"]) }
