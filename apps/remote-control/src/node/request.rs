@@ -477,10 +477,10 @@ impl Node {
                         let easytier = {
                             #[cfg(feature = "desktop")]
                             {
-                                if !lan_only && self.sh.easytier.has_peer(i) {
+                                if !lan_only {
                                     self.sh
                                         .easytier
-                                        .candidate(i)
+                                        .cached_candidate(i)
                                         .map(|a| a.to_string())
                                         .unwrap_or_default()
                                 } else {

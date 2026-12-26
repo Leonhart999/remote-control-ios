@@ -254,6 +254,12 @@ impl Shared {
                     conn.close(0u32.into(), b"lan discovery disabled");
                 }
             }
+            for id in closed {
+                if self.easytier_has_peer(id) {
+                    st.peers.get_mut(&id).unwrap().met = Some(Met::Room);
+                    self.ensure(st, id);
+                }
+            }
         }
         for p in st.peers.values() {
             p.wake.notify_one();
@@ -490,7 +496,7 @@ fn probe_easytier_direct(sh: &Shared, live_conns: Vec<(EndpointId, iroh::endpoin
     }
     let ep = sh.ep();
     for (id, conn) in live_conns {
-        if let Some(addr) = sh.easytier.candidate(id)
+        if let Some(addr) = sh.easytier.cached_candidate(id)
             && !conn
                 .paths()
                 .iter()
@@ -504,6 +510,7 @@ fn probe_easytier_direct(sh: &Shared, live_conns: Vec<(EndpointId, iroh::endpoin
 #[cfg(feature = "desktop")]
 pub(super) async fn easytier_discovery_loop(sh: Arc<Shared>) {
     let mut rx = sh.easytier.subscribe_peers();
+    let mut previous = BTreeMap::new();
     let mut recheck = tokio::time::interval(EASYTIER_UPGRADE_RECHECK_EVERY);
     recheck.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     recheck.tick().await;
@@ -522,7 +529,7 @@ pub(super) async fn easytier_discovery_loop(sh: Arc<Shared>) {
             _ = recheck.tick() => false,
         };
         if !changed {
-            let found: Vec<EndpointId> = rx.borrow().iter().copied().collect();
+            let found: Vec<EndpointId> = rx.borrow().keys().copied().collect();
             if found.is_empty() {
                 continue;
             }
@@ -546,35 +553,39 @@ pub(super) async fn easytier_discovery_loop(sh: Arc<Shared>) {
             probe_easytier_direct(&sh, live_conns);
             continue;
         }
-        let found: BTreeSet<EndpointId> = rx.borrow_and_update().iter().copied().collect();
+        let found = rx.borrow_and_update().clone();
         let mut live_conns = Vec::new();
         {
             let mut st = sh.st.lock().unwrap();
-            for &id in &found {
-                if id == sh.me {
+            for (&id, &port) in &found {
+                if previous.get(&id) == Some(&port) || super::peer::is_lan_temp(&st, &id) {
                     continue;
                 }
                 let forgotten = st.store.is_forgotten(&id);
-                let lan_only = super::peer::is_lan_temp(&st, &id);
                 let p = st.peers.entry(id).or_insert_with(Peer::new);
                 if p.met.is_none() && !forgotten {
                     p.met = Some(Met::Room);
                 }
-                if !lan_only
-                    && let Some(conn) = p.conn.as_ref().filter(|c| c.close_reason().is_none())
-                {
+                if let Some(conn) = p.conn.as_ref().filter(|c| c.close_reason().is_none()) {
                     live_conns.push((id, conn.clone()));
+                    // 只有客户端能主动打开新路径；入站中转连接需要本机另拨。
+                    if p.running && (port.is_none() || conn.side().is_client() || net::has_direct_path(conn)) {
+                        continue;
+                    }
                 }
-                let online = matches!(p.status, Status::Online { .. });
-                if !online || !p.running {
-                    sh.ensure(&mut st, id);
+                if port.is_some() && p.running {
+                    // A new route supersedes both an old dial and a saved-port refresh.
+                    p.redial = p.redial.wrapping_add(1);
                 }
+                sh.ensure(&mut st, id);
             }
             let St { peers, store, pending_enrolls, .. } = &mut *st;
             for (id, p) in peers.iter_mut() {
-                if p.met == Some(Met::Room) && !found.contains(id) {
+                if p.met == Some(Met::Room) && !found.contains_key(id) {
                     p.met = None;
                     if store.get(id).is_none() && pending_enrolls.code(id).is_none() {
+                        p.redial = p.redial.wrapping_add(1);
+                        p.since = None;
                         p.ask = Ask::None;
                         p.say_no = false;
                         if let Some(c) = p.conn.take() {
@@ -586,6 +597,7 @@ pub(super) async fn easytier_discovery_loop(sh: Arc<Shared>) {
                 }
             }
         }
+        previous = found;
         probe_easytier_direct(&sh, live_conns);
         sh.changed();
     }

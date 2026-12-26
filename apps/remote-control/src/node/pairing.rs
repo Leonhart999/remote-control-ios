@@ -602,6 +602,12 @@ impl Shared {
                 let prefix = crate::i18n::tr("批量注册失败：", "Batch enrollment failed: ");
                 self.notice(st, format!("{prefix}{}", meet::refusal_text(reason)));
             }
+            // Room discovery is asynchronous: the peer may not have seen us yet.
+            meet::REFUSE_UNKNOWN if sent != meet::EVENT_FORGET && super::peer::is_room_temp(st, id) => {
+                if st.peers[id].conn.as_ref().is_some_and(|c| c.side().is_server() && c.close_reason().is_none()) {
+                    return;
+                }
+            }
             _ => {
                 if st.store.get(id).is_none()
                     && let Some(p) = st.peers.get_mut(id)

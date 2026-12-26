@@ -132,6 +132,11 @@ impl Shared {
             if let Some((a, _)) = p.lan.filter(|_| p.on_lan()) {
                 addrs.push(a);
             }
+            // 房间临时设备只能补入当前可见的局域网地址，不能用旧地址或中转。
+            if pending.is_none() && d.is_none() && p.met == Some(Met::Room) {
+                addrs.retain(|a| self.lan_open(st) && net::is_lan(a.ip()));
+                return (addrs, Vec::new());
+            }
             addrs.extend(p.reached_at);
             addrs.extend(p.code_addrs.iter().copied());
         }
@@ -144,9 +149,6 @@ impl Shared {
         if pending.is_none() && d.is_none() && p.is_some_and(|p| p.met == Some(Met::Lan)) {
             addrs.retain(|a| net::is_lan(a.ip()));
             return (addrs, Vec::new());
-        }
-        if pending.is_none() && d.is_none() && p.is_some_and(|p| p.met == Some(Met::Room)) {
-            return (Vec::new(), Vec::new());
         }
         let public_ok = st.settings.public_relays;
         let disabled = st.settings.disabled_relay_urls();
@@ -186,7 +188,7 @@ impl Shared {
         #[cfg(feature = "desktop")]
         let addrs = {
             let mut addrs=addrs;
-            if !is_lan_temp(st,id) && let Some(a)=self.easytier.candidate(*id) && !addrs.contains(&a) { addrs.push(a); }
+            if !is_lan_temp(st,id) && let Some(a)=self.easytier.cached_candidate(*id) && !addrs.contains(&a) { addrs.push(a); }
             addrs
         };
         (addrs,relays)
@@ -292,9 +294,15 @@ async fn peer_loop(sh: Arc<Shared>, id: EndpointId, wake: Arc<Notify>, delay: Du
     let mut round = 0u32;
     let mut last_refresh = None;
     'dial: loop {
-        let (addrs, relays, lan_fallback, invite, redial) = {
+        let (addrs, relays, lan_fallback, invite, redial, no_route) = {
             let mut st = sh.st.lock().unwrap();
             if !sh.wanted(&st, &id) {
+                // LAN 消失时房间快照可能没有变化，直接沿用当前拨号任务。
+                if !sh.is_stopped() && is_lan_temp(&st, &id) && sh.easytier_has_peer(id) {
+                    st.peers.get_mut(&id).unwrap().met = Some(Met::Room);
+                    round = 0;
+                    continue;
+                }
                 if let Some(p) = st.peers.get_mut(&id) {
                     p.running = false;
                     if matches!(p.met, Some(Met::Lan | Met::Room)) {
@@ -311,16 +319,26 @@ async fn peer_loop(sh: Arc<Shared>, id: EndpointId, wake: Arc<Notify>, delay: Du
             }
             let (addrs, relays) = sh.dial_plan(&st, &id, round);
             #[cfg(feature = "desktop")]
-            let addrs = { let mut ips = addrs; if !is_lan_temp(&st,&id) && let Some(a)=sh.easytier.candidate(id) && !ips.contains(&a) { ips.push(a); } ips };
+            let addrs = {
+                let mut addrs = addrs;
+                if !is_lan_temp(&st, &id) && let Some(addr) = sh.easytier.cached_candidate(id)
+                    && !addrs.contains(&addr)
+                {
+                    addrs.push(addr);
+                }
+                addrs
+            };
             let lan_fallback = if relays.is_empty() {
                 st.peers
                     .get(&id)
                     .and_then(|p| p.lan.filter(|_| p.on_lan()).map(|(a, _)| a))
+                    .filter(|a| addrs.contains(a))
                     .into_iter()
                     .collect()
             } else {
                 Vec::new()
             };
+            let no_route = addrs.is_empty() && is_room_temp(&st, &id);
             (
                 addrs,
                 relays,
@@ -330,6 +348,7 @@ async fn peer_loop(sh: Arc<Shared>, id: EndpointId, wake: Arc<Notify>, delay: Du
                     (!invite.is_empty()).then_some((invite, p.token?))
                 }),
                 st.peers.get(&id).map_or(0, |p| p.redial),
+                no_route,
             )
         };
         if let Some((relay, token)) = invite {
@@ -350,27 +369,25 @@ async fn peer_loop(sh: Arc<Shared>, id: EndpointId, wake: Arc<Notify>, delay: Du
                 net::connect_with_fallback(&ep, id, &addrs, &relays, &lan_fallback, meet::ALPN, CONNECT_WAIT, || None).await
             }
         });
-        let outcome = loop {
+        let mut outcome = loop {
+            if no_route { break None; }
             tokio::select! {
                 res = &mut dial => break Some(res),
                 _ = wake.notified() => {
-                    // Going away: the half-open dial goes now, so the
-                    // endpoint's close need not wait for it.
                     if sh.is_stopped() || sh.st.lock().unwrap().peers.get(&id).is_some_and(|p| p.redial != redial) {
-                        break None;
+                        round = 0;
+                        continue 'dial;
                     }
                 }
             }
         };
-        let Some(mut outcome) = outcome else {
-            round = 0;
-            continue;
-        };
         // A changed listening port cannot be learned by retrying the old socket.
         // Healthy peers pay no query or extra wait; even repeated wakes can't
         // bypass the per-peer cooldown. Stop/forget/new-code wakes take priority.
-        if saved_refresh_due(sh.opts.lan && !blocked, !relays.is_empty() || !lan_fallback.is_empty(),
-            &outcome, last_refresh, Instant::now()) {
+        if let Some(outcome) = &mut outcome
+            && saved_refresh_due(sh.opts.lan && !blocked, !relays.is_empty() || !lan_fallback.is_empty(),
+                outcome, last_refresh, Instant::now())
+        {
             let ips = sh.saved_port_targets(&id, redial);
             if !ips.is_empty() {
                 let mut refresh = std::pin::pin!(dial_saved_port(&sh, id, redial, &ips, &addrs));
@@ -395,7 +412,7 @@ async fn peer_loop(sh: Arc<Shared>, id: EndpointId, wake: Arc<Notify>, delay: Du
                 }
             }
         }
-        if outcome.poisoned_addrs {
+        if outcome.as_ref().is_some_and(|o| o.poisoned_addrs) {
             let mut st = sh.st.lock().unwrap();
             if st.peers.get(&id).is_some_and(|p| p.redial == redial)
                 && sh.purge_cached_addrs(&mut st, &id, Some(&addrs))
@@ -406,60 +423,54 @@ async fn peer_loop(sh: Arc<Shared>, id: EndpointId, wake: Arc<Notify>, delay: Du
                 );
             }
         }
-        let mut conn = match outcome.result {
-            net::DialResult::Connected(c) => c,
+        let mut conn = match outcome.map(|o| o.result) {
+            Some(net::DialResult::Connected(c)) => c,
             other => {
                 let why = match other {
-                    net::DialResult::Failed(e) => format!("{e:#}"),
+                    None => "EasyTier forwarding port not ready".to_string(),
+                    Some(net::DialResult::Failed(e)) => format!("{e:#}"),
                     _ => format!("no answer within {} s", CONNECT_WAIT.as_secs()),
                 };
-                if sh.is_stopped() {
-                    continue;
-                }
                 let wait = rc_node::peer_book::redial_wait(round);
-                let forgotten = sh.st.lock().unwrap().store.is_forgotten(&id);
-                if round <= 2 || round.is_multiple_of(20) {
-                    let next = if forgotten && round >= FORGOTTEN_TRIES {
-                        "deleted here: not tried again this run unless it shows up".to_string()
-                    } else {
-                        format!("next try in {} s", wait.as_secs())
-                    };
-                    log!("{} not reached ({} addresses, {} relays): {why}; {next}", id.fmt_short(), addrs.len(), relays.len());
-                }
-                {
+                let (give_up, retry) = {
                     let mut st = sh.st.lock().unwrap();
+                    if !sh.wanted(&st, &id) || st.peers.get(&id).is_none_or(|p| p.redial != redial) {
+                        round = 0;
+                        continue;
+                    }
                     // A deleted device that stays away is told next run (or
                     // when it shows up), not tried forever.
                     let give_up = round >= FORGOTTEN_TRIES && st.store.is_forgotten(&id) && st.pending_enrolls.code(&id).is_none();
-                    if let Some(p) = st.peers.get_mut(&id) {
-                        // Its own connection to this computer still shows the card.
-                        if p.conn.as_ref().is_none_or(|c| c.close_reason().is_some()) {
-                            p.status = Status::Offline;
-                            p.conn = None;
-                            p.since = None;
-                        }
-                        if give_up {
-                            p.running = false;
-                        }
+                    let p = st.peers.get_mut(&id).unwrap();
+                    // Its own connection to this computer still shows the card.
+                    if p.conn.as_ref().is_none_or(|c| c.close_reason().is_some()) {
+                        p.status = Status::Offline;
+                        p.conn = None;
+                        p.since = None;
                     }
                     if give_up {
-                        return;
+                        p.running = false;
                     }
-                }
-                sh.changed();
-                let retry = {
-                    let st = sh.st.lock().unwrap();
-                    if st.peers.get(&id).is_some_and(|p| p.redial != redial) {
-                        Duration::ZERO
-                    } else if round == 1 && st.peers.get(&id).is_some_and(|p| p.met == Some(Met::Code) && p.token.is_some()) {
+                    let retry = if round == 1 && p.met == Some(Met::Code) && p.token.is_some() {
                         Duration::from_secs(2)
                     } else {
                         wait
-                    }
+                    };
+                    (give_up, retry)
                 };
+                if round <= 2 || round.is_multiple_of(20) {
+                    let next = if give_up {
+                        "deleted here: not tried again this run unless it shows up".to_string()
+                    } else {
+                        format!("next try in {} s", retry.as_secs())
+                    };
+                    log!("{} not reached ({} addresses, {} relays): {why}; {next}", id.fmt_short(), addrs.len(), relays.len());
+                }
+                sh.changed();
+                if give_up { return; }
                 // Woken (another network, seen on the LAN, it called in, a
                 // retry, the lobby window opened): try now, from the start.
-                if retry.is_zero() || tokio::time::timeout(retry, wake.notified()).await.is_ok() {
+                if tokio::time::timeout(retry, wake.notified()).await.is_ok() {
                     round = 0;
                 }
                 continue;
@@ -586,7 +597,7 @@ async fn talk(sh: &Arc<Shared>, id: EndpointId, conn: &mut Connection, wake: &No
         if conn.close_reason().is_some() {
             return false;
         }
-        let (hi, sent, lan_temp, probe) = {
+        let (hi, sent, lan_temp, room_temp, probe) = {
             let st = sh.st.lock().unwrap();
             if !sh.wanted(&st, &id) || st.peers.get(&id).is_none_or(|p| p.redial != redial) {
                 return false;
@@ -597,11 +608,11 @@ async fn talk(sh: &Arc<Shared>, id: EndpointId, conn: &mut Connection, wake: &No
             // newer connection shows the card if `conn` does not answer.
             let called = st.peers.get(&id).and_then(|p| p.called);
             let probe = matches!((answered, called), (Some(a), Some(c)) if c > a);
-            (hi, sent, is_lan_temp(&st, &id) || is_room_temp(&st, &id), probe)
+            (hi, sent, is_lan_temp(&st, &id), is_room_temp(&st, &id), probe)
         };
         let batch_token = match &hi { Msg::BatchEnroll { token, .. } => Some(*token), _ => None };
         let regular_hi = matches!(&hi, Msg::MeetHi { token: None, event: meet::EVENT_NONE, .. });
-        let reply = if lan_temp {
+        let reply = if lan_temp || room_temp {
             meet::ask_within(conn, &hi, LAN_ASK_WAIT).await
         } else if probe {
             meet::ask_within(conn, &hi, RIVAL_ASK_WAIT).await
@@ -611,13 +622,25 @@ async fn talk(sh: &Arc<Shared>, id: EndpointId, conn: &mut Connection, wake: &No
         if reply.is_ok() {
             answered = Some(Instant::now());
         }
-        match reply {
-            Ok(Msg::MeetWelcome { name, home, event, platform, form, version, direct_wan_candidates }) => {
-                let (first, done) = {
-                    let mut st = sh.st.lock().unwrap();
-                    if lan_temp && (conn.close_reason().is_some() || !sh.lan_open(&st)) { return false; }
-                    if st.peers.get(&id).is_none_or(|p| p.redial != redial) { return false; }
-                    if st.pending_enrolls.get(&id) != batch_token { return false; } // a replaced or cancelled request
+        let (first, done, name) = {
+            let mut st = sh.st.lock().unwrap();
+            if st.peers.get(&id).is_none_or(|p| p.redial != redial)
+                || st.pending_enrolls.get(&id) != batch_token
+                || (lan_temp || room_temp) && conn.close_reason().is_some()
+                || lan_temp && !sh.lan_open(&st)
+            {
+                return false;
+            }
+            if room_temp {
+                if st.store.get(&id).is_some() {
+                    // 同意与对方撤回可能交错，不能丢掉只发送一次的撤回通知。
+                    if !matches!(reply, Ok(Msg::MeetWelcome { event: meet::EVENT_NO, .. })) { continue; }
+                } else if !is_room_temp(&st, &id) || !sh.easytier_has_peer(id) {
+                    return false;
+                }
+            }
+            match reply {
+                Ok(Msg::MeetWelcome { name, home, event, platform, form, version, direct_wan_candidates }) => {
                     if batch_token.is_some() {
                         if event != meet::EVENT_NONE || conn.remote_id() != id { return false; }
                         if let Err(e) = sh.confirm_pending(&mut st, id) { log!("save batch confirmation: {e:#}"); return false; }
@@ -627,58 +650,50 @@ async fn talk(sh: &Arc<Shared>, id: EndpointId, conn: &mut Connection, wake: &No
                         && st.store.get(&id).is_some_and(|d| !d.tell);
                     sh.welcomed(&mut st, &id, conn, name.clone(), home, sent, event, platform, form, version);
                     if regular { sh.receive_meet_wan(&mut st, conn, direct_wan_candidates); }
-                    (first, sent == meet::EVENT_FORGET || !sh.wanted(&st, &id))
-                };
-                if first {
-                    let (k, addr, rtt) = net::selected_path(conn);
-                    log!("met {} ({name}) via {} {addr}, {rtt:.0} ms", id.fmt_short(), net::path_label(k));
-                    if rtt > 240.0 {
-                        tokio::spawn(rc_net::net::settle_rtt(conn.clone()));
+                    (first, sent == meet::EVENT_FORGET || !sh.wanted(&st, &id), name)
+                }
+                Ok(Msg::MeetRefuse { reason }) => {
+                    if batch_token.is_some() {
+                        if !matches!(reason, meet::REFUSE_BATCH_EXPIRED | meet::REFUSE_BATCH_FULL | meet::REFUSE_BATCH_INVALID) { return false; }
+                        if let Err(e) = sh.clear_pending(&mut st, &id) { log!("save batch refusal: {e:#}"); return false; }
                     }
+                    sh.refused(&mut st, &id, reason, sent);
+                    drop(st);
+                    sh.changed();
+                    return true;
                 }
-                sh.changed();
-                if done {
-                    return false;
-                }
-            }
-            Ok(Msg::MeetRefuse { reason }) => {
-                let mut st = sh.st.lock().unwrap();
-                if lan_temp && (conn.close_reason().is_some() || !sh.lan_open(&st)) { return false; }
-                if st.peers.get(&id).is_none_or(|p| p.redial != redial) { return false; }
-                if st.pending_enrolls.get(&id) != batch_token { return false; }
-                if batch_token.is_some() {
-                    if !matches!(reason, meet::REFUSE_BATCH_EXPIRED | meet::REFUSE_BATCH_FULL | meet::REFUSE_BATCH_INVALID) { return false; }
-                    if let Err(e) = sh.clear_pending(&mut st, &id) { log!("save batch refusal: {e:#}"); return false; }
-                }
-                sh.refused(&mut st, &id, reason, sent);
-                drop(st);
-                sh.changed();
-                return true;
-            }
-            Ok(_) => return false,
-            Err(e) => {
-                if conn.close_reason().is_some() || sh.is_stopped() {
-                    // It ended meanwhile: not a hello without an answer.
-                    return false;
-                }
-                let mut st = sh.st.lock().unwrap();
-                if st.peers.get(&id).is_none_or(|p| p.redial != redial) { return false; }
-                let rival = sh.rival(&id, conn);
-                match (rival, st.peers.get_mut(&id)) {
-                    (Some(r), Some(p)) => {
-                        log!("hello to {}: {e:#}; its newer connection shows it", id.fmt_short());
-                        if p.conn.as_ref().is_none_or(|c| c.stable_id() == conn.stable_id()) {
-                            p.conn = Some(r);
-                            p.rtt_filter.reset();
-                            p.public_since = None;
-                            p.since = Some(Instant::now());
+                Ok(_) => return false,
+                Err(e) => {
+                    if conn.close_reason().is_some() || sh.is_stopped() {
+                        // It ended meanwhile: not a hello without an answer.
+                        return false;
+                    }
+                    let rival = sh.rival(&id, conn);
+                    match (rival, st.peers.get_mut(&id)) {
+                        (Some(r), Some(p)) => {
+                            log!("hello to {}: {e:#}; its newer connection shows it", id.fmt_short());
+                            if p.conn.as_ref().is_none_or(|c| c.stable_id() == conn.stable_id()) {
+                                p.conn = Some(r);
+                                p.rtt_filter.reset();
+                                p.public_since = None;
+                                p.since = Some(Instant::now());
+                            }
                         }
+                        _ => log!("hello to {}: {e:#}", id.fmt_short()),
                     }
-                    _ => log!("hello to {}: {e:#}", id.fmt_short()),
+                    return false;
                 }
-                return false;
+            }
+        };
+        if first {
+            let (k, addr, rtt) = net::selected_path(conn);
+            log!("met {} ({name}) via {} {addr}, {rtt:.0} ms", id.fmt_short(), net::path_label(k));
+            if rtt > 240.0 {
+                tokio::spawn(rc_net::net::settle_rtt(conn.clone()));
             }
         }
+        sh.changed();
+        if done { return false; }
         // Hello again now and then: when only this side can call, the other
         // side's news (a request to remember) comes back in the welcome.
         // Poll every 500 ms for the first 4 s of the connection so initial RTT

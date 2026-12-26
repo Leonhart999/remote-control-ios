@@ -764,6 +764,289 @@ fn expired_missing_and_malformed_handoff_are_ignored() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(feature = "desktop")]
+mod easytier {
+    use super::*;
+    use tokio::time::timeout;
+
+    async fn local_node(dir: &Path) -> Node {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("settings.txt"), "public_relays=0\nlan_visible=0\n").unwrap();
+        let mut opts = test_options();
+        opts.key = dir.join("device.key");
+        opts.lan = false;
+        let node = Node::start(opts).await.unwrap();
+        // Drive the plugin's watch directly; all Meet traffic is real loopback QUIC.
+        node.sh.easytier.stop().await;
+        node
+    }
+
+    async fn until(node: &Node, ok: impl Fn(&St) -> bool) {
+        let mut changes = node.sh.generation.subscribe();
+        loop {
+            changes.borrow_and_update();
+            if ok(&node.sh.st.lock().unwrap()) { return; }
+            changes.changed().await.unwrap();
+        }
+    }
+
+    fn port(node: &Node) -> u16 {
+        node.sh.ep().bound_sockets().into_iter().find(SocketAddr::is_ipv4).unwrap().port()
+    }
+
+    #[tokio::test]
+    async fn room_peer_uses_only_current_lan_sightings_when_visible() {
+        let dir = temp_dir("et-lan");
+        let node = local_node(&dir).await;
+        let id = id(82);
+        node.sh.easytier.set_test_peers(&[(id, None)]);
+        timeout(Duration::from_secs(2), until(&node, |st| st.peers.contains_key(&id))).await.unwrap();
+        {
+            let mut st = node.sh.st.lock().unwrap();
+            let lan = "192.168.1.41:5000".parse().unwrap();
+            let p = st.peers.get_mut(&id).unwrap();
+            p.lan = Some((lan, Instant::now()));
+            p.reached_at = Some("192.168.1.42:5000".parse().unwrap());
+            assert_eq!(node.sh.dial_plan(&st, &id, 0), (vec![], vec![]));
+            st.settings.lan_visible = true;
+            assert_eq!(node.sh.dial_plan(&st, &id, 0), (vec![lan], vec![]));
+            st.peers.get_mut(&id).unwrap().lan = Some((lan, Instant::now() - Duration::from_secs(30)));
+            assert_eq!(node.sh.dial_plan(&st, &id, 0), (vec![], vec![]));
+        }
+        node.stop().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn lan_loss_hands_off_to_an_unchanged_room() {
+        let dir = temp_dir("et-handoff");
+        let a = local_node(&dir.join("a")).await;
+        let b = local_node(&dir.join("b")).await;
+        let (peer, marker) = (b.sh.me, id(84));
+        b.sh.easytier.set_test_peers(&[(a.sh.me, None)]);
+        {
+            let mut st = a.sh.st.lock().unwrap();
+            st.settings.lan_visible = true;
+            let p = st.peers.entry(peer).or_insert_with(Peer::new);
+            p.met = Some(Met::Lan);
+            p.lan = Some(("192.168.1.41:5000".parse().unwrap(), Instant::now()));
+            a.sh.ensure_after(&mut st, peer, Duration::from_secs(60));
+        }
+        a.sh.easytier.set_test_peers(&[(peer, Some(port(&b))), (marker, None)]);
+        timeout(Duration::from_secs(2), until(&a, |st| st.peers.contains_key(&marker))).await.unwrap();
+        assert_eq!(a.sh.st.lock().unwrap().peers[&peer].met, Some(Met::Lan));
+        on_addr_change(&a.sh, true);
+        timeout(Duration::from_secs(5), until(&a, |st| st.peers.get(&peer).is_some_and(|p|
+            p.met == Some(Met::Room) && matches!(p.status, Status::Online { .. }))))
+            .await.expect("LAN loss should not require another plugin event");
+        a.stop().await;
+        b.stop().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn disabling_lan_clears_its_request_but_keeps_the_room() {
+        let dir = temp_dir("et-lan-off");
+        let node = local_node(&dir).await;
+        let peer = id(83);
+        node.sh.easytier.set_test_peers(&[(peer, None)]);
+        timeout(Duration::from_secs(2), until(&node, |st| st.peers.contains_key(&peer))).await.unwrap();
+        {
+            let mut st = node.sh.st.lock().unwrap();
+            node.sh.lan_visibility.send_replace(true);
+            let p = st.peers.get_mut(&peer).unwrap();
+            p.met = Some(Met::Lan);
+            p.ask = Ask::In;
+            p.lan = Some(("192.168.1.41:5000".parse().unwrap(), Instant::now()));
+            let before = relays_of(&st.settings, &st.relay_active);
+            node.sh.publish_settings(&mut st, before);
+            let p = &st.peers[&peer];
+            assert_eq!((p.met, p.lan, p.ask), (Some(Met::Room), None, Ask::None));
+            assert!(p.running && node.sh.wanted(&st, &peer));
+        }
+        node.stop().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn saved_peer_reuses_an_endpoint_path_without_a_forward() {
+        let dir = temp_dir("et-cached");
+        let a = local_node(&dir.join("a")).await;
+        let b = local_node(&dir.join("b")).await;
+        let id = b.sh.me;
+        b.sh.easytier.set_test_peers(&[(a.sh.me, None)]);
+        let target = net::dial_addr(a.sh.me, &[([127, 0, 0, 1], port(&a)).into()], &[]);
+        let _incoming = b.sh.ep().connect(target, term::ALPN).await.unwrap();
+        let ep = a.sh.ep();
+        timeout(Duration::from_secs(2), async {
+            while !ep.remote_info(id).await.is_some_and(|info| info.addrs().next().is_some()) {
+                tokio::task::yield_now().await;
+            }
+        }).await.expect("the incoming transport must be known before dialing");
+        a.sh.st.lock().unwrap().store.add(id);
+        a.sh.easytier.set_test_peers(&[(id, None)]);
+        timeout(Duration::from_secs(4), until(&a, |st| st.peers.get(&id).is_some_and(|p|
+            p.conn.as_ref().is_some_and(|c| c.side().is_client())))).await
+            .expect("iroh should be able to reuse the incoming transport path for Meet");
+        a.stop().await;
+        b.stop().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn first_forward_interrupts_an_in_flight_saved_address() {
+        let dir = temp_dir("et-saved");
+        let a = local_node(&dir.join("a")).await;
+        let b = local_node(&dir.join("b")).await;
+        let id = b.sh.me;
+        let stale = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        b.sh.easytier.set_test_peers(&[(a.sh.me, None)]);
+        {
+            let mut st = a.sh.st.lock().unwrap();
+            st.store.add(id).addrs.push(stale.local_addr().unwrap());
+            a.sh.ensure(&mut st, id);
+        }
+        timeout(Duration::from_secs(5), stale.recv(&mut [0; 1500])).await.unwrap().unwrap();
+        a.sh.easytier.set_test_peers(&[(id, Some(port(&b)))]);
+        timeout(CONNECT_WAIT / 2, until(&a, |st| matches!(st.peers[&id].status, Status::Online { .. })))
+            .await.expect("new forward did not interrupt the stale dial");
+        let redial = a.sh.st.lock().unwrap().peers[&id].redial;
+        a.sh.easytier.set_test_peers(&[]);
+        timeout(Duration::from_secs(2), until(&a, |st| st.peers[&id].met.is_none())).await.unwrap();
+        {
+            let st = a.sh.st.lock().unwrap();
+            assert_eq!(st.peers[&id].redial, redial);
+            assert!(st.peers[&id].conn.as_ref().unwrap().close_reason().is_none());
+        }
+        a.stop().await;
+        b.stop().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn asymmetric_discovery_recovers_and_pairs_without_lan_or_code() {
+        let dir = temp_dir("et-pair");
+        let a = local_node(&dir.join("a")).await;
+        let b = local_node(&dir.join("b")).await;
+        let (ida, idb) = (a.sh.me, b.sh.me);
+        a.sh.easytier.set_test_peers(&[(idb, None)]);
+        timeout(Duration::from_secs(3), until(&a, |st| st.peers.get(&idb).is_some_and(|p| p.status == Status::Offline)))
+            .await.expect("a missing forward must not stay Checking");
+        a.remember(idb).unwrap();
+        a.sh.easytier.set_test_peers(&[(idb, Some(port(&b)))]);
+        timeout(Duration::from_secs(5), until(&a, |st| st.peers.get(&idb).is_some_and(|p| p.status == Status::Refused(meet::REFUSE_UNKNOWN))))
+            .await.expect("B has not discovered A yet");
+        {
+            let st = a.sh.st.lock().unwrap();
+            assert_eq!((st.peers[&idb].met, st.peers[&idb].ask), (Some(Met::Room), Ask::Out));
+            assert!(a.sh.wanted(&st, &idb));
+            assert!(a.sh.session_plan(&st, &idb).1.is_empty());
+        }
+        // No reverse route and no more discovery events on A: its retry must suffice.
+        b.sh.easytier.set_test_peers(&[(ida, None)]);
+        timeout(Duration::from_secs(20), until(&b, |st| st.peers.get(&ida).is_some_and(|p|
+            p.ask == Ask::In && matches!(p.status, Status::Online { .. }))))
+            .await.expect("A's request was lost after a temporary refusal");
+        {
+            let mut st = b.sh.st.lock().unwrap();
+            assert!(st.store.get(&ida).is_none());
+            b.sh.refused(&mut st, &ida, meet::REFUSE_UNKNOWN, meet::EVENT_NONE);
+            assert!(st.peers[&ida].conn.is_some(), "late refusal must not drop the incoming Meet");
+        }
+        b.agree(ida).unwrap();
+        timeout(Duration::from_secs(8), until(&a, |st| st.store.get(&idb).is_some())).await.expect("A did not receive B's agreement");
+        assert!(!b.sh.st.lock().unwrap().store.get(&ida).unwrap().auto_accept);
+        a.stop().await;
+        b.stop().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    async fn first_hello(node: &Node) -> (Endpoint, Connection, iroh::endpoint::SendStream) {
+        let other = Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .alpns(vec![meet::ALPN.to_vec()]).relay_mode(iroh::RelayMode::Disabled)
+            .bind_addr("127.0.0.1:0").unwrap().bind().await.unwrap();
+        let addr = other.bound_sockets().into_iter().find(|s| s.is_ipv4() && s.ip().is_loopback()).unwrap();
+        node.sh.easytier.set_test_peers(&[(other.id(), Some(addr.port()))]);
+        timeout(Duration::from_secs(5), async {
+            let conn = other.accept().await.unwrap().await.unwrap();
+            let (hello, send) = meet::next_hi(&conn).await.unwrap().unwrap();
+            assert!(matches!(hello, Msg::MeetHi { token: None, .. }));
+            (other, conn, send)
+        }).await.unwrap()
+    }
+
+    fn welcome(event: u8) -> Msg {
+        Msg::MeetWelcome {
+            name: "room peer".into(), home: String::new(), event,
+            platform: proto::PLATFORM_PC, form: proto::FORM_UNKNOWN, version: String::new(), direct_wan_candidates: vec![],
+        }
+    }
+
+    #[tokio::test]
+    async fn cancellation_during_local_agreement_revokes_normal_trust() {
+        let dir = temp_dir("et-cancel");
+        let node = local_node(&dir).await;
+        let (other, conn, send) = first_hello(&node).await;
+        let id = other.id();
+        meet::answer(send, &welcome(meet::EVENT_ASK)).await.unwrap();
+        timeout(Duration::from_secs(2), until(&node, |st| st.peers[&id].ask == Ask::In)).await.unwrap();
+        node.sh.st.lock().unwrap().peers[&id].wake.notify_one();
+        let (_, reply) = timeout(Duration::from_secs(2), meet::next_hi(&conn)).await.unwrap().unwrap().unwrap();
+        node.agree(id).unwrap();
+        assert!(node.sh.st.lock().unwrap().store.get(&id).unwrap().tell);
+        meet::answer(reply, &welcome(meet::EVENT_NO)).await.unwrap();
+        timeout(Duration::from_secs(2), until(&node, |st| st.store.get(&id).is_none())).await
+            .expect("an in-flight cancellation must not leave unilateral trust");
+        node.stop().await;
+        other.close().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn leave_and_rejoin_invalidates_the_first_hello() {
+        let dir = temp_dir("et-leave");
+        let node = local_node(&dir).await;
+        let (other, conn, send) = first_hello(&node).await;
+        let id = other.id();
+        assert!(node.sh.st.lock().unwrap().peers[&id].conn.is_none());
+        node.sh.easytier.set_test_peers(&[]);
+        timeout(Duration::from_secs(1), until(&node, |st| st.peers[&id].met.is_none())).await.unwrap();
+        node.sh.easytier.set_test_peers(&[(id, None)]);
+        timeout(Duration::from_secs(1), until(&node, |st| st.peers[&id].met == Some(Met::Room))).await.unwrap();
+        meet::answer(send, &welcome(meet::EVENT_ASK)).await.unwrap();
+        timeout(Duration::from_secs(3), conn.closed()).await.expect("old hello survived the room change");
+        {
+            let st = node.sh.st.lock().unwrap();
+            let p = &st.peers[&id];
+            assert_eq!(p.ask, Ask::None);
+            assert!(p.conn.is_none() && p.name.is_empty() && st.store.get(&id).is_none());
+        }
+        node.stop().await;
+        other.close().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn missing_forward_honors_delete_limit_and_ignores_unrelated_members() {
+        let dir = temp_dir("et-forgotten");
+        let node = local_node(&dir).await;
+        let (deleted, other) = (id(86), id(87));
+        {
+            let mut st = node.sh.st.lock().unwrap();
+            st.store.add(deleted);
+            st.store.forget(&deleted);
+        }
+        node.sh.easytier.set_test_peers(&[(deleted, None)]);
+        timeout(Duration::from_secs(2), until(&node, |st| st.peers.get(&deleted).is_some_and(|p| p.running && p.status == Status::Offline))).await.unwrap();
+        timeout(Duration::from_secs(6), until(&node, |st| !st.peers[&deleted].running)).await.expect("delete retry cap");
+        node.sh.easytier.set_test_peers(&[(deleted, None), (other, None)]);
+        timeout(Duration::from_secs(2), until(&node, |st| st.peers.contains_key(&other))).await.unwrap();
+        assert!(!node.sh.st.lock().unwrap().peers[&deleted].running);
+        node.stop().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
 #[test]
 fn lan_temp_peer_stays_strictly_on_lan_and_never_uses_relays() {
     let dir = temp_dir("lan_only");
