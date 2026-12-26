@@ -1144,12 +1144,15 @@ fn append_agent_audit(
     }
 }
 
+const TERM_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
+
 // Release the hosting slot back to LINGER once each stream finishes so an
 // idle pooled CLI connection (up to 180 s) does not lock out other
 // auto-accept devices with CLOSE_BUSY.
 struct HostingUseGuard {
     sh: Arc<Shared>,
     active: Arc<std::sync::atomic::AtomicUsize>,
+    idle_notify: Arc<tokio::sync::Notify>,
     token: HostingToken,
     linger: bool,
 }
@@ -1160,8 +1163,44 @@ impl Drop for HostingUseGuard {
             st.active_terms -= 1;
             end_use(&mut st, &self.token, self.linger);
         }
-        self.active.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        if self.active.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+            self.idle_notify.notify_one();
+        }
         self.sh.changed();
+    }
+}
+
+/// Waits for the next pooled terminal stream, or closes `conn` as `"idle"` once
+/// all active streams finish and `idle_timeout` elapses continuously.
+async fn next_term_stream(
+    conn: &Connection,
+    active: &std::sync::atomic::AtomicUsize,
+    idle_notify: &tokio::sync::Notify,
+    idle_timeout: Duration,
+) -> Option<(iroh::endpoint::SendStream, iroh::endpoint::RecvStream)> {
+    loop {
+        if active.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            tokio::select! {
+                _ = conn.closed() => return None,
+                res = tokio::time::timeout(idle_timeout, conn.accept_bi()) => match res {
+                    Ok(Ok(stream)) => return Some(stream),
+                    Ok(Err(_)) => return None,
+                    Err(_) => {
+                        conn.close(0u32.into(), b"idle");
+                        return None;
+                    }
+                }
+            }
+        } else {
+            tokio::select! {
+                _ = conn.closed() => return None,
+                _ = idle_notify.notified() => continue,
+                res = conn.accept_bi() => match res {
+                    Ok(stream) => return Some(stream),
+                    Err(_) => return None,
+                }
+            }
+        }
     }
 }
 
@@ -1198,6 +1237,7 @@ pub(super) async fn serve_term(sh: Arc<Shared>, conn: Connection) {
         };
 
     let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let idle_notify = Arc::new(tokio::sync::Notify::new());
     let spawn_stream = |sh: Arc<Shared>,
                         conn: Connection,
                         open: term::Open,
@@ -1206,10 +1246,11 @@ pub(super) async fn serve_term(sh: Arc<Shared>, conn: Connection) {
                         name: String,
                         auto_accept: bool,
                         token: HostingToken,
-                        active: Arc<std::sync::atomic::AtomicUsize>| {
+                        active: Arc<std::sync::atomic::AtomicUsize>,
+                        idle_notify: Arc<tokio::sync::Notify>| {
         active.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let guard = HostingUseGuard {
-            sh: sh.clone(), active, token, linger: open.what != term::What::Shell || !auto_accept,
+            sh: sh.clone(), active, idle_notify, token, linger: open.what != term::What::Shell || !auto_accept,
         };
         tokio::spawn(async move {
             let started = Instant::now();
@@ -1251,51 +1292,34 @@ pub(super) async fn serve_term(sh: Arc<Shared>, conn: Connection) {
     };
 
     // `admit_inner` already acquired the first hosting use for `open`.
-    spawn_stream(sh.clone(), conn.clone(), open, send, recv, name, auto_accept, token, active.clone());
+    spawn_stream(
+        sh.clone(), conn.clone(), open, send, recv, name, auto_accept, token, active.clone(), idle_notify.clone(),
+    );
 
     // Keep accepting additional bi-streams on this admitted connection (pooled CLI reuse).
     // Old v1 clients close `conn` immediately after 1 stream, which terminates this loop at once.
-    loop {
-        let wait = if active.load(std::sync::atomic::Ordering::SeqCst) == 0 {
-            Duration::from_secs(180)
-        } else {
-            Duration::from_secs(3600)
+    while let Some((mut s2, mut r2)) = next_term_stream(&conn, &active, &idle_notify, TERM_IDLE_TIMEOUT).await {
+        let open2 = match tokio::time::timeout(Duration::from_secs(5), term::read_frame(&mut r2)).await {
+            Ok(Ok(Some((term::OPEN, b)))) => term::Open::decode(&b).ok(),
+            _ => None,
         };
-        tokio::select! {
-            _ = conn.closed() => break,
-            res = tokio::time::timeout(wait, conn.accept_bi()) => {
-                match res {
-                    Ok(Ok((mut s2, mut r2))) => {
-                        let open2 = match tokio::time::timeout(Duration::from_secs(5), term::read_frame(&mut r2)).await {
-                            Ok(Ok(Some((term::OPEN, b)))) => term::Open::decode(&b).ok(),
-                            _ => None,
-                        };
-                        if let Some(open2) = open2 {
-                            // A pooled transport is not a grant. Re-read this host's
-                            // saved permissions and lock policy for every new stream.
-                            let (name, auto_accept, token, _) = match admit_inner(
-                                &sh, device, &conn, &mut s2, &term::frame(term::WAITING, &[]),
-                                Access::terminal(open2.what), false, open2.is_elevated(),
-                            ).await {
-                                Ok(Some(a)) => a,
-                                Ok(None) => continue,
-                                Err(code) => {
-                                    conn.close(code.into(), b"terminal access refused");
-                                    break;
-                                }
-                            };
-                            spawn_stream(sh.clone(), conn.clone(), open2, s2, r2, name, auto_accept, token, active.clone());
-                        }
-                    }
-                    Ok(Err(_)) => break,
-                    Err(_) => {
-                        if active.load(std::sync::atomic::Ordering::SeqCst) == 0 {
-                            conn.close(0u32.into(), b"idle");
-                            break;
-                        }
-                    }
+        if let Some(open2) = open2 {
+            // A pooled transport is not a grant. Re-read this host's
+            // saved permissions and lock policy for every new stream.
+            let (name, auto_accept, token, _) = match admit_inner(
+                &sh, device, &conn, &mut s2, &term::frame(term::WAITING, &[]),
+                Access::terminal(open2.what), false, open2.is_elevated(),
+            ).await {
+                Ok(Some(a)) => a,
+                Ok(None) => continue,
+                Err(code) => {
+                    conn.close(code.into(), b"terminal access refused");
+                    break;
                 }
-            }
+            };
+            spawn_stream(
+                sh.clone(), conn.clone(), open2, s2, r2, name, auto_accept, token, active.clone(), idle_notify.clone(),
+            );
         }
     }
     sh.changed();
@@ -1875,11 +1899,14 @@ async fn stuck_disconnect_is_generation_safe_and_pooled_streams_expire_after_lin
         _bar: Default::default(),
     };
     let active = Arc::new(AtomicUsize::new(0));
+    let idle_notify = Arc::new(tokio::sync::Notify::new());
     let stream = || {
         let mut st = node.sh.st.lock().unwrap();
         let token = start_hosting(&node.sh, &mut st, peer, "peer", Access::Command);
         active.fetch_add(1, Ordering::SeqCst);
-        HostingUseGuard { sh: node.sh.clone(), active: active.clone(), token, linger: true }
+        HostingUseGuard {
+            sh: node.sh.clone(), active: active.clone(), idle_notify: idle_notify.clone(), token, linger: true,
+        }
     };
     for lobby in [false, true] {
         node.sh.st.lock().unwrap().hosting = Some(slot());
@@ -2206,5 +2233,116 @@ async fn finish_ask_admission_notifies_clears_expired_slot_and_wakes_relays() ->
         .expect("AllowAlways should wake guests_wake when relays exist");
 
     std::fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn next_term_stream_reaps_idle_promptly_after_last_stream_drops() -> Result<()> {
+    use iroh::Endpoint;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const ALPN: &[u8] = b"rc-test-term-idle";
+    let server = Endpoint::builder(iroh::endpoint::presets::Minimal)
+        .relay_mode(iroh::RelayMode::Disabled)
+        .clear_ip_transports()
+        .bind_addr("127.0.0.1:0")?
+        .alpns(vec![ALPN.to_vec()])
+        .bind()
+        .await?;
+    let client = Endpoint::builder(iroh::endpoint::presets::Minimal)
+        .relay_mode(iroh::RelayMode::Disabled)
+        .clear_ip_transports()
+        .bind_addr("127.0.0.1:0")?
+        .bind()
+        .await?;
+
+    let server_addr = iroh::EndpointAddr::from_parts(
+        server.id(),
+        server.bound_sockets().into_iter().map(iroh::TransportAddr::Ip),
+    );
+    let (client_conn, server_conn) = tokio::join!(
+        client.connect(server_addr, ALPN),
+        async { server.accept().await.unwrap().await },
+    );
+    let (client_conn, server_conn) = (client_conn?, server_conn?);
+
+    let active = Arc::new(AtomicUsize::new(1));
+    let idle_notify = Arc::new(tokio::sync::Notify::new());
+    let idle_timeout = Duration::from_millis(60);
+
+    let wait_task = {
+        let server_conn = server_conn.clone();
+        let active = active.clone();
+        let idle_notify = idle_notify.clone();
+        tokio::spawn(async move {
+            next_term_stream(&server_conn, &active, &idle_notify, idle_timeout).await
+        })
+    };
+
+    // While a stream is active, the connection must stay open past idle_timeout.
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(server_conn.close_reason().is_none());
+    assert!(!wait_task.is_finished());
+
+    // Dropping the last active stream wakes next_term_stream and closes as "idle".
+    let t0 = Instant::now();
+    if active.fetch_sub(1, Ordering::SeqCst) == 1 {
+        idle_notify.notify_one();
+    }
+    let res = tokio::time::timeout(Duration::from_secs(2), wait_task)
+        .await
+        .expect("idle reap must not stall for 3600s")?;
+    assert!(res.is_none());
+    assert!(t0.elapsed() >= Duration::from_millis(40));
+    assert!(matches!(
+        server_conn.close_reason(),
+        Some(iroh::endpoint::ConnectionError::LocallyClosed)
+    ));
+    let client_close = tokio::time::timeout(Duration::from_secs(2), client_conn.closed())
+        .await
+        .expect("client should observe idle close");
+    assert!(matches!(
+        client_close,
+        iroh::endpoint::ConnectionError::ApplicationClosed(c)
+            if c.error_code.into_inner() == 0 && c.reason.as_ref() == b"idle"
+    ));
+
+    // Stored-permit path: notify fired before next_term_stream starts polling.
+    let (client_conn2, server_conn2) = {
+        let server_addr2 = iroh::EndpointAddr::from_parts(
+            server.id(),
+            server.bound_sockets().into_iter().map(iroh::TransportAddr::Ip),
+        );
+        let (c, s) = tokio::join!(
+            client.connect(server_addr2, ALPN),
+            async { server.accept().await.unwrap().await },
+        );
+        (c?, s?)
+    };
+    let active2 = AtomicUsize::new(1);
+    let idle_notify2 = tokio::sync::Notify::new();
+    if active2.fetch_sub(1, Ordering::SeqCst) == 1 {
+        idle_notify2.notify_one();
+    }
+    let res2 = tokio::time::timeout(
+        Duration::from_secs(2),
+        next_term_stream(&server_conn2, &active2, &idle_notify2, idle_timeout),
+    )
+    .await
+    .expect("stored permit path must reap promptly");
+    assert!(res2.is_none());
+    let client_close2 = tokio::time::timeout(Duration::from_secs(2), client_conn2.closed())
+        .await
+        .expect("client should observe idle close on stored-permit path");
+    assert!(matches!(
+        client_close2,
+        iroh::endpoint::ConnectionError::ApplicationClosed(c)
+            if c.error_code.into_inner() == 0 && c.reason.as_ref() == b"idle"
+    ));
+
+    drop((client_conn, client_conn2));
+    client.close().await;
+    server.close().await;
     Ok(())
 }
