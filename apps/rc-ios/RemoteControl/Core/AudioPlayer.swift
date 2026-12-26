@@ -18,6 +18,8 @@ final class AudioPlayer {
     private var acceptingPackets = false
     private var activeSessionToken: UInt64 = 0
     private var generation: UInt64 = 0
+    private var nextSinkId: Int64 = 1
+    private var sink: (token: UInt64, rate: UInt32, channels: UInt8, id: Int64)?
 
     // Audio queue only.
     private var activeSession = false
@@ -27,11 +29,6 @@ final class AudioPlayer {
     private var format: AVAudioFormat?
     private var reportedRate = 0
     private var didLogStartFailure = false
-    private var nextSinkId: Int64 = 1
-    private var openSinkId: Int64 = 0
-    private var openSinkToken: UInt64 = 0
-    private var openRate: UInt32 = 0
-    private var openChannels: UInt8 = 0
 
     init() {
         engine.attach(player)
@@ -69,6 +66,7 @@ final class AudioPlayer {
             forName: .AVAudioEngineConfigurationChange, object: targetEngine, queue: nil
         ) { [weak self] notification in
             guard let self else { return }
+            self.invalidatePackets()
             self.queue.async { [weak self] in
                 guard let self, notification.object as AnyObject? === self.engine else { return }
                 self.resetForConfigurationChange()
@@ -155,11 +153,24 @@ final class AudioPlayer {
             return
         }
         let epoch = generation
+        // Rust admits PCM before calling us. Register the budget here, on the audio worker,
+        // so even a burst waiting on the Swift queue keeps its original accounting.
+        let chargedSinkId: Int64?
+        if let sink, sink.token == sessionToken, sink.rate == sampleRate, sink.channels == channels {
+            chargedSinkId = sink.id
+        } else {
+            chargedSinkId = nil
+            let id = nextSinkId
+            nextSinkId += 1
+            RcBridge.shared.audioOpen(sessionToken: sessionToken, sinkId: id, sampleRate: Int(sampleRate), channels: ch)
+            sink = (sessionToken, sampleRate, channels, id)
+        }
         admissionLock.unlock()
 
         let copy = Array(samples)
         queue.async {
-            self.schedule(sampleRate: sampleRate, channels: ch, samples: copy, sessionToken: sessionToken, epoch: epoch)
+            self.schedule(sampleRate: sampleRate, channels: ch, samples: copy,
+                          sessionToken: sessionToken, epoch: epoch, chargedSinkId: chargedSinkId)
         }
     }
 
@@ -192,12 +203,11 @@ final class AudioPlayer {
     }
 
     private func closeAudioSink() {
-        guard openSinkId > 0 else { return }
-        RcBridge.shared.audioClose(sessionToken: openSinkToken, sinkId: openSinkId)
-        openSinkId = 0
-        openSinkToken = 0
-        openRate = 0
-        openChannels = 0
+        admissionLock.lock()
+        defer { admissionLock.unlock() }
+        guard let sink else { return }
+        RcBridge.shared.audioClose(sessionToken: sink.token, sinkId: sink.id)
+        self.sink = nil
     }
 
     private func stopOnQueue() {
@@ -215,12 +225,9 @@ final class AudioPlayer {
     }
 
     private func resetForConfigurationChange() {
-        // The engine has already stopped on a hardware format change. Do not wait for any
-        // old completion callbacks: their packets do not belong to the new graph.
-        guard !engine.isRunning else { return }
-        invalidatePackets()
         closeAudioSink()
         player.stop()
+        engine.stop()
         format = nil
         reportDeviceRate()
     }
@@ -299,22 +306,24 @@ final class AudioPlayer {
         log.error("Remote audio could not start: \(error.localizedDescription, privacy: .public)")
     }
 
-    private func schedule(sampleRate: UInt32, channels: Int, samples: [Int16], sessionToken: UInt64, epoch: UInt64) {
+    private func schedule(sampleRate: UInt32, channels: Int, samples: [Int16],
+                          sessionToken: UInt64, epoch: UInt64, chargedSinkId: Int64?) {
         let frames = samples.count / channels
         var scheduled = false
-        var activeSinkId: Int64 = 0
         defer {
-            if !scheduled && activeSinkId > 0 {
-                RcBridge.shared.audioConsumed(sessionToken: sessionToken, sinkId: activeSinkId, frames: frames)
+            if !scheduled, let chargedSinkId {
+                RcBridge.shared.audioConsumed(sessionToken: sessionToken, sinkId: chargedSinkId, frames: frames)
             }
         }
-        guard isCurrent(epoch), !interrupted else { return }
+        guard isCurrent(epoch) else { return }
         activateSessionIfNeeded()
-        guard activeSession else { return }
+        guard activeSession else {
+            closeAudioSink()
+            return
+        }
         let rateDouble = Double(sampleRate)
         if format?.sampleRate != rateDouble || format.map({ Int($0.channelCount) }) != channels {
             guard let f = AVAudioFormat(standardFormatWithSampleRate: rateDouble, channels: AVAudioChannelCount(channels)) else { return }
-            closeAudioSink()
             player.stop()
             engine.stop()
             engine.disconnectNodeOutput(player)
@@ -326,23 +335,12 @@ final class AudioPlayer {
             do {
                 try engine.start()
             } catch {
+                closeAudioSink()
                 logStartFailure(error)
                 return
             }
         }
         didLogStartFailure = false
-
-        if openSinkId == 0 || openSinkToken != sessionToken || openRate != sampleRate || openChannels != UInt8(channels) {
-            closeAudioSink()
-            let sinkId = nextSinkId
-            nextSinkId += 1
-            openSinkId = sinkId
-            openSinkToken = sessionToken
-            openRate = sampleRate
-            openChannels = UInt8(channels)
-            RcBridge.shared.audioOpen(sessionToken: sessionToken, sinkId: sinkId, sampleRate: Int(sampleRate), channels: channels)
-        }
-        activeSinkId = openSinkId
 
         guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frames)),
               let planes = buffer.floatChannelData else { return }
@@ -358,10 +356,10 @@ final class AudioPlayer {
         }
         guard isCurrent(epoch) else { return }
         scheduled = true
-        let reportedSinkId = activeSinkId
-        // Report actual rendered frames to Rust's media budget only after playback finishes.
         player.scheduleBuffer(buffer, at: nil, options: [], completionCallbackType: .dataRendered) { _ in
-            RcBridge.shared.audioConsumed(sessionToken: sessionToken, sinkId: reportedSinkId, frames: frames)
+            if let chargedSinkId {
+                RcBridge.shared.audioConsumed(sessionToken: sessionToken, sinkId: chargedSinkId, frames: frames)
+            }
         }
         if !player.isPlaying { player.play() }
     }

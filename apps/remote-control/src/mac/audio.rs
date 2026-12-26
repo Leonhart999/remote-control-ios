@@ -142,6 +142,7 @@ const SCOPE_OUTPUT: u32 = fcc(b"outp");
 const ELEMENT_MAIN: u32 = 0;
 const DEFAULT_OUTPUT_DEVICE: u32 = fcc(b"dOut");
 const NOMINAL_SAMPLE_RATE: u32 = fcc(b"nsrt");
+const BUFFER_FRAME_SIZE: u32 = fcc(b"fsiz");
 const VIRTUAL_MAIN_VOLUME: u32 = fcc(b"vmvc");
 const VOLUME_SCALAR: u32 = fcc(b"volm");
 const MUTE: u32 = fcc(b"mute");
@@ -173,11 +174,6 @@ fn default_output_device() -> Option<u32> {
 
 fn device_rate(dev: u32) -> Option<u32> {
     get(dev, NOMINAL_SAMPLE_RATE, SCOPE_GLOBAL, ELEMENT_MAIN, 0f64).map(|r| r.round() as u32).filter(|&r| r > 0)
-}
-
-fn default_render_rate() -> Option<(u32, u32)> {
-    let dev = default_output_device()?;
-    Some((dev, normalize_lossless_rate(device_rate(dev)?)))
 }
 
 fn effective_lossless_rate(host_rate: u32, viewer_max_rate: u32) -> u32 {
@@ -933,8 +929,9 @@ impl Ring {
     }
 
     // Called by the producer. The consumer can only make more room.
-    fn queued(&self) -> usize {
-        self.written.load(Ordering::Relaxed).wrapping_sub(self.read.load(Ordering::Acquire))
+    fn playback_position(&self) -> (usize, usize) {
+        let read = self.read.load(Ordering::Acquire);
+        (read, self.written.load(Ordering::Relaxed).wrapping_sub(read))
     }
 
     fn push(&self, samples: impl Iterator<Item = f32>, limit: usize) -> usize {
@@ -1007,7 +1004,8 @@ trait PlaybackOutput: Sized {
     fn ring(&self) -> &Ring;
     fn start(&mut self) -> Result<()>;
     fn stop(&mut self) -> Result<()>;
-    fn refresh_device_rate();
+    // Report the current device rate and return its callback fill floor in client frames.
+    fn refresh_device(client_rate: u32) -> usize;
 }
 
 impl PlaybackOutput for Output {
@@ -1065,8 +1063,12 @@ impl PlaybackOutput for Output {
 
     fn ring(&self) -> &Ring { &self.ring }
 
-    fn refresh_device_rate() {
-        if let Some((_, r)) = default_render_rate() { super::config::set_viewer_rate_hz(r); }
+    fn refresh_device(client_rate: u32) -> usize {
+        let Some(dev) = default_output_device() else { return 0 };
+        let Some(rate) = device_rate(dev) else { return 0 };
+        super::config::set_viewer_rate_hz(normalize_lossless_rate(rate));
+        get(dev, BUFFER_FRAME_SIZE, SCOPE_GLOBAL, ELEMENT_MAIN, 0u32)
+            .map_or(0, |frames| callback_fill_floor(frames, rate, client_rate))
     }
 
     fn start(&mut self) -> Result<()> {
@@ -1105,6 +1107,23 @@ impl Drop for Output {
     }
 }
 
+// One hardware callback plus one producer wake interval, all in client frames.
+fn callback_fill_floor(frames: u32, device_rate: u32, client_rate: u32) -> usize {
+    (u64::from(frames) * u64::from(client_rate)).div_ceil(u64::from(device_rate)) as usize
+        + client_rate as usize / 100
+}
+
+fn render_stalled(progress: &mut Option<(usize, Instant)>, read: usize, padding: usize, now: Instant) -> bool {
+    if padding == 0 {
+        *progress = None;
+    } else if let Some((cursor, since)) = *progress && cursor == read {
+        return now.duration_since(since) >= Duration::from_millis(750);
+    } else {
+        *progress = Some((read, now));
+    }
+    false
+}
+
 pub struct Player;
 
 impl Player {
@@ -1126,7 +1145,7 @@ impl Player {
         let mut pcm24_f32: Vec<f32> = Vec::new();
         let mut resampled_buf: Vec<f32> = Vec::new();
 
-        D::refresh_device_rate();
+        D::refresh_device(playout.active_rate());
         while !stop.load(Ordering::Acquire) && !rx.is_closed() {
             if reset.swap(false, Ordering::AcqRel) {
                 playout.reset();
@@ -1156,12 +1175,13 @@ impl Player {
                     continue;
                 }
             };
-            D::refresh_device_rate();
+            let mut callback_floor = D::refresh_device(active_rate);
             log!("audio playback: {active_rate} Hz, 2 ch (F32, default output)");
             super::config::set_active_rate_hz(active_rate);
             let fmt_rate = active_rate;
             let dev_ch = CHANNELS;
-            let buffer_frames = fmt_rate as usize / 5; // 200 ms
+            let buffer_frames = out.ring().slots.len() / dev_ch;
+            let mut render_progress = None;
             resampler.reset();
             pcm_queue.clear();
             // A rate-changing packet was already queued with its priming deadline.
@@ -1213,11 +1233,19 @@ impl Player {
                     }
                 }
 
-                let padding = out.ring().queued() / CHANNELS;
+                let (read, queued) = out.ring().playback_position();
+                let padding = queued / dev_ch;
                 let now = Instant::now();
+                // Queued audio survives to this iteration only after start() succeeded.
+                if render_stalled(&mut render_progress, read, padding, now) {
+                    log!("audio playback: output stopped consuming samples; reopening output");
+                    retry_device = true;
+                    break 'reopen;
+                }
                 playout.tick_and_prime(now);
                 let target_frames =
-                    ((fmt_rate as usize * (playout.target_ms() + OUTPUT_HEADROOM_MS) as usize) / 1000).min(buffer_frames);
+                    ((fmt_rate as usize * (playout.target_ms() + OUTPUT_HEADROOM_MS) as usize) / 1000)
+                        .max(callback_floor).min(buffer_frames);
 
                 if playout.is_primed() {
                     while (padding + (pcm_queue.len() / dev_ch)) < target_frames && pcm_queue.len() < max_queue_floats {
@@ -1279,7 +1307,7 @@ impl Player {
 
                 if last_dev_check.elapsed() >= Duration::from_secs(1) {
                     last_dev_check = Instant::now();
-                    D::refresh_device_rate();
+                    callback_floor = D::refresh_device(fmt_rate);
                 }
 
                 if !playout.has_pending() && pcm_queue.is_empty() && padding == 0 && frames_to_write == 0
@@ -1313,6 +1341,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn callback_fill_floor_uses_device_duration() {
+        assert_eq!(callback_fill_floor(2048, 48_000, 48_000), 2528);
+        assert_eq!(callback_fill_floor(4096, 44_100, 48_000), 4939);
+        assert_eq!(callback_fill_floor(4096, 96_000, 48_000), 2528);
+    }
+
+    #[test]
+    fn render_stall_requires_continuously_queued_audio_without_progress() {
+        let start = Instant::now();
+        let mut progress = None;
+        let mut stalled = |ms, read, padding| {
+            render_stalled(&mut progress, read, padding, start + Duration::from_millis(ms))
+        };
+        assert!(!stalled(0, 0, 0));
+        assert!(!stalled(1000, 0, 10));
+        assert!(!stalled(1749, 0, 10));
+        assert!(!stalled(1750, 2, 12)); // Consumption, even though a refill raised padding.
+        assert!(!stalled(2499, 2, 12));
+        assert!(stalled(2500, 2, 12));
+        assert!(!stalled(2510, 2, 0));
+        assert!(!stalled(4000, 2, 8));
+    }
+
+    #[test]
     fn audio_ring_full_empty_wrap_and_clear() {
         let ring = Ring::new(4);
         let mut dst = [1.0; 3];
@@ -1330,7 +1382,7 @@ mod tests {
         assert_eq!(dst, [4., 5., 6.]);
         ring.push([7., 8.].into_iter(), 2);
         ring.clear_stopped();
-        assert_eq!(ring.queued(), 0);
+        assert_eq!(ring.playback_position().1, 0);
         ring.push([9.].into_iter(), 1);
         ring.render(&mut dst);
         assert_eq!(dst, [9., 0., 0.]);
@@ -1406,7 +1458,7 @@ mod tests {
                 if self.running { IDLES.fetch_add(1, Ordering::SeqCst); }
                 Ok(())
             }
-            fn refresh_device_rate() {}
+            fn refresh_device(_: u32) -> usize { 0 }
         }
         impl Drop for Fake {
             fn drop(&mut self) { DROPS.fetch_add(1, Ordering::SeqCst); }

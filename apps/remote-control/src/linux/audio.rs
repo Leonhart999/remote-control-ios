@@ -396,9 +396,16 @@ impl DeviceStream {
                 "PulseAudio substituted an unverified monitor"
             );
         } else {
+            let attr = BufferAttr {
+                maxlength: u32::MAX,
+                tlength: fragment * 10,
+                minreq: fragment * 2,
+                // Keep the 10 ms prebuf: a single packet can start or resume playback.
+                ..attr
+            };
             dev.stream.set_write_callback(callback);
             dev.stream
-                .connect_playback(None, Some(&attr), FlagSet::ADJUST_LATENCY, None, None)?;
+                .connect_playback(None, Some(&attr), FlagSet::NOFLAGS, None, None)?;
             p.wait(|_| usable(&dev.stream))?;
         }
         Ok(dev)
@@ -671,24 +678,26 @@ impl Render {
     }
 
     // Keep any first audible frame decoded while the output device was idle.
-    fn render(&mut self, frames: usize, device_ms: u32, target: f32, now: Instant) -> &[u8] {
+    fn render(&mut self, writable: usize, buffered: usize, minreq: usize, target: f32, now: Instant) -> &[u8] {
         let rate = self.playout.active_rate();
         self.playout.tick_and_prime(now);
-        while self.playout.is_primed() && self.tail.len() < frames * 2 {
-            let queued_ms = (self.tail.len() as u64 * 500 / u64::from(rate)) as u32;
-            if !self.decode_frame(now, device_ms + queued_ms) { break; }
+        // Keep one negotiated request of headroom on top of the adaptive jitter target.
+        let target_frames = minreq + (u64::from(rate) * u64::from(self.playout.target_ms()) / 1000) as usize;
+        let frames = writable.min(target_frames.saturating_sub(buffered));
+        while self.tail.len() / 2 < frames {
+            let buffered_ms = ((buffered + self.tail.len() / 2) as u64 * 1000 / u64::from(rate)) as u32;
+            if !self.decode_frame(now, buffered_ms) { break; }
         }
-        let n = (frames * 2).min(self.tail.len());
-        if n < frames * 2 && self.playout.is_primed() {
-            self.playout.arm_underrun();
-        }
+        let n = frames.min(self.tail.len() / 2) * 2;
         self.samples.clear();
         self.samples.extend(self.tail.drain(..n));
-        self.samples.resize(frames * 2, 0.0);
         apply_gain_ramp(&mut self.samples, 2, rate, &mut self.gain, target);
         self.bytes.clear();
         self.bytes.extend(self.samples.iter().flat_map(|s| s.to_le_bytes()));
-        self.playout.check_idle(now, self.tail.is_empty(), n == 0);
+        if buffered == 0 && n == 0 && frames > 0 && self.playout.is_primed() {
+            self.playout.arm_underrun();
+        }
+        self.playout.check_idle(now, self.tail.is_empty(), buffered == 0 && n == 0);
         &self.bytes
     }
 }
@@ -729,7 +738,7 @@ impl Player {
     ) -> Result<()> {
         // PlayerSignal only supplies a platform wake handle on Windows. The
         // slow watchdog observes stop/reset even when the sink is suspended.
-        let mut p = Pulse::connect(Duration::from_millis(50))?;
+        let mut p = Pulse::connect(Duration::from_millis(10))?;
         let mut output: Option<(u32, DeviceStream)> = None;
         let mut last_sink = None;
         loop {
@@ -779,10 +788,18 @@ impl Player {
                     let n = dev.stream.writable_size().context("PulseAudio writable size")?;
                     if n >= 8 {
                         let attr = dev.stream.get_buffer_attr().context("PulseAudio playback buffer")?;
-                        let device_ms =
-                            (u64::from(attr.tlength.saturating_sub(n as u32)) * 1000 / (u64::from(rate) * 8)) as u32;
-                        let data = render.render(n / 8, device_ms, volume_gain(session.viewer_volume()), Instant::now());
-                        dev.stream.write_copy(data, 0, SeekMode::Relative)?;
+                        let data = render.render(
+                            n / 8,
+                            (attr.tlength as usize).saturating_sub(n) / 8,
+                            attr.minreq as usize / 8,
+                            volume_gain(session.viewer_volume()),
+                            Instant::now(),
+                        );
+                        // A short write leaves credit outstanding; no new callback is guaranteed.
+                        dev.ready.set(data.len() < n);
+                        if !data.is_empty() {
+                            dev.stream.write_copy(data, 0, SeekMode::Relative)?;
+                        }
                     }
                 }
             } else {
@@ -820,7 +837,7 @@ mod tests {
         let mut samples = Vec::new();
         for n in [120, 1321, 40] {
             samples.extend(
-                out.render(n, 0, 1.0, now + Duration::from_millis(100))
+                out.render(n, 0, n, 1.0, now + Duration::from_millis(100))
                     .chunks_exact(4)
                     .map(|b| f32::from_le_bytes(b.try_into().unwrap())),
             );
@@ -830,7 +847,32 @@ mod tests {
         assert!((samples[719 * 2] - 0.25).abs() < 0.001);
         assert_eq!(*samples.last().unwrap(), 0.5);
         out.reset();
-        assert!(out.render(32, 0, 1.0, now).iter().all(|&b| b == 0));
+        assert!(out.render(32, 0, 32, 1.0, now).is_empty());
+    }
+
+    #[test]
+    fn partial_writes_obey_credit_and_jitter_budget_without_padding() {
+        let mut r = Render::new().unwrap();
+        let start = Instant::now();
+        let now = start + Duration::from_millis(100);
+        for seq in 0..4 {
+            r.push(&pcm_packet(seq, 48_000), start);
+        }
+        let target_ms = r.playout.target_ms();
+        let minreq = 960;
+        let budget = target_ms as usize * 48 + minreq;
+        // The server has ample credit, but the local budget has only one frame left.
+        assert!(r.render(4800, budget, minreq, 1.0, now).is_empty());
+        assert_eq!(r.render(4800, budget - 1, minreq, 1.0, now).len(), 8);
+        assert_eq!(r.render(2, 0, minreq, 1.0, now).len(), 2 * 8);
+        assert_eq!(r.render(4800, 0, minreq, 1.0, now).len(), budget * 8);
+        assert_eq!(r.render(4800, 0, minreq, 1.0, now).len(), (4 * 480 - budget - 3) * 8);
+        assert!(r.render(4800, 1, minreq, 1.0, now).is_empty());
+        assert_eq!(r.playout.target_ms(), target_ms);
+        assert!(r.render(4800, 0, minreq, 1.0, now).is_empty());
+        r.push(&pcm_packet(4, 48_000), now);
+        assert!(r.playout.target_ms() > target_ms);
+        assert_eq!(r.render(4800, 0, minreq, 1.0, now).len(), 480 * 8);
     }
 
     #[test]
@@ -849,7 +891,7 @@ mod tests {
             if seq < 4 || (70..159).contains(&seq) { assert!(!open, "silent frame {seq}"); }
             if seq == 4 || seq == 159 { assert!(open, "audible frame {seq}"); }
             if open {
-                let data = r.render(480, 0, 1.0, t);
+                let data = r.render(480, 0, 960, 1.0, t);
                 if seq == 4 || seq == 159 { assert!(data.iter().any(|&b| b != 0)); }
             }
         }
@@ -877,9 +919,9 @@ mod tests {
             }
         }
         let t = now + Duration::from_millis(100);
-        let data = all.render(2 * FRAME_SAMPLES, 0, 1.0, t);
+        let data = all.render(2 * FRAME_SAMPLES, 0, 2 * FRAME_SAMPLES, 1.0, t);
         assert!(data.iter().any(|&b| b != 0));
-        assert_eq!(data, repaired.render(2 * FRAME_SAMPLES, 0, 1.0, t));
+        assert_eq!(data, repaired.render(2 * FRAME_SAMPLES, 0, 2 * FRAME_SAMPLES, 1.0, t));
     }
 
     #[test]

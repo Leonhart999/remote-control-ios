@@ -951,6 +951,28 @@ fn drain_rx(rx: &mut Receiver<Bytes>) -> bool {
     }
 }
 
+fn wait_ms_until(deadline: Instant, now: Instant) -> u32 {
+    deadline.saturating_duration_since(now).as_nanos().div_ceil(1_000_000) as u32
+}
+
+fn prestart_wait_ms(playout: &AudioPlayout, first_packet: Instant, now: Instant) -> u32 {
+    if playout.has_pending() && !playout.is_primed() {
+        wait_ms_until(first_packet + Duration::from_millis(playout.target_ms().into()), now)
+    } else {
+        INFINITE
+    }
+}
+
+fn wait_to_reopen(rx: &mut Receiver<Bytes>, signal: &super::PlayerSignal) -> Result<bool> {
+    let deadline = Instant::now() + Duration::from_millis(250);
+    while !signal.stop.load(Ordering::Acquire) && drain_rx(rx) {
+        let ms = wait_ms_until(deadline, Instant::now());
+        if ms == 0 { return Ok(true); }
+        wait(&[signal.wake.handle()], ms)?;
+    }
+    Ok(false)
+}
+
 /// Keeps at most ~2 ms of buffered audio and fades it linearly to 0.0 so codec
 /// switches do not click or pop.
 fn fade_out_tail(pcm_queue: &mut VecDeque<f32>, rate: u32, ch: usize) {
@@ -988,8 +1010,18 @@ impl Player {
     }
 
     pub fn run_for(session: Arc<super::config::AudioSession>, mut rx: Receiver<Bytes>, signal: Arc<super::PlayerSignal>) {
-        if let Err(e) = Self::run_inner(&session, &mut rx, &signal) {
-            log!("audio playback ended: {e:#}");
+        let mut reported = false;
+        while !signal.stop.load(Ordering::Acquire) && !rx.is_closed() {
+            let Err(e) = Self::run_inner(&session, &mut rx, &signal) else { break };
+            if !reported {
+                log!("audio playback: {e:#}; retrying output");
+                reported = true;
+            }
+            match wait_to_reopen(&mut rx, &signal) {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(e) => { log!("audio playback wait failed: {e:#}"); break; }
+            }
         }
     }
 
@@ -1020,21 +1052,8 @@ impl Player {
             }
 
             let audio_evt = Event::new()?;
-            let Ok((dev, cur_id)) = default_render_device(&enumerator) else {
-                if !drain_rx(rx) {
-                    return Ok(());
-                }
-                wait(&control_events, 500)?;
-                continue;
-            };
-
-            let Ok(audio_client) = (unsafe { dev.Activate::<IAudioClient>(CLSCTX_ALL, None) }) else {
-                if !drain_rx(rx) {
-                    return Ok(());
-                }
-                wait(&control_events, 500)?;
-                continue;
-            };
+            let (dev, cur_id) = default_render_device(&enumerator)?;
+            let mut audio_client: IAudioClient = unsafe { dev.Activate(CLSCTX_ALL, None) }?;
 
             let native_rate = if let Ok(mix_ptr) = unsafe { audio_client.GetMixFormat() } {
                 let rate = unsafe { (*mix_ptr).nSamplesPerSec };
@@ -1053,26 +1072,16 @@ impl Player {
                 log!("audio playback: {} Hz, 2 ch (F32, Windows SRC/upmix)", active_rate);
                 PcmFormat { rate: active_rate, channels: 2, sample: SampleFmt::F32 }
             } else {
-                let Ok(mix_ptr) = (unsafe { audio_client.GetMixFormat() }) else {
-                    if !drain_rx(rx) {
-                        return Ok(());
-                    }
-                    wait(&control_events, 500)?;
-                    continue;
-                };
+                // A failed Initialize cannot be retried on the same client.
+                audio_client = unsafe { dev.Activate(CLSCTX_ALL, None) }?;
+                let mix_ptr = unsafe { audio_client.GetMixFormat() }?;
                 let fmt_res = parse_mix_format(mix_ptr);
                 let init_res = fmt_res.and_then(|(fmt, _)| {
                     unsafe { audio_client.Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, 1_000_000, 0, mix_ptr, None) }?;
                     Ok(fmt)
                 });
                 unsafe { CoTaskMemFree(Some(mix_ptr as *const _)) };
-                let Ok(fmt) = init_res else {
-                    if !drain_rx(rx) {
-                        return Ok(());
-                    }
-                    wait(&control_events, 500)?;
-                    continue;
-                };
+                let fmt = init_res?;
                 log!("audio playback: {} Hz, {} ch ({:?}, native mix fallback)", fmt.rate, fmt.channels, fmt.sample);
                 fmt
             };
@@ -1085,18 +1094,15 @@ impl Player {
             session.set_active_rate_hz(active_rate);
             let buffer_frames = unsafe { audio_client.GetBufferSize() }?;
             let render_client: IAudioRenderClient = unsafe { audio_client.GetService() }?;
-            let mut stream_running = if session.playback_enabled() {
-                unsafe { audio_client.Start() }?;
-                true
-            } else {
-                false
-            };
+            let mut stream_running = false;
 
             resampler.reset();
             pcm_queue.clear();
-            playout.on_device_reopened();
+            // Keep the priming clock of a packet retained across a rate-change reopen.
+            if !playout.has_pending() { playout.on_device_reopened(); }
+            let mut first_packet = playout.last_rx_at().unwrap_or_else(Instant::now);
             let mut device_changed = false;
-            let mut cur_gain = if stream_running {
+            let mut cur_gain = if session.playback_enabled() {
                 volume_gain(session.viewer_volume())
             } else {
                 0.0
@@ -1128,8 +1134,7 @@ impl Player {
                         }
                     }
                     if stream_running {
-                        let _ = unsafe { audio_client.Stop() };
-                        let _ = unsafe { audio_client.Reset() };
+                        unsafe { audio_client.Stop()?; audio_client.Reset()?; }
                         stream_running = false;
                     }
                     cur_gain = 0.0;
@@ -1138,16 +1143,6 @@ impl Player {
                     resampler.reset();
                     device_changed = wait(&control_events, INFINITE)? == Some(0);
                     continue 'reopen;
-                }
-
-                if !stream_running {
-                    if let Err(e) = unsafe { audio_client.Start() } {
-                        if e.code() == AUDCLNT_E_DEVICE_INVALIDATED {
-                            break 'reopen;
-                        }
-                        return Err(e.into());
-                    }
-                    stream_running = true;
                 }
 
                 loop {
@@ -1161,7 +1156,12 @@ impl Player {
                             }
                             let now = Instant::now();
                             for pkt in pkts {
-                                match playout.push_packet(pkt, now, pcm_queue.is_empty()) {
+                                let had_pending = playout.has_pending();
+                                let event = playout.push_packet(pkt, now, pcm_queue.is_empty());
+                                if !stream_running && (!had_pending || !matches!(event, PushEvent::None)) {
+                                    first_packet = now;
+                                }
+                                match event {
                                     PushEvent::None | PushEvent::StaleReset | PushEvent::ChannelChanged(_) => {}
                                     PushEvent::RateChanged(_) => {
                                         pcm_queue.clear();
@@ -1181,20 +1181,13 @@ impl Player {
                         }
                         Poll::Pending => break,
                         Poll::Ready(None) => {
-                            let _ = unsafe { audio_client.Stop() };
+                            if stream_running { let _ = unsafe { audio_client.Stop() }; }
                             return Ok(());
                         }
                     }
                 }
 
-                let padding = match unsafe { audio_client.GetCurrentPadding() } {
-                    Ok(p) => p,
-                    Err(e) if e.code() == AUDCLNT_E_DEVICE_INVALIDATED => break 'reopen,
-                    Err(e) => {
-                        let _ = unsafe { audio_client.Stop() };
-                        return Err(e.into());
-                    }
-                };
+                let padding = unsafe { audio_client.GetCurrentPadding() }?;
 
                 let now = Instant::now();
                 let enabled = session.playback_enabled();
@@ -1267,14 +1260,7 @@ impl Player {
                 let frames_to_write = avail.min(queued_frames);
 
                 if frames_to_write > 0 {
-                    let buf_ptr = match unsafe { render_client.GetBuffer(frames_to_write as u32) } {
-                        Ok(p) => p,
-                        Err(e) if e.code() == AUDCLNT_E_DEVICE_INVALIDATED => break 'reopen,
-                        Err(e) => {
-                            let _ = unsafe { audio_client.Stop() };
-                            return Err(e.into());
-                        }
-                    };
+                    let buf_ptr = unsafe { render_client.GetBuffer(frames_to_write as u32) }?;
                     let n_floats = frames_to_write * dev_ch;
                     let target_gain = volume_gain(session.viewer_volume());
                     let (s1, s2) = pcm_queue.as_slices();
@@ -1329,18 +1315,20 @@ impl Player {
                         }
                     }
                     pcm_queue.drain(..n_floats);
-                    if let Err(e) = unsafe { render_client.ReleaseBuffer(frames_to_write as u32, 0) } {
-                        if e.code() == AUDCLNT_E_DEVICE_INVALIDATED {
-                            break 'reopen;
-                        }
-                        let _ = unsafe { audio_client.Stop() };
-                        return Err(e.into());
+                    unsafe { render_client.ReleaseBuffer(frames_to_write as u32, 0) }?;
+                    if !stream_running {
+                        unsafe { audio_client.Start() }?;
+                        stream_running = true;
                     }
                 } else if enabled && playout.is_primed() && padding == 0 && pcm_queue.is_empty() {
                     playout.arm_underrun();
                 }
 
-                device_changed = wait(&events, INFINITE)? == Some(0);
+                device_changed = if stream_running {
+                    wait(&events, INFINITE)?
+                } else {
+                    wait(&control_events, prestart_wait_ms(&playout, first_packet, Instant::now()))?
+                } == Some(0);
             }
 
             if stream_running {
@@ -1392,6 +1380,44 @@ mod tests {
         signal.request_stop();
         assert_eq!(wait(&handles, 0).unwrap(), Some(0));
         assert!(signal.stop.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn prestart_wait_uses_the_first_packet_deadline_without_a_render_event() {
+        let mut playout = AudioPlayout::new(false).unwrap();
+        let first = Instant::now();
+        assert_eq!(prestart_wait_ms(&playout, first, first), INFINITE);
+        let pkt = rc_audio::PlayoutPacket {
+            codec: CODEC_PCM24, seq: 7, ch: 2, rate: 44_100,
+            payload: Bytes::from_static(&[0; 6]), is_redundant: false,
+        };
+        assert!(matches!(playout.push_packet(pkt.clone(), first, true), PushEvent::RateChanged(44_100)));
+        let deadline = first + Duration::from_millis(playout.target_ms().into());
+        let early = deadline - Duration::from_micros(100);
+        playout.push_packet(pkt, early, true); // duplicate does not move the first-packet deadline
+        playout.tick_and_prime(early);
+        assert_eq!(prestart_wait_ms(&playout, first, early), 1);
+        assert_eq!(prestart_wait_ms(&playout, first, deadline), 0);
+        playout.tick_and_prime(deadline);
+        assert!(matches!(playout.next_frame(deadline, 0), Some(DecodedFrame::Pcm24 { .. })));
+        assert_eq!(prestart_wait_ms(&playout, first, deadline), INFINITE);
+    }
+
+    #[test]
+    fn reopen_backoff_drains_data_and_exits_on_stop_or_disconnect() {
+        let signal = super::super::PlayerSignal::new().unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        tx.try_send(Bytes::from_static(b"stale")).unwrap();
+        signal.wake.signal(); // a prior data/control wake must not skip the backoff
+        let began = Instant::now();
+        assert!(wait_to_reopen(&mut rx, &signal).unwrap());
+        assert!(began.elapsed() >= Duration::from_millis(250));
+        assert!(rx.is_empty());
+        drop(tx);
+        assert!(!wait_to_reopen(&mut rx, &signal).unwrap());
+        let (_tx, mut open) = tokio::sync::mpsc::channel(4);
+        signal.request_stop();
+        assert!(!wait_to_reopen(&mut open, &signal).unwrap());
     }
 
     #[test]

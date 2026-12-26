@@ -550,7 +550,9 @@ class RcViewModel : ViewModel(), NativeCallback {
         }
     }
 
-    private val audioPlayer = AudioPlayer()
+    private val audioPlayer = AudioPlayer {
+        viewModelScope.launch(lifecycleDispatcher) { refreshAudioDeviceRate() }
+    }
     private val sessionGen = AtomicLong(0L)
     // The native IME emits chord text synchronously on the submitting editor's thread.
     internal var activeKeyboard: com.rc.android.ui.KeyboardBinding? = null
@@ -1112,10 +1114,7 @@ class RcViewModel : ViewModel(), NativeCallback {
             RcNative.setEasyTier(if (enabled) saved!!.first else "")
             _ui.update { it.copy(easyTier = it.easyTier.copy(installed = installed, enabled = enabled, room = saved?.second)) }
             RcNative.setSelfForm(selfForm)
-            val nativeRate = runCatching {
-                AudioTrack.getNativeOutputSampleRate(AudioManager.STREAM_MUSIC)
-            }.getOrDefault(48_000).takeIf { it > 0 } ?: 48_000
-            RcNative.setAudioDeviceRate(nativeRate)
+            refreshAudioDeviceRate()
             // Only the fingerprint predates nativeInit. Never publish a pre-init snapshot.
             lastNetworkKey = initialKey
             refreshNetwork(appCtx, force = true)
@@ -3448,11 +3447,18 @@ class RcViewModel : ViewModel(), NativeCallback {
         }
     }
 
+    private fun refreshAudioDeviceRate() {
+        val nativeRate = runCatching {
+            AudioTrack.getNativeOutputSampleRate(AudioManager.STREAM_MUSIC)
+        }.getOrDefault(48_000).takeIf { it > 0 } ?: 48_000
+        RcNative.setAudioDeviceRate(nativeRate)
+    }
+
     override fun onAudioPcm(sessionToken: Long, sampleRate: Int, channels: Int, pcm16: ByteBuffer) {
         val gen = audioPlayer.currentGeneration()
         if (sessionGen.get() != sessionToken) return
         val st = _ui.value
-        audioPlayer.writePcm(sessionToken, sampleRate, channels, pcm16, gen,
+        audioPlayer.writePcm(sampleRate, channels, pcm16, gen,
             audible = appInForeground && st.sessionPhase == SessionPhase.Connected &&
                 st.audio.enabled && st.audio.volume > 0)
     }
