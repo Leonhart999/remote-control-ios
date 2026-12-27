@@ -4,13 +4,12 @@
   <img src="apps/remote-control/assets/icon.svg" width="84" alt="Remote Control" />
   <h1>Remote Control</h1>
   <p>
-    <img src="https://img.shields.io/badge/Windows-10%2F11-0078D4?style=flat&labelColor=1e293b&logo=data:image/svg%2Bxml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0id2hpdGUiPjxwYXRoIGQ9Ik0yIDMuNWg5LjJ2OC4ySDJWMy41em0xMC44IDBIMjJ2OC4yaC05LjJWMy41ek0yIDEyLjhoOS4yVjIxSDJ2LTguMnptMTAuOCAwSDIyVjIxaC05LjJ2LTguMnoiLz48L3N2Zz4%3D" alt="Windows 10/11" />
-    <img src="https://img.shields.io/badge/macOS-13%2B-475569?style=flat&labelColor=1e293b&logo=apple&logoColor=white" alt="macOS 13+" />
-    <img src="https://img.shields.io/badge/Linux-X11%20%2F%20Wayland-D97706?style=flat&labelColor=1e293b&logo=linux&logoColor=white" alt="Linux" />
-    <img src="https://img.shields.io/badge/Android-10%2B-16A34A?style=flat&labelColor=1e293b&logo=android&logoColor=white" alt="Android 10+" />
-    <img src="https://img.shields.io/badge/iOS-16%2B-0284C7?style=flat&labelColor=1e293b&logo=apple&logoColor=white" alt="iOS 16+" />
-    <img src="https://img.shields.io/badge/HarmonyOS-NEXT%205.0%2B-0A59F7?style=flat&labelColor=1e293b&logo=harmonyos&logoColor=white" alt="HarmonyOS NEXT 5.0+" />
-    <a href="LICENSE"><img src="https://img.shields.io/badge/License-AGPL--3.0-64748b?style=flat&labelColor=1e293b" alt="License" /></a>
+    <img src="https://img.shields.io/badge/Windows-10%2F11-00A4EF?style=flat&labelColor=2d333b&logo=data:image/svg%2Bxml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0iIzAwQTRFRiI%2BPHBhdGggZD0iTTIgMy41aDkuMnY4LjJIMlYzLjV6bTEwLjggMEgyMnY4LjJoLTkuMlYzLjV6TTIgMTIuOGg5LjJWMjFIMnYtOC4yem0xMC44IDBIMjJWMjFoLTkuMnYtOC4yeiIvPjwvc3ZnPg%3D%3D" alt="Windows 10/11" />
+    <img src="https://img.shields.io/badge/macOS-13%2B-6e6e73?style=flat&labelColor=2d333b&logo=apple&logoColor=white" alt="macOS 13+" />
+    <img src="https://img.shields.io/badge/Linux-X11%20%2F%20Wayland-F97316?style=flat&labelColor=2d333b&logo=linux&logoColor=white" alt="Linux" />
+    <img src="https://img.shields.io/badge/Android-10%2B-3DDC84?style=flat&labelColor=2d333b&logo=android&logoColor=3DDC84" alt="Android 10+" />
+    <img src="https://img.shields.io/badge/iOS-16%2B-6e6e73?style=flat&labelColor=2d333b&logo=apple&logoColor=white" alt="iOS 16+" />
+    <img src="https://img.shields.io/badge/HarmonyOS-NEXT%205.0%2B-0A59F7?style=flat&labelColor=2d333b&logo=harmonyos&logoColor=4C8DFF" alt="HarmonyOS NEXT 5.0+" />
   </p>
   <p><strong>Open-source, account-free cross-platform remote desktop, terminal &amp; AI Agent control tool</strong></p>
   <p>Rust &amp; iroh · Windows / macOS / Linux Cross-Control · 4K / 144 fps / 4:4:4 · Two-Way File Transfer<br />Virtual &amp; Privacy Display · Xbox Gamepad &amp; Virtual KBM · Built-in EasyTier &amp; Self-Hosted Relay</p>
