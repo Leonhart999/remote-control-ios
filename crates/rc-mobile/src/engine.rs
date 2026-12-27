@@ -1526,6 +1526,11 @@ impl Engine {
                 let mut clip = self.inner.clipboard.lock().unwrap();
                 clip.session_token = session_token;
                 clip.history.reset();
+                // Older hosts reject unknown tag 21 (`SetClipboardSync`) and default to sync on;
+                // only send on initial connect when the user has disabled sync.
+                if !clip.sync_enabled {
+                    sess.send(Msg::SetClipboardSync { enabled: false });
+                }
             }
             *slot = Some(sess);
         }
@@ -2042,10 +2047,14 @@ impl Engine {
     }
 
     pub fn set_clipboard_sync_enabled(&self, enabled: bool) {
+        let session = self.inner.session.lock().unwrap();
         let mut clip = self.inner.clipboard.lock().unwrap();
         if clip.sync_enabled != enabled {
             clip.sync_enabled = enabled;
             clip.history.reset();
+            if let Some(s) = session.as_ref() {
+                s.send(Msg::SetClipboardSync { enabled });
+            }
         }
     }
 

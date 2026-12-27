@@ -501,6 +501,7 @@ struct Access {
 /// shrink during this connection; a later upgrade needs a fresh consent flow.
 #[derive(Clone)]
 pub struct InputGate {
+    clip_sync: Arc<AtomicBool>,
     files: Arc<std::sync::Mutex<FileEpoch>>,
     control: Arc<AtomicBool>,
     response: mpsc::Sender<Msg>,
@@ -511,6 +512,7 @@ impl InputGate {
     pub fn new(control: bool, response: mpsc::Sender<Msg>) -> Self {
         Self {
             files: Arc::default(),
+            clip_sync: Arc::new(AtomicBool::new(true)),
             control: Arc::new(AtomicBool::new(control)),
             response,
         }
@@ -518,6 +520,10 @@ impl InputGate {
 
     fn enabled(&self) -> bool {
         self.control.load(Ordering::Acquire)
+    }
+
+    fn clipboard_enabled(&self) -> bool {
+        self.enabled() && self.clip_sync.load(Ordering::Acquire)
     }
 
     #[cfg(any(feature = "wayland-host", test))]
@@ -876,6 +882,7 @@ async fn stream(
     let ready = Arc::new(AtomicBool::new(false));
     let gate = InputGate {
         files: lease.files.clone(),
+        clip_sync: Arc::new(AtomicBool::new(true)),
         control: Arc::new(AtomicBool::new(access.control)),
         response: response.clone(),
     };
@@ -919,11 +926,11 @@ async fn stream(
         key_path,
     };
     let files = (access.control && access.clipboard && matches!(access.display, Display::X11)).then(|| {
-        let (conn, away, ready, stopped, control) = (conn.clone(), channels.away.clone(),
-            ready.clone(), lease.stopped.clone(), gate.control.clone());
+        let (conn, away, ready, stopped, gate) = (conn.clone(), channels.away.clone(),
+            ready.clone(), lease.stopped.clone(), gate.clone());
         FileAccess {
             active: Arc::new(move || conn.close_reason().is_none() && !away.load(Ordering::Acquire)
-                && ready.load(Ordering::Acquire) && !stopped.load(Ordering::Acquire) && control.load(Ordering::Acquire)),
+                && ready.load(Ordering::Acquire) && !stopped.load(Ordering::Acquire) && gate.clipboard_enabled()),
             output: lease.output.clone(),
             epoch: lease.files.clone(),
         }
@@ -1319,6 +1326,14 @@ async fn handle(
                 ..cfg
             });
         }
+        Msg::SetClipboardSync { enabled } => {
+            if ch.gate.clip_sync.swap(enabled, Ordering::AcqRel) && !enabled {
+                ch.gate.files.lock().unwrap().revoke();
+                ch.clips.send_modify(|d| {
+                    if let Some(d) = d { d.allowed = false; }
+                });
+            }
+        }
         Msg::ClipOffer {
             seq,
             seen,
@@ -1331,7 +1346,10 @@ async fn handle(
                 return Ok(());
             }
             let files_allowed = matches!(access.display, Display::X11) && access.control;
-            let reason = if !active || !access.clipboard {
+            let enabled = ch.gate.clip_sync.load(Ordering::Acquire);
+            let reason = if !enabled {
+                None // An off preference is not a rejected permission request.
+            } else if !active || !access.clipboard {
                 Some("Clipboard is paused or not authorized.")
             } else if seq == 0 {
                 Some("Invalid clipboard sequence.")
@@ -1347,7 +1365,7 @@ async fn handle(
                 })
             };
             ch.clips.send_replace(Some(share::Decision {
-                offer, allowed: reason.is_none(), generation,
+                offer, allowed: enabled && reason.is_none(), generation,
                 file_gen: ch.gate.files.lock().unwrap().generation,
             }));
             if let Some(reason) = reason {
@@ -1815,6 +1833,33 @@ mod tests {
         )
         .await?;
         assert!(rx.try_recv().is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn clipboard_off_retires_offers_without_revoking_input_or_reporting_errors() -> Result<()> {
+        let (_host, _peer, local, _remote) = test_pair(Default::default(), Default::default()).await?;
+        let (mut ch, _rx) = test_channels();
+        let (response, mut errors) = mpsc::channel(4);
+        ch.gate = InputGate::new(true, response);
+        let tx = VideoTx::start(local, 60, 20e6, ch.key.clone(), ch.output.clone());
+        let access = Access { display: Display::X11, control: true, clipboard: true,
+            #[cfg(feature = "wayland-host")] portal_lease: None };
+        let mut pending = None;
+        let offer = |seq| Msg::ClipOffer { seq, seen: 0, format: rc_viewer::clipboard::FORMAT_TEXT, bytes: 1 };
+        handle(offer(1), &access, &ch, &tx, &mut pending).await?;
+        assert!(ch.clips.borrow().unwrap().allowed);
+        handle(Msg::SetClipboardSync { enabled: false }, &access, &ch, &tx, &mut pending).await?;
+        assert!(ch.gate.enabled() && !ch.gate.clipboard_enabled());
+        assert!(!ch.clips.borrow().unwrap().allowed);
+        handle(offer(2), &access, &ch, &tx, &mut pending).await?;
+        assert_eq!(ch.clips.borrow().unwrap().offer.0, 2);
+        assert!(!ch.clips.borrow().unwrap().allowed && errors.try_recv().is_err());
+        handle(Msg::SetClipboardSync { enabled: true }, &access, &ch, &tx, &mut pending).await?;
+        handle(offer(2), &access, &ch, &tx, &mut pending).await?;
+        assert!(!ch.clips.borrow().unwrap().allowed);
+        handle(offer(3), &access, &ch, &tx, &mut pending).await?;
+        assert!(ch.clips.borrow().unwrap().allowed);
         Ok(())
     }
 

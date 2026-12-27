@@ -789,7 +789,7 @@ export interface QualityPrefsInit {
 export class QualityPrefs {
   /** 0 = 自动适配屏幕, 1 = 原生(显示器原分辨率), 1440 / 1080 / 720 = 限制短边 */
   readonly resPreset: number;
-  /** 0 = 自动, 30 / 60 / 90 / 120 / 144 */
+  /** 0 = 自动, 15 / 30 / 60 / 90 / 120 / 144 */
   readonly fpsPreset: number;
   /** 码率上限：0 = 自动, 2 / 5 / 10 / 20 / 40 / 80 Mbps */
   readonly mbpsPreset: number;

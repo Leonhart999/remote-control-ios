@@ -209,6 +209,7 @@ pub(super) enum ActionIconKind {
     Privacy,
     GameMouse,
     ScrollArrows,
+    Clipboard,
     Chevron,
     Checkmark,
     Terminal,
@@ -1021,6 +1022,10 @@ pub(super) fn paint_action_icon(c: &Canvas, px: &dyn Fn(i32) -> i32, cx: i32, cy
             poly(&[(2.3, 4.7), (4.5, 2.5), (6.7, 4.7)]);
             seg((9.5, 2.5), (9.5, 11.5));
             poly(&[(7.3, 9.3), (9.5, 11.5), (11.7, 9.3)]);
+        }
+        ActionIconKind::Clipboard => {
+            poly(&[(4.6, 3.0), (2.4, 3.0), (2.4, 12.5), (11.6, 12.5), (11.6, 3.0), (9.4, 3.0)]);
+            rrect(4.6, 1.4, 9.4, 4.4, 0.9);
         }
         ActionIconKind::Chevron => {
             poly(&[(5.3, 3.3), (8.9, 7.0), (5.3, 10.7)]);

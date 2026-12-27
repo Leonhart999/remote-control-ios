@@ -1056,6 +1056,18 @@ pub(super) fn more_menu_items(look: &Look, detached: bool) -> Vec<CascadeItem> {
         disabled: !look.input,
         action: CascadeAction::Mon(MonAction::ToggleInvertScroll),
     });
+    if !detached && look.input {
+        items.push(CascadeItem::Row {
+            id: "more_clipboard_sync".into(),
+            label: tr("剪贴板同步", "Clipboard sync").into(),
+            subtitle: None,
+            hint: None,
+            icon: Some(ActionIconKind::Clipboard),
+            checked: look.clipboard_sync,
+            disabled: false,
+            action: CascadeAction::Mon(MonAction::ToggleClipboardSync),
+        });
+    }
 
     items.push(CascadeItem::Separator);
     items.push(CascadeItem::Row {
@@ -1125,6 +1137,7 @@ fn is_checkable_action(action: &CascadeAction) -> bool {
                     | MonAction::ToggleLockOnDisconnect
                     | MonAction::ToggleSwapCtrlCmd
                     | MonAction::ToggleInvertScroll
+                    | MonAction::ToggleClipboardSync
             )
     )
 }

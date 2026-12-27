@@ -3059,6 +3059,9 @@ async fn control_loop(
                     }
                 });
             }
+            Msg::SetClipboardSync { enabled } => {
+                if let Some(c) = clip { c.set_enabled(enabled); }
+            }
             Msg::ClipOffer { seq, .. } => {
                 if let Some(c) = clip {
                     c.on_offer(seq);

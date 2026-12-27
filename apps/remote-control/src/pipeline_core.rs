@@ -744,6 +744,17 @@ mod tests {
     }
 
     #[test]
+    fn manual_15_fps_survives_host_caps_and_size_steps() {
+        let q = Quality { fps: 15, auto_fps: false, fit_w: 2560, fit_h: 1440, ..Default::default() };
+        let cfg = PipeConfig { max_fps: 120, max_bps: None, max_width: 0, enc: Default::default(), hevc: false, viewer444: false };
+        let fps = stream_fps(&q, &cfg, 60);
+        assert_eq!(fps, 15);
+        assert_eq!(cap_software_stream(2560, 1440, fps), ((1920, 1080), 15));
+        assert_eq!(AutoSize::steps(q, (2560, 1440), fps),
+            vec![((2560, 1440), 15), ((1920, 1080), 15), ((1280, 720), 15)]);
+    }
+
+    #[test]
     fn a_slow_link_streams_a_smaller_picture() {
         let q = Quality { fit_w: 2560, fit_h: 1440, short: 0, fps: 60, kbps: 0, yuv444: false, auto_fps: true };
         let full = picture_size(2880, 1920, &q, 0);
@@ -1319,7 +1330,7 @@ mod tests {
 
     #[test]
     fn pacing_keeps_to_the_frame_rate() {
-        for (fps, hz) in [(120, 180), (60, 120), (30, 60), (90, 144), (120, 120), (144, 120)] {
+        for (fps, hz) in [(15, 60), (15, 120), (120, 180), (60, 120), (30, 60), (90, 144), (120, 120), (144, 120)] {
             let want = fps.min(hz) as f64;
             let got = sent_per_second(fps, hz);
             assert!((got - want).abs() <= 1.0, "{fps} fps from a {hz} Hz display: {got} a second");

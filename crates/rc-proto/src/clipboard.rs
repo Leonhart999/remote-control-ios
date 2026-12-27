@@ -58,6 +58,17 @@ impl ClipOrder {
         self.remote = self.remote.max(seq);
     }
 
+    /// Permanently skip a copy received while clipboard sync is off.
+    pub fn skip_remote(&mut self, seq: u32) {
+        self.heard(seq);
+        self.applied = self.applied.max(seq);
+    }
+
+    /// Retire the latest announced copy when clipboard sync is turned off.
+    pub fn skip_current_remote(&mut self) {
+        self.applied = self.applied.max(self.remote);
+    }
+
     /// Whether remote copy `seq` can still win (if false, stop receiving it early).
     pub fn wanted(&self, seq: u32) -> bool {
         seq >= self.remote && seq > self.applied && self.local_seen < seq
@@ -71,5 +82,26 @@ impl ClipOrder {
             self.applied = seq;
         }
         ok
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disabled_copies_stay_retired_without_losing_causal_order() {
+        let mut order = ClipOrder::new(false);
+        order.heard(2);
+        assert!(order.wanted(2));
+        order.skip_current_remote();
+        assert!(!order.apply(2, 0));
+
+        order.skip_remote(4);
+        order.skip_remote(3);
+        assert!(!order.wanted(4));
+        assert!(!order.apply(4, 0));
+        assert_eq!(order.local_copy(), (1, 4));
+        assert!(order.apply(5, 1));
     }
 }

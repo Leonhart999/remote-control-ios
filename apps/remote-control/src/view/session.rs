@@ -445,7 +445,7 @@ pub(super) fn run_connected(
                 let playing = signal.clone();
                 audio = Some((signal, rt.spawn_blocking(crate::session_log::worker(move ||
                     crate::audio::wasapi::Player::run_with_reset(rx, playing)))));
-                clipboard = crate::clipsync::ViewerClipboard::start(rt.handle().clone())
+                clipboard = crate::clipsync::ViewerClipboard::start(rt.handle().clone(), crate::quality::clipboard_sync_flag())
                     .map_err(|e| log!("clipboard sharing off: {e:#}")).ok();
             }
             sh.hint.store(crate::proto::HINT_NONE, Ordering::SeqCst);
@@ -515,6 +515,9 @@ pub(super) fn run_connected(
                     *sh.last_heard.lock().unwrap() = Instant::now();
                     let _ = writer_tx.send(Some((send, lock_keys, conn_ctrl_rx)));
                     dpi.lock().unwrap().connected(&sh.ctrl, sh.hint.load(Ordering::Acquire));
+                    if primary && !a.view_only && !crate::quality::clipboard_sync() {
+                        let _ = sh.ctrl.send(Msg::SetClipboardSync { enabled: false });
+                    }
                     if window::privacy_allowed() && !window::detached() {
                         let _ = sh.ctrl.send(Msg::SetLockOnDisconnect {
                             on: crate::quality::lock_on_disconnect(),
@@ -1064,6 +1067,9 @@ pub(super) fn run_connected(
                 *sh.active_conn.lock().unwrap() = new_conn.clone();
                 let _ = writer_tx.send(Some((new_send, lock_keys, conn_ctrl_rx)));
                 dpi.lock().unwrap().connected(&sh.ctrl, sh.hint.load(Ordering::Acquire));
+                if primary && !view_only && !crate::quality::clipboard_sync() {
+                    let _ = sh.ctrl.send(Msg::SetClipboardSync { enabled: false });
+                }
                 if window::privacy_allowed() && !window::detached() {
                     let _ = sh.ctrl.send(Msg::SetLockOnDisconnect {
                         on: crate::quality::lock_on_disconnect(),

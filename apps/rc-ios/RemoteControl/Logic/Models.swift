@@ -271,7 +271,7 @@ enum VirtualDisplayKind: Int {
 struct QualityPrefs: Equatable {
     /// 0 自动, 1 原生, else the short side (1440 / 1080 / 720).
     var resPreset = 0
-    /// 0 自动, else 30 / 60 / 90 / 120 / 144.
+    /// 0 自动, else 15 / 30 / 60 / 90 / 120 / 144.
     var fpsPreset = 0
     /// 0 自动, else the cap in Mbps (2 / 5 / 10 / 20 / 40 / 80).
     var mbpsPreset = 0
@@ -291,11 +291,12 @@ struct QualityPrefs: Equatable {
     ]
     static let fpsOptions: [Option] = [
         Option(value: 0, label: "自动"),
-        Option(value: 30, label: "30 fps"),
-        Option(value: 60, label: "60 fps"),
-        Option(value: 90, label: "90 fps"),
-        Option(value: 120, label: "120 fps"),
-        Option(value: 144, label: "144 fps"),
+        Option(value: 15, label: "15"),
+        Option(value: 30, label: "30"),
+        Option(value: 60, label: "60"),
+        Option(value: 90, label: "90"),
+        Option(value: 120, label: "120"),
+        Option(value: 144, label: "144"),
     ]
     static let mbpsOptions: [Option] = [
         Option(value: 0, label: "自动"),
