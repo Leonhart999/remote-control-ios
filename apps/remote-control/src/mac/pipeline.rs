@@ -882,6 +882,9 @@ fn stream(
     let mut max_bps = stream_bps(&quality, &cfg, full.0, full.1, full_fps);
     let mut enc_max_bps = stream_bps(&quality, &cfg, w, h, requested_fps);
     tx.configure(requested_fps, max_bps as f64);
+    if pref.epoch != 0 {
+        tx.on_need_key(pref.epoch);
+    }
     let start_bps = (tx.bitrate() as u32).clamp(1_000_000, enc_max_bps);
     let can444 = cfg.viewer444 && cfg.hevc && !quirks.no_hevc && !quirks.no_444 && can_encode_444();
     let mut enc = new_encoder(w, h, requested_fps, &cfg, quirks, start_bps, can444 && quality.yuv444)?;

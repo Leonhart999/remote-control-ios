@@ -3,7 +3,7 @@
 struct VideoRecoveryGate {
     private(set) var keyEpoch: UInt64 = 0
     private(set) var waitingForKeyframe = true
-    private(set) var lastRequestAt: Double?
+    private var requestedKeyframe = false
     private(set) var awaitingStreamInfo: Bool
     static let failuresBeforeNotice = 3
     var formatFailures = 0
@@ -21,58 +21,40 @@ struct VideoRecoveryGate {
         terminal || (!firstFrameReported && failures >= 2)
     }
 
-    mutating func acceptKeyframe() {
+    mutating func receiveKeyframe() {
         keyEpoch &+= 1
         waitingForKeyframe = false
-        lastRequestAt = nil
+        requestedKeyframe = false
     }
 
-    /// Starts the retry clock even when the host has not sent any frames yet.
-    mutating func ensureRequested(now: Double) -> Bool {
+    mutating func noteStreamInfo() -> Bool {
         awaitingStreamInfo = false
-        guard waitingForKeyframe, lastRequestAt == nil else { return false }
-        lastRequestAt = now
-        return true
+        return requestIfWaiting()
     }
 
-    /// Returns true when this broken chain needs an immediate request.
-    mutating func loseFrame(after epoch: UInt64? = nil, now: Double) -> Bool {
-        guard !awaitingStreamInfo else { return false }
-        if let epoch, epoch != keyEpoch { return false }
+    /// Coalesce repeated loss reports until the next keyframe arrives.
+    mutating func loseFrame(after epoch: UInt64? = nil) -> Bool {
+        guard !awaitingStreamInfo, epoch == nil || epoch == keyEpoch else { return false }
         waitingForKeyframe = true
-        return ensureRequested(now: now)
+        return requestIfWaiting()
     }
 
-    mutating func retryIfDue(now: Double, interval: Double) -> Bool {
-        guard waitingForKeyframe, let lastRequestAt, now - lastRequestAt >= interval else { return false }
-        self.lastRequestAt = now
+    private mutating func requestIfWaiting() -> Bool {
+        guard waitingForKeyframe, !requestedKeyframe else { return false }
+        requestedKeyframe = true
         return true
     }
 }
 
-/// One automatic reconnect per uninterrupted wait for a picture, not per transport token.
-struct FirstFrameDeadline {
-    static let lockedHintCode = 3
-    static let elevatedHintCode = 6
-    private var retried = false
+enum CaptureHint {
+    static let locked = 3
+    static let elevated = 6
 
-    static func isBlockingHint(_ code: Int, hasFirstFrame: Bool) -> Bool {
+    static func isBlocking(_ code: Int, hasFirstFrame: Bool) -> Bool {
         switch code {
-        case 0, Self.elevatedHintCode: return false
-        case Self.lockedHintCode: return !hasFirstFrame
+        case 0, Self.elevated: return false
+        case Self.locked: return !hasFirstFrame
         default: return true
         }
-    }
-
-    static func shouldArm(connected: Bool, hasFirstFrame: Bool, hintCode: Int,
-                          switching: Bool, background: Bool, noDisplay: Bool) -> Bool {
-        let blockingHint = Self.isBlockingHint(hintCode, hasFirstFrame: hasFirstFrame)
-        return connected && !hasFirstFrame && !blockingHint && !switching && !background && !noDisplay
-    }
-
-    mutating func takeRetry() -> Bool {
-        guard !retried else { return false }
-        retried = true
-        return true
     }
 }

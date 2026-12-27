@@ -248,16 +248,17 @@ final class RcBridge {
     func effectiveStream(_ peer: String?) -> (quality: QualityPrefs, relayOnly: Bool)? {
         guard let s = dispatchResponse(["op": "get_mobile_stream", "peer": (peer as Any?) ?? NSNull()])?["stream"] as? [String: Any],
               let res = s["res"] as? Int, let fps = s["fps"] as? Int, let mbps = s["mbps"] as? Int,
-              let yuv = s["yuv444"] as? Bool, let relay = s["relay_only"] as? Bool else { return nil }
-        return (QualityPrefs(resPreset: res, fpsPreset: fps, mbpsPreset: mbps, yuv444: yuv), relay)
+              let relay = s["relay_only"] as? Bool else { return nil }
+        return (QualityPrefs(resPreset: res, fpsPreset: fps, mbpsPreset: mbps), relay)
     }
 
     func saveStream(peer: String?, changes: [String: Any]) -> Bool {
         guard let prefs = dispatchResponse(["op": "get_mobile_prefs"])?["prefs"] as? [String: Any] else { return false }
         let old = peer.map { (prefs["device_streams"] as? [String: [String: Any]])?[$0] ?? [:] }
                    ?? (prefs["stream_defaults"] as? [String: Any] ?? [:])
-        return dispatchOk(["op": "set_mobile_stream", "peer": (peer as Any?) ?? NSNull(),
-                           "overrides": old.merging(changes) { _, new in new }])
+        var overrides = old.merging(changes) { _, new in new }
+        overrides.removeValue(forKey: "yuv444")
+        return dispatchOk(["op": "set_mobile_stream", "peer": (peer as Any?) ?? NSNull(), "overrides": overrides])
     }
     func selectMonitor(_ index: Int) { dispatch(["op": "select_monitor", "index": Self.clampU8(index)]) }
     func setWatchWindows(_ mode: Int) { dispatch(["op": "set_watch_windows", "mode": min(max(mode, 0), 2)]) }
@@ -337,7 +338,7 @@ final class RcBridge {
         dispatch(["op": "send_lock_on_disconnect", "id": id, "token": NSNumber(value: sessionToken), "on": on])
     }
 
-    func setQuality(fitW: Int, fitH: Int, shortSide: Int, fps: Int, kbps: Int, autoFps: Bool, yuv444: Bool = false) {
+    func setQuality(fitW: Int, fitH: Int, shortSide: Int, fps: Int, kbps: Int, autoFps: Bool) {
         dispatch([
             "op": "set_quality",
             "fit_w": Self.clampU16(fitW),
@@ -345,7 +346,7 @@ final class RcBridge {
             "short_side": Self.clampU16(shortSide),
             "fps": Self.clampU8(fps),
             "kbps": max(kbps, 0),
-            "yuv444": yuv444,
+            "yuv444": false,
             "auto_fps": autoFps,
         ])
     }

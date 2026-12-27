@@ -194,6 +194,9 @@ impl Video {
                     self.response.blocking_send(format.info(encoder, limit))?;
                 }
             }
+            if settings.codec.epoch != 0 {
+                self.tx.on_need_key(settings.codec.epoch);
+            }
             let pace_fps = if settings.throttle_fps > 0 {
                 format.fps.min(u32::from(settings.throttle_fps))
             } else {

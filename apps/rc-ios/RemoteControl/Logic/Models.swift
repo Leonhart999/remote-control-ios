@@ -275,7 +275,6 @@ struct QualityPrefs: Equatable {
     var fpsPreset = 0
     /// 0 自动, else the cap in Mbps (2 / 5 / 10 / 20 / 40 / 80).
     var mbpsPreset = 0
-    var yuv444 = false
 
     struct Option: Identifiable {
         let value: Int
@@ -325,7 +324,6 @@ struct QualityPrefs: Equatable {
         var fps: Int
         var kbps: Int
         var autoFps: Bool
-        var yuv444 = false
     }
 
     /// The small live preview on the hub.
@@ -348,14 +346,14 @@ struct QualityPrefs: Equatable {
         let autoFps = fpsPreset == 0
         let fps = autoFps ? 60 : min(max(fpsPreset, 15), 240)
         let kbps = mbpsPreset <= 0 ? 0 : mbpsPreset * 1000
-        return HostRequest(fitW: fitW, fitH: fitH, shortSide: shortSide, fps: fps, kbps: kbps, autoFps: autoFps, yuv444: yuv444)
+        return HostRequest(fitW: fitW, fitH: fitH, shortSide: shortSide, fps: fps, kbps: kbps, autoFps: autoFps)
     }
 }
 
 /// Only migrated scalar keys may cross the bridge. Keychain and unrelated defaults stay native.
 enum LegacyMobilePrefs {
     static func request(_ defaults: UserDefaults) -> [String: Any] {
-        let streamKeys = ["quality_res", "quality_fps", "quality_mbps", "quality_yuv444", "relay_only"]
+        let streamKeys = ["quality_res", "quality_fps", "quality_mbps", "relay_only"]
         let globals = Set(streamKeys + ["touch_mode", "native_multi_touch", "fullscreen_orientation", "show_stats_hud", "clipboard_sync_enabled"])
         var peers = Set<String>(), values: [String: Any] = [:]
         for key in defaults.dictionaryRepresentation().keys {

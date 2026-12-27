@@ -2,41 +2,15 @@ import Foundation
 import XCTest
 
 final class SessionParityTests: XCTestCase {
-    func testOrdinaryFirstFrameTimeoutExcludesSuspendedAndSpecialSessions() {
-        func armed(connected: Bool = true, picture: Bool = false, hint: Int = 0,
-                   switching: Bool = false, background: Bool = false, noDisplay: Bool = false) -> Bool {
-            FirstFrameDeadline.shouldArm(connected: connected, hasFirstFrame: picture, hintCode: hint,
-                                         switching: switching, background: background, noDisplay: noDisplay)
-        }
-        XCTAssertTrue(armed())
-        XCTAssertTrue(armed(hint: FirstFrameDeadline.elevatedHintCode))
-        XCTAssertFalse(armed(connected: false))
-        XCTAssertFalse(armed(picture: true))
-        XCTAssertFalse(armed(hint: 2))
-        XCTAssertFalse(armed(hint: FirstFrameDeadline.lockedHintCode))
-        XCTAssertFalse(armed(switching: true))
-        XCTAssertFalse(armed(background: true))
-        XCTAssertFalse(armed(noDisplay: true))
-    }
-
     func testLockedHintBlocksOnlyBeforeFirstFrame() {
-        XCTAssertFalse(FirstFrameDeadline.isBlockingHint(0, hasFirstFrame: false))
-        XCTAssertFalse(FirstFrameDeadline.isBlockingHint(0, hasFirstFrame: true))
-        XCTAssertFalse(FirstFrameDeadline.isBlockingHint(FirstFrameDeadline.elevatedHintCode, hasFirstFrame: false))
-        XCTAssertFalse(FirstFrameDeadline.isBlockingHint(FirstFrameDeadline.elevatedHintCode, hasFirstFrame: true))
-        XCTAssertTrue(FirstFrameDeadline.isBlockingHint(FirstFrameDeadline.lockedHintCode, hasFirstFrame: false))
-        XCTAssertFalse(FirstFrameDeadline.isBlockingHint(FirstFrameDeadline.lockedHintCode, hasFirstFrame: true))
-        XCTAssertTrue(FirstFrameDeadline.isBlockingHint(2, hasFirstFrame: false))
-        XCTAssertTrue(FirstFrameDeadline.isBlockingHint(2, hasFirstFrame: true))
-    }
-
-    func testFirstFrameDeadlineAllowsOnlyOneAutomaticRetryPerWait() {
-        var deadline = FirstFrameDeadline()
-        XCTAssertTrue(deadline.takeRetry())
-        XCTAssertFalse(deadline.takeRetry())
-        XCTAssertFalse(deadline.takeRetry())
-        deadline = FirstFrameDeadline()
-        XCTAssertTrue(deadline.takeRetry())
+        XCTAssertFalse(CaptureHint.isBlocking(0, hasFirstFrame: false))
+        XCTAssertFalse(CaptureHint.isBlocking(0, hasFirstFrame: true))
+        XCTAssertFalse(CaptureHint.isBlocking(CaptureHint.elevated, hasFirstFrame: false))
+        XCTAssertFalse(CaptureHint.isBlocking(CaptureHint.elevated, hasFirstFrame: true))
+        XCTAssertTrue(CaptureHint.isBlocking(CaptureHint.locked, hasFirstFrame: false))
+        XCTAssertFalse(CaptureHint.isBlocking(CaptureHint.locked, hasFirstFrame: true))
+        XCTAssertTrue(CaptureHint.isBlocking(2, hasFirstFrame: false))
+        XCTAssertTrue(CaptureHint.isBlocking(2, hasFirstFrame: true))
     }
 
     func testWindowCardsStayPutWhenTheHostChangesZOrder() {

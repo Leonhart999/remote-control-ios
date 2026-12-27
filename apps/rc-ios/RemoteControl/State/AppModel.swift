@@ -68,9 +68,7 @@ final class AppModel: ObservableObject {
     @Published var devices: [DeviceItem] = []
     @Published var activeDevice: DeviceItem?
     @Published private var sessionDrafts: [String: String] = [:]
-    @Published var phase: SessionPhase = .idle {
-        didSet { updateFirstFrameTimeout() }
-    }
+    @Published var phase: SessionPhase = .idle
     @Published var sessionMessage = ""
     @Published var streamSize = CGSize(width: 1920, height: 1080)
     @Published var encoder = ""
@@ -110,19 +108,12 @@ final class AppModel: ObservableObject {
     @Published private(set) var hostMac = false
     /// The host is Linux (`Streaming::host_linux`, sent with every stream info): e.g. physical screen off is unavailable.
     @Published private(set) var hostLinux = false
-    @Published var hintCode = 0 {
-        didSet { updateFirstFrameTimeout() }
-    }
+    @Published var hintCode = 0
     @Published var hintMessage = ""
     @Published var toast: String?
     @Published var pasteFeedback: Feedback?
     @Published var pasteBusy = false
-    @Published var hasFirstFrame = false {
-        didSet {
-            if hasFirstFrame { firstFrameDeadline = FirstFrameDeadline() }
-            updateFirstFrameTimeout()
-        }
-    }
+    @Published var hasFirstFrame = false
     @Published private(set) var touchMode: TouchMode = .trackpad
     @Published private(set) var touchCapable = false
     @Published private(set) var nativeMultiTouch = false
@@ -180,9 +171,7 @@ final class AppModel: ObservableObject {
     private var playingAudio = false
     private let pictureInPicture = PictureInPictureCoordinator()
     @Published private(set) var pictureInPicturePhase: PictureInPicturePhase = .idle
-    private var pictureInPictureBackgroundPolicy = PictureInPictureBackgroundPolicy() {
-        didSet { updateFirstFrameTimeout() }
-    }
+    private var pictureInPictureBackgroundPolicy = PictureInPictureBackgroundPolicy()
     @Published private(set) var controlPage: String?
     @Published private(set) var privacyMode: String?
     private var localAudioVolume = LocalAudioVolume()
@@ -193,12 +182,8 @@ final class AppModel: ObservableObject {
     private var autoImeSeq: UInt32 = 0
     private var autoImeActiveField: UInt32 = 0
     private var lockOnDisconnectSynced = false
-    @Published private var monitorSwitch = MonitorSwitchGate() {
-        didSet { updateFirstFrameTimeout() }
-    }
+    @Published private var monitorSwitch = MonitorSwitchGate()
     private var monitorSwitchTimeout: DispatchWorkItem?
-    private var firstFrameTimeout: DispatchWorkItem?
-    private var firstFrameDeadline = FirstFrameDeadline()
     private var previewNeedsFreshCapture = false
     private var hasReportedMonitors = false
     private(set) var sessionGeneration: UInt64 = 0
@@ -258,15 +243,12 @@ final class AppModel: ObservableObject {
     static let maxNameLength = 32
     static let noDisplayHintCode = 1
     static let uacHintCode = 2
-    static let lockedHintCode = 3
+    static let lockedHintCode = CaptureHint.locked
     static let rdpHintCode = 4
-    static let elevatedHintCode = 6
+    static let elevatedHintCode = CaptureHint.elevated
     static let maxVirtualDisplays = 4
-    static func isBlockingHint(_ code: Int, hasFirstFrame: Bool) -> Bool {
-        FirstFrameDeadline.isBlockingHint(code, hasFirstFrame: hasFirstFrame)
-    }
     var hasBlockingHint: Bool {
-        Self.isBlockingHint(hintCode, hasFirstFrame: hasFirstFrame)
+        CaptureHint.isBlocking(hintCode, hasFirstFrame: hasFirstFrame)
     }
     /// The engine ends a session after this long in the background (BACKGROUND_LIMIT in engine.rs).
     static let backgroundLimit: TimeInterval = 180
@@ -1109,10 +1091,8 @@ final class AppModel: ObservableObject {
         connect(device, initialDisplay: nil)
     }
 
-    private func connect(_ device: DeviceItem, initialDisplay: MonitorInfo?, window: RunningWindowItem? = nil,
-                         retryingFirstFrame: Bool = false) {
+    private func connect(_ device: DeviceItem, initialDisplay: MonitorInfo?, window: RunningWindowItem? = nil) {
         guard initState == .ready else { return }
-        if !retryingFirstFrame { firstFrameDeadline = FirstFrameDeadline() }
         canRetryPrivacyWithOverlay = false
         pictureInPicture.cancel()
         let targetLayer: AppLayer = initialDisplay == nil ? .hub : layer
@@ -1811,7 +1791,7 @@ final class AppModel: ObservableObject {
     private func sendHostQuality(_ req: QualityPrefs.HostRequest) {
         bridge.setQuality(
             fitW: req.fitW, fitH: req.fitH, shortSide: req.shortSide,
-            fps: req.fps, kbps: req.kbps, autoFps: req.autoFps, yuv444: req.yuv444
+            fps: req.fps, kbps: req.kbps, autoFps: req.autoFps
         )
     }
 
@@ -2291,49 +2271,6 @@ final class AppModel: ObservableObject {
         )
     }
 
-    private var waitingForFirstFrame: Bool {
-        FirstFrameDeadline.shouldArm(
-            connected: phase == .connected, hasFirstFrame: hasFirstFrame, hintCode: hintCode,
-            switching: monitorSwitch.isPending, background: backgroundSince != nil,
-            noDisplay: hasNoDisplay || (hasReportedMonitors && monitors.isEmpty)
-        )
-    }
-
-    private func updateFirstFrameTimeout() {
-        guard waitingForFirstFrame else {
-            firstFrameTimeout?.cancel()
-            firstFrameTimeout = nil
-            return
-        }
-        // Repeated metadata or status callbacks must not keep moving the deadline.
-        guard firstFrameTimeout == nil else { return }
-        let generation = sessionGeneration
-        let timeout = DispatchWorkItem { [weak self] in
-            guard let self, self.sessionGeneration == generation, self.waitingForFirstFrame else { return }
-            self.firstFrameTimeout = nil
-            // A failed focus or cancelled shortcut can still leave a frame timer armed.
-            // Redialling tears down the current host's privacy screen.
-            let needsConfirmation = self.activeShortcut != nil || self.previewNeedsFreshCapture || self.vdisplayPreferences.autoPrivacy
-            if self.privacyScreen || self.pendingPrivacy != nil || (needsConfirmation && !self.privacyReported) {
-                self.cancelShortcut(self.tr("隐私屏已开启或状态未确认，未自动重连。", "Privacy is active or unknown. Automatic reconnect skipped."))
-                self.bridge.requestKeyframe()
-                return
-            }
-            if let device = self.activeDevice, self.firstFrameDeadline.takeRetry() {
-                let targetDisplay: MonitorInfo? = self.layer == .fullscreen
-                    ? self.monitors.first(where: { $0.index == self.currentMonitor })
-                    : nil
-                let targetWindow: RunningWindowItem? = targetDisplay != nil ? self.activeWindow : nil
-                self.connect(device, initialDisplay: targetDisplay, window: targetWindow, retryingFirstFrame: true)
-            } else {
-                self.stopEngineSession()
-                self.onSessionState("error", self.tr("等待画面超时，请重新连接。", "Timed out waiting for video. Please reconnect."))
-            }
-        }
-        firstFrameTimeout = timeout
-        DispatchQueue.main.asyncAfter(deadline: .now() + 10, execute: timeout)
-    }
-
     func showToast(_ message: String) {
         guard !message.isEmpty else { return }
         toast = Self.forThisDevice(message)
@@ -2487,7 +2424,6 @@ final class AppModel: ObservableObject {
         let hadMonitors = !monitors.isEmpty
         hasReportedMonitors = true
         if monitors != list { monitors = list }
-        updateFirstFrameTimeout()
         let nextIndex = selected?.index ?? -1
         if currentMonitor != nextIndex { currentMonitor = nextIndex }
 
@@ -2679,7 +2615,7 @@ final class AppModel: ObservableObject {
     func onHint(code: Int, message: String) {
         guard sessionIsAlive else { return }
         let wasBlocking = hasBlockingHint
-        let isBlocking = Self.isBlockingHint(code, hasFirstFrame: hasFirstFrame)
+        let isBlocking = CaptureHint.isBlocking(code, hasFirstFrame: hasFirstFrame)
         if isBlocking { pictureInPicture.cancel() }
         let lostDisplay = hintCode != code && (code == Self.noDisplayHintCode || hintCode == Self.noDisplayHintCode)
         let recoveredFromHint = wasBlocking && !isBlocking

@@ -446,6 +446,7 @@ final class RemoteScreenView: UIView {
         }
         drawPan = CGPoint(x: pan.x, y: pan.y + lift)
         if let hoverFrame, hoverFrame != hoverVideoFrame { endPencilHover() }
+        var shouldCheckFirstFrame = false
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         if isActive, model?.layer == .fullscreen, video.isHost(self) {
@@ -454,10 +455,12 @@ final class RemoteScreenView: UIView {
             }
             if let f = ViewMapping.videoFrame(container: container, stream: streamSize, scale: zoom, pan: drawPan) {
                 video.displayLayer.frame = f
+                shouldCheckFirstFrame = true
             }
             video.displayLayer.cornerRadius = 0
         }
         CATransaction.commit()
+        if shouldCheckFirstFrame { video.checkFirstFrame() }
         updateCursor()
         let z = zoom > 1.02
         if controller?.zoomed != z { controller?.zoomed = z }
