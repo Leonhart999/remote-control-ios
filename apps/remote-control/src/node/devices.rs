@@ -62,7 +62,7 @@ fn code_find(mut home: Vec<RelayUrl>) -> Find {
     if home.is_empty() { Find::Nowhere } else { Find::Relay(home) }
 }
 
-fn wake_roster(wake: &Notify, settings: &Settings, changed: bool) {
+pub(super) fn wake_roster(wake: &Notify, settings: &Settings, changed: bool) {
     if changed && !settings.active_relays().is_empty() {
         wake.notify_one();
     }
@@ -372,6 +372,7 @@ impl Node {
             p.ask = Ask::None;
             p.say_no = false;
         }
+        st.cancel_remember_prompt(id);
         self.sh.save(&mut st);
         log!("CLI allow: authorized {} as auto-accept (My PC)", id.fmt_short());
         self.sh.ensure(&mut st, id);
@@ -594,6 +595,7 @@ impl Node {
         if let Some(p) = st.peers.get_mut(&id).filter(|p| p.ask == Ask::In) {
             p.ask = Ask::None;
             p.say_no = true;
+            st.cancel_remember_prompt(id);
             log!("did not agree to remember {}", id.fmt_short());
             self.sh.ensure(&mut st, id);
         }

@@ -3,7 +3,7 @@
 //! so the lobby and the service's helper can both show it; in the helper the
 //! thread first joins the input desktop, where the user is. Enter does
 //! nothing (a key typed by chance must not let anyone in); Esc refuses; no
-//! answer within the countdown refuses too.
+//! answer grants nothing. A remember request stays pending in the lobby.
 //!
 //! It looks like the lobby's dialogs (`docs/redesign`): a solid card with a
 //! thin edge and a soft shadow, drawn into a layered window so the corners
@@ -13,7 +13,7 @@
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicIsize, Ordering},
+        atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -39,6 +39,27 @@ use crate::{
     i18n::{is_en, tr},
     log, theme,
 };
+
+static ACTIVE_PROMPTS: AtomicUsize = AtomicUsize::new(0);
+
+struct PromptGuard;
+
+impl PromptGuard {
+    fn enter() -> Self {
+        ACTIVE_PROMPTS.fetch_add(1, Ordering::AcqRel);
+        Self
+    }
+}
+
+impl Drop for PromptGuard {
+    fn drop(&mut self) {
+        ACTIVE_PROMPTS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+pub(crate) fn is_prompt_active() -> bool {
+    ACTIVE_PROMPTS.load(Ordering::Acquire) > 0
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -140,6 +161,10 @@ const COOLDOWN: Duration = Duration::from_millis(300);
 /// The card in window units (96 DPI).
 const WIDTH: f32 = 440.0;
 const HEIGHT: f32 = 130.0;
+
+fn card_height(kind: Kind) -> f32 {
+    if kind == Kind::Remember { 148.0 } else { HEIGHT }
+}
 const RADIUS: f32 = 12.0;
 const PAD: f32 = 22.0;
 /// Room around the card for its shadow and for the pulse.
@@ -237,11 +262,12 @@ struct Geo {
     k: f32,
     cx: f32,
     cy: f32,
+    height: f32,
 }
 
 impl Geo {
-    fn new(dpi: f32, scale: f32) -> Geo {
-        Geo { k: dpi * scale, cx: (SIDE + WIDTH / 2.0) * dpi, cy: (TOP + HEIGHT / 2.0) * dpi }
+    fn new(dpi: f32, scale: f32, height: f32) -> Geo {
+        Geo { k: dpi * scale, cx: (SIDE + WIDTH / 2.0) * dpi, cy: (TOP + height / 2.0) * dpi, height }
     }
 
     fn x(&self, v: f32) -> f32 {
@@ -249,7 +275,7 @@ impl Geo {
     }
 
     fn y(&self, v: f32) -> f32 {
-        self.cy + (v - HEIGHT / 2.0) * self.k
+        self.cy + (v - self.height / 2.0) * self.k
     }
 
     fn rect(&self, [l, t, r, b]: [f32; 4]) -> RECT {
@@ -258,7 +284,7 @@ impl Geo {
 
     /// A window pixel back to window units on the card.
     fn back(&self, x: f32, y: f32) -> (f32, f32) {
-        ((x - self.cx) / self.k + WIDTH / 2.0, (y - self.cy) / self.k + HEIGHT / 2.0)
+        ((x - self.cx) / self.k + WIDTH / 2.0, (y - self.cy) / self.k + self.height / 2.0)
     }
 }
 
@@ -268,7 +294,7 @@ impl Popup {
         let mut m = Canvas::offscreen(1, 1, COLORREF(0));
         let f = m.font_weight((13.0 * dpi).round() as i32, 600);
         let width = |s: &str| (m.text_width(s, f) as f32 / dpi + 28.0).max(76.0);
-        let (top, bottom) = (82.0, 112.0);
+        let (top, bottom) = if kind == Kind::Remember { (100.0, 130.0) } else { (82.0, 112.0) };
         let allow_r = WIDTH - PAD;
         let allow_l = allow_r - width(allow_label(kind));
         let deny_r = allow_l - 8.0;
@@ -304,7 +330,7 @@ impl Popup {
     }
 
     fn hit(&self, hwnd: HWND, x: i32, y: i32) -> Option<Hit> {
-        let g = Geo::new(dpi_k(hwnd), self.motion().0);
+        let g = Geo::new(dpi_k(hwnd), self.motion().0, card_height(self.kind));
         let (x, y) = g.back(x as f32 + 0.5, y as f32 + 0.5);
         self.buttons.iter().find(|(_, [l, t, r, b])| x >= *l && x < *r && y >= *t && y < *b).map(|(h, _)| *h)
     }
@@ -337,7 +363,9 @@ pub fn ask_with_preview(name: &str, kind: Kind, wait: Duration, preview: &str) -
         size: (1, 1),
     };
     let (h, c) = (hwnd.clone(), cancelled.clone());
+    let guard = PromptGuard::enter();
     let r = std::thread::Builder::new().name("consent".into()).spawn(move || {
+        let _guard = guard;
         match crate::desktop::follow() {
             Ok(Some(name)) if popup.kind == Kind::Text && !name.eq_ignore_ascii_case("Default") => return,
             Err(_) if popup.kind == Kind::Text => return,
@@ -404,14 +432,13 @@ fn run(mut popup: Popup, hwnd_out: &AtomicIsize, cancelled: &AtomicBool) -> wind
         }
         let _ = ChangeWindowMessageFilterEx(hwnd, WM_PEEK, MSGFLT_ALLOW, None);
         let dpi = dpi_k(hwnd);
-        let size = (((WIDTH + 2.0 * SIDE) * dpi).round() as i32, ((HEIGHT + TOP + BOTTOM) * dpi).round() as i32);
         // The card, not the shadow around it, in the middle of the screen.
         let (sw, sh) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
-        let at = (sw / 2 - ((SIDE + WIDTH / 2.0) * dpi).round() as i32, sh / 2 - ((TOP + HEIGHT / 2.0) * dpi).round() as i32);
         if let Some(p) = self::popup(hwnd) {
+            let height = card_height(p.kind);
             p.buttons = Popup::layout(dpi, p.kind);
-            p.at = at;
-            p.size = size;
+            p.at = (sw / 2 - ((SIDE + WIDTH / 2.0) * dpi).round() as i32, sh / 2 - ((TOP + height / 2.0) * dpi).round() as i32);
+            p.size = (((WIDTH + 2.0 * SIDE) * dpi).round() as i32, ((height + TOP + BOTTOM) * dpi).round() as i32);
             p.anim = Some((Anim::Open, Instant::now()));
             draw(hwnd, p);
         }
@@ -612,7 +639,8 @@ fn draw(hwnd: HWND, p: &mut Popup) -> bool {
     }
     let look = look();
     let dpi = dpi_k(hwnd);
-    let g = Geo::new(dpi, scale);
+    let height = card_height(p.kind);
+    let g = Geo::new(dpi, scale, height);
     let (w, h) = p.size;
     let mut c = Canvas::offscreen(w, h, look.bg);
     let font = |v: f32| (v * g.k).round() as i32;
@@ -651,7 +679,16 @@ fn draw(hwnd: HWND, p: &mut Popup) -> bool {
         Kind::Text => &p.preview,
         Kind::Files => tr("仅本次允许接收文件", "Accept files for this connection only"),
     };
-    let left = if p.kind == Kind::Text {
+    let left = if p.kind == Kind::Remember {
+        // The two messages do not fit together on one line.
+        let countdown = if is_en() {
+            format!("Closes in {} s (still available in Lobby)", p.left_s)
+        } else {
+            format!("{} 秒后关闭此提示，仍可在大厅处理", p.left_s)
+        };
+        c.text(&g.rect([PAD, 66.0, WIDTH - PAD, 85.5]), &countdown, body, look.body, false);
+        what.to_owned()
+    } else if p.kind == Kind::Text {
         what.to_owned()
     } else if is_en() {
         format!("{what} · Auto-deny in {}s", p.left_s)
@@ -670,7 +707,29 @@ fn draw(hwnd: HWND, p: &mut Popup) -> bool {
         c.round(&b, font(7.0), Some(if lit { fill_lit } else { fill }), outline);
         c.text(&b, label, button, text, true);
     }
-    let card = [g.x(0.0), g.y(0.0), g.x(WIDTH), g.y(HEIGHT)];
+    let card = [g.x(0.0), g.y(0.0), g.x(WIDTH), g.y(height)];
     c.present_card_layered(hwnd, p.at, card, RADIUS, g.k, look.edge, look.shadow, opacity);
     moving
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prompt_guard_tracks_active_dialog_count() {
+        assert!(!is_prompt_active());
+        let first = PromptGuard::enter();
+        assert_eq!(
+            crate::agent_gui::require_no_consent_prompt().unwrap_err().to_string(),
+            "refused while a local consent prompt is active on this PC"
+        );
+        let second = PromptGuard::enter();
+        assert!(is_prompt_active());
+        drop(first);
+        assert!(is_prompt_active());
+        drop(second);
+        assert!(!is_prompt_active());
+        assert!(crate::agent_gui::require_no_consent_prompt().is_ok());
+    }
 }

@@ -288,6 +288,7 @@ impl Node {
             batch,
             pending_enrolls,
             asking: None,
+            remember_asking: None,
             hosting: None,
             active_terms: 0,
             lobby_seen,
@@ -461,8 +462,12 @@ impl Node {
         #[cfg(target_os = "linux")]
         self.sh.listener.lock().unwrap().take();
         // Their dials in flight go too (`peer_loop`).
-        for p in self.sh.st.lock().unwrap().peers.values() {
-            p.wake.notify_one();
+        {
+            let mut st = self.sh.st.lock().unwrap();
+            st.cancel_any_remember_prompt();
+            for p in st.peers.values() {
+                p.wake.notify_one();
+            }
         }
         let n = host::session_count();
         log!("node handing off (close code {}): closing {n} session(s)", net::CLOSE_HANDOFF);
@@ -494,8 +499,12 @@ impl Node {
         self.sh.stopped.store(true, std::sync::atomic::Ordering::SeqCst);
         #[cfg(target_os = "linux")]
         self.sh.listener.lock().unwrap().take();
-        for p in self.sh.st.lock().unwrap().peers.values() {
-            p.wake.notify_one();
+        {
+            let mut st = self.sh.st.lock().unwrap();
+            st.cancel_any_remember_prompt();
+            for p in st.peers.values() {
+                p.wake.notify_one();
+            }
         }
         let n = host::session_count();
         log!("node going away (close code {code}): closing {n} session(s)");
@@ -783,7 +792,7 @@ impl Shared {
 }
 
 fn renewal_busy(sh: &Shared, st: &St) -> bool {
-    st.hosting.is_some() || st.asking.is_some() || st.active_terms != 0 || host::session_count() > 0
+    st.hosting.is_some() || st.has_active_prompt() || st.active_terms != 0 || host::session_count() > 0
         || Arc::strong_count(&sh.outbound_files) > 1
         || sh.term_pool.lock().unwrap().values().any(|entry| entry.usage.lock().unwrap().active_streams != 0)
         || !sh.files.connections.lock().unwrap().is_empty()

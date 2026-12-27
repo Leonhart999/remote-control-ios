@@ -1,14 +1,15 @@
 //! Local, one-use desktop grants. A saved device alone never grants a screen.
 use std::{
-    sync::{Mutex, atomic::{AtomicBool, AtomicUsize, Ordering}},
+    process::Stdio,
+    sync::atomic::{AtomicUsize, Ordering},
     time::Duration,
 };
 
-use iroh::{EndpointId, endpoint::Connection};
-use tokio::sync::oneshot;
+use iroh::endpoint::Connection;
+use tokio::{io::AsyncWriteExt, process::Command};
 
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum Approval {
+pub(crate) enum Approval {
     Allowed,
     Denied,
     NoAnswer,
@@ -18,41 +19,7 @@ pub(super) enum Approval {
     Unavailable,
 }
 
-pub struct Request {
-    pub peer: String,
-    pub peer_id: Option<EndpointId>,
-    pub purpose: String,
-    pub reply: oneshot::Sender<bool>,
-}
-
-static LOBBY: AtomicBool = AtomicBool::new(false);
 static ACTIVE_PROMPTS: AtomicUsize = AtomicUsize::new(0);
-static REQUEST: Mutex<Option<Request>> = Mutex::new(None);
-type Wake = Box<dyn Fn() + Send + Sync>;
-static WAKE: Mutex<Option<Wake>> = Mutex::new(None);
-
-pub(crate) fn on_prompt(f: Option<Wake>) {
-    *WAKE.lock().unwrap() = f;
-}
-
-fn changed() {
-    if let Some(wake) = WAKE.lock().unwrap().as_ref() { wake(); }
-}
-
-pub fn lobby_visible(visible: bool) {
-    LOBBY.store(visible, Ordering::Release);
-    if !visible {
-        REQUEST.lock().unwrap().take();
-    }
-}
-
-pub fn take_request() -> Option<Request> {
-    REQUEST.lock().unwrap().take()
-}
-
-pub fn lobby_active() -> bool {
-    LOBBY.load(Ordering::Acquire)
-}
 
 pub(crate) fn is_prompt_active() -> bool {
     ACTIVE_PROMPTS.load(Ordering::Acquire) > 0
@@ -73,24 +40,7 @@ impl Drop for PromptGuard {
     }
 }
 
-// The outer timeout or a disconnect drops ask() at any await. Close our own
-// receiver before clearing the slot: the UI may already have taken this prompt
-// and a new, unrelated request may be waiting.
-struct PendingAnswer(oneshot::Receiver<bool>);
-
-impl Drop for PendingAnswer {
-    fn drop(&mut self) {
-        let mut pending = REQUEST.lock().unwrap();
-        self.0.close();
-        if pending.as_ref().is_some_and(|r| r.reply.is_closed()) {
-            pending.take();
-        }
-        drop(pending);
-        changed();
-    }
-}
-
-async fn monitored(peer: &str, id: Option<EndpointId>, purpose: &str, preview: Option<&str>) -> Approval {
+async fn monitored(peer: &str, purpose: &str, preview: Option<&str>) -> Approval {
     let login = match crate::wayland::Login::connect().await {
         Ok(login) => login,
         Err(e) => {
@@ -119,49 +69,31 @@ async fn monitored(peer: &str, id: Option<EndpointId>, purpose: &str, preview: O
                 Approval::SessionUnavailable
             }
         },
-        answer = ask(peer, id, purpose, preview) => match answer {
+        answer = ask(peer, purpose, preview) => match answer {
             Approval::Allowed => active().await,
             other => other,
         }
     }
 }
 
-async fn ask(peer: &str, peer_id: Option<EndpointId>, purpose: &str, preview: Option<&str>) -> Approval {
+async fn ask(peer: &str, purpose: &str, preview: Option<&str>) -> Approval {
     let _guard = PromptGuard::enter();
-    if lobby_active() {
-        let purpose = match preview {
-            Some(text) => format!("{purpose}\n{text}"),
-            None => purpose.to_owned(),
-        };
-        let (reply, answer) = oneshot::channel();
-        {
-            let mut pending = REQUEST.lock().unwrap();
-            if !lobby_active() {
-                return Approval::NoAnswer;
-            }
-            if pending.as_ref().is_some_and(|r| !r.reply.is_closed()) {
-                return Approval::Busy;
-            }
-            *pending = Some(Request { peer: peer.to_owned(), peer_id, purpose, reply });
-        }
-        let mut answer = PendingAnswer(answer);
-        changed();
-        return match (&mut answer.0).await {
-            Ok(true) if lobby_active() => Approval::Allowed,
-            Ok(false) => Approval::Denied,
-            _ => Approval::NoAnswer,
-        };
-    }
+    ask_zenity(Command::new("zenity"), peer, purpose, preview).await
+}
 
-    if preview.is_some() { return Approval::Unavailable; }
-
-    // The foreground host has no lobby. Use the installed desktop's question
-    // dialog, never a background default. Cancelling the future closes it.
+// A foreground host without a lobby still requires explicit local consent.
+async fn ask_zenity(mut prompt: Command, peer: &str, purpose: &str, preview: Option<&str>) -> Approval {
     let device_label = crate::i18n::tr("设备", "Device");
     let title = format!("--title={}", crate::i18n::tr("远程控制", "Remote Control"));
-    let text = format!("{device_label}: {peer}\n\n{purpose}");
-    let mut prompt = tokio::process::Command::new("zenity");
-    prompt.args(["--question", "--no-markup", "--default-cancel", &title, "--text", &text]);
+    let mut text = format!("{device_label}: {peer}\n\n{purpose}");
+    if let Some(preview) = preview {
+        let checkbox = format!("--checkbox={}", crate::i18n::tr("同意接收这段文字", "Accept this text"));
+        prompt.args(["--text-info", &title, &checkbox]).stdin(Stdio::piped());
+        text.push_str("\n\n");
+        text.push_str(preview);
+    } else {
+        prompt.args(["--question", "--no-markup", "--default-cancel", &title, "--text", &text]);
+    }
     let mut child = match prompt.kill_on_drop(true).spawn() {
         Ok(child) => child,
         Err(e) => {
@@ -169,8 +101,12 @@ async fn ask(peer: &str, peer_id: Option<EndpointId>, purpose: &str, preview: Op
             return Approval::Unavailable;
         }
     };
+    let delivered = match child.stdin.take() {
+        Some(mut stdin) => stdin.write_all(text.as_bytes()).await.is_ok(),
+        None => true,
+    };
     match child.wait().await {
-        Ok(status) if status.success() => Approval::Allowed,
+        Ok(status) if status.success() => if delivered { Approval::Allowed } else { Approval::Unavailable },
         Ok(status) if status.code() == Some(1) => Approval::Denied,
         Ok(status) => {
             crate::log!("desktop: zenity exited unexpectedly: {status}");
@@ -184,75 +120,44 @@ async fn ask(peer: &str, peer_id: Option<EndpointId>, purpose: &str, preview: Op
 }
 
 #[cfg(test)]
-static TEST_LOBBY: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-#[cfg(test)]
-#[tokio::test]
-async fn cancelling_text_consent_clears_only_its_own_pending_preview() {
-    let _lobby = TEST_LOBBY.lock().await;
-    lobby_visible(true);
-    let poll_once = async |peer: &'static str| {
-        let mut prompt = Box::pin(ask(peer, None, "Accept?", Some("preview")));
-        tokio::select! {
-            biased;
-            _ = &mut prompt => panic!("answer should still be pending"),
-            _ = std::future::ready(()) => {}
-        }
-        prompt
-    };
-    let first = poll_once("first").await;
-    let taken = take_request().unwrap();
-    let second = poll_once("second").await;
+#[test]
+fn prompt_guard_tracks_active_dialog_count() {
+    assert!(!is_prompt_active());
+    let first = PromptGuard::enter();
+    assert!(is_prompt_active());
+    let second = PromptGuard::enter();
+    assert!(is_prompt_active());
     drop(first);
-    assert!(taken.reply.is_closed());
-    assert_eq!(REQUEST.lock().unwrap().as_ref().unwrap().peer, "second");
+    assert!(is_prompt_active());
     drop(second);
-    assert!(take_request().is_none());
-    lobby_visible(false);
+    assert!(!is_prompt_active());
 }
 
 #[cfg(test)]
 #[tokio::test]
-async fn busy_preserves_the_pending_prompt_and_cancellation_is_not_denial() {
-    let _lobby = TEST_LOBBY.lock().await;
-    lobby_visible(true);
-    for (reply, expected) in [
-        (None, Approval::NoAnswer),
-        (Some(false), Approval::Denied),
-        (Some(true), Approval::Allowed),
-    ] {
-        let (answer, ()) = tokio::join!(
-            biased;
-            ask("first", None, "Accept?", Some("preview")),
-            async {
-                assert_eq!(ask("second", None, "Accept?", None).await, Approval::Busy);
-                let first = take_request().unwrap();
-                assert_eq!(first.peer, "first");
-                if let Some(allow) = reply {
-                    first.reply.send(allow).unwrap();
-                }
-            },
-        );
-        assert_eq!(answer, expected);
+async fn zenity_text_requires_checkbox_and_sends_the_whole_body_only_on_stdin() {
+    let device = crate::i18n::tr("设备", "Device");
+    let title = crate::i18n::tr("远程控制", "Remote Control");
+    let checkbox = crate::i18n::tr("同意接收这段文字", "Accept this text");
+    let preview = "<b>literal</b>\n--example";
+    for (code, expected) in [("0", Approval::Allowed), ("1", Approval::Denied), ("2", Approval::Unavailable)] {
+        let mut prompt = Command::new("sh");
+        prompt.args(["-c", r#"
+            [ "$#" = 3 ] && [ "$1" = --text-info ] &&
+            [ "$2" = "--title=$TITLE" ] && [ "$3" = "--checkbox=$CHECKBOX" ] &&
+            [ "$(cat)" = "$BODY" ] || exit 3
+            exit "$CODE"
+        "#, "zenity"])
+            .env("TITLE", title).env("CHECKBOX", checkbox).env("CODE", code)
+            .env("BODY", format!("{device}: peer\n\npurpose\n\n{preview}"));
+        assert_eq!(ask_zenity(prompt, "peer", "purpose", Some(preview)).await, expected);
     }
-    lobby_visible(false);
-    assert_eq!(ask("first", None, "Accept?", Some("preview")).await, Approval::Unavailable);
 }
 
-pub(super) async fn approved_for_device(conn: &Connection, peer: &str, peer_id: EndpointId, purpose: &str) -> Approval {
+pub(super) async fn approved(conn: &Connection, peer: &str, purpose: &str, preview: Option<&str>) -> Approval {
     tokio::select! {
         biased;
         _ = conn.closed() => Approval::NoAnswer,
-        a = tokio::time::timeout(Duration::from_secs(30), monitored(peer, Some(peer_id), purpose, None)) => a.unwrap_or(Approval::NoAnswer),
-    }
-}
-
-pub(super) async fn approved_with_preview(conn: &Connection, peer: &str, purpose: &str, preview: Option<&str>) -> bool {
-    tokio::select! {
-        biased;
-        _ = conn.closed() => false,
-        a = tokio::time::timeout(Duration::from_secs(30), monitored(peer, None, purpose, preview)) => {
-            a.is_ok_and(|answer| answer == Approval::Allowed)
-        }
+        a = tokio::time::timeout(Duration::from_secs(30), monitored(peer, purpose, preview)) => a.unwrap_or(Approval::NoAnswer),
     }
 }
