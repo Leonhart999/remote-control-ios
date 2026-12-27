@@ -286,7 +286,7 @@ struct SessionCore {
 
 impl SessionCore {
     fn input_available(&self, foreground: bool) -> bool {
-        foreground && self.connected && self.input.unlocked
+        foreground && self.connected
     }
 }
 
@@ -559,17 +559,6 @@ impl Callback for FfiCallback {
     }
 
     fn on_lock_state(&self, token: u64, locked: bool, can_unlock: bool) {
-        with_runtime(|rt| {
-            if std::ptr::eq(self, rt.callback.as_ref()) {
-                self.session(&rt.engine, token, |c| {
-                    if locked {
-                        c.stop_surface(&rt.engine);
-                        if c.input.modifiers_down() { rt.engine.release_session_input(token); }
-                    }
-                    c.input.lock_state(locked);
-                });
-            }
-        });
         let Some(view) = self.lock_report(token,locked,can_unlock) else { return };
         self.emit_patch(
             RC_DOMAIN_SECURITY,
@@ -1269,7 +1258,7 @@ pub unsafe extern "C" fn rc_ime_event(
                 let eng = &rt.engine;
                 if !eng.in_foreground() { return RC_ERR_REJECTED; }
                 let result = rt.callback.session(eng, token, |c| {
-                    if !c.connected || !c.input.unlocked { return Ok(false); }
+                    if !c.connected { return Ok(false); }
                     let tap = |scan| eng.send_session_key(token, scan, true) && eng.send_session_key(token, scan, false);
                     match c.input.ime_edit(generation, edit) {
                         ImeEffect::None => Ok(true),
@@ -1433,13 +1422,11 @@ mod tests {
     }
 
     #[test]
-    fn gyro_and_keyboard_are_session_local_and_lock_fails_closed() {
+    fn gyro_and_keyboard_are_session_local_and_suspend_clears_state() {
         use rc_mobile::input::keyboard::{ImeEdit,ImeEffect};
         let mut i = input::Input::default();
         let cmd = |v| serde_json::from_value(v).unwrap();
         let enable = || cmd(json!({"op":"set_gyro","token":9,"mode":"mouse","sensitivity":1.}));
-        assert_eq!(i.command(enable())["ok"],false);
-        i.lock_state(false);
         assert_eq!(i.command(enable())["ok"],true);
         assert_eq!(i.gyro([0.,-1.,0.],0.01,0),Ok(input::GyroOutput::Mouse([4,0])));
         let pad=GamepadState {slot:0,active_mask:1,buttons:1,lx:42,..Default::default()};
@@ -1462,9 +1449,8 @@ mod tests {
         i.probe(7,0.3,0.2);
         assert!(i.target(8,4).is_none());
         assert_eq!(i.target(7,4).unwrap()["opened_bar"],true);
-        i.lock_state(true);
+        i.suspend();
         assert_eq!(i.gyro([0.,-1.,0.],0.01,0),Err(RC_ERR_REJECTED));
-        i.lock_state(false);
         i.command(cmd(json!({"op":"ime_transition","token":9,"intent":"open_direct"})));
         assert_eq!(i.ime_edit(go,ImeEdit::Commit("stale")),ImeEffect::None);
         let mut editors = editor::Editors::default();

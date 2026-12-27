@@ -632,7 +632,6 @@ data class RcUiState(
     val privacyNotice: String = "",
     val pendingPrivacy: Boolean? = null,
     val remoteLocked: Boolean = false,
-    val unlockedInputToken: Long? = null,
     val keyboardEpoch: Long = 0,
     val nativeInputForeground: Boolean = true,
     val remoteCanUnlock: Boolean = false,
@@ -683,7 +682,7 @@ data class RcUiState(
 
     internal fun allowsKeyboard(token: Long, activeToken: Long, foreground: Boolean) =
         foreground && nativeInputForeground && layer == AppLayer.Fullscreen && sessionPhase == SessionPhase.Connected &&
-            sessionToken == token && activeToken == token && unlockedInputToken == token && !remoteLocked
+            sessionToken == token && activeToken == token
 
     val dpiMonitor: MonitorInfo?
         get() = monitors.getOrNull(currentMonitorIndex)?.takeIf {
@@ -716,7 +715,6 @@ data class RcUiState(
         privacyNotice = "",
         pendingPrivacy = null,
         remoteLocked = false,
-        unlockedInputToken = null,
         remoteCanUnlock = false,
         unlockBusy = false,
         unlockError = null,

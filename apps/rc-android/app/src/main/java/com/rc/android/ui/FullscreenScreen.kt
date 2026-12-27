@@ -595,8 +595,9 @@ fun FullscreenScreen(
     LaunchedEffect(kbmOpen) {
         if (!kbmOpen) { kbmEditing = false; kbmTesting = false }
     }
-    val gyroController = remember(morphCtx, state.unlockedInputToken) {
-        VirtualKbmGyroController(morphCtx, state.unlockedInputToken) { liveSurface?.canFeed == true }
+    val connectedToken = state.sessionToken.takeIf { state.sessionPhase == SessionPhase.Connected && it != 0L }
+    val gyroController = remember(morphCtx, connectedToken) {
+        VirtualKbmGyroController(morphCtx, connectedToken) { liveSurface?.canFeed == true }
     }
     var displayRotation by remember(hostComposeView) {
         mutableIntStateOf(hostComposeView.display?.rotation ?: Surface.ROTATION_0)
@@ -829,7 +830,7 @@ fun FullscreenScreen(
     var lastTapNormY by remember { mutableFloatStateOf(0.5f) }
 
     var keyboard by remember(vm) { mutableStateOf<KeyboardBinding?>(null) }
-    val inputToken = state.unlockedInputToken.takeIf { inputUi }
+    val inputToken = connectedToken.takeIf { inputUi }
     DisposableEffect(hostComposeView, lifecycleOwner, inputToken, state.sessionPhase, state.hostMac, state.keyboardEpoch, state.nativeInputForeground) {
         var resumed = lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
         fun bind() {

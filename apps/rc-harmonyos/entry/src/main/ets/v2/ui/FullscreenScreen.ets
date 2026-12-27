@@ -746,8 +746,7 @@ export struct FullscreenScreen {
     this.syncGameMouseLifecycle();
   }
 
-  @Monitor('menuExpanded', 'isSheetCoveringDesktop', 'noDisplayActive', 'store.hintCode', 'store.hasFirstFrame', 'store.createDisplayOpen',
-    'store.inputUnlocked')
+  @Monitor('menuExpanded', 'isSheetCoveringDesktop', 'noDisplayActive', 'store.hintCode', 'store.hasFirstFrame', 'store.createDisplayOpen')
   onOverlayLifecycleChanged(): void {
     if (this.menuExpanded) {
       this.gameMouseArmedOnMenuOpen = this.gameMouse !== null && this.gameMouse.armed;

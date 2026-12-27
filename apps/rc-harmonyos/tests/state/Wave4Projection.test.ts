@@ -82,14 +82,16 @@ it('sends the seven relay-only async RPCs, preserves watch order and displays ac
   assert.deepEqual(notices, ['relay codes only', Texts.settingsRelayAddedPrefix(false) + 'test.invalid']);
 });
 
-it('only a focused, visible and explicitly unlocked desktop may own the current session', () => {
+it('a focused, visible desktop owns the current session even when remoteLocked is true', () => {
   const store = Object.assign(Object.create(klass.Store.prototype), { activeSessionToken: 7, layer: AppLayer.Fullscreen,
-    sessionPhase: SessionPhase.Connected, hintCode: 0, hasFirstFrame: true, inputUnlocked: false });
+    sessionPhase: SessionPhase.Connected, hintCode: 0, hasFirstFrame: true, remoteLocked: false });
   store.setDesktopInteractive(true);
   store.onWindowFocusChanged(true);
+  assert.equal(store.desktopInputActive, true);
   for (const token of [0, 6, 7]) {
-    store.handleStatePatch(12, JSON.stringify({ op: 'lock_state', token, locked: false }));
-    assert.equal(store.desktopInputActive, token === 7);
+    store.handleStatePatch(12, JSON.stringify({ op: 'lock_state', token, locked: true }));
+    assert.equal(store.remoteLocked, token === 7);
+    assert.equal(store.desktopInputActive, true);
   }
   store.onWindowFocusChanged(false);
   assert.equal(store.desktopInputActive, false);
@@ -109,12 +111,11 @@ it('only a focused, visible and explicitly unlocked desktop may own the current 
 });
 it('late A presentation and session-null events cannot retarget or close B', () => {
   const store = Object.create(klass.Store.prototype);
-  Object.assign(store, { activeSessionToken: 102, layer: AppLayer.Hub, controlPage: null, inputUnlocked: false });
+  Object.assign(store, { activeSessionToken: 102, layer: AppLayer.Hub, controlPage: null });
   store.applyView({ layer: 'fullscreen', session: { token: 101, page: 'files' } });
   assert.equal(store.layer, AppLayer.Hub);
   store.applyView({ layer: 'fullscreen', session: { token: 102, page: 'audio', unlock: 'unlocked' } });
   assert.equal(store.controlPage, 'audio');
-  assert.equal(store.inputUnlocked, false);
   store.applyView({ layer: 'devices', session: null });
   assert.equal(store.layer, AppLayer.Fullscreen);
 });

@@ -41,6 +41,5 @@ internal class KeyboardFixture(val rust: RustInputHost) {
 }
 
 internal fun withKeyboard(block: KeyboardFixture.() -> Unit) = RustInputHost().use {
-    it.request("test_lock_state", "locked" to false)
     KeyboardFixture(it).block()
 }

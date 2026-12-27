@@ -150,7 +150,6 @@ fn editor_timeline_restores_the_current_selection_and_both_directions() {
 #[test]
 fn release_armed_is_silent_and_leaves_owned_modifiers_alone() {
     let mut i = input::Input::default();
-    i.lock_state(false);
     i.command(serde_json::from_value(json!({"op":"modifier_setup","token":1,
         "lock_window_ms":100000,"meta_taps_start":false})).unwrap());
     let mut action = |a| {
@@ -182,8 +181,6 @@ fn release_armed_is_silent_and_leaves_owned_modifiers_alone() {
 fn invalidate_retires_only_pending_probe_not_owner_or_dismissal() {
     let mut i = input::Input::default();
     let invalidate = || serde_json::from_value(json!({"op":"auto_ime_invalidate","token":1})).unwrap();
-    assert_eq!(i.command(invalidate())["ok"], false);
-    i.lock_state(false);
     i.command(serde_json::from_value(json!({"op":"auto_ime_setup","token":1,"enabled":true,"bar_open":false})).unwrap());
     i.probe(1, 0.3, 0.4);
     assert_eq!(i.target(1, 42).unwrap()["opened_bar"], true);
@@ -462,7 +459,6 @@ fn one_tap_payload_owns_its_anchor_and_dismissal_reset_is_explicit() {
     };
     assert_eq!(p, ImePoint { x: 0.25, y: 0.75 });
     let mut i = input::Input::default();
-    i.lock_state(false);
     let setup = |clear| {
         serde_json::from_value(json!({"op":"auto_ime_setup","token":1,"bar_open":false,"enabled":true,"clear_dismissed":clear})).unwrap()
     };
@@ -490,7 +486,6 @@ fn one_tap_payload_owns_its_anchor_and_dismissal_reset_is_explicit() {
 #[test]
 fn modifier_responses_distinguish_identical_wire_edges() {
     let mut i = input::Input::default();
-    i.lock_state(false);
     let setup = i.command(
         serde_json::from_value(
             json!({"op":"modifier_setup","token":1,"lock_window_ms":380,"meta_taps_start":false}),
@@ -545,13 +540,10 @@ fn modifier_responses_distinguish_identical_wire_edges() {
 }
 
 #[test]
-fn received_unlock_is_necessary_but_not_sufficient_for_remote_input() {
+fn remote_input_requires_foreground_and_connected() {
     let mut core = SessionCore::default();
-    core.connected = true;
-    assert!(!core.input_available(true)); // No lock report.
-    core.input.lock_state(true);
     assert!(!core.input_available(true));
-    core.input.lock_state(false);
+    core.connected = true;
     assert!(!core.input_available(false));
     assert!(core.input_available(true));
     core.connected = false;
@@ -564,7 +556,6 @@ fn eight_modifiers_promote_independently_and_only_left_meta_taps_start() {
         i.command(serde_json::from_value(json!({"op":"modifier_action","token":1,"action":a})).unwrap())
     }
     let mut i = input::Input::default();
-    i.lock_state(false);
     i.command(serde_json::from_value(json!({"op":"modifier_setup","token":1,"lock_window_ms":100000,"meta_taps_start":true})).unwrap());
     for (key, edges, state) in [("meta", json!([["meta",true],["meta",false]]), "off"),
         ("right_meta", json!([]), "armed")] {
@@ -713,7 +704,6 @@ fn confirmed_tap_replaces_ordinary_up_with_single_ticketed_ime_tap_up() {
             })).unwrap();
             let mut s = surface::Surface::new(cfg).unwrap();
             let mut input = input::Input::default();
-            input.lock_state(false);
             input.command(serde_json::from_value(json!({
                 "op":"auto_ime_setup","token":1,"enabled":auto_ime,"bar_open":false
             })).unwrap());
@@ -796,10 +786,6 @@ mod pointer_order {
         assert_eq!(update(false, true), Err(RC_ERR_STALE_TOKEN));
         core.lock().unwrap().surface = Some(bound("direct"));
         core.lock().unwrap().connected = true;
-        assert_eq!(update(true, true), Err(RC_ERR_REJECTED)); // Unknown lock state.
-        core.lock().unwrap().input.lock_state(true);
-        assert_eq!(update(true, true), Err(RC_ERR_REJECTED));
-        core.lock().unwrap().input.lock_state(false);
         assert_eq!(update(true, false), Err(RC_ERR_REJECTED));
         assert_eq!(update(true, true), Ok(()));
         core.lock().unwrap().connected = false;
@@ -822,10 +808,6 @@ mod pointer_order {
         );
         assert_eq!(tick(false, true), Err(RC_ERR_STALE_TOKEN));
         core.lock().unwrap().connected = true;
-        assert_eq!(tick(true, true), Err(RC_ERR_REJECTED)); // No lock report.
-        core.lock().unwrap().input.lock_state(true);
-        assert_eq!(tick(true, true), Err(RC_ERR_REJECTED));
-        core.lock().unwrap().input.lock_state(false);
         assert_eq!(tick(true, false), Err(RC_ERR_REJECTED));
         assert_eq!(tick(true, true), Ok(native));
         core.lock().unwrap().surface = Some(bound("direct"));
@@ -840,7 +822,6 @@ mod pointer_order {
     impl Case {
         fn new(mode: &str) -> Self {
             let mut core = SessionCore { surface: Some(bound(mode)), ..Default::default() };
-            core.input.lock_state(false);
             for cmd in [
                 json!({"op":"auto_ime_setup","token":1,"enabled":false,"bar_open":false}),
                 json!({"op":"modifier_setup","token":1,"lock_window_ms":100000,"meta_taps_start":false}),
@@ -1199,7 +1180,26 @@ fn wave4_c_dispatch_and_patch_contract() {
                 for (k,stage,v) in [("preview1","preview",39),("preview2","preview",42),("finish","finish",0),("late","dispose",0)] {
                     record(k,session(101,json!({"action":"edit","control":"volume","stage":stage,"value":v})));
                 }
+                {
+                    let mut c = cb.core.lock().unwrap();
+                    c.token = 101;
+                    c.connected = true;
+                    c.surface = Some(surface::Surface::new(serde_json::from_value(live_geometry::config()).unwrap()).unwrap());
+                    c.input.command(serde_json::from_value(json!({"op":"modifier_setup","token":101,"lock_window_ms":380,"meta_taps_start":false})).unwrap());
+                    c.input.command(serde_json::from_value(json!({"op":"modifier_action","token":101,"action":{"kind":"lock","key":"ctrl"}})).unwrap());
+                }
                 cb.on_lock_state(101,true,false);
+                {
+                    let mut c = cb.core.lock().unwrap();
+                    let active = json!([
+                        c.surface.is_some(),
+                        c.input_available(true),
+                        c.input.modifiers_down(),
+                        c.input.command(serde_json::from_value(json!({"op":"set_gyro","token":101,"mode":"mouse","sensitivity":1})).unwrap())["ok"],
+                        input_guard(Some(c), true).is_ok(),
+                    ]);
+                    record("locked_active", active);
+                }
                 record("locked_edit", edit(json!({"kind":"undo"})));
                 record("locked_preview", exercise_preview(101));
                 let rejected: Vec<_> = [
@@ -1346,6 +1346,8 @@ fn wave4_c_dispatch_and_patch_contract() {
     assert_eq!(event("late"),json!({"ok":true,"commit":null}));
     assert_eq!(event("old"),json!({"ok":false,"error":"stale token"}));
     assert_eq!(event("late_leave"),event("old"));
+    assert!(log.iter().any(|(d,p)| *d==RC_DOMAIN_SECURITY && p["token"]==101 && p["op"]=="lock_state" && p["locked"]==true && p["can_unlock"]==false));
+    assert_eq!(event("locked_active"), json!([true, true, true, true, true]));
     assert_eq!(event("cannot_unlock"),json!({"ok":true,"unlock":"locked_unavailable","saved":null}));
     assert_eq!(event("vault"),json!({"ok":true,"unlock":"locked","saved":{"kind":"pin","automatic":false}}));
     let bs=&event("b")["view"]["session"];

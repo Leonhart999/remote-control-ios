@@ -36,6 +36,11 @@ pub fn enabled() -> bool {
 thread_local! {
     /// The desktop this thread was last attached to by `follow`, its name, and when it was last verified.
     static CURRENT: RefCell<Option<(isize, String, Instant)>> = const { RefCell::new(None) };
+    static DESKTOP_EPOCH: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+pub(crate) fn desktop_epoch() -> u64 {
+    DESKTOP_EPOCH.with(std::cell::Cell::get)
 }
 
 /// Opens the input desktop; the caller closes the handle.
@@ -121,6 +126,7 @@ fn follow_input(max_age: Duration, touch_only: bool) -> Result<Option<String>> {
             let _ = CloseDesktop(HDESK(old as *mut _));
         }
     }
+    DESKTOP_EPOCH.with(|e| e.set(e.get().wrapping_add(1)));
     let t = std::thread::current();
     crate::log!("thread {} now on desktop {name}", t.name().unwrap_or("?"));
     Ok(Some(name))
@@ -179,13 +185,25 @@ fn touch_desktop_state(input: &str, follow: bool, current: Option<&str>) -> Touc
     }
 }
 
+fn is_lock_screen_active(session_locked: Option<bool>, winlogon_desktop: bool, uac_running: bool) -> bool {
+    match session_locked {
+        Some(true) => true,
+        Some(false) => winlogon_desktop && !uac_running,
+        None => winlogon_desktop,
+    }
+}
+
 /// Whether the lock/login screen is currently active (either via WTS session lock —
-/// including Windows 11's LockApp on the Default desktop — or on the Winlogon desktop).
+/// including Windows 11's LockApp on the Default desktop — or on the Winlogon desktop,
+/// excluding UAC prompts while the session is unlocked).
 pub fn lock_screen_shown() -> bool {
-    if session_locked(enabled()) == Some(true) {
+    let locked = session_locked(enabled());
+    if locked == Some(true) {
         return true;
     }
-    is_winlogon_desktop()
+    let winlogon = is_winlogon_desktop();
+    let uac = locked == Some(false) && winlogon && process_running("consent.exe");
+    is_lock_screen_active(locked, winlogon, uac)
 }
 
 /// Whether the current input desktop is strictly `Winlogon`.
@@ -566,6 +584,19 @@ mod tests {
         assert!(!is_user_desktop_active(Some(true), Some("Default")));
         assert!(!is_user_desktop_active(Some(false), Some("Winlogon")));
         assert!(!is_user_desktop_active(Some(false), None));
+    }
+
+    #[test]
+    fn lock_screen_active_excludes_uac_while_unlocked() {
+        use super::is_lock_screen_active;
+        assert!(is_lock_screen_active(Some(true), false, false));
+        assert!(is_lock_screen_active(Some(true), true, true));
+        assert!(!is_lock_screen_active(Some(false), true, true));
+        assert!(is_lock_screen_active(Some(false), true, false));
+        assert!(!is_lock_screen_active(Some(false), false, false));
+        assert!(is_lock_screen_active(None, true, true));
+        assert!(is_lock_screen_active(None, true, false));
+        assert!(!is_lock_screen_active(None, false, false));
     }
 
     #[test]

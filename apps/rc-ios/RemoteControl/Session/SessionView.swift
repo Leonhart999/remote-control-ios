@@ -57,6 +57,10 @@ struct SessionView: View {
             && ((model.hintCode == AppModel.lockedHintCode && !model.hasFirstFrame) || unlockDialogOpen)
     }
 
+    private var unlockOverlayShown: Bool {
+        lockOverlayVisible && !model.hasNoDisplay && !controlCenterOpen
+    }
+
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
@@ -179,7 +183,7 @@ struct SessionView: View {
             }
 
             ZStack {
-                if lockOverlayVisible && !model.hasNoDisplay && !controlCenterOpen {
+                if unlockOverlayShown {
                     Color.black.opacity(0.56)
                         .ignoresSafeArea()
                         .contentShape(Rectangle())
@@ -271,12 +275,14 @@ struct SessionView: View {
                     m?.fireModifierChordText(text)
                 }
             )
+            model.setUnlockOverlayPresented(unlockOverlayShown)
             model.syncAutoIme(barOpen: keyBarOpen)
             modifiers.beforeChange = { [weak s = screen] in s?.flushPendingTap() }
             pcKeyboard.beforeRemoteInput = { [weak s = screen] in s?.flushPendingTap() }
             wakeToolbar()
         }
         .onDisappear {
+            model.setUnlockOverlayPresented(false)
             dimWork?.cancel()
             dimWork = nil
             pcKeyboard.releaseAll()
@@ -311,6 +317,12 @@ struct SessionView: View {
             if !enabled { keyBarAutoOpened = false }
             model.syncAutoIme(barOpen: keyBarOpen)
         }
+        .onChange(of: unlockOverlayShown) { shown in
+            model.setUnlockOverlayPresented(shown)
+            if shown && keyBarOpen {
+                closeKeyBar(restoreFocus: false)
+            }
+        }
         .onChange(of: model.remoteLocked) { locked in
             if !locked {
                 unlockDialogOpen = false
@@ -319,10 +331,6 @@ struct SessionView: View {
                 unlockBusyResetWork?.cancel()
                 unlockBusyResetWork = nil
             }
-        }
-        .onChange(of: model.inputUnlocked) { unlocked in
-            if unlocked { model.syncAutoIme(barOpen: keyBarOpen) }
-            else if keyBarOpen { closeKeyBar(restoreFocus: false) }
         }
         .onChange(of: model.activeDevice?.id) { _ in
             unlockDialogOpen = false

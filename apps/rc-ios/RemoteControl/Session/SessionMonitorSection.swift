@@ -224,7 +224,7 @@ struct SessionMonitorSection: View {
                     systemImage: model.hostMac ? "xmark.octagon" : "key.horizontal"
                 )
             }
-            .disabled(model.phase != .connected || !model.canSendSessionInput || model.remoteLocked || (!model.hostMac && model.hostLinux))
+            .disabled(model.phase != .connected || !model.canSendSessionInput || (!model.hostMac && model.hostLinux))
 
             if model.remoteLocked && model.remoteCanUnlock {
                 Button(action: model.triggerManualUnlock) {

@@ -118,7 +118,6 @@ pub(super) fn tap_payload(kind: u8, bytes: &[u8]) -> Option<(u32, Option<ImePoin
 
 pub(super) struct Input {
     clock: Instant,
-    pub(super) unlocked: bool,
     gyro: Option<(AimMode, GyroAim, f32, Option<u8>)>,
     pads: GamepadSlots,
     reported: u8,
@@ -132,7 +131,6 @@ impl Default for Input {
     fn default() -> Self {
         Self {
             clock: Instant::now(),
-            unlocked: false,
             gyro: None,
             pads: Default::default(),
             reported: 0,
@@ -145,12 +143,6 @@ impl Default for Input {
     }
 }
 impl Input {
-    pub fn lock_state(&mut self, locked: bool) {
-        self.unlocked = !locked;
-        if locked {
-            self.suspend();
-        }
-    }
     pub fn shift_down(&self) -> bool {
         self.modifiers.as_ref().is_some_and(|m| m.wire_down(Modifier::Shift) || m.wire_down(Modifier::RightShift))
     }
@@ -169,9 +161,6 @@ impl Input {
 
     pub fn command(&mut self, cmd: Command) -> Value {
         use Command::*;
-        if !self.unlocked {
-            return json!({"ok":false,"error":"input unavailable"});
-        }
         let now = self.clock.elapsed().as_millis() as u64;
         match cmd {
             SetGyro {

@@ -36,10 +36,6 @@ fn main() {
                     &mut |a| if let gesture::Action::Viewport { pan, zoom } = a { result = (zoom, pan) });
                 serde_json::json!([result.0, result.1.x, result.1.y])
             }
-            "test_lock_state" => {
-                input.lock_state(req["locked"].as_bool().unwrap());
-                serde_json::json!({"ok": true})
-            }
             "test_ime_commit" => {
                 let generation = req["generation"].as_u64().unwrap();
                 match input.ime_edit(generation, keyboard::ImeEdit::Commit(req["text"].as_str().unwrap())) {

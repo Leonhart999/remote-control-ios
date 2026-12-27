@@ -1544,7 +1544,6 @@ struct SessionControlCenter: View {
                 VStack(spacing: 9) {
                     let sysKeyDisabled = model.phase != .connected
                         || !model.canSendSessionInput
-                        || model.remoteLocked
                         || (!model.hostMac && model.hostLinux)
                     Button {
                         playFeedbackHaptic(level: model.feedbackPrefs.uiHaptic, style: .light)

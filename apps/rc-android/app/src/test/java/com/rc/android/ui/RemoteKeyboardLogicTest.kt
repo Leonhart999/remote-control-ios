@@ -294,23 +294,23 @@ class RemoteKeyboardLogicTest {
         assertTrue(edges.isEmpty())
     }
 
-    @Test fun keyboardRequiresActiveForegroundConnectedExplicitlyUnlockedFullscreen() {
+    @Test fun keyboardRequiresActiveForegroundConnectedFullscreenEvenWhenRemoteLocked() {
         val live = RcUiState(layer = AppLayer.Fullscreen, sessionPhase = SessionPhase.Connected,
-            sessionToken = 77, unlockedInputToken = 77)
+            sessionToken = 77)
         assertTrue(live.allowsKeyboard(77, 77, true))
+        assertTrue(live.copy(remoteLocked = true).allowsKeyboard(77, 77, true))
         assertFalse(live.allowsKeyboard(77, 77, false))
         assertFalse(live.allowsKeyboard(77, 76, true))
         assertFalse(live.allowsKeyboard(76, 77, true))
         for (blocked in listOf(live.copy(layer = AppLayer.Hub), live.copy(sessionPhase = SessionPhase.WaitingConsent),
             live.copy(sessionPhase = SessionPhase.Paused), live.copy(sessionPhase = SessionPhase.Disconnected),
-            live.copy(remoteLocked = true), live.copy(unlockedInputToken = null),
-            live.copy(unlockedInputToken = 76), live.copy(nativeInputForeground = false)))
+            live.copy(nativeInputForeground = false)))
             assertFalse(blocked.allowsKeyboard(77, 77, true))
     }
 
     @Test fun controllerInputRequiresAnInteractiveVideoEvenWhenWindowFocusIsRetained() {
         val live = RcUiState(layer = AppLayer.Fullscreen, sessionPhase = SessionPhase.Connected,
-            sessionToken = 77, unlockedInputToken = 77, hasFirstFrame = true)
+            sessionToken = 77, hasFirstFrame = true)
         assertTrue(live.interactiveVideo)
         for (blocked in listOf(live.copy(controlPage = "root"), live.copy(createDisplayOpen = true),
             live.copy(hasFirstFrame = false), live.copy(hintCode = HINT_RDP), live.copy(hintCode = HINT_NO_DISPLAY),
@@ -328,11 +328,6 @@ class RemoteKeyboardLogicTest {
         b.repeat(17, w); b.keyUp(17, w); b.shortcut(46)
         assertNull(b.commit(7) { error("revoked editor submitted text") })
         assertNull(b.press(Scan.SHIFT))
-        assertTrue(edges.isEmpty())
-        allowed = true
-        rust.request("test_lock_state", "locked" to true)
-        assertNull(b.keyDown(17))
-        b.shortcut(46)
         assertTrue(edges.isEmpty())
     }
 

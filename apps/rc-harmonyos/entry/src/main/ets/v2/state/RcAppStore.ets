@@ -890,7 +890,6 @@ export class RcAppStore {
   @Trace privacyNotice: string = '';
   @Trace pendingPrivacy: boolean | null = null;
   @Trace remoteLocked: boolean = false;
-  @Trace inputUnlocked: boolean = false;
   @Trace remoteCanUnlock: boolean = false;
   @Trace unlockBusy: boolean = false;
   @Trace unlockError: string | null = null;
@@ -1217,7 +1216,7 @@ export class RcAppStore {
 
   get canSendSessionInput(): boolean {
     return this.windowFocused && windowEnv.pageVisible && this.layer === AppLayer.Fullscreen &&
-      this.activeSessionToken !== 0 && this.sessionPhase === SessionPhase.Connected && this.inputUnlocked &&
+      this.activeSessionToken !== 0 && this.sessionPhase === SessionPhase.Connected &&
       this.hasFirstFrame && !this.createDisplayOpen && !isBlockingHint(this.hintCode, this.hasFirstFrame);
   }
 
@@ -1402,7 +1401,6 @@ export class RcAppStore {
 
         const resetGamepad: boolean = phase !== SessionPhase.Connected && phase !== SessionPhase.Paused;
         if (resetGamepad) {
-          this.inputUnlocked = false;
           this.confirmedTouchMonitor = -1;
           this.hostSupportsMultiTouch = false;
           this.virtualGamepadOpen = false;
@@ -1594,7 +1592,6 @@ export class RcAppStore {
         } else if (op === 'lock_state') {
           const locked: boolean = readBool(obj, 'locked', false);
           const canUnlock: boolean = readBool(obj, 'can_unlock', false);
-          this.inputUnlocked = obj['locked'] === false;
           this.remoteLocked = locked;
           this.remoteCanUnlock = canUnlock;
           if (!locked) {
@@ -1644,7 +1641,6 @@ export class RcAppStore {
           }
         } else if (op === 'ime_target') {
           if (obj['seq'] === 0 && obj['field'] === 0) {
-            this.inputUnlocked = false;
             this.hostSupportsMultiTouch = false;
             this.gamepadDriverStatus = GDRIVER_UNKNOWN;
           }
@@ -2137,7 +2133,6 @@ export class RcAppStore {
     this.privacyAllowed = false;
     this.privacyNotice = '';
     this.pendingPrivacy = null;
-    this.inputUnlocked = false;
     this.remoteLocked = false;
     this.remoteCanUnlock = false;
     this.unlockBusy = false;

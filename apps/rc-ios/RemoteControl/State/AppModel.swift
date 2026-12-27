@@ -98,7 +98,6 @@ final class AppModel: ObservableObject {
     @Published private(set) var canRetryPrivacyWithOverlay = false
     private var privacyReported = false
     @Published private(set) var remoteLocked = false
-    @Published private(set) var inputUnlocked = false
     @Published private(set) var remoteCanUnlock = false
     @Published private(set) var remoteRelativeMouse = false
     @Published private(set) var unlockCredentials: [String: UnlockCredentialMeta] = [:] {
@@ -216,6 +215,7 @@ final class AppModel: ObservableObject {
     private var hasVdisplayPreferences = false
     private var autoDisplayPromptHandled = false
     @Published private var hubSheetPresented = false
+    @Published private(set) var unlockOverlayPresented = false
     var sessionSheetPresented: Bool { hubSheetPresented || controlPage != nil }
     private var cursorGlyphs: [Int: CursorGlyph] = [:]
     /// Cursor ids, least recently used first. The host keeps 256 shapes by recent use and
@@ -1138,6 +1138,7 @@ final class AppModel: ObservableObject {
         shortcutLiveDisplayID = nil
         localAudioVolume = LocalAudioVolume()
         controlPage = nil
+        unlockOverlayPresented = false
         // For an explicit switch, discard video until this connection confirms the target.
         bridge.video.reset(sessionToken: initialDisplay == nil ? generation : 0, replaceRenderer: initialDisplay == nil)
         audioPlayer.reset(sessionToken: generation)
@@ -1240,6 +1241,7 @@ final class AppModel: ObservableObject {
         localAudioVolume = LocalAudioVolume()
         resetMonitorSwitch()
         controlPage = nil
+        unlockOverlayPresented = false
         audioPlayer.reset(sessionToken: 0)
         bridge.video.reset(sessionToken: 0)
         io.async {
@@ -1306,6 +1308,7 @@ final class AppModel: ObservableObject {
         onReleasedAll()
         hubWindows = WindowCardOrder.reconcile(shown: [], incoming: streamWindowList)
         hubSheetPresented = false
+        unlockOverlayPresented = false
         activeWindow = nil
         io.async {
             if restore { self.bridge.focusWindow(0) }
@@ -1501,7 +1504,6 @@ final class AppModel: ObservableObject {
     }
 
     private func resetHostInputCapabilities() {
-        inputUnlocked = false
         driverInstallTimeout?.cancel()
         driverInstallTimeout = nil
         gamepadDriver = .unknown
@@ -2144,7 +2146,14 @@ final class AppModel: ObservableObject {
     var hasLivePicture: Bool { backgroundSince == nil && layer == .fullscreen && phase == .connected && !previewNeedsFreshCapture && !monitorSwitch.isPending && hasFirstFrame && !hasBlockingHint && !(hasReportedMonitors && monitors.isEmpty) }
 
     var canSendSessionInput: Bool {
-        hasLivePicture && sessionGeneration != 0 && inputUnlocked && UIApplication.shared.applicationState == .active && !createVirtualDisplayOpen
+        hasLivePicture && sessionGeneration != 0 && UIApplication.shared.applicationState == .active
+            && !createVirtualDisplayOpen && !unlockOverlayPresented
+    }
+
+    func setUnlockOverlayPresented(_ presented: Bool) {
+        guard unlockOverlayPresented != presented else { return }
+        unlockOverlayPresented = presented
+        if presented { retireDirectIme() }
     }
 
     func tapKey(_ scan: Int) {
@@ -2168,12 +2177,12 @@ final class AppModel: ObservableObject {
     }
 
     func sendCtrlAltDel() {
-        guard !hostMac, !hostLinux, !remoteLocked else { return }
+        guard !hostMac, !hostLinux else { return }
         chord([Scan.ctrl, Scan.alt], Scan.delete)
     }
 
     func sendMacForceQuit() {
-        guard hostMac, !remoteLocked else { return }
+        guard hostMac else { return }
         chord([MacKeys.option, MacKeys.command], Scan.esc)
     }
 
@@ -2806,12 +2815,7 @@ final class AppModel: ObservableObject {
         let hostId = activeDevice?.id ?? ""
         let hasAuto = !hostId.isEmpty && unlockCredentials[hostId]?.auto == true
         let shouldAuto = unlockPolicy.onLockState(locked: locked, canUnlock: canUnlock, hasAutoCredential: hasAuto)
-        if locked && inputUnlocked {
-            onReleasedAll()
-            onPictureChange()
-        }
-        if inputUnlocked == locked { inputUnlocked = !locked }
-        if remoteLocked != unlockPolicy.remoteLocked { retireDirectIme(); remoteLocked = unlockPolicy.remoteLocked }
+        if remoteLocked != unlockPolicy.remoteLocked { remoteLocked = unlockPolicy.remoteLocked }
         if remoteCanUnlock != unlockPolicy.remoteCanUnlock { remoteCanUnlock = unlockPolicy.remoteCanUnlock }
         refreshCredentialRow()
         if shouldAuto, let cred = unlockVault.read(hostId: hostId) {

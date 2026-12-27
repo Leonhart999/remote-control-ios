@@ -23,12 +23,13 @@ use windows::Win32::{
         },
         Input::{
             KeyboardAndMouse::{
-                GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT,
-                KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, KEYEVENTF_UNICODE, MOUSE_EVENT_FLAGS,
-                MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
-                MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
-                MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP,
-                MOUSEINPUT, SendInput, VIRTUAL_KEY, VK_NUMLOCK,
+                GetAsyncKeyState, GetKeyboardLayout, HKL, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE,
+                KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE,
+                KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC, MOUSE_EVENT_FLAGS, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL,
+                MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
+                MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
+                MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, MapVirtualKeyExW, SendInput,
+                VIRTUAL_KEY, VK_NUMLOCK, VkKeyScanExW,
             },
             Pointer::{
                 POINTER_FLAG_CANCELED, POINTER_FLAG_DOWN, POINTER_FLAG_INCONTACT,
@@ -37,10 +38,11 @@ use windows::Win32::{
             },
         },
         WindowsAndMessaging::{
-            GetClassNameW, GetClientRect, GetClipCursor, GetCursorPos, GetForegroundWindow, GetSystemMetrics, MSG,
-            PM_NOREMOVE, PeekMessageW, PEN_FLAG_BARREL, PEN_FLAG_ERASER, PEN_FLAG_NONE, PEN_MASK_NONE,
-            POINTER_INPUT_TYPE, PEN_MASK_PRESSURE, PEN_MASK_TILT_X, PEN_MASK_TILT_Y, PT_PEN, PT_TOUCH, SM_CXVIRTUALSCREEN,
-            SM_CYVIRTUALSCREEN, SM_SWAPBUTTON, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SetCursorPos, XBUTTON1, XBUTTON2,
+            GetClassNameW, GetClientRect, GetClipCursor, GetCursorPos, GetForegroundWindow, GetSystemMetrics,
+            GetWindowThreadProcessId, MSG, PM_NOREMOVE, PeekMessageW, PEN_FLAG_BARREL, PEN_FLAG_ERASER, PEN_FLAG_NONE,
+            PEN_MASK_NONE, POINTER_INPUT_TYPE, PEN_MASK_PRESSURE, PEN_MASK_TILT_X, PEN_MASK_TILT_Y, PT_PEN, PT_TOUCH,
+            SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_SWAPBUTTON, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SetCursorPos,
+            XBUTTON1, XBUTTON2,
         },
     },
 };
@@ -113,8 +115,10 @@ pub struct Injector {
     buttons: [bool; 5],
     swap_primary: bool,
     pen_device: Option<Option<PointerDevice>>,
+    pen_desktop_epoch: u64,
     touch_device: Option<PointerDevice>,
     touch_slots: TouchSlots,
+    touch_fallback_id: Option<u8>,
     touch_log_at: [Option<Instant>; 3],
     touch_commit_at: Option<Instant>,
     touch_heartbeat_at: Option<Instant>,
@@ -136,17 +140,24 @@ struct FgAnchorCache {
 
 static REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-fn follow_desktop(force: bool) {
+/// Attaches to the input desktop when service desktop-following is enabled.
+/// Returns `true` when the input desktop is known to be non-Default (e.g. `Winlogon`).
+fn follow_desktop(force: bool) -> bool {
     static FAILED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let r = if force {
         crate::desktop::follow()
     } else {
         crate::desktop::follow_cached(Duration::from_millis(100))
     };
-    if let Err(e) = r {
-        let count = FAILED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-        if count.is_power_of_two() {
-            crate::log!("input: cannot follow the input desktop ({count} times): {e:#}");
+    match r {
+        Ok(Some(name)) => !name.eq_ignore_ascii_case("Default"),
+        Ok(None) => false,
+        Err(e) => {
+            let count = FAILED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if count.is_power_of_two() {
+                crate::log!("input: cannot follow the input desktop ({count} times): {e:#}");
+            }
+            false
         }
     }
 }
@@ -289,6 +300,120 @@ fn unicode_batches(line: &str, extra_info: usize, mut emit: impl FnMut(&[INPUT])
     if !batch.is_empty() { emit(&batch); }
 }
 
+fn active_keyboard_layout() -> HKL {
+    unsafe {
+        let fg = GetForegroundWindow();
+        let tid = if fg.0.is_null() { 0 } else { GetWindowThreadProcessId(fg, None) };
+        let hkl = GetKeyboardLayout(tid);
+        if hkl.0.is_null() { GetKeyboardLayout(0) } else { hkl }
+    }
+}
+
+fn current_lock_keys() -> u8 {
+    // The injection worker normally has no Windows message loop.
+    // Pump its input queue before asking Windows for toggle state.
+    let mut msg = MSG::default();
+    unsafe { let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE); }
+    crate::keys::lock_keys()
+}
+
+fn ascii_vk_scancode(ch: char, hkl: HKL) -> Option<(u16, bool)> {
+    let code = match ch {
+        '\x20'..='\x7e' | '\r' | '\t' | '\x08' => ch as u16,
+        '\n' => b'\r' as u16,
+        _ => return None,
+    };
+    let res = unsafe { VkKeyScanExW(code, hkl) };
+    if res == -1 {
+        return None;
+    }
+    let vk = (res & 0xFF) as u32;
+    let mods = ((res >> 8) & 0xFF) as u8;
+    if mods & !1 != 0 {
+        return None;
+    }
+    let scan = unsafe { MapVirtualKeyExW(vk, MAPVK_VK_TO_VSC, Some(hkl)) } as u16;
+    if scan == 0 {
+        return None;
+    }
+    Some((scan, (mods & 1) != 0))
+}
+
+fn scancode_text_batches(text: &str, caps_on: bool, hkl: HKL, extra_info: usize, mut emit: impl FnMut(&[INPUT])) {
+    const SCAN_LSHIFT: u16 = 0x2A;
+    if text.is_empty() { return; }
+    let mut batch = Vec::with_capacity(64);
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\r' && chars.peek() == Some(&'\n') {
+            continue;
+        }
+        if let Some((scan, mut shift)) = ascii_vk_scancode(ch, hkl) {
+            if ch.is_ascii_alphabetic() && caps_on {
+                shift = !shift;
+            }
+            let need = if shift { 4 } else { 2 };
+            if batch.len() + need > 64 {
+                emit(&batch);
+                batch.clear();
+            }
+            if shift {
+                batch.push(scan_key_input(SCAN_LSHIFT, true, extra_info));
+            }
+            batch.push(scan_key_input(scan, true, extra_info));
+            batch.push(scan_key_input(scan, false, extra_info));
+            if shift {
+                batch.push(scan_key_input(SCAN_LSHIFT, false, extra_info));
+            }
+        } else {
+            let need = 2 * ch.len_utf16();
+            if batch.len() + need > 64 {
+                emit(&batch);
+                batch.clear();
+            }
+            for &unit in ch.encode_utf16(&mut [0; 2]).iter() {
+                batch.extend(unicode_key_inputs(unit, extra_info));
+            }
+        }
+    }
+    if !batch.is_empty() { emit(&batch); }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TouchFallbackOp {
+    Move(u16, u16),
+    Button(bool),
+}
+
+fn touch_fallback_step(
+    active_id: &mut Option<u8>,
+    frame: &TouchFrame,
+    mut emit: impl FnMut(TouchFallbackOp) -> bool,
+) {
+    if let Some(id) = *active_id {
+        match frame.contacts().iter().find(|c| c.id == id) {
+            Some(c) if matches!(c.phase, TouchPhase::Up | TouchPhase::Cancel) => {
+                let _ = emit(TouchFallbackOp::Move(c.x, c.y));
+                let _ = emit(TouchFallbackOp::Button(false));
+                *active_id = None;
+            }
+            Some(c) => {
+                let _ = emit(TouchFallbackOp::Move(c.x, c.y));
+            }
+            None => {
+                let _ = emit(TouchFallbackOp::Button(false));
+                *active_id = None;
+            }
+        }
+        return;
+    }
+    if let Some(c) = frame.contacts().iter().find(|c| c.phase == TouchPhase::Down) {
+        if emit(TouchFallbackOp::Move(c.x, c.y)) && emit(TouchFallbackOp::Button(true)) {
+            *active_id = Some(c.id);
+        }
+    }
+}
+
 /// Moves the mouse one pixel and back: input, without a visible change.
 pub fn nudge() {
     send(&[mouse(1, 0, 0, MOUSEEVENTF_MOVE), mouse(-1, 0, 0, MOUSEEVENTF_MOVE)]);
@@ -393,8 +518,10 @@ impl Injector {
             buttons: [false; 5],
             swap_primary: false,
             pen_device: None,
+            pen_desktop_epoch: 0,
             touch_device: None,
             touch_slots: [None; MAX_TOUCH_CONTACTS],
+            touch_fallback_id: None,
             touch_log_at: [None; 3],
             touch_commit_at: None,
             touch_heartbeat_at: None,
@@ -513,6 +640,22 @@ impl Injector {
     pub fn cancel_touch(&mut self, reason: &str) {
         self.touch_log(TouchLog::Gate, reason, None);
         self.cancel_touch_if_safe();
+        self.release_touch_fallback();
+    }
+
+    fn release_touch_fallback(&mut self) {
+        if self.touch_fallback_id.take().is_some() && self.buttons[0] {
+            self.button(0, false);
+        }
+    }
+
+    fn touch_fallback_mouse(&mut self, frame: &TouchFrame) {
+        let mut active_id = self.touch_fallback_id;
+        touch_fallback_step(&mut active_id, frame, |op| match op {
+            TouchFallbackOp::Move(x, y) => self.try_move_to(x, y),
+            TouchFallbackOp::Button(down) => self.button(0, down),
+        });
+        self.touch_fallback_id = active_id;
     }
 
     fn cancel_touch_if_safe(&mut self) {
@@ -553,6 +696,11 @@ impl Injector {
         }
         use crate::desktop::TouchDesktop::*;
         let state = crate::desktop::touch_desktop();
+        if matches!(state, Ok(NotDefault)) {
+            self.accept_touch_desktop(state);
+            self.touch_fallback_mouse(frame);
+            return;
+        }
         let clean_down = fresh_touch_down(frame, self.touching());
         let first_attach = matches!(state, Ok(NeedsAttach)) && clean_down;
         let switched = matches!(state, Ok(Switched));
@@ -563,14 +711,18 @@ impl Injector {
             // Never carry an old gesture across desktops. An idle, clean DOWN
             // can start immediately after Default is attached and revalidated.
             match crate::desktop::follow_touch() {
-                Ok(Some(name)) if name.eq_ignore_ascii_case("Default") => {}
+                Ok(Some(name)) if name.eq_ignore_ascii_case("Default") => {
+                    self.release_touch_fallback();
+                }
                 Ok(_) => {
                     self.accept_touch_desktop(Ok(NotDefault));
+                    self.touch_fallback_mouse(frame);
                     return;
                 }
                 Err(e) => {
                     self.touch_log(TouchLog::Gate, "desktop_follow_failed", e.downcast_ref());
                     self.clear_touch(false);
+                    self.release_touch_fallback();
                     return;
                 }
             }
@@ -578,7 +730,10 @@ impl Injector {
                 return;
             }
         } else if !self.accept_touch_desktop(state) {
+            self.release_touch_fallback();
             return;
+        } else {
+            self.release_touch_fallback();
         }
         self.refresh_virtual_desktop(!self.touching());
         let was_touching = self.touching();
@@ -643,11 +798,37 @@ impl Injector {
         }
     }
 
+    fn clear_pen_device(&mut self) {
+        let fallback_held = self.pen_down && !matches!(self.pen_device, Some(Some(_)));
+        if let Some(Some(dev)) = self.pen_device.take() {
+            unsafe { dev.destroy() };
+        }
+        if fallback_held && self.buttons[0] {
+            self.button(0, false);
+        }
+        self.pen_down = false;
+    }
+
     fn ensure_pen_device(&mut self) -> Option<PointerDevice> {
+        let non_default = follow_desktop(false);
+        let epoch = crate::desktop::desktop_epoch();
+        if non_default || epoch != self.pen_desktop_epoch {
+            if self.pen_device.is_some() || epoch != self.pen_desktop_epoch {
+                self.clear_pen_device();
+                self.pen_desktop_epoch = epoch;
+            }
+            if non_default {
+                return None;
+            }
+        }
         if let Some(dev) = self.pen_device {
             return dev;
         }
-        follow_desktop(true);
+        let non_default = follow_desktop(true);
+        self.pen_desktop_epoch = crate::desktop::desktop_epoch();
+        if non_default {
+            return None;
+        }
         let dev = PointerApi::get().and_then(|api| api.device(PT_PEN, 1).ok());
         if dev.is_some() {
             crate::log!("input: initialized CreateSyntheticPointerDevice(PT_PEN)");
@@ -741,10 +922,10 @@ impl Injector {
                 },
             },
         };
-        follow_desktop(false);
         if dev.inject(&[info]).is_err() {
             follow_desktop(true);
-            if let Err(error) = dev.inject(&[info]) {
+            let Some(retry_dev) = self.ensure_pen_device() else { return; };
+            if let Err(error) = retry_dev.inject(&[info]) {
                 let count = REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
                 if count.is_power_of_two() { crate::log!("pen input refused by Windows ({count} times): {error}"); }
                 return;
@@ -780,7 +961,10 @@ impl Injector {
 
     fn query_unclipped_foreground_anchor(&mut self) -> Option<(RECT, i32, i32)> {
         const FG_ANCHOR_TTL: Duration = Duration::from_millis(50);
-        follow_desktop(false);
+        if follow_desktop(false) {
+            self.fg_anchor_cache = None;
+            return None;
+        }
         unsafe {
             let mut clip = RECT::default();
             if GetClipCursor(&mut clip).is_ok() && is_cursor_clipped(clip, self.virt) {
@@ -864,7 +1048,7 @@ impl Injector {
     fn button_with(&mut self, button: u8, down: bool, swapped: impl FnOnce() -> bool, emit: impl FnOnce(&[INPUT]) -> bool) -> bool {
         // An ordinary left-button transition supersedes fallback pen ownership,
         // even on failure. The held-button ledger still retries cleanup.
-        if button == 0 && matches!(self.pen_device, Some(None)) { self.pen_down = false; }
+        if button == 0 && !matches!(self.pen_device, Some(Some(_))) { self.pen_down = false; }
         // Both primary buttons share one mapping until the overlapping gesture ends.
         let physical = if button < 2 {
             if !self.buttons[0] && !self.buttons[1] { self.swap_primary = swapped(); }
@@ -945,11 +1129,7 @@ impl Injector {
         if crate::desktop::enabled() && crate::desktop::follow_cached(Duration::from_millis(100)).is_err() {
             return;
         }
-        // The injection worker normally has no Windows message loop.
-        // Create its input queue before asking Windows for toggle state.
-        let mut msg = MSG::default();
-        unsafe { let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE); }
-        let changed = (crate::keys::lock_keys() ^ mask) & valid;
+        let changed = (current_lock_keys() ^ mask) & valid;
         let mut inputs = Vec::with_capacity(6);
         for &(bit, vk, scan) in &crate::keys::LOCK_KEYS {
             if changed & bit == 0 || self.keys.contains(&scan) || unsafe { GetAsyncKeyState(i32::from(vk.0)) } < 0 {
@@ -965,8 +1145,15 @@ impl Injector {
         }
     }
 
-    /// Injects arbitrary UTF-8 text directly via `KEYEVENTF_UNICODE`.
+    /// Injects arbitrary UTF-8 text via `KEYEVENTF_UNICODE` on the Default desktop,
+    /// or hardware scan codes for ASCII on non-Default desktops (e.g. `Winlogon`).
     pub fn text(&mut self, text: &str) {
+        if follow_desktop(true) {
+            let caps_on = (current_lock_keys() & 1) != 0;
+            let hkl = active_keyboard_layout();
+            scancode_text_batches(text, caps_on, hkl, self.extra_info, |batch| { send(batch); });
+            return;
+        }
         for (i, line) in text.split('\n').enumerate() {
             if i != 0 {
                 self.key(0x1C, true);
@@ -980,7 +1167,7 @@ impl Injector {
     /// Windows 10/11 LogonUI often ignores or drops batched `KEYEVENTF_UNICODE` input on
     /// the Winlogon desktop, whereas physical scan codes behave identically to a keyboard.
     pub fn type_unlock_secret(&mut self, text: &str) {
-        let caps_on = (crate::keys::lock_keys() & 1) != 0;
+        let caps_on = (current_lock_keys() & 1) != 0;
         for ch in text.chars() {
             if let Some((scan, mut shift)) = ascii_to_us_scan(ch) {
                 if ch.is_ascii_alphabetic() && caps_on {
@@ -1044,6 +1231,7 @@ impl Injector {
             self.key(scan, false);
             self.keys.remove(&scan);
         }
+        self.touch_fallback_id = None;
         self.pen_down = false;
         self.release_buttons(send);
     }
@@ -1114,11 +1302,12 @@ fn is_cursor_clipped(c: RECT, virt: RECT) -> bool {
 }
 
 fn is_anchor_eligible_class_u16(class_u16: &[u16]) -> bool {
-    const EXCLUDED: [&[u8]; 4] = [
+    const EXCLUDED: [&[u8]; 5] = [
         b"Progman",
         b"WorkerW",
         b"Shell_TrayWnd",
         b"Shell_SecondaryTrayWnd",
+        b"#32770",
     ];
     !EXCLUDED.iter().any(|name| {
         class_u16.len() == name.len()
@@ -1150,7 +1339,7 @@ fn unclipped_foreground_anchor(
 ) -> Option<(RECT, i32, i32)> {
     if matches!(
         class_name,
-        "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+        "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "#32770"
     ) {
         return None;
     }
@@ -1206,8 +1395,8 @@ mod tests {
         // Locked game already holds ClipCursor: leave it untouched.
         let lock = RECT { left: 699, top: 399, right: 700, bottom: 400 };
         assert_eq!(unclipped_foreground_anchor(disp, virt, Some(lock), win, "LockedGame"), None);
-        // Desktop and taskbar must not be pinned.
-        for cls in ["Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"] {
+        // Desktop, taskbar, and standard Win32/UAC dialogs must not be pinned.
+        for cls in ["Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd", "#32770"] {
             assert_eq!(unclipped_foreground_anchor(disp, virt, Some(virt), disp, cls), None);
         }
         // Partially off-screen window is clamped to the streamed display.
@@ -1403,6 +1592,88 @@ mod tests {
             batches.push(batch.iter().map(|i| unsafe { i.Anonymous.ki.wScan }).collect::<Vec<_>>());
         });
         assert_eq!(batches, [vec![b'a' as u16; 62], vec![0xd83d, 0xd83d, 0xde00, 0xde00]]);
+    }
+
+    #[test]
+    fn scancode_text_batches_translate_ascii_and_fallback_non_ascii() {
+        let hkl = active_keyboard_layout();
+        let mut events = Vec::new();
+        scancode_text_batches("aA\r\n\t\x08中", false, hkl, 42, |batch| {
+            for i in batch {
+                let ki = unsafe { i.Anonymous.ki };
+                assert_eq!(ki.dwExtraInfo, 42);
+                events.push((ki.wScan, ki.dwFlags));
+            }
+        });
+        let (scan_a, shift_a) = ascii_vk_scancode('a', hkl).expect("scan for 'a'");
+        let (scan_upper, shift_upper) = ascii_vk_scancode('A', hkl).expect("scan for 'A'");
+        let (scan_enter, _) = ascii_vk_scancode('\n', hkl).expect("scan for '\\n'");
+        let (scan_tab, _) = ascii_vk_scancode('\t', hkl).expect("scan for '\\t'");
+        let (scan_bs, _) = ascii_vk_scancode('\x08', hkl).expect("scan for '\\x08'");
+        assert!(!shift_a && shift_upper);
+        let sc_down = KEYEVENTF_SCANCODE;
+        let sc_up = KEYEVENTF_SCANCODE | KEYEVENTF_KEYUP;
+        assert_eq!(
+            events,
+            vec![
+                (scan_a, sc_down),
+                (scan_a, sc_up),
+                (0x2A, sc_down),
+                (scan_upper, sc_down),
+                (scan_upper, sc_up),
+                (0x2A, sc_up),
+                (scan_enter, sc_down),
+                (scan_enter, sc_up),
+                (scan_tab, sc_down),
+                (scan_tab, sc_up),
+                (scan_bs, sc_down),
+                (scan_bs, sc_up),
+                (0x4E2D, KEYEVENTF_UNICODE),
+                (0x4E2D, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP),
+            ]
+        );
+    }
+
+    #[test]
+    fn touch_fallback_mouse_tracks_primary_contact_and_releases_cleanly() {
+        use crate::proto::TouchContact;
+        use TouchFallbackOp::*;
+        let c = |id, phase, x, y| TouchContact { id, phase, x, y };
+        let make = |contacts| TouchFrame::new(contacts).unwrap();
+        let mut active = None;
+        let mut log = Vec::new();
+
+        // Stray Move/Up before Down is ignored.
+        touch_fallback_step(&mut active, &make(vec![c(1, TouchPhase::Move, 10, 20)]), |op| { log.push(op); true });
+        assert!(active.is_none() && log.is_empty());
+
+        let mut record = |op| { log.push(op); true };
+
+        // Primary Down -> move + press.
+        touch_fallback_step(&mut active, &make(vec![c(2, TouchPhase::Down, 100, 200)]), &mut record);
+        assert_eq!(active, Some(2));
+
+        // Primary Move with secondary finger Down -> only primary moves.
+        touch_fallback_step(&mut active, &make(vec![c(2, TouchPhase::Move, 120, 210), c(5, TouchPhase::Down, 900, 900)]), &mut record);
+        assert_eq!(active, Some(2));
+
+        // Primary Up -> move + release.
+        touch_fallback_step(&mut active, &make(vec![c(2, TouchPhase::Up, 130, 220), c(5, TouchPhase::Move, 910, 910)]), &mut record);
+        assert_eq!(active, None);
+
+        // New Down then missing contact -> release without stuck button.
+        touch_fallback_step(&mut active, &make(vec![c(7, TouchPhase::Down, 50, 60)]), &mut record);
+        assert_eq!(active, Some(7));
+        touch_fallback_step(&mut active, &make(vec![c(5, TouchPhase::Move, 920, 920)]), &mut record);
+        assert_eq!(active, None);
+
+        assert_eq!(log, vec![
+            Move(100, 200), Button(true),
+            Move(120, 210),
+            Move(130, 220), Button(false),
+            Move(50, 60), Button(true),
+            Button(false),
+        ]);
     }
 
     #[test]

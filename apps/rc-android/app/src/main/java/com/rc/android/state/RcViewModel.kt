@@ -3329,8 +3329,6 @@ class RcViewModel : ViewModel(), NativeCallback {
             if (sessionGen.get() != sessionToken) it
             else it.copy(
                 remoteLocked = locked,
-                keyboardEpoch = if (locked && it.unlockedInputToken != null) it.keyboardEpoch + 1 else it.keyboardEpoch,
-                unlockedInputToken = if (locked) null else sessionToken,
                 remoteCanUnlock = canUnlock,
                 unlockBusy = if (!locked) false else it.unlockBusy,
                 unlockError = if (!locked) null else it.unlockError,
