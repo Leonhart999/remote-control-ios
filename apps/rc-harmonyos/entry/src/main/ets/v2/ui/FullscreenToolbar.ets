@@ -68,7 +68,6 @@ const SIDE_FINGER_THRESHOLD_VP: number = 48;
 const SIDE_CAP_PROXIMITY_VP: number = 14;
 const IDLE_DIM_DELAY_MS: number = 3500;
 const EDGE_TAB_DIM_DELAY_MS: number = 1400;
-const BLUR_IDLE_DISABLE_MS: number = 1400;
 
 // Android capsule's dark obsidian frosted glass (Air live-backdrop vs Fallback).
 const CAPSULE_AIR_FILL: Array<[string, number]> = [
@@ -487,7 +486,6 @@ export struct FullscreenToolbar {
   @Local private previewEdge: CapsuleEdge | null = null;
   @Local private dimmed: boolean = false;
   @Local private edgeTabDimmed: boolean = false;
-  @Local private blurActive: boolean = false;
   @Local private animScale: number = 1.0;
   @Local private sheenW: number = 0;
   @Local private sheenH: number = 0;
@@ -520,7 +518,6 @@ export struct FullscreenToolbar {
   private longPressTimerId: number = -1;
   private dimTimerId: number = -1;
   private edgeTabDimTimerId: number = -1;
-  private blurIdleTimerId: number = -1;
 
   @Computed
   get showZoomPill(): boolean {
@@ -558,17 +555,8 @@ export struct FullscreenToolbar {
   }
 
   @Computed
-  get useLiveBlur(): boolean {
-    if (!this.hasLiveBackdrop || this.isCollapsedEdgeTab || this.isIdleDimmed || this.menuExpanded) {
-      return false;
-    }
-    return (this.blurActive || this.dragging || this.inputBarOpen) &&
-      this.effectiveBlurRadius > 0;
-  }
-
-  @Computed
   get capsuleFillStops(): Array<[string, number]> {
-    const base: Array<[string, number]> = this.useLiveBlur ? CAPSULE_AIR_FILL : CAPSULE_FALLBACK_FILL;
+    const base: Array<[string, number]> = this.hasLiveBackdrop ? CAPSULE_AIR_FILL : CAPSULE_FALLBACK_FILL;
     return scaleGlassGradientStops(base, this.effectiveGlassTranslucency, 0.45);
   }
 
@@ -606,9 +594,7 @@ export struct FullscreenToolbar {
   onExternalDimTrigger(): void {
     if (!this.menuExpanded && !this.inputBarOpen && !this.dragging) {
       this.dimmed = true;
-      this.blurActive = false;
       this.clearDimTimer();
-      this.clearBlurIdleTimer();
       this.syncEdgeTabDimTimer();
       this.emitBlockedRect();
     }
@@ -618,15 +604,11 @@ export struct FullscreenToolbar {
   onMenuExpandedChanged(): void {
     if (this.menuExpanded) {
       this.dimmed = false;
-      this.blurActive = false;
       this.clearDimTimer();
-      this.clearBlurIdleTimer();
       this.syncEdgeTabDimTimer();
       this.emitBlockedRect();
     } else {
-      this.blurActive = true;
       this.syncEdgeTabDimTimer();
-      this.scheduleBlurIdleDisable();
       this.scheduleIdleDim();
     }
   }
@@ -635,14 +617,11 @@ export struct FullscreenToolbar {
   onInputBarOpenChanged(): void {
     if (this.inputBarOpen) {
       this.dimmed = false;
-      this.blurActive = true;
       this.clearDimTimer();
-      this.clearBlurIdleTimer();
       this.syncEdgeTabDimTimer();
       this.emitBlockedRect();
     } else {
       this.syncEdgeTabDimTimer();
-      this.scheduleBlurIdleDisable();
       this.scheduleIdleDim();
     }
   }
@@ -655,9 +634,7 @@ export struct FullscreenToolbar {
 
   aboutToAppear(): void {
     this.animScale = this.capsuleScale;
-    this.blurActive = true;
     this.syncCapsuleRim();
-    this.scheduleBlurIdleDisable();
     this.scheduleIdleDim();
   }
 
@@ -665,7 +642,6 @@ export struct FullscreenToolbar {
     this.clearDimTimer();
     this.clearLongPressTimer();
     this.clearEdgeTabDimTimer();
-    this.clearBlurIdleTimer();
   }
 
   private syncCapsuleRim(): void {
@@ -676,31 +652,6 @@ export struct FullscreenToolbar {
     } else {
       this.capsuleRimModifier.update(RcRadii.pill, 1.0, CAPSULE_SPECULAR_RIM_STOPS);
     }
-  }
-
-  private clearBlurIdleTimer(): void {
-    if (this.blurIdleTimerId >= 0) {
-      clearTimeout(this.blurIdleTimerId);
-      this.blurIdleTimerId = -1;
-    }
-  }
-
-  private scheduleBlurIdleDisable(): void {
-    this.clearBlurIdleTimer();
-    if (this.menuExpanded) {
-      this.blurActive = false;
-      return;
-    }
-    if (this.inputBarOpen || this.dragging) {
-      this.blurActive = true;
-      return;
-    }
-    this.blurIdleTimerId = setTimeout(() => {
-      this.blurIdleTimerId = -1;
-      if (!this.menuExpanded && !this.inputBarOpen && !this.dragging) {
-        this.blurActive = false;
-      }
-    }, BLUR_IDLE_DISABLE_MS);
   }
 
   private clearDimTimer(): void {
@@ -764,8 +715,6 @@ export struct FullscreenToolbar {
   }
 
   private wakeCapsule(): void {
-    this.blurActive = true;
-    this.scheduleBlurIdleDisable();
     if (this.dimmed) {
       this.dimmed = false;
       this.syncEdgeTabDimTimer();
@@ -1010,8 +959,6 @@ export struct FullscreenToolbar {
         this.dragging = true;
         this.wasDraggingThisGesture = true;
         this.previewEdge = null;
-        this.blurActive = true;
-        this.clearBlurIdleTimer();
         this.clearDimTimer();
         this.onHaptic();
       }, LONG_PRESS_DRAG_MS);
@@ -1072,7 +1019,6 @@ export struct FullscreenToolbar {
       if (wasDragging) {
         this.snapToEdge(snapEdge);
       }
-      this.scheduleBlurIdleDisable();
       this.scheduleIdleDim();
     }
   }
@@ -1137,10 +1083,8 @@ export struct FullscreenToolbar {
       this.onHaptic();
     }
     this.dimmed = false;
-    this.blurActive = true;
     this.syncEdgeTabDimTimer();
     this.emitBlockedRect();
-    this.scheduleBlurIdleDisable();
     this.scheduleIdleDim();
   }
 
@@ -1578,16 +1522,12 @@ export struct FullscreenToolbar {
           }
           .borderRadius(RcRadii.pill)
           .clip(true)
-          .backgroundEffect(
-            this.useLiveBlur
-              ? {
-                radius: this.effectiveBlurRadius,
-                saturation: 1.15,
-                brightness: 1.0,
-                color: '#00000000',
-              }
-              : undefined,
-          )
+          .backgroundEffect({
+            radius: this.effectiveBlurRadius,
+            saturation: this.hasLiveBackdrop && this.effectiveBlurRadius > 0 ? 1.15 : 1.0,
+            brightness: 1.0,
+            color: '#00000000',
+          })
           .linearGradient({
             angle: 180,
             colors: this.capsuleFillStops,
