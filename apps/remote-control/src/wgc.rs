@@ -666,10 +666,11 @@ fn serve_target(
 
 /// The helper's end: the agent process and the textures it fills.
 pub struct Agent {
+    /// Declared before `exec` so shared KeyedMutex textures drop before terminating the agent.
+    ring: Vec<(ID3D11Texture2D, IDXGIKeyedMutex)>,
     /// Its job is killed when dropped; closing its stdin ends it too.
     exec: term_proc::Exec,
     rx: mpsc::Receiver<Msg>,
-    ring: Vec<(ID3D11Texture2D, IDXGIKeyedMutex)>,
     /// The slot consumed last (see `again_with`).
     last: std::cell::Cell<Option<usize>>,
     /// Reusable scratch buffer for draining `self.rx` without per-frame allocations.

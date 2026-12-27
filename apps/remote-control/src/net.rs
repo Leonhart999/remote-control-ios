@@ -241,29 +241,231 @@ pub fn default_key_path() -> PathBuf {
     crate::service::user_data_dir().join("device.key")
 }
 
+#[cfg(windows)]
+const STALE_LEASE_MS: u64 = 6_000;
+/// Byte offset outside the lease payload so contenders can read the lease
+/// while the holder retains its mandatory `LockFileEx` byte-range lock.
+#[cfg(windows)]
+const ID_LOCK_OFFSET: u32 = 0x4000_0000;
+
+#[cfg(windows)]
+fn unbiased_ms() -> u64 {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn QueryUnbiasedInterruptTime(unbiased_time: *mut u64) -> i32;
+    }
+    let mut t = 0u64;
+    unsafe {
+        let _ = QueryUnbiasedInterruptTime(&mut t);
+    }
+    t / 10_000
+}
+
+#[cfg(windows)]
+fn write_lease(mut f: &std::fs::File, unbiased_ms: u64) -> std::io::Result<()> {
+    use std::io::{Seek, SeekFrom, Write};
+    let payload = format!("pid={}\nunbiased_ms={}\n", std::process::id(), unbiased_ms);
+    f.seek(SeekFrom::Start(0))?;
+    f.write_all(payload.as_bytes())?;
+    f.set_len(payload.len() as u64)
+}
+
+#[cfg(windows)]
+fn parse_lease(s: &str) -> Option<(Option<u32>, u64)> {
+    if !s.ends_with('\n') {
+        return None;
+    }
+    let mut pid = None;
+    let mut unbiased = None;
+    for line in s.lines() {
+        if let Some(v) = line.strip_prefix("pid=") {
+            pid = v.trim().parse::<u32>().ok();
+        } else if let Some(v) = line.strip_prefix("unbiased_ms=") {
+            unbiased = v.trim().parse::<u64>().ok();
+        }
+    }
+    Some((pid, unbiased?))
+}
+
+#[cfg(windows)]
+fn read_lease(mut f: &std::fs::File) -> Option<(Option<u32>, u64)> {
+    use std::io::{Read, Seek, SeekFrom};
+    f.seek(SeekFrom::Start(0)).ok()?;
+    let mut s = String::new();
+    f.read_to_string(&mut s).ok()?;
+    parse_lease(&s)
+}
+
+#[cfg(windows)]
+fn file_id(f: &std::fs::File) -> Option<(u32, u32, u32)> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::{
+        Foundation::HANDLE,
+        Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle},
+    };
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    unsafe {
+        GetFileInformationByHandle(HANDLE(f.as_raw_handle()), &mut info).ok()?;
+    }
+    Some((info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow))
+}
+
+#[cfg(windows)]
+fn same_file_at_path(f: &std::fs::File, path: &Path) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    let Some(id) = file_id(f) else {
+        return false;
+    };
+    let Ok(cur) = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(7)
+        .open(path)
+    else {
+        return false;
+    };
+    file_id(&cur) == Some(id)
+}
+
+#[cfg(windows)]
+fn rename_handle(handle: windows::Win32::Foundation::HANDLE, dst: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::{
+        Foundation::HANDLE,
+        Storage::FileSystem::{FILE_RENAME_INFO, FILE_RENAME_INFO_0, FileRenameInfo, SetFileInformationByHandle},
+    };
+    let dst = std::path::absolute(dst).unwrap_or_else(|_| dst.to_path_buf());
+    let wide: Vec<u16> = dst.as_os_str().encode_wide().collect();
+    if wide.is_empty() {
+        return false;
+    }
+    let name_bytes = wide.len() * size_of::<u16>();
+    let header_bytes = std::mem::offset_of!(FILE_RENAME_INFO, FileName);
+    let total_bytes = (header_bytes + name_bytes).max(size_of::<FILE_RENAME_INFO>());
+    let mut buf = vec![0u64; total_bytes.div_ceil(size_of::<u64>())];
+    unsafe {
+        let info = buf.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+        (*info).Anonymous = FILE_RENAME_INFO_0 { ReplaceIfExists: true };
+        (*info).RootDirectory = HANDLE::default();
+        (*info).FileNameLength = name_bytes as u32;
+        let dst_name = buf.as_mut_ptr().cast::<u8>().add(header_bytes).cast::<u16>();
+        std::ptr::copy_nonoverlapping(wide.as_ptr(), dst_name, wide.len());
+        SetFileInformationByHandle(handle, FileRenameInfo, buf.as_ptr().cast(), total_bytes as u32).is_ok()
+    }
+}
+
+#[cfg(windows)]
+fn cleanup_stale_files(path: &Path) {
+    let (Some(dir), Some(base)) = (path.parent(), path.file_name().and_then(|s| s.to_str())) else {
+        return;
+    };
+    let prefix = format!("{base}.stale.");
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if entry.file_name().to_str().is_some_and(|n| n.starts_with(&prefix)) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 /// Held by the one process whose endpoint is online with a device key. The
 /// relay keeps one connection per device id: when a second endpoint with the
 /// id connects, it tells the first "Another endpoint connected with the same
 /// endpoint id" and sends it nothing more. Session windows use keys of their
-/// own (see `ident`), so only a second lobby or host would clash. An
-/// exclusively opened file next to the key; Windows lets go of it when the
-/// process ends, however it ends.
+/// own (see `ident`), so only a second lobby or host would clash. On Windows,
+/// an exclusive byte-range lock (`LockFileEx`) with `FILE_SHARE_DELETE` and a
+/// refreshed unbiased-time lease lets a new process atomically move aside a
+/// zombie holder's stale lock handle via `SetFileInformationByHandle(FileRenameInfo)`.
 pub struct IdLock(#[allow(dead_code)] std::fs::File);
 
 impl IdLock {
     /// Waits up to `wait` for another process to let go.
     #[cfg(windows)]
     pub fn acquire(key: &Path, wait: Duration) -> Result<IdLock> {
-        use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+        use windows::Win32::{
+            Foundation::HANDLE,
+            Storage::FileSystem::{
+                DELETE, FILE_GENERIC_READ, FILE_GENERIC_WRITE, LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY,
+                LockFileEx,
+            },
+            System::IO::OVERLAPPED,
+        };
         const ERROR_SHARING_VIOLATION: i32 = 32;
+        const ERROR_LOCK_VIOLATION: i32 = 33;
+
         let mut name = key.file_name().unwrap_or_default().to_os_string();
         name.push(".online");
         let path = key.with_file_name(name);
+        if let Some(dir) = path.parent()
+            && !dir.as_os_str().is_empty()
+        {
+            let _ = std::fs::create_dir_all(dir);
+        }
         let until = std::time::Instant::now() + wait;
         loop {
-            match std::fs::OpenOptions::new().write(true).create(true).truncate(true).share_mode(0).open(&path) {
-                Ok(f) => return Ok(IdLock(f)),
+            let f = match std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .access_mode(FILE_GENERIC_READ.0 | FILE_GENERIC_WRITE.0 | DELETE.0)
+                .share_mode(7)
+                .open(&path)
+            {
+                Ok(f) => f,
                 Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION) => {
+                    if std::time::Instant::now() >= until {
+                        return Err(anyhow!(
+                            "another remote-control process is online with this device key ({})",
+                            key.display()
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                    continue;
+                }
+                Err(e) => return Err(anyhow!("{}: {e}", path.display())),
+            };
+
+            let handle = HANDLE(f.as_raw_handle() as *mut _);
+            let mut overlapped = OVERLAPPED::default();
+            overlapped.Anonymous.Anonymous.Offset = ID_LOCK_OFFSET;
+            match unsafe {
+                LockFileEx(
+                    handle,
+                    LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                    Some(0),
+                    1,
+                    0,
+                    &mut overlapped,
+                )
+            } {
+                Ok(()) => {
+                    if !same_file_at_path(&f, &path) {
+                        drop(f);
+                        continue;
+                    }
+                    let _ = write_lease(&f, unbiased_ms());
+                    cleanup_stale_files(&path);
+                    return Ok(IdLock(f));
+                }
+                Err(e) if (e.code().0 & 0xffff) == ERROR_LOCK_VIOLATION => {
+                    let now_ms = unbiased_ms();
+                    if let Some((pid, lease_ms)) = read_lease(&f)
+                        && now_ms.saturating_sub(lease_ms) > STALE_LEASE_MS
+                    {
+                        let mut stale_name = path.file_name().unwrap_or_default().to_os_string();
+                        stale_name.push(format!(".stale.{}.{now_ms}", pid.unwrap_or(0)));
+                        let stale_path = path.with_file_name(stale_name);
+                        let moved = rename_handle(handle, &stale_path);
+                        drop(f);
+                        if moved {
+                            continue;
+                        }
+                    } else {
+                        drop(f);
+                    }
                     if std::time::Instant::now() >= until {
                         return Err(anyhow!(
                             "another remote-control process is online with this device key ({})",
@@ -275,6 +477,12 @@ impl IdLock {
                 Err(e) => return Err(anyhow!("{}: {e}", path.display())),
             }
         }
+    }
+
+    /// Refreshes the Windows lease timestamp so contenders know this holder is alive.
+    #[cfg(windows)]
+    pub fn refresh(&self) {
+        let _ = write_lease(&self.0, unbiased_ms());
     }
 
     /// Unix: an exclusive `flock` on the file, which the system
@@ -1188,5 +1396,111 @@ mod tests {
         );
         assert_eq!((bw, kind), (None, PathKind::Direct));
         assert!((rtt - 10.0).abs() < 1e-6);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod id_lock_windows_tests {
+    use super::*;
+
+    fn temp_key(tag: &str) -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("rc-idlock-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let key = dir.join("device.key");
+        (dir, key)
+    }
+
+    #[test]
+    fn duration_zero_fails_immediately_while_live_lock_held() {
+        let (dir, key) = temp_key("zero-wait");
+        let lock = IdLock::acquire(&key, Duration::ZERO).unwrap();
+
+        let started = std::time::Instant::now();
+        assert!(IdLock::acquire(&key, Duration::ZERO).is_err());
+        assert!(started.elapsed() < Duration::from_secs(1));
+
+        drop(lock);
+        assert!(IdLock::acquire(&key, Duration::ZERO).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn read_lease_path(path: &Path) -> Option<(Option<u32>, u64)> {
+        use std::os::windows::fs::OpenOptionsExt;
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(7)
+            .open(path)
+            .ok()?;
+        read_lease(&f)
+    }
+
+    #[test]
+    fn refresh_updates_lease_timestamp() {
+        let (dir, key) = temp_key("refresh");
+        let lock = IdLock::acquire(&key, Duration::ZERO).unwrap();
+        let lock_path = dir.join("device.key.online");
+
+        let (pid1, t1) = read_lease_path(&lock_path).unwrap();
+        assert_eq!(pid1, Some(std::process::id()));
+
+        std::thread::sleep(Duration::from_millis(35));
+        lock.refresh();
+
+        let (pid2, t2) = read_lease_path(&lock_path).unwrap();
+        assert_eq!(pid2, Some(std::process::id()));
+        assert!(t2 > t1, "expected refreshed unbiased_ms ({t2}) > initial ({t1})");
+
+        drop(lock);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn truncated_lease_is_not_treated_as_stale() {
+        use std::io::{Seek, SeekFrom, Write};
+
+        assert_eq!(parse_lease("pid=42\nunbiased_ms=1"), None);
+        assert_eq!(parse_lease("pid=42\nunbiased_ms=1\n"), Some((Some(42), 1)));
+
+        let (dir, key) = temp_key("truncated-lease");
+        let lock = IdLock::acquire(&key, Duration::ZERO).unwrap();
+        let mut f = &lock.0;
+        f.seek(SeekFrom::Start(0)).unwrap();
+        let partial = b"pid=42\nunbiased_ms=1";
+        f.write_all(partial).unwrap();
+        f.set_len(partial.len() as u64).unwrap();
+
+        assert!(
+            IdLock::acquire(&key, Duration::ZERO).is_err(),
+            "truncated lease without trailing newline must not be moved aside as stale"
+        );
+
+        drop(lock);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_lease_while_locked_is_moved_aside_and_taken_over() {
+        let (dir, key) = temp_key("stale-takeover");
+        let zombie = IdLock::acquire(&key, Duration::ZERO).unwrap();
+        let lock_path = dir.join("device.key.online");
+
+        // Backdate the lease by > STALE_LEASE_MS while `zombie` still holds its LockFileEx handle.
+        let stale_ms = unbiased_ms().saturating_sub(STALE_LEASE_MS + 1_000);
+        write_lease(&zombie.0, stale_ms).unwrap();
+
+        let takeover = IdLock::acquire(&key, Duration::ZERO)
+            .expect("stale lock held by zombie handle must be moved aside and taken over");
+
+        // The new lock is live and blocks further zero-wait acquisitions.
+        assert!(IdLock::acquire(&key, Duration::ZERO).is_err());
+        assert!(same_file_at_path(&takeover.0, &lock_path));
+        assert!(!same_file_at_path(&zombie.0, &lock_path));
+        let (_, fresh_ms) = read_lease_path(&lock_path).unwrap();
+        assert!(unbiased_ms().saturating_sub(fresh_ms) <= STALE_LEASE_MS);
+
+        drop(takeover);
+        drop(zombie);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -64,11 +64,16 @@ const ENDSESSION_LOGOFF: usize = 0x8000_0000;
 /// logoff handoff so the supervising service can hold respawns until the new
 /// console session appears even if `WM_ENDSESSION` arrives before `SessionLogoff`.
 pub const LOGOFF_HANDOFF_EXIT: i32 = 42;
+/// Exit code returned by the helper when capture is poisoned and requires an
+/// immediate clean restart by the supervising service.
+pub const POISONED_RESTART_EXIT: i32 = 43;
 
 /// Whether this process is the background service's per-session helper (`install(true)`).
 static HELPER_MODE: AtomicBool = AtomicBool::new(false);
 /// True when a Windows logoff event (not a service stop event) triggered handoff.
 static LOGOFF_HANDOFF: AtomicBool = AtomicBool::new(false);
+/// True when poisoned capture recovery requested a helper restart.
+static POISONED_RESTART: AtomicBool = AtomicBool::new(false);
 
 /// Windows power management broadcast message and resume events.
 const WM_POWERBROADCAST: u32 = 0x0218;
@@ -162,11 +167,35 @@ pub fn requested() -> bool {
     *code().borrow() != 0
 }
 
+fn request_poisoned_restart_with(tx: &watch::Sender<u32>, helper_mode: bool, poisoned: &AtomicBool) {
+    if !helper_mode {
+        return;
+    }
+    tx.send_if_modified(|c| {
+        if *c == 0 {
+            poisoned.store(true, Ordering::Release);
+            *c = net::CLOSE_HANDOFF;
+            true
+        } else {
+            false
+        }
+    });
+}
+
+/// Requests a clean handoff shutdown so the supervising service restarts the
+/// helper immediately after poisoned capture recovery.
+pub fn request_poisoned_restart() {
+    request_poisoned_restart_with(code(), HELPER_MODE.load(Ordering::Acquire), &POISONED_RESTART);
+}
+
 /// Process exit code after `goaway` completes: `LOGOFF_HANDOFF_EXIT` for a
-/// Windows user sign-out handoff, `0` otherwise.
+/// Windows user sign-out handoff, `POISONED_RESTART_EXIT` for poisoned capture
+/// recovery, `0` otherwise.
 pub fn exit_code() -> i32 {
     if LOGOFF_HANDOFF.load(Ordering::Acquire) {
         LOGOFF_HANDOFF_EXIT
+    } else if POISONED_RESTART.load(Ordering::Acquire) {
+        POISONED_RESTART_EXIT
     } else {
         0
     }
@@ -376,5 +405,42 @@ mod tests {
         assert_eq!(console_close_code(CTRL_LOGOFF_EVENT, true), net::CLOSE_HANDOFF);
         assert_eq!(console_close_code(CTRL_SHUTDOWN_EVENT, true), net::CLOSE_SHUTDOWN);
         assert_eq!(console_close_code(CTRL_LOGOFF_EVENT, false), net::CLOSE_SHUTDOWN);
+    }
+
+    #[test]
+    fn poisoned_restart_exit_code_is_returned_unless_logoff_handoff_is_set() {
+        assert_eq!(POISONED_RESTART_EXIT, 43);
+        let prev_logoff = LOGOFF_HANDOFF.swap(false, Ordering::SeqCst);
+        let prev_poisoned = POISONED_RESTART.swap(true, Ordering::SeqCst);
+        let poisoned_code = exit_code();
+        LOGOFF_HANDOFF.store(true, Ordering::SeqCst);
+        let logoff_code = exit_code();
+        LOGOFF_HANDOFF.store(prev_logoff, Ordering::SeqCst);
+        POISONED_RESTART.store(prev_poisoned, Ordering::SeqCst);
+        assert_eq!(poisoned_code, POISONED_RESTART_EXIT);
+        assert_eq!(logoff_code, LOGOFF_HANDOFF_EXIT);
+    }
+
+    #[test]
+    fn poisoned_restart_requires_helper_mode_and_unclaimed_goaway() {
+        let (tx, _rx) = watch::channel(0u32);
+        let poisoned = AtomicBool::new(false);
+        request_poisoned_restart_with(&tx, false, &poisoned);
+        assert!(!poisoned.load(Ordering::Acquire));
+        assert_eq!(*tx.borrow(), 0);
+
+        for existing in [net::CLOSE_STOPPED, net::CLOSE_SHUTDOWN] {
+            let (tx, _rx) = watch::channel(existing);
+            let poisoned = AtomicBool::new(false);
+            request_poisoned_restart_with(&tx, true, &poisoned);
+            assert!(!poisoned.load(Ordering::Acquire));
+            assert_eq!(*tx.borrow(), existing);
+        }
+
+        let (tx, _rx) = watch::channel(0u32);
+        let poisoned = AtomicBool::new(false);
+        request_poisoned_restart_with(&tx, true, &poisoned);
+        assert!(poisoned.load(Ordering::Acquire));
+        assert_eq!(*tx.borrow(), net::CLOSE_HANDOFF);
     }
 }

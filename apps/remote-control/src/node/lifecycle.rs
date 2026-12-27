@@ -404,6 +404,32 @@ impl Node {
         let v6_wake = Arc::new(Notify::new());
         tokio::spawn(v6_loop(sh.clone(), v6_wake.clone()));
         tokio::spawn(resume_loop(sh.clone(), v6_wake));
+        #[cfg(windows)]
+        {
+            let sh_lock = sh.clone();
+            tokio::spawn(async move {
+                while !sh_lock.stopped.load(std::sync::atomic::Ordering::Relaxed) {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    if sh_lock.stopped.load(std::sync::atomic::Ordering::Relaxed) {
+                        break;
+                    }
+                    let sh_bg = sh_lock.clone();
+                    let held = tokio::task::spawn_blocking(move || {
+                        if let Some(lock) = sh_bg.lock.lock().unwrap().as_ref() {
+                            lock.refresh();
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                    .await
+                    .unwrap_or(false);
+                    if !held {
+                        break;
+                    }
+                }
+            });
+        }
         let node = Node { sh };
         Ok(node)
     }
@@ -439,8 +465,6 @@ impl Node {
             p.wake.notify_one();
         }
         self.goodbye(net::CLOSE_STOPPED).await;
-        self.sh.st.lock().unwrap().hosting = None;
-        self.sh.lock.lock().unwrap().take();
         log!("node stopped");
     }
 
@@ -549,6 +573,8 @@ impl Node {
             // removes them if the service really stops.
             self.shutdown_displays(os_shutdown, self.sh.opts.service && !os_shutdown);
         }
+        self.sh.st.lock().unwrap().hosting = None;
+        self.sh.lock.lock().unwrap().take();
     }
 
     #[cfg(windows)]

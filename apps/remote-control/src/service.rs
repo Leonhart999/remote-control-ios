@@ -362,6 +362,8 @@ enum HelperExitAction {
     WaitLogoff,
     /// Console already moved to a new session: respawn into the new session at once.
     ImmediateHandoff,
+    /// Helper exited cleanly for poisoned capture recovery: respawn at once without backoff.
+    ImmediateRestart,
     /// Unexpected exit in the active session: apply `quick_deaths` backoff.
     Backoff,
 }
@@ -380,6 +382,8 @@ fn classify_helper_exit(
         HelperExitAction::ImmediateHandoff
     } else if is_logoff_exit {
         HelperExitAction::WaitLogoff
+    } else if exit_code == goaway::POISONED_RESTART_EXIT as u32 {
+        HelperExitAction::ImmediateRestart
     } else {
         HelperExitAction::Backoff
     }
@@ -443,9 +447,30 @@ fn supervise(stop: &AtomicU8, logoff_session: &AtomicU32) {
                         quick_deaths = 0;
                         next_try = Instant::now();
                     }
+                    HelperExitAction::ImmediateRestart => {
+                        if lived >= Duration::from_secs(30) {
+                            log!(
+                                "helper in session {} exited for poisoned capture recovery (code {code}) after {:.0} s: restarting",
+                                h.session,
+                                lived.as_secs_f64()
+                            );
+                            quick_deaths = 0;
+                            next_try = Instant::now();
+                        } else {
+                            quick_deaths += 1;
+                            let delay = Duration::from_secs(1 << quick_deaths.min(5));
+                            log!(
+                                "helper in session {} exited for poisoned capture recovery (code {code}) after {:.0} s: backing off {} s",
+                                h.session,
+                                lived.as_secs_f64(),
+                                delay.as_secs()
+                            );
+                            next_try = Instant::now() + delay;
+                        }
+                    }
                     HelperExitAction::Backoff => {
                         log!("helper in session {} exited with code {code} after {:.0} s", h.session, lived.as_secs_f64());
-                        quick_deaths = if lived < Duration::from_secs(10) { quick_deaths + 1 } else { 0 };
+                        quick_deaths = if lived < Duration::from_secs(30) { quick_deaths + 1 } else { 0 };
                         next_try = Instant::now() + Duration::from_secs(1 << quick_deaths.min(5));
                     }
                 }
@@ -555,7 +580,9 @@ impl Helper {
     fn kill(self) {
         unsafe {
             let _ = TerminateProcess(self.process, 0);
-            let _ = WaitForSingleObject(self.process, 5000);
+            if WaitForSingleObject(self.process, 5000) == WAIT_TIMEOUT {
+                log!("helper pid {} did not exit within 5000 ms after TerminateProcess", self.pid);
+            }
         }
     }
 
@@ -711,6 +738,12 @@ mod tests {
         assert_eq!(classify_helper_exit(1, handoff, 2, Some(1), u32::MAX), HelperExitAction::ImmediateHandoff);
         // SCM SessionLogoff already armed logoff_wait even if Windows killed the helper with another code.
         assert_eq!(classify_helper_exit(1, 1, 1, Some(1), u32::MAX), HelperExitAction::WaitLogoff);
+        // Poisoned capture recovery restarts immediately in the active session unless
+        // a console handoff or logoff wait takes precedence.
+        let poisoned = goaway::POISONED_RESTART_EXIT as u32;
+        assert_eq!(classify_helper_exit(1, poisoned, 1, None, u32::MAX), HelperExitAction::ImmediateRestart);
+        assert_eq!(classify_helper_exit(1, poisoned, 2, None, u32::MAX), HelperExitAction::ImmediateHandoff);
+        assert_eq!(classify_helper_exit(1, poisoned, 1, Some(1), u32::MAX), HelperExitAction::WaitLogoff);
         // Genuine unexpected exit in the still-active session uses backoff.
         assert_eq!(classify_helper_exit(1, 1, 1, None, u32::MAX), HelperExitAction::Backoff);
     }

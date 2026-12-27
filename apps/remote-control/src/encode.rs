@@ -954,6 +954,7 @@ impl SwMfEncoder {
 impl Drop for SwMfEncoder {
     fn drop(&mut self) {
         unsafe {
+            let _ = self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
             let _ = self.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
             let _ = self.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
             if let Ok(s) = self.mft.cast::<IMFShutdown>() {
@@ -966,8 +967,10 @@ impl Drop for SwMfEncoder {
 impl Drop for MfEncoder {
     fn drop(&mut self) {
         unsafe {
+            let _ = self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
             let _ = self.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
             let _ = self.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
+            let _ = self.mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, 0);
             if let Ok(s) = self.mft.cast::<IMFShutdown>() {
                 let _ = s.Shutdown();
             }

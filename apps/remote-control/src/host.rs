@@ -521,7 +521,7 @@ async fn refuse_private_start_with_reason(conn: &Connection, send: &mut SendStre
 /// cancelled setup future) must not leave the capture and its power lease alive.
 struct StreamWorkers {
     shared: Arc<PipeShared>,
-    handles: Vec<std::thread::JoinHandle<()>>,
+    handles: Vec<(String, std::thread::JoinHandle<()>)>,
 }
 
 impl StreamWorkers {
@@ -530,7 +530,8 @@ impl StreamWorkers {
     }
 
     fn spawn(&mut self, name: &str, job: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
-        self.handles.push(std::thread::Builder::new().name(name.into()).spawn(job)?);
+        let handle = std::thread::Builder::new().name(name.into()).spawn(job)?;
+        self.handles.push((name.to_owned(), handle));
         Ok(())
     }
 
@@ -540,9 +541,43 @@ impl StreamWorkers {
         self.shared.notify_wake();
     }
 
-    fn join(&mut self) {
-        for handle in self.handles.drain(..) {
-            let _ = handle.join();
+    fn join_bounded(&mut self, timeout: Duration) -> Vec<String> {
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            use windows::Win32::{
+                Foundation::{HANDLE, WAIT_OBJECT_0},
+                System::Threading::WaitForMultipleObjects,
+            };
+
+            if self.handles.is_empty() {
+                return Vec::new();
+            }
+            let raw: Vec<HANDLE> = self.handles.iter().map(|(_, h)| HANDLE(h.as_raw_handle())).collect();
+            let timeout_ms = timeout.as_millis().min(u32::MAX as u128) as u32;
+            let wait = unsafe { WaitForMultipleObjects(&raw, true, timeout_ms) };
+            if wait == WAIT_OBJECT_0 {
+                for (_, handle) in self.handles.drain(..) {
+                    let _ = handle.join();
+                }
+                return Vec::new();
+            }
+            let mut stuck = Vec::new();
+            for (name, handle) in self.handles.drain(..) {
+                if !join_thread_bounded(handle, Duration::ZERO) {
+                    log!("stream worker '{name}' timed out on teardown; detaching");
+                    stuck.push(name);
+                }
+            }
+            stuck
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = timeout;
+            for (_, handle) in self.handles.drain(..) {
+                let _ = handle.join();
+            }
+            Vec::new()
         }
     }
 }
@@ -551,9 +586,54 @@ impl Drop for StreamWorkers {
     fn drop(&mut self) {
         if !self.handles.is_empty() {
             self.signal_stop();
-            self.join();
+            let stuck = self.join_bounded(Duration::from_millis(1000));
+            if !stuck.is_empty() {
+                log!("stream workers timed out on drop: {stuck:?}");
+            }
         }
     }
+}
+
+fn join_thread_bounded(handle: std::thread::JoinHandle<()>, timeout: Duration) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::{
+            Foundation::{HANDLE, WAIT_OBJECT_0},
+            System::Threading::WaitForSingleObject,
+        };
+        let timeout_ms = timeout.as_millis().min(u32::MAX as u128) as u32;
+        if unsafe { WaitForSingleObject(HANDLE(handle.as_raw_handle()), timeout_ms) } == WAIT_OBJECT_0 {
+            let _ = handle.join();
+            true
+        } else {
+            false
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = timeout;
+        let _ = handle.join();
+        true
+    }
+}
+
+/// Owned guard for `PipeShared::display_op_lock` that can be moved into
+/// `spawn_blocking` closures so aborting the awaiting task cannot release the
+/// lock while a blocking display operation is still running.
+struct OwnedDisplayOpGuard(#[allow(dead_code)] tokio::sync::oneshot::Sender<()>);
+
+async fn lock_display_op_owned(sh: Arc<PipeShared>) -> OwnedDisplayOpGuard {
+    let (acquired_tx, acquired_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let _guard = sh.display_op_lock.lock().await;
+        if acquired_tx.send(()).is_ok() {
+            let _ = release_rx.await;
+        }
+    });
+    let _ = acquired_rx.await;
+    OwnedDisplayOpGuard(release_tx)
 }
 
 // An empty list, a failed enumeration and a pending display are different
@@ -1130,12 +1210,13 @@ async fn stream(
                 }).await;
                 return;
             }
-            let _display_op_guard = sh.display_op_lock.lock().await;
+            let display_op_guard = lock_display_op_owned(sh.clone()).await;
             if conn.close_reason().is_some() || sh.stop.load(Ordering::Relaxed) {
                 return;
             }
             let (conn_cancel, sh_cancel) = (conn.clone(), sh.clone());
             match tokio::task::spawn_blocking(move || {
+                let _guard = display_op_guard;
                 let _ = vd.cleanup_expired();
                 during_private_display_change(&conn_cancel, &sh_cancel, &p, Some(&vd), || vd.restore_remote_displays(&cid, &pname, &req, ||
                     conn_cancel.close_reason().is_some() || sh_cancel.stop.load(Ordering::Relaxed)))
@@ -1274,11 +1355,30 @@ async fn stream(
         // A finished control stream alone is not proof of a viewer exit or a host UI disconnect.
         conn.close(0u32.into(), b"desktop session ended");
     }
-    if let Some(audio_host) = audio_host {
-        let _ = tokio::task::spawn_blocking(move || drop(audio_host)).await;
-    }
     workers.signal_stop();
-    let _ = tokio::task::spawn_blocking(move || workers.join()).await;
+    let audio_teardown = async move {
+        if let Some(audio_host) = audio_host {
+            if tokio::time::timeout(
+                Duration::from_millis(700),
+                tokio::task::spawn_blocking(move || drop(audio_host)),
+            )
+            .await
+            .is_err()
+            {
+                log!("audio host teardown timed out; continuing session cleanup");
+            }
+        }
+    };
+    let workers_teardown = tokio::task::spawn_blocking(move || workers.join_bounded(Duration::from_millis(900)));
+    let ((), workers_res) = tokio::join!(audio_teardown, workers_teardown);
+    let stuck = workers_res.unwrap_or_default();
+    #[cfg(windows)]
+    if service && stuck.iter().any(|n| n == "capture") {
+        log!("capture worker timed out on teardown; requesting clean helper restart");
+        crate::goaway::request_poisoned_restart();
+    }
+    #[cfg(not(windows))]
+    let _ = stuck;
     if let Some(task) = restore_task {
         task.abort();
     }
@@ -1795,7 +1895,7 @@ async fn display_op_worker(
     let vdisplay = vdisplay.as_ref();
     let (peer_id, peer_name) = (peer_id.as_str(), peer_name.as_str());
     while let Some((msg, privacy_hold)) = queue.recv().await {
-        let _display_op_guard = sh.display_op_lock.lock().await;
+        let display_op_guard = lock_display_op_owned(sh.clone()).await;
         if queue.is_closed() || conn.close_reason().is_some() { break; }
         let generation = sh.output.generation();
         #[cfg(windows)]
@@ -1810,11 +1910,11 @@ async fn display_op_worker(
                     else { continue; };
                 if !shared_services && sh.monitors.active_id().as_deref() != Some(monitor_id.as_str()) { continue; }
                 let (conn, p, peer, state, vd) = (conn.clone(), privacy.clone(), peer_id.to_owned(), sh.clone(), vdisplay.cloned());
-                let result = tokio::task::spawn_blocking(move || {
+                let (result, _display_op_guard) = tokio::task::spawn_blocking(move || {
                     let result = during_private_display_change(&conn, &state, &p, vd.as_ref(), || p.set_display_dpi(&m, dpi_percent, &peer, session_id));
                     #[cfg(windows)]
                     let result = (result, crate::monitors::refresh_after_change(&state.monitors));
-                    result
+                    (result, display_op_guard)
                 }).await?;
                 #[cfg(windows)]
                 let (result, roster) = result;
@@ -1840,11 +1940,14 @@ async fn display_op_worker(
                 let cid = peer_id.to_string();
                 let pname = peer_name.to_string();
                 let (conn, p, state) = (conn.clone(), privacy.clone(), sh.clone());
-                let res = tokio::task::spawn_blocking(move || during_private_display_change(&conn, &state, &p, Some(&vd), ||
-                    vd.add_remote(&cid, &pname, d_kind, width, height, hz, dpi_percent)))
+                let res = tokio::task::spawn_blocking(move || {
+                    let res = during_private_display_change(&conn, &state, &p, Some(&vd), ||
+                        vd.add_remote(&cid, &pname, d_kind, width, height, hz, dpi_percent));
+                    (res, display_op_guard)
+                })
                 .await;
                 match res {
-                    Ok(Ok(info)) => {
+                    Ok((Ok(info), _display_op_guard)) => {
                         sh.target_window.store(0, Ordering::Release);
                         #[cfg(windows)]
                         if sh.monitors.private_primary().is_some() {
@@ -1868,7 +1971,7 @@ async fn display_op_worker(
                         let _ = wtx.send(crate::monitors::refresh_after_change(&sh.monitors));
                         notify_detached_monitors_changed();
                     }
-                    Ok(Err(e)) => {
+                    Ok((Err(e), _display_op_guard)) => {
                         let _ = wtx.send(Msg::VirtualDisplayError { message: format!("{e:#}") });
                     }
                     Err(e) => {
@@ -1925,15 +2028,16 @@ async fn display_op_worker(
                 let closed_id = id.clone();
                 let (conn, p, state) = (conn.clone(), privacy.clone(), sh.clone());
                 let res = tokio::task::spawn_blocking(move || {
-                    during_private_display_change(&conn, &state, &p, Some(&vd), || {
+                    let res = during_private_display_change(&conn, &state, &p, Some(&vd), || {
                         if vd.list().iter().any(|d| d.id.eq_ignore_ascii_case(&id)) {
                             close_detached_for_display(&id);
                         }
                         vd.close_by_id_if_present(&id)
-                    })
+                    });
+                    (res, display_op_guard)
                 }).await;
                 match res {
-                    Ok(Ok(closed)) => {
+                    Ok((Ok(closed), _display_op_guard)) => {
                         #[cfg(target_os = "macos")]
                         if closed.is_some() && sh.monitors.virtual_display_closed(&closed_id) {
                             sh.notify_wake();
@@ -1951,7 +2055,7 @@ async fn display_op_worker(
                         close_detached_for_display(&closed_id);
                         notify_detached_monitors_changed();
                     }
-                    Ok(Err(e)) => {
+                    Ok((Err(e), _display_op_guard)) => {
                         let _ = wtx.send(Msg::VirtualDisplayError { message: format!("{e:#}") });
                     }
                     Err(e) => {
@@ -1968,7 +2072,7 @@ async fn display_op_worker(
                     continue;
                 };
                 let status = vd.clone();
-                let cur_state = tokio::task::spawn_blocking(move || status.driver_state(true)).await?;
+                let (cur_state, display_op_guard) = tokio::task::spawn_blocking(move || (status.driver_state(true), display_op_guard)).await?;
                 match cur_state {
                     DriverState::Installed => {
                         let _ = wtx.send(driver_status_msg(DriverState::Installed));
@@ -1982,14 +2086,15 @@ async fn display_op_worker(
                         {
                             let res = tokio::task::spawn_blocking(move || {
                                 let r = vd.install_driver();
-                                (r, vd.driver_state(true))
+                                let st = vd.driver_state(true);
+                                (r, st, display_op_guard)
                             })
                             .await;
                             match res {
-                                Ok((Ok(()), st)) => {
+                                Ok((Ok(()), st, _display_op_guard)) => {
                                     let _ = wtx_clone.send(driver_status_msg(st));
                                 }
-                                Ok((Err(e), _)) => {
+                                Ok((Err(e), _, _display_op_guard)) => {
                                     let _ = wtx_clone.send(Msg::VirtualDisplayDriverStatus {
                                         status: VDRIVER_FAILED,
                                         error: format!("{e:#}"),
@@ -2029,7 +2134,7 @@ async fn display_op_worker(
                 let pname = peer_name.to_string();
                 if on {
                     let res = tokio::task::spawn_blocking(move || {
-                        p.enable_for_session(
+                        let res = p.enable_for_session(
                             session_id,
                             &cid,
                             &pname,
@@ -2038,10 +2143,11 @@ async fn display_op_worker(
                             &[],
                             crate::privacy::PrivacyRequest::Manual,
                             || close_detached_for_privacy(session_id),
-                        )
+                        );
+                        (res, display_op_guard)
                     }).await;
                     match res {
-                        Ok(Ok(outcome)) => {
+                        Ok((Ok(outcome), _display_op_guard)) => {
                             if outcome.pending {
                                 sh.output.resume();
                                 let _ = wtx.send(Msg::PrivacyScreenState {
@@ -2088,7 +2194,7 @@ async fn display_op_worker(
                                 }
                             }
                         }
-                        Ok(Err(e)) => {
+                        Ok((Err(e), _display_op_guard)) => {
                             #[cfg(windows)]
                             {
                                 let topology_uncertain = e.is::<crate::privacy::PhysicalTopologyUncertain>()
@@ -2128,16 +2234,17 @@ async fn display_op_worker(
                 } else {
                     let state = sh.clone();
                     let res = tokio::task::spawn_blocking(move || {
-                        state.monitors.restore_privacy(|| p.disable_from_peer(&cid, false))
+                        let res = state.monitors.restore_privacy(|| p.disable_from_peer(&cid, false));
+                        (res, display_op_guard)
                     }).await;
                     match res {
-                        Ok(Ok(())) => {
+                        Ok((Ok(()), _display_op_guard)) => {
                             sh.target_window.store(0, Ordering::Release);
                             sh.output.resume();
                             let _ = wtx.send(Msg::PrivacyScreenState { on: false, error: String::new(), allowed: allow_privacy, physical: false });
                             let _ = wtx.send(crate::monitors::refresh_after_change(&sh.monitors));
                         }
-                        Ok(Err(e)) => {
+                        Ok((Err(e), _display_op_guard)) => {
                             let _ = wtx.send(Msg::PrivacyScreenState {
                                 on: privacy.is_active(),
                                 error: format!("{e:#}"),
@@ -2197,11 +2304,11 @@ async fn display_op_worker(
             }
             #[cfg(not(target_os = "macos"))]
             Msg::SendSas => {
-                let r = tokio::task::spawn_blocking(crate::service::request_sas).await;
-                let sent = matches!(r, Ok(Ok(())));
+                let r = tokio::task::spawn_blocking(move || (crate::service::request_sas(), display_op_guard)).await;
+                let sent = matches!(r, Ok((Ok(()), _)));
                 log!("Ctrl+Alt+Del: {}", match r {
-                    Ok(Ok(())) => "sent".to_string(),
-                    Ok(Err(e)) => format!("{e:#}"),
+                    Ok((Ok(()), _)) => "sent".to_string(),
+                    Ok((Err(e), _)) => format!("{e:#}"),
                     Err(e) => format!("{e}"),
                 });
                 if !sent {
@@ -3076,7 +3183,15 @@ async fn control_loop(
         read = reader => {
             sh.output.close();
             drop(display_tx);
-            worker.await.map_err(anyhow::Error::from).and_then(|r| r).and(read)
+            match tokio::time::timeout(Duration::from_millis(500), &mut worker).await {
+                Ok(res) => res.map_err(anyhow::Error::from).and_then(|r| r).and(read),
+                Err(_) => {
+                    log!("display op worker timed out on teardown; aborting");
+                    worker.abort();
+                    let _ = worker.await;
+                    read
+                }
+            }
         }
         display = &mut worker => {
             sh.output.close();
@@ -3086,7 +3201,17 @@ async fn control_loop(
     #[cfg(any(windows, target_os = "macos"))]
     ime_session.close();
     drop(inj_tx);
-    let _ = tokio::task::spawn_blocking(move || inj_thread.join()).await;
+    let joined = tokio::time::timeout(
+        Duration::from_millis(550),
+        tokio::task::spawn_blocking(move || join_thread_bounded(inj_thread, Duration::from_millis(500))),
+    )
+    .await
+    .ok()
+    .and_then(|r| r.ok())
+    .unwrap_or(false);
+    if !joined {
+        log!("input injector thread timed out on teardown; detaching");
+    }
     // The viewer closing its window ends the stream; that is a normal exit.
     match result {
         Err(e) if format!("{e:#}").contains("closed") => Ok(()),
@@ -3165,7 +3290,7 @@ mod tests {
                 }
                 if count < 3 { return Err(std::io::Error::other("synthetic next spawn failure")); }
                 workers.signal_stop();
-                workers.join();
+                assert!(workers.join_bounded(Duration::from_secs(2)).is_empty());
                 Ok(())
             };
             assert_eq!(start().is_err(), count < 3);
@@ -3173,6 +3298,40 @@ mod tests {
             assert_eq!(*sh.win_watch_wake.0.lock().unwrap(), 1);
             assert_eq!(done.load(Ordering::Acquire), count);
         }
+    }
+
+    #[cfg(all(test, windows))]
+    #[test]
+    fn stream_workers_join_bounded_returns_stuck_worker_promptly() {
+        use super::{Arc, Ordering, PipeShared, StreamWorkers};
+        use std::time::{Duration, Instant};
+
+        let sh = Arc::new(PipeShared::default());
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let mut workers = StreamWorkers::new(sh.clone());
+        let sh_fast = sh.clone();
+        workers
+            .spawn("fast", move || {
+                let (lock, cv) = &sh_fast.win_watch_wake;
+                let _ = cv.wait_timeout_while(lock.lock().unwrap(), Duration::from_secs(2), |_| {
+                    !sh_fast.stop.load(Ordering::Acquire)
+                });
+            })
+            .unwrap();
+        workers
+            .spawn("capture", move || {
+                let _ = release_rx.recv_timeout(Duration::from_secs(5));
+            })
+            .unwrap();
+
+        workers.signal_stop();
+        let start = Instant::now();
+        let stuck = workers.join_bounded(Duration::from_millis(100));
+        let elapsed = start.elapsed();
+        let _ = release_tx.send(());
+
+        assert_eq!(stuck, vec!["capture"]);
+        assert!(elapsed < Duration::from_secs(1), "join_bounded took too long: {elapsed:?}");
     }
 
     #[cfg(target_os = "macos")]

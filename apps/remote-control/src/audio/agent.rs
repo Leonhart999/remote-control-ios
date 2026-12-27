@@ -127,6 +127,8 @@ struct AgentConfig {
     cfg: AudioCfg,
     paused: bool,
     stdin: Option<File>,
+    #[cfg(windows)]
+    proc: Option<Arc<term_proc::Proc>>,
 }
 
 impl AgentConfig {
@@ -202,6 +204,8 @@ impl AudioHost {
                 },
                 paused: false,
                 stdin: None,
+                #[cfg(windows)]
+                proc: None,
             }),
             sender: Mutex::new(AudioSender::new(conn.clone(), rt, red_level)),
         });
@@ -253,7 +257,31 @@ impl Drop for AudioHost {
             let _ = stdin.flush();
         }
         if let Some(t) = self.thread.take() {
-            let _ = t.join();
+            #[cfg(windows)]
+            {
+                use std::os::windows::io::AsRawHandle;
+                use windows::Win32::{
+                    Foundation::{HANDLE, WAIT_OBJECT_0},
+                    System::Threading::WaitForSingleObject,
+                };
+                let raw = HANDLE(t.as_raw_handle());
+                if unsafe { WaitForSingleObject(raw, 300) } == WAIT_OBJECT_0 {
+                    let _ = t.join();
+                } else {
+                    if let Some(proc) = self.control.agent.lock().unwrap().proc.clone() {
+                        proc.kill();
+                    }
+                    if unsafe { WaitForSingleObject(raw, 200) } == WAIT_OBJECT_0 {
+                        let _ = t.join();
+                    } else {
+                        log!("audio-host thread timed out on drop; detaching");
+                    }
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = t.join();
+            }
         }
     }
 }
@@ -429,6 +457,7 @@ fn run_service_agent(
         };
 
         let term_proc::Exec { proc, mut stdin, mut stdout, stderr, .. } = exec;
+        let proc = Arc::new(proc);
         let _ = std::thread::Builder::new().name("audio-agent-err".into()).spawn(move || {
             for line in BufReader::new(stderr).lines().map_while(Result::ok) {
                 log!("audio agent: {line}");
@@ -444,11 +473,16 @@ fn run_service_agent(
             drop(stdin);
             drop(stdout);
             log!("audio agent initialization: {e:#}; retrying in 2s");
-            let _ = proc.wait();
+            proc.kill();
+            drop(proc);
             sleep_interruptible(&stop, Duration::from_secs(2));
             continue;
         }
         agent.stdin = Some(stdin);
+        #[cfg(windows)]
+        {
+            agent.proc = Some(proc.clone());
+        }
         drop(agent);
 
         let mut len_buf = [0u8; 4];
@@ -495,7 +529,6 @@ fn run_service_agent(
             let _ = s.flush();
         }
         // Let the agent exit cleanly before dropping `proc` (job).
-        let proc = Arc::new(proc);
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let waiter = {
             let proc = proc.clone();
@@ -504,9 +537,19 @@ fn run_service_agent(
                 let _ = done_tx.send(code);
             })
         };
-        if done_rx.recv_timeout(Duration::from_millis(1000)).is_err() {
-            proc.kill();
+        if done_rx.recv_timeout(Duration::from_millis(250)).is_ok() {
             let _ = waiter.join();
+        } else {
+            proc.kill();
+            if done_rx.recv_timeout(Duration::from_millis(200)).is_ok() {
+                let _ = waiter.join();
+            } else {
+                log!("audio agent did not exit after kill; detaching waiter");
+            }
+        }
+        #[cfg(windows)]
+        {
+            control.agent.lock().unwrap().proc = None;
         }
 
         if !stop.load(Ordering::Relaxed) && conn.close_reason().is_none() {
@@ -539,7 +582,7 @@ mod tests {
         let off = AudioCfg { enabled: false, ..on };
         let state = CaptureState::new(false, 2, false);
         let mut agent = AgentConfig {
-            cfg: off, paused: false, stdin: Some(File::from(OwnedHandle::from(writer))),
+            cfg: off, paused: false, stdin: Some(File::from(OwnedHandle::from(writer))), proc: None,
         };
         let mut expected = Vec::new();
 
