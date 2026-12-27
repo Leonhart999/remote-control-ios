@@ -289,22 +289,46 @@ jobs:
           RC_ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           RC_ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          export RC_ANDROID_KEYSTORE_PATH="$RUNNER_TEMP/release.jks"
-          echo "$ANDROID_KEYSTORE_B64" | base64 -d > "$RC_ANDROID_KEYSTORE_PATH"
+          set -euo pipefail
+          signing_state=unsigned
+          if [[ -n "${ANDROID_KEYSTORE_B64:-}" && -n "${RC_ANDROID_KEYSTORE_PASSWORD:-}" && -n "${RC_ANDROID_KEY_ALIAS:-}" && -n "${RC_ANDROID_KEY_PASSWORD:-}" ]]; then
+            export RC_ANDROID_KEYSTORE_PATH="$RUNNER_TEMP/release.jks"
+            printf '%s' "$ANDROID_KEYSTORE_B64" | base64 -d > "$RC_ANDROID_KEYSTORE_PATH"
+            signing_state=signed
+          else
+            echo 'Android release keystore is not configured; building a verified unsigned APK.'
+            unset RC_ANDROID_KEYSTORE_PATH RC_ANDROID_KEYSTORE_PASSWORD RC_ANDROID_KEY_ALIAS RC_ANDROID_KEY_PASSWORD
+          fi
           gradle --no-daemon -p apps/rc-android :app:assembleRelease
-          rm -f "$RC_ANDROID_KEYSTORE_PATH"
-          # Without the keystore Gradle would quietly emit *-unsigned.apk; fail instead.
+          rm -f "${RC_ANDROID_KEYSTORE_PATH:-}"
           mkdir -p dist
-          apk=apps/rc-android/app/build/outputs/apk/release/remote-control-release.apk
+          apk=$(find apps/rc-android/app/build/outputs/apk/release -maxdepth 1 -type f -name 'remote-control-release*.apk' -print | sort | head -n 1)
+          if [[ -z "$apk" || ! -f "$apk" ]]; then
+            echo 'Expected a release APK under apps/rc-android/app/build/outputs/apk/release' >&2
+            exit 1
+          fi
           tools="$ANDROID_HOME/build-tools/35.0.0"
           "$tools/zipalign" -c -P 16 4 "$apk"
-          "$tools/apksigner" verify "$apk"
+          if ! "$tools/apksigner" verify "$apk"; then
+            if [[ "$apk" != *-unsigned.apk || "$signing_state" == signed ]]; then
+              echo "APK signature verification failed for $apk" >&2
+              exit 1
+            fi
+            signing_state=unsigned
+          fi
           cp "$apk" dist/remote-control.apk
+          printf '%s\n' "$signing_state" > "$RUNNER_TEMP/android-signing-state.txt"
 
       - uses: actions/upload-artifact@v4
         with:
           name: remote-control-android-arm64
           path: dist/remote-control.apk
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: remote-control-android-status
+          path: ${{ runner.temp }}/android-signing-state.txt
           if-no-files-found: error
 
   macos:
@@ -982,6 +1006,12 @@ jobs:
           path: release-dist
 
       - uses: actions/download-artifact@v4
+        if: needs.plan.outputs.build_android == 'true'
+        with:
+          name: remote-control-android-status
+          path: android-status
+
+      - uses: actions/download-artifact@v4
         if: needs.plan.outputs.build_macos == 'true'
         with:
           name: remote-control-macos-arm64
@@ -1025,6 +1055,18 @@ jobs:
           done
           echo 'Invalid macOS verification state; refusing to publish' >&2
           exit 1
+
+      - name: Validate Android verification state
+        id: android_status
+        if: needs.plan.outputs.build_android == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          state=$(tr -d '[:space:]' < android-status/android-signing-state.txt)
+          case "$state" in
+            signed|unsigned) echo "state=$state" >> "$GITHUB_OUTPUT" ;;
+            *) echo "Invalid Android verification state: $state" >&2; exit 1 ;;
+          esac
 
       - uses: actions/download-artifact@v4
         if: needs.plan.outputs.build_linux == 'true'
@@ -1104,6 +1146,7 @@ jobs:
         shell: bash
         env:
           MAC_STATUS: ${{ steps.macos_status.outputs.state }}
+          ANDROID_STATUS: ${{ steps.android_status.outputs.state }}
           VERSION: ${{ needs.plan.outputs.version }}
         run: |
           {
@@ -1126,6 +1169,18 @@ jobs:
             if [[ "${{ needs.plan.outputs.build_ios }}" == "true" ]]; then
               if [[ "$need_blank" -eq 1 ]]; then echo ""; fi
               echo '> **iOS 测试版说明**：提供未签名安装包 `remote-control-ios-unsigned.ipa`，需使用 AltStore、SideStore、TrollStore 等工具自签安装。'
+              need_blank=1
+            fi
+            if [[ "${{ needs.plan.outputs.build_android }}" == "true" ]]; then
+              if [[ "$need_blank" -eq 1 ]]; then echo ""; fi
+              if [[ "$ANDROID_STATUS" == signed ]]; then
+                echo '> **Android 安装**：APK 已使用配置的 Release 密钥签名。'
+              elif [[ "$ANDROID_STATUS" == unsigned ]]; then
+                echo '> **Android 测试版说明**：APK 未配置 Release 密钥，因此提供已对齐但未签名的安装包，需使用 adb 或其他工具自签后安装。'
+              else
+                echo 'Missing Android verification result; refusing to publish' >&2
+                exit 1
+              fi
               need_blank=1
             fi
             if [[ "${{ needs.plan.outputs.build_ohos }}" == "true" ]]; then
