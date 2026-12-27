@@ -59,8 +59,10 @@ jobs:
       build_ohos: ${{ steps.detect.outputs.build_ohos }}
       windows_runner: ${{ steps.detect.outputs.windows_runner }}
       windows_self_hosted: ${{ steps.detect.outputs.windows_self_hosted }}
-      macos_runner: ${{ steps.detect.outputs.macos_runner }}
-      macos_self_hosted: ${{ steps.detect.outputs.macos_self_hosted }}
+      macos_arm64_runner: ${{ steps.detect.outputs.macos_arm64_runner }}
+      macos_arm64_self_hosted: ${{ steps.detect.outputs.macos_arm64_self_hosted }}
+      macos_x86_64_runner: ${{ steps.detect.outputs.macos_x86_64_runner }}
+      macos_x86_64_self_hosted: ${{ steps.detect.outputs.macos_x86_64_self_hosted }}
       ios_runner: ${{ steps.detect.outputs.ios_runner }}
       ios_self_hosted: ${{ steps.detect.outputs.ios_self_hosted }}
     steps:
@@ -191,24 +193,27 @@ jobs:
                   online_labels = set()
 
           specs = [
-              ("windows", "rc-windows", "windows-latest"),
-              ("macos", "rc-macos", "macos-26"),
-              ("ios", "rc-ios", "macos-26-intel"),
+              ("windows", ["rc-windows"], "windows-latest"),
+              ("macos_arm64", ["rc-macos-arm64", "rc-macos"], "macos-26"),
+              ("macos_x86_64", ["rc-macos-x86_64", "rc-macos"], "macos-26"),
+              ("ios", ["rc-ios"], "macos-26-intel"),
           ]
           summary = []
-          for key, label, cloud in specs:
+          for key, labels, cloud in specs:
+              chosen_label = None
               if mode == "github":
-                  use_self = False
+                  chosen_label = None
               elif mode == "self-hosted":
-                  use_self = True
+                  chosen_label = labels[0]
               elif online_labels is not None:
-                  use_self = label in online_labels
+                  chosen_label = next((lb for lb in labels if lb in online_labels), None)
               else:
-                  use_self = mode_var != "github"
-              runner_val = ["self-hosted", label] if use_self else cloud
+                  chosen_label = labels[0] if mode_var != "github" else None
+              use_self = chosen_label is not None
+              runner_val = ["self-hosted", chosen_label] if use_self else cloud
               print(f"{key}_runner={json.dumps(runner_val)}")
               print(f"{key}_self_hosted={'true' if use_self else 'false'}")
-              summary.append(f"{key}={'self-hosted:' + label if use_self else cloud}")
+              summary.append(f"{key}={'self-hosted:' + chosen_label if use_self else cloud}")
           print("Runner routing: " + ", ".join(summary), file=sys.stderr)
           PY
 
@@ -412,7 +417,7 @@ jobs:
   macos:
     needs: [plan]
     if: needs.plan.outputs.build_macos == 'true'
-    runs-on: ${{ fromJSON(needs.plan.outputs.macos_runner) }}
+    runs-on: ${{ fromJSON(matrix.arch == 'arm64' && needs.plan.outputs.macos_arm64_runner || needs.plan.outputs.macos_x86_64_runner) }}
     env:
       MACOSX_DEPLOYMENT_TARGET: "13.0"
     strategy:
@@ -431,7 +436,7 @@ jobs:
           targets: ${{ matrix.target }}
 
       - uses: Swatinem/rust-cache@v2
-        if: needs.plan.outputs.macos_self_hosted != 'true'
+        if: (matrix.arch == 'arm64' && needs.plan.outputs.macos_arm64_self_hosted != 'true') || (matrix.arch == 'x86_64' && needs.plan.outputs.macos_x86_64_self_hosted != 'true')
         with:
           key: macos-26-${{ matrix.arch }}
 
