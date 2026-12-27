@@ -1,3 +1,5 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use super::*;
 use rc_node::peer_book::{KEEP_OPEN, KeeperState, keep_wanted, keeper_state, relay_switch};
 
@@ -92,7 +94,6 @@ impl Shared {
 
     /// Replaces this computer's invites on `relay` (its addresses).
     pub(super) async fn send_invites(&self, relay: &[RelayUrl], invites: &[Invite]) -> Result<()> {
-        let _one = self.sending_guests.lock().await;
         rc_relay::client::set_invites(relay, &self.secret, &rc_relay::tls::ca(), invites).await.map_err(relay_error)?;
         log!("connection codes on {}: {} not used yet", relay[0], invites.len());
         Ok(())
@@ -147,31 +148,9 @@ impl Shared {
     /// returning any guest IDs the relay kicked and asked this computer to drop.
     /// The error is the relay's own (a `Refusal`, see `relay_error`).
     pub(super) async fn send_guests(&self, relay: &[RelayUrl], guests: &[Guest]) -> Result<Vec<EndpointId>> {
-        let _one = self.sending_guests.lock().await;
         let dropped = rc_relay::client::set_guests(relay, &self.secret, &rc_relay::tls::ca(), guests).await?;
         log!("guest list on {}: {} device(s)", relay[0], guests.len());
         Ok(dropped)
-    }
-
-    /// Pushes the current connection codes to every own relay in parallel on
-    /// the background runtime, without blocking `issue_code` or letting one
-    /// unreachable relay stall the others. `guests_loop` still retries if any
-    /// push fails.
-    pub(super) fn send_invites_now(self: &Arc<Self>) {
-        let (groups, list) = {
-            let st = self.st.lock().unwrap();
-            (st.settings.active_relays(), self.invites(&st))
-        };
-        for g in groups {
-            let sh = self.clone();
-            let list = list.clone();
-            self.rt.spawn(async move {
-                let r = tokio::time::timeout(Duration::from_secs(3), sh.send_invites(&g, &list)).await;
-                if let Err(e) = r.unwrap_or_else(|_| Err(anyhow!("no answer within 3 s"))) {
-                    log!("connection codes on {}: {e:#}", g[0]);
-                }
-            });
-        }
     }
 
     /// Brings the token of `owner`'s connection code to the owner's relay,
@@ -304,6 +283,7 @@ pub(super) fn relay_error(e: anyhow::Error) -> anyhow::Error {
 /// One list `guests_loop` keeps on one relay.
 pub(super) struct Track<T> {
     sent: Option<T>,
+    failed: Option<T>,
     synced_at: Option<Instant>,
     pub(super) retry_at: Option<Instant>,
     last_error: String,
@@ -311,13 +291,13 @@ pub(super) struct Track<T> {
 
 impl<T: Clone + PartialEq> Track<T> {
     pub(super) fn new(sent: Option<T>) -> Self {
-        Track { sent, synced_at: None, retry_at: None, last_error: String::new() }
+        Track { sent, failed: None, synced_at: None, retry_at: None, last_error: String::new() }
     }
 
     /// Whether `list` should go out now (`refresh` also re-syncs periodically
     /// when unchanged so relay-side kicks reach this computer).
     pub(super) fn due(&self, list: &T, refresh: Option<Duration>) -> bool {
-        if let Some(at) = self.retry_at {
+        if let Some(at) = self.retry_at && self.failed.as_ref() == Some(list) {
             return Instant::now() >= at;
         }
         self.sent.as_ref() != Some(list)
@@ -330,6 +310,7 @@ impl<T: Clone + PartialEq> Track<T> {
         match r {
             Ok(()) => {
                 self.sent = Some(list.clone());
+                self.failed = None;
                 self.synced_at = Some(Instant::now());
                 self.retry_at = None;
                 self.last_error.clear();
@@ -341,6 +322,7 @@ impl<T: Clone + PartialEq> Track<T> {
                     log!("{what} on {}: {e}; trying again every {} s", relay[0], RETRY.as_secs());
                     self.last_error = e;
                 }
+                self.failed = Some(list.clone());
                 self.retry_at = Some(Instant::now() + RETRY);
                 false
             }
@@ -348,106 +330,114 @@ impl<T: Clone + PartialEq> Track<T> {
     }
 }
 
-/// What `guests_loop` told one own relay.
-struct RelayTrack {
-    guests: Track<Vec<Guest>>,
-    invites: Track<Vec<Invite>>,
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 /// Keeps this computer's guest list and connection codes on every own
-/// relay: each whole list goes out at start (the codes only once there are
-/// any), as soon as it changes, and when the relay's watch (`watch_relay`)
-/// asks, which it does at once when a guest is kicked there: the answer
-/// names the kicked guests, they are dropped here and the shorter list goes
-/// to every relay. A relay too old for a watch gets the list every
-/// `GUEST_SYNC_EVERY` instead. Again 30 s after a failure.
+/// relay: each active relay gets its own single-writer worker (`relay_worker`)
+/// so a slow or hung relay cannot stall healthy relays or shutdown.
 pub(super) async fn guests_loop(sh: Arc<Shared>) {
-    let mut tracked: BTreeMap<Vec<RelayUrl>, RelayTrack> = BTreeMap::new();
-    let mut watches: BTreeMap<Vec<RelayUrl>, tokio::task::JoinHandle<()>> = BTreeMap::new();
+    let mut workers: BTreeMap<Vec<RelayUrl>, AbortOnDrop> = BTreeMap::new();
+    let (wake_tx, _) = watch::channel(0u64);
+    let mut cleanups: BTreeMap<Vec<RelayUrl>, AbortOnDrop> = BTreeMap::new();
     loop {
-        if sh.is_stopped() || sh.leaving.load(std::sync::atomic::Ordering::SeqCst) {
-            for (_, w) in watches {
-                w.abort();
-            }
+        cleanups.retain(|_, h| !h.0.is_finished());
+        if sh.is_stopped() || sh.leaving.load(Ordering::SeqCst) {
             return;
         }
-        let (relays, mut guests, invites) = {
-            let st = sh.st.lock().unwrap();
-            let active = st.settings.active_relays();
-            if active.is_empty() {
-                // No lists to publish. Still reconcile previously tracked relays below.
-                (Vec::new(), Vec::new(), Vec::new())
-            } else {
-                (active, sh.guests(&st), sh.invites(&st))
-            }
-        };
-        let removed: Vec<Vec<RelayUrl>> = tracked.keys().filter(|r| !relays.contains(r)).cloned().collect();
+        let relays = sh.st.lock().unwrap().settings.active_relays();
+        let removed: Vec<Vec<RelayUrl>> = workers.keys().filter(|r| !relays.contains(r)).cloned().collect();
         for old in removed {
+            workers.remove(&old);
+            sh.st.lock().unwrap().relay_ok.remove(&old[0].to_string());
+            sh.resync.lock().unwrap().remove(&old);
             // The same relay at other addresses (`choose_relay`) gets the
             // lists below: empty ones first would cut its guests off meanwhile.
             let moved = relays.iter().any(|g| old.iter().any(|u| same_relay(u, g)));
             if !moved {
-                let _ = tokio::time::timeout(Duration::from_secs(2), sh.send_guests(&old, &[])).await;
-                if tracked[&old].invites.sent.as_ref().is_none_or(|i| !i.is_empty()) {
-                    let _ = tokio::time::timeout(Duration::from_secs(2), sh.send_invites(&old, &[])).await;
-                }
+                let sh = sh.clone();
+                let key = old.clone();
+                cleanups.insert(key, AbortOnDrop(tokio::spawn(async move {
+                    let _ = tokio::time::timeout(Duration::from_secs(2), async {
+                        let _ = tokio::join!(sh.send_guests(&old, &[]), sh.send_invites(&old, &[]));
+                    }).await;
+                })));
             }
-            tracked.remove(&old);
-            sh.st.lock().unwrap().relay_ok.remove(&old[0].to_string());
-        }
-        watches.retain(|r, w| {
-            let keep = relays.contains(r);
-            if !keep {
-                w.abort();
-                sh.watching.lock().unwrap().remove(r);
-            }
-            keep
-        });
-        for relay in &relays {
-            watches.entry(relay.clone()).or_insert_with(|| tokio::spawn(watch_relay(sh.clone(), relay.clone())));
         }
         for relay in &relays {
-            let RelayTrack { guests: g, invites: i } = tracked.entry(relay.clone()).or_insert_with(|| RelayTrack { guests: Track::new(None), invites: Track::new(Some(Vec::new())) });
-            let asked = sh.resync.lock().unwrap().remove(relay);
-            let refresh = (!sh.watching.lock().unwrap().contains(relay)).then_some(GUEST_SYNC_EVERY);
-            if asked || g.due(&guests, refresh) {
-                let r = sh.send_guests(relay, &guests).await;
-                let dropped = r.as_ref().ok().cloned().unwrap_or_default();
-                let ok = g.note(r.map(|_| ()).map_err(relay_error), relay, "guest list", &guests);
-                if sh.st.lock().unwrap().relay_ok.insert(relay[0].to_string(), ok) != Some(false) && !ok {
-                    sh.fallback_wake.notify_one();
-                }
-                if !dropped.is_empty() {
-                    let mut changed = false;
-                    for id in dropped {
-                        match sh.drop_guest(id, "kicked on relay") {
-                            Ok(v) => changed |= v,
-                            Err(e) => log!("persist relay removal: {e:#}"),
-                        }
-                    }
-                    // The relays before this one in the list get the shorter list too.
-                    sh.guests_wake.notify_one();
-                    if changed {
-                        guests = {
-                            let st = sh.st.lock().unwrap();
-                            sh.guests(&st)
-                        };
-                        let r2 = sh.send_guests(relay, &guests).await;
-                        let ok2 = g.note(r2.map(|_| ()).map_err(relay_error), relay, "guest list", &guests);
-                        if sh.st.lock().unwrap().relay_ok.insert(relay[0].to_string(), ok2) != Some(false) && !ok2 {
-                            sh.fallback_wake.notify_one();
-                        }
-                    }
-                }
-                sh.changed();
-            }
-            if i.due(&invites, None) {
-                i.note(sh.send_invites(relay, &invites).await, relay, "connection codes", &invites);
+            if !workers.contains_key(relay) {
+                cleanups.retain(|old, _| old != relay && !old.iter().any(|u| same_relay(u, relay)));
+                workers.insert(
+                    relay.clone(),
+                    AbortOnDrop(tokio::spawn(relay_worker(sh.clone(), relay.clone(), wake_tx.subscribe()))),
+                );
             }
         }
+        wake_tx.send_modify(|n| *n = n.wrapping_add(1));
         // With any configured relay, time-based expiry and missed invalidations
         // must still revoke temporary guest access on the original cadence.
         wait_relay(&sh.guests_wake, relay_interval(!relays.is_empty(), GUEST_CHECK_EVERY)).await;
+    }
+}
+
+/// Single-writer worker for one own relay: sends guest lists and connection
+/// codes in order, owns its `watch_relay` task, and is aborted by `guests_loop`
+/// when the relay is removed or the node stops.
+async fn relay_worker(sh: Arc<Shared>, relay: Vec<RelayUrl>, mut wake_rx: watch::Receiver<u64>) {
+    let mut g: Track<Vec<Guest>> = Track::new(None);
+    let mut i: Track<Vec<Invite>> = Track::new(Some(Vec::new()));
+    let watching = Arc::new(AtomicBool::new(false));
+    let _watch = AbortOnDrop(tokio::spawn(watch_relay(sh.clone(), relay.clone(), watching.clone())));
+    loop {
+        let _ = wake_rx.borrow_and_update();
+        if sh.is_stopped() || sh.leaving.load(Ordering::SeqCst) {
+            return;
+        }
+        let asked = sh.resync.lock().unwrap().remove(&relay);
+        let refresh = (!watching.load(Ordering::SeqCst)).then_some(GUEST_SYNC_EVERY);
+        let guests = {
+            let st = sh.st.lock().unwrap();
+            sh.guests(&st)
+        };
+        if asked || g.due(&guests, refresh) {
+            let r = sh.send_guests(&relay, &guests).await;
+            let dropped = r.as_ref().ok().cloned().unwrap_or_default();
+            let ok = g.note(r.map(|_| ()).map_err(relay_error), &relay, "guest list", &guests);
+            if sh.st.lock().unwrap().relay_ok.insert(relay[0].to_string(), ok) != Some(false) && !ok {
+                sh.fallback_wake.notify_one();
+            }
+            if !dropped.is_empty() {
+                let mut changed = false;
+                for id in dropped {
+                    match sh.drop_guest(id, "kicked on relay") {
+                        Ok(v) => changed |= v,
+                        Err(e) => log!("persist relay removal: {e:#}"),
+                    }
+                }
+                sh.guests_wake.notify_one();
+                if changed {
+                    sh.changed();
+                    continue;
+                }
+            }
+            sh.changed();
+        }
+        let invites = {
+            let st = sh.st.lock().unwrap();
+            sh.invites(&st)
+        };
+        if i.due(&invites, None) {
+            let r = sh.send_invites(&relay, &invites).await;
+            i.note(r, &relay, "connection codes", &invites);
+        }
+        if wake_rx.changed().await.is_err() {
+            return;
+        }
     }
 }
 
@@ -459,7 +449,7 @@ const GUEST_SYNC_EVERY: Duration = Duration::from_secs(15);
 /// again a second after it ends (the first `sync` of the new one covers what
 /// came in between), more slowly while opening keeps failing; on a relay too
 /// old for it, tried again every 10 minutes.
-async fn watch_relay(sh: Arc<Shared>, relay: Vec<RelayUrl>) {
+async fn watch_relay(sh: Arc<Shared>, relay: Vec<RelayUrl>, watching: Arc<AtomicBool>) {
     const NO_WATCH_RETRY: Duration = Duration::from_secs(600);
     let mut wait = Duration::from_secs(1);
     let mut last_err = String::new();
@@ -467,19 +457,16 @@ async fn watch_relay(sh: Arc<Shared>, relay: Vec<RelayUrl>) {
         if sh.is_stopped() {
             return;
         }
-        let open = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let sync = {
-            let (sh, relay, open) = (sh.clone(), relay.clone(), open.clone());
+            let (sh, relay, watching) = (sh.clone(), relay.clone(), watching.clone());
             move || {
-                open.store(true, std::sync::atomic::Ordering::SeqCst);
-                sh.watching.lock().unwrap().insert(relay.clone());
+                watching.store(true, Ordering::SeqCst);
                 sh.resync.lock().unwrap().insert(relay.clone());
                 sh.guests_wake.notify_one();
             }
         };
         let r = rc_relay::client::watch(&relay, &sh.secret, &rc_relay::tls::ca(), sync).await;
-        sh.watching.lock().unwrap().remove(&relay);
-        if open.load(std::sync::atomic::Ordering::SeqCst) {
+        if watching.swap(false, Ordering::SeqCst) {
             wait = Duration::from_secs(1);
         }
         match r {
@@ -876,5 +863,293 @@ async fn keep_dial(sh: Arc<Shared>, ep: Endpoint, id: EndpointId, relay: Vec<Rel
         },
         Ok(Err(e)) => log!("second connection to {} over {}: {e:#}", id.fmt_short(), relay[0]),
         Err(_) => log!("second connection to {} over {}: no answer within {} s", id.fmt_short(), relay[0], CONNECT_WAIT.as_secs()),
+    }
+}
+
+#[cfg(test)]
+mod relay_worker_tests {
+    use super::*;
+
+    struct MockRelay {
+        url: RelayUrl,
+        guests_rx: tokio::sync::mpsc::UnboundedReceiver<Vec<EndpointId>>,
+        invites_rx: tokio::sync::mpsc::UnboundedReceiver<usize>,
+        _server: AbortOnDrop,
+    }
+
+    impl MockRelay {
+        async fn recv_guests(&mut self) -> Vec<EndpointId> {
+            tokio::time::timeout(Duration::from_secs(3), self.guests_rx.recv()).await.unwrap().unwrap()
+        }
+
+        async fn recv_invites(&mut self) -> usize {
+            tokio::time::timeout(Duration::from_secs(3), self.invites_rx.recv()).await.unwrap().unwrap()
+        }
+
+        async fn wait_guests(&mut self, mut expected: Vec<EndpointId>) {
+            expected.sort();
+            tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    let mut got = self.guests_rx.recv().await.unwrap();
+                    got.sort();
+                    if got == expected {
+                        break;
+                    }
+                }
+            }).await.unwrap();
+        }
+    }
+
+    async fn spawn_mock_relay(hang_guests: bool, kick_once: Option<EndpointId>) -> MockRelay {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url: RelayUrl = format!("http://{}/", listener.local_addr().unwrap()).parse().unwrap();
+        let (guests_tx, guests_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (invites_tx, invites_rx) = tokio::sync::mpsc::unbounded_channel();
+        let kick = Arc::new(Mutex::new(kick_once));
+        let _server = AbortOnDrop(tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                let (guests_tx, invites_tx, kick) = (guests_tx.clone(), invites_tx.clone(), kick.clone());
+                tokio::spawn(async move {
+                    let mut io = BufReader::new(socket);
+                    loop {
+                        let mut req_line = String::new();
+                        match io.read_line(&mut req_line).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {}
+                        }
+                        let path = req_line.split_whitespace().nth(1).unwrap_or("");
+                        let mut rc_req = String::new();
+                        loop {
+                            let mut hdr = String::new();
+                            match io.read_line(&mut hdr).await {
+                                Ok(0) | Err(_) => return,
+                                Ok(_) => {}
+                            }
+                            if hdr == "\r\n" || hdr == "\n" {
+                                break;
+                            }
+                            if let Some((k, v)) = hdr.split_once(':')
+                                && k.trim().eq_ignore_ascii_case(rc_relay::api::HEADER)
+                            {
+                                rc_req = v.trim().to_string();
+                            }
+                        }
+                        match path {
+                            p if p == rc_relay::api::GUESTS_PATH => {
+                                let ids = rc_relay::api::GuestsRequest::decode(&rc_req)
+                                    .map(|r| r.guests.into_iter().map(|g| g.id).collect::<Vec<_>>())
+                                    .unwrap_or_default();
+                                let _ = guests_tx.send(ids);
+                                if hang_guests {
+                                    std::future::pending::<()>().await;
+                                }
+                                let body = if let Some(drop_id) = kick.lock().unwrap().take() {
+                                    format!("drop\t{drop_id}\n")
+                                } else {
+                                    "ok\n".to_string()
+                                };
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                                    body.len()
+                                );
+                                if io.get_mut().write_all(resp.as_bytes()).await.is_err() {
+                                    break;
+                                }
+                            }
+                            p if p == rc_relay::api::INVITES_PATH => {
+                                let n = rc_relay::api::InvitesRequest::decode(&rc_req)
+                                    .map(|r| r.invites.len())
+                                    .unwrap_or(0);
+                                let _ = invites_tx.send(n);
+                                if io.get_mut().write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nok\n").await.is_err() {
+                                    break;
+                                }
+                            }
+                            p if p == rc_relay::api::WATCH_PATH => {
+                                if io.get_mut().write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n").await.is_err() {
+                                    break;
+                                }
+                            }
+                            "/ping" => {
+                                if io.get_mut().write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").await.is_err() {
+                                    break;
+                                }
+                            }
+                            _ => {
+                                let _ = io.get_mut().write_all(b"HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n").await;
+                                break;
+                            }
+                        }
+                    }
+                });
+            }
+        }));
+        MockRelay { url, guests_rx, invites_rx, _server }
+    }
+
+    async fn test_node_with_relays(name: &str, relays: &[RelayUrl], initial_peers: &[EndpointId]) -> (PathBuf, Node) {
+        let dir = super::super::handoff_tests::temp_dir(name);
+        let mut settings = String::from("public_relays=0\nlan_visible=0\n");
+        for r in relays {
+            settings.push_str(&format!("relay={r}\n"));
+        }
+        std::fs::write(dir.join("settings.txt"), settings).unwrap();
+        if !initial_peers.is_empty() {
+            let mut store = Store::empty(&store::devices_path(&dir.join("device.key")));
+            for &id in initial_peers {
+                store.add(id).auto_accept = true;
+            }
+            store.save().unwrap();
+        }
+        let mut opts = test_options();
+        opts.key = dir.join("device.key");
+        opts.lan = false;
+        let node = Node::start(opts).await.unwrap();
+        (dir, node)
+    }
+
+    #[test]
+    fn track_bypasses_retry_backoff_when_payload_changes() {
+        let relay = vec!["https://203.0.113.7:7843/".parse::<RelayUrl>().unwrap()];
+        let list1 = vec![1u32];
+        let list2 = vec![1u32, 2u32];
+        let mut tr = Track::new(None);
+        assert!(tr.due(&list1, None));
+        assert!(!tr.note(Err(anyhow!("transient failure")), &relay, "guest list", &list1));
+        assert!(!tr.due(&list1, None));
+        assert!(!tr.due(&list1, Some(Duration::ZERO)));
+        assert!(tr.due(&list2, None));
+        assert!(tr.note(Ok(()), &relay, "guest list", &list2));
+        assert!(tr.retry_at.is_none());
+        assert!(!tr.due(&list2, None));
+    }
+
+    #[tokio::test]
+    async fn slow_relay_does_not_block_healthy_relay_in_guests_loop() {
+        let mut relay_a = spawn_mock_relay(true, None).await;
+        let mut relay_b = spawn_mock_relay(false, None).await;
+        let (dir, node) = test_node_with_relays("slow-relay-isolation", &[relay_a.url.clone(), relay_b.url.clone()], &[]).await;
+
+        assert!(relay_a.recv_guests().await.is_empty());
+        assert!(relay_b.recv_guests().await.is_empty());
+
+        let p1 = SecretKey::from_bytes(&[91; 32]).public();
+        let p2 = SecretKey::from_bytes(&[92; 32]).public();
+        {
+            let mut st = node.sh.st.lock().unwrap();
+            st.store.add(p1).auto_accept = true;
+        }
+        node.sh.guests_wake.notify_one();
+        relay_b.wait_guests(vec![p1]).await;
+
+        {
+            let mut st = node.sh.st.lock().unwrap();
+            st.store.add(p2).auto_accept = true;
+        }
+        node.sh.guests_wake.notify_one();
+        relay_b.wait_guests(vec![p1, p2]).await;
+
+        node.stop_for_handoff().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn goodbye_preempts_inflight_worker_within_budget() {
+        let mut relay_a = spawn_mock_relay(true, None).await;
+        let mut relay_b = spawn_mock_relay(false, None).await;
+        let (dir, node) = test_node_with_relays("goodbye-preempts", &[relay_a.url.clone(), relay_b.url.clone()], &[]).await;
+
+        relay_a.recv_guests().await;
+        relay_b.recv_guests().await;
+
+        let temp_peer = SecretKey::from_bytes(&[93; 32]).public();
+        {
+            let mut st = node.sh.st.lock().unwrap();
+            let mut p = Peer::new();
+            p.met = Some(Met::Code);
+            st.peers.insert(temp_peer, p);
+        }
+        node.issue_code().unwrap();
+
+        relay_b.wait_guests(vec![temp_peer]).await;
+        assert_eq!(relay_b.recv_invites().await, 1);
+
+        let start = Instant::now();
+        let ((), cleared_in) = tokio::join!(
+            node.goodbye(net::CLOSE_STOPPED),
+            async {
+                let mut guests_cleared = false;
+                let mut invites_cleared = false;
+                tokio::time::timeout(Duration::from_millis(900), async {
+                    while !guests_cleared || !invites_cleared {
+                        tokio::select! {
+                            Some(g) = relay_b.guests_rx.recv(), if !guests_cleared => {
+                                if g.is_empty() {
+                                    guests_cleared = true;
+                                }
+                            }
+                            Some(n) = relay_b.invites_rx.recv(), if !invites_cleared => {
+                                if n == 0 {
+                                    invites_cleared = true;
+                                }
+                            }
+                        }
+                    }
+                }).await.expect("healthy relay B must be cleared within GOODBYE_RELAYS_WAIT");
+                start.elapsed()
+            }
+        );
+        assert!(cleared_in < Duration::from_secs(1), "healthy relay B took {cleared_in:?}");
+        assert!(start.elapsed() < super::super::lifecycle::GOODBYE_BUDGET + Duration::from_millis(300));
+        let _ = std::fs::remove_dir_all(dir);
+
+        // Verify stop_for_handoff stops workers without clearing relay lists.
+        let mut relay_c = spawn_mock_relay(false, None).await;
+        let (dir2, node2) = test_node_with_relays("handoff-keeps-lists", &[relay_c.url.clone()], &[]).await;
+        relay_c.recv_guests().await;
+        {
+            let mut st = node2.sh.st.lock().unwrap();
+            let mut p = Peer::new();
+            p.met = Some(Met::Code);
+            st.peers.insert(temp_peer, p);
+        }
+        node2.issue_code().unwrap();
+        relay_c.wait_guests(vec![temp_peer]).await;
+        assert_eq!(relay_c.recv_invites().await, 1);
+
+        node2.stop_for_handoff().await;
+        assert!(tokio::time::timeout(Duration::from_millis(150), relay_c.guests_rx.recv()).await.is_err());
+        assert!(tokio::time::timeout(Duration::from_millis(150), relay_c.invites_rx.recv()).await.is_err());
+        let _ = std::fs::remove_dir_all(dir2);
+    }
+
+    #[tokio::test]
+    async fn kick_propagation_updates_both_current_and_other_relays() {
+        let kicked = SecretKey::from_bytes(&[94; 32]).public();
+        let kept = SecretKey::from_bytes(&[95; 32]).public();
+        let mut relay_a = spawn_mock_relay(false, Some(kicked)).await;
+        let mut relay_b = spawn_mock_relay(false, None).await;
+        let (dir, node) = test_node_with_relays(
+            "kick-propagation",
+            &[relay_a.url.clone(), relay_b.url.clone()],
+            &[kicked, kept],
+        ).await;
+
+        let first_a = relay_a.recv_guests().await;
+        assert!(first_a.contains(&kicked) && first_a.contains(&kept));
+
+        relay_a.wait_guests(vec![kept]).await;
+        relay_b.wait_guests(vec![kept]).await;
+
+        {
+            let st = node.sh.st.lock().unwrap();
+            assert!(st.store.get(&kicked).is_none());
+            assert!(st.store.is_forgotten(&kicked));
+            assert!(st.store.get(&kept).is_some());
+        }
+
+        node.stop_for_handoff().await;
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

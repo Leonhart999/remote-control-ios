@@ -81,29 +81,23 @@ fn remove_invite(codes: &mut Vec<Issued>, token: [u8; 8]) -> bool {
 
 impl Node {
     pub(super) fn issue_code(&self) -> Result<String> {
-        let (text, own) = {
-            let mut st = self.sh.st.lock().unwrap();
-            // A code issued while the lobby is closed cannot admit a guest.
-            if !self.sh.lobby_open(&st) {
-                return Err(anyhow!("{}", crate::i18n::tr(
-                    "请先打开 Remote Control 大厅，再生成连接码",
-                    "Open the Remote Control lobby before generating a connection code",
-                )));
-            }
-            let mut token = [0u8; 8];
-            getrandom::fill(&mut token).map_err(|e| anyhow!("random: {e}"))?;
-            let find = code_find(self.sh.home_list(&st));
-            let code = ConnCode { device: self.sh.me, token, find, addrs: code_addrs(&self.sh.ep()) };
-            let text = code.encode();
-            log!("issued a connection code ({} addresses, {:?})", code.addrs.len(), code.find);
-            let expires = rc_ident::proof::unix_now() + CODE_LIFETIME.as_secs();
-            st.codes.push(Issued { token, text: text.clone(), made: Instant::now(), expires, by: None });
-            (text, !st.settings.active_relays().is_empty())
-        };
-        if own {
-            self.sh.guests_wake.notify_one();
-            self.sh.send_invites_now();
+        let mut st = self.sh.st.lock().unwrap();
+        // A code issued while the lobby is closed cannot admit a guest.
+        if !self.sh.lobby_open(&st) {
+            return Err(anyhow!("{}", crate::i18n::tr(
+                "请先打开 Remote Control 大厅，再生成连接码",
+                "Open the Remote Control lobby before generating a connection code",
+            )));
         }
+        let mut token = [0u8; 8];
+        getrandom::fill(&mut token).map_err(|e| anyhow!("random: {e}"))?;
+        let find = code_find(self.sh.home_list(&st));
+        let code = ConnCode { device: self.sh.me, token, find, addrs: code_addrs(&self.sh.ep()) };
+        let text = code.encode();
+        log!("issued a connection code ({} addresses, {:?})", code.addrs.len(), code.find);
+        let expires = rc_ident::proof::unix_now() + CODE_LIFETIME.as_secs();
+        st.codes.push(Issued { token, text: text.clone(), made: Instant::now(), expires, by: None });
+        wake_roster(&self.sh.guests_wake, &st.settings, true);
         Ok(text)
     }
 
@@ -166,15 +160,9 @@ impl Node {
 
     pub(super) fn revoke(&self, token: &str) -> Result<String> {
         let t = unhex8(token).ok_or_else(|| anyhow!("bad token"))?;
-        let own = {
-            let mut st = self.sh.st.lock().unwrap();
-            let changed = remove_invite(&mut st.codes, t);
-            wake_roster(&self.sh.guests_wake, &st.settings, changed);
-            !st.settings.active_relays().is_empty()
-        };
-        if own {
-            self.sh.send_invites_now();
-        }
+        let mut st = self.sh.st.lock().unwrap();
+        let changed = remove_invite(&mut st.codes, t);
+        wake_roster(&self.sh.guests_wake, &st.settings, changed);
         Ok(String::new())
     }
 

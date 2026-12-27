@@ -350,10 +350,8 @@ impl Node {
             pending_update: tokio::sync::Semaphore::new(1),
             stopped: Default::default(),
             leaving: Default::default(),
-            sending_guests: Default::default(),
             guests_wake: Notify::new(),
             resync: Mutex::default(),
-            watching: Mutex::default(),
             applied_relays: tokio::sync::Mutex::new(super::relay::map_urls(&relays)),
             primary_desktop_lock: Default::default(),
             fallback_wake: Notify::new(),
@@ -459,6 +457,7 @@ impl Node {
         // First, with the handoff code (a closed connection keeps its first code).
         self.sh.close_meets(net::CLOSE_HANDOFF, b"handoff");
         self.sh.stopped.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.sh.guests_wake.notify_one();
         #[cfg(target_os = "linux")]
         self.sh.listener.lock().unwrap().take();
         // Their dials in flight go too (`peer_loop`).
@@ -497,6 +496,7 @@ impl Node {
         self.sh.close_meets(net::CLOSE_STOPPED, b"leaving");
         // No new dials, and those in flight go (`peer_loop`).
         self.sh.stopped.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.sh.guests_wake.notify_one();
         #[cfg(target_os = "linux")]
         self.sh.listener.lock().unwrap().take();
         {
@@ -520,9 +520,10 @@ impl Node {
             let sh = self.sh.clone();
             let list = list.clone();
             handles.push(tokio::spawn(async move {
-                let _ = sh.send_guests(&relay, &list).await;
                 if codes {
-                    let _ = sh.send_invites(&relay, &[]).await;
+                    let _ = tokio::join!(sh.send_guests(&relay, &list), sh.send_invites(&relay, &[]));
+                } else {
+                    let _ = sh.send_guests(&relay, &list).await;
                 }
             }));
         }

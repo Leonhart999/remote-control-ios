@@ -356,16 +356,11 @@ struct Shared {
     stopped: std::sync::atomic::AtomicBool,
     /// Going away: temporary devices are off the relay's guest list.
     leaving: std::sync::atomic::AtomicBool,
-    /// One guest list on its way to the relay at a time, in order.
-    sending_guests: tokio::sync::Mutex<()>,
     /// Something changed: `guests_loop` looks at once.
     guests_wake: Notify,
     /// The own relays whose watch asked for the guest list (`guests_loop`
     /// sends it even when unchanged).
     resync: Mutex<BTreeSet<Vec<RelayUrl>>>,
-    /// The own relays with a watch open: they say when to send the guest
-    /// list; the others get it every `GUEST_SYNC_EVERY` to hear of kicks.
-    watching: Mutex<BTreeSet<Vec<RelayUrl>>>,
     /// Serializes bind/swap/close and relay edits. The value tracks the installed map,
     /// including public fallback, not the last settings request.
     applied_relays: tokio::sync::Mutex<Vec<RelayUrl>>,
