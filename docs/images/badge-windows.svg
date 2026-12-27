@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="123" height="20" role="img" aria-label="Windows: 10/11">
+  <title>Windows: 10/11</title>
+  <defs>
+    <linearGradient id="s" x2="0" y2="100%">
+      <stop offset="0" stop-color="#bbb" stop-opacity=".1"/>
+      <stop offset="1" stop-opacity=".1"/>
+    </linearGradient>
+    <linearGradient id="win-g" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#5CE1FF"/>
+      <stop offset="50%" stop-color="#00A4EF"/>
+      <stop offset="100%" stop-color="#0067B8"/>
+    </linearGradient>
+    <clipPath id="r">
+      <rect width="123" height="20" rx="3"/>
+    </clipPath>
+  </defs>
+  <g clip-path="url(#r)">
+    <rect width="78" height="20" fill="#2d333b"/>
+    <rect x="78" width="45" height="20" fill="#00A4EF"/>
+    <rect width="123" height="20" fill="url(#s)"/>
+  </g>
+  <g transform="translate(5, 3) scale(0.583333)">
+    <path fill="url(#win-g)" d="M1.5 1.5h9.6v9.6H1.5zm11.4 0h9.6v9.6h-9.6zM1.5 12.9h9.6v9.6H1.5zm11.4 0h9.6v9.6h-9.6z"/>
+  </g>
+  <g fill="#fff" text-anchor="middle" font-family="Verdana,Geneva,DejaVu Sans,sans-serif" text-rendering="geometricPrecision" font-size="110">
+    <g transform="scale(.1)">
+      <text x="475" y="148" fill="#010101" fill-opacity=".3" textLength="490" aria-hidden="true">Windows</text>
+      <text x="475" y="138" textLength="490">Windows</text>
+      <text x="1005" y="148" fill="#010101" fill-opacity=".3" textLength="330" aria-hidden="true">10/11</text>
+      <text x="1005" y="138" textLength="330">10/11</text>
+    </g>
+  </g>
+</svg>
