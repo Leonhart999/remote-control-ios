@@ -283,6 +283,7 @@ jobs:
 
       - name: Build remote-control.apk
         env:
+          TAG: ${{ needs.plan.outputs.tag }}
           RC_BUILD_VERSION: ${{ needs.plan.outputs.version }}
           ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
           RC_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
@@ -295,8 +296,11 @@ jobs:
             export RC_ANDROID_KEYSTORE_PATH="$RUNNER_TEMP/release.jks"
             printf '%s' "$ANDROID_KEYSTORE_B64" | base64 -d > "$RC_ANDROID_KEYSTORE_PATH"
             signing_state=signed
+          elif [[ -n "${TAG:-}" ]]; then
+            echo 'Android release keystore secrets are required for tagged releases.' >&2
+            exit 1
           else
-            echo 'Android release keystore is not configured; building a verified unsigned APK.'
+            echo 'Android release keystore is not configured; building a verified unsigned APK for untagged dry-run.'
             unset RC_ANDROID_KEYSTORE_PATH RC_ANDROID_KEYSTORE_PASSWORD RC_ANDROID_KEY_ALIAS RC_ANDROID_KEY_PASSWORD
           fi
           gradle --no-daemon -p apps/rc-android :app:assembleRelease
@@ -309,12 +313,12 @@ jobs:
           fi
           tools="$ANDROID_HOME/build-tools/35.0.0"
           "$tools/zipalign" -c -P 16 4 "$apk"
-          if ! "$tools/apksigner" verify "$apk"; then
-            if [[ "$apk" != *-unsigned.apk || "$signing_state" == signed ]]; then
-              echo "APK signature verification failed for $apk" >&2
+          if [[ "$signing_state" == signed ]]; then
+            if [[ "$apk" == *-unsigned.apk ]]; then
+              echo "Expected a signed APK, found $apk" >&2
               exit 1
             fi
-            signing_state=unsigned
+            "$tools/apksigner" verify "$apk"
           fi
           cp "$apk" dist/remote-control.apk
           printf '%s\n' "$signing_state" > "$RUNNER_TEMP/android-signing-state.txt"
@@ -1057,16 +1061,15 @@ jobs:
           exit 1
 
       - name: Validate Android verification state
-        id: android_status
         if: needs.plan.outputs.build_android == 'true'
         shell: bash
         run: |
           set -euo pipefail
           state=$(tr -d '[:space:]' < android-status/android-signing-state.txt)
-          case "$state" in
-            signed|unsigned) echo "state=$state" >> "$GITHUB_OUTPUT" ;;
-            *) echo "Invalid Android verification state: $state" >&2; exit 1 ;;
-          esac
+          if [[ "$state" != signed ]]; then
+            echo "Refusing to publish Android release with signing state: ${state:-<empty>}" >&2
+            exit 1
+          fi
 
       - uses: actions/download-artifact@v4
         if: needs.plan.outputs.build_linux == 'true'
@@ -1146,7 +1149,6 @@ jobs:
         shell: bash
         env:
           MAC_STATUS: ${{ steps.macos_status.outputs.state }}
-          ANDROID_STATUS: ${{ steps.android_status.outputs.state }}
           VERSION: ${{ needs.plan.outputs.version }}
         run: |
           {
@@ -1173,14 +1175,7 @@ jobs:
             fi
             if [[ "${{ needs.plan.outputs.build_android }}" == "true" ]]; then
               if [[ "$need_blank" -eq 1 ]]; then echo ""; fi
-              if [[ "$ANDROID_STATUS" == signed ]]; then
-                echo '> **Android 安装**：APK 已使用配置的 Release 密钥签名。'
-              elif [[ "$ANDROID_STATUS" == unsigned ]]; then
-                echo '> **Android 测试版说明**：APK 未配置 Release 密钥，因此提供已对齐但未签名的安装包，需使用 adb 或其他工具自签后安装。'
-              else
-                echo 'Missing Android verification result; refusing to publish' >&2
-                exit 1
-              fi
+              echo '> **Android 安装**：APK 已使用配置的 Release 密钥签名。'
               need_blank=1
             fi
             if [[ "${{ needs.plan.outputs.build_ohos }}" == "true" ]]; then

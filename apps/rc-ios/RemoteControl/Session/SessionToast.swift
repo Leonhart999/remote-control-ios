@@ -91,6 +91,7 @@ struct SessionToast: View {
             if #available(iOS 26.0, *) {
                 content
                     .glassEffect(.regular.tint(presentation.tint.opacity(0.16)), in: Capsule())
+                    .environment(\.colorScheme, .dark)
             } else {
                 content
                     .background {

@@ -1430,13 +1430,13 @@ struct SessionControlCenter: View {
                             Spacer(minLength: 0)
                             if model.pendingPrivacy != nil { ProgressView().tint(.mint) }
                         }
+                        .foregroundStyle(model.privacyScreen ? Theme.ControlCenter.inkDark : Theme.ControlCenter.textPrimary)
+                        .padding(.horizontal, 13)
+                        .frame(maxWidth: .infinity, minHeight: 46, alignment: .leading)
+                        .background(model.privacyScreen ? Theme.ControlCenter.activeFill : Color.white.opacity(0.10), in: Capsule())
+                        .overlay { Capsule().strokeBorder(Color.white.opacity(0.16), lineWidth: 0.6).allowsHitTesting(false) }
+                        .contentShape(Capsule())
                     }
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(model.privacyScreen ? Theme.ControlCenter.inkDark : Theme.ControlCenter.textPrimary)
-                    .padding(.horizontal, 13)
-                    .frame(maxWidth: .infinity, minHeight: 46, alignment: .leading)
-                    .background(model.privacyScreen ? Theme.ControlCenter.activeFill : Color.white.opacity(0.10), in: Capsule())
-                    .overlay { Capsule().strokeBorder(Color.white.opacity(0.16), lineWidth: 0.6).allowsHitTesting(false) }
                     .buttonStyle(.plain)
                     .disabled(model.pendingPrivacy != nil || !model.canTogglePrivacy)
                     .opacity((model.pendingPrivacy != nil || !model.canTogglePrivacy) ? 0.48 : 1)
@@ -1564,14 +1564,13 @@ struct SessionControlCenter: View {
                         )
                         .font(.subheadline.weight(.semibold))
                         .fixedSize(horizontal: false, vertical: true)
-                        .frame(maxWidth: .infinity)
+                        .foregroundStyle(Theme.ControlCenter.textPrimary)
+                        .padding(.horizontal, 13)
+                        .frame(maxWidth: .infinity, minHeight: 46)
+                        .background(Color.white.opacity(0.10), in: Capsule())
+                        .overlay { Capsule().strokeBorder(Color.white.opacity(0.16), lineWidth: 0.6).allowsHitTesting(false) }
+                        .contentShape(Capsule())
                     }
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(Theme.ControlCenter.textPrimary)
-                    .padding(.horizontal, 13)
-                    .frame(maxWidth: .infinity, minHeight: 46, alignment: .leading)
-                    .background(Color.white.opacity(0.10), in: Capsule())
-                    .overlay { Capsule().strokeBorder(Color.white.opacity(0.16), lineWidth: 0.6).allowsHitTesting(false) }
                     .buttonStyle(.plain)
                     .disabled(sysKeyDisabled)
                     .opacity(sysKeyDisabled ? 0.48 : 1)
@@ -1590,13 +1589,12 @@ struct SessionControlCenter: View {
                                 }
                             }
                             .fixedSize(horizontal: false, vertical: true)
-                            .frame(maxWidth: .infinity)
+                            .foregroundStyle(Theme.ControlCenter.inkDark)
+                            .padding(.horizontal, 13)
+                            .frame(maxWidth: .infinity, minHeight: 46)
+                            .background(Theme.ControlCenter.activeFill, in: Capsule())
+                            .contentShape(Capsule())
                         }
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(Theme.ControlCenter.inkDark)
-                        .padding(.horizontal, 13)
-                        .frame(maxWidth: .infinity, minHeight: 46)
-                        .background(Theme.ControlCenter.activeFill, in: Capsule())
                         .buttonStyle(.plain)
                     }
                 }
