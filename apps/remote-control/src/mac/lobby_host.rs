@@ -16,14 +16,14 @@ use egui_wgpu::wgpu;
 use objc2::{
     MainThreadMarker, MainThreadOnly, define_class, msg_send,
     rc::Retained,
-    runtime::{AnyObject, NSObject, NSObjectProtocol, Sel},
+    runtime::{AnyObject, NSObject, Sel},
     sel,
 };
 use objc2_app_kit::{
-    NSApplication, NSAutoresizingMaskOptions, NSColor, NSEventModifierFlags, NSMenu,
-    NSMenuItem, NSToolbar, NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState,
-    NSVisualEffectView, NSWindow, NSWindowOcclusionState, NSWindowOrderingMode,
-    NSWindowToolbarStyle, NSWorkspace,
+    NSApplication, NSApplicationActivationPolicy, NSAutoresizingMaskOptions, NSColor, NSEventModifierFlags, NSMenu,
+    NSMenuItem, NSNormalWindowLevel, NSToolbar, NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial,
+    NSVisualEffectState, NSVisualEffectView, NSWindow, NSWindowCollectionBehavior, NSWindowOcclusionState,
+    NSWindowOrderingMode, NSWindowToolbarStyle, NSWorkspace,
 };
 use objc2_foundation::{NSDistributedNotificationCenter, NSNotification, NSNotificationCenter, NSString};
 use objc2_quartz_core::CALayer;
@@ -34,7 +34,7 @@ use winit::{
     event::{ElementState, WindowEvent},
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy},
     keyboard::{Key, KeyCode, ModifiersState, PhysicalKey},
-    platform::macos::WindowAttributesExtMacOS,
+    platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS, WindowAttributesExtMacOS},
     window::{Theme, Window, WindowId},
 };
 
@@ -822,6 +822,7 @@ impl<A: LobbyApp> ActiveHost<A> {
                 self.window.set_minimized(true);
             }
         } else if std::mem::take(&mut self.restore_lobby) {
+            set_dock_visible(true);
             self.window.set_minimized(false);
             self.window.request_redraw();
         }
@@ -831,24 +832,73 @@ impl<A: LobbyApp> ActiveHost<A> {
         if tray::group_minimized() || self.restore_lobby {
             self.set_group_minimized(false);
         }
+        let switched_to_regular = set_dock_visible(true);
         self.window.set_visible(true);
         self.window.set_minimized(false);
         self.window.focus_window();
         activate_app();
+        if switched_to_regular {
+            // Give AppKit one run-loop turn after `Accessory -> Regular` so it
+            // reliably claims focus and the top menu bar on macOS 14+.
+            dispatch2::DispatchQueue::main().exec_async(|| {
+                if tray::want_visible() {
+                    activate_app();
+                    if let Some(mtm) = MainThreadMarker::new() {
+                        for win in NSApplication::sharedApplication(mtm).windows() {
+                            if win.isVisible() && win.canBecomeMainWindow() {
+                                win.makeKeyAndOrderFront(None);
+                            }
+                        }
+                    }
+                }
+            });
+        }
         self.window.request_redraw();
     }
 }
 
-/// Brings this app to the front (a menu bar item click does not).
+/// Switches the lobby app between Dock-visible (`Regular`) and menu-bar-only
+/// (`Accessory`), returning `true` if the policy actually changed.
+fn set_dock_visible(visible: bool) -> bool {
+    if !visible && crate::lobby::backend::PREVIEW {
+        return false;
+    }
+    let Some(mtm) = MainThreadMarker::new() else {
+        return false;
+    };
+    let app = NSApplication::sharedApplication(mtm);
+    let policy = if visible {
+        NSApplicationActivationPolicy::Regular
+    } else {
+        NSApplicationActivationPolicy::Accessory
+    };
+    if app.activationPolicy() == policy {
+        return false;
+    }
+    app.setActivationPolicy(policy);
+    true
+}
+
+/// Hides normal-level auxiliary windows (e.g. the standard About panel) before
+/// switching to `Accessory`, without touching floating panels like `ctlbar`.
+fn hide_auxiliary_windows() {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let app = NSApplication::sharedApplication(mtm);
+    for win in app.windows() {
+        if win.isVisible() && win.level() == NSNormalWindowLevel {
+            win.orderOut(None);
+        }
+    }
+}
+
+/// Brings this app to the front (a menu bar item click does not, and
+/// cooperative `activate` can be ignored right after `Accessory -> Regular`).
 fn activate_app() {
     if let Some(mtm) = MainThreadMarker::new() {
-        let app = NSApplication::sharedApplication(mtm);
-        if app.respondsToSelector(sel!(activate)) {
-            app.activate();
-        } else {
-            #[allow(deprecated)]
-            app.activateIgnoringOtherApps(true);
-        }
+        #[allow(deprecated)]
+        NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
     }
 }
 
@@ -1069,6 +1119,7 @@ fn make_layers_transparent(layer: &CALayer) {
 fn configure_native_window(native: &NSWindow, mtm: MainThreadMarker) -> Option<Retained<NSVisualEffectView>> {
     native.setOpaque(false);
     native.setBackgroundColor(Some(&NSColor::clearColor()));
+    native.setCollectionBehavior(native.collectionBehavior() | NSWindowCollectionBehavior::MoveToActiveSpace);
 
     let toolbar = NSToolbar::initWithIdentifier(NSToolbar::alloc(mtm), &NSString::from_str("RcLobbyToolbar"));
     native.setToolbar(Some(&toolbar));
@@ -1317,6 +1368,8 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, usize) -> A> ApplicationHandler<User
                 host.restore_lobby = false;
                 host.bg_last_step = None;
                 host.window.set_visible(false);
+                hide_auxiliary_windows();
+                set_dock_visible(false);
             }
             UserEvent::Tray(tray::Cmd::ToggleGroup) => host.set_group_minimized(!tray::group_minimized()),
             // Only the Dock-selected window should reappear. Reset the toggle
@@ -1491,7 +1544,16 @@ where
     A: LobbyApp,
     F: FnOnce(&egui::Context, usize) -> A,
 {
-    let event_loop = EventLoop::<UserEvent>::with_user_event().build().context("EventLoop::build")?;
+    let start_hidden = cfg.hidden && !crate::lobby::backend::PREVIEW;
+    let mut builder = EventLoop::<UserEvent>::with_user_event();
+    if start_hidden {
+        builder
+            .with_activation_policy(ActivationPolicy::Accessory)
+            .with_activate_ignoring_other_apps(false);
+    } else {
+        builder.with_activation_policy(ActivationPolicy::Regular);
+    }
+    let event_loop = builder.build().context("EventLoop::build")?;
     let proxy = event_loop.create_proxy();
     let _ = PROXY.set(std::sync::Mutex::new(proxy.clone()));
     tray::set_host(|c| send(UserEvent::Tray(c)));
