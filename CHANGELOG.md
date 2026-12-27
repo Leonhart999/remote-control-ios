@@ -1,6 +1,6 @@
 # Changelog
 
-## v1.5.7
+## v1.5.6
 - 移动端统一核心重构与跨端同步：Android / iOS / HarmonyOS 全面迁移至纯 Rust 共享核心（`rc-mobile`）与单一 14 入口 C ABI（`rc-mobile-ffi`），统一三端 UI 规范与文案生成，大幅精简原生壳与安装包体积，支持 EasyTier 插件 gzip 下载与鸿蒙 HAP 内置校验；iOS 26+ 会话控制中心、详情子页、音量/倍率滑块与提示条升级为原生 Liquid Glass 视觉；收紧移动端设备私钥文件权限并校验 iOS 更新链接来源
 - 触控板精密手势与缩放修复：移动端触控板默认改为纯线性光标追踪（移除速度加速与悬停减速并修复 Android 触控时间戳混用），三端统一新增触控板光标灵敏度与双指滚动速度进度条（`0.5×–5.0×`），补齐拖拽锁定（Drag Lock）、Windows 三/四指快捷键与双轴平滑滚动，并统一触控板与直触模式的双指捏合本地视口缩放及缩放后平移体验
 - 全端预览版更新通道：统一 CI 发布流程与 Windows / macOS / Android / HarmonyOS 检查更新通道（`release-manifests` + CNB `latest` 双源），全平台应用内检查更新均可自动发现并无缝升级正式版与预发布预览版
