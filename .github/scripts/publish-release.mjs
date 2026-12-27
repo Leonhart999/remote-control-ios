@@ -175,8 +175,9 @@ async function buildMac() {
   } else {
     const override = process.env.PREV_MACOS_MANIFEST_URL?.trim();
     mac = await previousMac(override ? [override] : [
-      'https://github.com/' + githubRepo + '/releases/latest/download/latest-macos.json',
+      'https://raw.githubusercontent.com/' + githubRepo + '/release-manifests/latest-macos.json',
       ...(cnbRepo ? ['https://cnb.cool/' + cnbRepo + '/-/releases/download/latest/latest-macos.json'] : []),
+      'https://github.com/' + githubRepo + '/releases/latest/download/latest-macos.json',
     ]);
     if (mac === undefined) {
       fs.rmSync(macOut, { force: true });
@@ -205,10 +206,13 @@ async function fetchPreviousManifest() {
   const candidates = [];
   if (prevManifestUrl) candidates.push(prevManifestUrl);
   if (githubRepo) {
-    candidates.push(`https://github.com/${githubRepo}/releases/latest/download/latest.json`);
+    candidates.push(`https://raw.githubusercontent.com/${githubRepo}/release-manifests/latest.json`);
   }
   if (cnbRepo) {
     candidates.push(`https://cnb.cool/${cnbRepo}/-/releases/download/latest/latest.json`);
+  }
+  if (githubRepo) {
+    candidates.push(`https://github.com/${githubRepo}/releases/latest/download/latest.json`);
   }
   let lastErr = null;
   for (const url of candidates) {
@@ -416,10 +420,10 @@ async function syncCnb() {
     await uploadAsset(rel.id, filePath, assetName);
   }
   if (manifests.length) {
-    const latestRel = isPrerelease ? null : await ensureRelease('latest', 'latest', branch, false);
+    const latestRel = await ensureRelease('latest', 'latest', branch, false);
     for (const [name, file] of manifests) {
       await uploadAsset(rel.id, file, name);
-      if (latestRel) await uploadAsset(latestRel.id, file, name);
+      await uploadAsset(latestRel.id, file, name);
     }
   }
 }
@@ -442,8 +446,9 @@ async function verifyRemote() {
   const urls = isPrerelease ? [base + tagPath] : [base + 'latest/download/latest-macos.json'];
   if (!isPrerelease && exactTag) urls.unshift(base + tagPath);
   if (process.env.CHECK_CNB === '1') {
-    const cnbSegment = isPrerelease ? encodeURIComponent(tag) : 'latest';
-    urls.push('https://cnb.cool/' + requireEnv('CNB_REPO', cnbRepo) + '/-/releases/download/' + cnbSegment + '/latest-macos.json');
+    const cnbBase = 'https://cnb.cool/' + requireEnv('CNB_REPO', cnbRepo) + '/-/releases/download/';
+    urls.push(cnbBase + 'latest/latest-macos.json');
+    if (isPrerelease) urls.push(cnbBase + encodeURIComponent(tag) + '/latest-macos.json');
   }
   await Promise.all(urls.map(async url => {
     for (let attempt = 1; ; attempt++) {

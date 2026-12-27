@@ -43,9 +43,10 @@ import { ReleaseNotesOverlay } from './ReleaseNotesOverlay';
 import { getRcPalette, RcPalette, RcRadii } from './Theme';
 
 const EASYTIER_PLUGIN_REPO_URL: string = 'https://github.com/Peteroooooooo/rc-easytier-plugin';
-const RELEASES_FALLBACK_URL: string = 'https://github.com/Peteroooooooo/remote-control/releases/latest';
+const RELEASES_FALLBACK_URL: string = 'https://github.com/Peteroooooooo/remote-control/releases';
 const UPDATE_MANIFEST_URLS: string[] = [
   'https://cnb.cool/peteroooooooo/remote-control/-/releases/download/latest/latest.json',
+  'https://raw.githubusercontent.com/Peteroooooooo/remote-control/release-manifests/latest.json',
   'https://github.com/Peteroooooooo/remote-control/releases/latest/download/latest.json',
 ];
 const MAX_DEVICE_NAME_LEN: number = 32;
@@ -94,18 +95,55 @@ function defaultPublicPeerUrls(): string[] {
 }
 
 function compareSemver(a: string, b: string): number {
-  const cleanA: string = a.trim().replace(/^v/i, '').split('-')[0];
-  const cleanB: string = b.trim().replace(/^v/i, '').split('-')[0];
-  const partsA: string[] = cleanA.split('.');
-  const partsB: string[] = cleanB.split('.');
-  const len: number = Math.max(partsA.length, partsB.length);
+  const stripA: string = a.trim().replace(/^v/i, '').split('+')[0];
+  const stripB: string = b.trim().replace(/^v/i, '').split('+')[0];
+  const dashA: number = stripA.indexOf('-');
+  const dashB: number = stripB.indexOf('-');
+  const coreA: string[] = (dashA >= 0 ? stripA.slice(0, dashA) : stripA).split('.');
+  const coreB: string[] = (dashB >= 0 ? stripB.slice(0, dashB) : stripB).split('.');
+  const len: number = Math.max(coreA.length, coreB.length);
   for (let i = 0; i < len; i++) {
-    const na: number = i < partsA.length ? Number(partsA[i]) : 0;
-    const nb: number = i < partsB.length ? Number(partsB[i]) : 0;
+    const na: number = i < coreA.length ? Number(coreA[i]) : 0;
+    const nb: number = i < coreB.length ? Number(coreB[i]) : 0;
     const va: number = Number.isFinite(na) ? na : 0;
     const vb: number = Number.isFinite(nb) ? nb : 0;
     if (va !== vb) {
       return va > vb ? 1 : -1;
+    }
+  }
+  const preA: string = dashA >= 0 ? stripA.slice(dashA + 1) : '';
+  const preB: string = dashB >= 0 ? stripB.slice(dashB + 1) : '';
+  if (preA.length === 0 && preB.length === 0) {
+    return 0;
+  }
+  if (preA.length === 0) {
+    return 1;
+  }
+  if (preB.length === 0) {
+    return -1;
+  }
+  const idsA: string[] = preA.split('.');
+  const idsB: string[] = preB.split('.');
+  const preLen: number = Math.max(idsA.length, idsB.length);
+  for (let i = 0; i < preLen; i++) {
+    if (i >= idsA.length) {
+      return -1;
+    }
+    if (i >= idsB.length) {
+      return 1;
+    }
+    const numA: boolean = /^\d+$/.test(idsA[i]);
+    const numB: boolean = /^\d+$/.test(idsB[i]);
+    if (numA && numB) {
+      const va: number = Number(idsA[i]);
+      const vb: number = Number(idsB[i]);
+      if (va !== vb) {
+        return va > vb ? 1 : -1;
+      }
+    } else if (numA !== numB) {
+      return numA ? -1 : 1;
+    } else if (idsA[i] !== idsB[i]) {
+      return idsA[i] > idsB[i] ? 1 : -1;
     }
   }
   return 0;

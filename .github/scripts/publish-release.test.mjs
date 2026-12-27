@@ -265,3 +265,25 @@ test('inherited historical manifest checks only the latest pointers, optionally 
     assert.deepEqual(r.log.trim().split(/\r?\n/).sort(), urls.map(u => 'Verified ' + u).sort());
   }
 });
+
+test('prerelease CNB sync updates latest pointer while keeping release non-latest, and verify checks both CNB URLs', t => {
+  const { run, dir, zipEnv, write, mac } = fixture(t);
+  const preTag = 'macos-v2.3.5-rc.1';
+  ok(run(['--manifest'], {TAG:preTag, ...zipEnv, EXE_PATH:write('remote-control.exe','test'), UPDATE_SIGNING_KEY:seed}));
+  const r = run(['--sync-cnb'], {TAG:preTag, ASSETS_DIR:dir, CNB_TOKEN:'test-placeholder'}, mockCnb);
+  ok(r);
+  const lines = r.log.split(/\r?\n/);
+  assert.deepEqual(lines.filter(s => s.startsWith('release ')), ['release ' + preTag + ' false', 'release latest false']);
+  const assets = lines.filter(s => s.startsWith('asset ')).sort();
+  assert.ok(assets.includes('asset latest latest.json') && assets.includes('asset latest latest-macos.json'));
+  const m = JSON.parse(fs.readFileSync(dir + '/' + mac, 'utf8'));
+  write(mac, JSON.stringify(m));
+  const ghTag = 'https://github.com/example/test/releases/download/' + preTag + '/latest-macos.json';
+  const cnbLatest = 'https://cnb.cool/example/test/-/releases/download/latest/latest-macos.json';
+  const cnbTag = 'https://cnb.cool/example/test/-/releases/download/' + preTag + '/latest-macos.json';
+  const vr = run(['--verify-remote-macos'], {TAG:preTag, CHECK_CNB:'1'}, {
+    [ghTag]:[200,m], [cnbLatest]:[200,m], [cnbTag]:[200,m],
+  });
+  ok(vr);
+  assert.deepEqual(vr.log.trim().split(/\r?\n/).sort(), [ghTag, cnbLatest, cnbTag].map(u => 'Verified ' + u).sort());
+});

@@ -55,6 +55,7 @@ val appVersionCode = appVersionName.substringBefore('+').let { v ->
 val updateManifestUrls = System.getenv("RC_UPDATE_URL")?.trim()?.takeIf { it.isNotEmpty() }
     ?: listOf(
         "https://cnb.cool/peteroooooooo/remote-control/-/releases/download/latest/latest.json",
+        "https://raw.githubusercontent.com/Peteroooooooo/remote-control/release-manifests/latest.json",
         "https://github.com/Peteroooooooo/remote-control/releases/latest/download/latest.json",
     ).joinToString(",")
 
