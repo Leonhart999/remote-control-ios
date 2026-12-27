@@ -745,6 +745,7 @@ mod tests {
 
     #[test]
     fn consent_prompt_guard_allows_when_idle() {
+        let _lock = crate::consent::test_prompt_lock();
         assert!(require_no_consent_prompt().is_ok());
     }
 }

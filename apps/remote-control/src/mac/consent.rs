@@ -41,6 +41,12 @@ pub(crate) fn is_prompt_active() -> bool {
     ACTIVE_PROMPTS.load(Ordering::Acquire) > 0
 }
 
+#[cfg(test)]
+pub(crate) fn test_prompt_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     New { via_code: bool },
@@ -319,6 +325,8 @@ mod tests {
 
     #[test]
     fn prompt_guard_tracks_active_dialog_count() {
+        let _lock = test_prompt_lock();
+        assert!(!is_prompt_active());
         let g1 = PromptGuard::enter();
         assert!(is_prompt_active());
         let g2 = PromptGuard::enter();
