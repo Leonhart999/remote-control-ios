@@ -82,7 +82,8 @@ jobs:
           chmod +x bin/remote-control
           sudo unshare --net -- bash -ec '
             ip link set lo up
-            exec runuser -u "$SUDO_USER" -- python3 -I .github/scripts/smoke-linux-headless.py bin/remote-control
+            ip addr add 10.255.255.1/32 dev lo
+            exec runuser -u "$SUDO_USER" -- python3 -I .github/scripts/smoke-linux-headless.py bin/remote-control 10.255.255.1
           '
       - name: Smoke on isolated AlmaLinux 8 loopback
         if: matrix.os == 'almalinux:8'
@@ -90,7 +91,10 @@ jobs:
           chmod +x bin/remote-control
           docker build -t rc-alma-smoke - <<'IMAGE'
           FROM almalinux:8
-          RUN dnf install -y python39 libgcc
+          RUN dnf install -y python39 libgcc iproute
           IMAGE
-          docker run --rm --network none --user nobody -v "$PWD:/src:ro" -w /src \
-            rc-alma-smoke python3.9 -I .github/scripts/smoke-linux-headless.py bin/remote-control
+          docker run --rm --network none --cap-add=NET_ADMIN -v "$PWD:/src:ro" -w /src \
+            rc-alma-smoke bash -ec '
+              ip addr add 10.255.255.1/32 dev lo
+              exec runuser -u nobody -- python3.9 -I .github/scripts/smoke-linux-headless.py bin/remote-control 10.255.255.1
+            '

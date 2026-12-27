@@ -93,14 +93,14 @@ class Peer:
             os.close(slave)
 
 
-def smoke(binary, root):
+def smoke(binary, root, peer_ip):
     server = Peer(binary, root / "server")
     client = Peer(binary, root / "client")
     if not server.id or not client.id or server.id == client.id:
         raise RuntimeError("expected two independent device identities")
     with server.host("--allow", client.id) as port:
         (client.data / "devices.txt").write_text(
-            f"# remote-control devices v2\n{server.id}\t\tpeer\t\t127.0.0.1:{port}\n")
+            f"# remote-control devices v2\n{server.id}\t\tpeer\t\t{peer_ip}:{port}\n")
         with client.host():
             if server.id.encode() not in client.run("devices"):
                 raise RuntimeError("paired device missing from the running client")
@@ -122,6 +122,7 @@ def smoke(binary, root):
 if __name__ == "__main__":
     if {name for _, name in socket.if_nameindex()} != {"lo"}:
         sys.exit("Refusing to start peers outside an isolated loopback network namespace")
+    peer_ip = sys.argv[2] if len(sys.argv) > 2 else "10.255.255.1"
     os.umask(0o077)
     with tempfile.TemporaryDirectory(prefix="rc-m1-", dir="/tmp") as temp:
-        smoke(Path(sys.argv[1]).resolve(strict=True), Path(temp))
+        smoke(Path(sys.argv[1]).resolve(strict=True), Path(temp), peer_ip)
