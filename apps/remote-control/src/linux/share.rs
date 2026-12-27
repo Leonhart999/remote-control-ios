@@ -248,7 +248,7 @@ pub(super) async fn incoming(
             Some(done) = readers.join_next(), if !readers.is_empty() => { done?; }
             next = conn.accept_uni(), if readers.len() < 4 => {
                 let mut stream = next?;
-                if !enabled || !gate.enabled() {
+                if !enabled || !gate.clipboard_enabled() {
                     let _ = stream.stop(0u32.into());
                     continue;
                 }
@@ -286,7 +286,9 @@ async fn send_text(
     let mut offer_sent = false;
     let result = timeout(Duration::from_secs(6), async {
         let mut stream = conn.open_uni().await?;
-        ch.response.send(Msg::ClipOffer { seq, seen, format, bytes }).await?;
+        let slot = ch.response.reserve().await?;
+        ensure!(ch.gate.clipboard_enabled(), "clipboard sharing disabled");
+        slot.send(Msg::ClipOffer { seq, seen, format, bytes });
         offer_sent = true;
         stream.write_all(&encode_stream_header(seq, seen, format, bytes)).await?;
         stream.write_all(text.as_bytes()).await?;
@@ -444,6 +446,7 @@ pub(super) async fn clipboard(
             }
             Some(clip) = local_clips.recv() => {
                 scan = None;
+                if !ch.gate.clipboard_enabled() { continue; }
                 match clip {
                     LocalClip::Files { roots, observed } => {
                         if let Some(permit) = files.and_then(FileAccess::permit) {
@@ -452,12 +455,12 @@ pub(super) async fn clipboard(
                     }
                     LocalClip::Text(text) => {
                         // Retain the established text behavior before frame zero.
-                        while ch.gate.enabled() && !local_clips.is_closed()
+                        while ch.gate.clipboard_enabled() && !local_clips.is_closed()
                             && (!ch.ready.load(Ordering::Acquire) || !ch.output.permits(ch.output.generation()))
                         {
                             tokio::time::sleep(Duration::from_millis(50)).await;
                         }
-                        if ch.gate.enabled() && !ch.away.load(Ordering::Acquire) && !local_clips.is_closed()
+                        if ch.gate.clipboard_enabled() && !ch.away.load(Ordering::Acquire) && !local_clips.is_closed()
                             && let Err(e) = send_text(conn, ch, &text, &mut order).await
                         {
                             crate::log!("outbound clipboard sync failed: {e:#}");

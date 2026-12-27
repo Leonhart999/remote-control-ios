@@ -801,6 +801,8 @@ pub enum Msg {
     /// Either way: the sender's clipboard changed (its copy `seq`, made after
     /// hearing of the receiver's copy `seen`); the data follows on its own stream.
     ClipOffer { seq: u32, seen: u32, format: u8, bytes: u32 },
+    /// Viewer -> host: enable or disable automatic clipboard sync for this session.
+    SetClipboardSync { enabled: bool },
     /// On the meet ALPN, from the one who connected: who I am, where I am
     /// reachable (my home relay), the token of the other side's connection
     /// code if I am redeeming one, a change to its place in my device
@@ -1223,6 +1225,7 @@ impl Msg {
             Msg::Pen { .. } => 44,
             Msg::MouseDelta { .. } => 45,
             Msg::ClipOffer { .. } => 20,
+            Msg::SetClipboardSync { .. } => 21,
             Msg::MeetHi { .. } => 60,
             Msg::MeetWelcome { .. } => 61,
             Msg::MeetRefuse { .. } => 62,
@@ -1434,6 +1437,9 @@ impl Msg {
             }
             Msg::ClipOffer { seq, seen, format, bytes } => {
                 w.u32(*seq).u32(*seen).u8(*format).u32(*bytes);
+            }
+            Msg::SetClipboardSync { enabled } => {
+                w.u8(*enabled as u8);
             }
             Msg::Monitors { list, current } => {
                 let list = &list[..list.len().min(255)];
@@ -1705,6 +1711,7 @@ impl Msg {
             },
             45 => Msg::MouseDelta { dx: r.u16()? as i16, dy: r.u16()? as i16 },
             20 => Msg::ClipOffer { seq: r.u32()?, seen: r.u32()?, format: r.u8()?, bytes: r.u32()? },
+            21 => Msg::SetClipboardSync { enabled: r.u8()? != 0 },
             60 => {
                 let (name, home, event) = (r.str()?, r.long_str()?, r.u8()?);
                 let token = if r.u8()? != 0 { Some(r.take()?) } else { None };
@@ -1873,6 +1880,17 @@ impl Msg {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clipboard_sync_wire_contract() {
+        for enabled in [false, true] {
+            let msg = Msg::SetClipboardSync { enabled };
+            assert_eq!(&msg.encode()[4..], &[21, enabled as u8]);
+            assert_eq!(Msg::decode(&msg.encode()[4..]).unwrap(), msg);
+        }
+        assert_eq!(Msg::decode(&[21, 2]).unwrap(), Msg::SetClipboardSync { enabled: true });
+        assert!(Msg::decode(&[21]).is_err());
+    }
 
     #[test]
     fn lock_keys_validate_wire_masks_and_exact_lengths() {

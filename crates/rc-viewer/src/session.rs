@@ -258,6 +258,7 @@ pub struct ActiveSession {
     net_change: Arc<tokio::sync::Notify>,
     /// Latest requested wire throttle, including the special background pause value.
     throttle: Arc<AtomicU8>,
+    clipboard_sync: Arc<AtomicBool>,
     /// The app is in the background: the host pauses the picture
     /// (`THROTTLE_AWAY`) and the pings slow down.
     away: Arc<watch::Sender<bool>>,
@@ -317,6 +318,7 @@ impl ActiveSession {
         let net_change = Arc::new(tokio::sync::Notify::new());
         let is_away = audio.runtime.is_away();
         let throttle = Arc::new(AtomicU8::new(if is_away { THROTTLE_AWAY } else { 0 }));
+        let clipboard_sync = Arc::new(AtomicBool::new(true));
         let away = Arc::new(watch::channel(is_away).0);
         let audio_runtime = audio.runtime.clone();
         let start_instant = Instant::now();
@@ -340,6 +342,7 @@ impl ActiveSession {
                 audio,
                 net,
                 throttle: throttle.clone(),
+                clipboard_sync: clipboard_sync.clone(),
                 away: away.clone(),
             },
             initial_display.clone(),
@@ -379,6 +382,7 @@ impl ActiveSession {
             ep: ep_slot,
             net_change,
             throttle,
+            clipboard_sync,
             away,
             suppress_display_save: AtomicBool::new(false),
             audio_runtime,
@@ -419,6 +423,8 @@ impl ActiveSession {
                 }
             });
             self.audio_runtime.set_away(away);
+        } else if let Msg::SetClipboardSync { enabled } = &msg {
+            self.clipboard_sync.store(*enabled, Ordering::Relaxed);
         }
         {
             let mut st = self.view_state.lock().unwrap();
@@ -614,6 +620,7 @@ struct Peer {
     audio: AudioHook,
     net: NetHook,
     throttle: Arc<AtomicU8>,
+    clipboard_sync: Arc<AtomicBool>,
     away: Arc<watch::Sender<bool>>,
 }
 
@@ -890,6 +897,10 @@ impl Peer {
             let reason = conn.close_reason();
             conn.close(0u32.into(), b"");
             return Err(DialErr::stream_failure(reason.as_ref(), format!("{}: {e:#}", tr("发送握手失败", "Could not send the handshake"))));
+        }
+        if !self.clipboard_sync.load(Ordering::Relaxed) {
+            send.write_all(&Msg::SetClipboardSync { enabled: false }.encode()).await
+                .map_err(|e| DialErr::stream_failure(conn.close_reason().as_ref(), e.to_string()))?;
         }
         if vs.watch_windows != WIN_WATCH_FULL {
             let _ = send
@@ -1740,6 +1751,11 @@ async fn run_session(
             LoopEvent::Outbound(Some(Msg::Throttle { .. })) => {
                 sync_viewer_lifecycle(&peer.throttle, &tasks.out_tx);
             }
+            LoopEvent::Outbound(Some(Msg::SetClipboardSync { enabled })) => {
+                // Keep each off transition; a queued on must not undo a more recent off.
+                let enabled = enabled && peer.clipboard_sync.load(Ordering::Relaxed);
+                let _ = tasks.out_tx.send(Msg::SetClipboardSync { enabled });
+            }
             LoopEvent::Outbound(Some(Msg::NeedKey { epoch: 0 })) => {
                 let _ = tasks.rx_ev_tx.send(RxEvent::RestartEpoch(None));
             }
@@ -2255,6 +2271,7 @@ fn flush_takeover_ctrl(
     let mut resync_audio = false;
     let mut resync_quality = false;
     let mut resync_watch = false;
+    let mut resync_clipboard = false;
     let mut pending_select_monitor: Option<u8> = None;
     let mut resync_keyframe = false;
 
@@ -2279,6 +2296,7 @@ fn flush_takeover_ctrl(
             Msg::SelectMonitor { index } => pending_select_monitor = Some(index),
             Msg::NeedKey { .. } => resync_keyframe = true,
             Msg::Throttle { .. } => {}
+            Msg::SetClipboardSync { .. } => resync_clipboard = true,
             other => {
                 let _ = out_tx.send(other);
             }
@@ -2295,6 +2313,10 @@ fn flush_takeover_ctrl(
     }
     if dropped_vdisplay_op {
         cb.on_vdisplay_error(token, tr("线路切换中，请重试显示操作", "The route is changing. Retry the display operation."));
+    }
+    // A toggle can arrive after dial took its snapshot. Never replay an older value.
+    if resync_clipboard {
+        let _ = out_tx.send(Msg::SetClipboardSync { enabled: peer.clipboard_sync.load(Ordering::Relaxed) });
     }
     if resync_audio {
         let _ = out_tx.send(Msg::Audio((peer.audio.build_cfg)()));
@@ -2455,6 +2477,7 @@ mod tests {
             },
             net: test_net_hook(),
             throttle: Arc::new(AtomicU8::new(0)),
+            clipboard_sync: Arc::new(AtomicBool::new(true)),
             away: Arc::new(watch::channel(false).0),
         }
     }
@@ -2515,12 +2538,14 @@ mod tests {
             let (_, mut recv) = conn.accept_bi().await.unwrap();
             assert!(matches!(read_msg(&mut recv).await.unwrap(), Msg::Hello { vdisplay, .. }
                 if !vdisplay.rejoin && vdisplay.prefer_physical && vdisplay.auto_mode == 0 && vdisplay.last_display_id == "screen-B"));
+            assert!(matches!(read_msg(&mut recv).await.unwrap(), Msg::SetClipboardSync { enabled: false }));
             assert!(matches!(read_msg(&mut recv).await.unwrap(), Msg::WatchWindows { mode: 0 }));
             assert!(matches!(read_msg(&mut recv).await.unwrap(), Msg::Audio(_)));
             assert!(matches!(read_msg(&mut recv).await.unwrap(), Msg::Throttle { fps: THROTTLE_AWAY }));
             // Resume after the actual dial wrote AWAY, but before handing the writer to the session.
             (conn, recv)
         };
+        peer.clipboard_sync.store(false, Ordering::Relaxed);
         peer.throttle.store(THROTTLE_AWAY, Ordering::Relaxed);
         let (dial, (_host_conn, mut recv)) = tokio::time::timeout(Duration::from_secs(12), async {
             tokio::join!(peer.connect(false, Some("screen-B"), false), read_initial)
@@ -3119,6 +3144,7 @@ mod tests {
             },
             net: test_net_hook(),
             throttle: Arc::new(AtomicU8::new(0)),
+            clipboard_sync: Arc::new(AtomicBool::new(true)),
             away: Arc::new(watch::channel(false).0),
         };
 
@@ -3165,6 +3191,15 @@ mod tests {
         assert!(sent.iter().any(|m| matches!(m, Msg::WatchWindows { mode: 1 })));
         assert_eq!(rec.driver_statuses.lock().unwrap().as_slice(), &[(99, 3, "线路切换中，请重试安装驱动".to_string())]);
         assert_eq!(rec.errors.lock().unwrap().len(), 2);
+
+        for enabled in [false, true] {
+            peer.clipboard_sync.store(enabled, Ordering::Relaxed);
+            ctrl_tx.send(Msg::SetClipboardSync { enabled: !enabled }).unwrap();
+            flush_takeover_ctrl(&mut ctrl_rx, &peer, &out_tx, &cb, 99);
+            assert_eq!(out_rx.try_recv().unwrap(), Msg::SetClipboardSync { enabled });
+            assert!(matches!(out_rx.try_recv(), Ok(Msg::Throttle { fps: 0 })));
+            assert!(out_rx.try_recv().is_err());
+        }
 
         for expected in [THROTTLE_AWAY, 0, 5] {
             let away = expected == THROTTLE_AWAY;

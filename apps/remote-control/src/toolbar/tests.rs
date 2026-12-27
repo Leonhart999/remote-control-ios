@@ -272,6 +272,7 @@ pub(super) fn test_look() -> Look {
         host_mac: false,
         host_linux: false,
         invert_scroll: false,
+        clipboard_sync: true,
         swap_ctrl_cmd: true,
     }
 }
@@ -419,6 +420,27 @@ fn displays_cascade_supports_restore_vdisplays_on_windows_and_mac() {
     let linux_items = display_menu_items(&st, &look, false, false, &[], &[]);
     assert!(!linux_items.iter().any(|it| matches!(it, CascadeItem::Submenu { id, .. } if id == "vdisp_create")));
     assert!(!linux_items.iter().any(|it| matches!(it, CascadeItem::Row { id, .. } if id == "vdisp_restore")));
+}
+
+#[test]
+fn clipboard_sync_row_tracks_saved_state_only_in_interactive_main_window() {
+    let mut look = test_look();
+    for input in [false, true] {
+        look.input = input;
+        for detached in [false, true] {
+            for enabled in [false, true] {
+                look.clipboard_sync = enabled;
+                let states: Vec<_> = more_menu_items(&look, detached).iter().filter_map(|it| match it {
+                    CascadeItem::Row { action: CascadeAction::Mon(MonAction::ToggleClipboardSync), icon, disabled, checked, .. } => {
+                        assert!(matches!(icon, Some(ActionIconKind::Clipboard)) && !disabled);
+                        Some(*checked)
+                    }
+                    _ => None,
+                }).collect();
+                assert_eq!(states, (input && !detached).then_some(enabled).as_slice());
+            }
+        }
+    }
 }
 
 #[test]
@@ -583,13 +605,17 @@ fn files_wheel_pages_mixed_jobs_and_clamps_after_removal() {
 
 #[cfg(not(feature = "preview"))]
 #[test]
-fn swap_and_invert_actions_refresh_only_after_a_saved_preference() {
+fn input_preference_actions_refresh_only_after_a_successful_save() {
     use crate::{audio::config::AudioSession, proto::Streaming, quality::QualitySession, view::CtrlTx};
     let dir = std::env::temp_dir().join(format!("rc-toolbar-input-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let quality = QualitySession::at(dir.join("quality.txt"), "peer", None, None);
-    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let state = window::WindowState::new(CtrlTx::new(tx, Instant::now()), (320, 240), true, false);
+    let mut clipboard_messages = || std::iter::from_fn(|| rx.try_recv().ok()).filter_map(|m| match m.msg {
+        crate::proto::Msg::SetClipboardSync { enabled } => Some(enabled),
+        _ => None,
+    }).collect::<Vec<_>>();
     let viewer = window::create_instance(state, quality.clone(), AudioSession::at(dir.join("audio.txt"), "peer"),
         "input preferences", (320, 240), false, || {}).unwrap();
     viewer.ready().unwrap();
@@ -600,11 +626,16 @@ fn swap_and_invert_actions_refresh_only_after_a_saved_preference() {
         quality.set_streaming((320, 240), Streaming { host_mac: true, ..Default::default() });
         assert_eq!(run_mon_action(&mut st, MonAction::ToggleInvertScroll), MonEffect::Refresh);
         assert_eq!(run_mon_action(&mut st, MonAction::ToggleSwapCtrlCmd), MonEffect::Refresh);
+        assert_eq!(run_mon_action(&mut st, MonAction::ToggleClipboardSync), MonEffect::Refresh);
+        assert_eq!(clipboard_messages(), [false]);
         let saved = QualitySession::at(dir.join("quality.txt"), "peer", None, None);
+        assert!(!saved.clipboard_sync());
         assert!(saved.invert_scroll() && !saved.effective_swap_ctrl_cmd() && st.more_menu);
         std::fs::write(dir.join("vdisplay-view.txt"), [0xff]).unwrap();
         assert_eq!(run_mon_action(&mut st, MonAction::ToggleInvertScroll), MonEffect::Unchanged);
         assert_eq!(run_mon_action(&mut st, MonAction::ToggleSwapCtrlCmd), MonEffect::Unchanged);
+        assert_eq!(run_mon_action(&mut st, MonAction::ToggleClipboardSync), MonEffect::Unchanged);
+        assert!(clipboard_messages().is_empty() && !quality.clipboard_sync());
         assert!(quality.invert_scroll() && !quality.effective_swap_ctrl_cmd());
     });
     viewer.close();

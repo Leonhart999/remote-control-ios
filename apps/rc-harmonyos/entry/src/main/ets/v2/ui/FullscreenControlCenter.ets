@@ -2929,6 +2929,7 @@ export struct FullscreenControlCenter {
         CcSegmentedBar({
           options: [
             { key: '0', label: Texts.sessionFsAuto(this.env.isChinese) },
+            { key: '15', label: '15' },
             { key: '30', label: '30' },
             { key: '60', label: '60' },
             { key: '90', label: '90' },

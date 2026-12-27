@@ -217,6 +217,14 @@ final class ParityLogicTests: XCTestCase {
         XCTAssertEqual(q.hostRequest.shortSide, 0)
     }
 
+    func testFpsPresetsAndLowRate() {
+        XCTAssertEqual(QualityPrefs.fpsOptions.map(\.value), [0, 15, 30, 60, 90, 120, 144])
+        let q = QualityPrefs(fpsPreset: 15).sanitized()
+        XCTAssertEqual(q.fpsPreset, 15)
+        XCTAssertEqual(q.hostRequest.fps, 15)
+        XCTAssertFalse(q.hostRequest.autoFps)
+    }
+
     func testBitratePresetsAndLowCaps() {
         XCTAssertEqual(QualityPrefs.mbpsOptions.map(\.value), [0, 2, 5, 10, 20, 40, 80])
         for mbps in [2, 5] {

@@ -860,6 +860,13 @@ pub(super) fn run_mon_action(st: &mut State, action: MonAction) -> MonEffect {
             st.mon_hover = None;
             st.mon_pressed = None;
         }
+        MonAction::ToggleClipboardSync => {
+            let enabled = !quality::clipboard_sync();
+            if !window::input() || window::detached() || !quality::set_clipboard_sync(enabled) {
+                return MonEffect::Unchanged;
+            }
+            window::send_ctrl(Msg::SetClipboardSync { enabled });
+        }
         MonAction::ToggleInvertScroll | MonAction::ToggleSwapCtrlCmd => {
             let quality = crate::quality::current();
             let saved = window::input() && if action == MonAction::ToggleInvertScroll {

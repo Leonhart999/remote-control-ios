@@ -1274,7 +1274,7 @@ struct SessionControlCenter: View {
                 VStack(alignment: .leading, spacing: 10) {
                     presetRow(title: MobileUiStrings.sessionFsResolution(isChinese: !model.isEnglish),
                               options: QualityPrefs.resOptions, key: "res", selected: model.quality.resPreset)
-                    presetRow(title: MobileUiStrings.sessionFsFps(isChinese: !model.isEnglish),
+                    presetRow(title: MobileUiStrings.sessionFsFps(isChinese: !model.isEnglish) + " (fps)",
                               options: QualityPrefs.fpsOptions, key: "fps", selected: model.quality.fpsPreset)
                     presetRow(title: MobileUiStrings.sessionFsBitrateLimit(isChinese: !model.isEnglish),
                               options: QualityPrefs.mbpsOptions, key: "mbps", selected: model.quality.mbpsPreset)
@@ -2364,11 +2364,12 @@ struct SessionControlCenter: View {
     private var qualitySummary: String {
         let path = telemetry.stats.pathLabel(isEnglish: model.isEnglish)
         let res = QualityPrefs.resOptions.first(where: { $0.value == model.quality.resPreset })?.label ?? "自动"
-        let fps = QualityPrefs.fpsOptions.first(where: { $0.value == model.quality.fpsPreset })?.label ?? "自动"
         let resText = model.quality.resPreset == 0
             ? MobileUiStrings.sessionFsAuto(isChinese: !model.isEnglish)
             : (model.quality.resPreset == 1 ? MobileUiStrings.sessionFsNative(isChinese: !model.isEnglish) : res)
-        let fpsText = model.quality.fpsPreset == 0 ? MobileUiStrings.sessionFsAuto(isChinese: !model.isEnglish) : fps
+        let fpsText = model.quality.fpsPreset == 0
+            ? MobileUiStrings.sessionFsAuto(isChinese: !model.isEnglish)
+            : "\(model.quality.fpsPreset) fps"
         return path.isEmpty ? "\(resText) · \(fpsText)" : "\(path) · \(resText) · \(fpsText)"
     }
 

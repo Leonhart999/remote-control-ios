@@ -100,7 +100,7 @@ impl MobilePrefs {
         let preset = |value: Option<i64>, allowed: &[i64]| value.filter(|n| allowed.contains(n)).unwrap_or(0);
         StreamSettings {
             res: preset(local.res.or(global.res), &[1, 720, 1080, 1440]),
-            fps: preset(local.fps.or(global.fps), &[30, 60, 90, 120, 144]),
+            fps: preset(local.fps.or(global.fps), &[15, 30, 60, 90, 120, 144]),
             mbps: preset(local.mbps.or(global.mbps), &[2, 5, 10, 20, 40, 80]),
             yuv444: local.yuv444.or(global.yuv444).unwrap_or(false),
             relay_only: local.relay_only.or(global.relay_only).unwrap_or(false),
@@ -187,6 +187,17 @@ mod tests {
 
     fn temp() -> PathBuf {
         std::env::temp_dir().join(format!("rc-mobile-prefs-{}", SecretKey::generate().public()))
+    }
+
+    #[test]
+    fn stream_fps_round_trips_supported_presets() {
+        let mut prefs = MobilePrefs::default();
+        for (fps, expected) in [(15, 15), (90, 90), (16, 0)] {
+            prefs.stream_defaults.fps = Some(fps);
+            let saved = serde_json::to_vec(&prefs).unwrap();
+            let restored: MobilePrefs = serde_json::from_slice(&saved).unwrap();
+            assert_eq!(restored.stream(None).fps, expected);
+        }
     }
 
     #[test]

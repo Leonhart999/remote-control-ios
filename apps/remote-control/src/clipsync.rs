@@ -19,7 +19,7 @@
 use std::{
     collections::VecDeque,
     path::PathBuf,
-    sync::{Arc, Mutex, Weak},
+    sync::{Arc, Mutex, Weak, atomic::{AtomicBool, Ordering}},
     time::{Duration, Instant},
 };
 
@@ -98,7 +98,7 @@ impl PendingClip {
 }
 
 impl ViewerClipboard {
-    pub(crate) fn start(rt: tokio::runtime::Handle) -> Result<Self> {
+    pub(crate) fn start(rt: tokio::runtime::Handle, enabled: Arc<AtomicBool>) -> Result<Self> {
         let (tx, rx) = std::sync::mpsc::channel::<Option<(Connection, mpsc::UnboundedSender<Msg>, Arc<PendingClip>)>>();
         std::thread::Builder::new().name("viewer-clipboard".into()).spawn(crate::session_log::worker(move || {
             let _runtime = rt.enter();
@@ -110,7 +110,7 @@ impl ViewerClipboard {
                 match command {
                     Some((conn, tx, pending)) => {
                         let binding = sta.as_ref().filter(|_| conn.close_reason().is_none()).and_then(|sta|
-                            ClipSync::attach(&conn, tx, false, sta).map_err(|e| log!("clipboard sharing off: {e:#}")).ok());
+                            ClipSync::attach(&conn, tx, false, sta, enabled.clone()).map_err(|e| log!("clipboard sharing off: {e:#}")).ok());
                         pending.complete(binding);
                     }
                     None => { if let Some(sta) = &sta { sta.disconnect(); } }
@@ -137,6 +137,7 @@ pub struct ClipSync {
     #[cfg(target_os = "linux")]
     decode: Arc<tokio::sync::Semaphore>,
     order: Mutex<ClipOrder>,
+    enabled: Arc<AtomicBool>,
     /// Files copied here, by copy seq: where each entry of the list sent is.
     served: Mutex<VecDeque<(u32, Arc<Vec<PathBuf>>)>>,
     /// Files are read as the console user (a host running as the service).
@@ -153,7 +154,7 @@ impl ClipSync {
         host: bool,
         service: bool,
     ) -> Result<Arc<ClipSync>> {
-        Self::attach(conn, ctrl, host, &SessionClipboard::new(service)?)
+        Self::attach(conn, ctrl, host, &SessionClipboard::new(service)?, Arc::new(AtomicBool::new(true)))
     }
 
     pub fn attach(
@@ -161,6 +162,7 @@ impl ClipSync {
         ctrl: mpsc::UnboundedSender<Msg>,
         host: bool,
         session: &SessionClipboard,
+        enabled: Arc<AtomicBool>,
     ) -> Result<Arc<ClipSync>> {
         let service = session.service;
         #[cfg(target_os = "linux")]
@@ -179,6 +181,7 @@ impl ClipSync {
             #[cfg(target_os = "linux")]
             decode: Arc::new(tokio::sync::Semaphore::new(1)),
             order: Mutex::new(ClipOrder::new(host)),
+            enabled,
             served: Mutex::default(),
             service,
         });
@@ -200,8 +203,17 @@ impl ClipSync {
         s.iter().find(|(q, _)| *q == seq).and_then(|(_, p)| p.get(index as usize).cloned())
     }
 
+    fn is_enabled(&self) -> bool { self.enabled.load(Ordering::Acquire) }
+
+    pub fn set_enabled(&self, enabled: bool) {
+        let mut order = self.order.lock().unwrap();
+        self.enabled.store(enabled, Ordering::Release);
+        if !enabled { order.skip_current_remote(); }
+    }
+
     pub fn on_offer(&self, seq: u32) {
-        self.order.lock().unwrap().heard(seq);
+        let mut order = self.order.lock().unwrap();
+        if self.is_enabled() { order.heard(seq); } else { order.skip_remote(seq); }
     }
 }
 
@@ -245,12 +257,16 @@ async fn send_loop(
                 None => break,
             },
         };
-        let mut what = content.describe();
         let (seq, seen, service) = {
             let Some(s) = sync.upgrade() else { break };
+            if !s.is_enabled() {
+                if let Some(h) = current.0.take() { h.abort(); }
+                continue;
+            }
             let (seq, seen) = s.order.lock().unwrap().local_copy();
             (seq, seen, s.service)
         };
+        let mut what = content.describe();
         let t0 = Instant::now();
         let encoded = match content {
             Content::Text(text) => Ok(Ok((FORMAT_TEXT, text.into_bytes(), None))),
@@ -282,9 +298,9 @@ async fn send_loop(
             }
             Err(_) => None,
         };
-        let (format, data) = {
+        let (format, data, enabled) = {
             let Some(s) = sync.upgrade() else { break };
-            let Some((format, data, paths)) = encoded else {
+            let Some((format, data, paths)) = encoded.filter(|_| s.is_enabled()) else {
                 s.order.lock().unwrap().unsent();
                 continue;
             };
@@ -295,7 +311,7 @@ async fn send_loop(
                     served.pop_front();
                 }
             }
-            (format, data)
+            (format, data, s.enabled.clone())
         };
         if ctrl.send(Msg::ClipOffer { seq, seen, format, bytes: data.len() as u32 }).is_err() {
             break;
@@ -309,7 +325,7 @@ async fn send_loop(
         current.0 = Some(
             tokio::spawn(crate::session_log::task(async move {
                 let t1 = Instant::now();
-                match send_one(&conn, seq, seen, format, &data).await {
+                match send_one(&conn, seq, seen, format, &data, &enabled).await {
                     Ok(()) => log!(
                         "clipboard: sent {what} as {} KB (encode {encode_ms} ms, send {} ms)",
                         data.len().div_ceil(1024),
@@ -323,12 +339,18 @@ async fn send_loop(
     }
 }
 
-async fn send_one(conn: &Connection, seq: u32, seen: u32, format: u8, data: &[u8]) -> Result<()> {
+async fn send_one(conn: &Connection, seq: u32, seen: u32, format: u8, data: &[u8], enabled: &AtomicBool) -> Result<()> {
     let mut s = conn.open_uni().await?;
     s.set_priority(-1)?;
     let head = encode_stream_header(seq, seen, format, data.len() as u32);
     s.write_all(&head).await?;
-    s.write_all(data).await?;
+    for chunk in data.chunks(64 * 1024) {
+        if !enabled.load(Ordering::Acquire) {
+            let _ = s.reset(0u32.into());
+            bail!("clipboard sharing disabled");
+        }
+        s.write_all(chunk).await?;
+    }
     s.finish()?;
     s.stopped().await?;
     Ok(())
@@ -386,13 +408,13 @@ async fn serve_loop(conn: Connection, sync: Weak<ClipSync>) {
                 let _ = send.reset(0u32.into());
                 return;
             }
-            let Some(sync) = sync.upgrade() else {
+            let Some(sync) = sync.upgrade().filter(|s| s.is_enabled()) else {
                 let _ = recv.stop(0u32.into());
                 let _ = send.reset(0u32.into());
                 return;
             };
             let t0 = Instant::now();
-            let lookup = |seq, index| sync.served_path(seq, index);
+            let lookup = |seq, index| sync.is_enabled().then(|| sync.served_path(seq, index)).flatten();
             match clipfiles::serve(send, recv, lookup, sync.service).await {
                 Ok(n) => log!("clipboard: sent a pasted file ({} KB in {} ms)", n.div_ceil(1024), t0.elapsed().as_millis()),
                 Err(e) => log!("clipboard: sending a pasted file failed: {e:#}"),
@@ -410,17 +432,29 @@ async fn receive_clipboard(mut r: RecvStream, sync: &ClipSync, conn: &Connection
     let mut head = [0u8; 13];
     r.read_exact(&mut head).await?;
     let (seq, seen, format, len) = decode_stream_header(&head);
-    if len > MAX_TRANSFER {
-        let _ = r.stop(0u32.into());
-        bail!("{len} bytes is over the limit");
+    {
+        let mut order = sync.order.lock().unwrap();
+        if !sync.is_enabled() {
+            order.skip_remote(seq);
+            let _ = r.stop(0u32.into());
+            return Ok(());
+        }
+        if len > MAX_TRANSFER {
+            let _ = r.stop(0u32.into());
+            bail!("{len} bytes is over the limit");
+        }
+        order.heard(seq);
     }
-    sync.order.lock().unwrap().heard(seq);
     #[cfg(target_os = "linux")]
     if format == FORMAT_FILES {
         let _ = r.stop(0u32.into());
         bail!("file selections are not supported by the Linux viewer clipboard");
     }
-    let superseded = || !sync.order.lock().unwrap().wanted(seq);
+    let superseded = || {
+        let mut order = sync.order.lock().unwrap();
+        if !sync.is_enabled() { order.skip_remote(seq); }
+        !order.wanted(seq)
+    };
     let t0 = Instant::now();
     let mut data = Vec::with_capacity(initial_transfer_capacity(len));
     while data.len() < len {
@@ -473,12 +507,14 @@ async fn receive_clipboard(mut r: RecvStream, sync: &ClipSync, conn: &Connection
     };
     // Keep the Linux/macOS delivery queue and accepted sequence in the same order.
     let mut order = sync.order.lock().unwrap();
+    if !sync.is_enabled() {
+        order.skip_remote(seq);
+        return Ok(());
+    }
     if !order.apply(seq, seen) {
         log!("clipboard: dropped {}, a newer copy exists", content.describe());
         return Ok(());
     }
-    #[cfg(windows)]
-    drop(order);
     log!("clipboard: received {} ({} KB in {recv_ms} ms)", content.describe(), len.div_ceil(1024));
     #[cfg(windows)]
     sync.clip.set(&sync.binding, content)?;

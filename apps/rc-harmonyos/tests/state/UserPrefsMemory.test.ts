@@ -125,6 +125,13 @@ describe('state/UserPrefsMemoryTest', () => {
     assert.equal(next.privacyNotice, '');
   });
 
+  it('restores each frame rate preset and falls back to Auto for unlisted rates', () => {
+    for (const fps of [0, 15, 30, 60, 90, 120, 144]) {
+      assert.equal(sanitizeQualityPrefs(720, fps, 5, false, false).fpsPreset, fps);
+    }
+    assert.equal(sanitizeQualityPrefs(720, 24, 5, false, false).fpsPreset, 0);
+  });
+
   it('restores each bitrate cap, including 2 Mbps, and rejects unlisted caps', () => {
     for (const mbps of [0, 2, 5, 10, 20, 40, 80]) {
       assert.equal(sanitizeQualityPrefs(720, 30, mbps, false, false).mbpsPreset, mbps);

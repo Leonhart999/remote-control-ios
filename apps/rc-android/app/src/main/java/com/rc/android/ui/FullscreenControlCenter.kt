@@ -3154,6 +3154,7 @@ private fun ControlCenterQualityPage(
     val fpsOptions = remember(zh) {
         listOf(
             0 to MobileUiStrings.sessionFsAuto(zh),
+            15 to "15",
             30 to "30",
             60 to "60",
             90 to "90",

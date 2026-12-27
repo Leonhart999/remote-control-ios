@@ -77,6 +77,7 @@ pub(super) enum CascadeAction {
     SetPrivacyOverlay(bool),
     ToggleSwapCtrlCmd,
     ToggleInvertScroll,
+    ToggleClipboardSync,
     OpenGuide,
 }
 
@@ -1226,6 +1227,9 @@ fn build_more_menu(keys: &Hotkeys) -> Vec<CascadeItem> {
             .sub_str(tr("上下和左右", "Vertical & Horizontal"))
             .disabled(!input),
     );
+    if !detached && input {
+        items.push(CascadeItem::check(tr("剪贴板同步", "Clipboard sync"), q.clipboard_sync(), CascadeAction::ToggleClipboardSync));
+    }
     items.push(CascadeItem::Separator);
     items.push(CascadeItem::row(tr("快捷键指南", "Shortcut Guide"), CascadeAction::OpenGuide).icon(ActionIcon::Guide));
     items
@@ -1321,6 +1325,12 @@ pub(super) fn execute_action(
         CascadeAction::ToggleSwapCtrlCmd => {
             let q = quality::current();
             q.set_swap_ctrl_cmd(!q.effective_swap_ctrl_cmd());
+        }
+        CascadeAction::ToggleClipboardSync => {
+            let enabled = !quality::clipboard_sync();
+            if window::input() && !window::detached() && quality::set_clipboard_sync(enabled) {
+                window::send_ctrl(Msg::SetClipboardSync { enabled });
+            }
         }
         CascadeAction::ToggleInvertScroll => {
             let q = quality::current();

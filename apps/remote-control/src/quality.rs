@@ -81,7 +81,7 @@ impl Res {
 
 /// The menu's chips, in order (0 = Auto).
 pub const RESOLUTIONS: [Res; 5] = [Res::Auto, Res::Native, Res::Short(1440), Res::Short(1080), Res::Short(720)];
-pub const FRAME_RATES: [u8; 5] = [0, 30, 60, 120, 144];
+pub const FRAME_RATES: [u8; 6] = [0, 15, 30, 60, 120, 144];
 pub const BITRATES: [u16; 7] = [0, 2, 5, 10, 20, 40, 80];
 
 /// 自动 frame rate on faster screens: the highest the menu offers.
@@ -122,6 +122,7 @@ pub struct QualitySession {
     state: Mutex<Option<State>>,
     vdisp_cache: Mutex<Option<VdispCache>>,
     invert_scroll: Arc<AtomicBool>,
+    clipboard_sync: Arc<AtomicBool>,
     swap_ctrl_cmd: AtomicBool,
     default_swap: bool,
     // 0: no Info yet, 1: Windows/other, 2: Mac, 3: Linux.
@@ -139,6 +140,7 @@ impl QualitySession {
             state: Mutex::new(None),
             vdisp_cache: Mutex::new(None),
             invert_scroll: Arc::new(AtomicBool::new(false)),
+            clipboard_sync: Arc::new(AtomicBool::new(true)),
             swap_ctrl_cmd: AtomicBool::new(default_swap),
             default_swap,
             host_platform: AtomicU8::new(0),
@@ -371,6 +373,7 @@ pub struct VdisplayPref {
     pub monitor_dpi: BTreeMap<String, u16>,
     pub remember_monitor_dpi: bool,
     pub invert_scroll: bool,
+    pub clipboard_sync: bool,
     pub swap_ctrl_cmd: Option<bool>,
 }
 
@@ -391,6 +394,7 @@ impl Default for VdisplayPref {
             monitor_dpi: BTreeMap::new(),
             remember_monitor_dpi: false,
             invert_scroll: false,
+            clipboard_sync: true,
             swap_ctrl_cmd: None,
         }
     }
@@ -414,6 +418,7 @@ impl QualitySession {
 
     fn cache_input(&self, pref: &VdisplayPref) {
         self.invert_scroll.store(pref.invert_scroll, Ordering::Relaxed);
+        self.clipboard_sync.store(pref.clipboard_sync, Ordering::Release);
         self.swap_ctrl_cmd.store(pref.swap_ctrl_cmd.unwrap_or(self.default_swap), Ordering::Relaxed);
     }
 
@@ -436,6 +441,9 @@ impl QualitySession {
     #[allow(dead_code)] // Native preference menus in wave 2.
     pub fn invert_scroll(&self) -> bool { self.invert_scroll.load(Ordering::Relaxed) }
     pub fn invert_scroll_flag(&self) -> Arc<AtomicBool> { self.invert_scroll.clone() }
+    pub fn clipboard_sync(&self) -> bool { self.clipboard_sync.load(Ordering::Acquire) }
+    pub fn clipboard_sync_flag(&self) -> Arc<AtomicBool> { self.clipboard_sync.clone() }
+    pub fn set_clipboard_sync(&self, on: bool) -> bool { self.update_display_pref(|p| p.clipboard_sync = on) }
     #[allow(dead_code)]
     pub fn set_invert_scroll(&self, on: bool) -> bool { self.update_display_pref(|p| p.invert_scroll = on) }
     #[allow(dead_code)]
@@ -481,7 +489,7 @@ fn format_vdisp_pref_line(device: &str, p: &VdisplayPref) -> String {
     let remembered = format_remembered_vdisplays(&p.remembered_vdisplays);
     let dpi = serde_json::to_string(&p.monitor_dpi).expect("string keys and integer values");
     format!(
-        "{device}\t{clean_id}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{remembered}\t{dpi}\t{}\t{}\t{}\t{}",
+        "{device}\t{clean_id}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{remembered}\t{dpi}\t{}\t{}\t{}\t{}\t{}",
         p.has_auto as u8,
         p.auto_mode as u8,
         p.custom_w,
@@ -494,6 +502,7 @@ fn format_vdisp_pref_line(device: &str, p: &VdisplayPref) -> String {
         p.privacy_overlay as u8,
         p.invert_scroll as u8,
         match p.swap_ctrl_cmd { Some(true) => "1", Some(false) => "0", None => "" },
+        p.clipboard_sync as u8,
     )
 }
 
@@ -524,6 +533,7 @@ fn parse_vdisp_pref_line(line: &str) -> Option<(&str, VdisplayPref)> {
             privacy_overlay: f.get(13).is_none_or(|s| *s != "0"),
             invert_scroll: f.get(14) == Some(&"1"),
             swap_ctrl_cmd: match f.get(15) { Some(&"1") => Some(true), Some(&"0") => Some(false), _ => None },
+            clipboard_sync: f.get(16).is_none_or(|s| *s != "0"),
         },
     ))
 }
@@ -631,6 +641,10 @@ pub fn build_vdisp_hello(device: &str, read_only: bool) -> VdisplayHello {
 pub fn toggle_auto_privacy() -> bool {
     current().toggle_auto_privacy()
 }
+
+pub fn clipboard_sync() -> bool { current().clipboard_sync() }
+pub fn clipboard_sync_flag() -> Arc<AtomicBool> { current().clipboard_sync_flag() }
+pub fn set_clipboard_sync(on: bool) -> bool { current().set_clipboard_sync(on) }
 
 pub fn lock_on_disconnect() -> bool {
     current().lock_on_disconnect()
@@ -1098,15 +1112,18 @@ mod tests {
     }
 
     #[test]
-    fn input_preferences_roundtrip_as_two_trailing_columns() {
+    fn input_preferences_roundtrip_as_three_trailing_columns() {
         let legacy = "peer\t\t0\t1\t1920\t1080\t60\t0\t0\t0\t\t{}\t0\t1";
         let p = parse_vdisp_pref_line(legacy).unwrap().1;
         assert!(!p.invert_scroll);
         assert_eq!(p.swap_ctrl_cmd, None);
         for (swap, column) in [(None, ""), (Some(false), "0"), (Some(true), "1")] {
-            let pref = VdisplayPref { invert_scroll: true, swap_ctrl_cmd: swap, ..p.clone() };
+            let old = format!("{legacy}\t1\t{column}");
+            assert!(parse_vdisp_pref_line(&old).unwrap().1.clipboard_sync);
+            let pref = VdisplayPref { invert_scroll: true, swap_ctrl_cmd: swap, clipboard_sync: false, ..p.clone() };
             let line = format_vdisp_pref_line("peer", &pref);
-            assert_eq!(line, format!("{legacy}\t1\t{column}"));
+            assert_eq!(line, format!("{old}\t0"));
+            assert_eq!(line.split('\t').count(), 17);
             assert_eq!(parse_vdisp_pref_line(&line).unwrap().1, pref);
         }
     }
@@ -1131,12 +1148,16 @@ mod tests {
             assert_eq!(a.show_swap_ctrl_cmd(), mac != cfg!(target_os = "macos"));
         }
         assert!(a.effective_swap_ctrl_cmd());
+        let clipboard = a.clipboard_sync_flag();
+        assert!(a.clipboard_sync() && a.set_clipboard_sync(false));
+        assert!(!clipboard.load(Ordering::Acquire));
         assert!(a.set_invert_scroll(true));
         assert!(flag.load(Ordering::Relaxed));
         assert!(a.set_swap_ctrl_cmd(false));
         let b = QualitySession::at_with_default(path.clone(), "b", None, None, false);
         assert!(!b.invert_scroll() && !b.effective_swap_ctrl_cmd());
         let sibling = QualitySession::at_with_default(path, "a", None, None, true);
+        assert!(b.clipboard_sync() && !sibling.clipboard_sync());
         assert!(sibling.invert_scroll() && !sibling.effective_swap_ctrl_cmd());
         sibling.update_display_pref(|p| p.custom_w = 2560);
         let saved = read_vdisp_pref(&a.vdisp_pref_path(), "a");
@@ -1163,6 +1184,7 @@ mod tests {
     fn lines_round_trip() {
         for c in [
             Choice::default(),
+            Choice { fps: 15, ..Choice::default() },
             Choice { res: Res::Native, fps: 144, mbps: 80, sharp: true, relay_only: false },
             Choice { res: Res::Short(1080), fps: 30, mbps: 5, sharp: false, relay_only: true },
         ] {
@@ -1196,6 +1218,8 @@ mod tests {
         let screen = Screen { size: (2560, 1440), hz: 165, dpi_percent: 100 };
         let q = Choice::default().quality(screen);
         assert_eq!((q.fit_w, q.fit_h, q.short, q.fps, q.kbps, q.yuv444, q.auto_fps), (2560, 1440, 0, 144, 0, false, true));
+        let q = Choice { fps: 15, ..Choice::default() }.quality(screen);
+        assert_eq!((q.fps, q.auto_fps), (15, false));
         let q = Choice { res: Res::Short(720), fps: 30, mbps: 10, sharp: true, relay_only: false }.quality(screen);
         assert_eq!((q.fit_w, q.fit_h, q.short, q.fps, q.kbps, q.yuv444, q.auto_fps), (0, 0, 720, 30, 10_000, true, false));
         let q = Choice { res: Res::Native, fps: 120, ..Choice::default() }.quality(screen);

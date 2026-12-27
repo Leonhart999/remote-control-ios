@@ -378,7 +378,7 @@ data class HostCursor(
 data class QualityPrefs(
     /** 0 = 自动适配屏幕, 1 = 原生(显示器原分辨率), 1440 / 1080 / 720 = 限制短边 */
     val resPreset: Int = 0,
-    /** 0 = 自动, 30 / 60 / 90 / 120 / 144 */
+    /** 0 = 自动, 15 / 30 / 60 / 90 / 120 / 144 */
     val fpsPreset: Int = 0,
     /** 码率上限（Mbps），0 = 自动 */
     val mbpsPreset: Int = 0,

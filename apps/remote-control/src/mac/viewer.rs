@@ -2568,6 +2568,9 @@ define_class!(
                 let q = crate::quality::current();
                 item.setState(on(q.effective_swap_ctrl_cmd()));
                 window::input() && q.show_swap_ctrl_cmd()
+            } else if action == Some(sel!(toggleClipboardSync:)) {
+                item.setState(on(crate::quality::clipboard_sync()));
+                window::input() && !window::detached()
             } else if action == Some(sel!(toggleInvertScroll:)) {
                 item.setState(on(crate::quality::current().invert_scroll()));
                 window::input()
@@ -2971,6 +2974,17 @@ define_class!(
             }
         }
 
+        #[unsafe(method(toggleClipboardSync:))]
+        fn toggle_clipboard_sync(&self, sender: Option<&NSMenuItem>) {
+            let enabled = !crate::quality::clipboard_sync();
+            if window::input() && !window::detached() && crate::quality::set_clipboard_sync(enabled) {
+                window::send_ctrl(Msg::SetClipboardSync { enabled });
+                if let Some(item) = sender {
+                    item.setState(if enabled { NSControlStateValueOn } else { NSControlStateValueOff });
+                }
+            }
+        }
+
         #[unsafe(method(toggleInvertScroll:))]
         fn toggle_invert_scroll(&self, sender: Option<&NSMenuItem>) {
             let q = crate::quality::current();
@@ -3290,6 +3304,11 @@ fn session(mtm: MainThreadMarker, target: &Target, shortcuts: bool, keep: bool) 
         set_subtitle(&invert, Some(tr("上下和左右", "Vertical & horizontal")));
         set_menu_icon(&invert, "arrow.up.arrow.down");
         session.addItem(&invert);
+        if !window::detached() {
+            let clip = item(mtm, tr("剪贴板同步", "Clipboard Sync"), Some(sel!(toggleClipboardSync:)), "", Some(target));
+            set_menu_icon(&clip, "doc.on.clipboard");
+            session.addItem(&clip);
+        }
         session.addItem(&NSMenuItem::separatorItem(mtm));
     }
     let status_item = item(mtm, Panel::Status.title(), None, "", None);
