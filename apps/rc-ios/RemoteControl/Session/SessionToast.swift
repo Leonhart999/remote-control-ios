@@ -14,6 +14,29 @@ struct SessionToast: View {
     @AppStorage(GlassBlur.storageKey) private var glassBlur = GlassBlur.defaultValue
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    private struct Presentation {
+        let title: String?
+        let detail: String
+        let symbol: String
+        let tint: Color
+
+        static func make(message: String) -> Presentation {
+            let entries: [(String, String, String, Color)] = [
+                ("触控板：", "触控板", "computermouse.fill", .cyan),
+                ("Trackpad: ", "Trackpad", "computermouse.fill", .cyan),
+                ("直触：", "直触", "hand.point.up.left.fill", .orange),
+                ("Touch: ", "Touch", "hand.point.up.left.fill", .orange),
+                ("原生触控：", "原生触控", "hand.draw.fill", .purple),
+                ("Native touch: ", "Native touch", "hand.draw.fill", .purple)
+            ]
+            for (prefix, title, symbol, tint) in entries where message.hasPrefix(prefix) {
+                let detail = String(message.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces)
+                return Presentation(title: title, detail: detail.isEmpty ? message : detail, symbol: symbol, tint: tint)
+            }
+            return Presentation(title: nil, detail: message, symbol: "info.circle.fill", tint: .white)
+        }
+    }
+
     var body: some View {
         GlassGroup {
             if let message {
@@ -36,29 +59,59 @@ struct SessionToast: View {
     }
 
     private func toastPill(_ message: String) -> some View {
-        Text(message)
-            .font(.system(size: 13.5, weight: .medium))
-            .foregroundStyle(Color.white.opacity(0.96))
-            .multilineTextAlignment(.center)
-            .padding(.horizontal, 18)
-            .padding(.vertical, 10)
-            .background {
-                ZStack {
-                    ContinuousGlassBlur(blur: glassBlur).clipShape(Capsule())
-                    Capsule().fill(Theme.AirGlass.capsuleFill(translucency: glassTranslucency))
+        let presentation = Presentation.make(message: message)
+        let content = HStack(alignment: .center, spacing: 11) {
+            Image(systemName: presentation.symbol)
+                .font(.title3.weight(.semibold))
+                .foregroundStyle(presentation.tint)
+                .frame(width: 25, height: 25)
+                .accessibilityHidden(true)
+
+            VStack(alignment: .leading, spacing: presentation.title == nil ? 0 : 2) {
+                if let title = presentation.title {
+                    Text(title)
+                        .font(.headline.weight(.semibold))
+                        .foregroundStyle(Color.white.opacity(0.98))
+                        .lineLimit(1)
                 }
+                Text(presentation.detail)
+                    .font(presentation.title == nil ? .headline.weight(.medium) : .subheadline)
+                    .foregroundStyle(Color.white.opacity(presentation.title == nil ? 0.98 : 0.78))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .multilineTextAlignment(.leading)
             }
-            .overlay {
-                Capsule()
-                    .fill(Theme.AirGlass.capsuleTopSheen)
-                    .allowsHitTesting(false)
+            .frame(maxWidth: 420, alignment: .leading)
+        }
+        .padding(.horizontal, 15)
+        .padding(.vertical, 11)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(Text(message))
+
+        return Group {
+            if #available(iOS 26.0, *) {
+                content
+                    .glassEffect(.regular.tint(presentation.tint.opacity(0.16)), in: Capsule())
+            } else {
+                content
+                    .background {
+                        ZStack {
+                            ContinuousGlassBlur(blur: glassBlur).clipShape(Capsule())
+                            Capsule().fill(Theme.AirGlass.capsuleFill(translucency: glassTranslucency))
+                        }
+                    }
+                    .overlay {
+                        Capsule()
+                            .fill(Theme.AirGlass.capsuleTopSheen)
+                            .allowsHitTesting(false)
+                    }
+                    .overlay {
+                        Capsule()
+                            .strokeBorder(Theme.AirGlass.capsuleAwakeRim, lineWidth: 0.9)
+                            .allowsHitTesting(false)
+                    }
             }
-            .overlay {
-                Capsule()
-                    .strokeBorder(Theme.AirGlass.capsuleAwakeRim, lineWidth: 0.9)
-                    .allowsHitTesting(false)
-            }
-            .shadow(color: Color.black.opacity(0.32), radius: 12, y: 5)
+        }
+        .shadow(color: Color.black.opacity(0.32), radius: 12, y: 5)
     }
 
     /// Distance from the bottom edge, matching Android's bottom toast position.
