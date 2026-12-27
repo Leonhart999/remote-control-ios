@@ -23,16 +23,11 @@ use crate::{
     hotkeys::{Action as HotkeyAction, Hotkeys},
     i18n::{is_en, tr},
     mac_keys,
-    proto::{
-        Msg, VDISP_KIND_AUTO, VDISP_KIND_PERSISTENT, VDRIVER_FAILED, VDRIVER_INSTALLED,
-        VDRIVER_INSTALLING, VDRIVER_NOT_INSTALLED,
-    },
+    proto::{Msg, VDRIVER_FAILED},
     quality, theme,
-    vdisplay::{
-        DEFAULT_HEIGHT, DEFAULT_HZ, DEFAULT_WIDTH, MAX_HZ, MAX_LONG_SIDE, MAX_SHORT_SIDE, MIN_HZ,
-        MIN_LONG_SIDE, MIN_SHORT_SIDE,
-    },
-    viewer_menu::{self, VDISP_HZ_PRESETS, VDISP_RES_PRESETS},
+    vdisplay::{DEFAULT_HEIGHT, DEFAULT_HZ, DEFAULT_WIDTH},
+    view::actions as viewer_actions,
+    viewer_menu::{self, HostOs, NoDisplayButton, VDISP_HZ_PRESETS, VDISP_RES_PRESETS},
     window,
 };
 
@@ -513,73 +508,10 @@ impl ToolbarUi {
         self.set_popup(Some(Popup::DisplayCreate));
     }
 
-    fn parsed_vdisp_draft(&self) -> Result<(u16, u16, u16, bool), &'static str> {
-        if self.vdisp_preset == VdispPreset::Follow {
-            let follow = quality::follow_vdisplay_spec();
-            return Ok((follow.width, follow.height, follow.hz, true));
-        }
-        let w = self.vdisp_w_buf.trim().parse::<u16>().ok();
-        let h = self.vdisp_h_buf.trim().parse::<u16>().ok();
-        let hz = self.vdisp_hz_buf.trim().parse::<u16>().ok();
-        let (Some(w), Some(h)) = (w, h) else {
-            return Err(tr(
-                "分辨率范围：1280×720 到 3840×2160（横竖都可以）",
-                "Resolution: 1280×720 to 3840×2160 (landscape or portrait)",
-            ));
-        };
-        let (long, short) = if w >= h { (w, h) } else { (h, w) };
-        if !(MIN_LONG_SIDE..=MAX_LONG_SIDE).contains(&long)
-            || !(MIN_SHORT_SIDE..=MAX_SHORT_SIDE).contains(&short)
-        {
-            return Err(tr(
-                "分辨率范围：1280×720 到 3840×2160（横竖都可以）",
-                "Resolution: 1280×720 to 3840×2160 (landscape or portrait)",
-            ));
-        }
-        let Some(hz) = hz.filter(|v| (MIN_HZ..=MAX_HZ).contains(v)) else {
-            return Err(tr("刷新率范围：60 到 240 Hz", "Refresh rate: 60 to 240 Hz"));
-        };
-        Ok((w, h, hz, false))
-    }
-
-    fn create_vdisp_preset(&mut self, width: u16, height: u16, hz: u16, follow_controller: bool) {
-        let follow = quality::follow_vdisplay_spec();
-        let is_no_display = window::no_display();
-        let has_fallback = is_no_display
-            || window::monitors_list().1.iter().any(|m| {
-                m.is_virtual
-                    && m.kind != VDISP_KIND_PERSISTENT
-                    && (m.kind == VDISP_KIND_AUTO || m.protected)
-            });
-        let (w, h) = (width & !1, height & !1);
-        window::clear_vdisplay_error();
-        if !window::try_send_ctrl(Msg::VirtualDisplayCreate {
-            width: w,
-            height: h,
-            hz,
-            dpi_percent: follow.dpi_percent,
-            auto: is_no_display,
-        }) {
-            window::set_vdisplay_error(
-                tr("连接已断开，未发送创建请求", "Disconnected; display creation was not sent")
-                    .into(),
-            );
-            return;
-        }
-        self.no_disp_create_open = false;
-        self.set_popup(None);
-        if let Some(dev) = quality::current_device_id() {
-            quality::save_vdisp_pref(&dev, |p| {
-                p.auto_mode = follow_controller;
-                if has_fallback {
-                    p.has_auto = true;
-                }
-                if !follow_controller {
-                    p.custom_w = w;
-                    p.custom_h = h;
-                    p.custom_hz = hz;
-                }
-            });
+    fn create_vdisp_preset(&mut self, custom: Option<(u16, u16, u16)>) {
+        if viewer_actions::create_vdisplay(custom) {
+            self.no_disp_create_open = false;
+            self.set_popup(None);
         }
     }
 
@@ -1314,10 +1246,12 @@ impl ToolbarUi {
         screen: Rect,
         fullscreen: bool,
     ) {
-        let host_mac = quality::host_mac();
         let (vdriver_status, vdriver_error) = window::vdriver_status();
-        let input = window::input();
-        let expanded = !host_mac && vdriver_status == VDRIVER_INSTALLED && input && self.no_disp_create_open;
+        let card = viewer_menu::no_display_card(
+            HostOs::current(), window::detached(), window::input(),
+            vdriver_status, &window::monitors_list().1, &vdriver_error,
+        );
+        let expanded = card.button == Some(NoDisplayButton::Create) && self.no_disp_create_open;
         let width = if expanded { 430.0 } else { 360.0 };
         let glass = window::ENABLE_LIQUID_GLASS;
         let top_offset = if fullscreen { BAR_FLOAT_Y + BAR_H + 24.0 } else { CAPTION_H + 24.0 };
@@ -1331,26 +1265,6 @@ impl ToolbarUi {
                 popup_frame(pal, glass, 18).show(ui, |ui| {
                     ui.set_width(width - 36.0);
                     ui.visuals_mut().override_text_color = Some(pal.text);
-
-                    if host_mac {
-                        ui.vertical_centered(|ui| {
-                            ui.label(
-                                egui::RichText::new(tr("对方 Mac 没有可用显示器", "No display available on the Mac"))
-                                    .strong()
-                                    .size(14.0),
-                            );
-                            ui.add_space(6.0);
-                            ui.label(
-                                egui::RichText::new(tr(
-                                    "唤醒 Mac 或接上显示器后即可远程查看",
-                                    "Wake the Mac or connect a display to continue",
-                                ))
-                                .size(12.0)
-                                .color(pal.text2),
-                            );
-                        });
-                        return;
-                    }
 
                     if expanded {
                         ui.label(
@@ -1372,48 +1286,18 @@ impl ToolbarUi {
                         return;
                     }
 
-                    let (title, sub, action): (&str, &str, Option<(&str, bool)>) = match vdriver_status {
-                        VDRIVER_INSTALLED if input => (
-                            tr("对方没有可用显示器", "No display available on remote PC"),
-                            tr("新建一块虚拟屏即可远程查看", "Create a virtual display to continue"),
-                            Some((tr("新建虚拟屏", "New virtual display"), true)),
-                        ),
-                        VDRIVER_NOT_INSTALLED if input => (
-                            tr("对方没有可用显示器", "No display available on remote PC"),
-                            tr("安装虚拟屏驱动后即可远程查看", "Install the virtual display driver to continue"),
-                            Some((tr("远程安装", "Install driver"), false)),
-                        ),
-                        VDRIVER_FAILED if input => (
-                            tr("虚拟屏驱动安装失败", "Virtual display driver install failed"),
-                            if vdriver_error.is_empty() {
-                                tr("请重试安装虚拟屏驱动", "Please retry installing the driver")
-                            } else {
-                                vdriver_error.as_str()
-                            },
-                            Some((tr("重试安装", "Retry install"), false)),
-                        ),
-                        VDRIVER_INSTALLING => (
-                            tr("正在远程安装虚拟屏驱动…", "Installing virtual display driver…"),
-                            tr("对方电脑上不会弹窗", "No prompt on remote PC"),
-                            None,
-                        ),
-                        _ => (
-                            tr("对方没有可用显示器", "No display available on remote PC"),
-                            tr("仅观看模式下无法创建虚拟屏", "Read-only mode: cannot create a virtual display"),
-                            None,
-                        ),
-                    };
-
                     ui.vertical_centered(|ui| {
-                        ui.label(egui::RichText::new(title).strong().size(14.0));
+                        ui.label(egui::RichText::new(card.title).strong().size(14.0));
                         ui.add_space(6.0);
                         let sub_col = if vdriver_status == VDRIVER_FAILED { pal.red_fg } else { pal.text2 };
-                        ui.label(egui::RichText::new(sub).size(12.0).color(sub_col));
+                        ui.label(egui::RichText::new(card.detail).size(12.0).color(sub_col));
                         if let Some(err) = window::vdisplay_error() {
                             ui.add_space(6.0);
                             ui.label(egui::RichText::new(err).size(11.5).color(pal.red_fg));
                         }
-                        if let Some((btxt, open_create)) = action {
+                        if let Some(button) = card.button {
+                            let btxt = button.label();
+                            let open_create = button == NoDisplayButton::Create;
                             ui.add_space(12.0);
                             let label = if open_create { format!("+ {btxt}") } else { btxt.to_owned() };
                             if primary_pill_btn(ui, &label, true, 32.0, false, pal).clicked() {
@@ -1421,8 +1305,7 @@ impl ToolbarUi {
                                     self.sync_vdisp_pref();
                                     self.no_disp_create_open = true;
                                 } else {
-                                    window::clear_vdisplay_error();
-                                    window::send_ctrl(Msg::VirtualDisplayDriverInstall);
+                                    viewer_actions::install_vdisplay_driver();
                                 }
                             }
                         }
@@ -1567,7 +1450,9 @@ impl ToolbarUi {
             });
         }
 
-        let draft = self.parsed_vdisp_draft();
+        let draft = viewer_menu::parse_display_draft(
+            follow_on, &self.vdisp_w_buf, &self.vdisp_h_buf, &self.vdisp_hz_buf,
+        );
         if !follow_on && let Err(err) = draft {
             ui.add_space(4.0);
             ui.label(egui::RichText::new(err).size(11.0).color(pal.red_fg));
@@ -1585,9 +1470,9 @@ impl ToolbarUi {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 if primary_pill_btn(ui, tr("创建", "Create"), valid, 28.0, false, pal).clicked()
-                    && let Ok((w, h, hz, follow)) = draft
+                    && let Ok(custom) = draft
                 {
-                    self.create_vdisp_preset(w, h, hz, follow);
+                    self.create_vdisp_preset(custom);
                 }
                 if ghost_pill_btn(ui, tr("取消", "Cancel"), 28.0, pal, on_glass).clicked() {
                     cancelled = true;

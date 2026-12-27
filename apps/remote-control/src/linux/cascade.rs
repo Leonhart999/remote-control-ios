@@ -18,8 +18,9 @@ use crate::{
     mac_keys,
     proto::{DPI_SCALE_STEPS, Msg, VDISP_KIND_PERSISTENT},
     quality::{self, BITRATES, FRAME_RATES, RESOLUTIONS, Res},
+    view::actions as viewer_actions,
     viewer_menu::{
-        self, HostOs, PrivacyState, VDISP_HZ_PRESETS, VDISP_RES_PRESETS, VdispSectionAction,
+        self, HostOs, PC_SHORTCUTS, PrivacyState, VDISP_HZ_PRESETS, VDISP_RES_PRESETS, VdispSectionAction,
         VdispState,
     },
     window,
@@ -30,20 +31,6 @@ const CARD_RADIUS: f32 = 14.0;
 const CARD_GAP: f32 = 6.0;
 const BRIDGE_W: f32 = 8.0;
 const HOVER_INTENT: Duration = Duration::from_millis(120);
-
-struct PcShortcut {
-    zh: &'static str,
-    en: &'static str,
-    keys: &'static str,
-    scans: &'static [u16],
-}
-
-const PC_SHORTCUTS: &[PcShortcut] = &[
-    PcShortcut { zh: "切换窗口", en: "Switch Window", keys: "Alt+Tab", scans: &[0x38, 0x0F] },
-    PcShortcut { zh: "任务视图", en: "Task View", keys: "Win+Tab", scans: &[0xE05B, 0x0F] },
-    PcShortcut { zh: "切换输入法", en: "Switch Input Language", keys: "Win+Space", scans: &[0xE05B, 0x39] },
-    PcShortcut { zh: "显示桌面", en: "Show Desktop", keys: "Win+D", scans: &[0xE05B, 0x20] },
-];
 
 #[derive(Clone, Debug)]
 pub(super) enum CascadeAction {
@@ -429,16 +416,6 @@ impl CascadeState {
         }
 
         triggered
-    }
-}
-
-fn host_os() -> HostOs {
-    if quality::host_mac() {
-        HostOs::Mac
-    } else if quality::host_linux() {
-        HostOs::Linux
-    } else {
-        HostOs::Windows
     }
 }
 
@@ -864,7 +841,7 @@ fn build_audio_menu() -> Vec<CascadeItem> {
 }
 
 fn build_display_menu(closing_vdisp: &std::collections::HashSet<String>) -> Vec<CascadeItem> {
-    let host = host_os();
+    let host = HostOs::current();
     let detached = window::detached();
     let input = window::input();
     let (cur, list) = window::monitors_list();
@@ -1072,7 +1049,7 @@ fn build_display_menu(closing_vdisp: &std::collections::HashSet<String>) -> Vec<
 }
 
 fn build_more_menu(keys: &Hotkeys) -> Vec<CascadeItem> {
-    let host = host_os();
+    let host = HostOs::current();
     let input = window::input();
     let detached = window::detached();
     let q = quality::current();
@@ -1263,13 +1240,10 @@ pub(super) fn execute_action(
             window::send_ctrl(Msg::VirtualDisplayClose { id });
         }
         CascadeAction::CreateVdisplay { width, height, hz, follow } => {
-            tb.create_vdisp_preset(width, height, hz, follow);
+            tb.create_vdisp_preset((!follow).then_some((width, height, hz)));
         }
         CascadeAction::OpenDisplayCreate => tb.open_custom_vdisp_create(),
-        CascadeAction::InstallDriver => {
-            window::clear_vdisplay_error();
-            window::send_ctrl(Msg::VirtualDisplayDriverInstall);
-        }
+        CascadeAction::InstallDriver => viewer_actions::install_vdisplay_driver(),
         CascadeAction::ToggleRememberVdisplays => {
             window::toggle_remember_vdisplays();
         }
@@ -1323,18 +1297,13 @@ pub(super) fn execute_action(
             quality::current().set_privacy_overlay(on);
         }
         CascadeAction::ToggleSwapCtrlCmd => {
-            let q = quality::current();
-            q.set_swap_ctrl_cmd(!q.effective_swap_ctrl_cmd());
+            viewer_actions::toggle_swap_ctrl_cmd();
         }
         CascadeAction::ToggleClipboardSync => {
-            let enabled = !quality::clipboard_sync();
-            if window::input() && !window::detached() && quality::set_clipboard_sync(enabled) {
-                window::send_ctrl(Msg::SetClipboardSync { enabled });
-            }
+            viewer_actions::toggle_clipboard_sync();
         }
         CascadeAction::ToggleInvertScroll => {
-            let q = quality::current();
-            q.set_invert_scroll(!q.invert_scroll());
+            viewer_actions::toggle_invert_scroll();
         }
         CascadeAction::OpenGuide => {
             tb.set_popup(Some(Popup::Guide));

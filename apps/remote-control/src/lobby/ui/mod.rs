@@ -32,6 +32,7 @@ use windows::Win32::{
 type HWND = usize;
 
 use super::{
+    BgAmbient, Config, LobbyApp,
     backend::{self, Ask, Backend, Dev, SessionInfo, SessionState, Snap, Status, Tone, Undoable},
     host, qr,
 };
@@ -381,7 +382,7 @@ pub struct App {
 /// `hidden`: started at sign-in, with only the icon in the tray.
 pub fn run(b: Backend, hidden: bool) -> anyhow::Result<()> {
     host::run(
-        host::Config {
+        Config {
             // The preview's own title: nothing that looks for the real lobby's window finds it.
             title: if super::backend::PREVIEW { "Remote Control 预览" } else { "Remote Control" },
             // The demo's window, title bar included (it is drawn here).
@@ -494,7 +495,7 @@ mod lobby_repaint_tests {
     }
 }
 
-impl host::LobbyApp for App {
+impl LobbyApp for App {
     /// Under everything: the window's tint over the backdrop, or its solid
     /// colour where there is none; premultiplied.
     fn clear_color(&self) -> [f32; 4] {
@@ -513,7 +514,7 @@ impl host::LobbyApp for App {
         .to_normalized_gamma_f32()
     }
 
-    fn bg_ambient(&self) -> host::BgAmbient {
+    fn bg_ambient(&self) -> BgAmbient {
         let axes = theme::axes().clamped();
         let light = theme::light();
         let solid = !glass();
@@ -535,7 +536,7 @@ impl host::LobbyApp for App {
             } else {
                 theme::glass_base_alpha(0.30, axes.translucency)
             };
-            return host::BgAmbient {
+            return BgAmbient {
                 c1: base,
                 c2: base,
                 c3: base,
@@ -566,7 +567,7 @@ impl host::LobbyApp for App {
         };
         let motion_speed = if axes.motion == 0 { 0.0 } else { 0.18 + (axes.motion as f32 / 100.0) * 1.15 };
         let animate = axes.motion > 0 && axes.vivid > 3 && self.b.sessions().is_empty() && !self.hosting_active;
-        host::BgAmbient {
+        BgAmbient {
             c1: to_f32(d.c1),
             c2: to_f32(d.c2),
             c3: to_f32(d.c3),
@@ -783,8 +784,10 @@ impl host::LobbyApp for App {
                 }
             }
         }
-        if self.confirm.is_none() && self.text_send.is_none() {
-            self.paste_anywhere(&ctx);
+        if let Some(text) = global_paste(&ctx, self.confirm.is_some(), self.text_send.is_some(), self.remote_cfg.is_some())
+            && (!self.host_only || text.trim().to_ascii_lowercase().starts_with("rc-theme:"))
+        {
+            self.submit_code(&text);
         }
         let esc = ctx.memory(|m| m.focused().is_none()) && ctx.input(|i| i.key_pressed(egui::Key::Escape));
         if esc && (self.dragging_dev.is_some() || self.dragging_group.is_some()) {
@@ -940,6 +943,7 @@ impl App {
         self.dragging_dev = None;
         self.dragging_group = None;
         self.confirm = None;
+        self.remote_cfg = None;
         if self.text_send.take().is_some() {
             card_files::clear_text_input(ctx);
         }
@@ -1103,25 +1107,6 @@ impl App {
         }
         for n in self.b.take_notices() {
             self.toast(n.tone, n.text);
-        }
-    }
-
-    /// Ctrl+V with no text field focused: a connection code or `rc-theme:` code goes in.
-    fn paste_anywhere(&mut self, ctx: &egui::Context) {
-        if ctx.memory(|m| m.focused().is_some()) {
-            return;
-        }
-        let pasted = ctx.input(|i| {
-            i.events.iter().find_map(|e| match e {
-                egui::Event::Paste(t) => Some(t.clone()),
-                _ => None,
-            })
-        });
-        if let Some(t) = pasted {
-            let is_theme = t.trim().to_ascii_lowercase().starts_with("rc-theme:");
-            if !self.host_only || is_theme {
-                self.submit_code(&t);
-            }
         }
     }
 
@@ -1322,9 +1307,32 @@ impl App {
     }
 }
 
+/// Leave paste events for the focused editor or active dialog.
+fn global_paste(ctx: &egui::Context, confirm: bool, text_send: bool, remote_cfg: bool) -> Option<String> {
+    if confirm || text_send || remote_cfg || ctx.memory(|m| m.focused().is_some()) {
+        return None;
+    }
+    ctx.input(|i| {
+        i.events.iter().find_map(|e| match e {
+            egui::Event::Paste(t) => Some(t.clone()),
+            _ => None,
+        })
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remote_config_blocks_global_paste() {
+        let ctx = egui::Context::default();
+        ctx.input_mut(|i| i.events.push(egui::Event::Paste("rc-theme:test".into())));
+        assert_eq!(global_paste(&ctx, false, false, true), None);
+        assert_eq!(global_paste(&ctx, false, true, false), None);
+        assert_eq!(global_paste(&ctx, true, false, false), None);
+        assert_eq!(global_paste(&ctx, false, false, false).as_deref(), Some("rc-theme:test"));
+    }
 
     #[test]
     fn reopened_remote_config_ignores_both_kinds_of_stale_reply() {

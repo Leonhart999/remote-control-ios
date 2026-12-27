@@ -110,6 +110,8 @@ mod vdisplay;
 #[cfg_attr(target_os = "macos", path = "mac/vdisplay_driver.rs")]
 #[cfg_attr(target_os = "linux", path = "linux/vdisplay_driver.rs")]
 mod vdisplay_driver;
+#[path = "vdisplay/spec.rs"]
+mod vdisplay_spec;
 mod video_rx;
 mod video_tx;
 mod view;

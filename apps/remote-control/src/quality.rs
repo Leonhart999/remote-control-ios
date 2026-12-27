@@ -37,6 +37,8 @@ use crate::{
     proto::{Msg, Quality, Streaming, VdisplayHello, VdisplaySpec},
 };
 
+pub(crate) mod displays;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Res {
     /// Fit this screen.
@@ -121,6 +123,8 @@ pub struct QualitySession {
     pub(crate) prefs: PathBuf,
     state: Mutex<Option<State>>,
     vdisp_cache: Mutex<Option<VdispCache>>,
+    monitors: Mutex<displays::MonitorMemory>,
+    vdisplay_memory: Mutex<displays::VdisplayMemory>,
     invert_scroll: Arc<AtomicBool>,
     clipboard_sync: Arc<AtomicBool>,
     swap_ctrl_cmd: AtomicBool,
@@ -139,6 +143,8 @@ impl QualitySession {
             prefs,
             state: Mutex::new(None),
             vdisp_cache: Mutex::new(None),
+            monitors: Mutex::default(),
+            vdisplay_memory: Mutex::default(),
             invert_scroll: Arc::new(AtomicBool::new(false)),
             clipboard_sync: Arc::new(AtomicBool::new(true)),
             swap_ctrl_cmd: AtomicBool::new(default_swap),
@@ -356,7 +362,7 @@ pub fn follow_vdisplay_spec() -> VdisplaySpec {
     current().follow_vdisplay_spec()
 }
 
-/// Per-host virtual display preferences saved on the Windows controller.
+/// Per-host display preferences saved on the controller.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VdisplayPref {
     pub last_display_id: String,
@@ -562,15 +568,6 @@ pub fn current_device_id() -> Option<String> {
     current().device_id()
 }
 
-pub fn save_vdisp_pref(device: &str, f: impl FnOnce(&mut VdisplayPref)) {
-    let session = current();
-    if session.device_id().as_deref() == Some(device) {
-        session.update_display_pref(f);
-    } else {
-        write_vdisp_pref(&session.vdisp_pref_path(), device, f);
-    }
-}
-
 fn write_vdisp_pref(path: &std::path::Path, device: &str, f: impl FnOnce(&mut VdisplayPref)) -> Option<VdisplayPref> {
     if cfg!(feature = "preview") {
         return None;
@@ -653,22 +650,6 @@ pub fn lock_on_disconnect() -> bool {
 #[cfg(not(windows))]
 pub fn toggle_lock_on_disconnect() -> bool {
     current().toggle_lock_on_disconnect()
-}
-
-pub fn remember_vdisplays() -> bool {
-    current().remember_vdisplays()
-}
-
-pub fn remembered_vdisplays() -> Vec<VdisplaySpec> {
-    current().remembered_vdisplays()
-}
-
-pub fn set_remember_vdisplays(on: bool, specs: Option<Vec<VdisplaySpec>>) {
-    current().set_remember_vdisplays(on, specs)
-}
-
-pub fn set_remembered_vdisplays(specs: Vec<VdisplaySpec>) {
-    current().set_remembered_vdisplays(specs)
 }
 
 pub fn restore_vdisplays(device: &str, read_only: bool) -> Vec<VdisplaySpec> {
@@ -887,31 +868,6 @@ impl QualitySession {
     pub fn set_privacy_overlay(&self, on: bool) {
         self.update_display_pref(|p| {
             p.privacy_overlay = on;
-        });
-    }
-
-    pub fn remember_vdisplays(&self) -> bool {
-        self.with_display_pref(|p| p.remember_vdisplays).unwrap_or(false)
-    }
-
-    pub fn remembered_vdisplays(&self) -> Vec<VdisplaySpec> {
-        self.with_display_pref(|p| p.remembered_vdisplays.clone()).unwrap_or_default()
-    }
-
-    pub fn set_remember_vdisplays(&self, on: bool, specs: Option<Vec<VdisplaySpec>>) {
-        self.update_display_pref(|p| {
-            p.remember_vdisplays = on;
-            if let Some(mut list) = specs {
-                list.truncate(crate::proto::MAX_REMEMBERED_VDISPLAYS);
-                p.remembered_vdisplays = list;
-            }
-        });
-    }
-
-    pub fn set_remembered_vdisplays(&self, mut specs: Vec<VdisplaySpec>) {
-        specs.truncate(crate::proto::MAX_REMEMBERED_VDISPLAYS);
-        self.update_display_pref(|p| {
-            p.remembered_vdisplays = specs;
         });
     }
 

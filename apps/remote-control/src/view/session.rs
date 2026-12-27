@@ -417,8 +417,8 @@ pub(super) fn run_connected(
         window::set_inject_loop_guard(crate::keys::connection_inject_tag(&id, &conn)?);
         if primary {
             window::reset_vdisplay_memory();
-            window::reset_session_monitor_dpi();
         }
+        window::reset_session_monitor_dpi();
         let opened = match first_stream.take() {
             Some(first) => first,
             None => {
@@ -917,8 +917,8 @@ pub(super) fn run_connected(
                     };
                     if primary {
                         window::reset_vdisplay_memory();
-                        window::reset_session_monitor_dpi();
                     }
+                    window::reset_session_monitor_dpi();
                     let quality = choice.quality(screen);
                     let restore = if primary { crate::quality::restore_vdisplays(&dev_id, view_only) } else { Vec::new() };
                     let hello = desktop_hello(&mut hello_caps, route.link.proof(), quality, hello_vdisplay(&dev_id, view_only, true), restore);

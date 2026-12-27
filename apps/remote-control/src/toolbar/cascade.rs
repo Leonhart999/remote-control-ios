@@ -18,7 +18,7 @@ use crate::{
     proto::{VDISP_KIND_PERSISTENT, dpi_steps_for},
     quality, theme,
     viewer_menu::{
-        self, PrivacyState, VDISP_HZ_PRESETS, VDISP_RES_PRESETS, VdispSectionAction, VdispState,
+        self, PC_SHORTCUTS, PrivacyState, VDISP_HZ_PRESETS, VDISP_RES_PRESETS, VdispSectionAction, VdispState,
     },
     window,
 };
@@ -26,20 +26,6 @@ use crate::{
 pub(super) const MAX_CASCADE_DEPTH: usize = 3;
 const PILL_POS_EPS: f32 = 0.35;
 const PILL_ALPHA_EPS: f32 = 0.01;
-
-pub(super) struct PcShortcut {
-    pub(super) zh: &'static str,
-    pub(super) en: &'static str,
-    pub(super) keys: &'static str,
-    pub(super) scans: &'static [u16],
-}
-
-pub(super) const PC_SHORTCUTS: &[PcShortcut] = &[
-    PcShortcut { zh: "切换窗口", en: "Switch Window", keys: "Alt+Tab", scans: &[0x38, 0x0F] },
-    PcShortcut { zh: "任务视图", en: "Task View", keys: "Win+Tab", scans: &[0xE05B, 0x0F] },
-    PcShortcut { zh: "切换输入法", en: "Switch Input Language", keys: "Win+Space", scans: &[0xE05B, 0x39] },
-    PcShortcut { zh: "显示桌面", en: "Show Desktop", keys: "Win+D", scans: &[0xE05B, 0x20] },
-];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum CascadeAction {

@@ -469,13 +469,7 @@ pub(super) struct Look {
 
 impl Look {
     pub(super) fn host_os(&self) -> crate::viewer_menu::HostOs {
-        if self.host_mac {
-            crate::viewer_menu::HostOs::Mac
-        } else if self.host_linux {
-            crate::viewer_menu::HostOs::Linux
-        } else {
-            crate::viewer_menu::HostOs::Windows
-        }
+        crate::viewer_menu::HostOs::from_flags(self.host_mac, self.host_linux)
     }
 }
 

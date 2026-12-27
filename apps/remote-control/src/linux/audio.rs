@@ -24,7 +24,6 @@ use super::{
 use crate::{log, proto::HOST_VOL_UNCHANGED};
 use anyhow::{Context as _, Result, ensure};
 use bytes::Bytes;
-use iroh::endpoint::RecvStream;
 use libpulse_binding as pa;
 use pa::{
     callbacks::ListResult,
@@ -42,8 +41,7 @@ use pa::{
     volume::{ChannelVolumes, Volume},
 };
 use rc_audio::{AudioPlayout, DecodedFrame, PushEvent, apply_gain_ramp, parse_wire_packets, volume_gain};
-use rc_stream::wire::T_AUDIO_PCM24;
-use tokio::sync::mpsc::{Receiver, Sender, error::TryRecvError};
+use tokio::sync::mpsc::{Receiver, error::TryRecvError};
 
 type Inner = pa::mainloop::api::MainloopInner<MainloopInternal>;
 
@@ -580,28 +578,6 @@ impl CaptureLoop {
     }
 }
 
-pub async fn recv_lossless_stream(mut r: RecvStream, tx: Sender<Bytes>) {
-    let mut len = [0; 4];
-    while r.read_exact(&mut len).await.is_ok() {
-        let n = u32::from_be_bytes(len) as usize;
-        if !(8..=65_536).contains(&n) {
-            let _ = r.stop(0u32.into());
-            break;
-        }
-        let mut body = vec![0; n];
-        if r.read_exact(&mut body).await.is_err() {
-            break;
-        }
-        if body[0] == CODEC_PCM24 {
-            body[0] = T_AUDIO_PCM24;
-            if !crate::uni_demux::offer_audio(&tx, Bytes::from(body)) {
-                let _ = r.stop(0u32.into());
-                break;
-            }
-        }
-    }
-}
-
 struct Render {
     playout: AudioPlayout,
     tail: VecDeque<f32>,
@@ -813,6 +789,7 @@ impl Player {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rc_stream::wire::T_AUDIO_PCM24;
 
     fn pcm_packet(seq: u16, rate: u32) -> Bytes {
         let mut d = vec![T_AUDIO_PCM24];

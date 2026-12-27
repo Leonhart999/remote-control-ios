@@ -18,10 +18,6 @@ pub fn service_exe() -> Option<PathBuf> {
     None
 }
 
-pub fn service_data_dir() -> Option<PathBuf> {
-    None
-}
-
 pub fn same_file(a: &Path, b: &Path) -> bool {
     match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
         (Ok(x), Ok(y)) => x == y,

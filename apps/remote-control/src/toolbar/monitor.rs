@@ -9,10 +9,9 @@ use super::{mac_host, *};
 use crate::{
     gdi::{Canvas, rect, rgb},
     i18n::tr,
-    proto::{MonitorDesc, VDRIVER_FAILED, VDRIVER_INSTALLED, VDRIVER_INSTALLING, VDRIVER_NOT_INSTALLED},
+    proto::{MonitorDesc, VDRIVER_FAILED, VDRIVER_INSTALLED, VDRIVER_INSTALLING},
     quality, theme,
-    vdisplay::{MAX_HZ, MAX_LONG_SIDE, MAX_SHORT_SIDE, MIN_HZ, MIN_LONG_SIDE, MIN_SHORT_SIDE},
-    viewer_menu::{VDISP_HZ_PRESETS, VDISP_RES_PRESETS},
+    viewer_menu::{self, NoDisplayButton, VDISP_HZ_PRESETS, VDISP_RES_PRESETS},
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -280,30 +279,10 @@ pub(super) fn sync_mon_pref(st: &mut State) {
     st.mon_hz_buf = pref.custom_hz.to_string();
 }
 
-pub(super) fn validate_mon_draft(st: &State) -> Option<String> {
-    if st.mon_preset == MonPreset::Follow {
-        return None;
-    }
-    let w = st.mon_w_buf.trim().parse::<u16>().ok();
-    let h = st.mon_h_buf.trim().parse::<u16>().ok();
-    let hz = st.mon_hz_buf.trim().parse::<u16>().ok();
-    let res_ok = matches!((w, h), (Some(w), Some(h)) if {
-        let (long, short) = if w >= h { (w, h) } else { (h, w) };
-        (MIN_LONG_SIDE..=MAX_LONG_SIDE).contains(&long) && (MIN_SHORT_SIDE..=MAX_SHORT_SIDE).contains(&short)
-    });
-    if !res_ok {
-        return Some(
-            tr(
-                "分辨率范围：1280×720 到 3840×2160（横竖都可以）",
-                "Resolution: 1280×720 to 3840×2160 (landscape or portrait)",
-            )
-            .into(),
-        );
-    }
-    if !matches!(hz, Some(v) if (MIN_HZ..=MAX_HZ).contains(&v)) {
-        return Some(tr("刷新率范围：60 到 240 Hz", "Refresh rate: 60 to 240 Hz").into());
-    }
-    None
+pub(super) fn validate_mon_draft(st: &State) -> Result<Option<(u16, u16, u16)>, &'static str> {
+    viewer_menu::parse_display_draft(
+        st.mon_preset == MonPreset::Follow, &st.mon_w_buf, &st.mon_h_buf, &st.mon_hz_buf,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -384,7 +363,7 @@ fn append_vd_create_panel(
     });
     *y += ch + px(4);
 
-    let form_err = validate_mon_draft(st);
+    let form_err = validate_mon_draft(st).err();
     let invalid = form_err.is_some();
     if !follow_on {
         let cur_w = st.mon_w_buf.trim().parse::<u16>().ok();
@@ -496,7 +475,7 @@ fn append_vd_create_panel(
         if let Some(err) = form_err {
             elems.push(MonElem::Text {
                 r: rect(val_l, *y, val_r, *y + px(16)),
-                text: err,
+                text: err.into(),
                 color: pal.red_fg,
                 center: false,
                 font: MonFont::Tiny,
@@ -663,7 +642,7 @@ pub(super) fn monitor_create_layout_with_dc(
                     font: MonFont::Tiny,
                 });
                 y += px(26);
-            } else {
+            } else if !look.host_linux {
                 let btxt = if look.vdriver_status == VDRIVER_FAILED {
                     tr("重试安装", "Retry install")
                 } else {
@@ -791,7 +770,10 @@ pub(super) fn no_display_card_layout_with_dc(
 ) -> MonLayout {
     let (f, f_sm, f_xs) = (fonts.regular, fonts.small, fonts.tiny);
 
-    if look.vdriver_status == VDRIVER_INSTALLED && look.input && st.no_disp_create_open {
+    let card = viewer_menu::no_display_card(
+        look.host_os(), crate::window::detached(), look.input, look.vdriver_status, &look.monitor_list, &look.vdriver_error,
+    );
+    if card.button == Some(NoDisplayButton::Create) && st.no_disp_create_open {
         let w = px(440);
         let pad_x = px(16);
         let mut elems = Vec::new();
@@ -836,59 +818,9 @@ pub(super) fn no_display_card_layout_with_dc(
     let mut elems = Vec::new();
     let mut y = pad;
 
-    let (title, sub, btn): (&str, &str, Option<(&str, MonAction)>) = match look.vdriver_status {
-        VDRIVER_INSTALLED if look.input => (
-            if look.host_mac {
-                tr("对方 Mac 没有可用显示器", "No display available on the Mac")
-            } else {
-                tr("对方没有可用显示器", "No display available on remote PC")
-            },
-            tr("新建一块虚拟屏即可远程查看", "Create a virtual display to continue"),
-            Some((tr("新建虚拟屏", "New virtual display"), MonAction::OpenNoDisplayCreate)),
-        ),
-        VDRIVER_NOT_INSTALLED if look.host_mac => (
-            tr("对方 Mac 没有可用显示器", "No display available on the Mac"),
-            tr("唤醒 Mac 或接上显示器后即可远程查看", "Wake the Mac or connect a display to continue"),
-            None,
-        ),
-        VDRIVER_FAILED if look.host_mac => (
-            tr("对方 Mac 虚拟屏不可用", "Virtual display unavailable on the Mac"),
-            if look.vdriver_error.is_empty() {
-                tr("唤醒 Mac 或接上显示器后即可远程查看", "Wake the Mac or connect a display to continue")
-            } else {
-                look.vdriver_error.as_str()
-            },
-            None,
-        ),
-        VDRIVER_NOT_INSTALLED if look.input => (
-            tr("对方没有可用显示器", "No display available on remote PC"),
-            tr("安装虚拟屏驱动后即可远程查看", "Install the virtual display driver to continue"),
-            Some((tr("远程安装", "Install driver"), MonAction::InstallDriver)),
-        ),
-        VDRIVER_FAILED if look.input => (
-            tr("虚拟屏驱动安装失败", "Virtual display driver install failed"),
-            if look.vdriver_error.is_empty() {
-                tr("请重试安装虚拟屏驱动", "Please retry installing the driver")
-            } else {
-                look.vdriver_error.as_str()
-            },
-            Some((tr("重试安装", "Retry install"), MonAction::InstallDriver)),
-        ),
-        VDRIVER_INSTALLING => (
-            tr("正在远程安装虚拟屏驱动…", "Installing virtual display driver…"),
-            tr("对方电脑上不会弹窗", "No prompt on remote PC"),
-            None,
-        ),
-        _ => (
-            tr("对方没有可用显示器", "No display available on remote PC"),
-            tr("仅观看模式下无法创建虚拟屏", "Read-only mode: cannot create a virtual display"),
-            None,
-        ),
-    };
-
     elems.push(MonElem::Text {
         r: rect(pad, y, w - pad, y + px(22)),
-        text: title.into(),
+        text: card.title.into(),
         color: pal.text,
         center: true,
         font: MonFont::Bold,
@@ -896,7 +828,7 @@ pub(super) fn no_display_card_layout_with_dc(
     y += px(26);
     elems.push(MonElem::Text {
         r: rect(pad, y, w - pad, y + px(18)),
-        text: sub.into(),
+        text: card.detail.into(),
         color: if look.vdriver_status == VDRIVER_FAILED { pal.red_fg } else { pal.text2 },
         center: true,
         font: MonFont::Small,
@@ -914,7 +846,12 @@ pub(super) fn no_display_card_layout_with_dc(
         y += px(20);
     }
 
-    if let Some((btxt, action)) = btn {
+    if let Some(button) = card.button {
+        let btxt = button.label();
+        let action = match button {
+            NoDisplayButton::Create => MonAction::OpenNoDisplayCreate,
+            NoDisplayButton::Install | NoDisplayButton::Retry => MonAction::InstallDriver,
+        };
         y += px(10);
         let bh = px(32);
         let is_add = matches!(action, MonAction::OpenNoDisplayCreate);

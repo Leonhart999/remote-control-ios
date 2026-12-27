@@ -40,6 +40,7 @@ fn wipe_bytes(buf: &mut [u8]) {
     for b in buf.iter_mut() {
         unsafe { ptr::write_volatile(b, 0) };
     }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
 }
 
 pub(crate) fn wipe_string(s: &mut String) {
@@ -522,6 +523,13 @@ pub(crate) fn uninstall_helper() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wipe_bytes() {
+        let mut buf = [0x01, 0x00, 0x80, 0xff];
+        super::wipe_bytes(&mut buf);
+        assert_eq!(buf, [0; 4]);
+    }
 
     #[test]
     fn rate_limiter_blocks_after_max_failures_and_resets_after_cooldown() {

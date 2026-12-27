@@ -33,55 +33,23 @@ use winit::{
     dpi::LogicalSize,
     event::{ElementState, WindowEvent},
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy},
-    keyboard::{Key, KeyCode, ModifiersState, PhysicalKey},
+    keyboard::{Key, ModifiersState, PhysicalKey},
     platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS, WindowAttributesExtMacOS},
     window::{Theme, Window, WindowId},
 };
 
-use super::tray;
+use super::{BG_FRAME_INTERVAL, BgAmbient, Config, LobbyApp, bg_step, hotkey_recording, repaint_deadline, tray};
+use super::hotkey_recording::{CONSUMED, RECORDING, record_event};
+pub(super) use super::{CAPTION_BTN_W, CaptionBtn, hotkey_recording::recorded_hotkey};
 use crate::{i18n::tr, theme};
 
-/// The lobby's background wash (drawn by a fullscreen wgpu WGSL shader under egui).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct BgAmbient {
-    pub c1: [f32; 3],
-    pub c2: [f32; 3],
-    pub c3: [f32; 3],
-    pub base: [f32; 3],
-    pub base_alpha: f32,
-    pub glow_boost: f32,
-    pub angle_rad: f32,
-    pub vivid: f32,
-    /// `0` = Glow, `1` = Aurora, `2` = Beam.
-    pub style: u32,
-    pub solid: bool,
-    pub motion_speed: f32,
-    pub animate: bool,
-}
-
-pub trait LobbyApp {
-    fn clear_color(&self) -> [f32; 4];
-    fn bg_ambient(&self) -> BgAmbient;
-    fn ui(&mut self, ui: &mut egui::Ui);
-    fn on_close(&mut self, ctx: &egui::Context);
-    fn on_exit(&mut self);
-    fn on_focus_lost(&mut self);
-}
-
-thread_local! {
-    static RECORDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static RECORDED: std::cell::Cell<Option<(u8, u8)>> = const { std::cell::Cell::new(None) };
-    static CONSUMED: std::cell::Cell<Option<PhysicalKey>> = const { std::cell::Cell::new(None) };
-}
-
 pub(super) fn record_hotkey(active: bool) {
-    RECORDING.set(active);
-    RECORDED.set(None);
+    hotkey_recording::record_hotkey(active);
     set_edit_shortcuts_enabled(!active);
 }
 
-pub(super) fn recorded_hotkey() -> Option<(u8, u8)> {
-    RECORDED.take()
+pub(super) fn recorded_vk(key: PhysicalKey) -> Option<u8> {
+    crate::hotkeys::mac::recorded_vk(key, current_key_down)
 }
 
 // Consult only the current focused key-down when winit loses the ISO distinction.
@@ -95,59 +63,13 @@ fn current_key_down() -> Option<u16> {
     Some(event.keyCode())
 }
 
-// Handle only events in the focused settings window, ahead of egui, paste and ⌘W.
-fn record_event(key: &winit::event::KeyEvent, mods: ModifiersState, synthetic: bool) -> bool {
-    if CONSUMED.get() == Some(key.physical_key) {
-        if key.state.is_pressed() && key.repeat {
-            return true;
-        }
-        CONSUMED.set(None);
-        if !key.state.is_pressed() {
-            return true;
-        }
-    }
-    if !RECORDING.get() {
-        return false;
-    }
-    if !synthetic && key.state.is_pressed() && !key.repeat && RECORDED.get().is_none()
-        && !matches!(key.physical_key, PhysicalKey::Code(KeyCode::ControlLeft | KeyCode::ControlRight
-            | KeyCode::AltLeft | KeyCode::AltRight | KeyCode::SuperLeft | KeyCode::SuperRight
-            | KeyCode::ShiftLeft | KeyCode::ShiftRight | KeyCode::Fn | KeyCode::CapsLock))
-    {
-        // Zero goes through the shared unsupported-key error, never a silent alias.
-        let vk = crate::hotkeys::mac::recorded_vk(key.physical_key, current_key_down).unwrap_or(0);
-        let local = crate::keys::Mods {
-            ctrl: mods.control_key(), alt: mods.alt_key(), shift: mods.shift_key(), win: mods.super_key(),
-        };
-        RECORDED.set(Some((vk, local.bits())));
-        CONSUMED.set(Some(key.physical_key));
-    }
-    true
-}
-
-pub struct Config {
-    pub title: &'static str,
-    pub inner_size: [f64; 2],
-    pub min_inner_size: [f64; 2],
-    pub hidden: bool,
-}
-
-/// The title bar's height (matching `NSWindowToolbarStyle::UnifiedCompact`),
-/// and each caption button's width, in points.
+/// Title bar height matching `NSWindowToolbarStyle::UnifiedCompact`, in points.
 pub const CAPTION_H: f32 = 38.0;
-pub const CAPTION_BTN_W: f32 = 46.0;
 
 static OPEN_SETTINGS: AtomicBool = AtomicBool::new(false);
 
 pub fn take_open_settings() -> bool {
     OPEN_SETTINGS.swap(false, Ordering::AcqRel)
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum CaptionBtn {
-    Min,
-    Max,
-    Close,
 }
 
 /// The window's own traffic lights are the caption buttons on a Mac.
@@ -612,26 +534,11 @@ fn native_window(window: &Window) -> Result<Retained<NSWindow>> {
     view.window().context("lobby content view has no window")
 }
 
-const BG_FRAME_INTERVAL: Duration = Duration::from_millis(42); // ~24 fps
-
-fn repaint_deadline(now: Instant, delay: Duration) -> Option<Instant> {
-    now.checked_add(delay)
-}
-
 fn repaint_wait(drawable: bool, next: &mut Option<Instant>, now: Instant) -> (ControlFlow, bool) {
     match *next {
         Some(at) if drawable && at > now => (ControlFlow::WaitUntil(at), false),
         _ => (ControlFlow::Wait, next.take().is_some() && drawable),
     }
-}
-
-fn bg_step(last: &mut Option<Instant>, active: bool, now: Instant) -> f32 {
-    if !active {
-        *last = None;
-        return 0.0;
-    }
-    // Resume at the old phase and bound a stalled frame, not the animation's lifetime.
-    last.replace(now).map_or(0.0, |t| now.saturating_duration_since(t).as_secs_f32().min(0.1))
 }
 
 fn surface_retry_delay(failures: &mut u8, retry: bool) -> Option<Duration> {
@@ -698,10 +605,7 @@ impl<A: LobbyApp> ActiveHost<A> {
     }
 
     fn paste_text(&mut self) {
-        let contents = crate::clipboard::get_text();
-        if let Some(contents) = contents.filter(|text| !text.is_empty()) {
-            self.egui_state.egui_input_mut().events.push(egui::Event::Paste(contents.replace("\r\n", "\n")));
-        }
+        super::queue_paste(&mut self.egui_state, crate::clipboard::get_text());
     }
 
     fn handle_edit(&mut self, action: EditAction) {
@@ -1539,7 +1443,7 @@ mod lobby_repaint_tests {
     }
 }
 
-pub fn run<A, F>(cfg: Config, init: F) -> Result<()>
+pub(super) fn run<A, F>(cfg: Config, init: F) -> Result<()>
 where
     A: LobbyApp,
     F: FnOnce(&egui::Context, usize) -> A,

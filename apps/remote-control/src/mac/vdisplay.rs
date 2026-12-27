@@ -61,17 +61,7 @@ fn remote_restore_error_text(capability: vdisplay_driver::BuiltinCapability) -> 
     }
 }
 
-pub const MAX_VIRTUAL_DISPLAYS: usize = 4;
-pub const MIN_LONG_SIDE: u16 = 1280;
-pub const MAX_LONG_SIDE: u16 = 3840;
-pub const MIN_SHORT_SIDE: u16 = 720;
-pub const MAX_SHORT_SIDE: u16 = 2160;
-pub const MIN_HZ: u16 = 60;
-pub const MAX_HZ: u16 = 240;
-
-pub const DEFAULT_WIDTH: u16 = 1920;
-pub const DEFAULT_HEIGHT: u16 = 1080;
-pub const DEFAULT_HZ: u16 = 60;
+pub use crate::vdisplay_spec::*;
 
 /// How long temporary/auto displays survive after the creating controller disconnects.
 pub const TEMP_GRACE_DURATION: Duration = Duration::from_secs(120);
@@ -271,26 +261,6 @@ impl PersistentConfig {
         (1..=MAX_VIRTUAL_DISPLAYS as u8)
             .find(|s| !self.displays.iter().any(|d| d.slot == *s))
     }
-}
-
-/// Validates and normalizes a custom virtual display specification:
-/// - Long side: 1280..=3840, short side: 720..=2160 (both landscape and portrait allowed)
-/// - Refresh rate: 60..=240 Hz
-/// - Odd width or height is rounded down by 1 (video encoders require even dimensions)
-pub fn validate_spec(width: u16, height: u16, hz: u16) -> Result<(u16, u16, u16)> {
-    let long = width.max(height);
-    let short = width.min(height);
-    if !(MIN_LONG_SIDE..=MAX_LONG_SIDE).contains(&long)
-        || !(MIN_SHORT_SIDE..=MAX_SHORT_SIDE).contains(&short)
-    {
-        bail!(
-            "{width}×{height} 不支持：长边要 {MIN_LONG_SIDE}–{MAX_LONG_SIDE}，短边要 {MIN_SHORT_SIDE}–{MAX_SHORT_SIDE}（横竖都行）"
-        );
-    }
-    if !(MIN_HZ..=MAX_HZ).contains(&hz) {
-        bail!("刷新率范围：{} 到 {} Hz", MIN_HZ, MAX_HZ);
-    }
-    Ok((width & !1, height & !1, hz))
 }
 
 /// Deterministic UUID v5 string and 32-bit serial for a locally created persistent virtual display.
@@ -1616,16 +1586,6 @@ mod tests {
         let (r1, _) = derive_remote_identity("peer-x", 0);
         let (r2, _) = derive_remote_identity("peer-y", 0);
         assert_ne!(r1, r2);
-    }
-
-    #[test]
-    fn validate_spec_checks_bounds_and_rounds_odd_dimensions() {
-        assert_eq!(validate_spec(1920, 1080, 60).unwrap(), (1920, 1080, 60));
-        assert_eq!(validate_spec(1921, 1081, 120).unwrap(), (1920, 1080, 120));
-        assert_eq!(validate_spec(1080, 1920, 60).unwrap(), (1080, 1920, 60));
-        assert!(validate_spec(800, 600, 60).is_err());
-        assert!(validate_spec(1920, 1080, 30).is_err());
-        assert!(validate_spec(1920, 1080, 300).is_err());
     }
 
     #[test]

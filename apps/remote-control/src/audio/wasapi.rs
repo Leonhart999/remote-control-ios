@@ -14,9 +14,7 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
-use iroh::endpoint::RecvStream;
-use rc_stream::wire::T_AUDIO_PCM24;
-use tokio::sync::mpsc::{Receiver, Sender, error::TryRecvError};
+use tokio::sync::mpsc::{Receiver, error::TryRecvError};
 use windows::{
     Win32::{
         Foundation::{E_NOINTERFACE, E_POINTER, HANDLE, PROPERTYKEY, RPC_E_CHANGED_MODE, S_FALSE, S_OK, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT},
@@ -62,8 +60,6 @@ use rc_audio::{
 };
 use crate::{log, proto::HOST_VOL_UNCHANGED};
 
-/// Maximum lossless audio frame payload size accepted over the uni-stream (64 KB).
-const MAX_LOSSLESS_FRAME: usize = 65_536;
 /// Playback buffer kept in WASAPI beyond the jitter target.
 const WASAPI_HEADROOM_MS: u32 = 25;
 
@@ -909,35 +905,6 @@ impl CaptureLoop {
             }
         }
         Ok(())
-    }
-}
-
-/// Reads framed lossless PCM24 packets from a `STREAM_AUDIO` unidirectional QUIC stream
-/// and forwards them into the viewer's audio player channel.
-pub async fn recv_lossless_stream(mut r: RecvStream, tx: Sender<Bytes>) {
-    let mut len_buf = [0u8; 4];
-    loop {
-        if r.read_exact(&mut len_buf).await.is_err() {
-            break;
-        }
-        let len = u32::from_be_bytes(len_buf) as usize;
-        if !(8..=MAX_LOSSLESS_FRAME).contains(&len) {
-            let _ = r.stop(0u32.into());
-            break;
-        }
-        let mut body = vec![0u8; len];
-        if r.read_exact(&mut body).await.is_err() {
-            break;
-        }
-        if body[0] != CODEC_PCM24 {
-            continue;
-        }
-        // Replace codec tag with internal wire discriminator T_AUDIO_PCM24 in-place.
-        body[0] = T_AUDIO_PCM24;
-        if !crate::uni_demux::offer_audio(&tx, Bytes::from(body)) {
-            let _ = r.stop(0u32.into());
-            break;
-        }
     }
 }
 

@@ -3,11 +3,31 @@ use crate::i18n::tr;
 use crate::proto::{AudioCfg, MonitorDesc, Streaming, VDISP_KIND_AUTO, VDISP_KIND_PERSISTENT,
     VDRIVER_FAILED, VDRIVER_INSTALLED, VDRIVER_INSTALLING, VDRIVER_NOT_INSTALLED};
 
-pub(crate) const HOST_VDISPLAY_LIMIT: usize = 4;
+pub(crate) const HOST_VDISPLAY_LIMIT: usize = crate::vdisplay::MAX_VIRTUAL_DISPLAYS;
 pub(crate) const VDISP_RES_PRESETS: &[(u16, u16)] = &[
     (1280, 720), (1920, 1080), (2560, 1440), (2560, 1600), (3840, 2160),
 ];
 pub(crate) const VDISP_HZ_PRESETS: &[u16] = &[60, 120, 144, 165, 240];
+
+pub(crate) fn parse_display_draft(
+    follow: bool, width: &str, height: &str, hz: &str,
+) -> Result<Option<(u16, u16, u16)>, &'static str> {
+    if follow {
+        return Ok(None);
+    }
+    let size = width.trim().parse().ok().zip(height.trim().parse().ok());
+    let Some((w, h)) = size.filter(|&(w, h)| crate::vdisplay_spec::valid_resolution(w, h)) else {
+        return Err(tr(
+            "分辨率范围：1280×720 到 3840×2160（横竖都可以）",
+            "Resolution: 1280×720 to 3840×2160 (landscape or portrait)",
+        ));
+    };
+    let range = crate::vdisplay::MIN_HZ..=crate::vdisplay::MAX_HZ;
+    let Some(hz) = hz.trim().parse().ok().filter(|v| range.contains(v)) else {
+        return Err(tr("刷新率范围：60 到 240 Hz", "Refresh rate: 60 to 240 Hz"));
+    };
+    Ok(Some((w, h, hz)))
+}
 
 pub(crate) fn fmt_mbps(kbps: u32) -> String {
     if kbps.is_multiple_of(1000) { format!("{} Mbps", kbps / 1000) }
@@ -45,6 +65,30 @@ pub(crate) fn sound_footer(cfg: AudioCfg, rate_hz: u32, host_muted: bool) -> Str
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum HostOs { Windows, Mac, Linux }
+
+pub(crate) struct PcShortcut {
+    pub(crate) zh: &'static str,
+    pub(crate) en: &'static str,
+    pub(crate) keys: &'static str,
+    pub(crate) scans: &'static [u16],
+}
+
+pub(crate) const PC_SHORTCUTS: &[PcShortcut] = &[
+    PcShortcut { zh: "切换窗口", en: "Switch Window", keys: "Alt+Tab", scans: &[0x38, 0x0F] },
+    PcShortcut { zh: "任务视图", en: "Task View", keys: "Win+Tab", scans: &[0xE05B, 0x0F] },
+    PcShortcut { zh: "切换输入法", en: "Switch Input Language", keys: "Win+Space", scans: &[0xE05B, 0x39] },
+    PcShortcut { zh: "显示桌面", en: "Show Desktop", keys: "Win+D", scans: &[0xE05B, 0x20] },
+];
+
+impl HostOs {
+    pub(crate) fn from_flags(mac: bool, linux: bool) -> Self {
+        if mac { Self::Mac } else if linux { Self::Linux } else { Self::Windows }
+    }
+
+    pub(crate) fn current() -> Self {
+        Self::from_flags(crate::quality::host_mac(), crate::quality::host_linux())
+    }
+}
 
 pub(crate) struct PrivacyState {
     pub host: HostOs,
@@ -111,22 +155,29 @@ pub(crate) struct RestoreVdispState {
     pub subtitle: Option<String>,
 }
 
-pub(crate) fn vdisp_section_policy(s: VdispState<'_>) -> (VdispSectionAction, RestoreVdispState) {
+pub(crate) fn vdisp_action(
+    host: HostOs, detached: bool, input: bool, driver: u8, displays: &[MonitorDesc],
+) -> VdispSectionAction {
     use VdispSectionAction::*;
-    let action = match (s.host, s.driver) {
-        _ if s.detached || s.host == HostOs::Linux => Hidden,
+    match (host, driver) {
+        _ if detached || host == HostOs::Linux => Hidden,
         (_, VDRIVER_INSTALLED) => {
-            let count = s.displays.iter().filter(|m| m.is_virtual && !m.is_privacy_auto).count();
+            let count = displays.iter().filter(|m| m.is_virtual && !m.is_privacy_auto).count();
             let at_limit = count >= HOST_VDISPLAY_LIMIT;
-            Create { at_limit, enabled: s.input && !at_limit }
+            Create { at_limit, enabled: input && !at_limit }
         }
         (HostOs::Windows, VDRIVER_INSTALLING) => Installing,
         (HostOs::Windows, VDRIVER_NOT_INSTALLED | VDRIVER_FAILED) =>
-            InstallDriver { retry: s.driver == VDRIVER_FAILED, enabled: s.input },
+            InstallDriver { retry: driver == VDRIVER_FAILED, enabled: input },
         (HostOs::Mac, VDRIVER_FAILED) =>
             Unavailable(tr("对方 Mac 虚拟屏不可用", "Virtual displays unavailable on this Mac")),
         _ => Hidden,
-    };
+    }
+}
+
+pub(crate) fn vdisp_section_policy(s: VdispState<'_>) -> (VdispSectionAction, RestoreVdispState) {
+    use VdispSectionAction::Create;
+    let action = vdisp_action(s.host, s.detached, s.input, s.driver, s.displays);
     let visible = s.input && matches!(action, Create { .. });
     let subtitle = if visible && !s.memory_supported {
         Some(tr("对方尚未确认支持", "Host support unconfirmed").into())
@@ -136,6 +187,69 @@ pub(crate) fn vdisp_section_policy(s: VdispState<'_>) -> (VdispSectionAction, Re
     let restore = RestoreVdispState { visible, checked: s.remember, subtitle,
         disabled: !visible || (!s.memory_supported && !s.remember) };
     (action, restore)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NoDisplayButton {
+    Create,
+    Install,
+    Retry,
+}
+
+impl NoDisplayButton {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Create => tr("新建虚拟屏", "New virtual display"),
+            Self::Install => tr("远程安装", "Install driver"),
+            Self::Retry => tr("重试安装", "Retry install"),
+        }
+    }
+}
+
+pub(crate) struct NoDisplayCard<'a> {
+    pub title: &'static str,
+    pub detail: &'a str,
+    pub button: Option<NoDisplayButton>,
+}
+
+/// Native cards and sheets offer the same actions as the display menu.
+pub(crate) fn no_display_card<'a>(
+    host: HostOs, detached: bool, input: bool, driver: u8, displays: &[MonitorDesc], error: &'a str,
+) -> NoDisplayCard<'a> {
+    use NoDisplayButton::*;
+    let title = if host == HostOs::Mac {
+        tr("对方 Mac 没有可用显示器", "No display available on the Mac")
+    } else {
+        tr("对方没有可用显示器", "No display available on remote PC")
+    };
+    let wake = tr("唤醒 Mac 或接上显示器后即可远程查看", "Wake the Mac or connect a display to continue");
+    let (title, detail, button) = match vdisp_action(host, detached, input, driver, displays) {
+        VdispSectionAction::Create { enabled: true, .. } => (
+            title, tr("新建一块虚拟屏即可远程查看", "Create a virtual display to continue"), Some(Create),
+        ),
+        VdispSectionAction::Create { at_limit: true, .. } => (
+            title, tr("已达到虚拟屏数量上限", "Virtual display limit reached"), None,
+        ),
+        VdispSectionAction::InstallDriver { retry: false, enabled: true } => (
+            title, tr("安装虚拟屏驱动后即可远程查看", "Install the virtual display driver to continue"), Some(Install),
+        ),
+        VdispSectionAction::InstallDriver { retry: true, enabled: true } => (
+            tr("虚拟屏驱动安装失败", "Virtual display driver install failed"),
+            if error.is_empty() { tr("请重试安装虚拟屏驱动", "Please retry installing the driver") } else { error },
+            Some(Retry),
+        ),
+        VdispSectionAction::Installing => (
+            tr("正在远程安装虚拟屏驱动…", "Installing virtual display driver…"),
+            tr("对方电脑上不会弹窗", "No prompt on remote PC"), None,
+        ),
+        VdispSectionAction::Unavailable(reason) => (reason, if error.is_empty() { wake } else { error }, None),
+        _ if host == HostOs::Mac => (title, wake, None),
+        _ if detached || host == HostOs::Linux => (
+            title, tr("请在对方电脑上接入显示器", "Connect a display to the remote computer"), None,
+        ),
+        _ => (title, tr("仅观看模式下无法创建虚拟屏", "Read-only mode: cannot create a virtual display"), None),
+    };
+    NoDisplayCard { title, detail, button }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -158,6 +272,42 @@ mod tests {
     use VdispSectionAction::*;
     fn flags<const N: usize>() -> impl Iterator<Item = [bool; N]> {
         (0..1_usize << N).map(|bits| std::array::from_fn(|i| bits & (1 << i) != 0))
+    }
+
+    #[test]
+    fn parse_display_draft_uses_shared_validation() {
+        assert_eq!(
+            parse_display_draft(true, "", "", ""),
+            Ok(None),
+        );
+        assert_eq!(
+            parse_display_draft(false, "1921", "1081", "120"),
+            Ok(Some((1921, 1081, 120))),
+        );
+        assert!(parse_display_draft(false, "", "1080", "60").is_err());
+        assert!(parse_display_draft(false, "1279", "720", "60").is_err());
+        assert!(parse_display_draft(false, "1920", "1080", "59").is_err());
+        assert!(parse_display_draft(false, "1920", "1080", "241").is_err());
+    }
+
+    #[test]
+    fn no_display_mac_create_requires_an_interactive_main_window_with_capacity() {
+        use NoDisplayButton::*;
+        let full = vec![MonitorDesc { is_virtual: true, ..Default::default() }; HOST_VDISPLAY_LIMIT];
+        let button = |host, detached, input, driver, displays: &[MonitorDesc]| {
+            no_display_card(host, detached, input, driver, displays, "").button
+        };
+        assert_eq!(button(Mac, false, true, VDRIVER_INSTALLED, &[]), Some(Create));
+        assert_eq!(button(Mac, true, true, VDRIVER_INSTALLED, &[]), None);
+        assert_eq!(button(Mac, false, false, VDRIVER_INSTALLED, &[]), None);
+        assert_eq!(button(Mac, false, true, VDRIVER_INSTALLED, &full), None);
+        for host in [Mac, Linux] {
+            assert_eq!(button(host, false, true, VDRIVER_NOT_INSTALLED, &[]), None);
+            assert_eq!(button(host, false, true, VDRIVER_FAILED, &[]), None);
+        }
+        assert_eq!(button(Windows, false, true, VDRIVER_FAILED, &[]), Some(Retry));
+        assert_eq!(button(Windows, false, true, VDRIVER_NOT_INSTALLED, &[]), Some(Install));
+        assert_eq!(no_display_card(Mac, false, true, VDRIVER_FAILED, &[], "error").detail, "error");
     }
 
     #[test]

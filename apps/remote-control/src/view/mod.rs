@@ -50,12 +50,15 @@ mod render;
 #[path = "../linux/render.rs"]
 pub(crate) mod render;
 
+pub(crate) mod actions;
 mod connection;
 mod control;
 #[cfg(windows)]
 mod decode;
 #[cfg(windows)]
 pub(crate) use decode::{ViewerGpuCache, warm_gpu_cache};
+#[cfg(any(windows, target_os = "linux"))]
+pub(crate) mod game_mouse;
 mod session;
 mod stats;
 

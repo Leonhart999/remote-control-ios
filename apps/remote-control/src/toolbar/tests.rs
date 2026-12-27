@@ -663,18 +663,18 @@ fn badge_width_stays_stable_across_1_2_3_digit_latency() {
 #[test]
 fn validate_mon_draft_accepts_portrait_and_rejects_out_of_range() {
     let mut st = test_state();
-    assert!(validate_mon_draft(&st).is_none());
+    assert!(validate_mon_draft(&st).is_ok());
     st.mon_w_buf = "1080".into();
     st.mon_h_buf = "1920".into();
     st.mon_hz_buf = "120".into();
-    assert!(validate_mon_draft(&st).is_none());
+    assert_eq!(validate_mon_draft(&st), Ok(Some((1080, 1920, 120))));
     st.mon_w_buf = "900".into();
     st.mon_h_buf = "720".into();
-    assert!(validate_mon_draft(&st).is_some());
+    assert!(validate_mon_draft(&st).is_err());
     st.mon_w_buf = "1920".into();
     st.mon_h_buf = "1080".into();
     st.mon_hz_buf = "300".into();
-    assert!(validate_mon_draft(&st).is_some());
+    assert!(validate_mon_draft(&st).is_err());
 }
 
 fn paint_test_cascade(st: &mut State, px: &dyn Fn(i32) -> i32) {

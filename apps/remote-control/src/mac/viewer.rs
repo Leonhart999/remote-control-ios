@@ -59,6 +59,8 @@ use crate::{
     lobby::{ViewerSocket, profile_id},
     macdecode::Picture,
     proto::Msg,
+    view::actions as viewer_actions,
+    viewer_menu::{self, HostOs, NoDisplayButton, PC_SHORTCUTS},
     window::{self, WindowState},
 };
 
@@ -1554,19 +1556,9 @@ struct TargetState {
     unlock_sheet: Cell<Option<Retained<NSWindow>>>,
 }
 
-fn host_os() -> crate::viewer_menu::HostOs {
-    if crate::quality::host_mac() {
-        crate::viewer_menu::HostOs::Mac
-    } else if crate::quality::host_linux() {
-        crate::viewer_menu::HostOs::Linux
-    } else {
-        crate::viewer_menu::HostOs::Windows
-    }
-}
-
 fn privacy_view() -> crate::viewer_menu::PrivacyView {
     crate::viewer_menu::privacy_policy(crate::viewer_menu::PrivacyState {
-        host: host_os(),
+        host: HostOs::current(),
         detached: window::detached(),
         input: window::input(),
         allowed: window::privacy_allowed(),
@@ -1635,20 +1627,6 @@ fn update_privacy_rows(menu: &NSMenu) {
     if let Some(unlock) = menu.itemWithTag(UNLOCK_NOW_TAG) {
         unlock.setHidden(!(window::input() && window::remote_can_unlock()));
     }
-}
-
-/// Asks a Windows host to install its virtual display driver (as the Windows
-/// viewer's "Install driver" button does).
-fn install_driver() {
-    if window::is_closed()
-        || crate::quality::host_mac()
-        || !window::input()
-        || matches!(window::vdriver_status().0, crate::proto::VDRIVER_INSTALLED | crate::proto::VDRIVER_INSTALLING)
-    {
-        return;
-    }
-    window::clear_vdisplay_error();
-    window::send_ctrl(Msg::VirtualDisplayDriverInstall);
 }
 
 // Preserve identity across language changes and AppKit's toolbar overflow copies:
@@ -1830,7 +1808,7 @@ fn panel_rows(kind: Panel, window_baseline: Option<u64>) -> Vec<Row> {
             }
             let failed = window::failed_ids();
             rows.extend(session_menu::displays(&session_menu::DisplayState {
-                host: host_os(),
+                host: HostOs::current(),
                 input: window::input(),
                 current,
                 list: &list,
@@ -1904,43 +1882,8 @@ fn choose_session(action: &Action, window_baseline: Option<u64>) {
                 window::move_window_to_monitor(*hwnd, i);
             }
         }
-        Create(s, follow)
-            if window::input()
-                && window::vdriver_status().0 == crate::proto::VDRIVER_INSTALLED =>
-        {
-            let (_, monitors) = window::monitors_list();
-            if monitors.iter().filter(|m| m.is_virtual && !m.is_privacy_auto).count() >= crate::viewer_menu::HOST_VDISPLAY_LIMIT {
-                return;
-            }
-            let s = if *follow { quality::follow_vdisplay_spec() } else { *s };
-            if crate::vdisplay::validate_spec(s.width, s.height, s.hz).is_err() {
-                return;
-            }
-            let auto = window::no_display();
-            window::clear_vdisplay_error();
-            if window::try_send_ctrl(Msg::VirtualDisplayCreate {
-                width: s.width,
-                height: s.height,
-                hz: s.hz,
-                dpi_percent: s.dpi_percent,
-                auto,
-            }) {
-                if let Some(dev) = quality::current_device_id() {
-                    quality::save_vdisp_pref(&dev, |p| {
-                        p.auto_mode = *follow;
-                        if auto {
-                            p.has_auto = true
-                        }
-                        if !*follow {
-                            p.custom_w = s.width;
-                            p.custom_h = s.height;
-                            p.custom_hz = s.hz;
-                        }
-                    });
-                }
-            } else {
-                window::set_vdisplay_error(tr("未发送创建请求：连接已断开", "Disconnected; display creation was not sent").into());
-            }
+        Create(s, follow) => {
+            viewer_actions::create_vdisplay((!*follow).then_some((s.width, s.height, s.hz)));
         }
         CustomVdisplay
             if window::input()
@@ -1949,7 +1892,7 @@ fn choose_session(action: &Action, window_baseline: Option<u64>) {
             show_custom_vdisplay_dialog();
         }
         Close(id) => window::request_close_virtual(id),
-        InstallDriver => install_driver(),
+        InstallDriver => viewer_actions::install_vdisplay_driver(),
         _ => {}
     }
 }
@@ -2070,22 +2013,16 @@ fn show_custom_vdisplay_dialog() {
         if resp != NSAlertFirstButtonReturn {
             return;
         }
-        let parse = |f: &NSTextField| f.stringValue().to_string().trim().parse::<u16>().ok();
-        let Some((w, h, hz)) = parse(&w_field).zip(parse(&h_field)).zip(parse(&hz_field)).map(|((w, h), hz)| (w, h, hz)) else {
-            window::set_vdisplay_error(tr("请输入有效的宽度、高度和刷新率", "Enter valid width, height, and refresh rate").into());
-            refresh_chrome();
-            return;
-        };
-        match crate::vdisplay::validate_spec(w, h, hz) {
-            Ok((w, h, hz)) => {
-                let dpi_percent = crate::quality::follow_vdisplay_spec().dpi_percent;
-                choose_session(
-                    &Action::Create(crate::proto::VdisplaySpec { width: w, height: h, hz, dpi_percent }, false),
-                    None,
-                );
+        let width = w_field.stringValue().to_string();
+        let height = h_field.stringValue().to_string();
+        let hz = hz_field.stringValue().to_string();
+        match crate::viewer_menu::parse_display_draft(false, &width, &height, &hz) {
+            Ok(Some(spec)) => {
+                viewer_actions::create_vdisplay(Some(spec));
             }
-            Err(e) => {
-                window::set_vdisplay_error(e.to_string());
+            Ok(None) => unreachable!("custom display dialog cannot submit follow mode"),
+            Err(message) => {
+                window::set_vdisplay_error(message.into());
                 refresh_chrome();
             }
         }
@@ -2967,29 +2904,21 @@ define_class!(
 
         #[unsafe(method(toggleCmdAsCtrl:))]
         fn toggle_cmd_as_ctrl(&self, sender: Option<&NSMenuItem>) {
-            let q = crate::quality::current();
-            let on = !q.effective_swap_ctrl_cmd();
-            if window::input() && q.show_swap_ctrl_cmd() && q.set_swap_ctrl_cmd(on) && let Some(item) = sender {
+            if let Some(on) = viewer_actions::toggle_swap_ctrl_cmd() && let Some(item) = sender {
                 item.setState(if on { NSControlStateValueOn } else { NSControlStateValueOff });
             }
         }
 
         #[unsafe(method(toggleClipboardSync:))]
         fn toggle_clipboard_sync(&self, sender: Option<&NSMenuItem>) {
-            let enabled = !crate::quality::clipboard_sync();
-            if window::input() && !window::detached() && crate::quality::set_clipboard_sync(enabled) {
-                window::send_ctrl(Msg::SetClipboardSync { enabled });
-                if let Some(item) = sender {
-                    item.setState(if enabled { NSControlStateValueOn } else { NSControlStateValueOff });
-                }
+            if let Some(enabled) = viewer_actions::toggle_clipboard_sync() && let Some(item) = sender {
+                item.setState(if enabled { NSControlStateValueOn } else { NSControlStateValueOff });
             }
         }
 
         #[unsafe(method(toggleInvertScroll:))]
         fn toggle_invert_scroll(&self, sender: Option<&NSMenuItem>) {
-            let q = crate::quality::current();
-            let on = !q.invert_scroll();
-            if window::input() && q.set_invert_scroll(on) && let Some(item) = sender {
+            if let Some(on) = viewer_actions::toggle_invert_scroll() && let Some(item) = sender {
                 item.setState(if on { NSControlStateValueOn } else { NSControlStateValueOff });
             }
         }
@@ -3124,20 +3053,6 @@ fn build_menus(mtm: MainThreadMarker, app: &NSApplication, target: &Target) {
     app.setMainMenu(Some(&bar));
     app.setWindowsMenu(Some(&win_menu));
 }
-
-struct PcShortcut {
-    zh: &'static str,
-    en: &'static str,
-    keys: &'static str,
-    scans: &'static [u16],
-}
-
-const PC_SHORTCUTS: &[PcShortcut] = &[
-    PcShortcut { zh: "切换窗口", en: "Switch Window", keys: "Alt+Tab", scans: &[0x38, 0x0F] },
-    PcShortcut { zh: "任务视图", en: "Task View", keys: "Win+Tab", scans: &[0xE05B, 0x0F] },
-    PcShortcut { zh: "切换输入法", en: "Switch Input Language", keys: "Win+Space", scans: &[0xE05B, 0x39] },
-    PcShortcut { zh: "显示桌面", en: "Show Desktop", keys: "Win+D", scans: &[0xE05B, 0x20] },
-];
 
 fn set_menu_icon(it: &NSMenuItem, name: &str) {
     if let Some(img) = menu_symbol(name) {
@@ -3832,56 +3747,27 @@ fn maybe_prompt_no_display(win: &NSWindow, target: &Target) {
         return;
     }
     let (driver, driver_err) = window::vdriver_status();
-    let host_mac = crate::quality::host_mac();
-    let create_vdisplay = driver == crate::proto::VDRIVER_INSTALLED;
-    let can_install = !create_vdisplay && !host_mac && driver != crate::proto::VDRIVER_INSTALLING;
-    if !create_vdisplay && !can_install {
-        return;
-    }
+    let card = viewer_menu::no_display_card(
+        HostOs::current(), window::detached(), window::input(), driver, &window::monitors_list().1, &driver_err,
+    );
+    let Some(button) = card.button else { return };
     if NO_DISPLAY_PROMPTED.get() == Some(driver) {
         return;
     }
     NO_DISPLAY_PROMPTED.set(Some(driver));
     let mtm = target.mtm();
     let alert = NSAlert::new(mtm);
-    let (title, body, action_btn) = if create_vdisplay {
-        (
-            if host_mac {
-                tr("对方 Mac 没有可用显示器", "No display available on the Mac")
-            } else {
-                tr("对方没有可用显示器", "No display available on remote PC")
-            },
-            tr("新建一块虚拟屏即可远程查看。", "Create a virtual display to continue.").to_owned(),
-            tr("新建虚拟屏", "Create Virtual Display"),
-        )
-    } else if driver == crate::proto::VDRIVER_FAILED {
-        (
-            tr("虚拟屏驱动安装失败", "Virtual display driver install failed"),
-            if driver_err.is_empty() {
-                tr("请重试安装虚拟屏驱动。", "Please retry installing the virtual display driver.").to_owned()
-            } else {
-                driver_err
-            },
-            tr("重试安装", "Retry Install"),
-        )
-    } else {
-        (
-            tr("对方没有可用显示器", "No display available on remote PC"),
-            tr("安装虚拟屏驱动后即可远程查看。", "Install the virtual display driver to continue.").to_owned(),
-            tr("远程安装驱动", "Install Driver"),
-        )
-    };
-    alert.setMessageText(&NSString::from_str(title));
-    alert.setInformativeText(&NSString::from_str(&body));
-    alert.addButtonWithTitle(&NSString::from_str(action_btn));
+    alert.setMessageText(&NSString::from_str(card.title));
+    alert.setInformativeText(&NSString::from_str(card.detail));
+    alert.addButtonWithTitle(&NSString::from_str(button.label()));
     alert.addButtonWithTitle(&NSString::from_str(tr("取消", "Cancel")));
     target.ivars().guide.set(Some(alert.window()));
     let block = block2::RcBlock::new(move |resp: NSModalResponse| {
-        if resp == NSAlertFirstButtonReturn {
-            if create_vdisplay {
-                choose_session(&Action::Create(crate::quality::follow_vdisplay_spec(), true), None);
+        if resp == NSAlertFirstButtonReturn && !window::is_closed() {
+            if button == NoDisplayButton::Create {
+                viewer_actions::create_vdisplay(None);
             } else {
-                install_driver();
+                viewer_actions::install_vdisplay_driver();
             }
         }
     });

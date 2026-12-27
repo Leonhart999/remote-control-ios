@@ -1,6 +1,6 @@
 //! Opt-in foreground mouse capture. All OS ownership lives on the viewer's UI thread.
 use super::*;
-use crate::{hotkeys::Action, i18n::{is_en, tr}};
+use crate::{hotkeys::Action, i18n::{is_en, tr}, view::game_mouse::{AutoAction, AutoState, Hint}};
 use windows::Win32::UI::Input::{
     GetRawInputData, HRAWINPUT, MOUSE_MOVE_ABSOLUTE, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER,
     RID_INPUT, RIDEV_REMOVE, RIM_TYPEMOUSE, RegisterRawInputDevices,
@@ -10,79 +10,6 @@ use windows::Win32::UI::Input::{
 static RAW_MOUSE_OWNER: Mutex<isize> = Mutex::new(0);
 
 pub(super) const TIMER: usize = 0x524d;
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum AutoAction {
-    #[default]
-    None,
-    StartAuto,
-    Stop,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct AutoState {
-    remote_want: bool,
-    auto_suppressed: bool,
-    manual: bool,
-    rearm_on_click: bool,
-}
-
-impl AutoState {
-    const DEFAULT: Self = Self { remote_want: false, auto_suppressed: false, manual: false, rearm_on_click: false };
-
-    fn on_remote(&mut self, want: bool, is_active: bool) -> AutoAction {
-        if want {
-            self.remote_want = true;
-            if self.should_sync_auto(is_active) {
-                AutoAction::StartAuto
-            } else {
-                AutoAction::None
-            }
-        } else {
-            self.remote_want = false;
-            self.auto_suppressed = false;
-            if is_active && !self.manual {
-                AutoAction::Stop
-            } else {
-                AutoAction::None
-            }
-        }
-    }
-
-    fn on_manual_start(&mut self, is_active: bool) {
-        self.rearm_on_click = false;
-        self.auto_suppressed = false;
-        if is_active {
-            self.manual = true;
-        }
-    }
-
-    fn on_manual_release(&mut self, release_input: bool, is_active: bool) {
-        self.rearm_on_click = release_input && (is_active || self.remote_want || self.rearm_on_click);
-        if self.remote_want {
-            self.auto_suppressed = true;
-        }
-    }
-
-    fn take_rearm(&mut self) -> bool {
-        if !self.rearm_on_click { return false; }
-        self.rearm_on_click = false;
-        self.auto_suppressed = false;
-        true
-    }
-
-    fn on_stop(&mut self) {
-        self.manual = false;
-    }
-
-    fn on_reset(&mut self) {
-        *self = Self::DEFAULT;
-    }
-
-    fn should_sync_auto(&self, is_active: bool) -> bool {
-        self.remote_want && !self.auto_suppressed && !self.rearm_on_click && !is_active
-    }
-}
 
 pub(crate) struct GameMouseUi {
     lock: Cell<Option<RECT>>,
@@ -105,7 +32,7 @@ impl GameMouseUi {
             buttons: Cell::new(0),
             released_buttons: Cell::new(0),
             motion: Cell::new(Motion::EMPTY),
-            auto: Cell::new(AutoState::DEFAULT),
+            auto: Cell::new(AutoState::default()),
             esc: Cell::new(EscHold { since: None, fired: false }),
             auto_notice_shown: Cell::new(false),
             lock_notice_shown: Cell::new(false),
@@ -216,29 +143,6 @@ pub(crate) fn connected(on: bool) {
     if on { replay_hint(); } else { begin_hint_stream(); }
 }
 
-// The control reader can receive the only "on" edge before our window or first frame exists.
-// Keep the latest intent for this reader only; reconnects must never replay the old game's hint.
-#[derive(Default)]
-// Suppression is captured at receipt time: an old queued off/on must not unlock a manual release.
-struct Hint { stream: u32, want: bool, suppressed: bool }
-
-impl Hint {
-    fn next(&mut self) -> u32 {
-        self.stream = self.stream.wrapping_add(1);
-        self.want = false;
-        self.suppressed = false;
-        self.stream
-    }
-    fn update(&mut self, stream: u32, want: bool) -> bool {
-        if self.stream != stream { return false; }
-        self.want = want;
-        if !want { self.suppressed = false; }
-        true
-    }
-    fn current(&self, stream: u32, want: bool) -> Option<bool> {
-        (self.stream == stream && self.want == want).then_some(self.suppressed)
-    }
-}
 fn post(action: usize, stream: u32) {
     let owner = hwnd();
     if !owner.is_invalid() {
@@ -274,8 +178,7 @@ pub(super) fn request_stop() {
         GetWindowThreadProcessId(owner, None) == windows::Win32::System::Threading::GetCurrentThreadId()
     };
     let mut hint = win.game.hint.lock().unwrap();
-    hint.want = false;
-    hint.suppressed = false;
+    hint.clear();
     if on_ui {
         drop(hint); // Releasing capture can reenter the window procedure.
         reset("session/display reset");
@@ -331,7 +234,7 @@ fn start_failed() {
 
 fn start_auto() {
     let win = crate::window::current_instance();
-    let allowed = { let h = win.game.hint.lock().unwrap(); h.want && !h.suppressed };
+    let allowed = win.game.hint.lock().unwrap().allows_capture();
     if allowed { start_with(false); }
 }
 
@@ -415,9 +318,7 @@ pub(super) fn manual_release(release_input: bool) {
     let remote_locked = {
         let mut s = native_ctx.game.auto.get();
         let mut hint = win.game.hint.lock().unwrap();
-        hint.suppressed = hint.want;
-        s.remote_want |= hint.want;
-        s.on_manual_release(release_input, was_active);
+        s.release_with_hint(&mut hint, release_input, was_active);
         native_ctx.game.auto.set(s);
         hint.want
     };
@@ -536,10 +437,7 @@ fn start_with(manual: bool) -> bool {
         native_ctx.game.lock.set(Some(applied));
         {
             let mut s = native_ctx.game.auto.get();
-            s.manual = manual;
-            if manual {
-                s.auto_suppressed = false;
-            }
+            s.captured(manual);
             native_ctx.game.auto.set(s);
         }
         set_active(true);
@@ -722,37 +620,6 @@ mod tests {
     }
 
     #[test]
-    fn game_mouse_stale_off_does_not_stop_capture_or_rearm_manual_release() {
-        let mut h = Hint::default();
-        let stream = h.next();
-        h.update(stream, true);
-        h.update(stream, false);
-        h.update(stream, true); // all three edges queued before UI dispatch
-        assert_eq!(h.current(stream, false), None);
-        assert_eq!(h.current(stream, true), Some(false));
-        h.suppressed = h.want; // user releases before those queued events are handled
-        assert_eq!(h.current(stream, false), None);
-        assert_eq!(h.current(stream, true), Some(true));
-        h.update(stream, false);
-        h.update(stream, true);
-        assert_eq!(h.current(stream, true), Some(false)); // a genuinely new capture is allowed
-    }
-
-    #[test]
-    fn game_mouse_early_hint_belongs_to_its_reader() {
-        let mut h = Hint::default();
-        let first = h.next();
-        assert!(h.update(first, true)); // before HWND/first present
-        assert!(h.want);
-        let next = h.next();
-        assert!(!h.want);
-        assert!(!h.update(first, true));
-        assert!(h.update(next, true));
-        assert!(h.update(next, false));
-        assert!(!h.want); // release before first frame must not capture
-    }
-
-    #[test]
     fn game_mouse_accumulates_both_axes_without_partial_overflow() {
         let mut p = Motion::EMPTY;
         assert!(p.add(-1200, 32000));
@@ -785,83 +652,6 @@ mod tests {
         let wrap = 1u64 << 32;
         assert!(permits(mode(wrap - 10, true), true, Some(u32::MAX), wrap + 1));
     }
-
-    #[test]
-    fn auto_state_remote_true_starts_and_false_stops() {
-        let mut s = AutoState::DEFAULT;
-        assert_eq!(s.on_remote(true, false), AutoAction::StartAuto);
-        assert!(s.remote_want);
-        assert!(!s.auto_suppressed);
-        assert_eq!(s.on_remote(false, true), AutoAction::Stop);
-        assert!(!s.remote_want);
-        assert!(!s.auto_suppressed);
-    }
-
-    #[test]
-    fn auto_state_manual_release_suppresses_until_remote_false() {
-        let mut s = AutoState::DEFAULT;
-        assert_eq!(s.on_remote(true, false), AutoAction::StartAuto);
-        s.on_manual_release(false, true);
-        s.on_stop();
-        assert!(s.remote_want);
-        assert!(s.auto_suppressed);
-        assert!(!s.should_sync_auto(false));
-        // Repeated remote true does NOT re-grab while suppressed.
-        assert_eq!(s.on_remote(true, false), AutoAction::None);
-        // Remote false clears suppression without stopping an already-inactive session.
-        assert_eq!(s.on_remote(false, false), AutoAction::None);
-        assert!(!s.remote_want);
-        assert!(!s.auto_suppressed);
-        // Next remote true auto-starts again.
-        assert_eq!(s.on_remote(true, false), AutoAction::StartAuto);
-    }
-
-    #[test]
-    fn release_waits_for_one_picture_click_even_across_focus_and_hint_changes() {
-        let mut s = AutoState::DEFAULT;
-        s.on_manual_release(true, false);
-        assert!(!s.take_rearm()); // ordinary desktop
-        s.on_manual_release(true, true); // manual game capture with no host hint
-        s.on_stop();
-        assert!(s.take_rearm());
-        assert!(!s.take_rearm());
-        s.on_remote(true, false);
-        s.on_manual_release(true, false); // host wants capture, but the viewer lost focus
-        s.on_stop();
-        assert!(s.auto_suppressed);
-        assert!(!s.should_sync_auto(false));
-        s.on_remote(false, false);
-        assert_eq!(s.on_remote(true, false), AutoAction::None);
-        assert!(s.take_rearm());
-        assert!(s.should_sync_auto(false));
-        assert!(!s.take_rearm());
-        s.on_manual_release(true, true);
-        s.on_manual_release(false, true); // explicit off / held Esc overrides a pending click
-        assert!(!s.take_rearm());
-        assert!(s.auto_suppressed);
-    }
-
-    #[test]
-    fn auto_state_manual_start_ignores_remote_false() {
-        let mut s = AutoState::DEFAULT;
-        s.on_manual_start(true);
-        assert!(s.manual);
-        assert!(!s.auto_suppressed);
-        assert_eq!(s.on_remote(false, true), AutoAction::None);
-        assert!(s.manual);
-    }
-
-    #[test]
-    fn auto_state_reset_clears_remote_want_and_suppression() {
-        let mut s = AutoState::DEFAULT;
-        assert_eq!(s.on_remote(true, false), AutoAction::StartAuto);
-        s.on_manual_release(true, true);
-        assert!(s.rearm_on_click);
-        assert!(s.remote_want);
-        assert!(s.auto_suppressed);
-        s.on_reset();
-        assert_eq!(s, AutoState::DEFAULT);
-    }
 }
 
 pub(crate) struct GameMouseState {
@@ -876,7 +666,7 @@ impl GameMouseState {
         Self {
             connected: AtomicBool::new(false),
             mode: AtomicU64::new(0),
-            hint: Mutex::new(Hint { stream: 0, want: false, suppressed: false }),
+            hint: Mutex::new(Hint::EMPTY),
         }
     }
 }

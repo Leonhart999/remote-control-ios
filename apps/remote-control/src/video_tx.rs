@@ -36,6 +36,23 @@ const PATH_LOSS_MIN_PKTS: u64 = 20;
 const RESEND_KEEP: Duration = Duration::from_secs(2);
 const RESEND_KEEP_BYTES: usize = 16 << 20;
 
+/// Whether to hand the encoder a new bitrate now. Dynamic encoders (`!expensive`)
+/// apply large drops (>20%) or jumps (>25%) immediately and debounce routine >10%
+/// adjustments by 300 ms. Encoders that rekey or rebuild on rate changes (`expensive`)
+/// wait at least 2 s and require a >25% change.
+pub(crate) fn should_change(current: u32, wanted: u32, since_last: Duration, expensive: bool) -> bool {
+    let cur = u64::from(current.max(1));
+    let tgt = u64::from(wanted);
+    let diff = tgt.abs_diff(cur);
+    if !expensive {
+        if tgt * 100 < cur * 80 || tgt * 4 > cur * 5 {
+            return true;
+        }
+        return since_last >= Duration::from_millis(300) && diff * 100 > cur * 10;
+    }
+    since_last >= Duration::from_secs(2) && diff * 100 > cur * 25
+}
+
 /// Odd generations block output. Work begun before a privacy switch never becomes valid again.
 #[derive(Default)]
 pub struct OutputFence {
@@ -780,6 +797,28 @@ fn pct(ratio: f64) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bitrate_change_thresholds() {
+        let change = |wanted, ms, expensive| {
+            should_change(1000, wanted, Duration::from_millis(ms), expensive)
+        };
+        assert!(change(799, 0, false));
+        assert!(!change(800, 299, false));
+        assert!(change(800, 300, false));
+        assert!(!change(1100, 300, false));
+        assert!(change(1101, 300, false));
+        assert!(!change(1250, 299, false));
+        assert!(change(1250, 300, false));
+        assert!(change(1251, 0, false));
+
+        for wanted in [749, 1251] {
+            assert!(!change(wanted, 1999, true));
+            assert!(change(wanted, 2000, true));
+        }
+        assert!(!change(750, 2000, true));
+        assert!(!change(1250, 2000, true));
+    }
 
     #[test]
     fn fifo_resume_does_not_release_later_enable_or_revive_old_frames() {

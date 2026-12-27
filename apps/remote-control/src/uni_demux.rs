@@ -87,7 +87,7 @@ pub(crate) async fn dispatch(
                 }
                 StreamKind::Audio => {
                     if let Some(tx) = audio_tx {
-                        crate::audio::wasapi::recv_lossless_stream(recv, tx).await;
+                        crate::audio::recv_lossless_stream(recv, tx).await;
                     } else {
                         let _ = recv.stop(0u32.into());
                     }

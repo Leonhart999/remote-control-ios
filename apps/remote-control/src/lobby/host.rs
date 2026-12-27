@@ -21,7 +21,6 @@ use egui_winit::winit::{
     dpi::LogicalSize,
     event::{ElementState, WindowEvent},
     event_loop::{ActiveEventLoop, ControlFlow, DeviceEvents, EventLoop, EventLoopProxy},
-    keyboard::{Key, KeyCode, NamedKey, PhysicalKey},
     window::{Theme, Window, WindowId},
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -84,47 +83,12 @@ use windows::{
     core::{Interface, s},
 };
 
+use super::{BG_FRAME_INTERVAL, BgAmbient, Config, LobbyApp, bg_step, repaint_deadline};
+pub(super) use super::{CAPTION_BTN_W, CaptionBtn};
 use crate::{gpu::compile_hlsl, theme};
 
 const _: () = assert!(size_of::<epaint::Vertex>() == 20);
 const _: () = assert!(size_of::<Color32>() == 4);
-
-/// Parameters for the D3D11 fullscreen ambient wash pass drawn underneath egui.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct BgAmbient {
-    pub c1: [f32; 3],
-    pub c2: [f32; 3],
-    pub c3: [f32; 3],
-    pub base: [f32; 3],
-    pub base_alpha: f32,
-    pub glow_boost: f32,
-    pub angle_rad: f32,
-    pub vivid: f32,
-    /// `0` = Glow, `1` = Aurora, `2` = Beam.
-    pub style: u32,
-    /// True when Windows transparency is off (paints opaque solid + soft ambient gradient).
-    pub solid: bool,
-    /// Drift speed multiplier (rad/s) when animated.
-    pub motion_speed: f32,
-    /// True when 24 fps background-only drift should run while focused and visible.
-    pub animate: bool,
-}
-
-pub trait LobbyApp {
-    fn clear_color(&self) -> [f32; 4];
-    fn bg_ambient(&self) -> BgAmbient;
-    fn ui(&mut self, ui: &mut egui::Ui);
-    fn on_close(&mut self, ctx: &egui::Context);
-    fn on_exit(&mut self);
-    fn on_focus_lost(&mut self);
-}
-
-pub struct Config {
-    pub title: &'static str,
-    pub inner_size: [f64; 2],
-    pub min_inner_size: [f64; 2],
-    pub hidden: bool,
-}
 
 enum UserEvent {
     RequestRepaint { when: Instant },
@@ -164,16 +128,8 @@ fn chrome_brush() -> HBRUSH {
 // shows the snap layouts over the maximize button. `WS_SYSMENU` stays off:
 // with it, DWM draws its own caption buttons under the translucent tint.
 
-/// The title bar's height, and each caption button's width, in points.
+/// Title bar height in points.
 pub const CAPTION_H: f32 = 36.0;
-pub const CAPTION_BTN_W: f32 = 46.0;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum CaptionBtn {
-    Min,
-    Max,
-    Close,
-}
 
 impl CaptionBtn {
     fn from_hit(hit: u32) -> Option<Self> {
@@ -1531,11 +1487,6 @@ impl Renderer {
 // ---------------------------------------------------------------------------
 
 const DXGI_STATUS_OCCLUDED: windows::core::HRESULT = windows::core::HRESULT(0x087A_0001);
-const BG_FRAME_INTERVAL: Duration = Duration::from_millis(42); // ~24 fps
-
-fn repaint_deadline(now: Instant, delay: Duration) -> Option<Instant> {
-    now.checked_add(delay)
-}
 
 #[derive(Debug, PartialEq, Eq)]
 enum BgFrame { Stop, Full, Cached }
@@ -1546,15 +1497,6 @@ fn next_bg_frame(active: bool, cached: bool) -> BgFrame {
 
 fn bg_tick_after_paint(painted: bool, active: bool, now: Instant) -> Option<Instant> {
     (painted && active).then(|| now + BG_FRAME_INTERVAL)
-}
-
-fn bg_step(last: &mut Option<Instant>, active: bool, now: Instant) -> f32 {
-    if !active {
-        *last = None;
-        return 0.0;
-    }
-    // Resume at the old phase and bound a stalled frame, not the animation's lifetime.
-    last.replace(now).map_or(0.0, |t| now.saturating_duration_since(t).as_secs_f32().min(0.1))
 }
 
 struct ActiveHost<A: LobbyApp> {
@@ -1655,9 +1597,7 @@ impl<A: LobbyApp> ActiveHost<A> {
                 return;
             }
         };
-        if let Some(contents) = contents.filter(|text| !text.is_empty()) {
-            self.egui_state.egui_input_mut().events.push(egui::Event::Paste(contents.replace("\r\n", "\n")));
-        }
+        super::queue_paste(&mut self.egui_state, contents);
     }
 
     fn paint(&mut self, event_loop: &ActiveEventLoop, in_resize: bool) {
@@ -1955,23 +1895,9 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, HWND) -> A> ApplicationHandler<UserE
                 let resp = host.egui_state.on_window_event(&host.window, &other);
                 if let WindowEvent::KeyboardInput { event: key, is_synthetic: false, .. } = &other
                     && key.state == ElementState::Pressed
+                    && super::paste_shortcut(key, host.egui_state.egui_input().modifiers)
                 {
-                    let modifiers = host.egui_state.egui_input().modifiers;
-                    let paste = match &key.logical_key {
-                        Key::Named(NamedKey::Paste) => true,
-                        Key::Named(NamedKey::Insert) => modifiers.shift && !modifiers.command && !modifiers.ctrl,
-                        logical => modifiers.command && match logical {
-                            Key::Character(text) => egui::Key::from_name(text).map_or(
-                                key.physical_key == PhysicalKey::Code(KeyCode::KeyV),
-                                |key| key == egui::Key::V,
-                            ),
-                            Key::Unidentified(_) | Key::Dead(_) => key.physical_key == PhysicalKey::Code(KeyCode::KeyV),
-                            _ => false,
-                        },
-                    };
-                    if paste {
-                        host.paste_text();
-                    }
+                    host.paste_text();
                 }
                 if resp.repaint {
                     host.schedule_repaint(Instant::now());
@@ -2049,7 +1975,7 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, HWND) -> A> ApplicationHandler<UserE
     }
 }
 
-pub fn run<A, F>(cfg: Config, init: F) -> Result<()>
+pub(super) fn run<A, F>(cfg: Config, init: F) -> Result<()>
 where
     A: LobbyApp,
     F: FnOnce(&egui::Context, HWND) -> A,

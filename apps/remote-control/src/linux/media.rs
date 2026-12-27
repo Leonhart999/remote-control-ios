@@ -12,7 +12,7 @@ use super::Frame;
 use crate::{
     codec::{self, Encoder},
     proto::{FrameHeader, Msg, Quality, Streaming},
-    video_tx::{OutputFence, Plan, SubmitOutcome, VideoTx},
+    video_tx::{OutputFence, Plan, SubmitOutcome, VideoTx, should_change},
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -50,22 +50,6 @@ impl Format {
             },
         }
     }
-}
-
-// Mirrors `pipeline_core::should_change` (`pipeline_core` is gated on `win_mac_desktop`):
-// dynamic encoders drop immediately on >20% cuts and debounce routine >10% adjustments
-// by 300 ms; expensive encoders (VA-API rebuild + keyframe) wait 2 s and require >25%.
-fn should_change(current: u32, wanted: u32, since_last: Duration, expensive: bool) -> bool {
-    let cur = u64::from(current.max(1));
-    let tgt = u64::from(wanted);
-    let diff = tgt.abs_diff(cur);
-    if !expensive {
-        if tgt * 100 < cur * 80 {
-            return true;
-        }
-        return since_last >= Duration::from_millis(300) && diff * 100 > cur * 10;
-    }
-    since_last >= Duration::from_secs(2) && diff * 100 > cur * 25
 }
 
 pub(super) struct Video {

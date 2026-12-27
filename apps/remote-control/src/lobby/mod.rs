@@ -22,12 +22,148 @@ pub(crate) use tray::{ViewerSocket, clear_hosting_indicator, set_hosting_indicat
 pub(crate) use tray::profile_id;
 mod ui;
 
-use std::path::PathBuf;
+use std::{path::PathBuf, time::{Duration, Instant}};
 
 use anyhow::Result;
 use clap::Args;
 
 use crate::net;
+
+/// Parameters for the ambient wash behind egui on all three native hosts.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct BgAmbient {
+    c1: [f32; 3],
+    c2: [f32; 3],
+    c3: [f32; 3],
+    base: [f32; 3],
+    base_alpha: f32,
+    glow_boost: f32,
+    angle_rad: f32,
+    vivid: f32,
+    /// `0` = Glow, `1` = Aurora, `2` = Beam.
+    style: u32,
+    /// Paint an opaque base instead of blending with the system backdrop.
+    solid: bool,
+    /// Drift speed multiplier (rad/s) when animated.
+    motion_speed: f32,
+    /// True when 24 fps background-only drift should run while focused and visible.
+    animate: bool,
+}
+
+trait LobbyApp {
+    fn clear_color(&self) -> [f32; 4];
+    fn bg_ambient(&self) -> BgAmbient;
+    fn ui(&mut self, ui: &mut egui::Ui);
+    fn on_close(&mut self, ctx: &egui::Context);
+    fn on_exit(&mut self);
+    fn on_focus_lost(&mut self);
+}
+
+struct Config {
+    title: &'static str,
+    inner_size: [f64; 2],
+    min_inner_size: [f64; 2],
+    hidden: bool,
+}
+
+const CAPTION_BTN_W: f32 = 46.0;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CaptionBtn {
+    Min,
+    Max,
+    Close,
+}
+
+const BG_FRAME_INTERVAL: Duration = Duration::from_millis(42); // ~24 fps
+
+#[cfg(win_mac_desktop)]
+fn repaint_deadline(now: Instant, delay: Duration) -> Option<Instant> {
+    now.checked_add(delay)
+}
+
+#[cfg(win_mac_desktop)]
+fn bg_step(last: &mut Option<Instant>, active: bool, now: Instant) -> f32 {
+    if !active {
+        *last = None;
+        return 0.0;
+    }
+    // Resume at the old phase and bound a stalled frame, not the animation's lifetime.
+    last.replace(now).map_or(0.0, |t| now.saturating_duration_since(t).as_secs_f32().min(0.1))
+}
+
+fn queue_paste(state: &mut egui_winit::State, contents: Option<String>) {
+    if let Some(contents) = contents.filter(|text| !text.is_empty()) {
+        state.egui_input_mut().events.push(egui::Event::Paste(contents.replace("\r\n", "\n")));
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn paste_shortcut(key: &egui_winit::winit::event::KeyEvent, modifiers: egui::Modifiers) -> bool {
+    use egui_winit::winit::keyboard::{Key, KeyCode, NamedKey, PhysicalKey};
+
+    let physical_v = key.physical_key == PhysicalKey::Code(KeyCode::KeyV);
+    match &key.logical_key {
+        Key::Named(NamedKey::Paste) => true,
+        #[cfg(windows)]
+        Key::Named(NamedKey::Insert) => modifiers.shift && !modifiers.command && !modifiers.ctrl,
+        Key::Character(text) if modifiers.command => egui::Key::from_name(text).map_or(physical_v, |k| k == egui::Key::V),
+        Key::Unidentified(_) | Key::Dead(_) => modifiers.command && physical_v,
+        _ => false,
+    }
+}
+
+#[cfg(unix)]
+mod hotkey_recording {
+    use std::cell::Cell;
+    use winit::{event::KeyEvent, keyboard::{KeyCode, ModifiersState, PhysicalKey}};
+
+    thread_local! {
+        pub(super) static RECORDING: Cell<bool> = const { Cell::new(false) };
+        static RECORDED: Cell<Option<(u8, u8)>> = const { Cell::new(None) };
+        pub(super) static CONSUMED: Cell<Option<PhysicalKey>> = const { Cell::new(None) };
+    }
+
+    pub(super) fn record_hotkey(active: bool) {
+        RECORDING.set(active);
+        RECORDED.set(None);
+    }
+
+    pub(super) fn recorded_hotkey() -> Option<(u8, u8)> {
+        RECORDED.take()
+    }
+
+    // Run ahead of egui, paste and window shortcuts. Consume the matching
+    // key release even after the UI has accepted the recorded combination.
+    pub(super) fn record_event(key: &KeyEvent, mods: ModifiersState, synthetic: bool) -> bool {
+        if CONSUMED.get() == Some(key.physical_key) {
+            if key.state.is_pressed() && key.repeat {
+                return true;
+            }
+            CONSUMED.set(None);
+            if !key.state.is_pressed() {
+                return true;
+            }
+        }
+        if !RECORDING.get() {
+            return false;
+        }
+        if !synthetic && key.state.is_pressed() && !key.repeat && RECORDED.get().is_none()
+            && !matches!(key.physical_key, PhysicalKey::Code(KeyCode::ControlLeft | KeyCode::ControlRight
+                | KeyCode::AltLeft | KeyCode::AltRight | KeyCode::SuperLeft | KeyCode::SuperRight
+                | KeyCode::ShiftLeft | KeyCode::ShiftRight | KeyCode::Fn | KeyCode::CapsLock))
+        {
+            // Zero goes through the shared unsupported-key error, never a silent alias.
+            let vk = super::host::recorded_vk(key.physical_key).unwrap_or(0);
+            let local = crate::keys::Mods {
+                ctrl: mods.control_key(), alt: mods.alt_key(), shift: mods.shift_key(), win: mods.super_key(),
+            };
+            RECORDED.set(Some((vk, local.bits())));
+            CONSUMED.set(Some(key.physical_key));
+        }
+        true
+    }
+}
 
 #[derive(Args, Default)]
 pub struct LobbyArgs {
@@ -94,6 +230,10 @@ fn leave_own_console(log: &std::path::Path) -> bool {
             let _ = FreeConsole();
         }
     }
+    redirect_lobby_log(log)
+}
+
+fn redirect_lobby_log(log: &std::path::Path) -> bool {
     if std::fs::metadata(log).is_ok_and(|m| m.len() > 4 << 20) {
         let _ = std::fs::rename(log, log.with_file_name("lobby.old.log"));
     }
@@ -120,17 +260,28 @@ fn detach_own_console() {
     }
 }
 
-/// One lobby per device key: a second one would talk to the same service as
-/// another window (each counts as the lobby reopened, see `node`), or go
-/// online with the same key. Started again, the lobby shows the running
-/// one's window (also when it is in the tray) instead. Returns false then.
+#[cfg(windows)]
+fn lobby_mutex_name(key: &std::path::Path) -> String {
+    format!(r"Local\remote-control-lobby-{}", crate::hotkeys::win::profile_hash(key))
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn lobby_mutex_is_scoped_to_the_profile_directory() {
+    let dir = std::env::temp_dir();
+    let first = lobby_mutex_name(&dir.join("device.key"));
+    assert_eq!(first, lobby_mutex_name(&dir.join("other.key")));
+    assert_ne!(first, lobby_mutex_name(&dir.join("other/device.key")));
+}
+
+/// One lobby per data directory, matching the tray and settings. Starting it
+/// again shows the existing window, including when it is hidden in the tray.
 ///
 /// If a previous lobby is still finishing shutdown (stopping the service after
 /// removing its tray icon), we wait for it to release the mutex and then start
 /// cleanly on the first click instead of exiting silently.
 #[cfg(windows)]
 fn first_lobby(key: &std::path::Path) -> bool {
-    use std::time::{Duration, Instant};
     use windows::{
         Win32::{
             Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError},
@@ -139,10 +290,7 @@ fn first_lobby(key: &std::path::Path) -> bool {
         },
         core::{HSTRING, w},
     };
-    let name = HSTRING::from(format!(
-        r"Local\remote-control-lobby-{}",
-        key.to_string_lossy().to_lowercase().replace('\\', "/")
-    ));
+    let name = HSTRING::from(lobby_mutex_name(key));
     let deadline = Instant::now() + Duration::from_secs(8);
     let mut left_console = false;
     unsafe {
@@ -155,7 +303,7 @@ fn first_lobby(key: &std::path::Path) -> bool {
                 return true;
             }
             let _ = CloseHandle(h);
-            // Another preview on this key: never reach for the real lobby's window.
+            // A preview must never reach for the real lobby's window.
             if backend::PREVIEW {
                 return false;
             }
@@ -182,17 +330,13 @@ fn first_lobby(key: &std::path::Path) -> bool {
     }
 }
 
-/// macOS: started from Finder (or the Dock, or at login) there is no terminal:
-/// log to `lobby.log`. From a terminal the output stays there.
+/// When started without a terminal, log to `lobby.log`.
 #[cfg(not(windows))]
 fn leave_own_console(log: &std::path::Path) -> bool {
     if unsafe { libc::isatty(libc::STDERR_FILENO) } == 1 {
         return false;
     }
-    if std::fs::metadata(log).is_ok_and(|m| m.len() > 4 << 20) {
-        let _ = std::fs::rename(log, log.with_file_name("lobby.old.log"));
-    }
-    crate::service::redirect_to(log).is_ok()
+    redirect_lobby_log(log)
 }
 
 #[cfg(unix)]
@@ -200,7 +344,7 @@ fn leave_own_console(log: &std::path::Path) -> bool {
 /// a second launch asks only that directory's tray to show its window unless
 /// started with `--hidden` (e.g. LaunchAgent bootstrap while already in tray).
 fn first_lobby(key: &std::path::Path, hidden: bool) -> Result<Option<std::fs::File>> {
-    use std::{fs::TryLockError, time::{Duration, Instant}};
+    use std::fs::TryLockError;
 
     let path = crate::store::data_dir(key).join("lobby.lock");
     let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(path)?;
@@ -239,7 +383,7 @@ fn lobby_lock_excludes_other_keys_only_in_the_same_directory() -> Result<()> {
     std::fs::create_dir_all(&other)?;
     assert!(first_lobby(&dir.join("missing/device.key"), false).is_err());
     let first = first_lobby(&dir.join("custom.key"), false)?.unwrap();
-    assert!(first_lobby(&dir.join("custom.key"), true)?.is_none());
+    assert!(first_lobby(&dir.join("other.key"), true)?.is_none());
     let second = first_lobby(&other.join("custom.key"), false)?.unwrap();
     let lock = std::fs::OpenOptions::new().write(true).open(dir.join("lobby.lock"))?;
     assert!(matches!(lock.try_lock(), Err(std::fs::TryLockError::WouldBlock)));

@@ -318,14 +318,7 @@ impl AudioSender {
             }
         } else if codec == CODEC_PCM24 {
             self.red_enc.reset();
-            let body_len = 8 + payload.len();
-            let mut wire = Vec::with_capacity(4 + body_len);
-            wire.extend_from_slice(&(body_len as u32).to_be_bytes());
-            wire.push(CODEC_PCM24);
-            wire.extend_from_slice(&seq.to_be_bytes());
-            wire.push(ch);
-            wire.extend_from_slice(&rate.to_be_bytes());
-            wire.extend_from_slice(payload);
+            let wire = super::pack_pcm24(seq, ch, rate, payload);
 
             if self.lossless_tx.as_ref().is_none_or(|tx| tx.is_closed()) {
                 let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(LOSSLESS_QUEUE_CAP);

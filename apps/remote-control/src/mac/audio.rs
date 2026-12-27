@@ -17,13 +17,11 @@ use std::{
 
 use anyhow::{Result, bail};
 use bytes::Bytes;
-use iroh::endpoint::RecvStream;
 use rc_audio::{
     AudioPlayout, DecodedFrame, PushEvent, gain_step_15ms, next_gain, parse_wire_packets,
     volume_gain,
 };
-use rc_stream::wire::T_AUDIO_PCM24;
-use tokio::sync::mpsc::{Receiver, Sender, error::TryRecvError};
+use tokio::sync::mpsc::{Receiver, error::TryRecvError};
 
 use super::codec::{
     CODEC_OPUS, CODEC_PCM24, DownmixResampler, Encoder, FRAME_SAMPLES, MAX_PACKET_BYTES,
@@ -31,8 +29,6 @@ use super::codec::{
 };
 use crate::{log, proto::HOST_VOL_UNCHANGED};
 
-/// Maximum lossless audio frame payload size accepted over the uni-stream (64 KB).
-const MAX_LOSSLESS_FRAME: usize = 65_536;
 /// Playback buffer kept in the output ring beyond the jitter target.
 const OUTPUT_HEADROOM_MS: u32 = 25;
 /// ScreenCaptureKit delivers system sound at this rate (`stream_config`).
@@ -810,34 +806,6 @@ impl CaptureLoop {
     }
 }
 
-/// Reads framed lossless PCM24 packets from a `STREAM_AUDIO` unidirectional QUIC stream
-/// and forwards them into the viewer's audio player channel.
-pub async fn recv_lossless_stream(mut r: RecvStream, tx: Sender<Bytes>) {
-    let mut len_buf = [0u8; 4];
-    loop {
-        if r.read_exact(&mut len_buf).await.is_err() {
-            break;
-        }
-        let len = u32::from_be_bytes(len_buf) as usize;
-        if !(8..=MAX_LOSSLESS_FRAME).contains(&len) {
-            let _ = r.stop(0u32.into());
-            break;
-        }
-        let mut body = vec![0u8; len];
-        if r.read_exact(&mut body).await.is_err() {
-            break;
-        }
-        if body[0] != CODEC_PCM24 {
-            continue;
-        }
-        body[0] = T_AUDIO_PCM24;
-        if !crate::uni_demux::offer_audio(&tx, Bytes::from(body)) {
-            let _ = r.stop(0u32.into());
-            break;
-        }
-    }
-}
-
 /// Config changes, reset and stop can wake a player even without any packets.
 pub(crate) struct PlaybackSignal {
     control: super::PlayerSignal,
@@ -1339,6 +1307,7 @@ impl Player {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rc_stream::wire::T_AUDIO_PCM24;
 
     #[test]
     fn callback_fill_floor_uses_device_duration() {

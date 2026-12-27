@@ -10,6 +10,7 @@ use std::{
 };
 
 use crate::{encode::EncOptions, log, proto::Quality};
+pub(crate) use crate::video_tx::should_change;
 
 #[derive(Clone, Copy)]
 pub struct PipeConfig {
@@ -626,23 +627,6 @@ pub(crate) fn log_refined(r: &(u32, usize, Instant), why: &str) {
             r.2.elapsed().as_secs_f64()
         );
     }
-}
-
-/// Whether to hand the encoder a new bitrate now. Dynamic encoders (`!expensive`)
-/// apply large drops (>20%) or jumps (>25%) immediately and debounce routine >10%
-/// adjustments by 300 ms. Encoders that rekey or rebuild on rate changes (`expensive`)
-/// wait at least 2 s and require a >25% change.
-pub(crate) fn should_change(current: u32, wanted: u32, since_last: Duration, expensive: bool) -> bool {
-    let cur = u64::from(current.max(1));
-    let tgt = u64::from(wanted);
-    let diff = tgt.abs_diff(cur);
-    if !expensive {
-        if tgt * 100 < cur * 80 || tgt * 4 > cur * 5 {
-            return true;
-        }
-        return since_last >= Duration::from_millis(300) && diff * 100 > cur * 10;
-    }
-    since_last >= Duration::from_secs(2) && diff * 100 > cur * 25
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

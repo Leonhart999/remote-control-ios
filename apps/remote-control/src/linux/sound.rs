@@ -72,13 +72,7 @@ pub async fn capture(
                         pcm.insert(s)
                     }
                 };
-                let mut wire = Vec::with_capacity(12 + payload.len());
-                wire.extend_from_slice(&(8 + payload.len() as u32).to_be_bytes());
-                wire.push(codec);
-                wire.extend_from_slice(&n.to_be_bytes());
-                wire.push(ch);
-                wire.extend_from_slice(&rate.to_be_bytes());
-                wire.extend_from_slice(&payload);
+                let wire = crate::audio::pack_pcm24(n, ch, rate, &payload);
                 if !permitted() { return Ok(()); }
                 stream.write_all(&wire).await?;
             } else {

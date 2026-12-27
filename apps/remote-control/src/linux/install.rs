@@ -42,10 +42,6 @@ pub fn stop_service_now() -> Result<()> {
     Ok(())
 }
 
-pub fn restart_service() -> Result<()> {
-    bail!("the background service is Windows only")
-}
-
 fn autostart_desktop() -> Option<PathBuf> {
     let base = std::env::var_os("XDG_CONFIG_HOME")
         .filter(|v| !v.is_empty())
@@ -77,10 +73,6 @@ pub fn set_autostart(exe: &Path, on: bool) -> Result<()> {
         exe.display()
     );
     std::fs::write(&path, body).with_context(|| format!("write {}", path.display()))
-}
-
-pub fn auto_start_enabled() -> bool {
-    autostart_desktop().is_some_and(|p| p.exists())
 }
 
 pub fn current_process_is_system() -> bool {

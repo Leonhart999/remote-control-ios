@@ -17,7 +17,7 @@ use std::{
     process::Child,
     sync::{
         Arc, LazyLock, Mutex, OnceLock,
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -43,13 +43,10 @@ use crate::{
     codec::{Picture, PixelFormat},
     cursor::CursorImage,
     hotkeys::{Action, Hotkeys},
-    keys::{self, KeyRouter, Mods, Route},
+    keys::{KeyRouter, Mods, Route},
     linux_keys, log,
     popout_link::Pipe,
-    proto::{
-        MAX_REMEMBERED_VDISPLAYS, MonitorDesc, Msg, VdisplayMemoryEntry, VdisplayMemoryEvent,
-        VdisplaySpec, WIN_WATCH_LIST, WIN_WATCH_OFF, WindowDesc,
-    },
+    proto::{MonitorDesc, Msg, WIN_WATCH_LIST, WIN_WATCH_OFF, WindowDesc},
     theme,
     toolbar::{self, ToolbarUi},
     view::{
@@ -112,7 +109,7 @@ enum WinCmd {
     ToggleFullscreen,
     ToggleGameMouse,
     SetGameMouse(bool),
-    RemoteGameMouseHint(bool),
+    RemoteGameMouseHint { stream: u32, want: bool },
     GameMouseReset,
     SyncLockKeys,
     Close,
@@ -138,15 +135,13 @@ static PRIVACY_ERR: Mutex<Option<String>> = Mutex::new(None);
 static PRIVACY_REQUEST: Mutex<Option<(bool, Instant)>> = Mutex::new(None);
 static MONITORS: Mutex<(usize, Vec<MonitorDesc>)> = Mutex::new((0, Vec::new()));
 static REMOTE_WINDOWS: Mutex<(u64, Vec<WindowDesc>)> = Mutex::new((0, Vec::new()));
-static VDISP_MEMORY: LazyLock<Mutex<VdisplayMemoryState>> = LazyLock::new(Mutex::default);
-static SESSION_MONITOR_DPI: LazyLock<Mutex<HashMap<String, u16>>> = LazyLock::new(Mutex::default);
-static PENDING_MONITOR_DPI: LazyLock<Mutex<HashMap<String, u16>>> = LazyLock::new(Mutex::default);
 
-#[derive(Default)]
-struct VdisplayMemoryState {
-    supported: bool,
-    owned: Vec<VdisplayMemoryEntry>,
-}
+pub use crate::view::actions::pick_monitor;
+pub(crate) use crate::quality::displays::{active_monitor_dpi, supports_dpi};
+pub use crate::quality::displays::{
+    on_vdisplay_memory, reset_session_monitor_dpi, reset_vdisplay_memory, set_monitor_dpi,
+    toggle_remember_monitor_dpi, toggle_remember_vdisplays, vdisplay_memory_supported,
+};
 
 // Detached pop-out window tracking
 static DETACHED_DISPLAY: OnceLock<String> = OnceLock::new();
@@ -310,7 +305,7 @@ pub fn clear_vdisplay_error() {
 pub fn set_no_display(on: bool) {
     if NO_DISPLAY.swap(on, Ordering::SeqCst) != on {
         if on {
-            game_mouse::release();
+            game_mouse::reset_display();
         }
         crate::toolbar::refresh();
     }
@@ -552,41 +547,24 @@ pub fn request_remote_windows(on: bool) {
 
 pub fn select_monitor_index(index: usize) {
     let (current, list) = monitors_list();
-    if index == current || index > u8::MAX as usize || list.get(index).is_none() {
+    let Some(target) = list.get(index) else { return };
+    if index == current || index > u8::MAX as usize {
         return;
     }
-    let _ = try_send_ctrl(Msg::SelectMonitor { index: index as u8 });
+    crate::quality::displays::request_monitor(index as u8, &target.id);
 }
 
 pub fn set_monitors(current: usize, list: &[MonitorDesc]) {
-    *MONITORS.lock().unwrap() = (current, list.to_vec());
-    let mut pending = PENDING_MONITOR_DPI.lock().unwrap();
-    for m in list {
-        if pending.get(&m.id) == Some(&m.dpi_percent) {
-            pending.remove(&m.id);
-            remember_confirmed_dpi(&m.id, m.dpi_percent);
-        }
-    }
-    drop(pending);
+    let mut previous = MONITORS.lock().unwrap();
+    let roster_changed = previous.1 != list;
+    *previous = (current, list.to_vec());
+    drop(previous);
+    crate::quality::current().observe_monitors(current, list, detached(), roster_changed);
     cursor_changed();
     if !list.is_empty() {
         set_no_display(false);
     }
     crate::toolbar::refresh();
-}
-
-pub fn pick_monitor(key: keys::MonitorKey) {
-    let (current, count) = {
-        let g = MONITORS.lock().unwrap();
-        (g.0, g.1.len())
-    };
-    let index = match key {
-        keys::MonitorKey::Pick(i) => i as usize,
-        keys::MonitorKey::Prev => crate::monitors::cycle(current, count, -1),
-        keys::MonitorKey::Next => crate::monitors::cycle(current, count, 1),
-    };
-    log!("asking for display {} of {count} ({key:?})", index + 1);
-    select_monitor_index(index);
 }
 
 pub fn set_stream(size: (u32, u32)) {
@@ -684,233 +662,6 @@ pub(crate) fn init_state(state: Arc<WindowState>) -> Result<()> {
 
 pub fn is_closed() -> bool {
     STATE.get().is_some_and(|s| s.closed.load(Ordering::Acquire))
-}
-
-pub fn reset_session_monitor_dpi() {
-    PENDING_MONITOR_DPI.lock().unwrap().clear();
-    SESSION_MONITOR_DPI.lock().unwrap().clear();
-}
-
-pub(crate) fn active_monitor_dpi(monitor_id: &str, pref: &crate::quality::VdisplayPref) -> u16 {
-    if let Some(&dpi) = SESSION_MONITOR_DPI.lock().unwrap().get(monitor_id) {
-        return dpi;
-    }
-    if pref.remember_monitor_dpi {
-        pref.monitor_dpi.get(monitor_id).copied().unwrap_or(0)
-    } else {
-        0
-    }
-}
-
-fn apply_set_monitor_dpi(
-    sess: &mut HashMap<String, u16>,
-    pref: &mut crate::quality::VdisplayPref,
-    monitor_id: &str,
-    dpi_percent: u16,
-) {
-    if dpi_percent == 0 {
-        sess.remove(monitor_id);
-        pref.monitor_dpi.remove(monitor_id);
-    } else {
-        sess.insert(monitor_id.to_string(), dpi_percent);
-        if pref.remember_monitor_dpi {
-            pref.monitor_dpi.insert(monitor_id.to_string(), dpi_percent);
-        }
-    }
-}
-
-fn apply_toggle_remember_monitor_dpi(
-    sess: &mut HashMap<String, u16>,
-    pref: &mut crate::quality::VdisplayPref,
-    next_on: bool,
-) {
-    pref.remember_monitor_dpi = next_on;
-    if next_on {
-        for (id, &dpi) in sess.iter() {
-            if dpi != 0 {
-                pref.monitor_dpi.insert(id.clone(), dpi);
-            }
-        }
-    } else {
-        for (id, &dpi) in &pref.monitor_dpi {
-            if dpi != 0 {
-                sess.entry(id.clone()).or_insert(dpi);
-            }
-        }
-        pref.monitor_dpi.clear();
-    }
-}
-
-pub fn toggle_remember_monitor_dpi() -> bool {
-    let Some(dev) = crate::quality::current_device_id() else {
-        return false;
-    };
-    let mut next_on = false;
-    let mut sess = SESSION_MONITOR_DPI.lock().unwrap();
-    crate::quality::save_vdisp_pref(&dev, |p| {
-        next_on = !p.remember_monitor_dpi;
-        apply_toggle_remember_monitor_dpi(&mut sess, p, next_on);
-    });
-    drop(sess);
-    crate::toolbar::refresh();
-    next_on
-}
-
-pub fn set_monitor_dpi(monitor_id: String, dpi_percent: u16) {
-    if !input() {
-        return;
-    }
-    let (current, mirrored) = {
-        let (idx, list) = &*MONITORS.lock().unwrap();
-        let Some(m) = list.get(*idx).filter(|m| m.id == monitor_id) else {
-            return;
-        };
-        if dpi_percent != 0 && !supports_dpi(m, dpi_percent) {
-            return;
-        }
-        (m.dpi_percent, m.dpi_min_percent == 0)
-    };
-    let mut pending = PENDING_MONITOR_DPI.lock().unwrap();
-    pending.remove(&monitor_id);
-    if dpi_percent == 0 || dpi_percent == current {
-        remember_confirmed_dpi(&monitor_id, dpi_percent);
-    } else {
-        pending.insert(monitor_id.clone(), dpi_percent);
-    }
-    if !mirrored && !try_send_ctrl(Msg::SetMonitorDpi { monitor_id: monitor_id.clone(), dpi_percent }) {
-        pending.remove(&monitor_id);
-    }
-}
-
-fn remember_confirmed_dpi(id: &str, dpi: u16) {
-    let Some(dev) = crate::quality::current_device_id() else {
-        return;
-    };
-    let mut sess = SESSION_MONITOR_DPI.lock().unwrap();
-    crate::quality::save_vdisp_pref(&dev, |p| apply_set_monitor_dpi(&mut sess, p, id, dpi));
-}
-
-pub(crate) fn supports_dpi(m: &MonitorDesc, dpi: u16) -> bool {
-    m.dpi_min_percent != 0
-        && (m.dpi_min_percent..=m.dpi_max_percent).contains(&dpi)
-        && crate::proto::DPI_SCALE_STEPS.contains(&dpi)
-}
-
-pub fn vdisplay_memory_supported() -> bool {
-    VDISP_MEMORY.lock().unwrap().supported
-}
-
-fn apply_vdisplay_memory_event(
-    owned: &mut Vec<VdisplayMemoryEntry>,
-    remembered: &mut Vec<VdisplaySpec>,
-    remember_on: bool,
-    event: VdisplayMemoryEvent,
-) -> bool {
-    match event {
-        VdisplayMemoryEvent::Snapshot(entries) => {
-            for entry in entries {
-                if let Some(existing) = owned.iter_mut().find(|e| e.id.eq_ignore_ascii_case(&entry.id)) {
-                    *existing = entry;
-                } else {
-                    owned.push(entry);
-                }
-            }
-            false
-        }
-        VdisplayMemoryEvent::Created { id, spec } => {
-            if let Some(existing) = owned.iter_mut().find(|e| e.id.eq_ignore_ascii_case(&id)) {
-                existing.spec = spec;
-                return false;
-            }
-            let before = remembered.len();
-            let mut saved_index = None;
-            if remember_on {
-                saved_index = remembered
-                    .iter()
-                    .enumerate()
-                    .filter(|(i, s)| {
-                        (s.width, s.height, s.hz) == (spec.width, spec.height, spec.hz)
-                            && !owned.iter().any(|e| e.saved_index == Some(*i as u8))
-                    })
-                    .min_by_key(|(_, s)| s.dpi_percent != spec.dpi_percent)
-                    .map(|(i, _)| i as u8);
-                if saved_index.is_none() && before < MAX_REMEMBERED_VDISPLAYS {
-                    saved_index = Some(before as u8);
-                    remembered.push(spec);
-                }
-            }
-            owned.push(VdisplayMemoryEntry { id, spec, saved_index });
-            remembered.len() != before
-        }
-        VdisplayMemoryEvent::Closed { id } => {
-            let Some(pos) = owned.iter().position(|e| e.id.eq_ignore_ascii_case(&id)) else {
-                return false;
-            };
-            let removed = owned.remove(pos);
-            if !remember_on {
-                return false;
-            }
-            let Some(rm_idx) = removed.saved_index.map(usize::from).filter(|&i| i < remembered.len()) else {
-                return false;
-            };
-            remembered.remove(rm_idx);
-            for e in owned.iter_mut() {
-                if let Some(si) = &mut e.saved_index
-                    && usize::from(*si) > rm_idx
-                {
-                    *si -= 1;
-                }
-            }
-            true
-        }
-    }
-}
-
-fn apply_toggle_remember_vdisplays(
-    owned: &mut [VdisplayMemoryEntry],
-    remembered: &mut Vec<VdisplaySpec>,
-    next_on: bool,
-) {
-    if next_on {
-        *remembered = owned.iter().take(MAX_REMEMBERED_VDISPLAYS).map(|e| e.spec).collect();
-        for (i, e) in owned.iter_mut().enumerate() {
-            e.saved_index = (i < MAX_REMEMBERED_VDISPLAYS).then_some(i as u8);
-        }
-    }
-}
-
-pub fn on_vdisplay_memory(event: VdisplayMemoryEvent) {
-    let mut g = VDISP_MEMORY.lock().unwrap();
-    if matches!(event, VdisplayMemoryEvent::Snapshot(_)) {
-        g.supported = true;
-    }
-    let remember_on = crate::quality::remember_vdisplays();
-    let mut remembered = crate::quality::remembered_vdisplays();
-    if apply_vdisplay_memory_event(&mut g.owned, &mut remembered, remember_on, event) {
-        crate::quality::set_remembered_vdisplays(remembered);
-    }
-    drop(g);
-    crate::toolbar::refresh();
-}
-
-pub fn reset_vdisplay_memory() {
-    let mut g = VDISP_MEMORY.lock().unwrap();
-    g.supported = false;
-    g.owned.clear();
-}
-
-pub fn toggle_remember_vdisplays() -> bool {
-    let mut g = VDISP_MEMORY.lock().unwrap();
-    let next_on = !crate::quality::remember_vdisplays();
-    if next_on && !g.supported {
-        return false;
-    }
-    let mut remembered = Vec::new();
-    apply_toggle_remember_vdisplays(&mut g.owned, &mut remembered, next_on);
-    crate::quality::set_remember_vdisplays(next_on, next_on.then_some(remembered));
-    drop(g);
-    crate::toolbar::refresh();
-    next_on
 }
 
 pub fn enable_lock_keys(enabled: bool) {
@@ -1137,83 +888,12 @@ pub fn close_all_detached(timeout: Duration) {
 pub(crate) mod game_mouse {
     use super::*;
 
+    use crate::view::game_mouse::Hint;
+    pub(super) use crate::view::game_mouse::{AutoAction, AutoState};
+
     static ACTIVE: AtomicBool = AtomicBool::new(false);
     static CONNECTED: AtomicBool = AtomicBool::new(false);
-    static HINT_STREAM: AtomicU32 = AtomicU32::new(1);
-
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-    pub(super) enum AutoAction {
-        #[default]
-        None,
-        StartAuto,
-        Stop,
-    }
-
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-    pub(super) struct AutoState {
-        pub(super) remote_want: bool,
-        pub(super) auto_suppressed: bool,
-        pub(super) manual: bool,
-        pub(super) rearm_on_click: bool,
-    }
-
-    impl AutoState {
-        pub(super) fn on_remote(&mut self, want: bool, is_active: bool) -> AutoAction {
-            if want {
-                self.remote_want = true;
-                if self.should_sync_auto(is_active) {
-                    AutoAction::StartAuto
-                } else {
-                    AutoAction::None
-                }
-            } else {
-                self.remote_want = false;
-                self.auto_suppressed = false;
-                if is_active && !self.manual {
-                    AutoAction::Stop
-                } else {
-                    AutoAction::None
-                }
-            }
-        }
-
-        pub(super) fn on_manual_start(&mut self, is_active: bool) {
-            self.rearm_on_click = false;
-            self.auto_suppressed = false;
-            if is_active {
-                self.manual = true;
-            }
-        }
-
-        pub(super) fn on_manual_release(&mut self, release_input: bool, is_active: bool) {
-            self.rearm_on_click =
-                release_input && (is_active || self.remote_want || self.rearm_on_click);
-            if self.remote_want {
-                self.auto_suppressed = true;
-            }
-        }
-
-        pub(super) fn take_rearm(&mut self) -> bool {
-            if !self.rearm_on_click {
-                return false;
-            }
-            self.rearm_on_click = false;
-            self.auto_suppressed = false;
-            true
-        }
-
-        pub(super) fn on_stop(&mut self) {
-            self.manual = false;
-        }
-
-        pub(super) fn on_reset(&mut self) {
-            *self = Self::default();
-        }
-
-        pub(super) fn should_sync_auto(&self, is_active: bool) -> bool {
-            self.remote_want && !self.auto_suppressed && !self.rearm_on_click && !is_active
-        }
-    }
+    pub(super) static HINT: Mutex<Hint> = Mutex::new(Hint::EMPTY);
 
     pub(crate) fn active() -> bool {
         ACTIVE.load(Ordering::Acquire)
@@ -1249,20 +929,38 @@ pub(crate) mod game_mouse {
 
     pub(crate) fn connected(on: bool) {
         CONNECTED.store(on, Ordering::Release);
-        if !on {
-            send_cmd(WinCmd::GameMouseReset);
+        if on {
+            replay_hint();
+        } else {
+            begin_hint_stream();
         }
     }
 
     pub(crate) fn begin_hint_stream() -> u32 {
-        HINT_STREAM.fetch_add(1, Ordering::AcqRel) + 1
+        let mut hint = HINT.lock().unwrap();
+        let stream = hint.next();
+        send_cmd(WinCmd::GameMouseReset);
+        stream
+    }
+
+    pub(super) fn reset_display() {
+        let mut hint = HINT.lock().unwrap();
+        hint.clear();
+        send_cmd(WinCmd::GameMouseReset);
     }
 
     pub(crate) fn remote_hint(stream: u32, want: bool) {
-        if stream != HINT_STREAM.load(Ordering::Acquire) || !CONNECTED.load(Ordering::Acquire) {
-            return;
+        let mut hint = HINT.lock().unwrap();
+        if hint.update(stream, want) && is_connected() {
+            send_cmd(WinCmd::RemoteGameMouseHint { stream, want });
         }
-        send_cmd(WinCmd::RemoteGameMouseHint(want));
+    }
+
+    pub(super) fn replay_hint() {
+        let hint = HINT.lock().unwrap();
+        if hint.want && is_connected() {
+            send_cmd(WinCmd::RemoteGameMouseHint { stream: hint.stream, want: true });
+        }
     }
 }
 
@@ -2451,6 +2149,9 @@ impl ActiveViewer {
     }
 
     fn start_game_mouse(&mut self, manual: bool) -> bool {
+        if manual {
+            game_mouse::HINT.lock().unwrap().suppressed = false;
+        }
         if self.game_mouse {
             if manual {
                 self.game_auto.on_manual_start(true);
@@ -2476,11 +2177,7 @@ impl ActiveViewer {
         self.game_mouse = true;
         self.rel_rem = (0.0, 0.0);
         self.esc_down_at = None;
-        self.game_auto.manual = manual;
-        if manual {
-            self.game_auto.auto_suppressed = false;
-            self.game_auto.rearm_on_click = false;
-        }
+        self.game_auto.captured(manual);
         game_mouse::set_active_flag(true);
         set_host_cursor(None);
         self.sync_os_cursor();
@@ -2503,12 +2200,13 @@ impl ActiveViewer {
     }
 
     fn manual_release_game_mouse(&mut self, release_input: bool) {
-        let was_active = self.game_mouse;
-        self.game_auto.on_manual_release(release_input, was_active);
+        self.game_auto.release_with_hint(&mut game_mouse::HINT.lock().unwrap(), release_input, self.game_mouse);
         self.stop_game_mouse();
     }
 
-    fn on_remote_game_mouse_hint(&mut self, want: bool) {
+    fn on_remote_game_mouse_hint(&mut self, stream: u32, want: bool) {
+        let Some(suppressed) = game_mouse::HINT.lock().unwrap().current(stream, want) else { return };
+        self.game_auto.auto_suppressed = suppressed;
         match self.game_auto.on_remote(want, self.game_mouse) {
             game_mouse::AutoAction::StartAuto => {
                 self.start_game_mouse(false);
@@ -2521,7 +2219,7 @@ impl ActiveViewer {
     }
 
     fn sync_auto_game_mouse(&mut self) {
-        if self.game_auto.should_sync_auto(self.game_mouse) {
+        if self.game_auto.should_sync_auto(self.game_mouse) && game_mouse::HINT.lock().unwrap().allows_capture() {
             self.start_game_mouse(false);
         }
     }
@@ -2546,8 +2244,11 @@ impl ActiveViewer {
         if input() {
             CAPTURED.store(true, Ordering::Release);
             self.sync_os_cursor();
-            if self.game_auto.take_rearm() || self.game_auto.should_sync_auto(self.game_mouse) {
+            if self.game_auto.take_rearm() {
+                game_mouse::HINT.lock().unwrap().suppressed = false;
                 self.start_game_mouse(false);
+            } else {
+                self.sync_auto_game_mouse();
             }
             self.sync_lock_keys();
             self.window.request_redraw();
@@ -2589,6 +2290,7 @@ impl ActiveViewer {
     }
 
     fn draw(&mut self, el: &ActiveEventLoop, frame: wgpu::SurfaceTexture, suboptimal: bool) {
+        let waiting_for_picture = self.gpu.video.frame_epoch.is_none();
         let uploaded_ack = frame_slot().take_latest().and_then(|vf| {
             self.gpu.video.upload_picture(&self.gpu.device, &self.gpu.queue, &vf.pic, vf.epoch)
                 .then_some((vf.frame, vf.complete_at, vf.host_us))
@@ -2667,6 +2369,9 @@ impl ActiveViewer {
                 });
             }
         });
+        if waiting_for_picture && self.gpu.video.frame_epoch.is_some() {
+            self.sync_auto_game_mouse();
+        }
         if suboptimal {
             self.gpu.surface.configure(&self.gpu.device, &self.gpu.config);
         }
@@ -2907,6 +2612,7 @@ impl ApplicationHandler<WinCmd> for ViewerApp {
             Ok(v) => {
                 v.window.request_redraw();
                 self.active = Some(v);
+                game_mouse::replay_hint();
             }
             Err(e) => {
                 self.error = Some(e);
@@ -2948,7 +2654,7 @@ impl ApplicationHandler<WinCmd> for ViewerApp {
             WinCmd::SetGameMouse(false) => {
                 v.manual_release_game_mouse(false);
             }
-            WinCmd::RemoteGameMouseHint(want) => v.on_remote_game_mouse_hint(want),
+            WinCmd::RemoteGameMouseHint { stream, want } => v.on_remote_game_mouse_hint(stream, want),
             WinCmd::GameMouseReset => {
                 v.game_auto.on_reset();
                 v.stop_game_mouse();
@@ -3434,54 +3140,6 @@ mod tests {
         assert_eq!(pick_present_mode(&[Fifo, Mailbox], true), Mailbox);
         assert_eq!(pick_present_mode(&[Fifo], true), Fifo);
         assert_eq!(pick_present_mode(&[Fifo, Mailbox], false), Fifo);
-    }
-
-    #[test]
-    fn vdisplay_memory_and_monitor_dpi_state_transitions() {
-        let spec_a = VdisplaySpec { width: 1920, height: 1080, hz: 60, dpi_percent: 100 };
-        let spec_b = VdisplaySpec { width: 2560, height: 1440, hz: 120, dpi_percent: 150 };
-        let mut owned = Vec::new();
-        let mut remembered = Vec::new();
-        assert!(apply_vdisplay_memory_event(
-            &mut owned,
-            &mut remembered,
-            true,
-            VdisplayMemoryEvent::Created { id: "v1".into(), spec: spec_a },
-        ));
-        assert!(apply_vdisplay_memory_event(
-            &mut owned,
-            &mut remembered,
-            true,
-            VdisplayMemoryEvent::Created { id: "v2".into(), spec: spec_b },
-        ));
-        assert_eq!(remembered, vec![spec_a, spec_b]);
-        assert!(apply_vdisplay_memory_event(
-            &mut owned,
-            &mut remembered,
-            true,
-            VdisplayMemoryEvent::Closed { id: "v1".into() },
-        ));
-        assert_eq!(remembered, vec![spec_b]);
-        assert_eq!(owned[0].saved_index, Some(0));
-
-        let mut toggled = Vec::new();
-        apply_toggle_remember_vdisplays(&mut owned, &mut toggled, true);
-        assert_eq!(toggled, vec![spec_b]);
-
-        let mut sess = HashMap::new();
-        let mut pref = crate::quality::VdisplayPref::default();
-        apply_set_monitor_dpi(&mut sess, &mut pref, "m1", 150);
-        assert_eq!(sess.get("m1"), Some(&150));
-        assert!(pref.monitor_dpi.is_empty());
-        apply_toggle_remember_monitor_dpi(&mut sess, &mut pref, true);
-        assert!(pref.remember_monitor_dpi);
-        assert_eq!(pref.monitor_dpi.get("m1"), Some(&150));
-        apply_toggle_remember_monitor_dpi(&mut sess, &mut pref, false);
-        assert!(!pref.remember_monitor_dpi);
-        assert!(pref.monitor_dpi.is_empty());
-        assert_eq!(sess.get("m1"), Some(&150));
-        apply_set_monitor_dpi(&mut sess, &mut pref, "m1", 0);
-        assert!(!sess.contains_key("m1"));
     }
 
     #[test]

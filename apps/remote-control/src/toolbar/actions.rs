@@ -28,9 +28,10 @@ use crate::{
     audio, gdi,
     i18n::tr,
     log,
-    proto::{Msg, VDISP_KIND_AUTO, VDISP_KIND_PERSISTENT},
+    proto::{Msg, VDISP_KIND_PERSISTENT},
     quality, theme,
     vdisplay::{DEFAULT_HEIGHT, DEFAULT_HZ, DEFAULT_WIDTH},
+    view::actions as viewer_actions,
     window,
 };
 
@@ -292,9 +293,7 @@ pub fn on_key(vk: u32) {
             }
             0x0D => {
                 // VK_RETURN
-                if validate_mon_draft(s).is_none() {
-                    submit_mon_create(s);
-                }
+                submit_mon_create(s);
                 true
             }
             0x1B => {
@@ -668,35 +667,8 @@ pub fn caption_mouse(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRE
 }
 
 fn submit_mon_create(st: &mut State) {
-    if validate_mon_draft(st).is_some() {
-        return;
-    }
-    let follow = quality::current().follow_vdisplay_spec();
-    let follow_controller = st.mon_preset == MonPreset::Follow;
-    let is_no_display = window::no_display();
-    let has_fallback = is_no_display
-        || window::monitors_list().1.iter().any(|m| {
-            m.is_virtual
-                && m.kind != VDISP_KIND_PERSISTENT
-                && (m.kind == VDISP_KIND_AUTO || m.protected)
-        });
-    let (w, h, hz) = if follow_controller {
-        (follow.width, follow.height, follow.hz)
-    } else {
-        let Ok(pw) = st.mon_w_buf.trim().parse::<u16>() else { return };
-        let Ok(ph) = st.mon_h_buf.trim().parse::<u16>() else { return };
-        let Ok(phz) = st.mon_hz_buf.trim().parse::<u16>() else { return };
-        (pw & !1, ph & !1, phz)
-    };
-    window::clear_vdisplay_error();
-    if !window::try_send_ctrl(Msg::VirtualDisplayCreate {
-        width: w,
-        height: h,
-        hz,
-        dpi_percent: follow.dpi_percent,
-        auto: is_no_display,
-    }) {
-        window::set_vdisplay_error(tr("连接已断开，未发送创建请求", "Disconnected; display creation was not sent").into());
+    let Ok(custom) = validate_mon_draft(st) else { return };
+    if !viewer_actions::create_vdisplay(custom) {
         return;
     }
     st.mon_field = None;
@@ -704,19 +676,6 @@ fn submit_mon_create(st: &mut State) {
     st.mon_view = MonView::List;
     st.no_disp_create_open = false;
     window::request_remote_windows(false);
-    if let Some(dev) = quality::current_device_id() {
-        quality::save_vdisp_pref(&dev, |p| {
-            p.auto_mode = follow_controller;
-            if has_fallback {
-                p.has_auto = true;
-            }
-            if !follow_controller {
-                p.custom_w = w;
-                p.custom_h = h;
-                p.custom_hz = hz;
-            }
-        });
-    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -805,13 +764,7 @@ pub(super) fn run_mon_action(st: &mut State, action: MonAction) -> MonEffect {
         MonAction::CreateSubmit => {
             submit_mon_create(st);
         }
-        MonAction::InstallDriver => {
-            if quality::host_mac() {
-                return MonEffect::Refresh;
-            }
-            window::clear_vdisplay_error();
-            window::send_ctrl(Msg::VirtualDisplayDriverInstall);
-        }
+        MonAction::InstallDriver => viewer_actions::install_vdisplay_driver(),
         MonAction::DismissErr => {
             window::clear_vdisplay_error();
             window::clear_privacy_error();
@@ -861,20 +814,17 @@ pub(super) fn run_mon_action(st: &mut State, action: MonAction) -> MonEffect {
             st.mon_pressed = None;
         }
         MonAction::ToggleClipboardSync => {
-            let enabled = !quality::clipboard_sync();
-            if !window::input() || window::detached() || !quality::set_clipboard_sync(enabled) {
+            if viewer_actions::toggle_clipboard_sync().is_none() {
                 return MonEffect::Unchanged;
             }
-            window::send_ctrl(Msg::SetClipboardSync { enabled });
         }
         MonAction::ToggleInvertScroll | MonAction::ToggleSwapCtrlCmd => {
-            let quality = crate::quality::current();
-            let saved = window::input() && if action == MonAction::ToggleInvertScroll {
-                quality.set_invert_scroll(!quality.invert_scroll())
+            let saved = if action == MonAction::ToggleInvertScroll {
+                viewer_actions::toggle_invert_scroll()
             } else {
-                quality.show_swap_ctrl_cmd() && quality.set_swap_ctrl_cmd(!quality.effective_swap_ctrl_cmd())
+                viewer_actions::toggle_swap_ctrl_cmd()
             };
-            if !saved { return MonEffect::Unchanged; }
+            if saved.is_none() { return MonEffect::Unchanged; }
         }
         MonAction::MoreGameMouse => {
             st.more_menu = false;
@@ -1409,52 +1359,15 @@ fn run_cascade_action(st: &mut State, action: CascadeAction) -> MonEffect {
             eff
         }
         CascadeAction::SendPcShortcut(i) => {
-            if let Some(sc) = PC_SHORTCUTS.get(i) {
+            if let Some(sc) = crate::viewer_menu::PC_SHORTCUTS.get(i) {
                 dismiss_popup_state(st);
                 window::send_chord(sc.scans);
             }
             MonEffect::Refresh
         }
         CascadeAction::CreateVdisplayPreset { width, height, hz, follow } => {
-            if !window::input() {
-                return MonEffect::Refresh;
-            }
-            let (w, h, r, dpi) = if follow {
-                let s = quality::follow_vdisplay_spec();
-                (s.width, s.height, s.hz, s.dpi_percent)
-            } else {
-                (width, height, hz, 0)
-            };
-            if crate::vdisplay::validate_spec(w, h, r).is_err() {
-                return MonEffect::Refresh;
-            }
-            let auto = window::no_display();
-            window::clear_vdisplay_error();
-            if window::try_send_ctrl(Msg::VirtualDisplayCreate {
-                width: w,
-                height: h,
-                hz: r,
-                dpi_percent: dpi,
-                auto,
-            }) {
-                if let Some(dev) = quality::current_device_id() {
-                    quality::save_vdisp_pref(&dev, |p| {
-                        p.auto_mode = follow;
-                        if auto {
-                            p.has_auto = true;
-                        }
-                        if !follow {
-                            p.custom_w = w;
-                            p.custom_h = h;
-                            p.custom_hz = r;
-                        }
-                    });
-                }
+            if viewer_actions::create_vdisplay((!follow).then_some((width, height, hz))) {
                 dismiss_popup_state(st);
-            } else {
-                window::set_vdisplay_error(
-                    tr("未发送创建请求：连接已断开", "Disconnected; display creation was not sent").into(),
-                );
             }
             MonEffect::Refresh
         }

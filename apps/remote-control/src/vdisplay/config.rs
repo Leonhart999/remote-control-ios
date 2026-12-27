@@ -1,21 +1,12 @@
 use std::{path::{Path, PathBuf}, time::{Duration, Instant}};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use sha2::{Digest, Sha256};
 use windows::{Win32::Foundation::LUID, core::GUID};
 
 use crate::store;
+pub use crate::vdisplay_spec::*;
 
-pub const MAX_VIRTUAL_DISPLAYS: usize = 4;
-pub const MIN_LONG_SIDE: u16 = 1280;
-pub const MAX_LONG_SIDE: u16 = 3840;
-pub const MIN_SHORT_SIDE: u16 = 720;
-pub const MAX_SHORT_SIDE: u16 = 2160;
-pub const MIN_HZ: u16 = 60;
-pub const MAX_HZ: u16 = 240;
-pub const DEFAULT_WIDTH: u16 = 1920;
-pub const DEFAULT_HEIGHT: u16 = 1080;
-pub const DEFAULT_HZ: u16 = 60;
 pub const TEMP_GRACE_DURATION: Duration = Duration::from_secs(120);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -188,15 +179,6 @@ impl PersistentConfig {
         *self = next;
         Ok(Some(removed))
     }
-}
-
-pub fn validate_spec(width: u16, height: u16, hz: u16) -> Result<(u16, u16, u16)> {
-    let (long, short) = (width.max(height), width.min(height));
-    if !(MIN_LONG_SIDE..=MAX_LONG_SIDE).contains(&long) || !(MIN_SHORT_SIDE..=MAX_SHORT_SIDE).contains(&short) {
-        bail!("{width}×{height} 不支持：长边要 {MIN_LONG_SIDE}–{MAX_LONG_SIDE}，短边要 {MIN_SHORT_SIDE}–{MAX_SHORT_SIDE}（横竖都行）");
-    }
-    if !(MIN_HZ..=MAX_HZ).contains(&hz) { bail!("刷新率范围：{MIN_HZ} 到 {MAX_HZ} Hz"); }
-    Ok((width & !1, height & !1, hz))
 }
 
 pub fn derive_persistent_guid(host_id: &str, slot: u8) -> GUID { derive_guid(b"rc-vdisplay-persistent-v1", host_id.as_bytes(), slot) }

@@ -20,7 +20,7 @@ use winit::{
     dpi::LogicalSize,
     event::{DeviceEvent, DeviceId, ElementState, MouseButton, WindowEvent},
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy, OwnedDisplayHandle},
-    keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey},
+    keyboard::{ModifiersState, PhysicalKey},
     platform::wayland::WindowAttributesExtWayland,
     window::{Icon, Window, WindowId},
 };
@@ -30,114 +30,19 @@ pub(super) mod compositor_blur;
 #[path = "wallpaper_mica.rs"]
 pub(super) mod wallpaper_mica;
 
-use super::tray;
+use super::{BG_FRAME_INTERVAL, BgAmbient, Config, LobbyApp, tray};
+use super::hotkey_recording::{CONSUMED, record_event};
+pub(super) use super::{CAPTION_BTN_W, CaptionBtn, hotkey_recording::{record_hotkey, recorded_hotkey}};
 use crate::winit_util::{init_wgpu, keycode_to_vk, resize_cursor, resize_edge, winit_theme};
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct BgAmbient {
-    pub c1: [f32; 3],
-    pub c2: [f32; 3],
-    pub c3: [f32; 3],
-    pub base: [f32; 3],
-    pub base_alpha: f32,
-    pub glow_boost: f32,
-    pub angle_rad: f32,
-    pub vivid: f32,
-    pub style: u32,
-    pub solid: bool,
-    pub motion_speed: f32,
-    pub animate: bool,
-}
-
-pub trait LobbyApp {
-    fn clear_color(&self) -> [f32; 4];
-    fn bg_ambient(&self) -> BgAmbient;
-    fn ui(&mut self, ui: &mut egui::Ui);
-    fn on_close(&mut self, ctx: &egui::Context);
-    fn on_exit(&mut self);
-    fn on_focus_lost(&mut self);
-}
-
-thread_local! {
-    static RECORDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static RECORDED: std::cell::Cell<Option<(u8, u8)>> = const { std::cell::Cell::new(None) };
-    static CONSUMED: std::cell::Cell<Option<PhysicalKey>> = const { std::cell::Cell::new(None) };
-}
-
-pub(super) fn record_hotkey(active: bool) {
-    RECORDING.set(active);
-    RECORDED.set(None);
-}
-
-pub(super) fn recorded_hotkey() -> Option<(u8, u8)> {
-    RECORDED.take()
-}
-
-fn record_event(key: &winit::event::KeyEvent, mods: ModifiersState, synthetic: bool) -> bool {
-    if CONSUMED.get() == Some(key.physical_key) {
-        if key.state.is_pressed() && key.repeat {
-            return true;
-        }
-        CONSUMED.set(None);
-        if !key.state.is_pressed() {
-            return true;
-        }
+pub(super) fn recorded_vk(key: PhysicalKey) -> Option<u8> {
+    match key {
+        PhysicalKey::Code(code) => keycode_to_vk(code),
+        PhysicalKey::Unidentified(_) => None,
     }
-    if !RECORDING.get() {
-        return false;
-    }
-    if !synthetic
-        && key.state.is_pressed()
-        && !key.repeat
-        && RECORDED.get().is_none()
-        && !matches!(
-            key.physical_key,
-            PhysicalKey::Code(
-                KeyCode::ControlLeft
-                    | KeyCode::ControlRight
-                    | KeyCode::AltLeft
-                    | KeyCode::AltRight
-                    | KeyCode::SuperLeft
-                    | KeyCode::SuperRight
-                    | KeyCode::ShiftLeft
-                    | KeyCode::ShiftRight
-                    | KeyCode::Fn
-                    | KeyCode::CapsLock
-            )
-        )
-    {
-        let vk = match key.physical_key {
-            PhysicalKey::Code(code) => keycode_to_vk(code).unwrap_or(0),
-            PhysicalKey::Unidentified(_) => 0,
-        };
-        let local = crate::keys::Mods {
-            ctrl: mods.control_key(),
-            alt: mods.alt_key(),
-            shift: mods.shift_key(),
-            win: mods.super_key(),
-        };
-        RECORDED.set(Some((vk, local.bits())));
-        CONSUMED.set(Some(key.physical_key));
-    }
-    true
-}
-
-pub struct Config {
-    pub title: &'static str,
-    pub inner_size: [f64; 2],
-    pub min_inner_size: [f64; 2],
-    pub hidden: bool,
 }
 
 pub const CAPTION_H: f32 = 36.0;
-pub const CAPTION_BTN_W: f32 = 46.0;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum CaptionBtn {
-    Min,
-    Max,
-    Close,
-}
 
 static MAXIMIZED: AtomicBool = AtomicBool::new(false);
 
@@ -164,7 +69,6 @@ pub fn refresh_frame() {
 }
 
 const AMBIENT_WGSL: &str = include_str!("ambient.wgsl");
-const BG_FRAME_INTERVAL: Duration = Duration::from_millis(42); // ~24 fps
 const CORNER_RADIUS_PT: f32 = 12.0;
 
 #[repr(C)]
@@ -717,10 +621,7 @@ impl<A: LobbyApp> ActiveHost<A> {
     }
 
     fn paste_text(&mut self) {
-        let contents = crate::clipboard::get_text();
-        if let Some(contents) = contents.filter(|text| !text.is_empty()) {
-            self.egui_state.egui_input_mut().events.push(egui::Event::Paste(contents.replace("\r\n", "\n")));
-        }
+        super::queue_paste(&mut self.egui_state, crate::clipboard::get_text());
     }
 
     fn paint(&mut self, event_loop: &ActiveEventLoop) {
@@ -1068,24 +969,11 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, usize) -> A> ApplicationHandler<User
                 let resp = host.egui_state.on_window_event(&host.window, &other);
                 if let WindowEvent::KeyboardInput { event: key, is_synthetic: false, .. } = &other
                     && key.state == ElementState::Pressed
-                {
-                    let modifiers = host.egui_state.egui_input().modifiers;
-                    let paste = match &key.logical_key {
-                        Key::Named(NamedKey::Paste) => true,
-                        logical => modifiers.command && match logical {
-                            Key::Character(text) => egui::Key::from_name(text).map_or(
-                                key.physical_key == PhysicalKey::Code(KeyCode::KeyV),
-                                |k| k == egui::Key::V,
-                            ),
-                            Key::Unidentified(_) | Key::Dead(_) => key.physical_key == PhysicalKey::Code(KeyCode::KeyV),
-                            _ => false,
-                        },
-                    };
-                    if paste && !host.egui_state.egui_input().events[events_before..].iter()
+                    && super::paste_shortcut(key, host.egui_state.egui_input().modifiers)
+                    && !host.egui_state.egui_input().events[events_before..].iter()
                         .any(|event| matches!(event, egui::Event::Paste(_)))
-                    {
-                        host.paste_text();
-                    }
+                {
+                    host.paste_text();
                 }
                 if resp.repaint || matches!(other, WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. }) {
                     host.schedule_repaint(Instant::now());
@@ -1131,7 +1019,7 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, usize) -> A> ApplicationHandler<User
     }
 }
 
-pub fn run<A, F>(cfg: Config, init: F) -> Result<()>
+pub(super) fn run<A, F>(cfg: Config, init: F) -> Result<()>
 where
     A: LobbyApp + 'static,
     F: FnOnce(&egui::Context, usize) -> A,
