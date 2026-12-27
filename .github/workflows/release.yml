@@ -1195,6 +1195,35 @@ jobs:
           prerelease: ${{ needs.plan.outputs.prerelease == 'true' }}
           make_latest: ${{ needs.plan.outputs.prerelease != 'true' && (needs.plan.outputs.build_windows == 'true' || needs.plan.outputs.build_android == 'true' || needs.plan.outputs.build_macos == 'true') && 'true' || 'false' }}
 
+      - name: Sync update manifests branch
+        if: >-
+          hashFiles('release-dist/latest.json') != '' ||
+          hashFiles('release-dist/latest-macos.json') != ''
+        env:
+          TAG: ${{ needs.plan.outputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          remote="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git -C "$tmp" init -b release-manifests
+          git -C "$tmp" config user.name "github-actions[bot]"
+          git -C "$tmp" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git -C "$tmp" fetch --depth=1 "$remote" release-manifests 2>/dev/null; then
+            git -C "$tmp" checkout -B release-manifests FETCH_HEAD
+          fi
+          for f in latest.json latest-macos.json; do
+            if [[ -f "release-dist/$f" ]]; then
+              cp "release-dist/$f" "$tmp/$f"
+            fi
+          done
+          git -C "$tmp" add -A
+          if ! git -C "$tmp" diff --cached --quiet; then
+            git -C "$tmp" commit -m "chore(release): update manifests for ${TAG}"
+            git -C "$tmp" push "$remote" HEAD:refs/heads/release-manifests
+          fi
+
       - name: Sync release to CNB
         env:
           TAG: ${{ needs.plan.outputs.tag }}

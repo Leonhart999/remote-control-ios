@@ -18,10 +18,11 @@ pub fn manifest_urls() -> Vec<String> {
 #[cfg(any(test, feature = "desktop"))]
 pub fn manifest_urls_for(manifest: &str) -> Vec<String> {
     const CNB_REPO: &str = "peteroooooooo/remote-control";
-    let mut urls = Vec::with_capacity(2);
+    let mut urls = Vec::with_capacity(3);
     if !CNB_REPO.is_empty() {
         urls.push(format!("https://cnb.cool/{CNB_REPO}/-/releases/download/latest/{manifest}"));
     }
+    urls.push(format!("https://raw.githubusercontent.com/Peteroooooooo/remote-control/release-manifests/{manifest}"));
     urls.push(format!("{GITHUB_URL}/releases/latest/download/{manifest}"));
     urls
 }

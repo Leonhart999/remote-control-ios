@@ -351,9 +351,9 @@ class AppUpdater(context: Context) {
     }
 }
 
-/** Wait for both mirrors up to one deadline; a usable update only waits briefly for a newer peer. */
+/** Wait for all mirrors up to one deadline; a usable update only waits briefly for a newer peer. */
 internal fun queryUpdateMirrors(installedCode: Long, mirrors: List<Callable<UpdateManifest?>>): UpdateManifest? {
-    val pool = Executors.newFixedThreadPool(2)
+    val pool = Executors.newFixedThreadPool(mirrors.size.coerceAtLeast(1))
     val completed = ExecutorCompletionService<UpdateManifest?>(pool)
     var deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(8)
     val replies = mutableListOf<UpdateManifest>()
