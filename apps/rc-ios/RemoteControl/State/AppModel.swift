@@ -2284,19 +2284,20 @@ final class AppModel: ObservableObject {
 
     func onDevicesUpdated(_ json: String) {
         guard let payload = try? JSONDecoder().decode(DevicesPayload.self, from: Data(json.utf8)) else { return }
-        localDeviceId = payload.deviceId
-        publicRelays = payload.publicRelays
-        relayProbeRunning = payload.relayProbeRunning
-        ownRelayCount = payload.ownRelayCount
-        ownRelays = payload.ownRelays
+        if localDeviceId != payload.deviceId { localDeviceId = payload.deviceId }
+        if publicRelays != payload.publicRelays { publicRelays = payload.publicRelays }
+        if relayProbeRunning != payload.relayProbeRunning { relayProbeRunning = payload.relayProbeRunning }
+        if ownRelayCount != payload.ownRelayCount { ownRelayCount = payload.ownRelayCount }
+        if ownRelays != payload.ownRelays { ownRelays = payload.ownRelays }
         // A route can be supplied by the host even if this controller has no own relay.
-        devices = payload.devices.map { d in
+        let updatedDevices = payload.devices.map { d in
             var d = d
             if !d.error.isEmpty { d.error = Self.forThisDevice(d.error) }
             return d
         }
+        if devices != updatedDevices { devices = updatedDevices }
         reconcileShortcutCatalog()
-        if let cur = activeDevice, let fresh = devices.first(where: { $0.id == cur.id }) {
+        if let cur = activeDevice, let fresh = devices.first(where: { $0.id == cur.id }), fresh != cur {
             activeDevice = fresh
         }
     }

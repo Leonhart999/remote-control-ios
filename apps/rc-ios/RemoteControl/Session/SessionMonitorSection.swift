@@ -5,9 +5,8 @@ struct SessionMonitorSection: View {
     @ObservedObject var model: AppModel
     var onSelect: () -> Void = {}
     let onCreate: () -> Void
-
-    @State private var pendingRemoval: MonitorInfo?
-    @State private var showPrivacyDriverHint = false
+    @Binding var pendingRemoval: MonitorInfo?
+    @Binding var showPrivacyDriverHint: Bool
 
     private var activeDpiMonitor: MonitorInfo? {
         model.monitors.first { $0.index == model.currentMonitor && $0.supportsDpiScaling }
@@ -243,22 +242,6 @@ struct SessionMonitorSection: View {
             Text(model.tr("隐私与安全", "Privacy & Security"))
         } footer: {
             Text(privacySectionFooter)
-        }
-        .alert(model.tr("物理熄屏需要虚拟显示驱动", "Physical Screen-Off Requires a Driver"), isPresented: $showPrivacyDriverHint) {
-            Button(model.tr("好", "OK"), role: .cancel) {}
-        } message: {
-            Text(model.tr("请先在电脑上安装虚拟显示驱动，或继续使用黑屏遮罩。已保留自动隐私设置。",
-                          "Install the virtual display driver on the computer or keep using Black Overlay. Auto-privacy has not changed."))
-        }
-        .confirmationDialog(model.tr("关闭虚拟屏", "Close Virtual Display"), isPresented: Binding(get: { pendingRemoval != nil }, set: { if !$0 { pendingRemoval = nil } }), titleVisibility: .visible, presenting: pendingRemoval) { monitor in
-            Button(model.tr("关闭 \(monitor.title)", "Close \(monitor.title)"), role: .destructive) {
-                if let current = model.monitors.first(where: { $0.displayID == monitor.displayID && $0.kind == monitor.kind }) {
-                    model.closeVirtualDisplay(current)
-                }
-            }
-            Button(model.tr("取消", "Cancel"), role: .cancel) {}
-        } message: { _ in
-            Text(model.tr("该虚拟屏将从电脑上移除。", "This virtual display will be removed from the computer."))
         }
     }
 
