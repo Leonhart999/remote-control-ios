@@ -698,7 +698,6 @@ fn confirmed_tap_replaces_ordinary_up_with_single_ticketed_ime_tap_up() {
         fn ime_tap_up(&mut self, seq: u32) { self.0.push(Rec::ImeTapUp(seq)); }
         fn key(&mut self, _: u16, _: bool) {}
         fn wheel(&mut self, _: i16, _: bool) {}
-        fn magnify(&mut self, _: u8, _: i16) { panic!("unexpected magnify"); }
         fn mouse_delta(&mut self, _: i16, _: i16) {}
         fn release_input(&mut self) {}
         fn pen(&mut self, _: rc_mobile::input::gesture::Pen) {}
@@ -758,7 +757,7 @@ mod pointer_order {
     use std::cell::RefCell;
 
     #[derive(Debug, PartialEq)]
-    enum Edge { Retire, Confirmed, PinchEnded, RightClick, Key(u16, bool), Move, Button(u8, bool), Wheel(bool), Magnify(u8, i16) }
+    enum Edge { Retire, Confirmed, PinchEnded, RightClick, Key(u16, bool), Move, Button(u8, bool), Wheel(bool) }
 
     struct Log<'a>(&'a RefCell<Vec<Edge>>);
     impl surface::WireSink for Log<'_> {
@@ -769,7 +768,6 @@ mod pointer_order {
             assert_ne!(units, 0);
             self.0.borrow_mut().push(Edge::Wheel(h));
         }
-        fn magnify(&mut self, phase: u8, delta: i16) { self.0.borrow_mut().push(Edge::Magnify(phase, delta)); }
         fn ime_tap_up(&mut self, _: u32) { panic!("Auto-IME disabled"); }
         fn mouse_delta(&mut self, _: i16, _: i16) { panic!("unexpected relative motion"); }
         fn release_input(&mut self) { panic!("unexpected release"); }
@@ -960,20 +958,15 @@ mod pointer_order {
                 let c = Case::new(mode);
                 c.touch(Down, &[(18000,32000),(46000,32000)], 0);
                 c.touch(Move, &[(16000,32000),(48000,32000)], 16);
-                use rc_proto::proto::{MAGNIFY_BEGAN, MAGNIFY_CHANGED, MAGNIFY_ENDED, MAGNIFY_CANCELLED};
-                if mode == "direct" { assert!(c.trace.borrow().is_empty()); }
-                else { assert_eq!(*c.trace.borrow(), [Edge::Magnify(MAGNIFY_BEGAN, 0), Edge::Magnify(MAGNIFY_CHANGED, 1429)]); }
+                assert!(c.trace.borrow().is_empty());
                 if cancel {
                     c.touch(rc_proto::proto::TouchPhase::Cancel, &[(16000,32000),(48000,32000)], 20);
                 } else {
                     c.touch(Up, &[(16000,32000),(48000,32000)], 20);
                 }
-                c.route(|s, send| s.tick(40, send), || {}).unwrap();
-                if mode == "direct" { assert_eq!(*c.trace.borrow(), [Edge::PinchEnded]); }
-                else {
-                    assert_eq!(*c.trace.borrow(), [Edge::Magnify(MAGNIFY_BEGAN, 0), Edge::Magnify(MAGNIFY_CHANGED, 1429),
-                        Edge::Magnify(if cancel { MAGNIFY_CANCELLED } else { MAGNIFY_ENDED }, 0)]);
-                }
+                let fx = c.route(|s, send| s.tick(40, send), || {}).unwrap();
+                assert!(fx.viewport_scale > 1.0, "mode={mode} should zoom local viewport");
+                assert_eq!(*c.trace.borrow(), [Edge::PinchEnded]);
             }
         }
     }

@@ -48,9 +48,6 @@ pub enum Click {
     LongPressRight,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MagnifyPhase { Began, Changed, Ended, Cancelled }
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SwipeShortcut { TaskView, ShowDesktop, SwitchAppNext, SwitchAppPrev, DesktopNext, DesktopPrev }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -73,7 +70,6 @@ pub enum Action {
         pan: Point,
         zoom: f32,
     },
-    Magnify { phase: MagnifyPhase, delta: i16 },
     Shortcut(SwipeShortcut),
     PinchEnded,
     ToggleKeyboard,

@@ -1,5 +1,5 @@
 use super::physics::{Fling, Motion, Scroll};
-use super::{Action, Click, Contact, Emit, MagnifyPhase, Mode, Point, Single, Stage, SwipeShortcut, View};
+use super::{Action, Click, Contact, Emit, Mode, Point, Single, Stage, SwipeShortcut, View};
 
 /// Parallel motion scrolls immediately; an early, low-volume scroll may turn into a pinch
 /// for up to 260 ms. A stationary pair never scrolls merely because a timer expired.
@@ -122,17 +122,9 @@ impl Multi {
         self.remaining = None;
         motion.reset(ms, self.previous.0);
     }
-    fn begin_pinch(&mut self, emit: &mut Emit<'_>) {
+    fn begin_pinch(&mut self) {
         self.phase = Phase::Pinch;
         self.had_pinch = true;
-        if self.mode == Mode::Trackpad {
-            emit(Action::Magnify { phase: MagnifyPhase::Began, delta: 0 });
-        }
-    }
-    fn end_magnify(&mut self, cancelled: bool, emit: &mut Emit<'_>) {
-        self.had_pinch = false;
-        let phase = if cancelled { MagnifyPhase::Cancelled } else { MagnifyPhase::Ended };
-        emit(Action::Magnify { phase, delta: 0 });
     }
     fn chord(&mut self, p: &[Contact], emit: &mut Emit<'_>) {
         if self.mode == Mode::Direct || p.len() != self.count {
@@ -185,13 +177,6 @@ impl Multi {
         let old_n = self.prev_count;
         self.prev_count = n;
         let old_lift = std::mem::replace(&mut self.previous_lift, v.ime_lift_y);
-        if self.mode == Mode::Trackpad && self.had_pinch
-            && (n != 2 || !self.pair.iter().all(|o| p.iter().any(|q| q.id == o.id))) {
-            let single_lift = n == 1 && self.pair.iter().any(|o| o.id == p[0].id);
-            self.end_magnify(!single_lift, emit);
-            self.phase = Phase::End;
-            return;
-        }
         if n > 4 {
             self.phase = Phase::End;
             return;
@@ -310,7 +295,7 @@ impl Multi {
                     || u.len().min(w.len()) >= 0.5 * self.threshold
                     || spread >= 2. * self.threshold)
             {
-                self.begin_pinch(emit);
+                self.begin_pinch();
             }
             self.candidate = pinch;
         } else if let Phase::Scroll(start) = self.phase
@@ -319,7 +304,7 @@ impl Multi {
             && u.dot(w) < 0.
             && spread >= 18f32.max(self.pinch_slop)
         {
-            self.begin_pinch(emit);
+            self.begin_pinch();
             return; // rebase at crossover; no jump
         }
         match self.phase {
@@ -329,16 +314,11 @@ impl Multi {
             Phase::Scroll(_) => {
                 v.pan_by(new.0 - old.0, emit);
             }
-            Phase::Pinch if self.mode == Mode::Direct => v.pinch(old, new, old_lift, emit),
-            Phase::Pinch if old.1.min(new.1) >= 24. => {
-                let delta = ((new.1 / old.1 - 1.) * 10000.).round()
-                    .clamp(i16::MIN as f32, i16::MAX as f32) as i16;
-                if delta != 0 { emit(Action::Magnify { phase: MagnifyPhase::Changed, delta }); }
-            }
+            Phase::Pinch => v.pinch(old, new, old_lift, emit),
             _ => {}
         }
     }
-    pub fn finish(mut self, ms: u64, scroll_scale: f32, v: View, emit: &mut Emit<'_>) -> Option<Fling> {
+    pub fn finish(self, ms: u64, scroll_scale: f32, v: View, emit: &mut Emit<'_>) -> Option<Fling> {
         let tap = self.eligible && self.remote;
         match self.phase {
             Phase::Pending if tap && ms - self.start <= TWO_TAP_MS => {
@@ -359,16 +339,14 @@ impl Multi {
             {
                 return Some(Fling::Pan(self.pan_velocity));
             }
-            _ if self.had_pinch && self.mode == Mode::Trackpad => self.end_magnify(false, emit),
             _ if self.had_pinch => emit(Action::PinchEnded),
             _ => {}
         }
         None
     }
     pub fn cancel(&mut self, emit: &mut Emit<'_>) {
-        if self.had_pinch && self.mode == Mode::Trackpad {
-            self.end_magnify(true, emit);
-        } else if self.had_pinch {
+        if self.had_pinch {
+            self.had_pinch = false;
             emit(Action::PinchEnded);
         }
     }

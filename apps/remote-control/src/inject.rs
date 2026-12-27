@@ -892,19 +892,22 @@ impl Injector {
     }
 
     /// Maps trackpad pinch-to-zoom onto Windows' precision-touchpad convention:
-    /// hold synthetic Left Ctrl across the active pinch and emit fine `WM_MOUSEWHEEL` deltas.
+    /// hold synthetic Left Ctrl across the active pinch and emit `WHEEL_DELTA` (`120`) notches.
     pub fn magnify(&mut self, phase: u8, delta: i16) {
         use crate::proto::{MAGNIFY_BEGAN, MAGNIFY_CANCELLED, MAGNIFY_ENDED};
         const SCAN_LCTRL: u16 = 0x1D;
         const SCAN_RCTRL: u16 = 0xE01D;
+        const WHEEL_DELTA: f64 = 120.0;
 
         if phase == MAGNIFY_BEGAN {
             self.magnify_rem = 0.0;
         }
         if delta != 0 {
             self.magnify_rem += f64::from(delta) * 0.12;
-            let wheel_delta = self.magnify_rem.trunc().clamp(i16::MIN as f64, i16::MAX as f64) as i16;
-            if wheel_delta != 0 {
+            let notches = (self.magnify_rem / WHEEL_DELTA).trunc();
+            if notches != 0.0 {
+                let wheel_delta = (notches * WHEEL_DELTA)
+                    .clamp(i16::MIN as f64, i16::MAX as f64) as i16;
                 self.magnify_rem -= f64::from(wheel_delta);
                 let mut inputs = Vec::with_capacity(2);
                 if !self.magnify_ctrl && !self.keys.contains(&SCAN_LCTRL) && !self.keys.contains(&SCAN_RCTRL) {

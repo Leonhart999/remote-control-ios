@@ -438,18 +438,15 @@ fn only_early_low_volume_scrolling_can_reconsider_without_a_zoom_jump() {
             &[],
         );
         assert_eq!(h.v.zoom, 1.);
-        assert_eq!(h.a.contains(&mag(MagnifyPhase::Began, 0)), pinch);
-        assert!(!h.a.iter().any(|a| matches!(a, Action::Magnify { phase: MagnifyPhase::Changed, .. })));
+        assert!(!h.a.iter().any(|a| matches!(a, Action::Viewport { .. })));
         h.frame(
             116 + window,
             &[finger(1, 60., 100.), finger(2, 210., 100.)],
             &[],
         );
-        assert_eq!(h.a.contains(&mag(MagnifyPhase::Changed, 2500)), pinch);
-        assert_eq!(h.v.zoom, 1.);
+        assert_eq!(h.v.zoom > 1., pinch);
         h.frame(126 + window, &[], &[]);
-        assert_eq!(h.a.contains(&mag(MagnifyPhase::Ended, 0)), pinch);
-        assert!(!h.a.contains(&Action::PinchEnded));
+        assert_eq!(h.a.contains(&Action::PinchEnded), pinch);
     }
 }
 #[test]
@@ -461,13 +458,10 @@ fn thumb_anchored_pinch_then_single_handoff_is_direct_only_and_consumes_dead_zon
         h.frame(16, &[p[0], finger(2, 191., 100.)], &[]);
         assert!(h.a.is_empty());
         h.frame(32, &[finger(2, 194., 100.), p[0]], &[]);
-        if mode == Mode::Trackpad {
-            assert_eq!(h.a, [mag(MagnifyPhase::Began, 0), mag(MagnifyPhase::Changed, 270)]);
-            assert_eq!(h.v.zoom, 1.);
-        } else { assert!(h.v.zoom > 1.); }
+        assert!(h.v.zoom > 1.);
         let z = h.v.zoom;
         h.frame(40, &[p[0]], &[finger(2, 194., 100.)]);
-        if mode == Mode::Trackpad { assert_eq!(h.a, [mag(MagnifyPhase::Ended, 0)]); }
+        assert!(h.a.is_empty());
         h.frame(50, &[finger(1, 92., 100.)], &[]);
         assert!(h.a.is_empty());
         h.frame(60, &[finger(1, 88., 100.)], &[]);
@@ -478,10 +472,9 @@ fn thumb_anchored_pinch_then_single_handoff_is_direct_only_and_consumes_dead_zon
         h.frame(70, &[finger(1, 88., 100.), finger(2, 200., 100.)], &[]);
         assert!(h.a.is_empty());
         h.frame(80, &[finger(1, 84., 100.), finger(2, 204., 100.)], &[]);
-        assert_eq!(h.v.zoom > z, mode == Mode::Direct);
+        assert!(h.v.zoom > z);
         h.frame(90, &[], &[]);
-        if mode == Mode::Direct { assert_eq!(h.a, [Action::PinchEnded]); }
-        else { assert!(h.a.is_empty()); }
+        assert_eq!(h.a, [Action::PinchEnded]);
     }
 }
 #[test]
@@ -654,8 +647,7 @@ fn scroll_scale_scales_wheel_and_fling_without_breaking_pinch_reconsider() {
             h.frame(100, &[finger(1, 80. + dx, 100.), finger(2, 180. + dx, 100.)], &[]);
             h.frame(130, &[finger(2, 196., 100.), finger(1, 76., 100.)], &[]);
             h.frame(146, &[finger(1, 60., 100.), finger(2, 210., 100.)], &[]);
-            assert_eq!(h.a.contains(&mag(MagnifyPhase::Changed, 2500)), expect_pinch, "scale={scale} dx={dx}");
-            assert_eq!(h.v.zoom, 1.);
+            assert_eq!(h.v.zoom > 1., expect_pinch, "scale={scale} dx={dx}");
         }
     }
 }
@@ -731,12 +723,8 @@ fn uneven_parallel_swipe_scrolls_but_anchored_pinch_requires_consecutive_evidenc
             assert!(h.a.is_empty());
         }
         h.frame(140, &[a, b(73.)], &[]);
-        if mode == Mode::Direct {
-            assert!(matches!(h.a[..], [Action::Viewport { .. }]));
-            assert!((h.v.zoom - 73. / 72.).abs() < 1e-6);
-        } else {
-            assert_eq!(h.a, [mag(MagnifyPhase::Began, 0), mag(MagnifyPhase::Changed, 139)]);
-        }
+        assert!(matches!(h.a[..], [Action::Viewport { .. }]));
+        assert!((h.v.zoom - 73. / 72.).abs() < 1e-6);
     }
 }
 
@@ -776,19 +764,16 @@ fn interrupted_pinch_releases_exactly_once_on_lift_or_cancel() {
             let wide = finger(2, 210., 100.);
             h.frame(0, &[a, b], &[]);
             h.frame(20, &[a, wide], &[]);
-            if mode == Mode::Direct { assert!(matches!(h.a[..], [Action::Viewport { .. }])); }
-            else { assert_eq!(h.a, [mag(MagnifyPhase::Began, 0), mag(MagnifyPhase::Changed, 3000)]); }
+            assert!(matches!(h.a[..], [Action::Viewport { .. }]));
             let chord = [a, wide, finger(3, 200., 140.)];
             h.frame(30, &chord, &[]);
-            if mode == Mode::Trackpad { assert_eq!(h.a, [mag(MagnifyPhase::Cancelled, 0)]); }
-            else { assert!(h.a.is_empty()); }
+            assert!(h.a.is_empty());
             if cancel {
                 h.cancel();
             } else {
                 h.frame(40, &[], &chord);
             }
-            if mode == Mode::Direct { assert_eq!(h.a, [Action::PinchEnded]); }
-            else { assert!(h.a.is_empty()); }
+            assert_eq!(h.a, [Action::PinchEnded]);
             h.cancel();
             assert!(h.a.is_empty());
         }
@@ -824,35 +809,28 @@ fn lifting_or_replacing_a_drag_finger_releases_left_without_clicking() {
     }
 }
 
-fn mag(phase: MagnifyPhase, delta: i16) -> Action { Action::Magnify { phase, delta } }
-
 #[test]
-fn trackpad_pinch_emits_balanced_magnify_began_changed_ended_and_cancelled() {
-    use MagnifyPhase::*;
+fn trackpad_pinch_zooms_viewport_and_emits_pinch_ended_on_lift_or_cancel() {
     let [a, b] = pair(100.);
     let wide = finger(2, 210., 100.);
-    let other = finger(9, 220., 100.);
-    for contacts in [vec![], vec![a], vec![other], vec![a, other], vec![a, wide, other],
-                     vec![a, wide, other, finger(4, 20., 10.), finger(5, 30., 10.)]] {
+    for cancel in [false, true] {
         let mut h = Surface::new(Mode::Trackpad);
         h.frame(0, &[a, b], &[]);
         h.frame(10, &[wide, a], &[]);
-        assert_eq!(h.a, [mag(Began, 0), mag(Changed, 3000)]);
+        assert!(matches!(h.a[..], [Action::Viewport { .. }]));
+        assert!((h.v.zoom - 1.3).abs() < 1e-6);
         h.frame(20, &[a, b], &[]);
-        assert_eq!(h.a, [mag(Changed, -2308)]);
-        h.frame(30, &contacts, &[]);
-        assert_eq!(h.a, [mag(if contacts.is_empty() || contacts == [a] { Ended } else { Cancelled }, 0)]);
+        assert!(matches!(h.a[..], [Action::Viewport { .. }]));
+        assert!((h.v.zoom - 1.).abs() < 1e-6);
+        if cancel {
+            h.cancel();
+        } else {
+            h.frame(30, &[], &[a, b]);
+        }
+        assert_eq!(h.a, [Action::PinchEnded]);
         h.cancel();
         assert!(h.a.is_empty());
-        assert_eq!(h.v.zoom, 1.);
     }
-    let mut h = Surface::new(Mode::Trackpad);
-    h.frame(0, &[a,b], &[]);
-    h.frame(10, &[a,wide], &[]);
-    h.cancel();
-    assert_eq!(h.a, [mag(Cancelled, 0)]);
-    h.cancel();
-    assert!(h.a.is_empty());
 }
 
 #[test]
