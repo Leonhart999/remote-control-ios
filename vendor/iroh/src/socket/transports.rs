@@ -384,6 +384,10 @@ impl Transports {
             .map(|v| v.into_iter().flatten().collect())
     }
 
+    pub(super) fn relay_watches(&self) -> Vec<HomeRelayWatch> {
+        self.relay.iter().map(|t| t.relay_watch()).collect()
+    }
+
     #[cfg(not(wasm_browser))]
     /// Watch for all currently known local addresses, including IP based transports.
     pub(crate) fn local_addrs_watch(&self) -> LocalAddrsWatch {

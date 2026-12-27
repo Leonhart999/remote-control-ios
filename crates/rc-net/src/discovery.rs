@@ -8,6 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::select::{EgressClassifier, EgressKind, unknown_egress};
 use anyhow::Result;
 use iroh::Endpoint;
 use iroh_base::PublicKey;
@@ -155,7 +156,7 @@ pub async fn scan_ifaces(
     extra_broadcasts: &[Ipv4Addr],
 ) -> Result<Vec<Found>> {
     let ranked: Vec<(Ipv4Addr, Ipv4Addr, u8)> = ifaces.iter().map(|&(ip, b)| (ip, b, 1)).collect();
-    scan_ranked_ifaces(wait, me, &ranked, extra_broadcasts).await
+    scan_ranked_ifaces(wait, me, &ranked, extra_broadcasts, unknown_egress).await
 }
 
 /// Like [`scan_ifaces`], but attaches a lower-is-better priority `rank` to each
@@ -167,17 +168,18 @@ pub async fn scan_ranked_ifaces(
     me: &PublicKey,
     ifaces: &[(Ipv4Addr, Ipv4Addr, u8)],
     extra_broadcasts: &[Ipv4Addr],
+    classify: EgressClassifier,
 ) -> Result<Vec<Found>> {
-    scan_ranked_ifaces_port(wait, me, ifaces, extra_broadcasts, PORT, query_packet(me)).await
+    scan_ranked_ifaces_port(wait, me, ifaces, extra_broadcasts, PORT, query_packet(me), classify).await
 }
 
-fn reply_rank(socket_rank: u8, from_ip: IpAddr) -> u8 {
+fn reply_rank(socket_rank: u8, from_ip: IpAddr, egress: EgressKind) -> u8 {
     let base = match from_ip {
         IpAddr::V4(v4) if v4.is_link_local() => socket_rank.max(3),
         IpAddr::V6(v6) if v6.is_unicast_link_local() => socket_rank.max(3),
         _ => socket_rank,
     };
-    if crate::select::egress_kind(SocketAddr::new(from_ip, PORT)) == crate::select::EgressKind::VirtualOverlay {
+    if egress == EgressKind::VirtualOverlay {
         base.max(2)
     } else {
         base
@@ -205,6 +207,7 @@ async fn scan_ranked_ifaces_port(
     extra_broadcasts: &[Ipv4Addr],
     port: u16,
     q: Vec<u8>,
+    classify: EgressClassifier,
 ) -> Result<Vec<Found>> {
     let mut sockets: Vec<(UdpSocket, u8)> = Vec::with_capacity(ifaces.len() + 1);
     let mut mine: Vec<IpAddr> = Vec::with_capacity(ifaces.len());
@@ -305,7 +308,7 @@ async fn scan_ranked_ifaces_port(
                     && !mine.contains(&from.ip())
                     && f.id != *me
                 {
-                    let rank = reply_rank(sock_rank, from.ip());
+                    let rank = reply_rank(sock_rank, from.ip(), classify(from));
                     record_found(&mut found, rank, f);
                 }
             }
@@ -358,7 +361,7 @@ mod tests {
         let local = Ipv4Addr::LOCALHOST;
         tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
             // Oversized IPv4 datagrams fail at send even though socket setup succeeds.
-            let scan = scan_ranked_ifaces_port(Duration::ZERO, &me, &[(local, local, 0)], &[local], PORT, vec![0; 65_536]).await;
+            let scan = scan_ranked_ifaces_port(Duration::ZERO, &me, &[(local, local, 0)], &[local], PORT, vec![0; 65_536], unknown_egress).await;
             assert!(scan.is_err());
         });
     }
@@ -375,7 +378,9 @@ mod tests {
             addr: "172.24.0.2:50001".parse().unwrap(),
             form: FORM_DESKTOP,
         };
-        record_found(&mut found, reply_rank(2, virt.addr.ip()), virt.clone());
+        assert_eq!(reply_rank(0, virt.addr.ip(), EgressKind::VirtualOverlay), 2);
+        assert_eq!(reply_rank(0, virt.addr.ip(), EgressKind::Other), 0);
+        record_found(&mut found, reply_rank(2, virt.addr.ip(), EgressKind::Other), virt.clone());
         assert_eq!(found[&id].1.addr, virt.addr);
 
         // Link-local reply must not beat virtual/physical even on rank 0 socket.
@@ -385,7 +390,7 @@ mod tests {
             addr: "169.254.10.2:50001".parse().unwrap(),
             form: FORM_DESKTOP,
         };
-        record_found(&mut found, reply_rank(0, ll.addr.ip()), ll);
+        record_found(&mut found, reply_rank(0, ll.addr.ip(), EgressKind::Other), ll);
         assert_eq!(found[&id].1.addr, virt.addr);
 
         // Physical LAN reply arrives later (rank 0) and must replace the virtual reply.
@@ -395,11 +400,11 @@ mod tests {
             addr: "192.168.1.50:50001".parse().unwrap(),
             form: FORM_DESKTOP,
         };
-        record_found(&mut found, reply_rank(0, phys.addr.ip()), phys.clone());
+        record_found(&mut found, reply_rank(0, phys.addr.ip(), EgressKind::PhysicalOnLink), phys.clone());
         assert_eq!(found[&id].1.addr, phys.addr);
 
         // A subsequent worse-ranked reply must not overwrite physical LAN.
-        record_found(&mut found, reply_rank(2, virt.addr.ip()), virt);
+        record_found(&mut found, reply_rank(2, virt.addr.ip(), EgressKind::Other), virt);
         assert_eq!(found[&id].1.addr, phys.addr);
     }
 }

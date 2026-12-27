@@ -1,6 +1,7 @@
 //! Mobile lobby discovery, peer handshakes, relay management and device-list publication.
 
 use super::*;
+use iroh::Watcher;
 
 impl Engine {
     /// Publishes the current lobby state after the app has swapped its callback table.
@@ -12,20 +13,6 @@ impl Engine {
 
     pub fn set_broadcast_addrs(&self, addrs: Vec<Ipv4Addr>) {
         *self.inner.broadcasts.lock().unwrap() = addrs;
-    }
-
-    /// Updates IPv4 reachability hints from the current mobile interface addresses.
-    pub fn set_local_subnets(&self, csv: &str) -> bool {
-        let subnets = csv
-            .split(',')
-            .filter_map(|s| {
-                let (ip, prefix) = s.trim().split_once('/')?;
-                let (ip, prefix) = (ip.parse::<Ipv4Addr>().ok()?, prefix.parse::<u8>().ok()?);
-                // Wider than /16 is no LAN (carrier NAT); /31 and /32 have no neighbors.
-                (16..=30).contains(&prefix).then_some((ip, prefix))
-            })
-            .collect();
-        net_util::set_local_v4_subnets(subnets)
     }
 
     pub fn trigger_scan(&self) {
@@ -724,17 +711,13 @@ pub(super) async fn keep_loop(inner: Arc<Inner>) {
         let Some(ep) = inner.endpoint.lock().unwrap().clone() else {
             continue;
         };
-        let home = ep.addr().relay_urls().next().cloned();
         let mut dial = Vec::new();
         let target = desktop.borrow().filter(|s| s.active).map(|s| s.target);
         let check_all = target.is_none() || Instant::now() >= other_due;
         if check_all { other_due = Instant::now() + OTHER_PEER_INTERVAL; }
         {
             let st = inner.store.lock().unwrap();
-            let own = st.own_relay_urls();
-            let at_own = home
-                .as_ref()
-                .is_some_and(|h| own.iter().any(|o| net_util::same_relay(o, h)));
+            let at_own = connected_to_own(&ep, &st.own_relay_urls());
             let mut peers = inner.peers.lock().unwrap();
             let now = Instant::now();
             for (id, p) in peers.iter_mut() {
@@ -941,9 +924,16 @@ pub(super) async fn probe_relay_group(urls: &[RelayUrl], known: Option<&RelayUrl
     tokio::time::timeout(wait, probe).await.ok()?.map(|(u, t)| (u, t.as_millis().clamp(1, u32::MAX as u128) as u32))
 }
 
-/// Temporarily adds public relays to the lobby endpoint when all own relays
-/// have been unreachable for `FALLBACK_AFTER`, and removes them once any own
-/// relay answers again (matching Windows `fallback_loop`). While the endpoint
+fn connected_home_relays(ep: &Endpoint) -> impl Iterator<Item = RelayUrl> {
+    ep.home_relay_status().get().into_iter().filter(|s| s.is_connected()).map(|s| s.url().clone())
+}
+
+fn connected_to_own(ep: &Endpoint, urls: &[RelayUrl]) -> bool {
+    ep.connected_relays().into_iter().any(|h| urls.iter().any(|u| net_util::same_relay(u, &h)))
+}
+
+/// Temporarily adds public relays when no own home relay is connected for
+/// `FALLBACK_AFTER`, and removes them once one reconnects. While the endpoint
 /// is at none of its own relays, each one is asked at all its addresses, and
 /// one answering at another address than the one in use (an IPv6 address on
 /// IPv4-only Wi-Fi) moves there, as on Windows.
@@ -995,12 +985,10 @@ pub(super) async fn fallback_loop(inner: Arc<Inner>) {
             continue;
         };
         let fallback = inner.fallback.load(Ordering::SeqCst);
-        let own_urls = own_map_urls(&inner);
-        let on_own = ep
-            .addr()
-            .relay_urls()
-            .any(|h| own_urls.iter().any(|o| net_util::same_relay(o, h)));
-        if on_own && !fallback && (inner.session.lock().unwrap().is_some() || (!forced && !watch)) {
+        let on_own = || connected_to_own(&ep, &own_map_urls(&inner));
+        if !fallback && (inner.session.lock().unwrap().is_some() || (!forced && !watch))
+            && on_own()
+        {
             down_since = None;
             pending.clear();
             continue;
@@ -1057,7 +1045,6 @@ pub(super) async fn fallback_loop(inner: Arc<Inner>) {
             down_since = None;
             continue;
         }
-        let any_up = seen.values().any(Option::is_some);
         let mut changed = !moved.is_empty();
         for (key, cur, at) in moved {
             tracing::info!("relay {key}: switching endpoint address {cur} -> {at}");
@@ -1065,17 +1052,17 @@ pub(super) async fn fallback_loop(inner: Arc<Inner>) {
             ep.remove_relay(&cur).await;
             ep.insert_relay(at.clone(), Arc::new(iroh::RelayConfig::from(at).keep_connected())).await;
         }
-        if any_up {
+        if on_own() {
             down_since = None;
             if fallback {
-                tracing::info!("an own relay answers again: removing temporary public relays");
+                tracing::info!("an own home relay reconnected: removing temporary public relays");
                 for u in net_util::public_relays() {
                     ep.remove_relay(&u).await;
                 }
                 inner.fallback.store(false, Ordering::SeqCst);
                 changed = true;
             }
-        } else if public && !on_own && !fallback {
+        } else if public && !fallback {
             let since = *down_since.get_or_insert_with(Instant::now);
             if since.elapsed() >= FALLBACK_AFTER {
                 tracing::info!(
@@ -1093,6 +1080,47 @@ pub(super) async fn fallback_loop(inner: Arc<Inner>) {
             redial_all(&inner);
         }
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn answering_probe_without_a_home_connection_keeps_fallback() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let dir = std::env::temp_dir().join(format!("rc-liveness-{}", SecretKey::generate().public()));
+    let inner = super::keep_tests::offline_inner(&dir);
+    let ep = Endpoint::builder(iroh::endpoint::presets::Minimal)
+        .relay_mode(iroh::RelayMode::Disabled).bind().await.unwrap();
+    *inner.endpoint.lock().unwrap() = Some(ep.clone());
+    inner.fallback.store(true, Ordering::SeqCst);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap()).parse().unwrap();
+    inner.store.lock().unwrap().add_own_relay(&[url]);
+    let server = tokio::spawn(async move {
+        for path in ["/ping", "/ping", "/relay"] {
+            let mut io = BufReader::new(listener.accept().await.unwrap().0);
+            let mut head = String::new();
+            while !head.ends_with("\r\n\r\n") { assert_ne!(io.read_line(&mut head).await.unwrap(), 0); }
+            assert!(head.starts_with(&format!("GET {path} ")));
+            let reply = if path == "/relay" {
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n"
+            } else { "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 0\r\n\r\n" };
+            io.get_mut().write_all(reply.as_bytes()).await.unwrap();
+        }
+    });
+    let task = tokio::spawn(fallback_loop(inner.clone()));
+    tokio::time::timeout(FALLBACK_EVERY, async {
+        server.await.unwrap();
+        while inner.store.lock().unwrap().data.own_relays[0].rtt.flatten().is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let _applied = inner.rebuild_lock.lock().await;
+        assert!(inner.fallback.load(Ordering::SeqCst), "probe RTT is not a home connection");
+    }).await.unwrap();
+    task.abort();
+    ep.close().await;
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 pub(super) async fn lan_discovery_loop(inner: Arc<Inner>) {
@@ -1417,10 +1445,9 @@ fn home_str_for(inner: &Inner, ep: Option<&Endpoint>) -> String {
     if !own.is_empty() {
         net_util::url_list(&own)
     } else if st.data.public_relays && let Some(ep) = ep {
-        ep.addr()
-            .relay_urls()
+        connected_home_relays(ep)
             .find(|u| net_util::public_index(u).is_some())
-            .map(ToString::to_string)
+            .map(|u| u.to_string())
             .unwrap_or_default()
     } else {
         String::new()

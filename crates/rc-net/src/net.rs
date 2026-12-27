@@ -15,7 +15,7 @@ use iroh::{
 pub use iroh::endpoint::PathId;
 use noq_proto::congestion::Bbr3Config;
 use rc_proto::proto::ALPN;
-use crate::select::same_relay;
+use crate::select::{EgressClassifier, EgressKind, same_relay, unknown_egress};
 
 /// A file connection sends its device proof before any operation. A direct
 /// connection with the device's own key sends an empty proof.
@@ -302,13 +302,13 @@ enum AddrBucket {
     OverlayV6,
 }
 
-fn addr_bucket_with(addr: SocketAddr, classify: fn(SocketAddr) -> crate::select::EgressKind) -> AddrBucket {
+fn addr_bucket(addr: SocketAddr, classify: EgressClassifier) -> AddrBucket {
     match addr.ip() {
         IpAddr::V4(v4) => {
             if v4.is_loopback() || matches!(v4.octets(), [100, 64..=127, _, _]) {
                 AddrBucket::OverlayV4
             } else if v4.is_private() || v4.is_link_local() {
-                if classify(addr) == crate::select::EgressKind::VirtualOverlay {
+                if classify(addr) == EgressKind::VirtualOverlay {
                     AddrBucket::OverlayV4
                 } else {
                     AddrBucket::LanV4
@@ -318,7 +318,7 @@ fn addr_bucket_with(addr: SocketAddr, classify: fn(SocketAddr) -> crate::select:
             }
         }
         IpAddr::V6(_) => {
-            if classify(addr) == crate::select::EgressKind::VirtualOverlay {
+            if classify(addr) == EgressKind::VirtualOverlay {
                 AddrBucket::OverlayV6
             } else {
                 AddrBucket::V6
@@ -327,25 +327,21 @@ fn addr_bucket_with(addr: SocketAddr, classify: fn(SocketAddr) -> crate::select:
     }
 }
 
-fn addr_bucket(addr: SocketAddr) -> AddrBucket {
-    addr_bucket_with(addr, crate::select::egress_kind)
-}
-
-fn remember_direct_addr_with(
+pub fn remember_direct_addr_with(
     addrs: &mut Vec<SocketAddr>,
     addr: SocketAddr,
-    classify: fn(SocketAddr) -> crate::select::EgressKind,
+    classify: EgressClassifier,
 ) -> bool {
     if addr.ip().to_canonical().is_loopback() { return false; }
     const MAX_BUCKETS: usize = 5;
-    let b = addr_bucket_with(addr, classify);
+    let b = addr_bucket(addr, classify);
     if addrs.first() == Some(&addr)
-        && addrs.iter().skip(1).all(|a| addr_bucket_with(*a, classify) != b)
+        && addrs.iter().skip(1).all(|a| addr_bucket(*a, classify) != b)
         && addrs.len() <= MAX_BUCKETS
     {
         return false;
     }
-    addrs.retain(|a| addr_bucket_with(*a, classify) != b);
+    addrs.retain(|a| addr_bucket(*a, classify) != b);
     addrs.insert(0, addr);
     addrs.truncate(MAX_BUCKETS);
     true
@@ -358,7 +354,7 @@ fn remember_direct_addr_with(
 /// keeping overlay routes and physical LAN addresses isolated from each other.
 /// Returns `true` if `addrs` changed.
 pub fn remember_direct_addr(addrs: &mut Vec<SocketAddr>, addr: SocketAddr) -> bool {
-    remember_direct_addr_with(addrs, addr, crate::select::egress_kind)
+    remember_direct_addr_with(addrs, addr, unknown_egress)
 }
 
 // Target routes can be dialed while the local relay connection comes up.
@@ -398,12 +394,18 @@ pub fn merge_live_addrs(
     lan: Option<SocketAddr>,
     existing: &[SocketAddr],
 ) -> Vec<SocketAddr> {
+    merge_live_addrs_with(live, lan, existing, unknown_egress)
+}
+
+pub fn merge_live_addrs_with(
+    live: Option<SocketAddr>, lan: Option<SocketAddr>, existing: &[SocketAddr], classify: EgressClassifier,
+) -> Vec<SocketAddr> {
     let mut out = Vec::with_capacity(4);
     let mut buckets: Vec<AddrBucket> = Vec::with_capacity(4);
     let mut push_primary = |addr: SocketAddr| {
         if !out.contains(&addr) {
             out.push(addr);
-            let b = addr_bucket(addr);
+            let b = addr_bucket(addr, classify);
             if !buckets.contains(&b) {
                 buckets.push(b);
             }
@@ -416,7 +418,7 @@ pub fn merge_live_addrs(
         push_primary(a);
     }
     for &a in existing {
-        let b = addr_bucket(a);
+        let b = addr_bucket(a, classify);
         if !buckets.contains(&b) && !out.contains(&a) {
             buckets.push(b);
             out.push(a);
@@ -552,7 +554,15 @@ pub async fn connect_with_fallback(
     fallback_addrs: &[SocketAddr],
     alpn: &[u8],
     limit: Duration,
-    mut make_opts: impl FnMut() -> Option<ConnectOptions>,
+    make_opts: impl FnMut() -> Option<ConnectOptions>,
+) -> DialOutcome {
+    connect_with_fallback_classified(ep, id, addrs, relays, fallback_addrs, alpn, limit, make_opts, unknown_egress).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn connect_with_fallback_classified(
+    ep: &Endpoint, id: EndpointId, addrs: &[SocketAddr], relays: &[RelayUrl], fallback_addrs: &[SocketAddr],
+    alpn: &[u8], limit: Duration, mut make_opts: impl FnMut() -> Option<ConnectOptions>, classify: EgressClassifier,
 ) -> DialOutcome {
     let start = tokio::time::Instant::now();
     let deadline = start + limit;
@@ -561,7 +571,7 @@ pub async fn connect_with_fallback(
     let primary_deadline = start + primary_dial_budget(limit, !addrs.is_empty(), alternate);
     let mut funnel = DialFunnel { relay_count: relays.len(), ..Default::default() };
     for &addr in addrs {
-        match addr_bucket(addr) {
+        match addr_bucket(addr, classify) {
             AddrBucket::LanV4 => funnel.lan_v4 += 1,
             AddrBucket::OverlayV4 => funnel.overlay_v4 += 1,
             AddrBucket::WanV4 => funnel.wan_v4 += 1,
@@ -1146,7 +1156,7 @@ mod tests {
         let mut addrs = vec![vpn];
         for text in ["127.0.0.1:45000", "127.24.3.2:45001", "[::ffff:127.0.0.1]:45000", "[::1]:45000"] {
             let sa: SocketAddr = text.parse().unwrap();
-            if sa.is_ipv4() { assert!(addr_bucket(sa) == AddrBucket::OverlayV4); }
+            if sa.is_ipv4() { assert!(addr_bucket(sa, unknown_egress) == AddrBucket::OverlayV4); }
             assert!(!remember_direct_addr(&mut addrs, sa));
             assert_eq!(addrs, [vpn]);
         }
@@ -1174,6 +1184,8 @@ mod tests {
         let phys_v6: SocketAddr = "[240e:3b4:1::50]:47820".parse().unwrap();
         let overlay_v6: SocketAddr = "[fd7a:115c:a1e0::5]:47820".parse().unwrap();
 
+        assert_eq!(merge_live_addrs_with(Some(zt2), None, &[zt1, phys_lan], fake_classifier), [zt2, phys_lan]);
+        assert_eq!(merge_live_addrs(Some(zt2), None, &[zt1, phys_lan]), [zt2]);
         let mut addrs = Vec::new();
         assert!(remember_direct_addr_with(&mut addrs, phys_lan, fake_classifier));
         assert!(remember_direct_addr_with(&mut addrs, zt1, fake_classifier));
@@ -1327,6 +1339,12 @@ mod tests {
             assert!(matches!(zero.result, DialResult::TimedOut));
             assert_eq!(zero.funnel.fallback_reason, None);
             assert!(!zero.poisoned_addrs);
+
+            // A zero budget counts candidates without dialing the private address.
+            let rfc1918 = "10.8.0.2:47820".parse().unwrap();
+            let classified = connect_with_fallback_classified(&ep, id, &[rfc1918], &[], &[], ALPN,
+                Duration::ZERO, || None, |_| EgressKind::VirtualOverlay).await;
+            assert_eq!((classified.funnel.lan_v4, classified.funnel.overlay_v4), (0, 1));
         });
     }
 

@@ -16,6 +16,7 @@ use iroh::{
 #[cfg(any(test, feature = "desktop"))]
 use iroh::endpoint::{PathId, PathStats};
 use crate::log;
+use rc_net::select::Prefer;
 #[cfg(any(test, feature = "desktop"))]
 use crate::proto::ALPN;
 
@@ -125,7 +126,7 @@ pub fn set_primary(relay: Vec<RelayUrl>) {
 /// An endpoint for dialing one session or terminal (the viewer, `exec`).
 #[cfg(test)]
 pub async fn endpoint(secret: SecretKey, relays: &Relays, ip: bool) -> Result<Endpoint> {
-    let b = builder(secret, transport_config(), rc_relay::tls::ca(), rc_net::select::Prefer::new(is_public)).await;
+    let b = builder(secret, transport_config(), rc_relay::tls::ca(), Prefer::with_classifier(is_public, egress_kind)).await;
     bind(b, relays.map(), ip).await
 }
 
@@ -134,7 +135,7 @@ pub async fn viewer_endpoint(
     secret: SecretKey, relays: &Relays, ip: bool, primary_relays: Option<Vec<RelayUrl>>,
 ) -> Result<Endpoint> {
     let ca = rc_relay::tls::ca_with_pins(relays.configured().map(|(url, _)| url));
-    let prefer = rc_net::select::Prefer::with_primary_snapshot(is_public, primary_relays.unwrap_or_default());
+    let prefer = Prefer::with_classifier(is_public, egress_kind).with_primary_snapshot(primary_relays.unwrap_or_default());
     let b = builder(secret, transport_config(), ca, prefer)
         .await
         .alpns(Vec::new());
@@ -146,7 +147,7 @@ const NODE_UDP_PORT: u16 = 47820;
 
 /// The node's long-lived endpoint: lobby links, and the host side of sessions.
 pub async fn node_endpoint(secret: SecretKey, relays: &Relays) -> Result<Endpoint> {
-    let b = builder(secret, meet_transport_config(), rc_relay::tls::ca(), rc_net::select::Prefer::new(is_public)).await;
+    let b = builder(secret, meet_transport_config(), rc_relay::tls::ca(), Prefer::with_classifier(is_public, egress_kind)).await;
     bind(b.prefer_udp_port(NODE_UDP_PORT), relays.map(), true).await
 }
 
@@ -164,9 +165,8 @@ async fn bind(mut b: iroh::endpoint::Builder, map: Option<RelayMap>, ip: bool) -
 pub(crate) const POOLED_CLI_TEST_CHILD: &str = "RC_TEST_ISOLATED_POOLED_CLI";
 
 async fn builder(
-    secret: SecretKey, transport: QuicTransportConfig, ca: iroh_relay::tls::CaTlsConfig, prefer: rc_net::select::Prefer,
+    secret: SecretKey, transport: QuicTransportConfig, ca: iroh_relay::tls::CaTlsConfig, prefer: Prefer,
 ) -> iroh::endpoint::Builder {
-    rc_net::select::set_egress_classifier(egress_kind);
     let b = Endpoint::builder(presets::Minimal)
         .secret_key(secret)
         .alpns(node_protocols())
@@ -188,7 +188,44 @@ async fn builder(
 
 /// The relay this endpoint is reachable through now, if any.
 pub fn home_relay(ep: &Endpoint) -> Option<RelayUrl> {
-    ep.addr().relay_urls().next().cloned()
+    use iroh::Watcher;
+    ep.home_relay_status().get().into_iter().find(|s| s.is_connected()).map(|s| s.url().clone())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn selected_but_disconnected_relay_is_not_a_live_home() {
+    use iroh::Watcher;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url: RelayUrl = format!("http://{}/", listener.local_addr().unwrap()).parse().unwrap();
+    let server = tokio::spawn(async move {
+        loop {
+            let (socket, _) = listener.accept().await.unwrap();
+            tokio::spawn(async move {
+                let mut io = BufReader::new(socket);
+                let mut line = String::new();
+                if io.read_line(&mut line).await.unwrap_or(0) != 0 {
+                    // The latency probe succeeds, but a 200 is not a relay upgrade.
+                    let _ = io.get_mut().write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                }
+            });
+        }
+    });
+    let ep = Endpoint::builder(presets::Minimal)
+        .relay_mode(RelayMode::Custom(RelayMap::from_iter([url.clone()])))
+        .bind().await.unwrap();
+    let mut status = ep.home_relay_status();
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while !status.get().iter().any(|s| s.url() == &url && s.last_error().is_some()) {
+            status.updated().await.unwrap();
+        }
+    }).await.expect("selected relay should report a failed connection");
+    assert!(ep.addr().relay_urls().any(|u| u == &url));
+    assert_eq!(home_relay(&ep), None);
+    ep.close().await;
+    server.abort();
 }
 
 /// `%APPDATA%\remote-control\device.key` unless overridden.
@@ -755,6 +792,26 @@ pub fn egress_kind(addr: SocketAddr) -> rc_net::select::EgressKind {
     }
     cache.insert(key, (std::time::Instant::now(), kind));
     kind
+}
+
+pub fn is_physical_on_link(addr: SocketAddr) -> bool {
+    egress_kind(addr) == rc_net::select::EgressKind::PhysicalOnLink
+}
+
+pub fn remember_direct_addr(addrs: &mut Vec<SocketAddr>, addr: SocketAddr) -> bool {
+    remember_direct_addr_with(addrs, addr, egress_kind)
+}
+
+pub fn merge_live_addrs(live: Option<SocketAddr>, lan: Option<SocketAddr>, existing: &[SocketAddr]) -> Vec<SocketAddr> {
+    merge_live_addrs_with(live, lan, existing, egress_kind)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn connect_with_fallback(
+    ep: &Endpoint, id: EndpointId, addrs: &[SocketAddr], relays: &[RelayUrl], fallback_addrs: &[SocketAddr],
+    alpn: &[u8], limit: Duration, make_opts: impl FnMut() -> Option<iroh::endpoint::ConnectOptions>,
+) -> DialOutcome {
+    connect_with_fallback_classified(ep, id, addrs, relays, fallback_addrs, alpn, limit, make_opts, egress_kind).await
 }
 
 fn describe_ip(sa: &SocketAddr) -> String {

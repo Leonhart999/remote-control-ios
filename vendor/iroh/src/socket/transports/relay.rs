@@ -216,6 +216,10 @@ impl RelayTransport {
         self.my_relay.watch()
     }
 
+    pub(super) fn relay_watch(&self) -> HomeRelayWatch {
+        self.my_relay.clone()
+    }
+
     pub(super) fn create_network_change_sender(&self) -> RelayNetworkChangeSender {
         RelayNetworkChangeSender {
             sender: self.actor_sender.clone(),

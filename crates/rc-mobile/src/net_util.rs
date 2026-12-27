@@ -196,7 +196,15 @@ fn ohos_dns_resolver() -> Option<iroh::dns::DnsResolver> {
 /// Android reports them, set on every network change.
 static LOCAL_V4_SUBNETS: std::sync::Mutex<Vec<(Ipv4Addr, u8)>> = std::sync::Mutex::new(Vec::new());
 
-pub fn set_local_v4_subnets(subnets: Vec<(Ipv4Addr, u8)>) -> bool {
+/// Stage reachability hints, even before engine init. The platform finishes a
+/// snapshot with network_changed (or a changed HarmonyOS DNS list).
+pub fn set_local_v4_subnets(csv: &str) -> bool {
+    let subnets: Vec<_> = csv.split(',').filter_map(|s| {
+        let (ip, prefix) = s.trim().split_once('/')?;
+        let (ip, prefix) = (ip.parse::<Ipv4Addr>().ok()?, prefix.parse::<u8>().ok()?);
+        // Wider than /16 is no LAN (carrier NAT); /31 and /32 have no neighbors.
+        (16..=30).contains(&prefix).then_some((ip, prefix))
+    }).collect();
     let mut guard = LOCAL_V4_SUBNETS.lock().unwrap();
     if *guard == subnets {
         return false;

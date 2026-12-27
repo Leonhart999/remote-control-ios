@@ -405,7 +405,7 @@ pub(super) async fn discovery_loop(sh: Arc<Shared>) {
         let found_classified: Vec<(discovery::Found, bool)> = found
             .into_iter()
             .map(|f| {
-                let phys = rc_net::select::is_physical_on_link(f.addr);
+                let phys = net::is_physical_on_link(f.addr);
                 (f, phys)
             })
             .collect();
@@ -433,7 +433,7 @@ pub(super) async fn discovery_loop(sh: Arc<Shared>) {
                 let no_direct = live_conn.is_some_and(|c| !net::has_direct_path(c));
                 let cur_direct = live_conn.and_then(net::direct_addr);
                 let upgrade_to_physical = found_is_physical
-                    && cur_direct.is_some_and(|a| a != f.addr && !rc_net::select::is_physical_on_link(a));
+                    && cur_direct.is_some_and(|a| a != f.addr && !net::is_physical_on_link(a));
                 let cooldown_ok = !was_seen
                     || addr_changed
                     || p.last_lan_upgrade.is_none_or(|t| t.elapsed() >= LAN_UPGRADE_COOLDOWN);
@@ -508,6 +508,23 @@ fn probe_easytier_direct(sh: &Shared, live_conns: Vec<(EndpointId, iroh::endpoin
 }
 
 #[cfg(feature = "desktop")]
+fn room_peer_left(p: &mut Peer, lan_visible: bool, enrolled: bool) {
+    let keep_lan = lan_visible && p.on_lan() && !matches!(p.status, Status::Refused(_));
+    p.met = keep_lan.then_some(Met::Lan);
+    if !keep_lan && !enrolled {
+        p.redial = p.redial.wrapping_add(1);
+        p.since = None;
+        p.ask = Ask::None;
+        p.say_no = false;
+        if let Some(c) = p.conn.take() {
+            c.close(0u32.into(), b"room left");
+        }
+        p.status = Status::Offline;
+    }
+    p.wake.notify_one();
+}
+
+#[cfg(feature = "desktop")]
 pub(super) async fn easytier_discovery_loop(sh: Arc<Shared>) {
     let mut rx = sh.easytier.subscribe_peers();
     let mut previous = BTreeMap::new();
@@ -579,21 +596,11 @@ pub(super) async fn easytier_discovery_loop(sh: Arc<Shared>) {
                 }
                 sh.ensure(&mut st, id);
             }
-            let St { peers, store, pending_enrolls, .. } = &mut *st;
+            let St { peers, store, pending_enrolls, settings, .. } = &mut *st;
             for (id, p) in peers.iter_mut() {
                 if p.met == Some(Met::Room) && !found.contains_key(id) {
-                    p.met = None;
-                    if store.get(id).is_none() && pending_enrolls.code(id).is_none() {
-                        p.redial = p.redial.wrapping_add(1);
-                        p.since = None;
-                        p.ask = Ask::None;
-                        p.say_no = false;
-                        if let Some(c) = p.conn.take() {
-                            c.close(0u32.into(), b"room left");
-                        }
-                        p.status = Status::Offline;
-                    }
-                    p.wake.notify_one();
+                    room_peer_left(p, settings.lan_visible && !store.is_forgotten(id),
+                        store.get(id).is_some() || pending_enrolls.code(id).is_some());
                 }
             }
         }
@@ -859,6 +866,45 @@ mod idle_state_tests {
         assert!(expire_lan_sighting(&mut p));
         assert!(!expire_lan_sighting(&mut p));
         assert!(record_lan_sighting(&mut p, b, "", proto::FORM_UNKNOWN, false).card_changed);
+    }
+
+    #[cfg(feature = "desktop")]
+    #[tokio::test]
+    async fn room_leave_keeps_a_visible_lan_peer_but_retires_its_expired_room() {
+        use iroh::endpoint::{RelayMode, presets};
+        let local = || Endpoint::builder(presets::Minimal).relay_mode(RelayMode::Disabled)
+            .clear_ip_transports().bind_addr("127.0.0.1:0").unwrap().alpns(vec![meet::ALPN.to_vec()]);
+        let host = local().bind().await.unwrap();
+        let client = local().bind().await.unwrap();
+        let addr = host.bound_sockets()[0];
+        let target = net::dial_addr(host.id(), &[addr], &[]);
+        let (conn, remote) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(client.connect(target, meet::ALPN), async { host.accept().await.unwrap().await })
+        }).await.unwrap();
+        let conn = conn.unwrap();
+        let remote = remote.unwrap();
+        let since = Instant::now();
+        let lan = "192.168.1.41:5000".parse().unwrap();
+        let mut p = Peer::new();
+        p.met = Some(Met::Room);
+        p.conn = Some(conn.clone());
+        p.since = Some(since);
+        p.lan = Some((lan, since));
+        p.ask = Ask::In;
+        p.status = Status::Online { rtt_ms: 1.0, path: PathKind::Direct };
+        room_peer_left(&mut p, true, false);
+        assert_eq!((p.met, p.since, p.ask, p.redial), (Some(Met::Lan), Some(since), Ask::In, 0));
+        assert_eq!(p.conn.as_ref().unwrap().stable_id(), conn.stable_id());
+        assert!(conn.close_reason().is_none() && matches!(p.status, Status::Online { .. }));
+
+        p.met = Some(Met::Room);
+        p.lan = Some((lan, since - Duration::from_secs(30)));
+        room_peer_left(&mut p, true, false);
+        assert_eq!((p.met, p.since, p.ask, p.redial), (None, None, Ask::None, 1));
+        assert!(p.conn.is_none() && matches!(p.status, Status::Offline));
+        tokio::time::timeout(Duration::from_secs(5), remote.closed()).await.unwrap();
+        client.close().await;
+        host.close().await;
     }
 
     #[test]

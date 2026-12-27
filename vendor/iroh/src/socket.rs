@@ -424,6 +424,7 @@ pub(crate) struct Socket {
     /// Local addresses
     local_addrs_watch: LocalAddrsWatch,
     home_relay_watch: HomeRelayWatcher,
+    relay_watches: Vec<transports::HomeRelayWatch>,
     /// Currently bound IP addresses of all sockets
     #[cfg(not(wasm_browser))]
     ip_bind_addrs: Vec<SocketAddr>,
@@ -591,6 +592,13 @@ impl Socket {
 
     pub(crate) fn home_relay_status(&self) -> impl Watcher<Value = Vec<RelayStatus>> + use<> {
         self.home_relay_watch.clone()
+    }
+
+    pub(crate) fn connected_relays(&self) -> Vec<RelayUrl> {
+        self.relay_watches
+            .iter()
+            .flat_map(transports::HomeRelayWatch::connected_relays)
+            .collect()
     }
 
     /// Stores a new set of direct addresses.
@@ -1071,6 +1079,7 @@ impl EndpointInner {
         };
 
         let home_relay_watch = transports.home_relay_watch();
+        let relay_watches = transports.relay_watches();
 
         let sock = Arc::new(Socket {
             remote_actors: remote_map.senders(),
@@ -1088,6 +1097,7 @@ impl EndpointInner {
             metrics: metrics.clone(),
             local_addrs_watch: transports.local_addrs_watch(),
             home_relay_watch,
+            relay_watches,
             #[cfg(not(wasm_browser))]
             ip_bind_addrs: transports.ip_bind_addrs(),
             tls_config: tls_config.clone(),

@@ -1,6 +1,7 @@
 //! A room is opt-in. Only the app-private, verified plugin at the fixed install path is loaded.
 use anyhow::{Result, ensure};
 use iroh::EndpointId;
+pub use rc_net::is_valid_peer_url;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -11,48 +12,6 @@ pub struct Room {
     pub n: String,
     pub s: String,
     pub p: Vec<String>,
-}
-
-pub fn is_valid_peer_url(peer: &str) -> bool {
-    if peer.chars().any(char::is_whitespace) {
-        return false;
-    }
-    let Some((scheme, rest)) = peer.split_once("://") else {
-        return false;
-    };
-    let allow_path = match scheme {
-        "tcp" | "udp" | "wg" | "quic" => false,
-        "ws" | "wss" => true,
-        _ => return false,
-    };
-    if rest.contains(['?', '#', '@']) {
-        return false;
-    }
-    let authority = if allow_path {
-        rest.split_once('/').map_or(rest, |(auth, _)| auth)
-    } else {
-        if rest.contains('/') {
-            return false;
-        }
-        rest
-    };
-    let Some((host, port)) = authority.rsplit_once(':') else {
-        return false;
-    };
-    if host.is_empty()
-        || !port.bytes().all(|b| b.is_ascii_digit())
-        || !port.parse::<u16>().is_ok_and(|p| p != 0)
-    {
-        return false;
-    }
-    if host.starts_with('[') {
-        let Some(inner) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
-            return false;
-        };
-        inner.parse::<std::net::Ipv6Addr>().is_ok()
-    } else {
-        !host.contains([':', '[', ']'])
-    }
 }
 
 pub fn decode_room(code: &str) -> Result<Room> {

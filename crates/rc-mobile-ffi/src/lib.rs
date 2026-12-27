@@ -863,27 +863,7 @@ pub unsafe extern "C" fn rc_dispatch_json(req_json: *const c_char) -> *mut c_cha
                         json!({"ok": true})
                     }
                     PreInitCommand::SetLocalSubnets { csv } => {
-                        let changed = match with_engine(|eng| {
-                            let changed = eng.set_local_subnets(&csv);
-                            if changed {
-                                eng.network_changed();
-                            }
-                            changed
-                        }) {
-                            Some(changed) => changed,
-                            None => {
-                                let subnets = csv
-                                    .split(',')
-                                    .filter_map(|s| {
-                                        let (ip, prefix) = s.trim().split_once('/')?;
-                                        let (ip, prefix) =
-                                            (ip.parse::<Ipv4Addr>().ok()?, prefix.parse::<u8>().ok()?);
-                                        (16..=30).contains(&prefix).then_some((ip, prefix))
-                                    })
-                                    .collect();
-                                net_util::set_local_v4_subnets(subnets)
-                            }
-                        };
+                        let changed = net_util::set_local_v4_subnets(&csv);
                         json!({"ok": true, "changed": changed})
                     }
                     PreInitCommand::OnForeground {} => {
@@ -1656,8 +1636,13 @@ mod tests {
         assert_eq!(extra_room["ok"], false);
 
         assert_eq!(dispatch(r#"{"op":"set_broadcasts","csv":"192.168.1.255"}"#)["ok"], true);
-        assert_eq!(dispatch(r#"{"op":"set_local_subnets","csv":"192.168.1.10/24"}"#)["ok"], true);
-        assert_eq!(dispatch(r#"{"op":"set_dns_servers","csv":"1.1.1.1,8.8.8.8"}"#)["ok"], true);
+        for req in [r#"{"op":"set_local_subnets","csv":"192.168.1.10/24"}"#,
+                    r#"{"op":"set_dns_servers","csv":"127.0.0.53,127.0.0.54"}"#] {
+            assert_eq!(dispatch(req), json!({"ok":true,"changed":true}));
+            assert_eq!(dispatch(req), json!({"ok":true,"changed":false}));
+        }
+        assert_eq!(dispatch(r#"{"op":"set_local_subnets","csv":""}"#)["changed"], true);
+        assert_eq!(dispatch(r#"{"op":"set_dns_servers","csv":""}"#)["changed"], true);
     }
 
     #[test]

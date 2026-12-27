@@ -2,6 +2,7 @@
 //! No secrets, executable paths or download URLs in node IPC status.
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use iroh::EndpointId;
+use rc_net::is_valid_peer_url;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -374,48 +375,6 @@ fn write_private_atomic(path: &Path, content: &[u8]) -> Result<()> {
     #[cfg(not(unix))]
     {
         crate::store::write_atomic(path, content)
-    }
-}
-
-pub(crate) fn is_valid_peer_url(peer: &str) -> bool {
-    if peer.chars().any(char::is_whitespace) {
-        return false;
-    }
-    let Some((scheme, rest)) = peer.split_once("://") else {
-        return false;
-    };
-    let allow_path = match scheme {
-        "tcp" | "udp" | "wg" | "quic" => false,
-        "ws" | "wss" => true,
-        _ => return false,
-    };
-    if rest.contains(['?', '#', '@']) {
-        return false;
-    }
-    let authority = if allow_path {
-        rest.split_once('/').map_or(rest, |(auth, _)| auth)
-    } else {
-        if rest.contains('/') {
-            return false;
-        }
-        rest
-    };
-    let Some((host, port)) = authority.rsplit_once(':') else {
-        return false;
-    };
-    if host.is_empty()
-        || !port.bytes().all(|b| b.is_ascii_digit())
-        || !port.parse::<u16>().is_ok_and(|p| p != 0)
-    {
-        return false;
-    }
-    if host.starts_with('[') {
-        let Some(inner) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
-            return false;
-        };
-        inner.parse::<std::net::Ipv6Addr>().is_ok()
-    } else {
-        !host.contains([':', '[', ']'])
     }
 }
 
@@ -1164,6 +1123,11 @@ impl Session {
 
 // A member can receive a Meet before its outbound forward is ready.
 type RoomPeers = BTreeMap<EndpointId, Option<u16>>;
+fn room_snapshot(found: BTreeSet<EndpointId>, ports: &mut HashMap<EndpointId, u16>) -> RoomPeers {
+    ports.retain(|id, _| found.contains(id));
+    found.into_iter().map(|id| (id, ports.get(&id).copied())).collect()
+}
+
 type Forward = (EndpointId, std::sync::mpsc::Sender<()>);
 struct State {
     generation: u64,
@@ -1316,18 +1280,13 @@ impl Plugin {
         let (ready, wait) = std::sync::mpsc::channel();
         {
             let s = self.state.lock().unwrap();
-            if let Some(&p) = s.ports.get(&id) {
-                return Some(([127, 0, 0, 1], p).into());
+            if let Some(p) = self.peers_tx.borrow().get(&id)? {
+                return Some(([127, 0, 0, 1], *p).into());
             }
             s.tx.as_ref()?.try_send((id, ready)).ok()?;
         }
         wait.recv_timeout(Duration::from_millis(180)).ok()?;
-        self.state
-            .lock()
-            .unwrap()
-            .ports
-            .get(&id)
-            .map(|p| ([127, 0, 0, 1], *p).into())
+        self.cached_candidate(id)
     }
     pub fn room_summary(&self) -> Result<RoomSummary> {
         let dir = self.dir.clone().context("当前进程不能管理插件目录")?;
@@ -1553,7 +1512,7 @@ async fn run(
                 let mut s=shared.lock().unwrap(); if s.generation!=epoch {break;}
                 s.ports.extend(mapped);
                 s.status=format!("运行中 · {} 个节点，其中 {direct} 个直连", peers.len());
-                let next = found.into_iter().map(|id| (id, s.ports.get(&id).copied())).collect();
+                let next = room_snapshot(found, &mut s.ports);
                 peers_tx.send_if_modified(|current| {
                     if *current == next { return false; }
                     *current = next;
@@ -1565,7 +1524,9 @@ async fn run(
                 {
                     let s=shared.lock().unwrap();
                     if s.generation!=epoch {break;}
-                    if s.ports.contains_key(&id) { let _ = reply.send(()); continue; }
+                    let roster = peers_tx.borrow();
+                    let Some(port) = roster.get(&id) else { continue };
+                    if port.is_some() { let _ = reply.send(()); continue; }
                 }
                 let r=session.call(json!({"cmd":"ensure_forward","target_hostname":format!("rc-{id}")})).await?;
                 if r["ok"]==false {continue;}
@@ -1593,6 +1554,30 @@ async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn easytier_departure_retires_viewer_and_cached_ports_until_remapped() {
+        let keep = iroh::SecretKey::generate().public();
+        let left = iroh::SecretKey::generate().public();
+        let plugin = Plugin::new(iroh::SecretKey::generate().public());
+        let (tx, mut rx) = mpsc::channel(1);
+        let mut s = plugin.state.lock().unwrap();
+        s.tx = Some(tx);
+        s.ports.extend([(left, 4101), (keep, 4102)]);
+        plugin.peers_tx.send_replace(room_snapshot([left, keep].into(), &mut s.ports));
+        drop(s);
+        assert_eq!(plugin.viewer_candidate(left), Some(([127, 0, 0, 1], 4101).into()));
+        let mut s = plugin.state.lock().unwrap();
+        plugin.peers_tx.send_replace(room_snapshot([keep].into(), &mut s.ports));
+        assert_eq!(s.ports, [(keep, 4102)].into());
+        drop(s);
+        assert_eq!(plugin.cached_candidate(left), None);
+        assert_eq!(plugin.viewer_candidate(left), None);
+        assert!(matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+        assert_eq!(plugin.viewer_candidate(keep), Some(([127, 0, 0, 1], 4102).into()));
+        let mut s = plugin.state.lock().unwrap();
+        assert_eq!(room_snapshot([left, keep].into(), &mut s.ports)[&left], None);
+    }
+
     #[test]
     fn easytier_secret_only_in_room_code() {
         let room = Room {

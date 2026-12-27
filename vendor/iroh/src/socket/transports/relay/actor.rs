@@ -444,6 +444,7 @@ impl ActiveRelayActor {
         if let Some(u) = self.udp.take() {
             u.send_bye_all();
         }
+        self.my_relay.mark_disconnected(&self.url);
         debug!("exiting");
     }
 
@@ -1625,6 +1626,7 @@ fn auth_denied_reason(error: &RelayConnectionError) -> Option<&str> {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct HomeRelayWatch {
     inner: Watchable<Option<RelayStatus>>,
+    connected: Arc<std::sync::Mutex<std::collections::BTreeSet<RelayUrl>>>,
 }
 
 impl HomeRelayWatch {
@@ -1645,9 +1647,30 @@ impl HomeRelayWatch {
     /// updates the URL in the watchable *before* sending `SetHomeRelay(false)`, so by
     /// the time the old actor tries to write, the URL no longer matches.
     fn set_status(&self, url: &RelayUrl, state: RelayConnectionState) {
+        {
+            let mut connected = self.connected.lock().expect("poisoned");
+            if matches!(state, RelayConnectionState::Connected) {
+                connected.insert(url.clone());
+            } else {
+                connected.remove(url);
+            }
+        }
         if self.inner.get().as_ref().map(RelayStatus::url) == Some(url) {
             let _ = self.inner.set(Some(RelayStatus::new(url.clone(), state)));
         }
+    }
+
+    fn mark_disconnected(&self, url: &RelayUrl) {
+        self.connected.lock().expect("poisoned").remove(url);
+    }
+
+    pub(crate) fn connected_relays(&self) -> Vec<RelayUrl> {
+        self.connected
+            .lock()
+            .expect("poisoned")
+            .iter()
+            .cloned()
+            .collect()
     }
 
     fn get(&self) -> Option<RelayStatus> {
@@ -1982,8 +2005,14 @@ impl RelayActor {
 
     /// Cleans up [`ActiveRelayActor`]s which have stopped running.
     fn reap_active_relays(&mut self) {
-        self.active_relays
-            .retain(|_url, handle| !handle.inbox_addr.is_closed());
+        let my_relay = &self.config.my_relay;
+        self.active_relays.retain(|url, handle| {
+            let alive = !handle.inbox_addr.is_closed();
+            if !alive {
+                my_relay.mark_disconnected(url);
+            }
+            alive
+        });
 
         // Make sure home relay exists
         if let Some(status) = self.config.my_relay.get() {
@@ -3323,8 +3352,22 @@ mod tests {
         watch.set_status(&b, RelayConnectionState::Connected);
         assert_eq!(
             watch.get(),
-            Some(RelayStatus::new(b, RelayConnectionState::Connected)),
+            Some(RelayStatus::new(b.clone(), RelayConnectionState::Connected)),
         );
+        assert_eq!(watch.connected_relays(), vec![b.clone()]);
+
+        // A non-home keep relay A reconnecting is tracked in connected_relays()
+        // without overwriting home relay B.
+        watch.set_status(&a, RelayConnectionState::Connected);
+        assert_eq!(
+            watch.get(),
+            Some(RelayStatus::new(b.clone(), RelayConnectionState::Connected)),
+        );
+        assert_eq!(watch.connected_relays(), vec![a.clone(), b.clone()]);
+
+        // Disconnecting / exiting clears the entry.
+        watch.mark_disconnected(&a);
+        assert_eq!(watch.connected_relays(), vec![b]);
     }
 
     /// Regression test for remote-control patch: sending to a second relay URL

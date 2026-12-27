@@ -141,6 +141,30 @@ fn generation_snapshot_and_combined_proof_use_the_live_node() -> Result<()> {
     }
     assert_eq!(node.request(&format!("dial-live-direct\t{}", node.sh.me)), "ok\t\t");
     assert!(node.request(&format!("dial-live-direct\t{}\textra", node.sh.me)).starts_with("err\t"));
+    let lan: SocketAddr = "192.168.1.41:5000".parse()?;
+    {
+        let mut st = node.sh.st.lock().unwrap();
+        let p = st.peers.entry(session).or_insert_with(Peer::new);
+        p.met = Some(Met::Room);
+        p.lan = Some((lan, Instant::now()));
+    }
+    assert_eq!(node.live_direct(session, |_| true), "\t", "LAN discovery is off");
+    node.sh.st.lock().unwrap().settings.lan_visible = true;
+    assert_eq!(node.live_direct(session, |a| a == lan), format!("{lan}\t"));
+    assert_eq!(node.live_direct(session, |_| false), "\t", "not physical");
+    {
+        let mut st = node.sh.st.lock().unwrap();
+        st.peers.get_mut(&session).unwrap().status = Status::Refused(meet::REFUSE_UNKNOWN);
+    }
+    assert_eq!(node.live_direct(session, |_| true), "\t", "a refusal is not a new path invitation");
+    {
+        let mut st = node.sh.st.lock().unwrap();
+        let p = st.peers.get_mut(&session).unwrap();
+        p.status = Status::Offline;
+        p.lan = Some((lan, Instant::now() - Duration::from_secs(30)));
+    }
+    assert_eq!(node.live_direct(session, |_| true), "\t", "expired sighting");
+    node.sh.st.lock().unwrap().settings.lan_visible = false;
     assert_eq!(node.state_generation(), before_dial, "read-only dial queries must not wake lobby polling");
     assert!(node.request(&format!("dial-live-lan\t{}", node.sh.me)).starts_with("err\t"));
     assert!(node.request("set-name\ttest-host").starts_with("ok\t"));
@@ -458,43 +482,7 @@ impl Node {
             "dial-live-direct" => {
                 notify = false;
                 match (id(1), f.len()) {
-                    (Some(i), 2) => {
-                        let (lan_candidate, lan_only) = {
-                            let st = self.sh.st.lock().unwrap();
-                            let lan = (!super::peer::is_room_temp(&st, &i))
-                                .then(|| {
-                                    st.peers
-                                        .get(&i)
-                                        .and_then(|p| p.lan.filter(|_| p.on_lan()).map(|(a, _)| a))
-                                })
-                                .flatten();
-                            (lan, super::peer::is_lan_temp(&st, &i))
-                        };
-                        let physical = lan_candidate
-                            .filter(|a| rc_net::select::is_physical_on_link(*a))
-                            .map(|a| a.to_string())
-                            .unwrap_or_default();
-                        let easytier = {
-                            #[cfg(feature = "desktop")]
-                            {
-                                if !lan_only {
-                                    self.sh
-                                        .easytier
-                                        .cached_candidate(i)
-                                        .map(|a| a.to_string())
-                                        .unwrap_or_default()
-                                } else {
-                                    String::new()
-                                }
-                            }
-                            #[cfg(not(feature = "desktop"))]
-                            {
-                                let _ = lan_only;
-                                String::new()
-                            }
-                        };
-                        Ok(format!("{physical}\t{easytier}"))
-                    }
+                    (Some(i), 2) => Ok(self.live_direct(i, net::is_physical_on_link)),
                     _ => Err(anyhow!("bad id")),
                 }
             }
@@ -628,6 +616,27 @@ impl Node {
             Ok(s) => format!("ok\t{s}"),
             Err(e) => format!("err\t{e:#}"),
         }
+    }
+
+    fn live_direct(&self, id: EndpointId, is_physical: impl FnOnce(SocketAddr) -> bool) -> String {
+        let (lan, lan_only) = {
+            let st = self.sh.st.lock().unwrap();
+            let room_only = super::peer::is_room_temp(&st, &id);
+            let lan = st.peers.get(&id).and_then(|p| {
+                if room_only && (!self.sh.lan_open(&st) || matches!(p.status, Status::Refused(_))) {
+                    return None;
+                }
+                p.lan.filter(|_| p.on_lan()).map(|(addr, _)| addr)
+            });
+            (lan, super::peer::is_lan_temp(&st, &id))
+        };
+        #[cfg(feature = "desktop")]
+        let easytier = self.sh.easytier.cached_candidate(id);
+        #[cfg(not(feature = "desktop"))]
+        let easytier = None;
+        let (lan, room) = rc_net::select::live_direct_candidates(lan, easytier, lan_only, is_physical);
+        let field = |a: Option<SocketAddr>| a.map(|a| a.to_string()).unwrap_or_default();
+        format!("{}\t{}", field(lan), field(room))
     }
 
     /// The last `lines` lines of the service's log, which only admins can

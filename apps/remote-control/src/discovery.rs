@@ -272,7 +272,7 @@ fn networks() -> Vec<(Ipv4Addr, Ipv4Addr, u8)> {
 /// Answers from this computer are left out.
 pub async fn scan(wait: Duration, me: &EndpointId) -> Result<Vec<Found>> {
     let nets = tokio::task::spawn_blocking(networks).await.unwrap_or_default();
-    proto_disc::scan_ranked_ifaces(wait, me, &nets, &[]).await
+    proto_disc::scan_ranked_ifaces(wait, me, &nets, &[], crate::net::egress_kind).await
 }
 
 /// Query only distinct, already saved private IPv4 addresses (including routed

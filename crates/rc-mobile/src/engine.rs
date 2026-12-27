@@ -2617,6 +2617,48 @@ mod keep_tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[test]
+    fn network_snapshot_advances_once_and_same_ip_wake_is_not_suppressed() {
+        use serde_json::{Value, json};
+        let dir = std::env::temp_dir().join(format!("rc-net-snapshot-{}", SecretKey::generate().public()));
+        let engine = Engine {
+            inner: offline_inner(&dir),
+            rt: tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap(),
+        };
+        let run = |q: Value| -> Value {
+            serde_json::from_str(&crate::rpc::dispatch_json(&engine, &q.to_string())).unwrap()
+        };
+        let generation = || engine.inner.network_gen.load(Ordering::SeqCst);
+        let subnet = |csv| run(json!({"op":"set_local_subnets","csv":csv}))["changed"].clone();
+        let dns = |csv| run(json!({"op":"set_dns_servers","csv":csv}))["changed"].clone();
+        let notify = || assert_eq!(run(json!({"op":"network_changed"}))["ok"], true);
+
+        // Android/iOS publish hints before the explicit snapshot notification.
+        assert_eq!(subnet("192.168.51.2/24"), true);
+        assert_eq!(generation(), 0);
+        notify();
+        assert_eq!(generation(), 1);
+
+        // HarmonyOS uses changed DNS instead of an explicit notification.
+        let dns_gen = net_util::ohos_dns_gen();
+        assert_eq!(subnet("192.168.52.2/24"), true);
+        assert_eq!(dns("127.0.0.53"), true);
+        assert_eq!(generation(), 2);
+        assert_eq!(subnet("192.168.52.2/24"), false);
+        assert_eq!(dns("127.0.0.54"), true); // DNS-only
+        assert_eq!(dns("127.0.0.54"), false);
+        assert_eq!((generation(), net_util::ohos_dns_gen()), (3, dns_gen + 2));
+
+        notify(); // Same addresses, independent explicit refresh.
+        assert_eq!(generation(), 4);
+        assert_eq!(run(json!({"op":"on_background"}))["ok"], true);
+        assert_eq!(run(json!({"op":"on_foreground"}))["ok"], true);
+        assert_eq!(generation(), 5);
+        subnet("");
+        dns("");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[tokio::test]
     async fn recheck_recovers_missing_endpoint_and_rejects_old_network() {
         let dir = std::env::temp_dir().join(format!("rc-recheck-{}", SecretKey::generate().public()));
@@ -2631,6 +2673,11 @@ mod keep_tests {
         let detoured = net_util::ipv6_detour().is_some();
         inner.detoured.store(detoured, Ordering::SeqCst);
         assert!(recheck_v6(&inner).await);
+        // A live endpoint and unchanged IP route still need a new resolver after DNS-only change.
+        let before_dns = inner.endpoint.lock().unwrap().clone().unwrap();
+        inner.dns_gen.store(u64::MAX, Ordering::SeqCst);
+        assert!(recheck_v6(&inner).await);
+        assert!(before_dns.is_closed());
         let live = inner.endpoint.lock().unwrap().clone().unwrap();
         let generation = inner.network_gen.load(Ordering::SeqCst);
         let id = SecretKey::generate().public();
