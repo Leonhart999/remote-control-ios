@@ -32,10 +32,15 @@ struct VideoRecoveryGate {
         return requestIfWaiting()
     }
 
-    /// Coalesce repeated loss reports until the next keyframe arrives.
-    mutating func loseFrame(after epoch: UInt64? = nil) -> Bool {
+    /// Consecutive delta drops share a report, but every rejected IDR consumes a recovery opportunity.
+    static func shouldReportQueueDrop(key: Bool, afterDrop: Bool) -> Bool {
+        key || !afterDrop
+    }
+
+    mutating func loseFrame(after epoch: UInt64? = nil, droppedKeyframe: Bool = false) -> Bool {
         guard !awaitingStreamInfo, epoch == nil || epoch == keyEpoch else { return false }
         waitingForKeyframe = true
+        if droppedKeyframe { requestedKeyframe = false }
         return requestIfWaiting()
     }
 

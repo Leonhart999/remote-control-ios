@@ -6,6 +6,7 @@ final class MediaPipelineFixesTests: XCTestCase {
         var recovery = VideoRecoveryGate(awaitingStreamInfo: true)
         XCTAssertTrue(recovery.waitingForKeyframe)
         XCTAssertTrue(recovery.awaitingStreamInfo)
+        XCTAssertFalse(recovery.loseFrame(droppedKeyframe: true))
         XCTAssertFalse(recovery.loseFrame())
         XCTAssertTrue(recovery.noteStreamInfo())
         XCTAssertFalse(recovery.awaitingStreamInfo)
@@ -39,6 +40,25 @@ final class MediaPipelineFixesTests: XCTestCase {
         XCTAssertFalse(recovery.noteStreamInfo())
         recovery.receiveKeyframe()
         XCTAssertFalse(recovery.noteStreamInfo())
+        XCTAssertFalse(recovery.waitingForKeyframe)
+    }
+
+    func testFullQueueDropsRecoveryIDRAfterAlreadyReportingDeltaLoss() {
+        var recovery = VideoRecoveryGate()
+        recovery.receiveKeyframe() // The fifth (reserved) slot is occupied.
+        let epoch = recovery.keyEpoch
+
+        XCTAssertTrue(VideoRecoveryGate.shouldReportQueueDrop(key: false, afterDrop: false))
+        XCTAssertTrue(recovery.loseFrame())
+        XCTAssertFalse(VideoRecoveryGate.shouldReportQueueDrop(key: false, afterDrop: true))
+        XCTAssertTrue(VideoRecoveryGate.shouldReportQueueDrop(key: true, afterDrop: true))
+        XCTAssertTrue(recovery.loseFrame(droppedKeyframe: true))
+
+        XCTAssertEqual(recovery.keyEpoch, epoch) // The rejected IDR was never decoded.
+        XCTAssertTrue(recovery.waitingForKeyframe)
+        XCTAssertFalse(recovery.loseFrame())
+        recovery.receiveKeyframe()
+        XCTAssertFalse(recovery.loseFrame(after: epoch, droppedKeyframe: true))
         XCTAssertFalse(recovery.waitingForKeyframe)
     }
 

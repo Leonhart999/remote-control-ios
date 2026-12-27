@@ -333,13 +333,11 @@ final class VideoPipeline {
         let sessionEpoch = sessionResetEpoch
         let limit = Self.maxInFlight + (key ? 1 : 0)
         if inFlight >= limit {
-            // Post the break in input order. Collapse consecutive rejections, not rejections on
-            // either side of an accepted keyframe (that keyframe can itself be used up).
-            if !lastSubmissionDropped {
+            if VideoRecoveryGate.shouldReportQueueDrop(key: key, afterDrop: lastSubmissionDropped) {
                 lastSubmissionDropped = true
                 queue.async { [weak self] in
                     guard let self, self.isCurrentSession(sessionEpoch) else { return }
-                    self.waitForKeyframe()
+                    self.waitForKeyframe(droppedKeyframe: key)
                 }
             }
             return
@@ -628,9 +626,9 @@ final class VideoPipeline {
         inFlightLock.unlock()
     }
 
-    private func waitForKeyframe(after epoch: UInt64? = nil) {
+    private func waitForKeyframe(after epoch: UInt64? = nil, droppedKeyframe: Bool = false) {
         guard isCurrentSession(decodeSessionEpoch) else { return }
-        if decodeRecovery.loseFrame(after: epoch) {
+        if decodeRecovery.loseFrame(after: epoch, droppedKeyframe: droppedKeyframe) {
             requestKeyframe()
         }
     }

@@ -101,13 +101,14 @@ pub fn redirect_output(name: &str) -> Result<()> {
     redirect_to(&path)?;
     let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
     log!(
-        "==== {name} started {:04}-{:02}-{:02} {:02}:{:02}:{:02}, pid {}",
+        "==== {name} started {:04}-{:02}-{:02} {:02}:{:02}:{:02}, v{}, pid {}",
         t.wYear,
         t.wMonth,
         t.wDay,
         t.wHour,
         t.wMinute,
         t.wSecond,
+        crate::update::APP_VERSION,
         std::process::id()
     );
     Ok(())

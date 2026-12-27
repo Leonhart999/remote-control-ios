@@ -48,9 +48,31 @@ pub struct LobbyArgs {
     hidden: bool,
 }
 
+#[cfg(windows)]
+fn lobby_needs_log(output: windows::Win32::Storage::FileSystem::FILE_TYPE, console_processes: u32) -> bool {
+    use windows::Win32::Storage::FileSystem::{FILE_TYPE_CHAR, FILE_TYPE_UNKNOWN};
+    // NUL from the updater is a character device, but the GUI lobby has no console.
+    output == FILE_TYPE_UNKNOWN || (output == FILE_TYPE_CHAR && console_processes <= 1)
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn lobby_log_preserves_shared_console_and_redirected_output() {
+    use windows::Win32::Storage::FileSystem::{FILE_TYPE_CHAR, FILE_TYPE_DISK, FILE_TYPE_PIPE, FILE_TYPE_UNKNOWN};
+    assert!(lobby_needs_log(FILE_TYPE_CHAR, 0)); // updater's NUL handle
+    assert!(lobby_needs_log(FILE_TYPE_CHAR, 1)); // own console
+    assert!(lobby_needs_log(FILE_TYPE_UNKNOWN, 0));
+    assert!(!lobby_needs_log(FILE_TYPE_CHAR, 2)); // shared console
+    for output in [FILE_TYPE_PIPE, FILE_TYPE_DISK] {
+        for count in 0..=2 {
+            assert!(!lobby_needs_log(output, count));
+        }
+    }
+}
+
 /// Started from Explorer, the console window is this process's alone (or absent
 /// with `windows_subsystem = "windows"`): hide it if any and log to `lobby.log`
-/// instead. Redirected output stays as it is.
+/// instead. Leave shared consoles, pipes and files alone.
 #[cfg(windows)]
 fn leave_own_console(log: &std::path::Path) -> bool {
     use windows::Win32::{
@@ -58,26 +80,24 @@ fn leave_own_console(log: &std::path::Path) -> bool {
         System::Console::{FreeConsole, GetConsoleProcessList, GetStdHandle, STD_OUTPUT_HANDLE},
     };
     let mut pids = [0u32; 4];
-    let redirect = |path: &std::path::Path| -> bool {
-        if std::fs::metadata(path).is_ok_and(|m| m.len() > 4 << 20) {
-            let _ = std::fs::rename(path, path.with_file_name("lobby.old.log"));
-        }
-        crate::service::redirect_to(path).is_ok()
-    };
     unsafe {
         let out_type = GetStdHandle(STD_OUTPUT_HANDLE)
             .ok()
             .filter(|h| !h.is_invalid() && !h.0.is_null())
             .map(|h| GetFileType(h))
             .unwrap_or(FILE_TYPE_UNKNOWN);
-        if out_type == FILE_TYPE_CHAR && GetConsoleProcessList(&mut pids) == 1 {
+        let count = GetConsoleProcessList(&mut pids);
+        if !lobby_needs_log(out_type, count) {
+            return false;
+        }
+        if out_type == FILE_TYPE_CHAR && count == 1 {
             let _ = FreeConsole();
-            return redirect(log);
-        } else if out_type == FILE_TYPE_UNKNOWN {
-            return redirect(log);
         }
     }
-    false
+    if std::fs::metadata(log).is_ok_and(|m| m.len() > 4 << 20) {
+        let _ = std::fs::rename(log, log.with_file_name("lobby.old.log"));
+    }
+    crate::service::redirect_to(log).is_ok()
 }
 
 /// Hides a standalone console window without creating or redirecting `lobby.log`
