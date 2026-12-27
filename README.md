@@ -1,8 +1,11 @@
 <p align="right"><strong>简体中文</strong> · <a href="README.en.md">English</a></p>
 
 <div align="center">
-  <img src="apps/remote-control/assets/icon.svg" width="84" alt="Remote Control" />
-  <h1>Remote Control</h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/hero-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/images/hero-light.svg" />
+    <img src="docs/images/hero-light.svg" width="560" alt="Remote Control — The fastest remote desktop you've ever used." />
+  </picture>
   <p>
     <img src="https://img.shields.io/badge/Windows-10%2F11-00A4EF?style=flat&labelColor=2d333b&logo=data:image/svg%2Bxml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0iIzAwQTRFRiI%2BPHBhdGggZD0iTTIgMy41aDkuMnY4LjJIMlYzLjV6bTEwLjggMEgyMnY4LjJoLTkuMlYzLjV6TTIgMTIuOGg5LjJWMjFIMnYtOC4yem0xMC44IDBIMjJWMjFoLTkuMnYtOC4yeiIvPjwvc3ZnPg%3D%3D" alt="Windows 10/11" />
     <img src="https://img.shields.io/badge/macOS-13%2B-6e6e73?style=flat&labelColor=2d333b&logo=apple&logoColor=white" alt="macOS 13+" />
