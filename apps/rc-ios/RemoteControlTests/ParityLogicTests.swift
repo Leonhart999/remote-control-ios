@@ -97,6 +97,19 @@ final class ParityLogicTests: XCTestCase {
         }
     }
 
+    func testSelectsUnifiedReleaseWithIPAAssetAndIgnoresUnifiedWithoutIPA() throws {
+        let data = try JSONSerialization.data(withJSONObject: [
+            release("ios-v1.3.4"),
+            release("v1.5.5", assets: ["remote-control.exe", "remote-control-ios-unsigned.ipa"]),
+            release("v2.0.0", assets: ["remote-control.exe"]),
+            release("pc-v3.0.0", assets: ["remote-control-ios-unsigned.ipa"]),
+        ])
+        let selected = try XCTUnwrap(AppUpdateParser.latestIOSRelease(from: data, currentVersion: "1.5.0").get())
+        XCTAssertEqual(selected.tag, "v1.5.5")
+        XCTAssertEqual(selected.version, "1.5.5")
+        XCTAssertNil(try AppUpdateParser.latestIOSRelease(from: data, currentVersion: "1.5.5").get())
+    }
+
     func testEmptyAndInvalidReleaseResponses() throws {
         XCTAssertNil(try AppUpdateParser.latestIOSRelease(from: Data("[]".utf8), currentVersion: "0.4").get())
         for data in [Data(), Data("{}".utf8), Data("[".utf8)] {
@@ -106,9 +119,11 @@ final class ParityLogicTests: XCTestCase {
                        .failure(.invalidCurrentVersion))
     }
 
-    private func release(_ tag: String, draft: Bool = false, url: String? = nil) -> [String: Any] {
-        ["tag_name": tag, "draft": draft, "body": "Notes",
-         "html_url": url ?? "https://github.com/example/releases/tag/\(tag)"]
+    private func release(_ tag: String, draft: Bool = false, url: String? = nil, assets: [String]? = nil) -> [String: Any] {
+        var obj: [String: Any] = ["tag_name": tag, "draft": draft, "body": "Notes",
+                                  "html_url": url ?? "https://github.com/example/releases/tag/\(tag)"]
+        if let assets { obj["assets"] = assets.map { ["name": $0] } }
+        return obj
     }
 
     // MARK: Pencil tilt

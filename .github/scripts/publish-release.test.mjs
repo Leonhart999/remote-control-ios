@@ -6,7 +6,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
-import { checkPublishedMac, makeMacManifest, previousMac, verifyMac, verifyPC } from './publish-release.mjs';
+import { checkPublishedMac, makeIosSource, makeMacManifest, previousMac, verifyIosSource, verifyMac, verifyPC } from './publish-release.mjs';
 
 const script = fileURLToPath(new URL('./publish-release.mjs', import.meta.url));
 const { publicKey, privateKey } = crypto.generateKeyPairSync('ed25519'); // disposable test identity
@@ -286,4 +286,82 @@ test('prerelease CNB sync updates latest pointer while keeping release non-lates
   });
   ok(vr);
   assert.deepEqual(vr.log.trim().split(/\r?\n/).sort(), [ghTag, cnbLatest, cnbTag].map(u => 'Verified ' + u).sort());
+});
+
+test('AltStore/SideStore source generation, validation, inheritance, and CNB sync', t => {
+  const { run, read, write, file, dir } = fixture(t);
+  const ipaBytes = Buffer.from('fake-ipa-payload');
+  const ipaFile = write('remote-control-ios-unsigned.ipa', ipaBytes);
+  const iosSrc = 'altstore-source.json';
+
+  ok(run(['--manifest'], {
+    TAG: 'v1.5.5',
+    IPA_PATH: ipaFile,
+    IOS_BUILD_NUMBER: '75',
+    RELEASE_DATE: '2026-12-27T03:21:37Z',
+    OUT_MANIFEST: '',
+    OUT_MACOS_MANIFEST: '',
+    OUT_IOS_SOURCE: file(iosSrc),
+  }));
+  const src = read(iosSrc);
+  verifyIosSource(src);
+  assert.equal(src.identifier, 'com.rc.ios.source');
+  assert.equal(src.apps[0].bundleIdentifier, 'com.rc.ios');
+  assert.deepEqual(src.apps[0].versions[0], {
+    version: '1.5.5',
+    buildVersion: '75',
+    date: '2026-12-27T03:21:37Z',
+    localizedDescription: 'test notes',
+    downloadURL: 'https://github.com/example/test/releases/download/v1.5.5/remote-control-ios-unsigned.ipa',
+    size: ipaBytes.length,
+    minOSVersion: '16.0',
+    sha256: sha(ipaBytes),
+  });
+  ok(run(['--verify-manifests'], { OUT_MANIFEST: '', OUT_MACOS_MANIFEST: '', OUT_IOS_SOURCE: file(iosSrc) }));
+
+  // Inheritance on a PC-only release preserves the previous source; 404 skips cleanly.
+  const inheritedOut = file('inherited-altstore.json');
+  ok(run(['--manifest'], {
+    TAG: 'pc-v1.5.6',
+    EXE_PATH: write('remote-control.exe', 'exe'),
+    INHERIT_IOS: '1',
+    PREV_IOS_SOURCE_URL: 'https://fixture/altstore',
+    OUT_IOS_SOURCE: inheritedOut,
+    UPDATE_SIGNING_KEY: seed,
+  }, { 'https://fixture/altstore': [200, src] }));
+  assert.deepEqual(JSON.parse(fs.readFileSync(inheritedOut, 'utf8')), src);
+
+  ok(run(['--manifest'], {
+    TAG: 'pc-v1.5.6',
+    EXE_PATH: write('remote-control.exe', 'exe'),
+    INHERIT_IOS: '1',
+    PREV_IOS_SOURCE_URL: 'https://fixture/altstore',
+    OUT_IOS_SOURCE: inheritedOut,
+    UPDATE_SIGNING_KEY: seed,
+  }, { 'https://fixture/altstore': [404, {}] }));
+  assert.ok(!fs.existsSync(inheritedOut));
+
+  // CNB sync uploads altstore-source.json once to tag and once to latest.
+  const syncRes = run(['--sync-cnb'], {
+    TAG: 'v1.5.5',
+    ASSETS_DIR: dir,
+    OUT_MANIFEST: '',
+    OUT_MACOS_MANIFEST: '',
+    OUT_IOS_SOURCE: file(iosSrc),
+    CNB_TOKEN: 'test-placeholder',
+  }, mockCnb);
+  ok(syncRes);
+  const lines = syncRes.log.split(/\r?\n/);
+  assert.ok(lines.includes('asset v1.5.5 altstore-source.json'));
+  assert.ok(lines.includes('asset latest altstore-source.json'));
+
+  // Validation rejects tampered bundle ID / non-HTTPS download URL.
+  const bad = makeIosSource({
+    version: '1.5.5', buildVersion: '75', date: '2026-12-27T03:21:37Z',
+    notes: '', bytes: ipaBytes,
+    downloadURL: 'https://github.com/example/test/releases/download/v1.5.5/remote-control-ios-unsigned.ipa',
+    githubRepo: 'example/test',
+  });
+  bad.apps[0].versions[0].downloadURL = 'http://insecure.example/app.ipa';
+  assert.throws(() => verifyIosSource(bad), /download URL/);
 });

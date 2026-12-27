@@ -21,14 +21,19 @@ enum AppUpdateParseError: Error, Equatable {
 }
 
 enum AppUpdateParser {
+    private struct Asset: Decodable {
+        let name: String
+    }
+
     private struct Release: Decodable {
         let tagName: String
         let draft: Bool
         let body: String?
         let htmlURL: String?
+        let assets: [Asset]?
 
         enum CodingKeys: String, CodingKey {
-            case tagName = "tag_name", draft, body, htmlURL = "html_url"
+            case tagName = "tag_name", draft, body, htmlURL = "html_url", assets
         }
     }
 
@@ -99,9 +104,17 @@ enum AppUpdateParser {
         }
         guard components(currentVersion) != nil else { return .failure(.invalidCurrentVersion) }
         var latest: AppReleaseInfo?
-        for release in releases where !release.draft && release.tagName.hasPrefix("ios-v") {
+        for release in releases where !release.draft {
+            let version: String
+            if release.tagName.hasPrefix("ios-v") {
+                version = String(release.tagName.dropFirst(5))
+            } else if release.tagName.hasPrefix("v"),
+                      (release.assets ?? []).contains(where: { $0.name.lowercased().hasSuffix(".ipa") }) {
+                version = String(release.tagName.dropFirst())
+            } else {
+                continue
+            }
             guard components(release.tagName) != nil else { continue }
-            let version = String(release.tagName.dropFirst(5))
             guard compareVersions(version, currentVersion) > 0,
                   let rawURL = release.htmlURL, let url = URL(string: rawURL),
                   url.scheme?.lowercased() == "https", url.host?.lowercased() == "github.com" else { continue }

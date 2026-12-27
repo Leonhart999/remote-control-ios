@@ -6,7 +6,7 @@
 
 - **系统要求**：iOS / iPadOS 16.0 及以上（arm64）。
 - **安装（自签）**：目前暂未上架 App Store，可从 [GitHub Releases](https://github.com/Peteroooooooo/remote-control/releases/latest) 或 [CNB 国内镜像](https://cnb.cool/peteroooooooo/remote-control/-/releases) 下载未签名 IPA（`remote-control-ios-unsigned.ipa`），通过 Sideloadly / AltStore / SideStore / TrollStore 自签安装；设备上需在 **设置 → 隐私与安全性** 开启「开发者模式」并信任对应开发者证书。免费 Apple ID 签出的包每 7 天需重签一次。
-- **更新**：iOS 不支持应用内自更新，请从 GitHub Releases 或 CNB 镜像下载最新 IPA 重新自签安装。
+- **更新**：iOS 不支持应用内自更新，可从 GitHub Releases 或 CNB 镜像下载最新 IPA 重新自签安装；若使用 AltStore / SideStore，也可添加官方侧载源（`https://github.com/Peteroooooooo/remote-control/releases/latest/download/altstore-source.json`，国内镜像 `https://cnb.cool/peteroooooooo/remote-control/-/releases/download/latest/altstore-source.json`）在工具内一键拉取新版重签。
 
 > [!IMPORTANT]
 > **版本兼容性说明**：遇到大版本迭代时，新旧版本之间**不一定兼容**。更新时请将 **Windows / macOS / Linux 电脑端、Android / iOS 端以及自建中转服务器同时升级到最新版**，避免无法连接或中途断连。

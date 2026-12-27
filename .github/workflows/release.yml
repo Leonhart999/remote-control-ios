@@ -1123,19 +1123,23 @@ jobs:
         run: node --test .github/scripts/publish-release.test.mjs
 
       - name: Generate and verify update manifests
-        if: needs.plan.outputs.build_windows == 'true' || needs.plan.outputs.build_android == 'true' || needs.plan.outputs.build_macos == 'true'
+        if: needs.plan.outputs.build_windows == 'true' || needs.plan.outputs.build_android == 'true' || needs.plan.outputs.build_macos == 'true' || needs.plan.outputs.build_ios == 'true'
         env:
           TAG: ${{ needs.plan.outputs.tag }}
           EXE_PATH: ${{ needs.plan.outputs.build_windows == 'true' && 'release-dist/remote-control.exe' || '' }}
           APK_PATH: ${{ needs.plan.outputs.build_android == 'true' && 'release-dist/remote-control.apk' || '' }}
+          IPA_PATH: ${{ needs.plan.outputs.build_ios == 'true' && 'release-dist/remote-control-ios-unsigned.ipa' || '' }}
+          IOS_BUILD_NUMBER: ${{ github.run_number }}
           MACOS_ARM64_PATH: ${{ needs.plan.outputs.build_macos == 'true' && 'release-dist/remote-control-macos-arm64.zip' || '' }}
           MACOS_X86_64_PATH: ${{ needs.plan.outputs.build_macos == 'true' && 'release-dist/remote-control-macos-x86_64.zip' || '' }}
           INHERIT_MACOS: ${{ needs.plan.outputs.build_macos == 'true' && '0' || '1' }}
           REQUIRE_MACOS_ARCHES: ${{ needs.plan.outputs.build_macos == 'true' && 'arm64,x86_64' || '' }}
           INHERIT_PC: ${{ needs.plan.outputs.build_windows == 'true' && '0' || '1' }}
           INHERIT_ANDROID: ${{ needs.plan.outputs.build_android == 'true' && '0' || '1' }}
+          INHERIT_IOS: ${{ needs.plan.outputs.build_ios == 'true' && '0' || '1' }}
           OUT_MANIFEST: release-dist/latest.json
           OUT_MACOS_MANIFEST: release-dist/latest-macos.json
+          OUT_IOS_SOURCE: release-dist/altstore-source.json
           GITHUB_REPO: ${{ github.repository }}
           CNB_REPO: peteroooooooo/remote-control
           UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
@@ -1193,7 +1197,7 @@ jobs:
           body: ${{ steps.notes.outputs.body }}
           generate_release_notes: true
           prerelease: ${{ needs.plan.outputs.prerelease == 'true' }}
-          make_latest: ${{ needs.plan.outputs.prerelease != 'true' && (needs.plan.outputs.build_windows == 'true' || needs.plan.outputs.build_android == 'true' || needs.plan.outputs.build_macos == 'true') && 'true' || 'false' }}
+          make_latest: ${{ needs.plan.outputs.prerelease != 'true' && (needs.plan.outputs.build_windows == 'true' || needs.plan.outputs.build_android == 'true' || needs.plan.outputs.build_macos == 'true' || needs.plan.outputs.build_ios == 'true') && 'true' || 'false' }}
 
       - name: Sync update manifests branch
         if: >-
@@ -1228,8 +1232,9 @@ jobs:
         env:
           TAG: ${{ needs.plan.outputs.tag }}
           ASSETS_DIR: release-dist
-          OUT_MACOS_MANIFEST: ${{ (needs.plan.outputs.build_windows == 'true' || needs.plan.outputs.build_android == 'true' || needs.plan.outputs.build_macos == 'true') && 'release-dist/latest-macos.json' || '' }}
-          OUT_MANIFEST: ${{ (needs.plan.outputs.build_windows == 'true' || needs.plan.outputs.build_android == 'true' || needs.plan.outputs.build_macos == 'true') && 'release-dist/latest.json' || '' }}
+          OUT_MACOS_MANIFEST: ${{ (needs.plan.outputs.build_windows == 'true' || needs.plan.outputs.build_android == 'true' || needs.plan.outputs.build_macos == 'true' || needs.plan.outputs.build_ios == 'true') && 'release-dist/latest-macos.json' || '' }}
+          OUT_MANIFEST: ${{ (needs.plan.outputs.build_windows == 'true' || needs.plan.outputs.build_android == 'true' || needs.plan.outputs.build_macos == 'true' || needs.plan.outputs.build_ios == 'true') && 'release-dist/latest.json' || '' }}
+          OUT_IOS_SOURCE: ${{ (needs.plan.outputs.build_windows == 'true' || needs.plan.outputs.build_android == 'true' || needs.plan.outputs.build_macos == 'true' || needs.plan.outputs.build_ios == 'true') && 'release-dist/altstore-source.json' || '' }}
           CNB_REPO: peteroooooooo/remote-control
           CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
         run: node .github/scripts/publish-release.mjs --sync-cnb
@@ -1237,7 +1242,7 @@ jobs:
       - name: Verify published macOS manifests
         if: >-
           needs.plan.outputs.build_macos == 'true' ||
-          ((needs.plan.outputs.build_windows == 'true' || needs.plan.outputs.build_android == 'true') &&
+          ((needs.plan.outputs.build_windows == 'true' || needs.plan.outputs.build_android == 'true' || needs.plan.outputs.build_ios == 'true') &&
           hashFiles('release-dist/latest-macos.json') != '')
         env:
           REQUIRE_EXACT_TAG_VERSION: ${{ needs.plan.outputs.build_macos == 'true' && '1' || '0' }}

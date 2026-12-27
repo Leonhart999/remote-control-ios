@@ -22,6 +22,9 @@ const prevManifestUrl = (process.env.PREV_MANIFEST_URL || '').trim();
 const zipPaths = { arm64: process.env.MACOS_ARM64_PATH?.trim(), x86_64: process.env.MACOS_X86_64_PATH?.trim() };
 const macOut = (process.env.OUT_MACOS_MANIFEST ?? 'latest-macos.json').trim();
 const inheritMac = process.env.INHERIT_MACOS === '1';
+const iosSourceOut = (process.env.OUT_IOS_SOURCE || '').trim();
+const inheritIos = process.env.INHERIT_IOS === '1';
+const iosBuildNumber = (process.env.IOS_BUILD_NUMBER || '').trim();
 
 function stripTagPrefix(rawTag) {
   return rawTag.replace(/^(?:pc-|android-|macos-|linux-|ios-|ohos-|relay-)?v/, '');
@@ -88,14 +91,17 @@ function urlsFor(name) {
     'https://github.com/' + githubRepo + suffix];
 }
 
+function isHttpsUrl(s) {
+  if (typeof s !== 'string' || !/^https:\/\/[^/\s\\][^\s\\]*$/i.test(s)) return false;
+  try { const u = new URL(s); return u.protocol === 'https:' && !!u.hostname && !u.username && !u.password; }
+  catch { return false; }
+}
+
 function checkEntry(obj, sized) {
   if (!record(obj) || !hex(obj.sha256, 64)) throw new Error('Invalid sha256');
   if (sized && (!Number.isSafeInteger(obj.size) || obj.size <= 0)) throw new Error('Invalid size');
-  if (!Array.isArray(obj.urls) || !obj.urls.length || !obj.urls.every((s) => {
-    if (typeof s !== 'string' || !/^https:\/\/[^/\s\\][^\s\\]*$/i.test(s)) return false;
-    try { const u = new URL(s); return u.protocol === 'https:' && !!u.hostname && !u.username && !u.password; }
-    catch { return false; }
-  })) throw new Error('Invalid HTTPS download URL');
+  if (!Array.isArray(obj.urls) || !obj.urls.length || !obj.urls.every(isHttpsUrl))
+    throw new Error('Invalid HTTPS download URL');
 }
 
 function checkHeader(m) {
@@ -190,16 +196,113 @@ async function buildMac() {
   console.log('Wrote ' + macOut + ': macOS ' + mac.version);
 }
 
+export function verifyIosSource(src) {
+  if (!record(src) || typeof src.name !== 'string' || !src.name || src.identifier !== 'com.rc.ios.source')
+    throw new Error('Invalid AltStore source header');
+  if (!isHttpsUrl(src.iconURL) || !isHttpsUrl(src.website))
+    throw new Error('Invalid AltStore source URL');
+  if (!Array.isArray(src.apps) || src.apps.length !== 1) throw new Error('Invalid AltStore apps list');
+  const app = src.apps[0];
+  if (!record(app) || app.bundleIdentifier !== 'com.rc.ios' || !isHttpsUrl(app.iconURL) ||
+      !Array.isArray(app.versions) || !app.versions.length)
+    throw new Error('Invalid AltStore app entry');
+  for (const v of app.versions) {
+    if (!record(v) || typeof v.version !== 'string' || !semver.test(v.version))
+      throw new Error('Invalid iOS version');
+    if (typeof v.date !== 'string' || Number.isNaN(Date.parse(v.date)))
+      throw new Error('Invalid iOS release date');
+    if (!isHttpsUrl(v.downloadURL)) throw new Error('Invalid iOS download URL');
+    if (!Number.isSafeInteger(v.size) || v.size <= 0) throw new Error('Invalid iOS IPA size');
+    if (typeof v.minOSVersion !== 'string' || !v.minOSVersion) throw new Error('Invalid minOSVersion');
+    if (v.sha256 !== undefined && !hex(v.sha256, 64)) throw new Error('Invalid iOS IPA sha256');
+  }
+}
+
+export function makeIosSource({ version: v, buildVersion, date, notes: n, bytes, downloadURL, githubRepo: repo }) {
+  const iconURL = 'https://raw.githubusercontent.com/' + repo +
+    '/main/apps/rc-ios/RemoteControl/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png';
+  const entry = {
+    version: v,
+    ...(buildVersion ? { buildVersion: String(buildVersion) } : {}),
+    date,
+    localizedDescription: n,
+    downloadURL,
+    size: bytes.length,
+    minOSVersion: '16.0',
+    sha256: digest(bytes),
+  };
+  const src = {
+    name: 'Remote Control',
+    subtitle: '低延迟自建远程桌面控制端',
+    description: 'Remote Control iOS / iPadOS 控制端官方侧载源（AltStore / SideStore）',
+    identifier: 'com.rc.ios.source',
+    iconURL,
+    website: 'https://github.com/' + repo,
+    apps: [{
+      name: 'Remote Control',
+      bundleIdentifier: 'com.rc.ios',
+      developerName: 'Peteroooooooo',
+      subtitle: '低延迟自建远程桌面控制端',
+      localizedDescription: '用 iPhone 或 iPad 低延迟远程控制 Windows、macOS 或 Linux 电脑，支持硬件解码、画中画、Apple Pencil 与外接键鼠。',
+      iconURL,
+      tintColor: '#007AFF',
+      category: 'utilities',
+      versions: [entry],
+      appPermissions: {
+        entitlements: [],
+        privacy: {
+          NSCameraUsageDescription: '用于扫描电脑上的连接码或中转码二维码。',
+          NSLocalNetworkUsageDescription: '用于发现并连接同一局域网里运行 Remote Control 的电脑。',
+          NSPhotoLibraryAddUsageDescription: '用于保存收到的照片和视频。',
+        },
+      },
+    }],
+    news: [],
+  };
+  verifyIosSource(src);
+  return src;
+}
+
+async function buildIosSource() {
+  if (!iosSourceOut || (!ipaPath && !inheritIos)) return;
+  let src;
+  if (ipaPath) {
+    const bytes = fs.readFileSync(ipaPath);
+    const downloadURL = 'https://github.com/' + githubRepo + '/releases/download/' +
+      encodeURIComponent(tag) + '/' + encodeURIComponent(path.basename(ipaPath));
+    const date = (process.env.RELEASE_DATE || '').trim() || new Date().toISOString();
+    src = makeIosSource({ version, buildVersion: iosBuildNumber, date, notes, bytes, downloadURL, githubRepo });
+  } else {
+    const override = process.env.PREV_IOS_SOURCE_URL?.trim();
+    src = await previousMac(override ? [override] : [
+      'https://github.com/' + githubRepo + '/releases/latest/download/altstore-source.json',
+      ...(cnbRepo ? ['https://cnb.cool/' + cnbRepo + '/-/releases/download/latest/altstore-source.json'] : []),
+    ]);
+    if (src === undefined) {
+      fs.rmSync(iosSourceOut, { force: true });
+      console.warn('Previous altstore-source.json not found (404); skipping iOS source.');
+      return;
+    }
+    verifyIosSource(src);
+  }
+  fs.writeFileSync(iosSourceOut, JSON.stringify(src, null, 2) + '\n');
+  console.log('Wrote ' + iosSourceOut + ': iOS ' + src.apps[0].versions[0].version);
+}
+
 function verifyFiles() {
   const required = (process.env.REQUIRE_MACOS_ARCHES || '').split(',').map(s => s.trim()).filter(Boolean);
   const pc = manifestOut && fs.existsSync(manifestOut);
   const mac = macOut && fs.existsSync(macOut);
+  const ios = iosSourceOut && fs.existsSync(iosSourceOut);
   if (required.length && !mac) throw new Error('Missing required latest-macos.json');
-  if (!pc && !mac) throw new Error('No update manifests to verify');
-  const pub = verificationKey();
-  if (pc) verifyPC(JSON.parse(fs.readFileSync(manifestOut, 'utf8')), pub);
-  if (mac) verifyMac(JSON.parse(fs.readFileSync(macOut, 'utf8')), pub, required.length ? required : ARCHES);
-  console.log('Verified: ' + [pc && manifestOut, mac && macOut].filter(Boolean).join(', '));
+  if (!pc && !mac && !ios) throw new Error('No update manifests to verify');
+  if (pc || mac) {
+    const pub = verificationKey();
+    if (pc) verifyPC(JSON.parse(fs.readFileSync(manifestOut, 'utf8')), pub);
+    if (mac) verifyMac(JSON.parse(fs.readFileSync(macOut, 'utf8')), pub, required.length ? required : ARCHES);
+  }
+  if (ios) verifyIosSource(JSON.parse(fs.readFileSync(iosSourceOut, 'utf8')));
+  console.log('Verified: ' + [pc && manifestOut, mac && macOut, ios && iosSourceOut].filter(Boolean).join(', '));
 }
 
 async function fetchPreviousManifest() {
@@ -401,12 +504,12 @@ async function syncCnb() {
   requireEnv('TAG', tag);
 
   const branch = await defaultBranch();
-  const manifests = [['latest.json', manifestOut], ['latest-macos.json', macOut]]
+  const manifests = [['latest.json', manifestOut], ['latest-macos.json', macOut], ['altstore-source.json', iosSourceOut]]
     .filter(([, file]) => file && fs.existsSync(file));
   const assets = new Map();
   if (assetsDir && fs.existsSync(assetsDir)) {
     for (const entry of fs.readdirSync(assetsDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
-      if (!entry.isFile() || ['latest.json', 'latest-macos.json'].includes(entry.name)) continue;
+      if (!entry.isFile() || ['latest.json', 'latest-macos.json', 'altstore-source.json'].includes(entry.name)) continue;
       assets.set(entry.name, path.join(assetsDir, entry.name));
     }
   }
@@ -468,8 +571,9 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
     requireEnv('TAG', tag);
     requireEnv('GITHUB_REPO', githubRepo);
     if (exePath || apkPath || inheritPc || inheritAndroid) await buildManifest();
-    else if (!Object.values(zipPaths).some(Boolean) && !inheritMac) throw new Error('No update inputs');
+    else if (!Object.values(zipPaths).some(Boolean) && !inheritMac && !ipaPath && !inheritIos) throw new Error('No update inputs');
     await buildMac();
+    await buildIosSource();
   }
   if (args.has('--verify-manifests')) verifyFiles();
   if (args.has('--sync-cnb')) await syncCnb();

@@ -6,7 +6,7 @@ Control a Windows, macOS, or Linux computer from an iPhone or iPad (automaticall
 
 - **Requirements**: iOS / iPadOS 16.0+ (arm64).
 - **Installation (Sideloading)**: Not on the App Store yet. Download the unsigned IPA (`remote-control-ios-unsigned.ipa`) from [GitHub Releases](https://github.com/Peteroooooooo/remote-control/releases/latest) or [CNB Mirror](https://cnb.cool/peteroooooooo/remote-control/-/releases) and sideload with Sideloadly, AltStore, SideStore, or TrollStore. Enable **Developer Mode** under **Settings → Privacy & Security** and trust your developer certificate. Free Apple IDs require re-signing every 7 days.
-- **Updates**: In-app self-update is not allowed on iOS. Download the latest IPA from GitHub Releases or CNB Mirror and re-sideload manually.
+- **Updates**: In-app self-update is not allowed on iOS. Download the latest IPA from GitHub Releases or CNB Mirror and re-sideload manually, or subscribe to the official AltStore / SideStore source (`https://github.com/Peteroooooooo/remote-control/releases/latest/download/altstore-source.json`, CNB mirror: `https://cnb.cool/peteroooooooo/remote-control/-/releases/download/latest/altstore-source.json`) to fetch and re-sign updates in one tap.
 
 > [!IMPORTANT]
 > **Version Compatibility**: Major releases are **not guaranteed to stay compatible with older versions**. When updating across major versions, please **update all Windows / macOS / Linux desktops, Android / iOS devices, and self-hosted `rc-relay` servers together** to avoid connection failures or mid-session disconnects.
