@@ -29,8 +29,9 @@ import {
   SendTextDialog,
   TextPreviewSheet,
 } from './FileActions';
-import { createGlassBackdrop, GlassBackdrop, GlassRimStroke, scaleGlassBlurRadius } from './GlassBackdrop';
+import { createGlassBackdrop, GlassBackdrop, scaleGlassBlurRadius } from './GlassBackdrop';
 import { MotionParams, MotionTransitions, SCALE_PRESS_BUTTON, SCALE_PRESS_PILL } from './Motion';
+import { GlassRimDrawModifier, OHOS_EMPHASIZE_COLOR } from './OhosGlassEffect';
 import { ControlCenterGuidePage, OnboardingStore } from './OnboardingGuide';
 import { QrScannerScreen } from './QrScannerScreen';
 import { ReleaseNotesOverlay } from './ReleaseNotesOverlay';
@@ -287,7 +288,7 @@ struct InlineRenameField {
         .fontWeight(600)
         .fontColor(this.palette.label)
         .placeholderColor(this.palette.label3)
-        .caretColor(this.palette.accent)
+        .caretColor(OHOS_EMPHASIZE_COLOR)
         .backgroundColor(this.palette.bgField)
         .borderRadius(8)
         .border({ width: 1.2, color: this.palette.label3, radius: 8 })
@@ -449,10 +450,13 @@ struct DeviceRow {
   @Local private rowPressed: boolean = false;
   @Local private askPulseHigh: boolean = false;
   @Local private rowHeight: number = 64;
-  @Local private popWidth: number = 228;
-  @Local private popHeight: number = 0;
   @Local private pressedMenuKey: string = '';
   private env: WindowEnvStore = windowEnv;
+  private readonly popoverRimModifier: GlassRimDrawModifier = new GlassRimDrawModifier(
+    18,
+    0.9,
+    DARK_GLASS_RIM_STOPS,
+  );
 
   aboutToAppear(): void {
     this.syncAskPulse();
@@ -890,16 +894,6 @@ struct DeviceRow {
       }
       .width(228)
       .padding(6)
-
-      if (this.popWidth > 0 && this.popHeight > 0) {
-        GlassRimStroke({
-          strokeW: this.popWidth,
-          strokeH: this.popHeight,
-          cornerRadius: 18,
-          strokeWidth: 0.9,
-          stops: this.env.isDark ? DARK_GLASS_RIM_STOPS : LIGHT_GLASS_RIM_STOPS,
-        })
-      }
     }
     .width(228)
     .borderRadius(18)
@@ -916,14 +910,13 @@ struct DeviceRow {
           ['#F7F7F8FC', 1.0],
         ],
     })
-    .onAreaChange((_oldArea: Area, newArea: Area) => {
-      const w: number = typeof newArea.width === 'number' ? newArea.width : 228;
-      const h: number = typeof newArea.height === 'number' ? newArea.height : 0;
-      if (w > 0 && h > 0 && (Math.abs(w - this.popWidth) > 0.5 || Math.abs(h - this.popHeight) > 0.5)) {
-        this.popWidth = w;
-        this.popHeight = h;
-      }
-    })
+    .drawModifier(
+      this.popoverRimModifier.update(
+        18,
+        0.9,
+        this.env.isDark ? DARK_GLASS_RIM_STOPS : LIGHT_GLASS_RIM_STOPS,
+      ),
+    )
   }
 
   @Builder
@@ -1487,14 +1480,14 @@ export struct DevicesScreen {
               .fontFamily('monospace')
               .fontColor(this.palette.label)
               .placeholderColor(this.palette.label3)
-              .caretColor(this.palette.accent)
+              .caretColor(OHOS_EMPHASIZE_COLOR)
               .backgroundColor(this.palette.bgField)
               .borderRadius(14)
               .height(46)
               .padding({ left: 14, right: 14 })
               .border({
                 width: this.pasteFocused ? 1.5 : 0.8,
-                color: this.pasteFocused ? this.palette.accent : this.palette.separator,
+                color: this.pasteFocused ? OHOS_EMPHASIZE_COLOR : this.palette.separator,
                 radius: 14,
               })
               .width('100%')

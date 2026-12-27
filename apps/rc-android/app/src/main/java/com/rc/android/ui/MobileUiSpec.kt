@@ -127,6 +127,9 @@ object MobileUiTokens {
     val colorsDarkSheetBackdrop = Color(0x8F000000)
     val colorsDarkPopBg = Color(0xC21A1C26)
     val colorsDarkPopBorder = Color(0x33FFFFFF)
+    val colorsDarkGlassScrim = Color(0xC0141519)
+    val colorsDarkGlassTextSecondary = Color(0xFFDEE0E6)
+    val colorsDarkOhosAccent = Color(0xFF0A59F7)
     val colorsLightBg = Color(0xFFEEF1F6)
     val colorsLightSurface = Color(0xC7FFFFFF)
     val colorsLightCard = Color(0xCCFFFFFF)
@@ -153,6 +156,9 @@ object MobileUiTokens {
     val colorsLightSheetBackdrop = Color(0x42121622)
     val colorsLightPopBg = Color(0xD4FFFFFF)
     val colorsLightPopBorder = Color(0xB8FFFFFF)
+    val colorsLightGlassScrim = Color(0xC0FAFBFE)
+    val colorsLightGlassTextSecondary = Color(0xFF34363D)
+    val colorsLightOhosAccent = Color(0xFF0A59F7)
     const val capsuleStandaloneRotate = true
     val capsuleToggleActiveFill = Color(0xF2FFFFFF)
     val capsuleToggleActiveInk = Color(0xFF141519)
@@ -292,6 +298,9 @@ object MobileUiTokens {
             val sheetBackdrop = MobileUiTokens.colorsDarkSheetBackdrop
             val popBg = MobileUiTokens.colorsDarkPopBg
             val popBorder = MobileUiTokens.colorsDarkPopBorder
+            val glassScrim = MobileUiTokens.colorsDarkGlassScrim
+            val glassTextSecondary = MobileUiTokens.colorsDarkGlassTextSecondary
+            val ohosAccent = MobileUiTokens.colorsDarkOhosAccent
         }
         object Light {
             val bg = MobileUiTokens.colorsLightBg
@@ -320,6 +329,9 @@ object MobileUiTokens {
             val sheetBackdrop = MobileUiTokens.colorsLightSheetBackdrop
             val popBg = MobileUiTokens.colorsLightPopBg
             val popBorder = MobileUiTokens.colorsLightPopBorder
+            val glassScrim = MobileUiTokens.colorsLightGlassScrim
+            val glassTextSecondary = MobileUiTokens.colorsLightGlassTextSecondary
+            val ohosAccent = MobileUiTokens.colorsLightOhosAccent
         }
     }
 }

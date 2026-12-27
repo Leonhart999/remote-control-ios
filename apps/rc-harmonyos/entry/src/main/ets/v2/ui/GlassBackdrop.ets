@@ -1,14 +1,9 @@
 import {
-  argbToCssRgba,
-  DARK_GLASS_RIM_STOPS,
   scaleGlassBlurRadius,
   scaleGlassOverlayAlpha,
 } from './Theme';
 
 export { scaleGlassBlurRadius, scaleGlassOverlayAlpha };
-
-/** HarmonyOS ArkUI provides native GPU backdropBlur on all supported API 12+ targets. */
-export const supportsBackdropBlur: boolean = true;
 
 /**
  * Shared frosted backdrop state handle matching Android `GlassBackdrop` (`GlassBackdrop.kt`).
@@ -63,70 +58,4 @@ export function traceRoundedRect(
     ctx.arc(x + r, y + r, r, Math.PI, Math.PI * 1.5, false);
   }
   ctx.closePath();
-}
-
-/**
- * Non-interactive 4-stop diagonal specular rim stroke drawn around a rounded rectangle perimeter,
- * matching Android Compose `Modifier.border(width, Brush.linearGradient(...), RoundedCornerShape(...))`.
- */
-@ComponentV2
-export struct GlassRimStroke {
-  @Param strokeW: number = 0;
-  @Param strokeH: number = 0;
-  @Param cornerRadius: number = 20;
-  @Param strokeWidth: number = 0.9;
-  @Param stops: Array<[number, string]> = DARK_GLASS_RIM_STOPS;
-
-  private settings: RenderingContextSettings = new RenderingContextSettings(true);
-  private ctx: CanvasRenderingContext2D = new CanvasRenderingContext2D(this.settings);
-  private ready: boolean = false;
-
-  @Monitor('strokeW', 'strokeH', 'cornerRadius', 'strokeWidth', 'stops')
-  onVisualChange(): void {
-    this.drawRim();
-  }
-
-  private drawRim(): void {
-    if (!this.ready) {
-      return;
-    }
-    const w: number = this.ctx.width;
-    const h: number = this.ctx.height;
-    if (w <= 0 || h <= 0) {
-      return;
-    }
-    const ctx: CanvasRenderingContext2D = this.ctx;
-    ctx.clearRect(0, 0, w, h);
-    const sw: number = Math.max(0.25, this.strokeWidth);
-    const inset: number = sw * 0.5;
-    const rw: number = w - sw;
-    const rh: number = h - sw;
-    if (rw <= 0 || rh <= 0) {
-      return;
-    }
-    const r: number = Math.max(0, Math.min(this.cornerRadius - inset, Math.min(rw, rh) / 2));
-    const grad: CanvasGradient = ctx.createLinearGradient(0, 0, w, h);
-    for (let i = 0; i < this.stops.length; i++) {
-      grad.addColorStop(this.stops[i][0], argbToCssRgba(this.stops[i][1]));
-    }
-    traceRoundedRect(ctx, inset, inset, rw, rh, r);
-    ctx.strokeStyle = grad;
-    ctx.lineWidth = sw;
-    ctx.stroke();
-  }
-
-  build() {
-    Canvas(this.ctx)
-      .width(this.strokeW)
-      .height(this.strokeH)
-      .hitTestBehavior(HitTestMode.None)
-      .focusable(false)
-      .onReady(() => {
-        this.ready = true;
-        this.drawRim();
-      })
-      .onAreaChange(() => {
-        this.drawRim();
-      })
-  }
 }

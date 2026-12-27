@@ -1,4 +1,4 @@
-import { MobileUiStrings as Texts, MobileUiTokens } from './MobileUiSpec';
+import { MobileUiStrings as Texts } from './MobileUiSpec';
 import { common } from '@kit.AbilityKit';
 import { preferences } from '@kit.ArkData';
 import { curves } from '@kit.ArkUI';
@@ -6,10 +6,15 @@ import { TouchMode } from '../model/Models';
 import { getPrefsStoreSync } from '../state/AppPrefs';
 import { windowEnv, WindowEnvStore } from '../state/WindowEnvStore';
 import { BackArrowIcon, RcMediaIcons, RcSymbols } from './DesignSystem';
-import { GlassBackdrop, GlassRimStroke } from './GlassBackdrop';
+import { GlassBackdrop } from './GlassBackdrop';
 import { MotionParams, SCALE_PRESS_BUTTON } from './Motion';
 import {
-  argbToCssRgba,
+  createHdsInteractiveEffect,
+  GLASS_ACTIVE_PILL_BG,
+  GLASS_ACTIVE_PILL_INK,
+  GlassRimDrawModifier,
+} from './OhosGlassEffect';
+import {
   DarkRcPalette,
   RcRadii,
   scaleGlassBlurRadius,
@@ -63,6 +68,7 @@ const SIDE_FINGER_THRESHOLD_VP: number = 48;
 const SIDE_CAP_PROXIMITY_VP: number = 14;
 const IDLE_DIM_DELAY_MS: number = 3500;
 const EDGE_TAB_DIM_DELAY_MS: number = 1400;
+const BLUR_IDLE_DISABLE_MS: number = 1400;
 
 // Android capsule's dark obsidian frosted glass (Air live-backdrop vs Fallback).
 const CAPSULE_AIR_FILL: Array<[string, number]> = [
@@ -91,12 +97,6 @@ const CAPSULE_DRAG_RIM_STOPS: Array<[number, string]> = [
   [0.0, '#7AFFFFFF'],
   [1.0, '#2EFFFFFF'],
 ];
-const CAPSULE_INNER_MENISCUS_STOPS: Array<[number, string]> = [
-  [0.0, '#33FFFFFF'],
-  [0.22, '#00FFFFFF'],
-  [0.78, '#00FFFFFF'],
-  [1.0, '#14FFFFFF'],
-];
 const CAPSULE_LENS_RIM_STOPS: Array<[number, string]> = [
   [0.0, '#C2FFFFFF'],
   [0.42, '#52FFFFFF'],
@@ -110,8 +110,13 @@ const DOCK_PREVIEW_GRADIENT: Array<[string, number]> = [
 const DOCK_PREVIEW_BACKING: string = '#3D1C1C1E';
 const DOCK_PREVIEW_RIM: string = '#80FFFFFF';
 const CAPSULE_IDLE_INK: string = '#E8FFFFFF';
+const CAPSULE_ACTIVE_INK: string = GLASS_ACTIVE_PILL_INK;
 const CAPSULE_SEP_COLOR: string = '#3DFFFFFF';
 const CAPSULE_DIMMED_RIM: string = '#22FFFFFF';
+const CAPSULE_DIMMED_RIM_STOPS: Array<[number, string]> = [
+  [0.0, CAPSULE_DIMMED_RIM],
+  [1.0, CAPSULE_DIMMED_RIM],
+];
 const CAPSULE_DIMMED_ALPHA: number = 0.78;
 const EDGE_GRABBER_BG: string = '#99161922';
 const EDGE_GRABBER_RIM: string = '#38FFFFFF';
@@ -125,36 +130,6 @@ function clampNumber(value: number, min: number, max: number): number {
     return max;
   }
   return value;
-}
-
-function traceCapsuleRoundedRect(
-  ctx: CanvasRenderingContext2D,
-  x: number,
-  y: number,
-  w: number,
-  h: number,
-  radius: number,
-): void {
-  const r: number = Math.max(0, Math.min(radius, Math.min(w, h) / 2));
-  ctx.beginPath();
-  ctx.moveTo(x + r, y);
-  ctx.lineTo(x + w - r, y);
-  if (r > 0) {
-    ctx.arc(x + w - r, y + r, r, -Math.PI / 2, 0, false);
-  }
-  ctx.lineTo(x + w, y + h - r);
-  if (r > 0) {
-    ctx.arc(x + w - r, y + h - r, r, 0, Math.PI / 2, false);
-  }
-  ctx.lineTo(x + r, y + h);
-  if (r > 0) {
-    ctx.arc(x + r, y + h - r, r, Math.PI / 2, Math.PI, false);
-  }
-  ctx.lineTo(x, y + r);
-  if (r > 0) {
-    ctx.arc(x + r, y + r, r, Math.PI, Math.PI * 1.5, false);
-  }
-  ctx.closePath();
 }
 
 export class CapsuleLayoutStore {
@@ -267,95 +242,19 @@ export class CapsuleLayoutStore {
 }
 
 /**
- * Non-interactive Canvas layer for the capsule's 4-stop diagonal specular rim,
- * brighter vertical dragging rim, 1vp inset inner meniscus, and dimmed 0.65vp rim.
- * Matches Android FullscreenToolbar.kt:844-895.
+ * Applies an optional API 20+ HDS interactive VisualEffect when available.
  */
-@ComponentV2
-struct CapsuleRimCanvas {
-  @Param rimW: number = 0;
-  @Param rimH: number = 0;
-  @Param dimmed: boolean = false;
-  @Param dragging: boolean = false;
+class OptionalHdsEffectModifier implements AttributeModifier<CommonAttribute> {
+  private readonly effect: VisualEffect | undefined;
 
-  private settings: RenderingContextSettings = new RenderingContextSettings(true);
-  private ctx: CanvasRenderingContext2D = new CanvasRenderingContext2D(this.settings);
-  private ready: boolean = false;
-
-  @Monitor('rimW', 'rimH', 'dimmed', 'dragging')
-  onVisualChange(): void {
-    this.draw();
+  constructor(effect: VisualEffect | undefined) {
+    this.effect = effect;
   }
 
-  private draw(): void {
-    if (!this.ready) {
-      return;
+  applyNormalAttribute(instance: CommonAttribute): void {
+    if (this.effect !== undefined) {
+      instance.visualEffect(this.effect);
     }
-    const w: number = this.ctx.width;
-    const h: number = this.ctx.height;
-    if (w <= 0 || h <= 0) {
-      return;
-    }
-    const ctx: CanvasRenderingContext2D = this.ctx;
-    ctx.clearRect(0, 0, w, h);
-    const minDim: number = Math.min(w, h);
-
-    if (this.dimmed && !this.dragging) {
-      const quietW: number = 0.65;
-      const halfW: number = quietW * 0.5;
-      const r: number = Math.max(0, minDim * 0.5 - halfW);
-      traceCapsuleRoundedRect(ctx, halfW, halfW, Math.max(0, w - quietW), Math.max(0, h - quietW), r);
-      ctx.strokeStyle = argbToCssRgba(CAPSULE_DIMMED_RIM);
-      ctx.lineWidth = quietW;
-      ctx.stroke();
-      return;
-    }
-
-    // 1. 1vp inset inner meniscus highlight
-    const inset: number = 1.0;
-    const innerR: number = Math.max(0, minDim * 0.5 - inset);
-    const meniscusGrad: CanvasGradient = ctx.createLinearGradient(0, 0, 0, h);
-    for (let i = 0; i < CAPSULE_INNER_MENISCUS_STOPS.length; i++) {
-      meniscusGrad.addColorStop(
-        CAPSULE_INNER_MENISCUS_STOPS[i][0],
-        argbToCssRgba(CAPSULE_INNER_MENISCUS_STOPS[i][1]),
-      );
-    }
-    traceCapsuleRoundedRect(ctx, inset, inset, Math.max(0, w - inset * 2), Math.max(0, h - inset * 2), innerR);
-    ctx.strokeStyle = meniscusGrad;
-    ctx.lineWidth = 1.0;
-    ctx.stroke();
-
-    // 2. Outer 1vp specular rim (brighter vertical drag rim when dragging, 4-stop diagonal otherwise)
-    const activeW: number = 1.0;
-    const halfW: number = activeW * 0.5;
-    const outerR: number = Math.max(0, minDim * 0.5 - halfW);
-    const rimGrad: CanvasGradient = this.dragging
-      ? ctx.createLinearGradient(0, 0, 0, h)
-      : ctx.createLinearGradient(0, 0, w, h);
-    const rimStops: Array<[number, string]> = this.dragging ? CAPSULE_DRAG_RIM_STOPS : CAPSULE_SPECULAR_RIM_STOPS;
-    for (let i = 0; i < rimStops.length; i++) {
-      rimGrad.addColorStop(rimStops[i][0], argbToCssRgba(rimStops[i][1]));
-    }
-    traceCapsuleRoundedRect(ctx, halfW, halfW, Math.max(0, w - activeW), Math.max(0, h - activeW), outerR);
-    ctx.strokeStyle = rimGrad;
-    ctx.lineWidth = activeW;
-    ctx.stroke();
-  }
-
-  build() {
-    Canvas(this.ctx)
-      .width(this.rimW)
-      .height(this.rimH)
-      .hitTestBehavior(HitTestMode.None)
-      .focusable(false)
-      .onReady(() => {
-        this.ready = true;
-        this.draw();
-      })
-      .onAreaChange(() => {
-        this.draw();
-      })
   }
 }
 
@@ -389,46 +288,35 @@ struct CapsuleZoomResetPill {
   @Event onHaptic: () => void = () => {};
 
   @Local private pressed: boolean = false;
-  @Local private pillW: number = 0;
-  @Local private pillH: number = 0;
+  private readonly rimModifier: GlassRimDrawModifier = new GlassRimDrawModifier(
+    RcRadii.pill,
+    0.9,
+    CAPSULE_LENS_RIM_STOPS,
+  );
+  private readonly hdsEffectModifier: OptionalHdsEffectModifier =
+    new OptionalHdsEffectModifier(createHdsInteractiveEffect());
 
   build() {
     Stack({ alignContent: Alignment.Center }) {
       Text(this.label)
         .fontSize(this.fontSize)
         .fontWeight(FontWeight.Bold)
-        .fontColor(MobileUiTokens.capsuleToggleActiveInk)
+        .fontColor(CAPSULE_ACTIVE_INK)
         .maxLines(1)
         .padding({ left: this.hPad, right: this.hPad })
-
-      if (this.pillW > 0 && this.pillH > 0) {
-        GlassRimStroke({
-          strokeW: this.pillW,
-          strokeH: this.pillH,
-          cornerRadius: this.pillH * 0.5,
-          strokeWidth: 0.9,
-          stops: CAPSULE_LENS_RIM_STOPS,
-        })
-      }
     }
     .height(this.pillHeight)
     .borderRadius(RcRadii.pill)
     .clip(true)
-    .backgroundColor(MobileUiTokens.capsuleToggleActiveFill)
+    .backgroundColor(GLASS_ACTIVE_PILL_BG)
+    .drawModifier(this.rimModifier)
+    .attributeModifier(this.hdsEffectModifier)
     .scale({
       x: this.pressed ? SCALE_PRESS_BUTTON : 1.0,
       y: this.pressed ? SCALE_PRESS_BUTTON : 1.0,
     })
     .animation(MotionParams.liquidPress(this.pressed))
     .accessibilityText(this.accessibilityLabel)
-    .onAreaChange((_oldArea: Area, newArea: Area) => {
-      const w: number = typeof newArea.width === 'number' ? newArea.width : 0;
-      const h: number = typeof newArea.height === 'number' ? newArea.height : 0;
-      if (w > 0 && h > 0 && (Math.abs(w - this.pillW) > 0.5 || Math.abs(h - this.pillH) > 0.5)) {
-        this.pillW = w;
-        this.pillH = h;
-      }
-    })
     .onTouch((event: TouchEvent) => {
       if (event.type === TouchType.Down) {
         this.pressed = true;
@@ -462,44 +350,37 @@ struct CapsuleIconButton {
   @Event onHaptic: () => void = () => {};
 
   @Local private pressed: boolean = false;
+  private readonly activeRimModifier: GlassRimDrawModifier = new GlassRimDrawModifier(
+    RcRadii.pill,
+    0.9,
+    CAPSULE_LENS_RIM_STOPS,
+  );
+  private readonly hdsEffectModifier: OptionalHdsEffectModifier =
+    new OptionalHdsEffectModifier(createHdsInteractiveEffect());
 
   build() {
     Stack({ alignContent: Alignment.Center }) {
-      // Neutral active toggle fill + 0.9vp gradient rim (no dark drop shadow)
-      Stack({ alignContent: Alignment.Center }) {
-        Column()
-          .width(this.buttonSize)
-          .height(this.buttonSize)
-          .borderRadius(RcRadii.pill)
-          .backgroundColor(MobileUiTokens.capsuleToggleActiveFill)
-          .hitTestBehavior(HitTestMode.None)
-          .focusable(false)
-
-        GlassRimStroke({
-          strokeW: this.buttonSize,
-          strokeH: this.buttonSize,
-          cornerRadius: this.buttonSize * 0.5,
-          strokeWidth: 0.9,
-          stops: CAPSULE_LENS_RIM_STOPS,
+      // White glass active toggle fill + cached GlassRimDrawModifier rim
+      Column()
+        .width(this.buttonSize)
+        .height(this.buttonSize)
+        .borderRadius(RcRadii.pill)
+        .clip(true)
+        .backgroundColor(GLASS_ACTIVE_PILL_BG)
+        .drawModifier(this.activeRimModifier)
+        .opacity(this.active ? 1.0 : 0.0)
+        .scale({
+          x: this.active ? 1.0 : 0.84,
+          y: this.active ? 1.0 : 0.84,
         })
-      }
-      .width(this.buttonSize)
-      .height(this.buttonSize)
-      .borderRadius(RcRadii.pill)
-      .clip(true)
-      .opacity(this.active ? 1.0 : 0.0)
-      .scale({
-        x: this.active ? 1.0 : 0.84,
-        y: this.active ? 1.0 : 0.84,
-      })
-      .animation(MotionParams.fade(180))
-      .hitTestBehavior(HitTestMode.None)
-      .focusable(false)
+        .animation(MotionParams.fade(180))
+        .hitTestBehavior(HitTestMode.None)
+        .focusable(false)
 
       if (this.useVirtualKbmIcon) {
         VirtualKbmIconGlyph({
           iconSize: this.iconSize,
-          color: this.active ? MobileUiTokens.capsuleToggleActiveInk : CAPSULE_IDLE_INK,
+          color: this.active ? CAPSULE_ACTIVE_INK : CAPSULE_IDLE_INK,
         })
       } else if (this.useBackArrow) {
         BackArrowIcon({ iconSize: this.iconSize, tint: CAPSULE_IDLE_INK })
@@ -508,13 +389,13 @@ struct CapsuleIconButton {
           .width(this.iconSize)
           .height(this.iconSize)
           .objectFit(ImageFit.Contain)
-          .fillColor(this.active ? MobileUiTokens.capsuleToggleActiveInk : CAPSULE_IDLE_INK)
+          .fillColor(this.active ? CAPSULE_ACTIVE_INK : CAPSULE_IDLE_INK)
           .draggable(false)
       } else {
         SymbolGlyph(this.symbol)
           .fontSize(this.iconSize)
           .fontWeight(this.active ? FontWeight.Medium : FontWeight.Regular)
-          .fontColor([this.active ? MobileUiTokens.capsuleToggleActiveInk : CAPSULE_IDLE_INK])
+          .fontColor([this.active ? CAPSULE_ACTIVE_INK : CAPSULE_IDLE_INK])
           .renderingStrategy(SymbolRenderingStrategy.SINGLE)
       }
 
@@ -535,6 +416,7 @@ struct CapsuleIconButton {
     .height(this.buttonSize)
     .borderRadius(RcRadii.pill)
     .clip(true)
+    .attributeModifier(this.hdsEffectModifier)
     .scale({
       x: this.pressed ? SCALE_PRESS_BUTTON : 1.0,
       y: this.pressed ? SCALE_PRESS_BUTTON : 1.0,
@@ -605,11 +487,19 @@ export struct FullscreenToolbar {
   @Local private previewEdge: CapsuleEdge | null = null;
   @Local private dimmed: boolean = false;
   @Local private edgeTabDimmed: boolean = false;
+  @Local private blurActive: boolean = false;
   @Local private animScale: number = 1.0;
   @Local private sheenW: number = 0;
   @Local private sheenH: number = 0;
 
   private readonly env: WindowEnvStore = windowEnv;
+  private readonly capsuleRimModifier: GlassRimDrawModifier = new GlassRimDrawModifier(
+    RcRadii.pill,
+    1.0,
+    CAPSULE_SPECULAR_RIM_STOPS,
+  );
+  private readonly hdsEffectModifier: OptionalHdsEffectModifier =
+    new OptionalHdsEffectModifier(createHdsInteractiveEffect());
   private containerW: number = 0;
   private containerH: number = 0;
   private capsuleW: number = 190;
@@ -630,6 +520,7 @@ export struct FullscreenToolbar {
   private longPressTimerId: number = -1;
   private dimTimerId: number = -1;
   private edgeTabDimTimerId: number = -1;
+  private blurIdleTimerId: number = -1;
 
   @Computed
   get showZoomPill(): boolean {
@@ -667,8 +558,17 @@ export struct FullscreenToolbar {
   }
 
   @Computed
+  get useLiveBlur(): boolean {
+    if (!this.hasLiveBackdrop || this.isCollapsedEdgeTab || this.isIdleDimmed || this.menuExpanded) {
+      return false;
+    }
+    return (this.blurActive || this.dragging || this.inputBarOpen) &&
+      this.effectiveBlurRadius > 0;
+  }
+
+  @Computed
   get capsuleFillStops(): Array<[string, number]> {
-    const base: Array<[string, number]> = this.hasLiveBackdrop ? CAPSULE_AIR_FILL : CAPSULE_FALLBACK_FILL;
+    const base: Array<[string, number]> = this.useLiveBlur ? CAPSULE_AIR_FILL : CAPSULE_FALLBACK_FILL;
     return scaleGlassGradientStops(base, this.effectiveGlassTranslucency, 0.45);
   }
 
@@ -697,11 +597,18 @@ export struct FullscreenToolbar {
     }
   }
 
+  @Monitor('dimmed', 'dragging', 'menuExpanded', 'inputBarOpen')
+  onCapsuleVisualStateChanged(): void {
+    this.syncCapsuleRim();
+  }
+
   @Monitor('dimTrigger')
   onExternalDimTrigger(): void {
     if (!this.menuExpanded && !this.inputBarOpen && !this.dragging) {
       this.dimmed = true;
+      this.blurActive = false;
       this.clearDimTimer();
+      this.clearBlurIdleTimer();
       this.syncEdgeTabDimTimer();
       this.emitBlockedRect();
     }
@@ -711,11 +618,15 @@ export struct FullscreenToolbar {
   onMenuExpandedChanged(): void {
     if (this.menuExpanded) {
       this.dimmed = false;
+      this.blurActive = false;
       this.clearDimTimer();
+      this.clearBlurIdleTimer();
       this.syncEdgeTabDimTimer();
       this.emitBlockedRect();
     } else {
+      this.blurActive = true;
       this.syncEdgeTabDimTimer();
+      this.scheduleBlurIdleDisable();
       this.scheduleIdleDim();
     }
   }
@@ -724,11 +635,14 @@ export struct FullscreenToolbar {
   onInputBarOpenChanged(): void {
     if (this.inputBarOpen) {
       this.dimmed = false;
+      this.blurActive = true;
       this.clearDimTimer();
+      this.clearBlurIdleTimer();
       this.syncEdgeTabDimTimer();
       this.emitBlockedRect();
     } else {
       this.syncEdgeTabDimTimer();
+      this.scheduleBlurIdleDisable();
       this.scheduleIdleDim();
     }
   }
@@ -741,6 +655,9 @@ export struct FullscreenToolbar {
 
   aboutToAppear(): void {
     this.animScale = this.capsuleScale;
+    this.blurActive = true;
+    this.syncCapsuleRim();
+    this.scheduleBlurIdleDisable();
     this.scheduleIdleDim();
   }
 
@@ -748,6 +665,42 @@ export struct FullscreenToolbar {
     this.clearDimTimer();
     this.clearLongPressTimer();
     this.clearEdgeTabDimTimer();
+    this.clearBlurIdleTimer();
+  }
+
+  private syncCapsuleRim(): void {
+    if (this.isIdleDimmed) {
+      this.capsuleRimModifier.update(RcRadii.pill, 0.65, CAPSULE_DIMMED_RIM_STOPS);
+    } else if (this.dragging) {
+      this.capsuleRimModifier.update(RcRadii.pill, 1.0, CAPSULE_DRAG_RIM_STOPS);
+    } else {
+      this.capsuleRimModifier.update(RcRadii.pill, 1.0, CAPSULE_SPECULAR_RIM_STOPS);
+    }
+  }
+
+  private clearBlurIdleTimer(): void {
+    if (this.blurIdleTimerId >= 0) {
+      clearTimeout(this.blurIdleTimerId);
+      this.blurIdleTimerId = -1;
+    }
+  }
+
+  private scheduleBlurIdleDisable(): void {
+    this.clearBlurIdleTimer();
+    if (this.menuExpanded) {
+      this.blurActive = false;
+      return;
+    }
+    if (this.inputBarOpen || this.dragging) {
+      this.blurActive = true;
+      return;
+    }
+    this.blurIdleTimerId = setTimeout(() => {
+      this.blurIdleTimerId = -1;
+      if (!this.menuExpanded && !this.inputBarOpen && !this.dragging) {
+        this.blurActive = false;
+      }
+    }, BLUR_IDLE_DISABLE_MS);
   }
 
   private clearDimTimer(): void {
@@ -811,6 +764,8 @@ export struct FullscreenToolbar {
   }
 
   private wakeCapsule(): void {
+    this.blurActive = true;
+    this.scheduleBlurIdleDisable();
     if (this.dimmed) {
       this.dimmed = false;
       this.syncEdgeTabDimTimer();
@@ -1055,6 +1010,8 @@ export struct FullscreenToolbar {
         this.dragging = true;
         this.wasDraggingThisGesture = true;
         this.previewEdge = null;
+        this.blurActive = true;
+        this.clearBlurIdleTimer();
         this.clearDimTimer();
         this.onHaptic();
       }, LONG_PRESS_DRAG_MS);
@@ -1115,6 +1072,7 @@ export struct FullscreenToolbar {
       if (wasDragging) {
         this.snapToEdge(snapEdge);
       }
+      this.scheduleBlurIdleDisable();
       this.scheduleIdleDim();
     }
   }
@@ -1179,8 +1137,10 @@ export struct FullscreenToolbar {
       this.onHaptic();
     }
     this.dimmed = false;
+    this.blurActive = true;
     this.syncEdgeTabDimTimer();
     this.emitBlockedRect();
+    this.scheduleBlurIdleDisable();
     this.scheduleIdleDim();
   }
 
@@ -1615,29 +1575,25 @@ export struct FullscreenToolbar {
               })
             }
 
-            // 4-stop diagonal specular rim, drag rim, and 1vp inset inner meniscus (non-hit-tested sibling)
-            if (this.sheenW > 0 && this.sheenH > 0) {
-              CapsuleRimCanvas({
-                rimW: this.sheenW,
-                rimH: this.sheenH,
-                dimmed: this.isIdleDimmed,
-                dragging: this.dragging,
-              })
-                .hitTestBehavior(HitTestMode.None)
-            }
           }
           .borderRadius(RcRadii.pill)
           .clip(true)
-          .backgroundEffect({
-            radius: this.effectiveBlurRadius,
-            saturation: this.hasLiveBackdrop ? 2.0 : 1.0,
-            brightness: 1.0,
-            color: '#00000000',
-          })
+          .backgroundEffect(
+            this.useLiveBlur
+              ? {
+                radius: this.effectiveBlurRadius,
+                saturation: 1.15,
+                brightness: 1.0,
+                color: '#00000000',
+              }
+              : undefined,
+          )
           .linearGradient({
             angle: 180,
             colors: this.capsuleFillStops,
           })
+          .drawModifier(this.capsuleRimModifier)
+          .attributeModifier(this.hdsEffectModifier)
           .shadow(
             this.isIdleDimmed
               ? {

@@ -449,7 +449,7 @@ export struct FullscreenScreen {
   private lastAutoFocusMonitor: number = -1;
   private lastAutoFocusHwnd: string = '';
   private lastDirectLiftAnchor: Offset | null = null;
-  private gameMouseArmedOnMenuOpen: boolean = false;
+  @Local private gameMouseArmedOnMenuOpen: boolean = false;
   private gameMouseNoticeShown: boolean = false;
   private everConnected: boolean = false;
   private wasReconnect: boolean = false;
@@ -3665,9 +3665,9 @@ export struct FullscreenScreen {
           visible: this.menuExpanded,
           page: this.controlCenterPage,
           onPageChange: (next: ControlCenterPage): void => this.setControlCenterPage(next),
-        backdrop: this.activeBackdrop,
         deviceName: this.store.activeDevice !== null ? this.store.activeDevice.name : '',
         vpnDegraded: this.store.proxyVpnActive,
+        sessionPaused: this.store.sessionPhase === SessionPhase.Paused,
         hostMac: this.store.hostMac,
         hostLinux: this.store.hostLinux,
         touchMode: this.store.touchMode,
@@ -3678,6 +3678,7 @@ export struct FullscreenScreen {
         hasOwnRelay: this.store.ownRelayCount > 0,
         edgeAutoHide: this.edgeAutoHide,
         canCaptureMouse: this.gameMouse !== null && this.gameMouse.supported,
+        gameMouseActive: this.gameMouseArmed || this.gameMouseArmedOnMenuOpen || this.pendingManualMouseCapture,
         clipboardSyncEnabled: this.store.clipboardSyncEnabled,
         fileTransfers: this.store.fileTransfers,
         monitors: this.store.monitors,
@@ -3700,6 +3701,7 @@ export struct FullscreenScreen {
         feedbackPrefs: this.store.feedbackPrefs,
         virtualGamepadOpen: this.store.virtualGamepadOpen,
         gamepadDriverStatus: this.store.gamepadDriverStatus,
+        gamepadDriverError: this.store.gamepadDriverError,
         gamepadLayout: this.gamepadLayout,
         virtualKbmOpen: this.store.virtualKbmOpen,
         kbmProfiles: this.store.kbmProfiles,
@@ -3711,10 +3713,6 @@ export struct FullscreenScreen {
         morphWidthPct: this.morphWidthPct,
         onDismiss: (): void => {
           this.closeMenu();
-        },
-        onDisconnect: (): void => {
-          this.closeMenu();
-          this.onDisconnect();
         },
         onSelectMonitor: (index: number): void => {
           this.store.selectMonitor(index);
@@ -3828,6 +3826,18 @@ export struct FullscreenScreen {
         onCaptureMouse: (): void => {
           this.pendingManualMouseCapture = true;
           this.closeMenu();
+        },
+        onToggleGameMouse: (): void => {
+          if (this.gameMouseArmed || this.gameMouseArmedOnMenuOpen || this.pendingManualMouseCapture) {
+            this.pendingManualMouseCapture = false;
+            this.gameMouseArmedOnMenuOpen = false;
+            if (this.gameMouse !== null) {
+              this.gameMouse.releaseByUser();
+            }
+          } else if (this.gameMouse !== null && this.gameMouse.supported) {
+            this.pendingManualMouseCapture = true;
+            this.closeMenu();
+          }
         },
         onUpdateFeedbackPrefs: (next: FeedbackPrefs): void => {
           this.store.updateFeedbackPrefs(next);

@@ -2,7 +2,7 @@ import { LengthMetrics } from '@kit.ArkUI';
 import { KeyCode } from '@kit.InputKit';
 import { windowEnv, WindowEnvStore } from '../state/WindowEnvStore';
 import { RcSymbols } from './DesignSystem';
-import { GlassRimStroke } from './GlassBackdrop';
+import { GlassRimDrawModifier, OHOS_EMPHASIZE_COLOR } from './OhosGlassEffect';
 import {
   MAC_CUSTOM_KEY_CHOICES,
   MAC_CUSTOM_MODIFIERS,
@@ -1080,17 +1080,24 @@ export struct MorphShortcutCustomizerContent {
   @Local private draggingId: string | null = null;
   @Local private overId: string | null = null;
   @Local private sliderDragging: boolean = false;
+  @Local private previewWidthPct: number | null = null;
   @Local private customBuilderOpen: boolean = false;
   @Local private customMods: number[] = [Scan.WIN];
   @Local private customKeyIndex: number = 12; // 'M'
   @Local private customNameDraft: string = '';
   @Local private widthTrackW: number = 0;
-  @Local private leftCardW: number = 0;
-  @Local private leftCardH: number = 0;
-  @Local private rightCardW: number = 0;
-  @Local private rightCardH: number = 0;
 
   private env: WindowEnvStore = windowEnv;
+  private readonly leftCardRimModifier: GlassRimDrawModifier = new GlassRimDrawModifier(
+    20,
+    0.9,
+    L2_SPECULAR_RIM_STOPS,
+  );
+  private readonly rightCardRimModifier: GlassRimDrawModifier = new GlassRimDrawModifier(
+    20,
+    0.9,
+    L2_SPECULAR_RIM_STOPS,
+  );
   private readonly chipBounds: Map<string, MorphRect> = new Map<string, MorphRect>();
   private holdTimer: number = -1;
   private chipDownX: number = 0;
@@ -1102,6 +1109,7 @@ export struct MorphShortcutCustomizerContent {
 
   aboutToDisappear(): void {
     this.clearHoldTimer();
+    this.previewWidthPct = null;
     this.setSliderDragging(false);
   }
 
@@ -1159,6 +1167,11 @@ export struct MorphShortcutCustomizerContent {
   @Computed
   get clampedWidthPct(): number {
     return clampMorphWidthPct(this.widthPct);
+  }
+
+  @Computed
+  get displayWidthPct(): number {
+    return this.previewWidthPct !== null ? this.previewWidthPct : this.clampedWidthPct;
   }
 
   @Computed
@@ -1394,23 +1407,30 @@ export struct MorphShortcutCustomizerContent {
       .width('100%')
       .align(Alignment.Top)
       .scrollBar(BarState.Auto)
-      .enableScrollInteraction(this.draggingId === null && !this.sliderDragging)
+      .enableScrollInteraction(this.draggingId === null)
     }
     .width('100%')
     .height('100%')
   }
 
-  private emitWidthFromLocalX(localX: number): void {
+  private extractWidthGestureLocalX(event: GestureEvent): number | null {
+    if (event.fingerList && event.fingerList.length > 0) {
+      const finger: FingerInfo = event.fingerList[0];
+      if (finger !== undefined && finger !== null && Number.isFinite(finger.localX)) {
+        return finger.localX;
+      }
+    }
+    return null;
+  }
+
+  private computeWidthPctFromLocalX(localX: number): number | null {
     if (this.widthTrackW <= 1) {
-      return;
+      return null;
     }
     const frac: number = Math.max(0, Math.min(1, localX / this.widthTrackW));
-    const nextPct: number = clampMorphWidthPct(
+    return clampMorphWidthPct(
       Math.round(MIN_MORPH_WIDTH_PCT + frac * (MAX_MORPH_WIDTH_PCT - MIN_MORPH_WIDTH_PCT)),
     );
-    if (nextPct !== this.clampedWidthPct) {
-      this.onWidthPctChange(nextPct);
-    }
   }
 
   @Builder
@@ -1481,9 +1501,9 @@ export struct MorphShortcutCustomizerContent {
               .layoutWeight(1)
 
             Text(
-              this.clampedWidthPct >= MAX_MORPH_WIDTH_PCT
+              this.displayWidthPct >= MAX_MORPH_WIDTH_PCT
                 ? (this.isEn ? 'Full · 100%' : '满宽 · 100%')
-                : `${this.clampedWidthPct}%`,
+                : `${this.displayWidthPct}%`,
             )
               .fontColor('#FFF5F5F7')
               .fontSize(11)
@@ -1497,7 +1517,7 @@ export struct MorphShortcutCustomizerContent {
             Column()
               .width(
                 `${Math.round(
-                  ((this.clampedWidthPct - MIN_MORPH_WIDTH_PCT) /
+                  ((this.displayWidthPct - MIN_MORPH_WIDTH_PCT) /
                     Math.max(1, MAX_MORPH_WIDTH_PCT - MIN_MORPH_WIDTH_PCT)) * 1000,
                 ) / 10}%`,
               )
@@ -1511,33 +1531,71 @@ export struct MorphShortcutCustomizerContent {
           .backgroundColor('#61000000')
           .border({ width: 0.5, color: '#1FFFFFFF', radius: 999 })
           .clip(true)
-          .hitTestBehavior(HitTestMode.Block)
           .onAreaChange((_oldArea: Area, newArea: Area) => {
             const w: number = typeof newArea.width === 'number' ? newArea.width : 0;
             if (w > 0) {
               this.widthTrackW = w;
             }
           })
-          .onTouch((event: TouchEvent) => {
-            event.stopPropagation();
-            if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
-              this.setSliderDragging(false);
-              return;
-            }
-            const pt: TouchObject | undefined =
-              event.changedTouches.length > 0
-                ? event.changedTouches[0]
-                : (event.touches.length > 0 ? event.touches[0] : undefined);
-            if (pt === undefined) {
-              return;
-            }
-            if (event.type === TouchType.Down) {
-              this.setSliderDragging(true);
-              this.emitWidthFromLocalX(pt.x);
-            } else if (event.type === TouchType.Move) {
-              this.emitWidthFromLocalX(pt.x);
-            }
-          })
+          .gesture(
+            GestureGroup(
+              GestureMode.Exclusive,
+              PanGesture({ fingers: 1, direction: PanDirection.Horizontal, distance: 4 })
+                .onActionStart((event: GestureEvent): void => {
+                  this.setSliderDragging(true);
+                  const localX: number | null = this.extractWidthGestureLocalX(event);
+                  const nextPct: number | null = localX !== null
+                    ? this.computeWidthPctFromLocalX(localX)
+                    : this.clampedWidthPct;
+                  if (nextPct !== null) {
+                    this.previewWidthPct = nextPct;
+                  }
+                })
+                .onActionUpdate((event: GestureEvent): void => {
+                  if (!this.sliderDragging) {
+                    return;
+                  }
+                  const localX: number | null = this.extractWidthGestureLocalX(event);
+                  if (localX === null) {
+                    return;
+                  }
+                  const nextPct: number | null = this.computeWidthPctFromLocalX(localX);
+                  if (nextPct !== null && nextPct !== this.previewWidthPct) {
+                    this.previewWidthPct = nextPct;
+                  }
+                })
+                .onActionEnd((event: GestureEvent): void => {
+                  if (!this.sliderDragging) {
+                    return;
+                  }
+                  const localX: number | null = this.extractWidthGestureLocalX(event);
+                  const computed: number | null = localX !== null
+                    ? this.computeWidthPctFromLocalX(localX)
+                    : null;
+                  const finalPct: number | null = computed !== null ? computed : this.previewWidthPct;
+                  this.previewWidthPct = null;
+                  this.setSliderDragging(false);
+                  if (finalPct !== null && finalPct !== this.clampedWidthPct) {
+                    this.onWidthPctChange(finalPct);
+                  }
+                })
+                .onActionCancel((): void => {
+                  this.previewWidthPct = null;
+                  this.setSliderDragging(false);
+                }),
+              TapGesture({ count: 1 })
+                .onAction((event: GestureEvent): void => {
+                  const localX: number | null = this.extractWidthGestureLocalX(event);
+                  if (localX === null) {
+                    return;
+                  }
+                  const nextPct: number | null = this.computeWidthPctFromLocalX(localX);
+                  if (nextPct !== null && nextPct !== this.clampedWidthPct) {
+                    this.onWidthPctChange(nextPct);
+                  }
+                }),
+            ),
+          )
         }
         .width('100%')
 
@@ -1608,7 +1666,7 @@ export struct MorphShortcutCustomizerContent {
             .backgroundColor('#FFFFFFFF')
             .border({
               width: this.overId === def.id ? 1.5 : 0,
-              color: this.overId === def.id ? '#FF0A84FF' : '#00000000',
+              color: this.overId === def.id ? OHOS_EMPHASIZE_COLOR : '#00000000',
               radius: 999,
             })
             .padding({ left: 8, right: 5 })
@@ -1633,24 +1691,7 @@ export struct MorphShortcutCustomizerContent {
       .clip(true)
       .linearGradient({ angle: 135, colors: L2_CARD_BG_GRADIENT })
       .padding({ left: 13, right: 13, top: 11, bottom: 11 })
-      .onAreaChange((_oldVal: Area, newVal: Area) => {
-        const w: number = typeof newVal.width === 'number' ? newVal.width : 0;
-        const h: number = typeof newVal.height === 'number' ? newVal.height : 0;
-        if (Math.abs(w - this.leftCardW) > 0.5 || Math.abs(h - this.leftCardH) > 0.5) {
-          this.leftCardW = w;
-          this.leftCardH = h;
-        }
-      })
-
-      if (this.leftCardW > 0 && this.leftCardH > 0) {
-        GlassRimStroke({
-          strokeW: this.leftCardW,
-          strokeH: this.leftCardH,
-          cornerRadius: 20,
-          strokeWidth: 0.9,
-          stops: L2_SPECULAR_RIM_STOPS,
-        })
-      }
+      .drawModifier(this.leftCardRimModifier)
     }
     .width('100%')
   }
@@ -1887,24 +1928,7 @@ export struct MorphShortcutCustomizerContent {
       .clip(true)
       .linearGradient({ angle: 135, colors: L2_CARD_BG_GRADIENT })
       .padding({ left: 13, right: 13, top: 11, bottom: 11 })
-      .onAreaChange((_oldVal: Area, newVal: Area) => {
-        const w: number = typeof newVal.width === 'number' ? newVal.width : 0;
-        const h: number = typeof newVal.height === 'number' ? newVal.height : 0;
-        if (Math.abs(w - this.rightCardW) > 0.5 || Math.abs(h - this.rightCardH) > 0.5) {
-          this.rightCardW = w;
-          this.rightCardH = h;
-        }
-      })
-
-      if (this.rightCardW > 0 && this.rightCardH > 0) {
-        GlassRimStroke({
-          strokeW: this.rightCardW,
-          strokeH: this.rightCardH,
-          cornerRadius: 20,
-          strokeWidth: 0.9,
-          stops: L2_SPECULAR_RIM_STOPS,
-        })
-      }
+      .drawModifier(this.rightCardRimModifier)
     }
     .width('100%')
   }

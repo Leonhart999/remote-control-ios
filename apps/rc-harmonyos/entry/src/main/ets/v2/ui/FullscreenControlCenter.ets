@@ -37,7 +37,6 @@ import { liveStatsStore, LiveStatsStore } from '../state/LiveStatsStore';
 import { windowEnv, WindowEnvStore } from '../state/WindowEnvStore';
 import {
   BackArrowIcon,
-  FloatingGlass,
   HairlineDivider,
   LiquidRowPillButton,
   PillButtonStyle,
@@ -48,12 +47,28 @@ import {
 } from './DesignSystem';
 import { FeedbackMatrix } from './FeedbackMatrix';
 import { formatFileSize } from './FileActions';
-import { GlassBackdrop, GlassRimStroke } from './GlassBackdrop';
+import {
+  createHdsInteractiveEffect,
+  DARK_OVERLAY_TEXT_MUTED,
+  DARK_OVERLAY_TEXT_PRIMARY,
+  DARK_OVERLAY_TEXT_SECONDARY,
+  GLASS_ACTIVE_PILL_BG,
+  GLASS_ACTIVE_PILL_INK,
+  GlassRimDrawModifier,
+  OHOS_EMPHASIZE_COLOR,
+} from './OhosGlassEffect';
 import { MobileUiTokens, MobileUiStrings as Texts } from './MobileUiSpec';
 import { MorphShortcutCustomizerContent } from './MorphKeyBar';
 import { ControlCenterGuidePage } from './OnboardingGuide';
 import { DEFAULT_MORPH_WIDTH_PCT, MorphShortcutDef } from './KeyboardCatalog';
-import { argbToCssRgba, DarkRcPalette, RcRadii } from './Theme';
+import {
+  applyGlassTranslucencyToColor,
+  argbToCssRgba,
+  DarkRcPalette,
+  RcRadii,
+  scaleGlassBlurRadius,
+  scaleGlassGradientStops,
+} from './Theme';
 import { VirtualGamepadHaptics } from './TouchHaptics';
 import { MonitorDpiRow } from './VirtualDisplayUi';
 import { ControlCenterKbmPage, ControlCenterKbmProfilesPage } from './VirtualKbmControlCenter';
@@ -80,15 +95,21 @@ interface SegOption {
 }
 
 const CC = MobileUiTokens.controlCenter;
-const CC_FROSTED_FILL: Array<[string, number]> = [['#87121622', 0], ['#970B0E17', 1]];
-const CARD_BG: string = '#14FFFFFF';
-const CARD_GRADIENT: Array<[string, number]> = [['#1BFFFFFF', 0.0], ['#13FFFFFF', 1.0]];
+const CARD_GRADIENT: Array<[string, number]> = [['#22FFFFFF', 0.0], ['#14FFFFFF', 1.0]];
+const DETAIL_SHEET_GRADIENT: Array<[string, number]> = [['#2E1E2433', 0.0], ['#4412151E', 1.0]];
 const PING_GREEN: string = '#FF6AF292';
 const CC_MUTED_CORAL: string = '#FFFFA69E';
 const CC_DANGER: string = '#FFFF6961';
 const CC_DANGER_BG: string = '#29FF453A';
 const CC_WARN: string = '#FFFFD166';
-const CC_TRACK_RIM: string = '#21FFFFFF';
+const CC_TRACK_RIM: string = '#24FFFFFF';
+
+// Modular tile icon tints (aligned with iOS 26 Control Center category accents)
+const TINT_QUALITY: string = '#FF5AC8FA';
+const TINT_SECURITY: string = '#FF30D158';
+const TINT_SHORTCUTS: string = '#FFC4BAFF';
+const TINT_FEEDBACK: string = '#FFFF9F0A';
+const TINT_GUIDE: string = '#FF64D2FF';
 
 const CC_GLASS_RIM_STOPS: Array<[number, string]> = [
   [0.00, '#85FFFFFF'],
@@ -97,171 +118,112 @@ const CC_GLASS_RIM_STOPS: Array<[number, string]> = [
   [1.00, '#47FFFFFF'],
 ];
 
-const CC_WHITE_ACTIVE_RIM_STOPS: Array<[number, string]> = [
-  [0.00, '#FFFFFFFF'],
-  [0.40, '#73FFFFFF'],
-  [0.64, '#33FFFFFF'],
-  [1.00, '#C7FFFFFF'],
+const CC_ACTIVE_RIM_STOPS: Array<[number, string]> = [
+  [0.00, '#D9FFFFFF'],
+  [0.40, '#66FFFFFF'],
+  [0.64, '#29FFFFFF'],
+  [1.00, '#A3FFFFFF'],
 ];
 
-const CC_SHEET_OPTICAL_RIM_STOPS: Array<[number, string]> = [
-  [0.00, '#A3FFFFFF'],
-  [0.36, '#29FFFFFF'],
-  [0.60, '#0DFFFFFF'],
-  [1.00, '#5CFFFFFF'],
+const CC_SHEET_RIM_STOPS: Array<[number, string]> = [
+  [0.00, '#48FFFFFF'],
+  [0.50, '#1AFFFFFF'],
+  [1.00, '#28FFFFFF'],
 ];
+
+function clampVal(v: number, min: number, max: number): number {
+  if (v < min) {
+    return min;
+  }
+  if (v > max) {
+    return max;
+  }
+  return v;
+}
 
 /**
- * Reusable directional 135-degree optical glass rim wrapper matching Android
- * `CcGlassRimBrush` / `CcWhiteActiveRimBrush` without using `.overlay()`.
+ * Applies optional API 20+ HDS interactive border point-light + press shadow without
+ * touching `.visualEffect` on API < 20 targets.
+ */
+class HdsInteractiveModifier implements AttributeModifier<CommonAttribute> {
+  private readonly effect: VisualEffect | undefined;
+
+  constructor() {
+    this.effect = createHdsInteractiveEffect();
+  }
+
+  applyNormalAttribute(instance: CommonAttribute): void {
+    if (this.effect !== undefined) {
+      instance.visualEffect(this.effect);
+    }
+  }
+}
+
+const SHARED_HDS_MODIFIER: HdsInteractiveModifier = new HdsInteractiveModifier();
+
+/**
+ * Unblurred programmatic glass container with native `GlassRimDrawModifier` specular rim.
+ * Never mounts `backgroundEffect` or `backgroundBlurStyle` (Plan D Option 1 single-layer blur).
  */
 @ComponentV2
-struct CcGlassRimCard {
-  @Param cornerRadius: number = 20;
-  @Param strokeWidth: number = 0.75;
+struct CcGlassCard {
+  @Param cornerRadius: number = 22;
+  @Param strokeWidth: number = 0.8;
   @Param activeRim: boolean = false;
   @Param fillColor: string = '';
   @Param useCardGradient: boolean = true;
+  @Param interactive: boolean = false;
   @Param fillWidth: boolean = true;
   @Param fillHeight: boolean = false;
   @BuilderParam content: () => void = this.emptyContent;
 
-  @Local private boxW: number = 0;
-  @Local private boxH: number = 0;
+  private readonly env: WindowEnvStore = windowEnv;
+  private readonly rimModifier: GlassRimDrawModifier = new GlassRimDrawModifier(22, 0.8, CC_GLASS_RIM_STOPS);
+
+  @Computed
+  get cardGradient(): Array<[string, number]> {
+    return scaleGlassGradientStops(CARD_GRADIENT, this.env.glassTranslucency, 0.35, 1.35);
+  }
+
+  @Monitor('cornerRadius', 'strokeWidth', 'activeRim')
+  onRimPropsChange(): void {
+    this.rimModifier.update(
+      this.cornerRadius,
+      this.strokeWidth,
+      this.activeRim ? CC_ACTIVE_RIM_STOPS : CC_GLASS_RIM_STOPS,
+    );
+  }
+
+  aboutToAppear(): void {
+    this.onRimPropsChange();
+  }
 
   @Builder
   private emptyContent(): void {
   }
 
-  @Builder
-  private buildRim(): void {
-    if (this.boxW > 0 && this.boxH > 0) {
-      GlassRimStroke({
-        strokeW: this.boxW,
-        strokeH: this.boxH,
-        cornerRadius: Math.min(this.cornerRadius, Math.min(this.boxW, this.boxH) / 2),
-        strokeWidth: this.strokeWidth,
-        stops: this.activeRim ? CC_WHITE_ACTIVE_RIM_STOPS : CC_GLASS_RIM_STOPS,
-      })
-      .position({ x: 0, y: 0 })
-      .hitTestBehavior(HitTestMode.None)
-    }
-  }
-
   build() {
     Stack({ alignContent: Alignment.TopStart }) {
       this.content()
-      this.buildRim()
     }
     .width(this.fillWidth ? '100%' : 'auto')
     .height(this.fillHeight ? '100%' : 'auto')
     .borderRadius(this.cornerRadius)
     .clip(true)
-    .backgroundColor(this.useCardGradient ? Color.Transparent : (this.fillColor.length > 0 ? this.fillColor : CARD_BG))
-    .linearGradient(this.useCardGradient ? { angle: 135, colors: CARD_GRADIENT } : undefined)
-    .onAreaChange((_oldArea: Area, newArea: Area) => {
-      const w: number = typeof newArea.width === 'number' ? newArea.width : 0;
-      const h: number = typeof newArea.height === 'number' ? newArea.height : 0;
-      if (w > 0 && h > 0 && (Math.abs(w - this.boxW) > 0.5 || Math.abs(h - this.boxH) > 0.5)) {
-        this.boxW = w;
-        this.boxH = h;
-      }
-    })
+    .backgroundColor(this.useCardGradient ? Color.Transparent : (this.fillColor.length > 0 ? this.fillColor : '#1AFFFFFF'))
+    .linearGradient(this.useCardGradient ? { angle: 135, colors: this.cardGradient } : undefined)
+    .drawModifier(this.rimModifier)
+    .attributeModifier(this.interactive ? SHARED_HDS_MODIFIER : undefined)
   }
 }
 
 /**
- * Subtle top-left and bottom-right radial corner highlights + 1.25vp optical rim
- * for the outer Control Center glass sheet, matching Android `ControlCenterBackdropLayers`.
- */
-@ComponentV2
-struct CcSheetOpticalOverlay {
-  @Param overlayW: number = 0;
-  @Param overlayH: number = 0;
-  @Param cornerRadius: number = 28;
-
-  private settings: RenderingContextSettings = new RenderingContextSettings(true);
-  private ctx: CanvasRenderingContext2D = new CanvasRenderingContext2D(this.settings);
-  private ready: boolean = false;
-
-  @Monitor('overlayW', 'overlayH', 'cornerRadius')
-  onMetricsChange(): void {
-    this.drawHighlights();
-  }
-
-  private drawHighlights(): void {
-    if (!this.ready) {
-      return;
-    }
-    const w: number = this.ctx.width;
-    const h: number = this.ctx.height;
-    if (w <= 0 || h <= 0) {
-      return;
-    }
-    const ctx: CanvasRenderingContext2D = this.ctx;
-    ctx.clearRect(0, 0, w, h);
-
-    // Top-left radial glass highlight (subtle specular without milky washout)
-    const tlRadius: number = w * 0.52;
-    if (tlRadius > 1) {
-      const tlGrad: CanvasGradient = ctx.createRadialGradient(w * 0.14, 0, 0, w * 0.14, 0, tlRadius);
-      tlGrad.addColorStop(0, 'rgba(255, 255, 255, 0.06)');
-      tlGrad.addColorStop(1, 'rgba(255, 255, 255, 0)');
-      ctx.fillStyle = tlGrad;
-      ctx.fillRect(0, 0, w, h);
-    }
-
-    // Bottom-right subtle counter-glow
-    const brRadius: number = w * 0.42;
-    if (brRadius > 1) {
-      const brGrad: CanvasGradient = ctx.createRadialGradient(w * 0.92, h, 0, w * 0.92, h, brRadius);
-      brGrad.addColorStop(0, 'rgba(255, 255, 255, 0.03)');
-      brGrad.addColorStop(1, 'rgba(255, 255, 255, 0)');
-      ctx.fillStyle = brGrad;
-      ctx.fillRect(0, 0, w, h);
-    }
-  }
-
-  build() {
-    Stack({ alignContent: Alignment.TopStart }) {
-      Canvas(this.ctx)
-        .width(this.overlayW)
-        .height(this.overlayH)
-        .borderRadius(this.cornerRadius)
-        .clip(true)
-        .hitTestBehavior(HitTestMode.None)
-        .focusable(false)
-        .onReady(() => {
-          this.ready = true;
-          this.drawHighlights();
-        })
-        .onAreaChange(() => {
-          this.drawHighlights();
-        })
-
-      GlassRimStroke({
-        strokeW: this.overlayW,
-        strokeH: this.overlayH,
-        cornerRadius: this.cornerRadius,
-        strokeWidth: 1.25,
-        stops: CC_SHEET_OPTICAL_RIM_STOPS,
-      })
-    }
-    .width(this.overlayW)
-    .height(this.overlayH)
-    .hitTestBehavior(HitTestMode.None)
-    .focusable(false)
-  }
-}
-
-/**
- * Crisp 14x14 smartphone / phone-muted vector icon for the Stream-to-Phone slider,
- * matching Android `Icons.Rounded.Smartphone` / `Icons.Rounded.PhonelinkOff`.
+ * Crisp 14x14 smartphone / phone-muted vector icon for the Stream-to-Phone slider.
  */
 @ComponentV2
 struct CcPhoneAudioIcon {
   @Param muted: boolean = false;
-  @Param tint: string = '#E6FFFFFF';
+  @Param tint: string = DARK_OVERLAY_TEXT_PRIMARY;
   @Param iconSize: number = 14;
 
   private settings: RenderingContextSettings = new RenderingContextSettings(true);
@@ -310,7 +272,6 @@ struct CcPhoneAudioIcon {
     ctx.closePath();
     ctx.stroke();
 
-    // Small bottom speaker/home bar
     ctx.beginPath();
     ctx.moveTo(w * 0.42, y + ph - 2.1);
     ctx.lineTo(w * 0.58, y + ph - 2.1);
@@ -340,43 +301,38 @@ struct CcPhoneAudioIcon {
   }
 }
 
-function clampVal(v: number, min: number, max: number): number {
-  if (v < min) {
-    return min;
-  }
-  if (v > max) {
-    return max;
-  }
-  return v;
-}
-
 @ComponentV2
 struct CcCircleCloseButton {
-  @Param btnSize: number = 28;
-  @Param iconSize: number = 12;
+  @Param btnSize: number = 32;
+  @Param iconSize: number = 13;
   @Param accessibilityLabel: string = 'Close';
   @Event onTap: () => void = () => {};
   @Event onHaptic: () => void = () => {};
+
+  private readonly rimModifier: GlassRimDrawModifier = new GlassRimDrawModifier(16, 0.8, CC_GLASS_RIM_STOPS);
+
+  @Monitor('btnSize')
+  onBtnSizeChange(): void {
+    this.rimModifier.update(this.btnSize / 2, 0.8, CC_GLASS_RIM_STOPS);
+  }
+
+  aboutToAppear(): void {
+    this.onBtnSizeChange();
+  }
 
   build() {
     Stack({ alignContent: Alignment.Center }) {
       SymbolGlyph(RcSymbols.CLOSE)
         .fontSize(this.iconSize)
-        .fontColor(['#E6FFFFFF'])
+        .fontColor([DARK_OVERLAY_TEXT_PRIMARY])
         .renderingStrategy(SymbolRenderingStrategy.SINGLE)
-
-      GlassRimStroke({
-        strokeW: this.btnSize,
-        strokeH: this.btnSize,
-        cornerRadius: this.btnSize / 2,
-        strokeWidth: 0.75,
-        stops: CC_GLASS_RIM_STOPS,
-      })
     }
     .width(this.btnSize)
     .height(this.btnSize)
     .borderRadius(RcRadii.pill)
-    .backgroundColor('#1AFFFFFF')
+    .backgroundColor('#24FFFFFF')
+    .drawModifier(this.rimModifier)
+    .attributeModifier(SHARED_HDS_MODIFIER)
     .accessibilityText(this.accessibilityLabel)
     .onClick(() => {
       this.onHaptic();
@@ -400,12 +356,14 @@ struct CcSubHeader {
   @Event onAction: () => void = () => {};
   @Event onHaptic: () => void = () => {};
 
+  private readonly backRim: GlassRimDrawModifier = new GlassRimDrawModifier(16, 0.75, CC_GLASS_RIM_STOPS);
+
   build() {
     Column() {
       Row({ space: 8 }) {
         Row({ space: 4 }) {
           BackArrowIcon({
-            tint: DarkRcPalette.label,
+            tint: DARK_OVERLAY_TEXT_PRIMARY,
             iconSize: 13,
             strokeWidth: 2,
           })
@@ -413,31 +371,27 @@ struct CcSubHeader {
             Text(this.backLabel)
               .fontSize(11.5)
               .fontWeight(FontWeight.Medium)
-              .fontColor(DarkRcPalette.label)
+              .fontColor(DARK_OVERLAY_TEXT_PRIMARY)
               .maxLines(1)
           }
         }
-        .height(28)
-        .padding({ left: 8, right: this.backLabel.length > 0 ? 10 : 8 })
+        .height(30)
+        .padding({ left: 9, right: this.backLabel.length > 0 ? 11 : 9 })
         .borderRadius(RcRadii.pill)
-        .backgroundColor('#17FFFFFF')
-        .border({ width: 0.5, color: '#1FFFFFFF' })
+        .backgroundColor('#1EFFFFFF')
+        .drawModifier(this.backRim)
+        .attributeModifier(SHARED_HDS_MODIFIER)
         .alignItems(VerticalAlign.Center)
         .onClick(() => {
           this.onHaptic();
           this.onBack();
         })
 
-        Column()
-          .width(0.75)
-          .height(14)
-          .backgroundColor('#26FFFFFF')
-
         Row({ space: 8 }) {
           Text(this.title)
-            .fontSize(14.5)
+            .fontSize(15)
             .fontWeight(FontWeight.Medium)
-            .fontColor(DarkRcPalette.label)
+            .fontColor(DARK_OVERLAY_TEXT_PRIMARY)
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
             .flexShrink(1)
@@ -447,14 +401,14 @@ struct CcSubHeader {
               Text(this.titleAccessoryText)
                 .fontSize(10.5)
                 .fontWeight(FontWeight.Medium)
-                .fontColor(DarkRcPalette.label2)
+                .fontColor(DARK_OVERLAY_TEXT_SECONDARY)
                 .maxLines(1)
             }
             .height(22)
             .padding({ left: 9, right: 9 })
             .borderRadius(RcRadii.pill)
-            .backgroundColor('#14FFFFFF')
-            .border({ width: 0.6, color: '#28FFFFFF', radius: RcRadii.pill })
+            .backgroundColor('#1AFFFFFF')
+            .border({ width: 0.6, color: '#2EFFFFFF', radius: RcRadii.pill })
             .alignItems(VerticalAlign.Center)
             .onClick(() => {
               this.onHaptic();
@@ -470,14 +424,14 @@ struct CcSubHeader {
             Text(this.secondaryActionText)
               .fontSize(11)
               .fontWeight(FontWeight.Medium)
-              .fontColor(DarkRcPalette.label)
+              .fontColor(DARK_OVERLAY_TEXT_PRIMARY)
               .maxLines(1)
           }
-          .height(26)
+          .height(28)
           .padding({ left: 10, right: 10 })
           .borderRadius(RcRadii.pill)
-          .backgroundColor('#17FFFFFF')
-          .border({ width: 0.5, color: '#1FFFFFFF' })
+          .backgroundColor('#1EFFFFFF')
+          .border({ width: 0.5, color: '#28FFFFFF' })
           .alignItems(VerticalAlign.Center)
           .onClick(() => {
             this.onHaptic();
@@ -490,13 +444,13 @@ struct CcSubHeader {
             Text(this.actionText)
               .fontSize(11)
               .fontWeight(FontWeight.Medium)
-              .fontColor(MobileUiTokens.capsuleToggleActiveInk)
+              .fontColor(GLASS_ACTIVE_PILL_INK)
               .maxLines(1)
           }
-          .height(26)
-          .padding({ left: 10, right: 10 })
+          .height(28)
+          .padding({ left: 11, right: 11 })
           .borderRadius(RcRadii.pill)
-          .backgroundColor(MobileUiTokens.capsuleToggleActiveFill)
+          .backgroundColor(GLASS_ACTIVE_PILL_BG)
           .opacity(this.actionEnabled ? 1 : 0.42)
           .enabled(this.actionEnabled)
           .alignItems(VerticalAlign.Center)
@@ -509,7 +463,7 @@ struct CcSubHeader {
         }
 
         CcCircleCloseButton({
-          btnSize: 28,
+          btnSize: 30,
           iconSize: 12,
           onTap: () => this.onClose(),
           onHaptic: () => this.onHaptic(),
@@ -533,7 +487,7 @@ struct CcSectionLabel {
     Text(this.text)
       .fontSize(11.5)
       .fontWeight(FontWeight.Medium)
-      .fontColor(DarkRcPalette.label2)
+      .fontColor(DARK_OVERLAY_TEXT_SECONDARY)
       .width('100%')
       .padding({ left: 4, right: 4, top: 6, bottom: 2 })
       .maxLines(1)
@@ -550,25 +504,25 @@ struct CcSubHeaderLinkRow {
   build() {
     Row({ space: 6 }) {
       Text(this.leftText)
-        .fontSize(12)
+        .fontSize(13)
         .fontWeight(FontWeight.Medium)
-        .fontColor('#CCFFFFFF')
+        .fontColor(DARK_OVERLAY_TEXT_PRIMARY)
         .maxLines(1)
 
       Blank()
 
       Row({ space: 2 }) {
         Text(this.rightText)
-          .fontSize(11)
+          .fontSize(11.5)
           .fontWeight(FontWeight.Medium)
-          .fontColor(DarkRcPalette.label2)
+          .fontColor(DARK_OVERLAY_TEXT_SECONDARY)
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
           .constraintSize({ maxWidth: 180 })
 
         SymbolGlyph(RcSymbols.CHEVRON_RIGHT)
           .fontSize(11)
-          .fontColor([DarkRcPalette.label3])
+          .fontColor([DARK_OVERLAY_TEXT_MUTED])
           .renderingStrategy(SymbolRenderingStrategy.SINGLE)
       }
       .alignItems(VerticalAlign.Center)
@@ -580,11 +534,15 @@ struct CcSubHeaderLinkRow {
       })
     }
     .width('100%')
-    .padding({ left: 2, right: 2, top: 0, bottom: 2 })
+    .padding({ left: 4, right: 2, top: 0, bottom: 2 })
     .alignItems(VerticalAlign.Center)
   }
 }
 
+/**
+ * iOS 26-proportioned circular quick-toggle orb with HarmonyOS native emphasize accent,
+ * API 12 `BounceSymbolEffect`, `GlassRimDrawModifier`, and optional API 20 HDS effect.
+ */
 @ComponentV2
 struct CcOrbButton {
   @Param symbol: Resource = RcSymbols.EYE_SLASH;
@@ -592,64 +550,101 @@ struct CcOrbButton {
   @Param label: string = '';
   @Param sublabel: string = '';
   @Param active: boolean = false;
+  @Param pending: boolean = false;
   @Param isEnabled: boolean = true;
   @Param compact: boolean = false;
   @Param tablet: boolean = false;
   @Event onTap: () => void = () => {};
   @Event onHaptic: () => void = () => {};
 
+  @Local private bounceTrigger: number = 0;
+  private readonly rimModifier: GlassRimDrawModifier = new GlassRimDrawModifier(26, 0.9, CC_GLASS_RIM_STOPS);
+
   @Computed
   get orbSize(): number {
-    return this.tablet ? CC.orbSizeTablet : (this.compact ? CC.orbSizeNarrow : CC.orbSize);
+    if (this.tablet) {
+      return 56;
+    }
+    return this.compact ? 44 : 50;
   }
 
   @Computed
   get iconSize(): number {
-    return this.compact ? CC.orbIconSizeNarrow : CC.orbIconSize;
+    if (this.tablet) {
+      return 22;
+    }
+    return this.compact ? 18 : 20;
+  }
+
+  @Monitor('active', 'compact', 'tablet')
+  onVisualChange(): void {
+    this.rimModifier.update(
+      this.orbSize / 2,
+      this.active ? 1.0 : 0.85,
+      this.active ? CC_ACTIVE_RIM_STOPS : CC_GLASS_RIM_STOPS,
+    );
+  }
+
+  aboutToAppear(): void {
+    this.onVisualChange();
   }
 
   build() {
-    Column({ space: 4 }) {
+    Column({ space: 5 }) {
       Stack({ alignContent: Alignment.Center }) {
-        if (this.mediaIcon !== undefined) {
+        if (this.pending) {
+          LoadingProgress()
+            .width(this.iconSize)
+            .height(this.iconSize)
+            .color(DARK_OVERLAY_TEXT_PRIMARY)
+        } else if (this.mediaIcon !== undefined) {
           Image(this.mediaIcon)
             .width(this.iconSize)
             .height(this.iconSize)
             .objectFit(ImageFit.Contain)
-            .fillColor(this.active ? MobileUiTokens.capsuleToggleActiveInk : '#E6FFFFFF')
+            .fillColor(DARK_OVERLAY_TEXT_PRIMARY)
             .draggable(false)
         } else {
           SymbolGlyph(this.symbol)
             .fontSize(this.iconSize)
-            .fontColor([this.active ? MobileUiTokens.capsuleToggleActiveInk : '#E6FFFFFF'])
+            .fontColor([DARK_OVERLAY_TEXT_PRIMARY])
             .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+            .symbolEffect(new BounceSymbolEffect(EffectScope.WHOLE, EffectDirection.UP), this.bounceTrigger)
         }
 
-        GlassRimStroke({
-          strokeW: this.orbSize,
-          strokeH: this.orbSize,
-          cornerRadius: this.orbSize / 2,
-          strokeWidth: 0.85,
-          stops: this.active ? CC_WHITE_ACTIVE_RIM_STOPS : CC_GLASS_RIM_STOPS,
-        })
+        if (this.active && !this.pending) {
+          Column()
+            .width(4.5)
+            .height(4.5)
+            .borderRadius(3)
+            .backgroundColor('#F2FFFFFF')
+            .position({ x: (this.orbSize - 4.5) / 2, y: this.orbSize - 8.5 })
+            .hitTestBehavior(HitTestMode.None)
+        }
       }
       .width(this.orbSize)
       .height(this.orbSize)
       .borderRadius(RcRadii.pill)
-      .backgroundColor(this.active ? MobileUiTokens.capsuleToggleActiveFill : '#1BFFFFFF')
+      .clip(true)
+      .backgroundColor(this.active ? OHOS_EMPHASIZE_COLOR : '#24FFFFFF')
+      .linearGradient(this.active
+        ? { angle: 135, colors: [['#38FFFFFF', 0.0], ['#00FFFFFF', 0.55]] }
+        : { angle: 135, colors: [['#1EFFFFFF', 0.0], ['#0DFFFFFF', 1.0]] })
+      .drawModifier(this.rimModifier)
+      .attributeModifier(SHARED_HDS_MODIFIER)
 
       Column({ space: 1 }) {
         Text(this.label)
           .fontSize(10.5)
           .fontWeight(FontWeight.Medium)
-          .fontColor('#F2FFFFFF')
+          .fontColor(DARK_OVERLAY_TEXT_PRIMARY)
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
 
         if (this.sublabel.length > 0) {
           Text(this.sublabel)
             .fontSize(9.5)
-            .fontColor(this.active ? '#D9FFFFFF' : '#78FFFFFF')
+            .fontColor(this.active || this.pending ? DARK_OVERLAY_TEXT_SECONDARY : DARK_OVERLAY_TEXT_MUTED)
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
         }
@@ -658,14 +653,18 @@ struct CcOrbButton {
     }
     .layoutWeight(1)
     .alignItems(HorizontalAlign.Center)
-    .opacity(this.isEnabled ? 1 : 0.48)
+    .opacity(this.pending ? 0.78 : (this.isEnabled ? 1 : 0.46))
     .onClick(() => {
+      this.bounceTrigger++;
       this.onHaptic();
       this.onTap();
     })
   }
 }
 
+/**
+ * Modular split capsule pill (Virtual Gamepad / Virtual KBM) with HarmonyOS emphasize active state.
+ */
 @ComponentV2
 struct CcSplitPill {
   @Param icon: Resource = RcSymbols.GAMEPAD;
@@ -678,116 +677,190 @@ struct CcSplitPill {
   @Event onOpenSubpage: () => void = () => {};
   @Event onHaptic: () => void = () => {};
 
-  @Local private boxW: number = 0;
-  @Local private boxH: number = 0;
+  @Local private bounceTrigger: number = 0;
+  private readonly rimModifier: GlassRimDrawModifier = new GlassRimDrawModifier(25, 0.85, CC_GLASS_RIM_STOPS);
 
   @Computed
   get pillHeight(): number {
     return this.tablet ? CC.splitPillHeightTablet : (this.compact ? CC.splitPillHeightNarrow : CC.splitPillHeight);
   }
 
+  @Monitor('active', 'compact', 'tablet')
+  onVisualChange(): void {
+    this.rimModifier.update(
+      this.pillHeight / 2,
+      this.active ? 1.0 : 0.85,
+      this.active ? CC_ACTIVE_RIM_STOPS : CC_GLASS_RIM_STOPS,
+    );
+  }
+
+  aboutToAppear(): void {
+    this.onVisualChange();
+  }
+
   build() {
-    Stack({ alignContent: Alignment.TopStart }) {
-      Row() {
-        Row({ space: 7 }) {
-          Stack({ alignContent: Alignment.Center }) {
-            SymbolGlyph(this.icon)
-              .fontSize(15)
-              .fontColor([this.active ? MobileUiTokens.capsuleToggleActiveInk : '#E6FFFFFF'])
-              .renderingStrategy(SymbolRenderingStrategy.SINGLE)
-          }
-          .width(this.compact ? 24 : 26)
-          .height(this.compact ? 24 : 26)
-          .borderRadius(RcRadii.pill)
-          .backgroundColor(this.active ? '#17141519' : '#1FFFFFFF')
+    Row() {
+      Row({ space: 8 }) {
+        Stack({ alignContent: Alignment.Center }) {
+          SymbolGlyph(this.icon)
+            .fontSize(15)
+            .fontColor([this.active ? GLASS_ACTIVE_PILL_INK : DARK_OVERLAY_TEXT_PRIMARY])
+            .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+            .symbolEffect(new BounceSymbolEffect(EffectScope.WHOLE, EffectDirection.UP), this.bounceTrigger)
+        }
+        .width(this.compact ? 26 : 28)
+        .height(this.compact ? 26 : 28)
+        .borderRadius(RcRadii.pill)
+        .backgroundColor(this.active ? '#1A000000' : '#1FFFFFFF')
 
-          Column({ space: 1 }) {
-            Text(this.title)
-              .fontSize(this.compact ? 11 : 11.5)
-              .fontWeight(FontWeight.Medium)
-              .fontColor(this.active ? MobileUiTokens.capsuleToggleActiveInk : '#F2FFFFFF')
-              .maxLines(1)
-              .textOverflow({ overflow: TextOverflow.Ellipsis })
+        Column({ space: 1 }) {
+          Text(this.title)
+            .fontSize(this.compact ? 11.5 : 12)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(this.active ? GLASS_ACTIVE_PILL_INK : DARK_OVERLAY_TEXT_PRIMARY)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
 
-            Text(this.statusText)
-              .fontSize(9.5)
-              .fontColor(this.active ? '#B3141519' : '#8CFFFFFF')
-              .maxLines(1)
-              .textOverflow({ overflow: TextOverflow.Ellipsis })
-          }
-          .layoutWeight(1)
-          .alignItems(HorizontalAlign.Start)
+          Text(this.statusText)
+            .fontSize(9.5)
+            .fontColor(this.active ? '#B3171A1F' : DARK_OVERLAY_TEXT_SECONDARY)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
         }
         .layoutWeight(1)
-        .height('100%')
-        .padding({ left: 9, right: 4 })
-        .alignItems(VerticalAlign.Center)
-        .onClick(() => {
-          this.onHaptic();
-          this.onToggle();
-        })
-
-        Column()
-          .width(0.75)
-          .height(22)
-          .backgroundColor(this.active ? '#26000000' : '#26FFFFFF')
-
-        Stack({ alignContent: Alignment.Center }) {
-          SymbolGlyph(RcSymbols.CHEVRON_RIGHT)
-            .fontSize(12)
-            .fontColor([this.active ? '#B3141519' : '#99FFFFFF'])
-            .renderingStrategy(SymbolRenderingStrategy.SINGLE)
-        }
-        .width(32)
-        .height('100%')
-        .onClick(() => {
-          this.onHaptic();
-          this.onOpenSubpage();
-        })
+        .alignItems(HorizontalAlign.Start)
       }
-      .width('100%')
-      .height(this.pillHeight)
+      .layoutWeight(1)
+      .height('100%')
+      .padding({ left: 10, right: 4 })
       .alignItems(VerticalAlign.Center)
+      .onClick(() => {
+        this.bounceTrigger++;
+        this.onHaptic();
+        this.onToggle();
+      })
 
-      if (this.boxW > 0 && this.boxH > 0) {
-        GlassRimStroke({
-          strokeW: this.boxW,
-          strokeH: this.boxH,
-          cornerRadius: this.boxH / 2,
-          strokeWidth: 0.85,
-          stops: this.active ? CC_WHITE_ACTIVE_RIM_STOPS : CC_GLASS_RIM_STOPS,
-        })
+      Column()
+        .width(0.75)
+        .height(22)
+        .backgroundColor(this.active ? '#26000000' : '#26FFFFFF')
+
+      Stack({ alignContent: Alignment.Center }) {
+        SymbolGlyph(RcSymbols.CHEVRON_RIGHT)
+          .fontSize(12)
+          .fontColor([this.active ? GLASS_ACTIVE_PILL_INK : DARK_OVERLAY_TEXT_MUTED])
+          .renderingStrategy(SymbolRenderingStrategy.SINGLE)
       }
+      .width(34)
+      .height('100%')
+      .onClick(() => {
+        this.onHaptic();
+        this.onOpenSubpage();
+      })
     }
     .layoutWeight(1)
     .height(this.pillHeight)
     .borderRadius(RcRadii.pill)
     .clip(true)
-    .backgroundColor(this.active ? MobileUiTokens.capsuleToggleActiveFill : '#1BFFFFFF')
-    .onAreaChange((_oldArea: Area, newArea: Area) => {
-      const w: number = typeof newArea.width === 'number' ? newArea.width : 0;
-      const h: number = typeof newArea.height === 'number' ? newArea.height : 0;
-      if (w > 0 && h > 0 && (Math.abs(w - this.boxW) > 0.5 || Math.abs(h - this.boxH) > 0.5)) {
-        this.boxW = w;
-        this.boxH = h;
+    .backgroundColor(this.active ? GLASS_ACTIVE_PILL_BG : '#1EFFFFFF')
+    .linearGradient(this.active
+      ? { angle: 135, colors: [['#2EFFFFFF', 0.0], ['#00FFFFFF', 0.6]] }
+      : { angle: 135, colors: CARD_GRADIENT })
+    .drawModifier(this.rimModifier)
+    .attributeModifier(SHARED_HDS_MODIFIER)
+    .alignItems(VerticalAlign.Center)
+  }
+}
+
+/**
+ * Modular iOS 26-style settings tile for the root 2-column grid.
+ */
+@ComponentV2
+struct CcSettingsTile {
+  @Param icon: Resource = RcSymbols.TUNE;
+  @Param iconTint: string = DARK_OVERLAY_TEXT_PRIMARY;
+  @Param title: string = '';
+  @Param valueText: string = '';
+  @Param activeHighlight: boolean = false;
+  @Param tileHeight: number = 84;
+  @Event onTap: () => void = () => {};
+  @Event onHaptic: () => void = () => {};
+
+  private readonly rimModifier: GlassRimDrawModifier = new GlassRimDrawModifier(22, 0.8, CC_GLASS_RIM_STOPS);
+
+  @Monitor('activeHighlight')
+  onRimChange(): void {
+    this.rimModifier.update(22, this.activeHighlight ? 0.95 : 0.8, this.activeHighlight ? CC_ACTIVE_RIM_STOPS : CC_GLASS_RIM_STOPS);
+  }
+
+  aboutToAppear(): void {
+    this.onRimChange();
+  }
+
+  build() {
+    Column({ space: 4 }) {
+      Row() {
+        SymbolGlyph(this.icon)
+          .fontSize(19)
+          .fontColor([this.activeHighlight ? DARK_OVERLAY_TEXT_PRIMARY : this.iconTint])
+          .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+
+        Blank()
+
+        SymbolGlyph(RcSymbols.CHEVRON_RIGHT)
+          .fontSize(11.5)
+          .fontColor([DARK_OVERLAY_TEXT_MUTED])
+          .renderingStrategy(SymbolRenderingStrategy.SINGLE)
       }
+      .width('100%')
+      .alignItems(VerticalAlign.Center)
+
+      Blank()
+
+      Text(this.title)
+        .fontSize(13)
+        .fontWeight(FontWeight.Medium)
+        .fontColor(DARK_OVERLAY_TEXT_PRIMARY)
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+        .width('100%')
+
+      Text(this.valueText)
+        .fontSize(11)
+        .fontColor(this.activeHighlight ? DARK_OVERLAY_TEXT_PRIMARY : DARK_OVERLAY_TEXT_SECONDARY)
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+        .width('100%')
+    }
+    .layoutWeight(1)
+    .height(this.tileHeight)
+    .padding({ left: 14, right: 12, top: 11, bottom: 11 })
+    .borderRadius(22)
+    .clip(true)
+    .backgroundColor(Color.Transparent)
+    .linearGradient({ angle: 135, colors: CARD_GRADIENT })
+    .drawModifier(this.rimModifier)
+    .attributeModifier(SHARED_HDS_MODIFIER)
+    .alignItems(HorizontalAlign.Start)
+    .onClick(() => {
+      this.onHaptic();
+      this.onTap();
     })
   }
 }
 
 /**
- * Apple iOS 26 in-bar full-capsule volume slider:
- * - Zero circular thumb; full pill-rounded white fill on translucent dark track.
+ * In-bar full-capsule volume slider matching iOS 26 Control Center balance:
+ * - Zero circular thumb; full pill-rounded luminous fill on translucent dark glass track.
  * - Dual-layer inverted contrast (white text on dark track, dark ink #141519 on white fill).
- * - Tap left icon zone (<= 34vp) to toggle mute; horizontal drag (absX > absY * 1.15) to adjust 0..100%.
- * - Previews locally with commit=false on Move, commits with commit=true on Up/tap.
+ * - Tap left icon zone (<= 36vp) to toggle mute with `ReplaceSymbolEffect`; horizontal drag to adjust 0..100%.
  */
 @ComponentV2
 struct CcCapsuleVolumeSlider {
   @Param label: string = '';
   @Param volume: number = 0;
   @Param active: boolean = true;
-  @Param barHeight: number = 34;
+  @Param barHeight: number = 44;
   @Param mutedText: string = '静音';
   @Param activeIcon: Resource = RcSymbols.SPEAKER;
   @Param mutedIcon: Resource = RcSymbols.SPEAKER_MUTE;
@@ -795,28 +868,44 @@ struct CcCapsuleVolumeSlider {
   @Event onToggleMute: () => void = () => {};
   @Param sessionToken: number = 0;
   @Event onEdit: (token: number, stage: string, value?: number) => void = () => {};
-  private ownerToken: number = 0;
-  aboutToAppear(): void {
-    this.ownerToken = this.sessionToken;
-    this.onEdit(this.ownerToken, 'begin');
-  }
-  aboutToDisappear(): void { this.onEdit(this.ownerToken, 'dispose'); }
-
-  private setVolume(value: number, finish: boolean): void {
-    this.onEdit(this.ownerToken, 'preview', value);
-    if (finish) { this.onEdit(this.ownerToken, 'finish'); }
-  }
   @Event onHaptic: () => void = () => {};
+
+  private ownerToken: number = 0;
+  private readonly rimModifier: GlassRimDrawModifier = new GlassRimDrawModifier(22, 0.75, CC_GLASS_RIM_STOPS);
 
   @Local private trackWidth: number = 280;
   @Local private dragging: boolean = false;
   @Local private dragPct: number = 0;
+  @Local private iconReplaceTrigger: number = 0;
   private downX: number = 0;
   private downY: number = 0;
   private claimed: boolean = false;
   private gestureRejected: boolean = false;
   private startedInMuteZone: boolean = false;
+  private dragStartPct: number = 0;
   private lastEmittedVol: number = -1;
+
+  aboutToAppear(): void {
+    this.ownerToken = this.sessionToken;
+    this.rimModifier.update(this.barHeight / 2, 0.75, CC_GLASS_RIM_STOPS);
+    this.onEdit(this.ownerToken, 'begin');
+  }
+
+  aboutToDisappear(): void {
+    this.onEdit(this.ownerToken, 'dispose');
+  }
+
+  @Monitor('barHeight')
+  onHeightChange(): void {
+    this.rimModifier.update(this.barHeight / 2, 0.75, CC_GLASS_RIM_STOPS);
+  }
+
+  private setVolume(value: number, finish: boolean): void {
+    this.onEdit(this.ownerToken, 'preview', value);
+    if (finish) {
+      this.onEdit(this.ownerToken, 'finish');
+    }
+  }
 
   @Computed
   get effectivePct(): number {
@@ -849,22 +938,23 @@ struct CcCapsuleVolumeSlider {
 
   @Builder
   private buildLabelLayer(iconColor: string, labelColor: string, valueColor: string): void {
-    Row({ space: 8 }) {
+    Row({ space: 9 }) {
       if (this.isPhoneStream) {
         CcPhoneAudioIcon({
           muted: !this.isNowActive,
           tint: iconColor,
-          iconSize: 14,
+          iconSize: 15,
         })
       } else {
         SymbolGlyph(this.isNowActive ? this.activeIcon : this.mutedIcon)
-          .fontSize(14)
+          .fontSize(15)
           .fontColor([iconColor])
           .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+          .symbolEffect(new ReplaceSymbolEffect(EffectScope.WHOLE), this.iconReplaceTrigger)
       }
 
       Text(this.label)
-        .fontSize(12)
+        .fontSize(12.5)
         .fontWeight(FontWeight.Medium)
         .fontColor(labelColor)
         .maxLines(1)
@@ -872,7 +962,7 @@ struct CcCapsuleVolumeSlider {
         .layoutWeight(1)
 
       Text(this.valueDisplay)
-        .fontSize(11)
+        .fontSize(11.5)
         .fontWeight(FontWeight.Medium)
         .fontColor(valueColor)
         .fontFamily('monospace')
@@ -880,27 +970,25 @@ struct CcCapsuleVolumeSlider {
     }
     .width(this.trackWidth > 0 ? this.trackWidth : '100%')
     .height(this.barHeight)
-    .padding({ left: 12, right: 12 })
+    .padding({ left: 14, right: 14 })
     .alignItems(VerticalAlign.Center)
   }
 
   build() {
     Stack({ alignContent: Alignment.Start }) {
-      // Base layer: light text on dark glass track (coral tint on icon & value when muted)
       this.buildLabelLayer(
-        this.isNowActive ? '#E6FFFFFF' : CC_MUTED_CORAL,
-        '#E6FFFFFF',
-        this.isNowActive ? '#E6FFFFFF' : CC_MUTED_CORAL,
+        this.isNowActive ? DARK_OVERLAY_TEXT_PRIMARY : CC_MUTED_CORAL,
+        DARK_OVERLAY_TEXT_PRIMARY,
+        this.isNowActive ? DARK_OVERLAY_TEXT_PRIMARY : CC_MUTED_CORAL,
       )
 
-      // Fill layer: pure white pill clipped to effectivePct% with inverted dark ink
       if (this.effectivePct > 0) {
         Row() {
           this.buildLabelLayer(MobileUiTokens.capsuleToggleActiveInk, MobileUiTokens.capsuleToggleActiveInk, '#B3141519')
         }
         .width(`${this.effectivePct}%`)
         .height(this.barHeight)
-        .backgroundColor('#FFFFFFFF')
+        .backgroundColor('#F5FFFFFF')
         .borderRadius(RcRadii.pill)
         .clip(true)
         .hitTestBehavior(HitTestMode.None)
@@ -910,8 +998,8 @@ struct CcCapsuleVolumeSlider {
     .height(this.barHeight)
     .borderRadius(RcRadii.pill)
     .clip(true)
-    .backgroundColor('#5C000000')
-    .border({ width: 0.5, color: CC_TRACK_RIM })
+    .backgroundColor('#52000000')
+    .drawModifier(this.rimModifier)
     .onAreaChange((_oldArea: Area, newArea: Area) => {
       const w: number = typeof newArea.width === 'number' ? newArea.width : 0;
       if (w > 10 && Math.abs(w - this.trackWidth) > 0.5) {
@@ -931,8 +1019,9 @@ struct CcCapsuleVolumeSlider {
         this.downY = pt.y;
         this.claimed = false;
         this.gestureRejected = false;
-        this.startedInMuteZone = pt.x <= 34;
-        this.lastEmittedVol = this.effectivePct;
+        this.startedInMuteZone = pt.x <= 38;
+        this.dragStartPct = this.effectivePct;
+        this.lastEmittedVol = this.dragStartPct;
       } else if (event.type === TouchType.Move) {
         if (this.gestureRejected) {
           return;
@@ -976,6 +1065,7 @@ struct CcCapsuleVolumeSlider {
         } else if (!this.gestureRejected) {
           event.stopPropagation();
           if (this.startedInMuteZone) {
+            this.iconReplaceTrigger++;
             this.onHaptic();
             this.onToggleMute();
           } else {
@@ -990,10 +1080,9 @@ struct CcCapsuleVolumeSlider {
         }
       } else if (event.type === TouchType.Cancel) {
         if (this.claimed) {
-          const finalPct: number = this.dragPct;
+          this.dragPct = this.dragStartPct;
           this.dragging = false;
           this.claimed = false;
-          this.setVolume(finalPct, true);
         }
         this.gestureRejected = false;
         this.lastEmittedVol = -1;
@@ -1003,83 +1092,11 @@ struct CcCapsuleVolumeSlider {
 }
 
 @ComponentV2
-struct CcNavRow {
-  @Param icon: Resource | undefined = undefined;
-  @Param title: string = '';
-  @Param subtitle: string = '';
-  @Param valueText: string = '';
-  @Param valueAccent: boolean = false;
-  @Param compact: boolean = false;
-  @Param fillHeight: boolean = false;
-  @Param minRowHeight: number = CC.navRowMinHeight;
-  @Event onTap: () => void = () => {};
-  @Event onHaptic: () => void = () => {};
-
-  build() {
-    Row({ space: this.compact ? CC.navItemGapNarrow : CC.navItemGap }) {
-      if (this.icon !== undefined) {
-        Stack({ alignContent: Alignment.Center }) {
-          SymbolGlyph(this.icon)
-            .fontSize(CC.navIconSize)
-            .fontColor(['#E6FFFFFF'])
-            .renderingStrategy(SymbolRenderingStrategy.SINGLE)
-        }
-        .width(this.compact ? CC.navIconBgSizeNarrow : CC.navIconBgSize)
-        .height(this.compact ? CC.navIconBgSizeNarrow : CC.navIconBgSize)
-        .borderRadius(RcRadii.pill)
-        .backgroundColor('#17FFFFFF')
-      }
-
-      Column({ space: 1 }) {
-        Text(this.title)
-          .fontSize(13)
-          .fontWeight(FontWeight.Medium)
-          .fontColor(DarkRcPalette.label)
-          .maxLines(1)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
-
-        if (this.subtitle.length > 0) {
-          Text(this.subtitle)
-            .fontSize(10.5)
-            .fontColor(DarkRcPalette.label2)
-            .maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
-        }
-      }
-      .layoutWeight(1)
-      .alignItems(HorizontalAlign.Start)
-
-      if (this.valueText.length > 0) {
-        Text(this.valueText)
-          .fontSize(11.5)
-          .fontWeight(this.valueAccent ? FontWeight.Medium : FontWeight.Regular)
-          .fontColor(this.valueAccent ? '#FFFFFFFF' : DarkRcPalette.label2)
-          .maxLines(1)
-      }
-
-      SymbolGlyph(RcSymbols.CHEVRON_RIGHT)
-        .fontSize(12)
-        .fontColor([DarkRcPalette.label3])
-        .renderingStrategy(SymbolRenderingStrategy.SINGLE)
-    }
-    .width('100%')
-    .height(this.fillHeight ? '100%' : 'auto')
-    .constraintSize(this.fillHeight ? undefined : { minHeight: this.minRowHeight })
-    .padding({ left: this.compact ? CC.navRowPadHNarrow : CC.navRowPadH, right: this.compact ? CC.navRowPadHNarrow : CC.navRowPadH })
-    .alignItems(VerticalAlign.Center)
-    .borderRadius(12)
-    .onClick(() => {
-      this.onHaptic();
-      this.onTap();
-    })
-  }
-}
-
-@ComponentV2
 struct CcToggleRow {
   @Param title: string = '';
   @Param subtitle: string = '';
   @Param checked: boolean = false;
+  @Param pending: boolean = false;
   @Param isEnabled: boolean = true;
   @Param lockedBadge: string = '';
   @Event onCheckedChange: (next: boolean) => void = () => {};
@@ -1093,7 +1110,7 @@ struct CcToggleRow {
           Text(this.title)
             .fontSize(13)
             .fontWeight(FontWeight.Medium)
-            .fontColor(this.isEnabled ? DarkRcPalette.label : DarkRcPalette.label3)
+            .fontColor(this.isEnabled ? DARK_OVERLAY_TEXT_PRIMARY : DARK_OVERLAY_TEXT_MUTED)
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
             .flexShrink(1)
@@ -1113,7 +1130,7 @@ struct CcToggleRow {
         if (this.subtitle.length > 0) {
           Text(this.subtitle)
             .fontSize(11)
-            .fontColor(DarkRcPalette.label2)
+            .fontColor(DARK_OVERLAY_TEXT_SECONDARY)
             .maxLines(2)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
         }
@@ -1121,24 +1138,31 @@ struct CcToggleRow {
       .layoutWeight(1)
       .alignItems(HorizontalAlign.Start)
 
+      if (this.pending) {
+        LoadingProgress()
+          .width(16)
+          .height(16)
+          .color(DARK_OVERLAY_TEXT_PRIMARY)
+      }
+
       RcSwitch({
         checked: this.checked,
         darkOverlay: true,
         onCheckedChange: (next: boolean) => {
-          if (this.isEnabled) {
+          if (this.isEnabled && !this.pending) {
             this.onCheckedChange(next);
           }
         },
         onHaptic: () => this.onHaptic(),
       })
-        .opacity(this.isEnabled ? 1 : 0.45)
-        .enabled(this.isEnabled)
+        .opacity(this.isEnabled && !this.pending ? 1 : 0.45)
+        .enabled(this.isEnabled && !this.pending)
     }
     .width('100%')
     .padding({ left: 8, right: 8, top: 7, bottom: 7 })
     .alignItems(VerticalAlign.Center)
     .onClick(() => {
-      if (!this.isEnabled) {
+      if (!this.isEnabled && !this.pending) {
         this.onDisabledTap();
       }
     })
@@ -1181,7 +1205,7 @@ struct CcSegmentedBar {
           .width(this.segWidth)
           .height(24)
           .borderRadius(RcRadii.pill)
-          .backgroundColor(MobileUiTokens.capsuleToggleActiveFill)
+          .backgroundColor(GLASS_ACTIVE_PILL_BG)
           .translate({ x: this.selectedIndex * this.segWidth, y: 0 })
           .animation({ duration: 220, curve: Curve.FastOutSlowIn })
           .hitTestBehavior(HitTestMode.None)
@@ -1194,14 +1218,14 @@ struct CcSegmentedBar {
             Text(opt.label)
               .fontSize(11.5)
               .fontWeight(this.selectedKey === opt.key ? FontWeight.Medium : FontWeight.Normal)
-              .fontColor(this.selectedKey === opt.key ? MobileUiTokens.capsuleToggleActiveInk : '#C7FFFFFF')
+              .fontColor(this.selectedKey === opt.key ? GLASS_ACTIVE_PILL_INK : DARK_OVERLAY_TEXT_SECONDARY)
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
           }
           .layoutWeight(1)
           .height(24)
           .borderRadius(RcRadii.pill)
-          .backgroundColor(this.segWidth <= 0 && this.selectedKey === opt.key ? MobileUiTokens.capsuleToggleActiveFill : Color.Transparent)
+          .backgroundColor(this.segWidth <= 0 && this.selectedKey === opt.key ? GLASS_ACTIVE_PILL_BG : Color.Transparent)
           .opacity(opt.disabled === true ? 0.38 : 1)
           .onClick(() => {
             if (!this.isEnabled) {
@@ -1285,12 +1309,12 @@ struct CcSliderRow {
         Text(this.label)
           .fontSize(12)
           .fontWeight(FontWeight.Medium)
-          .fontColor(this.isEnabled ? DarkRcPalette.label : DarkRcPalette.label3)
+          .fontColor(this.isEnabled ? DARK_OVERLAY_TEXT_PRIMARY : DARK_OVERLAY_TEXT_MUTED)
         Blank()
         Text(this.valueText)
           .fontSize(11.5)
           .fontWeight(FontWeight.Medium)
-          .fontColor(DarkRcPalette.label2)
+          .fontColor(DARK_OVERLAY_TEXT_SECONDARY)
           .fontFamily('monospace')
       }
       .width('100%')
@@ -1301,7 +1325,7 @@ struct CcSliderRow {
             .width(`${this.fillPct}%`)
             .height(20)
             .borderRadius(RcRadii.pill)
-            .backgroundColor('#FFFFFFFF')
+            .backgroundColor(GLASS_ACTIVE_PILL_BG)
             .hitTestBehavior(HitTestMode.None)
             .focusable(false)
         }
@@ -1310,7 +1334,7 @@ struct CcSliderRow {
       .height(20)
       .borderRadius(RcRadii.pill)
       .clip(true)
-      .backgroundColor('#61000000')
+      .backgroundColor('#59000000')
       .border({ width: 0.5, color: CC_TRACK_RIM })
       .enabled(this.isEnabled)
       .opacity(this.isEnabled ? 1 : 0.45)
@@ -1386,19 +1410,13 @@ struct CcSliderRow {
 }
 
 /**
- * Fullscreen Control Center — SLIM-G6-A Apple iOS 26 Dark Liquid Glass design.
- *
- * - Universal clamped layout driven purely from available window dimensions (availW, availH)
- *   to support phones, wide phones, Pura X, Mate XT tri-fold, MatePad, and split-screen.
- * - Zero blue accents; pure-white active pills/orbs with dark ink #141519.
- * - Covers all 12 pages: Root, Display, Quality, Audio, FileTransfer, Gamepad,
- *   KeyboardMouse, KeyboardMouseProfiles, Security, KeyboardShortcuts, TouchFeedback, Guide.
+ * Fullscreen Control Center — Plan D Option 1 single-layer root backdrop blur,
+ * iOS 26 borderless modular root skeleton, and HarmonyOS native emphasize accents.
  */
 @ComponentV2
 export struct FullscreenControlCenter {
   @Param visible: boolean = false;
   @Param page: ControlCenterPage = ControlCenterPage.Root;
-  @Param backdrop: GlassBackdrop | undefined = undefined;
 
   // Session & host metadata
   @Param deviceName: string = '';
@@ -1427,7 +1445,6 @@ export struct FullscreenControlCenter {
 
   // Quality & Audio
   @Param quality: QualityPrefs = new QualityPrefs();
-  @Param yuv444: boolean = false;
   @Param audio: AudioState = new AudioState();
 
   // Security & Privacy
@@ -1464,7 +1481,6 @@ export struct FullscreenControlCenter {
   // Callbacks
   @Event onDismiss: () => void = () => {};
   @Event onPageChange: (page: ControlCenterPage) => void = () => {};
-  @Event onDisconnect: () => void = () => {};
   @Event onSelectMonitor: (index: number) => void = () => {};
   @Event onSetMonitorDpi: (monitorId: string, dpiPercent: number) => void = () => {};
   @Event onSetRememberMonitorDpi: (remember: boolean) => void = () => {};
@@ -1472,7 +1488,6 @@ export struct FullscreenControlCenter {
   @Event onCloseVirtualDisplay: (slot: number) => void = () => {};
   @Event onInstallVirtualDriver: () => void = () => {};
   @Event onUpdateQuality: (next: QualityPrefs) => void = () => {};
-  @Event onSetYuv444: (enabled: boolean) => void = () => {};
   @Event onSetRelayOnly: (relayOnly: boolean) => void = () => {};
   @Event onSetShowStatsHud: (show: boolean) => void = () => {};
   @Event onToggleAudioEnabled: () => void = () => {};
@@ -1536,21 +1551,39 @@ export struct FullscreenControlCenter {
   @Event onShowToast: (message: string) => void = () => {};
   @Event onHaptic: () => void = () => {};
 
-  @Local private localYuv444: boolean = false;
-  @Local private sheetBoxW: number = 0;
-  @Local private sheetBoxH: number = 0;
-  @Local private dualLeftHeight: number = 0;
   private lastRumblePreviewMs: number = 0;
   private readonly env: WindowEnvStore = windowEnv;
   private readonly stats: LiveStatsStore = liveStatsStore;
-
-  @Monitor('yuv444')
-  onYuv444Changed(): void {
-    this.localYuv444 = this.yuv444;
-  }
+  private readonly detailSheetRim: GlassRimDrawModifier = new GlassRimDrawModifier(28, 1.0, CC_SHEET_RIM_STOPS);
 
   aboutToAppear(): void {
-    this.localYuv444 = this.yuv444;
+    this.syncDetailSheetRim();
+  }
+
+  private syncDetailSheetRim(): GlassRimDrawModifier {
+    return this.detailSheetRim.update(this.sheetCornerRadius, 1.0, CC_SHEET_RIM_STOPS);
+  }
+
+  @Computed
+  get sheetBackdropEffect(): BackgroundEffectOptions {
+    const blurRadius: number = Math.max(0, scaleGlassBlurRadius(32, this.env.glassBlur));
+    const tintColor: string = applyGlassTranslucencyToColor('#7A141720', this.env.glassTranslucency, 0.94, 0.14);
+    return {
+      radius: blurRadius,
+      saturation: blurRadius > 0 ? 1.2 : 1.0,
+      brightness: 1.0,
+      color: tintColor,
+    };
+  }
+
+  @Computed
+  get sheetGradient(): Array<[string, number]> {
+    return scaleGlassGradientStops(DETAIL_SHEET_GRADIENT, this.env.glassTranslucency, 0.12, 1.35);
+  }
+
+  @Computed
+  get isPortrait(): boolean {
+    return this.env.windowHeightVp >= this.env.windowWidthVp;
   }
 
   @Computed
@@ -1565,58 +1598,55 @@ export struct FullscreenControlCenter {
 
   @Computed
   get isNarrow(): boolean {
-    return this.availW < 390;
+    return this.availW < CC.narrowWidth;
   }
 
   @Computed
   get isDualColumn(): boolean {
-    return this.availW >= 580;
+    return this.availW >= CC.dualMinWidth;
   }
 
   @Computed
   get isTabletTier(): boolean {
-    return this.availW >= 960 && this.availH >= 560;
+    return this.availW >= CC.tabletMinWidth && this.availH >= CC.tabletMinHeight;
   }
 
   @Computed
   get sheetWidth(): number {
     if (this.isDualColumn) {
       const cap: number = this.isTabletTier ? 820 : 760;
-      return Math.min(this.availW - 32, cap);
+      const margin: number = this.isTabletTier ? 48 : 32;
+      return Math.min(Math.max(280, this.availW - margin), cap);
     }
-    return Math.min(Math.max(0, this.availW - 24), 420);
+    return Math.min(Math.max(260, this.availW - 24), 420);
   }
 
   @Computed
   get sheetMaxHeight(): number {
     if (this.isDualColumn) {
-      return Math.min(this.availH - 24, CC.dualMaxHeight);
+      return Math.min(Math.max(240, this.availH - 28), CC.dualMaxHeight);
     }
-    return Math.min(this.availH - 36, CC.singleMaxHeight);
+    return Math.min(Math.max(280, this.availH - 36), CC.singleMaxHeight);
+  }
+
+  @Computed
+  get rootMaxHeight(): number {
+    return Math.max(220, this.availH - 24);
   }
 
   @Computed
   get sheetPadTop(): number {
-    if (this.isTabletTier) {
-      return 15;
-    }
-    return this.isNarrow ? 11 : 12;
+    return this.isTabletTier ? 15 : (this.isNarrow ? 11 : 12);
   }
 
   @Computed
   get sheetPadBottom(): number {
-    if (this.isTabletTier) {
-      return 16;
-    }
-    return this.isNarrow ? 12 : 13;
+    return this.isTabletTier ? 16 : (this.isNarrow ? 12 : 13);
   }
 
   @Computed
   get sheetPadH(): number {
-    if (this.isTabletTier) {
-      return 18;
-    }
-    return this.isNarrow ? 11 : 16;
+    return this.isTabletTier ? 18 : (this.isNarrow ? 11 : 16);
   }
 
   @Computed
@@ -1624,10 +1654,23 @@ export struct FullscreenControlCenter {
     if (this.isTabletTier) {
       return 30;
     }
-    if (this.availW < 390) {
-      return 26;
+    return this.isNarrow ? 26 : 28;
+  }
+
+  @Computed
+  get rootVolumeHeight(): number {
+    if (this.isTabletTier) {
+      return 50;
     }
-    return 28;
+    return this.isNarrow ? 42 : 46;
+  }
+
+  @Computed
+  get rootTileHeight(): number {
+    if (this.isTabletTier) {
+      return 90;
+    }
+    return this.isNarrow ? 78 : 84;
   }
 
   @Computed
@@ -1663,7 +1706,9 @@ export struct FullscreenControlCenter {
   }
 
   @Computed
-  get virtualDisplayCount(): number { return this.monitors.filter((m: MonitorInfo): boolean => m.isVirtual).length; }
+  get virtualDisplayCount(): number {
+    return this.monitors.filter((m: MonitorInfo): boolean => m.isVirtual).length;
+  }
 
   @Computed
   get canCreateVirtualDisplay(): boolean {
@@ -1710,8 +1755,20 @@ export struct FullscreenControlCenter {
         ? Texts.sessionFsAuto(zh)
         : (this.quality.resPreset === 1 ? Texts.sessionFsNative(zh) : `${this.quality.resPreset}p`);
     const fpsText: string = this.quality.fpsPreset === 0 ? Texts.sessionFsAuto(zh) : `${this.quality.fpsPreset}fps`;
-    const routeText: string = this.liveRouteLabel();
-    return `${routeText} · ${resText} · ${fpsText}`;
+    return `${this.liveRouteLabel()} · ${resText} · ${fpsText}`;
+  }
+
+  private privacyOrbSublabel(): string {
+    const zh: boolean = this.env.isChinese;
+    if (this.pendingPrivacy !== null) {
+      return this.pendingPrivacy ? Texts.securityPrivacyStarting(zh) : Texts.securityPrivacyStopping(zh);
+    }
+    if (this.privacyScreen) {
+      return this.privacyPhysical
+        ? (!zh ? 'Physical Off' : '物理熄屏')
+        : Texts.sessionFsStateOn(zh);
+    }
+    return Texts.sessionFsStateOff(zh);
   }
 
   private liveTransferJob(jobId: string, fallback: TransferJobSnapshot): TransferJobSnapshot {
@@ -1817,11 +1874,11 @@ export struct FullscreenControlCenter {
 
   @Builder
   private buildMonitorPillStrip(): void {
-    CcGlassRimCard({
+    CcGlassCard({
       cornerRadius: RcRadii.pill,
       strokeWidth: 0.75,
       useCardGradient: false,
-      fillColor: '#16FFFFFF',
+      fillColor: '#1CFFFFFF',
       fillWidth: !this.isDualColumn,
     }) {
       Row({ space: 4 }) {
@@ -1830,7 +1887,7 @@ export struct FullscreenControlCenter {
             if (this.monitors.length === 0) {
               Text(Texts.displayVdNoDisplayTitle(this.env.isChinese))
                 .fontSize(11)
-                .fontColor(DarkRcPalette.label3)
+                .fontColor(DARK_OVERLAY_TEXT_MUTED)
                 .maxLines(1)
                 .padding({ left: 8, right: 8 })
             } else {
@@ -1839,13 +1896,13 @@ export struct FullscreenControlCenter {
                   Text(monitorTitleAt(this.env.isChinese, this.monitors, idx))
                     .fontSize(11)
                     .fontWeight(mon.index === this.currentMonitorIndex ? FontWeight.Medium : FontWeight.Normal)
-                    .fontColor(mon.index === this.currentMonitorIndex ? MobileUiTokens.capsuleToggleActiveInk : '#E0FFFFFF')
+                    .fontColor(mon.index === this.currentMonitorIndex ? GLASS_ACTIVE_PILL_INK : DARK_OVERLAY_TEXT_SECONDARY)
                     .maxLines(1)
                 }
-                .height(24)
+                .height(26)
                 .padding({ left: 10, right: 10 })
                 .borderRadius(RcRadii.pill)
-                .backgroundColor(mon.index === this.currentMonitorIndex ? MobileUiTokens.capsuleToggleActiveFill : Color.Transparent)
+                .backgroundColor(mon.index === this.currentMonitorIndex ? GLASS_ACTIVE_PILL_BG : Color.Transparent)
                 .alignItems(VerticalAlign.Center)
                 .onClick(() => {
                   if (mon.index !== this.currentMonitorIndex) {
@@ -1860,13 +1917,13 @@ export struct FullscreenControlCenter {
               Stack({ alignContent: Alignment.Center }) {
                 SymbolGlyph(RcSymbols.PLUS)
                   .fontSize(13)
-                  .fontColor(['#FFFFFFFF'])
+                  .fontColor([DARK_OVERLAY_TEXT_PRIMARY])
                   .renderingStrategy(SymbolRenderingStrategy.SINGLE)
               }
-              .width(24)
-              .height(24)
+              .width(26)
+              .height(26)
               .borderRadius(RcRadii.pill)
-              .backgroundColor('#1AFFFFFF')
+              .backgroundColor('#1FFFFFFF')
               .opacity(this.canCreateVirtualDisplay ? 1 : 0.42)
               .enabled(this.canCreateVirtualDisplay)
               .accessibilityText(Texts.displayCreateVirtualDisplay(this.env.isChinese))
@@ -1887,20 +1944,24 @@ export struct FullscreenControlCenter {
         .layoutWeight(this.isDualColumn ? 0 : 1)
         .constraintSize(this.isDualColumn ? { maxWidth: this.isTabletTier ? 340 : 220 } : {})
 
-        // Pinned Manage button outside horizontal Scroll
+        Column()
+          .width(0.75)
+          .height(14)
+          .backgroundColor('#2BFFFFFF')
+
         Row({ space: 2 }) {
           Text(Texts.sessionFsManage(this.env.isChinese))
             .fontSize(11)
             .fontWeight(FontWeight.Medium)
-            .fontColor('#D1FFFFFF')
+            .fontColor(DARK_OVERLAY_TEXT_SECONDARY)
             .maxLines(1)
           SymbolGlyph(RcSymbols.CHEVRON_RIGHT)
             .fontSize(12)
-            .fontColor(['#99FFFFFF'])
+            .fontColor([DARK_OVERLAY_TEXT_MUTED])
             .renderingStrategy(SymbolRenderingStrategy.SINGLE)
         }
-        .height(24)
-        .padding({ left: 8, right: 6 })
+        .height(26)
+        .padding({ left: 6, right: 6 })
         .borderRadius(RcRadii.pill)
         .alignItems(VerticalAlign.Center)
         .onClick(() => {
@@ -1909,65 +1970,55 @@ export struct FullscreenControlCenter {
         })
       }
       .width(this.isDualColumn ? 'auto' : '100%')
-      .padding({ left: 2, right: 4, top: 2, bottom: 2 })
+      .padding({ left: 3, right: 4, top: 3, bottom: 3 })
       .alignItems(VerticalAlign.Center)
     }
   }
 
   @Builder
   private buildRootHeader(): void {
-    Column({ space: this.isDualColumn ? 6 : 8 }) {
-      Row({ space: 8 }) {
-        // Left: status dot + device name + telemetry
-        Row({ space: 6 }) {
+    Column({ space: this.isDualColumn ? 6 : 10 }) {
+      Row({ space: 10 }) {
+        Row({ space: 7 }) {
           Column()
-            .width(7)
-            .height(7)
+            .width(8)
+            .height(8)
             .borderRadius(4)
-            .backgroundColor(DarkRcPalette.green)
+            .backgroundColor(this.sessionPaused ? CC_WARN : DarkRcPalette.green)
 
           Text(this.resolvedDeviceTitle)
-            .fontSize(13.5)
+            .fontSize(14.5)
             .fontWeight(FontWeight.Medium)
-            .fontColor(DarkRcPalette.label)
+            .fontColor(DARK_OVERLAY_TEXT_PRIMARY)
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
-            .constraintSize({ maxWidth: this.isDualColumn ? 130 : 140 })
+            .constraintSize({ maxWidth: this.isDualColumn ? 140 : 150 })
 
           Column()
             .width(0.75)
-            .height(12)
-            .backgroundColor('#2EFFFFFF')
+            .height(13)
+            .backgroundColor('#33FFFFFF')
 
           Text(`${this.stats.fps} fps`)
-            .fontSize(11)
-            .fontColor(DarkRcPalette.label2)
+            .fontSize(11.5)
+            .fontColor(DARK_OVERLAY_TEXT_SECONDARY)
             .fontFamily('monospace')
-            .textAlign(TextAlign.End)
-            .constraintSize({ minWidth: 50 })
             .maxLines(1)
 
           Text('·')
-            .fontSize(11)
-            .fontColor(DarkRcPalette.label3)
+            .fontSize(11.5)
+            .fontColor(DARK_OVERLAY_TEXT_MUTED)
 
           Text(`${this.stats.rttMs} ms`)
-            .fontSize(11)
+            .fontSize(11.5)
             .fontWeight(FontWeight.Medium)
             .fontColor(PING_GREEN)
             .fontFamily('monospace')
-            .textAlign(TextAlign.Start)
-            .constraintSize({ minWidth: 46 })
             .maxLines(1)
         }
         .alignItems(VerticalAlign.Center)
 
         if (this.isDualColumn) {
-          Column()
-            .width(0.75)
-            .height(14)
-            .backgroundColor('#26FFFFFF')
-
           Column() {
             this.buildMonitorPillStrip()
           }
@@ -1977,17 +2028,15 @@ export struct FullscreenControlCenter {
           Blank()
         }
 
-        // Right: ONLY circular × close button
         CcCircleCloseButton({
-          btnSize: 28,
-          iconSize: 12,
+          btnSize: 34,
+          iconSize: 13,
           accessibilityLabel: Texts.commonClose(this.env.isChinese),
           onTap: () => this.onDismiss(),
           onHaptic: () => this.onHaptic(),
         })
       }
       .width('100%')
-      .height(30)
       .alignItems(VerticalAlign.Center)
 
       if (!this.isDualColumn) {
@@ -2021,16 +2070,15 @@ export struct FullscreenControlCenter {
 
   @Builder
   private buildQuickControls(): void {
-    Column({ space: this.isTabletTier ? CC.orbToPillsGapTablet : (this.isDualColumn ? CC.orbToPillsGapDual : CC.orbToPillsGap) }) {
-      // 1. 5-Orb Quick Toggles
-      Row({ space: CC.orbGap }) {
+    Column({ space: this.isTabletTier ? 16 : (this.isDualColumn ? 14 : 12) }) {
+      // 1. 5-Orb Quick Toggles (borderless over single-layer root backdrop blur)
+      Row({ space: 4 }) {
         CcOrbButton({
-          symbol: RcSymbols.EYE_SLASH,
+          symbol: this.privacyScreen && this.privacyPhysical ? RcSymbols.POWER : RcSymbols.EYE_SLASH,
           label: !this.env.isChinese ? 'Privacy' : '隐私屏',
-          sublabel: (this.pendingPrivacy !== null ? this.pendingPrivacy : this.privacyScreen)
-            ? Texts.sessionFsStateOn(this.env.isChinese)
-            : Texts.sessionFsStateOff(this.env.isChinese),
-          active: this.pendingPrivacy !== null ? this.pendingPrivacy : this.privacyScreen,
+          sublabel: this.privacyOrbSublabel(),
+          active: this.privacyScreen,
+          pending: this.pendingPrivacy !== null,
           isEnabled: this.privacyAllowed && this.pendingPrivacy === null,
           compact: this.isNarrow,
           tablet: this.isTabletTier,
@@ -2049,15 +2097,17 @@ export struct FullscreenControlCenter {
           label: !this.env.isChinese ? 'Game Mouse' : '游戏鼠标',
           sublabel: this.gameMouseActive ? Texts.sessionFsStateOn(this.env.isChinese) : Texts.sessionFsStateOff(this.env.isChinese),
           active: this.gameMouseActive,
-          isEnabled: this.canCaptureMouse || this.gameMouseActive || this.onToggleGameMouse !== undefined,
+          isEnabled: this.canCaptureMouse || this.gameMouseActive,
           compact: this.isNarrow,
           tablet: this.isTabletTier,
           onTap: () => {
-            if (this.onToggleGameMouse !== undefined) {
-              this.onToggleGameMouse();
-            } else if (this.canCaptureMouse) {
-              this.onDismiss();
-              this.onCaptureMouse();
+            if (this.canCaptureMouse || this.gameMouseActive) {
+              if (this.onToggleGameMouse !== undefined) {
+                this.onToggleGameMouse();
+              } else {
+                this.onDismiss();
+                this.onCaptureMouse();
+              }
             } else {
               this.onShowToast(
                 !this.env.isChinese
@@ -2122,7 +2172,7 @@ export struct FullscreenControlCenter {
       .alignItems(VerticalAlign.Top)
 
       // 2. Two Split Pills: Virtual Gamepad (non-Mac) + Virtual KBM
-      Row({ space: CC.splitPillGap }) {
+      Row({ space: 10 }) {
         if (!this.hostMac) {
           CcSplitPill({
             icon: RcSymbols.GAMEPAD,
@@ -2160,58 +2210,46 @@ export struct FullscreenControlCenter {
 
   @Builder
   private buildLeftColumnContent(): void {
-    Column({ space: this.isTabletTier ? CC.pillsToAudioGapTablet : (this.isDualColumn ? CC.pillsToAudioGapDual : CC.pillsToAudioGap) }) {
+    Column({ space: this.isTabletTier ? 16 : (this.isDualColumn ? 14 : 14) }) {
       this.buildQuickControls()
 
-      // 3. Compact 22vp Volume Glass Card with 2 in-bar full-capsule sliders
-      Column() {
-        CcGlassRimCard({
-          cornerRadius: 22,
-          strokeWidth: 0.75,
-          fillHeight: false,
-        }) {
-          Column({ space: CC.audioCardGap }) {
-            CcSubHeaderLinkRow({
-              leftText: Texts.audioFsAudio(this.env.isChinese),
-              rightText: this.audio.statusSummary,
-              onRightClick: () => {
-                this.onPageChange(ControlCenterPage.Audio);
-              },
-              onHaptic: () => this.onHaptic(),
-            })
+      // 3. Borderless Modular Volume Controls (iOS 26 balance)
+      Column({ space: 10 }) {
+        CcSubHeaderLinkRow({
+          leftText: Texts.audioFsAudio(this.env.isChinese),
+          rightText: this.audio.statusSummary,
+          onRightClick: () => {
+            this.onPageChange(ControlCenterPage.Audio);
+          },
+          onHaptic: () => this.onHaptic(),
+        })
 
-            CcCapsuleVolumeSlider({
-              label: Texts.audioFsHostSpeaker(this.env.isChinese),
-              volume: this.audio.displayHostVolume,
-              active: this.audio.displayHostVolume > 0,
-              barHeight: this.isTabletTier ? CC.sliderHeightTablet : CC.sliderHeight,
-              mutedText: !this.env.isChinese ? 'Muted' : '静音',
-              activeIcon: RcSymbols.SPEAKER,
-              mutedIcon: RcSymbols.SPEAKER_MUTE,
-              onToggleMute: () => this.onToggleHostAudioMute(),
-              sessionToken: this.sessionToken,
-              onEdit: (token: number, stage: string, value?: number) => this.onVolumeEdit(token, 'host_volume', stage, value),
-              onHaptic: () => this.onHaptic(),
-            })
+        CcCapsuleVolumeSlider({
+          label: Texts.audioFsHostSpeaker(this.env.isChinese),
+          volume: this.audio.displayHostVolume,
+          active: this.audio.displayHostVolume > 0,
+          barHeight: this.rootVolumeHeight,
+          mutedText: !this.env.isChinese ? 'Muted' : '静音',
+          activeIcon: RcSymbols.SPEAKER,
+          mutedIcon: RcSymbols.SPEAKER_MUTE,
+          onToggleMute: () => this.onToggleHostAudioMute(),
+          sessionToken: this.sessionToken,
+          onEdit: (token: number, stage: string, value?: number) => this.onVolumeEdit(token, 'host_volume', stage, value),
+          onHaptic: () => this.onHaptic(),
+        })
 
-            CcCapsuleVolumeSlider({
-              label: Texts.audioFsStreamToPhone(this.env.isChinese),
-              volume: this.audio.displayVolume,
-              active: this.audio.enabled && this.audio.volume > 0,
-              barHeight: this.isTabletTier ? CC.sliderHeightTablet : CC.sliderHeight,
-              mutedText: !this.env.isChinese ? 'Muted' : '静音',
-              isPhoneStream: true,
-              onToggleMute: () => this.onToggleAudioEnabled(),
-              sessionToken: this.sessionToken,
-              onEdit: (token: number, stage: string, value?: number) => this.onVolumeEdit(token, 'volume', stage, value),
-              onHaptic: () => this.onHaptic(),
-            })
-          }
-          .width('100%')
-          .height('auto')
-          .justifyContent(FlexAlign.Start)
-          .padding({ left: 12, right: 12, top: this.isTabletTier ? 14 : 13, bottom: this.isTabletTier ? 15 : 14 })
-        }
+        CcCapsuleVolumeSlider({
+          label: Texts.audioFsStreamToPhone(this.env.isChinese),
+          volume: this.audio.displayVolume,
+          active: this.audio.enabled && this.audio.volume > 0,
+          barHeight: this.rootVolumeHeight,
+          mutedText: !this.env.isChinese ? 'Muted' : '静音',
+          isPhoneStream: true,
+          onToggleMute: () => this.onToggleAudioEnabled(),
+          sessionToken: this.sessionToken,
+          onEdit: (token: number, stage: string, value?: number) => this.onVolumeEdit(token, 'volume', stage, value),
+          onHaptic: () => this.onHaptic(),
+        })
       }
       .width('100%')
     }
@@ -2219,127 +2257,177 @@ export struct FullscreenControlCenter {
   }
 
   @Builder
-  private buildNavDivider(): void {
-    HairlineDivider({
-      darkOverlay: true,
-      insetStart: this.isNarrow ? CC.navHairlineStartNarrow : CC.navHairlineStart,
-      insetEnd: this.isNarrow ? CC.navHairlineEndNarrow : CC.navHairlineEnd,
-    })
-  }
-
-  @Computed
-  get dualSettingsRowHeight(): number {
-    if (!this.isDualColumn || this.dualLeftHeight <= 0) {
-      return CC.navRowMinHeight;
+  private buildSettingsTileByKey(key: string, height: number): void {
+    if (key === 'quality') {
+      CcSettingsTile({
+        icon: RcSymbols.TUNE,
+        iconTint: TINT_QUALITY,
+        title: Texts.sessionFsNavQualityTitle(this.env.isChinese),
+        valueText: this.qualitySummary(),
+        tileHeight: height,
+        onTap: () => this.onPageChange(ControlCenterPage.Quality),
+        onHaptic: () => this.onHaptic(),
+      })
+    } else if (key === 'security') {
+      CcSettingsTile({
+        icon: RcSymbols.SHIELD,
+        iconTint: TINT_SECURITY,
+        title: Texts.securityFsNavSecurityTitle(this.env.isChinese),
+        valueText: this.privacyScreen
+          ? Texts.securityFsPrivacyOnShort(this.env.isChinese)
+          : Texts.securityFsSystemControlShort(this.env.isChinese),
+        activeHighlight: this.privacyScreen,
+        tileHeight: height,
+        onTap: () => this.onPageChange(ControlCenterPage.Security),
+        onHaptic: () => this.onHaptic(),
+      })
+    } else if (key === 'keyboardShortcuts') {
+      CcSettingsTile({
+        icon: RcSymbols.KEYBOARD,
+        iconTint: TINT_SHORTCUTS,
+        title: this.env.isChinese ? '自定义键盘快捷键' : 'Keyboard Shortcuts',
+        valueText: this.morphOrder.length + (this.env.isChinese ? ' 键' : ' keys'),
+        tileHeight: height,
+        onTap: () => this.onPageChange(ControlCenterPage.KeyboardShortcuts),
+        onHaptic: () => this.onHaptic(),
+      })
+    } else if (key === 'touchFeedback') {
+      CcSettingsTile({
+        icon: RcSymbols.TOUCHPAD,
+        iconTint: TINT_FEEDBACK,
+        title: Texts.feedbackSecTouchFeedback(this.env.isChinese),
+        valueText: this.isFeedbackPrefsDefault()
+          ? (this.env.isChinese ? '默认' : 'Default')
+          : (this.env.isChinese ? '已自定义' : 'Custom'),
+        tileHeight: height,
+        onTap: () => this.onPageChange(ControlCenterPage.TouchFeedback),
+        onHaptic: () => this.onHaptic(),
+      })
+    } else if (key === 'guide') {
+      CcSettingsTile({
+        icon: RcSymbols.HELP_CIRCLE,
+        iconTint: TINT_GUIDE,
+        title: this.env.isChinese ? '操作指南' : 'Gesture & UI Guide',
+        valueText: this.touchMode === TouchMode.Direct
+          ? (this.env.isChinese ? '直触' : 'Direct')
+          : (this.env.isChinese ? '触控板' : 'Trackpad'),
+        tileHeight: height,
+        onTap: () => this.onPageChange(ControlCenterPage.Guide),
+        onHaptic: () => this.onHaptic(),
+      })
     }
-    const rowCount: number = MobileUiTokens.controlCenterMenuOrder.length;
-    if (rowCount <= 0) {
-      return CC.navRowMinHeight;
-    }
-    const cardGap: number = this.isTabletTier ? CC.cardGapTablet : CC.cardGap;
-    const fileCardH: number = this.isTabletTier ? 58 : 56;
-    const dividersH: number = Math.max(0, rowCount - 1) * 0.5;
-    return Math.max(CC.navRowMinHeight, (this.dualLeftHeight - cardGap - fileCardH - dividersH) / rowCount);
-  }
-
-  @Builder
-  private settingsRow(page: ControlCenterPage, icon: Resource, title: string, value: string, accent: boolean = false): void {
-    Column() {
-      CcNavRow({ compact: this.isNarrow, icon, title, valueText: value, valueAccent: accent, fillHeight: false,
-        minRowHeight: this.dualSettingsRowHeight,
-        onTap: () => this.onPageChange(page), onHaptic: () => this.onHaptic() })
-    }.width('100%')
   }
 
   @Builder
   private buildRightColumnContent(): void {
-    Column({ space: this.isTabletTier ? CC.cardGapTablet : CC.cardGap }) {
-      // 1. Unified Settings Glass Card (5 nav rows)
-      Column() {
-        CcGlassRimCard({
-          cornerRadius: 24,
-          strokeWidth: 0.75,
-          fillHeight: false,
-        }) {
-          Column() {
-            ForEach(MobileUiTokens.controlCenterMenuOrder.slice(), (key: string, index: number) => {
-              if (index > 0) { this.buildNavDivider() }
-              if (key === 'quality') {
-                this.settingsRow(ControlCenterPage.Quality, RcSymbols.TUNE, Texts.sessionFsNavQualityTitle(this.env.isChinese), this.qualitySummary())
-              } else if (key === 'security') {
-                this.settingsRow(ControlCenterPage.Security, RcSymbols.SHIELD, Texts.securityFsNavSecurityTitle(this.env.isChinese),
-                  this.privacyScreen ? Texts.securityFsPrivacyOnShort(this.env.isChinese) : Texts.securityFsSystemControlShort(this.env.isChinese), this.privacyScreen)
-              } else if (key === 'keyboardShortcuts') {
-                this.settingsRow(ControlCenterPage.KeyboardShortcuts, RcSymbols.KEYBOARD,
-                  this.env.isChinese ? '自定义键盘快捷键' : 'Keyboard Shortcuts',
-                  this.morphOrder.length + (this.env.isChinese ? ' 键' : ' keys'))
-              } else if (key === 'touchFeedback') {
-                this.settingsRow(ControlCenterPage.TouchFeedback, RcSymbols.TOUCHPAD, Texts.feedbackSecTouchFeedback(this.env.isChinese),
-                  this.isFeedbackPrefsDefault() ? (this.env.isChinese ? '默认' : 'Default') : (this.env.isChinese ? '已自定义' : 'Custom'))
-              } else if (key === 'guide') {
-                this.settingsRow(ControlCenterPage.Guide, RcSymbols.HELP_CIRCLE, this.env.isChinese ? '操作指南' : 'Gesture & UI Guide',
-                  this.touchMode === TouchMode.Direct ? (this.env.isChinese ? '直触' : 'Direct') : (this.env.isChinese ? '触控板' : 'Trackpad'))
-              }
-            }, (key: string): string => key)
-          }
-          .width('100%')
-        }
+    Column({ space: this.isNarrow ? 8 : 10 }) {
+      // 1. Modular 2-column Settings Tiles Grid (matching iOS 26 Control Center)
+      Row({ space: this.isNarrow ? 8 : 10 }) {
+        this.buildSettingsTileByKey('quality', this.rootTileHeight)
+        this.buildSettingsTileByKey('security', this.rootTileHeight)
       }
       .width('100%')
 
-      // 2. Standalone Bottom-Right File Transfer Card (ZERO "发送文字")
-      CcGlassRimCard({
-        cornerRadius: 22,
-        strokeWidth: 0.75,
+      Row({ space: this.isNarrow ? 8 : 10 }) {
+        this.buildSettingsTileByKey('keyboardShortcuts', this.rootTileHeight)
+        this.buildSettingsTileByKey('touchFeedback', this.rootTileHeight)
+      }
+      .width('100%')
+
+      // Compact full-width Guide tile
+      CcGlassCard({
+        cornerRadius: 20,
+        strokeWidth: 0.8,
+        interactive: true,
+      }) {
+        Row({ space: 10 }) {
+          SymbolGlyph(RcSymbols.HELP_CIRCLE)
+            .fontSize(17)
+            .fontColor([TINT_GUIDE])
+            .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+
+          Text(this.env.isChinese ? '操作指南' : 'Gesture & UI Guide')
+            .fontSize(13)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(DARK_OVERLAY_TEXT_PRIMARY)
+            .maxLines(1)
+            .layoutWeight(1)
+
+          Text(this.touchMode === TouchMode.Direct
+            ? (this.env.isChinese ? '直触' : 'Direct')
+            : (this.env.isChinese ? '触控板' : 'Trackpad'))
+            .fontSize(11.5)
+            .fontColor(DARK_OVERLAY_TEXT_SECONDARY)
+            .maxLines(1)
+
+          SymbolGlyph(RcSymbols.CHEVRON_RIGHT)
+            .fontSize(11.5)
+            .fontColor([DARK_OVERLAY_TEXT_MUTED])
+            .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+        }
+        .width('100%')
+        .height(46)
+        .padding({ left: 14, right: 12 })
+        .alignItems(VerticalAlign.Center)
+        .onClick(() => {
+          this.onHaptic();
+          this.onPageChange(ControlCenterPage.Guide);
+        })
+      }
+
+      // 2. Standalone Modular File Transfer Tile
+      CcGlassCard({
+        cornerRadius: 24,
+        strokeWidth: 0.8,
+        interactive: true,
       }) {
         Row({ space: 10 }) {
           Stack({ alignContent: Alignment.Center }) {
             Row() {
               SymbolGlyph(RcSymbols.ARROW_UP)
                 .fontSize(12)
-                .fontColor(['#F2FFFFFF'])
+                .fontColor([DARK_OVERLAY_TEXT_PRIMARY])
               SymbolGlyph(RcSymbols.ARROW_DOWN)
                 .fontSize(12)
-                .fontColor(['#F2FFFFFF'])
+                .fontColor([DARK_OVERLAY_TEXT_PRIMARY])
             }
             .width(24)
             .height(15)
             .scale({ x: 15 / 24, y: 1 })
             .alignItems(VerticalAlign.Center)
           }
-          .width(28)
-          .height(28)
+          .width(30)
+          .height(30)
           .borderRadius(RcRadii.pill)
-          .backgroundColor('#17FFFFFF')
+          .backgroundColor('#1EFFFFFF')
 
           Column({ space: 1 }) {
             Text(Texts.sessionCcFiles(this.env.isChinese))
               .fontSize(13)
               .fontWeight(FontWeight.Medium)
-              .fontColor(DarkRcPalette.label)
+              .fontColor(DARK_OVERLAY_TEXT_PRIMARY)
               .maxLines(1)
 
             Text(this.fileTransferSummary())
               .fontSize(10.5)
-              .fontColor(DarkRcPalette.label2)
+              .fontColor(DARK_OVERLAY_TEXT_SECONDARY)
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
           }
           .layoutWeight(1)
           .alignItems(HorizontalAlign.Start)
 
-          // Secondary frosted icon button: open remote host folder
           Row() {
             SymbolGlyph(RcSymbols.FOLDER)
               .fontSize(14)
-              .fontColor([DarkRcPalette.label])
+              .fontColor([DARK_OVERLAY_TEXT_PRIMARY])
               .renderingStrategy(SymbolRenderingStrategy.SINGLE)
           }
-          .width(30)
-          .height(30)
+          .width(32)
+          .height(32)
           .borderRadius(RcRadii.pill)
-          .backgroundColor('#17FFFFFF')
-          .border({ width: 0.5, color: '#1FFFFFFF' })
+          .backgroundColor('#1CFFFFFF')
+          .border({ width: 0.5, color: '#26FFFFFF' })
           .justifyContent(FlexAlign.Center)
           .alignItems(VerticalAlign.Center)
           .accessibilityText(Texts.filesFileOpenDir(this.env.isChinese))
@@ -2349,22 +2437,21 @@ export struct FullscreenControlCenter {
             this.onDismiss();
           })
 
-          // Pure-white CTA pill: ↑ 发文件
           Row({ space: 3 }) {
             Text('↑')
               .fontSize(11.5)
               .fontWeight(FontWeight.Bold)
-              .fontColor(MobileUiTokens.capsuleToggleActiveInk)
+              .fontColor(GLASS_ACTIVE_PILL_INK)
             Text(!this.env.isChinese ? 'Send' : '发文件')
               .fontSize(11.5)
               .fontWeight(FontWeight.Medium)
-              .fontColor(MobileUiTokens.capsuleToggleActiveInk)
+              .fontColor(GLASS_ACTIVE_PILL_INK)
               .maxLines(1)
           }
-          .height(30)
-          .padding({ left: 11, right: 11 })
+          .height(32)
+          .padding({ left: 12, right: 12 })
           .borderRadius(RcRadii.pill)
-          .backgroundColor(MobileUiTokens.capsuleToggleActiveFill)
+          .backgroundColor(GLASS_ACTIVE_PILL_BG)
           .alignItems(VerticalAlign.Center)
           .onClick(() => {
             this.onHaptic();
@@ -2373,12 +2460,12 @@ export struct FullscreenControlCenter {
 
           SymbolGlyph(RcSymbols.CHEVRON_RIGHT)
             .fontSize(12)
-            .fontColor([DarkRcPalette.label3])
+            .fontColor([DARK_OVERLAY_TEXT_MUTED])
             .renderingStrategy(SymbolRenderingStrategy.SINGLE)
         }
         .width('100%')
-        .height(this.isTabletTier ? 58 : (this.isDualColumn ? 56 : (this.isNarrow ? 52 : 54)))
-        .padding({ left: 12, right: 10, top: 7, bottom: 7 })
+        .height(this.isTabletTier ? 60 : (this.isNarrow ? 54 : 58))
+        .padding({ left: 13, right: 10, top: 7, bottom: 7 })
         .alignItems(VerticalAlign.Center)
         .onClick(() => {
           this.onHaptic();
@@ -2389,32 +2476,21 @@ export struct FullscreenControlCenter {
     .width('100%')
   }
 
-  @Computed
-  get rootPageGap(): number {
-    return this.isTabletTier ? CC.pageGapTablet : (this.isNarrow ? CC.pageGapNarrow : CC.pageGap);
-  }
-
   @Builder
   private buildRootPage(): void {
-    Column({ space: this.rootPageGap }) {
+    Column({ space: this.isTabletTier ? 16 : (this.isNarrow ? 12 : 14) }) {
       this.buildRootHeader()
 
       if (this.isDualColumn) {
         Scroll() {
-          Column({ space: 6 }) {
+          Column({ space: 8 }) {
             this.buildVpnDegradeHint()
-            Row({ space: this.isTabletTier ? CC.columnGapTablet : CC.columnGap }) {
+            Row({ space: this.isTabletTier ? 24 : 18 }) {
               Column() {
                 this.buildLeftColumnContent()
               }
               .layoutWeight(48)
               .alignItems(HorizontalAlign.Start)
-              .onAreaChange((_oldArea: Area, newArea: Area) => {
-                const h: number = typeof newArea.height === 'number' ? newArea.height : 0;
-                if (h > 0 && Math.abs(h - this.dualLeftHeight) > 0.5) {
-                  this.dualLeftHeight = h;
-                }
-              })
 
               Column() {
                 this.buildRightColumnContent()
@@ -2426,23 +2502,23 @@ export struct FullscreenControlCenter {
             .alignItems(VerticalAlign.Top)
           }
           .width('100%')
-        }
-        .scrollBar(BarState.Off)
-        .align(Alignment.Top)
-        .constraintSize({ maxHeight: Math.max(120, this.sheetMaxHeight - this.sheetPadTop -
-          this.sheetPadBottom - 30 - this.rootPageGap) })
-      } else {
-        Scroll() {
-          Column({ space: 10 }) {
-            this.buildLeftColumnContent()
-            this.buildRightColumnContent()
-          }
-          .width('100%')
           .padding({ bottom: 4 })
         }
         .scrollBar(BarState.Off)
         .align(Alignment.Top)
-        .constraintSize({ maxHeight: Math.max(120, this.sheetMaxHeight - 104) })
+        .constraintSize({ maxHeight: Math.max(140, this.sheetMaxHeight - this.sheetPadTop - this.sheetPadBottom - 56) })
+      } else {
+        Scroll() {
+          Column({ space: 14 }) {
+            this.buildLeftColumnContent()
+            this.buildRightColumnContent()
+          }
+          .width('100%')
+          .padding({ bottom: 8 })
+        }
+        .scrollBar(BarState.Off)
+        .align(Alignment.Top)
+        .constraintSize({ maxHeight: Math.max(140, this.sheetMaxHeight - this.sheetPadTop - this.sheetPadBottom - 92) })
       }
     }
     .width('100%')
@@ -2469,7 +2545,7 @@ export struct FullscreenControlCenter {
       })
 
       Column() {
-        CcGlassRimCard({
+        CcGlassCard({
           cornerRadius: 22,
           strokeWidth: 0.75,
           fillHeight: this.isDualColumn,
@@ -2479,12 +2555,12 @@ export struct FullscreenControlCenter {
               Text(!this.env.isChinese ? 'Transfer Queue' : '传输任务')
                 .fontSize(12)
                 .fontWeight(FontWeight.Medium)
-                .fontColor('#CCFFFFFF')
+                .fontColor(DARK_OVERLAY_TEXT_PRIMARY)
                 .maxLines(1)
               Blank()
               Text(!this.env.isChinese ? 'Saved to Download/RemoteControl/' : '接收目录：Download/RemoteControl/')
                 .fontSize(10.5)
-                .fontColor(DarkRcPalette.label3)
+                .fontColor(DARK_OVERLAY_TEXT_MUTED)
                 .maxLines(1)
                 .textOverflow({ overflow: TextOverflow.Ellipsis })
             }
@@ -2496,10 +2572,10 @@ export struct FullscreenControlCenter {
                   Column({ space: 6 }) {
                     Text(!this.env.isChinese ? 'No active transfers' : '当前没有传输任务')
                       .fontSize(12.5)
-                      .fontColor(DarkRcPalette.label2)
+                      .fontColor(DARK_OVERLAY_TEXT_SECONDARY)
                     Text(!this.env.isChinese ? 'Tap "Send File" to pick files from this device' : '点击右上角「发送文件」从本机选择文件发送')
                       .fontSize(11)
-                      .fontColor(DarkRcPalette.label3)
+                      .fontColor(DARK_OVERLAY_TEXT_MUTED)
                   }
                   .width('100%')
                   .padding({ top: 32, bottom: 32 })
@@ -2512,24 +2588,24 @@ export struct FullscreenControlCenter {
                           Text(this.liveTransferJob(job.jobId, job).direction === 'Send' ? '↑' : '↓')
                             .fontSize(13)
                             .fontWeight(FontWeight.Bold)
-                            .fontColor('#F2FFFFFF')
+                            .fontColor(DARK_OVERLAY_TEXT_PRIMARY)
                         }
                         .width(26)
                         .height(26)
                         .borderRadius(RcRadii.pill)
-                        .backgroundColor('#1AFFFFFF')
+                        .backgroundColor('#1EFFFFFF')
 
                         Column({ space: 2 }) {
                           Text(this.liveTransferJob(job.jobId, job).title)
                             .fontSize(12.5)
                             .fontWeight(FontWeight.Medium)
-                            .fontColor(DarkRcPalette.label)
+                            .fontColor(DARK_OVERLAY_TEXT_PRIMARY)
                             .maxLines(1)
                             .textOverflow({ overflow: TextOverflow.Ellipsis })
 
                           Text(this.transferMetaText(this.liveTransferJob(job.jobId, job)))
                             .fontSize(10.5)
-                            .fontColor(DarkRcPalette.label2)
+                            .fontColor(DARK_OVERLAY_TEXT_SECONDARY)
                             .maxLines(1)
                             .textOverflow({ overflow: TextOverflow.Ellipsis })
                         }
@@ -2613,7 +2689,7 @@ export struct FullscreenControlCenter {
                             .width(`${transferProgressPercent(this.liveTransferJob(job.jobId, job))}%`)
                             .height(3)
                             .borderRadius(2)
-                            .backgroundColor('#FFFFFFFF')
+                            .backgroundColor(GLASS_ACTIVE_PILL_BG)
                         }
                         .width('100%')
                         .height(3)
@@ -2622,8 +2698,8 @@ export struct FullscreenControlCenter {
                     .width('100%')
                     .padding({ left: 10, right: 10, top: 8, bottom: 8 })
                     .borderRadius(14)
-                    .backgroundColor('#12FFFFFF')
-                    .border({ width: 0.5, color: '#1AFFFFFF' })
+                    .backgroundColor('#14FFFFFF')
+                    .border({ width: 0.5, color: '#1EFFFFFF' })
                   }, (job: TransferJobSnapshot) => job.jobId)
                 }
               }
@@ -2649,7 +2725,7 @@ export struct FullscreenControlCenter {
 
   @Builder
   private buildDisplayLeftCard(): void {
-    CcGlassRimCard({
+    CcGlassCard({
       cornerRadius: 20,
       strokeWidth: 0.75,
     }) {
@@ -2663,7 +2739,7 @@ export struct FullscreenControlCenter {
                 Text(monitorTitleAt(this.env.isChinese, this.monitors, idx))
                   .fontSize(13)
                   .fontWeight(FontWeight.Medium)
-                  .fontColor(DarkRcPalette.label)
+                  .fontColor(DARK_OVERLAY_TEXT_PRIMARY)
                   .maxLines(1)
                   .textOverflow({ overflow: TextOverflow.Ellipsis })
 
@@ -2691,7 +2767,7 @@ export struct FullscreenControlCenter {
 
               Text(`${mon.width}×${mon.height} · ${mon.hz}Hz${mon.scaleLabel}`)
                 .fontSize(11)
-                .fontColor(DarkRcPalette.label2)
+                .fontColor(DARK_OVERLAY_TEXT_SECONDARY)
                 .maxLines(1)
             }
             .layoutWeight(1)
@@ -2720,10 +2796,10 @@ export struct FullscreenControlCenter {
           .width('100%')
           .padding({ left: 10, right: 8, top: 8, bottom: 8 })
           .borderRadius(RcRadii.tile)
-          .backgroundColor(mon.index === this.currentMonitorIndex ? '#21FFFFFF' : '#12FFFFFF')
+          .backgroundColor(mon.index === this.currentMonitorIndex ? '#24FFFFFF' : '#14FFFFFF')
           .border({
             width: 0.5,
-            color: mon.index === this.currentMonitorIndex ? '#47FFFFFF' : '#1AFFFFFF',
+            color: mon.index === this.currentMonitorIndex ? '#47FFFFFF' : '#1CFFFFFF',
           })
           .onClick(() => {
             if (mon.index !== this.currentMonitorIndex) {
@@ -2740,7 +2816,7 @@ export struct FullscreenControlCenter {
 
   @Builder
   private buildDisplayRightCard(): void {
-    CcGlassRimCard({
+    CcGlassCard({
       cornerRadius: 20,
       strokeWidth: 0.75,
     }) {
@@ -2764,7 +2840,7 @@ export struct FullscreenControlCenter {
           )
             .fontSize(11)
             .lineHeight(15)
-            .fontColor(DarkRcPalette.label3)
+            .fontColor(DARK_OVERLAY_TEXT_MUTED)
             .width('100%')
             .padding({ left: 4, right: 4, bottom: 2 })
         }
@@ -2780,7 +2856,7 @@ export struct FullscreenControlCenter {
                   : Texts.displayVdNoDriverTitle(this.env.isChinese)),
             )
               .fontSize(12)
-              .fontColor(DarkRcPalette.label2)
+              .fontColor(DARK_OVERLAY_TEXT_SECONDARY)
               .layoutWeight(1)
 
             if (this.vdriverStatus !== VDRIVER_INSTALLING) {
@@ -2830,7 +2906,7 @@ export struct FullscreenControlCenter {
 
   @Builder
   private buildQualityLeftCard(): void {
-    CcGlassRimCard({
+    CcGlassCard({
       cornerRadius: 20,
       strokeWidth: 0.75,
     }) {
@@ -2879,21 +2955,6 @@ export struct FullscreenControlCenter {
           onSelect: (k: string) => this.updateQualityPatch(undefined, undefined, Number(k)),
           onHaptic: () => this.onHaptic(),
         })
-
-        CcSectionLabel({ text: !this.env.isChinese ? 'Chroma (YUV)' : '色度采样' })
-        CcSegmentedBar({
-          options: [
-            { key: '0', label: !this.env.isChinese ? '4:2:0 · Save Bandwidth' : '4:2:0 · 省流量' },
-            { key: '1', label: !this.env.isChinese ? '4:4:4 · Sharp Text' : '4:4:4 · 锐利文字' },
-          ],
-          selectedKey: this.localYuv444 ? '1' : '0',
-          onSelect: (k: string) => {
-            const next: boolean = k === '1';
-            this.localYuv444 = next;
-            this.onSetYuv444(next);
-          },
-          onHaptic: () => this.onHaptic(),
-        })
       }
       .width('100%')
       .padding({ left: 12, right: 12, top: 10, bottom: 12 })
@@ -2902,7 +2963,7 @@ export struct FullscreenControlCenter {
 
   @Builder
   private buildQualityRightCard(): void {
-    CcGlassRimCard({
+    CcGlassCard({
       cornerRadius: 20,
       strokeWidth: 0.75,
     }) {
@@ -2911,7 +2972,7 @@ export struct FullscreenControlCenter {
           Text(!this.env.isChinese ? 'Connection & HUD' : '连接与状态浮层')
             .fontSize(11.5)
             .fontWeight(FontWeight.Medium)
-            .fontColor(DarkRcPalette.label2)
+            .fontColor(DARK_OVERLAY_TEXT_SECONDARY)
           Blank()
           StatusBadge({
             text: this.liveRouteLabel(),
@@ -2954,7 +3015,7 @@ export struct FullscreenControlCenter {
           )
             .fontSize(10.5)
             .lineHeight(15.5)
-            .fontColor(DarkRcPalette.label3)
+            .fontColor(DARK_OVERLAY_TEXT_MUTED)
             .fontFamily('monospace')
         }
         .width('100%')
@@ -3005,16 +3066,16 @@ export struct FullscreenControlCenter {
         this.displayHeader()
       } else {
         CcSubHeader({
-        title: title,
-        backLabel: Texts.commonBack(this.env.isChinese),
-        onBack: () => {
-          this.onPageChange(ControlCenterPage.Root);
-        },
-        onClose: () => this.onDismiss(),
-        onHaptic: () => this.onHaptic(),
-      })
-
+          title: title,
+          backLabel: Texts.commonBack(this.env.isChinese),
+          onBack: () => {
+            this.onPageChange(ControlCenterPage.Root);
+          },
+          onClose: () => this.onDismiss(),
+          onHaptic: () => this.onHaptic(),
+        })
       }
+
       Scroll() {
         if (this.isDualColumn) {
           Row({ space: 12 }) {
@@ -3036,8 +3097,13 @@ export struct FullscreenControlCenter {
         } else {
           Column({ space: 10 }) {
             this.buildSubpageLeftCard()
-            if (this.page !== ControlCenterPage.Display || (this.activeMonitor !== null && this.activeMonitor.dpiSteps.length > 0) ||
-              (!this.hostMac && this.vdriverStatus !== VDRIVER_INSTALLED)) { this.buildSubpageRightCard() }
+            if (
+              this.page !== ControlCenterPage.Display ||
+              (this.activeMonitor !== null && this.activeMonitor.dpiSteps.length > 0) ||
+              (!this.hostMac && this.vdriverStatus !== VDRIVER_INSTALLED)
+            ) {
+              this.buildSubpageRightCard()
+            }
           }
           .width('100%')
           .padding({ bottom: 8 })
@@ -3054,7 +3120,7 @@ export struct FullscreenControlCenter {
 
   @Builder
   private buildAudioLeftCard(): void {
-    CcGlassRimCard({
+    CcGlassCard({
       cornerRadius: 20,
       strokeWidth: 0.75,
     }) {
@@ -3063,13 +3129,13 @@ export struct FullscreenControlCenter {
           Text(Texts.audioFsAudioCodec(this.env.isChinese))
             .fontSize(12)
             .fontWeight(FontWeight.Medium)
-            .fontColor('#CCFFFFFF')
+            .fontColor(DARK_OVERLAY_TEXT_PRIMARY)
             .maxLines(1)
           Blank()
           Text(this.audio.lossless ? Texts.audioFsAudioLosslessShort(this.env.isChinese) : 'Opus')
             .fontSize(11)
             .fontWeight(FontWeight.Medium)
-            .fontColor(DarkRcPalette.label2)
+            .fontColor(DARK_OVERLAY_TEXT_SECONDARY)
             .maxLines(1)
         }
         .width('100%')
@@ -3097,7 +3163,7 @@ export struct FullscreenControlCenter {
         )
           .fontSize(11)
           .lineHeight(16)
-          .fontColor(DarkRcPalette.label3)
+          .fontColor(DARK_OVERLAY_TEXT_MUTED)
           .width('100%')
           .padding({ left: 2, right: 2, top: 4 })
       }
@@ -3108,7 +3174,7 @@ export struct FullscreenControlCenter {
 
   @Builder
   private buildAudioRightCard(): void {
-    CcGlassRimCard({
+    CcGlassCard({
       cornerRadius: 20,
       strokeWidth: 0.75,
     }) {
@@ -3117,13 +3183,13 @@ export struct FullscreenControlCenter {
           Text(Texts.audioFsAudioChannel(this.env.isChinese))
             .fontSize(12)
             .fontWeight(FontWeight.Medium)
-            .fontColor('#CCFFFFFF')
+            .fontColor(DARK_OVERLAY_TEXT_PRIMARY)
             .maxLines(1)
           Blank()
           Text(this.audio.channels === 1 ? Texts.audioFsMono(this.env.isChinese) : Texts.audioFsStereo(this.env.isChinese))
             .fontSize(11)
             .fontWeight(FontWeight.Medium)
-            .fontColor(DarkRcPalette.label2)
+            .fontColor(DARK_OVERLAY_TEXT_SECONDARY)
             .maxLines(1)
         }
         .width('100%')
@@ -3145,7 +3211,7 @@ export struct FullscreenControlCenter {
             Text(!this.env.isChinese ? 'Sample Rate (Auto)' : '当前采样率（系统自动协商）')
               .fontSize(12)
               .fontWeight(FontWeight.Medium)
-              .fontColor(DarkRcPalette.label)
+              .fontColor(DARK_OVERLAY_TEXT_PRIMARY)
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
 
@@ -3155,7 +3221,7 @@ export struct FullscreenControlCenter {
                 : '由本机原生音频输出采样率决定',
             )
               .fontSize(10)
-              .fontColor(DarkRcPalette.label3)
+              .fontColor(DARK_OVERLAY_TEXT_MUTED)
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
           }
@@ -3181,7 +3247,7 @@ export struct FullscreenControlCenter {
 
   @Builder
   private buildGamepadLeftCard(): void {
-    CcGlassRimCard({
+    CcGlassCard({
       cornerRadius: 20,
       strokeWidth: 0.75,
     }) {
@@ -3233,10 +3299,10 @@ export struct FullscreenControlCenter {
             Text(Texts.gamepadFsEditGamepadLayout(this.env.isChinese))
               .fontSize(13)
               .fontWeight(FontWeight.Medium)
-              .fontColor(DarkRcPalette.label)
+              .fontColor(DARK_OVERLAY_TEXT_PRIMARY)
             Text(Texts.gamepadFsEditGamepadLayoutHint(this.env.isChinese))
               .fontSize(11)
-              .fontColor(DarkRcPalette.label2)
+              .fontColor(DARK_OVERLAY_TEXT_SECONDARY)
               .maxLines(2)
           }
           .layoutWeight(1)
@@ -3264,7 +3330,7 @@ export struct FullscreenControlCenter {
 
   @Builder
   private buildGamepadRightCard(): void {
-    CcGlassRimCard({
+    CcGlassCard({
       cornerRadius: 20,
       strokeWidth: 0.75,
     }) {
@@ -3335,7 +3401,7 @@ export struct FullscreenControlCenter {
               Text(Texts.gamepadFsGpDriverTitle(this.env.isChinese))
                 .fontSize(13)
                 .fontWeight(FontWeight.Medium)
-                .fontColor(DarkRcPalette.label)
+                .fontColor(DARK_OVERLAY_TEXT_PRIMARY)
               Text(
                 this.gamepadDriverStatus === GDRIVER_INSTALLED
                   ? Texts.gamepadFsGpDriverReadySub(this.env.isChinese)
@@ -3348,7 +3414,7 @@ export struct FullscreenControlCenter {
                         : Texts.gamepadFsGpDriverUnknownSub(this.env.isChinese)))),
               )
                 .fontSize(11)
-                .fontColor(this.gamepadDriverStatus === GDRIVER_FAILED ? CC_DANGER : DarkRcPalette.label2)
+                .fontColor(this.gamepadDriverStatus === GDRIVER_FAILED ? CC_DANGER : DARK_OVERLAY_TEXT_SECONDARY)
                 .maxLines(2)
             }
             .layoutWeight(1)
@@ -3375,7 +3441,7 @@ export struct FullscreenControlCenter {
                 LoadingProgress()
                   .width(14)
                   .height(14)
-                  .color('#FAFFFFFF')
+                  .color(DARK_OVERLAY_TEXT_PRIMARY)
               }
               .height(26)
               .padding({ left: 12, right: 12 })
@@ -3413,7 +3479,7 @@ export struct FullscreenControlCenter {
 
   @Builder
   private buildSecurityLeftCard(): void {
-    CcGlassRimCard({
+    CcGlassCard({
       cornerRadius: 20,
       strokeWidth: 0.75,
     }) {
@@ -3425,7 +3491,8 @@ export struct FullscreenControlCenter {
             : (this.pendingPrivacy !== null
               ? (this.pendingPrivacy ? Texts.securityPrivacyStarting(this.env.isChinese) : Texts.securityPrivacyStopping(this.env.isChinese))
               : (this.privacyScreen ? Texts.securityPrivacyOnDesc(this.env.isChinese) : Texts.securityPrivacyOffDesc(this.env.isChinese))),
-          checked: this.pendingPrivacy !== null ? this.pendingPrivacy : this.privacyScreen,
+          checked: this.privacyScreen,
+          pending: this.pendingPrivacy !== null,
           isEnabled: this.privacyAllowed && this.pendingPrivacy === null,
           onCheckedChange: (next: boolean) => this.onSetPrivacyScreen(next),
           onHaptic: () => this.onHaptic(),
@@ -3480,13 +3547,13 @@ export struct FullscreenControlCenter {
             Text(Texts.securityPrivacyModeLabel(this.env.isChinese))
               .fontSize(11.5)
               .fontWeight(FontWeight.Medium)
-              .fontColor(DarkRcPalette.label2)
+              .fontColor(DARK_OVERLAY_TEXT_SECONDARY)
               .maxLines(1)
             Blank()
             if (this.privacyScreen) {
               Text(Texts.securityPrivacyModeSwitchHint(this.env.isChinese))
                 .fontSize(10)
-                .fontColor(DarkRcPalette.label3)
+                .fontColor(DARK_OVERLAY_TEXT_MUTED)
                 .maxLines(1)
             }
           }
@@ -3523,7 +3590,7 @@ export struct FullscreenControlCenter {
 
   @Builder
   private buildSecurityRightCard(): void {
-    CcGlassRimCard({
+    CcGlassCard({
       cornerRadius: 20,
       strokeWidth: 0.75,
     }) {
@@ -3556,7 +3623,7 @@ export struct FullscreenControlCenter {
           .width('100%')
           .padding({ left: 8, right: 8, top: 6, bottom: 6 })
           .borderRadius(13)
-          .backgroundColor('#11FFFFFF')
+          .backgroundColor('#14FFFFFF')
           .alignItems(VerticalAlign.Center)
         }
 
@@ -3565,11 +3632,11 @@ export struct FullscreenControlCenter {
             Text(this.hostMac ? Texts.securityFsForceQuitMac(this.env.isChinese) : Texts.securityFsSendCtrlAltDel(this.env.isChinese))
               .fontSize(13)
               .fontWeight(FontWeight.Medium)
-              .fontColor(DarkRcPalette.label)
+              .fontColor(DARK_OVERLAY_TEXT_PRIMARY)
             if (!this.hostMac) {
               Text(Texts.securityFsSecurityScreenHint(this.env.isChinese))
                 .fontSize(11)
-                .fontColor(DarkRcPalette.label2)
+                .fontColor(DARK_OVERLAY_TEXT_SECONDARY)
                 .maxLines(2)
             }
           }
@@ -3593,7 +3660,7 @@ export struct FullscreenControlCenter {
         .width('100%')
         .padding({ left: 10, right: 10, top: 8, bottom: 8 })
         .borderRadius(13)
-        .backgroundColor('#11FFFFFF')
+        .backgroundColor('#14FFFFFF')
         .alignItems(VerticalAlign.Center)
       }
       .width('100%')
@@ -3601,223 +3668,204 @@ export struct FullscreenControlCenter {
     }
   }
 
+  @Builder
+  private buildDetailSheet(): void {
+    Column() {
+      if (this.page === ControlCenterPage.Display) {
+        this.buildSubpage('', 54)
+      } else if (this.page === ControlCenterPage.Quality) {
+        this.buildSubpage(Texts.sessionFsNavQualityTitle(this.env.isChinese), 56)
+      } else if (this.page === ControlCenterPage.Audio) {
+        this.buildSubpage(Texts.audioFsAudioSubTitle(this.env.isChinese), 50)
+      } else if (this.page === ControlCenterPage.FileTransfer) {
+        this.buildFileTransferPage()
+      } else if (this.page === ControlCenterPage.Gamepad) {
+        this.buildSubpage(Texts.gamepadFsNavGamepadTitle(this.env.isChinese), 52)
+      } else if (this.page === ControlCenterPage.KeyboardMouse) {
+        ControlCenterKbmPage({
+          isEnabled: this.virtualKbmOpen,
+          activeProfile: this.kbmActiveProfile,
+          profiles: this.kbmProfiles,
+          gyroSupported: this.gyroSupported,
+          isDualColumn: this.isDualColumn,
+          onBack: () => {
+            this.onPageChange(ControlCenterPage.Root);
+          },
+          onToggleEnabled: (enabled: boolean) => this.onSetVirtualKbmOpen(enabled),
+          onSelectProfile: (id: string) => this.onSelectKbmProfile(id),
+          onOpenProfiles: () => {
+            this.onPageChange(ControlCenterPage.KeyboardMouseProfiles);
+          },
+          onOpenEditor: () => {
+            this.onDismiss();
+            this.onOpenKbmEditor();
+          },
+          onCameraModeChange: (mode: KbmCameraMode) => this.onKbmCameraModeChange(mode),
+          onBlankTapModeChange: (mode: KbmBlankTapMode) => this.onKbmBlankTapModeChange(mode),
+          onSensitivityChange: (value: number) => this.onKbmSensitivityChange(value),
+          onOpacityChange: (value: number) => this.onKbmOpacityChange(value),
+          onGyroModeChange: (mode: KbmGyroMode) => this.onKbmGyroModeChange(mode),
+          onGyroSensitivityChange: (value: number) => this.onKbmGyroSensitivityChange(value),
+          onHaptic: () => this.onHaptic(),
+        })
+      } else if (this.page === ControlCenterPage.KeyboardMouseProfiles) {
+        ControlCenterKbmProfilesPage({
+          profiles: this.kbmProfiles,
+          activeProfileId: this.kbmActiveProfileId,
+          isPortrait: this.isPortrait,
+          isDualColumn: this.isDualColumn,
+          onBack: () => {
+            this.onPageChange(ControlCenterPage.KeyboardMouse);
+          },
+          onSelectProfile: (id: string) => this.onSelectKbmProfile(id),
+          onCreateProfile: (name: string) => this.onCreateKbmProfile(name),
+          onDuplicateProfile: (id: string) => this.onDuplicateKbmProfile(id),
+          onRenameProfile: (id: string, name: string) => this.onRenameKbmProfile(id, name),
+          onDeleteProfile: (id: string): boolean => this.onDeleteKbmProfile(id),
+          onUndoDelete: (): boolean => this.onUndoDeleteKbmProfile(),
+          onResetBuiltin: (id: string) => this.onResetKbmBuiltin(id),
+          onExportShareCode: (profile: KbmProfile) => this.onExportKbmShareCode(profile),
+          onImportShareCode: (code: string): KbmImportResult => this.onImportKbmShareCode(code),
+          onHaptic: () => this.onHaptic(),
+        })
+      } else if (this.page === ControlCenterPage.Security) {
+        this.buildSubpage(Texts.securityFsNavSecurityTitle(this.env.isChinese), 54)
+      } else if (this.page === ControlCenterPage.KeyboardShortcuts) {
+        MorphShortcutCustomizerContent({
+          order: this.morphOrder,
+          customKeys: this.morphCustomKeys,
+          widthPct: this.morphWidthPct,
+          macHost: this.hostMac,
+          isDualColumn: this.isDualColumn,
+          onAddCustomKey: (def: MorphShortcutDef) => this.onMorphAddCustomKey(def),
+          onDeleteCustomKey: (id: string) => this.onMorphDeleteCustomKey(id),
+          onWidthPctChange: (pct: number) => this.onMorphWidthPctChange(pct),
+          onBack: () => {
+            this.onPageChange(ControlCenterPage.Root);
+          },
+          onOrderChange: (nextOrder: string[]) => this.onMorphOrderChange(nextOrder),
+          onResetDefault: () => this.onMorphResetDefault(),
+          onShowToast: (msg: string) => this.onShowToast(msg),
+          onHaptic: () => this.onHaptic(),
+        })
+      } else if (this.page === ControlCenterPage.TouchFeedback) {
+        Column({ space: 10 }) {
+          CcSubHeader({
+            title: Texts.feedbackSecTouchFeedback(this.env.isChinese),
+            backLabel: Texts.commonBack(this.env.isChinese),
+            titleAccessoryText: this.isFeedbackPrefsDefault() ? '' : Texts.feedbackFbResetDefault(this.env.isChinese),
+            onTitleAccessory: () => {
+              this.onUpdateFeedbackPrefs(new FeedbackPrefs());
+              if (this.scrollSpeedPct !== 100) {
+                this.onSetScrollSpeedPct(100);
+              }
+              if (this.trackpadSensitivityPct !== 100) {
+                this.onSetTrackpadSensitivityPct(100);
+              }
+            },
+            onBack: () => {
+              this.onPageChange(ControlCenterPage.Root);
+            },
+            onClose: () => this.onDismiss(),
+            onHaptic: () => this.onHaptic(),
+          })
+          Scroll() {
+            FeedbackMatrix({
+              prefs: this.feedbackPrefs,
+              scrollSpeedPct: this.scrollSpeedPct,
+              trackpadSensitivityPct: this.trackpadSensitivityPct,
+              darkOverlay: true,
+              isDualColumn: this.isDualColumn,
+              onChange: (next: FeedbackPrefs) => this.onUpdateFeedbackPrefs(next),
+              onSetScrollSpeedPct: (pct: number) => this.onSetScrollSpeedPct(pct),
+              onSetTrackpadSensitivityPct: (pct: number) => this.onSetTrackpadSensitivityPct(pct),
+              onPreviewHaptic: (level: HapticLevel) => this.onPreviewHaptic(level),
+              onHaptic: () => this.onHaptic(),
+            })
+          }
+          .scrollBar(BarState.Off)
+          .align(Alignment.Top)
+          .layoutWeight(this.isDualColumn ? 1 : 0)
+          .constraintSize(this.isDualColumn ? undefined : { maxHeight: Math.max(120, this.sheetMaxHeight - 76) })
+        }
+        .width('100%')
+        .height(this.isDualColumn ? '100%' : 'auto')
+      } else if (this.page === ControlCenterPage.Guide) {
+        Column({ space: 10 }) {
+          CcSubHeader({
+            title: !this.env.isChinese ? 'Gesture Guide' : '手势说明',
+            backLabel: Texts.commonBack(this.env.isChinese),
+            onBack: () => {
+              this.onPageChange(ControlCenterPage.Root);
+            },
+            onClose: () => this.onDismiss(),
+            onHaptic: () => this.onHaptic(),
+          })
+          Scroll() {
+            ControlCenterGuidePage({
+              activeMode: this.touchMode,
+              hostMac: this.hostMac,
+              darkOverlay: true,
+              isDualColumn: this.isDualColumn,
+              onReplayTutorials: () => {
+                this.onDismiss();
+                this.onReplayTutorials();
+              },
+              onHaptic: () => this.onHaptic(),
+            })
+          }
+          .scrollBar(BarState.Off)
+          .align(Alignment.Top)
+          .layoutWeight(this.isDualColumn ? 1 : 0)
+          .constraintSize(this.isDualColumn ? undefined : { maxHeight: Math.max(120, this.sheetMaxHeight - 76) })
+        }
+        .width('100%')
+        .height(this.isDualColumn ? '100%' : 'auto')
+      }
+    }
+    .width('100%')
+    .height(this.isDualColumn ? '100%' : 'auto')
+  }
+
   build() {
     if (this.visible) {
       Stack({ alignContent: Alignment.Center }) {
+        // Light tap-to-dismiss backdrop (no full-screen blur scrim).
         Column()
           .width('100%')
           .height('100%')
-          .backgroundColor('#0A0A0E16')
+          .backgroundColor('#28000000')
           .onClick(() => {
             this.onHaptic();
             this.onDismiss();
           })
 
+        // Unified floating rounded-rectangle frosted glass panel for both Root and all subpages.
+        // Single-layer backgroundEffect on this container responds live to glassBlur & glassTranslucency.
         Column() {
-          // Only the page measures the sheet. A rim sized from the last subpage must not hold Root open.
-          Stack() {
-            FloatingGlass({
-              cornerRadius: this.sheetCornerRadius,
-              darkOverlay: true,
-              translucent: true,
-              elevation: 24,
-              backdrop: this.backdrop,
-              frostedFill: CC_FROSTED_FILL,
-            }) {
-              Column().width('100%').height('100%')
-            }
-          }
-          .width(this.sheetBoxW)
-          .height(this.sheetBoxH)
-          .position({ x: 0, y: 0 })
-          .hitTestBehavior(HitTestMode.None)
-
-          Column() {
-            if (this.page === ControlCenterPage.Root) {
-              this.buildRootPage()
-            } else if (this.page === ControlCenterPage.Display) {
-              this.buildSubpage('', 54)
-            } else if (this.page === ControlCenterPage.Quality) {
-              this.buildSubpage(Texts.sessionFsNavQualityTitle(this.env.isChinese), 56)
-            } else if (this.page === ControlCenterPage.Audio) {
-              this.buildSubpage(Texts.audioFsAudioSubTitle(this.env.isChinese), 50)
-            } else if (this.page === ControlCenterPage.FileTransfer) {
-              this.buildFileTransferPage()
-            } else if (this.page === ControlCenterPage.Gamepad) {
-              this.buildSubpage(Texts.gamepadFsNavGamepadTitle(this.env.isChinese), 52)
-            } else if (this.page === ControlCenterPage.KeyboardMouse) {
-              ControlCenterKbmPage({
-                isEnabled: this.virtualKbmOpen,
-                activeProfile: this.kbmActiveProfile,
-                gyroSupported: this.gyroSupported,
-                isDualColumn: this.isDualColumn,
-                backdrop: this.backdrop !== undefined ? this.backdrop : null,
-                onBack: () => {
-                  this.onPageChange(ControlCenterPage.Root);
-                },
-                onToggleEnabled: (enabled: boolean) => this.onSetVirtualKbmOpen(enabled),
-                onOpenProfiles: () => {
-                  this.onPageChange(ControlCenterPage.KeyboardMouseProfiles);
-                },
-                onOpenEditor: () => {
-                  this.onDismiss();
-                  this.onOpenKbmEditor();
-                },
-                onCameraModeChange: (mode: KbmCameraMode) => this.onKbmCameraModeChange(mode),
-                onBlankTapModeChange: (mode: KbmBlankTapMode) => this.onKbmBlankTapModeChange(mode),
-                onSensitivityChange: (value: number) => this.onKbmSensitivityChange(value),
-                onOpacityChange: (value: number) => this.onKbmOpacityChange(value),
-                onGyroModeChange: (mode: KbmGyroMode) => this.onKbmGyroModeChange(mode),
-                onGyroSensitivityChange: (value: number) => this.onKbmGyroSensitivityChange(value),
-                onHaptic: () => this.onHaptic(),
-              })
-            } else if (this.page === ControlCenterPage.KeyboardMouseProfiles) {
-              ControlCenterKbmProfilesPage({
-                profiles: this.kbmProfiles,
-                activeProfileId: this.kbmActiveProfileId,
-                isDualColumn: this.isDualColumn,
-                backdrop: this.backdrop !== undefined ? this.backdrop : null,
-                onBack: () => {
-                  this.onPageChange(ControlCenterPage.KeyboardMouse);
-                },
-                onSelectProfile: (id: string) => this.onSelectKbmProfile(id),
-                onCreateProfile: (name: string) => this.onCreateKbmProfile(name),
-                onDuplicateProfile: (id: string) => this.onDuplicateKbmProfile(id),
-                onRenameProfile: (id: string, name: string) => this.onRenameKbmProfile(id, name),
-                onDeleteProfile: (id: string): boolean => this.onDeleteKbmProfile(id),
-                onUndoDelete: (): boolean => this.onUndoDeleteKbmProfile(),
-                onResetBuiltin: (id: string) => this.onResetKbmBuiltin(id),
-                onExportShareCode: (profile: KbmProfile) => this.onExportKbmShareCode(profile),
-                onImportShareCode: (code: string): KbmImportResult => this.onImportKbmShareCode(code),
-                onHaptic: () => this.onHaptic(),
-              })
-            } else if (this.page === ControlCenterPage.Security) {
-              this.buildSubpage(Texts.securityFsNavSecurityTitle(this.env.isChinese), 54)
-            } else if (this.page === ControlCenterPage.KeyboardShortcuts) {
-              MorphShortcutCustomizerContent({
-                order: this.morphOrder,
-                customKeys: this.morphCustomKeys,
-                widthPct: this.morphWidthPct,
-                macHost: this.hostMac,
-                isDualColumn: this.isDualColumn,
-                onAddCustomKey: (def: MorphShortcutDef) => this.onMorphAddCustomKey(def),
-                onDeleteCustomKey: (id: string) => this.onMorphDeleteCustomKey(id),
-                onWidthPctChange: (pct: number) => this.onMorphWidthPctChange(pct),
-                onBack: () => {
-                  this.onPageChange(ControlCenterPage.Root);
-                },
-                onOrderChange: (nextOrder: string[]) => this.onMorphOrderChange(nextOrder),
-                onResetDefault: () => this.onMorphResetDefault(),
-                onShowToast: (msg: string) => this.onShowToast(msg),
-                onHaptic: () => this.onHaptic(),
-              })
-            } else if (this.page === ControlCenterPage.TouchFeedback) {
-              Column({ space: 10 }) {
-                CcSubHeader({
-                  title: Texts.feedbackSecTouchFeedback(this.env.isChinese),
-                  backLabel: Texts.commonBack(this.env.isChinese),
-                  titleAccessoryText: this.isFeedbackPrefsDefault() ? '' : Texts.feedbackFbResetDefault(this.env.isChinese),
-                  onTitleAccessory: () => {
-                    this.onUpdateFeedbackPrefs(new FeedbackPrefs());
-                    if (this.scrollSpeedPct !== 100) {
-                      this.onSetScrollSpeedPct(100);
-                    }
-                    if (this.trackpadSensitivityPct !== 100) {
-                      this.onSetTrackpadSensitivityPct(100);
-                    }
-                  },
-                  onBack: () => {
-                    this.onPageChange(ControlCenterPage.Root);
-                  },
-                  onClose: () => this.onDismiss(),
-                  onHaptic: () => this.onHaptic(),
-                })
-                Scroll() {
-                  FeedbackMatrix({
-                    prefs: this.feedbackPrefs,
-                    scrollSpeedPct: this.scrollSpeedPct,
-                    trackpadSensitivityPct: this.trackpadSensitivityPct,
-                    darkOverlay: true,
-                    isDualColumn: this.isDualColumn,
-                    onChange: (next: FeedbackPrefs) => this.onUpdateFeedbackPrefs(next),
-                    onSetScrollSpeedPct: (pct: number) => this.onSetScrollSpeedPct(pct),
-                    onSetTrackpadSensitivityPct: (pct: number) => this.onSetTrackpadSensitivityPct(pct),
-                    onPreviewHaptic: (level: HapticLevel) => this.onPreviewHaptic(level),
-                    onHaptic: () => this.onHaptic(),
-                  })
-                }
-                .scrollBar(BarState.Off)
-                .align(Alignment.Top)
-                .layoutWeight(this.isDualColumn ? 1 : 0)
-                .constraintSize(this.isDualColumn ? undefined : { maxHeight: Math.max(120, this.sheetMaxHeight - 76) })
-              }
-              .width('100%')
-              .height(this.isDualColumn ? '100%' : 'auto')
-            } else if (this.page === ControlCenterPage.Guide) {
-              Column({ space: 10 }) {
-                CcSubHeader({
-                  title: !this.env.isChinese ? 'Gesture Guide' : '手势说明',
-                  backLabel: Texts.commonBack(this.env.isChinese),
-                  onBack: () => {
-                    this.onPageChange(ControlCenterPage.Root);
-                  },
-                  onClose: () => this.onDismiss(),
-                  onHaptic: () => this.onHaptic(),
-                })
-                Scroll() {
-                  ControlCenterGuidePage({
-                    activeMode: this.touchMode,
-                    hostMac: this.hostMac,
-                    darkOverlay: true,
-                    isDualColumn: this.isDualColumn,
-                    onReplayTutorials: () => {
-                      this.onDismiss();
-                      this.onReplayTutorials();
-                    },
-                    onHaptic: () => this.onHaptic(),
-                  })
-                }
-                .scrollBar(BarState.Off)
-                .align(Alignment.Top)
-                .layoutWeight(this.isDualColumn ? 1 : 0)
-                .constraintSize(this.isDualColumn ? undefined : { maxHeight: Math.max(120, this.sheetMaxHeight - 76) })
-              }
-              .width('100%')
-              .height(this.isDualColumn ? '100%' : 'auto')
-            }
-          }
-          .width(this.sheetWidth)
-          .height(this.isDualColumn && this.page !== ControlCenterPage.Root ? this.sheetMaxHeight : 'auto')
-          .constraintSize({ maxHeight: this.sheetMaxHeight })
-          .padding({
-            left: this.sheetPadH,
-            right: this.sheetPadH,
-            top: this.sheetPadTop,
-            bottom: this.sheetPadBottom,
-          })
-          .borderRadius(this.sheetCornerRadius)
-          .clip(true)
-
-          if (this.sheetBoxW > 0 && this.sheetBoxH > 0) {
-            CcSheetOpticalOverlay({
-              overlayW: this.sheetBoxW,
-              overlayH: this.sheetBoxH,
-              cornerRadius: this.sheetCornerRadius,
-            })
-            .position({ x: 0, y: 0 })
-            .hitTestBehavior(HitTestMode.None)
+          if (this.page === ControlCenterPage.Root) {
+            this.buildRootPage()
+          } else {
+            this.buildDetailSheet()
           }
         }
-        .onAreaChange((_oldArea: Area, newArea: Area) => {
-          const w: number = typeof newArea.width === 'number' ? newArea.width : 0;
-          const h: number = typeof newArea.height === 'number' ? newArea.height : 0;
-          if (w > 0 && h > 0 && (Math.abs(w - this.sheetBoxW) > 0.5 || Math.abs(h - this.sheetBoxH) > 0.5)) {
-            this.sheetBoxW = w;
-            this.sheetBoxH = h;
-          }
+        .width(this.sheetWidth)
+        .height(this.isDualColumn && this.page !== ControlCenterPage.Root ? this.sheetMaxHeight : 'auto')
+        .constraintSize({ maxHeight: this.sheetMaxHeight })
+        .padding({
+          left: this.sheetPadH,
+          right: this.sheetPadH,
+          top: this.sheetPadTop,
+          bottom: this.sheetPadBottom,
         })
+        .borderRadius(this.sheetCornerRadius)
+        .clip(true)
+        .backgroundEffect(this.sheetBackdropEffect)
+        .linearGradient({ angle: 135, colors: this.sheetGradient })
+        .drawModifier(this.syncDetailSheetRim())
+        .shadow({ radius: 30, color: '#85000000', offsetX: 0, offsetY: 12 })
         .onClick(() => {
-          // Consume taps inside the sheet so they do not dismiss via the scrim
+          // Consume taps inside the unified sheet so they do not dismiss via the backdrop
         })
       }
       .width('100%')

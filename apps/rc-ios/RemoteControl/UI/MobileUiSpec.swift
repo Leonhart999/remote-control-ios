@@ -124,6 +124,9 @@ enum MobileUiTokens {
     static let colorsDarkSheetBackdrop = Color(.sRGB, red: 0, green: 0, blue: 0, opacity: 0.5608)
     static let colorsDarkPopBg = Color(.sRGB, red: 0.102, green: 0.1098, blue: 0.149, opacity: 0.7608)
     static let colorsDarkPopBorder = Color(.sRGB, red: 1, green: 1, blue: 1, opacity: 0.2)
+    static let colorsDarkGlassScrim = Color(.sRGB, red: 0.0784, green: 0.0824, blue: 0.098, opacity: 0.7529)
+    static let colorsDarkGlassTextSecondary = Color(.sRGB, red: 0.8706, green: 0.8784, blue: 0.902, opacity: 1)
+    static let colorsDarkOhosAccent = Color(.sRGB, red: 0.0392, green: 0.349, blue: 0.9686, opacity: 1)
     static let colorsLightBg = Color(.sRGB, red: 0.9333, green: 0.9451, blue: 0.9647, opacity: 1)
     static let colorsLightSurface = Color(.sRGB, red: 1, green: 1, blue: 1, opacity: 0.7804)
     static let colorsLightCard = Color(.sRGB, red: 1, green: 1, blue: 1, opacity: 0.8)
@@ -150,6 +153,9 @@ enum MobileUiTokens {
     static let colorsLightSheetBackdrop = Color(.sRGB, red: 0.0706, green: 0.0863, blue: 0.1333, opacity: 0.2588)
     static let colorsLightPopBg = Color(.sRGB, red: 1, green: 1, blue: 1, opacity: 0.8314)
     static let colorsLightPopBorder = Color(.sRGB, red: 1, green: 1, blue: 1, opacity: 0.7216)
+    static let colorsLightGlassScrim = Color(.sRGB, red: 0.9804, green: 0.9843, blue: 0.9961, opacity: 0.7529)
+    static let colorsLightGlassTextSecondary = Color(.sRGB, red: 0.2039, green: 0.2118, blue: 0.2392, opacity: 1)
+    static let colorsLightOhosAccent = Color(.sRGB, red: 0.0392, green: 0.349, blue: 0.9686, opacity: 1)
     static let capsuleStandaloneRotate = true
     static let capsuleToggleActiveFill = Color(.sRGB, red: 1, green: 1, blue: 1, opacity: 0.949)
     static let capsuleToggleActiveInk = Color(.sRGB, red: 0.0784, green: 0.0824, blue: 0.098, opacity: 1)
@@ -293,6 +299,9 @@ enum MobileUiTokens {
             static let sheetBackdrop = MobileUiTokens.colorsDarkSheetBackdrop
             static let popBg = MobileUiTokens.colorsDarkPopBg
             static let popBorder = MobileUiTokens.colorsDarkPopBorder
+            static let glassScrim = MobileUiTokens.colorsDarkGlassScrim
+            static let glassTextSecondary = MobileUiTokens.colorsDarkGlassTextSecondary
+            static let ohosAccent = MobileUiTokens.colorsDarkOhosAccent
         }
         enum Light {
             static let bg = MobileUiTokens.colorsLightBg
@@ -321,6 +330,9 @@ enum MobileUiTokens {
             static let sheetBackdrop = MobileUiTokens.colorsLightSheetBackdrop
             static let popBg = MobileUiTokens.colorsLightPopBg
             static let popBorder = MobileUiTokens.colorsLightPopBorder
+            static let glassScrim = MobileUiTokens.colorsLightGlassScrim
+            static let glassTextSecondary = MobileUiTokens.colorsLightGlassTextSecondary
+            static let ohosAccent = MobileUiTokens.colorsLightOhosAccent
         }
     }
 }

@@ -1,4 +1,3 @@
-import { LengthMetricsUnit } from '@kit.ArkUI';
 import { image } from '@kit.ImageKit';
 import { windowEnv, WindowEnvStore } from '../state/WindowEnvStore';
 import type { AmbientBlobSpec, RcPalette } from './Theme';
@@ -25,7 +24,8 @@ import {
   SCALE_PRESS_PILL,
   SCALE_PRESS_SHEET_BUTTON,
 } from './Motion';
-import { GlassBackdrop, GlassRimStroke, supportsBackdropBlur, traceRoundedRect } from './GlassBackdrop';
+import { GlassBackdrop, traceRoundedRect } from './GlassBackdrop';
+import { GlassRimDrawModifier } from './OhosGlassEffect';
 
 export enum PillButtonStyle {
   Primary = 0,
@@ -315,74 +315,6 @@ function releasePixelMapQuietly(pm: image.PixelMap | null): void {
   }
 }
 
-function fastOutSlowIn(tVal: number): number {
-  const x = Math.max(0, Math.min(1, tVal));
-  let u = x;
-  for (let i = 0; i < 4; i++) {
-    const inv = 1 - u;
-    const bx = 3 * inv * inv * u * 0.4 + 3 * inv * u * u * 0.2 + u * u * u;
-    const dbx = 3 * inv * inv * 0.4 + 6 * inv * u * (0.2 - 0.4) + 3 * u * u * (1 - 0.2);
-    if (Math.abs(dbx) < 1e-5) {
-      break;
-    }
-    u = Math.max(0, Math.min(1, u - (bx - x) / dbx));
-  }
-  const inv = 1 - u;
-  return 3 * inv * u * u + u * u * u;
-}
-
-const HALO_MASK_MAX_DIM_PX: number = 192;
-const HALO_TURN_MS: number = 7000;
-const HALO_FRAME_MS: number = 33;
-const HALO_MASK_CACHE_MAX: number = 4;
-const haloMaskCache: Map<string, ImageBitmap> = new Map<string, ImageBitmap>();
-
-function closeBitmapQuietly(bm: ImageBitmap | undefined): void {
-  if (bm === undefined) {
-    return;
-  }
-  try {
-    bm.close();
-  } catch {
-    // Ignore ImageBitmap close errors.
-  }
-}
-
-function getCachedHaloMask(key: string): ImageBitmap | undefined {
-  const cached: ImageBitmap | undefined = haloMaskCache.get(key);
-  if (cached !== undefined) {
-    haloMaskCache.delete(key);
-    haloMaskCache.set(key, cached);
-  }
-  return cached;
-}
-
-function putCachedHaloMask(key: string, bm: ImageBitmap): void {
-  const existing: ImageBitmap | undefined = haloMaskCache.get(key);
-  if (existing !== undefined) {
-    haloMaskCache.delete(key);
-    if (existing !== bm) {
-      closeBitmapQuietly(existing);
-    }
-  }
-  haloMaskCache.set(key, bm);
-  while (haloMaskCache.size > HALO_MASK_CACHE_MAX) {
-    let oldestKey: string | undefined = undefined;
-    for (const k of haloMaskCache.keys()) {
-      oldestKey = k;
-      break;
-    }
-    if (oldestKey === undefined) {
-      break;
-    }
-    const evicted: ImageBitmap | undefined = haloMaskCache.get(oldestKey);
-    haloMaskCache.delete(oldestKey);
-    if (evicted !== undefined && evicted !== bm) {
-      closeBitmapQuietly(evicted);
-    }
-  }
-}
-
 // ---------------------------------------------------------------------------
 // AmbientWallpaperBackground — 1:1 parity with Android `Theme.kt:205-297`
 // ---------------------------------------------------------------------------
@@ -552,7 +484,6 @@ export struct AmbientWallpaperBackground {
 export struct FloatingGlass {
   @Param cornerRadius: number = RcRadii.floatingGlass;
   @Param darkOverlay: boolean = false;
-  @Param translucent: boolean = false;
   @Param elevation: number = 12;
   @Param glassTranslucency: number | undefined = undefined;
   @Param glassBlur: number | undefined = undefined;
@@ -563,6 +494,11 @@ export struct FloatingGlass {
   @Local private boxW: number = 0;
   @Local private boxH: number = 0;
   private env: WindowEnvStore = windowEnv;
+  private rimModifier: GlassRimDrawModifier = new GlassRimDrawModifier(
+    RcRadii.floatingGlass,
+    0.9,
+    DARK_GLASS_RIM_STOPS,
+  );
 
   @Builder
   private defaultEmptyBuilder(): void {
@@ -585,7 +521,7 @@ export struct FloatingGlass {
 
   @Computed
   get isFrosted(): boolean {
-    return this.backdrop !== undefined && this.backdrop.active && supportsBackdropBlur;
+    return !this.darkOverlay && this.backdrop !== undefined && this.backdrop.active;
   }
 
   @Computed
@@ -638,6 +574,14 @@ export struct FloatingGlass {
     ];
   }
 
+  private syncRimModifier(): GlassRimDrawModifier {
+    return this.rimModifier.update(
+      this.effectiveRadius,
+      0.9,
+      this.isDarkGlass ? DARK_GLASS_RIM_STOPS : LIGHT_GLASS_RIM_STOPS,
+    );
+  }
+
   build() {
     Stack({ alignContent: Alignment.Center }) {
       this.content()
@@ -655,30 +599,25 @@ export struct FloatingGlass {
           })
           .hitTestBehavior(HitTestMode.None)
           .focusable(false)
-
-        // 0.9vp 4-stop diagonal specular rim around full rounded perimeter
-        GlassRimStroke({
-          strokeW: this.boxW,
-          strokeH: this.boxH,
-          cornerRadius: this.effectiveRadius,
-          strokeWidth: 0.9,
-          stops: this.isDarkGlass ? DARK_GLASS_RIM_STOPS : LIGHT_GLASS_RIM_STOPS,
-        })
-          .hitTestBehavior(HitTestMode.None)
       }
     }
     .borderRadius(this.effectiveRadius)
     .clip(true)
-    .backgroundEffect({
-      radius: this.blurRadius,
-      saturation: this.effectiveSaturation,
-      brightness: 1.0,
-      color: '#00000000',
-    })
+    .backgroundEffect(
+      this.blurRadius > 0
+        ? {
+          radius: this.blurRadius,
+          saturation: this.effectiveSaturation,
+          brightness: 1.0,
+          color: '#00000000',
+        }
+        : undefined,
+    )
     .linearGradient({
       angle: 180,
       colors: this.glassFill,
     })
+    .drawModifier(this.syncRimModifier())
     .shadow(
       this.elevation > 0
         ? {
@@ -711,9 +650,12 @@ export struct LiquidGlassGroup {
   @Param cornerRadius: number = RcRadii.card;
   @BuilderParam content: () => void = this.defaultEmptyBuilder;
 
-  @Local private boxW: number = 0;
-  @Local private boxH: number = 0;
   private env: WindowEnvStore = windowEnv;
+  private rimModifier: GlassRimDrawModifier = new GlassRimDrawModifier(
+    RcRadii.card,
+    1.0,
+    DARK_GLASS_RIM_STOPS,
+  );
 
   @Builder
   private defaultEmptyBuilder(): void {
@@ -735,36 +677,19 @@ export struct LiquidGlassGroup {
     ];
   }
 
-  build() {
-    Stack({ alignContent: Alignment.TopStart }) {
-      Column() {
-        this.content()
-      }
-      .width('100%')
-      .onAreaChange((_oldArea: Area, newArea: Area) => {
-        const w: number = typeof newArea.width === 'number' ? newArea.width : 0;
-        const h: number = typeof newArea.height === 'number' ? newArea.height : 0;
-        if (w > 0 && h > 0 && (Math.abs(w - this.boxW) > 0.5 || Math.abs(h - this.boxH) > 0.5)) {
-          this.boxW = w;
-          this.boxH = h;
-        }
-      })
+  private syncRimModifier(): GlassRimDrawModifier {
+    return this.rimModifier.update(this.cornerRadius, 1.0, this.rimStops);
+  }
 
-      if (this.boxW > 0 && this.boxH > 0) {
-        GlassRimStroke({
-          strokeW: this.boxW,
-          strokeH: this.boxH,
-          cornerRadius: this.cornerRadius,
-          strokeWidth: 1.0,
-          stops: this.rimStops,
-        })
-          .hitTestBehavior(HitTestMode.None)
-      }
+  build() {
+    Column() {
+      this.content()
     }
     .width('100%')
     .borderRadius(this.cornerRadius)
     .clip(true)
     .backgroundColor(this.muted ? this.palette.bgGroupedMuted : this.palette.bgGrouped)
+    .drawModifier(this.syncRimModifier())
     .shadow(
       this.palette.isDark
         ? { radius: 0, color: '#00000000', offsetX: 0, offsetY: 0 }
@@ -986,7 +911,7 @@ export struct LiquidGlassSheetContent {
 
   @Computed
   get blurRadius(): number {
-    if (this.darkOverlay || !supportsBackdropBlur) {
+    if (this.darkOverlay) {
       return 0;
     }
     if (this.backdrop !== undefined && this.backdrop.active) {
@@ -1061,12 +986,16 @@ export struct LiquidGlassSheetContent {
     .constraintSize({ maxWidth: 500, maxHeight: '100%' })
     .borderRadius(RcRadii.sheet)
     .clip(true)
-    .backgroundEffect({
-      radius: this.blurRadius,
-      saturation: this.blurRadius > 0 ? 1.6 : 1.0,
-      brightness: 1.0,
-      color: '#00000000',
-    })
+    .backgroundEffect(
+      this.blurRadius > 0
+        ? {
+          radius: this.blurRadius,
+          saturation: 1.6,
+          brightness: 1.0,
+          color: '#00000000',
+        }
+        : undefined,
+    )
     .backgroundColor(this.palette.sheetBg)
     .border({
       width: 1.0,
@@ -1562,432 +1491,6 @@ export struct DeviceFormIcon {
     }
     .width(40)
     .height(40)
-    .clip(false)
-  }
-}
-
-// ---------------------------------------------------------------------------
-// AmbientHalo — Verified cached-mask conic halo with LengthMetricsUnit.PX + destination-in/out cutout
-// ---------------------------------------------------------------------------
-
-/**
- * Apple Intelligence / visionOS rotating 5-color sweep halo drawn outside a rounded frame.
- * Uses an offscreen `LengthMetricsUnit.PX` alpha mask + `destination-in` / `destination-out`
- * center cutout so live video/content stays untouched, and only animates when `active && pageVisible`.
- */
-@ComponentV2
-export struct AmbientHalo {
-  @Param targetX: number = 0;
-  @Param targetY: number = 0;
-  @Param targetW: number = 0;
-  @Param targetH: number = 0;
-  @Param cornerRadius: number = 14;
-  @Param haloReach: number = 170;
-  @Param isDark: boolean | undefined = undefined;
-  @Param active: boolean = true;
-
-  @Local private env: WindowEnvStore = windowEnv;
-  private settings: RenderingContextSettings = new RenderingContextSettings(true);
-  private ctx: CanvasRenderingContext2D = new CanvasRenderingContext2D(this.settings);
-  private ready: boolean = false;
-  private timerId: number = -1;
-  private startMs: number = 0;
-  private angleFrac: number = 0;
-  private maskBitmap: ImageBitmap | undefined = undefined;
-  private maskKey: string = '';
-
-  private effectiveDark(): boolean {
-    return this.isDark ?? this.env.isDark;
-  }
-
-  private isRunning(): boolean {
-    return this.active && this.env.pageVisible;
-  }
-
-  private hasValidTarget(w: number, h: number): boolean {
-    if (this.targetW > 0 && this.targetH > 0) {
-      return true;
-    }
-    return this.targetW === 0 && this.targetH === 0 && w > 0 && h > 0;
-  }
-
-  private resolveTargetRect(w: number, h: number): Array<number> {
-    if (this.targetW > 0 && this.targetH > 0) {
-      return [this.targetX, this.targetY, this.targetW, this.targetH];
-    }
-    if (this.targetW === 0 && this.targetH === 0) {
-      const pad = Math.min(this.haloReach, Math.min(w, h) * 0.45);
-      return [pad, pad, Math.max(0, w - pad * 2), Math.max(0, h - pad * 2)];
-    }
-    return [0, 0, 0, 0];
-  }
-
-  private releaseMask(): void {
-    this.maskBitmap = undefined;
-    this.maskKey = '';
-  }
-
-  private ensureMask(fw: number, fh: number, cr: number): ImageBitmap | undefined {
-    const pad = Math.max(1, this.haloReach);
-    const dark = this.effectiveDark();
-    const key = `${Math.round(fw)}:${Math.round(fh)}:${Math.round(cr)}:${Math.round(pad)}:${dark ? 1 : 0}`;
-    if (this.maskBitmap !== undefined && this.maskKey === key) {
-      return this.maskBitmap;
-    }
-    const cached: ImageBitmap | undefined = getCachedHaloMask(key);
-    if (cached !== undefined) {
-      this.maskBitmap = cached;
-      this.maskKey = key;
-      return cached;
-    }
-
-    const totalW: number = fw + 2 * pad;
-    const totalH: number = fh + 2 * pad;
-    const scale: number = Math.min(1.0, HALO_MASK_MAX_DIM_PX / Math.max(1, Math.max(totalW, totalH)));
-    const maskW: number = Math.max(1, Math.ceil(totalW * scale));
-    const maskH: number = Math.max(1, Math.ceil(totalH * scale));
-    try {
-      const offscreen = new OffscreenCanvas(maskW, maskH, LengthMetricsUnit.PX);
-      const octx = offscreen.getContext('2d', this.settings);
-      const imgData: ImageData = octx.createImageData(maskW, maskH);
-      const data: Uint8ClampedArray = imgData.data;
-
-      // Analytical rounded-rect SDF with continuous two-lobe Gaussian falloff + C2 quintic
-      // outer taper + IGN dithering, baking theme opacity before 8-bit quantization so the
-      // halo edge has zero terraced blur rings or alpha banding.
-      const invScaleX: number = totalW / maskW;
-      const invScaleY: number = totalH / maskH;
-      const cx: number = fw * 0.5;
-      const cy: number = fh * 0.5;
-      const hx: number = Math.max(0, cx - cr);
-      const hy: number = Math.max(0, cy - cr);
-      const baseAlpha: number = dark ? 0.28 : 0.20;
-      const invPad: number = 1 / pad;
-      const sigma1: number = pad * 0.14;
-      const sigma2: number = pad * 0.32;
-      const inv2Sig1Sq: number = 1 / (2 * sigma1 * sigma1);
-      const inv2Sig2Sq: number = 1 / (2 * sigma2 * sigma2);
-      const innerOverlap: number = -2.0;
-
-      let off: number = 0;
-      for (let y = 0; y < maskH; y++) {
-        const py: number = (y + 0.5) * invScaleY - pad;
-        const qy: number = Math.abs(py - cy) - hy;
-        const oy: number = qy > 0 ? qy : 0;
-        const oySq: number = oy * oy;
-        const ignY: number = 0.00583715 * y;
-
-        for (let x = 0; x < maskW; x++) {
-          const px: number = (x + 0.5) * invScaleX - pad;
-          const qx: number = Math.abs(px - cx) - hx;
-          const ox: number = qx > 0 ? qx : 0;
-          const maxQ: number = qx > qy ? qx : qy;
-          const d: number = Math.sqrt(ox * ox + oySq) + (maxQ < 0 ? maxQ : 0) - cr;
-
-          let aByte: number = 0;
-          if (d < pad && d > innerOverlap) {
-            let alpha: number = baseAlpha;
-            if (d > 0) {
-              const dSq: number = d * d;
-              const gauss: number = 0.68 * Math.exp(-dSq * inv2Sig1Sq) + 0.32 * Math.exp(-dSq * inv2Sig2Sq);
-              const u: number = d * invPad;
-              let taper: number = 1.0;
-              if (u > 0.55) {
-                const wt: number = (u - 0.55) / 0.45;
-                taper = 1.0 - wt * wt * wt * (wt * (wt * 6 - 15) + 10);
-              }
-              alpha = baseAlpha * gauss * taper;
-            }
-            const ign: number = (((52.9829189 * ((0.06711056 * x + ignY) % 1.0)) % 1.0) - 0.5) * 1.25;
-            aByte = clampByte(alpha * 255 + ign);
-          }
-          data[off] = 255;
-          data[off + 1] = 255;
-          data[off + 2] = 255;
-          data[off + 3] = aByte;
-          off += 4;
-        }
-      }
-
-      octx.putImageData(imgData, 0, 0);
-      const nextMask = offscreen.transferToImageBitmap();
-      putCachedHaloMask(key, nextMask);
-      this.maskBitmap = nextMask;
-      this.maskKey = key;
-      return nextMask;
-    } catch {
-      return this.maskBitmap;
-    }
-  }
-
-  @Monitor('active', 'env.pageVisible')
-  onActiveChange(): void {
-    if (this.isRunning()) {
-      this.drawHaloFrame();
-      this.startLoop();
-    } else {
-      this.stopLoop();
-      if (!this.active) {
-        this.drawHaloFrame();
-      }
-    }
-  }
-
-  @Monitor('targetX', 'targetY', 'targetW', 'targetH', 'cornerRadius', 'haloReach')
-  onGeometryChange(): void {
-    this.drawHaloFrame();
-    if (this.isRunning()) {
-      this.startLoop();
-    }
-  }
-
-  @Monitor('isDark', 'env.isDark')
-  onVisualChange(): void {
-    this.drawHaloFrame();
-  }
-
-  private startLoop(): void {
-    if (this.timerId >= 0 || !this.isRunning() || !this.ready) {
-      return;
-    }
-    const w = this.ctx.width;
-    const h = this.ctx.height;
-    if (!this.hasValidTarget(w, h)) {
-      return;
-    }
-    this.startMs = Date.now() - Math.round(this.angleFrac * HALO_TURN_MS);
-    this.timerId = setInterval(() => {
-      if (!this.isRunning()) {
-        this.stopLoop();
-        return;
-      }
-      const cw = this.ctx.width;
-      const ch = this.ctx.height;
-      if (!this.hasValidTarget(cw, ch)) {
-        return;
-      }
-      const elapsed = Date.now() - this.startMs;
-      this.angleFrac = (elapsed % HALO_TURN_MS) / HALO_TURN_MS;
-      this.drawHaloFrame();
-    }, HALO_FRAME_MS);
-  }
-
-  private stopLoop(): void {
-    if (this.timerId >= 0) {
-      clearInterval(this.timerId);
-      this.timerId = -1;
-    }
-  }
-
-  aboutToDisappear(): void {
-    this.stopLoop();
-    this.releaseMask();
-  }
-
-  private drawHaloFrame(): void {
-    if (!this.ready) {
-      return;
-    }
-    const w = this.ctx.width;
-    const h = this.ctx.height;
-    if (w <= 0 || h <= 0) {
-      return;
-    }
-    if (!this.active) {
-      this.ctx.clearRect(0, 0, w, h);
-      return;
-    }
-    const ctx = this.ctx;
-    const rect = this.resolveTargetRect(w, h);
-    const fx = rect[0];
-    const fy = rect[1];
-    const fw = rect[2];
-    const fh = rect[3];
-    if (fw <= 0 || fh <= 0) {
-      ctx.clearRect(0, 0, w, h);
-      return;
-    }
-
-    const cr = Math.max(0, Math.min(this.cornerRadius, Math.min(fw, fh) / 2));
-    const pad = this.haloReach;
-    const mask = this.ensureMask(fw, fh, cr);
-    if (mask === undefined) {
-      return;
-    }
-
-    const cx = fw * 0.5;
-    const cy = fh * 0.5;
-    const angleRad = this.angleFrac * Math.PI * 2;
-    const grad = ctx.createConicGradient(angleRad, cx, cy);
-    grad.addColorStop(0.0, '#5AC8FA');
-    grad.addColorStop(0.2, '#0A84FF');
-    grad.addColorStop(0.4, '#BF5AF2');
-    grad.addColorStop(0.6, '#FF375F');
-    grad.addColorStop(0.8, '#FF9F0A');
-    grad.addColorStop(1.0, '#5AC8FA');
-
-    ctx.clearRect(0, 0, w, h);
-
-    ctx.save();
-    ctx.translate(fx, fy);
-
-    // Fill halo bounding box with rotating conic gradient in frame-local space
-    ctx.globalCompositeOperation = 'source-over';
-    ctx.globalAlpha = 1.0;
-    ctx.fillStyle = grad;
-    ctx.fillRect(-pad, -pad, fw + 2 * pad, fh + 2 * pad);
-
-    // Composite pre-baked SDF + IGN-dithered offscreen alpha mask (theme opacity already baked)
-    ctx.imageSmoothingEnabled = true;
-    ctx.imageSmoothingQuality = 'high';
-    ctx.globalCompositeOperation = 'destination-in';
-    ctx.globalAlpha = 1.0;
-    ctx.drawImage(mask, -pad, -pad, fw + 2 * pad, fh + 2 * pad);
-
-    // Cut out the inner rounded rect so live video/content stays untouched
-    ctx.globalCompositeOperation = 'destination-out';
-    ctx.globalAlpha = 1.0;
-    ctx.fillStyle = '#FFFFFFFF';
-    traceRoundedRect(ctx, 0, 0, fw, fh, cr);
-    ctx.fill();
-    ctx.restore();
-  }
-
-  build() {
-    Canvas(this.ctx)
-      .width('100%')
-      .height('100%')
-      .hitTestBehavior(HitTestMode.None)
-      .onReady(() => {
-        this.ready = true;
-        this.drawHaloFrame();
-        this.startLoop();
-      })
-      .onAreaChange(() => {
-        this.drawHaloFrame();
-        if (this.isRunning()) {
-          this.startLoop();
-        }
-      })
-  }
-}
-
-// ---------------------------------------------------------------------------
-// SubtleGlassRing — 1:1 parity with Android `DesignSystem.kt:1139-1173`
-// ---------------------------------------------------------------------------
-
-@ComponentV2
-export struct SubtleGlassRing {
-  @Param ringSize: number = 58;
-  @Param lightSurface: boolean = false;
-  @BuilderParam center: () => void = this.defaultEmptyBuilder;
-
-  @Local private env: WindowEnvStore = windowEnv;
-  private settings: RenderingContextSettings = new RenderingContextSettings(true);
-  private ctx: CanvasRenderingContext2D = new CanvasRenderingContext2D(this.settings);
-  private ready: boolean = false;
-  private timerId: number = -1;
-  private startMs: number = 0;
-
-  @Builder
-  private defaultEmptyBuilder(): void {
-  }
-
-  @Monitor('env.pageVisible')
-  onVisibilityChange(): void {
-    if (this.env.pageVisible) {
-      this.drawRing();
-      this.startLoop();
-    } else {
-      this.stopLoop();
-    }
-  }
-
-  private startLoop(): void {
-    if (this.timerId >= 0 || !this.env.pageVisible) {
-      return;
-    }
-    this.startMs = Date.now();
-    this.timerId = setInterval(() => {
-      if (!this.env.pageVisible) {
-        this.stopLoop();
-        return;
-      }
-      this.drawRing();
-    }, 33);
-  }
-
-  private stopLoop(): void {
-    if (this.timerId >= 0) {
-      clearInterval(this.timerId);
-      this.timerId = -1;
-    }
-  }
-
-  aboutToDisappear(): void {
-    this.stopLoop();
-  }
-
-  private drawRing(): void {
-    if (!this.ready) {
-      return;
-    }
-    const w = this.ctx.width;
-    const h = this.ctx.height;
-    if (w <= 0 || h <= 0) {
-      return;
-    }
-    const ctx = this.ctx;
-    ctx.clearRect(0, 0, w, h);
-
-    const rawT = ((Date.now() - this.startMs) % 1900) / 1900;
-    const p = fastOutSlowIn(rawT);
-    const cx = w / 2;
-    const cy = h / 2;
-    const baseR = Math.min(w, h) * 0.42;
-    const r = baseR * (1 + 0.48 * p);
-
-    const bgHex = this.lightSurface ? '#C2FFFFFF' : '#12FFFFFF';
-    const lineHex = this.lightSurface ? '#140F172A' : '#29FFFFFF';
-    const pulseHex = this.lightSurface ? '#290F172A' : '#47FFFFFF';
-
-    ctx.beginPath();
-    ctx.arc(cx, cy, baseR, 0, Math.PI * 2);
-    ctx.fillStyle = argbToCssRgba(bgHex);
-    ctx.fill();
-
-    ctx.beginPath();
-    ctx.arc(cx, cy, baseR, 0, Math.PI * 2);
-    ctx.strokeStyle = argbToCssRgba(lineHex);
-    ctx.lineWidth = 1;
-    ctx.stroke();
-
-    ctx.beginPath();
-    ctx.arc(cx, cy, r, 0, Math.PI * 2);
-    ctx.strokeStyle = argbToCssRgba(pulseHex, Math.max(0, 1 - p));
-    ctx.lineWidth = 1;
-    ctx.stroke();
-  }
-
-  build() {
-    Stack({ alignContent: Alignment.Center }) {
-      Canvas(this.ctx)
-        .width('100%')
-        .height('100%')
-        .hitTestBehavior(HitTestMode.None)
-        .onReady(() => {
-          this.ready = true;
-          this.drawRing();
-          this.startLoop();
-        })
-        .onAreaChange(() => {
-          this.drawRing();
-        })
-
-      this.center()
-    }
-    .width(this.ringSize)
-    .height(this.ringSize)
     .clip(false)
   }
 }

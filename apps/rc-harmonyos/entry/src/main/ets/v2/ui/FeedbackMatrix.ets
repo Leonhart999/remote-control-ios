@@ -1,7 +1,6 @@
 import { MobileUiStrings as Texts } from './MobileUiSpec';
 import {
   CapsuleSize,
-  DEFAULT_GLASS_BLUR,
   DEFAULT_GLASS_TRANSLUCENCY,
   FeedbackPrefs,
   HapticLevel,
@@ -10,12 +9,16 @@ import {
 import { windowEnv, WindowEnvStore } from '../state/WindowEnvStore';
 import {
   HairlineDivider,
-  LiquidGlassGroup,
-  LiquidRowPillButton,
-  PillButtonStyle,
   RcSwitch,
 } from './DesignSystem';
-import { GlassRimStroke } from './GlassBackdrop';
+import {
+  DARK_OVERLAY_TEXT_MUTED,
+  DARK_OVERLAY_TEXT_PRIMARY,
+  DARK_OVERLAY_TEXT_SECONDARY,
+  GLASS_ACTIVE_PILL_BG,
+  GLASS_ACTIVE_PILL_INK,
+  GlassRimDrawModifier,
+} from './OhosGlassEffect';
 import { MotionCurves, MotionParams, SCALE_PRESS_PILL } from './Motion';
 import { DarkRcPalette, getRcPalette, RcPalette, RcRadii } from './Theme';
 
@@ -34,45 +37,37 @@ const L2_SPECULAR_RIM_STOPS: Array<[number, string]> = [
   [1.0, '#47FFFFFF'],
 ];
 
+function extractGestureLocalX(event: GestureEvent): number | null {
+  if (event.fingerList && event.fingerList.length > 0) {
+    const finger: FingerInfo = event.fingerList[0];
+    if (finger !== undefined && finger !== null && Number.isFinite(finger.localX)) {
+      return finger.localX;
+    }
+  }
+  return null;
+}
+
 @ComponentV2
 struct L2GlassCard {
   @Param contentSpacing: number = 8;
   @BuilderParam content: () => void = this.defaultEmptyBuilder;
 
-  @Local private boxW: number = 0;
-  @Local private boxH: number = 0;
+  private rimModifier: GlassRimDrawModifier = new GlassRimDrawModifier(
+    L2_CARD_RADIUS,
+    L2_CARD_RIM_WIDTH,
+    L2_SPECULAR_RIM_STOPS,
+  );
 
   @Builder
   private defaultEmptyBuilder(): void {
   }
 
   build() {
-    Stack({ alignContent: Alignment.TopStart }) {
-      Column({ space: this.contentSpacing }) {
-        this.content()
-      }
-      .width('100%')
-      .padding({ left: 13, right: 13, top: 11, bottom: 11 })
-      .onAreaChange((_oldArea: Area, newArea: Area) => {
-        const w: number = typeof newArea.width === 'number' ? newArea.width : 0;
-        const h: number = typeof newArea.height === 'number' ? newArea.height : 0;
-        if (w > 0 && h > 0 && (Math.abs(w - this.boxW) > 0.5 || Math.abs(h - this.boxH) > 0.5)) {
-          this.boxW = w;
-          this.boxH = h;
-        }
-      })
-
-      if (this.boxW > 0 && this.boxH > 0) {
-        GlassRimStroke({
-          strokeW: this.boxW,
-          strokeH: this.boxH,
-          cornerRadius: L2_CARD_RADIUS,
-          strokeWidth: L2_CARD_RIM_WIDTH,
-          stops: L2_SPECULAR_RIM_STOPS,
-        })
-      }
+    Column({ space: this.contentSpacing }) {
+      this.content()
     }
     .width('100%')
+    .padding({ left: 13, right: 13, top: 11, bottom: 11 })
     .borderRadius(L2_CARD_RADIUS)
     .clip(true)
     .linearGradient({
@@ -82,6 +77,7 @@ struct L2GlassCard {
         ['#11FFFFFF', 1.0],
       ],
     })
+    .drawModifier(this.rimModifier)
   }
 }
 
@@ -97,7 +93,7 @@ struct L2GlassSwitch {
         .width(18)
         .height(18)
         .borderRadius(9)
-        .backgroundColor(this.checked ? '#FF141519' : '#E0FFFFFF')
+        .backgroundColor('#FFFFFFFF')
         .translate({ x: this.checked ? 16 : 0 })
         .animation({ curve: MotionCurves.switchSpring() })
         .hitTestBehavior(HitTestMode.None)
@@ -107,11 +103,11 @@ struct L2GlassSwitch {
     .height(22)
     .padding(2)
     .borderRadius(RcRadii.pill)
-    .backgroundColor(this.checked ? '#FFFFFFFF' : '#57000000')
+    .backgroundColor(this.checked ? '#66FFFFFF' : '#6B000000')
     .border(
       this.checked
         ? { width: 0, color: '#00000000' }
-        : { width: 0.5, color: '#29FFFFFF', radius: RcRadii.pill },
+        : { width: 0.5, color: '#38FFFFFF', radius: RcRadii.pill },
     )
     .animation({ duration: 180, curve: Curve.EaseInOut })
     .onClick(() => {
@@ -119,27 +115,6 @@ struct L2GlassSwitch {
       this.onCheckedChange(!this.checked);
     })
   }
-}
-
-function isDefaultFeedbackPrefs(p: FeedbackPrefs): boolean {
-  return (
-    p.trackpadRipple === true &&
-    p.trackpadHoldRing === true &&
-    p.trackpadHaptic === HapticLevel.LIGHT &&
-    p.directRipple === true &&
-    p.directHoldRing === true &&
-    p.directHaptic === HapticLevel.LIGHT &&
-    p.nativeTouchHaptic === HapticLevel.LIGHT &&
-    p.keyboardWheelHaptic === HapticLevel.LIGHT &&
-    p.uiHaptic === HapticLevel.LIGHT &&
-    p.showScrollWheel === true &&
-    p.showPanWheel === true &&
-    p.threeFingerAutoIme === true &&
-    p.tapTextAutoIme === true &&
-    p.capsuleSize === CapsuleSize.MEDIUM &&
-    p.glassTranslucency === DEFAULT_GLASS_TRANSLUCENCY &&
-    p.glassBlur === DEFAULT_GLASS_BLUR
-  );
 }
 
 function hapticLabel(zh: boolean, level: HapticLevel): string {
@@ -177,7 +152,7 @@ struct FeedbackTogglePill {
         .fontWeight(600)
         .fontColor(
           this.darkOverlay
-            ? (this.isEnabled ? '#FF141519' : '#B8FFFFFF')
+            ? (this.isEnabled ? GLASS_ACTIVE_PILL_INK : '#E0FFFFFF')
             : (this.isEnabled ? this.palette.onPrimary : this.palette.label3),
         )
         .maxLines(1)
@@ -188,7 +163,7 @@ struct FeedbackTogglePill {
     .borderRadius(RcRadii.pill)
     .backgroundColor(
       this.darkOverlay
-        ? (this.isEnabled ? '#FFFFFFFF' : '#17FFFFFF')
+        ? (this.isEnabled ? GLASS_ACTIVE_PILL_BG : '#52000000')
         : (this.isEnabled ? this.palette.accent : this.palette.bgField),
     )
     .border(
@@ -241,7 +216,7 @@ struct HapticLevelPill {
         .fontWeight(600)
         .fontColor(
           this.darkOverlay
-            ? (this.isActive ? '#FF141519' : '#B8FFFFFF')
+            ? (this.isActive ? GLASS_ACTIVE_PILL_INK : '#E0FFFFFF')
             : (this.isActive ? this.palette.onPrimary : this.palette.label3),
         )
         .maxLines(1)
@@ -252,7 +227,7 @@ struct HapticLevelPill {
     .borderRadius(RcRadii.pill)
     .backgroundColor(
       this.darkOverlay
-        ? (this.isActive ? '#FFFFFFFF' : '#17FFFFFF')
+        ? (this.isActive ? GLASS_ACTIVE_PILL_BG : '#52000000')
         : (this.isActive ? this.palette.accent : this.palette.bgField),
     )
     .border(
@@ -298,7 +273,7 @@ export struct FeedbackMatrixTable {
   private buildDash(colWidth: number): void {
     Text('—')
       .fontSize(13)
-      .fontColor(this.palette.label3)
+      .fontColor(this.darkOverlay ? DARK_OVERLAY_TEXT_MUTED : this.palette.label3)
       .textAlign(TextAlign.Center)
       .width(colWidth)
   }
@@ -310,24 +285,24 @@ export struct FeedbackMatrixTable {
         Text(Texts.feedbackFbColMode(this.env.isChinese))
           .fontSize(this.darkOverlay ? 11 : 12)
           .fontWeight(FontWeight.Medium)
-          .fontColor(this.darkOverlay ? '#8FFFFFFF' : this.palette.label3)
+          .fontColor(this.darkOverlay ? DARK_OVERLAY_TEXT_SECONDARY : this.palette.label3)
           .layoutWeight(1)
         Text(Texts.feedbackFbColRipple(this.env.isChinese))
           .fontSize(this.darkOverlay ? 11 : 12)
           .fontWeight(FontWeight.Medium)
-          .fontColor(this.darkOverlay ? '#8FFFFFFF' : this.palette.label3)
+          .fontColor(this.darkOverlay ? DARK_OVERLAY_TEXT_SECONDARY : this.palette.label3)
           .textAlign(TextAlign.Center)
           .width(COL_RIPPLE_W)
         Text(Texts.feedbackFbColHoldRing(this.env.isChinese))
           .fontSize(this.darkOverlay ? 11 : 12)
           .fontWeight(FontWeight.Medium)
-          .fontColor(this.darkOverlay ? '#8FFFFFFF' : this.palette.label3)
+          .fontColor(this.darkOverlay ? DARK_OVERLAY_TEXT_SECONDARY : this.palette.label3)
           .textAlign(TextAlign.Center)
           .width(COL_HOLD_W)
         Text(Texts.feedbackFbColHaptic(this.env.isChinese))
           .fontSize(this.darkOverlay ? 11 : 12)
           .fontWeight(FontWeight.Medium)
-          .fontColor(this.darkOverlay ? '#8FFFFFFF' : this.palette.label3)
+          .fontColor(this.darkOverlay ? DARK_OVERLAY_TEXT_SECONDARY : this.palette.label3)
           .textAlign(TextAlign.Center)
           .width(COL_HAPTIC_W)
       }
@@ -661,7 +636,7 @@ export struct FeedbackWheelToggles {
         Text(!this.env.isChinese ? 'Helpers & Auto Keyboard' : '辅助控件与自动键盘')
           .fontSize(11)
           .fontWeight(600)
-          .fontColor('#C2FFFFFF')
+          .fontColor(DARK_OVERLAY_TEXT_SECONDARY)
           .width('100%')
           .padding({ bottom: 2 })
         FeedbackMultiplierRow({
@@ -762,7 +737,7 @@ export struct FeedbackAppearanceSection {
         Text(Texts.feedbackFbAppearanceCardTitle(this.env.isChinese))
           .fontSize(this.darkOverlay ? 11 : 12)
           .fontWeight(600)
-          .fontColor(this.darkOverlay ? '#C2FFFFFF' : this.palette.label2)
+          .fontColor(this.darkOverlay ? DARK_OVERLAY_TEXT_SECONDARY : this.palette.label2)
           .layoutWeight(1)
       }
       .width('100%')
@@ -830,14 +805,15 @@ struct FeedbackMultiplierRow {
   @Local private trackWidth: number = 280;
   @Local private dragging: boolean = false;
   @Local private dragFraction: number = 0;
-  private downX: number = 0;
-  private downY: number = 0;
-  private claimed: boolean = false;
-  private gestureRejected: boolean = false;
+  private originPct: number = 100;
   private lastSnappedPct: number = 100;
 
   private clampUnit(v: number): number {
     return Math.max(0, Math.min(1, v));
+  }
+
+  private fractionFromPct(pct: number): number {
+    return this.clampUnit((pct - MULTIPLIER_MIN_PCT) / (MULTIPLIER_MAX_PCT - MULTIPLIER_MIN_PCT));
   }
 
   private fractionFromX(localX: number): number {
@@ -856,7 +832,7 @@ struct FeedbackMultiplierRow {
     if (this.dragging) {
       return this.clampUnit(this.dragFraction);
     }
-    return this.clampUnit((this.pct - MULTIPLIER_MIN_PCT) / (MULTIPLIER_MAX_PCT - MULTIPLIER_MIN_PCT));
+    return this.fractionFromPct(this.pct);
   }
 
   @Computed
@@ -900,7 +876,7 @@ struct FeedbackMultiplierRow {
   build() {
     Column() {
       Stack({ alignContent: Alignment.Start }) {
-        this.buildLabelLayer('#E6FFFFFF', '#E6FFFFFF')
+        this.buildLabelLayer(DARK_OVERLAY_TEXT_PRIMARY, DARK_OVERLAY_TEXT_PRIMARY)
 
         if (this.effectiveFraction > 0.001) {
           Row() {
@@ -921,84 +897,69 @@ struct FeedbackMultiplierRow {
       .backgroundColor('#5C000000')
       .border({ width: 0.5, color: '#21FFFFFF', radius: RcRadii.pill })
       .scale({ x: this.dragging ? 1.01 : 1, y: this.dragging ? 1.07 : 1 })
+      .animation({ duration: 140, curve: Curve.EaseOut })
       .onAreaChange((_oldArea: Area, newArea: Area) => {
         const w: number = typeof newArea.width === 'number' ? newArea.width : 0;
         if (w > 10 && Math.abs(w - this.trackWidth) > 0.5) {
           this.trackWidth = w;
         }
       })
-      .onTouch((event: TouchEvent) => {
-        const pt: TouchObject | null =
-          event.changedTouches.length > 0
-            ? event.changedTouches[0]
-            : (event.touches.length > 0 ? event.touches[0] : null);
-        if (pt === null) {
-          return;
-        }
-        if (event.type === TouchType.Down) {
-          this.downX = pt.x;
-          this.downY = pt.y;
-          this.claimed = false;
-          this.gestureRejected = false;
-          this.lastSnappedPct = this.shownPct;
-        } else if (event.type === TouchType.Move) {
-          if (this.gestureRejected) {
-            return;
-          }
-          if (!this.claimed) {
-            const dx: number = Math.abs(pt.x - this.downX);
-            const dy: number = Math.abs(pt.y - this.downY);
-            if (dx > 4 || dy > 4) {
-              if (dx > dy * 1.15) {
-                this.claimed = true;
-                this.dragging = true;
-                event.stopPropagation();
-                const frac: number = this.fractionFromX(pt.x);
-                this.dragFraction = frac;
-                this.lastSnappedPct = this.pctFromFraction(frac);
-                this.onHaptic();
-              } else {
-                this.gestureRejected = true;
-              }
-            }
-          } else {
-            event.stopPropagation();
-            const frac: number = this.fractionFromX(pt.x);
-            this.dragFraction = frac;
-            const nextPct: number = this.pctFromFraction(frac);
-            if (nextPct !== this.lastSnappedPct) {
-              this.lastSnappedPct = nextPct;
+      .gesture(
+        GestureGroup(
+          GestureMode.Exclusive,
+          PanGesture({ fingers: 1, direction: PanDirection.Horizontal, distance: 4 })
+            .onActionStart((event: GestureEvent) => {
+              this.originPct = this.pct;
+              this.dragging = true;
+              const localX: number | null = extractGestureLocalX(event);
+              const frac: number = localX !== null ? this.fractionFromX(localX) : this.fractionFromPct(this.originPct);
+              this.dragFraction = frac;
+              this.lastSnappedPct = this.pctFromFraction(frac);
               this.onHaptic();
-            }
-          }
-        } else if (event.type === TouchType.Up) {
-          if (this.claimed) {
-            event.stopPropagation();
-            const frac: number = this.fractionFromX(pt.x);
-            const finalPct: number = this.pctFromFraction(frac);
-            this.dragging = false;
-            this.claimed = false;
-            this.gestureRejected = false;
-            this.onSelect(finalPct);
-          } else if (!this.gestureRejected) {
-            event.stopPropagation();
-            const frac: number = this.fractionFromX(pt.x);
-            const finalPct: number = this.pctFromFraction(frac);
-            this.onHaptic();
-            this.onSelect(finalPct);
-          } else {
-            this.gestureRejected = false;
-          }
-        } else if (event.type === TouchType.Cancel) {
-          if (this.claimed) {
-            const finalPct: number = this.pctFromFraction(this.dragFraction);
-            this.dragging = false;
-            this.claimed = false;
-            this.onSelect(finalPct);
-          }
-          this.gestureRejected = false;
-        }
-      })
+            })
+            .onActionUpdate((event: GestureEvent) => {
+              if (!this.dragging) {
+                return;
+              }
+              const localX: number | null = extractGestureLocalX(event);
+              if (localX === null) {
+                return;
+              }
+              const frac: number = this.fractionFromX(localX);
+              this.dragFraction = frac;
+              const nextPct: number = this.pctFromFraction(frac);
+              if (nextPct !== this.lastSnappedPct) {
+                this.lastSnappedPct = nextPct;
+                this.onHaptic();
+              }
+            })
+            .onActionEnd((event: GestureEvent) => {
+              if (!this.dragging) {
+                return;
+              }
+              const localX: number | null = extractGestureLocalX(event);
+              const finalFrac: number = localX !== null ? this.fractionFromX(localX) : this.dragFraction;
+              const finalPct: number = this.pctFromFraction(finalFrac);
+              this.dragging = false;
+              this.onSelect(finalPct);
+            })
+            .onActionCancel(() => {
+              this.dragging = false;
+              this.dragFraction = this.fractionFromPct(this.originPct);
+              this.lastSnappedPct = this.originPct;
+            }),
+          TapGesture({ count: 1 })
+            .onAction((event: GestureEvent) => {
+              const localX: number | null = extractGestureLocalX(event);
+              if (localX === null) {
+                return;
+              }
+              const finalPct: number = this.pctFromFraction(this.fractionFromX(localX));
+              this.onHaptic();
+              this.onSelect(finalPct);
+            }),
+        ),
+      )
     }
     .width('100%')
     .padding({
@@ -1031,7 +992,7 @@ struct FeedbackCapsuleSizeRow {
         .fontSize(this.darkOverlay ? 10.5 : 12)
         .lineHeight(14)
         .fontWeight(this.selected === size ? 600 : FontWeight.Medium)
-        .fontColor(this.selected === size ? '#FF141519' : (this.darkOverlay ? '#C2FFFFFF' : this.palette.label2))
+        .fontColor(this.selected === size ? '#FF141519' : (this.darkOverlay ? DARK_OVERLAY_TEXT_SECONDARY : this.palette.label2))
         .textAlign(TextAlign.Center)
         .maxLines(1)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -1096,198 +1057,153 @@ struct FeedbackPercentSliderRow {
 
   @Local private dragging: boolean = false;
   @Local private draggedValue: number = DEFAULT_GLASS_TRANSLUCENCY;
-  @Local private trackWidthVp: number = 1;
-  private env: WindowEnvStore = windowEnv;
+  @Local private trackWidthVp: number = 280;
+  private originValue: number = DEFAULT_GLASS_TRANSLUCENCY;
 
   aboutToAppear(): void {
     this.draggedValue = this.value;
+    this.originValue = this.value;
   }
 
   @Monitor('value')
   onValuePropChanged(): void {
     if (!this.dragging) {
       this.draggedValue = this.value;
+      this.originValue = this.value;
     }
   }
 
   @Computed
   get displayValue(): number {
-    return this.dragging ? this.draggedValue : this.value;
+    return Math.max(0, Math.min(100, Math.round(this.dragging ? this.draggedValue : this.value)));
   }
 
-  @Computed
-  get palette(): RcPalette {
-    return this.darkOverlay ? DarkRcPalette : getRcPalette(this.env.isDark);
-  }
-
-  private valueFromTouchX(x: number): number {
-    const w: number = Math.max(1, this.trackWidthVp);
+  private valueFromLocalX(x: number): number {
+    const w: number = this.trackWidthVp > 0 ? this.trackWidthVp : 280;
     const frac: number = Math.max(0, Math.min(1, x / w));
     return Math.max(0, Math.min(100, Math.round(frac * 100)));
   }
 
-  build() {
-    Column({ space: this.darkOverlay ? 5 : 4 }) {
-      Row({ space: 12 }) {
-        Text(this.title)
-          .fontSize(this.darkOverlay ? 11.5 : 14)
-          .lineHeight(this.darkOverlay ? 14 : 18)
-          .fontWeight(FontWeight.Medium)
-          .fontColor(this.darkOverlay ? '#FAFFFFFF' : this.palette.label)
-          .maxLines(1)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
-          .layoutWeight(1)
+  @Builder
+  private buildLabelLayer(labelColor: string, valueColor: string): void {
+    Row({ space: 8 }) {
+      Text(this.title)
+        .fontSize(11.5)
+        .fontWeight(FontWeight.Medium)
+        .fontColor(labelColor)
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+        .layoutWeight(1)
 
-        Text(`${Math.round(this.displayValue)}%`)
-          .fontSize(this.darkOverlay ? 11 : 12)
-          .fontWeight(600)
-          .fontColor(this.darkOverlay ? '#C2FFFFFF' : this.palette.label2)
-          .maxLines(1)
+      Text(`${this.displayValue}%`)
+        .fontSize(11)
+        .fontWeight(FontWeight.Medium)
+        .fontColor(valueColor)
+        .fontFamily('monospace')
+        .maxLines(1)
+    }
+    .width(this.trackWidthVp > 0 ? this.trackWidthVp : '100%')
+    .height(34)
+    .padding({ left: 13, right: 13 })
+    .alignItems(VerticalAlign.Center)
+  }
+
+  build() {
+    Column() {
+      Stack({ alignContent: Alignment.Start }) {
+        this.buildLabelLayer(DARK_OVERLAY_TEXT_PRIMARY, DARK_OVERLAY_TEXT_PRIMARY)
+
+        if (this.displayValue > 0) {
+          Row() {
+            this.buildLabelLayer('#FF141519', '#FF141519')
+          }
+          .width(`${this.displayValue}%`)
+          .height(34)
+          .backgroundColor('#FFFFFFFF')
+          .borderRadius(RcRadii.pill)
+          .clip(true)
+          .hitTestBehavior(HitTestMode.None)
+        }
       }
       .width('100%')
-      .padding({ left: this.darkOverlay ? 2 : 0, right: this.darkOverlay ? 2 : 0 })
-      .alignItems(VerticalAlign.Center)
-
-      if (this.darkOverlay) {
-        Stack({ alignContent: Alignment.Start }) {
-          if (this.trackWidthVp > 1 && this.displayValue > 0) {
-            Column()
-              .width(Math.max(0, Math.min(this.trackWidthVp, this.trackWidthVp * (this.displayValue / 100))))
-              .height(20)
-              .borderRadius(RcRadii.pill)
-              .backgroundColor('#FFFFFFFF')
-              .hitTestBehavior(HitTestMode.None)
-              .focusable(false)
-          }
+      .height(34)
+      .borderRadius(RcRadii.pill)
+      .clip(true)
+      .backgroundColor('#5C000000')
+      .border({ width: 0.5, color: '#21FFFFFF', radius: RcRadii.pill })
+      .scale({ x: this.dragging ? 1.01 : 1, y: this.dragging ? 1.07 : 1 })
+      .animation({ duration: 140, curve: Curve.EaseOut })
+      .onAreaChange((_oldArea: Area, newArea: Area) => {
+        const w: number = typeof newArea.width === 'number' ? newArea.width : 0;
+        if (w > 10 && Math.abs(w - this.trackWidthVp) > 0.5) {
+          this.trackWidthVp = w;
         }
-        .width('100%')
-        .height(20)
-        .borderRadius(RcRadii.pill)
-        .clip(true)
-        .backgroundColor('#61000000')
-        .border({ width: 0.5, color: '#1FFFFFFF', radius: RcRadii.pill })
-        .onAreaChange((_oldArea: Area, newArea: Area) => {
-          const w: number = typeof newArea.width === 'number' ? newArea.width : 0;
-          if (w > 0 && Math.abs(w - this.trackWidthVp) > 0.5) {
-            this.trackWidthVp = w;
-          }
-        })
-        .onTouch((event: TouchEvent) => {
-          if (event.type === TouchType.Down || event.type === TouchType.Move) {
-            const x: number = event.touches.length > 0 ? event.touches[0].x : 0;
-            const next: number = this.valueFromTouchX(x);
-            this.dragging = true;
-            if (next !== this.draggedValue) {
+      })
+      .gesture(
+        GestureGroup(
+          GestureMode.Exclusive,
+          PanGesture({ fingers: 1, direction: PanDirection.Horizontal, distance: 4 })
+            .onActionStart((event: GestureEvent) => {
+              this.originValue = this.value;
+              this.dragging = true;
+              const localX: number | null = extractGestureLocalX(event);
+              const next: number = localX !== null ? this.valueFromLocalX(localX) : this.originValue;
               this.draggedValue = next;
               this.onPreviewValue(next);
-            }
-          } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
-            if (this.dragging) {
-              const committed: number = this.draggedValue;
-              this.dragging = false;
-              this.onChangeValue(committed);
-            }
-          }
-        })
-      } else {
-        Slider({
-          value: this.displayValue,
-          min: 0,
-          max: 100,
-          step: 1,
-          style: SliderStyle.OutSet,
-        })
-          .width('100%')
-          .trackThickness(4)
-          .blockColor('#FFFFFFFF')
-          .selectedColor(this.palette.accent)
-          .trackColor(this.palette.separator)
-          .onChange((val: number, mode: SliderChangeMode) => {
-            const rounded: number = Math.max(0, Math.min(100, Math.round(val)));
-            if (mode === SliderChangeMode.Begin || mode === SliderChangeMode.Moving) {
-              this.dragging = true;
-              if (rounded !== this.draggedValue) {
-                this.draggedValue = rounded;
-                this.onPreviewValue(rounded);
+            })
+            .onActionUpdate((event: GestureEvent) => {
+              if (!this.dragging) {
+                return;
               }
-            } else {
+              const localX: number | null = extractGestureLocalX(event);
+              if (localX === null) {
+                return;
+              }
+              const next: number = this.valueFromLocalX(localX);
+              if (next !== this.draggedValue) {
+                this.draggedValue = next;
+                this.onPreviewValue(next);
+              }
+            })
+            .onActionEnd((event: GestureEvent) => {
+              if (!this.dragging) {
+                return;
+              }
+              const localX: number | null = extractGestureLocalX(event);
+              const committed: number = localX !== null ? this.valueFromLocalX(localX) : this.draggedValue;
               this.dragging = false;
-              this.draggedValue = rounded;
-              this.onChangeValue(rounded);
-            }
-          })
-      }
+              this.draggedValue = committed;
+              this.onPreviewValue(committed);
+              this.onChangeValue(committed);
+            })
+            .onActionCancel(() => {
+              if (this.dragging) {
+                this.dragging = false;
+                this.draggedValue = this.originValue;
+                this.onPreviewValue(this.originValue);
+              }
+            }),
+          TapGesture({ count: 1 })
+            .onAction((event: GestureEvent) => {
+              const localX: number | null = extractGestureLocalX(event);
+              if (localX === null) {
+                return;
+              }
+              const next: number = this.valueFromLocalX(localX);
+              this.draggedValue = next;
+              this.onPreviewValue(next);
+              this.onChangeValue(next);
+            }),
+        ),
+      )
     }
     .width('100%')
     .padding({
       left: this.darkOverlay ? 0 : 14,
       right: this.darkOverlay ? 0 : 14,
-      top: this.darkOverlay ? 6 : 10,
-      bottom: this.darkOverlay ? 2 : 8,
+      top: 4,
+      bottom: 4,
     })
-  }
-}
-
-@ComponentV2
-export struct FeedbackMatrixFooter {
-  @Param prefs: FeedbackPrefs = new FeedbackPrefs();
-  @Param darkOverlay: boolean = false;
-  @Param showReset: boolean = false;
-  @Event onReset: () => void = () => {};
-  @Event onHaptic: () => void = () => {};
-
-  private env: WindowEnvStore = windowEnv;
-
-  @Computed
-  get palette(): RcPalette {
-    return this.darkOverlay ? DarkRcPalette : getRcPalette(this.env.isDark);
-  }
-
-  @Computed
-  get isModified(): boolean {
-    return !isDefaultFeedbackPrefs(this.prefs);
-  }
-
-  build() {
-    Column({ space: 8 }) {
-      if (this.prefs.hasHoldCueWarning()) {
-        Row() {
-          Text(Texts.feedbackFbHoldCueWarning(this.env.isChinese))
-            .fontSize(12)
-            .fontColor(this.palette.warnText)
-            .lineHeight(17)
-            .layoutWeight(1)
-        }
-        .width('100%')
-        .padding({ left: 12, right: 12, top: 8, bottom: 8 })
-        .borderRadius(12)
-        .backgroundColor(this.palette.warnTint)
-      }
-
-      Row({ space: 10 }) {
-        Text(Texts.feedbackFbNativeNote(this.env.isChinese))
-          .fontSize(12)
-          .fontColor(this.palette.label3)
-          .lineHeight(17)
-          .layoutWeight(1)
-
-        if (this.showReset && this.isModified) {
-          LiquidRowPillButton({
-            text: Texts.feedbackFbResetDefault(this.env.isChinese),
-            pillStyle: PillButtonStyle.Secondary,
-            darkOverlay: this.darkOverlay,
-            onAction: () => {
-              this.onReset();
-            },
-            onHaptic: () => this.onHaptic(),
-          })
-        }
-      }
-      .width('100%')
-      .padding({ left: 4, right: 4 })
-      .alignItems(VerticalAlign.Center)
-    }
-    .width('100%')
   }
 }
 
@@ -1296,7 +1212,7 @@ export struct FeedbackMatrix {
   @Param prefs: FeedbackPrefs = new FeedbackPrefs();
   @Param scrollSpeedPct: number = 100;
   @Param trackpadSensitivityPct: number = 100;
-  @Param darkOverlay: boolean = false;
+  @Param darkOverlay: boolean = true;
   @Param isDualColumn: boolean = false;
   @Event onChange: (next: FeedbackPrefs) => void = () => {};
   @Event onSetScrollSpeedPct: (pct: number) => void = () => {};
@@ -1364,116 +1280,24 @@ export struct FeedbackMatrix {
   }
 
   build() {
-    if (this.darkOverlay) {
-      if (this.isDualColumn) {
-        Row({ space: 12 }) {
-          Column() {
-            this.buildDarkLeftCard()
-          }
-          .layoutWeight(58)
-
-          Column() {
-            this.buildDarkRightCards()
-          }
-          .layoutWeight(42)
-        }
-        .width('100%')
-        .alignItems(VerticalAlign.Top)
-      } else {
-        Column({ space: 10 }) {
+    if (this.isDualColumn) {
+      Row({ space: 12 }) {
+        Column() {
           this.buildDarkLeftCard()
+        }
+        .layoutWeight(58)
+
+        Column() {
           this.buildDarkRightCards()
         }
-        .width('100%')
-      }
-    } else if (this.isDualColumn) {
-      Column({ space: 8 }) {
-        Row({ space: 10 }) {
-          Column() {
-            LiquidGlassGroup({ cornerRadius: RcRadii.card, darkOverlay: false }) {
-              FeedbackMatrixTable({
-                prefs: this.prefs,
-                darkOverlay: false,
-                onChange: (next: FeedbackPrefs) => this.onChange(next),
-                onPreviewHaptic: (level: HapticLevel) => this.onPreviewHaptic(level),
-                onHaptic: () => this.onHaptic(),
-              })
-            }
-          }
-          .layoutWeight(58)
-
-          Column({ space: 10 }) {
-            LiquidGlassGroup({ cornerRadius: RcRadii.card, darkOverlay: false }) {
-              FeedbackWheelToggles({
-                prefs: this.prefs,
-                darkOverlay: false,
-                onChange: (next: FeedbackPrefs) => this.onChange(next),
-                onHaptic: () => this.onHaptic(),
-              })
-            }
-
-            LiquidGlassGroup({ cornerRadius: RcRadii.card, darkOverlay: false }) {
-              FeedbackAppearanceSection({
-                prefs: this.prefs,
-                darkOverlay: false,
-                onChange: (next: FeedbackPrefs) => this.onChange(next),
-                onHaptic: () => this.onHaptic(),
-              })
-            }
-          }
-          .layoutWeight(42)
-        }
-        .width('100%')
-        .alignItems(VerticalAlign.Top)
-
-        FeedbackMatrixFooter({
-          prefs: this.prefs,
-          darkOverlay: false,
-          showReset: true,
-          onReset: () => {
-            this.onChange(new FeedbackPrefs());
-          },
-          onHaptic: () => this.onHaptic(),
-        })
+        .layoutWeight(42)
       }
       .width('100%')
+      .alignItems(VerticalAlign.Top)
     } else {
       Column({ space: 10 }) {
-        LiquidGlassGroup({ cornerRadius: RcRadii.card, darkOverlay: false }) {
-          FeedbackMatrixTable({
-            prefs: this.prefs,
-            darkOverlay: false,
-            onChange: (next: FeedbackPrefs) => this.onChange(next),
-            onPreviewHaptic: (level: HapticLevel) => this.onPreviewHaptic(level),
-            onHaptic: () => this.onHaptic(),
-          })
-          HairlineDivider({ insetStart: 14, insetEnd: 14, darkOverlay: false })
-          FeedbackWheelToggles({
-            prefs: this.prefs,
-            darkOverlay: false,
-            onChange: (next: FeedbackPrefs) => this.onChange(next),
-            onHaptic: () => this.onHaptic(),
-          })
-        }
-
-        LiquidGlassGroup({ cornerRadius: RcRadii.card, darkOverlay: false }) {
-          FeedbackAppearanceSection({
-            prefs: this.prefs,
-            darkOverlay: false,
-            onChange: (next: FeedbackPrefs) => this.onChange(next),
-            onHaptic: () => this.onHaptic(),
-          })
-        }
-
-        FeedbackMatrixFooter({
-          prefs: this.prefs,
-          darkOverlay: false,
-          showReset: true,
-          onReset: () => {
-            this.onChange(new FeedbackPrefs());
-          },
-          onHaptic: () => this.onHaptic(),
-        })
+        this.buildDarkLeftCard()
+        this.buildDarkRightCards()
       }
       .width('100%')
     }

@@ -23,6 +23,7 @@ import {
   HapticLevel,
   RunningWindowItem,
   SessionPhase,
+  TouchMode,
 } from './model/Models';
 import { getPrefsStoreSync } from './state/AppPrefs';
 import { liveStatsStore } from './state/LiveStatsStore';
@@ -201,6 +202,20 @@ export struct AppRoot {
   @Computed
   get isLandscape(): boolean {
     return this.env.windowWidthVp > this.env.windowHeightVp;
+  }
+
+  @Computed
+  get toastBottomPadVp(): number {
+    // Keep the bottom toast clear of the portrait bottom-centered scroll wheel (32vp bottom + 100vp tall).
+    const portraitWheelVisible: boolean =
+      this.isFullscreenLayer &&
+      !this.isLandscape &&
+      this.store.feedbackPrefs.showScrollWheel &&
+      this.store.sessionPhase === SessionPhase.Connected &&
+      !this.store.virtualGamepadOpen &&
+      !this.store.virtualKbmOpen &&
+      !(this.store.touchMode === TouchMode.Direct && this.store.nativeMultiTouch && this.store.hostSupportsMultiTouch);
+    return this.env.safeBottom + (portraitWheelVisible ? 144 : 26);
   }
 
   @Computed
@@ -1098,7 +1113,7 @@ export struct AppRoot {
               .hitTestBehavior(HitTestMode.None)
           }
         }
-        .padding({ left: 24, right: 24, bottom: this.env.safeBottom + 26 })
+        .padding({ left: 24, right: 24, bottom: this.toastBottomPadVp })
         .hitTestBehavior(HitTestMode.None)
         .transition(MotionTransitions.pill())
       }

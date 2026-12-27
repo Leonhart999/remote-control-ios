@@ -21,17 +21,15 @@ import { LiveStatsStore, liveStatsStore } from '../state/LiveStatsStore';
 import { RcAppStore, rcAppStore } from '../state/RcAppStore';
 import { WindowEnvStore, windowEnv } from '../state/WindowEnvStore';
 import {
-  AmbientHalo,
   AmbientWallpaperBackground,
   LiquidNavCircleButton,
   NavBackButton,
   RcMediaIcons,
   RcSymbols,
   StatusDot,
-  SubtleGlassRing,
 } from './DesignSystem';
 import type { DockIconAsset } from './DockIconNormalizer';
-import { GlassRimStroke } from './GlassBackdrop';
+import { GlassRimDrawModifier, HubAmbientGlowDrawModifier } from './OhosGlassEffect';
 import {
   computeDockMetrics,
   dockContentWidth,
@@ -1167,6 +1165,11 @@ export struct MacOsFloatingDock {
 
   private env: WindowEnvStore = windowEnv;
   private readonly dockScroller: Scroller = new Scroller();
+  private readonly dockRimModifier: GlassRimDrawModifier = new GlassRimDrawModifier(
+    MobileUiTokens.dock.radius,
+    1.0,
+    TAHOE_DOCK_RIM_DARK,
+  );
 
   @Computed
   get isCompact(): boolean {
@@ -1386,15 +1389,6 @@ export struct MacOsFloatingDock {
           })
           .hitTestBehavior(HitTestMode.None)
 
-        // 4-stop diagonal specular rim
-        GlassRimStroke({
-          strokeW: this.dockWidth,
-          strokeH: this.trayHeight,
-          cornerRadius: this.trayRadius,
-          strokeWidth: 1.0,
-          stops: this.env.isDark ? TAHOE_DOCK_RIM_DARK : TAHOE_DOCK_RIM_LIGHT,
-        })
-
         // 1vp inset vertical inner meniscus stroke
         DockInnerMeniscus({
           trayW: this.dockWidth,
@@ -1416,6 +1410,13 @@ export struct MacOsFloatingDock {
         angle: 180,
         colors: this.trayFillStops,
       })
+      .drawModifier(
+        this.dockRimModifier.update(
+          this.trayRadius,
+          1.0,
+          this.env.isDark ? TAHOE_DOCK_RIM_DARK : TAHOE_DOCK_RIM_LIGHT,
+        ),
+      )
       .hitTestBehavior(HitTestMode.None)
 
       // 2. Dock tiles (All + divider + apps)
@@ -1829,117 +1830,20 @@ struct WindowThumbCard {
 }
 
 const HUB_TRAY_RIM_DARK: Array<[number, string]> = [
-  [0.0, '#66FFFFFF'],
-  [0.30, '#14FFFFFF'],
-  [0.68, '#08FFFFFF'],
-  [1.0, '#38FFFFFF'],
+  [0.00, '#B85AC8FA'],
+  [0.24, '#990A84FF'],
+  [0.48, '#A6BF5AF2'],
+  [0.74, '#9EFF375F'],
+  [1.00, '#B0FF9F0A'],
 ];
 
 const HUB_TRAY_RIM_LIGHT: Array<[number, string]> = [
-  [0.0, '#D9FFFFFF'],
-  [0.30, '#38FFFFFF'],
-  [0.68, '#1AFFFFFF'],
-  [1.0, '#8CFFFFFF'],
+  [0.00, '#CC38B6F0'],
+  [0.24, '#B80A84FF'],
+  [0.48, '#C2AF52DE'],
+  [0.74, '#B8FF375F'],
+  [1.00, '#CCFF9F0A'],
 ];
-
-/**
- * Non-interactive Liquid Glass tray refraction
- * overlay for portrait/ultrawide monitors inside HubLiveDesktop.
- */
-@ComponentV2
-struct HubTrayPrismOverlay {
-  @Param stageW: number = 0;
-  @Param stageH: number = 0;
-  @Param cornerRadius: number = HUB_TV_CORNER_RADIUS;
-  @Param isDark: boolean = true;
-  @Param active: boolean = false;
-
-  private settings: RenderingContextSettings = new RenderingContextSettings(true);
-  private ctx: CanvasRenderingContext2D = new CanvasRenderingContext2D(this.settings);
-  private ready: boolean = false;
-  private phaseAngle: number = 0;
-  private timerId: number = -1;
-
-  aboutToAppear(): void {
-    this.syncTimer();
-  }
-
-  aboutToDisappear(): void {
-    this.stopTimer();
-  }
-
-  @Monitor('active')
-  onActiveChanged(): void {
-    this.syncTimer();
-  }
-
-  @Monitor('stageW', 'stageH', 'isDark')
-  onVisualPropsChanged(): void {
-    this.draw();
-  }
-
-  private stopTimer(): void {
-    if (this.timerId >= 0) {
-      clearInterval(this.timerId);
-      this.timerId = -1;
-    }
-  }
-
-  private syncTimer(): void {
-    if (this.active) {
-      if (this.timerId < 0) {
-        this.timerId = setInterval(() => {
-          this.phaseAngle = (this.phaseAngle + 0.035) % (Math.PI * 2);
-          this.draw();
-        }, 90);
-      }
-    } else {
-      this.stopTimer();
-    }
-  }
-
-  private draw(): void {
-    if (!this.ready || this.stageW <= 1 || this.stageH <= 1) {
-      return;
-    }
-    const w: number = this.stageW;
-    const h: number = this.stageH;
-    const ctx: CanvasRenderingContext2D = this.ctx;
-    ctx.clearRect(0, 0, w, h);
-
-    // Rotating subtle prismatic edge refraction
-    const cx: number = w * 0.5;
-    const cy: number = h * 0.5;
-    const span: number = Math.max(w, h) * 0.55;
-    const dx: number = Math.cos(this.phaseAngle) * span;
-    const dy: number = Math.sin(this.phaseAngle) * span;
-    const prism = ctx.createLinearGradient(cx - dx, cy - dy, cx + dx, cy + dy);
-    const edgeA: number = this.isDark ? 0.24 : 0.20;
-    prism.addColorStop(0.0, `rgba(120,205,255,${edgeA})`);
-    prism.addColorStop(0.35, `rgba(255,255,255,${edgeA * 0.35})`);
-    prism.addColorStop(0.7, `rgba(182,148,255,${edgeA * 0.85})`);
-    prism.addColorStop(1.0, `rgba(120,235,210,${edgeA * 0.65})`);
-    traceCanvasRoundedRect(ctx, 1.0, 1.0, Math.max(0, w - 2.0), Math.max(0, h - 2.0), Math.max(0, this.cornerRadius - 1.0));
-    ctx.strokeStyle = prism;
-    ctx.lineWidth = 1.1;
-    ctx.stroke();
-  }
-
-  build() {
-    Canvas(this.ctx)
-      .width(this.stageW)
-      .height(this.stageH)
-      .hitTestBehavior(HitTestMode.None)
-      .focusable(false)
-      .onReady(() => {
-        this.ready = true;
-        this.draw();
-      })
-      .onAreaChange(() => {
-        this.draw();
-      })
-  }
-}
 
 /**
  * Hub live desktop preview stage (TV frame + video surface + Liquid Glass tray + status/no-display overlays).
@@ -1971,6 +1875,11 @@ struct HubLiveDesktop {
   @Local private dropScale: number = 1.0;
 
   private env: WindowEnvStore = windowEnv;
+  private readonly trayRimModifier: GlassRimDrawModifier = new GlassRimDrawModifier(
+    HUB_TV_CORNER_RADIUS,
+    1.5,
+    HUB_TRAY_RIM_DARK,
+  );
 
   aboutToAppear(): void {
     this.trayAlpha = this.inTrayMode ? 1.0 : 0.0;
@@ -2114,6 +2023,20 @@ struct HubLiveDesktop {
     );
   }
 
+  @Computed
+  get hasFullStageBlurOverlay(): boolean {
+    return (
+      this.showNoDisplay ||
+      this.phase === SessionPhase.Paused ||
+      this.showBlockingOverlay ||
+      this.phase === SessionPhase.Connecting ||
+      this.phase === SessionPhase.WaitingConsent ||
+      (this.phase === SessionPhase.Connected && !this.hasFirstFrame) ||
+      this.phase === SessionPhase.Disconnected ||
+      this.phase === SessionPhase.Error
+    );
+  }
+
   @Builder
   private buildReconnectPill(): void {
     Row({ space: 6 }) {
@@ -2163,23 +2086,18 @@ struct HubLiveDesktop {
           Column()
             .width(this.frameWidth)
             .height(this.frameHeight)
-            .backgroundEffect({
-              radius: scaleGlassBlurRadius(16, this.env.glassBlur),
-              saturation: 1.85,
-              brightness: 1.0,
-              color: this.env.isDark ? '#33121622' : '#59F2F5FC',
-            })
+            .backgroundEffect(
+              this.hasFullStageBlurOverlay
+                ? undefined
+                : {
+                  radius: scaleGlassBlurRadius(16, this.env.glassBlur),
+                  saturation: 1.85,
+                  brightness: 1.0,
+                  color: this.env.isDark ? '#33121622' : '#59F2F5FC',
+                },
+            )
             .opacity(this.trayAlpha)
             .hitTestBehavior(HitTestMode.None)
-
-          HubTrayPrismOverlay({
-            stageW: this.frameWidth,
-            stageH: this.frameHeight,
-            cornerRadius: HUB_TV_CORNER_RADIUS,
-            isDark: this.env.isDark,
-            active: this.inTrayMode && !this.occluded && this.env.pageVisible,
-          })
-            .opacity(this.trayAlpha)
         }
 
         // Live video surface when connected and display is available
@@ -2205,14 +2123,19 @@ struct HubLiveDesktop {
 
         // 4-stop specular rim in Liquid Glass tray mode
         if (this.trayAlpha > 0.01) {
-          GlassRimStroke({
-            strokeW: this.frameWidth,
-            strokeH: this.frameHeight,
-            cornerRadius: HUB_TV_CORNER_RADIUS,
-            strokeWidth: 0.95,
-            stops: this.env.isDark ? HUB_TRAY_RIM_DARK : HUB_TRAY_RIM_LIGHT,
-          })
+          Column()
+            .width(this.frameWidth)
+            .height(this.frameHeight)
+            .borderRadius(HUB_TV_CORNER_RADIUS)
+            .drawModifier(
+              this.trayRimModifier.update(
+                HUB_TV_CORNER_RADIUS,
+                1.5,
+                this.env.isDark ? HUB_TRAY_RIM_DARK : HUB_TRAY_RIM_LIGHT,
+              ),
+            )
             .opacity(this.trayAlpha)
+            .hitTestBehavior(HitTestMode.None)
         }
 
         // Overlay states
@@ -2255,15 +2178,21 @@ struct HubLiveDesktop {
         } else if (this.phase === SessionPhase.Paused) {
           Stack({ alignContent: Alignment.Center }) {
             Column({ space: 10 }) {
-              SubtleGlassRing({
-                ringSize: this.compactStage ? 46 : 56,
-                lightSurface: !this.env.isDark,
-              }) {
+              Stack({ alignContent: Alignment.Center }) {
                 LoadingProgress()
                   .width(this.compactStage ? 22 : 26)
                   .height(this.compactStage ? 22 : 26)
                   .color(this.palette.label)
               }
+              .width(this.compactStage ? 46 : 56)
+              .height(this.compactStage ? 46 : 56)
+              .borderRadius(this.compactStage ? 23 : 28)
+              .backgroundColor(this.env.isDark ? '#14FFFFFF' : '#120F172A')
+              .border({
+                width: 0.8,
+                color: this.env.isDark ? '#26FFFFFF' : '#240F172A',
+                radius: this.compactStage ? 23 : 28,
+              })
 
               Text(Texts.hubHubWaitingDirect(this.env.isChinese))
                 .fontSize(12.5)
@@ -2288,14 +2217,20 @@ struct HubLiveDesktop {
         } else if (this.showBlockingOverlay) {
           Stack({ alignContent: Alignment.Center }) {
             Column({ space: 10 }) {
-              SubtleGlassRing({
-                ringSize: this.compactStage ? 46 : 54,
-                lightSurface: !this.env.isDark,
-              }) {
+              Stack({ alignContent: Alignment.Center }) {
                 SymbolGlyph(this.hintCode === HINT_LOCKED ? RcSymbols.LOCK : RcSymbols.SHIELD)
                   .fontSize(this.compactStage ? 20 : 24)
                   .fontColor([this.palette.warn])
               }
+              .width(this.compactStage ? 46 : 54)
+              .height(this.compactStage ? 46 : 54)
+              .borderRadius(this.compactStage ? 23 : 27)
+              .backgroundColor(this.env.isDark ? '#14FFFFFF' : '#120F172A')
+              .border({
+                width: 0.8,
+                color: this.env.isDark ? '#26FFFFFF' : '#240F172A',
+                radius: this.compactStage ? 23 : 27,
+              })
 
               Text(this.warningHintText)
                 .fontSize(12.5)
@@ -2324,15 +2259,21 @@ struct HubLiveDesktop {
         ) {
           Stack({ alignContent: Alignment.Center }) {
             Column({ space: 10 }) {
-              SubtleGlassRing({
-                ringSize: this.compactStage ? 46 : 56,
-                lightSurface: !this.env.isDark,
-              }) {
+              Stack({ alignContent: Alignment.Center }) {
                 LoadingProgress()
                   .width(this.compactStage ? 22 : 26)
                   .height(this.compactStage ? 22 : 26)
                   .color(this.palette.label)
               }
+              .width(this.compactStage ? 46 : 56)
+              .height(this.compactStage ? 46 : 56)
+              .borderRadius(this.compactStage ? 23 : 28)
+              .backgroundColor(this.env.isDark ? '#14FFFFFF' : '#120F172A')
+              .border({
+                width: 0.8,
+                color: this.env.isDark ? '#26FFFFFF' : '#240F172A',
+                radius: this.compactStage ? 23 : 28,
+              })
 
               Text(
                 this.phase === SessionPhase.WaitingConsent
@@ -2504,6 +2445,7 @@ export struct HubScreen {
   @Local private canScrollWindowsDown: boolean = false;
 
   private readonly windowListScroller: ListScroller = new ListScroller();
+  private readonly hubGlowModifier: HubAmbientGlowDrawModifier = new HubAmbientGlowDrawModifier();
   private lastTapWindowId: string = '';
   private lastTapMs: number = 0;
   private flingTutorialChecked: boolean = false;
@@ -2713,30 +2655,6 @@ export struct HubScreen {
       this.stats.fps,
       this.env.isChinese,
     );
-  }
-
-  @Computed
-  get statusDotColor(): string {
-    if (this.store.sessionPhase === SessionPhase.Connected) {
-      return this.palette.green;
-    }
-    if (
-      this.store.sessionPhase === SessionPhase.Connecting ||
-      this.store.sessionPhase === SessionPhase.WaitingConsent
-    ) {
-      return this.palette.warn;
-    }
-    return this.palette.red;
-  }
-
-  @Computed
-  get gridColumnsTemplate(): string {
-    const cols: number = Math.max(1, this.layout.columns);
-    const parts: string[] = [];
-    for (let i = 0; i < cols; i++) {
-      parts.push('1fr');
-    }
-    return parts.join(' ');
   }
 
   @Computed
@@ -3379,23 +3297,29 @@ export struct HubScreen {
       // 1. Edge-to-edge ambient wallpaper
       AmbientWallpaperBackground()
 
-      // 1b. Edge-to-edge AmbientHalo mounted at root level so top glow above the TV
-      //     (where layout.tv.y === 0 in stacked mode) is never clipped by the body Stack.
-      if (this.bodyWidth > 0 && this.bodyHeight > 0) {
-        AmbientHalo({
-          targetX: this.bodyPosX + HUB_PAD_H + this.layout.tv.x,
-          targetY: this.bodyPosY + this.topBarOffset + this.layout.tv.y,
-          targetW: this.layout.tv.w,
-          targetH: this.layout.tv.h,
-          cornerRadius: HUB_TV_CORNER_RADIUS,
-          haloReach: 105,
-          isDark: this.env.isDark,
-          active: this.showHalo && this.env.pageVisible,
-        })
-          .width('100%')
-          .height('100%')
-          .hitTestBehavior(HitTestMode.None)
-      }
+      // 1b. Outer ambient glow around the live TV preview stage (root-level so top bloom is never clipped)
+      Row()
+        .width('100%')
+        .height('100%')
+        .hitTestBehavior(HitTestMode.None)
+        .drawModifier(
+          this.hubGlowModifier.update(
+            this.bodyPosX + HUB_PAD_H + this.layout.tv.x,
+            this.bodyPosY + this.topBarOffset + this.layout.tv.y,
+            this.layout.tv.w,
+            this.layout.tv.h,
+            HUB_TV_CORNER_RADIUS,
+            105,
+            this.env.isDark,
+            this.bodyWidth > 0 &&
+              this.bodyHeight > 0 &&
+              this.layout.tv.w > 0 &&
+              this.layout.tv.h > 0 &&
+              this.showHalo &&
+              this.env.pageVisible &&
+              !this.occluded,
+          ),
+        )
 
       // 2. Outer safe-area padding container (edge-to-edge at bottom; safeBottom applied in List & Dock)
       Stack({ alignContent: Alignment.TopStart }) {

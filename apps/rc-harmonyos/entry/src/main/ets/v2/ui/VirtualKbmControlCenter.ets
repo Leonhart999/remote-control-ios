@@ -21,13 +21,12 @@ import { VirtualKbmTemplates } from '../input/VirtualKbmStore';
 import { windowEnv, WindowEnvStore } from '../state/WindowEnvStore';
 import {
   BackArrowIcon,
-  FloatingGlass,
   HairlineDivider,
   LiquidRowPillButton,
   RcSwitch,
   RcSymbols,
 } from './DesignSystem';
-import { GlassBackdrop } from './GlassBackdrop';
+import { GlassRimDrawModifier, ROOT_BACKDROP_SCRIM_COLOR } from './OhosGlassEffect';
 import { DarkRcPalette, RcRadii } from './Theme';
 import {
   canAdjustLookSensitivity,
@@ -80,6 +79,16 @@ struct KbmSegmentedBar {
   }
 }
 
+function extractKbmGestureLocalX(event: GestureEvent): number | null {
+  if (event.fingerList && event.fingerList.length > 0) {
+    const finger: FingerInfo = event.fingerList[0];
+    if (finger !== undefined && finger !== null && Number.isFinite(finger.localX)) {
+      return finger.localX;
+    }
+  }
+  return null;
+}
+
 @ComponentV2
 struct KbmSliderRow {
   @Param label: string = '';
@@ -91,9 +100,12 @@ struct KbmSliderRow {
   @Param isEnabled: boolean = true;
   @Event onPreviewValue: (val: number) => void = () => {};
   @Event onChangeValue: (val: number) => void = () => {};
+  @Event onCancelPreview: () => void = () => {};
 
   @Local private trackWidth: number = 0;
   @Local private draggingVal: number | null = null;
+  private dragging: boolean = false;
+  private originVal: number = 1;
 
   private get effectiveValue(): number {
     return this.draggingVal !== null ? this.draggingVal : this.value;
@@ -151,28 +163,78 @@ struct KbmSliderRow {
           this.trackWidth = w;
         }
       })
-      .onTouch((event: TouchEvent): void => {
-        if (!this.isEnabled) {
-          return;
-        }
-        event.stopPropagation();
-        if (event.type === TouchType.Down || event.type === TouchType.Move) {
-          if (event.touches.length === 0) {
-            return;
-          }
-          const next: number | null = this.computeValueFromLocalX(event.touches[0].x);
-          if (next !== null) {
-            this.draggingVal = next;
-            this.onPreviewValue(next);
-          }
-        } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
-          if (this.draggingVal !== null) {
-            const finalVal: number = this.draggingVal;
-            this.draggingVal = null;
-            this.onChangeValue(finalVal);
-          }
-        }
-      })
+      .gesture(
+        GestureGroup(
+          GestureMode.Exclusive,
+          PanGesture({ fingers: 1, direction: PanDirection.Horizontal, distance: 4 })
+            .onActionStart((event: GestureEvent): void => {
+              if (!this.isEnabled) {
+                return;
+              }
+              this.dragging = true;
+              this.originVal = this.value;
+              const localX: number | null = extractKbmGestureLocalX(event);
+              const next: number | null = localX !== null
+                ? this.computeValueFromLocalX(localX)
+                : this.originVal;
+              if (next !== null) {
+                this.draggingVal = next;
+                this.onPreviewValue(next);
+              }
+            })
+            .onActionUpdate((event: GestureEvent): void => {
+              if (!this.dragging || !this.isEnabled) {
+                return;
+              }
+              const localX: number | null = extractKbmGestureLocalX(event);
+              if (localX === null) {
+                return;
+              }
+              const next: number | null = this.computeValueFromLocalX(localX);
+              if (next !== null && next !== this.draggingVal) {
+                this.draggingVal = next;
+                this.onPreviewValue(next);
+              }
+            })
+            .onActionEnd((event: GestureEvent): void => {
+              if (!this.dragging) {
+                return;
+              }
+              this.dragging = false;
+              const localX: number | null = extractKbmGestureLocalX(event);
+              const computed: number | null = localX !== null ? this.computeValueFromLocalX(localX) : null;
+              const finalVal: number | null = computed !== null ? computed : this.draggingVal;
+              this.draggingVal = null;
+              if (finalVal !== null && this.isEnabled) {
+                this.onChangeValue(finalVal);
+              } else {
+                this.onCancelPreview();
+              }
+            })
+            .onActionCancel((): void => {
+              if (this.dragging || this.draggingVal !== null) {
+                this.dragging = false;
+                this.draggingVal = null;
+                this.onCancelPreview();
+              }
+            }),
+          TapGesture({ count: 1 })
+            .onAction((event: GestureEvent): void => {
+              if (!this.isEnabled) {
+                return;
+              }
+              const localX: number | null = extractKbmGestureLocalX(event);
+              if (localX === null) {
+                return;
+              }
+              const next: number | null = this.computeValueFromLocalX(localX);
+              if (next !== null) {
+                this.draggingVal = null;
+                this.onChangeValue(next);
+              }
+            }),
+        ),
+      )
     }
     .width('100%')
     .opacity(this.isEnabled ? 1 : 0.42)
@@ -189,7 +251,6 @@ export struct ControlCenterKbmPage {
   @Param activeProfile: KbmProfile = VirtualKbmTemplates.defaultProfile();
   @Param profiles: KbmProfile[] = [];
   @Param gyroSupported: boolean = false;
-  @Param backdrop: GlassBackdrop | null = null;
   @Param isDualColumn: boolean = false;
   @Event onBack: () => void = () => {};
   @Event onToggleEnabled: (enabled: boolean) => void = () => {};
@@ -467,6 +528,10 @@ export struct ControlCenterKbmPage {
           this.onPreviewOpacity(null);
           this.onOpacityChange(val);
         },
+        onCancelPreview: (): void => {
+          this.previewOpacityVal = null;
+          this.onPreviewOpacity(null);
+        },
       })
 
       // Edit Layout action row
@@ -576,6 +641,9 @@ export struct ControlCenterKbmPage {
           this.previewSensitivityVal = null;
           this.onSensitivityChange(val);
         },
+        onCancelPreview: (): void => {
+          this.previewSensitivityVal = null;
+        },
       })
 
       HairlineDivider({ darkOverlay: true })
@@ -623,6 +691,9 @@ export struct ControlCenterKbmPage {
                 this.previewGyroSensitivityVal = null;
                 this.onGyroSensitivityChange(val);
               },
+              onCancelPreview: (): void => {
+                this.previewGyroSensitivityVal = null;
+              },
             })
           }
         } else {
@@ -653,7 +724,6 @@ export struct ControlCenterKbmProfilesPage {
   @Param activeProfileId: string = KBM_DEFAULT_PROFILE_ID;
   @Param isPortrait: boolean = false;
   @Param deletedProfileName: string | null = null;
-  @Param backdrop: GlassBackdrop | null = null;
   @Param isDualColumn: boolean = false;
   @Event onBack: () => void = () => {};
   @Event onSelectProfile: (id: string) => void = () => {};
@@ -680,6 +750,7 @@ export struct ControlCenterKbmProfilesPage {
   private undoTimerId: number | null = null;
   private noticeTimerId: number | null = null;
   private env: WindowEnvStore = windowEnv;
+  private readonly renameModalRimModifier: GlassRimDrawModifier = new GlassRimDrawModifier(RcRadii.card, 0.9);
 
   @Computed
   get customProfiles(): KbmProfile[] {
@@ -1084,62 +1155,64 @@ export struct ControlCenterKbmProfilesPage {
   @Builder
   private renderRenameModal() {
     Stack({ alignContent: Alignment.Center }) {
-      Column() {
-        FloatingGlass({
-          cornerRadius: RcRadii.card,
-          darkOverlay: true,
-          backdrop: this.backdrop ?? undefined,
-        }) {
-          Column({ space: 10 }) {
-            Text(Texts.devicesActionRename(this.env.isChinese))
-              .fontSize(14)
-              .fontWeight(FontWeight.Bold)
-              .fontColor(DarkRcPalette.label)
-              .width('100%')
+      Column({ space: 10 }) {
+        Text(Texts.devicesActionRename(this.env.isChinese))
+          .fontSize(14)
+          .fontWeight(FontWeight.Bold)
+          .fontColor(DarkRcPalette.label)
+          .width('100%')
 
-            TextInput({ text: this.renameDraft, placeholder: Texts.devicesActionRename(this.env.isChinese) })
-              .maxLength(KBM_MAX_PROFILE_NAME_LEN)
-              .fontColor(DarkRcPalette.label)
-              .placeholderColor(DarkRcPalette.label3)
-              .backgroundColor(DarkRcPalette.bgField)
-              .borderRadius(RcRadii.chip)
-              .onChange((val: string): void => {
-                this.renameDraft = val;
-              })
+        TextInput({ text: this.renameDraft, placeholder: Texts.devicesActionRename(this.env.isChinese) })
+          .maxLength(KBM_MAX_PROFILE_NAME_LEN)
+          .fontColor(DarkRcPalette.label)
+          .placeholderColor(DarkRcPalette.label3)
+          .backgroundColor(DarkRcPalette.bgField)
+          .borderRadius(RcRadii.chip)
+          .onChange((val: string): void => {
+            this.renameDraft = val;
+          })
 
-            Row({ space: 8 }) {
-              Blank()
-              LiquidRowPillButton({
-                text: Texts.commonCancel(this.env.isChinese),
-                darkOverlay: true,
-                onAction: (): void => {
-                  this.renamingId = null;
-                },
-                onHaptic: (): void => this.onHaptic(),
-              })
-              LiquidRowPillButton({
-                text: Texts.commonConfirm(this.env.isChinese),
-                primary: true,
-                darkOverlay: true,
-                isEnabled: this.renameDraft.trim().length > 0,
-                onAction: (): void => {
-                  const targetId = this.renamingId;
-                  const trimmed = this.renameDraft.trim();
-                  if (targetId !== null && trimmed.length > 0) {
-                    this.onRenameProfile(targetId, trimmed);
-                  }
-                  this.renamingId = null;
-                },
-                onHaptic: (): void => this.onHaptic(),
-              })
-                .opacity(this.renameDraft.trim().length > 0 ? 1 : 0.4)
-            }
-            .width('100%')
-          }
-          .padding(14)
+        Row({ space: 8 }) {
+          Blank()
+          LiquidRowPillButton({
+            text: Texts.commonCancel(this.env.isChinese),
+            darkOverlay: true,
+            onAction: (): void => {
+              this.renamingId = null;
+            },
+            onHaptic: (): void => this.onHaptic(),
+          })
+          LiquidRowPillButton({
+            text: Texts.commonConfirm(this.env.isChinese),
+            primary: true,
+            darkOverlay: true,
+            isEnabled: this.renameDraft.trim().length > 0,
+            onAction: (): void => {
+              const targetId = this.renamingId;
+              const trimmed = this.renameDraft.trim();
+              if (targetId !== null && trimmed.length > 0) {
+                this.onRenameProfile(targetId, trimmed);
+              }
+              this.renamingId = null;
+            },
+            onHaptic: (): void => this.onHaptic(),
+          })
+            .opacity(this.renameDraft.trim().length > 0 ? 1 : 0.4)
         }
+        .width('100%')
       }
       .width('92%')
+      .padding(14)
+      .borderRadius(RcRadii.card)
+      .clip(true)
+      .backgroundColor(ROOT_BACKDROP_SCRIM_COLOR)
+      .drawModifier(this.renameModalRimModifier)
+      .shadow({
+        radius: 20,
+        color: '#66000000',
+        offsetX: 0,
+        offsetY: 8,
+      })
     }
     .width('100%')
     .height('100%')
