@@ -1170,7 +1170,7 @@ jobs:
             fi
             if [[ "${{ needs.plan.outputs.build_ios }}" == "true" ]]; then
               if [[ "$need_blank" -eq 1 ]]; then echo ""; fi
-              echo '> **iOS 测试版说明**：提供未签名安装包 `remote-control-ios-unsigned.ipa`，需使用 AltStore、SideStore、TrollStore 等工具自签安装。'
+              echo '> **iOS 安装**：提供未签名安装包 `remote-control-ios-unsigned.ipa`，需使用 AltStore、SideStore、TrollStore 等工具自签安装。'
               need_blank=1
             fi
             if [[ "${{ needs.plan.outputs.build_android }}" == "true" ]]; then
@@ -1180,7 +1180,7 @@ jobs:
             fi
             if [[ "${{ needs.plan.outputs.build_ohos }}" == "true" ]]; then
               if [[ "$need_blank" -eq 1 ]]; then echo ""; fi
-              printf '> **HarmonyOS NEXT 测试版说明**：提供未签名 Release 安装包 `remote-control-harmonyos-v%s-unsigned.hap`（内置 `arm64-v8a` EasyTier 插件），需使用 DevEco Studio 或 HDC 签名工具自签后安装。\n' "$VERSION"
+              printf '> **HarmonyOS NEXT 安装**：提供未签名 Release 安装包 `remote-control-harmonyos-v%s-unsigned.hap`（内置 `arm64-v8a` EasyTier 插件），需使用 DevEco Studio 或 HDC 签名工具自签后安装。\n' "$VERSION"
             fi
             echo "EOF"
           } >> "$GITHUB_OUTPUT"
