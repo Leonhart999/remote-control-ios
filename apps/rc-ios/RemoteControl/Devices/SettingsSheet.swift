@@ -3,12 +3,30 @@ import UIKit
 
 /// Device name, connection preferences, primary relay, network check and app info.
 struct SettingsSheet: View {
+    private enum ActiveSheet: Identifiable {
+        case relayScanner
+        case unlockCredential(DeviceItem)
+        case easyTierScanner
+        case easyTierNodes
+
+        var id: String {
+            switch self {
+            case .relayScanner: return "relayScanner"
+            case .unlockCredential(let device): return "unlock:\(device.id)"
+            case .easyTierScanner: return "easyTierScanner"
+            case .easyTierNodes: return "easyTierNodes"
+            }
+        }
+    }
+
     @ObservedObject var model: AppModel
     @Environment(\.dismiss) private var dismiss
     @State private var name = ""
     @State private var saved = false
     @State private var idCopied = false
-    @State private var showRelayScanner = false
+    @State private var activeSheet: ActiveSheet?
+    @State private var easyTierPeers = EasyTierPublicPeer.defaultURLs
+    @State private var pendingEasyTierCode: String?
     @State private var relayCode = ""
     @State private var addingRelay = false
     @State private var relayFeedback: Feedback?
@@ -148,11 +166,17 @@ struct SettingsSheet: View {
                     ))
                 }
 
-                AutoUnlockSettingsSection(model: model)
+                AutoUnlockSettingsSection(model: model) { device in
+                    activeSheet = .unlockCredential(device)
+                }
 
                 ownRelaysSection
 
-                EasyTierSettingsSection(model: model)
+                EasyTierSettingsSection(
+                    model: model, peers: $easyTierPeers, pendingScannedCode: $pendingEasyTierCode,
+                    onScanQR: { activeSheet = .easyTierScanner },
+                    onEditNodes: { activeSheet = .easyTierNodes }
+                )
 
                 NetworkCheckSection(model: model)
 
@@ -206,13 +230,30 @@ struct SettingsSheet: View {
                 try? await Task.sleep(nanoseconds: 1_500_000_000)
                 if !Task.isCancelled { idCopied = false }
             }
-            .sheet(isPresented: $showRelayScanner) {
-                PairingScannerSheet(uiHapticLevel: model.feedbackPrefs.uiHaptic, onCode: { code in
-                    relayCode = code
-                    relayFeedback = nil
-                    showRelayScanner = false
-                }, openSettings: model.openAppSettings)
+        }
+        .sheet(item: $activeSheet) { sheet in
+            Group {
+                switch sheet {
+                case .relayScanner:
+                    PairingScannerSheet(uiHapticLevel: model.feedbackPrefs.uiHaptic, onCode: { code in
+                        relayCode = code
+                        relayFeedback = nil
+                        activeSheet = nil
+                    }, openSettings: model.openAppSettings)
+                case .unlockCredential(let device):
+                    UnlockCredentialSheet(model: model, device: device) {
+                        activeSheet = nil
+                    }
+                case .easyTierScanner:
+                    PairingScannerSheet(uiHapticLevel: model.feedbackPrefs.uiHaptic, onCode: { code in
+                        pendingEasyTierCode = code
+                        activeSheet = nil
+                    }, openSettings: model.openAppSettings)
+                case .easyTierNodes:
+                    EasyTierNodesSheet(model: model, peers: $easyTierPeers)
+                }
             }
+            .modifier(AppAppearanceModifier())
         }
         .overlay {
             ReleaseNotesOverlay(
@@ -277,7 +318,7 @@ struct SettingsSheet: View {
                         if let first = strings.first { relayCode = first }
                     }
                     .accessibilityLabel(MobileUiStrings.settingsRelayPasteBtn(isChinese: zh))
-                    Button(MobileUiStrings.settingsRelayScanBtn(isChinese: zh)) { showRelayScanner = true }
+                    Button(MobileUiStrings.settingsRelayScanBtn(isChinese: zh)) { activeSheet = .relayScanner }
                     Spacer()
                     Button(addingRelay ? MobileUiStrings.settingsRelayAddingBtn(isChinese: zh)
                                        : MobileUiStrings.settingsRelayAddBtn(isChinese: zh), action: addRelay)
@@ -711,10 +752,7 @@ struct UpdateCheckRow: View {
 /// Manages per-host Windows Auto-Unlock credentials stored in the iOS Keychain.
 struct AutoUnlockSettingsSection: View {
     @ObservedObject var model: AppModel
-    @State private var editingDevice: DeviceItem?
-    @State private var secret = ""
-    @State private var isPin = true
-    @State private var autoUnlock = true
+    let onEdit: (DeviceItem) -> Void
 
     var body: some View {
         let pairedWindows = model.devices.filter(\.unlockSettings)
@@ -749,10 +787,7 @@ struct AutoUnlockSettingsSection: View {
                             .accessibilityLabel(model.tr("自动解锁 \(device.displayName)", "Auto-unlock \(device.displayName)"))
                         }
                         Button(meta == nil ? model.tr("设置", "Set") : model.tr("修改", "Edit")) {
-                            secret = ""
-                            isPin = meta?.isPin ?? true
-                            autoUnlock = meta?.auto ?? true
-                            editingDevice = device
+                            onEdit(device)
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
@@ -776,50 +811,80 @@ struct AutoUnlockSettingsSection: View {
                 "Credentials stay in this device’s Keychain and are excluded from iCloud backups. The Windows host needs the background service and must allow privacy controls for this session."
             ))
         }
-        .sheet(item: $editingDevice) { device in
-            NavigationStack {
-                Form {
-                    Section(device.displayName) {
-                        Picker(model.tr("凭据类型", "Credential Type"), selection: $isPin) {
-                            Text("PIN").tag(true)
-                            Text(model.tr("密码", "Password")).tag(false)
-                        }
-                        .pickerStyle(.segmented)
+    }
+}
 
-                        SecureField(
-                            isPin ? model.tr("输入 Windows PIN", "Enter Windows PIN") : model.tr("输入 Windows 密码", "Enter Windows Password"),
-                            text: $secret
-                        )
-                        .textContentType(.password)
+/// Modal editor for a single host's Auto-Unlock PIN or password, hosted outside `Form`.
+private struct UnlockCredentialSheet: View {
+    @ObservedObject var model: AppModel
+    let device: DeviceItem
+    let onDismiss: () -> Void
+    @State private var secret = ""
+    @State private var isPin: Bool
+    @State private var autoUnlock: Bool
+    @State private var saveFailed = false
 
-                        Toggle(model.tr("锁屏时自动解锁", "Unlock automatically when locked"), isOn: $autoUnlock)
+    init(model: AppModel, device: DeviceItem, onDismiss: @escaping () -> Void) {
+        self.model = model
+        self.device = device
+        self.onDismiss = onDismiss
+        let meta = model.unlockCredentials[device.id]
+        _isPin = State(initialValue: meta?.isPin ?? true)
+        _autoUnlock = State(initialValue: meta?.auto ?? true)
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section(device.displayName) {
+                    Picker(model.tr("凭据类型", "Credential Type"), selection: $isPin) {
+                        Text("PIN").tag(true)
+                        Text(model.tr("密码", "Password")).tag(false)
                     }
+                    .pickerStyle(.segmented)
 
-                    if model.unlockCredentials[device.id] != nil {
-                        Section {
-                            Button(role: .destructive) {
-                                model.removeUnlockCredential(hostId: device.id)
-                                editingDevice = nil
-                            } label: {
-                                Label(model.tr("移除已保存凭据", "Remove Saved Credential"), systemImage: "trash")
-                            }
+                    SecureField(
+                        isPin ? model.tr("输入 Windows PIN", "Enter Windows PIN") : model.tr("输入 Windows 密码", "Enter Windows Password"),
+                        text: $secret
+                    )
+                    .textContentType(.password)
+
+                    Toggle(model.tr("锁屏时自动解锁", "Unlock automatically when locked"), isOn: $autoUnlock)
+
+                    if saveFailed {
+                        Text(model.tr("无法保存到钥匙串，请重试", "Could not save to Keychain. Please try again."))
+                            .font(.footnote)
+                            .foregroundStyle(.red)
+                    }
+                }
+
+                if model.unlockCredentials[device.id] != nil {
+                    Section {
+                        Button(role: .destructive) {
+                            model.removeUnlockCredential(hostId: device.id)
+                            onDismiss()
+                        } label: {
+                            Label(model.tr("移除已保存凭据", "Remove Saved Credential"), systemImage: "trash")
                         }
                     }
                 }
-                .navigationTitle(model.tr("解锁凭据", "Unlock Credential"))
-                .navigationBarTitleDisplayMode(.inline)
-                .toolbar {
-                    ToolbarItem(placement: .cancellationAction) {
-                        Button(MobileUiStrings.commonCancel(isChinese: !model.isEnglish)) { editingDevice = nil }
-                    }
-                    ToolbarItem(placement: .confirmationAction) {
-                        Button(model.tr("保存", "Save")) {
-                            if model.saveUnlockCredential(hostId: device.id, secret: secret, isPin: isPin, auto: autoUnlock) {
-                                editingDevice = nil
-                            }
+            }
+            .navigationTitle(model.tr("解锁凭据", "Unlock Credential"))
+            .navigationBarTitleDisplayMode(.inline)
+            .onChange(of: secret) { _ in saveFailed = false }
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(MobileUiStrings.commonCancel(isChinese: !model.isEnglish), action: onDismiss)
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(model.tr("保存", "Save")) {
+                        if model.saveUnlockCredential(hostId: device.id, secret: secret, isPin: isPin, auto: autoUnlock) {
+                            onDismiss()
+                        } else {
+                            saveFailed = true
                         }
-                        .disabled(secret.isEmpty)
                     }
+                    .disabled(secret.isEmpty)
                 }
             }
         }

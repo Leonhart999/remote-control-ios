@@ -4,13 +4,14 @@ import UIKit
 /// Built-in EasyTier mesh room settings (compiled into the app; no plugin download/install UI).
 struct EasyTierSettingsSection: View {
     @ObservedObject var model: AppModel
+    @Binding var peers: [String]
+    @Binding var pendingScannedCode: String?
+    let onScanQR: () -> Void
+    let onEditNodes: () -> Void
     @State private var roomName = ""
     @State private var roomSecret = ""
     @State private var showSecret = false
-    @State private var peers: [String] = EasyTierPublicPeer.defaultURLs
     @State private var feedback: Feedback?
-    @State private var showScanner = false
-    @State private var showNodes = false
     @State private var loaded = false
 
     private var hasValidDraft: Bool {
@@ -76,9 +77,7 @@ struct EasyTierSettingsSection: View {
                 Label(model.tr("房间密码", "Room Password"), systemImage: "key")
             }
 
-            Button {
-                showNodes = true
-            } label: {
+            Button(action: onEditNodes) {
                 LabeledContent {
                     Text(model.tr("\(peers.count) 个节点", "\(peers.count) nodes"))
                         .foregroundStyle(.secondary)
@@ -89,9 +88,7 @@ struct EasyTierSettingsSection: View {
             .foregroundStyle(.primary)
 
             HStack(spacing: Theme.Spacing.s) {
-                Button {
-                    showScanner = true
-                } label: {
+                Button(action: onScanQR) {
                     Label(model.tr("扫码导入", "Scan QR"), systemImage: "qrcode.viewfinder")
                 }
                 .buttonStyle(.bordered)
@@ -142,15 +139,10 @@ struct EasyTierSettingsSection: View {
         .onChange(of: model.easyTierRoom) { _ in
             syncFromModel()
         }
-        .sheet(isPresented: $showScanner) {
-            PairingScannerSheet(uiHapticLevel: model.feedbackPrefs.uiHaptic, onCode: { scanned in
-                showScanner = false
-                importRoomCode(scanned)
-            }, openSettings: model.openAppSettings)
-        }
-        .sheet(isPresented: $showNodes) {
-            EasyTierNodesSheet(model: model, peers: $peers)
-                .modifier(AppAppearanceModifier())
+        .onChange(of: pendingScannedCode) { code in
+            guard let code else { return }
+            pendingScannedCode = nil
+            importRoomCode(code)
         }
     }
 
@@ -171,7 +163,7 @@ struct EasyTierSettingsSection: View {
 }
 
 /// Manages preset public EasyTier nodes and user-added custom nodes.
-private struct EasyTierNodesSheet: View {
+struct EasyTierNodesSheet: View {
     @ObservedObject var model: AppModel
     @Binding var peers: [String]
     @Environment(\.dismiss) private var dismiss

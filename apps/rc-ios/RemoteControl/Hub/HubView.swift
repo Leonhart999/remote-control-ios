@@ -10,6 +10,8 @@ struct HubView: View {
     @State private var dockPulseToken = 0
     @State private var showingMonitorManagement = false
     @State private var createDisplayAfterDismiss = false
+    @State private var pendingRemoval: MonitorInfo?
+    @State private var showPrivacyDriverHint = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private static let padH: CGFloat = 14
@@ -111,8 +113,11 @@ struct HubView: View {
         .sheet(isPresented: $showingMonitorManagement, onDismiss: managementDismissed) {
             NavigationStack {
                 Form {
-                    SessionMonitorSection(model: model, onSelect: hideManagement, onCreate: createDisplay)
-                        .disabled(model.phase != .connected)
+                    SessionMonitorSection(
+                        model: model, onSelect: hideManagement, onCreate: createDisplay,
+                        pendingRemoval: $pendingRemoval, showPrivacyDriverHint: $showPrivacyDriverHint
+                    )
+                    .disabled(model.phase != .connected)
                 }
                 .navigationTitle(model.tr("管理显示器", "Manage displays"))
                 .navigationBarTitleDisplayMode(.inline)
@@ -121,6 +126,22 @@ struct HubView: View {
                         Button(model.tr("完成", "Done"), action: hideManagement)
                     }
                 }
+            }
+            .alert(model.tr("物理熄屏需要虚拟显示驱动", "Physical Screen-Off Requires a Driver"), isPresented: $showPrivacyDriverHint) {
+                Button(model.tr("好", "OK"), role: .cancel) {}
+            } message: {
+                Text(model.tr("请先在电脑上安装虚拟显示驱动，或继续使用黑屏遮罩。已保留自动隐私设置。",
+                              "Install the virtual display driver on the computer or keep using Black Overlay. Auto-privacy has not changed."))
+            }
+            .confirmationDialog(model.tr("关闭虚拟屏", "Close Virtual Display"), isPresented: Binding(get: { pendingRemoval != nil }, set: { if !$0 { pendingRemoval = nil } }), titleVisibility: .visible, presenting: pendingRemoval) { monitor in
+                Button(model.tr("关闭 \(monitor.title)", "Close \(monitor.title)"), role: .destructive) {
+                    if let current = model.monitors.first(where: { $0.displayID == monitor.displayID && $0.kind == monitor.kind }) {
+                        model.closeVirtualDisplay(current)
+                    }
+                }
+                Button(model.tr("取消", "Cancel"), role: .cancel) {}
+            } message: { _ in
+                Text(model.tr("该虚拟屏将从电脑上移除。", "This virtual display will be removed from the computer."))
             }
             .modifier(AppAppearanceModifier())
         }
@@ -336,6 +357,8 @@ struct HubView: View {
     }
 
     private func managementDismissed() {
+        pendingRemoval = nil
+        showPrivacyDriverHint = false
         model.setSessionSheetPresented(false)
         let create = createDisplayAfterDismiss
         createDisplayAfterDismiss = false
