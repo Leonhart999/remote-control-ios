@@ -41,6 +41,12 @@ pub(crate) fn is_prompt_active() -> bool {
     ACTIVE_PROMPTS.load(Ordering::Acquire) > 0
 }
 
+#[cfg(test)]
+pub(crate) fn test_prompt_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     New { via_code: bool },
@@ -156,10 +162,11 @@ pub fn ask_with_preview(name: &str, kind: Kind, wait: Duration, preview: &str) -
         Kind::Text => preview,
         Kind::Files => tr("仅本次允许接收文件", "Accept files for this connection only"),
     };
-    let left = if is_en() {
-        format!("{what}\nAuto-deny in {wait_s} s")
-    } else {
-        format!("{what}\n{wait_s} 秒后自动拒绝")
+    let left = match (kind, is_en()) {
+        (Kind::Remember, true) => format!("{what}\nCloses in {wait_s} s (still available in Lobby)"),
+        (Kind::Remember, false) => format!("{what}\n{wait_s} 秒后关闭此提示，仍可在大厅处理"),
+        (_, true) => format!("{what}\nAuto-deny in {wait_s} s"),
+        (_, false) => format!("{what}\n{wait_s} 秒后自动拒绝"),
     };
     let allow = if kind == Kind::Remember { tr("同意", "Agree") } else { tr("允许", "Allow") };
     let deny = tr("拒绝", "Deny");
@@ -318,6 +325,8 @@ mod tests {
 
     #[test]
     fn prompt_guard_tracks_active_dialog_count() {
+        let _lock = test_prompt_lock();
+        assert!(!is_prompt_active());
         let g1 = PromptGuard::enter();
         assert!(is_prompt_active());
         let g2 = PromptGuard::enter();

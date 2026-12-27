@@ -76,6 +76,13 @@ fn require_desktop() -> Result<()> {
     Ok(())
 }
 
+pub(super) fn require_no_consent_prompt() -> Result<()> {
+    if crate::consent::is_prompt_active() {
+        bail!("refused while a local consent prompt is active on this PC");
+    }
+    Ok(())
+}
+
 fn probe_monitors(vdisplay: Option<&VirtualDisplayManager>) -> Vec<rc_proto::proto::MonitorDesc> {
     let sel = monitors::Selection::default();
     if let Some(mgr) = vdisplay {
@@ -266,6 +273,7 @@ pub fn execute(req: GuiReq, vdisplay: Option<VirtualDisplayManager>) -> Result<G
         }
         GuiReq::UiInvoke { hwnd, name, auto_id, control_type } => {
             require_desktop()?;
+            require_no_consent_prompt()?;
             let method = uia_invoke(hwnd, &name, &auto_id, &control_type)?;
             Ok(GuiResp {
                 json: serde_json::json!({ "ok": true, "method": method }),
@@ -274,6 +282,7 @@ pub fn execute(req: GuiReq, vdisplay: Option<VirtualDisplayManager>) -> Result<G
         }
         GuiReq::UiSetValue { hwnd, name, auto_id, value } => {
             require_desktop()?;
+            require_no_consent_prompt()?;
             uia_set_value(hwnd, &name, &auto_id, &value)?;
             Ok(GuiResp {
                 json: serde_json::json!({ "ok": true }),
@@ -282,6 +291,7 @@ pub fn execute(req: GuiReq, vdisplay: Option<VirtualDisplayManager>) -> Result<G
         }
         GuiReq::UiClick { x, y, button, double, hwnd, bg, vdisplay: use_vd } => {
             require_desktop()?;
+            require_no_consent_prompt()?;
             let mons = probe_monitors(vdisplay.as_ref());
             if hwnd != 0 {
                 maybe_isolate_window(hwnd, use_vd, &mons)?;
@@ -315,6 +325,7 @@ pub fn execute(req: GuiReq, vdisplay: Option<VirtualDisplayManager>) -> Result<G
         }
         GuiReq::UiType { text, hwnd, enter, vdisplay: use_vd, raw_keys } => {
             require_desktop()?;
+            require_no_consent_prompt()?;
             let mons = probe_monitors(vdisplay.as_ref());
             if hwnd != 0 {
                 maybe_isolate_window(hwnd, use_vd, &mons)?;
@@ -355,6 +366,7 @@ pub fn execute(req: GuiReq, vdisplay: Option<VirtualDisplayManager>) -> Result<G
         }
         GuiReq::UiKey { combo, hwnd, vdisplay: use_vd } => {
             require_desktop()?;
+            require_no_consent_prompt()?;
             let mons = probe_monitors(vdisplay.as_ref());
             if hwnd != 0 {
                 maybe_isolate_window(hwnd, use_vd, &mons)?;
@@ -370,6 +382,7 @@ pub fn execute(req: GuiReq, vdisplay: Option<VirtualDisplayManager>) -> Result<G
         }
         GuiReq::UiScroll { x, y, delta, horizontal } => {
             require_desktop()?;
+            require_no_consent_prompt()?;
             let vrect = virtual_screen_rect();
             let mut inj = Injector::new(vrect);
             let (sx, sy) = crate::inject::desktop_to_stream(&vrect, x, y);
@@ -383,6 +396,7 @@ pub fn execute(req: GuiReq, vdisplay: Option<VirtualDisplayManager>) -> Result<G
         }
         GuiReq::UiFocus { hwnd, vdisplay: use_vd } => {
             require_desktop()?;
+            require_no_consent_prompt()?;
             let mons = probe_monitors(vdisplay.as_ref());
             maybe_isolate_window(hwnd, use_vd, &mons)?;
             let ok = winlist::bring_to_front(hwnd);

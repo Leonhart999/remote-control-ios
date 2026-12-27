@@ -27,8 +27,7 @@ mod media;
 #[path = "share.rs"]
 mod share;
 
-use consent::Approval;
-pub(crate) use consent::is_prompt_active;
+pub(crate) use consent::{Approval, is_prompt_active};
 
 #[cfg(test)]
 pub(crate) const POPOUT_REBIND: &[u8] = b"privacy display rebind";
@@ -39,20 +38,15 @@ pub fn file_approval_available() -> bool {
     Display::current().is_ok()
 }
 
-pub async fn approve_files(conn: &Connection, peer: &str, preview: Option<&str>) -> bool {
+pub(crate) async fn approve_files(conn: &Connection, peer: &str, preview: Option<&str>) -> Approval {
     let purpose = if preview.is_some() {
         tr("接收这条文字吗？", "Accept this text?")
     } else {
         tr("允许本次连接接收文件吗？", "Accept files for this connection only?")
     };
-    let Ok(_exclusive) = ACTIVE.try_lock() else { return false };
-    let reject_on_error = |e: anyhow::Error| {
-        crate::log!("file approval: cannot verify desktop lock: {e:#}");
-        false
-    };
-    file_approval_available() && crate::wayland::unlocked().await.unwrap_or_else(reject_on_error)
-        && consent::approved_with_preview(conn, peer, purpose, preview).await
-        && crate::wayland::unlocked().await.unwrap_or_else(reject_on_error)
+    let Ok(_exclusive) = ACTIVE.try_lock() else { return Approval::Busy };
+    if !file_approval_available() { return Approval::Unavailable; }
+    consent::approved(conn, peer, purpose, preview).await
 }
 
 static FILE_CONTROL: std::sync::Mutex<Option<(usize, InputGate, Arc<AtomicBool>)>> = std::sync::Mutex::new(None);
@@ -413,7 +407,7 @@ pub async fn session(
         require_unlocked(conn, "pre-consent", crate::wayland::unlocked().await)?;
         if !auto_accept {
             send.write_all(&Msg::Waiting.encode()).await.inspect_err(setup_failed)?;
-            let approval = consent::approved_for_device(conn, &peer, device, display.question(control)).await;
+            let approval = consent::approved(conn, &peer, display.question(control), None).await;
             if let Some((code, reason)) = approval_rejection(approval) {
                 if conn.close_reason().is_none() {
                     conn.close(code.into(), reason.as_bytes());

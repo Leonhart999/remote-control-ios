@@ -7,10 +7,88 @@ pub(super) const LOCAL_PLATFORM: u8 = proto::PLATFORM_MACOS;
 #[cfg(target_os = "linux")]
 pub(super) const LOCAL_PLATFORM: u8 = proto::PLATFORM_LINUX;
 #[cfg(win_mac_desktop)]
-use super::hosting::{lan_consent_expired, lan_visibility_changed, should_prompt_remember_popup};
+use super::hosting::{lan_consent_expired, lan_visibility_changed};
 #[cfg(win_mac_desktop)]
 use super::state::LOBBY_GONE;
 
+
+#[cfg(all(test, win_mac_desktop))]
+#[tokio::test]
+async fn remember_prompt_lifetime_follows_the_lobby_decision() -> Result<()> {
+    use std::{future::Future, task::{Context, Waker}};
+    let notified = |n: &Notify| std::pin::pin!(n.notified()).poll(&mut Context::from_waker(Waker::noop())).is_ready();
+    let dir = super::handoff_tests::temp_dir("remember-prompt");
+    std::fs::write(dir.join("settings.txt"), "public_relays=0\nlan_visible=0\n")?;
+    let mut opts = test_options();
+    opts.key = dir.join("device.key");
+    opts.lan = false;
+    let node = Node::start(opts).await?;
+    let peer = SecretKey::from_bytes(&[71; 32]).public();
+    let other = SecretKey::from_bytes(&[72; 32]).public();
+    let reserve = || {
+        let mut st = node.sh.st.lock().unwrap();
+        let p = st.peers.entry(peer).or_insert_with(Peer::new);
+        p.ask = Ask::In;
+        p.say_no = false;
+        p.running = true; // No peer loop or native dialog in this test.
+        st.reserve_remember_prompt(peer, false, true).unwrap()
+    };
+
+    let old = reserve();
+    assert!(!node.request("peek").lines().any(|l| l.starts_with("asking\t")));
+    assert_eq!(node.sh.st.lock().unwrap().reserve_access_prompt("files"), Err(net::CLOSE_BUSY));
+    node.refuse(other);
+    assert!(!notified(&old));
+    assert!(node.request(&format!("refuse\t{peer}")).starts_with("ok"));
+    assert!(notified(&old));
+    {
+        let mut st = node.sh.st.lock().unwrap();
+        st.reserve_access_prompt("control").unwrap();
+        assert!(st.reserve_remember_prompt(peer, false, true).is_none());
+        st.asking = None;
+    }
+    let current = reserve();
+    node.sh.finish_remember_prompt(peer, &old, None, Answer::Allow);
+    {
+        let st = node.sh.st.lock().unwrap();
+        assert!(st.has_active_prompt() && st.store.get(&peer).is_none());
+    }
+    node.sh.finish_remember_prompt(peer, &current, None, Answer::NoAnswer);
+    {
+        let st = node.sh.st.lock().unwrap();
+        assert!(!st.has_active_prompt() && st.store.get(&peer).is_none());
+        assert_eq!(st.peers[&peer].ask, Ask::In);
+    }
+    let forgotten = reserve();
+    node.sh.heard(&mut node.sh.st.lock().unwrap(), peer, meet::EVENT_FORGET);
+    assert!(notified(&forgotten));
+    let agreed = reserve();
+    assert!(node.request(&format!("agree\t{peer}")).starts_with("ok"));
+    assert!(notified(&agreed));
+    assert!(!node.sh.st.lock().unwrap().store.get(&peer).unwrap().auto_accept);
+
+    let background = {
+        let mut st = node.sh.st.lock().unwrap();
+        let p = st.peers.entry(other).or_insert_with(Peer::new);
+        p.ask = Ask::In;
+        p.running = true;
+        st.settings.relays.push(rc_node::peer_book::RelayGroup::new(vec!["https://localhost/".parse()?]));
+        st.reserve_remember_prompt(other, false, true).unwrap()
+    };
+    node.sh.finish_remember_prompt(other, &background, None, Answer::Cancelled);
+    assert!(node.sh.st.lock().unwrap().store.get(&other).is_none());
+    let fresh = node.sh.st.lock().unwrap().reserve_remember_prompt(other, false, true).unwrap();
+    // Discard any unrelated startup wake before checking this exact decision.
+    let _ = notified(&node.sh.guests_wake);
+    node.sh.finish_remember_prompt(other, &fresh, None, Answer::Allow);
+    assert!(notified(&node.sh.guests_wake));
+    assert!(!node.sh.st.lock().unwrap().store.get(&other).unwrap().auto_accept);
+    node.sh.st.lock().unwrap().settings.relays.clear();
+    node.stop().await;
+    drop(node);
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}
 
 /// Connected only through a public relay for this long: "cannot get through".
 const UNREACHABLE_AFTER: Duration = Duration::from_secs(10);
@@ -109,6 +187,7 @@ impl Shared {
     /// `id` and this computer remember each other now: in the device list as
     /// a trusted device. `tell`: it does not list this computer yet.
     pub(super) fn befriend(self: &Arc<Self>, st: &mut St, id: EndpointId, tell: bool) {
+        st.cancel_remember_prompt(id);
         let name = st.peers.get(&id).map(|p| p.name.clone()).unwrap_or_default();
         let phone = st.peers.get(&id).map(|p| p.phone);
         let platform = st.peers.get(&id).map_or(proto::PLATFORM_PC, |p| p.platform);
@@ -208,21 +287,21 @@ impl Shared {
                     p.ask = Ask::In;
                     log!("{} ({name}) asks to remember each other", from.fmt_short());
                 }
-                #[cfg(win_mac_desktop)]
-                let lobby_ui_visible = st.lobby_seen.is_some_and(|t| t.elapsed() < LOBBY_GONE);
+                // A new request may follow an earlier one that lapsed on this peer.
+                st.cancel_remember_prompt(from);
                 #[cfg(win_mac_desktop)]
                 if !cfg!(test)
-                    && should_prompt_remember_popup(lobby_ui_visible, st.asking.is_some(), desktop::user_desktop_shown())
+                    && let Some(signal) = st.reserve_remember_prompt(from,
+                        st.lobby_seen.is_some_and(|t| t.elapsed() < LOBBY_GONE), desktop::user_desktop_shown())
                 {
-                    st.asking = Some(name.clone());
                     let sh = Arc::clone(self);
-                    let req_name = name.clone();
                     let mut visibility = st.peers.get(&from).filter(|p| p.met == Some(Met::Lan))
                         .map(|_| self.lan_visibility.subscribe());
+                    let mut asking = consent::ask(&name, Kind::Remember, ASK_WAIT);
                     self.rt.spawn(async move {
-                        let mut asking = consent::ask(&req_name, Kind::Remember, ASK_WAIT);
                         let answer = tokio::select! {
                             a = &mut asking.rx => a.unwrap_or(Answer::Cancelled),
+                            _ = signal.notified() => { asking.cancel(); return; }
                             _ = lan_visibility_changed(&mut visibility) => {
                                 asking.cancel();
                                 Answer::Cancelled
@@ -232,36 +311,14 @@ impl Shared {
                                 Answer::NoAnswer
                             }
                         };
-                        log!("headless remember answer for {req_name}: {answer:?}");
-                        {
-                            let mut st = sh.st.lock().unwrap();
-                            if st.asking.as_deref() == Some(req_name.as_str()) {
-                                st.asking = None;
-                            }
-                            let still_pending = !lan_consent_expired(st.settings.lan_visible, visibility.as_ref())
-                                && st.store.get(&from).is_none() && st.peers.get(&from).is_some_and(|p| p.ask == Ask::In);
-                            if still_pending {
-                                match answer {
-                                    Answer::Allow | Answer::AllowAlways => sh.befriend(&mut st, from, true),
-                                    Answer::Deny => {
-                                        if let Some(p) = st.peers.get_mut(&from) {
-                                            p.ask = Ask::None;
-                                            p.say_no = true;
-                                        }
-                                        sh.ensure(&mut st, from);
-                                    }
-                                    // Timeout / missed popup: keep `Ask::In` pending for the lobby
-                                    // UI without sending EVENT_NO, so batch-deployed hosts are not
-                                    // rejected when nobody is at the controller screen.
-                                    Answer::NoAnswer | Answer::Cancelled => {}
-                                }
-                            }
-                        }
+                        log!("headless remember answer for {name}: {answer:?}");
+                        sh.finish_remember_prompt(from, &signal, visibility.as_ref(), answer);
                         sh.changed();
                     });
                 }
             }
             Remember::Declined => {
+                st.cancel_remember_prompt(from);
                 if let Some(p) = st.peers.get_mut(&from) {
                     p.ask = Ask::None;
                 }
@@ -295,6 +352,7 @@ impl Shared {
                 }
             }
             Remember::Forget => {
+                st.cancel_remember_prompt(from);
                 let mut had = st.store.get(&from).is_some();
                 if st.store.devices.iter().any(|d| d.id == from) {
                     st.store.remove(&from);
@@ -320,6 +378,28 @@ impl Shared {
                 self.revoke_file_offers(st, from);
             }
             Remember::Ignore => {}
+        }
+    }
+
+    #[cfg(win_mac_desktop)]
+    fn finish_remember_prompt(self: &Arc<Self>, from: EndpointId, signal: &Arc<Notify>, visibility: Option<&watch::Receiver<bool>>, answer: Answer) {
+        let mut st = self.st.lock().unwrap();
+        // Even for the same peer, a replacement dialog has a different signal.
+        if st.remember_asking.take_if(|(_, current)| Arc::ptr_eq(current, signal)).is_none() { return; }
+        if lan_consent_expired(st.settings.lan_visible, visibility) || st.store.get(&from).is_some() { return; }
+        let Some(p) = st.peers.get_mut(&from).filter(|p| p.ask == Ask::In) else { return };
+        match answer {
+            Answer::Allow | Answer::AllowAlways => {
+                self.befriend(&mut st, from, true);
+                super::devices::wake_roster(&self.guests_wake, &st.settings, true);
+            }
+            Answer::Deny => {
+                p.ask = Ask::None;
+                p.say_no = true;
+                self.ensure(&mut st, from);
+            }
+            // No local decision: the lobby still owns the pending request.
+            Answer::NoAnswer | Answer::Cancelled => {}
         }
     }
 
@@ -658,6 +738,7 @@ impl Shared {
             if !self.lan_open(&st) && !self.knows(&st, &from) && !st.store.is_forgotten(&from) {
                 return Msg::MeetRefuse { reason: meet::REFUSE_UNKNOWN };
             }
+            st.cancel_remember_prompt(from);
             log!("{} deleted this computer: deleting it too", from.fmt_short());
             let shown = self.shown_name(&st, &from);
             let mut had = st.store.get(&from).is_some();
@@ -843,6 +924,7 @@ impl Shared {
             p.ask = Ask::None;
             p.say_no = false;
         }
+        st.cancel_remember_prompt(from);
         self.said_platform(&mut st, &from, platform, form);
         if st.peers.get(&from).is_none_or(|p| !p.running || p.conn.is_none()) {
             self.ensure(&mut st, from);

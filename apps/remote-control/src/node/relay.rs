@@ -116,6 +116,7 @@ impl Shared {
             false
         };
         if deleted {
+            st.cancel_remember_prompt(id);
             self.save(&mut st);
             if let Some(p) = st.peers.get_mut(&id) {
                 p.wan_hints = None;

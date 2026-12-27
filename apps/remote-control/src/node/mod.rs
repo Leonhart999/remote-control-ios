@@ -241,8 +241,9 @@ struct St {
     codes: Vec<Issued>,
     batch: Option<crate::batch::ActiveBatch>,
     pending_enrolls: crate::batch::PendingEnrolls,
-    /// The confirmation popup is up, for this device.
+    /// Access requests appear on the lobby's quiet control banner; Remember does not.
     asking: Option<String>,
+    remember_asking: Option<(EndpointId, Arc<Notify>)>,
     hosting: Option<Hosting>,
     /// Admitted terminal streams, excluding pooled connections and idle LINGER.
     active_terms: usize,
@@ -272,6 +273,39 @@ struct St {
     relay_active: BTreeMap<String, RelayUrl>,
     /// Active hosting authorization carried across service handoff.
     handoff_host: Option<(EndpointId, String, Instant)>,
+}
+
+impl St {
+    fn has_active_prompt(&self) -> bool {
+        self.asking.is_some() || self.remember_asking.is_some()
+    }
+
+    #[cfg(feature = "desktop")]
+    fn reserve_access_prompt(&mut self, name: &str) -> Result<(), u32> {
+        if self.has_active_prompt() { return Err(net::CLOSE_BUSY); }
+        self.asking = Some(name.to_owned());
+        Ok(())
+    }
+
+    #[cfg(win_mac_desktop)]
+    fn reserve_remember_prompt(&mut self, id: EndpointId, lobby_visible: bool, user_desktop: bool) -> Option<Arc<Notify>> {
+        if !hosting::should_prompt_remember_popup(lobby_visible, self.has_active_prompt(), user_desktop) { return None; }
+        let signal = Arc::new(Notify::new());
+        self.remember_asking = Some((id, signal.clone()));
+        Some(signal)
+    }
+
+    fn cancel_remember_prompt(&mut self, id: EndpointId) {
+        if let Some((_, signal)) = self.remember_asking.take_if(|(peer, _)| *peer == id) {
+            signal.notify_one();
+        }
+    }
+
+    fn cancel_any_remember_prompt(&mut self) {
+        if let Some((_, signal)) = self.remember_asking.take() {
+            signal.notify_one();
+        }
+    }
 }
 
 struct TermEntry {

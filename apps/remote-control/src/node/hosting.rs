@@ -606,12 +606,31 @@ async fn ask_files(sh: &Shared, conn: &Connection, peer: EndpointId, name: &str,
 
 #[cfg(linux_desktop)]
 async fn ask_files(_sh: &Shared, conn: &Connection, _peer: EndpointId, name: &str, preview: Option<&str>) -> Result<(), u32> {
-    if host::approve_files(conn, name, preview).await {
-        Ok(())
-    } else if file_desktop_unlocked().await {
-        Err(net::CLOSE_DENIED)
-    } else {
-        Err(net::CLOSE_LOCKED)
+    file_approval_result(host::approve_files(conn, name, preview).await)
+}
+
+#[cfg(linux_desktop)]
+fn file_approval_result(approval: host::Approval) -> Result<(), u32> {
+    use host::Approval;
+    match approval {
+        Approval::Allowed => Ok(()),
+        Approval::Denied => Err(net::CLOSE_DENIED),
+        Approval::Busy => Err(net::CLOSE_BUSY),
+        Approval::Locked => Err(net::CLOSE_LOCKED),
+        Approval::NoAnswer | Approval::SessionUnavailable | Approval::Unavailable => Err(net::CLOSE_NO_ANSWER),
+    }
+}
+
+#[cfg(all(test, linux_desktop))]
+#[test]
+fn file_consent_reports_only_an_explicit_refusal_as_denied() {
+    use host::Approval::*;
+    for (approval, result) in [
+        (Allowed, Ok(())), (Denied, Err(net::CLOSE_DENIED)), (Busy, Err(net::CLOSE_BUSY)),
+        (Locked, Err(net::CLOSE_LOCKED)), (NoAnswer, Err(net::CLOSE_NO_ANSWER)),
+        (SessionUnavailable, Err(net::CLOSE_NO_ANSWER)), (Unavailable, Err(net::CLOSE_NO_ANSWER)),
+    ] {
+        assert_eq!(file_approval_result(approval), result);
     }
 }
 
@@ -622,8 +641,7 @@ async fn admit_files(sh: &Shared, conn: &Connection, peer: EndpointId, preview: 
         let (access, mut st) = file_access(sh, peer).await?;
         let name = sh.shown_name(&st, &peer);
         if access != FileAccess::Ask { return Ok((access, name)); }
-        if st.asking.is_some() { return Err(net::CLOSE_BUSY); }
-        st.asking = Some(name.clone());
+        st.reserve_access_prompt(&name)?;
         name
     };
     sh.changed();
@@ -705,7 +723,11 @@ fn publish_text(sh: &Shared, from: String, text: String) -> Result<(), u16> {
 async fn accept_text(sh: &Shared, conn: &Connection, peer: EndpointId, text: String) -> Result<(), u16> {
     text_available(sh).await.map_err(|_| 403u16)?;
     let preview: String = text.chars().take(120).map(|c| if c.is_control() { ' ' } else { c }).collect();
-    let (grant, from) = admit_files(sh, conn, peer, Some(&preview)).await.map_err(|_| 403u16)?;
+    let (grant, from) = admit_files(sh, conn, peer, Some(&preview)).await.map_err(|_code| {
+        #[cfg(linux_desktop)]
+        conn.close(_code.into(), net::close_text(_code).as_bytes());
+        403u16
+    })?;
     // Consented text must not be cut by this peer's lock-on-disconnect before it is published.
     #[cfg(target_os = "macos")]
     let _file_session = sh.privacy.file_session(&peer.to_string());
@@ -1610,10 +1632,7 @@ async fn admit_inner(
             if elevated {
                 break 'locked Admitted::AdminDenied;
             }
-            if st.asking.is_some() {
-                return Err(net::CLOSE_BUSY);
-            }
-            st.asking = Some(name.clone());
+            st.reserve_access_prompt(&name)?;
             let visibility = (listed.is_none() && met == Some(Met::Lan)).then(|| sh.lan_visibility.subscribe());
             Admitted::Ask(kind, name, visibility)
         }
