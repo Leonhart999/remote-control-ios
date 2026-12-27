@@ -80,8 +80,7 @@ struct KbmSegmentedBar {
 }
 
 function extractKbmGestureLocalX(event: GestureEvent): number | null {
-  if (event.fingerList && event.fingerList.length > 0) {
-    const finger: FingerInfo = event.fingerList[0];
+  for (const finger of event.fingerList) {
     if (finger !== undefined && finger !== null && Number.isFinite(finger.localX)) {
       return finger.localX;
     }
