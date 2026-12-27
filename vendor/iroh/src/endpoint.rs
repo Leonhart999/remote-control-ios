@@ -1422,6 +1422,11 @@ impl Endpoint {
         self.inner.home_relay_status()
     }
 
+    /// Returns all relay URLs that currently have an established relay connection.
+    pub fn connected_relays(&self) -> Vec<RelayUrl> {
+        self.inner.connected_relays()
+    }
+
     /// Returns a [`Watcher`] for any net report runs from this [`Endpoint`].
     ///
     /// <div class="warning">

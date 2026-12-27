@@ -447,10 +447,7 @@ pub fn dispatch_json(engine: &Engine, req_json: &str) -> String {
             engine.set_broadcast_addrs(addrs);
         }
         Command::SetLocalSubnets { csv } => {
-            let changed = engine.set_local_subnets(&csv);
-            if changed {
-                engine.network_changed();
-            }
+            let changed = net_util::set_local_v4_subnets(&csv);
             return json!({"ok": true, "changed": changed}).to_string();
         }
         Command::SetDnsServers { csv } => {

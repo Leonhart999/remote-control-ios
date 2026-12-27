@@ -19,7 +19,7 @@ use n0_future::{
     time::{self},
 };
 use percent_encoding::percent_decode_str;
-use rustls::client::Resumption;
+use rustls::{client::Resumption, pki_types::ServerName};
 use tokio::net::TcpStream;
 use tracing::{Instrument, error, info_span};
 
@@ -70,7 +70,9 @@ impl MaybeTlsStreamBuilder {
 
         if self.proxy_url.is_none() && self.use_tls() {
             let hostname = self
-                .tls_servername()
+                .url
+                .host()
+                .and_then(tls_servername)
                 .ok_or_else(|| e!(ConnectError::InvalidTlsServername))?
                 .to_owned();
             // A TUN can acknowledge TCP before it reaches the relay. A direct
@@ -104,7 +106,9 @@ impl MaybeTlsStreamBuilder {
         if self.use_tls() {
             trace!("Starting TLS handshake");
             let hostname = self
-                .tls_servername()
+                .url
+                .host()
+                .and_then(tls_servername)
                 .ok_or_else(|| e!(ConnectError::InvalidTlsServername))?;
 
             let hostname = hostname.to_owned();
@@ -128,12 +132,6 @@ impl MaybeTlsStreamBuilder {
             "ws" => false,
             _ => true,
         }
-    }
-
-    fn tls_servername(&self) -> Option<rustls::pki_types::ServerName<'_>> {
-        let host_str = self.url.host_str()?;
-        let servername = rustls::pki_types::ServerName::try_from(host_str).ok()?;
-        Some(servername)
     }
 
     async fn dial_url(
@@ -169,18 +167,19 @@ impl MaybeTlsStreamBuilder {
         let io = if proxy_url.scheme() == "http" {
             MaybeTlsStream::Raw(tcp_stream)
         } else {
-            let hostname = proxy_url.host_str().ok_or_else(|| {
+            let host = proxy_url.host().ok_or_else(|| {
                 e!(DialError::ProxyInvalidUrl {
                     proxy_url: proxy_url.clone()
                 })
             })?;
-            let hostname =
-                rustls::pki_types::ServerName::try_from(hostname.to_string()).map_err(|_| {
-                    e!(DialError::ProxyInvalidTlsServername {
-                        proxy_hostname: hostname.to_string()
-                    })
-                })?;
-            let tls_stream = tls_connector.connect(hostname, tcp_stream).await?;
+            let hostname = tls_servername(host.clone()).ok_or_else(|| {
+                e!(DialError::ProxyInvalidTlsServername {
+                    proxy_hostname: host.to_string()
+                })
+            })?;
+            let tls_stream = tls_connector
+                .connect(hostname.to_owned(), tcp_stream)
+                .await?;
             MaybeTlsStream::Tls(tls_stream)
         };
         let io = TokioIo::new(io);
@@ -251,6 +250,15 @@ impl MaybeTlsStreamBuilder {
     }
 }
 
+/// IP identities come from the URL, not its bracketed authority or a dial address.
+fn tls_servername(host: url::Host<&str>) -> Option<ServerName<'_>> {
+    match host {
+        url::Host::Domain(name) => ServerName::try_from(name).ok(),
+        url::Host::Ipv4(ip) => Some(ip.into()),
+        url::Host::Ipv6(ip) => Some(ip.into()),
+    }
+}
+
 async fn dial_happy_eyeballs(
     dns_resolver: &DnsResolver,
     url: &Url,
@@ -263,6 +271,52 @@ async fn connect_tcp(addr: SocketAddr) -> Result<TcpStream, DialError> {
     let stream = time::timeout(DIAL_ENDPOINT_TIMEOUT, TcpStream::connect(addr)).await??;
     stream.set_nodelay(true)?;
     Ok(stream)
+}
+
+/// Ask the OS for IPv6 dial candidates for a literal IPv4 address. The network,
+/// not a hard-coded prefix, determines which addresses work on a NAT64 link.
+#[cfg(unix)]
+fn nat64_addresses(ip: std::net::Ipv4Addr) -> Vec<IpAddr> {
+    use std::{ffi::CString, ptr};
+
+    let host = CString::new(ip.to_string()).expect("numeric IP contains no NUL");
+    // SAFETY: getaddrinfo requires all unused fields in hints to be zero.
+    let mut hints: libc::addrinfo = unsafe { std::mem::zeroed() };
+    hints.ai_family = libc::AF_UNSPEC;
+    hints.ai_socktype = libc::SOCK_STREAM;
+    #[cfg(target_vendor = "apple")]
+    let flags = libc::AI_DEFAULT; // AI_ADDRCONFIG | AI_V4MAPPED_CFG on Darwin.
+    #[cfg(not(target_vendor = "apple"))]
+    let flags = libc::AI_ADDRCONFIG;
+    hints.ai_flags = flags;
+    let mut head = ptr::null_mut();
+    // SAFETY: host and hints are live for the call. On success the OS owns
+    // the address records until we release the list with freeaddrinfo.
+    unsafe {
+        let rc = libc::getaddrinfo(host.as_ptr(), ptr::null(), &hints, &mut head);
+        if rc != 0 {
+            trace!(%ip, rc, "no native IPv6 candidates for IPv4 literal");
+            return Vec::new();
+        }
+        let ips = ipv6_from_addrinfo(head);
+        libc::freeaddrinfo(head);
+        ips
+    }
+}
+
+// SAFETY: the list and each AF_INET6 record's sockaddr_in6 must be live.
+#[cfg(unix)]
+unsafe fn ipv6_from_addrinfo(mut head: *const libc::addrinfo) -> Vec<IpAddr> {
+    let mut ips = Vec::new();
+    while let Some(record) = unsafe { head.as_ref() } {
+        if record.ai_family == libc::AF_INET6 {
+            // SAFETY: an AF_INET6 record points to a sockaddr_in6.
+            let addr = unsafe { &*record.ai_addr.cast::<libc::sockaddr_in6>() };
+            ips.push(IpAddr::V6(addr.sin6_addr.s6_addr.into()));
+        }
+        head = record.ai_next;
+    }
+    ips
 }
 
 /// Resolves `url` and races connection attempts across the resulting addresses,
@@ -298,6 +352,28 @@ where
 
     // Stream of resolved addresses.
     let resolve_stream = dns_resolver.resolve_host_all(url, DNS_TIMEOUT);
+    #[cfg(unix)]
+    let resolve_stream = {
+        use n0_future::stream;
+
+        let literal = match url.host() {
+            Some(url::Host::Ipv4(ip)) => Some(ip),
+            _ => None,
+        };
+        // The original IPv4 is queued without waiting for the native lookup.
+        let synthesized = stream::iter(literal).then(|ip| async move {
+            let lookup = tokio::task::spawn_blocking(move || nat64_addresses(ip));
+            let ips = match time::timeout(DNS_TIMEOUT, lookup).await {
+                Ok(Ok(ips)) => ips,
+                err => {
+                    debug!(%ip, ?err, "native IPv4 literal lookup unavailable");
+                    Vec::new()
+                }
+            };
+            stream::iter(ips.into_iter().map(Ok))
+        });
+        resolve_stream.chain(synthesized.flatten())
+    };
     tokio::pin!(resolve_stream);
     // Set to `true` once `resolve_stream` yielded `None`, to not poll it again after completion.
     let mut resolve_stream_finished = false;
@@ -428,6 +504,53 @@ mod tests {
 
     use super::*;
     use crate::test_utils::static_resolver;
+
+    #[test]
+    fn tls_identity_uses_the_original_url_host() {
+        for (url, identity) in [
+            ("https://[::1]/", ServerName::from(Ipv6Addr::LOCALHOST)),
+            ("https://127.0.0.1/", ServerName::from(Ipv4Addr::LOCALHOST)),
+            (
+                "https://relay.test/",
+                ServerName::try_from("relay.test").unwrap(),
+            ),
+        ] {
+            let url = Url::parse(url).unwrap();
+            assert_eq!(tls_servername(url.host().unwrap()), Some(identity));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nat64_uses_os_ipv6_bytes_and_skips_the_original_ipv4() {
+        // A network-specific prefix, deliberately not the well-known /96.
+        let synthesized: Ipv6Addr = "2001:db8:64::c000:221".parse().unwrap();
+        // SAFETY: these C structures consist of integer fields and pointers.
+        let mut socket: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
+        socket.sin6_addr.s6_addr = synthesized.octets();
+        let mut v6: libc::addrinfo = unsafe { std::mem::zeroed() };
+        v6.ai_family = libc::AF_INET6;
+        v6.ai_addr = (&raw mut socket).cast();
+        let mut v4: libc::addrinfo = unsafe { std::mem::zeroed() };
+        v4.ai_family = libc::AF_INET;
+        v4.ai_next = &raw mut v6;
+        // SAFETY: both records and the IPv6 sockaddr outlive the read.
+        assert_eq!(
+            unsafe { ipv6_from_addrinfo(&v4) },
+            [IpAddr::V6(synthesized)]
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ipv4_literal_still_dials_the_original_port() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let url = Url::parse(&format!("http://{addr}/")).unwrap();
+        let resolver = static_resolver(vec![], vec![]);
+        let stream = dial_happy_eyeballs(&resolver, &url, false).await.unwrap();
+        assert_eq!(stream.peer_addr().unwrap(), addr);
+    }
 
     fn relay_url(port: u16) -> Url {
         format!("http://relay.test:{port}")

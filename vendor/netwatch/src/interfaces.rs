@@ -361,15 +361,14 @@ impl State {
 /// few virtual interfaces (AWDL, low-latency Wi-Fi, IPsec) whose churn would
 /// otherwise generate spurious change events.
 pub(crate) fn is_interesting_interface(name: &str) -> bool {
-    #[cfg(bsd)]
-    {
-        let base_name = name.trim_end_matches("0123456789");
-        if base_name == "llw" || base_name == "awdl" || base_name == "ipsec" {
-            return false;
-        }
-    }
-    let _ = name;
-    true
+    !cfg!(bsd) || is_interesting_apple_interface(name)
+}
+
+fn is_interesting_apple_interface(name: &str) -> bool {
+    !matches!(
+        name.trim_end_matches(|c: char| c.is_ascii_digit()),
+        "llw" | "awdl" | "ipsec"
+    )
 }
 
 /// The details about a default route.
@@ -440,6 +439,18 @@ fn prefixes_major_equal(a: impl Iterator<Item = IpNet>, b: impl Iterator<Item = 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn apple_interface_filter() {
+        for name in ["awdl0", "llw0", "ipsec0", "ipsec10"] {
+            assert!(!is_interesting_apple_interface(name), "{name}");
+            assert_eq!(is_interesting_interface(name), !cfg!(bsd), "{name}");
+        }
+        for name in ["en0", "utun0", "awdl0x", "ipsec０"] {
+            assert!(is_interesting_apple_interface(name), "{name}");
+            assert!(is_interesting_interface(name), "{name}");
+        }
+    }
 
     #[test]
     fn test_is_major_change_identical() {

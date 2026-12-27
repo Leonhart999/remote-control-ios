@@ -715,7 +715,7 @@ fn run_core(a: &ViewArgs, #[cfg(windows)] input: Option<(crate::lobby::ViewerSou
             let has_fresh_physical_lan = link.addrs.iter().any(|a| {
                 a.port() != 0
                     && !tried_addrs.contains(a)
-                    && rc_net::select::is_physical_on_link(*a)
+                    && net::is_physical_on_link(*a)
             });
             if !relays.is_empty() && !has_fresh_physical_lan {
                 let _ = tokio::time::timeout(Duration::from_millis(1200), ep.online()).await;
@@ -1002,11 +1002,11 @@ pub(super) async fn watch_lan_upgrade(ep: Endpoint, conn: Connection) {
             return;
         }
         if let Some(reply) = local_node_reply_or_closed(&conn, format!("dial-live-direct\t{id}")).await
-            && let Some(candidates) = parse_live_direct(&reply, rc_net::select::is_physical_on_link)
+            && let Some(candidates) = parse_live_direct(&reply, net::is_physical_on_link)
         {
             let paths = conn.paths();
             let open_ips = paths.iter().filter_map(|p| match p.remote_addr() {
-                iroh::TransportAddr::Ip(a) => Some((*a, p.is_selected() && rc_net::select::is_physical_on_link(*a))),
+                iroh::TransportAddr::Ip(a) => Some((*a, p.is_selected() && net::is_physical_on_link(*a))),
                 _ => None,
             });
             let probes = due_direct_probes(candidates, open_ips, &last_probes, net_gen, Instant::now());

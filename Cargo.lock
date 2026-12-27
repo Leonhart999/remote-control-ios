@@ -2611,6 +2611,7 @@ dependencies = [
  "iroh-base",
  "iroh-dns",
  "iroh-metrics",
+ "libc",
  "lru",
  "n0-error",
  "n0-future",

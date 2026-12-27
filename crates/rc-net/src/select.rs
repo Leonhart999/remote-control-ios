@@ -83,21 +83,20 @@ pub enum EgressKind {
     Other,
 }
 
-static EGRESS_CLASSIFIER: RwLock<Option<fn(SocketAddr) -> EgressKind>> = RwLock::new(None);
+pub type EgressClassifier = fn(SocketAddr) -> EgressKind;
 
-/// Registers the process-wide egress classifier used to verify on-link physical
-/// LAN paths and separate virtual overlay routes from physical LAN cache slots.
-pub fn set_egress_classifier(classifier: fn(SocketAddr) -> EgressKind) {
-    *EGRESS_CLASSIFIER.write().unwrap_or_else(|e| e.into_inner()) = Some(classifier);
+pub(crate) fn unknown_egress(_: SocketAddr) -> EgressKind {
+    EgressKind::Other
 }
 
-pub fn egress_kind(addr: SocketAddr) -> EgressKind {
-    let f = *EGRESS_CLASSIFIER.read().unwrap_or_else(|e| e.into_inner());
-    f.map_or(EgressKind::Other, |classify| classify(addr))
-}
-
-pub fn is_physical_on_link(addr: SocketAddr) -> bool {
-    egress_kind(addr) == EgressKind::PhysicalOnLink
+/// Live viewer probes use a verified physical route; LAN-only peers never use a room forward.
+pub fn live_direct_candidates(
+    lan: Option<SocketAddr>,
+    easytier: Option<SocketAddr>,
+    lan_only: bool,
+    is_physical: impl FnOnce(SocketAddr) -> bool,
+) -> (Option<SocketAddr>, Option<SocketAddr>) {
+    (lan.filter(|a| is_physical(*a)), if lan_only { None } else { easytier })
 }
 
 /// The primary relay (its addresses), or empty for none: then every
@@ -447,12 +446,13 @@ impl std::fmt::Debug for Prefer {
 impl Prefer {
     /// `is_public`: whether a relay is one of the public ones.
     pub fn new(is_public: fn(&RelayUrl) -> bool) -> Self {
-        Self::with_classifier(is_public, egress_kind)
+        Self::with_classifier(is_public, unknown_egress)
     }
 
     /// A session selector never consults the node's mutable primary list.
-    pub fn with_primary_snapshot(is_public: fn(&RelayUrl) -> bool, primary: Vec<RelayUrl>) -> Self {
-        Self { primary_snapshot: Some(Arc::from(primary)), ..Self::new(is_public) }
+    pub fn with_primary_snapshot(mut self, primary: Vec<RelayUrl>) -> Self {
+        self.primary_snapshot = Some(Arc::from(primary));
+        self
     }
 
     fn primary_config(&self) -> (u64, Arc<[RelayUrl]>) {
@@ -471,7 +471,7 @@ impl Prefer {
         }
     }
 
-    pub(crate) fn with_classifier(
+    pub fn with_classifier(
         is_public: fn(&RelayUrl) -> bool,
         classify: impl Fn(SocketAddr) -> EgressKind + Send + Sync + 'static,
     ) -> Self {
@@ -589,7 +589,20 @@ impl PathSelector for Prefer {
 
 #[cfg(test)]
 mod tests {
-    use super::{Candidate, Way, choose};
+    use super::{Candidate, Way, choose, live_direct_candidates};
+
+    #[test]
+    fn live_direct_candidates_filter_each_route_independently() {
+        let lan = Some("192.168.1.5:2345".parse().unwrap());
+        let et = Some("127.0.0.1:4321".parse().unwrap());
+        for physical in [false, true] {
+            for lan_only in [false, true] {
+                assert_eq!(live_direct_candidates(lan, et, lan_only, |_| physical),
+                    (lan.filter(|_| physical), et.filter(|_| !lan_only)));
+            }
+        }
+        assert_eq!(live_direct_candidates(None, None, false, |_| panic!()), (None, None));
+    }
 
     fn c(way: Way, ms: f64, current: bool) -> Candidate {
         Candidate::new(way, ms / 1000.0, current)
@@ -600,12 +613,25 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_keeps_its_classifier_without_affecting_other_selectors() {
+        use super::{EgressKind, Prefer};
+        let mobile = Prefer::new(|_| false);
+        let node = Prefer::with_classifier(|_| false, |_| EgressKind::PhysicalOnLink);
+        let viewer = Prefer::with_classifier(|_| false, |_| EgressKind::VirtualOverlay)
+            .with_primary_snapshot(Vec::new());
+        let addr = "192.168.1.20:47820".parse().unwrap();
+        assert_eq!((viewer.classify)(addr), EgressKind::VirtualOverlay);
+        assert_eq!((node.classify)(addr), EgressKind::PhysicalOnLink);
+        assert_eq!((mobile.classify)(addr), EgressKind::Other);
+    }
+
+    #[test]
     fn primary_snapshots_choose_independently_across_node_changes() {
         use super::{Prefer, RelayUrl, primary, set_primary};
         let urls: [RelayUrl; 2] = ["https://a.test/".parse().unwrap(), "https://b.test/".parse().unwrap()];
         let previous = primary();
-        let a = Prefer::with_primary_snapshot(|_| false, vec![urls[0].clone()]);
-        let b = Prefer::with_primary_snapshot(|_| false, vec![urls[1].clone()]);
+        let a = Prefer::new(|_| false).with_primary_snapshot(vec![urls[0].clone()]);
+        let b = Prefer::new(|_| false).with_primary_snapshot(vec![urls[1].clone()]);
         assert_eq!(primary(), previous);
         let pick = |s: &Prefer| {
             let (_, primary) = s.primary_config();
