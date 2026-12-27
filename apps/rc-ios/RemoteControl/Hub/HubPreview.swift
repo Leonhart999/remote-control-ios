@@ -73,6 +73,7 @@ final class HubPreviewView: UIView {
         stageBorderLayer.cornerRadius = fit.innerR
         stageBorderLayer.isHidden = !fit.hasStage
         CATransaction.commit()
+        video.checkFirstFrame()
     }
 }
 

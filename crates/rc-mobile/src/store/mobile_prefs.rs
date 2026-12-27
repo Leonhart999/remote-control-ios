@@ -140,7 +140,7 @@ impl MobilePrefs {
             let number = |name| field(name).and_then(|v| v.as_i64());
             StreamOverrides {
                 res: number("res"), fps: number("fps"), mbps: number("mbps"),
-                yuv444: if harmony { None } else { flag(field("yuv444")) },
+                yuv444: if harmony || ios { None } else { flag(field("yuv444")) },
                 relay_only: flag(field("relay_only")),
             }
         };
@@ -206,7 +206,8 @@ mod tests {
         let native = json!({
             "quality_res":1080, "quality_fps":90, "quality_mbps":20, "quality_yuv444":true,
             "relay_only":true, "touch_mode":"direct", "clipboard_sync_enabled":false,
-            format!("device.{a}.quality_res"):0, format!("device.{a}.relay_only"):false,
+            format!("device.{a}.quality_res"):0, format!("device.{a}.quality_yuv444"):true,
+            format!("device.{a}.relay_only"):false,
             format!("device.{b}.quality_mbps"):999, "app_language":"en",
         });
         store.import_mobile_prefs(|| Ok(MobilePrefs::from_native(NativePrefSource::Ios, &[a,b], |bucket,key| {
@@ -219,8 +220,10 @@ mod tests {
         let mut prefs = store.data.mobile_prefs.clone().unwrap();
         assert_eq!(prefs.touch_mode, TouchMode::Direct);
         assert!(!prefs.clipboard_sync_enabled);
-        assert_eq!(prefs.stream(Some(&a)), StreamSettings {res:0, fps:90, mbps:20, yuv444:true, relay_only:false});
-        assert_eq!(prefs.stream(Some(&b)), StreamSettings {res:1080, fps:90, mbps:0, yuv444:true, relay_only:true});
+        assert_eq!(prefs.stream_defaults.yuv444, None);
+        assert_eq!(prefs.device_streams[&a].yuv444, None);
+        assert_eq!(prefs.stream(Some(&a)), StreamSettings {res:0, fps:90, mbps:20, yuv444:false, relay_only:false});
+        assert_eq!(prefs.stream(Some(&b)), StreamSettings {res:1080, fps:90, mbps:0, yuv444:false, relay_only:true});
         prefs.stream_defaults.fps = Some(120);
         prefs.device_streams.get_mut(&a).unwrap().fps = Some(30);
         store.save_mobile_prefs(prefs).unwrap();

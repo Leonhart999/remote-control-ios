@@ -46,7 +46,7 @@ pub struct Delivered {
 enum Phase {
     #[default]
     Start,
-    Waiting { since: Option<Instant> },
+    Waiting { since: Instant },
     Playing { next: u32 },
 }
 
@@ -89,11 +89,20 @@ impl Reorder {
 
     /// A display/codec change or cancelled recovery explicitly supersedes this generation.
     /// A late cancellation may not restart a newer generation.
-    pub fn restart_epoch(&mut self, epoch: u32) -> Option<Msg> {
+    pub fn restart_epoch(&mut self, epoch: u32, now: Instant) -> Option<Msg> {
         if epoch != self.epoch {
             return None;
         }
-        Some(self.request_key(None))
+        Some(self.request_key(now))
+    }
+
+    /// An unstamped client request must not supersede a keyframe already in flight.
+    pub fn request_key_if_needed(&mut self, now: Instant) -> Option<Msg> {
+        match self.phase {
+            Phase::Start => Some(self.request_key(now)),
+            Phase::Playing { .. } => Some(self.lose_chain(now)),
+            Phase::Waiting { .. } => None,
+        }
     }
 
     /// The decoder dropped a frame and its dependents. Repeated loss reports do nothing.
@@ -108,10 +117,10 @@ impl Reorder {
     fn lose_chain(&mut self, now: Instant) -> Msg {
         self.lost += 1;
         self.lost_at = Some(now);
-        self.request_key(Some(now))
+        self.request_key(now)
     }
 
-    fn request_key(&mut self, since: Option<Instant>) -> Msg {
+    fn request_key(&mut self, since: Instant) -> Msg {
         self.epoch = self.epoch.wrapping_add(1);
         self.phase = Phase::Waiting { since };
         self.recovered = None;
@@ -301,7 +310,7 @@ impl Reorder {
     pub fn next_deadline(&self, now: Instant) -> Option<Instant> {
         match self.phase {
             Phase::Start => return Some(now),
-            Phase::Waiting { since } => return Some(since.unwrap_or(now) + self.waiting_timeout()),
+            Phase::Waiting { since } => return Some(since + self.waiting_timeout()),
             Phase::Playing { .. } => {}
         }
         let n = self.next()?;
@@ -337,11 +346,9 @@ impl Reorder {
     /// The initial tick requests the first epoch. While waiting, retries after `waiting_timeout`.
     pub fn tick(&mut self, now: Instant) -> Option<Msg> {
         match self.phase {
-            Phase::Start => return Some(self.request_key(Some(now))),
-            Phase::Waiting { ref mut since } => {
-                let t = *since.get_or_insert(now);
-                return (now.duration_since(t) >= self.waiting_timeout())
-                    .then(|| self.request_key(Some(now)));
+            Phase::Start => return Some(self.request_key(now)),
+            Phase::Waiting { since } => {
+                return (now.duration_since(since) >= self.waiting_timeout()).then(|| self.request_key(now));
             }
             Phase::Playing { .. } => {}
         }
@@ -415,7 +422,7 @@ mod tests {
             let delivered = r.keyframe_received(header, bytes, t).unwrap();
             assert_eq!((delivered.epoch, delivered.frame, delivered.header, delivered.data), (epoch, 7, key.header, key.data));
             assert_eq!(r.next(), Some(8));
-            assert_eq!(r.restart_epoch(epoch), need(epoch + 1));
+            assert_eq!(r.restart_epoch(epoch, t), need(epoch + 1));
         }
     }
 
@@ -456,8 +463,8 @@ mod tests {
         assert!(r.resends(later).is_empty());
         assert!(receive(&mut r, frame(2, 0, true, later)).is_some());
         assert_eq!(r.recovered, Some((later - t, Some(later - t))));
-        assert_eq!(r.restart_epoch(2), need(3));
-        assert_eq!(r.restart_epoch(2), None);
+        assert_eq!(r.restart_epoch(2, later), need(3));
+        assert_eq!(r.restart_epoch(2, later), None);
         assert!(receive(&mut r, frame(2, 0, true, later)).is_none());
         assert!(receive(&mut r, frame(3, 0, true, later)).is_some());
         assert_eq!(r.next(), Some(1));
@@ -480,15 +487,14 @@ mod tests {
         let t = Instant::now();
         let mut r = Reorder { rtt: Duration::from_secs(1), ..Default::default() };
         assert_eq!(r.tick(t), need(1));
-        assert_eq!(r.restart_epoch(1), need(2));
+        assert_eq!(r.restart_epoch(1, t), need(2));
         assert!(receive(&mut r, frame(1, 90, true, t)).is_none());
-        // RTT-scaled waiting timeout: max(2s, 4 * 1s) = 4s.
-        assert_eq!(r.tick(t + Duration::from_secs(1)), None);
-        assert_eq!(r.next_deadline(t + Duration::from_secs(1)), Some(t + Duration::from_secs(5)));
-        assert_eq!(r.tick(t + Duration::from_secs(4)), None);
-        assert_eq!(r.tick(t + Duration::from_secs(5)), need(3));
-        open_stream(&mut r, 3, 1, t + Duration::from_secs(5));
-        assert_eq!(push(&mut r, 3, 2, false, t + Duration::from_secs(5)), [2]);
+        let due = t + Duration::from_secs(4); // 4 × SRTT exceeds the 3 s floor.
+        assert_eq!(r.next_deadline(t + Duration::from_secs(1)), Some(due));
+        assert_eq!(r.tick(due - Duration::from_millis(1)), None);
+        assert_eq!(r.tick(due), need(3));
+        open_stream(&mut r, 3, 1, due);
+        assert_eq!(push(&mut r, 3, 2, false, due), [2]);
     }
 
     #[test]

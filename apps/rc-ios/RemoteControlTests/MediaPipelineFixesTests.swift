@@ -6,14 +6,11 @@ final class MediaPipelineFixesTests: XCTestCase {
         var recovery = VideoRecoveryGate(awaitingStreamInfo: true)
         XCTAssertTrue(recovery.waitingForKeyframe)
         XCTAssertTrue(recovery.awaitingStreamInfo)
-        XCTAssertFalse(recovery.loseFrame(now: 1))
-        XCTAssertNil(recovery.lastRequestAt)
-        XCTAssertFalse(recovery.retryIfDue(now: 12, interval: 1.5))
-        XCTAssertTrue(recovery.ensureRequested(now: 12))
+        XCTAssertFalse(recovery.loseFrame())
+        XCTAssertTrue(recovery.noteStreamInfo())
         XCTAssertFalse(recovery.awaitingStreamInfo)
-        XCTAssertEqual(recovery.lastRequestAt, 12)
-        XCTAssertFalse(recovery.loseFrame(now: 12.1))
-        XCTAssertTrue(recovery.retryIfDue(now: 13.5, interval: 1.5))
+        XCTAssertFalse(recovery.noteStreamInfo())
+        XCTAssertFalse(recovery.loseFrame())
     }
 
     func testRepeatedIncompleteParameterSetsCountTowardsNotice() {
@@ -36,30 +33,21 @@ final class MediaPipelineFixesTests: XCTestCase {
         XCTAssertTrue(VideoRecoveryGate.shouldReplaceLayer(terminal: true, firstFrameReported: true, failures: 0))
     }
 
-    func testStreamInfoStartsKeyframeRetryWithoutAnyFrames() {
+    func testStreamInfoRequestsOnlyOnceUntilKeyframeArrives() {
         var recovery = VideoRecoveryGate()
-        XCTAssertFalse(recovery.retryIfDue(now: 10, interval: 1.5))
-        XCTAssertTrue(recovery.ensureRequested(now: 10))
-        XCTAssertFalse(recovery.ensureRequested(now: 11))
-        XCTAssertEqual(recovery.lastRequestAt, 10)
-        XCTAssertFalse(recovery.retryIfDue(now: 11.49, interval: 1.5))
-        XCTAssertTrue(recovery.retryIfDue(now: 11.5, interval: 1.5))
-        XCTAssertTrue(recovery.retryIfDue(now: 13, interval: 1.5))
+        XCTAssertTrue(recovery.noteStreamInfo())
+        XCTAssertFalse(recovery.noteStreamInfo())
+        recovery.receiveKeyframe()
+        XCTAssertFalse(recovery.noteStreamInfo())
+        XCTAssertFalse(recovery.waitingForKeyframe)
     }
 
-    func testStreamInfoDoesNotRestartRetryAfterKeyframe() {
+    func testBadRecoveryKeyframeRequestsItsOwnReplacement() {
         var recovery = VideoRecoveryGate()
-        XCTAssertTrue(recovery.ensureRequested(now: 10))
-        recovery.acceptKeyframe()
-        XCTAssertFalse(recovery.ensureRequested(now: 11))
-        XCTAssertNil(recovery.lastRequestAt)
-        XCTAssertFalse(recovery.retryIfDue(now: 20, interval: 1.5))
-    }
-
-    func testStreamInfoKeepsAnExistingLossRecoveryRequest() {
-        var recovery = VideoRecoveryGate()
-        XCTAssertTrue(recovery.loseFrame(now: 10))
-        XCTAssertFalse(recovery.ensureRequested(now: 10.5))
-        XCTAssertTrue(recovery.retryIfDue(now: 11.5, interval: 1.5))
+        XCTAssertTrue(recovery.loseFrame())
+        XCTAssertFalse(recovery.noteStreamInfo())
+        recovery.receiveKeyframe()
+        XCTAssertTrue(recovery.loseFrame())
+        XCTAssertFalse(recovery.loseFrame())
     }
 }

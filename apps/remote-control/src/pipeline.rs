@@ -1652,6 +1652,9 @@ fn stream(
     let ((mut w, mut h), mut fps) = auto.pick(quality, full, full_fps);
     let mut enc_max_bps = stream_bps(&quality, &cfg, w, h, fps);
     tx.configure(fps, max_bps as f64);
+    if pref.epoch != 0 {
+        tx.on_need_key(pref.epoch);
+    }
     // The shader that makes the 4:4:4 picture does not turn it.
     let mut probe = (!gpu.is_warp && !quirks.failed_encoders.contains(&gpu.luid)
         && cfg.viewer444 && !quirks.no_hevc && !quirks.no_444 && cap.rotation == 0)

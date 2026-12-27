@@ -876,8 +876,7 @@ impl Peer {
             // An explicit selection is not a request to create a replacement if it disappears.
             vdisplay.auto_mode = 0;
         }
-        // Mark exactly what this Hello advertises. A fallback racing another dial
-        // only restarts it if that dial still advertised HEVC.
+        // Only a change after this Hello needs an in-session codec switch.
         let caps = hello_caps(*self.can_hevc.borrow_and_update(), std::env::consts::OS)
             | if cfg!(target_env = "ohos") { rc_proto::proto::CAN_RELATIVE_MOUSE } else { 0 };
         let hello = Msg::Hello {
@@ -911,8 +910,6 @@ impl Peer {
 pub enum Rejoin {
     /// The host is moving the session to its background service (`CLOSE_HANDOFF`).
     Handoff,
-    /// The platform decoder rejected HEVC; retry on the same route with H.264.
-    CodecFallback,
     /// The host went silent or the connection broke without the host saying why.
     Lost,
 }
@@ -1042,8 +1039,8 @@ impl RejoinAttempts {
         let n = self.attempts;
         self.attempts = n.saturating_add(1);
         let ms = match self.why {
-            Rejoin::Lost | Rejoin::CodecFallback if n == 0 => 0,
-            Rejoin::Lost | Rejoin::CodecFallback => 500u64 << (n - 1).min(2),
+            Rejoin::Lost if n == 0 => 0,
+            Rejoin::Lost => 500u64 << (n - 1).min(2),
             Rejoin::Handoff => 250u64 << n.min(3),
         };
         Some(Duration::from_millis(ms).min(self.deadline - now))
@@ -1741,7 +1738,7 @@ async fn run_session(
                 sync_viewer_lifecycle(&peer.throttle, &tasks.out_tx);
             }
             LoopEvent::Outbound(Some(Msg::NeedKey { epoch: 0 })) => {
-                let _ = tasks.rx_ev_tx.send(RxEvent::RestartEpoch(None));
+                let _ = tasks.rx_ev_tx.send(RxEvent::NeedKey);
             }
             LoopEvent::Outbound(Some(msg)) => {
                 if let Msg::SetMonitorDpi { monitor_id, dpi_percent } = &msg {
@@ -1760,8 +1757,8 @@ async fn run_session(
             LoopEvent::Clipboard(None) => break,
             LoopEvent::SwitchRoute(None) => break,
             LoopEvent::CodecFallback => {
-                conn.close(0u32.into(), b"retry");
-                lost = Some(Rejoin::CodecFallback);
+                let _ = tasks.rx_ev_tx.send(RxEvent::SetCodec { hevc: false, yuv444: false });
+                cb.on_notice(token, tr("正在切换至 H.264…", "Switching to H.264…"));
             }
             LoopEvent::Watch => {
                 let now = tokio::time::Instant::now();
@@ -2137,7 +2134,6 @@ async fn run_session(
                 match why {
                     Rejoin::Handoff => tr("对方正在切换后台服务，重连中…", "The computer is switching background services. Reconnecting…"),
                     Rejoin::Lost => tr("连接中断，重连中…", "Connection interrupted. Reconnecting…"),
-                    Rejoin::CodecFallback => tr("正在切换至 H.264…", "Switching to H.264…"),
                 },
             );
             // Clear stale hints/host cursor after emitting "connecting" so iOS redial detection
@@ -2963,7 +2959,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn hevc_caps_follow_probe_and_fallback_only_restarts_once() {
+    async fn hevc_fallback_switches_once_on_the_open_stream_and_survives_redial() {
         let host = Endpoint::builder(iroh::endpoint::presets::Minimal)
             .relay_mode(iroh::RelayMode::Disabled)
             .clear_ip_transports().bind_addr("127.0.0.1:0").unwrap()
@@ -2981,7 +2977,7 @@ mod tests {
             );
             ready.send(()).unwrap();
             tokio::time::timeout(Duration::from_secs(8), async {
-                for attempt in 0..if supported { 3 } else { 1 } {
+                for attempt in 0..if supported { 2 } else { 1 } {
                     let conn = host.accept().await.unwrap().await.unwrap();
                     let (_send, mut recv) = conn.accept_bi().await.unwrap();
                     let Msg::Hello { caps, vdisplay, .. } = read_msg(&mut recv).await.unwrap() else {
@@ -2991,13 +2987,24 @@ mod tests {
                     assert_eq!(caps & CAN_HEVC != 0, offered);
                     assert_eq!(caps & rc_proto::proto::CAN_RELATIVE_MOUSE != 0, cfg!(any(target_os = "ios", target_os = "android")));
                     assert_eq!(vdisplay.rejoin, attempt != 0);
+                    let first_epoch = loop {
+                        if let Msg::NeedKey { epoch } = read_msg(&mut recv).await.unwrap() { break epoch; }
+                    };
                     assert_eq!(session.fallback_to_h264(), offered);
                     assert!(!session.fallback_to_h264());
                     if offered {
-                        assert!(matches!(conn.closed().await, ConnectionError::ApplicationClosed(c)
-                            if c.error_code.into_inner() == 0 && c.reason.as_ref() == b"retry"));
-                    } else if attempt == 1 {
-                        // An ordinary later redial must retain the fallback.
+                        loop {
+                            match read_msg(&mut recv).await.unwrap() {
+                                Msg::SetCodec { hevc, yuv444, epoch } => {
+                                    assert_eq!((hevc, yuv444, epoch), (false, false, first_epoch + 1));
+                                    break;
+                                }
+                                Msg::NeedKey { .. } => panic!("codec switch sent a redundant NeedKey"),
+                                _ => {}
+                            }
+                        }
+                        assert!(conn.close_reason().is_none());
+                        // A later transport rejoin still uses the updated Hello capabilities.
                         conn.close(CLOSE_HANDOFF.into(), b"handoff");
                     } else {
                         conn.close(CLOSE_NOT_MET.into(), b"test finished");

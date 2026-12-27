@@ -78,6 +78,7 @@ final class FeedbackPrefsTests: XCTestCase {
         let a = String(repeating: "a", count: 64), b = String(repeating: "b", count: 64)
         defaults.set(60, forKey: "quality_fps")
         defaults.set(true, forKey: "relay_only")
+        defaults.set(true, forKey: "quality_yuv444")
         defaults.set(90, forKey: "device.\(a).quality_fps")
         defaults.set(true, forKey: "device.\(a).quality_yuv444")
         defaults.set(false, forKey: "device.\(a).relay_only")
@@ -88,7 +89,7 @@ final class FeedbackPrefsTests: XCTestCase {
         XCTAssertEqual(req["peers"] as? [String], [a, b])
         let buckets = try XCTUnwrap(req["values"] as? [String: [String: Any]])
         let v = try XCTUnwrap(buckets["UserDefaults"])
-        XCTAssertEqual(v.count, 6)
+        XCTAssertEqual(v.count, 5)
         XCTAssertNil(v["quality_yuv444"])
         XCTAssertEqual(v["quality_fps"] as? Int, 60)
         XCTAssertEqual(v["relay_only"] as? Bool, true)
@@ -97,12 +98,10 @@ final class FeedbackPrefsTests: XCTestCase {
         XCTAssertNil(v["device.\(b).quality_fps"])
         XCTAssertNil(v["device.\(b).relay_only"])
         XCTAssertNil(v["device.\(a).unrelated"])
-        let q = QualityPrefs(fpsPreset: try XCTUnwrap(v["device.\(a).quality_fps"] as? Int),
-                             yuv444: try XCTUnwrap(v["device.\(a).quality_yuv444"] as? Bool))
-        XCTAssertEqual(q, QualityPrefs(fpsPreset: 90, yuv444: true))
+        XCTAssertNil(v["device.\(a).quality_yuv444"])
+        let q = QualityPrefs(fpsPreset: try XCTUnwrap(v["device.\(a).quality_fps"] as? Int))
+        XCTAssertEqual(q, QualityPrefs(fpsPreset: 90))
         XCTAssertEqual(q.hostRequest.fps, 90)
-        XCTAssertTrue(q.hostRequest.yuv444)
-        XCTAssertFalse(QualityPrefs.hubPreview.yuv444)
     }
 
     func testDecodeEmptyJsonFallsBackToDefaults() throws {

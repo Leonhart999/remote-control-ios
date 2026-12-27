@@ -1278,19 +1278,6 @@ struct SessionControlCenter: View {
                               options: QualityPrefs.fpsOptions, key: "fps", selected: model.quality.fpsPreset)
                     presetRow(title: MobileUiStrings.sessionFsBitrateLimit(isChinese: !model.isEnglish),
                               options: QualityPrefs.mbpsOptions, key: "mbps", selected: model.quality.mbpsPreset)
-
-                    VStack(alignment: .leading, spacing: 5) {
-                        Text(model.tr("色彩与流量", "Color & Data"))
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(Theme.ControlCenter.textSecondary)
-                        glassSegmented(
-                            options: [
-                                (false, model.tr("省流模式", "Data Saver")),
-                                (true, model.tr("文字清晰 (4:4:4)", "Sharp Text (4:4:4)")),
-                            ],
-                            selection: model.quality.yuv444
-                        ) { model.setQuality("yuv444", $0) }
-                    }
                 }
             }
         } right: {

@@ -56,6 +56,9 @@ pub enum RxEvent {
     Keyframe { header: KeyframeStreamHeader, payload: Bytes },
     /// Restart recovery; when `Some(epoch)`, only restart if that epoch is still active.
     RestartEpoch(Option<u32>),
+    /// The decoder still needs a keyframe, not necessarily a new epoch.
+    NeedKey,
+    SetCodec { hevc: bool, yuv444: bool },
 }
 
 /// Synchronous taps for tracing and counters, not a second media queue.
@@ -198,7 +201,7 @@ pub async fn run(
                     continue;
                 };
                 let now = Instant::now();
-                match ev {
+                let request = match ev {
                     RxEvent::Keyframe { header, payload } => {
                         let bytes = payload.len();
                         if let Some(d) = rx.ro.keyframe_received(header, payload, now) {
@@ -216,14 +219,19 @@ pub async fn run(
                                 return;
                             }
                         }
+                        None
                     }
-                    RxEvent::RestartEpoch(target_epoch) => {
-                        let epoch = target_epoch.unwrap_or_else(|| rx.ro.epoch());
-                        if let Some(msg) = rx.ro.restart_epoch(epoch) {
-                            rx.clear_meta();
-                            let _ = ctrl.send(msg);
-                            sample(Sample::Loss { missing: None, asked: true });
-                        }
+                    RxEvent::NeedKey => rx.ro.request_key_if_needed(now),
+                    RxEvent::RestartEpoch(target) => rx.ro.restart_epoch(target.unwrap_or(rx.ro.epoch()), now),
+                    RxEvent::SetCodec { hevc, yuv444 } => rx.ro.restart_epoch(rx.ro.epoch(), now)
+                        .map(|_| Msg::SetCodec { hevc, yuv444, epoch: rx.ro.epoch() }),
+                };
+                if let Some(msg) = request {
+                    rx.clear_meta();
+                    let need_key = matches!(msg, Msg::NeedKey { .. });
+                    let _ = ctrl.send(msg);
+                    if need_key {
+                        sample(Sample::Loss { missing: None, asked: true });
                     }
                 }
             }
@@ -349,6 +357,39 @@ mod tests {
         assert_eq!((key.epoch, key.frame), (epoch, 10));
         assert_eq!(rx.ro.next(), Some(11));
         epoch
+    }
+
+    #[test]
+    fn report_wakes_do_not_slide_explicit_restart_deadline() {
+        let now = Instant::now();
+        let mut rx = Pictures::new();
+        let epoch = start_epoch(&mut rx, now);
+        let restart = now + REPORT_EVERY;
+        assert_eq!(rx.ro.restart_epoch(epoch, restart), Some(Msg::NeedKey { epoch: epoch + 1 }));
+        let due = restart + Duration::from_secs(3);
+        let mut wake = restart + REPORT_EVERY;
+        while wake < due {
+            rx.expire(wake);
+            assert_eq!(rx.ro.next_deadline(wake), Some(due));
+            wake += REPORT_EVERY;
+        }
+        assert_eq!(rx.ro.tick(due), Some(Msg::NeedKey { epoch: epoch + 2 }));
+    }
+
+    #[test]
+    fn repeated_client_need_key_preserves_inflight_idr() {
+        let now = Instant::now();
+        let mut rx = Pictures::new();
+        assert_eq!(rx.ro.request_key_if_needed(now), Some(Msg::NeedKey { epoch: 1 }));
+        let (first, payload) = make_keyframe_stream(1, 7, &[7]);
+        assert!(rx.ro.keyframe_received(first, payload, now).is_some());
+        assert_eq!(rx.ro.request_key_if_needed(now), Some(Msg::NeedKey { epoch: 2 }));
+        let (idr, payload) = make_keyframe_stream(2, 8, &[8]);
+        let later = now + REPORT_EVERY;
+        assert_eq!(rx.ro.request_key_if_needed(later), None);
+        let frame = rx.ro.keyframe_received(idr, payload, later).expect("in-flight IDR");
+        assert_eq!((frame.epoch, frame.frame, rx.ro.next()), (2, 8, Some(9)));
+        assert_eq!((rx.ro.lost, rx.ro.key_requests), (1, 2));
     }
 
     #[test]
