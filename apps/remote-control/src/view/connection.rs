@@ -1049,7 +1049,8 @@ pub(super) async fn watch_public_pause(ep: Endpoint, conn: Connection, mut pause
         let probe = async {
             use futures_util::StreamExt;
             let mut paths = conn.paths_stream();
-            let mut seen = Vec::new();
+            let mut seen_wan = Vec::new();
+            let mut seen_direct = Vec::new();
             let started = tokio::time::Instant::now();
             for delay in [0, 2, 5, 8] {
                 tokio::time::sleep_until(next_lookup.max(started + Duration::from_secs(delay))).await;
@@ -1062,14 +1063,31 @@ pub(super) async fn watch_public_pause(ep: Endpoint, conn: Connection, mut pause
                     return;
                 }
                 next_lookup = tokio::time::Instant::now() + Duration::from_secs(1);
+                // EasyTier can become usable shortly after the host switches to
+                // its public relay. Query both direct sources during this pause
+                // window so the viewer can resume before the next 10-second LAN
+                // watcher tick. Keep the forward synchronized with the node
+                // before trying the loopback endpoint.
+                if let Some(reply) = local_node_reply(format!("dial-live-direct\t{id}")).await
+                    && let Some((lan, forward)) = parse_direct_fields(&reply, net::is_physical_on_link)
+                {
+                    net::set_viewer_forward(ep.id(), id, forward);
+                    for addr in [lan, forward.map(|(addr, _)| addr)].into_iter().flatten() {
+                        if conn.close_reason().is_some() { return; }
+                        if !seen_direct.contains(&addr) {
+                            ep.try_direct_addr(id, addr);
+                            seen_direct.push(addr);
+                        }
+                    }
+                }
                 let Some(reply) = local_node_reply(format!("dial-live-wan\t{id}")).await else { continue };
                 if conn.close_reason().is_some() || net::selected_path_kind_rtt(&conn).0 != net::PathKind::Public {
                     continue;
                 }
-                for &addr in new_live_wan(&reply, &mut seen) {
+                for &addr in new_live_wan(&reply, &mut seen_wan) {
                     ep.try_direct_addr(id, addr);
                 }
-                if seen.len() >= MAX_LIVE_WAN_PROBES {
+                if seen_wan.len() >= MAX_LIVE_WAN_PROBES {
                     break;
                 }
             }

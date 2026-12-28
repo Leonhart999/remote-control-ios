@@ -2260,8 +2260,8 @@ impl App {
             )
         } else {
             tr(
-                "无法直连对方，且公共节点不提供桌面音视频中转。可先检测网络或换网重试，或在设置中配置自建中转。",
-                "Cannot connect directly, and public nodes don't relay desktop video or audio. Run Network Check, retry on another network, or add a private relay in Settings.",
+                "无法直连对方，且公共节点不提供桌面音视频中转（常见为 no direct path，code 8）。可先检测网络或换网重试，或在设置中配置自建中转。",
+                "Cannot connect directly, and public nodes don't relay desktop video or audio (often shown as no direct path, code 8). Run Network Check, retry on another network, or add a private relay in Settings.",
             )
         };
         let g = ui.painter().layout(why.to_string(), font(13.0), c.text2, w - 32.0);

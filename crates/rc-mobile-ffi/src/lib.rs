@@ -1675,6 +1675,9 @@ mod tests {
         }
         assert_eq!(run(json!({"op":"parse_room_peers","peers":["not-a-url"]}))["field"], "peers.uri");
         assert_eq!(run(json!({"op":"parse_room_peers","peers":["ws://x#pubkey=bad"]}))["field"],"peers.public_key");
+        let insecure_pin = json!({"name":"lab","secret":"synthetic","secure_mode":false,
+            "peers":[{"uri":"ws://x:80","public_key":pin}]});
+        assert_eq!(run(json!({"op":"normalize_room","room":insecure_pin}))["field"], "secure_mode");
         let bad_room = dispatch(r#"{"op":"decode_room","code":"bad"}"#);
         assert_eq!(bad_room["ok"], false);
         let extra_room = dispatch(&json!({"op":"decode_room","code": room_code,"extra":1}).to_string());

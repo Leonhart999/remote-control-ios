@@ -416,6 +416,7 @@ export struct SettingsScreen {
       case 'peers': return zh ? '请至少选择或填写一个节点' : 'Select or enter at least one peer.';
       case 'peers.uri': return zh ? '节点地址格式不正确' : 'Check the peer address format.';
       case 'peers.public_key': return zh ? '节点公钥无效，或同一地址的公钥冲突' : 'A peer key is invalid or conflicts with another key for that address.';
+      case 'secure_mode': return zh ? '固定节点公钥前请先开启安全模式' : 'Enable Secure mode before pinning peer public keys.';
       default: return zh ? '无法应用房间设置' : 'Could not apply room settings.';
     }
   }

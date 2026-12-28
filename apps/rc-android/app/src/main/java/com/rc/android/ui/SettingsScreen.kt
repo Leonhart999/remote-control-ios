@@ -1621,6 +1621,7 @@ private fun EasyTierPluginItem(
         "name", "secret" -> if (en) "Enter a room name and password." else "请填写房间名和密码。"
         "peers" -> if (en) "Select or enter at least one peer." else "请至少选择或填写一个节点。"
         "peers.public_key" -> if (en) "Invalid or conflicting peer public key." else "节点公钥无效或同一地址的公钥冲突。"
+        "secure_mode" -> if (en) "Enable Secure mode before pinning peer public keys." else "固定节点公钥前请先开启安全模式。"
         "code" -> if (en) "The share code exceeds 512 characters. You can still save the full room locally."
             else "分享码超过 512 个字符，完整房间仍可保存在本机。"
         else -> if (en) "Invalid peer address." else "节点地址无效。"
@@ -1655,7 +1656,7 @@ private fun EasyTierPluginItem(
         isInstalling -> if (en) "Installing…" else "安装中…"
         isUninstalling -> if (en) "Removing…" else "卸载中…"
         !state.installed && state.error != null -> state.error
-        !state.installed -> if (en) "Mesh relay" else "跨网直连"
+        !state.installed -> if (en) "Mesh discovery" else "跨网发现"
         state.enabled && !state.room?.name.isNullOrBlank() -> state.room?.name.orEmpty()
         state.enabled -> MobileUiStrings.sessionFsStateOn(!en)
         else -> if (en) "Off" else "未启用"

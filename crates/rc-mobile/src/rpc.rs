@@ -172,9 +172,8 @@ impl RoomCommand {
                     _ => "room",
                 },
                 RoomError::InvalidPeer => "peers.uri",
-                RoomError::InvalidPublicKey
-                | RoomError::ConflictingPublicKey
-                | RoomError::PinRequiresSecureMode => "peers.public_key",
+                RoomError::InvalidPublicKey | RoomError::ConflictingPublicKey => "peers.public_key",
+                RoomError::PinRequiresSecureMode => "secure_mode",
                 RoomError::InvalidCode | RoomError::CodeTooLong => "code",
             };
             json!({"ok":false,"field":field,"error":err.to_string()})

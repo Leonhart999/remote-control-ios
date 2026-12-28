@@ -36,6 +36,7 @@ use crate::{
     i18n::{is_en, tr},
     net, store,
 };
+use rc_net::easytier_room::public_peer_domains;
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -50,24 +51,21 @@ const OS_NAME: &str = "Linux";
 const CLASH_DIRECT_RULE: &str = if cfg!(windows) {
     "PROCESS-NAME,remote-control.exe,DIRECT\nPROCESS-NAME,rc-easytier.exe,DIRECT"
 } else {
-    "PROCESS-NAME,remote-control,DIRECT"
+    "PROCESS-NAME,remote-control,DIRECT\nPROCESS-NAME,rc-easytier,DIRECT"
 };
 
 fn clash_direct_rule(own_relays: &[Vec<RelayUrl>], fake_ip: Option<&(String, Ipv4Addr)>) -> String {
     let mut out = String::from(CLASH_DIRECT_RULE);
     if let Some((fake_host, _)) = fake_ip {
-        let mut domains: Vec<String> = vec![
-            "+.relay.n0.iroh.link".into(),
-            "+.easytier.cn".into(),
-        ];
+        let mut domains: Vec<String> = vec!["+.relay.n0.iroh.link".into()];
+        domains.extend(public_peer_domains().map(|host| format!("+.{host}")));
         let mut push_host = |host: &str| {
             let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
             if h.is_empty()
                 || h.parse::<IpAddr>().is_ok()
                 || h.ends_with(".relay.n0.iroh.link")
                 || h == "relay.n0.iroh.link"
-                || h.ends_with(".easytier.cn")
-                || h == "easytier.cn"
+                || public_peer_domains().any(|domain| h == domain || h.ends_with(&format!(".{domain}")))
             {
                 return;
             }
@@ -2265,8 +2263,8 @@ fn build_report(
                     )
                 } else if cgnat_detected {
                     tr(
-                        "检测到运营商级大内网 CGNAT（100.64.0.0/10）叠加对称 NAT，仅把光猫改桥接通常无法消除。建议开启 IPv6 直连、使用虚拟局域网（Tailscale/EasyTier）或配置自建中转。",
-                        "Carrier-grade NAT (CGNAT 100.64.0.0/10) with Symmetric NAT detected — router bridge mode alone cannot bypass ISP CGNAT. Enable IPv6, use Tailscale/EasyTier, or deploy a private relay.",
+                        "检测到运营商级大内网 CGNAT（100.64.0.0/10）叠加对称 NAT，仅把光猫改桥接通常无法消除。建议开启 IPv6 直连、使用独立虚拟局域网（如 Tailscale）或配置自建中转（内置 EasyTier 插件仅支持直连打洞，不经公共节点中转）。",
+                        "Carrier-grade NAT (CGNAT 100.64.0.0/10) with Symmetric NAT detected — router bridge mode alone cannot bypass ISP CGNAT. Enable IPv6, use a standalone VPN (e.g. Tailscale), or deploy a private relay (built-in EasyTier is direct P2P only and does not relay over public peers).",
                     )
                 } else if side_router_present {
                     tr(
@@ -2275,8 +2273,8 @@ fn build_report(
                     )
                 } else {
                     tr(
-                        "此为路由器或运营商 NAT 策略限制，本地软件无法修改。家庭宽带可在路由器开启 IPv6 或将光猫/路由器改为桥接模式；企业或校园网通常无法调整策略，双方网络都支持 IPv6 时可尝试 IPv6 直连，否则建议使用虚拟局域网（Tailscale/EasyTier）或自建中转。",
-                        "Controlled by your router/ISP NAT — local tweaks cannot change it. On home broadband, enable IPv6 or modem/router bridge mode; on corporate/campus networks, try IPv6 when both ends support it, or use Tailscale/EasyTier or a private relay.",
+                        "此为路由器或运营商 NAT 策略限制，本地软件无法修改。家庭宽带可在路由器开启 IPv6 或将光猫/路由器改为桥接模式；企业或校园网通常无法调整策略，双方网络都支持 IPv6 时可尝试 IPv6 直连，否则建议使用独立虚拟局域网（如 Tailscale）或自建中转（内置 EasyTier 插件仅支持直连打洞，不经公共节点中转）。",
+                        "Controlled by your router/ISP NAT — local tweaks cannot change it. On home broadband, enable IPv6 or modem/router bridge mode; on corporate/campus networks, try IPv6 when both ends support it, or use a standalone VPN (e.g. Tailscale) or a private relay (built-in EasyTier is direct P2P only and does not relay over public peers).",
                     )
                 };
                 let cgnat_tag = if cgnat_detected {

@@ -939,11 +939,16 @@ impl App {
                     status_text,
                     96.0,
                 ),
-                InstallPhase::Installed => (
-                    Some(easytier_status_badge(status_text, true, &c)),
-                    if status_text.is_empty() { intro } else { status_text },
-                    140.0,
-                ),
+                InstallPhase::Installed => {
+                    let discovery_only = rc_net::RoomRuntimeStatus::parse_zh(status_text)
+                        .is_some_and(|status| status.members > 0 && !status.has_direct());
+                    let badge = if discovery_only {
+                        Some((tr("仅发现", "Discovery only"), c.amber_tint, c.amber_text))
+                    } else {
+                        Some(easytier_status_badge(status_text, true, &c))
+                    };
+                    (badge, if status_text.is_empty() { intro } else { status_text }, 140.0)
+                }
             };
 
             let mut item = Item::new(Lead::Icon(ic::GLOBE), "EasyTier")
@@ -1012,8 +1017,8 @@ impl App {
                 let (hide, clicked_repo) = set_band_with_link(
                     ui,
                     tr(
-                        "安装后支持：\n· 通过相同房间名和密码自动发现并互联跨网设备\n· 优先直连打洞，不通时经由公共或自建节点转发",
-                        "Enables:\n· Automatic cross-network discovery and mesh connectivity via shared room credentials\n· Direct hole-punching first, with public or self-hosted peer fallback",
+                        "安装后支持：\n· 通过相同房间名和密码自动发现跨网设备并尝试直连打洞\n· 公共节点仅负责发现，不转发桌面音视频；无法直连时请配置自建中转",
+                        "Enables:\n· Automatic cross-network peer discovery and direct P2P hole-punching via shared room credentials\n· Public peers only handle discovery and do not relay desktop video/audio; add a self-hosted relay when direct paths fail",
                     ),
                     c.text2,
                     tr("如无需要，可不安装", "Optional if you don't need it"),

@@ -4,6 +4,7 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use iroh::EndpointId;
 pub(crate) use rc_net::easytier_room::PUBLIC_PEERS;
 use rc_net::easytier_room::{RoomSpec, encode_code, parse_peer, parse_peers};
+use rc_net::RoomRuntimeStatus;
 #[cfg(test)]
 use rc_net::easytier_room::{decode_code, is_valid_peer_url};
 use rc_net::select::EasyTierTransport;
@@ -1064,6 +1065,7 @@ struct Session {
     child: Child,
     input: tokio::process::ChildStdin,
     output: BufReader<tokio::process::ChildStdout>,
+    stderr: Arc<Mutex<String>>,
     seq: u64,
 }
 impl Session {
@@ -1079,18 +1081,48 @@ impl Session {
             .env_remove("all_proxy")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .kill_on_drop(true);
         let (mut child, job) = spawn_guarded(cmd)?;
+        let stderr = Arc::new(Mutex::new(String::new()));
+        let stderr_log = stderr.clone();
+        let mut stderr_reader = BufReader::new(child.stderr.take().context("插件未提供 stderr")?);
+        tokio::spawn(async move {
+            let mut line = String::new();
+            loop {
+                line.clear();
+                let read = match stderr_reader.read_line(&mut line).await {
+                    Ok(read) => read,
+                    Err(_) => break,
+                };
+                if read == 0 {
+                    break;
+                }
+                let mut log = stderr_log.lock().unwrap();
+                log.push_str(&line);
+                if log.len() > 8192 {
+                    let excess = log.len() - 8192;
+                    let boundary = log
+                        .char_indices()
+                        .find_map(|(index, _)| (index >= excess).then_some(index))
+                        .unwrap_or(0);
+                    log.drain(..boundary);
+                }
+            }
+        });
         Ok((
             Self {
                 input: child.stdin.take().unwrap(),
                 output: BufReader::new(child.stdout.take().unwrap()),
                 child,
+                stderr,
                 seq: 0,
             },
             job,
         ))
+    }
+    fn stderr_tail(&self) -> String {
+        self.stderr.lock().unwrap().trim().to_owned()
     }
     async fn call(&mut self, mut req: Value) -> Result<Value> {
         self.seq += 1;
@@ -1492,9 +1524,13 @@ async fn run(
     }
     let config = room.plugin_config(me, port);
     room.wipe();
+    let started = session.call(json!({"cmd":"start","config":config})).await?;
+    let stderr = session.stderr_tail();
     ensure!(
-        session.call(json!({"cmd":"start","config":config})).await?["ok"] == true,
-        "插件拒绝启动"
+        started["ok"] == true,
+        "插件拒绝启动：{}{}",
+        started["error"].as_str().unwrap_or("未知错误"),
+        if stderr.is_empty() { String::new() } else { format!("；stderr: {stderr}") }
     );
     let mut tick = tokio::time::interval(Duration::from_secs(2));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1504,12 +1540,12 @@ async fn run(
                 let r=session.call(json!({"cmd":"status"})).await?;
                 ensure!(r["ok"]==true && r["status"]["running"]==true, "插件未运行");
                 let peers=r["status"]["peers"].as_array().context("插件状态无效")?;
-                let direct=peers.iter().filter(|p|p["direct"].as_bool()==Some(true)).count();
                 let next = room_snapshot(me, peers);
+                let runtime = RoomRuntimeStatus::from_members(next.values().map(|member| member.direct));
                 let need_forward: Vec<_> = next.iter().filter(|(_, m)| m.direct && m.port.is_none()).map(|(&id, _)| id).collect();
                 {
                     let mut s=shared.lock().unwrap(); if s.generation!=epoch {break;}
-                    s.status=format!("运行中 · {} 个节点，其中 {direct} 个直连", peers.len());
+                    s.status=runtime.display_zh();
                     peers_tx.send_if_modified(|current| {
                         if *current == next { return false; }
                         *current = next;

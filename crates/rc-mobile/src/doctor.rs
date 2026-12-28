@@ -7,6 +7,7 @@
 use std::{net::Ipv4Addr, time::Instant};
 
 use iroh::{RelayUrl, unstable_net_report::NetReport as IrohNetReport};
+use rc_net::easytier_room::public_peer_domains;
 use rc_node::doctor::{
     self as probes, DnsAnomaly, OwnRelayProbe, PublicRelaySummary, RelayDiagnoseConfig,
     is_cgnat_v4,
@@ -200,6 +201,7 @@ fn build_report(
         _ => None,
     };
     let mut checks = Vec::new();
+    let easytier_domains = public_peer_domains().collect::<Vec<_>>().join(", ");
     let transport_label = match env.transport.as_str() {
         "wifi" => "Wi-Fi",
         "cellular" => tr(en, "蜂窝数据", "Cellular"),
@@ -254,11 +256,11 @@ fn build_report(
             detail: if platform.ios_advice(&env.platform) {
                 if en {
                     format!(
-                        "Proxy Fake-IP detected ({host} -> {ip}); VPN may intercept UDP and break hole-punching. Add relay.n0.iroh.link, easytier.cn (and any self-hosted relay host) to DIRECT / Fake-IP skip rules in your proxy app."
+                        "Proxy Fake-IP detected ({host} -> {ip}); VPN may intercept UDP and break hole-punching. Add relay.n0.iroh.link, {easytier_domains} (and any self-hosted relay host) to DIRECT / Fake-IP skip rules in your proxy app."
                     )
                 } else {
                     format!(
-                        "检测到代理 Fake-IP（{host} → {ip}），VPN 可能接管 UDP 导致打洞失败；请在 Shadowrocket / Surge / Stash 等代理 App 中将 relay.n0.iroh.link、easytier.cn（及自建中转域名）加入直连 / Fake-IP 跳过列表，或切到规则模式"
+                        "检测到代理 Fake-IP（{host} → {ip}），VPN 可能接管 UDP 导致打洞失败；请在 Shadowrocket / Surge / Stash 等代理 App 中将 relay.n0.iroh.link、{easytier_domains}（及自建中转域名）加入直连 / Fake-IP 跳过列表，或切到规则模式"
                     )
                 }
             } else if en {
@@ -299,11 +301,11 @@ fn build_report(
                 format!("{transport_label} · VPN 已开启")
             },
             detail: if platform.ios_advice(&env.platform) {
-                tr(
-                    en,
-                    "检测到系统 VPN 正在运行，可能接管 UDP 流量或增加延迟；请在代理 App 中切换为规则模式，并将 relay.n0.iroh.link（及自建中转域名）设为 DIRECT，或临时关闭 VPN",
-                    "System VPN is active and may intercept UDP or add latency. Switch your proxy app to Rule mode and set relay.n0.iroh.link (and any self-hosted relay host) to DIRECT, or pause the VPN.",
-                )
+                if en {
+                    format!("System VPN is active and may intercept UDP or add latency. Switch your proxy app to Rule mode and set relay.n0.iroh.link, {easytier_domains} (and any self-hosted relay host) to DIRECT, or pause the VPN.")
+                } else {
+                    format!("检测到系统 VPN 正在运行，可能接管 UDP 流量或增加延迟；请在代理 App 中切换为规则模式，并将 relay.n0.iroh.link、{easytier_domains}（及自建中转域名）设为 DIRECT，或临时关闭 VPN")
+                }
                 .into()
             } else {
                 tr(

@@ -973,7 +973,14 @@ final class AppModel: ObservableObject {
     }
 
     func saveEasyTierRoom(_ room: EasyTierRoom, enable: Bool? = nil) -> Feedback {
-        guard let cleaned = try? bridge.rooms.normalize(room) else {
+        let cleaned: EasyTierRoom
+        do {
+            cleaned = try bridge.rooms.normalize(room)
+        } catch let error as EasyTierRoomRPC.Failure where error.field == "secure_mode" {
+            return Feedback(ok: false, message: tr("固定节点公钥前请先开启安全模式", "Enable Secure mode before pinning peer public keys."))
+        } catch let error as EasyTierRoomRPC.Failure where error.field == "peers.public_key" {
+            return Feedback(ok: false, message: tr("公钥无效，或同一地址存在不同的公钥", "Invalid public key or conflicting key for the same peer."))
+        } catch {
             return Feedback(ok: false, message: tr("请检查房间名称、密码和节点", "Check the room name, password, and nodes."))
         }
         return persistEasyTierRoom(cleaned, enable: enable)

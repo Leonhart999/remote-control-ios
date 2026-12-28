@@ -46,6 +46,87 @@ pub const PUBLIC_PEERS: &[PublicPeer] = &[
     },
 ];
 
+/// The host names used by the built-in EasyTier bootstrap peers.
+///
+/// Keeping this derived from `PUBLIC_PEERS` prevents the UI and network
+/// diagnostics from drifting when a public peer is added or replaced.
+pub fn public_peer_domains() -> impl Iterator<Item = &'static str> {
+    PUBLIC_PEERS.iter().filter_map(|peer| {
+        let authority = peer.uri.split_once("://")?.1;
+        let authority = authority.split(['/', '?']).next()?;
+        Some(authority.rsplit_once(':').map_or(authority, |(host, _)| host))
+    })
+}
+
+/// A filtered EasyTier room roster as seen by Remote Control.
+///
+/// `members` and `direct` count only valid, non-self `rc-*` members. The
+/// caller is responsible for filtering the plugin roster before passing its
+/// direct-path flags here.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoomRuntimeStatus {
+    pub members: usize,
+    pub direct: usize,
+}
+
+impl RoomRuntimeStatus {
+    pub fn from_members<I>(members: I) -> Self
+    where
+        I: IntoIterator<Item = bool>,
+    {
+        let mut status = Self::default();
+        for direct in members {
+            status.members += 1;
+            status.direct += usize::from(direct);
+        }
+        status
+    }
+
+    pub fn indirect(self) -> usize {
+        self.members.saturating_sub(self.direct)
+    }
+
+    pub fn has_direct(self) -> bool {
+        self.direct != 0
+    }
+
+    pub fn summary_zh(self) -> String {
+        format!("运行中 · {} 个节点，其中 {} 个直连", self.members, self.direct)
+    }
+
+    pub fn summary_en(self) -> String {
+        format!("Running · {} peers, {} direct", self.members, self.direct)
+    }
+
+    pub fn display_zh(self) -> String {
+        let summary = self.summary_zh();
+        if self.members != 0 && !self.has_direct() {
+            format!("{summary} · 仅发现，无法传输画面")
+        } else {
+            summary
+        }
+    }
+
+    pub fn display_en(self) -> String {
+        let summary = self.summary_en();
+        if self.members != 0 && !self.has_direct() {
+            format!("{summary} · discovery only, video cannot be transmitted")
+        } else {
+            summary
+        }
+    }
+
+    /// Parse the Chinese status emitted by the desktop plugin, including the
+    /// discovery-only suffix used when no direct member is available.
+    pub fn parse_zh(status: &str) -> Option<Self> {
+        let body = status.strip_prefix("运行中 · ")?;
+        let (members, rest) = body.split_once(" 个节点，其中 ")?;
+        let members = members.parse().ok()?;
+        let (direct, _) = rest.split_once(" 个直连")?;
+        Some(Self { members, direct: direct.parse().ok()? })
+    }
+}
+
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum RoomError {
     #[error("invalid EasyTier peer URI")]
@@ -335,6 +416,28 @@ mod tests {
     }
 
     #[test]
+    fn public_peer_domains_and_runtime_status_are_derived_from_shared_data() {
+        assert_eq!(
+            public_peer_domains().collect::<Vec<_>>(),
+            [
+                "ros.scpsl.com.cn",
+                "boi.de5.net",
+                "easytier.weiai.org.cn",
+                "225284.xyz",
+            ]
+        );
+        let status = RoomRuntimeStatus::from_members([false, true, true]);
+        assert_eq!(status, RoomRuntimeStatus { members: 3, direct: 2 });
+        assert_eq!(status.indirect(), 1);
+        assert!(status.has_direct());
+        assert_eq!(status.summary_zh(), "运行中 · 3 个节点，其中 2 个直连");
+        assert_eq!(status.summary_en(), "Running · 3 peers, 2 direct");
+        assert!(RoomRuntimeStatus { members: 1, direct: 0 }
+            .display_zh()
+            .contains("仅发现"));
+    }
+
+    #[test]
     fn schemes_ports_hosts_and_ipv6_are_validated_before_normalization() {
         for scheme in ["tcp", "udp", "ws", "wss", "wg", "quic"] {
             let uri = format!("{scheme}://Example.COM:0123");
@@ -505,4 +608,5 @@ mod tests {
         spec.peers[0].uri.push_str("#pubkey=injected");
         assert!(matches!(spec.normalized(), Err(RoomError::InvalidPeer)));
     }
+
 }

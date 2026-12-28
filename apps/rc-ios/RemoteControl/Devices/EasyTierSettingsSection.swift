@@ -150,8 +150,8 @@ struct EasyTierSettingsSection: View {
             Text(model.tr("EasyTier 组网（内置）", "EasyTier Mesh (Built-in)"))
         } footer: {
             Text(model.tr(
-                "已内置 EasyTier 核心，无需下载插件。填好与电脑端相同的房间名称和密码，或扫描电脑端 EasyTier 房间二维码（rcet1:…）即可组网直连；关闭时不影响正常中转与直连。",
-                "EasyTier is built in — no plugin download needed. Enter the same room name and password as your computer, or scan its rcet1:… room QR code. Turning it off leaves normal routes unaffected."
+                "已内置 EasyTier 核心，无需下载插件。填好与电脑端相同的房间名称和密码，或扫描电脑端 EasyTier 房间二维码（rcet1:…）即可组网直连。公共节点只用于发现设备，画面仍需直连或自建中转；关闭时不影响正常中转与直连。",
+                "EasyTier is built in — no plugin download needed. Enter the same room name and password as your computer, or scan its rcet1:… room QR code to establish a direct mesh link. Public peers only discover devices, so video still needs a direct path or a self-hosted relay. Turning it off leaves normal routes unaffected."
             ))
         }
         .onAppear {
@@ -285,6 +285,8 @@ struct EasyTierNodesSheet: View {
         do {
             peers = try model.bridge.rooms.parsePeers(peers.map(\.line) + [line])
             errorText = nil
+        } catch let error as EasyTierRoomRPC.Failure where error.field == "secure_mode" {
+            errorText = model.tr("固定节点公钥前请先开启安全模式", "Enable Secure mode before pinning peer public keys.")
         } catch let error as EasyTierRoomRPC.Failure where error.field == "peers.public_key" {
             errorText = model.tr("公钥无效，或该节点已有不同的公钥", "Invalid public key or conflicting key for this node.")
         } catch {

@@ -96,6 +96,8 @@
 > - **Easiest fix (all 6 platforms)**: Desktop and Android install via **Plugins → EasyTier**; iOS and HarmonyOS NEXT are pre-bundled. Enter the **same room name and password** (or scan the room QR) to connect (`tcp` / `udp` / `ws` / `wss` / `wg` / `quic`).
 > - **Lowest latency / dedicated bandwidth**: Deploy your own `rc-relay` ([Section 5](#5-deploy-a-private-relay-required-when-p2p-fails)), also ideal for Linux headless servers.
 
+> EasyTier public peers only discover devices. When the plugin reports discovered peers but `0 direct`, it cannot carry desktop video or audio, and a session may close with `no direct path (code 8)`. Use the same room name, password, and valid peer addresses on both ends, check proxy TUN / Fake-IP rules, or configure a self-hosted `rc-relay`.
+
 - **Weak-network & cross-border optimization**: QUIC + BBRv3 prioritizing control and audio with dynamic FEC.
 - **UDP fast path & multi-relay failover**: `rc-relay` prefers `7843/UDP` (auto TCP fallback) with multi-relay auto-selection and failover; desktop nodes prefer `47820/UDP` for stable LAN/VPN reconnects.
 - **Network Diagnostics**: **Settings → Network Diagnostics** or `remote-control doctor` checks IPv6, firewall, and relay reachability in one click.
