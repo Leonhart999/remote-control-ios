@@ -942,8 +942,10 @@ fun FullscreenScreen(
     LaunchedEffect(ringDeadline) {
         longPressProgress.snapTo(0f)
         if (ringDeadline != 0L) {
-            val length = if (state.touchMode == TouchMode.Direct) 300L else MobileUiTokens.Gesture.touchpadLongPressMs
-            delay((ringDeadline - length + 100L - android.os.SystemClock.uptimeMillis()).coerceAtLeast(0L))
+            val isDirect = state.touchMode == TouchMode.Direct
+            val length = if (isDirect) 300L else MobileUiTokens.Gesture.touchpadLongPressMs
+            val ringLead = if (isDirect) 100L else 250L
+            delay((ringDeadline - length + ringLead - android.os.SystemClock.uptimeMillis()).coerceAtLeast(0L))
             longPressProgress.animateTo(1f, tween((ringDeadline - android.os.SystemClock.uptimeMillis()).coerceAtLeast(0L).toInt(),
                 easing = LinearEasing))
         }

@@ -136,7 +136,7 @@ internal class LiveInputSurface(
         val raw = r.getJSONObject("snapshot")
         frame(floats, raw, VirtualKbmCoreCodec.parseSurfaceSnapshot(raw), longs[0].toInt())
         if (longs[1] != 0L) view.postOnAnimation(wake)
-        if (longs[2] != 0L) handler.postAtTime(wake, longs[2])
+        if (longs[2] != 0L) handler.postAtTime(wake, SystemClock.uptimeMillis() + (longs[2] - nowMs).coerceAtLeast(1L))
     }
 
     fun brake() {

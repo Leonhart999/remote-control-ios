@@ -218,9 +218,9 @@ fn trackpad_single_tap_delays_original_cursor_and_cancel_discards_it() {
     h.frame(0, &[a], &[]);
     h.frame(10, &[], &[a]);
     h.v.cursor = pt(0.1, 0.1);
-    h.tick(189);
+    h.tick(199);
     assert!(h.a.is_empty());
-    h.tick(190);
+    h.tick(200);
     h.assert_click(Click::ConfirmedTap, original);
     h.frame(230, &[a], &[]);
     h.frame(240, &[], &[a]);
@@ -231,14 +231,14 @@ fn trackpad_single_tap_delays_original_cursor_and_cancel_discards_it() {
 #[test]
 fn second_down_at_boundary_drag_and_double_click_are_mutually_exclusive() {
     let a = finger(1, 80., 80.);
-    for (dx, dt, click) in [(6., 260, true), (6.01, 260, false), (0., 261, false)] {
+    for (dx, dt, click) in [(4., 260, true), (4.01, 260, false), (0., 261, false)] {
         let mut h = Surface::new(Mode::Trackpad);
         let at = h.v.cursor;
         h.frame(0, &[a], &[]);
         h.frame(10, &[], &[a]);
-        h.frame(190, &[a], &[]);
+        h.frame(200, &[a], &[]);
         assert_eq!(h.a, [Action::LeftDown(at)]);
-        h.frame(190 + dt, &[], &[finger(1, 80. + dx, 80.)]);
+        h.frame(200 + dt, &[], &[finger(1, 80. + dx, 80.)]);
         assert_eq!(
             h.a,
             if click {
@@ -266,28 +266,68 @@ fn second_down_at_boundary_drag_and_double_click_are_mutually_exclusive() {
     assert!(h.a.is_empty());
 }
 #[test]
-fn trackpad_long_stationary_rest_over_260ms_does_not_click_or_right_click() {
+fn pad_long_hold_is_right_click_but_motion_starts_drag() {
     let a = finger(1, 100., 100.);
-    for duration in [260, 261, 380, 900] {
-        let mut h = Surface::new(Mode::Trackpad);
-        h.frame(0, &[a], &[]);
-        assert_eq!(h.g.pending_hold(), None);
-        assert_eq!(h.g.next_deadline(), None);
-        h.tick(duration);
-        assert!(h.a.is_empty());
-        h.frame(duration, &[], &[a]);
-        assert!(h.a.is_empty());
-        h.tick(duration + 180);
-        if duration == 260 { h.assert_click(Click::ConfirmedTap, h.v.cursor); }
-        else { assert!(h.a.is_empty()); }
-    }
+    // Quick tap with 5dp finger roll (< 8dp native slop, <= 120ms) still registers as tap and arms drag.
     let mut h = Surface::new(Mode::Trackpad);
     h.frame(0, &[a], &[]);
-    h.frame(890, &[finger(1, 116., 100.)], &[]);
-    assert!(matches!(h.a[..], [Action::Cursor(_)]));
-    assert!(h.v.cursor.x > 0.5);
-    h.frame(910, &[], &[a]);
+    assert_eq!(h.g.pending_hold(), Some((a.pos, 500)));
+    assert_eq!(h.g.next_deadline(), Some(500));
+    h.frame(40, &[finger(1, 105., 100.)], &[]);
     assert!(h.a.is_empty());
+    h.frame(60, &[], &[finger(1, 105., 100.)]);
+    h.tick(250);
+    h.assert_click(Click::ConfirmedTap, h.v.cursor);
+
+    // Aborted hold (221..499ms) cancels cleanly without misfiring a left click.
+    let mut h = Surface::new(Mode::Trackpad);
+    h.frame(0, &[a], &[]);
+    h.tick(300);
+    assert!(h.a.is_empty());
+    h.frame(300, &[], &[a]);
+    h.tick(500);
+    assert!(h.a.is_empty());
+
+    // Micro-aiming after 120ms breaks out at 3.5dp and cancels pending hold.
+    let mut h = Surface::new(Mode::Trackpad);
+    h.frame(0, &[a], &[]);
+    h.frame(130, &[finger(1, 104., 100.)], &[]);
+    assert!(matches!(h.a[..], [Action::Cursor(_)]));
+    assert_eq!(h.g.pending_hold(), None);
+
+    // Holding 500ms then lifting emits right click at cursor.
+    let mut h = Surface::new(Mode::Trackpad);
+    h.frame(0, &[a], &[]);
+    h.tick(500);
+    assert_eq!(h.a, [Action::Hold(Some(a.pos))]);
+    h.frame(510, &[], &[a]);
+    assert_eq!(
+        h.a,
+        [
+            Action::Hold(None),
+            Action::Click {
+                kind: Click::LongPressRight,
+                at: h.v.cursor,
+            }
+        ]
+    );
+
+    // Holding 500ms then moving transitions to left-button drag (unified with Direct mode) + DragLock.
+    let mut h = Surface::new(Mode::Trackpad);
+    let at = h.v.cursor;
+    h.frame(0, &[a], &[]);
+    h.tick(500);
+    assert_eq!(h.a, [Action::Hold(Some(a.pos))]);
+    h.frame(510, &[finger(1, 104., 100.)], &[]);
+    assert!(matches!(
+        h.a[..],
+        [Action::Hold(None), Action::LeftDown(p), Action::Cursor(_)] if p == at
+    ));
+    assert!(h.v.cursor.x > 0.5);
+    h.frame(530, &[], &[a]);
+    assert!(h.a.is_empty()); // entered DragLock
+    h.tick(880);
+    assert_eq!(h.a, [Action::LeftUp]);
 }
 #[test]
 fn trackpad_movement_is_linear_across_distances_hover_and_zoom() {
@@ -874,7 +914,11 @@ fn trackpad_drag_lock_resumes_within_350ms_and_releases_on_timeout_tap_brake_can
         }
         assert_eq!(h.a, [Action::LeftUp], "{end}");
         h.tick(900);
-        assert!(h.a.is_empty(), "{end}");
+        if end == "late" {
+            assert_eq!(h.a, [Action::Hold(Some(a.pos))], "{end}");
+        } else {
+            assert!(h.a.is_empty(), "{end}");
+        }
         if end == "pen" {
             h.pen(Pen { id: 2, phase: PenPhase::Up, at: ZERO, pressure: 0., tilt_x: 0, tilt_y: 0, flags: 0 });
             assert!(matches!(h.a[..], [Action::Pen(_)]));

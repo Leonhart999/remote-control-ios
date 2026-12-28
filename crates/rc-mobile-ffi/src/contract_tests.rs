@@ -905,31 +905,23 @@ mod pointer_order {
 
     #[test]
     fn long_press_pulses_only_on_arm_but_right_clicks_on_lift() {
-        let c = Case::new("direct");
-        let arm = 300;
-        let tick = |ms| c.route(|s, send| s.tick(ms, send), || {}).unwrap().haptics_cue;
-        c.touch(Down, &[(32768,32768)], 0);
-        let snapshot = || c.route(|s, _| Ok(s.snapshot()), || {}).unwrap();
-        assert_eq!(snapshot()["pending_hold"][1], arm);
-        assert_eq!(tick(arm - 1), 0);
-        assert_eq!(tick(arm), 2);
-        assert_eq!(snapshot()["hold_cue"], true);
-        assert!(snapshot()["pending_hold"].is_null());
-        assert!(c.trace.borrow().is_empty());
-        c.touch(Up, &[(32768,32768)], arm + 1);
-        assert_eq!(tick(arm + 1), 0);
-        assert_eq!(snapshot()["hold_cue"], false);
-        assert_eq!(*c.trace.borrow(), [Edge::Retire, Edge::Key(0x1d,true), Edge::Move,
-            Edge::Button(1,true), Edge::Button(1,false), Edge::RightClick]);
-
-        let c = Case::new("trackpad");
-        c.touch(Down, &[(32768,32768)], 0);
-        assert!(c.route(|s, _| Ok(s.snapshot()), || {}).unwrap()["pending_hold"].is_null());
-        let rest = c.route(|s, send| s.tick(380, send), || {}).unwrap();
-        assert_eq!((rest.haptics_cue, rest.next_deadline_ms), (0, 0));
-        c.touch(Up, &[(32768,32768)], 381);
-        c.route(|s, send| s.tick(561, send), || {}).unwrap();
-        assert!(c.trace.borrow().is_empty());
+        for (mode, arm) in [("direct", 300), ("trackpad", 500)] {
+            let c = Case::new(mode);
+            let tick = |ms| c.route(|s, send| s.tick(ms, send), || {}).unwrap().haptics_cue;
+            c.touch(Down, &[(32768,32768)], 0);
+            let snapshot = || c.route(|s, _| Ok(s.snapshot()), || {}).unwrap();
+            assert_eq!(snapshot()["pending_hold"][1], arm);
+            assert_eq!(tick(arm - 1), 0);
+            assert_eq!(tick(arm), 2);
+            assert_eq!(snapshot()["hold_cue"], true);
+            assert!(snapshot()["pending_hold"].is_null());
+            assert!(c.trace.borrow().is_empty());
+            c.touch(Up, &[(32768,32768)], arm + 1);
+            assert_eq!(tick(arm + 1), 0);
+            assert_eq!(snapshot()["hold_cue"], false);
+            assert_eq!(*c.trace.borrow(), [Edge::Retire, Edge::Key(0x1d,true), Edge::Move,
+                Edge::Button(1,true), Edge::Button(1,false), Edge::RightClick]);
+        }
     }
 
     #[test]

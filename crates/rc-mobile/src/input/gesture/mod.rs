@@ -127,6 +127,14 @@ struct Tap {
 }
 
 const DRAG_LOCK_MS: u64 = 350;
+const TRACKPAD_TAP_WINDOW_MS: u64 = 190;
+const TRACKPAD_TAP_MAX_MS: u64 = 220;
+const TRACKPAD_HOLD_MS: u64 = 500;
+const TRACKPAD_QUICK_TAP_MS: u64 = 120;
+const TRACKPAD_MICRO_SLOP_DP: f32 = 3.5;
+const TRACKPAD_REPEAT_RADIUS_DP: f32 = 36.;
+const TRACKPAD_DRAG_START_DP: f32 = 4.;
+const TRACKPAD_RESUME_START_DP: f32 = 2.;
 
 /// One interpreter per input surface. Cancel it before switching mode or detaching that surface.
 #[derive(Debug)]
@@ -166,12 +174,24 @@ impl Gesture {
     pub fn set_trackpad_sensitivity(&mut self, scale: f32) {
         self.cursor_scale = scale;
     }
+    fn hold_delay(&self) -> u64 {
+        if self.mode == Mode::Direct { 300 } else { TRACKPAD_HOLD_MS }
+    }
+    fn move_slop(&self, repeated: bool, held_ms: u64) -> f32 {
+        if self.mode == Mode::Direct {
+            if repeated { self.slop * 1.75 } else { self.slop }
+        } else if held_ms < TRACKPAD_QUICK_TAP_MS {
+            self.slop
+        } else {
+            self.slop.min(TRACKPAD_MICRO_SLOP_DP)
+        }
+    }
     pub fn next_deadline(&self) -> Option<u64> {
         match &self.active {
-            Active::Single(s) if self.mode == Mode::Direct && s.stage == Stage::Pending && s.remote && !s.brake =>
-                Some(s.ms.saturating_add(300)),
+            Active::Single(s) if s.stage == Stage::Pending && s.remote && !s.brake =>
+                Some(s.ms.saturating_add(self.hold_delay())),
             Active::DragLock { until } => Some(*until),
-            _ if self.mode == Mode::Trackpad => self.tap.map(|t| t.ms.saturating_add(180)),
+            _ if self.mode == Mode::Trackpad => self.tap.map(|t| t.ms.saturating_add(TRACKPAD_TAP_WINDOW_MS)),
             _ => None,
         }
     }
@@ -179,7 +199,7 @@ impl Gesture {
     /// Presentation anchor and absolute arm time, owned by the same pending gesture as tick().
     pub fn pending_hold(&self) -> Option<(Point, u64)> {
         match &self.active {
-            Active::Single(s) if self.mode == Mode::Direct && s.stage == Stage::Pending && s.remote && !s.brake =>
+            Active::Single(s) if s.stage == Stage::Pending && s.remote && !s.brake =>
                 Some((s.first.pos, self.next_deadline()?)),
             _ => None,
         }
@@ -229,14 +249,14 @@ impl Gesture {
         if brake || !remote {
             self.tap = None;
         }
-        let window = if self.mode == Mode::Trackpad {
-            180
+        let (window, radius) = if self.mode == Mode::Trackpad {
+            (TRACKPAD_TAP_WINDOW_MS, TRACKPAD_REPEAT_RADIUS_DP)
         } else {
-            400
+            (400, 44.)
         };
         let repeat = self
             .tap
-            .filter(|t| solo && ms - t.ms <= window && (first.pos - t.screen).len() <= 44.);
+            .filter(|t| solo && ms - t.ms <= window && (first.pos - t.screen).len() <= radius);
         let target = if self.mode == Mode::Direct {
             repeat.map_or(first.pos, |t| t.screen)
         } else {
@@ -268,7 +288,7 @@ impl Gesture {
         }
     }
     fn hold(&self, s: &mut Single, ms: u64, emit: &mut Emit<'_>) {
-        if self.mode == Mode::Direct && s.stage == Stage::Pending && s.remote && !s.brake && ms - s.ms >= 300 {
+        if s.stage == Stage::Pending && s.remote && !s.brake && ms - s.ms >= self.hold_delay() {
             s.stage = Stage::Held;
             emit(Action::Hold(Some(s.first.pos)));
         }
@@ -279,23 +299,27 @@ impl Gesture {
         s.travel = s.travel.max(travel);
         let delta = p - s.prev;
         let direct = self.mode == Mode::Direct;
-        let slop = if direct && s.repeated {
-            self.slop * 1.75
-        } else {
-            self.slop
-        };
+        let slop = self.move_slop(s.repeated, ms.saturating_sub(s.ms));
         if direct && matches!(s.stage, Stage::Pending | Stage::Moving) && delta != Point::default()
         {
             s.velocity = self.motion.sample(ms, p);
             s.last_motion = ms;
         }
         match s.stage {
-            Stage::Held if travel >= 10. => {
+            Stage::Held if direct && travel >= 10. => {
                 s.stage = Stage::Drag;
                 emit(Action::Hold(None));
                 emit(Action::LeftDown(v.norm(s.first.pos)));
                 emit(Action::Cursor(v.norm(p)));
                 self.clock = ms;
+            }
+            Stage::Held if !direct && travel > self.slop.min(TRACKPAD_MICRO_SLOP_DP) => {
+                s.stage = Stage::Drag;
+                emit(Action::Hold(None));
+                emit(Action::LeftDown(v.cursor));
+                if d != Point::default() {
+                    v.move_trackpad(d, self.cursor_scale, emit);
+                }
             }
             Stage::Pending if travel > slop => {
                 s.stage = Stage::Moving;
@@ -305,10 +329,16 @@ impl Gesture {
                     v.move_trackpad(delta, self.cursor_scale, emit);
                 }
             }
-            Stage::DoubleDown | Stage::ResumeDown if travel > 6. => {
+            Stage::DoubleDown if travel > TRACKPAD_DRAG_START_DP => {
                 s.stage = Stage::Drag;
-                if delta != Point::default() {
-                    v.move_trackpad(delta, self.cursor_scale, emit);
+                if d != Point::default() {
+                    v.move_trackpad(d, self.cursor_scale, emit);
+                }
+            }
+            Stage::ResumeDown if travel > TRACKPAD_RESUME_START_DP => {
+                s.stage = Stage::Drag;
+                if d != Point::default() {
+                    v.move_trackpad(d, self.cursor_scale, emit);
                 }
             }
             Stage::Moving | Stage::Drag if delta != Point::default() => {
@@ -327,13 +357,18 @@ impl Gesture {
     }
     fn finish(&mut self, s: Single, ms: u64, v: View, emit: &mut Emit<'_>) -> Active {
         let direct = self.mode == Mode::Direct;
-        let slop = if direct && s.repeated {
+        let tap_slop = if direct && s.repeated {
             self.slop * 1.75
         } else {
             self.slop
         };
         match s.stage {
-            Stage::Pending if s.remote && !s.brake && s.travel <= slop && (direct || ms - s.ms <= 260) => {
+            Stage::Pending
+                if s.remote
+                    && !s.brake
+                    && s.travel <= tap_slop
+                    && (direct || ms.saturating_sub(s.ms) <= TRACKPAD_TAP_MAX_MS) =>
+            {
                 let target = if direct { v.norm(s.target) } else { v.cursor };
                 self.tap = Some(Tap {
                     ms,
@@ -349,16 +384,16 @@ impl Gesture {
             }
             Stage::Held => {
                 emit(Action::Hold(None));
-                if s.travel < 10. {
+                if (direct && s.travel < 10.) || (!direct && s.travel <= self.slop) {
                     emit(Action::Click {
                         kind: Click::LongPressRight,
-                        at: v.norm(s.first.pos),
+                        at: if direct { v.norm(s.first.pos) } else { v.cursor },
                     });
                 }
             }
             Stage::DoubleDown => {
                 emit(Action::LeftUp);
-                if ms - s.ms <= 260 && s.travel <= 6. {
+                if ms - s.ms <= 260 && s.travel <= TRACKPAD_DRAG_START_DP {
                     emit(Action::Click {
                         kind: Click::Left,
                         at: v.cursor,
@@ -475,7 +510,7 @@ impl Gesture {
     }
     /// Advance using the same monotonic clock as touch. Dispatch hardware input first at a tied timestamp.
     pub fn tick(&mut self, ms: u64, v: View, emit: &mut dyn FnMut(Action)) {
-        if self.mode == Mode::Trackpad && self.tap.is_some_and(|t| ms - t.ms >= 180) {
+        if self.mode == Mode::Trackpad && self.tap.is_some_and(|t| ms - t.ms >= TRACKPAD_TAP_WINDOW_MS) {
             self.flush(emit);
         }
         if matches!(self.active, Active::DragLock { until } if ms >= until) {

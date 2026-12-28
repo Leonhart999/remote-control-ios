@@ -15,11 +15,11 @@ enum MobileUiTokens {
     static let dockDotSize = CGFloat(3.9)
     static let dockIconRadius = CGFloat(10.6)
     static let dockGlyphSize = CGFloat(22.6)
-    static let gestureTouchpadLongPressMs = 380
+    static let gestureTouchpadLongPressMs = 500
     static let gestureDirectLongPressMs = 300
     static let gestureDirectDoubleTapWindowMs = 400
     static let gestureDirectDoubleTapMaxDistDp = CGFloat(44)
-    static let gestureTrackpadDoubleTapWindowMs = 180
+    static let gestureTrackpadDoubleTapWindowMs = 190
     static let gestureTrackpadDoubleTapLiftMaxMs = 260
     static let gestureTwoFingerTapMaxMs = 270
     static let gestureThreeFingerTapMaxMs = 280

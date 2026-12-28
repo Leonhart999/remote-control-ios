@@ -18,11 +18,11 @@ object MobileUiTokens {
     val dockDotSize = 3.9.dp
     val dockIconRadius = 10.6.dp
     val dockGlyphSize = 22.6.dp
-    const val gestureTouchpadLongPressMs = 380L
+    const val gestureTouchpadLongPressMs = 500L
     const val gestureDirectLongPressMs = 300L
     const val gestureDirectDoubleTapWindowMs = 400L
     const val gestureDirectDoubleTapMaxDistDp = 44f
-    const val gestureTrackpadDoubleTapWindowMs = 180L
+    const val gestureTrackpadDoubleTapWindowMs = 190L
     const val gestureTrackpadDoubleTapLiftMaxMs = 260L
     const val gestureTwoFingerTapMaxMs = 270L
     const val gestureThreeFingerTapMaxMs = 280L
