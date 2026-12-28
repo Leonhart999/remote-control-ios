@@ -37,6 +37,8 @@ desktop = [
     "tokio/process",
     "dep:libpulse-binding",
     "dep:jpeg-encoder",
+    "dep:openh264",
+    "dep:openh264-sys2",
     "rc-node/doctor",
 ]
 
@@ -107,6 +109,10 @@ jpeg-encoder = { version = "0.6", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 gilrs = "0.11"
+# Build the last-resort H.264 encoder into the desktop binary. The raw
+# bitrate option updates a live stream without restarting the encoder.
+openh264 = { version = "0.9.10", optional = true }
+openh264-sys2 = { version = "0.9.10", optional = true }
 vigem-client = { version = "0.1", features = ["unstable_xtarget_notification"] }
 windows-service = "0.8"
 # `#[implement]` (the clipboard's file data object) names this crate.

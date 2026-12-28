@@ -23,6 +23,9 @@ use windows_core::{Ref, implement};
 
 use crate::mf::{self, Codec, pack};
 
+mod cpu;
+pub(crate) use cpu::UnsupportedFormat;
+
 pub struct Encoded {
     /// Annex B, with the parameter sets in front of key frames.
     pub data: Vec<u8>,
@@ -154,6 +157,7 @@ enum Backend {
     Mf(MfEncoder),
     Qsv(Box<crate::qsv::QsvEncoder>),
     SwMf(SwMfEncoder),
+    OpenH264(Box<cpu::CpuEncoder>),
 }
 
 pub struct Encoder {
@@ -462,15 +466,44 @@ impl Encoder {
         }
     }
 
-    /// Software H.264 encoder using Windows' built-in synchronous Media Foundation
-    /// H.264 MFT (no D3D11 device required; takes tightly-packed NV12 CPU bytes).
+    /// Windows Server can provide Media Foundation without an H.264 encoder.
+    /// Prefer a native synchronous MFT, then use the built-in CPU codec.
     pub fn new_software(width: u32, height: u32, fps: u32, bitrate: u32) -> Result<Encoder> {
         mf::init_thread()?;
-        let list = find_software_h264_encoders()?;
-        let act = list.first().context("no software H.264 encoder available")?;
-        let name = format!("{} (software)", mf::friendly_name(act));
+        let list = find_software_h264_encoders().unwrap_or_else(|e| {
+            crate::log!("software H.264 enumeration failed: {e:#}");
+            Vec::new()
+        });
+        Self::from_software_mfts(&list, width, height, fps, bitrate)
+    }
+
+    pub(crate) fn from_software_mfts(
+        list: &[IMFActivate], width: u32, height: u32, fps: u32, bitrate: u32,
+    ) -> Result<Encoder> {
+        let native = list.iter().find_map(|act| {
+            let name = mf::friendly_name(act);
+            match unsafe { act.ActivateObject::<IMFTransform>() } {
+                Ok(mft) => Some((mft, format!("{name} (software)"))),
+                Err(e) => {
+                    crate::log!("cannot activate software H.264 encoder {name}: {e}");
+                    None
+                }
+            }
+        });
+        let Some((mft, name)) = native else {
+            crate::log!("no active software H.264 MFT; using OpenH264");
+            return Ok(Encoder {
+                normalizer: BitstreamNormalizer::new(Codec::H264, &[]),
+                backend: Backend::OpenH264(Box::new(cpu::CpuEncoder::new(width, height, fps)?)),
+                name: "OpenH264 (software)".into(),
+                format: Codec::H264,
+                yuv444: false,
+                pending_444: false,
+                bitrate,
+                rekeys_on_rate_change: false,
+            });
+        };
         unsafe {
-            let mft: IMFTransform = act.ActivateObject().context("ActivateObject (software H.264)")?;
             let codec: Option<ICodecAPI> = mft.cast().ok();
             if let Some(c) = codec.as_ref() {
                 let _ = mf::set_u32(c, &CODECAPI_AVEncCommonRateControlMode, eAVEncCommonRateControlMode_CBR.0 as u32);
@@ -545,6 +578,11 @@ impl Encoder {
     /// Takes effect from the next frame (if the encoder honours it; see P1-2).
     pub fn set_bitrate(&mut self, bps: u32) {
         match &mut self.backend {
+            Backend::OpenH264(cpu) => {
+                if cpu.set_bitrate(self.bitrate, bps) {
+                    self.bitrate = bps;
+                }
+            }
             Backend::Qsv(q) => {
                 q.set_bitrate(bps);
                 self.bitrate = q.bitrate;
@@ -577,6 +615,7 @@ impl Encoder {
 
     pub fn request_key(&mut self) {
         match &mut self.backend {
+            Backend::OpenH264(cpu) => cpu.request_key(),
             Backend::Qsv(q) => q.request_key(),
             Backend::Mf(m) => m.key_next = KeyRequest::Pending,
             Backend::SwMf(s) => s.key_next = KeyRequest::Pending,
@@ -588,7 +627,7 @@ impl Encoder {
         match &self.backend {
             Backend::Mf(m) => Some(&m.codec),
             Backend::SwMf(s) => s.codec.as_ref(),
-            Backend::Qsv(_) => None,
+            Backend::Qsv(_) | Backend::OpenH264(_) => None,
         }
     }
 
@@ -597,7 +636,7 @@ impl Encoder {
     pub fn max_bitrate(&self) -> Option<u32> {
         match &self.backend {
             Backend::Qsv(q) => Some(q.max_bitrate()),
-            Backend::Mf(_) | Backend::SwMf(_) => None,
+            Backend::Mf(_) | Backend::SwMf(_) | Backend::OpenH264(_) => None,
         }
     }
 
@@ -605,7 +644,7 @@ impl Encoder {
     pub fn preferred_input_size(&self) -> Option<(u32, u32)> {
         match &self.backend {
             Backend::Qsv(q) => Some(q.aligned_size()),
-            Backend::Mf(_) | Backend::SwMf(_) => None,
+            Backend::Mf(_) | Backend::SwMf(_) | Backend::OpenH264(_) => None,
         }
     }
 
@@ -614,9 +653,9 @@ impl Encoder {
         matches!(self.backend, Backend::Qsv(_))
     }
 
-    /// Windows synchronous software H.264 MFT fallback.
+    /// Synchronous CPU encoder receiving packed NV12.
     pub fn is_software(&self) -> bool {
-        matches!(self.backend, Backend::SwMf(_))
+        matches!(self.backend, Backend::SwMf(_) | Backend::OpenH264(_))
     }
 
     /// Whether the encoder holds an accepted input frame or ready output frame
@@ -624,7 +663,7 @@ impl Encoder {
     pub fn has_pending_output(&self) -> bool {
         match &self.backend {
             Backend::Mf(m) => m.has_pending_output(),
-            Backend::Qsv(_) | Backend::SwMf(_) => false,
+            Backend::Qsv(_) | Backend::SwMf(_) | Backend::OpenH264(_) => false,
         }
     }
 
@@ -633,7 +672,7 @@ impl Encoder {
     pub fn poll_output(&mut self, timeout: Duration) -> Result<Option<Encoded>> {
         let output = match &mut self.backend {
             Backend::Mf(m) => m.poll_output(timeout, &mut self.normalizer, &mut self.rekeys_on_rate_change)?,
-            Backend::Qsv(_) | Backend::SwMf(_) => None,
+            Backend::Qsv(_) | Backend::SwMf(_) | Backend::OpenH264(_) => None,
         };
         self.check_output(output)
     }
@@ -644,7 +683,7 @@ impl Encoder {
         let output = match &mut self.backend {
             Backend::Qsv(q) => q.encode(nv12, timeout, &mut self.normalizer, &mut self.rekeys_on_rate_change)?,
             Backend::Mf(m) => m.encode(nv12, timeout, &mut self.normalizer, &mut self.rekeys_on_rate_change)?,
-            Backend::SwMf(_) => bail!("software H.264 encoder requires CPU NV12 bytes via encode_nv12"),
+            Backend::SwMf(_) | Backend::OpenH264(_) => bail!("software H.264 encoder requires CPU NV12 bytes via encode_nv12"),
         };
         self.check_output(output)
     }
@@ -673,6 +712,7 @@ impl Encoder {
     /// using the synchronous software H.264 encoder backend.
     pub fn encode_nv12(&mut self, nv12_packed: &[u8]) -> Result<Option<Encoded>> {
         match &mut self.backend {
+            Backend::OpenH264(cpu) => cpu.encode(nv12_packed, self.bitrate, &mut self.normalizer),
             Backend::SwMf(s) => s.encode(nv12_packed, &mut self.normalizer),
             _ => bail!("encode_nv12 is only supported on the software H.264 backend"),
         }
@@ -680,6 +720,14 @@ impl Encoder {
 
     pub(crate) fn encode_nv12_sample(&mut self, sample: IMFSample) -> Result<Option<Encoded>> {
         match &mut self.backend {
+            Backend::OpenH264(cpu) => {
+                let (pts, duration) = cpu.sample_time();
+                unsafe {
+                    sample.SetSampleTime(pts)?;
+                    sample.SetSampleDuration(duration)?;
+                }
+                mf::with_sample_bytes(&sample, |bytes| cpu.encode(bytes, self.bitrate, &mut self.normalizer))?
+            }
             Backend::SwMf(s) => s.submit(sample, &mut self.normalizer),
             _ => bail!("CPU NV12 input requires the software H.264 backend"),
         }
@@ -1263,9 +1311,37 @@ mod tests {
     }
 
     #[test]
+    fn issue11_missing_h264_mft_still_supports_rate_changes_and_key_requests() -> anyhow::Result<()> {
+        use crate::mf::{Codec, nal_types};
+        let mut enc = super::Encoder::from_software_mfts(&[], 320, 180, 30, 2_000_000)?;
+        assert!(enc.is_software());
+        assert_eq!(enc.format, Codec::H264);
+        assert!(!enc.has_pending_output());
+        enc.request_key();
+        enc.set_bitrate(750_000);
+        let mut nv12 = vec![128; 320 * 180 * 3 / 2];
+        assert!(enc.encode_nv12(&nv12[..nv12.len() - 1]).is_err());
+        for (index, rate) in [750_000, 1_500_000, 600_000, 1_000_000].into_iter().enumerate() {
+            enc.set_bitrate(rate);
+            assert_eq!(enc.bitrate, rate);
+            if index == 3 { enc.request_key(); }
+            nv12[0] = 64 + index as u8;
+            let frame = enc.encode_nv12(&nv12)?.expect("synchronous OpenH264 frame");
+            let nals = nal_types(&frame.data, Codec::H264);
+            assert_eq!(frame.key, index == 0 || index == 3, "{nals:?}");
+            if frame.key {
+                assert!(nals.contains(&7) && nals.contains(&8) && nals.contains(&5));
+            } else {
+                assert!(nals.contains(&1));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn software_h264_encoder_produces_valid_annex_b_frames() {
         let mut enc = super::Encoder::new_software(320, 180, 30, 1_000_000)
-            .expect("Windows built-in software H.264 MFT should initialize");
+            .expect("a software H.264 encoder should initialize");
         assert_eq!(enc.format, crate::mf::Codec::H264);
         assert!(enc.name.contains("software"));
         let mut nv12 = vec![128u8; 320 * 180 * 3 / 2];

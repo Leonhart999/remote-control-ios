@@ -168,12 +168,17 @@ pub fn sample_from_bytes(data: &[u8], time_100ns: i64) -> Result<IMFSample> {
 }
 
 pub fn bytes_from_sample(s: &IMFSample) -> Result<Vec<u8>> {
+    with_sample_bytes(s, <[u8]>::to_vec)
+}
+
+/// Keep the sample locked while the CPU encoder borrows its luma plane.
+pub fn with_sample_bytes<T>(s: &IMFSample, read: impl FnOnce(&[u8]) -> T) -> Result<T> {
     unsafe {
         let buf = s.ConvertToContiguousBuffer()?;
         let mut p = std::ptr::null_mut();
         let mut len = 0u32;
         buf.Lock(&mut p, None, Some(&mut len))?;
-        let v = std::slice::from_raw_parts(p, len as usize).to_vec();
+        let v = read(std::slice::from_raw_parts(p, len as usize));
         buf.Unlock()?;
         Ok(v)
     }
