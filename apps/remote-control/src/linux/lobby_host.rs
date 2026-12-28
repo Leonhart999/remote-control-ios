@@ -14,7 +14,6 @@ use std::{
 use anyhow::{Context, Result, anyhow, ensure};
 use egui::{TextureId, ViewportId, epaint};
 use egui_wgpu::wgpu;
-use raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
 use winit::{
     application::ApplicationHandler,
     dpi::{LogicalSize, PhysicalPosition},
@@ -742,7 +741,6 @@ struct Runner<A: LobbyApp, F: FnOnce(&egui::Context, usize) -> A> {
     init: Option<F>, // Taken on the first resumed event, independently of the window.
     egui_ctx: egui::Context,
     app: Option<A>,
-    _wayland_clipboard: Option<crate::clipboard::WaylandClipboardGuard>,
     bg_time: f32,
     inner_size: LogicalSize<f64>,
     outer_position: Option<PhysicalPosition<i32>>,
@@ -831,13 +829,6 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, usize) -> A> Runner<A, F> {
 impl<A: LobbyApp, F: FnOnce(&egui::Context, usize) -> A> ApplicationHandler<UserEvent> for Runner<A, F> {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         let Some(init) = self.init.take() else { return };
-        self._wayland_clipboard = event_loop.display_handle().ok().and_then(|h| match h.as_raw() {
-            RawDisplayHandle::Wayland(wl) => {
-                // SAFETY: run keeps an owned display handle alive until this runner drops.
-                Some(unsafe { crate::clipboard::attach_wayland(wl.display.as_ptr()) })
-            }
-            _ => None,
-        });
         let proxy = self.proxy.clone();
         self.egui_ctx.set_request_repaint_callback(move |info| {
             let when = Instant::now().checked_add(info.delay).unwrap_or_else(Instant::now);
@@ -1083,7 +1074,6 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, usize) -> A> ApplicationHandler<User
         if let Some(mut app) = self.app.take() {
             app.on_exit();
         }
-        self._wayland_clipboard = None;
     }
 }
 
@@ -1099,12 +1089,11 @@ where
     tray::set_host(move |cmd| {
         let _ = tray_proxy.send_event(UserEvent::Tray(cmd));
     });
-    // run_app consumes the loop; keep wl_display alive until the runner (and clipboard) drops.
-    let _display = event_loop.owned_display_handle();
+    let _clipboard = crate::clipboard::SharedClipboardOwner::attach(event_loop.owned_display_handle());
     let mut runner = Runner {
         inner_size: LogicalSize::new(cfg.inner_size[0], cfg.inner_size[1]),
         cfg, proxy, init: Some(init), egui_ctx: egui::Context::default(), app: None,
-        _wayland_clipboard: None, bg_time: 0.0, outer_position: None, maximized: false,
+        bg_time: 0.0, outer_position: None, maximized: false,
         view: None, init_err: None,
     };
     event_loop.run_app(&mut runner).context("run lobby event loop")?;

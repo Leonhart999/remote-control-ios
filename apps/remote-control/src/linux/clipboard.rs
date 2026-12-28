@@ -5,18 +5,20 @@
 //!   Write on incoming remote text; read on viewer focus gain.
 
 use std::{
-    ffi::c_void,
     hash::{DefaultHasher, Hash, Hasher},
     path::PathBuf,
-    sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}},
+    sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU64, Ordering}},
     thread::{JoinHandle, Thread},
     time::Duration,
 };
 
 use anyhow::{Result, bail};
+use raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
+use winit::event_loop::OwnedDisplayHandle;
 use tokio::sync::watch;
 
 use crate::{
+    clipsync::TabClipboard as TabOwner,
     clipfiles::{self, Entry, Source},
     log,
 };
@@ -162,40 +164,46 @@ fn is_wayland() -> bool {
     std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
 }
 
+struct WaylandWorkerEntry {
+    worker_id: u64,
+    focus_sync: Arc<AtomicBool>,
+    thread: Thread,
+}
+
 static WAYLAND_CLIPBOARD: Mutex<Option<smithay_clipboard::Clipboard>> = Mutex::new(None);
-static WAYLAND_WORKER: Mutex<Option<Thread>> = Mutex::new(None);
-static WAYLAND_FOCUS_SYNC: AtomicBool = AtomicBool::new(false);
+static WAYLAND_WORKERS: Mutex<Vec<WaylandWorkerEntry>> = Mutex::new(Vec::new());
+static NEXT_WAYLAND_WORKER: AtomicU64 = AtomicU64::new(1);
 
-pub(crate) struct WaylandClipboardGuard;
+/// One clipboard attachment per event loop, independent of its windows.
+pub(crate) struct SharedClipboardOwner {
+    _display: OwnedDisplayHandle,
+}
 
-impl Drop for WaylandClipboardGuard {
-    fn drop(&mut self) {
-        detach_wayland();
+impl SharedClipboardOwner {
+    pub(crate) fn attach(display: OwnedDisplayHandle) -> Option<Self> {
+        let RawDisplayHandle::Wayland(wl) = display.display_handle().ok()?.as_raw() else { return None };
+        // SAFETY: the owned display outlives the clipboard, including during Drop.
+        let cb = unsafe { smithay_clipboard::Clipboard::new(wl.display.as_ptr()) };
+        *WAYLAND_CLIPBOARD.lock().unwrap_or_else(|e| e.into_inner()) = Some(cb);
+        Some(Self { _display: display })
     }
 }
 
-/// # Safety
-///
-/// `display` must be a valid `*mut wl_display` that remains alive until the
-/// returned guard is dropped.
-pub(crate) unsafe fn attach_wayland(display: *mut c_void) -> WaylandClipboardGuard {
-    let cb = unsafe { smithay_clipboard::Clipboard::new(display) };
-    *WAYLAND_CLIPBOARD.lock().unwrap_or_else(|e| e.into_inner()) = Some(cb);
-    WaylandClipboardGuard
-}
-
-fn detach_wayland() {
-    let old = WAYLAND_CLIPBOARD.lock().unwrap_or_else(|e| e.into_inner()).take();
-    drop(old);
+impl Drop for SharedClipboardOwner {
+    fn drop(&mut self) {
+        let old = WAYLAND_CLIPBOARD.lock().unwrap_or_else(|e| e.into_inner()).take();
+        drop(old);
+    }
 }
 
 pub(crate) fn sync_on_focus() {
     if !is_wayland() {
         return;
     }
-    WAYLAND_FOCUS_SYNC.store(true, Ordering::Release);
-    if let Some(t) = WAYLAND_WORKER.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-        t.unpark();
+    let workers = WAYLAND_WORKERS.lock().unwrap_or_else(|e| e.into_inner());
+    for entry in workers.iter() {
+        entry.focus_sync.store(true, Ordering::Release);
+        entry.thread.unpark();
     }
 }
 
@@ -321,13 +329,21 @@ fn x11_read(cb: &mut arboard::Clipboard, prefer_image: bool) -> Result<Option<Co
 }
 
 pub struct Clipboard {
-    pending: Arc<Mutex<Option<Content>>>,
+    pending: Arc<Mutex<Option<(Content, u64)>>>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Clipboard {
-    pub fn start(changed: watch::Sender<Mutex<Option<Content>>>, _service: bool) -> Result<Clipboard> {
+    pub fn start(changed: watch::Sender<Mutex<Option<(Content, u64)>>>, service: bool) -> Result<Clipboard> {
+        Self::start_with_owner(changed, service, None)
+    }
+
+    pub(crate) fn start_with_owner(
+        changed: watch::Sender<Mutex<Option<(Content, u64)>>>,
+        _service: bool,
+        owner: Option<TabOwner>,
+    ) -> Result<Clipboard> {
         let pending = Arc::new(Mutex::new(None));
         let incoming = pending.clone();
         let stop = Arc::new(AtomicBool::new(false));
@@ -337,77 +353,107 @@ impl Clipboard {
         let read = |prefer_image| with_x11(|cb| x11_read(cb, prefer_image));
         // Bind on this thread: never publish what was already on the clipboard.
         let mut baseline = wayland;
-        let mut synced = None;
+        let mut initial_digest = None;
         if !wayland && let Ok(initial) = read(watch.is_some()) {
-            synced = initial.as_ref().map(Content::digest);
+            initial_digest = initial.as_ref().map(Content::digest);
             baseline = true;
         }
         let thread = std::thread::Builder::new().name("clipboard".into()).spawn(move || {
-            if wayland {
-                *WAYLAND_WORKER.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::thread::current());
+            // Every hosted tab observes the same OS clipboard. A tab gaining focus
+            // must not forward a previous tab's remote write as a fresh local copy.
+            static HOSTED_DIGEST: Mutex<Option<u64>> = Mutex::new(None);
+            let private_digest = Mutex::new(initial_digest);
+            let synced = if owner.is_some() { &HOSTED_DIGEST } else { &private_digest };
+            if !wayland && owner.as_ref().is_some_and(TabOwner::is_active) {
+                *synced.lock().unwrap() = initial_digest;
             }
+            let wayland_entry = if wayland {
+                let worker_id = NEXT_WAYLAND_WORKER.fetch_add(1, Ordering::Relaxed);
+                let focus_sync = Arc::new(AtomicBool::new(false));
+                WAYLAND_WORKERS.lock().unwrap_or_else(|e| e.into_inner()).push(WaylandWorkerEntry {
+                    worker_id,
+                    focus_sync: Arc::clone(&focus_sync),
+                    thread: std::thread::current(),
+                });
+                Some((worker_id, focus_sync))
+            } else {
+                None
+            };
             while !stop_bg.load(Ordering::Acquire) {
+                let epoch = owner.as_ref().map_or(Some(0), TabOwner::epoch);
                 let next = incoming.lock().unwrap().take();
-                if let Some(c) = next {
-                    let res = match &c {
-                        Content::Text(t) => if wayland {
-                            wayland_write_text(t)
-                        } else {
-                            with_x11(|cb| Ok(cb.set_text(t.as_str())?))
-                        },
-                        Content::Image(i) => copy_image((), i),
-                        Content::Files(_) | Content::Remote(_) => {
-                            Err(anyhow::anyhow!("file selections are not supported by the Linux viewer clipboard"))
+                if let Some((c, write_epoch)) = next {
+                    let mut synced = synced.lock().unwrap();
+                    // Re-check tab ownership immediately before native clipboard write so late
+                    // queued writes from backgrounded tabs are dropped cleanly.
+                    if owner.as_ref().is_none_or(|tab| tab.epoch() == Some(write_epoch)) {
+                        let res = match &c {
+                            Content::Text(t) => if wayland {
+                                wayland_write_text(t)
+                            } else {
+                                with_x11(|cb| Ok(cb.set_text(t.as_str())?))
+                            },
+                            Content::Image(i) => copy_image((), i),
+                            Content::Files(_) | Content::Remote(_) => {
+                                Err(anyhow::anyhow!("file selections are not supported by the Linux viewer clipboard"))
+                            }
+                        };
+                        match res {
+                            Ok(()) => {
+                                baseline = true;
+                                *synced = Some(c.digest());
+                                log!("clipboard: set {}", c.describe());
+                            }
+                            Err(e) => log!("clipboard: {e:#}"),
                         }
-                    };
-                    match res {
-                        Ok(()) => {
-                            baseline = true;
-                            synced = Some(c.digest());
-                            log!("clipboard: set {}", c.describe());
-                        }
-                        Err(e) => log!("clipboard: {e:#}"),
                     }
                 }
-                if wayland {
-                    if WAYLAND_FOCUS_SYNC.swap(false, Ordering::AcqRel)
+                if let Some((_, focus_sync)) = &wayland_entry {
+                    if focus_sync.swap(false, Ordering::AcqRel)
+                        && let Some(epoch) = epoch
                         && let Some(c) = wayland_read_text().map(Content::Text)
                     {
                         let digest = Some(c.digest());
-                        if digest != synced {
-                            synced = digest;
-                            if changed.send(Mutex::new(Some(c))).is_err() {
+                        let mut synced = synced.lock().unwrap();
+                        if digest != *synced && owner.as_ref().is_none_or(|tab| tab.epoch() == Some(epoch)) {
+                            *synced = digest;
+                            if changed.send(Mutex::new(Some((c, epoch)))).is_err() {
                                 break;
                             }
                         }
                     }
                     std::thread::park();
                 } else {
-                    if watch.as_ref().is_none_or(|w| w.take_changed())
+                    if let Some(epoch) = epoch
+                        && watch.as_ref().is_none_or(|w| w.take_changed())
                         && let Ok(current) = read(watch.is_some())
                     {
                         let digest = current.as_ref().map(Content::digest);
-                        if !baseline || digest != synced {
+                        let mut synced = synced.lock().unwrap();
+                        if (!baseline || digest != *synced) && owner.as_ref().is_none_or(|tab| tab.epoch() == Some(epoch)) {
                             let publish = baseline || watch.is_some(); // A real owner event is post-bind.
                             baseline = true;
-                            synced = digest;
-                            if publish && let Some(c) = current && changed.send(Mutex::new(Some(c))).is_err() {
-                                return;
+                            *synced = digest;
+                            if publish && let Some(c) = current && changed.send(Mutex::new(Some((c, epoch)))).is_err() {
+                                break;
                             }
                         }
                     }
                     std::thread::park_timeout(Duration::from_millis(300));
                 }
             }
-            if wayland {
-                *WAYLAND_WORKER.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            if let Some((worker_id, _)) = wayland_entry {
+                WAYLAND_WORKERS
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .retain(|e| e.worker_id != worker_id);
             }
         })?;
         Ok(Clipboard { pending, stop, thread: Some(thread) })
     }
 
-    pub fn set(&self, c: Content) {
-        *self.pending.lock().unwrap() = Some(c);
+    pub fn set(&self, c: Content, epoch: u64) {
+        *self.pending.lock().unwrap() = Some((c, epoch));
         self.thread.as_ref().unwrap().thread().unpark();
     }
 }

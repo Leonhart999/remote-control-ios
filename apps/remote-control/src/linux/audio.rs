@@ -721,9 +721,15 @@ impl Player {
             if signal.stop.load(Ordering::Acquire) {
                 return Ok(());
             }
-            let enabled = session.viewer_enabled() && session.viewer_volume() != 0;
-            if signal.reset.swap(false, Ordering::AcqRel) || (!enabled && render.playout.last_rx_at().is_some()) {
+            let user_enabled = session.viewer_enabled() && session.display_volume() != 0;
+            let tab_muted = session.is_tab_muted();
+            let enabled = user_enabled && !tab_muted;
+            if signal.reset.swap(false, Ordering::AcqRel) || (!user_enabled && render.playout.last_rx_at().is_some()) {
                 output = None; // Drop old device samples; the channel may already hold the new sequence.
+                render.reset();
+            } else if tab_muted && render.playout.last_rx_at().is_some() {
+                // Keep the PulseAudio/PipeWire stream open so switching back is instant,
+                // while clearing buffered playout so no stale audio leaks on unmute.
                 render.reset();
             }
             loop {
@@ -734,7 +740,19 @@ impl Player {
                     Err(TryRecvError::Empty) => break,
                 }
             }
-            if enabled && render.wants_output(Instant::now()) {
+            if tab_muted && user_enabled {
+                if let Some((_, dev)) = output.as_mut() {
+                    usable(&dev.stream)?;
+                    if dev.ready.replace(false) {
+                        let n = dev.stream.writable_size().context("PulseAudio writable size")?;
+                        if n >= 8 {
+                            render.bytes.resize(n & !7, 0);
+                            render.bytes.fill(0);
+                            dev.stream.write_copy(&render.bytes, 0, SeekMode::Relative)?;
+                        }
+                    }
+                }
+            } else if enabled && render.wants_output(Instant::now()) {
                 let rate = render.playout.active_rate();
                 if output.as_ref().is_none_or(|(r, _)| *r != rate) {
                     output.take();

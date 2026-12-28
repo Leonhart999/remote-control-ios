@@ -9,7 +9,7 @@
 
 use std::{
     sync::{
-        Arc, LazyLock, Mutex,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -214,6 +214,11 @@ impl FrameSlot {
         self.latest.lock().unwrap().take()
     }
 
+    /// Drops any pending decoded frame (used on tab switch / backgrounding).
+    pub(crate) fn clear_pending(&self) {
+        *self.latest.lock().unwrap() = None;
+    }
+
     /// Records a real swapchain `present()` completion from `window.rs`.
     pub(crate) fn ack_presented(&self, ack: PresentAck) {
         let mut acks = self.acks.lock().unwrap();
@@ -254,21 +259,21 @@ impl FrameSlot {
     }
 }
 
-static FRAME_SLOT: LazyLock<Arc<FrameSlot>> = LazyLock::new(|| Arc::new(FrameSlot::new()));
-
-pub(crate) fn frame_slot() -> &'static Arc<FrameSlot> {
-    &FRAME_SLOT
+pub(crate) fn frame_slot() -> Arc<FrameSlot> {
+    crate::window::current_instance().frame_slot.clone()
 }
 
-/// Serialize detached presentation (including cached redraws) with popout_picture_wait.
+/// Keep the pop-out privacy bit and retire all queued and in-flight tab pixels.
+pub(crate) fn invalidate_tab_picture(state: &super::ViewLocal) {
+    let _guard = state.present.lock().unwrap();
+    state.picture_epoch.fetch_add(2, Ordering::Release);
+}
+
+/// Serialize cached redraws with privacy transitions and tab changes.
 pub(crate) fn with_present_epoch(f: impl FnOnce(u64)) {
-    if crate::window::detached() {
-        let state = super::local();
-        let _guard = state.present.lock().unwrap();
-        f(state.picture_epoch.load(Ordering::Acquire));
-    } else {
-        f(0);
-    }
+    let state = super::local();
+    let _guard = state.present.lock().unwrap();
+    f(state.picture_epoch.load(Ordering::Acquire));
 }
 
 /// HEVC capability advertised in the viewer hello (probes VA-API / CUDA HW HEVC).
@@ -373,7 +378,7 @@ pub(super) fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, _win: Handle) ->
     let mut last_shown: Option<Instant> = None;
     let mut batch = Vec::new();
     let mut acks = Vec::new();
-    let local = crate::window::detached().then(super::local);
+    let local = super::local();
     let mut epoch = 0;
 
     while !sh.quit.load(Ordering::Relaxed) {
@@ -387,7 +392,8 @@ pub(super) fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, _win: Handle) ->
             record_present(sh, &frames, ack, &mut last_shown);
         }
 
-        let minimized = slot.is_minimized();
+        let tab_visible = frames.tab_visible();
+        let minimized = slot.is_minimized() || !tab_visible;
         if minimized {
             last_shown = None;
         }
@@ -395,12 +401,20 @@ pub(super) fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, _win: Handle) ->
         if let Some(fps) = throttle.update(minimized, reconnecting, Instant::now()) {
             let _ = sh.ctrl.send(Msg::Throttle { fps });
         }
+        if !tab_visible {
+            dec = None;
+            batch.clear();
+            continue;
+        }
 
-        let current = local.as_ref().map_or(0, |s| s.picture_epoch.load(Ordering::Acquire));
+        let current = local.picture_epoch.load(Ordering::Acquire);
         if current != epoch {
             epoch = current;
             dec = None;
             last_shown = None;
+            slot.clear_pending();
+            slot.mark_gap_reset();
+            frames.clear_for_tab_switch();
             *sh.last_picture.lock().unwrap() = None;
             slot.wake_window();
             if epoch & 1 == 0 {
@@ -415,6 +429,7 @@ pub(super) fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, _win: Handle) ->
         }
         let mut newest: Option<(Picture, Delivered)> = None;
         for f in batch.drain(..) {
+            if !frames.tab_visible() || local.picture_epoch.load(Ordering::Acquire) != epoch { break; }
             if f.header.hevc && (*sh.caps.borrow() & CAN_HEVC == 0) {
                 if f.header.key && f.epoch > 0 {
                     last_key_req = Some(Instant::now());
@@ -472,6 +487,7 @@ pub(super) fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, _win: Handle) ->
         }
 
         if let Some((pic, f)) = newest {
+            if !frames.tab_visible() || local.picture_epoch.load(Ordering::Acquire) != epoch { continue; }
             let size = (f.header.width as u32, f.header.height as u32);
             crate::window::set_stream(size);
             if !slot.publish(VideoFrame {
