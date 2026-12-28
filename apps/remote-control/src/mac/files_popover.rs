@@ -61,6 +61,7 @@ struct Widgets {
 
 #[derive(Default)]
 pub(super) struct PopoverState {
+    owner: super::Owner,
     ui: OnceCell<Widgets>,
     rows: RefCell<Vec<JobRowUi>>,
     timer: RefCell<Option<Retained<NSTimer>>>,
@@ -129,6 +130,7 @@ define_class!(
     unsafe impl NSPopoverDelegate for FilesPopover {
         #[unsafe(method(popoverWillClose:))]
         fn popover_will_close(&self, _n: &NSNotification) {
+            let _scope = self.ivars().owner.bind();
             self.cancel_timer();
             self.ivars().hovered.set(false);
         }
@@ -137,11 +139,13 @@ define_class!(
     impl FilesPopover {
         #[unsafe(method(sendFilesClicked:))]
         fn send_files_clicked(&self, _sender: Option<&AnyObject>) {
+            let _scope = self.ivars().owner.bind();
             super::open_send_files_panel();
         }
 
         #[unsafe(method(openFolderClicked:))]
         fn open_folder_clicked(&self, _sender: Option<&AnyObject>) {
+            let _scope = self.ivars().owner.bind();
             self.close();
             if viewer_menu::files_caps(window::input(), toolbar::has_file_peer()).can_open_remote_dir {
                 window::send_ctrl(Msg::OpenFileTransferDir);
@@ -150,6 +154,7 @@ define_class!(
 
         #[unsafe(method(jobActionClicked:))]
         fn job_action_clicked(&self, sender: &NSButton) {
+            let _scope = self.ivars().owner.bind();
             let action = self.ivars().rows.borrow().get(sender.tag() as usize).map(|r| (r.action, r.job_id.clone()));
             match action {
                 Some((RowAction::Cancel, id)) => toolbar::cancel_file_job(id),
@@ -160,6 +165,7 @@ define_class!(
 
         #[unsafe(method(autoCloseTimerFired:))]
         fn auto_close_timer_fired(&self, _timer: &NSTimer) {
+            let _scope = self.ivars().owner.bind();
             self.ivars().timer.replace(None);
             let jobs = toolbar::file_jobs();
             if self.is_shown() && !self.ivars().hovered.get() && all_completed(&jobs) {
@@ -375,6 +381,7 @@ impl FilesPopover {
     }
 
     fn set_hovered(&self, hovered: bool) {
+        let _scope = self.ivars().owner.bind();
         self.ivars().hovered.set(hovered);
         if hovered {
             self.cancel_timer();

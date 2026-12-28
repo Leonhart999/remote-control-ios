@@ -20,6 +20,7 @@ use objc2_foundation::{NSArray, NSData, NSString, NSURL};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::{
+    clipsync::TabClipboard as TabOwner,
     clipfiles::{self, Entry, Source},
     log,
 };
@@ -293,11 +294,19 @@ fn replace_board_with_restore(
 }
 
 fn write(pb: &NSPasteboard, c: &Content) -> Result<()> {
-    write_owned(pb, c, &mut pb.changeCount(), &mut None).map(|_| ())
+    write_owned(pb, c, &mut pb.changeCount(), &mut None, || true).map(|_| ())
 }
 
-fn write_owned(pb: &NSPasteboard, c: &Content, seen: &mut isize, ready: &mut Option<Offer>) -> Result<isize> {
+fn write_owned(
+    pb: &NSPasteboard, c: &Content, seen: &mut isize, ready: &mut Option<Offer>,
+    current: impl Fn() -> bool,
+) -> Result<isize> {
     replace_board(pb, seen, ready, |claim| unsafe {
+        // Encoding a large image can outlive the tab's selection.
+        let mut claim = || {
+            anyhow::ensure!(current(), "clipboard tab changed");
+            claim()
+        };
         match c {
             Content::Text(t) => {
                 let text = NSString::from_str(t);
@@ -751,20 +760,30 @@ fn should_forward_local(c: &Content, synced: &mut Option<u64>) -> bool {
 
 /// The clipboard thread. Dropping it stops the thread.
 pub struct Clipboard {
-    set_tx: mpsc::Sender<Option<Content>>,
+    set_tx: mpsc::Sender<Option<(Content, u64)>>,
     stopping: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Clipboard {
     /// Local changes arrive on `changed`.
-    pub fn start(changed: UnboundedSender<Content>, _service: bool) -> Result<Clipboard> {
+    pub fn start(changed: UnboundedSender<(Content, u64)>, service: bool) -> Result<Clipboard> {
+        Self::start_with_owner(changed, service, None)
+    }
+
+    pub(crate) fn start_with_owner(
+        changed: UnboundedSender<(Content, u64)>,
+        _service: bool,
+        owner: Option<TabOwner>,
+    ) -> Result<Clipboard> {
         start_sweeper()?;
-        let (set_tx, set_rx) = mpsc::channel::<Option<Content>>();
+        let (set_tx, set_rx) = mpsc::channel::<Option<(Content, u64)>>();
         let stopped = Arc::new(AtomicBool::new(false));
         let stopping = Arc::clone(&stopped);
         let thread = std::thread::Builder::new().name("clipboard".into()).spawn(move || {
             let mut seen = with_general_pasteboard(|pb| pb.changeCount());
+            let epoch = || owner.as_ref().map_or(Some(0), TabOwner::epoch);
+            let mut previous = epoch();
             // What both sides have now (sent or written): not sent again when
             // the pasteboard says so once more (our own write, or a clipboard
             // sharer such as a VM's or another remote tool putting it back).
@@ -777,10 +796,21 @@ impl Clipboard {
                 let event = set_rx.recv_timeout(Duration::from_millis(100));
                 if stopping.load(Ordering::Acquire) || matches!(&event,
                     Ok(None) | Err(mpsc::RecvTimeoutError::Disconnected)) { break; }
+                if previous.is_none() && epoch().is_none() { continue; }
                 let keep_running = with_general_pasteboard(|pb| {
+                    let active = epoch();
+                    if active != previous {
+                        previous = active;
+                        synced = None;
+                        pending_next = None;
+                        held.take();
+                        seen = pb.changeCount();
+                    }
+                    let Some(active) = active else { return true };
+                    let current = || !stopping.load(Ordering::Acquire) && epoch() == Some(active);
                     // A local copy made between polls takes precedence over a
                     // previously queued remote write; process it below instead.
-                    if let Ok(Some(c)) = event && pb.changeCount() == seen {
+                    if let Ok(Some((c, received))) = event && received == active && pb.changeCount() == seen {
                         // A newer remote copy cancels unfinished work. Published
                         // files keep their on-disk grace period without the session.
                         if let Content::Remote(r) = c {
@@ -807,7 +837,7 @@ impl Clipboard {
                         } else {
                             pending_next = None;
                             held.take();
-                            match write_owned(pb, &c, &mut seen, &mut ready) {
+                            match write_owned(pb, &c, &mut seen, &mut ready, current) {
                                 Ok(count) => { seen = count; synced = Some(c.digest()); }
                                 Err(e) => log!("clipboard: {e:#}"),
                             }
@@ -849,7 +879,7 @@ impl Clipboard {
                     if let Some(result) = result {
                         let expected = held.take().unwrap().count;
                         let next_ready = result.and_then(|mut p| {
-                            anyhow::ensure!(!stopping.load(Ordering::Acquire), "clipboard session closed");
+                            anyhow::ensure!(current(), "clipboard tab changed");
                             anyhow::ensure!(seen == expected, "clipboard changed while staging");
                             let count = publish(pb, &p.paths, &mut seen, &mut synced, &mut ready)?;
                             p.stage.published = Some(p.paths);
@@ -869,9 +899,10 @@ impl Clipboard {
                     }
                     if take_local_change(pb.changeCount(), &mut seen, &mut pending_next, &mut held)
                         && let Some(c) = read(pb)
+                        && current()
                     {
                         if !should_forward_local(&c, &mut synced) { return true; }
-                        if changed.send(c).is_err() { return false; }
+                        if changed.send((c, active)).is_err() { return false; }
                     }
                     true
                 });
@@ -890,8 +921,8 @@ impl Clipboard {
     }
 
     /// Puts what the other side copied on the local clipboard.
-    pub fn set(&self, c: Content) {
-        let _ = self.set_tx.send(Some(c));
+    pub fn set(&self, c: Content, epoch: u64) {
+        let _ = self.set_tx.send(Some((c, epoch)));
     }
 }
 
@@ -1082,7 +1113,10 @@ mod paste_tests {
             let mut ready = Some(Offer { count, until: Instant::now() + OFFER_TTL, phase: Phase::Ready(stage) });
 
             let invalid_image = Content::Image(Image { width: 1, height: 1, rgba: Vec::new() });
-            assert!(write_owned(pb, &invalid_image, &mut count, &mut ready).is_err());
+            let stale = Content::Text("another tab".into());
+            assert!(write_owned(pb, &stale, &mut count, &mut ready, || false).is_err());
+            assert_eq!(pb.changeCount(), count);
+            assert!(write_owned(pb, &invalid_image, &mut count, &mut ready, || true).is_err());
             assert_eq!(pb.changeCount(), count);
             assert!(ready.as_ref().is_some_and(|o| o.current(count, Instant::now())));
             for after_clear in [false, true] {

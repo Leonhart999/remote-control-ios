@@ -60,22 +60,216 @@ impl WindowState {
     }
 }
 
-pub(crate) static STATE: OnceLock<Arc<WindowState>> = OnceLock::new();
+#[derive(Default)]
+pub(crate) struct WindowInstance {
+    pub(crate) local: Arc<crate::view::ViewLocal>,
+    pub(crate) toolbar: crate::toolbar::ToolbarInstance,
+    pub(crate) viewer: crate::macviewer::ViewerState,
+    sessions: Option<(Arc<crate::quality::QualitySession>, Arc<crate::audio::config::AudioSession>)>,
+    pub(crate) tab: Option<crate::clipsync::TabClipboard>,
+    pub(crate) visible: Arc<AtomicBool>,
+    pub(crate) visibility_revision: AtomicU64,
+    render_wake: OnceLock<Arc<dyn Fn() + Send + Sync>>,
+    cancelled: tokio_util::sync::CancellationToken,
+    close_lock: Mutex<()>,
+    closed_cv: std::sync::Condvar,
+    game_mode: AtomicU64,
+    connected: AtomicBool,
+    game_hint: Mutex<game_mouse::Hint>,
+    pub(crate) state: OnceLock<Arc<WindowState>>,
+    host_cursor: Mutex<Option<(u16, u16)>>,
+    cursor_dump: OnceLock<PathBuf>,
+    vdriver: Mutex<(u8, String)>,
+    vdisp_err: Mutex<Option<String>>,
+    no_display: AtomicBool,
+    privacy_screen: AtomicBool,
+    privacy_physical: AtomicBool,
+    privacy_allowed: AtomicBool,
+    privacy_err: Mutex<Option<String>>,
+    privacy_request: Mutex<Option<(bool, Instant)>>,
+    monitors: Mutex<(usize, Vec<MonitorDesc>)>,
+    remote_windows: Mutex<(u64, Vec<WindowDesc>)>,
+    closing_displays: Mutex<HashSet<String>>,
+    pub(crate) cursors: Mutex<Option<Cursors>>,
+    remote_can_unlock: AtomicBool,
+    unlock_dialog_active: AtomicBool,
+    unlock_dialog_cmd: Mutex<Option<UnlockDialogCmd>>,
+    pending_save: Mutex<Option<(String, String)>>,
+    unlock_feedback: Mutex<Option<(bool, String, Instant)>>,
+    pinned: Mutex<Option<String>>,
+    detached_children: Mutex<Vec<DetachedChild>>,
+    dock: Mutex<DockState>,
+    detached_failed: Mutex<Vec<(String, Instant)>>,
+}
 
-static HOST_CURSOR: Mutex<Option<(u16, u16)>> = Mutex::new(None);
-static CURSOR_DUMP: OnceLock<PathBuf> = OnceLock::new();
-static VDRIVER: Mutex<(u8, String)> = Mutex::new((0, String::new()));
-static VDISP_ERR: Mutex<Option<String>> = Mutex::new(None);
-static NO_DISPLAY: AtomicBool = AtomicBool::new(false);
-static PRIVACY_SCREEN: AtomicBool = AtomicBool::new(false);
-static PRIVACY_PHYSICAL: AtomicBool = AtomicBool::new(false);
-static PRIVACY_ALLOWED: AtomicBool = AtomicBool::new(true);
-static PRIVACY_ERR: Mutex<Option<String>> = Mutex::new(None);
-static PRIVACY_REQUEST: Mutex<Option<(bool, Instant)>> = Mutex::new(None);
-static MONITORS: Mutex<(usize, Vec<MonitorDesc>)> = Mutex::new((0, Vec::new()));
-// A row token is only valid for the particular list from which it was built.
-static REMOTE_WINDOWS: Mutex<(u64, Vec<WindowDesc>)> = Mutex::new((0, Vec::new()));
-static CLOSING_DISPLAYS: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Mutex::default);
+impl WindowInstance {
+    fn new() -> Self {
+        Self {
+            visible: Arc::new(AtomicBool::new(true)),
+            privacy_allowed: AtomicBool::new(true),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn quality(&self) -> Arc<crate::quality::QualitySession> {
+        self.sessions.as_ref().expect("hosted session").0.clone()
+    }
+
+    pub(crate) fn audio(&self) -> Arc<crate::audio::config::AudioSession> {
+        self.sessions.as_ref().expect("hosted session").1.clone()
+    }
+
+    pub(crate) fn set_visible(&self, visible: bool) -> bool {
+        if self.visible.swap(visible, Ordering::AcqRel) == visible { return false; }
+        self.audio().set_tab_muted(!visible);
+        self.visibility_revision.fetch_add(1, Ordering::Release);
+        if let Some(wake) = self.render_wake.get() { wake(); }
+        true
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.state.get().is_some_and(|s| s.closed.load(Ordering::Acquire))
+    }
+
+    pub(crate) fn finish(&self) {
+        let _guard = self.close_lock.lock().unwrap();
+        if let Some(state) = self.state.get() {
+            state.focused.store(false, Ordering::Release);
+            state.closed.store(true, Ordering::Release);
+        }
+        if let Some(tab) = &self.tab {
+            tab.release();
+            self.set_visible(false);
+        }
+        self.dock.lock().unwrap().pending.take();
+        self.cancelled.cancel();
+        self.closed_cv.notify_all();
+    }
+}
+
+// A CLI viewer and detached displays still run in their own processes.
+static PRIMARY: LazyLock<Arc<WindowInstance>> = LazyLock::new(|| Arc::new(WindowInstance::new()));
+thread_local! {
+    static BOUND: std::cell::RefCell<Option<Arc<WindowInstance>>> = const { std::cell::RefCell::new(None) };
+}
+tokio::task_local! { static TASK_WINDOW: Option<Arc<WindowInstance>>; }
+
+pub(crate) fn bound_instance() -> Option<Arc<WindowInstance>> {
+    BOUND.with_borrow(Clone::clone).or_else(|| TASK_WINDOW.try_with(Clone::clone).ok().flatten())
+}
+
+pub(crate) fn current_instance() -> Arc<WindowInstance> {
+    bound_instance().unwrap_or_else(|| PRIMARY.clone())
+}
+
+pub(crate) fn bound_handle() -> Option<ViewerWindowHandle> { bound_instance().map(ViewerWindowHandle) }
+
+pub(crate) fn task<F: std::future::Future>(f: F) -> impl std::future::Future<Output = F::Output> {
+    TASK_WINDOW.scope(bound_instance(), f)
+}
+
+pub(crate) struct Binding(Option<Arc<WindowInstance>>);
+
+impl Drop for Binding {
+    fn drop(&mut self) { BOUND.set(self.0.take()); }
+}
+
+#[derive(Clone)]
+pub(crate) struct ViewerWindowHandle(pub(crate) Arc<WindowInstance>);
+
+impl ViewerWindowHandle {
+    pub(crate) fn bind(&self) -> Binding { Binding(BOUND.replace(Some(self.0.clone()))) }
+
+    pub(crate) fn with<R>(&self, f: impl FnOnce() -> R) -> R {
+        let _scope = self.bind();
+        f()
+    }
+
+    pub(crate) fn close(&self) {
+        self.0.cancelled.cancel();
+        self.with(close);
+    }
+
+    pub(crate) fn reveal(&self) { self.with(crate::macviewer::reveal); }
+
+    pub(crate) fn ready(&self) -> Result<()> {
+        anyhow::ensure!(!self.0.cancelled.is_cancelled(), "viewer closed");
+        Ok(())
+    }
+
+    pub(crate) fn failed(&self) -> bool { false }
+    pub(crate) async fn cancelled(&self) { self.0.cancelled.cancelled().await; }
+    pub(crate) fn picture(&self) -> Handle { self.with(picture) }
+    pub(crate) fn tab_visible_flag(&self) -> Arc<AtomicBool> { self.0.visible.clone() }
+    pub(crate) fn tab_clipboard(&self) -> Option<crate::clipsync::TabClipboard> { self.0.tab.clone() }
+
+    pub(crate) fn wait_closed(&self) {
+        let mut guard = self.0.close_lock.lock().unwrap();
+        while !self.0.is_closed() { guard = self.0.closed_cv.wait(guard).unwrap(); }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn create_instance_with_target(
+    state: Arc<WindowState>,
+    quality: Arc<crate::quality::QualitySession>,
+    audio: Arc<crate::audio::config::AudioSession>,
+    title: &str,
+    client: (u32, u32),
+    _preview: bool,
+    target: crate::tabs::OpenTarget,
+    init: impl FnOnce(),
+) -> Result<ViewerWindowHandle> {
+    static OWNER: LazyLock<Arc<AtomicU64>> = LazyLock::new(Arc::default);
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let id = crate::tabs::SessionId(NEXT.fetch_add(1, Ordering::Relaxed));
+    let handle = ViewerWindowHandle(Arc::new(WindowInstance {
+        sessions: Some((quality, audio)),
+        tab: Some(crate::clipsync::TabClipboard::new(id, OWNER.clone())),
+        ..WindowInstance::new()
+    }));
+    handle.with(init);
+    crate::macviewer::open_window(handle.clone(), state, title.to_owned(), client, target)?;
+    Ok(handle)
+}
+
+#[cfg(test)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mac_tabs_restore_nested_bindings_and_invalidate_fast_switches() {
+    let make = || ViewerWindowHandle(Arc::new(WindowInstance {
+        sessions: Some((
+            Arc::new(crate::quality::QualitySession::empty()),
+            Arc::new(crate::audio::config::AudioSession::empty()),
+        )),
+        ..WindowInstance::new()
+    }));
+    let a = make();
+    let b = make();
+    let task_a = a.with(|| {
+        set_detached("A");
+        b.with(|| {
+            assert!(!detached());
+            assert!(Arc::ptr_eq(&current_instance(), &b.0));
+        });
+        assert!(Arc::ptr_eq(&current_instance(), &a.0));
+        tokio::spawn(task(async {
+            tokio::task::yield_now().await;
+            (pinned_display(), crate::audio::config::current())
+        }))
+    });
+    let (display, audio) = task_a.await.unwrap();
+    assert_eq!(display.as_deref(), Some("A"));
+    assert!(Arc::ptr_eq(&audio, &a.0.audio()));
+    assert!(bound_instance().is_none());
+    a.0.set_visible(false);
+    assert!(audio.is_tab_muted());
+    assert!(!b.0.audio().is_tab_muted());
+    a.0.set_visible(false);
+    a.0.set_visible(true);
+    assert!(!audio.is_tab_muted());
+    assert_eq!(a.0.visibility_revision.load(Ordering::Acquire), 2);
+    assert_eq!(b.0.visibility_revision.load(Ordering::Acquire), 0);
+}
 
 /// Host cursor IDs, ordered from least to most recently selected.
 struct CursorCache<V, const CAP: usize>(VecDeque<(u32, V)>);
@@ -117,8 +311,6 @@ pub(crate) struct Cursors {
     /// Bumped on every change, so the window updates its cursor once.
     pub generation: u64,
 }
-
-pub(crate) static CURSORS: Mutex<Option<Cursors>> = Mutex::new(None);
 
 pub(crate) enum CursorChoice {
     Arrow,
@@ -166,16 +358,19 @@ fn unknown_shape_does_not_hide_the_pointer() {
 pub fn set_preview_mode() {}
 
 pub fn set_cursor_dump(dir: PathBuf) {
-    let _ = CURSOR_DUMP.set(dir);
+    let _ = current_instance().cursor_dump.set(dir);
 }
 
 // Shared setup offers the decode queue; the AppKit overlay wakes the UI instead.
-pub fn set_cursor_wake(_cb: Arc<dyn Fn() + Send + Sync>) {}
+pub fn set_cursor_wake(cb: Arc<dyn Fn() + Send + Sync>) {
+    if let Some(instance) = bound_instance() { let _ = instance.render_wake.set(cb); }
+}
 
 /// The host's own pointer, while someone moves it there (stream position).
 pub fn set_host_cursor(pos: Option<(u16, u16)>) {
+    let instance = current_instance();
     let changed = {
-        let mut g = HOST_CURSOR.lock().unwrap();
+        let mut g = instance.host_cursor.lock().unwrap();
         let changed = *g != pos;
         *g = pos;
         changed
@@ -186,40 +381,44 @@ pub fn set_host_cursor(pos: Option<(u16, u16)>) {
 }
 
 pub(crate) fn host_cursor() -> Option<(u16, u16)> {
+    let instance = current_instance();
     if game_mouse::active() || no_display() { return None; }
-    let pos = (*HOST_CURSOR.lock().unwrap())?;
-    (!CURSORS.lock().unwrap().as_ref().is_some_and(|c| c.hidden)).then_some(pos)
+    let pos = (*instance.host_cursor.lock().unwrap())?;
+    (!instance.cursors.lock().unwrap().as_ref().is_some_and(|c| c.hidden)).then_some(pos)
 }
 
 pub fn set_vdriver_status(status: u8, error: String) {
-    *VDRIVER.lock().unwrap() = (status, error);
+    *current_instance().vdriver.lock().unwrap() = (status, error);
     crate::toolbar::refresh();
 }
 
 pub fn vdriver_status() -> (u8, String) {
-    VDRIVER.lock().unwrap().clone()
+    current_instance().vdriver.lock().unwrap().clone()
 }
 
 pub fn set_vdisplay_error(msg: String) {
+    let instance = current_instance();
     // The protocol has no per-screen error ID; on an error allow an explicit retry.
-    CLOSING_DISPLAYS.lock().unwrap().clear();
-    *VDISP_ERR.lock().unwrap() = Some(msg);
+    instance.closing_displays.lock().unwrap().clear();
+    *instance.vdisp_err.lock().unwrap() = Some(msg);
     crate::toolbar::refresh();
 }
 
 pub fn vdisplay_error() -> Option<String> {
-    VDISP_ERR.lock().unwrap().clone()
+    current_instance().vdisp_err.lock().unwrap().clone()
 }
 
 pub fn clear_vdisplay_error() {
-    if VDISP_ERR.lock().unwrap().take().is_some() {
+    if current_instance().vdisp_err.lock().unwrap().take().is_some() {
         crate::toolbar::refresh();
     }
 }
 
 pub fn set_no_display(on: bool) {
-    if NO_DISPLAY.swap(on, Ordering::SeqCst) != on {
+    let instance = current_instance();
+    if instance.no_display.swap(on, Ordering::SeqCst) != on {
         if on {
+            instance.dock.lock().unwrap().pending.take();
             set_host_cursor(None);
             crate::macviewer::stop_game_mouse();
         }
@@ -228,63 +427,73 @@ pub fn set_no_display(on: bool) {
 }
 
 pub fn no_display() -> bool {
-    NO_DISPLAY.load(Ordering::SeqCst)
+    current_instance().no_display.load(Ordering::SeqCst)
 }
 
 pub fn set_privacy_screen(on: bool, error: String, allowed: bool, physical: bool) {
-    *PRIVACY_REQUEST.lock().unwrap() = None;
-    PRIVACY_SCREEN.store(on, Ordering::SeqCst);
-    PRIVACY_PHYSICAL.store(on && physical, Ordering::SeqCst);
-    PRIVACY_ALLOWED.store(allowed, Ordering::SeqCst);
-    *PRIVACY_ERR.lock().unwrap() = (!error.is_empty()).then_some(error);
+    let instance = current_instance();
+    let mut dock = instance.dock.lock().unwrap();
+    if (privacy_screen(), privacy_physical(), privacy_allowed()) != (on, on && physical, allowed) {
+        dock.pending.take();
+    }
+    *instance.privacy_request.lock().unwrap() = None;
+    instance.privacy_screen.store(on, Ordering::SeqCst);
+    instance.privacy_physical.store(on && physical, Ordering::SeqCst);
+    instance.privacy_allowed.store(allowed, Ordering::SeqCst);
+    *instance.privacy_err.lock().unwrap() = (!error.is_empty()).then_some(error);
+    drop(dock);
     crate::toolbar::refresh();
 }
 
 pub fn privacy_screen() -> bool {
-    PRIVACY_SCREEN.load(Ordering::SeqCst)
+    current_instance().privacy_screen.load(Ordering::SeqCst)
 }
 
 pub fn privacy_physical() -> bool {
-    PRIVACY_PHYSICAL.load(Ordering::SeqCst)
+    current_instance().privacy_physical.load(Ordering::SeqCst)
 }
 
 pub fn privacy_allowed() -> bool {
-    PRIVACY_ALLOWED.load(Ordering::SeqCst)
+    current_instance().privacy_allowed.load(Ordering::SeqCst)
 }
 
 pub fn privacy_error() -> Option<String> {
-    PRIVACY_ERR.lock().unwrap().clone()
+    current_instance().privacy_err.lock().unwrap().clone()
 }
 
 /// A privacy screen request the host has not answered yet (dropped after 15 s).
 pub fn pending_privacy() -> Option<bool> {
-    let mut request = PRIVACY_REQUEST.lock().unwrap();
+    let instance = current_instance();
+    let mut request = instance.privacy_request.lock().unwrap();
     if request.is_some_and(|(_, when)| when.elapsed().as_secs() >= 15) {
         *request = None;
-        *PRIVACY_ERR.lock().unwrap() = Some(crate::i18n::tr("主机尚未确认，请重试", "No confirmation from host. Try again.").into());
+        *instance.privacy_err.lock().unwrap() = Some(crate::i18n::tr("主机尚未确认，请重试", "No confirmation from host. Try again.").into());
     }
     request.map(|(on, _)| on)
 }
 
 pub fn request_privacy_screen(on: bool) {
+    let instance = current_instance();
+    let mut dock = instance.dock.lock().unwrap();
     if pending_privacy().is_some() {
         return;
     }
-    *PRIVACY_ERR.lock().unwrap() = None;
+    *instance.privacy_err.lock().unwrap() = None;
     let prefer_physical = !crate::quality::current().privacy_overlay();
-    if STATE.get().is_some_and(|s| s.ctrl.send(Msg::SetPrivacyScreen { on, prefer_physical }).is_ok()) {
-        *PRIVACY_REQUEST.lock().unwrap() = Some((on, Instant::now()));
+    if instance.state.get().is_some_and(|s| s.ctrl.send(Msg::SetPrivacyScreen { on, prefer_physical }).is_ok()) {
+        dock.pending.take();
+        *instance.privacy_request.lock().unwrap() = Some((on, Instant::now()));
     }
 }
 
 pub fn clear_privacy_error() {
-    if PRIVACY_ERR.lock().unwrap().take().is_some() {
+    if current_instance().privacy_err.lock().unwrap().take().is_some() {
         crate::toolbar::refresh();
     }
 }
 
 pub fn try_send_ctrl(msg: Msg) -> bool {
-    STATE.get().is_some_and(|s| !s.closed.load(Ordering::Acquire) && s.ctrl.send(msg).is_ok())
+    current_instance().state.get().is_some_and(|s| !s.closed.load(Ordering::Acquire) && s.ctrl.send(msg).is_ok())
 }
 
 pub fn move_window_to_monitor(hwnd: u64, monitor: usize) {
@@ -294,14 +503,14 @@ pub fn move_window_to_monitor(hwnd: u64, monitor: usize) {
 }
 
 pub fn send_ctrl(msg: Msg) {
-    if let Some(s) = STATE.get() {
+    if let Some(s) = current_instance().state.get() {
         let _ = s.ctrl.send(msg);
     }
 }
 
 /// Input for the host's desktop (not sent when watching only).
 pub(crate) fn send_input(msg: Msg) {
-    if let Some(s) = STATE.get()
+    if let Some(s) = current_instance().state.get()
         && s.input
     {
         let _ = s.ctrl.send(msg);
@@ -309,12 +518,13 @@ pub(crate) fn send_input(msg: Msg) {
 }
 
 pub fn monitors_list() -> (usize, Vec<MonitorDesc>) {
-    MONITORS.lock().unwrap().clone()
+    current_instance().monitors.lock().unwrap().clone()
 }
 
 pub fn set_remote_windows(list: Vec<WindowDesc>) {
+    let instance = current_instance();
     {
-        let mut snapshot = REMOTE_WINDOWS.lock().unwrap();
+        let mut snapshot = instance.remote_windows.lock().unwrap();
         snapshot.0 = snapshot.0.wrapping_add(1);
         snapshot.1 = list;
     }
@@ -322,23 +532,25 @@ pub fn set_remote_windows(list: Vec<WindowDesc>) {
 }
 
 pub fn remote_windows() -> Vec<WindowDesc> {
-    REMOTE_WINDOWS.lock().unwrap().1.clone()
+    current_instance().remote_windows.lock().unwrap().1.clone()
 }
 
 pub(crate) fn remote_windows_revision() -> u64 {
-    REMOTE_WINDOWS.lock().unwrap().0
+    current_instance().remote_windows.lock().unwrap().0
 }
 
 pub(crate) fn remote_windows_since(baseline: u64) -> Option<(u64, Vec<WindowDesc>)> {
-    let snapshot = REMOTE_WINDOWS.lock().unwrap();
+    let instance = current_instance();
+    let snapshot = instance.remote_windows.lock().unwrap();
     (snapshot.0 != baseline).then(|| (snapshot.0, snapshot.1.clone()))
 }
 
 pub(crate) fn closing_displays() -> HashSet<String> {
-    CLOSING_DISPLAYS.lock().unwrap().clone()
+    current_instance().closing_displays.lock().unwrap().clone()
 }
 
 pub(crate) fn request_close_virtual(id: &str) {
+    let instance = current_instance();
     if id.is_empty() || !input() || is_closed() {
         return;
     }
@@ -349,13 +561,13 @@ pub(crate) fn request_close_virtual(id: &str) {
     {
         return;
     }
-    if !CLOSING_DISPLAYS.lock().unwrap().insert(id.to_owned()) {
+    if !instance.closing_displays.lock().unwrap().insert(id.to_owned()) {
         return;
     }
     clear_vdisplay_error();
     if !try_send_ctrl(Msg::VirtualDisplayClose { id: id.to_owned() }) {
-        CLOSING_DISPLAYS.lock().unwrap().remove(id);
-        *VDISP_ERR.lock().unwrap() = Some(crate::i18n::tr(
+        instance.closing_displays.lock().unwrap().remove(id);
+        *instance.vdisp_err.lock().unwrap() = Some(crate::i18n::tr(
             "连接已断开，未发送关闭请求", "Disconnected; display closure was not sent",
         ).into());
     }
@@ -369,7 +581,7 @@ pub fn request_remote_windows(on: bool) {
 /// A Mac host covers all physical screens, so switching does not remove privacy.
 /// Other hosts need private switching and a nonempty, all-virtual display list.
 pub(crate) fn other_displays_selectable(list: &[MonitorDesc]) -> bool {
-    displays_selectable(
+    !crate::popout_link::has_parent_pipe() && displays_selectable(
         list,
         pending_privacy().is_some(),
         privacy_screen(),
@@ -393,18 +605,64 @@ fn displays_selectable(
         && !list.is_empty() && list.iter().all(|m| m.is_virtual)))
 }
 
-pub fn select_monitor_index(index: usize) {
+/// A locked parent may tear off another screen, but cannot leave its current or queued one.
+pub(crate) fn can_leave_screen_for_popout(id: &str) -> bool {
     let (current, list) = monitors_list();
-    let Some(target) = list.get(index) else { return };
-    if index == current || index > u8::MAX as usize || !other_displays_selectable(&list) {
-        return;
+    let effective = crate::quality::displays::effective_monitor(current, &list);
+    other_displays_selectable(&list) || [current, effective].into_iter().all(|i| list.get(i).is_none_or(|m| m.id != id))
+}
+
+pub fn select_monitor_index(index: usize) -> bool {
+    select_monitor(|_| Some(index))
+}
+
+/// A click on the confirmed display can activate a different native tab even
+/// when switching displays is locked. Recheck the live roster after activation.
+pub(crate) fn tab_screen_available(index: usize, id: &str) -> bool {
+    let instance = current_instance();
+    let detached_ids = crate::view::detached_displays();
+    let (current, list) = &*instance.monitors.lock().unwrap();
+    if detached() || crate::viewer_menu::remaining_display_count(list, &detached_ids) <= 1 {
+        return false;
     }
-    crate::quality::displays::request_monitor(index as u8, &target.id);
+    crate::viewer_menu::resolve_monitor_row(list, index, id).is_some_and(|row| {
+        !crate::viewer_menu::is_display_detached(&detached_ids, &list[row])
+            && (row == *current || (row <= u8::MAX as usize && other_displays_selectable(list)))
+    })
+}
+
+pub(crate) fn select_monitor_row(index: usize, id: &str) {
+    select_monitor(|list| crate::viewer_menu::resolve_monitor_row(list, index, id));
+}
+
+fn select_monitor(resolve: impl FnOnce(&[MonitorDesc]) -> Option<usize>) -> bool {
+    let detached_ids = crate::view::detached_displays();
+    let instance = current_instance();
+    let mut dock = instance.dock.lock().unwrap();
+    let (current, list) = &*instance.monitors.lock().unwrap();
+    if let Some(index) = resolve(list)
+        && list.get(index).is_some_and(|m| !crate::viewer_menu::is_display_detached(&detached_ids, m))
+        && request_monitor_row(*current, list, index)
+    {
+        dock.pending.take();
+        return true;
+    }
+    false
+}
+
+// Both native controls and dock proposals must check the live roster through enqueue.
+fn request_monitor_row(current: usize, list: &[MonitorDesc], index: usize) -> bool {
+    let Some(target) = list.get(index) else { return false };
+    let Ok(row) = u8::try_from(index) else { return false };
+    other_displays_selectable(list) && (index == crate::quality::displays::effective_monitor(current, list)
+        || crate::quality::displays::request_monitor(row, &target.id))
 }
 
 /// The host sent its display list (any thread, also before the window exists).
 pub fn set_monitors(current: usize, list: &[MonitorDesc]) {
-    let mut previous = MONITORS.lock().unwrap();
+    let instance = current_instance();
+    let mut state = instance.dock.lock().unwrap();
+    let mut previous = instance.monitors.lock().unwrap();
     if previous.0 != current || previous.1.get(previous.0).map(|m| &m.id) != list.get(current).map(|m| &m.id) {
         set_host_cursor(None);
     }
@@ -412,18 +670,33 @@ pub fn set_monitors(current: usize, list: &[MonitorDesc]) {
     *previous = (current, list.to_vec());
     drop(previous);
     crate::macviewer::cursor_changed();
-    CLOSING_DISPLAYS.lock().unwrap().retain(|id| list.iter().any(|m| m.is_virtual && &m.id == id));
+    instance.closing_displays.lock().unwrap().retain(|id| list.iter().any(|m| m.is_virtual && &m.id == id));
     if !list.is_empty() {
-        NO_DISPLAY.store(false, Ordering::SeqCst);
+        instance.no_display.store(false, Ordering::SeqCst);
     }
-    crate::quality::current().observe_monitors(current, list, detached(), roster_changed);
+    let child = detached();
+    crate::quality::current().observe_monitors(current, list, child, roster_changed);
+    if child && let Some(m) = list.get(current) {
+        set_detached(&m.id); // the next proposal names the host-confirmed screen, not its launch argument
+    }
+    state.observe(list.get(current).is_some());
+    if let Some(dock) = state.pending.take() && let Some(row) = dock.row(state.since, current, list) {
+        let requested = crate::quality::displays::has_pending_monitor_switch()
+            .then(|| crate::quality::displays::effective_monitor(current, list));
+        match dock_reply(child, row, current, requested, roster_changed) {
+            DockReply::Keep => state.pending = Some(dock),
+            DockReply::Close => { dock.with_child(&instance, |d| { d._pipe.request_dock_close(dock.ticket); }); }
+            DockReply::Forget => {}
+        }
+    }
+    drop(state);
     crate::toolbar::refresh();
 }
 
 /// Follow the committed layer even while minimized; only invalidate cursor
 /// geometry when the stream dimensions actually change.
 pub fn set_stream(size: (u32, u32)) {
-    if let Some(s) = STATE.get() {
+    if let Some(s) = current_instance().state.get() {
         let mut stream = s.stream.lock().unwrap();
         if *stream == size { return; }
         *stream = size;
@@ -434,19 +707,20 @@ pub fn set_stream(size: (u32, u32)) {
 }
 
 pub fn stream_size() -> (u32, u32) {
-    STATE.get().map_or((1, 1), |s| *s.stream.lock().unwrap())
+    current_instance().state.get().map_or((1, 1), |s| *s.stream.lock().unwrap())
 }
 
 /// A cursor message from the host (any thread).
 pub fn remote_cursor(m: Msg) {
-    let mut g = CURSORS.lock().unwrap();
+    let instance = current_instance();
+    let mut g = instance.cursors.lock().unwrap();
     let c = g.get_or_insert_with(Cursors::default);
     match m {
         Msg::CursorShape { id, image } => {
             if !image.valid() {
                 return;
             }
-            if let Some(dir) = CURSOR_DUMP.get() {
+            if let Some(dir) = instance.cursor_dump.get() {
                 let _ = crate::cursor::dump(&image, &dir.join(format!("cursor-{id}.png")));
             }
             c.shapes.insert(id, image);
@@ -471,23 +745,19 @@ pub fn remote_cursor(m: Msg) {
 
 /// The host's name, as the title shows it.
 pub fn name() -> String {
-    STATE.get().map(|s| s.title.lock().unwrap().clone()).unwrap_or_default()
+    current_instance().state.get().map(|s| s.title.lock().unwrap().clone()).unwrap_or_default()
 }
 
 pub fn monitors() -> (usize, usize) {
-    let m = MONITORS.lock().unwrap();
+    let instance = current_instance();
+    let m = instance.monitors.lock().unwrap();
     (m.0, m.1.len())
 }
 
 pub fn input() -> bool {
-    STATE.get().is_some_and(|s| s.input)
+    current_instance().state.get().is_some_and(|s| s.input)
 }
 
-static REMOTE_CAN_UNLOCK: AtomicBool = AtomicBool::new(false);
-static UNLOCK_DIALOG_ACTIVE: AtomicBool = AtomicBool::new(false);
-static UNLOCK_DIALOG_CMD: Mutex<Option<UnlockDialogCmd>> = Mutex::new(None);
-static PENDING_SAVE: Mutex<Option<(String, String)>> = Mutex::new(None);
-static UNLOCK_FEEDBACK: Mutex<Option<(bool, String, Instant)>> = Mutex::new(None);
 const UNLOCK_FEEDBACK_TTL: Duration = Duration::from_secs(6);
 
 pub(crate) enum UnlockDialogCmd {
@@ -506,19 +776,19 @@ fn clear_pending_save_in(slot: &mut Option<(String, String)>) {
 }
 
 pub(crate) fn clear_pending_save() {
-    clear_pending_save_in(&mut PENDING_SAVE.lock().unwrap());
+    clear_pending_save_in(&mut current_instance().pending_save.lock().unwrap());
 }
 
 pub(crate) fn take_unlock_dialog_cmd() -> Option<UnlockDialogCmd> {
-    UNLOCK_DIALOG_CMD.lock().unwrap().take()
+    current_instance().unlock_dialog_cmd.lock().unwrap().take()
 }
 
 pub(crate) fn set_unlock_dialog_active(active: bool) {
-    UNLOCK_DIALOG_ACTIVE.store(active, Ordering::Release);
+    current_instance().unlock_dialog_active.store(active, Ordering::Release);
 }
 
 pub fn unlock_dialog_active() -> bool {
-    UNLOCK_DIALOG_ACTIVE.load(Ordering::Acquire)
+    current_instance().unlock_dialog_active.load(Ordering::Acquire)
 }
 
 pub fn open_unlock_dialog() {
@@ -526,20 +796,22 @@ pub fn open_unlock_dialog() {
 }
 
 fn open_unlock_dialog_with_error(error: Option<String>) {
-    if !UNLOCK_DIALOG_ACTIVE.load(Ordering::Acquire) {
-        queue_unlock_cmd(&mut UNLOCK_DIALOG_CMD.lock().unwrap(), UnlockDialogCmd::Open { error });
+    let instance = current_instance();
+    if !instance.unlock_dialog_active.load(Ordering::Acquire) {
+        queue_unlock_cmd(&mut instance.unlock_dialog_cmd.lock().unwrap(), UnlockDialogCmd::Open { error });
         crate::macviewer::refresh_chrome();
     }
 }
 
 pub fn close_unlock_dialog() {
-    queue_unlock_cmd(&mut UNLOCK_DIALOG_CMD.lock().unwrap(), UnlockDialogCmd::Close);
+    queue_unlock_cmd(&mut current_instance().unlock_dialog_cmd.lock().unwrap(), UnlockDialogCmd::Close);
     crate::macviewer::refresh_chrome();
 }
 
 pub(crate) fn submit_unlock_password(mut secret: String, remember: bool) {
+    let instance = current_instance();
     if remember && let Some(dev_id) = crate::quality::current_device_id() {
-        let mut g = PENDING_SAVE.lock().unwrap();
+        let mut g = instance.pending_save.lock().unwrap();
         clear_pending_save_in(&mut g);
         *g = Some((dev_id, secret.clone()));
     } else {
@@ -558,13 +830,14 @@ pub(crate) fn submit_unlock_password(mut secret: String, remember: bool) {
 }
 
 pub fn set_remote_lock_state(locked: bool, can_unlock: bool) {
+    let instance = current_instance();
     let can = locked && can_unlock;
-    REMOTE_CAN_UNLOCK.store(can, Ordering::Release);
+    instance.remote_can_unlock.store(can, Ordering::Release);
     if !can {
         close_unlock_dialog();
     }
     if !locked {
-        let mut g = UNLOCK_FEEDBACK.lock().unwrap();
+        let mut g = instance.unlock_feedback.lock().unwrap();
         if g.as_ref().is_some_and(|(ok, _, _)| !ok) {
             *g = None;
         }
@@ -573,11 +846,12 @@ pub fn set_remote_lock_state(locked: bool, can_unlock: bool) {
 }
 
 pub fn remote_can_unlock() -> bool {
-    REMOTE_CAN_UNLOCK.load(Ordering::Acquire)
+    current_instance().remote_can_unlock.load(Ordering::Acquire)
 }
 
 pub fn unlock_feedback() -> Option<(bool, String)> {
-    let mut g = UNLOCK_FEEDBACK.lock().unwrap();
+    let instance = current_instance();
+    let mut g = instance.unlock_feedback.lock().unwrap();
     if let Some((ok, msg, when)) = g.as_ref() {
         if when.elapsed() < UNLOCK_FEEDBACK_TTL {
             return Some((*ok, msg.clone()));
@@ -588,7 +862,7 @@ pub fn unlock_feedback() -> Option<(bool, String)> {
 }
 
 fn set_unlock_feedback(ok: bool, msg: String) {
-    *UNLOCK_FEEDBACK.lock().unwrap() = Some((ok, msg, Instant::now()));
+    *current_instance().unlock_feedback.lock().unwrap() = Some((ok, msg, Instant::now()));
     crate::toolbar::refresh();
 }
 
@@ -610,7 +884,7 @@ pub fn on_unlock_result(ok: bool, reason: u8) {
         (false, _) => tr("远程解锁失败", "Remote unlock failed"),
     };
     if ok {
-        if let Some((dev_id, mut secret)) = PENDING_SAVE.lock().unwrap().take() {
+        if let Some((dev_id, mut secret)) = current_instance().pending_save.lock().unwrap().take() {
             let auto = crate::unlock_vault::list_meta().get(&dev_id).map_or(true, |m| m.auto);
             if let Err(e) = crate::unlock_vault::save(&dev_id, &secret, false, auto) {
                 crate::log!("unlock vault save failed: {e:#}");
@@ -654,15 +928,16 @@ mod unlock_dialog_tests {
 
     #[test]
     fn pending_save_is_wiped_on_clear_and_failure() {
+        let instance = current_instance();
         let mut slot = Some(("dev-1".to_owned(), "secret-pw".to_owned()));
         clear_pending_save_in(&mut slot);
         assert!(slot.is_none());
 
-        *PENDING_SAVE.lock().unwrap() = Some(("dev-2".to_owned(), "wrong-pw".to_owned()));
+        *instance.pending_save.lock().unwrap() = Some(("dev-2".to_owned(), "wrong-pw".to_owned()));
         close_unlock_dialog();
-        assert!(PENDING_SAVE.lock().unwrap().is_some());
+        assert!(instance.pending_save.lock().unwrap().is_some());
         on_unlock_result(false, crate::proto::UNLOCK_STILL_LOCKED);
-        assert!(PENDING_SAVE.lock().unwrap().is_none());
+        assert!(instance.pending_save.lock().unwrap().is_none());
     }
 
     #[test]
@@ -722,18 +997,19 @@ pub fn captured() -> bool {
 }
 
 pub(crate) fn init_state(state: Arc<WindowState>) -> Result<()> {
-    STATE.set(state).map_err(|_| anyhow::anyhow!("the session window was already made"))
+    current_instance().state.set(state).map_err(|_| anyhow::anyhow!("the session window was already made"))
 }
 
 pub fn is_closed() -> bool {
-    STATE.get().is_some_and(|s| s.closed.load(Ordering::Acquire))
+    current_instance().is_closed()
 }
 
 pub fn gamepad_focus_state(self_focused: &AtomicBool) -> (bool, bool, u64) {
-    let input_ok = input();
+    let instance = current_instance();
+    let input_ok = instance.state.get().is_some_and(|s| s.input);
     let self_on = input_ok && self_focused.load(Ordering::Acquire);
     let child_pids: Vec<u32> = {
-        let mut g = DETACHED_CHILDREN.lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = instance.detached_children.lock().unwrap_or_else(|e| e.into_inner());
         prune_detached(&mut g);
         g.iter().map(|d| d.child.id()).collect()
     };
@@ -802,6 +1078,210 @@ pub(crate) fn sync_lock_keys_mask(caps_on: bool) {
 
 // ---- pop-out display windows (child viewer processes)
 
+const DOCK_TTL: Duration = Duration::from_secs(10);
+
+#[derive(PartialEq, Debug)]
+enum DockReply { Keep, Close, Forget }
+
+fn dock_reply(child: bool, target: usize, current: usize, requested: Option<usize>, roster_changed: bool) -> DockReply {
+    if current == target && requested.is_none() {
+        if child { DockReply::Keep } else { DockReply::Close }
+    } else if !child && (requested == Some(target) || roster_changed) {
+        DockReply::Keep
+    } else {
+        DockReply::Forget
+    }
+}
+
+#[derive(Default)]
+struct DockState {
+    since: Option<Instant>, // first valid Monitors from this connection
+    pending: Option<PendingDock>,
+}
+
+impl DockState {
+    fn observe(&mut self, valid: bool) {
+        if valid {
+            self.since.get_or_insert_with(Instant::now);
+        } else {
+            *self = Self::default();
+        }
+    }
+
+    fn take_reply(&mut self, ticket: u64) -> Option<PendingDock> {
+        self.pending.take_if(|p| p.ticket == ticket)
+    }
+}
+
+pub(crate) fn invalidate_dock_roster() {
+    *current_instance().dock.lock().unwrap() = DockState::default();
+}
+
+struct PendingDock {
+    ticket: u64,
+    pid: u32,
+    display: String,
+    offered: Instant,
+}
+
+impl PendingDock {
+    fn live_in(&self, since: Option<Instant>) -> bool {
+        since.is_some_and(|since| since <= self.offered) && self.offered.elapsed() < DOCK_TTL
+    }
+
+    fn row(&self, since: Option<Instant>, current: usize, list: &[MonitorDesc]) -> Option<usize> {
+        if !self.live_in(since) { return None; }
+        dock_row(&self.display, current, list)
+    }
+
+    // The proposal arrived on this child's pipe. Its original display may since have changed.
+    // Do not prune (which can kill a slow starter), or close a reused PID's new pipe.
+    fn with_child(&self, instance: &WindowInstance, f: impl FnOnce(&DetachedChild)) -> bool {
+        let mut children = instance.detached_children.lock().unwrap();
+        let Some(child) = children.iter_mut().find(|d| d.child.id() == self.pid && d.since <= self.offered) else { return false };
+        if !matches!(child.child.try_wait(), Ok(None)) { return false; }
+        f(child);
+        true
+    }
+}
+
+fn dock_row(display: &str, current: usize, list: &[MonitorDesc]) -> Option<usize> {
+    if !current_instance().connected.load(Ordering::Acquire) || is_closed() || no_display() || pending_privacy().is_some() { return None; }
+    let row = crate::viewer_menu::resolve_monitor_bar_action(
+        &crate::viewer_menu::MonitorBarAction::Select(display), list, current,
+    )?;
+    (list.get(current).is_some() && row <= u8::MAX as usize && (row == current || other_displays_selectable(list))).then_some(row)
+}
+
+#[cfg(test)]
+mod dock_tests {
+    use super::*;
+
+    #[test]
+    fn host_confirmation_not_queued_choice_controls_close() {
+        use DockReply::*;
+        assert_eq!(dock_reply(false, 1, 0, Some(1), false), Keep);
+        assert_eq!(dock_reply(false, 1, 1, Some(1), false), Keep); // A → B → A is still in flight
+        assert_eq!(dock_reply(false, 1, 0, None, true), Keep);
+        assert_eq!(dock_reply(false, 1, 0, None, false), Forget);
+        assert_eq!(dock_reply(false, 1, 1, Some(0), false), Forget);
+        assert_eq!(dock_reply(false, 1, 1, None, false), Close);
+        assert_eq!(dock_reply(true, 1, 1, None, false), Keep);
+        assert_eq!(dock_reply(true, 1, 0, Some(1), true), Forget);
+    }
+
+    #[test]
+    fn late_reply_does_not_consume_a_new_offer_or_close_an_expired_one() {
+        let now = Instant::now();
+        let offer = |ticket, offered| Some(PendingDock { ticket, pid: 1, display: "B".into(), offered });
+        let mut state = DockState { since: Some(now - DOCK_TTL), pending: offer(2, now) };
+        assert!(state.take_reply(1).is_none());
+        assert_eq!(state.take_reply(2).unwrap().display, "B");
+        assert!(state.take_reply(2).is_none());
+        state.pending = offer(3, now - DOCK_TTL);
+        assert!(!state.take_reply(3).unwrap().live_in(state.since));
+        assert!(state.pending.is_none());
+    }
+
+    #[test]
+    fn a_queued_proposal_cannot_cross_into_the_next_roster() {
+        let offer = |offered| PendingDock { ticket: 1, pid: 7, display: "B".into(), offered };
+        let old = offer(Instant::now() - Duration::from_millis(1));
+        let mut state = DockState::default();
+        assert!(!old.live_in(state.since));
+        state.observe(true);
+        assert!(!old.live_in(state.since));
+        let fresh = offer(Instant::now());
+        assert!(fresh.live_in(state.since));
+        state.observe(true); // a second report from the same reader doesn't cancel the proposal
+        assert!(fresh.live_in(state.since));
+        state.pending = Some(fresh);
+        state.observe(false);
+        assert!(state.pending.is_none() && state.since.is_none());
+    }
+}
+
+pub(crate) struct DockOwner(std::sync::Weak<WindowInstance>);
+
+pub(crate) fn dock_owner() -> DockOwner { DockOwner(Arc::downgrade(&current_instance())) }
+
+pub(crate) fn on_child_exit(owner: &DockOwner, child_pid: u32) {
+    let Some(instance) = owner.0.upgrade() else { return };
+    let child = {
+        let mut children = instance.detached_children.lock().unwrap();
+        // Parent teardown also closes the socket; keep its child handles for close_all_detached.
+        if instance.is_closed() { return; }
+        children.iter().position(|d| d.child.id() == child_pid).map(|i| children.swap_remove(i))
+    };
+    if let Some(mut d) = child && d.child.wait().is_ok_and(|status| !status.success()) && !d.shown {
+        instance.detached_failed.lock().unwrap().push((d.display, Instant::now()));
+    }
+    // A concurrent prune may have reaped it first; its owning tab still needs a redraw.
+    instance.viewer.chrome_dirty.store(true, Ordering::Release);
+    crate::macviewer::wake_ui();
+}
+
+pub(crate) fn on_child_dock_msg(owner: &DockOwner, child_pid: u32, ticket: u64, msg: crate::popout_link::ChildMsg) {
+    use crate::popout_link::ChildMsg;
+    let (display, point) = match msg {
+        ChildMsg::TryDock { display, x, y } => (display, Some((x, y))),
+        ChildMsg::DockNow { display } => (display, None),
+    };
+    if ticket == 0 { return; }
+    let dock = PendingDock { ticket, pid: child_pid, display, offered: Instant::now() };
+    let owner = owner.0.clone();
+    dispatch2::DispatchQueue::main().exec_async(move || autoreleasepool(|_| {
+        let Some(instance) = owner.upgrade() else { return };
+        // A standalone owner's UI/quality context is unbound, not a hosted tab.
+        let hosted = (!Arc::ptr_eq(&instance, &PRIMARY)).then(|| instance.clone());
+        let _scope = Binding(BOUND.replace(hosted));
+        if !dock.with_child(&instance, |_| {}) { return; }
+        {
+            let state = instance.dock.lock().unwrap();
+            let (current, list) = &*instance.monitors.lock().unwrap();
+            if dock.row(state.since, *current, list).is_none() { return; }
+        }
+        if !crate::macviewer::reveal_dock_owner(child_pid, point) { return; }
+        // Selecting a native tab can synchronously reenter its delegates.
+        let mut state = instance.dock.lock().unwrap();
+        let (current, list) = &*instance.monitors.lock().unwrap();
+        let Some(row) = dock.row(state.since, *current, list) else { return };
+        if row == *current && !crate::quality::displays::has_pending_monitor_switch() {
+            state.pending.take();
+            dock.with_child(&instance, |d| { d._pipe.request_dock_close(dock.ticket); });
+        } else if dock.with_child(&instance, |_| {}) && request_monitor_row(*current, list, row) {
+            state.pending = Some(dock);
+        }
+    }));
+}
+
+pub(crate) fn propose_dock(point: Option<(f64, f64)>) {
+    use crate::popout_link::ChildMsg;
+    let instance = current_instance();
+    let mut state = instance.dock.lock().unwrap();
+    let Some(display) = pinned_display() else { return };
+    let (current, list) = &*instance.monitors.lock().unwrap();
+    if state.since.is_none() || dock_row(&display, *current, list) != Some(*current)
+        || crate::quality::displays::has_pending_monitor_switch() { return; }
+    let msg = match point {
+        Some((x, y)) => ChildMsg::TryDock { display: display.clone(), x, y },
+        None => ChildMsg::DockNow { display: display.clone() },
+    };
+    let offered = Instant::now();
+    if let Some(ticket) = crate::popout_link::send_dock_request(&msg) {
+        state.pending = Some(PendingDock { ticket, pid: std::process::id(), display, offered });
+    }
+}
+
+pub(crate) fn take_dock_close(ticket: u64) -> bool {
+    let instance = current_instance();
+    let mut state = instance.dock.lock().unwrap();
+    let Some(dock) = state.take_reply(ticket) else { return false };
+    let (current, list) = &*instance.monitors.lock().unwrap();
+    pinned_display().as_ref() == Some(&dock.display) && dock.row(state.since, *current, list) == Some(*current)
+        && !crate::quality::displays::has_pending_monitor_switch()
+}
+
 struct DetachedChild {
     display: String,
     child: std::process::Child,
@@ -816,22 +1296,18 @@ pub(crate) const START_GRACE: Duration = Duration::from_secs(120);
 /// How long the menu says a window could not be opened.
 const FAILED_SHOW: Duration = Duration::from_secs(10);
 
-static PINNED: Mutex<Option<String>> = Mutex::new(None);
-static DETACHED_CHILDREN: Mutex<Vec<DetachedChild>> = Mutex::new(Vec::new());
-static DETACHED_FAILED: Mutex<Vec<(String, Instant)>> = Mutex::new(Vec::new());
-
 pub fn set_parent(_parent: isize) {}
 
 pub fn set_detached(display: &str) {
-    *PINNED.lock().unwrap_or_else(|e| e.into_inner()) = Some(display.to_owned());
+    *current_instance().pinned.lock().unwrap_or_else(|e| e.into_inner()) = Some(display.to_owned());
 }
 
 pub fn detached() -> bool {
-    PINNED.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+    current_instance().pinned.lock().unwrap_or_else(|e| e.into_inner()).is_some()
 }
 
 pub fn pinned_display() -> Option<String> {
-    PINNED.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    current_instance().pinned.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 pub fn this_window() -> isize {
@@ -839,18 +1315,29 @@ pub fn this_window() -> isize {
 }
 
 pub fn track_detached(display: String, mut child: std::process::Child, pipe: crate::popout_link::Pipe) {
+    let instance = current_instance();
+    let mut children = instance.detached_children.lock().unwrap_or_else(|e| e.into_inner());
     if is_closed() {
+        drop(children);
         let _ = child.kill();
         let _ = child.wait();
         return;
     }
-    DETACHED_CHILDREN.lock().unwrap_or_else(|e| e.into_inner()).push(DetachedChild {
+    if let Ok(Some(status)) = child.try_wait() {
+        drop(children);
+        if !status.success() { mark_failed(&display); }
+        crate::toolbar::refresh();
+        return;
+    }
+    children.push(DetachedChild {
         display,
         child,
         _pipe: pipe,
         since: Instant::now(),
         shown: false,
     });
+    drop(children);
+    crate::toolbar::refresh();
 }
 
 fn prune_detached(g: &mut Vec<DetachedChild>) {
@@ -879,14 +1366,23 @@ fn prune_detached(g: &mut Vec<DetachedChild>) {
     });
 }
 
+pub(crate) fn detached_display_ids() -> Vec<String> {
+    let instance = current_instance();
+    let mut g = instance.detached_children.lock().unwrap_or_else(|e| e.into_inner());
+    prune_detached(&mut g);
+    g.iter().map(|d| d.display.clone()).collect()
+}
+
 pub fn tracked_child(display: &str) -> Option<u32> {
-    let mut g = DETACHED_CHILDREN.lock().unwrap_or_else(|e| e.into_inner());
+    let instance = current_instance();
+    let mut g = instance.detached_children.lock().unwrap_or_else(|e| e.into_inner());
     prune_detached(&mut g);
     g.iter().find_map(|d| (d.display == display).then_some(d.child.id()))
 }
 
 pub fn opening_ids() -> Vec<String> {
-    let mut g = DETACHED_CHILDREN.lock().unwrap_or_else(|e| e.into_inner());
+    let instance = current_instance();
+    let mut g = instance.detached_children.lock().unwrap_or_else(|e| e.into_inner());
     prune_detached(&mut g);
     let mut out = Vec::new();
     for d in g.iter_mut() {
@@ -903,7 +1399,8 @@ pub fn opening_ids() -> Vec<String> {
 }
 
 pub fn failed_ids() -> Vec<String> {
-    let mut g = DETACHED_FAILED.lock().unwrap_or_else(|e| e.into_inner());
+    let instance = current_instance();
+    let mut g = instance.detached_failed.lock().unwrap_or_else(|e| e.into_inner());
     g.retain(|(_, at)| at.elapsed() < FAILED_SHOW);
     g.iter().map(|(d, _)| d.clone()).collect()
 }
@@ -925,7 +1422,8 @@ pub fn show_popout_error(_label: &str, message: String) {
 }
 
 pub fn starting_child_shown(pid: u32) -> Option<bool> {
-    let mut g = DETACHED_CHILDREN.lock().unwrap_or_else(|e| e.into_inner());
+    let instance = current_instance();
+    let mut g = instance.detached_children.lock().unwrap_or_else(|e| e.into_inner());
     let d = g.iter_mut().find(|d| d.child.id() == pid)?;
     if !matches!(d.child.try_wait(), Ok(None)) {
         return None;
@@ -936,7 +1434,7 @@ pub fn starting_child_shown(pid: u32) -> Option<bool> {
     drop(g);
     let shown = crate::winlist::pid_has_onscreen_window(pid);
     if shown {
-        let mut g = DETACHED_CHILDREN.lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = instance.detached_children.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(d) = g.iter_mut().find(|d| d.child.id() == pid) {
             d.shown = true;
         }
@@ -945,12 +1443,14 @@ pub fn starting_child_shown(pid: u32) -> Option<bool> {
 }
 
 pub fn cancel_starting_child(pid: u32) {
-    let mut g = DETACHED_CHILDREN.lock().unwrap_or_else(|e| e.into_inner());
+    let instance = current_instance();
+    let mut g = instance.detached_children.lock().unwrap_or_else(|e| e.into_inner());
     let Some(i) = g.iter().position(|d| d.child.id() == pid) else {
         return;
     };
     let mut d = g.swap_remove(i);
     drop(g);
+    crate::toolbar::refresh();
     drop(d._pipe);
     if !matches!(d.child.try_wait(), Ok(None)) {
         return;
@@ -969,17 +1469,18 @@ pub fn cancel_starting_child(pid: u32) {
 }
 
 pub fn mark_failed(display: &str) {
-    DETACHED_FAILED.lock().unwrap_or_else(|e| e.into_inner()).push((display.to_string(), Instant::now()));
+    current_instance().detached_failed.lock().unwrap_or_else(|e| e.into_inner()).push((display.to_string(), Instant::now()));
 }
 
 pub fn close_all_detached(timeout: Duration) {
     if detached() {
         return;
     }
-    let children = std::mem::take(&mut *DETACHED_CHILDREN.lock().unwrap_or_else(|e| e.into_inner()));
+    let children = std::mem::take(&mut *current_instance().detached_children.lock().unwrap_or_else(|e| e.into_inner()));
     if children.is_empty() {
         return;
     }
+    crate::toolbar::refresh();
     let mut closing = Vec::new();
     for DetachedChild { display, mut child, _pipe, .. } in children {
         drop(_pipe);
@@ -1014,33 +1515,30 @@ pub fn close_all_detached(timeout: Duration) {
 pub(crate) mod game_mouse {
     use super::*;
 
-    static MODE: AtomicU64 = AtomicU64::new(0);
-    static CONNECTED: AtomicBool = AtomicBool::new(false);
-
     #[derive(Default)]
-    struct Hint {
+    pub(super) struct Hint {
         stream: u32,
         want: bool,
         dirty: bool,
     }
 
-    static HINT: Mutex<Hint> = Mutex::new(Hint { stream: 0, want: false, dirty: false });
-
     pub(crate) fn active() -> bool {
-        MODE.load(Ordering::Acquire) & 1 != 0
+        current_instance().game_mode.load(Ordering::Acquire) & 1 != 0
     }
 
     pub(crate) fn set_active(on: bool) {
+        let instance = current_instance();
         set_host_cursor(None);
-        if let Some(s) = STATE.get() {
-            MODE.store((s.ctrl.elapsed_ms() << 1) | u64::from(on), Ordering::Release);
+        if let Some(s) = instance.state.get() {
+            instance.game_mode.store((s.ctrl.elapsed_ms() << 1) | u64::from(on), Ordering::Release);
         } else {
-            MODE.store(u64::from(on), Ordering::Release);
+            instance.game_mode.store(u64::from(on), Ordering::Release);
         }
     }
 
     pub(crate) fn accepts_motion(relative: bool, tick: Option<u32>, now: u64) -> bool {
-        (!relative || CONNECTED.load(Ordering::Acquire)) && permits(MODE.load(Ordering::Acquire), relative, tick, now)
+        let instance = current_instance();
+        (!relative || instance.connected.load(Ordering::Acquire)) && permits(instance.game_mode.load(Ordering::Acquire), relative, tick, now)
     }
 
     fn permits(mode: u64, relative: bool, tick: Option<u32>, now: u64) -> bool {
@@ -1053,15 +1551,16 @@ pub(crate) mod game_mouse {
     }
 
     pub(crate) fn connected(on: bool) {
-        CONNECTED.store(on, Ordering::Release);
+        current_instance().connected.store(on, Ordering::Release);
         if !on {
             begin_hint_stream();
         }
     }
 
     pub(crate) fn begin_hint_stream() -> u32 {
+        let instance = current_instance();
         set_host_cursor(None);
-        let mut h = HINT.lock().unwrap();
+        let mut h = instance.game_hint.lock().unwrap();
         h.stream = h.stream.wrapping_add(1);
         h.want = false;
         h.dirty = true;
@@ -1072,7 +1571,8 @@ pub(crate) mod game_mouse {
     }
 
     pub(crate) fn remote_hint(stream: u32, want: bool) {
-        let mut h = HINT.lock().unwrap();
+        let instance = current_instance();
+        let mut h = instance.game_hint.lock().unwrap();
         if h.stream != stream {
             return;
         }
@@ -1083,7 +1583,8 @@ pub(crate) mod game_mouse {
     }
 
     pub(crate) fn take_remote_hint() -> Option<bool> {
-        let mut h = HINT.lock().unwrap();
+        let instance = current_instance();
+        let mut h = instance.game_hint.lock().unwrap();
         if !h.dirty {
             return None;
         }

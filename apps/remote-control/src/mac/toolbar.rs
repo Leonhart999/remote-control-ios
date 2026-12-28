@@ -23,18 +23,24 @@ pub struct Info {
     pub closed: Option<String>,
 }
 
-static INFO: Mutex<Option<Info>> = Mutex::new(None);
+#[derive(Default)]
+pub(crate) struct ToolbarInstance {
+    info: Mutex<Info>,
+    file_peer: Mutex<Option<(iroh::EndpointId, crate::files::FileTransferHandle)>>,
+    file_jobs: Mutex<Vec<crate::files::TransferJobSnapshot>>,
+}
 
 pub fn info() -> Info {
-    INFO.lock().unwrap().clone().unwrap_or_default()
+    crate::window::current_instance().toolbar.info.lock().unwrap().clone()
 }
 
 /// Once a second from the statistics loop.
 pub fn update(tone: Tone, badge: String, rows: Vec<(String, String)>, hold: bool) {
     {
-        let mut g = INFO.lock().unwrap();
-        let closed = g.as_ref().and_then(|i| i.closed.clone());
-        *g = Some(Info { tone, badge, rows, hold, closed });
+        let bar = &crate::window::current_instance().toolbar;
+        let mut g = bar.info.lock().unwrap();
+        let closed = g.closed.take();
+        *g = Info { tone, badge, rows, hold, closed };
     }
     refresh();
 }
@@ -42,10 +48,10 @@ pub fn update(tone: Tone, badge: String, rows: Vec<(String, String)>, hold: bool
 /// The session ended: why, until the window closes.
 pub fn closed(why: &str) {
     {
-        let mut g = INFO.lock().unwrap();
-        let i = g.get_or_insert_with(Info::default);
-        i.tone = Tone::Bad;
-        i.closed = Some(why.to_string());
+        let bar = &crate::window::current_instance().toolbar;
+        let mut g = bar.info.lock().unwrap();
+        g.tone = Tone::Bad;
+        g.closed = Some(why.to_string());
     }
     refresh();
 }
@@ -55,48 +61,49 @@ pub fn refresh() {
     crate::window::refresh_chrome();
 }
 
-static FILE_PEER: Mutex<Option<(iroh::EndpointId, crate::files::FileTransferHandle)>> = Mutex::new(None);
-static FILE_JOBS: Mutex<Vec<crate::files::TransferJobSnapshot>> = Mutex::new(Vec::new());
-
 pub fn set_file_transfer(target: Option<(iroh::EndpointId, crate::files::FileTransferHandle)>) {
     let empty = target.is_none();
-    *FILE_PEER.lock().unwrap() = target;
+    let bar = &crate::window::current_instance().toolbar;
+    *bar.file_peer.lock().unwrap() = target;
     if empty {
-        FILE_JOBS.lock().unwrap().clear();
+        bar.file_jobs.lock().unwrap().clear();
     }
     refresh();
 }
 
 pub fn has_file_peer() -> bool {
-    FILE_PEER.lock().unwrap().is_some()
+    crate::window::current_instance().toolbar.file_peer.lock().unwrap().is_some()
 }
 
 pub fn set_file_jobs(jobs: Vec<crate::files::TransferJobSnapshot>) {
-    *FILE_JOBS.lock().unwrap() = jobs;
+    *crate::window::current_instance().toolbar.file_jobs.lock().unwrap() = jobs;
     refresh();
 }
 
 pub fn file_jobs() -> Vec<crate::files::TransferJobSnapshot> {
-    FILE_JOBS.lock().unwrap().clone()
+    crate::window::current_instance().toolbar.file_jobs.lock().unwrap().clone()
 }
 
 pub fn send_files(sources: Vec<std::path::PathBuf>) {
     if sources.is_empty() || !crate::window::input() {
         return;
     }
-    if let Some((peer, handle)) = FILE_PEER.lock().unwrap().clone() {
+    let bar = &crate::window::current_instance().toolbar;
+    if let Some((peer, handle)) = bar.file_peer.lock().unwrap().clone() {
         let _ = handle.request(crate::files::FileCommand::Send { peer, sources });
     }
 }
 
 pub fn cancel_file_job(job_id: String) {
-    if let Some((_, handle)) = FILE_PEER.lock().unwrap().clone() {
+    let bar = &crate::window::current_instance().toolbar;
+    if let Some((_, handle)) = bar.file_peer.lock().unwrap().clone() {
         let _ = handle.request(crate::files::FileCommand::Cancel { job_id });
     }
 }
 
 pub fn retry_file_job(job_id: String) {
-    if let Some((_, handle)) = FILE_PEER.lock().unwrap().clone() {
+    let bar = &crate::window::current_instance().toolbar;
+    if let Some((_, handle)) = bar.file_peer.lock().unwrap().clone() {
         let _ = handle.request(crate::files::FileCommand::Retry { job_id });
     }
 }

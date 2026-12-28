@@ -228,6 +228,7 @@ pub(super) struct DisplayState<'a> {
     pub driver: u8,
     pub follow: VdisplaySpec,
     pub detached: bool,
+    pub detached_ids: &'a std::collections::HashSet<String>,
     pub can_popout: bool,
     pub opening: &'a [String],
     pub failed: &'a [String],
@@ -239,18 +240,24 @@ pub(super) fn displays(s: &DisplayState<'_>) -> Vec<Row> {
     if !s.list.is_empty() {
         rows.push(Row::Section(tr("显示器", "Displays").into()));
     }
-    for (idx, m) in s.list.iter().enumerate() {
-        let name = viewer_menu::monitor_label(s.list, idx);
+    let bar = viewer_menu::monitor_bar_state(s.list, s.current, s.detached, |_, active| !active && !s.can_switch);
+    for (idx, (m, chip)) in s.list.iter().zip(bar.chips).enumerate() {
+        let name = chip.label;
         let icon = if m.is_virtual { "rectangle.dashed" } else { "display" };
         let scale = if m.dpi_percent == 0 { String::new() } else { format!(" · {}%", m.dpi_percent) };
-        let spec = format!("{}×{} · {} Hz{scale}", m.width, m.height, m.hz);
+        let separate = !s.detached && viewer_menu::is_display_detached(s.detached_ids, m);
+        let mut spec = format!("{}×{} · {} Hz{scale}", m.width, m.height, m.hz);
+        if separate {
+            spec.push_str(if s.opening.contains(&m.id) { tr(" · 正在打开…", " · Opening…") }
+                else { tr(" · 已在独立窗口打开", " · In separate window") });
+        }
         rows.push(opt_rich(
             name.clone(),
             Some(spec),
             Some(icon),
-            Action::Display(idx, m.id.clone()),
-            idx == s.current,
-            s.can_switch && idx != s.current,
+            Action::Display(idx, chip.display_id),
+            chip.active,
+            !separate && !chip.locked_by_privacy && !chip.active,
         ));
         if m.is_virtual && m.kind != VDISP_KIND_PERSISTENT && !m.id.is_empty() {
             let pending = s.closing.contains(&m.id);
@@ -268,17 +275,17 @@ pub(super) fn displays(s: &DisplayState<'_>) -> Vec<Row> {
     }
 
     let mut view_rows = Vec::new();
-    if !s.detached && s.can_popout && s.list.len() > 1 {
+    if !s.detached && s.can_popout && viewer_menu::remaining_display_count(s.list, s.detached_ids) > 1 {
         let mut popouts = Vec::new();
         for (idx, m) in s.list.iter().enumerate() {
-            if m.id.is_empty() {
+            let is_opening = s.opening.contains(&m.id);
+            if m.id.is_empty() || (!is_opening && viewer_menu::is_display_detached(s.detached_ids, m)) {
                 continue;
             }
             if s.host != HostOs::Mac && s.privacy_physical && !crate::view::private_target(m, idx == s.current) {
                 continue;
             }
             let label = viewer_menu::monitor_label(s.list, idx);
-            let is_opening = s.opening.iter().any(|id| id == &m.id);
             let is_failed = s.failed.iter().any(|id| id == &m.id);
             let sub = if is_opening {
                 tr("正在打开…", "Opening…").into()
@@ -293,7 +300,7 @@ pub(super) fn displays(s: &DisplayState<'_>) -> Vec<Row> {
                 Some(if m.is_virtual { "rectangle.dashed" } else { "display" }),
                 Action::PopOut(m.id.clone(), label),
                 false,
-                !is_opening,
+                !is_opening && (s.can_switch || idx != s.current),
             ));
         }
         if !popouts.is_empty() {
@@ -498,6 +505,7 @@ mod tests {
             driver: VDRIVER_INSTALLED,
             follow: Default::default(),
             detached: false,
+            detached_ids: &Default::default(),
             can_popout: false,
             opening: &[],
             failed: &[],
@@ -538,7 +546,7 @@ mod tests {
             scale: 150, remember: true, vdisp_mem_supported: false, remember_vdisplays: false, remembered_vdisplay_count: 0,
             privacy: false, privacy_physical: false, can_switch: true,
             closing: &["mirror".to_string()].into_iter().collect(), driver: VDRIVER_INSTALLED, follow: Default::default(),
-            detached: false, can_popout: false, opening: &[], failed: &[],
+            detached: false, detached_ids: &Default::default(), can_popout: false, opening: &[], failed: &[],
         };
         let rows = displays(&state);
         assert!(has(&rows, &|a, _, en| matches!(a, Action::Dpi(_, 0)) && en));
@@ -556,7 +564,7 @@ mod tests {
             vdisp_mem_supported: false, remember_vdisplays: false, remembered_vdisplay_count: 0,
             privacy: true, privacy_physical: true, can_switch: false, closing: &Default::default(),
             driver: VDRIVER_INSTALLED, follow: Default::default(),
-            detached: false, can_popout: false, opening: &[], failed: &[],
+            detached: false, detached_ids: &Default::default(), can_popout: false, opening: &[], failed: &[],
         };
         let rows = displays(&state);
         assert!(!has(&rows, &|a, _, en| matches!(a, Action::Create(..)) && en));
@@ -582,6 +590,7 @@ mod tests {
             driver: VDRIVER_NOT_INSTALLED,
             follow: Default::default(),
             detached: false,
+            detached_ids: &Default::default(),
             can_popout: false,
             opening: &[],
             failed: &[],
@@ -644,6 +653,7 @@ mod tests {
             driver: VDRIVER_INSTALLED,
             follow: Default::default(),
             detached: false,
+            detached_ids: &Default::default(),
             can_popout: true,
             opening: &opening,
             failed: &failed,
@@ -669,6 +679,34 @@ mod tests {
         s.privacy = false;
         s.privacy_physical = false;
         s.detached = true;
+        assert!(!has(&displays(&s), &|a, _, _| matches!(a, Action::PopOut(..))));
+    }
+
+    #[test]
+    fn detached_rows_stay_listed_but_cannot_switch_or_pop_out_twice() {
+        let list = ["A", "B", "C", "D"].map(|id| MonitorDesc { id: id.into(), ..Default::default() });
+        let taken = ["B".to_string(), "C".to_string()].into_iter().collect();
+        let opening = ["C".to_string()];
+        let mut s = DisplayState {
+            host: HostOs::Mac, input: true, current: 0, list: &list, scale: 0, remember: false,
+            vdisp_mem_supported: false, remember_vdisplays: false, remembered_vdisplay_count: 0,
+            privacy: false, privacy_physical: false, can_switch: true, closing: &Default::default(),
+            driver: VDRIVER_INSTALLED, follow: Default::default(), detached: false, detached_ids: &taken,
+            can_popout: true, opening: &opening, failed: &[],
+        };
+        let rows = displays(&s);
+        assert!(rows.iter().any(|r| matches!(r, Row::Option {
+            action: Action::Display(1, id), subtitle: Some(sub), enabled: false, ..
+        } if id == "B" && sub.ends_with(tr("已在独立窗口打开", "In separate window")))));
+        assert!(!has(&rows, &|a, _, _| matches!(a, Action::PopOut(id, _) if id == "B")));
+        assert!(has(&rows, &|a, _, en| matches!(a, Action::PopOut(id, _) if id == "C") && !en));
+        assert!(has(&rows, &|a, _, en| matches!(a, Action::Display(3, id) if id == "D") && en));
+        assert!(has(&rows, &|a, _, en| matches!(a, Action::PopOut(id, _) if id == "D") && en));
+        s.can_switch = false; // A cannot be handed off if the parent is not allowed to leave it.
+        let locked = displays(&s);
+        assert!(has(&locked, &|a, _, en| matches!(a, Action::PopOut(id, _) if id == "A") && !en));
+        assert!(has(&locked, &|a, _, en| matches!(a, Action::PopOut(id, _) if id == "D") && en));
+        s.list = &list[..3]; // A is the only screen left in the parent.
         assert!(!has(&displays(&s), &|a, _, _| matches!(a, Action::PopOut(..))));
     }
 
