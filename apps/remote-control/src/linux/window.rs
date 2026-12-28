@@ -2127,6 +2127,7 @@ impl ActiveViewer {
     fn minimize(&mut self) {
         self.minimize_requested = true;
         frame_slot().set_minimized(true);
+        self.toolbar.dismiss(Instant::now(), self.fullscreen);
         self.window.set_minimized(true);
     }
 

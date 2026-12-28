@@ -39,10 +39,6 @@ const ICON_H_WIN: f32 = 26.0;
 const ICON_H_FULL: f32 = 28.0;
 const BADGE_H_WIN: f32 = 24.0;
 const BADGE_H_FULL: f32 = 28.0;
-const DISC_H_WIN: f32 = 24.0;
-const DISC_H_FULL: f32 = 28.0;
-const DISC_MIN_W_WIN: f32 = 50.0;
-const DISC_MIN_W_FULL: f32 = 52.0;
 const CHIP_H: f32 = 26.0;
 const BAR_H: f32 = 38.0;
 const BAR_FLOAT_Y: f32 = 10.0;
@@ -238,6 +234,8 @@ enum ActionIcon {
     Terminal,
     Privacy,
     Guide,
+    Minimize,
+    Disconnect,
 }
 
 /// Pure-Rust state machine for the fullscreen top-edge pill handle and floating capsule.
@@ -472,7 +470,10 @@ impl ToolbarUi {
             self.unlock_focus_pending = false;
         }
         self.popup = next;
-        self.popup_opened_at = next.map(|_| Instant::now());
+        self.popup_opened_at = match (prev, next) {
+            (None, Some(_)) => Some(Instant::now()),
+            _ => None,
+        };
         if next.is_none() {
             self.popup_anchor_x = None;
         }
@@ -759,12 +760,9 @@ impl ToolbarUi {
                 let bar_font = FontId::proportional(12.0);
                 let badge_text = badge_display_text(info, false);
                 let badge_w = 22.0 + stable_badge_text_width(ui.painter(), badge_text, bar_font.clone()) + 10.0;
-                let disc_label = disconnect_label();
-                let disc_w = DISC_MIN_W_WIN
-                    .max(ui.painter().layout_no_wrap(disc_label.to_owned(), bar_font.clone(), pal.disc_fg).size().x + 22.0);
                 let n_icons = bar_icons(window::detached(), false).count() as f32;
                 let icons_w = n_icons * ICON_W + (n_icons - 1.0) * 2.0;
-                let controls_w = badge_w + 14.0 + icons_w + 12.0 + disc_w;
+                let controls_w = badge_w + 14.0 + icons_w;
                 let status_text = status_chip_text(false);
                 let status_w = status_text.map_or(0.0, |t| {
                     10.0 + ui.painter().layout_no_wrap(t.to_owned(), FontId::proportional(11.0), pal.text).size().x + 14.0
@@ -1017,6 +1015,9 @@ impl ToolbarUi {
     ) {
         ui.spacing_mut().item_spacing.x = 0.0;
         let show_tips = self.popup.is_none();
+        let can_hover_switch = self.popup.is_some()
+            && !matches!(self.popup, Some(Popup::DisplayCreate | Popup::Unlock))
+            && !ui.input(|i| i.pointer.any_down());
         let on_glass = fullscreen && window::ENABLE_LIQUID_GLASS;
 
         // 1. Quality badge (clickable -> Stats popover)
@@ -1026,6 +1027,9 @@ impl ToolbarUi {
         }
         if badge_resp.clicked() {
             self.toggle_popup(Popup::Stats, badge_resp.rect.center().x);
+        } else if can_hover_switch && badge_resp.hovered() && self.popup != Some(Popup::Stats) {
+            self.popup_anchor_x = Some(badge_resp.rect.center().x);
+            self.set_popup(Some(Popup::Stats));
         }
 
         if fullscreen {
@@ -1060,37 +1064,36 @@ impl ToolbarUi {
             if show_tips {
                 resp = resp.on_hover_text(icon_tooltip(icon, privacy));
             }
+            let target_popup = match icon {
+                BarIcon::Monitor => Some(Popup::Display),
+                BarIcon::Quality => Some(Popup::Picture),
+                BarIcon::Audio if !detached => Some(Popup::Audio),
+                BarIcon::Audio => None,
+                BarIcon::Files => Some(Popup::Files),
+                BarIcon::More => Some(Popup::More),
+                BarIcon::Pin(_) | BarIcon::Fullscreen(_) => None,
+            };
             if icon == BarIcon::Audio && resp.secondary_clicked() {
                 audio::current().toggle_enabled();
             } else if resp.clicked() {
-                match icon {
-                    BarIcon::Monitor => self.toggle_popup(Popup::Display, resp.rect.center().x),
-                    BarIcon::Quality => self.toggle_popup(Popup::Picture, resp.rect.center().x),
-                    BarIcon::Audio => self.toggle_popup(Popup::Audio, resp.rect.center().x),
-                    BarIcon::Files => self.toggle_popup(Popup::Files, resp.rect.center().x),
-                    BarIcon::More => self.toggle_popup(Popup::More, resp.rect.center().x),
-                    BarIcon::Pin(_) => out.toggle_pin = true,
-                    BarIcon::Fullscreen(_) => out.toggle_fullscreen = true,
+                if let Some(target) = target_popup {
+                    self.toggle_popup(target, resp.rect.center().x);
+                } else {
+                    match icon {
+                        BarIcon::Pin(_) => out.toggle_pin = true,
+                        BarIcon::Fullscreen(_) => out.toggle_fullscreen = true,
+                        _ => {}
+                    }
+                }
+            } else if can_hover_switch && resp.hovered() {
+                if let Some(target) = target_popup.filter(|&t| self.popup != Some(t)) {
+                    self.popup_anchor_x = Some(resp.rect.center().x);
+                    self.set_popup(Some(target));
                 }
             }
         }
 
-        if fullscreen {
-            ui.add_space(6.0);
-            sep(ui, pal.sep_for(on_glass), 14.0);
-            ui.add_space(6.0);
-        } else {
-            ui.add_space(4.0);
-            sep(ui, pal.sep, 14.0);
-            ui.add_space(6.0);
-        }
-
-        // 3. Disconnect / Close button
-        if disconnect_btn(ui, disconnect_label(), fullscreen, on_glass, pal).clicked() {
-            out.close_window = true;
-        }
-
-        // 4. Optional status chip (released input / game mouse)
+        // 3. Optional status chip (released input / game mouse)
         if let Some(status) = status_chip_text(fullscreen) {
             ui.add_space(8.0);
             let (bg, fg) = if window::input() && !window::captured() {
@@ -1823,8 +1826,6 @@ struct Palette {
     glass_disc_bg: Color32,
     disc_hover: Color32,
     disc_down: Color32,
-    disc_fg: Color32,
-    disc_hover_fg: Color32,
     close_hover: Color32,
     close_down: Color32,
 }
@@ -1879,8 +1880,6 @@ impl Palette {
                 glass_disc_bg: Color32::from_rgba_unmultiplied(0xff, 0x3b, 0x30, 38),
                 disc_hover: Color32::from_rgb(0xff, 0x3b, 0x30),
                 disc_down: Color32::from_rgb(0xd7, 0x32, 0x28),
-                disc_fg: Color32::from_rgb(0xd9, 0x2d, 0x20),
-                disc_hover_fg: Color32::WHITE,
                 close_hover: Color32::from_rgb(0xc4, 0x2b, 0x1c),
                 close_down: Color32::from_rgb(0xa8, 0x2a, 0x1c),
             }
@@ -1932,8 +1931,6 @@ impl Palette {
                 glass_disc_bg: Color32::from_rgba_unmultiplied(0xff, 0x45, 0x3a, 61),
                 disc_hover: Color32::from_rgb(0xff, 0x45, 0x3a),
                 disc_down: Color32::from_rgb(0xd7, 0x3a, 0x30),
-                disc_fg: Color32::from_rgb(0xff, 0x75, 0x6c),
-                disc_hover_fg: Color32::WHITE,
                 close_hover: Color32::from_rgb(0xc4, 0x2b, 0x1c),
                 close_down: Color32::from_rgb(0xa8, 0x2a, 0x1c),
             }
@@ -1973,11 +1970,11 @@ fn ease_out_cubic(t: f32) -> f32 {
     1.0 - u * u * u
 }
 
-fn disconnect_label() -> &'static str {
+pub(super) fn disconnect_label() -> &'static str {
     if window::detached() {
-        tr("关闭", "Close")
+        tr("关闭窗口", "Close window")
     } else {
-        tr("断开", "Disconnect")
+        tr("断开连接", "Disconnect")
     }
 }
 
@@ -2276,36 +2273,6 @@ fn icon_btn(
         }
     }
 
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-}
-
-fn disconnect_btn(
-    ui: &mut egui::Ui,
-    label: &str,
-    fullscreen: bool,
-    on_glass: bool,
-    pal: Palette,
-) -> egui::Response {
-    let font = FontId::proportional(12.0);
-    let text_w = ui.painter().layout_no_wrap(label.to_owned(), font.clone(), pal.disc_fg).size().x;
-    let h = if fullscreen { DISC_H_FULL } else { DISC_H_WIN };
-    let min_w = if fullscreen { DISC_MIN_W_FULL } else { DISC_MIN_W_WIN };
-    let w = min_w.max(text_w + 22.0);
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
-
-    let hot = resp.hovered();
-    let down = resp.is_pointer_button_down_on();
-    let fill = match (hot, down) {
-        (true, true) => pal.disc_down,
-        (true, false) => pal.disc_hover,
-        _ => pal.disc_bg_for(on_glass),
-    };
-    let fg = if hot { pal.disc_hover_fg } else { pal.disc_fg };
-    let rad = CornerRadius::same((h * 0.5).round() as u8);
-
-    let p = ui.painter();
-    p.rect_filled(rect, rad, fill);
-    p.text(rect.center(), Align2::CENTER_CENTER, label, font, fg);
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
@@ -2807,6 +2774,28 @@ fn paint_action_icon(p: &egui::Painter, center: Pos2, kind: ActionIcon, color: C
         ActionIcon::Guide => {
             ln(&[(1.8, 3.0), (6.4, 3.8), (6.4, 11.4), (1.8, 10.6), (1.8, 3.0)]);
             ln(&[(12.2, 3.0), (7.6, 3.8), (7.6, 11.4), (12.2, 10.6), (12.2, 3.0)]);
+        }
+        ActionIcon::Minimize => {
+            p.rect_stroke(
+                Rect::from_min_max(pt(1.8, 1.8), pt(12.2, 12.2)),
+                CornerRadius::same(2),
+                stroke,
+                StrokeKind::Middle,
+            );
+            let ppp = p.ctx().pixels_per_point();
+            let snap = |v: f32| (v * ppp).round() / ppp;
+            let bar_h = (1.8 * ppp).round().max(1.0) / ppp;
+            let y0 = snap(center.y - bar_h * 0.5);
+            p.rect_filled(
+                Rect::from_min_max(Pos2::new(pt(4.3, 0.0).x, y0), Pos2::new(pt(9.7, 0.0).x, y0 + bar_h)),
+                CornerRadius::same(1),
+                color,
+            );
+        }
+        ActionIcon::Disconnect => {
+            ln(&[(6.5, 2.2), (2.8, 2.2), (2.8, 11.8), (6.5, 11.8)]);
+            ln(&[(6.2, 7.0), (11.5, 7.0)]);
+            ln(&[(9.2, 4.5), (11.6, 7.0), (9.2, 9.5)]);
         }
     }
 }

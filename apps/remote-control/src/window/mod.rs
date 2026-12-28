@@ -81,7 +81,7 @@ pub use unlock_dialog::{
     close as close_unlock_dialog, on_result as on_unlock_result, open as open_unlock_dialog,
 };
 pub use placement::{fullscreen, initial_client_size, toggle_fullscreen};
-pub(crate) use placement::{pinned, toggle_pin, video_dest, video_top_px};
+pub(crate) use placement::{minimize, pinned, toggle_pin, video_dest, video_top_px};
 
 use cursor_state::{clear_built_cursors, handle_app_cursor, refresh_cursor, set_cursor};
 use detached::{

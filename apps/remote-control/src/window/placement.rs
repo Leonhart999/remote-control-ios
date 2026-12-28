@@ -361,6 +361,10 @@ pub(crate) fn toggle_pin() {
     }
 }
 
+pub(crate) fn minimize() {
+    unsafe { let _ = ShowWindow(hwnd(), SW_MINIMIZE); }
+}
+
 /// The window fills its display without a frame, or gets its frame back.
 pub fn toggle_fullscreen() {
     let hwnd = hwnd();

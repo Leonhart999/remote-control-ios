@@ -1064,6 +1064,28 @@ pub(super) fn more_menu_items(look: &Look, detached: bool) -> Vec<CascadeItem> {
         action: CascadeAction::Mon(MonAction::MoreOpenGuide),
     });
 
+    items.push(CascadeItem::Separator);
+    items.push(CascadeItem::Row {
+        id: "more_minimize".into(),
+        label: tr("最小化", "Minimize").into(),
+        subtitle: None,
+        hint: None,
+        icon: Some(ActionIconKind::Minimize),
+        checked: false,
+        disabled: false,
+        action: CascadeAction::Mon(MonAction::MoreMinimize),
+    });
+    items.push(CascadeItem::Row {
+        id: "more_disconnect".into(),
+        label: disconnect_label(detached).into(),
+        subtitle: None,
+        hint: None,
+        icon: Some(ActionIconKind::Disconnect),
+        checked: false,
+        disabled: false,
+        action: CascadeAction::Mon(MonAction::MoreDisconnect),
+    });
+
     items
 }
 
@@ -1492,10 +1514,13 @@ pub(super) fn paint_cascade_cached(
                             .hovered_id
                             .as_ref()
                             .is_some_and(|(d, hid)| *d == depth && hid == id);
+                    let danger = matches!(action, CascadeAction::Mon(MonAction::MoreDisconnect));
                     let fg = if *disabled {
                         glass_disabled_fg
                     } else if is_hov {
                         0xffffff
+                    } else if danger {
+                        pal.red_fg
                     } else {
                         pal.text
                     };
@@ -1510,6 +1535,8 @@ pub(super) fn paint_cascade_cached(
                         glass_disabled_fg
                     } else if is_hov {
                         0xffffff
+                    } else if danger {
+                        pal.red_fg
                     } else {
                         glass_icon_fg
                     };

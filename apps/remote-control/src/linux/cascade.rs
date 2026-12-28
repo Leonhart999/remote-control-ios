@@ -66,6 +66,8 @@ pub(super) enum CascadeAction {
     ToggleInvertScroll,
     ToggleClipboardSync,
     OpenGuide,
+    Minimize,
+    Disconnect,
 }
 
 #[derive(Clone, Copy)]
@@ -482,6 +484,7 @@ fn paint_row_shell(
     p: &egui::Painter,
     rect: Rect,
     disabled: bool,
+    danger: bool,
     bg_open: bool,
     bg_down: bool,
     bg_hover: bool,
@@ -505,13 +508,26 @@ fn paint_row_shell(
             p.rect_filled(rect, CornerRadius::same(8), fill);
         }
     }
-    let fg = if disabled { pal.text3 } else { pal.text };
+    let fg = if disabled {
+        pal.text3
+    } else if danger {
+        pal.red_fg
+    } else {
+        pal.text
+    };
     if checked {
         paint_check(p, Pos2::new(rect.left() + 14.0, rect.center().y), fg);
     }
     if let Some(ic) = icon {
         let ix = rect.left() + 14.0 + if has_check { 16.0 } else { 0.0 };
-        paint_action_icon(p, Pos2::new(ix, rect.center().y), ic, if disabled { pal.text3 } else { pal.text2 });
+        let ic_col = if disabled {
+            pal.text3
+        } else if danger {
+            pal.red_fg
+        } else {
+            pal.text2
+        };
+        paint_action_icon(p, Pos2::new(ix, rect.center().y), ic, ic_col);
     }
     fg
 }
@@ -591,7 +607,7 @@ fn render_level(
                 }
                 let p = ui.painter();
                 let fg = paint_row_shell(
-                    p, rect, *disabled, false, resp.is_pointer_button_down_on(), resp.hovered(),
+                    p, rect, *disabled, matches!(action, CascadeAction::Disconnect), false, resp.is_pointer_button_down_on(), resp.hovered(),
                     *checked, *icon, has_check, pal, on_glass,
                 );
                 let mut right_x = rect.right() - 8.0;
@@ -621,7 +637,7 @@ fn render_level(
                 }
                 let p = ui.painter();
                 let fg = paint_row_shell(
-                    p, rect, *disabled, is_open, false, resp.hovered(),
+                    p, rect, *disabled, false, is_open, false, resp.hovered(),
                     false, *icon, has_check, pal, on_glass,
                 );
                 paint_chevron_right(p, Pos2::new(rect.right() - 10.0, rect.center().y), pal.text3);
@@ -652,7 +668,7 @@ fn render_level(
                 }
                 let p = ui.painter();
                 let fg = paint_row_shell(
-                    p, row_rect, *disabled, false, resp.is_pointer_button_down_on(), resp.hovered(),
+                    p, row_rect, *disabled, false, false, resp.is_pointer_button_down_on(), resp.hovered(),
                     *checked, None, false, pal, on_glass,
                 );
                 paint_label_sub(p, row_rect, row_rect.left() + 26.0, right_x, label, Some(subtitle.as_str()), fg, pal.text3);
@@ -1209,6 +1225,9 @@ fn build_more_menu(keys: &Hotkeys) -> Vec<CascadeItem> {
     }
     items.push(CascadeItem::Separator);
     items.push(CascadeItem::row(tr("快捷键指南", "Shortcut Guide"), CascadeAction::OpenGuide).icon(ActionIcon::Guide));
+    items.push(CascadeItem::Separator);
+    items.push(CascadeItem::row(tr("最小化", "Minimize"), CascadeAction::Minimize).icon(ActionIcon::Minimize));
+    items.push(CascadeItem::row(super::disconnect_label(), CascadeAction::Disconnect).icon(ActionIcon::Disconnect));
     items
 }
 
@@ -1307,6 +1326,14 @@ pub(super) fn execute_action(
         }
         CascadeAction::OpenGuide => {
             tb.set_popup(Some(Popup::Guide));
+        }
+        CascadeAction::Minimize => {
+            tb.set_popup(None);
+            out.minimize = true;
+        }
+        CascadeAction::Disconnect => {
+            tb.set_popup(None);
+            out.close_window = true;
         }
     }
 }

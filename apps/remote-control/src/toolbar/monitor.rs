@@ -240,6 +240,8 @@ pub(super) enum ActionIconKind {
     Waveform,
     PlusCircle,
     Trash,
+    Minimize,
+    Disconnect,
 }
 
 pub(super) enum MonElem {
@@ -1192,6 +1194,20 @@ pub(super) fn paint_action_icon(c: &Canvas, px: &dyn Fn(i32) -> i32, cx: i32, cy
             let rib_w = 0.95 * s;
             c.aa_segment(pt(5.7, 6.1), pt(5.7, 9.9), rib_w, col, 1.0);
             c.aa_segment(pt(8.3, 6.1), pt(8.3, 9.9), rib_w, col, 1.0);
+        }
+        ActionIconKind::Minimize => {
+            // Crisp SF-Symbols-style `minus.square` with pixel-snapped inner bar.
+            rrect(1.8, 1.8, 12.2, 12.2, 2.2);
+            let bar_h = (1.5 * s).round().max(2.0);
+            let top = (cy as f32 - bar_h * 0.5).round();
+            let l = (ox + 4.3 * s).round();
+            let r = (ox + 9.7 * s).round();
+            c.aa_round_rect_fill([l, top, r, top + bar_h], bar_h * 0.5, col, 1.0);
+        }
+        ActionIconKind::Disconnect => {
+            poly(&[(6.5, 2.2), (2.8, 2.2), (2.8, 11.8), (6.5, 11.8)]);
+            seg((6.2, 7.0), (11.5, 7.0));
+            poly(&[(9.2, 4.5), (11.6, 7.0), (9.2, 9.5)]);
         }
     }
 }

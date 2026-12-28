@@ -53,13 +53,13 @@ pub(super) fn released_note() -> &'static str {
     tr("键鼠已释放，点画面继续", "Input released — click screen to resume")
 }
 
-/// What the last button does: a window of its own closes just itself, while the
-/// main window ends the view it was opened from.
-pub(super) fn disconnect_label() -> &'static str {
-    if window::detached() {
-        tr("关闭", "Close")
+/// What the session close action does: a detached window closes just itself,
+/// while the main window ends the remote session.
+pub(super) fn disconnect_label(detached: bool) -> &'static str {
+    if detached {
+        tr("关闭窗口", "Close window")
     } else {
-        tr("断开", "Disconnect")
+        tr("断开连接", "Disconnect")
     }
 }
 
@@ -123,11 +123,6 @@ pub(super) struct Pal {
     pub(super) red: u32,
     pub(super) red_tint: u32,
     pub(super) red_fg: u32,
-    pub(super) disc_bg: u32,
-    pub(super) disc_hover: u32,
-    pub(super) disc_down: u32,
-    pub(super) disc_fg: u32,
-    pub(super) disc_hover_fg: u32,
     pub(super) danger_bg: u32,
     pub(super) danger_hover: u32,
     pub(super) danger_down: u32,
@@ -182,11 +177,6 @@ pub(super) const PAL_DARK: Pal = Pal {
     red: 0xff453a,
     red_tint: 0x3f2327,
     red_fg: 0xff756c,
-    disc_bg: 0x3c2327,
-    disc_hover: 0xe03b31,
-    disc_down: 0xc42d24,
-    disc_fg: 0xff756c,
-    disc_hover_fg: 0xffffff,
     danger_bg: 0x44292d,
     danger_hover: 0x573035,
     danger_down: 0x3b2226,
@@ -241,11 +231,6 @@ pub(super) const PAL_LIGHT: Pal = Pal {
     red: 0xe0352b,
     red_tint: 0xfdebec,
     red_fg: 0xd92d20,
-    disc_bg: 0xfdebec,
-    disc_hover: 0xe0352b,
-    disc_down: 0xc42820,
-    disc_fg: 0xd92d20,
-    disc_hover_fg: 0xffffff,
     danger_bg: 0xfdebec,
     danger_hover: 0xfad7da,
     danger_down: 0xf5c4c8,
@@ -286,7 +271,6 @@ pub(super) enum Part {
     More,
     Pin,
     Full,
-    Disconnect,
 }
 
 /// A choice in the 画面 or 声音 menu.
@@ -351,6 +335,8 @@ pub(super) enum MonAction {
     MoreTerminal,
     MoreOpenGuide,
     MoreBackFromGuide,
+    MoreMinimize,
+    MoreDisconnect,
     /// Mac host: send `mac_keys::SHORTCUTS[i]`.
     SendMacShortcut(usize),
     FilesPick,
@@ -394,15 +380,13 @@ pub(super) struct Metrics {
     pub(super) badge_h: i32,
     pub(super) icon_w: i32,
     pub(super) icon_h: i32,
-    pub(super) min_end_w: i32,
-    pub(super) end_h: i32,
     pub(super) sep_h: i32,
 }
 
 pub(super) const FONT_WEIGHT_SEMIBOLD: i32 = 600;
 
-pub(super) const IN_CAPTION: Metrics = Metrics { font: 12, badge_h: 24, icon_w: 30, icon_h: 26, min_end_w: 50, end_h: 24, sep_h: 14 };
-pub(super) const IN_BAR: Metrics = Metrics { font: 12, badge_h: 26, icon_w: 30, icon_h: 26, min_end_w: 48, end_h: 26, sep_h: 14 };
+pub(super) const IN_CAPTION: Metrics = Metrics { font: 12, badge_h: 24, icon_w: 30, icon_h: 26, sep_h: 14 };
+pub(super) const IN_BAR: Metrics = Metrics { font: 12, badge_h: 26, icon_w: 30, icon_h: 26, sep_h: 14 };
 
 /// What the controls show right now.
 pub(super) struct Look {

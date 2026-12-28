@@ -27,7 +27,7 @@ pub(super) fn tip(part: Part, look: &Look) -> Option<String> {
         return Some(t);
     }
     Some(match part {
-        Part::Badge | Part::Disconnect => return None,
+        Part::Badge => return None,
         Part::Monitor => {
             let (current, count) = window::monitors();
             if count == 0 {
@@ -109,7 +109,7 @@ pub(super) fn stable_badge_width(c: &Canvas, text: &str, font: HFONT) -> i32 {
 }
 
 pub(super) fn has_tip(part: Part) -> bool {
-    !matches!(part, Part::Badge | Part::Disconnect)
+    part != Part::Badge
 }
 
 fn tone_color(t: Tone, pal: &Pal) -> u32 {
@@ -136,8 +136,7 @@ pub(super) struct Layout {
     right: i32,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn layout(px: &dyn Fn(i32) -> i32, m: &Metrics, h: i32, x0: i32, badge_w: i32, end_w: i32, note_w: i32, look: &Look) -> Layout {
+fn layout(px: &dyn Fn(i32) -> i32, m: &Metrics, h: i32, x0: i32, badge_w: i32, note_w: i32, look: &Look) -> Layout {
     let span = |size: i32| ((h - px(size)) / 2, (h + px(size)) / 2);
     let (mut parts, mut seps) = (Vec::new(), Vec::new());
     let mut x = x0;
@@ -163,16 +162,7 @@ fn layout(px: &dyn Fn(i32) -> i32, m: &Metrics, h: i32, x0: i32, badge_w: i32, e
         parts.push((p, rect(x, t, x + w, b)));
         x += w + px(2);
     }
-    if look.full {
-        x += px(6);
-    } else {
-        x += px(4);
-        seps.push(x);
-        x += px(7);
-    }
-    let (t, b) = span(m.end_h);
-    parts.push((Part::Disconnect, rect(x, t, x + end_w, b)));
-    x += end_w;
+    x -= px(2);
     let note = look.released.then(|| {
         let r = rect(x + px(10), 0, x + px(10) + note_w + 2, h);
         x = r.right;
@@ -187,11 +177,41 @@ fn caption_pin_rect(px: &dyn Fn(i32) -> i32, x: i32, h: i32) -> RECT {
 }
 
 #[test]
+fn more_menu_ends_with_minimize_and_disconnect() {
+    let look = super::tests::test_look();
+    for full in [false, true] {
+        let mut l = super::tests::test_look();
+        l.full = full;
+        let parts: Vec<_> = layout(&|x| x, &IN_CAPTION, CAPTION, 0, 30, 0, &l)
+            .parts
+            .into_iter()
+            .map(|(p, _)| p)
+            .collect();
+        assert_eq!(parts.last(), Some(&Part::Full));
+    }
+    for detached in [false, true] {
+        let items = super::cascade::more_menu_items(&look, detached);
+        let n = items.len();
+        assert!(n >= 3);
+        assert!(matches!(items[n - 3], super::cascade::CascadeItem::Separator));
+        assert!(matches!(
+            &items[n - 2],
+            super::cascade::CascadeItem::Row { action: super::cascade::CascadeAction::Mon(MonAction::MoreMinimize), .. }
+        ));
+        assert!(matches!(
+            &items[n - 1],
+            super::cascade::CascadeItem::Row { label, action: super::cascade::CascadeAction::Mon(MonAction::MoreDisconnect), .. }
+                if label == disconnect_label(detached)
+        ));
+    }
+}
+
+#[test]
 fn pin_lives_next_to_title_and_not_in_center_strip() {
     let mut look = super::tests::test_look();
     for full in [false, true] {
         look.full = full;
-        let controls = layout(&|x| x, &IN_CAPTION, CAPTION, 0, 30, 40, 0, &look).parts;
+        let controls = layout(&|x| x, &IN_CAPTION, CAPTION, 0, 30, 0, &look).parts;
         assert!(!controls.iter().any(|(p, _)| *p == Part::Pin));
     }
     let pin = caption_pin_rect(&|x| x, 100, CAPTION);
@@ -244,7 +264,11 @@ fn paint_parts(c: &Canvas, lay: &Layout, dy: i32, h: i32, m: &Metrics, look: &Lo
     let btext = badge_text(look);
     for (part, r) in &lay.parts {
         let r = moved(r, 0, dy);
-        let pill_r = if glass { px(BAR_BTN_R) } else { (r.right - r.left).min(r.bottom - r.top) / 2 };
+        let pill_r = if glass && *part != Part::Badge {
+            px(BAR_BTN_R)
+        } else {
+            (r.right - r.left).min(r.bottom - r.top) / 2
+        };
         let hot = p.live && p.hover == Some(Hot::Part(*part));
         let down = hot && p.pressed == Some(Hot::Part(*part));
         match part {
@@ -317,25 +341,6 @@ fn paint_parts(c: &Canvas, lay: &Layout, dy: i32, h: i32, m: &Metrics, look: &Lo
                 }
                 c.circle(dot_x, cy, px(4).min(px(3) + 1), Some(rgb(tone_color(look.tone, pal))), None);
                 c.text(&rect(r.left + px(22), r.top, r.right - px(6), r.bottom), btext, p.font, rgb(fg), false);
-            }
-            Part::Disconnect => {
-                let fg = if hot { pal.disc_hover_fg } else { pal.disc_fg };
-                if glass {
-                    let (col, a) = match (hot, down) {
-                        (true, true) => pal.glass_disc_down,
-                        (true, false) => pal.glass_disc_hover,
-                        _ => pal.glass_disc_bg,
-                    };
-                    c.round_alpha(&r, pill_r, Some((rgb(col), a)), None);
-                } else {
-                    let fill = match (hot, down) {
-                        (true, true) => pal.disc_down,
-                        (true, false) => pal.disc_hover,
-                        _ => pal.disc_bg,
-                    };
-                    c.round(&r, pill_r, Some(rgb(fill)), None);
-                }
-                c.text(&r, disconnect_label(), p.font, rgb(fg), true);
             }
             _ => {
                 let pin_on = *part == Part::Pin && look.pinned;
@@ -460,7 +465,6 @@ fn draw_caption(hwnd: HWND, c: &mut Canvas) -> Vec<(Hot, RECT)> {
     let name = window::name();
     let name_w = c.text_width(&name, name_f);
     let badge_w = stable_badge_width(c, &look.badge, f);
-    let end_w = px(IN_CAPTION.min_end_w).max(c.text_width(disconnect_label(), f) + px(22));
     let note_w = c.text_width(released_note(), f);
     let active = unsafe { GetForegroundWindow() } == hwnd;
     let left = px(14);
@@ -468,7 +472,7 @@ fn draw_caption(hwnd: HWND, c: &mut Canvas) -> Vec<(Hot, RECT)> {
     let pin_gap = px(6);
     let w = c.size.right;
     let cw = px(CAP_W);
-    let mut lay = layout(&px, &IN_CAPTION, h, 0, badge_w, end_w, note_w, &look);
+    let mut lay = layout(&px, &IN_CAPTION, h, 0, badge_w, note_w, &look);
     // Centred flat in the title bar; a narrow window shifts left of the caption
     // buttons, never overlapping them (device name truncates with ellipsis).
     let controls_w = lay.parts.last().map_or(0, |(_, r)| r.right);
@@ -588,7 +592,6 @@ fn paint_cap(c: &Canvas, k: Hot, r: &RECT, hot: bool, down: bool, zoomed: bool, 
 
 struct Measured {
     badge_w: i32,
-    end_w: i32,
     note_w: i32,
     tip_w: i32,
     key_w: i32,
@@ -749,7 +752,6 @@ fn measure(st: &mut State, px: &dyn Fn(i32) -> i32, m: &Metrics, look: &Look, ti
     let value_w = look.rows.iter().map(|r| c.text_width(&r.1, tf)).max().unwrap_or(0);
     Measured {
         badge_w: stable_badge_width(c, badge_text(look), f),
-        end_w: px(m.min_end_w).max(c.text_width(disconnect_label(), f) + px(22)),
         note_w: c.text_width(released_note(), f),
         tip_w: tip_text.map_or(0, |t| c.text_width(t, tf)),
         key_w,
@@ -1394,7 +1396,7 @@ fn plan_sync(st: &mut State) -> Option<SyncPlan> {
         let m = measure(st, &px, &IN_BAR, &look, tip_str);
         let h = px(BAR_H);
         let fy = px(BAR_FLOAT_Y);
-        let lay = layout(&px, &IN_BAR, h, px(6), m.badge_w, m.end_w, m.note_w, &look);
+        let lay = layout(&px, &IN_BAR, h, px(5), m.badge_w, m.note_w, &look);
         let bar_w = lay.right + if lay.note.is_some() { px(12) } else { px(6) };
 
         let (origin, client_w) = owner_top(st.owner);
@@ -1436,7 +1438,21 @@ fn plan_sync(st: &mut State) -> Option<SyncPlan> {
             let (pop_size, has_pop) = popup_size(&px, st, &look, m.key_w, m.value_w, pal_pop);
             if has_pop && show_bar {
                 let (pw, ph) = pop_size;
-                let pl = anchored_left(origin.x, client_w, pw, st.tab_x_ratio, px(6));
+                let active_part = if st.files_menu {
+                    Some(Part::Files)
+                } else if st.monitor_menu {
+                    Some(Part::Monitor)
+                } else if st.more_menu {
+                    Some(Part::More)
+                } else if st.stats && !look.rows.is_empty() {
+                    Some(Part::Badge)
+                } else {
+                    None
+                };
+                let pl = active_part
+                    .and_then(|ap| st.parts.iter().find(|(p, _)| *p == ap))
+                    .map(|(_, br)| bar_rect.left + br.left - px(6))
+                    .unwrap_or_else(|| anchored_left(origin.x, client_w, pw, st.tab_x_ratio, px(6)));
                 let pt = bar_rect.bottom + px(4);
                 let work = work_area(st.owner);
                 let pr = clamp_rect(rect(pl, pt, pl + pw, pt + ph), &work, px(6));
@@ -1573,7 +1589,7 @@ fn plan_sync(st: &mut State) -> Option<SyncPlan> {
             } else if st.files_menu {
                 find_in(&st.caption, Hot::Part(Part::Files)).map(|b| {
                     let (w, h) = files_panel_size(&px, &look, st.files_scroll);
-                    let l = ((b.left + b.right) / 2 - w / 2)
+                    let l = (b.left - px(6))
                         .min(origin.x + client_w - w - px(6))
                         .max(origin.x + px(6));
                     clamp_rect(rect(l, tuck_top, l + w, tuck_top + h), &work, px(6))
@@ -1587,7 +1603,7 @@ fn plan_sync(st: &mut State) -> Option<SyncPlan> {
             } else if st.more_menu {
                 find_in(&st.caption, Hot::Part(Part::More)).map(|b| {
                     let (w, h) = cached_mon(st, &px, &look, pal_pop, MonPopupKind::More).size;
-                    let l = ((b.left + b.right) / 2 - w / 2).min(origin.x + client_w - w - px(6)).max(origin.x + px(6));
+                    let l = (b.left - px(6)).min(origin.x + client_w - w - px(6)).max(origin.x + px(6));
                     clamp_rect(rect(l, tuck_top, l + w, tuck_top + h), &work, px(6))
                 })
             } else if look.no_display {
@@ -1772,12 +1788,16 @@ fn place_and_paint_layered(hwnd: HWND, r: RECT, repaint: bool, paint_fn: impl Fn
 }
 
 pub(super) fn sync_ui(hwnd: HWND, dirty: SyncDirty) {
-    if crate::window::boss_hidden() {
+    let Some(owner) = with(|st| st.owner) else { return; };
+    if window::boss_hidden() || unsafe { IsIconic(owner).as_bool() } {
         let pic = window::picture();
         if crate::liquid_glass::clear_overlay(pic) {
             window::wake_present();
         }
-        if let Some((pop, tip, tab)) = with(|s| (s.pop_hwnd, s.tip_hwnd, s.tab_hwnd)) {
+        if let Some((pop, tip, tab)) = with(|s| {
+            s.collapsed_drawn = false;
+            (s.pop_hwnd, s.tip_hwnd, s.tab_hwnd)
+        }) {
             for w in [hwnd, pop, tip, tab] {
                 show(w, false);
             }
@@ -1791,7 +1811,6 @@ pub(super) fn sync_ui(hwnd: HWND, dirty: SyncDirty) {
     }).flatten() else {
         return;
     };
-    let owner = with(|st| st.owner).unwrap_or_default();
     let px = gdi::scale(owner);
     let pic = window::picture();
     let pic_rect = if !pic.0.is_null()
@@ -1932,7 +1951,7 @@ fn paint_bar_contents(c: &Canvas, st: &mut State, look: &Look, pal: &Pal) {
     let pf = |v: f32| v * k;
     let m = measure(st, &px, &IN_BAR, look, None);
     let h = px(BAR_H);
-    let lay = layout(&px, &IN_BAR, h, px(6), m.badge_w, m.end_w, m.note_w, look);
+    let lay = layout(&px, &IN_BAR, h, px(5), m.badge_w, m.note_w, look);
     let f = MeasureDc::ensure(st, &px, IN_BAR.font).bar;
     let paint = Paint {
         px: &px,

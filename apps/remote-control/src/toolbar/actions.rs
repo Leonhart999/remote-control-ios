@@ -553,6 +553,9 @@ fn set_hover(owner: HWND, k: Option<Hot>) {
         if hide_tip {
             sync_ui(toolbar(), SyncDirty::TIP_ONLY);
         }
+        if let Some(Hot::Part(p)) = k {
+            hover_switch_popup(p);
+        }
     }
 }
 
@@ -852,6 +855,17 @@ pub(super) fn run_mon_action(st: &mut State, action: MonAction) -> MonEffect {
             st.mon_hover = None;
             st.mon_pressed = None;
         }
+        MonAction::MoreMinimize => {
+            st.more_menu = false;
+            st.more_guide = false;
+            st.hover = None;
+            window::minimize();
+        }
+        MonAction::MoreDisconnect => {
+            st.more_menu = false;
+            st.more_guide = false;
+            window::disconnect();
+        }
         MonAction::SendMacShortcut(i) => {
             if let Some(k) = crate::mac_keys::SHORTCUTS.get(i) {
                 st.more_menu = false;
@@ -1102,6 +1116,41 @@ fn set_popup(field: fn(&mut State) -> &mut bool, open: impl FnOnce(bool) -> bool
     changed();
 }
 
+fn hover_switch_popup(part: Part) {
+    let field: fn(&mut State) -> &mut bool = match part {
+        Part::Badge => |s| &mut s.stats,
+        Part::Quality => |s| &mut s.menu,
+        Part::Audio => {
+            if window::detached() {
+                return;
+            }
+            |s| &mut s.audio_menu
+        }
+        Part::Files => |s| &mut s.files_menu,
+        Part::Monitor => |s| &mut s.monitor_menu,
+        Part::More => |s| &mut s.more_menu,
+        Part::Pin | Part::Full => return,
+    };
+    let should_switch = with(|s| {
+        popup(s)
+            && s.slider_drag.is_none()
+            && s.pressed.is_none()
+            && !(s.monitor_menu && s.mon_view == MonView::Create)
+            && !*field(s)
+    })
+    .unwrap_or(false);
+    if !should_switch {
+        return;
+    }
+    if part == Part::Badge && look().rows.is_empty() {
+        return;
+    }
+    if part == Part::More {
+        window::release_mouse_capture();
+    }
+    set_popup(field, |_| true);
+}
+
 fn act(part: Part) {
     match part {
         Part::Badge => {
@@ -1122,7 +1171,6 @@ fn act(part: Part) {
         }
         Part::Pin => window::toggle_pin(),
         Part::Full => window::toggle_fullscreen(),
-        Part::Disconnect => window::disconnect(),
     }
     if has_popup() {
         window::release_remote_keys();
@@ -1195,22 +1243,25 @@ unsafe fn wndproc_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 LRESULT(1)
             }
             WM_MOUSEMOVE => {
-                let again = with(|s| {
+                let next_hover = with(|s| {
                     if !s.full {
-                        return false;
+                        return None;
                     }
                     let on = part_at(s, lp).map(Hot::Part);
                     s.r_pressed = s.r_pressed.filter(|p| Some(*p) == on);
                     if on != s.hover.map(|h| h.0) {
                         s.hover = on.map(|p| (p, Instant::now()));
                         s.pressed = s.pressed.filter(|p| Some(*p) == on);
-                        return true;
+                        return Some(on);
                     }
-                    false
+                    None
                 })
-                .unwrap_or(false);
-                if again {
+                .flatten();
+                if let Some(on) = next_hover {
                     sync_ui(hwnd, SyncDirty::BAR_AND_TIP);
+                    if let Some(Hot::Part(p)) = on {
+                        hover_switch_popup(p);
+                    }
                 }
                 track(hwnd, false);
                 LRESULT(0)
