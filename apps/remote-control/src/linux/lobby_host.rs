@@ -12,12 +12,12 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow, ensure};
-use egui::ViewportId;
+use egui::{TextureId, ViewportId, epaint};
 use egui_wgpu::wgpu;
 use raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
 use winit::{
     application::ApplicationHandler,
-    dpi::LogicalSize,
+    dpi::{LogicalSize, PhysicalPosition},
     event::{DeviceEvent, DeviceId, ElementState, MouseButton, WindowEvent},
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy, OwnedDisplayHandle},
     keyboard::{ModifiersState, PhysicalKey},
@@ -574,27 +574,28 @@ impl Gpu {
     }
 }
 
-struct ActiveHost<A: LobbyApp> {
-    // Declared before `window` so `smithay_clipboard::Clipboard` drops while `wl_display` is still valid.
-    _wayland_clipboard: Option<crate::clipboard::WaylandClipboardGuard>,
-    window: Arc<Window>,
+struct WindowView {
+    // Drop native blur and the GPU surface before their window.
     _blur_guard: Option<compositor_blur::WindowBlurGuard>,
-    egui_ctx: egui::Context,
+    gpu: Gpu,
+    window: Arc<Window>,
     egui_state: egui_winit::State,
     viewport_info: egui::ViewportInfo,
-    gpu: Gpu,
-    app: A,
     next_repaint: Option<Instant>,
-    bg_time: f32,
     bg_last_step: Instant,
     modifiers: ModifiersState,
-    cursor_pos: (f64, f64),
+    cursor_pos: Option<(f64, f64)>,
     pending_touch_resize: Option<(u64, (f64, f64), winit::window::ResizeDirection)>,
     focused: bool,
     occluded: bool,
 }
 
-impl<A: LobbyApp> ActiveHost<A> {
+fn caption_buttons_px(ctx: &egui::Context) -> (f64, f64) {
+    let ppp = f64::from(ctx.pixels_per_point());
+    (f64::from(CAPTION_BTN_W) * 3.0 * ppp, f64::from(CAPTION_H) * ppp)
+}
+
+impl WindowView {
     fn schedule_repaint(&mut self, when: Instant) {
         self.next_repaint = Some(match self.next_repaint {
             Some(prev) => prev.min(when),
@@ -606,11 +607,11 @@ impl<A: LobbyApp> ActiveHost<A> {
         self.window.is_visible().unwrap_or(true) && !self.window.is_minimized().unwrap_or(false)
     }
 
-    fn advance_bg_time(&mut self, bg: &BgAmbient) {
+    fn advance_bg_time(&mut self, bg: &BgAmbient, bg_time: &mut f32) {
         let now = Instant::now();
         if bg.animate && self.focused && !self.occluded && self.drawable() {
             let dt = now.saturating_duration_since(self.bg_last_step).as_secs_f32().min(0.1);
-            self.bg_time = (self.bg_time + dt * bg.motion_speed) % 10_000.0;
+            *bg_time = (*bg_time + dt * bg.motion_speed) % 10_000.0;
         }
         self.bg_last_step = now;
     }
@@ -624,7 +625,9 @@ impl<A: LobbyApp> ActiveHost<A> {
         super::queue_paste(&mut self.egui_state, crate::clipboard::get_text());
     }
 
-    fn paint(&mut self, event_loop: &ActiveEventLoop) {
+    fn paint(
+        &mut self, event_loop: &ActiveEventLoop, egui_ctx: &egui::Context, app: &mut impl LobbyApp, bg_time: &mut f32,
+    ) {
         let size = self.window.inner_size();
         if size.width == 0 || size.height == 0 {
             return;
@@ -633,15 +636,12 @@ impl<A: LobbyApp> ActiveHost<A> {
         let maximized = self.window.is_maximized();
         MAXIMIZED.store(maximized, Ordering::Relaxed);
 
-        egui_winit::update_viewport_info(&mut self.viewport_info, &self.egui_ctx, &self.window, false);
+        egui_winit::update_viewport_info(&mut self.viewport_info, egui_ctx, &self.window, false);
         let mut raw_input = self.egui_state.take_egui_input(&self.window);
         raw_input.viewports.insert(ViewportId::ROOT, self.viewport_info.clone());
 
         let corner_radius_pt = if !maximized && self.gpu.transparent { CORNER_RADIUS_PT } else { 0.0 };
-        let app = &mut self.app;
-        let mut full_output = self.egui_ctx.run_ui(raw_input, |ui| {
-            app.ui(ui);
-        });
+        let mut full_output = egui_ctx.run_ui(raw_input, |ui| app.ui(ui));
 
         full_output.platform_output.commands.retain_mut(|command| match command {
             egui::OutputCommand::CopyText(text) => {
@@ -666,7 +666,10 @@ impl<A: LobbyApp> ActiveHost<A> {
         });
 
         if !maximized
-            && let Some(dir) = resize_edge(self.cursor_pos, (size.width, size.height), self.window.scale_factor())
+            && let Some(pos) = self.cursor_pos
+            && let Some(dir) = resize_edge(
+                pos, (size.width, size.height), self.window.scale_factor(), caption_buttons_px(egui_ctx),
+            )
         {
             full_output.platform_output.cursor_icon = resize_cursor(dir);
             full_output.platform_output.cursor_image = None;
@@ -684,7 +687,7 @@ impl<A: LobbyApp> ActiveHost<A> {
             close_requested = root.commands.iter().any(|c| matches!(c, egui::ViewportCommand::Close));
             started_drag = root.commands.iter().any(|c| matches!(c, egui::ViewportCommand::StartDrag));
             egui_winit::process_viewport_commands(
-                &self.egui_ctx,
+                egui_ctx,
                 &mut self.viewport_info,
                 root.commands.iter().filter(|c| !matches!(c, egui::ViewportCommand::Close)).cloned(),
                 &self.window,
@@ -704,12 +707,12 @@ impl<A: LobbyApp> ActiveHost<A> {
         }
 
         let ppp = full_output.pixels_per_point;
-        let prims = self.egui_ctx.tessellate(full_output.shapes, ppp);
-        let bg = self.app.bg_ambient();
-        self.advance_bg_time(&bg);
+        let prims = egui_ctx.tessellate(full_output.shapes, ppp);
+        let bg = app.bg_ambient();
+        self.advance_bg_time(&bg, bg_time);
         self.gpu.paint(
             &bg,
-            self.bg_time,
+            *bg_time,
             crate::theme::light(),
             maximized,
             ppp,
@@ -719,7 +722,7 @@ impl<A: LobbyApp> ActiveHost<A> {
         );
 
         if close_requested {
-            self.app.on_close(&self.egui_ctx);
+            app.on_close(egui_ctx);
         }
 
         if repaint_delay == Duration::ZERO {
@@ -731,131 +734,179 @@ impl<A: LobbyApp> ActiveHost<A> {
             self.schedule_repaint(Instant::now() + BG_FRAME_INTERVAL);
         }
     }
-
-    fn show(&mut self) {
-        self.bg_last_step = Instant::now();
-        self.window.set_visible(true);
-        self.window.set_minimized(false);
-        self.window.focus_window();
-        self.window.request_redraw();
-    }
 }
 
 struct Runner<A: LobbyApp, F: FnOnce(&egui::Context, usize) -> A> {
     cfg: Config,
     proxy: EventLoopProxy<UserEvent>,
-    init: Option<F>,
-    host: Option<ActiveHost<A>>,
+    init: Option<F>, // Taken on the first resumed event, independently of the window.
+    egui_ctx: egui::Context,
+    app: Option<A>,
+    _wayland_clipboard: Option<crate::clipboard::WaylandClipboardGuard>,
+    bg_time: f32,
+    inner_size: LogicalSize<f64>,
+    outer_position: Option<PhysicalPosition<i32>>,
+    maximized: bool,
+    view: Option<WindowView>,
     init_err: Option<anyhow::Error>,
 }
 
 impl<A: LobbyApp, F: FnOnce(&egui::Context, usize) -> A> Runner<A, F> {
-    fn create_host(&mut self, event_loop: &ActiveEventLoop) -> Result<ActiveHost<A>> {
+    fn open_window(&mut self, event_loop: &ActiveEventLoop) {
+        match self.create_view(event_loop) {
+            Ok(view) => {
+                MAXIMIZED.store(view.window.is_maximized(), Ordering::Relaxed);
+                view.window.request_redraw();
+                self.view = Some(view);
+                tray::notify_shown();
+            }
+            Err(err) => {
+                crate::log!("linux lobby: {err:#}");
+                if !tray::has_tray() {
+                    self.init_err = Some(err);
+                    event_loop.exit();
+                }
+            }
+        }
+    }
+
+    fn create_view(&self, event_loop: &ActiveEventLoop) -> Result<WindowView> {
         let window_icon = tray::app_icon_rgba(64)
             .and_then(|(w, h, rgba)| Icon::from_rgba(rgba, w, h).ok());
-        let attrs = Window::default_attributes()
+        let mut attrs = Window::default_attributes()
             .with_title(self.cfg.title)
             .with_name("remote-control", "remote-control")
-            .with_inner_size(LogicalSize::new(self.cfg.inner_size[0], self.cfg.inner_size[1]))
+            .with_inner_size(self.inner_size)
             .with_min_inner_size(LogicalSize::new(self.cfg.min_inner_size[0], self.cfg.min_inner_size[1]))
             .with_theme(Some(winit_theme()))
             .with_window_icon(window_icon)
             .with_decorations(false)
             .with_transparent(true)
-            .with_visible(false);
+            .with_maximized(self.maximized)
+            .with_visible(true);
+        if let Some(position) = self.outer_position {
+            attrs = attrs.with_position(position);
+        }
         let window = Arc::new(event_loop.create_window(attrs).context("create lobby window")?);
-        let wayland_clipboard = window.display_handle().ok().and_then(|h| match h.as_raw() {
-            RawDisplayHandle::Wayland(wl) => {
-                // SAFETY: `_wayland_clipboard` is dropped before `window` in `ActiveHost`.
-                Some(unsafe { crate::clipboard::attach_wayland(wl.display.as_ptr()) })
-            }
-            _ => None,
-        });
         let blur_guard = compositor_blur::attach_window(&window);
         let gpu = Gpu::new(event_loop.owned_display_handle(), window.clone())?;
 
-        let egui_ctx = egui::Context::default();
-        let proxy = self.proxy.clone();
-        egui_ctx.set_request_repaint_callback(move |info| {
-            let when = Instant::now().checked_add(info.delay).unwrap_or_else(Instant::now);
-            let _ = proxy.send_event(UserEvent::RequestRepaint { when });
-        });
-        let max_side = gpu.device.limits().max_texture_dimension_2d as usize;
+        let ctx = &self.egui_ctx;
+        // A fresh context uploads its atlas on its first pass; fonts do not exist before it.
+        if ctx.cumulative_pass_nr() > 0 {
+            let font_image = ctx.fonts(|f| f.image());
+            let tex_manager = ctx.tex_manager();
+            let mut mgr = tex_manager.write();
+            let id = TextureId::default();
+            if let Some(meta) = mgr.meta(id) {
+                let options = meta.options;
+                mgr.set(id, epaint::ImageDelta::full(font_image, options));
+            }
+            drop(mgr);
+            ctx.forget_all_images();
+        }
         let egui_state = egui_winit::State::new(
-            egui_ctx.clone(),
+            ctx.clone(),
             ViewportId::ROOT,
             event_loop,
             Some(window.scale_factor() as f32),
             Some(winit_theme()),
-            Some(max_side),
+            Some(gpu.device.limits().max_texture_dimension_2d as usize),
         );
         let mut viewport_info = egui::ViewportInfo::default();
-        egui_winit::update_viewport_info(&mut viewport_info, &egui_ctx, &window, true);
-
-        let init = self.init.take().expect("init called once");
-        let app = init(&egui_ctx, 0);
-        tray::install();
-
-        let mut host = ActiveHost {
-            _wayland_clipboard: wayland_clipboard,
-            window,
-            _blur_guard: blur_guard,
-            egui_ctx,
-            egui_state,
-            viewport_info,
-            gpu,
-            app,
+        egui_winit::update_viewport_info(&mut viewport_info, ctx, &window, true);
+        Ok(WindowView {
+            _blur_guard: blur_guard, gpu, window, egui_state, viewport_info,
             next_repaint: None,
-            bg_time: 0.0,
             bg_last_step: Instant::now(),
             modifiers: ModifiersState::empty(),
-            cursor_pos: (0.0, 0.0),
+            cursor_pos: None,
             pending_touch_resize: None,
             focused: true,
             occluded: false,
-        };
-        host.paint(event_loop);
-        if !self.cfg.hidden || tray::want_visible() || !tray::has_tray() {
-            tray::show();
-        }
-        Ok(host)
+        })
     }
 }
 
 impl<A: LobbyApp, F: FnOnce(&egui::Context, usize) -> A> ApplicationHandler<UserEvent> for Runner<A, F> {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if self.host.is_some() {
-            return;
-        }
-        match self.create_host(event_loop) {
-            Ok(host) => self.host = Some(host),
-            Err(e) => {
-                self.init_err = Some(e);
-                event_loop.exit();
+        let Some(init) = self.init.take() else { return };
+        self._wayland_clipboard = event_loop.display_handle().ok().and_then(|h| match h.as_raw() {
+            RawDisplayHandle::Wayland(wl) => {
+                // SAFETY: run keeps an owned display handle alive until this runner drops.
+                Some(unsafe { crate::clipboard::attach_wayland(wl.display.as_ptr()) })
             }
+            _ => None,
+        });
+        let proxy = self.proxy.clone();
+        self.egui_ctx.set_request_repaint_callback(move |info| {
+            let when = Instant::now().checked_add(info.delay).unwrap_or_else(Instant::now);
+            let _ = proxy.send_event(UserEvent::RequestRepaint { when });
+        });
+        self.app = Some(init(&self.egui_ctx, 0));
+        tray::install();
+        if !self.cfg.hidden || tray::want_visible() || !tray::has_tray() {
+            self.open_window(event_loop);
         }
     }
 
-    fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: UserEvent) {
-        let Some(host) = self.host.as_mut() else {
-            return;
-        };
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
-            UserEvent::RequestRepaint { when } => host.schedule_repaint(when),
-            UserEvent::Tray(tray::Cmd::Show) => host.show(),
-            UserEvent::Tray(tray::Cmd::Hide) => host.window.set_visible(false),
-            UserEvent::Tray(tray::Cmd::WatcherLost) => tray::restore_if_hidden(),
+            UserEvent::Tray(tray::Cmd::Show) => {
+                if let Some(view) = &self.view {
+                    view.window.set_minimized(false);
+                    view.window.focus_window();
+                    view.window.request_redraw();
+                    tray::notify_shown();
+                } else {
+                    self.open_window(event_loop);
+                }
+            }
+            UserEvent::Tray(tray::Cmd::Hide) => {
+                if let Some(view) = &self.view {
+                    self.maximized = view.window.is_maximized();
+                    if !self.maximized {
+                        let size = view.window.inner_size();
+                        if size.width > 0 && size.height > 0 {
+                            self.inner_size = size.to_logical(view.window.scale_factor());
+                        }
+                        self.outer_position = view.window.outer_position().ok();
+                    }
+                    // Key/button releases for the old window will be discarded by ID.
+                    self.egui_ctx.input_mut(|i| {
+                        i.keys_down.clear();
+                        i.pointer = Default::default();
+                    });
+                    CONSUMED.set(None);
+                }
+                self.view = None;
+                // The watcher can disappear after hide() checked for a tray but before this event.
+                if !tray::has_tray() {
+                    tray::restore_if_hidden();
+                }
+            }
+            UserEvent::Tray(tray::Cmd::WatcherLost) => {
+                if self.view.is_none() {
+                    tray::restore_if_hidden();
+                }
+            }
+            UserEvent::RequestRepaint { when } => {
+                if let Some(view) = &mut self.view {
+                    view.schedule_repaint(when);
+                }
+            }
             UserEvent::Refresh => {
-                host.window.set_theme(Some(winit_theme()));
-                host.schedule_repaint(Instant::now());
+                if let Some(view) = &self.view {
+                    view.window.set_theme(Some(winit_theme()));
+                    view.window.request_redraw();
+                }
             }
         }
     }
 
-    fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
-        let Some(host) = self.host.as_mut() else {
-            return;
-        };
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        let Some(host) = self.view.as_mut().filter(|v| v.window.id() == id) else { return };
+        let app = self.app.as_mut().expect("window opened after app initialization");
         match event {
             WindowEvent::ThemeChanged(theme) => {
                 if crate::theme::set_system_light(theme == winit::window::Theme::Light) {
@@ -863,13 +914,19 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, usize) -> A> ApplicationHandler<User
                 }
                 host.schedule_repaint(Instant::now());
             }
-            WindowEvent::CloseRequested => host.app.on_close(&host.egui_ctx),
+            WindowEvent::CloseRequested => app.on_close(&self.egui_ctx),
             WindowEvent::RedrawRequested => {
                 host.next_repaint = None;
-                host.paint(event_loop);
+                host.paint(event_loop, &self.egui_ctx, app, &mut self.bg_time);
             }
             WindowEvent::CursorMoved { position, .. } => {
-                host.cursor_pos = (position.x, position.y);
+                host.cursor_pos = Some((position.x, position.y));
+                if host.egui_state.on_window_event(&host.window, &event).repaint {
+                    host.schedule_repaint(Instant::now());
+                }
+            }
+            WindowEvent::CursorLeft { .. } => {
+                host.cursor_pos = None;
                 if host.egui_state.on_window_event(&host.window, &event).repaint {
                     host.schedule_repaint(Instant::now());
                 }
@@ -878,7 +935,11 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, usize) -> A> ApplicationHandler<User
                 if !host.window.is_maximized() =>
             {
                 let size = host.window.inner_size();
-                if let Some(dir) = resize_edge(host.cursor_pos, (size.width, size.height), host.window.scale_factor()) {
+                if let Some(pos) = host.cursor_pos
+                    && let Some(dir) = resize_edge(
+                        pos, (size.width, size.height), host.window.scale_factor(), caption_buttons_px(&self.egui_ctx),
+                    )
+                {
                     let _ = host.window.drag_resize_window(dir);
                     return;
                 }
@@ -892,22 +953,16 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, usize) -> A> ApplicationHandler<User
                     winit::event::TouchPhase::Started if !host.window.is_maximized() => {
                         let size = host.window.inner_size();
                         let pos = (touch.location.x, touch.location.y);
-                        let on_caption_btns = pos.1 < f64::from(CAPTION_H) * scale
-                            && pos.0 >= size.width as f64 - f64::from(CAPTION_BTN_W) * 3.0 * scale;
-                        host.pending_touch_resize = if on_caption_btns {
-                            None
-                        } else {
-                            crate::winit_util::touch_resize_edge(pos, (size.width, size.height), scale)
-                                .filter(|dir| {
-                                    !matches!(
-                                        dir,
-                                        winit::window::ResizeDirection::North
-                                            | winit::window::ResizeDirection::NorthWest
-                                            | winit::window::ResizeDirection::NorthEast
-                                    )
-                                })
-                                .map(|dir| (touch.id, pos, dir))
-                        };
+                        host.pending_touch_resize = crate::winit_util::touch_resize_edge(
+                            pos, (size.width, size.height), scale, caption_buttons_px(&self.egui_ctx),
+                        )
+                        .filter(|dir| !matches!(
+                            dir,
+                            winit::window::ResizeDirection::North
+                                | winit::window::ResizeDirection::NorthWest
+                                | winit::window::ResizeDirection::NorthEast
+                        ))
+                        .map(|dir| (touch.id, pos, dir));
                     }
                     winit::event::TouchPhase::Moved => {
                         if let Some((id, start, dir)) = host.pending_touch_resize
@@ -942,7 +997,7 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, usize) -> A> ApplicationHandler<User
             WindowEvent::Focused(focused) => {
                 host.focused = focused;
                 if !focused {
-                    host.app.on_focus_lost();
+                    app.on_focus_lost();
                     host.modifiers = ModifiersState::empty();
                     host.pending_touch_resize = None;
                     CONSUMED.set(None);
@@ -975,6 +1030,15 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, usize) -> A> ApplicationHandler<User
                 {
                     host.paste_text();
                 }
+                match &other {
+                    WindowEvent::Resized(size)
+                        if !host.window.is_maximized() && size.width > 0 && size.height > 0 =>
+                    {
+                        self.inner_size = size.to_logical(host.window.scale_factor());
+                    }
+                    WindowEvent::Moved(position) if !host.window.is_maximized() => self.outer_position = Some(*position),
+                    _ => {}
+                }
                 if resp.repaint || matches!(other, WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. }) {
                     host.schedule_repaint(Instant::now());
                 }
@@ -983,7 +1047,7 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, usize) -> A> ApplicationHandler<User
     }
 
     fn device_event(&mut self, _event_loop: &ActiveEventLoop, _id: DeviceId, event: DeviceEvent) {
-        let Some(host) = self.host.as_mut() else {
+        let Some(host) = self.view.as_mut() else {
             return;
         };
         if let DeviceEvent::MouseMotion { delta } = event
@@ -994,7 +1058,9 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, usize) -> A> ApplicationHandler<User
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        let Some(host) = self.host.as_mut() else {
+        let Some(host) = self.view.as_mut() else {
+            tray::set_drawable(false);
+            event_loop.set_control_flow(ControlFlow::Wait);
             return;
         };
         tray::set_drawable(host.drawable());
@@ -1013,9 +1079,11 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, usize) -> A> ApplicationHandler<User
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
-        if let Some(mut host) = self.host.take() {
-            host.app.on_exit();
+        self.view = None;
+        if let Some(mut app) = self.app.take() {
+            app.on_exit();
         }
+        self._wayland_clipboard = None;
     }
 }
 
@@ -1031,7 +1099,14 @@ where
     tray::set_host(move |cmd| {
         let _ = tray_proxy.send_event(UserEvent::Tray(cmd));
     });
-    let mut runner = Runner { cfg, proxy, init: Some(init), host: None, init_err: None };
+    // run_app consumes the loop; keep wl_display alive until the runner (and clipboard) drops.
+    let _display = event_loop.owned_display_handle();
+    let mut runner = Runner {
+        inner_size: LogicalSize::new(cfg.inner_size[0], cfg.inner_size[1]),
+        cfg, proxy, init: Some(init), egui_ctx: egui::Context::default(), app: None,
+        _wayland_clipboard: None, bg_time: 0.0, outer_position: None, maximized: false,
+        view: None, init_err: None,
+    };
     event_loop.run_app(&mut runner).context("run lobby event loop")?;
     if let Some(err) = runner.init_err {
         return Err(err);

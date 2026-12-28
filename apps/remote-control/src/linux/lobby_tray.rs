@@ -233,13 +233,16 @@ pub fn want_visible() -> bool {
 pub fn show() {
     WANT_VISIBLE.store(true, Ordering::SeqCst);
     tell_host(Cmd::Show);
+}
+
+pub(crate) fn notify_shown() {
     if let Some(hs) = HANDLERS.get() {
         (hs.shown)();
     }
 }
 
 pub(super) fn restore_if_hidden() {
-    if !want_visible() && !QUITTING.load(Ordering::SeqCst) {
+    if !QUITTING.load(Ordering::SeqCst) {
         show();
     }
 }

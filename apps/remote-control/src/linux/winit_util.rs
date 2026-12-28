@@ -19,12 +19,22 @@ pub(crate) fn winit_theme() -> Theme {
     if theme::light() { Theme::Light } else { Theme::Dark }
 }
 
-pub(crate) fn resize_edge(pos: (f64, f64), size: (u32, u32), scale: f64) -> Option<ResizeDirection> {
-    resize_edge_with_border(pos, size, scale, RESIZE_BORDER_PT)
+pub(crate) fn resize_edge(
+    pos: (f64, f64),
+    size: (u32, u32),
+    scale: f64,
+    exclude_top_right_px: (f64, f64),
+) -> Option<ResizeDirection> {
+    resize_edge_with_border(pos, size, scale, RESIZE_BORDER_PT, exclude_top_right_px)
 }
 
-pub(crate) fn touch_resize_edge(pos: (f64, f64), size: (u32, u32), scale: f64) -> Option<ResizeDirection> {
-    resize_edge_with_border(pos, size, scale, TOUCH_RESIZE_BORDER_PT)
+pub(crate) fn touch_resize_edge(
+    pos: (f64, f64),
+    size: (u32, u32),
+    scale: f64,
+    exclude_top_right_px: (f64, f64),
+) -> Option<ResizeDirection> {
+    resize_edge_with_border(pos, size, scale, TOUCH_RESIZE_BORDER_PT, exclude_top_right_px)
 }
 
 fn resize_edge_with_border(
@@ -32,9 +42,14 @@ fn resize_edge_with_border(
     size: (u32, u32),
     scale: f64,
     border_pt: f64,
+    exclude_top_right_px: (f64, f64),
 ) -> Option<ResizeDirection> {
-    let border = border_pt * scale;
     let (w, h) = (size.0 as f64, size.1 as f64);
+    let (ex_w, ex_h) = exclude_top_right_px;
+    if ex_w > 0.0 && ex_h > 0.0 && pos.1 < ex_h && pos.0 >= w - ex_w {
+        return None;
+    }
+    let border = border_pt * scale;
     let left = pos.0 < border;
     let right = pos.0 >= w - border;
     let top = pos.1 < border;
@@ -252,4 +267,46 @@ pub(crate) fn load_cjk_font() -> Option<egui::FontData> {
     match_font(":lang=zh-cn").or_else(|| {
         FALLBACK.iter().find_map(|p| read_font_file(PathBuf::from(p), 0))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{resize_edge, touch_resize_edge, ResizeDirection::*};
+
+    #[test]
+    fn caption_buttons_win_over_top_right_resize_even_with_zoom() {
+        let size = (1000, 600);
+        let scale = 1.5;
+        let ppp = scale * 1.25;
+        let buttons = (3.0 * 46.0 * ppp, 34.0 * ppp);
+        let left = f64::from(size.0) - buttons.0;
+
+        for hit in [resize_edge, touch_resize_edge] {
+            for pos in [(left, 0.0), (999.0, 0.0), (999.0, buttons.1 - 0.5)] {
+                assert_eq!(hit(pos, size, scale, buttons), None, "caption at {pos:?}");
+            }
+            assert_eq!(hit((left - 0.5, 0.0), size, scale, buttons), Some(North));
+            assert_eq!(hit((999.0, buttons.1), size, scale, buttons), Some(East));
+            assert_eq!(hit((999.0, 0.0), size, scale, (0.0, 0.0)), Some(NorthEast));
+        }
+    }
+
+    #[test]
+    fn other_resize_directions_and_touch_border_are_preserved() {
+        let size = (640, 480);
+        let buttons = (138.0, 34.0);
+        for hit in [resize_edge, touch_resize_edge] {
+            for (pos, expected) in [
+                ((0.0, 0.0), NorthWest), ((320.0, 0.0), North),
+                ((0.0, 240.0), West), ((639.0, 240.0), East),
+                ((0.0, 479.0), SouthWest), ((320.0, 479.0), South),
+                ((639.0, 479.0), SouthEast),
+            ] {
+                assert_eq!(hit(pos, size, 1.0, buttons), Some(expected), "edge at {pos:?}");
+            }
+            assert_eq!(hit((320.0, 240.0), size, 1.0, buttons), None);
+        }
+        assert_eq!(resize_edge((12.0, 240.0), size, 1.0, buttons), None);
+        assert_eq!(touch_resize_edge((12.0, 240.0), size, 1.0, buttons), Some(West));
+    }
 }

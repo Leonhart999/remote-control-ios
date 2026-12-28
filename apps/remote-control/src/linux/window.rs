@@ -2340,7 +2340,7 @@ impl ActiveViewer {
             && let Some(pos) = self.cursor_phys
             && let Some(dir) = {
                 let sz = self.window.inner_size();
-                resize_edge(pos, (sz.width, sz.height), self.window.scale_factor())
+                resize_edge(pos, (sz.width, sz.height), self.window.scale_factor(), self.caption_buttons_px())
             }
         {
             out.platform_output.cursor_icon = resize_cursor(dir);
@@ -2442,8 +2442,13 @@ impl ActiveViewer {
         self.cursor_phys.is_some_and(|p| self.chrome_at(p))
     }
 
+    fn caption_buttons_px(&self) -> (f64, f64) {
+        let ppp = f64::from(self.ctx.pixels_per_point());
+        (f64::from(toolbar::CAP_BTN_W) * 3.0 * ppp, f64::from(toolbar::CAPTION_H) * ppp)
+    }
+
     fn chrome_at(&self, pos: (f64, f64)) -> bool {
-        let s = self.window.scale_factor();
+        let s = f64::from(self.ctx.pixels_per_point());
         let lp = Pos2::new((pos.0 / s) as f32, (pos.1 / s) as f32);
         let screen_w = self.window.inner_size().width as f32 / s as f32;
         self.toolbar.pointer_over_chrome(lp, self.fullscreen, screen_w)
@@ -2484,7 +2489,9 @@ impl ActiveViewer {
     fn touch_resize(&self, pos: (f64, f64)) -> bool {
         let sz = self.window.inner_size();
         if !self.fullscreen && !self.window.is_maximized() && !self.game_mouse
-            && let Some(dir) = crate::winit_util::touch_resize_edge(pos, (sz.width, sz.height), self.window.scale_factor())
+            && let Some(dir) = crate::winit_util::touch_resize_edge(
+                pos, (sz.width, sz.height), self.window.scale_factor(), self.caption_buttons_px(),
+            )
         {
             let _ = self.window.drag_resize_window(dir);
             return true;
@@ -2880,7 +2887,7 @@ impl ApplicationHandler<WinCmd> for ViewerApp {
                 if button == MouseButton::Left && matches!(v.touch, Some((_, TouchTarget::Remote))) {
                     return;
                 }
-                // Borderless windowed edge resize (outer 6pt border takes priority over chrome).
+                // Caption buttons keep their clicks even on the outer resize border.
                 if down
                     && button == MouseButton::Left
                     && !v.fullscreen
@@ -2890,7 +2897,7 @@ impl ApplicationHandler<WinCmd> for ViewerApp {
                 {
                     let sz = v.window.inner_size();
                     if let Some(dir) =
-                        resize_edge(pos, (sz.width, sz.height), v.window.scale_factor())
+                        resize_edge(pos, (sz.width, sz.height), v.window.scale_factor(), v.caption_buttons_px())
                     {
                         let _ = v.window.drag_resize_window(dir);
                         return;
@@ -2986,7 +2993,10 @@ impl ApplicationHandler<WinCmd> for ViewerApp {
             WindowEvent::Touch(ref touch) => {
                 if v.window.window_handle().is_ok_and(|h| matches!(h.as_raw(), RawWindowHandle::Wayland(_))) {
                     if !v.wayland_touch_for_chrome(touch) { return; }
-                } else if touch.phase == TouchPhase::Started && v.touch_resize((touch.location.x, touch.location.y)) {
+                } else if touch.phase == TouchPhase::Started
+                    && !v.chrome_at((touch.location.x, touch.location.y))
+                    && v.touch_resize((touch.location.x, touch.location.y))
+                {
                     return;
                 }
                 let cancelled = touch.phase == TouchPhase::Cancelled;

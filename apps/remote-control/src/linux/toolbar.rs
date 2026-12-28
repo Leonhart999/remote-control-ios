@@ -33,7 +33,7 @@ use crate::{
 
 /// Windowed custom title bar height in logical points (matches Windows `CAPTION = 34`).
 pub(crate) const CAPTION_H: f32 = 34.0;
-const CAP_BTN_W: f32 = 46.0;
+pub(crate) const CAP_BTN_W: f32 = 46.0;
 const ICON_W: f32 = 30.0;
 const ICON_H_WIN: f32 = 26.0;
 const ICON_H_FULL: f32 = 28.0;
