@@ -171,6 +171,7 @@ impl RoomCommand {
                     Self::NormalizeRoom { .. } | Self::EncodeRoom { .. } => "peers",
                     _ => "room",
                 },
+                RoomError::PublicPeerCannotRelay => "relay_peer",
                 RoomError::InvalidPeer => "peers.uri",
                 RoomError::InvalidPublicKey | RoomError::ConflictingPublicKey => "peers.public_key",
                 RoomError::PinRequiresSecureMode => "secure_mode",

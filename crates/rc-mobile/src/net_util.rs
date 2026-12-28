@@ -6,6 +6,8 @@ use std::{
 };
 
 use anyhow::{Result, anyhow};
+use crate::easytier_plugin::SharedRoomPorts;
+use rc_net::select::EasyTierTransport;
 use iroh::{
     Endpoint, EndpointAddr, EndpointId, RelayMap, RelayMode, RelayUrl, SecretKey,
     endpoint::presets,
@@ -16,13 +18,24 @@ use rc_proto::proto::{ALPN, MEET_ALPN};
 pub use rc_net::net::*;
 pub use rc_net::select::same_relay;
 
+pub(crate) fn room_transport(ports: &SharedRoomPorts, id: EndpointId, addr: SocketAddr) -> Option<EasyTierTransport> {
+    if addr.ip().to_canonical() != Ipv4Addr::LOCALHOST { return None; }
+    ports.lock().unwrap().get(&id).filter(|f| f.port == addr.port()).map(|f| f.transport)
+}
+
+pub(crate) fn room_path_sample(ports: &SharedRoomPorts, conn: &iroh::endpoint::Connection) -> Option<(PathId, PathKind, f64)> {
+    selected_path_sample_with(conn, |id, addr| room_transport(ports, id, addr))
+}
+
+pub(crate) fn has_direct_route(ports: &SharedRoomPorts, conn: &iroh::endpoint::Connection) -> bool {
+    conn.paths().iter().any(|p| matches!(p.remote_addr(), iroh::TransportAddr::Ip(sa)
+        if room_transport(ports, conn.remote_id(), *sa) != Some(EasyTierTransport::SelfHostedRelay)))
+}
+
 /// The path selector shared with the Windows host (`rc_net::select`).
-fn selector(ports: crate::easytier_plugin::SharedRoomPorts) -> Arc<rc_net::select::Prefer> {
+fn selector(ports: SharedRoomPorts) -> Arc<rc_net::select::Prefer> {
     Arc::new(rc_net::select::Prefer::new(|u| public_index(u).is_some())
-        .with_easytier_transport(move |id, addr| {
-            if addr.ip().to_canonical() != Ipv4Addr::LOCALHOST { return None; }
-            ports.lock().unwrap().get(&id).filter(|f| f.port == addr.port()).and_then(|f| f.transport)
-        }))
+        .with_easytier_transport(move |id, addr| room_transport(&ports, id, addr)))
 }
 
 pub fn build_relay_map(own: &[RelayUrl], extra: &[RelayUrl], keep_own: bool, public: bool) -> RelayMap {
@@ -284,7 +297,7 @@ pub async fn create_endpoint(
     own_relays: &[RelayUrl],
     detoured: bool,
     public: bool,
-    ports: crate::easytier_plugin::SharedRoomPorts,
+    ports: SharedRoomPorts,
 ) -> Result<Endpoint> {
     let map = build_relay_map(own_relays, &[], true, public);
     let mut builder = Endpoint::builder(presets::Minimal)
@@ -313,7 +326,7 @@ pub async fn create_session_endpoint(
     relay_only: bool,
     public: bool,
     token: &str,
-    ports: crate::easytier_plugin::SharedRoomPorts,
+    ports: SharedRoomPorts,
 ) -> Result<(Endpoint, Vec<RelayUrl>)> {
     let map = build_session_relay_map(own_relays, extra_relays, relay_only, public, token);
     let routes = map.urls();

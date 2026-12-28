@@ -23,6 +23,7 @@ pub(crate) fn forward_field((addr, transport): Forward) -> String {
     match transport {
         Some(EasyTierTransport::Udp) => format!("{addr}@udp"),
         Some(EasyTierTransport::Tcp) => format!("{addr}@tcp"),
+        Some(EasyTierTransport::SelfHostedRelay) => format!("{addr}@relay"),
         None => addr.to_string(),
     }
 }
@@ -50,6 +51,30 @@ pub(crate) fn set_viewer_forward(local: EndpointId, remote: EndpointId, forward:
     if let Some((a, Some(t))) = forward { table.insert(remote, (a, t)); } else { table.remove(&remote); }
 }
 
+// iroh's Connection exposes the remote identity but not the local endpoint.
+// Associate each handshake with its endpoint's live classifier for HUD and host stats.
+type Classifier = dyn Fn(EndpointId, SocketAddr) -> Option<EasyTierTransport> + Send + Sync;
+type ConnRoutes = std::collections::HashMap<usize, (iroh::endpoint::WeakConnectionHandle, std::sync::Weak<Classifier>)>;
+static CONN_ROUTES: std::sync::LazyLock<std::sync::Mutex<ConnRoutes>> = std::sync::LazyLock::new(Default::default);
+
+struct RouteHook(Arc<Classifier>);
+impl std::fmt::Debug for RouteHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("RouteHook") }
+}
+impl iroh::endpoint::EndpointHooks for RouteHook {
+    async fn after_handshake(&self, conn: &Connection) -> iroh::endpoint::AfterHandshakeOutcome {
+        let mut routes = CONN_ROUTES.lock().unwrap();
+        routes.retain(|_, (c, _)| c.upgrade().is_some());
+        routes.insert(conn.stable_id(), (conn.weak_handle(), Arc::downgrade(&self.0)));
+        iroh::endpoint::AfterHandshakeOutcome::accept()
+    }
+}
+
+fn observed_route(conn: &Connection, addr: SocketAddr) -> Option<EasyTierTransport> {
+    if addr.ip() != std::net::Ipv4Addr::LOCALHOST { return None; }
+    let classify = CONN_ROUTES.lock().unwrap().get(&conn.stable_id())?.1.upgrade()?;
+    classify(conn.remote_id(), addr)
+}
 #[cfg(any(test, feature = "desktop"))]
 use crate::proto::ALPN;
 
@@ -69,12 +94,12 @@ pub use rc_proto::proto::CLOSE_USER_EXIT;
 #[cfg(test)]
 #[test]
 fn easytier_viewer_classifier_is_live_and_scoped_by_socket_peer_and_address() {
-    use EasyTierTransport::{Tcp, Udp};
+    use EasyTierTransport::{SelfHostedRelay, Tcp, Udp};
     let (a, b, peer, other) = (SecretKey::generate().public(), SecretKey::generate().public(),
         SecretKey::generate().public(), SecretKey::generate().public());
     let addr = "127.0.0.1:4101".parse().unwrap();
     let (first, second) = (viewer_table(a), viewer_table(b));
-    for kind in [Tcp, Udp] {
+    for kind in [Tcp, SelfHostedRelay, Udp] {
         set_viewer_forward(a, peer, Some((addr, Some(kind))));
         assert_eq!(observed(&first, peer, addr), Some(kind));
         assert_eq!(observed(&first, peer, "127.0.0.1:4102".parse().unwrap()), None);
@@ -189,10 +214,10 @@ pub async fn viewer_endpoint(
     let ca = rc_relay::tls::ca_with_pins(relays.configured().map(|(url, _)| url));
     let prefer = Prefer::with_classifier(is_public, egress_kind).with_primary_snapshot(primary_relays.unwrap_or_default());
     let table = viewer_table(secret.public());
-    let prefer = prefer.with_easytier_transport(move |id, addr| observed(&table, id, addr));
-    let b = builder(secret, transport_config(), ca, prefer)
-        .await
-        .alpns(Vec::new());
+    let classify: Arc<Classifier> = Arc::new(move |id, addr| observed(&table, id, addr));
+    let routes = RouteHook(classify.clone());
+    let prefer = prefer.with_easytier_transport(move |id, addr| classify(id, addr));
+    let b = builder(secret, transport_config(), ca, prefer).await.hooks(routes).alpns(Vec::new());
     bind(b, relays.map_no_learn(), ip).await
 }
 
@@ -203,11 +228,19 @@ const NODE_UDP_PORT: u16 = 47820;
 pub async fn node_endpoint(secret: SecretKey, relays: &Relays, #[cfg(feature = "desktop")] plugin: &Arc<crate::plugin_easytier::Plugin>) -> Result<Endpoint> {
     let prefer = Prefer::with_classifier(is_public, egress_kind);
     #[cfg(feature = "desktop")]
-    let prefer = {
+    let (prefer, routes) = {
         let plugin = plugin.clone();
-        prefer.with_easytier_transport(move |id, addr| plugin.forward(id).filter(|(a, _)| *a == addr).and_then(|(_, t)| t))
+        let classify: Arc<Classifier> = Arc::new(move |id, addr| {
+            if addr.ip() != std::net::Ipv4Addr::LOCALHOST { return None; }
+            plugin.forward(id).filter(|(a, _)| *a == addr).and_then(|(_, t)| t)
+                .or_else(|| plugin.inbound_port(addr))
+        });
+        let routes = RouteHook(classify.clone());
+        (prefer.with_easytier_transport(move |id, addr| classify(id, addr)), routes)
     };
     let b = builder(secret, meet_transport_config(), rc_relay::tls::ca(), prefer).await;
+    #[cfg(feature = "desktop")]
+    let b = b.hooks(routes);
     bind(b.prefer_udp_port(NODE_UDP_PORT), relays.map(), true).await
 }
 
@@ -398,18 +431,26 @@ pub fn selected_path(conn: &Connection) -> (PathKind, String, f64) {
     for p in conn.paths().iter() {
         if p.is_selected() {
             let rtt = p.rtt().as_secs_f64() * 1000.0;
-            return match p.remote_addr() {
-                TransportAddr::Relay(u) if public_index(u).is_some() => (PathKind::Public, u.to_string(), rtt),
-                TransportAddr::Relay(u) => (PathKind::Relay, u.to_string(), rtt),
-                TransportAddr::Ip(sa) => (PathKind::Direct, describe_ip(sa), rtt),
-                other => (PathKind::Direct, format!("{other:?}"), rtt),
+            let kind = path_kind_with(p.remote_addr(), |sa| observed_route(conn, sa));
+            let addr = match p.remote_addr() {
+                TransportAddr::Ip(sa) if kind == PathKind::Relay => format!("EasyTier relay {sa}"),
+                TransportAddr::Ip(sa) => describe_ip(sa),
+                TransportAddr::Relay(u) => u.to_string(),
+                other => format!("{other:?}"),
             };
+            return (kind, addr, rtt);
         }
     }
     (PathKind::None, String::new(), 0.0)
 }
 
-pub use rc_net::net::selected_path as selected_path_kind_rtt;
+pub fn selected_path_sample(conn: &Connection) -> Option<(iroh::endpoint::PathId, PathKind, f64)> {
+    selected_path_sample_with(conn, |_, addr| observed_route(conn, addr))
+}
+
+pub fn selected_path_kind_rtt(conn: &Connection) -> (PathKind, f64) {
+    selected_path_sample(conn).map_or((PathKind::None, 0.0), |(_, kind, rtt)| (kind, rtt))
+}
 
 /// A LAN address the connection reaches the other side on: the selected path
 /// if it is one, else any other live direct path to a LAN address. A device
@@ -505,7 +546,8 @@ pub fn selected_path_loss_stats(conn: &Connection) -> Option<(PathId, u64, u64)>
 /// with the most sent bytes (returning that path's own bandwidth, kind, and RTT).
 pub fn pacing_path(conn: &Connection) -> (Option<u64>, PathKind, f64) {
     let paths = conn.paths();
-    select_pacing_path(paths.iter(), |p| p.is_selected(), |p| path_kind(p.remote_addr()), |p| p.stats())
+    select_pacing_path(paths.iter(), |p| p.is_selected(),
+        |p| path_kind_with(p.remote_addr(), |sa| observed_route(conn, sa)), |p| p.stats())
 }
 
 #[cfg(feature = "desktop")]

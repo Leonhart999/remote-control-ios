@@ -356,13 +356,26 @@ class MainActivity : ComponentActivity() {
                 pendingRoom = vm.decodeRoom(code)
                 if (pendingRoom == null) vm.showToast(if (zh) "房间码无效" else "Invalid room code")
             }
+            fun importOrPaste(code: String, showToastResult: Boolean = false) {
+                if (code.startsWith("rcet1:")) previewRoom(code)
+                else vm.pasteCode(code, showToastResult)
+            }
             pendingRoom?.let { room ->
                 androidx.compose.material3.AlertDialog(
                     onDismissRequest = { pendingRoom = null },
                     title = { Text(if (!zh) "Import EasyTier room?" else "导入 EasyTier 房间？") },
-                    text = { Text(room.name + "\n" + room.peers.joinToString("\n") { it.line } +
-                        "\n" + if (room.secureMode) (if (zh) "安全模式：开" else "Secure mode: on")
-                        else (if (zh) "安全模式：关" else "Secure mode: off")) },
+                    text = { Text(buildString {
+                        room.relayPeer?.let {
+                            appendLine(if (zh) "导入即允许直连失败时经此自建节点中转音视频：" else
+                                "Importing allows media to use this self-hosted relay if direct connection fails:")
+                            appendLine(it.line)
+                            appendLine()
+                        } ?: appendLine(if (zh) "仅直连：未授权备用中继。" else "Direct only: no fallback relay authorized.")
+                        appendLine(room.name)
+                        room.peers.forEach { appendLine(it.line) }
+                        append(if (room.secureMode) (if (zh) "安全模式：开" else "Secure mode: on")
+                            else (if (zh) "安全模式：关" else "Secure mode: off"))
+                    }) },
                     confirmButton = { androidx.compose.material3.TextButton(onClick = {
                         if (!vm.saveRoom(room, state.easyTier.enabled)) vm.showToast(if (!zh) "Could not save the EasyTier room." else "无法保存 EasyTier 房间。")
                         pendingRoom = null
@@ -710,7 +723,7 @@ class MainActivity : ComponentActivity() {
                                     onOpenSettings = { settingsOpen = true },
                                     onRefreshScan = { vm.triggerScan(this@MainActivity) },
                                     onToggleOrientation = { toggleOrientation() },
-                                    onPasteCode = { vm.pasteCode(it) },
+                                    onPasteCode = { importOrPaste(it) },
                                     onClearPasteFeedback = { vm.clearPasteFeedback() },
                                     onOpenScanner = { qrScannerOpen = true },
                                     openAddSheetTrigger = openAddSheetTrigger,
@@ -806,8 +819,7 @@ class MainActivity : ComponentActivity() {
                                             val receive = relayScanReceiver
                                             relayScanReceiver = null
                                             if (receive != null) receive(code)
-                                            else if (code.startsWith("rcet1:")) previewRoom(code)
-                                            else vm.pasteCode(code, showToastResult = true)
+                                            else importOrPaste(code, showToastResult = true)
                                         },
                                         onSwitchToPaste = {
                                             qrScannerOpen = false

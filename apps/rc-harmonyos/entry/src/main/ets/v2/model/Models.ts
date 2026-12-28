@@ -1106,6 +1106,7 @@ export interface EasyTierRoom {
   readonly name: string;
   readonly secret: string;
   readonly peers: EasyTierPeer[];
+  readonly relay_peer?: EasyTierPeer | null;
   readonly secure_mode: boolean;
 }
 

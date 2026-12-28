@@ -10,6 +10,8 @@ struct EasyTierSettingsSection: View {
     let onScanQR: () -> Void
     let onEditNodes: () -> Void
     let onShareCode: (String) -> Void
+    @State private var relayLine = ""
+    @State private var pendingImport: EasyTierRoom?
     @State private var secureMode = false
     @State private var roomName = ""
     @State private var roomSecret = ""
@@ -17,8 +19,18 @@ struct EasyTierSettingsSection: View {
     @State private var feedback: Feedback?
     @State private var loaded = false
 
-    private var draftRoom: EasyTierRoom {
-        EasyTierRoom(name: roomName, secret: roomSecret, peers: peers, secureMode: secureMode)
+    private func draftRoom() throws -> EasyTierRoom {
+        let line = relayLine.trimmingCharacters(in: .whitespacesAndNewlines)
+        let relay = line.isEmpty ? nil : (try model.bridge.rooms.parsePeers([line]).first)
+        return EasyTierRoom(name: roomName, secret: roomSecret, peers: peers, secureMode: secureMode, relayPeer: relay)
+    }
+
+    private func saveDraft(enable: Bool? = nil) {
+        do {
+            feedback = model.saveEasyTierRoom(try draftRoom(), enable: enable)
+        } catch {
+            feedback = Feedback(ok: false, message: model.tr("请检查自建中转地址和公钥", "Check the self-hosted relay address and public key."))
+        }
     }
 
     private var enabledBinding: Binding<Bool> {
@@ -26,7 +38,7 @@ struct EasyTierSettingsSection: View {
             get: { model.easyTierEnabled },
             set: { next in
                 if next {
-                    feedback = model.saveEasyTierRoom(draftRoom, enable: true)
+                    saveDraft(enable: true)
                 } else {
                     model.disableEasyTier()
                     feedback = nil
@@ -76,11 +88,13 @@ struct EasyTierSettingsSection: View {
                 Label(model.tr("房间密码", "Room Password"), systemImage: "key")
             }
 
-            Toggle(isOn: $secureMode) {
-                Label(model.tr("安全模式", "Secure mode"), systemImage: "lock.shield")
-            }
-            Toggle(isOn: Binding(get: { model.easyTierIPv6 }, set: model.setEasyTierIPv6)) {
-                Label(model.tr("允许 IPv6 直连", "Allow direct IPv6"), systemImage: "network")
+            Group {
+                Toggle(isOn: $secureMode) {
+                    Label(model.tr("安全模式", "Secure mode"), systemImage: "lock.shield")
+                }
+                Toggle(isOn: Binding(get: { model.easyTierIPv6 }, set: model.setEasyTierIPv6)) {
+                    Label(model.tr("允许 IPv6 直连", "Allow direct IPv6"), systemImage: "network")
+                }
             }
 
             Button(action: onEditNodes) {
@@ -92,6 +106,17 @@ struct EasyTierSettingsSection: View {
                 }
             }
             .foregroundStyle(.primary)
+
+            VStack(alignment: .leading, spacing: Theme.Spacing.s) {
+                Label(model.tr("自建中转（可选）", "Self-hosted relay (optional)"), systemImage: "arrow.triangle.branch")
+                TextField("tcp://host:11010", text: $relayLine)
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+                    .accessibilityLabel(model.tr("自建中转地址", "Self-hosted relay address"))
+                Text(model.tr("留空时 EasyTier 仅直连。安全模式支持在地址后加 #pubkey=<base64>。",
+                              "Leave blank for direct-only EasyTier. In secure mode, append #pubkey=<base64> to pin a key."))
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
 
             HStack(spacing: Theme.Spacing.s) {
                 Button(action: onScanQR) {
@@ -112,16 +137,16 @@ struct EasyTierSettingsSection: View {
                 Spacer(minLength: 0)
 
                 Button(model.tr("保存", "Save")) {
-                    feedback = model.saveEasyTierRoom(draftRoom)
+                    saveDraft()
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
-                .disabled(roomName.isEmpty || roomSecret.isEmpty || peers.isEmpty)
+                .disabled(roomName.isEmpty || roomSecret.isEmpty || (peers.isEmpty && relayLine.isEmpty))
             }
 
             Button {
                 do {
-                    let code = try model.bridge.rooms.encode(draftRoom)
+                    let code = try model.bridge.rooms.encode(draftRoom())
                     feedback = nil
                     onShareCode(code)
                 } catch let error as EasyTierRoomRPC.Failure where error.field == "code" {
@@ -154,6 +179,10 @@ struct EasyTierSettingsSection: View {
                 "EasyTier is built in — no plugin download needed. Enter the same room name and password as your computer, or scan its rcet1:… room QR code to establish a direct mesh link. Public peers only discover devices, so video still needs a direct path or a self-hosted relay. Turning it off leaves normal routes unaffected."
             ))
         }
+        .confirmEasyTierRelayImport($pendingImport, model: model) { result in
+            feedback = result
+            if result.ok { syncFromModel() }
+        }
         .onAppear {
             guard !loaded else { return }
             loaded = true
@@ -174,13 +203,28 @@ struct EasyTierSettingsSection: View {
         roomSecret = model.easyTierRoom.secret
         peers = model.easyTierRoom.peers
         secureMode = model.easyTierRoom.secureMode
+        relayLine = model.easyTierRoom.relayPeer?.line ?? ""
     }
 
     private func importRoomCode(_ raw: String) {
-        let result = model.applyEasyTierRoomCode(raw, enable: true)
-        feedback = result
-        if result.ok {
-            syncFromModel()
+        feedback = model.requestEasyTierImport(raw) { pendingImport = $0 }
+        if feedback?.ok == true { syncFromModel() }
+    }
+}
+
+extension View {
+    func confirmEasyTierRelayImport(_ pending: Binding<EasyTierRoom?>, model: AppModel,
+                                    onResult: @escaping (Feedback) -> Void) -> some View {
+        alert(model.tr("允许此自建中转？", "Allow this self-hosted relay?"),
+              isPresented: Binding(get: { pending.wrappedValue != nil }, set: { if !$0 { pending.wrappedValue = nil } }),
+              presenting: pending.wrappedValue) { room in
+            Button(model.tr("导入并启用", "Import and enable")) { onResult(model.importEasyTierRoom(room)) }
+            Button(model.tr("取消", "Cancel"), role: .cancel) {}
+        } message: { room in
+            if let relay = room.relayPeer {
+                Text(model.tr("房间「\(room.name)」在直连失败时可经以下节点传输会话数据：\n\(relay.line)",
+                              "If a direct connection fails, room “\(room.name)” may send session data through:\n\(relay.line)"))
+            }
         }
     }
 }

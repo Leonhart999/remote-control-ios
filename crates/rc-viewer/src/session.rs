@@ -19,7 +19,7 @@ use iroh::{
 use rc_ident::proof::{DeviceProof, unix_now};
 use rc_net::net::{
     FastRtt, PathKind, has_self_hosted_relay, public_index, public_relays,
-    selected_path, self_hosted_relays, transport_config,
+    self_hosted_relays, transport_config,
 };
 #[cfg(test)]
 use rc_net::read_msg;
@@ -144,6 +144,7 @@ pub type SessionEndpointFactory = Arc<
 
 pub struct NetHook {
     pub create_session_endpoint: SessionEndpointFactory,
+    pub selected_path: Box<dyn Fn(&Connection) -> (PathKind, f64) + Send + Sync>,
     pub learn_relays: Arc<dyn Fn(&[RelayUrl]) + Send + Sync>,
 }
 
@@ -1692,7 +1693,7 @@ async fn run_session(
     let mut fast_rtt = FastRtt::default();
     let mut last_fps: i32 = 0;
     let mut last_kbps: i32 = 0;
-    let mut last_path_kind: String = selected_path(&conn).0.as_str().to_string();
+    let mut last_path_kind = (peer.net.selected_path)(&conn).0;
     let mut last_emitted_rtt: i32 = 0;
     // The silence check (as on Windows): when the host last sent anything,
     // whether this connection got its picture going (`Info`), whether the
@@ -2030,7 +2031,7 @@ async fn run_session(
                     }
                 }
                 Msg::Stats(s) => {
-                    let (kind, rtt_ms) = selected_path(&conn);
+                    let (kind, rtt_ms) = (peer.net.selected_path)(&conn);
                     let host_rtt = if s.path_rtt_us > 0 {
                         (s.path_rtt_us / 1000) as i32
                     } else {
@@ -2039,9 +2040,9 @@ async fn run_session(
                     let rtt = fast_rtt.get_i32().unwrap_or(host_rtt);
                     last_fps = s.fps as i32;
                     last_kbps = s.kbps as i32;
-                    last_path_kind = kind.as_str().to_string();
+                    last_path_kind = kind;
                     last_emitted_rtt = rtt;
-                    cb.on_stats(token, last_fps, last_kbps, rtt, &last_path_kind);
+                    cb.on_stats(token, last_fps, last_kbps, rtt, last_path_kind.as_str());
                 }
                 Msg::Hint { what } => {
                     if what != rc_proto::proto::HINT_NO_SAS {
@@ -2114,13 +2115,15 @@ async fn run_session(
                     let now_us = tasks.ping_epoch.elapsed().as_micros() as u64;
                     let sample_ms = now_us.saturating_sub(t_us) as f64 / 1000.0;
                     let rtt = fast_rtt.push(sample_ms).round() as i32;
-                    if last_emitted_rtt == 0 || (rtt - last_emitted_rtt).abs() >= 3 {
-                        let (kind, _) = selected_path(&conn);
+                    let (kind, _) = (peer.net.selected_path)(&conn);
+                    if last_emitted_rtt == 0 || (rtt - last_emitted_rtt).abs() >= 3
+                        || (kind != PathKind::None && kind != last_path_kind)
+                    {
                         if kind != PathKind::None {
-                            last_path_kind = kind.as_str().to_string();
+                            last_path_kind = kind;
                         }
                         last_emitted_rtt = rtt;
-                        cb.on_stats(token, last_fps, last_kbps, rtt, &last_path_kind);
+                        cb.on_stats(token, last_fps, last_kbps, rtt, last_path_kind.as_str());
                     }
                 }
                 Msg::ClipOffer { seq, .. } => {
@@ -2211,7 +2214,7 @@ async fn run_session(
         last_emitted_rtt = 0;
         last_fps = 0;
         last_kbps = 0;
-        last_path_kind = selected_path(&conn).0.as_str().to_string();
+        last_path_kind = (peer.net.selected_path)(&conn).0;
         peer.audio.runtime.request_reset();
         while let Ok(req) = clip_rx.try_recv() {
             req.finish(false);
@@ -2396,6 +2399,7 @@ mod tests {
                     Ok(b.bind().await?)
                 })
             }),
+            selected_path: Box::new(rc_net::net::selected_path),
             learn_relays: Arc::new(|_| {}),
         }
     }

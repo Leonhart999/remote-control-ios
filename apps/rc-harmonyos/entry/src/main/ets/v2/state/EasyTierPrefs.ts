@@ -34,8 +34,17 @@ export class RoomRpc {
     return this.checked({ 'op': 'parse_room_peers', 'peers': lines })['peers'] as EasyTierPeer[];
   }
 
+  parseRelayPeer(input: string): EasyTierPeer | undefined {
+    const line = input.trim();
+    return line ? this.parsePeers([line])[0] : undefined;
+  }
+
   normalize(room: EasyTierRoom): EasyTierRoom {
-    return this.checked({ 'op': 'normalize_room', 'room': room })['room'] as EasyTierRoom;
+    const normalized = this.checked({ 'op': 'normalize_room', 'room': room })['room'] as EasyTierRoom;
+    if (room.relay_peer != null && (normalized.relay_peer == null || peerLine(normalized.relay_peer) !== peerLine(room.relay_peer))) {
+      throw new Error('relay_peer.mismatch');
+    }
+    return normalized;
   }
 
   encode(room: EasyTierRoom): string {

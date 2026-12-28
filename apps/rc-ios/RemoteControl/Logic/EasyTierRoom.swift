@@ -6,6 +6,7 @@ struct EasyTierRoom: Decodable, Equatable {
         let uri: String
         var publicKey: String? = nil
         enum CodingKeys: String, CodingKey { case uri, publicKey = "public_key" }
+        var object: [String: Any] { ["uri": uri, "public_key": (publicKey as Any?) ?? NSNull()] }
         var line: String { publicKey.map { "\(uri)#pubkey=\($0)" } ?? uri }
     }
 
@@ -13,11 +14,16 @@ struct EasyTierRoom: Decodable, Equatable {
     var secret: String
     var peers: [Peer]
     var secureMode = false
-    enum CodingKeys: String, CodingKey { case name, secret, peers, secureMode = "secure_mode" }
+    var relayPeer: Peer? = nil
+    enum CodingKeys: String, CodingKey {
+        case name, secret, peers, secureMode = "secure_mode", relayPeer = "relay_peer"
+    }
 
     var object: [String: Any] {
-        ["name": name, "secret": secret, "secure_mode": secureMode,
-         "peers": peers.map { ["uri": $0.uri, "public_key": ($0.publicKey as Any?) ?? NSNull()] }]
+        var room: [String: Any] = ["name": name, "secret": secret, "secure_mode": secureMode,
+                                   "peers": peers.map(\.object)]
+        if let relayPeer { room["relay_peer"] = relayPeer.object }
+        return room
     }
 
     var storageJSON: String {

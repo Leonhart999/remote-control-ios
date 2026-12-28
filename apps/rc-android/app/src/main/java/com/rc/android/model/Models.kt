@@ -588,7 +588,13 @@ data class EasyTierPeer(val uri: String, val publicKey: String? = null) {
     val line: String get() = if (publicKey == null) uri else "$uri#pubkey=$publicKey"
 }
 data class EasyTierPublicPeer(val url: String, val labelZh: String, val labelEn: String)
-data class EasyTierRoom(val name: String, val password: String, val peers: List<EasyTierPeer>, val secureMode: Boolean = false) {
+data class EasyTierRoom(
+    val name: String,
+    val password: String,
+    val peers: List<EasyTierPeer>,
+    val secureMode: Boolean = false,
+    val relayPeer: EasyTierPeer? = null,
+) {
     override fun toString() = "EasyTierRoom(redacted)"
 }
 enum class EasyTierOp { Idle, Installing, Uninstalling, Saving }

@@ -123,14 +123,14 @@ pub fn same_relay(a: &RelayUrl, b: &RelayUrl) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Way {
     Direct,
-    EasyTierTcp,
+    EasyTierFallback,
     OwnRelay,
     PublicRelay,
 }
 
 /// Actual underlay of a plugin forward, not the scheme of a bootstrap peer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum EasyTierTransport { Udp, Tcp }
+pub enum EasyTierTransport { Udp, Tcp, SelfHostedRelay }
 
 type ForwardTransport = dyn Fn(EndpointId, SocketAddr) -> Option<EasyTierTransport> + Send + Sync;
 
@@ -217,11 +217,11 @@ pub fn choose(c: &[Candidate]) -> Option<usize> {
     if c.len() == 1 {
         return Some(0);
     }
-    // A TCP forward can look extremely fast at its local UDP socket. Do not
+    // A TCP or relayed forward can look extremely fast at its local UDP socket. Do not
     // let that score (or current-path hysteresis) displace a healthy data path.
     // iroh exposes an own relay as one path, not separate UDP/stream legs.
     let has_healthy_data_path = c.iter().any(|x| matches!(x.way, Way::Direct | Way::OwnRelay) && !x.stale && x.healthy);
-    let eligible = |x: &Candidate, t| (x.way != Way::EasyTierTcp || !has_healthy_data_path) && in_tier(x, t);
+    let eligible = |x: &Candidate, t| (x.way != Way::EasyTierFallback || !has_healthy_data_path) && in_tier(x, t);
     let tier = (0..=4u8).find(|&t| c.iter().any(|x| eligible(x, t)))?;
     // When a healthy, settled (or current) primary relay is available, only it
     // competes as an own-relay candidate so a faster backup relay cannot beat
@@ -488,7 +488,7 @@ impl Prefer {
 
     fn ip_kind(&self, remote: Option<EndpointId>, addr: SocketAddr) -> (Way, bool) {
         match self.forward_transport.as_deref().zip(remote).and_then(|(classify, id)| classify(id, addr)) {
-            Some(EasyTierTransport::Tcp) => (Way::EasyTierTcp, false),
+            Some(EasyTierTransport::Tcp | EasyTierTransport::SelfHostedRelay) => (Way::EasyTierFallback, false),
             Some(EasyTierTransport::Udp) => (Way::Direct, false),
             None => (Way::Direct, (self.classify)(addr) == EgressKind::PhysicalOnLink),
         }
@@ -729,7 +729,11 @@ mod tests {
         use super::{EasyTierTransport, EgressKind, Prefer};
         let remote = iroh::SecretKey::from_bytes(&[31; 32]).public();
         let local = "127.0.0.1:12345".parse().unwrap();
-        for (underlay, expected) in [(EasyTierTransport::Tcp, Way::EasyTierTcp), (EasyTierTransport::Udp, Way::Direct)] {
+        for (underlay, expected) in [
+            (EasyTierTransport::Tcp, Way::EasyTierFallback),
+            (EasyTierTransport::SelfHostedRelay, Way::EasyTierFallback),
+            (EasyTierTransport::Udp, Way::Direct),
+        ] {
             let selector = Prefer::with_classifier(|_| false, |_| EgressKind::PhysicalOnLink)
                 .with_easytier_transport(move |peer, addr| (peer == remote && addr == local).then_some(underlay));
             assert_eq!(selector.ip_kind(Some(remote), local), (expected, false));
@@ -737,14 +741,14 @@ mod tests {
             assert_eq!(selector.ip_kind(Some(remote), "127.0.0.1:12346".parse().unwrap()), (Way::Direct, true));
         }
         for current in [false, true] {
-            let tcp = c(Way::EasyTierTcp, 1.0, current);
+            let fallback = c(Way::EasyTierFallback, 1.0, current);
             for way in [Way::OwnRelay, Way::Direct] {
                 let datagram = c(way, 120.0, !current);
-                assert_eq!(choose(&[tcp, datagram]), Some(1));
-                assert_eq!(choose(&[tcp, Candidate { stale: true, healthy: false, ..datagram }]), Some(0));
+                assert_eq!(choose(&[fallback, datagram]), Some(1));
+                assert_eq!(choose(&[fallback, Candidate { stale: true, healthy: false, ..datagram }]), Some(0));
             }
-            assert_eq!(choose(&[tcp, c(Way::PublicRelay, 0.5, false)]), Some(0));
-            assert_eq!(choose(&[tcp]), Some(0));
+            assert_eq!(choose(&[fallback, c(Way::PublicRelay, 0.5, false)]), Some(0));
+            assert_eq!(choose(&[fallback]), Some(0));
         }
     }
 

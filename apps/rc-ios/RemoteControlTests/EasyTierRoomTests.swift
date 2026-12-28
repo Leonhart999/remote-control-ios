@@ -23,6 +23,25 @@ final class EasyTierRoomTests: XCTestCase {
         XCTAssertEqual(ops, ["decode_room", "decode_room", "encode_room"])
     }
 
+    func testOptionalRelayStoragePreservesPinWithoutAddingDiscoveryPeer() throws {
+        let decoder = JSONDecoder()
+        XCTAssertNil(room.object["relay_peer"])
+        XCTAssertNil(try decoder.decode(EasyTierRoom.self, from: Data(room.storageJSON.utf8)).relayPeer)
+
+        var json = room.object
+        json["relay_peer"] = NSNull()
+        XCTAssertNil(try decoder.decode(EasyTierRoom.self, from: JSONSerialization.data(withJSONObject: json)).relayPeer)
+
+        let key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+        json["secure_mode"] = true
+        json["relay_peer"] = ["uri": "tcp://relay.example:11010", "public_key": key]
+        let imported = try decoder.decode(EasyTierRoom.self, from: JSONSerialization.data(withJSONObject: json))
+        XCTAssertEqual(imported.relayPeer?.line, "tcp://relay.example:11010#pubkey=\(key)")
+        XCTAssertEqual(imported.peers, room.peers)
+        XCTAssertEqual(imported.object as NSDictionary, json as NSDictionary)
+        XCTAssertEqual(try decoder.decode(EasyTierRoom.self, from: Data(imported.storageJSON.utf8)), imported)
+    }
+
     func testMalformedRoomCodesDoNotFinishScan() {
         var seen: [String] = []
         let qr = PairingQR(decodeRoom: { code in

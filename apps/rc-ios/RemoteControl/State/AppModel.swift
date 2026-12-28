@@ -836,7 +836,7 @@ final class AppModel: ObservableObject {
 
     // MARK: - Devices
 
-    func pasteCode(_ raw: String, showToastResult: Bool = false) {
+    func pasteCode(_ raw: String, showToastResult: Bool = false, confirmRelay: (EasyTierRoom) -> Void) {
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         pasteSeq += 1
         func finish(_ result: Feedback) {
@@ -849,7 +849,9 @@ final class AppModel: ObservableObject {
             return
         }
         if text.hasPrefix("rcet1:") {
-            finish(applyEasyTierRoomCode(text, enable: true))
+            pasteBusy = false
+            pasteFeedback = nil
+            if let result = requestEasyTierImport(text, confirmRelay: confirmRelay) { finish(result) }
             return
         }
         let seq = pasteSeq
@@ -981,7 +983,7 @@ final class AppModel: ObservableObject {
         } catch let error as EasyTierRoomRPC.Failure where error.field == "peers.public_key" {
             return Feedback(ok: false, message: tr("公钥无效，或同一地址存在不同的公钥", "Invalid public key or conflicting key for the same peer."))
         } catch {
-            return Feedback(ok: false, message: tr("请检查房间名称、密码和节点", "Check the room name, password, and nodes."))
+            return Feedback(ok: false, message: tr("请检查房间名称、密码和节点。中转不能使用内置公共节点。", "Check the room name, password, and nodes. Built-in public nodes cannot be used as relays."))
         }
         return persistEasyTierRoom(cleaned, enable: enable)
     }
@@ -1010,13 +1012,21 @@ final class AppModel: ObservableObject {
             : tr("已保存，打开上方开关即可启用", "Saved; turn on the switch above to enable"))
     }
 
-    @discardableResult
-    func applyEasyTierRoomCode(_ raw: String, enable: Bool = true) -> Feedback {
+    /// A relay-bearing import is only a preview until the user authorizes this exact room.
+    func requestEasyTierImport(_ raw: String, confirmRelay: (EasyTierRoom) -> Void) -> Feedback? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let decoded = try? bridge.rooms.decode(trimmed) else {
             return Feedback(ok: false, message: tr("EasyTier 房间码无效，请检查后重试", "Invalid EasyTier room code"))
         }
-        let result = persistEasyTierRoom(decoded, enable: enable)
+        if decoded.relayPeer != nil {
+            confirmRelay(decoded)
+            return nil
+        }
+        return importEasyTierRoom(decoded)
+    }
+
+    func importEasyTierRoom(_ decoded: EasyTierRoom) -> Feedback {
+        let result = persistEasyTierRoom(decoded, enable: true)
         guard result.ok else { return result }
         return Feedback(
             ok: true,

@@ -10,7 +10,8 @@ struct DevicesView: View {
     @State private var showScanner = false
     @State private var showSettings = false
     @State private var showTransfers = false
-    @State private var pendingScanFeedback = false
+    @State private var scannedCode: String?
+    @State private var pendingImport: EasyTierRoom?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var available: [DeviceItem] {
@@ -53,14 +54,16 @@ struct DevicesView: View {
         .sheet(isPresented: $showAdd) {
             AddDeviceSheet(model: model).modifier(AppAppearanceModifier())
         }
-        .sheet(isPresented: $showScanner) {
+        .sheet(isPresented: $showScanner, onDismiss: {
+            guard let code = scannedCode else { return }
+            scannedCode = nil
+            model.pasteCode(code, showToastResult: true) { pendingImport = $0 }
+        }) {
             PairingScannerSheet(
                 uiHapticLevel: model.feedbackPrefs.uiHaptic,
                 onCode: { scanned in
+                    scannedCode = scanned
                     showScanner = false
-                    pendingScanFeedback = true
-                    model.beginPasteSession()
-                    model.pasteCode(scanned)
                 },
                 openSettings: model.openAppSettings
             )
@@ -72,11 +75,7 @@ struct DevicesView: View {
         .sheet(isPresented: $showTransfers) {
             FileTransfersSheet(model: model).modifier(AppAppearanceModifier())
         }
-        .onChange(of: model.pasteFeedback) { feedback in
-            guard pendingScanFeedback, let feedback else { return }
-            pendingScanFeedback = false
-            model.showToast(feedback.message)
-        }
+        .confirmEasyTierRelayImport($pendingImport, model: model) { model.showToast($0.message) }
         // Engine notices (remember refused, removed by a computer…) also show on this layer.
         .overlay { SessionToast(message: model.toast) }
     }

@@ -803,16 +803,17 @@ mod easytier {
         let peer = id(83);
         let sink = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let addr = sink.local_addr().unwrap();
-        for (direct, kind) in [(false, "tcp"), (true, "udp"), (true, "tcp"), (false, "tcp")] {
+        for (kind, tag) in [("discovery_only", ""), ("direct_udp", "udp"), ("self_hosted_relay", "relay"),
+            ("direct_tcp", "tcp"), ("discovery_only", "")] {
             node.sh.easytier.set_test_status(&[serde_json::json!({
-                "hostname":format!("rc-{peer}"), "direct":direct,
-                "local_udp_port":addr.port(), "transport":kind
+                "hostname":format!("rc-{peer}"), "direct":kind.starts_with("direct_"), "path_kind":kind,
+                "local_udp_port":addr.port(), "transport":kind.strip_prefix("direct_")
             })]);
             assert!(node.sh.easytier.has_peer(peer));
-            let room = if direct { format!("{addr}@{kind}") } else { String::new() };
+            let room = if tag.is_empty() { String::new() } else { format!("{addr}@{tag}") };
             let dial = node.request(&format!("dial\t{peer}"));
             let slots: Vec<_> = dial.strip_prefix("ok\t").unwrap().split('\t').collect();
-            assert_eq!(slots[0].split(',').any(|a| a == addr.to_string()), direct);
+            assert_eq!(slots[0].split(',').any(|a| a == addr.to_string()), !tag.is_empty());
             assert_eq!(slots[5], room);
             assert_eq!(node.request(&format!("dial-live-direct\t{peer}")), format!("ok\t\t{room}"));
         }
