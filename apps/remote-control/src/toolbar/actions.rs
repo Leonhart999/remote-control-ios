@@ -9,7 +9,7 @@ use std::{
 use windows::{
     Win32::{
         Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
-        Graphics::Gdi::{ScreenToClient, ValidateRect},
+        Graphics::Gdi::{ClientToScreen, ScreenToClient, ValidateRect},
         System::LibraryLoader::GetModuleHandleW,
         UI::{
             Input::KeyboardAndMouse::{
@@ -82,14 +82,16 @@ pub fn dismiss() -> bool {
     let closed = with(|s| {
         stop_win_watch = s.monitor_menu;
         let closed = dismiss_popup_state(s);
-        if s.full && s.open && !held && s.slider_drag.is_none() {
+        if s.full && s.open && !held && s.slider_drag.is_none() && s.tab_drag.is_none() {
             let now = Instant::now();
             s.started = now.checked_sub(FIRST_SHOW).unwrap_or(now);
             s.last_near = now.checked_sub(LINGER).unwrap_or(now);
             s.open = false;
             s.hover = None;
             s.pressed = None;
+            s.pressed_screen_id = None;
             s.r_pressed = None;
+            s.m_pressed = None;
             s.collapsed_drawn = false;
             collapse_bar = true;
         }
@@ -232,10 +234,10 @@ pub fn on_privacy_changed() {
 
 pub fn wants_keyboard() -> bool {
     with(|s| {
-        ((s.monitor_menu && s.mon_view == MonView::Create)
-            || (window::no_display() && s.no_disp_create_open))
-            && s.mon_preset == MonPreset::Custom
-            && s.mon_field.is_some()
+        s.tab_drag.is_some()
+            || (((s.monitor_menu && s.mon_view == MonView::Create)
+                || (window::no_display() && s.no_disp_create_open))
+                && s.mon_preset == MonPreset::Custom && s.mon_field.is_some())
     })
     .unwrap_or(false)
 }
@@ -249,6 +251,7 @@ pub fn on_char(ch: char) {
         return;
     }
     let updated = with(|s| {
+        if s.tab_drag.is_some() { return false; }
         let Some(field) = s.mon_field else { return false };
         let (buf, max_len) = match field {
             CreateField::Width => (&mut s.mon_w_buf, 4),
@@ -269,6 +272,14 @@ pub fn on_char(ch: char) {
 }
 
 pub fn on_key(vk: u32) {
+    // The floating bar doesn't take keyboard focus. Both picture and owner
+    // forward local keys here; cancel through the same path as capture loss.
+    if let Some(owner) = with(|s| s.tab_drag.is_some().then_some(s.owner)).flatten() {
+        if vk == 0x1B {
+            let _ = strip_mouse(owner, WM_CANCELMODE, LPARAM(0), false);
+        }
+        return;
+    }
     let handled = with(|s| {
         let Some(field) = s.mon_field else { return false };
         match vk {
@@ -435,9 +446,17 @@ pub(crate) fn open(owner: HWND) -> windows::core::Result<()> {
             slider_drag: None,
             hover: None,
             pressed: None,
+            pressed_screen_id: None,
             r_pressed: None,
+            m_pressed: None,
             tip_shown: false,
             caption: Vec::new(),
+            screen_keys: Vec::new(),
+            tab_slots: Vec::new(),
+            tab_viewport: TabViewport::default(),
+            moving_single: false,
+            tab_drag: None,
+            bar_hits: Vec::new(),
             pop_hwnd,
             tip_hwnd,
             tab_hwnd,
@@ -460,6 +479,7 @@ pub(crate) fn open(owner: HWND) -> windows::core::Result<()> {
             collapsed_drawn: false,
             collapsed_geom: (0, 0, 0, 0),
             last_stats_bar: None,
+            last_stats_tabs: Vec::new(),
         }));
         win.toolbar.hwnd.store(hwnd.0 as isize, Ordering::Relaxed);
         if window::no_display() {
@@ -487,9 +507,8 @@ fn cascade_layout_changed() {
     sync_ui(toolbar(), SyncDirty { bar: false, pop: true, tip: false });
 }
 
-/// Periodic network stats tick (`update`/`closed`): only repaint the bar when its
-/// badge/tone/hold actually changed, and only repaint `pop_hwnd` when the stats
-/// panel itself is open so static settings panels never redraw or churn Z-order.
+/// Keep static menus out of periodic repaints. The connection badge can also
+/// appear inside More when the window is too narrow for it.
 fn stats_changed() {
     let win = crate::window::current_instance();
     let hwnd = toolbar();
@@ -497,16 +516,115 @@ fn stats_changed() {
         let i = win.toolbar.info.lock().unwrap();
         (i.tone, if i.badge.is_empty() { tr("正在连接…", "Connecting…").to_owned() } else { i.badge.clone() }, win.toolbar.hold.load(Ordering::Relaxed))
     };
+    let tabs_sig = window::current_tab_strip().map(|strip| strip.tabs).unwrap_or_default();
     let (owner, full, bar_changed, stats_open) = with(|s| {
-        let bar_changed = s.last_stats_bar.as_ref() != Some(&sig);
+        let bar_changed = s.last_stats_bar.as_ref() != Some(&sig) || s.last_stats_tabs != tabs_sig;
         s.last_stats_bar = Some(sig);
-        (s.owner, s.full, bar_changed, s.stats)
+        s.last_stats_tabs = tabs_sig;
+        let badge_in_more = s.more_menu && !s.more_guide && !s.shows_part(Part::Badge);
+        (s.owner, s.full, bar_changed, s.stats || (bar_changed && badge_in_more))
     })
     .unwrap_or((HWND::default(), false, true, false));
     if bar_changed || stats_open {
         sync_ui(hwnd, SyncDirty { bar: full && bar_changed, pop: stats_open, tip: false });
         if !full && bar_changed && !owner.0.is_null() {
             invalidate_caption(owner);
+        }
+    }
+}
+
+fn is_client_hot(k: Hot) -> bool {
+    matches!(k, Hot::Part(_) | Hot::Tab(_) | Hot::Screen(..) | Hot::TabClose(_) | Hot::TabAdd)
+}
+
+impl State {
+    pub(super) fn press_hot(&mut self, hot: Option<Hot>) {
+        self.pressed = hot;
+        self.pressed_screen_id = match hot {
+            Some(key @ Hot::Screen(..)) => self.screen_keys.iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, id)| id.clone()),
+            _ => None,
+        };
+    }
+
+    pub(super) fn take_click(&mut self, under_pointer: Option<Hot>) -> Option<(Hot, Option<String>)> {
+        let screen_id = self.pressed_screen_id.take();
+        let hot = self.pressed.take().filter(|k| Some(*k) == under_pointer)?;
+        if let Hot::Screen(..) = hot {
+            let id = screen_id.as_ref()?;
+            if !self.screen_keys.iter().any(|(k, current)| *k == hot && current == id) {
+                return None;
+            }
+        }
+        Some((hot, screen_id))
+    }
+}
+
+// Dispatch after releasing the toolbar borrow: changing a tab can synchronously repaint it.
+fn activate_click(hit: Option<(Hot, Option<String>)>) {
+    let Some((hot, screen_id)) = hit else { return };
+    match hot {
+        Hot::Part(part) => act(part),
+        Hot::Tab(id) => window::select_tab(id),
+        Hot::Screen(session, index) => {
+            if let Some(id) = screen_id {
+                window::select_tab_monitor(session, index, &id);
+            }
+        }
+        Hot::TabClose(id) => window::close_session(id),
+        Hot::TabAdd => crate::lobby::focus_window(),
+        Hot::Min | Hot::Max | Hot::Close => {}
+    }
+}
+
+pub(super) fn drop_index_from_slots(
+    slots: &[(usize, crate::tabs::SessionId, RECT)],
+    client_x: i32,
+) -> usize {
+    for &(idx, _, r) in slots {
+        if client_x < (r.left + r.right) / 2 {
+            return idx;
+        }
+    }
+    slots.last().map_or(0, |(idx, _, _)| idx + 1)
+}
+
+pub(crate) fn drop_index_in_ui(ui: &ToolbarUi, client_x: i32) -> Option<usize> {
+    let guard = ui.state.try_borrow().ok()?;
+    let st = guard.as_ref()?;
+    if st.tab_slots.is_empty() {
+        return None;
+    }
+    Some(drop_index_from_slots(&st.tab_slots, client_x))
+}
+
+fn open_tab_context_menu(hwnd: HWND, session_id: crate::tabs::SessionId, client_pt: POINT) {
+    let mut pt = client_pt;
+    unsafe {
+        let _ = ClientToScreen(hwnd, &mut pt);
+        let Ok(menu) = CreatePopupMenu() else { return };
+        let can_detach = window::current_tab_group().is_some_and(|(_, count)| count >= 2);
+        if can_detach {
+            let move_label = HSTRING::from(tr("移到新窗口", "Move to new window"));
+            let _ = AppendMenuW(menu, MF_STRING, 1, &move_label);
+        }
+        let close_label = HSTRING::from(tr("关闭标签页", "Close tab"));
+        let _ = AppendMenuW(menu, MF_STRING, 2, &close_label);
+        let cmd = TrackPopupMenuEx(
+            menu,
+            (TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_LEFTALIGN | TPM_TOPALIGN).0,
+            pt.x,
+            pt.y,
+            hwnd,
+            None,
+        )
+        .0 as u32;
+        let _ = DestroyMenu(menu);
+        match cmd {
+            1 => window::detach_tab(session_id, Some((pt.x, pt.y))),
+            2 => window::close_session(session_id),
+            _ => {}
         }
     }
 }
@@ -519,12 +637,20 @@ fn caption_at(x: i32, y: i32) -> Option<Hot> {
 /// the controls are client area, the rest drags the window.
 pub fn caption_hit(x: i32, y: i32) -> u32 {
     match caption_at(x, y) {
-        Some(Hot::Part(_)) => HTCLIENT,
+        Some(k) if is_client_hot(k) => HTCLIENT,
         Some(Hot::Min) => HTMINBUTTON,
         Some(Hot::Max) => HTMAXBUTTON,
         Some(Hot::Close) => HTCLOSE,
-        None => HTCAPTION,
+        None | Some(_) => HTCAPTION,
     }
+}
+
+pub(crate) fn dock_caption_accepts(pt: POINT, session: Option<crate::tabs::SessionId>) -> bool {
+    with(|s| !s.full && match s.caption.iter().find(|(_, r)| gdi::inside(r, pt.x, pt.y)).map(|(hot, _)| hot) {
+        None => true, // caption background in the window holding the owner
+        Some(Hot::Tab(sid) | Hot::Screen(sid, _)) => sid.0 == session.map_or(0, |s| s.0),
+        _ => false, // never a close button, toolbar action or unrelated tab
+    }).unwrap_or(false)
 }
 
 fn cap_of(ht: usize) -> Option<Hot> {
@@ -544,6 +670,7 @@ fn set_hover(owner: HWND, k: Option<Hot>) {
         s.hover = k.map(|k| (k, Instant::now()));
         s.pressed = s.pressed.filter(|p| Some(*p) == k);
         s.r_pressed = s.r_pressed.filter(|p| Some(*p) == k);
+        s.m_pressed = s.m_pressed.filter(|p| Some(*p) == k);
         (true, s.tip_shown)
     })
     .unwrap_or((false, false));
@@ -567,17 +694,234 @@ fn track(hwnd: HWND, nonclient: bool) {
     }
 }
 
-/// The title bar's mouse messages; None to leave the message to Windows
-/// (dragging, the window menu).
-pub fn caption_mouse(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+/// A wheel message can be delivered to the focused picture even when
+/// the pointer is over the floating bar or the native caption.
+pub(crate) fn scroll_tabs(wp: WPARAM, lp: LPARAM) -> bool {
+    let mut p = POINT { x: lp.0 as i16 as i32, y: (lp.0 >> 16) as i16 as i32 };
+    let Some((owner, full)) = with(|s| {
+        let hits = if s.full {
+            if s.t < 0.9 { return None; }
+            p.x -= s.bar_screen.left;
+            p.y -= s.bar_screen.top;
+            &s.bar_hits
+        } else {
+            if !unsafe { ScreenToClient(s.owner, &mut p).as_bool() } { return None; }
+            &s.caption
+        };
+        let over_tab = hits.iter().any(|(hot, r)| {
+            matches!(hot, Hot::Tab(_) | Hot::TabClose(_) | Hot::Screen(..)) && gdi::inside(r, p.x, p.y)
+        });
+        if !over_tab { return None; }
+        s.tab_viewport.scroll((wp.0 >> 16) as i16);
+        s.hover = None;
+        Some((s.owner, s.full))
+    }).flatten() else { return false };
+    if full {
+        sync_ui(toolbar(), SyncDirty::BAR_AND_TIP);
+    } else {
+        invalidate_caption(owner);
+    }
+    true
+}
+
+// Use the same threshold and final coordinates on MOVE and UP: Windows can
+// coalesce the last move, including a return from outside the bar.
+fn update_strip_drag(
+    drag: &mut TabDragState, slots: &[(usize, crate::tabs::SessionId, RECT)], hwnd: HWND, bar: bool, p: POINT, sp: POINT,
+) {
+    let dy = (sp.y - drag.start_screen.y).abs();
+    let thresh_y = unsafe { GetSystemMetrics(SM_CYDRAG) }.max(4);
+    drag.active |= dy >= thresh_y
+        || (sp.x - drag.start_screen.x).abs() >= unsafe { GetSystemMetrics(SM_CXDRAG) }.max(4);
+    if !drag.active { return; }
+
+    let px = gdi::scale(hwnd);
+    if drag.display_id.is_some() {
+        let mut bounds = RECT::default();
+        drag.detached_zone = unsafe { GetClientRect(hwnd, &mut bounds) }.is_ok() && {
+            let h = if bar { bounds.bottom } else { px(CAPTION) };
+            let pad = px(8);
+            !gdi::inside(&rect(-pad, -pad, bounds.right + pad, h + pad), p.x, p.y)
+        };
+    } else {
+        let detach_y = px(CAPTION + 16).max(thresh_y * 3);
+        drag.detached_zone = dy >= detach_y || p.y < -px(12) || p.y > px(CAPTION + 20);
+        drag.drop_index = drop_index_from_slots(slots, p.x);
+    }
+}
+
+fn strip_mouse(hwnd: HWND, msg: u32, lp: LPARAM, bar: bool) -> Option<LRESULT> {
     let point = || POINT { x: lp.0 as i16 as i32, y: (lp.0 >> 16) as i16 as i32 };
+    let screen_point = |mut p| {
+        unsafe { let _ = ClientToScreen(hwnd, &mut p); }
+        p
+    };
     let client_at = || {
-        let p = point();
-        caption_at(p.x, p.y)
+        if bar {
+            with(|s| bar_hot_at(s, lp)).flatten()
+        } else {
+            let p = point();
+            caption_at(p.x, p.y)
+        }
+    };
+    let redraw = |target, full| {
+        if full { sync_ui(target, SyncDirty::BAR_AND_TIP); } else { invalidate_caption(target); }
     };
     match msg {
         WM_MOUSEMOVE => {
-            set_hover(hwnd, client_at().filter(|k| matches!(k, Hot::Part(_))));
+            let p = point();
+            let dirty = with(|s| {
+                let drag = s.tab_drag.as_mut()?;
+                let prev = (drag.active, drag.detached_zone, drag.drop_index);
+                update_strip_drag(drag, &s.tab_slots, hwnd, bar, p, screen_point(p));
+                Some(prev != (drag.active, drag.detached_zone, drag.drop_index))
+            }).flatten()?;
+            if dirty { redraw(hwnd, bar); }
+            Some(LRESULT(0))
+        }
+        WM_MOUSELEAVE | super::WM_NCMOUSELEAVE if with(|s| s.tab_drag.is_some()).unwrap_or(false) => Some(LRESULT(0)),
+        WM_LBUTTONDOWN => {
+            let k = client_at();
+            let press = with(|s| {
+                s.press_hot(k);
+                let (session_id, display_id, drop_index) = match k? {
+                    Hot::Tab(id) => {
+                        let &(i, _, _) = s.tab_slots.iter().find(|(_, sid, _)| *sid == id)?;
+                        (id, None, i)
+                    }
+                    Hot::Screen(id, _) => {
+                        let display = s.pressed_screen_id.as_ref()?;
+                        if !window::can_detach_tab_monitor(id, display) { return None; }
+                        (id, Some(display.clone()), 0)
+                    }
+                    _ => return None,
+                };
+                Some((s.owner, TabDragState {
+                    session_id, display_id, start_screen: screen_point(point()),
+                    active: false, detached_zone: false, drop_index,
+                }))
+            }).flatten();
+            if let Some((owner, drag)) = press {
+                unsafe {
+                    if bar && drag.display_id.is_some() { let _ = SetForegroundWindow(owner); }
+                    SetCapture(hwnd);
+                }
+                with(|s| s.tab_drag = Some(drag));
+                if window::input() && window::captured() {
+                    // The local drag now owns keys; don't strand an already-held remote modifier.
+                    window::release_remote_keys();
+                }
+            }
+            redraw(hwnd, bar);
+            Some(LRESULT(0))
+        }
+        WM_LBUTTONUP => {
+            let p = point();
+            let k = client_at();
+            let sp = screen_point(p);
+            let (hit, drag) = with(|s| {
+                let drag = s.tab_drag.take().map(|mut drag| {
+                    update_strip_drag(&mut drag, &s.tab_slots, hwnd, bar, p, sp);
+                    s.hover = k.filter(|h| is_client_hot(*h)).map(|h| (h, Instant::now()));
+                    let from = s.tab_slots.iter().find(|(_, id, _)| *id == drag.session_id).map(|(i, _, _)| *i);
+                    (drag, from)
+                });
+                (s.take_click(k), drag)
+            }).unwrap_or_default();
+            // WM_CAPTURECHANGED is synchronous. Clear the press and release the borrow first.
+            if drag.is_some() && unsafe { GetCapture() == hwnd } {
+                unsafe { let _ = ReleaseCapture(); }
+            }
+            redraw(hwnd, bar);
+            if let Some((drag, from)) = drag
+                && drag.active
+            {
+                if let Some(display_id) = drag.display_id {
+                    if drag.detached_zone {
+                        window::detach_tab_monitor(drag.session_id, &display_id, (sp.x, sp.y));
+                    }
+                } else if let Some((target_win, drop_idx)) = window::find_merge_target(drag.session_id, sp) {
+                    window::merge_tab(drag.session_id, target_win, drop_idx);
+                } else if drag.detached_zone {
+                    window::detach_tab(drag.session_id, Some((sp.x, sp.y)));
+                } else if let (Some(win_id), Some(from)) = (window::current_host_window_id(), from) {
+                    let raw = drag.drop_index;
+                    let to = if raw > from { raw - 1 } else { raw };
+                    if to != from {
+                        window::reorder_tab(win_id, from, to);
+                    }
+                }
+                return Some(LRESULT(0));
+            }
+            activate_click(hit);
+            Some(LRESULT(0))
+        }
+        WM_MBUTTONDOWN => {
+            let k = client_at();
+            if matches!(k, Some(Hot::Tab(_) | Hot::TabClose(_))) {
+                with(|s| s.m_pressed = k);
+                return Some(LRESULT(0));
+            }
+            None
+        }
+        WM_MBUTTONUP => {
+            let k = client_at();
+            let was = with(|s| s.m_pressed.take()).flatten();
+            if let (Some(Hot::Tab(id) | Hot::TabClose(id)), true) = (was, was == k) {
+                window::close_session(id);
+                return Some(LRESULT(0));
+            }
+            None
+        }
+        WM_RBUTTONDOWN => {
+            let k = client_at();
+            if matches!(k, Some(Hot::Part(Part::Audio) | Hot::Tab(_) | Hot::TabClose(_))) {
+                with(|s| s.r_pressed = k);
+                return Some(LRESULT(0));
+            }
+            None
+        }
+        WM_RBUTTONUP => {
+            let p = point();
+            let k = client_at();
+            let was = with(|s| s.r_pressed.take()).flatten();
+            if was == Some(Hot::Part(Part::Audio)) && k == was && !window::detached() {
+                audio::config::current().toggle_enabled();
+                return Some(LRESULT(0));
+            }
+            if let (Some(Hot::Tab(id) | Hot::TabClose(id)), true) = (was, was == k) {
+                open_tab_context_menu(hwnd, id, p);
+                return Some(LRESULT(0));
+            }
+            None
+        }
+        WM_CAPTURECHANGED | WM_CANCELMODE => {
+            let (target, full) = with(|s| {
+                if msg == WM_CANCELMODE { s.moving_single = false; }
+                let had = s.tab_drag.take().is_some();
+                if !had { return None; }
+                s.press_hot(None);
+                s.hover = None;
+                Some((if s.full { toolbar() } else { s.owner }, s.full))
+            }).flatten()?;
+            if msg == WM_CANCELMODE && unsafe { GetCapture() == target } {
+                unsafe { let _ = ReleaseCapture(); }
+            }
+            redraw(target, full);
+            Some(LRESULT(0))
+        }
+        _ => None,
+    }
+}
+
+/// The title bar's mouse messages; None to leave the message to Windows
+/// (dragging, the window menu).
+pub fn caption_mouse(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+    if let Some(result) = strip_mouse(hwnd, msg, lp, false) { return Some(result); }
+    match msg {
+        WM_MOUSEMOVE => {
+            let hot = caption_at(lp.0 as i16 as i32, (lp.0 >> 16) as i16 as i32);
+            set_hover(hwnd, hot.filter(|k| is_client_hot(*k)));
             track(hwnd, false);
             Some(LRESULT(0))
         }
@@ -600,45 +944,48 @@ pub fn caption_mouse(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRE
             }
             set_hover(hwnd, k);
             if let Some(k) = k {
-                track(hwnd, !matches!(k, Hot::Part(_)));
+                track(hwnd, !is_client_hot(k));
             }
             Some(LRESULT(0))
         }
-        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
-            let k = client_at();
-            with(|s| s.pressed = k);
-            invalidate_caption(hwnd);
-            Some(LRESULT(0))
-        }
-        WM_LBUTTONUP => {
-            let k = client_at();
-            let was = with(|s| s.pressed.take()).flatten();
-            invalidate_caption(hwnd);
-            if let (Some(Hot::Part(p)), true) = (was, was == k) {
-                act(p);
+        WM_MOUSEWHEEL => scroll_tabs(wp, lp).then_some(LRESULT(0)),
+        WM_NCLBUTTONDOWN if wp.0 == HTCAPTION as usize
+            && (window::detached() || matches!(window::current_tab_group(), Some((_, 1)))) =>
+        {
+            // DefWindowProc runs the native mouse move loop synchronously. Do not
+            // arm a dock or tab merge from keyboard Move, caption double-click, ESC cancel or resize.
+            use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE, VK_LBUTTON};
+            let mut start = RECT::default();
+            let got_start = unsafe { GetWindowRect(hwnd, &mut start) }.is_ok();
+            with(|s| s.moving_single = false);
+            let result = unsafe { DefWindowProcW(hwnd, msg, wp, lp) };
+            let moved = with(|s| std::mem::take(&mut s.moving_single)).unwrap_or(false);
+            let mut end = RECT::default();
+            let mut pt = POINT::default();
+            if moved && got_start && unsafe {
+                GetAsyncKeyState(i32::from(VK_LBUTTON.0)) >= 0 && GetAsyncKeyState(i32::from(VK_ESCAPE.0)) >= 0
+                    && GetWindowRect(hwnd, &mut end).is_ok() && GetCursorPos(&mut pt).is_ok()
+            } && (end.left, end.top) != (start.left, start.top) {
+                if window::detached() {
+                    window::propose_display_dock(hwnd, pt);
+                } else if let Some((session, 1)) = window::current_tab_group()
+                    && let Some((target, index)) = window::find_merge_target(session, pt)
+                {
+                    window::merge_tab(session, target, index);
+                }
             }
-            Some(LRESULT(0))
+            Some(result)
         }
-        WM_RBUTTONDOWN => {
-            let k = client_at();
-            if k == Some(Hot::Part(Part::Audio)) {
-                with(|s| s.r_pressed = k);
-                return Some(LRESULT(0));
-            }
-            None
-        }
-        WM_RBUTTONUP => {
-            let k = client_at();
-            let was = with(|s| s.r_pressed.take()).flatten();
-            if was == Some(Hot::Part(Part::Audio)) && k == was && !window::detached() {
-                audio::config::current().toggle_enabled();
-                return Some(LRESULT(0));
-            }
+        WM_MOVING => {
+            let child = window::detached();
+            if child { window::cancel_child_dock(); }
+            let single = child || matches!(window::current_tab_group(), Some((_, 1)));
+            with(|s| s.moving_single = single);
             None
         }
         WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK => {
             let k = cap_of(wp.0)?;
-            with(|s| s.pressed = Some(k));
+            with(|s| s.press_hot(Some(k)));
             invalidate_caption(hwnd);
             Some(LRESULT(0))
         }
@@ -676,7 +1023,7 @@ fn submit_mon_create(st: &mut State) {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum MonEffect { Refresh, Unchanged, Select(usize) }
+pub(super) enum MonEffect { Refresh, Unchanged, Select(usize), Toolbar(Part) }
 
 /// Selecting a display can synchronously re-enter the toolbar. Return its index to the caller.
 pub(super) fn run_mon_action(st: &mut State, action: MonAction) -> MonEffect {
@@ -708,7 +1055,7 @@ pub(super) fn run_mon_action(st: &mut State, action: MonAction) -> MonEffect {
             window::request_remote_windows(false);
         }
         MonAction::CloseVirtual(id) => {
-            if st.mon_closing.contains(&id) {
+            if st.mon_closing.contains(&id) || crate::view::detached_displays().contains(&id) {
                 return MonEffect::Refresh;
             }
             let (_, list) = window::monitors_list();
@@ -957,6 +1304,7 @@ fn popup(st: &State) -> bool {
 }
 
 pub(super) fn autohide_deadline(st: &mut State, held: bool, now: Instant) -> Option<Instant> {
+    let held = held || st.tab_drag.is_some();
     if st.held && !held { st.last_near = now; }
     st.held = held;
     (st.full && st.open && !held).then(|| (st.started + FIRST_SHOW).max(st.last_near + LINGER))
@@ -1026,8 +1374,9 @@ fn timer_fired(hwnd: HWND, id: usize) {
             } else {
                 st.open = false;
                 st.hover = None;
-                st.pressed = None;
+                st.press_hot(None);
                 st.r_pressed = None;
+                st.m_pressed = None;
                 start_animation(hwnd, st);
             }
         }
@@ -1061,13 +1410,14 @@ fn animate(hwnd: HWND) {
     }
 }
 
-/// The full-screen bar's control at a point in this window.
-fn part_at(st: &State, lp: LPARAM) -> Option<Part> {
+/// The full-screen bar's control or tab pill at a point in this window.
+fn bar_hot_at(st: &State, lp: LPARAM) -> Option<Hot> {
     let (x, y) = ((lp.0 & 0xffff) as i16 as i32, ((lp.0 >> 16) & 0xffff) as i16 as i32);
     if !st.full || st.t < 0.9 {
         return None;
     }
-    st.parts.iter().find(|(_, r)| gdi::inside(r, x, y)).map(|(p, _)| *p)
+    st.bar_hits.iter().find(|(_, r)| gdi::inside(r, x, y)).map(|(hot, _)| *hot)
+        .or_else(|| st.parts.iter().find(|(_, r)| gdi::inside(r, x, y)).map(|(p, _)| Hot::Part(*p)))
 }
 
 pub(super) fn slider_at(st: &State, lp: LPARAM) -> Option<(SliderId, RECT)> {
@@ -1188,6 +1538,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 }
 
 unsafe fn wndproc_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if let Some(result) = strip_mouse(hwnd, msg, lp, true) { return result; }
     let win = crate::window::current_instance();
     let native_ctx = crate::window::ui_ctx();
     unsafe {
@@ -1207,7 +1558,12 @@ unsafe fn wndproc_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 }
                 LRESULT(0)
             }
+            WM_MOUSEWHEEL => {
+                scroll_tabs(wp, lp);
+                LRESULT(0)
+            }
             WM_APP_DISPLAY_RESTORED => {
+                if window::no_display() { return LRESULT(0); }
                 with(|s| {
                     if s.no_disp_create_open {
                         s.no_disp_create_open = false;
@@ -1252,8 +1608,9 @@ unsafe fn wndproc_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                     if !s.full {
                         return None;
                     }
-                    let on = part_at(s, lp).map(Hot::Part);
+                    let on = bar_hot_at(s, lp);
                     s.r_pressed = s.r_pressed.filter(|p| Some(*p) == on);
+                    s.m_pressed = s.m_pressed.filter(|p| Some(*p) == on);
                     if on != s.hover.map(|h| h.0) {
                         s.hover = on.map(|p| (p, Instant::now()));
                         s.pressed = s.pressed.filter(|p| Some(*p) == on);
@@ -1274,10 +1631,11 @@ unsafe fn wndproc_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             WM_MOUSELEAVE => {
                 with(|s| { s.last_near = Instant::now(); sync_timers(hwnd, s); });
                 let again = with(|s| {
-                    if s.full && (s.hover.is_some() || s.pressed.is_some() || s.r_pressed.is_some()) {
+                    if s.full && (s.hover.is_some() || s.pressed.is_some() || s.r_pressed.is_some() || s.m_pressed.is_some()) {
                         s.hover = None;
-                        s.pressed = None;
+                        s.press_hot(None);
                         s.r_pressed = None;
+                        s.m_pressed = None;
                         return true;
                     }
                     false
@@ -1285,42 +1643,6 @@ unsafe fn wndproc_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 .unwrap_or(false);
                 if again {
                     sync_ui(hwnd, SyncDirty::BAR_AND_TIP);
-                }
-                LRESULT(0)
-            }
-            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
-                with(|s| {
-                    s.pressed = part_at(s, lp).map(Hot::Part);
-                });
-                sync_ui(hwnd, SyncDirty::BAR_AND_TIP);
-                LRESULT(0)
-            }
-            WM_LBUTTONUP => {
-                let hit = with(|s| {
-                    let was = s.pressed.take();
-                    was.filter(|p| part_at(s, lp).map(Hot::Part) == Some(*p))
-                })
-                .flatten();
-                sync_ui(hwnd, SyncDirty::BAR_AND_TIP);
-                if let Some(Hot::Part(p)) = hit {
-                    act(p);
-                }
-                LRESULT(0)
-            }
-            WM_RBUTTONDOWN => {
-                with(|s| {
-                    s.r_pressed = part_at(s, lp).map(Hot::Part);
-                });
-                LRESULT(0)
-            }
-            WM_RBUTTONUP => {
-                let hit = with(|s| {
-                    let was = s.r_pressed.take();
-                    was.filter(|p| part_at(s, lp).map(Hot::Part) == Some(*p))
-                })
-                .flatten();
-                if hit == Some(Hot::Part(Part::Audio)) && !window::detached() {
-                    audio::config::current().toggle_enabled();
                 }
                 LRESULT(0)
             }
@@ -1379,6 +1701,7 @@ fn animate_pop(hwnd: HWND) {
 
 fn run_cascade_action(st: &mut State, action: CascadeAction) -> MonEffect {
     match action {
+        CascadeAction::Toolbar(part) => MonEffect::Toolbar(part),
         CascadeAction::Chip(c) => {
             c.choose();
             MonEffect::Refresh
@@ -1628,6 +1951,12 @@ unsafe fn pop_wndproc_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                     mon.and_then(|action| with(|s| run_mon_action(s, action)))
                 };
                 match effect {
+                    Some(MonEffect::Toolbar(part)) => {
+                        if matches!(part, Part::Pin | Part::Full) {
+                            dismiss();
+                        }
+                        act(part);
+                    }
                     Some(MonEffect::Select(index)) => {
                         window::select_monitor_index(index);
                         if !window::detached() { window::request_remote_windows(false); }

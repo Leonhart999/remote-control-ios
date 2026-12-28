@@ -309,8 +309,23 @@ impl DialogData {
     }
 }
 
-static PENDING: Mutex<VecDeque<Action>> = Mutex::new(VecDeque::new());
-static DIALOG_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub(crate) struct UnlockState {
+    pending: Mutex<VecDeque<Action>>,
+    open: std::sync::atomic::AtomicBool,
+}
+
+impl UnlockState {
+    pub(crate) fn new() -> Self {
+        Self {
+            pending: Mutex::new(VecDeque::new()),
+            open: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    pub(super) fn has_pending(&self) -> bool {
+        !self.pending.lock().unwrap().is_empty()
+    }
+}
 
 pub(crate) struct UnlockDialogState {
     hwnd: Cell<HWND>,
@@ -324,12 +339,18 @@ impl UnlockDialogState {
             data: RefCell::new(DialogData::default()),
         }
     }
+
+    pub(crate) fn matches_hwnd(&self, hwnd: HWND) -> bool {
+        let dlg = self.hwnd.get();
+        !dlg.is_invalid() && dlg == hwnd
+    }
 }
 
 fn post(action: Action) {
-    PENDING.lock().unwrap().push_back(action);
+    let win = super::current_instance();
+    win.unlock.pending.lock().unwrap().push_back(action);
     let owner = hwnd();
-    if !owner.is_invalid() {
+    if !owner.is_invalid() && win.is_tab_visible() {
         unsafe {
             let _ = PostMessageW(Some(owner), WM_APP_UNLOCK_DIALOG, WPARAM(0), LPARAM(0));
         }
@@ -355,24 +376,27 @@ pub fn close() {
 }
 
 pub fn is_active() -> bool {
-    DIALOG_OPEN.load(std::sync::atomic::Ordering::Acquire)
+    super::current_instance().unlock.open.load(std::sync::atomic::Ordering::Acquire)
 }
 
 pub(super) fn wants_msg(msg: &MSG) -> bool {
     if !is_active() {
         return false;
     }
-    let dlg = super::ui_ctx().unlock.hwnd.get();
-    !dlg.is_invalid() && msg.hwnd == dlg
+    super::ui_ctx().unlock.matches_hwnd(msg.hwnd)
 }
 
 pub(super) fn hide_for_boss() {
     hide_dialog(true);
 }
 
+pub(super) fn hide_for_tab_switch() {
+    hide_dialog(true);
+}
+
 pub(super) fn process_on_ui(owner: HWND) {
     loop {
-        let Some(action) = PENDING.lock().unwrap().pop_front() else { break };
+        let Some(action) = super::current_instance().unlock.pending.lock().unwrap().pop_front() else { break };
         match action {
             Action::Open => show_dialog(owner, None, false),
             Action::Success => {
@@ -389,13 +413,14 @@ pub(super) fn process_on_ui(owner: HWND) {
 }
 
 pub(super) fn destroy_on_ui() {
-    PENDING.lock().unwrap().clear();
+    let win = super::current_instance();
+    win.unlock.pending.lock().unwrap().clear();
     let state = &super::ui_ctx().unlock;
     let h = state.hwnd.replace(HWND::default());
     if !h.is_invalid() && unsafe { IsWindow(Some(h)).as_bool() } {
         unsafe { let _ = DestroyWindow(h); }
     } else {
-        DIALOG_OPEN.store(false, std::sync::atomic::Ordering::Release);
+        win.unlock.open.store(false, std::sync::atomic::Ordering::Release);
         if let Ok(mut d) = state.data.try_borrow_mut() {
             d.clear_password();
             d.clear_pending_save();
@@ -494,7 +519,7 @@ fn show_dialog(owner: HWND, status: Option<&str>, is_error: bool) {
             let _ = SetTimer(Some(dlg), TIMER_ANIM, 10, None);
         }
         let _ = ShowWindow(dlg, SW_SHOW);
-        DIALOG_OPEN.store(true, std::sync::atomic::Ordering::Release);
+        super::current_instance().unlock.open.store(true, std::sync::atomic::Ordering::Release);
         let _ = SetFocus(Some(dlg));
     }
 }
@@ -502,7 +527,7 @@ fn show_dialog(owner: HWND, status: Option<&str>, is_error: bool) {
 fn hide_dialog(clear_pending: bool) {
     let ctx = super::ui_ctx();
     let dlg = ctx.unlock.hwnd.get();
-    DIALOG_OPEN.store(false, std::sync::atomic::Ordering::Release);
+    super::current_instance().unlock.open.store(false, std::sync::atomic::Ordering::Release);
     if let Ok(mut d) = ctx.unlock.data.try_borrow_mut() {
         d.clear_password();
         if clear_pending {
@@ -866,6 +891,10 @@ fn card_xy(hwnd: HWND, scale: f32, x: i32, y: i32) -> (f32, f32) {
 }
 
 unsafe extern "system" fn dlg_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    super::dispatch_ui(hwnd, msg, wp, lp, dlg_proc_message)
+}
+
+unsafe fn dlg_proc_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_ERASEBKGND => LRESULT(1),
         WM_SETTINGCHANGE => {
@@ -1168,7 +1197,7 @@ unsafe extern "system" fn dlg_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             if state.hwnd.get() == hwnd {
                 state.hwnd.set(HWND::default());
             }
-            DIALOG_OPEN.store(false, std::sync::atomic::Ordering::Release);
+            super::current_instance().unlock.open.store(false, std::sync::atomic::Ordering::Release);
             unsafe {
                 let _ = KillTimer(Some(hwnd), TIMER_CARET);
                 let _ = KillTimer(Some(hwnd), TIMER_ANIM);

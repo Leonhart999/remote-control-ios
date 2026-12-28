@@ -12,7 +12,7 @@ use windows::Win32::{
     Graphics::Gdi::{
         ClientToScreen, GetMonitorInfoW, HFONT, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
     },
-    UI::WindowsAndMessaging::*,
+    UI::{Input::KeyboardAndMouse::{GetCapture, ReleaseCapture}, WindowsAndMessaging::*},
 };
 
 use super::{mac_host, *};
@@ -32,6 +32,8 @@ pub(super) fn tip(part: Part, look: &Look) -> Option<String> {
             let (current, count) = window::monitors();
             if count == 0 {
                 tr("屏幕：无可用屏幕", "Displays: none available").into()
+            } else if window::owned_display_window() {
+                format!("{} {}/{count}", tr("屏幕", "Display"), current + 1)
             } else if window::detached() {
                 if is_en() {
                     format!("Display {}/{count} (switch display for this window)", current + 1)
@@ -132,7 +134,7 @@ pub(super) struct Layout {
     right: i32,
 }
 
-fn layout(px: &dyn Fn(i32) -> i32, m: &Metrics, h: i32, x0: i32, badge_w: i32, note_w: i32, look: &Look) -> Layout {
+pub(super) fn layout(px: &dyn Fn(i32) -> i32, m: &Metrics, h: i32, x0: i32, badge_w: i32, note_w: i32, look: &Look) -> Layout {
     let span = |size: i32| ((h - px(size)) / 2, (h + px(size)) / 2);
     let (mut parts, mut seps) = (Vec::new(), Vec::new());
     let mut x = x0;
@@ -203,7 +205,7 @@ fn more_menu_ends_with_minimize_and_disconnect() {
 }
 
 #[test]
-fn pin_lives_next_to_title_and_not_in_center_strip() {
+fn pin_sits_outside_the_center_strip() {
     let mut look = super::tests::test_look();
     for full in [false, true] {
         look.full = full;
@@ -211,7 +213,7 @@ fn pin_lives_next_to_title_and_not_in_center_strip() {
         assert!(!controls.iter().any(|(p, _)| *p == Part::Pin));
     }
     let pin = caption_pin_rect(&|x| x, 100, CAPTION);
-    assert_eq!((pin.left, pin.top, pin.right, pin.bottom), (100, 4, 130, 30));
+    assert_eq!((pin.left, pin.top, pin.right, pin.bottom), (100, 5, 130, 31));
 }
 
 impl Layout {
@@ -411,14 +413,19 @@ fn paint_parts(c: &Canvas, lay: &Layout, dy: i32, h: i32, m: &Metrics, look: &Lo
         }
     }
     if let Some(n) = lay.note {
-        c.text(&moved(&n, 0, dy), released_note(), p.font, rgb(pal.amber), false);
+        let note = if n.right - n.left < c.text_width(released_note(), p.font) {
+            tr("键鼠已释放", "Input released")
+        } else { released_note() };
+        c.text(&moved(&n, 0, dy), note, p.font, rgb(pal.amber), false);
     }
 }
 
 /// The title bar of the session window `hwnd` (its WM_PAINT).
 pub fn paint_caption(hwnd: HWND) {
-    let mut c = Canvas::begin_top(hwnd, rgb(pal_window().bar_bg), gdi::scale(hwnd)(CAPTION));
-    commit_caption_hits(draw_caption(hwnd, &mut c));
+    let h = gdi::scale(hwnd)(CAPTION);
+    let mut c = Canvas::begin_top(hwnd, rgb(pal_window().bar_bg), h);
+    let (hits, slots) = draw_caption(hwnd, &mut c);
+    commit_caption_hits(hits, slots);
 }
 
 pub(crate) fn publish_caption(hwnd: HWND) -> bool {
@@ -429,15 +436,15 @@ pub(crate) fn publish_caption(hwnd: HWND) -> bool {
     let h = gdi::scale(hwnd)(CAPTION);
     let snap = if !window::fullscreen() && r.right > 0 && r.bottom >= h {
         let mut c = Canvas::offscreen(r.right, h, rgb(pal_window().bar_bg));
-        let hits = draw_caption(hwnd, &mut c);
+        let (hits, slots) = draw_caption(hwnd, &mut c);
         let mut bgra = Vec::new();
         if !c.copy_bgrx_opaque(&mut bgra) { return false; }
-        commit_caption_hits(hits);
+        commit_caption_hits(hits, slots);
         Some(Arc::new(window::CaptionPixels {
             version: NEXT_VERSION.fetch_add(1, Ordering::Relaxed), w: r.right as u32, h: h as u32, bgra,
         }))
     } else {
-        commit_caption_hits(Vec::new());
+        commit_caption_hits(Vec::new(), Vec::new());
         None
     };
     let win = window::current_instance();
@@ -447,90 +454,305 @@ pub(crate) fn publish_caption(hwnd: HWND) -> bool {
     true
 }
 
-fn draw_caption(hwnd: HWND, c: &mut Canvas) -> Vec<(Hot, RECT)> {
+fn draw_caption(hwnd: HWND, c: &mut Canvas) -> (Vec<(Hot, RECT)>, Vec<TabSlot>) {
     let px = gdi::scale(hwnd);
     let pf = |v: f32| v * px(96) as f32 / 96.0;
-    let pal = pal_window();
-    let h = px(CAPTION);
     let look = look_bar();
     if look.full {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
-    let name_f = c.font(px(13), false);
-    let f = c.font(px(IN_CAPTION.font), false);
-    let name = window::name();
-    let name_w = c.text_width(&name, name_f);
-    let badge_w = stable_badge_width(c, &look.badge, f);
-    let note_w = c.text_width(released_note(), f);
-    let active = unsafe { GetForegroundWindow() } == hwnd;
-    let left = px(14);
-    let pin_w = px(IN_CAPTION.icon_w);
-    let pin_gap = px(6);
-    let w = c.size.right;
-    let cw = px(CAP_W);
-    let mut lay = layout(&px, &IN_CAPTION, h, 0, badge_w, note_w, &look);
-    // Centred flat in the title bar; a narrow window shifts left of the caption
-    // buttons, never overlapping them (device name truncates with ellipsis).
-    let controls_w = lay.parts.last().map_or(0, |(_, r)| r.right);
-    let dx = ((w - controls_w) / 2)
-        .max(left + name_w + pin_gap + pin_w + px(14))
-        .min(w - cw * 3 - px(8) - lay.right);
-    lay.shift(dx);
-    let controls_left = lay.parts.first().map_or(w - cw * 3 - px(8), |(_, r)| r.left);
-    let name_max_w = (controls_left - left - pin_gap - pin_w - px(12)).max(px(32));
-    let shown_name_w = (name_w + 2).min(name_max_w);
-    c.text(&rect(left, 0, left + shown_name_w, h), &name, name_f, rgb(if active { pal.text } else { pal.text2 }), false);
-    let pin_r = caption_pin_rect(&px, left + shown_name_w + pin_gap, h);
-    if pin_r.right <= controls_left - px(4) {
-        lay.parts.push((Part::Pin, pin_r));
-    }
-    let (hover, pressed, stats, menu, audio_menu, files_menu, monitor_menu, more_menu) = with(|s| {
-        (
-            s.hover.map(|h| h.0),
-            s.pressed,
-            s.stats,
-            s.menu,
-            s.audio_menu,
-            s.files_menu,
-            s.monitor_menu,
-            s.more_menu,
-        )
-    })
-    .unwrap_or((None, None, false, false, false, false, false, false));
-    let paint = Paint {
-        px: &px,
-        pf: &pf,
-        font: f,
-        hover,
-        pressed,
-        stats,
-        menu,
-        audio_menu,
-        files_menu,
-        monitor_menu,
-        more_menu,
-        live: true,
-        pal,
-    };
-    paint_parts(c, &lay, 0, h, &IN_CAPTION, &look, &paint);
-
-    let caps = [(Hot::Min, rect(w - cw * 3, 0, w - cw * 2, h)), (Hot::Max, rect(w - cw * 2, 0, w - cw, h)), (Hot::Close, rect(w - cw, 0, w, h))];
-    let zoomed = unsafe { IsZoomed(hwnd) }.as_bool();
-    for (k, r) in &caps {
-        // The caption buttons win over controls a narrow window pushes under them.
-        c.fill(r, rgb(pal.bar_bg));
-        let hot = hover == Some(*k);
-        paint_cap(c, *k, r, hot, hot && pressed == Some(*k), zoomed, active, &pf, pal);
-    }
-    let mut hits: Vec<(Hot, RECT)> = caps.to_vec();
-    hits.extend(lay.parts.iter().filter(|(_, r)| r.right <= w - cw * 3).map(|(p, r)| (Hot::Part(*p), *r)));
-    hits
+    let strip = window::current_tab_strip();
+    draw_tabbed_caption(hwnd, c, &px, &pf, pal_window(), &look, strip.as_ref())
 }
 
-fn commit_caption_hits(hits: Vec<(Hot, RECT)>) {
+type TabSlot = (usize, crate::tabs::SessionId, RECT);
+
+impl Layout {
+    // Fold the least important tools into More before taking space from the
+    // screen selectors. Keep the same rectangles for painting and hit testing.
+    fn fit(&mut self, px: &dyn Fn(i32) -> i32, available: i32) {
+        for part in [Part::Badge, Part::Files, Part::Audio, Part::Quality, Part::Full, Part::Monitor] {
+            if self.right <= available {
+                return;
+            }
+            let Some(i) = self.parts.iter().position(|(p, _)| *p == part) else { continue };
+            let (_, r) = self.parts.remove(i);
+            let removed = if part == Part::Badge {
+                self.seps.clear();
+                self.parts[0].1.left - r.left
+            } else {
+                r.right - r.left + px(2)
+            };
+            for (_, next) in &mut self.parts[i..] {
+                *next = moved(next, -removed, 0);
+            }
+            if let Some(note) = &mut self.note {
+                *note = moved(note, -removed, 0);
+            }
+            self.right -= removed;
+        }
+    }
+}
+
+#[derive(Default)]
+struct TabRow {
+    hits: Vec<(Hot, RECT)>,
+    slots: Vec<TabSlot>,
+    keys: Vec<(Hot, String)>,
+}
+
+fn group_title(tab: &TabItem) -> &str {
+    if tab.title.is_empty() { tr("远程设备", "Remote") } else { &tab.title }
+}
+
+fn group_width(c: &Canvas, px: &dyn Fn(i32) -> i32, f: HFONT, tab: &TabItem) -> i32 {
+    let name = c.text_width(group_title(tab), f).clamp(px(40), px(144));
+    let screens: i32 = tab.screens.iter().map(|s| c.text_width(&s.label, f) + px(16)).sum();
+    px(48) + name + screens
+}
+
+fn strip_width(c: &Canvas, px: &dyn Fn(i32) -> i32, f: HFONT, strip: &TabStrip) -> i32 {
+    px(36) + strip.tabs.iter().map(|tab| group_width(c, px, f, tab) + px(4)).sum::<i32>()
+}
+
+// Both the caption and floating bar use the same device groups. Only the
+// device owns close/drag actions. Screens are targets inside the group.
+fn draw_groups(
+    c: &Canvas, p: &Paint, strip: &TabStrip, right: i32, h: i32,
+    viewport: &mut TabViewport, drag: Option<&TabDragState>,
+) -> TabRow {
+    let px = p.px;
+    let pal = p.pal;
+    let gap = px(4);
+    let mut x = px(6);
+    let mut row = TabRow::default();
+    let space = right - x;
+    if space < px(64) || strip.tabs.is_empty() { return row; }
+    let hosted = strip.active.0 != 0;
+    // Budget for numbered screens before resorting to a device viewport.
+    let compact_width = |tab: &TabItem| px(84) + px(22) * tab.screens.len() as i32;
+    let minimum = strip.tabs.iter().map(compact_width).max().unwrap_or(0);
+    let required: i32 = strip.tabs.iter().map(|tab| compact_width(tab) + gap).sum();
+    let add = hosted && space >= minimum + px(30) && (required > space + gap || required + px(30) <= space + gap);
+    let mut available = space - if add { px(30) } else { 0 };
+    let overflow = strip.tabs.len() > 1 && required > available + gap;
+    let count = if overflow {
+        if available >= minimum + px(32) { available -= px(32); }
+        ((available + gap) / (minimum + gap)).max(1) as usize
+    } else { strip.tabs.len() };
+    let start = viewport.start(strip, count);
+    let tabs = &strip.tabs[start..start + count];
+    let mut widths: Vec<_> = tabs.iter().map(|tab| group_width(c, px, p.font, tab)).collect();
+    let budget = available - (count as i32 - 1) * gap;
+    let desired = widths.iter().sum::<i32>();
+    if desired > budget {
+        // Give each device a readable name, then share spare width in
+        // proportion to the space needed by its displays.
+        let base = tabs.iter().map(compact_width).sum::<i32>().min(budget);
+        let ratio = (budget - base) as f64 / (desired - base) as f64;
+        for (tab, width) in tabs.iter().zip(&mut widths) {
+            let min = compact_width(tab).min(budget);
+            *width = min + (f64::from(*width - min) * ratio) as i32;
+        }
+    }
+    let cy = h / 2;
+    let top = px(4);
+    let bottom = h - top;
+    let hover = p.hover.filter(|_| p.live && !drag.is_some_and(|d| d.active && d.display_id.is_some()));
+    let sw = (p.pf)(1.15);
+    for (offset, (tab, width)) in tabs.iter().zip(widths).enumerate() {
+        let group = rect(x, top, x + width, bottom);
+        if hosted { row.slots.push((start + offset, tab.id, group)); }
+        let active = tab.id == strip.active;
+        let close = Hot::TabClose(tab.id);
+        let hot = hover == Some(Hot::Tab(tab.id)) || hover == Some(close)
+            || matches!(hover, Some(Hot::Screen(id, _)) if id == tab.id);
+        let dragged = drag.filter(|d| d.active && d.session_id == tab.id);
+        let color = if active { pal.primary } else { pal.text };
+        let alpha = if active { 0.14 } else if hot { 0.10 } else { 0.045 };
+        let outline = dragged.is_some_and(|d| d.display_id.is_none()).then(|| (rgb(pal.primary), 1.0, 1));
+        c.round_alpha(&group, px(6), Some((rgb(color), alpha)), outline);
+        c.circle(x + px(10), cy, px(3).max(2), Some(rgb(tone_color(tab.tone, pal))), None);
+        let cr = rect(group.right - px(22), cy - px(9), group.right - px(4), cy + px(9));
+        if hosted {
+            if hover == Some(close) {
+                let bg = if p.pressed == Some(close) { pal.down } else { pal.chip_hover };
+                c.round(&cr, px(4), Some(rgb(bg)), None);
+            }
+            let fg = rgb(if hover == Some(close) { pal.text } else if hot || active { pal.text3 }
+                else { mix(pal.text3, pal.bar_bg, 0.38) });
+            let cx = (cr.left + cr.right) as f32 / 2.0;
+            let y = cy as f32;
+            let s = (p.pf)(3.0);
+            c.lines(&[(cx - s, y - s), (cx + s, y + s)], sw, fg);
+            c.lines(&[(cx + s, y - s), (cx - s, y + s)], sw, fg);
+            row.hits.push((close, cr));
+        }
+
+        let text_l = x + px(18);
+        let end = if hosted { cr.left - px(3) } else { group.right - px(4) };
+        let room = end - text_l;
+        let screens = &tab.screens;
+        let n = screens.len() as i32;
+        let label_width: i32 = screens.iter().map(|s| c.text_width(&s.label, p.font) + px(16)).sum();
+        let compact = label_width + px(42) > room;
+        let screen_width = if compact { (room - px(34)).max(0).min(n * px(30)) } else { label_width };
+        let visible = n.min(screen_width / px(22));
+        let mut sx = if visible > 0 { end - screen_width } else { end };
+        let title = rect(text_l, top, sx - px(3), bottom);
+        c.text(&title, group_title(tab), p.font, rgb(if active || hot { pal.text } else { pal.text2 }), false);
+
+        let selected = screens.iter().position(|s| s.active).unwrap_or(0);
+        let first = (selected + 1).saturating_sub(visible as usize);
+        for screen in screens.iter().skip(first).take(visible as usize) {
+            let w = if compact { screen_width / visible } else { c.text_width(&screen.label, p.font) + px(16) };
+            let r = rect(sx, top + px(2), sx + w - px(2), bottom - px(2));
+            let key = Hot::Screen(tab.id, screen.index);
+            let selected = screen.active && active;
+            let enabled = !screen.locked_by_privacy || screen.active;
+            if let Some(drag) = dragged.filter(|d| d.display_id.as_deref() == Some(screen.display_id.as_str())
+                && screens.iter().filter(|s| s.display_id == screen.display_id).count() == 1) {
+                let tint = rgb(pal.primary);
+                let alpha = if drag.detached_zone { 0.38 } else { 0.18 };
+                c.round_alpha(&r, px(4), Some((tint, alpha)), Some((tint, 1.0, 1)));
+            } else if selected || (enabled && hover == Some(key)) {
+                let alpha = if selected { 0.32 } else if p.pressed == Some(key) { 0.23 } else { 0.14 };
+                c.round_alpha(&r, px(4), Some((rgb(if selected { pal.primary } else { pal.text }), alpha)), None);
+            }
+            let fg = if !enabled { pal.text3 } else if selected || hover == Some(key) { pal.text } else { pal.text2 };
+            let number;
+            let label = if compact { number = (screen.index + 1).to_string(); &number } else { &screen.label };
+            c.text(&r, label, p.font, rgb(fg), true);
+            // A private screen may allow a separate window while in-place selection is locked.
+            row.hits.push((key, r));
+            row.keys.push((key, screen.display_id.clone()));
+            sx += w;
+        }
+        if hosted { row.hits.push((Hot::Tab(tab.id), group)); }
+        x = group.right + gap;
+    }
+    if let Some(d) = drag.filter(|d| d.active && d.display_id.is_none() && !d.detached_zone) {
+        let insertion = row.slots.iter().find(|(i, _, _)| *i == d.drop_index).map_or(x, |(_, _, r)| r.left);
+        let bar_x = insertion - gap / 2;
+        c.fill(&rect(bar_x - 1, top, bar_x + 1, bottom), rgb(pal.primary));
+    }
+    if add {
+        let r = rect(x, top, x + px(26), bottom);
+        if hover == Some(Hot::TabAdd) {
+            c.round(&r, px(5), Some(rgb(if p.pressed == hover { pal.down } else { pal.hover })), None);
+        }
+        let cx = (r.left + r.right) as f32 / 2.0;
+        let y = cy as f32;
+        let s = (p.pf)(5.0);
+        c.lines(&[(cx - s, y), (cx + s, y)], sw, rgb(pal.text2));
+        c.lines(&[(cx, y - s), (cx, y + s)], sw, rgb(pal.text2));
+        row.hits.push((Hot::TabAdd, r));
+    }
+    if overflow && x + px(52) <= right {
+        let r = rect(x + px(26), top, right, bottom);
+        c.text(&r, &format!("+{}", strip.tabs.len() - count), p.font, rgb(pal.text3), true);
+    }
+    row
+}
+
+#[cfg(test)]
+#[test]
+fn sparse_caption_hits_use_the_original_roster_index() {
+    let id = crate::tabs::SessionId(1);
+    let look = super::tests::test_look();
+    let detached = [look.monitor_list[1].id.clone()].into();
+    let screens = crate::viewer_menu::monitor_tab_labels(&look.monitor_list, 0, false, &detached, |_, _| false);
+    let strip = TabStrip { active: id, tabs: vec![TabItem { id, title: "Host".into(), tone: Tone::Good, screens }] };
+    let mut canvas = Canvas::offscreen(2560, CAPTION, rgb(PAL_DARK.bar_bg));
+    let (hits, _) = draw_tabbed_caption(HWND::default(), &mut canvas, &|x| x, &|x| x, &PAL_DARK, &look, Some(&strip));
+    let indices: Vec<_> = hits.iter().filter_map(|(hot, _)| match hot {
+        Hot::Screen(sid, index) if *sid == id => Some(*index), _ => None,
+    }).collect();
+    assert_eq!(indices, [0, 2]);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_tabbed_caption(
+    hwnd: HWND,
+    c: &mut Canvas,
+    px: &dyn Fn(i32) -> i32,
+    pf: &dyn Fn(f32) -> f32,
+    pal: &Pal,
+    look: &Look,
+    strip: Option<&TabStrip>,
+) -> (Vec<(Hot, RECT)>, Vec<TabSlot>) {
+    let w = c.size.right;
+    let h = px(CAPTION);
+    let cw = px(CAP_W);
+    let f = c.font(px(IN_CAPTION.font), false);
+    let active = unsafe { GetForegroundWindow() } == hwnd;
+    let (hover, pressed, stats, menu, audio_menu, files_menu, monitor_menu, more_menu, drag) = with(|s| {
+        (s.hover.map(|h| h.0), s.pressed, s.stats, s.menu, s.audio_menu, s.files_menu, s.monitor_menu, s.more_menu, s.tab_drag.clone())
+    }).unwrap_or((None, None, false, false, false, false, false, false, None));
+    let paint = Paint { px, pf, font: f, hover, pressed, stats, menu, audio_menu, files_menu, monitor_menu, more_menu, live: true, pal };
+
+    let badge_w = stable_badge_width(c, &look.badge, f);
+    let note_w = c.text_width(if w < px(850) { tr("键鼠已释放", "Input released") } else { released_note() }, f);
+    let mut lay = layout(px, &IN_CAPTION, h, 0, badge_w, note_w, look);
+    let name = strip.is_none().then(window::name).unwrap_or_default();
+    let wanted = strip.map_or_else(|| c.text_width(&name, f) + px(20), |s| strip_width(c, px, f, s));
+    let right = (w - cw * 3 - px(5)).max(0);
+    // The toolbar is centred on the window (not the space left over after
+    // the tabs). Move it just enough to clear the groups and a drag gap.
+    let gap = px(28);
+    let pin_w = px(IN_CAPTION.icon_w + 5);
+    let pin = right >= wanted.min(px(240)) + gap + lay.right + pin_w;
+    let limit = right - if pin { pin_w } else { 0 };
+    let reserve = (wanted + gap).min(limit * 3 / 5);
+    lay.fit(px, limit - reserve);
+    let tools_w = lay.parts.last().map_or(0, |(_, r)| r.right);
+    let center = (w - tools_w) / 2;
+    let shift = (wanted + gap - center).clamp(0, w / 12);
+    let dx = (center + shift).max(reserve).min(limit - lay.right).max(0);
+    lay.shift(dx);
+    if pin {
+        lay.parts.push((Part::Pin, caption_pin_rect(px, limit + px(4), h)));
+    }
+    let tabs_right = (dx - gap).max((dx - px(5)).min(px(200)));
+    let mut row = if let Some(strip) = strip {
+        let mut viewport = with(|st| std::mem::take(&mut st.tab_viewport)).unwrap_or_default();
+        let mut row = draw_groups(c, &paint, strip, tabs_right, h, &mut viewport, drag.as_ref());
+        with(|st| {
+            st.tab_viewport = viewport;
+            st.screen_keys = std::mem::take(&mut row.keys);
+        });
+        row
+    } else {
+        if tabs_right > px(14) {
+            c.text(&rect(px(14), 0, tabs_right, h), &name, f, rgb(if active { pal.text } else { pal.text2 }), false);
+        }
+        TabRow::default()
+    };
+    if let Some(note) = &mut lay.note {
+        note.right = note.right.min(limit);
+    }
+    paint_parts(c, &lay, 0, h, &IN_CAPTION, look, &paint);
+    row.hits.extend(lay.parts.iter().map(|(p, r)| (Hot::Part(*p), *r)));
+    let caps = [
+        (Hot::Min, rect(w - cw * 3, 0, w - cw * 2, h)),
+        (Hot::Max, rect(w - cw * 2, 0, w - cw, h)),
+        (Hot::Close, rect(w - cw, 0, w, h)),
+    ];
+    let zoomed = unsafe { IsZoomed(hwnd) }.as_bool();
+    for (k, r) in caps {
+        c.fill(&r, rgb(pal.bar_bg));
+        let hot = hover == Some(k);
+        paint_cap(c, k, &r, hot, hot && pressed == Some(k), zoomed, active, pf, pal);
+        row.hits.insert(0, (k, r));
+    }
+    (row.hits, row.slots)
+}
+
+fn commit_caption_hits(hits: Vec<(Hot, RECT)>, tab_slots: Vec<(usize, crate::tabs::SessionId, RECT)>) {
     let need_follow = with(|s| {
         let changed = s.caption != hits;
         s.caption = hits;
+        if !window::fullscreen() { s.tab_slots = tab_slots; }
         changed
             && (s.stats
                 || s.menu
@@ -582,7 +804,7 @@ fn paint_cap(c: &Canvas, k: Hot, r: &RECT, hot: bool, down: bool, zoomed: bool, 
             c.lines(&[(cx - s, cy - s), (cx + s, cy + s)], w, color);
             c.lines(&[(cx + s, cy - s), (cx - s, cy + s)], w, color);
         }
-        Hot::Part(_) => {}
+        Hot::Part(_) | Hot::Tab(_) | Hot::Screen(..) | Hot::TabClose(_) | Hot::TabAdd => {}
     }
 }
 
@@ -1315,7 +1537,7 @@ fn clamp_rect(r: RECT, bounds: &RECT, pad: i32) -> RECT {
     rect(x, y, x + w, y + h)
 }
 
-fn plan_sync(st: &mut State) -> Option<SyncPlan> {
+fn plan_sync(st: &mut State, release_capture: &mut Option<HWND>) -> Option<SyncPlan> {
     sync_mon_pref(st);
     let need_full = st.stats
         || st.files_menu
@@ -1340,10 +1562,14 @@ fn plan_sync(st: &mut State) -> Option<SyncPlan> {
         st.collapsed_drawn = false;
     }
     if look.full != st.full {
+        if st.tab_drag.take().is_some() {
+            *release_capture = Some(if st.full { toolbar() } else { st.owner });
+        }
         st.full = look.full;
         st.collapsed_drawn = false;
         st.hover = None;
-        st.pressed = None;
+        st.press_hot(None);
+        st.m_pressed = None;
         st.r_pressed = None;
         st.tab_hover = false;
         st.tab_pressed = false;
@@ -1387,12 +1613,19 @@ fn plan_sync(st: &mut State) -> Option<SyncPlan> {
         let tip_due = due_tip(st, &look);
         let tip_str = tip_due.as_ref().map(|t| t.1.as_str());
         let m = measure(st, &px, &IN_BAR, &look, tip_str);
-        let h = px(BAR_H);
+        let ctrl_h = px(BAR_H);
         let fy = px(BAR_FLOAT_Y);
-        let lay = layout(&px, &IN_BAR, h, px(5), m.badge_w, m.note_w, &look);
-        let bar_w = lay.right + if lay.note.is_some() { px(12) } else { px(6) };
-
         let (origin, client_w) = owner_top(st.owner);
+        let strip = floating_strip();
+        let tabs_w = strip.as_ref().map_or(0, |strip| {
+            let dc = MeasureDc::ensure(st, &px, IN_BAR.font);
+            strip_width(&dc.canvas, &px, dc.bar, strip) + px(6)
+        });
+        let controls = layout(&px, &IN_BAR, ctrl_h, px(5), m.badge_w, m.note_w, &look);
+        let desired = tabs_w + controls.right + px(if controls.note.is_some() { 12 } else { 6 });
+        let bar_w = desired.min((client_w - px(24)).max(px(64)));
+        let h = ctrl_h;
+        let lay = floating_controls(&px, &m, &look, bar_w, strip.is_some());
         let bar_l = anchored_left(origin.x, client_w, bar_w, st.tab_x_ratio, px(12));
         let e = eased(st.t);
         let off = ((1.0 - e) * (fy + h + px(14)) as f32).round() as i32;
@@ -1420,6 +1653,7 @@ fn plan_sync(st: &mut State) -> Option<SyncPlan> {
                 .parts
                 .iter()
                 .find(|(p, _)| *p == active_part)
+                .or_else(|| st.parts.iter().find(|(p, _)| *p == Part::More))
                 .map(|(_, br)| bar_rect.left + br.left - px(6))
                 .unwrap_or_else(|| anchored_left(origin.x, client_w, px(220), st.tab_x_ratio, px(6)));
             let anchor_t = bar_rect.bottom + px(3);
@@ -1444,6 +1678,7 @@ fn plan_sync(st: &mut State) -> Option<SyncPlan> {
                 };
                 let pl = active_part
                     .and_then(|ap| st.parts.iter().find(|(p, _)| *p == ap))
+                    .or_else(|| st.parts.iter().find(|(p, _)| *p == Part::More))
                     .map(|(_, br)| bar_rect.left + br.left - px(6))
                     .unwrap_or_else(|| anchored_left(origin.x, client_w, pw, st.tab_x_ratio, px(6)));
                 let pt = bar_rect.bottom + px(4);
@@ -1525,6 +1760,7 @@ fn plan_sync(st: &mut State) -> Option<SyncPlan> {
     } else {
         st.collapsed_drawn = false;
         st.parts.clear();
+        st.bar_hits.clear();
         st.bar_screen = RECT::default();
 
         let tip_due = due_tip(st, &look);
@@ -1539,12 +1775,17 @@ fn plan_sync(st: &mut State) -> Option<SyncPlan> {
             }
             rect(p.x, p.y, p.x + r.right - r.left, p.y + r.bottom - r.top)
         };
-        let find_in = |caption: &[(Hot, RECT)], k: Hot| caption.iter().find(|(h, _)| *h == k).map(|(_, r)| screen(r));
+        let find_in = |caption: &[(Hot, RECT)], k: Hot| {
+            caption.iter().find(|(h, _)| *h == k)
+                .or_else(|| caption.iter().find(|(h, _)| *h == Hot::Part(Part::More)))
+                .map(|(_, r)| screen(r))
+        };
         let (origin, client_w) = owner_top(owner);
 
         // Overlap the top of floating glass menus slightly onto the titlebar bottom edge,
         // matching macOS Tahoe where menus tuck right up against the toolbar button.
-        let tuck_top = origin.y + px(CAPTION) - px(6);
+        let cap_h = px(CAPTION);
+        let tuck_top = origin.y + cap_h - px(6);
         let cascade_bounds = pic_screen_rect(window::picture())
             .map(|p| {
                 rect(
@@ -1607,7 +1848,6 @@ fn plan_sync(st: &mut State) -> Option<SyncPlan> {
                     let _ = GetClientRect(owner, &mut cr);
                 }
                 let (cw, ch) = cached_mon(st, &px, &look, pal_pop, MonPopupKind::NoDisplay).size;
-                let cap_h = px(CAPTION);
                 let cx = p.x + ((cr.right - cw) / 2).max(0);
                 let cy = p.y + cap_h + (((cr.bottom - cap_h) - ch) / 2).max(px(24));
                 Some(clamp_rect(rect(cx, cy, cx + cw, cy + ch), &work, px(6)))
@@ -1797,13 +2037,17 @@ pub(super) fn sync_ui(hwnd: HWND, dirty: SyncDirty) {
         }
         return;
     }
-    let Some(plan) = with(|st| {
-        let plan = plan_sync(st);
+    let mut release_capture = None;
+    let plan = with(|st| {
+        let plan = plan_sync(st, &mut release_capture);
         super::actions::sync_timers(hwnd, st);
         plan
-    }).flatten() else {
-        return;
-    };
+    }).flatten();
+    // ReleaseCapture synchronously dispatches WM_CAPTURECHANGED.
+    if release_capture.is_some_and(|target| unsafe { GetCapture() == target }) {
+        unsafe { let _ = ReleaseCapture(); }
+    }
+    let Some(plan) = plan else { return; };
     let px = gdi::scale(owner);
     let pic = window::picture();
     let pic_rect = if !pic.0.is_null()
@@ -1830,6 +2074,7 @@ pub(super) fn sync_ui(hwnd: HWND, dirty: SyncDirty) {
 
     let pop_radius = px(14) as f32;
     let tip_radius = px(8) as f32;
+
     if let Some(pr) = pic_rect {
         let ppp = px(96) as f32 / 96.0;
         let menu_refract = if !window::fullscreen() && super::has_popup() { -11.0 } else { 34.0 } * ppp;
@@ -1938,18 +2183,29 @@ pub(super) fn sync_ui(hwnd: HWND, dirty: SyncDirty) {
     }
 }
 
+fn floating_strip() -> Option<TabStrip> {
+    window::current_tab_strip().filter(|s| s.tabs.len() > 1 || s.tabs.iter().any(|tab| !tab.screens.is_empty()))
+}
+
+fn floating_controls(px: &dyn Fn(i32) -> i32, m: &Measured, look: &Look, width: i32, tabs: bool) -> Layout {
+    let mut lay = layout(px, &IN_BAR, px(BAR_H), 0, m.badge_w, m.note_w, look);
+    let pad = px(if lay.note.is_some() { 12 } else { 6 });
+    let reserve = if tabs { (width / 2).min(px(180)) } else { 0 };
+    lay.fit(px, width - reserve - px(5) - pad);
+    lay.shift((width - lay.right - pad).max(px(5)));
+    lay
+}
+
 fn paint_bar_contents(c: &Canvas, st: &mut State, look: &Look, pal: &Pal) {
     let px = gdi::scale(st.owner);
-    let k = (px(96) as f32 / 96.0).max(1.0);
-    let pf = |v: f32| v * k;
+    let pf = |v: f32| v * px(96) as f32 / 96.0;
     let m = measure(st, &px, &IN_BAR, look, None);
-    let h = px(BAR_H);
-    let lay = layout(&px, &IN_BAR, h, px(5), m.badge_w, m.note_w, look);
-    let f = MeasureDc::ensure(st, &px, IN_BAR.font).bar;
+    let strip = floating_strip();
+    let lay = floating_controls(&px, &m, look, c.size.right, strip.is_some());
     let paint = Paint {
         px: &px,
         pf: &pf,
-        font: f,
+        font: MeasureDc::ensure(st, &px, IN_BAR.font).bar,
         hover: st.hover.map(|h| h.0),
         pressed: st.pressed,
         stats: st.stats,
@@ -1961,6 +2217,14 @@ fn paint_bar_contents(c: &Canvas, st: &mut State, look: &Look, pal: &Pal) {
         live: st.t > 0.9,
         pal,
     };
+    let h = px(BAR_H);
+    let row = if let Some(strip) = strip {
+        let right = lay.parts.first().map_or(0, |(_, r)| r.left) - px(6);
+        draw_groups(c, &paint, &strip, right, h, &mut st.tab_viewport, st.tab_drag.as_ref())
+    } else { TabRow::default() };
+    st.bar_hits = row.hits;
+    st.tab_slots = row.slots;
+    st.screen_keys = row.keys;
     paint_parts(c, &lay, 0, h, &IN_BAR, look, &paint);
     st.parts = lay.parts;
 }

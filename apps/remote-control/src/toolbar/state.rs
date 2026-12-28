@@ -11,7 +11,7 @@ use std::{
 };
 
 use windows::Win32::{
-    Foundation::{HWND, LPARAM, RECT, WPARAM},
+    Foundation::{HWND, LPARAM, POINT, RECT, WPARAM},
     UI::WindowsAndMessaging::{PostMessageW, WM_APP},
 };
 
@@ -25,11 +25,11 @@ use crate::{
 };
 
 /// The title bar's height (window units, 96 DPI, as below).
-pub const CAPTION: i32 = 34;
+pub const CAPTION: i32 = 36;
 /// A caption button (minimise, maximise, close).
 pub(super) const CAP_W: i32 = 46;
 /// Full-screen Apple-style floating Acrylic bar height and top float margin.
-pub(super) const BAR_H: i32 = 36;
+pub(super) const BAR_H: i32 = CAPTION;
 pub(super) const BAR_FLOAT_Y: i32 = 10;
 pub(super) const BAR_BTN_R: i32 = 5;
 pub(super) const BAR_TAB_W: i32 = 56;
@@ -370,9 +370,62 @@ pub(super) enum CreateField {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Hot {
     Part(Part),
+    Tab(crate::tabs::SessionId),
+    Screen(crate::tabs::SessionId, usize),
+    TabClose(crate::tabs::SessionId),
+    TabAdd,
     Min,
     Max,
     Close,
+}
+
+#[derive(PartialEq, Eq)]
+pub(crate) struct TabItem {
+    pub id: crate::tabs::SessionId,
+    pub title: String,
+    pub tone: Tone,
+    pub screens: Vec<crate::viewer_menu::MonitorChip>,
+}
+
+/// Snapshot of a window's TabWorkspace group for a single layout pass.
+pub(crate) struct TabStrip {
+    pub tabs: Vec<TabItem>,
+    pub active: crate::tabs::SessionId,
+}
+
+#[derive(Default)]
+pub(super) struct TabViewport {
+    first: usize,
+    // Reveal the active group on selection or capacity changes, but honor wheel scrolling.
+    selection: Option<(crate::tabs::SessionId, usize, usize)>,
+}
+
+impl TabViewport {
+    pub(super) fn start(&mut self, strip: &TabStrip, visible: usize) -> usize {
+        self.first = self.first.min(strip.tabs.len().saturating_sub(visible));
+        if visible > 0
+            && let Some(index) = strip.tabs.iter().position(|tab| tab.id == strip.active)
+            && self.selection != Some((strip.active, index, visible))
+        {
+            self.selection = Some((strip.active, index, visible));
+            self.first = self.first.clamp((index + 1).saturating_sub(visible), index);
+        }
+        self.first
+    }
+
+    pub(super) fn scroll(&mut self, delta: i16) {
+        self.first = self.first.saturating_add_signed(-isize::from(delta.signum()));
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct TabDragState {
+    pub(super) session_id: crate::tabs::SessionId,
+    pub(super) display_id: Option<String>,
+    pub(super) start_screen: POINT,
+    pub(super) active: bool,
+    pub(super) detached_zone: bool,
+    pub(super) drop_index: usize,
 }
 
 /// Sizes of the controls (window units): smaller in the title bar.
@@ -617,10 +670,20 @@ pub(super) struct State {
     pub(super) slider_drag: Option<SliderId>,
     pub(super) hover: Option<(Hot, Instant)>,
     pub(super) pressed: Option<Hot>,
+    /// A monitor roster can change between button-down and button-up.
+    pub(super) pressed_screen_id: Option<String>,
     pub(super) r_pressed: Option<Hot>,
+    pub(super) m_pressed: Option<Hot>,
     pub(super) tip_shown: bool,
     /// The title bar's controls, in the session window's client pixels.
     pub(super) caption: Vec<(Hot, RECT)>,
+    /// Stable display IDs for screen hits in the currently painted strip.
+    pub(super) screen_keys: Vec<(Hot, String)>,
+    /// Visible tab slots `(tab_index, session_id, rect)` in the session window's client pixels.
+    pub(super) tab_slots: Vec<(usize, crate::tabs::SessionId, RECT)>,
+    pub(super) tab_viewport: TabViewport,
+    pub(super) moving_single: bool,
+    pub(super) tab_drag: Option<TabDragState>,
     /// Owned floating windows: `pop_hwnd` (menus/cards), `tip_hwnd` (tooltip), `tab_hwnd` (collapsed grabber).
     pub(super) pop_hwnd: HWND,
     pub(super) tip_hwnd: HWND,
@@ -633,6 +696,8 @@ pub(super) struct State {
     pub(super) last_trans: bool,
     /// Full-screen bar controls in `bar_hwnd`'s client pixels.
     pub(super) parts: Vec<(Part, RECT)>,
+    /// Ordered hits for the full-screen strip in the bar's client pixels.
+    pub(super) bar_hits: Vec<(Hot, RECT)>,
     /// Current screen rects of the full-screen bar and active popup (for `near()`).
     pub(super) bar_screen: RECT,
     pub(super) panel_screen: Option<RECT>,
@@ -653,6 +718,18 @@ pub(super) struct State {
     pub(super) collapsed_geom: (i32, i32, i32, i32),
     /// Last `(tone, badge, hold)` painted by the 1 Hz stats tick.
     pub(super) last_stats_bar: Option<(Tone, String, bool)>,
+    /// Last device and screen tabs painted by the 1 Hz stats tick.
+    pub(super) last_stats_tabs: Vec<TabItem>,
+}
+
+impl State {
+    pub(super) fn shows_part(&self, part: Part) -> bool {
+        if self.full {
+            self.parts.iter().any(|(p, _)| *p == part)
+        } else {
+            self.caption.iter().any(|(hot, _)| *hot == Hot::Part(part))
+        }
+    }
 }
 
 pub(crate) struct ToolbarUi {
@@ -750,6 +827,8 @@ pub(crate) struct ToolbarInstance {
 }
 
 impl ToolbarInstance {
+    pub(crate) fn tone(&self) -> Tone { self.info.lock().unwrap().tone }
+
     #[cfg(test)]
     pub(crate) fn badge(&self) -> String { self.info.lock().unwrap().badge.clone() }
 

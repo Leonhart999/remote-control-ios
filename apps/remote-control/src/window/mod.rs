@@ -49,19 +49,30 @@ mod notice;
 mod unlock_dialog;
 mod placement;
 mod proc;
+mod tab_host;
+
+#[allow(unused_imports)]
+pub(crate) use tab_host::{
+    can_detach_tab_monitor, clipboard_bound, close_session, current_host_window_id, current_tab_group,
+    current_tab_strip, detach_tab, detach_tab_monitor, find_merge_target, merge_tab, render_host,
+    reorder_tab, select_tab, select_tab_monitor,
+};
 
 #[allow(unused_imports)]
 pub use cursor_state::{
     HostCursorOverlay, host_cursor_overlay, remote_cursor, set_cursor_dump, set_cursor_wake, set_host_cursor,
     take_host_cursor_dirty, viewer_cursor_target_size, wake_present,
 };
-pub(crate) use detached::START_GRACE;
+pub(crate) use detached::{START_GRACE, cancel_child_dock, detached_display_ids, owned_display_window, propose_display_dock, track_detached_with_token};
+#[cfg(test)]
+pub use detached::track_detached;
 pub use detached::{
     cancel_starting_child, close_all_detached, detached, failed_ids, focus_tracked_child, mark_failed,
-    opening_ids, pinned_display, preparing_display, set_detached, set_parent, show_popout_error,
-    starting_child_shown, this_window, track_detached, tracked_child,
+    opening_ids, pinned_display, preparing_display, session_group_token, set_detached, set_parent,
+    set_session_group_token, show_popout_error, starting_child_shown, this_window,
+    tracked_child,
 };
-pub(crate) use displays::{active_monitor_dpi, can_switch_private, supports_dpi};
+pub(crate) use displays::{active_monitor_dpi, can_switch_private, invalidate_dock_roster, supports_dpi};
 pub use displays::{
     clear_privacy_error, clear_vdisplay_error, monitors, monitors_list, move_window_to_monitor, no_display,
     on_vdisplay_memory, pending_privacy, pick_monitor, privacy_allowed, privacy_error, privacy_physical, privacy_screen,
@@ -214,6 +225,11 @@ const WM_APP_SESSION_SHORTCUT: u32 = WM_APP + 8;
 const WM_APP_REVEAL: u32 = WM_APP + 9;
 const WM_APP_UNLOCK_DIALOG: u32 = WM_APP + 10;
 const WM_APP_CAPTION_MODE: u32 = WM_APP + 11;
+const WM_APP_REFRESH_TITLE: u32 = WM_APP + 12;
+const WM_APP_PICTURE_READY: u32 = WM_APP + 13;
+const WM_APP_GAME_MOUSE_ON: u32 = WM_APP + 14;
+const WM_APP_GAME_MOUSE_OFF: u32 = WM_APP + 15;
+const WM_APP_DOCK_CLOSE: u32 = WM_APP + 16;
 
 // Shared registered-message and profile contract with the lobby tray.
 use crate::hotkeys::win as hotkey_win;
@@ -346,6 +362,7 @@ fn sync_boss_window(hwnd: HWND, hidden: bool) {
     if win.boss_hidden.swap(hidden, Ordering::Relaxed) == hidden {
         return;
     }
+    tab_host::sync_boss_hidden(hwnd, hidden);
     invalidate_absolute_position();
     set_boss_window_prop(hwnd, hidden);
     if hidden {
@@ -457,8 +474,14 @@ pub fn input() -> bool {
     win.state.get().is_some_and(|s| s.input)
 }
 
-/// Closes the session window (any thread).
+/// Closes the active session (or standalone session window) from any thread.
 pub fn close() {
+    let win = current_instance();
+    let sid = win.session_id.load(Ordering::Acquire);
+    if sid != 0 {
+        tab_host::close_session(crate::tabs::SessionId(sid));
+        return;
+    }
     unsafe {
         let hwnd = hwnd();
         if !hwnd.is_invalid() { let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)); }
@@ -493,10 +516,22 @@ pub fn create(state: Arc<WindowState>, title: &str, client: (u32, u32)) -> Resul
 
 fn open_on_ui(state: Arc<WindowState>, title: &str, client: (u32, u32), show: bool) -> Result<HWND> {
     let win = current_instance();
-    let native_ctx = ui_ctx();
-    if native_ctx.owner.set(win.clone()).is_err() { bail!("UI thread already owns a viewer"); }
     if win.state.set(state).is_err() {
         bail!("this viewer instance already owns a window");
+    }
+    open_existing_session_window(title, client, show, None)
+}
+
+fn open_existing_session_window(
+    title: &str,
+    client: (u32, u32),
+    show: bool,
+    pos: Option<(i32, i32)>,
+) -> Result<HWND> {
+    let win = current_instance();
+    let native_ctx = ui_ctx();
+    if !tab_host::is_shared_ui_thread() && native_ctx.owner.set(win.clone()).is_err() {
+        bail!("UI thread already owns a viewer");
     }
     win.has_frame.store(false, Ordering::Release);
     win.embedded_caption.store(false, Ordering::Release);
@@ -537,8 +572,12 @@ fn open_on_ui(state: Arc<WindowState>, title: &str, client: (u32, u32), show: bo
         let caption = crate::gdi::scale_dpi(GetDpiForSystem())(crate::toolbar::CAPTION);
         let default_w = r.right - r.left;
         let default_h = caption + h + (r.bottom - h);
-        let (win_x, win_y, win_w, win_h, start_maximized, start_fullscreen) =
+        let (mut win_x, mut win_y, win_w, win_h, start_maximized, start_fullscreen) =
             resolve_initial_placement(default_w, default_h);
+        if let Some((px, py)) = pos {
+            win_x = px;
+            win_y = py;
+        }
         let hwnd = CreateWindowExW(
             WINDOW_EX_STYLE::default(),
             class_ptr,
@@ -694,6 +733,12 @@ pub(crate) struct CaptionPixels {
 
 pub struct WindowInstance {
     pub(crate) local: Arc<crate::view::ViewLocal>,
+    pub(crate) session_id: AtomicU64,
+    pub(crate) host_window_id: AtomicU64,
+    pub(crate) tab_visible: Arc<AtomicBool>,
+    pub(crate) tab_clipboard: OnceLock<crate::clipsync::TabClipboard>,
+    pub(crate) unlock: unlock_dialog::UnlockState,
+    pub(crate) render_target: Mutex<Option<crate::view::decode::RenderTarget>>,
     lifecycle: Mutex<(Option<Result<(), String>>, bool)>,
     lifecycle_changed: std::sync::Condvar,
     closing: tokio::sync::watch::Sender<bool>,
@@ -729,6 +774,12 @@ impl WindowInstance {
         Self {
             profile: ViewerProfile::default(),
             local: Default::default(),
+            session_id: AtomicU64::new(0),
+            host_window_id: AtomicU64::new(0),
+            tab_visible: Arc::new(AtomicBool::new(true)),
+            tab_clipboard: OnceLock::new(),
+            unlock: unlock_dialog::UnlockState::new(),
+            render_target: Mutex::new(None),
             lifecycle: Default::default(),
             lifecycle_changed: Default::default(),
             closing: tokio::sync::watch::channel(false).0,
@@ -771,13 +822,23 @@ impl WindowInstance {
     pub(crate) fn audio(&self) -> Arc<crate::audio::config::AudioSession> {
         self.sessions.get().expect("unbound window").1.clone()
     }
+
+    pub(crate) fn is_tab_visible(&self) -> bool {
+        self.tab_visible.load(Ordering::Acquire)
+    }
+
+    fn accepts_input(&self) -> bool {
+        self.session_id.load(Ordering::Acquire) == 0
+            || (self.is_tab_visible() && self.has_frame.load(Ordering::Acquire))
+    }
 }
 
 // Only the old view/lobby entry points use the primary. Explicit windows never replace it.
 static PRIMARY: LazyLock<Arc<WindowInstance>> = LazyLock::new(|| Arc::new(WindowInstance::empty()));
 thread_local! {
     static BOUND: std::cell::RefCell<Option<Arc<WindowInstance>>> = const { std::cell::RefCell::new(None) };
-    static UI: std::rc::Rc<ViewerUiCtx> = std::rc::Rc::new(ViewerUiCtx::new());
+    static DEFAULT_UI: std::rc::Rc<ViewerUiCtx> = std::rc::Rc::new(ViewerUiCtx::new());
+    static UI: std::cell::RefCell<Option<std::rc::Rc<ViewerUiCtx>>> = const { std::cell::RefCell::new(None) };
 }
 
 tokio::task_local! { static TASK_WINDOW: Option<Arc<WindowInstance>>; }
@@ -792,14 +853,51 @@ pub(crate) fn task<F: std::future::Future>(f: F) -> impl std::future::Future<Out
     TASK_WINDOW.scope(bound_instance(), f)
 }
 pub(crate) fn current_instance() -> Arc<WindowInstance> { bound_instance().unwrap_or_else(|| PRIMARY.clone()) }
-pub(crate) fn ui_ctx() -> std::rc::Rc<ViewerUiCtx> { UI.with(Clone::clone) }
+pub(crate) fn ui_ctx() -> std::rc::Rc<ViewerUiCtx> {
+    UI.with_borrow(Clone::clone).unwrap_or_else(|| DEFAULT_UI.with(Clone::clone))
+}
 
-// All HWNDs of an instance share one thread-owned context, including nested callbacks during creation.
-// Do not dereference a pointer from a window message: match the known owner on the dispatching thread.
+pub(super) fn with_ui_and_session<R>(
+    ui: std::rc::Rc<ViewerUiCtx>,
+    session: Arc<WindowInstance>,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct Restore(Option<std::rc::Rc<ViewerUiCtx>>, Option<Arc<WindowInstance>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            UI.set(self.0.take());
+            BOUND.set(self.1.take());
+        }
+    }
+    let _restore = Restore(UI.replace(Some(ui)), BOUND.replace(Some(session)));
+    f()
+}
+
+// All HWNDs of a TabWindow share one ViewerUiCtx; on the shared viewer-ui thread,
+// GWLP_USERDATA identifies that TabWindow's Rc<ViewerUiCtx> and routes to its active TabSession.
 pub(crate) fn dispatch_ui(
     hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM,
     proc: unsafe fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
 ) -> LRESULT {
+    if tab_host::is_shared_ui_thread() {
+        let owner_ptr = unsafe {
+            if msg == WM_NCCREATE {
+                let current_ptr = std::rc::Rc::as_ptr(&ui_ctx()) as isize;
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, current_ptr);
+                current_ptr
+            } else {
+                let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+                if msg == WM_NCDESTROY && ptr != 0 {
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                }
+                ptr
+            }
+        };
+        if let Some((ui, session)) = tab_host::lookup_by_ctx_ptr(owner_ptr) {
+            return with_ui_and_session(ui, session, || unsafe { proc(hwnd, msg, wp, lp) });
+        }
+        return unsafe { DefWindowProcW(hwnd, msg, wp, lp) };
+    }
     let ctx = ui_ctx();
     if let Some(instance) = ctx.owner.get()
         && ui_message(hwnd, msg)
@@ -813,13 +911,14 @@ pub(crate) fn dispatch_ui(
 }
 
 pub(super) fn ui_message(hwnd: HWND, msg: u32) -> bool {
-    UI.with(|ctx| unsafe {
-        let owner = std::rc::Rc::as_ptr(ctx) as isize;
+    let ctx = ui_ctx();
+    unsafe {
+        let owner = std::rc::Rc::as_ptr(&ctx) as isize;
         if msg == WM_NCCREATE { SetWindowLongPtrW(hwnd, GWLP_USERDATA, owner); }
         let matches = GetWindowLongPtrW(hwnd, GWLP_USERDATA) == owner;
         if matches && msg == WM_NCDESTROY { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0); }
         matches
-    })
+    }
 }
 
 #[derive(Clone)]
@@ -842,7 +941,15 @@ impl ViewerWindowHandle {
         }
     }
 
-    pub fn close(&self) { self.0.closing.send_replace(true); self.with(close) }
+    pub fn close(&self) {
+        self.0.closing.send_replace(true);
+        let sid = self.0.session_id.load(Ordering::Acquire);
+        if sid != 0 {
+            tab_host::close_session(crate::tabs::SessionId(sid));
+        } else {
+            self.with(close);
+        }
+    }
 
     pub(crate) async fn cancelled(&self) {
         let mut closed = self.0.closing.subscribe();
@@ -858,13 +965,82 @@ impl ViewerWindowHandle {
         state.0.as_ref().unwrap().clone().map_err(anyhow::Error::msg)
     }
 
-    pub fn reveal(&self) { self.with(|| unsafe { let _ = PostMessageW(Some(hwnd()), WM_APP_REVEAL, WPARAM(0), LPARAM(0)); }); }
+    pub fn reveal(&self) {
+        let sid = self.0.session_id.load(Ordering::Acquire);
+        if sid != 0 {
+            tab_host::reveal_session(crate::tabs::SessionId(sid));
+            return;
+        }
+        self.with(|| unsafe { let _ = PostMessageW(Some(hwnd()), WM_APP_REVEAL, WPARAM(0), LPARAM(0)); });
+    }
 
     pub fn wait_closed(&self) {
         drop(self.0.lifecycle_changed.wait_while(self.0.lifecycle.lock().unwrap(), |s| !s.1).unwrap());
     }
 
     pub fn own_refresh(&self) -> bool { self.with(|| !fullscreen()) && self.0.quality().frames_fit_screen() }
+
+    pub(crate) fn session_id(&self) -> Option<crate::tabs::SessionId> {
+        let id = self.0.session_id.load(Ordering::Acquire);
+        (id != 0).then_some(crate::tabs::SessionId(id))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn host_window_id(&self) -> Option<crate::tabs::HostWindowId> {
+        let id = self.0.host_window_id.load(Ordering::Acquire);
+        (id != 0).then_some(crate::tabs::HostWindowId(id))
+    }
+
+    pub(crate) fn tab_visible_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.0.tab_visible)
+    }
+
+    pub(crate) fn tab_clipboard(&self) -> Option<crate::clipsync::TabClipboard> {
+        self.0.tab_clipboard.get().cloned()
+    }
+
+    pub(crate) fn connected(&self) {
+        if let Some(sid) = self.session_id() {
+            tab_host::connected(sid);
+        }
+    }
+
+    pub(crate) fn reset_picture(&self) {
+        self.0.has_frame.store(false, Ordering::Release);
+    }
+
+    pub(crate) fn picture_ready(&self) {
+        if !self.0.has_frame.swap(true, Ordering::AcqRel) {
+            let hwnd = HWND(self.0.window.load(Ordering::Acquire) as *mut _);
+            if !hwnd.is_invalid() {
+                unsafe { let _ = PostMessageW(Some(hwnd), WM_APP_PICTURE_READY, WPARAM(0), LPARAM(0)); }
+            }
+        }
+    }
+
+    pub(crate) fn attach_render_target(&self, target: crate::view::decode::RenderTarget) {
+        {
+            let mut slot = self.0.render_target.lock().unwrap();
+            if *self.0.closing.borrow() {
+                target.frames.close();
+                return;
+            }
+            *slot = Some(target);
+        }
+        if let Some(sid) = self.session_id() {
+            tab_host::attach_render(sid);
+        }
+    }
+
+    pub(crate) fn detach_render_target(&self) {
+        let prev = self.0.render_target.lock().unwrap().take();
+        if let Some(rt) = prev {
+            rt.frames.close();
+        }
+        if let Some(sid) = self.session_id() {
+            tab_host::attach_render(sid);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -877,31 +1053,32 @@ fn launch_instance(
     Ok(viewer)
 }
 
+#[cfg(test)]
 pub(crate) fn create_instance(
     state: Arc<WindowState>, quality: Arc<crate::quality::QualitySession>,
     audio: Arc<crate::audio::config::AudioSession>, title: &str, client: (u32, u32), show: bool, setup: impl FnOnce(),
 ) -> Result<ViewerWindowHandle> {
+    create_instance_with_target(state, quality, audio, title, client, show, crate::tabs::OpenTarget::NewWindow, setup)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn create_instance_with_target(
+    state: Arc<WindowState>, quality: Arc<crate::quality::QualitySession>,
+    audio: Arc<crate::audio::config::AudioSession>, title: &str, client: (u32, u32), show: bool,
+    target: crate::tabs::OpenTarget, setup: impl FnOnce(),
+) -> Result<ViewerWindowHandle> {
     let win = Arc::new(WindowInstance::empty());
     win.bind_sessions(quality, audio)?;
-    let handle = ViewerWindowHandle(win);
+    let handle = ViewerWindowHandle(win.clone());
     handle.with(setup);
-    let viewer = handle.clone();
-    let sink = crate::session_log::current();
-    let title = title.to_owned();
-    std::thread::Builder::new().name("viewer-window".into()).spawn(move || crate::session_log::thread(sink, || viewer.with(|| {
-        let result = open_on_ui(state, &title, client, show).map(|_| ()).map_err(|e| format!("{e:#}"));
-        let running = result.is_ok();
-        viewer.0.lifecycle.lock().unwrap().0 = Some(result);
-        viewer.0.lifecycle_changed.notify_all();
-        if running {
-            if *viewer.0.closing.borrow() { close(); }
-            run_loop();
-        }
-        viewer.0.closing.send_replace(true);
-        viewer.0.lifecycle.lock().unwrap().1 = true;
-        viewer.0.lifecycle_changed.notify_all();
-    })))?;
+    tab_host::launch_session(win, state, title.to_owned(), client, show, target)?;
     Ok(handle)
+}
+
+#[cfg(test)]
+pub(crate) fn test_ui_host_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 #[cfg(test)]
@@ -921,6 +1098,7 @@ mod instance_tests {
 
     #[test]
     fn two_native_viewers_own_their_ui_sessions_and_preference_rows() {
+        let _ui_guard = super::test_ui_host_lock();
         let dir = std::env::temp_dir().join(format!("rc-multiwindow-{}-{}", std::process::id(),
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
         std::fs::create_dir(&dir).unwrap();
@@ -928,7 +1106,8 @@ mod instance_tests {
         let (mac, b) = open(&dir, "mac-peer");
         let hwnd = |handle: &ViewerWindowHandle| handle.with(super::hwnd);
         let tid = |h| unsafe { GetWindowThreadProcessId(h, None) };
-        assert_ne!(tid(hwnd(&win)), tid(hwnd(&mac)));
+        assert_eq!(tid(hwnd(&win)), tid(hwnd(&mac)));
+        assert_ne!(hwnd(&win), hwnd(&mac));
         for view in [&win, &mac] {
             let owner = unsafe { GetWindowLongPtrW(hwnd(view), GWLP_USERDATA) };
             assert_ne!(owner, 0);
@@ -995,6 +1174,142 @@ mod instance_tests {
                 std::thread::sleep(Duration::from_millis(5));
             }
         }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn tabbed_sessions_share_window_switch_state_and_close_independently() {
+        let _ui_guard = super::test_ui_host_lock();
+        let dir = std::env::temp_dir().join(format!("rc-tabbed-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir(&dir).unwrap();
+        let make = |device: &str, target: crate::tabs::OpenTarget| {
+            let quality = QualitySession::at(dir.join("quality.txt"), device, None, None);
+            let audio = AudioSession::at(dir.join("audio.txt"), device);
+            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+            let state = WindowState::new(CtrlTx::new(tx, Instant::now()), (320, 240), false, false);
+            let handle = create_instance_with_target(state.clone(), quality, audio, device, (320, 240), false, target, || {}).unwrap();
+            handle.ready().unwrap();
+            (handle, state)
+        };
+
+        let (a, sa) = make("peer-a", crate::tabs::OpenTarget::NewWindow);
+        let (b, sb) = make("peer-b", crate::tabs::OpenTarget::ActiveTabWindow);
+
+        let hwnd_a = a.with(super::hwnd);
+        let hwnd_b = b.with(super::hwnd);
+        assert_eq!(hwnd_a, hwnd_b);
+        assert_eq!(a.picture(), b.picture());
+        assert_eq!(a.host_window_id(), b.host_window_id());
+        assert_ne!(a.session_id(), b.session_id());
+
+        // Two dialing threads must get the same renderer even when both
+        // request it before either has attached a stream.
+        let barrier = std::sync::Barrier::new(2);
+        let get_renderer = |viewer: &ViewerWindowHandle| {
+            barrier.wait();
+            render_host(viewer.session_id().unwrap(), Some(0), None).unwrap()
+        };
+        let renderer = std::thread::scope(|scope| {
+            let first = scope.spawn(|| get_renderer(&a));
+            let second = get_renderer(&b);
+            let first = first.join().unwrap();
+            assert!(Arc::ptr_eq(&first, &second));
+            first
+        });
+        assert!(!b.0.accepts_input());
+
+        // Opening B in the active window deactivates A and activates B.
+        assert!(!a.tab_visible_flag().load(Acquire));
+        assert!(a.0.audio().is_tab_muted());
+        assert!(b.tab_visible_flag().load(Acquire));
+        assert!(!b.0.audio().is_tab_muted());
+
+        // Per-session unlock state is isolated.
+        a.with(|| set_remote_lock_state(true, true));
+        b.with(|| set_remote_lock_state(false, false));
+        assert!(a.with(|| input::remote_can_unlock()));
+        assert!(!b.with(|| input::remote_can_unlock()));
+
+        // Switching back to A flips visibility, audio tab mute, and clipboard ownership.
+        let sid_a = a.session_id().unwrap();
+        let sid_b = b.session_id().unwrap();
+        let original_host = b.host_window_id().unwrap();
+        let original_picture = b.picture();
+        select_tab(sid_a);
+        // Synchronous renderer lookups also wait for preceding UI commands to finish.
+        assert!(Arc::ptr_eq(&renderer, &render_host(sid_a, Some(0), None).unwrap()));
+        assert!(a.tab_visible_flag().load(Acquire));
+        assert!(!a.0.audio().is_tab_muted());
+        assert!(!b.tab_visible_flag().load(Acquire));
+        assert!(b.0.audio().is_tab_muted());
+
+        // Detaching the active tab gives A a new window and reactivates B in place.
+        detach_tab(sid_a, None);
+        let detached_renderer = render_host(sid_a, Some(0), None).unwrap();
+        let detached_hwnd = a.with(super::hwnd);
+        let detached_picture = a.picture();
+        assert_ne!(a.host_window_id().unwrap(), original_host);
+        assert_ne!(detached_hwnd, hwnd_b);
+        assert_ne!(detached_picture, original_picture);
+        assert!(unsafe { IsWindow(Some(detached_hwnd)) }.as_bool());
+        assert!(unsafe { IsWindow(Some(detached_picture)) }.as_bool());
+        assert_eq!(b.host_window_id(), Some(original_host));
+        assert_eq!(b.with(super::hwnd), hwnd_b);
+        assert_eq!(b.picture(), original_picture);
+        assert!(Arc::ptr_eq(&renderer, &render_host(sid_b, Some(0), None).unwrap()));
+        assert!(!Arc::ptr_eq(&renderer, &detached_renderer));
+        assert!(!renderer.stopped() && !detached_renderer.stopped());
+        assert!(!sa.closed.load(Acquire) && !sb.closed.load(Acquire));
+        assert!(a.tab_visible_flag().load(Acquire) && b.tab_visible_flag().load(Acquire));
+        assert!(!a.0.audio().is_tab_muted() && !b.0.audio().is_tab_muted());
+
+        // Merging A back retires only its detached window and renderer.
+        merge_tab(sid_a, original_host, Some(0));
+        let merged_renderer = render_host(sid_a, Some(0), None).unwrap();
+        assert!(Arc::ptr_eq(&renderer, &merged_renderer));
+        assert!(!merged_renderer.stopped());
+        assert!(detached_renderer.stopped());
+        assert!(!unsafe { IsWindow(Some(detached_hwnd)) }.as_bool());
+        assert!(!unsafe { IsWindow(Some(detached_picture)) }.as_bool());
+        assert_eq!(a.host_window_id(), Some(original_host));
+        assert_eq!(a.with(super::hwnd), hwnd_b);
+        assert_eq!(a.picture(), original_picture);
+        assert!(!sa.closed.load(Acquire) && !sb.closed.load(Acquire));
+        assert!(a.tab_visible_flag().load(Acquire));
+        assert!(!a.0.audio().is_tab_muted());
+        assert!(!b.tab_visible_flag().load(Acquire));
+        assert!(b.0.audio().is_tab_muted());
+
+        // Closing A keeps the OS window alive and re-activates B.
+        a.close();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !sa.closed.load(Acquire) {
+            assert!(Instant::now() < deadline, "tab A did not close");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!sb.closed.load(Acquire));
+        assert!(unsafe { IsWindow(Some(hwnd_b)) }.as_bool());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !b.tab_visible_flag().load(Acquire) {
+            assert!(Instant::now() < deadline, "tab B did not re-activate after A closed");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // Closing the last tab B retires the OS window.
+        b.close();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !sb.closed.load(Acquire) {
+            assert!(Instant::now() < deadline, "tab B did not close");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while unsafe { IsWindow(Some(hwnd_b)) }.as_bool() {
+            assert!(Instant::now() < deadline, "OS window was not destroyed after last tab closed");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(renderer.stopped());
+        assert!(render_host(b.session_id().unwrap(), Some(0), None).is_err());
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

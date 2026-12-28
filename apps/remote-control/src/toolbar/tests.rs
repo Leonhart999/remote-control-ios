@@ -5,7 +5,7 @@ use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
 use super::actions::{MonEffect, run_mon_action, slider_at, slider_vol};
 use super::*;
 use crate::{
-    gdi::{Canvas, rect, rgb},
+    gdi::{self, Canvas, rect, rgb},
     i18n::tr,
     proto::{MonitorDesc, WindowDesc},
 };
@@ -52,9 +52,16 @@ pub(super) fn test_state() -> State {
         slider_drag: None,
         hover: None,
         pressed: None,
+        pressed_screen_id: None,
         r_pressed: None,
+        m_pressed: None,
         tip_shown: false,
         caption: Vec::new(),
+        screen_keys: Vec::new(),
+        tab_slots: Vec::new(),
+        tab_viewport: TabViewport::default(),
+        moving_single: false,
+        tab_drag: None,
         pop_hwnd: HWND::default(),
         tip_hwnd: HWND::default(),
         tab_hwnd: HWND::default(),
@@ -64,6 +71,7 @@ pub(super) fn test_state() -> State {
         last_light: false,
         last_trans: true,
         parts: Vec::new(),
+        bar_hits: Vec::new(),
         bar_screen: RECT::default(),
         panel_screen: None,
         cascade: CascadeState::new(),
@@ -77,6 +85,7 @@ pub(super) fn test_state() -> State {
         collapsed_drawn: false,
         collapsed_geom: (0, 0, 0, 0),
         last_stats_bar: None,
+        last_stats_tabs: Vec::new(),
     }
 }
 
@@ -648,6 +657,7 @@ fn files_wheel_pages_mixed_jobs_and_clamps_after_removal() {
 #[cfg(not(feature = "preview"))]
 #[test]
 fn input_preference_actions_refresh_only_after_a_successful_save() {
+    let _ui_guard = window::test_ui_host_lock();
     use crate::{audio::config::AudioSession, proto::Streaming, quality::QualitySession, view::CtrlTx};
     let dir = std::env::temp_dir().join(format!("rc-toolbar-input-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -919,4 +929,170 @@ fn plan_window_op_avoids_redundant_zorder_and_repaint() {
         plan_window_op(false, Some(r), r, false),
         WindowOp { show_top: true, move_only: false, paint: true }
     );
+}
+
+#[test]
+fn drop_index_from_slots_splits_at_tab_midpoints() {
+    use super::actions::drop_index_from_slots;
+    use crate::tabs::SessionId;
+
+    let slots = vec![
+        (0, SessionId(1), rect(10, 0, 110, 32)),
+        (1, SessionId(2), rect(114, 0, 214, 32)),
+        (2, SessionId(3), rect(218, 0, 318, 32)),
+    ];
+    assert_eq!(drop_index_from_slots(&slots, 0), 0);
+    assert_eq!(drop_index_from_slots(&slots, 59), 0);
+    assert_eq!(drop_index_from_slots(&slots, 60), 1);
+    assert_eq!(drop_index_from_slots(&slots, 163), 1);
+    assert_eq!(drop_index_from_slots(&slots, 164), 2);
+    assert_eq!(drop_index_from_slots(&slots, 267), 2);
+    assert_eq!(drop_index_from_slots(&slots, 268), 3);
+    assert_eq!(drop_index_from_slots(&[], 50), 0);
+}
+
+fn test_strip(n: u64) -> TabStrip {
+    use crate::tabs::SessionId;
+    TabStrip {
+        active: SessionId(1),
+        tabs: (1..=n).map(|i| TabItem {
+            id: SessionId(i),
+            title: format!("Host {i}"),
+            tone: Tone::Good,
+            screens: Vec::new(),
+        }).collect(),
+    }
+}
+
+#[test]
+fn tab_viewport_preserves_manual_scroll_until_selection_changes() {
+    use crate::tabs::SessionId;
+
+    let mut strip = test_strip(16);
+    let mut viewport = TabViewport::default();
+    assert_eq!(viewport.start(&strip, 13), 0);
+    for _ in 0..4 {
+        viewport.scroll(-120);
+    }
+    assert_eq!(viewport.start(&strip, 13), 3);
+    assert_eq!(viewport.start(&strip, 13), 3);
+    strip.active = SessionId(2);
+    assert_eq!(viewport.start(&strip, 13), 1);
+    strip.active = SessionId(16);
+    assert_eq!(viewport.start(&strip, 4), 12);
+    viewport.scroll(120);
+    assert_eq!(viewport.start(&strip, 4), 11);
+    assert_eq!(viewport.start(&strip, 1), 15);
+}
+
+#[test]
+fn screen_click_requires_the_same_device_and_display_after_hotplug() {
+    use crate::tabs::SessionId;
+
+    let mut st = test_state();
+    let screen = Hot::Screen(SessionId(1), 1);
+    let other = Hot::Screen(SessionId(2), 1);
+    st.screen_keys = vec![(screen, "virt-1".into()), (other, "virt-1".into())];
+    st.press_hot(Some(screen));
+    assert_eq!(st.take_click(Some(other)), None);
+    st.press_hot(Some(screen));
+    st.screen_keys[0].1 = "virt-2".into();
+    assert_eq!(st.take_click(Some(screen)), None);
+    st.press_hot(Some(screen));
+    assert_eq!(st.take_click(Some(screen)), Some((screen, Some("virt-2".into()))));
+}
+
+fn assert_caption_hits(hits: &[(Hot, RECT)], width: i32, height: i32) {
+    for (i, &(key, r)) in hits.iter().enumerate() {
+        assert!(0 <= r.left && r.left < r.right && r.right <= width, "{key:?} {r:?} in {width}px");
+        assert!(0 <= r.top && r.top < r.bottom && r.bottom <= height, "{key:?} {r:?} in {height}px");
+
+        // The device's drag target may surround its close button and screen chips.
+        for &(other, s) in &hits[..i] {
+            if matches!((key, other),
+                (Hot::Tab(a), Hot::TabClose(b) | Hot::Screen(b, _)) |
+                (Hot::TabClose(b) | Hot::Screen(b, _), Hot::Tab(a)) if a == b
+            ) {
+                continue;
+            }
+            assert!(r.right <= s.left || s.right <= r.left || r.bottom <= s.top || s.bottom <= r.top,
+                "{key:?} {r:?} overlaps {other:?} {s:?} in {width}px");
+        }
+
+        // Check the same first-hit priority as caption_mouse.
+        if !matches!(key, Hot::Tab(_)) {
+            let (x, y) = ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+            let first = hits.iter().find(|(_, rect)| gdi::inside(rect, x, y));
+            assert_eq!(first.map(|(k, _)| *k), Some(key), "at {x},{y} in {width}px");
+        }
+    }
+}
+
+#[test]
+fn single_row_caption_keeps_devices_screens_and_controls_clickable() {
+    assert_eq!(CAPTION, 36);
+    let look = test_look();
+    let mut st = test_state();
+    st.monitor_menu = false;
+    st.more_menu = true;
+    for (devices, dpi) in [(1, 96), (2, 96), (2, 144)] {
+        let px = gdi::scale_dpi(dpi);
+        let pf = |value: f32| value * dpi as f32 / 96.0;
+        let mut strip = test_strip(devices);
+        for (index, tab) in strip.tabs.iter_mut().enumerate() {
+            tab.screens = crate::viewer_menu::monitor_bar_state(&look.monitor_list, index, false, |_, _| false).chips;
+        }
+        for width in [190, 480, 800, 2560] {
+            let (w, h) = (px(width), px(CAPTION));
+            let mut c = Canvas::offscreen(w, h, rgb(PAL_DARK.bar_bg));
+            let (hits, slots) = draw_tabbed_caption(HWND::default(), &mut c, &px, &pf, &PAL_DARK, &look, Some(&strip));
+            st.caption = hits;
+            let hits = &st.caption;
+            assert_caption_hits(hits, w, h);
+            let target = |key| hits.iter().find(|(k, _)| *k == key)
+                .unwrap_or_else(|| panic!("missing {key:?} in {width}dp")).1;
+            assert_eq!(target(Hot::Min).right, target(Hot::Max).left);
+            assert_eq!(target(Hot::Max).right, target(Hot::Close).left);
+            assert_eq!(target(Hot::Close).right, w);
+            target(Hot::Part(Part::More));
+
+            let more = build_active_cascade(&st, &look);
+            for part in [Part::Monitor, Part::Quality, Part::Audio, Part::Files, Part::Full, Part::Pin] {
+                let visible = hits.iter().any(|(key, _)| *key == Hot::Part(part));
+                let folded = more.iter().flat_map(|item| match item {
+                    CascadeItem::Submenu { children, .. } => children.as_slice(),
+                    _ => std::slice::from_ref(item),
+                }).any(|item| matches!(item,
+                    CascadeItem::Row { action: CascadeAction::Toolbar(p), disabled: false, .. } if *p == part
+                ));
+                assert_ne!(visible, folded, "{part:?} in {width}dp");
+            }
+            if width < 2560 {
+                continue;
+            }
+            assert_eq!(slots.len(), strip.tabs.len());
+            assert!(slots.windows(2).all(|pair| pair[0].2.right <= pair[1].2.left));
+            for (index, tab) in strip.tabs.iter().enumerate() {
+                let (slot_index, id, slot) = slots[index];
+                assert_eq!((slot_index, id), (index, tab.id));
+                let body = target(Hot::Tab(id));
+                let (x, y) = (body.left + px(8), (body.top + body.bottom) / 2);
+                let first = hits.iter().find(|(_, r)| gdi::inside(r, x, y));
+                assert_eq!(first.map(|(k, _)| *k), Some(Hot::Tab(id)));
+                let close = target(Hot::TabClose(id));
+                assert!(slot.left <= close.left && close.right <= slot.right);
+                for screen in 0..look.monitor_list.len() {
+                    let chip = target(Hot::Screen(id, screen));
+                    assert!(slot.left <= chip.left && chip.right <= slot.right);
+                }
+            }
+            let add = target(Hot::TabAdd);
+            assert!(slots.last().unwrap().2.right <= add.left);
+            target(Hot::Part(Part::Pin));
+            let badge = target(Hot::Part(Part::Badge));
+            let full = target(Hot::Part(Part::Full));
+            assert!(add.right <= badge.left);
+            assert!((badge.left + full.right - w).abs() <= 2);
+        }
+    }
 }

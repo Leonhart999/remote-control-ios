@@ -115,15 +115,19 @@ pub(super) fn sync_lock_keys() {
     }
 }
 
-pub fn request_game_mouse() {
-    let h = hwnd();
-    if !h.is_invalid() {
-        unsafe {
-            if let Err(err) = PostMessageW(Some(h), WM_APP_GAME_MOUSE, WPARAM(1), LPARAM(0)) {
-                log!("game mouse menu dispatch: {err}");
-            }
-        }
+// Tabs share an HWND. The recipient checks the originating session again at dispatch.
+pub(super) fn post_session_input(msg: u32, value: usize) {
+    let win = crate::window::current_instance();
+    let owner = HWND(win.window.load(Ordering::Acquire) as *mut _);
+    if owner.is_invalid() || !win.is_tab_visible() { return; }
+    let session = win.session_id.load(Ordering::Acquire);
+    if let Err(err) = unsafe { PostMessageW(Some(owner), msg, WPARAM(value), LPARAM(session as isize)) } {
+        log!("session input dispatch {msg}: {err}");
     }
+}
+
+pub fn request_game_mouse() {
+    post_session_input(WM_APP_GAME_MOUSE, 1);
 }
 
 pub(super) fn clear_router() {
@@ -138,18 +142,16 @@ pub(super) fn clear_router() {
     };
 }
 
-static REMOTE_CAN_UNLOCK: AtomicBool = AtomicBool::new(false);
-
 pub fn set_remote_lock_state(locked: bool, can_unlock: bool) {
     let can = locked && can_unlock;
-    REMOTE_CAN_UNLOCK.store(can, Ordering::Release);
+    crate::window::current_instance().input.remote_can_unlock.store(can, Ordering::Release);
     if !can {
         super::close_unlock_dialog();
     }
 }
 
 pub fn remote_can_unlock() -> bool {
-    REMOTE_CAN_UNLOCK.load(Ordering::Acquire)
+    crate::window::current_instance().input.remote_can_unlock.load(Ordering::Acquire)
 }
 
 /// Sends the locally saved DPAPI unlock credential for the current host (manual trigger).
@@ -205,7 +207,7 @@ pub fn captured() -> bool {
 }
 
 pub(super) fn active() -> bool {
-    captured() && unsafe { GetForegroundWindow() } == hwnd()
+    captured() && crate::window::current_instance().accepts_input() && unsafe { GetForegroundWindow() } == hwnd()
 }
 
 fn hook_on() -> bool {
@@ -336,7 +338,7 @@ pub fn gamepad_focus_state(self_focused: &AtomicBool) -> (bool, bool, u64) {
     let win = crate::window::current_instance();
     let epoch = win.input.gamepad_resync_epoch.load(Ordering::Acquire);
     let input_ok = win.state.get().is_none_or(|s| s.input);
-    let self_on = input_ok && self_focused.load(Ordering::Acquire);
+    let self_on = input_ok && self_focused.load(Ordering::Acquire) && win.accepts_input();
     let (sibling_on, has_siblings) = sibling_foreground_state(input_ok);
     (self_on || sibling_on, has_siblings, epoch)
 }
@@ -466,8 +468,22 @@ pub(super) fn to_stream(hwnd: HWND, lparam: LPARAM) -> Option<(u16, u16, bool)> 
 }
 
 unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if code == HC_ACTION as i32 && hook_key(unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) }) {
-        return LRESULT(1);
+    if code == HC_ACTION as i32 {
+        // A low-level callback runs outside DispatchMessage. Only the focused
+        // picture on this UI thread can supply a session for it.
+        let route = || hook_on() && hook_key(unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) });
+        let handled = if super::tab_host::is_shared_ui_thread() {
+            let focused = unsafe { GetFocus() };
+            let owner = unsafe { GetWindowLongPtrW(focused, GWLP_USERDATA) };
+            super::tab_host::lookup_by_ctx_ptr(owner).is_some_and(|(ui, session)| {
+                super::with_ui_and_session(ui, session, || focused == picture() && route())
+            })
+        } else {
+            route()
+        };
+        if handled {
+            return LRESULT(1);
+        }
     }
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
 }
@@ -575,12 +591,9 @@ fn hook_key(kb: &KBDLLHOOKSTRUCT) -> bool {
         return true;
     }
     native_ctx.input.events.borrow_mut().pending_surrogate = None;
-    let hwnd = hwnd();
     // Esc still goes to the host; held long enough, it also ends game mouse.
     if kb.vkCode == u32::from(VK_ESCAPE.0) && game_mouse::esc_held(down, kb.time) {
-        unsafe {
-            let _ = PostMessageW(Some(hwnd), WM_APP_GAME_MOUSE, WPARAM(4), LPARAM(0));
-        }
+        post_session_input(WM_APP_GAME_MOUSE, 4);
     }
     let scan = event_scan(kb.vkCode, kb.scanCode, kb.flags.0 & LLKHF_EXTENDED.0 != 0);
     // Keys the hook swallows never reach this state, so it holds only what
@@ -630,9 +643,7 @@ fn hook_key(kb: &KBDLLHOOKSTRUCT) -> bool {
         Route::Drop => true,
         Route::Monitor(_) => {
             // The UI may write the selected display to disk; keep it out of the low-level hook.
-            unsafe {
-                let _ = PostMessageW(Some(hwnd), super::WM_APP_PICK_MONITOR, WPARAM(kb.vkCode as usize), LPARAM(0));
-            }
+            post_session_input(super::WM_APP_PICK_MONITOR, kb.vkCode as usize);
             true
         }
         Route::Shortcut(action) => {
@@ -640,11 +651,7 @@ fn hook_key(kb: &KBDLLHOOKSTRUCT) -> bool {
             if action == Action::Release && let Some(s) = win.state.get() {
                 s.captured.store(false, Ordering::Relaxed);
             }
-            if let Err(err) = unsafe {
-                PostMessageW(Some(hwnd), super::WM_APP_SESSION_SHORTCUT, WPARAM(action as usize), LPARAM(0))
-            } {
-                log!("shortcut dispatch: {err}");
-            }
+            post_session_input(super::WM_APP_SESSION_SHORTCUT, action as usize);
             true
         }
     }
@@ -683,6 +690,7 @@ pub(super) fn skip_button_up(mask: &Cell<u8>, bit: u8, down: bool) -> bool {
 
 pub(super) fn button(pic: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) {
     let win = crate::window::current_instance();
+    if !win.accepts_input() { return; }
     let native_ctx = crate::window::ui_ctx();
     let x = ((wparam.0 >> 16) & 0xffff) as u16;
     let (b, pressed) = match msg {
@@ -758,6 +766,7 @@ fn event_scan(vk: u32, raw: u32, extended: bool) -> u16 {
 /// while it is, only keys the hook let through to Windows. False to let Windows handle the key.
 pub(super) fn key(wparam: WPARAM, lparam: LPARAM, pressed: bool) -> bool {
     let win = crate::window::current_instance();
+    if !win.accepts_input() { return false; }
     let native_ctx = crate::window::ui_ctx();
     let vk = wparam.0 as u32;
     let repeated = pressed && (lparam.0 & (1 << 30)) != 0;
@@ -1248,6 +1257,7 @@ pub(crate) struct InputState {
     pub(crate) lock_keys: AtomicU8,
     pub(crate) gamepad_resync_epoch: AtomicU64,
     pub(crate) inject_loop_guard: AtomicUsize,
+    pub(crate) remote_can_unlock: AtomicBool,
 }
 
 impl InputState {
@@ -1256,6 +1266,7 @@ impl InputState {
             lock_keys: AtomicU8::new(0),
             gamepad_resync_epoch: AtomicU64::new(0),
             inject_loop_guard: AtomicUsize::new(0),
+            remote_can_unlock: AtomicBool::new(false),
         }
     }
 }
