@@ -269,14 +269,20 @@ class SessionService : Service() {
                 Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
             )
-            val notice = NotificationCompat.Builder(context, TRANSFER_DONE_CHANNEL)
+            val doneLabel = MobileUiStrings.filesFileCompletedNotification(zh)
+            val cleanTitle = title.trim()
+            val contentTitle = if (cleanTitle.isEmpty()) doneLabel else "$doneLabel · $cleanTitle"
+            val contentText = detail?.trim()?.takeIf { it.isNotEmpty() }
+            val builder = NotificationCompat.Builder(context, TRANSFER_DONE_CHANNEL)
                 .setSmallIcon(R.drawable.ic_stat_rc)
                 .setColor(NOTIFICATION_COLOR)
-                .setContentTitle(title.ifBlank { MobileUiStrings.filesFileCompletedNotification(zh) })
-                .setContentText(detail?.takeIf { it.isNotBlank() } ?: MobileUiStrings.filesFileCompletedNotification(zh))
+                .setContentTitle(contentTitle)
                 .setAutoCancel(true)
                 .setContentIntent(open)
-                .build()
+            if (contentText != null) {
+                builder.setContentText(contentText)
+            }
+            val notice = builder.build()
             try {
                 manager.notify(TRANSFER_DONE_ID, notice)
             } catch (e: SecurityException) {

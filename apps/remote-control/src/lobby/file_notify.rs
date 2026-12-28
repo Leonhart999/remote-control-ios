@@ -64,9 +64,62 @@ fn escape_xml(input: &str) -> String {
     out
 }
 
+#[cfg(any(windows, test))]
+const WIN_BALLOON_MAX_UTF16: usize = 255;
+
+#[cfg(any(windows, test))]
+fn truncate_middle_utf16(input: &str, max_units: usize) -> String {
+    if input.encode_utf16().count() <= max_units {
+        return input.to_string();
+    }
+    if max_units == 0 {
+        return String::new();
+    }
+    if max_units == 1 {
+        return "…".to_string();
+    }
+    let avail = max_units - 1;
+    let head_budget = avail.div_ceil(2);
+    let tail_budget = avail - head_budget;
+
+    let mut head = String::new();
+    let mut head_units = 0usize;
+    for ch in input.chars() {
+        let u = ch.len_utf16();
+        if head_units + u > head_budget {
+            break;
+        }
+        head.push(ch);
+        head_units += u;
+    }
+
+    let mut tail_rev = Vec::new();
+    let mut tail_units = 0usize;
+    for ch in input.chars().rev() {
+        let u = ch.len_utf16();
+        if tail_units + u > tail_budget {
+            break;
+        }
+        tail_rev.push(ch);
+        tail_units += u;
+    }
+    tail_rev.reverse();
+    let tail: String = tail_rev.into_iter().collect();
+
+    format!("{head}…{tail}")
+}
+
+#[cfg(any(windows, test))]
+fn format_windows_body(body: &str, action_label: &str) -> String {
+    let suffix = format!("\n{action_label}");
+    let budget = WIN_BALLOON_MAX_UTF16.saturating_sub(suffix.encode_utf16().count());
+    let fitted = truncate_middle_utf16(body, budget);
+    format!("{fitted}{suffix}")
+}
+
 #[cfg(windows)]
 fn show_platform(title: &str, body: &str, action_label: &str, target: PathBuf) {
-    let full_body = format!("{body}\n{action_label}");
+    let full_body = format_windows_body(body, action_label);
     super::tray::notify_files(title.to_string(), full_body, target);
 }
 
@@ -148,5 +201,17 @@ mod tests {
         let body = format_body("report.pdf", 1, "/tmp/Downloads/RemoteControl");
         assert!(body.contains("report.pdf"));
         assert!(body.contains("/tmp/Downloads/RemoteControl"));
+    }
+
+    #[test]
+    fn windows_body_preserves_action_label_when_path_is_long() {
+        let long_name = format!("{}😀.zip", "极长文件名".repeat(40));
+        let long_dir = format!("C:\\Users\\Peter\\Downloads\\{}", "nested_folder\\".repeat(20));
+        let body = format_body(&long_name, 1, &long_dir);
+        let action = "打开所在文件夹";
+        let out = format_windows_body(&body, action);
+        assert!(out.encode_utf16().count() <= WIN_BALLOON_MAX_UTF16);
+        assert!(out.ends_with(&format!("\n{action}")));
+        assert!(out.contains('…'));
     }
 }

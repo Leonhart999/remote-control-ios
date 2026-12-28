@@ -634,6 +634,8 @@ private fun CompactFileTransferRow(
         else -> secondaryInk
     }
 
+    val showProgressLine = job.isActive && job.progressLine.isNotBlank()
+
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -659,16 +661,18 @@ private fun CompactFileTransferRow(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
-            Text(
-                text = statusText,
-                color = statusColor,
-                style = TextStyle(
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Normal,
-                    fontFeatureSettings = "tnum",
-                ),
-                maxLines = 1,
-            )
+            if (!(showProgressLine && job.phase == "Transferring")) {
+                Text(
+                    text = statusText,
+                    color = statusColor,
+                    style = TextStyle(
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Normal,
+                        fontFeatureSettings = "tnum",
+                    ),
+                    maxLines = 1,
+                )
+            }
             if (job.isReceive && job.phase == "Completed" && onOpenDir != null) {
                 Text(
                     text = MobileUiStrings.filesFileOpenDir(zh),
@@ -716,6 +720,20 @@ private fun CompactFileTransferRow(
             }
         }
         if (job.isActive) {
+            if (showProgressLine) {
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    text = job.progressLine,
+                    color = secondaryInk,
+                    style = TextStyle(
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.Normal,
+                        fontFeatureSettings = "tnum",
+                    ),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
             Spacer(Modifier.height(5.dp))
             val trackColor = if (isDark) Color(0x1AFFFFFF) else Color(0x14000000)
             val barColor = if (job.phase == "Reconnecting") {
