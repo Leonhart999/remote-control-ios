@@ -20,27 +20,30 @@ final class LogicTests: XCTestCase {
         bytes += aud
         bytes += start3
         bytes += idr
-        var d = Data(bytes)
-        let s = AnnexB.split(d, hevc: false)
-        XCTAssertEqual(s.parameterSets, [Data(sps), Data(pps)])
-        let expected = Data([0, 0, 0, 5] as [UInt8] + idr)
-        XCTAssertEqual(s.sample, expected)
-        XCTAssertEqual(AnnexB.orderedParameterSets(Array(s.parameterSets.reversed()), hevc: false), [Data(sps), Data(pps)])
-
-        // Works on a slice whose indices do not start at 0.
-        d = Data([0xAA]) + d
-        let sliced = d.dropFirst()
-        XCTAssertEqual(AnnexB.split(Data(sliced), hevc: false).sample, expected)
-        XCTAssertEqual(AnnexB.split(sliced, hevc: false).sample, expected)
+        let d = Data(bytes)
+        let expected = [Data(sps), Data(pps), Data(aud), Data(idr)]
+        for input in [d, (Data([0xAA]) + d).dropFirst()] {
+            let ranges = AnnexB.nalRanges(input)
+            XCTAssertEqual(ranges.map { input.subdata(in: (input.startIndex + $0.lowerBound)..<(input.startIndex + $0.upperBound)) }, expected)
+            let unit = AnnexB.accessUnit(input, hevc: false)
+            XCTAssertEqual(unit?.sets, [7: [Data(sps)], 8: [Data(pps)]])
+            XCTAssertEqual(unit?.samples, Array(ranges.suffix(1)))
+        }
     }
 
-    func testHevcParameterSetsNeedAllThree() {
-        let vps = Data([0x40, 0x01, 0x0C])
-        let sps = Data([0x42, 0x01, 0x01])
-        let pps = Data([0x44, 0x01, 0xC1])
-        XCTAssertEqual(AnnexB.orderedParameterSets([pps, sps, vps], hevc: true), [vps, sps, pps])
-        XCTAssertNil(AnnexB.orderedParameterSets([sps, pps], hevc: true))
-        XCTAssertTrue(AnnexB.isDelimiter(AnnexB.nalType(0x46, hevc: true), hevc: true))
+    func testRejectsInvalidHeadersAndSkipsOnlyDelimiterAndFiller() throws {
+        for (hevc, nals) in [(false, [[9, 240], [12, 128], [101, 128]]),
+                              (true, [[70, 1, 240], [76, 1, 128], [38, 1, 128]])] {
+            let data = Data(nals.flatMap { [0, 0, 1] + $0 }.map { UInt8($0) })
+            let ranges = try XCTUnwrap(AnnexB.accessUnit(data, hevc: hevc)?.samples)
+            XCTAssertEqual(ranges.count, 1)
+            let range = try XCTUnwrap(ranges.first)
+            XCTAssertEqual(data.subdata(in: range), Data(nals[2].map { UInt8($0) }))
+        }
+        for invalid in [[0x80, 1], [0x40, 0x08], [0x40]] {
+            XCTAssertNil(AnnexB.accessUnit(Data(([0, 0, 1] + invalid).map { UInt8($0) }), hevc: true))
+        }
+        XCTAssertNil(AnnexB.accessUnit(Data([0, 0, 1, 0xe7]), hevc: false))
     }
 
     // MARK: ViewMapping

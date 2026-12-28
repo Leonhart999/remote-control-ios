@@ -75,48 +75,6 @@ pub fn units(codec: Codec, bytes: &[u8]) -> impl Iterator<Item = Nal<'_>> {
     })
 }
 
-/// One per codec configuration. Accumulates split config packets in decoder order;
-/// callers snapshot the complete sets with their recovery key before stream changes.
-pub struct ParameterSets {
-    codec: Codec,
-    sets: [Vec<u8>; 3],
-}
-
-impl ParameterSets {
-    pub fn new(codec: Codec) -> Self {
-        Self {
-            codec,
-            sets: Default::default(),
-        }
-    }
-
-    /// Visit every NAL once; sample NALs go to the caller, config goes to the cache.
-    pub fn split<'a>(&mut self, bytes: &'a [u8], mut sample: impl FnMut(Nal<'a>)) {
-        for nal in units(self.codec, bytes) {
-            let index = match nal.kind {
-                Kind::Vps => 0,
-                Kind::Sps => 1,
-                Kind::Pps => 2,
-                Kind::Delimiter => continue,
-                _ => {
-                    sample(nal);
-                    continue;
-                }
-            };
-            let set = &mut self.sets[index];
-            if set != nal.bytes {
-                set.clear();
-                set.extend_from_slice(nal.bytes);
-            }
-        }
-    }
-
-    pub fn complete(&self) -> Option<&[Vec<u8>]> {
-        let sets = &self.sets[usize::from(self.codec == Codec::H264)..];
-        sets.iter().all(|s| !s.is_empty()).then_some(sets)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -126,39 +84,26 @@ mod tests {
             9, 0, 0, 0, 1, 0, 0, 1, 0x67, 42, 0, 0, 0, 0, 1, 0x68, 41, 0, 0, 1, 9, 0xf0, 0, 0, 1,
             0x65, 0, 0, 3, 1, 2, 0, 0,
         ];
-        let mut config = ParameterSets::new(Codec::H264);
-        let mut samples = Vec::new();
-        config.split(&bytes, |nal| samples.push(nal));
-        assert_eq!(
-            samples,
-            [Nal {
-                kind: Kind::Idr,
-                bytes: &[0x65, 0, 0, 3, 1, 2]
-            }]
-        );
-        assert_eq!(config.complete().unwrap(), [vec![0x67, 42], vec![0x68, 41]]);
+        assert_eq!(units(Codec::H264, &bytes).collect::<Vec<_>>(), [
+            Nal { kind: Kind::Sps, bytes: &[0x67, 42] },
+            Nal { kind: Kind::Pps, bytes: &[0x68, 41] },
+            Nal { kind: Kind::Delimiter, bytes: &[9, 0xf0] },
+            Nal { kind: Kind::Idr, bytes: &[0x65, 0, 0, 3, 1, 2] },
+        ]);
     }
 
     #[test]
-    fn hevc_config_across_packets_newest_wins_and_cra_is_not_idr() {
-        let mut config = ParameterSets::new(Codec::Hevc);
-        config.split(&[0, 0, 1, 68, 1, 10, 0, 0, 1, 64, 1, 20], |_| {
-            panic!("configuration became sample")
-        });
-        assert!(config.complete().is_none());
-        let mut samples = Vec::new();
-        config.split(
-            &[
-                0, 0, 1, 66, 1, 30, 0, 0, 1, 68, 1, 11, 0, 0, 1, 38, 1, 0, 0, 1, 40, 1, 0, 0, 1,
-                42, 1,
-            ],
-            |u| samples.push(u.kind),
-        );
-        assert_eq!(samples, [Kind::Idr, Kind::Idr, Kind::OtherRandomAccess]);
-        assert_eq!(
-            config.complete().unwrap(),
-            [vec![64, 1, 20], vec![66, 1, 30], vec![68, 1, 11]]
-        );
+    fn hevc_config_across_packets_and_cra_is_not_idr() {
+        let first = [0, 0, 1, 68, 1, 10, 0, 0, 1, 64, 1, 20];
+        let next = [
+            0, 0, 1, 66, 1, 30, 0, 0, 1, 68, 1, 11, 0, 0, 1, 38, 1, 0, 0, 1, 40, 1, 0, 0, 1, 42, 1,
+        ];
+        assert_eq!(units(Codec::Hevc, &first).chain(units(Codec::Hevc, &next)).collect::<Vec<_>>(), [
+            Nal { kind: Kind::Pps, bytes: &[68, 1, 10] }, Nal { kind: Kind::Vps, bytes: &[64, 1, 20] },
+            Nal { kind: Kind::Sps, bytes: &[66, 1, 30] }, Nal { kind: Kind::Pps, bytes: &[68, 1, 11] },
+            Nal { kind: Kind::Idr, bytes: &[38, 1] }, Nal { kind: Kind::Idr, bytes: &[40, 1] },
+            Nal { kind: Kind::OtherRandomAccess, bytes: &[42, 1] },
+        ]);
     }
 
     // One real 32x32 black picture per encoder (libx264/libx265). The config
@@ -175,18 +120,13 @@ mod tests {
                 annex.extend_from_slice(&[0, 0, 0, 1]);
                 annex.extend_from_slice(nal);
             }
-            let mut config = ParameterSets::new(codec);
-            let mut sample = Vec::new();
-            config.split(&annex, |nal| sample.push(nal));
-            let (idr, sets) = nals.split_last().unwrap();
-            assert_eq!(config.complete().unwrap(), sets);
-            assert_eq!(
-                sample,
-                [Nal {
-                    kind: Kind::Idr,
-                    bytes: idr
-                }]
-            );
+            let parsed: Vec<_> = units(codec, &annex).collect();
+            assert_eq!(parsed.iter().map(|nal| nal.bytes).collect::<Vec<_>>(), nals);
+            let kinds: &[Kind] = match codec {
+                Codec::H264 => &[Kind::Sps, Kind::Pps, Kind::Idr],
+                Codec::Hevc => &[Kind::Vps, Kind::Sps, Kind::Pps, Kind::Idr],
+            };
+            assert_eq!(parsed.iter().map(|nal| nal.kind).collect::<Vec<_>>(), kinds);
         }
     }
 

@@ -23,6 +23,7 @@ final class HubPreviewView: UIView {
         stageShadowLayer.shadowRadius = 10
         stageShadowLayer.shadowOffset = CGSize(width: 0, height: 4)
         stageShadowLayer.isHidden = true
+        stageShadowLayer.zPosition = -1
         layer.addSublayer(stageShadowLayer)
         stageBorderLayer.borderColor = UIColor(white: 1.0, alpha: 0.22).cgColor
         stageBorderLayer.borderWidth = 0.75
@@ -50,9 +51,6 @@ final class HubPreviewView: UIView {
         guard isActive, model?.layer == .hub, video.isHost(self) else { return }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        if video.displayLayer.superlayer !== layer {
-            layer.insertSublayer(video.displayLayer, above: stageShadowLayer)
-        }
         let fit = HubStageFit.compute(
             fw: bounds.width,
             fh: bounds.height,

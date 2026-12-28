@@ -96,6 +96,8 @@ targets:
     sources:
       - path: RemoteControlTests
       - path: RemoteControl/Logic
+      - path: RemoteControl/Video/VideoPipeline.swift
+      - path: RemoteControl/Video/VideoSample.swift
       - path: RemoteControl/UI/MobileUiSpec.swift
       - path: RemoteControl/Session/KeyBarTopRowLayout.swift
       - path: RemoteControl/Files/TransferReceipt.swift

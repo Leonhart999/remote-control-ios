@@ -961,14 +961,15 @@ struct HubDesktopTile: View {
 
     var body: some View {
         let showHalo = isLive && model.hasFirstFrame
-        if showHalo && !reduceMotion {
-            TimelineView(.periodic(from: .now, by: 1.0 / 30.0)) { context in
-                let elapsed = context.date.timeIntervalSinceReferenceDate
-                let angle = (elapsed.truncatingRemainder(dividingBy: Self.haloPeriodSeconds) / Self.haloPeriodSeconds) * 360.0
-                tileBody(haloAngle: angle, showHalo: true)
+        let animateHalo = showHalo && !reduceMotion
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !animateHalo)) { context in
+            let angle: Double = if animateHalo {
+                (context.date.timeIntervalSinceReferenceDate
+                    .truncatingRemainder(dividingBy: Self.haloPeriodSeconds) / Self.haloPeriodSeconds) * 360.0
+            } else {
+                0
             }
-        } else {
-            tileBody(haloAngle: 0, showHalo: showHalo)
+            tileBody(haloAngle: angle, showHalo: showHalo)
         }
     }
 

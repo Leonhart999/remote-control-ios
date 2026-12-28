@@ -40,7 +40,7 @@ use windows::{
 };
 
 use crate::{
-    encode::{EncOptions, Encoded},
+    encode::{BitstreamNormalizer, EncOptions, Encoded},
     mf::Codec,
 };
 
@@ -110,6 +110,7 @@ const MFX_FOURCC_AYUV: u32 = fourcc(b'A', b'Y', b'U', b'V');
 const MFX_FOURCC_P8: u32 = 41;
 const MFX_EXTBUFF_CODING_OPTION: u32 = fourcc(b'C', b'D', b'O', b'P');
 const MFX_EXTBUFF_VIDEO_SIGNAL_INFO: u32 = fourcc(b'V', b'S', b'I', b'N');
+const MFX_EXTBUFF_CODING_OPTION2: u32 = fourcc(b'C', b'D', b'O', b'2');
 const MFX_EXTBUFF_CODING_OPTION3: u32 = fourcc(b'C', b'D', b'O', b'3');
 const MFX_SCENARIO_DISPLAY_REMOTING: u16 = 7;
 
@@ -340,6 +341,16 @@ struct MfxExtCodingOption {
     vui_nal_hrd_parameters: u16,
 }
 
+// Only RepeatPPS is set; the other coding controls keep their SDK defaults.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct MfxExtCodingOption2 {
+    header: MfxExtBuffer,
+    _before_repeat_pps: [u16; 13],
+    repeat_pps: u16,
+    _after_repeat_pps: [u16; 16],
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct MfxExtVideoSignalInfo {
@@ -460,6 +471,8 @@ const _: () = {
     assert!(size_of::<MfxBitstream>() == 72);
     assert!(size_of::<MfxEncodeCtrl>() == 56);
     assert!(size_of::<MfxExtCodingOption>() == 64);
+    assert!(size_of::<MfxExtCodingOption2>() == 68);
+    assert!(std::mem::offset_of!(MfxExtCodingOption2, repeat_pps) == 34);
     assert!(size_of::<MfxExtVideoSignalInfo>() == 20);
     assert!(size_of::<MfxExtCodingOption3>() == 512);
     assert!(size_of::<MfxFrameAllocRequest>() == 92);
@@ -880,7 +893,8 @@ pub struct QsvEncoder {
     _ext_co: Box<MfxExtCodingOption>,
     _ext_vsi: Box<MfxExtVideoSignalInfo>,
     _ext_co3: Box<MfxExtCodingOption3>,
-    ext_ptrs: Box<[*mut MfxExtBuffer; 3]>,
+    _ext_co2: Box<MfxExtCodingOption2>,
+    ext_ptrs: Box<[*mut MfxExtBuffer; 4]>,
     bs_buf: Vec<u8>,
     pub name: String,
     pub format: Codec,
@@ -1088,6 +1102,7 @@ impl QsvEncoder {
                     buffer_id: MFX_EXTBUFF_CODING_OPTION3,
                     buffer_sz: size_of::<MfxExtCodingOption3>() as u32,
                 },
+                gpb: if opts.codec == Codec::Hevc { MFX_CODINGOPTION_OFF } else { 0 },
                 scenario_info: if opts.scenario_hint { MFX_SCENARIO_DISPLAY_REMOTING } else { 0 },
                 target_chroma_format_plus1: if opts.yuv444 { MFX_CHROMAFORMAT_YUV444 + 1 } else { 0 },
                 target_bit_depth_luma: if opts.yuv444 { 8 } else { 0 },
@@ -1095,10 +1110,16 @@ impl QsvEncoder {
                 ..Default::default()
             });
 
+            let mut ext_co2 = Box::new(MfxExtCodingOption2 {
+                header: MfxExtBuffer { buffer_id: MFX_EXTBUFF_CODING_OPTION2, buffer_sz: size_of::<MfxExtCodingOption2>() as u32 },
+                repeat_pps: MFX_CODINGOPTION_OFF,
+                ..Default::default()
+            });
             let mut ext_ptrs = Box::new([
                 (&mut *ext_co as *mut MfxExtCodingOption) as *mut MfxExtBuffer,
                 (&mut *ext_vsi as *mut MfxExtVideoSignalInfo) as *mut MfxExtBuffer,
                 (&mut *ext_co3 as *mut MfxExtCodingOption3) as *mut MfxExtBuffer,
+                (&mut *ext_co2 as *mut MfxExtCodingOption2) as *mut MfxExtBuffer,
             ]);
 
             let mut params = MfxVideoParam {
@@ -1142,7 +1163,7 @@ impl QsvEncoder {
                     ..Default::default()
                 },
                 ext_param: ext_ptrs.as_mut_ptr(),
-                num_ext_param: 3,
+                num_ext_param: ext_ptrs.len() as u16,
                 ..Default::default()
             };
             apply_rate_params(&mut params, bitrate, fps, vbv_frames);
@@ -1151,13 +1172,15 @@ impl QsvEncoder {
             // fall back to LowPower=OFF on older Gen iGPUs without VDENC, and
             // drop optional extension buffers if an older driver rejects them.
             let request = params;
-            let extensions = (*ext_co, *ext_vsi, *ext_co3);
+            let extensions = (*ext_co, *ext_vsi, *ext_co3, *ext_co2);
             let mut sts = MFX_ERR_UNSUPPORTED;
             let min_ext = if opts.yuv444 { 3 } else { 1 };
-            'init: for num_ext in (min_ext..=3).rev() {
+            'init: for num_ext in (min_ext..=request.num_ext_param).rev() {
                 for lp in [MFX_CODINGOPTION_ON, MFX_CODINGOPTION_OFF] {
                     params = request;
-                    (*ext_co, *ext_vsi, *ext_co3) = extensions;
+                    (*ext_co, *ext_vsi, *ext_co3, *ext_co2) = extensions;
+                    // Keep the pre-hint CO3 configuration available even when 4:4:4 requires it.
+                    if num_ext < request.num_ext_param { ext_co3.gpb = 0; }
                     params.num_ext_param = num_ext;
                     params.mfx.low_power = lp;
                     sts = (api.encode_init)(session, &mut params);
@@ -1170,6 +1193,7 @@ impl QsvEncoder {
                     *ext_co = MfxExtCodingOption { header: extensions.0.header, ..Default::default() };
                     *ext_vsi = MfxExtVideoSignalInfo { header: extensions.1.header, ..Default::default() };
                     *ext_co3 = MfxExtCodingOption3 { header: extensions.2.header, ..Default::default() };
+                    *ext_co2 = MfxExtCodingOption2 { header: extensions.3.header, ..Default::default() };
                     let mut actual = MfxVideoParam {
                         ext_param: ext_ptrs.as_mut_ptr(), num_ext_param: num_ext, ..Default::default()
                     };
@@ -1231,6 +1255,7 @@ impl QsvEncoder {
                 _ext_co: ext_co,
                 _ext_vsi: ext_vsi,
                 _ext_co3: ext_co3,
+                _ext_co2: ext_co2,
                 ext_ptrs,
                 bs_buf: vec![0u8; (width as usize * height as usize).max(1024 * 1024)],
                 name,
@@ -1307,6 +1332,7 @@ impl QsvEncoder {
         &mut self,
         input: &ID3D11Texture2D,
         timeout: Duration,
+        norm: &mut BitstreamNormalizer,
         rekeys_on_rate_change: &mut bool,
     ) -> Result<Option<Encoded>> {
         anyhow::ensure!(!self.session.is_null(), "QSV session closed after sync timeout");
@@ -1420,18 +1446,13 @@ impl QsvEncoder {
             let start = bs.data_offset as usize;
             let len = bs.data_length as usize;
             let end = (start + len).min(self.bs_buf.len());
-            let mut data = self.bs_buf[start..end].to_vec();
-            let trailing_zeros = data.iter().rev().take_while(|&&b| b == 0).count();
-            data.truncate(data.len() - trailing_zeros);
-            let filler = crate::mf::strip_filler_nalus(&mut data, self.format);
-            let padding = trailing_zeros + filler;
-            let key = (bs.frame_type & (MFX_FRAMETYPE_IDR | MFX_FRAMETYPE_I)) != 0;
+            let frame = norm.frame(self.bs_buf[start..end].to_vec(), None);
             let after_change = std::mem::take(&mut self.rate_changed);
-            if key && !asked_key && after_change && !*rekeys_on_rate_change {
+            if frame.key && !asked_key && after_change && !*rekeys_on_rate_change {
                 *rekeys_on_rate_change = true;
                 crate::log!("encoder starts a key frame on every bitrate change; changing the bitrate rarely from now on");
             }
-            return Ok(Some(Encoded { data, key, qp: None, padding }));
+            return Ok(Some(frame));
         }
     }
 }

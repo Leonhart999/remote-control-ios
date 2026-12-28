@@ -674,14 +674,13 @@ pub(super) fn run_connected(
         let rt_handle = rt.handle().clone();
         rt.spawn(crate::session_log::task(async move {
             let mut watchdog_handle = spawn_watchdog(&rt_handle, sh.clone(), conn.clone(), first_video);
-            let mut codec_epoch = 0;
             loop {
                 let switch_to = tokio::select! {
                     biased;
                     reason = conn.closed() => Err(reason),
                     Ok(()) = hello_caps.changed() => {
-                        if let Err(e) = send_codec_change(&sh.ctrl, *hello_caps.borrow_and_update(), &mut codec_epoch) {
-                            log!("codec fallback: {e}");
+                        if !send_rx_event(&sh, codec_event(*hello_caps.borrow_and_update())) {
+                            log!("codec fallback: video reader stopped");
                             return;
                         }
                         continue;
@@ -1153,12 +1152,9 @@ fn only_voluntary_window_close_signals_user_exit() {
     assert_ne!(viewer_close(false).0, net::CLOSE_USER_EXIT);
 }
 
-fn send_codec_change(ctrl: &CtrlTx, caps: u8, epoch: &mut u32) -> Result<()> {
-    // At most two downgrades per session: HEVC 4:4:4 -> HEVC 4:2:0 -> H.264.
-    *epoch += 1;
+fn codec_event(caps: u8) -> rc_viewer::video_rx::RxEvent {
     let hevc = caps & CAN_HEVC != 0;
-    ctrl.send(Msg::SetCodec { hevc, yuv444: hevc && caps & CAN_HEVC444 != 0, epoch: *epoch })
-        .map_err(|_| anyhow!("control writer stopped"))
+    rc_viewer::video_rx::RxEvent::SetCodec { hevc, yuv444: hevc && caps & CAN_HEVC444 != 0 }
 }
 
 fn silent_text() -> &'static str {
@@ -1212,15 +1208,15 @@ mod tests {
 
     #[test]
     fn codec_changes_use_one_control_stream_and_increasing_epochs() {
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let ctrl = CtrlTx::new(tx, Instant::now());
         let keep = crate::proto::CAN_LOCK_KEYS;
-        let mut epoch = 0;
-        send_codec_change(&ctrl, keep | CAN_HEVC, &mut epoch).unwrap();
-        send_codec_change(&ctrl, keep, &mut epoch).unwrap();
-        assert!(matches!(rx.try_recv().unwrap().msg, Msg::SetCodec { hevc: true, yuv444: false, epoch: 1 }));
-        assert!(matches!(rx.try_recv().unwrap().msg, Msg::SetCodec { hevc: false, yuv444: false, epoch: 2 }));
-        assert!(rx.try_recv().is_err());
+        let t = Instant::now();
+        let mut reorder = rc_proto::reorder::Reorder::default();
+        assert_eq!(reorder.tick(t), Some(Msg::NeedKey { epoch: 1 }));
+        for (caps, expected, epoch) in [(keep | CAN_HEVC, true, 2), (keep, false, 3)] {
+            let rc_viewer::video_rx::RxEvent::SetCodec { hevc, yuv444 } = codec_event(caps)
+                else { panic!("expected codec change"); };
+            assert_eq!(reorder.set_codec(hevc, yuv444, t), Msg::SetCodec { hevc: expected, yuv444: false, epoch });
+        }
     }
 
     #[test]

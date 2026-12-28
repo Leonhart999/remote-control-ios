@@ -330,7 +330,9 @@ final class AppModel: ObservableObject {
             self.streamSize = size
         }
         bridge.video.onRendererReplaced = { [weak self] layer in
-            self?.pictureInPicture.rendererWasReplaced(layer)
+            guard let self else { return }
+            if self.sessionIsAlive { self.hasFirstFrame = false }
+            self.pictureInPicture.rendererWasReplaced(layer)
         }
         bridge.video.onDecodeError = { [weak self] message in self?.showToast(message) }
         bridge.video.onHevcFallbackNeeded = { [weak self] token in
@@ -1120,7 +1122,7 @@ final class AppModel: ObservableObject {
         controlPage = nil
         unlockOverlayPresented = false
         // For an explicit switch, discard video until this connection confirms the target.
-        bridge.video.reset(sessionToken: initialDisplay == nil ? generation : 0, replaceRenderer: initialDisplay == nil)
+        bridge.video.reset(sessionToken: initialDisplay == nil ? generation : 0)
         audioPlayer.reset(sessionToken: generation)
         layer = targetLayer
         activeDevice = device
@@ -1394,7 +1396,7 @@ final class AppModel: ObservableObject {
         hasFirstFrame = false
         // A redial resets the renderer below and waits for the new stream's Info instead.
         if !redialing {
-            bridge.video.reset(sessionToken: sessionGeneration, replaceRenderer: true)
+            bridge.video.reset(sessionToken: sessionGeneration)
             bridge.video.noteStreamInfo()
         }
         showToast(message)
@@ -2461,7 +2463,7 @@ final class AppModel: ObservableObject {
                 armMonitorSwitchTimeout(seconds: 15)
                 // Video may arrive before Monitors. Begin accepting it now and ask for a
                 // keyframe even if Info already arrived or the first keyframe was dropped.
-                bridge.video.reset(sessionToken: sessionGeneration, replaceRenderer: true)
+                bridge.video.reset(sessionToken: sessionGeneration)
                 bridge.video.noteStreamInfo()
             } else if captureChanged {
                 awaitNewPicture()

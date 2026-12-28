@@ -50,9 +50,9 @@ enum Phase {
     Playing { next: u32 },
 }
 
-#[derive(Default)]
 pub struct Reorder {
     epoch: u32,
+    allow_hevc: bool,
     phase: Phase,
     pending: BTreeMap<u32, Delivered>,
     gap_since: Option<Instant>,
@@ -69,6 +69,18 @@ pub struct Reorder {
     pub rtt: Duration,
     pub resend_asked: u64,
     pub resend_saved: u64,
+}
+
+impl Default for Reorder {
+    fn default() -> Self {
+        Self {
+            epoch: 0, allow_hevc: true, phase: Phase::Start,
+            pending: BTreeMap::new(), gap_since: None, incomplete: BTreeMap::new(),
+            behind: BTreeMap::new(), asked: HashMap::new(), newest: None, lost_at: None,
+            last_out: None, recovered: None, key_requests: 0, lost: 0, rtt: Duration::ZERO,
+            resend_asked: 0, resend_saved: 0,
+        }
+    }
 }
 
 impl Reorder {
@@ -120,7 +132,16 @@ impl Reorder {
         self.request_key(now)
     }
 
+    pub fn set_codec(&mut self, hevc: bool, yuv444: bool, now: Instant) -> Msg {
+        self.allow_hevc = hevc;
+        Msg::SetCodec { hevc, yuv444: hevc && yuv444, epoch: self.advance_epoch(now) }
+    }
+
     fn request_key(&mut self, since: Instant) -> Msg {
+        Msg::NeedKey { epoch: self.advance_epoch(since) }
+    }
+
+    fn advance_epoch(&mut self, since: Instant) -> u32 {
         self.epoch = self.epoch.wrapping_add(1);
         self.phase = Phase::Waiting { since };
         self.recovered = None;
@@ -131,7 +152,7 @@ impl Reorder {
         self.newest = None;
         self.gap_since = None;
         self.key_requests += 1;
-        Msg::NeedKey { epoch: self.epoch }
+        self.epoch
     }
 
     /// The complete keyframe from `STREAM_KEYFRAME`. Immediately opens `Phase::Playing`
@@ -141,7 +162,7 @@ impl Reorder {
             return None;
         }
         let (header, _) = FrameHeader::parse(&payload)?;
-        if !header.key || !matches!((h.codec, header.hevc, header.yuv444), (0, false, false) | (1, true, false) | (2, true, true)) {
+        if !header.key || (header.hevc && !self.allow_hevc) || !matches!((h.codec, header.hevc, header.yuv444), (0, false, false) | (1, true, false) | (2, true, true)) {
             return None;
         }
         self.phase = Phase::Playing { next: h.frame.wrapping_add(1) };
@@ -270,7 +291,7 @@ impl Reorder {
     /// A complete datagram frame. It cannot start or recover a chain;
     /// frames arriving while `Waiting` on `STREAM_KEYFRAME` are dropped directly.
     pub fn push_into(&mut self, d: Delivered, now: Instant, out: &mut Vec<Delivered>) {
-        if d.epoch != self.epoch {
+        if d.epoch != self.epoch || (d.header.hevc && !self.allow_hevc) {
             return;
         }
         let Some(mut n) = self.next() else { return };
@@ -376,7 +397,8 @@ mod tests {
     fn receive(r: &mut Reorder, key: Delivered) -> Option<Delivered> {
         let mut bytes = key.header.to_bytes().to_vec();
         bytes.extend_from_slice(&key.data);
-        let header = KeyframeStreamHeader { epoch: key.epoch, codec: 0, frame: key.frame, len: bytes.len() as u32 };
+        let codec = u8::from(key.header.hevc) + u8::from(key.header.yuv444);
+        let header = KeyframeStreamHeader { epoch: key.epoch, codec, frame: key.frame, len: bytes.len() as u32 };
         let parsed = KeyframeStreamHeader::parse(&header.to_bytes(), 4096).unwrap();
         r.keyframe_received(parsed, bytes.into(), key.complete_at)
     }
@@ -424,6 +446,28 @@ mod tests {
             assert_eq!(r.next(), Some(8));
             assert_eq!(r.restart_epoch(epoch, t), need(epoch + 1));
         }
+    }
+
+    #[test]
+    fn codec_switch_shares_recovery_epochs_and_rejects_late_hevc() {
+        let t = Instant::now();
+        let mut r = playing(t);
+        let hevc = |epoch, id, key| {
+            let mut d = frame(epoch, id, key, t);
+            d.header.hevc = true;
+            d
+        };
+        assert_eq!(r.set_codec(true, false, t), Msg::SetCodec { hevc: true, yuv444: false, epoch: 2 });
+        assert!(receive(&mut r, hevc(2, 20, true)).is_some());
+        assert_eq!(r.restart_epoch(2, t), need(3));
+        assert_eq!(r.set_codec(false, false, t), Msg::SetCodec { hevc: false, yuv444: false, epoch: 4 });
+        assert!(receive(&mut r, hevc(3, 30, true)).is_none());
+        assert!(receive(&mut r, hevc(4, 31, true)).is_none());
+        open_stream(&mut r, 4, 40, t);
+        let mut out = Vec::new();
+        r.push_into(hevc(4, 41, false), t, &mut out);
+        assert!(out.is_empty());
+        assert_eq!(push(&mut r, 4, 41, false, t), [41]);
     }
 
     #[test]

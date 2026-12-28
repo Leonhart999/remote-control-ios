@@ -165,7 +165,7 @@ struct PairingScannerSheet: View {
         }
     }
 
-    private static func detectQRCode(in data: Data) -> PairingScanGate.Result? {
+    nonisolated private static func detectQRCode(in data: Data) -> PairingScanGate.Result? {
         guard let ciImage = CIImage(data: data) else { return nil }
         let detector = CIDetector(
             ofType: CIDetectorTypeQRCode,

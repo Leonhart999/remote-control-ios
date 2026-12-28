@@ -111,7 +111,7 @@ struct DraftTextField: UIViewRepresentable {
                 if wantsFocus {
                     view.becomeFirstResponder()
                 } else {
-                    view.resignFirstResponder()
+                    _ = view.resignFirstResponder()
                 }
             }
         }
@@ -150,7 +150,7 @@ struct DraftTextField: UIViewRepresentable {
             handle.clear = nil
             handle.flushComposing = nil
         }
-        view.resignFirstResponder()
+        _ = view.resignFirstResponder()
     }
 
     /// The key bar's ⌫ while the draft shows: deletes like the keyboard's own Delete, before

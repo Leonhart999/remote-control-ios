@@ -71,7 +71,7 @@ struct Session {
     refcon: *const Slot,
     hevc: bool,
     yuv444: bool,
-    params: Vec<Vec<u8>>,
+    params: [Vec<Vec<u8>>; 3],
 }
 
 impl Drop for Session {
@@ -110,15 +110,17 @@ impl Session {
         self.slot.out.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
 
-    fn new(params: Vec<Vec<u8>>, hevc: bool, yuv444: bool) -> Result<Session> {
-        let ptrs: Vec<*const u8> = params.iter().map(|p| p.as_ptr()).collect();
-        let sizes: Vec<usize> = params.iter().map(|p| p.len()).collect();
+    fn new(params: [Vec<Vec<u8>>; 3], hevc: bool, yuv444: bool) -> Result<Session> {
+        let slot_count = if hevc { 3 } else { 2 };
+        let flat: Vec<&[u8]> = params[..slot_count].iter().flat_map(|v| v.iter().map(|p| p.as_slice())).collect();
+        let ptrs: Vec<*const u8> = flat.iter().map(|p| p.as_ptr()).collect();
+        let sizes: Vec<usize> = flat.iter().map(|p| p.len()).collect();
         let mut fmt: CMFormatDescriptionRef = std::ptr::null_mut();
         let st = unsafe {
             if hevc {
                 CMVideoFormatDescriptionCreateFromHEVCParameterSets(
                     std::ptr::null(),
-                    params.len(),
+                    flat.len(),
                     ptrs.as_ptr(),
                     sizes.as_ptr(),
                     4,
@@ -126,7 +128,7 @@ impl Session {
                     &mut fmt,
                 )
             } else {
-                CMVideoFormatDescriptionCreateFromH264ParameterSets(std::ptr::null(), params.len(), ptrs.as_ptr(), sizes.as_ptr(), 4, &mut fmt)
+                CMVideoFormatDescriptionCreateFromH264ParameterSets(std::ptr::null(), flat.len(), ptrs.as_ptr(), sizes.as_ptr(), 4, &mut fmt)
             }
         };
         if st != 0 || fmt.is_null() {
@@ -194,7 +196,9 @@ impl Decoder {
     /// seen, or the decoder held it back): ask the host for a key frame.
     pub fn decode(&mut self, data: &[u8], hevc: bool, key: bool, yuv444: bool) -> Result<Option<Picture>> {
         let codec = if hevc { mf::Codec::Hevc } else { mf::Codec::H264 };
-        let mut params = Vec::new();
+        if self.s.as_ref().is_some_and(|s| s.hevc != hevc || s.yuv444 != yuv444) { self.s = None; }
+        let slot_count = if hevc { 3 } else { 2 };
+        let mut incoming: [Vec<&[u8]>; 3] = Default::default();
         let mut nals: Vec<&[u8]> = Vec::new();
         let mut total_len: usize = 0;
         for nal in mf::nal_units(data) {
@@ -203,7 +207,12 @@ impl Decoder {
             }
             let t = codec.nal_type(nal[0]);
             if is_param_set(t, hevc) {
-                params.push(nal.to_vec());
+                if nal.len() >= if hevc { 3 } else { 2 } {
+                    let slot = &mut incoming[usize::from(t - if hevc { 32 } else { 7 })];
+                    if !slot.contains(&nal) {
+                        slot.push(nal);
+                    }
+                }
             } else if !skip(t, hevc) {
                 if u32::try_from(nal.len()).is_err() {
                     bail!("NAL unit too large ({} bytes)", nal.len());
@@ -214,19 +223,26 @@ impl Decoder {
                 nals.push(nal);
             }
         }
-        if !params.is_empty()
-            && self.s.as_ref().is_none_or(|s| s.params != params || s.hevc != hevc || s.yuv444 != yuv444)
-        {
-            self.s = None;
-            self.s = Some(Session::new(params, hevc, yuv444)?);
+        let unchanged = self.s.as_ref().is_some_and(|s| {
+            (0..slot_count).all(|i| incoming[i].iter().all(|n| s.params[i].iter().any(|old| old.as_slice() == *n)))
+        });
+        if !unchanged {
+            let mut merged: [Vec<Vec<u8>>; 3] = Default::default();
+            for i in 0..slot_count {
+                if !incoming[i].is_empty() {
+                    merged[i] = incoming[i].iter().map(|p| p.to_vec()).collect();
+                } else if let Some(s) = &self.s {
+                    merged[i] = s.params[i].clone();
+                }
+            }
+            if merged[..slot_count].iter().all(|p| !p.is_empty()) {
+                self.s = None;
+                self.s = Some(Session::new(merged, hevc, yuv444)?);
+            }
         }
         let Some(s) = self.s.as_ref() else {
             return Ok(None);
         };
-        if s.hevc != hevc || s.yuv444 != yuv444 {
-            self.s = None;
-            return Ok(None);
-        }
         if total_len == 0 {
             return Ok(None);
         }
@@ -407,6 +423,48 @@ mod tests {
             on_picture(refcon, std::ptr::null_mut(), -12909, 0, std::ptr::null_mut(), CMTime::invalid(), CMTime::invalid());
         }
         assert!(matches!(slot.out.lock().unwrap_or_else(|e| e.into_inner()).take(), Some(Out::Failed(-12909))));
+    }
+
+    #[test]
+    fn warm_repeat_pps_keeps_same_session() {
+        let key = make_h264_keyframe();
+        let mut dec = Decoder::default();
+        assert!(dec.decode(&key, false, true, false).unwrap().is_some());
+        let slot = dec.s.as_ref().unwrap().slot.clone();
+        let pps = mf::nal_units(&key).find(|n| !n.is_empty() && n[0] & 31 == 8).unwrap();
+        let repeat = [&[0, 0, 0, 1][..], pps].concat();
+        assert!(dec.decode(&repeat, false, false, false).unwrap().is_none());
+        assert!(Arc::ptr_eq(&slot, &dec.s.as_ref().unwrap().slot));
+    }
+
+    #[test]
+    fn multi_pps_keyframe_preserves_all_pps_and_decodes() {
+        let key = make_h264_keyframe();
+        let mut sps = Vec::new();
+        let mut pps0 = Vec::new();
+        let mut idr = Vec::new();
+        for nal in mf::nal_units(&key) {
+            match nal.first().map(|b| b & 31) {
+                Some(7) => sps = nal.to_vec(),
+                Some(8) => pps0 = nal.to_vec(),
+                Some(5) => idr = nal.to_vec(),
+                _ => {}
+            }
+        }
+        // Append a second PPS (pps_id=1) after pps0 so single-slot overwrite would drop pps0.
+        let pps1: &[u8] = &[0x68, 0x53, 0x83, 0xf2, 0x00];
+        let mut multi = Vec::new();
+        for nal in [&sps[..], &pps0[..], pps1, &idr[..]] {
+            multi.extend_from_slice(&[0, 0, 0, 1]);
+            multi.extend_from_slice(nal);
+        }
+        let mut dec = Decoder::default();
+        assert!(dec.decode(&multi, false, true, false).unwrap().is_some());
+        let slot = dec.s.as_ref().unwrap().slot.clone();
+        assert_eq!(dec.s.as_ref().unwrap().params[1].len(), 2);
+        let repeat = [&[0, 0, 0, 1][..], &pps0[..]].concat();
+        assert!(dec.decode(&repeat, false, false, false).unwrap().is_none());
+        assert!(Arc::ptr_eq(&slot, &dec.s.as_ref().unwrap().slot));
     }
 
     #[test]

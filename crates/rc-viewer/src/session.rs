@@ -1168,6 +1168,7 @@ const FRAME_QUEUE_CAP: usize = 48;
 
 struct FrameQueueState {
     frames: VecDeque<Delivered>,
+    allow_hevc: bool,
     closed: bool,
 }
 
@@ -1184,6 +1185,7 @@ impl FrameQueue {
         Self {
             inner: Mutex::new(FrameQueueState {
                 frames: VecDeque::with_capacity(FRAME_QUEUE_CAP),
+                allow_hevc: true,
                 closed: false,
             }),
             cvar: std::sync::Condvar::new(),
@@ -1213,6 +1215,8 @@ impl FrameQueue {
         let mut g = self.inner.lock().unwrap();
         loop {
             if let Some(f) = g.frames.pop_front() {
+                // The receiver may have queued an old frame before processing SetCodec.
+                if f.header.hevc && !g.allow_hevc { continue; }
                 return Some(f);
             }
             if g.closed {
@@ -1222,8 +1226,10 @@ impl FrameQueue {
         }
     }
 
-    fn clear(&self) {
-        self.inner.lock().unwrap().frames.clear();
+    fn clear(&self, allow_hevc: bool) {
+        let mut g = self.inner.lock().unwrap();
+        g.allow_hevc = allow_hevc;
+        g.frames.clear();
     }
 
     fn close(&self) {
@@ -1773,6 +1779,7 @@ async fn run_session(
             LoopEvent::Clipboard(None) => break,
             LoopEvent::SwitchRoute(None) => break,
             LoopEvent::CodecFallback => {
+                frame_q.clear(false);
                 let _ = tasks.rx_ev_tx.send(RxEvent::SetCodec { hevc: false, yuv444: false });
                 cb.on_notice(token, tr("正在切换至 H.264…", "Switching to H.264…"));
             }
@@ -2193,7 +2200,7 @@ async fn run_session(
         if let Err(err) = (&mut tasks.uni_tasks).await && !err.is_cancelled() {
             tracing::error!(%err, "old uni-stream receiver failed during takeover");
         }
-        frame_q.clear();
+        frame_q.clear(*peer.can_hevc.borrow());
         reset_takeover_ui(cb.as_ref(), token, &mut hint);
         conn = new_conn;
         *conn_slot.lock().unwrap() = Some(conn.clone());
@@ -2723,7 +2730,7 @@ mod tests {
     }
 
     #[test]
-    fn takeover_clears_old_frames_without_closing_the_queue() {
+    fn takeover_and_codec_fallback_discard_old_frames_without_closing_the_queue() {
         let queue = FrameQueue::new();
         let frame = |frame, key| Delivered {
             epoch: 0,
@@ -2736,10 +2743,24 @@ mod tests {
         };
         assert!(matches!(queue.push(frame(9, true)), FramePush::Queued));
         assert!(matches!(queue.push(frame(10, false)), FramePush::Queued));
-        queue.clear();
+        queue.clear(true);
         assert!(queue.inner.lock().unwrap().frames.is_empty());
         assert!(matches!(queue.push(frame(0, true)), FramePush::Queued));
         assert_eq!(queue.pop().unwrap().frame, 0);
+
+        let hevc = |id| {
+            let mut f = frame(id, false);
+            f.header.hevc = true;
+            f
+        };
+        assert!(matches!(queue.push(hevc(1)), FramePush::Queued));
+        queue.clear(false);
+        assert!(queue.inner.lock().unwrap().frames.is_empty());
+        // Race a late producer between clear() and video_rx handling the event.
+        assert!(matches!(queue.push(hevc(2)), FramePush::Queued));
+        assert!(matches!(queue.push(frame(3, false)), FramePush::Queued));
+        let delivered = queue.pop().unwrap();
+        assert_eq!((delivered.frame, delivered.header.hevc), (3, false));
     }
 
     #[test]

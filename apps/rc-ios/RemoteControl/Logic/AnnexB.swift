@@ -47,44 +47,29 @@ enum AnnexB {
         hevc ? (type >= 32 && type <= 34) : (type == 7 || type == 8)
     }
 
-    /// Access unit delimiters carry nothing the decoder needs.
-    static func isDelimiter(_ type: UInt8, hevc: Bool) -> Bool {
-        hevc ? type == 35 : type == 9
+    /// Ranges stay relative to the start of the access unit, including for Data slices.
+    struct AccessUnit {
+        var sets: [UInt8: [Data]] = [:]
+        var samples: [Range<Int>] = []
     }
 
-    struct Split {
-        /// Parameter sets in stream order (H.264: SPS, PPS; HEVC: VPS, SPS, PPS).
-        var parameterSets: [Data] = []
-        /// The remaining NAL units, each with a 4-byte length prefix.
-        var sample = Data()
-    }
-
-    static func split(_ data: Data, hevc: Bool) -> Split {
-        var s = Split()
+    static func accessUnit(_ data: Data, hevc: Bool) -> AccessUnit? {
+        var unit = AccessUnit()
         let base = data.startIndex
-        for r in nalRanges(data) {
-            let first = data[base + r.lowerBound]
-            let type = nalType(first, hevc: hevc)
-            let nal = data.subdata(in: (base + r.lowerBound)..<(base + r.upperBound))
+        for range in nalRanges(data) {
+            let first = base + range.lowerBound
+            guard data[first] & 0x80 == 0,
+                  !hevc || (range.count >= 2 && data[first + 1] & 7 != 0) else { return nil }
+            let type = nalType(data[first], hevc: hevc)
             if isParameterSet(type, hevc: hevc) {
-                s.parameterSets.append(nal)
-            } else if !isDelimiter(type, hevc: hevc) {
-                var len = UInt32(nal.count).bigEndian
-                withUnsafeBytes(of: &len) { s.sample.append(contentsOf: $0) }
-                s.sample.append(nal)
+                let nal = data.subdata(in: first..<(base + range.upperBound))
+                var list = unit.sets[type] ?? []
+                if !list.contains(nal) { list.append(nal) }
+                unit.sets[type] = list
+            } else if !(hevc ? (type == 35 || type == 38) : (type == 9 || type == 12)) {
+                unit.samples.append(range)
             }
         }
-        return s
-    }
-
-    /// Orders parameter sets the way VideoToolbox expects and keeps the newest of each kind.
-    static func orderedParameterSets(_ sets: [Data], hevc: Bool) -> [Data]? {
-        var byType: [UInt8: Data] = [:]
-        for d in sets where !d.isEmpty {
-            byType[nalType(d[d.startIndex], hevc: hevc)] = d
-        }
-        let order: [UInt8] = hevc ? [32, 33, 34] : [7, 8]
-        let out = order.compactMap { byType[$0] }
-        return out.count == order.count ? out : nil
+        return unit
     }
 }

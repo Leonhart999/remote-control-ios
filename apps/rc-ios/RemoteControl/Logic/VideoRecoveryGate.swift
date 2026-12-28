@@ -1,53 +1,88 @@
-/// Decoder-side recovery state. A keyframe can be accepted by the decoder queue before
-/// it reaches the display queue; a display-side drop from an older chain must not undo it.
-struct VideoRecoveryGate {
-    private(set) var keyEpoch: UInt64 = 0
-    private(set) var waitingForKeyframe = true
-    private var requestedKeyframe = false
-    private(set) var awaitingStreamInfo: Bool
-    static let failuresBeforeNotice = 3
-    var formatFailures = 0
+import Foundation
 
-    init(awaitingStreamInfo: Bool = false) {
+enum RendererRecovery: Equatable { case flush, replace, fallback }
+
+/// Only decodeQueue mutates this value. A format is committed with its parameter sets,
+/// never reused across codecs or after CoreMedia rejects a changed description.
+struct VideoSessionState<Format> {
+    var codec: Bool?
+    var allowHevc = true
+    var awaitingStreamInfo = false
+    private(set) var waitingForKeyframe = true
+    private var requested = false
+    private(set) var format: Format?
+    private var sets: [UInt8: [Data]] = [:]
+    private(set) var formatFailures = 0
+    var decodeFailures = 0
+    private(set) var hasPicture = false
+    private(set) var enqueued = false
+
+    init(codec: Bool? = nil, allowHevc: Bool = true, awaitingStreamInfo: Bool = false) {
+        self.codec = codec
+        self.allowHevc = allowHevc
         self.awaitingStreamInfo = awaitingStreamInfo
     }
 
-    mutating func noteFormatFailure() -> Bool {
-        formatFailures += 1
-        return formatFailures == Self.failuresBeforeNotice
+    mutating func loseFrame(key: Bool = false) -> Bool {
+        waitingForKeyframe = true
+        if key { requested = false }
+        guard !awaitingStreamInfo, !requested else { return false }
+        requested = true
+        return true
     }
 
-    static func shouldReplaceLayer(terminal: Bool, firstFrameReported: Bool, failures: Int) -> Bool {
-        terminal || (!firstFrameReported && failures >= 2)
-    }
-
-    mutating func receiveKeyframe() {
-        keyEpoch &+= 1
-        waitingForKeyframe = false
-        requestedKeyframe = false
+    mutating func backpressure(key: Bool) -> (flush: Bool, request: Bool) {
+        let flush = hasPicture && !waitingForKeyframe
+        return (flush, loseFrame(key: key))
     }
 
     mutating func noteStreamInfo() -> Bool {
         awaitingStreamInfo = false
-        return requestIfWaiting()
+        return waitingForKeyframe && loseFrame()
     }
 
-    /// Consecutive delta drops share a report, but every rejected IDR consumes a recovery opportunity.
-    static func shouldReportQueueDrop(key: Bool, afterDrop: Bool) -> Bool {
-        key || !afterDrop
+    func accepts(hevc: Bool) -> Bool { !awaitingStreamInfo && (!hevc || allowHevc) }
+
+    mutating func rendererRecovery(terminal: Bool) -> RendererRecovery {
+        if !terminal && hasPicture { return .flush }
+        if terminal { decodeFailures += 1 }
+        return codec == true && decodeFailures == 3 ? .fallback : .replace
     }
 
-    mutating func loseFrame(after epoch: UInt64? = nil, droppedKeyframe: Bool = false) -> Bool {
-        guard !awaitingStreamInfo, epoch == nil || epoch == keyEpoch else { return false }
-        waitingForKeyframe = true
-        if droppedKeyframe { requestedKeyframe = false }
-        return requestIfWaiting()
+    func resumed() -> Self {
+        var next = Self(codec: codec, allowHevc: allowHevc)
+        next.format = format
+        next.sets = sets
+        return next
     }
 
-    private mutating func requestIfWaiting() -> Bool {
-        guard waitingForKeyframe, !requestedKeyframe else { return false }
-        requestedKeyframe = true
-        return true
+    mutating func didEnqueue() {
+        waitingForKeyframe = false
+        requested = false
+        enqueued = true
+    }
+
+    mutating func didDisplay() {
+        hasPicture = true
+        decodeFailures = 0
+    }
+
+    mutating func updateFormat(_ incoming: [UInt8: [Data]], hevc: Bool,
+                               make: ([Data], Bool) -> Format?) -> Bool {
+        if format != nil && incoming.allSatisfy({ type, nals in
+            let current = sets[type] ?? []
+            return nals.allSatisfy { current.contains($0) }
+        }) { return true }
+        for (type, nals) in incoming where !nals.isEmpty {
+            sets[type] = nals
+        }
+        let types: [UInt8] = hevc ? [32, 33, 34] : [7, 8]
+        let hasAll = types.allSatisfy { !(sets[$0] ?? []).isEmpty }
+        let ordered = hasAll ? types.flatMap { sets[$0] ?? [] } : []
+        format = hasAll ? make(ordered, hevc) : nil
+        if format != nil { formatFailures = 0; return true }
+        formatFailures += 1
+        return false
     }
 }
 

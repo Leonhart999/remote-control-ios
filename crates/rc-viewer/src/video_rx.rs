@@ -223,8 +223,7 @@ pub async fn run(
                     }
                     RxEvent::NeedKey => rx.ro.request_key_if_needed(now),
                     RxEvent::RestartEpoch(target) => rx.ro.restart_epoch(target.unwrap_or(rx.ro.epoch()), now),
-                    RxEvent::SetCodec { hevc, yuv444 } => rx.ro.restart_epoch(rx.ro.epoch(), now)
-                        .map(|_| Msg::SetCodec { hevc, yuv444, epoch: rx.ro.epoch() }),
+                    RxEvent::SetCodec { hevc, yuv444 } => Some(rx.ro.set_codec(hevc, yuv444, now)),
                 };
                 if let Some(msg) = request {
                     rx.clear_meta();

@@ -124,8 +124,6 @@ struct MfEncoder {
     _mgr: IMFDXGIDeviceManager,
     credits: u32,
     ready: std::collections::VecDeque<Encoded>,
-    seq_header: Vec<u8>,
-    format: Codec,
     fps: u32,
     vbv_frames: f64,
     is_intel: bool,
@@ -143,7 +141,6 @@ struct MfEncoder {
 struct SwMfEncoder {
     mft: IMFTransform,
     codec: Option<ICodecAPI>,
-    seq_header: Vec<u8>,
     provides_samples: bool,
     out_buf_size: u32,
     width: u32,
@@ -161,7 +158,7 @@ enum Backend {
 
 pub struct Encoder {
     backend: Backend,
-    pub name: String,
+    normalizer: BitstreamNormalizer,    pub name: String,
     pub format: Codec,
     /// Takes AYUV and encodes 4:4:4 (see `EncOptions::yuv444`).
     pub yuv444: bool,
@@ -319,6 +316,7 @@ impl Encoder {
                     let yuv444 = opts.yuv444 && qsv.yuv444();
                     return Ok(Encoder {
                         backend: Backend::Qsv(Box::new(qsv)),
+                        normalizer: BitstreamNormalizer::new(format, &[]),
                         name,
                         format,
                         yuv444,
@@ -429,7 +427,7 @@ impl Encoder {
 
             mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
             mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
-            let seq_header = sequence_header(&mft, opts.codec);
+            let normalizer = mft_normalizer(&mft, opts.codec);
             let ev = CreateEventW(None, false, false, PCWSTR::null()).context("CreateEventW")?;
             let event_slot = Arc::new(EventSlot { ev: EventHandle(ev), result: Mutex::new(None) });
             let event_cb: IMFAsyncCallback = EventCallback { slot: event_slot.clone() }.into();
@@ -443,8 +441,6 @@ impl Encoder {
                 _mgr: mgr,
                 credits: 0,
                 ready: Default::default(),
-                seq_header,
-                format: opts.codec,
                 fps,
                 vbv_frames,
                 is_intel: name.contains("Intel"),
@@ -455,6 +451,7 @@ impl Encoder {
             };
             Ok(Encoder {
                 backend: Backend::Mf(mf_enc),
+                normalizer,
                 name,
                 format: opts.codec,
                 yuv444,
@@ -520,13 +517,13 @@ impl Encoder {
                 & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32 | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0 as u32))
                 != 0;
             let out_buf_size = info.cbSize.max(512 * 1024);
-            let seq_header = sequence_header(&mft, Codec::H264);
+            let normalizer = mft_normalizer(&mft, Codec::H264);
 
             Ok(Encoder {
+                normalizer,
                 backend: Backend::SwMf(SwMfEncoder {
                     mft,
                     codec,
-                    seq_header,
                     provides_samples,
                     out_buf_size,
                     width,
@@ -635,7 +632,7 @@ impl Encoder {
     /// (async Media Foundation MFTs) without submitting a new input frame.
     pub fn poll_output(&mut self, timeout: Duration) -> Result<Option<Encoded>> {
         let output = match &mut self.backend {
-            Backend::Mf(m) => m.poll_output(timeout, &mut self.rekeys_on_rate_change)?,
+            Backend::Mf(m) => m.poll_output(timeout, &mut self.normalizer, &mut self.rekeys_on_rate_change)?,
             Backend::Qsv(_) | Backend::SwMf(_) => None,
         };
         self.check_output(output)
@@ -645,8 +642,8 @@ impl Encoder {
     /// `None` means the encoder has not produced it yet; it comes with a later call.
     pub fn encode(&mut self, nv12: &ID3D11Texture2D, timeout: Duration) -> Result<Option<Encoded>> {
         let output = match &mut self.backend {
-            Backend::Qsv(q) => q.encode(nv12, timeout, &mut self.rekeys_on_rate_change)?,
-            Backend::Mf(m) => m.encode(nv12, timeout, &mut self.rekeys_on_rate_change)?,
+            Backend::Qsv(q) => q.encode(nv12, timeout, &mut self.normalizer, &mut self.rekeys_on_rate_change)?,
+            Backend::Mf(m) => m.encode(nv12, timeout, &mut self.normalizer, &mut self.rekeys_on_rate_change)?,
             Backend::SwMf(_) => bail!("software H.264 encoder requires CPU NV12 bytes via encode_nv12"),
         };
         self.check_output(output)
@@ -676,14 +673,14 @@ impl Encoder {
     /// using the synchronous software H.264 encoder backend.
     pub fn encode_nv12(&mut self, nv12_packed: &[u8]) -> Result<Option<Encoded>> {
         match &mut self.backend {
-            Backend::SwMf(s) => s.encode(nv12_packed),
+            Backend::SwMf(s) => s.encode(nv12_packed, &mut self.normalizer),
             _ => bail!("encode_nv12 is only supported on the software H.264 backend"),
         }
     }
 
     pub(crate) fn encode_nv12_sample(&mut self, sample: IMFSample) -> Result<Option<Encoded>> {
         match &mut self.backend {
-            Backend::SwMf(s) => s.submit(sample),
+            Backend::SwMf(s) => s.submit(sample, &mut self.normalizer),
             _ => bail!("CPU NV12 input requires the software H.264 backend"),
         }
     }
@@ -703,13 +700,13 @@ impl MfEncoder {
         !self.inputs.is_empty() || !self.ready.is_empty()
     }
 
-    fn poll_output(&mut self, timeout: Duration, rekeys_on_rate_change: &mut bool) -> Result<Option<Encoded>> {
+    fn poll_output(&mut self, timeout: Duration, norm: &mut BitstreamNormalizer, rekeys_on_rate_change: &mut bool) -> Result<Option<Encoded>> {
         if let Some(frame) = self.ready.pop_front() {
             return Ok(Some(frame));
         }
         let deadline = Instant::now() + timeout;
         while self.ready.is_empty() {
-            if !self.pump(Some(deadline), rekeys_on_rate_change)? {
+            if !self.pump(Some(deadline), norm, rekeys_on_rate_change)? {
                 break;
             }
         }
@@ -720,11 +717,12 @@ impl MfEncoder {
         &mut self,
         nv12: &ID3D11Texture2D,
         timeout: Duration,
+        norm: &mut BitstreamNormalizer,
         rekeys_on_rate_change: &mut bool,
     ) -> Result<Option<Encoded>> {
         let deadline = Instant::now() + timeout;
         while self.credits == 0 {
-            if !self.pump(Some(deadline), rekeys_on_rate_change)? {
+            if !self.pump(Some(deadline), norm, rekeys_on_rate_change)? {
                 return Ok(self.ready.pop_front());
             }
         }
@@ -740,7 +738,7 @@ impl MfEncoder {
                 Err(e) if e.code() == MF_E_NOTACCEPTING => {
                     self.credits = 0;
                     while self.credits == 0 {
-                        if !self.pump(Some(deadline), rekeys_on_rate_change)? {
+                        if !self.pump(Some(deadline), norm, rekeys_on_rate_change)? {
                             return Ok(self.ready.pop_front());
                         }
                     }
@@ -756,7 +754,7 @@ impl MfEncoder {
         self.credits -= 1;
         self.inputs.push_back((asked, std::mem::take(&mut self.rate_changed)));
         while self.ready.is_empty() {
-            if !self.pump(Some(deadline), rekeys_on_rate_change)? {
+            if !self.pump(Some(deadline), norm, rekeys_on_rate_change)? {
                 break;
             }
         }
@@ -765,10 +763,10 @@ impl MfEncoder {
 
     /// Handles one event. With a deadline, waits for it via `BeginGetEvent`;
     /// returns false when the deadline passed without an event.
-    fn pump(&mut self, deadline: Option<Instant>, rekeys_on_rate_change: &mut bool) -> Result<bool> {
+    fn pump(&mut self, deadline: Option<Instant>, norm: &mut BitstreamNormalizer, rekeys_on_rate_change: &mut bool) -> Result<bool> {
         if !self.event_pending {
             match unsafe { self.events.GetEvent(MF_EVENT_FLAG_NO_WAIT) } {
-                Ok(ev) => return self.handle_event(&ev, rekeys_on_rate_change),
+                Ok(ev) => return self.handle_event(&ev, norm, rekeys_on_rate_change),
                 Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => {
                     if deadline.is_none_or(|d| Instant::now() >= d) {
                         return Ok(false);
@@ -802,15 +800,15 @@ impl MfEncoder {
         let res = self.event_slot.result.lock().unwrap().take().context("encoder callback signaled without result")?;
         self.event_pending = false;
         let ev = unsafe { self.events.EndGetEvent(&res) }.context("EndGetEvent")?;
-        self.handle_event(&ev, rekeys_on_rate_change)
+        self.handle_event(&ev, norm, rekeys_on_rate_change)
     }
 
-    fn handle_event(&mut self, ev: &IMFMediaEvent, rekeys_on_rate_change: &mut bool) -> Result<bool> {
+    fn handle_event(&mut self, ev: &IMFMediaEvent, norm: &mut BitstreamNormalizer, rekeys_on_rate_change: &mut bool) -> Result<bool> {
         let t = unsafe { ev.GetType()? };
         if t == METransformNeedInput.0 as u32 {
             self.credits += 1;
         } else if t == METransformHaveOutput.0 as u32 {
-            self.pull(rekeys_on_rate_change)?;
+            self.pull(norm, rekeys_on_rate_change)?;
         } else if t == MEError.0 as u32 {
             // Intel sends this, with a status that says success, after a
             // bitrate change it cannot take. The frame in flight never
@@ -822,7 +820,7 @@ impl MfEncoder {
         Ok(true)
     }
 
-    fn pull(&mut self, rekeys_on_rate_change: &mut bool) -> Result<()> {
+    fn pull(&mut self, norm: &mut BitstreamNormalizer, rekeys_on_rate_change: &mut bool) -> Result<()> {
         unsafe {
             let mut buf = [MFT_OUTPUT_DATA_BUFFER { dwStreamID: 0, ..Default::default() }];
             let mut status = 0u32;
@@ -834,47 +832,37 @@ impl MfEncoder {
                 Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
                     let t = self.mft.GetOutputAvailableType(0, 0)?;
                     self.mft.SetOutputType(0, &t, 0)?;
-                    self.seq_header = sequence_header(&self.mft, self.format);
+                    *norm = mft_normalizer(&self.mft, norm.codec);
                     return Ok(());
                 }
                 Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(()),
                 Err(e) => return Err(e).context("ProcessOutput"),
             }
             let sample = sample.context("encoder gave no sample")?;
-            let mut data = mf::bytes_from_sample(&sample)?;
-            let key = sample.GetUINT32(&MFSampleExtension_CleanPoint).unwrap_or(0) != 0 || mf::has_idr(&data, self.format);
             let qp = sample.GetUINT64(&MFSampleExtension_VideoEncodeQP).ok().map(|q| (q & 0xffff) as u32);
+            let frame = norm.frame(mf::bytes_from_sample(&sample)?, qp);
             let (asked, after_change) = self.inputs.pop_front().unwrap_or_default();
-            if key && !asked && after_change && !*rekeys_on_rate_change {
+            if frame.key && !asked && after_change && !*rekeys_on_rate_change {
                 *rekeys_on_rate_change = true;
                 crate::log!("encoder starts a key frame on every bitrate change; changing the bitrate rarely from now on");
             }
-            // CBR encoders may pad frames with trailing zero bytes or filler data
-            // NAL units (H.264 type 12 / HEVC type 38); decoders ignore both.
-            let trailing_zeros = data.iter().rev().take_while(|&&b| b == 0).count();
-            data.truncate(data.len() - trailing_zeros);
-            let filler = mf::strip_filler_nalus(&mut data, self.format);
-            let padding = trailing_zeros + filler;
-            if key {
-                self.key_next.on_key(sample.GetSampleTime().ok());
-                complete_keyframe(&mut data, self.format, &mut self.seq_header);
-            }
-            self.ready.push_back(Encoded { data, key, qp, padding });
+            if frame.key { self.key_next.on_key(sample.GetSampleTime().ok()); }
+            self.ready.push_back(frame);
             Ok(())
         }
     }
 }
 
 impl SwMfEncoder {
-    fn encode(&mut self, nv12_packed: &[u8]) -> Result<Option<Encoded>> {
+    fn encode(&mut self, nv12_packed: &[u8], norm: &mut BitstreamNormalizer) -> Result<Option<Encoded>> {
         let expected = (self.width as usize) * (self.height as usize) * 3 / 2;
         if nv12_packed.len() < expected {
             bail!("NV12 buffer too small: got {}, need {expected}", nv12_packed.len());
         }
-        self.submit(mf::sample_from_bytes(&nv12_packed[..expected], 0)?)
+        self.submit(mf::sample_from_bytes(&nv12_packed[..expected], 0)?, norm)
     }
 
-    fn submit(&mut self, sample: IMFSample) -> Result<Option<Encoded>> {
+    fn submit(&mut self, sample: IMFSample, norm: &mut BitstreamNormalizer) -> Result<Option<Encoded>> {
         let dur = 10_000_000 / self.fps as i64;
         unsafe {
             sample.SetSampleTime(self.index * dur)?;
@@ -885,7 +873,7 @@ impl SwMfEncoder {
         let first = match unsafe { self.mft.ProcessInput(0, &sample, 0) } {
             Ok(()) => None,
             Err(e) if e.code() == MF_E_NOTACCEPTING => {
-                let first = self.pull()?;
+                let first = self.pull(norm)?;
                 unsafe { self.mft.ProcessInput(0, &sample, 0) }.context("ProcessInput (software H.264)")?;
                 first
             }
@@ -896,10 +884,10 @@ impl SwMfEncoder {
         }
         self.index += 1;
         if first.is_some() { return Ok(first); }
-        self.pull()
+        self.pull(norm)
     }
 
-    fn pull(&mut self) -> Result<Option<Encoded>> {
+    fn pull(&mut self, norm: &mut BitstreamNormalizer) -> Result<Option<Encoded>> {
         loop {
             unsafe {
                 let alloc_sample = if self.provides_samples {
@@ -922,23 +910,14 @@ impl SwMfEncoder {
                 match r {
                     Ok(()) => {
                         let sample = sample.context("software H.264 encoder gave no sample")?;
-                        let mut data = mf::bytes_from_sample(&sample)?;
-                        let trailing_zeros = data.iter().rev().take_while(|&&b| b == 0).count();
-                        data.truncate(data.len() - trailing_zeros);
-                        let filler = mf::strip_filler_nalus(&mut data, Codec::H264);
-                        let padding = trailing_zeros + filler;
-                        let key = sample.GetUINT32(&MFSampleExtension_CleanPoint).unwrap_or(0) != 0
-                            || mf::has_idr(&data, Codec::H264);
-                        if key {
-                            self.key_next.on_key(sample.GetSampleTime().ok());
-                            complete_keyframe(&mut data, Codec::H264, &mut self.seq_header);
-                        }
-                        return Ok(Some(Encoded { data, key, qp: None, padding }));
+                        let frame = norm.frame(mf::bytes_from_sample(&sample)?, None);
+                        if frame.key { self.key_next.on_key(sample.GetSampleTime().ok()); }
+                        return Ok(Some(frame));
                     }
                     Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
                         let t = self.mft.GetOutputAvailableType(0, 0)?;
                         self.mft.SetOutputType(0, &t, 0)?;
-                        self.seq_header = sequence_header(&self.mft, Codec::H264);
+                        *norm = mft_normalizer(&self.mft, Codec::H264);
                         let info = self.mft.GetOutputStreamInfo(0)?;
                         self.out_buf_size = self.out_buf_size.max(info.cbSize);
                         continue;
@@ -980,71 +959,86 @@ fn vbv_bits(bitrate: u32, fps: u32, frames: f64, intel_default: bool) -> u32 {
     (bitrate as f64 / fps.max(1) as f64 * frames).max(min) as u32
 }
 
-/// Prefer a complete inline set. With a partial inline set, preserve the inline
-/// parameter sets and fill only the missing types from `cached` in canonical order,
-/// so a newer inline PPS/SPS update is never overwritten by an older cached one.
-fn complete_keyframe(data: &mut Vec<u8>, codec: Codec, cached: &mut Vec<u8>) {
-    let header = mf::stream_header(data, codec);
-    if !header.is_empty() {
-        *cached = header;
-        return;
-    }
-    if cached.is_empty() {
-        return;
-    }
-    let required: &[u8] = match codec {
-        Codec::H264 => &[7, 8],
-        Codec::Hevc => &[32, 33, 34],
-    };
-    let min_len = match codec {
-        Codec::H264 => 2,
-        Codec::Hevc => 3,
-    };
-    let mut merged = Vec::with_capacity(cached.len());
-    for &req in required {
-        let inline_unit = mf::nal_units(data)
-            .filter(|u| u.len() >= min_len && codec.nal_type(u[0]) == req)
-            .last();
-        let chosen = inline_unit.or_else(|| {
-            mf::nal_units(cached)
-                .filter(|u| u.len() >= min_len && codec.nal_type(u[0]) == req)
-                .last()
-        });
-        let Some(unit) = chosen else { return };
-        merged.extend_from_slice(&[0, 0, 0, 1]);
-        merged.extend_from_slice(unit);
-    }
-    let aud = if codec == Codec::H264 { 9 } else { 35 };
-    let mut out = Vec::with_capacity(data.len() + merged.len());
-    let mut inserted = false;
-    for unit in mf::nal_units(data) {
-        let Some(&first) = unit.first() else { continue };
-        let t = codec.nal_type(first);
-        if codec.is_stream_header(t) { continue; }
-        if !inserted && t != aud {
-            out.extend_from_slice(&merged);
-            inserted = true;
+// Parameter sets belong to one output configuration, never to a device or codec globally.
+pub(crate) struct BitstreamNormalizer {
+    codec: Codec,
+    sets: [Vec<u8>; 3],
+}
+
+impl BitstreamNormalizer {
+    fn new(codec: Codec, header: &[u8]) -> Self {
+        let mut norm = Self { codec, sets: Default::default() };
+        for nal in mf::nal_units(header).filter(|n| !n.is_empty()) {
+            let t = codec.nal_type(nal[0]);
+            if codec.is_stream_header(t) { norm.learn(t, nal); }
         }
-        out.extend_from_slice(&[0, 0, 0, 1]);
-        out.extend_from_slice(unit);
+        norm
     }
-    if inserted {
-        *cached = merged;
-        *data = out;
+
+    fn learn(&mut self, t: u8, nal: &[u8]) -> bool {
+        let hevc = self.codec == Codec::Hevc;
+        let slot = &mut self.sets[usize::from(t - if hevc { 32 } else { 7 })];
+        if nal.len() < if hevc { 3 } else { 2 } || nal[0] & 0x80 != 0 || (hevc && nal[1] & 7 == 0) || slot.as_slice() == nal {
+            return false;
+        }
+        slot.clear();
+        slot.extend_from_slice(nal);
+        true
+    }
+
+    pub(crate) fn frame(&mut self, mut data: Vec<u8>, qp: Option<u32>) -> Encoded {
+        let original_len = data.len();
+        while data.last() == Some(&0) { data.pop(); }
+        let codec = self.codec;
+        mf::strip_filler_nalus(&mut data, codec);
+        let padding = original_len - data.len();
+        let key = mf::has_idr(&data, codec);
+        let (base, count, aud) = if codec == Codec::Hevc { (32, 3, 35) } else { (7, 2, 9) };
+        let mut nsets = 0;
+        let mut canonical = true;
+        let mut body = false;
+        let mut changed = false;
+        for nal in mf::nal_units(&data).filter(|n| !n.is_empty()) {
+            let t = codec.nal_type(nal[0]);
+            if codec.is_stream_header(t) {
+                changed |= self.learn(t, nal);
+                let slot = usize::from(t - base);
+                canonical &= !body && slot == nsets && self.sets[slot] == nal;
+                nsets += 1;
+            } else if t != aud {
+                body = true;
+            }
+        }
+        let sets = &self.sets[..count];
+        let complete = key && sets.iter().all(|s| !s.is_empty()) && !(canonical && nsets == count);
+        // Omit identical RepeatPPS on inter pictures, but deliver real midstream changes.
+        if complete || (!key && body && nsets != 0 && !changed) {
+            let mut out = Vec::with_capacity(data.len() + if complete { sets.iter().map(|s| 4 + s.len()).sum() } else { 0 });
+            let mut insert = complete;
+            for nal in mf::nal_units(&data).filter(|n| !n.is_empty()) {
+                let t = codec.nal_type(nal[0]);
+                if codec.is_stream_header(t) { continue; }
+                if insert && t != aud {
+                    for set in sets { out.extend_from_slice(&[0, 0, 0, 1]); out.extend_from_slice(set); }
+                    insert = false;
+                }
+                out.extend_from_slice(&[0, 0, 0, 1]);
+                out.extend_from_slice(nal);
+            }
+            data = out;
+        }
+        Encoded { data, key, qp, padding }
     }
 }
 
-/// Only cache complete sets from the current output type, including after a stream change.
-fn sequence_header(mft: &IMFTransform, codec: Codec) -> Vec<u8> {
-    unsafe {
-        let Ok(t) = mft.GetOutputCurrentType(0) else { return Vec::new() };
-        let Ok(n) = t.GetBlobSize(&MF_MT_MPEG_SEQUENCE_HEADER) else { return Vec::new() };
-        let mut v = vec![0u8; n as usize];
-        if t.GetBlob(&MF_MT_MPEG_SEQUENCE_HEADER, &mut v, None).is_err() {
-            return Vec::new();
-        }
-        mf::stream_header(&v, codec)
-    }
+fn mft_normalizer(mft: &IMFTransform, codec: Codec) -> BitstreamNormalizer {
+    let header = unsafe { (|| -> windows_core::Result<Vec<u8>> {
+        let t = mft.GetOutputCurrentType(0)?;
+        let mut v = vec![0; t.GetBlobSize(&MF_MT_MPEG_SEQUENCE_HEADER)? as usize];
+        t.GetBlob(&MF_MT_MPEG_SEQUENCE_HEADER, &mut v, None)?;
+        Ok(v)
+    })() };
+    BitstreamNormalizer::new(codec, &header.unwrap_or_default())
 }
 
 #[cfg(test)]
@@ -1088,33 +1082,92 @@ mod tests {
 
     #[test]
     fn keyframes_learn_inline_sets_and_replace_partial_headers_after_aud() {
-        use super::{Codec, complete_keyframe, mf};
+        use super::{BitstreamNormalizer, Codec};
         for (codec, first, aud, sei, idr) in [
             (Codec::H264, vec![0x67, 0x68], 9, 6, 0x65),
             (Codec::Hevc, vec![64, 66, 68], 70, 78, 38),
         ] {
-            let mut cache = Vec::new();
+            let mut norm = BitstreamNormalizer::new(codec, &[]);
             let mut frame = vec![0, 0, 1, idr, 1, 2];
-            complete_keyframe(&mut frame, codec, &mut cache);
-            assert!(cache.is_empty());
+            frame = norm.frame(frame, None).data;
+            assert!(norm.sets.iter().all(Vec::is_empty));
             assert_eq!(frame, [0, 0, 1, idr, 1, 2]);
             for generation in [3, 4] {
                 let header: Vec<_> = first.iter().flat_map(|&h| [0, 0, 0, 1, h, 1, generation]).collect();
                 let full = [header.as_slice(), &[0, 0, 1, idr, 1, 2]].concat();
                 frame = full.clone();
-                complete_keyframe(&mut frame, codec, &mut cache);
+                frame = norm.frame(frame, None).data;
                 assert_eq!(frame, full);
-                assert_eq!(cache, header);
+                assert_eq!(
+                    norm.frame(vec![0, 0, 1, idr, 1, 2], None).data,
+                    [header.as_slice(), &[0, 0, 0, 1, idr, 1, 2]].concat()
+                );
                 frame = vec![0, 0, 1, aud, 1, 9, 0, 0, 1, first[0], 1, 8, 0, 0, 1, sei, 1, 7, 0, 0, 1, idr, 1, 6];
-                complete_keyframe(&mut frame, codec, &mut cache);
+                frame = norm.frame(frame, None).data;
                 let mut expected_header: Vec<u8> = vec![0, 0, 0, 1, first[0], 1, 8];
                 for &h in &first[1..] {
                     expected_header.extend_from_slice(&[0, 0, 0, 1, h, 1, generation]);
                 }
-                assert_eq!(mf::stream_header(&frame, codec), expected_header);
                 assert_eq!(frame, [&[0, 0, 0, 1, aud, 1, 9][..], &expected_header, &[0, 0, 0, 1, sei, 1, 7, 0, 0, 0, 1, idr, 1, 6]].concat());
             }
         }
+    }
+
+    #[test]
+    fn repeat_pps_changes_and_idr_completion() {
+        for (codec, sets, p, idr, filler) in [
+            (super::Codec::H264, &[0x67, 0x68][..], 0x41, 0x65, 12),
+            (super::Codec::Hevc, &[64, 66, 68][..], 2, 40, 76),
+        ] {
+            let n = |t, v| [0, 0, 0, 1, t, 1, v];
+            let header: Vec<_> = sets.iter().flat_map(|&t| n(t, 7)).collect();
+            let pps = *sets.last().unwrap();
+            let mut norm = super::BitstreamNormalizer::new(codec, &header);
+            let repeat = [n(pps, 7), n(p, 9), n(filler, 0x80)].concat();
+            let frame = norm.frame([&repeat[..], &[0, 0]].concat(), Some(18));
+            assert!(!frame.key);
+            assert_eq!((frame.data.as_slice(), frame.padding, frame.qp), (&n(p, 9)[..], 9, Some(18)));
+
+            let changed = [n(pps, 8), n(p, 9)].concat();
+            assert_eq!(norm.frame(changed.clone(), None).data, changed);
+            let frame = norm.frame(n(idr, 9).to_vec(), None);
+            let mut updated = header.clone();
+            *updated.last_mut().unwrap() = 8;
+            assert!(frame.key);
+            assert_eq!(frame.data, [updated.as_slice(), &n(idr, 9)].concat());
+            // A new configuration cannot inherit the old SPS/PPS.
+            let mut fresh = super::BitstreamNormalizer::new(codec, &n(pps, 8));
+            assert_eq!(fresh.frame(n(idr, 9).to_vec(), None).data, n(idr, 9));
+        }
+    }
+
+    #[test]
+    fn non_idr_i_and_normal_p_keep_original_buffer() {
+        for (codec, data) in [
+            (super::Codec::H264, vec![0, 0, 1, 0x41, 0xb8]), // non-IDR I slice (slice_type=2)
+            (super::Codec::H264, vec![0, 0, 1, 0x41, 0xe0]), // P
+            (super::Codec::Hevc, vec![0, 0, 1, 42, 1, 0x80]), // CRA, not IDR
+            (super::Codec::Hevc, vec![0, 0, 1, 2, 1, 0x80]),
+        ] {
+            let expected = data.clone();
+            let (ptr, cap) = (data.as_ptr(), data.capacity());
+            let frame = super::BitstreamNormalizer::new(codec, &[]).frame(data, None);
+            assert!(!frame.key);
+            assert_eq!(frame.padding, 0);
+            assert_eq!((frame.data.as_ptr(), frame.data.capacity()), (ptr, cap));
+            assert_eq!(frame.data, expected);
+        }
+    }
+
+    #[test]
+    fn reordered_or_late_sets_move_before_slice_once() {
+        let mut n = super::BitstreamNormalizer::new(super::Codec::H264, &[]);
+        let data = vec![0,0,1,0x68,2, 0,0,1,0x65,7, 0,0,1,0x67,3, 0,0,1,0x68,4];
+        let frame = n.frame(data, None);
+        assert!(frame.key);
+        assert_eq!(frame.data, [0,0,0,1,0x67,3, 0,0,0,1,0x68,4, 0,0,0,1,0x65,7]);
+        let truncated = vec![0,0,1,0x68, 0,0,1,0x65,5];
+        assert_eq!(n.frame(truncated, None).data, [0,0,0,1,0x67,3, 0,0,0,1,0x68,4, 0,0,0,1,0x65,5]);
     }
 
     #[test]
