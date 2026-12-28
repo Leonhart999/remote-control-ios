@@ -410,6 +410,8 @@ internal fun FullscreenControlCenterPopover(
     onToggleEdgeAutoHide: (Boolean) -> Unit,
     capsuleSize: CapsuleSize = CapsuleSize.Medium,
     onCapsuleSizeChange: (CapsuleSize) -> Unit = {},
+    capsuleAvoidCutout: Boolean = false,
+    onCapsuleAvoidCutoutChange: (Boolean) -> Unit = {},
     onNativeMultiTouchChange: (Boolean) -> Unit,
     onSetScrollSpeedPct: (Int) -> Unit = {},
     onSetTrackpadSensitivityPct: (Int) -> Unit = {},
@@ -786,6 +788,7 @@ internal fun FullscreenControlCenterPopover(
                                 scrollSpeedPct = state.scrollSpeedPct,
                                 trackpadSensitivityPct = state.trackpadSensitivityPct,
                                 capsuleSize = capsuleSize,
+                                capsuleAvoidCutout = capsuleAvoidCutout,
                                 glassTranslucency = state.glassTranslucency,
                                 glassBlur = state.glassBlur,
                                 isDual = isDual,
@@ -793,6 +796,7 @@ internal fun FullscreenControlCenterPopover(
                                 onSetScrollSpeedPct = onSetScrollSpeedPct,
                                 onSetTrackpadSensitivityPct = onSetTrackpadSensitivityPct,
                                 onCapsuleSizeChange = onCapsuleSizeChange,
+                                onCapsuleAvoidCutoutChange = onCapsuleAvoidCutoutChange,
                                 onSetGlassTranslucency = onSetGlassTranslucency,
                                 onSetGlassBlur = onSetGlassBlur,
                                 onReset = onResetFeedbackPrefs,
@@ -2674,6 +2678,7 @@ private fun ControlCenterTouchFeedbackPage(
     scrollSpeedPct: Int,
     trackpadSensitivityPct: Int,
     capsuleSize: CapsuleSize,
+    capsuleAvoidCutout: Boolean,
     glassTranslucency: Int,
     glassBlur: Int,
     isDual: Boolean,
@@ -2681,6 +2686,7 @@ private fun ControlCenterTouchFeedbackPage(
     onSetScrollSpeedPct: (Int) -> Unit,
     onSetTrackpadSensitivityPct: (Int) -> Unit,
     onCapsuleSizeChange: (CapsuleSize) -> Unit,
+    onCapsuleAvoidCutoutChange: (Boolean) -> Unit,
     onSetGlassTranslucency: (Int, Boolean) -> Unit,
     onSetGlassBlur: (Int, Boolean) -> Unit,
     onReset: () -> Unit,
@@ -2696,6 +2702,7 @@ private fun ControlCenterTouchFeedbackPage(
         scrollSpeedPct != 100 ||
         trackpadSensitivityPct != 100 ||
         capsuleSize != CapsuleSize.Medium ||
+        capsuleAvoidCutout ||
         clampedTranslucency != DEFAULT_GLASS_TRANSLUCENCY ||
         clampedBlur != DEFAULT_GLASS_BLUR
     val resetAll = {
@@ -2703,6 +2710,7 @@ private fun ControlCenterTouchFeedbackPage(
         if (scrollSpeedPct != 100) onSetScrollSpeedPct(100)
         if (trackpadSensitivityPct != 100) onSetTrackpadSensitivityPct(100)
         onCapsuleSizeChange(CapsuleSize.Medium)
+        if (capsuleAvoidCutout) onCapsuleAvoidCutoutChange(false)
         onSetGlassTranslucency(DEFAULT_GLASS_TRANSLUCENCY, true)
         onSetGlassBlur(DEFAULT_GLASS_BLUR, true)
     }
@@ -2751,6 +2759,18 @@ private fun ControlCenterTouchFeedbackPage(
                         .height(28.dp),
                 )
             }
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(0.5.dp)
+                    .background(Color(0x17FFFFFF)),
+            )
+            P2ToggleRow(
+                title = if (zh) "避让横屏挖孔" else "Avoid Side Cutout",
+                subtitle = if (zh) "横屏贴边时停在摄像头挖孔带内侧" else "Keep docked capsule clear of side cutout",
+                checked = capsuleAvoidCutout,
+                onCheckedChange = onCapsuleAvoidCutoutChange,
+            )
             Box(
                 modifier = Modifier
                     .fillMaxWidth()

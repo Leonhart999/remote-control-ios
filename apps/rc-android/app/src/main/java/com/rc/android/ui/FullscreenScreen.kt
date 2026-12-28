@@ -137,6 +137,7 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.LocalViewConfiguration
 import androidx.compose.ui.platform.LocalWindowInfo
@@ -2208,16 +2209,31 @@ fun FullscreenScreen(
         val fallbackScreenH = with(density) { capCfg.screenHeightDp.dp.toPx() }
         val screenW = (if (rootSizePx.width > 0) rootSizePx.width.toFloat() else fallbackScreenW).coerceAtLeast(1f)
         val screenH = (if (rootSizePx.height > 0) rootSizePx.height.toFloat() else fallbackScreenH).coerceAtLeast(1f)
+        val layoutDirection = LocalLayoutDirection.current
+        val cutoutInsets = WindowInsets.displayCutout
         val edgePadPx = with(density) { 2.dp.toPx() }
+        var capsuleAvoidCutout by remember(context) {
+            mutableStateOf(CapsuleLayoutStore.isAvoidCutout(context))
+        }
         // Fullscreen hides system bars via applySystemBars; reading statusBars/navigationBars
         // here only picks up 1-2 transient frames when returning from non-immersive system
         // pickers (e.g. file chooser), causing the capsule and overlays to bounce vertically.
+        val leftSafePx = if (capsuleAvoidCutout) {
+            maxOf(cutoutInsets.getLeft(density, layoutDirection).toFloat(), edgePadPx)
+        } else {
+            edgePadPx
+        }
+        val rightSafePx = if (capsuleAvoidCutout) {
+            maxOf(cutoutInsets.getRight(density, layoutDirection).toFloat(), edgePadPx)
+        } else {
+            edgePadPx
+        }
         val topSafePx = maxOf(
-            WindowInsets.displayCutout.getTop(density).toFloat(),
+            cutoutInsets.getTop(density).toFloat(),
             with(density) { 3.dp.toPx() },
         )
         val bottomSafePx = maxOf(
-            WindowInsets.displayCutout.getBottom(density).toFloat(),
+            cutoutInsets.getBottom(density).toFloat(),
             with(density) { 4.dp.toPx() },
         )
         var edgeAutoHide by remember(context) {
@@ -2247,7 +2263,8 @@ fun FullscreenScreen(
                     state = state,
                     screenW = screenW,
                     screenH = screenH,
-                    edgePadPx = edgePadPx,
+                    leftSafePx = leftSafePx,
+                    rightSafePx = rightSafePx,
                     topSafePx = topSafePx,
                     bottomSafePx = bottomSafePx,
                     capsuleAlphaState = capsuleAlphaState,
@@ -2559,6 +2576,11 @@ fun FullscreenScreen(
                 onCapsuleSizeChange = { next ->
                     capsuleSize = next
                     CapsuleLayoutStore.saveCapsuleSize(context, next)
+                },
+                capsuleAvoidCutout = capsuleAvoidCutout,
+                onCapsuleAvoidCutoutChange = { next ->
+                    capsuleAvoidCutout = next
+                    CapsuleLayoutStore.setAvoidCutout(context, next)
                 },
                 morphOrder = morphOrder,
                 onMorphOrderChange = { next ->

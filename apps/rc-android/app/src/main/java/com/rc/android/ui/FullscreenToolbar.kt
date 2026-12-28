@@ -189,6 +189,7 @@ internal object CapsuleLayoutStore {
     private const val PREFS = "rc_fullscreen_capsule"
     private const val KEY_EDGE_AUTO_HIDE = "edge_auto_hide_v2"
     private const val KEY_CAPSULE_SIZE = "capsule_size_v1"
+    private const val KEY_AVOID_CUTOUT = "capsule_avoid_cutout_v1"
 
     fun isEdgeAutoHide(context: Context): Boolean =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -197,6 +198,15 @@ internal object CapsuleLayoutStore {
     fun setEdgeAutoHide(context: Context, enabled: Boolean) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .edit().putBoolean(KEY_EDGE_AUTO_HIDE, enabled).apply()
+    }
+
+    fun isAvoidCutout(context: Context): Boolean =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getBoolean(KEY_AVOID_CUTOUT, false)
+
+    fun setAvoidCutout(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit().putBoolean(KEY_AVOID_CUTOUT, enabled).apply()
     }
 
     fun loadCapsuleSize(context: Context): CapsuleSize =
@@ -270,7 +280,8 @@ internal fun FullscreenCapsuleOverlay(
     state: RcUiState,
     screenW: Float,
     screenH: Float,
-    edgePadPx: Float,
+    leftSafePx: Float,
+    rightSafePx: Float,
     topSafePx: Float,
     bottomSafePx: Float,
     capsuleAlphaState: State<Float>,
@@ -332,8 +343,6 @@ internal fun FullscreenCapsuleOverlay(
     val capW = capMeasured.width.toFloat().coerceAtLeast(with(density) { 42.dp.toPx() })
     val isLandCap = capCfg.orientation == Configuration.ORIENTATION_LANDSCAPE
     val capH = capMeasured.height.toFloat().coerceAtLeast(with(density) { (if (isLandCap) 34.dp else 38.dp).toPx() })
-    val leftSafePx = edgePadPx
-    val rightSafePx = edgePadPx
     val maxCapX = (screenW - capW - rightSafePx).coerceAtLeast(leftSafePx)
     val maxCapY = (screenH - capH - bottomSafePx).coerceAtLeast(topSafePx)
     val baseCapX = (capState.nx * screenW - capW / 2f).coerceIn(leftSafePx, maxCapX)
@@ -459,7 +468,12 @@ internal fun FullscreenCapsuleOverlay(
         val guideLenDp = 128.dp
         val guideThickDp = 3.5.dp
         val guideLenPx = with(density) { guideLenDp.toPx() }
+        val guideThickPx = with(density) { guideThickDp.toPx() }
         val guidePadPx = with(density) { 3.dp.toPx() }
+        val leftGuideX = maxOf(leftSafePx, guidePadPx)
+        val rightGuideX = (screenW - guideThickPx - maxOf(rightSafePx, guidePadPx)).coerceAtLeast(0f)
+        val topGuideY = maxOf(topSafePx, guidePadPx)
+        val bottomGuideY = (screenH - guideThickPx - maxOf(bottomSafePx, guidePadPx)).coerceAtLeast(0f)
         fun guideX() = (capDragPos.x + capW / 2f - guideLenPx / 2f)
             .coerceIn(leftSafePx, (screenW - guideLenPx - rightSafePx).coerceAtLeast(leftSafePx))
         fun guideY() = (capDragPos.y + capH / 2f - guideLenPx / 2f)
@@ -467,7 +481,7 @@ internal fun FullscreenCapsuleOverlay(
         when (capSnapEdge) {
             CapsuleSnapEdge.Left -> Box(
                 modifier = Modifier
-                    .offset { IntOffset(guidePadPx.roundToInt(), guideY().roundToInt()) }
+                    .offset { IntOffset(leftGuideX.roundToInt(), guideY().roundToInt()) }
                     .width(guideThickDp)
                     .height(guideLenDp)
                     .clip(capsuleRound)
@@ -477,12 +491,7 @@ internal fun FullscreenCapsuleOverlay(
             )
             CapsuleSnapEdge.Right -> Box(
                 modifier = Modifier
-                    .offset {
-                        IntOffset(
-                            (screenW - with(density) { guideThickDp.toPx() } - guidePadPx).roundToInt(),
-                            guideY().roundToInt(),
-                        )
-                    }
+                    .offset { IntOffset(rightGuideX.roundToInt(), guideY().roundToInt()) }
                     .width(guideThickDp)
                     .height(guideLenDp)
                     .clip(capsuleRound)
@@ -492,7 +501,7 @@ internal fun FullscreenCapsuleOverlay(
             )
             CapsuleSnapEdge.Top -> Box(
                 modifier = Modifier
-                    .offset { IntOffset(guideX().roundToInt(), guidePadPx.roundToInt()) }
+                    .offset { IntOffset(guideX().roundToInt(), topGuideY.roundToInt()) }
                     .width(guideLenDp)
                     .height(guideThickDp)
                     .clip(capsuleRound)
@@ -502,12 +511,7 @@ internal fun FullscreenCapsuleOverlay(
             )
             CapsuleSnapEdge.Bottom -> Box(
                 modifier = Modifier
-                    .offset {
-                        IntOffset(
-                            guideX().roundToInt(),
-                            (screenH - with(density) { guideThickDp.toPx() } - guidePadPx).roundToInt(),
-                        )
-                    }
+                    .offset { IntOffset(guideX().roundToInt(), bottomGuideY.roundToInt()) }
                     .width(guideLenDp)
                     .height(guideThickDp)
                     .clip(capsuleRound)
@@ -675,15 +679,22 @@ internal fun FullscreenCapsuleOverlay(
     val tabCoreLenDp = (44f * sz).dp
     val hitWPx = with(density) { hitW.toPx() }
     val hitHPx = with(density) { hitH.toPx() }
+    val sideMinPadPx = with(density) { 2.dp.toPx() }
+    val topMinPadPx = with(density) { 3.dp.toPx() }
+    val bottomMinPadPx = with(density) { 4.dp.toPx() }
+    val leftPillInsetPx = if (leftSafePx > sideMinPadPx) leftSafePx else 0f
+    val rightPillInsetPx = if (rightSafePx > sideMinPadPx) rightSafePx else 0f
+    val topPillInsetPx = if (topSafePx > topMinPadPx) topSafePx else 0f
+    val bottomPillInsetPx = if (bottomSafePx > bottomMinPadPx) bottomSafePx else 0f
     val pillX = when (activeEdge) {
-        CapsuleSnapEdge.Left -> 0f
-        CapsuleSnapEdge.Right -> (screenW - hitWPx).coerceAtLeast(0f)
+        CapsuleSnapEdge.Left -> leftPillInsetPx
+        CapsuleSnapEdge.Right -> (screenW - hitWPx - rightPillInsetPx).coerceAtLeast(0f)
         CapsuleSnapEdge.Top, CapsuleSnapEdge.Bottom ->
             (capState.nx * screenW - hitWPx / 2f).coerceIn(leftSafePx, (screenW - hitWPx - rightSafePx).coerceAtLeast(leftSafePx))
     }
     val pillY = when (activeEdge) {
-        CapsuleSnapEdge.Top -> 0f
-        CapsuleSnapEdge.Bottom -> (screenH - hitHPx).coerceAtLeast(0f)
+        CapsuleSnapEdge.Top -> topPillInsetPx
+        CapsuleSnapEdge.Bottom -> (screenH - hitHPx - bottomPillInsetPx).coerceAtLeast(0f)
         CapsuleSnapEdge.Left, CapsuleSnapEdge.Right ->
             (capState.ny * screenH - hitHPx / 2f).coerceIn(topSafePx, (screenH - hitHPx - bottomSafePx).coerceAtLeast(topSafePx))
     }
