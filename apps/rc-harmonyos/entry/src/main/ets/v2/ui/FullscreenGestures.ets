@@ -653,13 +653,22 @@ export struct FullscreenGestures {
     if (dx === 0 && dy === 0) {
       return;
     }
-    const clamped = clampPanOffset(
-      this.localPanX + dx, this.localPanY + dy, this.localZoom, this.containerW, this.containerH,
-      this.streamMeta.width, this.streamMeta.height,
+    const vr = computeVideoRect(
+      this.containerW, this.containerH, this.streamMeta.width, this.streamMeta.height,
     );
-    this.localPanX = clamped[0];
-    this.localPanY = clamped[1];
-    this.onViewportChange(this.localZoom, clamped[0], clamped[1]);
+    if (vr === null) {
+      return;
+    }
+    const maxX = Math.max(0, (vr[0] * this.localZoom - this.containerW) * 0.5);
+    const maxY = Math.max(0, (vr[1] * this.localZoom - this.containerH) * 0.5);
+    const nx = Math.max(Math.min(-maxX, this.localPanX), Math.min(Math.max(maxX, this.localPanX), this.localPanX + dx));
+    const ny = Math.max(Math.min(-maxY, this.localPanY), Math.min(Math.max(maxY, this.localPanY), this.localPanY + dy));
+    if (nx === this.localPanX && ny === this.localPanY) {
+      return;
+    }
+    this.localPanX = nx;
+    this.localPanY = ny;
+    this.onViewportChange(this.localZoom, nx, ny);
   }
 
   private finishActivePenWithLastCoords(): void {

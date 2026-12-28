@@ -1105,9 +1105,10 @@ fun FullscreenScreen(
         }
     }
     var userAdjustedViewport by remember { mutableStateOf(false) }
+    var imeLiftSuppressed by remember { mutableStateOf(false) }
     LaunchedEffect(nativeMode, state.activeWindow?.hwnd, state.currentMonitorIndex) {
         userAdjustedViewport = nativeMode
-        if (nativeMode) { zoomScale = 1f; panX = 0f; panY = 0f }
+        if (nativeMode) { zoomScale = 1f; panX = 0f; panY = 0f; imeLiftSuppressed = false }
     }
 
     fun applyInitialWindowFocus(size: IntSize) {
@@ -1243,7 +1244,8 @@ fun FullscreenScreen(
     // - Move only as far as needed, accounting for the top MorphKeyBar.
     val liftMarginPx = with(density) { 20.dp.toPx() }
     var lastDirectLiftAnchor by remember { mutableStateOf<Offset?>(null) }
-    LaunchedEffect(morphImeMode, imeHasBottom) {
+    LaunchedEffect(morphImeMode, imeHasBottom, pcKeyboardOpen) {
+        imeLiftSuppressed = false
         if (morphImeMode == MorphImeMode.Direct) {
             snapshotFlow {
                 autoOwner?.let { Offset(it.x, it.y) } ?: Offset(
@@ -1263,6 +1265,7 @@ fun FullscreenScreen(
         state.streamMeta.height,
     ) {
         derivedStateOf {
+            if (imeLiftSuppressed) return@derivedStateOf 0f
             val imeCovered = if (morphImeMode == MorphImeMode.Direct ||
                 (morphImeMode == MorphImeMode.None && lastDirectLiftAnchor != null)
             ) imeInsets.getBottom(density) else 0
@@ -1388,7 +1391,11 @@ fun FullscreenScreen(
         val dx = step(pos.x, cw)
         val dy = step(pos.y, ch)
         if (dx == 0f && dy == 0f) return null
-        val (nx, ny) = liveClampPan(panX + dx, panY + dy, zoomScale)
+        val vr = computeVideoRect(cw, ch, currentState.streamMeta.width, currentState.streamMeta.height) ?: return null
+        val maxX = maxOf(0f, (vr.first * zoomScale - cw) * 0.5f)
+        val maxY = maxOf(0f, (vr.second * zoomScale - ch) * 0.5f)
+        val nx = (panX + dx).coerceIn(minOf(-maxX, panX), maxOf(maxX, panX))
+        val ny = (panY + dy).coerceIn(minOf(-maxY, panY), maxOf(maxY, panY))
         if (nx == panX && ny == panY) return null
         return nx to ny
     }
@@ -1490,7 +1497,22 @@ fun FullscreenScreen(
             vm.trackpadRevealedCursor()
         }
         cursorNormX = x; cursorNormY = y
-        zoomScale = values[0]; panX = values[1] * d; panY = values[2] * d
+        val nextZoom = values[0]
+        val nextPanX = values[1] * d
+        val nextPanY = values[2] * d
+        val viewportMoved = kotlin.math.abs(nextZoom - zoomScale) > 0.0005f ||
+            kotlin.math.abs(nextPanX - panX) > 0.25f ||
+            kotlin.math.abs(nextPanY - panY) > 0.25f
+        val activeLift = if (viewportMoved && nextZoom > 1.02f && !imeLiftSuppressed) imeLift.value else 0f
+        if (activeLift != 0f) {
+            imeLiftSuppressed = true
+            val (_, absorbedY) = liveClampPan(nextPanX, nextPanY + activeLift, nextZoom)
+            zoomScale = nextZoom; panX = nextPanX; panY = absorbedY
+            liveSurface?.syncView()
+        } else {
+            if (nextZoom <= 1.02f) imeLiftSuppressed = false
+            zoomScale = nextZoom; panX = nextPanX; panY = nextPanY
+        }
         overlay.value = snap
         fun point(p: Pair<Float, Float>?) = p?.let { Offset(it.first * d, it.second * d) }
         fun anchor(p: Offset?) = if (p != null && state.touchMode == TouchMode.Trackpad)
@@ -1513,6 +1535,7 @@ fun FullscreenScreen(
                 val right = p.getString("op") == "click_feedback"
                 if (!right) {
                     lastTapNormX = x; lastTapNormY = y
+                    imeLiftSuppressed = false
                     if (!p.isNull("seq") && canProbe()) handoff.send(touchImeGeneration) { p.getLong("seq") }
                 }
                 liveStreamToScreen(x, y)?.let { triggerRipple(it, right) }
@@ -2295,6 +2318,7 @@ fun FullscreenScreen(
                     onShowToast = onShowToast,
                     onResetZoom = {
                         userAdjustedViewport = true
+                        imeLiftSuppressed = false
                         zoomScale = 1f
                         panX = 0f
                         panY = 0f
@@ -2690,8 +2714,14 @@ fun FullscreenScreen(
                     if (dx != 0f || dy != 0f) {
                         userAdjustedViewport = true
                         val prevPanX = panX
-                        val prevPanY = panY
-                        val (cx, cy) = liveClampPan(prevPanX + dx, prevPanY + dy, zoomScale)
+                        val activeLift = if (zoomScale > 1.02f && !imeLiftSuppressed) imeLift.value else 0f
+                        val basePanY = if (activeLift != 0f) {
+                            imeLiftSuppressed = true
+                            panY + activeLift
+                        } else {
+                            panY
+                        }
+                        val (cx, cy) = liveClampPan(prevPanX + dx, basePanY + dy, zoomScale)
                         panX = cx
                         panY = cy
 
@@ -2701,7 +2731,7 @@ fun FullscreenScreen(
                             // under it, so it moves across the desktop by the same amount as the view.
                             val nowMs = SystemClock.uptimeMillis()
                             val actualDx = cx - prevPanX
-                            val actualDy = cy - prevPanY
+                            val actualDy = cy - basePanY
                             val (vidW, vidH) = computeVideoRect(cw, ch, st.streamMeta.width, st.streamMeta.height)
                                 ?: (cw to ch)
                             val effW = (vidW * zoomScale).coerceAtLeast(1f)

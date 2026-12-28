@@ -51,13 +51,16 @@ class CoordinateMappingTest {
 
     @Test
     fun portraitResizeReclampsLandscapePanAndCentersOffscreenPointer() {
-        val (x, y) = clampPanOffset(1450f, 700f, 3f, 960f, 1600f, 1920, 1080)
-        assertEquals(960f, x, 0.01f)
-        assertEquals(10f, y, 0.01f)
+        val (x, y) = clampPanOffset(2000f, 1500f, 3f, 960f, 1600f, 1920, 1080)
+        assertEquals(1680f, x, 0.01f)
+        assertEquals(1210f, y, 0.01f)
+        val (fx, fy) = clampFlushPanOffset(1450f, 700f, 3f, 960f, 1600f, 1920, 1080)
+        assertEquals(960f, fx, 0.01f)
+        assertEquals(10f, fy, 0.01f)
         val center = offscreenCursorCenter(
-            HostCursor(), 0.9f, 0.5f, IntSize(960, 1600), StreamMeta(), 3f, x, y,
+            HostCursor(), 0.9f, 0.5f, IntSize(960, 1600), StreamMeta(), 3f, fx, fy,
         )!!
-        val point = mapStreamToScreen(center.first, center.second, 960f, 1600f, 1920, 1080, 3f, x, y)!!
+        val point = mapStreamToScreen(center.first, center.second, 960f, 1600f, 1920, 1080, 3f, fx, fy)!!
         assertEquals(480f, point.x, 0.01f)
         assertEquals(800f, point.y, 0.01f)
     }
@@ -195,14 +198,15 @@ class CoordinateMappingTest {
 
     @Test
     fun portraitLetterboxBoundsAreContinuousAndRejectBlackBarDown() {
-        // Video is 960 x 540; letterboxing disappears at exactly 3x.
+        // Video is 960 x 540; overscroll ramps linearly over [1.0, 1.15] and keeps 25% (405px) visible,
+        // with no dead-zone singularity at 3x where video height equals container height.
         fun limit(scale: Float) = clampPanOffset(2000f, 2000f, scale, 960f, 1620f, 1920, 1080).second
         assertEquals(0f, limit(1f), 0.001f)
-        assertEquals(2.7f, limit(1.01f), 0.01f)
-        assertEquals(270f, limit(2f), 0.01f)
-        assertEquals(0.27f, limit(2.999f), 0.01f)
-        assertEquals(0f, limit(3f), 0.01f)
-        assertEquals(0.27f, limit(3.001f), 0.01f)
+        assertEquals(45.18f, limit(1.01f), 0.05f)
+        assertEquals(715.5f, limit(1.15f), 0.05f)
+        assertEquals(945f, limit(2f), 0.05f)
+        assertEquals(1215f, limit(3f), 0.05f)
+        assertEquals(1215.27f, limit(3.001f), 0.05f)
         assertNull(mapScreenToStream(Offset(480f, 200f), 960f, 1620f, 1920, 1080, 2f, 0f, -60f, clamp = false))
         assertNotNull(mapScreenToStream(Offset(480f, 210f), 960f, 1620f, 1920, 1080, 2f, 0f, -60f, clamp = false))
     }

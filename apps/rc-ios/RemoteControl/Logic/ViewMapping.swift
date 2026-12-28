@@ -50,12 +50,34 @@ enum ViewMapping {
         return CGPoint(x: f.minX + clamp01(n.x) * f.width, y: f.minY + clamp01(n.y) * f.height)
     }
 
-    /// Keeps a zoomed picture covering the view: no empty band can be dragged in.
+    private static let overscrollKeepRatio: CGFloat = 0.25
+    private static let overscrollRampZoom: CGFloat = 0.15
+
+    private static func clampOverscrollAxis(_ v: CGFloat, image: CGFloat, view: CGFloat, scale: CGFloat) -> CGFloat {
+        let scaled = image * scale
+        let base = max(0, (scaled - view) * 0.5)
+        let keep = min(view * overscrollKeepRatio, scaled)
+        let full = max(0, (scaled + view) * 0.5 - keep)
+        let t = min(max((scale - 1) / overscrollRampZoom, 0), 1)
+        let lim = max(base, full * t)
+        return min(max(v, -lim), lim)
+    }
+
+    /// Keeps a zoomed picture flush with viewport edges (used for window auto-focus and edge auto-pan).
+    static func clampFlushPan(_ pan: CGPoint, scale: CGFloat, container: CGSize, stream: CGSize) -> CGPoint {
+        guard let base = fittedSize(container: container, stream: stream) else { return .zero }
+        let maxX = max(0, (base.width * scale - container.width) * 0.5)
+        let maxY = max(0, (base.height * scale - container.height) * 0.5)
+        return CGPoint(x: min(max(pan.x, -maxX), maxX), y: min(max(pan.y, -maxY), maxY))
+    }
+
+    /// Allows overscrolling when zoomed so content can clear keyboards/overlays while keeping 25% visible.
     static func clampPan(_ pan: CGPoint, scale: CGFloat, container: CGSize, stream: CGSize) -> CGPoint {
         guard let base = fittedSize(container: container, stream: stream) else { return .zero }
-        let maxX = min((scale - 1) * base.width, abs(base.width * scale - container.width)) * 0.5
-        let maxY = min((scale - 1) * base.height, abs(base.height * scale - container.height)) * 0.5
-        return CGPoint(x: min(max(pan.x, -maxX), maxX), y: min(max(pan.y, -maxY), maxY))
+        return CGPoint(
+            x: clampOverscrollAxis(pan.x, image: base.width, view: container.width, scale: scale),
+            y: clampOverscrollAxis(pan.y, image: base.height, view: container.height, scale: scale)
+        )
     }
 
     /// Keeps the stream point under the previous pinch centroid under the new centroid,
@@ -107,7 +129,7 @@ enum ViewMapping {
         let cx = clamp01(window.minX + window.width * 0.5)
         let cy = clamp01(window.minY + window.height * 0.5)
         let raw = CGPoint(x: (0.5 - cx) * base.width * scale, y: (0.5 - cy) * base.height * scale)
-        let pan = clampPan(raw, scale: scale, container: container, stream: stream)
+        let pan = clampFlushPan(raw, scale: scale, container: container, stream: stream)
         return WindowFocus(scale: scale, pan: pan)
     }
 

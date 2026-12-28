@@ -1007,3 +1007,48 @@ fn trackpad_dual_axis_scroll_and_2d_fling_emit_at_carry_3() {
     h.tick(40);
     assert!(both(&h.a));
 }
+
+#[test]
+fn zoomed_pan_allows_overscroll_for_keyboard_and_ignores_blank_area_taps() {
+    let mut h = Surface::new(Mode::Direct);
+    h.v.size = pt(390., 844.);
+    h.v.video = pt(390., 219.375);
+
+    // At 1.0x zoom, panning stays locked at origin.
+    let mut out = Vec::new();
+    assert!(h.v.pan_by(pt(0., -200.), &mut |a| out.push(a)).is_none());
+    assert_eq!(h.v.pan, pt(0., 0.));
+
+    // At 3.0x (portrait letterbox-fill scale), vertical overscroll keeps 25% (211dp) visible
+    // so the video bottom can clear a 40% soft keyboard with generous headroom.
+    h.v.zoom = 3.;
+    let next = h.v.pan_by(pt(0., -2000.), &mut |_| {}).unwrap();
+    let video_bottom = h.v.size.y * 0.5 + next.pan.y + h.v.video.y * h.v.zoom * 0.5;
+    assert!((video_bottom - 211.).abs() < 0.05, "video bottom should stop at 25% height: {video_bottom}");
+    h.v = next;
+
+    // Tapping in the blank overscroll area below the video emits no remote click.
+    let blank = finger(1, 195., 600.);
+    h.frame(0, &[blank], &[]);
+    h.frame(20, &[], &[blank]);
+    assert!(h.a.is_empty(), "blank-area tap must not click remote desktop: {:?}", h.a);
+
+    // Dragging from the blank overscroll area still pans the video back into view.
+    let drag_start = finger(2, 195., 600.);
+    let drag_end = finger(2, 195., 700.);
+    h.frame(40, &[drag_start], &[]);
+    h.frame(60, &[drag_end], &[]);
+    assert!(h.v.pan.y > next.pan.y, "dragging from blank area must pan video back");
+    h.frame(80, &[], &[drag_end]);
+
+    // Pinching smoothly back to 1.0x returns pan to origin.
+    let mut actions = Vec::new();
+    h.v.pinch((pt(195., 422.), 300.), (pt(195., 422.), 100.), 0., &mut |a| actions.push(a));
+    assert_eq!(
+        actions,
+        [Action::Viewport {
+            pan: pt(0., 0.),
+            zoom: 1.,
+        }]
+    );
+}

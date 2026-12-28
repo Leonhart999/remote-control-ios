@@ -1493,6 +1493,40 @@ mod tests {
     }
 
     #[test]
+    fn pinch_lift_absorption_via_update_view_does_not_double_jump() {
+        use rc_proto::proto::TouchPhase;
+        let cfg = serde_json::from_value(json!({
+            "mode":"direct","density":1,"slop":8,"pinch_slop":0,
+            "view":{"size":{"x":400,"y":800},"video":{"x":400,"y":225},"pan":{"x":0,"y":0},
+                    "zoom":2.0,"ime_lift_y":-200.0,"cursor":{"x":0.5,"y":0.5},"precision_hover":false}
+        })).unwrap();
+        let mut s = surface::Surface::new(cfg).unwrap();
+        let two = |p: TouchPhase, x0: u16, y0: u16, x1: u16, y1: u16| TouchFrame::new(vec![
+            TouchContact { id: 0, phase: p, x: x0, y: y0 },
+            TouchContact { id: 1, phase: p, x: x1, y: y1 },
+        ]).unwrap();
+        // Start 2-finger pinch (spread increases past pinch_slop)
+        s.touch(&two(TouchPhase::Down, 25000, 32767, 40000, 32767), 0, &mut |_| {}).unwrap();
+        s.touch(&two(TouchPhase::Move, 20000, 32767, 45000, 32767), 16, &mut |_| {}).unwrap();
+        s.touch(&two(TouchPhase::Move, 18000, 32767, 47000, 32767), 32, &mut |_| {}).unwrap();
+        let fx1 = s.tick(33, &mut |_| {}).unwrap();
+        // Host absorbs ime_lift_y (-200) into pan.y and clears ime_lift_y to 0.
+        let absorbed_pan_y = fx1.viewport_pan_y - 200.0;
+        let absorbed_view = serde_json::from_value(json!({
+            "size":{"x":400,"y":800},"video":{"x":400,"y":225},
+            "pan":{"x":fx1.viewport_pan_x,"y":absorbed_pan_y},
+            "zoom":fx1.viewport_scale,"ime_lift_y":0.0,
+            "cursor":{"x":0.5,"y":0.5},"precision_hover":false
+        })).unwrap();
+        s.update_view(absorbed_view, None, &mut |_| {}).unwrap();
+        // Next frame with stationary fingers must NOT jump by another -200.
+        s.touch(&two(TouchPhase::Move, 18000, 32767, 47000, 32767), 48, &mut |_| {}).unwrap();
+        let fx2 = s.tick(49, &mut |_| {}).unwrap();
+        assert!((fx2.viewport_pan_y - absorbed_pan_y).abs() < 0.5,
+            "expected no jump after lift absorption: got {}, expected {}", fx2.viewport_pan_y, absorbed_pan_y);
+    }
+
+    #[test]
     fn set_scroll_speed_pct_updates_live_bound_surface_without_rebind() {
         use rc_proto::proto::TouchPhase;
         let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());

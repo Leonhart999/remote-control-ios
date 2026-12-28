@@ -76,7 +76,14 @@ final class RemoteScreenView: UIView {
     /// Top area covered by the open key bar (points), for IME lift calculation.
     var topCoveredInset: CGFloat = 0 { didSet { if topCoveredInset != oldValue { setNeedsLayout() } } }
     /// Keyboard frame in the screen's coordinate space.
-    var keyboardFrame: CGRect? { didSet { if keyboardFrame != oldValue { setNeedsLayout() } } }
+    var keyboardFrame: CGRect? {
+        didSet {
+            if keyboardFrame != oldValue {
+                imeLiftSuppressed = false
+                setNeedsLayout()
+            }
+        }
+    }
     var isActive = false
     var inputEnabled = false { didSet { if oldValue && !inputEnabled { cancelInput() } } }
     weak var modifiers: KeyModifiers?
@@ -263,6 +270,8 @@ final class RemoteScreenView: UIView {
     private var surfaceMode = ""
     private var surfaceSize = CGSize.zero
     private var surfaceVideo = CGSize.zero
+    private var surfaceImeLiftY: CGFloat = 0
+    private var imeLiftSuppressed = false
     private var lastSurfaceMs: Int64 = 0
     private var frameLink: CADisplayLink?
     private var deadlineTimer: Timer?
@@ -434,12 +443,14 @@ final class RemoteScreenView: UIView {
         return bridge.bottomOcclusion(keyboard: localFrame, bounds: bounds)
     }
 
-    private func relayout() {
-        pan = ViewMapping.clampPan(pan, scale: zoom, container: container, stream: streamSize)
+    private func relayout(clampPan: Bool = true) {
+        if clampPan {
+            pan = ViewMapping.clampPan(pan, scale: zoom, container: container, stream: streamSize)
+        }
         let focus = touchMode == .trackpad ? cursorNorm : lastTapNorm
         let bottom = bottomCoveredInset
         let lift: CGFloat
-        if bottom > 0, let focusScreen = ViewMapping.streamToScreen(focus, container: container, stream: streamSize, scale: zoom, pan: pan) {
+        if !imeLiftSuppressed, bottom > 0, let focusScreen = ViewMapping.streamToScreen(focus, container: container, stream: streamSize, scale: zoom, pan: pan) {
             lift = bridge.imeLift(focus: focusScreen, height: container.height, top: topCoveredInset, bottom: bottom)
         } else {
             lift = 0
@@ -472,6 +483,7 @@ final class RemoteScreenView: UIView {
 
     func resetZoom() {
         userAdjustedViewport = true
+        imeLiftSuppressed = false
         zoom = 1
         pan = .zero
         relayout()
@@ -492,28 +504,46 @@ final class RemoteScreenView: UIView {
               streamSize.width > 0, streamSize.height > 0,
               let fitted = ViewMapping.fittedSize(container: container, stream: streamSize) else { return }
         let mode = touchMode == .direct ? "direct" : "trackpad"
-        guard force || surfaceToken != token || surfaceMode != mode ||
-              surfaceSize != container || surfaceVideo != streamSize else { return }
-        let density = window?.screen.scale ?? UIScreen.main.scale
-        let ok = bridge.bindInputSurface(
-            sessionToken: token,
-            size: container,
-            video: fitted,
-            pan: pan,
-            zoom: zoom,
-            imeLiftY: drawPan.y - pan.y,
-            cursor: cursorNorm,
-            precisionHover: cursorMetaKind == 1 || cursorMetaKind == 2,
-            mode: mode,
-            density: density,
-            slop: touchSlop,
-            pinchSlop: 24
-        )
+        let currentLift = drawPan.y - pan.y
+        let needsRebind = surfaceToken != token || surfaceMode != mode
+        guard force || needsRebind ||
+              surfaceSize != container || surfaceVideo != streamSize ||
+              abs(surfaceImeLiftY - currentLift) > 0.5 else { return }
+        let ok: Bool
+        if needsRebind {
+            let density = window?.screen.scale ?? UIScreen.main.scale
+            ok = bridge.bindInputSurface(
+                sessionToken: token,
+                size: container,
+                video: fitted,
+                pan: pan,
+                zoom: zoom,
+                imeLiftY: currentLift,
+                cursor: cursorNorm,
+                precisionHover: cursorMetaKind == 1 || cursorMetaKind == 2,
+                mode: mode,
+                density: density,
+                slop: touchSlop,
+                pinchSlop: 24
+            )
+        } else {
+            ok = bridge.updateInputSurfaceView(
+                sessionToken: token,
+                size: container,
+                video: fitted,
+                pan: pan,
+                zoom: zoom,
+                imeLiftY: currentLift,
+                cursor: cursorNorm,
+                precisionHover: cursorMetaKind == 1 || cursorMetaKind == 2
+            )
+        }
         if ok {
             surfaceToken = token
             surfaceMode = mode
             surfaceSize = container
             surfaceVideo = streamSize
+            surfaceImeLiftY = currentLift
         }
     }
 
@@ -554,9 +584,24 @@ final class RemoteScreenView: UIView {
         let nextPan = CGPoint(x: CGFloat(fx.viewport_pan_x), y: CGFloat(fx.viewport_pan_y))
         if abs(nextZoom - zoom) > 0.0005 || abs(nextPan.x - pan.x) > 0.25 || abs(nextPan.y - pan.y) > 0.25 {
             userAdjustedViewport = true
+            let activeLift = (nextZoom > 1.02 && !imeLiftSuppressed) ? (drawPan.y - pan.y) : 0
             zoom = nextZoom
-            pan = nextPan
-            relayout()
+            if abs(activeLift) > 0.5 {
+                imeLiftSuppressed = true
+                let absorbed = ViewMapping.clampPan(
+                    CGPoint(x: nextPan.x, y: nextPan.y + activeLift),
+                    scale: nextZoom,
+                    container: container,
+                    stream: streamSize
+                )
+                pan = absorbed
+                relayout(clampPan: false)
+                syncInputSurface(force: true)
+            } else {
+                if nextZoom <= 1.02 { imeLiftSuppressed = false }
+                pan = nextPan
+                relayout(clampPan: false)
+            }
         }
         switch fx.haptics_cue {
         case 1: playFeedbackHaptic(level: activeGestureHapticLevel, style: .light)
@@ -599,6 +644,7 @@ final class RemoteScreenView: UIView {
 
     func handleConfirmedTap(nx: CGFloat, ny: CGFloat) {
         lastTapNorm = CGPoint(x: nx, y: ny)
+        imeLiftSuppressed = false
         if hasTypingOverlay { relayout() }
     }
 
@@ -778,8 +824,14 @@ final class RemoteScreenView: UIView {
             return 0
         }
         let d = CGPoint(x: step(pos.x, container.width), y: step(pos.y, container.height))
-        guard d != .zero else { return false }
-        let next = ViewMapping.clampPan(CGPoint(x: pan.x + d.x, y: pan.y + d.y), scale: zoom, container: container, stream: streamSize)
+        guard d != .zero,
+              let base = ViewMapping.fittedSize(container: container, stream: streamSize) else { return false }
+        let maxX = max(0, (base.width * zoom - container.width) * 0.5)
+        let maxY = max(0, (base.height * zoom - container.height) * 0.5)
+        let next = CGPoint(
+            x: min(max(pan.x + d.x, min(-maxX, pan.x)), max(maxX, pan.x)),
+            y: min(max(pan.y + d.y, min(-maxY, pan.y)), max(maxY, pan.y))
+        )
         guard next != pan else { return false }
         userAdjustedViewport = true
         pan = next
@@ -797,8 +849,16 @@ final class RemoteScreenView: UIView {
         let dy = -ny * maxSpeed * dt
         guard dx != 0 || dy != 0 else { return }
         let prev = pan
-        pan = ViewMapping.clampPan(CGPoint(x: pan.x + dx, y: pan.y + dy), scale: zoom, container: container, stream: streamSize)
-        let moved = CGPoint(x: pan.x - prev.x, y: pan.y - prev.y)
+        let activeLift = (zoom > 1.02 && !imeLiftSuppressed) ? (drawPan.y - pan.y) : 0
+        let baseY: CGFloat
+        if abs(activeLift) > 0.5 {
+            imeLiftSuppressed = true
+            baseY = prev.y + activeLift
+        } else {
+            baseY = prev.y
+        }
+        pan = ViewMapping.clampPan(CGPoint(x: prev.x + dx, y: baseY + dy), scale: zoom, container: container, stream: streamSize)
+        let moved = CGPoint(x: pan.x - prev.x, y: pan.y - baseY)
         if touchMode == .trackpad, let fitted = ViewMapping.fittedSize(container: container, stream: streamSize) {
             let effW = max(fitted.width * zoom, 1)
             let effH = max(fitted.height * zoom, 1)
