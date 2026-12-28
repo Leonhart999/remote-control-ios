@@ -10,8 +10,7 @@ use std::{
 use windows::Win32::{
     Foundation::{COLORREF, HWND, POINT, RECT},
     Graphics::Gdi::{
-        ClientToScreen, GetMonitorInfoW, HFONT, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO,
-        MonitorFromWindow, UpdateWindow,
+        ClientToScreen, GetMonitorInfoW, HFONT, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
     },
     UI::WindowsAndMessaging::*,
 };
@@ -780,9 +779,6 @@ fn panel_size(px: &dyn Fn(i32) -> i32, look: &Look, key_w: i32, value_w: i32) ->
 }
 
 fn paint_panel(c: &Canvas, r: &RECT, px: &dyn Fn(i32) -> i32, f: HFONT, look: &Look, value_w: i32, pal: &Pal) {
-    if !c.is_glass() {
-        c.round(r, px(14), Some(rgb(pal.pop_bg)), None);
-    }
     for (i, (k, v)) in look.rows.iter().enumerate() {
         let y = r.top + px(14) + px(ROW_H) * i as i32;
         let row = rect(r.left + px(16), y, r.right - px(16), y + px(ROW_H));
@@ -887,11 +883,8 @@ pub(super) fn paint_files_panel(
     pal: &Pal,
     hits: &mut Vec<(MonAction, RECT)>,
 ) {
-    let glass = c.is_glass();
+    let glass = st.pop_gpu_glass;
     let light = theme::viewer_light();
-    if !glass {
-        c.round(r, px(14), Some(rgb(pal.pop_bg)), None);
-    }
     let text2 = if glass {
         if light { 0x3b3f4a } else { 0xcad0dc }
     } else {
@@ -1213,13 +1206,6 @@ pub(super) fn paint_files_panel(
     }
 }
 
-fn paint_tip(c: &Canvas, r: &RECT, px: &dyn Fn(i32) -> i32, f: HFONT, text: &str, pal: &Pal) {
-    if !c.is_glass() {
-        c.round(r, px(8), Some(rgb(pal.pop_bg)), None);
-    }
-    c.text(r, text, f, rgb(pal.text), true);
-}
-
 fn owner_geom(owner: HWND) -> (i32, i32, i32, i32) {
     let (origin, client_w) = owner_top(owner);
     let dpi = gdi::scale(owner)(96);
@@ -1243,6 +1229,7 @@ struct SyncPlan {
     tab_hwnd: HWND,
     theme_changed: bool,
     tip_changed: bool,
+    cards_changed: bool,
     start_anim: bool,
     bar: Option<RECT>,
     pop: Option<RECT>,
@@ -1275,12 +1262,10 @@ pub(super) fn dragged_tab_ratio(start_ratio: f32, dx: i32, client_w: i32, tab_w:
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct WindowOp {
-    /// Set final bounds while still hidden before showing.
-    pub(super) pre_bounds: bool,
     /// Show the hidden window and bring it to the top of owned popups once.
     pub(super) show_top: bool,
-    /// Move/resize an already-visible window without touching Z-order.
-    pub(super) reposition: Option<SET_WINDOW_POS_FLAGS>,
+    /// Move an already-visible window without repainting or touching Z-order.
+    pub(super) move_only: bool,
     /// Repaint the window synchronously.
     pub(super) paint: bool,
 }
@@ -1291,31 +1276,11 @@ pub(super) fn plan_window_op(was_visible: bool, cur: Option<RECT>, target: RECT,
         Some(c) => (c.left != target.left || c.top != target.top, (c.right - c.left) != w || (c.bottom - c.top) != h),
         None => (true, true),
     };
-    if !was_visible {
-        return WindowOp {
-            pre_bounds: moved || resized,
-            show_top: true,
-            reposition: None,
-            paint: true,
-        };
-    }
-    let reposition = if moved || resized {
-        let mut flags = SWP_NOACTIVATE | SWP_NOZORDER;
-        if !moved {
-            flags |= SWP_NOMOVE;
-        }
-        if !resized {
-            flags |= SWP_NOSIZE;
-        }
-        Some(flags)
-    } else {
-        None
-    };
+    let paint = !was_visible || repaint || resized;
     WindowOp {
-        pre_bounds: false,
-        show_top: false,
-        reposition,
-        paint: repaint || resized,
+        show_top: !was_visible,
+        move_only: moved && !paint,
+        paint,
     }
 }
 
@@ -1326,40 +1291,6 @@ fn show(hwnd: HWND, on: bool) {
     unsafe {
         if IsWindowVisible(hwnd).as_bool() != on {
             let _ = ShowWindow(hwnd, if on { SW_SHOWNOACTIVATE } else { SW_HIDE });
-        }
-    }
-}
-
-fn place_and_paint(hwnd: HWND, r: RECT, repaint: bool) {
-    if hwnd.0.is_null() {
-        return;
-    }
-    let (w, h) = ((r.right - r.left).max(1), (r.bottom - r.top).max(1));
-    unsafe {
-        let was_visible = IsWindowVisible(hwnd).as_bool();
-        let mut cur = RECT::default();
-        let cur = GetWindowRect(hwnd, &mut cur).is_ok().then_some(cur);
-        let op = plan_window_op(was_visible, cur, r, repaint);
-        if op.pre_bounds {
-            let _ = SetWindowPos(hwnd, None, r.left, r.top, w, h, SWP_NOACTIVATE | SWP_NOZORDER);
-        }
-        if op.show_top {
-            let _ = SetWindowPos(
-                hwnd,
-                Some(HWND_TOP),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
-            );
-        }
-        if let Some(flags) = op.reposition {
-            let _ = SetWindowPos(hwnd, None, r.left, r.top, w, h, flags);
-        }
-        if op.paint {
-            let _ = InvalidateRect(Some(hwnd), None, false);
-            let _ = UpdateWindow(hwnd);
         }
     }
 }
@@ -1433,6 +1364,7 @@ fn plan_sync(st: &mut State) -> Option<SyncPlan> {
 
     let px = gdi::scale(st.owner);
     let pal_pop = pal_window();
+    let prev_cards = st.cascade.local_cards.clone();
     let mut start_anim = false;
 
     if look.full {
@@ -1574,6 +1506,7 @@ fn plan_sync(st: &mut State) -> Option<SyncPlan> {
             tab_hwnd: st.tab_hwnd,
             theme_changed,
             tip_changed,
+            cards_changed: prev_cards != st.cascade.local_cards,
             start_anim,
             bar,
             pop,
@@ -1701,6 +1634,7 @@ fn plan_sync(st: &mut State) -> Option<SyncPlan> {
             tab_hwnd: st.tab_hwnd,
             theme_changed,
             tip_changed,
+            cards_changed: prev_cards != st.cascade.local_cards,
             start_anim: false,
             bar: None,
             pop,
@@ -1809,39 +1743,6 @@ fn bar_fits_pic(r: RECT, bounds: RECT) -> bool {
         && r.top >= bounds.top - h
 }
 
-fn set_gpu_glass_mode(hwnd: HWND, enable: bool, cur: &mut bool, extra_ex: WINDOW_EX_STYLE) -> bool {
-    if *cur == enable || hwnd.0.is_null() {
-        return false;
-    }
-    *cur = enable;
-    unsafe {
-        let extra_ex = extra_ex | (WINDOW_EX_STYLE(GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32) & WS_EX_TOPMOST);
-        if enable {
-            theme::disable_floating_backdrop(hwnd);
-            let style = WS_POPUP.0 as isize;
-            let ex = (WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | extra_ex).0 as isize;
-            SetWindowLongPtrW(hwnd, GWL_STYLE, style);
-            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex);
-        } else {
-            let style = (WS_POPUP | WS_THICKFRAME | WS_CLIPCHILDREN).0 as isize;
-            let ex = (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | extra_ex).0 as isize;
-            SetWindowLongPtrW(hwnd, GWL_STYLE, style);
-            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex);
-            theme::floating_backdrop(hwnd);
-        }
-        let _ = SetWindowPos(
-            hwnd,
-            None,
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-        );
-    }
-    true
-}
-
 fn place_and_paint_layered(hwnd: HWND, r: RECT, repaint: bool, paint_fn: impl FnOnce(HWND, RECT)) {
     if hwnd.0.is_null() {
         return;
@@ -1851,11 +1752,10 @@ fn place_and_paint_layered(hwnd: HWND, r: RECT, repaint: bool, paint_fn: impl Fn
         let mut cur = RECT::default();
         let cur = GetWindowRect(hwnd, &mut cur).is_ok().then_some(cur);
         let op = plan_window_op(was_visible, cur, r, repaint);
-        if op.paint || !was_visible {
+        if op.paint {
             paint_fn(hwnd, r);
-        } else if op.reposition.is_some() {
-            let (w, h) = ((r.right - r.left).max(1), (r.bottom - r.top).max(1));
-            let _ = SetWindowPos(hwnd, None, r.left, r.top, w, h, SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSIZE);
+        } else if op.move_only {
+            let _ = SetWindowPos(hwnd, None, r.left, r.top, 0, 0, SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSIZE);
         }
         if op.show_top {
             let _ = SetWindowPos(
@@ -1983,81 +1883,47 @@ pub(super) fn sync_ui(hwnd: HWND, dirty: SyncDirty) {
     }
 
     let (bar_mode_changed, pop_mode_changed, tip_mode_changed) = with(|st| {
-        let bm = if plan.bar.is_some() {
-            set_gpu_glass_mode(hwnd, bar_use_gpu, &mut st.bar_gpu_glass, WINDOW_EX_STYLE(0))
-        } else {
-            false
-        };
-        let pm = if plan.pop.is_some() {
-            set_gpu_glass_mode(plan.pop_hwnd, pop_use_gpu, &mut st.pop_gpu_glass, WINDOW_EX_STYLE(0))
-        } else {
-            false
-        };
-        let tm = if plan.tip.is_some() {
-            set_gpu_glass_mode(plan.tip_hwnd, tip_use_gpu, &mut st.tip_gpu_glass, WS_EX_TRANSPARENT)
-        } else {
-            false
-        };
-        (bm, pm, tm)
+        let changed = (
+            st.bar_gpu_glass != bar_use_gpu,
+            st.pop_gpu_glass != pop_use_gpu,
+            st.tip_gpu_glass != tip_use_gpu,
+        );
+        (st.bar_gpu_glass, st.pop_gpu_glass, st.tip_gpu_glass) = (bar_use_gpu, pop_use_gpu, tip_use_gpu);
+        changed
     })
-    .unwrap_or((false, false, false));
+    .unwrap_or_default();
 
-    if plan.theme_changed {
-        if !bar_use_gpu {
-            theme::refresh_floating_backdrop(hwnd);
-        }
-        if !pop_use_gpu {
-            theme::refresh_floating_backdrop(plan.pop_hwnd);
-        }
-        if !tip_use_gpu {
-            theme::refresh_floating_backdrop(plan.tip_hwnd);
-        }
-    }
     if plan.start_anim {
         unsafe {
             SetTimer(Some(hwnd), TIMER_ANIMATE, 15, None);
         }
     }
     let bar_paint = dirty.bar || plan.theme_changed || bar_mode_changed;
-    let pop_paint = dirty.pop || plan.theme_changed || pop_mode_changed;
+    let pop_paint = dirty.pop || plan.theme_changed || plan.cards_changed || pop_mode_changed;
     let tip_paint = dirty.tip || plan.theme_changed || plan.tip_changed || tip_mode_changed;
     match plan.bar {
-        Some(r) if bar_use_gpu => {
+        Some(r) => {
             let rad = (r.bottom - r.top).max(1) as f32 * 0.5;
             place_and_paint_layered(hwnd, r, bar_paint, |h, rect| paint_bar_layered(h, rect, rad));
         }
-        Some(r) => place_and_paint(hwnd, r, bar_paint),
         None => show(hwnd, false),
     }
     match plan.pop {
-        Some(r) if pop_use_gpu => {
+        Some(r) => {
             place_and_paint_layered(plan.pop_hwnd, r, pop_paint, |h, rect| paint_pop_layered(h, rect, pop_radius));
         }
-        Some(r) => place_and_paint(plan.pop_hwnd, r, pop_paint),
         None => show(plan.pop_hwnd, false),
     }
     match plan.tip {
-        Some(r) if tip_use_gpu => {
+        Some(r) => {
             place_and_paint_layered(plan.tip_hwnd, r, tip_paint, |h, rect| paint_tip_layered(h, rect, tip_radius));
         }
-        Some(r) => place_and_paint(plan.tip_hwnd, r, tip_paint),
         None => show(plan.tip_hwnd, false),
     }
     match plan.tab {
         Some(ref tab) => draw_tab_window(plan.tab_hwnd, tab),
         None => show(plan.tab_hwnd, false),
     }
-}
-
-fn paint_glass_frame(c: &Canvas, px: &dyn Fn(i32) -> i32, pal: &Pal) {
-    c.glass_frame(
-        &c.size,
-        px(14),
-        (rgb(pal.glass_rim_top.0), pal.glass_rim_top.1),
-        (rgb(pal.glass_rim_bot.0), pal.glass_rim_bot.1),
-        (rgb(pal.glass_spec.0), pal.glass_spec.1),
-        (rgb(pal.glass_sheen.0), pal.glass_sheen.1),
-    );
 }
 
 fn paint_bar_contents(c: &Canvas, st: &mut State, look: &Look, pal: &Pal) {
@@ -2087,46 +1953,50 @@ fn paint_bar_contents(c: &Canvas, st: &mut State, look: &Look, pal: &Pal) {
     st.parts = lay.parts;
 }
 
+fn paint_solid_card(c: &Canvas, radius: f32, bg: u32, pal: &Pal) {
+    c.round_alpha(
+        &c.size,
+        radius.round() as i32,
+        Some((rgb(bg), 1.0)),
+        Some((rgb(pal.glass_rim_top.0), pal.glass_rim_top.1, 1)),
+    );
+}
+
 fn paint_bar_layered(hwnd: HWND, r: RECT, radius: f32) {
     let look = look_bar();
     with(|st| {
         let pal = pal_window();
         let (w, h) = ((r.right - r.left).max(1), (r.bottom - r.top).max(1));
         gdi::with_glass_canvas(w, h, |c| {
+            if !st.bar_gpu_glass {
+                paint_solid_card(c, radius, pal.bar_bg, pal);
+            }
             paint_bar_contents(c, st, &look, pal);
             c.present_layered_glass(hwnd, r.left, r.top, radius, true);
         });
     });
 }
 
-pub(super) fn paint_bar_window(hwnd: HWND) {
-    let look = look_bar();
-    with(|st| {
-        let px = gdi::scale(st.owner);
-        let pal = pal_window();
-        let glass = st.bar_glass && theme::transparency_enabled();
-        let (tint, tint_a) = if glass {
-            (pal.glass_tint, pal.glass_bar_a)
-        } else {
-            (pal.bar_bg, 1.0)
-        };
-        let c = Canvas::begin_glass(hwnd, rgb(tint), tint_a);
-        if glass {
-            paint_glass_frame(&c, &px, pal);
-        }
-        paint_bar_contents(&c, st, &look, pal);
-    });
-}
-
-fn paint_pop_contents(c: &Canvas, st: &mut State, look: &Look, pal: &Pal) {
+/// A cached cascade hover redraw needs no new viewer snapshot.
+pub(super) fn paint_pop_contents(c: &Canvas, st: &mut State, look: Option<&Look>, pal: &Pal, radius: f32) {
     let px = gdi::scale(st.owner);
     let fonts = MeasureDc::ensure(st, &px, IN_BAR.font).fonts();
+    let Some(look) = look else {
+        paint_cascade_cached(c, st, &px, fonts, pal);
+        return;
+    };
+    prune_mon_closing(st, look);
     st.sliders.clear();
     st.mon_hits.clear();
-    let at = POINT { x: 0, y: 0 };
     if is_cascade_active(st) {
         paint_cascade(c, st, &px, fonts, look, pal);
-    } else if st.files_menu {
+        return;
+    }
+    if !st.pop_gpu_glass {
+        paint_solid_card(c, radius, pal.pop_bg, pal);
+    }
+    let at = POINT { x: 0, y: 0 };
+    if st.files_menu {
         let r = c.size;
         let mut hits = Vec::new();
         paint_files_panel(c, &r, &px, fonts, st, look, pal, &mut hits);
@@ -2166,6 +2036,19 @@ fn pop_look() -> Look {
     if need_full { look() } else { look_bar() }
 }
 
+pub(super) fn present_pop(c: &Canvas, st: &State, hwnd: HWND, r: RECT, radius: f32) {
+    if is_cascade_active(st) && !st.cascade.local_cards.is_empty() {
+        let mut shapes = [(RECT::default(), radius); MAX_CASCADE_DEPTH];
+        let n = st.cascade.local_cards.len().min(shapes.len());
+        for (dst, &card) in shapes.iter_mut().zip(&st.cascade.local_cards) {
+            dst.0 = card;
+        }
+        c.present_layered_glass_rects(hwnd, r.left, r.top, &shapes[..n], &st.cascade.local_bridges, true);
+    } else {
+        c.present_layered_glass(hwnd, r.left, r.top, radius, true);
+    }
+}
+
 pub(super) fn paint_pop_layered(hwnd: HWND, r: RECT, radius: f32) {
     // Fast hover/animation path: when a cascading menu already has its cached item tree,
     // skip `pop_look()` and `pic_screen_rect` and reuse the cached offscreen glass surface.
@@ -2173,77 +2056,13 @@ pub(super) fn paint_pop_layered(hwnd: HWND, r: RECT, radius: f32) {
         is_cascade_active(st) && !st.cascade.cached_items.is_empty() && !st.cascade.local_cards.is_empty()
     })
     .unwrap_or(false);
-    if use_cached_cascade {
-        with(|st| {
-            let px = gdi::scale(st.owner);
-            let fonts = MeasureDc::ensure(st, &px, IN_BAR.font).fonts();
-            let pal = pal_window();
-            let (w, h) = ((r.right - r.left).max(1), (r.bottom - r.top).max(1));
-            gdi::with_glass_canvas(w, h, |c| {
-                paint_cascade_cached(c, st, &px, fonts, pal);
-                let mut shapes = [(RECT::default(), 0.0f32); MAX_CASCADE_DEPTH];
-                let n = st.cascade.local_cards.len().min(MAX_CASCADE_DEPTH);
-                for (dst, &cr) in shapes.iter_mut().zip(st.cascade.local_cards.iter()).take(n) {
-                    *dst = (cr, radius);
-                }
-                c.present_layered_glass_rects(
-                    hwnd,
-                    r.left,
-                    r.top,
-                    &shapes[..n],
-                    &st.cascade.local_bridges,
-                    true,
-                );
-            });
-        });
-        return;
-    }
-    let look = pop_look();
+    let look = (!use_cached_cascade).then(pop_look);
     with(|st| {
-        prune_mon_closing(st, &look);
-        let pal = pal_window();
         let (w, h) = ((r.right - r.left).max(1), (r.bottom - r.top).max(1));
         gdi::with_glass_canvas(w, h, |c| {
-            paint_pop_contents(c, st, &look, pal);
-            if is_cascade_active(st) && !st.cascade.local_cards.is_empty() {
-                let mut shapes = [(RECT::default(), 0.0f32); MAX_CASCADE_DEPTH];
-                let n = st.cascade.local_cards.len().min(MAX_CASCADE_DEPTH);
-                for (dst, &cr) in shapes.iter_mut().zip(st.cascade.local_cards.iter()).take(n) {
-                    *dst = (cr, radius);
-                }
-                c.present_layered_glass_rects(
-                    hwnd,
-                    r.left,
-                    r.top,
-                    &shapes[..n],
-                    &st.cascade.local_bridges,
-                    true,
-                );
-            } else {
-                let full = [(c.size, radius)];
-                c.present_layered_glass_rects(hwnd, r.left, r.top, &full, &[], true);
-            }
+            paint_pop_contents(c, st, look.as_ref(), pal_window(), radius);
+            present_pop(c, st, hwnd, r, radius);
         });
-    });
-}
-
-pub(super) fn paint_pop_window(hwnd: HWND) {
-    let look = pop_look();
-    with(|st| {
-        prune_mon_closing(st, &look);
-        let px = gdi::scale(st.owner);
-        let pal = pal_window();
-        let glass = st.pop_glass && theme::transparency_enabled();
-        let (tint, tint_a) = if glass {
-            (pal.glass_tint, pal.glass_pop_a)
-        } else {
-            (pal.pop_bg, 1.0)
-        };
-        let c = Canvas::begin_glass(hwnd, rgb(tint), tint_a);
-        if glass {
-            paint_glass_frame(&c, &px, pal);
-        }
-        paint_pop_contents(&c, st, &look, pal);
     });
 }
 
@@ -2254,30 +2073,12 @@ fn paint_tip_layered(hwnd: HWND, r: RECT, radius: f32) {
         let (w, h) = ((r.right - r.left).max(1), (r.bottom - r.top).max(1));
         let f = MeasureDc::ensure(st, &px, IN_BAR.font).regular;
         gdi::with_glass_canvas(w, h, |c| {
-            let sz = c.size;
-            paint_tip(c, &sz, &px, f, &st.tip_text, pal);
+            if !st.tip_gpu_glass {
+                paint_solid_card(c, radius, pal.pop_bg, pal);
+            }
+            c.text(&c.size, &st.tip_text, f, rgb(pal.text), true);
             c.present_layered_glass(hwnd, r.left, r.top, radius, false);
         });
-    });
-}
-
-pub(super) fn paint_tip_window(hwnd: HWND) {
-    with(|st| {
-        let px = gdi::scale(st.owner);
-        let pal = pal_window();
-        let glass = st.tip_glass && theme::transparency_enabled();
-        let (tint, tint_a) = if glass {
-            (pal.glass_tint, pal.glass_bar_a)
-        } else {
-            (pal.pop_bg, 1.0)
-        };
-        let c = Canvas::begin_glass(hwnd, rgb(tint), tint_a);
-        if glass {
-            paint_glass_frame(&c, &px, pal);
-        }
-        let f = MeasureDc::ensure(st, &px, IN_BAR.font).regular;
-        let r = c.size;
-        paint_tip(&c, &r, &px, f, &st.tip_text, pal);
     });
 }
 

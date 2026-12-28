@@ -9,7 +9,7 @@ use std::{
 use windows::{
     Win32::{
         Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
-        Graphics::Gdi::{InvalidateRect, ScreenToClient, UpdateWindow, ValidateRect},
+        Graphics::Gdi::{ScreenToClient, ValidateRect},
         System::LibraryLoader::GetModuleHandleW,
         UI::{
             Input::KeyboardAndMouse::{
@@ -335,8 +335,8 @@ pub(crate) fn open(owner: HWND) -> windows::core::Result<()> {
             };
             RegisterClassW(&wc);
         }
-        let glass_style = WS_POPUP | WS_THICKFRAME | WS_CLIPCHILDREN;
-        let glass_ex = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+        let glass_style = WS_POPUP | WS_CLIPCHILDREN;
+        let glass_ex = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
         let hwnd = CreateWindowExW(
             glass_ex,
             bar_class,
@@ -393,9 +393,6 @@ pub(crate) fn open(owner: HWND) -> windows::core::Result<()> {
             Some(inst.into()),
             None,
         )?;
-        let bar_glass = theme::floating_backdrop(hwnd);
-        let pop_glass = theme::floating_backdrop(pop_hwnd);
-        let tip_glass = theme::floating_backdrop(tip_hwnd);
 
         let now = Instant::now();
         native_ctx.toolbar.state.replace(Some(State {
@@ -444,9 +441,6 @@ pub(crate) fn open(owner: HWND) -> windows::core::Result<()> {
             pop_hwnd,
             tip_hwnd,
             tab_hwnd,
-            bar_glass,
-            pop_glass,
-            tip_glass,
             bar_gpu_glass: false,
             pop_gpu_glass: false,
             tip_gpu_glass: false,
@@ -1145,16 +1139,10 @@ unsafe fn wndproc_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESU
     let native_ctx = crate::window::ui_ctx();
     unsafe {
         match msg {
-            WM_NCCALCSIZE => LRESULT(0),
             WM_NCHITTEST => LRESULT(HTCLIENT as isize),
             WM_ERASEBKGND => LRESULT(1),
-            WM_NCACTIVATE => DefWindowProcW(hwnd, WM_NCACTIVATE, WPARAM(1), lp),
             WM_PAINT => {
-                if with(|s| s.bar_gpu_glass).unwrap_or(false) {
-                    let _ = ValidateRect(Some(hwnd), None);
-                } else {
-                    paint_bar_window(hwnd);
-                }
+                let _ = ValidateRect(Some(hwnd), None);
                 LRESULT(0)
             }
             WM_TIMER => {
@@ -1306,21 +1294,19 @@ unsafe fn wndproc_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESU
 }
 
 fn repaint_pop_now(hwnd: HWND) {
-    let (gpu_glass, panel_rect, owner) = with(|s| (s.pop_gpu_glass, s.panel_screen, s.owner))
-        .unwrap_or((false, None, HWND::default()));
-    if gpu_glass && let Some(r) = panel_rect {
+    if let Some((Some(r), owner)) = with(|s| (s.panel_screen, s.owner)) {
         let px = gdi::scale(owner);
         paint_pop_layered(hwnd, r, px(14) as f32);
-    } else {
-        unsafe {
-            let _ = InvalidateRect(Some(hwnd), None, false);
-            let _ = UpdateWindow(hwnd);
-        }
     }
 }
 
 fn animate_pop(hwnd: HWND) {
     let (repaint, keep, pop_hwnd) = with(|s| {
+        if !is_cascade_active(s) {
+            s.cascade.pills = Default::default();
+            s.cascade.anim_running = false;
+            return (false, false, HWND::default());
+        }
         let (repaint, keep) = step_cascade_anim(s);
         (repaint, keep, s.pop_hwnd)
     })
@@ -1382,17 +1368,11 @@ unsafe extern "system" fn pop_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
 unsafe fn pop_wndproc_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
         match msg {
-            WM_NCCALCSIZE => LRESULT(0),
             WM_NCHITTEST => LRESULT(HTCLIENT as isize),
             WM_ERASEBKGND => LRESULT(1),
-            WM_NCACTIVATE => DefWindowProcW(hwnd, WM_NCACTIVATE, WPARAM(1), lp),
             WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
             WM_PAINT => {
-                if with(|s| s.pop_gpu_glass).unwrap_or(false) {
-                    let _ = ValidateRect(Some(hwnd), None);
-                } else {
-                    paint_pop_window(hwnd);
-                }
+                let _ = ValidateRect(Some(hwnd), None);
                 LRESULT(0)
             }
             WM_SETCURSOR => {
@@ -1615,7 +1595,7 @@ unsafe fn pop_wndproc_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
     }
 }
 
-/// Tooltip window proc (click-through Acrylic pill).
+/// Tooltip window proc (click-through layered pill).
 unsafe extern "system" fn tip_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     crate::window::dispatch_ui(hwnd, msg, wp, lp, tip_wndproc_message)
 }
@@ -1623,17 +1603,11 @@ unsafe extern "system" fn tip_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
 unsafe fn tip_wndproc_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
         match msg {
-            WM_NCCALCSIZE => LRESULT(0),
             WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
             WM_ERASEBKGND => LRESULT(1),
-            WM_NCACTIVATE => DefWindowProcW(hwnd, WM_NCACTIVATE, WPARAM(1), lp),
             WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
             WM_PAINT => {
-                if with(|s| s.tip_gpu_glass).unwrap_or(false) {
-                    let _ = ValidateRect(Some(hwnd), None);
-                } else {
-                    paint_tip_window(hwnd);
-                }
+                let _ = ValidateRect(Some(hwnd), None);
                 LRESULT(0)
             }
             _ => DefWindowProcW(hwnd, msg, wp, lp),

@@ -1400,8 +1400,7 @@ pub(super) fn paint_cascade_cached(
     let m = CardMetrics::new(px);
     let light = theme::viewer_light();
     let blue_pill = if light { 0x007AFF } else { 0x0A84FF };
-    let is_gpu_glass = st.pop_gpu_glass;
-    let on_glass = is_gpu_glass || st.pop_glass;
+    let on_glass = st.pop_gpu_glass;
     // Higher-contrast secondary/section/icon inks over translucent glass so bright
     // backgrounds behind the popup never wash out subtitles or section headers.
     let glass_sub_fg = if on_glass {
@@ -1437,13 +1436,13 @@ pub(super) fn paint_cascade_cached(
             c.clear_rect(card_r);
         }
         // In non-GPU fallback mode, paint each card's own rounded background and glass rim.
-        if !is_gpu_glass {
-            let bg = if st.pop_glass && theme::transparency_enabled() {
-                (rgb(pal.glass_tint), pal.glass_pop_a)
-            } else {
-                (rgb(pal.pop_bg), 1.0)
-            };
-            c.round_alpha(card_r, m.card_radius, Some(bg), Some((rgb(pal.glass_rim_top.0), pal.glass_rim_top.1, 1)));
+        if !on_glass {
+            c.round_alpha(
+                card_r,
+                m.card_radius,
+                Some((rgb(pal.pop_bg), 1.0)),
+                Some((rgb(pal.glass_rim_top.0), pal.glass_rim_top.1, 1)),
+            );
         }
 
         // Paint gliding macOS system-blue hover pill behind rows for this card depth.

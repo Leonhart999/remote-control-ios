@@ -262,7 +262,6 @@ pub(super) enum MonElem {
 
 pub(super) struct MonLayout {
     pub(super) size: (i32, i32),
-    pub(super) radius: i32,
     pub(super) elems: Vec<MonElem>,
 }
 
@@ -673,7 +672,7 @@ pub(super) fn monitor_create_layout_with_dc(
             }
         }
     }
-    MonLayout { size: (w, y + pad), radius: px(12), elems }
+    MonLayout { size: (w, y + pad), elems }
 }
 
 pub(super) fn more_guide_layout_with_dc(
@@ -757,7 +756,7 @@ fn more_guide_layout(c: &Canvas, fonts: PopupFonts, px: &dyn Fn(i32) -> i32, pal
         y += px(20);
     }
 
-    MonLayout { size: (w, y + pad), radius: px(12), elems }
+    MonLayout { size: (w, y + pad), elems }
 }
 
 pub(super) fn no_display_card_layout_with_dc(
@@ -809,7 +808,7 @@ pub(super) fn no_display_card_layout_with_dc(
             MonAction::CancelNoDisplayCreate,
             &mut elems,
         );
-        return MonLayout { size: (w, y + px(14)), radius: px(14), elems };
+        return MonLayout { size: (w, y + px(14)), elems };
     }
 
     // Centered hint card
@@ -889,7 +888,7 @@ pub(super) fn no_display_card_layout_with_dc(
         y += bh;
     }
 
-    MonLayout { size: (w, y + pad), radius: px(14), elems }
+    MonLayout { size: (w, y + pad), elems }
 }
 
 pub(super) fn paint_action_icon(c: &Canvas, px: &dyn Fn(i32) -> i32, cx: i32, cy: i32, kind: ActionIconKind, color: u32) {
@@ -1211,11 +1210,7 @@ pub(super) fn paint_mon_layout_with_fonts(
     let pick_font = |mf: MonFont| fonts.pick(mf);
     let f_sm = fonts.small;
     let (dx, dy) = (at.x, at.y);
-    let glass = c.is_glass();
-    if !glass {
-        let r = rect(dx, dy, dx + m.size.0, dy + m.size.1);
-        c.round(&r, m.radius, Some(rgb(pal.pop_bg)), None);
-    }
+    let glass = st.pop_gpu_glass;
     for elem in &m.elems {
         match elem {
             MonElem::Fill { r: er, radius, fill, outline } => {

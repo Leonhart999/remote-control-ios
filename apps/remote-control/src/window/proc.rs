@@ -560,9 +560,8 @@ unsafe fn wndproc_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) 
             return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
         }
         WM_SETTINGCHANGE => {
-            if theme::refresh_transparency() {
-                crate::toolbar::refresh();
-            }
+            theme::refresh_transparency();
+            crate::toolbar::follow();
             return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
         }
         WM_DPICHANGED => {

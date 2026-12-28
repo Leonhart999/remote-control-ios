@@ -1,9 +1,6 @@
 use std::{collections::HashSet, time::Instant};
 
-use windows::Win32::{
-    Foundation::{HWND, LPARAM, POINT, RECT},
-    UI::WindowsAndMessaging::{SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER},
-};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
 
 use super::actions::{MonEffect, run_mon_action, slider_at, slider_vol};
 use super::*;
@@ -61,9 +58,6 @@ pub(super) fn test_state() -> State {
         pop_hwnd: HWND::default(),
         tip_hwnd: HWND::default(),
         tab_hwnd: HWND::default(),
-        bar_glass: false,
-        pop_glass: false,
-        tip_glass: false,
         bar_gpu_glass: false,
         pop_gpu_glass: false,
         tip_gpu_glass: false,
@@ -686,6 +680,75 @@ fn paint_test_cascade(st: &mut State, px: &dyn Fn(i32) -> i32) {
     paint_cascade_cached(&c, st, px, fonts, &PAL_DARK);
 }
 
+// Read the actual premultiplied ARGB, not a screenshot (which discards alpha).
+fn dib_pixel(c: &Canvas, x: i32, y: i32) -> u32 {
+    use windows::Win32::Graphics::Gdi::{BITMAP, GdiFlush, GetCurrentObject, GetObjectW, OBJ_BITMAP};
+
+    let mut bm = BITMAP::default();
+    unsafe {
+        let _ = GdiFlush();
+        let bmp = GetCurrentObject(c.dc, OBJ_BITMAP);
+        let size = size_of::<BITMAP>() as i32;
+        assert_eq!(GetObjectW(bmp, size, Some((&raw mut bm).cast())), size);
+        assert_eq!(bm.bmBitsPixel, 32);
+        assert!(!bm.bmBits.is_null() && (0..bm.bmWidth).contains(&x) && (0..bm.bmHeight).contains(&y));
+        *bm.bmBits.cast::<u32>().add((y * (bm.bmWidthBytes / 4) + x) as usize)
+    }
+}
+
+#[test]
+fn solid_cascade_keeps_child_air_clear_and_only_the_bridge_hittable() {
+    let mut st = test_state();
+    st.menu = true;
+    st.cascade.open_path.push("pic_mbps".into());
+    let look = test_look();
+    let px = crate::gdi::scale(st.owner);
+    let radius = px(14) as f32;
+    let r = plan_cascade_layout(&mut st, &px, &look, px(18), px(36), rect(0, 0, px(1100), px(800)))
+        .unwrap().union_screen;
+    let [root, child] = st.cascade.local_cards[..] else { panic!("expected two cards") };
+    let [bridge] = st.cascade.local_bridges[..] else { panic!("expected one bridge") };
+    let mx = |r: RECT| (r.left + r.right) / 2;
+    assert!(child.top > root.top && child.left > root.right);
+
+    for snapshot in [Some(&look), None] { // First paint and cached hover redraw.
+        let c = Canvas::offscreen_glass(r.right - r.left, r.bottom - r.top);
+        paint_pop_contents(&c, &mut st, snapshot, &PAL_DARK, radius);
+        assert_eq!(dib_pixel(&c, mx(child), root.top), 0, "no union fill before clipping");
+        // Submit to a hidden private HWND and verify Windows took the bounds as well as the DIB.
+        unsafe {
+            use windows::{core::w, Win32::UI::WindowsAndMessaging::*};
+            let hwnd = CreateWindowExW(WS_EX_LAYERED, w!("STATIC"), None, WS_POPUP,
+                0, 0, 1, 1, None, None, None, None).unwrap();
+            present_pop(&c, &st, hwnd, r, radius);
+            let mut bounds = RECT::default();
+            GetWindowRect(hwnd, &mut bounds).unwrap();
+            DestroyWindow(hwnd).unwrap();
+            assert_eq!(bounds, r);
+        }
+        for card in [root, child] {
+            assert_eq!(dib_pixel(&c, mx(card), card.top + px(2)), 0xff00_0000 | PAL_DARK.pop_bg);
+        }
+        assert_eq!(dib_pixel(&c, mx(child), root.top), 0);
+        assert_eq!(dib_pixel(&c, mx(bridge), child.top + px(2)), 0x0100_0000);
+    }
+}
+
+#[test]
+fn single_popup_backplate_is_solid_only_without_gpu_glass() {
+    let mut st = test_state();
+    st.monitor_menu = false;
+    st.files_menu = true;
+    let look = test_look();
+    for gpu in [false, true] {
+        st.pop_gpu_glass = gpu;
+        let c = Canvas::offscreen_glass(244, 140);
+        paint_pop_contents(&c, &mut st, Some(&look), &PAL_DARK, 14.0);
+        assert_eq!(dib_pixel(&c, 122, 3), if gpu { 0 } else { 0xff00_0000 | PAL_DARK.pop_bg });
+        assert_eq!(dib_pixel(&c, 0, 0), 0);
+    }
+}
+
 #[test]
 fn picture_menu_fits_all_bitrate_cap_presets() {
     for scale in [100, 150] {
@@ -753,48 +816,38 @@ fn plan_window_op_avoids_redundant_zorder_and_repaint() {
     // Visible window with unchanged bounds and no dirty content: total no-op.
     assert_eq!(
         plan_window_op(true, Some(r), r, false),
-        WindowOp { pre_bounds: false, show_top: false, reposition: None, paint: false }
+        WindowOp { show_top: false, move_only: false, paint: false }
     );
 
     // Visible window with unchanged bounds and dirty content: repaint only, no SetWindowPos.
     assert_eq!(
         plan_window_op(true, Some(r), r, true),
-        WindowOp { pre_bounds: false, show_top: false, reposition: None, paint: true }
+        WindowOp { show_top: false, move_only: false, paint: true }
     );
 
-    // Visible window translated only: move with SWP_NOZORDER | SWP_NOSIZE, skip repaint.
+    // Visible window translated only: move without repainting or touching Z-order.
     let moved = rect(120, 40, 420, 240);
     assert_eq!(
         plan_window_op(true, Some(r), moved, false),
-        WindowOp {
-            pre_bounds: false,
-            show_top: false,
-            reposition: Some(SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSIZE),
-            paint: false,
-        }
+        WindowOp { show_top: false, move_only: true, paint: false }
     );
 
-    // Visible window resized: reposition with SWP_NOZORDER | SWP_NOMOVE, force repaint.
+    // Resizing repaints at the target bounds via UpdateLayeredWindow; no extra SetWindowPos.
     let resized = rect(100, 40, 420, 280);
     assert_eq!(
         plan_window_op(true, Some(r), resized, false),
-        WindowOp {
-            pre_bounds: false,
-            show_top: false,
-            reposition: Some(SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOMOVE),
-            paint: true,
-        }
+        WindowOp { show_top: false, move_only: false, paint: true }
     );
 
-    // Hidden window becoming visible with new size: apply bounds while hidden first, then show + paint.
+    // Hidden window becoming visible with new size: paint at final bounds while hidden, then show once.
     assert_eq!(
         plan_window_op(false, Some(r), resized, false),
-        WindowOp { pre_bounds: true, show_top: true, reposition: None, paint: true }
+        WindowOp { show_top: true, move_only: false, paint: true }
     );
 
-    // Hidden window becoming visible at same bounds: show once + paint without extra pre_bounds.
+    // Hidden window becoming visible at same bounds: paint and show once, without a separate move.
     assert_eq!(
         plan_window_op(false, Some(r), r, false),
-        WindowOp { pre_bounds: false, show_top: true, reposition: None, paint: true }
+        WindowOp { show_top: true, move_only: false, paint: true }
     );
 }

@@ -123,5 +123,5 @@ pub(super) fn guide_layout(c: &Canvas, fonts: PopupFonts, px: &dyn Fn(i32) -> i3
         });
         y += px(20);
     }
-    MonLayout { size: (w, y + pad), radius: px(12), elems }
+    MonLayout { size: (w, y + pad), elems }
 }
