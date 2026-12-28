@@ -4832,6 +4832,7 @@ name = "rc-files"
 version = "1.5.6"
 dependencies = [
  "anyhow",
+ "futures-util",
  "iroh",
  "rc-net",
  "rc-proto",
@@ -4903,6 +4904,7 @@ dependencies = [
  "anyhow",
  "base64 0.22.1",
  "fastrand",
+ "futures-util",
  "iroh",
  "iroh-base",
  "noq-proto",

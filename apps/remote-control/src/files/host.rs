@@ -5,7 +5,7 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use iroh::{EndpointId, endpoint::Connection};
 use rc_files::{RecvOutcome, TransferJobSnapshot};
 use tokio_util::sync::CancellationToken;
@@ -74,17 +74,22 @@ impl Host {
         id: EndpointId,
         service: bool,
         configured: Option<String>,
-        access: impl Fn() -> F + Send + Sync + 'static,
-        on_complete: impl Fn(TransferJobSnapshot) + Send + Sync + 'static,
+        access: impl Fn() -> F,
+        on_complete: impl FnOnce(TransferJobSnapshot),
     ) -> Result<()>
     where
-        F: std::future::Future<Output = Option<bool>> + Send + 'static,
+        F: std::future::Future<Output = Result<bool, u32>>,
     {
-        let allow_public = access().await.context("file permission changed")?;
+        let allow_public = access().await.map_err(|code| {
+            conn.close(code.into(), crate::net::close_text(code).as_bytes());
+            anyhow::anyhow!("{}", crate::net::close_text(code))
+        })?;
         let scope = tokio::task::spawn_blocking(move || {
             Scope::load(service, configured.as_deref(), allow_public)
         })
-        .await??;
+        .await?.inspect_err(|_| {
+            conn.close(crate::net::CLOSE_DENIED.into(), b"file scope unavailable");
+        })?;
         if conn.close_reason().is_some() {
             return Ok(());
         }
@@ -95,29 +100,20 @@ impl Host {
         #[cfg(win_mac_desktop)]
         let _receiving = Arc::clone(&self.receiving);
 
-        let guard_cancel = cancel.clone();
-        let guard_conn = conn.clone();
-        let has_home = scope.has_user_home;
-        let monitor = tokio::spawn(async move {
+        let revoked = async {
             let mut tick = tokio::time::interval(Duration::from_millis(300));
             loop {
-                tokio::select! {
-                    _ = guard_cancel.cancelled() => break,
-                    _ = guard_conn.closed() => break,
-                    _ = tick.tick() => {
-                        let ok = access().await.is_some_and(|public| public || has_home);
-                        if !ok {
-                            guard_conn.close(crate::net::CLOSE_DENIED.into(), b"file access revoked");
-                            guard_cancel.cancel();
-                            break;
-                        }
-                    }
+                tick.tick().await;
+                match access().await {
+                    Ok(public) if public || scope.has_user_home => continue,
+                    Ok(_) => break crate::net::CLOSE_DENIED,
+                    Err(code) => break code,
                 }
             }
-        });
+        };
 
         let hub = self.hub.clone();
-        let outcome = rc_files::recv_batch(
+        let receive = rc_files::recv_batch(
             conn,
             id.to_string(),
             job_id.clone(),
@@ -126,18 +122,27 @@ impl Host {
             cancel.clone(),
             move |snap| hub.upsert(snap),
             |_| anyhow::bail!("text is not accepted on file upload connection"),
-        )
-        .await;
-
-        cancel.cancel();
-        monitor.abort();
+        );
+        tokio::pin!(receive);
+        let outcome = tokio::select! {
+            biased;
+            code = revoked => {
+                conn.close(code.into(), crate::net::close_text(code).as_bytes());
+                cancel.cancel();
+                // The connection is already closed with the revocation code; drain local cleanup briefly.
+                let drained = tokio::time::timeout(Duration::from_millis(350), &mut receive).await;
+                match drained { Ok(r) => r, Err(_) => receive.await }
+            }
+            result = &mut receive => result,
+        };
         self.hub.finish_cancel(&job_id);
 
-        if let Ok(RecvOutcome::Files(snap)) = outcome {
+        if let RecvOutcome::Files(snap) = outcome?
+            && snap.phase == rc_files::Phase::Completed
+        {
             on_complete(snap);
-            return Ok(());
         }
-        outcome.map(|_| ())
+        Ok(())
     }
 }
 

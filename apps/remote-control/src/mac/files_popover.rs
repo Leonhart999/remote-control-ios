@@ -202,7 +202,7 @@ fn job_detail(job: &TransferJobSnapshot) -> (String, &'static str, Retained<NSCo
     match job.phase {
         Phase::Preparing | Phase::Transferring | Phase::Reconnecting => {
             let text = match job.phase {
-                Phase::Reconnecting => tr("重连中…", "Reconnecting…").into(),
+                Phase::Reconnecting => crate::view::reconnecting_file_line(job),
                 Phase::Preparing => tr("准备中…", "Preparing…").into(),
                 _ => match job.eta_secs.filter(|&s| s > 0) {
                     Some(eta) => format!("{} · {}", job.progress_line(), fmt_eta(eta)),
@@ -547,12 +547,14 @@ impl FilesPopover {
 fn update_row(row: &mut JobRowUi, job: &TransferJobSnapshot) {
     let (detail_text, icon_name, icon_color, action, btn_spec) = job_detail(job);
     row.title.setStringValue(&NSString::from_str(&job.title));
-    row.detail.setStringValue(&NSString::from_str(&detail_text));
+    let detail = NSString::from_str(&detail_text);
+    row.detail.setStringValue(&detail);
+    row.detail.setToolTip(Some(&detail));
     if let Some(img) = super::symbol_image(icon_name, 13.0, None, Some(&icon_color)) {
         row.icon.setImage(Some(&img));
     }
     if let Some(bar) = row.progress.as_ref() {
-        let indet = matches!(job.phase, Phase::Preparing | Phase::Reconnecting) || job.bytes_total == 0;
+        let indet = job.phase == Phase::Preparing || job.bytes_total == 0;
         if bar.isIndeterminate() != indet {
             bar.setIndeterminate(indet);
             unsafe {

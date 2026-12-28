@@ -1611,7 +1611,8 @@ impl ToolbarUi {
                         ui.painter().rect_filled(fill_rect, CornerRadius::same(2), fill);
                     }
                     let (line, col) = match job.phase {
-                        Phase::Reconnecting => (tr("重连中…", "Reconnecting…").to_string(), pal.amber),
+                        Phase::Preparing => (tr("准备中…", "Preparing…").into(), pal.text2),
+                        Phase::Reconnecting => (crate::view::reconnecting_file_line(job), pal.amber),
                         Phase::Failed => (
                             job.error_message
                                 .clone()

@@ -775,16 +775,38 @@ pub fn has_direct_path(conn: &Connection) -> bool {
     conn.paths().iter().any(|p| matches!(p.remote_addr(), TransportAddr::Ip(_)))
 }
 
-/// Strictly allows direct or self-hosted relay paths for file data; never public relays.
-pub fn is_file_path_allowed(conn: &Connection) -> bool {
-    match selected_path(conn).0 {
-        PathKind::Direct | PathKind::Relay => true,
-        PathKind::Public => false,
-        PathKind::None => conn
-            .paths()
-            .iter()
-            .any(|p| matches!(path_kind(p.remote_addr()), PathKind::Direct | PathKind::Relay)),
+pub const FILE_PATH_UPGRADE_GRACE: Duration = Duration::from_secs(7);
+pub const FILE_PATH_ERR: &str = "仅支持直连或自建中转，公网中转不传输文件";
+
+fn file_addr_allowed(addr: &TransportAddr) -> bool {
+    match addr {
+        TransportAddr::Ip(_) => true,
+        TransportAddr::Relay(url) => public_index(url).is_none(),
+        _ => false,
     }
+}
+
+/// Only the selected path can authorize file data; an open backup path cannot.
+pub fn is_file_path_allowed(conn: &Connection) -> bool {
+    conn.paths().iter().any(|p| p.is_selected() && file_addr_allowed(p.remote_addr()))
+}
+
+/// Wait for an allowed selected path without opening a stream or sending payload.
+pub async fn wait_file_path_allowed(conn: &Connection, grace: Duration) -> anyhow::Result<()> {
+    use futures_util::StreamExt;
+
+    let mut paths = conn.paths_stream(); // The first poll includes the current paths.
+    tokio::time::timeout(grace, async {
+        loop {
+            tokio::select! {
+                biased;
+                reason = conn.closed() => return Err(reason.into()),
+                Some(_) = paths.next() => {
+                    if is_file_path_allowed(conn) { return Ok(()); }
+                }
+            }
+        }
+    }).await.map_err(|_| anyhow::anyhow!(FILE_PATH_ERR))?
 }
 
 /// Whether the connection has a path open through one of `relay`'s addresses.
@@ -1091,6 +1113,64 @@ mod tests {
         let recovered = r.push(160.0);
         assert!(recovered <= steady);
         assert_eq!(r.get_i32(), Some(recovered.round() as i32));
+    }
+
+    #[test]
+    fn file_path_policy_rejects_public_relays() {
+        for url in public_relays() {
+            assert!(!file_addr_allowed(&TransportAddr::Relay(url)));
+        }
+        assert!(file_addr_allowed(&TransportAddr::Relay("https://relay.example/".parse().unwrap())));
+    }
+
+    #[test]
+    fn file_path_waits_for_selection_and_preserves_peer_close() {
+        use iroh::endpoint::{RelayMode, presets, transports::{PathSelection, PathSelectionContext, PathSelector}};
+
+        #[derive(Debug, Default)]
+        struct SelectDirect(AtomicBool);
+        impl PathSelector for SelectDirect {
+            fn select(&self, ctx: &PathSelectionContext<'_>) -> PathSelection {
+                let mut choice = PathSelection::none();
+                if self.0.load(Ordering::Relaxed) && let Some(path) = ctx.paths().next() {
+                    choice.set(&path);
+                }
+                choice
+            }
+        }
+
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+            let client_gate = Arc::new(SelectDirect::default());
+            let builder = |gate: Arc<SelectDirect>| Endpoint::builder(presets::Minimal)
+                .relay_mode(RelayMode::Disabled).clear_ip_transports().bind_addr("127.0.0.1:0").unwrap()
+                .path_selector(gate);
+            let client = builder(client_gate.clone()).bind().await.unwrap();
+            let alpn = rc_proto::files::FILES_ALPN;
+            let host = builder(Arc::default()).alpns(vec![alpn.to_vec()]).bind().await.unwrap();
+            let target = EndpointAddr::new(host.id()).with_ip_addr(host.bound_sockets()[0]);
+            let (out, incoming) = tokio::join!(client.connect(target, alpn), async {
+                host.accept().await.unwrap().await.unwrap()
+            });
+            let out = out.unwrap();
+            assert!(has_direct_path(&out));
+            let denied = wait_file_path_allowed(&out, Duration::from_millis(20)).await.unwrap_err();
+            assert_eq!(denied.to_string(), FILE_PATH_ERR);
+
+            let (upgraded, ()) = tokio::join!(wait_file_path_allowed(&out, FILE_PATH_UPGRADE_GRACE), async {
+                tokio::task::yield_now().await;
+                client_gate.0.store(true, Ordering::Relaxed);
+            });
+            upgraded.unwrap();
+            wait_file_path_allowed(&out, Duration::ZERO).await.unwrap();
+
+            let (closed, ()) = tokio::join!(wait_file_path_allowed(&incoming, FILE_PATH_UPGRADE_GRACE), async {
+                tokio::task::yield_now().await;
+                out.close(73u32.into(), b"fixture closed");
+            });
+            let err = closed.unwrap_err();
+            assert!(matches!(err.downcast_ref::<ConnectionError>(), Some(ConnectionError::ApplicationClosed(c))
+                if c.error_code == 73u32.into() && c.reason.as_ref() == b"fixture closed"));
+        });
     }
 
     #[test]

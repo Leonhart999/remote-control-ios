@@ -129,13 +129,10 @@ pub(super) fn badge(jobs: &[&TransferJobSnapshot]) -> Option<String> {
     let (_, job) = active?;
     let text = match job.phase {
         Phase::Transferring => job.progress_line(),
-        Phase::Reconnecting => format!(
-            "{} {}",
-            tr("重连中…", "Reconnecting…"),
-            job.progress_line()
-        ),
-        Phase::Preparing => tr("准备发送…", "Preparing…").to_owned(),
-        Phase::Failed => tr("传输失败（点击重试）", "Transfer failed (click to retry)").to_owned(),
+        Phase::Reconnecting => crate::view::reconnecting_file_line(job),
+        Phase::Preparing => tr("准备中…", "Preparing…").to_owned(),
+        Phase::Failed if job.can_retry => tr("传输失败（点击重试）", "Transfer failed (click to retry)").to_owned(),
+        Phase::Failed => tr("传输失败", "Transfer failed").to_owned(),
         Phase::Completed | Phase::Cancelled => return None,
     };
     Some(text)
@@ -182,7 +179,8 @@ pub(super) fn job_menu(button: &egui::Response, jobs: &[&TransferJobSnapshot]) -
                             ui.add(egui::ProgressBar::new(frac).desired_height(6.0));
                         }
                         let detail = match job.phase {
-                            Phase::Reconnecting => format!("{} · {}", tr("重连中…", "Reconnecting…"), job.progress_line()),
+                            Phase::Preparing => tr("准备中…", "Preparing…").into(),
+                            Phase::Reconnecting => crate::view::reconnecting_file_line(job),
                             Phase::Failed => job.error_message.clone().unwrap_or_else(|| tr("传输失败", "Failed").into()),
                             Phase::Cancelled => tr("已取消", "Cancelled").into(),
                             Phase::Completed => tr("已完成", "Completed").into(),
@@ -423,9 +421,9 @@ mod tests {
     }
 
     #[test]
-    fn reconnecting_badge_uses_progress_line() {
+    fn file_badges_distinguish_progress_reason_and_retry() {
         use crate::files::api::Direction;
-        let job = TransferJobSnapshot {
+        let mut job = TransferJobSnapshot {
             job_id: "j1".into(),
             peer_id: "peer".into(),
             direction: Direction::Send,
@@ -447,5 +445,14 @@ mod tests {
         };
         let label = badge(&[&job]).unwrap();
         assert!(label.contains("50%"));
+        job.error_message = Some("link lost".into());
+        let label = badge(&[&job]).unwrap();
+        assert!(label.contains("50%") && label.contains("link lost"));
+        job.phase = Phase::Failed;
+        assert_eq!(badge(&[&job]).unwrap(), tr("传输失败", "Transfer failed"));
+        job.can_retry = true;
+        assert_eq!(badge(&[&job]).unwrap(), tr("传输失败（点击重试）", "Transfer failed (click to retry)"));
+        job.phase = Phase::Preparing;
+        assert_eq!(badge(&[&job]).unwrap(), tr("准备中…", "Preparing…"));
     }
 }

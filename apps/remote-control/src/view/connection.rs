@@ -159,7 +159,7 @@ impl Link {
         }
     }
 
-    fn dial_parts(&self, relay_only: bool) -> (Vec<SocketAddr>, Vec<RelayUrl>) {
+    pub(super) fn dial_parts(&self, relay_only: bool) -> (Vec<SocketAddr>, Vec<RelayUrl>) {
         self.dial_parts_with_primary(relay_only, &self.primary)
     }
 
@@ -260,31 +260,29 @@ impl Link {
     pub(super) fn proof(&self) -> String { self.relays.token.clone().unwrap_or_default() }
     pub(super) fn testing_relay(&self) -> bool { !self.primary.is_empty() }
 
-    /// Spawns a viewer-scoped file transfer worker whose dialer strictly excludes public relays.
-    fn spawn_file_worker(&self, rt: &tokio::runtime::Runtime) -> (crate::files::FileTransferHandle, tokio::task::JoinHandle<()>) {
+    fn reuses_secret_key(&self) -> bool {
+        #[cfg(windows)]
+        if self.source.is_some() {
+            return false;
+        }
+        true
+    }
+
+    /// Spawns a viewer-scoped file transfer worker sharing the active viewer endpoint and live route.
+    pub(super) fn spawn_file_worker(&self, rt: &tokio::runtime::Runtime, sh: Arc<Shared>) -> Arc<crate::files::TransferHub> {
         let (handle, rx) = crate::files::FileTransferHandle::channel();
         let hub = Arc::new(crate::files::TransferHub::new());
         let id = self.id;
-        let secret = self.secret.clone();
-        let primary = self.primary.clone();
-        #[cfg(windows)]
-        let source = self.source.clone();
-        let addrs = self.addrs.clone();
         let from_lobby = self.from_lobby;
-        let via: Vec<RelayUrl> = self.via.iter().filter(|u| net::public_index(u).is_none()).cloned().collect();
-        let mut policy = self.relays.clone();
-        policy.public = false;
-        policy.own.retain(|u| net::public_index(u).is_none());
-        policy.theirs.retain(|u| net::public_index(u).is_none());
-        let fallback_proof = self.proof();
         #[cfg(windows)]
         let win_handle = crate::window::bound_handle();
 
-        let task = rt.spawn(crate::session_log::task(crate::files::client::run(
+        let events = sh.clone();
+        rt.spawn(crate::session_log::task(crate::files::client::run(
             rx,
-            hub,
-            move |ev| {
-                if let crate::files::FileUiEvent::Jobs(jobs) = ev {
+            hub.clone(),
+            move |ev| match ev {
+                crate::files::FileUiEvent::Jobs(jobs) => {
                     #[cfg(windows)]
                     if let Some(w) = &win_handle {
                         w.with(|| crate::toolbar::set_file_jobs(jobs));
@@ -292,41 +290,39 @@ impl Link {
                     }
                     crate::toolbar::set_file_jobs(jobs);
                 }
+                crate::files::FileUiEvent::Error { message } => {
+                    *events.file_error.lock().unwrap() = Some((Instant::now(), message));
+                }
+                crate::files::FileUiEvent::Text { .. } => {}
             },
             move |_peer| {
-                let secret = secret.clone();
-                let primary = primary.clone();
-                #[cfg(windows)]
-                let source = source.clone();
-                let mut addrs = addrs.clone();
-                let via = via.clone();
-                let policy = policy.clone();
-                let fallback_proof = fallback_proof.clone();
+                let sh = sh.clone();
                 async move {
-                    #[cfg(windows)]
-                    let (ep, proof) = if let Some(source) = source {
-                        let mut policy = policy;
-                        policy.token = None;
-                        let out = source.open(policy, primary, false, false).await?;
-                        (out.endpoint, out.proof)
-                    } else {
-                        let key = secret.ok_or_else(|| anyhow!("missing viewer file key"))?;
-                        let ep = net::viewer_endpoint(key, &policy, true, Some(primary)).await?;
-                        (ep, fallback_proof)
+                    if sh.quit.load(Ordering::Acquire) {
+                        return Err(rc_files::DialError::Fatal("viewer closed".into()).into());
+                    }
+                    let active_ep = sh.active_ep.lock().unwrap().clone();
+                    let Some(lease) = active_ep.acquire_file_lease() else {
+                        return Err(rc_files::DialError::Transient("viewer route switching".into()).into());
                     };
-                    #[cfg(not(windows))]
-                    let (ep, proof) = {
-                        let key = secret.ok_or_else(|| anyhow!("missing viewer file key"))?;
-                        let ep = net::viewer_endpoint(key, &policy, true, Some(primary)).await?;
-                        (ep, fallback_proof)
-                    };
-                    if from_lobby {
-                        let forward = live_forward(id).await;
+                    let (mut addrs, via, relay_only) = sh.file_dial.lock().unwrap().clone();
+                    if from_lobby && !relay_only
+                        && let Some(reply) = local_node_reply(format!("dial-live-direct\t{id}")).await
+                        && let Some((_, forward)) = parse_direct_fields(&reply, net::is_physical_on_link)
+                    {
                         replace_forward(&mut addrs, forward);
-                        net::set_viewer_forward(ep.id(), id, forward);
+                        net::set_viewer_forward(active_ep.outbound.endpoint.id(), id, forward);
+                    }
+                    let active = sh.active_conn.lock().unwrap().clone();
+                    if !relay_only
+                        && active.close_reason().is_none()
+                        && let Some(addr) = rc_net::net::direct_addr(&active)
+                    {
+                        addrs.retain(|old| *old != addr);
+                        addrs.insert(0, addr);
                     }
                     let outcome = net::connect_with_fallback(
-                        &ep,
+                        &active_ep.outbound.endpoint,
                         id,
                         &addrs,
                         &via,
@@ -339,19 +335,32 @@ impl Link {
                     let conn = match outcome.result {
                         net::DialResult::Connected(c) => c,
                         net::DialResult::Failed(e) => {
-                            ep.close().await;
-                            return Err(e.into());
+                            let err: anyhow::Error = e.into();
+                            if !sh.quit.load(Ordering::Acquire)
+                                && err.chain().any(|c| matches!(
+                                    c.downcast_ref::<iroh::endpoint::ConnectionError>(),
+                                    Some(iroh::endpoint::ConnectionError::LocallyClosed)
+                                ))
+                            {
+                                return Err(rc_files::DialError::Transient(format!("{err:#}")).into());
+                            }
+                            return Err(err);
                         }
                         net::DialResult::TimedOut => {
-                            ep.close().await;
-                            bail!("file connection timed out");
+                            return Err(rc_files::DialError::Transient("file connection timed out".into()).into());
                         }
                     };
-                    Ok(crate::files::client::FileLink::delegated(conn, ep, proof))
+                    Ok(crate::files::client::FileLink::delegated(
+                        conn,
+                        active_ep.outbound.endpoint.clone(),
+                        active_ep.outbound.proof.clone(),
+                    )
+                    .with_lease(lease))
                 }
             },
         )));
-        (handle, task)
+        crate::toolbar::set_file_transfer(Some((id, handle)));
+        hub
     }
 }
 
@@ -831,20 +840,10 @@ fn run_core(a: &ViewArgs, #[cfg(windows)] input: Option<(crate::lobby::ViewerSou
         let first_stream = rt.block_on(while_open(Some(&conn), super::session::send_hello(&conn, hello, primary)))?;
         log!("viewer startup: QUIC connected in {dial_ms} ms via {} (rtt {}), funnel: [{}]",
             net::path_label(init_path), format_rtt_log(init_path, init_rtt_ms), format_dial_funnel(&initial_dial.funnel, retried));
-        let (file_handle, file_task) = link.spawn_file_worker(rt);
-        crate::toolbar::set_file_transfer(Some((a.id, file_handle)));
-        struct FileWorkerGuard(tokio::task::JoinHandle<()>);
-        impl Drop for FileWorkerGuard {
-            fn drop(&mut self) {
-                self.0.abort();
-                crate::toolbar::set_file_transfer(None);
-            }
-        }
-        let _file_worker = FileWorkerGuard(file_task);
         run_connected(
             rt,
             a,
-            Route { link, ep: ep.clone(), lease: lease.clone(), relay_only },
+            Route { link, ep: ep.clone(), lease: ActiveEndpoint::new(lease.clone()), relay_only },
             &conn,
             initial_dial,
             first_stream,
@@ -862,11 +861,112 @@ fn run_core(a: &ViewArgs, #[cfg(windows)] input: Option<(crate::lobby::ViewerSou
     r
 }
 
+struct LeaseState {
+    active: usize,
+    closing: bool,
+}
+
+struct FileLeaseInner {
+    state: Mutex<LeaseState>,
+    idle: tokio::sync::Notify,
+}
+
+struct FileEndpointLease(Arc<FileLeaseInner>);
+
+impl Drop for FileEndpointLease {
+    fn drop(&mut self) {
+        let mut st = self.0.state.lock().unwrap();
+        st.active = st.active.saturating_sub(1);
+        if st.active == 0 {
+            self.0.idle.notify_waiters();
+        }
+    }
+}
+
+/// Active viewer endpoint plus a lightweight lease counter protecting in-flight
+/// file transfers when `Route::switch` replaces a non-borrowed endpoint.
+#[derive(Clone)]
+pub(super) struct ActiveEndpoint {
+    pub(super) outbound: crate::lobby::OutboundEndpoint,
+    leases: Arc<FileLeaseInner>,
+}
+
+impl ActiveEndpoint {
+    pub(super) fn new(outbound: crate::lobby::OutboundEndpoint) -> Self {
+        Self {
+            outbound,
+            leases: Arc::new(FileLeaseInner {
+                state: Mutex::new(LeaseState { active: 0, closing: false }),
+                idle: tokio::sync::Notify::new(),
+            }),
+        }
+    }
+
+    pub(super) fn acquire_file_lease(&self) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
+        let mut st = self.leases.state.lock().unwrap();
+        if st.closing {
+            return None;
+        }
+        st.active += 1;
+        Some(Arc::new(FileEndpointLease(self.leases.clone())))
+    }
+
+    async fn wait_idle(leases: &FileLeaseInner) {
+        loop {
+            let notified = leases.idle.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if leases.state.lock().unwrap().active == 0 {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    pub(super) async fn close_sync(&self) {
+        if self.outbound.borrowed {
+            return;
+        }
+        self.leases.state.lock().unwrap().closing = true;
+        self.outbound.close_owned().await;
+    }
+
+    pub(super) async fn close_or_defer(&self) {
+        if self.outbound.borrowed {
+            return;
+        }
+        let active = {
+            let mut st = self.leases.state.lock().unwrap();
+            st.closing = true;
+            st.active
+        };
+        if active == 0 {
+            self.outbound.close_owned().await;
+            return;
+        }
+        let outbound = self.outbound.clone();
+        let leases = self.leases.clone();
+        tokio::spawn(async move {
+            Self::wait_idle(&leases).await;
+            outbound.close_owned().await;
+        });
+    }
+
+    pub(super) async fn close_with_grace(&self, grace: Duration) {
+        if self.outbound.borrowed {
+            return;
+        }
+        self.leases.state.lock().unwrap().closing = true;
+        let _ = tokio::time::timeout(grace, Self::wait_idle(&self.leases)).await;
+        self.outbound.close_owned().await;
+    }
+}
+
 /// The connection's endpoint and 线路, replaced when 线路 changes.
 pub(super) struct Route {
     pub(super) link: Link,
     pub(super) ep: Endpoint,
-    pub(super) lease: crate::lobby::OutboundEndpoint,
+    pub(super) lease: ActiveEndpoint,
     pub(super) relay_only: bool,
 }
 
@@ -886,9 +986,13 @@ impl Route {
     /// Over to `relay_only`: the old endpoint goes first, so the relays never
     /// see this session key twice.
     pub(super) async fn switch(&mut self, relay_only: bool) -> Result<()> {
-        self.lease.close_owned().await;
-        self.lease = self.link.open(relay_only).await?;
-        self.ep = self.lease.endpoint.clone();
+        if self.link.reuses_secret_key() {
+            self.lease.close_sync().await;
+        } else {
+            self.lease.close_or_defer().await;
+        }
+        self.lease = ActiveEndpoint::new(self.link.open(relay_only).await?);
+        self.ep = self.lease.outbound.endpoint.clone();
         self.relay_only = relay_only;
         Ok(())
     }
@@ -903,7 +1007,7 @@ impl Route {
     /// bounded so a stalled/absent pipe never blocks reconnect.
     pub(super) async fn refresh_from_node(&mut self) -> Result<()> {
         let changed = refresh_link_from_node(&mut self.link).await?;
-        if changed || self.lease.borrowed { self.switch(self.relay_only).await?; }
+        if changed || self.lease.outbound.borrowed { self.switch(self.relay_only).await?; }
         Ok(())
     }
 }

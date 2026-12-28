@@ -355,6 +355,10 @@ pub(super) fn run_connected(
         caps,
         active_conn: Mutex::new(conn.clone()),
         active_ep: Mutex::new(route.lease.clone()),
+        file_dial: Mutex::new({
+            let (addrs, via) = route.link.dial_parts(route.relay_only);
+            (addrs, via, route.relay_only)
+        }),
         reconnecting: AtomicBool::new(false),
         quit: AtomicBool::new(false),
         user_exit: AtomicBool::new(false),
@@ -372,6 +376,7 @@ pub(super) fn run_connected(
         paused: PauseStatus::default(),
         hint: Default::default(),
         no_sas: Mutex::default(),
+        file_error: Mutex::default(),
         gamepad: Mutex::default(),
         gamepad_ready: Arc::new(AtomicBool::new(false)),
         rx_events: Mutex::default(),
@@ -562,7 +567,7 @@ pub(super) fn run_connected(
                     }
                     tokio::time::sleep(Duration::from_secs(1).min(dl - now)).await;
                     if let Err(e) = route.refresh_from_node().await { log!("refresh route: {e:#}"); continue; }
-                    *sh.active_ep.lock().unwrap() = route.lease.clone();
+                    sh.sync_route(&route);
                     match route.dial(Duration::from_secs(5)).await {
                         net::DialResult::Connected(c) => return Ok(c),
                         net::DialResult::Failed(e) => log!("initial handoff reconnect dial failed: {e:#}"),
@@ -633,6 +638,7 @@ pub(super) fn run_connected(
     let render = if let Some(early) = early_render { early.attach(sh.clone(), frames.clone())? } else { cold_render()? };
     #[cfg(not(windows))]
     let render = cold_render()?;
+    let file_hub = (!a.view_only).then(|| route.link.spawn_file_worker(rt, sh.clone()));
     {
         let sh = sh.clone();
         rt.spawn(crate::session_log::task(async move {
@@ -728,7 +734,7 @@ pub(super) fn run_connected(
                             }
                             crate::quality::line_used(back, true);
                         }
-                        *sh.active_ep.lock().unwrap() = route.lease.clone();
+                        sh.sync_route(&route);
                     }
                     Err(reason) => {
                         if let Some(clipboard) = &clipboard { clipboard.disconnect(); }
@@ -841,7 +847,7 @@ pub(super) fn run_connected(
                             log!("route: {e:#}");
                             break;
                         }
-                        *sh.active_ep.lock().unwrap() = route.lease.clone();
+                        sh.sync_route(&route);
                         crate::quality::line_used(false, true);
                     }
                     // The first try at once after a 线路 change or a lost
@@ -860,7 +866,7 @@ pub(super) fn run_connected(
                     }
 
                     if let Err(e) = route.refresh_from_node().await { log!("refresh route: {e:#}"); continue; }
-                    *sh.active_ep.lock().unwrap() = route.lease.clone();
+                    sh.sync_route(&route);
                     if sh.quit.load(Ordering::Relaxed) || wstate.closed.load(Ordering::Relaxed) {
                         return;
                     }
@@ -1109,6 +1115,10 @@ pub(super) fn run_connected(
     let voluntary = wstate.closed.load(Ordering::Acquire) && !sh.quit.load(Ordering::Acquire);
     sh.user_exit.store(voluntary, Ordering::Release);
     sh.quit.store(true, Ordering::Release);
+    if let Some(hub) = file_hub {
+        crate::toolbar::set_file_transfer(None);
+        hub.cancel_all();
+    }
     if let Some(gp) = sh.gamepad.lock().unwrap().take() {
         drop(gp);
     }
@@ -1127,7 +1137,7 @@ pub(super) fn run_connected(
             let (code, reason) = viewer_close(voluntary);
             final_conn.close(code.into(), reason);
         }
-        final_ep.close_owned().await;
+        final_ep.close_with_grace(Duration::from_millis(500)).await;
     });
     Ok(())
 }
