@@ -1090,7 +1090,7 @@ enum EncodeBridge {
         width: u32,
         height: u32,
     },
-    /// Last-resort CPU software H.264 MFT when no hardware encoder works on any GPU.
+    /// Packed NV12 shared by the Windows software MFT and OpenH264.
     Software {
         src_staging: ID3D11Texture2D,
         cached: Option<((usize, u64), IMFMediaBuffer)>,
@@ -1119,6 +1119,11 @@ impl std::fmt::Display for SourceReadback {
 }
 
 impl EncodeBridge {
+    fn software(gpu: &Gpu, width: u32, height: u32) -> Result<Self> {
+        let src_staging = nv12_staging_texture(gpu, width, height, D3D11_CPU_ACCESS_READ)?;
+        Ok(Self::Software { src_staging, cached: None, width, height })
+    }
+
     fn encoder_adapter(&self, gpu: &Gpu) -> Option<LUID> {
         match self {
             Self::Direct => Some(gpu.luid),
@@ -1234,14 +1239,16 @@ impl EncodeBridge {
                     gpu.ctx.Unmap(&*src_staging, 0);
                     sample
                 })?;
-                enc.encode_nv12_sample(sample)
+                // OpenH264 initializes on its first picture.
+                enc.encode_nv12_sample(sample).context(CaptureFailed("Host software H.264 encoding failed"))
             }
         }
     }
 }
 
-/// Only media-type negotiation rejects a format; initialization and resource failures are terminal.
+/// Only retry unsupported formats, not initialization or resource failures.
 fn software_format_rejected(err: &anyhow::Error) -> bool {
+    if err.is::<crate::encode::UnsupportedFormat>() { return true; }
     matches!(err.downcast_ref::<&str>().copied(), Some("SetOutputType (software H.264)" | "SetInputType (software H.264)"))
         && matches!(err.downcast_ref::<windows::core::Error>().map(|e| e.code()), Some(MF_E_INVALIDMEDIATYPE | E_INVALIDARG))
 }
@@ -1249,7 +1256,7 @@ fn software_format_rejected(err: &anyhow::Error) -> bool {
 /// Opens the best available encoder for frames captured on `gpu`:
 /// 1. Same-adapter hardware encoder (zero-copy `EncodeBridge::Direct`).
 /// 2. Another hardware GPU adapter on the machine via NV12 staging transfer.
-/// 3. Windows built-in synchronous software H.264 MFT.
+/// 3. Windows synchronous software H.264 MFT or the bundled OpenH264 encoder.
 #[allow(clippy::too_many_arguments)]
 fn open_encoder_with_fallback(
     gpu: &Gpu,
@@ -1326,11 +1333,11 @@ fn open_encoder_with_fallback(
         log!("software H.264 rejected {w}x{h}@{} ({err:#}); retrying {fw}x{fh}@{}", actual.2, retry.2);
         actual = retry;
         open(actual)
-    }).context("no hardware or software encoder available")?;
+    }).context(CaptureFailed("Host could not start an H.264 encoder"))?;
     let (width, height, _) = actual;
-    let src_staging = nv12_staging_texture(gpu, width, height, D3D11_CPU_ACCESS_READ)?;
+    let bridge = EncodeBridge::software(gpu, width, height)?;
     log!("no hardware encoder available; using {}", enc.name);
-    Ok((enc, EncodeBridge::Software { src_staging, cached: None, width, height }, actual))
+    Ok((enc, bridge, actual))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2495,7 +2502,23 @@ mod tests {
     }
 
     #[test]
+    fn warp_without_software_h264_mft_decodes_correct_colors() -> Result<()> {
+        mf::init_thread()?;
+        let gpu = Gpu::warp()?;
+        for size in [(320, 180), (180, 320)] {
+            let mut enc = Encoder::from_software_mfts(&[], size.0, size.1, 30, 1_000_000)?;
+            let mut bridge = EncodeBridge::software(&gpu, size.0, size.1)?;
+            assert_four_corners(&gpu, &mut enc, &mut bridge, size, size)?;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn software_retry_only_for_rejected_media_types() {
+        for (w, h, fps) in [(5120, 2880, 30), (1920, 1080, 120), (14, 320, 30)] {
+            let err = Encoder::from_software_mfts(&[], w, h, fps, 4_000_000).err().expect("unsupported OpenH264 format");
+            assert!(software_format_rejected(&err));
+        }
         let failure = |code, stage: &'static str| anyhow::Error::new(windows::core::Error::from_hresult(code)).context(stage);
         for stage in ["SetOutputType (software H.264)", "SetInputType (software H.264)"] {
             assert!(software_format_rejected(&failure(MF_E_INVALIDMEDIATYPE, stage)));
