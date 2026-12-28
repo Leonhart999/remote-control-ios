@@ -413,6 +413,7 @@ impl FileAccess {
             (Self::Session, Self::Session | Self::Ask) => true,
             #[cfg(feature = "desktop")]
             (Self::Ask, Self::Ask) => true,
+            #[cfg(feature = "desktop")]
             _ => false,
         }
     }

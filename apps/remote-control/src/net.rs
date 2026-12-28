@@ -45,6 +45,7 @@ fn viewer_table(local: EndpointId) -> Arc<ViewerForwards> {
     tables.insert(local, Arc::downgrade(&table));
     table
 }
+#[cfg(any(test, feature = "desktop"))]
 pub(crate) fn set_viewer_forward(local: EndpointId, remote: EndpointId, forward: Option<Forward>) {
     let Some(table) = VIEWER_TABLES.lock().unwrap().get(&local).and_then(std::sync::Weak::upgrade) else { return };
     let mut table = table.write().unwrap();

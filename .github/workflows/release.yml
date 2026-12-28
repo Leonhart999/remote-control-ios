@@ -219,17 +219,18 @@ jobs:
 
           echo "Release plan: tag=${TAG:-<none>} version=${VERSION:-<none>} prerelease=${PRERELEASE} target=${TARGET} runner=${RUNNER_INPUT} windows=${BUILD_WINDOWS} android=${BUILD_ANDROID} macos=${BUILD_MACOS} linux=${BUILD_LINUX} ios=${BUILD_IOS} ohos=${BUILD_OHOS}"
 
-  windows:
+  windows-test:
     needs: [plan]
     if: needs.plan.outputs.build_windows == 'true'
-    runs-on: ${{ fromJSON(needs.plan.outputs.windows_runner) }}
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
 
       - uses: dtolnay/rust-toolchain@stable
 
       - uses: Swatinem/rust-cache@v2
-        if: needs.plan.outputs.windows_self_hosted != 'true'
+        with:
+          key: windows-test
 
       - name: Test identity and stream crates
         run: cargo test --locked -p rc-ident -p rc-stream
@@ -252,6 +253,18 @@ jobs:
           Test-DisplayFallback remote-control @('--bin', 'remote-control') display_matrix_tests::
           Test-DisplayFallback remote-control @('--bin', 'remote-control') vdisplay::tests
           Test-DisplayFallback rc-viewer @('--lib') issue11_
+
+  windows:
+    needs: [plan]
+    if: needs.plan.outputs.build_windows == 'true'
+    runs-on: ${{ fromJSON(needs.plan.outputs.windows_runner) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        if: needs.plan.outputs.windows_self_hosted != 'true'
 
       - name: Build remote-control.exe
         env:
@@ -1075,12 +1088,13 @@ jobs:
           if-no-files-found: error
 
   publish:
-    needs: [plan, windows, android, macos, linux, linux-smoke, ios, harmonyos]
+    needs: [plan, windows, windows-test, android, macos, linux, linux-smoke, ios, harmonyos]
     if: >-
       always()
       && needs.plan.outputs.tag != ''
       && needs.plan.result == 'success'
       && (needs.windows.result == 'success' || needs.windows.result == 'skipped')
+      && (needs.windows-test.result == 'success' || needs.windows-test.result == 'skipped')
       && (needs.android.result == 'success' || needs.android.result == 'skipped')
       && (needs.macos.result == 'success' || needs.macos.result == 'skipped')
       && (needs.ios.result == 'success' || needs.ios.result == 'skipped')
