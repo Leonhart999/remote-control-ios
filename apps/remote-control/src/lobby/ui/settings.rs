@@ -510,6 +510,20 @@ impl App {
                 ui.ctx().copy_text(snap.me.clone());
                 theme_toast = Some(tr("已复制本机设备 ID", "Device ID copied").into());
             }
+            if !self.host_only {
+                let title = tr("在标签页中打开新连接", "Open new connections in tabs");
+                let mut tabs = b.open_new_connections_in_tabs();
+                Item::new(Lead::Icon(ic::DESKTOP), title)
+                    .desc(tr(
+                        "连接另一台电脑时使用新标签页；关闭后使用独立窗口",
+                        "Use a new tab when connecting to another PC. Turn off to use a separate window.",
+                    ))
+                    .show(ui, |ui| {
+                        if switch(ui, &mut tabs, true, title).changed() {
+                            b.set_open_new_connections_in_tabs(tabs);
+                        }
+                    });
+            }
             let cur_lang = i18n::pref();
             Item::new(Lead::Icon(ic::GLOBE), tr("语言", "Language"))
                 .desc(tr(

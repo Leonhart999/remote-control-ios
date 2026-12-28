@@ -2495,6 +2495,7 @@ impl App {
         #[derive(Clone, Copy, PartialEq, Eq)]
         enum Tap {
             Control,
+            Reveal,
             Why,
             Phone,
             Offline,
@@ -2525,8 +2526,10 @@ impl App {
         let reconnecting = was_up && state == Some(SessionState::Connecting);
         let ctl = up || reconnecting;
         ctx.data_mut(|m| m.insert_temp(id.with("up"), ctl));
-        let tap = if renaming || session.is_some() || asked || d.ask == Ask::Out {
+        let tap = if renaming || asked || d.ask == Ask::Out {
             Tap::Nothing
+        } else if session.is_some() {
+            Tap::Reveal
         } else if unreachable {
             Tap::Why
         } else if d.phone {
@@ -2890,13 +2893,13 @@ impl App {
             }
         }
         dev_transform_since(ui, start, dev_scale_about(rect.center(), press), false);
-        if card.hovered() && matches!(tap, Tap::Control | Tap::Why) {
+        if card.hovered() && matches!(tap, Tap::Control | Tap::Reveal | Tap::Why) {
             ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
         }
 
         if card.clicked() {
             match tap {
-                Tap::Control => self.b.control(d.id, &d.name),
+                Tap::Control | Tap::Reveal => self.b.control(d.id, &d.name),
                 Tap::Why => self.why = if self.why == Some(d.id) { None } else { Some(d.id) },
                 Tap::Phone => self.toast(Tone::Info, mobile_uncontrollable_msg(d.form)),
                 Tap::Offline => {
@@ -2995,6 +2998,12 @@ impl App {
                 }
             }
             menu_sep(ui);
+        }
+        if can_term
+            && menu_item_enabled(ui, None, tr("在新窗口打开", "Open in New Window"), None, false, false, online).clicked()
+        {
+            ui.close();
+            self.b.control_in_new_window(d.id, &d.name);
         }
         if can_term && menu_item_enabled(ui, Some(ic::TERM), tr("终端", "Terminal"), None, false, false, online).clicked() {
             ui.close();

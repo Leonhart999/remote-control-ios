@@ -17,9 +17,9 @@ mod qr;
 #[cfg_attr(target_os = "linux", path = "../linux/lobby_tray.rs")]
 mod tray;
 #[cfg(target_os = "macos")]
-pub(crate) use tray::{ViewerSocket, clear_hosting_indicator, set_hosting_indicator};
-#[cfg(any(target_os = "macos", all(unix, test)))]
-pub(crate) use tray::profile_id;
+pub(crate) use tray::{ViewerSocket, clear_hosting_indicator, profile_id, set_hosting_indicator};
+#[cfg(unix)]
+pub(crate) use backend::open_session_log;
 mod ui;
 
 use std::{path::PathBuf, time::{Duration, Instant}};
@@ -373,6 +373,13 @@ pub(crate) fn is_running_instance_locked() -> bool {
 #[cfg(target_os = "macos")]
 pub(crate) fn open_running_window() -> bool {
     tray::open_running(&net::default_key_path())
+}
+
+#[cfg(windows)]
+pub(crate) fn focus_window() {
+    if !tray::open_running(&net::default_key_path()) {
+        tray::show();
+    }
 }
 
 #[cfg(unix)]
