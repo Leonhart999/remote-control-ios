@@ -962,28 +962,28 @@ fn vbv_bits(bitrate: u32, fps: u32, frames: f64, intel_default: bool) -> u32 {
 // Parameter sets belong to one output configuration, never to a device or codec globally.
 pub(crate) struct BitstreamNormalizer {
     codec: Codec,
-    sets: [Vec<u8>; 3],
+    sets: [Vec<Vec<u8>>; 3],
 }
 
 impl BitstreamNormalizer {
+    fn is_valid_set(codec: Codec, nal: &[u8]) -> bool {
+        let hevc = codec == Codec::Hevc;
+        nal.len() >= if hevc { 3 } else { 2 } && nal[0] & 0x80 == 0 && (!hevc || nal[1] & 7 != 0)
+    }
+
     fn new(codec: Codec, header: &[u8]) -> Self {
+        let base = if codec == Codec::Hevc { 32 } else { 7 };
         let mut norm = Self { codec, sets: Default::default() };
         for nal in mf::nal_units(header).filter(|n| !n.is_empty()) {
             let t = codec.nal_type(nal[0]);
-            if codec.is_stream_header(t) { norm.learn(t, nal); }
+            if codec.is_stream_header(t) && Self::is_valid_set(codec, nal) {
+                let slot = &mut norm.sets[usize::from(t - base)];
+                if !slot.iter().any(|s| s.as_slice() == nal) {
+                    slot.push(nal.to_vec());
+                }
+            }
         }
         norm
-    }
-
-    fn learn(&mut self, t: u8, nal: &[u8]) -> bool {
-        let hevc = self.codec == Codec::Hevc;
-        let slot = &mut self.sets[usize::from(t - if hevc { 32 } else { 7 })];
-        if nal.len() < if hevc { 3 } else { 2 } || nal[0] & 0x80 != 0 || (hevc && nal[1] & 7 == 0) || slot.as_slice() == nal {
-            return false;
-        }
-        slot.clear();
-        slot.extend_from_slice(nal);
-        true
     }
 
     pub(crate) fn frame(&mut self, mut data: Vec<u8>, qp: Option<u32>) -> Encoded {
@@ -994,32 +994,69 @@ impl BitstreamNormalizer {
         let padding = original_len - data.len();
         let key = mf::has_idr(&data, codec);
         let (base, count, aud) = if codec == Codec::Hevc { (32, 3, 35) } else { (7, 2, 9) };
-        let mut nsets = 0;
-        let mut canonical = true;
+        let mut seen_slots = 0u8;
+        let mut max_slot = 0usize;
         let mut body = false;
-        let mut changed = false;
+        let mut misordered = false;
+        let mut any_header = false;
+        let mut invalid_header = false;
+        let mut all_known = true;
         for nal in mf::nal_units(&data).filter(|n| !n.is_empty()) {
             let t = codec.nal_type(nal[0]);
             if codec.is_stream_header(t) {
-                changed |= self.learn(t, nal);
+                any_header = true;
                 let slot = usize::from(t - base);
-                canonical &= !body && slot == nsets && self.sets[slot] == nal;
-                nsets += 1;
+                misordered |= body || slot < max_slot;
+                max_slot = max_slot.max(slot);
+                if Self::is_valid_set(codec, nal) {
+                    seen_slots |= 1 << slot;
+                    if !self.sets[slot].iter().any(|s| s.as_slice() == nal) {
+                        all_known = false;
+                    }
+                } else {
+                    invalid_header = true;
+                    all_known = false;
+                }
             } else if t != aud {
                 body = true;
             }
         }
+        if (key || !all_known) && seen_slots != 0 {
+            for (i, slot) in self.sets[..count].iter_mut().enumerate() {
+                if seen_slots & (1 << i) != 0 { slot.clear(); }
+            }
+            for nal in mf::nal_units(&data).filter(|n| !n.is_empty()) {
+                let t = codec.nal_type(nal[0]);
+                if codec.is_stream_header(t) && Self::is_valid_set(codec, nal) {
+                    let slot = &mut self.sets[usize::from(t - base)];
+                    if !slot.iter().any(|s| s.as_slice() == nal) {
+                        slot.push(nal.to_vec());
+                    }
+                }
+            }
+        }
         let sets = &self.sets[..count];
-        let complete = key && sets.iter().all(|s| !s.is_empty()) && !(canonical && nsets == count);
+        let missing_inline = seen_slots != (1u8 << count) - 1;
+        let complete = key
+            && sets.iter().all(|s| !s.is_empty())
+            && (missing_inline || misordered || invalid_header);
         // Omit identical RepeatPPS on inter pictures, but deliver real midstream changes.
-        if complete || (!key && body && nsets != 0 && !changed) {
-            let mut out = Vec::with_capacity(data.len() + if complete { sets.iter().map(|s| 4 + s.len()).sum() } else { 0 });
+        if complete || (!key && body && any_header && all_known) {
+            let extra: usize = if complete {
+                sets.iter().flatten().map(|s| 4 + s.len()).sum()
+            } else {
+                0
+            };
+            let mut out = Vec::with_capacity(data.len() + extra);
             let mut insert = complete;
             for nal in mf::nal_units(&data).filter(|n| !n.is_empty()) {
                 let t = codec.nal_type(nal[0]);
                 if codec.is_stream_header(t) { continue; }
                 if insert && t != aud {
-                    for set in sets { out.extend_from_slice(&[0, 0, 0, 1]); out.extend_from_slice(set); }
+                    for set in sets.iter().flatten() {
+                        out.extend_from_slice(&[0, 0, 0, 1]);
+                        out.extend_from_slice(set);
+                    }
                     insert = false;
                 }
                 out.extend_from_slice(&[0, 0, 0, 1]);
@@ -1165,9 +1202,41 @@ mod tests {
         let data = vec![0,0,1,0x68,2, 0,0,1,0x65,7, 0,0,1,0x67,3, 0,0,1,0x68,4];
         let frame = n.frame(data, None);
         assert!(frame.key);
-        assert_eq!(frame.data, [0,0,0,1,0x67,3, 0,0,0,1,0x68,4, 0,0,0,1,0x65,7]);
+        assert_eq!(frame.data, [0,0,0,1,0x67,3, 0,0,0,1,0x68,2, 0,0,0,1,0x68,4, 0,0,0,1,0x65,7]);
         let truncated = vec![0,0,1,0x68, 0,0,1,0x65,5];
-        assert_eq!(n.frame(truncated, None).data, [0,0,0,1,0x67,3, 0,0,0,1,0x68,4, 0,0,0,1,0x65,5]);
+        assert_eq!(n.frame(truncated, None).data, [0,0,0,1,0x67,3, 0,0,0,1,0x68,2, 0,0,0,1,0x68,4, 0,0,0,1,0x65,5]);
+        let reversed = vec![0,0,1,0x68,6, 0,0,1,0x67,5, 0,0,1,0x65,8];
+        assert_eq!(n.frame(reversed, None).data, [0,0,0,1,0x67,5, 0,0,0,1,0x68,6, 0,0,0,1,0x65,8]);
+    }
+
+    #[test]
+    fn multi_pps_keyframes_are_preserved_and_cached_across_repeat_pps() {
+        for (codec, prefix, pps, p, idr) in [
+            (super::Codec::H264, &[0x67][..], 0x68, 0x41, 0x65),
+            (super::Codec::Hevc, &[64, 66][..], 68, 2, 38),
+        ] {
+            let n = |t, v| [0, 0, 0, 1, t, 1, v];
+            let mut header: Vec<u8> = prefix.iter().flat_map(|&t| n(t, 1)).collect();
+            header.extend_from_slice(&n(pps, 2));
+            header.extend_from_slice(&n(pps, 3));
+            let keyframe = [header.as_slice(), &n(idr, 9)].concat();
+            let mut norm = super::BitstreamNormalizer::new(codec, &[]);
+            let input = keyframe.clone();
+            let (ptr, cap) = (input.as_ptr(), input.capacity());
+            let first = norm.frame(input, None);
+            assert!(first.key);
+            assert_eq!(first.data, keyframe);
+            assert_eq!((first.data.as_ptr(), first.data.capacity()), (ptr, cap));
+
+            // RepeatPPS on an inter frame strips the redundant PPS without erasing the second PPS.
+            let repeat = [n(pps, 2), n(p, 5)].concat();
+            assert_eq!(norm.frame(repeat, None).data, n(p, 5));
+
+            // Subsequent headerless IDR gets the full multi-PPS set back in order.
+            let completed = norm.frame(n(idr, 10).to_vec(), None);
+            assert!(completed.key);
+            assert_eq!(completed.data, [header.as_slice(), &n(idr, 10)].concat());
+        }
     }
 
     #[test]
