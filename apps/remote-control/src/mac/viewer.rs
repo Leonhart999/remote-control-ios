@@ -1564,6 +1564,7 @@ struct TargetState {
     status_wrap: RefCell<Option<Retained<NSView>>>,
     status_item: RefCell<Option<Retained<NSToolbarItem>>>,
     status_button: RefCell<Option<Retained<NSButton>>>,
+    status_rtt_min_w: Cell<f64>,
     status_menu: RefCell<Option<Retained<NSMenu>>>,
     sound_item: RefCell<Option<Retained<NSToolbarItem>>>,
     files_item: RefCell<Option<Retained<NSToolbarItem>>>,
@@ -2295,7 +2296,14 @@ fn toolbar_item(target: &Target, id: &NSToolbarItemIdentifier, insert: bool) -> 
         };
         btn.setBordered(false);
         btn.setImagePosition(NSCellImagePosition::ImageLeading);
+        btn.setAlignment(NSTextAlignment::Left);
         btn.setFont(Some(&NSFont::monospacedDigitSystemFontOfSize_weight(12.0, unsafe { NSFontWeightMedium })));
+        if let Some(dot) = status_dot(crate::toolbar::Tone::Good) {
+            btn.setImage(Some(&dot));
+        }
+        btn.setTitle(&NSString::from_str("888 ms"));
+        btn.sizeToFit();
+        let min_rtt_w = btn.frame().size.width.ceil();
         let wrap = NSView::initWithFrame(
             NSView::alloc(mtm),
             NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(120.0, 24.0)),
@@ -2308,7 +2316,7 @@ fn toolbar_item(target: &Target, id: &NSToolbarItemIdentifier, insert: bool) -> 
         item.setLabel(&NSString::from_str(title));
         item.setPaletteLabel(&NSString::from_str(title));
         item.setView(Some(&wrap));
-        update_status_chrome(&item, &wrap, &title_lbl, &btn, &name, &info);
+        update_status_chrome(&item, &wrap, &title_lbl, &btn, &name, &info, min_rtt_w);
         if insert {
             let menu = dynamic_menu(mtm, target, Panel::Status);
             target.ivars().status_menu.replace(Some(menu));
@@ -2316,6 +2324,7 @@ fn toolbar_item(target: &Target, id: &NSToolbarItemIdentifier, insert: bool) -> 
             target.ivars().status_wrap.replace(Some(wrap));
             target.ivars().status_item.replace(Some(item.clone()));
             target.ivars().status_button.replace(Some(btn));
+            target.ivars().status_rtt_min_w.set(min_rtt_w);
         }
         return Some(item);
     }
@@ -2367,6 +2376,7 @@ fn update_status_chrome(
     btn: &NSButton,
     title: &str,
     info: &crate::toolbar::Info,
+    min_rtt_w: f64,
 ) {
     let label = status_short_label(&info.badge);
     let tip = if info.badge.is_empty() { Panel::Status.title() } else { &info.badge };
@@ -2382,10 +2392,17 @@ fn update_status_chrome(
     let th = title_lbl.frame().size.height;
     title_lbl.setFrame(NSRect::new(NSPoint::new(0.0, ((h - th) * 0.5).round()), NSSize::new(tw, th)));
     let gap = if tw > 0.0 { 8.0 } else { 0.0 };
-    let bw = btn.frame().size.width;
+    let mut bw = btn.frame().size.width;
+    if crate::viewer_menu::badge_width_sample(label).is_some() {
+        bw = bw.max(min_rtt_w);
+    }
     let bh = btn.frame().size.height;
     btn.setFrame(NSRect::new(NSPoint::new(tw + gap, ((h - bh) * 0.5).round()), NSSize::new(bw, bh)));
-    wrap.setFrameSize(NSSize::new(tw + gap + bw, h));
+    let new_size = NSSize::new(tw + gap + bw, h);
+    let cur = wrap.frame().size;
+    if (cur.width - new_size.width).abs() > 0.5 || (cur.height - new_size.height).abs() > 0.5 {
+        wrap.setFrameSize(new_size);
+    }
     item.setToolTip(Some(&NSString::from_str(tip)));
 }
 
@@ -3625,7 +3642,8 @@ fn update_chrome(win: &NSWindow, view: &PictureView, hud: &HudView, target: &Tar
     let title_lbl = target.ivars().title_label.borrow().clone();
     let status_btn = target.ivars().status_button.borrow().clone();
     if let (Some(item), Some(wrap), Some(lbl), Some(btn)) = (status_item, status_wrap, title_lbl, status_btn) {
-        update_status_chrome(&item, &wrap, &lbl, &btn, &title, &info);
+        let min_rtt_w = target.ivars().status_rtt_min_w.get();
+        update_status_chrome(&item, &wrap, &lbl, &btn, &title, &info, min_rtt_w);
     }
     if let Some(item) = target.ivars().sound_item.borrow().clone() {
         update_sound_chrome(&item);

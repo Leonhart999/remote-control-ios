@@ -268,6 +268,18 @@ pub(crate) fn files_caps(input: bool, has_file_peer: bool) -> FilesCaps {
     FilesCaps { can_send: transfer, can_drop: transfer, can_open_remote_dir: input }
 }
 
+/// Returns a canonical 3-digit latency sample (e.g. `"直连 · 888 ms"` or `"888 ms"`)
+/// so toolbar badge width stays stable across `"<1 ms"` and 1/2/3-digit RTTs.
+pub(crate) fn badge_width_sample(text: &str) -> Option<String> {
+    let before_ms = text.strip_suffix(" ms")?;
+    let without_digits = before_ms.trim_end_matches(|ch: char| ch.is_ascii_digit());
+    if without_digits.len() == before_ms.len() {
+        return None;
+    }
+    let prefix = without_digits.strip_suffix('<').unwrap_or(without_digits);
+    Some(format!("{prefix}888 ms"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -442,6 +454,20 @@ mod tests {
             (true, false, false, false, true), (true, true, true, true, true),
         ] {
             assert_eq!(files_caps(input, peer), FilesCaps { can_send: send, can_drop: drop, can_open_remote_dir: dir });
+        }
+    }
+
+    #[test]
+    fn badge_width_sample_normalizes_sub_ms_and_digits() {
+        for text in ["<1 ms", "1 ms", "9 ms", "99 ms", "100 ms", "1200 ms"] {
+            assert_eq!(badge_width_sample(text).as_deref(), Some("888 ms"));
+        }
+        for text in ["直连 · <1 ms", "直连 · 1 ms", "直连 · 99 ms", "直连 · 100 ms"] {
+            assert_eq!(badge_width_sample(text).as_deref(), Some("直连 · 888 ms"));
+        }
+        assert_eq!(badge_width_sample("Direct · <1 ms").as_deref(), Some("Direct · 888 ms"));
+        for text in ["", "正在连接…", "无通路", "直连", " ms", "< ms"] {
+            assert_eq!(badge_width_sample(text), None);
         }
     }
 }

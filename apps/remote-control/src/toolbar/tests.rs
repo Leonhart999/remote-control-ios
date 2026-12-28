@@ -688,18 +688,39 @@ fn input_preference_actions_refresh_only_after_a_successful_save() {
 #[test]
 fn badge_width_stays_stable_across_1_2_3_digit_latency() {
     let mut c = Canvas::offscreen(1, 1, rgb(PAL_DARK.bar_bg));
-    let f = c.font(IN_CAPTION.font, false);
-    let w1 = stable_badge_width(&c, "中转 · 9 ms", f);
-    let w2 = stable_badge_width(&c, "中转 · 99 ms", f);
-    let w3 = stable_badge_width(&c, "中转 · 100 ms", f);
-    assert_eq!(w1, w2);
-    assert_eq!(w2, w3);
+    for dpi in [96, 120, 144, 192] {
+        let f = c.font(crate::gdi::scale_dpi(dpi)(IN_CAPTION.font), false);
 
-    let f1 = stable_badge_width(&c, "8 ms", f);
-    let f2 = stable_badge_width(&c, "99 ms", f);
-    let f3 = stable_badge_width(&c, "100 ms", f);
-    assert_eq!(f1, f2);
-    assert_eq!(f2, f3);
+        let d0 = stable_badge_width(&c, "直连 · <1 ms", f);
+        let d1 = stable_badge_width(&c, "直连 · 1 ms", f);
+        let d2 = stable_badge_width(&c, "直连 · 99 ms", f);
+        let d3 = stable_badge_width(&c, "直连 · 100 ms", f);
+        assert_eq!(d0, d1);
+        assert_eq!(d1, d2);
+        assert_eq!(d2, d3);
+
+        let w1 = stable_badge_width(&c, "中转 · 9 ms", f);
+        let w2 = stable_badge_width(&c, "中转 · 99 ms", f);
+        let w3 = stable_badge_width(&c, "中转 · 100 ms", f);
+        assert_eq!(w1, w2);
+        assert_eq!(w2, w3);
+
+        assert_eq!(
+            stable_badge_width(&c, "Direct · <1 ms", f),
+            stable_badge_width(&c, "Direct · 100 ms", f),
+        );
+
+        let f0 = stable_badge_width(&c, "<1 ms", f);
+        let f1 = stable_badge_width(&c, "8 ms", f);
+        let f2 = stable_badge_width(&c, "99 ms", f);
+        let f3 = stable_badge_width(&c, "100 ms", f);
+        assert_eq!(f0, f1);
+        assert_eq!(f1, f2);
+        assert_eq!(f2, f3);
+
+        let wide = "1200 ms";
+        assert!(stable_badge_width(&c, wide, f) >= c.text_width(wide, f));
+    }
 }
 
 #[test]

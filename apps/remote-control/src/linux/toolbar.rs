@@ -2008,15 +2008,11 @@ fn badge_display_text(info: &Info, fullscreen: bool) -> &str {
 }
 
 /// Reserves at least 3-digit latency width ("888 ms") so the top bar does not
-/// jump horizontally when RTT fluctuates across 1/2/3 digits.
+/// jump horizontally when RTT fluctuates across "<1 ms" and 1/2/3 digits.
 fn stable_badge_text_width(painter: &egui::Painter, text: &str, font: FontId) -> f32 {
     let mut w = painter.layout_no_wrap(text.to_owned(), font.clone(), Color32::WHITE).size().x;
-    if let Some(before_ms) = text.strip_suffix(" ms") {
-        let prefix = before_ms.trim_end_matches(|ch: char| ch.is_ascii_digit());
-        if prefix.len() < before_ms.len() {
-            let sample = format!("{prefix}888 ms");
-            w = w.max(painter.layout_no_wrap(sample, font, Color32::WHITE).size().x);
-        }
+    if let Some(sample) = crate::viewer_menu::badge_width_sample(text) {
+        w = w.max(painter.layout_no_wrap(sample, font, Color32::WHITE).size().x);
     }
     w.ceil()
 }

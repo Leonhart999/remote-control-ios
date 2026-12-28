@@ -95,17 +95,13 @@ pub(super) fn badge_text(look: &Look) -> &str {
 }
 
 /// Reserves at least 3-digit latency width ("888 ms") so the top bar does not
-/// jump horizontally when RTT fluctuates across 1/2/3 digits (e.g. 99 ms <-> 100 ms).
+/// jump horizontally when RTT fluctuates across "<1 ms" and 1/2/3 digits.
 pub(super) fn stable_badge_width(c: &Canvas, text: &str, font: HFONT) -> i32 {
     let w = c.text_width(text, font);
-    if let Some(before_ms) = text.strip_suffix(" ms") {
-        let prefix = before_ms.trim_end_matches(|ch: char| ch.is_ascii_digit());
-        if prefix.len() < before_ms.len() {
-            let sample = format!("{prefix}888 ms");
-            return w.max(c.text_width(&sample, font));
-        }
+    match crate::viewer_menu::badge_width_sample(text) {
+        Some(sample) => w.max(c.text_width(&sample, font)),
+        None => w,
     }
-    w
 }
 
 pub(super) fn has_tip(part: Part) -> bool {
