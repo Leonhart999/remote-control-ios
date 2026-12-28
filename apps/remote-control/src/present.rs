@@ -48,6 +48,7 @@ use crate::{
 pub struct Presenter {
     hwnd: HWND,
     window: crate::window::ViewerWindowHandle,
+    render: Option<(std::sync::Arc<crate::view::decode::RenderHost>, u64)>,
     pub(crate) shown: bool,
     swap: IDXGISwapChain1,
     waitable: Option<HANDLE>,
@@ -341,9 +342,38 @@ impl Presenter {
                     }
                 }
             };
-            Ok(Presenter { hwnd, window: crate::window::bound_handle().context("renderer window is not bound")?, shown: false, swap, waitable, wait_acquired: false, cur_latency: 1, size,
+            Ok(Presenter { hwnd, window: crate::window::bound_handle().context("renderer window is not bound")?, render: None, shown: false, swap, waitable, wait_acquired: false, cur_latency: 1, size,
                 shader, liquid_glass, caption: None, ayuv_uses_vp: false, nv12_path: Nv12Path::Unchecked, probe: None, rtv: None, vp: None })
         }
+    }
+
+    pub fn set_window(
+        &mut self, window: crate::window::ViewerWindowHandle,
+        host: std::sync::Arc<crate::view::decode::RenderHost>, generation: u64,
+    ) {
+        self.window = window;
+        self.render = Some((host, generation));
+        self.caption = None;
+        self.clear_cache();
+    }
+
+    fn submit(&mut self, sync_interval: u32, video: bool) -> Result<bool> {
+        let mut submit = || {
+            self.wait_acquired = false;
+            let hr = unsafe { self.swap.Present(sync_interval, DXGI_PRESENT(0)) };
+            if hr == windows::Win32::Foundation::S_OK && video && self.render.is_some() {
+                self.window.picture_ready();
+            }
+            hr
+        };
+        let hr = if let Some((host, generation)) = &self.render {
+            let Some(hr) = host.submit(*generation, submit) else { return Ok(false) };
+            hr
+        } else {
+            submit()
+        };
+        hr.ok().context("Present")?;
+        Ok(hr == windows::Win32::Foundation::S_OK)
     }
 
     pub fn clear_cache(&mut self) {
@@ -411,10 +441,7 @@ impl Presenter {
             let target = target_view(gpu, &back, &mut self.rtv)?;
             gpu.ctx.ClearRenderTargetView(target, &[0.0, 0.0, 0.0, 1.0]);
             self.composite(gpu, &back, crate::window::video_top_px(self.hwnd) as u32)?;
-            self.wait_acquired = false;
-            let hr = self.swap.Present(0, DXGI_PRESENT(0));
-            hr.ok().context("blank Present")?;
-            Ok(hr == windows::Win32::Foundation::S_OK)
+            self.submit(0, false)
         }
     }
 
@@ -457,10 +484,7 @@ impl Presenter {
                 }
                 self.cur_latency = want_latency;
             }
-            self.wait_acquired = false;
-            let hr = self.swap.Present(u32::from(own_refresh), DXGI_PRESENT(0));
-            hr.ok().context("Present")?;
-            if hr != windows::Win32::Foundation::S_OK { return Ok(None); }
+            if !self.submit(u32::from(own_refresh), true)? { return Ok(None); }
             if !self.shown {
                 self.shown = true;
                 if self.liquid_glass.is_some() {

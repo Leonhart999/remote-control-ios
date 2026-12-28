@@ -46,6 +46,8 @@ pub async fn read_keyframe_stream(
 
 pub enum FramePush {
     Queued,
+    /// Intentionally dropped without triggering keyframe recovery (e.g. hidden background tab).
+    Ignored,
     DroppedPFrame,
     Closed,
 }
@@ -284,6 +286,9 @@ fn deliver_frames(
                     tracing::info!(frame, assembled_us = assembled.duration_since(start).as_micros() as u64,
                         queued_us = start.elapsed().as_micros() as u64, "first_idr_assembled");
                 }
+            }
+            FramePush::Ignored => {
+                rx.note_queued(epoch, frame);
             }
             FramePush::DroppedPFrame => {
                 // The frames after it cannot be decoded either.

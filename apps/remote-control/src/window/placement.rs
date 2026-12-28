@@ -1,10 +1,11 @@
 use std::{path::PathBuf, sync::Mutex};
 
 use windows::Win32::{
-    Foundation::{HWND, LPARAM, RECT, WPARAM},
-    Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, MonitorFromWindow},
+    Foundation::{HWND, LPARAM, POINT, RECT, WPARAM},
+    Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, MonitorFromRect, MonitorFromWindow},
     System::Threading::{AttachThreadInput, GetCurrentThreadId},
     UI::{
+        HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI},
         Input::KeyboardAndMouse::{GetFocus, SetFocus},
         WindowsAndMessaging::*,
     },
@@ -38,6 +39,14 @@ pub(super) struct PlacementState {
 impl PlacementState {
     pub(super) const fn new() -> Self {
         Self { pref_device: Mutex::new(None), full_wp: Mutex::new(None) }
+    }
+
+    pub(super) fn clone_full_wp(&self) -> Option<WINDOWPLACEMENT> {
+        *self.full_wp.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(super) fn set_full_wp(&self, wp: Option<WINDOWPLACEMENT>) {
+        *self.full_wp.lock().unwrap_or_else(|e| e.into_inner()) = wp;
     }
 }
 
@@ -159,31 +168,56 @@ fn clamp_pref_to_nearest_monitor(pref: WindowPref) -> RECT {
     saved
 }
 
+fn parse_display_drop(value: &str) -> Option<POINT> {
+    let (x, y) = value.split_once(',')?;
+    Some(POINT { x: x.parse().ok()?, y: y.parse().ok()? })
+}
+
+fn rect_at_drop(point: POINT, size: (i32, i32), dpi: u32, work: RECT) -> RECT {
+    let dp = crate::gdi::scale_dpi(dpi);
+    let right = point.x.saturating_sub(dp(80)).saturating_add(size.0);
+    let bottom = point.y.saturating_sub(dp(16)).saturating_add(size.1);
+    clamp_rect_to_work_area(crate::gdi::rect(right - size.0, bottom - size.1, right, bottom), work)
+}
+
+fn display_drop_rect(pref: Option<WindowPref>, default_size: (i32, i32)) -> Option<RECT> {
+    pinned_display()?;
+    let point = parse_display_drop(&std::env::var("RC_DISPLAY_DROP").ok()?)?;
+    unsafe {
+        let mon = MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if !GetMonitorInfoW(mon, &mut mi).as_bool() {
+            return None;
+        }
+        let (mut dx, mut dy) = (96, 96);
+        let _ = GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
+        let size = pref.map_or(default_size, |p| (p.right - p.left, p.bottom - p.top));
+        Some(rect_at_drop(point, size, dx, mi.rcWork))
+    }
+}
+
 pub(super) fn resolve_initial_placement(default_w: i32, default_h: i32) -> (i32, i32, i32, i32, bool, bool) {
     let win = crate::window::current_instance();
     let pref_device = active_window_pref_device();
     *win.placement.pref_device.lock().unwrap_or_else(|e| e.into_inner()) = pref_device.clone();
     let saved_pref = pref_device.as_deref().and_then(load_window_pref);
-    if let Some(pref) = saved_pref {
-        let clamped = clamp_pref_to_nearest_monitor(pref);
-        (
-            clamped.left,
-            clamped.top,
-            clamped.right - clamped.left,
-            clamped.bottom - clamped.top,
-            pref.maximized,
-            pref.fullscreen,
-        )
+    let (r, maximized, fullscreen) = if let Some(r) = display_drop_rect(saved_pref, (default_w, default_h)) {
+        (r, false, false)
+    } else if let Some(pref) = saved_pref {
+        (clamp_pref_to_nearest_monitor(pref), pref.maximized, pref.fullscreen)
     } else {
-        (CW_USEDEFAULT, CW_USEDEFAULT, default_w, default_h, false, false)
-    }
+        return (CW_USEDEFAULT, CW_USEDEFAULT, default_w, default_h, false, false);
+    };
+    (r.left, r.top, r.right - r.left, r.bottom - r.top, maximized, fullscreen)
 }
 
 pub(super) fn save_current_window_pref(hwnd: HWND) {
     let win = crate::window::current_instance();
     let full_wp = win.placement.full_wp.lock().unwrap_or_else(|e| e.into_inner()).take();
     let is_fullscreen = full_wp.is_some();
-    let Some(device) = win.placement.pref_device.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+    let device = win.placement.pref_device.lock().unwrap_or_else(|e| e.into_inner()).take();
+    // A tab joining an existing window did not run initial placement itself.
+    let Some(device) = device.or_else(active_window_pref_device) else {
         return;
     };
     let wp = if let Some(saved_wp) = full_wp {
@@ -422,6 +456,8 @@ pub(super) fn toggle_fullscreen_on_ui(hwnd: HWND) {
             }
         }
     }
+    let cur_wp = win.placement.clone_full_wp();
+    super::tab_host::sync_fullscreen_state(hwnd, cur_wp);
     place_picture(hwnd);
     super::invalidate_caption(hwnd);
     crate::toolbar::refresh();
@@ -464,6 +500,17 @@ mod tests {
             }
         });
         unsafe { DestroyWindow(hwnd).unwrap() };
+    }
+
+    #[test]
+    fn display_drop_anchors_in_scaled_title_bar_on_negative_monitor() {
+        let work = RECT { left: -1920, top: -1080, right: 0, bottom: -40 };
+        let at = |value: &str| super::rect_at_drop(super::parse_display_drop(value).unwrap(), (800, 500), 144, work);
+        assert_eq!(at("-1500,-800"), RECT { left: -1620, top: -824, right: -820, bottom: -324 });
+        assert_eq!(at("-1,-1"), RECT { left: -800, top: -540, right: 0, bottom: -40 });
+        for value in ["", "12", "1,2,3", "x,10"] {
+            assert!(super::parse_display_drop(value).is_none());
+        }
     }
 
     #[test]

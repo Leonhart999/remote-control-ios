@@ -362,6 +362,7 @@ mod property_tests {
         guid: Option<GUID>,
         active: bool,
         source_id: u32,
+        position: (i32, i32),
         device_name: String,
         mode: DisplayModeInfo,
         dpi: u16,
@@ -375,6 +376,15 @@ mod property_tests {
                 self.base_target_id
             }
         }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum PrimaryFault {
+        MovedOnAdd,
+        LostAfterCalibration,
+        AfterCleanRead,
+        ResetModeOnRepair,
+        UnavailableUntilRollback,
     }
 
     struct FakeHwState {
@@ -397,14 +407,15 @@ mod property_tests {
         fail_verify_privacy_after_apply: bool,
         /// Return None from source_device_name for matching base_target_id.
         suppress_device_name_for: Option<u32>,
-        /// Record device names passed to apply_mode.
-        apply_mode_calls: Vec<String>,
+        /// Record device names and whether apply_mode requested persistence.
+        apply_mode_calls: Vec<(String, bool)>,
         /// Simulate Windows PnP dropping a specific physical target ID on sudo_remove.
         clobber_physical_on_sudo_remove: Option<u32>,
         /// Record mode table length passed to the last successful SetDisplayConfig.
         last_applied_modes_len: usize,
         /// Simulate Windows PnP dropping physical displays and activating the new virtual on sudo_add (B2).
         drop_physicals_on_sudo_add: bool,
+        primary_fault: Option<PrimaryFault>,
         /// Simulate Windows 11 rejecting WDDM 3.x virtualized target IDs (high byte != 0) with rc=87 (B4).
         reject_virtualized_target_id: bool,
         /// Simulate Windows PnP waking physical displays on sudo_add and failing SetDisplayConfig with rc=87.
@@ -441,6 +452,7 @@ mod property_tests {
                 guid: None,
                 active: true,
                 source_id: 0,
+                position: (0, 0),
                 device_name: r"\\.\DISPLAY1".into(),
                 mode: DisplayModeInfo { width: 2560, height: 1440, hz: 60 },
                 dpi: 125,
@@ -455,6 +467,7 @@ mod property_tests {
                     guid: None,
                     active: true,
                     source_id: 0,
+                    position: (0, 0),
                     device_name: r"\\.\DISPLAY1".into(),
                     mode: DisplayModeInfo { width: 2560, height: 1440, hz: 60 },
                     dpi: 125,
@@ -467,6 +480,7 @@ mod property_tests {
                     guid: None,
                     active: false,
                     source_id: 1,
+                    position: (2560, 0),
                     device_name: r"\\.\DISPLAY2".into(),
                     mode: DisplayModeInfo { width: 1920, height: 1080, hz: 60 },
                     dpi: 100,
@@ -489,6 +503,7 @@ mod property_tests {
                     clobber_physical_on_sudo_remove: None,
                     last_applied_modes_len: 0,
                     drop_physicals_on_sudo_add: false,
+                    primary_fault: None,
                     reject_virtualized_target_id: false,
                     wake_physical_and_fail_sdc: false,
                     unavailable_targets: Vec::new(),
@@ -509,7 +524,6 @@ mod property_tests {
             let mut paths = Vec::new();
             let mut modes = Vec::new();
             let mut source_mode_idx: HashMap<(u32, i32, u32), u32> = HashMap::new();
-            let mut x_cursor = 0i32;
 
             for t in &st.targets {
                 if active_only && !t.active {
@@ -528,6 +542,8 @@ mod property_tests {
                     DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HDMI
                 };
                 if t.active {
+                    p.targetInfo.refreshRate.Numerator = t.mode.hz;
+                    p.targetInfo.refreshRate.Denominator = 1;
                     let key = (t.luid.LowPart, t.luid.HighPart, t.source_id);
                     let s_idx = *source_mode_idx.entry(key).or_insert_with(|| {
                         let idx = modes.len() as u32;
@@ -537,9 +553,8 @@ mod property_tests {
                         m.id = t.source_id;
                         m.Anonymous.sourceMode.width = t.mode.width;
                         m.Anonymous.sourceMode.height = t.mode.height;
-                        m.Anonymous.sourceMode.position.x = x_cursor;
-                        m.Anonymous.sourceMode.position.y = 0;
-                        x_cursor += t.mode.width as i32;
+                        m.Anonymous.sourceMode.position.x = t.position.0;
+                        m.Anonymous.sourceMode.position.y = t.position.1;
                         modes.push(m);
                         idx
                     });
@@ -586,7 +601,29 @@ mod property_tests {
             } else {
                 DisplayModeInfo { width: spec.width as u32, height: spec.height as u32, hz: spec.hz as u32 }
             };
-            let auto_active = st.drop_physicals_on_sudo_add;
+            let moved = st.primary_fault == Some(PrimaryFault::MovedOnAdd);
+            let unavailable = st.primary_fault == Some(PrimaryFault::UnavailableUntilRollback);
+            let auto_active = st.drop_physicals_on_sudo_add || moved || unavailable;
+            let x = if auto_active { 0 } else {
+                st.targets.iter().filter(|t| t.active || t.is_virtual)
+                    .map(|t| t.position.0 + t.mode.width as i32).max().unwrap_or(0)
+            };
+            if moved {
+                for t in st.targets.iter_mut().filter(|t| !t.is_virtual && t.active) {
+                    t.position = (1280, 0);
+                    t.mode = init_mode;
+                }
+                // PnP may also wake an output that the user left disconnected.
+                st.targets[2].active = true;
+                st.primary_fault = None;
+            } else if unavailable {
+                st.targets[0].active = false;
+                st.unavailable_targets.push(100);
+                for t in st.targets.iter_mut().filter(|t| t.is_virtual) {
+                    t.mode = init_mode;
+                    t.position = (0, 0);
+                }
+            }
             if st.drop_physicals_on_sudo_add {
                 for t in &mut st.targets {
                     if !t.is_virtual {
@@ -609,6 +646,7 @@ mod property_tests {
                 guid: Some(guid),
                 active: auto_active,
                 source_id: sid,
+                position: (x, 0),
                 device_name: format!(r"\\.\DISPLAY_V{tid}"),
                 mode: init_mode,
                 dpi: 100,
@@ -624,6 +662,10 @@ mod property_tests {
                 bail!("injected sudo_remove failure");
             }
             st.sudo_remove_calls.push(guid);
+            if st.primary_fault == Some(PrimaryFault::UnavailableUntilRollback) {
+                st.unavailable_targets.retain(|&id| id != 100);
+                st.primary_fault = None;
+            }
             st.targets.retain(|t| t.guid != Some(guid));
             if let Some(tid) = st.clobber_physical_on_sudo_remove {
                 for t in &mut st.targets {
@@ -638,9 +680,17 @@ mod property_tests {
             &self,
             flags: QUERY_DISPLAY_CONFIG_FLAGS,
         ) -> Result<(Vec<DISPLAYCONFIG_PATH_INFO>, Vec<DISPLAYCONFIG_MODE_INFO>)> {
-            let st = self.st.lock().unwrap();
-            let active_only = flags == QDC_ONLY_ACTIVE_PATHS;
-            Ok(Self::build_ccd(&st, active_only))
+            let mut st = self.st.lock().unwrap();
+            let active_only = flags.0 & QDC_ONLY_ACTIVE_PATHS.0 != 0;
+            let result = Self::build_ccd(&st, active_only);
+            // Return one clean active query after calibration, then simulate the delayed PnP event.
+            if active_only && st.primary_fault == Some(PrimaryFault::AfterCleanRead) {
+                assert!(st.targets[0].active);
+                st.targets[0].active = false;
+                st.targets.iter_mut().find(|t| t.is_virtual).unwrap().position = (0, 0);
+                st.primary_fault = Some(PrimaryFault::ResetModeOnRepair);
+            }
+            Ok(result)
         }
         fn set_display_config(
             &self,
@@ -678,6 +728,10 @@ mod property_tests {
                 return 87; // ERROR_INVALID_PARAMETER
             }
             let drop_720p = st.drop_to_720p_on_topology_change;
+            let repair = st.primary_fault == Some(PrimaryFault::ResetModeOnRepair);
+            if repair {
+                st.primary_fault = None;
+            }
             let leak_primary = st.fail_verify_privacy_after_apply;
             st.last_applied_modes_len = modes.map_or(0, |m| m.len());
             if let Some(paths) = paths {
@@ -693,9 +747,24 @@ mod property_tests {
                     if let Some(p) = matched {
                         let was_active = t.active;
                         t.active = true;
+                        assert!(crate::ccd::same_luid(p.sourceInfo.adapterId, t.luid));
                         t.source_id = p.sourceInfo.id;
+                        let idx = unsafe { p.sourceInfo.Anonymous.modeInfoIdx } as usize;
+                        if let Some(m) = modes.and_then(|ms| ms.get(idx)) {
+                            assert_eq!(m.infoType, DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE);
+                            assert!(crate::ccd::same_luid(m.adapterId, p.sourceInfo.adapterId));
+                            assert_eq!(m.id, p.sourceInfo.id);
+                            let src = unsafe { m.Anonymous.sourceMode };
+                            t.position = (src.position.x, src.position.y);
+                            t.mode.width = src.width;
+                            t.mode.height = src.height;
+                        }
+                        let rate = p.targetInfo.refreshRate;
+                        if rate.Denominator != 0 && rate.Numerator != 0 {
+                            t.mode.hz = rate.Numerator / rate.Denominator;
+                        }
                         // Simulate Windows dropping virtual display resolution to 1280x720 on topology change (Bug-1/Bug-2).
-                        if t.is_virtual && drop_720p && (!was_active || modes.is_none()) {
+                        if t.is_virtual && drop_720p && (!was_active || modes.is_none() || repair) {
                             t.mode = DisplayModeInfo { width: 1280, height: 720, hz: 60 };
                         }
                     } else if leak_primary && !t.is_virtual && t.base_target_id == 100 {
@@ -742,9 +811,9 @@ mod property_tests {
                 .find(|t| t.active && t.device_name.eq_ignore_ascii_case(device_name))
                 .map(|t| t.mode)
         }
-        fn apply_mode(&self, device_name: &str, w: u32, h: u32, hz: u32, _persist: bool) -> Result<()> {
+        fn apply_mode(&self, device_name: &str, w: u32, h: u32, hz: u32, persist: bool) -> Result<()> {
             let mut st = self.st.lock().unwrap();
-            st.apply_mode_calls.push(device_name.to_string());
+            st.apply_mode_calls.push((device_name.to_string(), persist));
             let Some(t) = st
                 .targets
                 .iter_mut()
@@ -753,6 +822,10 @@ mod property_tests {
                 bail!("device {device_name} not active");
             };
             t.mode = DisplayModeInfo { width: w, height: h, hz };
+            if t.is_virtual && st.primary_fault == Some(PrimaryFault::LostAfterCalibration) {
+                assert!(st.targets[0].active, "physical was already lost before calibration");
+                st.primary_fault = Some(PrimaryFault::AfterCleanRead);
+            }
             Ok(())
         }
         fn query_dpi(&self, adapter: LUID, source_id: u32) -> Option<u16> {
@@ -1243,6 +1316,105 @@ mod property_tests {
     }
 
     #[test]
+    fn ordinary_add_restores_primary_after_pnp_move_or_delayed_calibration_loss() {
+        let original = DisplayModeInfo { width: 2880, height: 1920, hz: 120 };
+        for fault in [PrimaryFault::MovedOnAdd, PrimaryFault::LostAfterCalibration] {
+            let clones = fault == PrimaryFault::MovedOnAdd;
+            let hw = FakeHw::new_with_physicals(clones);
+            {
+                let mut st = hw.st.lock().unwrap();
+                for t in st.targets.iter_mut().filter(|t| t.active) { t.mode = original; }
+                st.primary_fault = Some(fault);
+                st.expect_no_save_to_db = true;
+            }
+            let (mgr, dir) = make_fake_manager(hw.clone(), &format!("primary-{fault:?}"));
+            let added = mgr.add_remote("p1", "P1", DisplayKind::Temporary, 1920, 1080, 60, 100).unwrap();
+            let st = hw.st.lock().unwrap();
+            assert_eq!(st.primary_fault, None, "fault was not exercised: {fault:?}");
+            let primary = &st.targets[0];
+            assert!(primary.active);
+            assert_eq!((primary.position, primary.mode), ((0, 0), original));
+            if clones {
+                let clone = &st.targets[1];
+                assert!(clone.active && !st.targets[2].active, "do not wake the disabled target");
+                assert_eq!((clone.source_id, clone.position, clone.mode), (primary.source_id, (0, 0), original));
+            }
+            let v = st.targets.iter().find(|t| t.guid == Some(added.guid)).unwrap();
+            assert!(v.active && (!crate::ccd::same_luid(v.luid, primary.luid) || v.source_id != primary.source_id));
+            assert!(v.position.0 >= original.width as i32, "overlapping virtual source: {:?}", v.position);
+            assert_eq!(v.mode, DisplayModeInfo { width: 1920, height: 1080, hz: 60 });
+            assert!(st.apply_mode_calls.iter().any(|(name, _)| name == &v.device_name));
+            assert!(!st.apply_mode_calls.iter().any(|(_, persist)| *persist));
+            assert!(!st.saw_save_to_db_during_privacy, "temporary topology saved to the database");
+            drop(st);
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn drift_calibration_repairs_a_late_primary_loss() {
+        let hw = FakeHw::new_with_physicals(false);
+        let (mgr, dir) = make_fake_manager(hw.clone(), "drift-primary");
+        let added = mgr.add_remote("p1", "P1", DisplayKind::Temporary, 1920, 1080, 60, 100).unwrap();
+        {
+            let mut st = hw.st.lock().unwrap();
+            st.targets.iter_mut().find(|t| t.guid == Some(added.guid)).unwrap().mode.width = 1280;
+            st.primary_fault = Some(PrimaryFault::LostAfterCalibration);
+        }
+        assert!(mgr.try_calibrate_drifted_virtuals());
+        let st = hw.st.lock().unwrap();
+        assert_eq!(st.primary_fault, None);
+        assert!(st.targets[0].active);
+        assert_eq!(st.targets[0].position, (0, 0));
+        assert_eq!(st.targets[1].mode.width, 1920);
+        drop(st);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn ordinary_add_rolls_back_only_new_target_when_primary_is_unavailable() {
+        let hw = FakeHw::new_with_physicals(false);
+        let (mgr, dir) = make_fake_manager(hw.clone(), "primary-unavailable");
+        let existing = mgr.add_remote("p1", "P1", DisplayKind::Temporary, 1920, 1080, 60, 100).unwrap();
+        let original = {
+            let mut st = hw.st.lock().unwrap();
+            st.primary_fault = Some(PrimaryFault::UnavailableUntilRollback);
+            st.sdc_target_plans.clear();
+            st.targets.clone()
+        };
+        assert!(mgr.add_remote("p2", "P2", DisplayKind::Temporary, 1600, 900, 60, 100).is_err());
+        let listed = mgr.list();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].guid, existing.guid);
+        let st = hw.st.lock().unwrap();
+        assert_eq!(st.primary_fault, None);
+        assert_eq!(st.sudo_remove_calls.len(), 1);
+        assert_ne!(st.sudo_remove_calls[0], existing.guid);
+        assert_eq!(st.targets.len(), original.len());
+        for before in &original {
+            let now = st.targets.iter().find(|t| t.base_target_id == before.base_target_id).unwrap();
+            assert_eq!((now.active, now.position, now.mode), (before.active, before.position, before.mode));
+        }
+        assert!(!st.saw_unavailable_in_plan);
+        assert!(st.sdc_target_plans.iter().all(|ids| ids.contains(&100)), "submitted a virtual-only plan");
+        drop(st);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn ordinary_add_on_headless_host_needs_no_physical_anchor() {
+        let hw = FakeHw::new_with_physicals(false);
+        hw.st.lock().unwrap().targets.clear();
+        let (mgr, dir) = make_fake_manager(hw.clone(), "primary-headless");
+        let added = mgr.add_remote("p1", "P1", DisplayKind::Temporary, 1920, 1080, 60, 100).unwrap();
+        let st = hw.st.lock().unwrap();
+        assert_eq!(st.targets.len(), 1);
+        assert!(st.targets[0].active && st.targets[0].guid == Some(added.guid));
+        drop(st);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn b4a_privacy_with_restore_reuses_remembered_without_slot0() {
         let hw = FakeHw::new_with_physicals(false);
         let (mgr, dir) = make_fake_manager(hw.clone(), "b4a_privacy_restore");
@@ -1398,9 +1570,11 @@ mod property_tests {
         {
             let mut st = hw.st.lock().unwrap();
             st.targets[1].source_id = 1;
+            st.targets[1].position = (2560, 0);
             st.targets[1].device_name = r"\\.\DISPLAY2".into();
             st.targets[2].active = true;
             st.targets[2].source_id = 2;
+            st.targets[2].position = (5120, 0);
             st.targets[2].device_name = r"\\.\DISPLAY3".into();
         }
         let (mgr, dir) = make_fake_manager(hw.clone(), "exit_privacy_remaining_virtual");
@@ -1478,6 +1652,7 @@ mod property_tests {
 
         // apply_privacy_ccd must skip the unavailable active virtual path rather than submitting a=0.
         assert!(mgr.set_physical_privacy(true, "p1", "P1", DesiredSpec::default()).is_err());
+        assert!(!hw.st.lock().unwrap().sudo_remove_calls.contains(&v.guid));
         assert!(
             !hw.st.lock().unwrap().saw_unavailable_in_plan,
             "apply_privacy_ccd must not submit targetAvailable=false path to SetDisplayConfig"

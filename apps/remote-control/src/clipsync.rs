@@ -24,6 +24,8 @@ use std::{
 };
 
 use anyhow::{Result, bail};
+#[cfg(not(windows))]
+use std::sync::atomic::AtomicU64;
 use iroh::endpoint::{Connection, RecvStream};
 use rc_proto::clipboard::{ClipOrder, decode_stream_header, encode_stream_header};
 use tokio::{
@@ -53,10 +55,16 @@ pub struct SessionClipboard {
 
 impl SessionClipboard {
     pub fn new(service: bool) -> Result<Self> {
+        Self::new_for_tab(service, None)
+    }
+
+    pub(crate) fn new_for_tab(service: bool, tab: Option<&TabClipboard>) -> Result<Self> {
+        #[cfg(not(windows))]
+        let _ = tab;
         Ok(Self {
             service,
             #[cfg(windows)]
-            sta: Arc::new(Clipboard::start(service)?),
+            sta: Arc::new(Clipboard::start_with_owner(service, tab.cloned())?),
         })
     }
 
@@ -68,9 +76,72 @@ impl SessionClipboard {
     }
 }
 
+#[cfg(windows)]
+pub(crate) use crate::clipboard::TabOwner as TabClipboard;
+
+/// A workspace shares one owner slot across its tabs (zero means no owner).
+/// Changing selection never changes a peer's saved clipboard preference.
+#[cfg(not(windows))]
+#[derive(Clone)]
+pub(crate) struct TabClipboard {
+    id: crate::tabs::SessionId,
+    active_session: Arc<AtomicU64>,
+    epoch: Arc<AtomicU64>,
+}
+
+#[cfg(not(windows))]
+impl TabClipboard {
+    pub(crate) fn new(id: crate::tabs::SessionId, active_session: Arc<AtomicU64>) -> Self {
+        assert_ne!(id.0, 0);
+        Self { id, active_session, epoch: Arc::default() }
+    }
+
+    // Only the UI thread changes selection. Native clipboard polling and
+    // asynchronous transfers can span a complete A -> B -> A round trip.
+    pub(crate) fn activate(&self) {
+        if !self.is_active() {
+            self.epoch.fetch_add(1, Ordering::Relaxed);
+            self.active_session.store(self.id.0, Ordering::Release);
+        }
+    }
+    pub(crate) fn release(&self) {
+        let _ = self.active_session.compare_exchange(self.id.0, 0, Ordering::AcqRel, Ordering::Acquire);
+    }
+    pub(crate) fn is_active(&self) -> bool { self.active_session.load(Ordering::Acquire) == self.id.0 }
+    pub(crate) fn epoch(&self) -> Option<u64> {
+        self.is_active().then(|| self.epoch.load(Ordering::Acquire))
+    }
+}
+
+#[derive(Clone)]
+struct ClipGate {
+    enabled: Arc<AtomicBool>,
+    tab: Option<TabClipboard>,
+}
+
+impl ClipGate {
+    fn open(&self) -> bool {
+        self.epoch().is_some()
+    }
+
+    fn epoch(&self) -> Option<u64> {
+        if !self.enabled.load(Ordering::Acquire) {
+            return None;
+        }
+        if let Some(tab) = self.tab.as_ref() {
+            return tab.epoch();
+        }
+        Some(0)
+    }
+}
+
 /// Ordered bind/disconnect commands keep a late STA start out of the media path.
 #[derive(Clone)]
-pub(crate) struct ViewerClipboard(std::sync::mpsc::Sender<Option<(Connection, mpsc::UnboundedSender<Msg>, Arc<PendingClip>)>>);
+pub(crate) struct ViewerClipboard {
+    tx: std::sync::mpsc::Sender<Option<(Connection, mpsc::UnboundedSender<Msg>, Arc<PendingClip>)>>,
+    #[cfg(windows)]
+    tab: Option<TabClipboard>,
+}
 
 #[derive(Default)]
 pub(crate) struct PendingClip {
@@ -98,11 +169,13 @@ impl PendingClip {
 }
 
 impl ViewerClipboard {
-    pub(crate) fn start(rt: tokio::runtime::Handle, enabled: Arc<AtomicBool>) -> Result<Self> {
+    pub(crate) fn start_with_tab(rt: tokio::runtime::Handle, enabled: Arc<AtomicBool>, tab: Option<TabClipboard>) -> Result<Self> {
+        let gate = ClipGate { enabled, tab: tab.clone() };
         let (tx, rx) = std::sync::mpsc::channel::<Option<(Connection, mpsc::UnboundedSender<Msg>, Arc<PendingClip>)>>();
+        let sta_tab = tab.clone();
         std::thread::Builder::new().name("viewer-clipboard".into()).spawn(crate::session_log::worker(move || {
             let _runtime = rt.enter();
-            let sta = match SessionClipboard::new(false) {
+            let sta = match SessionClipboard::new_for_tab(false, sta_tab.as_ref()) {
                 Ok(c) => Some(c),
                 Err(e) => { log!("clipboard sharing off: {e:#}"); None }
             };
@@ -110,7 +183,11 @@ impl ViewerClipboard {
                 match command {
                     Some((conn, tx, pending)) => {
                         let binding = sta.as_ref().filter(|_| conn.close_reason().is_none()).and_then(|sta|
-                            ClipSync::attach(&conn, tx, false, sta, enabled.clone()).map_err(|e| log!("clipboard sharing off: {e:#}")).ok());
+                            ClipSync::attach(&conn, tx, false, sta, gate.clone()).map_err(|e| log!("clipboard sharing off: {e:#}")).ok());
+                        #[cfg(windows)]
+                        if binding.is_some() && let Some(tab) = &sta_tab {
+                            crate::window::clipboard_bound(tab.id);
+                        }
                         pending.complete(binding);
                     }
                     None => { if let Some(sta) = &sta { sta.disconnect(); } }
@@ -118,13 +195,19 @@ impl ViewerClipboard {
             }
             if let Some(sta) = &sta { sta.disconnect(); }
         }))?;
-        Ok(Self(tx))
+        Ok(Self { tx, #[cfg(windows)] tab })
     }
 
     pub(crate) fn bind(&self, conn: &Connection, tx: mpsc::UnboundedSender<Msg>, pending: Arc<PendingClip>) {
-        if self.0.send(Some((conn.clone(), tx, pending.clone()))).is_err() { pending.complete(None); }
+        if self.tx.send(Some((conn.clone(), tx, pending.clone()))).is_err() { pending.complete(None); }
     }
-    pub(crate) fn disconnect(&self) { let _ = self.0.send(None); }
+    pub(crate) fn disconnect(&self) {
+        // Windows rebinds its persistent STA. Unix recreates the clipboard
+        // with the current UI selection on every connection.
+        #[cfg(windows)]
+        if let Some(tab) = &self.tab { tab.release(); }
+        let _ = self.tx.send(None);
+    }
 }
 
 pub struct ClipSync {
@@ -133,11 +216,11 @@ pub struct ClipSync {
     #[cfg(windows)]
     clip: Arc<Clipboard>,
     #[cfg(windows)]
-    binding: mpsc::UnboundedSender<Content>,
+    binding: mpsc::UnboundedSender<(Content, u64)>,
     #[cfg(target_os = "linux")]
     decode: Arc<tokio::sync::Semaphore>,
     order: Mutex<ClipOrder>,
-    enabled: Arc<AtomicBool>,
+    gate: ClipGate,
     /// Files copied here, by copy seq: where each entry of the list sent is.
     served: Mutex<VecDeque<(u32, Arc<Vec<PathBuf>>)>>,
     /// Files are read as the console user (a host running as the service).
@@ -154,21 +237,23 @@ impl ClipSync {
         host: bool,
         service: bool,
     ) -> Result<Arc<ClipSync>> {
-        Self::attach(conn, ctrl, host, &SessionClipboard::new(service)?, Arc::new(AtomicBool::new(true)))
+        Self::attach(conn, ctrl, host, &SessionClipboard::new(service)?, ClipGate { enabled: Arc::new(AtomicBool::new(true)), tab: None })
     }
 
-    pub fn attach(
+    fn attach(
         conn: &Connection,
         ctrl: mpsc::UnboundedSender<Msg>,
         host: bool,
         session: &SessionClipboard,
-        enabled: Arc<AtomicBool>,
+        gate: ClipGate,
     ) -> Result<Arc<ClipSync>> {
         let service = session.service;
         #[cfg(target_os = "linux")]
         let (changed_tx, changed_rx) = tokio::sync::watch::channel(Mutex::new(None));
         #[cfg(not(target_os = "linux"))]
         let (changed_tx, changed_rx) = mpsc::unbounded_channel();
+        #[cfg(not(windows))]
+        let owner = gate.tab.clone();
         #[cfg(windows)]
         session.sta.bind(Some(changed_tx.clone()))?;
         let sync = Arc::new(ClipSync {
@@ -177,11 +262,11 @@ impl ClipSync {
             #[cfg(windows)]
             binding: changed_tx,
             #[cfg(not(windows))]
-            clip: Clipboard::start(changed_tx, service)?,
+            clip: Clipboard::start_with_owner(changed_tx, service, owner)?,
             #[cfg(target_os = "linux")]
             decode: Arc::new(tokio::sync::Semaphore::new(1)),
             order: Mutex::new(ClipOrder::new(host)),
-            enabled,
+            gate,
             served: Mutex::default(),
             service,
         });
@@ -203,11 +288,11 @@ impl ClipSync {
         s.iter().find(|(q, _)| *q == seq).and_then(|(_, p)| p.get(index as usize).cloned())
     }
 
-    fn is_enabled(&self) -> bool { self.enabled.load(Ordering::Acquire) }
+    fn is_enabled(&self) -> bool { self.gate.open() }
 
     pub fn set_enabled(&self, enabled: bool) {
         let mut order = self.order.lock().unwrap();
-        self.enabled.store(enabled, Ordering::Release);
+        self.gate.enabled.store(enabled, Ordering::Release);
         if !enabled { order.skip_current_remote(); }
     }
 
@@ -228,12 +313,12 @@ impl Drop for AbortOnDrop {
 }
 
 #[cfg(target_os = "linux")]
-type Changes = tokio::sync::watch::Receiver<Mutex<Option<Content>>>;
+type Changes = tokio::sync::watch::Receiver<Mutex<Option<(Content, u64)>>>;
 #[cfg(not(target_os = "linux"))]
-type Changes = mpsc::UnboundedReceiver<Content>;
+type Changes = mpsc::UnboundedReceiver<(Content, u64)>;
 
 #[cfg(target_os = "linux")]
-async fn next_change(changed: &mut Changes) -> Option<Content> {
+async fn next_change(changed: &mut Changes) -> Option<(Content, u64)> {
     changed.changed().await.ok()?;
     changed.borrow_and_update().lock().unwrap().take()
 }
@@ -250,7 +335,7 @@ async fn send_loop(
         let next = next_change(&mut changed);
         #[cfg(not(target_os = "linux"))]
         let next = changed.recv();
-        let content = tokio::select! {
+        let (content, epoch) = tokio::select! {
             _ = conn.closed() => break,
             c = next => match c {
                 Some(c) => c,
@@ -259,7 +344,7 @@ async fn send_loop(
         };
         let (seq, seen, service) = {
             let Some(s) = sync.upgrade() else { break };
-            if !s.is_enabled() {
+            if s.gate.epoch() != Some(epoch) {
                 if let Some(h) = current.0.take() { h.abort(); }
                 continue;
             }
@@ -300,7 +385,7 @@ async fn send_loop(
         };
         let (format, data, enabled) = {
             let Some(s) = sync.upgrade() else { break };
-            let Some((format, data, paths)) = encoded.filter(|_| s.is_enabled()) else {
+            let Some((format, data, paths)) = encoded.filter(|_| s.gate.epoch() == Some(epoch)) else {
                 s.order.lock().unwrap().unsent();
                 continue;
             };
@@ -311,7 +396,7 @@ async fn send_loop(
                     served.pop_front();
                 }
             }
-            (format, data, s.enabled.clone())
+            (format, data, s.gate.clone())
         };
         if ctrl.send(Msg::ClipOffer { seq, seen, format, bytes: data.len() as u32 }).is_err() {
             break;
@@ -325,7 +410,7 @@ async fn send_loop(
         current.0 = Some(
             tokio::spawn(crate::session_log::task(async move {
                 let t1 = Instant::now();
-                match send_one(&conn, seq, seen, format, &data, &enabled).await {
+                match send_one(&conn, seq, seen, format, &data, &enabled, epoch).await {
                     Ok(()) => log!(
                         "clipboard: sent {what} as {} KB (encode {encode_ms} ms, send {} ms)",
                         data.len().div_ceil(1024),
@@ -339,13 +424,13 @@ async fn send_loop(
     }
 }
 
-async fn send_one(conn: &Connection, seq: u32, seen: u32, format: u8, data: &[u8], enabled: &AtomicBool) -> Result<()> {
+async fn send_one(conn: &Connection, seq: u32, seen: u32, format: u8, data: &[u8], enabled: &ClipGate, epoch: u64) -> Result<()> {
     let mut s = conn.open_uni().await?;
     s.set_priority(-1)?;
     let head = encode_stream_header(seq, seen, format, data.len() as u32);
     s.write_all(&head).await?;
     for chunk in data.chunks(64 * 1024) {
-        if !enabled.load(Ordering::Acquire) {
+        if enabled.epoch() != Some(epoch) {
             let _ = s.reset(0u32.into());
             bail!("clipboard sharing disabled");
         }
@@ -429,12 +514,14 @@ fn initial_transfer_capacity(len: usize) -> usize {
 }
 
 async fn receive_clipboard(mut r: RecvStream, sync: &ClipSync, conn: &Connection) -> Result<()> {
+    let epoch = sync.gate.epoch();
+    let current = || epoch.is_some() && sync.gate.epoch() == epoch;
     let mut head = [0u8; 13];
     r.read_exact(&mut head).await?;
     let (seq, seen, format, len) = decode_stream_header(&head);
     {
         let mut order = sync.order.lock().unwrap();
-        if !sync.is_enabled() {
+        if !current() {
             order.skip_remote(seq);
             let _ = r.stop(0u32.into());
             return Ok(());
@@ -452,7 +539,7 @@ async fn receive_clipboard(mut r: RecvStream, sync: &ClipSync, conn: &Connection
     }
     let superseded = || {
         let mut order = sync.order.lock().unwrap();
-        if !sync.is_enabled() { order.skip_remote(seq); }
+        if !current() { order.skip_remote(seq); }
         !order.wanted(seq)
     };
     let t0 = Instant::now();
@@ -507,7 +594,7 @@ async fn receive_clipboard(mut r: RecvStream, sync: &ClipSync, conn: &Connection
     };
     // Keep the Linux/macOS delivery queue and accepted sequence in the same order.
     let mut order = sync.order.lock().unwrap();
-    if !sync.is_enabled() {
+    if !current() {
         order.skip_remote(seq);
         return Ok(());
     }
@@ -517,9 +604,9 @@ async fn receive_clipboard(mut r: RecvStream, sync: &ClipSync, conn: &Connection
     }
     log!("clipboard: received {} ({} KB in {recv_ms} ms)", content.describe(), len.div_ceil(1024));
     #[cfg(windows)]
-    sync.clip.set(&sync.binding, content)?;
+    sync.clip.set(&sync.binding, content, epoch.expect("active clipboard"))?;
     #[cfg(not(windows))]
-    sync.clip.set(content);
+    sync.clip.set(content, epoch.expect("active clipboard"));
     Ok(())
 }
 
@@ -527,6 +614,35 @@ async fn receive_clipboard(mut r: RecvStream, sync: &ClipSync, conn: &Connection
 mod tests {
     use super::{Arc, ClipOrder as Order, Duration, MAX_TRANSFER, STREAM_FILE, Semaphore, clipfiles,
                 initial_transfer_capacity, is_file_request, next_serve_slot};
+
+    #[test]
+    fn background_copy_is_rejected_and_late_disconnect_cannot_clear_the_owner() {
+        use super::{AtomicBool, ClipGate, TabClipboard};
+        use crate::tabs::SessionId;
+
+        let owner = Arc::default();
+        let a = TabClipboard::new(SessionId(1), Arc::clone(&owner));
+        let b = TabClipboard::new(SessionId(2), owner);
+        let ga = ClipGate { enabled: Arc::new(AtomicBool::new(true)), tab: Some(a.clone()) };
+        let gb = ClipGate { enabled: Arc::new(AtomicBool::new(true)), tab: Some(b.clone()) };
+        assert!(!ga.open() && !gb.open());
+        a.activate();
+        assert!(ga.open() && !gb.open());
+        let old_epoch = ga.epoch();
+        b.activate();
+        a.activate();
+        assert_ne!(ga.epoch(), old_epoch);
+        b.activate();
+        let (tx, rx) = std::sync::mpsc::channel();
+        super::ViewerClipboard { tx, #[cfg(windows)] tab: Some(a) }.disconnect();
+        assert!(rx.recv().unwrap().is_none());
+        assert!(!ga.open() && gb.open());
+        gb.enabled.store(false, super::Ordering::Release);
+        assert!(!gb.open());
+        assert!(b.epoch().is_some());
+        b.release();
+        assert!(b.epoch().is_none());
+    }
 
     #[test]
     fn initial_allocation_is_bounded() {
@@ -582,11 +698,11 @@ mod tests {
         use super::{Content, Mutex, next_change};
         let (tx, mut rx) = tokio::sync::watch::channel(Mutex::new(None));
         for n in 0..3 {
-            tx.send(Mutex::new(Some(Content::Image(crate::clipboard::Image {
+            tx.send(Mutex::new(Some((Content::Image(crate::clipboard::Image {
                 width: 1, height: 1, rgba: vec![n; 4],
-            })))).unwrap();
+            }), 7)))).unwrap();
         }
-        let Some(Content::Image(image)) = next_change(&mut rx).await else { panic!("missing image") };
+        let Some((Content::Image(image), 7)) = next_change(&mut rx).await else { panic!("missing image") };
         assert_eq!(image.rgba, vec![2; 4]);
         drop(tx);
         assert!(next_change(&mut rx).await.is_none());

@@ -1,15 +1,16 @@
 use std::{
     sync::{Mutex, atomic::{AtomicBool, Ordering}},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use windows::Win32::Foundation::HWND;
 
 use crate::proto::{MonitorDesc, Msg, VDRIVER_NOT_INSTALLED, WIN_WATCH_LIST, WIN_WATCH_OFF, WindowDesc};
+use crate::viewer_menu::{self, MonitorChip};
 
 use super::{
     cursor_state::invalidate_cursor, detached, game_mouse, input, send_ctrl, set_detached,
-    show_title,
+    WM_APP_REFRESH_TITLE,
 };
 
 pub use crate::view::actions::pick_monitor;
@@ -18,6 +19,8 @@ pub use crate::quality::displays::{
     on_vdisplay_memory, reset_session_monitor_dpi, reset_vdisplay_memory, set_monitor_dpi,
     toggle_remember_monitor_dpi, toggle_remember_vdisplays, vdisplay_memory_supported,
 };
+
+use super::detached::DockChild;
 
 struct DisplayState {
     /// The host's displays: (streamed index, full list), from its latest list.
@@ -96,12 +99,15 @@ pub fn clear_vdisplay_error() {
 
 pub fn set_no_display(on: bool) {
     let win = crate::window::current_instance();
+    if on { win.displays.cancel_dock(); }
     if win.displays.roster.no_display.swap(on, Ordering::SeqCst) != on {
         super::invalidate_absolute_position();
         if on {
             game_mouse::request_stop();
         }
-        crate::toolbar::on_no_display_changed(on);
+        if win.is_tab_visible() {
+            crate::toolbar::on_no_display_changed(on);
+        }
     }
 }
 
@@ -112,7 +118,11 @@ pub fn no_display() -> bool {
 
 pub fn set_privacy_screen(on: bool, error: String, allowed: bool, physical: bool) {
     let win = crate::window::current_instance();
-    *win.displays.privacy.request.lock().unwrap() = None;
+    let mut dock = win.displays.pending_dock.lock().unwrap();
+    if win.displays.privacy.request.lock().unwrap().take().is_some()
+        || privacy_screen() != on || privacy_physical() != (on && physical) || privacy_allowed() != allowed {
+        *dock = None;
+    }
     {
         let mut monitors = win.displays.roster.monitors.lock().unwrap();
         if win.displays.privacy.active.swap(on, Ordering::SeqCst) != on {
@@ -125,6 +135,7 @@ pub fn set_privacy_screen(on: bool, error: String, allowed: bool, physical: bool
     }
     win.displays.privacy.allowed.store(allowed, Ordering::SeqCst);
     *win.displays.privacy.error.lock().unwrap() = (!error.is_empty()).then_some(error);
+    drop(dock);
     crate::toolbar::on_privacy_changed();
 }
 
@@ -166,6 +177,7 @@ pub fn pending_privacy() -> Option<bool> {
 
 pub fn request_privacy_screen(on: bool) {
     let win = crate::window::current_instance();
+    let mut dock = win.displays.pending_dock.lock().unwrap();
     if pending_privacy().is_some() {
         return;
     }
@@ -174,6 +186,7 @@ pub fn request_privacy_screen(on: bool) {
     let prefer_physical = !crate::quality::current().privacy_overlay();
     if win.state.get().is_some_and(|s| s.ctrl.send(Msg::SetPrivacyScreen { on, prefer_physical }).is_ok()) {
         super::invalidate_absolute_position();
+        *dock = None;
         *request = Some((on, Instant::now()));
     }
 }
@@ -227,28 +240,130 @@ fn monitor_switch_blocked(
     privacy_physical && target_index != current_index && (!can_switch_private || !all_virtual)
 }
 
-pub fn select_monitor_index(index: usize) {
-    let win = crate::window::current_instance();
-    game_mouse::request_stop(); // also invalidate a queued auto-start for the old screen
-    let phys_privacy = privacy_physical();
-    let target = {
-        let g = win.displays.roster.monitors.lock().unwrap();
-        if monitor_switch_blocked(
-            phys_privacy,
-            g.0,
-            index,
-            can_switch_private(),
-            g.1.iter().all(|m| m.is_virtual),
-        ) {
-            return;
-        }
-        g.1.get(index).map(|m| m.id.clone())
+fn tab_switch_locked(list: &[MonitorDesc]) -> impl Fn(&MonitorDesc, bool) -> bool + use<> {
+    let private = privacy_physical() || pending_privacy() == Some(true);
+    let switch_locked = private && !crate::quality::host_mac()
+        && !(can_switch_private() && list.iter().all(|m| m.is_virtual));
+    move |m, active| !active && (switch_locked || (private && !crate::view::private_target(m, active)))
+}
+
+pub(super) fn tab_monitor_labels() -> Vec<MonitorChip> {
+    let win = super::current_instance();
+    let (current, list) = &*win.displays.roster.monitors.lock().unwrap();
+    viewer_menu::monitor_tab_labels(list, *current, detached(), &crate::view::detached_displays(), tab_switch_locked(list))
+}
+
+fn tab_screen_row(current: usize, list: &[MonitorDesc], index: usize, display_id: &str) -> Option<usize> {
+    if detached() { return None; }
+    let detached_ids = crate::view::detached_displays();
+    if viewer_menu::remaining_display_count(list, &detached_ids) <= 1 { return None; }
+    let row = viewer_menu::resolve_monitor_row(list, index, display_id)?;
+    (!viewer_menu::is_display_detached(&detached_ids, &list[row])
+        && !tab_switch_locked(list)(&list[row], row == current)).then_some(row)
+}
+
+pub(super) fn tab_screen_available(index: usize, display_id: &str) -> bool {
+    let win = super::current_instance();
+    let roster = win.displays.roster.monitors.lock().unwrap();
+    tab_screen_row(roster.0, &roster.1, index, display_id).is_some()
+}
+
+pub(super) fn select_tab_screen(index: usize, display_id: &str) {
+    let win = super::current_instance();
+    let owner = win.host_window_id.load(Ordering::Acquire);
+    let choose = |current, list: &[MonitorDesc]| {
+        if !win.is_tab_visible() || win.host_window_id.load(Ordering::Acquire) != owner { return None; }
+        tab_screen_row(current, list, index, display_id)
+            .filter(|row| *row != crate::quality::displays::effective_monitor(current, list))
     };
-    if let Some(id) = target
-        && crate::quality::displays::request_monitor(index.min(255) as u8, &id)
-        && detached()
-    {
-        set_detached(&id);
+    // A redundant, stale or locked chip must not release mouse capture. A valid one
+    // is resolved again after release, which may synchronously reenter the UI.
+    let selectable = {
+        let roster = win.displays.roster.monitors.lock().unwrap();
+        choose(roster.0, &roster.1).is_some()
+    };
+    if selectable { select_monitor(choose); }
+}
+
+pub fn select_monitor_index(index: usize) {
+    if super::owned_display_window() { return; }
+    let detached_ids = crate::view::detached_displays();
+    select_monitor(|_, list| list.get(index)
+        .filter(|m| !viewer_menu::is_display_detached(&detached_ids, m)).map(|_| index));
+}
+
+fn enqueue_monitor(current: usize, list: &[MonitorDesc], index: usize) -> bool {
+    let Some(target) = list.get(index) else { return false };
+    !monitor_switch_blocked(privacy_physical(), current, index, can_switch_private(), list.iter().all(|m| m.is_virtual))
+        && crate::quality::displays::request_monitor(index.min(255) as u8, &target.id)
+}
+
+fn select_monitor(choose: impl FnOnce(usize, &[MonitorDesc]) -> Option<usize>) {
+    let win = super::current_instance();
+    game_mouse::request_stop(); // also invalidate a queued auto-start for the old screen
+    let mut dock = win.displays.pending_dock.lock().unwrap();
+    let roster = win.displays.roster.monitors.lock().unwrap();
+    let Some(index) = choose(roster.0, &roster.1) else { return };
+    if enqueue_monitor(roster.0, &roster.1, index) {
+        *dock = None; // a manual choice supersedes a dock, even before its host reply
+        if detached() {
+            let id = roster.1[index].id.clone();
+            drop(roster);
+            set_detached(&id);
+        }
+    }
+}
+
+pub(crate) fn invalidate_dock_roster() {
+    let win = super::current_instance();
+    let mut pending = win.displays.pending_dock.lock().unwrap();
+    win.displays.dock_roster_live.store(false, Ordering::Release);
+    *pending = None;
+    super::cancel_child_dock();
+}
+
+fn dock_row(current: usize, list: &[MonitorDesc], display: &str) -> Option<usize> {
+    if !super::current_instance().displays.dock_roster_live.load(Ordering::Acquire) { return None; }
+    list.get(current)?;
+    let row = viewer_menu::resolve_monitor_bar_action(&viewer_menu::MonitorBarAction::Select(display), list, current)?;
+    (row <= u8::MAX as usize && pending_privacy().is_none() && !no_display()
+        && !tab_switch_locked(list)(&list[row], row == current)
+        && !monitor_switch_blocked(privacy_physical(), current, row, can_switch_private(), list.iter().all(|m| m.is_virtual)))
+        .then_some(row)
+}
+
+pub(super) fn can_dock_display(display: &str) -> bool {
+    let win = super::current_instance();
+    let roster = win.displays.roster.monitors.lock().unwrap();
+    dock_row(roster.0, &roster.1, display).is_some()
+}
+
+pub(super) fn dock_display(child: DockChild) {
+    let win = super::current_instance();
+    game_mouse::request_stop();
+    let mut pending = win.displays.pending_dock.lock().unwrap();
+    let (current, list) = &*win.displays.roster.monitors.lock().unwrap();
+    let Some(target) = dock_row(*current, list, &child.display) else { return };
+    if !win.is_tab_visible() || !child.matches() { return; }
+    *pending = None;
+    let effective = crate::quality::displays::effective_monitor(*current, list);
+    if target == *current && effective == *current && !crate::quality::displays::has_pending_monitor_switch() {
+        child.close();
+    } else if effective == target || enqueue_monitor(*current, list, target) {
+        *pending = Some(child);
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum DockReply { Close, Wait, Cancel }
+
+fn dock_reply(current: usize, effective: usize, target: Option<usize>, changed: bool, age: Duration) -> DockReply {
+    match target {
+        None => DockReply::Cancel,
+        Some(_) if age > Duration::from_secs(10) => DockReply::Cancel,
+        Some(row) if row == current && row == effective => DockReply::Close,
+        Some(row) if row == effective || changed => DockReply::Wait,
+        _ => DockReply::Cancel,
     }
 }
 
@@ -261,6 +376,8 @@ fn game_mouse_display_changed(old: Option<&str>, new: Option<&str>) -> bool {
 /// The host sent its display list (any thread, also before the window exists).
 pub fn set_monitors(current: usize, list: &[MonitorDesc]) {
     let win = crate::window::current_instance();
+    // Serialize the host reply with UI enqueues, manual selections and privacy transitions.
+    let mut pending = win.displays.pending_dock.lock().unwrap();
     let (changed, roster_changed) = {
         let mut previous = win.displays.roster.monitors.lock().unwrap();
         let old = previous.1.get(previous.0);
@@ -274,11 +391,22 @@ pub fn set_monitors(current: usize, list: &[MonitorDesc]) {
         *previous = (current, list.to_vec());
         (changed, roster_changed)
     };
+    win.displays.dock_roster_live.store(true, Ordering::Release);
+    let popout = detached();
+    crate::quality::current().observe_monitors(current, list, popout, roster_changed);
+    if let Some(child) = pending.as_ref() {
+        let target = dock_row(current, list, &child.display);
+        let effective = crate::quality::displays::effective_monitor(current, list);
+        let reply = dock_reply(current, effective, target, roster_changed, child.since.elapsed());
+        if reply != DockReply::Wait || !win.is_tab_visible() || !child.matches() {
+            if reply == DockReply::Close && win.is_tab_visible() { child.close(); }
+            *pending = None;
+        }
+    }
+    drop(pending);
     if changed {
         game_mouse::request_stop();
     }
-    let popout = detached();
-    crate::quality::current().observe_monitors(current, list, popout, roster_changed);
     if !list.is_empty() {
         set_no_display(false);
         if popout && let Some(m) = list.get(current) {
@@ -287,7 +415,12 @@ pub fn set_monitors(current: usize, list: &[MonitorDesc]) {
     }
     let h = win.window.load(Ordering::Relaxed);
     if h != 0 {
-        show_title(HWND(h as *mut _));
+        // The UI resolves the active tab at dispatch time, even if this monitor
+        // update came from a background tab or raced a window move.
+        unsafe {
+            use windows::Win32::{Foundation::{LPARAM, WPARAM}, UI::WindowsAndMessaging::PostMessageW};
+            let _ = PostMessageW(Some(HWND(h as *mut _)), WM_APP_REFRESH_TITLE, WPARAM(0), LPARAM(0));
+        }
     }
     invalidate_cursor(&win);
 }
@@ -336,7 +469,20 @@ pub(super) fn active_display_label() -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{MonitorDesc, display_label, game_mouse_display_changed, monitor_switch_blocked};
+    use super::{DockReply::*, MonitorDesc, display_label, dock_reply, game_mouse_display_changed, monitor_switch_blocked};
+    use std::time::Duration;
+
+    #[test]
+    fn dock_waits_for_the_host_not_the_enqueued_or_intermediate_screen() {
+        let now = Duration::ZERO;
+        assert_eq!(dock_reply(1, 1, Some(1), false, now), Close);
+        assert_eq!(dock_reply(0, 1, Some(1), false, now), Wait);
+        assert_eq!(dock_reply(0, 0, Some(1), true, now), Wait); // topology update, not rejection
+        assert_eq!(dock_reply(0, 0, Some(1), false, now), Cancel); // host echoed unchanged roster
+        assert_eq!(dock_reply(1, 0, Some(1), false, now), Cancel); // conflicting pending screen
+        assert_eq!(dock_reply(1, 1, None, true, now), Cancel); // ID removed or ambiguous
+        assert_eq!(dock_reply(1, 1, Some(1), false, Duration::from_millis(10001)), Cancel);
+    }
 
     #[test]
     fn game_mouse_initial_monitor_does_not_cancel_early_hint() {
@@ -464,13 +610,22 @@ mod tests {
 pub(crate) struct DisplaysState {
     roster: DisplayState,
     privacy: PrivacyState,
+    pending_dock: Mutex<Option<DockChild>>,
+    // The UI keeps its old roster through reconnect; it must not authorize docking.
+    dock_roster_live: AtomicBool,
 }
 
 impl DisplaysState {
+    pub(super) fn cancel_dock(&self) {
+        *self.pending_dock.lock().unwrap() = None;
+    }
+
     pub(crate) fn new() -> Self {
         Self {
             roster: DisplayState::new(),
             privacy: PrivacyState::new(),
+            pending_dock: Mutex::new(None),
+            dock_roster_live: AtomicBool::new(false),
         }
     }
 }

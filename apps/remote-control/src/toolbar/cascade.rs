@@ -29,6 +29,7 @@ const PILL_ALPHA_EPS: f32 = 0.01;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum CascadeAction {
+    Toolbar(Part),
     Chip(Chip),
     Mon(MonAction),
     CreateVdisplayPreset { width: u16, height: u16, hz: u16, follow: bool },
@@ -219,7 +220,7 @@ pub(super) fn build_active_cascade(st: &State, look: &Look) -> Vec<CascadeItem> 
     } else if st.monitor_menu && st.mon_view == MonView::List {
         build_displays_menu(st, look)
     } else if st.more_menu && !st.more_guide {
-        build_more_menu(look)
+        build_more_menu(st, look)
     } else {
         Vec::new()
     }
@@ -474,11 +475,20 @@ fn build_displays_menu(st: &State, look: &Look) -> Vec<CascadeItem> {
     } else {
         Default::default()
     };
-    display_menu_items(st, look, detached, popouts, &opening, &failed)
+    let detached_ids = if detached { Default::default() } else { crate::view::detached_displays() };
+    display_items(st, look, detached, popouts, &opening, &failed, &detached_ids)
 }
 
+#[cfg(test)]
 pub(super) fn display_menu_items(
     st: &State, look: &Look, detached: bool, popouts: bool, opening: &[String], failed: &[String],
+) -> Vec<CascadeItem> {
+    display_items(st, look, detached, popouts, opening, failed, &Default::default())
+}
+
+fn display_items(
+    st: &State, look: &Look, detached: bool, popouts: bool, opening: &[String], failed: &[String],
+    detached_ids: &std::collections::HashSet<String>,
 ) -> Vec<CascadeItem> {
     let mut items = Vec::new();
     if let Some(err) = look.vdisplay_error.as_ref() {
@@ -494,19 +504,26 @@ pub(super) fn display_menu_items(
         items.push(CascadeItem::Section(tr("显示器", "Displays").into()));
         let private = (look.privacy_screen && look.privacy_physical) || look.privacy_pending == Some(true);
         let private_switch = look.private_switch && look.monitor_list.iter().all(|m| m.is_virtual);
-        let multi = !detached && look.monitor_list.len() > 1;
-        for (i, m) in look.monitor_list.iter().enumerate() {
-            let checked = look.monitor_idx == i;
-            let privacy_blocked = private && !crate::view::private_target(m, checked);
-            let switch_blocked = privacy_blocked || (private && !look.host_mac && !private_switch);
+        let private_target_blocked = |m: &crate::proto::MonitorDesc, active| private && !crate::view::private_target(m, active);
+        let bar = viewer_menu::monitor_bar_state(&look.monitor_list, look.monitor_idx, detached, |m, active| {
+            private_target_blocked(m, active) || (private && !look.host_mac && !private_switch)
+        });
+        let multi = bar.visible;
+        let remaining = viewer_menu::remaining_display_count(&look.monitor_list, detached_ids);
+        let pinned = detached && window::owned_display_window();
+        for (i, (m, chip)) in look.monitor_list.iter().zip(bar.chips).enumerate() {
+            let checked = chip.active;
+            let switch_blocked = chip.locked_by_privacy;
+            let separate = viewer_menu::is_display_detached(detached_ids, m);
             let is_opening = opening.contains(&m.id);
-            let did_fail = !is_opening && failed.contains(&m.id);
+            let did_fail = !separate && !is_opening && failed.contains(&m.id);
             let closing = st.mon_closing.contains(&m.id);
-            let title = viewer_menu::monitor_label(&look.monitor_list, i);
+            let title = chip.label;
             let spec = display_subtitle(m);
             let subtitle = [
                 (!spec.is_empty()).then_some(spec.as_str()),
                 is_opening.then(|| tr("正在打开…", "Opening…")),
+                (separate && !is_opening).then(|| tr("已在独立窗口打开", "In separate window")),
                 did_fail.then(|| tr("打开失败", "Failed to open")),
                 closing.then(|| tr("正在关闭…", "Closing…")),
                 (switch_blocked || m.protected).then(|| tr("隐私保护中", "Privacy protected")),
@@ -515,14 +532,14 @@ pub(super) fn display_menu_items(
                 && !m.protected && m.kind != VDISP_KIND_PERSISTENT).then(|| TrailingButton {
                 id: format!("vdisp_close_{}", m.id),
                 icon: ActionIconKind::Trash,
-                disabled: closing,
+                disabled: separate || closing,
                 danger: true,
                 action: CascadeAction::Mon(MonAction::CloseVirtual(m.id.clone())),
             });
             let popout = (multi && popouts && !m.id.is_empty()).then(|| TrailingButton {
                 id: format!("popout_{}", m.id),
                 icon: ActionIconKind::Popout,
-                disabled: look.privacy_pending == Some(false) || is_opening || did_fail || privacy_blocked,
+                disabled: remaining <= 1 || separate || look.privacy_pending == Some(false) || is_opening || did_fail || private_target_blocked(m, checked),
                 danger: false,
                 action: CascadeAction::Mon(MonAction::Detach(m.id.clone(), title.clone(), private)),
             });
@@ -532,10 +549,10 @@ pub(super) fn display_menu_items(
                 subtitle: Some(subtitle),
                 icon: if m.is_virtual { ActionIconKind::VirtualDisplay } else { ActionIconKind::Display },
                 checked,
-                disabled: switch_blocked,
+                disabled: separate || pinned || switch_blocked,
                 trash,
                 popout,
-                action: CascadeAction::Mon(MonAction::SelectMonitor(i, m.id.clone())),
+                action: CascadeAction::Mon(MonAction::SelectMonitor(i, chip.display_id)),
             });
         }
     }
@@ -770,8 +787,50 @@ pub(super) fn display_menu_items(
     items
 }
 
-fn build_more_menu(look: &Look) -> Vec<CascadeItem> {
-    more_menu_items(look, window::detached())
+fn build_more_menu(st: &State, look: &Look) -> Vec<CascadeItem> {
+    use ActionIconKind as Icon;
+
+    let detached = window::detached();
+    let mut items = Vec::new();
+    let tools = [
+        (Part::Badge, tr("连接详情", "Connection details"), Icon::Gauge),
+        (Part::Monitor, tr("屏幕", "Displays"), Icon::Display),
+        (Part::Quality, tr("画面", "Picture"), Icon::Sparkles),
+        (Part::Audio, tr("声音", "Audio"), Icon::Speaker),
+        (Part::Files, tr("文件传输", "File transfer"), Icon::DownloadCircle),
+        (Part::Pin, tr("置顶窗口", "Keep window on top"), Icon::Pin),
+        (Part::Full, if st.full { tr("退出全屏", "Exit full screen") } else { tr("全屏", "Full screen") }, Icon::Viewfinder),
+    ];
+    for (part, label, icon) in tools {
+        if st.shows_part(part) || (detached && part == Part::Audio) || (st.full && part == Part::Pin) {
+            continue;
+        }
+        items.push(CascadeItem::Row {
+            id: format!("toolbar_{part:?}"),
+            label: label.into(),
+            subtitle: None,
+            hint: (part == Part::Badge).then(|| look.badge.clone()),
+            icon: Some(icon),
+            checked: part == Part::Pin && look.pinned,
+            disabled: part == Part::Badge && look.rows.is_empty(),
+            action: CascadeAction::Toolbar(part),
+        });
+    }
+    if items.len() > 2 {
+        items = vec![CascadeItem::Submenu {
+            id: "more_tools".into(),
+            label: tr("工具", "Tools").into(),
+            subtitle: None,
+            icon: Some(Icon::Overlay),
+            disabled: false,
+            children: items,
+        }];
+    }
+    if !items.is_empty() {
+        items.push(CascadeItem::Separator);
+    }
+    items.extend(more_menu_items(look, detached));
+    items
 }
 
 pub(super) fn more_menu_items(look: &Look, detached: bool) -> Vec<CascadeItem> {
@@ -1187,6 +1246,7 @@ fn is_checkable_action(action: &CascadeAction) -> bool {
     matches!(
         action,
         CascadeAction::Chip(_)
+            | CascadeAction::Toolbar(Part::Pin)
             | CascadeAction::Mon(
                 MonAction::SelectMonitor(..)
                     | MonAction::SetMonitorDpi(..)
@@ -2071,6 +2131,18 @@ mod tests {
     }
 
     #[test]
+    fn separate_displays_cannot_be_selected_or_deleted_and_last_display_cannot_pop_out() {
+        let look = test_look();
+        let ids = ["virt-1".into(), "virt-2".into()].into();
+        let items = display_items(&test_state(), &look, false, true, &["virt-2".into()], &[], &ids);
+        assert!(matches!(&items[1], CascadeItem::DisplayRow { disabled: false, popout: Some(p), .. } if p.disabled));
+        assert!(matches!(&items[2], CascadeItem::DisplayRow { disabled: true, trash: Some(t), popout: Some(p), subtitle: Some(s), .. }
+            if t.disabled && p.disabled && s.contains(tr("已在独立窗口打开", "In separate window"))));
+        assert!(matches!(&items[3], CascadeItem::DisplayRow { disabled: true, popout: Some(p), subtitle: Some(s), .. }
+            if p.disabled && s.contains(tr("正在打开…", "Opening…")) && !s.contains(tr("已在独立窗口打开", "In separate window"))));
+    }
+
+    #[test]
     fn display_actions_respect_privacy_capabilities_and_transient_states() {
         let mut st = test_state();
         let mut look = test_look();
@@ -2100,6 +2172,23 @@ mod tests {
         look.private_switch = false;
         let items = display_menu_items(&st, &look, false, true, &[], &[]);
         assert!(matches!(&items[2], CascadeItem::DisplayRow { disabled: true, popout: Some(p), .. } if p.disabled));
+    }
+
+    #[test]
+    fn display_row_switch_and_popout_keep_the_painted_display() {
+        let mut look = test_look();
+        let items = display_menu_items(&test_state(), &look, false, true, &[], &[]);
+        let CascadeItem::DisplayRow {
+            action: CascadeAction::Mon(MonAction::SelectMonitor(index, id)), popout: Some(popout), ..
+        } = &items[2] else { panic!("expected a selectable display with a separate popout") };
+        assert!(matches!(&popout.action, CascadeAction::Mon(MonAction::Detach(other, ..)) if other == id));
+        assert_eq!(look.monitor_list[*index].id, *id);
+        look.monitor_list.swap(0, *index);
+        assert_eq!(resolve_monitor_row(&look.monitor_list, *index, id), Some(0));
+        look.monitor_list[*index].id.clone_from(id);
+        assert_eq!(resolve_monitor_row(&look.monitor_list, *index, id), Some(*index));
+        look.monitor_list.retain(|m| &m.id != id);
+        assert_eq!(resolve_monitor_row(&look.monitor_list, *index, id), None);
     }
 
     #[test]

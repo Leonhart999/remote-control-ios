@@ -14,6 +14,12 @@ use super::control::{
 use super::decode::render_loop;
 use super::stats::{script_loop, stats_loop};
 
+// This reader owns the only sender. Abort alone can leave a Monitors callback running.
+async fn stop_roster_reader(task: &AbortHandle, lifetime: &mut watch::Receiver<u8>) {
+    task.abort();
+    while lifetime.changed().await.is_ok() {}
+}
+
 /// Only the active writer publishes its reader's negotiated mask.
 fn set_lock_keys_supported(supported: u8) {
     local().lock_keys_supported.store(supported, Ordering::Release);
@@ -152,6 +158,7 @@ pub(super) fn run_connected(
     first_stream: HelloStreams,
     caps: u8,
     #[cfg(windows)] early: Option<super::connection::EarlyWindow>,
+    #[cfg(unix)] early: Option<super::connection::UnixEarlyWindow>,
     #[cfg(windows)] initial_gpu: super::connection::InitialGpu,
     #[cfg(windows)] precompile: Option<std::thread::JoinHandle<()>>,
 ) -> Result<()> {
@@ -179,10 +186,11 @@ pub(super) fn run_connected(
         Some(e) => (e.epoch, e.tx, e.rx, Some((e.window, e.state, e.render))),
         None => { let (tx, rx) = mpsc::unbounded_channel(); (Instant::now(), tx, rx, None) }
     };
-    #[cfg(not(windows))]
-    let input_epoch = Instant::now();
-    #[cfg(not(windows))]
-    let (stamped_tx, mut ctrl_rx) = mpsc::unbounded_channel::<StampedMsg>();
+    #[cfg(unix)]
+    let (input_epoch, stamped_tx, mut ctrl_rx, early) = match early {
+        Some(e) => (e.epoch, e.tx, e.rx, Some((e.window, e.state))),
+        None => { let (tx, rx) = mpsc::unbounded_channel(); (Instant::now(), tx, rx, None) }
+    };
     let ctrl_tx = CtrlTx::with_scroll(stamped_tx, input_epoch, crate::quality::current().invert_scroll_flag());
     let plain_ctrl = ctrl_tx.clone();
     #[cfg(target_os = "macos")]
@@ -400,7 +408,20 @@ pub(super) fn run_connected(
     let mut audio_stop = None;
     let mut audio = None;
     let mut clipboard = None;
-    let frames = Arc::new(FrameQueue::default());
+    #[cfg(windows)]
+    let frames = Arc::new(
+        early
+            .as_ref()
+            .map(|(view, _, _)| FrameQueue::with_visibility(view.tab_visible_flag()))
+            .unwrap_or_default(),
+    );
+    #[cfg(unix)]
+    let frames = Arc::new(
+        early
+            .as_ref()
+            .map(|(view, _)| FrameQueue::with_visibility(view.tab_visible_flag()))
+            .unwrap_or_default(),
+    );
     let counters = Arc::new(Mutex::new(RxCounters::default()));
     let sim = make_sim(a);
     if let Some(s) = &sim {
@@ -438,7 +459,7 @@ pub(super) fn run_connected(
             Err(e) => { open_err = Some(e); None }
         };
 
-        let mut got: Option<(u32, u32, String, AbortHandle, tokio::task::JoinHandle<()>, AbortHandle)> = None;
+        let mut got = None;
         if let Some((send, recv)) = streams {
             // Hello is on the wire. Neither OLE nor the playback worker is on its critical path.
             if primary && let Some(rx) = audio_rx.take() {
@@ -450,8 +471,19 @@ pub(super) fn run_connected(
                 let playing = signal.clone();
                 audio = Some((signal, rt.spawn_blocking(crate::session_log::worker(move ||
                     crate::audio::wasapi::Player::run_with_reset(rx, playing)))));
-                clipboard = crate::clipsync::ViewerClipboard::start(rt.handle().clone(), crate::quality::clipboard_sync_flag())
-                    .map_err(|e| log!("clipboard sharing off: {e:#}")).ok();
+                {
+                    #[cfg(windows)]
+                    let tab_clip = early.as_ref().and_then(|(view, _, _)| view.tab_clipboard());
+                    #[cfg(unix)]
+                    let tab_clip = early.as_ref().and_then(|(view, _)| view.tab_clipboard());
+                    clipboard = crate::clipsync::ViewerClipboard::start_with_tab(
+                        rt.handle().clone(),
+                        crate::quality::clipboard_sync_flag(),
+                        tab_clip,
+                    )
+                    .map_err(|e| log!("clipboard sharing off: {e:#}"))
+                    .ok();
+                }
             }
             sh.hint.store(crate::proto::HINT_NONE, Ordering::SeqCst);
             window::set_no_display(false);
@@ -470,7 +502,7 @@ pub(super) fn run_connected(
                     Some(rx_ev_tx),
                 )))
                 .abort_handle();
-            let (r_handle, lock_keys, dpi) = spawn_ctrl_read(rt.handle(), sh.clone(), frames.clone(), recv, clip.clone(), info_tx, route.public_pause_route(&conn), !a.view_only);
+            let (r_handle, mut lock_keys, dpi) = spawn_ctrl_read(rt.handle(), sh.clone(), frames.clone(), recv, clip.clone(), info_tx, route.public_pause_route(&conn), !a.view_only);
             if let Some((lan_ep, lan_conn)) = route.lan_upgrade_route(&conn) {
                 rt.spawn(crate::session_log::task(connection::watch_lan_upgrade(lan_ep, lan_conn)));
             }
@@ -518,7 +550,7 @@ pub(super) fn run_connected(
                     if let (Some(clipboard), Some(clip)) = (&clipboard, clip) { clipboard.bind(&conn, plain_tx.clone(), clip); }
                     *sh.active_conn.lock().unwrap() = conn.clone();
                     *sh.last_heard.lock().unwrap() = Instant::now();
-                    let _ = writer_tx.send(Some((send, lock_keys, conn_ctrl_rx)));
+                    let _ = writer_tx.send(Some((send, lock_keys.clone(), conn_ctrl_rx)));
                     dpi.lock().unwrap().connected(&sh.ctrl, sh.hint.load(Ordering::Acquire));
                     if primary && !a.view_only && !crate::quality::clipboard_sync() {
                         let _ = sh.ctrl.send(Msg::SetClipboardSync { enabled: false });
@@ -529,11 +561,12 @@ pub(super) fn run_connected(
                         });
                     }
                     window::game_mouse::connected(true);
-                    got = Some((w, h, enc, r_handle, v_handle, u_handle));
+                    got = Some((w, h, enc, (r_handle, lock_keys), v_handle, u_handle));
                 }
                 Err(fallback_why) => {
                     if let Some(clipboard) = &clipboard { clipboard.disconnect(); }
-                    r_handle.abort();
+                    rt.block_on(stop_roster_reader(&r_handle, &mut lock_keys));
+                    window::invalidate_dock_roster();
                     v_handle.abort();
                     u_handle.abort();
                     if conn.close_reason().is_none() {
@@ -592,7 +625,7 @@ pub(super) fn run_connected(
     let (wstate, hwnd, early_render, viewer) = if let Some((view, state, render)) = early {
         view.ready()?;
         if !encoder.is_empty() { window::set_stream((sw, sh_)); }
-        view.reveal();
+        view.connected();
         (state, view.picture(), Some(render), Some(view))
     } else {
         let stream = if encoder.is_empty() { (0, 0) } else { (sw, sh_) };
@@ -600,10 +633,16 @@ pub(super) fn run_connected(
         let hwnd = window::create(state.clone(), &title, window::initial_client_size((sw, sh_)))?;
         (state, hwnd, None, None)
     };
-    #[cfg(not(windows))]
-    let wstate = WindowState::new(ctrl_tx.clone(), (sw, sh_), !a.view_only, a.hook_test);
-    #[cfg(not(windows))]
-    let hwnd = window::create(wstate.clone(), &title, window::initial_client_size((sw, sh_)))?;
+    #[cfg(unix)]
+    let (wstate, hwnd, viewer) = if let Some((view, state)) = early {
+        view.ready()?;
+        if !encoder.is_empty() { window::set_stream((sw, sh_)); }
+        (state, view.picture(), Some(view))
+    } else {
+        let state = WindowState::new(ctrl_tx.clone(), (sw, sh_), !a.view_only, a.hook_test);
+        let hwnd = window::create(state.clone(), &title, window::initial_client_size((sw, sh_)))?;
+        (state, hwnd, None)
+    };
     if primary && !a.view_only {
         #[cfg(windows)]
         let gamepad = crate::gamepad::GamepadViewer::start_with_window(ctrl_tx.clone(), wstate.focused.clone(),
@@ -635,7 +674,11 @@ pub(super) fn run_connected(
         })).map_err(Into::into)
     };
     #[cfg(windows)]
-    let render = if let Some(early) = early_render { early.attach(sh.clone(), frames.clone())? } else { cold_render()? };
+    let render = if let Some(early) = early_render {
+        early.attach(sh.clone(), frames.clone())?
+    } else {
+        super::decode::RenderAttachment::Thread(cold_render()?)
+    };
     #[cfg(not(windows))]
     let render = cold_render()?;
     let file_hub = (!a.view_only).then(|| route.link.spawn_file_worker(rt, sh.clone()));
@@ -702,8 +745,10 @@ pub(super) fn run_connected(
                         window::game_mouse::connected(false);
                         window::set_remote_lock_state(false, false);
                         log!("route: {}; connecting again", if want { "relay only" } else { "auto" });
+                        stop_roster_reader(&read_handle.0, &mut read_handle.1).await;
                         local().popouts.store(false, Ordering::Release);
                         local().private_switch.store(false, Ordering::Release);
+                        window::invalidate_dock_roster();
                         local().hub.clear();
                         clear_private_popout();
                         sh.reconnecting.store(true, Ordering::SeqCst);
@@ -714,7 +759,6 @@ pub(super) fn run_connected(
                             vec![],
                             true,
                         );
-                        read_handle.abort();
                         video_handle.abort();
                         uni_handle.abort();
                         watchdog_handle.abort();
@@ -783,14 +827,15 @@ pub(super) fn run_connected(
                                 tr("连接中断，正在重连…", "Connection lost, reconnecting…")
                             }
                         };
+                        stop_roster_reader(&read_handle.0, &mut read_handle.1).await;
                         local().popouts.store(false, Ordering::Release);
                         local().private_switch.store(false, Ordering::Release);
+                        window::invalidate_dock_roster();
                         local().hub.clear();
                         clear_private_popout();
                         sh.reconnecting.store(true, Ordering::SeqCst);
                         sh.paused.begin_reconnect(status);
                         crate::toolbar::update(crate::toolbar::Tone::Fair, text.into(), vec![], true);
-                        read_handle.abort();
                         video_handle.abort();
                         uni_handle.abort();
                         watchdog_handle.abort();
@@ -960,7 +1005,7 @@ pub(super) fn run_connected(
                         Some(rx_ev_tx),
                     )))
                     .abort_handle();
-                    let (new_read, lock_keys, dpi) = spawn_ctrl_read(&rt_handle, sh.clone(), frames.clone(), new_recv, new_clip.clone(), info_tx, route.public_pause_route(&new_conn), !view_only);
+                    let (new_read, mut lock_keys, dpi) = spawn_ctrl_read(&rt_handle, sh.clone(), frames.clone(), new_recv, new_clip.clone(), info_tx, route.public_pause_route(&new_conn), !view_only);
                     if let Some((lan_ep, lan_conn)) = route.lan_upgrade_route(&new_conn) {
                         tokio::spawn(crate::session_log::task(connection::watch_lan_upgrade(lan_ep, lan_conn)));
                     }
@@ -1023,7 +1068,8 @@ pub(super) fn run_connected(
                         break;
                     }
                     if let Some(clipboard) = &clipboard { clipboard.disconnect(); }
-                    new_read.abort();
+                    stop_roster_reader(&new_read, &mut lock_keys).await;
+                    window::invalidate_dock_roster();
                     if let Some(v) = new_video { v.abort(); let _ = v.await; }
                     new_uni.abort();
                     let _ = writer_tx.send(None);
@@ -1070,7 +1116,7 @@ pub(super) fn run_connected(
                 log!("reconnected via {} {addr} (rtt {rtt:.0} ms)", net::path_label(k));
                 if let Some(signal) = &audio_reset { signal.request_reset(); }
                 *sh.active_conn.lock().unwrap() = new_conn.clone();
-                let _ = writer_tx.send(Some((new_send, lock_keys, conn_ctrl_rx)));
+                let _ = writer_tx.send(Some((new_send, lock_keys.clone(), conn_ctrl_rx)));
                 dpi.lock().unwrap().connected(&sh.ctrl, sh.hint.load(Ordering::Acquire));
                 if primary && !view_only && !crate::quality::clipboard_sync() {
                     let _ = sh.ctrl.send(Msg::SetClipboardSync { enabled: false });
@@ -1096,7 +1142,7 @@ pub(super) fn run_connected(
                 let new_watchdog = spawn_watchdog(&rt_handle, sh.clone(), new_conn.clone(), first_video);
 
                 conn = new_conn;
-                read_handle = new_read;
+                read_handle = (new_read, lock_keys);
                 video_handle = new_video;
                 uni_handle = new_uni;
                 watchdog_handle = new_watchdog;
@@ -1107,10 +1153,7 @@ pub(super) fn run_connected(
         let (sh, frames) = (sh.clone(), frames.clone());
         rt.spawn(crate::session_log::task(async move { script_loop(&sh, &frames, &path).await }));
     }
-    #[cfg(windows)]
     if let Some(viewer) = viewer { viewer.wait_closed(); } else { window::run_loop(); }
-    #[cfg(not(windows))]
-    window::run_loop();
     if let Some(c) = &clipboard { c.disconnect(); }
     let voluntary = wstate.closed.load(Ordering::Acquire) && !sh.quit.load(Ordering::Acquire);
     sh.user_exit.store(voluntary, Ordering::Release);
@@ -1125,6 +1168,9 @@ pub(super) fn run_connected(
     frames.close();
     drop(audio_stop);
     let _ = ctrl_tx.send(Msg::ReleaseAll);
+    #[cfg(windows)]
+    render.finish();
+    #[cfg(not(windows))]
     let _ = render.join();
     if let Some((_, player)) = audio { let _ = rt.block_on(player); }
     local().hub.close();
@@ -1215,6 +1261,32 @@ fn refusal(reason: ConnectionError, privacy_error: Option<&str>) -> Option<Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dock_reconnect_waits_for_the_old_readers_in_progress_callback() {
+        let (ack, mut lifetime) = watch::channel(0);
+        let (inside, entered) = tokio::sync::oneshot::channel();
+        let (release, blocked) = std::sync::mpsc::channel();
+        let reader = tokio::spawn(async move {
+            inside.send(()).unwrap();
+            blocked.recv().unwrap(); // A synchronous Monitors callback already running.
+            ack.send_replace(1);
+            std::future::pending::<()>().await;
+            drop(ack);
+        });
+        entered.await.unwrap();
+        let task = reader.abort_handle();
+        let stopped = stop_roster_reader(&task, &mut lifetime);
+        tokio::pin!(stopped);
+        tokio::select! {
+            biased;
+            _ = &mut stopped => panic!("old callback can still publish a roster"),
+            _ = std::future::ready(()) => {}
+        }
+        release.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), stopped).await.unwrap();
+        assert!(reader.await.unwrap_err().is_cancelled());
+    }
 
     #[test]
     fn codec_changes_use_one_control_stream_and_increasing_epochs() {

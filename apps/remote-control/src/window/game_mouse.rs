@@ -1,5 +1,6 @@
 //! Opt-in foreground mouse capture. All OS ownership lives on the viewer's UI thread.
 use super::*;
+use super::input::post_session_input;
 use crate::{hotkeys::Action, i18n::{is_en, tr}, view::game_mouse::{AutoAction, AutoState, Hint}};
 use windows::Win32::UI::Input::{
     GetRawInputData, HRAWINPUT, MOUSE_MOVE_ABSOLUTE, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER,
@@ -143,28 +144,24 @@ pub(crate) fn connected(on: bool) {
     if on { replay_hint(); } else { begin_hint_stream(); }
 }
 
-fn post(action: usize, stream: u32) {
-    let owner = hwnd();
-    if !owner.is_invalid() {
-        unsafe { let _ = PostMessageW(Some(owner), WM_APP_GAME_MOUSE, WPARAM(action), LPARAM(stream as isize)); }
-    }
-}
 pub(crate) fn begin_hint_stream() -> u32 {
     let win = crate::window::current_instance();
     let mut hint = win.game.hint.lock().unwrap();
     let stream = hint.next();
-    post(0, stream);
+    post_session_input(WM_APP_GAME_MOUSE, 0);
     stream
 }
 pub(crate) fn remote_hint(stream: u32, want: bool) {
     let win = crate::window::current_instance();
     let mut hint = win.game.hint.lock().unwrap();
-    if hint.update(stream, want) { post(if want { 2 } else { 3 }, stream); }
+    if hint.update(stream, want) {
+        post_session_input(if want { WM_APP_GAME_MOUSE_ON } else { WM_APP_GAME_MOUSE_OFF }, stream as usize);
+    }
 }
 pub(super) fn replay_hint() {
     let win = crate::window::current_instance();
     let hint = win.game.hint.lock().unwrap();
-    if hint.want { post(2, hint.stream); }
+    if hint.want { post_session_input(WM_APP_GAME_MOUSE_ON, hint.stream as usize); }
 }
 pub(super) fn apply_hint(stream: u32, want: bool) {
     let win = crate::window::current_instance();
@@ -179,11 +176,12 @@ pub(super) fn request_stop() {
     };
     let mut hint = win.game.hint.lock().unwrap();
     hint.clear();
+    if !win.is_tab_visible() { return; }
     if on_ui {
         drop(hint); // Releasing capture can reenter the window procedure.
         reset("session/display reset");
     } else {
-        post(0, hint.stream);
+        post_session_input(WM_APP_GAME_MOUSE, 0);
     }
 }
 
@@ -368,13 +366,19 @@ pub(super) fn rearm_on_click() -> bool {
     true
 }
 
-pub(super) fn reset(reason: &'static str) {
+// The UI is reused when a different tab takes over. Keep each reader's Hint
+// intact so its own window can replay it when that session presents again.
+pub(super) fn clear_auto() {
     let native_ctx = crate::window::ui_ctx();
     let mut s = native_ctx.game.auto.get();
     s.on_reset();
     native_ctx.game.auto.set(s);
-    stop(reason);
     hide_lock_notice();
+}
+
+pub(super) fn reset(reason: &'static str) {
+    clear_auto();
+    stop(reason);
 }
 
 pub(super) fn sync_auto() {

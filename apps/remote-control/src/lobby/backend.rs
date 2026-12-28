@@ -16,10 +16,10 @@ use std::{
 use anyhow::{Context, Result, anyhow};
 use iroh::{EndpointId, SecretKey};
 
-#[cfg(not(windows))]
-use std::io::BufRead;
-#[cfg(any(not(windows), test))]
+#[cfg(test)]
 use std::io::Write;
+#[cfg(unix)]
+use crate::viewer_host_ipc::{HostToLobby, LobbyToHost};
 #[cfg(win_mac_desktop)]
 use crate::host::HostArgs;
 use crate::{files::api::{FileTransferHandle, FileUiEvent, TransferHub}, install, log, net::{self, PathKind}, node};
@@ -73,6 +73,10 @@ pub struct Snap {
 }
 
 impl Snap {
+    fn initial() -> Self {
+        Self { wake_display_on_connect: true, ..Self::default() }
+    }
+
     pub fn active_relays(&self) -> impl Iterator<Item = &Relay> {
         self.relays.iter().filter(|r| r.state != "off")
     }
@@ -285,7 +289,7 @@ fn preview_make_code(token: [u8; 8]) -> (String, String) {
 }
 
 fn parse_snap(text: &str) -> Result<(Snap, bool, bool, bool)> {
-    let mut s = Snap { wake_display_on_connect: true, ..Snap::default() };
+    let mut s = Snap::initial();
     let mut has_lang = false;
     let mut has_theme = false;
     let mut has_axes = false;
@@ -452,8 +456,12 @@ struct SessionEntry {
     state: SessionState,
     since: Instant,
     route: Option<SessionRoute>,
-    #[cfg(not(windows))]
-    child_pid: Option<u32>,
+    #[cfg(unix)]
+    click_at: Instant,
+    #[cfg(unix)]
+    first_frame_logged: bool,
+    #[cfg(unix)]
+    viewer: Option<UnixViewerHost>,
     #[cfg(windows)]
     viewer: Option<crate::window::ViewerWindowHandle>,
     cancelled: bool,
@@ -465,7 +473,7 @@ enum ViewerUpdate { Changed, Unchanged, Closed(String) }
 impl SessionEntry {
     fn apply(&mut self, event: crate::view::ViewEvent) -> ViewerUpdate {
         use crate::view::ViewEvent::*;
-        if self.cancelled { return ViewerUpdate::Unchanged; }
+        if self.cancelled && !matches!(event, Closed(_)) { return ViewerUpdate::Unchanged; }
         match event {
             Route(path, rtt_tenths_ms) => {
                 let route = Some(SessionRoute { path, rtt_tenths_ms });
@@ -779,7 +787,18 @@ impl ReportedWindow {
     }
 }
 
+// The lobby chooses where to open a connection. Keep this preference independent
+// of the node's settings snapshot so an installed service may be updated separately.
+fn tab_preference_path(key: &Path) -> PathBuf {
+    crate::store::data_dir(key).join("viewer-tabs.txt")
+}
+
+fn load_tab_preference(key: &Path) -> bool {
+    !matches!(std::fs::read_to_string(tab_preference_path(key)), Ok(value) if value.trim() == "0")
+}
+
 struct Sh {
+    open_new_connections_in_tabs: AtomicBool,
     /// Snapshot generation of the latest local `set boot` mutation (0 = none).
     /// launchctl runs on the poll thread once `applied_snap_gen` catches up.
     #[cfg(target_os = "macos")]
@@ -809,6 +828,8 @@ struct Sh {
     trouble: Mutex<Option<String>>,
     repaint: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
     sessions: Mutex<BTreeMap<EndpointId, SessionEntry>>,
+    #[cfg(unix)]
+    viewer_host: Mutex<Option<UnixViewerHost>>,
     /// Installing or removing the service.
     busy: Mutex<Option<String>>,
     /// Creating, closing or installing virtual display / driver.
@@ -905,8 +926,9 @@ mod admin_reply_tests {
         use crate::view::ViewEvent::*;
         let mut e = SessionEntry {
             name: "B".into(), state: SessionState::Connecting, since: Instant::now(), route: None,
-            #[cfg(not(windows))] child_pid: None,
-            #[cfg(windows)] viewer: None,
+            #[cfg(unix)] click_at: Instant::now(),
+            #[cfg(unix)] first_frame_logged: false,
+            viewer: None,
             cancelled: false,
         };
         for (event, expected) in [(Waiting, SessionState::Waiting), (Connected, SessionState::Connected), (Paused, SessionState::Paused)] {
@@ -1681,6 +1703,7 @@ impl Backend {
         #[cfg(target_os = "macos")]
         let (visibility_wake, visibility_rx) = std::sync::mpsc::sync_channel(1);
         let sh = Arc::new(Sh {
+            open_new_connections_in_tabs: AtomicBool::new(PREVIEW || load_tab_preference(&key)),
             #[cfg(target_os = "macos")]
             visibility_wake,
             #[cfg(target_os = "macos")]
@@ -1703,11 +1726,13 @@ impl Backend {
             outbound_users: Arc::new(()),
             file_events: Mutex::default(),
             file_hub: Arc::new(TransferHub::new()),
-            snap: Mutex::default(),
+            snap: Mutex::new(Arc::new(Snap::initial())),
             snap_gen: AtomicU64::new(0),
             trouble: Mutex::new(Some(crate::i18n::tr("正在启动…", "Starting up…").into())),
             repaint: Mutex::default(),
             sessions: Mutex::default(),
+            #[cfg(unix)]
+            viewer_host: Mutex::default(),
             busy: Mutex::default(),
             vdisplay_busy: AtomicBool::new(false),
             gamepad_busy: AtomicBool::new(false),
@@ -1730,7 +1755,7 @@ impl Backend {
                 // 笔记本 controlled, 台式机 waiting for its user; 无头服务器
                 // controlled, dropping into a reconnect after 3 s.
                 let id = |n: u8| SecretKey::from_bytes(&[n; 32]).public();
-                let entry = |name: &str, state| SessionEntry { name: name.into(), state, since: Instant::now(), route: None, #[cfg(not(windows))] child_pid: None, #[cfg(windows)] viewer: None, cancelled: false };
+                let entry = |name: &str, state| SessionEntry { name: name.into(), state, since: Instant::now(), route: None, #[cfg(unix)] click_at: Instant::now(), #[cfg(unix)] first_frame_logged: false, viewer: None, cancelled: false };
                 let mut s = sh.sessions.lock().unwrap();
                 s.insert(id(1), entry("笔记本", SessionState::Connected));
                 s.insert(id(3), entry("无头服务器", SessionState::Connected));
@@ -2142,6 +2167,19 @@ impl Backend {
         }
     }
 
+    pub(super) fn open_new_connections_in_tabs(&self) -> bool {
+        self.sh.open_new_connections_in_tabs.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn set_open_new_connections_in_tabs(&self, on: bool) {
+        if !PREVIEW && let Err(e) = crate::store::write_atomic(&tab_preference_path(&self.sh.key), if on { b"1" } else { b"0" }) {
+            self.sh.note(Tone::Err, format!("{e:#}"));
+            return;
+        }
+        self.sh.open_new_connections_in_tabs.store(on, Ordering::Relaxed);
+        self.sh.changed();
+    }
+
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub(super) fn set_wake_display_on_connect(&self, on: bool) {
         if PREVIEW {
@@ -2216,8 +2254,16 @@ impl Backend {
         self.sh.changed();
     }
 
-    /// Opens a session window to `id` (one per device).
+    /// Opens a session window to `id` (one per device), or reveals its existing tab/window.
     pub fn control(&self, id: EndpointId, name: &str) {
+        self.control_with_target(id, name, None);
+    }
+
+    pub fn control_in_new_window(&self, id: EndpointId, name: &str) {
+        self.control_with_target(id, name, Some(crate::tabs::OpenTarget::NewWindow));
+    }
+
+    fn control_with_target(&self, id: EndpointId, name: &str, explicit_target: Option<crate::tabs::OpenTarget>) {
         if PREVIEW {
             let Ok(exe) = std::env::current_exe() else { return };
             let mut cmd = std::process::Command::new(exe);
@@ -2231,10 +2277,27 @@ impl Backend {
             }
             return;
         }
+        let target = explicit_target.unwrap_or_else(|| {
+            if self.open_new_connections_in_tabs() {
+                crate::tabs::OpenTarget::ActiveTabWindow
+            } else {
+                crate::tabs::OpenTarget::NewWindow
+            }
+        });
         let click_at = Instant::now();
         {
             let mut s = self.sh.sessions.lock().unwrap();
-            if s.contains_key(&id) {
+            if let Some(existing) = s.get(&id) {
+                let viewer = existing.viewer.clone();
+                drop(s);
+                if let Some(viewer) = viewer {
+                    #[cfg(windows)]
+                    viewer.reveal();
+                    #[cfg(unix)]
+                    if viewer.send(&LobbyToHost::RevealSession { id }).is_ok() {
+                        unix_yield_activation(viewer.pid);
+                    }
+                }
                 return;
             }
             s.insert(
@@ -2244,7 +2307,11 @@ impl Backend {
                     state: SessionState::Connecting,
                     since: click_at,
                     route: None,
-                    #[cfg(not(windows))] child_pid: None, #[cfg(windows)] viewer: None,
+                    #[cfg(unix)]
+                    click_at,
+                    #[cfg(unix)]
+                    first_frame_logged: false,
+                    viewer: None,
                     cancelled: false,
                 },
             );
@@ -2253,16 +2320,27 @@ impl Backend {
         let sh = self.sh.clone();
         let name = name.to_string();
         let r = std::thread::Builder::new().name("session".into()).spawn(move || {
-            if let Err(e) = session(&sh, id, &name, click_at) {
-                let msg = if crate::i18n::is_en() {
-                    format!("Could not control \"{name}\": {e:#}")
-                } else {
-                    format!("无法控制「{name}」：{e:#}")
-                };
-                sh.note(Tone::Err, msg);
+            if let Err(e) = session(&sh, id, &name, click_at, target) {
+                let cancelled = sh.sessions.lock().unwrap().get(&id).is_some_and(|e| e.cancelled);
+                if !cancelled {
+                    let msg = if crate::i18n::is_en() {
+                        format!("Could not control \"{name}\": {e:#}")
+                    } else {
+                        format!("无法控制「{name}」：{e:#}")
+                    };
+                    sh.note(Tone::Err, msg);
+                }
+                #[cfg(unix)]
+                {
+                    sh.sessions.lock().unwrap().remove(&id);
+                    sh.changed();
+                }
             }
-            sh.sessions.lock().unwrap().remove(&id);
-            sh.changed();
+            #[cfg(windows)]
+            {
+                sh.sessions.lock().unwrap().remove(&id);
+                sh.changed();
+            }
         });
         if let Err(e) = r {
             self.sh.sessions.lock().unwrap().remove(&id);
@@ -2275,11 +2353,14 @@ impl Backend {
         let mut sessions = self.sh.sessions.lock().unwrap();
         let Some(e) = sessions.get_mut(&id) else { return };
         e.cancelled = true;
-        #[cfg(windows)]
-        if let Some(viewer) = e.viewer.as_ref() { viewer.close(); }
-        #[cfg(not(windows))]
-        if let Some(pid) = e.child_pid.take() { unsafe { libc::kill(pid as i32, libc::SIGTERM) }; }
+        let viewer = e.viewer.clone();
         drop(sessions);
+        if let Some(viewer) = viewer {
+            #[cfg(windows)]
+            viewer.close();
+            #[cfg(unix)]
+            let _ = viewer.send(&LobbyToHost::CancelSession { id });
+        }
         self.sh.changed();
     }
 
@@ -2676,14 +2757,9 @@ fn service_up() -> bool {
     }
 }
 
-#[cfg(not(windows))]
-fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
-}
-
 /// Keep the most recent two lobby attempts for a device. Do not truncate the
 /// current file: a successful retry used to destroy the only record of failure.
-fn open_session_log(latest: &Path) -> std::io::Result<std::fs::File> {
+pub(crate) fn open_session_log(latest: &Path) -> std::io::Result<std::fs::File> {
     use std::io::ErrorKind;
     let previous = latest.with_extension("previous.log");
     for _ in 0..4 {
@@ -2762,41 +2838,21 @@ fn cached_hevc_hint<T: Clone>(caps: Option<&T>, extra: &[String]) -> Option<T> {
 }
 
 #[cfg(windows)]
-fn session(sh: &Arc<Sh>, id: EndpointId, name: &str, click_at: Instant) -> Result<()> {
+fn session(sh: &Arc<Sh>, id: EndpointId, name: &str, click_at: Instant, target: crate::tabs::OpenTarget) -> Result<()> {
     let path = sh.key.with_file_name(format!("session-{}.log", id.fmt_short()));
     let sink = match open_session_log(&path) {
         Ok(file) => crate::session_log::Sink::new(file),
         Err(e) => { log!("lobby: could not open {}: {e}", path.display()); crate::session_log::Sink::Stderr }
     };
-    crate::session_log::root(sink, || session_in_process(sh, id, name, click_at))
+    crate::session_log::root(sink, || session_in_process(sh, id, name, click_at, target))
 }
 
 #[cfg(windows)]
-fn session_in_process(sh: &Arc<Sh>, id: EndpointId, name: &str, click_at: Instant) -> Result<()> {
+fn session_in_process(sh: &Arc<Sh>, id: EndpointId, name: &str, click_at: Instant, target: crate::tabs::OpenTarget) -> Result<()> {
     let device = sh.snap.lock().unwrap().me.parse().context("missing local device identity")?;
     let source = ViewerSource { sh: sh.clone(), _outbound_user: sh.outbound_users.clone(), device };
     let plan = sh.rt.block_on(source.plan(id))?;
-    let view = if sh.view_args.is_empty() {
-        crate::view::ViewArgs::from_lobby(
-            id,
-            name.to_string(),
-            &plan,
-            Some(sh.key.clone()),
-        )
-    } else {
-        use clap::Parser;
-        let mut args = vec!["remote-control".to_owned(), "view".into(), id.to_string(), "--name".into(), name.into()];
-        for addr in &plan.addrs { args.extend(["--addr".into(), addr.to_string()]); }
-        for url in &plan.via { args.extend(["--via".into(), url.to_string()]); }
-        for url in &plan.own { args.extend(["--relay".into(), url.to_string()]); }
-        if !plan.public { args.push("--no-public".into()); }
-        args.extend(sh.view_args.iter().cloned());
-        if !sh.view_args.iter().any(|x| x == "--key" || x.starts_with("--key=")) {
-            args.extend(["--key".into(), sh.key.display().to_string()]);
-        }
-        let Some(crate::Cmd::View(view)) = crate::Cli::try_parse_from(args)?.cmd else { unreachable!() };
-        view
-    };
+    let view = crate::view::ViewArgs::lobby_session(id, name.to_string(), &plan, sh.key.clone(), &sh.view_args)?;
     let current = Arc::downgrade(sh);
     let report = Arc::new(move |event| {
         let Some(sh) = current.upgrade() else { return };
@@ -2829,82 +2885,31 @@ fn session_in_process(sh: &Arc<Sh>, id: EndpointId, name: &str, click_at: Instan
         false
     });
     let gpu_cache = cached_hevc_hint(Some(&sh.hevc_caps), &sh.view_args);
-    let launch = crate::view::LobbyLaunch { source, plan, click_at, report, register, gpu_cache };
+    let launch = crate::view::LobbyLaunch { source, plan, click_at, target, report, register, gpu_cache };
     let result = crate::view::run_lobby(view, launch);
     if sh.sessions.lock().unwrap().get(&id).is_some_and(|e| e.cancelled) { Ok(()) } else { result }
 }
 
-#[cfg(not(windows))]
-/// Runs `view` with a session key of its own and the node's proof for it,
-/// following its `@status` lines. Errors are what the user is told.
-fn session(sh: &Arc<Sh>, id: EndpointId, name: &str, click_at: Instant) -> Result<()> {
-    let session_key = SecretKey::generate();
-    let reply = sh.request(&format!("dial-proof\t{id}\t{}", session_key.public()))?;
-    let (proof, dial, _) = dial_proof_reply(&reply, session_key.public())?;
-    let f: Vec<&str> = dial.split('\t').collect();
-    let list = |i: usize| -> Vec<String> {
-        f.get(i).map_or(Vec::new(), |s| s.split(',').filter(|x| !x.is_empty()).map(String::from).collect())
-    };
-    let (addrs, via) = (list(0), list(1));
-    let own = f.get(2).copied().unwrap_or("");
-    let public = f.get(3) != Some(&"0");
+#[cfg(unix)]
+#[derive(Clone)]
+struct UnixViewerHost {
+    writer: Arc<Mutex<std::os::unix::net::UnixStream>>,
+    pid: u32,
+}
 
-    let mut args: Vec<String> = vec!["view".into(), id.to_string(), "--name".into(), name.into(), "--proof-stdin".into()];
-    for a in &addrs {
-        args.extend(["--addr".into(), a.clone()]);
+#[cfg(unix)]
+impl UnixViewerHost {
+    fn send(&self, msg: &LobbyToHost) -> Result<()> {
+        crate::viewer_host_ipc::send(&self.writer, msg)
     }
-    for v in &via {
-        args.extend(["--via".into(), v.clone()]);
-    }
-    for r in own.split(',').filter(|r| !r.is_empty()) {
-        args.extend(["--relay".into(), r.into()]);
-    }
-    if !public {
-        args.push("--no-public".into());
-    }
-    args.extend(sh.view_args.iter().cloned());
-    let log_path = sh.key.with_file_name(format!("session-{}.log", id.fmt_short()));
-    log!("lobby: session to {name}: {}", args.join(" "));
-    if sh.sessions.lock().unwrap().get(&id).is_some_and(|e| e.cancelled) {
-        return Ok(());
-    }
-    let (mut log_file, child_stderr) = match open_session_log(&log_path).and_then(|file| {
-        let stderr = file.try_clone()?;
-        Ok((file, stderr))
-    }) {
-        Ok((file, stderr)) => (Some(file), std::process::Stdio::from(stderr)),
-        Err(e) => {
-            // For example, an external log viewer may hold the old file without
-            // delete sharing. Never erase it or prevent the connection for this.
-            log!("lobby: could not open {}: {e}", log_path.display());
-            (None, std::process::Stdio::null())
-        }
-    };
-    let mut cmd = std::process::Command::new(install::live_exe()?);
-    cmd.args(&args);
-    if !sh.view_args.iter().any(|x| x == "--key" || x.starts_with("--key=")) {
-        cmd.arg("--key").arg(&sh.key);
-    }
-    cmd.stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(child_stderr);
-    let mut child = cmd.spawn()?;
-    {
-        let mut s = sh.sessions.lock().unwrap();
-        if let Some(e) = s.get_mut(&id) {
-            if e.cancelled {
-                drop(s);
-                let _ = child.kill();
-                let _ = child.wait();
-                return Ok(());
-            }
-            e.child_pid = Some(child.id());
-        }
-    }
+}
+
+#[cfg(unix)]
+fn unix_yield_activation(pid: u32) {
     #[cfg(target_os = "macos")]
     {
         use objc2::{runtime::NSObjectProtocol, sel};
-        let pid = child.id() as i32;
+        let pid = pid as i32;
         dispatch2::DispatchQueue::main().exec_async(move || {
             if let Some(mtm) = objc2::MainThreadMarker::new() {
                 let app = objc2_app_kit::NSApplication::sharedApplication(mtm);
@@ -2916,79 +2921,171 @@ fn session(sh: &Arc<Sh>, id: EndpointId, name: &str, click_at: Instant) -> Resul
             }
         });
     }
-    {
-        let mut stdin = child.stdin.take().expect("piped");
-        writeln!(stdin, "{}\n{proof}", hex(&session_key.to_bytes()))?;
+    #[cfg(not(target_os = "macos"))]
+    let _ = pid;
+}
+
+#[cfg(unix)]
+fn ensure_viewer_host(sh: &Arc<Sh>) -> Result<UnixViewerHost> {
+    let mut slot = sh.viewer_host.lock().unwrap();
+    if let Some(existing) = slot.as_ref() {
+        return Ok(existing.clone());
     }
-    let out = child.stdout.take().expect("piped");
-    let t = Instant::now();
-    let mut ending: Option<Result<(), String>> = None;
-    let mut first_frame_logged = false;
-    for line in std::io::BufReader::new(out).lines() {
-        let Ok(line) = line else { break };
-        if let Some(file) = &mut log_file {
-            let _ = writeln!(file, "{line}");
+    // A private, inherited socket connects exactly this lobby and its child.
+    use std::{os::unix::net::UnixStream, process::Stdio};
+    let (stream, child_socket) = UnixStream::pair()?;
+    let reader = stream.try_clone()?;
+    let log_path = sh.key.with_file_name("viewer-host.log");
+    let stderr = open_session_log(&log_path).map(Stdio::from).unwrap_or_else(|e| {
+        log!("lobby: could not open {}: {e}", log_path.display());
+        Stdio::null()
+    });
+    let mut child = std::process::Command::new(install::live_exe()?)
+        .arg("viewer-host").arg("--key").arg(&sh.key)
+        .stdin(std::os::fd::OwnedFd::from(child_socket)).stdout(Stdio::null()).stderr(stderr)
+        .spawn().context("spawn viewer-host")?;
+    let host = UnixViewerHost { writer: Arc::new(Mutex::new(stream)), pid: child.id() };
+    let sh_reader = Arc::downgrade(sh);
+    let pid = host.pid;
+    std::thread::Builder::new().name("viewer-host-ipc".into()).spawn(move || {
+        viewer_host_reader_loop(sh_reader, reader, pid);
+        let _ = child.wait();
+    }).context("spawn viewer-host IPC reader")?;
+    *slot = Some(host.clone());
+    Ok(host)
+}
+
+#[cfg(unix)]
+fn viewer_host_reader_loop(sh: std::sync::Weak<Sh>, stream: std::os::unix::net::UnixStream, pid: u32) {
+    let mut reader = std::io::BufReader::new(stream);
+    while let Ok(Some(msg)) = crate::viewer_host_ipc::receive(&mut reader) {
+        let Some(sh) = sh.upgrade() else { return };
+        match msg {
+            HostToLobby::ShowLobby => super::tray::show(),
+            HostToLobby::Status { id, line } => handle_viewer_host_status(&sh, id, &line),
         }
-        let Some(st) = line.strip_prefix("@status ") else { continue };
-        let (word, text) = st.split_once('\t').unwrap_or((st, ""));
-        if word == "first_frame" {
-            if !first_frame_logged {
-                first_frame_logged = true;
-                if let Some(ledger) = format_startup_ledger(name, text, click_at.elapsed().as_millis() as u64) {
-                    log!("{ledger}");
-                    if let Some(file) = &mut log_file {
-                        let _ = writeln!(file, "{ledger}");
-                    }
-                }
+    }
+    let Some(sh) = sh.upgrade() else { return };
+    let remaining = {
+        let mut slot = sh.viewer_host.lock().unwrap();
+        if slot.as_ref().is_none_or(|host| host.pid != pid) { return; }
+        *slot = None;
+        let mut sessions = sh.sessions.lock().unwrap();
+        let ids: Vec<_> = sessions.iter().filter_map(|(id, e)| e.viewer.as_ref().map(|_| *id)).collect();
+        ids.into_iter().filter_map(|id| sessions.remove(&id)).collect::<Vec<_>>()
+    };
+    if !remaining.is_empty() {
+        for e in remaining {
+            if !e.cancelled {
+                let msg = if crate::i18n::is_en() {
+                    format!("Session window for \"{}\" exited unexpectedly", e.name)
+                } else {
+                    format!("「{}」的会话窗口异常退出", e.name)
+                };
+                sh.note(Tone::Warn, msg);
             }
-            continue;
         }
-        if word == "failed" {
-            ending = Some(Err(text.to_string()));
-            continue;
+        sh.changed();
+    }
+}
+
+#[cfg(unix)]
+fn handle_viewer_host_status(sh: &Arc<Sh>, id: EndpointId, line: &str) {
+    let Some(st) = line.strip_prefix("@status ") else { return };
+    let (word, text) = st.split_once('\t').unwrap_or((st, ""));
+    if word == "first_frame" {
+        let ledger = {
+            let mut sessions = sh.sessions.lock().unwrap();
+            sessions.get_mut(&id).and_then(|e| {
+                if e.first_frame_logged {
+                    return None;
+                }
+                e.first_frame_logged = true;
+                format_startup_ledger(&e.name, text, e.click_at.elapsed().as_millis() as u64)
+            })
+        };
+        if let Some(ledger) = ledger {
+            log!("{ledger}");
         }
-        if let Some(event) = crate::view::ViewEvent::parse_status(word, text) {
-            let update = {
-                let mut sessions = sh.sessions.lock().unwrap();
-                sessions.get_mut(&id).map(|e| e.apply(event))
-            };
-            match update {
-                Some(ViewerUpdate::Closed(why)) => {
-                    ending = Some(Ok(()));
-                    if !why.is_empty() {
+        return;
+    }
+    if word == "failed" {
+        let removed = sh.sessions.lock().unwrap().remove(&id);
+        if let Some(entry) = removed {
+            if !entry.cancelled {
+                let msg = if crate::i18n::is_en() {
+                    format!("Could not control \"{}\": {text}", entry.name)
+                } else {
+                    format!("无法控制「{}」：{text}", entry.name)
+                };
+                sh.note(Tone::Err, msg);
+            }
+            sh.changed();
+        }
+        return;
+    }
+    if let Some(event) = crate::view::ViewEvent::parse_status(word, text) {
+        let mut sessions = sh.sessions.lock().unwrap();
+        let Some(entry) = sessions.get_mut(&id) else { return };
+        match entry.apply(event) {
+            ViewerUpdate::Closed(why) => {
+                let removed = sessions.remove(&id);
+                drop(sessions);
+                if let Some(entry) = removed {
+                    if !entry.cancelled && !why.is_empty() {
                         let msg = if crate::i18n::is_en() {
-                            format!("Disconnected from \"{name}\": {why}")
+                            format!("Disconnected from \"{}\": {why}", entry.name)
                         } else {
-                            format!("已和「{name}」断开：{why}")
+                            format!("已和「{}」断开：{why}", entry.name)
                         };
                         sh.note(Tone::Warn, msg);
                     }
+                    sh.changed();
                 }
-                Some(ViewerUpdate::Changed) => sh.changed(),
-                Some(ViewerUpdate::Unchanged) | None => {}
             }
+            ViewerUpdate::Changed => {
+                drop(sessions);
+                sh.changed();
+            }
+            ViewerUpdate::Unchanged => {}
         }
     }
-    let status = child.wait()?;
-    log!("lobby: session to {name} ended after {:.1} s ({status})", t.elapsed().as_secs_f64());
-    if sh.sessions.lock().unwrap().get(&id).is_some_and(|e| e.cancelled) {
+}
+
+#[cfg(unix)]
+/// Launches a session inside the shared `viewer-host` process over IPC using a
+/// per-session key and dial proof from the node.
+fn session(sh: &Arc<Sh>, id: EndpointId, name: &str, click_at: Instant, target: crate::tabs::OpenTarget) -> Result<()> {
+    let session_key = SecretKey::generate();
+    let reply = sh.request(&format!("dial-proof\t{id}\t{}", session_key.public()))?;
+    let (proof, dial, _) = dial_proof_reply(&reply, session_key.public())?;
+    let host = ensure_viewer_host(sh)?;
+    let msg = LobbyToHost::NewSession {
+        id,
+        name: name.to_string(),
+        session_key: session_key.to_bytes(),
+        proof: proof.to_owned(),
+        dial: dial.to_owned(),
+        view_args: sh.view_args.clone(),
+        target,
+        click_at_ms: click_at.elapsed().as_millis() as u64,
+    };
+    // Publish only after NewSession. Cancellation either wins before this lock
+    // or follows the open request on the same socket.
+    let mut sessions = sh.sessions.lock().unwrap();
+    let Some(entry) = sessions.get_mut(&id) else { return Ok(()) };
+    if entry.cancelled {
+        sessions.remove(&id);
+        drop(sessions);
+        sh.changed();
         return Ok(());
     }
-    match ending {
-        Some(Err(e)) => Err(anyhow!("{e}")),
-        None if !status.success() && log_file.is_none() => Err(anyhow!(
-            "{} ({status})", crate::i18n::tr("会话窗口异常退出，无法写入会话日志", "Session window exited unexpectedly; could not write session log")
-        )),
-        None if !status.success() => Err(anyhow!(
-            "{}",
-            if crate::i18n::is_en() {
-                format!("Session window exited unexpectedly ({status}); see {}", log_path.display())
-            } else {
-                format!("会话窗口异常退出（{status}），详情见 {}", log_path.display())
-            }
-        )),
-        _ => Ok(()),
-    }
+    host.send(&msg)?;
+    let pid = host.pid;
+    entry.viewer = Some(host);
+    drop(sessions);
+    unix_yield_activation(pid);
+    Ok(())
 }
 
 /// Runs `vdisplay install` or `vdisplay uninstall` elevated (when service is not running).
@@ -3435,7 +3532,8 @@ mod tests {
         for primary in [false, true] {
             for wake in [false, true] {
                 for state in ["home", "pdown", "wait", "fail"] {
-                    let snap = parse(&format!("{row}\t{}\t{}\nrelay\thttps://a.test/\t{state}\t\t\n", primary as u8, wake as u8));
+                    let snap = parse(&format!("{row}\t{}\t{}\nrelay\thttps://a.test/\t{state}\t\t\n",
+                        primary as u8, wake as u8));
                     assert_eq!(snap.file_save_dir, "folder");
                     assert!(snap.fleet_mode && !snap.awake);
                     assert_eq!((snap.relay_primary, snap.wake_display_on_connect), (primary, wake));
@@ -3445,6 +3543,19 @@ mod tests {
         for suffix in ["", "\t0", "\t0\t1\textra"] {
             assert!(parse_snap(&format!("{row}{suffix}")).is_err());
         }
+    }
+
+    #[test]
+    fn tab_preference_is_independent_of_installed_service_settings() {
+        let dir = std::env::temp_dir().join(format!("rc-viewer-tabs-{}", std::process::id()));
+        let key = dir.join("device.key");
+        assert!(load_tab_preference(&key));
+        for (value, enabled) in [(b"0", false), (b"1", true)] {
+            crate::store::write_atomic(&tab_preference_path(&key), value).unwrap();
+            crate::store::Settings::default().save(&crate::store::settings_path(&key)).unwrap();
+            assert_eq!(load_tab_preference(&key), enabled);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

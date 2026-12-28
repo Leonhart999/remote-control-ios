@@ -6,7 +6,7 @@
 //! routing + IME text commits, locked/confined game mouse, and detached popouts.
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::HashMap,
     os::{
         fd::AsRawFd,
@@ -16,8 +16,8 @@ use std::{
     path::{Path, PathBuf},
     process::Child,
     sync::{
-        Arc, LazyLock, Mutex, OnceLock,
-        atomic::{AtomicBool, Ordering},
+        Arc, Condvar, LazyLock, Mutex, OnceLock, Weak,
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -25,7 +25,7 @@ use std::{
 use anyhow::{Context, Result, anyhow};
 use egui::{Pos2, ViewportId};
 use egui_wgpu::wgpu;
-use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::{
     application::ApplicationHandler,
     dpi::{LogicalSize, PhysicalPosition},
@@ -45,8 +45,9 @@ use crate::{
     hotkeys::{Action, KeyboardPrefs},
     keys::{KeyRouter, Mods, Route},
     linux_keys, log,
-    popout_link::Pipe,
+    popout_link::{self, ChildMsg, Pipe},
     proto::{MonitorDesc, Msg, WIN_WATCH_LIST, WIN_WATCH_OFF, WindowDesc},
+    tabs::{HostWindowId, OpenTarget, SessionId, TabWorkspace},
     theme,
     toolbar::{self, ToolbarUi},
     view::{
@@ -86,6 +87,187 @@ pub struct WindowState {
     pub title: Mutex<String>,
 }
 
+/// Per-remote session state owned by the Linux viewer host.
+///
+/// The legacy module-level functions below still serve the standalone `view`
+/// command. Hosted sessions bind this instance through `with`/`task`, so all
+/// worker callbacks resolve the correct quality, audio, clipboard, and frame
+/// state without relying on the currently focused tab.
+pub(crate) struct WindowInstance {
+    pub(crate) local: Arc<crate::view::ViewLocal>,
+    pub(crate) session_id: AtomicU64,
+    pub(crate) host_window_id: AtomicU64,
+    pub(crate) tab_visible: Arc<AtomicBool>,
+    pub(crate) tab_clipboard: OnceLock<crate::clipsync::TabClipboard>,
+    pub(crate) frame_slot: Arc<crate::view::render::FrameSlot>,
+    pub(crate) toolbar: crate::toolbar::ToolbarSession,
+    passthrough_paused: AtomicBool,
+    fullscreen: AtomicBool,
+    captured: AtomicBool,
+    picture_ready: AtomicBool,
+    host_cursor: Mutex<Option<(u16, u16)>>,
+    cursor_wake: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    cursors: Mutex<Option<Cursors>>,
+    vdriver: Mutex<(u8, String)>,
+    vdisp_err: Mutex<Option<String>>,
+    no_display: AtomicBool,
+    privacy_screen: AtomicBool,
+    privacy_physical: AtomicBool,
+    privacy_allowed: AtomicBool,
+    privacy_err: Mutex<Option<String>>,
+    privacy_request: Mutex<Option<(bool, Instant)>>,
+    monitors: Mutex<(usize, Vec<MonitorDesc>)>,
+    remote_windows: Mutex<(u64, Vec<WindowDesc>)>,
+    remote_locked: AtomicBool,
+    remote_can_unlock: AtomicBool,
+    unlock_dialog_action: std::sync::atomic::AtomicU8,
+    unlock_feedback: Mutex<Option<(bool, String, Instant)>>,
+    detached_display: Mutex<Option<String>>,
+    dock: Mutex<DockState>,
+    detached_children: Mutex<HashMap<String, TrackedChild>>,
+    detached_failed: Mutex<Vec<(String, Instant)>>,
+    ready_parent: OnceLock<isize>,
+    game_active: AtomicBool,
+    game_connected: AtomicBool,
+    game_hint: Mutex<crate::view::game_mouse::Hint>,
+    sessions: OnceLock<(Arc<crate::quality::QualitySession>, Arc<crate::audio::config::AudioSession>)>,
+    state: OnceLock<Arc<WindowState>>,
+    lifecycle: Mutex<(Option<Result<(), String>>, bool)>,
+    lifecycle_changed: Condvar,
+    closing: tokio::sync::watch::Sender<bool>,
+    size: (u32, u32),
+    handle: Handle,
+}
+
+impl WindowInstance {
+    fn empty() -> Self {
+        Self {
+            local: Arc::new(crate::view::ViewLocal::default()),
+            session_id: AtomicU64::new(0),
+            host_window_id: AtomicU64::new(0),
+            tab_visible: Arc::new(AtomicBool::new(true)),
+            tab_clipboard: OnceLock::new(),
+            frame_slot: Arc::new(crate::view::render::FrameSlot::new()),
+            toolbar: Default::default(),
+            passthrough_paused: AtomicBool::new(false),
+            fullscreen: AtomicBool::new(false),
+            captured: AtomicBool::new(true),
+            picture_ready: AtomicBool::new(false),
+            host_cursor: Mutex::default(),
+            cursor_wake: Mutex::default(),
+            cursors: Mutex::default(),
+            vdriver: Mutex::default(),
+            vdisp_err: Mutex::default(),
+            no_display: AtomicBool::new(false),
+            privacy_screen: AtomicBool::new(false),
+            privacy_physical: AtomicBool::new(false),
+            privacy_allowed: AtomicBool::new(true),
+            privacy_err: Mutex::default(),
+            privacy_request: Mutex::default(),
+            monitors: Mutex::default(),
+            remote_windows: Mutex::default(),
+            remote_locked: AtomicBool::new(false),
+            remote_can_unlock: AtomicBool::new(false),
+            unlock_dialog_action: std::sync::atomic::AtomicU8::new(0),
+            unlock_feedback: Mutex::default(),
+            detached_display: Mutex::default(),
+            dock: Mutex::default(),
+            detached_children: Mutex::default(),
+            detached_failed: Mutex::default(),
+            ready_parent: OnceLock::new(),
+            game_active: AtomicBool::new(false),
+            game_connected: AtomicBool::new(false),
+            game_hint: Mutex::new(crate::view::game_mouse::Hint::EMPTY),
+            sessions: OnceLock::new(),
+            state: OnceLock::new(),
+            lifecycle: Mutex::new((None, false)),
+            lifecycle_changed: Condvar::new(),
+            closing: tokio::sync::watch::channel(false).0,
+            size: (1280, 720),
+            handle: Handle::default(),
+        }
+    }
+
+    fn bind_sessions(
+        &self,
+        quality: Arc<crate::quality::QualitySession>,
+        audio: Arc<crate::audio::config::AudioSession>,
+    ) -> Result<()> {
+        self.sessions.set((quality, audio)).map_err(|_| anyhow!("viewer session already bound"))
+    }
+
+    pub(crate) fn quality(&self) -> Arc<crate::quality::QualitySession> {
+        self.sessions.get().expect("unbound Linux viewer session").0.clone()
+    }
+
+    pub(crate) fn audio(&self) -> Arc<crate::audio::config::AudioSession> {
+        self.sessions.get().expect("unbound Linux viewer session").1.clone()
+    }
+
+    fn state(&self) -> Option<Arc<WindowState>> { self.state.get().cloned() }
+    pub(crate) fn is_tab_visible(&self) -> bool { self.tab_visible.load(Ordering::Acquire) }
+
+    fn ready(&self, result: Result<(), String>) {
+        let mut lifecycle = self.lifecycle.lock().unwrap();
+        lifecycle.0.get_or_insert(result);
+        self.lifecycle_changed.notify_all();
+    }
+
+    fn closed(&self) {
+        self.closing.send_replace(true);
+        self.dock.lock().unwrap().pending.take();
+        self.handle.closed.store(true, Ordering::Release);
+        if let Some(state) = self.state.get() {
+            state.closed.store(true, Ordering::Release);
+            state.focused.store(false, Ordering::Release);
+        }
+        self.frame_slot.close();
+        if let Some(tab) = self.tab_clipboard.get() { tab.release(); }
+        let mut lifecycle = self.lifecycle.lock().unwrap();
+        lifecycle.0.get_or_insert_with(|| Err("viewer closed during startup".into()));
+        lifecycle.1 = true;
+        self.lifecycle_changed.notify_all();
+    }
+}
+
+static PRIMARY: LazyLock<Arc<WindowInstance>> = LazyLock::new(|| Arc::new(WindowInstance::empty()));
+thread_local! {
+    static BOUND: RefCell<Option<Arc<WindowInstance>>> = const { RefCell::new(None) };
+    // Only the winit thread owns tab membership and the active window.
+    static WORKSPACE: RefCell<TabWorkspace<Arc<WindowInstance>>> = RefCell::default();
+    static ACTIVE_HOST: Cell<Option<HostWindowId>> = const { Cell::new(None) };
+}
+
+tokio::task_local! { static TASK_WINDOW: Option<Arc<WindowInstance>>; }
+
+pub(crate) fn bound_instance() -> Option<Arc<WindowInstance>> {
+    BOUND.with_borrow(Clone::clone).or_else(|| TASK_WINDOW.try_with(Clone::clone).ok().flatten())
+}
+
+pub(crate) fn current_instance() -> Arc<WindowInstance> {
+    bound_instance().unwrap_or_else(|| PRIMARY.clone())
+}
+
+pub(crate) fn task<F: std::future::Future>(f: F) -> impl std::future::Future<Output = F::Output> {
+    TASK_WINDOW.scope(bound_instance(), f)
+}
+
+struct WindowBinding(Option<Arc<WindowInstance>>);
+
+impl Drop for WindowBinding {
+    fn drop(&mut self) { BOUND.set(self.0.take()); }
+}
+
+fn bind_instance(instance: Arc<WindowInstance>) -> WindowBinding {
+    let hosted = !Arc::ptr_eq(&instance, &PRIMARY);
+    WindowBinding(BOUND.replace(hosted.then_some(instance)))
+}
+
+fn with_instance<R>(instance: Arc<WindowInstance>, f: impl FnOnce() -> R) -> R {
+    let _binding = bind_instance(instance);
+    f()
+}
+
 impl WindowState {
     pub fn new(ctrl: CtrlTx, stream: (u32, u32), input: bool, hook_test: bool) -> Arc<WindowState> {
         Arc::new(WindowState {
@@ -100,11 +282,18 @@ impl WindowState {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+struct ViewerEvent {
+    session: SessionId,
+    command: WinCmd,
+}
+
 enum WinCmd {
+    Open(PendingOpen),
+    WindowRepaint(WindowId, Option<Instant>),
+    Exit,
     Frame,
     Repaint,
-    RepaintAt(Instant),
+    CloseHost(HostWindowId),
     RefreshChrome,
     ToggleFullscreen,
     ToggleGameMouse,
@@ -112,47 +301,35 @@ enum WinCmd {
     RemoteGameMouseHint { stream: u32, want: bool },
     GameMouseReset,
     SyncLockKeys,
+    Tab(crate::toolbar::TabAction),
+    SelectDisplay(HostWindowId, SessionId, usize, String),
+    DockChild(DockOwner, PendingDock, Option<(f64, f64)>),
+    DockConfirmed(u64),
     Close,
 }
 
-pub(crate) static STATE: OnceLock<Arc<WindowState>> = OnceLock::new();
-static HANDLE: OnceLock<Handle> = OnceLock::new();
 static INITIAL_SIZE: Mutex<(u32, u32)> = Mutex::new((1280, 720));
-static PROXY: Mutex<Option<EventLoopProxy<WinCmd>>> = Mutex::new(None);
+static PROXY: Mutex<Option<EventLoopProxy<ViewerEvent>>> = Mutex::new(None);
+static CLIPBOARD_OWNER: LazyLock<Arc<AtomicU64>> = LazyLock::new(Default::default);
 static HOTKEYS: LazyLock<Mutex<KeyboardPrefs>> =
     LazyLock::new(|| Mutex::new(KeyboardPrefs::load_for_key(&crate::net::default_key_path())));
 static SETTINGS_PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
-static PASSTHROUGH_PAUSED: AtomicBool = AtomicBool::new(false);
 
 pub(super) fn configured_passthrough() -> crate::hotkeys::LocalPassthrough {
     HOTKEYS.lock().unwrap().local_passthrough
 }
 
 pub(super) fn local_passthrough_paused() -> bool {
-    PASSTHROUGH_PAUSED.load(Ordering::Relaxed)
+    current_instance().passthrough_paused.load(Ordering::Relaxed)
 }
 
 pub(super) fn toggle_local_passthrough_enabled() -> bool {
     if HOTKEYS.lock().unwrap().local_passthrough.is_empty() {
         return false;
     }
-    PASSTHROUGH_PAUSED.fetch_xor(true, Ordering::Relaxed);
+    current_instance().passthrough_paused.fetch_xor(true, Ordering::Relaxed);
     true
 }
-static FULLSCREEN: AtomicBool = AtomicBool::new(false);
-static CAPTURED: AtomicBool = AtomicBool::new(true);
-static HOST_CURSOR: Mutex<Option<(u16, u16)>> = Mutex::new(None);
-static CURSOR_WAKE: Mutex<Option<Arc<dyn Fn() + Send + Sync>>> = Mutex::new(None);
-static VDRIVER: Mutex<(u8, String)> = Mutex::new((0, String::new()));
-static VDISP_ERR: Mutex<Option<String>> = Mutex::new(None);
-static NO_DISPLAY: AtomicBool = AtomicBool::new(false);
-static PRIVACY_SCREEN: AtomicBool = AtomicBool::new(false);
-static PRIVACY_PHYSICAL: AtomicBool = AtomicBool::new(false);
-static PRIVACY_ALLOWED: AtomicBool = AtomicBool::new(true);
-static PRIVACY_ERR: Mutex<Option<String>> = Mutex::new(None);
-static PRIVACY_REQUEST: Mutex<Option<(bool, Instant)>> = Mutex::new(None);
-static MONITORS: Mutex<(usize, Vec<MonitorDesc>)> = Mutex::new((0, Vec::new()));
-static REMOTE_WINDOWS: Mutex<(u64, Vec<WindowDesc>)> = Mutex::new((0, Vec::new()));
 
 pub use crate::view::actions::pick_monitor;
 pub(crate) use crate::quality::displays::{active_monitor_dpi, supports_dpi};
@@ -162,24 +339,328 @@ pub use crate::quality::displays::{
 };
 
 // Detached pop-out window tracking
-static DETACHED_DISPLAY: OnceLock<String> = OnceLock::new();
 const FAILED_SHOW: Duration = Duration::from_secs(10);
 
 struct TrackedChild {
     child: Child,
-    _pipe: Pipe,
+    pipe: Arc<Pipe>,
     shown: bool,
     failed: bool,
 }
 
-static DETACHED_CHILDREN: LazyLock<Mutex<HashMap<String, TrackedChild>>> =
-    LazyLock::new(Mutex::default);
-static DETACHED_FAILED: LazyLock<Mutex<Vec<(String, Instant)>>> = LazyLock::new(Mutex::default);
+#[derive(Clone)]
+pub(crate) struct DockOwner(Weak<WindowInstance>);
 
-fn send_cmd(cmd: WinCmd) {
-    if let Some(proxy) = PROXY.lock().unwrap().as_ref() {
-        let _ = proxy.send_event(cmd);
+pub(crate) fn dock_owner() -> DockOwner { DockOwner(Arc::downgrade(&current_instance())) }
+
+const DOCK_TTL: Duration = Duration::from_secs(10);
+
+#[derive(Default)]
+struct DockState {
+    roster_fresh: bool,
+    pending: Option<PendingDock>,
+}
+
+pub(crate) fn invalidate_dock_roster() {
+    *current_instance().dock.lock().unwrap() = DockState::default();
+}
+
+struct PendingDock {
+    ticket: u64,
+    display: String,
+    at: Instant,
+    // None in the child. The owner retains identity, not an extra live pipe.
+    child: Option<(u32, Weak<Pipe>)>,
+}
+
+fn dock_row(display: &str, current: usize, list: &[MonitorDesc]) -> Option<usize> {
+    use crate::viewer_menu::{MonitorBarAction, resolve_monitor_bar_action};
+    let row = resolve_monitor_bar_action(&MonitorBarAction::Select(display), list, current)?;
+    (row <= u8::MAX as usize && pending_privacy().is_none()
+        && (row == current || !monitor_switch_locked())).then_some(row)
+}
+
+impl PendingDock {
+    // Only a host-confirmed row can consume the intent. An effective row is
+    // merely queued; once it disappears the host rejected/superseded the switch.
+    fn observe_owner(&self, session: &WindowInstance, row: usize, current: usize, effective: usize, switching: bool) -> bool {
+        let Some(pipe) = self.live_pipe(session) else { return false };
+        if row != effective { return false; }
+        if row != current || switching { return true; }
+        pipe.request_dock_close(self.ticket);
+        false
     }
+
+    fn live_pipe(&self, session: &WindowInstance) -> Option<Arc<Pipe>> {
+        let (pid, original) = self.child.as_ref()?;
+        let mut children = session.detached_children.lock().unwrap();
+        let entry = children.get_mut(&self.display)?;
+        (entry.child.id() == *pid && original.ptr_eq(&Arc::downgrade(&entry.pipe)) && !entry.failed
+            && matches!(entry.child.try_wait(), Ok(None))).then(|| entry.pipe.clone())
+    }
+}
+
+pub(crate) fn on_child_dock_msg(owner: &DockOwner, child_pid: u32, ticket: u64, msg: ChildMsg) {
+    let Some(instance) = owner.0.upgrade() else { return };
+    let children = instance.detached_children.lock().unwrap();
+    let Some(child) = children.values().find(|e| e.child.id() == child_pid) else { return };
+    let (display, point) = match msg {
+        ChildMsg::TryDock { display, x, y } => (display, Some((x, y))),
+        ChildMsg::DockNow { display } => (display, None),
+    };
+    let dock = PendingDock { ticket, display, at: Instant::now(),
+        child: Some((child_pid, Arc::downgrade(&child.pipe))) };
+    let _ = post_event(SessionId(instance.session_id.load(Ordering::Acquire)), WinCmd::DockChild(owner.clone(), dock, point));
+}
+
+fn propose_dock(point: Option<(f64, f64)>) {
+    let session = current_instance();
+    let mut state = session.dock.lock().unwrap();
+    let Some(display) = pinned_display() else { return };
+    let (current, list) = monitors_list();
+    if !state.roster_fresh || dock_row(&display, current, &list) != Some(current)
+        || crate::quality::displays::has_pending_monitor_switch()
+        || popout_link::next(0, &display).is_none() { return; }
+    let msg = match point {
+        Some((x, y)) => ChildMsg::TryDock { display: display.clone(), x, y },
+        None => ChildMsg::DockNow { display: display.clone() },
+    };
+    if let Some(ticket) = popout_link::send_dock_request(&msg) {
+        state.pending = Some(PendingDock { display, ticket, at: Instant::now(), child: None });
+    }
+}
+
+fn close_confirmed_child(ticket: u64) {
+    let session = current_instance();
+    let mut state = session.dock.lock().unwrap();
+    let Some(dock) = state.pending.as_ref().filter(|d| d.ticket == ticket && d.child.is_none()) else { return };
+    let (current, list) = monitors_list();
+    let confirmed = state.roster_fresh && dock.at.elapsed() < DOCK_TTL && popout_link::next(0, &dock.display).is_some()
+        && pinned_display().as_deref() == Some(dock.display.as_str())
+        && dock_row(&dock.display, current, &list) == Some(current)
+        && !crate::quality::displays::has_pending_monitor_switch();
+    state.pending.take();
+    drop(state);
+    if confirmed { close(); }
+}
+
+fn post_event(session: SessionId, command: WinCmd) -> Result<()> {
+    let proxy = PROXY.lock().unwrap().clone().context("Linux viewer UI is unavailable")?;
+    proxy.send_event(ViewerEvent { session, command }).map_err(|_| anyhow!("Linux viewer UI closed"))
+}
+
+fn send_cmd(command: WinCmd) {
+    let _ = post_event(SessionId(current_instance().session_id.load(Ordering::Acquire)), command);
+}
+
+fn state_for_current() -> Option<Arc<WindowState>> { current_instance().state() }
+
+pub(crate) fn bound_handle() -> Option<ViewerWindowHandle> {
+    bound_instance().map(ViewerWindowHandle)
+}
+
+pub(crate) struct SessionTab {
+    pub id: SessionId,
+    pub title: String,
+    pub tone: crate::toolbar::Tone,
+    pub chips: Vec<crate::viewer_menu::MonitorChip>,
+    pub can_popout: bool,
+}
+
+pub(crate) fn session_tabs() -> Vec<SessionTab> {
+    if detached() { return Vec::new(); }
+    let current = current_instance();
+    let tab = |id| {
+        let instance = current_instance();
+        let chips = {
+            let monitors = instance.monitors.lock().unwrap();
+            let locked = monitor_switch_locked();
+            crate::viewer_menu::monitor_tab_labels(&monitors.1, monitors.0, false, &crate::view::detached_displays(), |_, active| locked && !active)
+        };
+        let can_popout = chips.len() > 1 && crate::view::can_detach_display();
+        SessionTab { id, title: name(), tone: instance.toolbar.tone(), chips, can_popout }
+    };
+    if current.session_id.load(Ordering::Acquire) == 0 {
+        return vec![tab(SessionId(0))];
+    }
+    let host = HostWindowId(current.host_window_id.load(Ordering::Acquire));
+    WORKSPACE.with_borrow(|workspace| {
+        let Some(group) = workspace.group(host) else { return Vec::new() };
+        group.tabs().iter().map(|&id| {
+            with_instance(workspace.session(id).unwrap().clone(), || tab(id))
+        }).collect()
+    })
+}
+
+fn monitor_switch_locked() -> bool {
+    !crate::quality::host_mac() && privacy_screen() && privacy_physical()
+}
+
+pub(crate) fn monitor_bar(list: &[MonitorDesc], current: usize, detached: bool) -> crate::viewer_menu::MonitorBarState {
+    let locked = monitor_switch_locked();
+    crate::viewer_menu::monitor_bar_state(list, current, detached, |_, active| locked && !active)
+}
+
+pub(crate) fn select_tab_display(id: SessionId, index: usize, display: &str) {
+    let source = current_instance();
+    if source.session_id.load(Ordering::Acquire) == id.0 {
+        select_monitor(index, display);
+    } else {
+        send_cmd(WinCmd::SelectDisplay(HostWindowId(source.host_window_id.load(Ordering::Acquire)), id, index, display.to_owned()));
+    }
+}
+
+pub(crate) fn detach_tab_display(id: SessionId, display: &str) {
+    let source = current_instance();
+    let target = if id == SessionId(0) {
+        (source.session_id.load(Ordering::Acquire) == 0).then_some(source)
+    } else {
+        tab_in_host(HostWindowId(source.host_window_id.load(Ordering::Acquire)), id)
+    };
+    if let Some(target) = target {
+        with_instance(target, || crate::view::detach_screen_tab(display, None));
+    }
+}
+
+fn tab_in_host(host: HostWindowId, id: SessionId) -> Option<Arc<WindowInstance>> {
+    WORKSPACE.with_borrow(|workspace| {
+        if workspace.window_for(id) != Some(host) { return None; }
+        workspace.session(id).cloned()
+    })
+}
+
+fn tab_display_available(index: usize, display: &str) -> bool {
+    let instance = current_instance();
+    let (current, list) = &*instance.monitors.lock().unwrap();
+    let Some(row) = crate::viewer_menu::resolve_monitor_row(list, index, display) else { return false };
+    let owned = crate::view::detached_displays();
+    if crate::viewer_menu::is_display_detached(&owned, &list[row]) || crate::viewer_menu::remaining_display_count(list, &owned) <= 1 { return false; }
+    let bar = monitor_bar(list, *current, detached());
+    bar.visible && row <= u8::MAX as usize && !bar.chips[row].locked_by_privacy
+}
+
+pub(crate) fn other_windows() -> Vec<(HostWindowId, String)> {
+    let current = current_instance().host_window_id.load(Ordering::Acquire);
+    WORKSPACE.with_borrow(|workspace| workspace.active_sessions()
+        .filter(|(host, _)| host.0 != current)
+        .map(|(host, session)| (host, session.state.get().unwrap().title.lock().unwrap().clone()))
+        .collect())
+}
+
+fn visible_sessions() -> Vec<(HostWindowId, Arc<WindowInstance>)> {
+    WORKSPACE.with_borrow(|workspace| {
+        workspace.active_sessions().map(|(host, instance)| (host, instance.clone())).collect()
+    })
+}
+
+fn session_host(id: SessionId) -> Option<HostWindowId> {
+    WORKSPACE.with_borrow(|workspace| workspace.window_for(id))
+}
+
+fn focus_session(instance: &Arc<WindowInstance>, focused: bool) {
+    let focused = focused && instance.is_tab_visible() && !*instance.closing.borrow();
+    if let Some(state) = instance.state.get() {
+        state.focused.store(focused, Ordering::Release);
+    }
+    if let Some(tab) = instance.tab_clipboard.get() {
+        if focused {
+            ACTIVE_HOST.set(Some(HostWindowId(instance.host_window_id.load(Ordering::Acquire))));
+            tab.activate();
+        } else {
+            tab.release();
+        }
+    }
+}
+
+fn update_workspace(edit: impl FnOnce(&mut TabWorkspace<Arc<WindowInstance>>)) {
+    let before = visible_sessions();
+    WORKSPACE.with_borrow_mut(edit);
+    let after = visible_sessions();
+    for (host, instance) in before {
+        if after.iter().any(|(next, view)| host == *next && Arc::ptr_eq(view, &instance)) { continue; }
+        instance.dock.lock().unwrap().pending.take();
+        focus_session(&instance, false);
+        if !after.iter().any(|(_, view)| Arc::ptr_eq(view, &instance)) {
+            instance.tab_visible.store(false, Ordering::Release);
+            instance.audio().set_tab_muted(true);
+        }
+        crate::view::render::invalidate_tab_picture(&instance.local);
+        instance.frame_slot.clear_pending();
+    }
+    for (host, instance) in &after {
+        instance.host_window_id.store(host.0, Ordering::Release);
+        if !instance.tab_visible.swap(true, Ordering::AcqRel) {
+            instance.audio().set_tab_muted(false);
+        }
+    }
+    if !after.iter().any(|(host, _)| Some(*host) == ACTIVE_HOST.get()) {
+        ACTIVE_HOST.set(after.first().map(|(host, _)| *host));
+    }
+}
+
+fn attach_presenter(instance: &WindowInstance, id: SessionId) {
+    instance.frame_slot.attach_presenter(Arc::new(move || {
+        let _ = post_event(id, WinCmd::Frame);
+    }));
+}
+
+fn open_on_ui(open: PendingOpen) -> Arc<WindowInstance> {
+    let PendingOpen { instance, target } = open;
+    update_workspace(|workspace| {
+        let (id, host) = workspace.open(instance.clone(), target, ACTIVE_HOST.get());
+        ACTIVE_HOST.set(Some(host));
+        instance.session_id.store(id.0, Ordering::Release);
+        let _ = instance.tab_clipboard.set(crate::clipsync::TabClipboard::new(id, CLIPBOARD_OWNER.clone()));
+        attach_presenter(&instance, id);
+    });
+    instance
+}
+
+pub(crate) fn tab_action(action: crate::toolbar::TabAction) {
+    if matches!(action, crate::toolbar::TabAction::Close(SessionId(0))) {
+        close();
+    } else {
+        send_cmd(WinCmd::Tab(action));
+    }
+}
+
+fn apply_tab_action(action: crate::toolbar::TabAction) {
+    use crate::toolbar::TabAction;
+    update_workspace(|workspace| match action {
+        TabAction::Select(id) => { workspace.select(id); }
+        TabAction::Close(id) => {
+            if let Some(session) = workspace.close_session(id) { session.closed(); }
+        }
+        TabAction::Reorder(id, index) => {
+            if let Some(host) = workspace.window_for(id) {
+                workspace.place(id, host, index);
+            }
+        }
+        TabAction::Detach(id, _) => {
+            if let Some(host) = workspace.window_for(id)
+                && workspace.group(host).is_some_and(|group| group.tabs().len() > 1)
+            {
+                let dest = workspace.new_window();
+                workspace.place(id, dest, 0);
+            }
+        }
+        TabAction::Merge(id, host) => {
+            if let Some(group) = workspace.group(host) {
+                workspace.place(id, host, group.tabs().len());
+            }
+        }
+    });
+}
+
+fn close_current_host() {
+    let host = HostWindowId(current_instance().host_window_id.load(Ordering::Acquire));
+    send_cmd(WinCmd::CloseHost(host));
+}
+
+fn close_host(host: HostWindowId) {
+    update_workspace(|workspace| {
+        for session in workspace.close_window(host) { session.closed(); }
+    });
 }
 
 #[derive(Default)]
@@ -189,8 +670,6 @@ pub(crate) struct Cursors {
     pub hidden: bool,
     pub generation: u64,
 }
-
-pub(crate) static CURSORS: Mutex<Option<Cursors>> = Mutex::new(None);
 
 pub(crate) enum CursorChoice {
     Arrow,
@@ -223,45 +702,128 @@ pub fn initial_client_size(stream: (u32, u32)) -> (u32, u32) {
 
 pub fn create(state: Arc<WindowState>, title: &str, size: (u32, u32)) -> Result<Handle> {
     *state.title.lock().unwrap() = title.to_owned();
-    CAPTURED.store(state.input, Ordering::Release);
+    current_instance().captured.store(state.input, Ordering::Release);
     *INITIAL_SIZE.lock().unwrap() = (size.0.max(640), size.1.max(400));
     init_state(state)?;
-    let handle = Handle::default();
-    let _ = HANDLE.set(handle.clone());
+    Ok(PRIMARY.handle.clone())
+}
+
+struct PendingOpen {
+    instance: Arc<WindowInstance>,
+    target: OpenTarget,
+}
+
+#[derive(Clone)]
+pub struct ViewerWindowHandle(Arc<WindowInstance>);
+
+impl ViewerWindowHandle {
+    pub fn with<R>(&self, f: impl FnOnce() -> R) -> R { with_instance(self.0.clone(), f) }
+
+    pub fn picture(&self) -> Handle { self.0.handle.clone() }
+
+    pub fn ready(&self) -> Result<()> {
+        let state = self.0.lifecycle_changed.wait_while(self.0.lifecycle.lock().unwrap(), |s| s.0.is_none())
+            .map_err(|_| anyhow!("viewer lifecycle lock poisoned"))?;
+        state.0.as_ref().unwrap().clone().map_err(anyhow::Error::msg)
+    }
+
+    pub fn reveal(&self) {
+        if let Some(id) = self.session_id() {
+            let _ = post_event(id, WinCmd::Tab(crate::toolbar::TabAction::Select(id)));
+        }
+    }
+
+    pub fn close(&self) {
+        if !self.0.closing.send_replace(true)
+            && let Some(id) = self.session_id()
+            && post_event(id, WinCmd::Close).is_err()
+        {
+            self.0.closed();
+        }
+    }
+
+    pub(crate) async fn cancelled(&self) {
+        let mut closed = self.0.closing.subscribe();
+        let _ = closed.wait_for(|v| *v).await;
+    }
+
+    pub(crate) fn failed(&self) -> bool {
+        self.0.lifecycle.lock().unwrap().0.as_ref().is_some_and(|r| r.is_err())
+    }
+
+    pub fn wait_closed(&self) {
+        drop(self.0.lifecycle_changed.wait_while(self.0.lifecycle.lock().unwrap(), |s| !s.1));
+    }
+
+    pub(crate) fn tab_visible_flag(&self) -> Arc<AtomicBool> { self.0.tab_visible.clone() }
+    pub(crate) fn tab_clipboard(&self) -> Option<crate::clipsync::TabClipboard> { self.0.tab_clipboard.get().cloned() }
+    pub(crate) fn session_id(&self) -> Option<crate::tabs::SessionId> {
+        let id = self.0.session_id.load(Ordering::Acquire);
+        (id != 0).then_some(crate::tabs::SessionId(id))
+    }
+}
+
+pub(crate) fn create_instance_with_target(
+    state: Arc<WindowState>, quality: Arc<crate::quality::QualitySession>,
+    audio: Arc<crate::audio::config::AudioSession>, title: &str, size: (u32, u32), _show: bool,
+    target: OpenTarget, init: impl FnOnce(),
+) -> Result<ViewerWindowHandle> {
+    let instance = Arc::new(WindowInstance { size, ..WindowInstance::empty() });
+    instance.bind_sessions(quality, audio)?;
+    *state.title.lock().unwrap() = title.to_owned();
+    instance.captured.store(state.input, Ordering::Release);
+    instance.state.set(state).map_err(|_| anyhow!("viewer state already bound"))?;
+    let handle = ViewerWindowHandle(instance.clone());
+    handle.with(init);
+    post_event(SessionId(0), WinCmd::Open(PendingOpen { instance, target }))?;
+    handle.ready()?;
     Ok(handle)
 }
 
+pub(crate) fn run_viewer_host(key: PathBuf) -> Result<()> {
+    run_loop_inner(Some(key))
+}
+
 pub fn run_loop() {
-    if let Err(e) = run_loop_inner() {
+    if let Err(e) = run_loop_inner(None) {
         log!("Linux viewer window error: {e:#}");
     }
     close();
     close_all_detached(Duration::from_secs(2));
 }
 
-fn run_loop_inner() -> Result<()> {
-    let event_loop = EventLoop::<WinCmd>::with_user_event().build()?;
+fn run_loop_inner(key: Option<PathBuf>) -> Result<()> {
+    let event_loop = EventLoop::<ViewerEvent>::with_user_event().build()?;
+    let _clipboard = crate::clipboard::SharedClipboardOwner::attach(event_loop.owned_display_handle());
     let proxy = event_loop.create_proxy();
     *PROXY.lock().unwrap() = Some(proxy.clone());
-    let mut app = ViewerApp::new(proxy);
-    event_loop.run_app(&mut app)?;
+    if key.is_none() {
+        popout_link::set_dock_close_handler(|ticket| { let _ = post_event(SessionId(0), WinCmd::DockConfirmed(ticket)); });
+    }
+    let mut app = ViewerApp::new(proxy, key.is_some());
+    if let Some(key) = key {
+        crate::viewer_host_ipc::start(&key, || send_cmd(WinCmd::Exit))?;
+    } else {
+        attach_presenter(&PRIMARY, SessionId(0));
+    }
+    let result = event_loop.run_app(&mut app);
     *PROXY.lock().unwrap() = None;
+    for (host, _) in visible_sessions() { close_host(host); }
+    result?;
     app.error.map_or(Ok(()), Err)
 }
 
 pub fn close() {
-    if let Some(s) = STATE.get() {
-        s.closed.store(true, Ordering::Release);
+    if let Some(handle) = bound_handle() {
+        handle.close();
+    } else {
+        PRIMARY.closed();
+        send_cmd(WinCmd::Close);
     }
-    if let Some(h) = HANDLE.get() {
-        h.closed.store(true, Ordering::Release);
-    }
-    frame_slot().close();
-    send_cmd(WinCmd::Close);
 }
 
 pub fn fullscreen() -> bool {
-    FULLSCREEN.load(Ordering::Acquire)
+    current_instance().fullscreen.load(Ordering::Acquire)
 }
 
 pub fn toggle_fullscreen() {
@@ -281,18 +843,20 @@ pub fn set_preview_mode() {}
 pub fn set_cursor_dump(_dir: PathBuf) {}
 
 pub fn set_cursor_wake(cb: Arc<dyn Fn() + Send + Sync>) {
-    *CURSOR_WAKE.lock().unwrap() = Some(cb);
+    *current_instance().cursor_wake.lock().unwrap() = Some(cb);
 }
 
 pub fn set_host_cursor(pos: Option<(u16, u16)>) {
+    let session = current_instance();
     let changed = {
-        let mut g = HOST_CURSOR.lock().unwrap();
+        let mut g = session.host_cursor.lock().unwrap();
         let changed = *g != pos;
         *g = pos;
         changed
     };
     if changed {
-        if let Some(cb) = CURSOR_WAKE.lock().unwrap().clone() {
+        let wake = session.cursor_wake.lock().unwrap().clone();
+        if let Some(cb) = wake {
             cb();
         }
         send_cmd(WinCmd::Repaint);
@@ -300,29 +864,29 @@ pub fn set_host_cursor(pos: Option<(u16, u16)>) {
 }
 
 pub fn set_vdriver_status(status: u8, error: String) {
-    *VDRIVER.lock().unwrap() = (status, error);
+    *current_instance().vdriver.lock().unwrap() = (status, error);
     crate::toolbar::refresh();
 }
 
 pub fn vdriver_status() -> (u8, String) {
-    VDRIVER.lock().unwrap().clone()
+    current_instance().vdriver.lock().unwrap().clone()
 }
 
 pub fn set_vdisplay_error(msg: String) {
-    *VDISP_ERR.lock().unwrap() = Some(msg);
+    *current_instance().vdisp_err.lock().unwrap() = Some(msg);
     crate::toolbar::refresh();
 }
 
 pub fn vdisplay_error() -> Option<String> {
-    VDISP_ERR.lock().unwrap().clone()
+    current_instance().vdisp_err.lock().unwrap().clone()
 }
 
 pub fn clear_vdisplay_error() {
-    *VDISP_ERR.lock().unwrap() = None;
+    *current_instance().vdisp_err.lock().unwrap() = None;
 }
 
 pub fn set_no_display(on: bool) {
-    if NO_DISPLAY.swap(on, Ordering::SeqCst) != on {
+    if current_instance().no_display.swap(on, Ordering::SeqCst) != on {
         if on {
             game_mouse::reset_display();
         }
@@ -331,39 +895,45 @@ pub fn set_no_display(on: bool) {
 }
 
 pub fn no_display() -> bool {
-    NO_DISPLAY.load(Ordering::SeqCst)
+    current_instance().no_display.load(Ordering::SeqCst)
 }
 
 pub fn set_privacy_screen(on: bool, error: String, allowed: bool, physical: bool) {
-    *PRIVACY_REQUEST.lock().unwrap() = None;
-    PRIVACY_SCREEN.store(on, Ordering::SeqCst);
-    PRIVACY_PHYSICAL.store(on && physical, Ordering::SeqCst);
-    PRIVACY_ALLOWED.store(allowed, Ordering::SeqCst);
-    *PRIVACY_ERR.lock().unwrap() = (!error.is_empty()).then_some(error);
+    let session = current_instance();
+    let mut dock = session.dock.lock().unwrap();
+    if session.privacy_request.lock().unwrap().take().is_some() || privacy_screen() != on
+        || privacy_physical() != (on && physical) || privacy_allowed() != allowed {
+        dock.pending.take();
+    }
+    session.privacy_screen.store(on, Ordering::SeqCst);
+    session.privacy_physical.store(on && physical, Ordering::SeqCst);
+    session.privacy_allowed.store(allowed, Ordering::SeqCst);
+    *session.privacy_err.lock().unwrap() = (!error.is_empty()).then_some(error);
     crate::toolbar::refresh();
 }
 
 pub fn privacy_screen() -> bool {
-    PRIVACY_SCREEN.load(Ordering::SeqCst)
+    current_instance().privacy_screen.load(Ordering::SeqCst)
 }
 
 pub fn privacy_physical() -> bool {
-    PRIVACY_PHYSICAL.load(Ordering::SeqCst)
+    current_instance().privacy_physical.load(Ordering::SeqCst)
 }
 
 pub fn privacy_allowed() -> bool {
-    PRIVACY_ALLOWED.load(Ordering::SeqCst)
+    current_instance().privacy_allowed.load(Ordering::SeqCst)
 }
 
 pub fn privacy_error() -> Option<String> {
-    PRIVACY_ERR.lock().unwrap().clone()
+    current_instance().privacy_err.lock().unwrap().clone()
 }
 
 pub fn pending_privacy() -> Option<bool> {
-    let mut request = PRIVACY_REQUEST.lock().unwrap();
+    let session = current_instance();
+    let mut request = session.privacy_request.lock().unwrap();
     if request.is_some_and(|(_, when)| when.elapsed().as_secs() >= 15) {
         *request = None;
-        *PRIVACY_ERR.lock().unwrap() = Some(
+        *session.privacy_err.lock().unwrap() = Some(
             crate::i18n::tr("主机尚未确认，请重试", "No confirmation from host. Try again.").into(),
         );
     }
@@ -374,24 +944,24 @@ pub fn request_privacy_screen(on: bool) {
     if pending_privacy().is_some() {
         return;
     }
-    *PRIVACY_ERR.lock().unwrap() = None;
+    let session = current_instance();
+    *session.privacy_err.lock().unwrap() = None;
+    let mut dock = session.dock.lock().unwrap();
     let prefer_physical = !crate::quality::current().privacy_overlay();
-    if STATE
-        .get()
+    if state_for_current()
         .is_some_and(|s| s.ctrl.send(Msg::SetPrivacyScreen { on, prefer_physical }).is_ok())
     {
-        *PRIVACY_REQUEST.lock().unwrap() = Some((on, Instant::now()));
+        dock.pending.take();
+        *session.privacy_request.lock().unwrap() = Some((on, Instant::now()));
     }
 }
 
 pub fn clear_privacy_error() {
-    *PRIVACY_ERR.lock().unwrap() = None;
+    *current_instance().privacy_err.lock().unwrap() = None;
 }
 
 pub fn try_send_ctrl(msg: Msg) -> bool {
-    STATE
-        .get()
-        .is_some_and(|s| !s.closed.load(Ordering::Acquire) && s.ctrl.send(msg).is_ok())
+    state_for_current().is_some_and(|s| !s.closed.load(Ordering::Acquire) && s.ctrl.send(msg).is_ok())
 }
 
 pub fn move_window_to_monitor(hwnd: u64, monitor: usize) {
@@ -401,64 +971,67 @@ pub fn move_window_to_monitor(hwnd: u64, monitor: usize) {
 }
 
 pub fn send_ctrl(msg: Msg) {
-    if let Some(s) = STATE.get() {
+    if let Some(s) = state_for_current() {
         let _ = s.ctrl.send(msg);
     }
 }
 
 pub(crate) fn send_input(msg: Msg) {
-    if let Some(s) = STATE.get()
-        && s.input
+    let instance = current_instance();
+    let Some(state) = instance.state.get() else { return };
+    if !state.input { return; }
+    // ReleaseAll must reach the previous tab after it has lost focus.
+    if instance.session_id.load(Ordering::Acquire) != 0 && !matches!(msg, Msg::ReleaseAll)
+        && (!state.focused.load(Ordering::Acquire) || !instance.picture_ready.load(Ordering::Acquire))
     {
-        let _ = s.ctrl.send(msg);
+        return;
     }
+    let _ = state.ctrl.send(msg);
 }
 
 pub fn monitors_list() -> (usize, Vec<MonitorDesc>) {
-    MONITORS.lock().unwrap().clone()
+    current_instance().monitors.lock().unwrap().clone()
 }
 
 pub fn set_remote_windows(list: Vec<WindowDesc>) {
     {
-        let mut snapshot = REMOTE_WINDOWS.lock().unwrap();
+        let session = current_instance();
+        let mut snapshot = session.remote_windows.lock().unwrap();
         snapshot.0 = snapshot.0.wrapping_add(1);
         snapshot.1 = list;
     }
     crate::toolbar::refresh();
 }
 
-static REMOTE_LOCKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static REMOTE_CAN_UNLOCK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static UNLOCK_DIALOG_ACTION: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-static UNLOCK_FEEDBACK: Mutex<Option<(bool, String, std::time::Instant)>> = Mutex::new(None);
 const UNLOCK_FEEDBACK_TTL: std::time::Duration = std::time::Duration::from_secs(6);
 
 pub fn open_unlock_dialog() {
     if !input() || detached() || !remote_can_unlock() {
         return;
     }
-    UNLOCK_DIALOG_ACTION.store(1, std::sync::atomic::Ordering::Release);
+    current_instance().unlock_dialog_action.store(1, Ordering::Release);
     crate::toolbar::refresh();
 }
 
 pub fn close_unlock_dialog() {
-    UNLOCK_DIALOG_ACTION.store(2, std::sync::atomic::Ordering::Release);
+    current_instance().unlock_dialog_action.store(2, Ordering::Release);
     crate::toolbar::refresh();
 }
 
 pub(crate) fn take_unlock_dialog_action() -> u8 {
-    UNLOCK_DIALOG_ACTION.swap(0, std::sync::atomic::Ordering::AcqRel)
+    current_instance().unlock_dialog_action.swap(0, Ordering::AcqRel)
 }
 
 pub fn set_remote_lock_state(locked: bool, can_unlock: bool) {
     let can = locked && can_unlock;
-    REMOTE_LOCKED.store(locked, std::sync::atomic::Ordering::Release);
-    REMOTE_CAN_UNLOCK.store(can, std::sync::atomic::Ordering::Release);
+    let session = current_instance();
+    session.remote_locked.store(locked, Ordering::Release);
+    session.remote_can_unlock.store(can, Ordering::Release);
     if !can {
         close_unlock_dialog();
     }
     if !locked {
-        let mut g = UNLOCK_FEEDBACK.lock().unwrap();
+        let mut g = session.unlock_feedback.lock().unwrap();
         if g.as_ref().is_some_and(|(ok, _, _)| !ok) {
             *g = None;
         }
@@ -467,15 +1040,16 @@ pub fn set_remote_lock_state(locked: bool, can_unlock: bool) {
 }
 
 pub fn remote_locked() -> bool {
-    REMOTE_LOCKED.load(std::sync::atomic::Ordering::Acquire)
+    current_instance().remote_locked.load(Ordering::Acquire)
 }
 
 pub fn remote_can_unlock() -> bool {
-    REMOTE_CAN_UNLOCK.load(std::sync::atomic::Ordering::Acquire)
+    current_instance().remote_can_unlock.load(Ordering::Acquire)
 }
 
 pub fn unlock_feedback() -> Option<(bool, String)> {
-    let mut g = UNLOCK_FEEDBACK.lock().unwrap();
+    let session = current_instance();
+    let mut g = session.unlock_feedback.lock().unwrap();
     if let Some((ok, msg, when)) = g.as_ref() {
         if when.elapsed() < UNLOCK_FEEDBACK_TTL {
             return Some((*ok, msg.clone()));
@@ -486,7 +1060,7 @@ pub fn unlock_feedback() -> Option<(bool, String)> {
 }
 
 fn set_unlock_feedback(ok: bool, msg: String) {
-    *UNLOCK_FEEDBACK.lock().unwrap() = Some((ok, msg, std::time::Instant::now()));
+    *current_instance().unlock_feedback.lock().unwrap() = Some((ok, msg, std::time::Instant::now()));
     crate::toolbar::refresh();
 }
 
@@ -505,7 +1079,7 @@ pub fn submit_unlock_password(mut secret: String) {
     if secret.is_empty() {
         return;
     }
-    let sent = if let Some(s) = STATE.get() {
+    let sent = if let Some(s) = state_for_current() {
         match s.ctrl.send(Msg::Unlock {
             secret: std::mem::take(&mut secret),
             is_pin: false,
@@ -557,28 +1131,63 @@ pub fn on_unlock_result(ok: bool, reason: u8) {
 }
 
 pub fn remote_windows() -> Vec<WindowDesc> {
-    REMOTE_WINDOWS.lock().unwrap().1.clone()
+    current_instance().remote_windows.lock().unwrap().1.clone()
 }
 
 pub fn request_remote_windows(on: bool) {
     send_ctrl(Msg::WatchWindows { mode: if on { WIN_WATCH_LIST } else { WIN_WATCH_OFF } });
 }
 
-pub fn select_monitor_index(index: usize) {
-    let (current, list) = monitors_list();
-    let Some(target) = list.get(index) else { return };
-    if index == current || index > u8::MAX as usize {
+pub(crate) fn select_monitor(old_index: usize, id: &str) {
+    use crate::viewer_menu::resolve_monitor_row;
+
+    if detached() || monitor_switch_locked() || crate::view::detached_displays().contains(id) {
         return;
     }
-    crate::quality::displays::request_monitor(index as u8, &target.id);
+    let session = current_instance();
+    let mut dock = session.dock.lock().unwrap();
+    let (current, list) = &*session.monitors.lock().unwrap();
+    if let Some(index) = resolve_monitor_row(list, old_index, id) {
+        dock.pending.take();
+        request_listed_monitor(index, *current, list);
+    }
+}
+
+pub fn select_monitor_index(index: usize) {
+    let session = current_instance();
+    let mut dock = session.dock.lock().unwrap();
+    let (current, list) = &*session.monitors.lock().unwrap();
+    dock.pending.take();
+    request_listed_monitor(index, *current, list);
+}
+
+fn request_listed_monitor(index: usize, current: usize, list: &[MonitorDesc]) -> bool {
+    let Some(target) = list.get(index) else { return false };
+    index <= u8::MAX as usize && (index == crate::quality::displays::effective_monitor(current, list)
+        || crate::quality::displays::request_monitor(index as u8, &target.id))
 }
 
 pub fn set_monitors(current: usize, list: &[MonitorDesc]) {
-    let mut previous = MONITORS.lock().unwrap();
+    let session = current_instance();
+    let mut state = session.dock.lock().unwrap();
+    state.roster_fresh = true;
+    let mut previous = session.monitors.lock().unwrap();
     let roster_changed = previous.1 != list;
     *previous = (current, list.to_vec());
     drop(previous);
-    crate::quality::current().observe_monitors(current, list, detached(), roster_changed);
+    let popout = detached();
+    crate::quality::current().observe_monitors(current, list, popout, roster_changed);
+    if let Some(dock) = state.pending.as_ref() {
+        let row = dock_row(&dock.display, current, list);
+        let switching = crate::quality::displays::has_pending_monitor_switch();
+        let waiting = dock.at.elapsed() < DOCK_TTL && !*session.closing.borrow() && row.is_some_and(|row| {
+            if popout { row == current && !switching }
+            else { crate::view::can_detach_display() && dock.observe_owner(&session, row, current,
+                crate::quality::displays::effective_monitor(current, list), switching) }
+        });
+        if !waiting { state.pending.take(); }
+    }
+    drop(state);
     cursor_changed();
     if !list.is_empty() {
         set_no_display(false);
@@ -587,7 +1196,7 @@ pub fn set_monitors(current: usize, list: &[MonitorDesc]) {
 }
 
 pub fn set_stream(size: (u32, u32)) {
-    if let Some(s) = STATE.get() {
+    if let Some(s) = state_for_current() {
         let mut stream = s.stream.lock().unwrap();
         if *stream == size {
             return;
@@ -600,11 +1209,12 @@ pub fn set_stream(size: (u32, u32)) {
 }
 
 pub fn stream_size() -> (u32, u32) {
-    STATE.get().map_or((1, 1), |s| *s.stream.lock().unwrap())
+    state_for_current().map_or((1, 1), |s| *s.stream.lock().unwrap())
 }
 
 pub fn remote_cursor(m: Msg) {
-    let mut g = CURSORS.lock().unwrap();
+    let session = current_instance();
+    let mut g = session.cursors.lock().unwrap();
     let c = g.get_or_insert_with(Cursors::default);
     match m {
         Msg::CursorShape { id, image } => {
@@ -631,16 +1241,17 @@ pub fn remote_cursor(m: Msg) {
 }
 
 pub fn name() -> String {
-    STATE.get().map(|s| s.title.lock().unwrap().clone()).unwrap_or_default()
+    state_for_current().map(|s| s.title.lock().unwrap().clone()).unwrap_or_default()
 }
 
 pub fn monitors() -> (usize, usize) {
-    let m = MONITORS.lock().unwrap();
+    let session = current_instance();
+    let m = session.monitors.lock().unwrap();
     (m.0, m.1.len())
 }
 
 pub fn input() -> bool {
-    STATE.get().is_some_and(|s| s.input)
+    state_for_current().is_some_and(|s| s.input)
 }
 
 pub fn send_sas() {
@@ -672,15 +1283,15 @@ pub fn release_mouse_capture() {
 }
 
 pub fn captured() -> bool {
-    input() && CAPTURED.load(Ordering::Acquire)
+    input() && current_instance().captured.load(Ordering::Acquire)
 }
 
 pub(crate) fn init_state(state: Arc<WindowState>) -> Result<()> {
-    STATE.set(state).map_err(|_| anyhow!("the session window was already made"))
+    PRIMARY.state.set(state).map_err(|_| anyhow!("the session window was already made"))
 }
 
 pub fn is_closed() -> bool {
-    STATE.get().is_some_and(|s| s.closed.load(Ordering::Acquire))
+    state_for_current().is_some_and(|s| s.closed.load(Ordering::Acquire))
 }
 
 pub fn enable_lock_keys(enabled: bool) {
@@ -696,7 +1307,6 @@ pub(crate) const START_GRACE: Duration = Duration::from_secs(120);
 thread_local! {
     static READY_LISTENER: RefCell<Option<(isize, UnixListener)>> = const { RefCell::new(None) };
 }
-static READY_PARENT: OnceLock<isize> = OnceLock::new();
 
 fn ready_address(parent: isize) -> std::io::Result<SocketAddr> {
     SocketAddr::from_abstract_name(format!("remote-control.popout-ready.{parent}"))
@@ -704,12 +1314,12 @@ fn ready_address(parent: isize) -> std::io::Result<SocketAddr> {
 
 pub fn set_parent(parent: isize) {
     if parent != 0 {
-        let _ = READY_PARENT.set(parent);
+        let _ = current_instance().ready_parent.set(parent);
     }
 }
 
 pub(crate) fn notify_first_present() {
-    if let Some(&parent) = READY_PARENT.get()
+    if let Some(&parent) = current_instance().ready_parent.get()
         && let Err(e) = ready_address(parent).and_then(|addr| UnixStream::connect_addr(&addr))
     {
         log!("notify popout first present: {e}");
@@ -728,33 +1338,84 @@ fn ready_from(listener: &UnixListener, pid: u32) -> bool {
 }
 
 pub fn set_detached(display: &str) {
-    let _ = DETACHED_DISPLAY.set(display.to_owned());
+    *current_instance().detached_display.lock().unwrap() = Some(display.to_owned());
 }
 
 pub fn detached() -> bool {
-    DETACHED_DISPLAY.get().is_some()
+    current_instance().detached_display.lock().unwrap().is_some()
 }
 
 pub fn pinned_display() -> Option<String> {
-    DETACHED_DISPLAY.get().cloned()
+    current_instance().detached_display.lock().unwrap().clone()
 }
 
 pub fn this_window() -> isize {
     READY_LISTENER.with_borrow(|slot| slot.as_ref().map_or(0, |(parent, _)| *parent))
 }
 
-pub fn track_detached(display: String, child: Child, pipe: Pipe) {
-    let mut map = DETACHED_CHILDREN.lock().unwrap();
-    map.retain(|_, entry| entry.child.try_wait().ok().flatten().is_none());
+pub(crate) fn on_child_exit(owner: &DockOwner, child_pid: u32) {
+    let Some(session) = owner.0.upgrade() else { return };
+    let entry = {
+        let mut children = session.detached_children.lock().unwrap();
+        let id = children.iter().find(|(_, e)| e.child.id() == child_pid).map(|(id, _)| id.clone());
+        id.and_then(|id| children.remove_entry(&id))
+    };
+    if let Some((id, mut entry)) = entry {
+        drop(entry.pipe);
+        if entry.child.wait().is_ok_and(|code| !code.success()) && !entry.shown && !entry.failed {
+            session.detached_failed.lock().unwrap().push((id, Instant::now()));
+        }
+    }
+    let _ = post_event(SessionId(session.session_id.load(Ordering::Acquire)), WinCmd::RefreshChrome);
+}
+
+pub fn track_detached(display: String, mut child: Child, pipe: Pipe) {
+    let session = current_instance();
+    if let Ok(Some(code)) = child.try_wait() {
+        if !code.success() { session.detached_failed.lock().unwrap().push((display, Instant::now())); }
+        crate::toolbar::refresh();
+        return;
+    }
+    let mut map = session.detached_children.lock().unwrap();
     // Only private pop-outs wait on READY_LISTENER (`this_window() != 0`);
     // ordinary pop-outs don't report readiness back and should not stay "Opening".
-    map.insert(display, TrackedChild { child, _pipe: pipe, shown: this_window() == 0, failed: false });
+    map.insert(display, TrackedChild { child, pipe: Arc::new(pipe), shown: this_window() == 0, failed: false });
+    drop(map);
+    crate::toolbar::refresh();
 }
 
 pub fn tracked_child(display: &str) -> Option<u32> {
-    let mut map = DETACHED_CHILDREN.lock().unwrap();
-    map.retain(|_, entry| entry.child.try_wait().ok().flatten().is_none());
-    map.get(display).map(|entry| entry.child.id())
+    let session = current_instance();
+    let mut map = session.detached_children.lock().unwrap();
+    let entry = map.get_mut(display)?;
+    matches!(entry.child.try_wait(), Ok(None)).then(|| entry.child.id())
+}
+
+// X translates against current stacking, including WM frames and override-redirect
+// popups not present in _NET_CLIENT_LIST_STACKING. Never infer a Wayland origin.
+fn x11_drop_local(window: &Window, x: f64, y: f64, scale: f32) -> Option<Pos2> {
+    let xid: u32 = match window.window_handle().ok()?.as_raw() {
+        RawWindowHandle::Xlib(h) => h.window.try_into().ok()?,
+        RawWindowHandle::Xcb(h) => h.window.get(),
+        _ => return None,
+    };
+    x11_client_drop(xid, x, y, scale)
+}
+
+fn x11_client_drop(xid: u32, x: f64, y: f64, scale: f32) -> Option<Pos2> {
+    use x11rb::protocol::xproto::ConnectionExt;
+    let coord = |v: f64| (v >= f64::from(i16::MIN) && v <= f64::from(i16::MAX)).then(|| v.round() as i16);
+    let (x, y) = (coord(x)?, coord(y)?);
+    let (conn, _) = x11rb::connect(None).ok()?;
+    let root = conn.get_geometry(xid).ok()?.reply().ok()?.root;
+    let mut top = root;
+    loop {
+        let hit = conn.translate_coordinates(root, top, x, y).ok()?.reply().ok()?;
+        if !hit.same_screen { return None; }
+        if top == xid { return Some(Pos2::new(f32::from(hit.dst_x) / scale, f32::from(hit.dst_y) / scale)); }
+        if hit.child == x11rb::NONE { return None; }
+        top = hit.child;
+    }
 }
 
 pub fn is_wayland() -> bool {
@@ -794,37 +1455,43 @@ fn request_x11_focus(pid: u32) -> Result<()> {
     Ok(())
 }
 
-pub fn opening_ids() -> Vec<String> {
-    let mut map = DETACHED_CHILDREN.lock().unwrap();
+pub(crate) fn detached_display_ids() -> Vec<String> { live_child_ids(false) }
+
+pub fn opening_ids() -> Vec<String> { live_child_ids(true) }
+
+fn live_child_ids(only_opening: bool) -> Vec<String> {
+    let session = current_instance();
+    let mut map = session.detached_children.lock().unwrap();
     let mut newly_failed = Vec::new();
     map.retain(|display, entry| match entry.child.try_wait() {
         Ok(None) => true,
         Ok(Some(code)) => {
-            if !code.success() && !entry.shown {
+            if !code.success() && !entry.shown && !entry.failed {
                 newly_failed.push(display.clone());
             }
             false
         }
         Err(_) => false,
     });
-    let opening = map
+    let ids = map
         .iter()
-        .filter(|(_, entry)| !entry.shown && !entry.failed)
+        .filter(|(_, entry)| !only_opening || (!entry.shown && !entry.failed))
         .map(|(display, _)| display.clone())
         .collect();
     drop(map);
     if !newly_failed.is_empty() {
         let now = Instant::now();
-        let mut f = DETACHED_FAILED.lock().unwrap();
+        let mut f = session.detached_failed.lock().unwrap();
         for display in newly_failed {
             f.push((display, now));
         }
     }
-    opening
+    ids
 }
 
 pub fn failed_ids() -> Vec<String> {
-    let mut f = DETACHED_FAILED.lock().unwrap();
+    let session = current_instance();
+    let mut f = session.detached_failed.lock().unwrap();
     f.retain(|(_, at)| at.elapsed() < FAILED_SHOW);
     f.iter().map(|(d, _)| d.clone()).collect()
 }
@@ -848,7 +1515,8 @@ pub fn show_popout_error(_label: &str, message: String) {
 }
 
 pub fn starting_child_shown(pid: u32) -> Option<bool> {
-    let mut map = DETACHED_CHILDREN.lock().unwrap();
+    let session = current_instance();
+    let mut map = session.detached_children.lock().unwrap();
     let entry = map.values_mut().find(|e| e.child.id() == pid)?;
     if entry.failed || !matches!(entry.child.try_wait(), Ok(None)) {
         return None;
@@ -863,7 +1531,8 @@ pub fn starting_child_shown(pid: u32) -> Option<bool> {
 }
 
 pub fn cancel_starting_child(pid: u32) {
-    let mut map = DETACHED_CHILDREN.lock().unwrap();
+    let session = current_instance();
+    let mut map = session.detached_children.lock().unwrap();
     map.retain(|_, entry| {
         if entry.child.id() == pid {
             let _ = entry.child.kill();
@@ -873,22 +1542,26 @@ pub fn cancel_starting_child(pid: u32) {
             true
         }
     });
+    drop(map);
+    crate::toolbar::refresh();
 }
 
 pub fn mark_failed(display: &str) {
-    if let Some(entry) = DETACHED_CHILDREN.lock().unwrap().get_mut(display) {
+    let session = current_instance();
+    if let Some(entry) = session.detached_children.lock().unwrap().get_mut(display) {
         entry.failed = true;
     }
-    DETACHED_FAILED.lock().unwrap().push((display.to_string(), Instant::now()));
+    session.detached_failed.lock().unwrap().push((display.to_string(), Instant::now()));
 }
 
 pub fn close_all_detached(timeout: Duration) {
     let mut children: Vec<TrackedChild> =
-        DETACHED_CHILDREN.lock().unwrap().drain().map(|(_, v)| v).collect();
+        current_instance().detached_children.lock().unwrap().drain().map(|(_, v)| v).collect();
     if children.is_empty() {
         return;
     }
-    // Dropping `_pipe` signals EOF on child stdin so popout children shut down cleanly.
+    crate::toolbar::refresh();
+    // Dropping `pipe` signals EOF on child stdin so popout children shut down cleanly.
     let mut procs: Vec<Child> = children.drain(..).map(|t| t.child).collect();
     let deadline = Instant::now() + timeout;
     loop {
@@ -907,23 +1580,18 @@ pub fn close_all_detached(timeout: Duration) {
 pub(crate) mod game_mouse {
     use super::*;
 
-    use crate::view::game_mouse::Hint;
     pub(super) use crate::view::game_mouse::{AutoAction, AutoState};
 
-    static ACTIVE: AtomicBool = AtomicBool::new(false);
-    static CONNECTED: AtomicBool = AtomicBool::new(false);
-    pub(super) static HINT: Mutex<Hint> = Mutex::new(Hint::EMPTY);
-
     pub(crate) fn active() -> bool {
-        ACTIVE.load(Ordering::Acquire)
+        current_instance().game_active.load(Ordering::Acquire)
     }
 
     pub(super) fn is_connected() -> bool {
-        CONNECTED.load(Ordering::Acquire)
+        current_instance().game_connected.load(Ordering::Acquire)
     }
 
     pub(super) fn set_active_flag(on: bool) {
-        ACTIVE.store(on, Ordering::Release);
+        current_instance().game_active.store(on, Ordering::Release);
     }
 
     pub(crate) fn toggle() {
@@ -947,7 +1615,7 @@ pub(crate) mod game_mouse {
     }
 
     pub(crate) fn connected(on: bool) {
-        CONNECTED.store(on, Ordering::Release);
+        current_instance().game_connected.store(on, Ordering::Release);
         if on {
             replay_hint();
         } else {
@@ -956,29 +1624,34 @@ pub(crate) mod game_mouse {
     }
 
     pub(crate) fn begin_hint_stream() -> u32 {
-        let mut hint = HINT.lock().unwrap();
-        let stream = hint.next();
+        let session = current_instance();
+        let stream = session.game_hint.lock().unwrap().next();
         send_cmd(WinCmd::GameMouseReset);
         stream
     }
 
     pub(super) fn reset_display() {
-        let mut hint = HINT.lock().unwrap();
-        hint.clear();
+        let session = current_instance();
+        session.game_hint.lock().unwrap().clear();
         send_cmd(WinCmd::GameMouseReset);
     }
 
     pub(crate) fn remote_hint(stream: u32, want: bool) {
-        let mut hint = HINT.lock().unwrap();
-        if hint.update(stream, want) && is_connected() {
+        let session = current_instance();
+        let changed = session.game_hint.lock().unwrap().update(stream, want);
+        if changed && is_connected() {
             send_cmd(WinCmd::RemoteGameMouseHint { stream, want });
         }
     }
 
     pub(super) fn replay_hint() {
-        let hint = HINT.lock().unwrap();
-        if hint.want && is_connected() {
-            send_cmd(WinCmd::RemoteGameMouseHint { stream: hint.stream, want: true });
+        let session = current_instance();
+        let (want, stream) = {
+            let hint = session.game_hint.lock().unwrap();
+            (hint.want, hint.stream)
+        };
+        if want && is_connected() {
+            send_cmd(WinCmd::RemoteGameMouseHint { stream, want: true });
         }
     }
 }
@@ -1210,7 +1883,8 @@ impl VideoGpu {
 
     fn sync_cursor(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
         let snapshot = {
-            let g = CURSORS.lock().unwrap();
+            let session = current_instance();
+            let g = session.cursors.lock().unwrap();
             g.as_ref().and_then(|c| {
                 (c.generation != self.cursor_gen).then(|| (c.generation, c.choice()))
             })
@@ -1280,7 +1954,7 @@ impl VideoGpu {
     ) {
         let cursor_rect = if !game_mouse && self.cursor_visible {
             let pos = local_cursor_pos.or_else(|| {
-                HOST_CURSOR.lock().unwrap().map(|(hx, hy)| {
+                current_instance().host_cursor.lock().unwrap().map(|(hx, hy)| {
                     (
                         dst_rect[0] as f64 + (hx as f64 / 65535.0) * dst_rect[2] as f64,
                         dst_rect[1] as f64 + (hy as f64 / 65535.0) * dst_rect[3] as f64,
@@ -1983,8 +2657,7 @@ fn accumulate_wheel(rem: &mut (f64, f64), delta: MouseScrollDelta, scale: f64) -
 }
 
 struct ActiveViewer {
-    // Declared before `window` so `smithay_clipboard::Clipboard` drops while `wl_display` is still valid.
-    _wayland_clipboard: Option<crate::clipboard::WaylandClipboardGuard>,
+    instance: Arc<WindowInstance>,
     window: Arc<Window>,
     ctx: egui::Context,
     egui_state: egui_winit::State,
@@ -2012,20 +2685,28 @@ struct ActiveViewer {
 }
 
 struct ViewerApp {
-    proxy: EventLoopProxy<WinCmd>,
-    active: Option<ActiveViewer>,
+    proxy: EventLoopProxy<ViewerEvent>,
+    hosted: bool,
+    windows: HashMap<WindowId, ActiveViewer>,
+    host_windows: HashMap<crate::tabs::HostWindowId, WindowId>,
     error: Option<anyhow::Error>,
 }
 
 impl ViewerApp {
-    fn new(proxy: EventLoopProxy<WinCmd>) -> Self {
-        Self { proxy, active: None, error: None }
+    fn new(proxy: EventLoopProxy<ViewerEvent>, hosted: bool) -> Self {
+        Self { proxy, hosted, windows: HashMap::new(), host_windows: HashMap::new(), error: None }
     }
 
-    fn init_viewer(&self, el: &ActiveEventLoop) -> Result<ActiveViewer> {
-        let (w, h) = *INITIAL_SIZE.lock().unwrap();
-        let title = name();
-        let start_full = FULLSCREEN.load(Ordering::Acquire);
+    fn init_viewer(&self, el: &ActiveEventLoop, instance: Arc<WindowInstance>, show: bool) -> Result<ActiveViewer> {
+        let state = instance.state().ok_or_else(|| anyhow!("viewer state missing"))?;
+        let (w, h) = if self.hosted {
+            instance.size
+        } else {
+            *INITIAL_SIZE.lock().unwrap()
+        };
+        let title = state.title.lock().unwrap().clone();
+        let (w, h) = (w.max(1), h.max(1));
+        let start_full = show && instance.fullscreen.load(Ordering::Acquire);
         let attrs = Window::default_attributes()
             .with_title(if title.is_empty() { "Remote Control".to_owned() } else { title })
             .with_inner_size(LogicalSize::new(w as f64, h as f64))
@@ -2033,15 +2714,9 @@ impl ViewerApp {
             .with_decorations(false)
             .with_transparent(true)
             .with_theme(Some(winit_theme()))
-            .with_fullscreen(start_full.then_some(Fullscreen::Borderless(None)));
+            .with_fullscreen(start_full.then_some(Fullscreen::Borderless(None)))
+            .with_visible(show);
         let window = Arc::new(el.create_window(attrs).context("create Linux viewer window")?);
-        let wayland_clipboard = window.display_handle().ok().and_then(|h| match h.as_raw() {
-            RawDisplayHandle::Wayland(wl) => {
-                // SAFETY: `_wayland_clipboard` is dropped before `window` in `ActiveViewer`.
-                Some(unsafe { crate::clipboard::attach_wayland(wl.display.as_ptr()) })
-            }
-            _ => None,
-        });
         window.set_ime_allowed(true);
 
         let gpu = GpuState::new(el.owned_display_handle(), window.clone(), start_full)?;
@@ -2051,12 +2726,13 @@ impl ViewerApp {
         ctx.style_mut_of(egui::Theme::Light, |s| s.interaction.tooltip_delay = 0.5);
 
         let proxy = self.proxy.clone();
+        let window_id = window.id();
         ctx.set_request_repaint_callback(move |info| {
-            if info.delay.is_zero() {
-                let _ = proxy.send_event(WinCmd::Repaint);
-            } else if let Some(at) = Instant::now().checked_add(info.delay) {
-                let _ = proxy.send_event(WinCmd::RepaintAt(at));
-            }
+            let when = (!info.delay.is_zero()).then(|| Instant::now().checked_add(info.delay)).flatten();
+            let _ = proxy.send_event(ViewerEvent {
+                session: SessionId(0),
+                command: WinCmd::WindowRepaint(window_id, when),
+            });
         });
 
         // Load system CJK font synchronously before first paint to avoid tofu flash.
@@ -2078,18 +2754,15 @@ impl ViewerApp {
             Some(gpu.device.limits().max_texture_dimension_2d as usize),
         );
 
-        let wake_proxy = self.proxy.clone();
-        frame_slot().attach_presenter(Arc::new(move || {
-            let _ = wake_proxy.send_event(WinCmd::Frame);
-        }));
-
+        let toolbar = ToolbarUi::new(matches!(window.window_handle().map(|h| h.as_raw()),
+            Ok(RawWindowHandle::Xlib(_) | RawWindowHandle::Xcb(_))));
         Ok(ActiveViewer {
-            _wayland_clipboard: wayland_clipboard,
+            instance,
             window,
             ctx,
             egui_state,
             gpu,
-            toolbar: ToolbarUi::new(),
+            toolbar,
             router: KeyRouter::default(),
             mod_swap: crate::keys::ModSwapLatch::default(),
             modifiers: ModifiersState::empty(),
@@ -2111,15 +2784,216 @@ impl ViewerApp {
             next_repaint: None,
         })
     }
+
+    fn reveal(&mut self, id: SessionId) {
+        self.with_session(id, |viewer| {
+            if viewer.window.is_minimized() == Some(true) {
+                viewer.window.set_minimized(false);
+            }
+            viewer.window.focus_window();
+        });
+    }
+
+    // X11 exposes client origins. On Wayland the tab menu supplies the destination.
+    fn drop_target(&self, source: HostWindowId, pos: Pos2) -> Option<HostWindowId> {
+        let from = self.windows.get(self.host_windows.get(&source)?)?;
+        let origin = from.window.inner_position().ok()?;
+        let x = origin.x as f64 + f64::from(pos.x * from.ctx.pixels_per_point());
+        let y = origin.y as f64 + f64::from(pos.y * from.ctx.pixels_per_point());
+        self.host_windows.iter().find_map(|(&host, id)| {
+            let viewer = self.windows.get(id)?;
+            if host == source || viewer.window.is_minimized() == Some(true) { return None; }
+            let origin = viewer.window.inner_position().ok()?;
+            let scale = f64::from(viewer.ctx.pixels_per_point());
+            let local = Pos2::new(((x - origin.x as f64) / scale) as f32, ((y - origin.y as f64) / scale) as f32);
+            viewer.toolbar.tab_drop_zone()?.contains(local).then_some(host)
+        })
+    }
+
+    fn dock_child(&mut self, el: &ActiveEventLoop, id: SessionId, owner: DockOwner,
+        dock: PendingDock, point: Option<(f64, f64)>) {
+        let Some(session) = owner.0.upgrade() else { return };
+        let host = if self.hosted {
+            let Some(host) = WORKSPACE.with_borrow(|ws| {
+                ws.window_for(id).filter(|_| ws.session(id).is_some_and(|s| Arc::ptr_eq(s, &session)))
+            }) else { return };
+            host
+        } else {
+            if !Arc::ptr_eq(&session, &PRIMARY) { return; }
+            HostWindowId(0)
+        };
+        let Some(viewer) = self.host_windows.get(&host).and_then(|wid| self.windows.get(wid)) else { return };
+        if viewer.toolbar.has_popup() || point.is_some_and(|(x, y)| {
+            !x11_drop_local(&viewer.window, x, y, viewer.ctx.pixels_per_point())
+                .is_some_and(|pos| viewer.dock_hit(id, pos))
+        }) { return; }
+        let _bound = bind_instance(session.clone());
+        let target = |state: &DockState| {
+            if !state.roster_fresh || dock.at.elapsed() >= DOCK_TTL || *session.closing.borrow() || !crate::view::can_detach_display() { return None; }
+            let pipe = dock.live_pipe(&session)?;
+            let (current, list) = monitors_list();
+            let row = dock_row(&dock.display, current, &list)?;
+            Some((pipe, row, current, list))
+        };
+        if target(&session.dock.lock().unwrap()).is_none() { return; }
+        if self.hosted { self.handle_tab_action(el, toolbar::TabAction::Select(id)); } else { self.reveal(id); }
+        let mut state = session.dock.lock().unwrap();
+        let Some((pipe, row, current, list)) = target(&state) else { return };
+        if row == current && !crate::quality::displays::has_pending_monitor_switch() {
+            state.pending.take();
+            pipe.request_dock_close(dock.ticket);
+        } else if request_listed_monitor(row, current, &list) {
+            state.pending = Some(dock);
+        }
+    }
+
+    fn handle_tab_action(&mut self, el: &ActiveEventLoop, action: toolbar::TabAction) {
+        use toolbar::TabAction;
+        let mut show = None;
+        match action {
+            TabAction::Detach(id, pos) => {
+                let Some(source) = session_host(id) else { return };
+                if let Some(target) = pos.and_then(|point| self.drop_target(source, point)) {
+                    apply_tab_action(TabAction::Merge(id, target));
+                } else {
+                    let instance = WORKSPACE.with_borrow(|workspace| {
+                        if workspace.group(source)?.tabs().len() < 2 { return None; }
+                        workspace.session(id).cloned()
+                    });
+                    let Some(instance) = instance else { return };
+                    // Allocate the new presenter first. On failure the old window
+                    // continues serving the connection with its original selection.
+                    let viewer = with_instance(instance.clone(), || self.init_viewer(el, instance, false));
+                    let viewer = match viewer {
+                        Ok(viewer) => viewer,
+                        Err(error) => {
+                            log!("detach Linux viewer window: {error:#}");
+                            return;
+                        }
+                    };
+                    apply_tab_action(action);
+                    let host = session_host(id).unwrap();
+                    let window_id = viewer.window.id();
+                    self.host_windows.insert(host, window_id);
+                    viewer.window.set_visible(true);
+                    self.windows.insert(window_id, viewer);
+                }
+                show = Some(id);
+            }
+            TabAction::Select(id) | TabAction::Merge(id, _) => {
+                apply_tab_action(action);
+                show = Some(id);
+            }
+            TabAction::Close(_) | TabAction::Reorder(_, _) => apply_tab_action(action),
+        }
+        self.sync_windows(el);
+        if let Some(id) = show { self.reveal(id); }
+    }
+
+    fn sync_windows(&mut self, el: &ActiveEventLoop) {
+        let wanted: HashMap<_, _> = if self.hosted {
+            visible_sessions().into_iter().collect()
+        } else {
+            HashMap::from([(HostWindowId(0), PRIMARY.clone())])
+        };
+        // Release input before activating a moved session in its destination.
+        // A retired OS window may still have a live session in another group.
+        self.host_windows.retain(|host, id| {
+            let viewer = self.windows.get_mut(id).unwrap();
+            if wanted.get(host).is_some_and(|next| Arc::ptr_eq(&viewer.instance, next)) {
+                return true;
+            }
+            with_instance(viewer.instance.clone(), || {
+                viewer.lose_focus();
+                viewer.toolbar.reset_session();
+                viewer.instance.picture_ready.store(false, Ordering::Release);
+                viewer.instance.fullscreen.store(false, Ordering::Release);
+            });
+            if wanted.contains_key(host) { return true; }
+            viewer.window.set_visible(false);
+            self.windows.remove(id);
+            false
+        });
+
+        for (host, instance) in wanted {
+            let id = match self.host_windows.get(&host) {
+                Some(&id) => id,
+                None => {
+                    let viewer = with_instance(instance.clone(), || self.init_viewer(el, instance.clone(), true));
+                    match viewer {
+                        Ok(viewer) => {
+                            let id = viewer.window.id();
+                            self.host_windows.insert(host, id);
+                            self.windows.insert(id, viewer);
+                            id
+                        }
+                        Err(error) => {
+                            log!("create Linux viewer window: {error:#}");
+                            instance.ready(Err(error.to_string()));
+                            if self.hosted {
+                                close_host(host);
+                            } else {
+                                self.error = Some(error);
+                                el.exit();
+                            }
+                            continue;
+                        }
+                    }
+                }
+            };
+            let viewer = self.windows.get_mut(&id).unwrap();
+            if !Arc::ptr_eq(&viewer.instance, &instance) {
+                with_instance(instance.clone(), || viewer.switch_to(instance.clone()));
+            }
+            viewer.window.request_redraw();
+            instance.ready(Ok(()));
+        }
+    }
+
+    fn with_session(&mut self, session: SessionId, f: impl FnOnce(&mut ActiveViewer)) {
+        if let Some(viewer) = self.windows.values_mut().find(|viewer| {
+            viewer.instance.session_id.load(Ordering::Acquire) == session.0
+        }) {
+            with_instance(viewer.instance.clone(), || f(viewer));
+        }
+    }
 }
 
 impl ActiveViewer {
+    fn switch_to(&mut self, instance: Arc<WindowInstance>) {
+        self.instance = instance;
+        self.instance.fullscreen.store(self.fullscreen, Ordering::Release);
+        self.window.set_title(&name());
+        self.gpu.video.frame_epoch = None;
+        self.gpu.video.cursor_gen = u64::MAX;
+        self.gpu.video.cursor_visible = false;
+        self.gpu.video.cursor_hidden = false;
+        self.video_rect_phys = [0.0; 4];
+        self.router = KeyRouter::default();
+        self.game_auto = game_mouse::AutoState::default();
+        self.modifiers = ModifiersState::empty();
+        self.local_keys.clear();
+        self.chrome_buttons = 0;
+        self.esc_down_at = None;
+        self.rel_rem = (0.0, 0.0);
+        egui::Popup::close_all(&self.ctx);
+        let focused = self.window.has_focus();
+        focus_session(&self.instance, focused);
+        frame_slot().set_minimized(self.window.is_minimized().unwrap_or(false));
+        self.sync_os_cursor();
+        if focused {
+            self.sync_lock_keys();
+            crate::clipboard::sync_on_focus();
+        }
+        game_mouse::replay_hint();
+    }
+
     fn schedule_repaint(&mut self, when: Instant) {
         self.next_repaint = Some(self.next_repaint.map_or(when, |old| old.min(when)));
     }
 
     fn is_focused(&self) -> bool {
-        STATE.get().is_some_and(|s| s.focused.load(Ordering::Acquire))
+        state_for_current().is_some_and(|s| s.focused.load(Ordering::Acquire))
     }
 
     fn pointer_over_video(&self) -> bool {
@@ -2155,7 +3029,7 @@ impl ActiveViewer {
             return;
         }
         self.fullscreen = on;
-        FULLSCREEN.store(on, Ordering::Release);
+        current_instance().fullscreen.store(on, Ordering::Release);
         if self.pinned && on {
             self.window.set_window_level(WindowLevel::Normal);
         }
@@ -2170,7 +3044,7 @@ impl ActiveViewer {
 
     fn start_game_mouse(&mut self, manual: bool) -> bool {
         if manual {
-            game_mouse::HINT.lock().unwrap().suppressed = false;
+            current_instance().game_hint.lock().unwrap().suppressed = false;
         }
         if self.game_mouse {
             if manual {
@@ -2220,12 +3094,12 @@ impl ActiveViewer {
     }
 
     fn manual_release_game_mouse(&mut self, release_input: bool) {
-        self.game_auto.release_with_hint(&mut game_mouse::HINT.lock().unwrap(), release_input, self.game_mouse);
+        self.game_auto.release_with_hint(&mut current_instance().game_hint.lock().unwrap(), release_input, self.game_mouse);
         self.stop_game_mouse();
     }
 
     fn on_remote_game_mouse_hint(&mut self, stream: u32, want: bool) {
-        let Some(suppressed) = game_mouse::HINT.lock().unwrap().current(stream, want) else { return };
+        let Some(suppressed) = current_instance().game_hint.lock().unwrap().current(stream, want) else { return };
         self.game_auto.auto_suppressed = suppressed;
         match self.game_auto.on_remote(want, self.game_mouse) {
             game_mouse::AutoAction::StartAuto => {
@@ -2239,9 +3113,28 @@ impl ActiveViewer {
     }
 
     fn sync_auto_game_mouse(&mut self) {
-        if self.game_auto.should_sync_auto(self.game_mouse) && game_mouse::HINT.lock().unwrap().allows_capture() {
+        if self.game_auto.should_sync_auto(self.game_mouse) && current_instance().game_hint.lock().unwrap().allows_capture() {
             self.start_game_mouse(false);
         }
+    }
+
+    fn lose_focus(&mut self) {
+        self.modifiers = ModifiersState::empty();
+        self.chrome_buttons = 0;
+        self.remote_buttons = 0;
+        self.local_keys.clear();
+        self.touch = None;
+        self.wheel_rem = (0.0, 0.0);
+        self.esc_down_at = None;
+        self.stop_game_mouse();
+        for scan in self.router.drain_remote() {
+            let scan = self.mod_swap.map(scan, false, false);
+            send_input(Msg::Key { scan, down: false });
+        }
+        self.router.clear();
+        self.router.reset_shortcuts();
+        self.mod_swap.clear();
+        send_input(Msg::ReleaseAll);
     }
 
     fn release_input(&mut self) {
@@ -2255,17 +3148,18 @@ impl ActiveViewer {
         self.remote_buttons = 0;
         self.touch = None;
         send_input(Msg::ReleaseAll);
-        CAPTURED.store(false, Ordering::Release);
+        current_instance().captured.store(false, Ordering::Release);
         self.sync_os_cursor();
         self.window.request_redraw();
     }
 
     fn resume_input(&mut self) {
         if input() {
-            CAPTURED.store(true, Ordering::Release);
+            let session = current_instance();
+            session.captured.store(true, Ordering::Release);
             self.sync_os_cursor();
             if self.game_auto.take_rearm() {
-                game_mouse::HINT.lock().unwrap().suppressed = false;
+                session.game_hint.lock().unwrap().suppressed = false;
                 self.start_game_mouse(false);
             } else {
                 self.sync_auto_game_mouse();
@@ -2389,7 +3283,10 @@ impl ActiveViewer {
                 });
             }
         });
-        if waiting_for_picture && self.gpu.video.frame_epoch.is_some() {
+        let ready = self.gpu.video.frame_epoch.is_some();
+        self.instance.picture_ready.store(ready, Ordering::Release);
+        if waiting_for_picture && ready {
+            self.sync_lock_keys();
             self.sync_auto_game_mouse();
         }
         if suboptimal {
@@ -2403,6 +3300,17 @@ impl ActiveViewer {
         }
         if tb_out.minimize {
             self.minimize();
+        }
+        match tb_out.dock {
+            Some(toolbar::DockGesture::Return) => propose_dock(None),
+            Some(toolbar::DockGesture::Drop(pos)) => {
+                if let Ok(origin) = self.window.inner_position() {
+                    let scale = self.ctx.pixels_per_point();
+                    propose_dock(Some((f64::from(origin.x) + f64::from(pos.x * scale),
+                        f64::from(origin.y) + f64::from(pos.y * scale))));
+                }
+            }
+            None => {}
         }
         if tb_out.toggle_pin {
             self.pinned = !self.pinned;
@@ -2427,8 +3335,7 @@ impl ActiveViewer {
             }
         }
         if tb_out.close_window {
-            disconnect();
-            el.exit();
+            close_current_host();
         }
     }
 
@@ -2440,6 +3347,14 @@ impl ActiveViewer {
 
     fn pointer_in_chrome(&self) -> bool {
         self.cursor_phys.is_some_and(|p| self.chrome_at(p))
+    }
+
+    fn dock_hit(&self, owner: SessionId, pos: Pos2) -> bool {
+        if self.fullscreen || !self.toolbar.accepts_dock(owner, pos) { return false; }
+        let size = self.window.inner_size();
+        let scale = f64::from(self.ctx.pixels_per_point());
+        self.window.is_maximized() || resize_edge((f64::from(pos.x) * scale, f64::from(pos.y) * scale),
+            (size.width, size.height), self.window.scale_factor(), self.caption_buttons_px()).is_none()
     }
 
     fn caption_buttons_px(&self) -> (f64, f64) {
@@ -2535,7 +3450,7 @@ impl ActiveViewer {
         target == TouchTarget::Chrome
     }
 
-    fn handle_key(&mut self, event: &winit::event::KeyEvent, el: &ActiveEventLoop) {
+    fn handle_key(&mut self, event: &winit::event::KeyEvent) {
         let down = event.state == ElementState::Pressed;
 
         if down
@@ -2586,7 +3501,7 @@ impl ActiveViewer {
             win: self.modifiers.super_key(),
         };
         let mut prefs = *HOTKEYS.lock().unwrap();
-        if PASSTHROUGH_PAUSED.load(Ordering::Relaxed) {
+        if current_instance().passthrough_paused.load(Ordering::Relaxed) {
             prefs.local_passthrough = crate::hotkeys::LocalPassthrough::EMPTY;
         }
         let route = self.router.route(vk, scan, down, mods, prefs);
@@ -2601,10 +3516,7 @@ impl ActiveViewer {
         }
         match route {
             Route::Shortcut(action) => match action {
-                Action::Quit => {
-                    disconnect();
-                    el.exit();
-                }
+                Action::Quit => disconnect(),
                 Action::Fullscreen => self.set_fullscreen(!self.fullscreen),
                 Action::Release => {
                     if captured() {
@@ -2643,81 +3555,126 @@ impl ActiveViewer {
     }
 }
 
-impl ApplicationHandler<WinCmd> for ViewerApp {
+impl ApplicationHandler<ViewerEvent> for ViewerApp {
     fn resumed(&mut self, el: &ActiveEventLoop) {
-        if self.active.is_some() {
-            return;
-        }
-        match self.init_viewer(el) {
-            Ok(v) => {
-                v.window.request_redraw();
-                self.active = Some(v);
-                game_mouse::replay_hint();
-            }
-            Err(e) => {
-                self.error = Some(e);
-                el.exit();
-            }
-        }
+        self.sync_windows(el);
+        if !self.hosted { game_mouse::replay_hint(); }
     }
 
-    fn user_event(&mut self, el: &ActiveEventLoop, event: WinCmd) {
-        let Some(v) = self.active.as_mut() else {
-            if matches!(event, WinCmd::Close) {
-                el.exit();
+    fn user_event(&mut self, el: &ActiveEventLoop, event: ViewerEvent) {
+        let ViewerEvent { session, command } = event;
+        match command {
+            WinCmd::Open(open) => {
+                let instance = open_on_ui(open);
+                self.sync_windows(el);
+                self.reveal(SessionId(instance.session_id.load(Ordering::Acquire)));
             }
-            return;
-        };
-        match event {
-            WinCmd::Frame | WinCmd::Repaint => v.window.request_redraw(),
-            WinCmd::RepaintAt(when) => v.schedule_repaint(when),
-            WinCmd::RefreshChrome => {
-                v.ctx.set_visuals(if theme::viewer_light() {
-                    egui::Visuals::light()
-                } else {
-                    egui::Visuals::dark()
-                });
-                v.window.set_theme(Some(winit_theme()));
-                v.window.request_redraw();
-            }
-            WinCmd::ToggleFullscreen => v.set_fullscreen(!v.fullscreen),
-            WinCmd::ToggleGameMouse => {
-                if v.game_mouse {
-                    v.manual_release_game_mouse(false);
-                } else {
-                    v.start_game_mouse(true);
+            WinCmd::Exit => el.exit(),
+            WinCmd::WindowRepaint(id, when) => {
+                if let Some(viewer) = self.windows.get_mut(&id) {
+                    if let Some(when) = when {
+                        viewer.schedule_repaint(when);
+                    } else {
+                        viewer.window.request_redraw();
+                    }
                 }
             }
-            WinCmd::SetGameMouse(true) => {
-                v.start_game_mouse(true);
+            WinCmd::Frame | WinCmd::Repaint => {
+                if session.0 == 0 {
+                    for viewer in self.windows.values() { viewer.window.request_redraw(); }
+                } else {
+                    self.with_session(session, |viewer| viewer.window.request_redraw());
+                }
             }
-            WinCmd::SetGameMouse(false) => {
-                v.manual_release_game_mouse(false);
+            WinCmd::RefreshChrome => {
+                let host = session_host(session);
+                for (host_id, window_id) in &self.host_windows {
+                    if session.0 != 0 && host != Some(*host_id) { continue; }
+                    let viewer = &self.windows[window_id];
+                    viewer.ctx.set_visuals(if theme::viewer_light() {
+                        egui::Visuals::light()
+                    } else {
+                        egui::Visuals::dark()
+                    });
+                    viewer.window.set_theme(Some(winit_theme()));
+                    viewer.window.request_redraw();
+                }
             }
-            WinCmd::RemoteGameMouseHint { stream, want } => v.on_remote_game_mouse_hint(stream, want),
+            WinCmd::ToggleFullscreen => {
+                self.with_session(session, |viewer| viewer.set_fullscreen(!viewer.fullscreen));
+            }
+            WinCmd::ToggleGameMouse => {
+                self.with_session(session, |viewer| {
+                    if viewer.game_mouse {
+                        viewer.manual_release_game_mouse(false);
+                    } else {
+                        viewer.start_game_mouse(true);
+                    }
+                });
+            }
+            WinCmd::SetGameMouse(enabled) => {
+                self.with_session(session, |viewer| {
+                    if enabled {
+                        viewer.start_game_mouse(true);
+                    } else {
+                        viewer.manual_release_game_mouse(false);
+                    }
+                });
+            }
+            WinCmd::RemoteGameMouseHint { stream, want } => {
+                self.with_session(session, |viewer| viewer.on_remote_game_mouse_hint(stream, want));
+            }
             WinCmd::GameMouseReset => {
-                v.game_auto.on_reset();
-                v.stop_game_mouse();
+                self.with_session(session, |viewer| {
+                    viewer.game_auto.on_reset();
+                    viewer.stop_game_mouse();
+                });
             }
-            WinCmd::SyncLockKeys => v.sync_lock_keys(),
-            WinCmd::Close => el.exit(),
+            WinCmd::SyncLockKeys => {
+                self.with_session(session, |viewer| viewer.sync_lock_keys());
+            }
+            WinCmd::DockChild(owner, dock, point) => self.dock_child(el, session, owner, dock, point),
+            WinCmd::DockConfirmed(ticket) => close_confirmed_child(ticket),
+            WinCmd::Tab(action) => self.handle_tab_action(el, action),
+            WinCmd::SelectDisplay(host, id, index, display) => {
+                if let Some(target) = tab_in_host(host, id)
+                    && with_instance(target, || tab_display_available(index, &display))
+                {
+                    self.handle_tab_action(el, toolbar::TabAction::Select(id));
+                    self.with_session(id, |_| select_monitor(index, &display));
+                }
+            }
+            WinCmd::Close => {
+                if self.hosted {
+                    if session.0 != 0 {
+                        apply_tab_action(crate::toolbar::TabAction::Close(session));
+                        self.sync_windows(el);
+                    }
+                } else {
+                    el.exit();
+                }
+            }
+            WinCmd::CloseHost(host) => {
+                if self.hosted {
+                    close_host(host);
+                    self.sync_windows(el);
+                } else {
+                    el.exit();
+                }
+            }
         }
     }
 
     fn device_event(&mut self, _el: &ActiveEventLoop, _id: DeviceId, event: DeviceEvent) {
-        let Some(v) = self.active.as_mut() else {
-            return;
-        };
-        if let DeviceEvent::MouseMotion { delta: (dx, dy) } = event
-            && v.game_mouse
-            && v.is_focused()
-            && captured()
-        {
-            let fx = dx + v.rel_rem.0;
-            let fy = dy + v.rel_rem.1;
+        let DeviceEvent::MouseMotion { delta: (dx, dy) } = event else { return };
+        for viewer in self.windows.values_mut().filter(|viewer| viewer.game_mouse) {
+            let _binding = bind_instance(viewer.instance.clone());
+            if !viewer.is_focused() || !captured() { continue; }
+            let fx = dx + viewer.rel_rem.0;
+            let fy = dy + viewer.rel_rem.1;
             let ix = fx.trunc() as i32;
             let iy = fy.trunc() as i32;
-            v.rel_rem = (fx - ix as f64, fy - iy as f64);
+            viewer.rel_rem = (fx - ix as f64, fy - iy as f64);
             if ix != 0 || iy != 0 {
                 send_input(Msg::MouseDelta {
                     dx: ix.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
@@ -2727,14 +3684,12 @@ impl ApplicationHandler<WinCmd> for ViewerApp {
         }
     }
 
-    fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
-        let Some(v) = self.active.as_mut() else {
-            return;
-        };
+    fn window_event(&mut self, el: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        let Some(v) = self.windows.get_mut(&id) else { return };
+        let _binding = bind_instance(v.instance.clone());
         match event {
             WindowEvent::CloseRequested => {
-                disconnect();
-                el.exit();
+                close_current_host();
             }
             WindowEvent::ThemeChanged(_) => {
                 // Viewer chrome is locked to Dark regardless of host desktop theme.
@@ -2761,8 +3716,8 @@ impl ApplicationHandler<WinCmd> for ViewerApp {
                             if matches!(tex, Validation) {
                                 log!("Linux viewer surface invalid after GPU device loss; recreating GPU state");
                             }
-                            // init_wgpu owns the instance. Drop the old swapchain before recreating it.
-                            let mut v = self.active.take().unwrap();
+                            // Release the old swapchain before configuring its replacement.
+                            let mut v = self.windows.remove(&id).unwrap();
                             drop(v.gpu);
                             match GpuState::new(el.owned_display_handle(), v.window.clone(), v.fullscreen) {
                                 Ok(gpu) => {
@@ -2777,16 +3732,17 @@ impl ApplicationHandler<WinCmd> for ViewerApp {
                                     }
                                     send_ctrl(Msg::NeedKey { epoch: 0 });
                                     v.window.request_redraw();
-                                    self.active = Some(v);
+                                    self.windows.insert(id, v);
                                 }
                                 Err(e) => {
-                                    self.error = Some(e.context("recreate lost Linux viewer surface"));
-                                    el.exit();
+                                    self.host_windows.retain(|_, window| *window != id);
+                                    log!("recreate lost Linux viewer surface: {e:#}");
+                                    close_current_host();
                                 }
                             }
                         } else {
-                            self.error = Some(anyhow!("invalid Linux viewer surface"));
-                            el.exit();
+                            log!("invalid Linux viewer surface");
+                            close_current_host();
                         }
                     }
                     Timeout => v.window.request_redraw(),
@@ -2812,26 +3768,9 @@ impl ApplicationHandler<WinCmd> for ViewerApp {
                 }
             }
             WindowEvent::Focused(focused) => {
-                if let Some(s) = STATE.get() {
-                    s.focused.store(focused, Ordering::Release);
-                }
+                focus_session(&v.instance, focused);
                 if !focused {
-                    v.modifiers = ModifiersState::empty();
-                    v.chrome_buttons = 0;
-                    v.remote_buttons = 0;
-                    v.local_keys.clear();
-                    v.touch = None;
-                    v.wheel_rem = (0.0, 0.0);
-                    v.esc_down_at = None;
-                    v.stop_game_mouse();
-                    for scan in v.router.drain_remote() {
-                        let scan = v.mod_swap.map(scan, false, false);
-                        send_input(Msg::Key { scan, down: false });
-                    }
-                    v.router.clear();
-                    v.router.reset_shortcuts();
-                    v.mod_swap.clear();
-                    send_input(Msg::ReleaseAll);
+                    v.lose_focus();
                 } else {
                     if let Some(path) = SETTINGS_PATH.lock().unwrap().clone()
                         && let Ok(s) = crate::store::Settings::load_read_only(&path)
@@ -2931,7 +3870,7 @@ impl ApplicationHandler<WinCmd> for ViewerApp {
                 v.canvas_button(button, down, v.cursor_phys);
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                if !v.game_mouse && v.pointer_in_chrome() {
+                if v.chrome_buttons != 0 || v.toolbar.is_dragging() || (!v.game_mouse && v.pointer_in_chrome()) {
                     if v.egui_state.on_window_event(&v.window, &event).repaint {
                         v.window.request_redraw();
                     }
@@ -2948,7 +3887,7 @@ impl ApplicationHandler<WinCmd> for ViewerApp {
                 }
             }
             WindowEvent::PinchGesture { delta, phase, .. } => {
-                if !v.game_mouse && v.pointer_in_chrome() {
+                if v.chrome_buttons != 0 || v.toolbar.is_dragging() || (!v.game_mouse && v.pointer_in_chrome()) {
                     return;
                 }
                 if captured() && delta.is_finite() {
@@ -2978,7 +3917,7 @@ impl ApplicationHandler<WinCmd> for ViewerApp {
                         v.window.request_redraw();
                     }
                 } else {
-                    v.handle_key(key_ev, el);
+                    v.handle_key(key_ev);
                 }
             }
             WindowEvent::Ime(ref ime) => {
@@ -3021,30 +3960,39 @@ impl ApplicationHandler<WinCmd> for ViewerApp {
     }
 
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
-        if is_closed() {
+        if !self.hosted && is_closed() {
             el.exit();
             return;
         }
-        let Some(v) = self.active.as_mut() else {
-            return;
-        };
         let now = Instant::now();
-        let esc_deadline =
-            v.esc_down_at.filter(|_| v.game_mouse).map(|t| t + Duration::from_millis(ESC_HOLD_MS));
-        if esc_deadline.is_some_and(|d| now >= d) {
-            v.manual_release_game_mouse(false);
+        let mut next = None;
+        for viewer in self.windows.values_mut() {
+            let _binding = bind_instance(viewer.instance.clone());
+            let esc_deadline = viewer
+                .esc_down_at
+                .filter(|_| viewer.game_mouse)
+                .map(|t| t + Duration::from_millis(ESC_HOLD_MS));
+            if esc_deadline.is_some_and(|d| now >= d) {
+                viewer.manual_release_game_mouse(false);
+            }
+            let esc_wait = viewer
+                .esc_down_at
+                .filter(|_| viewer.game_mouse)
+                .map(|t| t + Duration::from_millis(ESC_HOLD_MS));
+            let (pill_deadline, pill_changed) =
+                viewer.toolbar.next_deadline(now, viewer.fullscreen, viewer.pointer_logical());
+            let repaint_due = viewer.next_repaint.is_some_and(|at| now >= at);
+            if repaint_due {
+                viewer.next_repaint = None;
+            }
+            if pill_changed || repaint_due {
+                viewer.window.request_redraw();
+            }
+            let deadline = viewer.next_repaint.into_iter().chain(pill_deadline).chain(esc_wait).min();
+            if let Some(deadline) = deadline {
+                next = Some(next.map_or(deadline, |old: Instant| old.min(deadline)));
+            }
         }
-        let esc_wait =
-            v.esc_down_at.filter(|_| v.game_mouse).map(|t| t + Duration::from_millis(ESC_HOLD_MS));
-        let (pill_deadline, pill_changed) = v.toolbar.next_deadline(now, v.fullscreen, v.pointer_logical());
-        let repaint_due = v.next_repaint.is_some_and(|at| now >= at);
-        if repaint_due {
-            v.next_repaint = None;
-        }
-        if pill_changed || repaint_due {
-            v.window.request_redraw();
-        }
-        let next = v.next_repaint.into_iter().chain(pill_deadline).chain(esc_wait).min();
         el.set_control_flow(next.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
 }
@@ -3092,6 +4040,305 @@ fn map_mouse_button(b: MouseButton) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn popout_ownership_filters_session_chips_until_real_child_eof() {
+        use std::{os::fd::OwnedFd, process::{Command, Stdio}, sync::mpsc};
+        let owner = Arc::new(WindowInstance::empty());
+        let other = Arc::new(WindowInstance::empty());
+        let list = ["A", "B", "C"].map(|id| MonitorDesc { id: id.into(), ..Default::default() });
+        for session in [&owner, &other] {
+            session.bind_sessions(crate::quality::QualitySession::new_with_default("screen-test", None, None, true),
+                crate::audio::config::AudioSession::new("screen-test")).unwrap();
+            with_instance(session.clone(), || set_monitors(0, &list));
+        }
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        owner.state.set(WindowState::new(CtrlTx::new(tx, Instant::now()), (640, 400), true, false)).ok().unwrap();
+        let (socket, stdin) = UnixStream::pair().unwrap();
+        let end = socket.try_clone().unwrap();
+        let child = Command::new("cat").stdin(OwnedFd::from(stdin)).stdout(Stdio::null()).spawn().unwrap();
+        let pid = child.id();
+        let (tx, exited) = mpsc::channel();
+        let dock = DockOwner(Arc::downgrade(&owner));
+        let hub = popout_link::ParentHub::default();
+        let pipe = hub.writer_duplex(socket, |_, _| unreachable!(), move || {
+            on_child_exit(&dock, pid);
+            tx.send(()).unwrap();
+        }).unwrap();
+        with_instance(owner.clone(), || {
+            track_detached("B".into(), child, pipe);
+            assert_eq!(detached_display_ids(), ["B"]);
+            let chips = session_tabs().pop().unwrap().chips;
+            assert_eq!(chips.iter().map(|c| c.index).collect::<Vec<_>>(), [0, 2]);
+            assert!(!tab_display_available(1, "B"));
+            select_tab_display(SessionId(0), 1, "B");
+            assert!(rx.try_recv().is_err());
+            select_tab_display(SessionId(0), chips[1].index, &chips[1].display_id);
+            assert_eq!(crate::quality::displays::effective_monitor(0, &list), 2);
+            set_monitors(0, &list[..2]);
+            assert!(session_tabs()[0].chips.is_empty());
+            assert!(!tab_display_available(0, "A"));
+        });
+        with_instance(other, || assert_eq!(session_tabs()[0].chips.len(), 3));
+        end.shutdown(std::net::Shutdown::Write).unwrap();
+        exited.recv_timeout(Duration::from_secs(5)).unwrap();
+        with_instance(owner, || {
+            assert!(current_instance().detached_children.lock().unwrap().is_empty());
+            assert!(tab_display_available(1, "B"));
+            assert_eq!(session_tabs()[0].chips.len(), 2);
+        });
+    }
+
+    #[test]
+    fn dock_close_requires_same_live_ticket_pin_and_confirmation() {
+        use std::{os::fd::OwnedFd, process::Command, sync::mpsc};
+        const TEST: &str = "window::tests::dock_close_requires_same_live_ticket_pin_and_confirmation";
+        if std::env::var_os("RC_DOCK_TEST_CHILD").is_none() {
+            let (parent, child) = UnixStream::pair().unwrap();
+            let hub = popout_link::ParentHub::default();
+            let (tx, rx) = mpsc::channel();
+            let pipe = hub.writer_duplex(parent, move |ticket, msg| tx.send((ticket, msg)).unwrap(), || {}).unwrap();
+            hub.publish(popout_link::Scope { mode: popout_link::Mode::Ordinary, targets: vec!["B".into()] }, true);
+            let worker = Command::new(std::env::current_exe().unwrap()).args(["--exact", TEST, "--nocapture"])
+                .env("RC_DOCK_TEST_CHILD", "1").stdin(OwnedFd::from(child)).spawn().unwrap();
+            let pipe = Arc::new(pipe);
+            let origin = WindowInstance::empty();
+            let (ticket, msg) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(msg, ChildMsg::DockNow { display: "B".into() });
+            let dock = PendingDock { ticket, display: "B".into(), at: Instant::now(),
+                child: Some((worker.id(), Arc::downgrade(&pipe))) };
+            origin.detached_children.lock().unwrap().insert("B".into(),
+                TrackedChild { child: worker, pipe, shown: true, failed: false });
+            let wrong_display = PendingDock { display: "A".into(), child: dock.child.clone(), ..dock };
+            assert!(wrong_display.live_pipe(&origin).is_none());
+            assert!(!dock.observe_owner(&WindowInstance::empty(), 1, 1, 1, false)); // another session
+            assert!(dock.observe_owner(&origin, 1, 0, 1, true));  // queued, not confirmed
+            assert!(!dock.observe_owner(&origin, 1, 0, 0, false)); // rejected, no close
+            assert!(!dock.observe_owner(&origin, 1, 1, 0, true)); // conflicting later selection
+            assert!(dock.observe_owner(&origin, 1, 1, 1, true)); // B→A→B still in flight
+            assert!(!dock.observe_owner(&origin, 1, 1, 1, false)); // actual same-target confirmation
+            let mut entry = origin.detached_children.lock().unwrap().remove("B").unwrap();
+            assert!(entry.child.wait().unwrap().success());
+            return;
+        }
+        popout_link::start_reader().unwrap();
+        assert!(popout_link::has_parent_pipe());
+        let (tx, confirmations) = mpsc::channel();
+        popout_link::set_dock_close_handler(move |ticket| tx.send(ticket).unwrap());
+        let start = Instant::now();
+        while popout_link::next(0, "B").is_none() {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let session = Arc::new(WindowInstance::empty());
+        session.bind_sessions(crate::quality::QualitySession::new_with_default("dock-test", None, None, true),
+            crate::audio::config::AudioSession::new("dock-test")).unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        session.state.set(WindowState::new(CtrlTx::new(tx, Instant::now()), (640, 400), true, false)).ok().unwrap();
+        with_instance(session.clone(), || {
+            let display = |id: &str| MonitorDesc { id: id.into(), ..Default::default() };
+            let list = [display("A"), display("B")];
+            set_detached("B");
+            set_monitors(0, &list);
+            assert_eq!(pinned_display().as_deref(), Some("B"), "a transitional roster cannot repin the child");
+            set_monitors(1, &list);
+            let stage = |id: &str, at| {
+                session.dock.lock().unwrap().pending = Some(PendingDock { ticket: 2, display: id.into(), at, child: None });
+            };
+            stage("B", Instant::now());
+            close_confirmed_child(1);
+            assert!(!*session.closing.borrow() && session.dock.lock().unwrap().pending.is_some());
+            select_monitor(0, "A");
+            assert!(!crate::quality::displays::has_pending_monitor_switch(), "a child cannot take another screen");
+            select_monitor_index(0); // inject a queued selection, not a user click
+            close_confirmed_child(2);
+            assert!(!*session.closing.borrow() && session.dock.lock().unwrap().pending.is_none());
+            set_monitors(0, &list);
+            stage("A", Instant::now() - DOCK_TTL);
+            close_confirmed_child(2);
+            assert!(!*session.closing.borrow());
+            stage("A", Instant::now());
+            set_monitors(1, &list);
+            close_confirmed_child(2);
+            assert!(!*session.closing.borrow());
+            stage("B", Instant::now());
+            set_privacy_screen(true, String::new(), false, true);
+            close_confirmed_child(2);
+            assert!(!*session.closing.borrow());
+            set_privacy_screen(false, String::new(), true, false);
+            assert_eq!(dock_row("B", 0, &[display("B"), display("B")]), None);
+            set_monitors(0, &list);
+            stage("A", Instant::now());
+            close_confirmed_child(2);
+            assert!(!*session.closing.borrow(), "A is outside the live parent scope");
+            set_monitors(1, &list);
+            stage("B", Instant::now());
+            invalidate_dock_roster();
+            assert_eq!(monitors_list(), (1, list.to_vec()), "reconnect keeps the UI list");
+            propose_dock(None);
+            assert!(session.dock.lock().unwrap().pending.is_none());
+            close_confirmed_child(2);
+            assert!(!*session.closing.borrow());
+
+            set_monitors(1, &list);
+            select_monitor_index(0);
+            select_monitor_index(1);
+            assert!(crate::quality::displays::has_pending_monitor_switch());
+            assert_eq!(crate::quality::displays::effective_monitor(1, &list), 1);
+            propose_dock(None);
+            assert!(session.dock.lock().unwrap().pending.is_none(), "old B is not a settled B");
+            stage("B", Instant::now());
+            close_confirmed_child(2);
+            assert!(!*session.closing.borrow());
+            set_monitors(0, &list);
+            assert!(crate::quality::displays::has_pending_monitor_switch());
+            set_monitors(1, &list);
+            assert!(!crate::quality::displays::has_pending_monitor_switch());
+
+            propose_dock(None);
+            close_confirmed_child(confirmations.recv_timeout(Duration::from_secs(5)).unwrap());
+            assert!(*session.closing.borrow());
+        });
+    }
+
+    #[test]
+    #[ignore = "requires an isolated X11 server"]
+    fn dock_x11_hit_requires_topmost_owner_client() {
+        use x11rb::{connection::Connection, protocol::xproto::{ConnectionExt, CreateWindowAux, WindowClass}};
+        let (conn, n) = x11rb::connect(None).unwrap();
+        let root = conn.setup().roots[n].root;
+        let make = |parent, x, y, w, h| {
+            let id = conn.generate_id().unwrap();
+            conn.create_window(x11rb::COPY_DEPTH_FROM_PARENT, id, parent, x, y, w, h, 0, WindowClass::INPUT_OUTPUT,
+                x11rb::COPY_FROM_PARENT, &CreateWindowAux::new().override_redirect(1)).unwrap().check().unwrap();
+            conn.map_window(id).unwrap().check().unwrap();
+            id
+        };
+        let frame = make(root, 30, 40, 140, 100);
+        let owner = make(frame, 10, 10, 110, 80);
+        assert_eq!(x11_client_drop(owner, 60.0, 70.0, 2.0), Some(Pos2::new(10.0, 10.0)));
+        let cover = make(root, 50, 60, 40, 40);
+        assert_eq!(x11_client_drop(owner, 60.0, 70.0, 2.0), None);
+        conn.unmap_window(cover).unwrap().check().unwrap();
+        assert_eq!(x11_client_drop(owner, 60.0, 70.0, 2.0), Some(Pos2::new(10.0, 10.0)));
+        assert_eq!(x11_client_drop(owner, 35.0, 45.0, 1.0), None);
+        assert_eq!(x11_client_drop(owner, f64::NAN, 70.0, 1.0), None);
+    }
+
+    // Exercises the actual winit presenter and event routing under xvfb-run.
+    #[test]
+    #[ignore = "requires an isolated X11 display and a wgpu adapter"]
+    fn hosted_windows_move_live_sessions_without_closing_their_workers() {
+        use crate::toolbar::TabAction;
+        use winit::platform::{pump_events::EventLoopExtPumpEvents, x11::EventLoopBuilderExtX11};
+
+        let mut events = EventLoop::<ViewerEvent>::with_user_event()
+            .with_x11().with_any_thread(true).build().unwrap();
+        let proxy = events.create_proxy();
+        *PROXY.lock().unwrap() = Some(proxy.clone());
+        let mut app = ViewerApp::new(proxy, true);
+        let mut pump = |app: &mut ViewerApp| {
+            events.pump_app_events(Some(Duration::from_millis(10)), app);
+        };
+        pump(&mut app);
+        assert!(app.windows.is_empty());
+        let open = |title: &str| {
+            let title = title.to_owned();
+            std::thread::spawn(move || {
+                let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+                let state = WindowState::new(CtrlTx::new(tx, Instant::now()), (640, 400), true, false);
+                create_instance_with_target(
+                    state, crate::quality::QualitySession::new_with_default(&title, None, None, true),
+                    crate::audio::config::AudioSession::new(&title), &title, (640, 400),
+                    true, OpenTarget::ActiveTabWindow, || {},
+                ).unwrap()
+            })
+        };
+        let mut connect = |name: &str, app: &mut ViewerApp| {
+            let worker = open(name);
+            let start = Instant::now();
+            while !worker.is_finished() {
+                assert!(start.elapsed() < Duration::from_secs(20), "pending window creation");
+                pump(app);
+            }
+            worker.join().unwrap()
+        };
+        let a = connect("tab-test-a", &mut app);
+        let b = connect("tab-test-b", &mut app);
+        let a_id = a.session_id().unwrap();
+        let b_id = b.session_id().unwrap();
+        let host = session_host(a_id).unwrap();
+        assert_eq!(session_host(b_id), Some(host));
+        assert_eq!(app.windows.len(), 1);
+        assert!(a.0.audio().is_tab_muted());
+        assert!(!b.0.audio().is_tab_muted());
+
+        // Paint the real windowed caption at a size that fits both groups and the lobby button.
+        let screens = ["L", "R"].map(|id| MonitorDesc { id: id.into(), ..Default::default() });
+        a.with(|| set_monitors(0, &screens));
+        b.with(|| set_monitors(0, &screens));
+        let viewer = app.windows.get_mut(&app.host_windows[&host]).unwrap();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(1600.0, 500.0))),
+            ..Default::default()
+        };
+        let _ = b.with(|| viewer.ctx.run_ui(raw, |ui| { viewer.toolbar.show(ui, &viewer.window, false, false); }));
+        let strip = viewer.toolbar.tab_drop_zone().unwrap();
+        let point = |x| Pos2::new(x, strip.center().y);
+        let first = point(strip.left() + 10.0);
+        let last_chip = point(strip.right() - 30.0 - 4.0 - 24.0);
+        assert!(viewer.dock_hit(a_id, first) && !viewer.dock_hit(b_id, first));
+        assert!(viewer.dock_hit(b_id, last_chip) && !viewer.dock_hit(a_id, last_chip));
+        assert!(!viewer.dock_hit(b_id, point(strip.right() - 44.0))); // close
+        assert!(!viewer.dock_hit(b_id, point(strip.right() - 15.0))); // lobby
+        assert!(viewer.dock_hit(a_id, Pos2::new(first.x, strip.bottom() - 1.0))); // title blank
+        assert!(!viewer.dock_hit(a_id, Pos2::new(first.x, strip.top() + 1.0))); // resize border
+        viewer.fullscreen = true;
+        assert!(!viewer.dock_hit(a_id, first));
+        viewer.fullscreen = false;
+        assert!(!viewer.dock_hit(a_id, Pos2::new(first.x, strip.bottom() + 10.0)));
+
+        focus_session(&b.0, true);
+        let b_clip = b.tab_clipboard().unwrap();
+        assert!(b_clip.is_active());
+        b.0.dock.lock().unwrap().pending = Some(PendingDock {
+            ticket: 1, display: "B".into(), at: Instant::now(), child: Some((1, Weak::new())),
+        });
+        a.reveal();
+        pump(&mut app);
+        assert!(!b_clip.is_active());
+        assert!(b.0.dock.lock().unwrap().pending.is_none(), "switching tabs cancels the owner's pending dock");
+        assert!(Arc::ptr_eq(&app.windows[&app.host_windows[&host]].instance, &a.0));
+        assert!(b.0.audio().is_tab_muted());
+        a.with(|| tab_action(TabAction::Detach(a_id, Some(Pos2::new(-100.0, -100.0)))));
+        pump(&mut app);
+        assert_eq!(app.windows.len(), 2);
+        assert!(!b.0.audio().is_tab_muted());
+        let detached = session_host(a_id).unwrap();
+        let from = &app.windows[&app.host_windows[&detached]];
+        let to = &app.windows[&app.host_windows[&host]];
+        let start = from.window.inner_position().unwrap();
+        let end = to.window.inner_position().unwrap();
+        let drop_point = Pos2::new(
+            (end.x - start.x + 20) as f32 / from.ctx.pixels_per_point(),
+            (end.y - start.y + 10) as f32 / from.ctx.pixels_per_point(),
+        );
+        a.with(|| tab_action(TabAction::Detach(a_id, Some(drop_point))));
+        pump(&mut app);
+        assert_eq!(app.windows.len(), 1);
+        assert!(!*a.0.closing.borrow());
+        assert!(b.0.audio().is_tab_muted());
+        b.close();
+        pump(&mut app);
+        assert!(!*a.0.closing.borrow());
+        assert!(b.0.lifecycle.lock().unwrap().1);
+        a.with(close_current_host);
+        pump(&mut app);
+        assert!(a.0.lifecycle.lock().unwrap().1);
+        assert!(app.windows.is_empty());
+        assert!(visible_sessions().is_empty());
+        *PROXY.lock().unwrap() = None;
+    }
 
     #[test]
     fn remote_lock_state_tracks_locked_and_unlock_capability() {

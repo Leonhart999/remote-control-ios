@@ -16,7 +16,7 @@ use windows::Win32::{
 use crate::{proto::Msg, theme};
 
 use super::{
-    WM_APP_CURSOR, WM_APP_FULLSCREEN, WM_APP_GAME_MOUSE,
+    WM_APP_CURSOR, WM_APP_FULLSCREEN, WM_APP_GAME_MOUSE, WM_APP_GAME_MOUSE_OFF, WM_APP_GAME_MOUSE_ON,
     WM_APP_LOCK_KEYS, WM_APP_POINT, active, bump_gamepad_resync, button, captured,
     caption_px, clear_built_cursors, clear_router, clear_window_props, deactivate, fullscreen, game_mouse,
     hand_pointer_in, handle_app_cursor, install_hook, key, lock_keys_pending, mouse_down_outside_picture,
@@ -206,10 +206,15 @@ unsafe fn picture_proc_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             }
         }
         WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
+            if msg == WM_MOUSEWHEEL && crate::toolbar::scroll_tabs(wparam, lparam) {
+                return LRESULT(0);
+            }
             let top = super::video_top_px(hwnd);
             if top > 0 {
                 let mut p = POINT { x: lparam.0 as i16 as i32, y: (lparam.0 >> 16) as i16 as i32 };
-                if unsafe { ScreenToClient(hwnd, &mut p) }.as_bool() && p.y < top { return LRESULT(0); }
+                if unsafe { ScreenToClient(hwnd, &mut p) }.as_bool() && p.y < top {
+                    return LRESULT(0);
+                }
             }
             if active() && !crate::toolbar::has_modal_popup() && !crate::toolbar::has_popup() {
                 let delta = ((wparam.0 >> 16) & 0xffff) as u16 as i16;
@@ -405,6 +410,7 @@ unsafe fn wndproc_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) 
         return r;
     }
     match msg {
+        WM_COPYDATA => return LRESULT(unsafe { super::detached::receive_dock(hwnd, wparam, lparam) } as isize),
         windows::Win32::UI::WindowsAndMessaging::WM_DROPFILES => {
             unsafe { handle_drop_files(wparam) };
             return LRESULT(0);
@@ -416,6 +422,7 @@ unsafe fn wndproc_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) 
             #[cfg(feature = "preview")]
             let ready = ready && !win.preview_mode.load(Ordering::Relaxed);
             if win.embedded_caption.swap(ready, Ordering::AcqRel) != ready {
+                super::tab_host::sync_embedded_caption(hwnd, ready);
                 place_picture(hwnd);
                 if !ready {
                     *win.caption_snapshot.lock().unwrap() = None;
@@ -464,8 +471,12 @@ unsafe fn wndproc_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) 
         }
         WM_ACTIVATE => {
             if (wparam.0 & 0xffff) as u32 == WA_INACTIVE {
+                if let Some(tab) = win.tab_clipboard.get() {
+                    tab.release();
+                }
                 deactivate();
             } else {
+                super::tab_host::on_window_activated(hwnd);
                 super::refresh_boss_available();
                 set_focused(true);
                 refresh_cursor(picture());
@@ -475,7 +486,10 @@ unsafe fn wndproc_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) 
             return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
         }
         WM_ACTIVATEAPP => {
-            if wparam.0 == 0 {
+            // On the shared viewer-ui thread, Win32 broadcasts WM_ACTIVATEAPP(FALSE) to
+            // every top-level TabWindow; only deactivate a window that is still focused so
+            // inactive sibling windows do not emit spurious ReleaseAll / gamepad resyncs.
+            if wparam.0 == 0 && win.state.get().is_some_and(|s| s.focused.load(Ordering::Acquire)) {
                 deactivate();
             }
             return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
@@ -484,11 +498,21 @@ unsafe fn wndproc_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) 
             // Keys go to the picture.
             let _ = SetFocus(Some(picture()));
         },
+        // An input message may have been queued before this HWND changed tabs.
+        WM_APP_GAME_MOUSE | WM_APP_GAME_MOUSE_ON | WM_APP_GAME_MOUSE_OFF
+        | super::WM_APP_PICK_MONITOR | super::WM_APP_SESSION_SHORTCUT
+            if lparam.0 != win.session_id.load(Ordering::Acquire) as isize || !win.is_tab_visible() =>
+        {
+            return LRESULT(0);
+        }
+        WM_APP_GAME_MOUSE_ON | WM_APP_GAME_MOUSE_OFF => {
+            game_mouse::apply_hint(wparam.0 as u32, msg == WM_APP_GAME_MOUSE_ON);
+        }
         WM_APP_GAME_MOUSE => match wparam.0 {
+            0 => game_mouse::reset("session/display reset"),
             1 => game_mouse::start_manual(true),
-            2 | 3 => game_mouse::apply_hint(lparam.0 as u32, wparam.0 == 2),
             4 => game_mouse::manual_release(false),
-            _ => game_mouse::reset("session/display reset"),
+            _ => {}
         },
         WM_APP_LOCK_KEYS => {
             if lock_keys_pending() {
@@ -583,9 +607,32 @@ unsafe fn wndproc_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) 
             crate::toolbar::refresh();
             crate::quality::follow_window(hwnd);
         }
+        super::WM_APP_REFRESH_TITLE => super::show_title(hwnd),
+        super::WM_APP_PICTURE_READY => {
+            if win.accepts_input() {
+                if unsafe { GetForegroundWindow() } == hwnd {
+                    set_focused(true);
+                    install_hook();
+                    sync_lock_keys();
+                }
+                // A tab can become visible in an unfocused window. Its hint
+                // must be restored before the next focus event can use it.
+                game_mouse::replay_hint();
+            }
+        }
         super::WM_APP_REVEAL => super::reveal_on_ui(hwnd),
         super::WM_APP_UNLOCK_DIALOG => super::unlock_dialog::process_on_ui(hwnd),
+        WM_CLOSE | super::WM_APP_DOCK_CLOSE => {
+            if msg == super::WM_APP_DOCK_CLOSE && !win.detached.take_dock_close(wparam.0) {
+                return LRESULT(0);
+            }
+            if super::tab_host::close_window_for_hwnd(hwnd) {
+                return LRESULT(0);
+            }
+            return unsafe { DefWindowProcW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)) };
+        }
         WM_DESTROY => {
+            win.displays.cancel_dock();
             super::unlock_dialog::destroy_on_ui();
             if win.state.get().is_some_and(|s| s.focused.load(Ordering::Acquire)) { release_on_focus_loss(); }
             release_mouse_capture();
@@ -604,9 +651,33 @@ unsafe fn wndproc_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) 
             if let Some(s) = win.state.get() {
                 s.closed.store(true, Ordering::SeqCst);
             }
-            unsafe { PostQuitMessage(0) };
+            super::tab_host::on_window_destroyed(hwnd);
+            if !super::tab_host::is_shared_ui_thread() {
+                unsafe { PostQuitMessage(0) };
+            }
         }
         _ => return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
     LRESULT(0)
+}
+
+#[test]
+fn queued_game_mouse_reset_only_affects_its_own_tab() {
+    let ui = std::rc::Rc::new(super::ViewerUiCtx::new());
+    let session = std::sync::Arc::new(super::WindowInstance::empty());
+    session.session_id.store(2, Ordering::Release);
+    super::with_ui_and_session(ui, session, || {
+        let stream = game_mouse::begin_hint_stream();
+        game_mouse::remote_hint(stream, true);
+        game_mouse::manual_release(false);
+        assert!(game_mouse::show_arrow_after_manual_off());
+
+        let reset_from = |id| unsafe {
+            wndproc_message(HWND::default(), WM_APP_GAME_MOUSE, WPARAM(0), LPARAM(id))
+        };
+        reset_from(1);
+        assert!(game_mouse::show_arrow_after_manual_off());
+        reset_from(2);
+        assert!(!game_mouse::show_arrow_after_manual_off());
+    });
 }

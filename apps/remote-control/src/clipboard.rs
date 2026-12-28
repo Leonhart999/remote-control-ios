@@ -16,7 +16,7 @@ use std::{
     cell::RefCell,
     hash::{DefaultHasher, Hash, Hasher},
     path::PathBuf,
-    sync::{Arc, mpsc},
+    sync::{Arc, Mutex, MutexGuard, mpsc},
     thread::JoinHandle,
     time::Duration,
 };
@@ -300,22 +300,97 @@ const DEBOUNCE: Duration = Duration::from_millis(150);
 /// Reads again when nothing known was on the clipboard (see `on_settled`).
 const RETRIES: u8 = 5;
 
+#[derive(Default)]
+pub(crate) struct Selection {
+    active: Option<crate::tabs::SessionId>,
+    epoch: u64,
+    sequence: u32,
+}
+
+#[derive(Clone)]
+pub(crate) struct TabOwner {
+    pub(crate) id: crate::tabs::SessionId,
+    selection: Arc<Mutex<Selection>>,
+}
+
+impl TabOwner {
+    pub(crate) fn new(id: crate::tabs::SessionId, selection: Arc<Mutex<Selection>>) -> Self {
+        Self { id, selection }
+    }
+
+    pub(crate) fn activate(&self) {
+        let mut selected = self.selection.lock().unwrap();
+        if selected.active != Some(self.id) {
+            selected.epoch = selected.epoch.wrapping_add(1);
+            selected.sequence = unsafe { GetClipboardSequenceNumber() };
+            selected.active = Some(self.id);
+        }
+    }
+
+    pub(crate) fn release(&self) {
+        let mut selected = self.selection.lock().unwrap();
+        if selected.active == Some(self.id) {
+            selected.active = None;
+        }
+    }
+
+    fn snapshot(&self) -> Option<(u64, u32)> {
+        // OLE can reenter the STA while another write owns the selection.
+        let selected = self.selection.try_lock().ok()?;
+        (selected.active == Some(self.id)).then_some((selected.epoch, selected.sequence))
+    }
+
+    pub(crate) fn epoch(&self) -> Option<u64> {
+        self.snapshot().map(|(epoch, _)| epoch)
+    }
+
+    /// Acquire only after opening the clipboard, never across retry delays.
+    /// Selection changes and the OS commit share this critical section.
+    fn commit(&self, epoch: u64) -> Result<MutexGuard<'_, Selection>> {
+        let selected = self.selection.try_lock().map_err(|_| anyhow!("clipboard selection changed"))?;
+        if selected.active != Some(self.id) || selected.epoch != epoch {
+            bail!("clipboard selection expired");
+        }
+        Ok(selected)
+    }
+}
+
+type Changes = UnboundedSender<(Content, u64)>;
+
 enum Command {
-    Bind(Option<UnboundedSender<Content>>),
-    Set(UnboundedSender<Content>, Content),
+    Bind(Option<Changes>),
+    Set(Changes, Content, u64),
 }
 
 struct ThreadState {
-    changed: Option<UnboundedSender<Content>>,
+    changed: Option<Changes>,
+    owner: Option<TabOwner>,
     /// Ignore notifications/timers for a copy made before this binding.
     bind_sequence: u32,
     incoming: mpsc::Receiver<Command>,
     /// What both sides have: last sent or last set. Not sent again.
-    synced: Option<u64>,
+    synced: Option<(u64, u64)>,
     /// The other side's files, as last put on the clipboard here.
     files: Option<IDataObject>,
     /// Reads since the last update that found nothing known.
     retries: u8,
+}
+
+impl ThreadState {
+    fn epoch(&self) -> Option<u64> {
+        self.owner.as_ref().map_or(Some(0), TabOwner::epoch)
+    }
+
+    fn changed_epoch(&self) -> Option<u64> {
+        self.changed.as_ref()?;
+        let sequence = unsafe { GetClipboardSequenceNumber() };
+        if sequence == self.bind_sequence {
+            return None;
+        }
+        let Some(owner) = &self.owner else { return Some(0) };
+        let (epoch, baseline) = owner.snapshot()?;
+        (sequence != baseline).then_some(epoch)
+    }
 }
 
 /// Whether the clipboard still holds the other side's files set here.
@@ -338,7 +413,7 @@ pub struct Clipboard {
 }
 
 impl Clipboard {
-    pub fn start(service: bool) -> Result<Clipboard> {
+    pub(crate) fn start_with_owner(service: bool, owner: Option<TabOwner>) -> Result<Clipboard> {
         SERVICE.store(service, std::sync::atomic::Ordering::Relaxed);
         let (set_tx, set_rx) = mpsc::channel();
         let (ready_tx, ready_rx) = mpsc::channel::<Result<isize>>();
@@ -356,7 +431,7 @@ impl Clipboard {
                     return;
                 }
             };
-            TS.set(Some(ThreadState { changed: None, bind_sequence: 0, incoming: set_rx, synced: None, files: None, retries: 0 }));
+            TS.set(Some(ThreadState { changed: None, owner, bind_sequence: 0, incoming: set_rx, synced: None, files: None, retries: 0 }));
             let _ = ready_tx.send(Ok(hwnd.0 as isize));
             unsafe {
                 let mut msg = MSG::default();
@@ -379,12 +454,12 @@ impl Clipboard {
     }
 
     /// A bind (or disconnect) invalidates the previous channel on the STA.
-    pub fn bind(&self, changed: Option<UnboundedSender<Content>>) -> Result<()> {
+    pub fn bind(&self, changed: Option<Changes>) -> Result<()> {
         self.post(Command::Bind(changed))
     }
 
-    pub fn set(&self, binding: &UnboundedSender<Content>, c: Content) -> Result<()> {
-        self.post(Command::Set(binding.clone(), c))
+    pub fn set(&self, binding: &Changes, c: Content, epoch: u64) -> Result<()> {
+        self.post(Command::Set(binding.clone(), c, epoch))
     }
 }
 
@@ -487,7 +562,7 @@ pub(crate) fn get_text(hwnd: HWND) -> Result<Option<String>> {
 }
 
 pub(crate) fn set_text(hwnd: HWND, text: String) -> Result<()> {
-    replace_clipboard(hwnd, true, || write_text(&text))
+    replace_clipboard(hwnd, true, None, || write_text(&text))
 }
 
 fn read(hwnd: HWND) -> Result<Option<Content>> {
@@ -564,7 +639,7 @@ fn user_files() -> Option<Vec<PathBuf>> {
 pub fn copy_image(hwnd: HWND, img: &Image) -> Result<()> {
     let png = png_encode(img)?;
     let cf_png = unsafe { RegisterClipboardFormatW(w!("PNG")) };
-    replace_clipboard(hwnd, false, || {
+    replace_clipboard(hwnd, false, None, || {
         write_dib(img)?;
         if cf_png != 0 && let Err(e) = write_global(cf_png, png.len(), |out| out.copy_from_slice(&png)) {
             log!("clipboard: copied DIB, but could not publish optional PNG: {e:#}");
@@ -573,14 +648,21 @@ pub fn copy_image(hwnd: HWND, img: &Image) -> Result<()> {
     })
 }
 
-fn write(hwnd: HWND, c: &Content) -> Result<()> {
+fn write(hwnd: HWND, c: &Content, epoch: u64) -> Result<()> {
+    let owner = TS.with_borrow(|ts| ts.as_ref()?.owner.clone());
+    let grant = owner.as_ref().map(|tab| (tab, epoch));
     match c {
-        Content::Text(t) => replace_clipboard(hwnd, false, || write_text(t)),
-        Content::Image(i) => replace_clipboard(hwnd, false, || write_dib(i)),
+        Content::Text(t) => replace_clipboard(hwnd, false, grant, || write_text(t)),
+        Content::Image(i) => replace_clipboard(hwnd, false, grant, || write_dib(i)),
         Content::Remote(r) => {
             let obj = clipfiles::data_object(r.src.clone(), r.entries.clone());
             let mut tries = 0;
-            while let Err(e) = unsafe { OleSetClipboard(&obj) } {
+            loop {
+                let result = {
+                    let _guard = owner.as_ref().map(|tab| tab.commit(epoch)).transpose()?;
+                    unsafe { OleSetClipboard(&obj) }
+                };
+                let Err(e) = result else { break };
                 tries += 1;
                 if tries == 20 {
                     bail!("OleSetClipboard: {e}");
@@ -598,9 +680,15 @@ fn write(hwnd: HWND, c: &Content) -> Result<()> {
     }
 }
 
-fn replace_clipboard(hwnd: HWND, ui_budget: bool, write: impl FnOnce() -> Result<()>) -> Result<()> {
+fn replace_clipboard(
+    hwnd: HWND, ui_budget: bool, grant: Option<(&TabOwner, u64)>, write: impl FnOnce() -> Result<()>,
+) -> Result<()> {
     if ui_budget { open_ui(hwnd)?; } else { open(hwnd)?; }
-    let result = unsafe { EmptyClipboard() }.map_err(anyhow::Error::from).and_then(|_| write());
+    let guard = grant.map(|(tab, epoch)| tab.commit(epoch)).transpose();
+    let result = match &guard {
+        Ok(_) => unsafe { EmptyClipboard() }.map_err(anyhow::Error::from).and_then(|_| write()),
+        Err(e) => Err(anyhow!("{e}")),
+    };
     unsafe { let _ = CloseClipboard(); }
     result
 }
@@ -639,9 +727,7 @@ fn write_global(format: u32, size: usize, fill: impl FnOnce(&mut [u8])) -> Resul
 }
 
 fn on_settled(hwnd: HWND) {
-    if !TS.with_borrow(|ts| ts.as_ref().is_some_and(|ts|
-        ts.changed.is_some() && ts.bind_sequence != unsafe { GetClipboardSequenceNumber() }
-    )) { return; }
+    let Some(epoch) = TS.with_borrow(|ts| ts.as_ref()?.changed_epoch()) else { return };
     // Our own write: the other side has it already.
     if unsafe { GetClipboardOwner() }.is_ok_and(|o| o == hwnd) || holds_ours() {
         return;
@@ -673,12 +759,12 @@ fn on_settled(hwnd: HWND) {
     TS.with_borrow_mut(|ts| {
         let Some(ts) = ts else { return };
         // Files are listed again on each copy: they may have changed.
-        if ts.synced == Some(digest) && !matches!(content, Content::Files(_)) {
+        if ts.epoch() != Some(epoch) || (ts.synced == Some((digest, epoch)) && !matches!(content, Content::Files(_))) {
             return;
         }
-        ts.synced = Some(digest);
+        ts.synced = Some((digest, epoch));
         if let Some(changed) = &ts.changed {
-            let _ = changed.send(content);
+            let _ = changed.send((content, epoch));
         }
     });
 }
@@ -697,7 +783,7 @@ fn clear_owned_files() {
 }
 
 /// Coalesce pending data, never across a disconnect or a writer change.
-fn take_current_set(hwnd: HWND) -> Option<Content> {
+fn take_current_set(hwnd: HWND) -> Option<(Content, u64)> {
     let mut pending = None;
     while let Some(cmd) = TS.with_borrow(|ts| ts.as_ref()?.incoming.try_recv().ok()) {
         match cmd {
@@ -713,24 +799,26 @@ fn take_current_set(hwnd: HWND) -> Option<Content> {
                     ts.retries = 0;
                 });
             }
-            Command::Set(source, c) => {
-                if TS.with_borrow(|ts| ts.as_ref().and_then(|ts| ts.changed.as_ref())
-                    .is_some_and(|active| active.same_channel(&source))) {
-                    pending = Some(c);
+            Command::Set(source, c, epoch) => {
+                if TS.with_borrow(|ts| ts.as_ref().is_some_and(|ts| {
+                    ts.epoch() == Some(epoch)
+                        && ts.changed.as_ref().is_some_and(|active| active.same_channel(&source))
+                })) {
+                    pending = Some((c, epoch));
                 }
             }
         }
     }
-    pending
+    pending.filter(|(_, epoch)| TS.with_borrow(|ts| ts.as_ref()?.epoch()) == Some(*epoch))
 }
 
 fn on_set(hwnd: HWND) {
-    let Some(c) = take_current_set(hwnd) else { return };
-    match write(hwnd, &c) {
+    let Some((c, epoch)) = take_current_set(hwnd) else { return };
+    match write(hwnd, &c, epoch) {
         Ok(()) => {
             TS.with_borrow_mut(|ts| {
                 if let Some(ts) = ts {
-                    ts.synced = Some(c.digest());
+                    ts.synced = Some((c.digest(), epoch));
                 }
             });
             log!("clipboard: set {}", c.describe());
@@ -779,9 +867,9 @@ mod tests {
         let (tx, incoming) = mpsc::channel();
         let (old, _old_rx) = tokio::sync::mpsc::unbounded_channel();
         let (new, _new_rx) = tokio::sync::mpsc::unbounded_channel();
-        TS.set(Some(ThreadState { changed: None, bind_sequence: 0, incoming, synced: None, files: None, retries: 0 }));
-        let put = |binding: &UnboundedSender<Content>, text: &str| {
-            tx.send(Command::Set(binding.clone(), Content::Text(text.into()))).unwrap();
+        TS.set(Some(ThreadState { changed: None, owner: None, bind_sequence: 0, incoming, synced: None, files: None, retries: 0 }));
+        let put = |binding: &Changes, text: &str| {
+            tx.send(Command::Set(binding.clone(), Content::Text(text.into()), 0)).unwrap();
         };
         tx.send(Command::Bind(Some(old.clone()))).unwrap();
         put(&old, "queued before disconnect");
@@ -792,8 +880,42 @@ mod tests {
         put(&new, "first");
         put(&new, "newest");
         put(&old, "completed after rebind");
-        assert_eq!(take_current_set(hwnd), Some(Content::Text("newest".into())));
+        assert_eq!(take_current_set(hwnd), Some((Content::Text("newest".into()), 0)));
         assert!(!holds_ours());
+        unsafe { DestroyWindow(hwnd).unwrap(); }
+    }
+
+    #[test]
+    fn sta_owner_check_drops_late_queued_write_from_inactive_tab() {
+        let hwnd = create_window().unwrap();
+        let (tx, incoming) = mpsc::channel();
+        let (chan, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let owner = TabOwner::new(crate::tabs::SessionId(1), Arc::default());
+        owner.activate();
+        let old = owner.epoch().unwrap();
+        TS.set(Some(ThreadState {
+            changed: None,
+            owner: Some(owner.clone()),
+            bind_sequence: 0,
+            incoming,
+            synced: None,
+            files: None,
+            retries: 0,
+        }));
+        tx.send(Command::Bind(Some(chan.clone()))).unwrap();
+        tx.send(Command::Set(chan.clone(), Content::Text("while active".into()), old)).unwrap();
+        // Tab switched away before STA drains the queued write.
+        owner.release();
+        assert!(take_current_set(hwnd).is_none());
+        // Switching back allows fresh writes.
+        owner.activate();
+        let new = owner.epoch().unwrap();
+        assert_ne!(old, new);
+        assert!(owner.commit(old).is_err());
+        tx.send(Command::Set(chan.clone(), Content::Text("stale".into()), old)).unwrap();
+        assert!(take_current_set(hwnd).is_none());
+        tx.send(Command::Set(chan, Content::Text("active again".into()), new)).unwrap();
+        assert_eq!(take_current_set(hwnd), Some((Content::Text("active again".into()), new)));
         unsafe { DestroyWindow(hwnd).unwrap(); }
     }
 

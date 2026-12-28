@@ -7,7 +7,7 @@ mod cascade;
 
 use std::{
     collections::HashSet,
-    sync::Mutex,
+    sync::{Mutex, atomic::{AtomicBool, Ordering}},
     time::{Duration, Instant},
 };
 
@@ -15,7 +15,6 @@ use egui::{
     Align, Align2, Color32, CornerRadius, FontId, Id, Layout, Pos2, Rect, Sense, Shadow, Shape,
     Stroke, StrokeKind, UiBuilder, Vec2, text::LayoutJob, vec2,
 };
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::Window;
 
 use crate::{
@@ -25,6 +24,7 @@ use crate::{
     mac_keys,
     proto::{Msg, VDRIVER_FAILED},
     quality, theme,
+    tabs::{HostWindowId, SessionId},
     vdisplay::{DEFAULT_HEIGHT, DEFAULT_HZ, DEFAULT_WIDTH},
     view::actions as viewer_actions,
     viewer_menu::{self, HostOs, NoDisplayButton, VDISP_HZ_PRESETS, VDISP_RES_PRESETS},
@@ -48,6 +48,7 @@ const BAR_TAB_Y: f32 = 4.0;
 const BAR_TAB_HIT_W: f32 = 76.0;
 const BAR_TAB_HIT_H: f32 = 18.0;
 const BAR_TAB_DRAG_THRESHOLD: f32 = 8.0;
+const TAB_TEAR_MARGIN: f32 = 14.0;
 const POPUP_RADIUS: f32 = 16.0;
 const POPUP_MARGIN: i8 = 14;
 const BAR_ANIM_SECS: f32 = 0.22;
@@ -72,25 +73,47 @@ pub struct Info {
     pub closed: Option<String>,
 }
 
-static INFO: Mutex<Option<Info>> = Mutex::new(None);
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum TabAction {
+    Select(SessionId),
+    Close(SessionId),
+    Reorder(SessionId, usize),
+    Detach(SessionId, Option<Pos2>),
+    Merge(SessionId, HostWindowId),
+}
+
+#[derive(Default)]
+pub(crate) struct ToolbarSession {
+    info: Mutex<Info>,
+    file_peer: Mutex<Option<(iroh::EndpointId, crate::files::FileTransferHandle)>>,
+    file_jobs: Mutex<Vec<crate::files::TransferJobSnapshot>>,
+    file_picker_err: Mutex<Option<String>>,
+    open_files_popup: AtomicBool,
+}
+
+impl ToolbarSession {
+    pub(crate) fn tone(&self) -> Tone {
+        self.info.lock().unwrap().tone
+    }
+}
 
 pub fn info() -> Info {
-    INFO.lock().unwrap().clone().unwrap_or_default()
+    window::current_instance().toolbar.info.lock().unwrap().clone()
 }
 
 pub fn update(tone: Tone, badge: String, rows: Vec<(String, String)>, hold: bool) {
     {
-        let mut g = INFO.lock().unwrap();
-        let closed = g.as_ref().and_then(|i| i.closed.clone());
-        *g = Some(Info { tone, badge, rows, hold, closed });
+        let session = window::current_instance();
+        let mut info = session.toolbar.info.lock().unwrap();
+        *info = Info { tone, badge, rows, hold, closed: info.closed.take() };
     }
     refresh();
 }
 
 pub fn closed(why: &str) {
     {
-        let mut g = INFO.lock().unwrap();
-        let i = g.get_or_insert_with(Info::default);
+        let session = window::current_instance();
+        let mut i = session.toolbar.info.lock().unwrap();
         i.tone = Tone::Bad;
         i.closed = Some(why.to_string());
     }
@@ -101,23 +124,19 @@ pub fn refresh() {
     crate::window::refresh_chrome();
 }
 
-static FILE_PEER: Mutex<Option<(iroh::EndpointId, crate::files::FileTransferHandle)>> = Mutex::new(None);
-static FILE_JOBS: Mutex<Vec<crate::files::TransferJobSnapshot>> = Mutex::new(Vec::new());
-static FILE_PICKER_ERR: Mutex<Option<String>> = Mutex::new(None);
-static OPEN_FILES_POPUP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
 pub fn set_file_transfer(target: Option<(iroh::EndpointId, crate::files::FileTransferHandle)>) {
     let empty = target.is_none();
-    *FILE_PEER.lock().unwrap() = target;
+    let session = window::current_instance();
+    *session.toolbar.file_peer.lock().unwrap() = target;
     if empty {
-        FILE_JOBS.lock().unwrap().clear();
-        *FILE_PICKER_ERR.lock().unwrap() = None;
+        session.toolbar.file_jobs.lock().unwrap().clear();
+        *session.toolbar.file_picker_err.lock().unwrap() = None;
     }
     refresh();
 }
 
 pub fn set_file_jobs(jobs: Vec<crate::files::TransferJobSnapshot>) {
-    *FILE_JOBS.lock().unwrap() = jobs;
+    *window::current_instance().toolbar.file_jobs.lock().unwrap() = jobs;
     refresh();
 }
 
@@ -125,24 +144,25 @@ pub fn send_files(sources: Vec<std::path::PathBuf>) {
     if sources.is_empty() {
         return;
     }
-    let peer_opt = FILE_PEER.lock().unwrap().clone();
+    let session = window::current_instance();
+    let peer_opt = session.toolbar.file_peer.lock().unwrap().clone();
     if !viewer_menu::files_caps(window::input(), peer_opt.is_some()).can_send {
         return;
     }
     if let Some((peer, handle)) = peer_opt {
         let _ = handle.request(crate::files::FileCommand::Send { peer, sources });
-        OPEN_FILES_POPUP.store(true, std::sync::atomic::Ordering::Relaxed);
+        session.toolbar.open_files_popup.store(true, Ordering::Release);
         refresh();
     }
 }
 
 fn pick_files_async() {
-    *FILE_PICKER_ERR.lock().unwrap() = None;
-    std::thread::spawn(|| match window::file_picker::pick(false) {
+    *window::current_instance().toolbar.file_picker_err.lock().unwrap() = None;
+    std::thread::spawn(crate::session_log::worker(|| match window::file_picker::pick(false) {
         Ok(paths) => send_files(paths),
         Err(e) => {
             crate::log!("files: file picker failed: {e:#}");
-            *FILE_PICKER_ERR.lock().unwrap() = Some(
+            *window::current_instance().toolbar.file_picker_err.lock().unwrap() = Some(
                 tr(
                     "无法打开文件选择器，可直接拖入文件发送",
                     "File picker unavailable; drop files here to send",
@@ -151,11 +171,11 @@ fn pick_files_async() {
             );
             refresh();
         }
-    });
+    }));
 }
 
 fn has_active_files() -> bool {
-    FILE_JOBS.lock().unwrap().iter().any(|j| {
+    window::current_instance().toolbar.file_jobs.lock().unwrap().iter().any(|j| {
         matches!(
             j.phase,
             crate::files::Phase::Preparing
@@ -192,6 +212,7 @@ enum VdispPreset {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BarIcon {
+    Dock,
     Monitor,
     Quality,
     Audio,
@@ -201,9 +222,16 @@ enum BarIcon {
     Fullscreen(bool),
 }
 
+impl BarIcon {
+    fn sense(self, x11: bool) -> Sense {
+        if self == Self::Dock && x11 { Sense::click_and_drag() } else { Sense::click() }
+    }
+}
+
 fn bar_icons(detached: bool, fullscreen: bool) -> impl Iterator<Item = BarIcon> {
     use BarIcon::*;
     [
+        (detached && crate::popout_link::has_parent_pipe()).then_some(Dock),
         Some(Monitor),
         Some(Quality),
         (!detached).then_some(Audio),
@@ -354,12 +382,12 @@ impl FullscreenPill {
         Rect::from_min_size(Pos2::new(cx - BAR_TAB_HIT_W * 0.5, 0.0), Vec2::new(BAR_TAB_HIT_W, BAR_TAB_HIT_H))
     }
 
-    pub(crate) fn bar_origin_x(&self, screen_w: f32, bar_w: f32) -> f32 {
+    fn bar_origin_x(&self, screen_w: f32, bar_w: f32, left_w: f32) -> f32 {
         let half = bar_w * 0.5;
         let margin = 12.0;
         let min_cx = (half + margin).min(screen_w * 0.5);
         let max_cx = (screen_w - half - margin).max(min_cx);
-        let cx = (self.center_frac * screen_w).clamp(min_cx, max_cx);
+        let cx = (self.center_frac * screen_w - left_w * 0.5).clamp(min_cx, max_cx);
         (cx - half).max(0.0)
     }
 }
@@ -372,8 +400,12 @@ pub(crate) struct GlassRect {
     pub alpha: f32,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum DockGesture { Return, Drop(Pos2) }
+
 #[derive(Default, Clone, Copy, Debug)]
 pub(crate) struct ToolbarOutput {
+    pub dock: Option<DockGesture>,
     pub start_drag: bool,
     pub toggle_pin: bool,
     pub toggle_fullscreen: bool,
@@ -383,7 +415,198 @@ pub(crate) struct ToolbarOutput {
     pub minimize: bool,
 }
 
+struct TabGroup {
+    tab: window::SessionTab,
+    name_w: f32,
+    chip_widths: Vec<f32>,
+    width: f32,
+}
+
+fn tab_groups(p: &egui::Painter) -> Vec<TabGroup> {
+    let measure = |s: &str, size| p.layout_no_wrap(s.to_owned(), FontId::proportional(size), Color32::WHITE).size().x.ceil();
+    window::session_tabs().into_iter().map(|tab| {
+        let name_w = 26.0 + measure(&tab.title, 13.0).clamp(32.0, 130.0);
+        let chip_widths: Vec<_> = tab.chips.iter().map(|c| measure(&c.label, 12.0) + 12.0).collect();
+        let width = name_w + chip_widths.iter().sum::<f32>() + 26.0;
+        TabGroup { tab, name_w, chip_widths, width }
+    }).collect()
+}
+
+fn strip_width(groups: &[TabGroup]) -> f32 {
+    groups.iter().map(|g| g.width).sum::<f32>() + if groups.first().is_some_and(|g| g.tab.id.0 != 0) { 30.0 } else { 0.0 }
+}
+
+// Keep a scrollable slice of each side when the whole strip no longer fits.
+fn left_share(wanted: f32, budget: f32, controls: f32) -> f32 {
+    wanted.min((budget - controls - 6.0).max((budget * 0.45).min(110.0)))
+}
+
+fn primary_release_pos(input: &egui::InputState) -> Option<Pos2> {
+    // winit_util sends a synthetic off-screen release for cancelled touches.
+    if !input.focused || input.events.iter().any(|event| matches!(event,
+        egui::Event::Touch { phase: egui::TouchPhase::Cancel, .. }
+    )) {
+        return None;
+    }
+    input.events.iter().rev().find_map(|event| match event {
+        egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, pos, .. } => Some(*pos),
+        _ => None,
+    })
+}
+
+#[derive(Default)]
+struct SessionTabs {
+    drop_zone: Option<Rect>,
+    dock_tabs: Vec<(SessionId, Rect, f32)>, // visible tab and start of its close button
+    dock_blank: Vec<Rect>,
+    offset: f32,
+    selection: Option<(SessionId, usize, Option<usize>, f32)>,
+    menu_open: bool,
+    dragging: bool,
+}
+
+impl SessionTabs {
+    fn draw(&mut self, ui: &mut egui::Ui, row: Rect, pal: Palette, groups: &[TabGroup]) {
+        let active = SessionId(window::current_instance().session_id.load(Ordering::Acquire));
+        let hosted = active.0 != 0;
+        self.drop_zone = Some(row);
+        let mut clip = row;
+        let add_visible = hosted && row.width() >= 56.0;
+        if add_visible { clip.max.x -= 30.0; }
+        let total: f32 = groups.iter().map(|g| g.width).sum();
+        let mut x = 0.0;
+        for (slot, g) in groups.iter().enumerate() {
+            if g.tab.id == active {
+                let selected = g.tab.chips.iter().position(|chip| chip.active);
+                let key = (active, slot, selected, clip.width());
+                if self.selection != Some(key) {
+                    self.selection = Some(key);
+                    let (start, end) = match selected {
+                        Some(i) if g.width > clip.width() => {
+                            let start = x + g.name_w + g.chip_widths[..i].iter().sum::<f32>();
+                            (start, start + g.chip_widths[i])
+                        }
+                        _ => (x, x + g.width),
+                    };
+                    self.offset = self.offset.max(end - clip.width()).min(start);
+                }
+                break;
+            }
+            x += g.width;
+        }
+        if ui.rect_contains_pointer(clip) && !egui::Popup::is_any_open(ui.ctx()) {
+            let delta = ui.input(|i| i.smooth_scroll_delta());
+            self.offset -= delta.x + delta.y;
+        }
+        self.offset = self.offset.clamp(0.0, (total - clip.width()).max(0.0));
+        let origin = clip.left() - self.offset;
+        let mut x = origin;
+        let mut content = ui.new_child(UiBuilder::new().max_rect(clip));
+        content.set_clip_rect(ui.clip_rect().intersect(clip));
+        self.dock_blank.push(content.clip_rect());
+        for (slot, g) in groups.iter().enumerate() {
+            let id = g.tab.id;
+            let tab = Rect::from_min_size(Pos2::new(x, row.center().y - 13.0), vec2(g.width - 4.0, 26.0));
+            x += g.width;
+            let hit = Rect::from_min_size(tab.min, vec2(g.name_w, tab.height()));
+            let close = Rect::from_min_max(Pos2::new(tab.right() - 22.0, tab.top()), tab.max);
+            self.dock_tabs.push((id, tab.intersect(content.clip_rect()), close.left()));
+            let body = content.interact(hit, Id::new(("session-tab", id)), Sense::click_and_drag());
+            let cross = content.interact(close, Id::new(("close-tab", id)), Sense::click());
+            let p = content.painter();
+            p.rect_filled(tab, 6, if id == active { pal.open } else { pal.chip_bg });
+            let dot = match g.tab.tone { Tone::Good => pal.green, Tone::Fair => pal.amber, Tone::Bad => pal.red };
+            p.circle_filled(Pos2::new(tab.left() + 10.0, tab.center().y), 3.0, dot);
+            let label = single_line(p, &g.tab.title, FontId::proportional(13.0), pal.text, g.name_w - 23.0);
+            p.galley(Pos2::new(hit.left() + 18.0, hit.center().y - label.size().y * 0.5), label, pal.text);
+            let mut chip_x = hit.right();
+            for (i, (chip, &width)) in g.tab.chips.iter().zip(&g.chip_widths).enumerate() {
+                let r = Rect::from_min_size(Pos2::new(chip_x, tab.top() + 2.0), vec2(width, tab.height() - 4.0));
+                chip_x += width;
+                let can_drag = g.tab.can_popout && g.tab.chips.len() > 1 && !chip.display_id.is_empty();
+                let sense = if can_drag { Sense::click_and_drag() }
+                    else if chip.locked_by_privacy { Sense::hover() } else { Sense::click() };
+                let mut chip_id = Id::new(("session-display", id, &chip.display_id));
+                if chip.display_id.is_empty() || g.tab.chips.iter().enumerate().any(|(j, other)| j != i && other.display_id == chip.display_id) {
+                    chip_id = chip_id.with(chip.index);
+                }
+                let resp = content.interact(r, chip_id, sense);
+                let selected = chip.active && id == active;
+                if selected || (resp.hovered() && !chip.locked_by_privacy) {
+                    p.rect_filled(r, 4, if selected { pal.chip_on } else { pal.chip_hover });
+                }
+                let fg = if selected { pal.chip_on_fg } else if chip.locked_by_privacy { pal.text3 } else { pal.text2 };
+                p.text(r.center(), Align2::CENTER_CENTER, &chip.label, FontId::proportional(12.0), fg);
+                self.dragging |= resp.dragged_by(egui::PointerButton::Primary);
+                if can_drag && resp.drag_stopped_by(egui::PointerButton::Primary)
+                    && ui.input(primary_release_pos).is_some_and(|pos| !row.expand(TAB_TEAR_MARGIN).contains(pos))
+                {
+                    window::detach_tab_display(id, &chip.display_id);
+                } else if resp.clicked() && !chip.locked_by_privacy {
+                    window::select_tab_display(id, chip.index, &chip.display_id);
+                }
+            }
+            if cross.hovered() { p.rect_filled(close, 4, pal.chip_hover); }
+            p.text(close.center(), Align2::CENTER_CENTER, "×", FontId::proportional(16.0), pal.text2);
+            if cross.clicked() || cross.middle_clicked() || body.middle_clicked() {
+                window::tab_action(TabAction::Close(id));
+            } else if body.clicked() && id != active {
+                window::tab_action(TabAction::Select(id));
+            }
+            let dragging = body.dragged_by(egui::PointerButton::Primary);
+            let stopped = body.drag_stopped_by(egui::PointerButton::Primary);
+            if hosted && (dragging || stopped)
+                && let Some(pos) = (if stopped { ui.input(primary_release_pos) } else { body.interact_pointer_pos() })
+            {
+                self.dragging |= dragging;
+                if !row.expand(TAB_TEAR_MARGIN).contains(pos) {
+                    if stopped { window::tab_action(TabAction::Detach(id, Some(pos))); }
+                } else {
+                    let mut line = origin;
+                    let boundary = groups.iter().position(|group| {
+                        if pos.x < line + group.width * 0.5 { true } else { line += group.width; false }
+                    }).unwrap_or(groups.len());
+                    p.vline(line, tab.y_range(), Stroke::new(2.0, pal.slider_fill));
+                    if stopped && boundary != slot && boundary != slot + 1 {
+                        let index = boundary - usize::from(boundary > slot);
+                        window::tab_action(TabAction::Reorder(id, index));
+                    }
+                }
+            }
+            body.context_menu(|ui| {
+                if groups.len() > 1 && ui.button(tr("移至新窗口", "Move to New Window")).clicked() {
+                    window::tab_action(TabAction::Detach(id, None));
+                    ui.close();
+                }
+                for (host, name) in window::other_windows() {
+                    let label = format!("{} · {name}", tr("合并至", "Merge into"));
+                    if ui.button(label).clicked() {
+                        window::tab_action(TabAction::Merge(id, host));
+                        ui.close();
+                    }
+                }
+                if ui.button(tr("关闭标签页", "Close Tab")).clicked() {
+                    window::tab_action(TabAction::Close(id));
+                    ui.close();
+                }
+            });
+            self.menu_open |= body.context_menu_opened();
+        }
+        if !add_visible { return; }
+        let add = Rect::from_center_size(Pos2::new(clip.right() + 15.0, row.center().y), vec2(26.0, 26.0));
+        let resp = ui.interact(add, Id::new("add-session"), Sense::click());
+        if resp.hovered() { ui.painter().rect_filled(add, 6, pal.hover); }
+        ui.painter().text(add.center(), Align2::CENTER_CENTER, "+", FontId::proportional(18.0), pal.text);
+        if resp.on_hover_text(tr("返回大厅", "Show Lobby")).clicked() {
+            crate::viewer_host_ipc::show_lobby();
+        }
+    }
+}
+
 pub(crate) struct ToolbarUi {
+    tabs: SessionTabs,
+    x11: bool,
+    dock_dragging: bool,
     popup: Option<Popup>,
     popup_anchor_x: Option<f32>,
     popup_opened_at: Option<Instant>,
@@ -407,13 +630,15 @@ pub(crate) struct ToolbarUi {
     popup_rect: Option<Rect>,
     no_display_rect: Option<Rect>,
     glass_rects: Vec<GlassRect>,
-    bar_width: f32,
 }
 
 impl ToolbarUi {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(x11: bool) -> Self {
         let now = Instant::now();
         Self {
+            tabs: SessionTabs::default(),
+            x11,
+            dock_dragging: false,
             popup: None,
             popup_anchor_x: None,
             popup_opened_at: None,
@@ -437,8 +662,18 @@ impl ToolbarUi {
             popup_rect: None,
             no_display_rect: None,
             glass_rects: Vec::new(),
-            bar_width: 348.0,
         }
+    }
+
+    /// Called while the outgoing session still owns the window and its popup subscriptions.
+    pub(crate) fn reset_session(&mut self) {
+        self.set_popup(None);
+        let mut next = Self::new(self.x11);
+        next.pill.center_frac = self.pill.center_frac;
+        next.pill.open = self.pill.open;
+        next.bar_anim = self.bar_anim;
+        next.last_fullscreen = self.last_fullscreen;
+        *self = next;
     }
 
     pub(crate) fn glass_rects(&self) -> &[GlassRect] {
@@ -520,12 +755,22 @@ impl ToolbarUi {
         if fullscreen { 0.0 } else { CAPTION_H }
     }
 
+    pub(super) fn tab_drop_zone(&self) -> Option<Rect> { self.tabs.drop_zone }
+
+    pub(super) fn accepts_dock(&self, owner: SessionId, pos: Pos2) -> bool {
+        if self.last_fullscreen { return false; } // wait for the windowed caption to repaint
+        if let Some(&(id, _, close_x)) = self.tabs.dock_tabs.iter().find(|(_, tab, _)| tab.contains(pos)) {
+            return owner == id && pos.x < close_x;
+        }
+        self.tabs.dock_blank.iter().any(|r| r.contains(pos))
+    }
+
     pub(crate) fn has_popup(&self) -> bool {
-        self.popup.is_some()
+        self.popup.is_some() || self.tabs.menu_open
     }
 
     pub(crate) fn is_dragging(&self) -> bool {
-        self.pill.dragging
+        self.pill.dragging || self.tabs.dragging || self.dock_dragging
     }
 
     /// Returns `(closed_popup, collapsed_pill)`.
@@ -543,7 +788,7 @@ impl ToolbarUi {
     }
 
     pub(crate) fn pointer_over_chrome(&self, logical_pos: Pos2, fullscreen: bool, screen_w: f32) -> bool {
-        if !fullscreen && logical_pos.y <= CAPTION_H {
+        if self.tabs.menu_open || (!fullscreen && logical_pos.y <= self.caption_height(false)) {
             return true;
         }
         if self.popup_rect.is_some_and(|r| r.contains(logical_pos))
@@ -586,7 +831,7 @@ impl ToolbarUi {
     }
 
     fn is_held(&self, info: &Info) -> bool {
-        self.popup.is_some()
+        self.has_popup() || self.tabs.dragging || self.dock_dragging
             || window::no_display()
             || info.hold
             || info.closed.is_some()
@@ -647,7 +892,7 @@ impl ToolbarUi {
             _ => {}
         }
 
-        if OPEN_FILES_POPUP.swap(false, std::sync::atomic::Ordering::Relaxed) {
+        if window::current_instance().toolbar.open_files_popup.swap(false, Ordering::AcqRel) {
             if self.popup != Some(Popup::Files) {
                 self.popup_anchor_x = None;
             }
@@ -662,6 +907,12 @@ impl ToolbarUi {
         self.popup_rect = None;
         self.no_display_rect = None;
         self.glass_rects.clear();
+        self.tabs.drop_zone = None;
+        self.tabs.dock_tabs.clear();
+        self.tabs.dock_blank.clear();
+        self.tabs.dragging = false;
+        self.dock_dragging = false;
+        self.tabs.menu_open = false;
 
         if fullscreen {
             self.show_fullscreen(&ctx, &info, pal, screen, now, &mut out);
@@ -670,7 +921,7 @@ impl ToolbarUi {
         }
 
         if let Some(pop) = self.popup {
-            let anchor_y = if fullscreen { BAR_FLOAT_Y + BAR_H + 8.0 } else { CAPTION_H + 6.0 };
+            let anchor_y = self.bar_rect.map_or(BAR_FLOAT_Y + BAR_H, |bar| bar.bottom()) + 6.0;
             let anchor_x = self
                 .popup_anchor_x
                 .or_else(|| self.bar_rect.map(|r| r.center().x))
@@ -728,87 +979,62 @@ impl ToolbarUi {
         pinned: bool,
         out: &mut ToolbarOutput,
     ) {
-        let pin = matches!(
-            win.window_handle().map(|h| h.as_raw()),
-            Ok(RawWindowHandle::Xlib(_) | RawWindowHandle::Xcb(_))
-        ).then_some(pinned);
+        let pin = self.x11.then_some(pinned);
         let frame = egui::Frame::NONE.fill(pal.bar_bg);
 
         let resp = egui::Panel::top("rc_caption")
             .resizable(false)
-            .exact_size(CAPTION_H)
+            .exact_size(self.caption_height(false))
             .frame(frame)
             .show_separator_line(false)
             .show(ui, |ui| {
                 ui.visuals_mut().override_text_color = Some(pal.text);
                 let bar = ui.max_rect();
-                let caps_w = CAP_BTN_W * 3.0;
-                let caps_left = bar.right() - caps_w;
-                let left_pad = 14.0;
-                let pin_gap = 6.0;
-                let pin_reserve = if pin.is_some() { pin_gap + ICON_W } else { 0.0 };
-
-                // Measure title & centered control group widths (matches Windows paint_caption).
-                let title = window::name();
+                let caps_left = bar.right() - CAP_BTN_W * 3.0;
+                let groups = tab_groups(ui.painter());
+                let title = if groups.is_empty() { window::name() } else { String::new() };
                 let title_font = FontId::proportional(13.0);
-                let title_w = if title.is_empty() {
-                    0.0
-                } else {
+                let wanted = if groups.is_empty() {
                     ui.painter().layout_no_wrap(title.clone(), title_font.clone(), pal.text).size().x
-                };
-
-                let bar_font = FontId::proportional(12.0);
-                let badge_text = badge_display_text(info, false);
-                let badge_w = 22.0 + stable_badge_text_width(ui.painter(), badge_text, bar_font.clone()) + 10.0;
-                let n_icons = bar_icons(window::detached(), false).count() as f32;
-                let icons_w = n_icons * ICON_W + (n_icons - 1.0) * 2.0;
-                let controls_w = badge_w + 14.0 + icons_w;
-                let status_text = status_chip_text(false);
-                let status_w = status_text.map_or(0.0, |t| {
-                    10.0 + ui.painter().layout_no_wrap(t.to_owned(), FontId::proportional(11.0), pal.text).size().x + 14.0
-                });
-                let total_w = controls_w + status_w;
-
-                let dx = ((bar.width() - controls_w) * 0.5)
-                    .max(left_pad + title_w + pin_reserve + if title_w > 0.0 || pin.is_some() { 14.0 } else { 0.0 })
-                    .min(bar.width() - caps_w - 8.0 - total_w)
-                    .max(left_pad);
-                let group_left = bar.left() + dx;
-                let group_right = (group_left + total_w).min(caps_left);
-
-                // Window title on the left, truncated cleanly if narrow, followed by the pin button.
-                let mut shown_title_w = 0.0;
-                if !title.is_empty() {
-                    let title_max_w = (dx - left_pad - pin_reserve - 12.0).max(0.0);
-                    if title_max_w >= 24.0 {
-                        let g = single_line(ui.painter(), &title, title_font, pal.text, title_max_w);
-                        shown_title_w = g.size().x;
-                        let pos = Pos2::new(bar.left() + left_pad, bar.center().y - g.size().y * 0.5);
-                        ui.painter().galley(pos, g, pal.text);
-                    }
+                } else { strip_width(&groups) };
+                let controls_w = control_width(ui.painter(), info, false);
+                let left = bar.left() + 6.0;
+                let available = (caps_left - left - 6.0).max(0.0);
+                let pin = pin.filter(|_| available >= 200.0);
+                let pin_w = if pin.is_some() { ICON_W + 4.0 } else { 0.0 };
+                let left_w = left_share(wanted, available - pin_w, controls_w);
+                let left_end = left + left_w;
+                let group_left = (bar.center().x - controls_w * 0.5)
+                    .min(caps_left - controls_w - 4.0)
+                    .max(left_end + pin_w + 6.0);
+                let group_right = (group_left + controls_w).min(caps_left);
+                let row = Rect::from_min_max(Pos2::new(left, bar.top()), Pos2::new(left_end, bar.bottom()));
+                if !groups.is_empty() && left_w > 0.0 {
+                    self.tabs.draw(ui, row, pal, &groups);
+                } else if !title.is_empty() {
+                    let label = single_line(ui.painter(), &title, title_font, pal.text, left_w);
+                    ui.painter().galley(Pos2::new(left, row.center().y - label.size().y * 0.5), label, pal.text);
                 }
-                let pin_rect = pin.and_then(|pinned| {
-                    let x = bar.left() + left_pad + if shown_title_w > 0.0 { shown_title_w + pin_gap } else { 0.0 };
-                    let r = Rect::from_min_size(
-                        Pos2::new(x, bar.center().y - ICON_H_WIN * 0.5),
-                        Vec2::new(ICON_W, ICON_H_WIN),
-                    );
-                    (r.right() <= group_left - 4.0).then_some((pinned, r))
-                });
 
-                // Drag & double-click maximize zones (around pin on left + right of controls).
+                let pin_rect = pin.map(|pinned| {
+                    let r = Rect::from_min_size(Pos2::new(left_end + 2.0, bar.center().y - ICON_H_WIN * 0.5),
+                        vec2(ICON_W, ICON_H_WIN));
+                    (pinned, r)
+                });
+                let drag_start = if groups.is_empty() { bar.left() } else { left_end };
                 let left_drag_zones = match pin_rect {
                     Some((_, r)) => [
-                        Rect::from_min_max(bar.left_top(), Pos2::new(r.left(), bar.bottom())),
+                        Rect::from_min_max(Pos2::new(drag_start, bar.top()), Pos2::new(r.left(), bar.bottom())),
                         Rect::from_min_max(Pos2::new(r.right(), bar.top()), Pos2::new(group_left, bar.bottom())),
                     ],
                     None => [
-                        Rect::from_min_max(bar.left_top(), Pos2::new(group_left, bar.bottom())),
+                        Rect::from_min_max(Pos2::new(drag_start, bar.top()), Pos2::new(group_left, bar.bottom())),
                         Rect::NOTHING,
                     ],
                 };
                 for (idx, zone) in left_drag_zones.into_iter().enumerate() {
                     if zone.width() > 2.0 {
+                        self.tabs.dock_blank.push(zone.intersect(ui.clip_rect()));
                         let drag = ui.interact(zone, Id::new(("rc_caption_drag_l", idx)), Sense::click_and_drag());
                         if drag.double_clicked() {
                             win.set_maximized(!win.is_maximized());
@@ -820,6 +1046,7 @@ impl ToolbarUi {
                 }
                 let right_drag = Rect::from_min_max(Pos2::new(group_right, bar.top()), Pos2::new(caps_left, bar.bottom()));
                 if right_drag.width() > 2.0 {
+                    self.tabs.dock_blank.push(right_drag.intersect(ui.clip_rect()));
                     let drag = ui.interact(right_drag, Id::new("rc_caption_drag_r"), Sense::click_and_drag());
                     if drag.double_clicked() {
                         win.set_maximized(!win.is_maximized());
@@ -833,7 +1060,7 @@ impl ToolbarUi {
                 if let Some((pinned, r)) = pin_rect {
                     ui.scope_builder(UiBuilder::new().max_rect(r), |ui| {
                         let icon = BarIcon::Pin(pinned);
-                        let mut resp = icon_btn(ui, icon, pinned, false, false, false, pal);
+                        let mut resp = icon_btn(ui, icon, self.x11, pinned, false, false, false, pal);
                         if self.popup.is_none() {
                             resp = resp.on_hover_text(icon_tooltip(icon, false));
                         }
@@ -843,26 +1070,14 @@ impl ToolbarUi {
                     });
                 }
 
-                // Centered control strip (clipped before caption buttons).
-                let controls_rect = Rect::from_min_max(
-                    Pos2::new(group_left, bar.top()),
-                    Pos2::new(caps_left, bar.bottom()),
-                );
-                ui.scope_builder(
-                    UiBuilder::new()
-                        .max_rect(controls_rect)
-                        .layout(Layout::left_to_right(Align::Center)),
-                    |ui| {
-                        ui.set_clip_rect(controls_rect);
-                        self.draw_controls(ui, info, pal, false, out);
-                    },
-                );
+                let controls = Rect::from_min_max(Pos2::new(group_left, bar.top()), Pos2::new(group_right, bar.bottom()));
+                if controls.is_positive() { self.control_row(ui, controls, controls_w, info, pal, false, out); }
 
                 // 46px-wide pixel-snapped vector caption buttons on the right (Windows 11 style).
                 let maxed = win.is_maximized();
                 for (i, kind) in [CapBtn::Min, CapBtn::Max, CapBtn::Close].into_iter().enumerate() {
                     let r = Rect::from_min_size(
-                        Pos2::new(caps_left + CAP_BTN_W * i as f32, bar.top()),
+                        Pos2::new(bar.right() - CAP_BTN_W * (3 - i) as f32, bar.top()),
                         Vec2::new(CAP_BTN_W, CAPTION_H),
                     );
                     if caption_btn(ui, r, kind, maxed, pal).clicked() {
@@ -959,7 +1174,14 @@ impl ToolbarUi {
 
         let e = ease_out_cubic(self.bar_anim);
         let bar_y = -24.0 + (BAR_FLOAT_Y + 24.0) * e;
-        let bar_x = self.pill.bar_origin_x(screen.width(), self.bar_width);
+        let painter = ctx.layer_painter(egui::LayerId::background());
+        let groups = tab_groups(&painter);
+        let full_controls = control_width(&painter, info, true);
+        let available = (screen.width() - 42.0).max(1.0);
+        let tabs_w = left_share(strip_width(&groups), available, full_controls);
+        let left_w = if groups.is_empty() { 0.0 } else { tabs_w + 4.0 };
+        let width = (left_w + full_controls).min(available);
+        let bar_x = self.pill.bar_origin_x(screen.width(), width + 18.0, left_w);
         let pill_rad = BAR_H * 0.5;
         let glass = window::ENABLE_LIQUID_GLASS;
 
@@ -984,16 +1206,18 @@ impl ToolbarUi {
                         .inner_margin(egui::Margin::symmetric(8, 5))
                 };
                 frame.show(ui, |ui| {
-                    ui.set_min_height(BAR_H - 10.0);
                     ui.visuals_mut().override_text_color = Some(pal.text);
-                    ui.horizontal_centered(|ui| {
-                        self.draw_controls(ui, info, pal, true, out);
-                    });
+                    let (row, _) = ui.allocate_exact_size(vec2(width, BAR_H - 10.0), Sense::hover());
+                    if !groups.is_empty() {
+                        let tabs = Rect::from_min_size(row.min, vec2(tabs_w, row.height()));
+                        self.tabs.draw(ui, tabs, pal, &groups);
+                    }
+                    let controls = Rect::from_min_max(Pos2::new(row.left() + left_w, row.top()), row.max);
+                    self.control_row(ui, controls, full_controls, info, pal, true, out);
                 });
             });
 
         let rect = area_resp.response.rect;
-        self.bar_width = rect.width();
         self.bar_rect = Some(rect);
         if glass {
             self.glass_rects.push(GlassRect {
@@ -1004,7 +1228,27 @@ impl ToolbarUi {
         }
     }
 
-    /// Draws the unified control strip `[Badge] [Icons...] [Disconnect] [Status?]`.
+    fn control_row(&mut self, ui: &mut egui::Ui, rect: Rect, width: f32,
+        info: &Info, pal: Palette, fullscreen: bool, out: &mut ToolbarOutput,
+    ) {
+        let mut child = ui.new_child(UiBuilder::new().max_rect(rect).layout(Layout::left_to_right(Align::Center)));
+        child.set_clip_rect(ui.clip_rect().intersect(rect));
+        if width <= rect.width() + 0.5 {
+            self.draw_controls(&mut child, info, pal, fullscreen, out);
+        } else {
+            child.style_mut().always_scroll_the_only_direction = true;
+            egui::ScrollArea::horizontal().id_salt("caption-tools")
+                .min_scrolled_width(0.0)
+                .show(&mut child, |ui| {
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        ui.set_min_height(rect.height());
+                        self.draw_controls(ui, info, pal, fullscreen, out);
+                    });
+                });
+        }
+    }
+
+    /// Draws the unified control strip `[Badge] [Icons...] [Status?]`.
     fn draw_controls(
         &mut self,
         ui: &mut egui::Ui,
@@ -1055,9 +1299,10 @@ impl ToolbarUi {
                 BarIcon::Audio => self.popup == Some(Popup::Audio),
                 BarIcon::Files => self.popup == Some(Popup::Files),
                 BarIcon::More => matches!(self.popup, Some(Popup::More | Popup::Guide | Popup::Unlock)),
-                BarIcon::Pin(_) | BarIcon::Fullscreen(_) => false,
+                BarIcon::Dock | BarIcon::Pin(_) | BarIcon::Fullscreen(_) => false,
             };
-            let mut resp = icon_btn(ui, icon, active, fullscreen, on_glass, privacy, pal);
+            let mut resp = icon_btn(ui, icon, self.x11, active, fullscreen, on_glass, privacy, pal);
+            if icon == BarIcon::Dock { self.dock_dragging = resp.dragged_by(egui::PointerButton::Primary); }
             if active {
                 self.popup_anchor_x = Some(resp.rect.center().x);
             }
@@ -1071,15 +1316,18 @@ impl ToolbarUi {
                 BarIcon::Audio => None,
                 BarIcon::Files => Some(Popup::Files),
                 BarIcon::More => Some(Popup::More),
-                BarIcon::Pin(_) | BarIcon::Fullscreen(_) => None,
+                BarIcon::Dock | BarIcon::Pin(_) | BarIcon::Fullscreen(_) => None,
             };
-            if icon == BarIcon::Audio && resp.secondary_clicked() {
+            if icon == BarIcon::Dock && resp.drag_stopped_by(egui::PointerButton::Primary) {
+                out.dock = ui.input(primary_release_pos).map(DockGesture::Drop);
+            } else if icon == BarIcon::Audio && resp.secondary_clicked() {
                 audio::current().toggle_enabled();
             } else if resp.clicked() {
                 if let Some(target) = target_popup {
                     self.toggle_popup(target, resp.rect.center().x);
                 } else {
                     match icon {
+                        BarIcon::Dock => out.dock = Some(DockGesture::Return),
                         BarIcon::Pin(_) => out.toggle_pin = true,
                         BarIcon::Fullscreen(_) => out.toggle_fullscreen = true,
                         _ => {}
@@ -1257,7 +1505,11 @@ impl ToolbarUi {
         let expanded = card.button == Some(NoDisplayButton::Create) && self.no_disp_create_open;
         let width = if expanded { 430.0 } else { 360.0 };
         let glass = window::ENABLE_LIQUID_GLASS;
-        let top_offset = if fullscreen { BAR_FLOAT_Y + BAR_H + 24.0 } else { CAPTION_H + 24.0 };
+        let top_offset = if fullscreen {
+            self.bar_rect.map_or(BAR_FLOAT_Y + BAR_H, |bar| bar.bottom()) + 24.0
+        } else {
+            self.caption_height(false) + 24.0
+        };
         let center_y = ((screen.height() + top_offset) * 0.5).max(top_offset + 80.0);
 
         let resp = egui::Area::new(Id::new("rc_no_display_card"))
@@ -1487,8 +1739,9 @@ impl ToolbarUi {
 
     fn popup_files(&mut self, ui: &mut egui::Ui, pal: Palette, on_glass: bool) -> bool {
         use crate::files::{Direction, FileCommand, Phase};
-        let jobs = FILE_JOBS.lock().unwrap().clone();
-        let handle = FILE_PEER.lock().unwrap().as_ref().map(|(_, h)| h.clone());
+        let session = window::current_instance();
+        let jobs = session.toolbar.file_jobs.lock().unwrap().clone();
+        let handle = session.toolbar.file_peer.lock().unwrap().as_ref().map(|(_, h)| h.clone());
         let caps = viewer_menu::files_caps(window::input(), handle.is_some());
         let all_completed = !jobs.is_empty() && jobs.iter().all(|j| j.phase == Phase::Completed);
 
@@ -1511,10 +1764,10 @@ impl ToolbarUi {
         ui.add_space(6.0);
         hsep(ui, pal.sep_for(on_glass));
         ui.add_space(6.0);
-        let picker_err = FILE_PICKER_ERR.lock().unwrap().clone();
+        let picker_err = session.toolbar.file_picker_err.lock().unwrap().clone();
         if let Some(err) = picker_err {
             error_banner(ui, &err, pal, on_glass, || {
-                *FILE_PICKER_ERR.lock().unwrap() = None;
+                *session.toolbar.file_picker_err.lock().unwrap() = None;
             });
             ui.add_space(4.0);
         }
@@ -1993,6 +2246,15 @@ fn status_chip_text(fullscreen: bool) -> Option<&'static str> {
     }
 }
 
+fn control_width(p: &egui::Painter, info: &Info, fullscreen: bool) -> f32 {
+    let badge = 32.0 + stable_badge_text_width(p, badge_display_text(info, fullscreen), FontId::proportional(12.0));
+    let icons = bar_icons(window::detached(), fullscreen).count() as f32;
+    let status = status_chip_text(fullscreen).map_or(0.0, |label| {
+        22.0 + p.layout_no_wrap(label.to_owned(), FontId::proportional(11.0), Color32::WHITE).size().x
+    });
+    badge + 13.0 + icons * ICON_W + (icons - 1.0) * 2.0 + status
+}
+
 /// Compact badge text in full-screen when healthy (e.g. "3 ms" instead of "局域网直连 · 3 ms").
 fn badge_display_text(info: &Info, fullscreen: bool) -> &str {
     if let Some(closed) = info.closed.as_deref().filter(|s| !s.is_empty()) {
@@ -2109,6 +2371,7 @@ fn icon_tooltip(icon: BarIcon, privacy_screen: bool) -> String {
                 }
             }
         }
+        BarIcon::Dock => tr("返回原窗口", "Return to original window").into(),
         BarIcon::Pin(false) => tr("置顶窗口", "Keep window on top").into(),
         BarIcon::Pin(true) => tr("取消置顶", "Stop keeping window on top").into(),
         BarIcon::Fullscreen(true) => tr("退出全屏", "Exit full screen").into(),
@@ -2120,6 +2383,7 @@ fn icon_tooltip(icon: BarIcon, privacy_screen: bool) -> String {
 fn icon_btn(
     ui: &mut egui::Ui,
     icon: BarIcon,
+    x11: bool,
     active: bool,
     fullscreen: bool,
     on_glass: bool,
@@ -2127,7 +2391,7 @@ fn icon_btn(
     pal: Palette,
 ) -> egui::Response {
     let h = if fullscreen { ICON_H_FULL } else { ICON_H_WIN };
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ICON_W, h), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ICON_W, h), icon.sense(x11));
     let hot = resp.hovered();
     let down = resp.is_pointer_button_down_on();
     let rad = CornerRadius::same((h * 0.5).round() as u8);
@@ -2182,6 +2446,11 @@ fn icon_btn(
     };
 
     match icon {
+        BarIcon::Dock => {
+            frame(1.5, 3.0, 14.5, 13.0);
+            poly(&[(10.8, 6.0), (6.0, 10.0), (6.0, 6.7)]);
+            poly(&[(6.0, 10.0), (9.8, 10.0)]);
+        }
         BarIcon::Monitor => {
             frame(1.8, 2.8, 14.2, 10.8);
             poly(&[(8.0, 10.8), (8.0, 13.5)]);
@@ -2874,6 +3143,20 @@ mod tests {
         // Held forces open
         assert_eq!(pill.tick(t_near + LINGER + Duration::from_secs(1), false, true), None);
         assert!(pill.open);
+    }
+
+    #[test]
+    fn dock_button_needs_a_parent_and_drag_is_x11_only() {
+        assert!(!bar_icons(true, false).any(|icon| icon == BarIcon::Dock)); // CLI --display
+        assert_eq!(BarIcon::Dock.sense(false), Sense::click());
+        assert_eq!(BarIcon::Dock.sense(true), Sense::click_and_drag());
+        let mut ui = ToolbarUi::new(true);
+        let start = Instant::now();
+        ui.pill.on_enter_fullscreen(start);
+        ui.dock_dragging = true;
+        assert!(ui.is_dragging());
+        assert_eq!(ui.next_deadline(start + FIRST_SHOW + LINGER, true, None), (None, false));
+        assert!(ui.pill.open);
     }
 
     #[test]

@@ -41,14 +41,16 @@ use objc2_app_kit::{
     NSFontWeightMedium, NSFontWeightSemibold, NSImage, NSImageSymbolConfiguration, NSMenu, NSMenuDelegate, NSMenuItem,
     NSMenuItemValidation, NSMenuToolbarItem, NSModalResponse, NSModalResponseCancel,
     NSModalResponseOK, NSNormalWindowLevel, NSOpenPanel,
-    NSPasteboard, NSPasteboardTypeFileURL, NSResponder, NSScreen, NSSecureTextField, NSSlider,
+    NSPasteboard, NSPasteboardTypeFileURL, NSResponder, NSScreen, NSSecureTextField,
+    NSControlSize, NSForegroundColorAttributeName, NSGestureRecognizerState, NSPanGestureRecognizer,
+    NSSegmentedControl, NSSegmentSwitchTracking, NSSlider, NSStackView,
     NSTextAlignment,
     NSTextField, NSTitlebarSeparatorStyle, NSToolbar, NSToolbarDelegate, NSToolbarDisplayMode,
     NSToolbarFlexibleSpaceItemIdentifier, NSToolbarItem, NSToolbarItemIdentifier,
     NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView, NSWindow,
     NSWindowDelegate, NSWindowStyleMask, NSWindowTitleVisibility, NSWindowToolbarStyle,
 };
-use objc2_foundation::{NSArray, NSDate, NSDefaultRunLoopMode, NSNotification, NSPoint, NSRect, NSSet, NSSize, NSString, NSURL};
+use objc2_foundation::{NSArray, NSDate, NSDefaultRunLoopMode, NSMutableAttributedString, NSNotification, NSPoint, NSRange, NSRect, NSSet, NSSize, NSString, NSURL};
 use objc2_quartz_core::{CALayer, CATransaction, kCAGravityResizeAspect};
 
 use crate::{
@@ -159,14 +161,15 @@ fn macviewer_frame_slot_coalesces_and_invalidates_stale_generation() {
     assert_eq!(slot.take(5), Some(PendingFrame::Show(50, 2)));
 }
 
-static FRAMES: Mutex<FrameSlot<Picture>> = Mutex::new(FrameSlot::new(0));
 static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
 
 fn schedule_commit(generation: usize, wake: bool) {
     if let Some(mtm) = MainThreadMarker::new() {
         autoreleasepool(|_| commit_latest(generation, mtm));
     } else if wake {
+        let handle = window::bound_handle();
         dispatch2::DispatchQueue::main().exec_async(move || {
+            let _scope = handle.as_ref().map(window::ViewerWindowHandle::bind);
             autoreleasepool(|_| commit_latest(generation, MainThreadMarker::new().expect("main queue")));
         });
     }
@@ -174,7 +177,8 @@ fn schedule_commit(generation: usize, wake: bool) {
 
 pub(crate) fn clear_current_picture() {
     let (generation, wake) = {
-        let mut slot = FRAMES.lock().unwrap();
+        let instance = window::current_instance();
+        let mut slot = instance.viewer.frames.lock().unwrap();
         let generation = slot.generation;
         let Some(wake) = slot.clear(generation) else { return };
         (generation, wake)
@@ -183,15 +187,17 @@ pub(crate) fn clear_current_picture() {
 }
 
 fn commit_latest(generation: usize, _mtm: MainThreadMarker) {
+    let instance = window::current_instance();
     crate::view::with_present_epoch(|cur_epoch| {
-        let Some(pending) = FRAMES.lock().unwrap().take(generation) else { return };
-        if CLOSED.load(Ordering::Acquire) || CLOSE_REQ.load(Ordering::Acquire) { return; }
-        let layer = UI.with_borrow(|slot| {
+        let Some(pending) = instance.viewer.frames.lock().unwrap().take(generation) else { return };
+        if instance.is_closed() || instance.viewer.close_req.load(Ordering::Acquire) { return; }
+        let layer = with_ui(|slot| {
             slot.as_ref().filter(|ui| ui.generation == generation).map(|ui| ui.layer.clone())
         });
         let Some(layer) = layer else { return };
         match pending {
-            PendingFrame::Show(pic, pic_epoch) if cur_epoch & 1 == 0 && pic_epoch == cur_epoch => {
+            PendingFrame::Show(pic, pic_epoch) if cur_epoch & 1 == 0 && pic_epoch == cur_epoch
+                && instance.visible.load(Ordering::Acquire) => {
                 let surface = unsafe { CVPixelBufferGetIOSurface(pic.pixel_buffer()) };
                 if surface.is_null() { return; }
                 // Both the old and new pixel buffers stay alive through the transaction.
@@ -206,103 +212,93 @@ fn commit_latest(generation: usize, _mtm: MainThreadMarker) {
                         crate::macmedia::CVPixelBufferGetHeight(pb) as u32,
                     )
                 };
-                let mut slot = FRAMES.lock().unwrap();
+                let mut slot = instance.viewer.frames.lock().unwrap();
                 if slot.generation == generation {
                     slot.shown = Some((pic, pic_epoch));
                 }
                 drop(slot);
-                if COMMITTED_SIZE.replace(Some(size)) != Some(size) { host_cursor_changed(); }
+                if ui_ctx().committed_size.replace(Some(size)) != Some(size) { host_cursor_changed(); }
             }
             PendingFrame::Clear | PendingFrame::Show(..) => {
                 CATransaction::begin();
                 CATransaction::setDisableActions(true);
                 unsafe { layer.setContents(None) };
                 CATransaction::commit();
-                let mut slot = FRAMES.lock().unwrap();
+                let mut slot = instance.viewer.frames.lock().unwrap();
                 if slot.generation == generation {
                     slot.shown = None;
                 }
                 drop(slot);
-                if COMMITTED_SIZE.replace(None).is_some() { host_cursor_changed(); }
+                if ui_ctx().committed_size.replace(None).is_some() { host_cursor_changed(); }
             }
         }
     });
 }
 
 impl Handle {
-    // Separate from RESTORED: the UI and render loops both need this edge,
+    // The UI and render loops both need the restore edge,
     // even if no picture arrived while the window was minimized.
     pub(crate) fn take_gap_reset(&self) -> bool {
-        RESET_GAP.swap(false, Ordering::AcqRel)
+        window::current_instance().viewer.reset_gap.swap(false, Ordering::AcqRel)
     }
 
     pub(crate) fn shown_picture(&self, epoch: u64) -> Option<Picture> {
-        let slot = FRAMES.lock().unwrap();
-        if slot.generation != self.generation || CLOSED.load(Ordering::Acquire) { return None; }
+        let instance = window::current_instance();
+        let slot = instance.viewer.frames.lock().unwrap();
+        if slot.generation != self.generation || instance.is_closed() { return None; }
         slot.shown.as_ref().filter(|(_, e)| *e == epoch).map(|(p, _)| Picture(p.0.clone()))
     }
 
     pub(crate) fn clear(&self) {
         let generation = self.generation;
-        let Some(wake) = FRAMES.lock().unwrap().clear(generation) else { return };
+        let Some(wake) = window::current_instance().viewer.frames.lock().unwrap().clear(generation) else { return };
         schedule_commit(generation, wake);
     }
 
     /// Enqueues the latest decoded picture for main-thread presentation without blocking.
     /// Returns `Some(displaced)` when accepted (`displaced` is true if an unpresented frame was overwritten).
     pub fn show(&self, pic: Picture, epoch: u64) -> Option<bool> {
+        let instance = window::current_instance();
         let pb = pic.pixel_buffer();
         if pb.is_null()
             || unsafe { CVPixelBufferGetIOSurface(pb) }.is_null()
-            || CLOSED.load(Ordering::Acquire)
-            || CLOSE_REQ.load(Ordering::Acquire)
+            || !instance.visible.load(Ordering::Acquire)
+            || instance.is_closed()
+            || instance.viewer.close_req.load(Ordering::Acquire)
         {
             return None;
         }
         let generation = self.generation;
-        let (wake, displaced) = FRAMES.lock().unwrap().enqueue(generation, pic, epoch)?;
+        let (wake, displaced) = instance.viewer.frames.lock().unwrap().enqueue(generation, pic, epoch)?;
         schedule_commit(generation, wake);
         Some(displaced)
     }
 }
 
-static CLOSE_REQ: AtomicBool = AtomicBool::new(false);
-static CLOSED: AtomicBool = AtomicBool::new(false);
-static FULLSCREEN_REQ: AtomicBool = AtomicBool::new(false);
-static FULLSCREEN: AtomicBool = AtomicBool::new(false);
-static TRANSITION: AtomicBool = AtomicBool::new(false);
-static MINIATURIZED: AtomicBool = AtomicBool::new(false);
-static RESTORED: AtomicBool = AtomicBool::new(false);
-static RESET_GAP: AtomicBool = AtomicBool::new(false);
-static CHROME_DIRTY: AtomicBool = AtomicBool::new(true);
-static CURSOR_DIRTY: AtomicBool = AtomicBool::new(true);
-static HOST_CURSOR_DIRTY: AtomicBool = AtomicBool::new(false);
-static LOCK_KEYS_DIRTY: AtomicBool = AtomicBool::new(false);
-static GAME_MOUSE_DIRTY: AtomicBool = AtomicBool::new(false);
-static GAME_MOUSE_STOP_REQ: AtomicBool = AtomicBool::new(false);
 static WAKE_PENDING: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn is_minimized() -> bool {
-    MINIATURIZED.load(Ordering::Acquire)
+    window::current_instance().viewer.miniaturized.load(Ordering::Acquire)
 }
 
 pub(crate) fn sync_lock_keys_soon() {
-    LOCK_KEYS_DIRTY.store(true, Ordering::Release);
+    window::current_instance().viewer.lock_keys_dirty.store(true, Ordering::Release);
     wake_ui();
 }
 
 pub(crate) fn wake_game_mouse() {
-    GAME_MOUSE_DIRTY.store(true, Ordering::Release);
+    window::current_instance().viewer.game_mouse_dirty.store(true, Ordering::Release);
     wake_ui();
 }
 
 pub(crate) fn stop_game_mouse() {
-    GAME_MOUSE_STOP_REQ.store(true, Ordering::Release);
+    window::current_instance().viewer.game_mouse_stop_req.store(true, Ordering::Release);
     wake_ui();
 }
 
 struct Ui {
     app: Retained<NSApplication>,
+    menus: (Retained<NSMenu>, Retained<NSMenu>),
     generation: usize,
     layer: Retained<CALayer>,
     window: Retained<NSWindow>,
@@ -347,9 +343,87 @@ impl HostMenus {
     }
 }
 
-thread_local! {
-    static UI: RefCell<Option<Ui>> = const { RefCell::new(None) };
+#[derive(Default)]
+pub(crate) struct ViewerState {
+    frames: Mutex<FrameSlot<Picture>>,
+    close_req: AtomicBool,
+    fullscreen_req: AtomicBool,
+    fullscreen: AtomicBool,
+    transition: AtomicBool,
+    miniaturized: AtomicBool,
+    restored: AtomicBool,
+    reset_gap: AtomicBool,
+    pub(crate) chrome_dirty: AtomicBool,
+    cursor_dirty: AtomicBool,
+    host_cursor_dirty: AtomicBool,
+    lock_keys_dirty: AtomicBool,
+    game_mouse_dirty: AtomicBool,
+    game_mouse_stop_req: AtomicBool,
+    input_released: AtomicBool,
+    scroll: Mutex<(f64, f64)>,
+    reveal: AtomicBool,
 }
+
+impl<P> Default for FrameSlot<P> {
+    fn default() -> Self { Self::new(0) }
+}
+
+// NSWindow, its retained content and all input-routing state belong to one tab.
+// AppKit can synchronously dispatch a different window's delegate during a call.
+#[derive(Default)]
+struct UiContext {
+    ui: RefCell<Option<Ui>>,
+    router: RefCell<KeyRouter>,
+    mod_tracker: Cell<ModifierTracker>,
+    mod_swap: RefCell<keys::ModSwapLatch>,
+    passthrough_paused: Cell<bool>,
+    forwarded_buttons: Cell<u8>,
+    committed_size: Cell<Option<(u32, u32)>>,
+    esc_hold_state: Cell<EscHold>,
+    game_mouse_cursor_hidden: Cell<bool>,
+    game_mouse_manual: Cell<bool>,
+    game_mouse_remote_want: Cell<bool>,
+    game_mouse_auto_suppressed: Cell<bool>,
+    no_display_prompted: Cell<Option<u8>>,
+    group: RefCell<GroupWindows>,
+}
+
+struct Owner(Option<window::ViewerWindowHandle>);
+
+impl Default for Owner {
+    fn default() -> Self { Self(window::bound_handle()) }
+}
+
+impl Owner {
+    fn bind(&self) -> Option<window::Binding> {
+        self.0.as_ref().map(window::ViewerWindowHandle::bind)
+    }
+}
+
+thread_local! {
+    static STANDALONE: std::rc::Rc<UiContext> = Default::default();
+    static TABS: RefCell<Vec<HostedTab>> = const { RefCell::new(Vec::new()) };
+    static LAST_KEY: Cell<usize> = const { Cell::new(0) };
+}
+
+#[derive(Clone)]
+struct HostedTab {
+    handle: window::ViewerWindowHandle,
+    context: std::rc::Rc<UiContext>,
+}
+
+fn ui_ctx() -> std::rc::Rc<UiContext> {
+    if let Some(instance) = window::bound_instance() {
+        return TABS.with_borrow(|tabs| tabs.iter()
+            .find(|t| Arc::ptr_eq(&t.handle.0, &instance))
+            .map(|t| t.context.clone()).unwrap_or_default());
+    }
+    STANDALONE.with(Clone::clone)
+}
+
+fn with_ui<R>(f: impl FnOnce(&Option<Ui>) -> R) -> R { f(&ui_ctx().ui.borrow()) }
+fn with_ui_mut<R>(f: impl FnOnce(&mut Option<Ui>) -> R) -> R { f(&mut ui_ctx().ui.borrow_mut()) }
+fn with_ui_cell<R>(f: impl FnOnce(&RefCell<Option<Ui>>) -> R) -> R { f(&ui_ctx().ui) }
 
 // ---- keyboard
 
@@ -536,23 +610,13 @@ impl EscHold {
 }
 
 thread_local! {
-    static ROUTER: RefCell<KeyRouter> = RefCell::new(KeyRouter::default());
-    static MOD_TRACKER: Cell<ModifierTracker> = const { Cell::new(ModifierTracker::empty()) };
-    static MOD_SWAP: RefCell<keys::ModSwapLatch> = RefCell::new(keys::ModSwapLatch::default());
+
     static HOTKEYS: Cell<KeyboardPrefs> = Cell::new(KeyboardPrefs::default());
-    static PASSTHROUGH_PAUSED: Cell<bool> = const { Cell::new(false) };
-    static FORWARDED_BUTTONS: Cell<u8> = const { Cell::new(0) };
-    static COMMITTED_SIZE: Cell<Option<(u32, u32)>> = const { Cell::new(None) };
-    static ESC_HOLD_STATE: Cell<EscHold> = const { Cell::new(EscHold { since: None, fired: false }) };
-    static GAME_MOUSE_CURSOR_HIDDEN: Cell<bool> = const { Cell::new(false) };
-    static GAME_MOUSE_MANUAL: Cell<bool> = const { Cell::new(false) };
-    static GAME_MOUSE_REMOTE_WANT: Cell<bool> = const { Cell::new(false) };
-    static GAME_MOUSE_AUTO_SUPPRESSED: Cell<bool> = const { Cell::new(false) };
-    static NO_DISPLAY_PROMPTED: Cell<Option<u8>> = const { Cell::new(None) };
+
 }
 
 static PROFILE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-static INPUT_RELEASED: AtomicBool = AtomicBool::new(false);
+
 static MINIMIZE_LOCAL: AtomicBool = AtomicBool::new(false);
 
 static SETTINGS_PATH: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
@@ -574,7 +638,7 @@ fn reload_hotkeys() {
 
 fn effective_keyboard_prefs() -> KeyboardPrefs {
     let mut prefs = HOTKEYS.get();
-    if PASSTHROUGH_PAUSED.get() {
+    if ui_ctx().passthrough_paused.get() {
         prefs.local_passthrough = hotkeys::LocalPassthrough::EMPTY;
     }
     prefs
@@ -606,20 +670,22 @@ fn mac_modifiers_keep_their_destination_through_release() {
 fn key_scan(key: u16, down: bool) -> Option<u16> {
     let scan = mac_to_scan(key)?;
     let q = crate::quality::current();
-    Some(MOD_SWAP.with_borrow_mut(|latch| map_mac_scan(latch, scan, down, q.host_mac_state(), q.effective_swap_ctrl_cmd())))
+    Some(map_mac_scan(&mut ui_ctx().mod_swap.borrow_mut(), scan, down, q.host_mac_state(), q.effective_swap_ctrl_cmd()))
 }
 
 fn reset_keys() {
-    MOD_TRACKER.set(ModifierTracker::empty());
-    MOD_SWAP.with_borrow_mut(keys::ModSwapLatch::clear);
-    ROUTER.with_borrow_mut(|router| {
+    ui_ctx().mod_tracker.set(ModifierTracker::empty());
+    ui_ctx().mod_swap.borrow_mut().clear();
+    {
+        let ctx = ui_ctx();
+        let mut router = ctx.router.borrow_mut();
         router.clear();
         router.reset_shortcuts();
-    });
+    }
 }
 
 pub fn release_all() {
-    FORWARDED_BUTTONS.set(0);
+    ui_ctx().forwarded_buttons.set(0);
     reset_keys();
     window::send_input(Msg::ReleaseAll);
 }
@@ -661,61 +727,61 @@ fn custom_shortcut(ev: &NSEvent) -> Option<Shortcut> {
 }
 
 fn is_key_window() -> bool {
-    UI.with(|cell| cell.try_borrow().ok().and_then(|ui| ui.as_ref().map(|u| u.window.isKeyWindow())).unwrap_or(false))
+    with_ui_cell(|cell| cell.try_borrow().ok().and_then(|ui| ui.as_ref().map(|u| u.window.isKeyWindow())).unwrap_or(false))
 }
 
 fn enter_game_mouse(manual: bool) {
     if !input_active()
         || window::is_closed()
         || window::no_display()
-        || TRANSITION.load(Ordering::Acquire)
+        || window::current_instance().viewer.transition.load(Ordering::Acquire)
         || !is_key_window()
     {
         return;
     }
     if window::game_mouse::active() {
         if manual {
-            GAME_MOUSE_MANUAL.set(true);
+            ui_ctx().game_mouse_manual.set(true);
         }
         return;
     }
     unsafe { CGAssociateMouseAndMouseCursorPosition(0) };
-    if !GAME_MOUSE_CURSOR_HIDDEN.replace(true) {
+    if !ui_ctx().game_mouse_cursor_hidden.replace(true) {
         unsafe { CGDisplayHideCursor(CGMainDisplayID()) };
     }
     window::game_mouse::set_active(true);
-    GAME_MOUSE_MANUAL.set(manual);
-    GAME_MOUSE_AUTO_SUPPRESSED.set(false);
-    ESC_HOLD_STATE.set(EscHold::default());
+    ui_ctx().game_mouse_manual.set(manual);
+    ui_ctx().game_mouse_auto_suppressed.set(false);
+    ui_ctx().esc_hold_state.set(EscHold::default());
     refresh_chrome();
 }
 
 fn leave_game_mouse(manual_release: bool) {
-    if GAME_MOUSE_CURSOR_HIDDEN.replace(false) {
+    if ui_ctx().game_mouse_cursor_hidden.replace(false) {
         unsafe { CGDisplayShowCursor(CGMainDisplayID()) };
     }
     if window::game_mouse::active() {
         unsafe { CGAssociateMouseAndMouseCursorPosition(1) };
         window::game_mouse::set_active(false);
     }
-    GAME_MOUSE_MANUAL.set(false);
-    if manual_release && GAME_MOUSE_REMOTE_WANT.get() {
-        GAME_MOUSE_AUTO_SUPPRESSED.set(true);
+    ui_ctx().game_mouse_manual.set(false);
+    if manual_release && ui_ctx().game_mouse_remote_want.get() {
+        ui_ctx().game_mouse_auto_suppressed.set(true);
     }
-    ESC_HOLD_STATE.set(EscHold::default());
+    ui_ctx().esc_hold_state.set(EscHold::default());
     reset_local_cursor();
     refresh_chrome();
 }
 
 fn handle_game_mouse_hint(want: bool) {
-    GAME_MOUSE_REMOTE_WANT.set(want);
+    ui_ctx().game_mouse_remote_want.set(want);
     if want {
-        if !GAME_MOUSE_AUTO_SUPPRESSED.get() && !window::game_mouse::active() {
+        if !ui_ctx().game_mouse_auto_suppressed.get() && !window::game_mouse::active() {
             enter_game_mouse(false);
         }
     } else {
-        GAME_MOUSE_AUTO_SUPPRESSED.set(false);
-        if window::game_mouse::active() && !GAME_MOUSE_MANUAL.get() {
+        ui_ctx().game_mouse_auto_suppressed.set(false);
+        if window::game_mouse::active() && !ui_ctx().game_mouse_manual.get() {
             leave_game_mouse(false);
         }
     }
@@ -726,13 +792,13 @@ fn set_released(released: bool) {
         release_all();
         leave_game_mouse(false);
     }
-    INPUT_RELEASED.store(released, Ordering::Release);
-    if let Some(s) = window::STATE.get() {
+    window::current_instance().viewer.input_released.store(released, Ordering::Release);
+    if let Some(s) = window::current_instance().state.get() {
         s.focused.store(s.input && !released, Ordering::Relaxed);
     }
     if !released {
         window::sync_lock_keys_mask(local_caps_lock());
-        if GAME_MOUSE_REMOTE_WANT.get() && !GAME_MOUSE_AUTO_SUPPRESSED.get() && !window::game_mouse::active() {
+        if ui_ctx().game_mouse_remote_want.get() && !ui_ctx().game_mouse_auto_suppressed.get() && !window::game_mouse::active() {
             enter_game_mouse(false);
         }
     }
@@ -741,7 +807,7 @@ fn set_released(released: bool) {
 }
 
 fn input_active() -> bool {
-    window::input() && !INPUT_RELEASED.load(Ordering::Acquire)
+    window::input() && !window::current_instance().viewer.input_released.load(Ordering::Acquire)
 }
 
 fn run_shortcut(action: Shortcut) {
@@ -890,16 +956,19 @@ fn only_forwarded_presses_release_even_across_a_picture_edge() {
     assert_eq!(held, 0);
 }
 
-static SCROLL: Mutex<(f64, f64)> = Mutex::new((0.0, 0.0));
-
 // ---- the picture view
+
+struct PictureState {
+    marker: Retained<CALayer>,
+    owner: Owner,
+}
 
 define_class!(
     // SAFETY: NSView may be subclassed; no Drop.
     #[unsafe(super(NSView, NSResponder, NSObject))]
     #[thread_kind = MainThreadOnly]
     #[name = "RcPictureView"]
-    #[ivars = Retained<CALayer>]
+    #[ivars = PictureState]
     struct PictureView;
 
     unsafe impl NSObjectProtocol for PictureView {}
@@ -907,6 +976,7 @@ define_class!(
     unsafe impl NSDraggingDestination for PictureView {
         #[unsafe(method(draggingEntered:))]
         fn dragging_entered(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
+            let _scope = self.ivars().owner.bind();
             let caps = crate::viewer_menu::files_caps(window::input(), crate::toolbar::has_file_peer());
             if !caps.can_drop || pasteboard_file_paths(&sender.draggingPasteboard()).is_empty() {
                 NSDragOperation::None
@@ -917,6 +987,7 @@ define_class!(
 
         #[unsafe(method(performDragOperation:))]
         fn perform_drag_operation(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> bool {
+            let _scope = self.ivars().owner.bind();
             let caps = crate::viewer_menu::files_caps(window::input(), crate::toolbar::has_file_peer());
             if !caps.can_drop {
                 false
@@ -936,6 +1007,7 @@ define_class!(
     impl PictureView {
         #[unsafe(method(layout))]
         fn layout(&self) {
+            let _scope = self.ivars().owner.bind();
             let _: () = unsafe { msg_send![super(self), layout] };
             self.update_host_cursor();
         }
@@ -957,6 +1029,7 @@ define_class!(
 
         #[unsafe(method(keyDown:))]
         fn key_down(&self, ev: &NSEvent) {
+            let _scope = self.ivars().owner.bind();
             if !self.key(ev, true) {
                 let _: () = unsafe { msg_send![super(self), keyDown: ev] };
             }
@@ -964,6 +1037,7 @@ define_class!(
 
         #[unsafe(method(keyUp:))]
         fn key_up(&self, ev: &NSEvent) {
+            let _scope = self.ivars().owner.bind();
             if !self.key(ev, false) {
                 let _: () = unsafe { msg_send![super(self), keyUp: ev] };
             }
@@ -971,11 +1045,12 @@ define_class!(
 
         #[unsafe(method(performKeyEquivalent:))]
         fn perform_key_equivalent(&self, ev: &NSEvent) -> bool {
+            let _scope = self.ivars().owner.bind();
             if !self.window().is_some_and(|win| self.has_keyboard_focus(&win)) {
                 false
             } else {
                 let mods = local_mods(ev);
-                if (mods.ctrl && mods.win || INPUT_RELEASED.load(Ordering::Acquire))
+                if (mods.ctrl && mods.win || window::current_instance().viewer.input_released.load(Ordering::Acquire))
                     && custom_shortcut(ev).is_none()
                 {
                     false // Leave AppKit menu equivalents available.
@@ -988,20 +1063,21 @@ define_class!(
 
         #[unsafe(method(flagsChanged:))]
         fn flags_changed(&self, ev: &NSEvent) {
+            let _scope = self.ivars().owner.bind();
             // AppKit may suppress a Command chord's keyUp. End the chord even if
             // this shortcut released input; late repeats must stay local.
             let key = ev.keyCode();
             let raw = ev.modifierFlags().0 as u64;
-            let mut tracker = MOD_TRACKER.get();
+            let mut tracker = ui_ctx().mod_tracker.get();
             let events = tracker.update(key, raw);
             if events.iter().any(|&(_, down)| !down) || modifier_bit(key).is_some_and(|bit| raw & bit == 0) {
-                ROUTER.with_borrow_mut(KeyRouter::reset_shortcuts);
+                ui_ctx().router.borrow_mut().reset_shortcuts();
             }
-            if INPUT_RELEASED.load(Ordering::Acquire) {
-                MOD_TRACKER.set(ModifierTracker::empty());
+            if window::current_instance().viewer.input_released.load(Ordering::Acquire) {
+                ui_ctx().mod_tracker.set(ModifierTracker::empty());
                 return;
             }
-            MOD_TRACKER.set(tracker);
+            ui_ctx().mod_tracker.set(tracker);
             if key == 0x39 {
                 caps_event(window::lock_keys_enabled(), ev.modifierFlags().contains(NSEventModifierFlags::CapsLock), window::send_input);
             } else {
@@ -1015,46 +1091,55 @@ define_class!(
 
         #[unsafe(method(mouseMoved:))]
         fn mouse_moved(&self, ev: &NSEvent) {
+            let _scope = self.ivars().owner.bind();
             self.pointer(ev);
         }
 
         #[unsafe(method(mouseDragged:))]
         fn mouse_dragged(&self, ev: &NSEvent) {
+            let _scope = self.ivars().owner.bind();
             self.pointer(ev);
         }
 
         #[unsafe(method(rightMouseDragged:))]
         fn right_mouse_dragged(&self, ev: &NSEvent) {
+            let _scope = self.ivars().owner.bind();
             self.pointer(ev);
         }
 
         #[unsafe(method(otherMouseDragged:))]
         fn other_mouse_dragged(&self, ev: &NSEvent) {
+            let _scope = self.ivars().owner.bind();
             self.pointer(ev);
         }
 
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, ev: &NSEvent) {
+            let _scope = self.ivars().owner.bind();
             self.button(ev, 0, true);
         }
 
         #[unsafe(method(mouseUp:))]
         fn mouse_up(&self, ev: &NSEvent) {
+            let _scope = self.ivars().owner.bind();
             self.button(ev, 0, false);
         }
 
         #[unsafe(method(rightMouseDown:))]
         fn right_mouse_down(&self, ev: &NSEvent) {
+            let _scope = self.ivars().owner.bind();
             self.button(ev, 1, true);
         }
 
         #[unsafe(method(rightMouseUp:))]
         fn right_mouse_up(&self, ev: &NSEvent) {
+            let _scope = self.ivars().owner.bind();
             self.button(ev, 1, false);
         }
 
         #[unsafe(method(otherMouseDown:))]
         fn other_mouse_down(&self, ev: &NSEvent) {
+            let _scope = self.ivars().owner.bind();
             let b = match ev.buttonNumber() {
                 2 => 2,
                 3 => 3,
@@ -1066,6 +1151,7 @@ define_class!(
 
         #[unsafe(method(otherMouseUp:))]
         fn other_mouse_up(&self, ev: &NSEvent) {
+            let _scope = self.ivars().owner.bind();
             let b = match ev.buttonNumber() {
                 2 => 2,
                 3 => 3,
@@ -1077,11 +1163,13 @@ define_class!(
 
         #[unsafe(method(scrollWheel:))]
         fn scroll_wheel(&self, ev: &NSEvent) {
-            if INPUT_RELEASED.load(Ordering::Acquire) { return; }
+            let _scope = self.ivars().owner.bind();
+            if window::current_instance().viewer.input_released.load(Ordering::Acquire) { return; }
             // Windows units: 120 a notch (3 lines); content follows the
             // fingers as the Mac's own scrolling does.
             let k = if ev.hasPreciseScrollingDeltas() { 2.5 } else { 40.0 };
-            let mut acc = SCROLL.lock().unwrap();
+            let instance = window::current_instance();
+            let mut acc = instance.viewer.scroll.lock().unwrap();
             acc.0 += ev.scrollingDeltaY() * k;
             acc.1 += -ev.scrollingDeltaX() * k;
             let (v, h) = (acc.0.trunc(), acc.1.trunc());
@@ -1098,7 +1186,8 @@ define_class!(
 
         #[unsafe(method(magnifyWithEvent:))]
         fn magnify_with_event(&self, ev: &NSEvent) {
-            if INPUT_RELEASED.load(Ordering::Acquire) { return; }
+            let _scope = self.ivars().owner.bind();
+            if window::current_instance().viewer.input_released.load(Ordering::Acquire) { return; }
             let phase = match ev.phase() {
                 NSEventPhase::Began => crate::proto::MAGNIFY_BEGAN,
                 NSEventPhase::Changed => crate::proto::MAGNIFY_CHANGED,
@@ -1114,7 +1203,8 @@ define_class!(
 
         #[unsafe(method(resetCursorRects))]
         fn reset_cursor_rects(&self) {
-            let cursor = UI.with(|cell| match cell.try_borrow() {
+            let _scope = self.ivars().owner.bind();
+            let cursor = with_ui_cell(|cell| match cell.try_borrow() {
                 Ok(ui) => ui.as_ref().and_then(|u| u.cursor.clone()),
                 Err(_) => {
                     cursor_changed();
@@ -1138,13 +1228,13 @@ impl PictureView {
         marker.setBorderColor(Some(&objc2_core_graphics::CGColor::new_generic_gray(0.0, 1.0)));
         marker.setBorderWidth(1.5);
         marker.setHidden(true);
-        let this = Self::alloc(mtm).set_ivars(marker);
+        let this = Self::alloc(mtm).set_ivars(PictureState { marker, owner: Owner::default() });
         unsafe { msg_send![super(this), initWithFrame: frame] }
     }
 
     fn update_host_cursor(&self) {
-        let marker = self.ivars();
-        let point = window::host_cursor().zip(COMMITTED_SIZE.get()).map(|((x, y), size)| {
+        let marker = &self.ivars().marker;
+        let point = window::host_cursor().zip(ui_ctx().committed_size.get()).map(|((x, y), size)| {
             let r = fit_picture(self.bounds().size, size);
             let scale = self.window().map_or(1.0, |w| w.backingScaleFactor());
             self.convertPointToLayer(host_cursor_point(r, x, y, scale))
@@ -1164,9 +1254,9 @@ impl PictureView {
     fn key(&self, ev: &NSEvent, down: bool) -> bool {
         let key = ev.keyCode();
         if key == 0x35 && window::game_mouse::active() {
-            let mut hold = ESC_HOLD_STATE.get();
+            let mut hold = ui_ctx().esc_hold_state.get();
             let fired = hold.on_esc(down, Instant::now());
-            ESC_HOLD_STATE.set(hold);
+            ui_ctx().esc_hold_state.set(hold);
             if fired {
                 leave_game_mouse(true);
             }
@@ -1176,15 +1266,17 @@ impl PictureView {
         let mods = local_mods(ev);
         let repeat = down && ev.isARepeat();
         let prefs = effective_keyboard_prefs();
-        let (release, route, release_mods) = ROUTER.with_borrow_mut(|r| {
+        let (release, route, release_mods) = {
+            let ctx = ui_ctx();
+            let mut r = ctx.router.borrow_mut();
             let (release, route) = if down {
                 r.appkit_down(vk, scan, repeat, mods, prefs)
             } else {
                 (None, r.route(vk, scan, false, mods, prefs))
             };
             (release, route, r.take_passthrough_release())
-        });
-        if !INPUT_RELEASED.load(Ordering::Acquire) {
+        };
+        if !window::current_instance().viewer.input_released.load(Ordering::Acquire) {
             if let Some(scan) = release {
                 window::send_input(Msg::Key { scan, down: false });
             }
@@ -1199,7 +1291,7 @@ impl PictureView {
                 release_all();
                 window::pick_monitor(m);
             }
-            Route::Remote { scan, down } if !INPUT_RELEASED.load(Ordering::Acquire) => {
+            Route::Remote { scan, down } if !window::current_instance().viewer.input_released.load(Ordering::Acquire) => {
                 window::send_input(Msg::Key { scan, down });
             }
             _ => {}
@@ -1208,7 +1300,7 @@ impl PictureView {
     }
 
     fn pointer(&self, ev: &NSEvent) {
-        if INPUT_RELEASED.load(Ordering::Acquire) { return; }
+        if window::current_instance().viewer.input_released.load(Ordering::Acquire) { return; }
         if window::game_mouse::active() {
             let dx = ev.deltaX().round().clamp(i16::MIN as f64, i16::MAX as f64) as i16;
             let dy = ev.deltaY().round().clamp(i16::MIN as f64, i16::MAX as f64) as i16;
@@ -1217,13 +1309,13 @@ impl PictureView {
             }
             return;
         }
-        if let Some((x, y)) = self.absolute_pointer(ev, FORWARDED_BUTTONS.get() != 0) {
+        if let Some((x, y)) = self.absolute_pointer(ev, ui_ctx().forwarded_buttons.get() != 0) {
             window::send_input(Msg::MouseMove { x, y });
         }
     }
 
     fn absolute_pointer(&self, ev: &NSEvent, allow_outside: bool) -> Option<(u16, u16)> {
-        let size = COMMITTED_SIZE.get()?;
+        let size = ui_ctx().committed_size.get()?;
         let p = self.convertPoint_fromView(ev.locationInWindow(), None);
         let bounds = self.bounds().size;
         if !allow_outside && !resume_hit(bounds, Some(size), p) { return None; }
@@ -1232,10 +1324,10 @@ impl PictureView {
     }
 
     fn button(&self, ev: &NSEvent, button: u8, down: bool) {
-        if INPUT_RELEASED.load(Ordering::Acquire) {
-            if down && button == 0 && !TRANSITION.load(Ordering::Acquire) {
+        if window::current_instance().viewer.input_released.load(Ordering::Acquire) {
+            if down && button == 0 && !window::current_instance().viewer.transition.load(Ordering::Acquire) {
                 let p = self.convertPoint_fromView(ev.locationInWindow(), None);
-                if !resume_hit(self.bounds().size, COMMITTED_SIZE.get(), p) { return; }
+                if !resume_hit(self.bounds().size, ui_ctx().committed_size.get(), p) { return; }
                 reset_keys();
                 set_released(false);
             }
@@ -1243,9 +1335,9 @@ impl PictureView {
         }
         let relative = window::game_mouse::active();
         let pos = if relative { None } else { self.absolute_pointer(ev, !down) };
-        let mut held = FORWARDED_BUTTONS.get();
+        let mut held = ui_ctx().forwarded_buttons.get();
         if !route_button(&mut held, button, down, relative || pos.is_some()) { return; }
-        FORWARDED_BUTTONS.set(held);
+        ui_ctx().forwarded_buttons.set(held);
         if let Some((x, y)) = pos { window::send_input(Msg::MouseMove { x, y }); }
         window::send_input(Msg::MouseButton { button, down });
     }
@@ -1369,6 +1461,7 @@ define_class!(
 );
 
 struct SliderRowState {
+    owner: Owner,
     kind: SliderKind,
     slider: RefCell<Option<Retained<NSSlider>>>,
     button: RefCell<Option<Retained<NSButton>>>,
@@ -1388,6 +1481,7 @@ define_class!(
     impl SliderRow {
         #[unsafe(method(sliderChanged:))]
         fn slider_changed(&self, sender: &NSSlider) {
+            let _scope = self.ivars().owner.bind();
             let val = sender.doubleValue().round().clamp(0.0, 100.0) as u8;
             self.sync_ui(val, val == 0, false);
             let commit = NSApplication::sharedApplication(self.mtm())
@@ -1413,6 +1507,7 @@ define_class!(
 
         #[unsafe(method(muteClicked:))]
         fn mute_clicked(&self, _sender: &NSButton) {
+            let _scope = self.ivars().owner.bind();
             let (vol, muted) = match self.ivars().kind {
                 SliderKind::Viewer => {
                     crate::audio::config::toggle_enabled();
@@ -1460,13 +1555,16 @@ fn menu_symbol(name: &str) -> Option<Retained<NSImage>> {
     symbol_image(name, 13.0, None, None)
 }
 
-fn status_dot(tone: crate::toolbar::Tone) -> Option<Retained<NSImage>> {
-    let color = match tone {
+fn status_color(tone: crate::toolbar::Tone) -> Retained<NSColor> {
+    match tone {
         crate::toolbar::Tone::Good => NSColor::systemGreenColor(),
         crate::toolbar::Tone::Fair => NSColor::systemOrangeColor(),
         crate::toolbar::Tone::Bad => NSColor::systemRedColor(),
-    };
-    symbol_image("circle.fill", 8.0, None, Some(&color))
+    }
+}
+
+fn status_dot(tone: crate::toolbar::Tone) -> Option<Retained<NSImage>> {
+    symbol_image("circle.fill", 8.0, None, Some(&status_color(tone)))
 }
 
 fn slider_fill_color(enabled: bool, muted: bool) -> Retained<NSColor> {
@@ -1501,6 +1599,7 @@ impl SliderRow {
     ) -> Retained<Self> {
         let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(216.0, 48.0));
         let this = Self::alloc(mtm).set_ivars(SliderRowState {
+            owner: Owner::default(),
             kind,
             slider: RefCell::new(None),
             button: RefCell::new(None),
@@ -1558,8 +1657,27 @@ impl SliderRow {
 }
 
 #[derive(Default)]
+struct DisplayTabs {
+    chips: Vec<viewer_menu::MonitorChip>,
+    control: Option<Retained<NSStackView>>,
+    native_tab: bool,
+    can_popout: bool,
+}
+
+impl DisplayTabs {
+    fn source(&self, sender: &NSView) -> Option<&viewer_menu::MonitorChip> {
+        let index = usize::try_from(sender.tag()).ok()?;
+        if !sender.isDescendantOf(self.control.as_deref()?) { return None; }
+        self.chips.get(index)
+    }
+}
+
+#[derive(Default)]
 struct TargetState {
+    owner: Owner,
     sessions: RefCell<Vec<HostMenus>>,
+    display_tabs: RefCell<DisplayTabs>,
+    tab_tone: Cell<Option<crate::toolbar::Tone>>,
     title_label: RefCell<Option<Retained<NSTextField>>>,
     status_wrap: RefCell<Option<Retained<NSView>>>,
     status_item: RefCell<Option<Retained<NSToolbarItem>>>,
@@ -1653,7 +1771,7 @@ fn update_privacy_rows(menu: &NSMenu) {
         unlock.setHidden(!(window::input() && window::remote_can_unlock()));
     }
     if let Some(parent) = menu.itemWithTag(PASSTHROUGH_PARENT_TAG) {
-        let active = !HOTKEYS.get().local_passthrough.is_empty() && !PASSTHROUGH_PAUSED.get();
+        let active = !HOTKEYS.get().local_passthrough.is_empty() && !ui_ctx().passthrough_paused.get();
         let sub = if active { tr("已开启", "On") } else { tr("已关闭", "Off") };
         set_subtitle(&parent, Some(sub));
     }
@@ -1787,7 +1905,7 @@ fn panel_rows(kind: Panel, window_baseline: Option<u64>) -> Vec<Row> {
         Panel::Passthrough => {
             let lp = HOTKEYS.get().local_passthrough;
             let configured = !lp.is_empty();
-            let active = configured && !PASSTHROUGH_PAUSED.get();
+            let active = configured && !ui_ctx().passthrough_paused.get();
             let input = window::input();
             let note = if !input {
                 tr("只读会话不能更改快捷键透传", "Read-only session cannot change passthrough")
@@ -1895,6 +2013,7 @@ fn panel_rows(kind: Panel, window_baseline: Option<u64>) -> Vec<Row> {
                 driver,
                 follow: quality::follow_vdisplay_spec(),
                 detached: window::detached(),
+                detached_ids: &crate::view::detached_displays(),
                 can_popout: crate::view::can_detach_display() && window::pending_privacy() != Some(false),
                 opening: &opening,
                 failed: &failed,
@@ -1919,19 +2038,8 @@ fn choose_session(action: &Action, window_baseline: Option<u64>) {
         Sound(on) => audio::choose(|c| c.enabled = *on),
         Lossless(on) => audio::choose(|c| c.lossless = *on),
         Channels(n) => audio::choose(|c| c.channels = *n),
-        Display(idx, id) => {
-            let (_, ms) = window::monitors_list();
-            // Legacy peers may omit IDs. In that case require the original row to still lack an ID.
-            let i = if id.is_empty() {
-                ms.get(*idx).filter(|m| m.id.is_empty()).map(|_| *idx)
-            } else {
-                ms.iter().position(|m| m.id == *id)
-            };
-            if let Some(i) = i {
-                window::select_monitor_index(i);
-            }
-        }
-        PopOut(id, label) => crate::view::detach_display(id.clone(), label.clone(), false),
+        Display(idx, id) => window::select_monitor_row(*idx, id),
+        PopOut(id, label) if window::can_leave_screen_for_popout(id) => crate::view::detach_display(id.clone(), label.clone(), false),
         Dpi(id, d) if window::input() => window::set_monitor_dpi(id.clone(), *d),
         RememberDpi if window::input() => {
             window::toggle_remember_monitor_dpi();
@@ -1943,7 +2051,7 @@ fn choose_session(action: &Action, window_baseline: Option<u64>) {
         DismissPrivacyError => window::clear_privacy_error(),
         TogglePassthrough => {
             if window::input() && !HOTKEYS.get().local_passthrough.is_empty() {
-                PASSTHROUGH_PAUSED.set(!PASSTHROUGH_PAUSED.get());
+                ui_ctx().passthrough_paused.set(!ui_ctx().passthrough_paused.get());
             }
         }
         Move(hwnd, to, shown_revision) if window::input() => {
@@ -1974,7 +2082,7 @@ fn choose_session(action: &Action, window_baseline: Option<u64>) {
 }
 
 fn close_files_popover() {
-    let pop = UI.with(|cell| {
+    let pop = with_ui_cell(|cell| {
         cell.try_borrow().ok().and_then(|ui| {
             ui.as_ref().and_then(|u| u.target.ivars().files_popover.borrow().clone())
         })
@@ -1985,7 +2093,7 @@ fn close_files_popover() {
 }
 
 fn show_files_popover() {
-    let pair = UI.with(|cell| {
+    let pair = with_ui_cell(|cell| {
         cell.try_borrow().ok().and_then(|ui| {
             let u = ui.as_ref()?;
             let pop = u.target.ivars().files_popover.borrow().clone()?;
@@ -2003,7 +2111,7 @@ pub(self) fn open_send_files_panel() {
         return;
     }
     let Some(mtm) = MainThreadMarker::new() else { return };
-    let owner = UI.with(|cell| {
+    let owner = with_ui_cell(|cell| {
         cell.try_borrow().ok().and_then(|ui| ui.as_ref().map(|ui| (ui.window.clone(), ui.target.clone())))
     });
     let Some((win, target)) = owner else { return };
@@ -2019,7 +2127,9 @@ pub(self) fn open_send_files_panel() {
     target.ivars().file_panel_sheet.set(Some(panel_win.retain()));
     let target_cb = target.retain();
     let panel_cb = panel.clone();
+    let owner = Owner::default();
     let block = block2::RcBlock::new(move |resp: NSModalResponse| {
+        let _scope = owner.bind();
         target_cb.ivars().file_panel_sheet.set(None);
         if resp != NSModalResponseOK {
             return;
@@ -2040,7 +2150,7 @@ pub(self) fn open_send_files_panel() {
 
 fn show_custom_vdisplay_dialog() {
     let Some(mtm) = MainThreadMarker::new() else { return };
-    let owner = UI.with(|cell| {
+    let owner = with_ui_cell(|cell| {
         cell.try_borrow().ok().and_then(|ui| ui.as_ref().map(|ui| (ui.window.clone(), ui.target.clone())))
     });
     let Some((win, target)) = owner else { return };
@@ -2085,7 +2195,9 @@ fn show_custom_vdisplay_dialog() {
     alert.addButtonWithTitle(&NSString::from_str(tr("创建", "Create")));
     alert.addButtonWithTitle(&NSString::from_str(tr("取消", "Cancel")));
     target.ivars().guide.set(Some(alert.window()));
+    let owner = Owner::default();
     let block = block2::RcBlock::new(move |resp: NSModalResponse| {
+        let _scope = owner.bind();
         if resp != NSAlertFirstButtonReturn {
             return;
         }
@@ -2161,7 +2273,9 @@ fn open_unlock_sheet(win: &NSWindow, target: &Target, error: Option<String>) {
     window::set_unlock_dialog_active(true);
     let target_cb = target.retain();
     let field_cb = field.clone();
+    let owner = Owner::default();
     let block = block2::RcBlock::new(move |resp: NSModalResponse| {
+        let _scope = owner.bind();
         target_cb.ivars().unlock_sheet.set(None);
         window::set_unlock_dialog_active(false);
         if resp == NSAlertFirstButtonReturn {
@@ -2192,6 +2306,8 @@ fn centered_toolbar_ids() -> Retained<NSSet<NSToolbarItemIdentifier>> {
     ];
     if !window::detached() {
         ids.push(NSString::from_str("rc.sound"));
+    } else if crate::popout_link::has_parent_pipe() {
+        ids.push(NSString::from_str("rc.dock"));
     }
     ids.push(NSString::from_str("rc.files"));
     ids.push(NSString::from_str("rc.fullscreen"));
@@ -2199,7 +2315,7 @@ fn centered_toolbar_ids() -> Retained<NSSet<NSToolbarItemIdentifier>> {
     NSSet::from_retained_slice(&ids)
 }
 
-fn toolbar_ids() -> Retained<NSArray<NSToolbarItemIdentifier>> {
+fn toolbar_ids(allowed: bool) -> Retained<NSArray<NSToolbarItemIdentifier>> {
     let flex = || NSString::from_str(&unsafe { NSToolbarFlexibleSpaceItemIdentifier }.to_string());
     let mut ids = vec![
         NSString::from_str("rc.status"),
@@ -2210,17 +2326,53 @@ fn toolbar_ids() -> Retained<NSArray<NSToolbarItemIdentifier>> {
     ];
     if !window::detached() {
         ids.push(NSString::from_str("rc.sound"));
+    } else if crate::popout_link::has_parent_pipe() {
+        ids.push(NSString::from_str("rc.dock"));
     }
     ids.push(NSString::from_str("rc.files"));
     ids.push(NSString::from_str("rc.fullscreen"));
     ids.push(NSString::from_str("rc.session"));
     ids.push(flex());
+    if allowed && !window::detached() {
+        ids.push(NSString::from_str("rc.screenTabs"));
+    }
     NSArray::from_retained_slice(&ids)
 }
 
 fn toolbar_item(target: &Target, id: &NSToolbarItemIdentifier, insert: bool) -> Option<Retained<NSToolbarItem>> {
     let mtm = target.mtm();
     let key = id.to_string();
+    if key == "rc.dock" {
+        // Native window-server moves may consume mouseUp. The explicit grip
+        // follows the same click/drag recognizer arrangement as screen tabs.
+        let title = NSString::from_str(tr("放回", "Dock"));
+        let grip = unsafe { NSSegmentedControl::segmentedControlWithLabels_trackingMode_target_action(
+            &NSArray::from_slice(&[&*title]), NSSegmentSwitchTracking::Momentary, Some(target), Some(sel!(dockDisplay:)), mtm,
+        ) };
+        grip.setControlSize(NSControlSize::Small);
+        grip.setRefusesFirstResponder(true);
+        let pan = unsafe { NSPanGestureRecognizer::initWithTarget_action(
+            NSPanGestureRecognizer::alloc(mtm), Some(target), Some(sel!(dockDisplayDrag:)),
+        ) };
+        grip.addGestureRecognizer(&pan);
+        let it = NSToolbarItem::initWithItemIdentifier(NSToolbarItem::alloc(mtm), id);
+        it.setLabel(&title);
+        it.setToolTip(Some(&NSString::from_str(tr("点按放回，或拖到原窗口标题栏", "Click to dock, or drag to the original window’s title bar"))));
+        it.setView(Some(&grip));
+        let overflow = item(mtm, tr("放回", "Dock"), Some(sel!(dockDisplay:)), "", Some(target));
+        it.setMenuFormRepresentation(Some(&overflow));
+        return Some(it);
+    }
+    if key == "rc.screenTabs" {
+        let control = target.ivars().display_tabs.borrow().control.clone()?;
+        let it = NSToolbarItem::initWithItemIdentifier(NSToolbarItem::alloc(mtm), id);
+        it.setLabel(&NSString::from_str(Panel::Displays.title()));
+        it.setView(Some(&control));
+        let overflow = item(mtm, Panel::Displays.title(), None, "", None);
+        overflow.setSubmenu(Some(&dynamic_menu(mtm, target, Panel::Displays)));
+        it.setMenuFormRepresentation(Some(&overflow));
+        return Some(it);
+    }
     let (title, symbol, kind) = match key.as_str() {
         "rc.status" => (Panel::Status.title(), "circle.fill", Some(Panel::Status)),
         "rc.displays" => (Panel::Displays.title(), "display", Some(Panel::Displays)),
@@ -2455,7 +2607,7 @@ fn update_pin_chrome(item: &NSToolbarItem, pinned: bool) {
 }
 
 fn update_fullscreen_chrome(item: &NSToolbarItem) {
-    let full = FULLSCREEN.load(Ordering::Relaxed);
+    let full = window::current_instance().viewer.fullscreen.load(Ordering::Relaxed);
     let (sym, tip) = if full {
         ("arrow.down.right.and.arrow.up.left", tr("退出全屏", "Exit Full Screen"))
     } else {
@@ -2490,6 +2642,7 @@ define_class!(
     unsafe impl NSMenuDelegate for Target {
         #[unsafe(method(menuNeedsUpdate:))]
         fn menu_needs_update(&self, menu: &NSMenu) {
+            let _scope = self.ivars().owner.bind();
             if let Some(kind) = panel_kind(menu) {
                 menu.removeAllItems();
                 add_panel_tag(self.mtm(), menu, kind);
@@ -2502,6 +2655,7 @@ define_class!(
 
         #[unsafe(method(menuWillOpen:))]
         fn menu_will_open(&self, menu: &NSMenu) {
+            let _scope = self.ivars().owner.bind();
             if panel_kind(menu) == Some(Panel::Displays)
                 && window::input()
                 && window::monitors().1 > 1
@@ -2514,6 +2668,7 @@ define_class!(
 
         #[unsafe(method(menuDidClose:))]
         fn menu_did_close(&self, menu: &NSMenu) {
+            let _scope = self.ivars().owner.bind();
             if panel_kind(menu) == Some(Panel::Displays) && self.ivars().watching.replace(false) {
                 window::request_remote_windows(false);
             }
@@ -2523,12 +2678,14 @@ define_class!(
     unsafe impl NSToolbarDelegate for Target {
         #[unsafe(method_id(toolbarDefaultItemIdentifiers:))]
         fn default_ids(&self, _toolbar: &NSToolbar) -> Retained<NSArray<NSToolbarItemIdentifier>> {
-            toolbar_ids()
+            let _scope = self.ivars().owner.bind();
+            toolbar_ids(false)
         }
 
         #[unsafe(method_id(toolbarAllowedItemIdentifiers:))]
         fn allowed_ids(&self, _toolbar: &NSToolbar) -> Retained<NSArray<NSToolbarItemIdentifier>> {
-            toolbar_ids()
+            let _scope = self.ivars().owner.bind();
+            toolbar_ids(true)
         }
 
         #[unsafe(method_id(toolbar:itemForItemIdentifier:willBeInsertedIntoToolbar:))]
@@ -2538,6 +2695,7 @@ define_class!(
             id: &NSToolbarItemIdentifier,
             insert: bool,
         ) -> Option<Retained<NSToolbarItem>> {
+            let _scope = self.ivars().owner.bind();
             toolbar_item(self, id, insert)
         }
     }
@@ -2546,6 +2704,7 @@ define_class!(
         /// The switches show what they are now each time the menu opens.
         #[unsafe(method(validateMenuItem:))]
         fn validate_menu_item(&self, item: &NSMenuItem) -> bool {
+            let _scope = self.ivars().owner.bind();
             let on = |b: bool| if b { NSControlStateValueOn } else { NSControlStateValueOff };
             let action = item.action();
             if action == Some(sel!(togglePrivacy:)) {
@@ -2629,6 +2788,7 @@ define_class!(
 
         #[unsafe(method(windowWillClose:))]
         fn window_will_close(&self, _n: &NSNotification) {
+            let _scope = self.ivars().owner.bind();
             if let Some(pop) = self.ivars().files_popover.borrow().clone() {
                 pop.close();
             }
@@ -2643,21 +2803,23 @@ define_class!(
             self.ivars().unlock_sheet.set(None);
             window::clear_pending_save();
             window::set_unlock_dialog_active(false);
-            CLOSED.store(true, Ordering::SeqCst);
-            if let Some(s) = window::STATE.get() {
-                s.closed.store(true, Ordering::SeqCst);
-            }
+            window::current_instance().finish();
             wake_ui();
         }
 
         #[unsafe(method(windowDidBecomeKey:))]
         fn window_did_become_key(&self, _n: &NSNotification) {
-            if let Some(s) = window::STATE.get() {
-                s.focused.store(s.input && !INPUT_RELEASED.load(Ordering::Acquire), Ordering::Relaxed);
+            let _scope = self.ivars().owner.bind();
+            let instance = window::current_instance();
+            if instance.is_closed() { return; }
+            show_session_menu();
+            if let Some(tab) = &instance.tab { tab.activate(); }
+            if let Some(s) = instance.state.get() {
+                s.focused.store(s.input && !instance.viewer.input_released.load(Ordering::Acquire), Ordering::Relaxed);
             }
             if input_active() {
                 window::sync_lock_keys_mask(local_caps_lock());
-                if GAME_MOUSE_REMOTE_WANT.get() && !GAME_MOUSE_AUTO_SUPPRESSED.get() && !window::game_mouse::active() {
+                if ui_ctx().game_mouse_remote_want.get() && !ui_ctx().game_mouse_auto_suppressed.get() && !window::game_mouse::active() {
                     enter_game_mouse(false);
                 }
             }
@@ -2666,27 +2828,30 @@ define_class!(
 
         #[unsafe(method(windowDidResignKey:))]
         fn window_did_resign_key(&self, _n: &NSNotification) {
+            let _scope = self.ivars().owner.bind();
             // Keys held when the window loses the keyboard would stay down on the host.
             leave_game_mouse(false);
             release_all();
             reset_local_cursor();
-            if let Some(s) = window::STATE.get() {
+            if let Some(s) = window::current_instance().state.get() {
                 s.focused.store(false, Ordering::Relaxed);
             }
         }
 
         #[unsafe(method(windowDidMiniaturize:))]
         fn window_did_miniaturize(&self, _n: &NSNotification) {
+            let _scope = self.ivars().owner.bind();
             leave_game_mouse(false);
-            MINIATURIZED.store(true, Ordering::Release);
+            window::current_instance().viewer.miniaturized.store(true, Ordering::Release);
             reset_local_cursor();
         }
 
         #[unsafe(method(windowDidDeminiaturize:))]
         fn window_did_deminiaturize(&self, _n: &NSNotification) {
-            RESET_GAP.store(true, Ordering::Release);
-            MINIATURIZED.store(false, Ordering::Release);
-            RESTORED.store(true, Ordering::Release);
+            let _scope = self.ivars().owner.bind();
+            window::current_instance().viewer.reset_gap.store(true, Ordering::Release);
+            window::current_instance().viewer.miniaturized.store(false, Ordering::Release);
+            window::current_instance().viewer.restored.store(true, Ordering::Release);
             cursor_changed();
         }
 
@@ -2704,7 +2869,8 @@ define_class!(
 
         #[unsafe(method(windowWillEnterFullScreen:))]
         fn window_will_enter_full_screen(&self, n: &NSNotification) {
-            TRANSITION.store(true, Ordering::Release);
+            let _scope = self.ivars().owner.bind();
+            window::current_instance().viewer.transition.store(true, Ordering::Release);
             if let Some(win) = n.object().and_then(|o| o.downcast::<NSWindow>().ok()) {
                 self.set_pin_windowed(&win, false);
             }
@@ -2715,7 +2881,8 @@ define_class!(
 
         #[unsafe(method(windowWillExitFullScreen:))]
         fn window_will_exit_full_screen(&self, _n: &NSNotification) {
-            TRANSITION.store(true, Ordering::Release);
+            let _scope = self.ivars().owner.bind();
+            window::current_instance().viewer.transition.store(true, Ordering::Release);
             leave_game_mouse(false);
             release_all();
             reset_local_cursor();
@@ -2723,37 +2890,42 @@ define_class!(
 
         #[unsafe(method(windowDidFailToEnterFullScreen:))]
         fn failed_to_enter(&self, win: &NSWindow) {
+            let _scope = self.ivars().owner.bind();
             self.set_pin_windowed(win, true);
-            TRANSITION.store(false, Ordering::Release);
+            window::current_instance().viewer.transition.store(false, Ordering::Release);
             cursor_changed();
         }
 
         #[unsafe(method(windowDidFailToExitFullScreen:))]
         fn failed_to_exit(&self, _win: &NSWindow) {
-            TRANSITION.store(false, Ordering::Release);
+            let _scope = self.ivars().owner.bind();
+            window::current_instance().viewer.transition.store(false, Ordering::Release);
             cursor_changed();
         }
 
         #[unsafe(method(windowDidEnterFullScreen:))]
         fn window_did_enter_full_screen(&self, _n: &NSNotification) {
-            FULLSCREEN.store(true, Ordering::SeqCst);
-            TRANSITION.store(false, Ordering::Release);
+            let _scope = self.ivars().owner.bind();
+            window::current_instance().viewer.fullscreen.store(true, Ordering::SeqCst);
+            window::current_instance().viewer.transition.store(false, Ordering::Release);
             cursor_changed();
             refresh_chrome();
         }
 
         #[unsafe(method(windowDidExitFullScreen:))]
         fn window_did_exit_full_screen(&self, n: &NSNotification) {
+            let _scope = self.ivars().owner.bind();
             if let Some(win) = n.object().and_then(|o| o.downcast::<NSWindow>().ok()) {
                 self.set_pin_windowed(&win, true);
             }
             // Finishing the transition resumes queued fullscreen and group work even without input.
-            finish_fullscreen_exit(&FULLSCREEN, &TRANSITION, reset_and_mark_local_cursor, wake_ui);
+            finish_fullscreen_exit(&window::current_instance().viewer.fullscreen, &window::current_instance().viewer.transition, reset_and_mark_local_cursor, wake_ui);
             refresh_chrome();
         }
 
         #[unsafe(method(windowDidResize:))]
         fn window_did_resize(&self, n: &NSNotification) {
+            let _scope = self.ivars().owner.bind();
             // AppKit updates the cursor rectangles using the retained cursor during the drag.
             if n.object().and_then(|o| o.downcast::<NSWindow>().ok()).is_some_and(|w| w.inLiveResize()) {
                 return;
@@ -2763,6 +2935,7 @@ define_class!(
 
         #[unsafe(method(windowDidEndLiveResize:))]
         fn window_did_end_live_resize(&self, _n: &NSNotification) {
+            let _scope = self.ivars().owner.bind();
             // Rebuild at the final picture scale even if the last resize was delivered mid-drag.
             cursor_changed();
         }
@@ -2771,6 +2944,7 @@ define_class!(
     impl Target {
         #[unsafe(method(applySessionChoice:))]
         fn apply_session_choice(&self, sender: &NSMenuItem) {
+            let _scope = self.ivars().owner.bind();
             if let Some(obj) = sender.representedObject()
                 && let Some(cmd) = obj.downcast_ref::<Command>()
             {
@@ -2780,8 +2954,9 @@ define_class!(
 
         #[unsafe(method(shortcutGuide:))]
         fn shortcut_guide(&self, _sender: Option<&AnyObject>) {
+            let _scope = self.ivars().owner.bind();
             // Release the UI borrow before calling AppKit: presenting a sheet can re-enter the delegate.
-            let owner = UI.with(|cell| {
+            let owner = with_ui_cell(|cell| {
                 cell.try_borrow().ok().and_then(|ui| ui.as_ref().map(|ui| ui.window.clone()))
             });
             let Some(owner) = owner else { return };
@@ -2836,7 +3011,8 @@ define_class!(
 
         #[unsafe(method(togglePin:))]
         fn toggle_pin(&self, _sender: Option<&AnyObject>) {
-            let win = UI.with_borrow(|ui| ui.as_ref().map(|ui| ui.window.clone()));
+            let _scope = self.ivars().owner.bind();
+            let win = with_ui(|ui| ui.as_ref().map(|ui| ui.window.clone()));
             let Some(win) = win else { return };
             let pinned = !self.ivars().pinned.get();
             self.ivars().pinned.set(pinned);
@@ -2850,21 +3026,25 @@ define_class!(
 
         #[unsafe(method(toggleFull:))]
         fn toggle_full(&self, _sender: Option<&AnyObject>) {
+            let _scope = self.ivars().owner.bind();
             toggle_fullscreen();
         }
 
         #[unsafe(method(sendSas:))]
         fn send_sas(&self, _sender: Option<&AnyObject>) {
+            let _scope = self.ivars().owner.bind();
             run_shortcut(Shortcut::Sas);
         }
 
         #[unsafe(method(toggleGameMouse:))]
         fn toggle_game_mouse(&self, _sender: Option<&AnyObject>) {
+            let _scope = self.ivars().owner.bind();
             run_shortcut(Shortcut::GameMouse);
         }
 
         #[unsafe(method(unlockNow:))]
         fn unlock_now(&self, _sender: Option<&AnyObject>) {
+            let _scope = self.ivars().owner.bind();
             if input_active() && window::remote_can_unlock() {
                 if !window::request_manual_unlock() {
                     window::open_unlock_dialog();
@@ -2874,6 +3054,7 @@ define_class!(
 
         #[unsafe(method(openStatusMenu:))]
         fn open_status_menu(&self, sender: &NSButton) {
+            let _scope = self.ivars().owner.bind();
             let menu = self.ivars().status_menu.borrow().clone();
             if let Some(menu) = menu {
                 let pt = NSPoint::new(0.0, sender.bounds().size.height);
@@ -2883,6 +3064,7 @@ define_class!(
 
         #[unsafe(method(toggleFilesPopover:))]
         fn toggle_files_popover(&self, sender: &NSButton) {
+            let _scope = self.ivars().owner.bind();
             let pop = self.ivars().files_popover.borrow().clone();
             if let Some(pop) = pop {
                 pop.toggle(sender);
@@ -2891,11 +3073,13 @@ define_class!(
 
         #[unsafe(method(sendFiles:))]
         fn send_files_menu(&self, _sender: Option<&AnyObject>) {
+            let _scope = self.ivars().owner.bind();
             open_send_files_panel();
         }
 
         #[unsafe(method(openRemoteFolder:))]
         fn open_remote_folder_menu(&self, _sender: Option<&AnyObject>) {
+            let _scope = self.ivars().owner.bind();
             if crate::viewer_menu::files_caps(window::input(), crate::toolbar::has_file_peer()).can_open_remote_dir {
                 window::send_ctrl(Msg::OpenFileTransferDir);
             }
@@ -2904,6 +3088,7 @@ define_class!(
         /// A Mac host's shortcut (`mac_keys::SHORTCUTS[tag]`).
         #[unsafe(method(sendShortcut:))]
         fn send_shortcut(&self, sender: Option<&NSMenuItem>) {
+            let _scope = self.ivars().owner.bind();
             if !input_active() || !crate::quality::host_mac() {
                 return;
             }
@@ -2920,6 +3105,7 @@ define_class!(
         /// A Windows host's shortcut (`PC_SHORTCUTS[tag]`).
         #[unsafe(method(sendPcShortcut:))]
         fn send_pc_shortcut(&self, sender: Option<&NSMenuItem>) {
+            let _scope = self.ivars().owner.bind();
             if !input_active() || crate::quality::host_mac() {
                 return;
             }
@@ -2933,18 +3119,30 @@ define_class!(
             }
         }
 
+        #[unsafe(method(disconnectAll:))]
+        fn disconnect_all(&self, _sender: Option<&AnyObject>) {
+            if self.ivars().owner.0.is_some() {
+                for tab in TABS.with_borrow(Clone::clone) { tab.handle.close(); }
+            } else {
+                window::disconnect();
+            }
+        }
+
         #[unsafe(method(disconnect:))]
         fn disconnect(&self, _sender: Option<&AnyObject>) {
+            let _scope = self.ivars().owner.bind();
             window::disconnect();
         }
 
         #[unsafe(method(toggleSharp:))]
         fn toggle_sharp(&self, _sender: Option<&AnyObject>) {
+            let _scope = self.ivars().owner.bind();
             crate::quality::choose(|c| c.sharp = !c.sharp);
         }
 
         #[unsafe(method(togglePrivacy:))]
         fn toggle_privacy(&self, sender: Option<&NSMenuItem>) {
+            let _scope = self.ivars().owner.bind();
             let on = window::privacy_screen();
             // What the menu offered: if the host changed it meanwhile, do not
             // send the opposite of what was chosen.
@@ -2962,11 +3160,13 @@ define_class!(
         /// Windows viewer's "Open remote terminal"; the host decides whether to allow it).
         #[unsafe(method(openTerminal:))]
         fn open_terminal(&self, _sender: Option<&AnyObject>) {
+            let _scope = self.ivars().owner.bind();
             crate::term::open_for_session();
         }
 
         #[unsafe(method(toggleAutoPrivacy:))]
         fn toggle_auto_privacy(&self, _sender: Option<&AnyObject>) {
+            let _scope = self.ivars().owner.bind();
             if window::input() && window::privacy_allowed() {
                 crate::quality::toggle_auto_privacy();
             }
@@ -2974,6 +3174,7 @@ define_class!(
 
         #[unsafe(method(toggleLockOnDisconnect:))]
         fn toggle_lock_on_disconnect(&self, _sender: Option<&AnyObject>) {
+            let _scope = self.ivars().owner.bind();
             if window::input() && window::privacy_allowed() && !window::privacy_screen() {
                 let on = crate::quality::toggle_lock_on_disconnect();
                 window::send_ctrl(Msg::SetLockOnDisconnect { on });
@@ -2982,6 +3183,7 @@ define_class!(
 
         #[unsafe(method(selectPrivacyMode:))]
         fn select_privacy_mode(&self, sender: Option<&NSMenuItem>) {
+            let _scope = self.ivars().owner.bind();
             let view = privacy_view();
             if !view.mode_enabled {
                 return;
@@ -2996,6 +3198,7 @@ define_class!(
 
         #[unsafe(method(toggleCmdAsCtrl:))]
         fn toggle_cmd_as_ctrl(&self, sender: Option<&NSMenuItem>) {
+            let _scope = self.ivars().owner.bind();
             if let Some(on) = viewer_actions::toggle_swap_ctrl_cmd() && let Some(item) = sender {
                 item.setState(if on { NSControlStateValueOn } else { NSControlStateValueOff });
             }
@@ -3003,6 +3206,7 @@ define_class!(
 
         #[unsafe(method(toggleClipboardSync:))]
         fn toggle_clipboard_sync(&self, sender: Option<&NSMenuItem>) {
+            let _scope = self.ivars().owner.bind();
             if let Some(enabled) = viewer_actions::toggle_clipboard_sync() && let Some(item) = sender {
                 item.setState(if enabled { NSControlStateValueOn } else { NSControlStateValueOff });
             }
@@ -3010,16 +3214,76 @@ define_class!(
 
         #[unsafe(method(toggleInvertScroll:))]
         fn toggle_invert_scroll(&self, sender: Option<&NSMenuItem>) {
+            let _scope = self.ivars().owner.bind();
             if let Some(on) = viewer_actions::toggle_invert_scroll() && let Some(item) = sender {
                 item.setState(if on { NSControlStateValueOn } else { NSControlStateValueOff });
             }
         }
 
-        #[unsafe(method(pickDisplay:))]
-        fn pick_display(&self, sender: Option<&NSMenuItem>) {
-            if let Some(item) = sender {
-                window::select_monitor_index(item.tag().max(0) as usize);
+        #[unsafe(method(dockDisplayDrag:))]
+        fn dock_display_drag(&self, pan: &NSPanGestureRecognizer) {
+            if pan.state() != NSGestureRecognizerState::Ended { return; }
+            let _scope = self.ivars().owner.bind();
+            let Some(win) = pan.view().and_then(|view| view.window()) else { return };
+            if win.attachedSheet().is_some() { return; }
+            let p = win.convertPointToScreen(pan.locationInView(None));
+            window::propose_dock(Some((p.x, p.y)));
+        }
+
+        #[unsafe(method(dockDisplay:))]
+        fn dock_display(&self, _sender: &AnyObject) {
+            let _scope = self.ivars().owner.bind();
+            if with_ui(|ui| ui.as_ref().is_some_and(|ui| ui.window.attachedSheet().is_none())) {
+                window::propose_dock(None);
             }
+        }
+
+        #[unsafe(method(selectDisplayTab:))]
+        fn select_display_tab(&self, sender: &NSSegmentedControl) {
+            let _scope = self.ivars().owner.bind();
+            let (index, id, active) = {
+                let tabs = self.ivars().display_tabs.borrow();
+                let Some(chip) = tabs.source(sender) else { return };
+                (chip.index, chip.display_id.clone(), chip.active)
+            };
+            // Keep the highlight on the host-confirmed screen until its next roster.
+            sender.setSelected_forSegment(active, 0);
+            let Some(win) = with_ui(|s| s.as_ref().map(|ui| ui.window.clone())) else { return };
+            if window::is_closed() || win.attachedSheet().is_some() { return; }
+            if let Some(group) = win.tabGroup()
+                && let Some(selected) = group.selectedWindow()
+                && !std::ptr::eq(&*selected, &*win)
+            {
+                if selected.attachedSheet().is_some() || !window::tab_screen_available(index, &id) { return; }
+                group.setSelectedWindow(Some(&win));
+                if !selected_tab(&win) { return; }
+            }
+            choose_session(&Action::Display(index, id), None);
+        }
+
+        #[unsafe(method(dragDisplayTab:))]
+        fn drag_display_tab(&self, pan: &NSPanGestureRecognizer) {
+            if pan.state() != NSGestureRecognizerState::Ended { return; }
+            let Some(source) = pan.view() else { return };
+            let Some(presented) = source.window() else { return };
+            let p = pan.locationInView(None);
+            let row = source.convertRect_toView(source.bounds(), None);
+            // Releasing over a neighboring chip or just above/below the row is not a tear-off.
+            const TAB_TEAR_MARGIN: f64 = 14.0;
+            if (0.0..presented.frame().size.width).contains(&p.x)
+                && (row.origin.y - TAB_TEAR_MARGIN..=row.origin.y + row.size.height + TAB_TEAR_MARGIN).contains(&p.y) { return; }
+            let _scope = self.ivars().owner.bind();
+            let Some(win) = with_ui(|s| s.as_ref().map(|ui| ui.window.clone())) else { return };
+            if window::is_closed() || win.attachedSheet().is_some() || presented.attachedSheet().is_some()
+                || win.tabGroup().and_then(|g| g.selectedWindow()).is_some_and(|s| s.attachedSheet().is_some())
+            { return; }
+            let id = {
+                let tabs = self.ivars().display_tabs.borrow();
+                let Some(chip) = tabs.source(&source) else { return };
+                chip.display_id.clone()
+            };
+            // A background chip belongs to its device; do not select its window or its screen.
+            if window::can_leave_screen_for_popout(&id) { crate::view::detach_screen_tab(&id, None); }
         }
     }
 );
@@ -3074,7 +3338,7 @@ fn set_subtitle(item: &NSMenuItem, subtitle: Option<&str>) {
     }
 }
 
-fn build_menus(mtm: MainThreadMarker, app: &NSApplication, target: &Target) {
+fn build_menus(mtm: MainThreadMarker, target: &Target) -> (Retained<NSMenu>, Retained<NSMenu>) {
     let bar = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str(""));
     let ctl_cmd = NSEventModifierFlags::Control | NSEventModifierFlags::Command;
 
@@ -3085,7 +3349,7 @@ fn build_menus(mtm: MainThreadMarker, app: &NSApplication, target: &Target) {
     app_menu.addItem(&hide_others);
     app_menu.addItem(&item(mtm, tr("全部显示", "Show All"), Some(sel!(unhideAllApplications:)), "", None));
     app_menu.addItem(&NSMenuItem::separatorItem(mtm));
-    let quit = item(mtm, tr("断开并退出", "Disconnect and Quit"), Some(sel!(disconnect:)), "q", Some(target));
+    let quit = item(mtm, tr("断开并退出", "Disconnect and Quit"), Some(sel!(disconnectAll:)), "q", Some(target));
     quit.setKeyEquivalentModifierMask(ctl_cmd);
     app_menu.addItem(&quit);
     let app_item = item(mtm, "Remote Control", None, "", None);
@@ -3136,14 +3400,19 @@ fn build_menus(mtm: MainThreadMarker, app: &NSApplication, target: &Target) {
     let win_menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str(tr("窗口", "Window")));
     win_menu.addItem(&item(mtm, tr("最小化", "Minimize"), Some(sel!(performMiniaturize:)), "m", None));
     win_menu.addItem(&item(mtm, tr("缩放", "Zoom"), Some(sel!(performZoom:)), "", None));
+    if window::bound_instance().is_some() {
+        win_menu.addItem(&NSMenuItem::separatorItem(mtm));
+        win_menu.addItem(&item(mtm, tr("新建会话", "New Session"), Some(sel!(newWindowForTab:)), "", None));
+        win_menu.addItem(&item(mtm, tr("将标签页移到新窗口", "Move Tab to New Window"), Some(sel!(moveTabToNewWindow:)), "", None));
+        win_menu.addItem(&item(mtm, tr("合并所有窗口", "Merge All Windows"), Some(sel!(mergeAllWindows:)), "", None));
+    }
     win_menu.addItem(&NSMenuItem::separatorItem(mtm));
     win_menu.addItem(&item(mtm, tr("前置全部窗口", "Bring All to Front"), Some(sel!(arrangeInFront:)), "", None));
     let win_item = item(mtm, tr("窗口", "Window"), None, "", None);
     win_item.setSubmenu(Some(&win_menu));
     bar.addItem(&win_item);
 
-    app.setMainMenu(Some(&bar));
-    app.setWindowsMenu(Some(&win_menu));
+    (bar, win_menu)
 }
 
 fn set_menu_icon(it: &NSMenuItem, name: &str) {
@@ -3155,6 +3424,9 @@ fn set_menu_icon(it: &NSMenuItem, name: &str) {
 fn session(mtm: MainThreadMarker, target: &Target, shortcuts: bool, keep: bool) -> Retained<NSMenu> {
     let ctl_cmd = NSEventModifierFlags::Control | NSEventModifierFlags::Command;
     let session = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str(tr("会话", "Session")));
+    if window::detached() && crate::popout_link::has_parent_pipe() {
+        session.addItem(&item(mtm, tr("放回原窗口", "Dock in Original Window"), Some(sel!(dockDisplay:)), "", Some(target)));
+    }
     if shortcuts {
         let full = item(
             mtm,
@@ -3360,6 +3632,46 @@ fn session(mtm: MainThreadMarker, target: &Target, shortcuts: bool, keep: bool) 
     session
 }
 
+
+define_class!(
+    // AppKit sends the native tab bar's + action down the responder chain.
+    #[unsafe(super(NSWindow, NSResponder, NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "RcTabbedWindow"]
+    #[ivars = Cell<bool>]
+    struct TabbedWindow;
+
+    unsafe impl NSObjectProtocol for TabbedWindow {}
+    impl TabbedWindow {
+        #[unsafe(method(newWindowForTab:))]
+        fn new_window_for_tab(&self, _sender: Option<&AnyObject>) {
+            crate::viewer_host_ipc::show_lobby();
+        }
+    }
+);
+
+fn show_viewer_window(win: &NSWindow) {
+    win.makeKeyAndOrderFront(None);
+    // Initialize the native + button on first display, which can be a boss-key
+    // restore. Later activations must respect a manually hidden tab bar.
+    if let Some(tab) = win.downcast_ref::<TabbedWindow>()
+        && !tab.ivars().replace(true)
+        && win.tabGroup().is_none_or(|group| !group.isTabBarVisible())
+    {
+        win.toggleTabBar(None);
+    }
+}
+
+fn show_session_menu() {
+    if let Some((app, (menu, windows), id)) = with_ui(|slot| {
+        slot.as_ref().map(|ui| (ui.app.clone(), ui.menus.clone(), ui.generation))
+    }) {
+        LAST_KEY.set(id);
+        app.setMainMenu(Some(&menu));
+        app.setWindowsMenu(Some(&windows));
+    }
+}
+
 /// Makes the session window (on the main thread).
 pub fn create(state: Arc<WindowState>, title: &str, client: (u32, u32)) -> Result<Handle> {
     let Some(mtm) = MainThreadMarker::new() else {
@@ -3367,13 +3679,24 @@ pub fn create(state: Arc<WindowState>, title: &str, client: (u32, u32)) -> Resul
     };
     // Subscribe before asking the lobby: a viewer may have been connecting
     // when the boss key was pressed. Keep this same socket through run_loop.
-    let (viewer, mut started_minimized) = if let Some(&profile) = PROFILE.get() {
+    let (viewer, started_minimized) = if let Some(&profile) = PROFILE.get() {
         let socket = ViewerSocket::open(profile)?;
         (Some(socket), ViewerSocket::initial_minimized(profile)?)
     } else {
         (None, false)
     };
     let sigterm = if window::detached() {
+        crate::popout_link::set_dock_close_handler(|ticket| {
+            dispatch2::DispatchQueue::main().exec_async(move || autoreleasepool(|_| {
+                // Consume even when a sheet opened after the proposal; never defer that close.
+                if window::take_dock_close(ticket)
+                    && let Some(win) = with_ui(|ui| ui.as_ref().map(|ui| ui.window.clone()))
+                    && win.attachedSheet().is_none()
+                {
+                    win.close();
+                }
+            }));
+        });
         // Ignore default disposition and install the GCD SIGTERM source immediately.
         unsafe {
             libc::signal(libc::SIGTERM, libc::SIG_IGN);
@@ -3382,9 +3705,13 @@ pub fn create(state: Arc<WindowState>, title: &str, client: (u32, u32)) -> Resul
     } else {
         None
     };
-    *state.title.lock().unwrap() = title.to_string();
-    window::init_state(state)?;
+    launch_app(mtm, started_minimized)?;
+    make_window(state, title, client, None, viewer, sigterm, started_minimized, mtm)
+}
+
+fn launch_app(mtm: MainThreadMarker, started_minimized: bool) -> Result<()> {
     let app = NSApplication::sharedApplication(mtm);
+
     // Suppress implicit activation during finishLaunching only when starting minimized.
     if started_minimized {
         if app.activationPolicy() != NSApplicationActivationPolicy::Prohibited
@@ -3406,15 +3733,41 @@ pub fn create(state: Arc<WindowState>, title: &str, client: (u32, u32)) -> Resul
         }
         app.finishLaunching();
     }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_window(
+    state: Arc<WindowState>,
+    title: &str,
+    client: (u32, u32),
+    anchor: Option<Retained<NSWindow>>,
+    viewer: Option<ViewerSocket>,
+    sigterm: Option<SigtermGuard>,
+    mut started_minimized: bool,
+    mtm: MainThreadMarker,
+) -> Result<Handle> {
+    *state.title.lock().unwrap() = title.to_string();
+    window::init_state(state)?;
+    let app = NSApplication::sharedApplication(mtm);
     let target = Target::new(mtm);
-    build_menus(mtm, &app, &target);
+    let menus = build_menus(mtm, &target);
     let rect = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(client.0 as f64, client.1 as f64));
     let style = NSWindowStyleMask::Titled
         | NSWindowStyleMask::Closable
         | NSWindowStyleMask::Miniaturizable
         | NSWindowStyleMask::Resizable;
-    let win = unsafe {
-        NSWindow::initWithContentRect_styleMask_backing_defer(NSWindow::alloc(mtm), rect, style, NSBackingStoreType::Buffered, false)
+    let hosted = window::bound_instance().is_some();
+    let win = if hosted {
+        let this = TabbedWindow::alloc(mtm).set_ivars(Cell::new(false));
+        let window: Retained<TabbedWindow> = unsafe {
+            msg_send![super(this), initWithContentRect: rect, styleMask: style, backing: NSBackingStoreType::Buffered, defer: false]
+        };
+        let win = Retained::into_super(window);
+        win.setTabbingIdentifier(&NSString::from_str("RcViewerSessions"));
+        win
+    } else {
+        unsafe { NSWindow::initWithContentRect_styleMask_backing_defer(NSWindow::alloc(mtm), rect, style, NSBackingStoreType::Buffered, false) }
     };
     unsafe { win.setReleasedWhenClosed(false) };
     win.setAppearance(NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua }).as_deref());
@@ -3430,12 +3783,14 @@ pub fn create(state: Arc<WindowState>, title: &str, client: (u32, u32)) -> Resul
     layer.setContentsGravity(unsafe { kCAGravityResizeAspect });
     let black = objc2_core_graphics::CGColor::new_generic_gray(0.0, 1.0);
     layer.setBackgroundColor(Some(&black));
-    layer.addSublayer(view.ivars());
+    layer.addSublayer(&view.ivars().marker);
     let hud = HudView::new(mtm);
     view.addSubview(&hud);
     let generation = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     win.setContentView(Some(&view));
-    let toolbar = NSToolbar::initWithIdentifier(NSToolbar::alloc(mtm), &NSString::from_str("RcSessionToolbar"));
+    // AppKit synchronizes item sets for equal identifiers. Screens and pin are per window.
+    let toolbar_id = NSString::from_str(&format!("RcSessionToolbar.{generation}"));
+    let toolbar = NSToolbar::initWithIdentifier(NSToolbar::alloc(mtm), &toolbar_id);
     toolbar.setAllowsUserCustomization(false);
     toolbar.setDisplayMode(NSToolbarDisplayMode::IconOnly);
     toolbar.setDelegate(Some(ProtocolObject::from_ref(&*target)));
@@ -3479,28 +3834,38 @@ pub fn create(state: Arc<WindowState>, title: &str, client: (u32, u32)) -> Resul
         }
     }
     win.makeFirstResponder(Some(&view));
+    let instance = window::current_instance();
+    instance.viewer.chrome_dirty.store(true, Ordering::Release);
+    instance.viewer.cursor_dirty.store(true, Ordering::Release);
+    *instance.viewer.frames.lock().unwrap() = FrameSlot::new(generation);
+    with_ui_mut(|ui| {
+        *ui = Some(Ui {
+            app: app.clone(), menus, generation, layer, window: win.clone(), view, hud, target,
+            viewer, sigterm, started_minimized, menus_mac: None, cursor: None, cursor_gen: u64::MAX,
+        });
+    });
+    if let Some(anchor) = anchor {
+        anchor.addTabbedWindow_ordered(&win, objc2_app_kit::NSWindowOrderingMode::Above);
+        if let Some(group) = anchor.tabGroup() { group.setSelectedWindow(Some(&win)); }
+    }
     if started_minimized {
-        MINIATURIZED.store(true, Ordering::Release);
+        window::current_instance().viewer.miniaturized.store(true, Ordering::Release);
         crate::audio::config::set_boss_muted(true);
         win.orderOut(None);
     } else {
         app.unhide(None);
-        win.makeKeyAndOrderFront(None);
+        show_viewer_window(&win);
         #[allow(deprecated)]
         app.activateIgnoringOtherApps(true);
     }
-    UI.with_borrow_mut(|ui| {
-        *ui = Some(Ui {
-            app, generation, layer, window: win, view, hud, target, viewer, sigterm, started_minimized,
-            menus_mac: None, cursor: None, cursor_gen: u64::MAX,
-        });
-    });
-    *FRAMES.lock().unwrap() = FrameSlot::new(generation);
+    if hosted {
+        win.tab().setTitle(Some(&NSString::from_str(title)));
+    }
     Ok(Handle { generation })
 }
 
 pub fn picture() -> Handle {
-    Handle { generation: FRAMES.lock().unwrap().generation }
+    Handle { generation: window::current_instance().viewer.frames.lock().unwrap().generation }
 }
 
 /// 85% of the main screen, with the stream's aspect.
@@ -3515,11 +3880,11 @@ pub fn initial_client_size(stream: (u32, u32)) -> (u32, u32) {
 }
 
 pub fn fullscreen() -> bool {
-    FULLSCREEN.load(Ordering::SeqCst)
+    window::current_instance().viewer.fullscreen.load(Ordering::SeqCst)
 }
 
 /// Wake nextEvent itself, not just a CFRunLoop source inside nextEvent.
-fn wake_ui() {
+pub(crate) fn wake_ui() {
     if WAKE_PENDING.swap(true, Ordering::AcqRel) { return; }
     dispatch2::DispatchQueue::main().exec_async(|| autoreleasepool(|_| {
         if !WAKE_PENDING.load(Ordering::Acquire) { return; }
@@ -3536,29 +3901,29 @@ fn wake_ui() {
 
 /// Full screen on or off (any thread).
 pub fn toggle_fullscreen() {
-    FULLSCREEN_REQ.store(true, Ordering::SeqCst);
+    window::current_instance().viewer.fullscreen_req.store(true, Ordering::SeqCst);
     wake_ui();
 }
 
 /// Closes the session window (any thread).
 pub fn close() {
-    CLOSE_REQ.store(true, Ordering::SeqCst);
+    window::current_instance().viewer.close_req.store(true, Ordering::SeqCst);
     wake_ui();
 }
 
 /// The title and menus need updating (any thread).
 pub fn refresh_chrome() {
-    CHROME_DIRTY.store(true, Ordering::Release);
+    window::current_instance().viewer.chrome_dirty.store(true, Ordering::Release);
     wake_ui();
 }
 
 pub(crate) fn host_cursor_changed() {
-    publish_cursor_change(&HOST_CURSOR_DIRTY, wake_ui);
+    publish_cursor_change(&window::current_instance().viewer.host_cursor_dirty, wake_ui);
 }
 
 /// The host's cursor changed (any thread).
 pub fn cursor_changed() {
-    publish_cursor_change(&CURSOR_DIRTY, wake_ui);
+    publish_cursor_change(&window::current_instance().viewer.cursor_dirty, wake_ui);
 }
 
 fn publish_cursor_change(dirty: &AtomicBool, wake_ui: impl FnOnce()) {
@@ -3610,10 +3975,90 @@ fn macviewer_fullscreen_exit_wakes_after_transition_and_cursor_are_published() {
     assert_eq!(wakes.get(), 1);
 }
 
+/// Each device owns its accessory, even when another device is the selected tab.
+fn update_display_tabs(win: &NSWindow, target: &Target, native_tab: bool, tone: crate::toolbar::Tone) {
+    if window::detached() { return; }
+    if native_tab && target.ivars().tab_tone.replace(Some(tone)) != Some(tone) {
+        let name = NSString::from_str(&format!("● {}", window::name()));
+        let title = NSMutableAttributedString::initWithString(NSMutableAttributedString::alloc(), &name);
+        unsafe { title.addAttribute_value_range(NSForegroundColorAttributeName, &status_color(tone), NSRange::new(0, 1)); }
+        win.tab().setAttributedTitle(Some(&title));
+    }
+    let (current, list) = window::monitors_list();
+    let can_switch = window::other_displays_selectable(&list);
+    let detached_ids = crate::view::detached_displays();
+    let chips = viewer_menu::monitor_tab_labels(&list, current, false, &detached_ids, |_, active| !active && !can_switch);
+    let can_popout = crate::view::can_detach_display() && window::pending_privacy() != Some(false) && chips.len() > 1;
+    let set_state = |control: &NSSegmentedControl, chip: &viewer_menu::MonitorChip| {
+        control.setSelected_forSegment(chip.active, 0);
+        control.setEnabled_forSegment(!chip.locked_by_privacy, 0);
+    };
+    {
+        let old = target.ivars().display_tabs.borrow();
+        if old.native_tab == native_tab && old.can_popout == can_popout {
+            if old.chips == chips { return; }
+            if old.chips.len() == chips.len() && old.chips.iter().zip(&chips)
+                .all(|(a, b)| a.display_id == b.display_id && a.label == b.label)
+                && let Some(stack) = old.control.clone()
+            {
+                // A switch confirmation must not replace the view that is tracking a drag.
+                drop(old);
+                for (view, chip) in stack.arrangedSubviews().iter().zip(&chips) {
+                    let control = view.downcast_ref::<NSSegmentedControl>().expect("screen tab control");
+                    set_state(control, chip);
+                }
+                target.ivars().display_tabs.borrow_mut().chips = chips;
+                return;
+            }
+        }
+    }
+    let control = (!chips.is_empty()).then(|| {
+        let stack = NSStackView::new(target.mtm());
+        stack.setSpacing(0.0);
+        for (i, chip) in chips.iter().enumerate() {
+            // Give AppKit an actual hit target per screen, independent of title widths or tab selection.
+            let control = unsafe { NSSegmentedControl::segmentedControlWithLabels_trackingMode_target_action(
+                &NSArray::from_retained_slice(&[NSString::from_str(&chip.label)]), NSSegmentSwitchTracking::SelectOne,
+                Some(target), Some(sel!(selectDisplayTab:)), target.mtm(),
+            ) };
+            control.setTag(i as isize);
+            control.setControlSize(NSControlSize::Small);
+            control.setRefusesFirstResponder(true);
+            set_state(&control, chip);
+            if can_popout && !chip.display_id.is_empty() {
+                let pan = unsafe { NSPanGestureRecognizer::initWithTarget_action(
+                    NSPanGestureRecognizer::alloc(target.mtm()), Some(target), Some(sel!(dragDisplayTab:)),
+                ) };
+                control.addGestureRecognizer(&pan);
+            }
+            stack.addArrangedSubview(&control);
+        }
+        stack.setFrameSize(stack.fittingSize());
+        stack
+    });
+    target.ivars().display_tabs.replace(DisplayTabs { chips, control: control.clone(), native_tab, can_popout });
+    win.tab().setAccessoryView(if native_tab { control.as_deref().map(|c| c as &NSView) } else { None });
+    // A standalone window (or a manually hidden tab bar) uses the same control
+    // before the centered tools, with the existing Displays menu in overflow.
+    let Some(bar) = win.toolbar() else { return };
+    let items = bar.items();
+    let index = toolbar_item_index(&items, "rc.screenTabs");
+    match (index, control.filter(|_| !native_tab)) {
+        (Some(i), Some(control)) => items.objectAtIndex(i).setView(Some(&control)),
+        (None, Some(_)) => {
+            let i = toolbar_item_index(&items, "rc.status").map_or(0, |i| i + 1);
+            bar.insertItemWithItemIdentifier_atIndex(&NSString::from_str("rc.screenTabs"), i as isize);
+        }
+        (Some(i), None) => bar.removeItemAtIndex(i as isize),
+        (None, None) => {}
+    }
+}
+
 fn update_chrome(win: &NSWindow, view: &PictureView, hud: &HudView, target: &Target) {
     let info = crate::toolbar::info();
     let mut title = window::name();
-    if window::detached() {
+    let detached = window::detached();
+    if detached {
         let (current, list) = window::monitors_list();
         let label = crate::viewer_menu::monitor_label(&list, current);
         if !label.is_empty() && !title.contains(&label) {
@@ -3621,6 +4066,8 @@ fn update_chrome(win: &NSWindow, view: &PictureView, hud: &HudView, target: &Tar
         }
     }
     win.setTitle(&NSString::from_str(&title));
+    let native_tab = !detached && win.tabGroup().is_some_and(|g| g.isTabBarVisible());
+    update_display_tabs(win, target, native_tab, info.tone);
 
     let notice: Option<String> = if let Some(why) = &info.closed {
         Some(why.clone())
@@ -3628,7 +4075,7 @@ fn update_chrome(win: &NSWindow, view: &PictureView, hud: &HudView, target: &Tar
         Some(tr("对方没有可用显示器", "No display available").into())
     } else if window::game_mouse::active() {
         Some(tr("游戏鼠标已开启 · 长按 Esc 退出", "Game Mouse on · Hold Esc to leave").into())
-    } else if INPUT_RELEASED.load(Ordering::Acquire) {
+    } else if window::current_instance().viewer.input_released.load(Ordering::Acquire) {
         Some(tr("键鼠已释放，点击画面恢复", "Input released; click the picture to resume").into())
     } else if let Some((_, feedback)) = window::unlock_feedback() {
         Some(feedback)
@@ -3643,7 +4090,8 @@ fn update_chrome(win: &NSWindow, view: &PictureView, hud: &HudView, target: &Tar
     let status_btn = target.ivars().status_button.borrow().clone();
     if let (Some(item), Some(wrap), Some(lbl), Some(btn)) = (status_item, status_wrap, title_lbl, status_btn) {
         let min_rtt_w = target.ivars().status_rtt_min_w.get();
-        update_status_chrome(&item, &wrap, &lbl, &btn, &title, &info, min_rtt_w);
+        let status_title = if native_tab { "" } else { &title };
+        update_status_chrome(&item, &wrap, &lbl, &btn, status_title, &info, min_rtt_w);
     }
     if let Some(item) = target.ivars().sound_item.borrow().clone() {
         update_sound_chrome(&item);
@@ -3667,7 +4115,7 @@ fn update_chrome(win: &NSWindow, view: &PictureView, hud: &HudView, target: &Tar
 
 fn reset_and_mark_local_cursor() {
     NSCursor::arrowCursor().set();
-    CURSOR_DIRTY.store(true, Ordering::Release);
+    window::current_instance().viewer.cursor_dirty.store(true, Ordering::Release);
 }
 
 fn reset_local_cursor() {
@@ -3678,10 +4126,10 @@ fn reset_local_cursor() {
 /// Snapshot the image before calling AppKit. A missing shape is not a hide request.
 fn build_cursor(view: &PictureView) -> Option<Retained<NSCursor>> {
     use window::CursorChoice;
-    if INPUT_RELEASED.load(Ordering::Acquire) {
+    if window::current_instance().viewer.input_released.load(Ordering::Acquire) {
         return Some(NSCursor::arrowCursor());
     }
-    let choice = window::CURSORS.lock().unwrap().as_ref().map(window::Cursors::choice);
+    let choice = window::current_instance().cursors.lock().unwrap().as_ref().map(window::Cursors::choice);
     let img = match choice {
         None | Some(CursorChoice::Arrow) => return Some(NSCursor::arrowCursor()),
         Some(CursorChoice::Hidden) => {
@@ -3751,7 +4199,8 @@ struct GroupWindows {
 
 impl GroupWindows {
     fn update(&mut self, win: &NSWindow, target: &Target, request: Option<bool>) {
-        if RESTORED.swap(false, Ordering::AcqRel) {
+        if window::current_instance().viewer.restored.swap(false, Ordering::AcqRel) {
+            BOSS_HIDDEN.store(false, Ordering::Release);
             win.setAlphaValue(1.0);
             if self.requested && request.is_none() && let Some(&profile) = PROFILE.get() {
                 ViewerSocket::restored(profile);
@@ -3763,7 +4212,7 @@ impl GroupWindows {
         if let Some(on) = request {
             self.requested = on;
         }
-        if TRANSITION.load(Ordering::Acquire) { return; }
+        if window::current_instance().viewer.transition.load(Ordering::Acquire) { return; }
         if self.requested && !self.hidden {
             if let Some(sheet) = win.attachedSheet() {
                 // End only our own sheet, once. AppKit detaches it asynchronously;
@@ -3805,16 +4254,16 @@ impl GroupWindows {
                 win.toggleFullScreen(None);
             } else {
                 self.hidden = true;
-                MINIATURIZED.store(true, Ordering::Release);
+                window::current_instance().viewer.miniaturized.store(true, Ordering::Release);
                 win.orderOut(None);
             }
         } else if !self.requested {
             crate::audio::config::set_boss_muted(false);
             if std::mem::take(&mut self.hidden) {
-                MINIATURIZED.store(false, Ordering::Release);
-                RESET_GAP.store(true, Ordering::Release);
+                window::current_instance().viewer.miniaturized.store(false, Ordering::Release);
+                window::current_instance().viewer.reset_gap.store(true, Ordering::Release);
                 win.setAlphaValue(1.0);
-                win.makeKeyAndOrderFront(None);
+                show_viewer_window(win);
                 if let Some(mtm) = MainThreadMarker::new() {
                     let app = NSApplication::sharedApplication(mtm);
                     app.unhide(None);
@@ -3834,7 +4283,7 @@ impl GroupWindows {
 
 fn maybe_prompt_no_display(win: &NSWindow, target: &Target) {
     if !window::no_display() {
-        NO_DISPLAY_PROMPTED.set(None);
+        ui_ctx().no_display_prompted.set(None);
         return;
     }
     if window::is_closed()
@@ -3850,10 +4299,10 @@ fn maybe_prompt_no_display(win: &NSWindow, target: &Target) {
         HostOs::current(), window::detached(), window::input(), driver, &window::monitors_list().1, &driver_err,
     );
     let Some(button) = card.button else { return };
-    if NO_DISPLAY_PROMPTED.get() == Some(driver) {
+    if ui_ctx().no_display_prompted.get() == Some(driver) {
         return;
     }
-    NO_DISPLAY_PROMPTED.set(Some(driver));
+    ui_ctx().no_display_prompted.set(Some(driver));
     let mtm = target.mtm();
     let alert = NSAlert::new(mtm);
     alert.setMessageText(&NSString::from_str(card.title));
@@ -3861,7 +4310,9 @@ fn maybe_prompt_no_display(win: &NSWindow, target: &Target) {
     alert.addButtonWithTitle(&NSString::from_str(button.label()));
     alert.addButtonWithTitle(&NSString::from_str(tr("取消", "Cancel")));
     target.ivars().guide.set(Some(alert.window()));
+    let owner = Owner::default();
     let block = block2::RcBlock::new(move |resp: NSModalResponse| {
+        let _scope = owner.bind();
         if resp == NSAlertFirstButtonReturn && !window::is_closed() {
             if button == NoDisplayButton::Create {
                 viewer_actions::create_vdisplay(None);
@@ -3922,7 +4373,7 @@ extern "C" fn on_socket_cancel(ctx: *mut std::ffi::c_void) {
 }
 
 extern "C" fn on_sigterm_dispatch(_ctx: *mut std::ffi::c_void) {
-    CLOSE_REQ.store(true, Ordering::SeqCst);
+    window::current_instance().viewer.close_req.store(true, Ordering::SeqCst);
     wake_ui();
 }
 
@@ -4002,32 +4453,160 @@ impl Drop for SocketPump {
     }
 }
 
-/// Runs the window's events until it is closed.
+
+static HOST_EXIT: AtomicBool = AtomicBool::new(false);
+static BOSS_HIDDEN: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn reveal() {
+    window::current_instance().viewer.reveal.store(true, Ordering::Release);
+    wake_ui();
+}
+
+fn in_title_chrome(x: f64, y: f64, width: f64, height: f64, content_top: f64) -> bool {
+    (0.0..width).contains(&x) && (content_top..height).contains(&y)
+}
+
+#[cfg(test)]
+#[test]
+fn dock_drop_hits_only_the_live_chrome_not_video_or_frame_edges() {
+    let hit = |x, y| in_title_chrome(x, y, 300.0, 210.0, 169.0);
+    assert!(hit(50.0, 169.0) && hit(299.0, 209.0));
+    assert!(!hit(50.0, 168.9) && !hit(300.0, 190.0) && !hit(0.0, 210.0));
+    assert!(!hit(-0.1, 180.0) && !hit(f64::NAN, 180.0));
+    assert!(!in_title_chrome(0.0, 180.0, 300.0, 210.0, 210.0));
+}
+
+pub(crate) fn reveal_dock_owner(child_pid: u32, point: Option<(f64, f64)>) -> bool {
+    let Some(win) = with_ui(|ui| ui.as_ref().map(|ui| ui.window.clone())) else { return false };
+    let shown = win.tabGroup().and_then(|g| g.selectedWindow()).unwrap_or_else(|| win.clone());
+    if win.attachedSheet().is_some() || shown.attachedSheet().is_some() { return false; }
+    if let Some((x, y)) = point {
+        if !shown.isVisible() || shown.isMiniaturized() { return false; }
+        let p = NSPoint::new(x, y);
+        let local = shown.convertPointFromScreen(p);
+        let frame = shown.frame().size;
+        let content = shown.contentLayoutRect();
+        if !in_title_chrome(local.x, local.y, frame.width, frame.height, content.origin.y + content.size.height) { return false; }
+        // Skip only the dragged child's own front window. An unrelated occluder is never transparent.
+        let at = |below| NSWindow::windowNumberAtPoint_belowWindowWithWindowNumber(p, below, shown.mtm());
+        let top = at(0);
+        if top != shown.windowNumber() && !(top > 0
+            && crate::winlist::window_by_id(top as u64).is_some_and(|w| w.pid as u32 == child_pid)
+            && at(top) == shown.windowNumber())
+        { return false; }
+    }
+    reveal_window(&win);
+    selected_tab(&win)
+}
+
+fn reveal_window(win: &NSWindow) {
+    if win.isMiniaturized() { win.deminiaturize(None); }
+    if let Some(group) = win.tabGroup() { group.setSelectedWindow(Some(win)); }
+    show_viewer_window(win);
+    #[allow(deprecated)]
+    NSApplication::sharedApplication(win.mtm()).activateIgnoringOtherApps(true);
+}
+
+fn selected_tab(win: &NSWindow) -> bool {
+    win.tabGroup().and_then(|group| group.selectedWindow())
+        .is_none_or(|selected| std::ptr::eq(&*selected, win))
+}
+
+fn anchor_window() -> Option<Retained<NSWindow>> {
+    let tabs = TABS.with_borrow(Clone::clone);
+    let mut fallback = None;
+    for tab in tabs {
+        if tab.handle.0.is_closed() { continue; }
+        let Some((window, id)) = tab.context.ui.borrow().as_ref()
+            .map(|ui| (ui.window.clone(), ui.generation)) else { continue };
+        if !selected_tab(&window) { continue; }
+        if window.isKeyWindow() || LAST_KEY.get() == id { return Some(window); }
+        fallback = Some(window);
+    }
+    fallback
+}
+
+// Only the session worker waits here. The AppKit thread owns every NSWindow.
+pub(crate) fn open_window(
+    handle: window::ViewerWindowHandle,
+    state: Arc<WindowState>,
+    title: String,
+    client: (u32, u32),
+    target: crate::tabs::OpenTarget,
+) -> Result<()> {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    dispatch2::DispatchQueue::main().exec_async(move || autoreleasepool(|_| {
+        let mtm = MainThreadMarker::new().expect("main queue");
+        let hidden = BOSS_HIDDEN.load(Ordering::Acquire);
+        let anchor = if target == crate::tabs::OpenTarget::ActiveTabWindow { anchor_window() } else { None };
+        let app = NSApplication::sharedApplication(mtm);
+        if app.activationPolicy() != NSApplicationActivationPolicy::Regular {
+            app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
+        }
+        let tab = HostedTab {
+            handle: handle.clone(),
+            context: std::rc::Rc::new(UiContext {
+                group: RefCell::new(GroupWindows { hidden, requested: hidden, was_full: false }),
+                ..UiContext::default()
+            }),
+        };
+        TABS.with_borrow_mut(|tabs| tabs.push(tab));
+        let result = handle.with(|| make_window(state, &title, client, anchor, None, None, hidden, mtm));
+        if result.is_err() {
+            TABS.with_borrow_mut(|tabs| tabs.retain(|t| !Arc::ptr_eq(&t.handle.0, &handle.0)));
+        }
+        let _ = tx.send(result.map(|_| ()));
+        wake_ui();
+    }));
+    rx.recv()?
+}
+
+pub(crate) fn run_viewer_host(key: std::path::PathBuf) -> Result<()> {
+    let Some(mtm) = MainThreadMarker::new() else { bail!("viewer-host requires the main thread") };
+    let profile = profile_id(&key);
+    let viewer = ViewerSocket::open(profile)?;
+    let hidden = ViewerSocket::initial_minimized(profile)?;
+    BOSS_HIDDEN.store(hidden, Ordering::Release);
+    // Use explicit groups so the lobby's New Window request always wins over
+    // the system-wide automatic tab preference, including in full screen.
+    NSWindow::setAllowsAutomaticWindowTabbing(false, mtm);
+    launch_app(mtm, hidden)?;
+    let socket = SocketPump::start(Some(viewer), None);
+    crate::viewer_host_ipc::start(&key, || {
+        HOST_EXIT.store(true, Ordering::Release);
+        wake_ui();
+    })?;
+    pump(mtm, socket, None);
+    Ok(())
+}
+
+/// Runs the standalone viewer or a detached display.
 pub fn run_loop() {
     let Some(mtm) = MainThreadMarker::new() else { return };
-    let (viewer, sigterm, started_minimized) = UI.with_borrow_mut(|slot| {
+    let (viewer, sigterm, hidden) = with_ui_mut(|slot| {
         let ui = slot.as_mut().expect("run_loop after create");
         (ui.viewer.take(), ui.sigterm.take(), ui.started_minimized)
     });
     let socket = SocketPump::start(viewer, sigterm);
+    BOSS_HIDDEN.store(hidden, Ordering::Release);
     reload_hotkeys();
+    pump(mtm, socket, Some(GroupWindows { requested: hidden, hidden, was_full: false }));
+}
+
+fn pump(mtm: MainThreadMarker, socket: SocketPump, mut standalone: Option<GroupWindows>) {
+    let app = NSApplication::sharedApplication(mtm);
     let mut first = true;
-    let mut group = GroupWindows {
-        requested: started_minimized,
-        hidden: started_minimized,
-        was_full: false,
-    };
     loop {
-        autoreleasepool(|_| {
-            let app = NSApplication::sharedApplication(mtm);
+        let finished = autoreleasepool(|_| {
             if !std::mem::take(&mut first) {
                 let until = NSDate::distantFuture();
                 let mode = unsafe { NSDefaultRunLoopMode };
                 if let Some(ev) = app.nextEventMatchingMask_untilDate_inMode_dequeue(NSEventMask::Any, Some(&until), mode, true) {
+                    // AppKit swallows some Command-key releases before the responder chain.
                     if ev.r#type() == NSEventType::KeyUp && ev.modifierFlags().contains(NSEventModifierFlags::Command)
-                        && !CLOSED.load(Ordering::SeqCst)
-                        && let Some((win, view)) = UI.with_borrow(|slot| slot.as_ref().map(|ui| (ui.window.clone(), ui.view.clone())))
+                        && let Some(win) = app.keyWindow()
                         && (ev.windowNumber() == 0 || ev.windowNumber() == win.windowNumber())
+                        && let Some(view) = win.contentView().and_then(|v| v.downcast::<PictureView>().ok())
                         && view.has_keyboard_focus(&win)
                     {
                         view.keyUp(&ev);
@@ -4036,105 +4615,157 @@ pub fn run_loop() {
                     }
                 }
             }
-            // Disarm before draining flags; a concurrent producer then either
-            // belongs to this pass or posts another event for the next one.
+            // Disarm before draining flags so a concurrent producer can wake the next pass.
             WAKE_PENDING.swap(false, Ordering::AcqRel);
-            let q = crate::quality::current();
-            let mac = q.host_mac_state();
-            let generation = window::CURSORS.lock().unwrap().as_ref().map_or(0, |c| c.generation);
-            let work = UI.with_borrow_mut(|slot| {
-                let ui = slot.as_mut()?;
-                let changed = ui.menus_mac != mac;
-                ui.menus_mac = mac;
-                let cursor = CURSOR_DIRTY.swap(false, Ordering::AcqRel) || generation != ui.cursor_gen;
-                ui.cursor_gen = generation;
-                Some((ui.window.clone(), ui.view.clone(), ui.hud.clone(), ui.target.clone(), changed, cursor))
-            });
-            let Some((win, view, hud, target, menus_changed, cursor_changed)) = work else { return };
-            // All AppKit calls below may synchronously invoke delegates. No UI borrow
-            // may span them, including while disposing of an old retained object.
-            if CLOSED.load(Ordering::SeqCst) {
-                return;
-            }
-            if CLOSE_REQ.swap(false, Ordering::SeqCst) {
-                win.close();
-                return;
-            }
             let (reload, mut minimize) = socket.take();
-            if reload {
-                reload_hotkeys();
-            }
+            if reload { reload_hotkeys(); }
             if MINIMIZE_LOCAL.swap(false, Ordering::AcqRel) {
-                minimize = Some(!group.requested);
+                minimize = Some(!BOSS_HIDDEN.load(Ordering::Acquire));
             }
-            group.update(&win, &target, minimize);
-            if GAME_MOUSE_STOP_REQ.swap(false, Ordering::AcqRel) {
-                leave_game_mouse(false);
+            if let Some(hidden) = minimize { BOSS_HIDDEN.store(hidden, Ordering::Release); }
+            if let Some(group) = standalone.as_mut() {
+                poll_window(group, minimize);
+                if !window::is_closed() { return false; }
+                dispose_window();
+                return true;
             }
-            if GAME_MOUSE_DIRTY.swap(false, Ordering::AcqRel) {
-                while let Some(want) = window::game_mouse::take_remote_hint() {
-                    handle_game_mouse_hint(want);
-                }
-            }
-            if LOCK_KEYS_DIRTY.swap(false, Ordering::AcqRel) && win.isKeyWindow() && input_active() {
-                window::sync_lock_keys_mask(local_caps_lock());
-            }
-            maybe_prompt_no_display(&win, &target);
-            if let Some(cmd) = window::take_unlock_dialog_cmd() {
-                match cmd {
-                    window::UnlockDialogCmd::Open { error } if !group.requested => {
-                        open_unlock_sheet(&win, &target, error);
+            let exiting = HOST_EXIT.load(Ordering::Acquire);
+            let tabs = TABS.with_borrow(Clone::clone);
+            let had_windows = !tabs.is_empty();
+            for tab in tabs {
+                tab.handle.with(|| {
+                    if exiting { close(); }
+                    poll_window(&mut tab.context.group.borrow_mut(), minimize);
+                    if tab.handle.0.is_closed() {
+                        dispose_window();
+                        TABS.with_borrow_mut(|tabs| tabs.retain(|t| !Arc::ptr_eq(&t.handle.0, &tab.handle.0)));
                     }
-                    window::UnlockDialogCmd::Open { .. } => {}
-                    window::UnlockDialogCmd::Close => {
-                        if let Some(sheet) = target.ivars().unlock_sheet.take() {
-                            win.endSheet(&sheet);
-                        }
-                        window::set_unlock_dialog_active(false);
-                    }
-                }
+                });
             }
-            if !TRANSITION.load(Ordering::Acquire) && FULLSCREEN_REQ.swap(false, Ordering::SeqCst)
-                && !win.isMiniaturized() && !group.requested
-            {
-                win.toggleFullScreen(None);
+            let empty = TABS.with_borrow(|tabs| tabs.is_empty());
+            if had_windows && empty {
+                app.setWindowsMenu(None);
+                app.setMainMenu(None);
+                app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
             }
-            if CHROME_DIRTY.swap(false, Ordering::AcqRel) {
-                update_chrome(&win, &view, &hud, &target);
-            }
-            if menus_changed {
-                let menus = target.ivars().sessions.borrow().clone();
-                for menu in menus {
-                    menu.show(mac, window::input() && q.show_swap_ctrl_cmd());
-                }
-            }
-            if HOST_CURSOR_DIRTY.swap(false, Ordering::AcqRel) || cursor_changed {
-                view.update_host_cursor();
-            }
-            if cursor_changed {
-                let next = if win.isKeyWindow() && !TRANSITION.load(Ordering::Acquire) {
-                    build_cursor(&view).or_else(|| Some(NSCursor::arrowCursor()))
-                } else {
-                    None
-                };
-                let old = UI.with_borrow_mut(|slot| slot.as_mut().and_then(|ui| std::mem::replace(&mut ui.cursor, next)));
-                drop(old);
-                win.invalidateCursorRectsForView(&view);
-            }
+            exiting && empty
         });
-        if CLOSED.load(Ordering::SeqCst) {
-            break;
+        if finished { break; }
+    }
+}
+
+fn poll_window(group: &mut GroupWindows, minimize: Option<bool>) {
+    let instance = window::current_instance();
+    let Some((win, target)) = with_ui(|slot| slot.as_ref().map(|ui| (ui.window.clone(), ui.target.clone()))) else { return };
+    // All AppKit calls below may synchronously invoke delegates. No UI borrow
+    // may span them, including while disposing of an old retained object.
+    if instance.is_closed() {
+        return;
+    }
+    if instance.viewer.close_req.swap(false, Ordering::SeqCst) {
+        win.close();
+        return;
+    }
+    if instance.viewer.reveal.swap(false, Ordering::AcqRel) { reveal_window(&win); }
+    if let Some(tab) = &instance.tab {
+        let selected = selected_tab(&win);
+        let changed = instance.set_visible(selected);
+        if !selected {
+            if changed { clear_current_picture(); }
+            if instance.viewer.chrome_dirty.swap(false, Ordering::AcqRel) || changed {
+                update_display_tabs(&win, &target, true, crate::toolbar::info().tone);
+            }
+            if let Some(on) = minimize { group.requested = on; }
+            tab.release();
+            return;
+        }
+        if changed { refresh_chrome(); }
+        if win.isKeyWindow() { tab.activate(); }
+        // A tab can join a full-screen group after AppKit sent the transition.
+        let full = win.styleMask().contains(NSWindowStyleMask::FullScreen);
+        if !instance.viewer.transition.load(Ordering::Acquire)
+            && instance.viewer.fullscreen.swap(full, Ordering::AcqRel) != full
+        {
+            refresh_chrome();
         }
     }
+    let q = crate::quality::current();
+    let mac = q.host_mac_state();
+    let generation = instance.cursors.lock().unwrap().as_ref().map_or(0, |c| c.generation);
+    let work = with_ui_mut(|slot| {
+        let ui = slot.as_mut()?;
+        let changed = ui.menus_mac != mac;
+        ui.menus_mac = mac;
+        let cursor = instance.viewer.cursor_dirty.swap(false, Ordering::AcqRel) || generation != ui.cursor_gen;
+        ui.cursor_gen = generation;
+        Some((ui.view.clone(), ui.hud.clone(), changed, cursor))
+    });
+    let Some((view, hud, menus_changed, cursor_changed)) = work else { return };
+    group.update(&win, &target, minimize);
+    if instance.viewer.game_mouse_stop_req.swap(false, Ordering::AcqRel) {
+        leave_game_mouse(false);
+    }
+    if instance.viewer.game_mouse_dirty.swap(false, Ordering::AcqRel) {
+        while let Some(want) = window::game_mouse::take_remote_hint() {
+            handle_game_mouse_hint(want);
+        }
+    }
+    if instance.viewer.lock_keys_dirty.swap(false, Ordering::AcqRel) && win.isKeyWindow() && input_active() {
+        window::sync_lock_keys_mask(local_caps_lock());
+    }
+    maybe_prompt_no_display(&win, &target);
+    if let Some(cmd) = window::take_unlock_dialog_cmd() {
+        match cmd {
+            window::UnlockDialogCmd::Open { error } if !group.requested => {
+                open_unlock_sheet(&win, &target, error);
+            }
+            window::UnlockDialogCmd::Open { .. } => {}
+            window::UnlockDialogCmd::Close => {
+                if let Some(sheet) = target.ivars().unlock_sheet.take() {
+                    win.endSheet(&sheet);
+                }
+                window::set_unlock_dialog_active(false);
+            }
+        }
+    }
+    if !instance.viewer.transition.load(Ordering::Acquire) && instance.viewer.fullscreen_req.swap(false, Ordering::SeqCst)
+        && !win.isMiniaturized() && !group.requested
+    {
+        win.toggleFullScreen(None);
+    }
+    if instance.viewer.chrome_dirty.swap(false, Ordering::AcqRel) {
+        update_chrome(&win, &view, &hud, &target);
+    }
+    if menus_changed {
+        let menus = target.ivars().sessions.borrow().clone();
+        for menu in menus {
+            menu.show(mac, window::input() && q.show_swap_ctrl_cmd());
+        }
+    }
+    if instance.viewer.host_cursor_dirty.swap(false, Ordering::AcqRel) || cursor_changed {
+        view.update_host_cursor();
+    }
+    if cursor_changed {
+        let next = if win.isKeyWindow() && !instance.viewer.transition.load(Ordering::Acquire) {
+            build_cursor(&view).or_else(|| Some(NSCursor::arrowCursor()))
+        } else {
+            None
+        };
+        let old = with_ui_mut(|slot| slot.as_mut().and_then(|ui| std::mem::replace(&mut ui.cursor, next)));
+        drop(old);
+        win.invalidateCursorRectsForView(&view);
+    }
+}
+
+fn dispose_window() {
     leave_game_mouse(false);
     crate::audio::config::set_boss_muted(false);
-    drop(socket);
     // Invalidate the generation and abandon queued receipts before AppKit
     // releases its objects. A late dispatch block sees an empty generation.
-    let mut old = std::mem::replace(&mut *FRAMES.lock().unwrap(), FrameSlot::new(0));
-    COMMITTED_SIZE.set(None);
+    let mut old = std::mem::take(&mut *window::current_instance().viewer.frames.lock().unwrap());
+    ui_ctx().committed_size.set(None);
     drop(old.pending.take());
-    let released = UI.with_borrow_mut(Option::take);
+    let released = with_ui_mut(Option::take);
     drop(released);
     drop(old);
 }

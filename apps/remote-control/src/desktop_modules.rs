@@ -19,6 +19,7 @@ mod ctlbar;
 mod clipboard;
 mod clipfiles;
 mod clipsync;
+mod tabs;
 #[cfg(windows)]
 mod ccd;
 #[cfg_attr(target_os = "macos", path = "mac/cursor.rs")]
@@ -115,6 +116,9 @@ mod vdisplay_spec;
 mod video_rx;
 mod video_tx;
 mod view;
+#[cfg(unix)]
+#[path = "unix/viewer_host_ipc.rs"]
+pub(crate) mod viewer_host_ipc;
 #[allow(dead_code)] // Shared menu policy is consumed when the platform UIs are wired up.
 mod viewer_menu;
 #[cfg(windows)]

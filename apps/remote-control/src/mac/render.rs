@@ -134,7 +134,31 @@ pub fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, win: Handle) -> Result<
     let detached = crate::window::detached();
     let current_epoch = || if detached { super::local().picture_epoch.load(Ordering::Acquire) } else { 0 };
     let mut epoch = 0;
+    let instance = crate::window::current_instance();
+    let mut revision = 0;
     while !sh.quit.load(Ordering::Acquire) {
+        // A quick hide/show pair can occur between two render passes. Invalidate
+        // prediction history even then, since ingress discarded intervening frames.
+        let next = instance.visibility_revision.load(Ordering::Acquire);
+        if next != revision {
+            revision = next;
+            frames.clear_for_tab_switch();
+            dec = crate::macdecode::Decoder::default();
+            decode_throttle = DecodeThrottle::default();
+            decode_fails = 0;
+            minimized_since = None;
+            minimize_throttled = false;
+            last_shown = None;
+            *sh.last_picture.lock().unwrap() = None;
+            if frames.tab_visible() {
+                last_key_req = None;
+                maybe_request_key(sh, &mut last_key_req, Instant::now());
+            }
+        }
+        if !frames.tab_visible() {
+            if !frames.take_wait_into(base_wait, &mut batch) { break; }
+            continue;
+        }
         let now_epoch = current_epoch();
         if epoch != now_epoch {
             epoch = now_epoch;
@@ -179,6 +203,7 @@ pub fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, win: Handle) -> Result<
         autoreleasepool(|_| {
             let mut newest: Option<(Picture, Delivered, (u32, u32))> = None;
             for f in batch.drain(..) {
+                if !frames.tab_visible() || revision != instance.visibility_revision.load(Ordering::Acquire) { break; }
                 if f.header.hevc && (*sh.caps.borrow() & CAN_HEVC == 0 || (f.header.yuv444 && reject_444)) {
                     if f.header.key {
                         super::send_rx_event(sh, rc_viewer::video_rx::RxEvent::RestartEpoch(Some(f.epoch)));
@@ -237,7 +262,8 @@ pub fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, win: Handle) -> Result<
                     }
                 }
             }
-            if current_epoch() == epoch
+            if current_epoch() == epoch && frames.tab_visible()
+                && revision == instance.visibility_revision.load(Ordering::Acquire)
                 && let Some((pic, f, size)) = newest
                 && let Some(displaced) = win.show(pic, epoch)
             {

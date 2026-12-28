@@ -1,7 +1,7 @@
 use std::{
     sync::{
-        Mutex, OnceLock,
-        atomic::{AtomicBool, AtomicIsize, Ordering},
+        Arc, Mutex, OnceLock, Weak,
+        atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -9,11 +9,19 @@ use std::{
 use anyhow::Result;
 use windows::{
     Win32::{
-        Foundation::{CloseHandle, HANDLE, HWND, LPARAM, POINT, RECT, WPARAM},
-        Graphics::Gdi::ScreenToClient,
+        Foundation::{CloseHandle, DUPLICATE_HANDLE_OPTIONS, DuplicateHandle, HANDLE, HWND, LPARAM, POINT, RECT, WPARAM},
+        Graphics::{
+            Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute},
+            Gdi::ScreenToClient,
+        },
+        System::DataExchange::COPYDATASTRUCT,
         System::JobObjects::{
             AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
             JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation, SetInformationJobObject,
+        },
+        System::Threading::{
+            CloseThreadpoolWait, CreateThreadpoolWait, GetCurrentProcess, PROCESS_SYNCHRONIZE,
+            PTP_CALLBACK_INSTANCE, PTP_WAIT, SetThreadpoolWait,
         },
         UI::WindowsAndMessaging::*,
     },
@@ -31,7 +39,8 @@ use super::{
 struct Detached {
     display: String,
     child: std::process::Child,
-    _state_pipe: crate::popout_link::Pipe,
+    state_pipe: crate::popout_link::Pipe,
+    dock_token: u64,
     since: Instant,
     /// Its window has been seen: no need to look again, or to expire it.
     shown: bool,
@@ -73,6 +82,10 @@ pub(super) struct DetachedManager {
     job: OnceLock<isize>,
     /// The window that opened this one, or 0; see `hand_off`.
     parent: AtomicIsize,
+    /// Only this live child proposal may close the detached viewer.
+    dock_ticket: AtomicUsize,
+    /// Explicit per-session group token passed to popped-out children (`--session-group`).
+    group_override: AtomicIsize,
 }
 
 impl DetachedManager {
@@ -84,7 +97,24 @@ impl DetachedManager {
             failed: Mutex::new(Vec::new()),
             job: OnceLock::new(),
             parent: AtomicIsize::new(0),
+            group_override: AtomicIsize::new(0),
+            dock_ticket: AtomicUsize::new(0),
         }
+    }
+
+    fn arm_dock(&self) -> usize {
+        static NEXT: AtomicUsize = AtomicUsize::new(1);
+        let ticket = NEXT.fetch_add(1, Ordering::Relaxed);
+        self.dock_ticket.store(ticket, Ordering::Release);
+        ticket
+    }
+
+    pub(super) fn take_dock_close(&self, ticket: usize) -> bool {
+        ticket != 0 && self.dock_ticket.compare_exchange(ticket, 0, Ordering::AcqRel, Ordering::Relaxed).is_ok()
+    }
+
+    pub(super) fn is_pinned(&self) -> bool {
+        self.pinned.lock().unwrap_or_else(|e| e.into_inner()).is_some()
     }
 }
 
@@ -102,8 +132,34 @@ fn is_session_window(w: HWND) -> bool {
 
 fn session_group_root() -> isize {
     let win = crate::window::current_instance();
+    let explicit = win.detached.group_override.load(Ordering::Relaxed);
+    if explicit != 0 {
+        return explicit;
+    }
     let parent = parent_hwnd();
-    if parent != 0 { parent } else { win.window.load(Ordering::Relaxed) }
+    if parent != 0 {
+        return parent;
+    }
+    let sid = win.session_id.load(Ordering::Relaxed);
+    if sid != 0 {
+        // Unique per-session group token so two tabs sharing one TabWindow HWND
+        // never conflate their popped-out secondary display windows.
+        return (((std::process::id() as u64) << 32) ^ sid ^ 0x5243_5441_4200_0000) as isize;
+    }
+    win.window.load(Ordering::Relaxed)
+}
+
+pub fn session_group_token() -> isize {
+    session_group_root()
+}
+
+pub fn set_session_group_token(token: isize) {
+    let win = crate::window::current_instance();
+    win.detached.group_override.store(token, Ordering::Relaxed);
+}
+
+pub(super) fn sync_session_group_prop(hwnd: HWND) {
+    set_session_group(hwnd, session_group_root());
 }
 
 fn window_session_group(w: HWND) -> isize {
@@ -153,6 +209,12 @@ pub(super) fn init_window_props(hwnd: HWND) {
     let pin = win.detached.pinned.lock().unwrap_or_else(|e| e.into_inner());
     set_display_prop(hwnd, None, pin.as_deref());
     set_session_group(hwnd, session_group_root());
+    if pin.is_some() {
+        let hwnd = hwnd.0 as isize;
+        crate::popout_link::set_dock_close_handler(move |ticket| unsafe {
+            let _ = PostMessageW(Some(HWND(hwnd as _)), super::WM_APP_DOCK_CLOSE, WPARAM(ticket as usize), LPARAM(0));
+        });
+    }
 }
 
 pub(super) fn clear_window_props(hwnd: HWND) {
@@ -173,6 +235,7 @@ pub fn set_detached(display: &str) {
     if h != 0 {
         set_display_prop(HWND(h as _), pin.as_deref(), Some(display));
     }
+    win.detached.dock_ticket.store(0, Ordering::Release);
     *pin = Some(display.to_owned());
 }
 
@@ -180,6 +243,9 @@ pub fn detached() -> bool {
     let win = crate::window::current_instance();
     win.detached.pinned.lock().unwrap_or_else(|e| e.into_inner()).is_some()
 }
+
+/// A standalone CLI viewer may start on a display without an owning parent.
+pub(crate) fn owned_display_window() -> bool { parent_hwnd() != 0 && detached() }
 
 /// The window that opened this one, or 0 for a window opened on its own.
 pub fn set_parent(parent: isize) {
@@ -199,11 +265,61 @@ pub fn pinned_display() -> Option<String> {
     win.detached.pinned.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
+fn refresh_parent_ui() {
+    crate::toolbar::refresh();
+    let owner = this_window();
+    if owner != 0 {
+        unsafe { let _ = PostMessageW(Some(HWND(owner as _)), super::WM_APP_REFRESH_TITLE, WPARAM(0), LPARAM(0)); }
+    }
+}
+
+fn watch_child(win: &Arc<super::WindowInstance>, child: &std::process::Child) -> windows::core::Result<()> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    type Exit = (Weak<super::WindowInstance>, OwnedHandle);
+
+    unsafe extern "system" fn exited(_: PTP_CALLBACK_INSTANCE, ctx: *mut std::ffi::c_void, wait: PTP_WAIT, _: u32) {
+        // One-shot: after the signal the pool releases the wait when this callback returns.
+        let (owner, handle) = *unsafe { Box::from_raw(ctx.cast::<Exit>()) };
+        unsafe { CloseThreadpoolWait(wait); }
+        drop(handle);
+        if let Some(win) = owner.upgrade() {
+            super::ViewerWindowHandle(win).with(|| {
+                let _ = live_children();
+                refresh_parent_ui();
+            });
+        }
+    }
+
+    unsafe {
+        let this = GetCurrentProcess();
+        let mut dup = HANDLE::default();
+        DuplicateHandle(this, HANDLE(child.as_raw_handle()), this, &mut dup, PROCESS_SYNCHRONIZE.0,
+            false, DUPLICATE_HANDLE_OPTIONS(0))?;
+        let ctx = Box::into_raw(Box::new((Arc::downgrade(win), OwnedHandle::from_raw_handle(dup.0))));
+        let wait = CreateThreadpoolWait(Some(exited), Some(ctx.cast()), None)
+            .inspect_err(|_| drop(Box::from_raw(ctx)))?; // only an armed wait owns the context
+        SetThreadpoolWait(wait, Some(dup), None);
+    }
+    Ok(())
+}
+
 /// Keeps `child` (a viewer for another display) with this process.
-pub fn track_detached(display: String, mut child: std::process::Child, pipe: crate::popout_link::Pipe) {
+#[cfg(test)]
+pub fn track_detached(display: String, child: std::process::Child, pipe: crate::popout_link::Pipe) {
+    track_detached_with_token(display, child, pipe, 0);
+}
+
+pub(crate) fn track_detached_with_token(
+    display: String, mut child: std::process::Child, pipe: crate::popout_link::Pipe, dock_token: u64,
+) {
     let win = crate::window::current_instance();
     if is_closed() {
         let _ = child.kill();
+        return;
+    }
+    if let Ok(Some(status)) = child.try_wait() {
+        if !status.success() { failed(&display); }
+        refresh_parent_ui();
         return;
     }
     use std::os::windows::io::AsRawHandle;
@@ -219,13 +335,140 @@ pub fn track_detached(display: String, mut child: std::process::Child, pipe: cra
             log!("window for {display}: not ended with this one: {e}");
         }
     }
-    let since = Instant::now();
-    win.detached
-        .children
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push(Detached { display, child, _state_pipe: pipe, since, shown: false });
-    win.detached.has_children.store(true, Ordering::Release);
+    let mut children = win.detached.children.lock().unwrap_or_else(|e| e.into_inner());
+    // Hold the registry lock through arming and insertion: even immediate exit
+    // must see its entry before the callback reaps it.
+    match watch_child(&win, &child) {
+        Ok(()) => {
+            children.push(Detached { display, child, state_pipe: pipe, dock_token, since: Instant::now(), shown: false });
+            win.detached.has_children.store(true, Ordering::Release);
+        }
+        Err(e) => {
+            log!("window for {display}: cannot watch its exit: {e}");
+            let _ = child.kill();
+            failed(&display);
+        }
+    }
+    drop(children);
+    refresh_parent_ui();
+}
+
+const DOCK_COPYDATA: usize = 0x5243444b; // "RCDK"
+const MAX_DOCK_BYTES: usize = 4096;
+
+fn window_pid(hwnd: HWND) -> u32 {
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)); }
+    pid
+}
+
+/// A native move can cover the drop point. Ignore only its own source window,
+/// stopping at the first visible window, including unrelated apps or dialogs.
+pub(super) fn first_window_below(mut top: HWND, pt: POINT) -> Option<HWND> {
+    loop {
+        top = unsafe { GetWindow(top, GW_HWNDNEXT) }.ok()?;
+        let mut bounds = RECT::default();
+        if unsafe { IsWindowVisible(top).as_bool() && !IsIconic(top).as_bool()
+            && GetWindowRect(top, &mut bounds).is_ok() } && crate::gdi::inside(&bounds, pt.x, pt.y)
+        {
+            let ex = unsafe { GetWindowLongW(top, GWL_EXSTYLE) } as u32;
+            if (ex & WS_EX_TRANSPARENT.0) != 0 {
+                continue;
+            }
+            let mut cloaked: u32 = 0;
+            let ok = unsafe {
+                DwmGetWindowAttribute(
+                    top,
+                    DWMWA_CLOAKED,
+                    &mut cloaked as *mut u32 as *mut _,
+                    std::mem::size_of::<u32>() as u32,
+                )
+            };
+            if ok.is_ok() && cloaked != 0 {
+                continue;
+            }
+            return Some(top);
+        }
+    }
+}
+
+fn drop_window(source: HWND, pt: POINT) -> Option<HWND> {
+    let top = top_window_at(pt.x, pt.y)?;
+    if top == source { first_window_below(top, pt) } else { Some(top) }
+}
+
+/// Actual movement supersedes the last drop even if the next drop is outside the parent.
+pub(crate) fn cancel_child_dock() {
+    super::current_instance().detached.dock_ticket.store(0, Ordering::Release);
+}
+
+pub(crate) fn propose_display_dock(source: HWND, pt: POINT) {
+    let Some(display) = pinned_display() else { return };
+    let Some(parent_pid) = std::env::var("RC_DOCK_PARENT_PID").ok().and_then(|s| s.parse::<u32>().ok()) else { return };
+    let Some(token) = std::env::var("RC_DOCK_TOKEN").ok().and_then(|s| s.parse::<u64>().ok()) else { return };
+    let Some(target) = drop_window(source, pt) else { return };
+    if token == 0 || window_pid(target) != parent_pid || !is_session_window(target) { return; }
+    let msg = crate::popout_link::ChildMsg::TryDock { display, x: pt.x.into(), y: pt.y.into() };
+    let ticket = super::current_instance().detached.arm_dock();
+    let Ok(bytes) = serde_json::to_vec(&(token, ticket, msg)) else { return };
+    if bytes.len() > MAX_DOCK_BYTES { return; }
+    let packet = COPYDATASTRUCT { dwData: DOCK_COPYDATA, cbData: bytes.len() as u32, lpData: bytes.as_ptr() as _ };
+    unsafe {
+        SendMessageTimeoutW(target, WM_COPYDATA, WPARAM(source.0 as _), LPARAM(&packet as *const _ as _),
+            SMTO_ABORTIFHUNG, 300, None);
+    }
+}
+
+pub(super) struct DockChild {
+    hwnd: isize,
+    owner: isize,
+    pid: u32,
+    token: u64,
+    ticket: usize,
+    pub(super) display: String,
+    pub(super) since: Instant,
+}
+
+impl DockChild {
+    pub(super) fn matches(&self) -> bool { self.with_child(|_| true) }
+
+    pub(super) fn close(&self) {
+        // Leave the child and its authorization pipe attached until normal exit.
+        self.with_child(|d| d.state_pipe.request_dock_close(self.ticket as u64));
+    }
+
+    fn with_child(&self, action: impl FnOnce(&Detached) -> bool) -> bool {
+        let win = super::current_instance();
+        let hwnd = HWND(self.hwnd as _);
+        let Some(key) = display_prop(&self.display) else { return false };
+        self.owner == this_window() && !is_closed() && !*win.closing.borrow()
+            && self.token != 0 && self.pid != 0 && window_pid(hwnd) == self.pid && is_same_session_group(hwnd)
+            && !unsafe { GetPropW(hwnd, &key) }.is_invalid()
+            && win.detached.children.lock().unwrap_or_else(|e| e.into_inner()).iter_mut()
+                .find(|d| d.child.id() == self.pid && d.dock_token == self.token)
+                .is_some_and(|d| matches!(d.child.try_wait(), Ok(None)) && action(d))
+    }
+}
+
+/// Windows marshals WM_COPYDATA for the lifetime of this synchronous message.
+pub(super) unsafe fn receive_dock(hwnd: HWND, wp: WPARAM, lp: LPARAM) -> bool {
+    let Some(packet) = (unsafe { (lp.0 as *const COPYDATASTRUCT).as_ref() }) else { return false };
+    if packet.dwData != DOCK_COPYDATA || packet.lpData.is_null() || !(1..=MAX_DOCK_BYTES).contains(&(packet.cbData as usize)) {
+        return false;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(packet.lpData as *const u8, packet.cbData as usize) };
+    use crate::popout_link::ChildMsg;
+    let Ok((token, ticket, ChildMsg::TryDock { display, x, y })) = serde_json::from_slice::<(u64, usize, ChildMsg)>(bytes) else { return false };
+    let source = HWND(wp.0 as _);
+    let pt = POINT { x: x as i32, y: y as i32 };
+    if f64::from(pt.x) != x || f64::from(pt.y) != y { return false; }
+    let child = DockChild { hwnd: wp.0 as _, owner: hwnd.0 as _, pid: window_pid(source), token, ticket, display, since: Instant::now() };
+    // Finish reading the sender's data before tab selection or foreground changes can reenter either UI.
+    unsafe { let _ = ReplyMessage(windows::Win32::Foundation::LRESULT(1)); }
+    if drop_window(source, pt) == Some(hwnd) {
+        super::tab_host::dock_at(hwnd, pt, child);
+    }
+    true
 }
 
 /// A native, nonmodal waiting window on the existing pop-out worker. The main
@@ -291,6 +534,7 @@ pub fn cancel_starting_child(pid: u32) {
         let mut d = windows.swap_remove(i);
         win.detached.has_children.store(!windows.is_empty(), Ordering::Release);
         drop(windows);
+        refresh_parent_ui();
         if !matches!(d.child.try_wait(), Ok(None)) {
             return;
         }
@@ -316,6 +560,7 @@ pub fn close_all_detached(timeout: Duration) {
     if children.is_empty() {
         return;
     }
+    refresh_parent_ui();
     let mut closing = Vec::new();
     for mut d in children {
         if !matches!(d.child.try_wait(), Ok(None)) {
@@ -458,6 +703,13 @@ fn live_children() -> Vec<(String, u32, Instant)> {
     });
     win.detached.has_children.store(!g.is_empty(), Ordering::Release);
     g.iter().map(|d| (d.display.clone(), d.child.id(), d.since)).collect()
+}
+
+pub(crate) fn detached_display_ids() -> Vec<String> {
+    let mut ids: Vec<_> = live_children().into_iter().map(|(display, _, _)| display).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
 }
 
 /// Fast PID membership check for the `WM_MOUSEMOVE` hot path: skips mutex/syscalls
@@ -731,6 +983,174 @@ mod tests {
         let ids = failed_ids();
         assert!(ids.contains(&just.to_string()), "{ids:?}");
         assert!(!ids.contains(&stale.to_string()), "{ids:?}");
+    }
+
+    #[test]
+    fn process_exit_reaps_without_ui_polling_and_preserves_failure_status() {
+        use std::{process::{Command, Stdio}, sync::{Arc, atomic::Ordering}};
+        use crate::{popout_link::ParentHub, window::{ViewerWindowHandle, WindowInstance}};
+
+        let win = Arc::new(WindowInstance::empty());
+        ViewerWindowHandle(win.clone()).with(|| {
+            let hub = ParentHub::default();
+            let launch = |cmd: &str| {
+                let mut child = Command::new("cmd.exe").args(["/d", "/c", cmd])
+                    .stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap();
+                let pipe = hub.writer(child.stdin.take().unwrap()).unwrap();
+                (child, pipe)
+            };
+            let (mut exited, pipe) = launch("exit /b 3");
+            assert_eq!(exited.wait().unwrap().code(), Some(3));
+            super::track_detached("early".into(), exited, pipe);
+            assert!(!win.detached.has_children.load(Ordering::Acquire));
+            assert_eq!(failed_ids(), ["early"]);
+
+            // sort blocks on our pipe until EOF, so registration cannot race this part of the test.
+            let (child, pipe) = launch("sort >nul & exit /b 7");
+            super::track_detached("later".into(), child, pipe);
+            assert_eq!(super::detached_display_ids(), ["later"]);
+            hub.close();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            // Observe the mirror, never a method that polls or prunes the children.
+            while win.detached.has_children.load(Ordering::Acquire) {
+                assert!(Instant::now() < deadline, "exit callback never ran");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(win.detached.children.lock().unwrap().is_empty());
+            assert_eq!(failed_ids(), ["early", "later"]);
+        });
+    }
+
+    // No live host, input injection or visible windows. The child runs the actual
+    // popout reader and message loop; the parent owns a real Child, HWND and Pipe.
+    #[test]
+    fn dock_closes_live_child_only_after_its_own_host_confirmation() {
+        use std::{io::{BufRead, BufReader}, process::{Command, Stdio}};
+        use crate::{audio::config::AudioSession, proto::MonitorDesc, quality::QualitySession, view::CtrlTx, window};
+        use windows::Win32::{Foundation::{HWND, LPARAM, RECT, WPARAM}, UI::WindowsAndMessaging::{IsWindow, SendMessageW, WM_MOVING}};
+        const NAME: &str = "window::detached::tests::dock_closes_live_child_only_after_its_own_host_confirmation";
+        const GROUP: &str = "RC_DOCK_TEST_GROUP";
+        let dir = std::env::temp_dir().join(format!("rc-dock-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir(&dir).unwrap();
+        let quality = QualitySession::at(dir.join("q"), "dock-fixture", None, None);
+        let audio = AudioSession::at(dir.join("a"), "dock-fixture");
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let state = window::WindowState::new(CtrlTx::new(tx, Instant::now()), (180, 100), false, false);
+        if let Ok(group) = std::env::var(GROUP) {
+            window::set_session_group_token(group.parse().unwrap());
+            window::set_detached("live");
+            let instance = window::current_instance();
+            instance.bind_sessions(quality, audio).unwrap();
+            window::open_on_ui(state, "dock child", (180, 100), false).unwrap();
+            let list = ["live", "other"].map(|id| MonitorDesc { id: id.into(), ..Default::default() });
+            window::set_monitors(0, &list);
+            // The independent CLI display viewer may choose; a child owned by a parent may not.
+            window::select_monitor_index(1);
+            assert!(std::iter::from_fn(|| rx.try_recv().ok()).any(|s| matches!(s.msg, crate::proto::Msg::SelectMonitor { index: 1 })));
+            window::set_monitors(1, &list);
+            window::select_monitor_index(0);
+            window::set_monitors(0, &list);
+            while rx.try_recv().is_ok() {}
+            window::set_parent(std::env::var("RC_DOCK_TEST_PARENT").unwrap().parse().unwrap());
+            window::select_monitor_index(1);
+            assert!(!std::iter::from_fn(|| rx.try_recv().ok()).any(|s| matches!(s.msg, crate::proto::Msg::SelectMonitor { .. })));
+            assert_eq!(window::pinned_display().as_deref(), Some("live"));
+            let hwnd = HWND(window::this_window() as _);
+            let stale = instance.detached.arm_dock();
+            // A second native move to a non-target sends no proposal. Even an already queued
+            // confirmation of the first drop must not close this viewer on UI dispatch.
+            let mut bounds = RECT::default();
+            unsafe {
+                SendMessageW(hwnd, WM_MOVING, None, Some(LPARAM(&mut bounds as *mut _ as _)));
+                SendMessageW(hwnd, window::WM_APP_DOCK_CLOSE, Some(WPARAM(stale)), None);
+                assert!(IsWindow(Some(hwnd)).as_bool());
+            }
+            let ticket = instance.detached.arm_dock();
+            assert_ne!(ticket, stale);
+            crate::popout_link::start_reader().unwrap();
+            println!("DOCK_TEST_WINDOW={} {ticket}", window::this_window());
+            std::thread::spawn(|| { std::thread::sleep(Duration::from_secs(15)); window::close(); });
+            window::run_loop();
+            std::fs::remove_dir_all(dir).unwrap();
+            return;
+        }
+
+        let _lock = window::test_ui_host_lock();
+        let parent = window::launch_instance(state, quality, audio, "dock owner", (180, 100), false).unwrap();
+        let mut child = Command::new(std::env::current_exe().unwrap()).args(["--exact", NAME, "--nocapture"])
+            .env(GROUP, parent.with(window::session_group_token).to_string())
+            .env("RC_DOCK_TEST_PARENT", parent.with(window::this_window).to_string())
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        let pid = child.id();
+        let hub = crate::popout_link::ParentHub::default();
+        let pipe = hub.writer(child.stdin.take().unwrap()).unwrap();
+        let out = BufReader::new(child.stdout.take().unwrap());
+        let mut lines = out.lines().map(Result::unwrap);
+        let (hwnd, ticket): (isize, usize) = lines.find_map(|s| {
+            let (h, t) = s.split_once("DOCK_TEST_WINDOW=")?.1.split_once(' ')?;
+            Some((h.parse().unwrap(), t.parse().unwrap()))
+        }).unwrap();
+        parent.with(|| {
+            window::track_detached_with_token("launch-id".into(), child, pipe, 7);
+            let candidate = |token, id: &str| super::DockChild {
+                hwnd, owner: window::this_window(), pid, token, ticket, display: id.into(), since: Instant::now(),
+            };
+            let list: Vec<_> = ["main", "live", "other"].iter().map(|id| MonitorDesc {
+                id: (*id).into(), ..Default::default()
+            }).collect();
+            let selected = |rx: &mut tokio::sync::mpsc::UnboundedReceiver<crate::view::StampedMsg>| {
+                std::iter::from_fn(|| rx.try_recv().ok()).filter_map(|s| match s.msg {
+                    crate::proto::Msg::SelectMonitor { index } => Some(index),
+                    crate::proto::Msg::VirtualDisplayClose { .. } => panic!("dock deleted a display"),
+                    _ => None,
+                }).collect::<Vec<_>>()
+            };
+            let pair = ["main", "launch-id"].map(|id| MonitorDesc { id: id.into(), ..Default::default() });
+            window::set_monitors(0, &pair);
+            assert!(window::displays::tab_monitor_labels().is_empty());
+            assert!(!window::displays::tab_screen_available(0, "main"));
+            assert!(!window::displays::tab_screen_available(1, "launch-id"));
+            window::set_monitors(0, &list);
+            assert!(!candidate(7, "launch-id").matches());
+            window::displays::dock_display(candidate(8, "live"));
+            assert!(selected(&mut rx).is_empty());
+            window::displays::dock_display(candidate(7, "live"));
+            assert_eq!(selected(&mut rx), [1]);
+            window::invalidate_dock_roster(); // a switch begun on the old connection is cancelled
+            window::set_monitors(1, &list);
+            window::invalidate_dock_roster(); // cached B is not confirmation on the new connection
+            assert_eq!(window::monitors_list().0, 1); // no UI flicker
+            assert!(!window::displays::can_dock_display("live"));
+            window::displays::dock_display(candidate(7, "live"));
+            assert!(selected(&mut rx).is_empty());
+            window::set_monitors(0, &list);
+            assert!(window::displays::can_dock_display("live"));
+            window::displays::dock_display(candidate(7, "live"));
+            assert_eq!(selected(&mut rx), [1]);
+            window::set_monitors(0, &list); // rejected: a later unsolicited select must not close it
+            window::set_monitors(1, &list);
+            window::set_monitors(0, &list);
+            window::displays::dock_display(candidate(7, "live"));
+            window::select_monitor_index(2);
+            assert_eq!(selected(&mut rx), [1, 2]);
+            window::set_monitors(1, &list);
+            window::set_monitors(2, &list);
+            assert!(candidate(7, "live").matches());
+            window::displays::dock_display(candidate(7, "live"));
+            assert_eq!(selected(&mut rx), [1]);
+            assert!(unsafe { IsWindow(Some(HWND(hwnd as _))) }.as_bool());
+            window::set_monitors(1, &list);
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while unsafe { IsWindow(Some(HWND(hwnd as _))) }.as_bool() {
+                assert!(Instant::now() < deadline, "confirmed dock did not close the child");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(!window::is_closed());
+        });
+        parent.close();
+        parent.wait_closed();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

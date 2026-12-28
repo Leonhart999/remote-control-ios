@@ -4,19 +4,23 @@ use crate::{
     keys::MonitorKey,
     proto::{MonitorDesc, Msg, VDISP_KIND_AUTO, VdisplaySpec},
     quality,
-    viewer_menu::{HostOs, VdispSectionAction, vdisp_action},
+    viewer_menu::{HostOs, VdispSectionAction, cycle_available_monitor, is_display_detached, vdisp_action},
     window,
 };
 
 /// Hotkeys and scripts may switch displays even during a view-only session.
 pub fn pick_monitor(key: MonitorKey) {
-    let (current, count) = window::monitors();
-    let index = match key {
-        MonitorKey::Pick(i) => i as usize,
-        MonitorKey::Prev => crate::monitors::cycle(current, count, -1),
-        MonitorKey::Next => crate::monitors::cycle(current, count, 1),
+    if window::detached() { return; }
+    let (current, displays) = window::monitors_list();
+    let detached = super::detached_displays();
+    let Some(index) = (match key {
+        MonitorKey::Pick(i) => displays.get(i as usize).filter(|m| !is_display_detached(&detached, m)).map(|_| i as usize),
+        MonitorKey::Prev => cycle_available_monitor(&displays, current, -1, &detached),
+        MonitorKey::Next => cycle_available_monitor(&displays, current, 1, &detached),
+    }) else {
+        return;
     };
-    crate::log!("asking for display {} of {count} ({key:?})", index + 1);
+    crate::log!("asking for display {} of {} ({key:?})", index + 1, displays.len());
     window::select_monitor_index(index);
 }
 

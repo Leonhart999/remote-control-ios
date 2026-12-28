@@ -42,7 +42,7 @@ pub(super) enum CascadeAction {
     SetAudioEnabled(bool),
     SetAudioLossless(bool),
     SetAudioChannels(u8),
-    SelectMonitor(usize),
+    SelectMonitor(usize, String),
     DetachMonitor(String, String, bool),
     CloseVirtual(String),
     CreateVdisplay { width: u16, height: u16, hz: u16, follow: bool },
@@ -874,9 +874,10 @@ fn build_display_menu(closing_vdisp: &std::collections::HashSet<String>) -> Vec<
         items.push(CascadeItem::note(tr("暂无显示器", "No Displays Available")));
     } else {
         items.push(CascadeItem::Section(tr("显示器", "Displays").into()));
-        let popouts = !detached && list.len() > 1 && crate::view::can_detach_display();
-        let wayland = window::is_wayland();
-        let (opening, failed) = if popouts {
+        let detached_ids = crate::view::detached_displays();
+        let remaining = viewer_menu::remaining_display_count(&list, &detached_ids);
+        let popouts = !detached && remaining > 1 && crate::view::can_detach_display();
+        let (opening, failed) = if !detached {
             let mut op = window::opening_ids();
             op.extend(crate::view::pending_popouts());
             (op, window::failed_ids())
@@ -888,37 +889,37 @@ fn build_display_menu(closing_vdisp: &std::collections::HashSet<String>) -> Vec<
         let pending_privacy = window::pending_privacy();
         let private = (privacy_screen && privacy_physical) || pending_privacy == Some(true);
 
-        for (i, m) in list.iter().enumerate() {
-            let active = i == cur;
-            let title = viewer_menu::monitor_label(&list, i);
+        let bar = window::monitor_bar(&list, cur, detached);
+        for (i, (m, chip)) in list.iter().zip(bar.chips).enumerate() {
+            let active = chip.active;
+            let title = chip.label;
             let mut spec = format!("{}×{} · {} Hz", m.width, m.height, m.hz);
             if m.dpi_percent > 0 {
                 spec.push_str(&format!(" · {}%", m.dpi_percent));
             }
-            let switch_disabled = host != HostOs::Mac && privacy_screen && privacy_physical && !active;
-            let is_opening = popouts && opening.contains(&m.id);
-            let did_fail = popouts && !is_opening && failed.contains(&m.id);
+            let is_opening = opening.contains(&m.id);
+            let separate = viewer_menu::is_display_detached(&detached_ids, m) || is_opening;
+            if separate {
+                spec.push_str(" · ");
+                spec.push_str(if is_opening { tr("正在打开…", "Opening…") } else { tr("已在独立窗口打开", "In separate window") });
+            }
+            let did_fail = !separate && failed.contains(&m.id);
             let can_popout = popouts && pending_privacy != Some(false) && !m.id.is_empty()
-                && !is_opening && !did_fail && (!private || crate::view::private_target(m, active));
-            let already_open_wayland = can_popout && wayland && window::tracked_child(&m.id).is_some();
+                && !separate && !did_fail && (!private || crate::view::private_target(m, active));
 
-            let detach_pill = if already_open_wayland {
-                Some(TrailingPill::Text { label: tr("已打开", "Opened"), action: None })
-            } else if can_popout {
+            let detach_pill = if can_popout {
                 Some(TrailingPill::Icon {
                     icon: ActionIcon::Popout,
                     tooltip: tr("在新窗口中打开此屏幕", "Open this display in a new window"),
                     action: CascadeAction::DetachMonitor(m.id.clone(), title.clone(), private),
                 })
-            } else if is_opening {
-                Some(TrailingPill::Text { label: tr("正在打开…", "Opening…"), action: None })
             } else if did_fail {
                 Some(TrailingPill::Text { label: tr("没能打开", "Could not open"), action: None })
             } else {
                 None
             };
 
-            let close_pill = (!detached && m.is_virtual && m.kind != VDISP_KIND_PERSISTENT && input && !m.id.is_empty()).then(|| {
+            let close_pill = (!detached && !separate && m.is_virtual && m.kind != VDISP_KIND_PERSISTENT && input && !m.id.is_empty()).then(|| {
                 let closing = !m.protected && closing_vdisp.contains(&m.id);
                 let label = if m.protected { tr("保护中", "Protected") } else if closing { tr("关闭中", "Closing") } else { tr("关闭", "Close") };
                 TrailingPill::Text {
@@ -932,10 +933,10 @@ fn build_display_menu(closing_vdisp: &std::collections::HashSet<String>) -> Vec<
                 label: title,
                 subtitle: spec,
                 checked: active,
-                disabled: switch_disabled,
+                disabled: detached || separate || chip.locked_by_privacy,
                 close_pill,
                 detach_pill,
-                action: CascadeAction::SelectMonitor(i),
+                action: CascadeAction::SelectMonitor(i, chip.display_id),
             });
         }
     }
@@ -1288,8 +1289,8 @@ pub(super) fn execute_action(
         CascadeAction::SetAudioEnabled(on) => audio::choose(|c| c.enabled = on),
         CascadeAction::SetAudioLossless(on) => audio::choose(|c| c.lossless = on),
         CascadeAction::SetAudioChannels(ch) => audio::choose(|c| c.channels = ch),
-        CascadeAction::SelectMonitor(i) => {
-            window::select_monitor_index(i);
+        CascadeAction::SelectMonitor(index, id) => {
+            window::select_monitor(index, &id);
             tb.set_popup(None);
         }
         CascadeAction::DetachMonitor(id, name, private) => {
@@ -1381,7 +1382,7 @@ pub(super) fn execute_action(
         }
         CascadeAction::Disconnect => {
             tb.set_popup(None);
-            out.close_window = true;
+            window::disconnect();
         }
     }
 }

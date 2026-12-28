@@ -9,7 +9,7 @@ use super::{mac_host, *};
 use crate::{
     gdi::{Canvas, rect, rgb},
     i18n::tr,
-    proto::{MonitorDesc, VDRIVER_FAILED, VDRIVER_INSTALLED, VDRIVER_INSTALLING},
+    proto::{VDRIVER_FAILED, VDRIVER_INSTALLED, VDRIVER_INSTALLING},
     quality, theme,
     viewer_menu::{self, NoDisplayButton, VDISP_HZ_PRESETS, VDISP_RES_PRESETS},
 };
@@ -523,17 +523,7 @@ fn append_vd_create_panel(
     *y += bh + px(2);
 }
 
-// Preserve ordinary selection on peers with no stable IDs. If a display was
-// unplugged or reordered since painting the menu, never use another one's index.
-pub(super) fn resolve_monitor_row(list: &[MonitorDesc], old_index: usize, id: &str) -> Option<usize> {
-    if list.get(old_index).is_some_and(|m| m.id == id) {
-        return Some(old_index);
-    }
-    if id.is_empty() {
-        return None;
-    }
-    list.iter().position(|m| m.id == id)
-}
+pub(super) use viewer_menu::resolve_monitor_row;
 
 pub(super) fn monitor_create_layout_with_dc(
     c: &Canvas,

@@ -3,7 +3,8 @@ use sha2::{Digest, Sha256};
 use windows::{
     Win32::{
         Devices::Display::{
-            DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL,
+            DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_MODE_INFO_TYPE_TARGET,
+            DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL, DISPLAYCONFIG_RATIONAL,
             DISPLAYCONFIG_PATH_INFO, QDC_ONLY_ACTIVE_PATHS, QDC_VIRTUAL_MODE_AWARE,
         },
         Foundation::LUID,
@@ -108,20 +109,100 @@ pub(super) fn is_physical_output_path_keys(p: &DISPLAYCONFIG_PATH_INFO, managed:
 /// Verifies that every managed virtual target is active and does not share a source
 /// with any other active path. Unmanaged physical Clone groups are intentionally allowed.
 pub(super) fn managed_sources_distinct(active: &[DISPLAYCONFIG_PATH_INFO], managed: &[TargetKey]) -> bool {
-    for &key in managed {
-        let Some((idx, path)) = active.iter().enumerate().find(|(_, p)| same_logical_target(p, key)) else {
-            return false;
+    managed.iter().all(|&key| independent_path(active, key).is_some())
+}
+
+pub(super) fn independent_path(
+    active: &[DISPLAYCONFIG_PATH_INFO],
+    key: TargetKey,
+) -> Option<&DISPLAYCONFIG_PATH_INFO> {
+    let (idx, path) = active.iter().enumerate().find(|(_, p)| same_logical_target(p, key))?;
+    let shared = active.iter().enumerate().any(|(j, other)| j != idx && same_source(other, path));
+    (!shared && path.targetInfo.targetAvailable.as_bool()).then_some(path)
+}
+
+/// The active query may renumber sources, but it must preserve each physical desktop
+/// rectangle and the partition of physical targets into cloned/independent sources.
+pub(super) fn physical_layout_matches(
+    snapshot: &super::manager::PhysicalSnapshot,
+    active: &[DISPLAYCONFIG_PATH_INFO],
+    modes: &[DISPLAYCONFIG_MODE_INFO],
+) -> bool {
+    let hz = |p: &DISPLAYCONFIG_PATH_INFO, modes: &[DISPLAYCONFIG_MODE_INFO]| {
+        let nominal = |r: DISPLAYCONFIG_RATIONAL| {
+            let denom = u64::from(r.Denominator);
+            let rounded = (u64::from(r.Numerator) + denom / 2).checked_div(denom)? as u32;
+            (rounded > 1).then(|| u32::from(crate::monitors::normalize_refresh_hz(rounded)))
         };
-        let shared = active.iter().enumerate().any(|(j, other)| {
-            j != idx
-                && same_luid(other.sourceInfo.adapterId, path.sourceInfo.adapterId)
-                && other.sourceInfo.id == path.sourceInfo.id
-        });
-        if shared {
+        nominal(p.targetInfo.refreshRate).or_else(|| {
+            let m = modes.get(unsafe { p.targetInfo.Anonymous.modeInfoIdx } as usize)?;
+            if m.infoType != DISPLAYCONFIG_MODE_INFO_TYPE_TARGET { return None; }
+            nominal(unsafe { m.Anonymous.targetMode.targetVideoSignalInfo.vSyncFreq })
+        })
+    };
+    let mut pairs: Vec<(&DISPLAYCONFIG_PATH_INFO, &DISPLAYCONFIG_PATH_INFO)> = Vec::new();
+    for old in &snapshot.paths {
+        let Some(now) = active.iter().find(|p| {
+            !is_headless_placeholder_path(p) && same_logical_target(p, TargetKey::from_raw(old))
+        }) else { return false; };
+        if now.targetInfo.rotation != old.targetInfo.rotation
+            || now.targetInfo.scaling != old.targetInfo.scaling
+        {
             return false;
         }
+        if let Some(rect) = source_rect(old, &snapshot.modes).filter(|r| r.2 > 0 && r.3 > 0)
+            && source_rect(now, modes) != Some(rect)
+        { return false; }
+        if let Some(wanted) = hz(old, &snapshot.modes)
+            && hz(now, modes) != Some(wanted)
+        { return false; }
+        if pairs.iter().any(|(a, b)| same_source(a, old) != same_source(b, now)) {
+            return false;
+        }
+        pairs.push((old, now));
     }
     true
+}
+
+pub(super) fn same_source(a: &DISPLAYCONFIG_PATH_INFO, b: &DISPLAYCONFIG_PATH_INFO) -> bool {
+    same_luid(a.sourceInfo.adapterId, b.sourceInfo.adapterId) && a.sourceInfo.id == b.sourceInfo.id
+}
+
+/// For the non-virtual-aware CCD plan, keep fixed paths and earlier managed sources
+/// in place. Append a conflicting virtual source flush to the rightmost source.
+pub(super) fn place_extended_sources(
+    paths: &[DISPLAYCONFIG_PATH_INFO],
+    modes: &mut [DISPLAYCONFIG_MODE_INFO],
+    managed: &[TargetKey],
+) -> bool {
+    let mut changed = false;
+    let managed_path = |p: &DISPLAYCONFIG_PATH_INFO| managed.iter().any(|&k| same_logical_target(p, k));
+    let bounds = |p: &DISPLAYCONFIG_PATH_INFO, m: &[DISPLAYCONFIG_MODE_INFO]| {
+        let (x, y, w, h) = source_rect(p, m)?;
+        let (x, y) = (i64::from(x), i64::from(y));
+        (w > 0 && h > 0).then_some((x, y, x + i64::from(w), y + i64::from(h)))
+    };
+    'source: for (i, path) in paths.iter().enumerate().filter(|(_, p)| managed_path(p)) {
+        let Some((x, y, right, bottom)) = bounds(path, modes) else { continue; };
+        let mut overlaps = false;
+        let mut anchor: Option<(i64, i64)> = None;
+        for (j, other) in paths.iter().enumerate() {
+            if j == i { continue; }
+            // A shared source cannot be separated by changing its coordinates.
+            if same_source(path, other) { continue 'source; }
+            let Some((ox, oy, oright, obottom)) = bounds(other, modes) else { continue; };
+            if (j < i || !managed_path(other)) && x < oright && ox < right && y < obottom && oy < bottom {
+                overlaps = true;
+            }
+            if anchor.is_none_or(|(r, _)| oright > r) { anchor = Some((oright, oy)); }
+        }
+        if overlaps && let Some((ax, ay)) = anchor && let Ok(ax) = i32::try_from(ax) {
+            let idx = unsafe { path.sourceInfo.Anonymous.modeInfoIdx } as usize;
+            modes[idx].Anonymous.sourceMode.position = windows::Win32::Foundation::POINTL { x: ax, y: ay as i32 };
+            changed = true;
+        }
+    }
+    changed
 }
 
 pub(super) fn matches_exact_targets(active: &[DISPLAYCONFIG_PATH_INFO], required: &[TargetKey]) -> bool {
@@ -167,10 +248,8 @@ pub(crate) fn same_logical_target(p: &DISPLAYCONFIG_PATH_INFO, key: TargetKey) -
     same_logical_key(TargetKey::from_raw(p), key)
 }
 
-fn source_unused(p: &DISPLAYCONFIG_PATH_INFO, used: &[DISPLAYCONFIG_PATH_INFO]) -> bool {
-    !used.iter().any(|u| {
-        same_luid(u.sourceInfo.adapterId, p.sourceInfo.adapterId) && u.sourceInfo.id == p.sourceInfo.id
-    })
+pub(super) fn source_unused(p: &DISPLAYCONFIG_PATH_INFO, used: &[DISPLAYCONFIG_PATH_INFO]) -> bool {
+    !used.iter().any(|u| same_source(u, p))
 }
 
 pub(super) fn find_ready_target_path_with(
