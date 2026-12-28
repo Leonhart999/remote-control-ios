@@ -218,6 +218,13 @@ impl Shared {
         Ok(st.settings.hotkeys.ipc_fields())
     }
 
+    #[cfg(feature = "desktop")]
+    pub(super) fn set_local_passthrough(&self, passthrough: crate::hotkeys::LocalPassthrough) -> Result<String> {
+        let mut st = self.st.lock().unwrap();
+        st.settings.save_local_passthrough(&store::settings_path(&self.opts.key), passthrough)?;
+        Ok(st.settings.local_passthrough.ipc_field())
+    }
+
     /// Local power preference only. Keep the lock until the runtime flag
     /// matches the committed value, even with concurrent lobby requests.
     #[cfg(any(win_mac_desktop, linux_desktop))]

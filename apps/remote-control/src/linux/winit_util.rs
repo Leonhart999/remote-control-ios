@@ -102,7 +102,7 @@ pub(crate) fn keycode_to_vk(code: KeyCode) -> Option<u8> {
         KeyCode::Pause => 0x13, KeyCode::Escape => 0x1B, KeyCode::Space => 0x20,
         KeyCode::PageUp => 0x21, KeyCode::PageDown => 0x22, KeyCode::End => 0x23, KeyCode::Home => 0x24,
         KeyCode::ArrowLeft => 0x25, KeyCode::ArrowUp => 0x26, KeyCode::ArrowRight => 0x27, KeyCode::ArrowDown => 0x28,
-        KeyCode::Insert => 0x2D, KeyCode::Delete => 0x2E,
+        KeyCode::PrintScreen => 0x2C, KeyCode::Insert => 0x2D, KeyCode::Delete => 0x2E,
         KeyCode::Numpad0 => 0x60, KeyCode::Numpad1 => 0x61, KeyCode::Numpad2 => 0x62, KeyCode::Numpad3 => 0x63,
         KeyCode::Numpad4 => 0x64, KeyCode::Numpad5 => 0x65, KeyCode::Numpad6 => 0x66, KeyCode::Numpad7 => 0x67,
         KeyCode::Numpad8 => 0x68, KeyCode::Numpad9 => 0x69,

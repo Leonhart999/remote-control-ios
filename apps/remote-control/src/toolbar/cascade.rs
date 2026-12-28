@@ -1051,6 +1051,63 @@ pub(super) fn more_menu_items(look: &Look, detached: bool) -> Vec<CascadeItem> {
             action: CascadeAction::Mon(MonAction::ToggleClipboardSync),
         });
     }
+    {
+        let lp = look.local_passthrough;
+        let configured = !lp.is_empty();
+        let active = configured && !look.local_passthrough_paused;
+        let pt_sub = if active { tr("已开启", "On") } else { tr("已关闭", "Off") };
+        let pt_toggle_label = if active {
+            tr("关闭快捷键透传", "Turn Off Hotkey Passthrough")
+        } else {
+            tr("开启快捷键透传", "Turn On Hotkey Passthrough")
+        };
+        let pt_note = if !look.input {
+            tr("只读会话不能更改快捷键透传", "Read-only session cannot change passthrough")
+        } else if !configured {
+            tr("尚未在设置中添加透传按键", "No passthrough keys configured yet")
+        } else if active {
+            tr("以下按键直接交由本机处理", "Listed keys pass directly to local OS")
+        } else {
+            tr("本次会话已暂停，按键照常发往远端", "Paused for this session; keys go to host")
+        };
+        let mut pt_children = vec![
+            CascadeItem::Row {
+                id: "pt_toggle".into(),
+                label: pt_toggle_label.into(),
+                subtitle: Some(pt_note.into()),
+                hint: None,
+                icon: Some(ActionIconKind::Keyboard),
+                checked: active,
+                disabled: !look.input || !configured,
+                action: CascadeAction::Mon(MonAction::ToggleLocalPassthrough),
+            },
+            CascadeItem::Separator,
+        ];
+        if configured {
+            pt_children.push(CascadeItem::Section(tr("已配置按键", "Configured Keys").into()));
+            for key in lp.keys() {
+                pt_children.push(CascadeItem::Note { text: key.label(), tone: None });
+            }
+        } else {
+            pt_children.push(CascadeItem::Note {
+                text: tr("暂未添加透传快捷键", "No passthrough keys added").into(),
+                tone: None,
+            });
+        }
+        pt_children.push(CascadeItem::Separator);
+        pt_children.push(CascadeItem::Note {
+            text: tr("可在大厅「设置」中修改", "Configure in Lobby Settings").into(),
+            tone: None,
+        });
+        items.push(CascadeItem::Submenu {
+            id: "more_passthrough".into(),
+            label: tr("快捷键透传", "Hotkey passthrough").into(),
+            subtitle: Some(pt_sub.into()),
+            icon: Some(ActionIconKind::Keyboard),
+            disabled: false,
+            children: pt_children,
+        });
+    }
 
     items.push(CascadeItem::Separator);
     items.push(CascadeItem::Row {
@@ -1143,6 +1200,7 @@ fn is_checkable_action(action: &CascadeAction) -> bool {
                     | MonAction::ToggleSwapCtrlCmd
                     | MonAction::ToggleInvertScroll
                     | MonAction::ToggleClipboardSync
+                    | MonAction::ToggleLocalPassthrough
             )
     )
 }

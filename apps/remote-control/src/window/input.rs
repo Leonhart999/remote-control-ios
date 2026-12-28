@@ -10,9 +10,12 @@ use windows::Win32::{
     System::LibraryLoader::GetModuleHandleW,
     UI::{
         Input::KeyboardAndMouse::{
-            GetAsyncKeyState, GetCapture, GetFocus, GetKeyState, MAPVK_VK_TO_VSC_EX, MapVirtualKeyW, ReleaseCapture,
-            SetCapture, VIRTUAL_KEY, VK_CONTROL, VK_ESCAPE, VK_LBUTTON, VK_MBUTTON,
-            VK_LWIN, VK_MENU, VK_NUMLOCK, VK_PACKET, VK_RBUTTON, VK_RWIN, VK_SHIFT,
+            GetAsyncKeyState, GetCapture, GetFocus, GetKeyState, INPUT, INPUT_0, INPUT_KEYBOARD,
+            KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_EXTENDEDKEY, MAPVK_VK_TO_VSC_EX,
+            MapVirtualKeyW, ReleaseCapture, SendInput, SetCapture, VIRTUAL_KEY, VK_CONTROL,
+            VK_ESCAPE, VK_LBUTTON, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MBUTTON,
+            VK_MENU, VK_NUMLOCK, VK_PACKET, VK_RBUTTON, VK_RCONTROL, VK_RMENU, VK_RSHIFT,
+            VK_RWIN, VK_SHIFT,
         },
         WindowsAndMessaging::*,
     },
@@ -34,6 +37,9 @@ use super::{
 /// `dwExtraInfo` of injected key events that `--hook-test` treats as real ones.
 pub const HOOK_TEST_MARK: usize = 0x5243_4B54;
 
+/// `dwExtraInfo` of local passthrough modifier+key chords replayed to the local OS.
+const PASSTHROUGH_INJECT_MARK: usize = 0x5243_5054;
+
 /// Win32 `wParam` bitmask for all mouse buttons (`MK_LBUTTON | MK_RBUTTON |
 /// MK_MBUTTON | MK_XBUTTON1 | MK_XBUTTON2`).
 const MOUSE_BUTTONS_MASK: usize = 0x73;
@@ -49,6 +55,7 @@ struct UiInputState {
     router: KeyRouter,
     mod_swap: keys::ModSwapLatch,
     ordinary_remote: HashSet<u16>,
+    ordinary_passthrough: HashSet<u16>,
     pending_surrogate: Option<u16>,
     ordinary_shortcuts: HashSet<u32>,
     /// Suppresses WM_CAPTURECHANGED when we call ReleaseCapture ourselves.
@@ -125,6 +132,7 @@ pub(super) fn clear_router() {
         let mut ui = native_ctx.input.events.borrow_mut();
         ui.router.clear();
         ui.ordinary_remote.clear();
+        ui.ordinary_passthrough.clear();
         ui.mod_swap.clear();
         ui.pending_surrogate = None;
     };
@@ -360,7 +368,9 @@ fn release_sibling_keys() {
     let held = {
         let mut ui = ctx.input.events.borrow_mut();
         let mut held = std::mem::take(&mut ui.ordinary_remote);
+        ui.ordinary_passthrough.clear();
         held.extend(ui.router.drain_remote());
+        ui.router.clear();
         held
     };
     for scan in held { send_physical_key(scan, false); }
@@ -497,11 +507,57 @@ fn decode_vk_packet(pending_surrogate: &mut Option<u16>, scan_code: u32, down: b
     }
 }
 
+fn modifier_vk_for_scan(scan: u16) -> Option<VIRTUAL_KEY> {
+    match scan {
+        0x1D => Some(VK_LCONTROL),
+        0xE01D => Some(VK_RCONTROL),
+        0x38 => Some(VK_LMENU),
+        0xE038 => Some(VK_RMENU),
+        0x2A => Some(VK_LSHIFT),
+        0x36 => Some(VK_RSHIFT),
+        0xE05B => Some(VK_LWIN),
+        0xE05C => Some(VK_RWIN),
+        _ => None,
+    }
+}
+
+/// Replays a passthrough modifier+key down chord to the local OS after the
+/// modifiers were initially swallowed for the remote host.
+fn replay_local_passthrough(mod_scans: &[u16], vk: u32, scan: u16) {
+    let key_input = |w_vk: VIRTUAL_KEY, sc: u16| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: w_vk,
+                wScan: sc & 0xFF,
+                dwFlags: if sc > 0xFF { KEYEVENTF_EXTENDEDKEY } else { KEYBD_EVENT_FLAGS(0) },
+                time: 0,
+                dwExtraInfo: PASSTHROUGH_INJECT_MARK,
+            },
+        },
+    };
+    let mut inputs = Vec::with_capacity(mod_scans.len() + 1);
+    for &mod_scan in mod_scans {
+        if let Some(mod_vk) = modifier_vk_for_scan(mod_scan) {
+            inputs.push(key_input(mod_vk, mod_scan));
+        }
+    }
+    inputs.push(key_input(VIRTUAL_KEY(vk as u16), scan));
+    unsafe {
+        SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+    }
+}
+
 /// True to keep the event from the local system.
 fn hook_key(kb: &KBDLLHOOKSTRUCT) -> bool {
     let win = crate::window::current_instance();
     let native_ctx = crate::window::ui_ctx();
     if crate::toolbar::wants_keyboard() || crate::toolbar::has_popup() || super::unlock_dialog::is_active() {
+        return false;
+    }
+    if kb.flags.0 & (LLKHF_INJECTED.0 | LLKHF_LOWER_IL_INJECTED.0) != 0
+        && kb.dwExtraInfo == PASSTHROUGH_INJECT_MARK
+    {
         return false;
     }
     let hook_test = win.state.get().is_some_and(|s| s.hook_test);
@@ -533,11 +589,16 @@ fn hook_key(kb: &KBDLLHOOKSTRUCT) -> bool {
         ctrl: async_down(VK_CONTROL), alt: async_down(VK_MENU), shift: async_down(VK_SHIFT),
         win: async_down(VK_LWIN) || async_down(VK_RWIN),
     };
-    let mut bindings = super::viewer_hotkeys();
+    let mut prefs = super::viewer_keyboard_prefs();
     if !super::boss_available() {
-        bindings = bindings.with(Action::Boss, None).unwrap_or(bindings);
+        prefs.actions = prefs.actions.with(Action::Boss, None).unwrap_or(prefs.actions);
     }
-    let route = native_ctx.input.events.borrow_mut().router.route(kb.vkCode, scan, down, local, bindings);
+    let (route, release_mods) = {
+        let mut ui = native_ctx.input.events.borrow_mut();
+        let route = ui.router.route(kb.vkCode, scan, down, local, prefs);
+        let release_mods = ui.router.take_passthrough_release();
+        (route, release_mods)
+    };
     if hook_test {
         log!(
             "hook: vk {:#04x} scan {scan:#06x} {} -> {route:?}",
@@ -550,6 +611,13 @@ fn hook_key(kb: &KBDLLHOOKSTRUCT) -> bool {
     match route {
         Route::Local => {
             if ordinary_up { send_physical_key(scan, false); }
+            if !release_mods.is_empty() {
+                for &mod_scan in &release_mods {
+                    send_physical_key(mod_scan, false);
+                }
+                replay_local_passthrough(&release_mods, kb.vkCode, scan);
+                return true;
+            }
             false
         }
         Route::Remote { scan, down } => {
@@ -686,8 +754,8 @@ fn event_scan(vk: u32, raw: u32, extended: bool) -> u16 {
     keys::event_scan_code(vk, raw, extended)
 }
 
-/// Keys that reach the window: all of them when the hook is not installed,
-/// none while it is (it swallows what it sends). False to let Windows handle the key.
+/// Keys that reach the window: all of them when the hook is not installed;
+/// while it is, only keys the hook let through to Windows. False to let Windows handle the key.
 pub(super) fn key(wparam: WPARAM, lparam: LPARAM, pressed: bool) -> bool {
     let win = crate::window::current_instance();
     let native_ctx = crate::window::ui_ctx();
@@ -715,11 +783,25 @@ pub(super) fn key(wparam: WPARAM, lparam: LPARAM, pressed: bool) -> bool {
     if keys::is_self_loop_inject(extra, win.input.inject_loop_guard.load(Ordering::Relaxed)) {
         return false;
     }
+    let scan = event_scan(vk, ((lparam.0 >> 16) & 0xff) as u32, (lparam.0 >> 24) & 1 == 1);
+    let was_passthrough = {
+        let mut ui = native_ctx.input.events.borrow_mut();
+        if repeated {
+            ui.ordinary_passthrough.contains(&scan)
+        } else {
+            let owned = ui.ordinary_passthrough.remove(&scan);
+            !pressed && owned
+        }
+    };
+    if was_passthrough {
+        return true;
+    }
     let mods = Mods {
         ctrl: down(VK_CONTROL), alt: down(VK_MENU), shift: down(VK_SHIFT),
         win: down(VK_LWIN) || down(VK_RWIN),
     };
-    if pressed && let Some(action) = keys::shortcut(super::viewer_hotkeys(), vk, mods, false) {
+    let prefs = super::viewer_keyboard_prefs();
+    if pressed && let Some(action) = keys::shortcut(prefs.actions, vk, mods, false) {
         if !repeated {
             native_ctx.input.events.borrow_mut().ordinary_shortcuts.insert(vk);
             run_shortcut(action);
@@ -733,8 +815,22 @@ pub(super) fn key(wparam: WPARAM, lparam: LPARAM, pressed: bool) -> bool {
     if !active() {
         return false;
     }
-    let scan = event_scan(vk, ((lparam.0 >> 16) & 0xff) as u32, (lparam.0 >> 24) & 1 == 1);
     if scan == 0 {
+        return true;
+    }
+    let start_passthrough = {
+        let mut ui = native_ctx.input.events.borrow_mut();
+        if pressed && !ui.ordinary_remote.contains(&scan)
+            && prefs.local_passthrough.contains(vk, mods.bits())
+        {
+            ui.ordinary_passthrough.insert(scan);
+            true
+        } else {
+            !pressed && !ui.ordinary_remote.contains(&scan)
+                && prefs.local_passthrough.contains(vk, mods.bits())
+        }
+    };
+    if start_passthrough {
         return true;
     }
     send_ordinary_key(scan, pressed);
@@ -800,7 +896,7 @@ mod tests {
             assert_eq!(rx.try_recv().unwrap().msg, Msg::Key { scan: 0xE05B, down: true });
             // Window-message and hook sources retain raw scans for a sibling-window handoff.
             let ctx = window::ui_ctx();
-            ctx.input.events.borrow_mut().router.route(0x5C, 0xE05C, true, Default::default(), window::viewer_hotkeys());
+            ctx.input.events.borrow_mut().router.route(0x5C, 0xE05C, true, Default::default(), window::viewer_keyboard_prefs());
             super::send_physical_key(0xE05C, true);
             assert_eq!(rx.try_recv().unwrap().msg, Msg::Key { scan: 0xE01D, down: true });
             assert!(quality.set_swap_ctrl_cmd(true));

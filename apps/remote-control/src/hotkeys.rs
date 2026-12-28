@@ -36,6 +36,7 @@ const NAMED: &[(&str, u8)] = &[
     ("Down", 0x28),
     ("Insert", 0x2d),
     ("Delete", 0x2e),
+    ("PrintScreen", 0x2c),
     ("Pause", 0x13),
     ("Numpad0", 0x60),
     ("Numpad1", 0x61),
@@ -121,7 +122,7 @@ impl std::str::FromStr for Hotkey {
             mods |= bit;
         }
         let vk = match main.as_bytes() {
-            [one] => one.to_ascii_uppercase(),
+            [one] if one.is_ascii_alphanumeric() => one.to_ascii_uppercase(),
             _ => {
                 if let Some(&(_, vk)) = NAMED
                     .iter()
@@ -295,6 +296,142 @@ impl Hotkeys {
         self.0
             .map(|h| h.map_or_else(|| "-".to_owned(), |h| h.to_string()))
             .join("\t")
+    }
+}
+
+pub(crate) const MAX_LOCAL_PASSTHROUGH: usize = 16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PassthroughError {
+    Unsupported,
+    Duplicate,
+    Full,
+    Conflict(Action),
+}
+
+/// Custom single keys or modifier combinations passed directly to the local OS.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LocalPassthrough {
+    entries: [Option<Hotkey>; MAX_LOCAL_PASSTHROUGH],
+    len: u8,
+}
+
+impl Default for LocalPassthrough {
+    fn default() -> Self {
+        Self::EMPTY
+    }
+}
+
+impl LocalPassthrough {
+    pub(crate) const EMPTY: Self = Self { entries: [None; MAX_LOCAL_PASSTHROUGH], len: 0 };
+
+    fn is_reserved(h: Hotkey) -> bool {
+        // Bare Esc cancels recording / exits game mouse; Ctrl+Alt+Del is kernel SAS;
+        // Ctrl+Alt+Shift+Left/Right/1..9 switch displays.
+        h.matches(0x1b, 0)
+            || (h.vk == 0x2e && h.mods & (ALT | CTRL) == ALT | CTRL)
+            || (h.mods == (ALT | CTRL | SHIFT)
+                && (matches!(h.vk, 0x25 | 0x27) || (b'1'..=b'9').contains(&h.vk)))
+    }
+
+    pub(crate) fn is_empty(self) -> bool {
+        self.len == 0
+    }
+
+    pub(crate) fn contains(self, vk: u32, mods: u8) -> bool {
+        self.keys().any(|h| h.matches(vk, mods))
+    }
+
+    pub(crate) fn keys(self) -> impl Iterator<Item = Hotkey> {
+        let len = usize::from(self.len).min(MAX_LOCAL_PASSTHROUGH);
+        self.entries.into_iter().take(len).flatten()
+    }
+
+    pub(crate) fn validate_against(self, actions: Hotkeys) -> Result<(), Action> {
+        for action in Action::ALL {
+            if let Some(h) = actions.get(action)
+                && self.contains(u32::from(h.vk), h.mods)
+            {
+                return Err(action);
+            }
+        }
+        Ok(())
+    }
+
+    fn push_unchecked(mut self, h: Hotkey) -> Result<Self, PassthroughError> {
+        if Self::is_reserved(h) {
+            return Err(PassthroughError::Unsupported);
+        }
+        if self.contains(u32::from(h.vk), h.mods) {
+            return Err(PassthroughError::Duplicate);
+        }
+        let len = usize::from(self.len);
+        if len >= MAX_LOCAL_PASSTHROUGH {
+            return Err(PassthroughError::Full);
+        }
+        self.entries[len] = Some(h);
+        self.len += 1;
+        Ok(self)
+    }
+
+    pub(crate) fn add(self, vk: u8, mods: u8, actions: Hotkeys) -> Result<Self, PassthroughError> {
+        let h = Hotkey::from_vk(vk, mods).map_err(|_| PassthroughError::Unsupported)?;
+        let next = self.push_unchecked(h)?;
+        next.validate_against(actions).map_err(PassthroughError::Conflict)?;
+        Ok(next)
+    }
+
+    #[cfg(feature = "desktop")]
+    pub(crate) fn remove(mut self, target: Hotkey) -> Self {
+        let len = usize::from(self.len).min(MAX_LOCAL_PASSTHROUGH);
+        if let Some(pos) = self.entries[..len].iter().position(|&e| e == Some(target)) {
+            for i in pos..len - 1 {
+                self.entries[i] = self.entries[i + 1];
+            }
+            self.entries[len - 1] = None;
+            self.len -= 1;
+        }
+        self
+    }
+
+    pub(crate) fn parse_csv(text: &str) -> Result<Self, &'static str> {
+        let trimmed = text.trim();
+        if trimmed.is_empty() || trimmed == "-" {
+            return Ok(Self::EMPTY);
+        }
+        let mut lp = Self::EMPTY;
+        for part in trimmed.split(',') {
+            let h: Hotkey = part.trim().parse()?;
+            lp = lp.push_unchecked(h).map_err(|err| match err {
+                PassthroughError::Unsupported => "unsupported local passthrough key",
+                PassthroughError::Duplicate => "duplicate local passthrough key",
+                PassthroughError::Full => "too many local passthrough keys",
+                PassthroughError::Conflict(_) => "conflicting local passthrough key",
+            })?;
+        }
+        Ok(lp)
+    }
+
+    pub(crate) fn format_csv(self) -> String {
+        self.keys().map(|h| h.to_string()).collect::<Vec<_>>().join(",")
+    }
+
+    #[cfg(feature = "desktop")]
+    pub(crate) fn ipc_field(self) -> String {
+        if self.is_empty() { "-".to_owned() } else { self.format_csv() }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct KeyboardPrefs {
+    pub(crate) actions: Hotkeys,
+    pub(crate) local_passthrough: LocalPassthrough,
+}
+
+impl KeyboardPrefs {
+    #[cfg(linux_desktop)]
+    pub(crate) fn load_for_key(key_path: &std::path::Path) -> Self {
+        crate::store::Settings::load(&crate::store::settings_path(key_path)).keyboard_prefs()
     }
 }
 
@@ -622,5 +759,36 @@ mod tests {
             Ok(keys)
         );
         assert!(Hotkeys::parse_fields(&["F13"; 4]).is_err());
+    }
+
+    #[test]
+    fn local_passthrough_round_trip_and_conflicts() {
+        let defaults = Hotkeys::default();
+        let lp = LocalPassthrough::EMPTY
+            .add(0x7B, 0, defaults).unwrap()
+            .add(b'A', CTRL | SHIFT, defaults).unwrap()
+            .add(0x20, ALT, defaults).unwrap()
+            .add(0x2C, 0, defaults).unwrap();
+        assert_eq!(lp.format_csv(), "F12,Ctrl+Shift+A,Alt+Space,PrintScreen");
+        assert_eq!(LocalPassthrough::parse_csv("f12, ctrl+shift+a , Alt+Space, printscreen"), Ok(lp));
+        assert_eq!(LocalPassthrough::parse_csv("-"), Ok(LocalPassthrough::EMPTY));
+        assert_eq!(LocalPassthrough::parse_csv(""), Ok(LocalPassthrough::EMPTY));
+        assert_eq!(lp.add(0x7B, 0, defaults), Err(PassthroughError::Duplicate));
+        assert_eq!(lp.add(b'A', CTRL | SHIFT, defaults), Err(PassthroughError::Duplicate));
+        assert_eq!(lp.add(0x1B, 0, defaults), Err(PassthroughError::Unsupported));
+        assert_eq!(lp.add(0x2E, CTRL | ALT, defaults), Err(PassthroughError::Unsupported));
+        assert_eq!(lp.add(b'1', CTRL | ALT | SHIFT, defaults), Err(PassthroughError::Unsupported));
+        // Arbitrary single key (e.g. A or F13) is allowed.
+        let with_a = lp.add(b'A', 0, defaults).unwrap();
+        assert!(with_a.contains(u32::from(b'A'), 0));
+        assert!(!with_a.contains(u32::from(b'A'), ALT));
+        // Conflicts with default app shortcut (Ctrl+Alt+Shift+Q = Quit) and bare F11.
+        assert_eq!(lp.add(b'Q', CTRL | ALT | SHIFT, defaults), Err(PassthroughError::Conflict(Action::Quit)));
+        let with_f11 = defaults.with(Action::Fullscreen, Some("F11".parse().unwrap())).unwrap();
+        assert_eq!(lp.add(0x7A, 0, with_f11), Err(PassthroughError::Conflict(Action::Fullscreen)));
+        assert!(LocalPassthrough::parse_csv("F12,F12").is_err());
+        assert!(LocalPassthrough::parse_csv("Esc").is_err());
+        assert!(LocalPassthrough::parse_csv("{").is_err());
+        assert!("{".parse::<Hotkey>().is_err());
     }
 }

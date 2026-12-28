@@ -61,18 +61,23 @@ use windows::{
             },
             Gdi::{CreateSolidBrush, DeleteObject, HBRUSH, InvalidateRect, ScreenToClient},
         },
+        System::LibraryLoader::GetModuleHandleW,
         UI::{
             HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow},
-            Input::KeyboardAndMouse::{GetKeyState, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT, TrackMouseEvent},
+            Input::KeyboardAndMouse::{
+                GetAsyncKeyState, GetKeyState, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT, TrackMouseEvent,
+            },
             WindowsAndMessaging::{
-                BringWindowToTop, CallWindowProcW, EnableMenuItem, GCLP_HBRBACKGROUND, GWL_EXSTYLE, GWL_STYLE, GWLP_WNDPROC,
-                GetClientRect, GetForegroundWindow, GetSystemMenu, GetWindowLongPtrW, GetWindowLongW, GetWindowRect,
-                HTCAPTION, HTCLIENT,
-                HTCLOSE, HTMAXBUTTON, HTMINBUTTON, HTTOP, IsIconic, IsWindowVisible, IsZoomed, MF_BYCOMMAND,
+                BringWindowToTop, CallNextHookEx, CallWindowProcW, EnableMenuItem, GCLP_HBRBACKGROUND, GWL_EXSTYLE,
+                GWL_STYLE, GWLP_WNDPROC, GetClientRect, GetForegroundWindow, GetSystemMenu, GetWindowLongPtrW,
+                GetWindowLongW, GetWindowRect, HC_ACTION, HHOOK, HTCAPTION, HTCLIENT,
+                HTCLOSE, HTMAXBUTTON, HTMINBUTTON, HTTOP, IsIconic, IsWindowVisible, IsZoomed, KBDLLHOOKSTRUCT,
+                LLKHF_UP, MF_BYCOMMAND,
                 MF_ENABLED, MF_GRAYED, MINMAXINFO, NCCALCSIZE_PARAMS, PostMessageW, SC_CLOSE, SC_KEYMENU,
                 SC_MAXIMIZE, SC_MINIMIZE, SC_MOVE, SC_RESTORE, SC_SIZE, STYLESTRUCT, SW_RESTORE, SWP_FRAMECHANGED,
-                SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetClassLongPtrW, SetForegroundWindow, SetMenuDefaultItem,
-                SetWindowLongPtrW, SetWindowLongW, SetWindowPos, ShowWindow, TPM_NONOTIFY, TPM_RETURNCMD, TrackPopupMenu,
+                SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetClassLongPtrW, SetForegroundWindow,
+                SetMenuDefaultItem, SetWindowLongPtrW, SetWindowLongW, SetWindowPos, SetWindowsHookExW, ShowWindow,
+                TPM_NONOTIFY, TPM_RETURNCMD, TrackPopupMenu, UnhookWindowsHookEx, WH_KEYBOARD_LL,
                 WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_CLOSE, WM_DPICHANGED, WM_DWMCOLORIZATIONCOLORCHANGED,
                 WM_ERASEBKGND, WM_GETMINMAXINFO, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDBLCLK,
                 WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_NCRBUTTONUP, WM_SETTINGCHANGE,
@@ -329,13 +334,129 @@ thread_local! {
     static RECORDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static RECORDED: std::cell::Cell<Option<(u8, u8)>> = const { std::cell::Cell::new(None) };
     static CONSUMED: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    static RECORD_HOOK: std::cell::Cell<Option<HHOOK>> = const { std::cell::Cell::new(None) };
+    static HOOK_MODS: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+    static SWALLOWED_MODS: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+fn modifier_slot(vk: u32) -> Option<u8> {
+    match vk {
+        0x11 | 0xa2 => Some(1 << 0), // LControl / Control
+        0xa3 => Some(1 << 1),        // RControl
+        0x12 | 0xa4 => Some(1 << 2), // LMenu / Menu
+        0xa5 => Some(1 << 3),        // RMenu
+        0x10 | 0xa0 => Some(1 << 4), // LShift / Shift
+        0xa1 => Some(1 << 5),        // RShift
+        0x5b => Some(1 << 6),        // LWin
+        0x5c => Some(1 << 7),        // RWin
+        _ => None,
+    }
+}
+
+fn hook_mods_to_hotkeys(mask: u8) -> u8 {
+    use crate::hotkeys::{ALT, CTRL, SHIFT, WIN};
+    let mut mods = 0;
+    if mask & (0b11 << 0) != 0 {
+        mods |= CTRL;
+    }
+    if mask & (0b11 << 2) != 0 {
+        mods |= ALT;
+    }
+    if mask & (0b11 << 4) != 0 {
+        mods |= SHIFT;
+    }
+    if mask & (0b11 << 6) != 0 {
+        mods |= WIN;
+    }
+    mods
+}
+
+fn seed_hook_mods() -> u8 {
+    let mut mask = 0u8;
+    for (vk, bit) in [
+        (0xa2, 1 << 0),
+        (0xa3, 1 << 1),
+        (0xa4, 1 << 2),
+        (0xa5, 1 << 3),
+        (0xa0, 1 << 4),
+        (0xa1, 1 << 5),
+        (0x5b, 1 << 6),
+        (0x5c, 1 << 7),
+    ] {
+        if unsafe { GetAsyncKeyState(vk) } < 0 {
+            mask |= bit;
+        }
+    }
+    mask
+}
+
+unsafe extern "system" fn record_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code == HC_ACTION as i32 && RECORDING.get() {
+        let hwnd_raw = LOBBY_HWND.load(Ordering::Relaxed);
+        let hwnd = HWND(hwnd_raw as *mut _);
+        if hwnd_raw != 0 && unsafe { GetForegroundWindow() } == hwnd {
+            let kb = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
+            let down = kb.flags.0 & LLKHF_UP.0 == 0;
+            if let Some(slot) = modifier_slot(kb.vkCode) {
+                if down {
+                    HOOK_MODS.set(HOOK_MODS.get() | slot);
+                    SWALLOWED_MODS.set(SWALLOWED_MODS.get() | slot);
+                    return LRESULT(1);
+                }
+                HOOK_MODS.set(HOOK_MODS.get() & !slot);
+                let swallowed = SWALLOWED_MODS.get();
+                if swallowed & slot != 0 {
+                    SWALLOWED_MODS.set(swallowed & !slot);
+                    return LRESULT(1);
+                }
+                return unsafe { CallNextHookEx(None, code, wparam, lparam) };
+            }
+            if !down {
+                if CONSUMED.get() == Some(kb.vkCode as usize) {
+                    CONSUMED.set(None);
+                    return LRESULT(1);
+                }
+                return unsafe { CallNextHookEx(None, code, wparam, lparam) };
+            }
+            if let Ok(vk) = u8::try_from(kb.vkCode) {
+                if RECORDED.get().is_none() {
+                    let mods = hook_mods_to_hotkeys(HOOK_MODS.get());
+                    RECORDED.set(Some((vk, mods)));
+                    CONSUMED.set(Some(kb.vkCode as usize));
+                    unsafe {
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
+                }
+                return LRESULT(1);
+            }
+        }
+    }
+    unsafe { CallNextHookEx(None, code, wparam, lparam) }
 }
 
 pub(super) fn record_hotkey(enabled: bool) {
     RECORDING.set(enabled);
     RECORDED.set(None);
-    if !enabled {
+    if enabled {
+        HOOK_MODS.set(seed_hook_mods());
+        SWALLOWED_MODS.set(0);
+        if RECORD_HOOK.get().is_none()
+            && let Ok(h) = unsafe {
+                GetModuleHandleW(None)
+                    .and_then(|m| SetWindowsHookExW(WH_KEYBOARD_LL, Some(record_hook_proc), Some(m.into()), 0))
+            }
+        {
+            RECORD_HOOK.set(Some(h));
+        }
+    } else {
         CONSUMED.set(None);
+        HOOK_MODS.set(0);
+        SWALLOWED_MODS.set(0);
+        if let Some(h) = RECORD_HOOK.take() {
+            unsafe {
+                let _ = UnhookWindowsHookEx(h);
+            }
+        }
     }
 }
 
@@ -1969,6 +2090,7 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, HWND) -> A> ApplicationHandler<UserE
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        record_hotkey(false);
         if let Some(host) = self.host.as_mut() {
             host.app.on_exit();
         }

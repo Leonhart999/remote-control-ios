@@ -268,6 +268,8 @@ pub(super) fn test_look() -> Look {
         invert_scroll: false,
         clipboard_sync: true,
         swap_ctrl_cmd: true,
+        local_passthrough: crate::hotkeys::LocalPassthrough::EMPTY,
+        local_passthrough_paused: false,
     }
 }
 
@@ -435,6 +437,52 @@ fn clipboard_sync_row_tracks_saved_state_only_in_interactive_main_window() {
             }
         }
     }
+}
+
+#[test]
+fn more_menu_passthrough_submenu_matches_privacy_pattern() {
+    use crate::hotkeys::{Hotkeys, LocalPassthrough};
+    let find_sub = |look: &Look| {
+        more_menu_items(look, false).into_iter().find_map(|it| match it {
+            CascadeItem::Submenu { id, subtitle, disabled, children, .. } if id == "more_passthrough" => {
+                Some((subtitle, disabled, children))
+            }
+            _ => None,
+        }).expect("more_passthrough submenu")
+    };
+
+    // Unconfigured: parent shows Off, toggle is disabled, settings hint is shown at bottom.
+    let empty = test_look();
+    let (sub, disabled, children) = find_sub(&empty);
+    assert_eq!(sub.as_deref(), Some(tr("已关闭", "Off")));
+    assert!(!disabled);
+    assert!(matches!(
+        children.first(),
+        Some(CascadeItem::Row { action: CascadeAction::Mon(MonAction::ToggleLocalPassthrough), checked: false, disabled: true, .. })
+    ));
+    assert!(matches!(children.last(), Some(CascadeItem::Note { text, .. }) if text == tr("可在大厅「设置」中修改", "Configure in Lobby Settings")));
+
+    // Configured & active: parent shows On, toggle is checked & enabled, configured keys are listed.
+    let lp = LocalPassthrough::EMPTY.add(0x7b, 0, Hotkeys::default()).unwrap();
+    let mut active = test_look();
+    active.local_passthrough = lp;
+    let (sub, _, children) = find_sub(&active);
+    assert_eq!(sub.as_deref(), Some(tr("已开启", "On")));
+    assert!(matches!(
+        children.first(),
+        Some(CascadeItem::Row { action: CascadeAction::Mon(MonAction::ToggleLocalPassthrough), checked: true, disabled: false, .. })
+    ));
+    assert!(children.iter().any(|it| matches!(it, CascadeItem::Note { text, .. } if text == "F12")));
+
+    // Configured & paused: parent shows Off, toggle is unchecked & enabled, configured keys remain listed.
+    active.local_passthrough_paused = true;
+    let (sub, _, children) = find_sub(&active);
+    assert_eq!(sub.as_deref(), Some(tr("已关闭", "Off")));
+    assert!(matches!(
+        children.first(),
+        Some(CascadeItem::Row { action: CascadeAction::Mon(MonAction::ToggleLocalPassthrough), checked: false, disabled: false, .. })
+    ));
+    assert!(children.iter().any(|it| matches!(it, CascadeItem::Note { text, .. } if text == "F12")));
 }
 
 #[test]

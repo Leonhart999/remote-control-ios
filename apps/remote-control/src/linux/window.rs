@@ -42,7 +42,7 @@ use winit::{
 use crate::{
     codec::{Picture, PixelFormat},
     cursor::CursorImage,
-    hotkeys::{Action, Hotkeys},
+    hotkeys::{Action, KeyboardPrefs},
     keys::{KeyRouter, Mods, Route},
     linux_keys, log,
     popout_link::Pipe,
@@ -119,8 +119,26 @@ pub(crate) static STATE: OnceLock<Arc<WindowState>> = OnceLock::new();
 static HANDLE: OnceLock<Handle> = OnceLock::new();
 static INITIAL_SIZE: Mutex<(u32, u32)> = Mutex::new((1280, 720));
 static PROXY: Mutex<Option<EventLoopProxy<WinCmd>>> = Mutex::new(None);
-static HOTKEYS: LazyLock<Mutex<Hotkeys>> =
-    LazyLock::new(|| Mutex::new(Hotkeys::load_for_key(&crate::net::default_key_path())));
+static HOTKEYS: LazyLock<Mutex<KeyboardPrefs>> =
+    LazyLock::new(|| Mutex::new(KeyboardPrefs::load_for_key(&crate::net::default_key_path())));
+static SETTINGS_PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
+static PASSTHROUGH_PAUSED: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn configured_passthrough() -> crate::hotkeys::LocalPassthrough {
+    HOTKEYS.lock().unwrap().local_passthrough
+}
+
+pub(super) fn local_passthrough_paused() -> bool {
+    PASSTHROUGH_PAUSED.load(Ordering::Relaxed)
+}
+
+pub(super) fn toggle_local_passthrough_enabled() -> bool {
+    if HOTKEYS.lock().unwrap().local_passthrough.is_empty() {
+        return false;
+    }
+    PASSTHROUGH_PAUSED.fetch_xor(true, Ordering::Relaxed);
+    true
+}
 static FULLSCREEN: AtomicBool = AtomicBool::new(false);
 static CAPTURED: AtomicBool = AtomicBool::new(true);
 static HOST_CURSOR: Mutex<Option<(u16, u16)>> = Mutex::new(None);
@@ -193,7 +211,8 @@ impl Cursors {
 }
 
 pub fn init_hotkeys(key: &Path) {
-    *HOTKEYS.lock().unwrap() = Hotkeys::load_for_key(key);
+    *SETTINGS_PATH.lock().unwrap() = Some(crate::store::settings_path(key));
+    *HOTKEYS.lock().unwrap() = KeyboardPrefs::load_for_key(key);
 }
 
 pub fn initial_client_size(stream: (u32, u32)) -> (u32, u32) {
@@ -2559,8 +2578,21 @@ impl ActiveViewer {
             shift: self.modifiers.shift_key(),
             win: self.modifiers.super_key(),
         };
-        let hotkeys = *HOTKEYS.lock().unwrap();
-        match self.router.route(vk, scan, down, mods, hotkeys) {
+        let mut prefs = *HOTKEYS.lock().unwrap();
+        if PASSTHROUGH_PAUSED.load(Ordering::Relaxed) {
+            prefs.local_passthrough = crate::hotkeys::LocalPassthrough::EMPTY;
+        }
+        let route = self.router.route(vk, scan, down, mods, prefs);
+        let release_mods = self.router.take_passthrough_release();
+        if !release_mods.is_empty() && captured() {
+            let q = crate::quality::current();
+            let swap = q.show_swap_ctrl_cmd() && !q.effective_swap_ctrl_cmd();
+            for mod_scan in release_mods {
+                let scan = self.mod_swap.map(mod_scan, false, swap);
+                send_input(Msg::Key { scan, down: false });
+            }
+        }
+        match route {
             Route::Shortcut(action) => match action {
                 Action::Quit => {
                     disconnect();
@@ -2789,9 +2821,16 @@ impl ApplicationHandler<WinCmd> for ViewerApp {
                         let scan = v.mod_swap.map(scan, false, false);
                         send_input(Msg::Key { scan, down: false });
                     }
+                    v.router.clear();
+                    v.router.reset_shortcuts();
                     v.mod_swap.clear();
                     send_input(Msg::ReleaseAll);
                 } else {
+                    if let Some(path) = SETTINGS_PATH.lock().unwrap().clone()
+                        && let Ok(s) = crate::store::Settings::load_read_only(&path)
+                    {
+                        *HOTKEYS.lock().unwrap() = s.keyboard_prefs();
+                    }
                     v.minimize_requested = false;
                     frame_slot().set_minimized(false);
                     v.sync_auto_game_mouse();
@@ -2924,7 +2963,7 @@ impl ApplicationHandler<WinCmd> for ViewerApp {
                 } else {
                     v.local_keys.remove(&key_ev.physical_key)
                 };
-                if local_focus || owned_key {
+                if (down && local_focus) || owned_key {
                     if down {
                         v.local_keys.insert(key_ev.physical_key);
                     }

@@ -475,6 +475,7 @@ pub struct Settings {
     pub file_save_dir: Option<String>,
     pub group_order: Vec<String>,
     pub(crate) hotkeys: hotkeys::Hotkeys,
+    pub(crate) local_passthrough: hotkeys::LocalPassthrough,
 }
 
 impl Default for Settings {
@@ -501,6 +502,7 @@ impl Default for Settings {
             file_save_dir: None,
             group_order: Vec::new(),
             hotkeys: hotkeys::Hotkeys::default(),
+            local_passthrough: hotkeys::LocalPassthrough::EMPTY,
         }
     }
 }
@@ -537,6 +539,7 @@ impl Settings {
         let mut given: Vec<Vec<RelayUrl>> = Vec::new();
         let mut hotkey_values = hotkeys::Action::ALL.map(|a| Ok(s.hotkeys.get(a)));
         let mut game_mouse_set = false;
+        let mut local_passthrough_raw: Option<String> = None;
         {
             let text = match std::fs::read_to_string(path) {
                 Ok(t) => t,
@@ -592,6 +595,7 @@ impl Settings {
                             hotkey_values[action as usize] = hotkeys::Hotkeys::parse_value(value);
                         }
                     }
+                    Some(("local_passthrough", v)) => local_passthrough_raw = Some(v.to_owned()),
                     _ => {}
                 }
             }
@@ -605,6 +609,13 @@ impl Settings {
         match parsed {
             Ok(keys) => s.hotkeys = keys,
             Err(err) => crate::log!("invalid hotkeys in {}: {err}; using defaults", path.display()),
+        }
+        if let Some(raw) = local_passthrough_raw {
+            match hotkeys::LocalPassthrough::parse_csv(&raw) {
+                Ok(lp) if lp.validate_against(s.hotkeys).is_ok() => s.local_passthrough = lp,
+                Ok(_) => crate::log!("local_passthrough in {} conflicts with app shortcuts; ignoring", path.display()),
+                Err(err) => crate::log!("invalid local_passthrough in {}: {err}; ignoring", path.display()),
+            }
         }
         s.relays.retain(|r| !given.contains(&r.urls));
         s.primary &= s.relays.first().is_some_and(|r| r.enabled);
@@ -654,17 +665,24 @@ impl Settings {
                 text += &format!("{}={value}\n", action.setting());
             }
         }
+        if !self.local_passthrough.is_empty() {
+            text += &format!("local_passthrough={}\n", self.local_passthrough.format_csv());
+        }
         write_atomic(path, text.as_bytes())
     }
 
     /// The node and each viewer are separate processes. Read under the same
     /// lock as the write and publish the merged state only after it succeeds.
-    fn update(path: &Path, merge: impl FnOnce(Option<Self>) -> Self) -> Result<Self> {
+    fn try_update(path: &Path, merge: impl FnOnce(Option<Self>) -> Result<Self>) -> Result<Self> {
         with_file_lock(path, || {
-            let next = merge(Self::try_load(path)?);
+            let next = merge(Self::try_load(path)?)?;
             next.save(path)?;
             Ok(next)
         })
+    }
+
+    fn update(path: &Path, merge: impl FnOnce(Option<Self>) -> Self) -> Result<Self> {
+        Self::try_update(path, |disk| Ok(merge(disk)))
     }
 
     pub(crate) fn save_node(&mut self, path: &Path) -> Result<()> {
@@ -687,13 +705,40 @@ impl Settings {
     }
 
     #[cfg(feature = "desktop")]
+    pub(crate) fn keyboard_prefs(&self) -> hotkeys::KeyboardPrefs {
+        hotkeys::KeyboardPrefs {
+            actions: self.hotkeys,
+            local_passthrough: self.local_passthrough,
+        }
+    }
+
+    #[cfg(feature = "desktop")]
     pub(crate) fn save_hotkeys(&mut self, path: &Path, keys: hotkeys::Hotkeys) -> Result<()> {
-        let saved = Self::update(path, |disk| Self {
-            hotkeys: keys,
-            ..disk.unwrap_or_else(|| self.clone())
+        let saved = Self::try_update(path, |disk| {
+            let next = Self { hotkeys: keys, ..disk.unwrap_or_else(|| self.clone()) };
+            if next.local_passthrough.validate_against(keys).is_err() {
+                anyhow::bail!("shortcut conflicts with local passthrough key");
+            }
+            Ok(next)
         })?;
         // Only sync these UI preferences, not unrelated live node policy.
         self.hotkeys = saved.hotkeys;
+        self.local_passthrough = saved.local_passthrough;
+        self.cmd_as_ctrl = saved.cmd_as_ctrl;
+        Ok(())
+    }
+
+    #[cfg(feature = "desktop")]
+    pub(crate) fn save_local_passthrough(&mut self, path: &Path, passthrough: hotkeys::LocalPassthrough) -> Result<()> {
+        let saved = Self::try_update(path, |disk| {
+            let next = Self { local_passthrough: passthrough, ..disk.unwrap_or_else(|| self.clone()) };
+            if passthrough.validate_against(next.hotkeys).is_err() {
+                anyhow::bail!("local passthrough key conflicts with app shortcut");
+            }
+            Ok(next)
+        })?;
+        self.hotkeys = saved.hotkeys;
+        self.local_passthrough = saved.local_passthrough;
         self.cmd_as_ctrl = saved.cmd_as_ctrl;
         Ok(())
     }
@@ -1038,6 +1083,44 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "desktop")]
+    fn local_passthrough_persists_omits_empty_and_ignores_conflicts() {
+        let dir = temp("local-passthrough");
+        let path = settings_path(&dir.join("device.key"));
+        let mut s = Settings { name: "fixture".into(), ..Settings::default() };
+        s.save(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("local_passthrough="));
+
+        let lp = hotkeys::LocalPassthrough::parse_csv("F12,Ctrl+Shift+A,PrintScreen").unwrap();
+        s.save_local_passthrough(&path, lp).unwrap();
+        assert_eq!(Settings::load(&path).local_passthrough, lp);
+
+        // Conflicting with an app shortcut (bare or combo) is ignored on load.
+        std::fs::write(&path, "hk_fullscreen=F12\nlocal_passthrough=F12\n").unwrap();
+        assert_eq!(Settings::load(&path).local_passthrough, hotkeys::LocalPassthrough::EMPTY);
+        std::fs::write(&path, "local_passthrough=Ctrl+Alt+Shift+Q\n").unwrap();
+        assert_eq!(Settings::load(&path).local_passthrough, hotkeys::LocalPassthrough::EMPTY);
+
+        // Lock-time validation catches disk-vs-memory divergence in both directions.
+        std::fs::write(&path, "hk_fullscreen=F12\n").unwrap();
+        let mut stale = Settings::default();
+        assert!(stale.save_local_passthrough(&path, lp).is_err());
+        assert_eq!(stale.local_passthrough, hotkeys::LocalPassthrough::EMPTY);
+
+        std::fs::write(&path, "local_passthrough=F12\n").unwrap();
+        let f12_fs = hotkeys::Hotkeys::default()
+            .with(hotkeys::Action::Fullscreen, Some("F12".parse().unwrap())).unwrap();
+        assert!(stale.save_hotkeys(&path, f12_fs).is_err());
+        assert_eq!(stale.hotkeys, hotkeys::Hotkeys::default());
+
+        s.save_local_passthrough(&path, hotkeys::LocalPassthrough::EMPTY).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("local_passthrough="));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn wake_display_defaults_on_and_round_trips_independently() {
         let dir = temp("wake-display");
         let path = settings_path(&dir.join("device.key"));
@@ -1154,6 +1237,7 @@ mod tests {
             hotkeys: hotkeys::Hotkeys::default()
                 .with(hotkeys::Action::Boss, None).unwrap()
                 .with(hotkeys::Action::Fullscreen, Some("F11".parse().unwrap())).unwrap(),
+            local_passthrough: hotkeys::LocalPassthrough::parse_csv("F12,PrintScreen").unwrap(),
         };
         s.save(&p).unwrap();
         assert_eq!(Settings::load(&p), s);

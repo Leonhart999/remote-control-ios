@@ -315,9 +315,12 @@ pub struct App {
     pub(super) dragging_group: Option<String>,
     hotkeys: Option<crate::hotkeys::Hotkeys>,
     hotkeys_load_failed: bool,
+    local_passthrough: Option<crate::hotkeys::LocalPassthrough>,
+    local_passthrough_load_failed: bool,
     easytier: Option<plugins::RoomEditor>,
     recording: Option<settings::HotkeyRecording>,
     hotkeys_open: bool,
+    passthrough_open: bool,
     pub(super) paste: String,
     pub(super) copied: Option<Instant>,
     qr: Option<QrPop>,
@@ -408,9 +411,12 @@ pub fn run(b: Backend, hidden: bool) -> anyhow::Result<()> {
                 dragging_group: None,
                 hotkeys: None,
                 hotkeys_load_failed: false,
+                local_passthrough: None,
+                local_passthrough_load_failed: false,
                 easytier: None,
                 recording: None,
                 hotkeys_open: false,
+                passthrough_open: false,
                 paste: String::new(),
                 copied: None,
                 qr: None,
@@ -604,6 +610,8 @@ impl LobbyApp for App {
             self.cancel_hotkey_recording();
             self.hotkeys = None;
             self.hotkeys_load_failed = false;
+            self.local_passthrough = None;
+            self.local_passthrough_load_failed = false;
         }
         let ctx = ui.ctx().clone();
         if let Some((peer, rx)) = &self.file_picker {

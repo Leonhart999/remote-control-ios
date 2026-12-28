@@ -53,8 +53,7 @@ use objc2_quartz_core::{CALayer, CATransaction, kCAGravityResizeAspect};
 
 use crate::{
     i18n::tr,
-    log,
-    hotkeys::{Action as Shortcut, Hotkeys},
+    hotkeys::{self, Action as Shortcut, KeyboardPrefs},
     keys::{self, KeyRouter, Mods, Route},
     lobby::{ViewerSocket, profile_id},
     macdecode::Picture,
@@ -492,15 +491,15 @@ fn modifier_tracker_handles_generic_flags_and_zero_keycode() {
 #[test]
 fn game_mouse_chord_triggers_shortcut_on_mac() {
     assert!(Shortcut::GameMouse.supported_on_current_platform());
-    let keys = Hotkeys::default();
+    let prefs = KeyboardPrefs::default();
     let mods = Mods { ctrl: true, alt: true, shift: true, win: false };
     let vk = u32::from(b'G');
-    assert_eq!(keys::shortcut(keys, vk, mods, true), Some(Shortcut::GameMouse));
+    assert_eq!(keys::shortcut(prefs.actions, vk, mods, true), Some(Shortcut::GameMouse));
     let mut router = KeyRouter::default();
-    assert_eq!(router.appkit_down(vk, 0x22, false, mods, keys), (None, Route::Shortcut(Shortcut::GameMouse)));
-    assert_eq!(router.appkit_down(vk, 0x22, true, mods, keys), (None, Route::Drop));
-    assert_eq!(router.route(vk, 0x22, false, mods, keys), Route::Drop);
-    let custom = keys.with(Shortcut::GameMouse, Some("Ctrl+Alt+Shift+K".parse().unwrap())).unwrap();
+    assert_eq!(router.appkit_down(vk, 0x22, false, mods, prefs), (None, Route::Shortcut(Shortcut::GameMouse)));
+    assert_eq!(router.appkit_down(vk, 0x22, true, mods, prefs), (None, Route::Drop));
+    assert_eq!(router.route(vk, 0x22, false, mods, prefs), Route::Drop);
+    let custom = prefs.actions.with(Shortcut::GameMouse, Some("Ctrl+Alt+Shift+K".parse().unwrap())).unwrap();
     assert_eq!(keys::shortcut(custom, b'K'.into(), mods, true), Some(Shortcut::GameMouse));
     assert_eq!(keys::shortcut(custom, b'Q'.into(), mods, true), Some(Shortcut::Quit));
 }
@@ -540,7 +539,8 @@ thread_local! {
     static ROUTER: RefCell<KeyRouter> = RefCell::new(KeyRouter::default());
     static MOD_TRACKER: Cell<ModifierTracker> = const { Cell::new(ModifierTracker::empty()) };
     static MOD_SWAP: RefCell<keys::ModSwapLatch> = RefCell::new(keys::ModSwapLatch::default());
-    static HOTKEYS: Cell<Hotkeys> = Cell::new(Hotkeys::default());
+    static HOTKEYS: Cell<KeyboardPrefs> = Cell::new(KeyboardPrefs::default());
+    static PASSTHROUGH_PAUSED: Cell<bool> = const { Cell::new(false) };
     static FORWARDED_BUTTONS: Cell<u8> = const { Cell::new(0) };
     static COMMITTED_SIZE: Cell<Option<(u32, u32)>> = const { Cell::new(None) };
     static ESC_HOLD_STATE: Cell<EscHold> = const { Cell::new(EscHold { since: None, fired: false }) };
@@ -555,22 +555,29 @@ static PROFILE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
 static INPUT_RELEASED: AtomicBool = AtomicBool::new(false);
 static MINIMIZE_LOCAL: AtomicBool = AtomicBool::new(false);
 
-static SETTINGS: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+static SETTINGS_PATH: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 
 /// Local shortcuts use physical modifiers regardless of the PC command-key preference.
 pub fn init_keys(key: &std::path::Path) {
     let _ = PROFILE.set(profile_id(key));
-    let _ = SETTINGS.set(crate::store::settings_path(key));
+    let _ = SETTINGS_PATH.set(crate::store::settings_path(key));
     reload_hotkeys();
 }
 
 fn reload_hotkeys() {
-    let Some(path) = SETTINGS.get() else { return };
-    match crate::store::Settings::try_load(path) {
-        Ok(Some(settings)) => HOTKEYS.set(settings.hotkeys),
-        Ok(None) => {}
-        Err(e) => log!("settings: {e:#}"),
+    let Some(path) = SETTINGS_PATH.get() else { return };
+    match crate::store::Settings::load_read_only(path) {
+        Ok(s) => HOTKEYS.set(s.keyboard_prefs()),
+        Err(e) => crate::log!("mac viewer: failed to reload hotkeys: {e:#}"),
     }
+}
+
+fn effective_keyboard_prefs() -> KeyboardPrefs {
+    let mut prefs = HOTKEYS.get();
+    if PASSTHROUGH_PAUSED.get() {
+        prefs.local_passthrough = hotkeys::LocalPassthrough::EMPTY;
+    }
+    prefs
 }
 
 /// mac_to_scan is the inverse of the Mac injector: its wire Ctrl already means ⌘.
@@ -650,7 +657,7 @@ fn local_mods(ev: &NSEvent) -> Mods {
 
 fn custom_shortcut(ev: &NSEvent) -> Option<Shortcut> {
     let vk = crate::hotkeys::mac::vk(ev.keyCode())?;
-    keys::shortcut(HOTKEYS.get(), vk.into(), local_mods(ev), true)
+    keys::shortcut(HOTKEYS.get().actions, vk.into(), local_mods(ev), true)
 }
 
 fn is_key_window() -> bool {
@@ -950,12 +957,16 @@ define_class!(
 
         #[unsafe(method(keyDown:))]
         fn key_down(&self, ev: &NSEvent) {
-            self.key(ev, true);
+            if !self.key(ev, true) {
+                let _: () = unsafe { msg_send![super(self), keyDown: ev] };
+            }
         }
 
         #[unsafe(method(keyUp:))]
         fn key_up(&self, ev: &NSEvent) {
-            self.key(ev, false);
+            if !self.key(ev, false) {
+                let _: () = unsafe { msg_send![super(self), keyUp: ev] };
+            }
         }
 
         #[unsafe(method(performKeyEquivalent:))]
@@ -964,12 +975,13 @@ define_class!(
                 false
             } else {
                 let mods = local_mods(ev);
-                if (mods.ctrl && mods.win || INPUT_RELEASED.load(Ordering::Acquire)) && custom_shortcut(ev).is_none() {
+                if (mods.ctrl && mods.win || INPUT_RELEASED.load(Ordering::Acquire))
+                    && custom_shortcut(ev).is_none()
+                {
                     false // Leave AppKit menu equivalents available.
                 } else {
                     // ⌘ shortcuts go to the host, not to the menus.
-                    self.key(ev, true);
-                    true
+                    self.key(ev, true)
                 }
             }
         }
@@ -1149,7 +1161,7 @@ impl PictureView {
             && win.firstResponder().is_some_and(|r| std::ptr::eq(&*r, self as &NSResponder))
     }
 
-    fn key(&self, ev: &NSEvent, down: bool) {
+    fn key(&self, ev: &NSEvent, down: bool) -> bool {
         let key = ev.keyCode();
         if key == 0x35 && window::game_mouse::active() {
             let mut hold = ESC_HOLD_STATE.get();
@@ -1159,21 +1171,29 @@ impl PictureView {
                 leave_game_mouse(true);
             }
         }
-        let Some(scan) = key_scan(key, down) else { return };
+        let Some(scan) = key_scan(key, down) else { return true };
         let vk = u32::from(crate::hotkeys::mac::vk(key).unwrap_or(0));
         let mods = local_mods(ev);
         let repeat = down && ev.isARepeat();
-        let (release, route) = ROUTER.with_borrow_mut(|r| {
-            if down {
-                r.appkit_down(vk, scan, repeat, mods, HOTKEYS.get())
+        let prefs = effective_keyboard_prefs();
+        let (release, route, release_mods) = ROUTER.with_borrow_mut(|r| {
+            let (release, route) = if down {
+                r.appkit_down(vk, scan, repeat, mods, prefs)
             } else {
-                (None, r.route(vk, scan, false, mods, HOTKEYS.get()))
-            }
+                (None, r.route(vk, scan, false, mods, prefs))
+            };
+            (release, route, r.take_passthrough_release())
         });
-        if let Some(scan) = release && !INPUT_RELEASED.load(Ordering::Acquire) {
-            window::send_input(Msg::Key { scan, down: false });
+        if !INPUT_RELEASED.load(Ordering::Acquire) {
+            if let Some(scan) = release {
+                window::send_input(Msg::Key { scan, down: false });
+            }
+            for mod_scan in release_mods {
+                window::send_input(Msg::Key { scan: mod_scan, down: false });
+            }
         }
         match route {
+            Route::Local => return false,
             Route::Shortcut(action) => run_shortcut(action),
             Route::Monitor(m) if !window::is_closed() => {
                 release_all();
@@ -1184,6 +1204,7 @@ impl PictureView {
             }
             _ => {}
         }
+        true
     }
 
     fn pointer(&self, ev: &NSEvent) {
@@ -1321,6 +1342,7 @@ enum Panel {
     Picture,
     Sound,
     Pull,
+    Passthrough,
 }
 
 impl Panel {
@@ -1331,6 +1353,7 @@ impl Panel {
             Self::Picture => tr("画面", "Picture"),
             Self::Sound => tr("声音", "Sound"),
             Self::Pull => tr("拉窗口到当前屏", "Move Window to This Display"),
+            Self::Passthrough => tr("快捷键透传", "Hotkey passthrough"),
         }
     }
 }
@@ -1593,6 +1616,7 @@ const PRIVACY_MODE_HEADER_TAG: isize = 0x5243_0103;
 const PRIVACY_MODE_OVERLAY_TAG: isize = 0x5243_0104;
 const PRIVACY_MODE_PHYSICAL_TAG: isize = 0x5243_0105;
 const UNLOCK_NOW_TAG: isize = 0x5243_0106;
+const PASSTHROUGH_PARENT_TAG: isize = 0x5243_0107;
 /// The "Privacy Screen" item's tag: what clicking it asks for, as shown when the
 /// menu opened (the state may change before the click).
 const PRIVACY_TURN_ON: isize = 1;
@@ -1627,6 +1651,11 @@ fn update_privacy_rows(menu: &NSMenu) {
     if let Some(unlock) = menu.itemWithTag(UNLOCK_NOW_TAG) {
         unlock.setHidden(!(window::input() && window::remote_can_unlock()));
     }
+    if let Some(parent) = menu.itemWithTag(PASSTHROUGH_PARENT_TAG) {
+        let active = !HOTKEYS.get().local_passthrough.is_empty() && !PASSTHROUGH_PAUSED.get();
+        let sub = if active { tr("已开启", "On") } else { tr("已关闭", "Off") };
+        set_subtitle(&parent, Some(sub));
+    }
 }
 
 // Preserve identity across language changes and AppKit's toolbar overflow copies:
@@ -1636,7 +1665,7 @@ fn panel_tag(panel: Panel) -> isize {
 }
 
 fn panel_kind(menu: &NSMenu) -> Option<Panel> {
-    [Panel::Status, Panel::Displays, Panel::Picture, Panel::Sound, Panel::Pull]
+    [Panel::Status, Panel::Displays, Panel::Picture, Panel::Sound, Panel::Pull, Panel::Passthrough]
         .into_iter()
         .find(|panel| menu.itemWithTag(panel_tag(*panel)).is_some())
 }
@@ -1752,6 +1781,47 @@ fn panel_rows(kind: Panel, window_baseline: Option<u64>) -> Vec<Row> {
                 rows.push(Row::Separator);
                 rows.push(Row::Note(why));
             }
+            rows
+        }
+        Panel::Passthrough => {
+            let lp = HOTKEYS.get().local_passthrough;
+            let configured = !lp.is_empty();
+            let active = configured && !PASSTHROUGH_PAUSED.get();
+            let input = window::input();
+            let note = if !input {
+                tr("只读会话不能更改快捷键透传", "Read-only session cannot change passthrough")
+            } else if !configured {
+                tr("尚未在设置中添加透传按键", "No passthrough keys configured yet")
+            } else if active {
+                tr("以下按键直接交由本机处理", "Listed keys pass directly to local OS")
+            } else {
+                tr("本次会话已暂停，按键照常发往远端", "Paused for this session; keys go to host")
+            };
+            let mut rows = vec![
+                Row::Option {
+                    title: if active {
+                        tr("关闭快捷键透传", "Turn Off Hotkey Passthrough").into()
+                    } else {
+                        tr("开启快捷键透传", "Turn On Hotkey Passthrough").into()
+                    },
+                    subtitle: Some(note.into()),
+                    icon: Some("keyboard"),
+                    action: Action::TogglePassthrough,
+                    checked: active,
+                    enabled: input && configured,
+                },
+                Row::Separator,
+            ];
+            if configured {
+                rows.push(Row::Section(tr("已配置按键", "Configured Keys").into()));
+                for key in lp.keys() {
+                    rows.push(Row::Note(key.label()));
+                }
+            } else {
+                rows.push(Row::Note(tr("暂未添加透传快捷键", "No passthrough keys added").into()));
+            }
+            rows.push(Row::Separator);
+            rows.push(Row::Note(tr("可在大厅「设置」中修改", "Configure in Lobby Settings").into()));
             rows
         }
         Panel::Pull => {
@@ -1870,6 +1940,11 @@ fn choose_session(action: &Action, window_baseline: Option<u64>) {
         }
         DismissVdisplayError => window::clear_vdisplay_error(),
         DismissPrivacyError => window::clear_privacy_error(),
+        TogglePassthrough => {
+            if window::input() && !HOTKEYS.get().local_passthrough.is_empty() {
+                PASSTHROUGH_PAUSED.set(!PASSTHROUGH_PAUSED.get());
+            }
+        }
         Move(hwnd, to, shown_revision) if window::input() => {
             let Some((revision, windows)) = window_baseline.and_then(window::remote_windows_since) else {
                 return;
@@ -2698,7 +2773,7 @@ define_class!(
             }
             let alert = NSAlert::new(self.mtm());
             alert.setMessageText(&NSString::from_str(tr("快捷键指南", "Keyboard Shortcuts")));
-            let bindings = HOTKEYS.get();
+            let bindings = HOTKEYS.get().actions;
             let mut shortcuts = String::new();
             for action in Shortcut::ALL {
                 if !action.supported_on_current_platform() { continue; }
@@ -3224,6 +3299,12 @@ fn session(mtm: MainThreadMarker, target: &Target, shortcuts: bool, keep: bool) 
             set_menu_icon(&clip, "doc.on.clipboard");
             session.addItem(&clip);
         }
+        let pt_parent = item(mtm, Panel::Passthrough.title(), None, "", None);
+        pt_parent.setTag(PASSTHROUGH_PARENT_TAG);
+        set_menu_icon(&pt_parent, "keyboard");
+        pt_parent.setSubmenu(Some(&dynamic_menu(mtm, target, Panel::Passthrough)));
+        session.addItem(&pt_parent);
+        update_privacy_rows(&session);
         session.addItem(&NSMenuItem::separatorItem(mtm));
     }
     let status_item = item(mtm, Panel::Status.title(), None, "", None);
@@ -3963,7 +4044,6 @@ pub fn run_loop() {
             }
             let (reload, mut minimize) = socket.take();
             if reload {
-                release_all();
                 reload_hotkeys();
             }
             if MINIMIZE_LOCAL.swap(false, Ordering::AcqRel) {

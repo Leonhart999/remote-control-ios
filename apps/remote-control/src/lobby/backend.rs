@@ -1999,21 +1999,7 @@ impl Backend {
             .map_err(|e| anyhow!(e))
     }
 
-    pub(super) fn set_hotkeys(&self, old: crate::hotkeys::Hotkeys, next: crate::hotkeys::Hotkeys) -> Result<()> {
-        use crate::hotkeys::Action;
-        if let Err(e) = super::tray::set_boss_key(next.get(Action::Boss)) {
-            // A startup registration conflict must not block unrelated session settings.
-            if cfg!(windows) || old.get(Action::Boss) != next.get(Action::Boss) {
-                return Err(e);
-            }
-            log!("lobby: global shortcut still unavailable: {e:#}");
-        }
-        if let Err(e) = self.sh.request(&format!("set-hotkeys\t{}", next.ipc_fields())) {
-            if let Err(rollback) = super::tray::set_boss_key(old.get(Action::Boss)) {
-                return Err(e.context(format!("could not restore previous global shortcut: {rollback}")));
-            }
-            return Err(e);
-        }
+    fn notify_hotkeys_reload(&self) {
         #[cfg(unix)]
         super::tray::reload_hotkeys();
         #[cfg(windows)]
@@ -2030,6 +2016,35 @@ impl Backend {
                 }
             }
         }
+    }
+
+    pub(super) fn set_hotkeys(&self, old: crate::hotkeys::Hotkeys, next: crate::hotkeys::Hotkeys) -> Result<()> {
+        use crate::hotkeys::Action;
+        if let Err(e) = super::tray::set_boss_key(next.get(Action::Boss)) {
+            // A startup registration conflict must not block unrelated session settings.
+            if cfg!(windows) || old.get(Action::Boss) != next.get(Action::Boss) {
+                return Err(e);
+            }
+            log!("lobby: global shortcut still unavailable: {e:#}");
+        }
+        if let Err(e) = self.sh.request(&format!("set-hotkeys\t{}", next.ipc_fields())) {
+            if let Err(rollback) = super::tray::set_boss_key(old.get(Action::Boss)) {
+                return Err(e.context(format!("could not restore previous global shortcut: {rollback}")));
+            }
+            return Err(e);
+        }
+        self.notify_hotkeys_reload();
+        Ok(())
+    }
+
+    pub(super) fn local_passthrough(&self) -> Result<crate::hotkeys::LocalPassthrough> {
+        let field = self.sh.request("local-passthrough")?;
+        crate::hotkeys::LocalPassthrough::parse_csv(&field).map_err(|e| anyhow!(e))
+    }
+
+    pub(super) fn set_local_passthrough(&self, lp: crate::hotkeys::LocalPassthrough) -> Result<()> {
+        self.sh.request(&format!("set-local-passthrough\t{}", lp.ipc_field()))?;
+        self.notify_hotkeys_reload();
         Ok(())
     }
 

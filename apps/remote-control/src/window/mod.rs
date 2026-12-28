@@ -221,7 +221,8 @@ const BOSS_HIDDEN_PROP: PCWSTR = w!("remote-control.boss-hidden");
 #[derive(Default)]
 struct ViewerProfile {
     identity: OnceLock<(usize, std::path::PathBuf)>,
-    hotkeys: RwLock<crate::hotkeys::Hotkeys>,
+    keyboard_prefs: RwLock<crate::hotkeys::KeyboardPrefs>,
+    passthrough_paused: AtomicBool,
     boss_available: AtomicBool,
 }
 pub(crate) struct WindowUi {
@@ -264,16 +265,42 @@ fn reload_hotkeys() {
     let win = current_instance();
     if let Some((_, path)) = win.profile.identity.get() {
         let next = match crate::store::Settings::load_read_only(path) {
-            Ok(settings) => settings.hotkeys,
+            Ok(settings) => settings.keyboard_prefs(),
             Err(e) => { crate::log!("viewer hotkeys: {e:#}"); return; }
         };
-        *win.profile.hotkeys.write().unwrap() = next;
+        *win.profile.keyboard_prefs.write().unwrap() = next;
         if game_mouse::active() { show_title(hwnd()); } else { crate::toolbar::refresh(); }
     }
 }
 
+pub(crate) fn viewer_keyboard_prefs() -> crate::hotkeys::KeyboardPrefs {
+    let win = current_instance();
+    let mut prefs = *win.profile.keyboard_prefs.read().unwrap();
+    if win.profile.passthrough_paused.load(Ordering::Relaxed) {
+        prefs.local_passthrough = crate::hotkeys::LocalPassthrough::EMPTY;
+    }
+    prefs
+}
+
 pub(crate) fn viewer_hotkeys() -> crate::hotkeys::Hotkeys {
-    *current_instance().profile.hotkeys.read().unwrap()
+    current_instance().profile.keyboard_prefs.read().unwrap().actions
+}
+
+pub(crate) fn viewer_configured_passthrough() -> crate::hotkeys::LocalPassthrough {
+    current_instance().profile.keyboard_prefs.read().unwrap().local_passthrough
+}
+
+pub(crate) fn local_passthrough_paused() -> bool {
+    current_instance().profile.passthrough_paused.load(Ordering::Relaxed)
+}
+
+pub(crate) fn toggle_local_passthrough_enabled() -> bool {
+    let win = current_instance();
+    if win.profile.keyboard_prefs.read().unwrap().local_passthrough.is_empty() {
+        return false;
+    }
+    win.profile.passthrough_paused.fetch_xor(true, Ordering::Relaxed);
+    true
 }
 
 pub(crate) fn boss_hidden() -> bool {

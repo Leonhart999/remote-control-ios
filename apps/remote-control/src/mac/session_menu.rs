@@ -23,6 +23,7 @@ pub(super) enum Action {
     RememberVdisplays,
     DismissVdisplayError,
     DismissPrivacyError,
+    TogglePassthrough,
     Move(u64, String, u64),
     Create(VdisplaySpec, bool),
     CustomVdisplay,

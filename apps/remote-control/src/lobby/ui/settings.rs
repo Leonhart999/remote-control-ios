@@ -1,15 +1,51 @@
 use super::*;
-use crate::hotkeys::Action;
+use crate::hotkeys::{Action, LocalPassthrough, PassthroughError};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RecordTarget {
+    Action(Action),
+    LocalPassthrough,
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct HotkeyRecording {
-    action: Action,
+    target: RecordTarget,
     boss_was_registered: bool,
 }
 
 impl HotkeyRecording {
     fn restore_boss(self) -> bool {
-        self.boss_was_registered || self.action == Action::Boss
+        self.boss_was_registered || self.target == RecordTarget::Action(Action::Boss)
+    }
+}
+
+fn action_short_name(action: Action) -> &'static str {
+    match action {
+        #[cfg(windows)]
+        Action::Boss => tr("老板键", "Boss mode"),
+        #[cfg(not(windows))]
+        Action::Boss => tr("最小化 / 恢复本机窗口", "Minimize / restore local windows"),
+        Action::Fullscreen => tr("进入 / 退出全屏", "Toggle fullscreen"),
+        Action::Release => tr("释放键鼠焦点", "Release input"),
+        Action::Sas => tr("发送 Ctrl+Alt+Del", "Send Ctrl+Alt+Del"),
+        Action::Quit => tr("退出远程会话", "Quit session"),
+        Action::GameMouse => tr("切换游戏鼠标", "Toggle game mouse"),
+    }
+}
+
+fn passthrough_err_msg(err: PassthroughError) -> String {
+    match err {
+        PassthroughError::Unsupported => tr("不支持该快捷键", "Shortcut is not supported").into(),
+        PassthroughError::Duplicate => tr("该快捷键已在列表中", "Shortcut is already in the list").into(),
+        PassthroughError::Full => tr("透传快捷键数量已达上限", "Maximum number of passthrough shortcuts reached").into(),
+        PassthroughError::Conflict(act) => {
+            let name = action_short_name(act);
+            if is_en() {
+                format!("Conflicts with \"{name}\"")
+            } else {
+                format!("与「{name}」冲突")
+            }
+        }
     }
 }
 
@@ -42,18 +78,48 @@ impl App {
             }
         }
         let Some(keys) = self.hotkeys else { return };
+        if self.local_passthrough.is_none() && !self.local_passthrough_load_failed {
+            match self.b.local_passthrough() {
+                Ok(lp) => self.local_passthrough = Some(lp),
+                Err(e) => {
+                    self.local_passthrough_load_failed = true;
+                    self.toast(Tone::Err, format!("{e:#}"));
+                }
+            }
+        }
         let mut update = None;
-        if let Some(HotkeyRecording { action, .. }) = self.recording
+        let mut update_lp: Option<LocalPassthrough> = None;
+        if let Some(recording) = self.recording
             && let Some((vk, mods)) = host::recorded_hotkey()
         {
             if (vk, mods) == (0x1b, 0) {
                 self.cancel_hotkey_recording();
-            } else if mods == 0 && matches!(vk, 0x08 | 0x2e) {
-                update = Some(keys.with(action, None).expect("disabling cannot create a conflict"));
             } else {
-                match Hotkey::from_vk(vk, mods).and_then(|key| keys.with(action, Some(key))) {
-                    Ok(next) => update = Some(next),
-                    Err(e) => self.toast(Tone::Err, e.to_owned()),
+                match recording.target {
+                    RecordTarget::Action(action) => {
+                        if mods == 0 && matches!(vk, 0x08 | 0x2e) {
+                            update = Some(keys.with(action, None).expect("disabling cannot create a conflict"));
+                        } else {
+                            match Hotkey::from_vk(vk, mods).and_then(|key| keys.with(action, Some(key))) {
+                                Ok(next) => {
+                                    if self.local_passthrough.is_some_and(|lp| lp.validate_against(next).is_err()) {
+                                        self.toast(Tone::Err, tr("与「快捷键透传」冲突", "Conflicts with a passthrough hotkey"));
+                                    } else {
+                                        update = Some(next);
+                                    }
+                                }
+                                Err(e) => self.toast(Tone::Err, e.to_owned()),
+                            }
+                        }
+                    }
+                    RecordTarget::LocalPassthrough => {
+                        if let Some(lp) = self.local_passthrough {
+                            match lp.add(vk, mods, keys) {
+                                Ok(next) => update_lp = Some(next),
+                                Err(e) => self.toast(Tone::Err, passthrough_err_msg(e)),
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -68,24 +134,31 @@ impl App {
             format!("老板键 {boss_summary} · 全屏 {fs_summary}")
         };
         let open = self.hotkeys_open;
-        let current_rec = self.recording.map(|r| r.action);
+        let lp_open = self.passthrough_open && self.local_passthrough.is_some();
+        let current_rec = self.recording.map(|r| r.target);
+        let lp = self.local_passthrough;
+        let recording_lp = current_rec == Some(RecordTarget::LocalPassthrough);
         let mut toggle_open = false;
-        let mut start_record: Option<Action> = None;
+        let mut toggle_lp_open = false;
+        let mut start_record: Option<RecordTarget> = None;
         let mut cancel_record = false;
+        let mut retry_lp = false;
+        let mut remove_lp: Option<Hotkey> = None;
+        let mut clear_lp = false;
         group(ui, |ui| {
             let c = pal();
-            Item::new(Lead::Icon(ic::KEYBOARD), tr("本地快捷键", "Local shortcuts"))
+            let open_lbl = tr("自定义", "Customize");
+            let close_lbl = tr("收起", "Hide");
+            let toggle_min_w = {
+                let w1 = ui.painter().layout_no_wrap(open_lbl.into(), font(12.0), Color32::PLACEHOLDER).size().x;
+                let w2 = ui.painter().layout_no_wrap(close_lbl.into(), font(12.0), Color32::PLACEHOLDER).size().x;
+                w1.max(w2) + 36.0
+            };
+            Item::new(Lead::Icon(ic::KEYBOARD), tr("软件快捷键", "App shortcuts"))
                 .desc(&summary)
                 .first(true)
                 .right_width(120.0)
                 .show(ui, |ui| {
-                    let open_lbl = tr("自定义", "Customize");
-                    let close_lbl = tr("收起", "Hide");
-                    let toggle_min_w = {
-                        let w1 = ui.painter().layout_no_wrap(open_lbl.into(), font(12.0), Color32::PLACEHOLDER).size().x;
-                        let w2 = ui.painter().layout_no_wrap(close_lbl.into(), font(12.0), Color32::PLACEHOLDER).size().x;
-                        w1.max(w2) + 36.0
-                    };
                     let (toggle_label, toggle_icon) = if open {
                         (close_lbl, ic::CHEVRON_UP)
                     } else {
@@ -111,14 +184,10 @@ impl App {
                                 tr("最小化窗口（全局键不可用）", "Minimize (global unavailable)"),
                             #[cfg(not(windows))]
                             Action::Boss => tr("最小化 / 恢复本机窗口（全局）", "Minimize / restore local windows (global)"),
-                            Action::Fullscreen => tr("进入 / 退出全屏", "Toggle fullscreen"),
-                            Action::Release => tr("释放键鼠焦点", "Release input"),
-                            Action::Sas => tr("发送 Ctrl+Alt+Del", "Send Ctrl+Alt+Del"),
-                            Action::Quit => tr("退出远程会话", "Quit session"),
-                            Action::GameMouse => tr("切换游戏鼠标", "Toggle game mouse"),
+                            other => action_short_name(other),
                         };
                         let binding = keys.get(action);
-                        let recording = current_rec == Some(action);
+                        let recording = current_rec == Some(RecordTarget::Action(action));
                         let (row_rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::hover());
                         if i > 0 {
                             ui.painter().hline(row_rect.x_range(), row_rect.top(), Stroke::new(1.0, c.sep));
@@ -153,7 +222,7 @@ impl App {
                                         Btn::new(&text).look(Look::Ghost)
                                     };
                                     if btn.height(26.0).show(ui).clicked() {
-                                        start_record = Some(action);
+                                        start_record = Some(RecordTarget::Action(action));
                                     }
                                 }
                             },
@@ -161,7 +230,7 @@ impl App {
                     }
                     ui.add_space(6.0);
                     let (foot_rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
-                    let hint = if current_rec.is_some() {
+                    let hint = if matches!(current_rec, Some(RecordTarget::Action(_))) {
                         if cfg!(target_os = "macos") {
                             tr("按组合键保存 · ⌫ 禁用 · Esc 取消", "Press keys to save · Delete disables · Esc cancels")
                         } else {
@@ -191,18 +260,120 @@ impl App {
                     }
                 });
             });
+            let lp_summary = match lp {
+                Some(lp) if !lp.is_empty() => {
+                    let keys: Vec<Hotkey> = lp.keys().collect();
+                    let shown: Vec<String> = keys.iter().take(4).map(|hk| hk.label()).collect();
+                    let head = shown.join(" · ");
+                    if keys.len() > 4 {
+                        if is_en() {
+                            format!("{head} · +{} more", keys.len() - 4)
+                        } else {
+                            format!("{head} · 等 {} 个", keys.len())
+                        }
+                    } else {
+                        head
+                    }
+                }
+                _ => tr("远控时透传给本机系统，不发往远端", "Pass through to local system during remote control").to_owned(),
+            };
+            Item::new(Lead::Icon(ic::DESKTOP), tr("快捷键透传", "Hotkey passthrough"))
+                .desc(&lp_summary)
+                .first(false)
+                .right_width(120.0)
+                .show(ui, |ui| {
+                    if lp.is_none() {
+                        if Btn::new(tr("重试", "Retry")).height(28.0).show(ui).clicked() {
+                            retry_lp = true;
+                        }
+                    } else {
+                        let (toggle_label, toggle_icon) = if lp_open {
+                            (close_lbl, ic::CHEVRON_UP)
+                        } else {
+                            (open_lbl, ic::CHEVRON_DOWN)
+                        };
+                        if Btn::new(toggle_label).trail_icon(toggle_icon).min_width(toggle_min_w).height(28.0).show(ui).clicked() {
+                            toggle_lp_open = true;
+                        }
+                    }
+                });
+            reveal(ui, Id::new("passthrough-drawer"), lp_open, 0.0, |ui| {
+                if let Some(lp) = lp {
+                    let top = ui.cursor().top();
+                    ui.painter().hline(ui.max_rect().x_range(), top, Stroke::new(1.0, c.sep));
+                    Frame::NONE.inner_margin(Margin { left: 48, right: 20, top: 8, bottom: 10 }).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                            for hk in lp.keys() {
+                                let text = format!("{}  ×", hk.label());
+                                if Btn::new(&text).height(26.0).show(ui).clicked() {
+                                    remove_lp = Some(hk);
+                                }
+                            }
+                            if recording_lp {
+                                if Btn::new(tr("按下快捷键…", "Press shortcut…"))
+                                    .look(Look::Primary)
+                                    .height(26.0)
+                                    .show(ui)
+                                    .clicked()
+                                {
+                                    cancel_record = true;
+                                }
+                            } else if Btn::new(tr("+ 添加", "+ Add")).height(26.0).show(ui).clicked() {
+                                start_record = Some(RecordTarget::LocalPassthrough);
+                            }
+                        });
+                        ui.add_space(6.0);
+                        let (foot_rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
+                        let hint = if recording_lp {
+                            tr("按任意单键或组合键保存 · Esc 取消", "Press any key or shortcut to save · Esc cancels")
+                        } else if lp.is_empty() {
+                            tr("远控时透传给本机系统，不发往远端 · 支持任意单键与组合键", "Passed to local system during remote control · single keys or combos")
+                        } else {
+                            tr("点击按键可移除 · 支持任意单键与组合键", "Click a shortcut to remove · single keys or combos")
+                        };
+                        ui.painter().text(foot_rect.left_center(), Align2::LEFT_CENTER, hint, font(12.0), c.text2);
+                        if !lp.is_empty() {
+                            ui.scope_builder(
+                                UiBuilder::new().max_rect(foot_rect).layout(Layout::right_to_left(Align::Center)),
+                                |ui| {
+                                    if Btn::new(tr("清空", "Clear"))
+                                        .look(Look::Ghost)
+                                        .height(26.0)
+                                        .enabled(current_rec.is_none())
+                                        .show(ui)
+                                        .clicked()
+                                    {
+                                        clear_lp = true;
+                                    }
+                                },
+                            );
+                        }
+                    });
+                }
+            });
         });
+        if retry_lp {
+            self.local_passthrough_load_failed = false;
+        }
         if toggle_open {
             self.hotkeys_open = !self.hotkeys_open;
-            if !self.hotkeys_open {
+            if !self.hotkeys_open && matches!(self.recording.map(|r| r.target), Some(RecordTarget::Action(_))) {
+                self.cancel_hotkey_recording();
+            }
+        }
+        if toggle_lp_open {
+            self.passthrough_open = !self.passthrough_open;
+            if !self.passthrough_open && matches!(self.recording.map(|r| r.target), Some(RecordTarget::LocalPassthrough)) {
                 self.cancel_hotkey_recording();
             }
         }
         if cancel_record {
             self.cancel_hotkey_recording();
-        } else if let Some(action) = start_record {
+        } else if let Some(target) = start_record {
             if let Some(recording) = &mut self.recording {
-                recording.action = action;
+                recording.target = target;
             } else {
                 #[cfg(not(windows))]
                 let boss_was_registered = super::super::tray::boss_registered();
@@ -218,12 +389,20 @@ impl App {
                 });
                 match super::super::tray::set_boss_key(None) {
                     Ok(()) => {
-                        self.recording = Some(HotkeyRecording { action, boss_was_registered });
+                        self.recording = Some(HotkeyRecording { target, boss_was_registered });
                         host::record_hotkey(true);
                     }
                     Err(e) => self.toast(Tone::Err, format!("{e:#}")),
                 }
             }
+        }
+        if let Some(hk) = remove_lp
+            && let Some(lp) = self.local_passthrough
+        {
+            update_lp = Some(lp.remove(hk));
+        }
+        if clear_lp {
+            update_lp = Some(LocalPassthrough::EMPTY);
         }
         if let Some(next) = update {
             let recording = self.recording.take();
@@ -240,16 +419,25 @@ impl App {
                 }
             }
         }
+        if let Some(next) = update_lp {
+            self.cancel_hotkey_recording();
+            match self.b.set_local_passthrough(next) {
+                Ok(()) => self.local_passthrough = Some(next),
+                Err(e) => self.toast(Tone::Err, format!("{e:#}")),
+            }
+        }
     }
 }
 
 #[test]
 fn cancel_recording_restores_only_owned_or_edited_boss_key() {
-    let mut recording = HotkeyRecording { action: Action::Fullscreen, boss_was_registered: false };
+    let mut recording = HotkeyRecording { target: RecordTarget::Action(Action::Fullscreen), boss_was_registered: false };
     assert!(!recording.restore_boss());
-    recording.action = Action::Boss;
+    recording.target = RecordTarget::Action(Action::Boss);
     assert!(recording.restore_boss());
-    recording.action = Action::Release;
+    recording.target = RecordTarget::LocalPassthrough;
+    assert!(!recording.restore_boss());
+    recording.target = RecordTarget::Action(Action::Release);
     assert!(!recording.restore_boss());
     recording.boss_was_registered = true;
     assert!(recording.restore_boss());

@@ -520,6 +520,14 @@ impl Node {
             "set-hotkeys" => crate::hotkeys::Hotkeys::parse_fields(&f[1..])
                 .map_err(|err| anyhow!(err))
                 .and_then(|keys| self.sh.set_hotkeys(keys)),
+            #[cfg(feature = "desktop")]
+            "local-passthrough" if f.len() == 1 => Ok(self.sh.st.lock().unwrap().settings.local_passthrough.ipc_field()),
+            #[cfg(feature = "desktop")]
+            "set-local-passthrough" if f.len() <= 2 => {
+                crate::hotkeys::LocalPassthrough::parse_csv(f.get(1).copied().unwrap_or("-"))
+                    .map_err(|err| anyhow!(err))
+                    .and_then(|lp| self.sh.set_local_passthrough(lp))
+            }
             "set-file-save-dir" => {
                 let path = f.get(1).copied().unwrap_or("");
                 if f.len() > 2 || path.contains(['\r', '\n', '\0'])

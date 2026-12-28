@@ -823,6 +823,11 @@ pub(super) fn run_mon_action(st: &mut State, action: MonAction) -> MonEffect {
             };
             if saved.is_none() { return MonEffect::Unchanged; }
         }
+        MonAction::ToggleLocalPassthrough => {
+            if !window::input() || !window::toggle_local_passthrough_enabled() {
+                return MonEffect::Unchanged;
+            }
+        }
         MonAction::MoreGameMouse => {
             st.more_menu = false;
             st.more_guide = false;
