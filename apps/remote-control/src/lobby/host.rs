@@ -21,6 +21,7 @@ use egui_winit::winit::{
     dpi::LogicalSize,
     event::{ElementState, WindowEvent},
     event_loop::{ActiveEventLoop, ControlFlow, DeviceEvents, EventLoop, EventLoopProxy},
+    platform::windows::WindowAttributesExtWindows,
     window::{Theme, Window, WindowId},
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -59,7 +60,7 @@ use windows::{
                 DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice, IDXGIFactory2, IDXGISwapChain1,
             },
-            Gdi::{CreateSolidBrush, DeleteObject, HBRUSH, InvalidateRect, ScreenToClient},
+            Gdi::{InvalidateRect, ScreenToClient},
         },
         System::LibraryLoader::GetModuleHandleW,
         UI::{
@@ -68,14 +69,14 @@ use windows::{
                 GetAsyncKeyState, GetKeyState, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT, TrackMouseEvent,
             },
             WindowsAndMessaging::{
-                BringWindowToTop, CallNextHookEx, CallWindowProcW, EnableMenuItem, GCLP_HBRBACKGROUND, GWL_EXSTYLE,
+                BringWindowToTop, CallNextHookEx, CallWindowProcW, EnableMenuItem, GWL_EXSTYLE,
                 GWL_STYLE, GWLP_WNDPROC, GetClientRect, GetForegroundWindow, GetSystemMenu, GetWindowLongPtrW,
                 GetWindowLongW, GetWindowRect, HC_ACTION, HHOOK, HTCAPTION, HTCLIENT,
                 HTCLOSE, HTMAXBUTTON, HTMINBUTTON, HTTOP, IsIconic, IsWindowVisible, IsZoomed, KBDLLHOOKSTRUCT,
                 LLKHF_UP, MF_BYCOMMAND,
                 MF_ENABLED, MF_GRAYED, MINMAXINFO, NCCALCSIZE_PARAMS, PostMessageW, SC_CLOSE, SC_KEYMENU,
                 SC_MAXIMIZE, SC_MINIMIZE, SC_MOVE, SC_RESTORE, SC_SIZE, STYLESTRUCT, SW_RESTORE, SWP_FRAMECHANGED,
-                SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetClassLongPtrW, SetForegroundWindow,
+                SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow,
                 SetMenuDefaultItem, SetWindowLongPtrW, SetWindowLongW, SetWindowPos, SetWindowsHookExW, ShowWindow,
                 TPM_NONOTIFY, TPM_RETURNCMD, TrackPopupMenu, UnhookWindowsHookEx, WH_KEYBOARD_LL,
                 WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_CLOSE, WM_DPICHANGED, WM_DWMCOLORIZATIONCOLORCHANGED,
@@ -101,25 +102,6 @@ enum UserEvent {
 }
 
 static ORIG_WNDPROC: AtomicIsize = AtomicIsize::new(0);
-static CHROME_BRUSH: AtomicIsize = AtomicIsize::new(0);
-
-fn chrome_brush() -> HBRUSH {
-    let cur = CHROME_BRUSH.load(Ordering::Relaxed);
-    if cur != 0 {
-        return HBRUSH(cur as *mut _);
-    }
-    let created = unsafe { CreateSolidBrush(crate::gdi::rgb(theme::CHROME)) };
-    let val = created.0 as isize;
-    match CHROME_BRUSH.compare_exchange(0, val, Ordering::AcqRel, Ordering::Acquire) {
-        Ok(_) => created,
-        Err(existing) => {
-            unsafe {
-                let _ = DeleteObject(created.into());
-            }
-            HBRUSH(existing as *mut _)
-        }
-    }
-}
 
 // ---------------------------------------------------------------------------
 // The lobby's own title bar
@@ -640,12 +622,6 @@ unsafe extern "system" fn no_erase_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM,
 }
 
 fn install_no_erase(hwnd: HWND) {
-    let brush = chrome_brush();
-    if !brush.is_invalid() {
-        unsafe {
-            SetClassLongPtrW(hwnd, GCLP_HBRBACKGROUND, brush.0 as isize);
-        }
-    }
     let ours = no_erase_wndproc as *const () as isize;
     let current = unsafe { GetWindowLongPtrW(hwnd, GWLP_WNDPROC) };
     if current != 0 && current != ours {
@@ -657,7 +633,7 @@ fn install_no_erase(hwnd: HWND) {
 }
 
 // ---------------------------------------------------------------------------
-// D3D11 egui renderer (gamma-space B8G8R8A8_UNORM + DXGI_SWAP_EFFECT_SEQUENTIAL)
+// D3D11 egui renderer (gamma-space B8G8R8A8_UNORM + DirectComposition)
 // ---------------------------------------------------------------------------
 
 const HLSL: &str = r#"
@@ -1840,6 +1816,7 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, HWND) -> A> Runner<A, F> {
             .with_inner_size(LogicalSize::new(self.cfg.inner_size[0], self.cfg.inner_size[1]))
             .with_min_inner_size(LogicalSize::new(self.cfg.min_inner_size[0], self.cfg.min_inner_size[1]))
             .with_theme(Some(if theme::light() { Theme::Light } else { Theme::Dark }))
+            .with_no_redirection_bitmap(true)
             .with_visible(false);
         let window = Arc::new(event_loop.create_window(attrs).context("create lobby window")?);
 
