@@ -930,12 +930,16 @@ mod tests {
             UI::WindowsAndMessaging::{SendMessageW, SetForegroundWindow, WM_CAPTURECHANGED}};
         const NAME: &str = "gamepad::tests::two_window_poll_queries_isolate_detached_focus_release_and_close";
         const CHILD: &str = "RC_TEST_GAMEPAD_PARENT_HWND";
+        const CHILD_GROUP: &str = "RC_TEST_GAMEPAD_SESSION_GROUP";
         let state = |input| {
             let (tx, rx) = mpsc::unbounded_channel();
             (window::WindowState::new(CtrlTx::new(tx, Instant::now()), (160, 100), input, false), rx)
         };
         if let Ok(root) = std::env::var(CHILD) {
             window::set_parent(root.parse().unwrap());
+            if let Ok(group) = std::env::var(CHILD_GROUP) {
+                window::set_session_group_token(group.parse().unwrap());
+            }
             window::set_detached("secondary");
             window::create(state(false).0, "Gamepad test child", (160, 100)).unwrap();
             std::thread::spawn(|| {
@@ -945,6 +949,7 @@ mod tests {
             window::run_loop();
             return;
         }
+        let _ui_guard = window::test_ui_host_lock();
         struct Owned(window::ViewerWindowHandle, GamepadViewer);
         impl Drop for Owned {
             fn drop(&mut self) {
@@ -960,6 +965,9 @@ mod tests {
                 QualitySession::at(dir.join("q"), name, None, None),
                 AudioSession::at(dir.join("a"), name), name, (160, 100), true, || {}).unwrap();
             w.ready().unwrap();
+            // The fixture has no decoder. Simulate the first presented frame
+            // so the focus query exercises a viewer that can accept input.
+            w.picture_ready();
             let poll = GamepadViewer::start_with_window(s.ctrl.clone(), s.focused.clone(),
                 Arc::new(AtomicBool::new(true)), w.clone());
             (Owned(w, poll), s, rx)
@@ -967,9 +975,12 @@ mod tests {
         let (b, bs, mut br) = open("Gamepad test B");
         let (a, a_state, mut ar) = open("Gamepad test A");
         let fh_a = a.0.with(window::this_window);
+        let group_a = a.0.with(window::session_group_token);
         let fh_b = b.0.with(window::this_window);
         let mut child = Command::new(std::env::current_exe().unwrap()).args(["--exact", NAME])
-            .env(CHILD, fh_a.to_string()).stdin(Stdio::piped()).spawn().unwrap();
+            .env(CHILD, fh_a.to_string())
+            .env(CHILD_GROUP, group_a.to_string())
+            .stdin(Stdio::piped()).spawn().unwrap();
         let pid = child.id();
         let hub = crate::popout_link::ParentHub::default();
         let pipe = hub.writer(child.stdin.take().unwrap()).unwrap();

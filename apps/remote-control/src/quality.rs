@@ -167,7 +167,6 @@ static PRIMARY: std::sync::LazyLock<std::sync::RwLock<std::sync::Arc<QualitySess
     std::sync::LazyLock::new(|| std::sync::RwLock::new(std::sync::Arc::new(QualitySession::empty())));
 
 pub(crate) fn current() -> std::sync::Arc<QualitySession> {
-    #[cfg(windows)]
     if let Some(window) = crate::window::bound_instance() { return window.quality(); }
     PRIMARY.read().unwrap().clone()
 }
@@ -295,7 +294,7 @@ pub fn saved(device: &str) -> Choice {
 /// line's frame rate and bitrate (not saved). Before the window exists the
 /// screen is the one under the pointer.
 pub fn start(device: &str, fps: Option<u8>, mbps: Option<f64>, default_swap: bool) {
-    let session = QualitySession::at_with_default(path(), device, fps, mbps, default_swap);
+    let session = QualitySession::new_with_default(device, fps, mbps, default_swap);
     *PRIMARY.write().unwrap() = session;
 }
 
@@ -759,6 +758,10 @@ pub fn host_linux() -> bool {
 impl QualitySession {
     pub fn new(device: &str, fps: Option<u8>, mbps: Option<f64>) -> std::sync::Arc<Self> {
         Self::at(path(), device, fps, mbps)
+    }
+
+    pub(crate) fn new_with_default(device: &str, fps: Option<u8>, mbps: Option<f64>, default_swap: bool) -> std::sync::Arc<Self> {
+        Self::at_with_default(path(), device, fps, mbps, default_swap)
     }
 
     pub(crate) fn at(prefs: PathBuf, device: &str, fps: Option<u8>, mbps: Option<f64>) -> std::sync::Arc<Self> {

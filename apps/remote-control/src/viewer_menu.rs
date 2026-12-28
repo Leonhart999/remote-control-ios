@@ -1,4 +1,5 @@
 //! Desktop viewer menu presentation only. No commands, settings writes or host authorization.
+use std::collections::HashSet;
 use crate::i18n::tr;
 use crate::proto::{AudioCfg, MonitorDesc, Streaming, VDISP_KIND_AUTO, VDISP_KIND_PERSISTENT,
     VDRIVER_FAILED, VDRIVER_INSTALLED, VDRIVER_INSTALLING, VDRIVER_NOT_INSTALLED};
@@ -35,17 +36,127 @@ pub(crate) fn fmt_mbps(kbps: u32) -> String {
 }
 
 pub(crate) fn monitor_label(displays: &[MonitorDesc], index: usize) -> String {
+    display_label(displays, index, false)
+}
+
+fn display_label(displays: &[MonitorDesc], index: usize, compact: bool) -> String {
     let Some(m) = displays.get(index) else { return String::new() };
     let ordinal = || displays[..=index].iter().filter(|d| d.is_virtual == m.is_virtual).count();
     if !m.is_virtual {
+        if compact && m.primary { return tr("主屏", "Primary").into(); }
         let name = if m.primary { tr("主屏", "Primary Display") } else { tr("屏幕", "Display") };
         return format!("{name} {}", ordinal());
     }
     let n = if m.slot > 0 { usize::from(m.slot) } else { ordinal() };
+    if compact { return format!("{} {n}", tr("虚拟屏", "Virtual")); }
     let kind = if m.kind == VDISP_KIND_PERSISTENT { tr("常驻", "Pinned") }
         else if m.kind == VDISP_KIND_AUTO || m.protected { tr("兜底", "Fallback") }
         else { tr("临时", "Temp") };
     format!("{} {n} · {kind}", tr("虚拟屏", "Virtual Display"))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MonitorChip {
+    pub(crate) index: usize,
+    pub(crate) display_id: String,
+    pub(crate) label: String,
+    pub(crate) active: bool,
+    pub(crate) locked_by_privacy: bool,
+}
+
+pub(crate) struct MonitorBarState {
+    pub(crate) visible: bool,
+    pub(crate) chips: Vec<MonitorChip>,
+}
+
+pub(crate) enum MonitorBarAction<'a> { Select(&'a str), Prev, Next }
+
+/// An unchanged row also handles older hosts with empty or repeated IDs.
+/// A moved display must still be identifiable in the live roster.
+pub(crate) fn resolve_monitor_row(list: &[MonitorDesc], old_index: usize, id: &str) -> Option<usize> {
+    if list.get(old_index).is_some_and(|m| m.id == id) {
+        return Some(old_index);
+    }
+    resolve_monitor_bar_action(&MonitorBarAction::Select(id), list, old_index)
+}
+
+/// Use the owning session's existing per-display switch policy for the lock indicator.
+pub(crate) fn monitor_bar_state(
+    displays: &[MonitorDesc], current_index: usize, is_detached_window: bool,
+    privacy_locks_switch: impl Fn(&MonitorDesc, bool) -> bool,
+) -> MonitorBarState {
+    let chips = monitor_chips(displays, current_index, false, privacy_locks_switch);
+    MonitorBarState { visible: displays.len() > 1 && !is_detached_window, chips }
+}
+
+pub(crate) fn is_display_detached(detached_ids: &HashSet<String>, display: &MonitorDesc) -> bool {
+    !display.id.is_empty() && detached_ids.contains(&display.id)
+}
+
+pub(crate) fn remaining_display_count(displays: &[MonitorDesc], detached_ids: &HashSet<String>) -> usize {
+    displays.iter().filter(|m| !is_display_detached(detached_ids, m)).count()
+}
+
+pub(crate) fn monitor_tab_labels(
+    displays: &[MonitorDesc], current: usize, detached: bool, detached_ids: &HashSet<String>,
+    locked: impl Fn(&MonitorDesc, bool) -> bool,
+) -> Vec<MonitorChip> {
+    if detached || remaining_display_count(displays, detached_ids) <= 1 { return Vec::new(); }
+    let mut chips = monitor_chips(displays, current, true, locked);
+    chips.retain(|chip| !is_display_detached(detached_ids, &displays[chip.index]));
+    chips
+}
+
+pub(crate) fn fallback_display_after_detach(
+    displays: &[MonitorDesc], current_index: usize, detaching_id: &str, detached_ids: &HashSet<String>,
+    privacy_locks_switch: impl Fn(&MonitorDesc, bool) -> bool,
+) -> Option<usize> {
+    displays.get(current_index)?;
+    (current_index + 1..displays.len()).chain((0..current_index).rev()).find(|&i| {
+        let m = &displays[i];
+        m.id != detaching_id && !is_display_detached(detached_ids, m) && !privacy_locks_switch(m, false)
+    })
+}
+
+pub(crate) fn cycle_available_monitor(
+    displays: &[MonitorDesc], current_index: usize, step: isize, detached_ids: &HashSet<String>,
+) -> Option<usize> {
+    let available: Vec<_> = displays.iter().enumerate()
+        .filter(|(_, m)| !is_display_detached(detached_ids, m)).map(|(i, _)| i).collect();
+    if available.len() <= 1 { return None; }
+    let at = available.iter().position(|&i| i == current_index)?;
+    Some(available[(at as isize + step).rem_euclid(available.len() as isize) as usize])
+}
+
+fn monitor_chips(
+    displays: &[MonitorDesc], current: usize, compact: bool,
+    locked: impl Fn(&MonitorDesc, bool) -> bool,
+) -> Vec<MonitorChip> {
+    displays.iter().enumerate().map(|(i, display)| {
+        let active = i == current;
+        MonitorChip {
+            index: i, display_id: display.id.clone(), label: display_label(displays, i, compact),
+            active, locked_by_privacy: locked(display, active),
+        }
+    }).collect()
+}
+
+/// Resolves identity only. Dispatch still requires the owning session's live switch policy.
+pub(crate) fn resolve_monitor_bar_action(
+    action: &MonitorBarAction<'_>, displays: &[MonitorDesc], current_index: usize,
+) -> Option<usize> {
+    let step = match action {
+        MonitorBarAction::Select(id) => {
+            if id.is_empty() { return None; }
+            let mut matches = displays.iter().enumerate().filter(|(_, m)| m.id == *id);
+            let (index, _) = matches.next()?;
+            return matches.next().is_none().then_some(index);
+        }
+        MonitorBarAction::Prev => -1,
+        MonitorBarAction::Next => 1,
+    };
+    displays.get(current_index)?;
+    Some(crate::monitors::cycle(current_index, displays.len(), step))
 }
 
 pub(crate) fn picture_footer(live: Option<((u32, u32), Streaming)>) -> String {
@@ -285,6 +396,111 @@ mod tests {
     use super::*;
     use HostOs::*;
     use VdispSectionAction::*;
+
+    fn display(id: &str) -> MonitorDesc {
+        MonitorDesc { id: id.into(), ..Default::default() }
+    }
+
+    #[test]
+    fn monitor_bar_uses_existing_labels_and_session_privacy_for_each_chip() {
+        let list = [
+            MonitorDesc { primary: true, ..display("a") },
+            MonitorDesc { is_virtual: true, slot: 4, ..display("b") },
+            display("c"), MonitorDesc { is_virtual: true, ..display("d") },
+        ];
+        let labels = [tr("主屏", "Primary"), tr("虚拟屏 4", "Virtual 4"),
+            tr("屏幕 2", "Display 2"), tr("虚拟屏 2", "Virtual 2")];
+        for count in 0..=list.len() {
+            for detached in [false, true] {
+                let state = monitor_bar_state(&list[..count], 0, detached, |m, active| !active && !m.is_virtual);
+                assert_eq!(state.visible, count > 1 && !detached);
+                assert_eq!(state.chips.len(), count);
+                for (i, chip) in state.chips.iter().enumerate() {
+                    assert_eq!(chip.display_id, list[i].id);
+                    assert_eq!(chip.label, monitor_label(&list, i));
+                    assert_eq!(chip.active, i == 0);
+                    assert_eq!(chip.locked_by_privacy, i == 2);
+                }
+                let expected: Vec<_> = if state.visible {
+                    state.chips.iter().zip(labels).map(|(chip, label)| MonitorChip {
+                        label: label.into(), ..chip.clone()
+                    }).collect()
+                } else { Vec::new() };
+                assert_eq!(monitor_tab_labels(&list[..count], 0, detached, &HashSet::new(), |m, active| !active && !m.is_virtual), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn detached_chips_keep_source_rows_and_labels_and_collapse_at_one() {
+        let list = [display("a"), display("b"), display(""), display("d")];
+        let mut detached = HashSet::from(["b".to_owned(), String::new()]);
+        let labels = |ids: &HashSet<String>| monitor_tab_labels(&list, 2, false, ids, |_, _| false);
+        let chips = labels(&detached);
+        assert_eq!(chips.iter().map(|c| c.index).collect::<Vec<_>>(), [0, 2, 3]);
+        assert!(chips[1].active);
+        assert_eq!(chips[1].label, tr("屏幕 3", "Display 3"));
+        assert_eq!(remaining_display_count(&list, &detached), 3);
+        detached.extend(["a".to_owned(), "d".to_owned()]);
+        assert_eq!(remaining_display_count(&list, &detached), 1);
+        assert!(labels(&detached).is_empty());
+        assert_eq!(monitor_bar_state(&list, 2, false, |_, _| false).chips.len(), 4);
+    }
+
+    #[test]
+    fn detach_fallback_skips_children_and_privacy_locked_rows_before_looking_left() {
+        let list = [display("a"), display("b"), display("c"), display("d"), display("e")];
+        let detached = HashSet::from(["c".to_owned()]);
+        let fallback = |locked: &[&str]| fallback_display_after_detach(&list, 1, "b", &detached,
+            |m, active| { assert!(!active); locked.contains(&m.id.as_str()) });
+        assert_eq!(fallback(&[]), Some(3));
+        assert_eq!(fallback(&["d"]), Some(4));
+        assert_eq!(fallback(&["d", "e"]), Some(0));
+        assert_eq!(fallback(&["a", "d", "e"]), None);
+    }
+
+    #[test]
+    fn cycle_wraps_live_rows_only_and_needs_two() {
+        let list = [display("a"), display("b"), display("c"), display("d")];
+        let mut detached = HashSet::from(["b".to_owned()]);
+        let cycle = |i, step, ids: &_| cycle_available_monitor(&list, i, step, ids);
+        assert_eq!(cycle(0, 1, &detached), Some(2));
+        assert_eq!(cycle(0, -1, &detached), Some(3));
+        assert_eq!(cycle(3, 1, &detached), Some(0));
+        assert_eq!(cycle(1, -1, &detached), None);
+        detached.extend(["a".to_owned(), "d".to_owned()]);
+        assert_eq!(cycle(2, 1, &detached), None);
+        detached.insert("c".to_owned());
+        assert_eq!(cycle(2, -1, &detached), None);
+    }
+
+    #[test]
+    fn monitor_row_keeps_legacy_positions_but_relocates_only_unique_ids() {
+        let live = [display("dup"), display(""), display("dup"), display("unique")];
+        assert_eq!(resolve_monitor_row(&live, 2, "dup"), Some(2));
+        assert_eq!(resolve_monitor_row(&live, 1, ""), Some(1));
+        assert_eq!(resolve_monitor_row(&live, 1, "dup"), None);
+        assert_eq!(resolve_monitor_row(&live, 2, ""), None);
+        assert_eq!(resolve_monitor_row(&live, 0, "unique"), Some(3));
+        assert_eq!(resolve_monitor_row(&live, 0, "gone"), None);
+    }
+
+    #[test]
+    fn monitor_actions_resolve_live_display_ids_and_wrap_only_from_a_live_index() {
+        use MonitorBarAction::*;
+        let mut live = vec![display("a"), display("b"), display("")];
+        let click = Select("b");
+        live.swap(0, 1);
+        assert_eq!(resolve_monitor_bar_action(&click, &live, 2), Some(0));
+        assert_eq!(resolve_monitor_bar_action(&Prev, &live, 0), Some(2));
+        assert_eq!(resolve_monitor_bar_action(&Next, &live, 2), Some(0));
+        live.remove(0);
+        assert_eq!(resolve_monitor_bar_action(&click, &live, 0), None);
+        assert_eq!(resolve_monitor_bar_action(&Select(""), &live, 0), None);
+        assert_eq!(resolve_monitor_bar_action(&Prev, &live, 2), None);
+        assert_eq!(resolve_monitor_bar_action(&Next, &[], 0), None);
+    }
+
     fn flags<const N: usize>() -> impl Iterator<Item = [bool; N]> {
         (0..1_usize << N).map(|bits| std::array::from_fn(|i| bits & (1 << i) != 0))
     }

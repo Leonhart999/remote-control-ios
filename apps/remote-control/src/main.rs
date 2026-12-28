@@ -68,7 +68,7 @@ pub(crate) mod session_log {
         TASK.try_with(Clone::clone).unwrap_or_else(|_| THREAD.with_borrow(Clone::clone))
     }
 
-    #[cfg(all(windows, feature = "desktop"))]
+    #[cfg(feature = "desktop")]
     pub(crate) fn root<R>(sink: Sink, f: impl FnOnce() -> R) -> R {
         TASK.sync_scope(Some(sink.clone()), || thread(Some(sink), f))
     }
@@ -93,10 +93,8 @@ pub(crate) mod session_log {
     #[cfg(feature = "desktop")]
     pub(crate) fn worker<F: FnOnce() -> R, R>(f: F) -> impl FnOnce() -> R {
         let sink = current();
-        #[cfg(all(windows, feature = "desktop"))]
         let window = crate::window::bound_handle();
         move || thread(sink, || {
-            #[cfg(all(windows, feature = "desktop"))]
             if let Some(window) = window { return window.with(f); }
             f()
         })
@@ -104,7 +102,7 @@ pub(crate) mod session_log {
 
     #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     pub(crate) fn task<F: Future>(f: F) -> impl Future<Output = F::Output> {
-        #[cfg(all(windows, feature = "desktop"))]
+        #[cfg(feature = "desktop")]
         let f = crate::window::task(f);
         TASK.scope(current(), f)
     }
@@ -198,6 +196,13 @@ enum Cmd {
     #[cfg(feature = "desktop")]
     /// Connect to a host and show its screen.
     View(view::ViewArgs),
+    #[cfg(all(unix, feature = "desktop"))]
+    /// Single-process multi-session viewer host started lazily by the Unix lobby.
+    #[command(hide = true)]
+    ViewerHost {
+        #[arg(long)]
+        key: Option<std::path::PathBuf>,
+    },
     #[cfg(win_mac_desktop)]
     /// List the device list (and, with --scan, devices on the LAN).
     Devices(cli::DevicesArgs),
@@ -719,6 +724,15 @@ fn main() -> Result<()> {
         Cmd::View(a) => {
             trace::init("view");
             view::run(a)
+        }
+        #[cfg(all(unix, feature = "desktop"))]
+        Cmd::ViewerHost { key } => {
+            trace::init("viewer-host");
+            let key = key.unwrap_or_else(net::default_key_path);
+            #[cfg(target_os = "macos")]
+            { macviewer::run_viewer_host(key) }
+            #[cfg(target_os = "linux")]
+            { window::run_viewer_host(key) }
         }
         #[cfg(linux_desktop)]
         Cmd::SelftestCodec => codec::selftest(),

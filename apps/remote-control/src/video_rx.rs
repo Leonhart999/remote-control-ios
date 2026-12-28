@@ -41,10 +41,16 @@ const FRAME_QUEUE_BYTE_CAP: usize = 8 * 1024 * 1024;
 /// Wakeable queue between `video_rx::run` and `view::render_loop`: lets window
 /// resize / quit events wake the renderer immediately instead of waiting on a
 /// 30 ms `mpsc::recv_timeout`.
-#[derive(Default)]
 pub struct FrameQueue {
     inner: Mutex<FrameQueueState>,
     cv: std::sync::Condvar,
+    tab_visible: Arc<AtomicBool>,
+}
+
+impl Default for FrameQueue {
+    fn default() -> Self {
+        Self::with_visibility(Arc::new(AtomicBool::new(true)))
+    }
 }
 
 #[derive(Default)]
@@ -59,6 +65,26 @@ struct FrameQueueState {
 }
 
 impl FrameQueue {
+    pub fn with_visibility(tab_visible: Arc<AtomicBool>) -> Self {
+        Self {
+            inner: Mutex::default(),
+            cv: std::sync::Condvar::new(),
+            tab_visible,
+        }
+    }
+
+    pub fn tab_visible(&self) -> bool {
+        self.tab_visible.load(Ordering::Acquire)
+    }
+
+    pub fn clear_for_tab_switch(&self) {
+        let mut s = self.inner.lock().unwrap();
+        s.frames.clear();
+        s.queued_bytes = 0;
+        s.woken = true;
+        self.cv.notify_one();
+    }
+
     /// Start a reader generation before spawning it. An aborted older reader may still be in push.
     pub fn reset_generation(&self) -> u64 {
         let mut s = self.inner.lock().unwrap();
@@ -89,6 +115,9 @@ impl FrameQueue {
         let mut s = self.inner.lock().unwrap();
         if s.closed || generation.is_some_and(|g| g != s.generation) {
             return FramePush::Closed;
+        }
+        if !self.tab_visible.load(Ordering::Acquire) {
+            return FramePush::Ignored;
         }
         if f.header.key {
             if !f.data.is_empty() { s.first_idr.get_or_insert(f.complete_at); }
@@ -184,13 +213,23 @@ async fn run_reader(
         |f| {
             let non_empty = !f.data.is_empty();
             let result = frames.push_inner(Some(generation), f);
-            if matches!(result, FramePush::Queued) {
-                if non_empty {
-                    counters.lock().unwrap().ready_frames += 1;
+            match result {
+                FramePush::Queued => {
+                    if non_empty {
+                        counters.lock().unwrap().ready_frames += 1;
+                    }
+                    if let Some(flag) = first.take() {
+                        flag.store(true, Ordering::Relaxed);
+                    }
                 }
-                if let Some(flag) = first.take() {
-                    flag.store(true, Ordering::Relaxed);
+                FramePush::Ignored => {
+                    // Hidden background tab: drop before decoding while still recording
+                    // first-frame liveness so the 10s watchdog never fires.
+                    if let Some(flag) = first.take() {
+                        flag.store(true, Ordering::Relaxed);
+                    }
                 }
+                FramePush::DroppedPFrame | FramePush::Closed => {}
             }
             result
         },
@@ -281,6 +320,18 @@ mod tests {
 
     fn idr(frame: u32, complete_at: Instant) -> Delivered {
         Delivered { data: bytes::Bytes::from_static(b"IDR"), complete_at, ..mk_frame(frame, true) }
+    }
+
+    #[test]
+    fn hidden_tab_drops_frames_without_queuing() {
+        let visible = Arc::new(AtomicBool::new(false));
+        let q = FrameQueue::with_visibility(Arc::clone(&visible));
+        let t = Instant::now();
+        assert!(matches!(q.push_inner(None, idr(1, t)), FramePush::Ignored));
+        assert!(q.take_wait(Duration::ZERO).unwrap().is_empty());
+        visible.store(true, Ordering::Release);
+        assert!(matches!(q.push_inner(None, idr(2, t)), FramePush::Queued));
+        assert_eq!(q.take_wait(Duration::ZERO).unwrap()[0].frame, 2);
     }
 
     #[test]

@@ -52,6 +52,7 @@ pub struct AudioSession {
     state: Mutex<Option<State>>,
     viewer_enabled: AtomicBool, host_muted: AtomicBool, host_display_volume: AtomicU8,
     viewer_volume: AtomicU8, active_rate_hz: AtomicU32,
+    tab_muted: AtomicBool,
     #[cfg(win_mac_desktop)] boss_muted: AtomicBool,
     #[cfg(windows)] player_wake: Mutex<std::sync::Weak<super::wasapi::Event>>,
     #[cfg(windows)]
@@ -68,6 +69,7 @@ impl AudioSession {
             #[cfg(windows)] toolbar: Default::default(),
             viewer_enabled: true.into(), host_muted: false.into(), host_display_volume: 100.into(),
             viewer_volume: 100.into(), active_rate_hz: super::codec::SAMPLE_RATE.into(),
+            tab_muted: false.into(),
             #[cfg(win_mac_desktop)] boss_muted: false.into(),
             #[cfg(windows)] player_wake: Mutex::default(),
         }
@@ -85,7 +87,6 @@ static PRIMARY: std::sync::LazyLock<std::sync::RwLock<std::sync::Arc<AudioSessio
     std::sync::LazyLock::new(|| std::sync::RwLock::new(std::sync::Arc::new(AudioSession::empty())));
 
 pub(crate) fn current() -> std::sync::Arc<AudioSession> {
-    #[cfg(windows)]
     if let Some(window) = crate::window::bound_instance() { return window.audio(); }
     PRIMARY.read().unwrap().clone()
 }
@@ -461,9 +462,16 @@ impl AudioSession {
         self.wake_player();
     }
 
+    pub(crate) fn set_tab_muted(&self, muted: bool) {
+        self.tab_muted.store(muted, Ordering::Relaxed);
+        self.wake_player();
+    }
+
+    pub(crate) fn is_tab_muted(&self) -> bool { self.tab_muted.load(Ordering::Relaxed) }
+
     #[cfg(win_mac_desktop)]
     pub(super) fn playback_enabled(&self) -> bool {
-        self.viewer_enabled() && !self.boss_muted.load(Ordering::Relaxed)
+        self.viewer_enabled() && !self.is_tab_muted() && !self.boss_muted.load(Ordering::Relaxed)
     }
 
     pub fn host_muted(&self) -> bool {
@@ -471,11 +479,12 @@ impl AudioSession {
     }
 
     pub fn viewer_volume(&self) -> u8 {
-        self.viewer_volume.load(Ordering::Relaxed)
+        // The Linux player gates playback on this gain; the slider keeps the saved value.
+        if self.is_tab_muted() { 0 } else { self.viewer_volume.load(Ordering::Relaxed) }
     }
 
     pub fn display_volume(&self) -> u8 {
-        if self.viewer_enabled() { self.viewer_volume() } else { 0 }
+        if self.viewer_enabled() { self.viewer_volume.load(Ordering::Relaxed) } else { 0 }
     }
 
     pub fn display_host_volume(&self) -> u8 {
@@ -655,6 +664,36 @@ mod tests {
         let muted_playback = current().playback_enabled();
         set_boss_muted(false);
         assert!(!muted_playback);
+    }
+
+    #[test]
+    fn background_mute_is_local_to_one_session() {
+        let session = AudioSession::at(PathBuf::new(), "a");
+        let other = AudioSession::empty();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        session.connect(tx);
+        let before = (session.choice(), session.host_muted(), session.display_host_volume());
+        session.set_tab_muted(true);
+        assert!(session.is_tab_muted());
+        assert!(!other.is_tab_muted());
+        assert_eq!(session.viewer_volume(), 0);
+        assert_eq!(session.display_volume(), 100);
+        #[cfg(win_mac_desktop)]
+        {
+            assert!(!session.playback_enabled());
+            session.set_boss_muted(true);
+            session.set_tab_muted(false);
+            assert!(!session.playback_enabled());
+            session.set_tab_muted(true);
+            session.set_boss_muted(false);
+            assert!(!session.playback_enabled());
+        }
+        session.set_tab_muted(false);
+        #[cfg(win_mac_desktop)]
+        assert!(session.playback_enabled());
+        assert_eq!(session.viewer_volume(), 100);
+        assert_eq!((session.choice(), session.host_muted(), session.display_host_volume()), before);
+        assert!(matches!(rx.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Empty)));
     }
 
     #[test]

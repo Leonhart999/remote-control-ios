@@ -322,7 +322,8 @@ impl KeyRouter {
                 && ev.r#type() == NSEventType::FlagsChanged
                 && !ev.modifierFlags().contains(NSEventModifierFlags::Command)
             {
-                let focused = crate::window::STATE.get().is_some_and(|s| s.focused.load(std::sync::atomic::Ordering::Relaxed));
+                let focused = crate::window::current_instance().state.get()
+                    .is_some_and(|s| s.focused.load(std::sync::atomic::Ordering::Relaxed));
                 self.release_command_keys(|scan| {
                     if focused {
                         crate::window::send_input(crate::proto::Msg::Key { scan, down: false });

@@ -274,7 +274,6 @@ impl Link {
         let hub = Arc::new(crate::files::TransferHub::new());
         let id = self.id;
         let from_lobby = self.from_lobby;
-        #[cfg(windows)]
         let win_handle = crate::window::bound_handle();
 
         let events = sh.clone();
@@ -283,7 +282,6 @@ impl Link {
             hub.clone(),
             move |ev| match ev {
                 crate::files::FileUiEvent::Jobs(jobs) => {
-                    #[cfg(windows)]
                     if let Some(w) = &win_handle {
                         w.with(|| crate::toolbar::set_file_jobs(jobs));
                         return;
@@ -473,6 +471,15 @@ pub(super) struct EarlyWindow {
     pub render: super::decode::EarlyRender,
 }
 
+#[cfg(unix)]
+pub(super) struct UnixEarlyWindow {
+    pub window: window::ViewerWindowHandle,
+    pub state: Arc<WindowState>,
+    pub epoch: Instant,
+    pub tx: mpsc::UnboundedSender<StampedMsg>,
+    pub rx: mpsc::UnboundedReceiver<StampedMsg>,
+}
+
 #[cfg(windows)]
 struct EarlyDialDone {
     link: Link,
@@ -499,7 +506,7 @@ impl Drop for EarlyDial {
 #[cfg(windows)]
 pub(super) fn run_windows(a: &ViewArgs, launch: Option<LobbyLaunch>) -> Result<()> {
     let Some(launch) = launch else { return run_core(a, None); };
-    let LobbyLaunch { source, plan, click_at, report, register, gpu_cache } = launch;
+    let LobbyLaunch { source, plan, click_at, report, register, gpu_cache, target } = launch;
     let id = a.id.to_string();
     // Start endpoint bind + initial QUIC dial concurrently with Win32 window creation.
     let mut early_link = Link::new(a, None, String::new(), true, Some(source.primary_relays()))?;
@@ -547,10 +554,11 @@ pub(super) fn run_windows(a: &ViewArgs, launch: Option<LobbyLaunch>) -> Result<(
     let state = WindowState::new(CtrlTx::with_scroll(tx.clone(), epoch, quality.invert_scroll_flag()), (0, 0), !a.view_only, a.hook_test);
     let title = a.name.clone().unwrap_or_else(|| a.id.fmt_short().to_string());
     let key = a.key.clone().unwrap_or_else(net::default_key_path);
-    let window = window::create_instance(state.clone(), quality,
-        crate::audio::config::AudioSession::new(&id), &title, (960, 540), false, || {
+    let window = window::create_instance_with_target(state.clone(), quality,
+        crate::audio::config::AudioSession::new(&id), &title, (960, 540), false, target, || {
             window::init_hotkeys(&key);
             window::set_parent(a.parent.unwrap_or_default());
+            if let Some(group) = a.session_group { window::set_session_group_token(group); }
             if let Some(display) = &a.display { window::set_detached(display); }
             let local = local();
             let _ = local.node.set(source.clone());
@@ -566,14 +574,64 @@ pub(super) fn run_windows(a: &ViewArgs, launch: Option<LobbyLaunch>) -> Result<(
     })
 }
 
+#[cfg(unix)]
+pub(super) fn run_unix_hosted(a: &ViewArgs, launch: super::UnixHostedLaunch) -> Result<()> {
+    let super::UnixHostedLaunch { secret, proof, click_at, target, cmd_as_ctrl, status_sink, register } = launch;
+    let id = a.id.to_string();
+    let epoch = Instant::now();
+    let (tx, rx) = mpsc::unbounded_channel();
+    let quality = crate::quality::QualitySession::new_with_default(
+        &id,
+        a.fps,
+        a.mbps,
+        !cfg!(target_os = "macos") || cmd_as_ctrl,
+    );
+    let state = WindowState::new(
+        CtrlTx::with_scroll(tx.clone(), epoch, quality.invert_scroll_flag()),
+        (0, 0),
+        !a.view_only,
+        a.hook_test,
+    );
+    let title = a.name.clone().unwrap_or_else(|| a.id.fmt_short().to_string());
+    #[cfg(target_os = "linux")]
+    let key = a.key.clone().unwrap_or_else(net::default_key_path);
+    let window = window::create_instance_with_target(
+        state.clone(),
+        quality,
+        crate::audio::config::AudioSession::new(&id),
+        &title,
+        (960, 540),
+        true,
+        target,
+        || {
+            #[cfg(target_os = "linux")]
+            window::init_hotkeys(&key);
+            window::set_parent(a.parent.unwrap_or_default());
+            if let Some(display) = &a.display { window::set_detached(display); }
+            let _ = local().status_sink.set(status_sink);
+        },
+    )?;
+    struct OnExit(window::ViewerWindowHandle);
+    impl Drop for OnExit { fn drop(&mut self) { self.0.close(); } }
+    let _guard = OnExit(window.clone());
+    if !register(window.clone()) { return Ok(()); }
+    window.with(|| {
+        run_core(a, Some((secret, proof, click_at, UnixEarlyWindow { window: window.clone(), state, epoch, tx, rx })))
+    })
+}
+
 pub(super) fn run_inner(a: &ViewArgs) -> Result<()> {
     #[cfg(windows)]
     { run_windows(a, None) }
-    #[cfg(not(windows))]
-    { run_core(a) }
+    #[cfg(unix)]
+    { run_core(a, None) }
 }
 
-fn run_core(a: &ViewArgs, #[cfg(windows)] input: Option<(crate::lobby::ViewerSource, Instant, EarlyWindow, EarlyDial)>) -> Result<()> {
+fn run_core(
+    a: &ViewArgs,
+    #[cfg(windows)] input: Option<(crate::lobby::ViewerSource, Instant, EarlyWindow, EarlyDial)>,
+    #[cfg(unix)] hosted: Option<(iroh::SecretKey, String, Instant, UnixEarlyWindow)>,
+) -> Result<()> {
     #[cfg(windows)]
     let (rt_source, owned_rt, source, t_start, mut early, early_dial) = match input {
         Some((source, click, early, dial)) => (Some(source.clone()), None, Some(source), click, Some(early), Some(dial)),
@@ -588,24 +646,33 @@ fn run_core(a: &ViewArgs, #[cfg(windows)] input: Option<(crate::lobby::ViewerSou
     };
     #[cfg(windows)]
     let rt: &tokio::runtime::Runtime = rt_source.as_ref().map_or_else(|| owned_rt.as_ref().unwrap(), |s| s.runtime());
-    #[cfg(not(windows))]
+    #[cfg(unix)]
     let owned_rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
-    #[cfg(not(windows))]
+    #[cfg(unix)]
     let rt: &tokio::runtime::Runtime = &owned_rt;
-    #[cfg(not(windows))]
-    let t_start = Instant::now();
+    #[cfg(unix)]
+    let (hosted_creds, t_start, early) = match hosted {
+        Some((secret, proof, click, early)) => (Some((secret, proof)), click, Some(early)),
+        None => (None, Instant::now(), None),
+    };
     crate::term::set_session(a.id, &a.name.clone().unwrap_or_else(|| a.id.fmt_short().to_string()));
     emit_event(ViewEvent::Connecting);
     #[cfg(windows)]
     let from_lobby = source.is_some() || a.proof_stdin;
-    #[cfg(not(windows))]
-    let from_lobby = a.proof_stdin;
+    #[cfg(unix)]
+    let from_lobby = hosted_creds.is_some() || a.proof_stdin;
     #[cfg(windows)]
     let in_process = source.is_some();
-    #[cfg(not(windows))]
-    let in_process = false;
+    #[cfg(unix)]
+    let in_process = early.is_some();
+    #[cfg(windows)]
     let (secret, proof) = if in_process { (None, String::new()) } else {
         let (key, proof) = session_key(a)?; (Some(key), proof)
+    };
+    #[cfg(unix)]
+    let (secret, proof) = match hosted_creds {
+        Some((key, proof)) => (Some(key), proof),
+        None => { let (key, proof) = session_key(a)?; (Some(key), proof) }
     };
     #[cfg(windows)]
     let issuer = source.as_ref().map(|s| s.device());
@@ -615,6 +682,8 @@ fn run_core(a: &ViewArgs, #[cfg(windows)] input: Option<(crate::lobby::ViewerSou
     log!("viewer startup: session credentials ready at {} ms", t_start.elapsed().as_millis());
     if a.popout_pipe { crate::popout_link::start_reader()?; }
     window::set_parent(a.parent.unwrap_or(0));
+    #[cfg(windows)]
+    if let Some(group) = a.session_group { window::set_session_group_token(group); }
     if let Some(display) = a.display.clone() {
         window::set_detached(&display);
     } else {
@@ -629,7 +698,7 @@ fn run_core(a: &ViewArgs, #[cfg(windows)] input: Option<(crate::lobby::ViewerSou
             no_public: a.no_public,
             relay_only: a.relay_only,
             read_only: a.view_only,
-            lobby_issuer: if issuer.is_some() { issuer } else if a.proof_stdin {
+            lobby_issuer: if issuer.is_some() { issuer } else if from_lobby {
                 if proof.is_empty() { bail!("missing lobby session proof") }
                 Some(crate::ident::identify(secret.as_ref().unwrap().public(), &proof)?)
             } else { None },
@@ -848,7 +917,6 @@ fn run_core(a: &ViewArgs, #[cfg(windows)] input: Option<(crate::lobby::ViewerSou
             initial_dial,
             first_stream,
             caps,
-            #[cfg(windows)]
             early,
             #[cfg(windows)]
             initial_gpu,

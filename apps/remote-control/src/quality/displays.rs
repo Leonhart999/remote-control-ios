@@ -6,12 +6,12 @@ use std::collections::{HashMap, VecDeque};
 use super::{QualitySession, VdisplayPref, current};
 use crate::{
     proto::{MAX_REMEMBERED_VDISPLAYS, MonitorDesc, Msg, VdisplayMemoryEntry, VdisplayMemoryEvent, VdisplaySpec},
-    toolbar, window,
+    toolbar, viewer_menu::resolve_monitor_row, window,
 };
 
 #[derive(Default)]
 pub(super) struct MonitorMemory {
-    requested_displays: VecDeque<String>,
+    requested_displays: VecDeque<(usize, String)>,
     session_dpi: HashMap<String, u16>,
     requested_dpi: HashMap<String, u16>,
 }
@@ -20,6 +20,18 @@ pub(super) struct MonitorMemory {
 pub(super) struct VdisplayMemory {
     supported: bool,
     owned: Vec<VdisplayMemoryEntry>,
+}
+
+/// For suppressing duplicate requests only. The UI highlights the host-confirmed row.
+pub(crate) fn effective_monitor(confirmed: usize, list: &[MonitorDesc]) -> usize {
+    if window::privacy_physical() || window::pending_privacy().is_some() {
+        return confirmed;
+    }
+    current().monitors.lock().unwrap().effective_monitor(confirmed, list)
+}
+
+pub(crate) fn has_pending_monitor_switch() -> bool {
+    !current().monitors.lock().unwrap().requested_displays.is_empty()
 }
 
 pub(crate) fn request_monitor(index: u8, id: &str) -> bool {
@@ -32,25 +44,35 @@ pub(crate) fn request_monitor(index: u8, id: &str) -> bool {
     if window::privacy_physical() {
         memory.requested_displays.clear();
     } else {
-        memory.request_display(id);
+        memory.request_display(usize::from(index), id);
     }
     true
 }
 
 impl MonitorMemory {
-    fn request_display(&mut self, id: &str) {
+    fn effective_monitor(&self, confirmed: usize, list: &[MonitorDesc]) -> usize {
+        self.requested_displays.back()
+            .and_then(|(row, id)| resolve_monitor_row(list, *row, id))
+            .unwrap_or(confirmed)
+    }
+
+    fn request_display(&mut self, index: usize, id: &str) {
         // Bound outstanding choices to one per display, in the latest request order.
-        self.requested_displays.retain(|pending| pending != id);
-        self.requested_displays.push_back(id.to_owned());
+        self.requested_displays.retain(|(row, pending)| *row != index || pending != id);
+        self.requested_displays.push_back((index, id.to_owned()));
     }
 
     fn confirm_display(&mut self, index: usize, list: &[MonitorDesc], roster_changed: bool) -> bool {
         let pending = &mut self.requested_displays;
         if roster_changed {
-            pending.retain(|id| list.iter().any(|m| m.id == *id));
+            pending.retain_mut(|(row, id)| {
+                let Some(live) = resolve_monitor_row(list, *row, id) else { return false };
+                *row = live;
+                true
+            });
         }
         if let Some(m) = list.get(index)
-            && let Some(pos) = pending.iter().position(|id| *id == m.id)
+            && let Some(pos) = pending.iter().position(|(row, id)| *row == index && *id == m.id)
         {
             // Capture can skip intermediate choices when several requests arrive together.
             pending.drain(..=pos);
@@ -392,12 +414,12 @@ mod tests {
         session.observe_monitors(1, &list, false, false);
         assert_eq!(session.display_pref().last_display_id, "virtual");
 
-        session.monitors.lock().unwrap().request_display("physical");
+        session.monitors.lock().unwrap().request_display(1, "physical");
         session.observe_monitors(0, &list, false, false); // rejected
         session.observe_monitors(1, &list, false, false);
         assert_eq!(session.display_pref().last_display_id, "virtual");
 
-        session.monitors.lock().unwrap().request_display("physical");
+        session.monitors.lock().unwrap().request_display(1, "physical");
         session.observe_monitors(1, &list, false, false);
         assert_eq!(session.display_pref().last_display_id, "physical");
         session.observe_monitors(0, &list, true, false);
@@ -408,26 +430,54 @@ mod tests {
     }
 
     #[test]
+    fn rapid_monitor_clicks_compare_against_the_last_request_until_confirmation() {
+        for ids in [["A", "B"], ["", ""], ["dup", "dup"]] {
+            let list = ids.map(|id| MonitorDesc { id: id.into(), ..Default::default() });
+            let mut memory = MonitorMemory::default();
+            let mut sent = Vec::new();
+            for row in [0, 1, 1, 0] {
+                if row != memory.effective_monitor(0, &list) {
+                    sent.push(row);
+                    memory.request_display(row, &list[row].id);
+                }
+            }
+            assert_eq!(sent, [1, 0]);
+            assert_eq!(memory.effective_monitor(0, &list), 0);
+            assert!(!memory.requested_displays.is_empty()); // Same row, but B and A are still in flight.
+            assert!(memory.confirm_display(1, &list, false));
+            assert_eq!(memory.effective_monitor(1, &list), 0);
+            assert!(memory.confirm_display(0, &list, false));
+            assert!(memory.requested_displays.is_empty());
+        }
+    }
+
+    #[test]
     fn consecutive_selections_can_be_confirmed_separately_or_together() {
         let list = ["A", "B", "C"].map(|id| MonitorDesc { id: id.into(), ..Default::default() });
         let mut memory = MonitorMemory::default();
-        memory.request_display("B");
-        memory.request_display("C");
+        memory.request_display(1, "B");
+        memory.request_display(2, "C");
         assert!(memory.confirm_display(1, &list, false));
         assert!(memory.confirm_display(2, &list, false));
         assert!(memory.requested_displays.is_empty());
 
-        memory.request_display("B");
-        memory.request_display("C");
-        memory.request_display("C");
+        memory.request_display(1, "B");
+        memory.request_display(2, "C");
+        memory.request_display(2, "C");
         assert_eq!(memory.requested_displays.len(), 2);
         assert!(!memory.confirm_display(0, &list, true)); // DPI update
         assert!(memory.confirm_display(2, &list, false));
         assert!(!memory.confirm_display(1, &list, false));
 
-        memory.request_display("C");
+        memory.request_display(2, "C");
         assert!(!memory.confirm_display(0, &list[..2], true)); // C removed
         assert!(!memory.confirm_display(2, &list, true));
+
+        memory.request_display(2, "C");
+        let mut reordered = list;
+        reordered.swap(1, 2);
+        assert_eq!(memory.effective_monitor(0, &reordered), 1);
+        assert!(memory.confirm_display(1, &reordered, true));
     }
 
     #[test]

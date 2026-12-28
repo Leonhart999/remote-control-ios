@@ -349,14 +349,160 @@ fn build_renderer(hwnd: HWND, warp_only: bool, mut initial: Option<SelectedGpu>,
     }
 }
 
-/// The renderer stays on its own OS thread: its D3D context and swap chain never cross apartments.
-pub(super) struct EarlyRender {
-    immediate_caps: Option<u8>,
-    probed: std::sync::mpsc::Receiver<Result<u8>>,
-    start: std::sync::mpsc::Sender<(Arc<Shared>, Arc<FrameQueue>)>,
-    worker: std::thread::JoinHandle<()>,
+#[cfg(windows)]
+#[derive(Clone)]
+pub(crate) struct RenderTarget {
+    pub(super) window: window::ViewerWindowHandle,
+    pub(super) sh: Arc<Shared>,
+    pub(crate) frames: Arc<FrameQueue>,
 }
 
+#[cfg(windows)]
+struct RenderHostState {
+    active: Option<RenderTarget>,
+    waiting: Option<window::ViewerWindowHandle>,
+    generation: u64,
+    shutdown: bool,
+}
+
+/// One D3D11/DXGI flip-model renderer thread per `TabWindow`.
+/// Its D3D device, swap chain, and decoder stay on this OS thread while active tabs switch.
+#[cfg(windows)]
+pub(crate) struct RenderHost {
+    state: Mutex<RenderHostState>,
+    changed: std::sync::Condvar,
+    probed: Mutex<Option<Result<u8, String>>>,
+    probed_cv: std::sync::Condvar,
+}
+
+#[cfg(windows)]
+impl RenderHost {
+    pub(crate) fn start_for_picture(
+        hwnd: HWND,
+        hint: Option<u8>,
+        cache: Option<ViewerGpuCache>,
+    ) -> Result<Arc<Self>> {
+        let host = Arc::new(Self {
+            state: Mutex::new(RenderHostState { active: None, waiting: None, generation: 0, shutdown: false }),
+            changed: std::sync::Condvar::new(),
+            probed: Mutex::new(None),
+            probed_cv: std::sync::Condvar::new(),
+        });
+        let hwnd_raw = hwnd.0 as isize;
+        let worker_host = host.clone();
+        // A renderer outlives any one tab. Bind only the selected target while
+        // serving it, including when a drag started us from a session callback.
+        std::thread::Builder::new().name("viewer-render".into()).spawn(crate::session_log::log_worker(move || {
+            run_render_host(worker_host, HWND(hwnd_raw as *mut _), hint, cache);
+        }))?;
+        Ok(host)
+    }
+
+    pub(crate) fn set_active(&self, window: window::ViewerWindowHandle, target: Option<RenderTarget>) {
+        let prev = {
+            let mut st = self.state.lock().unwrap();
+            if st.shutdown || matches!((&st.active, &target), (Some(a), Some(b)) if Arc::ptr_eq(&a.frames, &b.frames)) {
+                return;
+            }
+            window.reset_picture();
+            let prev = st.active.take();
+            st.waiting = target.is_none().then_some(window);
+            st.active = target.clone();
+            st.generation = st.generation.wrapping_add(1);
+            prev
+        };
+        if let Some(prev) = prev {
+            prev.frames.wake();
+        }
+        if let Some(next) = target {
+            next.frames.wake();
+        }
+        self.changed.notify_all();
+    }
+
+    pub(crate) fn suspend(&self) {
+        self.stop(false);
+    }
+
+    pub(crate) fn shutdown(&self) {
+        self.stop(true);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stopped(&self) -> bool {
+        self.state.lock().unwrap().shutdown
+    }
+
+    fn stop(&self, shutdown: bool) {
+        let prev = {
+            let mut st = self.state.lock().unwrap();
+            st.shutdown |= shutdown;
+            st.waiting = None;
+            st.generation = st.generation.wrapping_add(1);
+            st.active.take()
+        };
+        if let Some(prev) = prev {
+            prev.frames.wake();
+        }
+        self.changed.notify_all();
+    }
+
+    fn is_stale(&self, generation: u64) -> bool {
+        let st = self.state.lock().unwrap();
+        st.shutdown || st.generation != generation
+    }
+
+    /// Serialize the final swap-chain submission with tab handoff. Decoding,
+    /// frame-latency waits and compositing all run outside this lock.
+    pub(crate) fn submit<T>(&self, generation: u64, present: impl FnOnce() -> T) -> Option<T> {
+        let st = self.state.lock().unwrap();
+        (!st.shutdown && st.generation == generation).then(present)
+    }
+
+    fn set_probed(&self, caps: Result<u8, String>) {
+        *self.probed.lock().unwrap() = Some(caps);
+        self.probed_cv.notify_all();
+    }
+
+    fn try_caps(&self) -> Option<Result<u8>> {
+        self.probed.lock().unwrap().as_ref().map(|r| r.clone().map_err(anyhow::Error::msg))
+    }
+
+    fn wait_caps(&self) -> Result<u8> {
+        let guard = self.probed_cv.wait_while(self.probed.lock().unwrap(), |p| p.is_none()).unwrap();
+        guard.as_ref().expect("probed").clone().map_err(anyhow::Error::msg)
+    }
+}
+
+#[cfg(windows)]
+pub(super) enum RenderAttachment {
+    Hosted(window::ViewerWindowHandle),
+    Thread(std::thread::JoinHandle<()>),
+}
+
+#[cfg(windows)]
+impl RenderAttachment {
+    pub(super) fn finish(self) {
+        match self {
+            Self::Hosted(window) => {
+                window.detach_render_target();
+            }
+            Self::Thread(worker) => {
+                let _ = worker.join();
+            }
+        }
+    }
+}
+
+/// Starts or reuses the `TabWindow`'s `RenderHost` concurrently with dialing.
+#[cfg(windows)]
+pub(super) struct EarlyRender {
+    window: window::ViewerWindowHandle,
+    host: Arc<RenderHost>,
+    immediate_caps: Option<u8>,
+}
+
+#[cfg(windows)]
 impl EarlyRender {
     pub fn start(window: window::ViewerWindowHandle, hint: Option<u8>, cache: Option<ViewerGpuCache>) -> Result<Self> {
         let immediate_caps = if hint.is_some_and(|c| normalize_hevc_caps(c) == 0) {
@@ -364,68 +510,183 @@ impl EarlyRender {
         } else {
             cached_caps(hint, cache.as_ref())
         };
-        let (caps, probed) = std::sync::mpsc::channel();
-        let (start, wait) = std::sync::mpsc::channel::<(Arc<Shared>, Arc<FrameQueue>)>();
-        let worker = std::thread::Builder::new().name("viewer-render".into()).spawn(crate::session_log::worker(move || {
-            let selected = mf::init_thread().map_err(anyhow::Error::from).and_then(|()| select_gpu(hint, cache.as_ref(), &[]));
-            let ceiling = selected.as_ref().map_or(0, |s| s.caps);
-            let _ = caps.send(selected.as_ref().map(|s| s.caps).map_err(|e| anyhow!("{e:#}")));
-            crate::torgb::precompile();
-            let mut excluded = Vec::new();
-            let renderer = window.ready().and_then(|()| build_renderer(window.picture(), false, selected.ok(), ceiling, &mut excluded));
-            let Ok((sh, frames)) = wait.recv() else { return };
-            let result = renderer.and_then(|(selected, presenter)| render_ready(&sh, frames, window.picture(), selected, presenter, excluded));
-            if let Err(e) = result { super::session::render_error(&sh, e); }
-        }))?;
-        Ok(Self { immediate_caps, probed, start, worker })
+        let id = window.session_id().ok_or_else(|| anyhow::anyhow!("viewer session is not ready"))?;
+        let host = window::render_host(id, hint, cache)?;
+        Ok(Self { window, host, immediate_caps })
     }
 
     pub fn caps(&mut self) -> (Result<u8>, Duration) {
         if let Some(caps) = self.immediate_caps { return (Ok(caps), Duration::ZERO); }
-        match self.probed.try_recv() {
-            Ok(caps) => (caps, Duration::ZERO),
-            Err(std::sync::mpsc::TryRecvError::Empty) => {
-                let t = Instant::now();
-                let caps = self.probed.recv().unwrap_or_else(|_| Err(anyhow!("HEVC probe stopped")));
-                (caps, t.elapsed())
-            }
-            Err(_) => (Err(anyhow!("HEVC probe stopped")), Duration::ZERO),
-        }
+        if let Some(caps) = self.host.try_caps() { return (caps, Duration::ZERO); }
+        let t = Instant::now();
+        let caps = self.host.wait_caps();
+        (caps, t.elapsed())
     }
 
-    pub fn attach(self, sh: Arc<Shared>, frames: Arc<FrameQueue>) -> Result<std::thread::JoinHandle<()>> {
-        self.start.send((sh, frames)).map_err(|_| anyhow!("render worker stopped"))?;
-        Ok(self.worker)
+    pub fn attach(self, sh: Arc<Shared>, frames: Arc<FrameQueue>) -> Result<RenderAttachment> {
+        self.window.attach_render_target(RenderTarget {
+            window: self.window.clone(),
+            sh,
+            frames,
+        });
+        Ok(RenderAttachment::Hosted(self.window))
     }
 }
 
 #[cfg(windows)]
-/// Decodes every frame (delta frames depend on each other) and presents the newest.
-pub(super) fn render_loop(
-    sh: &Shared,
-    frames: Arc<FrameQueue>,
-    hwnd: HWND,
-    initial_gpu: super::connection::InitialGpu,
-    precompile: std::thread::JoinHandle<()>,
-) -> Result<()> {
-    mf::init_thread()?;
-    let _ = precompile.join();
-    let mut excluded = Vec::new();
-    let ceiling = normalize_hevc_caps(*sh.caps.borrow());
-    let (selected, presenter) = build_renderer(hwnd, false, initial_gpu.take(), ceiling, &mut excluded)?;
-    render_ready(sh, frames, hwnd, selected, presenter, excluded)
+enum TargetExit {
+    Switched,
+    SessionEnded,
+    WindowGone,
 }
 
-fn render_ready(sh: &Shared, frames: Arc<FrameQueue>, hwnd: HWND, selected: SelectedGpu, presenter: Presenter, mut excluded: Vec<LUID>) -> Result<()> {
-    tighten_caps(&sh.caps, selected.caps);
-    let mut gpu = selected.gpu;
-    let mut pres = Some(presenter);
-    log!("decoding on {}", gpu.name);
-    let mut dstate = DecodeState { reject_444: *sh.caps.borrow() & CAN_HEVC444 == 0, ..Default::default() };
-    if gpu.is_warp {
+#[cfg(windows)]
+fn run_render_host(
+    host: Arc<RenderHost>,
+    hwnd: HWND,
+    hint: Option<u8>,
+    cache: Option<ViewerGpuCache>,
+) {
+    let selected = mf::init_thread().map_err(anyhow::Error::from).and_then(|()| select_gpu(hint, cache.as_ref(), &[]));
+    let ceiling = selected.as_ref().map_or(0, |s| s.caps);
+    host.set_probed(selected.as_ref().map(|s| s.caps).map_err(|e| format!("{e:#}")));
+    crate::torgb::precompile();
+    let mut initial = selected.ok();
+    let mut renderer: Option<Renderer> = None;
+
+    loop {
+        let (window, target, generation) = {
+            let mut st = host.state.lock().unwrap();
+            loop {
+                if st.shutdown { return; }
+                if let Some(t) = st.active.clone() {
+                    break (t.window.clone(), Some(t), st.generation);
+                }
+                if let Some(window) = st.waiting.clone() {
+                    break (window, None, st.generation);
+                }
+                st = host.changed.wait(st).unwrap();
+            }
+        };
+        if !unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(hwnd)) }.as_bool() {
+            return;
+        }
+        if renderer.as_ref().is_none_or(|r| r.pres.is_none()) {
+            let mut excluded = Vec::new();
+            let result = window.with(|| build_renderer(hwnd, false, initial.take(), ceiling, &mut excluded));
+            match result {
+                Ok((gpu, presenter)) => renderer = Some(Renderer::new(gpu, presenter, excluded)),
+                Err(e) => {
+                    if let Some(target) = target.as_ref() {
+                        window.with(|| super::session::render_error(&target.sh, e));
+                    } else {
+                        log!("viewer renderer initialization: {e:#}");
+                    }
+                    drop(host.changed.wait_while(host.state.lock().unwrap(), |st| {
+                        !st.shutdown && st.generation == generation
+                    }).unwrap());
+                    continue;
+                }
+            }
+        }
+        let renderer = renderer.as_mut().expect("renderer initialized above");
+        let p = renderer.pres.as_mut().expect("presenter initialized above");
+        p.set_window(window.clone(), host.clone(), generation);
+        let Some(target) = target else {
+            // Connecting tabs share the previous tab's swap chain. Replace the
+            // image even while there is no decoder or frame queue to wake.
+            let blanked = window.with(|| {
+                let mut pending = true;
+                while !host.is_stale(generation) {
+                    if pending || window::current_instance().caption_dirty.swap(false, Ordering::AcqRel) || p.resized() {
+                        match p.blank(&renderer.gpu) {
+                            Ok(shown) => pending = !shown,
+                            Err(e) => {
+                                log!("clearing viewer picture failed: {e:#}");
+                                return false;
+                            }
+                        }
+                    }
+                    let _ = host.changed.wait_timeout_while(
+                        host.state.lock().unwrap(),
+                        Duration::from_millis(if pending { 50 } else { 200 }),
+                        |st| !st.shutdown && st.generation == generation,
+                    ).unwrap();
+                }
+                true
+            });
+            if !blanked {
+                renderer.pres = None;
+            }
+            continue;
+        };
+        let outcome = window.with(|| serve_target(
+            renderer, hwnd, &target.sh, &target.frames, Some((&host, generation)),
+        ));
+        match outcome {
+            Ok(TargetExit::Switched) => {}
+            Ok(TargetExit::WindowGone) => return,
+            Ok(TargetExit::SessionEnded) => {
+                let mut st = host.state.lock().unwrap();
+                if st.generation == generation {
+                    st.active = None;
+                }
+            }
+            Err(e) => {
+                // Fatal error closes only this tab; the RenderHost keeps serving remaining tabs.
+                target.window.with(|| super::session::render_error(&target.sh, e));
+                let mut st = host.state.lock().unwrap();
+                if st.generation == generation {
+                    st.active = None;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+struct Renderer {
+    gpu: Gpu,
+    pres: Option<Presenter>,
+    excluded: Vec<LUID>,
+    hw_caps: u8,
+    use_warp: bool,
+    hw_device_losses: u32,
+}
+
+impl Renderer {
+    fn new(selected: SelectedGpu, presenter: Presenter, excluded: Vec<LUID>) -> Self {
+        log!("decoding on {}", selected.gpu.name);
+        Self {
+            use_warp: selected.gpu.is_warp,
+            gpu: selected.gpu,
+            pres: Some(presenter),
+            excluded,
+            hw_caps: selected.caps,
+            hw_device_losses: 0,
+        }
+    }
+}
+
+fn serve_target(
+    renderer: &mut Renderer,
+    hwnd: HWND,
+    sh: &Shared,
+    frames: &FrameQueue,
+    owner: Option<(&Arc<RenderHost>, u64)>,
+) -> Result<TargetExit> {
+    let Renderer { gpu, pres, excluded, hw_caps, use_warp, hw_device_losses } = renderer;
+    let switched = || owner.is_some_and(|(host, generation)| host.is_stale(generation));
+    tighten_caps(&sh.caps, *hw_caps);
+    let mut dstate = DecodeState {
+        reject_444: *sh.caps.borrow() & CAN_HEVC444 == 0,
+        use_warp: *use_warp,
+        prefer_software: *use_warp,
+        hw_device_losses: *hw_device_losses,
+        ..Default::default()
+    };
+    if *use_warp {
         require_h264(&sh.caps);
-        dstate.prefer_software = true;
-        dstate.use_warp = true;
     }
     let mut dec: Option<(Decoder, (u32, u32), Codec, bool)> = None;
     let mut last: Option<(Picture, (u32, u32))> = None;
@@ -436,15 +697,52 @@ fn render_ready(sh: &Shared, frames: Arc<FrameQueue>, hwnd: HWND, selected: Sele
     const MINIMIZE_THROTTLE_FPS: u8 = 5;
     let mut was_minimized = false;
     let mut minimized_since: Option<Instant> = None;
-    let mut throttled = false;
+    struct Throttle<'a> {
+        session: &'a Shared,
+        active: bool,
+    }
+    impl Drop for Throttle<'_> {
+        fn drop(&mut self) {
+            if self.active {
+                let _ = self.session.ctrl.send(Msg::Throttle { fps: 0 });
+            }
+        }
+    }
+    let mut throttle = Throttle { session: sh, active: false };
     let mut was_reconnecting = false;
     let detached = window::detached();
     let current_epoch = || if detached { local().picture_epoch.load(Ordering::Acquire) } else { 0 };
-    let mut epoch = 0;
-    let mut blank_pending = false;
+    let mut epoch = if owner.is_some() { current_epoch() } else { 0 };
+    let mut blank_pending = owner.is_some();
     let mut batch = Vec::new();
     let mut more = Vec::new();
+
+    if owner.is_some() && frames.tab_visible() {
+        send_rx_event(sh, rc_viewer::video_rx::RxEvent::RestartEpoch(None));
+        maybe_request_key(sh, &mut last_key_req, Instant::now());
+        frames.wake();
+    }
+
     while !sh.quit.load(Ordering::Relaxed) {
+        if switched() {
+            *use_warp = dstate.use_warp;
+            *hw_device_losses = dstate.hw_device_losses;
+            return Ok(TargetExit::Switched);
+        }
+        // True background zero-decode: while hidden, drop decoder/picture and do not decode.
+        if !frames.tab_visible() {
+            dec = None;
+            last = None;
+            pending_present = false;
+            last_shown = None;
+            if !frames.take_wait_into(Duration::from_millis(200), &mut batch) {
+                *use_warp = dstate.use_warp;
+                *hw_device_losses = dstate.hw_device_losses;
+                return Ok(TargetExit::SessionEnded);
+            }
+            batch.clear();
+            continue;
+        }
         if std::mem::take(&mut dstate.discard_picture) {
             dec = None;
             last = None;
@@ -484,14 +782,18 @@ fn render_ready(sh: &Shared, frames: Arc<FrameQueue>, hwnd: HWND, selected: Sele
                     dstate.hw_device_losses = 0;
                 }
             }
-            // DXGI allows only one flip-model swap chain per HWND.
             drop(pres.take());
             let ceiling = normalize_hevc_caps(*sh.caps.borrow());
-            let (next, presenter) = build_renderer(hwnd, dstate.use_warp, None, ceiling, &mut excluded)?;
+            let (next, mut presenter) = build_renderer(hwnd, dstate.use_warp, None, ceiling, excluded)?;
+            if let Some((host, generation)) = owner {
+                let window = window::bound_handle().expect("renderer session bound");
+                presenter.set_window(window, host.clone(), generation);
+            }
             tighten_caps(&sh.caps, next.caps);
+            *hw_caps = next.caps;
             dstate.reject_444 |= next.caps & CAN_HEVC444 == 0;
-            gpu = next.gpu;
-            pres = Some(presenter);
+            *gpu = next.gpu;
+            *pres = Some(presenter);
             dstate.use_warp = gpu.is_warp;
             dstate.prefer_software |= gpu.is_warp;
             if dstate.prefer_software { require_h264(&sh.caps); }
@@ -520,10 +822,10 @@ fn render_ready(sh: &Shared, frames: Arc<FrameQueue>, hwnd: HWND, selected: Sele
             break;
         }
         if blank_pending {
-            match pres.as_mut().expect("present above").blank(&gpu) {
+            match pres.as_mut().expect("present above").blank(gpu) {
                 Ok(shown) => blank_pending = !shown,
                 Err(e) => {
-                    dstate.present_failed(&gpu, e, &sh.caps)?;
+                    dstate.present_failed(gpu, e, &sh.caps)?;
                     continue;
                 }
             }
@@ -532,7 +834,7 @@ fn render_ready(sh: &Shared, frames: Arc<FrameQueue>, hwnd: HWND, selected: Sele
             && let Some(path) = sh.shot.lock().unwrap().take()
         {
             let _ = with_current_picture(detached, epoch, || {
-                let r = crate::snapshot::save_bmp(&gpu, p, *s, &path);
+                let r = crate::snapshot::save_bmp(gpu, p, *s, &path);
                 log!("shot {}: {r:?}", path.display());
             });
         }
@@ -544,31 +846,30 @@ fn render_ready(sh: &Shared, frames: Arc<FrameQueue>, hwnd: HWND, selected: Sele
         }
         was_minimized = minimized;
         if minimized {
-            // Time spent minimized is no gap in the picture.
             last_shown = None;
             let since = *minimized_since.get_or_insert_with(Instant::now);
-            if !throttled && since.elapsed() >= MINIMIZE_THROTTLE_AFTER {
-                throttled = true;
+            if !throttle.active && since.elapsed() >= MINIMIZE_THROTTLE_AFTER {
+                throttle.active = true;
                 let _ = sh.ctrl.send(Msg::Throttle { fps: MINIMIZE_THROTTLE_FPS });
-            } else if throttled && was_reconnecting && !reconnecting {
+            } else if throttle.active && was_reconnecting && !reconnecting {
                 let _ = sh.ctrl.send(Msg::Throttle { fps: MINIMIZE_THROTTLE_FPS });
             }
         } else {
             minimized_since = None;
-            if throttled {
-                throttled = false;
+            if throttle.active {
+                throttle.active = false;
                 let _ = sh.ctrl.send(Msg::Throttle { fps: 0 });
             }
         }
         was_reconnecting = reconnecting;
-        let wait = if minimized && !throttled {
+        let wait = if minimized && !throttle.active {
             minimized_since
                 .map_or(Duration::from_millis(200), |s| {
                     MINIMIZE_THROTTLE_AFTER
                         .saturating_sub(s.elapsed())
                         .min(Duration::from_millis(200))
                 })
-        } else if minimized || throttled {
+        } else if minimized || throttle.active {
             Duration::from_millis(200)
         } else if restored && pending_present {
             Duration::ZERO
@@ -578,7 +879,18 @@ fn render_ready(sh: &Shared, frames: Arc<FrameQueue>, hwnd: HWND, selected: Sele
             Duration::from_secs(60)
         };
         if !frames.take_wait_into(wait, &mut batch) {
-            break;
+            *use_warp = dstate.use_warp;
+            *hw_device_losses = dstate.hw_device_losses;
+            return Ok(TargetExit::SessionEnded);
+        }
+        if switched() {
+            *use_warp = dstate.use_warp;
+            *hw_device_losses = dstate.hw_device_losses;
+            return Ok(TargetExit::Switched);
+        }
+        if !frames.tab_visible() {
+            batch.clear();
+            continue;
         }
         if current_epoch() != epoch { continue; }
         let surface_dirty = |p: &Presenter| {
@@ -598,8 +910,8 @@ fn render_ready(sh: &Shared, frames: Arc<FrameQueue>, hwnd: HWND, selected: Sele
             newest = decode_batch(
                 &mut batch,
                 sh,
-                &gpu,
-                &mut pres,
+                gpu,
+                pres,
                 &mut dec,
                 last.as_ref().map(|l| l.1),
                 &mut last_key_req,
@@ -622,14 +934,13 @@ fn render_ready(sh: &Shared, frames: Arc<FrameQueue>, hwnd: HWND, selected: Sele
                 pending_present = true;
                 continue;
             }
-            // Swapchain is ready now; drain any newer frames that arrived during the wait.
             if frames.take_wait_into(Duration::ZERO, &mut more)
                 && !more.is_empty()
                 && let Some(n) = decode_batch(
                     &mut more,
                     sh,
-                    &gpu,
-                    &mut pres,
+                    gpu,
+                    pres,
                     &mut dec,
                     last.as_ref().map(|l| l.1),
                     &mut last_key_req,
@@ -642,7 +953,7 @@ fn render_ready(sh: &Shared, frames: Arc<FrameQueue>, hwnd: HWND, selected: Sele
                 continue;
             }
             let Some(result) = with_current_picture(detached, epoch, || {
-                show(pres.as_mut().expect("present above"), &gpu, &f.pic, f.size, hwnd)
+                show(pres.as_mut().expect("present above"), gpu, &f.pic, f.size, hwnd)
             }) else { continue };
             match result {
                 Ok(Show::Shown) => {
@@ -664,10 +975,14 @@ fn render_ready(sh: &Shared, frames: Arc<FrameQueue>, hwnd: HWND, selected: Sele
                 Ok(Show::Skipped) => {
                     pending_present = true;
                 }
-                Ok(Show::Closed) => break,
+                Ok(Show::Closed) => {
+                    *use_warp = dstate.use_warp;
+                    *hw_device_losses = dstate.hw_device_losses;
+                    return Ok(TargetExit::WindowGone);
+                }
                 Err(e) => {
                     sh.render.lock().unwrap().errors += 1;
-                    dstate.present_failed(&gpu, e, &sh.caps)?;
+                    dstate.present_failed(gpu, e, &sh.caps)?;
                     continue;
                 }
             }
@@ -679,7 +994,7 @@ fn render_ready(sh: &Shared, frames: Arc<FrameQueue>, hwnd: HWND, selected: Sele
                 || window::take_host_cursor_dirty())
         {
             let Some(result) = with_current_picture(detached, epoch, || {
-                show(pres.as_mut().expect("present above"), &gpu, p, *s, hwnd)
+                show(pres.as_mut().expect("present above"), gpu, p, *s, hwnd)
             }) else { continue };
             match result {
                 Ok(Show::Shown) => {
@@ -694,17 +1009,44 @@ fn render_ready(sh: &Shared, frames: Arc<FrameQueue>, hwnd: HWND, selected: Sele
                 Ok(Show::Skipped) => {
                     pending_present = true;
                 }
-                Ok(Show::Closed) => break,
+                Ok(Show::Closed) => {
+                    *use_warp = dstate.use_warp;
+                    *hw_device_losses = dstate.hw_device_losses;
+                    return Ok(TargetExit::WindowGone);
+                }
                 Err(e) => {
-                    dstate.present_failed(&gpu, e, &sh.caps)?;
+                    dstate.present_failed(gpu, e, &sh.caps)?;
                 }
             }
         }
         note_first_present(shown, &sh.first_present, || {
-            window::mark_frame_shown();
+            if owner.is_none() {
+                window::mark_frame_shown();
+            }
             sh.on_first_frame(frames.first_idr_at());
         });
     }
+    *use_warp = dstate.use_warp;
+    *hw_device_losses = dstate.hw_device_losses;
+    Ok(TargetExit::SessionEnded)
+}
+
+#[cfg(windows)]
+/// Decodes every frame (delta frames depend on each other) and presents the newest.
+pub(super) fn render_loop(
+    sh: &Shared,
+    frames: Arc<FrameQueue>,
+    hwnd: HWND,
+    initial_gpu: super::connection::InitialGpu,
+    precompile: std::thread::JoinHandle<()>,
+) -> Result<()> {
+    mf::init_thread()?;
+    let _ = precompile.join();
+    let mut excluded = Vec::new();
+    let ceiling = normalize_hevc_caps(*sh.caps.borrow());
+    let (selected, presenter) = build_renderer(hwnd, false, initial_gpu.take(), ceiling, &mut excluded)?;
+    let mut renderer = Renderer::new(selected, presenter, excluded);
+    serve_target(&mut renderer, hwnd, sh, &frames, None)?;
     Ok(())
 }
 
