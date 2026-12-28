@@ -353,6 +353,8 @@ data class StreamMeta(
     val encoder: String = "",
     val fps: Int = 60,
     val maxKbps: Int = 20_000,
+    val softwareEncoder: Boolean = false,
+    val hasStreamSize: Boolean = false, // Initial dimensions are for layout only.
 )
 
 @Immutable
@@ -696,6 +698,7 @@ data class RcUiState(
         activeDevice = null,
         sessionPhase = SessionPhase.Idle,
         sessionMessage = "",
+        streamMeta = StreamMeta(),
         monitors = emptyList(),
         currentMonitorIndex = 0,
         windows = emptyList(),

@@ -1296,7 +1296,8 @@ struct SessionControlCenter: View {
                         }
 
                         HStack(spacing: 8) {
-                            Text("\(Int(model.streamSize.width))×\(Int(model.streamSize.height))")
+                            let encoderSuffix = model.softwareEncoder ? model.tr(" · 软编", " · SW Encode") : ""
+                            Text("\(Int(model.streamSize.width))×\(Int(model.streamSize.height))\(encoderSuffix)")
                                 .font(.system(size: 11.5, weight: .semibold))
                                 .monospacedDigit()
                                 .foregroundStyle(Theme.ControlCenter.textPrimary)

@@ -710,11 +710,14 @@ export interface StreamMetaInit {
   width?: number;
   height?: number;
   encoder?: string;
+  softwareEncoder?: boolean;
   fps?: number;
   maxKbps?: number;
 }
 
 export class StreamMeta {
+  readonly hasReportedSize: boolean;
+  readonly softwareEncoder: boolean;
   readonly width: number;
   readonly height: number;
   readonly encoder: string;
@@ -722,8 +725,13 @@ export class StreamMeta {
   readonly maxKbps: number;
 
   constructor(init?: StreamMetaInit) {
-    this.width = init !== undefined && init.width !== undefined ? init.width : 1920;
-    this.height = init !== undefined && init.height !== undefined ? init.height : 1080;
+    const w = init?.width ?? 0;
+    const h = init?.height ?? 0;
+    this.hasReportedSize = w > 0 && h > 0;
+    // Input geometry uses a 16:9 placeholder until the host reports a size.
+    this.width = this.hasReportedSize ? w : 1920;
+    this.height = this.hasReportedSize ? h : 1080;
+    this.softwareEncoder = init?.softwareEncoder ?? false;
     this.encoder = init !== undefined && init.encoder !== undefined ? init.encoder : '';
     this.fps = init !== undefined && init.fps !== undefined ? init.fps : 60;
     this.maxKbps = init !== undefined && init.maxKbps !== undefined ? init.maxKbps : 20_000;

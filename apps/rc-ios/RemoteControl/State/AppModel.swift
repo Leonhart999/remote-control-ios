@@ -71,7 +71,7 @@ final class AppModel: ObservableObject {
     @Published var phase: SessionPhase = .idle
     @Published var sessionMessage = ""
     @Published var streamSize = CGSize(width: 1920, height: 1080)
-    @Published var encoder = ""
+    @Published private(set) var softwareEncoder = false
     let telemetry = SessionTelemetry()
     @Published var monitors: [MonitorInfo] = []
     @Published private(set) var currentMonitor = -1
@@ -1483,7 +1483,8 @@ final class AppModel: ObservableObject {
         }
     }
 
-    private func resetHostInputCapabilities() {
+    private func resetHostStreamState() {
+        softwareEncoder = false
         driverInstallTimeout?.cancel()
         driverInstallTimeout = nil
         gamepadDriver = .unknown
@@ -2018,7 +2019,7 @@ final class AppModel: ObservableObject {
     }
 
     private func resetVirtualDisplayControls() {
-        resetHostInputCapabilities()
+        resetHostStreamState()
         hubSheetPresented = false
         createVirtualDisplayOpen = false
         creatingDisplayForNoDisplay = false
@@ -2323,7 +2324,7 @@ final class AppModel: ObservableObject {
             hostCursor.update(nil)
         }
         if redialing {
-            resetHostInputCapabilities()
+            resetHostStreamState()
             privacyReported = false
             shortcutLiveDisplayID = nil
             shortcutHasWindows = false
@@ -2400,12 +2401,12 @@ final class AppModel: ObservableObject {
         UIAccessibility.post(notification: .announcement, argument: text)
     }
 
-    func onStreamInfo(width: Int, height: Int, encoder: String, fps: Int, maxKbps: Int) {
+    func onStreamInfo(width: Int, height: Int, softwareEncoder: Bool) {
         guard sessionIsAlive else { return }
         if !hasFirstFrame && (!hasBlockingHint || hintCode == Self.lockedHintCode) && (!monitorSwitch.isPending || monitorSwitch.awaitsFreshPicture) {
             bridge.video.noteStreamInfo()
         }
-        self.encoder = encoder
+        if self.softwareEncoder != softwareEncoder { self.softwareEncoder = softwareEncoder }
         // Once video is live the decoder reports the real picture size; before that, use this.
         if !hasFirstFrame, width > 0, height > 0 {
             streamSize = CGSize(width: width, height: height)
@@ -2712,8 +2713,8 @@ final class AppModel: ObservableObject {
         let previous = autoImeActiveField
         if seq == 0 && field == 0 {
             // A manual route takeover keeps the same session token and may skip connecting.
-            // The new stream must advertise touch and driver status again.
-            resetHostInputCapabilities()
+            // The new stream must report its encoder and input capabilities again.
+            resetHostStreamState()
             return
         }
         if let directive = autoIme {

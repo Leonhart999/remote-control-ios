@@ -2,6 +2,29 @@ use super::tests::dispatch;
 use super::*;
 
 #[test]
+fn stream_info_patch_reports_the_current_software_encoder_flag() {
+    type Patch = (u32, Vec<u8>);
+    extern "C" fn capture(ctx: *mut c_void, domain: u32, ptr: *const c_char, len: usize) {
+        // Both pointers are valid for this synchronous callback.
+        unsafe { *ctx.cast::<Patch>() = (domain, std::slice::from_raw_parts(ptr.cast::<u8>(), len).to_vec()) };
+    }
+    let mut patch = Patch::default();
+    let cb = FfiCallback::new(RcCallbacksV2 {
+        ctx: std::ptr::from_mut(&mut patch).cast(),
+        on_state_patch: Some(capture),
+        ..Default::default()
+    });
+    for software in [true, false] {
+        cb.on_stream_info(7, 1280, 720, "H.264", 30, 4000, software);
+        assert_eq!(patch.0, RC_DOMAIN_STREAM_INFO);
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&patch.1).unwrap(), json!({
+            "token": 7, "width": 1280, "height": 720, "encoder": "H.264",
+            "fps": 30, "max_kbps": 4000, "software_encoder": software
+        }));
+    }
+}
+
+#[test]
 fn dock_layout_rpc_draws_the_same_silhouette_in_both_fits() {
     let query = |fit, format, pixels, w| {
         dispatch(

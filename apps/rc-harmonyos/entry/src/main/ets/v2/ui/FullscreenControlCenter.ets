@@ -21,6 +21,7 @@ import {
   MAX_VIRTUAL_DISPLAYS,
   MonitorInfo,
   QualityPrefs,
+  StreamMeta,
   TouchMode,
   VDISP_KIND_PERSISTENT,
   VDRIVER_FAILED,
@@ -1445,6 +1446,7 @@ export struct FullscreenControlCenter {
 
   // Quality & Audio
   @Param quality: QualityPrefs = new QualityPrefs();
+  @Param streamMeta: StreamMeta = new StreamMeta();
   @Param audio: AudioState = new AudioState();
 
   // Security & Privacy
@@ -1674,12 +1676,13 @@ export struct FullscreenControlCenter {
   }
 
   @Computed
-  get streamBitrateLabel(): string {
-    const kbps: number = this.stats.kbps;
-    if (kbps <= 0) {
-      return '—';
-    }
-    return kbps < 1000 ? `${kbps} kbps` : `${(kbps / 1000).toFixed(1)} Mbps`;
+  get streamSummaryLabel(): string {
+    const source = this.streamMeta.hasReportedSize ? this.streamMeta : this.activeMonitor;
+    const size = source === null ? '—' : `${source.width}×${source.height}`;
+    const kbps = this.stats.kbps;
+    const bitrate = kbps <= 0 ? '—' : kbps < 1000 ? `${kbps} kbps` : `${(kbps / 1000).toFixed(1)} Mbps`;
+    const encoder = this.streamMeta.softwareEncoder ? (this.env.isChinese ? ' · 软编' : ' · SW encode') : '';
+    return `${size} · ${this.stats.fps} fps · ${bitrate}${encoder}`;
   }
 
   @Computed
@@ -3011,8 +3014,8 @@ export struct FullscreenControlCenter {
         Column({ space: 3 }) {
           Text(
             !this.env.isChinese
-              ? `Stream: ${this.activeMonitor !== null ? `${this.activeMonitor.width}×${this.activeMonitor.height}` : '—'} · ${this.stats.fps} fps · ${this.streamBitrateLabel}\nDecode: Auto hardware fallback`
-              : `当前流：${this.activeMonitor !== null ? `${this.activeMonitor.width}×${this.activeMonitor.height}` : '—'} · ${this.stats.fps} fps · ${this.streamBitrateLabel}\n解码：硬件自动降级（不支持手动切换）`,
+              ? `Stream: ${this.streamSummaryLabel}\nDecode: Auto hardware fallback`
+              : `当前流：${this.streamSummaryLabel}\n解码：硬件自动降级（不支持手动切换）`,
           )
             .fontSize(10.5)
             .lineHeight(15.5)

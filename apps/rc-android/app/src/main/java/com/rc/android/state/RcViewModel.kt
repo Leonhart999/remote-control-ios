@@ -433,9 +433,29 @@ private suspend fun publishReceivedToDownloads(ctx: Context, snap: FileTransferS
     return requireNotNull(firstSaved)
 }
 
+private val SessionPhase.ended: Boolean
+    get() = this == SessionPhase.Disconnected || this == SessionPhase.Error
+
 internal fun RcUiState.withDecodedFrame(activeToken: Long, frameToken: Long, width: Int, height: Int): RcUiState =
-    if (frameToken != activeToken) this
-    else copy(hasFirstFrame = true, streamMeta = streamMeta.copy(width = width, height = height))
+    if (frameToken != activeToken || sessionPhase.ended) this
+    else copy(hasFirstFrame = true, streamMeta = streamMeta.copy(width = width, height = height, hasStreamSize = true))
+
+internal fun RcUiState.withStreamInfo(info: JSONObject): RcUiState {
+    if (sessionPhase.ended) return this
+    val w = info.optInt("width")
+    val h = info.optInt("height")
+    // Once live, only the decoded frame changes the rendered size (no stretching on monitor switches).
+    val useInfoSize = !hasFirstFrame && w > 0 && h > 0
+    return copy(streamMeta = StreamMeta(
+        width = if (useInfoSize) w else streamMeta.width,
+        height = if (useInfoSize) h else streamMeta.height,
+        hasStreamSize = useInfoSize || streamMeta.hasStreamSize,
+        encoder = info.optString("encoder"),
+        fps = info.optInt("fps"),
+        maxKbps = info.optInt("max_kbps"),
+        softwareEncoder = info.optBoolean("software_encoder", false),
+    ))
+}
 
 data class ImeTargetEvent(val token: Long, val seq: Long, val open: Boolean, val x: Float, val y: Float, val openedBar: Boolean)
 
@@ -2680,14 +2700,7 @@ class RcViewModel : ViewModel(), NativeCallback {
                 "host_mac" -> handleHostMac(token, o.optBoolean("mac"))
                 "host_linux" -> handleHostLinux(token, o.optBoolean("linux"))
             }
-            RcNative.DOMAIN_STREAM_INFO -> handleStreamInfo(
-                token,
-                o.optInt("width"),
-                o.optInt("height"),
-                o.optString("encoder"),
-                o.optInt("fps"),
-                o.optInt("max_kbps"),
-            )
+            RcNative.DOMAIN_STREAM_INFO -> handleStreamInfo(token, o)
             RcNative.DOMAIN_MONITORS -> handleMonitors(
                 token,
                 o.optString("monitors_json"),
@@ -2865,15 +2878,17 @@ class RcViewModel : ViewModel(), NativeCallback {
             else -> SessionPhase.Idle
         }
         // Fullscreen shows nothing about a lost session: the hub says why and offers to reconnect.
-        val leave = (phase == SessionPhase.Disconnected || phase == SessionPhase.Error) &&
-            _ui.value.layer == AppLayer.Fullscreen
+        val leave = phase.ended && _ui.value.layer == AppLayer.Fullscreen
         val resetGamepad = phase != SessionPhase.Connected && phase != SessionPhase.Paused
         if (resetGamepad) confirmedTouchMonitor = -1
         if (phase == SessionPhase.Paused && _ui.value.hostSupportsMultiTouch) sendTouchFrame(IntArray(0))
         _ui.update { st ->
+            if (sessionGen.get() != sessionToken) return@update st
             maybeAutoOpenNoDisplay(
                 st.copy(
                     sessionPhase = phase,
+                    streamMeta = if (phase.ended) StreamMeta() else st.streamMeta,
+                    hasFirstFrame = !phase.ended && st.hasFirstFrame,
                     keyboardEpoch = if (st.sessionPhase == SessionPhase.Connected && phase != st.sessionPhase) st.keyboardEpoch + 1 else st.keyboardEpoch,
                     hostSupportsMultiTouch = if (phase == SessionPhase.Connected || phase == SessionPhase.Paused) st.hostSupportsMultiTouch else false,
                     pendingPrivacy = if (phase == SessionPhase.Connected) st.pendingPrivacy else null,
@@ -2925,26 +2940,10 @@ class RcViewModel : ViewModel(), NativeCallback {
         }
     }
 
-    private fun handleStreamInfo(sessionToken: Long, width: Int, height: Int, encoder: String, fps: Int, maxKbps: Int) {
+    private fun handleStreamInfo(sessionToken: Long, info: JSONObject) {
         if (sessionGen.get() != sessionToken) return
         decoder.onStreamInfo(sessionToken)
-        _ui.update { st ->
-            if (sessionGen.get() != sessionToken) return@update st
-            // Once video is live, let VideoDecoder.onOutputSizeChanged drive rendered width/height
-            // atomically when the new monitor's decoded frame hits SurfaceTexture (prevents
-            // stretching the previous monitor's frame to the new monitor's aspect ratio).
-            val nextW = if (st.hasFirstFrame) st.streamMeta.width else width.coerceAtLeast(1)
-            val nextH = if (st.hasFirstFrame) st.streamMeta.height else height.coerceAtLeast(1)
-            st.copy(
-                streamMeta = StreamMeta(
-                    width = nextW,
-                    height = nextH,
-                    encoder = encoder,
-                    fps = fps,
-                    maxKbps = maxKbps,
-                ),
-            )
-        }
+        _ui.update { st -> if (sessionGen.get() == sessionToken) st.withStreamInfo(info) else st }
     }
 
     private fun handleMonitors(sessionToken: Long, monitorsJson: String, currentIndex: Int?) {

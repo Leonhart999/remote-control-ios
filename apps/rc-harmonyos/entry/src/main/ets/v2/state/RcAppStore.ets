@@ -1442,6 +1442,7 @@ export class RcAppStore {
           }
           this.clipboardSync?.session(null);
           this.gamepadController?.disconnectAll();
+          this.streamMeta = new StreamMeta();
           liveStatsStore.reset();
         }
 
@@ -1451,9 +1452,10 @@ export class RcAppStore {
       }
       case RC_DOMAIN_STREAM_INFO: {
         this.streamMeta = new StreamMeta({
-          width: Math.max(1, Math.trunc(readNumber(obj, 'width', 1))),
-          height: Math.max(1, Math.trunc(readNumber(obj, 'height', 1))),
+          width: Math.trunc(readNumber(obj, 'width')),
+          height: Math.trunc(readNumber(obj, 'height')),
           encoder: readString(obj, 'encoder', ''),
+          softwareEncoder: readBool(obj, 'software_encoder'),
           fps: Math.trunc(readNumber(obj, 'fps', 0)),
           maxKbps: Math.trunc(readNumber(obj, 'max_kbps', 0)),
         });

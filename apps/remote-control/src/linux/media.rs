@@ -46,7 +46,8 @@ impl Format {
             height: self.height as u16,
             encoder: encoder.label().into(),
             streaming: Streaming {
-                fps: self.fps as u8, max_kbps: max_bps / 1000, host_linux: true, ..Default::default()
+                fps: self.fps as u8, max_kbps: max_bps / 1000, host_linux: true,
+                software_encoder: !encoder.is_hw(), ..Default::default()
             },
         }
     }

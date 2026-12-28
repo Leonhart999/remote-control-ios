@@ -3686,6 +3686,7 @@ export struct FullscreenScreen {
         vdisplayPref: this.store.vdisplayPref,
         sessionMonitorDpi: this.store.sessionMonitorDpi,
         quality: this.store.quality,
+        streamMeta: this.store.streamMeta,
         audio: this.store.audio,
         privacyScreen: this.store.privacyScreen,
         privacyPhysical: this.store.privacyPhysical,

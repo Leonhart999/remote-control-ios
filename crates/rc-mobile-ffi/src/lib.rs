@@ -401,10 +401,11 @@ impl Callback for FfiCallback {
         );
     }
 
-    fn on_stream_info(&self, token: u64, w: i32, h: i32, enc: &str, fps: i32, max_kbps: i32) {
+    fn on_stream_info(&self, token: u64, w: i32, h: i32, enc: &str, fps: i32, max_kbps: i32, software_encoder: bool) {
         self.emit_patch(
             RC_DOMAIN_STREAM_INFO,
-            &json!({"token": token, "width": w, "height": h, "encoder": enc, "fps": fps, "max_kbps": max_kbps}).to_string(),
+            &json!({"token": token, "width": w, "height": h, "encoder": enc, "fps": fps, "max_kbps": max_kbps,
+                    "software_encoder": software_encoder}).to_string(),
         );
     }
 

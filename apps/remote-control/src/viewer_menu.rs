@@ -49,10 +49,13 @@ pub(crate) fn monitor_label(displays: &[MonitorDesc], index: usize) -> String {
 }
 
 pub(crate) fn picture_footer(live: Option<((u32, u32), Streaming)>) -> String {
-    let Some(((w, h), s)) = live else { return tr("等待画面…", "Waiting…").into() };
+    let Some(((w, h), s)) = live.filter(|(_, s)| s.fps != 0) else {
+        return tr("等待画面…", "Waiting…").into();
+    };
     let unit = tr("帧/秒 · 最高", "fps · max");
     let sharp = if s.yuv444 { " · 4:4:4" } else { "" };
-    format!("{w}×{h} · {} {unit} {}{sharp}", s.fps, fmt_mbps(s.max_kbps))
+    let encoder = if s.software_encoder { tr(" · 软编", " · Software") } else { "" };
+    format!("{w}×{h} · {} {unit} {}{sharp}{encoder}", s.fps, fmt_mbps(s.max_kbps))
 }
 
 pub(crate) fn sound_footer(cfg: AudioCfg, rate_hz: u32, host_muted: bool) -> String {
@@ -325,10 +328,14 @@ mod tests {
         assert_eq!(fmt_mbps(25_000), "25 Mbps");
         assert_eq!(fmt_mbps(12_680), "12.7 Mbps");
         assert_eq!(picture_footer(None), tr("等待画面…", "Waiting…"));
-        for (active, tail) in [(true, " · 4:4:4"), (false, "")] {
-            let live = Streaming { fps: 144, max_kbps: 5500, yuv444: active, can444: true, ..Default::default() };
-            assert_eq!(picture_footer(Some(((2560, 1440), live))),
-                format!("{}{tail}", tr("2560×1440 · 144 帧/秒 · 最高 5.5 Mbps", "2560×1440 · 144 fps · max 5.5 Mbps")));
+        let placeholder = Streaming { host_mac: true, ..Default::default() };
+        assert_eq!(picture_footer(Some(((2560, 1440), placeholder))), picture_footer(None));
+        for (yuv444, sharp) in [(true, " · 4:4:4"), (false, "")] {
+            for (software_encoder, encoder) in [(true, tr(" · 软编", " · Software")), (false, "")] {
+                let live = Streaming { fps: 144, max_kbps: 5500, yuv444, can444: true, software_encoder, ..Default::default() };
+                assert_eq!(picture_footer(Some(((2560, 1440), live))),
+                    format!("{}{sharp}{encoder}", tr("2560×1440 · 144 帧/秒 · 最高 5.5 Mbps", "2560×1440 · 144 fps · max 5.5 Mbps")));
+            }
         }
     }
 

@@ -567,7 +567,7 @@ impl Callback for DesktopCallback {
         on_gamepad_driver_status(session_token: u64, status: i32, error: &str);
     }
     forward_current_ui! {
-        on_stream_info(session_token: u64, width: i32, height: i32, encoder: &str, fps: i32, max_kbps: i32);
+        on_stream_info(session_token: u64, width: i32, height: i32, encoder: &str, fps: i32, max_kbps: i32, software_encoder: bool);
         on_monitors(session_token: u64, monitors_json: &str, current_index: i32);
         on_windows(session_token: u64, windows_json: &str);
         on_hint(session_token: u64, code: i32, message: &str);
@@ -3073,7 +3073,7 @@ mod keep_tests {
                 if let Some(tx) = &self.0 { let _ = tx.send(("devices", json.to_owned())); }
             }
             fn on_session_state(&self, _: u64, _: &str, _: &str) {}
-            fn on_stream_info(&self, _: u64, _: i32, _: i32, _: &str, _: i32, _: i32) {}
+            fn on_stream_info(&self, _: u64, _: i32, _: i32, _: &str, _: i32, _: i32, _: bool) {}
             fn on_monitors(&self, _: u64, _: &str, _: i32) {}
             fn on_windows(&self, _: u64, _: &str) {}
             fn on_app_icon(&self, _: u64, _: &str, _: &[u8]) {}

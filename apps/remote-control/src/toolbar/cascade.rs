@@ -225,10 +225,6 @@ pub(super) fn build_active_cascade(st: &State, look: &Look) -> Vec<CascadeItem> 
     }
 }
 
-fn picture_footer() -> String {
-    viewer_menu::picture_footer(quality::streaming())
-}
-
 fn build_picture_menu() -> Vec<CascadeItem> {
     let q = quality::choice();
     let auto = tr("自动", "Auto");
@@ -276,9 +272,10 @@ fn build_picture_menu() -> Vec<CascadeItem> {
         .collect();
 
     let streaming = quality::streaming();
-    let res_sub = streaming.map(|((w, h), _)| format!("{w}×{h}"));
-    let fps_sub = streaming.map(|(_, s)| format!("{} fps", s.fps));
-    let mbps_sub = streaming.map(|(_, s)| viewer_menu::fmt_mbps(s.max_kbps));
+    let live = streaming.filter(|(_, s)| s.fps != 0);
+    let res_sub = live.map(|((w, h), _)| format!("{w}×{h}"));
+    let fps_sub = live.map(|(_, s)| format!("{} fps", s.fps));
+    let mbps_sub = live.map(|(_, s)| viewer_menu::fmt_mbps(s.max_kbps));
 
     let mut items = vec![
         CascadeItem::Submenu {
@@ -337,7 +334,7 @@ fn build_picture_menu() -> Vec<CascadeItem> {
         });
     }
     items.push(CascadeItem::Separator);
-    items.push(CascadeItem::Note { text: picture_footer(), tone: None });
+    items.push(CascadeItem::Note { text: viewer_menu::picture_footer(streaming), tone: None });
     items
 }
 

@@ -45,7 +45,7 @@ use windows::Win32::{
             DXGI_ERROR_NOT_FOUND, DXGI_ERROR_SESSION_DISCONNECTED, DXGI_ERROR_UNSUPPORTED,
         },
     },
-    Media::MediaFoundation::{IMFMediaBuffer, IMFSample},
+    Media::MediaFoundation::{IMFMediaBuffer, IMFSample, MF_E_INVALIDMEDIATYPE},
     System::{
         Performance::{QueryPerformanceCounter, QueryPerformanceFrequency},
         Power::{ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, SetThreadExecutionState},
@@ -67,8 +67,8 @@ pub use crate::pipeline_core::{PipeConfig, PipeShared, encode_size, picture_size
 pub(crate) use crate::pipeline_core::{CaptureFailed, ExactCaptureUnavailable, effective_pace_fps};
 use crate::pipeline_core::{
     AutoSize, ENCODE_TIMEOUT, Next, Pace, REFINE, REFINE_FLAT_RUN, REFINE_IDLE, REFINE_SW, RateAction,
-    cap_software_stream, capture_wait, log_refined, normalize_quality_orientation, plan_rate_action, refine_done,
-    refine_flat, refine_tiny_run, stream_bps, stream_fps,
+    capture_wait, log_refined, normalize_quality_orientation, plan_rate_action, refine_done, refine_flat,
+    refine_tiny_run, software_fallback_size, software_target_fps, stream_bps, stream_fps,
 };
 #[cfg(test)]
 use crate::pipeline_core::should_change;
@@ -1240,6 +1240,12 @@ impl EncodeBridge {
     }
 }
 
+/// Only media-type negotiation rejects a format; initialization and resource failures are terminal.
+fn software_format_rejected(err: &anyhow::Error) -> bool {
+    matches!(err.downcast_ref::<&str>().copied(), Some("SetOutputType (software H.264)" | "SetInputType (software H.264)"))
+        && matches!(err.downcast_ref::<windows::core::Error>().map(|e| e.code()), Some(MF_E_INVALIDMEDIATYPE | E_INVALIDARG))
+}
+
 /// Opens the best available encoder for frames captured on `gpu`:
 /// 1. Same-adapter hardware encoder (zero-copy `EncodeBridge::Direct`).
 /// 2. Another hardware GPU adapter on the machine via NV12 staging transfer.
@@ -1247,24 +1253,21 @@ impl EncodeBridge {
 #[allow(clippy::too_many_arguments)]
 fn open_encoder_with_fallback(
     gpu: &Gpu,
-    w: u32,
-    h: u32,
-    fps: u32,
+    (w, h, fps): (u32, u32, u32),
+    quality: &Quality,
     cfg: &PipeConfig,
     quirks: &RateQuirks,
     bitrate: u32,
     yuv444: bool,
-) -> Result<(Encoder, EncodeBridge, (u32, u32))> {
+) -> Result<(Encoder, EncodeBridge, (u32, u32, u32))> {
     if yuv444 {
         let enc = new_hw_encoder(gpu, w, h, fps, cfg, quirks, bitrate, true)?;
-        let pic_size = enc.preferred_input_size().unwrap_or((w, h));
-        return Ok((enc, EncodeBridge::Direct, pic_size));
+        return Ok((enc, EncodeBridge::Direct, (w, h, fps)));
     }
     if !gpu.is_warp && !quirks.failed_encoders.contains(&gpu.luid) {
         match new_hw_encoder(gpu, w, h, fps, cfg, quirks, bitrate, false) {
             Ok(enc) => {
-                let pic_size = enc.preferred_input_size().unwrap_or((w, h));
-                return Ok((enc, EncodeBridge::Direct, pic_size));
+                return Ok((enc, EncodeBridge::Direct, (w, h, fps)));
             }
             Err(e) => log!("hardware encoder on {} failed: {e:#}", gpu.name),
         }
@@ -1305,7 +1308,7 @@ fn open_encoder_with_fallback(
         match bridge_res {
             Ok(bridge) => {
                 log!("cross-adapter fallback active: {} on {} for display on {}", enc.name, match &bridge { EncodeBridge::CrossGpu { alt_gpu, .. } => alt_gpu.name.as_str(), _ => "" }, gpu.name);
-                return Ok((enc, bridge, (pic_w, pic_h)));
+                return Ok((enc, bridge, (w, h, fps)));
             }
             Err(e) => {
                 log!("cross-adapter staging bridge failed: {e:#}");
@@ -1313,19 +1316,21 @@ fn open_encoder_with_fallback(
         }
     }
 
-    let ((sw_w, sw_h), sw_fps) = cap_software_stream(w, h, fps);
-    match Encoder::new_software(sw_w, sw_h, sw_fps, bitrate) {
-        Ok(enc) => {
-            let src_staging = nv12_staging_texture(gpu, sw_w, sw_h, D3D11_CPU_ACCESS_READ)?;
-            log!("no hardware encoder available; using {}", enc.name);
-            Ok((
-                enc,
-                EncodeBridge::Software { src_staging, cached: None, width: sw_w, height: sw_h },
-                (sw_w, sw_h),
-            ))
-        }
-        Err(e) => Err(e.context("no hardware or software encoder available")),
-    }
+    let mut actual = (w, h, software_target_fps(quality, fps));
+    let open = |(w, h, fps)| Encoder::new_software(w, h, fps, bitrate.min(stream_bps(quality, cfg, w, h, fps)));
+    let enc = open(actual).or_else(|err| {
+        if !software_format_rejected(&err) { return Err(err); }
+        let (fw, fh) = software_fallback_size(w, h);
+        let retry = (fw, fh, actual.2.min(30));
+        if retry == actual { return Err(err); }
+        log!("software H.264 rejected {w}x{h}@{} ({err:#}); retrying {fw}x{fh}@{}", actual.2, retry.2);
+        actual = retry;
+        open(actual)
+    }).context("no hardware or software encoder available")?;
+    let (width, height, _) = actual;
+    let src_staging = nv12_staging_texture(gpu, width, height, D3D11_CPU_ACCESS_READ)?;
+    log!("no hardware encoder available; using {}", enc.name);
+    Ok((enc, EncodeBridge::Software { src_staging, cached: None, width, height }, actual))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1678,24 +1683,23 @@ fn stream(
         }};
     }
     let create_bps = if quirks.dies { start_bps } else { enc_max_bps };
-    let (mut enc, mut bridge, (pic_w, pic_h)) = picture_result!(
-        open_encoder_with_fallback(gpu, w, h, fps, &cfg, quirks, create_bps, yuv444));
+    let (mut enc, mut bridge, actual) = picture_result!(
+        open_encoder_with_fallback(gpu, (w, h, fps), &quality, &cfg, quirks, create_bps, yuv444));
     if !startup.reported { startup.encoder = Some(Instant::now()); }
-    if enc.is_software() {
-        let ((sw_w, sw_h), sw_fps) = cap_software_stream(w, h, fps);
-        if (sw_w, sw_h, sw_fps) != (w, h, fps) {
-            w = sw_w;
-            h = sw_h;
-            fps = sw_fps;
-            max_bps = stream_bps(&quality, &cfg, w, h, fps);
-            enc_max_bps = max_bps;
-            tx.configure(fps, max_bps as f64);
+    if actual != (w, h, fps) {
+        if (actual.0, actual.1) != (w, h) {
+            auto.cap_size(actual.0, actual.1);
         }
+        (w, h, fps) = actual;
+        auto.set_active_fps(fps);
+        enc_max_bps = stream_bps(&quality, &cfg, w, h, fps);
+        tx.configure(fps, max_bps as f64);
     }
+    let (pic_w, pic_h) = enc.preferred_input_size().unwrap_or((w, h));
     let rate_adapter = bridge.encoder_adapter(gpu).unwrap_or(gpu.luid);
     quirks.bind_rate(rate_adapter, &mut enc);
     let start_bps = start_bps.min(enc_max_bps);
-    if !quirks.dies && start_bps < create_bps {
+    if !quirks.dies && start_bps < enc.bitrate {
         let _ = enc.set_bitrate(start_bps);
     }
     if !bridge.is_direct() || (!yuv444 && cfg.hevc && enc.format != Codec::Hevc) {
@@ -1707,7 +1711,7 @@ fn stream(
         width: w as u16,
         height: h as u16,
         encoder: enc.name.clone(),
-        streaming: Streaming { fps: fps.min(255) as u8, max_kbps: max_bps / 1000, can444, yuv444, detached_display_supported: true, private_primary_switch: true, multi_touch_supported: false, host_mac: false, host_linux: false },
+        streaming: Streaming { fps: fps.min(255) as u8, max_kbps: max_bps / 1000, can444, yuv444, detached_display_supported: true, private_primary_switch: true, multi_touch_supported: false, host_mac: false, host_linux: false, software_encoder: enc.is_software() },
     };
     let mut announce_444 = yuv444;
     if !yuv444 { let _ = info.send(info_msg(&enc, can444, max_bps)); }
@@ -1899,7 +1903,7 @@ fn stream(
                 due = None;
             }
         }
-        if !enc.is_software() && throttle == 0 && frames > 0 && auto.step(tx.bitrate(), Instant::now()) {
+        if throttle == 0 && frames > 0 && auto.step(tx.bitrate(), Instant::now()) {
             return Ok(Next::Picture);
         }
         // Service mode: do not count on the duplication to report a desktop
@@ -2491,6 +2495,47 @@ mod tests {
     }
 
     #[test]
+    fn software_retry_only_for_rejected_media_types() {
+        let failure = |code, stage: &'static str| anyhow::Error::new(windows::core::Error::from_hresult(code)).context(stage);
+        for stage in ["SetOutputType (software H.264)", "SetInputType (software H.264)"] {
+            assert!(software_format_rejected(&failure(MF_E_INVALIDMEDIATYPE, stage)));
+            assert!(software_format_rejected(&failure(E_INVALIDARG, stage)));
+            assert!(!software_format_rejected(&failure(E_OUTOFMEMORY, stage)));
+        }
+        assert!(!software_format_rejected(&failure(E_INVALIDARG, "ActivateObject (software H.264)")));
+    }
+
+    #[test]
+    fn warp_software_format_follows_real_mft_negotiation() -> Result<()> {
+        let gpu = Gpu::warp()?;
+        let mut quirks = RateQuirks::default();
+        for adapter in Gpu::fallback_hardware_adapters(gpu.target_luid) {
+            quirks.failed_encoders.push(unsafe { adapter.GetDesc1()? }.AdapterLuid);
+        }
+        let cfg = PipeConfig { max_fps: 60, ..h264_test_config() };
+        for (w, h, auto_fps, fps) in [(2560, 1440, false, 60), (2560, 1440, true, 30), (5120, 2880, false, 60)] {
+            let q = Quality { auto_fps, ..Quality::default() };
+            let rate = stream_bps(&q, &cfg, w, h, fps);
+            let expected = match Encoder::new_software(w, h, fps, rate) {
+                Ok(_) => (w, h, fps),
+                Err(e) if software_format_rejected(&e) => (1920, 1080, 30),
+                Err(e) => return Err(e),
+            };
+            let (mut enc, mut bridge, actual) = open_encoder_with_fallback(&gpu, (w, h, 60), &q, &cfg, &quirks, rate, false)?;
+            assert_eq!(actual, expected);
+            assert!(enc.is_software());
+            assert!(matches!(bridge, EncodeBridge::Software { width, height, .. } if (width, height) == (actual.0, actual.1)));
+            assert_eq!(enc.bitrate, stream_bps(&q, &cfg, actual.0, actual.1, actual.2));
+            if w == 2560 && !auto_fps {
+                let size = (actual.0, actual.1);
+                assert_four_corners(&gpu, &mut enc, &mut bridge, size, size)?;
+            }
+            eprintln!("software {w}x{h}@60 auto_fps={auto_fps}: {actual:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn warp_h264_four_corners_survive_size_change() -> Result<()> {
         let gpu = Gpu::warp()?;
         let mut quirks = RateQuirks::default();
@@ -2498,8 +2543,10 @@ mod tests {
             quirks.failed_encoders.push(unsafe { adapter.GetDesc1()? }.AdapterLuid);
         }
         for size in [(320,192), (192,320)] {
-            let (mut enc, mut bridge, padded) =
-                open_encoder_with_fallback(&gpu, size.0, size.1, 30, &h264_test_config(), &quirks, 2_000_000, false)?;
+            let (mut enc, mut bridge, actual) = open_encoder_with_fallback(
+                &gpu, (size.0, size.1, 30), &Quality::default(), &h264_test_config(), &quirks, 2_000_000, false)?;
+            assert_eq!(actual, (size.0, size.1, 30));
+            let padded = enc.preferred_input_size().unwrap_or(size);
             assert!(matches!(bridge, EncodeBridge::Software { .. }));
             assert_four_corners(&gpu, &mut enc, &mut bridge, size, padded)?;
         }
@@ -2515,8 +2562,10 @@ mod tests {
         let size = (320,192);
         let mut quirks = RateQuirks::default();
         loop {
-            let (mut enc, mut bridge, padded) =
-                open_encoder_with_fallback(&gpu, size.0, size.1, 30, &h264_test_config(), &quirks, 2_000_000, false)?;
+            let (mut enc, mut bridge, actual) = open_encoder_with_fallback(
+                &gpu, (size.0, size.1, 30), &Quality::default(), &h264_test_config(), &quirks, 2_000_000, false)?;
+            assert_eq!(actual, (size.0, size.1, 30));
+            let padded = enc.preferred_input_size().unwrap_or(size);
             if matches!(bridge, EncodeBridge::Software { .. }) {
                 anyhow::ensure!(!quirks.failed_encoders.is_empty(), "hardware adapters present but no H.264 bridge opened");
                 assert_four_corners(&gpu, &mut enc, &mut bridge, size, padded)?;

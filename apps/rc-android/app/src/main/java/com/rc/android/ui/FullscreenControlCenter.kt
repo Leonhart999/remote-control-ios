@@ -3116,6 +3116,17 @@ private fun ControlCenterDisplayPage(
     }
 }
 
+internal fun controlCenterStreamSizeText(state: RcUiState, zh: Boolean): String {
+    val stream = state.streamMeta
+    val size = if (stream.hasStreamSize) {
+        "${stream.width}×${stream.height}"
+    } else {
+        state.monitors.getOrNull(state.currentMonitorIndex)?.let { "${it.width}×${it.height}" } ?: "—"
+    }
+    if (!stream.softwareEncoder) return size
+    return if (zh) "$size · 软编" else "$size · Software"
+}
+
 internal fun controlCenterBitrateText(kbps: Int): String = when {
     kbps <= 0 -> "—"
     kbps < 1000 -> "$kbps kbps"
@@ -3260,8 +3271,7 @@ private fun ControlCenterQualityPage(
                         Spacer(modifier = Modifier.weight(1f))
                     }
 
-                    val activeMon = state.monitors.getOrNull(state.currentMonitorIndex)
-                    val resText = if (activeMon != null) "${activeMon.width}×${activeMon.height}" else "—"
+                    val resText = controlCenterStreamSizeText(state, zh)
                     val stats = liveStats.value
                     val bitrateText = controlCenterBitrateText(stats.kbps)
                     Box(

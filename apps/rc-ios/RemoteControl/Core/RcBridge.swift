@@ -836,10 +836,9 @@ final class RcBridge {
             }
         case RC_DOMAIN_STREAM_INFO:
             let w = int(obj["width"]), h = int(obj["height"])
-            let enc = (obj["encoder"] as? String) ?? ""
-            let fps = int(obj["fps"]), maxKbps = int(obj["max_kbps"])
+            let softwareEncoder = (obj["software_encoder"] as? Bool) ?? false
             sessionMain(ctx, token: token) {
-                $0.onStreamInfo(width: w, height: h, encoder: enc, fps: fps, maxKbps: maxKbps)
+                $0.onStreamInfo(width: w, height: h, softwareEncoder: softwareEncoder)
             }
         case RC_DOMAIN_MONITORS:
             guard let json = obj["monitors_json"] as? String else { return }

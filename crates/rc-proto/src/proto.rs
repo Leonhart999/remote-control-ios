@@ -134,6 +134,8 @@ pub const INFO_MULTI_TOUCH_SUPPORTED: u8 = 16;
 pub const INFO_HOST_MAC: u8 = 32;
 /// The host is Linux (see `Streaming::host_linux`).
 pub const INFO_HOST_LINUX: u8 = 64;
+/// The current stream uses a software encoder.
+pub const INFO_SOFTWARE_ENCODER: u8 = 128;
 
 /// `Msg::WatchWindows` modes: off, window list + icons only, or full (with live thumbnails).
 pub const WIN_WATCH_OFF: u8 = 0;
@@ -370,6 +372,7 @@ pub struct Streaming {
     pub host_mac: bool,
     /// The host is Linux (INFO_HOST_LINUX): e.g. physical screen off is not available.
     pub host_linux: bool,
+    pub software_encoder: bool,
 }
 
 pub const MAX_TOUCH_CONTACTS: usize = 10;
@@ -1388,7 +1391,8 @@ impl Msg {
                 let touch = if s.multi_touch_supported { INFO_MULTI_TOUCH_SUPPORTED } else { 0 };
                 let mac = if s.host_mac { INFO_HOST_MAC } else { 0 };
                 let linux = if s.host_linux { INFO_HOST_LINUX } else { 0 };
-                w.u8(s.fps).u32(s.max_kbps).u8(format | detached | switch | touch | mac | linux);
+                let software = if s.software_encoder { INFO_SOFTWARE_ENCODER } else { 0 };
+                w.u8(s.fps).u32(s.max_kbps).u8(format | detached | switch | touch | mac | linux | software);
             }
             Msg::Desktop { name } => {
                 w.str(name);
@@ -1658,6 +1662,7 @@ impl Msg {
                     multi_touch_supported: f & INFO_MULTI_TOUCH_SUPPORTED != 0,
                     host_mac: f & INFO_HOST_MAC != 0,
                     host_linux: f & INFO_HOST_LINUX != 0,
+                    software_encoder: f & INFO_SOFTWARE_ENCODER != 0,
                 } }
             }
             11 => Msg::Stats(HostStats {
@@ -2072,10 +2077,10 @@ mod tests {
             Msg::NeedKey { epoch: 9 },
             Msg::Ping { t_us: 1 << 40 },
             Msg::Pong { t_us: 7 },
-            Msg::Info { width: 2560, height: 1440, encoder: "NVIDIA".into(), streaming: Streaming { fps: 120, max_kbps: 50_000, can444: true, yuv444: false, detached_display_supported: true, private_primary_switch: true, multi_touch_supported: true, host_mac: false, host_linux: false } },
-            Msg::Info { width: 1920, height: 1080, encoder: "Intel® H.264".into(), streaming: Streaming { fps: 60, max_kbps: 20_000, can444: true, yuv444: true, detached_display_supported: false, private_primary_switch: false, multi_touch_supported: false, host_mac: false, host_linux: false } },
-            Msg::Info { width: 3456, height: 2234, encoder: "Apple HEVC".into(), streaming: Streaming { fps: 120, max_kbps: 80_000, can444: true, yuv444: false, detached_display_supported: false, private_primary_switch: false, multi_touch_supported: false, host_mac: true, host_linux: false } },
-            Msg::Info { width: 1920, height: 1080, encoder: "VAAPI".into(), streaming: Streaming { fps: 60, max_kbps: 20_000, can444: false, yuv444: false, detached_display_supported: false, private_primary_switch: false, multi_touch_supported: false, host_mac: false, host_linux: true } },
+            Msg::Info { width: 2560, height: 1440, encoder: "NVIDIA".into(), streaming: Streaming { fps: 120, max_kbps: 50_000, can444: true, yuv444: false, detached_display_supported: true, private_primary_switch: true, multi_touch_supported: true, host_mac: false, host_linux: false, software_encoder: false } },
+            Msg::Info { width: 1920, height: 1080, encoder: "Intel® H.264".into(), streaming: Streaming { fps: 60, max_kbps: 20_000, can444: true, yuv444: true, detached_display_supported: false, private_primary_switch: false, multi_touch_supported: false, host_mac: false, host_linux: false, software_encoder: false } },
+            Msg::Info { width: 3456, height: 2234, encoder: "Apple HEVC".into(), streaming: Streaming { fps: 120, max_kbps: 80_000, can444: true, yuv444: false, detached_display_supported: false, private_primary_switch: false, multi_touch_supported: false, host_mac: true, host_linux: false, software_encoder: false } },
+            Msg::Info { width: 1920, height: 1080, encoder: "VAAPI".into(), streaming: Streaming { fps: 60, max_kbps: 20_000, can444: false, yuv444: false, detached_display_supported: false, private_primary_switch: false, multi_touch_supported: false, host_mac: false, host_linux: true, software_encoder: false } },
             Msg::Stats(HostStats { fps: 60, kbps: 19_000, path: 1, host_p95_us: 9_000, rate_kbps: 20_000, size_max_pct: 340, ..Default::default() }),
             Msg::Probe { x: 100, y: 200 },
             Msg::ProbeReply { x: 101, y: 199 },
@@ -2235,6 +2240,7 @@ mod tests {
                 multi_touch_supported: false,
                 host_mac,
                 host_linux,
+                software_encoder: false,
             },
         };
         let (pc, mac, linux) = (info(false, false).encode(), info(true, false).encode(), info(false, true).encode());
@@ -2310,24 +2316,24 @@ mod tests {
     }
 
     #[test]
-    fn detached_display_is_one_bit_in_the_existing_info_flags() {
+    fn detached_display_and_software_encoder_share_the_existing_info_flags() {
         for can444 in [false, true] {
             for yuv444 in [false, true] {
-                let info = |detached_display_supported| Msg::Info {
+                let info = |detached_display_supported, software_encoder| Msg::Info {
                     width: 640, height: 480, encoder: "h264".into(),
-                    streaming: Streaming { fps: 30, max_kbps: 1000, can444, yuv444, detached_display_supported, private_primary_switch: false, multi_touch_supported: false, host_mac: false, host_linux: false },
+                    streaming: Streaming { fps: 30, max_kbps: 1000, can444, yuv444, detached_display_supported, private_primary_switch: false, multi_touch_supported: false, host_mac: false, host_linux: false, software_encoder },
                 };
-                let legacy = info(false).encode();
-                let mut upgraded = info(true).encode();
-                let (legacy_flags, legacy_prefix) = legacy.split_last().unwrap();
-                let (new_flags, new_prefix) = upgraded.split_last_mut().unwrap();
-                assert_eq!(legacy_prefix, new_prefix);
-                assert_eq!(*legacy_flags, (can444 as u8) | ((yuv444 as u8) << 1));
-                assert_eq!(*new_flags, *legacy_flags | INFO_DETACHED_DISPLAY_SUPPORTED);
-                assert_eq!(Msg::decode(&legacy[4..]).unwrap(), info(false));
-                // Unknown future bits must not affect codec or capability reporting.
-                *new_flags |= 0x80;
-                assert_eq!(Msg::decode(&upgraded[4..]).unwrap(), info(true));
+                let base = info(false, false).encode();
+                let (format, prefix) = base.split_last().unwrap();
+                assert_eq!(*format, (can444 as u8) | ((yuv444 as u8) << 1));
+                for (detached, software, bits) in [(false, false, 0), (true, false, 4), (false, true, 128), (true, true, 132)] {
+                    let msg = info(detached, software);
+                    let wire = msg.encode();
+                    let (flags, rest) = wire.split_last().unwrap();
+                    assert_eq!(rest, prefix);
+                    assert_eq!(*flags, *format | bits);
+                    assert_eq!(Msg::decode(&wire[4..]).unwrap(), msg);
+                }
             }
         }
     }

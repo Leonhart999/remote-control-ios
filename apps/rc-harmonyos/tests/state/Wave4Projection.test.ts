@@ -5,7 +5,7 @@ import { stripTypeScriptTypes } from 'node:module';
 import { runInNewContext } from 'node:vm';
 import { MobileUiStrings as Texts } from '../../entry/src/main/ets/v2/ui/MobileUiSpec.ts';
 import { localizeNativeMessage } from '../../entry/src/main/ets/v2/ui/UiTextFormat.ts';
-import { AppLayer, DeviceItem, isBlockingHint, keepCardOrder, RunningWindowItem, SessionPhase } from '../../entry/src/main/ets/v2/model/Models.ts';
+import { AppLayer, DeviceItem, isBlockingHint, keepCardOrder, RunningWindowItem, SessionPhase, StreamMeta } from '../../entry/src/main/ets/v2/model/Models.ts';
 import { ClipboardPayload, ClipboardSyncLogic } from '../../entry/src/main/ets/v2/state/ClipboardSyncLogic.ts';
 import { parsePrefsJson } from '../../entry/src/main/ets/v2/state/PrefsModel.ts';
 import { parseFileTransfersPayload } from '../../entry/src/main/ets/v2/state/FileTransfers.ts';
@@ -25,12 +25,34 @@ const functions = ['asRecord','asArray','readString','readNumber','readBool','pa
 const domains = source.match(/^const RC_(?:DOMAIN|BIN)_.*;$/gm)!.join('\n');
 const klass = runInNewContext(stripTypeScriptTypes(domains + '\n' + functions + '\n' + storeClass +
   '\n;({ Store: RcAppStore, parseWindowsPayload, dispatchU64Command })', { mode: 'transform' }), {
-    AppLayer, DeviceItem, keepCardOrder, RunningWindowItem, SessionPhase, isBlockingHint, windowEnv,
+    AppLayer, DeviceItem, keepCardOrder, RunningWindowItem, SessionPhase, StreamMeta, isBlockingHint, windowEnv,
     mobileRpc: (request: Record<string, unknown>) => { rpcSent.push(JSON.stringify(request)); return sessionReply; },
     Texts, localizeNativeMessage,
     RcNative: { mediaMarkStreamSwitch() {}, dispatchJson: (raw: string) => rpcSent.push(raw), mediaEnd: (token: number) => mediaEnded.push(token),
       dispatchJsonAsync: async (raw: string) => { relayRequests.push(JSON.parse(raw)); return JSON.stringify(relayReply); } },
   });
+it('quality summary uses this session’s stream size and software encoder, not desktop geometry', () => {
+  const store = Object.assign(Object.create(klass.Store.prototype), { activeSessionToken: 7, streamMeta: new StreamMeta() });
+  const info = (patch: object) => store.handleStatePatch(3, JSON.stringify({ token: 7, ...patch }));
+  assert.equal(store.streamMeta.softwareEncoder, false);
+  const src = readFileSync(new URL('../../entry/src/main/ets/v2/ui/FullscreenControlCenter.ets', import.meta.url), 'utf8');
+  const getter = src.match(/^  get streamSummaryLabel\([\s\S]*?^  \}/m)![0];
+  const panel = runInNewContext(stripTypeScriptTypes('new class {\n' + getter + '\n}'));
+  Object.assign(panel, { activeMonitor: null, stats: { fps: 15, kbps: 2400 }, env: { isChinese: true } });
+  const label = () => { panel.streamMeta = store.streamMeta; return panel.streamSummaryLabel; };
+  assert.equal(label(), '— · 15 fps · 2.4 Mbps');
+  panel.activeMonitor = { width: 3840, height: 2160 };
+  assert.equal(label(), '3840×2160 · 15 fps · 2.4 Mbps');
+  info({ width: 1280, height: 720, software_encoder: true });
+  assert.equal(label(), '1280×720 · 15 fps · 2.4 Mbps · 软编');
+  panel.env.isChinese = false;
+  info({ token: 6, width: 1920, height: 1080 });
+  assert.equal(label(), '1280×720 · 15 fps · 2.4 Mbps · SW encode');
+  info({ width: 720, height: 1280 });
+  assert.equal(label(), '720×1280 · 15 fps · 2.4 Mbps');
+  info({ width: 720, height: 0 });
+  assert.equal(label(), '3840×2160 · 15 fps · 2.4 Mbps');
+});
 it('projects the relay snapshot including disabled, pending, null and zero without counting rows', () => {
   const store = Object.assign(Object.create(klass.Store.prototype), { devices: [] });
   const states = ['home', 'on', 'pdown', 'down', 'fail', 'wait', 'off'];

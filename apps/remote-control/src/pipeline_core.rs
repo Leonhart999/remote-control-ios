@@ -310,18 +310,16 @@ pub(crate) fn stream_fps(q: &Quality, cfg: &PipeConfig, refresh_hz: u32) -> u32 
     wanted.min(cfg.max_fps).min(refresh_hz).max(1)
 }
 
-/// Caps software-encoder fallback to at most 1080p (orientation-aware) and 30 fps
-/// so a missing hardware encoder does not saturate the host CPU.
+/// Retry size when a software encoder rejects the requested dimensions.
 #[cfg_attr(not(windows), allow(dead_code))]
-pub(crate) fn cap_software_stream(w: u32, h: u32, fps: u32) -> ((u32, u32), u32) {
-    let capped_fps = fps.clamp(1, 30);
-    let (max_w, max_h) = if w >= h { (1920u32, 1080u32) } else { (1080u32, 1920u32) };
-    if w <= max_w && h <= max_h {
-        return ((w, h), capped_fps);
-    }
-    let scale = (max_w as f64 / w as f64).min(max_h as f64 / h as f64);
-    let fit = |v: u32| ((v as f64 * scale).round() as u32).max(2) & !1;
-    ((fit(w), fit(h)), capped_fps)
+pub(crate) fn software_fallback_size(w: u32, h: u32) -> (u32, u32) {
+    let (fit_w, fit_h) = if w >= h { (1920, 1080) } else { (1080, 1920) };
+    picture_size(w, h, &Quality { fit_w, fit_h, ..Default::default() }, 0)
+}
+
+/// Limit CPU load in automatic mode without overriding a manual frame rate.
+pub fn software_target_fps(q: &Quality, fps: u32) -> u32 {
+    if q.auto_fps { fps.clamp(1, 30) } else { fps.max(1) }
 }
 
 /// The highest bitrate to stream at for a `w` x `h` picture at `fps`.
@@ -376,6 +374,7 @@ pub(crate) struct AutoSize {
     enc_samples: u32,
     enc_limited: bool,
     active_fps: u32,
+    max_size: Option<(u32, u32)>,
 }
 
 impl AutoSize {
@@ -402,6 +401,14 @@ impl AutoSize {
         steps
     }
 
+    fn effective_steps(&self, q: Quality, full: (u32, u32), full_fps: u32) -> Vec<((u32, u32), u32)> {
+        let base = match self.max_size {
+            Some((mw, mh)) if (mw as u64 * mh as u64) < (full.0 as u64 * full.1 as u64) => (mw, mh),
+            _ => full,
+        };
+        Self::steps(q, base, full_fps)
+    }
+
     /// The size and frame rate to stream now, for the viewer's `q` and full choice.
     pub(crate) fn pick(&mut self, q: Quality, full: (u32, u32), full_fps: u32) -> ((u32, u32), u32) {
         // Ignore bitrate-only changes (`kbps`), which are applied in place without
@@ -410,15 +417,21 @@ impl AutoSize {
         if self.chosen != Some((key, full, full_fps)) {
             *self = AutoSize { chosen: Some((key, full, full_fps)), ..AutoSize::default() };
         }
-        let steps = Self::steps(key, full, full_fps);
+        let steps = self.effective_steps(key, full, full_fps);
         self.level = self.level.min(steps.len() - 1);
         self.active_fps = 0;
         steps[self.level]
     }
 
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) fn set_active_fps(&mut self, fps: u32) {
         self.active_fps = fps;
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn cap_size(&mut self, max_w: u32, max_h: u32) {
+        self.max_size = Some((max_w, max_h));
+        self.level = 0;
+        self.pending = None;
     }
 
     pub(crate) fn observe_encode(&mut self, encode_us: u32, key: bool, refining: bool) {
@@ -436,38 +449,48 @@ impl AutoSize {
     /// Whether the rate or encoder load now asks for another picture (then `pick` gives it).
     pub(crate) fn step(&mut self, rate: f64, now: Instant) -> bool {
         let Some((q, full, full_fps)) = self.chosen else { return false };
-        let steps = Self::steps(q, full, full_fps);
-        let need = |i: usize| auto_bps(steps[i].0.0, steps[i].0.1, steps[i].1) as f64 * NEED_SHARE;
+        let steps = self.effective_steps(q, full, full_fps);
+        let eff_fps = |fps: u32| if self.active_fps > 0 { fps.min(self.active_fps) } else { fps };
+        let eff = |i: usize| (steps[i].0, eff_fps(steps[i].1));
+        let cur_eff = eff(self.level);
+        let need = |i: usize| {
+            let ((w, h), fps) = eff(i);
+            auto_bps(w, h, fps) as f64 * NEED_SHARE
+        };
         let ((cur_w, cur_h), step_fps) = steps[self.level];
-        let cur_fps = if self.active_fps > 0 { step_fps.min(self.active_fps) } else { step_fps };
-        let cur_budget_us = 1_000_000.0 / cur_fps.max(1) as f64;
-        let enc_overloaded = self.enc_samples >= ENC_MIN_SAMPLES && self.enc_ewma_us > cur_budget_us * ENC_SHRINK_RATIO;
-        let enc_can_grow = |i: usize| -> bool {
-            if self.enc_samples < ENC_MIN_SAMPLES {
-                return !self.enc_limited;
-            }
+        let budget_us = |fps: u32| 1_000_000.0 / eff_fps(fps).max(1) as f64;
+        let enc_overloaded = self.enc_samples >= ENC_MIN_SAMPLES && self.enc_ewma_us > budget_us(step_fps) * ENC_SHRINK_RATIO;
+        let fits = |i: usize, ratio: f64| {
             let ((tw, th), tfps) = steps[i];
             let cur_px = (cur_w as f64 * cur_h as f64).max(1.0);
             let tgt_px = (tw as f64 * th as f64).max(1.0);
-            let est_us = self.enc_ewma_us * (tgt_px / cur_px);
-            let tgt_budget_us = 1_000_000.0 / tfps.max(1) as f64;
-            est_us <= tgt_budget_us * ENC_GROW_RATIO
+            self.enc_ewma_us * (tgt_px / cur_px) <= budget_us(tfps) * ratio
         };
+        let enc_can_grow = |i| if self.enc_samples < ENC_MIN_SAMPLES { !self.enc_limited } else { fits(i, ENC_GROW_RATIO) };
         let want = if self.level + 1 < steps.len() && enc_overloaded {
-            let cur_px = (cur_w as f64 * cur_h as f64).max(1.0);
-            let target = ((self.level + 1)..steps.len())
-                .find(|&i| {
-                    let ((tw, th), tfps) = steps[i];
-                    let est_us = self.enc_ewma_us * ((tw as f64 * th as f64).max(1.0) / cur_px);
-                    est_us <= (1_000_000.0 / tfps.max(1) as f64) * ENC_SHRINK_RATIO
-                })
-                .unwrap_or(steps.len() - 1);
-            Some((target, SHRINK_AFTER))
+            let mut lower = ((self.level + 1)..steps.len()).filter(|&i| eff(i) != cur_eff);
+            lower.next().map(|first| {
+                let target = if fits(first, ENC_SHRINK_RATIO) {
+                    first
+                } else {
+                    let mut fallback = first;
+                    for i in lower {
+                        fallback = i;
+                        if fits(i, ENC_SHRINK_RATIO) {
+                            return (i, SHRINK_AFTER);
+                        }
+                    }
+                    fallback
+                };
+                (target, SHRINK_AFTER)
+            })
         } else if self.level + 1 < steps.len() && rate < need(self.level) {
-            Some((self.level + 1, SHRINK_AFTER))
+            ((self.level + 1)..steps.len())
+                .find(|&i| eff(i) != cur_eff)
+                .map(|target| (target, SHRINK_AFTER))
         } else if self.level > 0 {
             (0..self.level)
-                .find(|&i| rate >= GROW_MARGIN * need(i) && enc_can_grow(i))
+                .find(|&i| eff(i) != cur_eff && rate >= GROW_MARGIN * need(i) && enc_can_grow(i))
                 .map(|target| (target, GROW_AFTER))
         } else {
             None
@@ -720,11 +743,23 @@ mod tests {
     }
 
     #[test]
-    fn software_fallback_caps_size_and_fps() {
-        assert_eq!(cap_software_stream(3840, 2160, 60), ((1920, 1080), 30));
-        assert_eq!(cap_software_stream(2560, 1440, 120), ((1920, 1080), 30));
-        assert_eq!(cap_software_stream(1440, 2560, 60), ((1080, 1920), 30));
-        assert_eq!(cap_software_stream(1280, 720, 24), ((1280, 720), 24));
+    fn software_fallback_fits_an_oriented_1080p_box_without_upscaling() {
+        assert_eq!(software_fallback_size(3840, 2160), (1920, 1080));
+        assert_eq!(software_fallback_size(2560, 1440), (1920, 1080));
+        assert_eq!(software_fallback_size(1440, 2560), (1080, 1920));
+        assert_eq!(software_fallback_size(3440, 1440), (1920, 804));
+        assert_eq!(software_fallback_size(1280, 720), (1280, 720));
+        assert_eq!(software_fallback_size(801, 601), (800, 600));
+    }
+
+    #[test]
+    fn software_fps_caps_only_automatic_requests() {
+        let auto = Quality { auto_fps: true, ..Default::default() };
+        let manual = Quality { auto_fps: false, ..auto };
+        for (fps, auto_fps, manual_fps) in [(0, 1, 1), (15, 15, 15), (24, 24, 24), (60, 30, 60), (120, 30, 120)] {
+            assert_eq!(software_target_fps(&auto, fps), auto_fps);
+            assert_eq!(software_target_fps(&manual, fps), manual_fps);
+        }
     }
 
     #[test]
@@ -733,7 +768,7 @@ mod tests {
         let cfg = PipeConfig { max_fps: 120, max_bps: None, max_width: 0, enc: Default::default(), hevc: false, viewer444: false };
         let fps = stream_fps(&q, &cfg, 60);
         assert_eq!(fps, 15);
-        assert_eq!(cap_software_stream(2560, 1440, fps), ((1920, 1080), 15));
+        assert_eq!(software_target_fps(&q, fps), 15);
         assert_eq!(AutoSize::steps(q, (2560, 1440), fps),
             vec![((2560, 1440), 15), ((1920, 1080), 15), ((1280, 720), 15)]);
     }
@@ -1130,6 +1165,57 @@ mod tests {
         assert!(!a.step(max, at(6_000)));
         assert!(!a.step(max, at(10_000)));
         assert_eq!(a.pick(q, full, 120), (full, 120));
+    }
+
+    #[test]
+    fn active_software_fps_governs_auto_resize_but_preserves_native_resolution() {
+        let q = Quality { fit_w: 2560, fit_h: 1440, fps: 120, auto_fps: true, ..Default::default() };
+        let full = (2560, 1440);
+        let mut a = AutoSize::default();
+        let t = Instant::now();
+        let at = |s| t + Duration::from_secs(s);
+        let configure = |a: &mut AutoSize, q| {
+            let (size, fps) = a.pick(q, full, 120);
+            let fps = software_target_fps(&q, fps);
+            a.set_active_fps(fps);
+            (size, fps)
+        };
+        let sample = |a: &mut AutoSize, us| {
+            for _ in 0..ENC_MIN_SAMPLES { a.observe_encode(us, false, false); }
+        };
+        let rate = 100e6;
+        assert_eq!(configure(&mut a, q), (full, 30));
+        for (start, size) in [(0, (1920, 1080)), (4, (1280, 720))] {
+            sample(&mut a, 40_000);
+            assert!(!a.step(rate, at(start)));
+            assert!(a.step(rate, at(start + 3)));
+            assert_eq!(configure(&mut a, q), (size, 30));
+        }
+        // At 720p, 7 ms projects to 15.75 ms at 1080p: within 60% of a 30 fps frame.
+        sample(&mut a, 7_000);
+        assert!(!a.step(rate, at(8)));
+        assert!(a.step(rate, at(15)));
+        assert_eq!(configure(&mut a, q), ((1920, 1080), 30));
+
+        let native = Quality { fit_w: 0, fit_h: 0, ..q };
+        assert_eq!(configure(&mut a, native), (full, 30));
+        sample(&mut a, 40_000);
+        assert!(!a.step(rate, at(16)));
+        // All lower steps also resolve to (full, 30), so no pointless rebuild is triggered.
+        assert!(!a.step(rate, at(19)));
+        assert_eq!(configure(&mut a, native), (full, 30));
+        assert!(AutoSize::steps(native, full, 120).iter().all(|&(size, _)| size == full));
+
+        // Software fallback cap_size prevents growing back into a rejected 5K resolution.
+        let five_k = Quality { fit_w: 5120, fit_h: 2880, fps: 60, auto_fps: true, ..Default::default() };
+        let mut b = AutoSize::default();
+        assert_eq!(b.pick(five_k, (5120, 2880), 60), ((5120, 2880), 60));
+        b.cap_size(1920, 1080);
+        b.set_active_fps(30);
+        sample(&mut b, 5_000);
+        assert!(!b.step(rate, at(20)));
+        assert!(!b.step(rate, at(30)));
+        assert_eq!(b.pick(five_k, (5120, 2880), 60), ((1920, 1080), 60));
     }
 
     #[test]

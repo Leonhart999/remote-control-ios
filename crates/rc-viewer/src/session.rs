@@ -50,7 +50,7 @@ pub trait Callback: Send + Sync + 'static {
     fn on_file_pending(&self, _json: &str) {}
     fn on_file_transfers_updated(&self, _json: &str) {}
     fn on_session_state(&self, session_token: u64, state: &str, message: &str);
-    fn on_stream_info(&self, session_token: u64, width: i32, height: i32, encoder: &str, fps: i32, max_kbps: i32);
+    fn on_stream_info(&self, session_token: u64, width: i32, height: i32, encoder: &str, fps: i32, max_kbps: i32, software_encoder: bool);
     fn on_monitors(&self, session_token: u64, monitors_json: &str, current_index: i32);
     fn on_windows(&self, session_token: u64, windows_json: &str);
     fn on_app_icon(&self, session_token: u64, app_key: &str, png: &[u8]);
@@ -1920,7 +1920,7 @@ async fn run_session(
                     cb.on_touch_capability(token, s.multi_touch_supported);
                     cb.on_host_mac(token, s.host_mac);
                     cb.on_host_linux(token, s.host_linux);
-                    cb.on_stream_info(token, width as i32, height as i32, &encoder, s.fps as i32, s.max_kbps as i32);
+                    cb.on_stream_info(token, width as i32, height as i32, &encoder, s.fps as i32, s.max_kbps as i32, s.software_encoder);
                     live = true;
                     consent = false;
                     if rejoin_since.take().is_some() {
@@ -2834,7 +2834,7 @@ mod tests {
     impl Callback for RecordingCb {
         fn on_devices_updated(&self, _: &str) {}
         fn on_session_state(&self, _: u64, _: &str, _: &str) {}
-        fn on_stream_info(&self, _: u64, _: i32, _: i32, _: &str, _: i32, _: i32) {}
+        fn on_stream_info(&self, _: u64, _: i32, _: i32, _: &str, _: i32, _: i32, _: bool) {}
         fn on_monitors(&self, _: u64, _: &str, _: i32) {}
         fn on_windows(&self, _: u64, _: &str) {}
         fn on_app_icon(&self, _: u64, _: &str, _: &[u8]) {}
