@@ -371,6 +371,38 @@ pub(crate) fn register_desktop(conn: &Connection, hello: &Hello, peer_id: &str, 
     SESSIONS.lock().unwrap().register(conn, slot, peer_id, window);
 }
 
+// A taken-over desktop must not run idle or last-window cleanup for its successor.
+fn unregister_desktop(id: usize, peer: &str) -> (bool, Option<bool>) {
+    let mut r = SESSIONS.lock().unwrap();
+    let disconnect = r.unregister(id, peer);
+    if r.taken_over.remove(&id) { (false, None) } else { (r.count() == 0, disconnect) }
+}
+
+fn finish_peer_disconnect(peer: &str, privacy: &crate::privacy::PrivacyController,
+    vdisplay: &Option<VirtualDisplayManager>, allow_privacy: bool, disconnect: Option<bool>, grace: Duration) {
+    let Some(lock_on_disconnect) = disconnect else { return };
+    if peer_has_desktop(peer) { return; }
+    if privacy.is_active() {
+        privacy.on_peer_disconnected(peer, grace);
+    } else if allow_privacy && lock_on_disconnect {
+        privacy.lock_on_disconnect(peer, grace);
+    }
+    if let Some(vd) = vdisplay {
+        let protected: Vec<String> = privacy.protected_display().into_iter().collect();
+        vd.on_peer_disconnected(peer, &protected);
+    }
+}
+
+pub(crate) async fn unregister_desktop_unstarted(conn: &Connection, peer: &str, privacy: &crate::privacy::PrivacyController,
+    vdisplay: &Option<VirtualDisplayManager>, allow_privacy: bool) {
+    let power_closed = crate::sessions::take_power_closed(conn.stable_id());
+    let (idle, disconnect) = unregister_desktop(conn.stable_id(), peer);
+    if idle {
+        restore_idle_dpi(privacy.clone()).await;
+    }
+    finish_peer_disconnect(peer, privacy, vdisplay, allow_privacy, disconnect, disconnect_grace_for(conn.close_reason().as_ref(), power_closed));
+}
+
 /// Streams to an admitted viewer until either side ends the session.
 /// `service`: this is the service's helper (files are read as the console user).
 #[allow(clippy::too_many_arguments)]
@@ -411,31 +443,16 @@ pub async fn session(
         #[cfg(windows)] startup,
     )
     .await;
-    let (idle, taken_over, disconnect) = {
-        let mut r = SESSIONS.lock().unwrap();
-        let disconnect = r.unregister(id, &peer_id);
-        (r.count() == 0, r.taken_over.remove(&id), disconnect)
-    };
+    let (idle, disconnect) = unregister_desktop(id, &peer_id);
     privacy.clear_pending_for_session(&peer_id, id as u64);
-    if idle && !taken_over && cancelled_prepare.is_none() {
+    if idle && cancelled_prepare.is_none() {
         restore_idle_dpi(privacy.clone()).await;
     }
     if private_child { return r; }
     let deferred = cancelled_prepare.is_some();
     let cleanup = move || {
-        if taken_over { return; }
         if idle && deferred { privacy.restore_dpi_if_idle(); }
-        let Some(lock_on_disconnect) = disconnect else { return };
-        if peer_has_desktop(&peer_id) { return; }
-        if privacy.is_active() {
-            privacy.on_peer_disconnected(&peer_id, disconnect_grace);
-        } else if allow_privacy && lock_on_disconnect {
-            privacy.lock_on_disconnect(&peer_id, disconnect_grace);
-        }
-        if let Some(vd) = &vdisplay {
-            let protected: Vec<String> = privacy.protected_display().into_iter().collect();
-            vd.on_peer_disconnected(&peer_id, &protected);
-        }
+        finish_peer_disconnect(&peer_id, &privacy, &vdisplay, allow_privacy, disconnect, disconnect_grace);
     };
     if let Some(task) = cancelled_prepare {
         // A running prepare can still cancel disconnect grace. Drain it before cleanup,
@@ -469,8 +486,10 @@ fn is_clean_viewer_close(reason: Option<&iroh::endpoint::ConnectionError>) -> bo
 
 /// How long privacy screen should wait before locking & restoring physical
 /// displays after a session ends.
-fn disconnect_grace_for(reason: Option<&iroh::endpoint::ConnectionError>) -> Duration {
-    if is_clean_viewer_close(reason) || matches!(reason, Some(iroh::endpoint::ConnectionError::LocallyClosed)) {
+fn disconnect_grace_for(reason: Option<&iroh::endpoint::ConnectionError>, power_closed: bool) -> Duration {
+    if power_closed {
+        crate::privacy::RECONNECT_GRACE
+    } else if is_clean_viewer_close(reason) || matches!(reason, Some(iroh::endpoint::ConnectionError::LocallyClosed)) {
         Duration::ZERO
     } else if matches!(reason, Some(iroh::endpoint::ConnectionError::TimedOut)) {
         crate::privacy::TIMEOUT_RECONNECT_GRACE
@@ -545,6 +564,26 @@ impl StreamWorkers {
             let _ = handle.join();
         }
     }
+}
+
+const TEARDOWN_BUDGET: Duration = Duration::from_secs(3);
+
+// Bound teardown so a driver/COM hang cannot hold `primary_desktop_lock` forever.
+async fn wait_for_teardown(
+    mut audio: Option<tokio::task::JoinHandle<()>>,
+    mut workers: tokio::task::JoinHandle<()>,
+    budget: Duration,
+) -> Result<(), (bool, bool)> {
+    let joins = async {
+        tokio::join!(
+            async { if let Some(task) = audio.as_mut() { let _ = task.await; } },
+            async { let _ = (&mut workers).await; },
+        );
+    };
+    tokio::time::timeout(budget, joins).await.map_err(|_| (
+        audio.as_ref().is_none_or(tokio::task::JoinHandle::is_finished),
+        workers.is_finished(),
+    ))
 }
 
 impl Drop for StreamWorkers {
@@ -662,7 +701,7 @@ async fn stream(
             reason = conn.closed() => {
                 task.abort();
                 *cancelled_prepare = Some(task);
-                *disconnect_grace = disconnect_grace_for(Some(&reason));
+                *disconnect_grace = disconnect_grace_for(Some(&reason), crate::sessions::take_power_closed(conn.stable_id()));
                 return Ok(());
             }
             result = &mut task => result,
@@ -714,7 +753,7 @@ async fn stream(
         tokio::select! {
             biased;
             reason = conn.closed() => {
-                *disconnect_grace = disconnect_grace_for(Some(&reason));
+                *disconnect_grace = disconnect_grace_for(Some(&reason), crate::sessions::take_power_closed(conn.stable_id()));
                 return Ok(());
             }
             result = probe => result?,
@@ -1260,10 +1299,11 @@ async fn stream(
         let _ = tokio::time::timeout(Duration::from_millis(100), conn.closed()).await;
         peer_close = conn.close_reason();
     }
-    *disconnect_grace = disconnect_grace_for(peer_close.as_ref());
+    let power_closed = crate::sessions::take_power_closed(conn.stable_id());
+    *disconnect_grace = disconnect_grace_for(peer_close.as_ref(), power_closed);
     if privacy.is_active() {
         log!(
-            "privacy: session stream ended (peer_close={peer_close:?}, grace={}s)",
+            "privacy: session stream ended (peer_close={peer_close:?}, power_closed={power_closed}, grace={}s)",
             disconnect_grace.as_secs()
         );
     }
@@ -1274,13 +1314,17 @@ async fn stream(
         // A finished control stream alone is not proof of a viewer exit or a host UI disconnect.
         conn.close(0u32.into(), b"desktop session ended");
     }
-    if let Some(audio_host) = audio_host {
-        let _ = tokio::task::spawn_blocking(move || drop(audio_host)).await;
-    }
     workers.signal_stop();
-    let _ = tokio::task::spawn_blocking(move || workers.join()).await;
-    if let Some(task) = restore_task {
-        task.abort();
+    if let Some(task) = restore_task { task.abort(); }
+    let audio = audio_host.map(|host| tokio::task::spawn_blocking(move || drop(host)));
+    let workers = tokio::task::spawn_blocking(move || workers.join());
+    if let Err((audio_done, workers_done)) = wait_for_teardown(audio, workers, TEARDOWN_BUDGET).await {
+        log!("host teardown timed out after {}s: audio_host_done={audio_done}, workers_done={workers_done}", TEARDOWN_BUDGET.as_secs());
+        #[cfg(windows)]
+        if service {
+            log!("host teardown wedged in service mode: requesting helper recycle");
+            crate::goaway::request_recycle();
+        }
     }
     result
 }
@@ -3148,6 +3192,30 @@ mod tests {
         assert!(!sh.win_watch_refresh.load(Ordering::Acquire));
     }
 
+    #[tokio::test]
+    async fn late_teardown_reports_the_stuck_phase_and_returns_on_budget() {
+        use std::{sync::mpsc, time::Duration};
+        for stuck_audio in [false, true] {
+            let (release, gate) = mpsc::channel::<()>();
+            let blocked = tokio::task::spawn_blocking(move || { let _ = gate.recv(); });
+            let finished = tokio::task::spawn_blocking(|| {});
+            while !finished.is_finished() { tokio::task::yield_now().await; }
+            let (audio, workers) = if stuck_audio { (blocked, finished) } else { (finished, blocked) };
+            let outcome = tokio::time::timeout(
+                Duration::from_secs(2),
+                super::wait_for_teardown(Some(audio), workers, Duration::from_millis(30)),
+            )
+            .await
+            .unwrap();
+            assert_eq!(outcome, Err((!stuck_audio, stuck_audio)));
+            drop(release);
+        }
+        assert_eq!(
+            super::wait_for_teardown(None, tokio::task::spawn_blocking(|| {}), Duration::from_secs(2)).await,
+            Ok(()),
+        );
+    }
+
     #[test]
     fn stream_workers_stop_wake_and_join_after_partial_start_or_normal_shutdown() {
         use super::{Arc, Ordering, PipeShared, StreamWorkers};
@@ -3446,11 +3514,12 @@ mod tests {
         assert!(!super::is_clean_viewer_close(Some(&ConnectionError::LocallyClosed)));
         assert!(!super::is_clean_viewer_close(None));
 
-        assert_eq!(super::disconnect_grace_for(Some(&app_close(crate::net::CLOSE_USER_EXIT, b"unrelated diagnostic"))), std::time::Duration::ZERO);
-        assert_eq!(super::disconnect_grace_for(Some(&ConnectionError::LocallyClosed)), std::time::Duration::ZERO);
-        assert_eq!(super::disconnect_grace_for(Some(&ConnectionError::TimedOut)), crate::privacy::TIMEOUT_RECONNECT_GRACE);
-        assert_eq!(super::disconnect_grace_for(Some(&app_close(0, b"route"))), crate::privacy::RECONNECT_GRACE);
-        assert_eq!(super::disconnect_grace_for(None), crate::privacy::RECONNECT_GRACE);
+        assert_eq!(super::disconnect_grace_for(Some(&app_close(crate::net::CLOSE_USER_EXIT, b"unrelated diagnostic")), false), std::time::Duration::ZERO);
+        assert_eq!(super::disconnect_grace_for(Some(&ConnectionError::LocallyClosed), false), std::time::Duration::ZERO);
+        assert_eq!(super::disconnect_grace_for(Some(&ConnectionError::LocallyClosed), true), crate::privacy::RECONNECT_GRACE);
+        assert_eq!(super::disconnect_grace_for(Some(&ConnectionError::TimedOut), false), crate::privacy::TIMEOUT_RECONNECT_GRACE);
+        assert_eq!(super::disconnect_grace_for(Some(&app_close(0, b"route")), false), crate::privacy::RECONNECT_GRACE);
+        assert_eq!(super::disconnect_grace_for(None, false), crate::privacy::RECONNECT_GRACE);
     }
 
     #[tokio::test]

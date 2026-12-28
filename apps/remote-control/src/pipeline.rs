@@ -1527,13 +1527,13 @@ fn run_once(
         let agent_deadline = || crate::wgc::start_deadline(Instant::now(), deadline, recovery.restricted);
         let open = match backend {
             Backend::Window => {
-                if desktop.is_some() { Capture::agent_window(gpu, &output, target_hwnd, parked.take(), agent_deadline()) }
+                if desktop.is_some() { Capture::agent_window(gpu, &output, target_hwnd, parked.take(), agent_deadline(), &sh.stop) }
                 else { Capture::wgc_window(gpu, target_hwnd) }
             }
             // Bound siblings cannot resolve a GDI name in another process.
             Backend::Wgc => {
                 let open = if !bound && desktop.is_some() {
-                    Capture::agent(gpu, &output, parked.take(), agent_deadline())
+                    Capture::agent(gpu, &output, parked.take(), agent_deadline(), &sh.stop)
                 } else {
                     Capture::wgc(gpu, &output)
                 };

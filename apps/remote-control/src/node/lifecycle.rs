@@ -733,6 +733,10 @@ async fn resume_loop(sh: Arc<Shared>, v6_wake: Arc<Notify>) {
         if sh.is_stopped() || sh.leaving.load(std::sync::atomic::Ordering::SeqCst) {
             return;
         }
+        let closed = crate::sessions::close_desktop_sessions_on_power_boundary();
+        if closed > 0 {
+            log!("resume: closed {closed} pre-sleep desktop session(s)");
+        }
         net::invalidate_ipv6_detour_cache();
         v6_wake.notify_one();
         let ep = sh.ep();

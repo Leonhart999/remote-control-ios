@@ -8,7 +8,7 @@
 //! login and UAC screens), or when WGC fails, from DXGI desktop duplication,
 //! which draws the pointer into the image while a window is dragged.
 
-use std::time::{Duration, Instant};
+use std::{sync::atomic::AtomicBool, time::{Duration, Instant}};
 
 use anyhow::{Context, Result};
 use windows::{
@@ -313,10 +313,10 @@ impl Capture {
 
     /// WGC in an agent running as the console user (for the service's helper).
     /// `prev`: the last capture's agent, moved to this display when it still runs.
-    pub fn agent(gpu: &Gpu, output: &IDXGIOutput1, prev: Option<Agent>, deadline: Instant) -> Result<Capture> {
+    pub fn agent(gpu: &Gpu, output: &IDXGIOutput1, prev: Option<Agent>, deadline: Instant, stop: &AtomicBool) -> Result<Capture> {
         let dev = device_name(output)?;
         let hdr_info = crate::hdr::query_display_hdr(&dev, output);
-        let a = Agent::open(gpu, &dev, prev, deadline)?;
+        let a = Agent::open(gpu, &dev, prev, deadline, stop)?;
         let (width, height, fp16) = (a.width, a.height, a.fp16);
         Ok(Capture {
             src: Source::Agent(a),
@@ -348,10 +348,11 @@ impl Capture {
     }
 
     /// Single-window WGC in the console-user capture agent (for the service's helper).
-    pub fn agent_window(gpu: &Gpu, output: &IDXGIOutput1, hwnd_raw: u64, prev: Option<Agent>, deadline: Instant) -> Result<Capture> {
+    pub fn agent_window(gpu: &Gpu, output: &IDXGIOutput1, hwnd_raw: u64, prev: Option<Agent>,
+        deadline: Instant, stop: &AtomicBool) -> Result<Capture> {
         let dev = device_name(output)?;
         let target = format!("window:{hwnd_raw}|{dev}");
-        let a = Agent::open(gpu, &target, prev, deadline)?;
+        let a = Agent::open(gpu, &target, prev, deadline, stop)?;
         let (width, height, fp16) = (a.width, a.height, a.fp16);
         Ok(Capture {
             src: Source::Agent(a),

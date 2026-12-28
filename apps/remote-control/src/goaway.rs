@@ -64,14 +64,20 @@ const ENDSESSION_LOGOFF: usize = 0x8000_0000;
 /// logoff handoff so the supervising service can hold respawns until the new
 /// console session appears even if `WM_ENDSESSION` arrives before `SessionLogoff`.
 pub const LOGOFF_HANDOFF_EXIT: i32 = 42;
+/// Exit code returned by the helper when it recycles itself in the same console
+/// session (e.g. after unrecoverable post-sleep capture failure).
+pub const RECYCLE_HANDOFF_EXIT: i32 = 43;
 
 /// Whether this process is the background service's per-session helper (`install(true)`).
 static HELPER_MODE: AtomicBool = AtomicBool::new(false);
 /// True when a Windows logoff event (not a service stop event) triggered handoff.
 static LOGOFF_HANDOFF: AtomicBool = AtomicBool::new(false);
+/// True when the helper requested an in-session recycle handoff.
+static RECYCLE_HANDOFF: AtomicBool = AtomicBool::new(false);
 
-/// Windows power management broadcast message and resume events.
+/// Windows power management broadcast message and suspend/resume events.
 const WM_POWERBROADCAST: u32 = 0x0218;
+const PBT_APMSUSPEND: usize = 0x0004;
 const PBT_APMRESUMESUSPEND: usize = 0x0007;
 const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
 
@@ -85,12 +91,19 @@ fn resume_tx() -> &'static watch::Sender<u64> {
     RESUME.get_or_init(|| watch::channel(0).0)
 }
 
+fn handle_suspend(event_type: usize) {
+    log!("Windows entering sleep/standby (0x{:x}): closing active desktop sessions", event_type);
+    crate::sessions::close_desktop_sessions_on_power_boundary();
+}
+
 unsafe extern "system" fn on_power_callback(
     _context: *const std::ffi::c_void,
     event_type: u32,
     _setting: *const std::ffi::c_void,
 ) -> u32 {
-    if event_type == PBT_APMRESUMEAUTOMATIC as u32 || event_type == PBT_APMRESUMESUSPEND as u32 {
+    if event_type == PBT_APMSUSPEND as u32 {
+        handle_suspend(event_type as usize);
+    } else if event_type == PBT_APMRESUMEAUTOMATIC as u32 || event_type == PBT_APMRESUMESUSPEND as u32 {
         log!("Windows resumed from sleep/standby (0x{:x}): refreshing network", event_type);
         notify_resume();
     }
@@ -147,29 +160,52 @@ fn notify_resume() {
 static DONE: Mutex<bool> = Mutex::new(false);
 static DONE_CV: Condvar = Condvar::new();
 
-/// Asks the host to close its sessions with `close_code` and stop. The first request counts.
-pub fn request(close_code: u32) {
-    code().send_if_modified(|c| {
+fn request_on(tx: &watch::Sender<u32>, close_code: u32, flag: Option<&AtomicBool>) -> bool {
+    let mut won = false;
+    tx.send_if_modified(|c| {
         let first = *c == 0;
         if first {
+            if let Some(f) = flag {
+                f.store(true, Ordering::Release);
+            }
             *c = close_code;
+            won = true;
         }
         first
     });
+    won
+}
+
+fn exit_code_for(logoff: bool, recycle: bool) -> i32 {
+    if logoff {
+        LOGOFF_HANDOFF_EXIT
+    } else if recycle {
+        RECYCLE_HANDOFF_EXIT
+    } else {
+        0
+    }
+}
+
+/// Asks the host to close its sessions with `close_code` and stop. The first request counts.
+pub fn request(close_code: u32) {
+    request_on(code(), close_code, None);
 }
 
 pub fn requested() -> bool {
     *code().borrow() != 0
 }
 
+/// Requests an in-session helper recycle handoff so viewers reconnect automatically
+/// and the supervising service respawns the helper without crash backoff.
+pub fn request_recycle() {
+    request_on(code(), net::CLOSE_HANDOFF, Some(&RECYCLE_HANDOFF));
+}
+
 /// Process exit code after `goaway` completes: `LOGOFF_HANDOFF_EXIT` for a
-/// Windows user sign-out handoff, `0` otherwise.
+/// Windows user sign-out handoff, `RECYCLE_HANDOFF_EXIT` for an in-session
+/// recycle handoff, `0` otherwise.
 pub fn exit_code() -> i32 {
-    if LOGOFF_HANDOFF.load(Ordering::Acquire) {
-        LOGOFF_HANDOFF_EXIT
-    } else {
-        0
-    }
+    exit_code_for(LOGOFF_HANDOFF.load(Ordering::Acquire), RECYCLE_HANDOFF.load(Ordering::Acquire))
 }
 
 /// Resolves with the close code once someone asks the host to go away.
@@ -294,6 +330,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             request(net::CLOSE_STOPPED);
             LRESULT(0)
         }
+        WM_POWERBROADCAST if wp.0 == PBT_APMSUSPEND => {
+            handle_suspend(wp.0);
+            LRESULT(1)
+        }
         WM_POWERBROADCAST if wp.0 == PBT_APMRESUMEAUTOMATIC || wp.0 == PBT_APMRESUMESUSPEND => {
             log!("Windows resumed from sleep/standby (0x{:x}): refreshing network", wp.0);
             notify_resume();
@@ -349,9 +389,9 @@ mod tests {
         assert_eq!(ensure_power_callback(), 0, "Win32 PowerRegisterSuspendResumeNotification must succeed");
         let rx = subscribe_resume();
         let before = *rx.borrow();
-        // Unrelated event (e.g. PBT_APMSUSPEND = 0x0004) must not trigger resume.
+        // Unrelated event (e.g. PBT_APMPOWERSTATUSCHANGE = 0x000A) must not trigger resume.
         unsafe {
-            on_power_callback(std::ptr::null(), 0x0004, std::ptr::null());
+            on_power_callback(std::ptr::null(), 0x000A, std::ptr::null());
         }
         assert_eq!(*rx.borrow(), before);
         // PBT_APMRESUMEAUTOMATIC (0x0012) triggers exactly one increment.
@@ -376,5 +416,32 @@ mod tests {
         assert_eq!(console_close_code(CTRL_LOGOFF_EVENT, true), net::CLOSE_HANDOFF);
         assert_eq!(console_close_code(CTRL_SHUTDOWN_EVENT, true), net::CLOSE_SHUTDOWN);
         assert_eq!(console_close_code(CTRL_LOGOFF_EVENT, false), net::CLOSE_SHUTDOWN);
+    }
+
+    #[test]
+    fn suspend_callback_bumps_power_epoch_and_recycle_exit_code() {
+        {
+            let _guard = crate::sessions::GLOBAL_SESSIONS_TEST_LOCK.blocking_lock();
+            let before = crate::sessions::power_epoch();
+            unsafe {
+                on_power_callback(std::ptr::null(), PBT_APMSUSPEND as u32, std::ptr::null());
+            }
+            assert!(crate::sessions::power_epoch() > before);
+        }
+
+        // First request wins: recycle after stop/shutdown does not set recycle handoff.
+        let (tx, _rx) = watch::channel(0u32);
+        let recycle = AtomicBool::new(false);
+        assert!(request_on(&tx, net::CLOSE_SHUTDOWN, None));
+        assert!(!request_on(&tx, net::CLOSE_HANDOFF, Some(&recycle)));
+        assert!(!recycle.load(Ordering::Acquire));
+
+        let (tx2, _rx2) = watch::channel(0u32);
+        assert!(request_on(&tx2, net::CLOSE_HANDOFF, Some(&recycle)));
+        assert!(recycle.load(Ordering::Acquire));
+
+        assert_eq!(exit_code_for(false, false), 0);
+        assert_eq!(exit_code_for(false, true), RECYCLE_HANDOFF_EXIT);
+        assert_eq!(exit_code_for(true, true), LOGOFF_HANDOFF_EXIT);
     }
 }

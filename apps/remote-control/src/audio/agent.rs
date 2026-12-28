@@ -28,7 +28,6 @@ use crate::{
 };
 
 const CMD_CONFIG: u8 = 1;
-const CMD_STOP: u8 = 2;
 const CMD_RED_LEVEL: u8 = 3;
 #[cfg(win_mac_desktop)]
 const CMD_CAPTURE_ENABLED: u8 = 4;
@@ -88,12 +87,13 @@ pub fn serve() -> Result<()> {
                             shared.enabled.store(cmd[1] != 0, Ordering::Release);
                             shared.notify();
                         }
-                        CMD_STOP => break,
                         _ => {}
                     }
                 }
                 shared.stop.store(true, Ordering::SeqCst);
                 shared.notify();
+                std::thread::sleep(Duration::from_millis(300));
+                std::process::exit(0);
             })?;
     }
 
@@ -177,6 +177,7 @@ impl AgentConfig {
 pub struct AudioControl {
     state: CaptureState,
     agent: Mutex<AgentConfig>,
+    proc: Mutex<Option<Arc<term_proc::Proc>>>,
     sender: Mutex<AudioSender>,
 }
 
@@ -203,6 +204,7 @@ impl AudioHost {
                 paused: false,
                 stdin: None,
             }),
+            proc: Mutex::new(None),
             sender: Mutex::new(AudioSender::new(conn.clone(), rt, red_level)),
         });
 
@@ -225,6 +227,12 @@ impl AudioHost {
 }
 
 impl AudioControl {
+    fn kill_agent(&self) {
+        if let Some(proc) = self.proc.lock().unwrap().take() {
+            proc.kill();
+        }
+    }
+
     pub fn set_paused(&self, paused: bool) {
         {
             let mut sender = self.sender.lock().unwrap();
@@ -248,11 +256,18 @@ impl Drop for AudioHost {
         self.stop.store(true, Ordering::SeqCst);
         self.control.state.stop.store(true, Ordering::SeqCst);
         self.control.state.notify();
-        if let Some(mut stdin) = self.control.agent.lock().unwrap().stdin.take() {
-            let _ = stdin.write_all(&encode_cmd(CMD_STOP, AudioCfg::default()));
-            let _ = stdin.flush();
+        // Dropping stdin signals EOF to audio-agent-in without a blocking pipe write.
+        if let Ok(mut agent) = self.control.agent.try_lock() {
+            agent.stdin.take();
         }
         if let Some(t) = self.thread.take() {
+            if self.control.proc.lock().unwrap().is_some() {
+                let deadline = Instant::now() + Duration::from_millis(250);
+                while !t.is_finished() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                self.control.kill_agent();
+            }
             let _ = t.join();
         }
     }
@@ -422,6 +437,17 @@ fn run_service_agent(
         };
 
         let term_proc::Exec { proc, mut stdin, mut stdout, stderr, .. } = exec;
+        let proc = Arc::new(proc);
+        *control.proc.lock().unwrap() = Some(proc.clone());
+        let reap = || {
+            control.kill_agent();
+            proc.wait();
+        };
+        // Drop may have checked the empty slot while self_piped was spawning.
+        if stop.load(Ordering::SeqCst) {
+            reap();
+            return;
+        }
         let _ = std::thread::Builder::new().name("audio-agent-err".into()).spawn(move || {
             for line in BufReader::new(stderr).lines().map_while(Result::ok) {
                 log!("audio agent: {line}");
@@ -437,7 +463,7 @@ fn run_service_agent(
             drop(stdin);
             drop(stdout);
             log!("audio agent initialization: {e:#}; retrying in 2s");
-            let _ = proc.wait();
+            reap();
             sleep_interruptible(&stop, Duration::from_secs(2));
             continue;
         }
@@ -481,26 +507,9 @@ fn run_service_agent(
         }
 
         control.sender.lock().unwrap().close_stream();
-        // Close stdout first so an agent blocked in stdout write wakes immediately on BrokenPipe.
         drop(stdout);
-        if let Some(mut s) = control.agent.lock().unwrap().stdin.take() {
-            let _ = s.write_all(&encode_cmd(CMD_STOP, AudioCfg::default()));
-            let _ = s.flush();
-        }
-        // Let the agent exit cleanly before dropping `proc` (job).
-        let proc = Arc::new(proc);
-        let (done_tx, done_rx) = std::sync::mpsc::channel();
-        let waiter = {
-            let proc = proc.clone();
-            std::thread::spawn(move || {
-                let code = proc.wait();
-                let _ = done_tx.send(code);
-            })
-        };
-        if done_rx.recv_timeout(Duration::from_millis(1000)).is_err() {
-            proc.kill();
-            let _ = waiter.join();
-        }
+        reap();
+        control.agent.lock().unwrap().stdin.take();
 
         if !stop.load(Ordering::Relaxed) && conn.close_reason().is_none() {
             sleep_interruptible(&stop, Duration::from_secs(2));
@@ -521,6 +530,49 @@ fn sleep_interruptible(stop: &AtomicBool, total: Duration) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(windows, win_mac_desktop))]
+    #[tokio::test]
+    async fn drop_reaps_wedged_child_with_blocked_stdin_and_stdout() {
+        use std::sync::mpsc::channel;
+
+        let (_host, _viewer, mut links) = crate::sessions::window_links(1).await;
+        let (conn, _peer) = links.pop().unwrap();
+        let exec = term_proc::exec(false,
+            "[Console]::OpenStandardOutput().WriteByte(33); Start-Sleep -Seconds 8", None).unwrap();
+        let (mut stdout, proc) = (exec.stdout, Arc::new(exec.proc));
+        let mut ready = [0];
+        stdout.read_exact(&mut ready).unwrap();
+        assert_eq!(ready, [33]);
+        let state = CaptureState::new(false, 2, false);
+        let sender = AudioSender::new(conn, tokio::runtime::Handle::current(), state.red_level.clone());
+        let control = Arc::new(AudioControl {
+            state, sender: Mutex::new(sender), proc: Mutex::new(Some(proc.clone())),
+            agent: Mutex::new(AgentConfig { cfg: AudioCfg::default(), paused: false, stdin: Some(exec.stdin) }),
+        });
+        let (locked, lock_held) = channel();
+        let writer = {
+            let control = control.clone();
+            std::thread::spawn(move || {
+                let mut agent = control.agent.lock().unwrap();
+                locked.send(()).unwrap();
+                agent.stdin.as_mut().unwrap().write_all(&vec![0; 1 << 20])
+            })
+        };
+        lock_held.recv().unwrap();
+        let (eof, read) = channel();
+        let host = AudioHost {
+            stop: Arc::new(AtomicBool::new(false)), control,
+            thread: Some(std::thread::spawn(move || { eof.send(stdout.read(&mut [0])).unwrap(); })),
+        };
+
+        let start = Instant::now();
+        drop(host);
+        assert!(start.elapsed() < Duration::from_secs(3), "drop took {:?}", start.elapsed());
+        assert_eq!(read.recv().unwrap().unwrap(), 0);
+        assert!(writer.join().unwrap().is_err());
+        assert_eq!(proc.wait(), 1); // TerminateJobObject, not the child's natural exit.
+    }
 
     #[cfg(windows)]
     #[test]

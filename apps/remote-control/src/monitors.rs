@@ -435,24 +435,23 @@ struct TopologyMailbox {
 
 struct TopologyWorker {
     mailbox: Arc<(Mutex<TopologyMailbox>, Condvar)>,
-    thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl TopologyWorker {
-    fn start() -> Self {
+    fn start(check: impl Fn(&TopologySample, bool) -> ReopenCheck + Send + 'static) -> Self {
         let mailbox = Arc::new((Mutex::new(TopologyMailbox::default()), Condvar::new()));
         let worker = mailbox.clone();
-        let thread = std::thread::spawn(move || {
+        std::thread::spawn(move || {
             let (lock, wake) = &*worker;
             loop {
                 let mut state = wake.wait_while(lock.lock().unwrap(), |s| !s.stop && s.job.is_none()).unwrap();
                 if state.stop { return; }
                 let (sample, full, reply) = state.job.take().unwrap();
                 drop(state);
-                let _ = reply.send(sample.check(full)); // A newer capture may have discarded the receiver.
+                let _ = reply.send(check(&sample, full)); // A newer capture may have discarded the receiver.
             }
         });
-        Self { mailbox, thread: Some(thread) }
+        Self { mailbox }
     }
 
     fn request(&self, sample: TopologySample, full: bool, started: Instant) -> PendingTopology {
@@ -467,9 +466,9 @@ impl TopologyWorker {
 
 impl Drop for TopologyWorker {
     fn drop(&mut self) {
+        // A display driver may still be inside check; the detached worker owns its snapshot.
         self.mailbox.0.lock().unwrap().stop = true;
         self.mailbox.1.notify_one();
-        self.thread.take().unwrap().join().expect("display topology worker panicked");
     }
 }
 
@@ -1274,6 +1273,7 @@ pub fn should_reopen(sel: &Selection) -> ReopenCheck {
         let private = s.private_id.is_some();
         let age = s.private_checked.map_or(Duration::MAX, |t| now.duration_since(t));
         if let Some(p) = s.pending.take() && p.sample.matches(&s) {
+            let lost = ReopenCheck::PrivateSourceLost("topology_timeout");
             let result = match p.reply.try_recv() {
                 Ok(ReopenCheck::None) if private && now.duration_since(p.started) >= PRIVATE_DEADLINE => {
                     // A suspended capture may wake with yesterday's positive verdict in the mailbox.
@@ -1289,12 +1289,15 @@ pub fn should_reopen(sel: &Selection) -> ReopenCheck {
                     // A slow CCD call cannot extend the last witness. Wait without
                     // holding the selection lock; recheck the pin before using it.
                     drop(s);
-                    let result = p.reply.recv().expect("display topology worker stopped");
+                    let result = p.reply.recv_timeout(Duration::from_secs(1)).unwrap_or(lost);
                     s = sel.0.lock().unwrap();
                     if s.switch || !p.sample.matches(&s) { continue; }
                     result
                 }
-                Err(mpsc::TryRecvError::Disconnected) => panic!("display topology worker stopped"),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    s.topology_worker = None;
+                    if private { lost } else { ReopenCheck::Changed }
+                }
             };
             if private { s.private_checked = Some(p.started); }
             return result;
@@ -1303,7 +1306,8 @@ pub fn should_reopen(sel: &Selection) -> ReopenCheck {
         if !full && (!private || age < PRIVATE_PREFETCH) { return ReopenCheck::None; }
         if full { s.checked = Some(now); }
         let sample = TopologySample::new(&s, sel.is_detached());
-        s.pending = Some(s.topology_worker.get_or_insert_with(TopologyWorker::start).request(sample, full, now));
+        let worker = s.topology_worker.get_or_insert_with(|| TopologyWorker::start(TopologySample::check));
+        s.pending = Some(worker.request(sample, full, now));
         if !private || age < PRIVATE_DEADLINE { return ReopenCheck::None; }
     }
 }
@@ -1888,6 +1892,41 @@ mod tests {
             });
             assert_eq!(should_reopen(&sel), ReopenCheck::PrivateSourceLost(CCD_PHYSICAL_ACTIVE));
         });
+    }
+
+    #[test]
+    fn stuck_topology_probe_fails_closed_and_does_not_hold_session_drop() {
+        let sel = Selection::default();
+        sel.protect("A".into(), false);
+        let (entered, started) = mpsc::channel();
+        let (release, gate) = mpsc::channel();
+        let worker = TopologyWorker::start(move |_, _| {
+            entered.send(()).unwrap();
+            let _ = gate.recv_timeout(Duration::from_secs(4));
+            ReopenCheck::None
+        });
+        sel.0.lock().unwrap().topology_worker = Some(worker);
+        let before = Instant::now();
+        assert_eq!(should_reopen(&sel), ReopenCheck::PrivateSourceLost("topology_timeout"));
+        assert!(before.elapsed() < Duration::from_secs(2));
+        started.recv_timeout(Duration::from_secs(1)).unwrap();
+        let before_drop = Instant::now();
+        drop(sel);
+        assert!(before_drop.elapsed() < Duration::from_millis(500));
+        release.send(()).expect("selection drop must return while the probe is still blocked");
+        assert_eq!(started.recv_timeout(Duration::from_secs(1)), Err(mpsc::RecvTimeoutError::Disconnected));
+    }
+
+    #[test]
+    fn disconnected_topology_probe_fails_closed() {
+        let sel = Selection::default();
+        sel.protect("A".into(), false);
+        let (send, reply) = mpsc::channel();
+        drop(send);
+        let mut s = sel.0.lock().unwrap();
+        s.pending = Some(PendingTopology { sample: Arc::new(TopologySample::new(&s, false)), started: Instant::now(), reply });
+        drop(s);
+        assert_eq!(should_reopen(&sel), ReopenCheck::PrivateSourceLost("topology_timeout"));
     }
 
     #[test]

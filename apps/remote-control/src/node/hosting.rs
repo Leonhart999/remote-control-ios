@@ -3,7 +3,7 @@ use super::*;
 pub(super) const LINGER: Duration = Duration::from_secs(60);
 pub(super) const TERM_LINGER: Duration = Duration::from_secs(600);
 #[cfg(feature = "desktop")]
-const PRIMARY_TAKEOVER_TIMEOUT: Duration = Duration::from_secs(2);
+const PRIMARY_TAKEOVER_TIMEOUT: Duration = Duration::from_secs(4);
 
 #[cfg(any(test, feature = "desktop"))]
 async fn acquire_primary_desktop_lock(
@@ -255,33 +255,28 @@ pub(super) async fn serve_desktop(sh: Arc<Shared>, conn: Connection) {
         sh.files.desktops.lock().unwrap().insert(conn.stable_id(), (device, hello.vdisplay.read_only));
     }
     let _primary_guard = if primary {
-        match acquire_primary_desktop_lock(&sh.primary_desktop_lock, PRIMARY_TAKEOVER_TIMEOUT).await {
-            Some(guard) if conn.close_reason().is_none() && !token.load(std::sync::atomic::Ordering::SeqCst) => {
-                Some(guard)
-            }
-            Some(guard) => {
-                drop(guard);
-                sh.files.desktops.lock().unwrap().remove(&conn.stable_id());
-                if end_desktop_use(&mut sh.st.lock().unwrap(), device, &token, conn.close_reason().as_ref()) {
-                    log!("the connection to {name} was lost: reserving its slot for {} s", LINGER.as_secs());
-                }
-                sh.changed();
-                return;
-            }
-            None => {
-                log!(
-                    "primary desktop takeover timed out waiting for previous capture to release ({name}, {})",
-                    device.fmt_short()
-                );
-                conn.close(proto::CLOSE_CAPTURE_FAILED.into(), b"previous session did not release capture");
-                sh.files.desktops.lock().unwrap().remove(&conn.stable_id());
-                if end_desktop_use(&mut sh.st.lock().unwrap(), device, &token, conn.close_reason().as_ref()) {
-                    log!("the connection to {name} was lost: reserving its slot for {} s", LINGER.as_secs());
-                }
-                sh.changed();
-                return;
-            }
+        let guard = acquire_primary_desktop_lock(&sh.primary_desktop_lock, PRIMARY_TAKEOVER_TIMEOUT).await;
+        if guard.is_none() {
+            log!("primary desktop takeover timed out waiting for previous capture to release ({name}, {})", device.fmt_short());
+            conn.close(proto::CLOSE_CAPTURE_FAILED.into(), b"previous session did not release capture");
         }
+        if guard.is_none() || conn.close_reason().is_some() || token.load(std::sync::atomic::Ordering::SeqCst) {
+            drop(guard);
+            sh.files.desktops.lock().unwrap().remove(&conn.stable_id());
+            #[cfg(win_mac_desktop)]
+            host::unregister_desktop_unstarted(&conn, &peer_id, &sh.privacy, &sh.vdisplay, allow_privacy).await;
+            #[cfg(linux_desktop)]
+            {
+                crate::sessions::remove(&conn);
+                crate::sessions::take_taken_over(&conn);
+            }
+            if end_desktop_use(&mut sh.st.lock().unwrap(), device, &token, conn.close_reason().as_ref()) {
+                log!("the connection to {name} was lost: reserving its slot for {} s", LINGER.as_secs());
+            }
+            sh.changed();
+            return;
+        }
+        guard
     } else {
         None
     };
@@ -1952,6 +1947,32 @@ async fn stuck_disconnect_is_generation_safe_and_pooled_streams_expire_after_lin
     node.stop().await;
     std::fs::remove_dir_all(dir)?;
     Ok(())
+}
+
+#[cfg(all(test, win_mac_desktop))]
+#[tokio::test]
+async fn unstarted_primary_unregisters_without_removing_its_successor() {
+    let _guard = crate::sessions::GLOBAL_SESSIONS_TEST_LOCK.lock().await;
+    let (_host, viewer, pairs) = crate::sessions::window_links(2).await;
+    let peer = viewer.id().to_string();
+    let privacy = crate::privacy::PrivacyController::new(std::env::temp_dir().join(&peer).join("device.key"), false, None);
+    let hello = host::Hello { caps: 0, quality: Default::default(), vdisplay: Default::default(),
+        restore_vdisplays: Vec::new(), private_grant: None };
+    let ((old_viewer, old), (_, next)) = (&pairs[0], &pairs[1]);
+
+    host::register_desktop(old, &hello, &peer, old.stable_id());
+    host::register_desktop(next, &hello, &peer, next.stable_id());
+    let reason = tokio::time::timeout(Duration::from_secs(3), old_viewer.closed()).await.unwrap();
+    assert!(matches!(reason, iroh::endpoint::ConnectionError::ApplicationClosed(c)
+        if c.error_code.into_inner() == u64::from(net::CLOSE_REPLACED)));
+    host::unregister_desktop_unstarted(old, &peer, &privacy, &None, false).await;
+    assert!(host::unique_primary(&peer, next.stable_id()));
+
+    next.close(proto::CLOSE_CAPTURE_FAILED.into(), b"previous session did not release capture");
+    host::unregister_desktop_unstarted(next, &peer, &privacy, &None, false).await;
+    assert!(!host::peer_has_desktop(&peer));
+    assert!(!crate::sessions::SESSIONS.lock().unwrap().entries.iter()
+        .any(|e| [old.stable_id(), next.stable_id()].contains(&e.conn.stable_id())));
 }
 
 #[cfg(test)]

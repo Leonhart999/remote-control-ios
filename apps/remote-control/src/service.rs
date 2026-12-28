@@ -362,6 +362,8 @@ enum HelperExitAction {
     WaitLogoff,
     /// Console already moved to a new session: respawn into the new session at once.
     ImmediateHandoff,
+    /// Helper requested an in-session recycle: respawn immediately if it ran long enough.
+    ImmediateRecycle,
     /// Unexpected exit in the active session: apply `quick_deaths` backoff.
     Backoff,
 }
@@ -380,6 +382,8 @@ fn classify_helper_exit(
         HelperExitAction::ImmediateHandoff
     } else if is_logoff_exit {
         HelperExitAction::WaitLogoff
+    } else if exit_code == goaway::RECYCLE_HANDOFF_EXIT as u32 {
+        HelperExitAction::ImmediateRecycle
     } else {
         HelperExitAction::Backoff
     }
@@ -442,6 +446,20 @@ fn supervise(stop: &AtomicU8, logoff_session: &AtomicU32) {
                         );
                         quick_deaths = 0;
                         next_try = Instant::now();
+                    }
+                    HelperExitAction::ImmediateRecycle => {
+                        log!(
+                            "helper in session {} exited for recycle handoff (code {code}) after {:.0} s",
+                            h.session,
+                            lived.as_secs_f64()
+                        );
+                        if lived >= Duration::from_secs(10) {
+                            quick_deaths = 0;
+                            next_try = Instant::now();
+                        } else {
+                            quick_deaths += 1;
+                            next_try = Instant::now() + Duration::from_secs(1 << quick_deaths.min(5));
+                        }
                     }
                     HelperExitAction::Backoff => {
                         log!("helper in session {} exited with code {code} after {:.0} s", h.session, lived.as_secs_f64());
@@ -713,5 +731,14 @@ mod tests {
         assert_eq!(classify_helper_exit(1, 1, 1, Some(1), u32::MAX), HelperExitAction::WaitLogoff);
         // Genuine unexpected exit in the still-active session uses backoff.
         assert_eq!(classify_helper_exit(1, 1, 1, None, u32::MAX), HelperExitAction::Backoff);
+    }
+
+    #[test]
+    fn classify_helper_exit_handles_recycle_handoff() {
+        let recycle = goaway::RECYCLE_HANDOFF_EXIT as u32;
+        assert_eq!(classify_helper_exit(1, recycle, 1, None, u32::MAX), HelperExitAction::ImmediateRecycle);
+        // Console move and logoff still take precedence over recycle.
+        assert_eq!(classify_helper_exit(1, recycle, 2, None, u32::MAX), HelperExitAction::ImmediateHandoff);
+        assert_eq!(classify_helper_exit(1, recycle, 1, Some(1), u32::MAX), HelperExitAction::WaitLogoff);
     }
 }

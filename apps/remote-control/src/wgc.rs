@@ -680,6 +680,21 @@ pub struct Agent {
     pub fp16: bool,
 }
 
+fn recv_ring_msg(rx: &mpsc::Receiver<Msg>, deadline: Instant, stop: &AtomicBool) -> Result<Msg> {
+    use std::io::{Error, ErrorKind};
+    while !stop.load(Ordering::Relaxed) {
+        let Some(wait) = deadline.checked_duration_since(Instant::now()) else {
+            return Err(Error::from(ErrorKind::TimedOut)).context("WGC agent startup");
+        };
+        match rx.recv_timeout(wait.min(Duration::from_millis(100))) {
+            Ok(m) => return Ok(m),
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => return Err(Error::from(ErrorKind::BrokenPipe)).context("WGC agent ended"),
+        }
+    }
+    Err(Error::from(ErrorKind::Interrupted)).context("WGC agent startup stopped")
+}
+
 fn launch_failure(e: anyhow::Error) -> anyhow::Error {
     use windows::Win32::Foundation::{ERROR_BAD_EXE_FORMAT, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND};
     let unavailable = e.downcast_ref::<windows::core::Error>().is_some_and(|e| {
@@ -702,15 +717,15 @@ impl Agent {
     }
     /// The agent on `target` (see `serve`): `prev` moved there when given and
     /// still running, else a new one. Both share the caller's start_deadline.
-    pub fn open(gpu: &Gpu, target: &str, prev: Option<Agent>, deadline: Instant) -> Result<Agent> {
+    pub fn open(gpu: &Gpu, target: &str, prev: Option<Agent>, deadline: Instant, stop: &AtomicBool) -> Result<Agent> {
         if let Some(p) = prev {
-            match p.retarget(gpu, target, deadline) {
+            match p.retarget(gpu, target, deadline, stop) {
                 Err(e) if e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::BrokenPipe) =>
                     log!("capture agent: {e:#}; starting a new one"),
                 result => return result,
             }
         }
-        Self::start(gpu, target, deadline)
+        Self::start(gpu, target, deadline, stop)
     }
 
     /// Pauses or resumes WGC capture in the agent process while keeping the
@@ -726,7 +741,7 @@ impl Agent {
 
     /// Moves the running agent to `target`: no new process, and its graphics
     /// device stays when the display is on the same adapter.
-    fn retarget(mut self, gpu: &Gpu, target: &str, deadline: Instant) -> Result<Agent> {
+    fn retarget(mut self, gpu: &Gpu, target: &str, deadline: Instant, stop: &AtomicBool) -> Result<Agent> {
         let t0 = Instant::now();
         (&self.exec.stdin)
             .write_all(format!("open {target}\n").as_bytes())
@@ -735,7 +750,7 @@ impl Agent {
         self.ring.clear();
         self.last.set(None);
         self.paused = false;
-        self.receive_ring(gpu, true, deadline)?;
+        self.receive_ring(gpu, true, deadline, stop)?;
         log!(
             "capture agent moved to {target} in {} ms{}",
             t0.elapsed().as_millis(),
@@ -746,7 +761,7 @@ impl Agent {
 
     /// Starts the agent as the console user on `target` and opens its
     /// textures on `gpu` (the adapter that drives that display).
-    fn start(gpu: &Gpu, target: &str, deadline: Instant) -> Result<Agent> {
+    fn start(gpu: &Gpu, target: &str, deadline: Instant, stop: &AtomicBool) -> Result<Agent> {
         let t0 = Instant::now();
         let exec = term_proc::self_piped(&format!("capture-agent \"{target}\"")).map_err(launch_failure)?;
         let spawned = Instant::now();
@@ -776,7 +791,7 @@ impl Agent {
             height: 0,
             fp16: false,
         };
-        a.receive_ring(gpu, false, deadline)?;
+        a.receive_ring(gpu, false, deadline, stop)?;
         START_COST.set(Some((spawned - t0, spawned.elapsed())));
         log!("capture agent ready in {} ms{}", t0.elapsed().as_millis(), if a.fp16 { " (HDR FP16)" } else { "" });
         Ok(a)
@@ -784,19 +799,12 @@ impl Agent {
 
     /// Opens the agent's new ring textures. `skip_old`: frames and the end of
     /// the last target may come first.
-    fn receive_ring(&mut self, gpu: &Gpu, skip_old: bool, deadline: Instant) -> Result<()> {
+    fn receive_ring(&mut self, gpu: &Gpu, skip_old: bool, deadline: Instant, stop: &AtomicBool) -> Result<()> {
         let dev1: ID3D11Device1 = gpu.device.cast()?;
         let mut ring = Vec::new();
         let (mut width, mut height) = (0, 0);
         while ring.len() < RING {
-            let Some(wait) = deadline.checked_duration_since(Instant::now()) else {
-                return Err(std::io::Error::from(std::io::ErrorKind::TimedOut)).context("WGC agent startup");
-            };
-            let m = match self.rx.recv_timeout(wait) {
-                Ok(m) => m,
-                Err(RecvTimeoutError::Timeout) => return Err(std::io::Error::from(std::io::ErrorKind::TimedOut)).context("WGC agent startup"),
-                Err(RecvTimeoutError::Disconnected) => return Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe)).context("WGC agent ended"),
-            };
+            let m = recv_ring_msg(&self.rx, deadline, stop)?;
             if m.kind == FAILED { return Err(m.failure()); }
             if m.kind != TEXTURE {
                 if skip_old && ring.is_empty() {
@@ -935,6 +943,38 @@ mod tests {
             assert_eq!(e.is::<Unavailable>(), expected);
             assert_eq!(e.downcast_ref::<windows::core::Error>().unwrap().code(), hr);
         }
+    }
+
+    #[test]
+    fn ring_wait_observes_stop_before_the_startup_deadline() {
+        use super::{AtomicBool, Duration, Instant, Ordering, mpsc, recv_ring_msg};
+        let (_agent, rx) = mpsc::channel();
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(30));
+                stop.store(true, Ordering::Relaxed);
+            });
+            let before = Instant::now();
+            let err = recv_ring_msg(&rx, before + super::START_WAIT, &stop).err().unwrap();
+            assert_eq!(err.downcast_ref::<std::io::Error>().unwrap().kind(), std::io::ErrorKind::Interrupted);
+            assert!(before.elapsed() < Duration::from_millis(500));
+        });
+    }
+
+    #[test]
+    fn ring_wait_preserves_deadline_and_broken_pipe() {
+        use super::{AtomicBool, Duration, Instant, mpsc, recv_ring_msg};
+        use std::io::{Error, ErrorKind};
+        let (agent, rx) = mpsc::channel();
+        let stop = AtomicBool::new(false);
+        let deadline = Instant::now() + Duration::from_millis(160);
+        let err = recv_ring_msg(&rx, deadline, &stop).err().unwrap();
+        assert_eq!(err.downcast_ref::<Error>().unwrap().kind(), ErrorKind::TimedOut);
+        assert!(Instant::now() >= deadline);
+        drop(agent);
+        let err = recv_ring_msg(&rx, Instant::now() + super::START_WAIT, &stop).err().unwrap();
+        assert_eq!(err.downcast_ref::<Error>().unwrap().kind(), ErrorKind::BrokenPipe);
     }
 
     #[test]
