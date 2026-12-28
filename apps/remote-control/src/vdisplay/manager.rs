@@ -33,15 +33,26 @@ use super::{
     driver::{RealHw, VdisplayHw},
     topology::{
         ActivePath, TargetKey, find_ready_target_path_with, has_physical_active_output_keys,
-        is_headless_placeholder_path, is_physical_output_path_keys, list_active_paths,
-        managed_sources_distinct, matches_exact_targets, physical_output_ready, refresh_matches,
-        same_logical_key, same_logical_target,
+        independent_path, is_headless_placeholder_path, is_physical_output_path_keys, list_active_paths,
+        managed_sources_distinct, matches_exact_targets, physical_layout_matches, physical_output_ready,
+        place_extended_sources, refresh_matches, same_logical_key, same_logical_target, same_source,
+        source_unused,
     },
 };
 use crate::{
     ccd::{self, same_luid, snap_dpi},
     log, vdisplay_driver,
 };
+
+// Retrying a partial batch after a failed rollback would treat the broken desktop as the baseline.
+#[derive(Debug)]
+struct RollbackFailed(String);
+
+impl std::fmt::Display for RollbackFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
 
 #[derive(Clone)]
 pub(super) struct PhysicalSnapshot {
@@ -177,13 +188,6 @@ fn reset_path_modes(paths: &mut [DISPLAYCONFIG_PATH_INFO]) {
     }
 }
 
-fn source_unused_in(p: &DISPLAYCONFIG_PATH_INFO, used: &[DISPLAYCONFIG_PATH_INFO]) -> bool {
-    !used.iter().any(|u| {
-        same_luid(u.sourceInfo.adapterId, p.sourceInfo.adapterId)
-            && u.sourceInfo.id == p.sourceInfo.id
-    })
-}
-
 fn snapshot_physicals_restored(
     snap: &PhysicalSnapshot,
     active: &[DISPLAYCONFIG_PATH_INFO],
@@ -225,11 +229,34 @@ fn remap_mode_idx(
     })
 }
 
+fn remap_path_modes(
+    mut path: DISPLAYCONFIG_PATH_INFO,
+    from: &[DISPLAYCONFIG_MODE_INFO],
+    modes: &mut Vec<DISPLAYCONFIG_MODE_INFO>,
+    indices: &mut HashMap<u32, u32>,
+) -> DISPLAYCONFIG_PATH_INFO {
+    path.sourceInfo.Anonymous.modeInfoIdx =
+        remap_mode_idx(from, modes, indices, unsafe { path.sourceInfo.Anonymous.modeInfoIdx });
+    path.targetInfo.Anonymous.modeInfoIdx =
+        remap_mode_idx(from, modes, indices, unsafe { path.targetInfo.Anonymous.modeInfoIdx });
+    path
+}
+
 pub(super) fn apply_ccd_plan(
     hw: &dyn VdisplayHw,
     plan: &mut [DISPLAYCONFIG_PATH_INFO],
     modes: &mut [DISPLAYCONFIG_MODE_INFO],
+    uses_modes: bool,
+) -> i32 {
+    submit_ccd_plan(hw, plan, modes, uses_modes, true)
+}
+
+fn submit_ccd_plan(
+    hw: &dyn VdisplayHw,
+    plan: &mut [DISPLAYCONFIG_PATH_INFO],
+    modes: &mut [DISPLAYCONFIG_MODE_INFO],
     mut uses_modes: bool,
+    allow_mode_reset: bool,
 ) -> i32 {
     let flags = SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES;
     if uses_modes && !modes.is_empty() {
@@ -241,7 +268,7 @@ pub(super) fn apply_ccd_plan(
     let mode_arg = uses_modes.then_some(&*modes);
     let rc = hw.set_display_config(Some(plan), mode_arg, flags);
     if rc != ERROR_SUCCESS.0 as i32 {
-        let rc_reset = if uses_modes && matches!(rc, 87 | 1610 | 50) {
+        let rc_reset = if allow_mode_reset && uses_modes && matches!(rc, 87 | 1610 | 50) {
             reset_path_modes(plan);
             let r = hw.set_display_config(Some(plan), None, flags);
             if r == ERROR_SUCCESS.0 as i32 {
@@ -615,37 +642,62 @@ impl VirtualDisplayManager {
         };
 
         let guard = PendingGuard { inner: &self.inner };
-        let mut added_in_call: Vec<GUID> = Vec::new();
+        let mut added_in_call = Vec::new();
+        let mut did_add = false;
 
         // Step 1 (Reversible): add any new virtual displays via SudoVDA and wait for QDC_ALL_PATHS.
-        let initial_all = hw.query_config(QDC_ALL_PATHS)?;
+        let (initial_paths, initial_modes) = hw.query_config(QDC_ALL_PATHS)?;
         let prev_managed_keys: Vec<TargetKey> = prev_desired
             .virtuals
             .iter()
             .filter_map(|v| working_live.get(&v.id))
             .map(|l| TargetKey::from_parts(l.adapter_luid, l.target_id))
             .collect();
-        let mut preserved_physical_keys: Vec<TargetKey> = Vec::new();
-        if !prev_desired.physical_privacy && !next.physical_privacy {
-            for p in initial_all.0.iter().filter(|p| {
-                (p.flags & DISPLAYCONFIG_PATH_ACTIVE) != 0
-                    && p.targetInfo.targetAvailable.as_bool()
-            }) {
-                if is_physical_output_path_keys(p, &prev_managed_keys) {
-                    let key = TargetKey::from_raw(p);
-                    if !preserved_physical_keys
-                        .iter()
-                        .any(|&k| same_logical_key(k, key))
-                    {
-                        preserved_physical_keys.push(key);
-                    }
+        let before = (!prev_desired.physical_privacy && !next.physical_privacy).then(|| PhysicalSnapshot {
+            paths: initial_paths.iter().copied().filter(|p| {
+                p.flags & DISPLAYCONFIG_PATH_ACTIVE != 0 && !is_headless_placeholder_path(p)
+            }).collect(),
+            modes: initial_modes,
+        });
+        // ALL_PATHS includes inactive source alternatives for an active target.
+        // Only targets that were available but had no active path were disabled.
+        let mut disabled = Vec::new();
+        if let Some(snap) = &before {
+            for path in &initial_paths {
+                if !is_physical_output_path_keys(path, &prev_managed_keys) {
+                    continue;
+                }
+                let key = TargetKey::from_raw(path);
+                if !snap.paths.iter().any(|p| same_logical_target(p, key))
+                    && !disabled.iter().any(|&k| same_logical_key(k, key))
+                {
+                    disabled.push(key);
                 }
             }
         }
+        let rollback = |mut cause: anyhow::Error, added: &[(GUID, TargetKey)]| {
+            for &(guid, _) in added.iter().rev() {
+                if let Err(e) = hw.sudo_remove(guid) {
+                    cause = cause.context(RollbackFailed(format!("撤销本次新增虚拟屏失败：{e:#}")));
+                }
+            }
+            if let Some(before) = &before {
+                let removed: Vec<_> = added.iter().map(|(_, k)| *k)
+                    .chain(disabled.iter().copied()).collect();
+                let deadline = Instant::now() + Duration::from_millis(2500);
+                if !before.paths.is_empty()
+                    && let Err(e) = self.apply_normal_ccd(&[], &removed, Some(before), deadline, true)
+                {
+                    cause = cause.context(RollbackFailed(format!("未能确认原显示布局已恢复：{e:#}")));
+                }
+            }
+            self.resync_from_hw_locked();
+            cause
+        };
         for spec in &next.virtuals {
             let already_ready = working_live.get(&spec.id).is_some_and(|l| {
                 let key = TargetKey::from_parts(l.adapter_luid, l.target_id);
-                find_ready_target_path_with(&initial_all.0, key, &[], |a, t| {
+                find_ready_target_path_with(&initial_paths, key, &[], |a, t| {
                     hw.target_device_path(a, t)
                 })
                 .is_some()
@@ -655,17 +707,20 @@ impl VirtualDisplayManager {
             }
             hw.before_driver_write();
             let _ = hw.sudo_ping();
-            let out = match hw.sudo_add(spec.mode, spec.guid) {
-                Ok(out) => out,
-                Err(e) => {
-                    self.cleanup_newly_added(&added_in_call);
-                    self.resync_from_hw_locked();
-                    return Err(e);
-                }
-            };
+            let out = hw.sudo_add(spec.mode, spec.guid).map_err(|e| rollback(e, &added_in_call))?;
             let key = TargetKey::from_parts(out.adapter_luid, out.target_id);
             guard.set_target(key);
-            added_in_call.push(spec.guid);
+            did_add = true;
+            // SudoVDA can return an existing target during a service handoff.
+            let existed = initial_paths.iter().any(|p| {
+                same_logical_target(p, key)
+                    && (p.flags & DISPLAYCONFIG_PATH_ACTIVE != 0 || p.targetInfo.targetAvailable.as_bool())
+            }) || working_live.get(&spec.id).is_some_and(|old| {
+                same_logical_key(TargetKey::from_parts(old.adapter_luid, old.target_id), key)
+            });
+            if !existed {
+                added_in_call.push((spec.guid, key));
+            }
             working_live.insert(
                 spec.id.clone(),
                 LiveDisplay {
@@ -680,11 +735,8 @@ impl VirtualDisplayManager {
                     },
                 },
             );
-            if let Err(e) = self.wait_target_ready(key, Duration::from_secs(4)) {
-                self.cleanup_newly_added(&added_in_call);
-                self.resync_from_hw_locked();
-                return Err(e.context("未写入拓扑前不可用：虚拟屏目标未就绪"));
-            }
+            self.wait_target_ready(key, Duration::from_secs(4))
+                .map_err(|e| rollback(e.context("未写入拓扑前不可用：虚拟屏目标未就绪"), &added_in_call))?;
         }
 
         let desired_keys: Vec<TargetKey> = next
@@ -699,13 +751,24 @@ impl VirtualDisplayManager {
             .filter(|old| !next.virtuals.iter().any(|n| n.id == old.id))
             .cloned()
             .collect();
-        let removed_keys: Vec<TargetKey> = removed_specs
+        let mut removed_keys: Vec<TargetKey> = removed_specs
             .iter()
             .filter_map(|v| working_live.get(&v.id))
             .map(|l| TargetKey::from_parts(l.adapter_luid, l.target_id))
             .collect();
 
+        // An inherited SudoVDA target can identify as HDMI until the driver returns its key.
+        let mut physical = before.as_ref().filter(|_| did_add).cloned();
+        if let Some(snap) = &mut physical {
+            snap.paths.retain(|p| is_physical_output_path_keys(p, &prev_managed_keys)
+                && !desired_keys.iter().any(|&k| same_logical_target(p, k)));
+            removed_keys.extend(disabled.iter().copied().filter(|&key| {
+                !desired_keys.iter().any(|&k| same_logical_key(k, key))
+            }));
+        }
+
         // Step 2: Converge CCD topology.
+        let deadline = Instant::now() + Duration::from_millis(2500);
         let mut privacy_ccd_applied = false;
         let ccd_res = if next.physical_privacy {
             let needs_activate = !desired_keys.is_empty()
@@ -716,7 +779,7 @@ impl VirtualDisplayManager {
                     Err(_) => true,
                 };
             let activate_res = if needs_activate {
-                self.apply_normal_ccd(&desired_keys, &[], &[], Duration::from_millis(2500))
+                self.apply_normal_ccd(&desired_keys, &[], None, deadline, false).map(|_| ())
             } else {
                 Ok(())
             };
@@ -731,18 +794,20 @@ impl VirtualDisplayManager {
             Ok(())
         } else if !desired_keys.is_empty() || !removed_keys.is_empty() {
             self.apply_normal_ccd(
-                &desired_keys,
-                &removed_keys,
-                &preserved_physical_keys,
-                Duration::from_millis(2500),
-            )
+                &desired_keys, &removed_keys, physical.as_ref(),
+                deadline, false,
+            ).map(|_| ())
         } else {
             Ok(())
         };
 
         if let Err(e) = ccd_res {
-            self.cleanup_newly_added(&added_in_call);
-            self.resync_from_hw_locked();
+            let e = if did_add {
+                rollback(e, &added_in_call)
+            } else {
+                self.resync_from_hw_locked();
+                e
+            };
             if privacy_ccd_applied || (prev_desired.physical_privacy && next.physical_privacy) {
                 let mut st = self.inner.state.lock().unwrap();
                 if st.desired.physical_snapshot.is_none() {
@@ -845,7 +910,15 @@ impl VirtualDisplayManager {
         }
 
         // Step 4: Full-fleet idempotent mode & DPI calibration for all active managed virtual displays.
-        self.calibrate_all_virtuals(&next, &mut working_live);
+        if let Err(e) = self.calibrate_layout(
+            &next, &mut working_live, &desired_keys, &removed_keys, physical.as_ref(),
+        ) {
+            if removed_specs.is_empty() {
+                return Err(rollback(e, &added_in_call));
+            }
+            // A completed removal cannot be undone. Commit the actual remaining set.
+            remove_err.get_or_insert(e);
+        }
 
         // Step 4.5: Under physical privacy, Step 3 (PnP departure) or Step 4 (GDI mode/DPI calibration)
         // can wake physical monitors on some GPUs. Re-isolate them inside op_lock before releasing it
@@ -887,14 +960,6 @@ impl VirtualDisplayManager {
             return Err(e);
         }
         Ok(())
-    }
-
-    fn cleanup_newly_added(&self, guids: &[GUID]) {
-        for &guid in guids {
-            if let Err(e) = self.inner.hw.sudo_remove(guid) {
-                log!("vdisplay: rollback sudo_remove failed: {e:#}");
-            }
-        }
     }
 
     fn resync_from_hw_locked(&self) {
@@ -1008,7 +1073,7 @@ impl VirtualDisplayManager {
                         && p.targetInfo.targetAvailable.as_bool()
                         && same_luid(p.sourceInfo.adapterId, p.targetInfo.adapterId)
                         && same_logical_target(p, key)
-                        && source_unused_in(p, &plan)
+                        && source_unused(p, &plan)
                 }) {
                     if p.targetInfo.id != key.target_id {
                         p.targetInfo.id = key.target_id;
@@ -1064,198 +1129,142 @@ impl VirtualDisplayManager {
         }
     }
 
+    /// Returns whether Windows had to reapply the layout.
     fn apply_normal_ccd(
         &self,
         desired_keys: &[TargetKey],
         removed_keys: &[TargetKey],
-        preserved_physical_keys: &[TargetKey],
-        timeout: Duration,
-    ) -> Result<()> {
+        physical: Option<&PhysicalSnapshot>,
+        deadline: Instant,
+        settle: bool,
+    ) -> Result<bool> {
         let hw = &*self.inner.hw;
-        let deadline = Instant::now() + timeout;
+        let mut applied = false;
         let mut last_rc = None;
-        let mut force_reset_modes = false;
+        let samples = if settle { 3 } else { 1 };
         loop {
-            let (active, _) = hw.query_config(QDC_ONLY_ACTIVE_PATHS)?;
-            let removed_still_active = removed_keys
-                .iter()
-                .any(|&rk| active.iter().any(|p| same_logical_target(p, rk)));
-            let all_preserved_active = preserved_physical_keys
-                .iter()
-                .all(|&pk| active.iter().any(|p| same_logical_target(p, pk)));
-            if !removed_still_active
-                && all_preserved_active
-                && managed_sources_distinct(&active, desired_keys)
-            {
-                return Ok(());
-            }
-
-            let (all, mut modes) = hw.query_config(QDC_ALL_PATHS)?;
-            let any_preserved_dropped = preserved_physical_keys.iter().any(|&pk| {
-                !active.iter().any(|p| same_logical_target(p, pk))
-                    && all
-                        .iter()
-                        .any(|p| same_logical_target(p, pk) && p.targetInfo.targetAvailable.as_bool())
-            });
-            if !removed_still_active
-                && !any_preserved_dropped
-                && managed_sources_distinct(&active, desired_keys)
-            {
-                return Ok(());
-            }
-
-            let mut plan: Vec<DISPLAYCONFIG_PATH_INFO> = Vec::new();
-            let mut uses_modes = false;
-
-            // Preserve all unmanaged active paths (including physical Clone groups & primary)
-            // without waking user-disabled physical screens.
-            for p in all.iter().copied().filter(|p| {
-                (p.flags & DISPLAYCONFIG_PATH_ACTIVE) != 0
-                    && !is_headless_placeholder_path(p)
-            }) {
-                if removed_keys.iter().any(|&rk| same_logical_target(&p, rk)) {
-                    continue;
-                }
-                let is_desired = desired_keys.iter().any(|&dk| same_logical_target(&p, dk));
-                if is_desired {
-                    continue;
-                }
-                plan.push(p);
-                uses_modes = true;
-            }
-
-            // Re-include any pre-existing active physical display that Windows PnP dropped
-            // when new SudoVDA targets arrived during Step 1.
-            for &pk in preserved_physical_keys {
-                if plan.iter().any(|p| same_logical_target(p, pk)) {
-                    continue;
-                }
-                if let Some(mut p) =
-                    find_ready_target_path_with(&all, pk, &plan, |a, t| hw.target_device_path(a, t))
+            for n in 1..=samples {
+                let (active, mut modes) = hw.query_config(QDC_ONLY_ACTIVE_PATHS)?;
+                if removed_keys.iter().any(|&k| active.iter().any(|p| same_logical_target(p, k)))
+                    || !managed_sources_distinct(&active, desired_keys)
+                    || physical.is_some_and(|s| {
+                        !physical_layout_matches(s, &active, &modes)
+                            || place_extended_sources(&active, &mut modes, desired_keys)
+                    })
                 {
-                    p.flags = DISPLAYCONFIG_PATH_ACTIVE;
-                    p.sourceInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
-                    p.targetInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
-                    plan.push(p);
-                }
-            }
-
-            // Remove any cross-adapter clone alias of a desired virtual display from `plan`.
-            for &dk in desired_keys {
-                if let Some(dev_path) = hw.target_device_path(dk.luid(), dk.target_id) {
-                    plan.retain(|a| {
-                        hw.target_device_path(a.targetInfo.adapterId, a.targetInfo.id).as_deref()
-                            != Some(dev_path.as_str())
-                    });
-                }
-            }
-
-            let mut missing = false;
-            for &dk in desired_keys {
-                if let Some(mut p) = all.iter().copied().find(|p| {
-                    (p.flags & DISPLAYCONFIG_PATH_ACTIVE) != 0
-                        && p.targetInfo.targetAvailable.as_bool()
-                        && same_luid(p.sourceInfo.adapterId, p.targetInfo.adapterId)
-                        && same_logical_target(p, dk)
-                        && source_unused_in(p, &plan)
-                }) {
-                    if p.targetInfo.id != dk.target_id {
-                        p.targetInfo.id = dk.target_id;
-                        p.flags = DISPLAYCONFIG_PATH_ACTIVE;
-                        p.sourceInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
-                        p.targetInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
-                    } else {
-                        p.flags |= DISPLAYCONFIG_PATH_ACTIVE;
-                        uses_modes = true;
-                    }
-                    plan.push(p);
-                } else if let Some(mut p) =
-                    find_ready_target_path_with(&all, dk, &plan, |a, t| hw.target_device_path(a, t))
-                {
-                    p.flags = DISPLAYCONFIG_PATH_ACTIVE;
-                    p.targetInfo.id = dk.target_id;
-                    p.sourceInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
-                    p.targetInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
-                    plan.push(p);
-                } else {
-                    missing = true;
                     break;
                 }
-            }
-
-            if !missing && plan.is_empty() && desired_keys.is_empty() {
-                return Ok(());
-            }
-            if !missing && !plan.is_empty() {
-                if force_reset_modes {
-                    reset_path_modes(&mut plan);
-                    uses_modes = false;
+                if n == samples {
+                    return Ok(applied);
                 }
-                let attempt_used_modes = uses_modes;
-                let rc = apply_ccd_plan(hw, &mut plan, &mut modes, uses_modes);
-                if rc == ERROR_SUCCESS.0 as i32 {
-                    let settle_deadline =
-                        (Instant::now() + Duration::from_millis(500)).min(deadline);
-                    let mut last_preserved_ok = false;
-                    let mut last_distinct = false;
-                    let mut last_active_len = 0usize;
-                    let mut last_active_summary = String::new();
-                    loop {
-                        if let Ok((active, _)) = hw.query_config(QDC_ONLY_ACTIVE_PATHS) {
-                            last_preserved_ok = preserved_physical_keys.iter().all(|&pk| {
-                                active.iter().any(|p| same_logical_target(p, pk))
-                                    || hw.query_config(QDC_ALL_PATHS).is_ok_and(|(all, _)| {
-                                        !all.iter().any(|p| {
-                                            same_logical_target(p, pk)
-                                                && p.targetInfo.targetAvailable.as_bool()
-                                        })
-                                    })
-                            });
-                            last_distinct = managed_sources_distinct(&active, desired_keys);
-                            last_active_len = active.len();
-                            if last_preserved_ok && last_distinct {
-                                return Ok(());
-                            }
-                            last_active_summary = active
-                                .iter()
-                                .map(|p| {
-                                    format!(
-                                        "{}:{}->{}:0x{:x}",
-                                        p.sourceInfo.adapterId.LowPart,
-                                        p.sourceInfo.id,
-                                        p.targetInfo.adapterId.LowPart,
-                                        p.targetInfo.id
-                                    )
-                                })
-                                .collect::<Vec<_>>()
-                                .join(",");
-                        }
-                        if Instant::now() >= settle_deadline {
-                            break;
-                        }
-                        hw.sleep(Duration::from_millis(75));
-                    }
-                    if Instant::now() >= deadline {
-                        log!(
-                            "vdisplay: apply_normal_ccd verify failed: preserved_ok={last_preserved_ok} managed_sources_distinct={last_distinct} active={last_active_len} paths=[{last_active_summary}]"
-                        );
-                        bail!(
-                            "SudoVDA 虚拟屏未能保持独立显示源 (preserved_ok={last_preserved_ok}, managed_sources_distinct={last_distinct}, active={last_active_len})"
-                        );
-                    }
-                    if attempt_used_modes {
-                        force_reset_modes = true;
-                    }
-                    continue;
+                if Instant::now() >= deadline {
+                    bail!("校准后未能确认显示布局稳定");
                 }
-                last_rc = Some(rc);
+                hw.sleep(Duration::from_millis(75));
             }
-
             if Instant::now() >= deadline {
                 match last_rc {
                     Some(rc) => bail!("设置显示拓扑失败：SetDisplayConfig 返回 {rc}"),
-                    None => bail!("虚拟屏未能获得独立显示源（当前可能处于复制模式），已保留原有布局"),
+                    None => bail!("未能确认原物理屏布局及虚拟屏独立显示源"),
                 }
+            }
+
+            let (all, current_modes) = hw.query_config(QDC_ALL_PATHS)?;
+            let (mut plan, mut modes) = (Vec::new(), Vec::new());
+            let (mut saved_indices, mut current_indices) = (HashMap::new(), HashMap::new());
+            let mut missing = false;
+            if let Some(snap) = physical {
+                for (i, sp) in snap.paths.iter().enumerate() {
+                    let key = TargetKey::from_raw(sp);
+                    let clone_of = snap.paths[..i].iter().position(|q| same_source(q, sp));
+                    let Some(mut p) = all.iter().copied().filter(|p| {
+                        same_logical_target(p, key) && !is_headless_placeholder_path(p)
+                            && match clone_of {
+                                Some(j) => same_source(p, &plan[j]),
+                                None => source_unused(p, &plan),
+                            }
+                    }).min_by_key(|p| !same_source(p, sp)) else {
+                        missing = true;
+                        break;
+                    };
+                    let saved = remap_path_modes(*sp, &snap.modes, &mut modes, &mut saved_indices);
+                    let src = unsafe { saved.sourceInfo.Anonymous.modeInfoIdx };
+                    let tgt = unsafe { saved.targetInfo.Anonymous.modeInfoIdx };
+                    if let Some(m) = modes.get_mut(src as usize) {
+                        m.adapterId = p.sourceInfo.adapterId;
+                        m.id = p.sourceInfo.id;
+                    }
+                    if let Some(m) = modes.get_mut(tgt as usize) {
+                        m.adapterId = p.targetInfo.adapterId;
+                        m.id = p.targetInfo.id;
+                    }
+                    p.flags = DISPLAYCONFIG_PATH_ACTIVE;
+                    p.sourceInfo.Anonymous.modeInfoIdx = src;
+                    p.targetInfo.Anonymous.modeInfoIdx = tgt;
+                    if tgt != DISPLAYCONFIG_PATH_MODE_IDX_INVALID
+                        || (sp.targetInfo.refreshRate.Numerator != 0 && sp.targetInfo.refreshRate.Denominator != 0)
+                    {
+                        p.targetInfo.refreshRate = sp.targetInfo.refreshRate;
+                    }
+                    p.targetInfo.rotation = sp.targetInfo.rotation;
+                    p.targetInfo.scaling = sp.targetInfo.scaling;
+                    plan.push(p);
+                }
+            }
+            if missing {
+                hw.sleep(Duration::from_millis(120));
+                continue;
+            }
+
+            // Retain unrelated active paths, but not a cross-adapter alias of a managed target.
+            let managed_paths: Vec<_> = desired_keys.iter().chain(removed_keys)
+                .filter_map(|k| hw.target_device_path(k.luid(), k.target_id)).collect();
+            for &p in &all {
+                if p.flags & DISPLAYCONFIG_PATH_ACTIVE == 0 || is_headless_placeholder_path(&p)
+                    || plan.iter().any(|q| same_logical_target(q, TargetKey::from_raw(&p)))
+                    || desired_keys.iter().chain(removed_keys).any(|&k| same_logical_target(&p, k))
+                    || hw.target_device_path(p.targetInfo.adapterId, p.targetInfo.id)
+                        .is_some_and(|name| managed_paths.contains(&name))
+                {
+                    continue;
+                }
+                plan.push(remap_path_modes(p, &current_modes, &mut modes, &mut current_indices));
+            }
+            for &key in desired_keys {
+                let mut p = if let Some(p) = all.iter().copied().find(|p| {
+                    p.flags & DISPLAYCONFIG_PATH_ACTIVE != 0 && p.targetInfo.targetAvailable.as_bool()
+                        && same_luid(p.sourceInfo.adapterId, p.targetInfo.adapterId)
+                        && same_logical_target(p, key) && source_unused(p, &plan)
+                }) {
+                    let mut p = p;
+                    if p.targetInfo.id != key.target_id {
+                        p.targetInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+                    }
+                    remap_path_modes(p, &current_modes, &mut modes, &mut current_indices)
+                } else if let Some(mut p) = find_ready_target_path_with(&all, key, &plan, |a, t| hw.target_device_path(a, t)) {
+                    reset_path_modes(std::slice::from_mut(&mut p));
+                    p
+                } else {
+                    missing = true;
+                    break;
+                };
+                p.flags = DISPLAYCONFIG_PATH_ACTIVE;
+                p.targetInfo.id = key.target_id;
+                plan.push(p);
+            }
+            if !missing {
+                if plan.is_empty() {
+                    return Ok(applied); // Last headless virtual is removed by the driver in step 3.
+                }
+                let uses_modes = !modes.is_empty();
+                if physical.is_some() {
+                    place_extended_sources(&plan, &mut modes, desired_keys);
+                }
+                // Never retry a known physical layout by stripping its modes.
+                let allow_reset = physical.is_none_or(|s| s.paths.is_empty());
+                let rc = submit_ccd_plan(hw, &mut plan, &mut modes, uses_modes, allow_reset);
+                applied |= rc == ERROR_SUCCESS.0 as i32;
+                last_rc = (rc != ERROR_SUCCESS.0 as i32).then_some(rc);
             }
             hw.sleep(Duration::from_millis(120));
         }
@@ -1297,26 +1306,10 @@ impl VirtualDisplayManager {
                             && p.sourceInfo.id == sp.sourceInfo.id
                     }) {
                         p.flags = DISPLAYCONFIG_PATH_ACTIVE;
-                        let src_idx = remap_mode_idx(
-                            &snap.modes,
-                            &mut modes,
-                            &mut snap_remap,
-                            unsafe { sp.sourceInfo.Anonymous.modeInfoIdx },
-                        );
-                        let tgt_idx = remap_mode_idx(
-                            &snap.modes,
-                            &mut modes,
-                            &mut snap_remap,
-                            unsafe { sp.targetInfo.Anonymous.modeInfoIdx },
-                        );
-                        p.sourceInfo.Anonymous.modeInfoIdx = src_idx;
-                        p.targetInfo.Anonymous.modeInfoIdx = tgt_idx;
-                        if src_idx != DISPLAYCONFIG_PATH_MODE_IDX_INVALID
-                            || tgt_idx != DISPLAYCONFIG_PATH_MODE_IDX_INVALID
-                        {
-                            uses_modes = true;
-                        }
-                        plan.push(p);
+                        p.sourceInfo.Anonymous.modeInfoIdx = unsafe { sp.sourceInfo.Anonymous.modeInfoIdx };
+                        p.targetInfo.Anonymous.modeInfoIdx = unsafe { sp.targetInfo.Anonymous.modeInfoIdx };
+                        plan.push(remap_path_modes(p, &snap.modes, &mut modes, &mut snap_remap));
+                        uses_modes = !modes.is_empty();
                     } else if let Some(mut p) =
                         find_ready_target_path_with(&all, sk, &plan, |a, t| hw.target_device_path(a, t))
                     {
@@ -1335,29 +1328,11 @@ impl VirtualDisplayManager {
                         && p.targetInfo.targetAvailable.as_bool()
                         && same_luid(p.sourceInfo.adapterId, p.targetInfo.adapterId)
                         && same_logical_target(p, dk)
-                        && source_unused_in(p, &plan)
+                        && source_unused(p, &plan)
                 }) {
                     p.flags |= DISPLAYCONFIG_PATH_ACTIVE;
-                    let src_idx = remap_mode_idx(
-                        &current_modes,
-                        &mut modes,
-                        &mut cur_remap,
-                        unsafe { p.sourceInfo.Anonymous.modeInfoIdx },
-                    );
-                    let tgt_idx = remap_mode_idx(
-                        &current_modes,
-                        &mut modes,
-                        &mut cur_remap,
-                        unsafe { p.targetInfo.Anonymous.modeInfoIdx },
-                    );
-                    p.sourceInfo.Anonymous.modeInfoIdx = src_idx;
-                    p.targetInfo.Anonymous.modeInfoIdx = tgt_idx;
-                    if src_idx != DISPLAYCONFIG_PATH_MODE_IDX_INVALID
-                        || tgt_idx != DISPLAYCONFIG_PATH_MODE_IDX_INVALID
-                    {
-                        uses_modes = true;
-                    }
-                    plan.push(p);
+                    plan.push(remap_path_modes(p, &current_modes, &mut modes, &mut cur_remap));
+                    uses_modes = !modes.is_empty();
                 } else if let Some(mut p) =
                     find_ready_target_path_with(&all, dk, &plan, |a, t| hw.target_device_path(a, t))
                 {
@@ -1391,6 +1366,25 @@ impl VirtualDisplayManager {
         }
     }
 
+    fn calibrate_layout(
+        &self,
+        desired: &DesiredTopology,
+        live: &mut HashMap<String, LiveDisplay>,
+        keys: &[TargetKey],
+        removed: &[TargetKey],
+        physical: Option<&PhysicalSnapshot>,
+    ) -> Result<()> {
+        self.calibrate_all_virtuals(desired, live);
+        if physical.is_some() {
+            let deadline = Instant::now() + Duration::from_millis(2500);
+            // A repair can reset virtual modes, so verify the layout after the last mode write.
+            while self.apply_normal_ccd(keys, removed, physical, deadline, true)? {
+                self.calibrate_all_virtuals(desired, live);
+            }
+        }
+        Ok(())
+    }
+
     fn calibrate_all_virtuals(
         &self,
         desired: &DesiredTopology,
@@ -1406,13 +1400,13 @@ impl VirtualDisplayManager {
         else {
             return;
         };
-        let persist = !desired.physical_privacy;
         for spec in &desired.virtuals {
             let Some(entry) = live.get_mut(&spec.id) else {
                 continue;
             };
             let key = TargetKey::from_parts(entry.adapter_luid, entry.target_id);
-            let Some(path) = active.iter().find(|p| same_logical_target(p, key)) else {
+            // Mode and DPI are per source. Never calibrate a physical clone through its virtual alias.
+            let Some(path) = independent_path(&active, key) else {
                 continue;
             };
             entry.adapter_luid = path.targetInfo.adapterId;
@@ -1426,7 +1420,7 @@ impl VirtualDisplayManager {
                     spec.mode.width as u32,
                     spec.mode.height as u32,
                     spec.mode.hz as u32,
-                    persist,
+                    spec.kind == DisplayKind::Persistent && !desired.physical_privacy,
                 ) {
                     log!("vdisplay: calibrate mode for {} failed: {e:#}", spec.id);
                 }
@@ -1770,19 +1764,15 @@ impl VirtualDisplayManager {
             (info, next)
         };
         next.virtuals.sort_by_key(|v| v.slot);
-        self.apply_locked(next)?;
-        let save_res = if item_info.kind == DisplayKind::Persistent {
-            self.inner
-                .state
-                .lock()
-                .unwrap()
-                .config
-                .remove_persistent(item_info.slot, &self.inner.config_path)
-                .map(|_| ())
-        } else {
-            Ok(())
-        };
-        save_res.context("虚拟屏已关闭，但保存配置失败（下次启动可能恢复）")?;
+        let applied = self.apply_locked(next);
+        if item_info.kind == DisplayKind::Persistent {
+            let mut st = self.inner.state.lock().unwrap();
+            if !st.desired.virtuals.iter().any(|v| v.id.eq_ignore_ascii_case(id)) {
+                st.config.remove_persistent(item_info.slot, &self.inner.config_path)
+                    .context("虚拟屏已关闭，但保存配置失败（下次启动可能恢复）")?;
+            }
+        }
+        applied?;
         Ok(Some(item_info))
     }
 
@@ -1922,7 +1912,7 @@ impl VirtualDisplayManager {
                         }
                     }
                 }
-                Err(_) if batch_specs.len() > 1 => {
+                Err(e) if batch_specs.len() > 1 && !e.is::<RollbackFailed>() => {
                     for (idx, vspec) in batch_specs {
                         if should_cancel() {
                             break;
@@ -1944,6 +1934,9 @@ impl VirtualDisplayManager {
                             }
                             Err(e) => {
                                 first_err.get_or_insert_with(|| format!("{e:#}"));
+                                if e.is::<RollbackFailed>() {
+                                    break;
+                                }
                             }
                         }
                     }
@@ -2103,7 +2096,7 @@ impl VirtualDisplayManager {
         }
         if let Err(e) = self.apply_locked(next.clone()) {
             log!("vdisplay: keepalive reconcile persistent failed: {e:#}");
-            if next.physical_privacy {
+            if next.physical_privacy || e.is::<RollbackFailed>() {
                 return false;
             }
             let Ok((active, _)) = self.inner.hw.query_config(QDC_ONLY_ACTIVE_PATHS) else {
@@ -2168,7 +2161,7 @@ impl VirtualDisplayManager {
                 continue;
             };
             let key = TargetKey::from_parts(entry.adapter_luid, entry.target_id);
-            let Some(path) = active.iter().find(|p| same_logical_target(p, key)) else {
+            let Some(path) = independent_path(&active, key) else {
                 continue;
             };
             if let Some(name) = hw.source_device_name(path).filter(|n| !n.is_empty())
@@ -2191,7 +2184,17 @@ impl VirtualDisplayManager {
         if !drifted {
             return false;
         }
-        self.calibrate_all_virtuals(&desired, &mut working_live);
+        // Recheck only the current desktop. A later user-initiated disconnect is intentional.
+        let keys: Vec<_> = working_live.values()
+            .map(|v| TargetKey::from_parts(v.adapter_luid, v.target_id))
+            .filter(|&k| independent_path(&active, k).is_some())
+            .collect();
+        let physical = if desired.physical_privacy { None } else { self.capture_physical_snapshot(&keys) };
+        if let Err(e) = self.calibrate_layout(&desired, &mut working_live, &keys, &[], physical.as_ref()) {
+            log!("vdisplay: recalibrating the active desktop failed: {e:#}");
+            self.resync_from_hw_locked();
+            return false;
+        }
         self.inner.state.lock().unwrap().live = working_live;
         drop(_op);
         self.notify();

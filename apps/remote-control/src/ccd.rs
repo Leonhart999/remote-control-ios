@@ -188,6 +188,10 @@ pub(crate) fn normalize_topology_positions(
         let y_touch = ay1.max(by1) <= ay2.min(by2);
         (x_touch && y_overlap) || (y_touch && x_overlap)
     };
+    let origin = |modes: &[DISPLAYCONFIG_MODE_INFO]| {
+        idxs.iter().position(|&idx| matches!(rect_of(modes, idx), (0, 0, _, _)))
+    };
+    let anchor = origin(modes).unwrap_or(0);
     for _ in 1..idxs.len() {
         let component = |seed: usize| {
             let mut included = vec![false; idxs.len()];
@@ -204,7 +208,7 @@ pub(crate) fn normalize_topology_positions(
             }
             included
         };
-        let comp = component(0);
+        let comp = component(anchor);
         if comp.iter().all(|&c| c) { break; }
         let mut best: Option<(i64, usize, i32, i32)> = None;
         for u in 0..idxs.len() {
@@ -242,11 +246,7 @@ pub(crate) fn normalize_topology_positions(
             }
         }
     }
-    let has_origin = idxs.iter().any(|&idx| {
-        let p = unsafe { modes[idx].Anonymous.sourceMode.position };
-        p.x == 0 && p.y == 0
-    });
-    if !has_origin {
+    if origin(modes).is_none() {
         let anchor = unsafe { modes[idxs[0]].Anonymous.sourceMode.position };
         for &idx in &idxs {
             unsafe {
@@ -403,6 +403,24 @@ pub(crate) fn apply_monitor_dpi(adapter_luid: LUID, source_id: u32, target_perce
 mod tests {
     use super::*;
     use windows::Win32::Devices::Display::QDC_ALL_PATHS;
+
+    #[test]
+    fn closing_a_gap_keeps_the_origin_even_when_its_path_is_last() {
+        let mut modes = [0, 200].map(|x| {
+            let mut mode = DISPLAYCONFIG_MODE_INFO { infoType: DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE, ..Default::default() };
+            let src = unsafe { &mut mode.Anonymous.sourceMode };
+            src.width = 100;
+            src.height = 100;
+            src.position.x = x;
+            mode
+        });
+        let mut paths = [DISPLAYCONFIG_PATH_INFO::default(); 2];
+        paths[0].sourceInfo.Anonymous.modeInfoIdx = 1; // Virtual first; primary second.
+
+        normalize_topology_positions(&paths, &mut modes);
+        assert_eq!(source_rect(&paths[1], &modes), Some((0, 0, 100, 100)));
+        assert_eq!(source_rect(&paths[0], &modes), Some((100, 0, 100, 100)));
+    }
 
     #[test]
     fn headless_query_buffers_distinguish_empty_and_inactive_paths() {
