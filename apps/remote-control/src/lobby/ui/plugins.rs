@@ -1051,7 +1051,27 @@ impl App {
             }
 
             let info_resp = item.show(ui, |ui| match phase {
-                InstallPhase::Unavailable => {}
+                InstallPhase::Unavailable => {
+                    if status_text.starts_with("插件不可用") {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        if Btn::new(tr("重新安装", "Reinstall"))
+                            .look(Look::Primary)
+                            .height(30.0)
+                            .show(ui)
+                            .clicked()
+                        {
+                            install_plugin = true;
+                        }
+                        if Btn::new(tr("卸载", "Uninstall"))
+                            .look(Look::Danger)
+                            .height(30.0)
+                            .show(ui)
+                            .clicked()
+                        {
+                            remove_plugin = true;
+                        }
+                    }
+                }
                 InstallPhase::NotInstalled | InstallPhase::InstallFailed => {
                     let label = if phase == InstallPhase::InstallFailed {
                         tr("重试", "Retry")
