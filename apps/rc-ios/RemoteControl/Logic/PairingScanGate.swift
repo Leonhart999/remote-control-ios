@@ -8,6 +8,9 @@ struct PairingScanGate {
     private enum State { case paused, scanning, finished }
     private var state: State = .paused
     private var showedHint = false
+    private let qr: PairingQR
+
+    init(qr: PairingQR) { self.qr = qr }
 
     mutating func resume() {
         if state != .finished { state = .scanning }
@@ -22,7 +25,7 @@ struct PairingScanGate {
     mutating func ingest(_ payloads: [String]) -> Result? {
         guard state == .scanning, !payloads.isEmpty else { return nil }
         for payload in payloads {
-            if let code = PairingQR.candidate(payload) {
+            if let code = qr.candidate(payload) {
                 finish()
                 return .code(code)
             }

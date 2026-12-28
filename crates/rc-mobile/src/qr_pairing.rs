@@ -3,11 +3,10 @@
 
 use std::net::Ipv6Addr;
 
-use crate::easytier_plugin;
+use rc_net::easytier_room::decode_code;
 
 pub const ALIAS_MAX_CHARS: usize = 64;
 const RC_MIN_BODY_LEN: usize = 16;
-const ROOM_CODE_MAX_LEN: usize = 512;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum QrPayload {
@@ -42,7 +41,7 @@ pub fn extract_code(raw: &str) -> Option<QrPayload> {
         return None;
     }
     if trimmed.starts_with("rcet1:") {
-        if trimmed.len() <= ROOM_CODE_MAX_LEN && easytier_plugin::decode_room(trimmed).is_ok() {
+        if decode_code(trimmed).is_ok() {
             return Some(QrPayload::EasyTierRoom(trimmed.to_string()));
         }
         return None;

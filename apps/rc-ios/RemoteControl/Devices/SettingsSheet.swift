@@ -8,6 +8,7 @@ struct SettingsSheet: View {
         case unlockCredential(DeviceItem)
         case easyTierScanner
         case easyTierNodes
+        case easyTierShare(String)
 
         var id: String {
             switch self {
@@ -15,6 +16,7 @@ struct SettingsSheet: View {
             case .unlockCredential(let device): return "unlock:\(device.id)"
             case .easyTierScanner: return "easyTierScanner"
             case .easyTierNodes: return "easyTierNodes"
+            case .easyTierShare: return "easyTierShare"
             }
         }
     }
@@ -25,7 +27,7 @@ struct SettingsSheet: View {
     @State private var saved = false
     @State private var idCopied = false
     @State private var activeSheet: ActiveSheet?
-    @State private var easyTierPeers = EasyTierPublicPeer.defaultURLs
+    @State private var easyTierPeers: [EasyTierRoom.Peer] = []
     @State private var pendingEasyTierCode: String?
     @State private var relayCode = ""
     @State private var addingRelay = false
@@ -175,7 +177,8 @@ struct SettingsSheet: View {
                 EasyTierSettingsSection(
                     model: model, peers: $easyTierPeers, pendingScannedCode: $pendingEasyTierCode,
                     onScanQR: { activeSheet = .easyTierScanner },
-                    onEditNodes: { activeSheet = .easyTierNodes }
+                    onEditNodes: { activeSheet = .easyTierNodes },
+                    onShareCode: { activeSheet = .easyTierShare($0) }
                 )
 
                 NetworkCheckSection(model: model)
@@ -251,6 +254,8 @@ struct SettingsSheet: View {
                     }, openSettings: model.openAppSettings)
                 case .easyTierNodes:
                     EasyTierNodesSheet(model: model, peers: $easyTierPeers)
+                case .easyTierShare(let code):
+                    EasyTierRoomShareSheet(model: model, code: code)
                 }
             }
             .modifier(AppAppearanceModifier())

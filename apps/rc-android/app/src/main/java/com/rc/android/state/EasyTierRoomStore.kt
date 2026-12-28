@@ -4,6 +4,7 @@ import android.content.SharedPreferences
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import com.rc.android.model.EasyTierRoom
+import com.rc.android.nativebridge.toRoomJson
 import java.security.KeyStore
 import java.util.Base64
 import javax.crypto.Cipher
@@ -37,40 +38,41 @@ internal class EasyTierRoomStore(
     private val prefs: SharedPreferences,
     private val key: (Boolean) -> SecretKey = ::roomKey,
 ) {
-    private fun encrypt(code: String): String {
+    private fun encrypt(value: String): String {
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.ENCRYPT_MODE, key(true))
         check(cipher.iv.size == IV_BYTES)
-        return Base64.getEncoder().encodeToString(cipher.iv + cipher.doFinal(code.toByteArray(Charsets.US_ASCII)))
+        return Base64.getEncoder().encodeToString(cipher.iv + cipher.doFinal(value.toByteArray(Charsets.UTF_8)))
     }
 
     private fun decrypt(value: String): String {
         val bytes = Base64.getDecoder().decode(value)
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.DECRYPT_MODE, key(false), GCMParameterSpec(128, bytes, 0, IV_BYTES))
-        return String(cipher.doFinal(bytes, IV_BYTES, bytes.size - IV_BYTES), Charsets.US_ASCII)
+        return String(cipher.doFinal(bytes, IV_BYTES, bytes.size - IV_BYTES), Charsets.UTF_8)
     }
 
     @Synchronized
-    fun load(decode: (String) -> EasyTierRoom?): Pair<String, EasyTierRoom>? {
+    fun load(decode: (String) -> EasyTierRoom?): EasyTierRoom? {
         val encrypted = prefs.getString(ENCRYPTED, null)
-        val code = if (encrypted != null) decrypt(encrypted) else prefs.getString(LEGACY, null) ?: return null
-        val room = checkNotNull(decode(code)) { "Invalid EasyTier room code" }
-        if (encrypted == null) {
-            val sealed = encrypt(code)
-            check(decrypt(sealed) == code)
+        val value = if (encrypted != null) decrypt(encrypted) else prefs.getString(LEGACY, null) ?: return null
+        val room = checkNotNull(decode(value)) { "Invalid EasyTier room" }
+        if (encrypted == null || value.startsWith("rcet1:")) {
+            val json = room.toRoomJson().toString()
+            val sealed = encrypt(json)
+            check(decrypt(sealed) == json)
             check(prefs.edit().putString(ENCRYPTED, sealed).remove(LEGACY).commit())
         } else if (prefs.contains(LEGACY)) {
             check(prefs.edit().remove(LEGACY).commit())
         }
-        return code to room
+        return room
     }
 
-    /** The caller has validated non-null codes with the native room decoder. */
+    /** Null preserves the saved room (for example, when disabling the plugin). */
     @Synchronized
-    fun save(code: String?, enabled: Boolean) {
+    fun save(json: String?, enabled: Boolean) {
         val edit = prefs.edit().putBoolean(ENABLED, enabled)
-        if (code != null) edit.putString(ENCRYPTED, encrypt(code)).remove(LEGACY)
+        if (json != null) edit.putString(ENCRYPTED, encrypt(json)).remove(LEGACY)
         check(edit.commit())
     }
 

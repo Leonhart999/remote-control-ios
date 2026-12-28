@@ -4,20 +4,31 @@ final class EasyTierRoomPreferencesTests: XCTestCase {
     private enum Failure: Error { case locked }
     private let domain = "EasyTierRoomTests." + UUID().uuidString
     private lazy var defaults = UserDefaults(suiteName: domain)!
-    private let room = EasyTierRoom(name: "fixture", secret: "test-only", peers: ["tcp://test.invalid:1"])
+    private let room = EasyTierRoom(name: "房间", secret: String(repeating: "字", count: 520),
+                                    peers: [.init(uri: "tcp://test.invalid:1")], secureMode: true)
     private let legacyKey = "easytier_room_code"
+    // Fixed vector produced by Rust encode_room, not a second implementation of its codec.
+    private let legacy = "rcet1:eyJuIjoiZml4dHVyZSIsInMiOiJY" + String(repeating: "WFhY", count: 109)
+        + "IiwicCI6WyJ0Y3A6Ly90ZXN0LmludmFsaWQ6MSJdfQ"
+    private let legacyRoom = EasyTierRoom(name: "fixture", secret: String(repeating: "X", count: 328),
+                                         peers: [.init(uri: "tcp://test.invalid:1")])
     private var item: String?
     private var writes = 0
     private var locked = false
+
+    private func decode(_ raw: String) throws -> EasyTierRoom {
+        if raw == legacy { return legacyRoom }
+        return try JSONDecoder().decode(EasyTierRoom.self, from: Data(raw.utf8))
+    }
 
     private var prefs: EasyTierRoomPreferences {
         EasyTierRoomPreferences(defaults: defaults, readItem: {
             if self.locked { throw Failure.locked }
             return self.item
-        }, writeItem: { code in
+        }, writeItem: { json in
             if self.locked { throw Failure.locked }
             self.writes += 1
-            self.item = code
+            self.item = json
         }, removeItem: {
             if self.locked { throw Failure.locked }
             self.item = nil
@@ -29,70 +40,69 @@ final class EasyTierRoomPreferencesTests: XCTestCase {
         super.tearDown()
     }
 
-    func testMigratesFull512ByteCodeAndRemovesLegacyOnlyAfterReadback() throws {
-        // 379 bytes of JSON produce 506 bytes of unpadded base64url, plus "rcet1:".
-        var largeRoom = room
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.withoutEscapingSlashes]
-        let size = try encoder.encode(largeRoom).count
-        largeRoom.secret += String(repeating: "X", count: 379 - size)
-        let code = try XCTUnwrap(EasyTierRoomCodec.encode(largeRoom))
-        XCTAssertEqual(code.utf8.count, 512)
-        defaults.set(code, forKey: legacyKey)
-        defaults.set(true, forKey: "easytier_enabled")
-        XCTAssertEqual(try prefs.load(), largeRoom)
-        XCTAssertEqual(item, code)
+    func testMigratesLegacyCodeAsFullUTF8JSONOnlyAfterSuccessfulWrite() throws {
+        XCTAssertEqual(legacy.utf8.count, 512)
+        defaults.set(legacy, forKey: legacyKey)
+        prefs.enabled = true
+        let failing = EasyTierRoomPreferences(defaults: defaults, readItem: { nil },
+                                              writeItem: { _ in throw Failure.locked }, removeItem: {})
+        XCTAssertThrowsError(try failing.load(decode: decode))
+        XCTAssertEqual(defaults.string(forKey: legacyKey), legacy)
+        XCTAssertEqual(try prefs.load(decode: decode), legacyRoom)
+        let json = try XCTUnwrap(item)
+        XCTAssertNotEqual(json, legacy)
+        XCTAssertEqual(try JSONDecoder().decode(EasyTierRoom.self, from: Data(json.utf8)), legacyRoom)
         XCTAssertNil(defaults.object(forKey: legacyKey))
         XCTAssertTrue(prefs.enabled)
-        XCTAssertEqual(try prefs.load(), largeRoom)
+        XCTAssertEqual(try prefs.load(decode: decode), legacyRoom)
         XCTAssertEqual(writes, 1)
     }
 
-    func testVerifiedKeychainItemWinsWithoutRewritingIt() throws {
-        item = try XCTUnwrap(EasyTierRoomCodec.encode(room))
+    func testExistingKeychainCodeWinsWithoutRewritingIt() throws {
+        item = legacy
         defaults.set("old-fixture", forKey: legacyKey)
-        XCTAssertEqual(try prefs.load(), room)
+        XCTAssertEqual(try prefs.load(decode: decode), legacyRoom)
         XCTAssertNil(defaults.object(forKey: legacyKey))
         XCTAssertEqual(writes, 0)
     }
 
     func testLockedReadKeepsLegacyAndPreference() throws {
-        let code = try XCTUnwrap(EasyTierRoomCodec.encode(room))
-        defaults.set(code, forKey: legacyKey)
+        defaults.set(legacy, forKey: legacyKey)
         prefs.enabled = true
         locked = true
-        XCTAssertThrowsError(try prefs.load())
+        XCTAssertThrowsError(try prefs.load(decode: decode))
         XCTAssertEqual(writes, 0)
-        XCTAssertEqual(defaults.string(forKey: legacyKey), code)
+        XCTAssertEqual(defaults.string(forKey: legacyKey), legacy)
         XCTAssertTrue(prefs.enabled)
     }
 
     func testInvalidKeychainDoesNotDiscardLegacyOrGetOverwritten() throws {
-        let code = try XCTUnwrap(EasyTierRoomCodec.encode(room))
-        defaults.set(code, forKey: legacyKey)
+        defaults.set(legacy, forKey: legacyKey)
         item = "invalid-fixture"
-        XCTAssertThrowsError(try prefs.load())
+        XCTAssertThrowsError(try prefs.load(decode: decode))
         XCTAssertEqual(writes, 0)
-        XCTAssertEqual(defaults.string(forKey: legacyKey), code)
+        XCTAssertEqual(defaults.string(forKey: legacyKey), legacy)
     }
 
-    func testDisableRetainsCodeAndClearCommitsOnlyOnSuccess() throws {
-        let code = try XCTUnwrap(EasyTierRoomCodec.encode(room))
-        try prefs.save(code)
+    func testDisableRetainsRoomAndClearCommitsOnlyOnSuccess() throws {
+        try prefs.save(room)
+        let json = try XCTUnwrap(item)
+        XCTAssertGreaterThan(json.utf8.count, 512)
+        XCTAssertEqual(try JSONDecoder().decode(EasyTierRoom.self, from: Data(json.utf8)), room)
         XCTAssertNil(defaults.object(forKey: legacyKey))
         prefs.enabled = true
         prefs.enabled = false
-        XCTAssertEqual(try prefs.load(), room)
+        XCTAssertEqual(try prefs.load(decode: decode), room)
         prefs.enabled = true
-        defaults.set(code, forKey: legacyKey)
+        defaults.set(legacy, forKey: legacyKey)
         locked = true
         XCTAssertThrowsError(try prefs.clear())
         XCTAssertTrue(prefs.enabled)
-        XCTAssertEqual(item, code)
-        XCTAssertEqual(defaults.string(forKey: legacyKey), code)
+        XCTAssertEqual(item, json)
+        XCTAssertEqual(defaults.string(forKey: legacyKey), legacy)
         locked = false
         try prefs.clear()
-        XCTAssertNil(try prefs.load())
+        XCTAssertNil(try prefs.load(decode: decode))
         XCTAssertFalse(prefs.enabled)
         XCTAssertNil(defaults.object(forKey: legacyKey))
     }

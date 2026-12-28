@@ -3,7 +3,7 @@ import XCTest
 
 final class PairingScanTests: XCTestCase {
     func testAcceptsOnlyOnceWhileCameraIsActive() {
-        var gate = PairingScanGate()
+        var gate = PairingScanGate(qr: .invitesOnly)
         XCTAssertNil(gate.ingest(["rc1ABC"]))
         gate.resume()
         gate.pause()
@@ -16,7 +16,7 @@ final class PairingScanTests: XCTestCase {
     }
 
     func testUnrelatedFramesShowOneHintWithoutBlockingNextValidCode() {
-        var gate = PairingScanGate()
+        var gate = PairingScanGate(qr: .invitesOnly)
         gate.resume()
         XCTAssertNil(gate.ingest([]))
         XCTAssertEqual(gate.ingest(["https://example.com"]), .unrelated)
@@ -25,7 +25,7 @@ final class PairingScanTests: XCTestCase {
     }
 
     func testStopBeforeDetectionIsTerminal() {
-        var gate = PairingScanGate()
+        var gate = PairingScanGate(qr: .invitesOnly)
         gate.resume()
         gate.finish()
         gate.resume()

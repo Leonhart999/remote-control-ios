@@ -41,7 +41,6 @@ impl Engine {
             let st = inner.store.lock().unwrap();
             rc_net::select::set_primary(st.primary_group().unwrap_or_default());
         }
-        inner.et_room.send_modify(|_| {});
         inner.relay_changes.send_replace(());
         inner.guests_wake.notify_one();
         emit_devices(&inner);
@@ -537,7 +536,7 @@ pub(super) async fn rebuild_endpoint_locked(
         (st.own_relay_map_urls(&active), st.data.public_relays, st.relay_revision)
     };
     let dns_gen = net_util::ohos_dns_gen();
-    let new_ep = net_util::create_endpoint(inner.secret.clone(), &own, detoured, public).await?;
+    let new_ep = net_util::create_endpoint(inner.secret.clone(), &own, detoured, public, inner.et_ports.clone()).await?;
     let committed = {
         let st = inner.store.lock().unwrap();
         let mut peers = inner.peers.lock().unwrap();

@@ -16,7 +16,40 @@ use iroh::{
 #[cfg(any(test, feature = "desktop"))]
 use iroh::endpoint::{PathId, PathStats};
 use crate::log;
-use rc_net::select::Prefer;
+use rc_net::select::{EasyTierTransport, Prefer};
+pub(crate) type Forward = (SocketAddr, Option<EasyTierTransport>);
+
+pub(crate) fn forward_field((addr, transport): Forward) -> String {
+    match transport {
+        Some(EasyTierTransport::Udp) => format!("{addr}@udp"),
+        Some(EasyTierTransport::Tcp) => format!("{addr}@tcp"),
+        None => addr.to_string(),
+    }
+}
+
+// A warm viewer socket may serve several windows. Its selector owns this table;
+// the viewer looks it up by its local session key, never the node's device key.
+type ViewerForwards = std::sync::RwLock<std::collections::HashMap<EndpointId, (SocketAddr, EasyTierTransport)>>;
+type ViewerTables = std::sync::Mutex<std::collections::HashMap<EndpointId, std::sync::Weak<ViewerForwards>>>;
+static VIEWER_TABLES: std::sync::LazyLock<ViewerTables> = std::sync::LazyLock::new(Default::default);
+
+fn observed(table: &ViewerForwards, id: EndpointId, addr: SocketAddr) -> Option<EasyTierTransport> {
+    table.read().unwrap().get(&id).filter(|(a, _)| *a == addr).map(|(_, t)| *t)
+}
+fn viewer_table(local: EndpointId) -> Arc<ViewerForwards> {
+    let mut tables = VIEWER_TABLES.lock().unwrap();
+    if let Some(table) = tables.get(&local).and_then(std::sync::Weak::upgrade) { return table; }
+    tables.retain(|_, t| t.strong_count() != 0);
+    let table = Arc::new(ViewerForwards::default());
+    tables.insert(local, Arc::downgrade(&table));
+    table
+}
+pub(crate) fn set_viewer_forward(local: EndpointId, remote: EndpointId, forward: Option<Forward>) {
+    let Some(table) = VIEWER_TABLES.lock().unwrap().get(&local).and_then(std::sync::Weak::upgrade) else { return };
+    let mut table = table.write().unwrap();
+    if let Some((a, Some(t))) = forward { table.insert(remote, (a, t)); } else { table.remove(&remote); }
+}
+
 #[cfg(any(test, feature = "desktop"))]
 use crate::proto::ALPN;
 
@@ -32,6 +65,25 @@ pub use rc_proto::proto::{
 pub use rc_proto::proto::{CLOSE_LAYOUT_BUSY, CLOSE_PRIVACY_REBIND};
 #[cfg(any(test, feature = "desktop"))]
 pub use rc_proto::proto::CLOSE_USER_EXIT;
+
+#[cfg(test)]
+#[test]
+fn easytier_viewer_classifier_is_live_and_scoped_by_socket_peer_and_address() {
+    use EasyTierTransport::{Tcp, Udp};
+    let (a, b, peer, other) = (SecretKey::generate().public(), SecretKey::generate().public(),
+        SecretKey::generate().public(), SecretKey::generate().public());
+    let addr = "127.0.0.1:4101".parse().unwrap();
+    let (first, second) = (viewer_table(a), viewer_table(b));
+    for kind in [Tcp, Udp] {
+        set_viewer_forward(a, peer, Some((addr, Some(kind))));
+        assert_eq!(observed(&first, peer, addr), Some(kind));
+        assert_eq!(observed(&first, peer, "127.0.0.1:4102".parse().unwrap()), None);
+        assert_eq!(observed(&first, other, addr), None);
+        assert_eq!(observed(&second, peer, addr), None);
+    }
+    set_viewer_forward(a, peer, None);
+    assert_eq!(observed(&first, peer, addr), None);
+}
 
 /// Why the host closed the connection, in words.
 pub fn close_text(code: u32) -> &'static str {
@@ -136,6 +188,8 @@ pub async fn viewer_endpoint(
 ) -> Result<Endpoint> {
     let ca = rc_relay::tls::ca_with_pins(relays.configured().map(|(url, _)| url));
     let prefer = Prefer::with_classifier(is_public, egress_kind).with_primary_snapshot(primary_relays.unwrap_or_default());
+    let table = viewer_table(secret.public());
+    let prefer = prefer.with_easytier_transport(move |id, addr| observed(&table, id, addr));
     let b = builder(secret, transport_config(), ca, prefer)
         .await
         .alpns(Vec::new());
@@ -146,8 +200,14 @@ pub async fn viewer_endpoint(
 const NODE_UDP_PORT: u16 = 47820;
 
 /// The node's long-lived endpoint: lobby links, and the host side of sessions.
-pub async fn node_endpoint(secret: SecretKey, relays: &Relays) -> Result<Endpoint> {
-    let b = builder(secret, meet_transport_config(), rc_relay::tls::ca(), Prefer::with_classifier(is_public, egress_kind)).await;
+pub async fn node_endpoint(secret: SecretKey, relays: &Relays, #[cfg(feature = "desktop")] plugin: &Arc<crate::plugin_easytier::Plugin>) -> Result<Endpoint> {
+    let prefer = Prefer::with_classifier(is_public, egress_kind);
+    #[cfg(feature = "desktop")]
+    let prefer = {
+        let plugin = plugin.clone();
+        prefer.with_easytier_transport(move |id, addr| plugin.forward(id).filter(|(a, _)| *a == addr).and_then(|(_, t)| t))
+    };
+    let b = builder(secret, meet_transport_config(), rc_relay::tls::ca(), prefer).await;
     bind(b.prefer_udp_port(NODE_UDP_PORT), relays.map(), true).await
 }
 

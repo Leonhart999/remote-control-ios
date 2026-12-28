@@ -27,7 +27,8 @@ import {
 } from './model/Models';
 import { getPrefsStoreSync } from './state/AppPrefs';
 import { liveStatsStore } from './state/LiveStatsStore';
-import { parseEasyTierCode, rcAppStore, RcAppStore } from './state/RcAppStore';
+import { peerLine } from './state/EasyTierPrefs';
+import { rcAppStore, RcAppStore } from './state/RcAppStore';
 import { windowEnv, WindowEnvStore } from './state/WindowEnvStore';
 import { InputDeviceCaps, InputDevices, InputDeviceScan } from './ui/KeyboardCatalog';
 import { FloatingGlass, LiquidRowPillButton } from './ui/DesignSystem';
@@ -156,7 +157,6 @@ export struct AppRoot {
 
   @Local private settingsOpen: boolean = false;
   @Local private qrScannerOpen: boolean = false;
-  @Local private pendingEasyTierCode: string = '';
   @Local private pendingEasyTierRoom: EasyTierRoom | null = null;
   @Local private inputDevices: InputDevices = new Map<number, InputDeviceCaps>();
   @Local private openAddSheetNonce: number = 0;
@@ -257,7 +257,7 @@ export struct AppRoot {
     if (room === null) {
       return '';
     }
-    return room.peers.length > 0 ? `${room.name}\n${room.peers.join('\n')}` : room.name;
+    return room.peers.length > 0 ? `${room.name}\n${room.peers.map(peerLine).join('\n')}` : room.name;
   }
 
   aboutToAppear(): void {
@@ -604,16 +604,15 @@ export struct AppRoot {
 
   private dismissPendingEasyTierRoom(): void {
     this.pendingEasyTierRoom = null;
-    this.pendingEasyTierCode = '';
   }
 
   private async confirmPendingEasyTierRoom(): Promise<void> {
-    const code: string = this.pendingEasyTierCode;
+    const room = this.pendingEasyTierRoom;
     this.dismissPendingEasyTierRoom();
-    if (code.length === 0) {
+    if (room === null) {
       return;
     }
-    if (await this.store.setEasyTier(code, true)) {
+    if (await this.store.setEasyTier(room, true)) {
       this.store.showToast(Texts.commonSavedTick(this.env.isChinese));
     } else {
       this.store.showToast(
@@ -680,23 +679,13 @@ export struct AppRoot {
     }
   }
 
-  private async handleDecodedQrCode(code: string): Promise<void> {
+  private async handleDecodedQrCode(code: string, room: EasyTierRoom | null): Promise<void> {
     this.qrScannerOpen = false;
-    const trimmed = code.trim();
-    if (trimmed.length === 0) {
-      return;
-    }
-    if (trimmed.startsWith('rcet1:')) {
-      const decoded: EasyTierRoom | null = parseEasyTierCode(trimmed);
-      if (decoded === null) {
-        this.store.showToast(!this.env.isChinese ? 'Invalid room code' : '房间码无效');
-        return;
-      }
-      this.pendingEasyTierCode = trimmed;
-      this.pendingEasyTierRoom = decoded;
+    if (room !== null) {
+      this.pendingEasyTierRoom = room;
     } else {
       try {
-        await this.store.pasteCode(trimmed);
+        await this.store.pasteCode(code);
         const feedback = this.store.pasteFeedback;
         if (feedback !== null && !feedback.ok) {
           this.store.showToast(feedback.message);
@@ -1182,7 +1171,7 @@ export struct AppRoot {
             Stack() {
               QrScannerScreen({
                 open: true,
-                onDecodedCode: (code: string) => this.handleDecodedQrCode(code),
+                onDecodedCode: (code: string, room: EasyTierRoom | null) => this.handleDecodedQrCode(code, room),
                 onSwitchToPaste: () => {
                   this.qrScannerOpen = false;
                   this.openAddSheetNonce += 1;

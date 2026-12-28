@@ -91,6 +91,8 @@ pub(super) struct RoomEditor {
     enabled: bool,
     room_name: String,
     peers: Vec<String>,
+    secure_mode: bool,
+    enable_ipv6: bool,
     has_secret: bool,
     new_secret: String,
     load_error: Option<String>,
@@ -124,6 +126,8 @@ impl RoomEditor {
             enabled: preview,
             room_name: if preview { "my-home-room".into() } else { String::new() },
             peers,
+            secure_mode: false,
+            enable_ipv6: true,
             has_secret: preview,
             new_secret: String::new(),
             load_error: None,
@@ -172,6 +176,8 @@ impl RoomEditor {
                     self.has_secret = room.has_secret;
                     if !self.dirty {
                         self.enabled = room.enabled;
+                        self.secure_mode = room.secure_mode;
+                        self.enable_ipv6 = room.enable_ipv6;
                         self.room_name = room.room_name;
                         self.peers = room.peers;
                         (self.public_peers, self.custom_peers) = Self::split_peers(&self.peers);
@@ -212,6 +218,8 @@ impl RoomEditor {
             enabled: self.enabled,
             room_name: self.room_name.clone(),
             peers: self.peers.clone(),
+            secure_mode: self.secure_mode,
+            enable_ipv6: self.enable_ipv6,
             new_secret: (!self.new_secret.is_empty()).then(|| self.new_secret.clone()),
         };
         serde_json::to_string(&save)
@@ -221,11 +229,11 @@ impl RoomEditor {
         let presets = crate::plugin_easytier::PUBLIC_PEERS;
         let selected = presets
             .iter()
-            .map(|(_, _, url)| peers.iter().any(|p| p == url))
+            .map(|preset| peers.iter().any(|p| p == preset.uri))
             .collect();
         let custom = peers
             .iter()
-            .filter(|p| !presets.iter().any(|(_, _, url)| p.as_str() == *url))
+            .filter(|p| !presets.iter().any(|preset| p.as_str() == preset.uri))
             .cloned()
             .collect::<Vec<_>>()
             .join(" ");
@@ -234,12 +242,12 @@ impl RoomEditor {
 
     fn sync_peers(&mut self) {
         let mut out = Vec::new();
-        for ((_, _, url), &on) in crate::plugin_easytier::PUBLIC_PEERS
+        for (preset, &on) in crate::plugin_easytier::PUBLIC_PEERS
             .iter()
             .zip(&self.public_peers)
         {
             if on {
-                out.push((*url).to_owned());
+                out.push(preset.uri.to_owned());
             }
         }
         for tok in crate::plugin_easytier::parse_custom_peers(&self.custom_peers) {
@@ -736,6 +744,27 @@ fn plugin_easytier_failed_load_allows_replacement_and_drops_hidden_qr() {
     assert!(tx.send(Ok(qr::QrCode::encode("test-only"))).is_err() && e.qr.is_none());
 }
 
+#[cfg(test)]
+#[test]
+fn easytier_custom_only_and_empty_drafts_never_add_presets() {
+    let mut e = RoomEditor::new(iroh::SecretKey::generate().public(), false, false);
+    e.public_peers.fill(false);
+    e.custom_peers = "tcp://node.example:1#pubkey=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into();
+    e.secure_mode = true;
+    e.enable_ipv6 = false;
+    e.sync_peers();
+    let save: crate::plugin_easytier::RoomSave = serde_json::from_str(&e.build_save_json().unwrap()).unwrap();
+    assert_eq!(save.peers, [e.custom_peers.clone()]);
+    assert!(save.secure_mode && !save.enable_ipv6);
+    let (selected, draft) = RoomEditor::split_peers(&save.peers);
+    assert!(selected.iter().all(|on| !on));
+    assert_eq!(draft, e.custom_peers);
+    e.custom_peers.clear();
+    e.sync_peers();
+    assert!(e.peers.is_empty());
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&e.build_save_json().unwrap()).unwrap()["peers"], serde_json::json!([]));
+}
+
 fn easytier_status_badge(status: &str, available: bool, c: &Pal) -> (&'static str, Color32, Color32) {
     if !available || status == "无 IPv4 监听端口" {
         return (tr("未就绪", "Unavailable"), c.fill, c.text2);
@@ -1092,6 +1121,34 @@ impl App {
                         }
                     });
 
+                Item::new(Lead::Icon(ic::SHIELD), tr("安全模式", "Secure mode"))
+                    .desc(tr(
+                        "启用 Noise XX 握手与节点公钥校验，同房间各端须一致",
+                        "Noise XX handshake and peer key pinning; must match across the room",
+                    ))
+                    .sub()
+                    .right_width(64.0)
+                    .show(ui, |ui| {
+                        if switch(ui, &mut editor.secure_mode, true, tr("安全模式", "Secure mode")).changed() {
+                            editor.dirty = true;
+                            editor.qr = None;
+                        }
+                    });
+
+                Item::new(Lead::Icon(ic::GLOBE), tr("允许 IPv6 直连", "Allow direct IPv6"))
+                    .desc(tr(
+                        "关闭时仅使用 IPv4 建连，仅对本机生效",
+                        "Turn off to use IPv4 only; applies to this device",
+                    ))
+                    .sub()
+                    .right_width(64.0)
+                    .show(ui, |ui| {
+                        if switch(ui, &mut editor.enable_ipv6, true, tr("允许 IPv6 直连", "Allow direct IPv6")).changed() {
+                            editor.dirty = true;
+                            editor.qr = None;
+                        }
+                    });
+
                 drawer_bar(ui, |ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     let adv_icon = if editor.advanced_open { ic::CHEVRON_UP } else { ic::CHEVRON_DOWN };
@@ -1191,9 +1248,9 @@ impl App {
                         ui.add_space(4.0);
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-                            for (i, &(zh, en, url)) in crate::plugin_easytier::PUBLIC_PEERS.iter().enumerate() {
+                            for (i, preset) in crate::plugin_easytier::PUBLIC_PEERS.iter().enumerate() {
                                 let on = editor.public_peers.get(i).copied().unwrap_or(false);
-                                if set_chip(ui, tr(zh, en), on).on_hover_text(url).clicked() {
+                                if set_chip(ui, tr(preset.label_zh, preset.label_en), on).on_hover_text(preset.uri).clicked() {
                                     if let Some(slot) = editor.public_peers.get_mut(i) {
                                         *slot = !*slot;
                                     }
@@ -1213,7 +1270,7 @@ impl App {
                         );
                         ui.add_space(6.0);
                         let peers_edit = TextEdit::singleline(&mut editor.custom_peers)
-                            .hint_text("tcp://node.example:11010, wss://node.example:11011/ws");
+                            .hint_text("tcp://node.example:11010#pubkey=<base64>");
                         if set_field(ui, peers_edit, vec2(ui.available_width(), 32.0), 12, font(13.0), true).changed() {
                             editor.dirty = true;
                             editor.qr = None;
@@ -1250,6 +1307,8 @@ impl App {
                                             editor.new_secret.clone()
                                         },
                                         peers: editor.peers.clone(),
+                                        secure_mode: editor.secure_mode,
+                                        enable_ipv6: editor.enable_ipv6,
                                     };
                                     match preview_room.code() {
                                         Ok(code) => editor.qr = qr::QrCode::encode(&code),

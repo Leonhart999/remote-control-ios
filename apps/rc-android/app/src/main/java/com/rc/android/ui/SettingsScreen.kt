@@ -122,10 +122,11 @@ import com.rc.android.model.OwnRelay
 import com.rc.android.model.RelaySettings
 import com.rc.android.model.RelayState
 import com.rc.android.model.ThemeMode
-import com.rc.android.state.EASYTIER_PUBLIC_PEERS
+import com.rc.android.model.EasyTierPublicPeer
+import com.rc.android.nativebridge.RcNative
+import com.rc.android.nativebridge.RoomInputError
 import com.rc.android.state.UnlockVaultMeta
-import com.rc.android.state.firstInvalidEasyTierPeer
-import com.rc.android.state.parseCustomEasyTierPeers
+import androidx.compose.foundation.text.selection.SelectionContainer
 import com.rc.android.update.UpdatePhase
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
@@ -163,7 +164,9 @@ fun SettingsScreen(
     appLanguage: AppLanguage,
     onSetAppLanguage: (AppLanguage) -> Unit,
     easyTier: EasyTierState,
-    onRoomSave: (EasyTierRoom, Boolean) -> Boolean,
+    onRoomSave: (EasyTierRoom?, Boolean) -> Boolean,
+    onRoomIpv6: (Boolean) -> Unit,
+    onRoomCode: (String) -> Unit,
     onRoomInstall: (Boolean) -> Unit,
     onRoomScan: () -> Unit,
     devicesFlow: StateFlow<List<DeviceItem>>,
@@ -216,10 +219,8 @@ fun SettingsScreen(
         onProbeOwnRelays(true)
         onDispose { onProbeOwnRelays(false) }
     }
-    val easyTierDraft = remember { EasyTierDraftState(easyTier.room) }
-    LaunchedEffect(easyTier.installed, easyTier.room) {
-        easyTierDraft.syncFromRoom(easyTier.room)
-    }
+    val easyTierDraft = remember { EasyTierDraftState(RcNative.rooms.publicPeers()) }
+    LaunchedEffect(easyTier.installed, easyTier.room) { easyTierDraft.syncFromRoom(easyTier.room) }
     val screenWidthDp = LocalConfiguration.current.screenWidthDp.dp
     val isWide = screenWidthDp >= 600.dp
     val isCompact = screenWidthDp < 360.dp
@@ -376,6 +377,8 @@ fun SettingsScreen(
                             state = easyTier,
                             draft = easyTierDraft,
                             onSave = onRoomSave,
+                            onIpv6 = onRoomIpv6,
+                            onCode = onRoomCode,
                             onInstall = onRoomInstall,
                             onScan = onRoomScan,
                         )
@@ -1524,44 +1527,41 @@ private fun levelColor(level: NetworkCheckLevel, c: RcColorPalette, neutral: Col
         NetworkCheckLevel.Error -> c.redText
     }
 
-private fun defaultEasyTierPublicPeers(room: EasyTierRoom?): Set<String> {
-    val saved = room?.peers
-    return if (saved == null) {
-        EASYTIER_PUBLIC_PEERS.map { it.url }.toSet()
-    } else {
-        EASYTIER_PUBLIC_PEERS.map { it.url }.filter { it in saved }.toSet()
-    }
-}
+internal fun easyTierPeerTokens(raw: String): List<String> =
+    raw.split(Regex("[\\s,，;；]+")).filter(String::isNotEmpty)
 
-private fun defaultEasyTierCustomPeers(room: EasyTierRoom?): String {
-    val presetUrls = EASYTIER_PUBLIC_PEERS.map { it.url }.toSet()
-    return room?.peers.orEmpty().filterNot { it in presetUrls }.joinToString("\n")
-}
-
-private class EasyTierDraftState(initialRoom: EasyTierRoom?) {
+internal class EasyTierDraftState(val presets: List<EasyTierPublicPeer>) {
+    private val presetUrls = presets.map { it.url }.toSet()
     var expanded by mutableStateOf(false)
-    var name by mutableStateOf(initialRoom?.name.orEmpty())
-    var secret by mutableStateOf(initialRoom?.password.orEmpty())
-    var selectedPublic by mutableStateOf(defaultEasyTierPublicPeers(initialRoom))
-    var customPeers by mutableStateOf(defaultEasyTierCustomPeers(initialRoom))
+    var name by mutableStateOf("")
+    var secret by mutableStateOf("")
+    var secureMode by mutableStateOf(false)
+    var selectedPublic by mutableStateOf(presetUrls)
+    var customPeers by mutableStateOf("")
     var formError by mutableStateOf<String?>(null)
     var customPeerError by mutableStateOf<String?>(null)
 
     fun syncFromRoom(room: EasyTierRoom?) {
         name = room?.name.orEmpty()
         secret = room?.password.orEmpty()
-        selectedPublic = defaultEasyTierPublicPeers(room)
-        customPeers = defaultEasyTierCustomPeers(room)
+        secureMode = room?.secureMode ?: false
+        val lines = room?.peers?.map { it.line }
+        selectedPublic = if (lines == null) presetUrls else presetUrls.intersect(lines.toSet())
+        customPeers = lines.orEmpty().filterNot { it in presetUrls }.joinToString("\n")
         formError = null
         customPeerError = null
     }
+
+    fun peerLines() = selectedPublic.toList() + easyTierPeerTokens(customPeers)
 }
 
 @Composable
 private fun EasyTierPluginItem(
     state: EasyTierState,
     draft: EasyTierDraftState,
-    onSave: (EasyTierRoom, Boolean) -> Boolean,
+    onSave: (EasyTierRoom?, Boolean) -> Boolean,
+    onIpv6: (Boolean) -> Unit,
+    onCode: (String) -> Unit,
     onInstall: (Boolean) -> Unit,
     onScan: () -> Unit,
 ) {
@@ -1570,6 +1570,8 @@ private fun EasyTierPluginItem(
     val ctx = LocalContext.current
     val focus = LocalFocusManager.current
 
+    val clipboard = LocalClipboardManager.current
+    var shareCode by remember { mutableStateOf<String?>(null) }
     var advancedSheetOpen by remember { mutableStateOf(false) }
     var showPassword by remember(state.installed) { mutableStateOf(false) }
     var wasInstalling by remember { mutableStateOf(false) }
@@ -1615,17 +1617,33 @@ private fun EasyTierPluginItem(
         }
     }
 
-    fun invalidPeerMessage(peer: String): String =
-        if (en) "Invalid peer address: $peer" else "无效节点地址：$peer"
+    fun inputMessage(error: RoomInputError) = when (error.field) {
+        "name", "secret" -> if (en) "Enter a room name and password." else "请填写房间名和密码。"
+        "peers" -> if (en) "Select or enter at least one peer." else "请至少选择或填写一个节点。"
+        "peers.public_key" -> if (en) "Invalid or conflicting peer public key." else "节点公钥无效或同一地址的公钥冲突。"
+        "code" -> if (en) "The share code exceeds 512 characters. You can still save the full room locally."
+            else "分享码超过 512 个字符，完整房间仍可保存在本机。"
+        else -> if (en) "Invalid peer address." else "节点地址无效。"
+    }
 
-    fun buildRoom(): EasyTierRoom {
-        val pub = EASYTIER_PUBLIC_PEERS.map { it.url }.filter { it in draft.selectedPublic }
-        val custom = parseCustomEasyTierPeers(draft.customPeers)
-        return EasyTierRoom(
-            name = draft.name.trim(),
-            password = draft.secret,
-            peers = (pub + custom).distinct(),
-        )
+    fun withDraft(action: (EasyTierRoom) -> Unit) {
+        try {
+            val peers = RcNative.rooms.parsePeers(draft.peerLines())
+            draft.formError = null
+            draft.customPeerError = null
+            action(EasyTierRoom(draft.name, draft.secret, peers, draft.secureMode))
+        } catch (e: RoomInputError) {
+            draft.expanded = true
+            draft.formError = inputMessage(e)
+            if (e.field.startsWith("peers")) draft.customPeerError = draft.formError
+        }
+    }
+
+    fun saveDraft() = withDraft { room ->
+        if (!onSave(RcNative.rooms.normalize(room), true)) {
+            draft.expanded = true
+            draft.formError = if (en) "Could not save the room." else "无法保存房间。"
+        }
     }
 
     val isInstalling = state.op == EasyTierOp.Installing
@@ -1677,52 +1695,10 @@ private fun EasyTierPluginItem(
                     darkOverlay = false,
                     onCheckedChange = { enable ->
                         if (state.busy) return@RcSwitch
-                        if (enable) {
-                            val badPeer = firstInvalidEasyTierPeer(parseCustomEasyTierPeers(draft.customPeers))
-                            val room = buildRoom()
-                            when {
-                                room.name.isEmpty() || room.password.isEmpty() -> {
-                                    draft.expanded = true
-                                    draft.formError = if (en) {
-                                        "Enter room name and password, then tap Save & Apply."
-                                    } else {
-                                        "请先填写房间名和密码，再点击保存并应用"
-                                    }
-                                }
-                                badPeer != null -> {
-                                    draft.expanded = true
-                                    val msg = invalidPeerMessage(badPeer)
-                                    draft.formError = msg
-                                    draft.customPeerError = msg
-                                }
-                                room.peers.isEmpty() -> {
-                                    draft.expanded = true
-                                    draft.customPeerError = null
-                                    draft.formError = if (en) {
-                                        "Select at least one public peer or enter a custom peer."
-                                    } else {
-                                        "请至少选择一个公共节点或填写自定义节点"
-                                    }
-                                }
-                                else -> {
-                                    val ok = onSave(room, true)
-                                    if (ok) {
-                                        draft.formError = null
-                                        draft.customPeerError = null
-                                    } else {
-                                        draft.expanded = true
-                                        draft.formError = if (en) {
-                                            "Could not save or apply the room settings."
-                                        } else {
-                                            "无法保存或应用房间设置"
-                                        }
-                                    }
-                                }
-                            }
-                        } else {
-                            val ok = onSave(buildRoom(), false)
-                            if (!ok) draft.expanded = true
-                            draft.formError = if (ok) null else if (en) "Could not turn off EasyTier." else "无法停用 EasyTier。"
+                        if (enable) saveDraft()
+                        else if (!onSave(null, false)) {
+                            draft.expanded = true
+                            draft.formError = if (en) "Could not turn off EasyTier." else "无法停用 EasyTier。"
                         }
                     },
                 )
@@ -1747,6 +1723,27 @@ private fun EasyTierPluginItem(
             passwordVisible = showPassword,
             onTogglePassword = { showPassword = !showPassword },
         )
+        HairlineDivider(modifier = Modifier.padding(start = 16.dp))
+        SettingsRow(
+            title = if (en) "Secure mode" else "安全模式",
+            subtitle = if (en) "Noise XX handshake; must match across the room" else "启用 Noise XX 握手，同房间各端须一致",
+        ) {
+            RcSwitch(draft.secureMode, { if (!state.busy) draft.secureMode = it }, darkOverlay = false)
+        }
+        HairlineDivider(modifier = Modifier.padding(start = 16.dp))
+        SettingsRow(
+            title = if (en) "Allow direct IPv6" else "允许 IPv6 直连",
+            subtitle = if (en) "Applies to this device only" else "关闭时仅走 IPv4，仅对本机生效",
+        ) {
+            RcSwitch(state.ipv6, { if (!state.busy) onIpv6(it) }, darkOverlay = false)
+        }
+        HairlineDivider(modifier = Modifier.padding(start = 16.dp))
+        SettingsRow(title = if (en) "Room code" else "房间码") {
+            LiquidRowPillButton(text = if (en) "Paste" else "粘贴", enabled = !state.busy,
+                onClick = { onCode(clipboard.getText()?.text.orEmpty().trim()) })
+            LiquidRowPillButton(text = if (en) "Show code" else "显示分享码", enabled = !state.busy,
+                onClick = { withDraft { shareCode = RcNative.rooms.encode(it) } })
+        }
 
         if (draft.formError != null) {
             Text(
@@ -1762,7 +1759,7 @@ private fun EasyTierPluginItem(
 
         HairlineDivider(modifier = Modifier.padding(start = 16.dp))
 
-        val totalPeers = buildRoom().peers.size
+        val totalPeers = draft.peerLines().distinct().size
 
         Row(
             modifier = Modifier
@@ -1853,45 +1850,88 @@ private fun EasyTierPluginItem(
                     enabled = !state.busy,
                     onClick = {
                         focus.clearFocus()
-                        val badPeer = firstInvalidEasyTierPeer(parseCustomEasyTierPeers(draft.customPeers))
-                        val room = buildRoom()
-                        when {
-                            room.name.isEmpty() || room.password.isEmpty() -> {
-                                draft.formError = if (en) {
-                                    "Enter room name and password."
-                                } else {
-                                    "请填写房间名和密码"
-                                }
-                            }
-                            badPeer != null -> {
-                                val msg = invalidPeerMessage(badPeer)
-                                draft.formError = msg
-                                draft.customPeerError = msg
-                            }
-                            room.peers.isEmpty() -> {
-                                draft.customPeerError = null
-                                draft.formError = if (en) {
-                                    "Select at least one public peer or enter a custom peer."
-                                } else {
-                                    "请至少选择一个公共节点或填写自定义节点"
-                                }
-                            }
-                            else -> {
-                                val ok = onSave(room, true)
-                                if (ok) {
-                                    draft.formError = null
-                                    draft.customPeerError = null
-                                } else {
-                                    draft.formError = if (en) {
-                                        "Failed to save room settings."
-                                    } else {
-                                        "保存房间设置失败"
-                                    }
-                                }
-                            }
-                        }
+                        saveDraft()
                     },
                 )
+            }
+        }
+    }
+
+    shareCode?.let { code ->
+        var copied by remember(code) { mutableStateOf(false) }
+        val shape = RoundedCornerShape(24.dp)
+        val cardBg = c.popBg.copy(alpha = 1f)
+        val cardBorder = if (c.isDark) c.popBorder else c.separator
+        Dialog(
+            onDismissRequest = { shareCode = null },
+            properties = DialogProperties(usePlatformDefaultWidth = false),
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 24.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Column(
+                    modifier = Modifier
+                        .widthIn(max = 420.dp)
+                        .fillMaxWidth()
+                        .shadow(elevation = 16.dp, shape = shape)
+                        .clip(shape)
+                        .background(cardBg)
+                        .border(1.dp, cardBorder, shape)
+                        .padding(20.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Text(
+                        text = if (en) "Room share code" else "房间分享码",
+                        color = c.label,
+                        style = settingsTextStyle(fontSize = 17.sp, fontWeight = FontWeight.SemiBold),
+                    )
+                    Text(
+                        text = if (en) "Contains the room password. Share only with people you trust." else "含房间密码，请仅向受信任的人分享。",
+                        color = c.label2,
+                        style = settingsTextStyle(fontSize = 12.5.sp, lineHeight = 18.sp),
+                    )
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(c.bgField)
+                            .padding(12.dp),
+                    ) {
+                        SelectionContainer {
+                            Text(
+                                text = code,
+                                color = c.label,
+                                style = settingsTextStyle(
+                                    fontSize = 12.5.sp,
+                                    lineHeight = 18.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                ),
+                            )
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        LiquidRowPillButton(
+                            text = if (copied) MobileUiStrings.commonCopied(!en) else (if (en) "Copy" else "复制"),
+                            onClick = {
+                                val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                cm?.setPrimaryClip(ClipData.newPlainText("easytier_room_code", code))
+                                copied = true
+                            },
+                        )
+                        LiquidRowPillButton(
+                            text = MobileUiStrings.commonClose(!en),
+                            style = PillButtonStyle.Primary,
+                            onClick = { shareCode = null },
+                        )
+                    }
+                }
             }
         }
     }
@@ -1899,6 +1939,7 @@ private fun EasyTierPluginItem(
     if (advancedSheetOpen) {
         EasyTierAdvancedNodesSheet(
             en = en,
+            presets = draft.presets,
             selectedPublic = draft.selectedPublic,
             customPeers = draft.customPeers,
             customPeerError = draft.customPeerError,
@@ -1912,7 +1953,7 @@ private fun EasyTierPluginItem(
                 draft.customPeerError = null
             },
             onReset = {
-                draft.selectedPublic = EASYTIER_PUBLIC_PEERS.map { it.url }.toSet()
+                draft.selectedPublic = draft.presets.map { it.url }.toSet()
                 draft.customPeers = ""
                 draft.formError = null
                 draft.customPeerError = null
@@ -1923,15 +1964,13 @@ private fun EasyTierPluginItem(
                 }
             },
             onDone = {
-                val badPeer = firstInvalidEasyTierPeer(parseCustomEasyTierPeers(draft.customPeers))
-                if (badPeer != null) {
-                    val msg = invalidPeerMessage(badPeer)
-                    draft.customPeerError = msg
-                    draft.formError = msg
-                    false
-                } else {
+                try {
+                    RcNative.rooms.parsePeers(draft.peerLines())
                     draft.customPeerError = null
                     true
+                } catch (e: RoomInputError) {
+                    draft.customPeerError = inputMessage(e)
+                    false
                 }
             },
             onDismiss = { advancedSheetOpen = false },
@@ -1943,6 +1982,7 @@ private fun EasyTierPluginItem(
 @Composable
 private fun EasyTierAdvancedNodesSheet(
     en: Boolean,
+    presets: List<EasyTierPublicPeer>,
     selectedPublic: Set<String>,
     customPeers: String,
     customPeerError: String?,
@@ -2045,7 +2085,7 @@ private fun EasyTierAdvancedNodesSheet(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    EASYTIER_PUBLIC_PEERS.forEach { preset ->
+                    presets.forEach { preset ->
                         val on = preset.url in selectedPublic
                         val bg = if (on) c.accent.copy(alpha = 0.16f) else c.bgField
                         val stroke = if (on) c.accent.copy(alpha = 0.55f) else c.chipBorder
@@ -2075,9 +2115,9 @@ private fun EasyTierAdvancedNodesSheet(
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
                     text = if (en) {
-                        "Custom peers (optional, space/comma/semicolon/newline, tcp/udp/ws/wss/wg/quic)"
+                        "Custom peers: separate addresses with spaces, commas, semicolons or new lines. Append #pubkey=<base64> to pin a key."
                     } else {
-                        "自定义节点（可选，空格/逗号/分号/换行分隔，支持 tcp/udp/ws/wss/wg/quic）"
+                        "自定义节点：空格、逗号、分号或换行分隔。可在地址末尾加 #pubkey=<base64> 指定公钥。"
                     },
                     color = c.label2,
                     style = settingsTextStyle(fontSize = 12.5.sp, fontWeight = FontWeight.Medium),

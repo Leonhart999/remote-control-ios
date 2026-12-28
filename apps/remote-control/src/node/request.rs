@@ -639,12 +639,12 @@ impl Node {
             (lan, super::peer::is_lan_temp(&st, &id))
         };
         #[cfg(feature = "desktop")]
-        let easytier = self.sh.easytier.cached_candidate(id);
+        let easytier = self.sh.easytier.forward(id);
         #[cfg(not(feature = "desktop"))]
-        let easytier = None;
-        let (lan, room) = rc_net::select::live_direct_candidates(lan, easytier, lan_only, is_physical);
+        let easytier: Option<net::Forward> = None;
+        let (lan, room) = rc_net::select::live_direct_candidates(lan, easytier.map(|(a, _)| a), lan_only, is_physical);
         let field = |a: Option<SocketAddr>| a.map(|a| a.to_string()).unwrap_or_default();
-        format!("{}\t{}", field(lan), field(room))
+        format!("{}\t{}", field(lan), room.and(easytier).map(net::forward_field).unwrap_or_default())
     }
 
     /// The last `lines` lines of the service's log, which only admins can
@@ -1260,8 +1260,6 @@ impl Shared {
                 bail!("{}", crate::i18n::tr("远程设置保存失败", "Failed to save remote settings"));
             }
             rc_relay::tls::learn_all(next.relays.iter().flat_map(|g| &g.urls));
-            #[cfg(feature = "desktop")]
-            self.sync_easytier(&next, false);
             st.settings = next;
             #[cfg(win_mac_desktop)]
             crate::power::set_stay_awake(st.settings.stay_awake);

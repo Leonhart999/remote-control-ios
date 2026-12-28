@@ -234,6 +234,7 @@ tasks.withType<Test>().configureEach {
     inputs.files(fileTree("src/test/core"), fileTree("../../../crates/rc-mobile/src/input/gesture"),
         fileTree("../../../crates/rc-mobile/src/input/virtual_kbm"),
         fileTree("../../../crates/rc-mobile/src/input/keyboard"), fileTree("../../../crates/rc-mobile/src/input/gamepad"),
+        file("../../../crates/rc-net/src/easytier_room.rs"),
         file("../../../crates/rc-mobile-ffi/src/input.rs"), file("../../../crates/rc-mobile-ffi/src/editor.rs"), file("../../../crates/rc-mobile-ffi/src/vkbm.rs"))
 }
 

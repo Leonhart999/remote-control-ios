@@ -21,7 +21,7 @@ final class PairingCaptureService: NSObject, AVCaptureMetadataOutputObjectsDeleg
     private var region: CGRect?
     private var observers: [NSObjectProtocol] = []
     private var torchObservation: [NSKeyValueObservation] = []
-    private var gate = PairingScanGate()
+    private var gate = PairingScanGate(qr: RcBridge.shared.pairingQR)
     private var ended = false
     private var resetting = false
 

@@ -1,5 +1,7 @@
 package com.rc.android.state
 
+import com.rc.android.ui.RustInputHost
+import com.rc.android.ui.easyTierPeerTokens
 import java.io.ByteArrayOutputStream
 import java.nio.file.Files
 import java.util.zip.GZIPOutputStream
@@ -100,7 +102,8 @@ class EasyTierPluginInstallerTest {
         )
     }
 
-    @Test fun peerValidationSupportsSixSchemesAndRejectsMalformed() {
+    @Test fun peerValidationSupportsSixSchemesAndRejectsMalformed() = RustInputHost().use { rust ->
+        fun valid(uri: String) = rust.request("test_valid_room_uri", "uri" to uri) == true
         for (ok in listOf(
             "tcp://node.example:11010",
             "udp://node.example:11010",
@@ -112,7 +115,7 @@ class EasyTierPluginInstallerTest {
             "tcp://[::1]:11010",
             "wss://[2001:db8::1]:443/ws",
         )) {
-            assertTrue("expected valid: $ok", isValidEasyTierPeerUrl(ok))
+            assertTrue("expected valid: $ok", valid(ok))
         }
         for (bad in listOf(
             "",
@@ -135,12 +138,13 @@ class EasyTierPluginInstallerTest {
             "tcp://[::1]",
             "tcp://[]:11010",
         )) {
-            assertFalse("expected invalid: $bad", isValidEasyTierPeerUrl(bad))
+            assertFalse("expected invalid: $bad", valid(bad))
         }
     }
 
-    @Test fun parseCustomPeersSplitsNormalizesDeduplicatesAndFindsFirstInvalid() {
-        val parsed = parseCustomEasyTierPeers(
+    @Test fun parseCustomPeersSplitsNormalizesDeduplicatesAndRejectsInvalid() = RustInputHost().use { rust ->
+        fun parse(text: String) = rust.request("test_room_peer_lines", "peers" to easyTierPeerTokens(text))
+        val parsed = parse(
             "  TCP://a.example:11010, udp://b.example:11010，ws://c.example:11011/ws;wss://d.example:443/et；wg://e.example:11011\nquic://f.example:11012\ttcp://a.example:11010  ",
         )
         assertEquals(
@@ -154,8 +158,9 @@ class EasyTierPluginInstallerTest {
             ),
             parsed,
         )
-        assertNull(firstInvalidEasyTierPeer(parsed))
-        val mixed = parseCustomEasyTierPeers("tcp://ok:11010, bad://nope:11010, quic://ok2:11012")
-        assertEquals("bad://nope:11010", firstInvalidEasyTierPeer(mixed))
+        assertNull(parse("tcp://ok:11010, bad://nope:11010, quic://ok2:11012"))
+        val pinned = "tcp://ok:11010#pubkey=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+        assertEquals(listOf(pinned), parse(pinned))
+        assertNull(parse("$pinned tcp://ok:11010"))
     }
 }

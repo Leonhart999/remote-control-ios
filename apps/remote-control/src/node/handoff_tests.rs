@@ -775,6 +775,8 @@ mod easytier {
         let mut opts = test_options();
         opts.key = dir.join("device.key");
         opts.lan = false;
+        #[cfg(win_mac_desktop)]
+        { opts.manage_vdisplays = false; }
         let node = Node::start(opts).await.unwrap();
         // Drive the plugin's watch directly; all Meet traffic is real loopback QUIC.
         node.sh.easytier.stop().await;
@@ -792,6 +794,30 @@ mod easytier {
 
     fn port(node: &Node) -> u16 {
         node.sh.ep().bound_sockets().into_iter().find(SocketAddr::is_ipv4).unwrap().port()
+    }
+
+    #[tokio::test]
+    async fn live_ipc_reclassifies_the_same_forward_and_withdraws_it_without_hiding_member() {
+        let dir = temp_dir("et-v2-ipc");
+        let node = local_node(&dir).await;
+        let peer = id(83);
+        let sink = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = sink.local_addr().unwrap();
+        for (direct, kind) in [(false, "tcp"), (true, "udp"), (true, "tcp"), (false, "tcp")] {
+            node.sh.easytier.set_test_status(&[serde_json::json!({
+                "hostname":format!("rc-{peer}"), "direct":direct,
+                "local_udp_port":addr.port(), "transport":kind
+            })]);
+            assert!(node.sh.easytier.has_peer(peer));
+            let room = if direct { format!("{addr}@{kind}") } else { String::new() };
+            let dial = node.request(&format!("dial\t{peer}"));
+            let slots: Vec<_> = dial.strip_prefix("ok\t").unwrap().split('\t').collect();
+            assert_eq!(slots[0].split(',').any(|a| a == addr.to_string()), direct);
+            assert_eq!(slots[5], room);
+            assert_eq!(node.request(&format!("dial-live-direct\t{peer}")), format!("ok\t\t{room}"));
+        }
+        node.stop().await;
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

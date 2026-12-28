@@ -31,19 +31,21 @@ pub(crate) struct DialPlan {
     pub(crate) via: Vec<RelayUrl>,
     pub(crate) own: Vec<RelayUrl>,
     pub(crate) public: bool,
+    forward: Option<net::Forward>,
 }
 
 impl DialPlan {
     pub(crate) fn from_node(body: &str) -> Result<Self> {
-        let mut fields = body.splitn(5, '\t');
-        let addrs = fields.next().ok_or_else(|| anyhow!("missing addresses"))?.split(',').filter(|s| !s.is_empty())
+        let mut fields = body.split('\t');
+        let addrs: Vec<SocketAddr> = fields.next().ok_or_else(|| anyhow!("missing addresses"))?.split(',').filter(|s| !s.is_empty())
             .map(str::parse).collect::<Result<_, _>>()?;
         let via = fields.next().ok_or_else(|| anyhow!("missing relay routes"))?.split(',').filter(|s| !s.is_empty())
             .map(str::parse).collect::<Result<_, _>>()?;
         let own = fields.next().ok_or_else(|| anyhow!("missing own relays"))?.split(',').filter(|s| !s.is_empty())
             .map(str::parse).collect::<Result<_, _>>()?;
         let public = match fields.next() { Some("1") => true, Some("0") => false, _ => bail!("invalid public relay policy") };
-        Ok(Self { addrs, via, own, public })
+        let forward = fields.nth(1).and_then(parse_forward_field).filter(|(a, _)| addrs.contains(a));
+        Ok(Self { addrs, via, own, public, forward })
     }
 
     pub(crate) fn policy(&self) -> net::Relays {
@@ -83,6 +85,7 @@ pub(super) struct Link {
     relays: net::Relays,
     addrs: Vec<SocketAddr>,
     via: Vec<RelayUrl>,
+    forward: Option<net::Forward>,
     /// Initial `--no-public` flag; node refreshes may never re-enable public relays.
     no_public: bool,
     /// True only when lobby-launched (`--proof-stdin`); manual CLI invocations never
@@ -125,6 +128,7 @@ impl Link {
             secret,
             relays,
             addrs: a.addr.clone(),
+            forward: None,
             via,
             no_public: a.no_public,
             from_lobby,
@@ -169,6 +173,7 @@ impl Link {
     /// none (e.g. during a host restart). Callers replace the endpoint rather
     /// than editing its live relay map.
     fn merge_dial(&mut self, plan: DialPlan) {
+        self.forward = plan.forward;
         let allow_public = plan.public && !self.no_public;
         self.relays.public = allow_public;
 
@@ -265,6 +270,7 @@ impl Link {
         #[cfg(windows)]
         let source = self.source.clone();
         let addrs = self.addrs.clone();
+        let from_lobby = self.from_lobby;
         let via: Vec<RelayUrl> = self.via.iter().filter(|u| net::public_index(u).is_none()).cloned().collect();
         let mut policy = self.relays.clone();
         policy.public = false;
@@ -292,7 +298,7 @@ impl Link {
                 let primary = primary.clone();
                 #[cfg(windows)]
                 let source = source.clone();
-                let addrs = addrs.clone();
+                let mut addrs = addrs.clone();
                 let via = via.clone();
                 let policy = policy.clone();
                 let fallback_proof = fallback_proof.clone();
@@ -314,6 +320,11 @@ impl Link {
                         let ep = net::viewer_endpoint(key, &policy, true, Some(primary)).await?;
                         (ep, fallback_proof)
                     };
+                    if from_lobby {
+                        let forward = live_forward(id).await;
+                        replace_forward(&mut addrs, forward);
+                        net::set_viewer_forward(ep.id(), id, forward);
+                    }
                     let outcome = net::connect_with_fallback(
                         &ep,
                         id,
@@ -349,6 +360,16 @@ impl Link {
 pub(super) const RELAY_TRY: Duration = Duration::from_secs(10);
 
 async fn dial_link(ep: &Endpoint, link: &mut Link, relay_only: bool, limit: Duration) -> (net::DialResult, net::DialFunnel) {
+    // Unix lobby children receive plain socket addresses on the command line.
+    // Recover their forward from the node before their first dial, not after connect.
+    if link.from_lobby && !relay_only {
+        let mut forward = link.forward.take();
+        if forward.is_none() && link.addrs.iter().any(|a| a.ip().is_loopback()) {
+            forward = live_forward(link.id).await;
+        }
+        replace_forward(&mut link.addrs, forward);
+        net::set_viewer_forward(ep.id(), link.id, forward);
+    }
     let (addrs, relays) = link.dial_parts(relay_only);
     let outcome = net::connect_with_fallback(ep, link.id, &addrs, &relays, &[], crate::proto::ALPN, limit, || None).await;
     if outcome.poisoned_addrs {
@@ -358,6 +379,16 @@ async fn dial_link(ep: &Endpoint, link: &mut Link, relay_only: bool, limit: Dura
         link.addrs.clear();
     }
     (outcome.result, outcome.funnel)
+}
+
+fn replace_forward(addrs: &mut Vec<SocketAddr>, forward: Option<net::Forward>) {
+    addrs.retain(|a| !a.ip().to_canonical().is_loopback());
+    if let Some((a, _)) = forward { addrs.push(a); }
+}
+
+async fn live_forward(id: EndpointId) -> Option<net::Forward> {
+    let reply = local_node_reply(format!("dial-live-direct\t{id}")).await?;
+    parse_direct_fields(&reply, net::is_physical_on_link)?.1
 }
 
 /// Named-pipe I/O is blocking; never run it on the control/media reader.
@@ -467,6 +498,7 @@ pub(super) fn run_windows(a: &ViewArgs, launch: Option<LobbyLaunch>) -> Result<(
         && plan.own == early_link.relays.own
         && plan.via == early_link.via
         && plan.public == early_link.relays.public;
+    early_link.forward = plan.forward;
     early_link.source = Some(source.clone());
     let early_relay_only = a.relay_only || (!early_link.own().is_empty() && crate::quality::saved(&id).relay_only);
     let early_limit = if early_relay_only && !a.relay_only && !early_link.testing_relay() {
@@ -950,15 +982,26 @@ pub(super) async fn watch_public_pause(ep: Endpoint, conn: Connection, mut pause
     }
 }
 
-fn parse_live_direct(reply: &str, is_physical: impl FnOnce(SocketAddr) -> bool) -> Option<[Option<SocketAddr>; 2]> {
+fn parse_forward_field(raw: &str) -> Option<net::Forward> {
+    use rc_net::select::EasyTierTransport::*;
+    let (raw, transport) = match raw.split_once('@') {
+        None => (raw, None), Some((a, "udp")) => (a, Some(Udp)), Some((a, "tcp")) => (a, Some(Tcp)), _ => return None,
+    };
+    let a = raw.parse::<SocketAddr>().ok()?;
+    (a.port() != 0 && a.ip() == std::net::Ipv4Addr::LOCALHOST).then_some((a, transport))
+}
+
+fn parse_direct_fields(reply: &str, is_physical: impl FnOnce(SocketAddr) -> bool) -> Option<(Option<SocketAddr>, Option<net::Forward>)> {
     let fields = reply.trim_end_matches(['\r', '\n']).strip_prefix("ok\t")?;
     let (physical, easytier) = fields.split_once('\t')?;
     if easytier.contains('\t') { return None; }
     let addr = |raw: &str| raw.parse::<SocketAddr>().ok().filter(|a| a.port() != 0);
-    Some([
-        addr(physical).filter(|a| is_physical(*a)),
-        addr(easytier).filter(|a| a.ip() == std::net::Ipv4Addr::LOCALHOST),
-    ])
+    Some((addr(physical).filter(|a| is_physical(*a)), parse_forward_field(easytier)))
+}
+
+#[cfg(test)]
+fn parse_live_direct(reply: &str, is_physical: impl FnOnce(SocketAddr) -> bool) -> Option<[Option<SocketAddr>; 2]> {
+    parse_direct_fields(reply, is_physical).map(|(lan, room)| [lan, room.map(|(a, _)| a)])
 }
 
 fn due_direct_probes(
@@ -1002,8 +1045,11 @@ pub(super) async fn watch_lan_upgrade(ep: Endpoint, conn: Connection) {
             return;
         }
         if let Some(reply) = local_node_reply_or_closed(&conn, format!("dial-live-direct\t{id}")).await
-            && let Some(candidates) = parse_live_direct(&reply, net::is_physical_on_link)
+            && let Some((lan, forward)) = parse_direct_fields(&reply, net::is_physical_on_link)
         {
+            net::set_viewer_forward(ep.id(), id, forward);
+            if forward.is_none() { last_probes[1] = None; }
+            let candidates = [lan, forward.map(|(a, _)| a)];
             let paths = conn.paths();
             let open_ips = paths.iter().filter_map(|p| match p.remote_addr() {
                 iroh::TransportAddr::Ip(a) => Some((*a, p.is_selected() && net::is_physical_on_link(*a))),
@@ -1033,6 +1079,29 @@ pub(super) async fn watch_lan_upgrade(ep: Endpoint, conn: Connection) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn easytier_dial_and_live_ipc_agree_on_underlay_and_withdrawal() {
+        use rc_net::select::EasyTierTransport::{Tcp, Udp};
+        let addr: SocketAddr = "127.0.0.1:40001".parse().unwrap();
+        let lan: SocketAddr = "192.168.1.8:47820".parse().unwrap();
+        for transport in [Some(Tcp), Some(Udp), None] {
+            let f = (addr, transport);
+            let field = net::forward_field(f);
+            let mut link = cli_link(&[]);
+            link.merge_dial(DialPlan::from_node(&format!("{lan},{addr}\t\t\t0\tfixture\t{field}")).unwrap());
+            assert_eq!(link.forward, Some(f));
+            assert_eq!(parse_direct_fields(&format!("ok\t{lan}\t{field}"), |_| true), Some((Some(lan), Some(f))));
+            let fallback: SocketAddr = "192.168.1.5:1111".parse().unwrap();
+            assert_eq!(link.addrs, [lan, fallback, addr]);
+            replace_forward(&mut link.addrs, None);
+            assert_eq!(link.addrs, [lan, fallback]);
+        }
+        assert_eq!(parse_direct_fields("ok\t\t", |_| true), Some((None, None)));
+        assert_eq!(parse_forward_field("127.0.0.1:40001@other"), None);
+        assert_eq!(parse_forward_field("192.168.1.8:47820@tcp"), None);
+        assert!(DialPlan::from_node(&format!("{lan}\t\t\t0\tfixture\t{addr}@tcp")).unwrap().forward.is_none());
+    }
 
     #[test]
     fn live_direct_reply_preserves_empty_slots_and_requires_exact_framing() {
@@ -1238,6 +1307,7 @@ mod tests {
             #[cfg(windows)] source: None, #[cfg(windows)] confirmed: false,
             relays: net::Relays { own: vec![], public: false, theirs: vec![r1.clone()], token: Some("proof".into()), keep: false },
             addrs: vec![a_old],
+            forward: None,
             via: vec![r1.clone()],
             no_public: true,
             from_lobby: true,
@@ -1264,6 +1334,7 @@ mod tests {
             #[cfg(windows)] source: None, #[cfg(windows)] confirmed: false,
             relays: net::Relays { own: vec![], public: true, theirs: vec![r1.clone()], token: Some("proof".into()), keep: false },
             addrs: vec![a_old],
+            forward: None,
             via: vec![r1.clone()],
             no_public: false,
             from_lobby: true,

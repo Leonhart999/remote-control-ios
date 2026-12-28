@@ -1,0 +1,508 @@
+//! EasyTier room storage, bootstrap endpoints and the compact rcet1: exchange format.
+use std::{
+    collections::HashMap,
+    fmt,
+    net::{Ipv4Addr, Ipv6Addr},
+};
+
+use base64::{
+    Engine,
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+pub struct PublicPeer {
+    pub id: &'static str,
+    pub uri: &'static str,
+    pub label_zh: &'static str,
+    pub label_en: &'static str,
+}
+
+pub const PUBLIC_PEERS: &[PublicPeer] = &[
+    PublicPeer {
+        id: "zj-telecom",
+        uri: "tcp://ros.scpsl.com.cn:11010",
+        label_zh: "浙江电信",
+        label_en: "ZJ Telecom",
+    },
+    PublicPeer {
+        id: "zhangjiakou",
+        uri: "tcp://boi.de5.net:11010",
+        label_zh: "张家口",
+        label_en: "Zhangjiakou",
+    },
+    PublicPeer {
+        id: "xiamen",
+        uri: "tcp://easytier.weiai.org.cn:11010",
+        label_zh: "厦门唯爱",
+        label_en: "Xiamen",
+    },
+    PublicPeer {
+        id: "haibo",
+        uri: "tcp://225284.xyz:11010",
+        label_zh: "海波",
+        label_en: "Haibo",
+    },
+];
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum RoomError {
+    #[error("invalid EasyTier peer URI")]
+    InvalidPeer,
+    #[error("peer public key must be standard base64 encoding of 32 bytes")]
+    InvalidPublicKey,
+    #[error("same peer URI has conflicting public keys")]
+    ConflictingPublicKey,
+    #[error("pinned peer public keys require secure mode")]
+    PinRequiresSecureMode,
+    #[error("room requires a name, secret and at least one peer")]
+    IncompleteRoom,
+    #[error("invalid rcet1 room code")]
+    InvalidCode,
+    #[error("room code exceeds the 512-character QR limit")]
+    CodeTooLong,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BootstrapPeer {
+    pub uri: String,
+    pub public_key: Option<String>,
+}
+
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RoomSpec {
+    pub name: String,
+    pub secret: String,
+    pub peers: Vec<BootstrapPeer>,
+    pub secure_mode: bool,
+}
+
+fn canonical_uri(uri: &str) -> Result<String, RoomError> {
+    let bad = RoomError::InvalidPeer;
+    if uri.contains(|c: char| {
+        c.is_control() || c.is_whitespace() || matches!(c, '?' | '#' | '@' | '\\')
+    }) {
+        return Err(bad);
+    }
+    let (scheme, rest) = uri.split_once("://").ok_or(RoomError::InvalidPeer)?;
+    let scheme = scheme.to_ascii_lowercase();
+    let default_port = match scheme.as_str() {
+        "tcp" | "udp" | "wg" | "quic" => None,
+        "ws" => Some(80),
+        "wss" => Some(443),
+        _ => return Err(bad),
+    };
+    let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    if default_port.is_none() && !path.is_empty() {
+        return Err(bad);
+    }
+    let (host, port) = if let Some(v6) = authority.strip_prefix('[') {
+        let (ip, tail) = v6.split_once(']').ok_or(RoomError::InvalidPeer)?;
+        let ip: Ipv6Addr = ip.parse().map_err(|_| RoomError::InvalidPeer)?;
+        let port = if tail.is_empty() {
+            None
+        } else {
+            Some(tail.strip_prefix(':').ok_or(RoomError::InvalidPeer)?)
+        };
+        (format!("[{ip}]"), port)
+    } else {
+        let (host, port) = authority
+            .split_once(':')
+            .map_or((authority, None), |(h, p)| (h, Some(p)));
+        let name = host.strip_suffix('.').unwrap_or(host);
+        if name.len() > 253
+            || !name.split('.').all(|l| {
+                !l.is_empty()
+                    && l.len() <= 63
+                    && !l.starts_with('-')
+                    && !l.ends_with('-')
+                    && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            })
+        {
+            return Err(bad);
+        }
+        // Do not pass a malformed or abbreviated IPv4 literal on as a DNS name.
+        if name.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+            && name.parse::<Ipv4Addr>().is_err()
+        {
+            return Err(bad);
+        }
+        (host.to_ascii_lowercase(), port)
+    };
+    let port = match port {
+        Some(raw) if raw.bytes().all(|b| b.is_ascii_digit()) => {
+            raw.parse::<u16>().ok().filter(|p| *p != 0)
+        }
+        Some(_) => None,
+        None => default_port,
+    }
+    .ok_or(RoomError::InvalidPeer)?;
+    let path = if path == "/" { "" } else { path };
+    Ok(format!("{scheme}://{host}:{port}{path}"))
+}
+
+impl BootstrapPeer {
+    fn from_parts(uri: &str, key: Option<&str>) -> Result<Self, RoomError> {
+        let uri = canonical_uri(uri)?;
+        if let Some(k) = key {
+            let mut bytes = [0; 32];
+            if STANDARD.decode_slice(k, &mut bytes) != Ok(32) {
+                return Err(RoomError::InvalidPublicKey);
+            }
+        }
+        Ok(Self {
+            uri,
+            public_key: key.map(str::to_owned),
+        })
+    }
+}
+
+impl fmt::Display for BootstrapPeer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.uri)?;
+        if let Some(key) = &self.public_key {
+            write!(f, "#pubkey={key}")?;
+        }
+        Ok(())
+    }
+}
+
+pub fn parse_peer(peer: &str) -> Result<BootstrapPeer, RoomError> {
+    let (uri, key) = match peer.split_once('#') {
+        None => (peer, None),
+        Some((uri, fragment)) => (
+            uri,
+            Some(
+                fragment
+                    .strip_prefix("pubkey=")
+                    .ok_or(RoomError::InvalidPeer)?,
+            ),
+        ),
+    };
+    BootstrapPeer::from_parts(uri, key)
+}
+
+/// Existing validators expect a lowercase scheme; editor input can use parse_peer to normalize it.
+pub fn is_valid_peer_url(peer: &str) -> bool {
+    !peer
+        .bytes()
+        .take_while(|&c| c != b':')
+        .any(|c| c.is_ascii_uppercase())
+        && parse_peer(peer).is_ok()
+}
+
+fn unique_peers(
+    peers: impl Iterator<Item = Result<BootstrapPeer, RoomError>>,
+) -> Result<Vec<BootstrapPeer>, RoomError> {
+    use std::collections::hash_map::Entry;
+    let mut seen = HashMap::new();
+    let mut out = Vec::new();
+    for peer in peers {
+        let peer = peer?;
+        match seen.entry(peer.uri.clone()) {
+            Entry::Vacant(e) => {
+                e.insert(peer.public_key.clone());
+                out.push(peer);
+            }
+            Entry::Occupied(e) if e.get() == &peer.public_key => {}
+            Entry::Occupied(_) => return Err(RoomError::ConflictingPublicKey),
+        }
+    }
+    Ok(out)
+}
+
+pub fn parse_peers<'a>(
+    peers: impl IntoIterator<Item = &'a str>,
+) -> Result<Vec<BootstrapPeer>, RoomError> {
+    unique_peers(peers.into_iter().map(parse_peer))
+}
+
+impl RoomSpec {
+    fn checked(
+        name: &str,
+        secret: String,
+        peers: Vec<BootstrapPeer>,
+        secure_mode: bool,
+    ) -> Result<Self, RoomError> {
+        let name = name.trim();
+        if name.is_empty() || secret.is_empty() || peers.is_empty() {
+            return Err(RoomError::IncompleteRoom);
+        }
+        if !secure_mode && peers.iter().any(|p| p.public_key.is_some()) {
+            return Err(RoomError::PinRequiresSecureMode);
+        }
+        Ok(Self {
+            name: name.into(),
+            secret,
+            peers,
+            secure_mode,
+        })
+    }
+
+    /// Validate and normalize a stored/edited room without the QR capacity limit.
+    pub fn normalized(&self) -> Result<Self, RoomError> {
+        let peers = unique_peers(
+            self.peers
+                .iter()
+                .map(|p| BootstrapPeer::from_parts(&p.uri, p.public_key.as_deref())),
+        )?;
+        Self::checked(&self.name, self.secret.clone(), peers, self.secure_mode)
+    }
+
+    /// Format a normalized room's endpoints for the plugin, preserving every pin.
+    pub fn peer_urls(&self) -> Vec<String> {
+        self.peers.iter().map(ToString::to_string).collect()
+    }
+}
+
+// Keep the storage schema independent of the QR schema and its capacity.
+#[derive(Serialize, Deserialize)]
+struct Code {
+    n: String,
+    s: String,
+    p: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    sm: bool,
+}
+
+pub fn encode_code(room: &RoomSpec) -> Result<String, RoomError> {
+    let room = room.normalized()?;
+    let wire = Code {
+        p: room.peer_urls(),
+        n: room.name,
+        s: room.secret,
+        sm: room.secure_mode,
+    };
+    let bytes = serde_json::to_vec(&wire).map_err(|_| RoomError::InvalidCode)?;
+    let code = format!("rcet1:{}", URL_SAFE_NO_PAD.encode(bytes));
+    if code.len() > 512 {
+        return Err(RoomError::CodeTooLong);
+    }
+    Ok(code)
+}
+
+pub fn decode_code(code: &str) -> Result<RoomSpec, RoomError> {
+    let body = code.strip_prefix("rcet1:").ok_or(RoomError::InvalidCode)?;
+    let bytes = URL_SAFE_NO_PAD
+        .decode(body)
+        .map_err(|_| RoomError::InvalidCode)?;
+    let wire: Code = serde_json::from_slice(&bytes).map_err(|_| RoomError::InvalidCode)?;
+    RoomSpec::checked(
+        &wire.n,
+        wire.s,
+        parse_peers(wire.p.iter().map(String::as_str))?,
+        wire.sm,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    const PEER: &str = "tcp://node.example:123";
+    fn room() -> RoomSpec {
+        RoomSpec {
+            name: "  lobby  ".into(),
+            secret: " sample ".into(),
+            peers: parse_peers([PEER]).unwrap(),
+            secure_mode: false,
+        }
+    }
+    fn qr(json: serde_json::Value) -> String {
+        format!(
+            "rcet1:{}",
+            URL_SAFE_NO_PAD.encode(serde_json::to_vec(&json).unwrap())
+        )
+    }
+
+    #[test]
+    fn preset_ids_and_uris_are_distinct_and_stable() {
+        assert_eq!(
+            PUBLIC_PEERS.iter().map(|p| p.id).collect::<Vec<_>>(),
+            ["zj-telecom", "zhangjiakou", "xiamen", "haibo"]
+        );
+        let all = parse_peers(PUBLIC_PEERS.iter().map(|p| p.uri)).unwrap();
+        assert_eq!(all.len(), 4);
+        assert!(
+            all.iter()
+                .zip(PUBLIC_PEERS)
+                .all(|(p, builtin)| p.uri == builtin.uri)
+        );
+    }
+
+    #[test]
+    fn schemes_ports_hosts_and_ipv6_are_validated_before_normalization() {
+        for scheme in ["tcp", "udp", "ws", "wss", "wg", "quic"] {
+            let uri = format!("{scheme}://Example.COM:0123");
+            assert_eq!(
+                parse_peer(&uri).unwrap().uri,
+                format!("{scheme}://example.com:123")
+            );
+        }
+        for (input, canonical) in [
+            ("WS://Host/", "ws://host:80"),
+            ("wss://HOST/ws", "wss://host:443/ws"),
+            ("quic://[2001:0db8::1]:2", "quic://[2001:db8::1]:2"),
+            ("ws://[::1]/x", "ws://[::1]:80/x"),
+            ("tcp://127.0.0.1:1", "tcp://127.0.0.1:1"),
+        ] {
+            assert_eq!(parse_peer(input).unwrap().uri, canonical);
+        }
+        for uri in [
+            "tcp://host",
+            "udp://host",
+            "wg://host",
+            "quic://host",
+            "ws://host:0",
+            "ws://host:",
+            "tcp://[2001:db8:::1]:1",
+            "ws://[::1]suffix",
+            "tcp://2001:db8::1:2",
+            "udp://host:10/",
+            "tcp://host:+1",
+            "ws://host:65536",
+            "ws://foo..bar",
+            "ws://.host",
+            "ws://-host",
+            "ws://host-.net",
+            "tcp://underscore_host:1",
+            "tcp://257.0.0.1:1",
+            "ws://host/path?x",
+            "ws://host\\evil",
+            "ws://user@host",
+            "ws://host/a b",
+            "ws://host/#other=x",
+            "ws://host#pubkey=",
+            "http://example.com:80",
+        ] {
+            assert!(parse_peer(uri).is_err(), "{uri}");
+        }
+        assert!(parse_peer(&format!("ws://{}.net", "x".repeat(64))).is_err());
+        assert!(!is_valid_peer_url("TCP://node:1"));
+    }
+
+    #[test]
+    fn pin_uses_canonical_standard_base64_for_exactly_32_bytes() {
+        let key = STANDARD.encode([0xff; 32]);
+        let uri = format!("{PEER}#pubkey={key}");
+        assert_eq!(parse_peer(&uri).unwrap().to_string(), uri);
+        for k in [
+            STANDARD.encode([7; 31]),
+            STANDARD.encode([7; 33]),
+            URL_SAFE_NO_PAD.encode([0xff; 32]),
+            key.trim_end_matches('=').into(),
+            format!("{key}="),
+            key.replace("8=", "9="),
+        ] {
+            assert_eq!(
+                parse_peer(&format!("{PEER}#pubkey={k}")),
+                Err(RoomError::InvalidPublicKey)
+            );
+        }
+    }
+
+    #[test]
+    fn dedup_preserves_order_and_refuses_to_discard_pins() {
+        let k = STANDARD.encode([0xff; 32]);
+        let peer = format!("wss://host#pubkey={k}");
+        let equivalent = format!("wss://HOST:00443/#pubkey={k}");
+        let other = format!("wss://HOST:443#pubkey={}", STANDARD.encode([1; 32]));
+        let all = parse_peers([peer.as_str(), PEER, &equivalent]).unwrap();
+        assert_eq!(all[0].to_string(), format!("wss://host:443#pubkey={k}"));
+        assert_eq!(all[1].uri, PEER);
+        assert_eq!(all.len(), 2);
+        for pair in [
+            [peer.as_str(), other.as_str()],
+            [&peer, "wss://host"],
+            ["wss://host", &peer],
+        ] {
+            assert_eq!(parse_peers(pair), Err(RoomError::ConflictingPublicKey));
+            assert!(matches!(
+                decode_code(&qr(json!({"n":"N", "s":"S", "p":pair}))),
+                Err(RoomError::ConflictingPublicKey)
+            ));
+        }
+    }
+
+    #[test]
+    fn compact_code_preserves_secret_and_pin_and_omits_only_false_sm() {
+        for secure_mode in [false, true] {
+            let mut spec = room();
+            spec.secure_mode = secure_mode;
+            if secure_mode {
+                spec.peers[0].public_key = Some(STANDARD.encode([32; 32]));
+            }
+            let code = encode_code(&spec).unwrap();
+            let raw: serde_json::Value =
+                serde_json::from_slice(&URL_SAFE_NO_PAD.decode(&code[6..]).unwrap()).unwrap();
+            let mut expected = json!({"n":"lobby", "s":" sample ", "p":spec.peer_urls()});
+            if secure_mode {
+                expected["sm"] = true.into();
+            }
+            assert_eq!(raw, expected);
+            let read = decode_code(&code).unwrap();
+            assert_eq!(read.name, "lobby");
+            assert_eq!(read.secret, spec.secret);
+            assert_eq!(read.peers, spec.peers);
+            assert_eq!(read.secure_mode, secure_mode);
+        }
+        let mut pinned_insecure = room();
+        pinned_insecure.peers[0].public_key = Some(STANDARD.encode([32; 32]));
+        assert!(matches!(pinned_insecure.normalized(), Err(RoomError::PinRequiresSecureMode)));
+        assert_eq!(encode_code(&pinned_insecure), Err(RoomError::PinRequiresSecureMode));
+        assert!(matches!(
+            decode_code(&qr(json!({"n":"lobby", "s":"x", "p":pinned_insecure.peer_urls()}))),
+            Err(RoomError::PinRequiresSecureMode)
+        ));
+        let legacy_fixture = "rcet1:eyJuIjoiYSIsInMiOiJiIiwicCI6WyJ0Y3A6Ly94OjEiXX0";
+        assert_eq!(
+            encode_code(&decode_code(legacy_fixture).unwrap()).unwrap(),
+            legacy_fixture
+        );
+        assert!(decode_code(&format!("{legacy_fixture}=")).is_err());
+        assert!(decode_code("rc1:x").is_err());
+        assert!(decode_code(&qr(json!({"n":"   ", "s":"x", "p":[PEER]}))).is_err());
+        let read = decode_code(&qr(json!({"n":" x ", "s":" ", "p":[PEER]}))).unwrap();
+        assert_eq!(read.name, "x");
+        assert_eq!(read.secret, " ");
+    }
+
+    #[test]
+    fn storage_and_decode_are_not_limited_by_qr_capacity() {
+        let blank: RoomSpec =
+            serde_json::from_value(json!({"future_option":1, "peers":[{}]})).unwrap();
+        assert!(!blank.secure_mode);
+        assert_eq!(blank.peers[0], BootstrapPeer::default());
+        let mut spec = room();
+        spec.secure_mode = true;
+        spec.peers[0].public_key = Some(STANDARD.encode([2; 32]));
+        let mut raw = json!({"n":"lobby", "s":"", "p":spec.peer_urls(), "sm":true});
+        // Prefix 6 + 379 bytes encoded to 506 chars = exactly 512.
+        spec.secret = "x".repeat(379 - serde_json::to_vec(&raw).unwrap().len());
+        assert_eq!(encode_code(&spec).unwrap().len(), 512);
+        spec.secret.push('x');
+        assert_eq!(encode_code(&spec), Err(RoomError::CodeTooLong));
+        raw["s"] = spec.secret.clone().into();
+        assert!(qr(raw.clone()).len() > 512);
+        let imported = decode_code(&qr(raw)).unwrap();
+        assert_eq!(imported.secret, spec.secret);
+        assert_eq!(imported.peers, spec.peers);
+        let stored = serde_json::to_value(&spec).unwrap();
+        assert_eq!(
+            stored["peers"][0]["public_key"],
+            spec.peers[0].public_key.as_deref().unwrap()
+        );
+        let restored: RoomSpec = serde_json::from_value(stored).unwrap();
+        let normalized = restored.normalized().unwrap();
+        assert_eq!(normalized.name, "lobby");
+        assert_eq!(normalized.secret, spec.secret);
+        assert_eq!(normalized.peer_urls(), spec.peer_urls());
+        assert!(restored == spec);
+        spec.peers[0].uri.push_str("#pubkey=injected");
+        assert!(matches!(spec.normalized(), Err(RoomError::InvalidPeer)));
+    }
+}

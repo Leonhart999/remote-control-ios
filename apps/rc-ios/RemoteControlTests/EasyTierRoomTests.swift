@@ -1,69 +1,86 @@
 import XCTest
 
 final class EasyTierRoomTests: XCTestCase {
-    func testDecodesCanonicalRustVector() {
-        let code = "rcet1:eyJuIjoiYSIsInMiOiJiIiwicCI6WyJ0Y3A6Ly94OjEiXX0"
-        let room = EasyTierRoomCodec.decode(code)
-        XCTAssertEqual(room, EasyTierRoom(name: "a", secret: "b", peers: ["tcp://x:1"]))
-        XCTAssertEqual(PairingQR.candidate("  \(code)\n"), code)
-    }
+    private let vector = "rcet1:eyJuIjoiYSIsInMiOiJiIiwicCI6WyJ0Y3A6Ly94OjEiXX0"
+    private let room = EasyTierRoom(name: "a", secret: "b", peers: [.init(uri: "tcp://x:1")])
 
-    func testRoundTripEncodeAndDecode() {
-        let room = EasyTierRoom(
-            name: "home-room",
-            secret: "s3cr3t!",
-            peers: ["tcp://ros.scpsl.com.cn:11010", "udp://example.com:11010"]
-        )
-        guard let code = EasyTierRoomCodec.encode(room) else {
-            return XCTFail("Expected valid room code")
+    func testCanonicalExchangeUsesRustForDecodeAndEncode() throws {
+        var ops: [String] = []
+        let rpc = EasyTierRoomRPC { request in
+            let op = request["op"] as? String
+            ops.append(op ?? "")
+            if op == "decode_room" {
+                XCTAssertEqual(request["code"] as? String, self.vector)
+                return ["ok": true, "room": self.room.object]
+            }
+            XCTAssertEqual(op, "encode_room")
+            XCTAssertEqual(request["room"] as? NSDictionary, self.room.object as NSDictionary)
+            return ["ok": true, "code": self.vector]
         }
-        XCTAssertTrue(code.hasPrefix("rcet1:"))
-        XCTAssertFalse(code.contains("="))
-        XCTAssertEqual(EasyTierRoomCodec.decode(code), room)
+        let qr = PairingQR(decodeRoom: rpc.decode)
+        XCTAssertEqual(qr.candidate("  \(vector)\n"), vector)
+        XCTAssertEqual(try rpc.encode(rpc.decode(vector)), vector)
+        XCTAssertEqual(ops, ["decode_room", "decode_room", "encode_room"])
     }
 
-    func testRejectsMalformedRoomCodes() {
-        let valid = "rcet1:eyJuIjoiYSIsInMiOiJiIiwicCI6WyJ0Y3A6Ly94OjEiXX0"
-        let invalid = [
-            "",
-            "rcet1:",
-            valid + "=",
-            valid + "A",
-            "rc1:x",
-            "rcet1:" + String(repeating: "x", count: 507),
-        ]
-        for value in invalid {
-            XCTAssertNil(EasyTierRoomCodec.decode(value), "Should reject: \(value)")
+    func testMalformedRoomCodesDoNotFinishScan() {
+        var seen: [String] = []
+        let qr = PairingQR(decodeRoom: { code in
+            seen.append(code)
+            throw EasyTierRoomRPC.Failure(field: "code")
+        })
+        let malformed = ["rcet1:", vector + "=", vector + "A", "rcet1:" + String(repeating: "x", count: 507)]
+        for code in ["", "rc1:x"] + malformed { XCTAssertNil(qr.candidate(code)) }
+        XCTAssertEqual(seen, malformed)
+    }
+
+    func testCatalogAndPeerLinesPreservePinsAndRustOrdering() throws {
+        let key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+        let lines = ["tcp://x:1#pubkey=\(key)", "tcp://x:1#pubkey=\(key)", "wss://example.com"]
+        let rpc = EasyTierRoomRPC { request in
+            if request["op"] as? String == "public_peers" {
+                return ["ok": true, "peers": [["id": "fixture", "uri": "tcp://x:1", "label_zh": "节点", "label_en": "Node"]]]
+            }
+            XCTAssertEqual(request["op"] as? String, "parse_room_peers")
+            XCTAssertEqual(request["peers"] as? [String], lines)
+            return ["ok": true, "peers": [["uri": "tcp://x:1", "public_key": key],
+                                          ["uri": "wss://example.com:443", "public_key": NSNull()]]]
         }
-        XCTAssertNil(PairingQR.candidate("rcet1:"))
-        XCTAssertNil(PairingQR.candidate(valid + "="))
-        XCTAssertNil(PairingQR.candidate("rcet1:" + String(repeating: "a", count: 507)))
+        let catalog = try XCTUnwrap(rpc.publicPeers().first)
+        XCTAssertEqual([catalog.id, catalog.uri, catalog.labelZh, catalog.labelEn], ["fixture", "tcp://x:1", "节点", "Node"])
+        let peers = try rpc.parsePeers(lines)
+        XCTAssertEqual(peers.map(\.line), [lines[0], "wss://example.com:443"])
+        XCTAssertEqual(peers.first?.publicKey, key)
     }
 
-    func testPeerURLValidation() {
-        XCTAssertTrue(EasyTierRoomCodec.isValidPeerURL("tcp://ros.scpsl.com.cn:11010"))
-        XCTAssertTrue(EasyTierRoomCodec.isValidPeerURL("udp://1.2.3.4:11010"))
-        for bad in [
-            "",
-            "http://example.com:11010",
-            "tcp://example.com",
-            "tcp://example.com:0",
-            "tcp://example.com:70000",
-            "tcp://example.com:11010/path",
-            "tcp://user@example.com:11010",
-            "tcp://example.com:11010 ",
-        ] {
-            XCTAssertFalse(EasyTierRoomCodec.isValidPeerURL(bad), "Should reject peer: \(bad)")
+    func testLongRoomNormalizesAndPersistsWithoutCallingEncode() throws {
+        var draft = room
+        draft.name = "房间"
+        draft.secret = String(repeating: "字", count: 513)
+        draft.secureMode = true
+        var ops: [String] = []
+        let rpc = EasyTierRoomRPC { request in
+            let op = request["op"] as? String
+            ops.append(op ?? "")
+            XCTAssertEqual(request["room"] as? NSDictionary, draft.object as NSDictionary)
+            return op == "normalize_room" ? ["ok": true, "room": draft.object] : ["ok": false, "field": "code"]
         }
+        let stored = try rpc.normalize(draft)
+        XCTAssertEqual(stored, draft)
+        let data = Data(stored.storageJSON.utf8)
+        XCTAssertGreaterThan(data.count, 512)
+        XCTAssertEqual(try JSONDecoder().decode(EasyTierRoom.self, from: data), draft)
+        XCTAssertEqual(ops, ["normalize_room"])
+        XCTAssertThrowsError(try rpc.encode(draft)) { XCTAssertEqual(($0 as? EasyTierRoomRPC.Failure)?.field, "code") }
+        XCTAssertEqual(ops, ["normalize_room", "encode_room"])
     }
 
-    func testNormalizedPeersDeduplicatesAndTrims() {
-        let out = EasyTierRoomCodec.normalizedPeers([
-            "  tcp://a:1  ",
-            "",
-            "tcp://a:1",
-            "udp://b:2",
-        ])
-        XCTAssertEqual(out, ["tcp://a:1", "udp://b:2"])
+    func testRejectedPeerFieldsReachEditorUnchanged() {
+        for field in ["peers.uri", "peers.public_key"] {
+            let rpc = EasyTierRoomRPC { _ in ["ok": false, "field": field] }
+            XCTAssertThrowsError(try rpc.parsePeers(["bad"])) {
+                XCTAssertEqual(($0 as? EasyTierRoomRPC.Failure)?.field, field)
+            }
+        }
     }
 }

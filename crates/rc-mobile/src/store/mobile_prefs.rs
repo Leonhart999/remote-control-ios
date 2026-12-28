@@ -45,6 +45,8 @@ pub struct StreamSettings {
 pub struct MobilePrefs {
     pub touch_mode: TouchMode,
     pub fullscreen_orientation: ScreenOrientation,
+    #[serde(default = "default_true")]
+    pub easytier_ipv6: bool,
     pub native_multi_touch: bool,
     pub clipboard_sync_enabled: bool,
     pub show_stats_hud: bool,
@@ -59,7 +61,7 @@ impl Default for MobilePrefs {
     fn default() -> Self {
         Self {
             touch_mode: TouchMode::Trackpad, fullscreen_orientation: ScreenOrientation::Auto,
-            native_multi_touch: false, clipboard_sync_enabled: true, show_stats_hud: false,
+            easytier_ipv6: true, native_multi_touch: false, clipboard_sync_enabled: true, show_stats_hud: false,
             scroll_speed_pct: Self::DEFAULT_SCROLL_SPEED_PCT,
             trackpad_sensitivity_pct: Self::DEFAULT_TRACKPAD_SENSITIVITY_PCT,
             onboarding: Default::default(), stream_defaults: Default::default(), device_streams: BTreeMap::new(),
@@ -187,6 +189,17 @@ mod tests {
 
     fn temp() -> PathBuf {
         std::env::temp_dir().join(format!("rc-mobile-prefs-{}", SecretKey::generate().public()))
+    }
+
+    #[test]
+    fn easytier_ipv6_defaults_on_for_old_storage_and_round_trips_off() {
+        let mut prefs: MobilePrefs = serde_json::from_value(json!({"touch_mode":"direct"})).unwrap();
+        assert!(prefs.easytier_ipv6);
+        prefs.easytier_ipv6 = false;
+        let dir = temp();
+        Store::load(&dir).unwrap().1.save_mobile_prefs(prefs.clone()).unwrap();
+        assert_eq!(Store::load(&dir).unwrap().1.data.mobile_prefs, Some(prefs));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

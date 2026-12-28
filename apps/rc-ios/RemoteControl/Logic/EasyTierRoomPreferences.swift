@@ -16,21 +16,20 @@ struct EasyTierRoomPreferences {
         nonmutating set { defaults.set(newValue, forKey: Self.enabledKey) }
     }
 
-    func load() throws -> EasyTierRoom? {
+    func load(decode: (String) throws -> EasyTierRoom) throws -> EasyTierRoom? {
         if let code = try readItem() {
-            guard let room = EasyTierRoomCodec.decode(code) else { throw StorageError.invalidItem }
+            let room = try decode(code)
             defaults.removeObject(forKey: Self.legacyKey)
             return room
         }
         guard let legacy = defaults.string(forKey: Self.legacyKey) else { return nil }
-        guard let room = EasyTierRoomCodec.decode(legacy) else { throw StorageError.invalidItem }
-        try save(legacy.trimmingCharacters(in: .whitespacesAndNewlines))
+        let room = try decode(legacy.trimmingCharacters(in: .whitespacesAndNewlines))
+        try save(room)
         return room
     }
 
-    /// The caller supplies a code produced or validated by EasyTierRoomCodec.
-    func save(_ code: String) throws {
-        try writeItem(code)
+    func save(_ room: EasyTierRoom) throws {
+        try writeItem(room.storageJSON)
         defaults.removeObject(forKey: Self.legacyKey)
     }
 

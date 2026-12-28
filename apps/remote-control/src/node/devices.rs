@@ -455,8 +455,6 @@ impl Node {
                 st.settings.primary = false;
             }
         }
-        #[cfg(feature = "desktop")]
-        self.sh.sync_easytier(&st.settings, false);
         self.sh.settings_changed(&mut st, before);
         Ok(String::new())
     }
@@ -510,8 +508,6 @@ impl Node {
             let at = at.unwrap_or(st.settings.relays.len()).min(st.settings.relays.len());
             st.settings.relays.insert(at, group);
         }
-        #[cfg(feature = "desktop")]
-        self.sh.sync_easytier(&st.settings, false);
         self.sh.settings_changed(&mut st, before);
     }
 
@@ -657,14 +653,18 @@ impl Node {
         let name=self.sh.shown_name(&st,&id);
         drop(st);
         #[cfg(feature = "desktop")]
-        if !lan_only && let Some(a)=self.sh.easytier.viewer_candidate(id) { addrs.push(a); }
+        let forward = (!lan_only).then(|| self.sh.easytier.viewer_forward(id)).flatten();
+        #[cfg(not(feature = "desktop"))]
+        let forward: Option<net::Forward> = None;
+        if let Some((a, _)) = forward { addrs.push(a); }
         format!(
-            "{}\t{}\t{}\t{}\t{}",
+            "{}\t{}\t{}\t{}\t{}\t{}",
             list(addrs.iter().map(|a| a.to_string()).collect()),
             list(relays.iter().map(|r| r.to_string()).collect()),
             list(own_relays),
             public as u8,
             name,
+            forward.map(net::forward_field).unwrap_or_default(),
         )
     }
 
@@ -710,8 +710,6 @@ impl Node {
         #[cfg(win_mac_desktop)]
         let before_boot = st.settings.boot_online;
         f(&mut st.settings);
-        #[cfg(feature = "desktop")]
-        self.sh.sync_easytier(&st.settings, false);
         #[cfg(win_mac_desktop)]
         crate::power::set_stay_awake(st.settings.stay_awake);
         crate::i18n::set_pref(st.settings.language);

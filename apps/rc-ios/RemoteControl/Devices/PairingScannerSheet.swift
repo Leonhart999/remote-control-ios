@@ -177,7 +177,7 @@ struct PairingScannerSheet: View {
         for feature in features {
             guard let qr = feature as? CIQRCodeFeature,
                   let raw = qr.messageString else { continue }
-            if let code = PairingQR.candidate(raw) {
+            if let code = RcBridge.shared.pairingQR.candidate(raw) {
                 return .code(code)
             }
             if !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {

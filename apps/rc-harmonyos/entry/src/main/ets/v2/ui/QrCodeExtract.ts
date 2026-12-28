@@ -1,8 +1,7 @@
 const RC_CODE_REGEX: RegExp = /^rcr?1[1-9A-HJ-NP-Za-km-z]{16,}$/;
-const ROOM_CODE_REGEX: RegExp = /^rcet1:[A-Za-z0-9_-]+$/;
-const ROOM_CODE_MAX_LEN: number = 512;
 
-export function extractValidRcCode(raw: string | null | undefined): string | null {
+
+export function extractValidRcCode(raw: string | null | undefined, validRoom: (code: string) => boolean): string | null {
   if (raw === null || raw === undefined) {
     return null;
   }
@@ -11,7 +10,7 @@ export function extractValidRcCode(raw: string | null | undefined): string | nul
     return null;
   }
   if (trimmed.startsWith('rcet1:')) {
-    return trimmed.length <= ROOM_CODE_MAX_LEN && ROOM_CODE_REGEX.test(trimmed) ? trimmed : null;
+    return validRoom(trimmed) ? trimmed : null;
   }
   if (RC_CODE_REGEX.test(trimmed)) {
     return trimmed;

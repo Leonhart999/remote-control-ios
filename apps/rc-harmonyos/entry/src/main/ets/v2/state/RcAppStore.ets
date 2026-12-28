@@ -81,7 +81,7 @@ import type {
   SharedTransferItems,
 } from '../ui/FileActions';
 import { appPrefsStore, getPrefsStoreSync, mobileRpc, RpcObject } from './AppPrefs';
-import { restoreRoomCode } from './EasyTierPrefs';
+import { restoreRoom, RoomRpc } from './EasyTierPrefs';
 import { openRoomCode, sealRoomCode } from './EasyTierVault';
 import type { AppPrefsSnapshot } from './PrefsModel';
 import { ClipboardPayload } from './ClipboardSyncLogic';
@@ -130,22 +130,7 @@ const MAX_APP_ICONS: number = 128;
 const MAX_WINDOW_THUMBS: number = 64;
 const MAX_DEVICE_NAME_LEN: number = 32;
 const MAX_REMOTE_DEVICE_NAME_LEN: number = 64;
-const EASYTIER_CODE_PREFIX: string = 'rcet1:';
-const EASYTIER_CODE_MAX_LEN: number = 512;
-const EASYTIER_PORT_RE: RegExp = /^\d+$/;
-
-export interface EasyTierPublicPeer {
-  readonly labelZh: string;
-  readonly labelEn: string;
-  readonly url: string;
-}
-
-export const EASYTIER_PUBLIC_PEERS: ReadonlyArray<EasyTierPublicPeer> = [
-  { labelZh: '浙江电信', labelEn: 'ZJ Telecom', url: 'tcp://ros.scpsl.com.cn:11010' },
-  { labelZh: '张家口', labelEn: 'Zhangjiakou', url: 'tcp://boi.de5.net:11010' },
-  { labelZh: '厦门唯爱', labelEn: 'Xiamen', url: 'tcp://easytier.weiai.org.cn:11010' },
-  { labelZh: '海波', labelEn: 'Haibo', url: 'tcp://225284.xyz:11010' },
-];
+export const easyTierRooms = new RoomRpc(mobileRpc);
 
 const RC_DOMAIN_DEVICES: number = 1;
 const RC_DOMAIN_SESSION: number = 2;
@@ -518,162 +503,13 @@ function dispatchControlResp(command: Record<string, string | number | boolean>)
   return parseJsonObject(RcNative.dispatchJson(JSON.stringify(command)));
 }
 
-interface EasyTierWirePayload {
-  n: string;
-  s: string;
-  p: string[];
-}
 
-const etBase64Helper: util.Base64Helper = new util.Base64Helper();
-const etTextEncoder: util.TextEncoder = new util.TextEncoder();
-const etTextDecoder: util.TextDecoder = util.TextDecoder.create('utf-8', { ignoreBOM: true });
-
-function normalizeEasyTierPeers(peers: ReadonlyArray<string>): string[] {
-  const seen: Set<string> = new Set<string>();
-  const out: string[] = [];
-  for (let i = 0; i < peers.length; i++) {
-    const trimmed: string = peers[i].trim();
-    if (trimmed.length > 0 && !seen.has(trimmed)) {
-      seen.add(trimmed);
-      out.push(trimmed);
-    }
-  }
-  return out;
-}
 
 function newTransferIdHex(): string {
   return util.generateRandomUUID(false).replace(/-/g, '').toLowerCase();
 }
 
-function isValidEasyTierPeer(peer: string): boolean {
-  if (/\s/.test(peer)) {
-    return false;
-  }
-  const sepIdx: number = peer.indexOf('://');
-  if (sepIdx <= 0) {
-    return false;
-  }
-  const scheme: string = peer.slice(0, sepIdx);
-  let allowPath: boolean = false;
-  if (scheme === 'tcp' || scheme === 'udp' || scheme === 'wg' || scheme === 'quic') {
-    allowPath = false;
-  } else if (scheme === 'ws' || scheme === 'wss') {
-    allowPath = true;
-  } else {
-    return false;
-  }
-  const rest: string = peer.slice(sepIdx + 3);
-  if (rest.length === 0 || /[?#@]/.test(rest)) {
-    return false;
-  }
-  const slashIdx: number = rest.indexOf('/');
-  let authority: string;
-  if (slashIdx >= 0) {
-    if (!allowPath) {
-      return false;
-    }
-    authority = rest.slice(0, slashIdx);
-  } else {
-    authority = rest;
-  }
-  const colonIdx: number = authority.lastIndexOf(':');
-  if (colonIdx <= 0 || colonIdx === authority.length - 1) {
-    return false;
-  }
-  const host: string = authority.slice(0, colonIdx);
-  const portStr: string = authority.slice(colonIdx + 1);
-  if (!EASYTIER_PORT_RE.test(portStr)) {
-    return false;
-  }
-  const port: number = Number(portStr);
-  if (port < 1 || port > 65535) {
-    return false;
-  }
-  if (host.startsWith('[')) {
-    if (!host.endsWith(']')) {
-      return false;
-    }
-    const inner: string = host.slice(1, host.length - 1);
-    return inner.length > 0 && inner.indexOf(':') >= 0 && /^[0-9a-fA-F:.]+$/.test(inner);
-  }
-  return !/[:\[\]]/.test(host);
-}
 
-function areValidEasyTierPeers(peers: ReadonlyArray<string>): boolean {
-  if (peers.length === 0) {
-    return false;
-  }
-  for (let i = 0; i < peers.length; i++) {
-    if (!isValidEasyTierPeer(peers[i])) {
-      return false;
-    }
-  }
-  return true;
-}
-
-export function encodeEasyTierRoom(room: EasyTierRoom): string {
-  const payload: EasyTierWirePayload = {
-    n: room.name.trim(),
-    s: room.password,
-    p: normalizeEasyTierPeers(room.peers),
-  };
-  const json: string = JSON.stringify(payload);
-  const bytes: Uint8Array = etTextEncoder.encodeInto(json);
-  const stdB64: string = etBase64Helper.encodeToStringSync(bytes);
-  const urlB64: string = stdB64.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
-  return `${EASYTIER_CODE_PREFIX}${urlB64}`;
-}
-
-export function parseEasyTierCode(code: string): EasyTierRoom | null {
-  const trimmed: string = code.trim();
-  if (trimmed.length > EASYTIER_CODE_MAX_LEN || !trimmed.startsWith(EASYTIER_CODE_PREFIX)) {
-    return null;
-  }
-  const b64url: string = trimmed.slice(EASYTIER_CODE_PREFIX.length);
-  if (b64url.length === 0) {
-    return null;
-  }
-  try {
-    let stdB64: string = b64url.replace(/-/g, '+').replace(/_/g, '/');
-    const rem: number = stdB64.length % 4;
-    if (rem === 2) {
-      stdB64 += '==';
-    } else if (rem === 3) {
-      stdB64 += '=';
-    } else if (rem === 1) {
-      return null;
-    }
-    const bytes: Uint8Array = etBase64Helper.decodeSync(stdB64);
-    const jsonStr: string = etTextDecoder.decodeToString(bytes);
-    const parsed: Record<string, Object> = JSON.parse(jsonStr) as Record<string, Object>;
-    const rawName: Object | undefined = parsed['n'];
-    const rawSecret: Object | undefined = parsed['s'];
-    const rawPeers: Object | undefined = parsed['p'];
-    if (typeof rawName !== 'string' || typeof rawSecret !== 'string' || !Array.isArray(rawPeers)) {
-      return null;
-    }
-    const name: string = (rawName as string).trim();
-    const secret: string = rawSecret as string;
-    if (name.length === 0 || secret.length === 0) {
-      return null;
-    }
-    const peerList: string[] = [];
-    const arr: Object[] = rawPeers as Object[];
-    for (let i = 0; i < arr.length; i++) {
-      if (typeof arr[i] !== 'string') {
-        return null;
-      }
-      peerList.push(arr[i] as string);
-    }
-    const cleanPeers: string[] = normalizeEasyTierPeers(peerList);
-    if (!areValidEasyTierPeers(cleanPeers)) {
-      return null;
-    }
-    return new EasyTierRoom(name, secret, cleanPeers);
-  } catch {
-    return null;
-  }
-}
 
 interface PendingCursorDecode {
   readonly id: number;
@@ -900,6 +736,7 @@ export class RcAppStore {
   @Trace appLanguage: AppLanguage = AppLanguage.System;
   @Trace feedbackPrefs: FeedbackPrefs = new FeedbackPrefs();
   @Trace clipboardSyncEnabled: boolean = true;
+  @Trace easyTierIpv6: boolean = true;
   @Trace pasteFeedback: PasteFeedback | null = null;
   @Trace pasteBusy: boolean = false;
   @Trace networkCheck: NetworkCheckPhase = NETWORK_CHECK_IDLE;
@@ -2283,12 +2120,12 @@ export class RcAppStore {
 
   private async restoreEasyTier(): Promise<boolean> {
     try {
-      const code = await restoreRoomCode(appPrefsStore, sealRoomCode, openRoomCode,
-        (value: string): boolean => parseEasyTierCode(value) !== null);
-      this.savedRoomCode = code;
-      const enabled = code.length > 0 && appPrefsStore.readRoomPrefs().enabled && this.initError === null;
-      const applied = !enabled || this.applyNativeRoom(code);
-      this.easyTier = new EasyTierState({ installed: true, enabled: enabled && applied, room: parseEasyTierCode(code) });
+      const room = await restoreRoom(appPrefsStore, sealRoomCode, openRoomCode,
+        (value: string): EasyTierRoom | null => easyTierRooms.decode(value));
+      this.savedRoomCode = room === null ? '' : JSON.stringify(room);
+      const enabled = room !== null && appPrefsStore.readRoomPrefs().enabled && this.initError === null;
+      const applied = !enabled || this.applyNativeRoom(this.savedRoomCode);
+      this.easyTier = new EasyTierState({ installed: true, enabled: enabled && applied, room });
       if (!applied) {
         return this.easyTierFailure(false);
       }
@@ -2316,22 +2153,19 @@ export class RcAppStore {
     return false;
   }
 
-  setEasyTier(code: string, enabled: boolean): Promise<boolean> {
-    // A single FIFO covers restore, import, save and toggle, including their flushes.
-    this.easyTierWork = this.easyTierWork.then(() => this.applyEasyTier(code.trim(), enabled));
+  setEasyTier(room: EasyTierRoom | null, enabled: boolean): Promise<boolean> {
+    this.easyTierWork = this.easyTierWork.then(() => this.applyEasyTier(room, enabled));
     return this.easyTierWork;
   }
 
-  private async applyEasyTier(code: string, enabled: boolean): Promise<boolean> {
-    const effectiveCode = code || this.savedRoomCode;
-    const room = parseEasyTierCode(effectiveCode);
-    if ((code || enabled) && room === null) {
-      return false;
-    }
+  private async applyEasyTier(input: EasyTierRoom | null, enabled: boolean): Promise<boolean> {
+    const room = input ?? this.easyTier.room;
+    if (enabled && room === null) { return false; }
+    const effectiveCode = room === null ? '' : JSON.stringify(room);
     try {
       let encrypted: string | undefined = undefined;
-      if (code && code !== this.savedRoomCode) {
-        encrypted = await sealRoomCode(code);
+      if (room !== null && effectiveCode !== this.savedRoomCode) {
+        encrypted = await sealRoomCode(effectiveCode);
       }
       await appPrefsStore.writeRoomPrefs(encrypted, enabled, encrypted !== undefined);
     } catch {
@@ -2347,10 +2181,7 @@ export class RcAppStore {
     return true;
   }
 
-  saveEasyTierRoom(name: string, secret: string, peers: string[], enabled: boolean): Promise<boolean> {
-    const room = new EasyTierRoom(name.trim(), secret, peers);
-    return this.setEasyTier(encodeEasyTierRoom(room), enabled);
-  }
+  setEasyTierIpv6(enabled: boolean): void { this.setMobilePref('easytier_ipv6', enabled); }
 
 
 
@@ -2537,6 +2368,7 @@ export class RcAppStore {
     this.nativeMultiTouch = p['native_multi_touch'] === true;
     this.scrollSpeedPct = p['scroll_speed_pct'] as number;
     this.trackpadSensitivityPct = p['trackpad_sensitivity_pct'] as number;
+    this.easyTierIpv6 = p['easytier_ipv6'] as boolean;
     const clipboard = p['clipboard_sync_enabled'] === true;
     if (clipboard !== this.clipboardSyncEnabled) { this.clipboardSync?.enabled(clipboard); }
     this.clipboardSyncEnabled = clipboard;

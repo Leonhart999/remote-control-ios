@@ -1097,20 +1097,16 @@ export class CursorVisualState {
   }
 }
 
-export class EasyTierRoom {
+export interface EasyTierPeer {
+  readonly uri: string;
+  readonly public_key: string | null;
+}
+
+export interface EasyTierRoom {
   readonly name: string;
-  readonly password: string;
-  readonly peers: string[];
-
-  constructor(name: string, password: string, peers: string[]) {
-    this.name = name;
-    this.password = password;
-    this.peers = peers.slice();
-  }
-
-  toString(): string {
-    return 'EasyTierRoom(redacted)';
-  }
+  readonly secret: string;
+  readonly peers: EasyTierPeer[];
+  readonly secure_mode: boolean;
 }
 
 export enum EasyTierOp {

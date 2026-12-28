@@ -184,18 +184,8 @@ final class RcBridge {
         return try? JSONDecoder().decode(PasteResponse.self, from: Data(json.utf8))
     }
 
-    private struct DecodeRoomEnvelope: Decodable {
-        let ok: Bool
-        let room: EasyTierRoom?
-    }
-
-    func decodeRoom(_ code: String) -> EasyTierRoom? {
-        let data = try! JSONSerialization.data(withJSONObject: ["op": "decode_room", "code": code])
-        let json = dispatchJson(String(decoding: data, as: UTF8.self))
-        guard let env = try? JSONDecoder().decode(DecodeRoomEnvelope.self, from: Data(json.utf8)),
-              env.ok else { return nil }
-        return env.room
-    }
+    var rooms: EasyTierRoomRPC { EasyTierRoomRPC(dispatch: dispatchResponse) }
+    var pairingQR: PairingQR { PairingQR(decodeRoom: rooms.decode) }
 
     @discardableResult
     func setEasyTier(_ code: String) -> Bool {

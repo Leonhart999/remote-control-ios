@@ -14,12 +14,11 @@ import {
   ThemeMode,
 } from '../model/Models';
 import {
-  EASYTIER_PUBLIC_PEERS,
-  EasyTierPublicPeer,
-  parseEasyTierCode,
+  easyTierRooms,
   rcAppStore,
   RcAppStore,
 } from '../state/RcAppStore';
+import { EasyTierPublicPeer, peerLine } from '../state/EasyTierPrefs';
 import { windowEnv, WindowEnvStore } from '../state/WindowEnvStore';
 import { ReleaseNotesPayload, ReleaseNotesPrefs, ReleaseNotesStore } from '../update/ReleaseNotesStore';
 import { AutoUnlockCredentialSheet, AutoUnlockExpandedContent } from './AutoUnlockSettingsCard';
@@ -86,13 +85,7 @@ function netCheckLevelColor(level: NetworkCheckLevel, p: RcPalette): string {
   }
 }
 
-function defaultPublicPeerUrls(): string[] {
-  const out: string[] = [];
-  for (let i = 0; i < EASYTIER_PUBLIC_PEERS.length; i++) {
-    out.push(EASYTIER_PUBLIC_PEERS[i].url);
-  }
-  return out;
-}
+
 
 function compareSemver(a: string, b: string): number {
   const stripA: string = a.trim().replace(/^v/i, '').split('+')[0];
@@ -149,89 +142,7 @@ function compareSemver(a: string, b: string): number {
   return 0;
 }
 
-function isValidEasyTierPeerUrl(peer: string): boolean {
-  if (/\s/.test(peer)) {
-    return false;
-  }
-  const sep: number = peer.indexOf('://');
-  if (sep <= 0) {
-    return false;
-  }
-  const scheme: string = peer.substring(0, sep);
-  const rest: string = peer.substring(sep + 3);
-  let allowPath: boolean = false;
-  if (scheme === 'tcp' || scheme === 'udp' || scheme === 'wg' || scheme === 'quic') {
-    allowPath = false;
-  } else if (scheme === 'ws' || scheme === 'wss') {
-    allowPath = true;
-  } else {
-    return false;
-  }
-  if (rest.indexOf('?') >= 0 || rest.indexOf('#') >= 0 || rest.indexOf('@') >= 0) {
-    return false;
-  }
-  const slash: number = rest.indexOf('/');
-  let authority: string;
-  if (allowPath) {
-    authority = slash >= 0 ? rest.substring(0, slash) : rest;
-  } else {
-    if (slash >= 0) {
-      return false;
-    }
-    authority = rest;
-  }
-  const colon: number = authority.lastIndexOf(':');
-  if (colon <= 0) {
-    return false;
-  }
-  const host: string = authority.substring(0, colon);
-  const port: string = authority.substring(colon + 1);
-  if (port.length === 0 || !/^\d+$/.test(port)) {
-    return false;
-  }
-  const portNum: number = Number.parseInt(port, 10);
-  if (!Number.isFinite(portNum) || portNum < 1 || portNum > 65535) {
-    return false;
-  }
-  if (host.startsWith('[')) {
-    if (!host.endsWith(']') || host.length <= 2) {
-      return false;
-    }
-    const inner: string = host.substring(1, host.length - 1);
-    return inner.indexOf('[') < 0 && inner.indexOf(']') < 0;
-  }
-  return host.indexOf(':') < 0 && host.indexOf('[') < 0 && host.indexOf(']') < 0;
-}
 
-function parseCustomEasyTierPeers(raw: string): string[] {
-  const parts: string[] = raw.split(/[\s,，;；]+/);
-  const seen: Set<string> = new Set<string>();
-  const out: string[] = [];
-  for (let i = 0; i < parts.length; i++) {
-    const tok: string = parts[i].trim();
-    if (tok.length === 0) {
-      continue;
-    }
-    const sep: number = tok.indexOf('://');
-    const normalized: string = sep > 0
-      ? tok.substring(0, sep).toLowerCase() + tok.substring(sep)
-      : tok;
-    if (!seen.has(normalized)) {
-      seen.add(normalized);
-      out.push(normalized);
-    }
-  }
-  return out;
-}
-
-function firstInvalidEasyTierPeer(peers: string[]): string | null {
-  for (let i = 0; i < peers.length; i++) {
-    if (!isValidEasyTierPeerUrl(peers[i])) {
-      return peers[i];
-    }
-  }
-  return null;
-}
 
 @ComponentV2
 struct CompactSegmentedControl {
@@ -363,7 +274,10 @@ export struct SettingsScreen {
   @Local private easyTierName: string = '';
   @Local private easyTierPassword: string = '';
   @Local private easyTierShowPassword: boolean = false;
-  @Local private easyTierSelectedPublic: string[] = defaultPublicPeerUrls();
+  @Local private easyTierPresets: EasyTierPublicPeer[] = [];
+  @Local private easyTierSelectedPublic: string[] = [];
+  @Local private easyTierSecure: boolean = false;
+  @Local private easyTierQr: string = '';
   @Local private easyTierCustomPeers: string = '';
   @Local private easyTierFormError: string | null = null;
   @Local private easyTierCustomPeerError: string | null = null;
@@ -398,6 +312,11 @@ export struct SettingsScreen {
 
   aboutToAppear(): void {
     this.store.probeOwnRelays(true);
+    try {
+      this.easyTierPresets = easyTierRooms.publicPeers();
+    } catch {
+      this.store.showToast(this.env.isChinese ? '无法加载公共节点' : 'Could not load public peers.');
+    }
     this.syncEasyTierFormFromRoom(this.store.easyTier.room);
     this.onRegisterBackHandler((): boolean => this.handleBack());
     const win = getActiveWindow();
@@ -431,6 +350,7 @@ export struct SettingsScreen {
   }
 
   private handleBack(): boolean {
+    if (this.easyTierQr) { this.easyTierQr = ''; return true; }
 
     if (this.editingAutoUnlockDevice !== null) {
       this.editingAutoUnlockDevice = null;
@@ -464,60 +384,57 @@ export struct SettingsScreen {
   }
 
   private syncEasyTierFormFromRoom(room: EasyTierRoom | null): void {
-    if (room === null) {
-      this.easyTierName = '';
-      this.easyTierPassword = '';
-      this.easyTierSelectedPublic = defaultPublicPeerUrls();
-      this.easyTierCustomPeers = '';
-      this.easyTierFormError = null;
-      return;
-    }
-    this.easyTierName = room.name;
-    this.easyTierPassword = room.password;
-    const presetSet: Set<string> = new Set<string>(defaultPublicPeerUrls());
-    const savedSet: Set<string> = new Set<string>(room.peers);
-    const selectedPub: string[] = [];
-    for (let i = 0; i < EASYTIER_PUBLIC_PEERS.length; i++) {
-      const url: string = EASYTIER_PUBLIC_PEERS[i].url;
-      if (savedSet.has(url)) {
-        selectedPub.push(url);
-      }
-    }
-    const customList: string[] = [];
-    for (let i = 0; i < room.peers.length; i++) {
-      const peer: string = room.peers[i];
-      if (!presetSet.has(peer)) {
-        customList.push(peer);
-      }
-    }
-    this.easyTierSelectedPublic = selectedPub;
-    this.easyTierCustomPeers = customList.join('\n');
+    const presets = this.easyTierPresets.map((p: EasyTierPublicPeer): string => p.uri);
+    this.easyTierName = room?.name ?? '';
+    this.easyTierPassword = room?.secret ?? '';
+    this.easyTierSecure = room?.secure_mode ?? false;
+    const lines = room === null ? presets : room.peers.map(peerLine);
+    this.easyTierSelectedPublic = lines.filter((line: string): boolean => presets.includes(line));
+    this.easyTierCustomPeers = lines.filter((line: string): boolean => !presets.includes(line)).join('\n');
     this.easyTierFormError = null;
     this.easyTierCustomPeerError = null;
   }
 
-  private invalidPeerMessage(peer: string): string {
-    return !this.env.isChinese ? `Invalid peer address: ${peer}` : `无效节点地址：${peer}`;
+  private collectEasyTierPeers(): string[] {
+    return this.easyTierSelectedPublic.concat(this.easyTierCustomPeers.split(/\s+/).filter((line: string): boolean => line.length > 0));
   }
 
-  private collectEasyTierPeers(): string[] {
-    const out: string[] = [];
-    const seen: Set<string> = new Set<string>();
-    for (let i = 0; i < EASYTIER_PUBLIC_PEERS.length; i++) {
-      const url: string = EASYTIER_PUBLIC_PEERS[i].url;
-      if (this.easyTierSelectedPublic.indexOf(url) >= 0 && !seen.has(url)) {
-        seen.add(url);
-        out.push(url);
-      }
+  private draftRoom(): EasyTierRoom {
+    const room: EasyTierRoom = {
+      name: this.easyTierName, secret: this.easyTierPassword,
+      peers: easyTierRooms.parsePeers(this.collectEasyTierPeers()), secure_mode: this.easyTierSecure,
+    };
+    return easyTierRooms.normalize(room);
+  }
+
+  private roomError(field: string): string {
+    const zh = this.env.isChinese;
+    switch (field) {
+      case 'code': return zh ? '房间配置超过 512 字符，无法生成二维码。仍可完整保存。' : 'Room code exceeds 512 characters. You can still save the full room.';
+      case 'name':
+      case 'secret': return zh ? '请填写房间名和密码' : 'Enter a room name and password.';
+      case 'peers': return zh ? '请至少选择或填写一个节点' : 'Select or enter at least one peer.';
+      case 'peers.uri': return zh ? '节点地址格式不正确' : 'Check the peer address format.';
+      case 'peers.public_key': return zh ? '节点公钥无效，或同一地址的公钥冲突' : 'A peer key is invalid or conflicts with another key for that address.';
+      default: return zh ? '无法应用房间设置' : 'Could not apply room settings.';
     }
-    const custom: string[] = parseCustomEasyTierPeers(this.easyTierCustomPeers);
-    for (let i = 0; i < custom.length; i++) {
-      if (!seen.has(custom[i])) {
-        seen.add(custom[i]);
-        out.push(custom[i]);
-      }
+  }
+
+  private async applyRoomForm(enable: boolean): Promise<void> {
+    if (this.easyTierSaving) { return; }
+    this.easyTierSaving = true;
+    this.easyTierFormError = null;
+    try {
+      const room = enable ? this.draftRoom() : null;
+      const ok = await this.store.setEasyTier(room, enable);
+      if (ok && enable) { this.triggerEasyTierSavedBadge(); }
+      if (!ok) { this.easyTierFormError = this.roomError('rpc'); }
+    } catch (error) {
+      this.easyTierFormError = this.roomError((error as Error).message);
+    } finally {
+      if (this.easyTierFormError !== null) { this.easyTierExpanded = true; }
+      this.easyTierSaving = false;
     }
-    return out;
   }
 
   private togglePublicPeer(url: string): void {
@@ -760,6 +677,30 @@ export struct SettingsScreen {
       }
     } catch {}
     this.store.showToast(Texts.clipboardFsClipboardUnavailable(this.env.isChinese));
+  }
+
+  private async pasteEasyTierRoomCode(): Promise<void> {
+    try {
+      const data = await pasteboard.getSystemPasteboard().getData();
+      const code = data.getPrimaryText()?.trim();
+      if (!code) {
+        this.store.showToast(Texts.clipboardFsClipboardUnavailable(this.env.isChinese));
+        return;
+      }
+      const parsed = easyTierRooms.decode(code);
+      if (parsed === null) {
+        this.easyTierFormError = !this.env.isChinese ? 'Invalid EasyTier room code.' : '无效的 EasyTier 房间码';
+        return;
+      }
+      if (await this.store.setEasyTier(parsed, true)) {
+        this.easyTierFormError = null;
+        this.store.showToast(Texts.commonSavedTick(this.env.isChinese));
+      } else {
+        this.easyTierFormError = !this.env.isChinese ? 'Failed to apply EasyTier room.' : '应用 EasyTier 房间失败';
+      }
+    } catch {
+      this.store.showToast(Texts.clipboardFsClipboardUnavailable(this.env.isChinese));
+    }
   }
 
   @Computed
@@ -1415,71 +1356,7 @@ export struct SettingsScreen {
                 RcSwitch({
                   checked: this.store.easyTier.enabled,
                   darkOverlay: false,
-                  onCheckedChange: async (enable: boolean) => {
-                    if (this.easyTierSaving) {
-                      return;
-                    }
-                    const en: boolean = !this.env.isChinese;
-                    const customPeers: string[] = parseCustomEasyTierPeers(this.easyTierCustomPeers);
-                    const peers: string[] = this.collectEasyTierPeers();
-                    if (!enable) {
-                      this.easyTierSaving = true;
-                      try {
-                        const ok: boolean = await this.store.saveEasyTierRoom(
-                          this.easyTierName,
-                          this.easyTierPassword,
-                          peers,
-                          false,
-                        );
-                        if (!ok) {
-                          this.easyTierExpanded = true;
-                        }
-                        this.easyTierFormError = ok ? null : (en ? 'Could not turn off EasyTier.' : '无法停用 EasyTier。');
-                      } finally {
-                        this.easyTierSaving = false;
-                      }
-                    } else if (this.easyTierName.trim().length === 0 || this.easyTierPassword.length === 0) {
-                      this.easyTierExpanded = true;
-                      this.easyTierFormError = en
-                        ? 'Enter room name and password, then tap Save & Apply.'
-                        : '请先填写房间名和密码，再点击保存并应用';
-                    } else {
-                      const badPeer: string | null = firstInvalidEasyTierPeer(customPeers);
-                      if (badPeer !== null) {
-                        this.easyTierExpanded = true;
-                        const msg: string = this.invalidPeerMessage(badPeer);
-                        this.easyTierFormError = msg;
-                        this.easyTierCustomPeerError = msg;
-                      } else if (peers.length === 0) {
-                        this.easyTierExpanded = true;
-                        this.easyTierCustomPeerError = null;
-                        this.easyTierFormError = en
-                          ? 'Select at least one public peer or enter a custom peer.'
-                          : '请至少选择一个公共节点或填写自定义节点';
-                      } else {
-                        this.easyTierSaving = true;
-                        try {
-                          const ok: boolean = await this.store.saveEasyTierRoom(
-                            this.easyTierName,
-                            this.easyTierPassword,
-                            peers,
-                            true,
-                          );
-                          if (ok) {
-                            this.easyTierFormError = null;
-                            this.easyTierCustomPeerError = null;
-                          } else {
-                            this.easyTierExpanded = true;
-                            this.easyTierFormError = en
-                              ? 'Could not save or apply the room settings.'
-                              : '无法保存或应用房间设置';
-                          }
-                        } finally {
-                          this.easyTierSaving = false;
-                        }
-                      }
-                    }
-                  },
+                  onCheckedChange: (enable: boolean) => { this.applyRoomForm(enable); },
                   onHaptic: () => this.onHaptic(),
                 })
 
@@ -1598,6 +1475,93 @@ export struct SettingsScreen {
 
               HairlineDivider({ insetStart: 16, insetEnd: 0, darkOverlay: false })
 
+              Row({ space: 10 }) {
+                Column({ space: 2 }) {
+                  Text(this.env.isChinese ? '安全模式' : 'Secure mode')
+                    .fontSize(14.5)
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor(this.palette.label)
+                  Text(this.env.isChinese ? '启用 Noise XX 握手，同房间各端须一致' : 'Noise XX handshake; must match across the room')
+                    .fontSize(12)
+                    .fontColor(this.palette.label2)
+                }
+                .alignItems(HorizontalAlign.Start)
+                .layoutWeight(1)
+
+                RcSwitch({
+                  checked: this.easyTierSecure,
+                  darkOverlay: false,
+                  onCheckedChange: (v: boolean) => { this.easyTierSecure = v; },
+                  onHaptic: () => this.onHaptic(),
+                })
+              }
+              .width('100%')
+              .constraintSize({ minHeight: 50 })
+              .padding({ left: 16, right: 16, top: 8, bottom: 8 })
+              .alignItems(VerticalAlign.Center)
+
+              HairlineDivider({ insetStart: 16, insetEnd: 0, darkOverlay: false })
+
+              Row({ space: 10 }) {
+                Column({ space: 2 }) {
+                  Text(this.env.isChinese ? '允许 IPv6 直连' : 'Allow direct IPv6')
+                    .fontSize(14.5)
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor(this.palette.label)
+                  Text(this.env.isChinese ? '关闭时仅走 IPv4，仅对本机生效' : 'Applies to this device only')
+                    .fontSize(12)
+                    .fontColor(this.palette.label2)
+                }
+                .alignItems(HorizontalAlign.Start)
+                .layoutWeight(1)
+
+                RcSwitch({
+                  checked: this.store.easyTierIpv6,
+                  darkOverlay: false,
+                  onCheckedChange: (v: boolean) => { this.store.setEasyTierIpv6(v); },
+                  onHaptic: () => this.onHaptic(),
+                })
+              }
+              .width('100%')
+              .constraintSize({ minHeight: 50 })
+              .padding({ left: 16, right: 16, top: 8, bottom: 8 })
+              .alignItems(VerticalAlign.Center)
+
+              HairlineDivider({ insetStart: 16, insetEnd: 0, darkOverlay: false })
+
+              // Room code actions (Paste / Show QR)
+              Row({ space: 8 }) {
+                Text(this.env.isChinese ? '房间码' : 'Room code')
+                  .fontSize(14.5)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(this.palette.label)
+                  .layoutWeight(1)
+
+                LiquidRowPillButton({
+                  text: this.env.isChinese ? '粘贴' : 'Paste',
+                  onAction: () => { this.pasteEasyTierRoomCode(); },
+                  onHaptic: () => this.onHaptic(),
+                })
+                LiquidRowPillButton({
+                  text: this.env.isChinese ? '显示二维码' : 'Show QR',
+                  onAction: () => {
+                    try {
+                      this.easyTierQr = easyTierRooms.encode(this.draftRoom());
+                      this.easyTierFormError = null;
+                    } catch (error) {
+                      this.easyTierFormError = this.roomError((error as Error).message);
+                    }
+                  },
+                  onHaptic: () => this.onHaptic(),
+                })
+              }
+              .width('100%')
+              .constraintSize({ minHeight: 48 })
+              .padding({ left: 16, right: 16, top: 8, bottom: 8 })
+              .alignItems(VerticalAlign.Center)
+
+              HairlineDivider({ insetStart: 16, insetEnd: 0, darkOverlay: false })
+
               // Advanced Nodes row
               Row({ space: 8 }) {
                 Text(!this.env.isChinese ? 'Advanced Nodes' : '高级节点')
@@ -1659,57 +1623,7 @@ export struct SettingsScreen {
                     : (!this.env.isChinese ? 'Save & Apply' : '保存并应用'),
                   pillStyle: PillButtonStyle.Primary,
                   isEnabled: !this.easyTierSaving,
-                  onAction: async () => {
-                    if (this.easyTierSaving) {
-                      return;
-                    }
-                    const en: boolean = !this.env.isChinese;
-                    this.easyTierShowSaved = false;
-                    const trimmedName: string = this.easyTierName.trim();
-                    const customPeers: string[] = parseCustomEasyTierPeers(this.easyTierCustomPeers);
-                    const badPeer: string | null = firstInvalidEasyTierPeer(customPeers);
-                    const peers: string[] = this.collectEasyTierPeers();
-                    if (trimmedName.length === 0 || this.easyTierPassword.length === 0) {
-                      this.easyTierFormError = en
-                        ? 'Enter room name and password.'
-                        : '请填写房间名和密码';
-                      return;
-                    }
-                    if (badPeer !== null) {
-                      const msg: string = this.invalidPeerMessage(badPeer);
-                      this.easyTierFormError = msg;
-                      this.easyTierCustomPeerError = msg;
-                      return;
-                    }
-                    if (peers.length === 0) {
-                      this.easyTierCustomPeerError = null;
-                      this.easyTierFormError = en
-                        ? 'Select at least one public peer or enter a custom peer.'
-                        : '请至少选择一个公共节点或填写自定义节点';
-                      return;
-                    }
-                    this.easyTierSaving = true;
-                    try {
-                      const ok: boolean = await this.store.saveEasyTierRoom(
-                        trimmedName,
-                        this.easyTierPassword,
-                        peers,
-                        true,
-                      );
-                      if (ok) {
-                        this.easyTierFormError = null;
-                        this.easyTierCustomPeerError = null;
-                        this.triggerEasyTierSavedBadge();
-                      } else {
-                        this.easyTierShowSaved = false;
-                        this.easyTierFormError = en
-                          ? 'Failed to save room settings.'
-                          : '保存房间设置失败';
-                      }
-                    } finally {
-                      this.easyTierSaving = false;
-                    }
-                  },
+                  onAction: () => { this.applyRoomForm(true); },
                   onHaptic: () => this.onHaptic(),
                 })
               }
@@ -2013,7 +1927,7 @@ export struct SettingsScreen {
                   .fontColor(this.palette.accent)
                   .onClick(() => {
                     this.onHaptic();
-                    this.easyTierSelectedPublic = defaultPublicPeerUrls();
+                    this.easyTierSelectedPublic = this.easyTierPresets.map((p: EasyTierPublicPeer): string => p.uri);
                     this.easyTierCustomPeers = '';
                     this.easyTierFormError = null;
                     this.easyTierCustomPeerError = null;
@@ -2046,17 +1960,17 @@ export struct SettingsScreen {
                   .width('100%')
 
                 Flex({ wrap: FlexWrap.Wrap }) {
-                  ForEach(Array.from(EASYTIER_PUBLIC_PEERS), (preset: EasyTierPublicPeer) => {
+                  ForEach(this.easyTierPresets, (preset: EasyTierPublicPeer) => {
                     Stack({ alignContent: Alignment.Center }) {
-                      Text(!this.env.isChinese ? preset.labelEn : preset.labelZh)
+                      Text(!this.env.isChinese ? preset.label_en : preset.label_zh)
                         .fontSize(12.5)
                         .fontWeight(
-                          this.easyTierSelectedPublic.indexOf(preset.url) >= 0
+                          this.easyTierSelectedPublic.indexOf(preset.uri) >= 0
                             ? 600
                             : FontWeight.Medium,
                         )
                         .fontColor(
-                          this.easyTierSelectedPublic.indexOf(preset.url) >= 0
+                          this.easyTierSelectedPublic.indexOf(preset.uri) >= 0
                             ? this.palette.accent
                             : this.palette.label2,
                         )
@@ -2066,22 +1980,22 @@ export struct SettingsScreen {
                     .margin({ right: 8, bottom: 8 })
                     .borderRadius(RcRadii.pill)
                     .backgroundColor(
-                      this.easyTierSelectedPublic.indexOf(preset.url) >= 0
+                      this.easyTierSelectedPublic.indexOf(preset.uri) >= 0
                         ? this.palette.accentTint
                         : this.palette.bgField,
                     )
                     .border({
                       width: 0.75,
-                      color: this.easyTierSelectedPublic.indexOf(preset.url) >= 0
+                      color: this.easyTierSelectedPublic.indexOf(preset.uri) >= 0
                         ? this.palette.accent
                         : this.palette.chipBorder,
                       radius: RcRadii.pill,
                     })
                     .onClick(() => {
                       this.onHaptic();
-                      this.togglePublicPeer(preset.url);
+                      this.togglePublicPeer(preset.uri);
                     })
-                  }, (preset: EasyTierPublicPeer) => preset.url)
+                  }, (preset: EasyTierPublicPeer) => preset.uri)
                 }
                 .width('100%')
               }
@@ -2092,8 +2006,8 @@ export struct SettingsScreen {
               Column({ space: 8 }) {
                 Text(
                   !this.env.isChinese
-                    ? 'Custom peers (optional, space/comma/semicolon/newline, tcp/udp/ws/wss/wg/quic)'
-                    : '自定义节点（可选，空格/逗号/分号/换行分隔，支持 tcp/udp/ws/wss/wg/quic）',
+                    ? 'Custom peers, one per line. Append #pubkey=<base64> to pin a key in secure mode.'
+                    : '自定义节点，每行一个。安全模式可在地址末尾加 #pubkey=<base64> 绑定公钥。',
                 )
                   .fontSize(12.5)
                   .fontWeight(FontWeight.Medium)
@@ -2160,17 +2074,13 @@ export struct SettingsScreen {
                 text: !this.env.isChinese ? 'Done' : '完成',
                 primary: true,
                 onAction: () => {
-                  const badPeer: string | null = firstInvalidEasyTierPeer(
-                    parseCustomEasyTierPeers(this.easyTierCustomPeers),
-                  );
-                  if (badPeer !== null) {
-                    const msg: string = this.invalidPeerMessage(badPeer);
-                    this.easyTierCustomPeerError = msg;
-                    this.easyTierFormError = msg;
-                    return;
+                  try {
+                    easyTierRooms.parsePeers(this.collectEasyTierPeers());
+                    this.easyTierCustomPeerError = null;
+                    this.easyTierAdvancedOpen = false;
+                  } catch (error) {
+                    this.easyTierCustomPeerError = this.roomError((error as Error).message);
                   }
-                  this.easyTierCustomPeerError = null;
-                  this.easyTierAdvancedOpen = false;
                 },
                 onHaptic: () => this.onHaptic(),
               })
@@ -2239,6 +2149,34 @@ export struct SettingsScreen {
 
       this.buildRenameDialog()
       this.buildEasyTierAdvancedNodesSheet()
+      if (this.easyTierQr.length > 0) {
+        Column({ space: 16 }) {
+          Text(this.env.isChinese ? '二维码含房间密码，仅向信任的人展示' : 'This QR includes the room password. Show it only to people you trust.')
+            .fontSize(13)
+            .fontColor(this.palette.label2)
+            .textAlign(TextAlign.Center)
+          QRCode(this.easyTierQr).width(232).height(232).backgroundColor(Color.White).padding(12).borderRadius(14)
+          Row({ space: 12 }) {
+            LiquidSheetButton({
+              text: this.env.isChinese ? '复制分享码' : 'Copy code',
+              primary: false,
+              onAction: () => {
+                if (copyPlainText(this.easyTierQr)) {
+                  this.store.showToast(this.env.isChinese ? '已复制' : 'Copied');
+                }
+              },
+              onHaptic: () => this.onHaptic(),
+            })
+            LiquidSheetButton({
+              text: this.env.isChinese ? '关闭' : 'Close',
+              primary: true,
+              onAction: () => { this.easyTierQr = ''; },
+              onHaptic: () => this.onHaptic(),
+            })
+          }
+        }.width('100%').height('100%').padding(24).justifyContent(FlexAlign.Center)
+        .backgroundColor(this.palette.sheetBg).hitTestBehavior(HitTestMode.Block)
+      }
 
       if (this.editingAutoUnlockDevice !== null) {
         AutoUnlockCredentialSheet({
@@ -2262,15 +2200,15 @@ export struct SettingsScreen {
       if (this.showQrScanner) {
         QrScannerScreen({
           open: true,
-          onDecodedCode: async (code: string) => {
+          onDecodedCode: async (code: string, parsed: EasyTierRoom | null) => {
             this.onQrScannerChange(false);
             if (this.scanningRelay) {
-              await this.submitRelay(code);
+              if (parsed === null) { await this.submitRelay(code); }
+              else { this.store.showToast(this.env.isChinese ? '请扫描中转码' : 'Scan a relay code.'); }
               return;
             }
-            const parsed: EasyTierRoom | null = parseEasyTierCode(code);
             if (parsed !== null) {
-              if (await this.store.setEasyTier(code, true)) {
+              if (await this.store.setEasyTier(parsed, true)) {
                 this.easyTierFormError = null;
                 this.store.showToast(Texts.commonSavedTick(this.env.isChinese));
               } else {

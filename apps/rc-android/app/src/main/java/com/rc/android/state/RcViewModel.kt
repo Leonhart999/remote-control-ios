@@ -125,6 +125,7 @@ import kotlinx.coroutines.flow.update
 import org.json.JSONArray
 import com.rc.android.model.EasyTierOp
 import com.rc.android.model.EasyTierRoom
+import com.rc.android.nativebridge.toRoomJson
 import org.json.JSONObject
 import java.net.Inet4Address
 import java.net.Inet6Address
@@ -133,70 +134,6 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 
-internal data class EasyTierPublicPeer(
-    val labelZh: String,
-    val labelEn: String,
-    val url: String,
-)
-
-internal val EASYTIER_PUBLIC_PEERS = listOf(
-    EasyTierPublicPeer("浙江电信", "ZJ Telecom", "tcp://ros.scpsl.com.cn:11010"),
-    EasyTierPublicPeer("张家口", "Zhangjiakou", "tcp://boi.de5.net:11010"),
-    EasyTierPublicPeer("厦门唯爱", "Xiamen", "tcp://easytier.weiai.org.cn:11010"),
-    EasyTierPublicPeer("海波", "Haibo", "tcp://225284.xyz:11010"),
-)
-
-internal fun isValidEasyTierPeerUrl(peer: String): Boolean {
-    if (peer.any { it.isWhitespace() }) return false
-    val sep = peer.indexOf("://")
-    if (sep <= 0) return false
-    val scheme = peer.substring(0, sep)
-    val rest = peer.substring(sep + 3)
-    val allowPath = when (scheme) {
-        "tcp", "udp", "wg", "quic" -> false
-        "ws", "wss" -> true
-        else -> return false
-    }
-    if (rest.any { it == '?' || it == '#' || it == '@' }) return false
-    val slash = rest.indexOf('/')
-    val authority = if (allowPath) {
-        if (slash >= 0) rest.substring(0, slash) else rest
-    } else {
-        if (slash >= 0) return false
-        rest
-    }
-    val colon = authority.lastIndexOf(':')
-    if (colon <= 0) return false
-    val host = authority.substring(0, colon)
-    val port = authority.substring(colon + 1)
-    if (port.isEmpty() || !port.all { it in '0'..'9' }) return false
-    val portNum = port.toIntOrNull() ?: return false
-    if (portNum !in 1..65535) return false
-    return if (host.startsWith('[')) {
-        host.endsWith(']') && host.length > 2 && host.substring(1, host.length - 1).none { it == '[' || it == ']' }
-    } else {
-        host.none { it == ':' || it == '[' || it == ']' }
-    }
-}
-
-internal fun parseCustomEasyTierPeers(raw: String): List<String> {
-    val out = LinkedHashSet<String>()
-    for (part in raw.split(Regex("[\\s,，;；]+"))) {
-        val tok = part.trim()
-        if (tok.isEmpty()) continue
-        val sep = tok.indexOf("://")
-        val normalized = if (sep > 0) {
-            tok.substring(0, sep).lowercase() + tok.substring(sep)
-        } else {
-            tok
-        }
-        out.add(normalized)
-    }
-    return out.toList()
-}
-
-internal fun firstInvalidEasyTierPeer(peers: Iterable<String>): String? =
-    peers.firstOrNull { !isValidEasyTierPeerUrl(it) }
 
 internal data class FileTransferSnapshot(
     val jobId: String,
@@ -1119,7 +1056,8 @@ class RcViewModel : ViewModel(), NativeCallback {
             }
             if (receivedTexts.value.isNotEmpty()) syncTextRows()
             val prefs = RcNative.dispatch("get_mobile_prefs")
-            if (!prefs.optBoolean("migrated") && !migrateMobilePrefs(appCtx)) {
+            if (prefs.getBoolean("migrated")) applyMobilePrefs(prefs.getJSONObject("prefs"))
+            else if (!migrateMobilePrefs(appCtx)) {
                 _ui.update { it.copy(initError = "Could not migrate mobile preferences") }
                 return@execute
             }
@@ -1131,8 +1069,9 @@ class RcViewModel : ViewModel(), NativeCallback {
             }
             val installed = EasyTierPluginInstaller.installed(appCtx.filesDir)
             val enabled = installed && saved != null && sp.getBoolean("et_enabled", false)
-            RcNative.setEasyTier(if (enabled) saved!!.first else "")
-            _ui.update { it.copy(easyTier = it.easyTier.copy(installed = installed, enabled = enabled, room = saved?.second)) }
+            val active = enabled && RcNative.setEasyTier(saved!!.toRoomJson().toString())
+            if (!enabled) RcNative.setEasyTier("")
+            _ui.update { it.copy(easyTier = it.easyTier.copy(installed = installed, enabled = active, room = saved)) }
             RcNative.setSelfForm(selfForm)
             refreshAudioDeviceRate()
             // Only the fingerprint predates nativeInit. Never publish a pre-init snapshot.
@@ -1502,40 +1441,10 @@ class RcViewModel : ViewModel(), NativeCallback {
         ioExecutor.execute { RcNative.renameDevice(idHex, cleaned) }
     }
 
-    fun decodeRoom(code: String): EasyTierRoom? {
-        val decoded = RcNative.decodeRoom(code)
-        if (decoded.isEmpty()) return null
-        val json = JSONObject(decoded)
-        val p = json.getJSONArray("p")
-        return EasyTierRoom(json.getString("n"), json.getString("s"), List(p.length()) { p.getString(it) })
-    }
+    fun decodeRoom(code: String) = RcNative.rooms.decode(code)
 
-    fun importRoom(scanned: Pair<String, EasyTierRoom>): Boolean =
-        applyRoom(scanned.first, scanned.second, _ui.value.easyTier.enabled)
-
-    fun saveRoom(room: EasyTierRoom, enable: Boolean): Boolean {
-        if (!enable && room == _ui.value.easyTier.room) return applyRoom(null, room, false)
-        val normalized = room.copy(
-            name = room.name.trim(),
-            peers = room.peers.map { p ->
-                val trimmed = p.trim()
-                val sep = trimmed.indexOf("://")
-                if (sep > 0) trimmed.substring(0, sep).lowercase() + trimmed.substring(sep) else trimmed
-            }.filter(String::isNotEmpty).distinct(),
-        )
-        val json = JSONObject().put("n", normalized.name).put("s", normalized.password)
-            .put("p", org.json.JSONArray(normalized.peers)).toString().replace("\\/", "/")
-        val code = "rcet1:" + java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(json.toByteArray())
-        val valid = normalized.name.isNotEmpty() &&
-            normalized.password.isNotEmpty() &&
-            normalized.peers.isNotEmpty() &&
-            firstInvalidEasyTierPeer(normalized.peers) == null &&
-            decodeRoom(code) != null
-        if (enable && !valid) return false
-        return applyRoom(if (valid) code else null, if (valid) normalized else null, enable)
-    }
-
-    private fun applyRoom(code: String?, room: EasyTierRoom?, enable: Boolean): Boolean {
+    fun saveRoom(room: EasyTierRoom?, enable: Boolean): Boolean {
+        val code = room?.toRoomJson()?.toString()
         val ctx = appContext ?: return false
         if (_ui.value.easyTier.busy) return false
         _ui.update { it.copy(easyTier = it.easyTier.copy(op = EasyTierOp.Saving, error = null)) }
@@ -1661,6 +1570,7 @@ class RcViewModel : ViewModel(), NativeCallback {
         val result = RcNative.dispatch("set_mobile_pref") { put("setting", JSONObject().put(key, value)) }
         if (!result.getBoolean("ok")) showToast(result.getString("error"))
     }
+    fun setEasyTierIpv6(enabled: Boolean) = setMobilePref("easytier_ipv6", enabled)
     fun setNativeMultiTouch(enabled: Boolean) = setMobilePref("native_multi_touch", enabled)
     fun setScrollSpeedPct(pct: Int) = setMobilePref("scroll_speed_pct", pct)
     fun setTrackpadSensitivityPct(pct: Int) = setMobilePref("trackpad_sensitivity_pct", pct)
@@ -2269,6 +2179,7 @@ class RcViewModel : ViewModel(), NativeCallback {
             nativeMultiTouch = p.getBoolean("native_multi_touch"),
             scrollSpeedPct = p.getInt("scroll_speed_pct"),
             trackpadSensitivityPct = p.getInt("trackpad_sensitivity_pct"),
+            easyTier = it.easyTier.copy(ipv6 = p.getBoolean("easytier_ipv6")),
             clipboardSyncEnabled = sync,
             quality = it.quality.copy(showStatsHud = p.getBoolean("show_stats_hud"))) }
         mainHandler.post { clipboardSync?.enabled(_ui.value.clipboardSyncEnabled) }

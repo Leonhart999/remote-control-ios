@@ -17,8 +17,12 @@ pub use rc_net::net::*;
 pub use rc_net::select::same_relay;
 
 /// The path selector shared with the Windows host (`rc_net::select`).
-fn selector() -> Arc<rc_net::select::Prefer> {
-    Arc::new(rc_net::select::Prefer::new(|u| public_index(u).is_some()))
+fn selector(ports: crate::easytier_plugin::SharedRoomPorts) -> Arc<rc_net::select::Prefer> {
+    Arc::new(rc_net::select::Prefer::new(|u| public_index(u).is_some())
+        .with_easytier_transport(move |id, addr| {
+            if addr.ip().to_canonical() != Ipv4Addr::LOCALHOST { return None; }
+            ports.lock().unwrap().get(&id).filter(|f| f.port == addr.port()).and_then(|f| f.transport)
+        }))
 }
 
 pub fn build_relay_map(own: &[RelayUrl], extra: &[RelayUrl], keep_own: bool, public: bool) -> RelayMap {
@@ -280,6 +284,7 @@ pub async fn create_endpoint(
     own_relays: &[RelayUrl],
     detoured: bool,
     public: bool,
+    ports: crate::easytier_plugin::SharedRoomPorts,
 ) -> Result<Endpoint> {
     let map = build_relay_map(own_relays, &[], true, public);
     let mut builder = Endpoint::builder(presets::Minimal)
@@ -287,7 +292,7 @@ pub async fn create_endpoint(
         .alpns(vec![ALPN.to_vec(), MEET_ALPN.to_vec(), rc_proto::files::FILES_ALPN.to_vec()])
         .transport_config(meet_transport_config())
         .ca_tls_config(rc_relay::tls::ca())
-        .path_selector(selector())
+        .path_selector(selector(ports))
         .relay_mode(RelayMode::Custom(map));
     if let Some(resolver) = ohos_dns_resolver() {
         builder = builder.dns_resolver(resolver);
@@ -308,6 +313,7 @@ pub async fn create_session_endpoint(
     relay_only: bool,
     public: bool,
     token: &str,
+    ports: crate::easytier_plugin::SharedRoomPorts,
 ) -> Result<(Endpoint, Vec<RelayUrl>)> {
     let map = build_session_relay_map(own_relays, extra_relays, relay_only, public, token);
     let routes = map.urls();
@@ -316,7 +322,7 @@ pub async fn create_session_endpoint(
         .alpns(vec![ALPN.to_vec()])
         .transport_config(transport_config())
         .ca_tls_config(rc_relay::tls::ca())
-        .path_selector(selector())
+        .path_selector(selector(ports))
         .relay_mode(RelayMode::Custom(map));
     if let Some(resolver) = ohos_dns_resolver() {
         builder = builder.dns_resolver(resolver);

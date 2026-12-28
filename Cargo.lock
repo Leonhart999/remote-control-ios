@@ -4901,13 +4901,17 @@ name = "rc-net"
 version = "1.5.6"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "fastrand",
  "iroh",
  "iroh-base",
  "noq-proto",
  "rc-proto",
  "rc-stream",
+ "serde",
+ "serde_json",
  "socket2",
+ "thiserror 2.0.21",
  "tokio",
  "tracing",
  "windows-sys 0.61.2",

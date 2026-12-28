@@ -7,6 +7,8 @@ import { windowEnv, WindowEnvStore } from '../state/WindowEnvStore';
 import { LiquidSheetButton, RcSymbols } from './DesignSystem';
 import { MotionParams, MotionTransitions, SCALE_PRESS_BUTTON } from './Motion';
 import { extractValidRcCode } from './QrCodeExtract';
+import { easyTierRooms } from '../state/RcAppStore';
+import type { EasyTierRoom } from '../model/Models';
 import { DarkRcPalette, RcPalette, RcRadii } from './Theme';
 
 enum ScanVisualState {
@@ -60,7 +62,7 @@ function appendRoundedRectSubpath(
 export struct QrScannerScreen {
   @Param open: boolean = true;
   @Param useInlinePaste: boolean = false;
-  @Event onDecodedCode: (code: string) => void = () => {};
+  @Event onDecodedCode: (code: string, room: EasyTierRoom | null) => void = () => {};
   @Event onSwitchToPaste: () => void = () => {};
   @Event onClose: () => void = () => {};
   @Event onHaptic: () => void = () => {};
@@ -446,7 +448,11 @@ export struct QrScannerScreen {
     if (this.closing || this.scanState === ScanVisualState.Locked) {
       return;
     }
-    const valid: string | null = extractValidRcCode(rawText);
+    let room: EasyTierRoom | null = null;
+    const valid = extractValidRcCode(rawText, (code: string): boolean => {
+      room = easyTierRooms.decode(code);
+      return room !== null;
+    });
     if (valid !== null) {
       if (this.invalidTimer >= 0) {
         clearTimeout(this.invalidTimer);
@@ -462,7 +468,7 @@ export struct QrScannerScreen {
       this.decodeTimer = setTimeout(() => {
         this.decodeTimer = -1;
         if (!this.closing) {
-          this.dismiss(() => this.onDecodedCode(valid));
+          this.dismiss(() => this.onDecodedCode(valid, room));
         }
       }, 220);
       return;

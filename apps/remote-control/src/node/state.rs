@@ -581,8 +581,10 @@ pub(super) async fn easytier_discovery_loop(sh: Arc<Shared>) {
         let mut live_conns = Vec::new();
         {
             let mut st = sh.st.lock().unwrap();
-            for (&id, &port) in &found {
-                if previous.get(&id) == Some(&port) || super::peer::is_lan_temp(&st, &id) {
+            for (&id, member) in &found {
+                // The selector reads underlay changes in place. A stable port is not a new dial.
+                let old = previous.get(&id);
+                if old.map(|m: &crate::plugin_easytier::RoomMember| m.port) == Some(member.port) || super::peer::is_lan_temp(&st, &id) {
                     continue;
                 }
                 let forgotten = st.store.is_forgotten(&id);
@@ -593,11 +595,11 @@ pub(super) async fn easytier_discovery_loop(sh: Arc<Shared>) {
                 if let Some(conn) = p.conn.as_ref().filter(|c| c.close_reason().is_none()) {
                     live_conns.push((id, conn.clone()));
                     // 只有客户端能主动打开新路径；入站中转连接需要本机另拨。
-                    if p.running && (port.is_none() || conn.side().is_client() || net::has_direct_path(conn)) {
+                    if p.running && (member.port.is_none() || conn.side().is_client() || net::has_direct_path(conn)) {
                         continue;
                     }
                 }
-                if port.is_some() && p.running {
+                if (member.port.is_some() || old.is_some_and(|m| m.port.is_some())) && p.running {
                     // A new route supersedes both an old dial and a saved-port refresh.
                     p.redial = p.redial.wrapping_add(1);
                 }

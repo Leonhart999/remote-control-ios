@@ -1,7 +1,7 @@
 import Foundation
 import Security
 
-/// One local Keychain item for the whole room code, independent of UnlockVault.
+/// One local Keychain item for the full RoomSpec JSON (or a previously stored exchange code), independent of UnlockVault.
 enum EasyTierRoomStore {
     private static var item: [String: Any] {
         [
@@ -19,15 +19,15 @@ enum EasyTierRoomStore {
         let status = SecItemCopyMatching(query as CFDictionary, &result)
         if status == errSecItemNotFound { return nil }
         try check(status)
-        guard let data = result as? Data, let code = String(data: data, encoding: .ascii) else {
+        guard let data = result as? Data, let room = String(data: data, encoding: .utf8) else {
             throw EasyTierRoomPreferences.StorageError.invalidItem
         }
-        return code
+        return room
     }
 
-    static func write(_ code: String) throws {
+    static func write(_ roomJSON: String) throws {
         let attributes: [String: Any] = [
-            kSecValueData as String: Data(code.utf8),
+            kSecValueData as String: Data(roomJSON.utf8),
             kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly
         ]
         let status = SecItemUpdate(item as CFDictionary, attributes as CFDictionary)

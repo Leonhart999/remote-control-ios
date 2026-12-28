@@ -1,6 +1,8 @@
 //! Wire-free host for JVM adapter tests. Compile the production reducers, not a fake JNI engine.
 #![allow(dead_code)]
 extern crate self as rc_mobile;
+#[path = "../../../../../../crates/rc-net/src/easytier_room.rs"]
+mod room;
 #[path = "../../../../../../crates/rc-mobile/src/input/virtual_kbm/mod.rs"]
 pub mod virtual_kbm;
 #[path = "../../../../../../crates/rc-mobile/src/input/gesture/mod.rs"]
@@ -28,6 +30,12 @@ fn main() {
     for line in io::stdin().lock().lines().map_while(Result::ok) {
         let req: serde_json::Value = serde_json::from_str(&line).unwrap();
         let reply = match req["op"].as_str().unwrap() {
+            "test_valid_room_uri" => serde_json::json!(room::is_valid_peer_url(req["uri"].as_str().unwrap())),
+            "test_room_peer_lines" => {
+                let peers = req["peers"].as_array().unwrap().iter().map(|s| s.as_str().unwrap());
+                serde_json::json!(room::parse_peers(peers).ok().map(|v| v.iter().map(ToString::to_string).collect::<Vec<_>>()))
+            }
+            "test_decode_room_code" => serde_json::json!(room::decode_code(req["code"].as_str().unwrap()).is_ok()),
             "test_pinch" => {
                 let v: gesture::View = serde_json::from_value(req["view"].clone()).unwrap();
                 let pair = |key: &str| serde_json::from_value(req[key].clone()).unwrap();

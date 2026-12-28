@@ -138,7 +138,9 @@ final class AppModel: ObservableObject {
     /// Built-in EasyTier mesh room configuration (no external plugin install required on iOS).
     @Published private(set) var easyTierEnabled = false
     @Published private(set) var easyTierRoomUnavailable = false
-    @Published private(set) var easyTierRoom = EasyTierRoom(name: "", secret: "", peers: EasyTierPublicPeer.defaultURLs)
+    let easyTierPublicPeers: [EasyTierPublicPeer]
+    @Published private(set) var easyTierIPv6 = true
+    @Published private(set) var easyTierRoom = EasyTierRoom(name: "", secret: "", peers: [])
     /// Controller-wide audio opt-in, separate from the per-computer stream volume and mute.
     @Published private(set) var audioEnabled = false
     @Published private(set) var audio = SessionAudioState()
@@ -255,6 +257,7 @@ final class AppModel: ObservableObject {
 
     @MainActor
     init() {
+        easyTierPublicPeers = (try? RcBridge.shared.rooms.publicPeers()) ?? []
         networkMonitor = NetworkMonitor()
         gamepads = GamepadController()
         modelName = DeviceModelName.resolveDefaultName(
@@ -604,7 +607,7 @@ final class AppModel: ObservableObject {
         let selfForm = UIDevice.current.userInterfaceIdiom == .pad ? 4 : 3
         let hevcSupported = VideoPipeline.supportsHevcDecoding()
         let audioOptIn = audioEnabled
-        let etCode = activeEasyTierCode
+        let etRoom = activeEasyTierJSON
         let lan = refreshLanSnapshot()
         io.async {
             var error = self.bridge.start(
@@ -628,8 +631,8 @@ final class AppModel: ObservableObject {
                 self.bridge.setLanTargets(lan.csv)
                 self.bridge.triggerScan()
                 self.bridge.setAudioEnabled(audioOptIn)
-                if !etCode.isEmpty {
-                    self.bridge.setEasyTier(etCode)
+                if !etRoom.isEmpty {
+                    self.bridge.setEasyTier(etRoom)
                 }
             }
             DispatchQueue.main.async {
@@ -732,7 +735,7 @@ final class AppModel: ObservableObject {
         endBackgroundTask()
         if easyTierRoomUnavailable {
             loadEasyTierRoom()
-            let code = activeEasyTierCode
+            let code = activeEasyTierJSON
             if !code.isEmpty && (initState == .starting || initState == .ready) {
                 io.async { self.bridge.setEasyTier(code) }
             }
@@ -845,7 +848,7 @@ final class AppModel: ObservableObject {
             finish(Feedback(ok: false, message: tr("请先粘贴连接码、中转码或房间码", "Paste a connection, relay, or room code first")))
             return
         }
-        if text.hasPrefix(EasyTierRoomCodec.prefix) {
+        if text.hasPrefix("rcet1:") {
             finish(applyEasyTierRoomCode(text, enable: true))
             return
         }
@@ -943,9 +946,11 @@ final class AppModel: ObservableObject {
 
     private func loadEasyTierRoom() {
         do {
-            if let room = try easyTierPreferences.load() {
+            if let room = try easyTierPreferences.load(decode: bridge.rooms.decode) {
                 easyTierRoom = room
                 easyTierEnabled = easyTierPreferences.enabled
+            } else {
+                easyTierRoom.peers = easyTierPublicPeers.map { EasyTierRoom.Peer(uri: $0.uri) }
             }
             easyTierRoomUnavailable = false
         } catch {
@@ -953,9 +958,12 @@ final class AppModel: ObservableObject {
         }
     }
 
-    var activeEasyTierCode: String {
-        guard easyTierEnabled, let code = EasyTierRoomCodec.encode(easyTierRoom) else { return "" }
-        return code
+    private var activeEasyTierJSON: String {
+        easyTierEnabled ? easyTierRoom.storageJSON : ""
+    }
+
+    func setEasyTierIPv6(_ on: Bool) {
+        savePref("easytier_ipv6", on)
     }
 
     func disableEasyTier() {
@@ -965,42 +973,47 @@ final class AppModel: ObservableObject {
     }
 
     func saveEasyTierRoom(_ room: EasyTierRoom, enable: Bool? = nil) -> Feedback {
-        let cleaned = EasyTierRoom(
-            name: room.name.trimmingCharacters(in: .whitespacesAndNewlines),
-            secret: room.secret,
-            peers: EasyTierRoomCodec.normalizedPeers(room.peers)
-        )
-        guard let code = EasyTierRoomCodec.encode(cleaned) else {
-            return Feedback(ok: false, message: tr("请检查房间名称、密码、节点和房间码长度", "Check the room name, password, nodes, and code length"))
+        guard let cleaned = try? bridge.rooms.normalize(room) else {
+            return Feedback(ok: false, message: tr("请检查房间名称、密码和节点", "Check the room name, password, and nodes."))
         }
+        return persistEasyTierRoom(cleaned, enable: enable)
+    }
+
+    private func persistEasyTierRoom(_ cleaned: EasyTierRoom, enable: Bool?) -> Feedback {
         do {
-            try easyTierPreferences.save(code)
+            try easyTierPreferences.save(cleaned)
         } catch {
-            return Feedback(ok: false, message: tr("无法安全保存房间码，请解锁设备后重试", "Could not securely save the room code. Unlock the device and try again."))
+            return Feedback(ok: false, message: tr("无法安全保存房间，请解锁设备后重试", "Could not securely save the room. Unlock the device and try again."))
         }
         let nextEnabled = enable ?? easyTierEnabled
         easyTierPreferences.enabled = nextEnabled
         easyTierEnabled = nextEnabled
         easyTierRoom = cleaned
         easyTierRoomUnavailable = false
-        let active = easyTierEnabled ? code : ""
-        io.async { self.bridge.setEasyTier(active) }
+        let active = activeEasyTierJSON
+        io.async {
+            if !self.bridge.setEasyTier(active) {
+                DispatchQueue.main.async {
+                    self.showToast(self.tr("组网设置已保存，但应用失败", "Room saved, but the mesh settings could not be applied."))
+                }
+            }
+        }
         return Feedback(ok: true, message: easyTierEnabled
-            ? tr("已保存并应用到当前组网", "Saved and applied")
+            ? tr("已保存，已请求启用组网", "Room saved; activation requested.")
             : tr("已保存，打开上方开关即可启用", "Saved; turn on the switch above to enable"))
     }
 
     @discardableResult
     func applyEasyTierRoomCode(_ raw: String, enable: Bool = true) -> Feedback {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let decoded = EasyTierRoomCodec.decode(trimmed) ?? bridge.decodeRoom(trimmed) else {
+        guard let decoded = try? bridge.rooms.decode(trimmed) else {
             return Feedback(ok: false, message: tr("EasyTier 房间码无效，请检查后重试", "Invalid EasyTier room code"))
         }
-        let result = saveEasyTierRoom(decoded, enable: enable)
+        let result = persistEasyTierRoom(decoded, enable: enable)
         guard result.ok else { return result }
         return Feedback(
             ok: true,
-            message: tr("已导入并启用 EasyTier 房间「\(decoded.name)」", "Imported and enabled EasyTier room \"\(decoded.name)\"")
+            message: tr("已导入 EasyTier 房间「\(decoded.name)」", "Imported EasyTier room \"\(decoded.name)\"")
         )
     }
 
@@ -1752,6 +1765,7 @@ final class AppModel: ObservableObject {
               let sensitivity = p["trackpad_sensitivity_pct"] as? Int else { return }
         preferredTouchMode = mode == "direct" ? .direct : .trackpad
         nativeMultiTouch = multi
+        if let ipv6 = p["easytier_ipv6"] as? Bool, easyTierIPv6 != ipv6 { easyTierIPv6 = ipv6 }
         scrollSpeedPct = scroll
         trackpadSensitivityPct = sensitivity
         touchMode = multi && touchCapable ? .native : preferredTouchMode

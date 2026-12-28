@@ -22,10 +22,18 @@ import { activeTransferNotification } from '../../entry/src/main/ets/v2/state/Fi
 const source = readFileSync(new URL('../../entry/src/main/ets/v2/state/RcAppStore.ets', import.meta.url), 'utf8');
 const storeClass = source.match(/^export (class RcAppStore\s*\{[\s\S]*?^\})/m);
 assert.ok(storeClass, 'production RcAppStore');
+let nativePrefsRpc: (cmd: Record<string, unknown>) => unknown;
+const roomEffects: unknown[] = [];
 const HeadlessRcAppStore = runInNewContext(stripTypeScriptTypes(
   storeClass[1].replace(/^(\s*)@Trace /gm, '$1') + '\nRcAppStore', { mode: 'transform' },
 ), {
   ...models, KBM_DEFAULT_PROFILE_ID, KbmPillPositions, activeTransferNotification,
+  mobileRpc: (cmd: Record<string, unknown>) => nativePrefsRpc(cmd),
+  appPrefsStore: { loadDeviceQualityPrefs: () => new QualityPrefs(),
+    writeRoomPrefs: async (...args: unknown[]) => { roomEffects.push(['persist', ...args]); } },
+  sealRoomCode: async (json: string) => { roomEffects.push(['seal', json]); return 'vault-envelope'; },
+  dispatchControlResp: (cmd: {op: string, code: string}) => { roomEffects.push([cmd.op, cmd.code]); return {ok: true}; },
+  readBool: (reply: Record<string, unknown>, key: string) => reply[key] === true,
   defaultModelName: () => 'test', RcNative: { disconnect() {} },
   hostCursorStore: { reset() {} }, liveStatsStore: { reset() {} },
   SessionService: { STOP_DELAY_MS: 0 }, setTimeout: () => 0,
@@ -49,6 +57,35 @@ describe('state/UserPrefsMemoryTest', () => {
     assert.equal(saved.easyTierEnabled, false);
     assert.deepEqual(saved.sibling, { count: 7 });
     assert.equal(saved.deviceName, 'edited');
+  });
+
+  it('writes device IPv6 through the mobile preference RPC and follows its snapshot', () => {
+    const store = new HeadlessRcAppStore();
+    const calls: unknown[] = [];
+    nativePrefsRpc = cmd => {
+      calls.push(JSON.parse(JSON.stringify(cmd)));
+      return cmd.op === 'set_mobile_pref' ? {ok: true} : {
+        migrated: true, prefs: {easytier_ipv6: false, clipboard_sync_enabled: true,
+          touch_mode: TouchMode.Trackpad, fullscreen_orientation: FullscreenOrientation.Auto},
+      };
+    };
+    store.setEasyTierIpv6(false);
+    assert.deepEqual(calls, [{op: 'set_mobile_pref', setting: {easytier_ipv6: false}}, {op: 'get_mobile_prefs'}]);
+    assert.equal(store.easyTierIpv6, false);
+    assert.equal(store.clipboardSyncEnabled, true);
+  });
+
+  it('applies full JSON only after secure persistence and stops without replacing the saved room', async () => {
+    const store = new HeadlessRcAppStore();
+    const room = { name: '测试'.repeat(400), secret: 'synthetic only', secure_mode: true,
+      peers: [{uri: 'tcp://127.0.0.1:1', public_key: null}] };
+    const json = JSON.stringify(room);
+    roomEffects.length = 0;
+    await Promise.all([store.setEasyTier(room, true), store.setEasyTier(null, false)]);
+    assert.deepEqual(roomEffects, [['seal', json], ['persist', 'vault-envelope', true, true],
+      ['set_easytier', json], ['persist', undefined, false, false], ['set_easytier', '']]);
+    assert.equal(store.easyTier.enabled, false);
+    assert.equal(store.easyTier.room, room);
   });
 
   it('touchModePrefRoundTrips', () => {
@@ -77,7 +114,9 @@ describe('state/UserPrefsMemoryTest', () => {
 
   it('disconnectPreservesGlobalUserPreferencesAndClearsPerHostQuality', () => {
     const cleared = new HeadlessRcAppStore();
+    assert.equal(cleared.easyTierIpv6, true);
     Object.assign(cleared, {
+      easyTierIpv6: false,
       touchMode: TouchMode.Direct,
       fullscreenOrientation: FullscreenOrientation.Landscape,
       quality: new QualityPrefs({
@@ -92,6 +131,7 @@ describe('state/UserPrefsMemoryTest', () => {
     cleared.disconnectSession();
 
     // Global preferences survive disconnect / reconnect
+    assert.equal(cleared.easyTierIpv6, false);
     assert.equal(cleared.touchMode, TouchMode.Direct);
     assert.equal(cleared.fullscreenOrientation, FullscreenOrientation.Landscape);
     assert.equal(cleared.quality.showStatsHud, true);

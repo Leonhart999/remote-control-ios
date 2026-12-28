@@ -2,11 +2,13 @@ import Foundation
 
 /// Only accept bare Remote Control codes, never a URL or an instruction embedded in a QR.
 /// The Rust importer remains authoritative for checksums, versions and payload fields.
-enum PairingQR {
-    static func candidate(_ raw: String) -> String? {
+struct PairingQR {
+    let decodeRoom: (String) throws -> EasyTierRoom
+
+    func candidate(_ raw: String) -> String? {
         let code = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let roomCode = EasyTierRoomCodec.roomCodeCandidate(code) {
-            return roomCode
+        if code.hasPrefix("rcet1:") {
+            return (try? decodeRoom(code)) == nil ? nil : code
         }
         guard let prefix = ["rc1", "rcr1"].first(where: { code.hasPrefix($0) }) else { return nil }
         let body = code.utf8.dropFirst(prefix.utf8.count)

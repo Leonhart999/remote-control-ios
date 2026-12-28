@@ -229,7 +229,9 @@ impl Node {
             settings.relays.first().filter(|g| settings.primary && g.enabled).map(|g| g.urls.clone()).unwrap_or_default(),
         );
         let relays = relays_of(&settings, &BTreeMap::new());
-        let ep = net::node_endpoint(secret.clone(), &relays).await?;
+        #[cfg(feature = "desktop")]
+        let easytier = Arc::new(crate::plugin_easytier::Plugin::new(secret.public()));
+        let ep = net::node_endpoint(secret.clone(), &relays, #[cfg(feature = "desktop")] &easytier).await?;
         let me = ep.id();
         log!("node: device id {me}{}", if opts.service { " (service)" } else { "" });
         for a in ep.bound_sockets() {
@@ -339,7 +341,7 @@ impl Node {
             generation: watch::channel(0).0,
             lan_visibility,
             #[cfg(feature = "desktop")]
-            easytier: Arc::new(crate::plugin_easytier::Plugin::new(me)),
+            easytier,
             files: Default::default(),
             detoured: detoured.into(),
             meets: Mutex::default(),
@@ -388,7 +390,7 @@ impl Node {
             }
         }
         #[cfg(feature = "desktop")]
-        sh.sync_easytier(&sh.st.lock().unwrap().settings, false);
+        sh.sync_easytier();
         serve_endpoint(&sh, &ep);
         if sh.opts.lan {
             tokio::spawn(discovery_loop(sh.clone()));
@@ -790,9 +792,9 @@ async fn resume_loop(sh: Arc<Shared>, v6_wake: Arc<Notify>) {
 
 #[cfg(feature = "desktop")]
 impl Shared {
-    pub(super) fn sync_easytier(&self, settings: &Settings, renewed: bool) {
+    pub(super) fn sync_easytier(&self) {
         let port = self.ep().bound_sockets().into_iter().find(|a| a.is_ipv4()).map(|a| a.port());
-        self.easytier.sync(port, settings.active_relays().is_empty(), renewed);
+        self.easytier.sync(port);
     }
 }
 
@@ -813,7 +815,7 @@ pub(super) async fn renew(sh: &Arc<Shared>, detoured: bool) -> Result<()> {
 
     // Bind before retiring the working listener, but do not log the same identity
     // into a relay twice. Install the latest map only after the old endpoint closes.
-    let ep = net::node_endpoint(sh.secret.clone(), &net::Relays::default()).await?;
+    let ep = net::node_endpoint(sh.secret.clone(), &net::Relays::default(), #[cfg(feature = "desktop")] &sh.easytier).await?;
     let replaced = {
         let mut st = sh.st.lock().unwrap();
         let mut current = sh.ep.write().unwrap();
@@ -838,7 +840,7 @@ pub(super) async fn renew(sh: &Arc<Shared>, detoured: bool) -> Result<()> {
         return Ok(());
     };
     #[cfg(feature = "desktop")]
-    sh.sync_easytier(&sh.st.lock().unwrap().settings, true);
+    sh.sync_easytier();
     applied.clear();
     // iroh bounds the drain itself. Cancelling close mid-drain leaves the
     // endpoint in "closing": all subsequent close calls then return early.

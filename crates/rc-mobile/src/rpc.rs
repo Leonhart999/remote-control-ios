@@ -58,7 +58,7 @@ pub enum NativeScalar { Flag(bool), Number(i64), Touch(TouchMode), Orientation(S
 #[serde(rename_all = "snake_case")]
 pub enum GlobalPref {
     TouchMode(TouchMode), FullscreenOrientation(ScreenOrientation), NativeMultiTouch(bool),
-    ClipboardSyncEnabled(bool), ShowStatsHud(bool), ScrollSpeedPct(u16), TrackpadSensitivityPct(u16),
+    EasytierIpv6(bool), ClipboardSyncEnabled(bool), ShowStatsHud(bool), ScrollSpeedPct(u16), TrackpadSensitivityPct(u16),
 }
 
 #[derive(Deserialize)]
@@ -100,6 +100,7 @@ impl PrefsCommand {
             SetMobilePref { setting } => match setting {
                 GlobalPref::TouchMode(v) => p.touch_mode = v,
                 GlobalPref::FullscreenOrientation(v) => p.fullscreen_orientation = v,
+                GlobalPref::EasytierIpv6(v) => p.easytier_ipv6 = v,
                 GlobalPref::NativeMultiTouch(v) => p.native_multi_touch = v,
                 GlobalPref::ClipboardSyncEnabled(v) => p.clipboard_sync_enabled = v,
                 GlobalPref::ShowStatsHud(v) => p.show_stats_hud = v,
@@ -126,12 +127,58 @@ impl PrefsCommand {
         if !import { store.save_mobile_prefs(p)?; }
         let patch = (before != store.data.mobile_prefs).then(|| {
             let saved = store.data.mobile_prefs.as_ref().expect("successful preference write");
+            if before.as_ref().is_none_or(|p| p.easytier_ipv6) != saved.easytier_ipv6 {
+                engine.room_pref_changed();
+            }
             if before.as_ref().is_none_or(|p| p.clipboard_sync_enabled != saved.clipboard_sync_enabled) {
                 engine.set_clipboard_sync_enabled(saved.clipboard_sync_enabled);
             }
             json!({"op":"mobile_prefs","migrated":true,"prefs":saved})
         });
         Ok((detail, patch))
+    }
+}
+
+/// Stateless, also accepted by rc_dispatch_json before the engine exists.
+#[derive(Deserialize)]
+#[cfg_attr(test, derive(serde::Serialize))]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum RoomCommand {
+    DecodeRoom { code: String },
+    NormalizeRoom { room: rc_net::easytier_room::RoomSpec },
+    EncodeRoom { room: rc_net::easytier_room::RoomSpec },
+    ParseRoomPeers { peers: Vec<String> },
+    PublicPeers {},
+}
+
+impl RoomCommand {
+    pub fn run(self) -> Value {
+        use rc_net::easytier_room::{PUBLIC_PEERS, RoomError, encode_code, parse_peers};
+        let result = match &self {
+            Self::DecodeRoom { code } => easytier_plugin::decode_room(code).map(|r| json!({"ok":true,"room":r})),
+            Self::NormalizeRoom { room } => room.normalized().map(|r| json!({"ok":true,"room":r})),
+            Self::EncodeRoom { room } => encode_code(room).map(|c| json!({"ok":true,"code":c})),
+            Self::ParseRoomPeers { peers } => parse_peers(peers.iter().map(String::as_str)).map(|p| json!({"ok":true,"peers":p})),
+            Self::PublicPeers {} => return json!({"ok":true,"peers":PUBLIC_PEERS.iter().map(|p|
+                json!({"id":p.id,"uri":p.uri,"label_zh":p.label_zh,"label_en":p.label_en})
+            ).collect::<Vec<_>>()}),
+        };
+        result.unwrap_or_else(|err| {
+            let field = match err {
+                RoomError::IncompleteRoom => match self {
+                    Self::NormalizeRoom { room } | Self::EncodeRoom { room } if room.name.trim().is_empty() => "name",
+                    Self::NormalizeRoom { room } | Self::EncodeRoom { room } if room.secret.is_empty() => "secret",
+                    Self::NormalizeRoom { .. } | Self::EncodeRoom { .. } => "peers",
+                    _ => "room",
+                },
+                RoomError::InvalidPeer => "peers.uri",
+                RoomError::InvalidPublicKey
+                | RoomError::ConflictingPublicKey
+                | RoomError::PinRequiresSecureMode => "peers.public_key",
+                RoomError::InvalidCode | RoomError::CodeTooLong => "code",
+            };
+            json!({"ok":false,"field":field,"error":err.to_string()})
+        })
     }
 }
 
@@ -230,9 +277,6 @@ enum Command {
     NetworkChanged {},
     OnForeground {},
     OnBackground {},
-    DecodeRoom {
-        code: String,
-    },
     SetEasytier {
         code: String,
     },
@@ -358,6 +402,8 @@ enum Command {
     RetryFileTransfer {
         payload: String,
     },
+    #[serde(untagged)]
+    Room(RoomCommand),
 }
 
 fn parse_platform(platform: &str) -> MobilePlatform<'_> {
@@ -467,12 +513,7 @@ pub fn dispatch_json(engine: &Engine, req_json: &str) -> String {
         Command::NetworkChanged {} => engine.network_changed(),
         Command::OnForeground {} => engine.on_foreground(),
         Command::OnBackground {} => engine.on_background(),
-        Command::DecodeRoom { code } => {
-            return match easytier_plugin::decode_room(&code) {
-                Ok(room) => json!({"ok": true, "room": room}).to_string(),
-                Err(e) => json!({"ok": false, "error": format!("{e:#}")}).to_string(),
-            };
-        }
+        Command::Room(cmd) => return cmd.run().to_string(),
         Command::SetEasytier { code } => return ok_or_error(engine.set_easytier(&code)),
         Command::PasteCode { text } => {
             let res = engine.paste_code(&text);
@@ -649,6 +690,10 @@ mod tests {
             (&[], json!({"op":"on_foreground"})),
             (&[], json!({"op":"on_background"})),
             (&[], json!({"op":"decode_room","code":"rcet1:abc"})),
+            (&[], json!({"op":"public_peers"})),
+            (&[], json!({"op":"parse_room_peers","peers":["ws://x"]})),
+            (&[], json!({"op":"normalize_room","room":{"name":"a","secret":"b","peers":[],"secure_mode":false}})),
+            (&[], json!({"op":"encode_room","room":{"name":"a","secret":"b","peers":[],"secure_mode":false}})),
             (&[], json!({"op":"set_easytier","code":""})),
             (&[], json!({"op":"paste_code","text":"rc1..."})),
             (&[], json!({"op":"diagnose_network","net_info_json":"{}","platform":"android"})),

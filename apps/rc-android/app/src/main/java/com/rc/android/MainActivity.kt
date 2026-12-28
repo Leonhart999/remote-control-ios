@@ -340,7 +340,7 @@ class MainActivity : ComponentActivity() {
             var settingsOpen by remember { mutableStateOf(false) }
             var qrScannerOpen by remember { mutableStateOf(false) }
             var relayScanReceiver by remember { mutableStateOf<((String) -> Unit)?>(null) }
-            var pendingRoom by remember { mutableStateOf<Pair<String, com.rc.android.model.EasyTierRoom>?>(null) }
+            var pendingRoom by remember { mutableStateOf<com.rc.android.model.EasyTierRoom?>(null) }
             var openAddSheetTrigger by remember { mutableIntStateOf(0) }
             var postUpdateNotes by remember { mutableStateOf<ReleaseNotesPayload?>(null) }
             var manualReleaseNotes by remember { mutableStateOf<ReleaseNotesPayload?>(null) }
@@ -352,14 +352,19 @@ class MainActivity : ComponentActivity() {
                 ThemeMode.System -> systemDark
             }
             val zh = remember(state.appLanguage, config) { state.appLanguage.usesChinese() }
-            pendingRoom?.let { scanned ->
-                val room = scanned.second
+            fun previewRoom(code: String) {
+                pendingRoom = vm.decodeRoom(code)
+                if (pendingRoom == null) vm.showToast(if (zh) "房间码无效" else "Invalid room code")
+            }
+            pendingRoom?.let { room ->
                 androidx.compose.material3.AlertDialog(
                     onDismissRequest = { pendingRoom = null },
                     title = { Text(if (!zh) "Import EasyTier room?" else "导入 EasyTier 房间？") },
-                    text = { Text(room.name + "\n" + room.peers.joinToString("\n")) },
+                    text = { Text(room.name + "\n" + room.peers.joinToString("\n") { it.line } +
+                        "\n" + if (room.secureMode) (if (zh) "安全模式：开" else "Secure mode: on")
+                        else (if (zh) "安全模式：关" else "Secure mode: off")) },
                     confirmButton = { androidx.compose.material3.TextButton(onClick = {
-                        if (!vm.importRoom(scanned)) vm.showToast(if (!zh) "Could not save the EasyTier room." else "无法保存 EasyTier 房间。")
+                        if (!vm.saveRoom(room, state.easyTier.enabled)) vm.showToast(if (!zh) "Could not save the EasyTier room." else "无法保存 EasyTier 房间。")
                         pendingRoom = null
                     }) { Text(if (!zh) "Import" else "导入") } },
                     dismissButton = { androidx.compose.material3.TextButton(onClick = { pendingRoom = null }) { Text(MobileUiStrings.commonCancel(zh)) } },
@@ -758,6 +763,8 @@ class MainActivity : ComponentActivity() {
                                         },
                                         easyTier = state.easyTier,
                                         onRoomSave = vm::saveRoom,
+                                        onRoomIpv6 = vm::setEasyTierIpv6,
+                                        onRoomCode = ::previewRoom,
                                         onRoomInstall = vm::installRoomPlugin,
                                         onRoomScan = { qrScannerOpen = true },
                                         devicesFlow = vm.devices,
@@ -799,10 +806,8 @@ class MainActivity : ComponentActivity() {
                                             val receive = relayScanReceiver
                                             relayScanReceiver = null
                                             if (receive != null) receive(code)
-                                            else if (code.startsWith("rcet1:")) {
-                                                pendingRoom = vm.decodeRoom(code)?.let { code to it }
-                                                if (pendingRoom == null) vm.showToast(if (!zh) "Invalid room code" else "房间码无效")
-                                            } else vm.pasteCode(code, showToastResult = true)
+                                            else if (code.startsWith("rcet1:")) previewRoom(code)
+                                            else vm.pasteCode(code, showToastResult = true)
                                         },
                                         onSwitchToPaste = {
                                             qrScannerOpen = false

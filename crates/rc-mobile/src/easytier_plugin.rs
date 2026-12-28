@@ -1,68 +1,68 @@
 //! A room is opt-in. Only the app-private, verified plugin at the fixed install path is loaded.
 use anyhow::{Result, ensure};
 use iroh::EndpointId;
-pub use rc_net::is_valid_peer_url;
-use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
-use std::path::Path;
+use rc_net::easytier_room::{RoomError, RoomSpec, decode_code};
+pub use rc_net::easytier_room::is_valid_peer_url;
+use rc_net::select::EasyTierTransport;
+use std::{collections::BTreeMap, path::Path, sync::{Arc, Mutex}};
 
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Room {
-    pub n: String,
-    pub s: String,
-    pub p: Vec<String>,
+/// Secure storage keeps RoomSpec JSON; the QR encoder alone has a capacity limit.
+pub fn decode_room(input: &str) -> Result<RoomSpec, RoomError> {
+    if input.trim_start().starts_with('{') {
+        serde_json::from_str::<RoomSpec>(input).map_err(|_| RoomError::InvalidCode)?.normalized()
+    } else {
+        decode_code(input)
+    }
 }
 
-pub fn decode_room(code: &str) -> Result<Room> {
-    ensure!(code.len() <= 512, "room code too long");
-    let body = code.strip_prefix("rcet1:").ok_or_else(|| anyhow::anyhow!("invalid room prefix"))?;
-    // Canonical unpadded base64url; no permissive padding or tail bits.
-    let (mut bits, mut acc) = (0u8, 0u16);
-    let mut bytes = Vec::with_capacity(body.len() * 3 / 4);
-    for c in body.bytes() {
-        let v = match c {
-            b'A'..=b'Z' => c - b'A', b'a'..=b'z' => c - b'a' + 26,
-            b'0'..=b'9' => c - b'0' + 52, b'-' => 62, b'_' => 63,
-            _ => anyhow::bail!("invalid room encoding"),
-        };
-        acc = acc << 6 | u16::from(v);
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            bytes.push((acc >> bits) as u8);
-            acc &= (1 << bits) - 1;
-        }
-    }
-    ensure!(bits < 6 && acc == 0, "invalid room encoding");
-    let room: Room = serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!("invalid room data"))?;
-    ensure!(!room.n.trim().is_empty() && !room.s.is_empty() && !room.p.is_empty(), "incomplete room");
-    for peer in &room.p {
-        ensure!(is_valid_peer_url(peer), "invalid room peer");
-    }
-    Ok(room)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Forward {
+    pub port: u16,
+    pub transport: Option<EasyTierTransport>,
 }
+pub type RoomPorts = BTreeMap<EndpointId, Forward>;
+pub type SharedRoomPorts = Arc<Mutex<RoomPorts>>;
 
-pub fn parse_status_peers(val: &serde_json::Value, me: EndpointId) -> Result<Vec<EndpointId>> {
+// An entry with no direct route still represents a visible room member.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RoomPath { Indirect, Direct(Option<EasyTierTransport>) }
+
+pub fn parse_status_peers(val: &serde_json::Value, me: EndpointId) -> Result<BTreeMap<EndpointId, RoomPath>> {
     ensure!(val["running"].as_bool() == Some(true), "plugin is not running");
-    let peers = val["peers"]
-        .as_array()
-        .ok_or_else(|| anyhow::anyhow!("plugin status missing peers"))?;
-    let mut seen = BTreeSet::new();
-    let mut out = Vec::new();
+    let peers = val["peers"].as_array().ok_or_else(|| anyhow::anyhow!("plugin status missing peers"))?;
+    let mut out = BTreeMap::new();
     for peer in peers {
-        let Some(id) = peer["hostname"]
-            .as_str()
-            .and_then(|h| h.strip_prefix("rc-"))
-            .and_then(|hex| hex.parse::<EndpointId>().ok())
-        else {
-            continue;
+        let Some(id) = peer["hostname"].as_str()
+            .and_then(|h| h.strip_prefix("rc-")).and_then(|s| s.parse::<EndpointId>().ok())
+        else { continue };
+        if id == me { continue; }
+        let path = if peer["direct"].as_bool() == Some(true) {
+            let transport = match peer["transport"].as_str() {
+                Some("udp") => Some(EasyTierTransport::Udp),
+                Some("tcp") => Some(EasyTierTransport::Tcp),
+                _ => None,
+            };
+            RoomPath::Direct(transport)
+        } else {
+            RoomPath::Indirect
         };
-        if id != me && seen.insert(id) {
-            out.push(id);
-        }
+        out.insert(id, path);
     }
     Ok(out)
+}
+
+#[cfg(any(test, target_os = "android", target_env = "ohos", target_os = "ios"))]
+pub(crate) fn room_forwards(
+    peers: BTreeMap<EndpointId, RoomPath>, cached: &RoomPorts, mut ensure: impl FnMut(EndpointId) -> Option<u16>,
+) -> BTreeMap<EndpointId, Option<Forward>> {
+    peers.into_iter().map(|(id, path)| {
+        let forward = match path {
+            RoomPath::Indirect => None,
+            RoomPath::Direct(transport) => cached.get(&id).map(|f| f.port)
+                .or_else(|| ensure(id)).map(|port| Forward { port, transport }),
+        };
+        (id, forward)
+    }).collect()
 }
 
 #[cfg(any(target_os = "android", target_env = "ohos"))]
@@ -156,7 +156,7 @@ mod native {
             Ok(port as u16)
         }
 
-        pub fn status_peers(&self, me: EndpointId) -> Result<Vec<EndpointId>> {
+        pub fn status_peers(&self, me: EndpointId) -> Result<BTreeMap<EndpointId, RoomPath>> {
             let val = self.status_value()?;
             parse_status_peers(&val, me)
         }
@@ -216,7 +216,7 @@ mod native {
             Ok(port as u16)
         }
 
-        pub fn status_peers(&self, me: EndpointId) -> Result<Vec<EndpointId>> {
+        pub fn status_peers(&self, me: EndpointId) -> Result<BTreeMap<EndpointId, RoomPath>> {
             let val = self.status_value()?;
             parse_status_peers(&val, me)
         }
@@ -250,7 +250,7 @@ impl Api {
     pub fn load(_: &Path) -> Result<&'static Self> { anyhow::bail!("EasyTier unavailable") }
     pub fn start(&self, _: &str) -> Result<()> { anyhow::bail!("EasyTier unavailable") }
     pub fn ensure_forward(&self, _: &str) -> Result<u16> { anyhow::bail!("EasyTier unavailable") }
-    pub fn status_peers(&self, _: EndpointId) -> Result<Vec<EndpointId>> { anyhow::bail!("EasyTier unavailable") }
+    pub fn status_peers(&self, _: EndpointId) -> Result<BTreeMap<EndpointId, RoomPath>> { anyhow::bail!("EasyTier unavailable") }
     pub fn stop(&self) -> Result<()> { Ok(()) }
 }
 
@@ -262,7 +262,7 @@ mod tests {
     #[test]
     fn canonical_room_code_only() {
         let code = "rcet1:eyJuIjoiYSIsInMiOiJiIiwicCI6WyJ0Y3A6Ly94OjEiXX0";
-        assert_eq!(decode_room(code).unwrap().p, ["tcp://x:1"]);
+        assert_eq!(decode_room(code).unwrap().peer_urls(), ["tcp://x:1"]);
         for bad in [format!("{code}="), format!("{code}A"), "rc1:x".into(), format!("rcet1:{}", "x".repeat(507))] {
             assert!(decode_room(&bad).is_err());
         }
@@ -307,6 +307,30 @@ mod tests {
     }
 
     #[test]
+    fn status_controls_forward_creation_and_reports_underlay() {
+        let me = SecretKey::from_bytes(&[1; 32]).public();
+        let id = SecretKey::from_bytes(&[2; 32]).public();
+        let status = |peer| parse_status_peers(&serde_json::json!({"running":true,"peers":[peer]}), me).unwrap();
+        let mut peer = serde_json::json!({"hostname":format!("rc-{id}"),"direct":true});
+        assert_eq!(status(peer.clone())[&id], RoomPath::Direct(None));
+        peer["transport"] = "udp".into();
+        assert_eq!(status(peer.clone())[&id], RoomPath::Direct(Some(EasyTierTransport::Udp)));
+        peer["transport"] = "tcp".into();
+        assert_eq!(status(peer.clone())[&id], RoomPath::Direct(Some(EasyTierTransport::Tcp)));
+        peer["transport"] = serde_json::Value::Null;
+        assert_eq!(status(peer.clone())[&id], RoomPath::Direct(None));
+        let direct = room_forwards(status(peer.clone()), &RoomPorts::new(), |target| { assert_eq!(target,id); Some(88) });
+        assert_eq!(direct[&id], Some(Forward {port:88,transport:None}));
+        assert_eq!(room_forwards(status(peer.clone()), &RoomPorts::new(), |_| None)[&id], None);
+        let cached = RoomPorts::from([(id, direct[&id].unwrap())]);
+        peer["transport"] = "tcp".into();
+        assert_eq!(room_forwards(status(peer.clone()), &cached, |_| panic!("already forwarded"))[&id],
+                   Some(Forward {port:88,transport:Some(EasyTierTransport::Tcp)}));
+        peer["direct"] = false.into();
+        assert_eq!(room_forwards(status(peer), &cached, |_| panic!("indirect member"))[&id], None);
+    }
+
+    #[test]
     fn parse_status_peers_filters_self_and_invalid() {
         let me = SecretKey::from_bytes(&[1; 32]).public();
         let other = SecretKey::from_bytes(&[2; 32]).public();
@@ -320,7 +344,7 @@ mod tests {
                 {"hostname": "rc-bad"}
             ]
         });
-        assert_eq!(parse_status_peers(&val, me).unwrap(), vec![other]);
+        assert_eq!(parse_status_peers(&val, me).unwrap(), BTreeMap::from([(other, RoomPath::Indirect)]));
         assert!(parse_status_peers(&serde_json::json!({"running": false, "peers": []}), me).is_err());
     }
 }

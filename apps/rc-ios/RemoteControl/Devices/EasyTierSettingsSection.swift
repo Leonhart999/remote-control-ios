@@ -1,25 +1,24 @@
+import CoreImage.CIFilterBuiltins
 import SwiftUI
 import UIKit
 
 /// Built-in EasyTier mesh room settings (compiled into the app; no plugin download/install UI).
 struct EasyTierSettingsSection: View {
     @ObservedObject var model: AppModel
-    @Binding var peers: [String]
+    @Binding var peers: [EasyTierRoom.Peer]
     @Binding var pendingScannedCode: String?
     let onScanQR: () -> Void
     let onEditNodes: () -> Void
+    let onShareCode: (String) -> Void
+    @State private var secureMode = false
     @State private var roomName = ""
     @State private var roomSecret = ""
     @State private var showSecret = false
     @State private var feedback: Feedback?
     @State private var loaded = false
 
-    private var hasValidDraft: Bool {
-        EasyTierRoomCodec.encode(draftRoom) != nil
-    }
-
     private var draftRoom: EasyTierRoom {
-        EasyTierRoom(name: roomName, secret: roomSecret, peers: peers)
+        EasyTierRoom(name: roomName, secret: roomSecret, peers: peers, secureMode: secureMode)
     }
 
     private var enabledBinding: Binding<Bool> {
@@ -77,6 +76,13 @@ struct EasyTierSettingsSection: View {
                 Label(model.tr("房间密码", "Room Password"), systemImage: "key")
             }
 
+            Toggle(isOn: $secureMode) {
+                Label(model.tr("安全模式", "Secure mode"), systemImage: "lock.shield")
+            }
+            Toggle(isOn: Binding(get: { model.easyTierIPv6 }, set: model.setEasyTierIPv6)) {
+                Label(model.tr("允许 IPv6 直连", "Allow direct IPv6"), systemImage: "network")
+            }
+
             Button(action: onEditNodes) {
                 LabeledContent {
                     Text(model.tr("\(peers.count) 个节点", "\(peers.count) nodes"))
@@ -110,7 +116,24 @@ struct EasyTierSettingsSection: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
-                .disabled(!hasValidDraft)
+                .disabled(roomName.isEmpty || roomSecret.isEmpty || peers.isEmpty)
+            }
+
+            Button {
+                do {
+                    let code = try model.bridge.rooms.encode(draftRoom)
+                    feedback = nil
+                    onShareCode(code)
+                } catch let error as EasyTierRoomRPC.Failure where error.field == "code" {
+                    feedback = Feedback(ok: false, message: model.tr(
+                        "房间分享码超过 512 字符，无法生成二维码。仍可在本机保存完整房间。",
+                        "The share code exceeds 512 characters. You can still save the full room on this device."
+                    ))
+                } catch {
+                    feedback = Feedback(ok: false, message: model.tr("请检查房间名称、密码和节点", "Check the room name, password, and nodes."))
+                }
+            } label: {
+                Label(model.tr("显示房间分享码", "Show room share code"), systemImage: "qrcode")
             }
 
             if model.easyTierRoomUnavailable {
@@ -149,9 +172,9 @@ struct EasyTierSettingsSection: View {
     private func syncFromModel() {
         roomName = model.easyTierRoom.name
         roomSecret = model.easyTierRoom.secret
-        peers = model.easyTierRoom.peers.isEmpty ? EasyTierPublicPeer.defaultURLs : model.easyTierRoom.peers
+        peers = model.easyTierRoom.peers
+        secureMode = model.easyTierRoom.secureMode
     }
-
 
     private func importRoomCode(_ raw: String) {
         let result = model.applyEasyTierRoomCode(raw, enable: true)
@@ -165,31 +188,28 @@ struct EasyTierSettingsSection: View {
 /// Manages preset public EasyTier nodes and user-added custom nodes.
 struct EasyTierNodesSheet: View {
     @ObservedObject var model: AppModel
-    @Binding var peers: [String]
+    @Binding var peers: [EasyTierRoom.Peer]
     @Environment(\.dismiss) private var dismiss
     @State private var customURL = ""
     @State private var errorText: String?
 
-    private var presetURLSet: Set<String> {
-        Set(EasyTierPublicPeer.defaultURLs)
-    }
-
-    private var customPeers: [String] {
-        peers.filter { !presetURLSet.contains($0) }
+    private var customPeers: [EasyTierRoom.Peer] {
+        let publicURIs = Set(model.easyTierPublicPeers.map(\.uri))
+        return peers.filter { $0.publicKey != nil || !publicURIs.contains($0.uri) }
     }
 
     var body: some View {
         NavigationStack {
             Form {
                 Section(model.tr("内置公共节点", "Built-in Public Nodes")) {
-                    ForEach(EasyTierPublicPeer.presets) { preset in
+                    ForEach(model.easyTierPublicPeers) { preset in
                         Toggle(isOn: Binding(
-                            get: { peers.contains(preset.url) },
-                            set: { on in togglePreset(preset.url, enabled: on) }
+                            get: { peers.contains(EasyTierRoom.Peer(uri: preset.uri)) },
+                            set: { on in togglePreset(preset.uri, enabled: on) }
                         )) {
                             VStack(alignment: .leading, spacing: 2) {
-                                Text(preset.label(isEnglish: model.isEnglish))
-                                Text(preset.url)
+                                Text(model.isEnglish ? preset.labelEn : preset.labelZh)
+                                Text(preset.uri)
                                     .font(.system(.caption, design: .monospaced))
                                     .foregroundStyle(.secondary)
                             }
@@ -198,15 +218,15 @@ struct EasyTierNodesSheet: View {
                 }
 
                 Section {
-                    ForEach(customPeers, id: \.self) { url in
+                    ForEach(customPeers, id: \.self) { peer in
                         HStack {
-                            Text(url)
+                            Text(peer.line)
                                 .font(.system(.footnote, design: .monospaced))
                                 .lineLimit(1)
                                 .truncationMode(.middle)
                             Spacer()
                             Button(role: .destructive) {
-                                peers.removeAll { $0 == url }
+                                peers.removeAll { $0 == peer }
                             } label: {
                                 Image(systemName: "trash")
                             }
@@ -233,7 +253,7 @@ struct EasyTierNodesSheet: View {
                 } header: {
                     Text(model.tr("自定义节点", "Custom Nodes"))
                 } footer: {
-                    Text(model.tr("仅支持 tcp://host:port 或 udp://host:port 格式。", "Supports tcp://host:port or udp://host:port."))
+                    Text(model.tr("支持 tcp、udp、ws、wss、wg、quic；可在地址末尾加 #pubkey=<base64>。", "Use tcp, udp, ws, wss, wg, or quic. Append #pubkey=<base64> to pin a public key."))
                 }
             }
             .navigationTitle(model.tr("EasyTier 节点", "EasyTier Nodes"))
@@ -249,22 +269,65 @@ struct EasyTierNodesSheet: View {
 
     private func togglePreset(_ url: String, enabled: Bool) {
         if enabled {
-            if !peers.contains(url) { peers.append(url) }
+            addPeer(url)
         } else {
-            peers.removeAll { $0 == url }
+            peers.removeAll { $0 == EasyTierRoom.Peer(uri: url) }
+            errorText = nil
         }
     }
 
     private func addCustomPeer() {
-        let trimmed = customURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard EasyTierRoomCodec.isValidPeerURL(trimmed) else {
-            errorText = model.tr("节点地址格式无效，支持 tcp/udp/ws/wss/wg/quic://host:port", "Invalid node URL. Use tcp/udp/ws/wss/wg/quic://host:port.")
-            return
+        addPeer(customURL.trimmingCharacters(in: .whitespacesAndNewlines))
+        if errorText == nil { customURL = "" }
+    }
+
+    private func addPeer(_ line: String) {
+        do {
+            peers = try model.bridge.rooms.parsePeers(peers.map(\.line) + [line])
+            errorText = nil
+        } catch let error as EasyTierRoomRPC.Failure where error.field == "peers.public_key" {
+            errorText = model.tr("公钥无效，或该节点已有不同的公钥", "Invalid public key or conflicting key for this node.")
+        } catch {
+            errorText = model.tr("节点地址格式无效", "Invalid node URL.")
         }
-        if !peers.contains(trimmed) {
-            peers.append(trimmed)
+    }
+}
+
+struct EasyTierRoomShareSheet: View {
+    let model: AppModel
+    let code: String
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: Theme.Spacing.l) {
+                if let image = qrImage {
+                    Image(decorative: image, scale: 1)
+                        .interpolation(.none).resizable().scaledToFit()
+                        .padding(24).background(.white)
+                        .frame(maxWidth: 320, maxHeight: 320)
+                }
+                Text(model.tr("分享码包含房间密码，仅分享给受信任的人。", "This code includes the room password. Share it only with people you trust."))
+                    .font(.footnote).foregroundStyle(.secondary)
+                ShareLink(item: code) {
+                    Label(model.tr("分享房间码", "Share room code"), systemImage: "square.and.arrow.up")
+                }
+            }
+            .padding()
+            .navigationTitle(model.tr("房间二维码", "Room QR code"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(model.tr("完成", "Done")) { dismiss() }
+                }
+            }
         }
-        customURL = ""
-        errorText = nil
+    }
+
+    private var qrImage: CGImage? {
+        let filter = CIFilter.qrCodeGenerator()
+        filter.message = Data(code.utf8)
+        guard let output = filter.outputImage else { return nil }
+        return CIContext().createCGImage(output, from: output.extent)
     }
 }

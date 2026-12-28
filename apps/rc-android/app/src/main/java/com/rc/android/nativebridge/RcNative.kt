@@ -160,10 +160,7 @@ object RcNative {
     fun renameDevice(idHex: String, alias: String) = deviceCommand("rename_device", idHex) { put("alias", alias) }
     fun triggerScan() = command("trigger_scan")
     fun networkChanged() = command("network_changed")
-    fun decodeRoom(code: String): String {
-        val reply = dispatch("decode_room") { put("code", code) }
-        return if (reply.optBoolean("ok", false)) reply.optJSONObject("room")?.toString().orEmpty() else ""
-    }
+    internal val rooms = EasyTierRooms(::dispatchJson)
     fun setEasyTier(code: String): Boolean = commandOk("set_easytier") { put("code", code) }
     fun setPublicRelays(enabled: Boolean) = command("set_public_relays") { put("enabled", enabled) }
     fun setOwnRelayEnabled(url: String, enabled: Boolean) = command("set_own_relay_enabled") {

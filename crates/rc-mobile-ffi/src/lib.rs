@@ -45,7 +45,6 @@ use std::{
 
 use rc_mobile::{
     clipboard_policy::ClipboardLimits,
-    easytier_plugin,
     engine::Engine,
     ffi_common::{cs, ffi_guard as ffi, free_c_string, out},
     i18n, net_util,
@@ -263,7 +262,6 @@ enum PreInitCommand {
     ParseQr { raw: String },
     ParseHostPort { input: String },
     NormalizeAlias { alias: String },
-    DecodeRoom { code: String },
     SetDnsServers { csv: String },
     SetBroadcasts { csv: String },
     SetLocalSubnets { csv: String },
@@ -272,6 +270,8 @@ enum PreInitCommand {
     Shutdown {},
     OnBackground {},
     OnForeground {},
+    #[serde(untagged)]
+    Room(rpc::RoomCommand),
 }
 
 #[derive(Default)]
@@ -826,10 +826,7 @@ pub unsafe extern "C" fn rc_dispatch_json(req_json: *const c_char) -> *mut c_cha
                     PreInitCommand::NormalizeAlias { alias } => {
                         json!({"ok": true, "alias": qr_pairing::normalize_alias(&alias)})
                     }
-                    PreInitCommand::DecodeRoom { code } => match easytier_plugin::decode_room(&code) {
-                        Ok(room) => json!({"ok": true, "room": room}),
-                        Err(e) => json!({"ok": false, "error": format!("{e:#}")}),
-                    },
+                    PreInitCommand::Room(cmd) => cmd.run(),
                     PreInitCommand::SetDnsServers { csv } => {
                         let ips: Vec<IpAddr> = csv
                             .split(|c: char| c == ',' || c.is_whitespace())
@@ -1649,8 +1646,35 @@ mod tests {
         let room_code = "rcet1:eyJuIjoiYSIsInMiOiJiIiwicCI6WyJ0Y3A6Ly94OjEiXX0";
         let room = dispatch(&json!({"op":"decode_room","code": room_code}).to_string());
         assert_eq!(room["ok"], true);
-        assert_eq!(room["room"]["n"], "a");
-        assert_eq!(room["room"]["s"], "b");
+        assert_eq!(room["room"]["name"], "a");
+        assert_eq!(room["room"]["secret"], "b");
+        let run = |q: serde_json::Value| dispatch(&q.to_string());
+        let presets = run(json!({"op":"public_peers"}));
+        assert!(presets["peers"].as_array().unwrap().iter().all(|p| p["id"].is_string() && p["uri"].is_string()
+            && p["label_en"].is_string() && p["label_zh"].is_string()));
+        let urls: Vec<_> = presets["peers"].as_array().unwrap().iter().map(|p| p["uri"].clone()).collect();
+        assert_eq!(run(json!({"op":"parse_room_peers","peers":urls}))["peers"].as_array().unwrap().len(), 4);
+        let pin = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+        let peer = format!("ws://HOST/#pubkey={pin}");
+        let peers = run(json!({"op":"parse_room_peers","peers":[&peer,&peer]}));
+        assert_eq!(peers["peers"], json!([{"uri":"ws://host:80","public_key":pin}]));
+        let mut spec = json!({"name":" lab ","secret":" synthetic ","peers":peers["peers"],"secure_mode":true});
+        let normalized = run(json!({"op":"normalize_room","room":spec}))["room"].clone();
+        assert_eq!(normalized["name"], "lab");
+        assert_eq!(normalized["secret"], " synthetic ");
+        let encoded = run(json!({"op":"encode_room","room":spec}));
+        assert_eq!(run(json!({"op":"decode_room","code":encoded["code"]}))["room"], normalized);
+        assert_eq!(run(json!({"op":"decode_room","code":spec.to_string()}))["room"], normalized);
+        spec["secret"] = "x".repeat(600).into();
+        assert_eq!(run(json!({"op":"decode_room","code":spec.to_string()}))["room"]["secret"], spec["secret"]);
+        assert_eq!(run(json!({"op":"encode_room","room":spec}))["field"], "code");
+        for (field, value) in [("name",json!(" ")), ("secret",json!("")), ("peers",json!([]))] {
+            let mut invalid = normalized.clone();
+            invalid[field] = value;
+            assert_eq!(run(json!({"op":"normalize_room","room":invalid}))["field"],field);
+        }
+        assert_eq!(run(json!({"op":"parse_room_peers","peers":["not-a-url"]}))["field"], "peers.uri");
+        assert_eq!(run(json!({"op":"parse_room_peers","peers":["ws://x#pubkey=bad"]}))["field"],"peers.public_key");
         let bad_room = dispatch(r#"{"op":"decode_room","code":"bad"}"#);
         assert_eq!(bad_room["ok"], false);
         let extra_room = dispatch(&json!({"op":"decode_room","code": room_code,"extra":1}).to_string());
