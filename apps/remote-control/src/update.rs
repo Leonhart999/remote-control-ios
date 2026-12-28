@@ -1552,6 +1552,7 @@ fn find_extracted_app(staging_dir: &Path) -> Result<PathBuf> {
 #[derive(Debug, PartialEq, Eq)]
 enum MacSigningIdentity {
     AdHoc,
+    SelfSigned(String),
     Team(String),
 }
 
@@ -1572,9 +1573,18 @@ fn parse_codesign_identity(stderr: &str) -> Option<MacSigningIdentity> {
 }
 
 #[cfg(any(target_os = "macos", test))]
+fn parse_designated_leaf_hash(output: &str) -> Option<String> {
+    const NEEDLE: &str = "certificate leaf = H\"";
+    let rest = output.split_once(NEEDLE)?.1;
+    let hex = rest.split_once('"')?.0.trim();
+    (!hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| hex.to_ascii_lowercase())
+}
+
+#[cfg(any(target_os = "macos", test))]
 fn verify_signing_continuity(current: Option<&MacSigningIdentity>, candidate: Option<&MacSigningIdentity>) -> Result<()> {
-    if let Some(MacSigningIdentity::Team(cur_team)) = current {
-        match candidate {
+    match current {
+        Some(MacSigningIdentity::Team(cur_team)) => match candidate {
             Some(MacSigningIdentity::Team(new_team)) if new_team == cur_team => {}
             Some(MacSigningIdentity::Team(new_team)) => {
                 bail!("update bundle TeamIdentifier mismatch: current {cur_team}, candidate {new_team}");
@@ -1582,7 +1592,18 @@ fn verify_signing_continuity(current: Option<&MacSigningIdentity>, candidate: Op
             _ => {
                 bail!("refusing to replace signed bundle (TeamIdentifier={cur_team}) with ad-hoc/unsigned update");
             }
-        }
+        },
+        Some(MacSigningIdentity::SelfSigned(cur_leaf)) => match candidate {
+            Some(MacSigningIdentity::SelfSigned(new_leaf)) if new_leaf == cur_leaf => {}
+            Some(MacSigningIdentity::Team(_)) => {}
+            Some(MacSigningIdentity::SelfSigned(new_leaf)) => {
+                bail!("update bundle self-signed certificate mismatch: current {cur_leaf}, candidate {new_leaf}");
+            }
+            _ => {
+                bail!("refusing to replace self-signed bundle ({cur_leaf}) with ad-hoc/unsigned update");
+            }
+        },
+        _ => {}
     }
     Ok(())
 }
@@ -1593,7 +1614,16 @@ fn read_bundle_signing_identity(app_bundle: &Path) -> Option<MacSigningIdentity>
     if !out.status.success() {
         return None;
     }
-    parse_codesign_identity(&String::from_utf8_lossy(&out.stderr))
+    if let Some(id) = parse_codesign_identity(&String::from_utf8_lossy(&out.stderr)) {
+        return Some(id);
+    }
+    let dr = Command::new("/usr/bin/codesign").args(["-d", "-r-"]).arg(app_bundle).output().ok()?;
+    if !dr.status.success() {
+        return None;
+    }
+    parse_designated_leaf_hash(&String::from_utf8_lossy(&dr.stdout))
+        .or_else(|| parse_designated_leaf_hash(&String::from_utf8_lossy(&dr.stderr)))
+        .map(MacSigningIdentity::SelfSigned)
 }
 
 #[cfg(target_os = "macos")]
@@ -2419,6 +2449,24 @@ mod tests {
         assert!(verify_signing_continuity(cur.as_ref(), None).is_err());
         assert!(verify_signing_continuity(ah.as_ref(), ah.as_ref()).is_ok());
         assert!(verify_signing_continuity(ah.as_ref(), same.as_ref()).is_ok());
+
+        let dr = "designated => identifier \"com.rc.remote-control\" and certificate leaf = H\"0123456789ABCDEF0123456789abcdef01234567\"\n";
+        assert_eq!(
+            parse_designated_leaf_hash(dr),
+            Some("0123456789abcdef0123456789abcdef01234567".into())
+        );
+        assert_eq!(parse_designated_leaf_hash("designated => cdhash H\"abcd\"\n"), None);
+
+        let ss = Some(MacSigningIdentity::SelfSigned("0123456789abcdef".into()));
+        let ss_same = Some(MacSigningIdentity::SelfSigned("0123456789abcdef".into()));
+        let ss_other = Some(MacSigningIdentity::SelfSigned("fedcba9876543210".into()));
+        assert!(verify_signing_continuity(ah.as_ref(), ss.as_ref()).is_ok());
+        assert!(verify_signing_continuity(ss.as_ref(), ss_same.as_ref()).is_ok());
+        assert!(verify_signing_continuity(ss.as_ref(), cur.as_ref()).is_ok());
+        assert!(verify_signing_continuity(ss.as_ref(), ss_other.as_ref()).is_err());
+        assert!(verify_signing_continuity(ss.as_ref(), ah.as_ref()).is_err());
+        assert!(verify_signing_continuity(ss.as_ref(), None).is_err());
+        assert!(verify_signing_continuity(cur.as_ref(), ss.as_ref()).is_err());
     }
 
     #[cfg(target_os = "macos")]

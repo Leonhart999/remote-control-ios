@@ -8,12 +8,13 @@
 # binary:     default target/debug/remote-control (build it first)
 # output dir: default target/macos
 # RC_BUILD_VERSION   the version to write (default: the workspace version)
-# RC_SIGN_MODE       debug (default for local builds and existing CI artifacts)
+# RC_SIGN_MODE       debug (default for local builds and ad-hoc CI artifacts),
+#                    self-signed (fixed self-signed cert in CI to keep TCC grants),
 #                    or release (requires a Developer ID Application identity).
 #                    This is independent of Cargo's optimization profile.
 # RC_SIGN_IDENTITY   codesign identity. In debug mode, prefer the fixed
 #                    dev-cert.sh identity to keep TCC grants, else ad hoc.
-# RC_SIGN_KEYCHAIN   optional keychain for Developer ID release signing.
+# RC_SIGN_KEYCHAIN   optional keychain for self-signed or release signing.
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -38,6 +39,16 @@ case "$mode" in
             echo "warning: debug ad-hoc signature, not for distribution (use RC_SIGN_MODE=release with RC_SIGN_IDENTITY)" >&2
         fi
         ;;
+    self-signed)
+        if [[ -z "$identity" || "$identity" == "-" ]]; then
+            echo "self-signed signing requires a non-empty RC_SIGN_IDENTITY (not '-')" >&2
+            exit 1
+        fi
+        sign_args=(--timestamp=none)
+        if [[ -n "${RC_SIGN_KEYCHAIN:-}" ]]; then
+            sign_args+=(--keychain "$RC_SIGN_KEYCHAIN")
+        fi
+        ;;
     release)
         if [[ "$identity" != "Developer ID Application:"*[![:space:]]* ]]; then
             echo "release signing requires RC_SIGN_IDENTITY to start with 'Developer ID Application:' followed by a name" >&2
@@ -48,7 +59,7 @@ case "$mode" in
             sign_args+=(--keychain "$RC_SIGN_KEYCHAIN")
         fi
         ;;
-    *) echo "RC_SIGN_MODE must be debug or release" >&2; exit 1 ;;
+    *) echo "RC_SIGN_MODE must be debug, self-signed, or release" >&2; exit 1 ;;
 esac
 
 [ -x "$bin" ] || { echo "no binary at $bin (cargo build -p remote-control first)" >&2; exit 1; }
@@ -84,6 +95,12 @@ codesign --force --sign "$identity" ${sign_args[@]+"${sign_args[@]}"} --identifi
 if [ "$mode" = release ]; then
     # Check the resolved leaf too; the supplied identity is only a search string.
     codesign --verify --deep --strict -R='anchor apple generic and certificate leaf[subject.CN] = "Developer ID Application:"*' "$app"
+elif [ "$mode" = self-signed ]; then
+    codesign --verify --deep --strict "$app"
+    if ! codesign -d -r- "$app" 2>&1 | grep -q 'certificate leaf = H"'; then
+        echo "expected self-signed designated requirement pinned to certificate leaf" >&2
+        exit 1
+    fi
 else
     codesign --verify --deep --strict "$app"
 fi

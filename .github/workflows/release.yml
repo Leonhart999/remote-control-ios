@@ -460,7 +460,7 @@ jobs:
           set -euo pipefail
           if [[ -z "$CERT_P12_B64" || -z "$CERT_PASSWORD" || -z "$SIGN_IDENTITY" ]]; then
             echo 'mode=debug' >> "$GITHUB_OUTPUT"
-            echo '::warning::Developer ID credentials incomplete; using ad-hoc signing (not notarized).'
+            echo '::warning::macOS signing credentials incomplete; using ad-hoc signing (not notarized).'
             echo 'macOS: ad-hoc signing; not notarized.' >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
@@ -482,7 +482,12 @@ jobs:
           kc = sys.argv[1]
           subprocess.run([*cmd, "-s", kc, *(p for p in existing if p != kc)], check=True)
           PY
-          echo 'mode=release' >> "$GITHUB_OUTPUT"
+          if [[ "$SIGN_IDENTITY" == "Developer ID Application:"*[![:space:]]* ]]; then
+            echo 'mode=release' >> "$GITHUB_OUTPUT"
+          else
+            echo 'mode=self-signed' >> "$GITHUB_OUTPUT"
+            echo 'macOS: fixed self-signed certificate; not notarized.' >> "$GITHUB_STEP_SUMMARY"
+          fi
 
       - name: Sign and verify Remote Control.app
         id: verify
@@ -496,14 +501,21 @@ jobs:
           if [[ "$RC_SIGN_MODE" == release ]]; then
             export RC_SIGN_KEYCHAIN="$RC_SIGN_TEMP/signing.keychain-db"
             signed=true
+            sign_state=release
+          elif [[ "$RC_SIGN_MODE" == self-signed ]]; then
+            export RC_SIGN_KEYCHAIN="$RC_SIGN_TEMP/signing.keychain-db"
+            signed=false
+            sign_state=self-signed
           else
             export RC_SIGN_IDENTITY=-
             signed=false
+            sign_state=ad-hoc
           fi
           out="target/macos-${{ matrix.arch }}"
           bash apps/remote-control/macos/make-app.sh "target/${{ matrix.target }}/release/remote-control" "$out"
           codesign --verify --deep --strict --verbose=2 "$out/Remote Control.app"
           echo "signed=$signed" >> "$GITHUB_OUTPUT"
+          echo "sign_state=$sign_state" >> "$GITHUB_OUTPUT"
 
       - name: Notarize and verify Remote Control.app
         id: notary
@@ -579,13 +591,14 @@ jobs:
 
       - name: Record verification state for this architecture
         env:
-          SIGNED: ${{ steps.verify.outputs.signed }}
+          SIGN_STATE: ${{ steps.verify.outputs.sign_state }}
           NOTARIZED: ${{ steps.notary.outputs.notarized || 'false' }}
         run: |
-          case "$SIGNED:$NOTARIZED" in
-            true:true) state=notarized ;;
-            true:false) state=signed ;;
-            false:false) state=ad-hoc ;;
+          case "$SIGN_STATE:$NOTARIZED" in
+            release:true) state=notarized ;;
+            release:false) state=signed ;;
+            self-signed:false) state=self-signed ;;
+            ad-hoc:false) state=ad-hoc ;;
             *) echo 'Missing or inconsistent signing status' >&2; exit 1 ;;
           esac
           printf '%s\n' "$state" > "$RUNNER_TEMP/status-${{ matrix.arch }}.txt"
@@ -1132,7 +1145,7 @@ jobs:
             echo 'Missing or mismatched macOS verification states; refusing to publish' >&2
             exit 1
           fi
-          for state in notarized signed ad-hoc; do
+          for state in notarized signed self-signed ad-hoc; do
             if cmp -s "$arm" <(printf '%s\n' "$state"); then
               echo "state=$state" >> "$GITHUB_OUTPUT"
               exit 0
@@ -1245,6 +1258,8 @@ jobs:
                 echo '> 两个架构均通过 Developer ID 签名和 Apple 公证，直接打开即可。'
               elif [[ "$MAC_STATUS" == signed ]]; then
                 echo '> 已使用 Developer ID 签名，但未经 Apple 公证。若系统拦截，建议改用已公证版本。'
+              elif [[ "$MAC_STATUS" == self-signed ]]; then
+                echo '> 已使用固定自签证书签名，未经 Apple 公证。首次打开时，请在「系统设置 → 隐私与安全性」选择「仍要打开」；后续应用内更新可直接保留录屏和辅助功能权限，无需重新授权（从旧版 ad-hoc 升级至此版本时需最后重新授权一次）。'
               elif [[ "$MAC_STATUS" == ad-hoc ]]; then
                 echo '> 此测试包只有 ad-hoc 签名，未经 Apple 公证。仅在已独立核实来源和完整性后，才在「系统设置 → 隐私与安全性」为本应用选择「仍要打开」；若系统报告损坏或恶意软件，请勿运行。每次升级后须重新授予录屏和辅助功能权限，并退出重开应用。'
               else
