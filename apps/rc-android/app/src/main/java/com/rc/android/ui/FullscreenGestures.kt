@@ -211,7 +211,7 @@ internal fun computeWindowAutoFocus(
     val cy = (ry + rh * 0.5f).coerceIn(0f, 1f)
     val rawPanX = (0.5f - cx) * scaledW
     val rawPanY = (0.5f - cy) * scaledH
-    val (clampedX, clampedY) = clampPanOffset(rawPanX, rawPanY, targetZoom, cw, ch, sw, sh)
+    val (clampedX, clampedY) = clampFlushPanOffset(rawPanX, rawPanY, targetZoom, cw, ch, sw, sh)
     return AutoFocusViewport(targetZoom, clampedX, clampedY)
 }
 
@@ -291,6 +291,34 @@ internal fun hostDesktopToScreenScale(
     return (baseW * zoom / desktopW).coerceAtLeast(0.01f)
 }
 
+private const val OVERSCROLL_KEEP_RATIO = 0.25f
+private const val OVERSCROLL_RAMP_ZOOM = 0.15f
+
+private fun clampOverscrollAxis(v: Float, image: Float, view: Float, scale: Float): Float {
+    val scaled = image * scale
+    val base = maxOf(0f, (scaled - view) * 0.5f)
+    val keep = minOf(view * OVERSCROLL_KEEP_RATIO, scaled)
+    val full = maxOf(0f, (scaled + view) * 0.5f - keep)
+    val t = ((scale - 1f) / OVERSCROLL_RAMP_ZOOM).coerceIn(0f, 1f)
+    val lim = maxOf(base, full * t)
+    return v.coerceIn(-lim, lim)
+}
+
+internal fun clampFlushPanOffset(
+    px: Float,
+    py: Float,
+    scale: Float,
+    cw: Float,
+    ch: Float,
+    sw: Int,
+    sh: Int,
+): Pair<Float, Float> {
+    val vr = computeVideoRect(cw, ch, sw, sh) ?: return 0f to 0f
+    val maxX = maxOf(0f, (vr.first * scale - cw) * 0.5f)
+    val maxY = maxOf(0f, (vr.second * scale - ch) * 0.5f)
+    return px.coerceIn(-maxX, maxX) to py.coerceIn(-maxY, maxY)
+}
+
 internal fun clampPanOffset(
     px: Float,
     py: Float,
@@ -301,9 +329,7 @@ internal fun clampPanOffset(
     sh: Int,
 ): Pair<Float, Float> {
     val vr = computeVideoRect(cw, ch, sw, sh) ?: return 0f to 0f
-    val maxX = minOf((scale - 1f) * vr.first, abs(vr.first * scale - cw)) * 0.5f
-    val maxY = minOf((scale - 1f) * vr.second, abs(vr.second * scale - ch)) * 0.5f
-    return px.coerceIn(-maxX, maxX) to py.coerceIn(-maxY, maxY)
+    return clampOverscrollAxis(px, vr.first, cw, scale) to clampOverscrollAxis(py, vr.second, ch, scale)
 }
 
 internal fun mapScreenToStream(

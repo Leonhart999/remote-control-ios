@@ -152,6 +152,11 @@ impl Surface {
             k.set_viewport(rect.viewport(self.density), local_shift_px);
             Self::drain(k, &mut self.cue, send);
         }
+        if (self.view.ime_lift_y - view.ime_lift_y).abs() > 1e-3
+            && (view.pan.y - self.view.pan.y).abs() > 1e-3
+        {
+            self.gesture.adjust_pinch_lift(self.view.pan.y - view.pan.y);
+        }
         self.view = view;
         self.vkbm_rect = rect;
         Ok(())

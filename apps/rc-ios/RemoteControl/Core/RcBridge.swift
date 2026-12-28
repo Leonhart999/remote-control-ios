@@ -417,6 +417,33 @@ final class RcBridge {
         ])
     }
 
+    func updateInputSurfaceView(
+        sessionToken: UInt64,
+        size: CGSize,
+        video: CGSize,
+        pan: CGPoint,
+        zoom: CGFloat,
+        imeLiftY: CGFloat,
+        cursor: CGPoint,
+        precisionHover: Bool
+    ) -> Bool {
+        guard sessionToken != 0, size.width > 0, size.height > 0,
+              video.width > 0, video.height > 0 else { return false }
+        return dispatchOk([
+            "op": "input_surface_view",
+            "token": NSNumber(value: sessionToken),
+            "view": [
+                "size": ["x": Double(size.width), "y": Double(size.height)],
+                "video": ["x": Double(video.width), "y": Double(video.height)],
+                "pan": ["x": Double(pan.x), "y": Double(pan.y)],
+                "zoom": Double(min(max(zoom, 1), 6)),
+                "ime_lift_y": Double(imeLiftY),
+                "cursor": ["x": Double(cursor.x), "y": Double(cursor.y)],
+                "precision_hover": precisionHover,
+            ],
+        ])
+    }
+
     func surfaceCursor(sessionToken: UInt64) -> CGPoint? {
         let reply = dispatchResponse(["op": "input_surface_snapshot", "token": NSNumber(value: sessionToken)])
         guard let snapshot = reply?["snapshot"] as? [String: Any],

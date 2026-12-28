@@ -73,8 +73,11 @@ final class LogicTests: XCTestCase {
         let stream = CGSize(width: 1920, height: 1080)
         XCTAssertEqual(ViewMapping.clampPan(CGPoint(x: 500, y: 500), scale: 1, container: container, stream: stream), .zero)
         let c = ViewMapping.clampPan(CGPoint(x: 5000, y: -5000), scale: 2, container: container, stream: stream)
-        XCTAssertEqual(c.x, 500, accuracy: 1e-6)
-        XCTAssertEqual(c.y, -62.5, accuracy: 1e-6)
+        XCTAssertEqual(c.x, 1250, accuracy: 1e-6)
+        XCTAssertEqual(c.y, -812.5, accuracy: 1e-6)
+        let flush = ViewMapping.clampFlushPan(CGPoint(x: 5000, y: -5000), scale: 2, container: container, stream: stream)
+        XCTAssertEqual(flush.x, 500, accuracy: 1e-6)
+        XCTAssertEqual(flush.y, -62.5, accuracy: 1e-6)
     }
 
     func testTrackpadCurveIsMonotonicAndCapped() {

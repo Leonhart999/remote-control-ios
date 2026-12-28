@@ -181,6 +181,37 @@ export function computeVideoRect(cw: number, ch: number, sw: number, sh: number)
   return [cw, cw / streamAspect];
 }
 
+const OVERSCROLL_KEEP_RATIO: number = 0.25;
+const OVERSCROLL_RAMP_ZOOM: number = 0.15;
+
+function clampOverscrollAxis(v: number, image: number, view: number, scale: number): number {
+  const scaled = image * scale;
+  const base = Math.max(0, (scaled - view) * 0.5);
+  const keep = Math.min(view * OVERSCROLL_KEEP_RATIO, scaled);
+  const full = Math.max(0, (scaled + view) * 0.5 - keep);
+  const t = clampNumber((scale - 1) / OVERSCROLL_RAMP_ZOOM, 0, 1);
+  const lim = Math.max(base, full * t);
+  return clampNumber(v, -lim, lim);
+}
+
+export function clampFlushPanOffset(
+  px: number,
+  py: number,
+  scale: number,
+  cw: number,
+  ch: number,
+  sw: number,
+  sh: number,
+): [number, number] {
+  const vr = computeVideoRect(cw, ch, sw, sh);
+  if (vr === null) {
+    return [0, 0];
+  }
+  const maxX = Math.max(0, (vr[0] * scale - cw) * 0.5);
+  const maxY = Math.max(0, (vr[1] * scale - ch) * 0.5);
+  return [clampNumber(px, -maxX, maxX), clampNumber(py, -maxY, maxY)];
+}
+
 export function clampPanOffset(
   px: number,
   py: number,
@@ -194,9 +225,10 @@ export function clampPanOffset(
   if (vr === null) {
     return [0, 0];
   }
-  const maxX = Math.min((scale - 1) * vr[0], Math.abs(vr[0] * scale - cw)) * 0.5;
-  const maxY = Math.min((scale - 1) * vr[1], Math.abs(vr[1] * scale - ch)) * 0.5;
-  return [clampNumber(px, -maxX, maxX), clampNumber(py, -maxY, maxY)];
+  return [
+    clampOverscrollAxis(px, vr[0], cw, scale),
+    clampOverscrollAxis(py, vr[1], ch, scale),
+  ];
 }
 
 export function computeWindowAutoFocus(
@@ -228,7 +260,7 @@ export function computeWindowAutoFocus(
   const cy = clampNumber(ry + rh * 0.5, 0, 1);
   const rawPanX = (0.5 - cx) * scaledW;
   const rawPanY = (0.5 - cy) * scaledH;
-  const clamped = clampPanOffset(rawPanX, rawPanY, targetZoom, cw, ch, sw, sh);
+  const clamped = clampFlushPanOffset(rawPanX, rawPanY, targetZoom, cw, ch, sw, sh);
   return new AutoFocusViewport(targetZoom, clamped[0], clamped[1]);
 }
 

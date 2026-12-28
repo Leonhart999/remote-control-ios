@@ -10,6 +10,10 @@ const SCROLL_GAIN_SPAN: f32 = 2.6;
 const SCROLL_FLING_MAX: f32 = 1500.;
 const SCROLL_FLING_MIN: f32 = 85.;
 const SCROLL_FLING_STOP: f32 = 22.;
+/// Minimum fraction of each viewport axis that remains occupied by the video when overscrolling.
+const OVERSCROLL_KEEP_RATIO: f32 = 0.25;
+/// Zoom span above 1.0 over which overscroll ramps linearly from 0 to full, avoiding snaps at 1.0x.
+const OVERSCROLL_RAMP_ZOOM: f32 = 0.15;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
@@ -108,7 +112,12 @@ impl View {
     }
     fn clamp(self, p: Point, zoom: f32) -> Point {
         let axis = |v: f32, image: f32, view: f32| {
-            let lim = ((zoom - 1.) * image).min((image * zoom - view).abs()) * 0.5;
+            let scaled = image * zoom;
+            let base = ((scaled - view) * 0.5).max(0.);
+            let keep = (view * OVERSCROLL_KEEP_RATIO).min(scaled);
+            let full = ((scaled + view) * 0.5 - keep).max(0.);
+            let t = ((zoom - 1.) / OVERSCROLL_RAMP_ZOOM).clamp(0., 1.);
+            let lim = base.max(full * t);
             v.clamp(-lim, lim)
         };
         Point::new(
@@ -164,7 +173,20 @@ impl View {
         };
         let delta = Point::new(axis(pos.x, self.size.x), axis(pos.y, self.size.y))
             * (14. * ms.min(50) as f32 / 16.);
-        if let Some(next) = self.pan_by(delta, emit) {
+        let flush = |cur: f32, next: f32, image: f32, view: f32| {
+            let lim = ((image * self.zoom - view) * 0.5).max(0.);
+            next.clamp((-lim).min(cur), lim.max(cur))
+        };
+        let pan = Point::new(
+            flush(self.pan.x, self.pan.x + delta.x, self.video.x, self.size.x),
+            flush(self.pan.y, self.pan.y + delta.y, self.video.y, self.size.y),
+        );
+        if pan != self.pan {
+            emit(Action::Viewport {
+                pan,
+                zoom: self.zoom,
+            });
+            let next = Self { pan, ..self };
             emit(Action::Cursor(next.norm(pos)));
         }
     }

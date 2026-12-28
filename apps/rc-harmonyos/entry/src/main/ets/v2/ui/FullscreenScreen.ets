@@ -449,6 +449,7 @@ export struct FullscreenScreen {
   private lastAutoFocusMonitor: number = -1;
   private lastAutoFocusHwnd: string = '';
   private lastDirectLiftAnchor: Offset | null = null;
+  private imeLiftSuppressed: boolean = false;
   @Local private gameMouseArmedOnMenuOpen: boolean = false;
   private gameMouseNoticeShown: boolean = false;
   private everConnected: boolean = false;
@@ -778,6 +779,7 @@ export struct FullscreenScreen {
 
   @Monitor('pcKeyboardOpen', 'morphImeMode', 'store.touchMode')
   onImeLiftDepsChanged(): void {
+    this.imeLiftSuppressed = false;
     if (!this.pcKeyboardOpen) {
       this.pcKbHeightVp = 0;
     }
@@ -1881,25 +1883,52 @@ export struct FullscreenScreen {
     this.playHaptic(this.store.feedbackPrefs.keyboardWheelHaptic);
   }
 
-  private updateViewport(nextZoom: number, nextPanX: number, nextPanY: number): void {
+  private updateViewport(nextZoom: number, nextPanX: number, nextPanY: number, trustCore: boolean = false): void {
     const clampedZoom = Math.max(1, Math.min(6, nextZoom));
-    const clamped = clampPanOffset(
-      nextPanX,
-      nextPanY,
-      clampedZoom,
-      this.containerWidth,
-      this.containerHeight,
-      this.store.streamMeta.width,
-      this.store.streamMeta.height,
-    );
+    const moved = clampedZoom !== this.zoomScale || nextPanX !== this.panX || nextPanY !== this.panY;
+    const activeLift = (moved && clampedZoom > 1.02 && !this.imeLiftSuppressed) ? this.imeLiftY : 0;
     this.zoomScale = clampedZoom;
-    this.panX = clamped[0];
-    this.panY = clamped[1];
+    if (Math.abs(activeLift) >= 0.5) {
+      this.imeLiftSuppressed = true;
+      const absorbed = clampPanOffset(
+        nextPanX,
+        nextPanY + activeLift,
+        clampedZoom,
+        this.containerWidth,
+        this.containerHeight,
+        this.store.streamMeta.width,
+        this.store.streamMeta.height,
+      );
+      this.panX = trustCore ? nextPanX : absorbed[0];
+      this.panY = absorbed[1];
+      this.imeLiftY = 0;
+      return;
+    }
+    if (clampedZoom <= 1.02) {
+      this.imeLiftSuppressed = false;
+    }
+    if (trustCore) {
+      this.panX = nextPanX;
+      this.panY = nextPanY;
+    } else {
+      const clamped = clampPanOffset(
+        nextPanX,
+        nextPanY,
+        clampedZoom,
+        this.containerWidth,
+        this.containerHeight,
+        this.store.streamMeta.width,
+        this.store.streamMeta.height,
+      );
+      this.panX = clamped[0];
+      this.panY = clamped[1];
+    }
     this.recomputeImeLift();
   }
 
   private resetViewport(): void {
     this.userAdjustedViewport = false;
+    this.imeLiftSuppressed = false;
     this.getUIContext().animateTo(
       { duration: 160, curve: Curve.EaseOut },
       (): void => {
@@ -1989,6 +2018,15 @@ export struct FullscreenScreen {
 
   private recomputeImeLift(): void {
     if (!this.keyboardAvoidNoneActive) {
+      if (this.imeLiftY !== 0) {
+        this.imeLiftY = 0;
+      }
+      return;
+    }
+    if (this.imeHeightVp <= 0 && (!this.pcKeyboardOpen || this.pcKbHeightVp <= 0)) {
+      this.imeLiftSuppressed = false;
+    }
+    if (this.imeLiftSuppressed) {
       if (this.imeLiftY !== 0) {
         this.imeLiftY = 0;
       }
@@ -2835,7 +2873,7 @@ export struct FullscreenScreen {
         blockedRect: (!this.inputBarOpen && !this.kbmEditorOpen && !this.gamepadEditing) ? this.capsuleRect : null,
         isTouchClaimed: (id: number): boolean => this.claimedGamepadTouchIds.has(id),
         onViewportChange: (zoom: number, px: number, py: number): void => {
-          this.updateViewport(zoom, px, py);
+          this.updateViewport(zoom, px, py, true);
         },
         onCursorNormChange: (nx: number, ny: number): void => {
           this.cursorNormX = nx;
@@ -2845,6 +2883,7 @@ export struct FullscreenScreen {
         onLastTapNormChange: (nx: number, ny: number): void => {
           this.lastTapNormX = nx;
           this.lastTapNormY = ny;
+          this.imeLiftSuppressed = false;
           this.recomputeImeLift();
         },
         onMouseMove: (nx: number, ny: number): void => {
@@ -3065,11 +3104,11 @@ export struct FullscreenScreen {
               if (dx !== 0 || dy !== 0) {
                 this.userAdjustedViewport = true;
                 const prevPanX = this.panX;
-                const prevPanY = this.panY;
-                this.updateViewport(this.zoomScale, prevPanX + dx, prevPanY + dy);
+                const prevEffectivePanY = this.panY + this.effectiveImeLiftY;
+                this.updateViewport(this.zoomScale, prevPanX + dx, this.panY + dy);
                 if (this.store.touchMode === TouchMode.Trackpad) {
                   const actualDx = this.panX - prevPanX;
-                  const actualDy = this.panY - prevPanY;
+                  const actualDy = (this.panY + this.effectiveImeLiftY) - prevEffectivePanY;
                   const rect = computeVideoRect(
                     cw,
                     ch,

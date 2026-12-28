@@ -350,4 +350,7 @@ impl Multi {
             emit(Action::PinchEnded);
         }
     }
+    pub fn adjust_lift(&mut self, delta: f32) {
+        self.previous_lift += delta;
+    }
 }

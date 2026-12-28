@@ -222,6 +222,13 @@ impl Gesture {
         }
     }
 
+    /// Rebase active pinch's cached lift when the host absorbs `ime_lift_y` into `pan.y` mid-gesture.
+    pub fn adjust_pinch_lift(&mut self, delta: f32) {
+        if let Active::Multi(m) = &mut self.active {
+            m.adjust_lift(delta);
+        }
+    }
+
     pub fn wants_vsync(&self) -> bool {
         self.fling.is_some() || self.direct_drag().is_some()
     }

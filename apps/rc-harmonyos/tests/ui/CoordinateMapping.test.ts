@@ -11,6 +11,7 @@ import {
   AutoFocusViewport,
   IntSize,
   Offset,
+  clampFlushPanOffset,
   clampPanOffset,
   computeCursorOverlayRect,
   computePinchPanStep,
@@ -50,9 +51,12 @@ test('ui/CoordinateMappingTest.zoomChecksTheDrawnCursorAndRechecksAfterImeLiftEn
 });
 
 test('ui/CoordinateMappingTest.portraitResizeReclampsLandscapePanAndCentersOffscreenPointer', () => {
-  const [x, y] = clampPanOffset(1450, 700, 3, 960, 1600, 1920, 1080);
-  near(x, 960, 0.01);
-  near(y, 10, 0.01);
+  const [x, y] = clampPanOffset(2000, 1500, 3, 960, 1600, 1920, 1080);
+  near(x, 1680, 0.01);
+  near(y, 1210, 0.01);
+  const [fx, fy] = clampFlushPanOffset(1450, 700, 3, 960, 1600, 1920, 1080);
+  near(fx, 960, 0.01);
+  near(fy, 10, 0.01);
   const center = offscreenCursorCenter(
     new HostCursor(),
     0.9,
@@ -60,11 +64,11 @@ test('ui/CoordinateMappingTest.portraitResizeReclampsLandscapePanAndCentersOffsc
     new IntSize(960, 1600),
     new StreamMeta(),
     3,
-    x,
-    y,
+    fx,
+    fy,
   );
   assert.notEqual(center, null);
-  const point = mapStreamToScreen(center![0], center![1], 960, 1600, 1920, 1080, 3, x, y);
+  const point = mapStreamToScreen(center![0], center![1], 960, 1600, 1920, 1080, 3, fx, fy);
   assert.notEqual(point, null);
   near(point!.x, 480, 0.01);
   near(point!.y, 800, 0.01);
@@ -260,11 +264,11 @@ test('ui/CoordinateMappingTest.portraitLetterboxBoundsAreContinuousAndRejectBlac
     return clampPanOffset(2000, 2000, scale, 960, 1620, 1920, 1080)[1];
   }
   near(limit(1), 0, 0.001);
-  near(limit(1.01), 2.7, 0.01);
-  near(limit(2), 270, 0.01);
-  near(limit(2.999), 0.27, 0.01);
-  near(limit(3), 0, 0.01);
-  near(limit(3.001), 0.27, 0.01);
+  near(limit(1.01), 45.18, 0.05);
+  near(limit(1.15), 715.5, 0.05);
+  near(limit(2), 945, 0.05);
+  near(limit(3), 1215, 0.05);
+  near(limit(3.001), 1215.27, 0.05);
   assert.equal(mapScreenToStream(new Offset(480, 200), 960, 1620, 1920, 1080, 2, 0, -60, false), null);
   assert.notEqual(mapScreenToStream(new Offset(480, 210), 960, 1620, 1920, 1080, 2, 0, -60, false), null);
 });
