@@ -719,6 +719,8 @@ private fun DeviceNameEditDialog(
         properties = DialogProperties(usePlatformDefaultWidth = false),
     ) {
         val shape = RoundedCornerShape(24.dp)
+        val cardBg = c.popBg.copy(alpha = 1f)
+        val cardBorder = if (c.isDark) c.popBorder else c.separator
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -730,9 +732,10 @@ private fun DeviceNameEditDialog(
                 modifier = Modifier
                     .widthIn(max = 420.dp)
                     .fillMaxWidth()
+                    .shadow(elevation = 16.dp, shape = shape)
                     .clip(shape)
-                    .background(c.popBg)
-                    .border(1.dp, c.popBorder, shape)
+                    .background(cardBg)
+                    .border(1.dp, cardBorder, shape)
                     .padding(20.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp),
             ) {
@@ -1178,6 +1181,8 @@ private fun AddRelayDialog(
         properties = DialogProperties(usePlatformDefaultWidth = false),
     ) {
         val shape = RoundedCornerShape(24.dp)
+        val cardBg = c.popBg.copy(alpha = 1f)
+        val cardBorder = if (c.isDark) c.popBorder else c.separator
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1189,9 +1194,10 @@ private fun AddRelayDialog(
                 modifier = Modifier
                     .widthIn(max = 420.dp)
                     .fillMaxWidth()
+                    .shadow(elevation = 16.dp, shape = shape)
                     .clip(shape)
-                    .background(c.popBg)
-                    .border(1.dp, c.popBorder, shape)
+                    .background(cardBg)
+                    .border(1.dp, cardBorder, shape)
                     .padding(20.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp),
             ) {
@@ -1959,7 +1965,7 @@ private fun EasyTierAdvancedNodesSheet(
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
-        containerColor = c.sheetBg,
+        containerColor = c.sheetBg.copy(alpha = 1f),
         scrimColor = c.sheetBackdrop,
         shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
         dragHandle = {

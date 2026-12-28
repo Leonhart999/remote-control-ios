@@ -246,7 +246,7 @@ private fun AutoUnlockCredentialSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
         shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
-        containerColor = c.sheetBg,
+        containerColor = c.sheetBg.copy(alpha = 1f),
         contentColor = c.label,
         scrimColor = c.sheetBackdrop,
         dragHandle = {

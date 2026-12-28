@@ -1963,8 +1963,8 @@ export struct SettingsScreen {
         .padding(20)
         .margin({ bottom: this.bottomInset })
         .borderRadius(24)
-        .backgroundColor(this.palette.popBg)
-        .border({ width: 1, color: this.palette.popBorder, radius: 24 })
+        .backgroundColor(this.palette.isDark ? '#FF1A1C26' : '#FFFFFFFF')
+        .border({ width: 1, color: this.palette.isDark ? this.palette.popBorder : this.palette.separator, radius: 24 })
         .onClick(() => {})
       }
       .width('100%')
