@@ -1235,9 +1235,9 @@ async fn scan_once(inner: &Arc<Inner>) {
                 .conn
                 .as_ref()
                 .filter(|c| c.close_reason().is_none())
-                .is_some_and(|c| !net_util::has_direct_path(c));
-            if let Some(conn) = p.conn.as_ref().filter(|c| c.close_reason().is_none())
-                && probe && (!was_seen || addr_changed || !net_util::has_direct_path(conn))
+                .is_some_and(|c| !net_util::has_direct_route(&inner.et_ports, c));
+            if probe && p.conn.as_ref().is_some_and(|c| c.close_reason().is_none())
+                && (!was_seen || addr_changed || no_direct)
             {
                 try_direct.push((f.id, f.addr));
             }
@@ -1659,7 +1659,7 @@ pub(super) fn on_hi(
 
     let parsed_home = net_util::parse_relay_urls(&home);
     let direct = net_util::direct_addr(conn);
-    let sample = selected_path_sample(conn);
+    let sample = net_util::room_path_sample(&inner.et_ports, conn);
     let peer_form = normalize_form(platform, form);
     let mut spawn_id = None;
     let mut wake_existing = None;
@@ -1951,7 +1951,7 @@ pub(super) async fn peer_loop(inner: Arc<Inner>, id: EndpointId, wake: Arc<Notif
                     continue;
                 }
 
-                let sample = selected_path_sample(&conn);
+                let sample = net_util::room_path_sample(&inner.et_ports, &conn);
                 let direct = net_util::direct_addr(&conn);
                 let parsed_home = net_util::parse_relay_urls(&home);
                 let peer_form = normalize_form(platform, form);
@@ -1987,7 +1987,7 @@ pub(super) async fn peer_loop(inner: Arc<Inner>, id: EndpointId, wake: Arc<Notif
                     }
                     p.fails = 0;
                     p.conn = Some(conn.clone());
-                    let has_direct = net_util::has_direct_path(&conn);
+                    let has_direct = net_util::has_direct_route(&inner.et_ports, &conn);
                     let (path_kind, shown_rtt) = p.rtt_filter.sample(sample);
                     let stuck = path_kind == PathKind::Public
                         && !has_direct
@@ -2064,8 +2064,8 @@ pub(super) async fn peer_loop(inner: Arc<Inner>, id: EndpointId, wake: Arc<Notif
                             }
                         }
                         slowed = peer_tick(&mut desktop, id, interval) => {
-                            let sample = selected_path_sample(&conn);
-                            let has_direct = net_util::has_direct_path(&conn);
+                            let sample = net_util::room_path_sample(&inner.et_ports, &conn);
+                            let has_direct = net_util::has_direct_route(&inner.et_ports, &conn);
                             let direct_now = net_util::direct_addr(&conn);
                             if sample.is_some_and(|(_, _, rtt)| rtt > RTT_SETTLE_MS) && last_settle.elapsed() >= RTT_SETTLE_COOLDOWN {
                                 last_settle = Instant::now();

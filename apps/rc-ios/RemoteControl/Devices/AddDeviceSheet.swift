@@ -7,6 +7,7 @@ struct AddDeviceSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var code = ""
     @State private var showScanner = false
+    @State private var pendingImport: EasyTierRoom?
 
     private var isCodeEmpty: Bool {
         code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -65,6 +66,7 @@ struct AddDeviceSheet: View {
                     showScanner = false
                 }, openSettings: model.openAppSettings)
             }
+            .confirmEasyTierRelayImport($pendingImport, model: model) { model.pasteFeedback = $0 }
             // A late result from a paste made in an earlier sheet must not land here.
             .onAppear { model.beginPasteSession() }
             // One-parameter onChange: the iOS 17 variants are unavailable on the iOS 16 target.
@@ -85,6 +87,6 @@ struct AddDeviceSheet: View {
         .presentationDetents([.medium, .large])
     }
 
-    private func add() { model.pasteCode(code) }
+    private func add() { model.pasteCode(code) { pendingImport = $0 } }
     private func close() { dismiss() }
 }

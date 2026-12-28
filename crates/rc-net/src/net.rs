@@ -15,7 +15,7 @@ use iroh::{
 pub use iroh::endpoint::PathId;
 use noq_proto::congestion::Bbr3Config;
 use rc_proto::proto::ALPN;
-use crate::select::{EgressClassifier, EgressKind, same_relay, unknown_egress};
+use crate::select::{EasyTierTransport, EgressClassifier, EgressKind, same_relay, unknown_egress};
 
 /// A file connection sends its device proof before any operation. A direct
 /// connection with the device's own key sends an empty proof.
@@ -727,7 +727,17 @@ impl PathKind {
 }
 
 pub fn path_kind(addr: &TransportAddr) -> PathKind {
+    path_kind_with(addr, |_| None)
+}
+
+/// A plugin forward looks like an IP path to iroh. Only its observed underlay
+/// can distinguish a self-hosted relay from a one-hop forward.
+pub fn path_kind_with(
+    addr: &TransportAddr,
+    classify: impl FnOnce(SocketAddr) -> Option<EasyTierTransport>,
+) -> PathKind {
     match addr {
+        TransportAddr::Ip(sa) if classify(*sa) == Some(EasyTierTransport::SelfHostedRelay) => PathKind::Relay,
         TransportAddr::Relay(u) if public_index(u).is_some() => PathKind::Public,
         TransportAddr::Relay(_) => PathKind::Relay,
         _ => PathKind::Direct,
@@ -765,8 +775,17 @@ pub fn selected_path(conn: &Connection) -> (PathKind, f64) {
 
 /// ID, kind and RTT from the same selected path. IDs are scoped to the connection.
 pub fn selected_path_sample(conn: &Connection) -> Option<(PathId, PathKind, f64)> {
+    selected_path_sample_with(conn, |_, _| None)
+}
+
+/// Classify the selected socket using this endpoint's live EasyTier observations.
+pub fn selected_path_sample_with(
+    conn: &Connection,
+    classify: impl FnOnce(EndpointId, SocketAddr) -> Option<EasyTierTransport>,
+) -> Option<(PathId, PathKind, f64)> {
     conn.paths().iter().find(|p| p.is_selected()).map(|p| {
-        (p.id(), path_kind(p.remote_addr()), p.rtt().as_secs_f64() * 1000.0)
+        let kind = path_kind_with(p.remote_addr(), |sa| classify(conn.remote_id(), sa));
+        (p.id(), kind, p.rtt().as_secs_f64() * 1000.0)
     })
 }
 
@@ -1162,6 +1181,22 @@ mod tests {
             });
             upgraded.unwrap();
             wait_file_path_allowed(&out, Duration::ZERO).await.unwrap();
+
+            // The same selected loopback socket can be direct or a plugin relay.
+            // Query the observed peer AND socket, never the local-looking address alone.
+            for (transport, expected) in [
+                (None, PathKind::Direct),
+                (Some(EasyTierTransport::Udp), PathKind::Direct),
+                (Some(EasyTierTransport::Tcp), PathKind::Direct),
+                (Some(EasyTierTransport::SelfHostedRelay), PathKind::Relay),
+            ] {
+                let sample = selected_path_sample_with(&out, |peer, addr| {
+                    assert_eq!(peer, host.id());
+                    assert_eq!(addr, host.bound_sockets()[0]);
+                    transport
+                }).unwrap();
+                assert_eq!(sample.1, expected);
+            }
 
             let (closed, ()) = tokio::join!(wait_file_path_allowed(&incoming, FILE_PATH_UPGRADE_GRACE), async {
                 tokio::task::yield_now().await;

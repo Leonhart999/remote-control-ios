@@ -88,7 +88,8 @@ test('full UTF-8 room, all pins and secure mode survive storage without QR encod
   const { store, read } = fixture(t);
   const room = { name: '测试房间'.repeat(90), secret: '测试🔒',
     peers: [{uri: 'tcp://127.0.0.1:11', public_key: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='},
-      {uri: 'tcp://127.0.0.1:12', public_key: null}], secure_mode: true };
+      {uri: 'tcp://127.0.0.1:12', public_key: null}], secure_mode: true,
+    relay_peer: { uri: 'tcp://127.0.0.1:13', public_key: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=' } };
   const json = JSON.stringify(room);
   assert.ok(Buffer.byteLength(json, 'utf8') > 512);
   const encrypted = await seal(json);
@@ -105,6 +106,29 @@ test('full UTF-8 room, all pins and secure mode survive storage without QR encod
   assert.ok(!JSON.stringify(read()).includes('测试'));
   assert.equal(peerLine(room.peers[0]), room.peers[0].uri + '#pubkey=' + room.peers[0].public_key);
   assert.equal(peerLine(room.peers[1]), room.peers[1].uri);
+});
+
+test('optional relay is parsed as one whole address, separate from discovery', () => {
+  const ops: string[] = [];
+  const relay = { uri: 'tcp://127.0.0.1:12', public_key: null };
+  const rpc = new RoomRpc(cmd => {
+    ops.push(String(cmd.op));
+    assert.deepEqual(cmd.peers, [relay.uri]);
+    return { ok: true, peers: [relay] };
+  });
+  assert.equal(rpc.parseRelayPeer('   '), undefined);
+  assert.equal(rpc.parseRelayPeer(' tcp://127.0.0.1:12 '), relay);
+  assert.deepEqual(ops, ['parse_room_peers']);
+});
+
+test('normalization cannot silently drop the selected relay or pin', () => {
+  const relay = { uri: 'tcp://127.0.0.1:12', public_key: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=' };
+  const requested = { ...legacyRoom, secure_mode: true, relay_peer: relay };
+  for (const changed of [undefined, null, { ...relay, public_key: null }, { ...relay, uri: legacyRoom.peers[0].uri }]) {
+    const rpc = new RoomRpc(() => ({ ok: true, room: { ...requested, relay_peer: changed } }));
+    assert.throws(() => rpc.normalize(requested), /relay_peer\.mismatch/);
+  }
+  assert.deepEqual(new RoomRpc(() => ({ ok: true, room: requested })).normalize(requested), requested);
 });
 
 test('a rejected native peer parse or oversized QR is never silently retried', () => {

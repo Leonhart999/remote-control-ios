@@ -99,6 +99,9 @@ pub(super) struct RoomEditor {
     job: Option<RoomJob>,
     public_peers: Vec<bool>,
     custom_peers: String,
+    relay_peer: String,
+    import_code: String,
+    import_preview: Option<rc_net::easytier_room::RoomSpec>,
     custom_peers_error: Option<String>,
     qr: Option<qr::QrCode>,
     expanded: bool,
@@ -113,6 +116,7 @@ pub(super) struct RoomEditor {
 impl Drop for RoomEditor {
     fn drop(&mut self) {
         crate::plugin_easytier::wipe_string(&mut self.new_secret);
+        self.clear_import();
     }
 }
 
@@ -134,6 +138,9 @@ impl RoomEditor {
             job: None,
             public_peers,
             custom_peers,
+            relay_peer: String::new(),
+            import_code: String::new(),
+            import_preview: None,
             custom_peers_error: None,
             qr: None,
             expanded: false,
@@ -180,6 +187,7 @@ impl RoomEditor {
                         self.enable_ipv6 = room.enable_ipv6;
                         self.room_name = room.room_name;
                         self.peers = room.peers;
+                        self.relay_peer = room.relay_peer.unwrap_or_default();
                         (self.public_peers, self.custom_peers) = Self::split_peers(&self.peers);
                     }
                     self.load_error = None;
@@ -218,11 +226,53 @@ impl RoomEditor {
             enabled: self.enabled,
             room_name: self.room_name.clone(),
             peers: self.peers.clone(),
+            relay_peer: self.relay().map(str::to_owned),
             secure_mode: self.secure_mode,
             enable_ipv6: self.enable_ipv6,
             new_secret: (!self.new_secret.is_empty()).then(|| self.new_secret.clone()),
         };
         serde_json::to_string(&save)
+    }
+
+    fn relay(&self) -> Option<&str> {
+        let peer = self.relay_peer.trim();
+        (!peer.is_empty()).then_some(peer)
+    }
+
+    fn has_route(&self) -> bool {
+        !self.peers.is_empty() || self.relay().is_some()
+    }
+
+    fn preview_import(&mut self) -> Result<(), rc_net::easytier_room::RoomError> {
+        let code = self.import_code.trim();
+        let room = if code.len() <= 512 {
+            rc_net::easytier_room::decode_code(code)
+        } else {
+            Err(rc_net::easytier_room::RoomError::CodeTooLong)
+        };
+        self.clear_import();
+        self.import_preview = Some(room?);
+        Ok(())
+    }
+
+    fn clear_import(&mut self) {
+        crate::plugin_easytier::wipe_string(&mut self.import_code);
+        if let Some(mut room) = self.import_preview.take() {
+            crate::plugin_easytier::wipe_string(&mut room.secret);
+        }
+    }
+
+    fn import_draft(&mut self, room: rc_net::easytier_room::RoomSpec) {
+        self.relay_peer = room.relay_peer_url().unwrap_or_default();
+        self.room_name = room.name;
+        crate::plugin_easytier::wipe_string(&mut self.new_secret);
+        self.new_secret = room.secret;
+        self.peers = room.peers.iter().map(ToString::to_string).collect();
+        (self.public_peers, self.custom_peers) = Self::split_peers(&self.peers);
+        self.secure_mode = room.secure_mode;
+        self.custom_peers_error = None;
+        self.dirty = true;
+        self.clear_qr();
     }
 
     fn split_peers(peers: &[String]) -> (Vec<bool>, String) {
@@ -765,6 +815,45 @@ fn easytier_custom_only_and_empty_drafts_never_add_presets() {
     assert_eq!(serde_json::from_str::<serde_json::Value>(&e.build_save_json().unwrap()).unwrap()["peers"], serde_json::json!([]));
 }
 
+#[cfg(test)]
+#[test]
+fn easytier_import_waits_for_confirmation_and_preserves_local_options() {
+    let mut editor = RoomEditor::new(iroh::SecretKey::generate().public(), false, false);
+    editor.room_name = "original".into();
+    editor.enable_ipv6 = false;
+    let room = crate::plugin_easytier::Room {
+        room_name: "guest".into(), room_secret: "fixture".into(), peers: vec![],
+        relay_peer: Some("tcp://relay.example:123".into()), ..Default::default()
+    };
+    let code = room.code().unwrap();
+    editor.import_code = code.clone();
+    editor.preview_import().unwrap();
+    assert!(editor.import_code.is_empty());
+    assert_eq!(editor.import_preview.as_ref().unwrap().relay_peer_url(), room.relay_peer);
+    editor.clear_import();
+    assert!(editor.import_preview.is_none());
+    assert_eq!(editor.room_name, "original");
+    assert!(!editor.dirty);
+    editor.import_code = "x".repeat(513);
+    assert!(editor.preview_import().is_err());
+    assert!(editor.import_code.is_empty() && editor.import_preview.is_none());
+    editor.import_code = code;
+    editor.preview_import().unwrap();
+    let pending = editor.import_preview.take().unwrap();
+    editor.import_draft(pending);
+    editor.sync_peers();
+    let save: crate::plugin_easytier::RoomSave = serde_json::from_str(&editor.build_save_json().unwrap()).unwrap();
+    assert_eq!(save.room_name, "guest");
+    assert_eq!(save.new_secret.as_deref(), Some("fixture"));
+    assert_eq!(save.relay_peer, room.relay_peer);
+    assert!(save.peers.is_empty() && !save.enabled && !save.enable_ipv6);
+    assert!(editor.has_route(), "a relay-only draft can be enabled");
+    editor.enabled = true;
+    let save: crate::plugin_easytier::RoomSave = serde_json::from_str(&editor.build_save_json().unwrap()).unwrap();
+    assert!(save.enabled && save.peers.is_empty());
+    assert_eq!(save.relay_peer, room.relay_peer);
+}
+
 fn easytier_status_badge(status: &str, available: bool, c: &Pal) -> (&'static str, Color32, Color32) {
     if !available || status == "无 IPv4 监听端口" {
         return (tr("未就绪", "Unavailable"), c.fill, c.text2);
@@ -914,6 +1003,7 @@ impl App {
             if phase != InstallPhase::Installed {
                 editor.expanded = false;
                 editor.advanced_open = false;
+                editor.clear_import();
                 editor.clear_qr();
             }
 
@@ -941,7 +1031,7 @@ impl App {
                 ),
                 InstallPhase::Installed => {
                     let discovery_only = rc_net::RoomRuntimeStatus::parse_zh(status_text)
-                        .is_some_and(|status| status.members > 0 && !status.has_direct());
+                        .is_some_and(|status| status.members > 0 && !status.has_data_path());
                     let badge = if discovery_only {
                         Some((tr("仅发现", "Discovery only"), c.amber_tint, c.amber_text))
                     } else {
@@ -989,6 +1079,7 @@ impl App {
                     if expand_pill_btn(ui, editor.expanded).clicked() {
                         editor.expanded = !editor.expanded;
                         if !editor.expanded {
+                            editor.clear_import();
                             editor.qr = None;
                         }
                     }
@@ -1065,13 +1156,13 @@ impl App {
                                     });
                                 } else {
                                     editor.sync_peers();
-                                    if editor.peers.is_empty() {
+                                    if !editor.has_route() {
                                         editor.enabled = false;
                                         editor.advanced_open = true;
                                         editor.custom_peers_error = None;
                                         toast_msg = Some((
                                             Tone::Err,
-                                            tr("请至少选择一个公共节点或填写自定义节点", "Select at least one public peer or enter a custom peer").into(),
+                                            tr("请选择发现节点或填写自建中转地址", "Select a discovery peer or enter a self-hosted relay").into(),
                                         ));
                                     } else {
                                         editor.custom_peers_error = None;
@@ -1166,6 +1257,7 @@ impl App {
                     {
                         editor.advanced_open = !editor.advanced_open;
                         if !editor.advanced_open {
+                            editor.clear_import();
                             editor.qr = None;
                         }
                     }
@@ -1208,11 +1300,11 @@ impl App {
                                 });
                             } else {
                                 editor.sync_peers();
-                                if editor.peers.is_empty() {
+                                if !editor.has_route() {
                                     editor.custom_peers_error = None;
                                     toast_msg = Some((
                                         Tone::Err,
-                                        tr("请至少选择一个公共节点或填写自定义节点", "Select at least one public peer or enter a custom peer").into(),
+                                        tr("请选择发现节点或填写自建中转地址", "Select a discovery peer or enter a self-hosted relay").into(),
                                     ));
                                 } else {
                                     editor.custom_peers_error = None;
@@ -1281,11 +1373,41 @@ impl App {
                             editor.qr = None;
                             editor.custom_peers_error = None;
                         }
+                        ui.label(tr("自建中转地址（选填；留空仅直连）", "Self-hosted relay (optional; empty for direct only)"));
+                        let relay = TextEdit::singleline(&mut editor.relay_peer).hint_text("tcp://relay.example:11010");
+                        if set_field(ui, relay, vec2(ui.available_width(), 32.0), 12, font(13.0), true).changed() {
+                            editor.dirty = true;
+                            editor.clear_qr();
+                        }
                         if let Some(err) = &editor.custom_peers_error {
                             ui.add_space(4.0);
                             ui.label(RichText::new(err).font(font(12.0)).color(c.danger));
                         }
                         ui.add_space(10.0);
+                        if let Some(room) = editor.import_preview.as_ref() {
+                            ui.label(format!("{}: {}", tr("导入房间", "Import room"), room.name));
+                            ui.label(format!("{}: {}", tr("发现节点", "Discovery peers"),
+                                room.peers.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ")));
+                            ui.label(format!("{}: {}", tr("自建中转", "Self-hosted relay"),
+                                room.relay_peer_url().as_deref().unwrap_or(tr("无（仅直连）", "None (direct only)"))));
+                            ui.label(format!("{}: {}", tr("安全模式", "Secure mode"),
+                                if room.secure_mode { tr("开启", "On") } else { tr("关闭", "Off") }));
+                            ui.horizontal(|ui| {
+                                if Btn::new(tr("导入到草稿", "Import to draft")).show(ui).clicked() {
+                                    let room = editor.import_preview.take().unwrap();
+                                    editor.import_draft(room);
+                                } else if Btn::new(tr("取消", "Cancel")).show(ui).clicked() {
+                                    editor.clear_import();
+                                }
+                            });
+                        } else {
+                            let edit = TextEdit::singleline(&mut editor.import_code).password(true).hint_text("rcet1:");
+                            set_field(ui, edit, vec2(ui.available_width(), 32.0), 12, font(13.0), true);
+                            if Btn::new(tr("预览房间码", "Preview room code")).show(ui).clicked()
+                                && let Err(e) = editor.preview_import() {
+                                toast_msg = Some((Tone::Err, e.to_string()));
+                            }
+                        }
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 8.0;
                             let qr_label = if editor.qr.is_some() {
@@ -1312,6 +1434,7 @@ impl App {
                                             editor.new_secret.clone()
                                         },
                                         peers: editor.peers.clone(),
+                                        relay_peer: editor.relay().map(str::to_owned),
                                         secure_mode: editor.secure_mode,
                                         enable_ipv6: editor.enable_ipv6,
                                     };

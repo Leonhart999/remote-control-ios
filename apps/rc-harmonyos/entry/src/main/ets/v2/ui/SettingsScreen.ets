@@ -249,6 +249,7 @@ export struct SettingsScreen {
   @Param appVersionCode: number = 123;
   @Param showQrScanner: boolean = false;
   @Event onQrScannerChange: (open: boolean) => void = () => {};
+  @Event onConfirmRelayRoom: (room: EasyTierRoom) => void = () => {};
   @Event onBack: () => void = () => {};
   @Event onRegisterBackHandler: (handler: (() => boolean) | null) => void = () => {};
   @Event onHaptic: () => void = () => {};
@@ -279,6 +280,7 @@ export struct SettingsScreen {
   @Local private easyTierSecure: boolean = false;
   @Local private easyTierQr: string = '';
   @Local private easyTierCustomPeers: string = '';
+  @Local private easyTierRelayPeer: string = '';
   @Local private easyTierFormError: string | null = null;
   @Local private easyTierCustomPeerError: string | null = null;
   @Local private easyTierSaving: boolean = false;
@@ -388,6 +390,8 @@ export struct SettingsScreen {
     this.easyTierName = room?.name ?? '';
     this.easyTierPassword = room?.secret ?? '';
     this.easyTierSecure = room?.secure_mode ?? false;
+    const relay = room?.relay_peer;
+    this.easyTierRelayPeer = relay == null ? '' : peerLine(relay);
     const lines = room === null ? presets : room.peers.map(peerLine);
     this.easyTierSelectedPublic = lines.filter((line: string): boolean => presets.includes(line));
     this.easyTierCustomPeers = lines.filter((line: string): boolean => !presets.includes(line)).join('\n');
@@ -403,6 +407,7 @@ export struct SettingsScreen {
     const room: EasyTierRoom = {
       name: this.easyTierName, secret: this.easyTierPassword,
       peers: easyTierRooms.parsePeers(this.collectEasyTierPeers()), secure_mode: this.easyTierSecure,
+      relay_peer: easyTierRooms.parseRelayPeer(this.easyTierRelayPeer),
     };
     return easyTierRooms.normalize(room);
   }
@@ -414,6 +419,8 @@ export struct SettingsScreen {
       case 'name':
       case 'secret': return zh ? '请填写房间名和密码' : 'Enter a room name and password.';
       case 'peers': return zh ? '请至少选择或填写一个节点' : 'Select or enter at least one peer.';
+      case 'relay_peer.mismatch': return zh ? '核心未保留指定中转地址或公钥，未应用设置。' : 'The core did not retain the specified relay and key. Settings were not applied.';
+      case 'relay_peer': return zh ? '请填写自建节点，不可使用公共发现节点。' : 'Use a self-hosted relay, not a public discovery peer.';
       case 'peers.uri': return zh ? '节点地址格式不正确' : 'Check the peer address format.';
       case 'peers.public_key': return zh ? '节点公钥无效，或同一地址的公钥冲突' : 'A peer key is invalid or conflicts with another key for that address.';
       case 'secure_mode': return zh ? '固定节点公钥前请先开启安全模式' : 'Enable Secure mode before pinning peer public keys.';
@@ -680,6 +687,19 @@ export struct SettingsScreen {
     this.store.showToast(Texts.clipboardFsClipboardUnavailable(this.env.isChinese));
   }
 
+  private async importEasyTierRoom(room: EasyTierRoom): Promise<void> {
+    if (room.relay_peer != null) {
+      this.onConfirmRelayRoom(room);
+      return;
+    }
+    if (await this.store.setEasyTier(room, true)) {
+      this.easyTierFormError = null;
+      this.store.showToast(Texts.commonSavedTick(this.env.isChinese));
+    } else {
+      this.easyTierFormError = this.env.isChinese ? '应用 EasyTier 房间失败' : 'Failed to apply EasyTier room.';
+    }
+  }
+
   private async pasteEasyTierRoomCode(): Promise<void> {
     try {
       const data = await pasteboard.getSystemPasteboard().getData();
@@ -693,12 +713,7 @@ export struct SettingsScreen {
         this.easyTierFormError = !this.env.isChinese ? 'Invalid EasyTier room code.' : '无效的 EasyTier 房间码';
         return;
       }
-      if (await this.store.setEasyTier(parsed, true)) {
-        this.easyTierFormError = null;
-        this.store.showToast(Texts.commonSavedTick(this.env.isChinese));
-      } else {
-        this.easyTierFormError = !this.env.isChinese ? 'Failed to apply EasyTier room.' : '应用 EasyTier 房间失败';
-      }
+      await this.importEasyTierRoom(parsed);
     } catch {
       this.store.showToast(Texts.clipboardFsClipboardUnavailable(this.env.isChinese));
     }
@@ -1930,6 +1945,7 @@ export struct SettingsScreen {
                     this.onHaptic();
                     this.easyTierSelectedPublic = this.easyTierPresets.map((p: EasyTierPublicPeer): string => p.uri);
                     this.easyTierCustomPeers = '';
+                    this.easyTierRelayPeer = '';
                     this.easyTierFormError = null;
                     this.easyTierCustomPeerError = null;
                   })
@@ -2035,6 +2051,22 @@ export struct SettingsScreen {
                     this.easyTierCustomPeerError = null;
                   })
 
+                Text(this.env.isChinese ? '自建中转（可选）：仅在直连失败时使用。留空则仅直连。' : 'Optional self-hosted relay if direct connection fails. Leave blank for direct only.')
+                  .fontSize(12.5)
+                  .fontColor(this.palette.label2)
+                  .width('100%')
+                TextInput({ text: this.easyTierRelayPeer, placeholder: 'tcp://relay.example:11010' })
+                  .fontSize(12.5)
+                  .fontFamily('monospace')
+                  .fontColor(this.palette.label)
+                  .placeholderColor(this.palette.label3)
+                  .backgroundColor(this.palette.bgField)
+                  .onChange((value: string) => {
+                    this.easyTierRelayPeer = value;
+                    this.easyTierFormError = null;
+                    this.easyTierCustomPeerError = null;
+                  })
+
                 if (this.easyTierCustomPeerError !== null) {
                   Text(this.easyTierCustomPeerError)
                     .fontSize(12)
@@ -2077,6 +2109,7 @@ export struct SettingsScreen {
                 onAction: () => {
                   try {
                     easyTierRooms.parsePeers(this.collectEasyTierPeers());
+                    easyTierRooms.parseRelayPeer(this.easyTierRelayPeer);
                     this.easyTierCustomPeerError = null;
                     this.easyTierAdvancedOpen = false;
                   } catch (error) {
@@ -2209,14 +2242,7 @@ export struct SettingsScreen {
               return;
             }
             if (parsed !== null) {
-              if (await this.store.setEasyTier(parsed, true)) {
-                this.easyTierFormError = null;
-                this.store.showToast(Texts.commonSavedTick(this.env.isChinese));
-              } else {
-                this.easyTierFormError = !this.env.isChinese
-                  ? 'Failed to apply EasyTier room.'
-                  : '应用 EasyTier 房间失败';
-              }
+              await this.importEasyTierRoom(parsed);
             } else {
               this.easyTierFormError = !this.env.isChinese
                 ? 'Invalid EasyTier QR code.'

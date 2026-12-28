@@ -211,6 +211,11 @@ fn format_first_frame(english: bool, metrics: Option<FirstFrameMetrics>) -> Stri
     }
 }
 
+fn needs_degrade_hint(paused: bool, path: net::PathKind, rtt_ms: f64) -> bool {
+    paused || path == net::PathKind::Public
+        || (path == net::PathKind::Relay && rtt_ms.is_finite() && rtt_ms >= 150.0)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn stats_panel(
     english: bool,
@@ -394,10 +399,7 @@ pub(super) async fn stats_loop(
         let stream = Some(*wstate.stream.lock().unwrap()).filter(|&(w, h)| w > 0 && h > 0);
         let paused = sh.paused.load(Ordering::Relaxed);
         let first_frame = *sh.startup.first_frame.lock().unwrap();
-        let degraded = paused
-            || path == net::PathKind::Public
-            || (path == net::PathKind::Relay && path_rtt.is_finite() && path_rtt >= 150.0);
-        let active_degrade_hint = if degraded {
+        let active_degrade_hint = if needs_degrade_hint(paused, path, path_rtt) {
             if degrade_hint_checked.is_none_or(|t| t.elapsed() >= Duration::from_secs(15)) {
                 let en = is_en();
                 degrade_hint = tokio::task::spawn_blocking(move || crate::doctor::session_degrade_hint(en))
@@ -684,6 +686,13 @@ async fn script_line(sh: &Shared, frames: &FrameQueue, line: &str) {
 mod tests {
     use super::*;
     use net::PathKind;
+
+    #[test]
+    fn easytier_degrade_hint_follows_live_kind_not_loopback_address() {
+        assert!(!needs_degrade_hint(false, PathKind::Direct, 150.0));
+        assert!(!needs_degrade_hint(false, PathKind::Relay, 149.0));
+        assert!(needs_degrade_hint(false, PathKind::Relay, 150.0));
+    }
 
     #[test]
     fn locked_hint_covers_screensavers_and_points_to_local_recovery() {

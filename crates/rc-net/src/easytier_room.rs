@@ -60,16 +60,21 @@ pub fn public_peer_domains() -> impl Iterator<Item = &'static str> {
 
 /// A filtered EasyTier room roster as seen by Remote Control.
 ///
-/// `members` and `direct` count only valid, non-self `rc-*` members. The
-/// caller is responsible for filtering the plugin roster before passing its
-/// direct-path flags here.
+/// All counts exclude self and non-`rc-*` nodes. Direct and relayed members
+/// have a data path; other members are discovery-only.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoomRuntimeStatus {
     pub members: usize,
     pub direct: usize,
+    #[serde(default)]
+    pub relayed: usize,
 }
 
 impl RoomRuntimeStatus {
+    pub fn from_counts(members: usize, direct: usize, relayed: usize) -> Self {
+        Self { members, direct, relayed }
+    }
+
     pub fn from_members<I>(members: I) -> Self
     where
         I: IntoIterator<Item = bool>,
@@ -90,17 +95,23 @@ impl RoomRuntimeStatus {
         self.direct != 0
     }
 
+    pub fn has_data_path(self) -> bool {
+        self.direct != 0 || self.relayed != 0
+    }
+
     pub fn summary_zh(self) -> String {
-        format!("运行中 · {} 个节点，其中 {} 个直连", self.members, self.direct)
+        let summary = format!("运行中 · {} 个节点，其中 {} 个直连", self.members, self.direct);
+        if self.relayed == 0 { summary } else { format!("{summary}，{} 个经自建中转", self.relayed) }
     }
 
     pub fn summary_en(self) -> String {
-        format!("Running · {} peers, {} direct", self.members, self.direct)
+        let summary = format!("Running · {} peers, {} direct", self.members, self.direct);
+        if self.relayed == 0 { summary } else { format!("{summary}, {} via self-hosted relay", self.relayed) }
     }
 
     pub fn display_zh(self) -> String {
         let summary = self.summary_zh();
-        if self.members != 0 && !self.has_direct() {
+        if self.members != 0 && !self.has_data_path() {
             format!("{summary} · 仅发现，无法传输画面")
         } else {
             summary
@@ -109,7 +120,7 @@ impl RoomRuntimeStatus {
 
     pub fn display_en(self) -> String {
         let summary = self.summary_en();
-        if self.members != 0 && !self.has_direct() {
+        if self.members != 0 && !self.has_data_path() {
             format!("{summary} · discovery only, video cannot be transmitted")
         } else {
             summary
@@ -117,13 +128,17 @@ impl RoomRuntimeStatus {
     }
 
     /// Parse the Chinese status emitted by the desktop plugin, including the
-    /// discovery-only suffix used when no direct member is available.
+    /// discovery-only suffix used when no data path is available.
     pub fn parse_zh(status: &str) -> Option<Self> {
         let body = status.strip_prefix("运行中 · ")?;
         let (members, rest) = body.split_once(" 个节点，其中 ")?;
         let members = members.parse().ok()?;
-        let (direct, _) = rest.split_once(" 个直连")?;
-        Some(Self { members, direct: direct.parse().ok()? })
+        let (direct, tail) = rest.split_once(" 个直连")?;
+        let relayed = match tail.strip_prefix('，') {
+            Some(n) => n.strip_suffix(" 个经自建中转")?.parse().ok()?,
+            None => 0,
+        };
+        Some(Self::from_counts(members, direct.parse().ok()?, relayed))
     }
 }
 
@@ -139,6 +154,8 @@ pub enum RoomError {
     PinRequiresSecureMode,
     #[error("room requires a name, secret and at least one peer")]
     IncompleteRoom,
+    #[error("built-in public peers cannot be used as media relay")]
+    PublicPeerCannotRelay,
     #[error("invalid rcet1 room code")]
     InvalidCode,
     #[error("room code exceeds the 512-character QR limit")]
@@ -159,6 +176,8 @@ pub struct RoomSpec {
     pub secret: String,
     pub peers: Vec<BootstrapPeer>,
     pub secure_mode: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_peer: Option<BootstrapPeer>,
 }
 
 fn canonical_uri(uri: &str) -> Result<String, RoomError> {
@@ -226,6 +245,10 @@ fn canonical_uri(uri: &str) -> Result<String, RoomError> {
 }
 
 impl BootstrapPeer {
+    fn normalized(&self) -> Result<Self, RoomError> {
+        Self::from_parts(&self.uri, self.public_key.as_deref())
+    }
+
     fn from_parts(uri: &str, key: Option<&str>) -> Result<Self, RoomError> {
         let uri = canonical_uri(uri)?;
         if let Some(k) = key {
@@ -307,12 +330,23 @@ impl RoomSpec {
         secret: String,
         peers: Vec<BootstrapPeer>,
         secure_mode: bool,
+        relay_peer: Option<BootstrapPeer>,
     ) -> Result<Self, RoomError> {
         let name = name.trim();
-        if name.is_empty() || secret.is_empty() || peers.is_empty() {
+        if name.is_empty() || secret.is_empty() || (peers.is_empty() && relay_peer.is_none()) {
             return Err(RoomError::IncompleteRoom);
         }
-        if !secure_mode && peers.iter().any(|p| p.public_key.is_some()) {
+        if let Some(relay) = &relay_peer {
+            // A fully-qualified DNS name may include its final root dot.
+            let uri = relay.uri.replace(".:", ":");
+            if PUBLIC_PEERS.iter().any(|p| p.uri == uri) {
+                return Err(RoomError::PublicPeerCannotRelay);
+            }
+            if peers.iter().any(|p| p.uri == relay.uri && p.public_key != relay.public_key) {
+                return Err(RoomError::ConflictingPublicKey);
+            }
+        }
+        if !secure_mode && peers.iter().chain(&relay_peer).any(|p| p.public_key.is_some()) {
             return Err(RoomError::PinRequiresSecureMode);
         }
         Ok(Self {
@@ -320,22 +354,25 @@ impl RoomSpec {
             secret,
             peers,
             secure_mode,
+            relay_peer,
         })
     }
 
     /// Validate and normalize a stored/edited room without the QR capacity limit.
     pub fn normalized(&self) -> Result<Self, RoomError> {
-        let peers = unique_peers(
-            self.peers
-                .iter()
-                .map(|p| BootstrapPeer::from_parts(&p.uri, p.public_key.as_deref())),
-        )?;
-        Self::checked(&self.name, self.secret.clone(), peers, self.secure_mode)
+        let peers = unique_peers(self.peers.iter().map(BootstrapPeer::normalized))?;
+        let relay_peer = self.relay_peer.as_ref().map(BootstrapPeer::normalized).transpose()?;
+        Self::checked(&self.name, self.secret.clone(), peers, self.secure_mode, relay_peer)
     }
 
     /// Format a normalized room's endpoints for the plugin, preserving every pin.
     pub fn peer_urls(&self) -> Vec<String> {
-        self.peers.iter().map(ToString::to_string).collect()
+        self.peers.iter().chain(self.relay_peer.iter().filter(|p| !self.peers.contains(p)))
+            .map(ToString::to_string).collect()
+    }
+
+    pub fn relay_peer_url(&self) -> Option<String> {
+        self.relay_peer.as_ref().map(ToString::to_string)
     }
 }
 
@@ -347,12 +384,15 @@ struct Code {
     p: Vec<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     sm: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rp: Option<String>,
 }
 
 pub fn encode_code(room: &RoomSpec) -> Result<String, RoomError> {
     let room = room.normalized()?;
     let wire = Code {
-        p: room.peer_urls(),
+        p: room.peers.iter().map(ToString::to_string).collect(),
+        rp: room.relay_peer_url(),
         n: room.name,
         s: room.secret,
         sm: room.secure_mode,
@@ -376,6 +416,7 @@ pub fn decode_code(code: &str) -> Result<RoomSpec, RoomError> {
         wire.s,
         parse_peers(wire.p.iter().map(String::as_str))?,
         wire.sm,
+        wire.rp.as_deref().map(parse_peer).transpose()?,
     )
 }
 
@@ -391,6 +432,7 @@ mod tests {
             secret: " sample ".into(),
             peers: parse_peers([PEER]).unwrap(),
             secure_mode: false,
+            relay_peer: None,
         }
     }
     fn qr(json: serde_json::Value) -> String {
@@ -427,12 +469,12 @@ mod tests {
             ]
         );
         let status = RoomRuntimeStatus::from_members([false, true, true]);
-        assert_eq!(status, RoomRuntimeStatus { members: 3, direct: 2 });
+        assert_eq!(status, RoomRuntimeStatus::from_counts(3, 2, 0));
         assert_eq!(status.indirect(), 1);
         assert!(status.has_direct());
         assert_eq!(status.summary_zh(), "运行中 · 3 个节点，其中 2 个直连");
         assert_eq!(status.summary_en(), "Running · 3 peers, 2 direct");
-        assert!(RoomRuntimeStatus { members: 1, direct: 0 }
+        assert!(RoomRuntimeStatus::from_counts(1, 0, 0)
             .display_zh()
             .contains("仅发现"));
     }
@@ -572,6 +614,84 @@ mod tests {
         let read = decode_code(&qr(json!({"n":" x ", "s":" ", "p":[PEER]}))).unwrap();
         assert_eq!(read.name, "x");
         assert_eq!(read.secret, " ");
+    }
+
+    #[test]
+    fn relay_authorization_is_optional_and_independent_of_discovery() {
+        let mut spec = room();
+        let stored = serde_json::to_value(&spec).unwrap();
+        assert!(stored.get("relay_peer").is_none());
+        assert!(serde_json::from_value::<RoomSpec>(stored).unwrap().relay_peer_url().is_none());
+        for preset in PUBLIC_PEERS {
+            let mut peer = parse_peer(preset.uri).unwrap();
+            spec.peers = vec![peer.clone()];
+            assert!(spec.normalized().unwrap().relay_peer_url().is_none());
+            peer.uri = peer.uri.to_uppercase().replace(":11010", ".:011010");
+            spec.relay_peer = Some(peer);
+            assert!(matches!(spec.normalized(), Err(RoomError::PublicPeerCannotRelay)));
+            assert!(matches!(decode_code(&qr(json!({"n":"N","s":"S","p":[],"rp":preset.uri}))),
+                Err(RoomError::PublicPeerCannotRelay)));
+            spec.relay_peer = None;
+        }
+    }
+
+    #[test]
+    fn relay_pin_is_checked_and_forwarded_only_once() {
+        let key = STANDARD.encode([3; 32]);
+        let mut spec = room();
+        spec.relay_peer = Some(BootstrapPeer {
+            uri: "WSS://Relay.Example/ws".into(), public_key: Some(key.clone()),
+        });
+        assert!(matches!(spec.normalized(), Err(RoomError::PinRequiresSecureMode)));
+        spec.secure_mode = true;
+        let url = format!("wss://relay.example:443/ws#pubkey={key}");
+        let normalized = spec.normalized().unwrap();
+        assert_eq!(normalized.relay_peer_url().as_deref(), Some(url.as_str()));
+        assert_eq!(normalized.peer_urls(), [PEER, url.as_str()]);
+        let code = encode_code(&spec).unwrap();
+        let raw: serde_json::Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(&code[6..]).unwrap()).unwrap();
+        assert_eq!(raw["rp"], url.as_str());
+        assert_eq!(raw["p"], json!([PEER]));
+        assert!(decode_code(&code).unwrap() == normalized);
+        spec.peers = vec![parse_peer(&url).unwrap()];
+        assert_eq!(spec.normalized().unwrap().peer_urls(), [url.as_str()]);
+        spec.peers[0].public_key = None;
+        assert!(matches!(spec.normalized(), Err(RoomError::ConflictingPublicKey)));
+        assert!(matches!(decode_code(&qr(json!({"n":"N","s":"S","p": ["wss://relay.example/ws"],"sm":true,"rp":url}))),
+            Err(RoomError::ConflictingPublicKey)));
+        spec.peers.clear();
+        assert_eq!(decode_code(&encode_code(&spec).unwrap()).unwrap().peer_urls(), [url]);
+        spec.relay_peer.as_mut().unwrap().uri = "not a URI".into();
+        assert!(matches!(spec.normalized(), Err(RoomError::InvalidPeer)));
+    }
+
+    #[test]
+    fn relay_code_obeys_the_exact_export_limit() {
+        let mut spec = room();
+        let relay = "udp://relay.example:123";
+        spec.relay_peer = Some(parse_peer(relay).unwrap());
+        let raw = json!({"n":"lobby", "s":"", "p":[PEER], "rp":relay});
+        spec.secret = "x".repeat(379 - serde_json::to_vec(&raw).unwrap().len());
+        assert_eq!(encode_code(&spec).unwrap().len(), 512);
+        spec.secret.push('x');
+        assert_eq!(encode_code(&spec), Err(RoomError::CodeTooLong));
+    }
+
+    #[test]
+    fn relayed_roster_is_a_data_path_not_discovery_only() {
+        let legacy: RoomRuntimeStatus = serde_json::from_value(json!({"members":2, "direct":0})).unwrap();
+        assert_eq!(legacy, RoomRuntimeStatus::from_counts(2, 0, 0));
+        assert!(!legacy.has_data_path());
+        assert!(legacy.display_en().contains("discovery only"));
+        assert_eq!(RoomRuntimeStatus::parse_zh(&legacy.display_zh()), Some(legacy));
+        for direct in [0, 1] {
+            let status = RoomRuntimeStatus::from_counts(3, direct, 2);
+            assert!(status.has_data_path());
+            assert_eq!(status.has_direct(), direct != 0);
+            assert_eq!(status.display_zh(), format!("运行中 · 3 个节点，其中 {direct} 个直连，2 个经自建中转"));
+            assert_eq!(status.display_en(), format!("Running · 3 peers, {direct} direct, 2 via self-hosted relay"));
+            assert_eq!(RoomRuntimeStatus::parse_zh(&status.display_zh()), Some(status));
+        }
     }
 
     #[test]

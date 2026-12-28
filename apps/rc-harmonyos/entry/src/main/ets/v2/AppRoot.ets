@@ -257,7 +257,12 @@ export struct AppRoot {
     if (room === null) {
       return '';
     }
-    return room.peers.length > 0 ? `${room.name}\n${room.peers.map(peerLine).join('\n')}` : room.name;
+    const details = [room.name, ...room.peers.map(peerLine)].join('\n');
+    if (room.relay_peer == null) { return details; }
+    const relay = peerLine(room.relay_peer);
+    return this.env.isChinese
+      ? `直连失败时，允许以下自建节点中转此房间的流量？\n${relay}\n\n${details}`
+      : `Allow this self-hosted node to relay room traffic if direct connection fails?\n${relay}\n\n${details}`;
   }
 
   aboutToAppear(): void {
@@ -1035,11 +1040,14 @@ export struct AppRoot {
                 .fontColor(this.palette.label)
                 .width('100%')
 
-              Text(this.pendingEasyTierBody)
-                .fontSize(13.5)
-                .fontColor(this.palette.label2)
-                .lineHeight(20)
-                .width('100%')
+              Scroll() {
+                Text(this.pendingEasyTierBody)
+                  .fontSize(13.5)
+                  .fontColor(this.palette.label2)
+                  .lineHeight(20)
+                  .width('100%')
+              }
+              .constraintSize({ maxHeight: this.env.windowHeightVp * 0.45 })
 
               Row({ space: 10 }) {
                 Blank()
@@ -1144,6 +1152,7 @@ export struct AppRoot {
               SettingsScreen({
                 appVersion: this.appVersion,
                 showQrScanner: this.qrScannerOpen,
+                onConfirmRelayRoom: (room: EasyTierRoom) => { this.pendingEasyTierRoom = room; },
                 onQrScannerChange: (open: boolean) => {
                   this.qrScannerOpen = open;
                 },

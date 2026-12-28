@@ -37,14 +37,19 @@ pub(crate) struct DialPlan {
 impl DialPlan {
     pub(crate) fn from_node(body: &str) -> Result<Self> {
         let mut fields = body.split('\t');
-        let addrs: Vec<SocketAddr> = fields.next().ok_or_else(|| anyhow!("missing addresses"))?.split(',').filter(|s| !s.is_empty())
+        let mut addrs: Vec<SocketAddr> = fields.next().ok_or_else(|| anyhow!("missing addresses"))?.split(',').filter(|s| !s.is_empty())
             .map(str::parse).collect::<Result<_, _>>()?;
         let via = fields.next().ok_or_else(|| anyhow!("missing relay routes"))?.split(',').filter(|s| !s.is_empty())
             .map(str::parse).collect::<Result<_, _>>()?;
         let own = fields.next().ok_or_else(|| anyhow!("missing own relays"))?.split(',').filter(|s| !s.is_empty())
             .map(str::parse).collect::<Result<_, _>>()?;
         let public = match fields.next() { Some("1") => true, Some("0") => false, _ => bail!("invalid public relay policy") };
-        let forward = fields.nth(1).and_then(parse_forward_field).filter(|(a, _)| addrs.contains(a));
+        let field = fields.nth(1);
+        let forward = field.and_then(parse_forward_field).filter(|(a, _)| addrs.contains(a));
+        // An explicitly reported but unsupported path must not become an untagged dial target.
+        if field.is_some() {
+            addrs.retain(|a| !a.ip().to_canonical().is_loopback() || forward.is_some_and(|(f, _)| f == *a));
+        }
         Ok(Self { addrs, via, own, public, forward })
     }
 
@@ -1107,7 +1112,11 @@ pub(super) async fn watch_public_pause(ep: Endpoint, conn: Connection, mut pause
 fn parse_forward_field(raw: &str) -> Option<net::Forward> {
     use rc_net::select::EasyTierTransport::*;
     let (raw, transport) = match raw.split_once('@') {
-        None => (raw, None), Some((a, "udp")) => (a, Some(Udp)), Some((a, "tcp")) => (a, Some(Tcp)), _ => return None,
+        None => (raw, None),
+        Some((a, "udp")) => (a, Some(Udp)),
+        Some((a, "tcp")) => (a, Some(Tcp)),
+        Some((a, "relay")) => (a, Some(SelfHostedRelay)),
+        _ => return None,
     };
     let a = raw.parse::<SocketAddr>().ok()?;
     (a.port() != 0 && a.ip() == std::net::Ipv4Addr::LOCALHOST).then_some((a, transport))
@@ -1204,10 +1213,10 @@ mod tests {
 
     #[test]
     fn easytier_dial_and_live_ipc_agree_on_underlay_and_withdrawal() {
-        use rc_net::select::EasyTierTransport::{Tcp, Udp};
+        use rc_net::select::EasyTierTransport::{SelfHostedRelay, Tcp, Udp};
         let addr: SocketAddr = "127.0.0.1:40001".parse().unwrap();
         let lan: SocketAddr = "192.168.1.8:47820".parse().unwrap();
-        for transport in [Some(Tcp), Some(Udp), None] {
+        for transport in [Some(Tcp), Some(SelfHostedRelay), Some(Udp), None] {
             let f = (addr, transport);
             let field = net::forward_field(f);
             let mut link = cli_link(&[]);
@@ -1220,6 +1229,8 @@ mod tests {
             assert_eq!(link.addrs, [lan, fallback]);
         }
         assert_eq!(parse_direct_fields("ok\t\t", |_| true), Some((None, None)));
+        let relay = net::forward_field((addr, Some(rc_net::select::EasyTierTransport::SelfHostedRelay)));
+        assert_eq!(relay, format!("{addr}@relay"));
         assert_eq!(parse_forward_field("127.0.0.1:40001@other"), None);
         assert_eq!(parse_forward_field("192.168.1.8:47820@tcp"), None);
         assert!(DialPlan::from_node(&format!("{lan}\t\t\t0\tfixture\t{addr}@tcp")).unwrap().forward.is_none());

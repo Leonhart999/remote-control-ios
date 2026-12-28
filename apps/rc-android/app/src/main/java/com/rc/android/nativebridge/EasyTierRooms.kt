@@ -8,18 +8,20 @@ import org.json.JSONObject
 
 internal class RoomInputError(val field: String) : IllegalArgumentException(field)
 
-internal fun EasyTierRoom.toRoomJson() = JSONObject().put("name", name).put("secret", password)
-    .put("secure_mode", secureMode).put("peers", JSONArray().apply {
-        peers.forEach { put(JSONObject().put("uri", it.uri).put("public_key", it.publicKey ?: JSONObject.NULL)) }
-    })
+private fun EasyTierPeer.toJson() = JSONObject().put("uri", uri).put("public_key", publicKey ?: JSONObject.NULL)
 
-private fun JSONArray.roomPeers() = List(length()) { i ->
-    val p = getJSONObject(i)
-    EasyTierPeer(p.getString("uri"), if (p.isNull("public_key")) null else p.getString("public_key"))
-}
+internal fun EasyTierRoom.toRoomJson() = JSONObject().put("name", name).put("secret", password)
+    .put("secure_mode", secureMode).put("peers", JSONArray(peers.map { it.toJson() }))
+    .put("relay_peer", relayPeer?.toJson())
+
+private fun JSONObject.peer() =
+    EasyTierPeer(getString("uri"), if (isNull("public_key")) null else getString("public_key"))
+
+private fun JSONArray.roomPeers() = List(length()) { getJSONObject(it).peer() }
 
 private fun JSONObject.room() = EasyTierRoom(getString("name"), getString("secret"),
-    getJSONArray("peers").roomPeers(), getBoolean("secure_mode"))
+    getJSONArray("peers").roomPeers(), getBoolean("secure_mode"),
+    if (isNull("relay_peer")) null else getJSONObject("relay_peer").peer())
 
 /** Stateless pre-init operations. Rust owns validation, normalization and the exchange format. */
 internal class EasyTierRooms(private val dispatch: (String) -> String) {
@@ -44,7 +46,9 @@ internal class EasyTierRooms(private val dispatch: (String) -> String) {
         call("parse_room_peers") { put("peers", JSONArray(lines)) }.getJSONArray("peers").roomPeers()
 
     fun normalize(room: EasyTierRoom) =
-        call("normalize_room") { put("room", room.toRoomJson()) }.getJSONObject("room").room()
+        call("normalize_room") { put("room", room.toRoomJson()) }.getJSONObject("room").room().also {
+            if (room.relayPeer != it.relayPeer) throw RoomInputError("unsupported_relay")
+        }
 
     fun encode(room: EasyTierRoom): String =
         call("encode_room") { put("room", room.toRoomJson()) }.getString("code")

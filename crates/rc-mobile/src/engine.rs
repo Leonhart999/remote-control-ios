@@ -18,7 +18,7 @@ use rc_ident::{
     conn_code::{ConnCode, Find},
     relay_code::RelayCode,
 };
-use rc_net::{discovery, net::selected_path_sample, read_msg};
+use rc_net::{discovery, read_msg};
 use rc_node::peer_book::{Ask, KEEP_WAIT, KeeperState, MeetRtt, Remember, keep_wanted, keeper_state, relay_switch};
 use rc_proto::i18n::{is_english, tr, tr_for};
 use rc_proto::proto::{
@@ -772,7 +772,18 @@ fn sync_room_peers(inner: &Arc<Inner>, seen: &BTreeMap<EndpointId, Option<crate:
                 PeerState { met_lan: !forgotten, ..PeerState::new() }
             });
             let was_seen = p.et_seen.is_some();
-            let port_changed = prev_ports.get(&id).map(|f| f.port) != forward.map(|f| f.port);
+            let previous = prev_ports.get(&id).copied();
+            let port_changed = previous.map(|f| f.port) != forward.map(|f| f.port);
+            // Reclassify the selected socket without redialing an unchanged forward.
+            if !port_changed && previous != forward
+                && let PeerStatus::Online { path, rtt_ms } = &mut p.status
+                && let Some(conn) = &p.conn
+            {
+                let (kind, rtt) = p.rtt_filter.sample(net_util::room_path_sample(&inner.et_ports, conn));
+                changed |= *path != kind;
+                *path = kind;
+                *rtt_ms = rtt.round() as i32;
+            }
             p.et_seen = Some(now);
             let probe = !other_desktop(desktop, id);
             if let Some(f) = forward
@@ -831,8 +842,21 @@ fn sync_room_peers(inner: &Arc<Inner>, seen: &BTreeMap<EndpointId, Option<crate:
 
 #[cfg(any(test, target_os = "android", target_env = "ohos", target_os = "ios"))]
 fn room_start_config(room: &rc_net::easytier_room::RoomSpec, me: EndpointId, ipv6: bool) -> serde_json::Value {
-    serde_json::json!({"room_name":room.name, "room_secret":room.secret, "peers":room.peer_urls(),
+    serde_json::json!({"room_name":room.name, "room_secret":room.secret, "peers":room.peer_urls(), "relay_peer":room.relay_peer_url(),
         "hostname":format!("rc-{me}"), "host_udp_port":null, "secure_mode":room.secure_mode, "enable_ipv6":ipv6})
+}
+
+#[cfg(any(test, target_os = "android", target_env = "ohos", target_os = "ios"))]
+fn room_runtime_status(peers: &crate::easytier_plugin::RoomPeers) -> rc_net::RoomRuntimeStatus {
+    use rc_net::select::EasyTierTransport::*;
+    let mut status = rc_net::RoomRuntimeStatus::from_counts(peers.len(), 0, 0);
+    for path in peers.values().flatten() {
+        match path {
+            Udp | Tcp => status.direct += 1,
+            SelfHostedRelay => status.relayed += 1,
+        }
+    }
+    status
 }
 
 // One owner serializes start/stop, never on the UI or the normal RC dialing path.
@@ -843,6 +867,7 @@ async fn room_worker(inner: Arc<Inner>, path: PathBuf) {
     let mut rooms = inner.et_room.subscribe();
     let mut bg_rx = inner.bg_tx.subscribe();
     let mut previous = None;
+    let mut last_status = None;
     let mut loaded: Option<&'static Api> = None;
     let mut poll = tokio::time::interval(ET_POLL_EVERY);
     poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -852,6 +877,7 @@ async fn room_worker(inner: Arc<Inner>, path: PathBuf) {
         bg_rx.borrow_and_update();
         let desired = desired_room(&inner);
         if desired != previous {
+            last_status = None;
             sync_room_peers(&inner, &BTreeMap::new(), true);
             if let Some(api) = loaded.take() {
                 if !matches!(tokio::task::spawn_blocking(move || api.stop()).await, Ok(Ok(()))) {
@@ -900,12 +926,17 @@ async fn room_worker(inner: Arc<Inner>, path: PathBuf) {
                     let cached = inner.et_ports.lock().unwrap().clone();
                     let polled = tokio::task::spawn_blocking(move || {
                         let peers = api.status_peers(me)?;
-                        Ok::<_, anyhow::Error>(crate::easytier_plugin::room_forwards(peers, &cached, |id| {
+                        let status = room_runtime_status(&peers);
+                        let forwards = crate::easytier_plugin::room_forwards(peers, &cached, |id| {
                             api.ensure_forward(&format!("rc-{id}")).ok()
-                        }))
+                        });
+                        Ok::<_, anyhow::Error>((status, forwards))
                     }).await;
                     match polled {
-                        Ok(Ok(active)) if desired_room(&inner) == previous => {
+                        Ok(Ok((status, active))) if desired_room(&inner) == previous => {
+                            if last_status.replace(status) != Some(status) {
+                                tracing::info!(?status, "EasyTier room");
+                            }
                             sync_room_peers(&inner, &active, true);
                         }
                         Ok(Ok(_)) => {}
@@ -1443,7 +1474,10 @@ impl Engine {
             }
         };
         let session_owner = Arc::downgrade(&self.inner);
+        let ports = self.inner.et_ports.clone();
         let net = NetHook {
+            selected_path: Box::new(move |conn| net_util::room_path_sample(&ports, conn)
+                .map_or((PathKind::None, 0.0), |(_, kind, rtt)| (kind, rtt))),
             create_session_endpoint: Arc::new(move |secret, own, extra, relay_only, public, token| {
                 let owner = session_owner.clone();
                 Box::pin(async move {
@@ -2326,9 +2360,12 @@ mod keep_tests {
         assert!(!changes.has_changed().unwrap());
         assert_eq!(active(), Some(false));
         let (mut room, ipv6) = desired_room(&inner).unwrap();
+        assert!(room_start_config(&room, inner.me, ipv6)["relay_peer"].is_null());
         room.secure_mode = true;
         room.peers[0].public_key = Some("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into());
+        room.relay_peer = Some(room.peers[0].clone());
         assert_eq!(room_start_config(&room, inner.me, ipv6), serde_json::json!({
+            "relay_peer":"tcp://x:1#pubkey=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
             "room_name":"a", "room_secret":"b", "peers":["tcp://x:1#pubkey=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="],
             "hostname":format!("rc-{}", inner.me), "host_udp_port":null, "secure_mode":true, "enable_ipv6":false
         }));
@@ -2353,7 +2390,8 @@ mod keep_tests {
         let dir = std::env::temp_dir().join(format!("rc-et-disc-{}", SecretKey::generate().public()));
         let inner = offline_inner(&dir);
         let target = SecretKey::from_bytes(&[7; 32]).public();
-        let forward = crate::easytier_plugin::Forward {port:88,transport:Some(rc_net::select::EasyTierTransport::Tcp)};
+        use rc_net::select::EasyTierTransport::{SelfHostedRelay, Tcp, Udp};
+        let forward = crate::easytier_plugin::Forward { port: 88, transport: Tcp };
         sync_room_peers(&inner, &BTreeMap::from([(target,Some(forward))]), false);
         assert_eq!(room_port(None, &inner.et_ports.lock().unwrap(), target), Some(88));
         {
@@ -2366,7 +2404,21 @@ mod keep_tests {
         assert_eq!(room_port(Some(d), &inner.et_ports.lock().unwrap(), target), Some(88));
         d.relay_only = true;
         assert_eq!(room_port(Some(d), &inner.et_ports.lock().unwrap(), target), None);
-        // Direct loss withdraws the candidate in the same poll, but the member remains visible.
+        // An underlay switch reuses the socket, but selection and reporting see the new kind.
+        for (transport, kind) in [(SelfHostedRelay, PathKind::Relay), (Udp, PathKind::Direct)] {
+            let next = crate::easytier_plugin::Forward { transport, ..forward };
+            sync_room_peers(&inner, &BTreeMap::from([(target, Some(next))]), false);
+            let classify = |sa| net_util::room_transport(&inner.et_ports, target, sa);
+            assert_eq!(classify(addr), Some(transport));
+            assert_eq!(net_util::path_kind_with(&iroh::TransportAddr::Ip(addr), classify), kind);
+            assert_eq!(classify(SocketAddr::new(normal.ip(), forward.port)), None);
+            assert_eq!(classify(SocketAddr::new(addr.ip(), 89)), None);
+            assert_eq!(net_util::room_transport(&inner.et_ports, inner.me, addr), None);
+        }
+        let observed = [Some(Udp), Some(Tcp), Some(SelfHostedRelay), None].into_iter()
+            .enumerate().map(|(i, path)| (SecretKey::from_bytes(&[i as u8; 32]).public(), path)).collect();
+        assert_eq!(room_runtime_status(&observed), rc_net::RoomRuntimeStatus::from_counts(4, 2, 1));
+        // Data path loss withdraws the candidate in the same poll, but the member remains visible.
         sync_room_peers(&inner, &BTreeMap::from([(target,None)]), false);
         assert_eq!(room_port(None, &inner.et_ports.lock().unwrap(), target), None);
         assert!(inner.peers.lock().unwrap()[&target].et_seen.is_some());
@@ -2374,6 +2426,52 @@ mod keep_tests {
         sync_room_peers(&inner, &BTreeMap::new(), false);
         assert_eq!(room_port(None, &inner.et_ports.lock().unwrap(), target), None);
         assert!(!inner.peers.lock().unwrap().contains_key(&target));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn session_stats_follow_the_room_underlay_on_one_live_socket() {
+        use crate::easytier_plugin::{parse_status_peers, room_forwards};
+
+        let dir = std::env::temp_dir().join(format!("rc-et-route-{}", SecretKey::generate().public()));
+        let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let inner = offline_inner_with_events(&dir, Some(tx));
+        inner.store.lock().unwrap().data.public_relays = false;
+        let engine = Engine { inner: inner.clone(), rt: tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap() };
+        engine.rt.block_on(async {
+            let endpoint = || Endpoint::builder(iroh::endpoint::presets::Minimal)
+                .relay_mode(iroh::RelayMode::Disabled).clear_ip_transports()
+                .bind_addr("127.0.0.1:0").unwrap();
+            let host = endpoint().alpns(vec![rc_proto::proto::ALPN.to_vec()]).bind().await.unwrap();
+            let lobby = endpoint().bind().await.unwrap();
+            *inner.endpoint.lock().unwrap() = Some(lobby.clone());
+            let target = host.id();
+            let port = host.bound_sockets()[0].port();
+            let poll = |kind| {
+                let status = serde_json::json!({"running":true,"peers":[{"hostname":format!("rc-{target}"),"path_kind":kind}]});
+                let cached = inner.et_ports.lock().unwrap().clone();
+                let active = room_forwards(parse_status_peers(&status, inner.me).unwrap(), &cached, |_| Some(port));
+                sync_room_peers(&inner, &active, false);
+            };
+            poll("self_hosted_relay");
+            engine.connect_with_watch_windows_token(&target.to_string(), 0, 0, 60, false, 640, 480, 60, 0, 7).unwrap();
+            tokio::time::timeout(Duration::from_secs(10), async {
+                let conn = host.accept().await.unwrap().await.unwrap();
+                let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+                assert!(matches!(read_msg(&mut recv).await.unwrap(), Msg::Hello { .. }));
+                for (kind, expected) in [("self_hosted_relay", "relay"), ("direct_udp", "direct"), ("self_hosted_relay", "relay")] {
+                    poll(kind);
+                    send.write_all(&Msg::Stats(Default::default()).encode()).await.unwrap();
+                    loop {
+                        let (event, value) = events.recv().await.unwrap();
+                        if event == "stats" { assert_eq!(value, expected); break; }
+                    }
+                }
+                engine.disconnect();
+            }).await.unwrap();
+            host.close().await;
+            lobby.close().await;
+        });
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -3098,7 +3196,9 @@ mod keep_tests {
             fn on_windows(&self, _: u64, _: &str) {}
             fn on_app_icon(&self, _: u64, _: &str, _: &[u8]) {}
             fn on_window_thumb(&self, _: u64, _: u64, _: &[u8]) {}
-            fn on_stats(&self, _: u64, _: i32, _: i32, _: i32, _: &str) {}
+            fn on_stats(&self, _: u64, _: i32, _: i32, _: i32, path: &str) {
+                if let Some(tx) = &self.0 { let _ = tx.send(("stats", path.to_owned())); }
+            }
             fn on_hint(&self, _: u64, _: i32, _: &str) {}
             fn on_notice(&self, token: u64, message: &str) {
                 if token == 0 && let Some(tx) = &self.0 { let _ = tx.send(("notice", message.to_owned())); }

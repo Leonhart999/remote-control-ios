@@ -410,6 +410,7 @@ pub(crate) struct Room {
     pub room_secret: String,
     #[serde(default)]
     pub peers: Vec<String>,
+    pub relay_peer: Option<String>,
     pub secure_mode: bool,
     pub enable_ipv6: bool,
 }
@@ -419,6 +420,7 @@ pub(crate) struct RoomSummary {
     pub enabled: bool,
     pub room_name: String,
     pub peers: Vec<String>,
+    pub relay_peer: Option<String>,
     pub secure_mode: bool,
     pub enable_ipv6: bool,
     pub has_secret: bool,
@@ -430,6 +432,7 @@ pub(crate) struct RoomSave {
     pub enabled: bool,
     pub room_name: String,
     pub peers: Vec<String>,
+    pub relay_peer: Option<String>,
     pub secure_mode: bool,
     pub enable_ipv6: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -443,6 +446,7 @@ impl Default for Room {
             room_name: String::new(),
             room_secret: String::new(),
             peers: PUBLIC_PEERS.iter().map(|p| p.uri.into()).collect(),
+            relay_peer: None,
             secure_mode: false,
             enable_ipv6: true,
         }
@@ -676,6 +680,7 @@ impl Room {
             enabled: self.enabled,
             room_name: self.room_name.clone(),
             peers: self.peers.clone(),
+            relay_peer: self.relay_peer.clone(),
             has_secret: !self.room_secret.is_empty(),
             secure_mode: self.secure_mode,
             enable_ipv6: self.enable_ipv6,
@@ -684,27 +689,28 @@ impl Room {
     fn wipe(&mut self) {
         wipe_string(&mut self.room_secret);
     }
-    fn parsed_peers(&self) -> Result<Vec<rc_net::easytier_room::BootstrapPeer>> {
-        let peers = parse_peers(self.peers.iter().map(String::as_str))?;
-        ensure!(self.secure_mode || peers.iter().all(|p| p.public_key.is_none()), "固定节点公钥需要启用安全模式");
-        Ok(peers)
+    fn spec(&self) -> Result<RoomSpec> {
+        Ok(RoomSpec {
+            name: self.room_name.clone(), secret: self.room_secret.clone(),
+            peers: parse_peers(self.peers.iter().map(String::as_str))?,
+            relay_peer: self.relay_peer.as_deref().map(parse_peer).transpose()?,
+            secure_mode: self.secure_mode,
+        })
     }
     fn normalize(&mut self) -> Result<()> {
-        ensure!(!self.room_name.trim().is_empty() && !self.room_secret.is_empty(), "请填写房间名和密码");
-        let peers = self.parsed_peers()?;
-        ensure!(!peers.is_empty(), "至少需要一个节点");
-        self.peers = peers.into_iter().map(|p| p.to_string()).collect();
+        let room = self.spec()?.normalized()?;
+        self.relay_peer = room.relay_peer_url();
+        self.peers = room.peers.iter().map(ToString::to_string).collect();
         Ok(())
     }
     fn plugin_config(&self, me: EndpointId, port: u16) -> Value {
-        json!({"hostname":format!("rc-{me}"), "room_name":self.room_name, "room_secret":self.room_secret,
-            "peers":self.peers, "host_udp_port":port, "secure_mode":self.secure_mode, "enable_ipv6":self.enable_ipv6})
+        let mut config = json!({"hostname":format!("rc-{me}"), "room_name":self.room_name, "room_secret":self.room_secret,
+            "peers":self.peers, "host_udp_port":port, "secure_mode":self.secure_mode, "enable_ipv6":self.enable_ipv6});
+        if let Some(relay) = &self.relay_peer { config["relay_peer"] = json!(relay); }
+        config
     }
     pub fn code(&self) -> Result<String> {
-        Ok(encode_code(&RoomSpec {
-            name: self.room_name.clone(), secret: self.room_secret.clone(),
-            peers: self.parsed_peers()?, secure_mode: self.secure_mode,
-        })?)
+        Ok(encode_code(&self.spec()?)?)
     }
 }
 
@@ -1157,27 +1163,51 @@ impl Session {
 // A member can receive a Meet before its outbound forward is ready.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct RoomMember {
-    pub direct: bool,
     pub port: Option<u16>,
     pub transport: Option<EasyTierTransport>,
 }
 type RoomPeers = BTreeMap<EndpointId, RoomMember>;
 
+fn transport(path_kind: &Value) -> Option<EasyTierTransport> {
+    match path_kind.as_str()? {
+        "direct_udp" => Some(EasyTierTransport::Udp),
+        "direct_tcp" => Some(EasyTierTransport::Tcp),
+        "self_hosted_relay" => Some(EasyTierTransport::SelfHostedRelay),
+        _ => None,
+    }
+}
+
+fn socket_port(value: &Value) -> Option<u16> {
+    u16::try_from(value.as_u64()?).ok().filter(|&p| p != 0)
+}
+
 fn room_snapshot(me: EndpointId, peers: &[Value]) -> RoomPeers {
     peers.iter().filter_map(|peer| {
         let id = peer["hostname"].as_str()?.strip_prefix("rc-")?.parse().ok()?;
         if id == me { return None; }
-        let direct = peer["direct"].as_bool() == Some(true);
-        let port = if direct { peer["local_udp_port"].as_u64().and_then(|p| u16::try_from(p).ok()).filter(|&p| p != 0) } else { None };
-        let transport = if direct {
-            match peer["transport"].as_str() {
-                Some("udp") => Some(EasyTierTransport::Udp),
-                Some("tcp") => Some(EasyTierTransport::Tcp),
-                _ => None,
-            }
-        } else { None };
-        Some((id, RoomMember { direct, port, transport }))
+        let transport = transport(&peer["path_kind"]).filter(|t|
+            peer["direct"].as_bool() == Some(*t != EasyTierTransport::SelfHostedRelay));
+        let port = transport.and_then(|_| socket_port(&peer["local_udp_port"]));
+        Some((id, RoomMember { port, transport }))
     }).collect()
+}
+
+fn runtime_status(peers: &RoomPeers) -> RoomRuntimeStatus {
+    let mut status = RoomRuntimeStatus::from_counts(peers.len(), 0, 0);
+    for peer in peers.values() {
+        match peer.transport {
+            Some(EasyTierTransport::SelfHostedRelay) => status.relayed += 1,
+            Some(_) => status.direct += 1,
+            None => {}
+        }
+    }
+    status
+}
+
+fn inbound_ports(status: &Value) -> BTreeMap<u16, EasyTierTransport> {
+    status["inbound_ports"].as_array().into_iter().flatten().filter_map(|row|
+        Some((socket_port(&row["port"])?, transport(&row["path_kind"])?))
+    ).collect()
 }
 
 type Forward = (EndpointId, std::sync::mpsc::Sender<()>);
@@ -1189,6 +1219,7 @@ struct State {
     job: Option<ProcessGuard>,
     done: Option<tokio::sync::oneshot::Receiver<()>>,
     tx: Option<mpsc::Sender<Forward>>,
+    inbound: BTreeMap<u16, EasyTierTransport>,
     status: String,
 }
 pub(super) struct Plugin {
@@ -1223,6 +1254,7 @@ impl Plugin {
                 job: None,
                 done: None,
                 tx: None,
+                inbound: BTreeMap::new(),
                 status,
             })),
             peers_tx: watch::channel(RoomPeers::new()).0,
@@ -1248,10 +1280,11 @@ impl Plugin {
     }
     #[cfg(test)]
     pub fn set_test_peers(&self, peers: &[(EndpointId, Option<u16>)]) {
-        self.peers_tx.send_replace(peers.iter().map(|&(id, port)| (id, RoomMember { direct: port.is_some(), port, transport: None })).collect());
+        self.peers_tx.send_replace(peers.iter().map(|&(id, port)| (id, RoomMember { port, transport: port.map(|_| EasyTierTransport::Udp) })).collect());
     }
     fn retire(s: &mut State, peers_tx: &watch::Sender<RoomPeers>) {
         s.generation += 1;
+        s.inbound.clear();
         s.tx.take();
         s.job.take();
         s.done.take();
@@ -1325,6 +1358,12 @@ impl Plugin {
         let p = peers.get(&id)?;
         Some((([127, 0, 0, 1], p.port?).into(), p.transport))
     }
+    // Incoming viewer sessions have an ephemeral iroh identity. The plugin's
+    // active loopback source socket, not the viewer's room ID, identifies this hop.
+    pub fn inbound_port(&self, addr: SocketAddr) -> Option<EasyTierTransport> {
+        if addr.ip() != std::net::Ipv4Addr::LOCALHOST { return None; }
+        self.state.lock().unwrap().inbound.get(&addr.port()).copied()
+    }
     pub fn cached_candidate(&self, id: EndpointId) -> Option<SocketAddr> {
         self.forward(id).map(|(a, _)| a)
     }
@@ -1334,7 +1373,7 @@ impl Plugin {
             let s = self.state.lock().unwrap();
             let peers = self.peers_tx.borrow();
             let member = peers.get(&id)?;
-            if !member.direct { return None; }
+            member.transport?;
             if let Some(p) = member.port { return Some((([127, 0, 0, 1], p).into(), member.transport)); }
             s.tx.as_ref()?.try_send((id, ready)).ok()?;
         }
@@ -1396,10 +1435,11 @@ impl Plugin {
             room_name: save.room_name.trim().to_owned(),
             room_secret,
             peers: save.peers,
+            relay_peer: save.relay_peer,
             secure_mode: save.secure_mode,
             enable_ipv6: save.enable_ipv6,
         };
-        if room.enabled {
+        if room.enabled || room.relay_peer.is_some() {
             if let Err(e) = room.normalize() {
                 room.wipe();
                 return Err(e);
@@ -1487,7 +1527,7 @@ async fn run(
     privileged: bool,
     me: EndpointId,
     port: u16,
-    mut rx: mpsc::Receiver<Forward>,
+    rx: mpsc::Receiver<Forward>,
 ) -> Result<&'static str> {
     if !dir.join(EXE).try_exists()? {
         return Ok("未安装");
@@ -1512,7 +1552,7 @@ async fn run(
     // mutex there. A superseded child gets no configuration, and its job dies.
     let path = dir.to_owned();
     let locked = tokio::task::spawn_blocking(move || verified_image(&path, privileged)).await??;
-    let (mut session, job) = Session::spawn(dir)?;
+    let (session, job) = Session::spawn(dir)?;
     drop(locked);
     {
         let mut s = shared.lock().unwrap();
@@ -1524,6 +1564,13 @@ async fn run(
     }
     let config = room.plugin_config(me, port);
     room.wipe();
+    run_session(session, config, shared, peers_tx, epoch, me, rx).await
+}
+
+async fn run_session(
+    mut session: Session, config: Value, shared: &Mutex<State>, peers_tx: &watch::Sender<RoomPeers>,
+    epoch: u64, me: EndpointId, mut rx: mpsc::Receiver<Forward>,
+) -> Result<&'static str> {
     let started = session.call(json!({"cmd":"start","config":config})).await?;
     let stderr = session.stderr_tail();
     ensure!(
@@ -1541,10 +1588,12 @@ async fn run(
                 ensure!(r["ok"]==true && r["status"]["running"]==true, "插件未运行");
                 let peers=r["status"]["peers"].as_array().context("插件状态无效")?;
                 let next = room_snapshot(me, peers);
-                let runtime = RoomRuntimeStatus::from_members(next.values().map(|member| member.direct));
-                let need_forward: Vec<_> = next.iter().filter(|(_, m)| m.direct && m.port.is_none()).map(|(&id, _)| id).collect();
+                let runtime = runtime_status(&next);
+                let inbound = inbound_ports(&r["status"]);
+                let need_forward: Vec<_> = next.iter().filter(|(_, m)| m.transport.is_some() && m.port.is_none()).map(|(&id, _)| id).collect();
                 {
                     let mut s=shared.lock().unwrap(); if s.generation!=epoch {break;}
+                    s.inbound = inbound;
                     s.status=runtime.display_zh();
                     peers_tx.send_if_modified(|current| {
                         if *current == next { return false; }
@@ -1554,7 +1603,7 @@ async fn run(
                 }
                 for id in need_forward {
                     let fr = session.call(json!({"cmd":"ensure_forward","target_hostname":format!("rc-{id}")})).await?;
-                    if fr["ok"] == true && let Some(port) = fr["port"].as_u64().and_then(|p| u16::try_from(p).ok()).filter(|&p| p != 0) {
+                    if fr["ok"] == true && let Some(port) = socket_port(&fr["port"]) {
                         let s=shared.lock().unwrap(); if s.generation!=epoch {break;}
                         peers_tx.send_modify(|peers| peers.get_mut(&id).unwrap().port = Some(port));
                     }
@@ -1566,12 +1615,12 @@ async fn run(
                     let s=shared.lock().unwrap();
                     if s.generation!=epoch {break;}
                     let roster = peers_tx.borrow();
-                    let Some(member) = roster.get(&id).filter(|p| p.direct) else { continue };
+                    let Some(member) = roster.get(&id).filter(|p| p.transport.is_some()) else { continue };
                     if member.port.is_some() { let _ = reply.send(()); continue; }
                 }
                 let r=session.call(json!({"cmd":"ensure_forward","target_hostname":format!("rc-{id}")})).await?;
                 if r["ok"]==false {continue;}
-                let p=r["port"].as_u64().and_then(|n|u16::try_from(n).ok()).filter(|p|*p!=0).context("插件端口无效")?;
+                let p=socket_port(&r["port"]).context("插件端口无效")?;
                 let s=shared.lock().unwrap(); if s.generation!=epoch {break;}
                 peers_tx.send_modify(|peers| peers.get_mut(&id).unwrap().port = Some(p));
                 let _ = reply.send(());
@@ -1591,6 +1640,87 @@ async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn easytier_stdio_relay_forwards_and_live_loopback_path_projection() {
+        use crate::net::{self, PathKind};
+        use EasyTierTransport::{SelfHostedRelay, Udp};
+        let key = iroh::SecretKey::generate();
+        let plugin = Arc::new(Plugin::new(key.public()));
+        let node = net::node_endpoint(key, &net::Relays::default(), &plugin).await.unwrap();
+        let viewer = net::viewer_endpoint(iroh::SecretKey::generate(), &net::Relays::default(), true, None).await.unwrap();
+        let local = |ep: &iroh::Endpoint| SocketAddr::from(([127, 0, 0, 1],
+            ep.bound_sockets().iter().find(|s| s.is_ipv4()).unwrap().port()));
+        let (forward, inbound) = (local(&node), local(&viewer));
+        let room_id = iroh::SecretKey::generate().public();
+        let delayed = iroh::SecretKey::generate().public();
+        let relay = "tcp://relay.example:123";
+        let rows = json!({"running":true, "peers":([room_id, delayed].map(|id| json!({
+            "hostname":format!("rc-{id}"), "direct":false, "transport":null, "path_kind":"self_hosted_relay", "local_udp_port":null
+        }))), "inbound_ports":[{"hostname":format!("rc-{room_id}"),"peer_id":41,"port":inbound.port(),"path_kind":"self_hosted_relay"}]});
+        // Contract peer for the external plugin only. All desktop stdio, queue, selector,
+        // UDP/QUIC, selected path and status handling below are the production implementations.
+        let script = r#"
+            $s = $env:RC_STATUS | ConvertFrom-Json
+            while ($line = [Console]::ReadLine()) {
+                $r = $line | ConvertFrom-Json
+                $v = @{id=$r.id; ok=$true}
+                switch ($r.cmd) {
+                    'start' { $v.ok = $r.config.relay_peer -eq $env:RC_RELAY }
+                    'status' { $v.status = $s }
+                    'ensure_forward' {
+                        if ($r.target_hostname -eq $env:RC_DELAYED -and !$retry) { $retry = $true; $v.ok = $false }
+                        else { $v.port = [int]$env:RC_PORT }
+                    }
+                }
+                [Console]::WriteLine(($v | ConvertTo-Json -Depth 8 -Compress))
+                if ($r.cmd -eq 'stop') { break }
+            }"#;
+        let mut child = Command::new("powershell.exe").args(["-NoProfile", "-NonInteractive", "-Command", script])
+            .env("RC_STATUS", rows.to_string()).env("RC_RELAY", relay).env("RC_PORT", forward.port().to_string())
+            .env("RC_DELAYED", format!("rc-{delayed}")).stdin(Stdio::piped()).stdout(Stdio::piped()).kill_on_drop(true).spawn().unwrap();
+        let session = Session { input: child.stdin.take().unwrap(), output: BufReader::new(child.stdout.take().unwrap()),
+            child, stderr: Default::default(), seq: 0 };
+        let (tx, rx) = mpsc::channel(1);
+        plugin.state.lock().unwrap().tx = Some(tx);
+        let mut peers = plugin.subscribe_peers();
+        let owner = plugin.clone();
+        let room = Room { relay_peer: Some(relay.into()), ..Room::default() };
+        let task = tokio::spawn(async move {
+            run_session(session, room.plugin_config(owner.me, forward.port()), &owner.state, &owner.peers_tx, 0, owner.me, rx).await
+        });
+        timeout(Duration::from_secs(8), peers.wait_for(|p| p.get(&room_id).is_some_and(|v| v.port.is_some())))
+            .await.unwrap().unwrap();
+        let p = plugin.clone();
+        assert_eq!(tokio::task::spawn_blocking(move || p.viewer_forward(delayed)).await.unwrap(), Some((forward, Some(SelfHostedRelay))));
+        assert_eq!(plugin.forward(room_id), Some((forward, Some(SelfHostedRelay))));
+        assert_eq!(RoomRuntimeStatus::parse_zh(&plugin.status()), Some(RoomRuntimeStatus::from_counts(2, 0, 2)));
+        assert_eq!(plugin.inbound_port(inbound), Some(SelfHostedRelay));
+        assert_eq!(plugin.inbound_port(([127, 0, 0, 2], inbound.port()).into()), None);
+
+        let target = net::dial_addr(node.id(), &[forward], &[]);
+        let (out, inc) = timeout(Duration::from_secs(5), async {
+            tokio::join!(viewer.connect(target, crate::proto::ALPN), async { node.accept().await.unwrap().await })
+        }).await.unwrap();
+        let (out, inc) = (out.unwrap(), inc.unwrap());
+        assert_ne!(inc.remote_id(), room_id, "a viewer authenticates with its session key");
+        for (transport, expected) in [(Udp, PathKind::Direct), (SelfHostedRelay, PathKind::Relay), (Udp, PathKind::Direct)] {
+            net::set_viewer_forward(viewer.id(), node.id(), Some((forward, Some(transport))));
+            let (kind, label, _) = net::selected_path(&out);
+            assert_eq!(kind, expected);
+            assert_eq!(label.contains("EasyTier relay"), expected == PathKind::Relay);
+            assert_eq!(net::selected_path_kind_rtt(&out).0, expected);
+            assert_eq!(net::selected_path_kind_rtt(&inc).0, PathKind::Relay);
+            assert_eq!(net::pacing_path(&inc).1, PathKind::Relay);
+        }
+        plugin.stop().await;
+        assert_eq!(task.await.unwrap().unwrap(), "已停用");
+        assert!(plugin.inbound_port(inbound).is_none());
+        assert_eq!(net::selected_path_kind_rtt(&inc).0, PathKind::Direct);
+        out.close(0u32.into(), b"done");
+        tokio::join!(viewer.close(), node.close());
+    }
+
     #[tokio::test]
     async fn easytier_departure_retires_viewer_and_cached_ports_until_remapped() {
         let keep = iroh::SecretKey::generate().public();
@@ -1598,7 +1728,8 @@ mod tests {
         let plugin = Plugin::new(iroh::SecretKey::generate().public());
         let (tx, mut rx) = mpsc::channel(1);
         plugin.state.lock().unwrap().tx = Some(tx);
-        let peer = |id, direct, port, t| json!({"hostname":format!("rc-{id}"),"direct":direct,"local_udp_port":port,"transport":t});
+        let peer = |id, direct, port, t| json!({"hostname":format!("rc-{id}"),"direct":direct,"local_udp_port":port,"transport":t,
+            "path_kind":if direct { format!("direct_{t}") } else { "discovery_only".into() }});
         let publish = |rows: &[Value]| { plugin.peers_tx.send_replace(room_snapshot(plugin.me, rows)); };
         let keep_row = peer(keep, true, 4102, "udp");
         publish(&[peer(left, true, 4101, "tcp"), keep_row.clone()]);
@@ -1606,6 +1737,23 @@ mod tests {
         assert_eq!(plugin.viewer_forward(left), Some((addr, Some(EasyTierTransport::Tcp))));
         publish(&[peer(left, true, 4101, "udp"), keep_row.clone()]);
         assert_eq!(plugin.forward(left), Some((addr, Some(EasyTierTransport::Udp))));
+        for (direct, kind, transport) in [(true, "direct_tcp", EasyTierTransport::Tcp),
+            (false, "self_hosted_relay", EasyTierTransport::SelfHostedRelay), (true, "direct_udp", EasyTierTransport::Udp)] {
+            publish(&[json!({"hostname":format!("rc-{left}"), "direct":direct, "local_udp_port":4101, "path_kind":kind})]);
+            assert_eq!(plugin.forward(left), Some((addr, Some(transport))));
+            assert_eq!(plugin.viewer_forward(left), plugin.forward(left));
+            let status = runtime_status(&plugin.peers_tx.borrow());
+            assert!(status.has_data_path() && !status.display_zh().contains("仅发现"));
+            assert_eq!((status.direct, status.relayed), (direct as usize, (!direct) as usize));
+        }
+        for path_kind in ["self_hosted_relay", "discovery_only", "unknown"] {
+            let mut claimed = peer(left, true, 4101, "tcp");
+            claimed["path_kind"] = path_kind.into();
+            publish(&[claimed, keep_row.clone()]);
+            assert!(plugin.has_peer(left));
+            assert_eq!(plugin.viewer_forward(left), None);
+            assert_eq!(plugin.cached_candidate(left), None);
+        }
         publish(&[peer(left, false, 4101, "tcp"), keep_row.clone()]);
         assert!(plugin.has_peer(left));
         assert_eq!(plugin.viewer_candidate(left), None);
@@ -1635,7 +1783,7 @@ mod tests {
         let config = room.plugin_config(iroh::SecretKey::generate().public(), 39121);
         assert_eq!(config["peers"], json!([normalized]));
         assert_eq!((config["secure_mode"].as_bool(), config["enable_ipv6"].as_bool()), (Some(true), Some(false)));
-        assert!(config.get("allow_relay").is_none());
+        assert!(config.get("allow_relay").is_none() && config.get("relay_peer").is_none());
         let summary = serde_json::to_value(room.summary()).unwrap();
         assert_eq!(summary["secure_mode"], true);
         assert_eq!(summary["enable_ipv6"], false);
@@ -1650,6 +1798,29 @@ mod tests {
         let stored = Room::parse_plain(serde_json::to_vec(&room).unwrap()).unwrap();
         assert_eq!(stored.room_secret, room.room_secret);
         assert_eq!(stored.code().unwrap_err().downcast_ref(), Some(&rc_net::easytier_room::RoomError::CodeTooLong));
+    }
+
+    #[test]
+    fn easytier_relay_draft_keeps_authority_separate_and_rejects_public_or_unsecured_pins() {
+        let mut room = Room {
+            room_name: "room".into(), room_secret: "fixture".into(), peers: vec![],
+            relay_peer: Some("TCP://RELAY.EXAMPLE:00123".into()), ..Room::default()
+        };
+        room.normalize().unwrap();
+        let relay = Some("tcp://relay.example:123".to_string());
+        assert_eq!(room.relay_peer, relay);
+        assert!(room.peers.is_empty());
+        assert_eq!(room.summary().relay_peer, relay);
+        let imported = decode_code(&room.code().unwrap()).unwrap();
+        assert!(imported.peers.is_empty());
+        assert_eq!(imported.relay_peer_url(), relay);
+        room.relay_peer = Some(PUBLIC_PEERS[0].uri.to_owned());
+        assert!(room.normalize().is_err());
+        room.relay_peer = Some("tcp://relay.example:123#pubkey=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into());
+        assert!(room.normalize().is_err());
+        room.secure_mode = true;
+        room.normalize().unwrap();
+        assert_eq!(decode_code(&room.code().unwrap()).unwrap().relay_peer_url(), room.relay_peer);
     }
 
     #[test]
@@ -1946,6 +2117,7 @@ mod tests {
                 enabled: false,
                 room_name: "renamed-room".into(),
                 peers: vec!["quic://node.example:11012".into()],
+                relay_peer: None,
                 new_secret: None,
                 secure_mode: false,
                 enable_ipv6: true,
@@ -1960,6 +2132,29 @@ mod tests {
         };
         assert_eq!(plugin.room_qr_code().unwrap(), expected_renamed.code().unwrap());
 
+        // Relay-only rooms save, enable and reach normal image verification without downloading.
+        let mut relay_room = expected_renamed.clone();
+        relay_room.enabled = true;
+        relay_room.relay_peer = Some("tcp://relay.example:123".into());
+        relay_room.peers.clear();
+        let save = RoomSave {
+            enabled: true, room_name: relay_room.room_name.clone(), peers: relay_room.peers.clone(),
+            relay_peer: relay_room.relay_peer.clone(), secure_mode: false, enable_ipv6: true, new_secret: None,
+        };
+        fs::write(root.join(EXE), b"inert test fixture").unwrap();
+        plugin.configure(save).unwrap();
+        assert!(plugin.room_summary().unwrap().enabled);
+        assert_eq!(plugin.room_qr_code().unwrap(), relay_room.code().unwrap());
+        assert_eq!(relay_room.plugin_config(id, 38100)["relay_peer"], json!(relay_room.relay_peer));
+        plugin.sync(Some(38100));
+        timeout(Duration::from_secs(5), async {
+            while plugin.state.lock().unwrap().tx.is_some() { tokio::task::yield_now().await; }
+        }).await.unwrap();
+        assert_eq!(plugin.status(), "插件不可用：缺少校验记录，请重新下载插件");
+        assert!(plugin.state.lock().unwrap().job.is_none());
+        assert!(plugin.peers_tx.borrow().is_empty());
+        expected_renamed.write_secure(&plugin.rt, &root, false, id).unwrap();
+
         // 3. Empty new_secret is rejected without wiping existing secret.
         assert!(
             plugin
@@ -1967,6 +2162,7 @@ mod tests {
                     enabled: false,
                     room_name: "renamed-room".into(),
                     peers: vec!["quic://node.example:11012".into()],
+                    relay_peer: None,
                     new_secret: Some(String::new()),
                     secure_mode: false,
                     enable_ipv6: true,
@@ -1990,6 +2186,7 @@ mod tests {
                 enabled: false,
                 room_name: "recovered".into(),
                 peers: vec!["tcp://node.example:11010".into()],
+                relay_peer: None,
                 new_secret: Some("x".repeat(500)),
                 secure_mode: false,
                 enable_ipv6: true,

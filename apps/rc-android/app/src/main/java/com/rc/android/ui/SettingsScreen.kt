@@ -1538,6 +1538,7 @@ internal class EasyTierDraftState(val presets: List<EasyTierPublicPeer>) {
     var secureMode by mutableStateOf(false)
     var selectedPublic by mutableStateOf(presetUrls)
     var customPeers by mutableStateOf("")
+    var relayPeer by mutableStateOf("")
     var formError by mutableStateOf<String?>(null)
     var customPeerError by mutableStateOf<String?>(null)
 
@@ -1545,6 +1546,7 @@ internal class EasyTierDraftState(val presets: List<EasyTierPublicPeer>) {
         name = room?.name.orEmpty()
         secret = room?.password.orEmpty()
         secureMode = room?.secureMode ?: false
+        relayPeer = room?.relayPeer?.line.orEmpty()
         val lines = room?.peers?.map { it.line }
         selectedPublic = if (lines == null) presetUrls else presetUrls.intersect(lines.toSet())
         customPeers = lines.orEmpty().filterNot { it in presetUrls }.joinToString("\n")
@@ -1620,7 +1622,10 @@ private fun EasyTierPluginItem(
     fun inputMessage(error: RoomInputError) = when (error.field) {
         "name", "secret" -> if (en) "Enter a room name and password." else "请填写房间名和密码。"
         "peers" -> if (en) "Select or enter at least one peer." else "请至少选择或填写一个节点。"
-        "peers.public_key" -> if (en) "Invalid or conflicting peer public key." else "节点公钥无效或同一地址的公钥冲突。"
+        "unsupported_relay" -> if (en) "This version cannot save a media relay. Clear the field to use direct connections only."
+            else "当前版本不能保存备用中继。清空此项即可仅用直连。"
+        "relay_peer" -> if (en) "Enter one self-hosted relay, not a public discovery node." else "请填写一个自建中继地址，不能使用公共发现节点。"
+        "peers.public_key", "relay_peer.public_key" -> if (en) "Invalid or conflicting peer public key." else "节点公钥无效或同一地址的公钥冲突。"
         "secure_mode" -> if (en) "Enable Secure mode before pinning peer public keys." else "固定节点公钥前请先开启安全模式。"
         "code" -> if (en) "The share code exceeds 512 characters. You can still save the full room locally."
             else "分享码超过 512 个字符，完整房间仍可保存在本机。"
@@ -1632,7 +1637,10 @@ private fun EasyTierPluginItem(
             val peers = RcNative.rooms.parsePeers(draft.peerLines())
             draft.formError = null
             draft.customPeerError = null
-            action(EasyTierRoom(draft.name, draft.secret, peers, draft.secureMode))
+            val relay = draft.relayPeer.trim().takeIf { it.isNotEmpty() }?.let {
+                RcNative.rooms.parsePeers(listOf(it)).single()
+            }
+            action(RcNative.rooms.normalize(EasyTierRoom(draft.name, draft.secret, peers, draft.secureMode, relay)))
         } catch (e: RoomInputError) {
             draft.expanded = true
             draft.formError = inputMessage(e)
@@ -1641,7 +1649,7 @@ private fun EasyTierPluginItem(
     }
 
     fun saveDraft() = withDraft { room ->
-        if (!onSave(RcNative.rooms.normalize(room), true)) {
+        if (!onSave(room, true)) {
             draft.expanded = true
             draft.formError = if (en) "Could not save the room." else "无法保存房间。"
         }
@@ -1738,6 +1746,14 @@ private fun EasyTierPluginItem(
         ) {
             RcSwitch(state.ipv6, { if (!state.busy) onIpv6(it) }, darkOverlay = false)
         }
+        HairlineDivider(modifier = Modifier.padding(start = 16.dp))
+        PluginInputRow(
+            label = if (en) "Self-hosted relay" else "自建备用中继",
+            value = draft.relayPeer,
+            placeholder = if (en) "Leave blank for direct only" else "留空则仅直连",
+            onValueChange = { draft.relayPeer = it; draft.formError = null },
+            enabled = !state.busy,
+        )
         HairlineDivider(modifier = Modifier.padding(start = 16.dp))
         SettingsRow(title = if (en) "Room code" else "房间码") {
             LiquidRowPillButton(text = if (en) "Paste" else "粘贴", enabled = !state.busy,

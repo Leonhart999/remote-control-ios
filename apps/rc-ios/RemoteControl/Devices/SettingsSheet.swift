@@ -28,6 +28,7 @@ struct SettingsSheet: View {
     @State private var idCopied = false
     @State private var activeSheet: ActiveSheet?
     @State private var easyTierPeers: [EasyTierRoom.Peer] = []
+    @State private var scannedEasyTierCode: String?
     @State private var pendingEasyTierCode: String?
     @State private var relayCode = ""
     @State private var addingRelay = false
@@ -234,7 +235,10 @@ struct SettingsSheet: View {
                 if !Task.isCancelled { idCopied = false }
             }
         }
-        .sheet(item: $activeSheet) { sheet in
+        .sheet(item: $activeSheet, onDismiss: {
+            pendingEasyTierCode = scannedEasyTierCode
+            scannedEasyTierCode = nil
+        }) { sheet in
             Group {
                 switch sheet {
                 case .relayScanner:
@@ -249,7 +253,7 @@ struct SettingsSheet: View {
                     }
                 case .easyTierScanner:
                     PairingScannerSheet(uiHapticLevel: model.feedbackPrefs.uiHaptic, onCode: { code in
-                        pendingEasyTierCode = code
+                        scannedEasyTierCode = code
                         activeSheet = nil
                     }, openSettings: model.openAppSettings)
                 case .easyTierNodes:
